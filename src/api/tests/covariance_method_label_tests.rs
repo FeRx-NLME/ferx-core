@@ -236,6 +236,8 @@ fn every_published_covariance_matrix_is_written_with_its_estimator() {
         // The profiled outer loop (#1065) and its never-solved exit.
         ("src/estimation/profile.rs", (2, 2)),
         ("src/estimation/saem.rs", (1, 1)),
+        // SEQMAP publishes no covariance (`None`, labelled `None`).
+        ("src/estimation/seqmap.rs", (1, 1)),
         ("src/estimation/trust_region.rs", (1, 1)),
         ("src/estimation/vi/run.rs", (1, 1)),
         // The standalone re-run, which assigns onto a cloned `FitResult`.

@@ -302,6 +302,9 @@ pub(crate) fn reported_optimizer_label(
         // rather than a setting that had no effect.
         EstimationMethod::Impmap => "impmap-bobyqa".to_string(),
         EstimationMethod::Imp => "imp-bobyqa".to_string(),
+        // SEQMAP has its own BOBYQA driver; `check_model_options` refuses any other
+        // explicit optimizer, so `auto` is the only other value that reaches here.
+        EstimationMethod::SeqMap => "seqmap-bobyqa".to_string(),
         _ => {
             let (resolved, _) = crate::estimation::outer_optimizer::resolve_outer_optimizer(
                 options.optimizer,
@@ -754,6 +757,11 @@ fn fit_unstamped(
     // the depot amount can't be superposed across an EVID=3/4 reset, so predicting
     // would silently read a zero depot. Fail loudly instead.
     first_error(&check_analytic_readout_support(model, population))?;
+    // SEQMAP's grouping column must exist on every observation (`E_SEQMAP_UNSUPPORTED`);
+    // its model-side scope is refused with the other option checks.
+    first_error(&crate::estimation::seqmap::check_seqmap_data(
+        population, options,
+    ))?;
     // RTTE (repeated-event) likelihoods — clock-forward telescoping and clock-reset
     // gap-time — require time-sorted records and do not support interval-censored /
     // non-finite times, all of which would otherwise fold into a silent 1e20 sentinel.
@@ -1404,6 +1412,7 @@ fn fit_inner(
                     | EstimationMethod::Imp
                     | EstimationMethod::Impmap
                     | EstimationMethod::Laplace
+                    | EstimationMethod::SeqMap
             )
         });
         if uses_gradient_route {
@@ -1565,6 +1574,7 @@ fn fit_inner(
                 | EstimationMethod::Imp
                 | EstimationMethod::Impmap
                 | EstimationMethod::Laplace
+                | EstimationMethod::SeqMap
         )
     }) {
         if let Some(w) = crate::estimation::inner_optimizer::fd_fallback_warning(
@@ -1714,6 +1724,8 @@ fn fit_inner(
     // is the *recommended* way to finish a VI fit, and reading `vi` off only the
     // final stage would silently discard it exactly when it was used correctly.
     let mut vi_result: Option<crate::types::ViResult> = None;
+    // The forecast table of the last estimating stage, when that stage was SEQMAP.
+    let mut seqmap_result: Option<crate::types::SeqMapResult> = None;
     // Which stage produced `vi_result`, so a later *estimating* stage can be recorded on
     // it. See `ViResult::superseded_by`: the block is kept (a trailing `agq_eval_only`
     // readout is the recommended way to finish a VI fit) but must not read as though it
@@ -1932,7 +1944,9 @@ fn fit_inner(
         // Bayesian estimation reports posterior credible intervals, not a
         // Hessian-based covariance matrix; the FD covariance / SIR steps are
         // meaningless (and wasteful) for it.
-        if matches!(method, EstimationMethod::Bayes) {
+        // SEQMAP's objective is not a likelihood, so neither the FD covariance step
+        // (which differentiates the FOCE objective) nor SIR applies to its estimates.
+        if matches!(method, EstimationMethod::Bayes | EstimationMethod::SeqMap) {
             stage_opts.run_covariance_step = false;
             stage_opts.sir = false;
         }
@@ -2294,6 +2308,9 @@ fn fit_inner(
                 crate::estimation::vi::run_vi(model, population, &stage_params, &stage_opts)
                     .map_err(EngineError::uncoded)?
             }
+            EstimationMethod::SeqMap => {
+                crate::estimation::seqmap::run_seqmap(model, population, &stage_params, &stage_opts)
+            }
             // #1065: a `profile`d block takes its own outer loop over the structural
             // parameters; `check_profiled_levels` has refused every method but foce, focei
             // and laplace at one node. A run that did not leave its start is probed
@@ -2321,6 +2338,23 @@ fn fit_inner(
         if stage_result.vi.is_some() {
             vi_result = stage_result.vi.clone();
             vi_stage_idx = Some(stage_idx);
+        }
+        // `run_seqmap` reports a cold evaluation at its estimates; re-running it cold
+        // here is deterministic, so the table's terms sum to the stage's OFV.
+        // A later estimating stage replaces it; an evaluation-only readout does not.
+        if !eval_only_methods.contains(&method) {
+            seqmap_result = if matches!(method, EstimationMethod::SeqMap) {
+                crate::estimation::seqmap::evaluate_cold(
+                    model,
+                    population,
+                    &stage_result.params,
+                    &stage_opts,
+                )
+                .ok()
+                .map(|(_, table)| table)
+            } else {
+                None
+            };
         }
         stage_params = stage_result.params.clone();
         total_iterations += stage_result.n_iterations;
@@ -3069,9 +3103,12 @@ fn fit_inner(
 
     // Covariance status. Bayesian fits report posterior credible intervals
     // instead of a Hessian covariance, so the covariance step is never
-    // "requested" for them (reporting it as FAILED would be misleading).
+    // "requested" for them (reporting it as FAILED would be misleading). SEQMAP
+    // likewise never runs it: its objective is not a likelihood.
     let covariance_status = resolve_covariance_status(
-        options.run_covariance_step && result.bayes.is_none(),
+        options.run_covariance_step
+            && result.bayes.is_none()
+            && final_method != EstimationMethod::SeqMap,
         result.covariance_matrix.is_some(),
         sir_fallback_result.is_some(),
     );
@@ -3224,6 +3261,7 @@ fn fit_inner(
         impmap_trace: result.impmap_trace.clone(),
         bayes: result.bayes.clone(),
         vi: vi_result.clone(),
+        seqmap: seqmap_result,
         omega_iov: result.params.omega_iov.as_ref().map(|m| m.matrix.clone()),
         kappa_names: model.kappa_names.clone(),
         kappa_fixed: result.params.kappa_fixed.clone(),

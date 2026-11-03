@@ -19,6 +19,8 @@ ferx-core separates two orthogonal choices: the **statistical method** (how rand
 
 - **[IMPMAP](impmap.qmd)** — Importance Sampling assisted by Mode A Posteriori (NONMEM `METHOD=IMPMAP`). A Monte-Carlo EM estimator that re-centers a per-subject importance-sampling proposal on the conditional mode every iteration. Targets high-dimensional, rich-data models where a non-MAP importance-sampling EM stalls. Runs standalone (`method = impmap`) or chained (`method = [focei, impmap]`).
 
+- **[Sequential MAP (SEQMAP)](seqmap.qmd)** — For models meant for model-informed precision dosing. Scores each sample on the forecast made from a MAP fit to the subject's earlier samples only (`method = seqmap`), the way PsN `proseval` and mipdeval evaluate a model, so θ and Ω are tuned for sequential forecast accuracy. Its objective is not a likelihood.
+
 - **[Bayesian (MCMC)](bayes.qmd)** — Full posterior sampling (`method = bayes`, Gibbs-within-HMC, NONMEM `METHOD=BAYES` parity). Reports posterior means, credible intervals, and convergence diagnostics (split-R̂, ESS) instead of a point estimate. BSV-only in this first cut.
 
 ## Post-estimation steps

@@ -144,6 +144,7 @@ pub fn run_sir(
     population: Option<&Population>,
     options: &FitOptions,
 ) -> Result<FitResult, crate::diagnostics::EngineError> {
+    crate::estimation::seqmap::refuse_posthoc_on_seqmap(fit, "run_sir")?;
     // #1758: the fit's recorded SIR settings, wherever the caller left the default. Resolved
     // first, so every reader below sees them: this fit scope and the one `run_sir_core` opens
     // itself (#1212, #426), which is the one the draws' solves run under — the resolved ODE

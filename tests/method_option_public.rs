@@ -13,6 +13,8 @@ fn parse_method_token_reads_vi_and_rejects_unknown_tokens() {
         parse_method_token("importance_sampling"),
         Ok(EstimationMethod::Imp)
     );
+    assert_eq!(parse_method_token("seqmap"), Ok(EstimationMethod::SeqMap));
+    assert_eq!(parse_method_token("SEQMAP"), Ok(EstimationMethod::SeqMap));
     let err = parse_method_token("advi").unwrap_err();
     assert!(err.contains("unknown estimation method"), "{err}");
     let err = parse_method_token("agq").unwrap_err();

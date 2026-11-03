@@ -6795,6 +6795,44 @@ pub struct PosteriorSummary {
     pub mcse: f64,
 }
 
+/// The sequential-forecast table of a SEQMAP fit (`EstimationMethod::SeqMap`). Surfaced
+/// on [`FitResult::seqmap`]; the CLI writes it as `{model}-seqmap.csv`.
+///
+/// Every observation was scored on the forecast made from the MAP fit on its subject's
+/// earlier groups only — the estimation-time analogue of PsN `proseval` / mipdeval's
+/// `iter_ipred`. The rows' [`ofv_term`](SeqMapSubject::ofv_term)s sum to the fit's OFV.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SeqMapResult {
+    /// The grouping the fit ran under ([`FitOptions::seqmap_group`]).
+    pub group_rule: SeqMapGroup,
+    /// Whether covariates were censored at each forecast's cut-off
+    /// ([`FitOptions::seqmap_censor_covariates`]).
+    pub censor_covariates: bool,
+    /// One entry per subject, in population order.
+    pub subjects: Vec<SeqMapSubject>,
+}
+
+/// One subject's rows of [`SeqMapResult`]. The per-observation vectors are parallel to
+/// the subject's observations.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SeqMapSubject {
+    pub id: String,
+    /// Observation `TIME` as written in the data.
+    pub obs_time: Vec<f64>,
+    pub dv: Vec<f64>,
+    /// 1-based group the observation was forecast in; group 1 is the a-priori forecast.
+    pub group: Vec<usize>,
+    /// `f(η̂_<k)`: the prediction made from the MAP fit on the earlier groups only.
+    pub forecast_ipred: Vec<f64>,
+    /// The observation's `ln R + (y − f)²/R` contribution to the OFV.
+    pub ofv_term: Vec<f64>,
+    /// Per group (index `k − 1`): the `η̂_<k` the group was forecast from. All zeros for
+    /// group 1.
+    pub group_etas: Vec<Vec<f64>>,
+}
+
 /// Result of a variational-inference fit (`EstimationMethod::Vi`). Surfaced on
 /// [`FitResult::vi`].
 ///
@@ -7999,6 +8037,11 @@ pub struct FitResult {
     /// the ELBO (which is **not** an OFV — see [`ViResult`]) and the per-subject
     /// variational posteriors.
     pub vi: Option<ViResult>,
+    /// Sequential-forecast table of a `method = seqmap` fit: per observation, the group
+    /// it was forecast in and the forecast it was scored on. `Some` exactly when the
+    /// final estimating stage was SEQMAP. See [`SeqMapResult`].
+    #[serde(default)]
+    pub seqmap: Option<SeqMapResult>,
     // IOV results (present when kappa declarations exist in the model)
     #[serde(with = "crate::serde_nalgebra::option_dmatrix")]
     pub omega_iov: Option<DMatrix<f64>>,
@@ -8777,6 +8820,29 @@ pub enum IovOccasionRule {
     TimeWindows(Vec<f64>),
 }
 
+/// How [`EstimationMethod::SeqMap`] splits a subject's observations into the ordered
+/// groups it forecasts one at a time (`[fit_options] seqmap_group`).
+///
+/// Observations in one group are predicted *together* from the MAP fit on all earlier
+/// groups — e.g. a peak and trough from one dosing interval, which at the bedside are
+/// used jointly rather than one predicting the other.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeqMapGroup {
+    /// Default: every observation is its own group (`seqmap_group = obs`).
+    #[default]
+    Obs,
+    /// One group per dosing interval that contains a sample (`seqmap_group = dose`).
+    /// An observation belongs to the interval of its most recent dose by
+    /// [`Subject::time_after_dose`], so a trough drawn at the time of the next dose
+    /// belongs to the interval it closes, not the one that dose opens.
+    Dose,
+    /// Groups by the value of a dataset column (`seqmap_group = NAME`): observations
+    /// with equal values share a group, and groups are ordered by their earliest
+    /// observation time.
+    Column(String),
+}
+
 /// Options for fit()
 #[derive(Debug, Clone)]
 pub struct FitOptions {
@@ -9195,6 +9261,15 @@ pub struct FitOptions {
     pub bayes_seed: Option<u64>,
     /// Levenberg-Marquardt damping factor for Gauss-Newton (0 = pure GN).
     pub gn_lambda: f64,
+    /// How [`EstimationMethod::SeqMap`] groups each subject's observations into the
+    /// units it forecasts. Default [`SeqMapGroup::Obs`].
+    pub seqmap_group: SeqMapGroup,
+    /// Whether [`EstimationMethod::SeqMap`] hides covariate values recorded after each
+    /// forecast's cut-off (the last observation the MAP fit used) — carrying the value
+    /// at the cut-off forward instead — so a forecast sees only what a clinician would
+    /// have known. Default `false`: covariates are used as recorded, as in FOCEI and
+    /// PsN `proseval`.
+    pub seqmap_censor_covariates: bool,
     /// L2 (weight-decay) regularization strength for `[covariate_nn]` weights
     /// (NN-only). Adds `nn_l2_lambda · Σ wᵢ²` over the network **weight** blocks
     /// (biases excluded) to the population objective the optimizer minimizes,
@@ -9828,6 +9903,8 @@ impl Default for FitOptions {
             bayes_thin: 1,
             bayes_seed: None,
             gn_lambda: 0.01,
+            seqmap_group: SeqMapGroup::Obs,
+            seqmap_censor_covariates: false,
             sir: false,
             sir_samples: 1000,
             sir_resamples: 250,
@@ -10460,6 +10537,25 @@ pub enum EstimationMethod {
     /// itself. Does not support IOV or non-Gaussian endpoints; see
     /// [`crate::estimation::vi::elbo::unsupported_data_term_reason`].
     Vi,
+    /// **Sequential-MAP forecasting estimation** (`method = seqmap`), for models meant
+    /// for model-informed precision dosing.
+    ///
+    /// Each subject's observations are split into ordered groups
+    /// ([`FitOptions::seqmap_group`]). Group `k` is scored on the *forecast* made from the
+    /// MAP estimate `η̂_<k` fitted to groups `1…k−1` only (`η̂ = 0` for the first group):
+    ///
+    /// `OFV = Σᵢ Σₖ Σ_{j∈k} [ ln Rᵢⱼ + (yᵢⱼ − fᵢⱼ(η̂ᵢ,<k))² / Rᵢⱼ ]`
+    ///
+    /// with `R` evaluated at `η̂_<k`. There is no `η` prior or `log|H|` term: every
+    /// observation is scored out of sample, so it is the forecast error itself that keeps
+    /// `Ω` from inflating. θ and Ω are tuned for the accuracy of sequential point
+    /// forecasts — the estimation counterpart of PsN `proseval` / mipdeval.
+    ///
+    /// **The objective is not a likelihood**: likelihood-ratio tests and AIC do not apply,
+    /// and no covariance step is run. Only the Ω/σ² ratio is pinned by forecast accuracy,
+    /// so with σ estimated both scale with the forecast error; FIX σ to keep Ω on a
+    /// between-subject-variability scale. See `crate::estimation::seqmap`.
+    SeqMap,
 }
 
 /// Which Hessian scales the Gauss–Hermite grid (and enters the `½log|H|` term).
@@ -10502,7 +10598,8 @@ impl EstimationMethod {
             | EstimationMethod::FoceGn
             | EstimationMethod::FoceGnHybrid
             | EstimationMethod::Laplace
-            | EstimationMethod::Vi => false,
+            | EstimationMethod::Vi
+            | EstimationMethod::SeqMap => false,
         }
     }
 
@@ -10518,6 +10615,7 @@ impl EstimationMethod {
             EstimationMethod::Bayes => "BAYES",
             EstimationMethod::Laplace => "LAPLACE",
             EstimationMethod::Vi => "VI",
+            EstimationMethod::SeqMap => "SEQMAP",
         }
     }
 }
@@ -10671,7 +10769,9 @@ pub enum ViKl {
 /// FOCEI marginal while the estimates came from the FOCE one.
 pub(crate) fn interaction_for(method: EstimationMethod, inherited: bool) -> bool {
     match method {
-        EstimationMethod::FoceI => true,
+        // SEQMAP's MAP fits are the bedside MAP, which weights each sample by its
+        // conditional variance R(η) — interaction semantics.
+        EstimationMethod::FoceI | EstimationMethod::SeqMap => true,
         EstimationMethod::Foce => false,
         _ => inherited,
     }
@@ -11370,6 +11470,20 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "vi_kl",
             "vi_final_ofv",
             "vi_seed",
+        ],
+        EstimationMethod::SeqMap => &[
+            "maxiter",
+            "inner_maxiter",
+            "inner_tol",
+            "inner_restarts",
+            "inner_screen",
+            "inner_twin_seed",
+            "inner_optimizer",
+            "optimizer",
+            "outer_xtol",
+            "outer_ftol",
+            "seqmap_group",
+            "seqmap_censor_covariates",
         ],
     }
 }

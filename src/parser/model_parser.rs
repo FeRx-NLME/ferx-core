@@ -6407,6 +6407,12 @@ pub fn parse_full_model_with(
         register_referenced_covariates(&mut model.referenced_covariates, level_columns);
     }
 
+    // A `seqmap_group = COLUMN` grouping reads that column off every observation, so
+    // the reader must load it although no model expression references it.
+    if let SeqMapGroup::Column(ref col) = fit_options.seqmap_group {
+        register_referenced_covariates(&mut model.referenced_covariates, [col.clone()]);
+    }
+
     // Build FremConfig from fit options when frem_predictions is present.
     // Format: "THETA_NAME/ETA_NAME:FREMTYPE, ..."
     // Example: "TV_WT/ETA_WT_FREM:100, TV_AGE/ETA_AGE_FREM:200"
@@ -11673,6 +11679,8 @@ pub fn parse_method_token(token: &str) -> Result<EstimationMethod, String> {
         // differentiated wholesale, it uses the same hand-written `Dual2`
         // sensitivities FOCE does.
         Ok(EstimationMethod::Vi)
+    } else if val == "seqmap" {
+        Ok(EstimationMethod::SeqMap)
     } else {
         Err(format!("unknown estimation method: `{}`", token.trim()))
     }
@@ -12018,6 +12026,19 @@ fn parse_fit_options(lines: &[String]) -> Result<FitOptions, String> {
 ///
 /// Does NOT handle `method` (which has list-chain syntax) — that stays in
 /// the block parser.
+/// Parse `seqmap_group = obs | dose | <column>` into a [`SeqMapGroup`]. `obs` and
+/// `dose` are keywords (case-insensitive); anything else names a dataset column,
+/// kept as written.
+fn parse_seqmap_group(value: &str) -> Result<SeqMapGroup, String> {
+    let v = value.trim().trim_matches(|c| c == '"' || c == '\'');
+    match v.to_ascii_lowercase().as_str() {
+        "" => Err("fit option `seqmap_group`: expected `obs`, `dose` or a column name".into()),
+        "obs" => Ok(SeqMapGroup::Obs),
+        "dose" => Ok(SeqMapGroup::Dose),
+        _ => Ok(SeqMapGroup::Column(v.to_string())),
+    }
+}
+
 /// Parse the `iov_occasion` fit-option value into an [`IovOccasionRule`].
 ///
 /// Accepts:
@@ -12536,6 +12557,10 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         }
         "vi_seed" => opts.vi_seed = parse_u64_opt("vi_seed")?,
         "gn_lambda" => opts.gn_lambda = parse_f64("gn_lambda")?,
+        "seqmap_group" => opts.seqmap_group = parse_seqmap_group(value)?,
+        "seqmap_censor_covariates" => {
+            opts.seqmap_censor_covariates = parse_bool("seqmap_censor_covariates")?
+        }
         // Covariate-NN (DCM) regularization strengths. Non-negative; 0 = off
         // (strict no-op — existing fits stay byte-identical). Settable from the
         // `.ferx` [fit_options] block and from `ferx_fit(settings = list(...))`

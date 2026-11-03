@@ -4982,6 +4982,7 @@ fn every_apply_fit_option_arm_is_advertised_or_deliberately_exempt() {
         EstimationMethod::Bayes,
         EstimationMethod::Laplace,
         EstimationMethod::Vi,
+        EstimationMethod::SeqMap,
     ] {
         advertised.extend(method_specific_keys(m).iter().copied());
     }

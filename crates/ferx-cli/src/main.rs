@@ -402,6 +402,11 @@ fn main() {
                 eprintln!("{}", msg);
             }
 
+            // SEQMAP sequential-forecast table (only for a seqmap fit).
+            for msg in ferx_core::io::output::write_seqmap_outputs(&fit_result, model_name) {
+                eprintln!("{}", msg);
+            }
+
             if estimates_format.wants_yaml() {
                 let yaml_path = format!("{}-fit.yaml", model_name);
                 match ferx_core::io::output::write_estimates_yaml(&fit_result, &yaml_path) {

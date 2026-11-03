@@ -1,0 +1,113 @@
+---
+title: "Sequential MAP (SEQMAP)"
+description: "Estimate a population model for model-informed precision dosing by scoring each sample on the forecast made from the patient's earlier samples."
+---
+
+## What it is
+
+In model-informed precision dosing (MIPD) a clinician forecasts a patient's next
+concentrations from a MAP Bayesian fit to the samples collected so far, and doses on
+that forecast. FOCE/FOCEI never ask the model to do this: every sample is scored
+against the EBE fitted to *all* of the subject's samples, including itself and the
+samples that came after it.
+
+`method = seqmap` estimates the model by replaying each subject's data the way MIPD
+uses it. The subject's observations are split into ordered groups (one per sample by
+default). Group `k` is scored on the forecast made from the MAP estimate `η̂_<k` fitted
+to groups `1 … k−1` only — and the first group on the population prediction, `η = 0`:
+
+```
+OFV = Σᵢ Σₖ Σ_{j ∈ group k}  [ ln Rᵢⱼ + (yᵢⱼ − fᵢⱼ(η̂ᵢ,<k))² / Rᵢⱼ ]
+```
+
+`R` is the residual variance at the forecast (interaction semantics, as in the
+clinical MAP fit). It is the estimation-time counterpart of PsN `proseval` and the
+mipdeval R package: the forecasts SEQMAP scores are exactly the iterative predictions
+those tools report, at the current parameter estimates.
+
+## Why there is no η term
+
+FOCEI's objective adds `η̂ᵀΩ⁻¹η̂ + log|ΩH|` to the data term. Those terms are what stop
+`Ω` from growing without bound there: FOCEI's data term is *in-sample* — `η̂` is fitted
+to the very samples it scores — so a larger `Ω` always fits them better.
+
+SEQMAP's data term is *out of sample*. `η̂_<k` never saw group `k`, so an `Ω` that is
+too large over-fits the earlier samples and forecasts worse, and one that is too small
+ignores them and also forecasts worse. The forecast error alone pins the shrinkage.
+Adding FOCEI's `η` terms back would only pull `Ω` towards zero: on their own they are
+smallest at `Ω = 0`.
+
+Without the `η` terms SEQMAP is not a decomposition of the marginal likelihood. (The
+chain rule `p(y₁, y₂) = p(y₁)·p(y₂ | y₁)` makes the *full predictive* version — forecast
+variance `R + C·H⁻¹·Cᵀ` — essentially FOCEI again.) SEQMAP deliberately judges each
+forecast as a clinician uses it: as a point prediction, taken at face value.
+
+## What the estimates mean
+
+- **θ** — the typical values that, together with the MAP updates, forecast best. The
+  first group is the a-priori prediction, so θ is pulled towards the best *population*
+  prediction.
+- **Ω and σ** — forecast accuracy pins only the *ratio* `Ω/σ²`, which is what sets
+  the MAP shrinkage. With σ estimated, σ² settles near the mean squared forecast error,
+  which is larger than the assay error, and Ω scales up with it. The pair is right for
+  dosing with exactly this model, but Ω is not a between-subject variance you can
+  simulate a population from.
+- **FIX σ** (to an assay error or a FOCEI estimate) to keep Ω on a
+  between-subject-variability scale: σ then fixes the MAP weighting and Ω is the
+  shrinkage that forecasts best at that σ.
+
+An `η` that no forecast depends on leaves the objective flat in its `ω`. After the fit,
+each free `ω` is moved by about 20%; one that leaves the OFV unchanged is named in a
+warning, since its estimate is arbitrary.
+
+## Options
+
+```
+[fit_options]
+  method                   = seqmap
+  seqmap_group             = obs      # obs | dose | <column name>
+  seqmap_censor_covariates = false
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `seqmap_group` | `obs` | `obs`: every sample is its own group. `dose`: one group per dosing interval that contains a sample — a peak and trough from one interval are forecast together, as they are used together at the bedside. A trough drawn at the time of the next dose belongs to the interval it closes. Any other value names a data column; samples with equal values share a group. |
+| `seqmap_censor_covariates` | `false` | `true` hides covariate values recorded after each forecast's cut-off — the last sample its MAP fit used — and carries the value at the cut-off forward instead, so a forecast sees only what a clinician would have known. Use it for strict prospective realism (as mipdeval does by default); leave it off to use covariates as recorded, as FOCEI and PsN `proseval` do. |
+
+`maxiter`, `optimizer` (`auto` or `bobyqa`), `outer_xtol`, `outer_ftol` and the
+`inner_*` options apply as for FOCEI. `maxiter = 0` evaluates the objective at the
+initial estimates.
+
+## Output
+
+Besides the usual `-fit.yaml` and `-sdtab.csv` — whose EBEs are the full-data posthoc
+EBEs — the CLI writes `{model}-seqmap.csv`, one row per observation:
+
+| Column | Meaning |
+|---|---|
+| `GROUP` | 1-based group; `1` is the a-priori forecast |
+| `FORECAST_IPRED` | the forecast `f(η̂_<k)` the observation was scored on |
+| `OFV_TERM` | its `ln R + (y − f)²/R`; the column sums to the OFV |
+| one column per `η` | the `η̂_<k` the group was forecast from (zeros in group 1) |
+
+From R or Rust the same table is `FitResult$seqmap`.
+
+## Limitations
+
+- **Not a likelihood.** Likelihood-ratio tests and AIC do not apply to the OFV, and no
+  covariance step or SIR is run, so there are no standard errors yet.
+- **Cost.** Each evaluation solves one MAP per group per subject — about `K` times a
+  FOCEI inner loop for `K` groups — with BOBYQA as the outer optimizer. Chain
+  `methods = [focei, seqmap]` to start from the FOCEI estimates.
+- **Scope.** Refused with `E_SEQMAP_UNSUPPORTED`: inter-occasion variability, nested
+  levels, mixtures, non-Gaussian endpoints, `[diffusion]`, correlated residual errors
+  (`block_sigma` / `correlation`), FREM, `bloq_method = m3`, `nn_l2` / `nn_smooth`,
+  and any optimizer other than `auto` / `bobyqa`.
+
+## Validation
+
+There is no NONMEM estimator to compare against, but every forecast SEQMAP scores is
+a NONMEM POSTHOC on truncated data — what PsN `proseval` computes. The anchor
+`tests/seqmap_proseval_anchor.rs` evaluates SEQMAP at the published estimates of the
+Thomson (2009) vancomycin model and compares each forecast with PsN `proseval`'s;
+see `nonmem_anchor/README.md` for the measured agreement.

@@ -2628,6 +2628,61 @@ pub fn write_conddist_outputs(result: &FitResult, model_name: &str) -> Vec<Strin
     messages
 }
 
+/// Write `{model_name}-seqmap.csv` for a SEQMAP fit (`FitResult::seqmap`); a no-op
+/// returning no message for every other fit. Returns the status lines to print.
+pub fn write_seqmap_outputs(result: &FitResult, model_name: &str) -> Vec<String> {
+    let Some(sm) = result.seqmap.as_ref() else {
+        return Vec::new();
+    };
+    let path = format!("{}-seqmap.csv", model_name);
+    vec![match write_seqmap_csv(sm, &result.eta_names, &path) {
+        Ok(()) => format!("Sequential forecasts written to {}", path),
+        Err(e) => format!("Warning: failed to write seqmap table: {}", e),
+    }]
+}
+
+/// One row per observation: `ID, TIME, DV, GROUP, FORECAST_IPRED, OFV_TERM`, then the
+/// `η̂_<k` of the row's group (one column per `eta_names` entry, named as declared).
+/// `GROUP = 1` is the a-priori forecast, whose ETAs are zero.
+pub(crate) fn write_seqmap_csv(
+    sm: &crate::types::SeqMapResult,
+    eta_names: &[String],
+    path: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut header = vec![
+        "ID".to_string(),
+        "TIME".into(),
+        "DV".into(),
+        "GROUP".into(),
+        "FORECAST_IPRED".into(),
+        "OFV_TERM".into(),
+    ];
+    header.extend(eta_names.iter().cloned());
+    writeln!(f, "{}", header.join(","))?;
+    for s in &sm.subjects {
+        for j in 0..s.obs_time.len() {
+            let g = s.group[j];
+            let mut row = vec![
+                s.id.clone(),
+                fmt_num(s.obs_time[j]),
+                fmt_num(s.dv[j]),
+                g.to_string(),
+                fmt_num(s.forecast_ipred[j]),
+                fmt_num(s.ofv_term[j]),
+            ];
+            let eta = g.checked_sub(1).and_then(|k| s.group_etas.get(k));
+            row.extend(
+                (0..eta_names.len())
+                    .map(|e| fmt_num(eta.and_then(|v| v.get(e)).copied().unwrap_or(f64::NAN))),
+            );
+            writeln!(f, "{}", row.join(","))?;
+        }
+    }
+    f.flush()
+}
+
 /// Format a numeric cell for CSV output: NaN → empty (missing), else 6 dp.
 ///
 /// Shared with `io::fitrx` (via its `fmt_f64` wrapper) so bundle CSVs and sdtab
@@ -3992,6 +4047,7 @@ mod tests {
             impmap_trace: None,
             bayes: None,
             vi: None,
+            seqmap: None,
             omega_iov: None,
             kappa_names: Vec::new(),
             kappa_fixed: Vec::new(),
@@ -5178,6 +5234,7 @@ mod tests {
             impmap_trace: None,
             bayes: None,
             vi: None,
+            seqmap: None,
             omega_iov: None,
             kappa_names: Vec::new(),
             kappa_fixed: Vec::new(),

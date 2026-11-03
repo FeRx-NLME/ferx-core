@@ -142,7 +142,9 @@ pub fn gradient_method_outer(
                 GradientMethodKind::FiniteDifferences
             }
         }
-        EstimationMethod::FoceGn | EstimationMethod::FoceGnHybrid => {
+        // SEQMAP runs BOBYQA on its own objective: no analytic route exists for the
+        // sequential-forecast score, and BOBYQA builds its own quadratic model.
+        EstimationMethod::FoceGn | EstimationMethod::FoceGnHybrid | EstimationMethod::SeqMap => {
             GradientMethodKind::FiniteDifferences
         }
         EstimationMethod::Foce | EstimationMethod::FoceI => {

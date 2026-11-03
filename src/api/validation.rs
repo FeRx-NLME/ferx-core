@@ -6187,6 +6187,12 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         );
     }
 
+    // SEQMAP v1's scope: the features its per-row forecast score cannot see, refused
+    // rather than mis-scored (`E_SEQMAP_UNSUPPORTED`).
+    diags.extend(crate::estimation::seqmap::check_seqmap_model(
+        model, options,
+    ));
+
     // VI's scope limits are about the *objective*, not the gradient: its data term
     // is the fixed-η observation NLL, which omits non-Gaussian endpoint rows and
     // has no κ channel. Both would be silently wrong rather than merely slow, so

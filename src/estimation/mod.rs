@@ -28,6 +28,7 @@ pub mod saem;
 pub mod saem_conddist;
 pub(crate) mod saem_mixture;
 pub mod sens_outer_gradient;
+pub(crate) mod seqmap;
 pub mod sir;
 pub mod trace;
 pub mod trust_region;
