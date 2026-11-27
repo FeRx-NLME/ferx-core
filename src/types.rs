@@ -7306,7 +7306,9 @@ pub struct PosteriorSummary {
 ///
 /// Every observation was scored on the forecast made from the MAP fit on its subject's
 /// earlier groups only — the estimation-time analogue of PsN `proseval` / mipdeval's
-/// `iter_ipred`. The rows' [`ofv_term`](SeqMapSubject::ofv_term)s sum to the fit's OFV.
+/// `iter_ipred`. The rows' [`ofv_term`](SeqMapSubject::ofv_term)s sum to the forecast
+/// score; the fit's OFV is `(1 − w)·score + w·`[`neg2ll`](Self::neg2ll), with `w` the
+/// [`likelihood_weight`](Self::likelihood_weight) (so the score alone when `w = 0`).
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SeqMapResult {
@@ -7315,6 +7317,26 @@ pub struct SeqMapResult {
     /// Whether covariates were censored at each forecast's cut-off
     /// ([`FitOptions::seqmap_censor_covariates`]).
     pub censor_covariates: bool,
+    /// Where each forecast's residual variance was evaluated
+    /// ([`FitOptions::seqmap_variance`]).
+    pub variance_at: SeqMapVariance,
+    /// The fixed residual error that scored the forecasts, when one was given
+    /// ([`FitOptions::seqmap_assay_error`]); `None` means the model's own.
+    pub assay_error: Option<SeqMapAssayError>,
+    /// The weight of the FOCEI `−2 ln L` in the objective
+    /// ([`FitOptions::seqmap_likelihood_weight`]).
+    pub likelihood_weight: f64,
+    /// Whether each forecast was scored against its posterior-predictive variance
+    /// ([`FitOptions::seqmap_predictive_variance`]).
+    pub predictive_variance: bool,
+    /// Which parameter groups the fit estimated; the others kept their starting values
+    /// ([`FitOptions::seqmap_estimate`]).
+    pub estimate: SeqMapEstimate,
+    /// The forecast score: the sum of every row's [`ofv_term`](SeqMapSubject::ofv_term).
+    pub score: f64,
+    /// The FOCEI `−2 ln L` at the same estimates, when the objective weights it
+    /// (`likelihood_weight > 0`); `None` otherwise.
+    pub neg2ll: Option<f64>,
     /// One entry per subject, in population order.
     pub subjects: Vec<SeqMapSubject>,
 }
@@ -7332,7 +7354,8 @@ pub struct SeqMapSubject {
     pub group: Vec<usize>,
     /// `f(η̂_<k)`: the prediction made from the MAP fit on the earlier groups only.
     pub forecast_ipred: Vec<f64>,
-    /// The observation's `ln R + (y − f)²/R` contribution to the OFV.
+    /// The observation's `ln R + (y − f)²/R` contribution to the OFV, with the residual
+    /// variance `R` evaluated where [`SeqMapResult::variance_at`] says.
     pub ofv_term: Vec<f64>,
     /// Per group (index `k − 1`): the `η̂_<k` the group was forecast from. All zeros for
     /// group 1.
@@ -8634,8 +8657,9 @@ pub struct FitResult {
     /// the **penalized** objective — MAP / penalized-ML SEs, not posterior SDs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prior_summary: Vec<PriorSummary>,
-    /// `ofv_data + 2k`, or `None` when the reported objective is not a likelihood: a SAEM
-    /// fit under `saem_ofv = saem` (NONMEM's SAEMOBJ, #2973). Set `saem_ofv = imp`
+    /// `ofv_data + 2k`, or `None` when the reported objective is not a likelihood: a
+    /// `method = seqmap` fit (a forecast score), or a SAEM fit under `saem_ofv = saem`
+    /// (NONMEM's SAEMOBJ, #2973). Set `saem_ofv = imp`
     /// (or `agq` / `focei`) for a value. Also `None` when the value is not finite (an
     /// estimator with no objective, such as a VI fit under `vi_final_ofv = none`).
     pub aic: Option<f64>,
@@ -9673,6 +9697,93 @@ pub enum SeqMapGroup {
     Column(String),
 }
 
+/// Where [`EstimationMethod::SeqMap`] evaluates the residual variance `R` that scores
+/// each forecast (`[fit_options] seqmap_variance`).
+///
+/// The per-row score is `ln R + (y − f)²/R`, with `y` the observation and `f` its
+/// forecast. The MAP fits behind the forecasts always use `R(f)`, whichever is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeqMapVariance {
+    /// Default: `R(y)`, at the observation (`seqmap_variance = observation`). Fixed by
+    /// the data, so the only way to lower `(y − f)²/R(y)` is to forecast closer.
+    #[default]
+    Observation,
+    /// `R(f)`, at the forecast (`seqmap_variance = forecast`) — the FOCEI convention.
+    /// Under a proportional or combined error a forecast can lower its own penalty by
+    /// over-predicting, since that inflates `R(f)`.
+    Forecast,
+    /// `ln R(y) + (y − f)²/R((y + f)/2)` (`seqmap_variance = midpoint`): the squared error
+    /// is scaled by the variance halfway between observation and forecast, so a miss by a
+    /// factor `r` above the observation costs what one by `r` below does. `R(y)` (the
+    /// default) makes under-prediction the cheap direction, `R(f)` over-prediction. The
+    /// one-node (midpoint-rule) approximation of [`SeqMapVariance::Transform`].
+    Midpoint,
+    /// `ln R(y) + (y − f)²/[(R(y) + R(f))/2]` (`seqmap_variance = average`): the squared
+    /// error is scaled by the mean of the variances at the observation and at the forecast.
+    /// Symmetric like [`SeqMapVariance::Midpoint`] — under a proportional error a miss by a
+    /// factor `r` costs `2(r − 1)²/(1 + r²)/σ_p²` either way — but the mean of the
+    /// variances is at least the variance at the mean, so a large miss saturates lower
+    /// (`2/σ_p²` against midpoint's `4/σ_p²`).
+    Average,
+    /// `ln R(y) + d²` with `d = ∫_f^y dx / √R(x)` (`seqmap_variance = transform`): the
+    /// miss measured in residual standard deviations along the way from forecast to
+    /// observation — transform-both-sides with the variance-stabilising transform, whose
+    /// `−2 ln L` this is (`ln R(y)` is the Jacobian). For a combined error
+    /// `d = [asinh(σ_p·y/σ_a) − asinh(σ_p·f/σ_a)]/σ_p`: log error where the proportional
+    /// part dominates, plain error where the additive one does. Symmetric like
+    /// [`SeqMapVariance::Midpoint`], but it never saturates.
+    Transform,
+}
+
+/// Which parameter groups a SEQMAP fit estimates (`[fit_options] seqmap_estimate`). A
+/// group left out is held at its starting value — in a chain such as
+/// `method = [focei, seqmap]`, the preceding stage's estimate — so the forecast score moves
+/// only the rest. Parameters FIXed in the model stay fixed either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SeqMapEstimate {
+    /// The fixed effects: structural parameters and covariate effects.
+    pub theta: bool,
+    /// The between-subject variances and covariances.
+    pub omega: bool,
+    /// The residual error parameters.
+    pub sigma: bool,
+}
+
+impl SeqMapEstimate {
+    /// Every group (`seqmap_estimate = all`), the default.
+    pub const ALL: Self = Self { theta: true, omega: true, sigma: true };
+}
+
+impl Default for SeqMapEstimate {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// A fixed residual error, given a priori, that scores SEQMAP forecasts in place of the
+/// model's estimated `σ` (`[fit_options] seqmap_assay_error`).
+///
+/// Its variance is `R(x) = (prop·x)² + add²`, evaluated where
+/// [`FitOptions::seqmap_variance`] says. The model's own `σ` still weights the
+/// sequential MAP fits, so it no longer also sets the scale of the score — the job that
+/// pulls an estimated `σ` up towards the size of the forecast errors.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SeqMapAssayError {
+    /// Proportional standard deviation, as a fraction of the concentration (`0.05` = 5%).
+    pub prop: f64,
+    /// Additive standard deviation, in the units of `DV`.
+    pub add: f64,
+}
+
+impl SeqMapAssayError {
+    /// The scoring variance at concentration `x`: `(prop·x)² + add²`.
+    pub fn variance(&self, x: f64) -> f64 {
+        let p = self.prop * x;
+        p * p + self.add * self.add
+    }
+}
+
 /// Options for fit()
 #[derive(Debug, Clone)]
 pub struct FitOptions {
@@ -10166,6 +10277,30 @@ pub struct FitOptions {
     /// have known. Default `false`: covariates are used as recorded, as in FOCEI and
     /// PsN `proseval`.
     pub seqmap_censor_covariates: bool,
+    /// Where [`EstimationMethod::SeqMap`] evaluates the residual variance that scores
+    /// each forecast. Default [`SeqMapVariance::Observation`].
+    pub seqmap_variance: SeqMapVariance,
+    /// A fixed residual error that scores [`EstimationMethod::SeqMap`] forecasts instead
+    /// of the model's estimated `σ` (`seqmap_assay_error = combined(PROP, ADD)`). Default
+    /// `None`: the model's own residual error scores them.
+    pub seqmap_assay_error: Option<SeqMapAssayError>,
+    /// Weight `w` of the FOCEI `−2 ln L` in a hybrid [`EstimationMethod::SeqMap`]
+    /// objective, `w·(−2 ln L) + (1 − w)·(forecast score)` (`seqmap_likelihood_weight`).
+    /// In `[0, 1]`; default `0.0`, the pure forecast score.
+    pub seqmap_likelihood_weight: f64,
+    /// Whether [`EstimationMethod::SeqMap`] scores each forecast against its linearized
+    /// **posterior-predictive** variance `R + J·Σ_<k·Jᵀ` rather than the residual
+    /// variance `R` alone (`seqmap_predictive_variance = true`). `J = ∂f/∂η` at the
+    /// forecast's `η̂_<k`, and `Σ_<k` is the linearized posterior covariance of `η` given
+    /// the earlier groups (`Ω` for the first); with IOV both run over the stacked `η` and
+    /// per-occasion `κ`. The added term is the forecast's own uncertainty about the random
+    /// effects, which `R` alone leaves for `σ` to absorb. Default `false`.
+    /// Not available with [`SeqMapVariance::Transform`].
+    pub seqmap_predictive_variance: bool,
+    /// Which parameter groups [`EstimationMethod::SeqMap`] estimates; the others are held
+    /// at their starting values (`seqmap_estimate = omega, sigma`). Chained after FOCEI
+    /// (`method = [focei, seqmap]`) a held group keeps FOCEI's estimates. Default: all.
+    pub seqmap_estimate: SeqMapEstimate,
     /// L2 (weight-decay) regularization strength for `[covariate_nn]` weights
     /// (NN-only). Adds `nn_l2_lambda · Σ wᵢ²` over the network **weight** blocks
     /// (biases excluded) to the population objective the optimizer minimizes,
@@ -10682,6 +10817,11 @@ impl Default for FitOptions {
             gn_lambda: 0.01,
             seqmap_group: SeqMapGroup::Obs,
             seqmap_censor_covariates: false,
+            seqmap_variance: SeqMapVariance::Observation,
+            seqmap_assay_error: None,
+            seqmap_likelihood_weight: 0.0,
+            seqmap_predictive_variance: false,
+            seqmap_estimate: SeqMapEstimate::ALL,
             sir: false,
             sir_samples: 1000,
             sir_resamples: 250,
@@ -11195,9 +11335,12 @@ pub enum EstimationMethod {
     /// ([`FitOptions::seqmap_group`]). Group `k` is scored on the *forecast* made from the
     /// MAP estimate `η̂_<k` fitted to groups `1…k−1` only (`η̂ = 0` for the first group):
     ///
-    /// `OFV = Σᵢ Σₖ Σ_{j∈k} [ ln Rᵢⱼ + (yᵢⱼ − fᵢⱼ(η̂ᵢ,<k))² / Rᵢⱼ ]`
+    /// `OFV = Σᵢ Σₖ Σ_{j∈k} [ ln Rᵢⱼ(yᵢⱼ) + (yᵢⱼ − fᵢⱼ(η̂ᵢ,<k))² / Rᵢⱼ(yᵢⱼ) ]`
     ///
-    /// with `R` evaluated at `η̂_<k`. There is no `η` prior or `log|H|` term: every
+    /// with the residual variance `R` evaluated at the observation `y` by default, so a
+    /// forecast cannot lower its penalty by inflating its own variance
+    /// ([`FitOptions::seqmap_variance`] selects `R(f)` instead). There is no `η` prior or
+    /// `log|H|` term: every
     /// observation is scored out of sample, so it is the forecast error itself that keeps
     /// `Ω` from inflating. θ and Ω are tuned for the accuracy of sequential point
     /// forecasts — the estimation counterpart of PsN `proseval` / mipdeval.
@@ -12065,6 +12208,11 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_ftol",
             "seqmap_group",
             "seqmap_censor_covariates",
+            "seqmap_variance",
+            "seqmap_assay_error",
+            "seqmap_likelihood_weight",
+            "seqmap_predictive_variance",
+            "seqmap_estimate",
         ],
     }
 }

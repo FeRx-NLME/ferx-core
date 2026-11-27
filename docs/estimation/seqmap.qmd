@@ -17,13 +17,201 @@ default). Group `k` is scored on the forecast made from the MAP estimate `η̂_<
 to groups `1 … k−1` only — and the first group on the population prediction, `η = 0`:
 
 ```
-OFV = Σᵢ Σₖ Σ_{j ∈ group k}  [ ln Rᵢⱼ + (yᵢⱼ − fᵢⱼ(η̂ᵢ,<k))² / Rᵢⱼ ]
+OFV = Σᵢ Σₖ Σ_{j ∈ group k}  [ ln Rᵢⱼ(yᵢⱼ) + (yᵢⱼ − fᵢⱼ(η̂ᵢ,<k))² / Rᵢⱼ(yᵢⱼ) ]
 ```
 
-`R` is the residual variance at the forecast (interaction semantics, as in the
-clinical MAP fit). It is the estimation-time counterpart of PsN `proseval` and the
-mipdeval R package: the forecasts SEQMAP scores are exactly the iterative predictions
-those tools report, at the current parameter estimates.
+`R(y)` is the residual variance of the error model evaluated at the **observed**
+concentration — e.g. `(σ_prop·y)² + σ_add²` for a combined error. The MAP fits that
+produce `η̂_<k` are ordinary clinical MAP fits (variance at the prediction).
+`seqmap_variance = forecast` scores at the forecast, `R(f)`, instead, and `midpoint`,
+`average` and `transform` replace the squared-error part with one that is symmetric in over- and
+under-prediction — see below.
+
+SEQMAP is the estimation-time counterpart of PsN `proseval` and the mipdeval R package:
+the forecasts it scores are exactly the iterative predictions those tools report, at
+the current parameter estimates.
+
+## Why the variance is evaluated at the observation {#why-the-variance-is-evaluated-at-the-observation}
+
+Scoring each forecast against the variance at the *forecast*, `R(f)` — the FOCEI
+convention — lets the forecast move its own yardstick. With a proportional or combined
+error, `R(f)` grows with `f`, so over-predicting a sample that will be missed anyway
+widens the variance the miss is judged against. At an observed 10 mg/L with
+`σ_prop = 0.25`, `σ_add = 0.91`, a forecast of 15 scores `ln R + e²/R = 4.4` while a
+forecast of 5 — the same miss — scores 11.3. An optimizer can then lower the objective by
+biasing the forecasts upward rather than making them more accurate, and on real TDM data
+it did. `R(y)` is fixed by the data: both misses score 5.5, and the only way to lower
+`(y − f)²/R(y)` is to forecast closer.
+
+`seqmap_variance = forecast` restores the `R(f)` score, for comparing the two
+conventions; it is not the default because of the incentive above.
+
+The `ln R(y)` term depends on σ alone. Its only job is to stop σ from growing without
+bound — without it, a large enough σ makes every error unsurprising. With σ FIXed it is
+a constant, and the objective is a weighted sum of squared forecast errors.
+
+## Symmetric scores: `midpoint`, `average` and `transform` {#symmetric-scores}
+
+`R(y)` stops the forecast from moving its yardstick, but it is lopsided the other way.
+With a proportional error its penalty is `(1 − f/y)²/σ²` in ratio terms, and a forecast
+far *below* the observation can never push that past `1/σ²`: under-predicting a peak is
+cheap, over-predicting a trough is not. On held-out infliximab patients an `R(y)` fit
+under-predicted concentrations above 30 mg/L by 46%. `R(f)` is the mirror image — its
+penalty `(1 − y/f)²/σ²` caps the cost of *over*-predicting — and over-predicted troughs.
+
+Three scores cost a miss by a factor `r` the same in either direction:
+
+| `seqmap_variance` | Per-row score |
+|---|---|
+| `midpoint` | `ln R(y) + (y − f)² / R((y + f)/2)` |
+| `average` | `ln R(y) + (y − f)² / [(R(y) + R(f))/2]` |
+| `transform` | `ln R(y) + d²`, `d = ∫_f^y dx / √R(x)` |
+
+- **`midpoint`** judges the miss against the variance at the concentration halfway
+  between observation and forecast. Under a proportional error the residual SD is
+  proportional to concentration, so this is the MPE that divides by `(DV + IPRED)/2`,
+  squared and over `σ²`. The penalty is `4/σ² · ((r − 1)/(r + 1))²`, which saturates at
+  `4/σ²`: a 10-fold miss costs little more than a 4-fold one.
+- **`average`** judges it against the mean of the variances at the observation and at
+  the forecast. The mean of the variances is never below the variance at the mean, so
+  the penalty is smaller: `2/σ² · (r − 1)²/(1 + r²)` under a proportional error, which
+  saturates at `2/σ²`. In MPE terms it divides by the root-mean-square of DV and IPRED
+  rather than their mean.
+- **`transform`** is the exact version — the midpoint rule is its one-node
+  approximation. `d` is the miss measured in residual standard deviations along the way
+  from `f` to `y`; for a combined error it is
+  `[asinh(σ_prop·y/σ_add) − asinh(σ_prop·f/σ_add)] / σ_prop`, which is a log error where
+  the proportional part dominates and a plain error where the additive one does. It
+  never saturates. The score is the `−2 ln L` of a transform-both-sides model, with
+  `ln R(y)` as the Jacobian.
+
+All three keep the log term at `ln R(y)`, so the forecast cannot move it. σ still enters the
+squared-error part, so FIX σ (e.g. at the FOCEI estimate) to keep the score's weighting
+from being tuned along with the forecasts.
+
+## Assay error and hybrid objective {#assay-error-and-hybrid-objective}
+
+An estimated σ does two jobs in SEQMAP: it weights each patient's earlier samples against
+the prior in the MAP fits, and it is the scale of the score. Two options take the second
+job away from it.
+
+**`seqmap_assay_error = combined(PROP, ADD)`** scores every forecast with a fixed
+variance `R(x) = (PROP·x)² + ADD²` given a priori, in place of the model's. `PROP` is a
+fraction of the concentration (`0.05` = 5%) and `ADD` is in `DV` units, both standard
+deviations; `proportional(PROP)` and `additive(ADD)` set one. `seqmap_variance` still
+says where `R` is evaluated. The model's σ is still estimated, but only the MAP fits
+read it, so it is tuned for how much the MAP should trust the samples, not for the size
+of the forecast errors. The first group's score (the a-priori forecast, no MAP fit) does
+not depend on σ at all. Forecasts then constrain σ and Ω mostly through their ratio,
+so their overall level is only weakly determined; combine with the hybrid objective to
+pin it.
+
+**`seqmap_likelihood_weight = w`** minimises
+
+```
+OFV = (1 − w)·(forecast score) + w·(FOCEI −2 ln L)
+```
+
+The likelihood term holds σ and Ω where the data put them; the forecast term moves the
+estimates in the directions forecasts care about. `w = 0` (the default) is pure SEQMAP;
+`w = 1` is the FOCEI objective, minimised by BOBYQA. The likelihood is FOCEI's own
+marginal, with its own full-data EBE solve at every evaluation (warm-started, and cold
+for the restart checks) — cheap next to the forecast term's one MAP fit per group. The
+OFV is still not a likelihood.
+
+`w` weights the two terms' *values*, so what it means depends on their sizes. Scored with
+the model's σ, both sum `ln R + e²/R`-type terms over the samples and come out similar
+(infliximab train set, at the `w = 0.5` estimates: score 546, `−2 ln L` 526), so `w = 0.5`
+weights them about equally. Scored with an assay error much smaller than the forecast
+errors, the score is far larger — 10,169 against 549 for the same data with a 5% + 0.1
+assay error — and `w = 0.5` is then almost all forecast score. Compare the two terms'
+sizes (both are in `FitResult$seqmap`, and in the verbose log) before choosing `w`.
+
+The two options combine: the assay error sets the shape of the score, and the
+likelihood term holds σ and Ω.
+
+## Posterior-predictive variance {#posterior-predictive-variance}
+
+`seqmap_predictive_variance = true` scores each forecast against the variance of the
+forecast itself, not just the residual error:
+
+```
+V_j = R_j + J_j · Σ_<k · J_jᵀ
+```
+
+- `J_j = ∂f_j/∂η` at the forecast's `η̂_<k` (with IOV, over η and every occasion's κ; see
+  [inter-occasion variability](#inter-occasion-variability));
+- `Σ_<k` is the linearized posterior covariance of `η` given the earlier groups,
+  `Σ = Ω − Ω·J_pᵀ·(J_p·Ω·J_pᵀ + R_p)⁻¹·J_p·Ω` over the past samples `p`, with `R_p` the
+  model's residual variance at their predictions (the variance their MAP fit used). The
+  first group has no past samples, so `Σ = Ω`: the a-priori forecast is scored against
+  the full between-subject spread.
+
+`V` replaces `R` everywhere the score uses it — in the log term and as the scale of the
+squared error — under `observation`, `forecast`, `midpoint` and `average`. With
+`seqmap_variance = forecast` the score is the linearized posterior-predictive density
+`N(f, R(f) + J·Σ·Jᵀ)`. Not available with `transform`. With an
+[assay error](#assay-error-and-hybrid-objective), `R` is the assay's.
+
+Why: without it, the only variance in the score is `R`, so σ has to cover both the
+residual error and the uncertainty in `η̂_<k` — largest for the a-priori forecast, which
+carries all of the between-subject variability. The added term carries that uncertainty
+explicitly, which leaves σ to the residual error and restores the job FOCEI's
+`log|ΩH|` term does (next section).
+
+Samples forecast together (`seqmap_group = dose` or a column) are scored one by one
+against their own `V_j`; the correlation `J·Σ·Jᵀ` puts between them is ignored. Each
+forecast costs one Jacobian `∂f/∂η` on top of its MAP fit — exact where the model's
+sensitivities are, central differences otherwise.
+
+## Re-estimating only some parameters {#variance-re-estimation}
+
+```
+[fit_options]
+  method          = [focei, seqmap]
+  seqmap_variance = transform
+  seqmap_estimate = omega, sigma     # or: omega
+```
+
+FOCEI estimates every parameter. SEQMAP then starts from those estimates and re-estimates
+only the groups `seqmap_estimate` names — `theta`, `omega`, `sigma`, or `all` (the
+default) — holding the others at FOCEI's values. Parameters FIXed in the model stay fixed.
+
+- `omega, sigma` holds every θ — structural parameters and covariate effects alike. The
+  idea: the likelihood is a good judge of the typical values, while the variance
+  parameters set how far each MAP forecast moves away from them, which is what
+  forecasting cares about. With σ estimated, though, the forecast score still pulls σ
+  towards the size of the forecast errors and Ω rises with it (see
+  [what the estimates mean](#what-the-estimates-mean)).
+- `omega` holds σ at FOCEI's estimate too, so the forecast score sets only the
+  between-subject variability — and with it the shrinkage of each MAP forecast. A σ FIX in
+  the model file would not do this in a chain: it would fix σ in the FOCEI stage as well.
+
+The reported held groups are FOCEI's, bit for bit; the estimated groups and the OFV are
+SEQMAP's. Without a chain, the held groups stay at the model file's initial estimates.
+
+## Inter-occasion variability {#inter-occasion-variability}
+
+A model with `kappa` random effects ([IOV](../model-file/iov.qmd)) is forecast the way MIPD
+treats a new occasion. Each sequential MAP fit estimates the subject's η together with a κ
+for every occasion its earlier samples reach. The forecast then runs each record under its
+own occasion's κ̂, matched by occasion label. An occasion the earlier samples have not
+reached yet — the first sample after an occasion boundary — is forecast at κ = 0, its prior
+mean, and its κ is estimated once its own samples become earlier groups.
+
+`seqmap_estimate = omega` re-estimates the κ variances along with Ω. The `-seqmap.csv` table
+reports `η̂_<k` only, not κ̂.
+
+With [`seqmap_predictive_variance`](#posterior-predictive-variance) the posterior covers the
+stacked `[η, κ₁, …, κ_K]`, one κ per occasion of the subject, with prior
+`blkdiag(Ω, Ω_IOV, …, Ω_IOV)` — the linearization FOCEI's IOV likelihood uses. A κ the
+earlier samples inform is narrowed by them; the κ of an occasion they have not reached keeps
+its full `Ω_IOV`, so the first forecast into a new occasion carries the whole
+inter-occasion spread.
+
+Validated against a model with a separate η per occasion, each with the κ variance and
+switched by `TIME`. That is the same model, and SEQMAP forecasts and scores every
+observation the same under both, with and without `seqmap_predictive_variance`.
 
 ## Why there is no η term
 
@@ -37,24 +225,33 @@ ignores them and also forecasts worse. The forecast error alone pins the shrinka
 Adding FOCEI's `η` terms back would only pull `Ω` towards zero: on their own they are
 smallest at `Ω = 0`.
 
-Without the `η` terms SEQMAP is not a decomposition of the marginal likelihood. (The
-chain rule `p(y₁, y₂) = p(y₁)·p(y₂ | y₁)` makes the *full predictive* version — forecast
-variance `R + C·H⁻¹·Cᵀ` — essentially FOCEI again.) SEQMAP deliberately judges each
-forecast as a clinician uses it: as a point prediction, taken at face value.
+Without the `η` terms the default score is not a decomposition of the marginal
+likelihood: it judges each forecast as a clinician uses it, as a point prediction taken
+at face value. The chain rule `p(y) = Πₖ p(y_k | y_<k)` says where the terms went. The
+marginal likelihood *is* a product of one-step-ahead forecast densities, each with the
+forecast's own variance `R + J·Σ_<k·Jᵀ` — there the `η` terms are spread over the steps
+as that extra variance, not added as a separate penalty. That is what
+[`seqmap_predictive_variance`](#posterior-predictive-variance) adds back. With
+`seqmap_variance = forecast`, one-sample groups and a model linear in `η` with an additive
+error, it reproduces FOCEI's `−2 ln L` exactly; for a nonlinear model the forecasts are
+still made from point estimates `η̂_<k`, so it remains a forecast score.
 
 ## What the estimates mean
 
 - **θ** — the typical values that, together with the MAP updates, forecast best. The
   first group is the a-priori prediction, so θ is pulled towards the best *population*
   prediction.
-- **Ω and σ** — forecast accuracy pins only the *ratio* `Ω/σ²`, which is what sets
-  the MAP shrinkage. With σ estimated, σ² settles near the mean squared forecast error,
-  which is larger than the assay error, and Ω scales up with it. The pair is right for
-  dosing with exactly this model, but Ω is not a between-subject variance you can
-  simulate a population from.
-- **FIX σ** (to an assay error or a FOCEI estimate) to keep Ω on a
-  between-subject-variability scale: σ then fixes the MAP weighting and Ω is the
-  shrinkage that forecasts best at that σ.
+- **Ω and σ** — forecast accuracy mostly pins the *ratio* `Ω/σ²`, which sets the MAP
+  shrinkage. (Not only the ratio: the MAP fit's `ln R` term does not scale with σ, so
+  multiplying σ by 1.6 and Ω by 1.6² moved the median pediatric vancomycin forecast by
+  4.4% and worsened their RMSE.) With σ estimated, σ also sets the scale of the score,
+  and `ln R + e²/R` is smallest when `R` matches the squared forecast error — which
+  includes the uncertainty in each patient's `η̂`, so it is larger than the residual
+  error. σ is pulled up towards it and Ω follows. The pair is then not a
+  between-subject variance you can simulate a population from.
+- **Separate the two jobs.** FIX σ (at a FOCEI estimate), score with a fixed
+  [assay error](#assay-error-and-hybrid-objective), or weight in the likelihood with
+  a [hybrid objective](#assay-error-and-hybrid-objective).
 
 An `η` that no forecast depends on leaves the objective flat in its `ω`. After the fit,
 each free `ω` is moved by about 20%; one that leaves the OFV unchanged is named in a
@@ -67,16 +264,35 @@ warning, since its estimate is arbitrary.
   method                   = seqmap
   seqmap_group             = obs      # obs | dose | <column name>
   seqmap_censor_covariates = false
+  seqmap_variance          = observation   # observation | forecast | midpoint | average | transform
+  seqmap_assay_error       = none     # none | combined(PROP, ADD) | proportional(PROP) | additive(ADD)
+  seqmap_likelihood_weight = 0        # w in [0, 1]
+  seqmap_predictive_variance = false
+  seqmap_estimate          = all      # all | theta, omega, sigma (any subset)
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
 | `seqmap_group` | `obs` | `obs`: every sample is its own group. `dose`: one group per dosing interval that contains a sample — a peak and trough from one interval are forecast together, as they are used together at the bedside. A trough drawn at the time of the next dose belongs to the interval it closes. Any other value names a data column; samples with equal values share a group. |
 | `seqmap_censor_covariates` | `false` | `true` hides covariate values recorded after each forecast's cut-off — the last sample its MAP fit used — and carries the value at the cut-off forward instead, so a forecast sees only what a clinician would have known. Use it for strict prospective realism (as mipdeval does by default); leave it off to use covariates as recorded, as FOCEI and PsN `proseval` do. |
+| `seqmap_variance` | `observation` | Where the variance scoring each forecast is evaluated: `observation` (`R(y)`), `forecast` (`R(f)`), `midpoint` (`R((y + f)/2)`), `average` (`(R(y) + R(f))/2`) or `transform` (the miss integrated over `1/√R`). See [why the default is the observation](#why-the-variance-is-evaluated-at-the-observation) and [symmetric scores](#symmetric-scores). The MAP fits use `R(f)` whichever is chosen. |
+| `seqmap_assay_error` | `none` | A fixed residual error (standard deviations; `PROP` a fraction, `ADD` in `DV` units) that scores the forecasts instead of the model's σ. The MAP fits keep the model's σ. Refused for a model with more than one residual error model. See [assay error](#assay-error-and-hybrid-objective). |
+| `seqmap_likelihood_weight` | `0` | Weight `w` of the FOCEI `−2 ln L` in the objective `(1 − w)·score + w·(−2 ln L)`. See [hybrid objective](#assay-error-and-hybrid-objective). |
+| `seqmap_predictive_variance` | `false` | `true` adds each forecast's own variance `J·Σ_<k·Jᵀ` to the `R` that scores it. Refused with `seqmap_variance = transform`. See [posterior-predictive variance](#posterior-predictive-variance). |
+| `seqmap_estimate` | `all` | The parameter groups SEQMAP estimates: `all`, or any of `theta`, `omega`, `sigma` (comma-separated). The others are held at their starting values — the preceding stage's estimates in a chain such as `method = [focei, seqmap]`. See [re-estimating only some parameters](#variance-re-estimation). |
 
 `maxiter`, `optimizer` (`auto` or `bobyqa`), `outer_xtol`, `outer_ftol` and the
 `inner_*` options apply as for FOCEI. `maxiter = 0` evaluates the objective at the
 initial estimates.
+
+BOBYQA's own stopping rule is not trusted on its own. Its `outer_ftol` is relative, and
+the objective it sees is slightly noisy, because each evaluation warm-starts the MAP fits
+from the previous one. On a large dataset it can stop, reporting success, while the
+objective is still falling. So when a BOBYQA run stops, SEQMAP restarts it from the best
+point found. Each restart is judged by a cold, deterministic evaluation of the objective.
+The fit is reported converged only when a restart lowers that objective by less than 0.1.
+At most 10 runs share the `maxiter` evaluation budget. Running out of budget, or still
+improving after 10 runs, is reported as not converged, with a warning.
 
 ## Output
 
@@ -87,22 +303,27 @@ EBEs — the CLI writes `{model}-seqmap.csv`, one row per observation:
 |---|---|
 | `GROUP` | 1-based group; `1` is the a-priori forecast |
 | `FORECAST_IPRED` | the forecast `f(η̂_<k)` the observation was scored on |
-| `OFV_TERM` | its `ln R + (y − f)²/R`; the column sums to the OFV |
+| `OFV_TERM` | its score under `seqmap_variance` (e.g. `ln R(y) + (y − f)²/R(y)` by default); the column sums to the forecast score, which is the OFV unless `seqmap_likelihood_weight > 0` |
 | one column per `η` | the `η̂_<k` the group was forecast from (zeros in group 1) |
 
-From R or Rust the same table is `FitResult$seqmap`.
+From R or Rust the same table is `FitResult$seqmap`, which also carries the forecast
+`score`, the `neg2ll` of a hybrid fit, and the `assay_error`, `likelihood_weight` and
+`predictive_variance` the fit ran under.
 
 ## Limitations
 
-- **Not a likelihood.** Likelihood-ratio tests and AIC do not apply to the OFV, and no
-  covariance step or SIR is run, so there are no standard errors yet.
+- **Not a likelihood.** Likelihood-ratio tests do not apply to the OFV, AIC and BIC are
+  not reported (`null` in the fit YAML), and no covariance step or SIR is run, so there
+  are no standard errors yet.
 - **Cost.** Each evaluation solves one MAP per group per subject — about `K` times a
   FOCEI inner loop for `K` groups — with BOBYQA as the outer optimizer. Chain
-  `methods = [focei, seqmap]` to start from the FOCEI estimates.
-- **Scope.** Refused with `E_SEQMAP_UNSUPPORTED`: inter-occasion variability, nested
+  `method = [focei, seqmap]` to start from the FOCEI estimates.
+- **Scope.** Refused with `E_SEQMAP_UNSUPPORTED`: nested
   levels, mixtures, non-Gaussian endpoints, `[diffusion]`, correlated residual errors
   (`block_sigma` / `correlation`), FREM, `bloq_method = m3`, `nn_l2` / `nn_smooth`,
-  and any optimizer other than `auto` / `bobyqa`.
+  any optimizer other than `auto` / `bobyqa`, `seqmap_assay_error` on a model with
+  more than one residual error model, and `seqmap_predictive_variance` with
+  `seqmap_variance = transform`.
 
 ## Validation
 

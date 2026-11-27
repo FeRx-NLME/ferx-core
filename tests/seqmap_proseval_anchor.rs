@@ -132,6 +132,9 @@ fn seqmap_table_sums_to_the_reported_ofv() {
         ferx_core::CovarianceStatus::NotRequested,
         "a step that never runs is not a failed one"
     );
+    // Not a likelihood: no information criterion, by any convention.
+    assert!(fit.aic.is_none() && fit.bic.is_none(), "{:?} {:?}", fit.aic, fit.bic);
+    assert!(ferx_core::bic(&fit, ferx_core::BicType::Mixed).is_nan());
 
     // The standalone post-hoc steps score the FOCE marginal, which SEQMAP did not
     // minimise: both refuse, naming the step.

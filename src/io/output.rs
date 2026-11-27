@@ -1189,6 +1189,9 @@ fn ic_unavailable_line(result: &FitResult) -> &'static str {
             "AIC/BIC: n/a \u{2014} the SAEM objective is not a likelihood; set saem_ofv = imp \
              (or agq/focei) for information criteria"
         }
+        _ if result.method == EstimationMethod::SeqMap => {
+            "AIC/BIC: n/a \u{2014} the SEQMAP objective is a forecast score, not a likelihood"
+        }
         _ => "AIC/BIC: n/a \u{2014} the fit reports no likelihood",
     }
 }
@@ -6515,6 +6518,45 @@ mod tests {
         assert!(md.contains("| CL | 2.0000 (10.0%)"), "{md}");
         assert!(md.contains("**OMEGA**"), "{md}");
         assert!(md.contains("**SIGMA**"), "{md}");
+    }
+
+    /// A SEQMAP fit has no information criterion (`aic`/`bic` are `None`): the console says
+    /// why in SEQMAP's own words, the YAML writes `null` and the comparison table `n/a`, while
+    /// the same fit with values prints both — so a writer that always or never skips them, or
+    /// a message that names the wrong estimator, reddens this.
+    #[test]
+    fn a_seqmap_fit_prints_no_information_criteria() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let with = crate::types::test_helpers::minimal_fit_result();
+        let mut without = with.clone();
+        without.method = EstimationMethod::SeqMap;
+        without.aic = None;
+        without.bic = None;
+        let yaml = |r: &FitResult, name: &str| {
+            let path = dir.path().join(name);
+            write_estimates_yaml(r, path.to_str().unwrap()).expect("yaml write");
+            std::fs::read_to_string(&path).expect("yaml read")
+        };
+
+        let (sum_with, sum_without) = (format_summary(&with), format_summary(&without));
+        assert!(sum_with.contains("AIC:  110.0000") && sum_with.contains("BIC:  115.0000"));
+        assert!(!sum_with.contains("SEQMAP"), "{sum_with}");
+        assert!(
+            sum_without.contains("AIC/BIC: n/a \u{2014} the SEQMAP objective is a forecast score")
+                && !sum_without.contains("AIC:  ")
+                && !sum_without.contains("no likelihood"),
+            "{sum_without}"
+        );
+        let (y_with, y_without) = (yaml(&with, "with.yaml"), yaml(&without, "without.yaml"));
+        assert!(y_with.contains("  aic: 110.") && y_with.contains("  bic: 115."), "{y_with}");
+        assert!(
+            y_without.contains("  aic: null") && y_without.contains("  bic: null"),
+            "{y_without}"
+        );
+        assert!(!y_without.contains("NaN"), "{y_without}");
+        let md = format_comparison(&[("a".into(), &with), ("b".into(), &without)]);
+        assert!(md.contains("| AIC | 110.0000 | n/a |"), "{md}");
+        assert!(md.contains("| BIC | 115.0000 | n/a |"), "{md}");
     }
 
     #[test]

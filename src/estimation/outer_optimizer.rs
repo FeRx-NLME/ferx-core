@@ -146,6 +146,9 @@ pub struct OuterResult {
     /// `EstimationMethod::Vi`; carried here so the chain dispatch lifts it onto
     /// `FitResult.vi` through the same generic path `bayes` uses.
     pub vi: Option<crate::types::ViResult>,
+    /// The forecast table of a `method = seqmap` run, built from the same cold evaluation
+    /// as its `ofv`; lifted onto `FitResult::seqmap`. `None` for every other estimator.
+    pub(crate) seqmap: Option<crate::types::SeqMapResult>,
     /// The fit's first evaluation, unguarded — the reference [`above_start_warning`] holds
     /// the reported objective against (#2461). `Some` for the NLopt and profiled loops
     /// (#2519). It is the **fit's** start: restart legs inherit it through [`RestartLeg`]
@@ -202,6 +205,7 @@ impl OuterResult {
             stationary_start: false,
             mixture_posteriors: None,
             vi: None,
+            seqmap: None,
             start_eval: None,
             mcem_lowest_objective: None,
             mcem_objective_trail: None,

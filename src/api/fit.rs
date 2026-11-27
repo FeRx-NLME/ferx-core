@@ -2737,9 +2737,12 @@ fn fit_inner(
                 crate::estimation::vi::run_vi(model, population, &stage_params, &stage_opts)
                     .map_err(EngineError::uncoded)?
             }
-            EstimationMethod::SeqMap => {
-                crate::estimation::seqmap::run_seqmap(model, population, &stage_params, &stage_opts)
-            }
+            EstimationMethod::SeqMap => crate::estimation::seqmap::run_seqmap(
+                model,
+                population,
+                &stage_params,
+                &stage_opts,
+            )?,
             // #1065: a `profile`d block takes its own outer loop over the structural
             // parameters; `check_profiled_levels` has refused every method but foce, focei
             // and laplace at one node. A run that did not leave its start is probed
@@ -2763,22 +2766,9 @@ fn fit_inner(
             vi_result = stage_result.vi.clone();
             vi_stage_idx = Some(stage_idx);
         }
-        // `run_seqmap` reports a cold evaluation at its estimates; re-running it cold
-        // here is deterministic, so the table's terms sum to the stage's OFV.
         // A later estimating stage replaces it; an evaluation-only readout does not.
         if !eval_only_methods.contains(&method) {
-            seqmap_result = if matches!(method, EstimationMethod::SeqMap) {
-                crate::estimation::seqmap::evaluate_cold(
-                    model,
-                    population,
-                    &stage_result.params,
-                    &stage_opts,
-                )
-                .ok()
-                .map(|(_, table)| table)
-            } else {
-                None
-            };
+            seqmap_result = stage_result.seqmap.clone();
         }
         stage_params = stage_result.params.clone();
         total_iterations += stage_result.n_iterations;
@@ -3139,6 +3129,8 @@ fn fit_inner(
     // reported objective (FOCE/Laplace, IS, AGQ) is a likelihood and they are built from it.
     let ic_ofv: Option<f64> = match &saem_objective {
         Some(o) if o.kind == SaemOfv::Saem => None,
+        // SEQMAP's objective is a sum of forecast scores, not −2 log L: no criterion either.
+        _ if final_method == EstimationMethod::SeqMap => None,
         _ => Some(ofv_data),
     };
     // A non-finite value (a VI fit with no objective, a record-free BIC) is `None` too: one
