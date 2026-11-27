@@ -3545,6 +3545,7 @@ pub ferx_core::types::FitOptions::impmap_seed: core::option::Option<u64>
 pub ferx_core::types::FitOptions::impmap_sobol: bool
 pub ferx_core::types::FitOptions::impmap_trace: bool
 pub ferx_core::types::FitOptions::inits_from_nca: core::option::Option<ferx_core::suggest_start::NcaInit>
+pub ferx_core::types::FitOptions::inner_kick: bool
 pub ferx_core::types::FitOptions::inner_maxiter: usize
 pub ferx_core::types::FitOptions::inner_optimizer: ferx_core::InnerOptimizer
 pub ferx_core::types::FitOptions::inner_restarts: usize
@@ -3574,6 +3575,7 @@ pub ferx_core::types::FitOptions::ode_abstol: f64
 pub ferx_core::types::FitOptions::ode_auto_switch: bool
 pub ferx_core::types::FitOptions::ode_max_steps: usize
 pub ferx_core::types::FitOptions::ode_method: ferx_core::ode::OdeMethod
+pub ferx_core::types::FitOptions::ode_ofv_check: bool
 pub ferx_core::types::FitOptions::ode_reltol: f64
 pub ferx_core::types::FitOptions::ode_stiff_abort_after: core::option::Option<u32>
 pub ferx_core::types::FitOptions::optimizer: ferx_core::Optimizer
@@ -3743,6 +3745,7 @@ pub ferx_core::types::FitResult::ode_linear_exact: bool
 pub ferx_core::types::FitResult::ofv: f64
 pub ferx_core::types::FitResult::ofv_data: f64
 pub ferx_core::types::FitResult::ofv_prior: f64
+pub ferx_core::types::FitResult::ofv_settlement_wall_time_secs: f64
 pub ferx_core::types::FitResult::omega: nalgebra::base::alias::DMatrix<f64>
 pub ferx_core::types::FitResult::omega_fixed: alloc::vec::Vec<bool>
 pub ferx_core::types::FitResult::omega_init: nalgebra::base::alias::DMatrix<f64>
@@ -3797,6 +3800,7 @@ pub ferx_core::types::FitResult::sir_seed: core::option::Option<u64>
 pub ferx_core::types::FitResult::sir_settings: core::option::Option<ferx_core::estimation::sir::SirSettings>
 pub ferx_core::types::FitResult::starts: alloc::vec::Vec<ferx_core::StartRecord>
 pub ferx_core::types::FitResult::stationary_start: bool
+pub ferx_core::types::FitResult::subject_results_wall_time_secs: f64
 pub ferx_core::types::FitResult::subjects: alloc::vec::Vec<ferx_core::SubjectResult>
 pub ferx_core::types::FitResult::theta: alloc::vec::Vec<f64>
 pub ferx_core::types::FitResult::theta_fixed: alloc::vec::Vec<bool>
@@ -5457,6 +5461,7 @@ pub ferx_core::FitOptions::impmap_seed: core::option::Option<u64>
 pub ferx_core::FitOptions::impmap_sobol: bool
 pub ferx_core::FitOptions::impmap_trace: bool
 pub ferx_core::FitOptions::inits_from_nca: core::option::Option<ferx_core::suggest_start::NcaInit>
+pub ferx_core::FitOptions::inner_kick: bool
 pub ferx_core::FitOptions::inner_maxiter: usize
 pub ferx_core::FitOptions::inner_optimizer: ferx_core::InnerOptimizer
 pub ferx_core::FitOptions::inner_restarts: usize
@@ -5486,6 +5491,7 @@ pub ferx_core::FitOptions::ode_abstol: f64
 pub ferx_core::FitOptions::ode_auto_switch: bool
 pub ferx_core::FitOptions::ode_max_steps: usize
 pub ferx_core::FitOptions::ode_method: ferx_core::ode::OdeMethod
+pub ferx_core::FitOptions::ode_ofv_check: bool
 pub ferx_core::FitOptions::ode_reltol: f64
 pub ferx_core::FitOptions::ode_stiff_abort_after: core::option::Option<u32>
 pub ferx_core::FitOptions::optimizer: ferx_core::Optimizer
@@ -5655,6 +5661,7 @@ pub ferx_core::FitResult::ode_linear_exact: bool
 pub ferx_core::FitResult::ofv: f64
 pub ferx_core::FitResult::ofv_data: f64
 pub ferx_core::FitResult::ofv_prior: f64
+pub ferx_core::FitResult::ofv_settlement_wall_time_secs: f64
 pub ferx_core::FitResult::omega: nalgebra::base::alias::DMatrix<f64>
 pub ferx_core::FitResult::omega_fixed: alloc::vec::Vec<bool>
 pub ferx_core::FitResult::omega_init: nalgebra::base::alias::DMatrix<f64>
@@ -5709,6 +5716,7 @@ pub ferx_core::FitResult::sir_seed: core::option::Option<u64>
 pub ferx_core::FitResult::sir_settings: core::option::Option<ferx_core::estimation::sir::SirSettings>
 pub ferx_core::FitResult::starts: alloc::vec::Vec<ferx_core::StartRecord>
 pub ferx_core::FitResult::stationary_start: bool
+pub ferx_core::FitResult::subject_results_wall_time_secs: f64
 pub ferx_core::FitResult::subjects: alloc::vec::Vec<ferx_core::SubjectResult>
 pub ferx_core::FitResult::theta: alloc::vec::Vec<f64>
 pub ferx_core::FitResult::theta_fixed: alloc::vec::Vec<bool>
@@ -6096,6 +6104,7 @@ pub ferx_core::SaemObjective::n_samples: core::option::Option<usize>
 pub struct ferx_core::ScoringSettings
 pub ferx_core::ScoringSettings::ebe_warm_start: bool
 pub ferx_core::ScoringSettings::gradient_method: ferx_core::GradientMethod
+pub ferx_core::ScoringSettings::inner_kick: bool
 pub ferx_core::ScoringSettings::inner_maxiter: usize
 pub ferx_core::ScoringSettings::inner_optimizer: ferx_core::InnerOptimizer
 pub ferx_core::ScoringSettings::inner_restarts: usize

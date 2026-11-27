@@ -8997,6 +8997,17 @@ pub struct FitResult {
     /// Hessian / SIR-fallback proposal construction), in seconds. `0.0` when
     /// the covariance step was not run (#713).
     pub covariance_wall_time_secs: f64,
+    /// Wall-clock time spent on the post-fit OFV tolerance check (`W_ODE_OFV_NOT_SETTLED`,
+    /// #2994), in seconds: two inner-loop passes over every subject, one a decade tighter.
+    /// `0.0` when it did not run (no ODE integration, `ode_ofv_check = false`, or out of scope)
+    /// and for a fit restored from a `.fitrx` bundle (#3157).
+    #[serde(default)]
+    pub ofv_settlement_wall_time_secs: f64,
+    /// Wall-clock time spent building the per-subject results (IPRED, PRED, the CWRES
+    /// linearisation) after the estimates, in seconds. `0.0` for a fit restored from a `.fitrx`
+    /// bundle (#3157).
+    #[serde(default)]
+    pub subject_results_wall_time_secs: f64,
     /// Model name (from the `.ferx` file or "Unnamed").
     pub model_name: String,
     /// ferx-core library version (from Cargo.toml at compile time).
@@ -9836,6 +9847,19 @@ pub struct FitOptions {
     /// unaffected — an alternate seed that reconverges to the same mode is not
     /// accepted — so `0` and the untriggered subjects stay bit-identical.
     pub inner_restarts: usize,
+    /// Restart every inner EBE solve from a small kick of each informative coordinate and keep a
+    /// lower mode (`[fit_options] inner_kick`, #3159). **Default `false`.** A clipped prediction
+    /// (`if (x - TH < 0) 0 else x - TH`) makes a second local minimum of a subject's individual
+    /// objective a barrier away from the first, which no descent from the first reaches; the
+    /// kicks do (at most 16 coordinates, two descents of at most 12 iterations each, per
+    /// subject and solve). A subject with one mode ends where it started. The search's solves
+    /// kick too: kicked in the final pass only, the #833 recovery reported the search's unkicked
+    /// EBEs, which score lower on OFV. The kicks run whether or not the model has a kink
+    /// (measured 2-20× on four fast ODE examples without one), so turn it on only for a model
+    /// with a clipped or thresholded prediction. It also turns on the stall escape: a stall at
+    /// ‖∇‖ ≥ 1 is checked by gradient sampling, and left along the valley when the sampled
+    /// gradients' hull excludes zero (off by default: a smooth ODE objective stalls there too).
+    pub inner_kick: bool,
     /// Size of the inner multi-start's quasi-random screen (`[fit_options] inner_screen`,
     /// default `100`; set `0` to disable, #2013). Runs inside the cold multi-start
     /// [`inner_restarts`](Self::inner_restarts) gates, before its per-coordinate scan, so it
@@ -9939,6 +9963,13 @@ pub struct FitOptions {
     /// Setting it to `false` restores one method per segment, chosen at its start. Copied onto
     /// `OdeSpec::solver_opts` via [`CompiledModel::sync_ode_solver_opts`].
     pub ode_auto_switch: bool,
+    /// Whether an ODE fit re-scores its OFV one decade tighter after the estimates and warns
+    /// with `W_ODE_OFV_NOT_SETTLED` when it moves (`[fit_options] ode_ofv_check`, #2994).
+    /// Default `true`. The check re-finds every subject's EBEs twice, so on a run that only
+    /// scores a model at given estimates (`maxiter = 0`) it can cost as much as the
+    /// evaluation. With `false` the fit says so (`W_ODE_OFV_SETTLEMENT_UNCHECKED`) instead of
+    /// leaving a silent gap. Read from the stage that owns the published OFV (#3157).
+    pub ode_ofv_check: bool,
     pub run_covariance_step: bool,
     /// When `true` (the default) and the model is in analytic-covariance scope, the
     /// covariance R-matrix is the **exact analytic Hessian** of the FOCE/FOCEI marginal
@@ -10755,6 +10786,7 @@ impl Default for FitOptions {
             // One Ω-scaled restart pass; only accepts a strictly-lower mode. See
             // `FitOptions::inner_restarts`.
             inner_restarts: 1,
+            inner_kick: false,
             // #2013; see `FitOptions::inner_screen`.
             inner_screen: 100,
             // #2095; see `FitOptions::inner_twin_seed`.
@@ -10767,6 +10799,7 @@ impl Default for FitOptions {
             ode_method: crate::ode::OdeMethod::Auto,
             ode_stiff_abort_after: None,
             ode_auto_switch: true,
+            ode_ofv_check: true,
             run_covariance_step: true,
             fd_hessian_step: 1e-2,
             fd_hessian_step_set: false,
@@ -11912,6 +11945,7 @@ pub(crate) fn ode_solver_keys() -> &'static [&'static str] {
         "ode_method",
         "ode_stiff_abort_after",
         "ode_auto_switch",
+        "ode_ofv_check",
     ]
 }
 
@@ -11981,6 +12015,7 @@ pub fn framework_keys() -> &'static [&'static str] {
         "ode_method",
         "ode_stiff_abort_after",
         "ode_auto_switch",
+        "ode_ofv_check",
         // Checkpoint / restart (#755): method-independent.
         "checkpoint",
         "checkpoint_interval_secs",
@@ -11996,6 +12031,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "inner_maxiter",
             "inner_tol",
             "inner_restarts",
+            "inner_kick",
             "inner_screen",
             "inner_twin_seed",
             "inner_optimizer",
@@ -12017,6 +12053,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "inner_maxiter",
             "inner_tol",
             "inner_restarts",
+            "inner_kick",
             "inner_screen",
             "inner_twin_seed",
             "inner_optimizer",
@@ -12039,6 +12076,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "inner_maxiter",
             "inner_tol",
             "inner_restarts",
+            "inner_kick",
             "inner_screen",
             "inner_twin_seed",
             "inner_optimizer",
@@ -12058,6 +12096,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "inner_maxiter",
             "inner_tol",
             "inner_restarts",
+            "inner_kick",
             "inner_screen",
             "inner_twin_seed",
             "inner_optimizer",
@@ -12069,6 +12108,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "inner_maxiter",
             "inner_tol",
             "inner_restarts",
+            "inner_kick",
             "inner_screen",
             "inner_twin_seed",
             "inner_optimizer",
