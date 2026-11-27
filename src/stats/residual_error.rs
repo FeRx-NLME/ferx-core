@@ -1,3 +1,4 @@
+use crate::cold_sort::ColdSort;
 use crate::stats::likelihood::SUBJECT_SENTINEL_NLL;
 use crate::types::{ErrorModel, ErrorSpec, ResidualCorrelation, SigmaType, Subject, SubjectResult};
 use nalgebra::DMatrix;
@@ -35,26 +36,153 @@ pub(crate) fn guard_variance(raw: f64) -> f64 {
     }
 }
 
-/// The `power(...)` exponent of sigma slot `slot` carried by a magnitude row
-/// (#1182), or `None` when the row carries none. An exponent of exactly `1`
-/// *is* returned: it is the proportional loading, and the value functions take
-/// the legacy arithmetic for it bit for bit (`scaled_loadings`), but the
-/// direct-θ derivative (taped by the adjoint through `RuvMagDerivProgram::eval_g` into
-/// `focei_kernel`'s loadings) still owes `∂R/∂p` there —
-/// a search starts every power candidate at `p = 1`, and a gradient that read
-/// `0` on the exponent axis at that point would never move it.
+/// The `power(...)` exponent of sigma slot `slot` carried by a magnitude row (#1182), or
+/// `None` when the row carries none. An exponent of exactly `1` *is* returned: it is the
+/// proportional loading and the value functions take the legacy arithmetic for it bit for
+/// bit (`scaled_loadings`), but the direct-θ derivative (taped by the adjoint through
+/// `RuvMagDerivProgram::eval_g` into `focei_kernel`'s loadings) still owes `∂R/∂p` there (a
+/// search starts every power candidate at `p = 1`; a zero gradient on the exponent axis
+/// there would never move it).
 ///
-/// The layout is [`crate::types::RuvMagnitude::eval_obs`]'s: a row of length
-/// `2·n_sigma` holds the multipliers in `[0, n_sigma)` and the exponents in
-/// `[n_sigma, 2·n_sigma)`; any shorter row is multipliers only. `n_sigma` is
-/// the flat global sigma count, which is what every caller passes as
-/// `sigma.len()`.
+/// Layout as [`crate::types::RuvMagnitude::eval_obs`]: a row of length `2·n_sigma` holds the
+/// multipliers in `[0, n_sigma)` and the exponents in `[n_sigma, 2·n_sigma)`; a shorter row is
+/// multipliers only. `n_sigma` is the flat global sigma count (`sigma.len()`).
 #[inline]
 pub(crate) fn slot_exponent(mult: &[f64], n_sigma: usize, slot: usize) -> Option<f64> {
-    if n_sigma == 0 || mult.len() != 2 * n_sigma {
+    if n_sigma == 0 || mult.len() < 2 * n_sigma {
         return None;
     }
     mult.get(n_sigma + slot).copied()
+}
+
+/// One instruction of a magnitude that reads the prediction (#3121): a postfix program
+/// over `f` whose operands are the expression's prediction-free subtrees, each evaluated
+/// per observation by the ordinary magnitude machinery and stored as the `Push` argument.
+///
+/// A row carrying such a slot is `[multipliers | exponents | tail]`, the tail holding, for
+/// every sigma slot in order, `len` then `len` pairs `(code, arg)` (`len = 0` for a slot
+/// that does not read `f`). The program rides the row, so every consumer that already
+/// receives the row reads it — no new argument anywhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FOp {
+    /// Push the pair's argument (a precomputed prediction-free value).
+    Push,
+    /// Push `f`, the prediction the residual is scored against.
+    F,
+    /// Push `exp(f)`: the natural-scale prediction under LTBS, where `f` is its log.
+    ExpF,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Exp,
+    /// `ln(max(x, 1e-30))`, as the model language's `log`.
+    Ln,
+    /// `sqrt(max(x, 0))`, as the model language's `sqrt`.
+    Sqrt,
+    Abs,
+    InvLogit,
+}
+
+impl FOp {
+    const ALL: [FOp; 13] = [
+        FOp::Push,
+        FOp::F,
+        FOp::ExpF,
+        FOp::Add,
+        FOp::Sub,
+        FOp::Mul,
+        FOp::Div,
+        FOp::Pow,
+        FOp::Exp,
+        FOp::Ln,
+        FOp::Sqrt,
+        FOp::Abs,
+        FOp::InvLogit,
+    ];
+
+    /// The code a row stores this op as.
+    pub(crate) fn code(self) -> f64 {
+        Self::ALL.iter().position(|&o| o == self).expect("FOp::ALL lists every op") as f64
+    }
+
+    /// The net stack effect: `+1` for a push, `−1` for a binary op, `0` for a unary one.
+    pub(crate) fn stack_effect(self) -> i32 {
+        match self {
+            FOp::Push | FOp::F | FOp::ExpF => 1,
+            FOp::Add | FOp::Sub | FOp::Mul | FOp::Div | FOp::Pow => -1,
+            FOp::Exp | FOp::Ln | FOp::Sqrt | FOp::Abs | FOp::InvLogit => 0,
+        }
+    }
+}
+
+/// The deepest stack a prediction-reading magnitude may need (checked at parse time).
+pub(crate) const FMAG_MAX_STACK: usize = 16;
+
+/// The postfix program of sigma slot `slot` in a row's tail ([`FOp`]), as `(code, arg)`
+/// pairs, or `None` when the slot does not read the prediction. Generic so the dual
+/// kernel reads the same layout; the length and op codes are constants of every type.
+pub(crate) fn slot_fmag<T: crate::sens::num::PkNum>(
+    row: &[T], n_sigma: usize, slot: usize,
+) -> Option<&[T]> {
+    let mut i = 2 * n_sigma;
+    if n_sigma == 0 || row.len() <= i {
+        return None;
+    }
+    for k in 0..n_sigma {
+        let len = 2 * row.get(i)?.nonrec_val()? as usize;
+        if k == slot {
+            return (len > 0).then(|| &row[i + 1..i + 1 + len]);
+        }
+        i += 1 + len;
+    }
+    None
+}
+
+/// Evaluate a [`slot_fmag`] program at `f`, each `Push` argument lifted into `T` by `lift`.
+pub(crate) fn eval_fmag<A: crate::sens::num::PkNum, T: crate::sens::num::PkNum>(
+    prog: &[A], lift: impl Fn(A) -> T, f: T,
+) -> T {
+    let mut st = [T::from_f64(0.0); FMAG_MAX_STACK];
+    let mut sp = 0;
+    for ins in prog.chunks_exact(2) {
+        let code = ins[0].nonrec_val().expect("an op code is a constant") as usize;
+        let op = FOp::ALL[code];
+        match op {
+            FOp::Push | FOp::F | FOp::ExpF => {
+                st[sp] = match op {
+                    FOp::Push => lift(ins[1]),
+                    FOp::F => f,
+                    _ => f.exp(),
+                };
+                sp += 1;
+            }
+            FOp::Add | FOp::Sub | FOp::Mul | FOp::Div | FOp::Pow => {
+                sp -= 1;
+                let (a, b) = (st[sp - 1], st[sp]);
+                st[sp - 1] = match op {
+                    FOp::Add => a + b,
+                    FOp::Sub => a - b,
+                    FOp::Mul => a * b,
+                    FOp::Div => a / b,
+                    _ => a.pow(b),
+                };
+            }
+            FOp::Exp => st[sp - 1] = st[sp - 1].exp(),
+            FOp::Ln => st[sp - 1] = st[sp - 1].guard_floor(1e-30).ln(),
+            FOp::Sqrt => st[sp - 1] = st[sp - 1].guard_floor(0.0).sqrt(),
+            FOp::Abs => st[sp - 1] = st[sp - 1].abs(),
+            FOp::InvLogit => st[sp - 1] = st[sp - 1].inv_logit(),
+        }
+    }
+    st[0]
+}
+
+/// Whether a magnitude row carries a prediction-reading slot ([`FOp`]).
+#[inline]
+pub(crate) fn row_reads_f(mult: &[f64], n_sigma: usize) -> bool {
+    n_sigma > 0 && mult.len() > 2 * n_sigma
 }
 
 /// The proportional loading raised to a `power(...)` exponent (#1182):
@@ -103,10 +231,7 @@ pub(crate) struct Loads<T: Copy> {
 
 impl<T: Copy> Loads<T> {
     fn empty(fill: T) -> Self {
-        Loads {
-            len: 0,
-            items: [fill; 2],
-        }
+        Loads { len: 0, items: [fill; 2] }
     }
 
     fn push(&mut self, x: T) {
@@ -135,16 +260,16 @@ impl<T: Copy> IntoIterator for Loads<T> {
 ///
 /// A variance that cannot be scored (`NaN`, `≤ 0`, subnormal) is replaced by
 /// `MIN_VARIANCE`; every positive normal variance is returned as it is (#2441).
+#[inline]
 pub fn residual_variance(error_model: ErrorModel, f_pred: f64, sigma_values: &[f64]) -> f64 {
     guard_variance(residual_variance_raw(error_model, f_pred, sigma_values))
 }
 
 /// [`residual_variance`] before the invalid-variance guard: the variance the
 /// #958 derivative gates test with [`variance_is_guarded`].
+#[inline]
 pub(crate) fn residual_variance_raw(
-    error_model: ErrorModel,
-    f_pred: f64,
-    sigma_values: &[f64],
+    error_model: ErrorModel, f_pred: f64, sigma_values: &[f64],
 ) -> f64 {
     match error_model {
         ErrorModel::Additive => {
@@ -160,6 +285,61 @@ pub(crate) fn residual_variance_raw(
             // V = (f * sigma1)^2 + sigma2^2
             let prop = f_pred * sigma_values[0];
             prop * prop + sigma_values[1] * sigma_values[1]
+        }
+        ErrorModel::LogCombined => {
+            // V = sigma1^2 + (sigma2 / F)^2 at the log prediction f = log(F) (#2729).
+            // Associated as the loadings sum `c·c·σ·σ` (`loadings_variance_g`) so
+            // the value and the generic kernel agree bit for bit.
+            let e = inv_exp_loading(f_pred);
+            sigma_values[0] * sigma_values[0] + e * e * sigma_values[1] * sigma_values[1]
+        }
+    }
+}
+
+/// How one σ slot's loading coefficient `c(f)` depends on the prediction `f` the
+/// residual is scored at; the slot's variance contribution is `(c·σ)²`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadingForm {
+    /// `c = 1`: an additive slot.
+    Const,
+    /// `c = f`: a proportional slot (raised to `sign(f)·|f|^p` when its magnitude
+    /// row carries a `power(...)` exponent, #1182).
+    Prop,
+    /// `c = exp(−f)`: the natural-unit additive slot of [`ErrorModel::LogCombined`]
+    /// (#2729). `f` is the LTBS log prediction `log(max(F, LTBS_FLOOR))`, so
+    /// `c = 1/max(F, LTBS_FLOOR)` — NONMEM's `ADD/IPR` with `IPR` floored. Not affine
+    /// in `f`, so the slope and curvature are `−c` and `c`.
+    InvExp,
+}
+
+/// The [`LoadingForm::InvExp`] coefficient `exp(−f)`.
+#[inline]
+fn inv_exp_loading(f: f64) -> f64 {
+    (-f).exp()
+}
+
+impl LoadingForm {
+    /// `(c, ∂c/∂f, ∂²c/∂f²)` at `f`, without a `power(...)` exponent.
+    #[inline]
+    fn eval(self, f: f64) -> (f64, f64, f64) {
+        match self {
+            LoadingForm::Const => (1.0, 0.0, 0.0),
+            LoadingForm::Prop => (f, 1.0, 0.0),
+            LoadingForm::InvExp => {
+                let e = inv_exp_loading(f);
+                (e, -e, e)
+            }
+        }
+    }
+
+    /// The coefficient in generic arithmetic, so the dual kernel differentiates the
+    /// same function the `f64` path evaluates.
+    #[inline]
+    pub(crate) fn coeff_g<T: crate::sens::num::PkNum>(self, f: T) -> T {
+        match self {
+            LoadingForm::Const => T::from_f64(1.0),
+            LoadingForm::Prop => f,
+            LoadingForm::InvExp => (T::from_f64(0.0) - f).exp(),
         }
     }
 }
@@ -188,116 +368,43 @@ impl ErrorSpec {
         self.sigma_loadings_inline(cmt, f, n_sigma).to_vec()
     }
 
-    /// `∂(sigma loading coefficient)/∂f` for each slot an observation loads on,
-    /// parallel in shape to [`ErrorSpec::sigma_loadings`](crate::types::ErrorSpec::sigma_loadings).
+    /// `∂(sigma loading coefficient)/∂f` for each slot an observation loads on, parallel in shape
+    /// to [`ErrorSpec::sigma_loadings`](crate::types::ErrorSpec::sigma_loadings).
     ///
-    /// Every loading coefficient is affine in the prediction `f`: the
-    /// proportional slot loads `f` (slope `1`), the additive slot loads the
-    /// constant `1` (slope `0`). Returning the slopes with the *same slot
-    /// presence* as [`ErrorSpec::sigma_loadings`](crate::types::ErrorSpec::sigma_loadings) lets the dense-`R` derivative
-    /// ([`crate::stats::residual_error::compute_dr_df_matrices`]) reuse the exact
-    /// bilinear cross-covariance assembly with the value loadings replaced by
-    /// these slopes — the off-diagonal `R` is linear in each observation's
-    /// loadings, so `∂R_jk/∂f_j = cross(slopes_j, values_k)`.
+    /// The proportional slot loads `f` (slope `1`) and the additive slot the constant `1` (slope
+    /// `0`), so for every error model but `LogCombined` the slopes do not depend on `f`.
+    /// `LogCombined`'s natural-unit additive slot loads `exp(−f)`, whose slope does (#2729): it
+    /// is reported as `NaN` here so a caller that has not passed the prediction cannot silently
+    /// use a wrong value; use [`Self::sigma_loading_slopes_at`], exact for every model.
+    ///
+    /// The same slot presence as `sigma_loadings` lets the dense-`R` derivative
+    /// ([`crate::stats::residual_error::compute_dr_df_matrices`]) reuse the bilinear
+    /// cross-covariance assembly with value loadings replaced by slopes: `∂R_jk/∂f_j =
+    /// cross(slopes_j, values_k)`.
     pub fn sigma_loading_slopes(&self, cmt: usize, n_sigma: usize) -> Vec<(usize, f64)> {
-        self.sigma_loading_slopes_inline(cmt, n_sigma).to_vec()
+        self.loading_shape(cmt, n_sigma)
+            .iter()
+            .map(|&(i, form)| match form {
+                LoadingForm::InvExp => (i, f64::NAN),
+                _ => (i, form.eval(0.0).1),
+            })
+            .collect()
+    }
+
+    /// [`Self::sigma_loading_slopes`] at the prediction `f`: exact for every error model,
+    /// including `LogCombined`'s `exp(−f)` slot (slope `−exp(−f)`, #2729). For the other
+    /// models it equals [`Self::sigma_loading_slopes`] at any `f`.
+    pub fn sigma_loading_slopes_at(&self, cmt: usize, f: f64, n_sigma: usize) -> Vec<(usize, f64)> {
+        self.sigma_loading_slopes_inline(cmt, f, n_sigma).to_vec()
     }
 
     /// The slots an observation with key `cmt` loads on, in [`Self::sigma_loadings`]'s
-    /// order, each `true` when it is the proportional one (loading `f`, slope `1`) and
-    /// `false` when additive (loading `1`, slope `0`). The one shape both
-    /// [`Self::sigma_loadings`] and [`Self::sigma_loading_slopes`] read, without a heap
-    /// allocation.
-    fn loading_shape(&self, cmt: usize, n_sigma: usize) -> Loads<(usize, bool)> {
-        let mut out = Loads::empty((0, false));
-        match self {
-            ErrorSpec::Single(em) => match em {
-                ErrorModel::Additive => {
-                    if n_sigma > 0 {
-                        out.push((0, false));
-                    }
-                }
-                ErrorModel::Proportional => {
-                    if n_sigma > 0 {
-                        out.push((0, true));
-                    }
-                }
-                ErrorModel::Combined => {
-                    if n_sigma > 0 {
-                        out.push((0, true));
-                    }
-                    if n_sigma > 1 {
-                        out.push((1, false));
-                    }
-                }
-            },
-            ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
-                if let Some(ep) = map.get(&cmt) {
-                    match ep.error_model {
-                        ErrorModel::Additive => {
-                            if let Some(&i) = ep.sigma_idx.first() {
-                                out.push((i, false));
-                            }
-                        }
-                        ErrorModel::Proportional => {
-                            if let Some(&i) = ep.sigma_idx.first() {
-                                out.push((i, true));
-                            }
-                        }
-                        ErrorModel::Combined => {
-                            if let Some(&i) = ep.sigma_idx.first() {
-                                out.push((i, true));
-                            }
-                            if let Some(&i) = ep.sigma_idx.get(1) {
-                                out.push((i, false));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// [`Self::sigma_loadings`], inline.
-    pub(crate) fn sigma_loadings_inline(
-        &self,
-        cmt: usize,
-        f: f64,
-        n_sigma: usize,
-    ) -> Loads<(usize, f64)> {
-        let mut out = Loads::empty((0, 0.0));
-        for (i, prop) in self.loading_shape(cmt, n_sigma) {
-            out.push((i, if prop { f } else { 1.0 }));
-        }
-        out
-    }
-
-    /// [`Self::sigma_loading_slopes`], inline.
-    pub(crate) fn sigma_loading_slopes_inline(
-        &self,
-        cmt: usize,
-        n_sigma: usize,
-    ) -> Loads<(usize, f64)> {
-        let mut out = Loads::empty((0, 0.0));
-        for (i, prop) in self.loading_shape(cmt, n_sigma) {
-            out.push((i, if prop { 1.0 } else { 0.0 }));
-        }
-        out
-    }
-
-    /// The loading shape of an observation with key `cmt`: per slot `(slot, c₀, slope)`, the
-    /// loading being `c(f) = c₀ + slope·f`, and the slot count — exactly what
-    /// [`Self::sigma_loadings`] at `f = 0` and [`Self::sigma_loading_slopes`] give together,
-    /// in a fixed buffer, without allocating either list. Every loading is affine in `f`
-    /// (see [`Self::sigma_loading_slopes`]), so the shape is the whole loading; the likelihood
-    /// kernel reads it for every row of every subject at every gradient.
-    pub(crate) fn sigma_loading_shape(
-        &self,
-        cmt: usize,
-        n_sigma: usize,
-    ) -> ([(usize, f64, f64); MAX_SIGMA_LOADINGS], usize) {
-        let mut out = [(0usize, 0.0, 0.0); MAX_SIGMA_LOADINGS];
+    /// order, each with its [`LoadingForm`]. The one shape [`Self::sigma_loadings`],
+    /// [`Self::sigma_loading_slopes`], [`Self::scaled_loadings`] and the generic
+    /// likelihood kernel read, without a heap allocation — the kernel reads it for every
+    /// row of every subject at every gradient.
+    pub(crate) fn loading_shape(&self, cmt: usize, n_sigma: usize) -> Loads<(usize, LoadingForm)> {
+        let mut out = Loads::empty((0, LoadingForm::Const));
         let (model, slots) = match self {
             ErrorSpec::Single(em) => (em, [(n_sigma > 0).then_some(0), (n_sigma > 1).then_some(1)]),
             ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
@@ -306,34 +413,68 @@ impl ErrorSpec {
                         &ep.error_model,
                         [ep.sigma_idx.first().copied(), ep.sigma_idx.get(1).copied()],
                     ),
-                    None => return (out, 0),
+                    None => return out,
                 }
             }
         };
-        let rows: [Option<(usize, f64, f64)>; MAX_SIGMA_LOADINGS] = match model {
-            ErrorModel::Additive => [slots[0].map(|i| (i, 1.0, 0.0)), None],
-            ErrorModel::Proportional => [slots[0].map(|i| (i, 0.0, 1.0)), None],
-            ErrorModel::Combined => [
-                slots[0].map(|i| (i, 0.0, 1.0)),
-                slots[1].map(|i| (i, 1.0, 0.0)),
-            ],
+        let forms: [Option<LoadingForm>; MAX_SIGMA_LOADINGS] = match model {
+            ErrorModel::Additive => [Some(LoadingForm::Const), None],
+            ErrorModel::Proportional => [Some(LoadingForm::Prop), None],
+            ErrorModel::Combined => [Some(LoadingForm::Prop), Some(LoadingForm::Const)],
+            // On the log scale the proportional part is a constant and the
+            // natural-unit additive part loads `1/F = exp(−f)` (#2729).
+            ErrorModel::LogCombined => [Some(LoadingForm::Const), Some(LoadingForm::InvExp)],
         };
-        let mut n = 0;
-        for row in rows.into_iter().flatten() {
-            out[n] = row;
-            n += 1;
+        for (slot, form) in slots.into_iter().zip(forms) {
+            if let (Some(i), Some(form)) = (slot, form) {
+                out.push((i, form));
+            }
         }
-        (out, n)
+        out
+    }
+
+    /// [`Self::sigma_loadings`], inline.
+    pub(crate) fn sigma_loadings_inline(
+        &self, cmt: usize, f: f64, n_sigma: usize,
+    ) -> Loads<(usize, f64)> {
+        let mut out = Loads::empty((0, 0.0));
+        for (i, form) in self.loading_shape(cmt, n_sigma) {
+            out.push((i, form.eval(f).0));
+        }
+        out
+    }
+
+    /// [`Self::sigma_loading_slopes`], inline.
+    pub(crate) fn sigma_loading_slopes_inline(
+        &self, cmt: usize, f: f64, n_sigma: usize,
+    ) -> Loads<(usize, f64)> {
+        let mut out = Loads::empty((0, 0.0));
+        for (i, form) in self.loading_shape(cmt, n_sigma) {
+            out.push((i, form.eval(f).1));
+        }
+        out
+    }
+
+    /// Whether flat sigma slot `k`'s loading for the observation with key `cmt` depends on
+    /// the prediction `f` — the slot that carries `∂v/∂f` (the proportional one, or
+    /// `LogCombined`'s additive one, #2729).
+    pub(crate) fn slot_reads_f(&self, cmt: usize, k: usize, n_sigma: usize) -> bool {
+        self.loading_shape(cmt, n_sigma)
+            .iter()
+            .any(|&(i, form)| i == k && form != LoadingForm::Const)
+    }
+
+    /// Whether any slot of the observation with key `cmt` loads non-affinely in `f`
+    /// ([`LoadingForm::InvExp`], #2729): the closed-form `∂v/∂f` shortcuts, which assume
+    /// the only `f`-dependent slot is the proportional one, do not apply.
+    fn has_inv_exp_slot(&self, cmt: usize, n_sigma: usize) -> bool {
+        self.loading_shape(cmt, n_sigma).iter().any(|&(_, form)| form == LoadingForm::InvExp)
     }
 
     /// Residual variance including fixed residual correlations from
     /// `block_sigma`.
     pub fn variance_at_with_correlations(
-        &self,
-        cmt: usize,
-        f_pred: f64,
-        sigma: &[f64],
-        correlations: &[ResidualCorrelation],
+        &self, cmt: usize, f_pred: f64, sigma: &[f64], correlations: &[ResidualCorrelation],
     ) -> f64 {
         if correlations.is_empty() {
             return self.variance_at(cmt, f_pred, sigma);
@@ -349,11 +490,7 @@ impl ErrorSpec {
     /// [`variance_at_with_correlations`](Self::variance_at_with_correlations) before
     /// the invalid-variance guard ([`variance_is_guarded`]).
     pub(crate) fn variance_at_with_correlations_raw(
-        &self,
-        cmt: usize,
-        f_pred: f64,
-        sigma: &[f64],
-        correlations: &[ResidualCorrelation],
+        &self, cmt: usize, f_pred: f64, sigma: &[f64], correlations: &[ResidualCorrelation],
     ) -> f64 {
         if correlations.is_empty() {
             return self.variance_at_raw(cmt, f_pred, sigma);
@@ -372,11 +509,7 @@ impl ErrorSpec {
     ///
     /// [`variance_at_with_correlations`]: ErrorSpec::variance_at_with_correlations
     pub fn variance_at_scaled(
-        &self,
-        cmt: usize,
-        f_pred: f64,
-        sigma: &[f64],
-        correlations: &[ResidualCorrelation],
+        &self, cmt: usize, f_pred: f64, sigma: &[f64], correlations: &[ResidualCorrelation],
         mult: &[f64],
     ) -> f64 {
         let mut loadings = Loads::empty((0, 0.0));
@@ -389,11 +522,7 @@ impl ErrorSpec {
     /// [`variance_at_scaled`](Self::variance_at_scaled) before the invalid-variance
     /// guard ([`variance_is_guarded`]).
     pub(crate) fn variance_at_scaled_raw(
-        &self,
-        cmt: usize,
-        f_pred: f64,
-        sigma: &[f64],
-        correlations: &[ResidualCorrelation],
+        &self, cmt: usize, f_pred: f64, sigma: &[f64], correlations: &[ResidualCorrelation],
         mult: &[f64],
     ) -> f64 {
         let mut loadings = Loads::empty((0, 0.0));
@@ -412,49 +541,47 @@ impl ErrorSpec {
     /// exponent ([`slot_exponent`]). Slot presence is
     /// [`sigma_loadings`](Self::sigma_loadings)'s.
     pub(crate) fn scaled_loadings(
-        &self,
-        cmt: usize,
-        f: f64,
-        n_sigma: usize,
-        mult: &[f64],
+        &self, cmt: usize, f: f64, n_sigma: usize, mult: &[f64],
     ) -> Loads<ScaledLoading> {
-        let loadings = self.sigma_loadings_inline(cmt, f, n_sigma);
-        let slopes = self.sigma_loading_slopes_inline(cmt, n_sigma);
-        let mut out = Loads::empty(ScaledLoading {
-            idx: 0,
-            c: 0.0,
-            c1: 0.0,
-            c2: 0.0,
-        });
-        for l in loadings.into_iter().map(|(idx, coeff)| {
+        let mut out = Loads::empty(ScaledLoading { idx: 0, c: 0.0, c1: 0.0, c2: 0.0 });
+        for l in self.loading_shape(cmt, n_sigma).into_iter().map(|(idx, form)| {
             let m = mult.get(idx).copied().unwrap_or(1.0);
-            let slope = slopes
-                .iter()
-                .find(|(i, _)| *i == idx)
-                .map(|(_, s)| *s)
-                .unwrap_or(0.0);
-            // Only a proportional-type loading (slope ≠ 0) is raised to a
-            // power; an additive slot's constant loading ignores its
-            // exponent entry.
-            match (slope != 0.0)
+            // Only a proportional loading is raised to a power; a constant
+            // slot's loading ignores its exponent entry.
+            let l = match (form == LoadingForm::Prop)
                 .then(|| slot_exponent(mult, n_sigma, idx))
                 .flatten()
             {
                 Some(p) if p != 1.0 => {
                     let (g, g1, g2) = power_loading(f, p);
+                    ScaledLoading { idx, c: m * g, c1: m * g1, c2: m * g2 }
+                }
+                _ => {
+                    let (coeff, slope, curv) = form.eval(f);
                     ScaledLoading {
                         idx,
-                        c: m * g,
-                        c1: m * g1,
-                        c2: m * g2,
+                        c: coeff * m,
+                        c1: slope * m,
+                        // An affine loading's curvature is an exact `0`, not `0·m`.
+                        c2: if curv == 0.0 { 0.0 } else { curv * m },
                     }
                 }
-                _ => ScaledLoading {
-                    idx,
-                    c: coeff * m,
-                    c1: slope * m,
-                    c2: 0.0,
-                },
+            };
+            // A prediction-reading magnitude `h(f)` (#3121) multiplies the loading:
+            // `(h·c)' = h'c + hc'`, `(h·c)'' = h''c + 2h'c' + hc''`.
+            match slot_fmag(mult, n_sigma, idx) {
+                None => l,
+                Some(prog) => {
+                    use crate::sens::focei_kernel::{d2_const, d2_seed};
+                    let h = eval_fmag(prog, d2_const, d2_seed(f));
+                    let (h0, h1, h2) = (h.v.v, h.v.g[0], h.g[0].g[0]);
+                    ScaledLoading {
+                        idx,
+                        c: h0 * l.c,
+                        c1: h1 * l.c + h0 * l.c1,
+                        c2: h2 * l.c + 2.0 * h1 * l.c1 + h0 * l.c2,
+                    }
+                }
             }
         }) {
             out.push(l);
@@ -462,15 +589,27 @@ impl ErrorSpec {
         out
     }
 
+    /// Whether a loading of this row is not affine in `f`, so the closed `m²`-scaled
+    /// slopes do not apply and `∂v/∂f`, `∂²v/∂f²` sum over [`Self::scaled_loadings`]:
+    /// `LogCombined`'s `exp(−f)` slot (#2729), a `power(...)` exponent other than `1`
+    /// (#1182), or a magnitude that reads the prediction (#3121).
+    fn needs_loadings_path(&self, cmt: usize, n_sigma: usize, mult: &[f64]) -> bool {
+        self.has_inv_exp_slot(cmt, n_sigma)
+            || row_reads_f(mult, n_sigma)
+            || self.prop_slot_exponent(cmt, n_sigma, mult).is_some_and(|p| p != 1.0)
+    }
+
     /// The `power(...)` exponent of this observation's proportional slot, when
     /// its magnitude row carries one other than `1` (#1182).
     fn prop_slot_exponent(&self, cmt: usize, n_sigma: usize, mult: &[f64]) -> Option<f64> {
         let slot = self.prop_sigma_slot(cmt)?;
         // `prop_sigma_slot` is `Some(0)` for an additive `Single` too; only a
-        // slot whose loading actually slopes in `f` is raised to a power.
-        let slopes = self.sigma_loading_slopes_inline(cmt, n_sigma);
-        let slopes_in_f = slopes.iter().any(|&(i, s)| i == slot && s != 0.0);
-        if !slopes_in_f {
+        // proportional loading is raised to a power.
+        let is_prop = self
+            .loading_shape(cmt, n_sigma)
+            .iter()
+            .any(|&(i, form)| i == slot && form == LoadingForm::Prop);
+        if !is_prop {
             return None;
         }
         slot_exponent(mult, n_sigma, slot)
@@ -515,7 +654,28 @@ impl ErrorSpec {
     /// `2·f·σ_prop²` (σ_prop is the endpoint's proportional sigma, which is the
     /// first sigma for both `Proportional` and `Combined`). `Single` ignores
     /// `cmt`; `PerCmt` dispatches on the endpoint registered for `cmt`.
+    #[inline]
     pub fn dvar_df(&self, cmt: usize, f: f64, sigma: &[f64]) -> f64 {
+        // `Single` without the `exp(−f)` slot, the common spec: the gate below on the raw
+        // variance, then the closed slope — the very expressions of the general path
+        // ([`Self::dvar_df_raw`] reads `σ₀` as `sigma.first()`), without building the
+        // loading shape to learn there is no such slot. `LogCombined` takes the general one.
+        if let ErrorSpec::Single(em) = self {
+            if !matches!(em, ErrorModel::LogCombined) {
+                if variance_is_guarded(residual_variance_raw(*em, f, sigma)) {
+                    return 0.0;
+                }
+                let prop_sigma = sigma.first().copied().unwrap_or(0.0);
+                return match em {
+                    ErrorModel::Additive => 0.0,
+                    _ => 2.0 * f * prop_sigma * prop_sigma,
+                };
+            }
+        }
+        self.dvar_df_general(cmt, f, sigma)
+    }
+
+    fn dvar_df_general(&self, cmt: usize, f: f64, sigma: &[f64]) -> f64 {
         // Guard-aware derivative: where `variance_at` replaces the raw variance by
         // the constant `MIN_VARIANCE` (`variance_is_guarded`: NaN, ≤ 0 or
         // subnormal — e.g. `f = 0` under proportional error) the variance is
@@ -530,7 +690,35 @@ impl ErrorSpec {
         if variance_is_guarded(self.variance_at_raw(cmt, f, sigma)) {
             return 0.0;
         }
+        if self.has_inv_exp_slot(cmt, sigma.len()) {
+            return self.dvar_df_loadings(cmt, f, sigma, &[]);
+        }
         self.dvar_df_raw(cmt, f, sigma)
+    }
+
+    /// `∂v/∂f = Σ 2·c·c'·σ²` summed over the scaled loadings — the form every loading
+    /// that is not the plain affine proportional one takes (a `power(...)` slot, #1182;
+    /// `LogCombined`'s `exp(−f)` slot, #2729). Ungated: the callers gate first.
+    fn dvar_df_loadings(&self, cmt: usize, f: f64, sigma: &[f64], mult: &[f64]) -> f64 {
+        self.scaled_loadings(cmt, f, sigma.len(), mult)
+            .iter()
+            .map(|l| {
+                let sg = sigma.get(l.idx).copied().unwrap_or(0.0);
+                2.0 * l.c * l.c1 * sg * sg
+            })
+            .sum()
+    }
+
+    /// `∂²v/∂f² = Σ 2·(c'² + c·c'')·σ²` over the scaled loadings; the companion of
+    /// [`Self::dvar_df_loadings`]. Ungated.
+    fn d2var_df2_loadings(&self, cmt: usize, f: f64, sigma: &[f64], mult: &[f64]) -> f64 {
+        self.scaled_loadings(cmt, f, sigma.len(), mult)
+            .iter()
+            .map(|l| {
+                let sg = sigma.get(l.idx).copied().unwrap_or(0.0);
+                2.0 * (l.c1 * l.c1 + l.c * l.c2) * sg * sg
+            })
+            .sum()
     }
 
     /// Raw (ungated) `∂v/∂f` — the closed-form proportional slope before the
@@ -546,11 +734,7 @@ impl ErrorSpec {
                 match map.get(&cmt) {
                     Some(ep) => (
                         ep.error_model,
-                        ep.sigma_idx
-                            .first()
-                            .and_then(|&i| sigma.get(i))
-                            .copied()
-                            .unwrap_or(0.0),
+                        ep.sigma_idx.first().and_then(|&i| sigma.get(i)).copied().unwrap_or(0.0),
                     ),
                     None => return 0.0,
                 }
@@ -559,6 +743,11 @@ impl ErrorSpec {
         match em {
             ErrorModel::Additive => 0.0,
             ErrorModel::Proportional | ErrorModel::Combined => 2.0 * f * prop_sigma * prop_sigma,
+            // Its `f`-dependent slot is the additive one; the callers route it to
+            // `dvar_df_loadings` before reaching here.
+            ErrorModel::LogCombined => {
+                unreachable!("LogCombined is routed to dvar_df_loadings")
+            }
         }
     }
 
@@ -607,40 +796,31 @@ impl ErrorSpec {
         }
         // A `power(...)` slot (#1182): `R = Σ (c·σ)²` with `c = m·sign(f)|f|^p`,
         // so `∂R/∂f = Σ 2·c·c'·σ²` — the additive slot has `c' = 0` and drops
-        // out, exactly as it does from `dvar_df_raw`.
-        if self
-            .prop_slot_exponent(cmt, sigma.len(), mult)
-            .is_some_and(|p| p != 1.0)
-        {
-            return self
-                .scaled_loadings(cmt, f, sigma.len(), mult)
-                .iter()
-                .map(|l| {
-                    let sg = sigma.get(l.idx).copied().unwrap_or(0.0);
-                    2.0 * l.c * l.c1 * sg * sg
-                })
-                .sum();
+        // out, exactly as it does from `dvar_df_raw`. `LogCombined`'s `exp(−f)`
+        // slot (#2729) takes the same sum: its multiplier is the additive slot's,
+        // not the `m_prop` the closed form below scales by.
+        if self.needs_loadings_path(cmt, sigma.len(), mult) {
+            return self.dvar_df_loadings(cmt, f, sigma, mult);
         }
         self.dvar_df_raw(cmt, f, sigma) * m * m
     }
 
     /// `d²(residual variance)/d(prediction f)²` for one observation at `cmt`.
     ///
-    /// Additive endpoints contribute 0 (variance is `σ_add²`, independent of f).
-    /// Proportional and combined endpoints contribute `2·σ_prop²` (variance has
-    /// a `f²·σ_prop²` term, so the second derivative w.r.t. f is constant).
-    /// `Single` ignores `cmt`; `PerCmt` dispatches on the endpoint registered
-    /// for `cmt`. Used by the Almquist Laplace FOCEI gradient's θ-axis β_j
-    /// chain — keeping the per-CMT routing here lets the same closed-form
-    /// gradient handle multi-endpoint models without changing the call site.
+    /// Additive endpoints contribute 0; proportional and combined endpoints `2·σ_prop²` (the
+    /// `f²·σ_prop²` term has a constant second derivative). `Single` ignores `cmt`; `PerCmt`
+    /// dispatches on the endpoint registered for `cmt` (used by the Almquist Laplace FOCEI
+    /// gradient's θ-axis β_j chain, so multi-endpoint models need no call-site change).
     ///
-    /// Guard-aware in `f` for the same reason as [`dvar_df`](Self::dvar_df):
-    /// where `variance_at` replaces an invalid raw variance by `MIN_VARIANCE`
-    /// (`variance_is_guarded`), the variance is locally constant in `f`, so
-    /// `∂²v/∂f² = 0` — not the raw `2·σ²` (#958).
+    /// Guard-aware in `f` like [`dvar_df`](Self::dvar_df): where `variance_at` replaces an
+    /// invalid raw variance by `MIN_VARIANCE` (`variance_is_guarded`), the variance is locally
+    /// constant in `f`, so `∂²v/∂f² = 0`, not the raw `2·σ²` (#958).
     pub fn d2var_df2(&self, cmt: usize, f: f64, sigma: &[f64]) -> f64 {
         if variance_is_guarded(self.variance_at_raw(cmt, f, sigma)) {
             return 0.0;
+        }
+        if self.has_inv_exp_slot(cmt, sigma.len()) {
+            return self.d2var_df2_loadings(cmt, f, sigma, &[]);
         }
         self.d2var_df2_raw(cmt, sigma)
     }
@@ -657,11 +837,7 @@ impl ErrorSpec {
                 match map.get(&cmt) {
                     Some(ep) => (
                         ep.error_model,
-                        ep.sigma_idx
-                            .first()
-                            .and_then(|&i| sigma.get(i))
-                            .copied()
-                            .unwrap_or(0.0),
+                        ep.sigma_idx.first().and_then(|&i| sigma.get(i)).copied().unwrap_or(0.0),
                     ),
                     None => return 0.0,
                 }
@@ -670,20 +846,20 @@ impl ErrorSpec {
         match em {
             ErrorModel::Additive => 0.0,
             ErrorModel::Proportional | ErrorModel::Combined => 2.0 * prop_sigma * prop_sigma,
+            ErrorModel::LogCombined => {
+                unreachable!("LogCombined is routed to d2var_df2_loadings")
+            }
         }
     }
 
-    /// `d²(residual variance)/d(prediction f)²` with a per-observation custom
-    /// magnitude (#484/#576) — the second-derivative analogue of [`dvar_df_scaled`].
+    /// `d²(residual variance)/d(prediction f)²` with a per-observation custom magnitude
+    /// (#484/#576), the second-derivative analogue of [`dvar_df_scaled`].
     ///
-    /// The proportional loading carries the multiplier `m_prop`, so the variance's
-    /// `f²·(m_prop·σ_prop)²` term differentiates twice to `2·(m_prop·σ_prop)²`, i.e. [`d2var_df2`]
-    /// scaled by `m_prop²` — exactly the `m²` factor [`dvar_df_scaled`] applies to `dvar_df`.
-    /// Keeping the same scaling here lets the M3 censored curvature (which differentiates the same
-    /// `v(f)`) stay internally consistent under a custom RUV magnitude, and the Gauss-Newton
-    /// gradient (`gauss_newton.rs`) consume the same magnitude-scaled second derivative (as did,
-    /// before #2093, the retired `sens_outer_gradient::prepare_stacked`). A `mult` of all ones
-    /// reproduces [`d2var_df2`].
+    /// The proportional loading carries the multiplier `m_prop`, so `f²·(m_prop·σ_prop)²`
+    /// differentiates twice to `2·(m_prop·σ_prop)²`, i.e. [`d2var_df2`] scaled by `m_prop²`, the
+    /// same `m²` factor [`dvar_df_scaled`] applies to `dvar_df`. This keeps the M3 censored
+    /// curvature and the Gauss-Newton gradient (`gauss_newton.rs`) consistent under a custom RUV
+    /// magnitude. A `mult` of all ones reproduces [`d2var_df2`].
     ///
     /// [`dvar_df_scaled`]: ErrorSpec::dvar_df_scaled
     /// [`dvar_df`]: ErrorSpec::dvar_df
@@ -702,19 +878,10 @@ impl ErrorSpec {
             return 0.0;
         }
         // A `power(...)` slot (#1182): `∂²(c²σ²)/∂f² = 2·(c'² + c·c'')·σ²`; the
-        // curvature `c''` is what the affine loadings never had.
-        if self
-            .prop_slot_exponent(cmt, sigma.len(), mult)
-            .is_some_and(|p| p != 1.0)
-        {
-            return self
-                .scaled_loadings(cmt, f, sigma.len(), mult)
-                .iter()
-                .map(|l| {
-                    let sg = sigma.get(l.idx).copied().unwrap_or(0.0);
-                    2.0 * (l.c1 * l.c1 + l.c * l.c2) * sg * sg
-                })
-                .sum();
+        // curvature `c''` is what the affine loadings never had. So is
+        // `LogCombined`'s `exp(−f)` slot (#2729).
+        if self.needs_loadings_path(cmt, sigma.len(), mult) {
+            return self.d2var_df2_loadings(cmt, f, sigma, mult);
         }
         self.d2var_df2_raw(cmt, sigma) * m * m
     }
@@ -731,6 +898,20 @@ impl ErrorSpec {
             None => return 0.0,
         };
         let sk2 = sk * sk;
+        // `LogCombined` (#2729): its `SigmaType`s name what the slots *mean*
+        // (a proportional and an additive error), not how they load on the log
+        // prediction — slot `k`'s contribution is `(c·σ_k)²`, so `2·c²·σ_k²`.
+        if self.has_inv_exp_slot(cmt, sigma.len()) {
+            return self
+                .loading_shape(cmt, sigma.len())
+                .iter()
+                .find(|&&(i, _)| i == k)
+                .map(|&(_, form)| {
+                    let c = form.eval(f).0;
+                    2.0 * c * c * sk2
+                })
+                .unwrap_or(0.0);
+        }
         // Resolve which `SigmaType` (if any) global index `k` plays for this
         // observation's endpoint.
         let stype = match self {
@@ -762,21 +943,16 @@ impl ErrorSpec {
     /// [`variance_at_scaled`](Self::variance_at_scaled). A `mult` of all ones
     /// reproduces `dvar_dlogsigma`.
     pub fn dvar_dlogsigma_scaled(
-        &self,
-        cmt: usize,
-        k: usize,
-        f: f64,
-        sigma: &[f64],
-        mult: &[f64],
+        &self, cmt: usize, k: usize, f: f64, sigma: &[f64], mult: &[f64],
     ) -> f64 {
         let m = mult.get(k).copied().unwrap_or(1.0);
         // A `power(...)` slot (#1182): its contribution is `(c·σ_k)²` with
         // `c = m·|f|^p`, so `∂/∂log σ_k = 2·c²·σ_k²` — the unscaled `2·σ_k²·f²`
         // has the wrong power of `f`.
-        if self.prop_sigma_slot(cmt) == Some(k)
-            && self
-                .prop_slot_exponent(cmt, sigma.len(), mult)
-                .is_some_and(|p| p != 1.0)
+        // A prediction-reading magnitude (#3121) likewise: `c = h(f)·…`.
+        if row_reads_f(mult, sigma.len())
+            || self.prop_sigma_slot(cmt) == Some(k)
+                && self.prop_slot_exponent(cmt, sigma.len(), mult).is_some_and(|p| p != 1.0)
         {
             let sk = sigma.get(k).copied().unwrap_or(0.0);
             return self
@@ -791,41 +967,39 @@ impl ErrorSpec {
 
     /// Residual variance for one observation, dispatching on its compartment.
     ///
-    /// For `Single` the `cmt` is ignored and the full `sigma` slice is used
-    /// (the back-compat path). For `PerCmt` the endpoint registered for `cmt`
-    /// selects the error model and slices `sigma` by its `sigma_idx`. Returns
-    /// `NaN` when `cmt` has no registered endpoint, or when an endpoint's
-    /// `sigma_idx` points outside `sigma` — defensive guards mirroring the
-    /// scaling path. Fit-time validation rejects an uncovered CMT up front,
-    /// and `build_error_spec` resolves indices against the real sigma vector,
-    /// so a `NaN` here is only reachable via a hand-constructed model.
-    /// Whether the residual variance depends on the prediction `f` for any
-    /// endpoint (proportional or combined). When `false` (purely additive),
-    /// the variance is constant in `f`, so FOCE's choice of evaluation point
-    /// (linearized `f0` vs population `f(η=0)`) is irrelevant and the cheap
-    /// path stays bit-identical. Used to gate the FOCE population-variance
-    /// (`f(η=0)`) treatment in the marginal, analytical gradient, and
-    /// covariance step.
+    /// For `Single` the `cmt` is ignored and the full `sigma` slice is used. For `PerCmt` the
+    /// endpoint registered for `cmt` selects the error model and slices `sigma` by its
+    /// `sigma_idx`. Returns `NaN` when `cmt` has no registered endpoint or an endpoint's
+    /// `sigma_idx` points outside `sigma` (defensive; fit-time validation and
+    /// `build_error_spec` rule it out, so only a hand-constructed model reaches it).
+    /// Whether the residual variance depends on the prediction `f` for any endpoint
+    /// (proportional or combined). When `false` (purely additive), FOCE's choice of evaluation
+    /// point (linearized `f0` vs population `f(η=0)`) is irrelevant and the cheap path stays
+    /// bit-identical. Gates the FOCE population-variance (`f(η=0)`) treatment in the marginal,
+    /// analytical gradient, and covariance step.
     pub fn has_f_dependent_variance(&self) -> bool {
         match self {
             ErrorSpec::Single(em) => !matches!(em, ErrorModel::Additive),
-            ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => map
-                .values()
-                .any(|ep| !matches!(ep.error_model, ErrorModel::Additive)),
+            ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
+                map.values().any(|ep| !matches!(ep.error_model, ErrorModel::Additive))
+            }
         }
     }
 
     /// Global `sigma.values` indices of the additive component of every
-    /// `Combined` endpoint (the second sigma slot). De-duplicated; empty when
+    /// `Combined` or `LogCombined` endpoint (the second sigma slot). De-duplicated; empty when
     /// no endpoint is combined.
     pub fn combined_additive_sigma_indices(&self) -> Vec<usize> {
         match self {
-            ErrorSpec::Single(ErrorModel::Combined) => vec![1],
+            ErrorSpec::Single(ErrorModel::Combined | ErrorModel::LogCombined) => vec![1],
             ErrorSpec::Single(_) => Vec::new(),
             ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
                 let mut out = Vec::new();
                 for endpoint in map.values() {
-                    if matches!(endpoint.error_model, ErrorModel::Combined) {
+                    if matches!(
+                        endpoint.error_model,
+                        ErrorModel::Combined | ErrorModel::LogCombined
+                    ) {
                         if let Some(&idx) = endpoint.sigma_idx.get(1) {
                             if !out.contains(&idx) {
                                 out.push(idx);
@@ -838,22 +1012,29 @@ impl ErrorSpec {
         }
     }
 
+    // `Single` (one error model for every endpoint, the common spec) is read inline, so the
+    // per-row dispatch the inner loop runs a million times a fit is a compare and the
+    // variance expression; the per-endpoint spec stays out of line in `variance_at_by`.
+    #[inline]
     pub fn variance_at(&self, cmt: usize, f_pred: f64, sigma: &[f64]) -> f64 {
-        self.variance_at_by(cmt, f_pred, sigma, residual_variance)
+        match self {
+            ErrorSpec::Single(em) => residual_variance(*em, f_pred, sigma),
+            _ => self.variance_at_by(cmt, f_pred, sigma, residual_variance),
+        }
     }
 
     /// [`variance_at`](Self::variance_at) before the invalid-variance guard
     /// ([`variance_is_guarded`]). `NaN` for an unregistered `PerCmt` cmt, as there.
+    #[inline]
     pub(crate) fn variance_at_raw(&self, cmt: usize, f_pred: f64, sigma: &[f64]) -> f64 {
-        self.variance_at_by(cmt, f_pred, sigma, residual_variance_raw)
+        match self {
+            ErrorSpec::Single(em) => residual_variance_raw(*em, f_pred, sigma),
+            _ => self.variance_at_by(cmt, f_pred, sigma, residual_variance_raw),
+        }
     }
 
     fn variance_at_by(
-        &self,
-        cmt: usize,
-        f_pred: f64,
-        sigma: &[f64],
-        score: fn(ErrorModel, f64, &[f64]) -> f64,
+        &self, cmt: usize, f_pred: f64, sigma: &[f64], score: fn(ErrorModel, f64, &[f64]) -> f64,
     ) -> f64 {
         match self {
             ErrorSpec::Single(em) => score(*em, f_pred, sigma),
@@ -885,10 +1066,7 @@ impl ErrorSpec {
 /// parallel to `ipreds` (`subject.obs_cmts`); for single-endpoint models the
 /// CMT is ignored.
 pub fn compute_r_diag(
-    error_spec: &ErrorSpec,
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    sigma_values: &[f64],
+    error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], sigma_values: &[f64],
 ) -> Vec<f64> {
     ipreds
         .iter()
@@ -903,10 +1081,7 @@ pub fn compute_r_diag(
 /// [`ErrorSpec::variance_at`] association exactly (the two differ by ~1 ULP
 /// under IEEE-754 reassociation, so the split is preserved, not merged).
 pub fn compute_r_diag_maybe_scaled(
-    error_spec: &ErrorSpec,
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    sigma_values: &[f64],
+    error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], sigma_values: &[f64],
     ruv_mult: Option<&[Vec<f64>]>,
 ) -> Vec<f64> {
     let Some(mult) = ruv_mult else {
@@ -920,35 +1095,26 @@ pub fn compute_r_diag_maybe_scaled(
         .collect()
 }
 
-/// Gaussian observation NLL `Σ_j ½(ln V_j + (y_j − f_j)²/V_j)` from a supplied
-/// prediction vector, with the per-observation custom magnitude (#484 / #1029)
-/// and the `iiv_on_ruv` variance scale folded in.
+/// Gaussian observation NLL `Σ_j ½(ln V_j + (y_j − f_j)²/V_j)` from a supplied prediction
+/// vector, with the per-observation custom magnitude (#484 / #1029) and the `iiv_on_ruv`
+/// variance scale folded in.
 ///
-/// Single owner of the "score these predictions against this magnitude" formula
-/// so a diagonal-`R` estimator can evaluate it at a *perturbed* parameter point
-/// without duplicating it. SAEM's M-step θ gradient uses exactly that: with a
-/// magnitude active it forward-differences this whole quantity — capturing both
-/// the prediction channel and the magnitude's own direct-θ channel — instead of
-/// chaining an analytic `∂nll/∂f` that would silently drop the second one.
+/// Single owner of the "score these predictions against this magnitude" formula so a
+/// diagonal-`R` estimator can evaluate it at a *perturbed* parameter point. SAEM's M-step θ
+/// gradient forward-differences this whole quantity when a magnitude is active, capturing the
+/// prediction channel and the magnitude's direct-θ channel (an analytic `∂nll/∂f` would drop
+/// the second).
 ///
-/// `frem_var[j] = Some(v)` overrides observation `j`'s variance outright (FREM
-/// covariate pseudo-observations use `EPSCOV²`, not the PK residual error, and
-/// carry neither the magnitude nor `ruv_scale`). Variances are guarded
-/// ([`guard_variance`]) exactly as the callers' inline loops do and predictions are
-/// not floored at all (#2440), so this is a drop-in for them. Censored (M3) rows are
-/// **not** handled — callers with `BloqMethod::M3`
+/// `frem_var[j] = Some(v)` overrides observation `j`'s variance outright (FREM covariate
+/// pseudo-observations use `EPSCOV²` and carry neither the magnitude nor `ruv_scale`).
+/// Variances are guarded ([`guard_variance`]) as in the callers' inline loops and predictions
+/// are not floored (#2440). Censored (M3) rows are **not** handled; `BloqMethod::M3` callers
 /// take their own path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gaussian_obs_nll_scaled(
-    error_spec: &ErrorSpec,
-    err_keys: &[usize],
-    observations: &[f64],
-    preds: &[f64],
-    sigma_values: &[f64],
-    correlations: &[ResidualCorrelation],
-    ruv_scale: f64,
-    frem_var: Option<&[Option<f64>]>,
-    ruv_mult: Option<&[Vec<f64>]>,
+    error_spec: &ErrorSpec, err_keys: &[usize], observations: &[f64], preds: &[f64],
+    sigma_values: &[f64], correlations: &[ResidualCorrelation], ruv_scale: f64,
+    frem_var: Option<&[Option<f64>]>, ruv_mult: Option<&[Vec<f64>]>,
 ) -> f64 {
     let mut nll = 0.0_f64;
     for (j, (&y, &f_raw)) in observations.iter().zip(preds.iter()).enumerate() {
@@ -995,18 +1161,17 @@ pub(crate) fn gaussian_obs_nll_scaled(
 /// The structure a subject's residual covariance `R` is built from (#1081).
 ///
 /// Every consumer that asks "can `R` couple two observation rows?" asks
-/// [`is_dense`](Self::is_dense) on one of these — directly, or through
-/// `ModelParameters::residual_is_dense` / `CompiledModel::residual_is_dense` — and
-/// every dense-`R` builder takes one, so a second source of off-diagonal terms is
-/// one field here and one clause in `is_dense`, not ~45 call sites that each test
-/// `residual_correlations.is_empty()` and would each silently score a correlated
-/// model with independent residuals if missed. `tests/residual_is_dense_is_the_one_predicate.rs`
-/// keeps it that way.
+/// [`is_dense`](Self::is_dense) on one of these (directly, or through
+/// `ModelParameters::residual_is_dense` / `CompiledModel::residual_is_dense`), and every
+/// dense-`R` builder takes one, so a second source of off-diagonal terms is one field here
+/// and one clause in `is_dense`, not ~45 call sites that would each silently score a
+/// correlated model with independent residuals if missed.
+/// `tests/residual_is_dense_is_the_one_predicate.rs` keeps it that way.
 ///
 /// The per-observation *diagonal* helpers ([`ErrorSpec::variance_at_with_correlations`],
-/// [`compute_r_diag_with_correlations`], [`compute_iwres_with_correlations`]) keep
-/// taking the `block_sigma` pairs directly: those carry the within-observation
-/// `combined(...)` term, which is a property of the pairs, not of `R`'s shape.
+/// [`compute_r_diag_with_correlations`], [`compute_iwres_with_correlations`]) keep taking the
+/// `block_sigma` pairs directly: those carry the within-observation `combined(...)` term, a
+/// property of the pairs, not of `R`'s shape.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ResidualCov<'a> {
     /// The `block_sigma` off-diagonal correlations (#847) — the live ones from the
@@ -1028,10 +1193,7 @@ impl<'a> ResidualCov<'a> {
     /// The structure carried by a bare `block_sigma` correlation list — the shape every
     /// `pub` builder taking `&[ResidualCorrelation]` describes.
     pub(crate) fn block_sigma(pairs: &'a [ResidualCorrelation]) -> Self {
-        Self {
-            pairs,
-            serial: None,
-        }
+        Self { pairs, serial: None }
     }
 
     /// Can `R` hold an off-diagonal term? The one predicate for "take the dense-`R`
@@ -1045,10 +1207,7 @@ impl<'a> ResidualCov<'a> {
 /// Compute residual variances including fixed residual correlations from
 /// `block_sigma`.
 pub fn compute_r_diag_with_correlations(
-    error_spec: &ErrorSpec,
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    sigma_values: &[f64],
+    error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], sigma_values: &[f64],
     correlations: &[ResidualCorrelation],
 ) -> Vec<f64> {
     if correlations.is_empty() {
@@ -1079,11 +1238,7 @@ fn observation_occasion_key(occasions: &[u32], j: usize) -> u32 {
 /// reader moved a ULP below a co-timed `MDV=1` / `EVID=2` row still pairs with
 /// its co-timed twin (#1959).
 fn same_residual_block(
-    obs_times: &[f64],
-    _obs_raw_times: &[f64],
-    occasions: &[u32],
-    obs_l2: &[i64],
-    j: usize,
+    obs_times: &[f64], _obs_raw_times: &[f64], occasions: &[u32], obs_l2: &[i64], j: usize,
     k: usize,
 ) -> bool {
     let l2j = obs_l2.get(j).copied().unwrap_or(0);
@@ -1104,13 +1259,14 @@ fn same_residual_block(
 /// [`ErrorSpec::variance_at_scaled`] (instantiated at `f64`) and the adjoint's generic
 /// `R` ([`r_matrix_g`]).
 pub(crate) fn loadings_variance_g<T: crate::sens::num::PkNum>(
-    loadings: &[(usize, T)],
-    sigma: &[T],
-    correlations: &[ResidualCorrelation],
+    loadings: &[(usize, T)], sigma: &[T], correlations: &[ResidualCorrelation],
     rho: impl Fn(usize) -> T,
 ) -> T {
     match loadings_variance_sum(loadings, sigma, correlations, rho) {
-        Some(v) if variance_is_guarded(v.val()) => T::from_f64(MIN_VARIANCE),
+        // `variance_is_guarded` through the branch API (a recording records it, #2786).
+        Some(v) if !v.br_cmp_c(crate::sens::num::BranchCmp::Ge, f64::MIN_POSITIVE) => {
+            T::from_f64(MIN_VARIANCE)
+        }
         Some(v) => v,
         None => T::from_f64(f64::NAN),
     }
@@ -1118,9 +1274,7 @@ pub(crate) fn loadings_variance_g<T: crate::sens::num::PkNum>(
 
 /// [`loadings_variance_g`] before the invalid-variance guard.
 pub(crate) fn loadings_variance_raw_g<T: crate::sens::num::PkNum>(
-    loadings: &[(usize, T)],
-    sigma: &[T],
-    correlations: &[ResidualCorrelation],
+    loadings: &[(usize, T)], sigma: &[T], correlations: &[ResidualCorrelation],
     rho: impl Fn(usize) -> T,
 ) -> T {
     loadings_variance_sum(loadings, sigma, correlations, rho).unwrap_or(T::from_f64(f64::NAN))
@@ -1130,9 +1284,7 @@ pub(crate) fn loadings_variance_raw_g<T: crate::sens::num::PkNum>(
 /// slice) — which both variants report as an unguarded `NaN`, so a spec error is never
 /// scored as a finite row.
 fn loadings_variance_sum<T: crate::sens::num::PkNum>(
-    loadings: &[(usize, T)],
-    sigma: &[T],
-    correlations: &[ResidualCorrelation],
+    loadings: &[(usize, T)], sigma: &[T], correlations: &[ResidualCorrelation],
     rho: impl Fn(usize) -> T,
 ) -> Option<T> {
     if loadings.is_empty() {
@@ -1160,12 +1312,8 @@ fn loadings_variance_sum<T: crate::sens::num::PkNum>(
 /// row-wise FOCEI objective uses it for a correlated model whose subject has censored or
 /// FREM rows, so it scores the same correlated variance the inner objective does.
 pub(crate) fn residual_rd2_corr(
-    error_spec: &ErrorSpec,
-    cmt: usize,
-    f: f64,
-    sigma: &[f64],
-    correlations: &[ResidualCorrelation],
-    mult: Option<&[f64]>,
+    error_spec: &ErrorSpec, cmt: usize, f: f64, sigma: &[f64],
+    correlations: &[ResidualCorrelation], mult: Option<&[f64]>,
 ) -> (f64, f64, f64) {
     use crate::sens::dual2::Dual2;
     use crate::sens::num::PkNum;
@@ -1193,29 +1341,30 @@ pub(crate) fn residual_rd2_corr(
 /// any residual-magnitude parameters), and `σ`, the `block_sigma` ρ's (`rho(k)` for
 /// correlation `k`) and the serial ρ are generic too, so on the adjoint's tape `R`
 /// carries exact derivatives in `f` and in every residual parameter.
+///
+/// It also returns `R`'s coupling blocks ([`RBlocks`]): the connected components of the
+/// pairs it wrote, read from the same pair lists, so an entry between two blocks is the
+/// structural zero `T::from_f64(0.0)` it was initialised to. A factorisation that skips
+/// those entries does the same arithmetic on every nonzero one (#3060).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn r_matrix_g<T: crate::sens::num::PkNum>(
-    loadings: impl Fn(usize) -> Vec<(usize, T)>,
-    n: usize,
-    subject: &Subject,
-    sigma: &[T],
-    cov: ResidualCov<'_>,
-    rho: impl Fn(usize) -> T,
-    serial_rho: Option<T>,
-) -> Vec<Vec<T>> {
+    loadings: impl Fn(usize) -> Vec<(usize, T)>, n: usize, subject: &Subject, sigma: &[T],
+    cov: ResidualCov<'_>, rho: impl Fn(usize) -> T, serial_rho: Option<T>,
+) -> (Vec<Vec<T>>, RBlocks) {
     let lt: Vec<Vec<(usize, T)>> = (0..n).map(&loadings).collect();
     let mut r = vec![vec![T::from_f64(0.0); n]; n];
     for j in 0..n {
         r[j][j] = loadings_variance_g(&lt[j], sigma, cov.pairs, &rho);
     }
+    let mut blocks = RBlocks::singletons(n);
     if !cov.is_dense() {
-        return r;
+        return (r, blocks);
     }
-    let lf: Vec<Vec<(usize, f64)>> = lt
-        .iter()
-        .map(|l| l.iter().map(|&(i, c)| (i, c.val())).collect())
-        .collect();
-    let sigma_v: Vec<f64> = sigma.iter().map(|x| x.val()).collect();
+    // The pairing reads the loadings' slots only (the value covariance it also returns is
+    // recomputed below on `T`): no value of a generic number is read.
+    let lf: Vec<Vec<(usize, f64)>> =
+        lt.iter().map(|l| l.iter().map(|&(i, _)| (i, 0.0)).collect()).collect();
+    let sigma_v = vec![0.0; sigma.len()];
     for (j, k, _) in match_partners(
         &lf,
         &subject.obs_times,
@@ -1228,24 +1377,24 @@ pub(crate) fn r_matrix_g<T: crate::sens::num::PkNum>(
         let c = cross_observation_covariance(&lt[j], &lt[k], sigma, cov.pairs, &rho);
         r[j][k] = c;
         r[k][j] = c;
+        blocks.join(j, k);
     }
     if let (Some(serial), Some(rho_t)) = (cov.serial, serial_rho) {
-        match serial_pairs_jet(
-            serial,
+        match serial_pairs_shape(
+            serial.kind,
             &subject.obs_rgroup,
             &subject.obs_times,
             &subject.obs_raw_times,
             n,
         ) {
             Some(pairs) => {
-                for (j, k, [c, d1, d2, d3, d4]) in pairs {
-                    // C_jk(ρ) with four ρ-derivatives, so the serial ρ is differentiated
-                    // exactly to every order a recording reads (the exact anchor's covariance
-                    // nested dual reads the fourth).
-                    let v = rho_t.lift4(c, d1, d2, d3, d4)
-                        * same_slot_covariance(&lt[j], &lt[k], sigma);
+                for (j, k, shape) in pairs {
+                    // C_jk(ρ) on `T`, so the serial ρ is differentiated exactly to every
+                    // order (#2786: a recording takes the power, not a jet at ρ's value).
+                    let v = shape.coefficient(rho_t) * same_slot_covariance(&lt[j], &lt[k], sigma);
                     r[j][k] = r[j][k] + v;
                     r[k][j] = r[k][j] + v;
+                    blocks.join(j, k);
                 }
             }
             None => {
@@ -1254,18 +1403,104 @@ pub(crate) fn r_matrix_g<T: crate::sens::num::PkNum>(
                         *x = T::from_f64(f64::NAN);
                     }
                 }
+                // Every entry is written: one block.
+                blocks = RBlocks::one(n);
             }
         }
     }
-    r
+    (r, blocks.finish())
+}
+
+/// The coupling blocks of a residual covariance `R` ([`r_matrix_g`]): rows in different
+/// blocks have a structural zero between them, so `R` is block diagonal up to a permutation
+/// and its Cholesky factor, inverse and every `R⁻¹·X` with `X` sharing the pattern are too.
+/// A model whose correlation couples pairs of observations (`correlation cs(RHO) by PAIR`,
+/// a `block_sigma` pair at one time) has `n/2` blocks of 2 where the dense factorisation does
+/// `n³/6` work and the solves behind `∂R` another `n³` per random effect (#3060).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RBlocks {
+    /// Per row, its block's representative (a union–find parent until [`Self::finish`], then
+    /// the block's smallest row).
+    of: Vec<usize>,
+    /// Per representative, the rows of its block in ascending order (after
+    /// [`Self::finish`]; empty for a row that represents no block).
+    rows: Vec<Vec<usize>>,
+}
+
+impl RBlocks {
+    /// Every row its own block (a diagonal `R`).
+    pub(crate) fn singletons(n: usize) -> Self {
+        RBlocks { of: (0..n).collect(), rows: Vec::new() }.finish()
+    }
+
+    /// One block of every row (a dense `R`).
+    pub(crate) fn one(n: usize) -> Self {
+        RBlocks { of: vec![0; n], rows: Vec::new() }.finish()
+    }
+
+    fn root(&mut self, mut j: usize) -> usize {
+        while self.of[j] != j {
+            self.of[j] = self.of[self.of[j]];
+            j = self.of[j];
+        }
+        j
+    }
+
+    fn join(&mut self, j: usize, k: usize) {
+        let (a, b) = (self.root(j), self.root(k));
+        // The smaller row is the root, so a finished block's representative is its first row.
+        let (lo, hi) = (a.min(b), a.max(b));
+        self.of[hi] = lo;
+    }
+
+    fn finish(mut self) -> Self {
+        let n = self.of.len();
+        for j in 0..n {
+            let r = self.root(j);
+            self.of[j] = r;
+        }
+        let mut rows: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for j in 0..n {
+            rows[self.of[j]].push(j);
+        }
+        self.rows = rows;
+        self
+    }
+
+    /// The rows `R` couples row `j` to, `j` included, ascending.
+    pub(crate) fn rows(&self, j: usize) -> &[usize] {
+        &self.rows[self.of[j]]
+    }
+
+    /// Blocks given per row as a group label (a test's fixture, no `R` built).
+    #[cfg(test)]
+    pub(crate) fn from_groups(group: &[usize]) -> Self {
+        let mut b = RBlocks { of: (0..group.len()).collect(), rows: Vec::new() };
+        for j in 0..group.len() {
+            for k in 0..j {
+                if group[k] == group[j] {
+                    b.join(k, j);
+                }
+            }
+        }
+        b.finish()
+    }
+
+    /// Whether rows `j` and `k` are in one block (`R[j][k]` may be nonzero).
+    #[cfg(test)]
+    pub(crate) fn same(&self, j: usize, k: usize) -> bool {
+        self.of[j] == self.of[k]
+    }
+
+    /// The number of rows.
+    pub(crate) fn len(&self) -> usize {
+        self.of.len()
+    }
 }
 
 fn cross_observation_covariance<T: crate::sens::num::PkNum>(
-    load_j: &[(usize, T)],
-    load_k: &[(usize, T)],
-    sigma_values: &[T],
-    correlations: &[ResidualCorrelation],
-    rho: impl Fn(usize) -> T,
+    load_j: &[(usize, T)], load_k: &[(usize, T)], sigma_values: &[T],
+    correlations: &[ResidualCorrelation], rho: impl Fn(usize) -> T,
 ) -> T {
     let mut cov = T::from_f64(0.0);
     for (ck, corr) in correlations.iter().enumerate() {
@@ -1283,26 +1518,14 @@ fn cross_observation_covariance<T: crate::sens::num::PkNum>(
             return T::from_f64(f64::NAN);
         };
         let cov_ij = rho(ck) * si * sj;
-        let ci_j = load_j
-            .iter()
-            .find(|(idx, _)| *idx == corr.sigma_i)
-            .map(|(_, coeff)| *coeff);
-        let cj_k = load_k
-            .iter()
-            .find(|(idx, _)| *idx == corr.sigma_j)
-            .map(|(_, coeff)| *coeff);
+        let ci_j = load_j.iter().find(|(idx, _)| *idx == corr.sigma_i).map(|(_, coeff)| *coeff);
+        let cj_k = load_k.iter().find(|(idx, _)| *idx == corr.sigma_j).map(|(_, coeff)| *coeff);
         if let (Some(ci), Some(cj)) = (ci_j, cj_k) {
             cov = cov + ci * cj * cov_ij;
         }
 
-        let cj_j = load_j
-            .iter()
-            .find(|(idx, _)| *idx == corr.sigma_j)
-            .map(|(_, coeff)| *coeff);
-        let ci_k = load_k
-            .iter()
-            .find(|(idx, _)| *idx == corr.sigma_i)
-            .map(|(_, coeff)| *coeff);
+        let cj_j = load_j.iter().find(|(idx, _)| *idx == corr.sigma_j).map(|(_, coeff)| *coeff);
+        let ci_k = load_k.iter().find(|(idx, _)| *idx == corr.sigma_i).map(|(_, coeff)| *coeff);
         if let (Some(cj), Some(ci)) = (cj_j, ci_k) {
             cov = cov + cj * ci * cov_ij;
         }
@@ -1320,9 +1543,7 @@ fn cross_observation_covariance<T: crate::sens::num::PkNum>(
 /// partner and the derivative builders keep emitting the nonzero slope-loading
 /// cross term.
 pub(crate) fn loadings_share_correlation(
-    load_j: &[(usize, f64)],
-    load_k: &[(usize, f64)],
-    correlations: &[ResidualCorrelation],
+    load_j: &[(usize, f64)], load_k: &[(usize, f64)], correlations: &[ResidualCorrelation],
 ) -> bool {
     correlations.iter().any(|corr| {
         let j_has_i = load_j.iter().any(|(idx, _)| *idx == corr.sigma_i);
@@ -1340,37 +1561,25 @@ pub(crate) fn loadings_share_correlation(
 
 /// Match observations into cross-covariance pairs within each residual block.
 ///
-/// [`same_residual_block`] decides which rows may pair, and the grouping source
-/// sets the pairing rule:
+/// [`same_residual_block`] decides which rows may pair; the grouping source sets the rule:
 ///
-/// * **Explicit `L2` group** — the rows are one user-declared correlated unit,
-///   so **every** complementary pair in the group is correlated (all-to-all). A
-///   genuine 3+ endpoint block (e.g. parent + two metabolites, each pair
-///   correlated and jointly positive-definite) keeps its full cross-covariance
-///   structure. Over-grouping true replicates into one L2 unit would make that
-///   block indefinite and fail `R.cholesky()` loudly — which is the user telling
-///   the fit their grouping is wrong, not a silent drop.
-/// * **`(time, occasion)` fallback** — replicate assays cannot be told apart, so
-///   partners are matched **one-to-one, greedily in row order**: each unmatched
-///   row takes the first later unmatched row in its block with a nonzero cross
-///   covariance. This yields disjoint 2×2 pairs, so a co-temporal 4-row
-///   replicate block stays PD instead of collapsing to the invalid sentinel
-///   (issue #827).
+/// * **Explicit `L2` group**: the rows are one user-declared correlated unit, so **every**
+///   complementary pair is correlated (all-to-all), keeping a 3+ endpoint block's full
+///   cross-covariance structure. Over-grouping true replicates makes the block indefinite and
+///   fails `R.cholesky()` loudly (the user's grouping is wrong, not a silent drop).
+/// * **`(time, occasion)` fallback**: replicate assays cannot be told apart, so partners are
+///   matched **one-to-one, greedily in row order** (each unmatched row takes the first later
+///   unmatched row in its block with a nonzero cross covariance). This yields disjoint 2×2
+///   pairs, so a co-temporal 4-row replicate block stays PD instead of collapsing to the
+///   invalid sentinel (#827).
 ///
-/// Returns `(j, k, cov)` triples with `j < k`. `cov` is the value-loading cross
-/// covariance the two `R` builders reuse directly (avoiding a recompute); the
-/// derivative builders take only the `(j, k)` pairing and recompute with slope
-/// loadings. `loadings[j]` are observation `j`'s sigma value loadings (slot
-/// presence is identical for slope loadings, so the same pairing drives the
-/// derivative builders).
+/// Returns `(j, k, cov)` triples with `j < k`. `cov` is the value-loading cross covariance
+/// the two `R` builders reuse; the derivative builders take only the `(j, k)` pairing and
+/// recompute with slope loadings (`loadings[j]` are observation `j`'s sigma value loadings;
+/// slot presence is identical for slope loadings).
 fn match_partners(
-    loadings: &[Vec<(usize, f64)>],
-    obs_times: &[f64],
-    obs_raw_times: &[f64],
-    occasions: &[u32],
-    obs_l2: &[i64],
-    sigma_values: &[f64],
-    correlations: &[ResidualCorrelation],
+    loadings: &[Vec<(usize, f64)>], obs_times: &[f64], obs_raw_times: &[f64], occasions: &[u32],
+    obs_l2: &[i64], sigma_values: &[f64], correlations: &[ResidualCorrelation],
 ) -> Vec<(usize, usize, f64)> {
     let n = loadings.len();
     let mut pairs = Vec::new();
@@ -1503,14 +1712,10 @@ pub(crate) fn residual_level(
 /// one `fitted_population` prepared (`simulate()`, `compute_npde_npd`): such a caller has
 /// no way to assign blocks itself, and an unassigned population gets a NaN `R`.
 pub(crate) fn with_residual_blocks<'a>(
-    model: &crate::types::CompiledModel,
-    population: &'a crate::types::Population,
+    model: &crate::types::CompiledModel, population: &'a crate::types::Population,
 ) -> std::borrow::Cow<'a, crate::types::Population> {
     let unassigned = model.residual_serial.is_some()
-        && population
-            .subjects
-            .iter()
-            .any(|s| s.obs_rgroup.len() != s.obs_times.len());
+        && population.subjects.iter().any(|s| s.obs_rgroup.len() != s.obs_times.len());
     if !unassigned {
         return std::borrow::Cow::Borrowed(population);
     }
@@ -1523,8 +1728,7 @@ pub(crate) fn with_residual_blocks<'a>(
 /// the step a population takes before a model with a `correlation` line scores
 /// it (#1081). A no-op for any other model.
 pub(crate) fn assign_residual_groups(
-    model: &crate::types::CompiledModel,
-    population: &mut crate::types::Population,
+    model: &crate::types::CompiledModel, population: &mut crate::types::Population,
 ) {
     if model.residual_serial.is_none() {
         return;
@@ -1548,11 +1752,7 @@ pub(crate) fn assign_residual_groups(
 /// builders turn that into a NaN `R`, which fails its factorisation, instead of
 /// scoring the rows as independent.
 fn serial_pairs(
-    serial: SerialCov,
-    obs_rgroup: &[u32],
-    obs_times: &[f64],
-    obs_raw_times: &[f64],
-    n: usize,
+    serial: SerialCov, obs_rgroup: &[u32], obs_times: &[f64], obs_raw_times: &[f64], n: usize,
 ) -> Option<Vec<(usize, usize, f64)>> {
     Some(
         serial_pairs_jet(serial, obs_rgroup, obs_times, obs_raw_times, n)?
@@ -1571,12 +1771,73 @@ fn serial_pairs(
 /// pair's value, and a pair is kept when any of the three is non-zero — at `ρ = 0` the
 /// value vanishes but its derivative does not.
 fn serial_pairs_jet(
-    serial: SerialCov,
-    obs_rgroup: &[u32],
-    obs_times: &[f64],
-    obs_raw_times: &[f64],
-    n: usize,
+    serial: SerialCov, obs_rgroup: &[u32], obs_times: &[f64], obs_raw_times: &[f64], n: usize,
 ) -> Option<Vec<(usize, usize, [f64; 5])>> {
+    let rho = serial.rho;
+    Some(
+        serial_pairs_shape(serial.kind, obs_rgroup, obs_times, obs_raw_times, n)?
+            .into_iter()
+            .map(|(j, k, shape)| (j, k, shape.jet(rho)))
+            .filter(|(_, _, c)| c.iter().any(|&x| x != 0.0))
+            .collect(),
+    )
+}
+
+/// How a serial pair's coefficient depends on `ρ`: `ρ` itself (`cs`), or `ρᵉ` with
+/// `e = |p_j − p_k|` (`ar1`, an integer) or `e = |t_j − t_k|` (`car1`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SerialShape {
+    Linear,
+    Power(f64),
+    IntPower(i32),
+}
+
+impl SerialShape {
+    /// `[C, ∂C/∂ρ, …, ∂⁴C/∂ρ⁴]` at `rho`, each term written so a zero falling-factorial
+    /// coefficient never multiplies a pole at `ρ = 0`.
+    fn jet(self, rho: f64) -> [f64; 5] {
+        match self {
+            SerialShape::Linear => [rho, 1.0, 0.0, 0.0, 0.0],
+            SerialShape::IntPower(lag) => std::array::from_fn(|order| {
+                let order = order as i32;
+                if lag < order {
+                    0.0
+                } else {
+                    let coef: i32 = (0..order).map(|i| lag - i).product();
+                    coef as f64 * rho.powi(lag - order)
+                }
+            }),
+            SerialShape::Power(e) => std::array::from_fn(|order| {
+                let coef: f64 = (0..order).map(|i| e - i as f64).product();
+                if coef == 0.0 {
+                    0.0
+                } else {
+                    coef * rho.powf(e - order as f64)
+                }
+            }),
+        }
+    }
+
+    /// `C(ρ)` on `T`: `ρ`, `ρ` multiplied by itself `lag` times, or `ρᵉ` (`1` at `e = 0`).
+    pub(crate) fn coefficient<T: crate::sens::num::PkNum>(self, rho: T) -> T {
+        match self {
+            SerialShape::Linear => rho,
+            SerialShape::IntPower(lag) => {
+                (1..lag).fold(if lag == 0 { T::from_f64(1.0) } else { rho }, |a, _| a * rho)
+            }
+            SerialShape::Power(e) if e == 0.0 => T::from_f64(1.0),
+            SerialShape::Power(e) => rho.pow(T::from_f64(e)),
+        }
+    }
+}
+
+/// Each serial pair `(j, k)` with its coefficient's [`SerialShape`]: the pairs of one
+/// residual group (`obs_rgroup`, `0` none), `ar1`'s lag from each row's position in its
+/// group's time order. `None` when the population lacks its residual blocks.
+fn serial_pairs_shape(
+    kind: crate::types::ResidualSerialKind, obs_rgroup: &[u32], obs_times: &[f64],
+    obs_raw_times: &[f64], n: usize,
+) -> Option<Vec<(usize, usize, SerialShape)>> {
     if n == 0 {
         return Some(Vec::new());
     }
@@ -1585,13 +1846,10 @@ fn serial_pairs_jet(
     }
     let time = |j: usize| crate::types::written_time(obs_times, obs_raw_times, j);
     let mut pos = vec![0usize; n];
-    if serial.kind == crate::types::ResidualSerialKind::Ar1 {
+    if kind == crate::types::ResidualSerialKind::Ar1 {
         let mut order: Vec<usize> = (0..n).filter(|&j| obs_rgroup[j] != 0).collect();
-        order.sort_by(|&a, &b| {
-            obs_rgroup[a]
-                .cmp(&obs_rgroup[b])
-                .then(time(a).total_cmp(&time(b)))
-                .then(a.cmp(&b))
+        order.cold_sort_by(&|&a, &b| {
+            obs_rgroup[a].cmp(&obs_rgroup[b]).then(time(a).total_cmp(&time(b))).then(a.cmp(&b))
         });
         let mut prev = None;
         let mut p = 0usize;
@@ -1614,39 +1872,16 @@ fn serial_pairs_jet(
             if obs_rgroup[k] != g {
                 continue;
             }
-            let rho = serial.rho;
-            // `ρᵉ` and its first four ρ-derivatives (the exact anchor's covariance nested dual
-            // reads all four), each term written so a zero falling-factorial coefficient
-            // (`e ∈ {0, 1, 2, 3}`) never multiplies a pole at `ρ = 0`.
-            let power = |e: f64| -> [f64; 5] {
-                std::array::from_fn(|order| {
-                    let coef: f64 = (0..order).map(|i| e - i as f64).product();
-                    if coef == 0.0 {
-                        0.0
-                    } else {
-                        coef * rho.powf(e - order as f64)
-                    }
-                })
-            };
-            let c = match serial.kind {
-                crate::types::ResidualSerialKind::Cs => [rho, 1.0, 0.0, 0.0, 0.0],
+            let shape = match kind {
+                crate::types::ResidualSerialKind::Cs => SerialShape::Linear,
                 crate::types::ResidualSerialKind::Ar1 => {
-                    let lag = pos[j].abs_diff(pos[k]) as i32;
-                    std::array::from_fn(|order| {
-                        let order = order as i32;
-                        if lag < order {
-                            0.0
-                        } else {
-                            let coef: i32 = (0..order).map(|i| lag - i).product();
-                            coef as f64 * rho.powi(lag - order)
-                        }
-                    })
+                    SerialShape::IntPower(pos[j].abs_diff(pos[k]) as i32)
                 }
-                crate::types::ResidualSerialKind::Car1 => power((time(j) - time(k)).abs()),
+                crate::types::ResidualSerialKind::Car1 => {
+                    SerialShape::Power((time(j) - time(k)).abs())
+                }
             };
-            if c.iter().any(|&x| x != 0.0) {
-                out.push((j, k, c));
-            }
+            out.push((j, k, shape));
         }
     }
     Some(out)
@@ -1657,17 +1892,12 @@ fn serial_pairs_jet(
 /// loadings, so the derivative builders pass slope (or curvature) loadings for
 /// one side, exactly as they do for [`cross_observation_covariance`].
 fn same_slot_covariance<T: crate::sens::num::PkNum>(
-    load_a: &[(usize, T)],
-    load_b: &[(usize, T)],
-    sigma_values: &[T],
+    load_a: &[(usize, T)], load_b: &[(usize, T)], sigma_values: &[T],
 ) -> T {
     let mut cov = T::from_f64(0.0);
     for &(idx, a) in load_a {
         if let Some(&(_, b)) = load_b.iter().find(|(i, _)| *i == idx) {
-            let sg = sigma_values
-                .get(idx)
-                .copied()
-                .unwrap_or(T::from_f64(f64::NAN));
+            let sg = sigma_values.get(idx).copied().unwrap_or(T::from_f64(f64::NAN));
             cov = cov + a * b * sg * sg;
         }
     }
@@ -1679,13 +1909,8 @@ fn same_slot_covariance<T: crate::sens::num::PkNum>(
 /// A population without its residual blocks gets a NaN `R` (see [`serial_pairs`]).
 #[allow(clippy::too_many_arguments)]
 fn fill_serial_covariances(
-    r: &mut DMatrix<f64>,
-    cov: ResidualCov<'_>,
-    loadings: &[Vec<(usize, f64)>],
-    obs_rgroup: &[u32],
-    obs_times: &[f64],
-    obs_raw_times: &[f64],
-    sigma_values: &[f64],
+    r: &mut DMatrix<f64>, cov: ResidualCov<'_>, loadings: &[Vec<(usize, f64)>], obs_rgroup: &[u32],
+    obs_times: &[f64], obs_raw_times: &[f64], sigma_values: &[f64],
 ) {
     let Some(serial) = cov.serial else {
         return;
@@ -1712,14 +1937,8 @@ fn fill_serial_covariances(
 /// records such as total/unbound assays written as separate rows.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_r_matrix_with_correlations(
-    error_spec: &ErrorSpec,
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    obs_times: &[f64],
-    obs_raw_times: &[f64],
-    occasions: &[u32],
-    obs_l2: &[i64],
-    sigma_values: &[f64],
+    error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], obs_times: &[f64],
+    obs_raw_times: &[f64], occasions: &[u32], obs_l2: &[i64], sigma_values: &[f64],
     correlations: &[ResidualCorrelation],
 ) -> DMatrix<f64> {
     compute_r_matrix_with_correlations_cov(
@@ -1740,16 +1959,9 @@ pub fn compute_r_matrix_with_correlations(
 /// form every in-crate caller uses (#1081).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_r_matrix_with_correlations_cov(
-    error_spec: &ErrorSpec,
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    obs_times: &[f64],
-    obs_raw_times: &[f64],
-    occasions: &[u32],
-    obs_l2: &[i64],
-    obs_rgroup: &[u32],
-    sigma_values: &[f64],
-    cov: ResidualCov<'_>,
+    error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], obs_times: &[f64],
+    obs_raw_times: &[f64], occasions: &[u32], obs_l2: &[i64], obs_rgroup: &[u32],
+    sigma_values: &[f64], cov: ResidualCov<'_>,
 ) -> DMatrix<f64> {
     let correlations = cov.pairs;
     // NOTE: deliberately NOT delegated to `_scaled` with an empty multiplier.
@@ -1818,16 +2030,9 @@ pub(crate) fn compute_r_matrix_with_correlations_cov(
 /// `_scaled(..., &[])` (that is the exact regression this revert prevents).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_r_matrix_with_correlations_scaled(
-    error_spec: &ErrorSpec,
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    obs_times: &[f64],
-    obs_raw_times: &[f64],
-    occasions: &[u32],
-    obs_l2: &[i64],
-    sigma_values: &[f64],
-    correlations: &[ResidualCorrelation],
-    mult: &[Vec<f64>],
+    error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], obs_times: &[f64],
+    obs_raw_times: &[f64], occasions: &[u32], obs_l2: &[i64], sigma_values: &[f64],
+    correlations: &[ResidualCorrelation], mult: &[Vec<f64>],
 ) -> DMatrix<f64> {
     compute_r_matrix_with_correlations_scaled_cov(
         error_spec,
@@ -1848,17 +2053,9 @@ pub fn compute_r_matrix_with_correlations_scaled(
 /// the form every in-crate caller uses (#1081).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_r_matrix_with_correlations_scaled_cov(
-    error_spec: &ErrorSpec,
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    obs_times: &[f64],
-    obs_raw_times: &[f64],
-    occasions: &[u32],
-    obs_l2: &[i64],
-    obs_rgroup: &[u32],
-    sigma_values: &[f64],
-    cov: ResidualCov<'_>,
-    mult: &[Vec<f64>],
+    error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], obs_times: &[f64],
+    obs_raw_times: &[f64], occasions: &[u32], obs_l2: &[i64], obs_rgroup: &[u32],
+    sigma_values: &[f64], cov: ResidualCov<'_>, mult: &[Vec<f64>],
 ) -> DMatrix<f64> {
     let correlations = cov.pairs;
     let n = ipreds.len();
@@ -1916,13 +2113,8 @@ pub(crate) fn compute_r_matrix_with_correlations_scaled_cov(
 /// `occasions`/`obs_l2` are pulled off `subject`. Folds the identical `match`
 /// that the FOCE/FOCEI/data-term/CWRES paths each carried.
 pub(crate) fn r_matrix_maybe_scaled(
-    error_spec: &ErrorSpec,
-    preds: &[f64],
-    err_keys: &[usize],
-    subject: &Subject,
-    sigma_values: &[f64],
-    cov: ResidualCov<'_>,
-    ruv_mult: Option<&[Vec<f64>]>,
+    error_spec: &ErrorSpec, preds: &[f64], err_keys: &[usize], subject: &Subject,
+    sigma_values: &[f64], cov: ResidualCov<'_>, ruv_mult: Option<&[Vec<f64>]>,
 ) -> DMatrix<f64> {
     match ruv_mult {
         Some(mult) => compute_r_matrix_with_correlations_scaled_cov(
@@ -1954,39 +2146,26 @@ pub(crate) fn r_matrix_maybe_scaled(
 }
 
 /// `∂R/∂f_m` matrices of the dense residual covariance built by
-/// [`compute_r_matrix_with_correlations`] (or its `_scaled` variant) — one
-/// symmetric `n×n` matrix per observation `m`.
+/// [`compute_r_matrix_with_correlations`] (or its `_scaled` variant), one symmetric `n×n`
+/// matrix per observation `m`.
 ///
-/// `dr[m]` is nonzero only in row/column `m`, because every entry of `R`
-/// depends on the prediction vector only through the two observations it
-/// couples, and each sigma loading coefficient is affine in `f` (proportional
-/// slot loads `f`, additive slot a constant). So:
+/// `dr[m]` is nonzero only in row/column `m`: every entry of `R` depends on the predictions
+/// only through the two observations it couples, and each sigma loading is affine in `f`.
+///   * diagonal: `∂R_mm/∂f_m`, the `f`-derivative of `variance_at_scaled`, including any
+///     within-observation `block_sigma` cross term;
+///   * off-diagonal `(m,k)` in the same residual block: `∂R_mk/∂f_m`, which, as
+///     `cross_observation_covariance` is bilinear in the two observations' loadings, is that
+///     cross-covariance with observation `m`'s *slope* loadings
+///     ([`ErrorSpec::sigma_loading_slopes`]) in place of its value loadings.
 ///
-/// * diagonal: `∂R_mm/∂f_m` — the `f`-derivative of `variance_at_scaled`,
-///   including any within-observation `block_sigma` cross term;
-/// * off-diagonal `(m,k)` in the same residual block: `∂R_mk/∂f_m`, which —
-///   because `cross_observation_covariance` is bilinear in the two
-///   observations' loadings — is exactly that cross-covariance evaluated with
-///   observation `m`'s *slope* loadings ([`ErrorSpec::sigma_loading_slopes`])
-///   in place of its value loadings.
-///
-/// Feeds the FOCEI interaction Hessian term
-/// `B_kl = tr(R⁻¹ ∂R/∂η_k R⁻¹ ∂R/∂η_l)` with `∂R/∂η_k = Σ_m H[m,k]·dr[m]`.
-/// `mult` is the #484 per-observation magnitude matrix (`None` ⇒ all ones),
-/// applied identically to the value and slope loadings so the derivative tracks
-/// the magnitude-scaled `R`.
+/// Feeds the FOCEI interaction Hessian term `B_kl = tr(R⁻¹ ∂R/∂η_k R⁻¹ ∂R/∂η_l)` with
+/// `∂R/∂η_k = Σ_m H[m,k]·dr[m]`. `mult` is the #484 per-observation magnitude matrix (`None`
+/// ⇒ all ones), applied identically to value and slope loadings.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_dr_df_matrices(
-    error_spec: &ErrorSpec,
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    obs_times: &[f64],
-    obs_raw_times: &[f64],
-    occasions: &[u32],
-    obs_l2: &[i64],
-    sigma_values: &[f64],
-    correlations: &[ResidualCorrelation],
-    mult: Option<&[Vec<f64>]>,
+    error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], obs_times: &[f64],
+    obs_raw_times: &[f64], occasions: &[u32], obs_l2: &[i64], sigma_values: &[f64],
+    correlations: &[ResidualCorrelation], mult: Option<&[Vec<f64>]>,
 ) -> Vec<DMatrix<f64>> {
     compute_dr_df_matrices_cov(
         error_spec,
@@ -2007,17 +2186,9 @@ pub fn compute_dr_df_matrices(
 /// in-crate caller uses (#1081).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_dr_df_matrices_cov(
-    error_spec: &ErrorSpec,
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    obs_times: &[f64],
-    obs_raw_times: &[f64],
-    occasions: &[u32],
-    obs_l2: &[i64],
-    obs_rgroup: &[u32],
-    sigma_values: &[f64],
-    cov: ResidualCov<'_>,
-    mult: Option<&[Vec<f64>]>,
+    error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], obs_times: &[f64],
+    obs_raw_times: &[f64], occasions: &[u32], obs_l2: &[i64], obs_rgroup: &[u32],
+    sigma_values: &[f64], cov: ResidualCov<'_>, mult: Option<&[Vec<f64>]>,
 ) -> Vec<DMatrix<f64>> {
     let n = ipreds.len();
     let mut out = vec![DMatrix::<f64>::zeros(n, n); n];
@@ -2053,30 +2224,15 @@ pub(crate) fn compute_dr_df_matrices_cov(
 /// [`compute_dr_df_matrices_cov`] stores.
 #[allow(clippy::too_many_arguments)]
 fn visit_dr_df_cov(
-    error_spec: &ErrorSpec,
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    obs_times: &[f64],
-    obs_raw_times: &[f64],
-    occasions: &[u32],
-    obs_l2: &[i64],
-    obs_rgroup: &[u32],
-    sigma_values: &[f64],
-    cov: ResidualCov<'_>,
-    mult: Option<&[Vec<f64>]>,
+    error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], obs_times: &[f64],
+    obs_raw_times: &[f64], occasions: &[u32], obs_l2: &[i64], obs_rgroup: &[u32],
+    sigma_values: &[f64], cov: ResidualCov<'_>, mult: Option<&[Vec<f64>]>,
     sink: &mut impl FnMut(usize, usize, usize, f64),
 ) -> bool {
     let correlations = cov.pairs;
     let n = ipreds.len();
     let (vload, sload, _) = value_slope_loadings(error_spec, ipreds, obs_cmts, sigma_values, mult);
-    let floored = floored_rows(
-        error_spec,
-        ipreds,
-        obs_cmts,
-        sigma_values,
-        correlations,
-        mult,
-    );
+    let floored = floored_rows(error_spec, ipreds, obs_cmts, sigma_values, correlations, mult);
 
     let pairs = match_partners(
         &vload,
@@ -2092,12 +2248,7 @@ fn visit_dr_df_cov(
         if vload[m].is_empty() || floored[m] {
             continue;
         }
-        sink(
-            m,
-            m,
-            m,
-            diag_self_deriv(&vload[m], &sload[m], sigma_values, correlations),
-        );
+        sink(m, m, m, diag_self_deriv(&vload[m], &sload[m], sigma_values, correlations));
     }
     // ∂R_jk/∂f_j for each matched pair (mirrors the pairing that builds `R`):
     // slope loadings of the differentiated row, value loadings of its partner.
@@ -2141,39 +2292,24 @@ fn visit_dr_df_cov(
 /// place of `f` and `1` (`ErrorSpec::scaled_loadings`).
 #[allow(clippy::type_complexity)]
 fn value_slope_loadings(
-    error_spec: &ErrorSpec,
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    sigma_values: &[f64],
+    error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], sigma_values: &[f64],
     mult: Option<&[Vec<f64>]>,
-) -> (
-    Vec<Vec<(usize, f64)>>,
-    Vec<Vec<(usize, f64)>>,
-    Vec<Vec<ScaledLoading>>,
-) {
+) -> (Vec<Vec<(usize, f64)>>, Vec<Vec<(usize, f64)>>, Vec<Vec<ScaledLoading>>) {
     let n = ipreds.len();
     let empty: Vec<f64> = Vec::new();
     let mrow = |j: usize| -> &[f64] {
-        mult.and_then(|m| m.get(j))
-            .map(|v| v.as_slice())
-            .unwrap_or(&empty)
+        mult.and_then(|m| m.get(j)).map(|v| v.as_slice()).unwrap_or(&empty)
     };
     let cmt_at = |j: usize| -> usize { obs_cmts.get(j).copied().unwrap_or(0) };
     let scaled: Vec<Vec<ScaledLoading>> = (0..n)
         .map(|j| {
-            error_spec
-                .scaled_loadings(cmt_at(j), ipreds[j], sigma_values.len(), mrow(j))
-                .to_vec()
+            error_spec.scaled_loadings(cmt_at(j), ipreds[j], sigma_values.len(), mrow(j)).to_vec()
         })
         .collect();
-    let vload: Vec<Vec<(usize, f64)>> = scaled
-        .iter()
-        .map(|row| row.iter().map(|l| (l.idx, l.c)).collect())
-        .collect();
-    let sload: Vec<Vec<(usize, f64)>> = scaled
-        .iter()
-        .map(|row| row.iter().map(|l| (l.idx, l.c1)).collect())
-        .collect();
+    let vload: Vec<Vec<(usize, f64)>> =
+        scaled.iter().map(|row| row.iter().map(|l| (l.idx, l.c)).collect()).collect();
+    let sload: Vec<Vec<(usize, f64)>> =
+        scaled.iter().map(|row| row.iter().map(|l| (l.idx, l.c1)).collect()).collect();
     (vload, sload, scaled)
 }
 
@@ -2187,12 +2323,8 @@ fn value_slope_loadings(
 /// applies on the diagonal path (#958). Off-diagonal entries are never guarded and keep
 /// their terms.
 fn floored_rows(
-    error_spec: &ErrorSpec,
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    sigma_values: &[f64],
-    correlations: &[ResidualCorrelation],
-    mult: Option<&[Vec<f64>]>,
+    error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], sigma_values: &[f64],
+    correlations: &[ResidualCorrelation], mult: Option<&[Vec<f64>]>,
 ) -> Vec<bool> {
     (0..ipreds.len())
         .map(|j| {
@@ -2231,9 +2363,7 @@ fn floored_rows(
 /// guarded row's diagonal before calling this (`floored_rows`), the gate
 /// [`ErrorSpec::dvar_df`] applies on the diagonal path.
 fn diag_self_deriv(
-    vload: &[(usize, f64)],
-    sload: &[(usize, f64)],
-    sigma_values: &[f64],
+    vload: &[(usize, f64)], sload: &[(usize, f64)], sigma_values: &[f64],
     correlations: &[ResidualCorrelation],
 ) -> f64 {
     let coeff = |loads: &[(usize, f64)], slot: usize| -> Option<f64> {
@@ -2257,47 +2387,32 @@ fn diag_self_deriv(
     d
 }
 
-/// Second-order `∂²R/∂f_a∂f_b` tensor of the dense residual covariance — the
-/// curvature companion to [`compute_dr_df_matrices`], returned as `d2r[a][b]`,
-/// an `n×n` symmetric matrix per ordered prediction pair `(a, b)`
-/// (`d2r[a][b] == d2r[b][a]` by equality of mixed partials).
+/// Second-order `∂²R/∂f_a∂f_b` tensor of the dense residual covariance, the curvature
+/// companion to [`compute_dr_df_matrices`], returned as `d2r[a][b]`, an `n×n` symmetric
+/// matrix per ordered prediction pair (`d2r[a][b] == d2r[b][a]`).
 ///
-/// Every sigma loading coefficient is *affine* in `f` (proportional slot loads
-/// `f`, additive slot is constant), so the second `f`-derivative of any loading
-/// is zero. Combined with the fact that each `R` entry couples at most two
-/// observations, only two families of second derivatives survive:
+/// Every sigma loading is affine in `f`, so its second derivative is zero, and each `R` entry
+/// couples at most two observations; two families survive:
 ///
-/// * `d2r[m][m]` has a single nonzero entry at `(m, m)`:
-///   `∂²R_mm/∂f_m²` — the second `f`-derivative of `variance_at_scaled`. With
-///   `c_s` the value loading, `c_s' = slope_s`, `c_s'' = 0`, the within-obs
-///   `block_sigma` cross term `2 ρ σ_i σ_j c_i c_j` differentiates twice to
-///   `4 ρ σ_i σ_j c_i' c_j'` (see `diag_self_second_deriv`). The off-diagonal
-///   entries of `R` have `∂²R_mk/∂f_m² = cross(c_m'', c_k) = 0`, so they do not
-///   appear here.
-/// * `d2r[m][k]` for `m ≠ k` in the same residual block has nonzero entries at
-///   `(m, k)` and `(k, m)`: `∂²R_mk/∂f_m∂f_k`. Because
-///   `cross_observation_covariance` is bilinear in the two observations'
-///   loadings, this mixed partial is exactly that cross-covariance evaluated
-///   with *both* observations' slope loadings — `cross(slope_m, slope_k)`.
+/// * `d2r[m][m]` has a single nonzero entry at `(m, m)`, `∂²R_mm/∂f_m²`, the second
+///   `f`-derivative of `variance_at_scaled`. With `c_s' = slope_s`, `c_s'' = 0`, the
+///   within-obs `block_sigma` cross term `2 ρ σ_i σ_j c_i c_j` differentiates twice to
+///   `4 ρ σ_i σ_j c_i' c_j'` (see `diag_self_second_deriv`). Off-diagonal entries have
+///   `∂²R_mk/∂f_m² = cross(c_m'', c_k) = 0`.
+/// * `d2r[m][k]` for `m ≠ k` in the same residual block has nonzero entries at `(m, k)` and
+///   `(k, m)`: `∂²R_mk/∂f_m∂f_k`, the cross-covariance with *both* observations' slope
+///   loadings, `cross(slope_m, slope_k)` (bilinearity of `cross_observation_covariance`).
 ///
-/// Feeds the dense FOCEI outer-gradient curvature coefficients (the `β`/`α'`
-/// reservoir in `sens_outer_gradient`) and the inner Hessian response
-/// correction, via `∂²R/∂η_k∂η_l = Σ_{m,m'} H[m,k] H[m',l] · d2r[m][m']`
-/// (plus the `Σ_m (∂²f_m/∂η_k∂η_l) · ∂R/∂f_m` term carried by the first-order
-/// [`compute_dr_df_matrices`]). `mult` is the #484 per-observation magnitude
-/// matrix, applied to the slope loadings identically to the first-order path.
+/// Feeds the dense FOCEI outer-gradient curvature coefficients (the `β`/`α'` reservoir in
+/// `sens_outer_gradient`) and the inner Hessian response correction, via
+/// `∂²R/∂η_k∂η_l = Σ_{m,m'} H[m,k] H[m',l] · d2r[m][m']` (plus the
+/// `Σ_m (∂²f_m/∂η_k∂η_l) · ∂R/∂f_m` term carried by [`compute_dr_df_matrices`]). `mult` is the
+/// #484 magnitude matrix, applied to the slope loadings as in the first-order path.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_d2r_df2_matrices(
-    error_spec: &ErrorSpec,
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    obs_times: &[f64],
-    obs_raw_times: &[f64],
-    occasions: &[u32],
-    obs_l2: &[i64],
-    sigma_values: &[f64],
-    correlations: &[ResidualCorrelation],
-    mult: Option<&[Vec<f64>]>,
+    error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], obs_times: &[f64],
+    obs_raw_times: &[f64], occasions: &[u32], obs_l2: &[i64], sigma_values: &[f64],
+    correlations: &[ResidualCorrelation], mult: Option<&[Vec<f64>]>,
 ) -> Vec<Vec<DMatrix<f64>>> {
     compute_d2r_df2_matrices_cov(
         error_spec,
@@ -2318,17 +2433,9 @@ pub fn compute_d2r_df2_matrices(
 /// in-crate caller uses (#1081).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_d2r_df2_matrices_cov(
-    error_spec: &ErrorSpec,
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    obs_times: &[f64],
-    obs_raw_times: &[f64],
-    occasions: &[u32],
-    obs_l2: &[i64],
-    obs_rgroup: &[u32],
-    sigma_values: &[f64],
-    cov: ResidualCov<'_>,
-    mult: Option<&[Vec<f64>]>,
+    error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], obs_times: &[f64],
+    obs_raw_times: &[f64], occasions: &[u32], obs_l2: &[i64], obs_rgroup: &[u32],
+    sigma_values: &[f64], cov: ResidualCov<'_>, mult: Option<&[Vec<f64>]>,
 ) -> Vec<Vec<DMatrix<f64>>> {
     let n = ipreds.len();
     let mut out = vec![vec![DMatrix::<f64>::zeros(n, n); n]; n];
@@ -2352,9 +2459,7 @@ pub(crate) fn compute_d2r_df2_matrices_cov(
         },
     );
     if !ok {
-        out.iter_mut()
-            .flat_map(|row| row.iter_mut())
-            .for_each(|m| m.fill(f64::NAN));
+        out.iter_mut().flat_map(|row| row.iter_mut()).for_each(|m| m.fill(f64::NAN));
     }
     out
 }
@@ -2366,17 +2471,9 @@ pub(crate) fn compute_d2r_df2_matrices_cov(
 /// [`compute_d2r_df2_matrices_cov`] stores.
 #[allow(clippy::too_many_arguments)]
 fn visit_d2r_df2_cov(
-    error_spec: &ErrorSpec,
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    obs_times: &[f64],
-    obs_raw_times: &[f64],
-    occasions: &[u32],
-    obs_l2: &[i64],
-    obs_rgroup: &[u32],
-    sigma_values: &[f64],
-    cov: ResidualCov<'_>,
-    mult: Option<&[Vec<f64>]>,
+    error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], obs_times: &[f64],
+    obs_raw_times: &[f64], occasions: &[u32], obs_l2: &[i64], obs_rgroup: &[u32],
+    sigma_values: &[f64], cov: ResidualCov<'_>, mult: Option<&[Vec<f64>]>,
     sink: &mut impl FnMut(usize, usize, usize, usize, f64),
 ) -> bool {
     let correlations = cov.pairs;
@@ -2387,14 +2484,7 @@ fn visit_d2r_df2_cov(
     // loading's own curvature `c''`, which an affine loading never has.
     let (vload, sload, scaled) =
         value_slope_loadings(error_spec, ipreds, obs_cmts, sigma_values, mult);
-    let floored = floored_rows(
-        error_spec,
-        ipreds,
-        obs_cmts,
-        sigma_values,
-        correlations,
-        mult,
-    );
+    let floored = floored_rows(error_spec, ipreds, obs_cmts, sigma_values, correlations, mult);
 
     let pairs = match_partners(
         &vload,
@@ -2411,33 +2501,37 @@ fn visit_d2r_df2_cov(
             continue;
         }
         // Diagonal curvature ∂²R_mm/∂f_m².
-        sink(
-            m,
-            m,
-            m,
-            m,
-            diag_self_second_deriv(&scaled[m], sigma_values, correlations),
-        );
+        sink(m, m, m, m, diag_self_second_deriv(&scaled[m], sigma_values, correlations));
     }
-    // Mixed partial ∂²R_jk/∂f_j∂f_k for each matched pair (both slope loadings).
+    // Curvature loadings `c''`: zero for an affine loading, live for a `power(...)`
+    // slot (#1182) and `LogCombined`'s `exp(−f)` slot (#2729).
+    let cload: Vec<Vec<(usize, f64)>> =
+        scaled.iter().map(|row| row.iter().map(|l| (l.idx, l.c2)).collect()).collect();
+    // For each matched pair, `R_jk = cross(c_j, c_k)` is bilinear in the two rows'
+    // loadings: the mixed partial `∂²R_jk/∂f_j∂f_k = cross(c_j', c_k')`, and — where a
+    // loading is not affine — the own-row curvatures `∂²R_jk/∂f_j² = cross(c_j'', c_k)`
+    // and `∂²R_jk/∂f_k² = cross(c_j, c_k'')`.
     for &(j, k, _) in &pairs {
-        let d =
-            cross_observation_covariance(&sload[j], &sload[k], sigma_values, correlations, |c| {
-                correlations[c].rho
-            });
+        let cross = |a: &[(usize, f64)], b: &[(usize, f64)]| {
+            cross_observation_covariance(a, b, sigma_values, correlations, |c| correlations[c].rho)
+        };
+        let d = cross(&sload[j], &sload[k]);
         if d != 0.0 {
             sink(j, k, j, k, d);
             sink(k, j, j, k, d);
         }
+        let djj = cross(&cload[j], &vload[k]);
+        if djj != 0.0 {
+            sink(j, j, j, k, djj);
+        }
+        let dkk = cross(&vload[j], &cload[k]);
+        if dkk != 0.0 {
+            sink(k, k, j, k, dkk);
+        }
     }
-    // A `correlation` line (#1081): `∂²R_jk/∂f_j∂f_k = C_jk · Σ c_j' c_k' σ²`, and —
-    // for a `power(...)` slot, whose loading is not affine — the own-row curvature
-    // `∂²R_jk/∂f_j² = C_jk · Σ c_j'' c_k σ²`.
+    // A `correlation` line (#1081): `∂²R_jk/∂f_j∂f_k = C_jk · Σ c_j' c_k' σ²`, and the
+    // own-row curvature `∂²R_jk/∂f_j² = C_jk · Σ c_j'' c_k σ²` of a non-affine loading.
     if let Some(serial) = cov.serial {
-        let cload: Vec<Vec<(usize, f64)>> = scaled
-            .iter()
-            .map(|row| row.iter().map(|l| (l.idx, l.c2)).collect())
-            .collect();
         match serial_pairs(serial, obs_rgroup, obs_times, obs_raw_times, n) {
             Some(spairs) => {
                 for (j, k, c) in spairs {
@@ -2465,9 +2559,7 @@ fn visit_d2r_df2_cov(
 /// loadings (additive slots appear with slope and curvature 0), so iterating
 /// them is sufficient.
 fn diag_self_second_deriv(
-    loads: &[ScaledLoading],
-    sigma_values: &[f64],
-    correlations: &[ResidualCorrelation],
+    loads: &[ScaledLoading], sigma_values: &[f64], correlations: &[ResidualCorrelation],
 ) -> f64 {
     let at = |slot: usize| -> Option<&ScaledLoading> { loads.iter().find(|l| l.idx == slot) };
     let sig = |idx: usize| -> f64 { sigma_values.get(idx).copied().unwrap_or(0.0) };
@@ -2498,10 +2590,7 @@ pub fn iwres(obs: f64, ipred: f64, error_model: ErrorModel, sigma_values: &[f64]
 /// Compute IWRES for all observations, dispatching the error model per
 /// observation by compartment (`obs_cmts` parallel to `observations`/`ipreds`).
 pub fn compute_iwres(
-    observations: &[f64],
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    error_spec: &ErrorSpec,
+    observations: &[f64], ipreds: &[f64], obs_cmts: &[usize], error_spec: &ErrorSpec,
     sigma_values: &[f64],
 ) -> Vec<f64> {
     observations
@@ -2526,13 +2615,8 @@ pub fn compute_iwres(
 /// OFV variance (otherwise late/covariate-varying rows are systematically
 /// mis-scaled).
 pub fn compute_iwres_with_correlations(
-    observations: &[f64],
-    ipreds: &[f64],
-    obs_cmts: &[usize],
-    error_spec: &ErrorSpec,
-    sigma_values: &[f64],
-    correlations: &[ResidualCorrelation],
-    ruv_mult: Option<&[Vec<f64>]>,
+    observations: &[f64], ipreds: &[f64], obs_cmts: &[usize], error_spec: &ErrorSpec,
+    sigma_values: &[f64], correlations: &[ResidualCorrelation], ruv_mult: Option<&[Vec<f64>]>,
 ) -> Vec<f64> {
     if let Some(mult) = ruv_mult {
         // variance_at_scaled handles empty `correlations` (no cross terms) and a
@@ -2566,70 +2650,250 @@ pub fn compute_iwres_with_correlations(
 
 /// Compute pooled lag-1 autocorrelation diagnostics on IWRES across subjects.
 ///
-/// Subjects with fewer than 2 finite IWRES values are skipped.
-/// Returns `(lag1_r, durbin_watson)` where DW = 2.0 indicates no autocorrelation.
+/// Each subject's IWRES is one series (this entry has no `Population` to group by;
+/// the fit's own statistic splits each subject at its residual blocks and at
+/// occasions that do not run in time, #2798 / #2829). Subjects with fewer than 2 finite IWRES values are skipped.
+/// Returns `(lag1_r, durbin_watson)`, the Durbin–Watson statistic pair-normalised:
+/// `Σ (eₜ − eₜ₋₁)² / Σ (eₜ² + eₜ₋₁²)/2` over the same lag pairs, so independent
+/// residuals give 2 whatever the series lengths.
 /// Returns `(f64::NAN, f64::NAN)` when no subject has enough observations.
 pub fn iwres_autocorrelation(subjects: &[SubjectResult]) -> (f64, f64) {
     residual_autocorrelation(subjects.iter().map(|s| s.iwres.as_slice()))
 }
 
-/// [`iwres_autocorrelation`] under a `correlation … by COL` line (#1081): the same
-/// pooled statistics on each subject's IWRES **whitened by the residual covariance
-/// the model fitted**, `w = L⁻¹ D · iwres` with `R = L Lᵀ` the subject's `R` at the
-/// individual predictions and `D = diag(√R_jj)` (so `D · iwres = y − f`).
+/// Whether `subject`'s occasions **run in time** (#2829): each label is one contiguous run of
+/// observation rows, and every label change has a strictly later `obs_times` than the row
+/// before it. True for a subject with no occasions or one.
 ///
-/// Under the model `w` is independent standard normal, so the statistic asks what
-/// it asks of an independent-residual model — is there dependence the model does
-/// *not* explain? On raw IWRES it would report the correlation the line was written
-/// to model (Durbin–Watson 0.99 on the naproxen `cs` fit). A subject whose `R` does
-/// not factor contributes nothing, as a subject with < 2 finite IWRES does.
+/// This tells sequential occasions (the visits of one subject) from parallel ones (the arms of
+/// one study, a nested model's level cells), which restart the clock; no source flag can (a
+/// single `level X by COL in ID` is written into `iov_column`, so arms and visits reach the
+/// fit the same way).
+///
+/// - **Strict** at the boundary: two arms that both start at `t = 0`, one of them a single
+///   baseline row, are parallel.
+/// - The **internal** clock, `obs_times`, not `obs_raw_times`: an `EVID = 4` crossover keeps
+///   running across the reset.
+/// - A derived `iov_occasion` rule always passes (its labels count the edges before each time).
+pub(crate) fn occasions_run_in_time(subject: &crate::types::Subject) -> bool {
+    labels_run_in_time(&subject.occasions, &subject.obs_times)
+}
+
+/// Whether `subject`'s **residual blocks** run in time (#2858): the rule of
+/// [`occasions_run_in_time`] on `obs_rgroup`, the blocks of a `correlation … by`
+/// line. Block 0, the rows in no block, is a label like any other. True for a
+/// subject with no blocks or one.
+///
+/// A line `by` a column whose groups follow one another in time (`by OCC` over
+/// visits) leaves the rows of two consecutive blocks independent, and a pair that
+/// joins one block's last row to the next block's first is then a real lag pair of
+/// the decorrelated residuals. Blocks that restart the clock (`by ARM`) are parallel
+/// and stay apart.
+pub(crate) fn residual_blocks_run_in_time(subject: &crate::types::Subject) -> bool {
+    labels_run_in_time(&subject.obs_rgroup, &subject.obs_times)
+}
+
+/// The one rule behind [`occasions_run_in_time`] and
+/// [`residual_blocks_run_in_time`]: every label of `labels` (one per observation
+/// row) is one contiguous run, and each change of label is at a strictly later
+/// `obs_times`.
+fn labels_run_in_time(labels: &[u32], obs_times: &[f64]) -> bool {
+    let mut closed: Vec<u32> = Vec::new();
+    for j in 1..labels.len() {
+        if labels[j] == labels[j - 1] {
+            continue;
+        }
+        closed.push(labels[j - 1]);
+        let later = match (obs_times.get(j), obs_times.get(j - 1)) {
+            (Some(t), Some(prev)) => t > prev,
+            _ => false,
+        };
+        if !later || closed.contains(&labels[j]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The series the fit's Durbin–Watson statistic pairs within (#2798): `values` (one per
+/// observation row of `subject`) split into the rows sharing the key
+/// `(occasions[j], obs_rgroup[j])`. Each part is read only when it does **not** run in time:
+/// the occasions ([`occasions_run_in_time`], #2829) and the residual blocks
+/// ([`residual_blocks_run_in_time`], #2858) are tested apart, by the same rule. Rows are
+/// grouped **by key**, not by contiguous run, in row order; groups come out in order of first
+/// appearance.
+///
+/// The key is what the fit grouped by: the occasions are the prepared population's (an
+/// `iov_column`, a derived `iov_occasion` rule, or a nested model's level cells,
+/// `assign_level_cells`), the residual blocks a `correlation … by` line's
+/// (`assign_residual_groups`). Occasions in time are one residual series: a pair joining one
+/// visit's last row to the next visit's first is a real lag pair (with one observation per
+/// occasion the only kind; split there, a sparse TDM fit had no statistic). Parallel occasions
+/// restart the clock, so the same pair would join one arm's last visit to another arm's first.
+///
+/// Whitened residuals split the same way: the Cholesky factor of a block-diagonal (up to
+/// permutation) `R` has no fill between blocks, and under the model the whitened rows of two
+/// blocks are independent, so a pair across blocks in time asks the statistic's own question
+/// (dependence the line does not explain). Split there, a line `by` the visits hid the
+/// cross-visit pairs and, with one row per block, gave `NaN` (#2858).
+pub(crate) fn split_by_residual_group(
+    values: &[f64], subject: &crate::types::Subject,
+) -> Vec<Vec<f64>> {
+    // A subject's vector is either empty (the key part is absent: every row `None`)
+    // or one entry per row, so `get` alone reads both cases.
+    let part = |v: &[u32], j: usize| v.get(j).copied();
+    let occasions: &[u32] = if occasions_run_in_time(subject) { &[] } else { &subject.occasions };
+    let blocks: &[u32] =
+        if residual_blocks_run_in_time(subject) { &[] } else { &subject.obs_rgroup };
+    let mut keys: Vec<(Option<u32>, Option<u32>)> = Vec::new();
+    let mut groups: Vec<Vec<f64>> = Vec::new();
+    for (j, &e) in values.iter().enumerate() {
+        let key = (part(occasions, j), part(blocks, j));
+        match keys.iter().position(|k| *k == key) {
+            Some(g) => groups[g].push(e),
+            None => {
+                keys.push(key);
+                groups.push(vec![e]);
+            }
+        }
+    }
+    groups
+}
+
+/// The fit's statistic on raw IWRES (#2798): [`iwres_autocorrelation`] with each
+/// subject's series split by [`split_by_residual_group`] on the **prepared**
+/// `population` (the one the fit scored, whose occasions and residual blocks are
+/// set), so lag pairs never join one arm's or level cell's last row to the next
+/// one's first. Occasions that run in time stay one series (#2829).
+pub(crate) fn grouped_iwres_autocorrelation(
+    population: &crate::types::Population, subjects: &[SubjectResult],
+) -> (f64, f64) {
+    debug_assert_eq!(population.subjects.len(), subjects.len());
+    let series: Vec<Vec<f64>> = population
+        .subjects
+        .iter()
+        .zip(subjects)
+        .flat_map(|(subject, res)| split_by_residual_group(&res.iwres, subject))
+        .collect();
+    residual_autocorrelation(series.iter().map(Vec::as_slice))
+}
+
+/// [`iwres_autocorrelation`] under a `correlation … by COL` line (#1081): the same pooled
+/// statistics on each subject's IWRES **whitened by the residual covariance the model
+/// fitted**, `w = L⁻¹ D · iwres` with `R = L Lᵀ` the subject's `R` at the individual
+/// predictions and `D = diag(√R_jj)` (so `D · iwres = y − f`).
+///
+/// With `iiv_on_ruv` this `R` is the η = 0 one and `D · iwres` is `(y − f)/s` (IWRES already
+/// divides by `s = exp(η̂_ruv)`); the same `w`, since the subject's `R` is `s²·R₀` (#2656).
+///
+/// Under the model `w` is independent standard normal, so the statistic asks what it asks
+/// of an independent-residual model: is there dependence the model does *not* explain? On
+/// raw IWRES it would report the correlation the line models (Durbin–Watson 0.99 on the
+/// naproxen `cs` fit). A subject whose `R` does not factor contributes nothing, as one with
+/// < 2 finite IWRES does.
+///
+/// Split like the raw series ([`split_by_residual_group`], #2798): pairs stay within one
+/// residual block when the blocks are parallel (#2858), and within one occasion when the
+/// occasions are (#2829).
 pub(crate) fn whitened_residual_autocorrelation(
-    model: &crate::types::CompiledModel,
-    population: &crate::types::Population,
-    params: &crate::types::ModelParameters,
-    subjects: &[SubjectResult],
+    model: &crate::types::CompiledModel, population: &crate::types::Population,
+    params: &crate::types::ModelParameters, subjects: &[SubjectResult],
 ) -> (f64, f64) {
     let series: Vec<Vec<f64>> = population
         .subjects
         .iter()
         .zip(subjects)
-        .map(|(subject, res)| {
-            let n = res.iwres.len();
-            if n != subject.observations.len() || res.iwres.iter().any(|v| !v.is_finite()) {
-                return Vec::new();
-            }
-            let err_keys = model.error_spec.obs_keys(subject);
-            let mult = model.ruv_obs_mult(subject, &params.theta);
-            let r = r_matrix_maybe_scaled(
-                &model.error_spec,
-                &res.ipred,
-                err_keys.as_ref(),
-                subject,
-                &params.sigma.values,
-                model.residual_cov_at(params),
-                mult.as_deref(),
-            );
-            let Some(chol) = r.clone().cholesky() else {
-                return Vec::new();
-            };
-            let e = nalgebra::DVector::from_iterator(
-                n,
-                (0..n).map(|j| res.iwres[j] * r[(j, j)].sqrt()),
-            );
-            chol.l()
-                .solve_lower_triangular(&e)
-                .map(|w| w.as_slice().to_vec())
+        .flat_map(|(subject, res)| {
+            whitened_rows(model, subject, params, res)
+                .map(|w| split_by_residual_group(&w, subject))
                 .unwrap_or_default()
         })
         .collect();
     residual_autocorrelation(series.iter().map(Vec::as_slice))
 }
 
-/// Pooled lag-1 Pearson correlation and Durbin–Watson statistic of residual series,
-/// one per subject (shared by [`iwres_autocorrelation`] and
-/// [`whitened_residual_autocorrelation`]).
+/// One subject's residuals decorrelated by its fitted `R`: `w = L⁻¹ D · iwres`
+/// (see [`whitened_residual_autocorrelation`]). `None` when the subject has a
+/// non-finite IWRES, its rows do not line up, or its `R` does not factor.
+fn whitened_rows(
+    model: &crate::types::CompiledModel, subject: &crate::types::Subject,
+    params: &crate::types::ModelParameters, res: &SubjectResult,
+) -> Option<Vec<f64>> {
+    let n = res.iwres.len();
+    if n != subject.observations.len() || res.iwres.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let err_keys = model.error_spec.obs_keys(subject);
+    let mult = model.ruv_obs_mult(subject, &params.theta);
+    let r = r_matrix_maybe_scaled(
+        &model.error_spec,
+        &res.ipred,
+        err_keys.as_ref(),
+        subject,
+        &params.sigma.values,
+        model.residual_cov_at(params),
+        mult.as_deref(),
+    );
+    let chol = r.clone().cholesky()?;
+    let e = nalgebra::DVector::from_iterator(n, (0..n).map(|j| res.iwres[j] * r[(j, j)].sqrt()));
+    chol.l().solve_lower_triangular(&e).map(|w| w.as_slice().to_vec())
+}
+
+/// The Durbin–Watson statistic over the lag pairs that **join two residual blocks** (#2858),
+/// with their count: in every subject whose blocks run in time
+/// ([`residual_blocks_run_in_time`]), the consecutive rows `(j − 1, j)` of the decorrelated
+/// series whose blocks differ. `(0, NaN)` when there is none.
+///
+/// These are the pairs a `correlation … by` line over groups in time leaves independent. The
+/// pooled statistic averages them with the pairs inside a block, which the line models
+/// (measured on `tests/data/dw_sequential_algebraic/rich.csv` under `ar1(RHO) by OCC`: 1.36
+/// across blocks, 2.11 inside, 1.94 pooled with three rows per visit). Pair-normalised like
+/// the pooled one, so independent rows give 2. A pair that also crosses a parallel occasion is
+/// left out, as in the pooled statistic.
+pub(crate) fn whitened_cross_block_dw(
+    model: &crate::types::CompiledModel, population: &crate::types::Population,
+    params: &crate::types::ModelParameters, subjects: &[SubjectResult],
+) -> (usize, f64) {
+    let (mut pairs, mut num, mut den) = (0usize, 0.0_f64, 0.0_f64);
+    for (subject, res) in population.subjects.iter().zip(subjects) {
+        if !residual_blocks_run_in_time(subject) {
+            continue;
+        }
+        let Some(w) = whitened_rows(model, subject, params, res) else {
+            continue;
+        };
+        let occasions_joined = occasions_run_in_time(subject);
+        let label = |v: &[u32], j: usize| v.get(j).copied();
+        for j in 1..w.len() {
+            let blocks = &subject.obs_rgroup;
+            let occ = &subject.occasions;
+            if label(blocks, j) == label(blocks, j - 1)
+                || (!occasions_joined && label(occ, j) != label(occ, j - 1))
+            {
+                continue;
+            }
+            pairs += 1;
+            num += (w[j] - w[j - 1]).powi(2);
+            den += (w[j] * w[j] + w[j - 1] * w[j - 1]) / 2.0;
+        }
+    }
+    (pairs, if pairs == 0 { f64::NAN } else { num / den })
+}
+
+/// Pooled lag-1 Pearson correlation and Durbin–Watson statistic of residual series
+/// (shared by [`iwres_autocorrelation`], [`grouped_iwres_autocorrelation`] and
+/// [`whitened_residual_autocorrelation`]). Both are taken over the same lag pairs:
+/// consecutive finite values of one series (a non-finite value is dropped and its
+/// neighbours become a pair).
+///
+/// The Durbin–Watson denominator is **pair-normalised** (#2798),
+/// `Σ_pairs (eₜ² + eₜ₋₁²)/2`, not the classic `Σ eₜ²` over every row. Under the
+/// classic form `E[DW] ≈ 2·pairs/rows` for independent residuals — 1.70 on the
+/// naproxen MBMA's layout, so a correct model warned 12% of the time, and splitting
+/// each subject into shorter series would pull it lower still. Pair-normalised,
+/// independent residuals give 2 whatever the series lengths.
 fn residual_autocorrelation<'a>(series: impl Iterator<Item = &'a [f64]>) -> (f64, f64) {
-    // Accumulators for Durbin-Watson: Σ(eᵢ - eᵢ₋₁)², Σeᵢ²
+    // Accumulators for Durbin-Watson: Σ(eₜ - eₜ₋₁)², Σ(eₜ² + eₜ₋₁²)/2
     let mut dw_num = 0.0_f64;
     let mut dw_den = 0.0_f64;
 
@@ -2642,24 +2906,18 @@ fn residual_autocorrelation<'a>(series: impl Iterator<Item = &'a [f64]>) -> (f64
     let mut n_pairs: usize = 0;
 
     for residuals in series {
-        let valid: Vec<f64> = residuals
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .collect();
+        let valid: Vec<f64> = residuals.iter().copied().filter(|v| v.is_finite()).collect();
         if valid.len() < 2 {
             continue;
         }
-        // DW accumulation
-        dw_den += valid.iter().map(|e| e * e).sum::<f64>();
-        for w in valid.windows(2) {
-            let diff = w[1] - w[0];
-            dw_num += diff * diff;
-        }
-        // Lag-1 Pearson accumulation
         for w in valid.windows(2) {
             let x = w[0];
             let y = w[1];
+            // DW accumulation
+            let diff = y - x;
+            dw_num += diff * diff;
+            dw_den += 0.5 * (x * x + y * y);
+            // Lag-1 Pearson accumulation
             sum_x += x;
             sum_y += y;
             sum_x2 += x * x;
@@ -2684,11 +2942,7 @@ fn residual_autocorrelation<'a>(series: impl Iterator<Item = &'a [f64]>) -> (f64
         }
     };
 
-    let dw = if dw_den == 0.0 {
-        f64::NAN
-    } else {
-        dw_num / dw_den
-    };
+    let dw = if dw_den == 0.0 { f64::NAN } else { dw_num / dw_den };
 
     (lag1_r, dw)
 }
@@ -2704,21 +2958,64 @@ mod tests {
     use approx::assert_relative_eq;
     use std::collections::HashMap;
 
-    /// `sigma_loading_shape` is exactly `sigma_loadings` at `f = 0` and `sigma_loading_slopes`
-    /// together — the two lists the likelihood kernel used to allocate per row — on every
-    /// error form, every σ count a `Single` model can be declared with, every per-endpoint
-    /// model (with a combined endpoint missing its second σ), and an unmapped key.
-    /// (`Selected` shares the `PerCmt` arm.) Mutations, run: swapping the additive and
+    /// `∂R/∂f_m` from `compute_dr_df_matrices` against a central difference (`h = 1e-4`) of
+    /// `compute_r_matrix_with_correlations`, for every observation `m` and entry of `R`.
+    #[allow(clippy::too_many_arguments)]
+    fn assert_dr_df_matches_fd(
+        spec: &ErrorSpec, ipreds: &[f64], cmts: &[usize], times: &[f64], raw_times: &[f64],
+        occasions: &[u32], obs_l2: &[i64], sigma: &[f64],
+        corrs: &[crate::types::ResidualCorrelation],
+    ) {
+        let dr = compute_dr_df_matrices(
+            spec, ipreds, cmts, times, raw_times, occasions, obs_l2, sigma, corrs, None,
+        );
+        let n = ipreds.len();
+        let r_at = |f: &[f64]| {
+            compute_r_matrix_with_correlations(
+                spec, f, cmts, times, raw_times, occasions, obs_l2, sigma, corrs,
+            )
+        };
+        let h = 1e-4;
+        for m in 0..n {
+            let mut fp = ipreds.to_vec();
+            let mut fm = ipreds.to_vec();
+            fp[m] += h;
+            fm[m] -= h;
+            let fd = (r_at(&fp) - r_at(&fm)) / (2.0 * h);
+            for p in 0..n {
+                for q in 0..n {
+                    assert_relative_eq!(
+                        dr[m][(p, q)],
+                        fd[(p, q)],
+                        epsilon = 1e-5,
+                        max_relative = 1e-4
+                    );
+                }
+            }
+        }
+    }
+
+    /// `loading_shape` evaluated at `f` is exactly `sigma_loadings` and `sigma_loading_slopes`
+    /// at `f` together — the two lists the likelihood kernel used to allocate per row — on
+    /// every error form, every σ count a `Single` model can be declared with, every
+    /// per-endpoint model (with a combined endpoint missing its second σ), and an unmapped
+    /// key. (`Selected` shares the `PerCmt` arm.) Mutations, run: swapping the additive and
     /// proportional slopes, or dropping the combined model's second slot, reddens it.
     #[test]
     fn the_loading_shape_is_the_loadings_and_their_slopes() {
+        const F: f64 = 0.7;
         let shape_of = |spec: &ErrorSpec, k: usize, n: usize| {
-            let (shape, len) = spec.sigma_loading_shape(k, n);
-            shape[..len].to_vec()
+            spec.loading_shape(k, n)
+                .iter()
+                .map(|&(i, form)| {
+                    let (c, c1, _) = form.eval(F);
+                    (i, c, c1)
+                })
+                .collect::<Vec<_>>()
         };
         let lists_of = |spec: &ErrorSpec, k: usize, n: usize| {
-            let at0 = spec.sigma_loadings(k, 0.0, n);
-            let slopes = spec.sigma_loading_slopes(k, n);
+            let at0 = spec.sigma_loadings(k, F, n);
+            let slopes = spec.sigma_loading_slopes_at(k, F, n);
             assert_eq!(at0.len(), slopes.len(), "slot presence is shared");
             at0.iter()
                 .zip(&slopes)
@@ -2732,58 +3029,277 @@ mod tests {
             ErrorModel::Additive,
             ErrorModel::Proportional,
             ErrorModel::Combined,
+            ErrorModel::LogCombined,
         ] {
             let spec = ErrorSpec::Single(em);
             for n in 0..=3 {
-                assert_eq!(
-                    shape_of(&spec, 1, n),
-                    lists_of(&spec, 1, n),
-                    "{em:?}, {n} σ"
-                );
+                assert_eq!(shape_of(&spec, 1, n), lists_of(&spec, 1, n), "{em:?}, {n} σ");
             }
         }
         let mut map = HashMap::new();
-        map.insert(
-            1,
-            EndpointError {
-                error_model: ErrorModel::Additive,
-                sigma_idx: vec![3],
-            },
-        );
-        map.insert(
-            2,
-            EndpointError {
-                error_model: ErrorModel::Proportional,
-                sigma_idx: vec![0],
-            },
-        );
-        map.insert(
-            3,
-            EndpointError {
-                error_model: ErrorModel::Combined,
-                sigma_idx: vec![1, 2],
-            },
-        );
-        map.insert(
-            4,
-            EndpointError {
-                error_model: ErrorModel::Combined,
-                sigma_idx: vec![5],
-            },
-        );
+        map.insert(1, EndpointError { error_model: ErrorModel::Additive, sigma_idx: vec![3] });
+        map.insert(2, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![0] });
+        map.insert(3, EndpointError { error_model: ErrorModel::Combined, sigma_idx: vec![1, 2] });
+        map.insert(4, EndpointError { error_model: ErrorModel::Combined, sigma_idx: vec![5] });
         let spec = ErrorSpec::PerCmt(map);
         for k in [1, 2, 3, 4, 9] {
+            assert_eq!(shape_of(&spec, k, 6), lists_of(&spec, k, 6), "endpoint key {k}");
+        }
+        assert!(shape_of(&spec, 9, 6).is_empty(), "an unmapped key loads nothing");
+        assert_eq!(shape_of(&spec, 3, 6).len(), 2, "combined: two slots");
+    }
+
+    // ── #2729: combined error under log-transform-both-sides ─────────────
+
+    /// `LogCombined` at the log prediction `g = log F` is NONMEM's
+    /// `W² = PROP² + ADD²/IPR²`, on every value path: the bare variance, the scaled
+    /// one with an all-ones row, the correlated one with no pairs, and the loadings sum.
+    #[test]
+    fn log_combined_variance_is_prop_squared_plus_add_over_f_squared() {
+        let spec = ErrorSpec::Single(ErrorModel::LogCombined);
+        let sigma = [0.15, 0.4];
+        for big_f in [0.05, 0.4, 1.0, 3.0, 80.0] {
+            let g = f64::ln(big_f);
+            let want = 0.15 * 0.15 + 0.4 * 0.4 / (big_f * big_f);
+            let v = spec.variance_at(0, g, &sigma);
+            assert_relative_eq!(v, want, max_relative = 1e-14);
+            assert_eq!(spec.variance_at_scaled(0, g, &sigma, &[], &[1.0, 1.0]), v);
+            assert_eq!(spec.variance_at_with_correlations(0, g, &sigma, &[]), v);
             assert_eq!(
-                shape_of(&spec, k, 6),
-                lists_of(&spec, k, 6),
-                "endpoint key {k}"
+                residual_variance(ErrorModel::LogCombined, g, &sigma),
+                v,
+                "value and loadings paths associate identically"
             );
         }
-        assert!(
-            shape_of(&spec, 9, 6).is_empty(),
-            "an unmapped key loads nothing"
+        // The LTBS floor is the variance floor: a prediction at `LTBS_FLOOR` scores
+        // `ADD/LTBS_FLOOR`, finite, and is not guarded.
+        let g = crate::pk::ltbs_log_g(0.0);
+        let v = spec.variance_at(0, g, &sigma);
+        assert!(v.is_finite() && v > 1e20, "floored variance {v:e}");
+        assert_relative_eq!(
+            v,
+            0.15 * 0.15 + (0.4 / crate::pk::LTBS_FLOOR).powi(2),
+            max_relative = 1e-12
         );
-        assert_eq!(shape_of(&spec, 3, 6).len(), 2, "combined: two slots");
+    }
+
+    /// `ADD → 0` is LTBS additive error at `PROP`, on the value and on every
+    /// derivative the likelihood reads (the issue's degenerate check).
+    #[test]
+    fn log_combined_with_zero_add_is_log_additive() {
+        let lc = ErrorSpec::Single(ErrorModel::LogCombined);
+        let add = ErrorSpec::Single(ErrorModel::Additive);
+        for g in [-2.0, 0.3, 4.0] {
+            assert_eq!(lc.variance_at(0, g, &[0.2, 0.0]), add.variance_at(0, g, &[0.2]));
+            assert_eq!(lc.dvar_df(0, g, &[0.2, 0.0]), 0.0);
+            assert_eq!(lc.d2var_df2(0, g, &[0.2, 0.0]), 0.0);
+            assert_eq!(
+                lc.dvar_dlogsigma(0, 0, g, &[0.2, 0.0]),
+                add.dvar_dlogsigma(0, 0, g, &[0.2])
+            );
+        }
+    }
+
+    /// The `f`-derivatives of `LogCombined` are those of its value function — central FD
+    /// in the log prediction, bare and under a magnitude row on *each* slot. The rows put
+    /// a different multiplier on each slot, so scaling `∂V/∂f` by the proportional slot's
+    /// `m²` (the closed form every other model takes) reddens the scaled cases; and
+    /// `dvar_df`'s non-zero value pins that the additive slot is the live one.
+    #[test]
+    fn log_combined_f_derivatives_match_fd() {
+        let spec = ErrorSpec::Single(ErrorModel::LogCombined);
+        let sigma = [0.15, 0.4];
+        for row in [vec![], vec![1.0, 1.0], vec![2.0, 1.0], vec![1.0, 0.5], vec![1.7, 2.5]] {
+            for g in [-1.5, 0.0, 1.2, 4.0] {
+                let h = 1e-5;
+                let v = |x: f64| spec.variance_at_scaled(0, x, &sigma, &[], &row);
+                let fd1 = (v(g + h) - v(g - h)) / (2.0 * h);
+                // A wider step for the second difference: at g = 4 the `f`-dependent
+                // part is 1% of V, and `1e-5` loses it to cancellation.
+                let h2 = 1e-3;
+                let fd2 = (v(g + h2) - 2.0 * v(g) + v(g - h2)) / (h2 * h2);
+                assert!(fd1.is_finite() && fd2.is_finite());
+                let m_add = row.get(1).copied().unwrap_or(1.0);
+                // Closed form: ∂V/∂g = −2·(m·ADD)²·e^{−2g}, ∂²V/∂g² = 4·(m·ADD)²·e^{−2g}.
+                let e2 = (-2.0 * g).exp() * (m_add * 0.4) * (m_add * 0.4);
+                let d1 = spec.dvar_df_scaled(0, g, &sigma, &row);
+                let d2 = spec.d2var_df2_scaled(0, g, &sigma, &row);
+                assert_relative_eq!(d1, -2.0 * e2, max_relative = 1e-12);
+                assert_relative_eq!(d2, 4.0 * e2, max_relative = 1e-12);
+                assert_relative_eq!(d1, fd1, max_relative = 1e-7);
+                assert_relative_eq!(d2, fd2, max_relative = 1e-4);
+                if row.is_empty() {
+                    assert_eq!(spec.dvar_df(0, g, &sigma), d1);
+                    assert_eq!(spec.d2var_df2(0, g, &sigma), d2);
+                }
+            }
+        }
+    }
+
+    /// `∂V/∂log σ_k` of `LogCombined` against FD in `log σ_k`: the proportional slot is
+    /// `2·PROP²` (constant on the log scale, not the `2·PROP²·f²` its `SigmaType`
+    /// would give), the additive one `2·ADD²·e^{−2g}`.
+    #[test]
+    fn log_combined_dvar_dlogsigma_matches_fd() {
+        let spec = ErrorSpec::Single(ErrorModel::LogCombined);
+        let sigma = [0.15, 0.4];
+        for row in [vec![], vec![1.6, 0.7]] {
+            for g in [-1.0, 0.5, 3.0] {
+                for k in 0..2 {
+                    let h = 1e-6;
+                    let at = |d: f64| {
+                        let mut s = sigma;
+                        s[k] *= d.exp();
+                        spec.variance_at_scaled(0, g, &s, &[], &row)
+                    };
+                    let fd = (at(h) - at(-h)) / (2.0 * h);
+                    let got = if row.is_empty() {
+                        spec.dvar_dlogsigma(0, k, g, &sigma)
+                    } else {
+                        spec.dvar_dlogsigma_scaled(0, k, g, &sigma, &row)
+                    };
+                    assert!(fd.is_finite());
+                    assert_relative_eq!(got, fd, max_relative = 1e-7);
+                }
+            }
+        }
+    }
+
+    /// Per-endpoint dispatch of the `LogCombined` loadings (the parser refuses LTBS per
+    /// CMT today, but the residual-error owner must not depend on that): the endpoint's
+    /// own σ slots, in order, the second one the `exp(−f)` slot; `slot_reads_f` names it.
+    #[test]
+    fn log_combined_endpoint_loads_its_own_slots() {
+        let mut map = HashMap::new();
+        map.insert(
+            2,
+            EndpointError { error_model: ErrorModel::LogCombined, sigma_idx: vec![3, 1] },
+        );
+        let spec = ErrorSpec::PerCmt(map);
+        let g = 0.8;
+        let l = spec.sigma_loadings(2, g, 4);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0], (3, 1.0));
+        assert_eq!(l[1].0, 1);
+        assert_relative_eq!(l[1].1, (-g).exp(), max_relative = 1e-15);
+        let sigma = [9.0, 0.4, 9.0, 0.15];
+        assert_relative_eq!(
+            spec.variance_at(2, g, &sigma),
+            0.15 * 0.15 + 0.4 * 0.4 * (-2.0 * g).exp(),
+            max_relative = 1e-14
+        );
+        assert!(spec.slot_reads_f(2, 1, 4) && !spec.slot_reads_f(2, 3, 4));
+        assert_eq!(spec.combined_additive_sigma_indices(), vec![1]);
+        assert!(spec.has_f_dependent_variance());
+        assert_eq!(
+            spec.sigma_types(4),
+            vec![
+                SigmaType::Additive,
+                SigmaType::Additive,
+                SigmaType::Additive,
+                SigmaType::Proportional
+            ]
+        );
+    }
+
+    /// The two-argument `sigma_loading_slopes` keeps its pre-#2729 values for every
+    /// model whose slopes do not depend on `f`, and reports the `exp(−f)` slot as `NaN`
+    /// rather than a slope at some arbitrary `f`; `sigma_loading_slopes_at` is exact.
+    #[test]
+    fn sigma_loading_slopes_compat_and_at() {
+        for em in [ErrorModel::Additive, ErrorModel::Proportional, ErrorModel::Combined] {
+            let spec = ErrorSpec::Single(em);
+            for f in [-2.0, 0.0, 3.5] {
+                assert_eq!(
+                    spec.sigma_loading_slopes(0, 2),
+                    spec.sigma_loading_slopes_at(0, f, 2),
+                    "{em:?} at {f}"
+                );
+            }
+        }
+        let lc = ErrorSpec::Single(ErrorModel::LogCombined);
+        let compat = lc.sigma_loading_slopes(0, 2);
+        assert_eq!(compat[0], (0, 0.0));
+        assert_eq!(compat[1].0, 1);
+        assert!(compat[1].1.is_nan(), "{compat:?}");
+        let g = 0.7;
+        let at = lc.sigma_loading_slopes_at(0, g, 2);
+        assert_eq!(at[0], (0, 0.0));
+        assert_eq!(at[1].0, 1);
+        assert_relative_eq!(at[1].1, -(-g).exp(), max_relative = 1e-15);
+    }
+
+    /// The dense `∂²R/∂f²` of matched `block_sigma` pairs carries each row's own
+    /// curvature when a loading is not affine: with the two endpoints' `exp(−f)` slots
+    /// correlated, `∂²R_jk/∂f_j² = cross(c_j'', c_k) ≠ 0`. Against central FD of the
+    /// dense `R` itself (not of `∂R/∂f`, which shares the loadings under test), every
+    /// entry of the tensor, plus a pin that the own-row entry is live.
+    #[test]
+    fn d2r_df2_includes_own_row_curvature_of_paired_log_combined_rows() {
+        let spec = ErrorSpec::PerCmt(HashMap::from([
+            (1, EndpointError { error_model: ErrorModel::LogCombined, sigma_idx: vec![0, 1] }),
+            (2, EndpointError { error_model: ErrorModel::LogCombined, sigma_idx: vec![2, 3] }),
+        ]));
+        // Log-scale predictions; the ADD slots (1 and 3) are correlated across rows
+        // sampled at the same time.
+        let ipreds = [1.0, -0.5, 0.3, -1.2];
+        let cmts = [1usize, 2, 1, 2];
+        let times = [1.0, 1.0, 2.0, 2.0];
+        let sigma = [0.1, 0.4, 0.2, 0.6];
+        let corr = crate::types::ResidualCorrelation { sigma_i: 1, sigma_j: 3, rho: 0.5 };
+        let r_at = |f: &[f64]| {
+            compute_r_matrix_with_correlations(
+                &spec,
+                f,
+                &cmts,
+                &times,
+                &[],
+                &[],
+                &[],
+                &sigma,
+                &[corr],
+            )
+        };
+        let d2r = compute_d2r_df2_matrices(
+            &spec,
+            &ipreds,
+            &cmts,
+            &times,
+            &[],
+            &[],
+            &[],
+            &sigma,
+            &[corr],
+            None,
+        );
+        let n = ipreds.len();
+        let h = 2e-4;
+        let mut worst = 0.0f64;
+        for a in 0..n {
+            for b in 0..n {
+                let at = |da: f64, db: f64| {
+                    let mut f = ipreds.to_vec();
+                    f[a] += da;
+                    f[b] += db;
+                    r_at(&f)
+                };
+                let fd = (at(h, h) - at(h, -h) - at(-h, h) + at(-h, -h)) / (4.0 * h * h);
+                for p in 0..n {
+                    for q in 0..n {
+                        let (got, want) = (d2r[a][b][(p, q)], fd[(p, q)]);
+                        assert!(got.is_finite() && want.is_finite());
+                        worst = worst.max((got - want).abs() / (1.0 + want.abs()));
+                    }
+                }
+            }
+        }
+        // Measured 5.0e-8 at h = 2e-4 (Linux x86_64); 5× headroom. Without the own-row
+        // curvature the gap is the missing entry itself, O(0.1).
+        assert!(worst < 2.5e-7, "worst relative gap {worst:.2e}");
+        // Row 0 (CMT 1, t=1) pairs with row 1 (CMT 2, t=1): its own curvature is live.
+        let own = d2r[0][0][(0, 1)];
+        let want = 0.5 * 0.4 * 0.6 * (-ipreds[0]).exp() * (-ipreds[1]).exp();
+        assert_relative_eq!(own, want, max_relative = 1e-12);
     }
 
     // ── #1182: the `power(...)` exponent channel ─────────────────────────
@@ -2822,6 +3338,112 @@ mod tests {
         assert_eq!(slot_exponent(&[1.3], 0, 0), None);
     }
 
+    /// A row tail program ([`FOp`]): `len`, then `(code, arg)` pairs.
+    fn fmag_tail(ops: &[(FOp, f64)]) -> Vec<f64> {
+        std::iter::once(ops.len() as f64)
+            .chain(ops.iter().flat_map(|&(o, a)| [o.code(), a]))
+            .collect()
+    }
+
+    /// #3121: a `combined` row whose proportional slot carries a `power` exponent *and*
+    /// `h₀ = sqrt(1 + 0.4f)`, and whose additive slot carries `h₁ = 1.3·exp(−0.4f)`. The
+    /// value is the closed form, and `∂v/∂f`, `∂²v/∂f²` (the product rule in
+    /// `scaled_loadings`) match central differences of the value — the slopes every
+    /// production analytic path reads. Each slot's program is found past the other's.
+    #[test]
+    fn prediction_reading_magnitude_value_and_slopes() {
+        use FOp::*;
+        let spec = ErrorSpec::Single(ErrorModel::Combined);
+        let sigma = [0.1, 0.05];
+        let mut row = vec![1.0, 1.0, 1.3, 1.0];
+        row.extend(fmag_tail(&[
+            (Push, 1.0),
+            (Push, 0.4),
+            (F, 0.0),
+            (Mul, 0.0),
+            (Add, 0.0),
+            (Sqrt, 0.0),
+        ]));
+        row.extend(fmag_tail(&[
+            (Push, 1.3),
+            (Push, -0.4),
+            (F, 0.0),
+            (Mul, 0.0),
+            (Exp, 0.0),
+            (Mul, 0.0),
+        ]));
+        assert!(row_reads_f(&row, 2) && !row_reads_f(&row[..4], 2));
+        assert_eq!(slot_fmag(&row, 2, 1).map(|p| p.len()), Some(12));
+        let v = |f: f64| spec.variance_at_scaled(1, f, &sigma, &[], &row);
+        let dv = |f: f64| spec.dvar_df_scaled(1, f, &sigma, &row);
+        for f in [0.5f64, 2.0, 7.0] {
+            let (h0, h1) = ((1.0 + 0.4 * f).sqrt(), 1.3 * (-0.4 * f).exp());
+            let (c0, c1) = (h0 * f.powf(1.3), h1);
+            let want = (c0 * 0.1).powi(2) + (c1 * 0.05).powi(2);
+            assert!((v(f) - want).abs() < 1e-15 * want, "v({f}) {} vs {want}", v(f));
+            let h = 1e-5;
+            let fd1 = (v(f + h) - v(f - h)) / (2.0 * h);
+            let fd2 = (dv(f + h) - dv(f - h)) / (2.0 * h);
+            let d2 = spec.d2var_df2_scaled(1, f, &sigma, &row);
+            eprintln!(
+                "f {f}: dv rel {:.1e}, d2v rel {:.1e}",
+                (dv(f) - fd1) / fd1,
+                (d2 - fd2) / fd2
+            );
+            // Measured worst 1.3e-10 (dv) and 7.7e-11 (d2v); a dropped `h'` term is O(1).
+            assert!(((dv(f) - fd1) / fd1).abs() < 1e-8, "dv({f}) {} vs FD {fd1}", dv(f));
+            assert!(((d2 - fd2) / fd2).abs() < 1e-8, "d2v({f}) {d2} vs FD {fd2}");
+            for (k, c) in [(0, c0), (1, c1)] {
+                let got = spec.dvar_dlogsigma_scaled(1, k, f, &sigma, &row);
+                let want = 2.0 * (c * sigma[k]).powi(2);
+                assert!((got - want).abs() < 1e-14 * want, "slot {k}: {got} vs {want}");
+            }
+        }
+    }
+
+    /// The `Single` fast paths of `variance_at`, `variance_at_raw` and `dvar_df` are the
+    /// per-endpoint general path bit for bit: every error model, over predictions that
+    /// reach every arm (zero and subnormal and `NaN`, which the variance guard replaces and
+    /// the slope gate zeroes; negative; large). A `PerCmt` spec with the same model at the
+    /// one endpoint is the independent reference for the value and the slope, so a fast arm
+    /// that drifts from the general one reddens here.
+    ///
+    /// Mutations: drop the `variance_is_guarded` return in the `dvar_df` fast arm → the
+    /// `f = -0.0` row (measured: `Proportional slope at f = -0: -0 vs 0`, the live slope
+    /// `2·f·σ²` keeps the zero's sign where the gated one is `+0.0`) and the rows whose raw
+    /// variance underflows or is `NaN` (`1e-200`, `5e-324`, `NaN`: a live slope against `0.0`)
+    /// fail; the `f = 0.0` row does not, since `2·0·σ² = 0.0` is the gated value too. Use
+    /// `sigma[1]` for `prop_sigma` → the combined row differs.
+    #[test]
+    fn single_spec_fast_paths_match_the_per_endpoint_general_path() {
+        for (em, sigma, idx) in [
+            (ErrorModel::Additive, vec![0.3], vec![0usize]),
+            (ErrorModel::Proportional, vec![0.2], vec![0]),
+            (ErrorModel::Combined, vec![0.2, 0.7], vec![0, 1]),
+            (ErrorModel::LogCombined, vec![0.2, 0.7], vec![0, 1]),
+        ] {
+            let single = ErrorSpec::Single(em);
+            let mut map = HashMap::new();
+            map.insert(1usize, EndpointError { error_model: em, sigma_idx: idx });
+            let per = ErrorSpec::PerCmt(map);
+            for f in [0.0, -0.0, 1e-200, 5e-324, f64::NAN, -2.5, 0.7, 13.0, 1e150, f64::INFINITY] {
+                let same = |a: f64, b: f64, what: &str| {
+                    assert!(
+                        a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                        "{em:?} {what} at f = {f}: {a} vs {b}"
+                    );
+                };
+                same(single.variance_at(1, f, &sigma), per.variance_at(1, f, &sigma), "value");
+                same(
+                    single.variance_at_raw(1, f, &sigma),
+                    per.variance_at_raw(1, f, &sigma),
+                    "raw value",
+                );
+                same(single.dvar_df(1, f, &sigma), per.dvar_df(1, f, &sigma), "slope");
+            }
+        }
+    }
+
     /// `variance_at_scaled` under an exponent is `m²σ²|f|^{2p}` (+ `σ_add²`
     /// for combined), and an additive slot ignores its exponent entry.
     #[test]
@@ -2853,21 +3475,9 @@ mod tests {
     #[test]
     fn dvar_df_scaled_and_d2var_df2_scaled_match_fd_under_an_exponent() {
         for (spec, sigma, row) in [
-            (
-                ErrorSpec::Single(ErrorModel::Proportional),
-                vec![0.2],
-                vec![1.0, 1.4],
-            ),
-            (
-                ErrorSpec::Single(ErrorModel::Proportional),
-                vec![0.2],
-                vec![1.7, 0.6],
-            ),
-            (
-                ErrorSpec::Single(ErrorModel::Combined),
-                vec![0.2, 0.5],
-                vec![1.0, 1.0, 1.4, 1.0],
-            ),
+            (ErrorSpec::Single(ErrorModel::Proportional), vec![0.2], vec![1.0, 1.4]),
+            (ErrorSpec::Single(ErrorModel::Proportional), vec![0.2], vec![1.7, 0.6]),
+            (ErrorSpec::Single(ErrorModel::Combined), vec![0.2, 0.5], vec![1.0, 1.0, 1.4, 1.0]),
         ] {
             for f in [0.5, 3.0, 12.0] {
                 let h = 1e-5 * f;
@@ -2998,11 +3608,7 @@ mod tests {
     #[test]
     fn test_combined_variance_with_residual_correlation() {
         let spec = ErrorSpec::Single(ErrorModel::Combined);
-        let corr = crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 1,
-            rho: 0.5,
-        };
+        let corr = crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.5 };
         // V = (10 * 0.2)^2 + 1^2 + 2 * 10 * 0.5 * 0.2 * 1 = 7.
         let v = spec.variance_at_with_correlations(1, 10.0, &[0.2, 1.0], &[corr]);
         assert_relative_eq!(v, 7.0, epsilon = 1e-12);
@@ -3027,11 +3633,7 @@ mod tests {
         let ipreds = [10.0];
         let cmts = [0usize];
         let sigma = [0.2, 1.0];
-        let corr = crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 1,
-            rho: 0.5,
-        };
+        let corr = crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.5 };
         let with = compute_r_diag_with_correlations(&spec, &ipreds, &cmts, &sigma, &[corr]);
         assert_relative_eq!(with[0], 7.0, epsilon = 1e-12);
     }
@@ -3039,30 +3641,14 @@ mod tests {
     #[test]
     fn test_compute_r_matrix_with_correlations_links_paired_endpoints() {
         let spec = ErrorSpec::PerCmt(HashMap::from([
-            (
-                1,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![1],
-                },
-            ),
-            (
-                2,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![0],
-                },
-            ),
+            (1, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![1] }),
+            (2, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![0] }),
         ]));
         let ipreds = [50.0, 5.0, 40.0];
         let cmts = [1usize, 2, 2];
         let times = [1.0, 1.0, 2.0];
         let sigma = [0.2, 0.3];
-        let corr = crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 1,
-            rho: 0.5,
-        };
+        let corr = crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.5 };
         let r = compute_r_matrix_with_correlations(
             &spec,
             &ipreds,
@@ -3093,26 +3679,10 @@ mod tests {
     #[test]
     fn a_moved_observation_pairs_with_its_co_timed_twin_but_not_across_a_reset() {
         let spec = ErrorSpec::PerCmt(HashMap::from([
-            (
-                1,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![1],
-                },
-            ),
-            (
-                2,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![0],
-                },
-            ),
+            (1, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![1] }),
+            (2, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![0] }),
         ]));
-        let corr = [crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 1,
-            rho: 0.5,
-        }];
+        let corr = [crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.5 }];
         let r = |engine: [f64; 2]| {
             compute_r_matrix_with_correlations(
                 &spec,
@@ -3143,20 +3713,8 @@ mod tests {
     #[test]
     fn test_replicate_time_samples_pair_disjointly_and_stay_pd() {
         let spec = ErrorSpec::PerCmt(HashMap::from([
-            (
-                1,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![1],
-                },
-            ),
-            (
-                2,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![0],
-                },
-            ),
+            (1, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![1] }),
+            (2, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![0] }),
         ]));
         // Rows in the NONMEM-contiguous layout: (total#1, unbound#1, total#2,
         // unbound#2), all at t = 1.0 — the replicate-time collision from ID 21.
@@ -3164,11 +3722,7 @@ mod tests {
         let cmts = [1usize, 2, 1, 2];
         let times = [1.0, 1.0, 1.0, 1.0];
         let sigma = [0.671, 0.644];
-        let corr = crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 1,
-            rho: 0.93,
-        };
+        let corr = crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.93 };
         let r = compute_r_matrix_with_correlations(
             &spec,
             &ipreds,
@@ -3189,10 +3743,7 @@ mod tests {
         assert_eq!(r[(1, 2)], 0.0);
         assert_eq!(r[(2, 1)], 0.0);
         // The whole matrix is PD (before the fix this cholesky failed → 2e20).
-        assert!(
-            r.cholesky().is_some(),
-            "replicate-time residual R must be positive-definite"
-        );
+        assert!(r.cholesky().is_some(), "replicate-time residual R must be positive-definite");
     }
 
     // #827: an explicit `L2` grouping id is authoritative — it pairs rows the
@@ -3203,20 +3754,8 @@ mod tests {
     #[test]
     fn test_l2_grouping_controls_pairing_over_time_and_order() {
         let spec = ErrorSpec::PerCmt(HashMap::from([
-            (
-                1,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![1],
-                },
-            ),
-            (
-                2,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![0],
-                },
-            ),
+            (1, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![1] }),
+            (2, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![0] }),
         ]));
         let ipreds = [50.0, 5.0, 40.0, 4.0];
         let cmts = [1usize, 2, 2, 1];
@@ -3225,11 +3764,7 @@ mod tests {
         let times = [1.0, 1.0, 9.0, 9.0];
         let obs_l2 = [10i64, 20, 10, 20];
         let sigma = [0.671, 0.644];
-        let corr = crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 1,
-            rho: 0.93,
-        };
+        let corr = crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.93 };
         let r = compute_r_matrix_with_correlations(
             &spec,
             &ipreds,
@@ -3262,27 +3797,9 @@ mod tests {
     #[test]
     fn test_l2_group_correlates_three_endpoints_all_to_all() {
         let spec = ErrorSpec::PerCmt(HashMap::from([
-            (
-                1,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![0],
-                },
-            ),
-            (
-                2,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![1],
-                },
-            ),
-            (
-                3,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![2],
-                },
-            ),
+            (1, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![0] }),
+            (2, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![1] }),
+            (3, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![2] }),
         ]));
         let ipreds = [10.0, 20.0, 30.0];
         let cmts = [1usize, 2, 3];
@@ -3291,21 +3808,9 @@ mod tests {
         let sigma = [0.3, 0.3, 0.3];
         // Three pairwise correlations at a mild rho so the 3×3 block stays PD.
         let corrs = [
-            crate::types::ResidualCorrelation {
-                sigma_i: 0,
-                sigma_j: 1,
-                rho: 0.3,
-            },
-            crate::types::ResidualCorrelation {
-                sigma_i: 0,
-                sigma_j: 2,
-                rho: 0.3,
-            },
-            crate::types::ResidualCorrelation {
-                sigma_i: 1,
-                sigma_j: 2,
-                rho: 0.3,
-            },
+            crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.3 },
+            crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 2, rho: 0.3 },
+            crate::types::ResidualCorrelation { sigma_i: 1, sigma_j: 2, rho: 0.3 },
         ];
         let r = compute_r_matrix_with_correlations(
             &spec,
@@ -3323,57 +3828,11 @@ mod tests {
         assert!(r[(0, 1)] != 0.0 && r[(1, 0)] != 0.0);
         assert!(r[(0, 2)] != 0.0 && r[(2, 0)] != 0.0);
         assert!(r[(1, 2)] != 0.0 && r[(2, 1)] != 0.0);
-        assert!(
-            r.cholesky().is_some(),
-            "PD 3-endpoint L2 block must stay positive-definite"
-        );
+        assert!(r.cholesky().is_some(), "PD 3-endpoint L2 block must stay positive-definite");
 
         // The derivative builder must track the same all-to-all pairing: ∂R/∂f
         // matches a central difference of R for every observation.
-        let dr = compute_dr_df_matrices(
-            &spec,
-            &ipreds,
-            &cmts,
-            &times,
-            &[],
-            &[],
-            &obs_l2,
-            &sigma,
-            &corrs,
-            None,
-        );
-        let n = ipreds.len();
-        let r_at = |f: &[f64]| {
-            compute_r_matrix_with_correlations(
-                &spec,
-                f,
-                &cmts,
-                &times,
-                &[],
-                &[],
-                &obs_l2,
-                &sigma,
-                &corrs,
-            )
-        };
-        let h = 1e-4;
-        for m in 0..n {
-            let mut fp = ipreds.to_vec();
-            let mut fm = ipreds.to_vec();
-            fp[m] += h;
-            fm[m] -= h;
-            let fd = (r_at(&fp) - r_at(&fm)) / (2.0 * h);
-            for p in 0..n {
-                for q in 0..n {
-                    assert_relative_eq!(
-                        dr[m][(p, q)],
-                        fd[(p, q)],
-                        epsilon = 1e-5,
-                        max_relative = 1e-4
-                    );
-                }
-            }
-        }
+        assert_dr_df_matches_fd(&spec, &ipreds, &cmts, &times, &[], &[], &obs_l2, &sigma, &corrs);
     }
 
     // #830: the pairing is structural (slot overlap), not value-based, so a
@@ -3383,20 +3842,8 @@ mod tests {
     #[test]
     fn test_cross_derivative_survives_zero_prediction() {
         let spec = ErrorSpec::PerCmt(HashMap::from([
-            (
-                1,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![0],
-                },
-            ),
-            (
-                2,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![1],
-                },
-            ),
+            (1, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![0] }),
+            (2, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![1] }),
         ]));
         // Row 0's prediction is exactly zero — its value loading (and hence the
         // value cross covariance) vanishes, but its slope loading does not.
@@ -3404,11 +3851,7 @@ mod tests {
         let cmts = [1usize, 2];
         let times = [1.0, 1.0];
         let sigma = [0.3, 0.4];
-        let corr = crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 1,
-            rho: 0.5,
-        };
+        let corr = crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.5 };
         // R's off-diagonal is genuinely 0 at f = 0 (value covariance), and the
         // block stays PD.
         let r = compute_r_matrix_with_correlations(
@@ -3438,10 +3881,7 @@ mod tests {
         );
         assert_relative_eq!(dr[0][(0, 1)], 0.3, epsilon = 1e-12);
         assert_relative_eq!(dr[0][(1, 0)], 0.3, epsilon = 1e-12);
-        assert!(
-            dr[0][(0, 1)] != 0.0,
-            "cross derivative must survive a zero prediction"
-        );
+        assert!(dr[0][(0, 1)] != 0.0, "cross derivative must survive a zero prediction");
     }
 
     // The derivative builders must use the SAME disjoint pairing as
@@ -3450,74 +3890,15 @@ mod tests {
     #[test]
     fn test_compute_dr_df_matrices_matches_fd_replicate_time() {
         let spec = ErrorSpec::PerCmt(HashMap::from([
-            (
-                1,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![1],
-                },
-            ),
-            (
-                2,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![0],
-                },
-            ),
+            (1, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![1] }),
+            (2, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![0] }),
         ]));
         let ipreds = [50.0, 5.0, 40.0, 4.0];
         let cmts = [1usize, 2, 1, 2];
         let times = [1.0, 1.0, 1.0, 1.0];
         let sigma = [0.671, 0.644];
-        let corr = crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 1,
-            rho: 0.93,
-        };
-        let dr = compute_dr_df_matrices(
-            &spec,
-            &ipreds,
-            &cmts,
-            &times,
-            &[],
-            &[],
-            &[],
-            &sigma,
-            &[corr],
-            None,
-        );
-        let n = ipreds.len();
-        let r_at = |f: &[f64]| {
-            compute_r_matrix_with_correlations(
-                &spec,
-                f,
-                &cmts,
-                &times,
-                &[],
-                &[],
-                &[],
-                &sigma,
-                &[corr],
-            )
-        };
-        let h = 1e-4;
-        for m in 0..n {
-            let mut fp = ipreds.to_vec();
-            let mut fm = ipreds.to_vec();
-            fp[m] += h;
-            fm[m] -= h;
-            let fd = (r_at(&fp) - r_at(&fm)) / (2.0 * h);
-            for p in 0..n {
-                for q in 0..n {
-                    assert_relative_eq!(
-                        dr[m][(p, q)],
-                        fd[(p, q)],
-                        epsilon = 1e-5,
-                        max_relative = 1e-4
-                    );
-                }
-            }
-        }
+        let corr = crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.93 };
+        assert_dr_df_matches_fd(&spec, &ipreds, &cmts, &times, &[], &[], &[], &sigma, &[corr]);
     }
 
     // Central-difference check: ∂R/∂f_m from `compute_dr_df_matrices` must match
@@ -3526,74 +3907,15 @@ mod tests {
     #[test]
     fn test_compute_dr_df_matrices_matches_finite_difference_paired() {
         let spec = ErrorSpec::PerCmt(HashMap::from([
-            (
-                1,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![1],
-                },
-            ),
-            (
-                2,
-                EndpointError {
-                    error_model: ErrorModel::Combined,
-                    sigma_idx: vec![0, 2],
-                },
-            ),
+            (1, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![1] }),
+            (2, EndpointError { error_model: ErrorModel::Combined, sigma_idx: vec![0, 2] }),
         ]));
         let ipreds = [50.0, 5.0, 40.0, 4.0];
         let cmts = [1usize, 2, 1, 2];
         let times = [1.0, 1.0, 2.0, 2.0];
         let sigma = [0.2, 0.3, 1.5];
-        let corr = crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 1,
-            rho: 0.4,
-        };
-        let dr = compute_dr_df_matrices(
-            &spec,
-            &ipreds,
-            &cmts,
-            &times,
-            &[],
-            &[],
-            &[],
-            &sigma,
-            &[corr],
-            None,
-        );
-        let n = ipreds.len();
-        let r_at = |f: &[f64]| {
-            compute_r_matrix_with_correlations(
-                &spec,
-                f,
-                &cmts,
-                &times,
-                &[],
-                &[],
-                &[],
-                &sigma,
-                &[corr],
-            )
-        };
-        let h = 1e-4;
-        for m in 0..n {
-            let mut fp = ipreds.to_vec();
-            let mut fm = ipreds.to_vec();
-            fp[m] += h;
-            fm[m] -= h;
-            let fd = (r_at(&fp) - r_at(&fm)) / (2.0 * h);
-            for p in 0..n {
-                for q in 0..n {
-                    assert_relative_eq!(
-                        dr[m][(p, q)],
-                        fd[(p, q)],
-                        epsilon = 1e-5,
-                        max_relative = 1e-4
-                    );
-                }
-            }
-        }
+        let corr = crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.4 };
+        assert_dr_df_matches_fd(&spec, &ipreds, &cmts, &times, &[], &[], &[], &sigma, &[corr]);
     }
 
     // With a #484 per-observation magnitude matrix, ∂R/∂f must track the
@@ -3601,37 +3923,16 @@ mod tests {
     #[test]
     fn test_compute_dr_df_matrices_matches_finite_difference_scaled() {
         let spec = ErrorSpec::PerCmt(HashMap::from([
-            (
-                1,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![1],
-                },
-            ),
-            (
-                2,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![0],
-                },
-            ),
+            (1, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![1] }),
+            (2, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![0] }),
         ]));
         let ipreds = [50.0, 5.0, 40.0, 4.0];
         let cmts = [1usize, 2, 1, 2];
         let times = [1.0, 1.0, 2.0, 2.0];
         let sigma = [0.2, 0.3];
-        let corr = crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 1,
-            rho: 0.4,
-        };
+        let corr = crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.4 };
         // Non-trivial per-observation, per-slot multipliers.
-        let mult = vec![
-            vec![1.0, 1.2],
-            vec![0.8, 1.0],
-            vec![1.1, 0.9],
-            vec![1.3, 1.0],
-        ];
+        let mult = vec![vec![1.0, 1.2], vec![0.8, 1.0], vec![1.1, 0.9], vec![1.3, 1.0]];
         let dr = compute_dr_df_matrices(
             &spec,
             &ipreds,
@@ -3687,30 +3988,14 @@ mod tests {
     #[test]
     fn test_compute_d2r_df2_matrices_matches_finite_difference_paired() {
         let spec = ErrorSpec::PerCmt(HashMap::from([
-            (
-                1,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![1],
-                },
-            ),
-            (
-                2,
-                EndpointError {
-                    error_model: ErrorModel::Combined,
-                    sigma_idx: vec![0, 2],
-                },
-            ),
+            (1, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![1] }),
+            (2, EndpointError { error_model: ErrorModel::Combined, sigma_idx: vec![0, 2] }),
         ]));
         let ipreds = [50.0, 5.0, 40.0, 4.0];
         let cmts = [1usize, 2, 1, 2];
         let times = [1.0, 1.0, 2.0, 2.0];
         let sigma = [0.2, 0.3, 1.5];
-        let corr = crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 1,
-            rho: 0.4,
-        };
+        let corr = crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.4 };
         let d2r = compute_d2r_df2_matrices(
             &spec,
             &ipreds,
@@ -3725,18 +4010,7 @@ mod tests {
         );
         let n = ipreds.len();
         let dr_at = |f: &[f64]| {
-            compute_dr_df_matrices(
-                &spec,
-                f,
-                &cmts,
-                &times,
-                &[],
-                &[],
-                &[],
-                &sigma,
-                &[corr],
-                None,
-            )
+            compute_dr_df_matrices(&spec, f, &cmts, &times, &[], &[], &[], &sigma, &[corr], None)
         };
         let h = 1e-4;
         for b in 0..n {
@@ -3767,36 +4041,15 @@ mod tests {
     #[test]
     fn test_compute_d2r_df2_matrices_matches_finite_difference_scaled() {
         let spec = ErrorSpec::PerCmt(HashMap::from([
-            (
-                1,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![1],
-                },
-            ),
-            (
-                2,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![0],
-                },
-            ),
+            (1, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![1] }),
+            (2, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![0] }),
         ]));
         let ipreds = [50.0, 5.0, 40.0, 4.0];
         let cmts = [1usize, 2, 1, 2];
         let times = [1.0, 1.0, 2.0, 2.0];
         let sigma = [0.2, 0.3];
-        let corr = crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 1,
-            rho: 0.4,
-        };
-        let mult = vec![
-            vec![1.0, 1.2],
-            vec![0.8, 1.0],
-            vec![1.1, 0.9],
-            vec![1.3, 1.0],
-        ];
+        let corr = crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.4 };
+        let mult = vec![vec![1.0, 1.2], vec![0.8, 1.0], vec![1.1, 0.9], vec![1.3, 1.0]];
         let d2r = compute_d2r_df2_matrices(
             &spec,
             &ipreds,
@@ -3855,11 +4108,7 @@ mod tests {
     fn test_compute_dr_df_matrices_within_obs_cross_term() {
         let spec = ErrorSpec::Single(ErrorModel::Combined);
         let sigma = [0.3, 1.2];
-        let corr = crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 1,
-            rho: 0.5,
-        };
+        let corr = crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.5 };
         let ipreds = [40.0];
         let cmts = [1usize];
         let times = [1.0];
@@ -3883,31 +4132,15 @@ mod tests {
     #[test]
     fn test_compute_r_matrix_with_correlations_uses_shifted_time_after_reset() {
         let spec = ErrorSpec::PerCmt(HashMap::from([
-            (
-                1,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![1],
-                },
-            ),
-            (
-                2,
-                EndpointError {
-                    error_model: ErrorModel::Proportional,
-                    sigma_idx: vec![0],
-                },
-            ),
+            (1, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![1] }),
+            (2, EndpointError { error_model: ErrorModel::Proportional, sigma_idx: vec![0] }),
         ]));
         let ipreds = [50.0, 5.0, 40.0, 4.0];
         let cmts = [1usize, 2, 1, 2];
         let shifted_times = [1.0, 1.0, 101.0, 101.0];
         let raw_times = [1.0, 1.0, 1.0, 1.0];
         let sigma = [0.2, 0.3];
-        let corr = crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 1,
-            rho: 0.5,
-        };
+        let corr = crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.5 };
 
         let r = compute_r_matrix_with_correlations(
             &spec,
@@ -3933,10 +4166,7 @@ mod tests {
         let v = residual_variance(ErrorModel::Proportional, 0.0, &[0.1]);
         assert_eq!(v, MIN_VARIANCE);
         // A NaN variance is guarded too, rather than propagating.
-        assert_eq!(
-            residual_variance(ErrorModel::Additive, 0.0, &[f64::NAN]),
-            MIN_VARIANCE
-        );
+        assert_eq!(residual_variance(ErrorModel::Additive, 0.0, &[f64::NAN]), MIN_VARIANCE);
         // A subnormal one (here 2.25e-322) cannot be divided by safely either.
         let v = residual_variance(ErrorModel::Proportional, 1e-160, &[0.15]);
         assert_eq!(v, MIN_VARIANCE);
@@ -3980,9 +4210,8 @@ mod tests {
             let n_sig = em.n_sigma();
             let neg2ll = |k: f64| -> (f64, f64) {
                 let f: Vec<f64> = f1.iter().map(|x| x * k).collect();
-                let sig: Vec<f64> = (0..n_sig)
-                    .map(|i| if in_units[i] { sig1[i] * k } else { sig1[i] })
-                    .collect();
+                let sig: Vec<f64> =
+                    (0..n_sig).map(|i| if in_units[i] { sig1[i] * k } else { sig1[i] }).collect();
                 // A residual of 1.3 SD on every row, so no row's (y−f)²/V swamps the
                 // ln V terms the test is about (it is unit-free, so it scales with k).
                 let y: Vec<f64> = f
@@ -4084,10 +4313,7 @@ mod tests {
 
         // Guarded under the magnitude too: f = 0 and a subnormal scaled V.
         for f in [0.0, 1e-162] {
-            assert_eq!(
-                spec.variance_at_scaled(1, f, &sigma, &corr, &mult),
-                MIN_VARIANCE
-            );
+            assert_eq!(spec.variance_at_scaled(1, f, &sigma, &corr, &mult), MIN_VARIANCE);
             assert_eq!(spec.dvar_df_scaled(1, f, &sigma, &mult), 0.0, "f={f}");
             assert_eq!(spec.d2var_df2_scaled(1, f, &sigma, &mult), 0.0, "f={f}");
         }
@@ -4155,11 +4381,7 @@ mod tests {
     #[test]
     fn test_compute_iwres_with_correlations_applies_cross_term() {
         let spec = ErrorSpec::Single(ErrorModel::Combined);
-        let corr = crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 1,
-            rho: 0.5,
-        };
+        let corr = crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.5 };
         // V = (10 * 0.2)^2 + 1^2 + 2 * 10 * 0.5 * 0.2 * 1 = 7.
         let result = compute_iwres_with_correlations(
             &[12.0],
@@ -4266,6 +4488,8 @@ mod tests {
             cwres: vec![],
             npde: vec![],
             npd: vec![],
+            epred: vec![],
+            pwres: vec![],
             ofv_contribution: 0.0,
             cens: vec![],
             n_obs: 0,
@@ -4274,7 +4498,6 @@ mod tests {
             extra_columns: vec![],
             per_obs_tad: vec![],
             compartment_states: vec![],
-            #[cfg(feature = "survival")]
             discrete_rows: Vec::new(),
             #[cfg(feature = "survival")]
             tte_rows: Vec::new(),
@@ -4286,10 +4509,7 @@ mod tests {
         // Monotonically increasing → strong positive autocorrelation → DW near 0
         let subj = make_subject(vec![1.0, 2.0, 3.0, 4.0, 5.0]);
         let (r, dw) = iwres_autocorrelation(&[subj]);
-        assert!(
-            dw < 1.5,
-            "expected DW < 1.5 for monotone sequence, got {dw}"
-        );
+        assert!(dw < 1.5, "expected DW < 1.5 for monotone sequence, got {dw}");
         assert!(r > 0.5, "expected positive lag-1 r, got {r}");
     }
 
@@ -4298,21 +4518,18 @@ mod tests {
         // Alternating signs → strong negative autocorrelation → DW near 4
         let subj = make_subject(vec![1.0, -1.0, 1.0, -1.0, 1.0, -1.0]);
         let (_r, dw) = iwres_autocorrelation(&[subj]);
-        assert!(
-            dw > 2.5,
-            "expected DW > 2.5 for alternating sequence, got {dw}"
-        );
+        assert!(dw > 2.5, "expected DW > 2.5 for alternating sequence, got {dw}");
     }
 
     #[test]
     fn test_dw_uncorrelated_near_two() {
-        // White-noise-like residuals → DW near 2 (no autocorrelation)
-        let subj = make_subject(vec![1.0, -0.5, 0.2, 0.8, -0.3, -0.7, 0.4, 0.1]);
+        // White-noise-like residuals → DW near 2 (no autocorrelation). Pair-normalised
+        // DW 2.217 (#2798); the earlier sequence [1, −0.5, 0.2, 0.8, −0.3, −0.7, 0.4,
+        // 0.1] sat in the band only under the classic ÷Σe² (2.15) and reads 2.65 here
+        // — its lag-1 r is negative, which the classic form's downward bias hid.
+        let subj = make_subject(vec![1.0, 0.3, -0.8, 0.5, 0.9, -0.4, -0.2, 0.6]);
         let (_r, dw) = iwres_autocorrelation(&[subj]);
-        assert!(
-            dw > 1.5 && dw < 2.5,
-            "expected DW near 2 for white-noise sequence, got {dw}"
-        );
+        assert!(dw > 1.5 && dw < 2.5, "expected DW near 2 for white-noise sequence, got {dw}");
     }
 
     #[test]
@@ -4320,10 +4537,7 @@ mod tests {
         let subj = make_subject(vec![f64::NAN, 1.0, 2.0, f64::NAN, 3.0]);
         let (_r, dw) = iwres_autocorrelation(&[subj]);
         // Should not panic and should produce a finite result based on valid values
-        assert!(
-            dw.is_finite(),
-            "DW should be finite after skipping NaN entries"
-        );
+        assert!(dw.is_finite(), "DW should be finite after skipping NaN entries");
     }
 
     #[test]
@@ -4342,6 +4556,336 @@ mod tests {
         assert!(r.is_nan());
         assert!(dw.is_nan());
     }
+
+    // ── #2798 PR B: pair-normalised, grouped Durbin–Watson ─────────────────────────
+
+    /// A subject whose rows carry `occasions` at `obs_times`.
+    fn subject_at(occasions: Vec<u32>, obs_times: Vec<f64>) -> crate::types::Subject {
+        let n = obs_times.len();
+        crate::types::Subject {
+            obs_times,
+            observations: vec![0.0; n],
+            obs_cmts: vec![1; n],
+            occasions,
+            ..Default::default()
+        }
+    }
+
+    fn population_of(subjects: Vec<crate::types::Subject>) -> crate::types::Population {
+        crate::types::Population {
+            subjects,
+            covariate_names: vec![],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+        }
+    }
+
+    /// The clock of a **parallel** layout (#2829): each occasion restarts at 0, as
+    /// the arms of an MBMA study do. Row `j`'s time is the number of earlier rows of
+    /// its own occasion.
+    fn restarting_times(occasions: &[u32]) -> Vec<f64> {
+        (0..occasions.len())
+            .map(|j| occasions[..j].iter().filter(|o| **o == occasions[j]).count() as f64)
+            .collect()
+    }
+
+    /// A one-subject population whose rows carry `occasions` (empty = none, four
+    /// rows), each occasion restarting the clock: the parallel layout the split is
+    /// for.
+    fn population_with_occasions(occasions: Vec<u32>) -> crate::types::Population {
+        let times = if occasions.is_empty() {
+            (0..4).map(f64::from).collect()
+        } else {
+            restarting_times(&occasions)
+        };
+        population_of(vec![subject_at(occasions, times)])
+    }
+
+    /// B3: the denominator is pair-normalised. `e = [1, 2]` is one pair:
+    /// `(2 − 1)² / ((1² + 2²)/2) = 1 / 2.5 = 0.4`, where the classic `Σ e²`
+    /// denominator gives `1 / 5 = 0.2`.
+    ///
+    /// Mutation that must redden this: the denominator back to `Σ e²` over every row.
+    #[test]
+    fn dw_denominator_is_pair_normalised() {
+        let (_r, dw) = iwres_autocorrelation(&[make_subject(vec![1.0, 2.0])]);
+        assert!(dw.is_finite(), "{dw}");
+        assert!(
+            (dw - 0.4).abs() < 1e-15,
+            "pair-normalised DW of [1, 2] is 0.4 (classic 0.2), got {dw}"
+        );
+    }
+
+    /// B1: the fit's statistic pairs rows of one **parallel** occasion only (each
+    /// restarts the clock, #2829). `e = [1, 1, −1, −1]` whole is three pairs,
+    /// `(0 + 4 + 0) / (1 + 1 + 1) = 4/3`; split at occasions `[1, 1, 2, 2]` it is the
+    /// two flat pairs, `0 / 2 = 0`.
+    ///
+    /// Mutation that must redden this: a key that ignores `occasions`.
+    #[test]
+    fn grouped_dw_splits_at_occasions() {
+        let res = make_subject(vec![1.0, 1.0, -1.0, -1.0]);
+        let pop = population_with_occasions(vec![1, 1, 2, 2]);
+        assert!(!occasions_run_in_time(&pop.subjects[0]));
+        let (r, dw) = grouped_iwres_autocorrelation(&pop, std::slice::from_ref(&res));
+        assert!(dw.is_finite() && r.is_finite(), "({r}, {dw})");
+        assert!(dw.abs() < 1e-15, "split at the occasion: DW 0, got {dw}");
+        // The lag-1 r over the same two pairs: x = [1, −1], y = [1, −1], r = 1.
+        assert!((r - 1.0).abs() < 1e-12, "lag-1 r over the split pairs, got {r}");
+        let (_, whole) = iwres_autocorrelation(std::slice::from_ref(&res));
+        assert!(whole.is_finite());
+        assert!((whole - 4.0 / 3.0).abs() < 1e-15, "whole subject: 4/3, got {whole}");
+    }
+
+    /// B2: the split is a function of the occasions, neither a no-op nor always on.
+    /// One occasion (or none) is the whole series, bit for bit the public ungrouped
+    /// [`iwres_autocorrelation`]; two occasions differ from it.
+    ///
+    /// Mutations that must redden this: the split made a no-op; every row its own
+    /// group (no pairs, `NaN`).
+    #[test]
+    fn grouped_dw_is_the_ungrouped_one_on_a_single_occasion() {
+        let res = make_subject(vec![1.0, 1.0, -1.0, -1.0]);
+        let ungrouped = iwres_autocorrelation(std::slice::from_ref(&res));
+        assert!(ungrouped.0.is_finite() && ungrouped.1.is_finite());
+        for occ in [vec![1, 1, 1, 1], vec![]] {
+            let label = format!("{occ:?}");
+            let pop = population_with_occasions(occ);
+            let got = grouped_iwres_autocorrelation(&pop, std::slice::from_ref(&res));
+            assert!(got.0.is_finite() && got.1.is_finite(), "{label}: {got:?}");
+            assert_eq!(got.0.to_bits(), ungrouped.0.to_bits(), "{label}: lag-1 r");
+            assert_eq!(got.1.to_bits(), ungrouped.1.to_bits(), "{label}: DW");
+        }
+        let split = grouped_iwres_autocorrelation(
+            &population_with_occasions(vec![1, 1, 2, 2]),
+            std::slice::from_ref(&res),
+        );
+        assert!(split.1.is_finite());
+        assert!(
+            (split.1 - ungrouped.1).abs() > 1.0,
+            "two occasions must move DW: {} vs {}",
+            split.1,
+            ungrouped.1
+        );
+    }
+
+    /// Exit condition of #2798: white noise on the naproxen MBMA's layout (18 studies
+    /// of two arms, arm lengths 2×8, 3×12, 4×10, 5×6 = 122 rows, each arm an
+    /// occasion) gives the grouped, pair-normalised statistic a mean of 2 and a
+    /// false-warning rate near 1% per side. Under the classic `÷ Σ e²` the same draws gave a
+    /// mean of 1.70 and warned 12% of the time unsplit, 71.5% split (plan §0.3,
+    /// 20 000 draws in Python; this test re-runs it on the kernel with 4 000).
+    ///
+    /// Realised (seed 2798, 4 000 draws, macOS arm64): mean 1.9940, P(DW < 1.5)
+    /// 0.0085, P(DW > 2.5) 0.0075. Bounds: mean within 0.03 of 2 (its Monte-Carlo SE
+    /// is ≈ 0.004), each tail's rate below 3% (≈ 1% ± 0.15%); the upper tail is the
+    /// one the classic form never reached (0.0% on this layout).
+    /// The classic split would fail both by an order of magnitude.
+    #[test]
+    fn grouped_dw_is_calibrated_on_white_noise_at_the_naproxen_layout() {
+        use rand::SeedableRng;
+        use rand_distr::{Distribution, Normal};
+        let mut lengths: Vec<usize> = Vec::new();
+        for (len, count) in [(2usize, 8usize), (3, 12), (4, 10), (5, 6)] {
+            lengths.extend(std::iter::repeat_n(len, count));
+        }
+        assert_eq!(lengths.len(), 36);
+        assert_eq!(lengths.iter().sum::<usize>(), 122);
+        // Study i holds arms 2i and 2i+1, labelled occasions 1 and 2.
+        let mut subjects = Vec::new();
+        for study in lengths.chunks(2) {
+            let occ: Vec<u32> = study
+                .iter()
+                .enumerate()
+                .flat_map(|(a, &len)| std::iter::repeat_n(a as u32 + 1, len))
+                .collect();
+            // Each arm restarts the clock, as the naproxen arms do. Without that the
+            // two arms would be sequential occasions and joined (#2829), and joined
+            // white noise is calibrated too: the test would pass without the split.
+            let times = restarting_times(&occ);
+            subjects.push(subject_at(occ, times));
+        }
+        let pop = population_of(subjects);
+        assert!(
+            pop.subjects.iter().all(|s| !occasions_run_in_time(s)),
+            "every study must be split at its arms, or this no longer tests the split"
+        );
+        let n_series: usize = pop
+            .subjects
+            .iter()
+            .map(|s| split_by_residual_group(&vec![0.0; s.occasions.len()], s).len())
+            .sum();
+        assert_eq!(n_series, 36, "one series per arm");
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(2798);
+        let normal = Normal::new(0.0, 1.0).unwrap();
+        let n_draws = 4000;
+        let (mut sum, mut below, mut above) = (0.0, 0usize, 0usize);
+        for _ in 0..n_draws {
+            let results: Vec<SubjectResult> = pop
+                .subjects
+                .iter()
+                .map(|s| {
+                    make_subject((0..s.occasions.len()).map(|_| normal.sample(&mut rng)).collect())
+                })
+                .collect();
+            let (_, dw) = grouped_iwres_autocorrelation(&pop, &results);
+            assert!(dw.is_finite(), "{dw}");
+            sum += dw;
+            below += usize::from(dw < 1.5);
+            above += usize::from(dw > 2.5);
+        }
+        let mean = sum / n_draws as f64;
+        let rate = below as f64 / n_draws as f64;
+        let rate_hi = above as f64 / n_draws as f64;
+        eprintln!(
+            "white noise, naproxen layout: mean DW {mean:.4}, P(DW < 1.5) {rate:.4}, \
+             P(DW > 2.5) {rate_hi:.4}"
+        );
+        assert!((mean - 2.0).abs() < 0.03, "mean DW {mean}");
+        assert!(rate < 0.03, "P(DW < 1.5) = {rate}");
+        assert!(rate_hi < 0.03, "P(DW > 2.5) = {rate_hi}");
+    }
+
+    // ── #2829: occasions that run in time are one series ───────────────────────────
+
+    /// `(lag-1 r, DW)` of one subject's `iwres` under `occasions` at `obs_times`.
+    fn grouped_at(occasions: Vec<u32>, obs_times: Vec<f64>, iwres: Vec<f64>) -> (f64, f64) {
+        grouped_iwres_autocorrelation(
+            &population_of(vec![subject_at(occasions, obs_times)]),
+            &[make_subject(iwres)],
+        )
+    }
+
+    /// T1 / T2, the straddle: the same labels `[1, 1, 2, 2]` and the same residuals
+    /// `[1, 1, −1, −1]`, differing in `obs_times` alone. In time (`0, 1, 2, 3`) the
+    /// occasions are one series, bit for bit the ungrouped statistic, `4/3`. With the
+    /// clock restarting (`0, 1, 0, 1`) they are split, the B1 value `0`.
+    ///
+    /// Mutations that must redden this: `occasions_run_in_time` always `false` (the
+    /// in-time arm becomes 0); always `true` (the restarting arm becomes 4/3).
+    #[test]
+    fn grouped_dw_joins_occasions_that_run_in_time_and_splits_parallel_ones() {
+        let e = vec![1.0, 1.0, -1.0, -1.0];
+        let ungrouped = iwres_autocorrelation(&[make_subject(e.clone())]);
+        let in_time = grouped_at(vec![1, 1, 2, 2], vec![0.0, 1.0, 2.0, 3.0], e.clone());
+        let parallel = grouped_at(vec![1, 1, 2, 2], vec![0.0, 1.0, 0.0, 1.0], e);
+        assert!(in_time.1.is_finite() && parallel.1.is_finite() && ungrouped.1.is_finite());
+        assert_eq!(in_time.1.to_bits(), ungrouped.1.to_bits(), "DW in time");
+        assert_eq!(in_time.0.to_bits(), ungrouped.0.to_bits(), "lag-1 r in time");
+        assert!((in_time.1 - 4.0 / 3.0).abs() < 1e-15, "{}", in_time.1);
+        assert!(parallel.1.abs() < 1e-15, "parallel: 0, got {}", parallel.1);
+        // The straddle itself: only the clock differs, and the statistic moves.
+        assert!((in_time.1 - parallel.1).abs() > 1.0, "{} vs {}", in_time.1, parallel.1);
+    }
+
+    /// T3: the boundary is **strict**. Occasions `[1, 2, 2]` at times `0, 0, 1`: the
+    /// second starts at the time the first ended, as a second arm starting at
+    /// baseline beside a one-row arm does, so they are parallel. `e = [1, −1, −1]`
+    /// split is the one flat pair, DW 0; joined it would be `(4 + 0) / (1 + 1) = 2`.
+    ///
+    /// Mutation that must redden this: `>` → `>=` at the label change.
+    #[test]
+    fn occasions_tied_in_time_at_the_boundary_are_parallel() {
+        let s = subject_at(vec![1, 2, 2], vec![0.0, 0.0, 1.0]);
+        assert!(!occasions_run_in_time(&s));
+        let (_, dw) = grouped_at(vec![1, 2, 2], vec![0.0, 0.0, 1.0], vec![1.0, -1.0, -1.0]);
+        assert!(dw.is_finite(), "{dw}");
+        assert!(dw.abs() < 1e-15, "tie at the boundary splits: 0, got {dw}");
+    }
+
+    /// T4: a label that comes back is not a run in time, however the clock moves.
+    /// Occasions `[1, 2, 1]` at increasing times split by key (B5): `e = [1, −1, 1]`
+    /// is the series `[1, 1]` and `[−1]`, DW 0; joined it would be `8 / 2 = 4`.
+    ///
+    /// Mutation that must redden this: the "label seen before" check dropped.
+    #[test]
+    fn an_occasion_label_that_returns_is_parallel() {
+        let s = subject_at(vec![1, 2, 1], vec![0.0, 1.0, 2.0]);
+        assert!(!occasions_run_in_time(&s));
+        let (_, dw) = grouped_at(vec![1, 2, 1], vec![0.0, 1.0, 2.0], vec![1.0, -1.0, 1.0]);
+        assert!(dw.is_finite(), "{dw}");
+        assert!(dw.abs() < 1e-15, "interleaved labels split by key: 0, got {dw}");
+    }
+
+    /// T5: the predicate reads the **internal** clock. An `EVID = 4` crossover with
+    /// one occasion per period has `obs_times` running on across the reset while
+    /// `obs_raw_times` (the `TIME` the file wrote) restarts; the periods are in
+    /// time and joined, `4/3`.
+    ///
+    /// Mutation that must redden this: the predicate reading `obs_raw_times` (0).
+    #[test]
+    fn occasions_in_time_are_read_off_the_internal_clock() {
+        let mut s = subject_at(vec![1, 1, 2, 2], vec![0.0, 1.0, 2.0, 3.0]);
+        s.obs_raw_times = vec![0.0, 1.0, 0.0, 1.0];
+        assert!(occasions_run_in_time(&s));
+        let (_, dw) = grouped_iwres_autocorrelation(
+            &population_of(vec![s]),
+            &[make_subject(vec![1.0, 1.0, -1.0, -1.0])],
+        );
+        assert!(dw.is_finite(), "{dw}");
+        assert!((dw - 4.0 / 3.0).abs() < 1e-15, "joined: 4/3, got {dw}");
+    }
+
+    /// Review round 1, finding 1 (#2857): the clock is read **only where the label
+    /// changes**. Inside one occasion the time may tie (two endpoints or replicate
+    /// samples at one time) or even fall, and the occasions still run in time.
+    /// `[1, 1, 2, 2]` with `e = [1, 1, −1, −1]` is joined, `4/3`, at `0, 0, 1, 1` (a tie
+    /// inside each run) and at `1, 0, 2, 3` (a fall inside the first).
+    ///
+    /// Mutation that must redden this: the predicate also requiring a strictly
+    /// later time inside a run (both layouts split, DW 0).
+    #[test]
+    fn time_inside_an_occasion_may_tie_or_fall() {
+        for times in [vec![0.0, 0.0, 1.0, 1.0], vec![1.0, 0.0, 2.0, 3.0]] {
+            let label = format!("{times:?}");
+            let s = subject_at(vec![1, 1, 2, 2], times.clone());
+            assert!(occasions_run_in_time(&s), "{label}");
+            let (_, dw) = grouped_at(vec![1, 1, 2, 2], times, vec![1.0, 1.0, -1.0, -1.0]);
+            assert!(dw.is_finite(), "{label}: {dw}");
+            assert!((dw - 4.0 / 3.0).abs() < 1e-15, "{label}: joined 4/3, got {dw}");
+        }
+    }
+
+    /// Review round 1, finding 2 (#2857): the clock is read at **every** label
+    /// change, not the first alone. `[1, 1, 2, 2, 3, 3]` at `0, 1, 2, 3, 0, 1`: the
+    /// first boundary is in time, the second restarts, and no label comes back, so
+    /// only the time at the second boundary makes the subject parallel.
+    /// `e = [1, 1, −1, −1, 1, 1]` split is three flat pairs, DW 0; joined it would be
+    /// `(0 + 4 + 0 + 4 + 0) / 5 = 1.6`.
+    ///
+    /// Mutation that must redden this: the time checked at the first label change
+    /// only.
+    #[test]
+    fn a_later_occasion_that_restarts_the_clock_is_parallel() {
+        let (occ, times) = (vec![1, 1, 2, 2, 3, 3], vec![0.0, 1.0, 2.0, 3.0, 0.0, 1.0]);
+        assert!(!occasions_run_in_time(&subject_at(occ.clone(), times.clone())));
+        let (_, dw) = grouped_at(occ, times, vec![1.0, 1.0, -1.0, -1.0, 1.0, 1.0]);
+        assert!(dw.is_finite(), "{dw}");
+        assert!(dw.abs() < 1e-15, "split at every occasion: 0, got {dw}");
+    }
+
+    /// T6: the decision is per subject. Subject A's occasions run in time and B's
+    /// restart, both `[1, 1, 2, 2]`. A, `e = [1, 1, −1, −1]`, is joined: steps
+    /// `0 + 4 + 0` over pair means `1 + 1 + 1`. B, `e = [1, 2, 3, 1]`, is split: pairs
+    /// (1, 2) and (3, 1), steps `1 + 4` over `2.5 + 5`. DW = `9 / 10.5`.
+    ///
+    /// Mutations that must redden this: one decision for the population — split
+    /// everyone when any subject is parallel (`5 / 9.5`), or join everyone unless all
+    /// are (`10 / 17`).
+    #[test]
+    fn occasions_in_time_are_decided_per_subject() {
+        let pop = population_of(vec![
+            subject_at(vec![1, 1, 2, 2], vec![0.0, 1.0, 2.0, 3.0]),
+            subject_at(vec![1, 1, 2, 2], vec![0.0, 1.0, 0.0, 1.0]),
+        ]);
+        let res =
+            [make_subject(vec![1.0, 1.0, -1.0, -1.0]), make_subject(vec![1.0, 2.0, 3.0, 1.0])];
+        let (_, dw) = grouped_iwres_autocorrelation(&pop, &res);
+        assert!(dw.is_finite(), "{dw}");
+        assert!((dw - 9.0 / 10.5).abs() < 1e-15, "per subject: 9/10.5, got {dw}");
+    }
 }
 
 /// Residual variance `R` and its `f`-derivative `d = ∂R/∂f` for one observation,
@@ -4353,17 +4897,12 @@ mod tests {
 /// unchanged. Diagonal-`R` only (`block_sigma` correlations force FD upstream).
 #[inline]
 pub(crate) fn residual_rd(
-    es: &ErrorSpec,
-    cmt: usize,
-    f: f64,
-    sigma: &[f64],
-    mult_row: Option<&[f64]>,
+    es: &ErrorSpec, cmt: usize, f: f64, sigma: &[f64], mult_row: Option<&[f64]>,
 ) -> (f64, f64) {
     match mult_row {
-        Some(m) => (
-            es.variance_at_scaled(cmt, f, sigma, &[], m),
-            es.dvar_df_scaled(cmt, f, sigma, m),
-        ),
+        Some(m) => {
+            (es.variance_at_scaled(cmt, f, sigma, &[], m), es.dvar_df_scaled(cmt, f, sigma, m))
+        }
         None => (es.variance_at(cmt, f, sigma), es.dvar_df(cmt, f, sigma)),
     }
 }
@@ -4371,11 +4910,7 @@ pub(crate) fn residual_rd(
 /// [`residual_rd`] plus the second `f`-derivative `d2 = ∂²R/∂f²`.
 #[inline]
 pub(crate) fn residual_rd2(
-    es: &ErrorSpec,
-    cmt: usize,
-    f: f64,
-    sigma: &[f64],
-    mult_row: Option<&[f64]>,
+    es: &ErrorSpec, cmt: usize, f: f64, sigma: &[f64], mult_row: Option<&[f64]>,
 ) -> (f64, f64, f64) {
     match mult_row {
         Some(m) => (
@@ -4383,11 +4918,9 @@ pub(crate) fn residual_rd2(
             es.dvar_df_scaled(cmt, f, sigma, m),
             es.d2var_df2_scaled(cmt, f, sigma, m),
         ),
-        None => (
-            es.variance_at(cmt, f, sigma),
-            es.dvar_df(cmt, f, sigma),
-            es.d2var_df2(cmt, f, sigma),
-        ),
+        None => {
+            (es.variance_at(cmt, f, sigma), es.dvar_df(cmt, f, sigma), es.d2var_df2(cmt, f, sigma))
+        }
     }
 }
 
@@ -4405,10 +4938,7 @@ pub(crate) fn residual_rd2(
 /// which is why `f = 1` stands in for it. A subject this is true for therefore keeps an
 /// off-diagonal `R` at every parameter point of a fit (#1536).
 pub(crate) fn has_cross_observation_residual(
-    error_spec: &ErrorSpec,
-    subject: &Subject,
-    sigma_values: &[f64],
-    cov: ResidualCov<'_>,
+    error_spec: &ErrorSpec, subject: &Subject, sigma_values: &[f64], cov: ResidualCov<'_>,
 ) -> bool {
     if !cov.is_dense() {
         return false;

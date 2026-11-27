@@ -9,9 +9,8 @@ use super::*;
 use crate::parser::model_parser::parse_full_model;
 use crate::types::{DoseEvent, FitOptions, Population, Subject};
 
-const TIMES: [f64; 15] = [
-    0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 36.0, 48.0, 72.0, 96.0,
-];
+const TIMES: [f64; 15] =
+    [0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 36.0, 48.0, 72.0, 96.0];
 
 /// One-compartment oral concentration after a 100-unit dose, noise-free.
 fn conc(cl: f64, v: f64, ka: f64, t: f64) -> f64 {
@@ -71,10 +70,7 @@ fn flip_flop_subject(id: &str, cfg: &Config) -> Subject {
 
 /// Two ordinary subjects whose individual objective has a single mode.
 fn controls() -> [Subject; 2] {
-    [
-        subject("ctl-a", 1.0, 10.0, 1.0),
-        subject("ctl-b", 1.2, 9.0, 0.8),
-    ]
+    [subject("ctl-a", 1.0, 10.0, 1.0), subject("ctl-b", 1.2, 9.0, 0.8)]
 }
 
 fn model(omega: [f64; 3]) -> (CompiledModel, FitOptions) {
@@ -113,11 +109,7 @@ fn model_with(omega: [f64; 3], indiv: &str, pk: &str) -> (CompiledModel, FitOpti
 
 /// A solve as the fit's stage runs it, with the screen set to `screen` and no twin seed.
 fn solve(
-    model: &CompiledModel,
-    opts: &FitOptions,
-    subj: &Subject,
-    screen: usize,
-    restarts: usize,
+    model: &CompiledModel, opts: &FitOptions, subj: &Subject, screen: usize, restarts: usize,
     eta_init: Option<&[f64]>,
 ) -> EbeResult {
     solve_with(model, opts, subj, screen, false, restarts, eta_init)
@@ -125,19 +117,10 @@ fn solve(
 
 /// [`solve`] with the #2095 twin seed set to `twin`.
 fn solve_with(
-    model: &CompiledModel,
-    opts: &FitOptions,
-    subj: &Subject,
-    screen: usize,
-    twin: bool,
-    restarts: usize,
-    eta_init: Option<&[f64]>,
+    model: &CompiledModel, opts: &FitOptions, subj: &Subject, screen: usize, twin: bool,
+    restarts: usize, eta_init: Option<&[f64]>,
 ) -> EbeResult {
-    let stage = FitOptions {
-        inner_screen: screen,
-        inner_twin_seed: twin,
-        ..opts.clone()
-    };
+    let stage = FitOptions { inner_screen: screen, inner_twin_seed: twin, ..opts.clone() };
     find_ebe_for_stage(
         model,
         subj,
@@ -178,8 +161,48 @@ fn omega_distance_is_the_prior_metric() {
     assert!((omega_distance(&[0.0, 0.0], &[0.0, 3.0], &omega) - 3.0).abs() < 1e-12);
 }
 
+/// The starts the screen keeps from `sorted` (a stable sort of the draws by objective): of the
+/// pool's lowest, lowest first, each farther than `SCREEN_MIN_OMEGA_DIST` from those before.
+fn spread(sorted: &[Vec<f64>], omega: &crate::types::OmegaMatrix) -> Vec<Vec<f64>> {
+    let mut kept: Vec<Vec<f64>> = Vec::new();
+    for d in sorted.iter().take(SCREEN_POOL) {
+        if kept.len() < SCREEN_TOP_K
+            && kept.iter().all(|k| omega_distance(k, d, omega) > SCREEN_MIN_OMEGA_DIST)
+        {
+            kept.push(d.clone());
+        }
+    }
+    kept
+}
+
+/// Each start is far from *every* earlier start, not only the last: with Ω = 1 the distance is
+/// `|a − b|`, and the four lowest draws are A, B (0.54 from A), C (0.80 from B, 0.26 from A)
+/// and D (far from both). C is far from B but too near A, so the starts are `[A, B, D]`.
 #[test]
-fn screen_starts_are_the_lowest_draws_of_the_scaled_prior() {
+fn a_screen_start_is_far_from_every_earlier_start_not_only_the_last() {
+    use crate::estimation::importance_sampling::{inv_normal_cdf, sobol_uniforms};
+    let omega = diag_omega(&[1.0]);
+    let draws: Vec<f64> = sobol_uniforms(1, 16, screen_seed("S1"))
+        .into_iter()
+        .map(|u| 2.0 * inv_normal_cdf(u[0]))
+        .collect();
+    let [a, b, c, d] = [4, 5, 11, 0].map(|i| draws[i]);
+    let dist = |x: f64, y: f64| omega_distance(&[x], &[y], &omega);
+    assert!(dist(a, b) > 0.5 && dist(b, c) > 0.5 && dist(a, c) <= 0.5);
+    assert!(dist(a, d) > 0.5 && dist(b, d) > 0.5);
+    // The objective ranks the draws A < B < C < D < every other.
+    let rank = |e: &[f64]| [a, b, c, d].iter().position(|&x| x == e[0]).unwrap_or(9) as f64;
+    let got: Vec<f64> =
+        screen_starts(&rank, &omega, 1, 16, "S1").into_iter().map(|s| s[0]).collect();
+    let want = [0.26752090313849447, -0.2708763674468896, 2.0323211300031];
+    assert_eq!(got.len(), want.len(), "{got:?}");
+    for (g, w) in got.iter().zip(want) {
+        assert!((g - w).abs() < 1e-9, "{got:?} is not {want:?}");
+    }
+}
+
+#[test]
+fn screen_starts_are_the_lowest_spread_draws_of_the_scaled_prior() {
     use crate::estimation::importance_sampling::{inv_normal_cdf, sobol_uniforms};
     let omega = diag_omega(&[0.04, 0.1, 1.0]);
     let draws: Vec<Vec<f64>> = sobol_uniforms(3, 100, screen_seed("S1"))
@@ -190,20 +213,21 @@ fn screen_starts_are_the_lowest_draws_of_the_scaled_prior() {
         })
         .collect();
 
-    // A flat objective ties every draw, so the stable sort keeps the first three in Sobol
-    // order: this pins the stream, its seed, the 2·chol(Ω) scale and the top-K count.
+    // A flat objective ties every draw, so the stable sort keeps Sobol order: this pins the
+    // stream, its seed, the 2·chol(Ω) scale and the top-K count.
     let flat = screen_starts(&|_| 0.0, &omega, 3, 100, "S1");
-    assert_eq!(flat, draws[..3].to_vec());
+    assert_eq!(flat, spread(&draws, &omega));
+    assert_eq!(flat.len(), SCREEN_TOP_K);
 
-    // A real objective takes the three lowest, lowest first.
+    // A real objective takes the lowest that lie apart, lowest first.
     let sq = |e: &[f64]| e.iter().map(|x| x * x).sum::<f64>();
     let got = screen_starts(&sq, &omega, 3, 100, "S1");
     let mut want = draws.clone();
     want.sort_by(|a, b| sq(a).total_cmp(&sq(b)));
-    assert_eq!(got, want[..3].to_vec());
+    assert_eq!(got, spread(&want, &omega));
 
-    // Ties among non-minimal values: the kept starts are a stable sort's first three,
-    // so a later draw never displaces an earlier one it ties. Coarse buckets of `sq`
+    // Ties among non-minimal values: the pool is a stable sort's prefix, so a later draw
+    // never displaces an earlier one it ties. Coarse buckets of `sq`
     // put many draws on each level.
     let coarse = |e: &[f64]| (sq(e) * 4.0).floor();
     let got = screen_starts(&coarse, &omega, 3, 100, "S1");
@@ -213,7 +237,7 @@ fn screen_starts_are_the_lowest_draws_of_the_scaled_prior() {
         want[..4].windows(2).any(|w| coarse(&w[0]) == coarse(&w[1])),
         "the fixture must tie inside the kept set or at its edge"
     );
-    assert_eq!(got, want[..3].to_vec());
+    assert_eq!(got, spread(&want, &omega));
 
     // A draw whose objective is not finite is dropped, not ranked. `−∞` and a negative
     // NaN both sort ahead of every finite value under `total_cmp`, so a kept one would
@@ -228,10 +252,7 @@ fn screen_starts_are_the_lowest_draws_of_the_scaled_prior() {
             0.0
         }
     };
-    assert_eq!(
-        screen_starts(&not_finite, &omega, 3, 100, "S1"),
-        draws[2..5].to_vec()
-    );
+    assert_eq!(screen_starts(&not_finite, &omega, 3, 100, "S1"), spread(&draws[2..], &omega));
 
     // Keyed by the ID: another ID draws another stream, the same ID the same one.
     assert_ne!(screen_starts(&|_| 0.0, &omega, 3, 100, "S2"), flat);
@@ -272,19 +293,11 @@ fn the_screen_carries_a_flip_flop_subject_to_the_deeper_mode() {
                 cfg.deeper,
                 cfg.trapped
             );
-            assert!(
-                on.screen_moved,
-                "{} {id}: the screen moved the EBE",
-                cfg.name
-            );
+            assert!(on.screen_moved, "{} {id}: the screen moved the EBE", cfg.name);
             assert!(on.converged, "{} {id}: the deeper mode converged", cfg.name);
             // The two modes really are apart in the prior metric, so the distance gate
             // is not what admitted the move by accident.
-            let d = omega_distance(
-                on.eta.as_slice(),
-                off.eta.as_slice(),
-                &m.default_params.omega,
-            );
+            let d = omega_distance(on.eta.as_slice(), off.eta.as_slice(), &m.default_params.omega);
             assert!(d > 1.0, "{} {id}: modes {d} apart in Ω⁻¹", cfg.name);
         }
     }
@@ -301,13 +314,7 @@ fn the_screen_leaves_a_unimodal_subject_bit_identical() {
             let off = solve(&m, &opts, &subj, 0, 1, None);
             let on = solve(&m, &opts, &subj, 100, 1, None);
             assert_eq!(bits(&on.eta), bits(&off.eta), "{} {}", cfg.name, subj.id);
-            assert_eq!(
-                on.nll.to_bits(),
-                off.nll.to_bits(),
-                "{} {}",
-                cfg.name,
-                subj.id
-            );
+            assert_eq!(on.nll.to_bits(), off.nll.to_bits(), "{} {}", cfg.name, subj.id);
             assert_eq!(on.converged, off.converged);
             assert!(!on.screen_moved, "{} {}", cfg.name, subj.id);
         }
@@ -333,10 +340,7 @@ fn the_screen_runs_only_on_a_cold_multistart() {
 
     let no_restarts = solve(&m, &opts, &subj, 100, 0, None);
     assert!(!no_restarts.screen_moved);
-    assert_eq!(
-        bits(&no_restarts.eta),
-        bits(&solve(&m, &opts, &subj, 0, 0, None).eta)
-    );
+    assert_eq!(bits(&no_restarts.eta), bits(&solve(&m, &opts, &subj, 0, 0, None).eta));
     assert!((no_restarts.nll - cfg.trapped).abs() < 1e-4);
 
     // Straddle: the same cold solve with restarts on does move, so neither result above is
@@ -351,9 +355,8 @@ fn the_screen_runs_only_on_a_cold_multistart() {
 fn the_screen_is_reproducible_across_threads_and_data_order() {
     let cfg = &CONFIGS[0];
     let (m, opts) = model(cfg.omega);
-    let mut subjects: Vec<Subject> = (1..=6)
-        .map(|i| flip_flop_subject(&format!("S{i}"), cfg))
-        .collect();
+    let mut subjects: Vec<Subject> =
+        (1..=6).map(|i| flip_flop_subject(&format!("S{i}"), cfg)).collect();
     subjects.extend(controls());
     let pop = |subjects: Vec<Subject>| Population {
         subjects,
@@ -390,11 +393,8 @@ fn the_screen_is_reproducible_across_threads_and_data_order() {
                 |s, ebe| (s.id.clone(), ebe.screen_moved),
             )
         });
-        let mut by_id: Vec<(String, bool, Vec<u64>)> = moved
-            .into_iter()
-            .zip(&etas)
-            .map(|((id, mv), e)| (id, mv, bits(e)))
-            .collect();
+        let mut by_id: Vec<(String, bool, Vec<u64>)> =
+            moved.into_iter().zip(&etas).map(|((id, mv), e)| (id, mv, bits(e))).collect();
         by_id.sort();
         by_id
     };
@@ -416,17 +416,10 @@ fn the_stage_policy_carries_the_screen_size() {
     let (m, opts) = model(CONFIGS[0].omega);
     assert_eq!(opts.inner_screen, 100, "on by default");
     for n in [0, 7] {
-        let stage = FitOptions {
-            inner_screen: n,
-            ..opts.clone()
-        };
+        let stage = FitOptions { inner_screen: n, ..opts.clone() };
         assert_eq!(InnerSolvePolicy::for_stage(&stage, &m).screen, n);
     }
-    assert_eq!(
-        InnerSolvePolicy::default().screen,
-        0,
-        "the historical solve"
-    );
+    assert_eq!(InnerSolvePolicy::default().screen, 0, "the historical solve");
 }
 
 /// End to end through `fit()`: the final re-solve's warning names the flip-flop subject
@@ -476,10 +469,7 @@ fn a_fit_names_the_subjects_the_screen_moved() {
         for (screen, twin, what) in [(100, false, "the screen"), (0, true, "the twin seed")] {
             let w = warning(screen, twin, outer_maxiter)
                 .unwrap_or_else(|| panic!("maxiter = {outer_maxiter}: {what} moved S1"));
-            assert!(
-                w.contains("of 1 subject (S1)"),
-                "maxiter = {outer_maxiter}, {what}: {w}"
-            );
+            assert!(w.contains("of 1 subject (S1)"), "maxiter = {outer_maxiter}, {what}: {w}");
         }
         assert!(
             warning(0, false, outer_maxiter).is_none(),
@@ -498,10 +488,7 @@ fn a_fit_names_the_subjects_the_screen_moved() {
 fn the_distance_gate_keeps_a_loosely_converged_unimodal_subject() {
     for cfg in &CONFIGS {
         let (m, opts) = model(cfg.omega);
-        let loose = FitOptions {
-            inner_tol: 1e-2,
-            ..opts.clone()
-        };
+        let loose = FitOptions { inner_tol: 1e-2, ..opts.clone() };
         let subj = &controls()[0];
         let off = solve(&m, &loose, subj, 0, 1, None);
         SCREEN_SAME_BASIN_REJECTS.with(|n| n.set(0));
@@ -509,11 +496,7 @@ fn the_distance_gate_keeps_a_loosely_converged_unimodal_subject() {
         // Straddle: the gate actually turned a lower descent away (3 of 3 on macOS arm64
         // in both configurations), so the bit-identity below is the gate's doing.
         let rejects = SCREEN_SAME_BASIN_REJECTS.with(|n| n.get());
-        assert!(
-            rejects > 0,
-            "{}: no screen descent came back lower within the basin",
-            cfg.name
-        );
+        assert!(rejects > 0, "{}: no screen descent came back lower within the basin", cfg.name);
         assert_eq!(bits(&on.eta), bits(&off.eta), "{}", cfg.name);
         assert_eq!(on.nll.to_bits(), off.nll.to_bits(), "{}", cfg.name);
         assert!(!on.screen_moved, "{}", cfg.name);
@@ -542,11 +525,7 @@ const NOT_A_MODE_GRAD: f64 = 1e-2;
 /// candidate from the block replaced it, and that candidate's own descent did not converge.
 /// The old `ebe_converged || ok` reported exactly those cells converged.
 fn check_converged_flag(
-    what: &str,
-    m: &CompiledModel,
-    subj: &Subject,
-    off: &EbeResult,
-    on: &EbeResult,
+    what: &str, m: &CompiledModel, subj: &Subject, off: &EbeResult, on: &EbeResult,
 ) -> bool {
     let g = grad_norm_at(m, subj, &on.eta);
     assert!(
@@ -570,11 +549,7 @@ fn a_screen_descent_that_stopped_short_is_not_reported_converged() {
     let mut straddles = 0;
     for tol in [1e-5, 1e-3] {
         for max_iter in 5..=15 {
-            let o = FitOptions {
-                inner_maxiter: max_iter,
-                inner_tol: tol,
-                ..opts.clone()
-            };
+            let o = FitOptions { inner_maxiter: max_iter, inner_tol: tol, ..opts.clone() };
             for id in ["S1", "S2", "S3", "S4"] {
                 let subj = flip_flop_subject(id, cfg);
                 let off = solve(&m, &o, &subj, 0, 1, None);
@@ -588,17 +563,11 @@ fn a_screen_descent_that_stopped_short_is_not_reported_converged() {
         }
     }
     // Without a straddling cell the bound above would pass vacuously.
-    assert!(
-        straddles > 0,
-        "no cell had a failed screen descent replace a converged incumbent"
-    );
+    assert!(straddles > 0, "no cell had a failed screen descent replace a converged incumbent");
     // The other side: at the default `inner_maxiter` the same descent converges.
     let subj = flip_flop_subject("S1", cfg);
     let full = solve(&m, &opts, &subj, 100, 1, None);
-    assert!(
-        full.screen_moved && full.converged,
-        "default inner_maxiter converges"
-    );
+    assert!(full.screen_moved && full.converged, "default inner_maxiter converges");
 }
 
 /// #2100, the axis scan's acceptance block. A per-row covariate the model never reads makes
@@ -618,11 +587,7 @@ fn an_axis_seed_that_stopped_short_is_not_reported_converged() {
     // From 1: since #2093 a bounded first step converges the axis seeds sooner, so the
     // straddling budgets sit below the 40..=60 this scan started at.
     for max_iter in 1..=60 {
-        let o = FitOptions {
-            inner_maxiter: max_iter,
-            inner_tol: 1e-5,
-            ..opts.clone()
-        };
+        let o = FitOptions { inner_maxiter: max_iter, inner_tol: 1e-5, ..opts.clone() };
         let off = solve(&m, &o, &subj, 0, 0, None);
         let on = solve(&m, &o, &subj, 0, 1, None);
         assert!(!on.screen_moved);
@@ -631,10 +596,7 @@ fn an_axis_seed_that_stopped_short_is_not_reported_converged() {
             straddles += 1;
         }
     }
-    assert!(
-        straddles > 0,
-        "no cell had a failed axis seed replace a converged incumbent"
-    );
+    assert!(straddles > 0, "no cell had a failed axis seed replace a converged incumbent");
     let full = solve(&m, &opts, &subj, 0, 1, None);
     assert!(
         (full.nll - cfg.deeper).abs() < 1e-4 && full.converged,
@@ -677,11 +639,7 @@ fn gn_and_trust_region_name_the_subjects_the_screen_moved() {
     let population = flip_flop_population();
     for (path, method, optimizer) in [
         ("gn", crate::types::EstimationMethod::FoceGn, opts.optimizer),
-        (
-            "trust_region",
-            opts.method,
-            crate::types::Optimizer::TrustRegion,
-        ),
+        ("trust_region", opts.method, crate::types::Optimizer::TrustRegion),
     ] {
         let screen_warning = |screen: usize| {
             let options = FitOptions {
@@ -778,16 +736,9 @@ fn final_ebe_check_reports_both_directions_and_the_screen() {
 
     for adopt in [false, true] {
         let (ofv, w, converged) = check(&trapped, 100, adopt);
-        assert!(
-            !converged,
-            "adopt {adopt}: the cold solve beat the incumbent: {w:?}"
-        );
+        assert!(!converged, "adopt {adopt}: the cold solve beat the incumbent: {w:?}");
         assert_eq!(w.len(), 2, "adopt {adopt}: {w:?}");
-        assert!(
-            is_basin(&w[0]) && w[0].contains("1 subject's EBEs"),
-            "adopt {adopt}: {}",
-            w[0]
-        );
+        assert!(is_basin(&w[0]) && w[0].contains("1 subject's EBEs"), "adopt {adopt}: {}", w[0]);
         assert!(is_screen(&w[1]), "adopt {adopt}: {}", w[1]);
         if adopt {
             assert_eq!(ofv, deeper.3, "the trust region reports the cold solve");
@@ -802,10 +753,7 @@ fn final_ebe_check_reports_both_directions_and_the_screen() {
         }
 
         let (ofv, w, converged) = check(&deeper, 0, adopt);
-        assert!(
-            converged,
-            "adopt {adopt}: a worse cold solve does not demote: {w:?}"
-        );
+        assert!(converged, "adopt {adopt}: a worse cold solve does not demote: {w:?}");
         assert_eq!(w.len(), 1, "adopt {adopt}: {w:?}");
         assert!(is_worse(&w[0]), "adopt {adopt}: {}", w[0]);
         // Gauss–Newton reports the incumbent outright; the trust region gets it back
@@ -817,12 +765,277 @@ fn final_ebe_check_reports_both_directions_and_the_screen() {
         );
 
         let (ofv, w, converged) = check(&trapped, 0, adopt);
-        assert!(
-            converged && w.is_empty(),
-            "adopt {adopt}: nothing to report: {w:?}"
-        );
+        assert!(converged && w.is_empty(), "adopt {adopt}: nothing to report: {w:?}");
         assert_eq!(ofv, trapped.3, "adopt {adopt}");
     }
+}
+
+/// #2646: a subject the optimizer's EBEs win and one the cold solve wins, in one fixture.
+///
+/// S1 and S2 are the same bimodal subject, and the cold solve's screen puts both in the
+/// deeper mode. The incumbent holds S1 in the trapped mode, so the cold solve wins S1 by
+/// Δ. It holds S2 at the cold η̂ with `H` scaled down, so it wins S2, by a margin the
+/// fixture bisects to Δ: the population totals tie. The scaled `H` is what stands in for
+/// #2646's measured case, an EBE that loses on the inner objective and wins on `log|H|`,
+/// and it is also what keeps the seeded re-solve from holding S2's best, so no whole
+/// candidate holds both subjects'.
+///
+/// Mutations: the per-subject trigger dropped (the totals tie, so the cold solve is kept),
+/// the merged candidate dropped (a whole candidate is reported, Δ too high), and
+/// `retain_cold_reported` clearing every subject (S1 loses its screen warning) each fail
+/// the first arm. The second arm is the straddle: at `H` unscaled the incumbent wins
+/// nobody, and the cold solve stands.
+#[test]
+fn final_ebe_check_takes_each_subjects_lowest_when_the_totals_tie() {
+    use crate::estimation::outer_optimizer::{
+        final_ebe_check, final_inner_solve, score_final_ebes, EbeCandidate,
+    };
+    use crate::estimation::parameterization::compute_mu_k;
+
+    let (m, opts) = model(CONFIGS[0].omega);
+    let mut population = flip_flop_population();
+    population.subjects.insert(1, flip_flop_subject("S2", &CONFIGS[0]));
+    let params = &m.default_params;
+    let with_screen = |screen: usize| FitOptions {
+        inner_screen: screen,
+        inner_twin_seed: false,
+        threads: Some(1),
+        ..opts.clone()
+    };
+    let mu_k = compute_mu_k(&m, &params.theta, opts.mu_referencing);
+    let solve = |screen: usize| {
+        let s = final_inner_solve(&m, &population, params, &mu_k, None, &with_screen(screen));
+        (
+            s.screen_moved_ids,
+            score_final_ebes(&m, &population, params, (s.etas, s.h_mats, s.kappas), &opts),
+        )
+    };
+    let (_, trapped) = solve(0);
+    let (moved, cold) = solve(100);
+    assert_eq!(moved, ["S1", "S2"], "premise: the screen moves both");
+
+    let incumbent_at = |scale: f64| -> EbeCandidate {
+        let (mut etas, mut h_mats, kappas, _) = cold.clone();
+        etas[0] = trapped.0[0].clone();
+        h_mats[0] = trapped.1[0].clone();
+        h_mats[1] *= scale;
+        score_final_ebes(&m, &population, params, (etas, h_mats, kappas), &opts)
+    };
+    let gap = |scale: f64| incumbent_at(scale).3 - cold.3;
+    assert!(gap(1.0) > 5.0, "premise: S1's modes differ ({})", gap(1.0));
+    let (mut lo, mut hi) = (1e-3, 1.0);
+    assert!(gap(lo) < 0.0, "premise: a small `H` wins S2 ({})", gap(lo));
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if gap(mid) < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let tied = incumbent_at(hi);
+    assert!((tied.3 - cold.3).abs() < 1e-6, "premise: the totals tie ({} vs {})", tied.3, cold.3);
+
+    let check = |incumbent: &EbeCandidate, adopt: bool| {
+        let mut converged = true;
+        let (reported, warnings) = final_ebe_check(
+            &m,
+            &population,
+            params,
+            incumbent.clone(),
+            adopt,
+            &with_screen(100),
+            &mut converged,
+        );
+        (reported, warnings, converged)
+    };
+
+    let (reported, w, converged) = check(&tied, true);
+    assert!(converged, "a tie is no basin shift: {w:?}");
+    assert!(
+        reported.3 < cold.3 - 5.0,
+        "the sum of each subject's lowest beats both totals: {} vs {}",
+        reported.3,
+        cold.3
+    );
+    assert_eq!(reported.0[0], cold.0[0], "S1 keeps the cold η̂");
+    assert_eq!(reported.1[0], cold.1[0], "and the cold `H`");
+    assert_eq!(reported.1[1], tied.1[1], "S2 takes the incumbent's `H`");
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(w[0].contains("units worse"), "{}", w[0]);
+    assert!(
+        w[0].contains("on 1 subject (S2)") && !w[0].contains("S1"),
+        "the cold solve missed on S2 alone: {}",
+        w[0]
+    );
+    assert!(
+        w[1].contains("Sobol screen") && w[1].contains("of 1 subject (S1)") && !w[1].contains("S2"),
+        "the reported EBEs the screen moved are S1's alone: {}",
+        w[1]
+    );
+
+    // Gauss–Newton keeps its own EBEs, and its totals tie, so nothing is said of them.
+    let (reported, w, _) = check(&tied, false);
+    assert_eq!(reported.3, tied.3);
+    assert!(!w.iter().any(|w| w.contains("units worse")), "{w:?}");
+
+    // The straddle: an incumbent that wins no subject leaves the cold solve reported.
+    let (reported, w, _) = check(&incumbent_at(1.0), true);
+    assert_eq!(reported.3, cold.3);
+    assert!(!w.iter().any(|w| w.contains("units worse")), "{w:?}");
+    assert!(
+        w.iter().any(|w| w.contains("of 2 subjects (S1, S2)")),
+        "both reported EBEs are the ones the screen moved: {w:?}"
+    );
+}
+
+/// #2646 under AGQ: the objective has no per-subject term to compare, so the whole
+/// candidates compete as before #2646 and the warning names nobody. Both `adopt` arms,
+/// since the trust region reaches the gate through `best_final_candidate` and Gauss–Newton
+/// through `subjects_cold_lost_to`. The straddle is the FOCEI run of the same inputs,
+/// which does name the subject.
+#[test]
+fn the_cold_gap_names_nobody_under_agq() {
+    use crate::estimation::outer_optimizer::{
+        final_ebe_check, final_inner_solve, score_final_ebes,
+    };
+    use crate::estimation::parameterization::compute_mu_k;
+
+    let (m, opts) = model(CONFIGS[0].omega);
+    let population = flip_flop_population();
+    let params = &m.default_params;
+    let mu_k = compute_mu_k(&m, &params.theta, opts.mu_referencing);
+    for (method, names) in [(EstimationMethod::Laplace, false), (EstimationMethod::FoceI, true)] {
+        let at = |screen: usize| FitOptions {
+            method,
+            inner_screen: screen,
+            inner_twin_seed: false,
+            threads: Some(1),
+            ..opts.clone()
+        };
+        let s = final_inner_solve(&m, &population, params, &mu_k, None, &at(100));
+        let deeper =
+            score_final_ebes(&m, &population, params, (s.etas, s.h_mats, s.kappas), &at(100));
+        for adopt in [false, true] {
+            let mut converged = true;
+            let (_, w) = final_ebe_check(
+                &m,
+                &population,
+                params,
+                deeper.clone(),
+                adopt,
+                &at(0),
+                &mut converged,
+            );
+            let worse = w.iter().find(|w| w.contains("units worse")).unwrap_or_else(|| {
+                panic!("{method:?} adopt {adopt}: the cold solve missed: {w:?}")
+            });
+            assert_eq!(
+                worse.contains("on 1 subject (S1)"),
+                names,
+                "{method:?} adopt {adopt}: {worse}"
+            );
+        }
+    }
+}
+
+/// `cold_replaced` is AGQ's alone: there the whole candidates compete, so a win by any
+/// other one replaces the cold solve for everybody. A tie keeps it, and FOCEI, which can
+/// say per subject, never sets it.
+#[test]
+fn only_agq_replaces_the_cold_solve_wholesale() {
+    use crate::estimation::outer_optimizer::{
+        best_final_candidate, final_inner_solve, score_final_ebes,
+    };
+    use crate::estimation::parameterization::compute_mu_k;
+
+    let (m, opts) = model(CONFIGS[0].omega);
+    let population = flip_flop_population();
+    let params = &m.default_params;
+    let mu_k = compute_mu_k(&m, &params.theta, opts.mu_referencing);
+    for (method, replaced) in [(EstimationMethod::Laplace, true), (EstimationMethod::FoceI, false)]
+    {
+        let at = FitOptions { method, threads: Some(1), ..opts.clone() };
+        let s = final_inner_solve(&m, &population, params, &mu_k, None, &at);
+        let good = score_final_ebes(&m, &population, params, (s.etas, s.h_mats, s.kappas), &at);
+        let shifted = good.0.iter().map(|e| e.add_scalar(0.5)).collect();
+        let bad = score_final_ebes(
+            &m,
+            &population,
+            params,
+            (shifted, good.1.clone(), good.2.clone()),
+            &at,
+        );
+        assert!(bad.3 > good.3 + 1.0, "premise: {} vs {}", bad.3, good.3);
+        let pick = |cold, held| {
+            best_final_candidate(&m, &population, params, &mu_k, &at, cold, &good.0, held)
+        };
+        let won = pick(bad.clone(), Some(good.clone()));
+        assert!(won.reported.3 < bad.3, "{method:?}: the cold solve lost");
+        assert_eq!(won.cold_replaced, replaced, "{method:?}");
+        let tied = pick(good.clone(), Some(good.clone()));
+        assert!(!tied.cold_replaced, "{method:?}: a tie keeps the cold solve");
+    }
+}
+
+/// #2646 on the NLopt leg, which `final_ebe_check` does not run: the optimizer's held state
+/// beats the cold solve on S1, the subject the cold solve's screen moved, so the #833
+/// warning names S1 and the #2013 warning, whose EBEs are no longer the reported ones, goes.
+/// `HELD_FIRST_H_SCALE` makes the held state win. Without it the screen warning stands and
+/// no subject is named, the straddle that keeps both assertions from being constants.
+///
+/// Mutations: dropping this leg's `cold_lost_ids` hand-off fails the first assertion, and
+/// its `retain_cold_reported` call the second.
+#[test]
+fn the_nlopt_leg_names_the_subject_it_kept_off_the_cold_solve() {
+    use crate::estimation::outer_optimizer::{
+        optimize_nlopt, OuterFdDeclineLog, HELD_FIRST_H_SCALE, HELD_SOLVE_AT_RESTORED,
+    };
+
+    let (m, opts) = model(CONFIGS[0].omega);
+    let population = flip_flop_population();
+    let options = FitOptions {
+        inner_screen: 100,
+        inner_twin_seed: false,
+        // As in `a_fit_names_the_subjects_the_screen_moved`: stopped short, so the final
+        // cold solve still needs the screen to reach S1's deeper mode. L-BFGS because
+        // `auto` resolves to BOBYQA here, which reaches the optimum in one call, and the
+        // screen moves nobody there.
+        optimizer: crate::types::Optimizer::NloptLbfgs,
+        outer_maxiter: 3,
+        run_covariance_step: false,
+        threads: Some(1),
+        ..opts.clone()
+    };
+    let run = |scale: Option<f64>| {
+        HELD_FIRST_H_SCALE.with(|c| c.set(scale));
+        HELD_SOLVE_AT_RESTORED.with(|c| c.set(None));
+        let result = optimize_nlopt(
+            &m,
+            &population,
+            &m.default_params,
+            &options,
+            &OuterFdDeclineLog::new(population.subjects.len()),
+            None,
+            &[],
+        );
+        HELD_FIRST_H_SCALE.with(|c| c.set(None));
+        let at_restored = HELD_SOLVE_AT_RESTORED.with(|c| c.get());
+        assert_eq!(at_restored, Some(true), "premise: the held state is scored");
+        result.warnings
+    };
+    let worse = |w: &[String]| w.iter().find(|w| w.contains("units worse")).cloned();
+    let screen = |w: &[String]| w.iter().find(|w| w.contains("Sobol screen")).cloned();
+
+    let plain = run(None);
+    let named = screen(&plain).unwrap_or_else(|| panic!("premise: S1 moved: {plain:?}"));
+    assert!(named.contains("of 1 subject (S1)"), "{named}");
+    assert_eq!(worse(&plain), None, "{plain:?}");
+
+    let kept = run(Some(0.01));
+    let w = worse(&kept).unwrap_or_else(|| panic!("the cold solve missed S1: {kept:?}"));
+    assert!(w.contains("on 1 subject (S1)"), "{w}");
+    assert_eq!(screen(&kept), None, "S1's reported EBEs are not the screen's");
 }
 
 // ── #2095: the flip-flop twin seed ───────────────────────────────────────────────────────
@@ -892,10 +1105,7 @@ fn the_twin_start_declines_what_it_cannot_invert() {
         ("no η", "TVKA"),
         ("η_V's own", "TVKA * exp(ETA_V)"),
     ] {
-        assert!(
-            start(&indiv_with_ka(ka), ONE_CPT_ORAL, &ETA).is_none(),
-            "KA = {ka}: {what}"
-        );
+        assert!(start(&indiv_with_ka(ka), ONE_CPT_ORAL, &ETA).is_none(), "KA = {ka}: {what}");
     }
     // `η_V` also moving `CL` is not `V`'s own random effect.
     assert!(start(
@@ -975,21 +1185,9 @@ fn the_twin_seed_leaves_a_unimodal_subject_bit_identical() {
             let off = solve_with(&m, &opts, &subj, 0, false, 1, None);
             TWIN_SEEDS_RUN.with(|n| n.set(0));
             let on = solve_with(&m, &opts, &subj, 0, true, 1, None);
-            assert_eq!(
-                TWIN_SEEDS_RUN.with(|n| n.get()),
-                1,
-                "{} {}",
-                cfg.name,
-                subj.id
-            );
+            assert_eq!(TWIN_SEEDS_RUN.with(|n| n.get()), 1, "{} {}", cfg.name, subj.id);
             assert_eq!(bits(&on.eta), bits(&off.eta), "{} {}", cfg.name, subj.id);
-            assert_eq!(
-                on.nll.to_bits(),
-                off.nll.to_bits(),
-                "{} {}",
-                cfg.name,
-                subj.id
-            );
+            assert_eq!(on.nll.to_bits(), off.nll.to_bits(), "{} {}", cfg.name, subj.id);
             assert_eq!(on.converged, off.converged);
             assert!(!on.twin_moved, "{} {}", cfg.name, subj.id);
         }
@@ -1003,11 +1201,8 @@ fn the_twin_seed_leaves_a_unimodal_subject_bit_identical() {
 fn a_ka_not_log_normal_on_its_own_eta_takes_no_twin_seed() {
     let cfg = &CONFIGS[0];
     let subj = flip_flop_subject("S1", cfg);
-    let (proportional, opts) = model_with(
-        cfg.omega,
-        &indiv_with_ka("TVKA * (1 + ETA_KA)"),
-        ONE_CPT_ORAL,
-    );
+    let (proportional, opts) =
+        model_with(cfg.omega, &indiv_with_ka("TVKA * (1 + ETA_KA)"), ONE_CPT_ORAL);
     let off = solve_with(&proportional, &opts, &subj, 0, false, 1, None);
     TWIN_SEEDS_RUN.with(|n| n.set(0));
     let on = solve_with(&proportional, &opts, &subj, 0, true, 1, None);
@@ -1020,11 +1215,7 @@ fn a_ka_not_log_normal_on_its_own_eta_takes_no_twin_seed() {
     let (log_normal, opts) = model(cfg.omega);
     TWIN_SEEDS_RUN.with(|n| n.set(0));
     solve_with(&log_normal, &opts, &subj, 0, true, 1, None);
-    assert_eq!(
-        TWIN_SEEDS_RUN.with(|n| n.get()),
-        1,
-        "straddle: the log-normal KA is seeded"
-    );
+    assert_eq!(TWIN_SEEDS_RUN.with(|n| n.get()), 1, "straddle: the log-normal KA is seeded");
 }
 
 #[test]
@@ -1032,16 +1223,10 @@ fn the_stage_policy_carries_the_twin_seed() {
     let (m, opts) = model(CONFIGS[0].omega);
     assert!(opts.inner_twin_seed, "on by default");
     for on in [false, true] {
-        let stage = FitOptions {
-            inner_twin_seed: on,
-            ..opts.clone()
-        };
+        let stage = FitOptions { inner_twin_seed: on, ..opts.clone() };
         assert_eq!(InnerSolvePolicy::for_stage(&stage, &m).twin_seed, on);
     }
-    assert!(
-        !InnerSolvePolicy::default().twin_seed,
-        "the historical solve"
-    );
+    assert!(!InnerSolvePolicy::default().twin_seed, "the historical solve");
 }
 
 /// A dose into the central compartment has no flip-flop twin: it decays as `exp(-k·t)`
@@ -1055,33 +1240,19 @@ fn a_dose_outside_the_depot_takes_no_twin_seed() {
     let (m, opts) = model(cfg.omega);
     let theta = &m.default_params.theta;
     let depot = flip_flop_subject("S1", cfg);
-    assert!(
-        flip_flop_twin_start(&m, &depot, theta, &ETA).is_some(),
-        "premise"
-    );
+    assert!(flip_flop_twin_start(&m, &depot, theta, &ETA).is_some(), "premise");
 
     let mut depot_infusion = depot.clone();
-    depot_infusion
-        .doses
-        .push(DoseEvent::new(24.0, 50.0, 1, 25.0, false, 0.0));
+    depot_infusion.doses.push(DoseEvent::new(24.0, 50.0, 1, 25.0, false, 0.0));
     assert!(flip_flop_twin_start(&m, &depot_infusion, theta, &ETA).is_some());
 
     for (what, dose) in [
-        (
-            "central bolus",
-            DoseEvent::new(24.0, 50.0, 2, 0.0, false, 0.0),
-        ),
-        (
-            "central infusion",
-            DoseEvent::new(24.0, 50.0, 2, 25.0, false, 0.0),
-        ),
+        ("central bolus", DoseEvent::new(24.0, 50.0, 2, 0.0, false, 0.0)),
+        ("central infusion", DoseEvent::new(24.0, 50.0, 2, 25.0, false, 0.0)),
     ] {
         let mut mixed = depot.clone();
         mixed.doses.push(dose);
-        assert!(
-            flip_flop_twin_start(&m, &mixed, theta, &ETA).is_none(),
-            "{what}"
-        );
+        assert!(flip_flop_twin_start(&m, &mixed, theta, &ETA).is_none(), "{what}");
         let off = solve_with(&m, &opts, &mixed, 0, false, 1, None);
         TWIN_SEEDS_RUN.with(|n| n.set(0));
         let on = solve_with(&m, &opts, &mixed, 0, true, 1, None);
@@ -1116,17 +1287,11 @@ fn a_readout_or_init_that_moves_at_the_twin_takes_no_twin_seed() {
     );
     for (what, extra) in [
         ("amount readout", "[scaling]\n  y = central"),
-        (
-            "init reading V",
-            "[initial_conditions]\n  init(depot) = 0.5 * V",
-        ),
+        ("init reading V", "[initial_conditions]\n  init(depot) = 0.5 * V"),
     ] {
         let (m, opts) = with(extra);
         let theta = &m.default_params.theta;
-        assert!(
-            flip_flop_twin_start(&m, &subj, theta, &ETA).is_none(),
-            "{what}"
-        );
+        assert!(flip_flop_twin_start(&m, &subj, theta, &ETA).is_none(), "{what}");
         let off = solve_with(&m, &opts, &subj, 0, false, 1, None);
         TWIN_SEEDS_RUN.with(|n| n.set(0));
         let on = solve_with(&m, &opts, &subj, 0, true, 1, None);
@@ -1153,10 +1318,7 @@ fn a_subject_with_per_event_pk_takes_no_twin_seed() {
     let wt = |w: f64| std::collections::HashMap::from([("WT".to_string(), w)]);
     let mut base = flip_flop_subject("S1", cfg);
     base.covariates = wt(70.0);
-    assert!(
-        flip_flop_twin_start(&m, &base, theta, &ETA).is_some(),
-        "premise"
-    );
+    assert!(flip_flop_twin_start(&m, &base, theta, &ETA).is_some(), "premise");
 
     let mut reset = base.clone();
     reset.reset_times = vec![30.0];
@@ -1171,10 +1333,7 @@ fn a_subject_with_per_event_pk_takes_no_twin_seed() {
     pk_only.pk_only_covariates = vec![wt(140.0)];
     for (what, subj) in [("EVID=2", &pk_only), ("EVID=3/4", &reset_cov)] {
         assert!(!subj.has_tv_covariates(), "{what}: premise");
-        assert!(
-            flip_flop_twin_start(&m, subj, theta, &ETA).is_none(),
-            "{what}"
-        );
+        assert!(flip_flop_twin_start(&m, subj, theta, &ETA).is_none(), "{what}");
     }
     let off = solve_with(&m, &opts, &pk_only, 0, false, 1, None);
     TWIN_SEEDS_RUN.with(|n| n.set(0));
@@ -1260,10 +1419,8 @@ enum Swap {
 /// carries a per-row covariate the model never reads, so it scans every coordinate
 /// (`has_tv_covariates`), as in [`an_axis_seed_that_stopped_short_is_not_reported_converged`].
 fn fallback_sweep_subjects(site: Swap) -> Vec<Subject> {
-    let mut subjects: Vec<Subject> = ["S1", "S2", "S3", "S4"]
-        .iter()
-        .map(|id| flip_flop_subject(id, &CONFIGS[0]))
-        .collect();
+    let mut subjects: Vec<Subject> =
+        ["S1", "S2", "S3", "S4"].iter().map(|id| flip_flop_subject(id, &CONFIGS[0])).collect();
     subjects.extend(controls());
     if matches!(site, Swap::Axis) {
         for s in &mut subjects {
@@ -1301,11 +1458,7 @@ fn sweep_fallback_flag(site: Swap, mode: crate::types::InnerOptimizer) -> SweepC
     for subj in fallback_sweep_subjects(site) {
         for tol in [1e-5, 1e-3, 1e-2, 1e-1] {
             for max_iter in 1..=30 {
-                let o = FitOptions {
-                    inner_maxiter: max_iter,
-                    inner_tol: tol,
-                    ..opts.clone()
-                };
+                let o = FitOptions { inner_maxiter: max_iter, inner_tol: tol, ..opts.clone() };
                 let off = match site {
                     Swap::Twin => solve_with(&m, &o, &subj, 0, false, 1, None),
                     Swap::Screen => solve(&m, &o, &subj, 0, 1, None),
@@ -1329,10 +1482,7 @@ fn sweep_fallback_flag(site: Swap, mode: crate::types::InnerOptimizer) -> SweepC
                     subj.id
                 );
                 for r in [&off, &on] {
-                    assert!(
-                        !(r.used_fallback && r.nm_polished),
-                        "{what}: both flags set"
-                    );
+                    assert!(!(r.used_fallback && r.nm_polished), "{what}: both flags set");
                 }
                 let moved = match site {
                     Swap::Twin => on.twin_moved,
@@ -1403,12 +1553,7 @@ fn sweep_fallback_flag(site: Swap, mode: crate::types::InnerOptimizer) -> SweepC
          {} cells the axis scan had last",
         nm.0, nm.1, nm.2
     );
-    SweepCounts {
-        replaced,
-        kept,
-        nm_moved: nm.0,
-        nm_as_given: nm.1,
-    }
+    SweepCounts { replaced, kept, nm_moved: nm.0, nm_as_given: nm.1 }
 }
 
 /// What [`sweep_fallback_flag`] saw: the fallback cells it replaced and kept, and under
@@ -1425,11 +1570,7 @@ struct SweepCounts {
 /// the individual objective, then certified, so a converged returned η that is none of
 /// these stops is one the certificate moved. `off` is the cell's solve without the block.
 fn candidate_nm_stops(
-    site: Swap,
-    m: &CompiledModel,
-    o: &FitOptions,
-    subj: &Subject,
-    off: &EbeResult,
+    site: Swap, m: &CompiledModel, o: &FitOptions, subj: &Subject, off: &EbeResult,
 ) -> Vec<Vec<u64>> {
     use crate::stats::likelihood::individual_nll;
     let p = &m.default_params;
@@ -1439,9 +1580,7 @@ fn candidate_nm_stops(
         // solve's η.
         Swap::Twin => {
             let base = solve(m, o, subj, 0, 0, None);
-            flip_flop_twin_start(m, subj, &p.theta, base.eta.as_slice())
-                .into_iter()
-                .collect()
+            flip_flop_twin_start(m, subj, &p.theta, base.eta.as_slice()).into_iter().collect()
         }
         Swap::Screen => screen_starts(&obj, &p.omega, m.n_eta, 100, &subj.id),
         // `off` is the `inner_restarts = 0` solve; one restart seeds `±2·sd` on every
@@ -1469,10 +1608,7 @@ fn candidate_nm_stops(
 
 /// Both sides of the sweep, under the default optimizer and under `nelder_mead`.
 fn check_fallback_sweep(site: Swap) {
-    for mode in [
-        crate::types::InnerOptimizer::Auto,
-        crate::types::InnerOptimizer::NelderMead,
-    ] {
+    for mode in [crate::types::InnerOptimizer::Auto, crate::types::InnerOptimizer::NelderMead] {
         let c = sweep_fallback_flag(site, mode);
         assert!(
             c.replaced > 0 && c.kept > 0,
@@ -1531,20 +1667,8 @@ fn the_multistart_profile_counts_which_search_moved_the_ebe() {
         .collect();
     // (label, subject, screen, twin seed, expected [twin, screen, axis] moved)
     let rows: Vec<(&str, Subject, usize, bool, [bool; 3])> = vec![
-        (
-            "twin",
-            flip_flop_subject("S1", cfg),
-            0,
-            true,
-            [true, false, false],
-        ),
-        (
-            "screen",
-            flip_flop_subject("S1", cfg),
-            100,
-            false,
-            [false, true, false],
-        ),
+        ("twin", flip_flop_subject("S1", cfg), 0, true, [true, false, false]),
+        ("screen", flip_flop_subject("S1", cfg), 100, false, [false, true, false]),
         ("axis", axis_subject, 0, false, [false, false, true]),
         ("control a", controls()[0].clone(), 100, true, [false; 3]),
         ("control b", controls()[1].clone(), 100, true, [false; 3]),
@@ -1552,23 +1676,15 @@ fn the_multistart_profile_counts_which_search_moved_the_ebe() {
     for (what, subj, screen, twin, moved) in rows {
         let started0 = EBE_MULTISTARTS_STARTED.with(|n| n.get());
         let moves0 = MULTISTART_MOVES.with(|n| n.get());
-        let run0 = MULTISTART_PROFILE
-            .run
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let run0 = MULTISTART_PROFILE.run.load(std::sync::atomic::Ordering::Relaxed);
         let r = solve_with(&m, &opts, &subj, screen, twin, 1, None);
         let started = EBE_MULTISTARTS_STARTED.with(|n| n.get()) - started0;
         let moves = MULTISTART_MOVES.with(|n| n.get());
         let delta: Vec<usize> = (0..3).map(|k| moves[k] - moves0[k]).collect();
-        assert!(
-            started > 0,
-            "{what}: premise, the solve entered the multi-start"
-        );
+        assert!(started > 0, "{what}: premise, the solve entered the multi-start");
         // The process-wide counter sees at least this thread's multi-starts.
         assert!(
-            MULTISTART_PROFILE
-                .run
-                .load(std::sync::atomic::Ordering::Relaxed)
-                - run0
+            MULTISTART_PROFILE.run.load(std::sync::atomic::Ordering::Relaxed) - run0
                 >= started as u64,
             "{what}: every multi-start is counted"
         );
@@ -1595,9 +1711,7 @@ fn the_multistart_profile_counts_which_search_moved_the_ebe() {
     // line is among them once a multi-start has run (the counters are process-wide, so
     // another test's later solves can only append to the counts, not remove the line).
     assert!(
-        profile_report_lines()
-            .iter()
-            .any(|l| l.starts_with("[profile] inner multi-start: ")),
+        profile_report_lines().iter().any(|l| l.starts_with("[profile] inner multi-start: ")),
         "the report carries the multi-start line"
     );
     assert!(
@@ -1640,4 +1754,32 @@ fn the_profile_report_writes_its_lines_only_when_enabled() {
         "{inner}"
     );
     assert!(text.ends_with('\n'), "each line is terminated: {text:?}");
+}
+
+/// #2863: a screen large enough to put its lowest draws around one mode spreads its starts
+/// instead of descending from that mode three times. Dies when the starts are the plain lowest.
+#[test]
+fn a_large_screen_spreads_its_starts_out_of_one_mode() {
+    let omega = diag_omega(&[0.04, 0.1, 1.0]);
+    let zero = [0.0; 3];
+    let near = |e: &[f64]| omega_distance(e, &zero, &omega);
+    let got = screen_starts(&near, &omega, 3, 2000, "S1");
+    assert_eq!(got.len(), SCREEN_TOP_K);
+    for (i, a) in got.iter().enumerate() {
+        for b in &got[i + 1..] {
+            assert!(omega_distance(a, b, &omega) > SCREEN_MIN_OMEGA_DIST, "{a:?} {b:?}");
+        }
+    }
+    // The plain three lowest crowd: the fixture must be one the spread changes.
+    use crate::estimation::importance_sampling::{inv_normal_cdf, sobol_uniforms};
+    let mut all: Vec<Vec<f64>> = sobol_uniforms(3, 2000, screen_seed("S1"))
+        .into_iter()
+        .map(|u| {
+            let z = DVector::from_iterator(3, u.iter().map(|&ui| 2.0 * inv_normal_cdf(ui)));
+            (&omega.chol * z).iter().copied().collect()
+        })
+        .collect();
+    all.sort_by(|a, b| near(a).total_cmp(&near(b)));
+    assert!(omega_distance(&all[0], &all[1], &omega) <= SCREEN_MIN_OMEGA_DIST);
+    assert_eq!(got, spread(&all, &omega));
 }

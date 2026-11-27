@@ -8,12 +8,15 @@
 //! ambiguity, so a generic `PkNum`/`Dual2` instantiation differentiates them
 //! cleanly. (`normal_inv_cdf` is `f64`-only and off the gradient path.)
 
+use crate::sens::num::BranchCmp;
+#[cfg(test)]
+use crate::sens::num::NonRecording;
 use crate::sens::num::PkNum;
 
 /// 1 / sqrt(2)
 const INV_SQRT_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
 /// 1 / sqrt(2*pi)
-const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
+pub(crate) const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 /// Smallest probability retained before taking `ln`. Prevents `-inf` contamination
 /// of the likelihood when a BLOQ observation lies many SDs above the prediction.
 const MIN_PROB: f64 = 1e-300;
@@ -102,21 +105,17 @@ pub fn log_normal_cdf(z: f64) -> f64 {
     }
 }
 
-// ── PkNum-generic siblings for the analytical inverse-Gaussian absorption
-//    closed form (#790) ───────────────────────────────────────────────────────
+// ── PkNum-generic siblings for the analytical inverse-Gaussian absorption closed form (#790) ──
 //
-// The `igd()` analytic closed form (exponential tilting of the inverse-Gaussian,
-// `src/pk/analytical_absorption.rs`) needs the normal CDF `Φ` — and, where a huge
-// `exp(2λ/μ*)` prefactor multiplies a vanishing `Φ` in the far tail, its
-// numerically-stable log `ln Φ` — evaluated over `T: PkNum` so the FOCE/FOCEI
-// `Dual2` sensitivities ride through exactly, the same way `regularized_gamma_p`
-// (#604) enabled transit. All three are built on the `erf(x) = sign(x)·P(½, x²)` /
-// `erfc(x) = Q(½, x²)` identities, reusing the already-mutation-tested incomplete
-// gamma [`regularized_gamma_p`] / [`regularized_gamma_q`] so both the value and the
-// exact dual jets come for free. They are the exact-derivative counterparts of the
-// f64 `erf` / `normal_cdf` / `log_normal_cdf` above; those stay on the fast A&S
-// 7.1.26 approximation for the M3/BLOQ likelihood, where the ~1.5e-7 value error is
-// immaterial and speed matters.
+// The `igd()` closed form (exponential tilting of the inverse-Gaussian,
+// `src/pk/analytical_absorption.rs`) needs the normal CDF `Φ` and, where a huge `exp(2λ/μ*)`
+// prefactor multiplies a vanishing `Φ` in the far tail, its stable log `ln Φ`, over
+// `T: PkNum` so FOCE/FOCEI `Dual2` sensitivities ride through exactly (as
+// `regularized_gamma_p`, #604, did for transit). All three use the identities
+// `erf(x) = sign(x)·P(½, x²)` / `erfc(x) = Q(½, x²)`, reusing the tested incomplete gamma
+// [`regularized_gamma_p`] / [`regularized_gamma_q`]. They are the exact-derivative
+// counterparts of the f64 `erf` / `normal_cdf` / `log_normal_cdf` above, which stay on the
+// fast A&S 7.1.26 approximation for the M3/BLOQ likelihood (~1.5e-7 value error is immaterial).
 
 /// `2/√π` — the factor of `erf'(x) = (2/√π)·e^{−x²}` and of the small-argument
 /// `erf(x) ≈ (2/√π)·(x − x³/3 + …)` germ.
@@ -127,33 +126,27 @@ const TWO_OVER_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI;
 /// germ's `O(x³)` Hessian error ~1e-9 while sitting far above the `x²` underflow.
 const ERF_GERM_HALF_WIDTH: f64 = 1e-3;
 
-/// Error function `erf(x)` over [`PkNum`], with exact 1st/2nd-order `Dual2`
-/// derivatives — the exact-derivative sibling of the f64 [`erf`].
+/// Error function `erf(x)` over [`PkNum`], with exact 1st/2nd-order `Dual2` derivatives, the
+/// exact-derivative sibling of the f64 [`erf`].
 ///
-/// Built on the identity `erf(x) = sign(x)·P(½, x²)` with `P` the regularized
-/// lower incomplete gamma [`regularized_gamma_p`], so it inherits that function's
-/// convergent series / continued-fraction value accuracy (~1e-12) **and** its
-/// exact dual jets — rather than differentiating a fixed rational approximation
-/// (whose derivative would carry a separate ~1e-5 error). `erf'(x) = (2/√π)e^{−x²}`
-/// then falls out of the chain rule `sign(x)·P_x(½,x²)·2x` (with
-/// `P_x(½,u) = e^{−u}/(√u·√π)`, and `sign(x)·x/√(x²) ≡ 1`), so no hand-written
-/// dual rule is needed.
+/// Built on `erf(x) = sign(x)·P(½, x²)` with `P` the regularized lower incomplete gamma
+/// [`regularized_gamma_p`], so it inherits its value accuracy (~1e-12) **and** exact dual jets,
+/// rather than differentiating a rational approximation (whose derivative carries a separate
+/// ~1e-5 error). `erf'(x) = (2/√π)e^{−x²}` falls out of the chain rule `sign(x)·P_x(½,x²)·2x`.
 ///
-/// Near `x = 0` the identity is replaced by the cubic germ
-/// `erf(x) ≈ (2/√π)·(x − x³/3)`: `P(½, x²)` at `x = 0` hits `regularized_gamma_p`'s
-/// flat `x ≤ 0` clamp (zero jet), which would drop the finite `erf'(0) = 2/√π`; the
-/// germ carries the exact value **and** its 1st/2nd derivatives there (the `O(x⁵)`
-/// remainder touches only 3rd+ order). This is on the live gradient path — `Φ(0)`
-/// (i.e. `x = 0`) is a real point of the IG CDF, reached at observation time
-/// `t = MAT`.
+/// Near `x = 0` the identity is replaced by the cubic germ `erf(x) ≈ (2/√π)·(x − x³/3)`:
+/// `P(½, x²)` at `x = 0` hits `regularized_gamma_p`'s flat `x ≤ 0` clamp (zero jet), dropping
+/// the finite `erf'(0) = 2/√π`; the germ carries the exact value and 1st/2nd derivatives there
+/// (the `O(x⁵)` remainder touches only 3rd+ order). This is on the live gradient path: `Φ(0)` is
+/// a real point of the IG CDF, reached at observation time `t = MAT`.
 pub fn erf_g<T: PkNum>(x: T) -> T {
-    if x.val().abs() < ERF_GERM_HALF_WIDTH {
+    if x.br_abs_lt(ERF_GERM_HALF_WIDTH) {
         // erf(x) = (2/√π)(x − x³/3 + …); the cubic germ is accurate in value, grad,
         // and Hessian through x = 0 (where the raw `P(½,x²)` clamp loses erf'(0)).
         let c = T::from_f64(TWO_OVER_SQRT_PI);
         return c * (x - x * x * x / T::from_f64(3.0));
     }
-    let sign = if x.val() < 0.0 { -1.0 } else { 1.0 };
+    let sign = if x.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) { -1.0 } else { 1.0 };
     T::from_f64(sign) * regularized_gamma_p(T::from_f64(0.5), x * x)
 }
 
@@ -168,7 +161,7 @@ pub fn erf_g<T: PkNum>(x: T) -> T {
 /// well-conditioned (`erf ≤ erf(1) ≈ 0.843`) and reuses [`erf_g`]'s near-zero germ,
 /// so `erfc'(0) = −2/√π` stays exact.
 pub fn erfc_g<T: PkNum>(x: T) -> T {
-    if x.val() > 1.0 {
+    if x.br_cmp_c(crate::sens::num::BranchCmp::Gt, 1.0) {
         regularized_gamma_q(T::from_f64(0.5), x * x)
     } else {
         T::from_f64(1.0) - erf_g(x)
@@ -187,23 +180,183 @@ pub fn normal_cdf_g<T: PkNum>(z: T) -> T {
 }
 
 /// Numerically-stable `ln Φ(z)` over [`PkNum`], with exact `Dual2` derivatives
-/// (`(ln Φ)'(z) = φ(z)/Φ(z)`, the inverse Mills ratio) — the exact-derivative,
-/// tail-safe sibling of the f64 [`log_normal_cdf`].
+/// (`(ln Φ)'(z) = φ(z)/Φ(z)`, the inverse Mills ratio), the tail-safe exact-derivative sibling
+/// of the f64 [`log_normal_cdf`].
 ///
-/// The IG closed form's second CDF term is `exp(2λ/μ*)·Φ(z₂)` with `z₂` deep in the
-/// left tail and `exp(2λ/μ*)` astronomically large for small `CV²`; forming it as
-/// `exp(2λ/μ* + ln Φ(z₂))` (this function) sidesteps the catastrophic cancellation
-/// of a direct `Φ(z₂)` (which underflows to `0`, making the product a spurious `0`
-/// instead of the true `O(1)` value). Because `Φ(z) = ½·erfc(−z/√2)` here evaluates
-/// the lower tail as the direct `Q(½, z²/2)`, `ln Φ` needs **no** Mills asymptotic —
-/// it stays accurate (and its `φ/Φ` jet exact) until `Φ` itself underflows below
-/// `MIN_PROB`, where it clamps flat to avoid `−∞` contaminating the likelihood.
+/// The IG closed form's second CDF term is `exp(2λ/μ*)·Φ(z₂)` with `z₂` deep in the left tail
+/// and `exp(2λ/μ*)` astronomically large for small `CV²`; forming it as
+/// `exp(2λ/μ* + ln Φ(z₂))` sidesteps a direct `Φ(z₂)` underflowing to `0` (a spurious `0`
+/// instead of the true `O(1)`). `Φ(z) = ½·erfc(−z/√2)` evaluates the lower tail as the direct
+/// `Q(½, z²/2)`, so `ln Φ` is accurate down to `z = −10` (`LOG_NORMAL_CDF_MILLS_SWITCH`). Below
+/// it the value is the Mills form `ln Φ(z) = −z²/2 − ½ln 2π − ln(t + a(t))`, `t = −z`,
+/// `a` = `mills_excess` (Laplace continued fraction, #2769): no `Φ` is formed, so there is no
+/// floor (the value goes to `−∞` only when `z²` overflows) and the jet has no `grad²/val²`
+/// term to underflow.
+///
+/// Both matter to the IG closed form, which adds `ln Φ(z₂)` to `2λ/μ* ≈ 2/CV²` with
+/// `z₂ ≈ −2/CV` near `t = MAT`: the old `MIN_PROB.ln()` clamp (from `z ≈ −37.5`) left
+/// `exp(2/CV² − 690.8)` standing for `CV ≲ 0.053` (`~1e48` at `CV = 0.05`, `inf` at `0.03`), and
+/// the `Dual2` Hessian of `ln Q(½, z²/2)` was `0/0 = NaN` from `z ≈ −26.5` (IG Hessians from
+/// `CV ≈ 0.075`, where values were still right).
 pub fn log_normal_cdf_g<T: PkNum>(z: T) -> T {
-    let p = normal_cdf_g(z);
-    if p.val() < MIN_PROB {
-        T::from_f64(MIN_PROB.ln())
+    // The compare is a recordable branch (`br_cmp_c`), so a compiled plan re-checks it.
+    if z.br_cmp_c(crate::sens::num::BranchCmp::Lt, LOG_NORMAL_CDF_MILLS_SWITCH) {
+        let t = -z;
+        T::from_f64(-0.5) * t * t - T::from_f64(HALF_LN_2PI) - (t + mills_excess(t)).ln()
     } else {
-        p.ln()
+        normal_cdf_g(z).ln()
+    }
+}
+
+/// [`normal_cdf_g`] for a recording type (#2786) that reads it **inside an ODE step**, where `z`
+/// moves with the stage time: the same value, with every branch of [`erf_g`] and [`erfc_g`] a
+/// selection. Those branches are guards of a recorded body, which fail at any other stage of the
+/// segment than the one recorded (#3004: an infusion into an `igd()` kernel evaluates `Φ` at the
+/// stage time). Each arm is read at a safe argument where it is not taken, the incomplete gamma
+/// off its `x ≤ 0` clamp. Both arms are evaluated, so a caller whose `z` is fixed per recording
+/// keeps the branching form.
+pub(crate) fn normal_cdf_stage<T: PkNum>(z: T) -> T {
+    use crate::sens::num::BranchCmp::{Gt, Lt};
+    let (zero, one, half) = (T::from_f64(0.0), T::from_f64(1.0), T::from_f64(0.5));
+    // Φ(z) = ½·erfc(x), x = −z/√2; erfc = 1 − erf, or Q(½, x²) above x = 1 (`erfc_g`).
+    let x = -z * T::from_f64(INV_SQRT_2);
+    let germ_sq = T::from_f64(ERF_GERM_HALF_WIDTH * ERF_GERM_HALF_WIDTH);
+    let near = x * x;
+    let germ = T::from_f64(TWO_OVER_SQRT_PI) * (x - x * x * x / T::from_f64(3.0));
+    let away = T::select_if(Lt, near, germ_sq, one, x);
+    let sign = T::select_if(Lt, x, zero, T::from_f64(-1.0), one);
+    let erf = T::select_if(Gt, near, germ_sq, sign * regularized_gamma_p(half, away * away), germ);
+    let upper_x = T::select_if(Gt, x, one, x, T::from_f64(2.0));
+    let upper = regularized_gamma_q(half, upper_x * upper_x);
+    half * T::select_if(Gt, x, one, upper, one - erf)
+}
+
+/// [`log_normal_cdf_g`] for a recording type inside an ODE step: [`normal_cdf_stage`]'s
+/// selections, and the Mills switch one too, each arm read at a safe `z` where it is not taken
+/// (the Mills fraction needs `t ≥ 2`, `ln Φ` a `z` above its underflow).
+pub(crate) fn log_normal_cdf_stage<T: PkNum>(z: T) -> T {
+    use crate::sens::num::BranchCmp::Lt;
+    let switch = T::from_f64(LOG_NORMAL_CDF_MILLS_SWITCH);
+    let t = T::select_if(Lt, z, switch, -z, -switch);
+    let mills = T::from_f64(-0.5) * t * t - T::from_f64(HALF_LN_2PI) - (t + mills_excess(t)).ln();
+    let direct = normal_cdf_stage(T::select_if(Lt, z, switch, switch, z)).ln();
+    T::select_if(Lt, z, switch, mills, direct)
+}
+
+/// Below this `z`, [`log_normal_cdf_g`] takes the Mills form instead of `ln Φ(z)` (#2769).
+/// Measured against a 60-digit `mpmath` `ln Φ` and its derivatives on `z ∈ [−42, −2]`
+/// in steps of ½: the Mills form is exact to the last bit in value, gradient and Hessian
+/// from `z = −10.5` down, while the `ln Φ` branch carries up to 2.8e-14 relative in its
+/// Hessian on `[−10, −2]`; at the switch the two meet to 2.7e-16 / 1.8e-16 / 1.4e-14.
+/// The switch is free in `(−26.5, −2)`. It must sit above `z ≈ −26.5`, because below
+/// it the `Dual2` Hessian of `ln Q(½, z²/2)` is `NaN`. It must sit below `z = −2`,
+/// because above it [`mills_excess`]'s continued fraction is not converged at
+/// [`MILLS_CF_DEPTH`].
+const LOG_NORMAL_CDF_MILLS_SWITCH: f64 = -10.0;
+
+/// Depth of [`mills_excess`]'s continued fraction. Measured against an 80-digit reference
+/// (#2603): at `t = 2` depth 80 leaves 5e-14 relative and depth 160 nothing; larger `t`
+/// converge faster (depth 40 is exact from `t = 4`).
+const MILLS_CF_DEPTH: usize = 160;
+
+/// `a(t) = 1/R(t) − t` for `t ≥ 2`, where `R(t) = Q(t)/φ(t)` is the Mills ratio of the upper
+/// tail, by the Laplace continued fraction `a = 1/(t + 2/(t + 3/(t + …)))` (#2603).
+///
+/// Every step adds positive terms, so there is no cancellation however large `t` is, and over
+/// a jet type it gives `a`'s derivatives the same way. `1/R = t + a` is the inverse Mills ratio
+/// `φ(−t)/Φ(−t)` of the lower tail; `a ≈ 1/t` is the part of it a direct `φ/Φ − t` loses to
+/// cancellation. Callers take it only for `t ≥ 2`, where [`MILLS_CF_DEPTH`] has converged.
+pub(crate) fn mills_excess<T: PkNum>(t: T) -> T {
+    let mut f = t;
+    for k in (2..=MILLS_CF_DEPTH).rev() {
+        f = t + T::from_f64(k as f64) / f;
+    }
+    T::from_f64(1.0) / f
+}
+
+/// `Φ(x)` accurate in both tails and defined at `±∞` (#2603): the `pnorm` expression function
+/// and the probit link's `P(Y = 1)`. [`normal_cdf`] (incomplete-gamma form, no cancellation in
+/// either tail) down to `x = −37`; below it, `φ(x)/(t + a)` with `t = −x` and `a` the Mills
+/// continued fraction ([`mills_excess`]), so the value keeps its digits into the subnormals and
+/// reaches `0` only when `Φ` itself is below them (`−∞` gives `0`). The upper side is
+/// [`normal_cdf`] all the way out: `Φ` rounds to `1` from about `8.3`, and `normal_cdf(+∞) = 1`
+/// since #2762 — the `x > 38 ⇒ 1` arm this used to carry for that rejected exactly the inputs
+/// `normal_cdf` now gets right, so it went (one gate, not two). `NaN` stays `NaN`.
+/// `Φ` and its first four derivatives, `φ`, `−xφ`, `(x² − 1)φ`, `(3x − x³)φ` — each `0`
+/// where `φ` is (past `|x| ≈ 38.6`, and at `±∞`), where the polynomial factors would make
+/// `0 · ∞ = NaN` once `x²` overflows.
+pub(crate) fn pnorm_jet(x: f64) -> [f64; 5] {
+    let d = (-0.5 * x * x).exp() * INV_SQRT_2PI;
+    if d == 0.0 {
+        return [pnorm(x), 0.0, 0.0, 0.0, 0.0];
+    }
+    [pnorm(x), d, -x * d, (x * x - 1.0) * d, (3.0 * x - x * x * x) * d]
+}
+
+/// `softplus(x) = ln(1 + eˣ)` (`max(x, 0) + ln1p(e^{−|x|})`, without overflow) and its
+/// first four derivatives: the logistic `p` and its own first three.
+pub(crate) fn softplus_jet(x: f64) -> [f64; 5] {
+    let [p, q, d2, d3, _] = logistic_jet(x);
+    [x.max(0.0) + (-x.abs()).exp().ln_1p(), p, q, d2, d3]
+}
+
+/// `tanh` and its first four derivatives.
+pub(crate) fn tanh_jet(x: f64) -> [f64; 5] {
+    let t = x.tanh();
+    let d1 = 1.0 - t * t;
+    [t, d1, -2.0 * t * d1, -2.0 * d1 * (1.0 - 3.0 * t * t), 8.0 * t * d1 * (2.0 - 3.0 * t * t)]
+}
+
+/// `[log Φ, (log Φ)′, …, (log Φ)⁗]` at `x`: production's value (`log_normal_cdf`) and the
+/// derivatives from the inverse Mills ratio `h = φ/Φ` — `(log Φ)′ = h`, `h′ = −h(x + h)`,
+/// `h″ = −h′(x + h) − h(1 + h′)`, `h‴ = −h″(x + 2h) − 2h′(1 + h′)`.
+pub(crate) fn log_normal_cdf_jet(x: f64) -> [f64; 5] {
+    let [h, h1, h2, h3, _] = inv_mills_jet(x);
+    [log_normal_cdf(x), h, h1, h2, h3]
+}
+
+/// `[h, h′, h″, h‴, h⁗]` of the inverse Mills ratio `h = φ/Φ` at `x`, by its recursion
+/// `h′ = −h(x + h)`, `h″ = −h′(x + h) − h(1 + h′)`, `h‴ = −h″(x + 2h) − 2h′(1 + h′)`,
+/// `h⁗ = −h‴(x + 2h) − 3h″(1 + 2h′)`.
+pub(crate) fn inv_mills_jet(x: f64) -> [f64; 5] {
+    let h = inv_mills(x);
+    if h == 0.0 {
+        // Past `h`'s underflow every derivative is `h` times a polynomial in `x`: limit `0`.
+        // Without the arm `x = +∞` makes the recursion `0·∞` (#2772).
+        return [0.0; 5];
+    }
+    let h1 = -h * (x + h);
+    let h2 = -h1 * (x + h) - h * (1.0 + h1);
+    let h3 = -h2 * (x + 2.0 * h) - 2.0 * h1 * (1.0 + h1);
+    let h4 = -h3 * (x + 2.0 * h) - 3.0 * h2 * (1.0 + 2.0 * h1);
+    [h, h1, h2, h3, h4]
+}
+
+/// The logistic `s = 1/(1 + e⁻ˣ)` (each sign's overflow-free spelling) and its first four
+/// derivatives: `q = s(1 − s)`, `q(1 − 2s)`, `q(1 − 6s + 6s²)`, `q(1 − 2s)(1 − 12s + 12s²)`.
+pub(crate) fn logistic_jet(x: f64) -> [f64; 5] {
+    let s = if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    };
+    let q = s * (1.0 - s);
+    [
+        s,
+        q,
+        q * (1.0 - 2.0 * s),
+        q * (1.0 - 6.0 * s + 6.0 * s * s),
+        q * (1.0 - 2.0 * s) * (1.0 - 12.0 * s + 12.0 * s * s),
+    ]
+}
+
+pub(crate) fn pnorm(x: f64) -> f64 {
+    if x < -37.0 {
+        let t = -x;
+        (-0.5 * t * t).exp() * INV_SQRT_2PI / (t + mills_excess(t))
+    } else {
+        normal_cdf(x)
     }
 }
 
@@ -217,24 +370,19 @@ pub fn inv_mills(z: f64) -> f64 {
     (ln_phi - log_normal_cdf(z)).exp()
 }
 
-/// Shared M3-censored kernel at a censored row with limit `y`, prediction `f`,
-/// residual variance `v`, `dv_df = ∂v/∂f`, and censoring sign `cens` (NONMEM
-/// convention: `cens > 0` = below-LLOQ / lower tail, `cens < 0` = above-ULOQ /
-/// upper tail). Returns the **signed** `(h, z, m)` where, with `σ = sign(cens)`
-/// (`+1` for left, `−1` for right):
-/// `z = σ·(y − f)/√v` is the tail argument the objective scores
-/// (`−logΦ(z)`, matching `m3_logcdf`),
-/// `h = φ(z)/Φ(z)` ([`inv_mills`]), and the signed
-/// `m = σ·[1/√v + (y − f)·dv_df / (2·v^{3/2})]`.
+/// Shared M3-censored kernel at a censored row with limit `y`, prediction `f`, residual
+/// variance `v`, `dv_df = ∂v/∂f`, and censoring sign `cens` (NONMEM convention: `cens > 0` =
+/// below-LLOQ / lower tail, `cens < 0` = above-ULOQ / upper tail). Returns the **signed**
+/// `(h, z, m)` with `σ = sign(cens)` (`+1` left, `−1` right): `z = σ·(y − f)/√v` is the tail
+/// argument the objective scores (`−logΦ(z)`, matching `m3_logcdf`), `h = φ(z)/Φ(z)`
+/// ([`inv_mills`]), and `m = σ·[1/√v + (y − f)·dv_df / (2·v^{3/2})]`.
 ///
-/// Signing `z` and `m` together keeps every downstream censored derivative
-/// tail-correct with **no** per-caller branch: the data-term f-coefficient
-/// `∂(−logΦ)/∂f = h·m`; the `iiv_on_ruv` residual-η column
-/// `∂(−logΦ)/∂η_ruv = h·z`; and the censored × residual-η cross coefficients via
-/// `C = h·(z² + h·z − 1)` (`C·z`, `C·m`). (The second-order f-curvature `g2` in
-/// [`m3_censored_outer`] also signs its `∂m/∂f` term by the same `σ`.) For the
-/// lower tail (`cens ≥ 0`) `σ = +1` and
-/// these reduce to the historical unsigned forms.
+/// Signing `z` and `m` together keeps every downstream censored derivative tail-correct with
+/// **no** per-caller branch: the data-term f-coefficient `∂(−logΦ)/∂f = h·m`; the `iiv_on_ruv`
+/// residual-η column `∂(−logΦ)/∂η_ruv = h·z`; the censored × residual-η cross coefficients via
+/// `C = h·(z² + h·z − 1)` (`C·z`, `C·m`). (The f-curvature `g2` in [`m3_censored_outer`] signs
+/// its `∂m/∂f` term by the same `σ`.) For the lower tail (`cens ≥ 0`) `σ = +1` and these reduce
+/// to the historical unsigned forms.
 #[inline]
 pub fn m3_censored_kernel(y: f64, f: f64, v: f64, dv_df: f64, cens: i8) -> (f64, f64, f64) {
     let w = v.sqrt();
@@ -246,31 +394,29 @@ pub fn m3_censored_kernel(y: f64, f: f64, v: f64, dv_df: f64, cens: i8) -> (f64,
 }
 
 /// All M3-censored-row coefficients from a **single** [`m3_censored_kernel`] eval:
-/// `(g1, g2, cz, cm)` = `(∂L/∂f, ∂²L/∂f², C·z, C·m)` for `L = −logΦ(z)`,
-/// `z = σ·(y−f)/√v` (`σ = sign(cens)`), `(h, z, m)` the signed kernel,
-/// `C = h(z²+h·z−1)`:
+/// `(g1, g2, cz, cm)` = `(∂L/∂f, ∂²L/∂f², C·z, C·m)` for `L = −logΦ(z)`, `z = σ·(y−f)/√v`
+/// (`σ = sign(cens)`), `(h, z, m)` the signed kernel, `C = h(z²+h·z−1)`:
 /// ```text
 ///   g1 = h·m
 ///   g2 = h(h+z)·m² + h·∂m/∂f,   ∂m/∂f = σ·{[−2d + (y−f)d2]/(2w³) − 3(y−f)d²/(4w⁵)}
 ///   (cz, cm) = (C·z, C·m)       (residual-eta cross coefficients, `iiv_on_ruv`)
 /// ```
-/// `d = ∂v/∂f`, `d2 = ∂²v/∂f²`. `z` and `m` carry the tail sign from the kernel;
-/// `∂m/∂f` is signed here by the same `σ` so the curvature matches the upper tail
-/// for right-censored (`cens < 0`) rows. One kernel (one `erfc`/`exp` pair) per
-/// censored row. Single-sourced here so the FOCEI marginal
-/// ([`gaussian_foce_accum`](crate::stats::likelihood)) and the analytic outer
-/// gradient ([`sens_outer_gradient`](crate::estimation::sens_outer_gradient))
-/// cannot drift.
+/// `d = ∂v/∂f`, `d2 = ∂²v/∂f²`. `z` and `m` carry the tail sign from the kernel; `∂m/∂f` is
+/// signed by the same `σ` so the curvature matches the upper tail for right-censored rows. One
+/// kernel (one `erfc`/`exp` pair) per censored row, single-sourced so the FOCEI marginal
+/// ([`gaussian_foce_accum`](crate::stats::likelihood)) and the analytic outer gradient
+/// ([`sens_outer_gradient`](crate::estimation::sens_outer_gradient)) cannot drift.
 #[inline]
 pub fn m3_censored_outer(
-    y: f64,
-    f: f64,
-    v: f64,
-    d: f64,
-    d2: f64,
-    cens: i8,
+    y: f64, f: f64, v: f64, d: f64, d2: f64, cens: i8,
 ) -> (f64, f64, f64, f64) {
     let (h, z, m) = m3_censored_kernel(y, f, v, d, cens);
+    if h == 0.0 {
+        // The row is certain and `h` has underflowed (from `z ≈ 38.6`). Each coefficient is
+        // `h` times a polynomial in `z`, `m` and `∂m/∂f`, so its limit is `0`; past
+        // `|z| ≈ 1.3e154` those factors overflow and the products would be `0·∞` (#2772).
+        return (0.0, 0.0, 0.0, 0.0);
+    }
     let sgn = if cens < 0 { -1.0 } else { 1.0 };
     let w = v.sqrt();
     let w3 = v * w; // w³
@@ -383,6 +529,134 @@ pub fn ln_gamma(x: f64) -> f64 {
     }
     let t = y + LANCZOS_G + 0.5;
     HALF_LN_2PI + (y + 0.5) * t.ln() - t + a.ln()
+}
+
+/// Largest count whose negative-binomial `ln Γ(r + k) − ln Γ(r)` is summed term by term
+/// (`k` logs per record) in [`negbin_log_pmf_g`]; a larger count takes a closed form.
+pub(crate) const NEGBIN_SUM_MAX_K: u32 = 256;
+
+/// Below this `x = λ/r`, [`r_log1p_ratio`] takes `r·log1p(x)` from its series.
+const LOG1P_SERIES_MAX: f64 = 1e-3;
+
+/// Smallest size at which [`ln_rising_over_power_g`] takes the Stirling difference for a
+/// count past [`NEGBIN_SUM_MAX_K`]; below it `ln Γ(r)` is small and the `ln Γ` difference
+/// keeps its digits.
+const NEGBIN_STIRLING_MIN_R: f64 = 20.0;
+
+/// `r·log1p(λ/r)`, generic over the number type (`PkNum` has no `log1p`). `r·ln(1 + λ/r)`
+/// loses `λ/r` entirely once it falls below machine epsilon (`λ = 1, r = 1e17` scored 0
+/// instead of 1). For `x = λ/r < 1e-3` it is `λ·(1 − x/2 + x²/3 − x³/4 + x⁴/5 − x⁵/6)`, whose
+/// dropped `x⁶/7` term is below 1.5e-19 relative and whose derivatives are a polynomial's.
+/// Above it, `λ·ln(u)/(u − 1)` with `u = 1 + x` (Goldberg), `log1p` to a few ulps: the ratio
+/// cancels the rounding of `u`, and `r·x = λ`. `λ ≥ 0`, `r > 0`.
+fn r_log1p_ratio<T: PkNum>(mu: T, r: T) -> T {
+    let x = mu / r;
+    if x.br_cmp_c(BranchCmp::Lt, LOG1P_SERIES_MAX) {
+        let c = |v: f64| T::from_f64(v);
+        let poly = c(1.0)
+            - x * (c(0.5) - x * (c(1.0 / 3.0) - x * (c(0.25) - x * (c(0.2) - x * c(1.0 / 6.0)))));
+        mu * poly
+    } else {
+        let u = T::from_f64(1.0) + x;
+        mu * u.ln() / (u - T::from_f64(1.0))
+    }
+}
+
+/// `ln[Γ(r + k) / (Γ(r)·r^k)] = Σ_{j<k} log1p(j/r)`, generic over the number type. Taking
+/// the `k·ln r` out is what keeps a large size exact: `ln Γ(r + k) − ln Γ(r)` is ~`k·ln r`,
+/// and its `−k·ln(r + λ)` partner in the PMF cancels it, so an NB near its Poisson limit was
+/// a difference of numbers ~`k·ln r` (and the `ln Γ` difference alone carries
+/// `|ln Γ(r)|·eps` — 335.7 for 3.69 at `λ = k = 257, r = 1e17`).
+///
+/// For `k ≤ NEGBIN_SUM_MAX_K` it is the sum, each term `ln(1 + j/r)` with absolute error
+/// ~eps. Past it, for `r ≥ 20`, it is the Stirling difference
+/// `(r + k − ½)·log1p(k/r) − k + S(r + k) − S(r)`, `S(z) = 1/(12z) − 1/(360z³) + 1/(1260z⁵)`
+/// (the first dropped term, `1/(1680z⁷)`, is below 4.7e-13 at `z ≥ 20`); a smaller `r` keeps
+/// `ln Γ(r + k) − ln Γ(r) − k·ln r`, where `|ln Γ(r)| < 40`.
+fn ln_rising_over_power_g<T: PkNum>(r: T, k: u32) -> T {
+    let c = |v: f64| T::from_f64(v);
+    if k <= NEGBIN_SUM_MAX_K {
+        let inv_r = c(1.0) / r;
+        (1..k).fold(c(0.0), |acc, j| acc + (c(1.0) + c(f64::from(j)) * inv_r).ln())
+    } else if r.br_cmp_c(BranchCmp::Ge, NEGBIN_STIRLING_MIN_R) {
+        let kt = c(f64::from(k));
+        let stirling = |z: T| {
+            let w = c(1.0) / z;
+            let w2 = w * w;
+            w * (c(1.0 / 12.0) - w2 * (c(1.0 / 360.0) - w2 * c(1.0 / 1260.0)))
+        };
+        // `r·log1p(k/r) − k` and `(k − ½)·log1p(k/r)`; both stay small as `r → ∞`.
+        let rl = r_log1p_ratio(kt, r);
+        (rl - kt) + (kt - c(0.5)) * (rl / r) + stirling(r + kt) - stirling(r)
+    } else {
+        let kt = c(f64::from(k));
+        (r + kt).ln_gamma() - r.ln_gamma() - kt * r.ln()
+    }
+}
+
+/// The negative-binomial log-PMF `ln P(Y = k)` at mean `μ = exp(log_mu)` and size `r`,
+/// generic over the number type — the one implementation the `[count_model]` likelihood
+/// kernel and [`count_log_pmf`] share. With `ρ = r·log1p(μ/r)` it is
+/// `ln[Γ(r+k)/(Γ(r)·r^k)] − ln k! + k·ln μ − ρ·(1 + k/r)`, every term of which stays
+/// bounded as `r → ∞`, where it tends to the Poisson `k·ln μ − μ − ln k!`.
+/// The caller checks `μ ≥ 0` (`> 0` unless `k = 0`) and `r` finite and positive.
+pub(crate) fn negbin_log_pmf_g<T: PkNum>(mu: T, log_mu: T, r: T, k: u32) -> T {
+    let kf = f64::from(k);
+    let rho = r_log1p_ratio(mu, r);
+    let mut out = ln_rising_over_power_g(r, k)
+        - T::from_f64(ln_gamma(kf + 1.0))
+        - rho * (T::from_f64(1.0) + T::from_f64(kf) / r);
+    if k > 0 {
+        out = out + T::from_f64(kf) * log_mu;
+    }
+    out
+}
+
+/// `log P(Y = k)` for a count endpoint (#2877): Poisson with mean `lambda` when `size` is
+/// `None`, negative binomial with mean `lambda` and size `r = size` otherwise (variance
+/// `λ + λ²/r`). A zero mean is the degenerate law at 0 (`0` for `k = 0`, `−∞` otherwise).
+/// `NaN` for a mean that is negative or not finite, a size that is not finite and positive,
+/// or a `k` that is not an integer in `0..=u32::MAX` (the counts a record carries) — the
+/// caller decides what an undefined law means.
+///
+/// The value side of the `[count_model]` record kernel, which differentiates the same
+/// formula on its own number type; this is the `f64` form the public
+/// [`Prediction::prob`](crate::types::Prediction::prob) and the tests read.
+pub fn count_log_pmf(lambda: f64, size: Option<f64>, k: f64) -> f64 {
+    let valid = |x: f64| x.is_finite() && x > 0.0;
+    // A count is a `u32` wherever ferx holds one (`ObsRecord::Count`); a larger `k` is outside
+    // the law's domain here rather than narrowed to `u32::MAX` by the cast below.
+    let in_domain = k >= 0.0 && k.fract() == 0.0 && k <= f64::from(u32::MAX);
+    if !(lambda.is_finite() && lambda >= 0.0) || !in_domain {
+        return f64::NAN;
+    }
+    if lambda == 0.0 {
+        // The zero-mean limit (a `log_lambda` that underflows): all mass at 0, for either
+        // family, as the `[count_model]` likelihood scores it.
+        return if size.is_none_or(valid) {
+            if k == 0.0 {
+                0.0
+            } else {
+                f64::NEG_INFINITY
+            }
+        } else {
+            f64::NAN
+        };
+    }
+    match size {
+        None => k * lambda.ln() - lambda - ln_gamma(k + 1.0),
+        Some(r) if valid(r) => {
+            // The `[count_model]` likelihood kernel's own implementation, so prediction and
+            // fitting score a record identically.
+            negbin_log_pmf_g(lambda, lambda.ln(), r, k as u32)
+        }
+        Some(_) => f64::NAN,
+    }
+}
+
+/// `P(Y = k)` for a count endpoint: `exp` of [`count_log_pmf`].
+pub fn count_pmf(lambda: f64, size: Option<f64>, k: f64) -> f64 {
+    count_log_pmf(lambda, size, k).exp()
 }
 
 /// Digamma ψ(x) = d/dx ln Γ(x) — the exact analytic derivative of [`ln_gamma`]'s
@@ -499,47 +773,33 @@ pub(crate) fn pentagamma(x: f64) -> f64 {
         - 2.0 * (q * q + r * dq)
 }
 
-/// Regularized lower incomplete gamma `P(a, x) = γ(a, x) / Γ(a)` — the CDF of a
-/// Gamma(shape = `a`, rate = 1) distribution at `x`, defined for `a > 0`,
-/// `x ≥ 0` (returns `0` for `x ≤ 0`).
+/// Regularized lower incomplete gamma `P(a, x) = γ(a, x) / Γ(a)`, the CDF of a Gamma(shape =
+/// `a`, rate = 1) at `x`, defined for `a > 0`, `x ≥ 0` (returns `0` for `x ≤ 0`).
 ///
-/// **Boundary `x ≤ 0`** is a flat clamp: value `0` with a **zero** gradient. That is
-/// exact for `a > 1` (the Gamma pdf `∂P/∂x → 0`) and a deliberate clamp for `a ≤ 1`
-/// (where the true `∂P/∂x|_{x→0⁺}` is `1` at `a = 1` and `+∞` for `a < 1`, neither
-/// representable). The transit closed form only reaches `a = n + 1 = 1` (single
-/// transit) at `t = 0`, where the concentration is `0` regardless, so this clamp is
-/// never on a live sensitivity path there.
+/// **Boundary `x ≤ 0`** is a flat clamp: value `0` with a **zero** gradient. Exact for `a > 1`
+/// (`∂P/∂x → 0`) and a deliberate clamp for `a ≤ 1` (the true `∂P/∂x|_{x→0⁺}` is `1` at `a = 1`
+/// and `+∞` for `a < 1`, neither representable). The transit closed form only reaches
+/// `a = n + 1 = 1` at `t = 0`, where the concentration is `0` regardless, so the clamp is never
+/// on a live sensitivity path there.
 ///
-/// Added for the **Phase 3** analytical absorption closed forms (#386): the
-/// exponential-tilting convolution of a Savic transit (Gamma) input with a linear
-/// 1-/2-cpt disposition is `P(n + 1, (KTR − k)·t)` (see `plans/absorption-models.md`
-/// §Phase 3), so this is the special function the `convolve_*` closed forms evaluate.
+/// Added for the **Phase 3** analytical absorption closed forms (#386): the exponential-tilting
+/// convolution of a Savic transit (Gamma) input with a linear 1-/2-cpt disposition is
+/// `P(n + 1, (KTR − k)·t)` (see `plans/absorption-models.md` §Phase 3).
 ///
-/// **Generic over [`PkNum`] on purpose.** Unlike [`ln_gamma`] — whose parameter
-/// derivative has a closed form ([`digamma`] / [`trigamma`]) — the incomplete
-/// gamma's `∂P/∂a` is *not* elementary. So rather than hand-derive a dual rule, the
-/// series / continued-fraction iteration is written **once** over `T: PkNum` and the
-/// dual numbers carry the exact `∂P/∂a`, `∂P/∂x` (and 2nd order) through the very
-/// same arithmetic — the `sens/` `*_g<T>` convention, with no second copy to drift.
-/// Only the branch and convergence *decisions* read `T::val()` (the value part); the
-/// body is `+ − * / .exp() .ln()` and [`PkNum::ln_gamma`], all of which the dual
-/// types already differentiate. `T = f64` yields the plain value; `T = Dual2<N>`
-/// yields the value plus exact 1st/2nd-order sensitivities.
+/// **Generic over [`PkNum`] on purpose.** Unlike [`ln_gamma`], whose parameter derivative is
+/// closed-form ([`digamma`] / [`trigamma`]), `∂P/∂a` is *not* elementary. So the series /
+/// continued-fraction iteration is written **once** over `T: PkNum` and the dual numbers carry
+/// the exact `∂P/∂a`, `∂P/∂x` (and 2nd order) through the same arithmetic (the `sens/`
+/// `*_g<T>` convention, no second copy to drift). Only branch and convergence *decisions* read
+/// `T::val()`; the body is `+ − * / .exp() .ln()` and [`PkNum::ln_gamma`].
 ///
 /// Algorithm (Numerical Recipes §6.2; Abramowitz & Stegun 6.5): the power series for
-/// `x < a + 1`, else Lentz's continued fraction for the complementary upper tail
-/// `Q(a, x)` with `P = 1 − Q` — each form converges fastest on its own side of the
-/// `x = a + 1` switch. Transit fits sit mostly in the continued-fraction regime
-/// (`x = (KTR − k)·t` grows with the dosing interval while `a = n + 1` stays small).
+/// `x < a + 1`, else Lentz's continued fraction for the upper tail `Q(a, x)` with `P = 1 − Q`,
+/// each converging fastest on its own side of the switch. Transit fits sit mostly in the
+/// continued-fraction regime (`x = (KTR − k)·t` grows with the dosing interval while
+/// `a = n + 1` stays small).
 pub fn regularized_gamma_p<T: PkNum>(a: T, x: T) -> T {
-    if x.val() <= 0.0 {
-        return T::from_f64(0.0);
-    }
-    if x.val() < a.val() + 1.0 {
-        gamma_p_series(a, x)
-    } else {
-        T::from_f64(1.0) - gamma_q_cf(a, x)
-    }
+    a.gamma_pq(x, false)
 }
 
 /// Regularized **upper** incomplete gamma `Q(a, x) = 1 − P(a, x) = Γ(a, x)/Γ(a)` —
@@ -555,36 +815,248 @@ pub fn regularized_gamma_p<T: PkNum>(a: T, x: T) -> T {
 /// `gamma_q_cf` iterations), so `Q + P = 1` holds for the values **and** their
 /// derivatives cancel to zero.
 pub fn regularized_gamma_q<T: PkNum>(a: T, x: T) -> T {
-    if x.val() <= 0.0 {
-        return T::from_f64(1.0);
+    a.gamma_pq(x, true)
+}
+
+/// [`regularized_gamma_p`] (`upper = false`) or [`regularized_gamma_q`] (`upper = true`):
+/// the body [`PkNum::gamma_pq`] runs for every number type. A recording type (#2786)
+/// records the function as one primitive instead, whose derivatives
+/// [`gamma_pq_partial`] takes from this same body.
+pub(crate) fn gamma_pq_g<T: PkNum>(a: T, x: T, upper: bool) -> T {
+    let one = T::from_f64(1.0);
+    // Branches through the branch API: a recording type decides on guards, never on a value.
+    if x.br_cmp_c(BranchCmp::Le, 0.0) {
+        return if upper { one } else { T::from_f64(0.0) };
     }
-    if x.val() < a.val() + 1.0 {
-        T::from_f64(1.0) - gamma_p_series(a, x)
+    match (x.br_cmp(BranchCmp::Lt, a + one), upper) {
+        (true, false) => gamma_p_series(a, x),
+        (true, true) => one - gamma_p_series(a, x),
+        (false, false) => one - gamma_q_cf(a, x),
+        (false, true) => gamma_q_cf(a, x),
+    }
+}
+
+/// `∂^(i+j) P / ∂aⁱ ∂xʲ` at `(a, x)` — of `Q` when `upper`, which is `1 − P`, so every
+/// partial but the value is the negated one of `P` — for `i + j ≤ 3`; `NaN` above, where no
+/// layout differentiates (a misuse shows as a non-finite derivative, which the checks
+/// reject). The primitive's local derivatives (#2786).
+///
+/// Every partial with an `x` derivative is closed form: `∂P/∂x = h = x^(a−1) e^(−x) / Γ(a)`,
+/// so with `g = ln h` (`g_a = ln x − ψ(a)`, `g_x = (a−1)/x − 1`) the others are polynomials in
+/// `g`'s partials times `h`. Only the pure-`a` partials need the series, which are taken from
+/// [`gamma_pq_g`] over a *one*-variable Taylor polynomial of the order asked (the two-variable
+/// one of the order-3 partials carried ten coefficients for four numbers that were needed).
+/// A point outside `a, x > 0` takes the two-variable polynomial
+/// ([`gamma_pq_partial_taylor`]). The last point's results are kept per thread, as a recorded
+/// program asks for several partials at one point in a row, and the pure-`a` polynomial is
+/// taken to the highest order the previous point needed, so a program asking order 1, 2 then 3
+/// at each point builds it once.
+pub(crate) fn gamma_pq_partial(a: f64, x: f64, upper: bool, i: u8, j: u8) -> f64 {
+    use crate::sens::taylor::Taylor;
+    use std::cell::Cell;
+    let ord = (i + j) as usize;
+    if ord == 0 {
+        return gamma_pq_g(a, x, upper);
+    }
+    if ord > 3 {
+        return f64::NAN;
+    }
+    if !(a > 0.0 && x > 0.0 && a.is_finite() && x.is_finite()) {
+        return gamma_pq_partial_taylor(a, x, upper, i, j);
+    }
+    thread_local! {
+        /// `(a, x)` bits, `h`, `ψ(a)`, `ψ′(a)` (`NaN` until asked).
+        static ANA: Cell<(u64, u64, f64, f64, f64)> = const { Cell::new((0, 0, 0.0, f64::NAN, f64::NAN)) };
+        /// `(a, x)` bits, the order built, `[∂a, ∂aa, ∂aaa]` of `P`, and the order the previous
+        /// point ended at.
+        static PURE: Cell<(u64, u64, usize, [f64; 3], usize)> = const { Cell::new((0, 0, 0, [0.0; 3], 1)) };
+    }
+    let (ka, kx) = (a.to_bits(), x.to_bits());
+    let p = if j == 0 {
+        let (la, lx, lord, mut d, hint) = PURE.get();
+        let (same, mut hint) = (la == ka && lx == kx, hint);
+        if !same || lord < i as usize {
+            // `c_k = ∂ᵏ P / k!`.
+            fn fill<const O: usize, const L: usize>(a: f64, x: f64, d: &mut [f64; 3]) {
+                let p = gamma_pq_g(Taylor::<1, O, L>::seed(a, 0), Taylor::constant(x), false);
+                const FACT: [f64; 3] = [1.0, 2.0, 6.0];
+                for (k, f) in FACT.iter().enumerate().take(L - 1) {
+                    d[k] = p.c[k + 1] * f;
+                }
+            }
+            let want = if same { 3 } else { (i as usize).max(hint) };
+            if x < a + 1.0 {
+                // The power series' own `a`-derivatives, all three at once.
+                d = p_series_a_partials(a, x);
+            } else {
+                match want {
+                    1 => fill::<1, 2>(a, x, &mut d),
+                    2 => fill::<2, 3>(a, x, &mut d),
+                    _ => fill::<3, 4>(a, x, &mut d),
+                }
+            }
+            if !same {
+                hint = lord.max(1);
+            }
+            PURE.set((ka, kx, want.min(3), d, hint));
+        }
+        d[i as usize - 1]
     } else {
-        gamma_q_cf(a, x)
+        let (la, lx, mut h, mut psi, mut psi1) = ANA.get();
+        if la != ka || lx != kx {
+            h = (x.ln() * (a - 1.0) - x - ln_gamma(a)).exp();
+            (psi, psi1) = (f64::NAN, f64::NAN);
+        }
+        let lnx = x.ln();
+        let gx = (a - 1.0) / x - 1.0;
+        let ga = |psi: &mut f64| {
+            if psi.is_nan() {
+                *psi = digamma(a);
+            }
+            lnx - *psi
+        };
+        let v = match (i, j) {
+            (0, 1) => h,
+            (0, 2) => h * gx,
+            (0, 3) => h * (gx * gx - (a - 1.0) / (x * x)),
+            (1, 1) => h * ga(&mut psi),
+            (1, 2) => {
+                let g = ga(&mut psi);
+                h * (g * gx + 1.0 / x)
+            }
+            _ => {
+                // (2, 1): `h (g_a² + g_aa)`, `g_aa = −ψ′(a)`.
+                let g = ga(&mut psi);
+                if psi1.is_nan() {
+                    psi1 = trigamma(a);
+                }
+                h * (g * g - psi1)
+            }
+        };
+        ANA.set((ka, kx, h, psi, psi1));
+        v
+    };
+    if upper {
+        -p
+    } else {
+        p
+    }
+}
+
+/// `[∂P/∂a, ∂²P/∂a², ∂³P/∂a³]` of the power series [`gamma_p_series`] (`x < a + 1`), by the
+/// series' own recurrences instead of a Taylor polynomial through its loop: with
+/// `tₙ = xⁿ / ∏ₖ₌₀ⁿ (a+k)` the derivatives of `tₙ` are `tₙ` times polynomials in the running
+/// sums `Hₘ = Σₖ (a+k)⁻ᵐ` (`t′ = −t H₁`, `t″ = t (H₁² + H₂)`, `t‴ = −t (H₁³ + 3 H₁H₂ + 2 H₃)`),
+/// and the prefactor `u = e^(a ln x − x − ln Γ(a))` has `ln u` derivatives `ln x − ψ(a)`,
+/// `−ψ′(a)`, `−ψ″(a)`. The loop stops on the same value-part test as [`gamma_p_series`].
+fn p_series_a_partials(a: f64, x: f64) -> [f64; 3] {
+    const EPS: f64 = 1e-15;
+    const MAX_ITER: usize = 300;
+    let terms = |t: f64, h1: f64, h2: f64, h3: f64| {
+        [t, -t * h1, t * (h1 * h1 + h2), -t * (h1 * h1 * h1 + 3.0 * h1 * h2 + 2.0 * h3)]
+    };
+    let r = 1.0 / a;
+    let (mut h1, mut h2, mut h3) = (r, r * r, r * r * r);
+    let mut del = r;
+    let mut s = terms(del, h1, h2, h3);
+    let mut ap = a;
+    for _ in 0..MAX_ITER {
+        ap += 1.0;
+        del = del * x / ap;
+        let r = 1.0 / ap;
+        h1 += r;
+        h2 += r * r;
+        h3 += r * r * r;
+        let t = terms(del, h1, h2, h3);
+        for k in 0..4 {
+            s[k] += t[k];
+        }
+        if del.abs() < s[0].abs() * EPS {
+            break;
+        }
+    }
+    let u = gamma_pref(a, x);
+    let (l1, l2, l3) = (x.ln() - digamma(a), -trigamma(a), -tetragamma(a));
+    let u1 = u * l1;
+    let u2 = u * (l1 * l1 + l2);
+    let u3 = u * (l1 * l1 * l1 + 3.0 * l1 * l2 + l3);
+    [
+        u1 * s[0] + u * s[1],
+        u2 * s[0] + 2.0 * u1 * s[1] + u * s[2],
+        u3 * s[0] + 3.0 * u2 * s[1] + 3.0 * u1 * s[2] + u * s[3],
+    ]
+}
+
+/// [`gamma_pq_partial`] over [`gamma_pq_g`]'s two-variable Taylor polynomial of the order asked:
+/// the partials the dual types carry through the same iteration, rounded once more. The
+/// fallback outside `a, x > 0`, and the reference the closed forms are tested against.
+pub(crate) fn gamma_pq_partial_taylor(a: f64, x: f64, upper: bool, i: u8, j: u8) -> f64 {
+    use crate::sens::taylor::Taylor;
+    use std::cell::Cell;
+    let ord = (i + j) as usize;
+    if ord == 0 {
+        return gamma_pq_g(a, x, upper);
+    }
+    if ord > 3 {
+        return f64::NAN;
+    }
+    thread_local! {
+        /// `(a, x, order)` and the partials `[∂a, ∂x, ∂aa, ∂ax, ∂xx, ∂aaa, ∂aax, ∂axx, ∂xxx]`
+        /// of `P` (unset past the order).
+        static LAST: Cell<(u64, u64, usize, [f64; 9])> = const { Cell::new((0, 0, 0, [0.0; 9])) };
+    }
+    let (ka, kx) = (a.to_bits(), x.to_bits());
+    let (la, lx, lord, mut d) = LAST.get();
+    if la != ka || lx != kx || lord < ord {
+        // `c_α = ∂^α f / α!` in graded order: `1, a, x, a², ax, x², a³, a²x, ax², x³`.
+        fn fill<const O: usize, const L: usize>(a: f64, x: f64, d: &mut [f64; 9]) {
+            let p = gamma_pq_g(Taylor::<2, O, L>::seed(a, 0), Taylor::seed(x, 1), false);
+            const FACT: [f64; 9] = [1.0, 1.0, 2.0, 1.0, 2.0, 6.0, 2.0, 2.0, 6.0];
+            for (k, f) in FACT.iter().enumerate().take(L - 1) {
+                d[k] = p.c[k + 1] * f;
+            }
+        }
+        match ord {
+            1 => fill::<1, 3>(a, x, &mut d),
+            2 => fill::<2, 6>(a, x, &mut d),
+            _ => fill::<3, 10>(a, x, &mut d),
+        }
+        LAST.set((ka, kx, ord, d));
+    }
+    let k = match (i, j) {
+        (1, 0) => 0,
+        (0, 1) => 1,
+        (2, 0) => 2,
+        (1, 1) => 3,
+        (0, 2) => 4,
+        (3, 0) => 5,
+        (2, 1) => 6,
+        (1, 2) => 7,
+        _ => 8,
+    };
+    if upper {
+        -d[k]
+    } else {
+        d[k]
     }
 }
 
 /// Largest ν for which [`chi_squared_inv_cdf`] is validated (see its docs).
 pub(crate) const CHI_SQ_INV_MAX_NU: f64 = 1000.0;
 
-/// Inverse CDF (quantile) of the χ² distribution with `nu > 0` degrees of
-/// freedom: the `x ≥ 0` with `P(ν/2, x/2) = p`.
+/// Inverse CDF (quantile) of the χ² distribution with `nu > 0` degrees of freedom: the `x ≥ 0`
+/// with `P(ν/2, x/2) = p`. Maps a quasi-random uniform onto the Student-t scale-mixing variable
+/// in importance sampling (#1965), so the whole t draw comes from the Sobol point. `f64`-only;
+/// not on any gradient path.
 ///
-/// Used to map a quasi-random uniform onto the Student-t scale-mixing variable
-/// in importance sampling (#1965), so the whole t draw — not just its normal
-/// part — comes from the Sobol point. `f64`-only; not on any gradient path.
+/// Safeguarded Newton on `y = x/2`, started from Wilson–Hilferty and kept inside a bracket that
+/// bisection falls back on. The upper half (`p > ½`) solves `Q(a, y) = 1 − p` so the far upper
+/// tail keeps its precision where `1 − P` would cancel.
 ///
-/// Safeguarded Newton on `y = x/2`, started from Wilson–Hilferty and kept inside
-/// a bracket that bisection falls back on. The upper half (`p > ½`) solves
-/// `Q(a, y) = 1 − p` instead of `P = p`, so the far upper tail keeps its
-/// precision where `1 − P` would cancel.
-///
-/// **Valid for `ν ≤` [`CHI_SQ_INV_MAX_NU`].** The incomplete-gamma series and
-/// continued fraction it inverts are capped at 300 iterations and need
-/// `O(√ν)` of them, so above that the residual is a truncated CDF: measured
-/// against Wilson–Hilferty, the median is right to 7e-8 at ν = 1000, drifts at
-/// ν = 1e4, and comes back as `ν + 2` at ν ≥ 3e4. Callers keep ν inside the
+/// **Valid for `ν ≤` [`CHI_SQ_INV_MAX_NU`].** The incomplete-gamma series and continued fraction
+/// it inverts are capped at 300 iterations and need `O(√ν)` of them, so above that the
+/// residual is a truncated CDF: measured against Wilson–Hilferty, the median is right to 7e-8 at
+/// ν = 1000, drifts at ν = 1e4, and comes back as `ν + 2` at ν ≥ 3e4. Callers keep ν inside the
 /// bound (`impmap::check_sobol_config`).
 pub(crate) fn chi_squared_inv_cdf(nu: f64, p: f64) -> f64 {
     if p <= 0.0 {
@@ -611,11 +1083,7 @@ pub(crate) fn chi_squared_inv_cdf(nu: f64, p: f64) -> f64 {
     let z = normal_inv_cdf(p);
     let c = 2.0 / (9.0 * nu);
     let wh = nu * (1.0 - c + z * c.sqrt()).powi(3);
-    let mut y = if wh > 0.0 {
-        0.5 * wh
-    } else {
-        1e-3 * a.max(1e-3)
-    };
+    let mut y = if wh > 0.0 { 0.5 * wh } else { 1e-3 * a.max(1e-3) };
 
     // Bracket [lo, hi] with resid(lo) < 0 < resid(hi).
     let mut lo = 0.0_f64;
@@ -635,16 +1103,9 @@ pub(crate) fn chi_squared_inv_cdf(nu: f64, p: f64) -> f64 {
             hi = y;
         }
         let d = pdf(y);
-        let newton = if d > 0.0 && d.is_finite() {
-            y - r / d
-        } else {
-            f64::NAN
-        };
-        let next = if newton.is_finite() && newton > lo && newton < hi {
-            newton
-        } else {
-            0.5 * (lo + hi)
-        };
+        let newton = if d > 0.0 && d.is_finite() { y - r / d } else { f64::NAN };
+        let next =
+            if newton.is_finite() && newton > lo && newton < hi { newton } else { 0.5 * (lo + hi) };
         if (next - y).abs() <= 1e-14 * y.max(1e-300) {
             y = next;
             break;
@@ -677,17 +1138,34 @@ fn gamma_p_series<T: PkNum>(a: T, x: T) -> T {
         // Convergence is judged on the value part; the dual jets of `sum` are
         // resolved at least as tightly (the per-term derivatives decay with the
         // term), and the gradient-agreement tests confirm it.
-        if del.val().abs() < sum.val().abs() * EPS {
+        if del.abs().br_cmp(BranchCmp::Lt, sum.abs() * T::from_f64(EPS)) {
             break;
         }
     }
     sum * gamma_pref(a, x)
 }
 
-/// Lentz's continued fraction for the upper incomplete gamma `Q(a, x)`, used when
-/// `x ≥ a + 1`; the caller returns `P = 1 − Q`. `aₙ = −n·(n − a)`,
-/// `bₙ = x + 1 − a + 2n`.
+/// Lentz's continued fraction for the upper incomplete gamma `Q(a, x)`, used when `x ≥ a + 1`;
+/// the caller returns `P = 1 − Q`. `aₙ = −n·(n − a)`, `bₙ = x + 1 − a + 2n`.
+///
+/// `x = +∞` returns `Q = 0` exactly (so `P = 1`) with a zero jet, the true limit (the Gamma tail
+/// and its `a`-sensitivity both vanish). Without it the prefactor `exp(−x + a·ln x − ln Γ(a))`
+/// is `exp(−∞ + ∞) = NaN`. This is the one gate behind every `Φ` here (#2762): [`erf_g`] /
+/// [`erfc_g`] square their argument, so any `|z| ≳ 1.9e154` reaches here as `x = +∞`, and
+/// `normal_cdf(±∞)` (or of a huge finite `z`) was `NaN`, taking `log_normal_cdf`, an M3 censored
+/// term and the `pnorm` expression function with it. Every finite `x` takes the iteration below
+/// unchanged.
+///
+/// The limit holds only for a shape in the domain `0 < a < ∞`: a `NaN` shape (a transit `n` gone
+/// `NaN`) or `a = ∞` (`P(∞, ∞)` is indeterminate) falls through to the iteration and stays
+/// `NaN`, not a confident `P = 1` (#2767).
 fn gamma_q_cf<T: PkNum>(a: T, x: T) -> T {
+    if x.br_cmp_c(BranchCmp::Eq, f64::INFINITY)
+        && a.br_cmp_c(BranchCmp::Gt, 0.0)
+        && a.br_abs_lt(f64::INFINITY)
+    {
+        return T::from_f64(0.0);
+    }
     const EPS: f64 = 1e-15;
     const FPMIN: f64 = 1e-300;
     const MAX_ITER: usize = 300;
@@ -717,17 +1195,17 @@ fn gamma_q_cf<T: PkNum>(a: T, x: T) -> T {
         // Guard a vanishing denominator (Lentz). This fires with probability ~0 for
         // valid `a, x` (here `d, c` are O(1)); the constant rescue zeros the local
         // jet, but the flat region is never reached on the tested paths.
-        if d.val().abs() < FPMIN {
+        if d.br_abs_lt(FPMIN) {
             d = T::from_f64(FPMIN);
         }
         c = b + an / c;
-        if c.val().abs() < FPMIN {
+        if c.br_abs_lt(FPMIN) {
             c = T::from_f64(FPMIN);
         }
         d = one / d;
         let del = d * c;
         h = h * del;
-        if (del.val() - 1.0).abs() < EPS {
+        if (del - one).br_abs_lt(EPS) {
             settled += 1;
             if settled >= SETTLE {
                 break;
@@ -746,11 +1224,7 @@ mod tests {
     #[test]
     fn pentagamma_is_the_derivative_of_tetragamma_and_hits_its_known_value() {
         let want = std::f64::consts::PI.powi(4) / 15.0;
-        assert!(
-            (pentagamma(1.0) - want).abs() < 1e-9 * want,
-            "{}",
-            pentagamma(1.0)
-        );
+        assert!((pentagamma(1.0) - want).abs() < 1e-9 * want, "{}", pentagamma(1.0));
         for x in [-1.3, -0.4, 0.2, 0.7, 1.0, 2.5, 7.0, 31.0] {
             let h = 1e-4 * (1.0 + f64::abs(x));
             let fd = (tetragamma(x + h) - tetragamma(x - h)) / (2.0 * h);
@@ -883,11 +1357,7 @@ mod tests {
         // tail keeps Φ ≈ 2.8e-89, so log Φ ≈ -203.92.
         let v = log_normal_cdf(-20.0);
         assert!(v.is_finite(), "log_normal_cdf(-20) must be finite");
-        assert!(
-            (v - (-203.917)).abs() < 0.01,
-            "expected ≈ -203.917, got {}",
-            v
-        );
+        assert!((v - (-203.917)).abs() < 0.01, "expected ≈ -203.917, got {}", v);
     }
 
     #[test]
@@ -895,13 +1365,7 @@ mod tests {
         let mut prev = log_normal_cdf(-30.0);
         for z in [-25.0, -20.0, -10.0, -5.5, -5.01, -4.99, -2.0, 0.0, 2.0].iter() {
             let v = log_normal_cdf(*z);
-            assert!(
-                v >= prev - 1e-6,
-                "non-monotone at z={}: {} < {}",
-                z,
-                v,
-                prev
-            );
+            assert!(v >= prev - 1e-6, "non-monotone at z={}: {} < {}", z, v, prev);
             prev = v;
         }
     }
@@ -925,11 +1389,7 @@ mod tests {
     #[test]
     fn ln_gamma_half_integers_closed_form() {
         // ln Γ(1/2) = ln √π (main branch, x = 0.5 exactly).
-        assert_relative_eq!(
-            ln_gamma(0.5),
-            0.5 * std::f64::consts::PI.ln(),
-            epsilon = 1e-12
-        );
+        assert_relative_eq!(ln_gamma(0.5), 0.5 * std::f64::consts::PI.ln(), epsilon = 1e-12);
         // ln Γ(3/2) = ln(√π / 2).
         assert_relative_eq!(
             ln_gamma(1.5),
@@ -1114,10 +1574,7 @@ mod tests {
             let eps = 1e-6;
             let below = regularized_gamma_p::<f64>(a, seam - eps); // series
             let above = regularized_gamma_p::<f64>(a, seam + eps); // continued fraction
-            assert!(
-                (below - above).abs() < 1e-5,
-                "branch jump at a={a}: {below} vs {above}"
-            );
+            assert!((below - above).abs() < 1e-5, "branch jump at a={a}: {below} vs {above}");
         }
     }
 
@@ -1190,13 +1647,7 @@ mod tests {
         use crate::sens::dual2::Dual2;
         let p = |av: f64, xv: f64| regularized_gamma_p::<f64>(av, xv);
         // Integer `a` (the aₙ=0 trap) and a non-integer, each just inside the CF branch.
-        for &(av, xv) in &[
-            (1.0, 2.001),
-            (2.0, 3.001),
-            (4.0, 5.02),
-            (1.0, 2.5),
-            (3.0, 4.1),
-        ] {
+        for &(av, xv) in &[(1.0, 2.001), (2.0, 3.001), (4.0, 5.02), (1.0, 2.5), (3.0, 4.1)] {
             assert!(xv >= av + 1.0, "case ({av},{xv}) must be in the CF branch");
             let dual = regularized_gamma_p(Dual2::<2>::var(av, 0), Dual2::<2>::var(xv, 1));
             let h = 1e-6;
@@ -1253,12 +1704,7 @@ mod tests {
             (2.0, 0.977_249_868_051_820_8),
             (-3.0, 0.001_349_898_031_630_1),
         ] {
-            assert_relative_eq!(
-                normal_cdf_g::<f64>(z),
-                want,
-                epsilon = 1e-9,
-                max_relative = 1e-8
-            );
+            assert_relative_eq!(normal_cdf_g::<f64>(z), want, epsilon = 1e-9, max_relative = 1e-8);
         }
     }
 
@@ -1273,9 +1719,9 @@ mod tests {
         use crate::sens::dual2::Dual2;
         // Includes points either side of the germ seam (±1e-3) and both
         // `regularized_gamma_p` branches.
-        for &x in &[
-            0.0_f64, 1e-7, -1e-7, 5e-4, -5e-4, 1.5e-3, -1.5e-3, 0.3, -0.7, 1.0, -1.5, 2.5, -3.0,
-        ] {
+        for &x in
+            &[0.0_f64, 1e-7, -1e-7, 5e-4, -5e-4, 1.5e-3, -1.5e-3, 0.3, -0.7, 1.0, -1.5, 2.5, -3.0]
+        {
             let d = erf_g(Dual2::<1>::var(x, 0));
             let gauss = TWO_OVER_SQRT_PI * (-x * x).exp(); // erf'(x)
             let gauss2 = -2.0 * x * gauss; // erf''(x)
@@ -1336,11 +1782,7 @@ mod tests {
             assert_relative_eq!(erfc_g::<f64>(x), want, max_relative = 1e-9);
         }
         // erfc(−x) = 2 − erfc(x) (odd erf), the well-conditioned near-2 side.
-        assert_relative_eq!(
-            erfc_g::<f64>(-2.0),
-            2.0 - erfc_g::<f64>(2.0),
-            max_relative = 1e-12
-        );
+        assert_relative_eq!(erfc_g::<f64>(-2.0), 2.0 - erfc_g::<f64>(2.0), max_relative = 1e-12);
     }
 
     /// `log_normal_cdf_g` is accurate on moderate `z` (vs `ln` of tabulated `Φ`),
@@ -1405,6 +1847,177 @@ mod tests {
                 max_relative = 1e-4,
                 epsilon = 1e-6
             );
+        }
+    }
+
+    /// `ln Φ(z)` and its 1st/2nd derivatives at 60 digits (`mpmath` `log(ncdf(z))` and
+    /// `diff`; the script is in the PR that fixed #2769), straddling the Mills switch at `z = −10`
+    /// and running past where the old `MIN_PROB` floor (`z ≈ −37.5`) and the old `NaN`
+    /// Hessian (`z ≈ −26.5`) began (#2769).
+    const LN_PHI_REF: [(f64, f64, f64, f64); 10] = [
+        (-9.5, -48.30601929896523, 9.6030500903842821, -0.98959517977888859),
+        (-10.0, -53.231285150512471, 10.098093233962512, -0.99055462217434374),
+        (-10.5, -58.404187061073243, 10.593583926132378, -0.9913891756203221),
+        (-26.0, -342.17850892992783, 26.038348579495471, -0.99853368043156099),
+        (-27.0, -368.71614246865635, 27.036936116444191, -0.9986394206911267),
+        (-28.0, -396.25241451163104, 28.035623753469084, -0.99873414894556458),
+        (-37.5, -707.66898931750719, 37.526628874883654, -0.99929190511457925),
+        (-40.0, -804.60844201375379, 40.024968847207264, -0.99937733162140861),
+        (-100.0, -5005.5242086942051, 100.00999800099926, -0.99990005995005174),
+        (-1000.0, -500007.82669481218, 1000.000999998, -0.99999900000599995),
+    ];
+
+    /// `log_normal_cdf_g`'s value, exact `Dual2` gradient and Hessian against the
+    /// 60-digit reference on both sides of the Mills switch (#2769). Each failure names
+    /// the point and the quantity: `−37.5 … −1000` value is what the old `ln 1e-300`
+    /// floor gets wrong (by up to 5e5), `−27`/`−28` Hessian is what the old `ln Q` jet
+    /// turned to `NaN`, and `−9.5`/`−10` pin the `ln Φ` branch.
+    #[test]
+    fn log_normal_cdf_g_matches_mpmath_on_both_sides_of_the_mills_switch() {
+        use crate::sens::dual2::Dual2;
+        for &(z, v, g, h) in &LN_PHI_REF {
+            let d = log_normal_cdf_g(Dual2::<1>::var(z, 0));
+            let (dv, dg, dh) = (d.value, d.grad[0], d.hess[0][0]);
+            assert!(
+                dv.is_finite() && dg.is_finite() && dh.is_finite(),
+                "ln Φ jet not finite at z = {z}: ({dv}, {dg}, {dh})"
+            );
+            assert_eq!(log_normal_cdf_g::<f64>(z), dv, "f64 vs Dual2 value at z = {z}");
+            // Measured worst over the ten points (macOS arm64): value 2.7e-16, gradient
+            // 1.9e-16, Hessian 2.8e-14 — the last on the `ln Φ` branch at z = −9.5; the
+            // Mills branch is exact to the printed digit in all three from −10.5 on. The
+            // bounds leave ~15× / ~20× / ~10× headroom.
+            assert_relative_eq!(dv, v, max_relative = 4e-15);
+            assert_relative_eq!(dg, g, max_relative = 4e-15);
+            assert_relative_eq!(dh, h, max_relative = 3e-13);
+        }
+    }
+
+    /// The two branches of `log_normal_cdf_g` must meet at the switch (#2769). Both sides
+    /// come from the production function: the `ln Φ` branch it takes **at**
+    /// `z = LOG_NORMAL_CDF_MILLS_SWITCH` (the test is `z < switch`), and the Mills branch
+    /// it takes one ulp below. A seam in the value is a jump in the IG CDF. A seam in the
+    /// slope or curvature is a jump in the gradient and Hessian that the optimizer and the
+    /// covariance step see.
+    #[test]
+    fn log_normal_cdf_g_branches_meet_at_the_mills_switch() {
+        use crate::sens::dual2::Dual2;
+        let z0 = LOG_NORMAL_CDF_MILLS_SWITCH;
+        let below = z0.next_down();
+        let at = log_normal_cdf_g(Dual2::<1>::var(z0, 0));
+        let mills = log_normal_cdf_g(Dual2::<1>::var(below, 0));
+        // Each side is the branch it is meant to be (else this compares one branch with
+        // itself): the value at the switch is the `ln Φ` spelling bit for bit, and the
+        // value one ulp below is not.
+        assert_eq!(at.value, normal_cdf_g::<f64>(z0).ln());
+        assert_ne!(mills.value, normal_cdf_g::<f64>(below).ln());
+        // One ulp of z at −10 is 1.8e-15; with slope ≈ 10 and value ≈ −53 that moves the
+        // value by ~3e-16 relative and the slope by ~2e-16, both inside the bounds.
+        // Measured at z = −10 (macOS arm64): value 2.7e-16, gradient 1.8e-16, Hessian
+        // 1.4e-14 relative. That is the `ln Φ` branch's own error against mpmath at the
+        // same point, so the seam is no larger than the branch's accuracy.
+        assert_relative_eq!(at.value, mills.value, max_relative = 4e-15);
+        assert_relative_eq!(at.grad[0], mills.grad[0], max_relative = 4e-15);
+        assert_relative_eq!(at.hess[0][0], mills.hess[0][0], max_relative = 2e-13);
+    }
+
+    /// Without the floor, `log_normal_cdf_g` reaches `−∞` only where `ln Φ` itself is out
+    /// of range (#2769): `z = −1e150` is still a finite `−5e299`, and from `z ≈ −1.9e154`
+    /// on `z²/2` overflows, so the value is `−∞` — the f64 [`log_normal_cdf`]'s limit
+    /// too. The jet stays the exact one there (`(ln Φ)' = t + O(1/t)`, `(ln Φ)'' → −1`),
+    /// never `NaN`. (A caller's `exp(A + ln Φ)` there has Hessian `0·(slope²) = 0·∞`. The
+    /// IG callers' `|z₂| = √(λ/t)·(t·r/μ + 1)` passes `1.3e154` only once `λ/t` or
+    /// `λ·t/μ²` is near `f64::MAX`.)
+    #[test]
+    fn log_normal_cdf_g_is_minus_infinity_only_past_the_square_overflow() {
+        use crate::sens::dual2::Dual2;
+        let v = log_normal_cdf_g::<f64>(-1e150);
+        assert!(v.is_finite() && v < -4.9e299, "ln Φ(−1e150) = {v}");
+        for z in [-1e155_f64, -1e300] {
+            let d = log_normal_cdf_g(Dual2::<1>::var(z, 0));
+            assert_eq!(d.value, f64::NEG_INFINITY, "ln Φ({z:e})");
+            assert_relative_eq!(d.grad[0], -z, max_relative = 1e-15);
+            assert_relative_eq!(d.hess[0][0], -1.0, max_relative = 1e-15);
+        }
+        assert_eq!(log_normal_cdf_g::<f64>(f64::NEG_INFINITY), f64::NEG_INFINITY);
+    }
+
+    /// Dual-vs-FD parity for `log_normal_cdf_g` across the Mills switch and through the
+    /// old `NaN`-Hessian and floor zones (#2769): the exact `Dual2` gradient against a
+    /// central difference of the `f64` value, and the Hessian against a central
+    /// difference of the exact gradient.
+    #[test]
+    fn log_normal_cdf_g_dual_matches_fd_across_the_mills_switch() {
+        use crate::sens::dual2::Dual2;
+        for &z in &[-9.9_f64, -10.1, -20.0, -26.0, -27.0, -40.0, -100.0] {
+            let d = log_normal_cdf_g(Dual2::<1>::var(z, 0));
+            let h = 1e-6 * z.abs();
+            let fd = (log_normal_cdf_g::<f64>(z + h) - log_normal_cdf_g::<f64>(z - h)) / (2.0 * h);
+            let h2 = 1e-4;
+            let gp = log_normal_cdf_g(Dual2::<1>::var(z + h2, 0)).grad[0];
+            let gm = log_normal_cdf_g(Dual2::<1>::var(z - h2, 0)).grad[0];
+            let fd2 = (gp - gm) / (2.0 * h2);
+            for (name, x) in [("grad", d.grad[0]), ("hess", d.hess[0][0]), ("fd", fd), ("fd2", fd2)]
+            {
+                assert!(x.is_finite(), "{name} not finite at z = {z}: {x}");
+            }
+            // Measured worst (macOS arm64): gradient 8.4e-11 (z = −26), Hessian 5.9e-11
+            // (z = −40) — FD truncation and rounding; 1e-9 leaves ~12× headroom.
+            assert_relative_eq!(d.grad[0], fd, max_relative = 1e-9);
+            assert_relative_eq!(d.hess[0][0], fd2, max_relative = 1e-9);
+        }
+    }
+
+    /// The `z` grid of the stage-form parity: every arm of `normal_cdf_stage` (the erf germ
+    /// `|z| < √2·1e-3`, the `P` region both signs, the `Q` tail `x > 1` i.e. `z < −√2`, and
+    /// `x < −1`, i.e. `z > √2`, where `Φ = ½(1 + erf)`), the points a relative 1e-9 each side of
+    /// the three seams (not the seams themselves: the two forms compare `x` and `x²` against
+    /// the same threshold, which can round to opposite arms at the exact value), and the Mills switch of `log_normal_cdf_stage` (`z = −10`) with the
+    /// Mills arm well below it.
+    fn stage_parity_grid() -> Vec<f64> {
+        let germ_edge = std::f64::consts::SQRT_2 * ERF_GERM_HALF_WIDTH;
+        let mut zs = vec![
+            0.0, 1e-4, -1e-4, 0.5, -0.5, 1.0, -1.0, 2.5, -2.5, 6.0, -6.0, -9.9, -10.0, -10.1,
+            -15.0, -30.0, -100.0,
+        ];
+        for edge in [germ_edge, std::f64::consts::SQRT_2, LOG_NORMAL_CDF_MILLS_SWITCH] {
+            for e in [edge, -edge] {
+                zs.extend([e * (1.0 + 1e-9), e * (1.0 - 1e-9)]);
+            }
+        }
+        zs
+    }
+
+    /// [`normal_cdf_stage`] / [`log_normal_cdf_stage`] are the branching [`normal_cdf_g`] /
+    /// [`log_normal_cdf_g`] with the branches turned into selections: the same value, gradient
+    /// and Hessian on every arm and across every seam (#3004). Regression caught: an arm of
+    /// the selection form that drifts from its branching twin (a sign, a threshold, the safe
+    /// argument of the arm not taken). Measured over the grid, at `f64` and in `Dual2<1>`
+    /// jets: the two forms are bit-identical (worst relative difference 0, Linux), so the 1e-13
+    /// bound is headroom for another libm, not the observed error.
+    #[test]
+    fn the_stage_cdfs_match_the_branching_forms_on_every_arm() {
+        use crate::sens::dual2::Dual2;
+        let note = |what: &str, z: f64, a: f64, b: f64| {
+            assert!(a.is_finite() && b.is_finite(), "{what} at z = {z}: {a} vs {b}");
+            assert!(
+                (a - b).abs() <= 1e-13 * (1e-300 + a.abs().max(b.abs())),
+                "{what} at z = {z}: stage {a:e} vs branching {b:e}"
+            );
+        };
+        for z in stage_parity_grid() {
+            note("Phi value", z, normal_cdf_stage(z), normal_cdf_g(z));
+            note("ln Phi value", z, log_normal_cdf_stage(z), log_normal_cdf_g(z));
+            let (s, g) =
+                (normal_cdf_stage(Dual2::<1>::var(z, 0)), normal_cdf_g(Dual2::<1>::var(z, 0)));
+            note("Phi grad", z, s.grad[0], g.grad[0]);
+            note("Phi hess", z, s.hess[0][0], g.hess[0][0]);
+            let (s, g) = (
+                log_normal_cdf_stage(Dual2::<1>::var(z, 0)),
+                log_normal_cdf_g(Dual2::<1>::var(z, 0)),
+            );
+            note("ln Phi grad", z, s.grad[0], g.grad[0]);
+            note("ln Phi hess", z, s.hess[0][0], g.hess[0][0]);
         }
     }
 
@@ -1475,17 +2088,7 @@ mod tests {
     fn chi_squared_inv_cdf_matches_closed_form_and_tables() {
         // ν = 2 is exponential with mean 2: F⁻¹(p) = −2·ln(1 − p) exactly, which
         // pins both far tails (the upper one runs through the Q-orientation).
-        for &p in &[
-            1e-12,
-            1e-6,
-            0.01,
-            0.3,
-            0.5,
-            0.7,
-            0.99,
-            1.0 - 1e-6,
-            1.0 - 1e-12,
-        ] {
+        for &p in &[1e-12, 1e-6, 0.01, 0.3, 0.5, 0.7, 0.99, 1.0 - 1e-6, 1.0 - 1e-12] {
             let want = -2.0 * (-p as f64).ln_1p();
             let got = chi_squared_inv_cdf(2.0, p);
             assert_relative_eq!(got, want, max_relative = 1e-9);
@@ -1535,10 +2138,7 @@ mod tests {
                 let got = chi_squared_inv_cdf(nu, p);
                 assert!(got.is_finite() && got > 0.0, "nu={nu} p={p}: {got}");
                 let rel = (got - want).abs() / want;
-                assert!(
-                    rel < 1e-6,
-                    "nu={nu} p={p}: got {got}, want {want} (rel {rel:e})"
-                );
+                assert!(rel < 1e-6, "nu={nu} p={p}: got {got}, want {want} (rel {rel:e})");
             }
         }
         for &tail in &[1e-15_f64, 1e-12, 1e-6] {
@@ -1625,5 +2225,210 @@ mod tests {
                 assert!((back - p).abs() < 1e-11, "nu={nu} p={p}: P(x)={back}");
             }
         }
+    }
+
+    /// #2762: `Φ` and `ln Φ` at `±∞` — and at every finite `|z| ≳ 1.9e154`, where
+    /// `erf_g`/`erfc_g` square `z/√2` to `+∞` — are the limits, not `NaN`. Before the
+    /// `gamma_q_cf` gate all of `1e155`, `1e300` and `∞` were `NaN` both ways while `1e150`
+    /// (square still finite) was already `1` / `0`; the pair straddles the overflow, and the
+    /// gated side must agree with the ungated one. Exact equalities throughout, so a `NaN`
+    /// fails every assertion rather than folding away.
+    #[test]
+    fn normal_cdf_and_log_normal_cdf_are_the_limits_at_infinity() {
+        let ungated = 1e150;
+        assert!(
+            (ungated / std::f64::consts::SQRT_2).powi(2).is_finite(),
+            "the control must stay below the square's overflow"
+        );
+        for z in [ungated, 1e155, 1e300, f64::INFINITY] {
+            assert!(
+                z == ungated || (z / std::f64::consts::SQRT_2).powi(2) == f64::INFINITY,
+                "z={z:e} must reach the gate"
+            );
+            assert_eq!(normal_cdf(z), 1.0, "Φ({z:e})");
+            assert_eq!(normal_cdf(-z), 0.0, "Φ(−{z:e})");
+            assert_eq!(normal_cdf_g::<f64>(z), 1.0, "Φ_g({z:e})");
+            assert_eq!(normal_cdf_g::<f64>(-z), 0.0, "Φ_g(−{z:e})");
+            assert_eq!(pnorm(z), 1.0, "pnorm({z:e})");
+            assert_eq!(pnorm(-z), 0.0, "pnorm(−{z:e})");
+            assert_eq!(log_normal_cdf(z), 0.0, "ln Φ({z:e})");
+            assert_eq!(log_normal_cdf_g::<f64>(z), 0.0, "ln Φ_g({z:e})");
+            // The upper-tail inverse Mills ratio the M3 kernels differentiate with.
+            assert_eq!(inv_mills(z), 0.0, "φ/Φ({z:e})");
+            assert_eq!(erf_g::<f64>(z), 1.0, "erf_g({z:e})");
+            assert_eq!(erf_g::<f64>(-z), -1.0, "erf_g(−{z:e})");
+            assert_eq!(erfc_g::<f64>(z), 0.0, "erfc_g({z:e})");
+            assert_eq!(erfc_g::<f64>(-z), 2.0, "erfc_g(−{z:e})");
+            // Lower tail: neither function has a floor, and both are monotone into it. The
+            // f64 `log_normal_cdf` takes its Mills branch below −37 (−804.6 at −40). Since
+            // #2769 the generic sibling takes a Mills branch below −10, so it is a finite
+            // −5e299 at the ungated −1e150 and −∞ only once `z²` overflows. That is the same
+            // limit as the f64 function.
+            let lo = log_normal_cdf(-z);
+            assert!(lo <= log_normal_cdf(-40.0), "ln Φ(−{z:e}) = {lo}");
+            assert_eq!(log_normal_cdf(-f64::INFINITY), f64::NEG_INFINITY);
+            let lo_g = log_normal_cdf_g::<f64>(-z);
+            assert!(lo_g <= log_normal_cdf_g::<f64>(-40.0), "ln Φ_g(−{z:e}) = {lo_g}");
+            if z == ungated {
+                assert!(lo_g.is_finite() && lo_g < -4.9e299, "ln Φ_g(−{z:e}) = {lo_g}");
+            } else {
+                assert_eq!(lo_g, f64::NEG_INFINITY, "ln Φ_g(−{z:e})");
+            }
+            // Same value at −40, both Mills forms. Measured: 2.0e-14 relative. The generic
+            // side matches the 60-digit mpmath −804.60844201375379 to the last digit; the gap
+            // is the f64 function's own asymptotic, which #2769 leaves alone.
+            assert_relative_eq!(
+                log_normal_cdf_g::<f64>(-40.0),
+                log_normal_cdf(-40.0),
+                max_relative = 5e-14
+            );
+        }
+        // The gate itself: every shape parameter, both functions, and `NaN` stays `NaN`.
+        for a in [0.5, 1.0, 3.7, 50.0] {
+            assert_eq!(regularized_gamma_p(a, f64::INFINITY), 1.0, "P({a}, ∞)");
+            assert_eq!(regularized_gamma_q(a, f64::INFINITY), 0.0, "Q({a}, ∞)");
+            assert!(regularized_gamma_p(a, f64::NAN).is_nan(), "P({a}, NaN)");
+        }
+        // …but only for a shape in the domain: a `NaN` or infinite `a` must not borrow the
+        // `x = ∞` limit (review r1 #3; both were `1` with the gate ignoring `a`).
+        for a in [f64::NAN, f64::INFINITY] {
+            assert!(regularized_gamma_p(a, f64::INFINITY).is_nan(), "P({a}, ∞)");
+            assert!(regularized_gamma_q(a, f64::INFINITY).is_nan(), "Q({a}, ∞)");
+        }
+        assert!(normal_cdf(f64::NAN).is_nan());
+        assert!(log_normal_cdf(f64::NAN).is_nan());
+        assert!(pnorm(f64::NAN).is_nan());
+        // The finite tails are untouched (every finite argument below the square's
+        // overflow takes the iteration): the two values here are the pre-#2762 ones.
+        assert_eq!(normal_cdf(-37.0), 5.725_571_222_524_531_3e-300);
+        assert_eq!(normal_cdf(9.0), 1.0);
+        assert!(normal_cdf(7.0) < 1.0);
+        // `pnorm` dropped its `x > 38 ⇒ 1` arm for `normal_cdf`: across the whole span that
+        // arm used to answer, up to the gate, `normal_cdf` gives the same exact `1`.
+        for k in 0..=1540 {
+            let x = 38.0 * 10f64.powf(k as f64 / 10.0);
+            if x > 1.9e154 {
+                break;
+            }
+            assert_eq!(pnorm(x), 1.0, "pnorm({x:e})");
+            if x >= 40.0 {
+                // Φ(−38) is still a subnormal (2.9e-316); from −40 it is below them.
+                assert_eq!(normal_cdf(-x), 0.0, "Φ(−{x:e})");
+            }
+        }
+    }
+
+    /// #2762's gate on the dual path: past the square's overflow `Φ` is constant, and so is
+    /// `ln Φ` on the upper tail. There the exact jet is zero, matching a central FD of the
+    /// `f64` value, and the `∂/∂a` of `P(a, ∞)` is zero too. Before the gate every jet here
+    /// was `NaN`. The lower tail of `ln Φ_g` is not flat: since #2769 it is the Mills form,
+    /// `−∞` with slope `−z` and curvature `−1`, which
+    /// `log_normal_cdf_g_is_minus_infinity_only_past_the_square_overflow` pins.
+    #[test]
+    fn the_infinity_gate_carries_a_zero_jet_matching_fd() {
+        use crate::sens::dual2::Dual2;
+        for z in [1e300, -1e300, f64::INFINITY, f64::NEG_INFINITY] {
+            let d = normal_cdf_g(Dual2::<1>::var(z, 0));
+            let l = log_normal_cdf_g(Dual2::<1>::var(z, 0));
+            let mut jets = vec![("Φ_g", d.val(), d.grad[0], d.hess[0][0])];
+            if z > 0.0 {
+                jets.push(("ln Φ_g", l.val(), l.grad[0], l.hess[0][0]));
+            }
+            for (name, v, g, h) in jets {
+                assert!(v.is_finite(), "{name}({z:e}) = {v}");
+                assert_eq!(g, 0.0, "{name}'({z:e})");
+                assert_eq!(h, 0.0, "{name}''({z:e})");
+            }
+            if z.is_finite() {
+                // Both stencil points sit in the flat region, so this FD is 0 for any finite
+                // constant value, right or wrong: it checks the value path is not `NaN` beside
+                // the jet. The `grad == 0` / `hess == 0` assertions above test the jet itself.
+                let step = 1e-6 * z.abs();
+                let fd = |f: &dyn Fn(f64) -> f64| (f(z + step) - f(z - step)) / (2.0 * step);
+                assert_eq!(fd(&normal_cdf_g::<f64>), d.grad[0], "Φ_g FD at {z:e}");
+            }
+            if z.is_finite() && z > 0.0 {
+                let step = 1e-6 * z.abs();
+                let fd = |f: &dyn Fn(f64) -> f64| (f(z + step) - f(z - step)) / (2.0 * step);
+                assert_eq!(fd(&log_normal_cdf_g::<f64>), l.grad[0], "ln Φ_g FD at {z:e}");
+            }
+        }
+        for a in [0.5, 3.7] {
+            let p = regularized_gamma_p(Dual2::<2>::var(a, 0), Dual2::<2>::var(f64::INFINITY, 1));
+            assert_eq!(p.val(), 1.0);
+            assert_eq!(p.grad, [0.0, 0.0], "∇P({a}, ∞)");
+            assert_eq!(p.hess, [[0.0; 2]; 2], "∇²P({a}, ∞)");
+            let h = 1e-4;
+            let fd_a = (regularized_gamma_p(a + h, f64::INFINITY)
+                - regularized_gamma_p(a - h, f64::INFINITY))
+                / (2.0 * h);
+            assert_eq!(fd_a, p.grad[0], "∂P/∂a FD at ({a}, ∞)");
+        }
+    }
+
+    /// #2772: once `h = φ/Φ` underflows to `0` (from `z ≈ 38.6`), every coefficient of
+    /// `m3_censored_outer` is `h` times a polynomial in `z`, `m` and `∂m/∂f`. `h` decays like
+    /// `φ`, faster than any power, so each limit is `0`. But the factors overflow before `z`
+    /// does: `z²` from `|z| ≈ 1.3e154` (so `C = h(z² + hz − 1)` was `0·∞`), and at
+    /// `z = +∞` `m` and `∂m/∂f` themselves (`∞ − ∞` in `∂m/∂f`), so `g1` and `g2` were `NaN`
+    /// too. Both tails, both straddles. Every row, `±1e6` included, is past `h`'s underflow,
+    /// so the oracle is the exact limit `0`, not a neighbouring row.
+    #[test]
+    fn m3_censored_outer_is_zero_where_inv_mills_underflows() {
+        // Proportional error at f = 1, σ = 0.1: v = σ²f², d = 2σ²f, d2 = 2σ².
+        let (f, v, d, d2) = (1.0, 0.01, 0.02, 0.02);
+        for (near, sq_over, inf, cens) in [(1e6, 1e300, 1e308, 1), (-1e6, -1e300, -1e308, -1)] {
+            let (h, z, _) = m3_censored_kernel(near, f, v, d, cens);
+            assert!(h == 0.0 && (z * z).is_finite(), "control {near:e}: h={h}, z={z}");
+            let (h, z, _) = m3_censored_kernel(sq_over, f, v, d, cens);
+            assert!(h == 0.0 && z.is_finite() && z * z == f64::INFINITY, "{sq_over:e}");
+            let (h, z, m) = m3_censored_kernel(inf, f, v, d, cens);
+            assert!(h == 0.0 && z == f64::INFINITY && m.is_infinite(), "{inf:e}: m={m}");
+            for y in [near, sq_over, inf] {
+                let (g1, g2, cz, cm) = m3_censored_outer(y, f, v, d, d2, cens);
+                for (name, c) in [("g1", g1), ("g2", g2), ("cz", cz), ("cm", cm)] {
+                    assert!(c == 0.0, "{name} at y={y:e}, cens={cens}: {c}");
+                }
+            }
+        }
+    }
+
+    /// The closed-form partials of `P` / `Q` against the two-variable Taylor polynomial they
+    /// replaced, on both sides of the series / continued-fraction switch `x = a + 1`, in every
+    /// call order a program uses (ascending per point, a new point mid-order, order 3 first).
+    /// Mutation: a wrong `g_a` / `g_x` combination in any one arm (e.g. `(1, 2)` without the
+    /// `1/x`) moves that partial by O(1).
+    #[test]
+    fn gamma_pq_partials_match_the_taylor_polynomial() {
+        const ALL: [(u8, u8); 9] =
+            [(1, 0), (0, 1), (2, 0), (1, 1), (0, 2), (3, 0), (2, 1), (1, 2), (0, 3)];
+        let mut worst = 0.0f64;
+        for &a in &[0.3, 1.0, 2.5, 7.0, 25.0] {
+            for &x in &[0.05, 0.9, 2.4, 3.5, 8.0, 30.0] {
+                for upper in [false, true] {
+                    for order in [false, true] {
+                        let mut ks = ALL.to_vec();
+                        if order {
+                            ks.reverse();
+                        }
+                        for (i, j) in ks {
+                            let got = gamma_pq_partial(a, x, upper, i, j);
+                            let want = gamma_pq_partial_taylor(a, x, upper, i, j);
+                            assert!(got.is_finite() && want.is_finite(), "a={a} x={x} ({i},{j})");
+                            let e = (got - want).abs() / (1e-12 + want.abs());
+                            worst = worst.max(e); // nan-ok: both asserted finite above
+                            assert!(
+                                e < 1e-7 || (got - want).abs() < 1e-13,
+                                "a={a} x={x} upper={upper} ({i},{j}): {got:e} vs {want:e}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("gamma_pq_partial closed form vs Taylor: worst relative gap {worst:.2e}");
+        // Outside a, x > 0 the Taylor polynomial answers (zero derivatives where x <= 0).
+        assert_eq!(gamma_pq_partial(2.0, -1.0, false, 1, 1), 0.0);
+        assert_eq!(gamma_pq_partial(2.0, 1.0, false, 4, 0).is_nan(), true);
     }
 }

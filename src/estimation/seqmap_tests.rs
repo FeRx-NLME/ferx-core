@@ -21,10 +21,7 @@ fn warfarin(n_subj: usize) -> (CompiledModel, Population, FitOptions) {
     )
     .expect("data loads");
     pop.subjects.truncate(n_subj);
-    let opts = FitOptions {
-        verbose: false,
-        ..parsed.fit_options
-    };
+    let opts = FitOptions { verbose: false, ..parsed.fit_options };
     assert_eq!(opts.method, EstimationMethod::SeqMap);
     (parsed.model, pop, opts)
 }
@@ -80,18 +77,12 @@ fn two_dose_subject() -> Subject {
 
 fn wt_model() -> (CompiledModel, FitOptions) {
     let parsed = crate::parser::model_parser::parse_full_model(WT_MODEL).expect("model parses");
-    let opts = FitOptions {
-        verbose: false,
-        ..parsed.fit_options
-    };
+    let opts = FitOptions { verbose: false, ..parsed.fit_options };
     (parsed.model, opts)
 }
 
 fn eval_subject(
-    model: &CompiledModel,
-    subject: &Subject,
-    rule: &SeqMapGroup,
-    params: &ModelParameters,
+    model: &CompiledModel, subject: &Subject, rule: &SeqMapGroup, params: &ModelParameters,
     options: &FitOptions,
 ) -> SubjectEval {
     let groups = seqmap_groups(subject, rule).expect("groups");
@@ -164,6 +155,7 @@ fn subject_with_obs_slices_every_per_observation_vec_alike() {
         pk_only_covariates: _,
         reset_times: _,
         reset_covariates: _,
+        cmt_toggles: _,
         cens,
         occasions,
         obs_l2,
@@ -223,14 +215,8 @@ fn censor_flag_hides_later_covariates_only_when_set() {
     flat.dose_covariates = vec![wt(70.0); 2];
     flat.obs_covariates = vec![wt(70.0); 5];
 
-    let on = FitOptions {
-        seqmap_censor_covariates: true,
-        ..opts.clone()
-    };
-    let off = FitOptions {
-        seqmap_censor_covariates: false,
-        ..opts
-    };
+    let on = FitOptions { seqmap_censor_covariates: true, ..opts.clone() };
+    let off = FitOptions { seqmap_censor_covariates: false, ..opts };
     let e_on = eval_subject(&model, &s, &SeqMapGroup::Obs, &params, &on);
     let e_off = eval_subject(&model, &s, &SeqMapGroup::Obs, &params, &off);
     let e_flat = eval_subject(&model, &flat, &SeqMapGroup::Obs, &params, &off);
@@ -397,10 +383,7 @@ fn seqmap_csv_writes_one_row_per_observation() {
     assert_ne!(rows[1][6], "0.000000", "group 2 carries its η̂");
     let sum: f64 = rows.iter().map(|r| r[5].parse::<f64>().unwrap()).sum();
     // Six decimals per row.
-    assert!(
-        (sum - ofv).abs() <= 1e-6 * rows.len() as f64,
-        "{sum} vs {ofv}"
-    );
+    assert!((sum - ofv).abs() <= 1e-6 * rows.len() as f64, "{sum} vs {ofv}");
 }
 
 /// `maxiter = 0` evaluates at the initial estimates: the reported OFV is the cold
@@ -408,10 +391,7 @@ fn seqmap_csv_writes_one_row_per_observation() {
 #[test]
 fn maxiter_zero_reports_the_objective_at_the_initial_estimates() {
     let (model, pop, opts) = warfarin(3);
-    let opts = FitOptions {
-        outer_maxiter: 0,
-        ..opts
-    };
+    let opts = FitOptions { outer_maxiter: 0, ..opts };
     let params = model.default_params.clone();
     let r = run_seqmap(&model, &pop, &params, &opts);
     // The reported parameters went through the packed space (Ω's Cholesky round trip is
@@ -420,21 +400,13 @@ fn maxiter_zero_reports_the_objective_at_the_initial_estimates() {
     let (at_reported, _) = evaluate_cold(&model, &pop, &r.params, &opts).unwrap();
     assert_eq!(r.ofv.to_bits(), at_reported.to_bits());
     let (at_init, _) = evaluate_cold(&model, &pop, &params, &opts).unwrap();
-    assert!(
-        (r.ofv - at_init).abs() <= 1e-9 * at_init.abs(),
-        "{} vs {at_init}",
-        r.ofv
-    );
+    assert!((r.ofv - at_init).abs() <= 1e-9 * at_init.abs(), "{} vs {at_init}", r.ofv);
     for (a, b) in r.params.theta.iter().zip(&params.theta) {
         assert!((a - b).abs() <= 1e-12 * b.abs(), "θ moved: {a} vs {b}");
     }
     assert!(r.covariance_matrix.is_none());
     assert!(r.warnings.iter().any(|w| w.contains("no covariance step")));
-    assert_eq!(
-        r.eta_hats.len(),
-        pop.subjects.len(),
-        "posthoc EBEs reported"
-    );
+    assert_eq!(r.eta_hats.len(), pop.subjects.len(), "posthoc EBEs reported");
 }
 
 // ── scope and options ────────────────────────────────────────────────────────────
@@ -444,43 +416,23 @@ fn scope_refusals_name_the_feature_and_only_apply_to_a_seqmap_chain() {
     let (model, _, opts) = warfarin(1);
     assert!(unsupported_model_reasons(&model, &opts).is_empty());
 
-    let bad = FitOptions {
-        optimizer: Optimizer::NloptLbfgs,
-        nn_l2_lambda: 0.1,
-        ..opts.clone()
-    };
+    let bad = FitOptions { optimizer: Optimizer::NloptLbfgs, nn_l2_lambda: 0.1, ..opts.clone() };
     let reasons = unsupported_model_reasons(&model, &bad);
     assert_eq!(reasons.len(), 2, "{reasons:?}");
     assert!(reasons[0].contains("nn_l2 / nn_smooth"), "{reasons:?}");
-    assert!(
-        reasons[1].contains("optimizer = auto or bobyqa"),
-        "{reasons:?}"
-    );
-    assert!(reasons
-        .iter()
-        .all(|r| r.starts_with("method = seqmap does not support")));
+    assert!(reasons[1].contains("optimizer = auto or bobyqa"), "{reasons:?}");
+    assert!(reasons.iter().all(|r| r.starts_with("method = seqmap does not support")));
 
-    let focei = FitOptions {
-        method: EstimationMethod::FoceI,
-        ..bad
-    };
+    let focei = FitOptions { method: EstimationMethod::FoceI, ..bad };
     assert!(unsupported_model_reasons(&model, &focei).is_empty());
 
     let (iov, _, iov_opts) =
         crate::estimation::inner_optimizer::test_helpers::warfarin_iov_fixture();
     let reasons = unsupported_model_reasons(
         &iov,
-        &FitOptions {
-            method: EstimationMethod::SeqMap,
-            ..iov_opts
-        },
+        &FitOptions { method: EstimationMethod::SeqMap, ..iov_opts },
     );
-    assert!(
-        reasons
-            .iter()
-            .any(|r| r.contains("inter-occasion variability")),
-        "{reasons:?}"
-    );
+    assert!(reasons.iter().any(|r| r.contains("inter-occasion variability")), "{reasons:?}");
 }
 
 #[test]
@@ -489,28 +441,19 @@ fn parser_reads_the_method_and_both_options() {
     assert_eq!(parse_method_token("SeqMap"), Ok(EstimationMethod::SeqMap));
     let with = |extra: &str| {
         let src = WT_MODEL.replace("method = seqmap", &format!("method = seqmap\n  {extra}"));
-        crate::parser::model_parser::parse_full_model(&src)
-            .expect("parses")
-            .fit_options
+        crate::parser::model_parser::parse_full_model(&src).expect("parses").fit_options
     };
     assert_eq!(with("").seqmap_group, SeqMapGroup::Obs);
     assert!(!with("").seqmap_censor_covariates);
     assert_eq!(with("seqmap_group = DOSE").seqmap_group, SeqMapGroup::Dose);
     assert_eq!(with("seqmap_group = obs").seqmap_group, SeqMapGroup::Obs);
-    let col = crate::parser::model_parser::parse_full_model(&WT_MODEL.replace(
-        "method = seqmap",
-        "method = seqmap\n  seqmap_group = TDMGRP",
-    ))
+    let col = crate::parser::model_parser::parse_full_model(
+        &WT_MODEL.replace("method = seqmap", "method = seqmap\n  seqmap_group = TDMGRP"),
+    )
     .unwrap();
-    assert_eq!(
-        col.fit_options.seqmap_group,
-        SeqMapGroup::Column("TDMGRP".into())
-    );
+    assert_eq!(col.fit_options.seqmap_group, SeqMapGroup::Column("TDMGRP".into()));
     assert!(
-        col.model
-            .referenced_covariates
-            .iter()
-            .any(|c| c == "TDMGRP"),
+        col.model.referenced_covariates.iter().any(|c| c == "TDMGRP"),
         "the grouping column is read from the data"
     );
     assert!(with("seqmap_censor_covariates = true").seqmap_censor_covariates);
@@ -524,28 +467,16 @@ fn parser_reads_the_method_and_both_options() {
 #[test]
 fn flat_omega_probe_names_only_an_unconstraining_eta() {
     let src = WT_MODEL
-        .replace(
-            "  omega ETA_V  ~ 0.04\n",
-            "  omega ETA_V  ~ 0.04\n  omega ETA_X  ~ 0.2\n",
-        )
+        .replace("  omega ETA_V  ~ 0.04\n", "  omega ETA_V  ~ 0.04\n  omega ETA_X  ~ 0.2\n")
         .replace("  KA = TVKA\n", "  KA = TVKA\n  UNUSED = exp(ETA_X)\n");
     let parsed = crate::parser::model_parser::parse_full_model(&src).expect("parses");
     let model = parsed.model;
-    let opts = FitOptions {
-        verbose: false,
-        ..parsed.fit_options
-    };
+    let opts = FitOptions { verbose: false, ..parsed.fit_options };
     let mut s = two_dose_subject();
     s.dose_covariates = vec![wt(70.0); 2];
     s.obs_covariates = vec![wt(70.0); 5];
     let (_, mut pop, _) = warfarin(1);
-    pop.subjects = vec![
-        s.clone(),
-        Subject {
-            id: "T".into(),
-            ..s
-        },
-    ];
+    pop.subjects = vec![s.clone(), Subject { id: "T".into(), ..s }];
     let params = model.default_params.clone();
     let groups = population_groups(&pop, &opts).unwrap();
     let x = pack_params(&params);

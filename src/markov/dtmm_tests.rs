@@ -3,12 +3,7 @@ use crate::parser::model_parser::parse_model_string;
 use std::collections::HashMap;
 
 fn disc(time: f64, state: usize, cmt: usize) -> ObsRecord {
-    ObsRecord::DiscreteState {
-        time,
-        raw_time: time,
-        state,
-        cmt,
-    }
+    ObsRecord::DiscreteState { time, raw_time: time, state, cmt }
 }
 
 fn subject(states: &[(f64, usize)]) -> Subject {
@@ -89,10 +84,7 @@ fn two_state_nll_matches_hand_computation() {
 fn first_record_is_conditioned_on() {
     let model = parse_model_string(TWO_STATE).expect("parse");
     let (theta, eta) = ([-0.8_f64, -1.3], [0.0_f64]);
-    assert_eq!(
-        dtmm_subject_nll(&model, &subject(&[(0.0, 1)]), &theta, &eta),
-        0.0
-    );
+    assert_eq!(dtmm_subject_nll(&model, &subject(&[(0.0, 1)]), &theta, &eta), 0.0);
     let p01 = inv_logit(-0.8);
     let p10 = inv_logit(-1.3);
     let from0 = dtmm_subject_nll(&model, &subject(&[(0.0, 0), (1.0, 0)]), &theta, &eta);
@@ -127,14 +119,8 @@ fn time_term_reads_the_current_record() {
     let got = dtmm_subject_nll(&model, &subject(&[(1.0, 1), (3.0, 0)]), &theta, &eta);
     let current = -inv_logit(-1.3 + 0.5 * 3.0).ln();
     let previous = -inv_logit(-1.3 + 0.5 * 1.0).ln();
-    assert!(
-        (current - previous).abs() > 0.1,
-        "fixture does not straddle"
-    );
-    assert!(
-        (got - current).abs() < 1e-14,
-        "got {got}, current-record {current}"
-    );
+    assert!((current - previous).abs() > 0.1, "fixture does not straddle");
+    assert!((got - current).abs() < 1e-14, "got {got}, current-record {current}");
 }
 
 /// Three ordered states via the cumulative-logit spelling: the auto-filled diagonal is
@@ -203,11 +189,7 @@ fn invalid_matrix_repels() {
         let v = dtmm_subject_nll(&model, &s, &[0.2], &[]);
         // the analytic path declines exactly where the value is the sentinel
         let g = dtmm_subject_eta_grad(&model, &s, &[0.2], &[]);
-        assert_eq!(
-            g.is_none(),
-            v == SUBJECT_SENTINEL_NLL,
-            "{p01} {p02} {p10}: {v}"
-        );
+        assert_eq!(g.is_none(), v == SUBJECT_SENTINEL_NLL, "{p01} {p02} {p10}: {v}");
         v
     };
     let chain = [(0.0, 0), (1.0, 1)];
@@ -218,19 +200,13 @@ fn invalid_matrix_repels() {
     // ... off-diagonals sum past 1 (a negative stay probability)
     assert_eq!(probe("0.6", "0.5", "A", &chain), SUBJECT_SENTINEL_NLL);
     // a stay with an off-diagonal sum of exactly 1 has probability 0
-    assert_eq!(
-        probe("0.5", "0.5", "A", &[(0.0, 0), (1.0, 0)]),
-        SUBJECT_SENTINEL_NLL
-    );
+    assert_eq!(probe("0.5", "0.5", "A", &[(0.0, 0), (1.0, 0)]), SUBJECT_SENTINEL_NLL);
     // a row the step does NOT read: P10 > 1, the chain only ever leaves state 0
     assert_eq!(probe("A", "0.1", "A + 1", &chain), SUBJECT_SENTINEL_NLL);
     // ... row 1's off-diagonals 0.8 + 0.3 sum past 1
     assert_eq!(probe("A", "0.1", "0.8", &chain), SUBJECT_SENTINEL_NLL);
     // ... a NaN in row 1
-    assert_eq!(
-        probe("A", "0.1", "log(A - 1)", &chain),
-        SUBJECT_SENTINEL_NLL
-    );
+    assert_eq!(probe("A", "0.1", "log(A - 1)", &chain), SUBJECT_SENTINEL_NLL);
     // control: the same data under a valid matrix
     let ok = probe("A", "0.1", "A", &chain);
     assert!((ok + 0.2_f64.ln()).abs() < 1e-14, "control {ok}");
@@ -329,10 +305,8 @@ fn dtmm_routes_to_the_analytic_inner_gradient() {
 /// model-time scope on both).
 #[test]
 fn time_reading_eta_grad_matches_fd() {
-    let src = TWO_STATE.replace(
-        "inv_logit(A_AS + ETA_AS)",
-        "inv_logit(A_AS + ETA_AS - 0.3 * TIME)",
-    );
+    let src =
+        TWO_STATE.replace("inv_logit(A_AS + ETA_AS)", "inv_logit(A_AS + ETA_AS - 0.3 * TIME)");
     let model = parse_model_string(&src).expect("parse");
     let s = subject(&[(0.0, 0), (1.0, 0), (2.5, 1), (3.0, 0), (6.0, 0)]);
     let theta = [-0.8_f64, -1.3];
@@ -350,12 +324,7 @@ fn validate_rejects_an_undeclared_step_and_names_it() {
     // only 0 → 1 is declared
     let transitions = [(0, 1)];
     let codes = [3, 7];
-    let ok = [
-        disc(0.0, 3, 5),
-        disc(1.0, 3, 5),
-        disc(2.0, 7, 5),
-        disc(3.0, 7, 5),
-    ];
+    let ok = [disc(0.0, 3, 5), disc(1.0, 3, 5), disc(2.0, 7, 5), disc(3.0, 7, 5)];
     assert!(validate_dtmm_records(5, &codes, &transitions, &ok).is_ok());
     let bad = [disc(0.0, 3, 5), disc(1.0, 7, 5), disc(2.0, 3, 5)];
     let err = validate_dtmm_records(5, &codes, &transitions, &bad).unwrap_err();
@@ -391,10 +360,7 @@ fn parser_builds_a_dtmm_endpoint() {
     };
     assert_eq!(*n_states, 3);
     assert_eq!(state_codes, &[0, 1, 2]);
-    assert_eq!(
-        transitions,
-        &[(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)]
-    );
+    assert_eq!(transitions, &[(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)]);
     assert!(prob_program.is_some());
     assert!(prob_covariates.is_empty());
     // A block with no `type` line is still a CTMM.
@@ -447,15 +413,11 @@ fn parser_refuses_a_drug_driven_dtmm_and_mctmm() {
     let theta_named_like_the_state = DRUG_DRIVEN
         .replace("theta A(", "theta central(")
         .replace("A + S * central / V", "central + S");
-    let eta_named_like_the_state = DRUG_DRIVEN
-        .replace("ETA_CL", "central")
-        .replace("A + S * central / V", "A + S * central");
-    for src in [
-        DRUG_DRIVEN.to_string(),
-        via_indiv,
-        theta_named_like_the_state,
-        eta_named_like_the_state,
-    ] {
+    let eta_named_like_the_state =
+        DRUG_DRIVEN.replace("ETA_CL", "central").replace("A + S * central / V", "A + S * central");
+    for src in
+        [DRUG_DRIVEN.to_string(), via_indiv, theta_named_like_the_state, eta_named_like_the_state]
+    {
         let err = parse_model_string(&src).unwrap_err();
         for needle in [
             "transition probability reads the model state `central`",
@@ -522,15 +484,13 @@ fn time_varying_covariate_reads_the_current_record() {
     let previous = -(p01.ln() + p10(1.0).ln() + (1.0 - p01).ln());
     assert!((want - previous).abs() > 0.1, "fixture does not straddle");
     let got = dtmm_subject_nll(&model, &s, &theta, &eta);
-    assert!(
-        (got - want).abs() < 1e-14,
-        "got {got}, current record {want}"
-    );
+    assert!((got - want).abs() < 1e-14, "got {got}, current record {want}");
     // the analytic gradient reads the same record covariates
     let (v, _) = dtmm_subject_eta_grad(&model, &s, &theta, &eta).unwrap();
     assert_eq!(v.to_bits(), got.to_bits());
 
-    assert!(crate::api::check_survival_tv_covariates(&model, &population_of(s.clone())).is_empty());
+    assert!(crate::model_checks::check_survival_tv_covariates(&model, &population_of(s.clone()))
+        .is_empty());
 
     // misaligned: a snapshot one short of the records
     let mut short = s.clone();
@@ -547,24 +507,18 @@ fn time_varying_covariate_reads_the_current_record() {
     with_tte.endpoint_covariates.push(dose_cov(3.0));
     assert!(with_tte.record_covariate_snapshots().is_none());
     for bad in [short, with_tte] {
-        let refused = crate::api::check_survival_tv_covariates(&model, &population_of(bad));
+        let refused =
+            crate::model_checks::check_survival_tv_covariates(&model, &population_of(bad));
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert_eq!(refused[0].code, "E_ENDPOINT_TV_COVARIATE");
-        assert!(
-            refused[0].message.contains("type = dtmm"),
-            "{}",
-            refused[0].message
-        );
-        assert!(
-            refused[0].message.contains("`DOSE`"),
-            "{}",
-            refused[0].message
-        );
+        assert!(refused[0].message.contains("type = dtmm"), "{}", refused[0].message);
+        assert!(refused[0].message.contains("`DOSE`"), "{}", refused[0].message);
     }
     // the same covariate held constant needs no snapshot
     let mut constant = subject(&[(0.0, 0), (1.0, 1), (2.0, 0)]);
     constant.covariates = dose_cov(1.0);
-    assert!(crate::api::check_survival_tv_covariates(&model, &population_of(constant)).is_empty());
+    assert!(crate::model_checks::check_survival_tv_covariates(&model, &population_of(constant))
+        .is_empty());
 }
 
 /// The data reader's per-row snapshot is what aligns: read through the real CSV reader, a
@@ -591,16 +545,13 @@ fn reader_snapshots_align_with_state_records() {
          1,3,0,0,5,3\n",
     )
     .unwrap();
-    let run = crate::api::prepare_run(
-        model_path.to_str().unwrap(),
-        Some(data_path.to_str().unwrap()),
-    )
-    .expect("load");
+    let run =
+        crate::api::prepare_run(model_path.to_str().unwrap(), Some(data_path.to_str().unwrap()))
+            .expect("load");
     let _ = std::fs::remove_dir_all(&dir);
     let s = &run.population.subjects[0];
-    let snaps = s
-        .record_covariate_snapshots()
-        .expect("a time-varying DOSE yields aligned snapshots");
+    let snaps =
+        s.record_covariate_snapshots().expect("a time-varying DOSE yields aligned snapshots");
     let doses: Vec<f64> = snaps.iter().map(|c| c["DOSE"]).collect();
     assert_eq!(doses, [1.0, 1.0, 3.0, 3.0]);
     let (theta, eta) = ([-0.8_f64, -1.3], [0.0_f64]);
@@ -608,142 +559,18 @@ fn reader_snapshots_align_with_state_records() {
     let want = -(p01.ln() + inv_logit(-1.3 + 0.6 * 3.0).ln() + (1.0 - p01).ln());
     let got = dtmm_subject_nll(&run.parsed.model, s, &theta, &eta);
     assert!((got - want).abs() < 1e-14, "got {got}, want {want}");
-    assert!(
-        crate::api::check_survival_tv_covariates(&run.parsed.model, &run.population).is_empty()
-    );
+    assert!(crate::model_checks::check_survival_tv_covariates(&run.parsed.model, &run.population)
+        .is_empty());
 }
 
-/// A valid DTMM mode next to the stochastic boundary puts a Laplace stencil point outside
-/// it, where the subject scores the `1e20` sentinel. Folded unguarded, that is a curvature of
-/// order `1e20 / h²` in `log|H̃|`; dropping the block instead would score the subject with
-/// zero curvature. The likelihood is linear in η here, so the true curvature is a closed form
-/// the boundary stencil must reproduce: `NLL = −2·log(A + η) − log B` (steps 0→1, 1→0, 0→1),
-/// `∂²/∂η² = 2 / P01²`. The control at η = 0 is folded bit-identical to the unguarded Hessian.
+/// A valid mode on the stochastic boundary — `P01 = A + η²` at `A = 1`, `η = 0`: every
+/// perturbation in either direction leaves `[0, 1]`, so no stencil could measure it. The
+/// plan reads the curvature at the mode alone, so the Laplace fold scores it:
+/// `∂²/∂η²[−2·log(1 + η²)] = −4` at `η = 0`, and the objective is ordinary. A twin whose
+/// transition has no program cannot record its term and is repelled rather than scored
+/// with no curvature. The bounds straddle: sentinel `1e20` vs an objective below `1e3`.
 #[test]
-fn laplace_curvature_at_the_boundary_is_measured_inside_it() {
-    use crate::stats::likelihood::{guarded_markov_fd_hessian, MarkovCurvature};
-    use crate::survival::{
-        data_term_hessian_fd, data_term_hessian_steps, DATA_TERM_HESSIAN_STEP_PER_SD,
-    };
-    let model = parse_model_string(
-        r"
-[parameters]
-  theta A(0.5, -10.0, 10.0)
-  theta B(0.3, -10.0, 10.0)
-  omega ETA ~ 0.1
-
-[markov_model]
-  type   = dtmm
-  cmt    = 5
-  states = [0, 1]
-  transition 0 -> 1 = A + ETA
-  transition 1 -> 0 = B
-",
-    )
-    .expect("parse");
-    let s = subject(&[(0.0, 0), (1.0, 1), (2.0, 0), (3.0, 1)]);
-    let theta = [0.5_f64, 0.3];
-    let f = |e: &[f64]| dtmm_subject_nll(&model, &s, &theta, e);
-    let omega = model.default_params.omega.matrix.clone();
-    let unguarded = |eta: &[f64]| {
-        let steps = data_term_hessian_steps(f, eta, f(eta), &omega, DATA_TERM_HESSIAN_STEP_PER_SD);
-        data_term_hessian_fd(f, eta, &steps)
-    };
-
-    for gap in [1e-9_f64, 0.0] {
-        // P01 = 1 − gap at the mode: valid, but the central stencil leaves [0, 1]
-        let edge = [0.5 - gap];
-        let mode = f(&edge);
-        assert!(mode < 1e3, "the mode itself is valid: {mode}");
-        assert!(
-            unguarded(&edge)[(0, 0)].abs() > 1e18,
-            "the fixture must put a stencil point on the sentinel, or the guard is untested"
-        );
-        let MarkovCurvature::Block(h) = guarded_markov_fd_hessian(&f, &edge, mode, &omega) else {
-            panic!("a valid boundary mode has a measurable curvature");
-        };
-        let want = 2.0 / (1.0 - gap).powi(2);
-        let rel = (h[(0, 0)] - want).abs() / want;
-        eprintln!(
-            "boundary curvature (gap {gap:e}): got {}, exact {want}, rel {rel:.3e}",
-            h[(0, 0)]
-        );
-        // measured 5.2e-6 at gap 1e-9 and 0 (Linux x86_64 and macOS arm64 alike; roundoff of the one-sided O(s²)
-        // stencil at the Shi step) — the same order as the central stencil's own; ~10×
-        assert!(rel < 5e-5, "got {}, exact {want}", h[(0, 0)]);
-    }
-
-    // control: away from the boundary the block is folded unchanged
-    let inner = [0.0];
-    let MarkovCurvature::Block(h) = guarded_markov_fd_hessian(&f, &inner, f(&inner), &omega) else {
-        panic!("a healthy block is folded");
-    };
-    assert_eq!(h[(0, 0)].to_bits(), unguarded(&inner)[(0, 0)].to_bits());
-
-    // a sentinel mode adds no curvature: the subject is repelled through its NLL already
-    let outside = [0.6];
-    assert!(matches!(
-        guarded_markov_fd_hessian(&f, &outside, f(&outside), &omega),
-        MarkovCurvature::Repelled
-    ));
-}
-
-/// The off-diagonal of the boundary stencil, on two η: `P01 = A + η₁ + η₂`, `P10 = B + η₂`, so
-/// `NLL = −2·log P01 − log P10` and the exact Hessian is `2/P01²·[[1,1],[1,1]] + diag(0, 1/P10²)`.
-/// At `P01 = 1 − 1e-9` every central off-diagonal stencil point with `+` in either axis leaves
-/// the region; the entry must come from a valid quadrant.
-#[test]
-fn laplace_boundary_curvature_off_diagonal_matches_the_closed_form() {
-    use crate::stats::likelihood::{guarded_markov_fd_hessian, MarkovCurvature};
-    let model = parse_model_string(
-        r"
-[parameters]
-  theta A(0.5, -10.0, 10.0)
-  theta B(0.3, -10.0, 10.0)
-  omega ETA1 ~ 0.1
-  omega ETA2 ~ 0.1
-
-[markov_model]
-  type   = dtmm
-  cmt    = 5
-  states = [0, 1]
-  transition 0 -> 1 = A + ETA1 + ETA2
-  transition 1 -> 0 = B + ETA2
-",
-    )
-    .expect("parse");
-    let s = subject(&[(0.0, 0), (1.0, 1), (2.0, 0), (3.0, 1)]);
-    let theta = [0.5_f64, 0.3];
-    let f = |e: &[f64]| dtmm_subject_nll(&model, &s, &theta, e);
-    let omega = model.default_params.omega.matrix.clone();
-    let edge = [0.25 - 1e-9, 0.25];
-    let (p01, p10) = (0.5 + edge[0] + edge[1], 0.3 + edge[1]);
-    let a = 2.0 / (p01 * p01);
-    let want = [[a, a], [a, a + 1.0 / (p10 * p10)]];
-    let MarkovCurvature::Block(h) = guarded_markov_fd_hessian(&f, &edge, f(&edge), &omega) else {
-        panic!("a valid boundary mode has a measurable curvature");
-    };
-    let mut worst = 0.0_f64;
-    for (j, row) in want.iter().enumerate() {
-        for (k, &w) in row.iter().enumerate() {
-            assert!(h[(j, k)].is_finite());
-            worst = worst.max((h[(j, k)] - w).abs() / w);
-        }
-    }
-    eprintln!("boundary Hessian (2 η): worst rel {worst:.3e}");
-    // measured 1.8e-5 (Linux x86_64 and macOS arm64 alike; the O(s) quadrant difference); ~10× headroom
-    assert!(worst < 2e-4, "got {h}, exact {want:?}");
-}
-
-/// A valid mode with no valid stencil — `P01 = A + η²` at `A = 1`, `η = 0`: every
-/// perturbation in either direction leaves `[0, 1]`. The exact η-jet reads the curvature at
-/// the mode alone, so the Laplace fold scores it: `∂²/∂η²[−2·log(1 + η²)] = −4` at `η = 0`,
-/// and the objective is ordinary. Without a dual program the fold has only the stencil, which
-/// cannot measure it, and repels the subject rather than score it with none. The bounds
-/// straddle: sentinel `1e20` vs an objective below `1e3`.
-#[test]
-fn laplace_fold_measures_a_mode_with_no_valid_stencil_exactly() {
-    use crate::stats::likelihood::{guarded_markov_fd_hessian, MarkovCurvature};
+fn laplace_fold_takes_the_exact_curvature_at_a_boundary_mode() {
     let src = r"
 [parameters]
   theta A(1.0, -10.0, 10.0)
@@ -758,8 +585,8 @@ fn laplace_fold_measures_a_mode_with_no_valid_stencil_exactly() {
   transition 1 -> 0 = B
 ";
     let model = parse_model_string(src).expect("parse");
-    let mut stencil_only = parse_model_string(src).expect("parse");
-    for ep in stencil_only.endpoints.values_mut() {
+    let mut unrecorded = parse_model_string(src).expect("parse");
+    for ep in unrecorded.endpoints.values_mut() {
         if let EndpointLikelihood::Dtmm { prob_program, .. } = ep {
             *prob_program = None;
         }
@@ -784,67 +611,22 @@ fn laplace_fold_measures_a_mode_with_no_valid_stencil_exactly() {
     assert!(mode_is_valid(&model, &s, 1.0), "the mode itself is valid");
     let f = |e: &[f64]| dtmm_subject_nll(&model, &s, &theta, e);
     assert!(
-        matches!(
-            guarded_markov_fd_hessian(&f, eta.as_slice(), f(eta.as_slice()), &p.omega.matrix),
-            MarkovCurvature::Unmeasurable
-        ),
-        "the fixture must leave the stencil no valid point, or the exact route is untested: {:?}",
-        guarded_markov_fd_hessian(&f, eta.as_slice(), f(eta.as_slice()), &p.omega.matrix)
+        f(&[1e-3]) >= 1e20 && f(&[-1e-3]) >= 1e20,
+        "the fixture's mode sits on the boundary, both sides repelled"
     );
 
     let (_, h) = crate::categorical::discrete_subject_eta_hessian(&model, &s, &theta, &[0.0])
         .expect("the exact jet serves a valid mode");
     assert!((h[(0, 0)] + 4.0).abs() < 1e-12, "exact −4, got {h}");
     let exact = fold(&model);
-    assert!(
-        exact < 1e3,
-        "the exact curvature gives an ordinary objective: {exact}"
-    );
+    assert!(exact < 1e3, "the exact curvature gives an ordinary objective: {exact}");
 
-    let repelled = fold(&stencil_only);
+    let repelled = fold(&unrecorded);
     assert!(
         repelled >= 1e20,
-        "without a program the curvature is unmeasurable and repels: {repelled}"
+        "without a program the FD fallback's stencil straddles the boundary, so the \
+         curvature is unmeasurable and the subject repels: {repelled}"
     );
-}
-
-/// Four sentinel corners cancel in an off-diagonal central difference (`S − S − S + S = 0`), so
-/// a block whose entries all look sane can still be built from sentinels. Here the data term
-/// `(η₁ + η₂)²` is the sentinel wherever `|η₁η₂| > 1e-13`: every axis point is valid, every
-/// mixed corner at the `1e-6` step floor (`η₁η₂ = ±1e-12`) is not, so no stencil measures the
-/// cross term and the curvature is unmeasurable — not a block with a zero off-diagonal. The
-/// twin with the region opened up measures the exact `[[2, 2], [2, 2]]`, so the fixture
-/// straddles the guard.
-#[test]
-fn laplace_curvature_refuses_cancelling_sentinel_corners() {
-    use crate::stats::likelihood::{guarded_markov_fd_hessian, MarkovCurvature};
-    let term = |limit: f64| {
-        move |e: &[f64]| {
-            if (e[0] * e[1]).abs() > limit {
-                1e20
-            } else {
-                (e[0] + e[1]).powi(2)
-            }
-        }
-    };
-    let mode = [0.0, 0.0];
-    let omega = nalgebra::DMatrix::identity(2, 2);
-    let closed = term(1e-13);
-    assert!(closed(&[1e-6, 0.0]) < 1.0 && closed(&[1e-6, 1e-6]) >= 1e20);
-    let curvature = guarded_markov_fd_hessian(&closed, &mode, closed(&mode), &omega);
-    assert!(
-        matches!(curvature, MarkovCurvature::Unmeasurable),
-        "sentinel corners were folded as a curvature: {curvature:?}"
-    );
-    let open = term(1.0);
-    let MarkovCurvature::Block(h) = guarded_markov_fd_hessian(&open, &mode, open(&mode), &omega)
-    else {
-        panic!("an interior mode has a measurable curvature");
-    };
-    let worst = h.iter().map(|&x| (x - 2.0).abs()).fold(0.0_f64, f64::max);
-    assert!(h.iter().all(|x| x.is_finite()), "{h}");
-    // measured 0 (a quadratic is exact under a central difference, up to rounding at 1e-6)
-    assert!(worst < 1e-3, "got {h}");
 }
 
 fn mode_is_valid(model: &CompiledModel, s: &Subject, a: f64) -> bool {
@@ -879,11 +661,9 @@ fn read_through_reader(tag: &str, model_src: &str, csv: &str) -> crate::api::Pre
     let (model_path, data_path) = (dir.join("m.ferx"), dir.join("d.csv"));
     std::fs::write(&model_path, model_src).unwrap();
     std::fs::write(&data_path, csv).unwrap();
-    let run = crate::api::prepare_run(
-        model_path.to_str().unwrap(),
-        Some(data_path.to_str().unwrap()),
-    )
-    .expect("load");
+    let run =
+        crate::api::prepare_run(model_path.to_str().unwrap(), Some(data_path.to_str().unwrap()))
+            .expect("load");
     let _ = std::fs::remove_dir_all(&dir);
     run
 }
@@ -913,10 +693,7 @@ fn time_reads_the_written_clock_across_a_reset() {
         .collect();
     let (engine, written) = times[3];
     assert_eq!(written, 1.0);
-    assert!(
-        engine > 2.5,
-        "the reader stacks the occasion: engine time {engine}"
-    );
+    assert!(engine > 2.5, "the reader stacks the occasion: engine time {engine}");
 
     let (theta, eta) = ([-0.8_f64, -1.3], [0.0_f64]);
     let p01 = inv_logit(-0.8);
@@ -924,19 +701,9 @@ fn time_reads_the_written_clock_across_a_reset() {
     // steps: 0→1 at 1, 1→1 at 2, 1→0 at written 1
     let at = |t_last: f64| -(p01.ln() + (1.0 - p10(2.0)).ln() + p10(t_last).ln());
     let (want, engine_clock) = (at(written), at(engine));
-    assert!(
-        (want - engine_clock).abs() > 0.1,
-        "fixture does not straddle"
-    );
+    assert!((want - engine_clock).abs() > 0.1, "fixture does not straddle");
     let got = dtmm_subject_nll(&run.parsed.model, s, &theta, &eta);
-    assert!(
-        (got - want).abs() < 1e-14,
-        "got {got}, written clock {want}"
-    );
+    assert!((got - want).abs() < 1e-14, "got {got}, written clock {want}");
     let (v, _) = dtmm_subject_eta_grad(&run.parsed.model, s, &theta, &eta).unwrap();
-    assert_eq!(
-        v.to_bits(),
-        got.to_bits(),
-        "the analytic path reads the same clock"
-    );
+    assert_eq!(v.to_bits(), got.to_bits(), "the analytic path reads the same clock");
 }

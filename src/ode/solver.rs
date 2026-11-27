@@ -20,6 +20,7 @@
 //! `solve_ode_dense` and [`solve_ode_g`]) and [`solve_ode_until_threshold`] (event-time
 //! root-finding). `make_stepper` is the single place a method name selects an implementation.
 
+use crate::sens::num::NonRecRead;
 use crate::sens::num::PkNum;
 
 /// Dormand-Prince RK45 coefficients (Butcher tableau)
@@ -74,36 +75,34 @@ const E7: f64 = -1.0 / 40.0;
 /// before (#603 review #4).
 pub(crate) const MAX_CONSECUTIVE_MIN_STEP_CLAMPS: usize = 64;
 
-/// Accepted steps between mid-segment stiffness re-probes under [`OdeMethod::Auto`] (#1080
-/// Part C).
+/// Accepted steps between mid-segment stiffness re-probes under [`OdeMethod::Auto`] (#1080 Part C).
 ///
-/// The a-priori probe reads the Jacobian at a segment's *entry* state, which is the one state
-/// a binding model looks least stiff at: both factors of a `KON · C · R` term can be zero at
-/// dose time and large an hour later. Re-probing along the way is what lets the driver notice,
-/// and the interval is the whole cost/latency trade:
+/// The a-priori probe reads the Jacobian at a segment's *entry* state, the one state a binding
+/// model looks least stiff at (both factors of a `KON · C · R` term can be zero at dose time and
+/// large an hour later). Re-probing along the way lets the driver notice; the interval is the
+/// cost/latency trade:
 ///
-/// * **Cost.** A probe is `n + 1` right-hand-side evaluations plus an `O(n²)` Gershgorin bound
-///   (the eigensolve only runs when that bound cannot rule stiffness out — #1080 Part B), so
-///   it is a fraction of a step. Amortized over 25 accepted steps it is ~1% of the segment,
-///   which is what a long benign segment pays: it is re-probed, the verdict never changes, and
-///   its trajectory is bit-identical to the pinned one. A segment shorter than 25 accepted
-///   steps — a dosing interval with a handful of saves, the overwhelming majority — is never
-///   re-probed at all and pays nothing.
-/// * **Latency.** A segment that has turned stiff takes hundreds to thousands of steps before
-///   it exhausts `max_steps`, so 25 steps of delay is noise against the detection it buys.
+/// * **Cost.** A probe is `n + 1` RHS evaluations plus an `O(n²)` Gershgorin bound (the eigensolve
+///   only runs when that bound cannot rule stiffness out, #1080 Part B): ~1% of the segment
+///   amortized over 25 accepted steps. A long benign segment is re-probed, the verdict never
+///   changes, and its trajectory is bit-identical to the pinned one; a segment shorter than 25
+///   accepted steps (the overwhelming majority) is never re-probed and pays nothing.
+/// * **Latency.** A segment that has turned stiff takes hundreds to thousands of steps before it
+///   exhausts `max_steps`, so 25 steps of delay is noise.
+///
+/// **The switch is one-way** (#2845): a segment may escalate from the explicit stepper to a stiff
+/// one part-way through but is never demoted back, so it changes stepper at most once. Demotion on a
+/// single probe reading made `auto` carry `rk45`'s error and jitter on a TMDD model where the stiff
+/// steppers are right: the probe read the relaxing tail as non-stiff, swapped to `rk45`, and
+/// integrated the rest of the segment at explicit accuracy, at a step chosen by a probe counter that
+/// runs across segments, so *where* it landed moved with θ and the objective jittered by a third to
+/// a half of the outer optimizer's plateau window. On that fixture (`ode_reltol = 1e-6`, macOS
+/// arm64, #2845) blocking only the demotion took the OFV error against a `vern7` reference from
+/// -4.7e-3 to -1e-4, the same as a pinned `rodas4`. A stiff stepper integrates a non-stiff tail
+/// correctly at a higher per-step cost, and the *next* segment is probed afresh, so the cost is
+/// bounded by one segment. The one-way rule also replaces the per-segment switch cap #1080 Part C
+/// carried against a trajectory hovering at the threshold (nothing to oscillate between).
 pub(crate) const AUTO_SWITCH_PROBE_INTERVAL: usize = 25;
-
-/// Stepper changes allowed inside one segment before the driver stops re-probing (#1080
-/// Part C).
-///
-/// A cap rather than a hysteresis band, because the probe is a threshold test on a continuous
-/// quantity: a trajectory that hovers at `|Re λ|max ≈` [`STIFF_RE_LAMBDA_THRESHOLD`] would
-/// otherwise be able to rebuild its stepper on every probe. Bounding the count keeps the worst
-/// case a fixed handful of rebuilds, and a segment that has already changed its mind this many
-/// times has no verdict worth acting on.
-///
-/// [`STIFF_RE_LAMBDA_THRESHOLD`]: crate::ode::stiffness::STIFF_RE_LAMBDA_THRESHOLD
-pub(crate) const MAX_AUTO_SWITCHES_PER_SEGMENT: usize = 8;
 
 /// Dormand-Prince 5(4)'s real-axis stability boundary, used by Hairer's free
 /// stage-based stiffness estimate. The estimate is dimensionless (`h * rho`),
@@ -164,40 +163,33 @@ pub type OdeRhsFn = Box<dyn Fn(&[f64], &[f64], f64, &mut [f64]) + Send + Sync>;
 /// Which stepper integrates the `[odes]` block (`[fit_options] ode_method`).
 ///
 /// The default is the explicit [`Rk45`](OdeMethod::Rk45); the three Rosenbrock entries are
-/// **linearly implicit** and exist for stiff systems — fast binding / TMDD-style
-/// quasi-equilibrium, Michaelis-Menten with `Km ≪ C`, long transit chains, QSP cascades —
-/// where an explicit method is stability-limited and grinds down to `min_dt` (visible as
+/// **linearly implicit** and exist for stiff systems (fast binding / TMDD-style quasi-equilibrium,
+/// Michaelis-Menten with `Km ≪ C`, long transit chains, QSP cascades) where an explicit method is
+/// stability-limited and grinds down to `min_dt` (visible as
 /// [`OdeSolverStats::min_step_clamped_steps`]) instead of being accuracy-limited.
 ///
-/// Cost per step differs sharply, so this is not a free upgrade: RK45 takes 6 `f` evaluations
-/// (FSAL), while a Rosenbrock step takes `n + 1` extra evaluations for the finite-difference
-/// Jacobian and `∂f/∂t` plus an `O(n³)` factorization. On a non-stiff 1–3 compartment model
-/// RK45 stays the faster choice; the Rosenbrock methods win only where stiffness, not
-/// accuracy, is what caps the step.
+/// Cost per step differs sharply: RK45 takes 6 `f` evaluations (FSAL); a Rosenbrock step adds the
+/// exact `n × n` Jacobian and `∂f/∂t` (differenced, `n + 1` extra evaluations, only for a caller's
+/// own closure through [`solve_ode`]) plus an `O(n³)` factorization. On a non-stiff 1-3 compartment
+/// model RK45 stays faster; the Rosenbrock methods win only where stiffness, not accuracy, caps the
+/// step.
 ///
-/// `n` there is the size of the system being integrated, which is **not** always the `[odes]`
-/// state count. A CTMM endpoint integrates the occupancy system `dP/dt = P·Q(t)`
+/// `n` is the size of the system being integrated, **not** always the `[odes]` state count. A CTMM
+/// endpoint integrates the occupancy system `dP/dt = P·Q(t)`
 /// ([`crate::markov::ctmm_inhomogeneous_transition_with_opts`]), whose state is the flattened
-/// `s × s` transition matrix — so an `s`-state chain makes this an `s²`-state integration, and
-/// a Rosenbrock method there builds an `s² × s²` Jacobian per step attempt. That is the right
-/// behaviour for a chain whose transition rates are widely separated (the occupancy solve is
-/// then genuinely stiff, which is why the intensity guard above it already talks about one),
-/// but it is pure overhead for the usual well-scaled chain — so choose `ode_method` on a CTMM
-/// model with the `s²` cost in mind, not the `[odes]` one.
+/// `s × s` transition matrix: an `s`-state chain is an `s²`-state integration and a Rosenbrock method
+/// builds an `s² × s²` Jacobian per step attempt. Right for a chain with widely separated rates (a
+/// genuinely stiff occupancy solve), pure overhead for the usual well-scaled chain, so choose
+/// `ode_method` on a CTMM model with the `s²` cost in mind.
 ///
-/// Honoured by every `saveat` integration — predictions, the FOCE/FOCEI objective,
-/// steady-state equilibration and the analytic-sensitivity walk — dispatched centrally in
-/// `solve_ode_dense` (the sole owner of the f64 stepping loop) and [`solve_ode_g`].
-///
-/// Every method is a full peer: each implements `Stepper` — including its own continuous
-/// extension — and every consumer is written once against that trait. Dense `saveat` saves,
-/// in-step soft sampling (joint PK-TTE cumulative hazard, CTMM occupancy, adaptive-dosing
-/// monitors), event-time root-finding and the analytic-sensitivity path therefore work for
-/// all methods, with no per-method or per-feature wiring, and a method added later inherits
-/// the whole set.
-///
-/// Serialised as its canonical [`as_str`](OdeMethod::as_str) token, the spelling a
-/// `.fitrx` bundle records it under (#1758).
+/// Honoured by every `saveat` integration (predictions, the FOCE/FOCEI objective, steady-state
+/// equilibration, the analytic-sensitivity walk), dispatched centrally in `solve_ode_dense` (the
+/// sole owner of the f64 stepping loop) and [`solve_ode_g`]. Every method is a full peer: each
+/// implements `Stepper`, including its own continuous extension, and every consumer is written once
+/// against that trait, so dense saves, in-step soft sampling (joint PK-TTE cumulative hazard, CTMM
+/// occupancy, adaptive-dosing monitors), event-time root-finding and the analytic-sensitivity path
+/// work for all methods with no per-method wiring. Serialised as its canonical
+/// [`as_str`](OdeMethod::as_str) token, the spelling a `.fitrx` bundle records (#1758).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OdeMethod {
@@ -222,44 +214,39 @@ pub enum OdeMethod {
     /// (`ode_reltol ≤ 1e-8`); at loose ones RK45's cheaper steps win. See
     /// `crate::ode::explicit_rk`.
     Vern7,
-    /// Pick the stepper from the system itself: an a-priori Jacobian eigenvalue probe reads
-    /// `|Re λ|max` at each integration's own initial state and starts a stiff method only
-    /// where the system is genuinely stability-limited, keeping the explicit default
-    /// everywhere else. See [`crate::ode::stiffness`] for what is measured, where, and why an
-    /// unclassifiable system stays explicit.
+    /// Pick the stepper from the system itself: an a-priori Jacobian eigenvalue probe reads `|Re λ|max`
+    /// at each integration's own initial state and starts a stiff method only where the system is
+    /// stability-limited, keeping the explicit default elsewhere. See [`crate::ode::stiffness`] for what
+    /// is measured, where, and why an unclassifiable system stays explicit.
     ///
-    /// This is the *starting* decision for each integrated segment. By default,
-    /// [`OdeSolverOptions::auto_switch`] re-probes periodically and may replace the active
-    /// stepper between accepted steps while retaining the state integrated so far. Disable
-    /// that option to keep the starting method fixed for the duration of the segment. Both
-    /// modes preserve the guarantees the other variants carry (dense output, event
-    /// root-finding, `Dual2` sensitivities).
+    /// This is the *starting* decision for each integrated segment. By default
+    /// [`OdeSolverOptions::auto_switch`] re-probes periodically and may replace the active stepper
+    /// between accepted steps while retaining the state integrated so far; disabling it keeps the
+    /// starting method fixed for the segment. Both modes preserve dense output, event root-finding and
+    /// `Dual2` sensitivities.
     ///
-    /// **The default.** A model that names no `ode_method` is probed, which is the right
-    /// behaviour for the same reason the feature exists: whether a system is stiff is a
-    /// property of the equations, and a user who has to know the answer in advance to get a
-    /// tractable fit is being asked the wrong question. Every model that is *not* stiff keeps
-    /// [`Rk45`](OdeMethod::Rk45) and pays one Jacobian per segment for the privilege; every
-    /// model that is stiff stops being stability-limited without anyone having to notice.
+    /// **The default.** Whether a system is stiff is a property of the equations, and a user who must
+    /// know the answer in advance to get a tractable fit is being asked the wrong question. Every
+    /// non-stiff model keeps [`Rk45`](OdeMethod::Rk45) and pays one Jacobian per segment; every stiff
+    /// one stops being stability-limited without anyone noticing.
     #[default]
     Auto,
-    /// Exact propagation of a **linear time-invariant** right-hand side by the matrix
-    /// exponential — no stepping, no tolerance, no stability limit (#852; NONMEM's ADVAN5).
-    /// The propagator lives in `crate::ode::linear`.
+    /// Exact propagation of a **linear time-invariant** right-hand side by the matrix exponential: no
+    /// stepping, no tolerance, no stability limit (#852; NONMEM's ADVAN5). The propagator lives in
+    /// `crate::ode::linear`.
     ///
     /// Not a stepper: each segment's `du/dt = A·u + b` is read off the RHS and advanced as
-    /// `exp([[A, b], [0, 0]]·h)`, exact to roundoff. A model gets it in one of two ways — the
-    /// parser selects it for [`Auto`](OdeMethod::Auto) when its `[odes]` block is
-    /// *structurally* affine in the states, reads no model time and carries no absorption
-    /// forcing; or the user names `ode_method = linear`, which asserts that and is refused on
-    /// a model that is not (a parse error from the model file, `E_ODE_METHOD_LINEAR` from a
-    /// caller's `FitOptions`). Any named integrator opts a linear model out.
+    /// `exp([[A, b], [0, 0]]·h)`, exact to roundoff. A model gets it in one of two ways: the parser
+    /// selects it for [`Auto`](OdeMethod::Auto) when its `[odes]` block is *structurally* affine in the
+    /// states, reads no model time and carries no absorption forcing; or the user names
+    /// `ode_method = linear`, which asserts that and is refused on a model that is not (a parse error
+    /// from the model file, `E_ODE_METHOD_LINEAR` from a caller's `FitOptions`). Any named integrator
+    /// opts a linear model out.
     ///
-    /// Only a parser-certified spec takes the exact path. The public `solve_ode*` functions
-    /// take an arbitrary closure and integrate `Linear` as `Auto`: the propagator's runtime
-    /// self-check samples finitely many points, so it cannot certify a closure. A certified
-    /// segment it still declines (an overflowing exponential, say) is integrated as `Auto`
-    /// would integrate it and counted in
+    /// Only a parser-certified spec takes the exact path. The public `solve_ode*` functions take an
+    /// arbitrary closure and integrate `Linear` as `Auto` (the self-check samples finitely many points,
+    /// so it cannot certify a closure). A certified segment it still declines (an overflowing
+    /// exponential) is integrated as `Auto` would and counted in
     /// [`OdeSolverStats::linear_declined_segments`].
     Linear,
 }
@@ -315,31 +302,26 @@ pub struct OdeSolverOptions {
     /// Stepper to use. Default [`OdeMethod::Rk45`]; see [`OdeMethod`] for when a stiff
     /// method pays and which paths honour it.
     pub method: OdeMethod,
-    /// Give up on a segment once this many of its steps have clamped at `min_dt`, instead of
-    /// grinding on to [`max_steps`](Self::max_steps) (#708, #1080 Part B).
+    /// Give up on a segment once this many of its steps have clamped at `min_dt`, instead of grinding on
+    /// to [`max_steps`](Self::max_steps) (#708, #1080 Part B).
     ///
-    /// A clamp is the solver saying "I cannot meet tolerance here and am advancing anyway";
-    /// once a segment has produced a handful of them it is stability-limited, and the
-    /// remaining thousands of steps buy nothing but wall time. Aborting freeze-pads the
-    /// segment's tail exactly as the existing unrecoverable-clamp break does — the result is
-    /// no more wrong than the ground-out one, it just costs less — and bumps
-    /// [`OdeSolverStats::stiff_aborted_segments`] so the fit's solver-diagnostics warning can
-    /// say so.
+    /// A clamp is the solver saying "I cannot meet tolerance here and am advancing anyway"; a segment
+    /// with a handful of them is stability-limited and the remaining thousands of steps buy only wall
+    /// time. Aborting freeze-pads the segment's tail as the existing unrecoverable-clamp break does (no
+    /// more wrong than the ground-out one, only cheaper) and bumps
+    /// [`OdeSolverStats::stiff_aborted_segments`] so the fit's solver-diagnostics warning can say so.
     ///
-    /// `None` (the default) grinds to `max_steps`, i.e. the pre-#1080 behaviour, bit for bit.
-    /// This is deliberately **not** on by default: an early abort trades a slow-but-eventually-
-    /// integrated segment for a freeze-padded one, which is a change to the objective, not
-    /// only to its cost.
+    /// `None` (the default) grinds to `max_steps`, the pre-#1080 behaviour bit for bit. Deliberately
+    /// **not** on by default: an early abort trades a slow-but-eventually-integrated segment for a
+    /// freeze-padded one, a change to the objective, not only its cost.
     ///
-    /// Independent of [`OdeMethod::Auto`]. Under `auto` an escalation that trips the budget is
-    /// discarded by the guard exactly as any other stalled escalation would be (the trigger is
-    /// [`OdeSolverStats::stiff_min_step_clamped_steps`]` > 0`, which an abort on a stiff
-    /// stepper has by construction) and the segment is re-solved explicitly.
-    ///
-    /// The budget is per *method*, not per segment: when [`auto_switch`](Self::auto_switch)
-    /// swaps the stepper part-way, the count starts again, because what it bounds is how long
-    /// one method may grind on a segment it cannot step, and the clamps behind the switch
-    /// measured the method that was replaced.
+    /// Independent of [`OdeMethod::Auto`]: under `auto` an escalation that trips the budget is discarded
+    /// by the guard like any other stalled escalation (the trigger is
+    /// [`OdeSolverStats::stiff_min_step_clamped_steps`]` > 0`, which an abort on a stiff stepper has by
+    /// construction) and the segment is re-solved explicitly. The budget is per *method*, not per
+    /// segment: when [`auto_switch`](Self::auto_switch) swaps the stepper part-way the count restarts,
+    /// since it bounds how long one method may grind on a segment it cannot step, and the clamps behind
+    /// the switch measured the replaced method.
     pub stiff_abort_after: Option<u32>,
     /// Let [`OdeMethod::Auto`] change stepper **inside** a segment, not only at its start
     /// (#1080 Part C). Default `true`; ignored under every named method, which is pinned.
@@ -371,20 +353,20 @@ impl OdeSolverOptions {
     /// stiffness probe and escalation guard included.
     pub(crate) fn for_integration(&self) -> Self {
         match self.method {
-            OdeMethod::Linear => Self {
-                method: OdeMethod::Auto,
-                ..*self
-            },
+            OdeMethod::Linear => Self { method: OdeMethod::Auto, ..*self },
             _ => *self,
         }
     }
 }
 
+/// The default `ode_reltol`.
+pub(crate) const DEFAULT_RELTOL: f64 = 1e-4;
+
 impl Default for OdeSolverOptions {
     fn default() -> Self {
         Self {
             abstol: 1e-6,
-            reltol: 1e-4,
+            reltol: DEFAULT_RELTOL,
             max_steps: 10000,
             initial_dt: 0.1,
             min_dt: 1e-12,
@@ -451,8 +433,7 @@ impl OdeSolverOverride {
                 value.map_or(Ok(()), |v| ode_tol_in_domain(name, v))?;
             }
             self.max_steps.map_or(Ok(()), ode_max_steps_in_domain)?;
-            self.stiff_abort_after
-                .map_or(Ok(()), ode_stiff_abort_after_in_domain)
+            self.stiff_abort_after.map_or(Ok(()), ode_stiff_abort_after_in_domain)
         };
         check().map_err(|e| e.to_string())
     }
@@ -487,32 +468,27 @@ impl OdeSolverOverride {
     }
 }
 
-// ── Where the armed override lives: one thread-local, and a pool that carries it ────────
+// ── Where the armed override lives: one thread-local, and a pool that carries it ──
 //
-// The override is *per fit*, and a fit is not one thread: the inner loop fans out over
-// subjects with rayon, so the workers doing the integrating have to see it too. Two shapes
-// were tried and both are wrong, which is why this one looks the way it does.
+// The override is *per fit*, and a fit is not one thread: the inner loop fans out over subjects
+// with rayon, so the workers doing the integrating must see it too. Two other shapes are wrong.
 //
-// A single process-global slot — the shape the inner-loop settings had until #426 —
-// cannot express "this fit's options" at all. `ferx-tools` runs `fit()` from a
-// `par_iter` over replicates and `api::pool` explicitly supports concurrent callers, so with
-// one slot a second fit's arming overwrites the first's, and a fit that expressed *no*
-// opinion (the default `FitOptions`, i.e. almost every fit in the process) pushes the slot
-// back to "nothing armed" while another fit is still running. Both directions silently return
-// a number computed at an accuracy nobody asked for, which is #1212 itself.
+// A single process-global slot (the inner-loop settings' shape until #426) cannot express "this
+// fit's options": `ferx-tools` runs `fit()` from a `par_iter` over replicates and `pool`
+// supports concurrent callers, so a second fit's arming overwrites the first's, and a fit that
+// expressed *no* opinion (almost every fit) pushes the slot back to "nothing armed" while another
+// fit still runs. Both directions silently return a number at an accuracy nobody asked for (#1212).
 //
-// A thread-local alone fixes the arming thread and leaves every worker reading whatever some
-// other fit published — the same defect, one thread over, and *not* bounded in the safe
-// direction: `ode_reltol` takes any positive value, a method-only override replaces no
-// tolerance at all, and `ode_max_steps` / `ode_stiff_abort_after` have no tighter/coarser
-// ordering to fall back on.
+// A thread-local alone fixes the arming thread and leaves every worker reading whatever some other
+// fit published: the same defect one thread over, and *not* bounded in the safe direction
+// (`ode_reltol` takes any positive value, a method-only override replaces no tolerance, and
+// `ode_max_steps` / `ode_stiff_abort_after` have no tighter/coarser ordering to fall back on).
 //
-// So the override is a thread-local, and a fit that has one **runs on a pool whose workers
-// were started with that same value already installed** (`api::pool::fit_scope_pool`, keyed by `api::pool::FitScope`).
-// A worker in that pool serves only fits carrying that override — the pool is keyed by it —
-// so "which fit am I serving?" has one answer per thread and no cross-fit read exists to be
-// wrong. A fit with no override keeps using the shared pool, whose workers never install one
-// and therefore integrate at the spec's baked options, whatever any other fit is doing.
+// So the override is a thread-local, and a fit that has one **runs on a pool whose workers were
+// started with that same value already installed** (`pool::fit_scope_pool`, keyed by
+// `pool::FitScope`). Such a worker serves only fits carrying that override, so "which fit am
+// I serving?" has one answer per thread. A fit with no override uses the shared pool, whose
+// workers never install one and integrate at the spec's baked options.
 
 thread_local! {
     /// The override in force on this thread: `None` outside a fit (and on every worker of the
@@ -537,6 +513,17 @@ pub(crate) fn effective_solver_options(baked: OdeSolverOptions) -> OdeSolverOpti
     }
 }
 
+/// The override in force on this thread (see `LOCAL_OVERRIDE`): what a compiled recording's
+/// ODE segment was recorded under, and must run under (#2786).
+///
+/// Canonical: "outside a fit" (`None`), "a fit with no opinion" (`Some(None)`) and an override
+/// with no field moved all integrate at the baked options, so all three read `None` here. A
+/// plan recorded on one and run on another (a shared-pool worker against the thread that
+/// armed an empty override) is the same plan, and must not be refused for it.
+pub(crate) fn current_ode_override() -> Option<OdeSolverOverride> {
+    LOCAL_OVERRIDE.get().flatten().filter(|ov| !ov.is_empty())
+}
+
 pub(crate) fn install_worker_ode_override(ov: OdeSolverOverride) {
     LOCAL_OVERRIDE.set(Some(Some(ov)));
 }
@@ -546,7 +533,7 @@ pub(crate) fn install_worker_ode_override(ov: OdeSolverOverride) {
 /// and an early `?` return out of the fit cannot leak the override into a later `predict`.
 ///
 /// Arming alone reaches only this thread. A caller whose work fans out over rayon must run
-/// that work through `api::pool::with_fit_scope`, which also puts it on a pool
+/// that work through `pool::with_fit_scope`, which also puts it on a pool
 /// whose workers carry the same value.
 #[must_use = "the override is disarmed as soon as this guard drops"]
 pub(crate) struct OdeSolverOverrideGuard {
@@ -643,8 +630,8 @@ pub struct OdeSolverStats {
     /// Integrations whose stepper was changed **in place** part-way through, because a
     /// mid-segment re-probe disagreed with the verdict the segment started on (#1080 Part C).
     ///
-    /// One per segment, not per switch — a segment that escalated and later came back down
-    /// counts once. A non-zero value says the segment's stiffness changed while it was being
+    /// The switch is one-way — explicit to stiff, never back (#2845) — so a segment switches at
+    /// most once and this counts escalations reached mid-segment. A non-zero value says the segment's stiffness changed while it was being
     /// integrated, which is the ordinary shape of a binding model after a dose (the fast mode
     /// `KON · C · R` does not exist until drug and target are both present) rather than a
     /// problem in itself. It matters for reading the other counters: the steps before a switch
@@ -668,7 +655,7 @@ pub struct OdeSolverStats {
     /// it can only ever be non-zero on a **dual** instantiation, because `f64` carries no
     /// jets to check ([`crate::sens::num::PkNum::jets_finite`] is `true` for it). So a
     /// segment counted here was kept by the `f64` prediction solve and discarded by the
-    /// `Dual1`/`Dual2` sensitivity solve — the one place the two deliberately part company.
+    /// `Dual2`/`Dual2` sensitivity solve — the one place the two deliberately part company.
     /// See the escalation guard for why that asymmetry is the right trade.
     ///
     /// Non-zero means the fit's *gradient* would otherwise have been `NaN`/`inf` on those
@@ -689,25 +676,21 @@ pub struct OdeSolverStats {
     /// takes no stats, so a failure on the event-time path (TTE / adaptive dosing) is not
     /// counted here and a zero is not by itself proof that every solve in the fit was clean.
     pub auto_fallback_failed: usize,
-    /// Integration attempts that stopped before reaching the end of their segment and
-    /// freeze-padded the remaining output times with the last state — or, when the stop was on
-    /// a state that had gone non-finite, padded them with `NaN`; those are also counted in
-    /// [`diverged_segments`](Self::diverged_segments) (#1539).
+    /// Integration attempts that stopped before reaching the end of their segment and freeze-padded the
+    /// remaining output times with the last state (or with `NaN` when the stop was on a state that had
+    /// gone non-finite; those are also in [`diverged_segments`](Self::diverged_segments), #1539).
     ///
-    /// This counts attempts, including stiff attempts the `auto` guard later discarded.
-    /// Subtract [`discarded_unfinished_segments`](Self::discarded_unfinished_segments) to
-    /// obtain the number of unfinished trajectories the caller actually received.
+    /// This counts attempts, including stiff attempts the `auto` guard later discarded; subtract
+    /// [`discarded_unfinished_segments`](Self::discarded_unfinished_segments) for the unfinished
+    /// trajectories the caller received.
     ///
-    /// A roll-up, not a disjoint category. Every segment counted by
-    /// [`stiff_aborted_segments`](Self::stiff_aborted_segments) is by construction also counted
-    /// here (the budgeted abort only fires while `t < tf`), as is every segment that stopped
-    /// because its stepper could not form a step at `min_dt`. Do not add this to those
-    /// counters; the fit's `ode_solver` warning subtracts the abandoned ones before reporting
-    /// the rest, so its clauses stay disjoint. What is left over after that subtraction is
-    /// dominated by segments that exhausted [`OdeSolverOptions::max_steps`].
-    ///
-    /// It is a floor, not a total: [`solve_ode_until_threshold`] takes no stats, so segments
-    /// integrated on the event-time path (TTE / adaptive dosing) are not counted here.
+    /// A roll-up, not a disjoint category: every segment in
+    /// [`stiff_aborted_segments`](Self::stiff_aborted_segments) is also counted here (the budgeted abort
+    /// only fires while `t < tf`), as is every segment that stopped because its stepper could not form
+    /// a step at `min_dt`. Do not add this to those counters; the fit's `ode_solver` warning subtracts
+    /// the abandoned ones first so its clauses stay disjoint. What is left is dominated by segments
+    /// that exhausted [`OdeSolverOptions::max_steps`]. A floor, not a total: [`solve_ode_until_threshold`]
+    /// takes no stats, so event-time segments (TTE / adaptive dosing) are not counted.
     pub unfinished_segments: usize,
     /// Integrations abandoned early because their min-`dt` clamps crossed
     /// [`OdeSolverOptions::stiff_abort_after`] (#708, #1080 Part B).
@@ -741,63 +724,42 @@ pub struct OdeSolverStats {
     /// Of [`unfinished_segments`](Self::unfinished_segments), the attempts discarded by the
     /// `auto` escalation guard before it re-solved the segment explicitly.
     pub discarded_unfinished_segments: usize,
-    /// Engine walks abandoned **before integrating** because their timeline could not be
-    /// ordered — a `NaN`/`inf` dose time, lagtime, route lag or infusion duration
-    /// (`ode::predictions::timeline_has_non_finite`, #1189).
+    /// Engine walks abandoned **before integrating** because their timeline could not be ordered: a
+    /// `NaN`/`inf` dose time, lagtime, route lag or infusion duration
+    /// (`ode::predictions::times_have_non_finite`, #1189).
     ///
-    /// The odd one out, and deliberately: every other counter here reports work that *happened*,
-    /// so an abandoned walk leaves all of them at zero. That reading is not distinguishable from
-    /// a subject there was nothing to integrate for — measured on one model in a
-    /// `SolverStatsScope`, a normal subject read `attempted/accepted/rejected = 7/7/0` while a
-    /// non-finite timeline, a subject with no records, and a subject with a single observation at
-    /// `t = 0` all read `0/0/0`, returning `[NaN, NaN, NaN, NaN]`, `[]` and `[0.0]` respectively
-    /// (#1234). This counter is what separates the first of those three from the other two.
+    /// The odd one out, deliberately: every other counter reports work that *happened*, so an abandoned
+    /// walk leaves all at zero, which is indistinguishable from a subject with nothing to integrate.
+    /// Measured on one model in a `SolverStatsScope`, a normal subject read `attempted/accepted/rejected
+    /// = 7/7/0` while a non-finite timeline, a subject with no records, and a subject with a single
+    /// observation at `t = 0` all read `0/0/0`, returning `[NaN, NaN, NaN, NaN]`, `[]` and `[0.0]`
+    /// (#1234). This counter separates the first from the other two.
     ///
-    /// Counted **once per abandoned walk**, not per subject and not per segment — the honest
-    /// count of trajectories that were never integrated. A post-fit sweep drives more than one
-    /// engine over the same subject, so one bad subject contributes more than one: measured at
-    /// **3** on a plain two-subject FOCEI fit (`ode_predictions` twice,
-    /// `ode_predictions_with_states` once). Zero on every well-formed fit, so any non-zero value
-    /// means some subject's predictions are `NaN` by construction.
+    /// Counted **once per abandoned walk**, not per subject or segment. A post-fit sweep drives more than
+    /// one engine over the same subject, so one bad subject contributes more than one (measured **3** on
+    /// a plain two-subject FOCEI fit: `ode_predictions` twice, `ode_predictions_with_states` once). Zero
+    /// on every well-formed fit, so any non-zero value means some subject's predictions are `NaN` by
+    /// construction.
     ///
-    /// Recorded on all eight `f64` engine sites, through
-    /// `ode::predictions::abandon_non_finite_timeline` — the predicate and this counter are one
-    /// call, so a ninth guard cannot be written that detects an unorderable timeline without
-    /// reporting it (pinned by
-    /// `the_bare_timeline_predicates_are_not_called_outside_this_guard`). The eight are the four
-    /// dense / event-driven prediction walks, the adaptive driver and its frozen replay, the EKF
+    /// Recorded on all eight `f64` engine sites through `ode::predictions::abandon_non_finite_timeline`
+    /// (predicate and counter are one call, so a ninth guard cannot detect an unorderable timeline
+    /// without reporting it; pinned by `the_bare_timeline_predicates_are_not_called_outside_this_guard`):
+    /// the four dense / event-driven prediction walks, the adaptive driver and its frozen replay, the EKF
     /// walk, and `ode_solve_until_chz_threshold`'s event-time solve.
     ///
-    /// **All eight fire in production as of #1304.** They did not before it: outside tests,
-    /// `SolverStatsScope::enter` appeared in exactly two places, both reached only from
-    /// `fit()`'s post-fit pass, so the adaptive driver, its frozen replay and the CHZ
-    /// event-time solve — reached only under `simulate()` / `simulate_adaptive()` — recorded
-    /// into an inactive sink and contributed nothing to any warning. They carried the recorder
-    /// so that wiring a scope onto those paths would be a small change rather than a re-audit,
-    /// which is what it turned out to be. `api::predict_diag`, `api::simulate_with_options_diag`
-    /// and `api::simulate_adaptive` now open one (through `api::postfit::solver_stats_scope`,
-    /// the single gate), so this counter reaches a user on every entry point that has a
-    /// warnings channel to carry it.
-    ///
-    /// The CHZ site was never "the one silent hole" it was described as before that correction:
-    /// its sole production caller (`survival::draw_ode_tte_latent`) turns `SolveFailed` into a
-    /// per-subject `W_TTE_SOLVE_FAILED` warning naming the cause (#2087), on a channel of its
-    /// own.
-    ///
-    /// What is still true of that site is narrower and lives in the *step* counters, not this
-    /// one: `ode_solve_until_chz_threshold` runs on `solve_ode_until_threshold`, its own driver,
-    /// which never tees into `STATS_SINK`. So with a scope open its `attempted_steps` read `0`
-    /// on a solve that crossed the threshold normally (measured, #1304 item 3), and on that
-    /// engine the step counters cannot serve as the "did anything integrate" discriminator they
-    /// are elsewhere. This counter is recorded directly by the guard, not through the driver,
-    /// so it is unaffected. Teeing that driver is #1304's remaining item.
-    ///
-    /// The two analytic-sensitivity walks (`sens::ode_provider`) carry the same predicate and
-    /// deliberately do **not** bump this: their sweep is collected in its own scope from which
-    /// `fit_inner` copies exactly one field
-    /// ([`auto_stiff_rejected_jets`](Self::auto_stiff_rejected_jets)), so a gradient-solve event
-    /// deposited here would either be discarded or — if that copy were widened — fire a warning
-    /// clause about predictions.
+    /// **All eight fire in production as of #1304.** Before it `SolverStatsScope::enter` appeared outside
+    /// tests only in `fit()`'s post-fit pass, so the adaptive driver, its replay and the CHZ solve
+    /// (reached only under `simulate()` / `simulate_adaptive()`) recorded into an inactive sink.
+    /// `api::predict_diag`, `api::simulate_with_options_diag` and `api::simulate_adaptive` now open a scope
+    /// (through `api::postfit::solver_stats_scope`, the single gate), so this counter reaches a user on
+    /// every entry point with a warnings channel. The CHZ site was never "the one silent hole": its sole
+    /// production caller (`survival::draw_ode_tte_latent`) turns `SolveFailed` into a per-subject
+    /// `W_TTE_SOLVE_FAILED` warning (#2087). What is still true is narrower and lives in the *step*
+    /// counters: `ode_solve_until_chz_threshold` runs on `solve_ode_until_threshold`, which never tees
+    /// into `STATS_SINK`, so with a scope open its `attempted_steps` read `0` on a solve that crossed the
+    /// threshold normally (#1304 item 3, whose teeing is the remaining item), and the step counters cannot
+    /// serve as the "did anything integrate" discriminator there. This counter is recorded by the guard
+    /// directly and is unaffected.
     pub abandoned_non_finite_timeline: usize,
     /// Segments whose integration stopped short **because a state went non-finite** — the
     /// right-hand side diverged — so the output times it did not reach were padded with `NaN`
@@ -845,6 +807,17 @@ impl OdeSolverStats {
         } else {
             self.rejected_steps += 1;
         }
+    }
+
+    /// Steps force-accepted at `min_dt` over the error test on trajectories the caller
+    /// received: a clamp in an `auto` attempt the guard discarded is not one.
+    pub(crate) fn kept_clamped_steps(&self) -> usize {
+        self.min_step_clamped_steps.saturating_sub(self.discarded_clamped_steps)
+    }
+
+    /// Unfinished segments among the trajectories the caller received.
+    pub(crate) fn kept_unfinished_segments(&self) -> usize {
+        self.unfinished_segments.saturating_sub(self.discarded_unfinished_segments)
     }
 
     /// Accumulate another integration's counters into these, for a caller that splits one
@@ -904,6 +877,140 @@ impl OdeSolverStats {
     }
 }
 
+/// A right-hand side over a number type, time included: `f(u, params, t, du)`. Time is a `T`
+/// so a recording type (#2786) can carry a step's stage times as inputs of the code it records;
+/// at `T = f64` it is the `f64` right-hand side, unchanged.
+pub(crate) type RhsG<'a, T> = dyn Fn(&[T], &[T], T, &mut [T]) + 'a;
+
+/// A generic right-hand side from a public `f64`-time one: time handed in by value.
+pub(crate) fn rhs_of_f64_time<'a, T: PkNum>(
+    f: &'a dyn Fn(&[T], &[T], f64, &mut [T]),
+) -> impl Fn(&[T], &[T], T, &mut [T]) + 'a {
+    // Only the public `f64`-time entry points wrap a closure this way, at a time the driver
+    // builds with `T::from_f64`; a recording's own bodies use the generic `RhsG` directly.
+    // value-read-ok: constant time at every wrapped call, so `plain` never refuses it
+    move |u, p, t, du| f(u, p, t.plain(), du)
+}
+
+/// A step attempt's clock: its start `t` and size `dt` as `f64`, what every decision reads,
+/// and as `T`, what the stage arithmetic reads — constants for a number type, a recording
+/// type's inputs for the step it records (#2786). Each helper is the `f64` expression the
+/// steppers have always formed, so a number type's stages are unchanged bit for bit; a
+/// recording type forms the same operations on its inputs.
+#[derive(Clone, Copy)]
+pub(crate) struct StepClock<T> {
+    pub(crate) t: f64,
+    pub(crate) dt: f64,
+    pub(crate) ts: T,
+    pub(crate) dts: T,
+}
+
+impl<T: PkNum> StepClock<T> {
+    #[inline]
+    pub(crate) fn new(t: f64, dt: f64) -> Self {
+        StepClock { t, dt, ts: T::from_f64(t), dts: T::from_f64(dt) }
+    }
+    /// The step's start time.
+    #[inline]
+    pub(crate) fn start(&self) -> T {
+        if T::RECORDS_BRANCHES {
+            self.ts
+        } else {
+            T::from_f64(self.t)
+        }
+    }
+    /// `t + c·dt`.
+    #[inline]
+    pub(crate) fn at(&self, c: f64) -> T {
+        if T::RECORDS_BRANCHES {
+            self.ts + T::from_f64(c) * self.dts
+        } else {
+            T::from_f64(self.t + c * self.dt)
+        }
+    }
+    /// `t + dt`.
+    #[inline]
+    pub(crate) fn end(&self) -> T {
+        if T::RECORDS_BRANCHES {
+            self.ts + self.dts
+        } else {
+            T::from_f64(self.t + self.dt)
+        }
+    }
+    /// `t + x`, `x` an `f64` offset known only as a value (a finite-difference step).
+    #[inline]
+    pub(crate) fn shifted(&self, x: T, xf: f64) -> T {
+        if T::RECORDS_BRANCHES {
+            self.ts + x
+        } else {
+            T::from_f64(self.t + xf)
+        }
+    }
+    /// `dt`.
+    #[inline]
+    pub(crate) fn h(&self) -> T {
+        if T::RECORDS_BRANCHES {
+            self.dts
+        } else {
+            T::from_f64(self.dt)
+        }
+    }
+    /// `dt·c`.
+    #[inline]
+    pub(crate) fn dt_times(&self, c: f64) -> T {
+        if T::RECORDS_BRANCHES {
+            self.dts * T::from_f64(c)
+        } else {
+            T::from_f64(self.dt * c)
+        }
+    }
+    /// `c·dt`.
+    #[inline]
+    pub(crate) fn times_dt(&self, c: f64) -> T {
+        if T::RECORDS_BRANCHES {
+            T::from_f64(c) * self.dts
+        } else {
+            T::from_f64(c * self.dt)
+        }
+    }
+    /// `c / dt`.
+    #[inline]
+    pub(crate) fn over_dt(&self, c: f64) -> T {
+        if T::RECORDS_BRANCHES {
+            T::from_f64(c) / self.dts
+        } else {
+            T::from_f64(c / self.dt)
+        }
+    }
+    /// `dt / c`.
+    #[inline]
+    pub(crate) fn dt_over(&self, c: f64) -> T {
+        if T::RECORDS_BRANCHES {
+            self.dts / T::from_f64(c)
+        } else {
+            T::from_f64(self.dt / c)
+        }
+    }
+    /// `1 / (c·dt)`.
+    #[inline]
+    pub(crate) fn inv_times_dt(&self, c: f64) -> T {
+        if T::RECORDS_BRANCHES {
+            T::from_f64(1.0) / (T::from_f64(c) * self.dts)
+        } else {
+            T::from_f64(1.0 / (c * self.dt))
+        }
+    }
+    /// `u + dt·(Σ cⱼ·kⱼ)`, summed left to right: an explicit RK stage combination.
+    #[inline]
+    pub(crate) fn lincomb(&self, u: T, cs: &[f64], ks: &[T]) -> T {
+        let mut acc = T::from_f64(cs[0]) * ks[0];
+        for j in 1..cs.len() {
+            acc = acc + T::from_f64(cs[j]) * ks[j];
+        }
+        u + self.h() * acc
+    }
+}
+
 /// The one thing a method has to provide; everything else about integrating is shared.
 ///
 /// A stepper owns its stage workspace and knows how to (a) attempt a step and score it, and
@@ -922,12 +1029,7 @@ pub(crate) trait Stepper<T: PkNum> {
     /// scored at all. On return [`u_new`](Stepper::u_new) and
     /// [`interpolate_component`](Stepper::interpolate_component) describe this attempt.
     fn attempt(
-        &mut self,
-        rhs: &dyn Fn(&[T], &[T], f64, &mut [T]),
-        u: &[T],
-        params: &[T],
-        t: f64,
-        dt: f64,
+        &mut self, rhs: &RhsG<'_, T>, u: &[T], params: &[T], t: f64, dt: f64,
         opts: &OdeSolverOptions,
     ) -> f64;
 
@@ -945,8 +1047,7 @@ pub(crate) trait Stepper<T: PkNum> {
     /// Hook fired once the driver commits a step (RK45 carries `k7` into the next `k1`).
     fn on_accept(&mut self);
 
-    /// Hook fired when the driver rejects the last attempt. A taping numeric type uses it to
-    /// drop the rejected attempt's records ([`PkNum::tape_rollback`]); no-op otherwise.
+    /// Hook fired when the driver rejects the last attempt; no-op by default.
     fn on_reject(&mut self) {}
 
     /// I-controller exponent `1/(p̂+1)` for this method's embedded pair.
@@ -971,6 +1072,456 @@ pub(crate) trait Stepper<T: PkNum> {
     fn stiffness_indicator(&self, _dt: f64) -> Option<f64> {
         None
     }
+
+    /// [`Self::attempt`] with the right-hand side's native calls already bound to this
+    /// integration's parameters ([`super::predictions::DirectStep::bind`]): the same values, for
+    /// a stepper that can make use of it. Any other stepper takes [`Self::attempt`].
+    #[allow(clippy::too_many_arguments)]
+    fn attempt_bound(
+        &mut self, _bound: &super::predictions::BoundStep<'_>, rhs: &RhsG<'_, T>, u: &[T],
+        params: &[T], t: f64, dt: f64, opts: &OdeSolverOptions,
+    ) -> f64 {
+        self.attempt(rhs, u, params, t, dt, opts)
+    }
+
+    /// The consecutive attempts of [`plain_attempts`], monomorphised per stepper so the whole
+    /// loop sees the concrete step code.
+    fn burst(&mut self, c: &mut Burst<'_, T>) -> Option<(f64, f64)> {
+        plain_attempts(self, c)
+    }
+}
+
+/// A compiled recording's ODE runtime op (#2786) runs the drivers below at `T = f64` over its
+/// own steppers, which carry every derivative lane of the state beside its value: while one is
+/// set on this thread, [`make_stepper`] asks it for the stepper, and the dense driver reports
+/// each point it records so the op can take that point's lanes.
+pub(crate) trait LaneHook {
+    /// The stepper for `method` over `n` states.
+    fn stepper(&self, n: usize, method: OdeMethod) -> Box<dyn Stepper<f64>>;
+    /// A solve starts (again) from the segment's initial state.
+    fn begin(&self);
+    /// The current state was recorded: into the `saveat` list (`soft = false`) or the
+    /// `interp_at` list.
+    fn point(&self, soft: bool);
+    /// An `interp_at` point read off the step just accepted, at `theta` of `dt`.
+    fn interp(&self, theta: f64, dt: f64, i_state: usize);
+    /// The interpolated point's state is complete (every component read).
+    fn interp_done(&self);
+    /// A point the solve did not reach, padded with the last state (`NaN` lanes when diverged).
+    fn tail(&self, soft: bool, diverged: bool);
+    /// How many moving switches the segment watches (#2649).
+    fn switches(&self) -> usize;
+    /// Steps from here on integrate with switch `k` forced to the arm of its side `pos`
+    /// (`Some((k, pos))`), or as the model is written (`None`).
+    fn force(&self, arm: Option<(usize, bool)>);
+    /// The switch functions at `(u, t)`, on values.
+    fn switch_g(&self, u: &[f64], t: f64, out: &mut [f64]);
+    /// The state crossed switch `k` at the current time `t`, from the side where its function
+    /// is positive when `pos`: apply the sensitivity jump to every lane of the state.
+    fn jump(&self, k: usize, pos: bool, t: f64);
+}
+
+thread_local! {
+    /// How many moving switches the last right-hand side evaluated on this thread has
+    /// (`note_switches`); never written by a model without any.
+    static SWITCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A model's right-hand side with `k` moving switches (#2649) says so at each evaluation, so an
+/// integration of it, whatever wraps the model's closure, knows to watch them.
+pub(crate) fn note_switches(k: usize) {
+    SWITCHES.with(|c| c.set(k));
+}
+
+/// What [`note_switches`] said since the last call, which clears it.
+pub(crate) fn take_switches() -> usize {
+    SWITCHES.with(|c| c.replace(0))
+}
+
+/// Whether switch function value `g` is on the side where it is positive. The driver's
+/// verdict, shared by the jump: `l ? r` and `l − r > 0` agree on every finite pair but where
+/// `l = r` exactly, a measure-zero set the forced arms in the jump do not depend on.
+#[inline]
+fn switch_side(g: f64) -> bool {
+    g > 0.0
+}
+
+/// The moving switches of one segment at `T = f64` (#2649): their functions, by the lane hook
+/// of a recorded segment or the model's own switch program through `rhs`.
+struct Switches<'a, 'r, T: PkNum> {
+    k: usize,
+    n: usize,
+    hook: Option<std::rc::Rc<dyn LaneHook>>,
+    rhs: &'a RhsG<'r, T>,
+    params: &'a [T],
+    ue: Vec<T>,
+    du: Vec<T>,
+}
+
+impl<T: PkNum> Switches<'_, '_, T> {
+    /// The functions at `(u, t)`.
+    /// Non-recording: the adaptive driver decides on the value lane. A recording type never reaches it: `T::ode_segment` records the segment as a loop call (the f64 driver runs at run time) and returns before this code, except after the recording has already failed.
+    fn g(&mut self, u: &[T], t: f64) -> Vec<f64> {
+        let (n, k) = (self.n, self.k);
+        let mut out = vec![0.0; k];
+        if let Some(h) = &self.hook {
+            let uv: Vec<f64> = u.iter().map(|x| x.plain()).collect();
+            h.switch_g(&uv, t, &mut out);
+            return out;
+        }
+        self.ue.clear();
+        self.ue.extend_from_slice(&u[..n]);
+        self.ue.resize(n + k, T::from_f64(0.0));
+        self.du.clear();
+        self.du.resize(n + k, T::from_f64(0.0));
+        (self.rhs)(&self.ue, self.params, T::from_f64(t), &mut self.du);
+        for (o, d) in out.iter_mut().zip(&self.du[n..]) {
+            *o = d.plain();
+        }
+        out
+    }
+}
+
+/// How close, in units of `EPSILON·(|t| + h)`, [`locate_switch`] brackets a crossing.
+const SWITCH_LOCATE_ULPS: f64 = 64.0;
+/// Most attempts [`locate_switch`] makes per switch; Illinois needs about ten.
+const SWITCH_LOCATE_MAX: usize = 100;
+
+/// Where the step from `(u, t)` over `h` first crosses a moving switch, given that switch `k`
+/// changed side over it (`g_old` at its start, `g_hi` at its end): Illinois on
+/// `φ(θ) = g_k(step(u, t, θ·h))`, each value a real attempt of `stepper`, so the step it ends
+/// with lands on the far side of the crossing, where the right-hand side takes the other arm.
+/// A second switch that crossed before the bracket's far end is located instead, in what is
+/// left. Every attempt forces the located switch's arm before the crossing in all its stages
+/// ([`Switches::forced_attempt`]), so the step that ends there is a flow of that arm alone.
+/// Returns `θ`, the switch, its functions at the end, and the error of the attempt the stepper
+/// now holds, which is the forced attempt to `θ·h`.
+#[allow(clippy::too_many_arguments)]
+fn locate_switch<T: PkNum>(
+    stepper: &mut dyn Stepper<T>, sw: &mut Switches<'_, '_, T>, (u, t, h): (&[T], f64, f64),
+    g_old: &[f64], mut g_hi: Vec<f64>, mut k: usize, opts: &OdeSolverOptions,
+) -> (f64, usize, Vec<f64>, Option<f64>) {
+    let tol = SWITCH_LOCATE_ULPS * f64::EPSILON * (t.abs() + h);
+    let mut hi = 1.0_f64;
+    let mut err = None;
+    let mut at_hi = true;
+    for _ in 0..=g_old.len() {
+        let (mut lo, mut flo, mut fhi, mut side) = (0.0_f64, g_old[k], g_hi[k], 0i8);
+        for _ in 0..SWITCH_LOCATE_MAX {
+            if (hi - lo) * h <= tol {
+                break;
+            }
+            let mut th = lo + (hi - lo) * (flo / (flo - fhi));
+            if !(th > lo && th < hi) {
+                th = 0.5 * (lo + hi);
+            }
+            if !(th > lo && th < hi) {
+                break;
+            }
+            let e = sw.forced_attempt(stepper, u, t, th * h, (k, switch_side(g_old[k])), opts);
+            let g = sw.g(stepper.u_new(), t + th * h);
+            if switch_side(g[k]) == switch_side(g_old[k]) {
+                (lo, flo) = (th, g[k]);
+                if side < 0 {
+                    fhi *= 0.5;
+                }
+                side = -1;
+                at_hi = false;
+            } else {
+                (hi, fhi) = (th, g[k]);
+                if side > 0 {
+                    flo *= 0.5;
+                }
+                side = 1;
+                at_hi = true;
+                err = Some(e);
+                g_hi = g;
+            }
+        }
+        match crossed(g_old, &g_hi, Some(k)) {
+            Some(j) => k = j,
+            None => break,
+        }
+    }
+    if !at_hi || err.is_none() {
+        err = Some(sw.forced_attempt(stepper, u, t, hi * h, (k, switch_side(g_old[k])), opts));
+    }
+    (hi, k, g_hi, err)
+}
+
+/// The bias that forces a switch's arm in the switch program (`ode_switch::instrument`): past
+/// any switch function's value, so `g + B` and `g − B` have the sign of `B`.
+pub(crate) const SWITCH_FORCE: f64 = 1e300;
+
+impl<T: PkNum> Switches<'_, '_, T> {
+    /// `stepper`'s attempt from `(u, t)` over `dt` with switch `k` forced to the arm of its
+    /// side `pos` in every stage, so a step that ends on a crossing integrates the field
+    /// before it throughout, whichever side its last stages land on.
+    #[allow(clippy::too_many_arguments)]
+    fn forced_attempt(
+        &self, stepper: &mut dyn Stepper<T>, u: &[T], t: f64, dt: f64, (k, pos): (usize, bool),
+        opts: &OdeSolverOptions,
+    ) -> f64 {
+        if let Some(h) = &self.hook {
+            h.force(Some((k, pos)));
+            let e = stepper.attempt(self.rhs, u, self.params, t, dt, opts);
+            h.force(None);
+            return e;
+        }
+        let (n, kk, rhs) = (self.n, self.k, self.rhs);
+        let bias = T::from_f64(if pos { SWITCH_FORCE } else { -SWITCH_FORCE });
+        let forced = move |x: &[T], p: &[T], tt: T, du: &mut [T]| {
+            let zero = T::from_f64(0.0);
+            let mut ue = x[..n].to_vec();
+            ue.resize(n + kk, zero);
+            ue[n + k] = bias;
+            let mut d = vec![zero; n + kk];
+            rhs(&ue, p, tt, &mut d);
+            du[..n].copy_from_slice(&d[..n]);
+        };
+        stepper.attempt(&forced, u, self.params, t, dt, opts)
+    }
+}
+
+/// The first switch other than `skip` whose side differs between `a` and `b`, both finite.
+fn crossed(a: &[f64], b: &[f64], skip: Option<usize>) -> Option<usize> {
+    (0..a.len()).find(|&j| {
+        Some(j) != skip
+            && a[j].is_finite()
+            && b[j].is_finite()
+            && switch_side(a[j]) != switch_side(b[j])
+    })
+}
+
+thread_local! {
+    static LANE_HOOK: std::cell::RefCell<Option<std::rc::Rc<dyn LaneHook>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `hook` serving this thread's `f64` drivers.
+pub(crate) fn with_lane_hook<R>(hook: std::rc::Rc<dyn LaneHook>, f: impl FnOnce() -> R) -> R {
+    /// Restores the previous hook on drop, so a panic in `f` does not leave this thread (a
+    /// persistent rayon worker, or R's main thread under a caught panic) serving a dead
+    /// operation's stepper.
+    struct Restore(Option<std::rc::Rc<dyn LaneHook>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            LANE_HOOK.with(|h| *h.borrow_mut() = prev);
+        }
+    }
+    let _restore = Restore(LANE_HOOK.with(|h| h.replace(Some(hook))));
+    f()
+}
+
+/// The hook serving this thread's drivers at `T = f64`, if any.
+#[inline]
+fn lane_hook<T: PkNum>() -> Option<std::rc::Rc<dyn LaneHook>> {
+    if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() {
+        return None;
+    }
+    LANE_HOOK.with(|h| h.borrow().clone())
+}
+
+/// A stepper's step as code a recording type records, and as the state its value shadows
+/// carry (#2786). A step is a *start* (what the step start needs once per `(u, t)`: RK45's
+/// `k1`, a Rosenbrock Jacobian) and a *step* over `dt`; each reads `u`, the clock and the
+/// carried state, and writes the carried state, with no decision of its own — every decision
+/// stays in the driver, on values.
+pub(crate) trait StepBody<T: PkNum>: Stepper<T> {
+    /// Compute the step start.
+    fn start(&mut self, rhs: &RhsG<'_, T>, u: &[T], params: &[T], clock: &StepClock<T>);
+    /// The step's stages over `clock` (the start computed): no error norm.
+    fn step(&mut self, rhs: &RhsG<'_, T>, u: &[T], params: &[T], clock: &StepClock<T>);
+    /// The state the start and the step write, in a fixed order, into `out`.
+    fn carried_into(&self, out: &mut Vec<T>);
+    /// Set the carried state, the start included.
+    fn set_carried(&mut self, v: &[T]);
+}
+
+/// A carried state ([`StepBody::carried_into`]'s order) read in place at a stride: component
+/// `j` at `v[j * s]` — one lane of a compiled run's slot buffer, whose lanes are contiguous per
+/// slot (#2786).
+#[derive(Clone, Copy)]
+pub(crate) struct Carried<'a> {
+    v: &'a [f64],
+    s: usize,
+}
+
+impl<'a> Carried<'a> {
+    pub(crate) fn new(v: &'a [f64], s: usize) -> Self {
+        Carried { v, s }
+    }
+    #[inline(always)]
+    fn at(&self, j: usize) -> f64 {
+        self.v[j * self.s]
+    }
+}
+
+/// What the driver reads off a [`StepBody`]'s carried state — the error norm, `u_new`, the
+/// continuous extension, the stiffness indicator, usability — computed straight from a
+/// [`Carried`] view by the same definitions the steppers' own reads call. A compiled run
+/// (#2786) decides on its value lane with these: no value stepper shadows its lanes.
+#[derive(Clone, Copy)]
+pub(crate) enum CarriedLayout {
+    Rk45 { n: usize },
+    Erk { n: usize, tab: &'static super::explicit_rk::ErkTableau, dense: bool },
+    Ros { n: usize, method: OdeMethod },
+}
+
+impl CarriedLayout {
+    /// The layout [`make_step_body`]`(n, method)` carries, `dense` its
+    /// [`Stepper::set_dense_required`].
+    pub(crate) fn of(n: usize, method: OdeMethod, dense: bool) -> Self {
+        match method {
+            OdeMethod::Vern7 => CarriedLayout::Erk { n, tab: &super::explicit_rk::VERN7, dense },
+            OdeMethod::Rosenbrock23 | OdeMethod::Rodas4 | OdeMethod::Rodas5P => {
+                CarriedLayout::Ros { n, method }
+            }
+            OdeMethod::Rk45 | OdeMethod::Auto | OdeMethod::Linear => CarriedLayout::Rk45 { n },
+        }
+    }
+    /// Where [`Stepper::u_new`] starts (its `n` components are contiguous).
+    pub(crate) fn u_new_at(&self) -> usize {
+        match *self {
+            CarriedLayout::Rk45 { n } => 8 * n,
+            CarriedLayout::Erk { n, tab, .. } => super::explicit_rk::erk_u_new_at(n, tab),
+            CarriedLayout::Ros { n, .. } => super::rosenbrock::ros_u_new_at(n),
+        }
+    }
+    /// The error norm of the last attempt, on values (`∞` for an unusable one).
+    pub(crate) fn err(&self, c: Carried<'_>, u: &[f64], dt: f64, opts: &OdeSolverOptions) -> f64 {
+        match *self {
+            CarriedLayout::Rk45 { n } => {
+                rk45_err_norm(n, |b, i| c.at(b * n + i), |i| u[i], dt, opts)
+            }
+            CarriedLayout::Erk { n, tab, .. } => {
+                let un = self.u_new_at();
+                super::explicit_rk::erk_err_norm(
+                    n,
+                    tab,
+                    |b, i| c.at(b * n + i),
+                    |i| c.at(un + i),
+                    |i| u[i],
+                    dt,
+                    opts,
+                )
+            }
+            CarriedLayout::Ros { n, .. } => {
+                if !self.usable(c) {
+                    return f64::INFINITY;
+                }
+                let un = self.u_new_at();
+                super::rosenbrock::ros_err_norm(
+                    n,
+                    |i| c.at(un + i),
+                    |i| c.at(un + n + i),
+                    |i| u[i],
+                    opts,
+                )
+            }
+        }
+    }
+    /// [`Stepper::attempt_usable`].
+    pub(crate) fn usable(&self, c: Carried<'_>) -> bool {
+        match *self {
+            CarriedLayout::Ros { n, method } => {
+                c.at(super::rosenbrock::ros_usable_at(n, method)) == 1.0
+            }
+            _ => true,
+        }
+    }
+    /// [`Stepper::interpolate_component`], `u_old_i` the component's start value.
+    pub(crate) fn interp(
+        &self, c: Carried<'_>, theta: f64, u_old_i: f64, dt: f64, i: usize,
+    ) -> f64 {
+        match *self {
+            CarriedLayout::Rk45 { n } => {
+                hermite_g(theta, dt, u_old_i, c.at(i), c.at(8 * n + i), c.at(6 * n + i))
+            }
+            CarriedLayout::Erk { n, tab, .. } => {
+                super::explicit_rk::erk_interp(tab, |b, i| c.at(b * n + i), theta, u_old_i, dt, i)
+            }
+            CarriedLayout::Ros { n, method } => {
+                // The stages follow `u_new` and `err`.
+                let un = self.u_new_at();
+                super::rosenbrock::ros_interp(
+                    method,
+                    |j| c.at(un + 2 * n + j * n + i),
+                    theta,
+                    u_old_i,
+                    c.at(un + i),
+                    dt,
+                )
+            }
+        }
+    }
+    /// [`Stepper::stiffness_indicator`].
+    pub(crate) fn stiffness(&self, c: Carried<'_>, dt: f64) -> Option<f64> {
+        match *self {
+            CarriedLayout::Rk45 { n } => rk45_stiffness(n, |b, i| c.at(b * n + i), dt),
+            CarriedLayout::Erk { .. } | CarriedLayout::Ros { .. } => None,
+        }
+    }
+    /// [`Stepper::err_exp`].
+    pub(crate) fn err_exp(&self) -> f64 {
+        match *self {
+            CarriedLayout::Rk45 { .. } => RK45_ERR_EXP,
+            CarriedLayout::Erk { tab, .. } => tab.err_exp(),
+            CarriedLayout::Ros { method, .. } => super::rosenbrock::method_err_exp(method),
+        }
+    }
+    /// Whether the step start survives [`Stepper::on_accept`] (computed at the new `(u, t)`:
+    /// RK45's FSAL `k7`), so the next attempt does not run [`StepBody::start`].
+    pub(crate) fn start_kept_on_accept(&self) -> bool {
+        match *self {
+            CarriedLayout::Rk45 { .. } => true,
+            CarriedLayout::Erk { tab, dense, .. } => tab.start_kept_on_accept(dense),
+            CarriedLayout::Ros { .. } => super::rosenbrock::START_KEPT_ON_ACCEPT,
+        }
+    }
+}
+
+/// I-controller exponent for RK45's 5(4) pair.
+const RK45_ERR_EXP: f64 = 1.0 / 5.0;
+
+/// [`make_stepper`] as a [`StepBody`].
+pub(crate) fn make_step_body<T: PkNum>(n: usize, method: OdeMethod) -> Box<dyn StepBody<T>> {
+    match method {
+        OdeMethod::Vern7 => {
+            Box::new(super::explicit_rk::ErkStepper::new(n, &super::explicit_rk::VERN7))
+        }
+        stiff @ (OdeMethod::Rosenbrock23 | OdeMethod::Rodas4 | OdeMethod::Rodas5P) => {
+            Box::new(super::rosenbrock::RosStepper::new(n, stiff))
+        }
+        OdeMethod::Rk45 | OdeMethod::Auto | OdeMethod::Linear => Box::new(Rk45Stepper::new(n)),
+    }
+}
+
+/// A compiled recording's ODE segment at run time (#2786): the adaptive integration of
+/// [`integrate_resolved_g_inner`] past the exact-linear path, at `f64`, under the caller's
+/// [`LaneHook`].
+pub(crate) fn integrate_nonlinear_f64(
+    rhs: &RhsG<'_, f64>, u0: &[f64], t_span: (f64, f64), saveat: &[f64], interp_at: &[f64],
+    opts: &OdeSolverOptions, auto_state: &mut OdeAutoSwitchState,
+) -> (Vec<SolPointG<f64>>, Vec<SolPointG<f64>>) {
+    // A compiled plan's segment (#2786) is the derivative path's integration, counted as the
+    // dual sweeps' were; the run a recording makes of it is not (whether one happens depends
+    // on what the plan cache holds).
+    if crate::parser::model_parser::rhs_regcode::kernel_jit::recording_open() {
+        return integrate_resolved_g_inner(
+            rhs,
+            u0,
+            t_span,
+            &[],
+            saveat,
+            interp_at,
+            opts,
+            None,
+            auto_state,
+        );
+    }
+    integrate_resolved_g(rhs, u0, t_span, &[], saveat, interp_at, opts, None, auto_state)
 }
 
 /// Build the stepper for `method`, sized for an `n`-state system.
@@ -982,12 +1533,16 @@ pub(crate) trait Stepper<T: PkNum> {
 /// fail to compile here (and in the three sibling matches in [`super::rosenbrock`]) rather
 /// than route silently into the Rosenbrock stepper and panic inside a fit's worker thread.
 pub(crate) fn make_stepper<T: PkNum>(n: usize, method: OdeMethod) -> Box<dyn Stepper<T>> {
+    if let Some(hook) = lane_hook::<T>() {
+        let s: Box<dyn Stepper<f64>> = hook.stepper(n, method);
+        // SAFETY: `lane_hook` serves `T = f64` only, so the two box types are the same.
+        return unsafe { std::mem::transmute::<Box<dyn Stepper<f64>>, Box<dyn Stepper<T>>>(s) };
+    }
     match method {
         OdeMethod::Rk45 => Box::new(PooledRk45::take(n)),
-        OdeMethod::Vern7 => Box::new(super::explicit_rk::ErkStepper::new(
-            n,
-            &super::explicit_rk::VERN7,
-        )),
+        OdeMethod::Vern7 => {
+            Box::new(super::explicit_rk::ErkStepper::new(n, &super::explicit_rk::VERN7))
+        }
         stiff @ (OdeMethod::Rosenbrock23 | OdeMethod::Rodas4 | OdeMethod::Rodas5P) => {
             Box::new(super::rosenbrock::RosStepper::new(n, stiff))
         }
@@ -1024,7 +1579,7 @@ pub(crate) fn hermite_g<T: PkNum>(s: f64, h: f64, y0: T, d0: T, y1: T, d1: T) ->
 /// right-hand-side evaluation per accepted step (~1 of 7 stages, ≈9% of FOCEI ODE wall time).
 /// After a *rejected* step `(u, t)` has not moved, so `k1` stays valid too; the first attempt
 /// has no prior `k1`, hence `have_k1`.
-struct Rk45Stepper<T> {
+pub(crate) struct Rk45Stepper<T> {
     n: usize,
     k1: Vec<T>,
     k2: Vec<T>,
@@ -1036,8 +1591,6 @@ struct Rk45Stepper<T> {
     u_tmp: Vec<T>,
     u5: Vec<T>,
     have_k1: bool,
-    /// Tape mark taken after `k1` (see [`Stepper::on_reject`]).
-    mark: usize,
 }
 
 /// A [`Rk45Stepper`] taken from this thread's pool and returned to it on drop (#1564). Every
@@ -1103,12 +1656,7 @@ impl<T: PkNum> Drop for PooledRk45<T> {
 
 impl<T: PkNum> Stepper<T> for PooledRk45<T> {
     fn attempt(
-        &mut self,
-        rhs: &dyn Fn(&[T], &[T], f64, &mut [T]),
-        u: &[T],
-        params: &[T],
-        t: f64,
-        dt: f64,
+        &mut self, rhs: &RhsG<'_, T>, u: &[T], params: &[T], t: f64, dt: f64,
         opts: &OdeSolverOptions,
     ) -> f64 {
         self.get_mut().attempt(rhs, u, params, t, dt, opts)
@@ -1137,6 +1685,15 @@ impl<T: PkNum> Stepper<T> for PooledRk45<T> {
     fn stiffness_indicator(&self, dt: f64) -> Option<f64> {
         self.get().stiffness_indicator(dt)
     }
+    fn attempt_bound(
+        &mut self, bound: &super::predictions::BoundStep<'_>, rhs: &RhsG<'_, T>, u: &[T],
+        params: &[T], t: f64, dt: f64, opts: &OdeSolverOptions,
+    ) -> f64 {
+        self.get_mut().attempt_bound(bound, rhs, u, params, t, dt, opts)
+    }
+    fn burst(&mut self, c: &mut Burst<'_, T>) -> Option<(f64, f64)> {
+        self.get_mut().burst(c)
+    }
 }
 
 impl<T: PkNum> Rk45Stepper<T> {
@@ -1157,10 +1714,9 @@ impl<T: PkNum> Rk45Stepper<T> {
             v.fill(z);
         }
         self.have_k1 = false;
-        self.mark = 0;
     }
 
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         let z = T::from_f64(0.0);
         Self {
             n,
@@ -1174,7 +1730,6 @@ impl<T: PkNum> Rk45Stepper<T> {
             u_tmp: vec![z; n],
             u5: vec![z; n],
             have_k1: false,
-            mark: 0,
         }
     }
 }
@@ -1183,14 +1738,12 @@ impl<T: PkNum> Rk45Stepper<T> {
 /// reaches the model: through the closure, or straight into its machine code
 /// ([`DirectCall`]), inlined.
 pub(crate) trait StageRhs<T> {
-    /// Calls reach the model's machine code directly ([`DirectCall`]).
-    const DIRECT: bool = false;
-    fn call(&self, u: &[T], params: &[T], t: f64, du: &mut [T]);
+    fn call(&self, u: &[T], params: &[T], t: T, du: &mut [T]);
 }
 
-impl<T> StageRhs<T> for dyn Fn(&[T], &[T], f64, &mut [T]) + '_ {
+impl<T> StageRhs<T> for dyn Fn(&[T], &[T], T, &mut [T]) + '_ {
     #[inline(always)]
-    fn call(&self, u: &[T], params: &[T], t: f64, du: &mut [T]) {
+    fn call(&self, u: &[T], params: &[T], t: T, du: &mut [T]) {
         self(u, params, t, du)
     }
 }
@@ -1200,13 +1753,29 @@ impl<T> StageRhs<T> for dyn Fn(&[T], &[T], f64, &mut [T]) + '_ {
 /// code declines.
 pub(crate) struct DirectCall<'a, T> {
     pub(crate) direct: &'a super::predictions::DirectStep<'a>,
-    pub(crate) rhs: &'a dyn Fn(&[T], &[T], f64, &mut [T]),
+    pub(crate) rhs: &'a RhsG<'a, T>,
+}
+
+/// Non-recording: a `BoundStep` binds native calls to `f64` parameters, so it is only built at `T = f64`.
+impl<T: PkNum> StageRhs<T> for super::predictions::BoundStep<'_> {
+    #[inline(always)]
+    fn call(&self, u: &[T], params: &[T], t: T, du: &mut [T]) {
+        debug_assert_eq!(std::any::TypeId::of::<T>(), std::any::TypeId::of::<f64>());
+        // SAFETY: a `BoundStep` is only handed out at `T = f64` (`registered_direct`).
+        let (uf, pf, duf) = unsafe {
+            (
+                std::slice::from_raw_parts(u.as_ptr().cast::<f64>(), u.len()),
+                std::slice::from_raw_parts(params.as_ptr().cast::<f64>(), params.len()),
+                std::slice::from_raw_parts_mut(du.as_mut_ptr().cast::<f64>(), du.len()),
+            )
+        };
+        self.eval(uf, pf, t.plain(), duf)
+    }
 }
 
 impl<T: PkNum> StageRhs<T> for DirectCall<'_, T> {
-    const DIRECT: bool = true;
     #[inline(always)]
-    fn call(&self, u: &[T], params: &[T], t: f64, du: &mut [T]) {
+    fn call(&self, u: &[T], params: &[T], t: T, du: &mut [T]) {
         super::rosenbrock::call_direct(self.direct, self.rhs, u, params, t, du)
     }
 }
@@ -1220,15 +1789,41 @@ impl<T: PkNum> Rk45Stepper<T> {
     #[allow(clippy::needless_range_loop)]
     #[inline(always)]
     fn attempt_with<R: StageRhs<T> + ?Sized>(
-        &mut self,
-        rhs: &R,
-        u: &[T],
-        params: &[T],
-        t: f64,
-        dt_eff: f64,
-        opts: &OdeSolverOptions,
+        &mut self, rhs: &R, u: &[T], params: &[T], t: f64, dt_eff: f64, opts: &OdeSolverOptions,
     ) -> f64 {
         let n = self.n;
+        self.attempt_len(n, rhs, u, params, t, dt_eff, opts)
+    }
+
+    /// [`Self::attempt_with`] at a state size the caller passes as a literal, so the stage
+    /// loops are unrolled and index without checks; `n` must be `self.n`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn attempt_len<R: StageRhs<T> + ?Sized>(
+        &mut self, n: usize, rhs: &R, u: &[T], params: &[T], t: f64, dt_eff: f64,
+        opts: &OdeSolverOptions,
+    ) -> f64 {
+        debug_assert_eq!(n, self.n);
+        self.stages_len(n, rhs, u, params, &StepClock::new(t, dt_eff));
+        self.err_norm_len(n, u, dt_eff, opts)
+    }
+
+    /// The step's stages and its proposed state `u5` over `clock` — the arithmetic only, no
+    /// decision: what a recording type records as the step's code (#2786).
+    #[allow(clippy::needless_range_loop)]
+    #[inline(always)]
+    pub(crate) fn stages<R: StageRhs<T> + ?Sized>(
+        &mut self, rhs: &R, u: &[T], params: &[T], clock: &StepClock<T>,
+    ) {
+        let n = self.n;
+        self.stages_len(n, rhs, u, params, clock)
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    #[inline(always)]
+    fn stages_len<R: StageRhs<T> + ?Sized>(
+        &mut self, n: usize, rhs: &R, u: &[T], params: &[T], clock: &StepClock<T>,
+    ) {
         // The Butcher combinations keep the exact association of the original f64 loop
         // (`dt·(B31·k1 + B32·k2)`, not `(dt·B31)·k1 + …`), so instantiating at `T = f64`
         // reproduces the historical trajectory bit for bit.
@@ -1242,20 +1837,7 @@ impl<T: PkNum> Rk45Stepper<T> {
         //
         // Every buffer is cut to `n` up front, so the loops index without bounds checks
         // and the compiler keeps the stage pointers in registers across the calls.
-        let Self {
-            k1,
-            k2,
-            k3,
-            k4,
-            k5,
-            k6,
-            k7,
-            u_tmp,
-            u5,
-            have_k1,
-            mark,
-            ..
-        } = self;
+        let Self { k1, k2, k3, k4, k5, k6, k7, u_tmp, u5, have_k1, .. } = self;
         let (k1, k2, k3, k4, k5, k6, k7) = (
             &mut k1[..n],
             &mut k2[..n],
@@ -1267,83 +1849,169 @@ impl<T: PkNum> Rk45Stepper<T> {
         );
         let (u_tmp, u5, u) = (&mut u_tmp[..n], &mut u5[..n], &u[..n]);
         if !*have_k1 {
-            rhs.call(u, params, t, k1);
+            rhs.call(u, params, clock.start(), k1);
             *have_k1 = true;
         }
-        *mark = T::tape_mark();
-
+        let b21 = clock.dt_times(B21);
         for i in 0..n {
-            u_tmp[i] = u[i] + T::from_f64(dt_eff * B21) * k1[i];
+            u_tmp[i] = u[i] + b21 * k1[i];
         }
-        rhs.call(u_tmp, params, t + A2 * dt_eff, k2);
+        rhs.call(u_tmp, params, clock.at(A2), k2);
 
         for i in 0..n {
-            u_tmp[i] = T::lincomb(u[i], dt_eff, &[B31, B32], &[k1[i], k2[i]]);
+            u_tmp[i] = clock.lincomb(u[i], &[B31, B32], &[k1[i], k2[i]]);
         }
-        rhs.call(u_tmp, params, t + A3 * dt_eff, k3);
+        rhs.call(u_tmp, params, clock.at(A3), k3);
 
         for i in 0..n {
-            u_tmp[i] = T::lincomb(u[i], dt_eff, &[B41, B42, B43], &[k1[i], k2[i], k3[i]]);
+            u_tmp[i] = clock.lincomb(u[i], &[B41, B42, B43], &[k1[i], k2[i], k3[i]]);
         }
-        rhs.call(u_tmp, params, t + A4 * dt_eff, k4);
+        rhs.call(u_tmp, params, clock.at(A4), k4);
 
         for i in 0..n {
-            u_tmp[i] = T::lincomb(
+            u_tmp[i] = clock.lincomb(u[i], &[B51, B52, B53, B54], &[k1[i], k2[i], k3[i], k4[i]]);
+        }
+        rhs.call(u_tmp, params, clock.at(A5), k5);
+
+        for i in 0..n {
+            u_tmp[i] = clock.lincomb(
                 u[i],
-                dt_eff,
-                &[B51, B52, B53, B54],
-                &[k1[i], k2[i], k3[i], k4[i]],
-            );
-        }
-        rhs.call(u_tmp, params, t + A5 * dt_eff, k5);
-
-        for i in 0..n {
-            u_tmp[i] = T::lincomb(
-                u[i],
-                dt_eff,
                 &[B61, B62, B63, B64, B65],
                 &[k1[i], k2[i], k3[i], k4[i], k5[i]],
             );
         }
-        rhs.call(u_tmp, params, t + dt_eff, k6);
+        rhs.call(u_tmp, params, clock.end(), k6);
 
         // 5th-order solution.
         for i in 0..n {
-            u5[i] = T::lincomb(
+            u5[i] = clock.lincomb(
                 u[i],
-                dt_eff,
                 &[B71, B73, B74, B75, B76],
                 &[k1[i], k3[i], k4[i], k5[i], k6[i]],
             );
         }
+        rhs.call(u5, params, clock.end(), k7);
+    }
 
-        // Error estimate (5th − 4th). Computed on values only — the step sequence must not
-        // depend on derivative components.
-        rhs.call(u5, params, t + dt_eff, k7);
-        let mut err_norm = 0.0;
-        for i in 0..n {
-            let err_i = dt_eff
-                * (E1 * k1[i].val()
-                    + E3 * k3[i].val()
-                    + E4 * k4[i].val()
-                    + E5 * k5[i].val()
-                    + E6 * k6[i].val()
-                    + E7 * k7[i].val());
-            let scale = scale_tol(opts.abstol, opts.reltol, u5[i].val(), u[i].val());
-            err_norm += (err_i / scale) * (err_i / scale);
+    /// The error estimate (5th − 4th) of the last [`Self::stages`], on values only — the
+    /// step sequence must not depend on derivative components.
+    #[allow(clippy::needless_range_loop)]
+    #[inline(always)]
+    /// Non-recording: the adaptive driver decides on the value lane. A recording type never reaches it: `T::ode_segment` records the segment as a loop call (the f64 driver runs at run time) and returns before this code, except after the recording has already failed.
+    fn err_norm_len(&self, n: usize, u: &[T], dt_eff: f64, opts: &OdeSolverOptions) -> f64 {
+        let blocks = self.blocks_n(n);
+        let u = &u[..n];
+        rk45_err_norm(n, |b, i| blocks[b][i].plain(), |i| u[i].plain(), dt_eff, opts)
+    }
+
+    /// Every carried block cut to `n` (the [`StepBody::carried_into`] order), so a loop over
+    /// `0..n` indexes them without bounds checks.
+    #[inline(always)]
+    fn blocks_n(&self, n: usize) -> [&[T]; 9] {
+        [
+            &self.k1[..n],
+            &self.k2[..n],
+            &self.k3[..n],
+            &self.k4[..n],
+            &self.k5[..n],
+            &self.k6[..n],
+            &self.k7[..n],
+            &self.u_tmp[..n],
+            &self.u5[..n],
+        ]
+    }
+}
+
+/// RK45's error norm over its carried blocks, `k(b, i)` component `i` of block `b` (the
+/// [`StepBody::carried_into`] order) on values: the stepper's own, and a compiled run's off its
+/// value lane ([`CarriedLayout`]) — one definition, so both decide alike bit for bit.
+#[inline(always)]
+fn rk45_err_norm(
+    n: usize, k: impl Fn(usize, usize) -> f64, u: impl Fn(usize) -> f64, dt_eff: f64,
+    opts: &OdeSolverOptions,
+) -> f64 {
+    let mut err_norm = 0.0;
+    for i in 0..n {
+        let err_i = dt_eff
+            * (E1 * k(0, i)
+                + E3 * k(2, i)
+                + E4 * k(3, i)
+                + E5 * k(4, i)
+                + E6 * k(5, i)
+                + E7 * k(6, i));
+        let scale = scale_tol(opts.abstol, opts.reltol, k(8, i), u(i));
+        err_norm += (err_i / scale) * (err_i / scale);
+    }
+    (err_norm / n as f64).sqrt()
+}
+
+/// Hairer & Wanner's DOPRI5 stiffness estimate over RK45's carried blocks (as
+/// [`rk45_err_norm`]). `u_tmp` is the stage-6 state and remains intact after `k6` is
+/// evaluated; `u5`/`k7` are the accepted endpoint. Values only keep prediction and
+/// sensitivity solves on the same path.
+#[inline(always)]
+fn rk45_stiffness(n: usize, k: impl Fn(usize, usize) -> f64, dt: f64) -> Option<f64> {
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for i in 0..n {
+        let dk = k(6, i) - k(5, i);
+        let du = k(8, i) - k(7, i);
+        num += dk * dk;
+        den += du * du;
+    }
+    (den > 0.0).then(|| dt.abs() * (num / den).sqrt())
+}
+
+impl<T: PkNum> StepBody<T> for Rk45Stepper<T> {
+    fn start(&mut self, rhs: &RhsG<'_, T>, u: &[T], params: &[T], clock: &StepClock<T>) {
+        rhs(&u[..self.n], params, clock.start(), &mut self.k1[..self.n]);
+        self.have_k1 = true;
+    }
+    fn step(&mut self, rhs: &RhsG<'_, T>, u: &[T], params: &[T], clock: &StepClock<T>) {
+        self.have_k1 = true;
+        self.stages(rhs, u, params, clock);
+    }
+    fn carried_into(&self, out: &mut Vec<T>) {
+        out.clear();
+        for v in [
+            &self.k1,
+            &self.k2,
+            &self.k3,
+            &self.k4,
+            &self.k5,
+            &self.k6,
+            &self.k7,
+            &self.u_tmp,
+            &self.u5,
+        ] {
+            out.extend_from_slice(v);
         }
-        (err_norm / n as f64).sqrt()
+    }
+    fn set_carried(&mut self, v: &[T]) {
+        let n = self.n;
+        for (j, dst) in [
+            &mut self.k1,
+            &mut self.k2,
+            &mut self.k3,
+            &mut self.k4,
+            &mut self.k5,
+            &mut self.k6,
+            &mut self.k7,
+            &mut self.u_tmp,
+            &mut self.u5,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            dst.copy_from_slice(&v[j * n..(j + 1) * n]);
+        }
+        self.have_k1 = true;
     }
 }
 
 impl<T: PkNum> Stepper<T> for Rk45Stepper<T> {
     fn attempt(
-        &mut self,
-        rhs: &dyn Fn(&[T], &[T], f64, &mut [T]),
-        u: &[T],
-        params: &[T],
-        t: f64,
-        dt_eff: f64,
+        &mut self, rhs: &RhsG<'_, T>, u: &[T], params: &[T], t: f64, dt_eff: f64,
         opts: &OdeSolverOptions,
     ) -> f64 {
         // A registered `f64` right-hand side runs its machine code directly at every stage:
@@ -1367,34 +2035,186 @@ impl<T: PkNum> Stepper<T> for Rk45Stepper<T> {
         std::mem::swap(&mut self.k1, &mut self.k7);
     }
 
-    fn on_reject(&mut self) {
-        // `k1` predates the mark, so it survives; every other stage is recomputed.
-        T::tape_rollback(self.mark);
-    }
-
     fn err_exp(&self) -> f64 {
-        // 0.20 — I-controller exponent for the 5(4) pair.
-        1.0 / 5.0
+        RK45_ERR_EXP
     }
 
     fn attempt_usable(&self) -> bool {
         true
     }
 
+    /// Non-recording: the adaptive driver decides on the value lane. A recording type never reaches it: `T::ode_segment` records the segment as a loop call (the f64 driver runs at run time) and returns before this code, except after the recording has already failed.
     fn stiffness_indicator(&self, dt: f64) -> Option<f64> {
-        // Hairer & Wanner's DOPRI5 estimate. `u_tmp` is the stage-6 state and
-        // remains intact after k6 is evaluated; u5/k7 are the accepted endpoint.
-        // Values only keep prediction and sensitivity solves on the same path.
-        let mut num = 0.0;
-        let mut den = 0.0;
-        for i in 0..self.n {
-            let dk = self.k7[i].val() - self.k6[i].val();
-            let du = self.u5[i].val() - self.u_tmp[i].val();
-            num += dk * dk;
-            den += du * du;
-        }
-        (den > 0.0).then(|| dt.abs() * (num / den).sqrt())
+        let blocks = self.blocks_n(self.n);
+        rk45_stiffness(self.n, |b, i| blocks[b][i].plain(), dt)
     }
+
+    fn attempt_bound(
+        &mut self, bound: &super::predictions::BoundStep<'_>, _rhs: &RhsG<'_, T>, u: &[T],
+        params: &[T], t: f64, dt_eff: f64, opts: &OdeSolverOptions,
+    ) -> f64 {
+        // The common small state sizes get their own copy of the step with `n` a literal.
+        match self.n {
+            1 => self.attempt_len(1, bound, u, params, t, dt_eff, opts),
+            2 => self.attempt_len(2, bound, u, params, t, dt_eff, opts),
+            3 => self.attempt_len(3, bound, u, params, t, dt_eff, opts),
+            4 => self.attempt_len(4, bound, u, params, t, dt_eff, opts),
+            _ => self.attempt_with(bound, u, params, t, dt_eff, opts),
+        }
+    }
+}
+
+/// The input and carried state of [`plain_attempts`]: one segment's step loop, lent for a run of
+/// attempts. Plain fields, copied into locals at entry and written back at exit.
+pub(crate) struct Burst<'a, T> {
+    pub(crate) bound: &'a super::predictions::BoundStep<'a>,
+    pub(crate) rhs: &'a RhsG<'a, T>,
+    pub(crate) params: &'a [T],
+    pub(crate) opts: &'a OdeSolverOptions,
+    pub(crate) saveat: &'a [f64],
+    pub(crate) interp_at: &'a [f64],
+    pub(crate) interp_idx: usize,
+    pub(crate) tf: f64,
+    pub(crate) err_exp: f64,
+    pub(crate) u: &'a mut [T],
+    pub(crate) t: f64,
+    pub(crate) dt: f64,
+    pub(crate) steps_left: usize,
+    pub(crate) save_idx: usize,
+    pub(crate) results: &'a mut Vec<SolPointG<T>>,
+    pub(crate) auto_state: &'a mut OdeAutoSwitchState,
+    pub(crate) accepted_since_probe: usize,
+    /// `auto` may still switch this segment: it is on the explicit stepper, whose stiffness
+    /// stages can ratify a verdict, and the switch is one-way (#2845) — so it alone is probed,
+    /// escalated and counted toward the next probe.
+    pub(crate) on_explicit: bool,
+    pub(crate) attempted: usize,
+    pub(crate) accepted: usize,
+    pub(crate) rejected: usize,
+}
+
+/// The next step's length: not past `tf`, and ending on the next `saveat` time when it falls
+/// inside the step.
+#[inline(always)]
+fn next_dt_eff(dt: f64, t: f64, tf: f64, saveat: &[f64], save_idx: usize, min_dt: f64) -> f64 {
+    let mut dt_eff = dt.min(tf - t);
+    if save_idx < saveat.len() && t + dt_eff > saveat[save_idx] + 1e-15 {
+        dt_eff = (saveat[save_idx] - t).max(min_dt);
+    }
+    dt_eff
+}
+
+/// Consecutive attempts of the step loop that need no decision beyond accept / reject, run in
+/// one small frame so the step state stays in registers: the common accepted or rejected step
+/// is committed and the controller applied exactly as [`integrate_dense_g`] does for it.
+///
+/// Returns at the first attempt that needs the driver — an unusable one, a `min_dt`
+/// force-accept, a step that crosses an `interp_at` time, a periodic or ratified stiffness
+/// verdict — *without having committed it*: `Some((dt_eff, err_norm))` is that attempt's result,
+/// for the driver to finish. `None` means the segment ended or the step budget ran out.
+#[inline(always)]
+fn plain_attempts<T: PkNum, S: Stepper<T> + ?Sized>(
+    s: &mut S, c: &mut Burst<'_, T>,
+) -> Option<(f64, f64)> {
+    let (bound, rhs, params, opts) = (c.bound, c.rhs, c.params, c.opts);
+    let (saveat, interp_at, tf, err_exp) = (c.saveat, c.interp_at, c.tf, c.err_exp);
+    let min_dt = opts.min_dt;
+    let (mut t, mut dt, mut save_idx, mut steps) = (c.t, c.dt, c.save_idx, c.steps_left);
+    let mut since_probe = c.accepted_since_probe;
+    let (mut accepted, mut rejected) = (0usize, 0usize);
+    let u: &mut [T] = &mut *c.u;
+    let exit = loop {
+        if steps == 0 || t >= tf - 1e-15 {
+            break None;
+        }
+        steps -= 1;
+        let dt_eff = next_dt_eff(dt, t, tf, saveat, save_idx, min_dt);
+        let err_norm = s.attempt_bound(bound, rhs, u, params, t, dt_eff, opts);
+        if !s.attempt_usable() || (!(err_norm <= 1.0) && dt_eff <= min_dt) {
+            break Some((dt_eff, err_norm));
+        }
+        if err_norm <= 1.0 {
+            let t_new = t + dt_eff;
+            if (interp_idx_due(interp_at, c.interp_idx, t_new))
+                || (c.on_explicit
+                    && since_probe + 1 >= AUTO_SWITCH_PROBE_INTERVAL
+                    && t_new < tf - 1e-15)
+            {
+                break Some((dt_eff, err_norm));
+            }
+            if c.on_explicit {
+                if let Some(ind) = s.stiffness_indicator(dt_eff) {
+                    let kept = *c.auto_state;
+                    if c.auto_state.observe_rk45(ind) {
+                        *c.auto_state = kept;
+                        break Some((dt_eff, err_norm));
+                    }
+                }
+            }
+            t = t_new;
+            copy_state(u, s.u_new());
+            s.on_accept();
+            while save_idx < saveat.len() && (t - saveat[save_idx]).abs() < 1e-12 {
+                c.results.push(SolPointG { t: saveat[save_idx], u: u.to_vec() });
+                save_idx += 1;
+            }
+            since_probe += c.on_explicit as usize;
+            accepted += 1;
+        } else {
+            s.on_reject();
+            rejected += 1;
+        }
+        // Adapt the step (memoryless I-controller).
+        let factor = if !err_norm.is_finite() {
+            NONFINITE_ERR_SHRINK_FACTOR
+        } else if err_norm > 1e-15 {
+            0.9 * err_norm.powf(-err_exp)
+        } else {
+            5.0
+        };
+        dt = (dt_eff * factor.clamp(0.2, 5.0)).max(min_dt);
+    };
+    c.t = t;
+    c.dt = dt;
+    c.save_idx = save_idx;
+    c.steps_left = steps;
+    c.accepted_since_probe = since_probe;
+    c.attempted += accepted + rejected;
+    c.accepted += accepted;
+    c.rejected += rejected;
+    exit
+}
+
+/// `dst.copy_from_slice(src)`, with the small state sizes copied inline rather than through a
+/// `memcpy` call.
+#[inline(always)]
+pub(crate) fn copy_state<T: Copy>(dst: &mut [T], src: &[T]) {
+    assert_eq!(dst.len(), src.len());
+    match dst.len() {
+        1 => dst[0] = src[0],
+        2 => {
+            dst[0] = src[0];
+            dst[1] = src[1];
+        }
+        3 => {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        }
+        4 => {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+            dst[3] = src[3];
+        }
+        _ => dst.copy_from_slice(src),
+    }
+}
+
+/// Whether the next `interp_at` time falls inside a step ending at `t_new`.
+#[inline(always)]
+fn interp_idx_due(interp_at: &[f64], idx: usize, t_new: f64) -> bool {
+    idx < interp_at.len() && interp_at[idx] <= t_new + 1e-12
 }
 
 /// The shared adaptive driver: integrate `t_span`, saving the state at every `saveat` time and
@@ -1421,29 +2241,32 @@ impl<T: PkNum> Stepper<T> for Rk45Stepper<T> {
 /// from the state already integrated (#1080 Part C). `method` is the starting choice — the
 /// segment-start probe's verdict, or the named method, which is never switched away from.
 #[allow(clippy::too_many_arguments)]
+/// Non-recording: the adaptive driver decides on the value lane. A recording type never reaches it: `T::ode_segment` records the segment as a loop call (the f64 driver runs at run time) and returns before this code, except after the recording has already failed.
 fn integrate_dense_g<T: PkNum>(
-    method: OdeMethod,
-    rhs: &dyn Fn(&[T], &[T], f64, &mut [T]),
-    u0: &[T],
-    t_span: (f64, f64),
-    params: &[T],
-    saveat: &[f64],
-    interp_at: &[f64],
-    opts: &OdeSolverOptions,
-    mut stats: Option<&mut OdeSolverStats>,
-    auto_state: &mut OdeAutoSwitchState,
+    method: OdeMethod, rhs: &RhsG<'_, T>, u0: &[T], t_span: (f64, f64), params: &[T],
+    saveat: &[f64], interp_at: &[f64], opts: &OdeSolverOptions,
+    mut stats: Option<&mut OdeSolverStats>, auto_state: &mut OdeAutoSwitchState,
 ) -> (Vec<SolPointG<T>>, Vec<SolPointG<T>>) {
     let n = u0.len();
     let (t0, tf) = t_span;
+    let hook = lane_hook::<T>();
+    if let Some(h) = &hook {
+        h.begin();
+    }
 
     if (tf - t0).abs() < 1e-15 {
-        let at = |times: &[f64]| -> Vec<SolPointG<T>> {
+        let at = |times: &[f64], soft: bool| -> Vec<SolPointG<T>> {
             times
                 .iter()
-                .map(|&t| SolPointG { t, u: u0.to_vec() })
+                .map(|&t| {
+                    if let Some(h) = &hook {
+                        h.point(soft);
+                    }
+                    SolPointG { t, u: u0.to_vec() }
+                })
                 .collect()
         };
-        return (at(saveat), at(interp_at));
+        return (at(saveat, false), at(interp_at, true));
     }
 
     let mut u = u0.to_vec();
@@ -1479,24 +2302,98 @@ fn integrate_dense_g<T: PkNum>(
     // guard runs pins its method for exactly this reason, so it cannot switch back.
     let switching = opts.method == OdeMethod::Auto && opts.auto_switch;
     let mut accepted_since_probe = auto_state.accepted_since_probe;
-    let mut switches = 0usize;
-    // A segment that starts on a stiff method was counted as an escalation by the caller (the
-    // guard needs that count before the segment runs), so a later switch must not count it
-    // twice — nor may a segment that switches down and back up.
-    let mut escalation_counted = method != OdeMethod::EXPLICIT_FALLBACK;
+    // The moving switches (#2649), watched on values (`T = f64`: the prediction, and a
+    // recording's run over its lanes). A recorded segment's hook knows how many; otherwise the
+    // model's right-hand side says so at its first evaluation (`note_switches`), and a model
+    // without any never does, so its integration takes no other branch.
+    let watch = std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>();
+    if watch {
+        take_switches();
+    }
+    let mut sw = Switches {
+        k: hook.as_ref().map_or(0, |h| h.switches()),
+        n,
+        hook: hook.clone(),
+        rhs,
+        params,
+        ue: Vec::new(),
+        du: Vec::new(),
+    };
+    let mut probe = watch && hook.is_none();
+    // A registered native right-hand side, bound once to this segment's parameters: every
+    // attempt then calls its machine code without re-checking what cannot have changed.
+    let bound = if watch && hook.is_none() {
+        super::rosenbrock::registered_direct(rhs).and_then(|d| {
+            // SAFETY: `registered_direct` serves `T = f64` only.
+            let pf =
+                unsafe { std::slice::from_raw_parts(params.as_ptr().cast::<f64>(), params.len()) };
+            d.bind(pf, n)
+        })
+    } else {
+        None
+    };
+    // The switch functions at `(u, t)`, once a step has needed them.
+    let mut g_old: Vec<f64> = Vec::new();
 
-    for _step in 0..opts.max_steps {
-        if t >= tf - 1e-15 {
-            break;
+    let mut steps_left = opts.max_steps;
+    while steps_left > 0 {
+        // A run of plain attempts, in a frame of its own; it hands back the first one that
+        // needs this driver, attempted but not committed.
+        let mut pending = None;
+        if let (Some(b), false, 0, 0) = (&bound, probe, sw.k, consecutive_min_step_clamps) {
+            let mut c = Burst {
+                bound: b,
+                rhs,
+                params,
+                opts,
+                saveat,
+                interp_at,
+                interp_idx,
+                tf,
+                err_exp,
+                u: &mut u,
+                t,
+                dt,
+                steps_left,
+                save_idx,
+                results: &mut results,
+                auto_state: &mut *auto_state,
+                accepted_since_probe,
+                on_explicit: switching && method == OdeMethod::EXPLICIT_FALLBACK,
+                attempted: 0,
+                accepted: 0,
+                rejected: 0,
+            };
+            pending = stepper.burst(&mut c);
+            (t, dt, save_idx, steps_left) = (c.t, c.dt, c.save_idx, c.steps_left);
+            accepted_since_probe = c.accepted_since_probe;
+            if let Some(s) = stats.as_deref_mut() {
+                s.attempted_steps += c.attempted;
+                s.accepted_steps += c.accepted;
+                s.rejected_steps += c.rejected;
+            }
+            if pending.is_none() {
+                break;
+            }
+        } else {
+            steps_left -= 1;
+            if t >= tf - 1e-15 {
+                break;
+            }
         }
 
-        // Don't overshoot tf or the next saveat.
-        let mut dt_eff = dt.min(tf - t);
-        if save_idx < saveat.len() && t + dt_eff > saveat[save_idx] + 1e-15 {
-            dt_eff = (saveat[save_idx] - t).max(opts.min_dt);
-        }
-
-        let err_norm = stepper.attempt(rhs, &u, params, t, dt_eff, opts);
+        let (dt_eff, mut err_norm) = match pending {
+            Some(p) => p,
+            None => {
+                let dt_eff = next_dt_eff(dt, t, tf, saveat, save_idx, opts.min_dt);
+                let e = match &bound {
+                    Some(b) => stepper.attempt_bound(b, rhs, &u, params, t, dt_eff, opts),
+                    None => stepper.attempt(rhs, &u, params, t, dt_eff, opts),
+                };
+                (dt_eff, e)
+            }
+        };
+        let mut dt_eff = dt_eff;
         let usable = stepper.attempt_usable();
 
         // An unusable attempt at `min_dt` is unrecoverable: the step cannot be shrunk further
@@ -1520,6 +2417,41 @@ fn integrate_dense_g<T: PkNum>(
         let accepted = usable && (err_norm <= 1.0 || dt_eff <= opts.min_dt);
         if !accepted {
             stepper.on_reject();
+        }
+        // A moving switch the step crossed: end the step at the crossing instead, on the far
+        // side of it, so the field changes arms there and the jump is applied there.
+        let mut event: Option<(usize, bool)> = None;
+        let mut g_end: Option<Vec<f64>> = None;
+        if accepted && watch {
+            if probe {
+                sw.k = take_switches();
+                probe = false;
+            }
+            if sw.k > 0 {
+                if g_old.is_empty() {
+                    g_old = sw.g(&u, t);
+                }
+                let g_new = sw.g(stepper.u_new(), t + dt_eff);
+                if let Some(k) = crossed(&g_old, &g_new, None) {
+                    let (theta, k, g, e) = locate_switch(
+                        &mut *stepper,
+                        &mut sw,
+                        (&u, t, dt_eff),
+                        &g_old,
+                        g_new,
+                        k,
+                        opts,
+                    );
+                    dt_eff *= theta;
+                    if let Some(e) = e {
+                        err_norm = e;
+                    }
+                    event = Some((k, switch_side(g_old[k])));
+                    g_end = Some(g);
+                } else {
+                    g_end = Some(g_new);
+                }
+            }
         }
         // Mirrors `OdeSolverStats::record`'s clamp test, so the abort budget below counts
         // exactly the steps `min_step_clamped_steps` reports.
@@ -1547,8 +2479,16 @@ fn integrate_dense_g<T: PkNum>(
                 let ti = interp_at[interp_idx];
                 let theta = ((ti - t) / dt_eff).clamp(0.0, 1.0);
                 let ui: Vec<T> = (0..n)
-                    .map(|j| stepper.interpolate_component(theta, &u, dt_eff, j))
+                    .map(|j| {
+                        if let Some(h) = &hook {
+                            h.interp(theta, dt_eff, j);
+                        }
+                        stepper.interpolate_component(theta, &u, dt_eff, j)
+                    })
                     .collect();
+                if let Some(h) = &hook {
+                    h.interp_done();
+                }
                 interp_results.push(SolPointG { t: ti, u: ui });
                 interp_idx += 1;
             }
@@ -1556,12 +2496,24 @@ fn integrate_dense_g<T: PkNum>(
             t += dt_eff;
             u.copy_from_slice(stepper.u_new());
             stepper.on_accept();
+            if let Some(g) = g_end {
+                g_old = g;
+            }
+            if let Some((k, pos)) = event {
+                // The jump of every derivative lane (the values do not move), then a fresh
+                // stepper: its start reads the field on its new arm, and the jumped lanes.
+                if let Some(h) = &hook {
+                    h.jump(k, pos, t);
+                }
+                stepper = make_stepper::<T>(n, method);
+                stepper.set_dense_required(!interp_at.is_empty());
+            }
 
             while save_idx < saveat.len() && (t - saveat[save_idx]).abs() < 1e-12 {
-                results.push(SolPointG {
-                    t: saveat[save_idx],
-                    u: u.clone(),
-                });
+                if let Some(h) = &hook {
+                    h.point(false);
+                }
+                results.push(SolPointG { t: saveat[save_idx], u: u.clone() });
                 save_idx += 1;
             }
 
@@ -1585,18 +2537,21 @@ fn integrate_dense_g<T: PkNum>(
             // Reads `PkNum::val` only, like every other comparison a driver makes, so the
             // `T = f64` prediction and the `T = Dual2` sensitivity solve switch at the same
             // step and the analytic gradient keeps differentiating the reported trajectory.
-            if switching {
+            //
+            // One-way (#2845, see `AUTO_SWITCH_PROBE_INTERVAL`): only a segment
+            // still on the explicit stepper is re-probed or counted toward the next probe, so a
+            // stiff segment is never demoted back to `rk45` on a single probe reading.
+            let on_explicit = switching && method == OdeMethod::EXPLICIT_FALLBACK;
+            if on_explicit {
                 accepted_since_probe += 1;
             }
-            let stage_escalation = switching
-                && switches < MAX_AUTO_SWITCHES_PER_SEGMENT
-                && method == OdeMethod::EXPLICIT_FALLBACK
+            let stage_escalation = on_explicit
                 && stiffness_indicator.is_some_and(|indicator| auto_state.observe_rk45(indicator));
             // A verdict ratified by the step that reaches `tf` belongs to the next interval:
             // there is no remaining span for a replacement stepper to integrate here. Leave
             // it in `auto_state` so `integrate_resolved_g_inner` can consume it at the next
             // non-zero segment instead of reporting a switch that never took a step.
-            if switching && t < tf - 1e-15 && switches < MAX_AUTO_SWITCHES_PER_SEGMENT {
+            if on_explicit && t < tf - 1e-15 {
                 let periodic_probe = accepted_since_probe >= AUTO_SWITCH_PROBE_INTERVAL;
                 let verdict = if stage_escalation {
                     Some(super::stiffness::stiff_method_for(opts))
@@ -1608,35 +2563,28 @@ fn integrate_dense_g<T: PkNum>(
                 if periodic_probe {
                     accepted_since_probe = 0;
                 }
+                // Only an escalation can pass this filter: the segment is on the explicit
+                // stepper here, and both verdicts are either it or a stiff method.
                 if let Some(verdict) = verdict.filter(|&verdict| verdict != method) {
                     method = verdict;
                     stepper = make_stepper::<T>(n, method);
                     stepper.set_dense_required(!interp_at.is_empty());
                     err_exp = stepper.err_exp();
-                    // Both counters are per *segment*, however many times it changes its mind.
                     // An escalation is an escalation whether the probe reached that verdict at
                     // the entry state or twenty-five steps in, so a switch onto a stiff method
                     // joins `auto_stiff_segments` too — which is what keeps the guard's "N of M
                     // escalations were discarded" count adding up. A segment that started stiff
-                    // was already counted by the caller.
-                    let newly_escalated =
-                        !escalation_counted && method != OdeMethod::EXPLICIT_FALLBACK;
+                    // was counted by the caller, and never reaches this switch.
                     if let Some(s) = stats.as_deref_mut() {
-                        if switches == 0 {
-                            s.auto_switched_segments += 1;
-                        }
-                        if newly_escalated {
-                            s.auto_stiff_segments += 1;
-                        }
+                        s.auto_switched_segments += 1;
+                        s.auto_stiff_segments += 1;
                     }
-                    escalation_counted |= newly_escalated;
-                    switches += 1;
                     auto_state.reset_rk45_verdict();
                     // The new stepper gets the whole abort budget. `stiff_abort_after` bounds
                     // how long *a method* is allowed to grind on a segment it cannot step, and
                     // the method just changed; the clamps behind this point measured the one
-                    // that was replaced. Bounded by `MAX_AUTO_SWITCHES_PER_SEGMENT`, so the
-                    // worst case is that many budgets rather than an unbounded reprieve.
+                    // that was replaced. The switch is one-way, so this is at most one extra
+                    // budget per segment.
                     min_step_clamps = 0;
                 }
             }
@@ -1653,15 +2601,13 @@ fn integrate_dense_g<T: PkNum>(
         // nothing. Counting it would report a fully-integrated segment as truncated, which is
         // the one thing this counter must never do.
         if t < tf - 1e-15
-            && opts
-                .stiff_abort_after
-                .is_some_and(|budget| min_step_clamps >= budget.max(1))
+            && opts.stiff_abort_after.is_some_and(|budget| min_step_clamps >= budget.max(1))
         {
             // A budgeted stop on a state that has already gone non-finite is a divergence, and
             // is counted as one below (`diverged_segments`) rather than here: its tail is
             // `NaN`, not freeze-padded, so the two counters partition the stopped segments.
             if let Some(s) = stats.as_deref_mut() {
-                if u.iter().all(|v| v.val().is_finite()) {
+                if u.iter().all(|v| v.plain().is_finite()) {
                     s.stiff_aborted_segments += 1;
                 }
             }
@@ -1686,7 +2632,7 @@ fn integrate_dense_g<T: PkNum>(
     // (#1539). Read by value only, like every other driver decision, so the `f64` and dual
     // solves agree on it.
     let unfinished = t < tf - 1e-15;
-    let diverged = unfinished && u.iter().any(|v| !v.val().is_finite());
+    let diverged = unfinished && u.iter().any(|v| !v.plain().is_finite());
     // Written once here rather than inside `record`, which cannot see which stepper is active.
     if let Some(s) = stats.as_deref_mut() {
         s.stiff_min_step_clamped_steps += stiff_min_step_clamps;
@@ -1706,7 +2652,11 @@ fn integrate_dense_g<T: PkNum>(
     // through `u`, so once one state is non-finite no component past that point is an
     // integrated value — and a decoupled, observed state frozen at a finite value is exactly
     // the prediction nothing downstream can tell from a real one.
-    let tail: Vec<T> = if diverged {
+    // Built only when a time is left to pad: a segment that reached every requested time
+    // (the usual one) builds no tail.
+    let tail: Vec<T> = if save_idx >= saveat.len() && interp_idx >= interp_at.len() {
+        Vec::new()
+    } else if diverged {
         // `v · NaN` rather than `from_f64(NaN)`: a dual constant carries zero jets, while the
         // product rule puts `NaN` into the gradient and the Hessian block as well.
         u.iter().map(|&v| v * T::from_f64(f64::NAN)).collect()
@@ -1714,17 +2664,17 @@ fn integrate_dense_g<T: PkNum>(
         u.clone()
     };
     while save_idx < saveat.len() {
-        results.push(SolPointG {
-            t: saveat[save_idx],
-            u: tail.clone(),
-        });
+        if let Some(h) = &hook {
+            h.tail(false, diverged);
+        }
+        results.push(SolPointG { t: saveat[save_idx], u: tail.clone() });
         save_idx += 1;
     }
     while interp_idx < interp_at.len() {
-        interp_results.push(SolPointG {
-            t: interp_at[interp_idx],
-            u: tail.clone(),
-        });
+        if let Some(h) = &hook {
+            h.tail(true, diverged);
+        }
+        interp_results.push(SolPointG { t: interp_at[interp_idx], u: tail.clone() });
         interp_idx += 1;
     }
 
@@ -1741,12 +2691,8 @@ fn integrate_dense_g<T: PkNum>(
 /// (a generator that varies in time between its sample points, say). The exact path is taken
 /// only for a model whose `[odes]` block the parser certified (#852).
 pub fn solve_ode(
-    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]),
-    u0: &[f64],
-    t_span: (f64, f64),
-    params: &[f64],
-    saveat: &[f64],
-    opts: &OdeSolverOptions,
+    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]), u0: &[f64], t_span: (f64, f64), params: &[f64],
+    saveat: &[f64], opts: &OdeSolverOptions,
 ) -> Vec<SolPoint> {
     solve_ode_with_stats(rhs, u0, t_span, params, saveat, opts, None)
 }
@@ -1756,12 +2702,8 @@ pub fn solve_ode(
 /// built — the one place [`OdeMethod::Linear`] is honoured, because only there did the parser
 /// certify the system linear.
 pub(crate) fn solve_ode_certified(
-    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]),
-    u0: &[f64],
-    t_span: (f64, f64),
-    params: &[f64],
-    saveat: &[f64],
-    opts: &OdeSolverOptions,
+    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]), u0: &[f64], t_span: (f64, f64), params: &[f64],
+    saveat: &[f64], opts: &OdeSolverOptions,
 ) -> Vec<SolPoint> {
     solve_ode_dense(rhs, u0, t_span, params, saveat, &[], opts, None).0
 }
@@ -1771,13 +2713,8 @@ pub(crate) fn solve_ode_certified(
 /// The counters are intentionally local to this integration segment. Higher layers that split
 /// by dose/observation boundaries can aggregate across calls to classify a full subject or fit.
 pub fn solve_ode_with_stats(
-    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]),
-    u0: &[f64],
-    t_span: (f64, f64),
-    params: &[f64],
-    saveat: &[f64],
-    opts: &OdeSolverOptions,
-    stats: Option<&mut OdeSolverStats>,
+    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]), u0: &[f64], t_span: (f64, f64), params: &[f64],
+    saveat: &[f64], opts: &OdeSolverOptions, stats: Option<&mut OdeSolverStats>,
 ) -> Vec<SolPoint> {
     // Uncertified closure: never the exact path (see `solve_ode`).
     let opts = &opts.for_integration();
@@ -1792,14 +2729,8 @@ pub fn solve_ode_with_stats(
 /// every method, since the interpolation comes from the [`Stepper`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_ode_dense(
-    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]),
-    u0: &[f64],
-    t_span: (f64, f64),
-    params: &[f64],
-    saveat: &[f64],
-    interp_at: &[f64],
-    opts: &OdeSolverOptions,
-    stats: Option<&mut OdeSolverStats>,
+    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]), u0: &[f64], t_span: (f64, f64), params: &[f64],
+    saveat: &[f64], interp_at: &[f64], opts: &OdeSolverOptions, stats: Option<&mut OdeSolverStats>,
 ) -> (Vec<SolPoint>, Vec<SolPoint>) {
     let mut auto_state = OdeAutoSwitchState::default();
     solve_ode_dense_with_auto_state(
@@ -1820,19 +2751,12 @@ pub(crate) fn solve_ode_dense(
 /// an event may invalidate their stages and Jacobian.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_ode_dense_with_auto_state(
-    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]),
-    u0: &[f64],
-    t_span: (f64, f64),
-    params: &[f64],
-    saveat: &[f64],
-    interp_at: &[f64],
-    opts: &OdeSolverOptions,
-    stats: Option<&mut OdeSolverStats>,
+    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]), u0: &[f64], t_span: (f64, f64), params: &[f64],
+    saveat: &[f64], interp_at: &[f64], opts: &OdeSolverOptions, stats: Option<&mut OdeSolverStats>,
     auto_state: &mut OdeAutoSwitchState,
 ) -> (Vec<SolPoint>, Vec<SolPoint>) {
-    let (hard, soft) = integrate_resolved_g(
-        rhs, u0, t_span, params, saveat, interp_at, opts, stats, auto_state,
-    );
+    let (hard, soft) =
+        integrate_resolved_g(rhs, u0, t_span, params, saveat, interp_at, opts, stats, auto_state);
     let to_points = |v: Vec<SolPointG<f64>>| -> Vec<SolPoint> {
         v.into_iter().map(|p| SolPoint { t: p.t, u: p.u }).collect()
     };
@@ -1877,13 +2801,8 @@ pub enum ThresholdCrossing {
 /// continuous extension — so this works for every [`OdeMethod`], and a method added later needs
 /// no changes here.
 pub fn solve_ode_until_threshold(
-    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]),
-    u: &mut [f64],
-    t_span: (f64, f64),
-    params: &[f64],
-    opts: &OdeSolverOptions,
-    monitor: usize,
-    threshold: f64,
+    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]), u: &mut [f64], t_span: (f64, f64),
+    params: &[f64], opts: &OdeSolverOptions, monitor: usize, threshold: f64,
 ) -> ThresholdCrossing {
     solve_ode_until_threshold_labelled(rhs, u, t_span, params, opts, monitor, threshold, None)
 }
@@ -1894,13 +2813,8 @@ pub fn solve_ode_until_threshold(
 /// accumulator). `None` is the public driver, byte for byte.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_ode_until_threshold_labelled(
-    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]),
-    u: &mut [f64],
-    t_span: (f64, f64),
-    params: &[f64],
-    opts: &OdeSolverOptions,
-    monitor: usize,
-    threshold: f64,
+    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]), u: &mut [f64], t_span: (f64, f64),
+    params: &[f64], opts: &OdeSolverOptions, monitor: usize, threshold: f64,
     labels: Option<&[String]>,
 ) -> ThresholdCrossing {
     // The crossing search bisects a step's continuous extension and has no exact counterpart,
@@ -1908,10 +2822,7 @@ pub(crate) fn solve_ode_until_threshold_labelled(
     let opts = &opts.for_integration();
     // The explicit re-solve pins its method, which also takes mid-segment switching off it:
     // a fallback that could escalate again would be the escalation it is undoing.
-    let pinned_explicit = OdeSolverOptions {
-        method: OdeMethod::EXPLICIT_FALLBACK,
-        ..*opts
-    };
+    let pinned_explicit = OdeSolverOptions { method: OdeMethod::EXPLICIT_FALLBACK, ..*opts };
     // Both early exits below return without stepping, so probe after them rather than before.
     if u[monitor] >= threshold || (t_span.1 - t_span.0).abs() < 1e-15 {
         return until_threshold_with(
@@ -1947,9 +2858,8 @@ pub(crate) fn solve_ode_until_threshold_labelled(
     // draw laundered out of a diverged stiff solve would be the worst possible outcome here,
     // so the retry is not optional.
     let u_entry = u.to_vec();
-    let run = until_threshold_with(
-        rhs, u, t_span, params, opts, monitor, threshold, method, labels,
-    );
+    let run =
+        until_threshold_with(rhs, u, t_span, params, opts, monitor, threshold, method, labels);
 
     // Both halves of the dense driver's guard, in the shape this driver reports outcomes in.
     //
@@ -1985,7 +2895,7 @@ pub(crate) fn solve_ode_until_threshold_labelled(
     .outcome
 }
 
-/// [`solve_ode_until_threshold`] with the stepper already chosen — the body both the probed
+/// `solve_ode_until_threshold` with the stepper already chosen — the body both the probed
 /// and the re-solved pass run through.
 ///
 /// Reports `(outcome, stiff_min_step_clamped)`. The second half is what lets the caller's
@@ -2029,14 +2939,8 @@ struct ThresholdRun {
 
 #[allow(clippy::too_many_arguments)]
 fn until_threshold_with(
-    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]),
-    u: &mut [f64],
-    t_span: (f64, f64),
-    params: &[f64],
-    opts: &OdeSolverOptions,
-    monitor: usize,
-    threshold: f64,
-    method: OdeMethod,
+    rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]), u: &mut [f64], t_span: (f64, f64),
+    params: &[f64], opts: &OdeSolverOptions, monitor: usize, threshold: f64, method: OdeMethod,
     labels: Option<&[String]>,
 ) -> ThresholdRun {
     let (t0, tf) = t_span;
@@ -2077,16 +2981,11 @@ fn until_threshold_with(
     // and is integrated badly does not merely cost accuracy in a prediction.
     let switching = opts.method == OdeMethod::Auto && opts.auto_switch;
     let mut accepted_since_probe = 0usize;
-    let mut switches = 0usize;
     let mut ran_stiff = method != OdeMethod::EXPLICIT_FALLBACK;
 
     for _step in 0..opts.max_steps {
         if t >= tf - 1e-15 {
-            return ended(
-                ThresholdCrossing::ReachedEnd,
-                stiff_min_step_clamped,
-                ran_stiff,
-            );
+            return ended(ThresholdCrossing::ReachedEnd, stiff_min_step_clamped, ran_stiff);
         }
 
         let dt_eff = dt.min(tf - t);
@@ -2166,10 +3065,11 @@ fn until_threshold_with(
             // driver's loop: read the same discriminator at the state just reached and swap the
             // stepper in place when it disagrees. Taken after the crossing test, so a step that
             // both advances and brackets the crossing still returns through the interpolant of
-            // the stepper that produced it.
+            // the stepper that produced it. One-way, as there (#2845): a span already on a
+            // stiff stepper is not re-probed, so it is never demoted back to `rk45`.
             accepted_since_probe += 1;
             if switching
-                && switches < MAX_AUTO_SWITCHES_PER_SEGMENT
+                && method == OdeMethod::EXPLICIT_FALLBACK
                 && accepted_since_probe >= AUTO_SWITCH_PROBE_INTERVAL
             {
                 accepted_since_probe = 0;
@@ -2180,7 +3080,6 @@ fn until_threshold_with(
                     stepper.set_dense_required(true);
                     err_exp = stepper.err_exp();
                     ran_stiff |= method != OdeMethod::EXPLICIT_FALLBACK;
-                    switches += 1;
                     // Fresh abort budget for the new stepper — see `integrate_dense_g`.
                     clamps = 0;
                 }
@@ -2196,10 +3095,7 @@ fn until_threshold_with(
         // its saves: a clamped step can still be the step that brackets the crossing, and the
         // bisection above has already returned it. Giving up on an answer the solver just
         // found would be a strictly worse outcome than the cost this budget exists to bound.
-        if opts
-            .stiff_abort_after
-            .is_some_and(|budget| clamps >= budget.max(1))
-        {
+        if opts.stiff_abort_after.is_some_and(|budget| clamps >= budget.max(1)) {
             return failed(
                 with_nonfinite_state_note(
                     u,
@@ -2253,10 +3149,7 @@ fn until_threshold_with(
 /// With `labels` the states are named by their labels, comma-joined as the sentence's subject
 /// (#2087), instead of the `state(s) <k>` index form that `None` prints.
 fn with_nonfinite_state_note(
-    u: &[f64],
-    t: f64,
-    labels: Option<&[String]>,
-    clause: String,
+    u: &[f64], t: f64, labels: Option<&[String]>, clause: String,
 ) -> String {
     let bad: Vec<String> = u
         .iter()
@@ -2268,27 +3161,18 @@ fn with_nonfinite_state_note(
         (0, _) => clause,
         // A label is a full noun phrase (`` [odes] state `x` ``, "the cumulative hazard of
         // CMT=3"), so the labelled form carries no "state(s)" prefix of its own.
-        (_, true) => format!(
-            "{} became non-finite before t={t:.6}; {clause}",
-            bad.join(", ")
-        ),
-        (1, false) => format!(
-            "state {} became non-finite before t={t:.6}; {clause}",
-            bad[0]
-        ),
-        (_, false) => format!(
-            "states {} became non-finite before t={t:.6}; {clause}",
-            bad.join(", ")
-        ),
+        (_, true) => format!("{} became non-finite before t={t:.6}; {clause}", bad.join(", ")),
+        (1, false) => format!("state {} became non-finite before t={t:.6}; {clause}", bad[0]),
+        (_, false) => {
+            format!("states {} became non-finite before t={t:.6}; {clause}", bad.join(", "))
+        }
     }
 }
 
 /// State `k` as a `Failed` message names it: its label when the caller supplied one, else the
 /// 0-based index.
 fn state_label(labels: Option<&[String]>, k: usize) -> String {
-    labels
-        .and_then(|l| l.get(k))
-        .map_or_else(|| k.to_string(), String::clone)
+    labels.and_then(|l| l.get(k)).map_or_else(|| k.to_string(), String::clone)
 }
 
 /// The monitored state as the subject of a `Failed` sentence: `monitored state <k>` without
@@ -2312,17 +3196,13 @@ pub struct SolPointG<T> {
 /// path, instantiated at a dual number so the jets carry `∂u/∂p` and `∂²u/∂p²` through the
 /// integration. `params` holds the PK parameters seeded as dual variables.
 ///
-/// **Step-size control reads `.val()` only** — the accept/reject decision and `dt` adaptation
+/// **Step-size control reads `.plain()` only** — the accept/reject decision and `dt` adaptation
 /// depend on values, never on derivatives, so the derivative flows through a *fixed* step
 /// sequence. (Adapting on a derivative norm would make the sensitivity inconsistent with the
 /// prediction.)
 pub fn solve_ode_g<T: crate::sens::num::PkNum>(
-    rhs: &dyn Fn(&[T], &[T], f64, &mut [T]),
-    u0: &[T],
-    t_span: (f64, f64),
-    params: &[T],
-    saveat: &[f64],
-    opts: &OdeSolverOptions,
+    rhs: &dyn Fn(&[T], &[T], f64, &mut [T]), u0: &[T], t_span: (f64, f64), params: &[T],
+    saveat: &[f64], opts: &OdeSolverOptions,
 ) -> Vec<SolPointG<T>> {
     solve_ode_g_with_stats(rhs, u0, t_span, params, saveat, opts, None)
 }
@@ -2331,37 +3211,17 @@ pub fn solve_ode_g<T: crate::sens::num::PkNum>(
 /// [`solve_ode_certified`], and like it the only `solve_ode_g*` route that honours
 /// [`OdeMethod::Linear`].
 pub(crate) fn solve_ode_g_certified<T: crate::sens::num::PkNum>(
-    rhs: &dyn Fn(&[T], &[T], f64, &mut [T]),
-    u0: &[T],
-    t_span: (f64, f64),
-    params: &[T],
-    saveat: &[f64],
+    rhs: &RhsG<'_, T>, u0: &[T], t_span: (f64, f64), params: &[T], saveat: &[f64],
     opts: &OdeSolverOptions,
 ) -> Vec<SolPointG<T>> {
     let mut auto_state = OdeAutoSwitchState::default();
-    integrate_resolved_g(
-        rhs,
-        u0,
-        t_span,
-        params,
-        saveat,
-        &[],
-        opts,
-        None,
-        &mut auto_state,
-    )
-    .0
+    integrate_resolved_g(rhs, u0, t_span, params, saveat, &[], opts, None, &mut auto_state).0
 }
 
 /// [`solve_ode_g`] with optional adaptive-step instrumentation.
 pub fn solve_ode_g_with_stats<T: crate::sens::num::PkNum>(
-    rhs: &dyn Fn(&[T], &[T], f64, &mut [T]),
-    u0: &[T],
-    t_span: (f64, f64),
-    params: &[T],
-    saveat: &[f64],
-    opts: &OdeSolverOptions,
-    stats: Option<&mut OdeSolverStats>,
+    rhs: &dyn Fn(&[T], &[T], f64, &mut [T]), u0: &[T], t_span: (f64, f64), params: &[T],
+    saveat: &[f64], opts: &OdeSolverOptions, stats: Option<&mut OdeSolverStats>,
 ) -> Vec<SolPointG<T>> {
     solve_ode_g_dense(rhs, u0, t_span, params, saveat, &[], opts, stats).0
 }
@@ -2370,13 +3230,8 @@ pub fn solve_ode_g_with_stats<T: crate::sens::num::PkNum>(
 /// intervals of one prediction/sensitivity walk.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_ode_g_with_auto_state<T: crate::sens::num::PkNum>(
-    rhs: &dyn Fn(&[T], &[T], f64, &mut [T]),
-    u0: &[T],
-    t_span: (f64, f64),
-    params: &[T],
-    saveat: &[f64],
-    opts: &OdeSolverOptions,
-    auto_state: &mut OdeAutoSwitchState,
+    rhs: &RhsG<'_, T>, u0: &[T], t_span: (f64, f64), params: &[T], saveat: &[f64],
+    opts: &OdeSolverOptions, auto_state: &mut OdeAutoSwitchState,
 ) -> Vec<SolPointG<T>> {
     integrate_resolved_g(rhs, u0, t_span, params, saveat, &[], opts, None, auto_state).0
 }
@@ -2387,18 +3242,13 @@ pub(crate) fn solve_ode_g_with_auto_state<T: crate::sens::num::PkNum>(
 /// at an event time, say) has one to call.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_ode_g_dense<T: crate::sens::num::PkNum>(
-    rhs: &dyn Fn(&[T], &[T], f64, &mut [T]),
-    u0: &[T],
-    t_span: (f64, f64),
-    params: &[T],
-    saveat: &[f64],
-    interp_at: &[f64],
-    opts: &OdeSolverOptions,
-    stats: Option<&mut OdeSolverStats>,
+    rhs: &dyn Fn(&[T], &[T], f64, &mut [T]), u0: &[T], t_span: (f64, f64), params: &[T],
+    saveat: &[f64], interp_at: &[f64], opts: &OdeSolverOptions, stats: Option<&mut OdeSolverStats>,
 ) -> (Vec<SolPointG<T>>, Vec<SolPointG<T>>) {
     let mut auto_state = OdeAutoSwitchState::default();
+    let rhs = rhs_of_f64_time(rhs);
     integrate_resolved_g(
-        rhs,
+        &rhs,
         u0,
         t_span,
         params,
@@ -2449,9 +3299,7 @@ pub(crate) struct SolverStatsScope {
 impl SolverStatsScope {
     /// Begin collecting on this thread.
     pub(crate) fn enter() -> Self {
-        Self {
-            prev: STATS_SINK.with(|c| c.replace(Some(OdeSolverStats::default()))),
-        }
+        Self { prev: STATS_SINK.with(|c| c.replace(Some(OdeSolverStats::default()))) }
     }
 
     /// Counters accumulated since [`enter`](Self::enter).
@@ -2466,6 +3314,18 @@ impl Drop for SolverStatsScope {
     }
 }
 
+/// Run `f` and return what it integrated on this thread next to its result. The counters are
+/// added to the enclosing [`SolverStatsScope`], if any, which a nested scope would leave short
+/// of `f`'s work.
+pub(crate) fn with_solver_stats<R>(f: impl FnOnce() -> R) -> (R, OdeSolverStats) {
+    let scope = SolverStatsScope::enter();
+    let out = f();
+    let stats = scope.collected();
+    drop(scope);
+    record_to_stats_sink(&stats);
+    (out, stats)
+}
+
 /// Whether a [`SolverStatsScope`] is collecting on this thread.
 #[inline]
 fn stats_sink_active() -> bool {
@@ -2474,7 +3334,7 @@ fn stats_sink_active() -> bool {
 
 /// Add one integration's counters to the active scope, if any.
 #[inline]
-fn record_to_stats_sink(stats: &OdeSolverStats) {
+pub(crate) fn record_to_stats_sink(stats: &OdeSolverStats) {
     STATS_SINK.with(|c| {
         if let Some(mut acc) = c.get() {
             acc.merge(stats);
@@ -2508,14 +3368,32 @@ pub(crate) fn record_abandoned_non_finite_timeline(stats: Option<&mut OdeSolverS
     // hand-written `STATS_SINK` read-modify-write next to `record_to_stats_sink`'s: this is
     // also what makes `merge`'s `abandoned_non_finite_timeline` line reachable, since nothing
     // else ever produces a non-scope `OdeSolverStats` carrying the field.
-    let one = OdeSolverStats {
-        abandoned_non_finite_timeline: 1,
-        ..Default::default()
-    };
+    let one = OdeSolverStats { abandoned_non_finite_timeline: 1, ..Default::default() };
     record_to_stats_sink(&one);
     if let Some(s) = stats {
         s.merge(&one);
     }
+}
+
+/// `n` segments of the exact linear path a compiled plan integrates instead, into the open
+/// [`SolverStatsScope`] (#2786): its recording declined them, and the plan replays that.
+pub(crate) fn note_linear_declines(n: usize) {
+    if stats_sink_active() {
+        record_to_stats_sink(&OdeSolverStats { linear_declined_segments: n, ..Default::default() });
+    }
+}
+
+/// `NaN` in every component, jets included, at every `saveat` and `interp_at` time: what a
+/// segment entered with a non-finite state returns without stepping (#2788). `v · NaN`, as in
+/// `integrate_dense_g`'s diverged tail, so a dual's gradient and Hessian block are `NaN` too.
+fn nan_trajectory<T: PkNum>(
+    u0: &[T], saveat: &[f64], interp_at: &[f64],
+) -> (Vec<SolPointG<T>>, Vec<SolPointG<T>>) {
+    let nan: Vec<T> = u0.iter().map(|&v| v * T::from_f64(f64::NAN)).collect();
+    let at = |times: &[f64]| -> Vec<SolPointG<T>> {
+        times.iter().map(|&t| SolPointG { t, u: nan.clone() }).collect()
+    };
+    (at(saveat), at(interp_at))
 }
 
 /// [`integrate_resolved_g_inner`] with the thread-local [`SolverStatsScope`] tee.
@@ -2523,17 +3401,13 @@ pub(crate) fn record_abandoned_non_finite_timeline(stats: Option<&mut OdeSolverS
 /// Off the diagnostic path this is one `Cell` read per segment and the same call as before.
 #[allow(clippy::too_many_arguments)]
 fn integrate_resolved_g<T: PkNum>(
-    rhs: &dyn Fn(&[T], &[T], f64, &mut [T]),
-    u0: &[T],
-    t_span: (f64, f64),
-    params: &[T],
-    saveat: &[f64],
-    interp_at: &[f64],
-    opts: &OdeSolverOptions,
-    stats: Option<&mut OdeSolverStats>,
+    rhs: &RhsG<'_, T>, u0: &[T], t_span: (f64, f64), params: &[T], saveat: &[f64],
+    interp_at: &[f64], opts: &OdeSolverOptions, stats: Option<&mut OdeSolverStats>,
     auto_state: &mut OdeAutoSwitchState,
 ) -> (Vec<SolPointG<T>>, Vec<SolPointG<T>>) {
-    if !stats_sink_active() {
+    // A recording type's solve (#2786) records a plan, which happens or not by what the plan
+    // cache holds: not an integration the counters describe.
+    if !stats_sink_active() || T::RECORDS_BRANCHES {
         return integrate_resolved_g_inner(
             rhs, u0, t_span, params, saveat, interp_at, opts, stats, auto_state,
         );
@@ -2573,7 +3447,7 @@ fn integrate_resolved_g<T: PkNum>(
 /// silently re-solved as something else would be the worse surprise.
 ///
 /// Generic over `T`, so the `f64` prediction and the `Dual2` sensitivity solve share one copy
-/// of both the resolution and the guard. Every trigger but one reads `.val()` only and sees
+/// of both the resolution and the guard. Every trigger but one reads `.plain()` only and sees
 /// the same values, so the two make the same decision on the same segment and the gradient
 /// keeps differentiating the trajectory the predictor reports.
 ///
@@ -2584,19 +3458,47 @@ fn integrate_resolved_g<T: PkNum>(
 /// a derivative.
 #[allow(clippy::too_many_arguments)]
 fn integrate_resolved_g_inner<T: PkNum>(
-    rhs: &dyn Fn(&[T], &[T], f64, &mut [T]),
-    u0: &[T],
-    t_span: (f64, f64),
-    params: &[T],
-    saveat: &[f64],
-    interp_at: &[f64],
-    opts: &OdeSolverOptions,
-    mut stats: Option<&mut OdeSolverStats>,
+    rhs: &RhsG<'_, T>, u0: &[T], t_span: (f64, f64), params: &[T], saveat: &[f64],
+    interp_at: &[f64], opts: &OdeSolverOptions, mut stats: Option<&mut OdeSolverStats>,
     auto_state: &mut OdeAutoSwitchState,
 ) -> (Vec<SolPointG<T>>, Vec<SolPointG<T>>) {
+    // The driver below reads values; a recording reaches it only through `T::ode_segment`.
+    // A type that records without one (a nested dual over a recording) cannot be integrated:
+    // a compile error at the instantiation, not a failed recording at run time.
+    const {
+        assert!(
+            T::ODE_DRIVER_OK,
+            "the ODE driver cannot be instantiated over a nested dual of a recording"
+        )
+    };
+    // A segment handed a non-finite state has nothing to integrate (#2788). Every stepper
+    // couples the components through `u`, so its error norm is `NaN` from the first attempt:
+    // the step shrinks to `min_dt`, force-accepts `MAX_CONSECUTIVE_MIN_STEP_CLAMPS` times and
+    // stops diverged with a `NaN` tail (#1539) — after a stiffness probe that may have put it on
+    // an implicit stepper and the escalation guard's explicit re-solve on top. The exact linear
+    // path declines it at its self-check first. That is the same all-`NaN` result at the cost
+    // of hundreds of RHS evaluations, and an inner line search probing an absurd η reaches it
+    // on every later segment of the subject: measured on the melphalan 2-cpt model at a FOCEI
+    // plateau, 64% of the declined linear segments started all-`NaN`. Return that result
+    // directly, counted as the stepper counted it — an unfinished segment that diverged — so
+    // the fit's `ode_solver` warning reads the same. A zero-length span is left alone: no
+    // stepper runs there, and it returns `u0` as it was.
+    if (t_span.1 - t_span.0).abs() >= 1e-15
+        && u0.iter().any(|&v| {
+            // A recordable test (`val` would fail a recording), `false` on `NaN`.
+            use crate::sens::num::BranchCmp::{Gt, Lt};
+            !(v.br_cmp_c(Gt, f64::NEG_INFINITY) && v.br_cmp_c(Lt, f64::INFINITY))
+        })
+    {
+        if let Some(s) = stats.as_deref_mut() {
+            s.unfinished_segments += 1;
+            s.diverged_segments += 1;
+        }
+        return nan_trajectory(u0, saveat, interp_at);
+    }
     // A certified-linear model's segment is propagated exactly (#852). Every integration entry
     // point funnels through here, so the dense segments, the steady-state run-in cycles and the
-    // `Dual1`/`Dual2` sensitivity solves all take the same exact path without being threaded
+    // `Dual2`/`Dual2` sensitivity solves all take the same exact path without being threaded
     // individually. A segment it declines is integrated as `Auto` would integrate it.
     if opts.method == OdeMethod::Linear {
         if (t_span.1 - t_span.0).abs() >= 1e-15 {
@@ -2614,6 +3516,7 @@ fn integrate_resolved_g_inner<T: PkNum>(
             if let Some(s) = stats.as_deref_mut() {
                 s.linear_declined_segments += 1;
             }
+            T::note_linear_decline();
         }
         return integrate_resolved_g_inner(
             rhs,
@@ -2626,6 +3529,15 @@ fn integrate_resolved_g_inner<T: PkNum>(
             stats,
             auto_state,
         );
+    }
+    // A recording type (#2786) records the segment as a call that runs the rest of this
+    // function at run time, over steppers carrying its lanes.
+    if T::RECORDS_BRANCHES {
+        if let Some(out) =
+            T::ode_segment(rhs, u0, t_span, params, saveat, interp_at, opts, auto_state)
+        {
+            return out;
+        }
     }
     // A zero-length span returns `u0` at every requested time without stepping, so there is
     // no stepper to choose and no reason to pay for a Jacobian. Dosing timelines produce these
@@ -2655,10 +3567,7 @@ fn integrate_resolved_g_inner<T: PkNum>(
     // The explicit re-solve the guard falls back to **pins** its method, which is also what
     // takes mid-segment switching off it (`integrate_dense_g` switches only under `auto`): a
     // re-solve that could escalate again would be the escalation the guard is undoing.
-    let pinned_explicit = OdeSolverOptions {
-        method: OdeMethod::EXPLICIT_FALLBACK,
-        ..*opts
-    };
+    let pinned_explicit = OdeSolverOptions { method: OdeMethod::EXPLICIT_FALLBACK, ..*opts };
 
     // Not a guarded solve — a named method, or `auto` reading the system as non-stiff *and*
     // unable to change its mind later. Nothing to discard, and the caller's counters are
@@ -2786,12 +3695,8 @@ fn integrate_resolved_g_inner<T: PkNum>(
     // that clamps its way to `tf` is the ordinary stability-limited outcome that clause already
     // describes, not a second failure to re-report here.
     let mut fallback = OdeSolverStats::default();
-    let fallback_out = run(
-        OdeMethod::EXPLICIT_FALLBACK,
-        &pinned_explicit,
-        Some(&mut fallback),
-        auto_state,
-    );
+    let fallback_out =
+        run(OdeMethod::EXPLICIT_FALLBACK, &pinned_explicit, Some(&mut fallback), auto_state);
     // Scored on the same two finiteness questions as the attempt, jets included (#1204 item
     // 4): an explicit re-solve that returns finite values with `NaN` jets has not repaired
     // the gradient the guard discarded the escalation to repair, and reporting it as a
@@ -2812,17 +3717,16 @@ fn integrate_resolved_g_inner<T: PkNum>(
 
 /// Whether every saved state is finite, reading values only (`T = Dual2` decides identically
 /// to `T = f64`, which is what keeps the two paths on the same stepper).
+/// Non-recording: the adaptive driver decides on the value lane. A recording type never reaches it: `T::ode_segment` records the segment as a loop call (the f64 driver runs at run time) and returns before this code, except after the recording has already failed.
 fn finite_g<T: PkNum>(points: &[SolPointG<T>]) -> bool {
-    points
-        .iter()
-        .all(|p| p.u.iter().all(|v| v.val().is_finite()))
+    points.iter().all(|p| p.u.iter().all(|v| v.plain().is_finite()))
 }
 
 /// Whether every saved state's **derivative jets** are finite, reading the jets only.
 ///
 /// The deliberate counterpart to [`finite_g`]: at `T = f64` this is a compile-time `true`
 /// (there are no jets), so the prediction path decides exactly as it did before #1204 and
-/// only a `Dual1`/`Dual2` solve can fail it. See the escalation guard for why that
+/// only a `Dual2`/`Dual2` solve can fail it. See the escalation guard for why that
 /// asymmetry is wanted rather than tolerated.
 fn jets_finite_g<T: PkNum>(points: &[SolPointG<T>]) -> bool {
     points.iter().all(|p| p.u.iter().all(|v| v.jets_finite()))
@@ -2832,6 +3736,69 @@ fn jets_finite_g<T: PkNum>(points: &[SolPointG<T>]) -> bool {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    /// A hook that serves nothing: only its identity matters to the restore tests.
+    struct NullHook;
+    impl LaneHook for NullHook {
+        fn stepper(&self, _: usize, _: OdeMethod) -> Box<dyn Stepper<f64>> {
+            unreachable!()
+        }
+        fn begin(&self) {}
+        fn point(&self, _: bool) {}
+        fn interp(&self, _: f64, _: f64, _: usize) {}
+        fn interp_done(&self) {}
+        fn tail(&self, _: bool, _: bool) {}
+        fn switches(&self) -> usize {
+            0
+        }
+        fn force(&self, _: Option<(usize, bool)>) {}
+        fn switch_g(&self, _: &[f64], _: f64, _: &mut [f64]) {}
+        fn jump(&self, _: usize, _: bool, _: f64) {}
+    }
+
+    /// `with_lane_hook` puts the previous hook back on a panic in `f` too (#2786 review #8): a
+    /// rayon worker outlives the operation, and a stale hook would serve a dead operation's
+    /// stepper to every later `f64` solve on that thread. Nested, so both levels are checked:
+    /// the inner panic leaves the outer hook in force, the outer one's end leaves none. Dies
+    /// when the restore goes back to running only on a normal return.
+    #[test]
+    fn a_lane_hook_is_restored_when_its_closure_panics() {
+        use std::rc::Rc;
+        assert!(lane_hook::<f64>().is_none(), "a clean thread");
+        let outer: Rc<dyn LaneHook> = Rc::new(NullHook);
+        let inner: Rc<dyn LaneHook> = Rc::new(NullHook);
+        let (o, i) = (outer.clone(), inner.clone());
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_lane_hook(o.clone(), || {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    with_lane_hook(i.clone(), || panic!("the inner operation fails"))
+                }));
+                assert!(r.is_err());
+                let now = lane_hook::<f64>().expect("the outer hook is back in force");
+                assert!(Rc::ptr_eq(&now, &o), "the outer hook, not the dead inner one");
+                panic!("the outer operation fails");
+            })
+        }));
+        assert!(r.is_err());
+        assert!(lane_hook::<f64>().is_none(), "no hook outlives the panicked operation");
+        // Normal return restores too, and the hook is not kept alive by the thread.
+        with_lane_hook(outer.clone(), || ());
+        assert!(lane_hook::<f64>().is_none());
+        assert_eq!(Rc::strong_count(&outer), 2, "only `outer` and its clone `o`");
+        assert_eq!(Rc::strong_count(&inner), 2);
+    }
+
+    /// A solve starts with no stale switch count: a right-hand side that said `k` switches in an
+    /// earlier evaluation on this thread must not make a switch-free solve watch any (#2786
+    /// review nit). Dies when the solve entry stops clearing it.
+    #[test]
+    fn a_solve_starts_with_no_stale_switch_count() {
+        note_switches(3);
+        let rhs = |u: &[f64], _: &[f64], _: f64, du: &mut [f64]| du[0] = -u[0];
+        let out = solve_ode(&rhs, &[1.0], (0.0, 1.0), &[], &[1.0], &OdeSolverOptions::default());
+        assert!((out[0].u[0] - (-1.0f64).exp()).abs() < 1e-4);
+        assert_eq!(take_switches(), 0, "the stale count was cleared at entry");
+    }
 
     // -- Fit-scoped solver-option override (#1212) -------------------------------------
     //
@@ -2862,20 +3829,14 @@ mod tests {
 
     #[test]
     fn untouched_fit_options_carry_no_override() {
-        assert!(crate::types::FitOptions::default()
-            .ode_solver_override()
-            .is_empty());
+        assert!(crate::types::FitOptions::default().ode_solver_override().is_empty());
     }
 
     /// The no-loosening half of #1212: a caller who never touched `ode_reltol` must not
     /// pull a model file that pinned `1e-10` back to the `1e-4` default.
     #[test]
     fn an_empty_override_keeps_a_pinned_spec_value() {
-        let baked = OdeSolverOptions {
-            reltol: 1e-10,
-            abstol: 1e-12,
-            ..Default::default()
-        };
+        let baked = OdeSolverOptions { reltol: 1e-10, abstol: 1e-12, ..Default::default() };
         let merged = OdeSolverOverride::default().apply_to(baked);
         assert_eq!(merged.reltol, 1e-10);
         assert_eq!(merged.abstol, 1e-12);
@@ -2924,10 +3885,8 @@ mod tests {
         // Nothing armed: the spec's own value, untouched.
         assert_eq!(effective_solver_options(baked).reltol, baked.reltol);
 
-        let outer = arm_ode_solver_override(OdeSolverOverride {
-            reltol: Some(1e-9),
-            ..Default::default()
-        });
+        let outer =
+            arm_ode_solver_override(OdeSolverOverride { reltol: Some(1e-9), ..Default::default() });
         assert_eq!(effective_solver_options(baked).reltol, 1e-9);
         {
             // A nested fit's opinion wins while it runs...
@@ -2944,15 +3903,19 @@ mod tests {
             // mean the spec's baked value, not the enclosing fit's tolerance.
             let _quiet = arm_ode_solver_override(OdeSolverOverride::default());
             assert_eq!(effective_solver_options(baked).reltol, baked.reltol);
+            // ...and a compiled plan sees it as the same as no fit at all (a plan recorded on
+            // a shared-pool worker serves the thread that armed an empty override).
+            assert_eq!(current_ode_override(), None);
         }
         assert_eq!(effective_solver_options(baked).reltol, 1e-9);
+        assert!(current_ode_override().is_some());
         drop(outer);
         assert_eq!(effective_solver_options(baked).reltol, baked.reltol);
     }
 
     /// Concurrent fits with different ODE settings must not see each other's — the case a
     /// single process-global slot cannot express at all, and the one `ferx-tools` reaches by
-    /// running `fit()` from a `par_iter` while `api::pool` lets other callers fit at the same
+    /// running `fit()` from a `par_iter` while `pool` lets other callers fit at the same
     /// time.
     ///
     /// Two earlier shapes failed exactly here. A global slot restored on drop let one fit's
@@ -3017,15 +3980,12 @@ mod tests {
     #[test]
     fn only_the_pool_built_for_an_override_carries_it() {
         let baked = OdeSolverOptions::default();
-        let ov = OdeSolverOverride {
-            reltol: Some(1e-11),
-            ..Default::default()
-        };
+        let ov = OdeSolverOverride { reltol: Some(1e-11), ..Default::default() };
         let _tight = arm_ode_solver_override(ov);
 
         // The shared pool's workers never install an override, so a default-options fit
         // running there is unaffected by the arming on this thread.
-        if let Some(pool) = crate::api::default_fit_pool() {
+        if let Some(pool) = crate::pool::default_fit_pool() {
             pool.install(|| {
                 assert_eq!(
                     effective_solver_options(baked).reltol,
@@ -3036,16 +3996,12 @@ mod tests {
         }
 
         // The pool keyed to this override does carry it — on threads that armed nothing.
-        let pool = crate::api::fit_scope_pool(ov.into(), 2).expect("the override pool builds");
+        let pool = crate::pool::fit_scope_pool(ov.into(), 2).expect("the override pool builds");
         pool.install(|| {
             assert_eq!(effective_solver_options(baked).reltol, 1e-11);
             // ...including inside a nested fan-out, which is where the real integrations
             // happen.
-            use rayon::prelude::*;
-            let seen: Vec<f64> = (0..8)
-                .into_par_iter()
-                .map(|_| effective_solver_options(baked).reltol)
-                .collect();
+            let seen: Vec<f64> = crate::par::map(8, |_| effective_solver_options(baked).reltol);
             assert!(
                 seen.iter().all(|&r| r == 1e-11),
                 "a worker of the override pool integrated at the baked tolerance: {seen:?}"
@@ -3085,7 +4041,7 @@ mod tests {
                 stiff_abort_after: Some(Some(1)),
                 auto_switch: Some(false),
             };
-            let pool = crate::api::fit_scope_pool(ov.into(), 2).expect("the override pool builds");
+            let pool = crate::pool::fit_scope_pool(ov.into(), 2).expect("the override pool builds");
             pool.install(|| {
                 let eff = effective_solver_options(baked);
                 assert_eq!(eff.reltol, 1e-9);
@@ -3099,11 +4055,8 @@ mod tests {
 
         // A budget of `None` is distinct from the field being unset: it has to overwrite the
         // baked `Some(7)` rather than leave it standing.
-        let ov = OdeSolverOverride {
-            stiff_abort_after: Some(None),
-            ..Default::default()
-        };
-        let pool = crate::api::fit_scope_pool(ov.into(), 2).expect("the override pool builds");
+        let ov = OdeSolverOverride { stiff_abort_after: Some(None), ..Default::default() };
+        let pool = crate::pool::fit_scope_pool(ov.into(), 2).expect("the override pool builds");
         pool.install(|| assert_eq!(effective_solver_options(baked).stiff_abort_after, None));
     }
 
@@ -3118,18 +4071,15 @@ mod tests {
     #[test]
     fn a_nested_call_that_pins_threads_stays_on_the_override_pool() {
         let baked = OdeSolverOptions::default();
-        let opts = crate::types::FitOptions {
-            ode_reltol: 1e-11,
-            threads: Some(2),
-            ..Default::default()
-        };
+        let opts =
+            crate::types::FitOptions { ode_reltol: 1e-11, threads: Some(2), ..Default::default() };
         let ov = opts.ode_solver_override();
-        let pool = crate::api::fit_scope_pool(ov.into(), 2).expect("the override pool builds");
+        let pool = crate::pool::fit_scope_pool(ov.into(), 2).expect("the override pool builds");
         pool.install(|| {
             // Already a worker carrying `ov` — exactly the state that made the short-circuit
             // look safe.
             assert_eq!(effective_solver_options(baked).reltol, 1e-11);
-            crate::api::install_on_fit_pool(&opts, || {
+            crate::pool::install_on_fit_pool(&opts, || {
                 assert_eq!(
                     effective_solver_options(baked).reltol,
                     1e-11,
@@ -3146,17 +4096,11 @@ mod tests {
     /// or a bootstrap's independently budgeted replicate fits would share one worker budget.
     #[test]
     fn the_override_pool_table_is_keyed_by_the_override() {
-        let a = OdeSolverOverride {
-            reltol: Some(1e-9),
-            ..Default::default()
-        };
-        let b = OdeSolverOverride {
-            reltol: Some(1e-10),
-            ..Default::default()
-        };
-        let pool_a = crate::api::fit_scope_pool(a.into(), 2).expect("pool a");
-        let pool_b = crate::api::fit_scope_pool(b.into(), 2).expect("pool b");
-        let pool_a_again = crate::api::fit_scope_pool(a.into(), 2).expect("pool a again");
+        let a = OdeSolverOverride { reltol: Some(1e-9), ..Default::default() };
+        let b = OdeSolverOverride { reltol: Some(1e-10), ..Default::default() };
+        let pool_a = crate::pool::fit_scope_pool(a.into(), 2).expect("pool a");
+        let pool_b = crate::pool::fit_scope_pool(b.into(), 2).expect("pool b");
+        let pool_a_again = crate::pool::fit_scope_pool(a.into(), 2).expect("pool a again");
         assert!(
             pool_a.install(|| std::thread::current().id())
                 != pool_a_again.install(|| std::thread::current().id()),
@@ -3169,7 +4113,7 @@ mod tests {
         );
         // Width is part of the key too: a fit that pinned `threads` must not be handed a pool
         // of some other width.
-        let narrow = crate::api::fit_scope_pool(a.into(), 1).expect("pool a, one thread");
+        let narrow = crate::pool::fit_scope_pool(a.into(), 1).expect("pool a, one thread");
         assert!(
             pool_a.install(|| std::thread::current().id())
                 != narrow.install(|| std::thread::current().id())
@@ -3263,16 +4207,8 @@ mod tests {
         let opts = OdeSolverOptions::default();
 
         let reference = solve_ode(&rhs, &[1.0, 0.0], (0.0, 12.0), &[], &saveat, &opts);
-        let (hard, soft) = solve_ode_dense(
-            &rhs,
-            &[1.0, 0.0],
-            (0.0, 12.0),
-            &[],
-            &saveat,
-            &interp_at,
-            &opts,
-            None,
-        );
+        let (hard, soft) =
+            solve_ode_dense(&rhs, &[1.0, 0.0], (0.0, 12.0), &[], &saveat, &interp_at, &opts, None);
 
         assert_eq!(hard.len(), saveat.len());
         assert_eq!(soft.len(), interp_at.len());
@@ -3299,21 +4235,9 @@ mod tests {
 
         // Tight tolerance ⇒ small steps ⇒ the Hermite read-back is near-exact, so
         // this pins the *interpolant* rather than the solver's own truncation.
-        let tight = OdeSolverOptions {
-            abstol: 1e-10,
-            reltol: 1e-9,
-            ..Default::default()
-        };
-        let (_h, soft) = solve_ode_dense(
-            &rhs,
-            &[1.0, 0.0],
-            (0.0, 10.0),
-            &[],
-            &saveat,
-            &interp_at,
-            &tight,
-            None,
-        );
+        let tight = OdeSolverOptions { abstol: 1e-10, reltol: 1e-9, ..Default::default() };
+        let (_h, soft) =
+            solve_ode_dense(&rhs, &[1.0, 0.0], (0.0, 10.0), &[], &saveat, &interp_at, &tight, None);
         for (i, s) in soft.iter().enumerate() {
             let t = interp_at[i];
             assert_relative_eq!(s.t, t, epsilon = 1e-12);
@@ -3326,16 +4250,8 @@ mod tests {
         // (the 8.5 point sits inside a large 6→10 step). 1e-3 covers Hermite-over-a-
         // large-step error while still catching a broken interpolant (≫ 1e-3 off).
         let prod = OdeSolverOptions::default();
-        let (_h2, soft2) = solve_ode_dense(
-            &rhs,
-            &[1.0, 0.0],
-            (0.0, 10.0),
-            &[],
-            &saveat,
-            &interp_at,
-            &prod,
-            None,
-        );
+        let (_h2, soft2) =
+            solve_ode_dense(&rhs, &[1.0, 0.0], (0.0, 10.0), &[], &saveat, &interp_at, &prod, None);
         let clamped = solve_ode(&rhs, &[1.0, 0.0], (0.0, 10.0), &[], &interp_at, &prod);
         for (i, s) in soft2.iter().enumerate() {
             assert_relative_eq!(s.u[0], clamped[i].u[0], epsilon = 1e-3);
@@ -3353,16 +4269,8 @@ mod tests {
         let saveat = vec![4.0];
         let interp_at = vec![0.0, 4.0];
         let opts = OdeSolverOptions::default();
-        let (hard, soft) = solve_ode_dense(
-            &rhs,
-            &[1.0],
-            (0.0, 4.0),
-            &[],
-            &saveat,
-            &interp_at,
-            &opts,
-            None,
-        );
+        let (hard, soft) =
+            solve_ode_dense(&rhs, &[1.0], (0.0, 4.0), &[], &saveat, &interp_at, &opts, None);
         assert_eq!(soft.len(), 2);
         assert_relative_eq!(soft[0].u[0], 1.0, epsilon = 1e-12); // t=0 → u0
         assert_eq!(soft[1].u[0], hard[0].u[0]); // t=4 boundary == hard save (exact)
@@ -3374,16 +4282,8 @@ mod tests {
     fn solve_ode_dense_zero_span_fills_soft() {
         let rhs = |_u: &[f64], _p: &[f64], _t: f64, du: &mut [f64]| du[0] = 1.0;
         let opts = OdeSolverOptions::default();
-        let (hard, soft) = solve_ode_dense(
-            &rhs,
-            &[7.0],
-            (3.0, 3.0),
-            &[],
-            &[3.0],
-            &[3.0, 3.0],
-            &opts,
-            None,
-        );
+        let (hard, soft) =
+            solve_ode_dense(&rhs, &[7.0], (3.0, 3.0), &[], &[3.0], &[3.0, 3.0], &opts, None);
         assert_eq!(hard.len(), 1);
         assert_eq!(soft.len(), 2);
         assert!(soft.iter().all(|p| (p.u[0] - 7.0).abs() < 1e-12));
@@ -3417,11 +4317,7 @@ mod tests {
             du[0] = -0.5 * u[0]; // concentration
             du[1] = 0.1 * u[0]; // cumulative hazard
         };
-        let opts = OdeSolverOptions {
-            abstol: 1e-10,
-            reltol: 1e-9,
-            ..OdeSolverOptions::default()
-        };
+        let opts = OdeSolverOptions { abstol: 1e-10, reltol: 1e-9, ..OdeSolverOptions::default() };
         let mut u = [10.0, 0.0];
         match solve_ode_until_threshold(&rhs, &mut u, (0.0, 1000.0), &[], &opts, 1, 1.0) {
             ThresholdCrossing::Crossed(t) => {
@@ -3485,10 +4381,7 @@ mod tests {
             &mut u_rk,
             (0.0, 5.0),
             &[],
-            &OdeSolverOptions {
-                method: OdeMethod::Rk45,
-                ..Default::default()
-            },
+            &OdeSolverOptions { method: OdeMethod::Rk45, ..Default::default() },
             1,
             4.0,
         );
@@ -3523,10 +4416,7 @@ mod tests {
             &mut u,
             (0.0, 1.0),
             &[],
-            &OdeSolverOptions {
-                method: OdeMethod::Rodas4,
-                ..Default::default()
-            },
+            &OdeSolverOptions { method: OdeMethod::Rodas4, ..Default::default() },
             1,
             f64::INFINITY,
         );
@@ -3574,11 +4464,7 @@ mod tests {
         };
         // `min_dt = 1.0` is far above what this system's fast mode admits, so every step is a
         // force-accepted clamp.
-        let stalling = OdeSolverOptions {
-            initial_dt: 1.0,
-            min_dt: 1.0,
-            ..Default::default()
-        };
+        let stalling = OdeSolverOptions { initial_dt: 1.0, min_dt: 1.0, ..Default::default() };
 
         let mut u = [0.0, 0.0];
         let named = solve_ode_until_threshold(
@@ -3586,10 +4472,7 @@ mod tests {
             &mut u,
             (0.0, 5.0),
             &[],
-            &OdeSolverOptions {
-                method: OdeMethod::Rodas4,
-                ..stalling
-            },
+            &OdeSolverOptions { method: OdeMethod::Rodas4, ..stalling },
             1,
             3.0,
         );
@@ -3643,11 +4526,7 @@ mod tests {
         );
         // A different solve in between leaves stale stages and a carried `k1` behind.
         let _other = run([5.0, 1.0], 1.9);
-        assert_eq!(
-            run([2.0, 0.0], 0.7),
-            fresh,
-            "the reused stepper took other steps"
-        );
+        assert_eq!(run([2.0, 0.0], 0.7), fresh, "the reused stepper took other steps");
     }
 
     /// Review r1 #1: a pool filled with steppers of other state sizes still takes the one
@@ -3656,9 +4535,7 @@ mod tests {
     #[test]
     fn a_full_rk45_pool_evicts_its_oldest_stepper() {
         RK45_POOL.with(|p| p.borrow_mut().clear());
-        let held: Vec<_> = (10..10 + RK45_POOL_MAX)
-            .map(PooledRk45::<f64>::take)
-            .collect();
+        let held: Vec<_> = (10..10 + RK45_POOL_MAX).map(PooledRk45::<f64>::take).collect();
         drop(held);
         assert_eq!(RK45_POOL.with(|p| p.borrow().len()), RK45_POOL_MAX);
         drop(PooledRk45::<f64>::take(2));
@@ -3669,11 +4546,7 @@ mod tests {
                 .collect()
         });
         assert_eq!(sizes.len(), RK45_POOL_MAX);
-        assert_eq!(
-            sizes.last(),
-            Some(&2),
-            "the newest stepper is kept: {sizes:?}"
-        );
+        assert_eq!(sizes.last(), Some(&2), "the newest stepper is kept: {sizes:?}");
         assert!(!sizes.contains(&10), "the oldest one is evicted: {sizes:?}");
     }
 
@@ -3763,10 +4636,7 @@ mod tests {
         let rhs = |_u: &[f64], _p: &[f64], _t: f64, du: &mut [f64]| {
             du[0] = 1.0;
         };
-        let opts = OdeSolverOptions {
-            max_steps: 2,
-            ..OdeSolverOptions::default()
-        };
+        let opts = OdeSolverOptions { max_steps: 2, ..OdeSolverOptions::default() };
         let mut u = [0.0];
         // Threshold far beyond what 2 steps can reach within the (huge) span.
         match solve_ode_until_threshold(&rhs, &mut u, (0.0, 1e6), &[], &opts, 0, 1e9) {
@@ -3784,11 +4654,7 @@ mod tests {
         let rhs = |u: &[Dual2<1>], p: &[Dual2<1>], _t: f64, du: &mut [Dual2<1>]| {
             du[0] = -(p[0] * u[0]);
         };
-        let opts = OdeSolverOptions {
-            abstol: 1e-10,
-            reltol: 1e-9,
-            ..OdeSolverOptions::default()
-        };
+        let opts = OdeSolverOptions { abstol: 1e-10, reltol: 1e-9, ..OdeSolverOptions::default() };
         let k = Dual2::<1>::var(0.1, 0);
         let u0 = [Dual2::<1>::constant(1.0)];
         let res = solve_ode_g(&rhs, &u0, (0.0, 2.0), &[k], &[2.0], &opts);
@@ -3837,21 +4703,11 @@ mod tests {
             ..OdeSolverOptions::default()
         };
         let mut stats = OdeSolverStats::default();
-        let result = solve_ode_with_stats(
-            &rhs,
-            &[1.0],
-            (0.0, 1.0),
-            &[],
-            &[1.0],
-            &opts,
-            Some(&mut stats),
-        );
+        let result =
+            solve_ode_with_stats(&rhs, &[1.0], (0.0, 1.0), &[], &[1.0], &opts, Some(&mut stats));
 
         assert_eq!(result.len(), 1);
-        assert_eq!(
-            stats.attempted_steps,
-            stats.accepted_steps + stats.rejected_steps
-        );
+        assert_eq!(stats.attempted_steps, stats.accepted_steps + stats.rejected_steps);
         assert!(stats.accepted_steps > 0, "stats = {stats:?}");
         assert!(stats.rejected_steps > 0, "stats = {stats:?}");
         assert_eq!(stats.min_step_clamped_steps, 0);
@@ -3870,15 +4726,8 @@ mod tests {
             ..OdeSolverOptions::default()
         };
         let mut stats = OdeSolverStats::default();
-        let result = solve_ode_with_stats(
-            &rhs,
-            &[1.0],
-            (0.0, 1.0),
-            &[],
-            &[1.0],
-            &opts,
-            Some(&mut stats),
-        );
+        let result =
+            solve_ode_with_stats(&rhs, &[1.0], (0.0, 1.0), &[], &[1.0], &opts, Some(&mut stats));
 
         assert_eq!(stats.attempted_steps, 1);
         assert_eq!(stats.min_step_clamped_steps, 0);
@@ -3906,15 +4755,8 @@ mod tests {
             ..OdeSolverOptions::default()
         };
         let mut stats = OdeSolverStats::default();
-        let _ = solve_ode_with_stats(
-            &rhs,
-            &[1.0],
-            (0.0, 1.0),
-            &[],
-            &[1.0],
-            &opts,
-            Some(&mut stats),
-        );
+        let _ =
+            solve_ode_with_stats(&rhs, &[1.0], (0.0, 1.0), &[], &[1.0], &opts, Some(&mut stats));
 
         assert_eq!(stats.attempted_steps, 1);
         assert_eq!(stats.accepted_steps, 1);
@@ -3939,15 +4781,8 @@ mod tests {
             ..OdeSolverOptions::default()
         };
         let mut stats = OdeSolverStats::default();
-        let _ = solve_ode_with_stats(
-            &rhs,
-            &[1.0],
-            (0.0, 1.0),
-            &[],
-            &[1.0],
-            &opts,
-            Some(&mut stats),
-        );
+        let _ =
+            solve_ode_with_stats(&rhs, &[1.0], (0.0, 1.0), &[], &[1.0], &opts, Some(&mut stats));
 
         assert_eq!(stats.attempted_steps, 1);
         assert_eq!(stats.accepted_steps, 1);
@@ -3969,22 +4804,12 @@ mod tests {
             ..OdeSolverOptions::default()
         };
         let mut stats = OdeSolverStats::default();
-        let result = solve_ode_with_stats(
-            &rhs,
-            &[1.0],
-            (0.0, 1.0),
-            &[],
-            &[1.0],
-            &opts,
-            Some(&mut stats),
-        );
+        let result =
+            solve_ode_with_stats(&rhs, &[1.0], (0.0, 1.0), &[], &[1.0], &opts, Some(&mut stats));
 
         assert_eq!(result.len(), 1);
         assert_eq!(stats.attempted_steps, MAX_CONSECUTIVE_MIN_STEP_CLAMPS);
-        assert_eq!(
-            stats.min_step_clamped_steps,
-            MAX_CONSECUTIVE_MIN_STEP_CLAMPS
-        );
+        assert_eq!(stats.min_step_clamped_steps, MAX_CONSECUTIVE_MIN_STEP_CLAMPS);
     }
 
     /// Regression for #603 review #4: a *finite-but-stiff* min-step clamp (large finite local
@@ -4007,15 +4832,8 @@ mod tests {
             ..OdeSolverOptions::default()
         };
         let mut stats = OdeSolverStats::default();
-        let result = solve_ode_with_stats(
-            &rhs,
-            &[1.0],
-            (0.0, 1.0),
-            &[],
-            &[1.0],
-            &opts,
-            Some(&mut stats),
-        );
+        let result =
+            solve_ode_with_stats(&rhs, &[1.0], (0.0, 1.0), &[], &[1.0], &opts, Some(&mut stats));
 
         // Ran the full budget — no early break at MAX_CONSECUTIVE_MIN_STEP_CLAMPS …
         assert_eq!(stats.attempted_steps, opts.max_steps);
@@ -4047,20 +4865,10 @@ mod tests {
             ..OdeSolverOptions::default()
         };
         let budget = 5;
-        let opts = OdeSolverOptions {
-            stiff_abort_after: Some(budget),
-            ..base
-        };
+        let opts = OdeSolverOptions { stiff_abort_after: Some(budget), ..base };
         let mut stats = OdeSolverStats::default();
-        let result = solve_ode_with_stats(
-            &rhs,
-            &[1.0],
-            (0.0, 1.0),
-            &[],
-            &[1.0],
-            &opts,
-            Some(&mut stats),
-        );
+        let result =
+            solve_ode_with_stats(&rhs, &[1.0], (0.0, 1.0), &[], &[1.0], &opts, Some(&mut stats));
 
         assert_eq!(stats.min_step_clamped_steps, budget as usize);
         assert_eq!(stats.attempted_steps, budget as usize);
@@ -4072,15 +4880,7 @@ mod tests {
 
         // …and the un-budgeted run is untouched: full `max_steps`, no abort recorded.
         let mut ground_out = OdeSolverStats::default();
-        solve_ode_with_stats(
-            &rhs,
-            &[1.0],
-            (0.0, 1.0),
-            &[],
-            &[1.0],
-            &base,
-            Some(&mut ground_out),
-        );
+        solve_ode_with_stats(&rhs, &[1.0], (0.0, 1.0), &[], &[1.0], &base, Some(&mut ground_out));
         assert_eq!(ground_out.attempted_steps, base.max_steps);
         assert_eq!(ground_out.stiff_aborted_segments, 0);
     }
@@ -4102,15 +4902,7 @@ mod tests {
             ..OdeSolverOptions::default()
         };
         let mut stats = OdeSolverStats::default();
-        solve_ode_with_stats(
-            &rhs,
-            &[1.0],
-            (0.0, 1.0),
-            &[],
-            &[1.0],
-            &opts,
-            Some(&mut stats),
-        );
+        solve_ode_with_stats(&rhs, &[1.0], (0.0, 1.0), &[], &[1.0], &opts, Some(&mut stats));
         assert_eq!(stats.attempted_steps, opts.max_steps);
         assert_eq!(stats.stiff_aborted_segments, 0);
     }
@@ -4122,10 +4914,7 @@ mod tests {
         let rhs = |u: &[f64], _p: &[f64], _t: f64, du: &mut [f64]| du[0] = -k * u[0];
         let saveat = [1.0, 5.0, 10.0];
         let base = OdeSolverOptions::default();
-        let budgeted = OdeSolverOptions {
-            stiff_abort_after: Some(1),
-            ..base
-        };
+        let budgeted = OdeSolverOptions { stiff_abort_after: Some(1), ..base };
         let a = solve_ode(&rhs, &[1.0], (0.0, 10.0), &[], &saveat, &base);
         let b = solve_ode(&rhs, &[1.0], (0.0, 10.0), &[], &saveat, &budgeted);
         for (x, y) in a.iter().zip(&b) {
@@ -4133,7 +4922,7 @@ mod tests {
         }
     }
 
-    /// The budget must be read from `.val()` like every other driver decision, so the `f64`
+    /// The budget must be read from `.plain()` like every other driver decision, so the `f64`
     /// prediction and the `Dual2` sensitivity solve abort on the *same* step — otherwise the
     /// gradient would differentiate a trajectory the predictor never produced.
     #[test]
@@ -4155,15 +4944,7 @@ mod tests {
             du[0] = Dual2::constant(1e6 * (t * 1e7).sin());
         };
         let mut scalar = OdeSolverStats::default();
-        solve_ode_with_stats(
-            &rhs_f64,
-            &[1.0],
-            (0.0, 1.0),
-            &[],
-            &[1.0],
-            &opts,
-            Some(&mut scalar),
-        );
+        solve_ode_with_stats(&rhs_f64, &[1.0], (0.0, 1.0), &[], &[1.0], &opts, Some(&mut scalar));
         let mut dual = OdeSolverStats::default();
         solve_ode_g_with_stats(
             &rhs_dual,
@@ -4238,12 +5019,29 @@ mod tests {
         // integrations that ran while it was shadowed.
         assert_eq!(outer.collected(), after_one);
         solve();
-        assert_eq!(
-            outer.collected().attempted_steps,
-            after_one.attempted_steps * 2
-        );
+        assert_eq!(outer.collected().attempted_steps, after_one.attempted_steps * 2);
         drop(outer);
         assert!(!stats_sink_active());
+    }
+
+    /// `with_solver_stats` reports its closure's work alone, hands it on to an enclosing scope
+    /// (the settlement check wraps a whole inner solve in one, #3145), and without one leaves
+    /// the sink unset.
+    #[test]
+    fn with_solver_stats_reports_its_own_work_and_passes_it_outward() {
+        let rhs = |u: &[f64], _p: &[f64], _t: f64, du: &mut [f64]| du[0] = -0.1 * u[0];
+        let opts = OdeSolverOptions::default();
+        let solve = || solve_ode(&rhs, &[1.0], (0.0, 10.0), &[], &[10.0], &opts).len();
+
+        let (n, one) = with_solver_stats(solve);
+        assert_eq!(n, 1);
+        assert!(one.attempted_steps > 0);
+        assert!(!stats_sink_active());
+
+        let outer = SolverStatsScope::enter();
+        solve();
+        assert_eq!(with_solver_stats(solve).1, one);
+        assert_eq!(outer.collected().attempted_steps, 2 * one.attempted_steps);
     }
 
     /// A caller that passes its own `&mut OdeSolverStats` keeps getting exactly that, scope or
@@ -4253,27 +5051,11 @@ mod tests {
         let rhs = |u: &[f64], _p: &[f64], _t: f64, du: &mut [f64]| du[0] = -0.1 * u[0];
         let opts = OdeSolverOptions::default();
         let mut without = OdeSolverStats::default();
-        solve_ode_with_stats(
-            &rhs,
-            &[1.0],
-            (0.0, 10.0),
-            &[],
-            &[10.0],
-            &opts,
-            Some(&mut without),
-        );
+        solve_ode_with_stats(&rhs, &[1.0], (0.0, 10.0), &[], &[10.0], &opts, Some(&mut without));
 
         let scope = SolverStatsScope::enter();
         let mut with = OdeSolverStats::default();
-        solve_ode_with_stats(
-            &rhs,
-            &[1.0],
-            (0.0, 10.0),
-            &[],
-            &[10.0],
-            &opts,
-            Some(&mut with),
-        );
+        solve_ode_with_stats(&rhs, &[1.0], (0.0, 10.0), &[], &[10.0], &opts, Some(&mut with));
         assert_eq!(with, without);
         assert_eq!(scope.collected(), without);
     }
@@ -4300,15 +5082,8 @@ mod tests {
             ..OdeSolverOptions::default()
         };
         let mut stats = OdeSolverStats::default();
-        let result = solve_ode_with_stats(
-            &rhs,
-            &[1.0],
-            (0.0, 5e-3),
-            &[],
-            &[5e-3],
-            &opts,
-            Some(&mut stats),
-        );
+        let result =
+            solve_ode_with_stats(&rhs, &[1.0], (0.0, 5e-3), &[], &[5e-3], &opts, Some(&mut stats));
 
         assert_eq!(stats.min_step_clamped_steps, 5, "the fixture must clamp");
         assert_eq!(
@@ -4406,10 +5181,7 @@ mod tests {
 
         assert_eq!(result.len(), 1);
         assert_eq!(stats.attempted_steps, MAX_CONSECUTIVE_MIN_STEP_CLAMPS);
-        assert_eq!(
-            stats.min_step_clamped_steps,
-            MAX_CONSECUTIVE_MIN_STEP_CLAMPS
-        );
+        assert_eq!(stats.min_step_clamped_steps, MAX_CONSECUTIVE_MIN_STEP_CLAMPS);
     }
 
     #[test]
@@ -4497,11 +5269,7 @@ mod tests {
         let _ = solve_ode(&rhs, &[1.0], (0.0, 20.0), &[], &[20.0], &opts);
         let calls = calls.into_inner();
 
-        assert!(
-            calls.len() > 7,
-            "solver did not perform multiple steps (calls = {})",
-            calls.len(),
-        );
+        assert!(calls.len() > 7, "solver did not perform multiple steps (calls = {})", calls.len(),);
 
         let dup_at = calls.windows(2).position(|w| w[0] == w[1]);
         assert!(
@@ -4656,18 +5424,10 @@ mod tests {
 
         // Before the pole: integrated, against the closed forms.
         for (p, t) in [(&saved[0], 1.0), (&interp[0], 0.8)] {
-            assert!(
-                p.u.iter().all(|v| v.is_finite()),
-                "pre-pole t={t}: {:?}",
-                p.u
-            );
+            assert!(p.u.iter().all(|v| v.is_finite()), "pre-pole t={t}: {:?}", p.u);
             let central = 100.0 * (-0.1 * t).exp();
             let x = 1.0 / (1.0 - 0.5 * t);
-            assert!(
-                (p.u[0] - central).abs() <= 1e-3 * central,
-                "t={t}: {:?}",
-                p.u
-            );
+            assert!((p.u[0] - central).abs() <= 1e-3 * central, "t={t}: {:?}", p.u);
             assert!((p.u[1] - x).abs() <= 1e-3 * x, "t={t}: {:?}", p.u);
         }
         // Past the pole: nothing was integrated, so nothing is a number — `central` included,
@@ -4684,22 +5444,19 @@ mod tests {
         assert!(stats.unfinished_segments >= stats.diverged_segments);
     }
 
-    /// T2: the tail fill also covers a segment that **enters** already non-finite — the
-    /// post-dose segment after a divergence — so no separate entry check exists. Two legs, each
-    /// stopping by a different break: the non-finite clamp break (default options), and
-    /// `ode_stiff_abort_after`, which fires before the clamp break can. A stop on a non-finite
-    /// state is a divergence whatever break took it, and is not counted as a budgeted abort.
+    /// T2: a segment that **enters** already non-finite — the post-dose segment after a
+    /// divergence — comes back `NaN` in every component and is counted as a divergence, not as
+    /// a budgeted abort, under the default options and under `ode_stiff_abort_after`. Since
+    /// #2788 it is not stepped at all (`a_non_finite_entry_state_is_not_integrated`); the two
+    /// legs pin that the entry guard keeps the counts the stepper's breaks produced.
     ///
-    /// Engine: `integrate_dense_g` at `T = f64`, through `solve_ode_with_stats`. Mutation that
-    /// reddens it: pad with `NaN` only when the break was the non-finite clamp break (the
-    /// budget leg).
+    /// Engine: `integrate_resolved_g_inner`'s entry guard at `T = f64`, through
+    /// `solve_ode_with_stats`. Mutation that reddens it: drop the guard's stats record.
     #[test]
     fn the_nan_tail_covers_a_segment_that_enters_non_finite() {
         for (label, budget) in [("clamp break", None), ("stiff_abort_after", Some(2))] {
-            let opts = OdeSolverOptions {
-                stiff_abort_after: budget,
-                ..OdeSolverOptions::default()
-            };
+            let opts =
+                OdeSolverOptions { stiff_abort_after: budget, ..OdeSolverOptions::default() };
             let mut stats = OdeSolverStats::default();
             let saved = solve_ode_with_stats(
                 &diverging_rhs,
@@ -4756,11 +5513,7 @@ mod tests {
             assert!(v.value.is_finite() && v.grad[0].is_finite() && v.hess[0][0].is_finite());
         }
         let central = 100.0 * (-0.1f64).exp();
-        assert!(
-            (pre.u[0].grad[0] + central).abs() <= 1e-3 * central,
-            "{:?}",
-            pre.u[0]
-        );
+        assert!((pre.u[0].grad[0] + central).abs() <= 1e-3 * central, "{:?}", pre.u[0]);
         for v in &saved[1].u {
             assert!(v.value.is_nan(), "value: {v:?}");
             assert!(v.grad[0].is_nan(), "gradient: {v:?}");
@@ -4817,11 +5570,7 @@ mod tests {
         let got: Vec<u64> = c.iter().map(|p| p.u[0].to_bits()).collect();
         assert_eq!(
             got,
-            [
-                4636067644216122773,
-                4633732977897763958,
-                4630374309920469964
-            ],
+            [4636067644216122773, 4633732977897763958, 4630374309920469964],
             "control: {:?}",
             c.iter().map(|p| p.u[0]).collect::<Vec<_>>()
         );
@@ -4854,12 +5603,7 @@ mod tests {
         // Both output times sit past the abort at t = 0.005, so both carry the frozen last
         // state, `453.1784280109106` — finite, and the same bits for each.
         for p in &f {
-            assert_eq!(
-                p.u[0].to_bits(),
-                4646680015408494802,
-                "finite stop: {:?}",
-                p.u
-            );
+            assert_eq!(p.u[0].to_bits(), 4646680015408494802, "finite stop: {:?}", p.u);
         }
         assert_eq!(finite.stiff_aborted_segments, 1);
         assert_eq!(finite.diverged_segments, 0);
@@ -4890,10 +5634,7 @@ mod tests {
     /// `with_nonfinite_state_note` call at the budget return.
     #[test]
     fn threshold_budget_failure_names_the_diverged_state() {
-        let opts = OdeSolverOptions {
-            method: OdeMethod::Rk45,
-            ..Default::default()
-        };
+        let opts = OdeSolverOptions { method: OdeMethod::Rk45, ..Default::default() };
         let mut u = [0.0, 1.0];
         let msg = failed_text(solve_ode_until_threshold(
             &accumulator_next_to_pole,
@@ -4904,10 +5645,7 @@ mod tests {
             0,
             1e9,
         ));
-        assert!(
-            msg.starts_with("state 1 became non-finite before t=2.0"),
-            "{msg}"
-        );
+        assert!(msg.starts_with("state 1 became non-finite before t=2.0"), "{msg}");
         assert!(msg.contains("; step budget ("), "{msg}");
         assert!(!msg.contains("state 0"), "{msg}");
     }
@@ -4932,10 +5670,7 @@ mod tests {
             0,
             1e9,
         ));
-        assert!(
-            msg.starts_with("state 1 became non-finite before t=2.0"),
-            "{msg}"
-        );
+        assert!(msg.starts_with("state 1 became non-finite before t=2.0"), "{msg}");
         assert!(msg.contains("; aborted at t=2.0"), "{msg}");
         assert!(msg.contains("the segment is stability-limited"), "{msg}");
     }
@@ -4951,21 +5686,10 @@ mod tests {
             du[0] = 0.01;
             du[1] = 0.0;
         };
-        let opts = OdeSolverOptions {
-            method: OdeMethod::Rk45,
-            max_steps: 5,
-            ..Default::default()
-        };
+        let opts = OdeSolverOptions { method: OdeMethod::Rk45, max_steps: 5, ..Default::default() };
         let mut u = [0.0, 1.0];
-        let msg = failed_text(solve_ode_until_threshold(
-            &flat,
-            &mut u,
-            (0.0, 1e6),
-            &[],
-            &opts,
-            0,
-            1e9,
-        ));
+        let msg =
+            failed_text(solve_ode_until_threshold(&flat, &mut u, (0.0, 1e6), &[], &opts, 0, 1e9));
         assert_eq!(
             msg,
             "step budget (5) exhausted before reaching t_end=1000000.000000 (reached t=78.100000)",
@@ -4981,10 +5705,7 @@ mod tests {
             with_nonfinite_state_note(&[f64::NAN, 1.0, f64::INFINITY], 2.0, None, clause.clone()),
             "states 0, 2 became non-finite before t=2.000000; step budget (5) exhausted"
         );
-        assert_eq!(
-            with_nonfinite_state_note(&[0.0, 1.0], 2.0, None, clause.clone()),
-            clause
-        );
+        assert_eq!(with_nonfinite_state_note(&[0.0, 1.0], 2.0, None, clause.clone()), clause);
     }
 
     /// #2087 T5: with labels the note names the states by label, in index order, singular and
@@ -4996,13 +5717,10 @@ mod tests {
     /// on the labelled form.
     #[test]
     fn nonfinite_state_note_names_states_by_label() {
-        let labels: Vec<String> = [
-            "[odes] state `a`",
-            "[odes] state `b`",
-            "the cumulative hazard of CMT=3",
-        ]
-        .map(String::from)
-        .to_vec();
+        let labels: Vec<String> =
+            ["[odes] state `a`", "[odes] state `b`", "the cumulative hazard of CMT=3"]
+                .map(String::from)
+                .to_vec();
         let clause = "step budget (5) exhausted".to_string();
         assert_eq!(
             with_nonfinite_state_note(
@@ -5034,10 +5752,7 @@ mod tests {
     #[test]
     fn threshold_failed_names_the_monitored_state_by_label() {
         let labels: Vec<String> = vec!["the cumulative hazard".into()];
-        let opts = OdeSolverOptions {
-            method: OdeMethod::Rk45,
-            ..Default::default()
-        };
+        let opts = OdeSolverOptions { method: OdeMethod::Rk45, ..Default::default() };
         let run = |rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]), l: Option<&[String]>| {
             let mut u = [1.0];
             failed_text(solve_ode_until_threshold_labelled(
@@ -5055,22 +5770,128 @@ mod tests {
         let falling = |_u: &[f64], _p: &[f64], _t: f64, du: &mut [f64]| du[0] = -1.0;
 
         let named = run(&blowup, Some(&labels));
-        assert!(
-            named.starts_with("the cumulative hazard became non-finite at t="),
-            "{named}"
-        );
+        assert!(named.starts_with("the cumulative hazard became non-finite at t="), "{named}");
         let bare = run(&blowup, None);
-        assert!(
-            bare.starts_with("monitored state 0 became non-finite at t="),
-            "{bare}"
-        );
+        assert!(bare.starts_with("monitored state 0 became non-finite at t="), "{bare}");
 
         let named = run(&falling, Some(&labels));
-        assert!(
-            named.starts_with("the cumulative hazard decreased ("),
-            "{named}"
-        );
+        assert!(named.starts_with("the cumulative hazard decreased ("), "{named}");
         let bare = run(&falling, None);
         assert!(bare.starts_with("monitored state 0 decreased ("), "{bare}");
+    }
+
+    /// A segment entered with a non-finite state returns `NaN` at every save and interpolation
+    /// time without evaluating the RHS once (#2788): no stiffness probe, no stepper, no linear
+    /// extraction. Before, an all-`NaN` entry paid the probe, `MAX_CONSECUTIVE_MIN_STEP_CLAMPS`
+    /// forced steps and, on an escalation, the explicit re-solve too — 64% of the linear
+    /// segments the melphalan FOCEI plateau declined to the adaptive stepper.
+    ///
+    /// Every method, because the guard sits above the one place they diverge; a partly
+    /// non-finite state too, which the steppers already turned into an all-`NaN` tail (#1539).
+    /// The finite control pins that the counter can see a solve, so `0` is not vacuous; the
+    /// zero-length span pins the gate's other side, where `u0` comes back untouched.
+    ///
+    /// Mutation (run): delete the guard — every non-finite arm reports RHS calls and attempted
+    /// steps. The counts it records are pinned by `the_nan_tail_covers_a_segment_that_enters_non_finite`.
+    #[test]
+    fn a_non_finite_entry_state_is_not_integrated() {
+        use std::cell::Cell;
+        let calls = Cell::new(0usize);
+        // A stiff two-compartment generator, so `auto` would escalate.
+        let rhs = |u: &[f64], p: &[f64], _t: f64, du: &mut [f64]| {
+            calls.set(calls.get() + 1);
+            du[0] = -p[0] * u[0] + p[1] * u[1];
+            du[1] = p[0] * u[0] - p[1] * u[1];
+        };
+        let params = [1e6, 2.0];
+        let saveat = [0.5, 1.0];
+        let interp = [0.25];
+        for method in [OdeMethod::Auto, OdeMethod::Rk45, OdeMethod::Rodas4, OdeMethod::Linear] {
+            let opts = OdeSolverOptions { method, ..OdeSolverOptions::default() };
+            for u0 in [[f64::NAN, f64::NAN], [f64::NAN, 1.0], [f64::INFINITY, 1.0]] {
+                calls.set(0);
+                let mut stats = OdeSolverStats::default();
+                let mut auto_state = OdeAutoSwitchState::default();
+                let (saved, interpolated) = integrate_resolved_g(
+                    &rhs,
+                    &u0,
+                    (0.0, 1.0),
+                    &params,
+                    &saveat,
+                    &interp,
+                    &opts,
+                    Some(&mut stats),
+                    &mut auto_state,
+                );
+                let label = format!("{method:?} from {u0:?}");
+                assert_eq!(calls.get(), 0, "{label}: the RHS was evaluated");
+                let diverged = OdeSolverStats {
+                    unfinished_segments: 1,
+                    diverged_segments: 1,
+                    ..OdeSolverStats::default()
+                };
+                assert_eq!(stats, diverged, "{label}");
+                let times: Vec<f64> = saved.iter().map(|p| p.t).collect();
+                assert_eq!(times, saveat, "{label}");
+                assert_eq!(interpolated.len(), 1, "{label}");
+                assert_eq!(interpolated[0].t, 0.25, "{label}");
+                for p in saved.iter().chain(&interpolated) {
+                    assert!(p.u.iter().all(|v| v.is_nan()), "{label}: {:?}", p.u);
+                }
+            }
+
+            calls.set(0);
+            let mut stats = OdeSolverStats::default();
+            let finite = integrate_resolved_g(
+                &rhs,
+                &[1.0, 0.0],
+                (0.0, 1.0),
+                &params,
+                &saveat,
+                &[],
+                &opts,
+                Some(&mut stats),
+                &mut OdeAutoSwitchState::default(),
+            );
+            assert!(calls.get() > 0, "{method:?}: the control never reached the RHS");
+            assert!(finite.0.iter().all(|p| p.u.iter().all(|v| v.is_finite())), "{method:?}");
+
+            let zero_length = integrate_resolved_g(
+                &rhs,
+                &[f64::NAN, 1.0],
+                (1.0, 1.0),
+                &params,
+                &[1.0],
+                &[],
+                &opts,
+                None,
+                &mut OdeAutoSwitchState::default(),
+            );
+            assert!(zero_length.0[0].u[0].is_nan(), "{method:?}");
+            assert_eq!(zero_length.0[0].u[1], 1.0, "{method:?}");
+        }
+    }
+
+    /// The dual instantiation's `NaN` reaches the jets as well as the value, as the diverged
+    /// tail's does (#1539): a constant `NaN` would carry a zero gradient into FOCEI.
+    ///
+    /// Mutation (run): build the result from `T::from_f64(f64::NAN)` — the gradient reads 0.
+    #[test]
+    fn a_non_finite_dual_entry_state_carries_nan_jets() {
+        use crate::sens::dual2::Dual2;
+        let rhs = |u: &[Dual2<1>], p: &[Dual2<1>], _t: f64, du: &mut [Dual2<1>]| {
+            du[0] = -(p[0] * u[0]);
+        };
+        let res = solve_ode_g(
+            &rhs,
+            &[Dual2::<1>::var(f64::NAN, 0)],
+            (0.0, 1.0),
+            &[Dual2::<1>::var(0.1, 0)],
+            &[1.0],
+            &OdeSolverOptions::default(),
+        );
+        assert!(res[0].u[0].value.is_nan());
+        assert!(res[0].u[0].grad[0].is_nan());
+        assert!(res[0].u[0].hess[0][0].is_nan());
     }
 }

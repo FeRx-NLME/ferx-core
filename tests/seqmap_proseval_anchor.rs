@@ -47,15 +47,8 @@ fn proseval() -> Vec<Row> {
     let mut lines = text.lines();
     let header: Vec<&str> = lines.next().unwrap().split(',').collect();
     let col = |name: &str| header.iter().position(|h| *h == name).unwrap();
-    let (id, time, dv, pred, ipred, evid, obs) = (
-        col("ID"),
-        col("TIME"),
-        col("DV"),
-        col("PRED"),
-        col("IPRED"),
-        col("EVID"),
-        col("OBS"),
-    );
+    let (id, time, dv, pred, ipred, evid, obs) =
+        (col("ID"), col("TIME"), col("DV"), col("PRED"), col("IPRED"), col("EVID"), col("OBS"));
     lines
         .map(|l| {
             let f: Vec<&str> = l.split(',').collect();
@@ -96,11 +89,7 @@ fn seqmap_forecasts_match_psn_proseval() {
             let want = if k == 1 {
                 // The a-priori forecast is the population prediction.
                 n_apriori += 1;
-                blocks[&(id.clone(), 1)]
-                    .iter()
-                    .find(|r| r.time == t)
-                    .expect("row at t")
-                    .pred
+                blocks[&(id.clone(), 1)].iter().find(|r| r.time == t).expect("row at t").pred
             } else {
                 // Forecast from k − 1 samples: proseval's iteration OBS = k − 1, where
                 // this sample is the first one not yet used.
@@ -125,11 +114,7 @@ fn seqmap_forecasts_match_psn_proseval() {
             );
         }
     }
-    assert_eq!(
-        (n_forecast, n_apriori),
-        (40, 10),
-        "every reference forecast compared"
-    );
+    assert_eq!((n_forecast, n_apriori), (40, 10), "every reference forecast compared");
 }
 
 /// The table's terms are the OFV: a reader adding up `seqmap.csv` gets the fit's number.
@@ -139,11 +124,7 @@ fn seqmap_table_sums_to_the_reported_ofv() {
     let table = fit.seqmap.as_ref().unwrap();
     let sum: f64 = table.subjects.iter().flat_map(|s| s.ofv_term.iter()).sum();
     assert!(sum.is_finite());
-    assert!(
-        (sum - fit.ofv).abs() <= 1e-9 * fit.ofv.abs(),
-        "{sum} vs {}",
-        fit.ofv
-    );
+    assert!((sum - fit.ofv).abs() <= 1e-9 * fit.ofv.abs(), "{sum} vs {}", fit.ofv);
     assert_eq!(fit.method, ferx_core::EstimationMethod::SeqMap);
     assert!(fit.covariance_matrix.is_none());
     assert_eq!(
@@ -156,19 +137,13 @@ fn seqmap_table_sums_to_the_reported_ofv() {
     // minimise: both refuse, naming the step.
     let opts = ferx_core::FitOptions::default();
     for (step, err) in [
-        (
-            "run_covariance",
-            ferx_core::run_covariance(&fit, None, None, &opts).err(),
-        ),
+        ("run_covariance", ferx_core::run_covariance(&fit, None, None, &opts).err()),
         ("run_sir", ferx_core::run_sir(&fit, None, None, &opts).err()),
     ] {
         let err = err.unwrap_or_else(|| panic!("{step} ran on a seqmap fit"));
         assert_eq!(err.code(), Some("E_SEQMAP_UNSUPPORTED"), "{step}: {err}");
         let msg = err.to_string();
-        assert!(
-            msg.contains(&format!("{step} does not apply")),
-            "{step}: {msg}"
-        );
+        assert!(msg.contains(&format!("{step} does not apply")), "{step}: {msg}");
         assert!(msg.contains("not a likelihood"), "{step}: {msg}");
     }
 }

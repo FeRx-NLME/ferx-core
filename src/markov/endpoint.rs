@@ -19,6 +19,7 @@
 //! The whole module is gated behind `markov` (which implies `survival`).
 
 use crate::markov::{ctmm_data_term, StateObs};
+use crate::sens::num::NonRecRead;
 use crate::stats::likelihood::SUBJECT_SENTINEL_NLL;
 use crate::types::{CompiledModel, EndpointLikelihood, GeneratorFn, ObsRecord, Subject};
 use std::collections::HashMap;
@@ -48,19 +49,11 @@ use std::collections::HashMap;
 /// the caller treats it as the [`SUBJECT_SENTINEL_NLL`] backstop rather than a
 /// per-iteration failure.
 fn collect_state_obs(
-    cmt: usize,
-    state_codes: &[usize],
-    records: &[ObsRecord],
+    cmt: usize, state_codes: &[usize], records: &[ObsRecord],
 ) -> Result<Vec<StateObs>, usize> {
     let mut obs = Vec::new();
     for r in records {
-        if let ObsRecord::DiscreteState {
-            time,
-            state,
-            cmt: c,
-            ..
-        } = r
-        {
+        if let ObsRecord::DiscreteState { time, state, cmt: c, .. } = r {
             if *c != cmt {
                 continue; // a DiscreteState row for a different endpoint's CMT
             }
@@ -68,10 +61,7 @@ fn collect_state_obs(
             // (S states); a linear scan is cheaper than a HashMap here.
             let idx = state_codes.iter().position(|&code| code == *state);
             match idx {
-                Some(i) => obs.push(StateObs {
-                    time: *time,
-                    state: i,
-                }),
+                Some(i) => obs.push(StateObs { time: *time, state: i }),
                 None => return Err(*state),
             }
         }
@@ -90,14 +80,8 @@ fn collect_state_obs(
 /// `generator_fn`).
 #[allow(clippy::too_many_arguments)]
 fn ctmm_endpoint_nll(
-    cmt: usize,
-    n_states: usize,
-    state_codes: &[usize],
-    generator_fn: &GeneratorFn,
-    records: &[ObsRecord],
-    covariates: &HashMap<String, f64>,
-    theta: &[f64],
-    eta: &[f64],
+    cmt: usize, n_states: usize, state_codes: &[usize], generator_fn: &GeneratorFn,
+    records: &[ObsRecord], covariates: &HashMap<String, f64>, theta: &[f64], eta: &[f64],
 ) -> f64 {
     let obs = match collect_state_obs(cmt, state_codes, records) {
         Ok(o) => o,
@@ -112,11 +96,7 @@ fn ctmm_endpoint_nll(
     // The time-inhomogeneous (drug/PD-driven) path is scored by a separate integrator
     // (Phase 6, #817) that supplies the evolving state per gap — see `ctmm_subject_nll`.
     let q = generator_fn(theta, eta, covariates, &[]);
-    debug_assert_eq!(
-        q.nrows(),
-        n_states,
-        "generator_fn must return an n_states×n_states matrix"
-    );
+    debug_assert_eq!(q.nrows(), n_states, "generator_fn must return an n_states×n_states matrix");
     // A transition intensity is an unconstrained user expression, so a covariate /
     // parameter regime (e.g. a linear covariate model, or a diverged η) can drive an
     // off-diagonal rate negative. A negative off-diagonal makes `q` a non-generator:
@@ -145,24 +125,16 @@ fn ctmm_endpoint_nll(
 /// outside the dual state solve's scope) or in the degenerate regime (a negative off-diagonal rate, the `expm` /
 /// underflow guards), where the value is a flat repellent with no meaningful derivative.
 pub fn ctmm_subject_eta_grad(
-    model: &CompiledModel,
-    subject: &Subject,
-    theta: &[f64],
-    eta: &[f64],
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> Option<(f64, Vec<f64>)> {
     if subject.obs_records.is_empty() {
         return Some((0.0, vec![0.0; model.n_eta]));
     }
+    // The subject's compiled term (#2786).
+    use crate::sens::ode_provider::adjoint::terms::{term_gradient_planned, TermKind};
     let term = CtmmTerm { model, subject };
-    let f = crate::survival::FixedTheta { theta, term: &term };
-    if eta.is_empty() {
-        use crate::sens::eta_jets::EtaFunction;
-        return Some((f.eval::<f64>(&[])?, Vec::new()));
-    }
-    // η-only: the generator program reads θ as constants, so the dual carries one lane per
-    // random effect, and `expm` on it costs (1 + n_η) exponentials per gap — under the
-    // 2S×2S Fréchet solve a first-order (θ, η) jet needed — with no width cap.
-    crate::survival::eta_gradient_by_bucket(eta, &f)
+    let (q, g) = term_gradient_planned(model, subject, TermKind::Ctmm, &term, theta, eta)?;
+    (q.is_finite() && g.iter().all(|v| v.is_finite())).then_some((q, g))
 }
 
 /// Every CTMM endpoint's data term on the subject as a function of `(θ, η)`, on any number
@@ -183,19 +155,13 @@ impl CtmmTerm<'_> {
     /// The term, a drug-driven endpoint reading a caller's shared solve (`times`, sorted, a
     /// superset of [`ctmm_state_grid`]) when given one, else solving its own.
     pub(crate) fn eval_shared<T: crate::sens::num::vm::VmNum>(
-        &self,
-        th: &[T],
-        et: &[T],
+        &self, th: &[T], et: &[T],
         shared: Option<(&[f64], &crate::sens::ode_provider::adjoint::DualStates<T>)>,
     ) -> Option<T> {
         let mut nll = T::from_f64(0.0);
         for (cmt, endpoint) in &self.model.endpoints {
-            let EndpointLikelihood::Ctmm {
-                n_states,
-                state_codes,
-                generator_program,
-                ..
-            } = endpoint
+            let EndpointLikelihood::Ctmm { n_states, state_codes, generator_program, .. } =
+                endpoint
             else {
                 continue;
             };
@@ -223,48 +189,42 @@ impl CtmmTerm<'_> {
             let s = *n_states;
             let q = prog.eval_generator_colmajor_g(th, et, &self.subject.covariates)?;
             if super::has_negative_offdiagonal_g(&q, s) {
-                return None;
+                return repelled::<T, _>();
             }
-            nll = nll + crate::markov::ctmm_data_term_g(&q, s, &obs).ok()??;
+            let Some(term) = crate::markov::ctmm_data_term_g(&q, s, &obs).ok()? else {
+                return repelled::<T, _>();
+            };
+            nll = nll + term;
         }
         Some(nll)
     }
 }
 
-/// Exact `(value, ∂²/∂η²)` of [`ctmm_subject_nll`] for the FOCEI Laplace term (#2437):
-/// [`CtmmTerm`] at fixed θ on η-jets, at the same 1× scale as the value — a drug-driven
-/// generator through its occupancy ODE on the same jets (#2482). `None` — the caller
-/// finite-differences the Hessian — on exactly the subjects [`ctmm_subject_eta_grad`]
-/// declines (an unresolvable program, a degenerate generator), and when η is past the
-/// widest dispatch bucket.
+/// `None` for a point the value path scores as its repel sentinel: a recording there fails as a
+/// repelled point ([`RecHooks::note_declined`](crate::sens::num::RecHooks::note_declined)), not as
+/// a subject whose plan cannot be made.
+fn repelled<T: crate::sens::num::RecHooks, R>() -> Option<R> {
+    T::note_declined();
+    None
+}
+
+/// Exact `(value, ∂²/∂η²)` of [`ctmm_subject_nll`] from the subject's [`CtmmTerm`] plan
+/// (#2786) — a drug-driven generator through its occupancy ODE in the same recording. `None`
+/// on exactly the subjects [`ctmm_subject_eta_grad`] declines.
+#[cfg(test)]
 pub(crate) fn ctmm_subject_eta_hessian(
-    model: &CompiledModel,
-    subject: &Subject,
-    theta: &[f64],
-    eta: &[f64],
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> Option<(f64, nalgebra::DMatrix<f64>)> {
-    crate::sens::eta_jets::eta_hessian(
-        &crate::survival::FixedTheta {
-            theta,
-            term: &CtmmTerm { model, subject },
-        },
-        eta,
-    )
+    use crate::sens::ode_provider::adjoint::terms::TermKind;
+    let term = CtmmTerm { model, subject };
+    crate::survival::term_eta_hessian(model, subject, TermKind::Ctmm, &term, theta, eta)
 }
 
 /// Sum the CTMM-endpoint NLL over every `Ctmm` CMT for one subject, mirroring the
 /// per-endpoint TTE / binary dispatch. Returns `0.0` when the model has no CTMM
 /// endpoint or the subject has no discrete-state records for it.
-///
-/// This doubles as the FOCEI finite-difference η-Hessian closure at the interaction site,
-/// for the endpoints `ctmm_subject_eta_hessian` declines (#2437): evaluated at a
-/// perturbed η it rebuilds `Q(η)` and re-scores every transition, so
-/// `data_term_hessian_fd` picks up the CTMM curvature w.r.t. η.
 pub fn ctmm_subject_nll(
-    model: &CompiledModel,
-    subject: &Subject,
-    theta: &[f64],
-    eta: &[f64],
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> f64 {
     if subject.obs_records.is_empty() {
         return 0.0;
@@ -275,6 +235,7 @@ pub fn ctmm_subject_nll(
             n_states,
             state_codes,
             generator_fn,
+            generator_program,
             generator_states,
             ..
         } = endpoint
@@ -301,6 +262,7 @@ pub fn ctmm_subject_nll(
                     *n_states,
                     state_codes,
                     generator_fn,
+                    generator_program.as_ref(),
                     theta,
                     eta,
                 )
@@ -335,14 +297,9 @@ const INHOMOGENEOUS_SUBNODES_PER_GAP: usize = 16;
 #[cfg(feature = "markov")]
 #[allow(clippy::too_many_arguments)]
 fn ctmm_endpoint_nll_inhomogeneous(
-    model: &CompiledModel,
-    subject: &Subject,
-    cmt: usize,
-    n_states: usize,
-    state_codes: &[usize],
-    generator_fn: &GeneratorFn,
-    theta: &[f64],
-    eta: &[f64],
+    model: &CompiledModel, subject: &Subject, cmt: usize, n_states: usize, state_codes: &[usize],
+    generator_fn: &GeneratorFn, prog: Option<&crate::parser::model_parser::CtmmGeneratorProgram>,
+    theta: &[f64], eta: &[f64],
 ) -> f64 {
     let obs = match collect_state_obs(cmt, state_codes, &subject.obs_records) {
         Ok(o) => o,
@@ -391,6 +348,9 @@ fn ctmm_endpoint_nll_inhomogeneous(
     debug_assert_eq!(states.len(), grid.len());
 
     let cov = &subject.covariates;
+    // The generator program on a jet along τ, for a stiff step's exact `f_t`
+    // (`generator_tau_jet`); without a program the step differences.
+    let tau_jet = prog.and_then(|prog| Some((prog, prog.vars_g(theta, eta, cov)?)));
     let mut nll = 0.0;
     for (m, w) in obs.windows(2).enumerate() {
         let (t0, t1) = (w[0].time, w[1].time);
@@ -415,14 +375,7 @@ fn ctmm_endpoint_nll_inhomogeneous(
         let n_ode = states[base].len();
         let interp_scratch = std::cell::RefCell::new(vec![0.0_f64; n_ode]);
         let interp_into = |tau: f64, out: &mut [f64]| {
-            if dt <= 0.0 {
-                out.copy_from_slice(&states[base]);
-                return;
-            }
-            let frac = (tau / dt).clamp(0.0, 1.0) * (n_sub as f64);
-            let lo = (frac.floor() as usize).min(n_sub);
-            let hi = (lo + 1).min(n_sub);
-            let w_hi = frac - lo as f64;
+            let (lo, hi, w_hi) = sub_bracket(tau, dt);
             let (a, b) = (&states[base + lo], &states[base + hi]);
             for (o, (x, y)) in out.iter_mut().zip(a.iter().zip(b.iter())) {
                 *o = x + (y - x) * w_hi;
@@ -465,6 +418,14 @@ fn ctmm_endpoint_nll_inhomogeneous(
                 interp_into(tau, &mut st);
                 generator_fn(theta, eta, cov, &st)
             },
+            |tau| {
+                let (prog, (vars, cov_vec)) = tau_jet.as_ref()?;
+                let (lo, hi, w) = sub_bracket(tau, dt);
+                let (x, y) = (&states[base + lo], &states[base + hi]);
+                let q = generator_tau_jet(prog, theta, eta, cov_vec, vars, x, y, w, dt);
+                let dq = |a: usize, b: usize| q[a * n_states + b].g[0];
+                Some(nalgebra::DMatrix::from_fn(n_states, n_states, dq))
+            },
             dt,
             n_states,
             &ode.effective_solver_opts(),
@@ -497,16 +458,48 @@ fn gap_grid(obs: &[StateObs]) -> Option<Vec<f64>> {
     Some(grid)
 }
 
+/// The sub-nodes bracketing elapsed time `tau` in a gap of length `dt` (`gap_grid`'s
+/// `n_sub + 1` uniform nodes) and the weight of the upper one: the state there is
+/// `x_lo + (x_hi − x_lo)·w`. `(0, 0, 0)` — the gap's start — for `dt ≤ 0`.
+fn sub_bracket(tau: f64, dt: f64) -> (usize, usize, f64) {
+    if dt <= 0.0 {
+        return (0, 0, 0.0);
+    }
+    let n_sub = INHOMOGENEOUS_SUBNODES_PER_GAP;
+    let frac = (tau / dt).clamp(0.0, 1.0) * (n_sub as f64);
+    let lo = (frac.floor() as usize).min(n_sub);
+    (lo, (lo + 1).min(n_sub), frac - lo as f64)
+}
+
+/// A one-direction jet over `T`: the value and one tangent.
+type Jet<T> = crate::sens::jet::DualT<1, T>;
+
+/// `Q` (row-major) at elapsed time `τ` in a gap of length `dt`, as the values, and `∂Q/∂τ`, as
+/// the tangents: the generator program at the interpolated state `x + (y − x)·w` between the
+/// bracketing sub-nodes ([`sub_bracket`]), on a jet along the state's motion
+/// `(y − x)·n_sub/dt` — θ, η and the `[individual_parameters]` slots `vars`
+/// (`CtmmGeneratorProgram::vars_g`) constant. The right derivative at a sub-node, the bracket the value path takes.
+#[allow(clippy::too_many_arguments)]
+fn generator_tau_jet<T: crate::sens::num::vm::VmNum>(
+    prog: &crate::parser::model_parser::CtmmGeneratorProgram, theta: &[T], eta: &[T],
+    cov_vec: &[f64], vars: &[T], x: &[T], y: &[T], w: f64, dt: f64,
+) -> Vec<Jet<T>> {
+    let lift = |xs: &[T]| -> Vec<Jet<T>> {
+        let zero = T::from_f64(0.0);
+        xs.iter().map(|&v| Jet { v, g: [zero] }).collect()
+    };
+    let (w, rate) = (T::from_f64(w), T::from_f64(INHOMOGENEOUS_SUBNODES_PER_GAP as f64 / dt));
+    let st: Vec<Jet<T>> =
+        x.iter().zip(y).map(|(&x, &y)| Jet { v: x + (y - x) * w, g: [(y - x) * rate] }).collect();
+    prog.generator_at_g(&lift(theta), &lift(eta), cov_vec, &mut lift(vars), &st)
+}
+
 /// Every time a drug-driven CTMM endpoint reads the ODE state at, for the subject — what a
 /// shared dual solve must save at (`survival::NonGaussianTerm`). Empty without one.
 pub(crate) fn ctmm_state_grid(model: &CompiledModel, subject: &Subject) -> Vec<f64> {
     let mut out = Vec::new();
     for (cmt, endpoint) in &model.endpoints {
-        let EndpointLikelihood::Ctmm {
-            state_codes,
-            generator_program: Some(prog),
-            ..
-        } = endpoint
+        let EndpointLikelihood::Ctmm { state_codes, generator_program: Some(prog), .. } = endpoint
         else {
             continue;
         };
@@ -534,13 +527,9 @@ pub(crate) fn ctmm_state_grid(model: &CompiledModel, subject: &Subject) -> Vec<f
 /// non-positive probability.
 #[allow(clippy::too_many_arguments)]
 fn inhomogeneous_nll_g<T: crate::sens::num::vm::VmNum>(
-    model: &CompiledModel,
-    subject: &Subject,
-    prog: &crate::parser::model_parser::CtmmGeneratorProgram,
-    s: usize,
-    obs: &[StateObs],
-    theta: &[T],
-    eta: &[T],
+    model: &CompiledModel, subject: &Subject,
+    prog: &crate::parser::model_parser::CtmmGeneratorProgram, s: usize, obs: &[StateObs],
+    theta: &[T], eta: &[T],
     shared: Option<(&[f64], &crate::sens::ode_provider::adjoint::DualStates<T>)>,
 ) -> Option<T> {
     let ode = model.ode_spec.as_ref()?;
@@ -583,36 +572,65 @@ fn inhomogeneous_nll_g<T: crate::sens::num::vm::VmNum>(
             .collect::<Option<_>>()?;
         // The value path's guards at the sub-nodes, as declines.
         let mut vars = vars0.clone();
+        // Through the branch API (#2786): `|x| < ∞` is finite.
+        use crate::sens::num::BranchCmp::{Gt, Lt};
         for st in &nodes {
-            if st.iter().any(|x| !x.val().is_finite()) {
-                return None;
+            if st.iter().any(|x| !x.br_abs_lt(f64::INFINITY)) {
+                return repelled::<T, _>();
             }
             let q = prog.generator_at_g(theta, eta, &cov_vec, &mut vars, st);
             for j in 0..s {
                 for k in 0..s {
-                    let v = q[j * s + k].val();
-                    if !v.is_finite() || v.abs() * dt > crate::markov::MAX_EXP_ARG_ABS {
-                        return None;
+                    let v = q[j * s + k];
+                    if !v.br_abs_lt(f64::INFINITY)
+                        || (v.abs() * T::from_f64(dt)).br_cmp_c(Gt, crate::markov::MAX_EXP_ARG_ABS)
+                    {
+                        return repelled::<T, _>();
                     }
-                    if j != k && v < -1e-12 {
-                        return None;
+                    if j != k && v.br_cmp_c(Lt, -1e-12) {
+                        return repelled::<T, _>();
                     }
                 }
             }
         }
         let n_ode = nodes[0].len();
         let work = std::cell::RefCell::new((vars, vec![T::from_f64(0.0); n_ode]));
-        let rhs = |u: &[T], _: &[T], tau: f64, du: &mut [T]| {
+        let rhs = |u: &[T], _: &[T], tau: T, du: &mut [T]| {
             let mut w = work.borrow_mut();
             let (vars, st) = &mut *w;
             // The state at `tau`, interpolated between the bracketing sub-nodes as the
-            // value path interpolates it.
-            let frac = (tau / dt).clamp(0.0, 1.0) * (n_sub as f64);
-            let lo = (frac.floor() as usize).min(n_sub);
-            let hi = (lo + 1).min(n_sub);
-            let w_hi = T::from_f64(frac - lo as f64);
-            for (o, (x, y)) in st.iter_mut().zip(nodes[lo].iter().zip(nodes[hi].iter())) {
-                *o = *x + (*y - *x) * w_hi;
+            // value path interpolates it. A recording type (#2786) records the step's time as
+            // an input, so it selects the bracket branch-free; every other type takes it by
+            // value.
+            if T::RECORDS_BRANCHES {
+                let (zero, one) = (T::from_f64(0.0), T::from_f64(1.0));
+                let r = tau / T::from_f64(dt);
+                let r = T::select_if(Lt, r, zero, zero, r);
+                let r = T::select_if(Gt, r, one, one, r);
+                let frac = r * T::from_f64(n_sub as f64);
+                let fl = frac.floor_c();
+                for (j, o) in st.iter_mut().enumerate() {
+                    let mut acc = nodes[n_sub][j];
+                    for lo in (0..n_sub).rev() {
+                        let (x, y) = (nodes[lo][j], nodes[lo + 1][j]);
+                        let w_hi = frac - T::from_f64(lo as f64);
+                        let here = x + (y - x) * w_hi;
+                        acc = T::select_if(
+                            crate::sens::num::BranchCmp::Eq,
+                            fl,
+                            T::from_f64(lo as f64),
+                            here,
+                            acc,
+                        );
+                    }
+                    *o = acc;
+                }
+            } else {
+                let (lo, hi, w_hi) = sub_bracket(tau.plain(), dt);
+                let w_hi = T::from_f64(w_hi);
+                for (o, (x, y)) in st.iter_mut().zip(nodes[lo].iter().zip(nodes[hi].iter())) {
+                    *o = *x + (*y - *x) * w_hi;
+                }
             }
             let q = prog.generator_at_g(theta, eta, &cov_vec, vars, st);
             // Forward Kolmogorov, `dP/dτ = P·Q`, row-major.
@@ -626,16 +644,36 @@ fn inhomogeneous_nll_g<T: crate::sens::num::vm::VmNum>(
                 }
             }
         };
+        // A stiff step's exact `J` and `f_t` come off the recording (`RecHooks::rhs_jacobian`), the
+        // only type this walk runs on in a fit; the f64 value path registers its own
+        // (`ctmm_endpoint_nll_inhomogeneous`).
         let mut u0 = vec![T::from_f64(0.0); s * s];
         for i in 0..s {
             u0[i * s + i] = T::from_f64(1.0);
         }
-        let sol = crate::ode::solve_ode_g(&rhs, &u0, (0.0, dt), &[], &[dt], &opts);
+        // `solve_ode_g`'s own path, over a right-hand side taking time as `T`.
+        let sol = crate::ode::solver::solve_ode_g_with_auto_state(
+            &rhs,
+            &u0,
+            (0.0, dt),
+            &[],
+            &[dt],
+            &opts.for_integration(),
+            &mut crate::ode::solver::OdeAutoSwitchState::default(),
+        );
         let p = sol.last()?.u[w[0].state * s + w[1].state];
-        if !(p.val().is_finite() && p.val() > 0.0) {
-            return None;
+        if !(p.br_abs_lt(f64::INFINITY) && p.br_cmp_c(Gt, 0.0)) {
+            return repelled::<T, _>();
         }
-        let p = if p.val() > 1.0 { T::from_f64(1.0) } else { p };
+        let one = T::from_f64(1.0);
+        let p = if T::RECORDS_BRANCHES {
+            // Selected, not branched on (#2786): `p` within rounding of 1 flips sides.
+            T::select_if(Gt, p, one, one, p)
+        } else if p.br_cmp_c(Gt, 1.0) {
+            one
+        } else {
+            p
+        };
         nll = nll - p.ln();
     }
     Some(nll)
@@ -649,9 +687,7 @@ fn inhomogeneous_nll_g<T: crate::sens::num::vm::VmNum>(
 /// to the sentinel. `records` may be a subject's full `obs_records`; only
 /// `DiscreteState` rows on `cmt` are checked.
 pub fn validate_ctmm_states(
-    cmt: usize,
-    state_codes: &[usize],
-    records: &[ObsRecord],
+    cmt: usize, state_codes: &[usize], records: &[ObsRecord],
 ) -> Result<(), String> {
     for r in records {
         if let ObsRecord::DiscreteState { state, cmt: c, .. } = r {
@@ -714,20 +750,13 @@ mod tests {
 
     /// A constant 2-state generator `Q = [[-a, a], [b, -b]]`, ignoring θ/η/cov/state.
     fn const_gen(a: f64, b: f64) -> GeneratorFn {
-        Box::new(
-            move |_t: &[f64], _e: &[f64], _c: &HashMap<String, f64>, _s: &[f64]| {
-                DMatrix::from_row_slice(2, 2, &[-a, a, b, -b])
-            },
-        )
+        Box::new(move |_t: &[f64], _e: &[f64], _c: &HashMap<String, f64>, _s: &[f64]| {
+            DMatrix::from_row_slice(2, 2, &[-a, a, b, -b])
+        })
     }
 
     fn disc(time: f64, state: usize, cmt: usize) -> ObsRecord {
-        ObsRecord::DiscreteState {
-            time,
-            raw_time: time,
-            state,
-            cmt,
-        }
+        ObsRecord::DiscreteState { time, raw_time: time, state, cmt }
     }
 
     /// NLL over a record slice with no covariates and no θ/η.
@@ -743,11 +772,7 @@ mod tests {
         let (a, b, dt) = (0.7_f64, 0.3, 2.0);
         let lam = a + b;
         let p00 = (b + a * (-lam * dt).exp()) / lam;
-        let got = nll(
-            &[0, 1],
-            &const_gen(a, b),
-            &[disc(0.0, 0, 5), disc(dt, 0, 5)],
-        );
+        let got = nll(&[0, 1], &const_gen(a, b), &[disc(0.0, 0, 5), disc(dt, 0, 5)]);
         assert!((got - (-p00.ln())).abs() < 1e-12, "got {got}");
     }
 
@@ -759,11 +784,7 @@ mod tests {
         let lam = a + b;
         // 1 → 2 transition ⇒ generator index 0 → 1 ⇒ P[0,1] = a(1-e)/lam.
         let p01 = a * (1.0 - (-lam * dt).exp()) / lam;
-        let got = nll(
-            &[1, 2],
-            &const_gen(a, b),
-            &[disc(0.0, 1, 5), disc(dt, 2, 5)],
-        );
+        let got = nll(&[1, 2], &const_gen(a, b), &[disc(0.0, 1, 5), disc(dt, 2, 5)]);
         assert!((got - (-p01.ln())).abs() < 1e-12, "got {got}");
     }
 
@@ -771,33 +792,18 @@ mod tests {
 
     /// The mixed-effects CTMM of `tests/markov_smoke.rs`: a per-subject random effect on
     /// the awake→asleep intensity, no `[structural_model]` (an endpoint-only fit).
-    const MIXED_CTMM: &str = r"
-[parameters]
-  theta LQ01(-0.7, -6.0, 3.0)
-  theta LQ10(-1.2, -6.0, 3.0)
-  omega ETA_Q ~ 0.1
-
-[markov_model]
-  type   = ctmm
-  cmt    = 5
-  states = [awake=0, asleep=1]
-  transition awake  -> asleep = exp(LQ01 + ETA_Q)
-  transition asleep -> awake  = exp(LQ10)
-";
+    const MIXED_CTMM: &str = crate::test_models::MODEL_1;
 
     fn ctmm_subject(states: &[(f64, usize)]) -> Subject {
         Subject {
             id: "1".into(),
-            obs_records: states
-                .iter()
-                .map(|&(t, s)| disc(t, s, 5))
-                .collect::<Vec<_>>(),
+            obs_records: states.iter().map(|&(t, s)| disc(t, s, 5)).collect::<Vec<_>>(),
             ..Default::default()
         }
     }
 
     /// The load-bearing end-to-end check: the exact η-gradient — `∂Q/∂η` from replaying the
-    /// parsed intensities over `Dual1`, chained through the adjoint Van Loan derivative of
+    /// parsed intensities over `Dual2`, chained through the adjoint Van Loan derivative of
     /// `expm` — must equal a central finite difference of the *same* subject NLL the fit
     /// minimizes. This is what pins the whole chain (parser → program → generator jets →
     /// Fréchet) to the function it claims to differentiate.
@@ -821,11 +827,7 @@ mod tests {
             let fd = (ctmm_subject_nll(&model, &subject, &theta, &[eta0 + h])
                 - ctmm_subject_nll(&model, &subject, &theta, &[eta0 - h]))
                 / (2.0 * h);
-            assert!(
-                (g[0] - fd).abs() < 1e-6,
-                "η = {eta0}: analytic {}, FD {fd}",
-                g[0]
-            );
+            assert!((g[0] - fd).abs() < 1e-6, "η = {eta0}: analytic {}, FD {fd}", g[0]);
             // A real gradient, not an accidental zero.
             assert!(g[0].abs() > 1e-3, "η = {eta0}: gradient suspiciously flat");
         }
@@ -840,6 +842,163 @@ mod tests {
     /// and fails the first two.
     #[test]
     fn a_drug_driven_ctmm_is_differentiated_exactly() {
+        let (model, subject) = drug_driven_ctmm(1e-12, 1e-14, None);
+        let (worst_v, worst_g, worst_h) = drug_driven_gaps(&model, &subject);
+        // Measured: the value bit-identical to the f64 path's (the same solves on the same
+        // steps), the gradients 5.8e-7 and the Hessian 1.9e-7 off the Richardson differences —
+        // the differences' own floor on an adaptively stepped likelihood. An unfilled state
+        // slot or a dropped gap misses by O(1).
+        assert!(worst_v < 1e-12, "value {worst_v:.2e}");
+        assert!(worst_g < 3e-6, "gradient {worst_g:.2e}");
+        assert!(worst_h < 1e-6, "Hessian {worst_h:.2e}");
+    }
+
+    /// [`a_drug_driven_ctmm_is_differentiated_exactly`] on a stiff method: the f64 value path's
+    /// occupancy step takes the exact `J` and `f_t` (`generator_tau_jet`,
+    /// `kolmogorov_jacobian`), as the recording reads them off itself.
+    #[test]
+    fn a_stiff_drug_driven_ctmm_takes_the_exact_jacobian() {
+        let (model, subject) = drug_driven_ctmm(1e-10, 1e-12, Some(crate::ode::OdeMethod::Rodas4));
+        let (worst_v, worst_g, worst_h) = drug_driven_gaps(&model, &subject);
+        // Measured (Linux x86_64): the value 1.3e-11 off the recording's (not bit-identical, as
+        // the RK45 fixture is), the gradient 9.2e-8 and the Hessian 6.8e-7 off the Richardson
+        // differences — inside the RK45 fixture's bounds.
+        assert!(worst_v < 1e-10, "value {worst_v:.2e}");
+        assert!(worst_g < 3e-6, "gradient {worst_g:.2e}");
+        assert!(worst_h < 1e-6, "Hessian {worst_h:.2e}");
+        // The occupancy step's own shift, FD-J → exact-J (the PK solve exact either way): the
+        // value path with and without the program `∂Q/∂τ` comes from — and so, without one,
+        // differences. At this tolerance and at a production one; a moved value is also what
+        // says the value path reaches the registration. Measured: −3.4e-11 at 1e-10, 5.9e-8 at
+        // 1e-6, on an NLL of 4.347.
+        let theta = model.default_params.theta.clone();
+        for tol in [1e-10, 1e-6] {
+            let (model, subject) =
+                drug_driven_ctmm(tol, tol * 1e-2, Some(crate::ode::OdeMethod::Rodas4));
+            let Some(EndpointLikelihood::Ctmm {
+                n_states,
+                state_codes,
+                generator_fn,
+                generator_program,
+                ..
+            }) = model.endpoints.get(&5)
+            else {
+                panic!("a Ctmm endpoint on CMT 5");
+            };
+            let nll = |prog| {
+                ctmm_endpoint_nll_inhomogeneous(
+                    &model,
+                    &subject,
+                    5,
+                    *n_states,
+                    state_codes,
+                    generator_fn,
+                    prog,
+                    &theta,
+                    &[0.25],
+                )
+            };
+            let (exact, fd) = (nll(generator_program.as_ref()), nll(None));
+            eprintln!(
+                "stiff drug-driven CTMM at reltol {tol:e}: NLL {exact} (exact-J) vs {fd} (FD-J), \
+                 shift {:.2e}",
+                exact - fd
+            );
+            assert!(exact.is_finite() && fd.is_finite() && exact != fd);
+        }
+    }
+
+    /// `generator_tau_jet`'s `∂Q/∂τ` against a central difference of the f64 generator the
+    /// value path integrates — the tree walk, a second implementation of `Q` — at the
+    /// interpolated state, inside a sub-interval of every gap; and its value against `Q`.
+    #[test]
+    fn generator_tau_jet_matches_the_value_paths_generator() {
+        let (model, subject) = drug_driven_ctmm(1e-10, 1e-12, None);
+        let Some(EndpointLikelihood::Ctmm {
+            generator_fn,
+            generator_program: Some(prog),
+            state_codes,
+            ..
+        }) = model.endpoints.get(&5)
+        else {
+            panic!("a drug-driven Ctmm endpoint with a program");
+        };
+        let theta = model.default_params.theta.clone();
+        let eta = [0.25];
+        let obs = collect_state_obs(5, state_codes, &subject.obs_records).unwrap();
+        let grid = gap_grid(&obs).unwrap();
+        let ode = model.ode_spec.as_ref().unwrap();
+        let pk = (model.pk_param_fn)(&theta, &eta, &subject.covariates, 0.0);
+        let mut pk_at_dose = Vec::new();
+        crate::pk::compute_dose_pk_params_into(&model, &subject, &theta, &eta, &mut pk_at_dose);
+        let states = crate::ode::predictions::ode_dense_solve_states_reading(
+            ode,
+            &pk.values,
+            crate::ode::predictions::DoseReads::PerDose(&pk_at_dose),
+            &subject,
+            &grid,
+        );
+        let (vars, cov_vec) = prog.vars_g(&theta, &eta, &subject.covariates).unwrap();
+        let n_sub = INHOMOGENEOUS_SUBNODES_PER_GAP;
+        let q_tree = |base: usize, tau: f64, dt: f64| {
+            let (lo, hi, w) = sub_bracket(tau, dt);
+            let st: Vec<f64> = states[base + lo]
+                .iter()
+                .zip(&states[base + hi])
+                .map(|(x, y)| x + (y - x) * w)
+                .collect();
+            generator_fn(&theta, &eta, &subject.covariates, &st)
+        };
+        let (mut worst_q, mut worst_dq, mut live) = (0.0f64, 0.0f64, 0.0f64);
+        for (m, w) in obs.windows(2).enumerate() {
+            let dt = w[1].time - w[0].time;
+            let base = m * (n_sub + 1);
+            for frac in [0.37, 5.5, 11.8] {
+                let tau = frac / n_sub as f64 * dt;
+                let (lo, hi, wt) = sub_bracket(tau, dt);
+                let (x, y) = (&states[base + lo], &states[base + hi]);
+                let q = generator_tau_jet(prog, &theta, &eta, &cov_vec, &vars, x, y, wt, dt);
+                let h = 1e-4 * dt / n_sub as f64;
+                let fd = (q_tree(base, tau + h, dt) - q_tree(base, tau - h, dt)) / (2.0 * h);
+                let qv = q_tree(base, tau, dt);
+                for a in 0..2 {
+                    for b in 0..2 {
+                        let (v, d) = (q[a * 2 + b].v, q[a * 2 + b].g[0]);
+                        assert!(v.is_finite() && d.is_finite() && fd[(a, b)].is_finite());
+                        assert!(qv[(a, b)].is_finite());
+                        worst_q = worst_q.max((v - qv[(a, b)]).abs());
+                        worst_dq = worst_dq.max((d - fd[(a, b)]).abs() / (1.0 + fd[(a, b)].abs()));
+                        live = live.max(d.abs());
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "generator_tau_jet: Q {worst_q:.2e}, ∂Q/∂τ {worst_dq:.2e}, max |∂Q/∂τ| {live:.2e}"
+        );
+        assert!(live > 1e-3, "∂Q/∂τ is flat: the fixture does not move the state");
+        assert!(worst_q < 1e-12, "Q {worst_q:.2e}");
+        assert!(worst_dq < 1e-8, "∂Q/∂τ {worst_dq:.2e}");
+    }
+
+    /// The drug-driven CTMM fixture of [`a_drug_driven_ctmm_is_differentiated_exactly`] at the
+    /// given ODE tolerances and method: two doses, the second on residual drug.
+    fn drug_driven_ctmm(
+        reltol: f64, abstol: f64, method: Option<crate::ode::OdeMethod>,
+    ) -> (CompiledModel, Subject) {
+        drug_driven_ctmm_with(
+            "-CL/V * central",
+            "exp(LQ01 + SLOPE * (central / V))",
+            reltol,
+            abstol,
+            method,
+        )
+    }
+
+    /// [`drug_driven_ctmm`] with the `central` right-hand side and the `s0 -> s1` intensity given.
+    fn drug_driven_ctmm_with(
+        rhs: &str, q01: &str, reltol: f64, abstol: f64, method: Option<crate::ode::OdeMethod>,
+    ) -> (CompiledModel, Subject) {
         use crate::types::DoseEvent;
         let src = r"
 [parameters]
@@ -859,7 +1018,7 @@ mod tests {
   ode(obs_cmt=central, states=[central])
 
 [odes]
-  d/dt(central) = -CL/V * central
+  d/dt(central) = @RHS@
 
 [error_model]
   DV ~ proportional(PROP)
@@ -868,13 +1027,17 @@ mod tests {
   type   = ctmm
   cmt    = 5
   states = [s0=0, s1=1]
-  transition s0 -> s1 = exp(LQ01 + SLOPE * (central / V))
+  transition s0 -> s1 = @Q01@
   transition s1 -> s0 = exp(LQ10)
 ";
-        let mut model = crate::parser::model_parser::parse_model_string(src).expect("parse");
+        let src = src.replace("@RHS@", rhs).replace("@Q01@", q01);
+        let mut model = crate::parser::model_parser::parse_model_string(&src).expect("parse");
         if let Some(ode) = model.ode_spec.as_mut() {
-            ode.solver_opts.reltol = 1e-12;
-            ode.solver_opts.abstol = 1e-14;
+            ode.solver_opts.reltol = reltol;
+            ode.solver_opts.abstol = abstol;
+            if let Some(m) = method {
+                ode.solver_opts.method = m;
+            }
         }
         let mut subject =
             ctmm_subject(&[(0.5, 0), (1.5, 1), (3.0, 1), (7.0, 0), (9.0, 1), (12.0, 0)]);
@@ -882,6 +1045,111 @@ mod tests {
             DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
             DoseEvent::new(6.0, 100.0, 1, 0.0, false, 0.0),
         ];
+        (model, subject)
+    }
+
+    /// #3004: a trial point the value path repels (its `1e20` sentinel) is not a failed plan. The
+    /// recorder declines there as the value path does — a rate whose `Δt·|q|` overflows, an
+    /// observed transition whose probability underflows — and before the fix that decline was
+    /// counted against the subject, which then took finite differences at every later point
+    /// (`W_PLAN_FD_FALLBACK`, 23 of 60 subjects on `examples/ctmm_pd_2state.ferx` under L-BFGS).
+    /// One model and subject throughout: the point of each assertion is what the repelled point
+    /// leaves behind. Each point sits on one guard of `inhomogeneous_nll_g`, so a mutation of
+    /// either site's note reddens its own point; the control after both (the ordinary point of
+    /// [`a_drug_driven_ctmm_is_differentiated_exactly`], gradient, θ-score and Hessian against
+    /// Richardson differences) says the plan still serves, which a poisoned subject would not.
+    #[test]
+    fn a_repelled_drug_driven_trial_point_does_not_fail_the_subjects_plan() {
+        use crate::parser::model_parser::rhs_regcode::kernel_jit::plan_failures;
+        let (model, subject) = drug_driven_ctmm(1e-12, 1e-14, None);
+        // (θ, which guard): `exp(-6 + 0.15·C)` with `C = 1000` is a finite rate past
+        // `MAX_EXP_ARG_ABS` once scaled by the gap; slope −5 drives it to `exp(-5000) = 0`, so
+        // the observed `s0 → s1` probability underflows.
+        for (th, guard) in [
+            ([0.05, 0.1, -6.0, -0.7, 0.15], "rate overflow"),
+            ([0.05, 0.1, -6.0, -0.7, -5.0], "probability underflow"),
+        ] {
+            let sentinel = ctmm_subject_nll(&model, &subject, &th, &[0.0]);
+            assert!(sentinel >= 1e19, "{guard}: the value path repels: {sentinel}");
+            assert!(
+                ctmm_subject_eta_grad(&model, &subject, &th, &[0.0]).is_none(),
+                "{guard}: nothing to differentiate at a repelled point"
+            );
+            let failed = plan_failures(&model, std::slice::from_ref(&subject));
+            assert!(failed.is_none(), "{guard}: a repelled point is not a failed plan: {failed:?}");
+        }
+        let (worst_v, worst_g, worst_h) = drug_driven_gaps(&model, &subject);
+        assert!(worst_v < 1e-12, "value {worst_v:.2e}");
+        assert!(worst_g < 3e-6, "gradient {worst_g:.2e}");
+        assert!(worst_h < 1e-6, "Hessian {worst_h:.2e}");
+        assert!(plan_failures(&model, std::slice::from_ref(&subject)).is_none());
+
+        // The other two declines, each on a model of its own. A growing `central` (rate
+        // `CL/V = 1000`) overflows its dense state solve; an unconstrained intensity
+        // `LQ01 + SLOPE·C` driven negative is the value path's negative off-diagonal. Each is
+        // followed on the same subject by an ordinary point the plan must still serve.
+        for (rhs, q01, bad, good, what) in [
+            (
+                "CL/V * central",
+                "exp(LQ01 + SLOPE * (central / V))",
+                [100.0, 0.1, -0.7, -1.2, 0.1],
+                [1.0, 10.0, -0.7, -1.2, 0.1],
+                "a non-finite dense state (a recorded value, so flagged without a note of its own)",
+            ),
+            (
+                "-CL/V * central",
+                "LQ01 + SLOPE * (central / V)",
+                [1.0, 10.0, -6.0, -1.2, -5.0],
+                [1.0, 10.0, 3.0, -1.2, 0.1],
+                "a negative off-diagonal rate",
+            ),
+        ] {
+            let (model, subject) = drug_driven_ctmm_with(rhs, q01, 1e-10, 1e-12, None);
+            assert!(ctmm_subject_nll(&model, &subject, &bad, &[0.0]) >= 1e19);
+            assert!(ctmm_subject_eta_grad(&model, &subject, &bad, &[0.0]).is_none());
+            let failed = plan_failures(&model, std::slice::from_ref(&subject));
+            assert!(failed.is_none(), "{what}: a repelled point is not a failed plan: {failed:?}");
+            let (v, _) = ctmm_subject_eta_grad(&model, &subject, &good, &[0.0])
+                .unwrap_or_else(|| panic!("{what}: the plan still serves at an ordinary point"));
+            assert!((v - ctmm_subject_nll(&model, &subject, &good, &[0.0])).abs() < 1e-9);
+        }
+    }
+
+    /// [`a_repelled_drug_driven_trial_point_does_not_fail_the_subjects_plan`] for a
+    /// time-homogeneous generator: `η = 50` puts the rate at `exp(49) ≈ 2e21`, past the `expm`
+    /// argument guard, where [`ctmm_data_term_g`](crate::markov::ctmm_data_term_g) declines.
+    #[test]
+    fn a_repelled_homogeneous_trial_point_does_not_fail_the_subjects_plan() {
+        use crate::parser::model_parser::rhs_regcode::kernel_jit::plan_failures;
+        let model = crate::parser::model_parser::parse_model_string(MIXED_CTMM).expect("parse");
+        let subject = ctmm_subject(&[(0.0, 0), (1.0, 0), (2.3, 1), (3.1, 1), (5.0, 0)]);
+        let theta = [-0.7_f64, -1.2];
+        assert!(ctmm_subject_nll(&model, &subject, &theta, &[50.0]) >= 1e19);
+        assert!(ctmm_subject_eta_grad(&model, &subject, &theta, &[50.0]).is_none());
+        let failed = plan_failures(&model, std::slice::from_ref(&subject));
+        assert!(failed.is_none(), "a repelled point is not a failed plan: {failed:?}");
+        // An unconstrained intensity driven negative: the value path's negative off-diagonal.
+        let linear = MIXED_CTMM.replace("exp(LQ01 + ETA_Q)", "LQ01 + ETA_Q");
+        let model_l = crate::parser::model_parser::parse_model_string(&linear).expect("parse");
+        assert!(ctmm_subject_nll(&model_l, &subject, &theta, &[0.0]) >= 1e19);
+        assert!(ctmm_subject_eta_grad(&model_l, &subject, &theta, &[0.0]).is_none());
+        let failed = plan_failures(&model_l, std::slice::from_ref(&subject));
+        assert!(failed.is_none(), "a negative off-diagonal is not a failed plan: {failed:?}");
+        assert!(ctmm_subject_eta_grad(&model_l, &subject, &[2.0, -1.2], &[0.3]).is_some());
+        let (v, g) = ctmm_subject_eta_grad(&model, &subject, &theta, &[0.3])
+            .expect("the plan still serves at an ordinary point");
+        let h = 1e-6;
+        let fd = (ctmm_subject_nll(&model, &subject, &theta, &[0.3 + h])
+            - ctmm_subject_nll(&model, &subject, &theta, &[0.3 - h]))
+            / (2.0 * h);
+        assert!((v - ctmm_subject_nll(&model, &subject, &theta, &[0.3])).abs() < 1e-12);
+        assert!((g[0] - fd).abs() < 1e-6 && g[0].abs() > 1e-3, "{} vs {fd}", g[0]);
+    }
+
+    /// The worst relative gaps of the drug-driven fixture: the exact path's value against the
+    /// f64 value path's, its η-gradient and θ-score against Richardson differences of the value
+    /// path, and its η-Hessian against those of the exact gradient.
+    fn drug_driven_gaps(model: &CompiledModel, subject: &Subject) -> (f64, f64, f64) {
         let theta = model.default_params.theta.clone();
         let rich = |f: &dyn Fn(f64) -> f64, x: f64| {
             let d = |h: f64| (f(x + h) - f(x - h)) / (2.0 * h);
@@ -897,16 +1165,14 @@ mod tests {
             worst_v = worst_v.max((v - v_ref).abs() / (1.0 + v_ref.abs()));
             let fd = rich(&|e| ctmm_subject_nll(&model, &subject, &theta, &[e]), eta0);
             assert!(g[0].abs() > 1e-3, "η = {eta0}: ∂/∂ETA_CL is flat: {}", g[0]);
+            assert!(g[0].is_finite() && fd.is_finite());
             worst_g = worst_g.max((g[0] - fd).abs() / (1.0 + fd.abs()));
             let (_, h) = ctmm_subject_eta_hessian(&model, &subject, &theta, &[eta0]).unwrap();
             let hd = rich(
-                &|e| {
-                    ctmm_subject_eta_grad(&model, &subject, &theta, &[e])
-                        .unwrap()
-                        .1[0]
-                },
+                &|e| ctmm_subject_eta_grad(&model, &subject, &theta, &[e]).unwrap().1[0],
                 eta0,
             );
+            assert!(h[(0, 0)].is_finite() && hd.is_finite());
             worst_h = worst_h.max((h[(0, 0)] - hd).abs() / (1.0 + hd.abs()));
             let (_, gt) = crate::sens::ode_provider::adjoint::non_gaussian_theta_score(
                 &model,
@@ -924,6 +1190,7 @@ mod tests {
                     },
                     theta[i],
                 );
+                assert!(gt[i].is_finite() && fd.is_finite());
                 worst_g = worst_g.max((gt[i] - fd).abs() / (1.0 + fd.abs()));
             }
             assert!(gt[0].abs() > 1e-3, "∂/∂TVCL is flat: {}", gt[0]);
@@ -931,13 +1198,7 @@ mod tests {
         eprintln!(
             "drug-driven CTMM: value {worst_v:.2e}, gradient {worst_g:.2e}, Hessian {worst_h:.2e}"
         );
-        // Measured: the value bit-identical to the f64 path's (the same solves on the same
-        // steps), the gradients 5.8e-7 and the Hessian 1.9e-7 off the Richardson differences —
-        // the differences' own floor on an adaptively stepped likelihood. An unfilled state
-        // slot or a dropped gap misses by O(1).
-        assert!(worst_v < 1e-12, "value {worst_v:.2e}");
-        assert!(worst_g < 3e-6, "gradient {worst_g:.2e}");
-        assert!(worst_h < 1e-6, "Hessian {worst_h:.2e}");
+        (worst_v, worst_g, worst_h)
     }
 
     /// #1187 at this objective. The inhomogeneous CTMM path reads its drug concentration
@@ -1100,11 +1361,8 @@ mod tests {
 
         // The straddle: KA differs at the baseline snapshot the solve integrates under, and
         // is the control's in-domain value at both dose records.
-        let ka_slot = model.pk_indices[model
-            .indiv_param_names
-            .iter()
-            .position(|n| n == "KA")
-            .expect("KA")];
+        let ka_slot =
+            model.pk_indices[model.indiv_param_names.iter().position(|n| n == "KA").expect("KA")];
         let ka = |cov: &HashMap<String, f64>, t: f64| {
             (model.pk_param_fn)(theta, &eta, cov, t).values[ka_slot]
         };
@@ -1119,10 +1377,7 @@ mod tests {
             ctmm_subject_nll(&model, &ctl, theta, &eta),
         );
         let drug_free = ctmm_subject_nll(&model, &ctmm_subject(&obs), theta, &eta);
-        assert!(
-            nll_ctl.is_finite() && nll_ctl != SUBJECT_SENTINEL_NLL,
-            "control NLL {nll_ctl}"
-        );
+        assert!(nll_ctl.is_finite() && nll_ctl != SUBJECT_SENTINEL_NLL, "control NLL {nll_ctl}");
         assert!(
             (nll_ctl - drug_free).abs() > 1e-1,
             "control NLL {nll_ctl} sits at the drug-free {drug_free}: the generator does not \
@@ -1146,11 +1401,7 @@ mod tests {
     /// what `validate_ctmm_states` rejects up front).
     #[test]
     fn ctmm_endpoint_unknown_code_sentinels() {
-        let got = nll(
-            &[0, 1],
-            &const_gen(0.4, 0.6),
-            &[disc(0.0, 0, 5), disc(1.0, 9, 5)],
-        );
+        let got = nll(&[0, 1], &const_gen(0.4, 0.6), &[disc(0.0, 0, 5), disc(1.0, 9, 5)]);
         assert_eq!(got, SUBJECT_SENTINEL_NLL);
     }
 
@@ -1168,11 +1419,7 @@ mod tests {
         );
         assert_eq!(got, SUBJECT_SENTINEL_NLL);
         // A valid (non-negative off-diagonal) generator on the same data does not.
-        let ok = nll(
-            &[0, 1],
-            &const_gen(0.4, 0.6),
-            &[disc(0.0, 0, 5), disc(1.0, 1, 5)],
-        );
+        let ok = nll(&[0, 1], &const_gen(0.4, 0.6), &[disc(0.0, 0, 5), disc(1.0, 1, 5)]);
         assert!(ok.is_finite() && ok < SUBJECT_SENTINEL_NLL, "got {ok}");
     }
 
@@ -1252,38 +1499,30 @@ mod tests {
         HashMap::from([("X".to_string(), x)])
     }
 
-    /// `Q` and `∂Q/∂(θ, η)` from the dual-evaluable program over `Dual1<N>`, θ_m on axis
+    /// `Q` and `∂Q/∂(θ, η)` from the dual-evaluable program over `Dual2<N>`, θ_m on axis
     /// `m` and η_k on axis `n_θ + k` (`N = n_θ + n_η`): `dq[a]` is `∂Q/∂(axis a)`.
     fn generator_duals<const N: usize>(
-        prog: &crate::parser::model_parser::CtmmGeneratorProgram,
-        theta: &[f64],
-        eta: &[f64],
+        prog: &crate::parser::model_parser::CtmmGeneratorProgram, theta: &[f64], eta: &[f64],
         covariates: &HashMap<String, f64>,
     ) -> (DMatrix<f64>, Vec<DMatrix<f64>>) {
-        use crate::sens::dual1::Dual1;
+        use crate::sens::dual2::Dual2;
         assert_eq!(N, theta.len() + eta.len(), "one dual axis per θ and η");
-        let th: Vec<Dual1<N>> = (0..theta.len()).map(|m| Dual1::var(theta[m], m)).collect();
-        let et: Vec<Dual1<N>> = (0..eta.len())
-            .map(|k| Dual1::var(eta[k], theta.len() + k))
-            .collect();
+        let th: Vec<Dual2<N>> = (0..theta.len()).map(|m| Dual2::var(theta[m], m)).collect();
+        let et: Vec<Dual2<N>> =
+            (0..eta.len()).map(|k| Dual2::var(eta[k], theta.len() + k)).collect();
         let q = prog
             .eval_generator_g(&th, &et, covariates)
             .expect("the program reads no more θ/η than given");
         let s = (q.len() as f64).sqrt() as usize;
         let val = DMatrix::from_fn(s, s, |j, k| q[j * s + k].value);
-        let dq = (0..N)
-            .map(|a| DMatrix::from_fn(s, s, |j, k| q[j * s + k].grad[a]))
-            .collect();
+        let dq = (0..N).map(|a| DMatrix::from_fn(s, s, |j, k| q[j * s + k].grad[a])).collect();
         (val, dq)
     }
 
     /// Proportional-odds steady state `π_k = F_k − F_{k−1}`, `F_k = inv_logit(α_k − lp)`,
     /// computed here independently of the parser's expansion.
     fn po_steady_state(cuts: &[f64], lp: f64) -> Vec<f64> {
-        let f: Vec<f64> = cuts
-            .iter()
-            .map(|a| 1.0 / (1.0 + (-(a - lp)).exp()))
-            .collect();
+        let f: Vec<f64> = cuts.iter().map(|a| 1.0 / (1.0 + (-(a - lp)).exp())).collect();
         let mut pi = Vec::with_capacity(cuts.len() + 1);
         let mut prev = 0.0;
         for fk in f.iter().chain(std::iter::once(&1.0)) {
@@ -1326,10 +1565,7 @@ mod tests {
             assert!(flow.abs() < 1e-14, "(πQ)[{j}] = {flow}");
         }
         let pi_hi = po_steady_state(&[c1, c1 + theta[2].exp()], theta[3] * 2.0);
-        assert!(
-            pi_hi[2] > pi[2] && pi_hi[0] < pi[0],
-            "lp must shift mass to higher states"
-        );
+        assert!(pi_hi[2] > pi[2] && pi_hi[0] < pi[0], "lp must shift mass to higher states");
     }
 
     /// Two-state closed form, independent of `expm`: with `π = (p₀, p₁)` the mCTMM is
@@ -1391,10 +1627,7 @@ mod tests {
             )
         };
         let up01 = format!("inv_logit((-{x0})) * {om}");
-        let down01 = format!(
-            "exp({})",
-            spd(&format!("(-{x1})"), &format!("(-{x0})"), g01)
-        );
+        let down01 = format!("exp({})", spd(&format!("(-{x1})"), &format!("(-{x0})"), g01));
         let up12 = format!("exp({})", spd(x0, x1, g01));
         let down12 = format!("inv_logit({x1}) * {om}");
         let hand = MCTMM_3
@@ -1469,19 +1702,13 @@ mod tests {
 
         // θ: generator jets.
         let prog = match model.endpoints.get(&5) {
-            Some(EndpointLikelihood::Ctmm {
-                generator_program: Some(p),
-                ..
-            }) => p,
+            Some(EndpointLikelihood::Ctmm { generator_program: Some(p), .. }) => p,
             _ => panic!("expected a dual-evaluable mCTMM program"),
         };
         let gen = generator_of(&model);
         let (q, dq) = generator_duals::<6>(prog, &theta, &eta, &subject.covariates);
         let q0 = gen(&theta, &eta, &subject.covariates, &[]);
-        assert!(
-            (&q - &q0).amax() < 1e-14,
-            "dual value drifted from the f64 generator"
-        );
+        assert!((&q - &q0).amax() < 1e-14, "dual value drifted from the f64 generator");
         for m in 0..theta.len() {
             let (mut tp, mut tm) = (theta, theta);
             tp[m] += h;
@@ -1594,10 +1821,9 @@ mod tests {
             let q = generator_of(&model)(&[a0, d], &[], &HashMap::new(), &[]);
             for k in 0..2 {
                 let s = pi[k] + pi[k + 1];
-                for (got, want, dir) in [
-                    (q[(k, k + 1)], pi[k + 1] / s, "up"),
-                    (q[(k + 1, k)], pi[k] / s, "down"),
-                ] {
+                for (got, want, dir) in
+                    [(q[(k, k + 1)], pi[k + 1] / s, "up"), (q[(k + 1, k)], pi[k] / s, "down")]
+                {
                     assert!(
                         got > 0.0 && (got / want - 1.0).abs() < 1e-13,
                         "cuts [{c0}, {c1}]: pair {k} {dir} rate {got}, want {want}"
@@ -1616,10 +1842,7 @@ mod tests {
             // `q12 = 2σ(−D)`, `q21 = 1 − 2σ(−D)`, differentiated by hand below.
             if a0 == 0.0 {
                 let prog = match model.endpoints.get(&5) {
-                    Some(EndpointLikelihood::Ctmm {
-                        generator_program: Some(p),
-                        ..
-                    }) => p,
+                    Some(EndpointLikelihood::Ctmm { generator_program: Some(p), .. }) => p,
                     _ => panic!("expected a dual-evaluable mCTMM program"),
                 };
                 let (_, dq) = generator_duals::<2>(prog, &[a0, d], &[], &HashMap::new());
@@ -1669,14 +1892,9 @@ mod tests {
         let e1 = (-1.0_f64).exp();
         let high = [(1.0 - e1, e1), (1.0, 0.0)];
         let low = [(0.0, 1.0), (e1, 1.0 - e1)];
-        for (lp, want) in [
-            (40.0, high),
-            (800.0, high),
-            (1e16, high),
-            (-40.0, low),
-            (-800.0, low),
-            (-1e16, low),
-        ] {
+        for (lp, want) in
+            [(40.0, high), (800.0, high), (1e16, high), (-40.0, low), (-800.0, low), (-1e16, low)]
+        {
             let q = generator_of(&model)(&[lp], &[], &HashMap::new(), &[]);
             for (k, (up, down)) in want.into_iter().enumerate() {
                 for (got, want, dir) in [(q[(k, k + 1)], up, "up"), (q[(k + 1, k)], down, "down")] {
@@ -1731,10 +1949,7 @@ mod tests {
                 "τ = {tau}: generator must carry a negative rate, got {q}"
             );
             let v = ctmm_subject_nll(&model, &subject, &[tau, 0.2], &[]);
-            assert_eq!(
-                v, SUBJECT_SENTINEL_NLL,
-                "τ = {tau}: NLL {v} must be the sentinel"
-            );
+            assert_eq!(v, SUBJECT_SENTINEL_NLL, "τ = {tau}: NLL {v} must be the sentinel");
             assert!(
                 ctmm_subject_eta_grad(&model, &subject, &[tau, 0.2], &[]).is_none(),
                 "τ = {tau}: the analytic gradient must decline a repelled point"
@@ -1790,10 +2005,7 @@ mod tests {
                 "cuts {cuts:?}: every adjacent rate must be the −1 repellent, got {q}"
             );
             let v = ctmm_subject_nll(&model, &subject, &cuts, &[]);
-            assert_eq!(
-                v, SUBJECT_SENTINEL_NLL,
-                "cuts {cuts:?}: NLL {v} must be the sentinel"
-            );
+            assert_eq!(v, SUBJECT_SENTINEL_NLL, "cuts {cuts:?}: NLL {v} must be the sentinel");
         }
         let ok = [0.0_f64, 1.0, 2.0, 3.0];
         let q = gen(&ok, &[], &HashMap::new(), &[]);
@@ -1873,12 +2085,7 @@ mod exact_eta_hessian_tests {
         .unwrap();
         let m = &pd.parsed.model;
         if m.n_eta > 0 {
-            let s = pd
-                .population
-                .subjects
-                .iter()
-                .find(|s| !s.obs_records.is_empty())
-                .unwrap();
+            let s = pd.population.subjects.iter().find(|s| !s.obs_records.is_empty()).unwrap();
             let e = vec![0.0; m.n_eta];
             // The drug-driven example is served too (`a_drug_driven_ctmm_is_differentiated_exactly`
             // pins the values).

@@ -1,14 +1,14 @@
 //! `ferx allometry` — allometric scaling (#1180).
 //!
 //! Thin by construction: parse flags, build the options, call
-//! [`ferx_tools::allometry::run_allometry`], print both fits. The convention
-//! — which parameters get which exponent — lives in `ferx-tools`.
+//! [`ferx_search::allometry::run_allometry`], print both fits. The convention
+//! — which parameters get which exponent — lives in `ferx-search`.
 
 use std::path::{Path, PathBuf};
 
 use ferx_core::edit::ModelText;
-use ferx_tools::allometry::{run_allometry, AllometryOptions, AllometryRun};
-use ferx_tools::search::{BaseModel, SearchConfig};
+use ferx_search::allometry::{run_allometry, AllometryOptions, AllometryRun};
+use ferx_search::search::{BaseModel, SearchConfig};
 
 use crate::covsearch_cmd::{parse_threads, scan_args};
 
@@ -157,9 +157,7 @@ fn run_allometry_command(args: &[String]) -> Result<i32, String> {
         ),
     };
 
-    let is_search = path
-        .extension()
-        .is_some_and(|e| e == ferx_tools::search::config::EXTENSION);
+    let is_search = path.extension().is_some_and(|e| e == ferx_search::search::config::EXTENSION);
     let (base, mut options, mut run_options) = if is_search {
         if value(args, "--data")?.is_some() {
             return Err("--data does not apply to a .ferxsearch file, which names its own".into());
@@ -181,7 +179,7 @@ fn run_allometry_command(args: &[String]) -> Result<i32, String> {
         (
             BaseModel { prepared, text },
             AllometryOptions::default(),
-            ferx_tools::search::RunOptions::default(),
+            ferx_search::search::RunOptions::default(),
         )
     };
     apply_flags(args, &mut options)?;
@@ -205,10 +203,7 @@ fn run_allometry_command(args: &[String]) -> Result<i32, String> {
         },
     )?;
 
-    println!(
-        "Allometric scaling on {} (reference {}):",
-        options.covariate, options.reference
-    );
+    println!("Allometric scaling on {} (reference {}):", options.covariate, options.reference);
     for s in &result.scalings {
         println!(
             "  {} ~ {} power(center = {}, {})",
@@ -222,15 +217,11 @@ fn run_allometry_command(args: &[String]) -> Result<i32, String> {
             }
         );
     }
-    let show = |label: &str, r: &ferx_tools::search::CandidateResult| {
+    let show = |label: &str, r: &ferx_search::search::CandidateResult| {
         println!(
             "  {label:<10} OFV {:>12}  converged={}  passed={}{}",
-            r.ofv
-                .map(|v| format!("{v:.3}"))
-                .unwrap_or_else(|| "-".into()),
-            r.converged
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "-".into()),
+            r.ofv.map(|v| format!("{v:.3}")).unwrap_or_else(|| "-".into()),
+            r.converged.map(|c| c.to_string()).unwrap_or_else(|| "-".into()),
             r.verdict.passed,
             if r.verdict.failures.is_empty() {
                 String::new()
@@ -312,29 +303,20 @@ mod tests {
         ]);
         let mut o = AllometryOptions::default();
         apply_flags(&a, &mut o).unwrap();
-        assert_eq!(
-            o.parameters.as_deref(),
-            Some(&["CL".to_string(), "V".to_string()][..])
-        );
+        assert_eq!(o.parameters.as_deref(), Some(&["CL".to_string(), "V".to_string()][..]));
         assert_eq!(o.exponents.as_deref(), Some(&[-0.5, 1.5][..]));
         assert!(!o.fixed);
         assert_eq!((o.lower, o.upper), (-2.0, -0.1));
         assert_eq!(o.covariate, "CRCL");
         assert_eq!(o.reference, 100.0);
-        assert_eq!(
-            scan_args(&a, VALUE_FLAGS, BOOL_FLAGS).unwrap(),
-            vec!["m.ferx"]
-        );
+        assert_eq!(scan_args(&a, VALUE_FLAGS, BOOL_FLAGS).unwrap(), vec!["m.ferx"]);
     }
 
     #[test]
     fn a_flag_where_a_value_should_be_is_still_an_error() {
         let a = args(&["ferx", "allometry", "m.ferx", "--parameters", "--estimate"]);
         let e = apply_flags(&a, &mut AllometryOptions::default()).unwrap_err();
-        assert!(
-            e.contains("--parameters requires a value but got '--estimate'"),
-            "{e}"
-        );
+        assert!(e.contains("--parameters requires a value but got '--estimate'"), "{e}");
         let a = args(&["ferx", "allometry", "m.ferx", "--reference"]);
         let e = apply_flags(&a, &mut AllometryOptions::default()).unwrap_err();
         assert!(e.contains("--reference requires a value"), "{e}");
@@ -345,24 +327,11 @@ mod tests {
     fn non_numbers_are_named() {
         let a = args(&["ferx", "allometry", "m.ferx", "--reference", "seventy"]);
         let e = apply_flags(&a, &mut AllometryOptions::default()).unwrap_err();
-        assert!(
-            e.contains("--reference requires a number; got 'seventy'"),
-            "{e}"
-        );
-        let a = args(&[
-            "ferx",
-            "allometry",
-            "m.ferx",
-            "--parameters",
-            "CL",
-            "--exponents",
-            "0.5,x",
-        ]);
+        assert!(e.contains("--reference requires a number; got 'seventy'"), "{e}");
+        let a =
+            args(&["ferx", "allometry", "m.ferx", "--parameters", "CL", "--exponents", "0.5,x"]);
         let e = apply_flags(&a, &mut AllometryOptions::default()).unwrap_err();
-        assert!(
-            e.contains("--exponents requires numbers; got '0.5,x'"),
-            "{e}"
-        );
+        assert!(e.contains("--exponents requires numbers; got '0.5,x'"), "{e}");
         // `validate` runs last, so a shape error is reported too.
         let a = args(&["ferx", "allometry", "m.ferx", "--exponents", "0.5"]);
         let e = apply_flags(&a, &mut AllometryOptions::default()).unwrap_err();
@@ -374,19 +343,7 @@ mod tests {
         assert_eq!(run(&args(&["ferx", "allometry", "a.ferx", "b.ferx"])), 1);
         assert_eq!(run(&args(&["ferx", "allometry", "--help"])), 0);
         assert_eq!(run(&args(&["ferx", "allometry", "a.ferx", "--bogus"])), 1);
-        assert_eq!(
-            run(&args(&["ferx", "allometry", "a.ferx", "--retries", "x"])),
-            1
-        );
-        assert_eq!(
-            run(&args(&[
-                "ferx",
-                "allometry",
-                "a.ferxsearch",
-                "--data",
-                "d.csv"
-            ])),
-            1
-        );
+        assert_eq!(run(&args(&["ferx", "allometry", "a.ferx", "--retries", "x"])), 1);
+        assert_eq!(run(&args(&["ferx", "allometry", "a.ferxsearch", "--data", "d.csv"])), 1);
     }
 }

@@ -2,7 +2,7 @@
 //! adjoint recording of a static subject goes through) applies the same degenerate-`CL`/`V`
 //! rule as the value path it differentiates.
 use super::*;
-use crate::sens::dual1::Dual1;
+use crate::sens::dual2::Dual2;
 use crate::types::{
     DoseEvent, PK_IDX_CL, PK_IDX_KA, PK_IDX_Q, PK_IDX_Q3, PK_IDX_V, PK_IDX_V2, PK_IDX_V3,
 };
@@ -55,7 +55,6 @@ fn subject(first_rate: f64) -> Subject {
     let obs_times = vec![0.0, 1.0, 10.0, 12.0, 13.0, 24.0];
     let n = obs_times.len();
     Subject {
-        obs_rgroup: Vec::new(),
         id: "1".into(),
         // First (IV models) a 5 h infusion observed at its start, `t = 0`, with nothing
         // else arrived — the 2-cpt closed form's own arithmetic returns 0 there under a
@@ -67,29 +66,12 @@ fn subject(first_rate: f64) -> Subject {
             DoseEvent::new(12.0, 500.0, 1, 0.0, false, 0.0),
         ],
         obs_times,
-        obs_raw_times: Vec::new(),
         observations: vec![1.0; n],
         obs_cmts: vec![1; n],
-        covariates: std::collections::HashMap::new(),
-        dose_covariates: Vec::new(),
-        obs_covariates: Vec::new(),
-        pk_only_times: Vec::new(),
-        pk_only_raw_times: Vec::new(),
-        reset_period_times: Vec::new(),
-        pk_only_covariates: Vec::new(),
-        reset_times: Vec::new(),
-        reset_covariates: Vec::new(),
         cens: vec![0; n],
         occasions: vec![1; n],
-        obs_l2: Vec::new(),
         dose_occasions: vec![1, 1],
-        reset_occasions: Vec::new(),
-        pk_only_occasions: Vec::new(),
-        fremtype: Vec::new(),
-        obs_records: vec![],
-        endpoint_covariates: Vec::new(),
-        filled_cells: Vec::new(),
-        simulated_mixnum: None,
+        ..Default::default()
     }
 }
 
@@ -125,10 +107,8 @@ fn static_recording_matches_the_prediction_on_a_degenerate_clearance_or_volume()
         PkModel::ThreeCptOral,
     ] {
         let model = model_for(pk_model);
-        let oral = matches!(
-            pk_model,
-            PkModel::OneCptOral | PkModel::TwoCptOral | PkModel::ThreeCptOral
-        );
+        let oral =
+            matches!(pk_model, PkModel::OneCptOral | PkModel::TwoCptOral | PkModel::ThreeCptOral);
         let subj = subject(if oral { 0.0 } else { 100.0 });
         for (label, idx, val) in cases {
             let mut pk = crate::types::PkParams::default();
@@ -151,13 +131,13 @@ fn static_recording_matches_the_prediction_on_a_degenerate_clearance_or_volume()
             let got = analytic_static_predictions::<f64>(&model, &subj, &pk, |_| None, &[], &[])
                 .unwrap_or_else(|| panic!("{at}: the static recording must serve this subject"));
             // CL and V seeded on two η-tangent axes.
-            let jets = analytic_static_predictions::<Dual1<2>>(
+            let jets = analytic_static_predictions::<Dual2<2>>(
                 &model,
                 &subj,
                 &pk,
                 |slot| match slot {
-                    PK_IDX_CL => Some(Dual1::var(pk.values[PK_IDX_CL], 0)),
-                    PK_IDX_V => Some(Dual1::var(pk.values[PK_IDX_V], 1)),
+                    PK_IDX_CL => Some(Dual2::var(pk.values[PK_IDX_CL], 0)),
+                    PK_IDX_V => Some(Dual2::var(pk.values[PK_IDX_V], 1)),
                     _ => None,
                 },
                 &[],
@@ -213,7 +193,7 @@ fn static_recording_matches_the_prediction_on_a_degenerate_clearance_or_volume()
 /// The degenerate rule lives in the closed forms themselves too, not only in the private
 /// dispatchers, so a caller of the exported kernels sees the same convention as
 /// `predict_concentration` (#2104 review). Every 1-/2-/3-cpt dispatcher × every dose kind ×
-/// every degenerate case returns exactly 0, and on `Dual1` a constant 0 — before, `CL = +inf`
+/// every degenerate case returns exactly 0, and on `Dual2` a constant 0 — before, `CL = +inf`
 /// passed the kernels' `≤ 0` guards and came back `NaN` (`exp(−inf · 0)`). The f64 public
 /// entry points and the superposition state helpers (the peripheral forms) are checked too.
 ///
@@ -274,16 +254,16 @@ fn the_exported_kernels_drop_a_degenerate_dose_themselves() {
                     let want =
                         crate::pk::predict_concentration(model, std::slice::from_ref(dose), t, &p);
                     assert_eq!(want, 0.0, "{at}: predict_concentration");
-                    let d = |x: f64, i: usize| Dual1::<2>::var(x, i);
-                    let j2 = two_cpt_conc_g::<Dual1<2>>(
+                    let d = |x: f64, i: usize| Dual2::<2>::var(x, i);
+                    let j2 = two_cpt_conc_g::<Dual2<2>>(
                         dose,
-                        Dual1::constant(t),
+                        Dual2::constant(t),
                         d(cl, 0),
                         d(v, 1),
-                        Dual1::constant(q),
-                        Dual1::constant(v2),
-                        Dual1::constant(ka),
-                        Dual1::constant(f_bio),
+                        Dual2::constant(q),
+                        Dual2::constant(v2),
+                        Dual2::constant(ka),
+                        Dual2::constant(f_bio),
                         *oral,
                     );
                     assert_eq!((j2.value, j2.grad), (0.0, [0.0; 2]), "{at}: 2-cpt jet");
@@ -295,10 +275,7 @@ fn the_exported_kernels_drop_a_degenerate_dose_themselves() {
     let bolus = mk(0.0, false, 0.0);
     let inf = f64::INFINITY;
     assert_eq!(crate::pk::one_cpt_iv_bolus(&bolus, 0.0, inf, 80.0), 0.0);
-    assert_eq!(
-        crate::pk::one_cpt_predict(&bolus, 0.0, inf, 80.0, None, None),
-        0.0
-    );
+    assert_eq!(crate::pk::one_cpt_predict(&bolus, 0.0, inf, 80.0, None, None), 0.0);
     assert_eq!(
         crate::pk::two_compartment::two_cpt_iv_peripheral(&bolus, 1.0, inf, 80.0, q, v2),
         0.0
@@ -349,10 +326,7 @@ fn the_exported_kernels_serve_a_nan_clearance_or_volume_as_nan() {
     for (dose, oral) in &doses {
         for (label, cl, v) in [("CL=NaN", nan, 80.0), ("V=NaN", 5.0, nan)] {
             for t in [0.0, 1.0, 10.0] {
-                let at = format!(
-                    "{label} rate={} ss={} oral={oral} t={t}",
-                    dose.rate, dose.ss
-                );
+                let at = format!("{label} rate={} ss={} oral={oral} t={t}", dose.rate, dose.ss);
                 let c1 = one_cpt_conc_g::<f64>(dose, t, cl, v, ka, f, *oral);
                 let c2 = two_cpt_conc_g::<f64>(dose, t, cl, v, q, v2, ka, f, *oral);
                 let c3 = three_cpt_conc_g::<f64>(dose, t, cl, v, q, v2, q3, v3, ka, f, *oral);
@@ -361,21 +335,11 @@ fn the_exported_kernels_serve_a_nan_clearance_or_volume_as_nan() {
                     "{at}: 1/2/3-cpt kernels gave {c1}, {c2}, {c3}"
                 );
                 // And a `NaN` jet, not a zero one (see the static-recording test).
-                let d = |x: f64, i: usize| Dual1::<2>::var(x, i);
-                let k = Dual1::<2>::constant;
+                let d = |x: f64, i: usize| Dual2::<2>::var(x, i);
+                let k = Dual2::<2>::constant;
                 let jets = [
                     one_cpt_conc_g(dose, k(t), d(cl, 0), d(v, 1), k(ka), k(f), *oral),
-                    two_cpt_conc_g(
-                        dose,
-                        k(t),
-                        d(cl, 0),
-                        d(v, 1),
-                        k(q),
-                        k(v2),
-                        k(ka),
-                        k(f),
-                        *oral,
-                    ),
+                    two_cpt_conc_g(dose, k(t), d(cl, 0), d(v, 1), k(q), k(v2), k(ka), k(f), *oral),
                     three_cpt_conc_g(
                         dose,
                         k(t),
@@ -437,12 +401,9 @@ fn the_exported_kernels_serve_a_nan_clearance_or_volume_as_nan() {
 #[test]
 fn transit_and_ig_agree_with_the_rule_through_their_own_kernels() {
     let doses = [DoseEvent::new(0.0, 500.0, 1, 0.0, false, 0.0)];
-    for model in [
-        PkModel::OneCptTransit,
-        PkModel::TwoCptTransit,
-        PkModel::OneCptIg,
-        PkModel::TwoCptIg,
-    ] {
+    for model in
+        [PkModel::OneCptTransit, PkModel::TwoCptTransit, PkModel::OneCptIg, PkModel::TwoCptIg]
+    {
         for (label, idx) in [("CL", PK_IDX_CL), ("V", PK_IDX_V)] {
             let mut pk = crate::types::PkParams::default();
             pk.values[PK_IDX_CL] = 5.0;

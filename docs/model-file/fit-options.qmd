@@ -66,8 +66,8 @@ What runs, how long, and how it is resumed or traced.
 | Key | Values | Default | Description |
 |-----|--------|---------|-------------|
 | `method` | `foce`, `focei`, `laplace`, `saem`, `gn`, `gn_hybrid`, `impmap`, `seqmap`, `imp` (only as final chain stage) | `focei` | Estimation method (or single-stage method in a chain). See [chained fits](../estimation/index.qmd#method-chaining). When neither this key nor a wrapper's `method` argument is set, the engine falls back to `focei` and emits a warning so the implicit choice is visible — set `method` here to silence it. `foce` is FOCE **without** η–ε interaction (NONMEM `METHOD=1`) and `focei` FOCE with it (`METHOD=1 INTER`); the choice also fixes the objective every post-fit step scores — the sdtab CWRES, SIR's importance weights, the standalone `run_sir` / `run_covariance`, and the reported `interaction` (#1710). |
-| `threads` | positive integer, `0`, `auto` | `auto` | Number of Rayon worker threads for per-subject parallelism. A positive integer pins the count. `0`/`auto` (or omitting the key) uses the engine's default: available cores − 1 (floored at 1), capped at 8 — most fits gain little from spreading across every core; see [choosing a thread count](#choosing-a-thread-count). A pinned count is an upper bound on the whole fit, `n_starts > 1` included: a multi-start fit runs its start fan-out and the per-subject loops underneath it on the same pinned pool. The CLI's `--threads` flag mirrors this key (see `ferx --help`) and **overrides it** when both are given: an explicit `ferx model.ferx --threads 1` wins over a file that says `threads = 8`, and a warning names both counts. `--threads 0` / `--threads auto` counts as explicit too — it asks for the engine default by name, so it also overrides a pinned count (#1416). |
-| `maxiter` | integer | `500` | Maximum outer loop iterations. `maxiter = 0` is *evaluation only* (NONMEM `MAXEVAL=0`): the engine runs one inner EBE solve at the initial parameters and reports the objective there with no outer optimisation — useful for scoring a fixed parameter set or computing standard errors at known estimates (with `covariance = true`). The reported fit is marked not-converged, and the parameters are returned unchanged — except that the start is still clamped into the optimizer's bounds, so a parameter that begins outside them is evaluated at the bound (e.g. a free `omega ~ 0.0` at `exp(-12)`, not `1e-8`); `FIX` pins a coordinate at its own start and avoids this. |
+| `threads` | positive integer, `0`, `auto` | `auto` | Number of Rayon worker threads for per-subject parallelism. A positive integer pins the count. `0`/`auto` (or omitting the key) uses the engine's default: a positive `RAYON_NUM_THREADS` if set, else available cores − 1 (at least 2 where two cores exist, at least 1), capped at 8 — see [containers](#threads-containers) and [choosing a thread count](#choosing-a-thread-count). A pinned count is an upper bound on the whole fit, `n_starts > 1` included: a multi-start fit runs its start fan-out and the per-subject loops underneath it on the same pinned pool. The CLI's `--threads` flag mirrors this key (see `ferx --help`) and **overrides it** when both are given: an explicit `ferx model.ferx --threads 1` wins over a file that says `threads = 8`, and a warning names both counts. `--threads 0` / `--threads auto` counts as explicit too — it asks for the engine default by name, so it also overrides a pinned count (#1416). |
+| `maxiter` | integer | `500` | Maximum outer loop iterations. `maxiter = 0` is *evaluation only* (NONMEM `MAXEVAL=0`): the engine runs one inner EBE solve at the initial parameters and reports the objective there with no outer optimisation — useful for scoring a fixed parameter set or computing standard errors at known estimates (with `covariance = true`). The reported fit is marked not-converged, and the parameters are returned unchanged — except that the start is still clamped into the optimizer's bounds, so a parameter that begins outside them is evaluated at the bound: a `theta` with a `W_THETA_INIT_OUTSIDE_BOUNDS` warning, a free `omega ~ 0.0` silently; `FIX` avoids both. How-to: [evaluate the OFV at given parameter values](../faq.qmd#evaluate-ofv). |
 | `checkpoint` | `true`, `false` | `true` | Periodically save a resume point so a run that is interrupted (e.g. `Ctrl-C`, a crashed job) can be restarted from where it stopped instead of from scratch (#755). The CLI writes `{model}.tmp` next to the other outputs and, on the next run of the same model + data, resumes from it automatically; the file is deleted on successful completion. The write is throttled to `checkpoint_interval_secs`, so a run that finishes before the first interval leaves nothing behind. Restart is *coarse*: the population estimates (θ/Ω/Σ) at the last save are used as the new starting point and the fit continues — not a bit-exact optimizer-state resume — so the resumed run may take a few extra iterations to re-converge. What is saved depends on the stage's method. A **deterministic** stage (`foce`, `focei`, `laplace`, `gn`, `gn_hybrid`) saves the **best point it has reached**, not the last one evaluated (#1317): the objective is evaluated at every point the optimizer probes, including the trial steps a line search rejects, so saving the current evaluation could record a throwaway point far from the fit's actual position — the file's `iter` and `ofv` are then the evaluation index and the (unpenalized) objective at that best point. A **`saem`** stage instead saves its *latest* state, which is what a correct continuation of the stochastic-approximation chain resumes from; its `ofv` is that iteration's conditional NLL, not a best-so-far and not comparable to a deterministic stage's. `method_chain` and `stage_idx` in the file say which stage wrote it. A change to the model or data invalidates the checkpoint (a hash check), and the run silently starts fresh. Pass the CLI flag `--clean` to force a fresh start (it deletes any existing `{model}.tmp` first). Set `checkpoint = false` to disable saving entirely. |
 | `checkpoint_interval_secs` | integer | `300` | Minimum wall-clock seconds between checkpoint writes. Larger values reduce I/O overhead but lose more progress on an interrupt; smaller values save more often. Only used when `checkpoint = true`. |
 | `optimizer_trace` | `true`, `false` | `false` | Write a per-iteration CSV to `/tmp/ferx_trace_<pid>_<ts>.csv`. The path is stored in `FitResult::trace_path`. Useful for diagnosing convergence problems or comparing optimizers. See [Optimizer Trace](#optimizer-trace). |
@@ -93,7 +93,7 @@ to 16, onto the SMT siblings of the same cores, saved a further 7–11 % but cos
 about 70 % more CPU time. This is one CPU and two models; scaling depends on the
 host and the model, so treat these as a starting point and time your own fit:
 
-- **The default** (available cores − 1, capped at 8) is a sensible start.
+- **The default** (available cores − 1, at least 2 where two cores exist, capped at 8) is a sensible start.
 - **For a long fit**, try `threads` up to the number of *physical* cores. On the
   machine above, that is where most of the wall-time gain was.
 - **Threads beyond the physical cores** (SMT / hyper-threads) bought little wall
@@ -107,6 +107,55 @@ host and the model, so treat these as a starting point and time your own fit:
 
 The thread count changes speed only. With the same binary, data, model and seed,
 estimates do not depend on it (#703).
+
+#### Containers, CPU quotas and `RAYON_NUM_THREADS` {#threads-containers}
+
+"Available cores" is Rust's `std::thread::available_parallelism()`, which on Linux
+honours the container's cgroup CPU quota rather than the host's core count. Measured in Docker on an 18-core host (`nproc` reports 18 in every case,
+because it ignores the quota):
+
+| `docker run` flag | cores ferx sees | default `threads` |
+|---|---|---|
+| none | 18 | 8 (the cap) |
+| `--cpus 8` | 8 | 7 |
+| `--cpus 4` | 4 | 3 |
+| `--cpus 2` | 2 | 2 |
+
+So a job given 8 CPUs runs 7 workers by default. To use all of them, set
+`threads = 8`, pass `--threads 8`, or set `RAYON_NUM_THREADS=8` in the job's
+environment.
+
+A positive integer in `RAYON_NUM_THREADS` is a pin, used as given: no "minus one"
+and no cap at 8 (#2800). It sits **below** every explicit count. In order, a fit
+uses:
+
+1. `threads = N` from the R package's `ferx_fit()` argument, the CLI's
+   `--threads N`, or `[fit_options] threads = N`, in that precedence (#1416);
+2. `RAYON_NUM_THREADS`, when it is a positive integer;
+3. the default in the table above.
+
+`threads = 0`, `threads = auto` and `--threads auto` name the engine default, so
+the variable applies to them. A value that is not a non-negative integer (`x`,
+`-2`, ` 8` with a space) is ignored, and the fit warns and names it. `0` and an
+empty value mean "the default", as they do for Rayon, and are not warned about.
+A count above the available CPUs, whether from the variable or from `threads`, is
+honoured but warned about, because the workers then time-share the cores. When
+a fit has more workers than subjects, the note that says so also says where the
+count came from.
+
+The variable is read **once per process**, the first time ferx sizes a worker
+pool (any fit, prediction or simulation), because the shared worker pool is sized
+then and cannot be resized. Changing it later in the same R
+session or process has no effect; pass `threads` for a different count.
+
+**Bootstrap.** `ferx-tools`' bootstrap with no `threads` set runs as many
+replicates at once as Rayon's own default pool is wide (or, when called from
+inside a Rayon pool, as that pool has workers). Rayon parses `RAYON_NUM_THREADS`
+exactly as above, so a positive value sizes the replicate lanes too, and an
+unusable one is ignored there as well — silently, since Rayon does not warn. Without the variable the two
+defaults differ: a fit uses the capped default above, while a bootstrap uses one
+lane per logical CPU, since each replicate is pinned to one thread. A bootstrap
+with `threads = N` runs `N` replicates at once whatever the variable says.
 
 #### Worker reuse for repeated fits
 
@@ -164,8 +213,8 @@ The population-parameter search: which algorithm, when it stops, and whether a g
 
 | Key | Values | Default | Description |
 |-----|--------|---------|-------------|
-| `optimizer` | `auto`, `bobyqa`, `slsqp`, `nlopt_lbfgs`, `mma`, `trust_region` (plus deprecated aliases `bfgs`/`lbfgs` → `nlopt_lbfgs`) | `auto` | Outer-loop optimisation algorithm. Applies to `method = foce` / `focei` and to the FOCEI polish phase of `method = gn_hybrid`. The default `auto` picks per model: `nlopt_lbfgs` when the exact analytic FOCE/FOCEI gradient is available, and `bobyqa` when only finite differences are (out-of-scope ODE/PD models, SDE, or `gradient = fd`) and for every `[mixture]` model — see the [Outer Optimizers](../estimation/optimizers.qmd) page for the applicability matrix and the benchmarking (#490) behind these defaults. The fit output records the resolved pick (e.g. `auto (nlopt_lbfgs)`). Ignored (with a runtime warning) under `method = saem` / `imp` / `gn`. `bfgs` and `lbfgs` are deprecated aliases that now select `nlopt_lbfgs` (the hand-rolled built-in BFGS/L-BFGS is slated for removal — see #483). |
-| `outer_xtol` | float | `1e-4` | Relative **step** tolerance: how far the optimizer's step must shrink before it declares success. `1e-4` in scaled log-space is a ~0.01% move on the natural parameter scale. Affects `bobyqa` (the `auto` pick for FD-objective models — out-of-scope ODE/PD, SDE, `gradient = fd` — and for every `[mixture]` model), where it is NLopt's `xtol_rel`, and `trust_region`, where it is the step limb of the no-progress stopping rule (#1000; see [Trust-region convergence reporting](../estimation/optimizers.qmd#trust-region-convergence-reporting)). The remaining gradient-based NLopt optimizers use their own fixed internal tolerances. The exception is a fit with a `profile`d block running L-BFGS or SLSQP: every leg runs at `xtol_rel = min(outer_xtol, 1e-6)`, and a stop counts as converged only once a fresh leg from the best point lowers the OFV by no more than `1e-6` (#2285; see [Profiled level blocks](parameters.qmd#profiled-level-blocks)). For `bobyqa` this is a first stop, not the last: a stop on either tolerance is followed by polish legs at `min(outer_xtol, 1e-7)` / `min(outer_ftol, 1e-10)` from the best point, and the last leg's stop decides `converged` (#1782; see [A BOBYQA tolerance stop is polished](../estimation/optimizers.qmd#bobyqa-tolerance-polish)). Must be positive and finite. |
+| `optimizer` | `auto`, `bobyqa`, `slsqp`, `nlopt_lbfgs`, `mma`, `trust_region` (plus deprecated aliases `bfgs`/`lbfgs` → `nlopt_lbfgs`) | `auto` | Outer-loop optimisation algorithm. Applies to `method = foce` / `focei` and to the FOCEI polish phase of `method = gn_hybrid`. The default `auto` picks per model: `nlopt_lbfgs` when the exact analytic FOCE/FOCEI gradient is available, and `bobyqa` when only finite differences are (a model no recorder serves, or `gradient = fd`); a `[mixture]` model follows the same rule (#3025) — see the [Outer Optimizers](../estimation/optimizers.qmd) page for the applicability matrix and the benchmarking (#490) behind these defaults. The fit output records the resolved pick (e.g. `auto (nlopt_lbfgs)`). Ignored (with a runtime warning) under `method = saem` / `imp` / `gn`. `bfgs` and `lbfgs` are deprecated aliases that now select `nlopt_lbfgs` (the hand-rolled built-in BFGS/L-BFGS is slated for removal — see #483). |
+| `outer_xtol` | float | `1e-4` | Relative **step** tolerance: how far the optimizer's step must shrink before it declares success. `1e-4` in scaled log-space is a ~0.01% move on the natural parameter scale. Affects `bobyqa` (the `auto` pick for FD-objective models — `gradient = fd`), where it is NLopt's `xtol_rel`, and `trust_region`, where it is the step limb of the no-progress stopping rule (#1000; see [Trust-region convergence reporting](../estimation/optimizers.qmd#trust-region-convergence-reporting)). The remaining gradient-based NLopt optimizers use their own fixed internal tolerances. The exception is a fit with a `profile`d block running L-BFGS or SLSQP: every leg runs at `xtol_rel = min(outer_xtol, 1e-6)`, and a stop counts as converged only once a fresh leg from the best point lowers the OFV by no more than `1e-6` (#2285; see [Profiled level blocks](parameters.qmd#profiled-level-blocks)). For `bobyqa` this is a first stop, not the last: a stop on either tolerance is followed by polish legs at `min(outer_xtol, 1e-7)` / `min(outer_ftol, 1e-10)` from the best point, and the last leg's stop decides `converged` (#1782; see [A BOBYQA tolerance stop is polished](../estimation/optimizers.qmd#bobyqa-tolerance-polish)). Must be positive and finite. |
 | `outer_ftol` | float | auto | Relative **objective** tolerance: the relative OFV change below which the optimizer stops. Applies to `bobyqa` (NLopt `ftol_rel`) and to `trust_region`, where it is the objective limb of the no-progress stopping rule (#1000; see [Trust-region convergence reporting](../estimation/optimizers.qmd#trust-region-convergence-reporting)) — both resolve it the same way. **Unset = auto**: `1e-8` for a pure-TTE model and `1e-6` otherwise. The TTE tightening fixes #469 — on the near-flat frailty-ω² ridge of a *nonlinear* hazard parameter (the whole ridge spans &lt;0.01 OFV) the historical `1e-6` stopped the optimizer short, leaving the variance above its own minimum (a Weibull shape-frailty read ω² 0.204 vs the NONMEM/nlmixr2 0.175 consensus; at `1e-8` it lands 0.176). The `1e-6` floor for non-TTE fits is deliberate: a TTE hazard objective is evaluated *exactly*, but on a **noisy** objective (ODE solver error, FD-inner FOCE such as LTBS) `1e-8` is unreachable, so BOBYQA grinds toward its maxeval budget instead of converging (≈3× the evaluations on an ODE fit). A fit with a `profile`d block running L-BFGS or SLSQP also reads it, and its auto value there is `1e-8`: the profile objective is re-solved to ~1e-9, and `1e-6` stopped it mid-descent (#2285; see [Profiled level blocks](parameters.qmd#profiled-level-blocks)). Set an explicit value to pin it for every model — e.g. `outer_ftol = 1e-8` to tighten an LTBS flat-ridge fit, accepting the cost. Must be positive and finite. |
 | `steihaug_max_iters` | integer | adaptive | Max CG iterations for the Steihaug subproblem (only used when `optimizer = trust_region`). Default (unset) uses `ceil(sqrt(n_params)).clamp(5, n_params)` — typically 5 for standard NLME models. Set explicitly (e.g. `steihaug_max_iters = 50`) to pin the budget. |
 
@@ -179,7 +228,7 @@ The population-parameter search: which algorithm, when it stops, and whether a g
 
 | Key | Values | Default | Description |
 |-----|--------|---------|-------------|
-| `report_final_gradient` | `true`, `false` | `true` | Compute a gradient at the reported estimates when the optimizer supplied none of its own, and report it as `final_gradient` (#997): the exact one, with `final_gradient_source = "analytic"`, when every subject is in the analytic gradient's scope, else a central difference with `final_gradient_source = "finite_difference"`. Only `bobyqa` — the derivative-free `auto` pick for out-of-scope ODE/PD, SDE, `gradient = fd` and `[mixture]` models — has no gradient of its own; every other outer optimizer reports the one it used, labelled `"optimizer"`. Without this a derivative-free run reports `converged = true` with nothing in the result to check the claim against, which is how a BOBYQA fit that stopped 1.54 OFV short of the L-BFGS optimum on the same model looked identical to one that had not. It is a **reporting** quantity: computed once, after the fit, never fed to the optimizer, so the estimates are bit-identical either way. Costs one gradient — the exact one, or `2 × n_free` objective evaluations for the difference — the same as a single step of the optimizers that get it for free. Set `false` when that is not worth paying (a large ODE model whose every evaluation is seconds). It does not govern the covariance step's stationarity gradient after a `saem` / `imp` / `impmap` / `vi` fit, which always runs ([#2541](https://github.com/FeRx-NLME/ferx-core/issues/2541), [details](../estimation/saem.qmd#saem-stationarity)). |
+| `report_final_gradient` | `true`, `false` | `true` | Compute a gradient at the reported estimates when the optimizer supplied none of its own, and report it as `final_gradient` (#997): the exact one, with `final_gradient_source = "analytic"`, when every subject is in the analytic gradient's scope, else a central difference with `final_gradient_source = "finite_difference"`. Only `bobyqa` — the derivative-free `auto` pick for out-of-scope ODE/PD, SDE and `gradient = fd` models — has no gradient of its own; every other outer optimizer reports the one it used, labelled `"optimizer"`. Without this a derivative-free run reports `converged = true` with nothing in the result to check the claim against, which is how a BOBYQA fit that stopped 1.54 OFV short of the L-BFGS optimum on the same model looked identical to one that had not. It is a **reporting** quantity: computed once, after the fit, never fed to the optimizer, so the estimates are bit-identical either way. Costs one gradient — the exact one, or `2 × n_free` objective evaluations for the difference — the same as a single step of the optimizers that get it for free. Set `false` when that is not worth paying (a large ODE model whose every evaluation is seconds). It does not govern the covariance step's stationarity gradient, which always runs when the step builds an `R` — after a `saem` / `imp` / `impmap` / `vi` fit ([#2541](https://github.com/FeRx-NLME/ferx-core/issues/2541), [details](../estimation/saem.qmd#saem-stationarity)), and since [#2785](https://github.com/FeRx-NLME/ferx-core/issues/2785) after every other method too, where it can demote `converged` ([details](../estimation/optimizers.qmd#what-converged-guarantees)). |
 
 #### Global pre-search {#outer-optimizer-global-search}
 
@@ -198,9 +247,9 @@ The per-subject empirical-Bayes search that the outer objective is built from.
 | `inner_optimizer` | `auto`, `bfgs`, `lbfgs`, `nelder_mead` | `auto` | Inner-loop (per-subject EBE) optimisation algorithm. `auto` uses dense BFGS, switching to limited-memory L-BFGS above 32 random effects. The explicit values pin a single algorithm with **no** automatic switching: `bfgs` (dense), `lbfgs` (limited-memory two-loop recursion — cheaper per step at high random-effect dimension), `nelder_mead` (derivative-free search, for diagnosing gradient issues; the gradient still certifies its end point, moving it to the mode when Nelder–Mead's own stop is not one, counted in `total_ebe_nm_polished` and not as a fallback. So a subject converges only at its mode, and a broken gradient shows up as unconverged subjects (see `max_unconverged_frac`)). All gradient-based variants converge to the same EBE; the choice trades per-step cost against memory. Applies to every method with an inner loop (`foce`/`focei`/`gn`/`gn_hybrid`/`saem`/`impmap`). |
 | `inner_tol` | float | `1e-5` | Gradient-norm convergence tolerance for the inner (per-subject EBE) optimizer. Residual noise in the EBE solution propagates into the marginal objective the outer optimizer sees, so this is not a free speed knob in either direction — see [Choosing `inner_tol`](#choosing-inner-tol). |
 | `inner_restarts` | integer | `1` | Guarded multi-start count for the inner (per-subject EBE) optimizer, to escape a **multimodal individual objective**. A subject that a single warm-started BFGS would leave in the wrong basin re-solves from `N` Ω-scaled cold-start seeds and keeps the lowest-objective mode; unimodal subjects are bit-identical to `0` and pay only a flatness probe. Set `0` to disable — see [Escaping a multimodal individual objective](#escaping-a-multimodal-individual-objective). |
-| `inner_screen` | integer ≥ 0 | `100` | Size `N` of the Sobol screen the cold multi-start runs before its per-coordinate seeds, to find an individual mode that lies off every axis (the flip-flop `ka ↔ CL/V` twin). The `3` lowest of `N` quasi-random points from `N(0, 4Ω)` are descended, and one replaces the EBE only when it reaches a different, lower mode; unimodal subjects are bit-identical to `0`. Runs only where `inner_restarts` does, so `inner_restarts = 0` disables it too. Set `0` to disable — see [The Sobol screen](#inner-screen). |
+| `inner_screen` | integer ≥ 0 | `100` | Size `N` of the Sobol screen the cold multi-start runs before its per-coordinate seeds, to find an individual mode that lies off every axis (the flip-flop `ka ↔ CL/V` twin). Up to `3` spread low points of the `N` drawn from `N(0, 4Ω)` are descended, and one replaces the EBE only when it reaches a different, lower mode; unimodal subjects are bit-identical to `0`. Runs only where `inner_restarts` does, so `inner_restarts = 0` disables it too. Set `0` to disable — see [The Sobol screen](#inner-screen). |
 | `inner_twin_seed` | `true`, `false` | `true` | Seed the cold multi-start with the subject's flip-flop twin before the screen: on a closed-form `one_cpt_oral` model whose `V` and `KA` are each log-normal on a random effect of their own, one descent from `η_V`, `η_KA` moved together by `ln(k/ka)`. Kept only when it reaches a different, lower mode; every other model takes no seed. Runs only where `inner_restarts` does. Set `false` to disable — see [The flip-flop twin seed](#inner-twin-seed). |
-| `reconverge_gradient_interval` | integer ≥ 0 | `0` | How often to re-solve each subject's inner EBE loop during the population gradient instead of holding the EBEs (η̂) and FOCE Hessian fixed. `0` (default) never reconverges — the cheap fixed-EBE gradient is used. `1` reconverges on every gradient evaluation, at roughly **5–6× the per-gradient cost**; `N` reconverges on evaluations `0, N, 2N, …` and uses the cheap gradient in between. Raise it when a gradient optimizer stalls above the derivative-free optimum. IOV models (`kappa`/`block_kappa`) always reconverge and ignore this setting. Models with an `[event_model]`, `[binary_model]` or `[markov_model]` endpoint and random effects take the exact marginal gradient, which carries the EBE response itself (see [TTE: the outer gradient](../estimation/tte.qmd#outer-gradient-reconverged)). The reconverged gradient steps packed coordinate `i` by `1e-4·(s_i + |x_i|)`, with the floor `s_i` of `fd_hessian_step` below, so a small identity-packed θ is stepped relative to its declared value rather than through zero; the mixture FD gradient (`1e-5·s_i`) and SAEM's and VI's θ differences (floor `|θ₀|` for any packing) do the same ([#2187](https://github.com/FeRx-NLME/ferx-core/issues/2187)). See [Gradient accuracy vs cost](../estimation/foce.qmd#gradient-accuracy-vs-cost-reconverged-ebes). |
+| `reconverge_gradient_interval` | integer ≥ 0 | `0` | How often to re-solve each subject's inner EBE loop during the population gradient instead of holding the EBEs (η̂) and FOCE Hessian fixed. `0` (default) never reconverges — the cheap fixed-EBE gradient is used. `1` reconverges on every gradient evaluation, at roughly **5–6× the per-gradient cost**; `N` reconverges on evaluations `0, N, 2N, …` and uses the cheap gradient in between. Raise it when a gradient optimizer stalls above the derivative-free optimum. IOV models (`kappa`/`block_kappa`) always reconverge and ignore this setting. Models with an `[event_model]`, `[binary_model]` or `[markov_model]` endpoint and random effects take the exact marginal gradient, which carries the EBE response itself (see [TTE: the outer gradient](../estimation/tte.qmd#outer-gradient-reconverged)). The reconverged gradient steps packed coordinate `i` by `1e-4·(s_i + |x_i|)`, with the floor `s_i` of `fd_hessian_step` below, so a small identity-packed θ is not stepped across 0; the mixture FD gradient (`1e-5·s_i`) and SAEM's and VI's θ differences (floor `|θ₀|` for any packing) do the same ([#2187](https://github.com/FeRx-NLME/ferx-core/issues/2187)). See [Gradient accuracy vs cost](../estimation/foce.qmd#gradient-accuracy-vs-cost-reconverged-ebes) and [when it grows](../estimation/foce.qmd#small-theta-fd-step). |
 | `mu_referencing` | `true`, `false` | `true` | Re-centre inner-loop ETA estimates on the current population mean (auto-detected from `[individual_parameters]`). See the [FAQ entry](../faq.qmd#do-i-need-to-use-mu-referencing-in-my-model-definitions-like-in-nonmem-nlmixr2) for details. Set `false` to reproduce pre-automatic-mu behaviour. Under a `[mixture]` model this also switches off the class-aware mu-referencing θ shift for SAEM and estimating IMP/IMPMAP (see [Mixture models](../estimation/mixture.qmd#mu-referencing-under-a-mixture)). |
 
 #### Choosing `inner_tol` {#choosing-inner-tol}
@@ -209,21 +258,46 @@ Gradient-norm convergence tolerance for the inner (per-subject EBE) optimizer. A
 
 #### Escaping a multimodal individual objective {#escaping-a-multimodal-individual-objective}
 
-Guarded multi-start count for the inner (per-subject EBE) optimizer, to escape a **multimodal individual objective**. Saturable protein binding is the classic case: a high-volume/low-concentration fit and a low-volume/high-concentration fit can both explain a subject's total-concentration data, so a single warm-started inner BFGS can settle in the wrong (shallower) basin, inflating that subject's objective and biasing its EBE. With `inner_restarts = N > 0` (default `1`), a subject re-solves the EBE **on a cold start** from `N` Ω-scaled alternate seeds (`±2·sd`, `±3·sd`, …) and keeps the lowest-objective mode; the outer loop's warm start then carries the chosen basin through the rest of the fit, so the scan runs only on the cold solves: the pre-flight, the first evaluation of each optimizer leg (except an estimating fit's first leg, which starts from the pre-flight's EBEs when the pre-flight froze no parameter and no `global_search` moved the start, [#2076](https://github.com/FeRx-NLME/ferx-core/issues/2076); including the second leg of a [restart from the cold solve](../estimation/foce.qmd#cold-solve-better)) and the final re-solve (before [#2014](https://github.com/FeRx-NLME/ferx-core/issues/2014) an estimating fit ran it on the last of these only). The probes of a `global_search` pre-search do not scan: the local optimizer's first evaluation scans at the point the pre-search picks. The cost depends on the model: wall time is unchanged on `examples/warfarin.ferx` and rises from 0.88 s to 1.68 s on `examples/schnider.ferx` (macOS arm64). Two situations are scanned. Subjects on the event-driven path (system resets `EVID=3/4` or time-varying covariates — the saturable-binding case above) re-seed **every** random effect. Every other subject is checked, per random effect, for a **weakly-identified coordinate** — one whose individual objective is flat, i.e. the data adds less curvature than the prior already carries (high per-subject shrinkage). This is exactly the condition under which a distant, lower posterior mode can hide from a single BFGS descent (issue [#891](https://github.com/FeRx-NLME/ferx-core/issues/891); the poorly-identified `V1` in a saturable-clearance fluconazole model is the motivating case), and only those flagged coordinates are re-seeded. The flatness check is a two-point finite difference of the objective per coordinate, so a well-identified subject pays only that probe and its EBE is unchanged. An alternate seed that reconverges to the same mode is not accepted, so unimodal subjects are bit-identical to `inner_restarts = 0`; only a genuinely trapped subject changes (it moves to the deeper, correct basin). Applies to the gradient-based methods that share this inner EBE solve (`focei`, `foce`, `laplace`, `gn`, `gn_hybrid`, `trust_region`); the covariance step reconverges with the same setting so standard errors stay consistent with the fit. Set `inner_restarts = 0` to disable; raise it above `1` only if a wider seed ladder is needed.
+Guarded multi-start count for the inner (per-subject EBE) optimizer, to escape a **multimodal individual objective**. Saturable protein binding is the classic case: a high-volume/low-concentration fit and a low-volume/high-concentration fit can both explain a subject's total-concentration data, so a single warm-started inner BFGS can settle in the wrong (shallower) basin, inflating that subject's objective and biasing its EBE. With `inner_restarts = N > 0` (default `1`), a subject re-solves the EBE **on a cold start** from `N` Ω-scaled alternate seeds (`±2·sd`, `±3·sd`, …) and keeps the lowest-objective mode; the outer loop's warm start then carries the chosen basin through the rest of the fit, so the scan runs only on the cold solves: the pre-flight, the first evaluation of each optimizer leg (except an estimating fit's first leg, which starts from the pre-flight's EBEs when the pre-flight froze no parameter and no `global_search` moved the start, [#2076](https://github.com/FeRx-NLME/ferx-core/issues/2076); including the second leg of a [restart from the cold solve](../estimation/foce.qmd#cold-solve-better)) and the final re-solve (before [#2014](https://github.com/FeRx-NLME/ferx-core/issues/2014) an estimating fit ran it on the last of these only). The probes of a `global_search` pre-search do not scan: the local optimizer's first evaluation scans at the point the pre-search picks. The cost depends on the model: wall time is unchanged on `examples/warfarin.ferx` and rises from 0.88 s to 1.68 s on `examples/schnider.ferx` (macOS arm64). Two situations are scanned. Subjects with a system reset (`EVID=3/4`) after their first record, or with time-varying covariates (the saturable-binding case above), re-seed **every** random effect; a reset on the first record re-seeds the state the solve starts from, so it changes nothing and does not count ([#2081](https://github.com/FeRx-NLME/ferx-core/issues/2081)). Every other subject is checked, per random effect, for a **weakly-identified coordinate** — one whose individual objective is flat, i.e. the data adds less curvature than the prior already carries (high per-subject shrinkage). This is exactly the condition under which a distant, lower posterior mode can hide from a single BFGS descent (issue [#891](https://github.com/FeRx-NLME/ferx-core/issues/891); the poorly-identified `V1` in a saturable-clearance fluconazole model is the motivating case), and only those flagged coordinates are re-seeded. The flatness check is a two-point finite difference of the objective per coordinate, so a well-identified subject pays only that probe and its EBE is unchanged. An alternate seed that reconverges to the same mode is not accepted, so unimodal subjects are bit-identical to `inner_restarts = 0`; only a genuinely trapped subject changes (it moves to the deeper, correct basin). Applies to the gradient-based methods that share this inner EBE solve (`focei`, `foce`, `laplace`, `gn`, `gn_hybrid`, `trust_region`); the covariance step reconverges with the same setting so standard errors stay consistent with the fit. Set `inner_restarts = 0` to disable; raise it above `1` only if a wider seed ladder is needed.
 
 The initial BFGS metric also decides which basin a cold start lands in. Under `focei`, `foce`, `gn`, `gn_hybrid` and `laplace` (any `n_agq`), warm-started inner solves seed BFGS from the subject's conditional η-Hessian, which speeds up re-convergence near the previous mode. A **cold** start (the first outer evaluation and the final cold EBE re-solve) runs twice, once with that seed and once with the historical metric, and keeps the lower objective; the two share one [Sobol screen](#inner-screen), whose descents read neither metric (#2549). Neither metric picks the right basin on every subject ([#1504](https://github.com/FeRx-NLME/ferx-core/pull/1504)). If both reach the same mode, the historical solve is kept, so unimodal subjects are unchanged. Models with a `[covariate_nn]` block never use the seed.
+
+#### Seeds under a correlated Ω {#inner-restarts-correlated}
+
+A per-coordinate seed is placed `±2·sd`, `±3·sd`, … along its random effect. Under a `block_omega`, the random effects correlated with it move too, by their conditional mean given that move: the seed follows Ω's own column for that coordinate, so it sits the intended 2 or 3 prior SDs out. With a diagonal Ω nothing else moves and the seeds are as before. On a subject with occasions the same holds for the random effects' block of the search vector; a `kappa` seed moves only its own `kappa`.
+
+Until [#2788](https://github.com/FeRx-NLME/ferx-core/issues/2788) the other random effects were held. On a strongly correlated Ω that crosses the prior's ridge. On a melphalan 2-compartment ODE model at a FOCEI plateau, with ρ(η_CL, η_V) = 0.9995, a 2-SD η_CL seed with η_V held was at a prior distance `ηᵀΩ⁻¹η` of about 6×10⁵. The descents from those seeds ran on to `V2` of 10⁻⁶⁰ to 10¹¹⁰, where every ODE solve is stiff. On the same optimizer path, the cold solve of 68 subjects at that plateau went from 78 s to 1.3 s, and the fit from 191 s to 13 s, ending at the same OFV, 2686.670708 (Linux x86_64, one thread).
+
+#### Inter-occasion variability {#inner-restarts-iov}
+
+On a subject with occasions in a `kappa` / `block_kappa` model, the per-coordinate seeds run on the whole search vector: every random effect and each occasion's `kappa` ([#2730](https://github.com/FeRx-NLME/ferx-core/issues/2730)). Before #2730 they did not run on these subjects at all, so `inner_restarts` had no effect there. Each `kappa` seed is placed by that `kappa`'s own variance, and under [nested levels](individual-parameters.qmd) there is one coordinate per group of each level.
+
+The same rule picks the coordinates. A subject with system resets (here a reset on the first record counts too) or time-varying covariates scans every one. Any other subject scans a flat coordinate, and also one with a barrier on the way to its seed: the objective at the midpoint is at least as high as at the seed. An occasion with a few informative samples can have a second solution in `kappa` and be sharply curved at both, so flatness alone would miss it.
+
+A seed's descent replaces the EBE only when it ends lower and more than 0.5 from it in the prior's metric, the test the Sobol screen uses, so a unimodal subject is bit-identical to `inner_restarts = 0`.
+
+The cost is `2 * inner_restarts` descents per scanned coordinate, on cold solves only. It grows linearly with the occasions: a reset subject with 3 random effects and 3 `kappa`s on 3 occasions has 12 coordinates, so 24 descents per cold solve at the default. On `examples/warfarin_iov_ode_bloq.ferx` the fit's CPU time is unchanged, and with an `EVID=4` reset added at each later occasion it rises from 0.56 s to 1.02 s (macOS arm64). Set `inner_restarts = 0` if that is too much for a large ODE model.
+
+The move is chosen on the inner objective, not on the subject's FOCEI contribution, and the two can disagree: a lower individual mode can raise the OFV. NONMEM's `MCETA` makes the same choice. On the two-mode dataset in `nonmem_anchor/iov_kappa_two_mode*`, evaluated at fixed parameters:
+
+| Dataset | `inner_restarts = 0` | NONMEM, descent from zero | default | NONMEM, other starts |
+|---|---|---|---|---|
+| occasion 2 opens with `EVID=4` | 4.2797 | 4.2797 | -4.5724 | -4.5724 (started at the ferx EBEs) |
+| no reset | 4.8006 | 4.8006 | -5.2912 | -5.2912 (`MCETA=200`) |
+
+With the reset, `MCETA=200` reports -6.4973: it reaches the same mode for the two-mode subject, and misses a lower inner mode of another subject that the seeds find.
 
 #### The Sobol screen {#inner-screen}
 
 The per-coordinate seeds above move one random effect at a time, so they cannot reach a mode that only opens when two move together. The one-compartment oral flip-flop is the standard case: when absorption is slower than elimination, the data fit `(ka, k)` and the swapped pair almost equally well, and the twin sits where `η_ka` and `η_V` move together. On a synthetic subject with `ka = 0.02` and `k = CL/V = 0.1`, a cold descent from η = 0 and every axis seed stop at an individual objective of −42.34, while the twin is at −50.16 ([#2013](https://github.com/FeRx-NLME/ferx-core/issues/2013)).
 
-With `inner_screen = N > 0` (default `100`), each cold multi-start first scores `N` points of a scrambled Sobol sequence mapped to `N(0, 4Ω)`, twice the prior SD on every axis and correlated as Ω is, and runs a full inner descent from the `3` lowest. A descent replaces the current EBE only when its objective is lower by more than `1e-9` **and** it lies more than `0.5` from the current EBE in the Ω⁻¹ metric. A descent that comes back to the current mode, even a hair lower, is turned away, so a subject with one mode keeps exactly the EBE it gets with `inner_screen = 0`. The per-coordinate seeds then run as before, from whatever EBE the screen leaves.
+With `inner_screen = N > 0` (default `100`), each cold multi-start first scores `N` points of a scrambled Sobol sequence mapped to `N(0, 4Ω)`, twice the prior SD on every axis and correlated as Ω is, and runs a full inner descent from up to `3` of the `32` lowest: lowest first, each more than `0.5` in the Ω⁻¹ metric from the starts picked before it, so a large screen whose lowest points crowd one mode still starts a descent outside it ([#2863](https://github.com/FeRx-NLME/ferx-core/issues/2863)). A larger screen is still not guaranteed to reach a mode a smaller one does ([#3178](https://github.com/FeRx-NLME/ferx-core/issues/3178)). A descent replaces the current EBE only when its objective is lower by more than `1e-9` **and** it lies more than `0.5` from the current EBE in the Ω⁻¹ metric. A descent that comes back to the current mode, even a hair lower, is turned away, so a subject with one mode keeps exactly the EBE it gets with `inner_screen = 0`. The per-coordinate seeds then run as before, from whatever EBE the screen leaves.
 
-The screen runs on the same cold solves as `inner_restarts`, and `inner_restarts = 0` turns it off too. It applies to `focei`, `foce`, `laplace` (any `n_agq`), `gn`, `gn_hybrid` and `trust_region`, to the covariance step's re-solves and a mixture's per-class solves, and to SAEM's final EBE pass. Subjects of a model with inter-occasion variability (`kappa`/`block_kappa`) are not screened, nor are the EBEs of `imp`, `impmap` and `bayes`.
+The screen runs on the same cold solves as `inner_restarts`, and `inner_restarts = 0` turns it off too. It applies to `focei`, `foce`, `laplace` (any `n_agq`), `gn`, `gn_hybrid` and `trust_region`, to the covariance step's re-solves and a mixture's per-class solves, and to SAEM's final EBE pass. Subjects of a model with inter-occasion variability (`kappa`/`block_kappa`) are not screened, though the [per-coordinate seeds](#inner-restarts-iov) run on them, and neither are the EBEs of `imp`, `impmap` and `bayes`.
 
 The Sobol scramble is seeded from a fixed hash of the subject's ID, so the result does not depend on the number of threads or on where the subject sits in the data; renaming a subject changes its sequence. At `N = 100` the synthetic flip-flop subject reaches the twin on all 100 sequences tried, in both of the #2013 configurations. The cost is `N` objective evaluations and up to `3` descents per cold solve. Under the seeded BFGS metric a cold solve runs twice (see above), and so does its screen. On `examples/warfarin.ferx` and `examples/schnider.ferx` the default screen leaves the fit and the sdtab byte-identical to `inner_screen = 0`, and wall time goes from 0.08 s to 0.10 s and from 1.02 s to 1.21 s (macOS arm64, fastest of three runs).
 
-When the screen moves any subject's EBE at the final re-solve, the fit reports `W_EBE_START_DEPENDENT` naming those subjects (the first ten, then a count). The warning comes from the final re-solve of every outer path — `focei`, `foce` and `laplace` under any `optimizer`, including `trust_region`, and `gn` and `gn_hybrid` — and from the `maxiter = 0` evaluation. `trust_region` compares its cold re-solve with the optimizer's own EBEs as the NLopt optimizers do, reporting the best candidate when the cold solve misses them. `gn` carries its EBEs warm from its first solve, so at the final estimates it re-solves them cold beside the ones it reports, as a check only: the reported EBEs and OFV stay its own. On both paths the cold solve also raises the other two `W_EBE_START_DEPENDENT` forms when it scores materially worse or better than the optimizer's EBEs, the latter reporting the fit `converged: false` ([#2097](https://github.com/FeRx-NLME/ferx-core/issues/2097)). Either their individual objective has more than one mode or a descent from η = 0 stopped short, and in both cases their IPRED, IWRES, CWRES and shrinkage depend on where the inner loop starts.
+When the screen moves any subject's EBE at the final re-solve, the fit reports `W_EBE_START_DEPENDENT` naming those subjects (the first ten, then a count). The warning comes from the final re-solve of every outer path — `focei`, `foce` and `laplace` under any `optimizer`, including `trust_region`, and `gn` and `gn_hybrid` — and from the `maxiter = 0` evaluation. `trust_region` compares its cold re-solve with the optimizer's own EBEs as the NLopt optimizers do, each subject keeping its lowest candidate when the cold solve misses them. `gn` carries its EBEs warm from its first solve, so at the final estimates it re-solves them cold beside the ones it reports, as a check only: the reported EBEs and OFV stay its own. On both paths the cold solve also raises the other two `W_EBE_START_DEPENDENT` forms when it scores materially worse or better than the optimizer's EBEs, the latter reporting the fit `converged: false` ([#2097](https://github.com/FeRx-NLME/ferx-core/issues/2097)). Either their individual objective has more than one mode or a descent from η = 0 stopped short, and in both cases their IPRED, IWRES, CWRES and shrinkage depend on where the inner loop starts.
 
 #### The flip-flop twin seed {#inner-twin-seed}
 
@@ -257,15 +331,20 @@ The post-fit covariance step. See [Covariance Step](../estimation/foce.qmd#covar
 | Key | Values | Default | Description |
 |-----|--------|---------|-------------|
 | `covariance` | `true`, `false` | `true` | Compute covariance matrix and standard errors |
-| `covariance_method` | `r`, `s`, `rsr` | `r` | Which covariance estimator to assemble, mirroring NONMEM `$COVARIANCE MATRIX=`. `r` = inverse Hessian `R⁻¹` (model-based; the default). `s` = inverse score cross-product `S⁻¹` (empirical information). `rsr` = the Huber–White sandwich `R⁻¹SR⁻¹` (robust to model mis-specification; NONMEM's default). **ferx defaults to `r`, but NONMEM's `$COVARIANCE` default is `rsr`** — set `covariance_method = rsr` when reconciling SEs against a NONMEM run that used the default `$COV`. `s`/`rsr` are supported for FOCEI, FOCE, and IOV fits, all three anchored against NONMEM `$COV MATRIX=S`/`RSR` within ~10%, and for [mixture](../estimation/mixture.qmd#standard-errors) fits, whose score is the per-subject mixture marginal (#1956). `r` and `rsr` read `R`, analytic or FD, and need it positive-definite. `s` builds no `R` at all (#1803): it needs only a full-rank `S`, and skips the `2n²` re-converged objective evaluations of `R`'s finite-difference stencil. Requires `covariance = true`. The estimator that actually *ran* — not always the one requested — is reported back: see [Which covariance estimator produced these numbers](../output.qmd#covariance-estimator). |
+| `covariance_method` | `r`, `s`, `rsr` | `r` | Which covariance estimator to assemble, mirroring NONMEM `$COVARIANCE MATRIX=`. `r` = inverse Hessian `R⁻¹` (model-based; the default). `s` = inverse score cross-product `S⁻¹` (empirical information). `rsr` = the Huber–White sandwich `R⁻¹SR⁻¹` (robust to model mis-specification; NONMEM's default). **ferx defaults to `r`, but NONMEM's `$COVARIANCE` default is `rsr`** — set `covariance_method = rsr` when reconciling SEs against a NONMEM run that used the default `$COV`. `s`/`rsr` are supported for FOCEI, FOCE, and IOV fits and for [mixture](../estimation/mixture.qmd#standard-errors) fits, whose score is the per-subject mixture marginal (#1956). Each subject's score is the total derivative of its objective, the EBEs re-estimated at every parameter value, which is what NONMEM's `MATRIX=S` differentiates (#2974); at a common point ferx's `s` reproduces NONMEM's `MATRIX=S` SEs (see [the cross-check](../estimation/foce.qmd#covariance-estimator-r-s-or-sandwich)). `r` and `rsr` read `R`, analytic or FD, and need it positive-definite. `s` builds no `R` at all (#1803): it needs only a full-rank `S`, and skips the `2n²` re-converged objective evaluations of `R`'s finite-difference stencil. Requires `covariance = true`. The estimator that actually *ran* — not always the one requested — is reported back: see [Which covariance estimator produced these numbers](../output.qmd#covariance-estimator). |
 | `covariance_fallback` | `none`, `sir` | `none` | What to do when the covariance Hessian is non-PD, whether `R` is analytic or finite-difference. `none` leaves the covariance step as failed. `sir` runs SIR with a fallback proposal covariance built from the `\|eigenvalue\|`-rectified Hessian, inflated 4×; the YAML reports SIR-based 95% CIs instead of Hessian SEs. Requires `covariance = true`. Ignored when the Hessian succeeds. Setting `sir = true` arms the same fallback on its own, so this key is only needed to get the fallback without requesting SIR generally. |
 
 #### How the Hessian is computed {#covariance-hessian-settings}
 
 | Key | Values | Default | Description |
 |-----|--------|---------|-------------|
-| `analytic_cov_hessian` | `true`, `false` | `true` | Use the **exact analytic R-matrix** for the covariance step when the model is in scope, instead of the finite-difference-of-OFV Hessian (#436). The analytic route is the adjoint gradient's identity one order up (`Uᵀ∇²Ψ U`, #486; see [FOCE / FOCEI](../estimation/foce.qmd)), by reverse over forward through the same recorder and likelihood kernel, so it carries no `fd_hessian_step` to tune and no `ε/h²` differencing noise. It covers the subjects the exact outer gradient covers, for every objective — FOCE, FOCEI, `laplace` and AGQ under either anchor — on closed-form and `[odes]` models, IOV and M3 censoring included, for up to 48 random effects (stacked `[η, κ]` under IOV; 8 under Laplace's exact anchor). The full scope lives on the estimation pages rather than here: [the R-matrix's scope](../estimation/foce.qmd#sensitivity-assembly) and, for quadrature fits, [When it applies](../estimation/agq.qmd#when-it-applies), which also covers the anchor having to be positive-definite at the subject's mode. TTE, categorical and Markov endpoints are in scope, and so is a FOCE/FOCEI mixture. A model-level exclusion (a mixture under `laplace`/AGQ, an SDE model, `gradient = fd`, …) keeps the whole fit on the finite-difference stencil, which is correct for all of them. A subject-level one does not: since [#1514](https://github.com/FeRx-NLME/ferx-core/issues/1514) the covariance step assembles the exact term for every in-scope subject and finite-differences only the declining subjects' own terms, adding them into the same information sum $\sum_i R_i$. Each term is then an estimate of *itself* — the observed information is a per-subject sum, so this is not a blend of two approximations of one matrix — and the fit reports a `W_COV_ANALYTIC_SALVAGE` note naming the salvaged subjects. When at least half the population declines, the whole-population stencil is taken instead: there is no analytic majority left to carry the cost, and rebuilding it subject by subject measured +4% wall for a matrix identical to 7 significant figures. Set `analytic_cov_hessian = false` to force finite differences for an in-scope model (e.g. to reproduce standard errors from a pre-#436 run). |
-| `fd_hessian_step` | float | `1e-2` | Initial relative step size for the finite-difference Hessian used in the covariance step. Ignored when the analytic R-matrix (`analytic_cov_hessian`) serves the fit, which differences nothing at the population level. The actual perturbation for packed coordinate `i` is `fd_hessian_step * (s_i + |x_hat[i]|)`, with `s_i = 1` except on an identity-packed θ (one with a negative lower bound) whose declared initial value θ₀ satisfies `0 < |θ₀| < 1`, where `s_i = |θ₀|` ([#2147](https://github.com/FeRx-NLME/ferx-core/issues/2147)). Such a θ is stepped in its own units, so without the floor a θ of 0.0077 would be stepped by ~0.01 — through zero. The same floor applies to the per-subject score's finite differences behind `covariance_method = s` / `rsr`, and a mixture's mixing-probability derivative — taken in θ's own units, so for any packing — steps `1e-6·max(|θ|, |θ₀|)` when `0 < |θ₀| < 1`. A θ whose estimate lands far below its θ₀ in magnitude is still stepped relative to θ₀; declare θ₀ at the parameter's scale. ferx automatically halves this value up to 8 times if any diagonal stencil evaluates to a non-finite value, so in most cases the default requires no tuning. Choosing it by hand is [a trade between two errors](#fd-hessian-step-choice). A `profile`d fit's `A_p` stencil defaults to `3e-3` ([why](parameters.qmd#profiled-level-blocks)); an explicit value is used as written. Must be positive and finite. |
+| `analytic_cov_hessian` | `true`, `false` | `true` | Use the **exact analytic R-matrix** for the covariance step when the model is in scope, instead of the finite-difference-of-OFV Hessian (#436). The analytic route is the adjoint gradient's identity one order up (`Uᵀ∇²Ψ U`, #486; see [FOCE / FOCEI](../estimation/foce.qmd)), by forward over reverse through the same recorder and likelihood kernel, so it carries no `fd_hessian_step` to tune and no `ε/h²` differencing noise. It covers the subjects the exact outer gradient covers, for every objective — FOCE, FOCEI, `laplace` and AGQ under either anchor — on closed-form and `[odes]` models, IOV and M3 censoring included, at any number of random effects (stacked `[η, κ]` under IOV). The full scope lives on the estimation pages rather than here: [the R-matrix's scope](../estimation/foce.qmd#sensitivity-assembly) and, for quadrature fits, [When it applies](../estimation/agq.qmd#when-it-applies), which also covers the anchor having to be positive-definite at the subject's mode. TTE, categorical and Markov endpoints are in scope, and so is a FOCE/FOCEI mixture. A model-level exclusion (a mixture under `laplace`/AGQ, an SDE model, `gradient = fd`, …) keeps the whole fit on the finite-difference stencil, which is correct for all of them. A subject-level one does not: since [#1514](https://github.com/FeRx-NLME/ferx-core/issues/1514) the covariance step assembles the exact term for every in-scope subject and finite-differences only the declining subjects' own terms, adding them into the same information sum $\sum_i R_i$. Each term is then an estimate of *itself* — the observed information is a per-subject sum, so this is not a blend of two approximations of one matrix — and the fit reports a `W_COV_ANALYTIC_SALVAGE` note naming the salvaged subjects. When at least half the population declines, the whole-population stencil is taken instead: there is no analytic majority left to carry the cost, and rebuilding it subject by subject measured +4% wall for a matrix identical to 7 significant figures. Set `analytic_cov_hessian = false` to force finite differences for an in-scope model (e.g. to reproduce standard errors from a pre-#436 run). |
+| `fd_hessian_step` | float | `1e-2` | Initial relative step size for the finite-difference Hessian used in the covariance step. Ignored when the analytic R-matrix (`analytic_cov_hessian`) serves the fit, which differences nothing at the population level. The actual perturbation for packed coordinate `i` is `fd_hessian_step * (s_i + |x_hat[i]|)`, with `s_i = 1` except on an identity-packed θ (one with a negative lower bound) whose declared initial value θ₀ satisfies `0 < |θ₀| < 1`, where `s_i = |θ₀|` ([#2147](https://github.com/FeRx-NLME/ferx-core/issues/2147)), and on a `[covariate_nn]` weight, where `s_i = 1` always (the weight's packed value *is* its natural scale; see [Finite-difference steps on the weights](covariate-nn.qmd#finite-difference-steps-on-the-weights)). Without the floor a θ of 0.0077 would be stepped by ~0.01, through zero. The same floor applies to the per-subject score's finite differences behind `covariance_method = s` / `rsr`, and a mixture's mixing-probability derivative — taken in θ's own units, so for any packing — steps `1e-6·max(|θ|, |θ₀|)` when `0 < |θ₀| < 1`. A θ whose estimate lands far below its θ₀ in magnitude is still stepped relative to θ₀; declare θ₀ at the parameter's scale. [A tighter re-solve can grow it](../estimation/foce.qmd#small-theta-fd-step). ferx automatically halves this value up to 8 times if any diagonal stencil evaluates to a non-finite value, so in most cases the default requires no tuning. Choosing it by hand is [a trade between two errors](#fd-hessian-step-choice). A `profile`d fit's `A_p` stencil defaults to `3e-3` ([why](parameters.qmd#profiled-level-blocks)); an explicit value is used as written. Must be positive and finite. |
+
+#### Reconverging the EBEs for the covariance step {#cov-inner-tol}
+
+| Key | Values | Default | Description |
+|-----|--------|---------|-------------|
 | `cov_inner_tol` | float | `inner_tol` (LTBS: `min(inner_tol, 1e-8)`) | Inner EBE-reconvergence tolerance used **only by the covariance step**, decoupled from `inner_tol`. The covariance R-matrix is a second-difference of the reconverged OFV and is more sensitive to EBE precision than the fit itself, so on a flat or weakly-identified surface an EBE converged only to the fit's `inner_tol` can leave enough residual noise to perturb the standard errors (e.g. the heavily-censored M3 + IOV case in #654 — set `cov_inner_tol = 1e-11`). This lets the covariance step reconverge tighter without slowing every outer iteration. Unset (default) uses `inner_tol` for ordinary models (SEs unchanged) and `min(inner_tol, 1e-8)` for **closed-form LTBS** models, whose `g = ln(f)` covariance Hessian needs the tighter reconvergence — including LTBS combined with `[iov]` since #486, when that combination's inner loop moved onto the same analytic `ln(f)` gradient. The default is deliberately *not* tightened for every model — over-converging some ill-conditioned inner Hessians drives the covariance indefinite — so opt in per model with this key. Must be positive and finite. |
 
 #### Choosing `fd_hessian_step` {#fd-hessian-step-choice}
@@ -275,6 +354,8 @@ On the finite-difference route the step trades two errors against each other: th
 ### ODE solver tolerances {#ode-solver-tolerances}
 
 Accuracy and step budget for `[odes]` models, and for the auto-generated ODE twin that closed-form transit / inverse-Gaussian absorption models carry. See [ODE Models](ode-models.qmd#solver-details).
+
+After a fit, ferx re-scores the OFV once with `ode_reltol` / `ode_abstol` one decade tighter and warns with `W_ODE_OFV_NOT_SETTLED` when it moves by more than 0.1 units: the default is not tight enough for every model ([details](ode-models.qmd#ofv-tolerance-check), #2994).
 
 #### Where the value comes from {#ode-tolerance-precedence}
 
@@ -294,7 +375,7 @@ Set one of these on a model that never integrates — an analytical PK model wit
 
 | Key | Values | Default | Description |
 |-----|--------|---------|-------------|
-| `ode_reltol` | float | `1e-4` | RK45 ODE solver **relative** tolerance. Applies to ODE models, and to the auto-generated ODE **twin** that closed-form transit / inverse-Gaussian absorption models (`one_cpt_transit`, `two_cpt_transit`, `one_cpt_ig`, `two_cpt_ig`) use to serve IOV, time-varying-covariate, and `TIME`-switch subjects (#719/#814) — so a call-time override reaches those rerouted fits too; otherwise ignored for analytical PK. The default reproduces analytical closed forms in PRED to ~`1e-4`, but the FOCE objective amplifies solver error, so the OFV of an ODE-form model can differ from its analytical equivalent by several units. Set a tighter value (e.g. `1e-10`) when the ODE-form **OFV** must match an analytical reference; expect slower fits. **Standard errors have their own sensitivity**: when the covariance step falls back to the finite-difference Hessian (see [`covariance_regularized`](../warnings.qmd#codes-covariance)) it divides by `h²` and so amplifies integration noise, and SEs measured on the 3-cpt IV ODE fixture were 2-7x too large at the default, on the plateau from `ode_reltol = 1e-6` / `ode_abstol = 1e-8` (#520). So a covariance step running that stencil (or its per-subject salvage), or `covariance_method = s`, now runs whole — every matrix and its modes, also on an absorption ODE twin — at no looser than `1e-6` / `1e-8`; estimates and OFV are unchanged. A fully analytic R-matrix keeps the fit's tolerance, and so does `rsr`'s `S` beside it. A tighter fit is left as is (a matrix-exponential solve reads no tolerance, but a segment it declines is integrated at the tighter one); if the tight run cannot be set up, a warning says so. The exact analytic covariance R-matrix, which most Gaussian `[odes]` fits now take, avoids **that** mechanism: it never second-differences the objective, so there is no `1/h²` for integration error to be amplified through, and the #520 sweep measures it flat across eight orders of magnitude of `ode_reltol`. It is not step-free, though — `third_order_fd_step` finite-differences the `Dual2` sensitivity jet to assemble the third-order blocks, so the analytic route keeps a step sensitivity of its own, across a smooth sensitivity rather than across the objective. Where that step would cross an **event kink** — a lagged-dose arrival, an infusion end, a `zero_order` window edge — the sweep bounds it by the observation-to-event gap, so no sample changes sides of the event between the two points of a difference pair; a subject whose mode sits *on* a moving event (a corner minimum of the inner objective, which a lagged arrival at a dense early sample does produce) has no third derivative there and is declined to the per-subject salvage instead. Before that bound, `SE(TVLAG)` on a lagged-dose fixture moved 27 % with the step ([#1505](https://github.com/FeRx-NLME/ferx-core/issues/1505)). |
+| `ode_reltol` | float | `1e-4` | RK45 ODE solver **relative** tolerance. Applies to ODE models, and to the auto-generated ODE **twin** that closed-form transit / inverse-Gaussian absorption models (`one_cpt_transit`, `two_cpt_transit`, `one_cpt_ig`, `two_cpt_ig`) use to serve IOV, time-varying-covariate, and `TIME`-switch subjects (#719/#814) — so a call-time override reaches those rerouted fits too; otherwise ignored for analytical PK. The default reproduces analytical closed forms in PRED to ~`1e-4`, but the FOCE objective amplifies solver error, so the OFV of an ODE-form model can differ from its analytical equivalent by several units. Set a tighter value (e.g. `1e-10`) when the ODE-form **OFV** must match an analytical reference; expect slower fits. FD `H` [runs tighter](../estimation/foce.qmd#fd-jacobian-tolerance). **Standard errors have their own sensitivity**: when the covariance step falls back to the finite-difference Hessian (see [`covariance_regularized`](../warnings.qmd#codes-covariance)) it divides by `h²` and so amplifies integration noise, and SEs measured on the 3-cpt IV ODE fixture were 2-7x too large at the default, on the plateau from `ode_reltol = 1e-6` / `ode_abstol = 1e-8` (#520). So a covariance step running that stencil (or its per-subject salvage), or `covariance_method = s`, now runs whole — every matrix and its modes, also on an absorption ODE twin — at no looser than `1e-6` / `1e-8`; estimates and OFV are unchanged. A fully analytic R-matrix keeps the fit's tolerance, and so does `rsr`'s `S` beside it. A tighter fit is left as is (a matrix-exponential solve reads no tolerance, but a segment it declines is integrated at the tighter one); if the tight run cannot be set up, a warning says so. The exact analytic covariance R-matrix, which most Gaussian `[odes]` fits now take, avoids **that** mechanism: it never second-differences the objective, so there is no `1/h²` for integration error to be amplified through, and the #520 sweep measures it flat across eight orders of magnitude of `ode_reltol`. It is not step-free, though — `third_order_fd_step` finite-differences the `Dual2` sensitivity jet to assemble the third-order blocks, so the analytic route keeps a step sensitivity of its own, across a smooth sensitivity rather than across the objective. Where that step would cross an **event kink** — a lagged-dose arrival, an infusion end, a `zero_order` window edge — the sweep bounds it by the observation-to-event gap, so no sample changes sides of the event between the two points of a difference pair; a subject whose mode sits *on* a moving event (a corner minimum of the inner objective, which a lagged arrival at a dense early sample does produce) has no third derivative there and is declined to the per-subject salvage instead. Before that bound, `SE(TVLAG)` on a lagged-dose fixture moved 27 % with the step ([#1505](https://github.com/FeRx-NLME/ferx-core/issues/1505)). |
 | `ode_abstol` | float | `1e-6` | RK45 ODE solver **absolute** tolerance (companion to `ode_reltol`). ODE models and the closed-form absorption ODE twin (as for `ode_reltol`). |
 | `ode_max_steps` | integer | `10000` | Max solver steps per integration segment. ODE models and the absorption ODE twin. Raise (e.g. `1000000`) if a tight `ode_reltol` exhausts the step budget on stiff multi-compartment systems. |
 | `ode_stiff_abort_after` | integer ≥ 0, or `off` | `off` | Abandon an integration segment once this many of its steps have **clamped at the minimum step size**, instead of grinding on to `ode_max_steps`. A clamp means the step failed its local-error test and was accepted anyway because `dt` could not shrink further — the segment is *stability*-limited, not accuracy-limited, and the remaining thousands of steps buy wall time rather than accuracy. Off by default, and deliberately so: aborting freeze-pads the segment's remaining output times with the last state, so it trades a slow-but-eventually-integrated segment for a padded one — a change to the objective, not only to its cost. On the time-to-event path (which returns an event time rather than a trajectory) an abort is reported as a failed segment instead of being padded. **It applies to every likelihood evaluation, not just the final one**, so a budget that actually bites makes the objective *discontinuous* in θ — a segment that clamps `N-1` times at θ and `N` times at θ+h returns a differently-truncated trajectory — which stalls the outer optimizer and corrupts the finite-difference Hessian the covariance step builds. Treat estimates and standard errors from a fit whose `ode_solver` warning reports a non-zero abort count as diagnostic output, not as results. Reach for it when a fit is grinding and you want it to say so quickly; fix the grinding with `ode_method = auto` (the default) or a named stiff method, then turn the budget off. `0` / `off` / `none` / `false` disable it. |
@@ -305,8 +386,8 @@ Which integrator runs, and whether `auto` may change it mid-segment. See [Stiff 
 
 | Key | Values | Default | Description |
 |-----|--------|---------|-------------|
-| `ode_method` | `auto`, `linear`, `rk45`, `vern7`, `rosenbrock23`, `rodas4`, `rodas5p` | `auto` | Which stepper integrates the `[odes]` block — or, for a block that is linear in the states, whether to skip integration: `auto` solves such a model **exactly** by the matrix exponential (NONMEM's `ADVAN5`), `linear` asserts that it must (a parse error naming the reason on a model that cannot), and naming any integrator opts out. See [Linear models are solved exactly](ode-models.qmd#linear-exact). For every other model there are two axes: `vern7` (Verner 7(6)) buys **order**, for fits that are *accuracy*-limited at tight tolerances — not a blanket upgrade, since it is slower than `rk45` at default tolerances. The three **linearly implicit Rosenbrock** methods buy **stability**, for **stiff** systems — fast reversible binding / TMDD, Michaelis-Menten with `KM` far below observed concentrations, long transit chains, QSP cascades — where an explicit method is stability-limited and grinds down to the minimum step (visible as a fit that crawls, or as `ode_max_steps` being exhausted). `rk45` is the explicit Dormand-Prince method and the fastest choice on a non-stiff model. Pick by tolerance: `rosenbrock23` (aliases `ros23`/`ode23s`) for crude tolerances or rough right-hand sides, `rodas4` at typical `1e-6`–`1e-9`, `rodas5p` at `ode_reltol ≤ 1e-9`. A stiff step is not free — `n + 1` extra right-hand-side evaluations for the finite-difference Jacobian, plus one `n × n` factorization — so switch only when stiffness, not accuracy, caps the step (see [below](#stiff-step-cost) for what `n` is). The default `auto` decides per integration segment; see [Stiff systems](ode-models.qmd#stiff-systems) for the full method table and [Letting ferx pick the stepper](ode-models.qmd#letting-ferx-pick-the-stepper-ode_method--auto) for how it decides. |
-| `ode_auto_switch` | `true`, `false` | `true` | Let `ode_method = auto` change stepper **inside** an integration segment, not only at its start. The start-of-segment probe is blind to a model that turns stiff only once drug and target have accumulated — a depot-absorption binding model reads `|Re λ|max = 10` when the dose lands and `7.6e3` an hour later. With this on, RK45 evaluates its dimensionless, stage-based stiffness estimate after every accepted step at no extra RHS cost; the verdict counters survive event boundaries. The Jacobian probe remains as a periodic backstop every 25 accepted steps. A switch keeps the accepted state and continues with the other stepper. Being a threshold test, it makes the objective **discontinuous in θ**: if a covariance step returns implausible standard errors on a model whose `ode_solver` warning reports mid-segment switches, re-run with `ode_auto_switch = false` (or a named stiff method, which is pinned and takes no such decisions) to see whether the switching is what moved them. Ignored under a named `ode_method`. See [When a segment turns stiff halfway through](ode-models.qmd#mid-segment-switching). |
+| `ode_method` | `auto`, `linear`, `rk45`, `vern7`, `rosenbrock23`, `rodas4`, `rodas5p` | `auto` | Which stepper integrates the `[odes]` block — or, for a block that is linear in the states, whether to skip integration: `auto` solves such a model **exactly** by the matrix exponential (NONMEM's `ADVAN5`), `linear` asserts that it must (a parse error naming the reason on a model that cannot), and naming any integrator opts out. See [Linear models are solved exactly](ode-models.qmd#linear-exact). For every other model there are two axes: `vern7` (Verner 7(6)) buys **order**, for fits that are *accuracy*-limited at tight tolerances — not a blanket upgrade, since it is slower than `rk45` at default tolerances. The three **linearly implicit Rosenbrock** methods buy **stability**, for **stiff** systems — fast reversible binding / TMDD, Michaelis-Menten with `KM` far below observed concentrations, long transit chains, QSP cascades — where an explicit method is stability-limited and grinds down to the minimum step (visible as a fit that crawls, or as `ode_max_steps` being exhausted). `rk45` is the explicit Dormand-Prince method and the fastest choice on a non-stiff model. Pick by tolerance: `rosenbrock23` (aliases `ros23`/`ode23s`) for crude tolerances or rough right-hand sides, `rodas4` at typical `1e-6`–`1e-9`, `rodas5p` at `ode_reltol ≤ 1e-9`. A stiff step is not free — the exact Jacobian (one forward tangent of the `[odes]` program per state), plus one `n × n` factorization — so switch only when stiffness, not accuracy, caps the step (see [below](#stiff-step-cost) for what `n` is). The default `auto` decides per integration segment; see [Stiff systems](ode-models.qmd#stiff-systems) for the full method table and [Letting ferx pick the stepper](ode-models.qmd#letting-ferx-pick-the-stepper-ode_method--auto) for how it decides. |
+| `ode_auto_switch` | `true`, `false` | `true` | Let `ode_method = auto` change stepper **inside** an integration segment, not only at its start. The start-of-segment probe is blind to a model that turns stiff only once drug and target have accumulated — a depot-absorption binding model reads `|Re λ|max = 10` when the dose lands and `7.6e3` an hour later. With this on, RK45 evaluates its dimensionless, stage-based stiffness estimate after every accepted step at no extra RHS cost; the verdict counters survive event boundaries. The Jacobian probe remains as a periodic backstop every 25 accepted steps. A switch keeps the accepted state and continues with the stiff stepper; it is one-way, so a segment already on a stiff stepper is never demoted back to RK45 when its fast mode relaxes (#2845). Being a threshold test, it makes the objective **discontinuous in θ**: if a covariance step returns implausible standard errors on a model whose `ode_solver` warning reports mid-segment switches, re-run with `ode_auto_switch = false` (or a named stiff method, which is pinned and takes no such decisions) to see whether the switching is what moved them. Ignored under a named `ode_method`. See [When a segment turns stiff halfway through](ode-models.qmd#mid-segment-switching). |
 
 #### Stiff-step cost follows the integrated system, not the state count {#stiff-step-cost}
 
@@ -324,7 +405,7 @@ How the dataset is interpreted, and what diagnostics are produced alongside the 
 | Key | Values | Default | Description |
 |-----|--------|---------|-------------|
 | `bloq_method` | `drop`, `m3` | `drop` | How to handle rows with `CENS=1` (below LLOQ) or `CENS=-1` (above ULOQ). `m3` enables Beal's M3 likelihood (see [BLOQ example](../examples/bloq.qmd)). |
-| `npde_nsim` | integer ≥ 0 | `0` | Number of Monte-Carlo replicates per subject used to compute the simulation-based [NPDE/NPD diagnostics](#simulation-based-diagnostics-npde-npd) after the fit. `0` (default) disables the computation — no `NPDE`/`NPD` columns are emitted. A typical value is `1000`. Cost scales linearly with the count. |
+| `npde_nsim` | integer ≥ 0 | `0` | Number of Monte-Carlo replicates per subject used to compute the simulation-based [NPDE/NPD diagnostics](#simulation-based-diagnostics-npde-npd) after the fit. `0` (default) disables the computation — no `NPDE`/`NPD` columns are emitted. The same simulation also yields the [`EPRED` and `PWRES`/`EWRES`](#population-weighted-residuals-epred-pwres-ewres) columns. A typical value is `1000`. Cost scales linearly with the count. A single-event time-to-event record is scored too, with its own draws ([Time-to-event records](#npde-tte-records)); on a drug-driven hazard that is one event-time solve per subject per replicate. |
 | `npde_seed` | integer | — | RNG seed for the NPDE/NPD simulation, for reproducible diagnostics. Unset falls back to a fixed default. Only used when `npde_nsim > 0`. |
 | `iov_column` | string | — | Name of the occasion column in the dataset (e.g. `OCC`). Supplies occasions when the model uses `kappa` or `block_kappa` declarations. The column must contain integer occasion indices. Case-insensitive. Supported with `foce`, `focei`, `saem`, `imp` and `impmap`. See [IOV documentation](iov.qmd). |
 | `iov_occasion` | `column`, `dose`, `time(t₁, …)` | `column` | Derive the IOV occasion partition from the model instead of a data column. `dose`: each administration starts a new occasion. `time(24, 48)`: time-window breakpoints. When set to `dose`/`time(...)`, this overrides `iov_column` (with a warning). See [Declaring occasions in the model](iov.qmd#declaring-occasions-in-the-model). |
@@ -514,6 +595,47 @@ and does not void its subject's NPDE (#1499). NPDE also requires more replicates
 has observations (`npde_nsim > n_obs`) for a full-rank simulated covariance;
 otherwise that subject's NPDE is `NaN` (NPD is still computed).
 
+### Time-to-event records {#npde-tte-records}
+
+With `npde_nsim > 0` a **single-event** time-to-event record gets a score in the
+`NPDE` and `NPD` columns of its sdtab row
+([#1889](https://github.com/FeRx-NLME/ferx-core/issues/1889)). The two columns hold
+the same number there: one event per subject leaves nothing to decorrelate. `EPRED`,
+`EWRES` and `PWRES` stay blank on a TTE row, since a single event has no replicate
+mean to subtract. The five columns come together, so a fit with only TTE records has
+`EPRED`, `EWRES` and `PWRES` columns too, blank on every row.
+
+The record is scored against the model's population predictive distribution of the
+event time. With `F̂(y)` the fraction of the `K = npde_nsim` simulated replicates of
+the subject that have an event before `y`:
+
+- an observed event at `t` has `pd = F̂(t)`;
+- a time right-censored at `c` has `pd` drawn uniformly between `F̂(c)` and 1. The data
+  say only that the event lies past `c`, so the score is imputed from the part of the
+  predictive distribution past `c`.
+
+`NPDE = Φ⁻¹(pd)` after the same `[1/(2K), 1 − 1/(2K)]` clamp. An event earlier than the
+model predicts has a negative score, the direction a low concentration has. Under a
+correct model the scores are N(0, 1) when censoring is independent of the event time
+given the model, the assumption the likelihood itself makes.
+
+On a joint PK-TTE subject the concentration rows keep their scores unchanged: the TTE
+record is scored from separate draws and never enters the within-subject
+decorrelation. The seed is the same `npde_seed`.
+
+Repeated events, competing risks, left truncation and interval-censored records have
+no score yet. The fit still succeeds: the TTE cells stay blank and the fit carries one
+`W_NPDE_TTE_SKIPPED` warning that says which of these it met. The other rows are
+scored as usual.
+
+`stats::npde::compute_tte_npde` computes the same scores after the fit. Given the
+fitted parameters (`fitted_params_from_result`) and the recorded `npde_seed` it
+reproduces the stored cells: a score is a count of replicates, so it does not move
+with the last bits of a recomputed Ω factor unless a simulated time lies within
+rounding of the record's own time. Called directly it returns `E_NPDE_TTE_INPUT` for an input it cannot score. The
+rule, the validation and what the R `npde` package can and cannot check are in
+[Simulation-based npde](../estimation/tte.qmd#tte-npde).
+
 ### Inter-occasion variability (IOV)
 
 For an IOV (`kappa`) model the reference distribution draws one independent
@@ -570,6 +692,82 @@ either way (NPD carries no decorrelation) while its NPDE correlates 0.868 with
 ferx's by default and 0.997 with `WRESCHOL` on. So compare NPDE against a
 `WRESCHOL` table; comparing against the default one is comparing two different
 statistics.
+
+## Population-weighted residuals (EPRED / PWRES / EWRES)
+
+The NPDE simulation also yields two columns at no extra cost, written whenever
+`npde_nsim > 0` (#2871):
+
+- **`EPRED`**: the per-observation mean of the `K` simulated replicates,
+  `E_sim[y]`. This is NONMEM's `$TABLE EPRED`. It is not `PRED`: `PRED` is the
+  prediction at η = 0, while `EPRED` averages over η ~ Ω and ε, and the two differ
+  whenever the model is nonlinear in η. Under `CL = TVCL·exp(η)` the expected
+  concentration is not the typical-value one.
+- **`PWRES`**, also written as **`EWRES`** (the same values under Monolix's and
+  NONMEM's names): the population-weighted residual
+  `PWRES_i = Σ_sim^(-1/2) (y_i − EPRED_i)`, with `Σ_sim` the empirical
+  within-subject covariance of the replicates. This is the simulation-based
+  analogue of CWRES, with no FOCE linearization.
+
+### PWRES, CWRES or NPDE?
+
+| | built from | linear in `y` | valid after |
+|---|---|---|---|
+| CWRES | FOCE linearization around η̂ | yes | FOCE / FOCEI fits; poor for models strongly nonlinear in η |
+| PWRES / EWRES | first two moments of the simulation | yes | any estimator (SAEM, IMP, Bayes) |
+| NPDE | full simulated distribution (rank) | no | any estimator |
+
+PWRES keeps the magnitude of an outlier, which NPDE does not. NPDE is a rank, so it
+saturates near `Φ⁻¹(1/(2K))` and a 6-SD outlier scores the same as a 3.5-SD one.
+PWRES is linear in `y`, so the 6-SD outlier stays at about 6.
+
+**PWRES uses only the first two moments.** It is N(0, 1) under the true model only
+when the marginal distribution of `y` is Gaussian. A skewed marginal, such as
+log-normal IIV or a proportional error, can show a non-zero mean or a skewed
+spread even when the model is correct. NPDE has no such caveat, so it stays the
+primary simulation-based diagnostic. This is also why Monolix hides PWRES by
+default. Use PWRES to see how large a misfit is, and NPDE to decide whether there
+is one.
+
+Rows follow NPDE's rules. `PWRES` is `NaN` wherever `NPDE` is: for a subject with
+an M3-censored row, or one with `npde_nsim ≤ n_obs`. `EPRED` needs no
+decorrelation, so it is written on every row, censored ones included, like `PRED`.
+
+### Decorrelation: PWRES follows NONMEM's default, NPDE does not
+
+The two columns decorrelate with different factors of the same simulated
+covariance. The choices are independent and fixed:
+
+| column | factor | matches |
+|---|---|---|
+| `PWRES` / `EWRES` | symmetric inverse square root `V Λ^(-1/2) Vᵀ` | NONMEM's default `EWRES` and ferx's `CWRES` |
+| `NPDE` | Cholesky factor | `npde::autonpde()`, NONMEM's `NPDE` under `WRESCHOL` |
+
+Both factors give the same per-subject norm, `√(rᵀ Σ⁻¹ r)`, but different
+per-observation values whenever the observations are correlated. Compare ferx's
+`PWRES` against a NONMEM `EWRES` table written **without** `WRESCHOL`, and ferx's
+`NPDE` against one written **with** it.
+
+### NONMEM cross-validation of PWRES {#pwres-nonmem-cross-validation}
+
+`tests/pwres_iov_nonmem_anchor.rs` reuses the IOV anchor above: 60 subjects with
+9 correlated observations each, all parameters fixed, and
+`$TABLE EPRED EWRES ESAMPLE=2000` against `npde_nsim = 2000`
+(`nonmem_anchor/pwres_iov_anchor.ctl`). The random streams differ, so agreement is
+up to Monte-Carlo error:
+
+| NONMEM table | worst relative \|ΔEPRED\| | worst \|ΔEWRES\| | rms ΔEWRES |
+|---|---|---|---|
+| default (symmetric) | 0.027 | 0.207 | 0.053 |
+| `WRESCHOL` (Cholesky) | 0.027 | 1.809 | 0.504 |
+
+`EPRED` is identical in the two NONMEM runs. Only the decorrelation changes, and
+ferx's `PWRES` matches the default table, not the `WRESCHOL` one.
+
+The engine-side check is a closed form. For a model whose first two moments are
+exact, `y_j = B·exp(η_B) + η_S·t_j + ε_j`, ferx's `EPRED` and `PWRES` converge to
+`E[y] = B·e^{ω_B/2}` and to `Σ^(-1/2)(y − E[y])` from the exact covariance. See
+`src/stats/npde_pwres_tests.rs`.
 
 ## Estimation Methods
 
@@ -671,17 +869,44 @@ method = seqmap
 | `omega_burnin` | `20` | Initial exploration iterations during which Ω (and Ω<sub>IOV</sub>) are held at their starting values while the MH chain warms up. Clamped to `n_exploration`; set `0` to disable. Prevents the Ω collapse described in the SAEM page. |
 | `seed` | `12345` | RNG seed for reproducibility |
 
+### Reported objective
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `saem_ofv` | `saem` | Which objective a SAEM fit reports as `ofv`. `saem`: NONMEM's `SAEMOBJ`, the objective it prints for the SAEM step (`−2 Σ log` of the mean joint density of data and random effects over the convergence draws, no 2π constants); **not a likelihood**, not comparable across models, and there is no AIC/BIC under it (`null`; a model search stops with an error naming `saem_ofv = imp`); a mixture reports the `imp` value with a warning; IOV models average the joint density of the data, η and κ draws (not NONMEM-anchored); with no random effects it is the data `−2 log L`. `imp`: the importance-sampled `−2 log L` at the final estimates, NONMEM `IMP EONLY=1`, with its Monte-Carlo SE (AIC/BIC built from it, as from `agq` and `focei`). `agq`: adaptive Gauss–Hermite quadrature at the final estimates (deterministic; up to three random effects and a grid within the quadrature limit with IOV's stacked κ, else falls back to `imp` with a warning). `focei`: the FOCE/Laplace objective, the behaviour before #2973. The FOCE/Laplace value is kept as `saem_objective.foce_ofv` under `saem`, `imp` and `agq`. Not read when the chain has its own evaluator stage after SAEM (an `imp_eval_only` / `agq_eval_only` flag naming a method the chain does not run does not count). See [The reported OFV](../estimation/saem.qmd#saem-reported-ofv). |
+| `saem_ofv_samples` | `3000` | Importance samples per subject for `saem_ofv = imp` (NONMEM `ISAMPLE=3000`). Seeded by `imp_seed`. Must be ≥ 2. |
+| `saem_ofv_nodes` | `11` | Gauss–Hermite nodes per random effect for `saem_ofv = agq`, `2`–`21`. Chosen by measured convergence (see [The reported OFV](../estimation/saem.qmd#saem-reported-ofv)). |
+| `saem_ofv_pilot_samples` | `300` | Draws per pilot pass of the `saem_ofv = imp` readout's proposal adaptation (`imp_adapt_passes` passes, default 5); the final readout always draws `saem_ofv_samples`. 300 cuts the readout to under half the cost of full-size pilots for a 4% larger Monte-Carlo SE (see [The reported OFV](../estimation/saem.qmd#saem-ofv-cost)); `0` runs the pilots at the full `saem_ofv_samples`. |
+
+### f-SAEM E-step kernel
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `saem_kernel` | `rw` | The E-step's primary kernel. `rw` is the block random walk. `imh` is the f-SAEM independent Metropolis-Hastings kernel (#1449): `saem_imh_proposals` draws per subject per iteration from a Laplace approximation to the subject's conditional, centred on its mode, in place of the `n_mh_steps` block proposals; the componentwise sweep still runs. It is a **quality** option on data-rich models, not a speed one — measured within ±10 % of the random walk's CPU on busulfan, and tie-or-better on the importance-sampled −2 log L only when paired with `mstep_solver = score_sa` if a θ carries no η. Analytical PK and ODE models whose η-gradient and η-Jacobian are analytic (ODE since #2639; no IOV, `iiv_on_ruv`, mixture, FREM, SDE, `block_sigma`, M3, non-Gaussian endpoint or LTBS), and only when the population carries at least `saem_imh_min_obs_per_eta` observations per subject per η; outside either gate the fit runs `rw` with a warning. Ignored when `n_leapfrog > 0`. See the [SAEM page](../estimation/saem.qmd#saem-imh). |
+| `saem_imh_proposals` | `2` | Independent-MH proposals per subject per iteration under `saem_kernel = imh`. Each costs one individual-NLL evaluation. Must be ≥ 1. |
+| `saem_imh_refresh` | `5` | Iterations between rebuilds of a subject's IMH proposal (its conditional mode and curvature, by warm-started Gauss-Newton: one η-gradient and one η-Jacobian once the mode is tracked). A stale proposal costs efficiency, never correctness. Must be ≥ 1. |
+| `saem_imh_defensive` | `0.05` | Weight of the prior `N(0, Ω)` component mixed into the IMH proposal, in `[0, 0.5]`. Without it a Laplace proposal can be stuck for a whole run on a conditional much flatter than its curvature at the mode; `0` disables it. |
+| `saem_imh_min_obs_per_eta` | `2.0` | Information gate for `saem_kernel = imh`: the fewest mean observations per subject per random effect at which the kernel runs. Below it the conditional is barely narrower than the prior and the kernel does not help; the fit runs `rw` and says so. `0` disables the gate. |
+
 ### The numerical θ/σ M-step
 
 The channel that estimates a theta the closed-form mu-reference update cannot
 reach — a covariate effect, or a structural parameter left without IIV. See
 [Averaging a maximiser is not maximising the average](../estimation/saem.qmd#saem-mstep-jensen).
 
+#### Solver and damping
+
 | Key | Default | Description |
 |-----|---------|-------------|
 | `mstep_damping` | `1.0` (off); `0.03` with `iiv_on_ruv` | Optional exploration-phase cap on the stochastic-approximation step for the numerical θ/σ M-step (the channel that moves a theta with no ETA). Below `1.0` the M-step result is blended in as `θ ← θ + γ_θ·(θ* − θ)` during exploration and averaged at `γ = 1/(k−k1)` in convergence. Sigma comes out of the same joint NLopt solve but takes its own step, `min(γ_k, 0.2, γ_θ)` on the variance scale, which is on whether or not you set this option (#1445). σ is therefore never given a larger step than θ, and setting this option at or below `0.2` makes the two equal throughout exploration, since σ never steps faster than θ. **Off by default since #1415**: a cap divides the number of EM steps the exploration phase amounts to and was measured to hold every no-ETA theta near its initial estimate (a covariate exponent at 0.32 from a 0.3 start against NONMEM's 0.92 at the old default of `0.03`). The one exception is a model with `iiv_on_ruv`, which keeps the #1011 default of `0.03`: on that shape the undamped channel drifts (the same model without `iiv_on_ruv` does not), and the cap holds the no-ETA thetas near their start. A value you set wins either way. Must be in `(0, 1]`. Ignored (with a warning naming the reason) when every estimated theta is mu-referenced or `FIX`, when `mu_referencing = false`, and for mixture models. See the [SAEM page](../estimation/saem.qmd). |
-| `mstep_solver` | `bobyqa` | Which solver moves the numerical θ/σ M-step — the channel that estimates a theta with no ETA (#1458). `bobyqa` is the historical rule: a short derivative-free re-maximisation of the frozen-η objective at this iteration's **single** η draw, whose maximiser is then adopted. Because a maximiser is a nonlinear function of the draw, that recursion converges to `E[θ*(η)]` rather than to the θ that maximises `E[Q(θ, η)]` — a Jensen-type bias that grows when the E-step mixes *better*. `score_sa` solves the score equation `E[∇Q] = 0` by stochastic approximation instead — one Robbins-Monro step per M-step, preconditioned by the SA-averaged expected information — which has no Jensen term and costs one gradient sweep in place of `mstep_maxiter·(n+1)` population passes, so it runs every iteration rather than every third during exploration. Restricted to the plain Gaussian residual scope the expected information has a closed form on (no IOV, mixture, M3, TTE endpoint, `block_sigma`, `[covariate_nn]` θ or residual magnitude; FREM is in scope since #1421); a model outside it keeps `bobyqa` and says so by name in the fit's warnings. σ takes the same Newton direction as every other coordinate but on the [#1445](https://github.com/FeRx-NLME/ferx-core/issues/1445) σ schedule and variance-scale blend, not at the shared γ (#1480 — before that fix it re-opened #1445's additive-σ collapse on #1445's own fixture). It stays opt-in: #1449 measured it tie-or-better than `bobyqa` on the importance-sampled −2 log L of all eight SAEM benchmarks at 25–54 % less CPU, but it converges more slowly than `bobyqa` on a no-ETA θ that starts far from its optimum — on the #619 `covmuref_power` anchor it reaches 0.746 against NONMEM's 0.921 at the default 150/250 schedule and 0.9845 at 300/700 — see the [SAEM page](../estimation/saem.qmd#why-score_sa-is-not-the-default). See the [SAEM page](../estimation/saem.qmd#saem-mstep-jensen). |
+| `mstep_solver` | `bobyqa` | Which solver moves the numerical θ/σ M-step — the channel that estimates a theta with no ETA (#1458). `bobyqa` is the historical rule: a short derivative-free re-maximisation of the frozen-η objective at this iteration's **single** η draw, whose maximiser is then adopted. Because a maximiser is a nonlinear function of the draw, that recursion converges to `E[θ*(η)]` rather than to the θ that maximises `E[Q(θ, η)]` — a Jensen-type bias that grows when the E-step mixes *better*. `score_sa` solves the score equation `E[∇Q] = 0` by stochastic approximation instead — one Robbins-Monro step per M-step, preconditioned by the SA-averaged expected information — which has no Jensen term and costs one gradient sweep in place of the population passes of a derivative-free solve run to its tolerance (tens to hundreds of value evaluations per M-step), so it runs every iteration rather than every third during exploration. Restricted to the plain Gaussian residual scope the expected information has a closed form on (no IOV, mixture, M3, TTE endpoint, `block_sigma`, `[covariate_nn]` θ or residual magnitude; FREM is in scope since #1421); a model outside it keeps `bobyqa` and says so by name in the fit's warnings. σ takes the same Newton direction as every other coordinate but on the [#1445](https://github.com/FeRx-NLME/ferx-core/issues/1445) σ schedule and variance-scale blend, not at the shared γ (#1480 — before that fix it re-opened #1445's additive-σ collapse on #1445's own fixture). It stays opt-in: #1449 measured it tie-or-better than `bobyqa` on the importance-sampled −2 log L of all eight SAEM benchmarks at 25–54 % less CPU, but it converges more slowly than `bobyqa` on a no-ETA θ that starts far from its optimum — on the #619 `covmuref_power` anchor it reaches 0.746 against NONMEM's 0.921 at the default 150/250 schedule and 0.9845 at 300/700 — see the [SAEM page](../estimation/saem.qmd#why-score_sa-is-not-the-default). See the [SAEM page](../estimation/saem.qmd#saem-mstep-jensen). |
 | `mstep_draws` | `1` | Number of E-step draws the **`bobyqa`** M-step objective is averaged over (#1458). `K > 1` evaluates the frozen-η objective as the mean over this iteration's η draw and the previous `K − 1` iterations' draws, so what NLopt returns is the maximiser of an average rather than one draw's maximiser; the Jensen bias then falls roughly as `1/K` — it shrinks, it does not go away. Costs `K` times the M-step's objective evaluations, and pays only to the extent that consecutive draws decorrelate, which under the default sticky random-walk E-step they largely do not. Ignored under `mstep_solver = score_sa`, whose Robbins-Monro average already spans every past draw, and restricted to the same scope. |
+
+#### Optimizer
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `mstep_optimizer` | `auto` | Optimizer of the **numerical** θ/σ M-step, shared by `saem` (under `mstep_solver = bobyqa`), `imp` and `impmap`. `auto` (default) is `newton` where the model is in its scope and `bobyqa` elsewhere (and, for SAEM, where no θ is left to the numerical solve), decided once per fit, silently; the fit's `mstep_optimizer` YAML line (`FitResult::mstep_optimizer_used`) says which ran (the line is absent where no numerical solve runs: under `mstep_solver = score_sa`, and for a SAEM fit whose σ is updated in closed form, a single additive or proportional σ with every free θ mu-referenced). `newton` takes Fisher-scoring steps on the exact fixed-η score and the expected information from the same adjoint recording (warns when requested outside its scope); `bobyqa` is the derivative-free solve, run to its tolerance; `lbfgs` runs NLopt L-BFGS on the score. Same objective, bounds and tolerance throughout; ignored under `mstep_solver = score_sa`. Measured on the [SAEM page](../estimation/saem.qmd#saem-mstep-optimizer). |
 
 ### Conditional distribution
 
@@ -791,18 +1016,30 @@ sparsely-sampled PK).
 > iteration. See the
 > [IMP documentation](../estimation/importance-sampling.qmd#rich-data-and-cold-starts).
 
+### IMP keys
+
+#### Run and sampling keys
+
 | Key | Default | Description |
 |-----|---------|-------------|
 | `imp_eval_only` | `false` | `true` ⇒ evaluate `−2 log L` at fixed parameters (NONMEM `EONLY=1`); must be the terminal chain stage. `false` ⇒ estimate (NONMEM `METHOD=IMP`). |
+| `imp_adapt_samples` | `0` | Draws per pilot pass of an evaluation's proposal adaptation (`imp_adapt_passes`). `0` runs every pilot at `imp_samples`, as NONMEM's `EONLY=1` iterations do; a smaller value (at least 2) fits the proposal from fewer draws and keeps the final readout at `imp_samples`. Not read by the estimating `imp` iterations. |
 | `imp_iterations` | `200` | MCEM iterations (estimator only). |
 | `imp_averaging` | `50` | Terminal iterations averaged into the reported estimate (estimator only). |
 | `imp_samples` | `1000` | Importance samples K per subject. 2000–5000 recommended for publication-quality MC SE. |
+#### Proposal, adaptation and M-step keys
+
+| Key | Default | Description |
+|-----|---------|-------------|
 | `imp_proposal_df` | `5.0` | Student-t proposal degrees of freedom (≥ 1), or `normal`/`mvn` for a multivariate-normal proposal. Lower = heavier tails. |
-| `imp_auto` | `true` | Adaptive sample count (NONMEM `AUTO`). When `true`, `imp_samples` is the *starting* count and is ramped up (×2/iteration, cap 10000) while the objective's Monte-Carlo SE exceeds 1.0. Recommended for high-dimensional / FREM models, where a fixed count biases the M-step. |
-| `imp_seed` | `12345` | RNG seed. Same seed → identical result. |
+| `imp_auto` | `true` | Adaptive sample count (NONMEM `AUTO`). When `true`, `imp_samples` is the *starting* count and the floor, and K follows a **per-subject** objective MC SE target of 0.05, up to 10000. Recommended for high-dimensional / FREM models. Set `false` to pin K. Estimating path only: an `imp_eval_only` evaluation draws a fixed `imp_samples` and warns if this option is set. See [Adaptive sample count](../estimation/importance-sampling.qmd#adaptive-sample-count). |
+| `imp_max_time` | none | Wall-clock limit on the IMP iterations, in seconds. The fit stops with its current estimate and `converged: false`. See [Wall-clock limit](../estimation/importance-sampling.qmd#wall-clock-limit). |
+| `imp_seed` | `12345` (estimator); `42` (evaluation) | RNG seed. Unset, the `imp` MCEM iterations use `12345` and an `imp_eval_only` evaluation or a reported marginal uses `42`. Same seed → identical result; per-subject streams are hashed from the seed and the stream's coordinates (subject, and the MCEM iteration for the estimator), so different seeds share no stream (#3021). |
 | `imp_sobol` | `false` | Estimator only: Sobol quasi-random IS draws for the MCEM E-step, the `imp` counterpart of `impmap_sobol` (#1965). `imp_eval_only` stays pseudo-random. The same limits apply as for `impmap_sobol`, checked when the fit starts: a Student-t proposal (`imp_proposal_df`) of at most 1000 degrees of freedom (use `normal` beyond that), and at most 1000 quasi-random coordinates per draw (the ETAs, plus one each for a t proposal and the defensive mixture). |
 | `imp_low_ess_threshold` | `0.1` | Subjects with normalized ESS below this fraction get flagged in the result. Set `0` to silence. |
-| `imp_defensive_alpha` | `0.0` | Defensive-mixture weight (issue #528), **opt-in**. Each subject draws this fraction of its samples from the prior `N(0, Ω)` rather than the mode-centred proposal, and every sample is scored under the mixture density. This bounds the importance weights so a weakly-identified subject — e.g. an analytical `[initial_conditions]` baseline whose `V` cancels in the amplitude — can't hijack the weighted M-step and walk θ to the bounds. Must be in `[0, 1)`; the default `0` is the legacy single-proposal sampler (bit-comparable with NONMEM), set a small positive value (e.g. `0.1`) to enable the rescue. Applies to `imp` and `impmap` (including the FREM Rao-Blackwell path); for an `impmap` stage you may also write `impmap_defensive_alpha`. It combines with Sobol QMC (`impmap_sobol` / `imp_sobol`), which then stratifies the broad fraction (#1965). It raises the per-subject ESS floor (so `imp_low_ess_threshold` flags fewer subjects). See [Importance Sampling → Defensive mixture](../estimation/importance-sampling.qmd#defensive-mixture). |
+| `imp_adapt_passes` | `5` | Pilot passes that adapt each subject's proposal before a marginal `−2 log L` is reported, under `imp_eval_only` and after an estimating `imp` or `impmap` stage (NONMEM `EONLY=1 NITER=5`). The MCEM iterations are not affected. Each pass costs one more `imp_samples` draws per subject. `0` keeps the single Laplace proposal, which reads high on sparse subjects. While above `0`, a marginal's proposal keeps at least `0.1` of the prior. See [Adaptive evaluation](../estimation/importance-sampling.qmd#adaptive-evaluation). |
+| `imp_defensive_alpha` | `0.0` | Defensive-mixture weight (issue #528), **opt-in**. Each subject draws this fraction of its samples from the prior `N(0, Ω)` rather than the mode-centred proposal, and every sample is scored under the mixture density. This bounds the importance weights so a weakly-identified subject — e.g. an analytical `[initial_conditions]` baseline whose `V` cancels in the amplitude — can't hijack the weighted M-step and walk θ to the bounds. Must be in `[0, 1)`; the default `0` is the legacy single-proposal sampler for the MCEM iterations (a reported marginal keeps at least `0.1` while `imp_adapt_passes` is above `0`), set a small positive value (e.g. `0.1`) to enable the rescue. A value below `0.1`, including `0`, is raised to `0.1` for a reported marginal unless `imp_adapt_passes = 0` is also set, so a plain single proposal needs both. Applies to `imp` and `impmap` (including the FREM Rao-Blackwell path); for an `impmap` stage you may also write `impmap_defensive_alpha`. It combines with Sobol QMC (`impmap_sobol` / `imp_sobol`), which then stratifies the broad fraction (#1965). It raises the per-subject ESS floor (so `imp_low_ess_threshold` flags fewer subjects). See [Importance Sampling → Defensive mixture](../estimation/importance-sampling.qmd#defensive-mixture). |
+| `mstep_optimizer` | `auto` | `auto`, `bobyqa`, `lbfgs` or `newton`: weighted θ/σ M-step optimizer (`auto` is `newton` in its scope, `bobyqa` elsewhere); see the [SAEM table](#saem-specific-options) and the [SAEM page](../estimation/saem.qmd#saem-mstep-optimizer). |
 
 See [Importance Sampling documentation](../estimation/importance-sampling.qmd)
 for the algorithm, the NONMEM mapping, IOV caveats, and tuning guidance.
@@ -825,21 +1062,30 @@ importance-weighted posterior moments. It runs standalone or as a chain stage:
   impmap_seed        = 12345
 ```
 
+### IMPMAP keys
+
 | Key | Default | Description |
 |-----|---------|-------------|
 | `impmap_iterations` | `200` | Number of MCEM iterations (parameter updates). |
 | `impmap_samples` | `300` | Importance samples K per subject per iteration. Larger K reduces Monte-Carlo noise at linear cost. |
 | `impmap_proposal_df` | `4` | Proposal degrees of freedom. A finite value ≥ 1 gives a heavier-tailed Student-t (default `4`); `normal` (or `mvn`) gives a multivariate-normal proposal (NONMEM's default). The Gaussian's lighter tails under-cover the posterior of weakly-identified parameters and bias the M-step moments, so ferx defaults to a Student-t. |
-| `impmap_auto` | `true` | Adaptive sample count (NONMEM `AUTO`). When `true`, `impmap_samples` is the *starting* count and is ramped up (×2/iteration, cap 10000) while the objective's Monte-Carlo SE exceeds 1.0 (NONMEM `STDOBJ`). Strongly recommended for FREM / high-dimensional models — a fixed count leaves a sample-count-dependent bias in the typical-value and Ω estimates. |
+| `impmap_auto` | `true` | Adaptive sample count (NONMEM `AUTO`). When `true`, `impmap_samples` is the *starting* count and the floor. The rule is [the same as `imp_auto`](../estimation/importance-sampling.qmd#adaptive-sample-count). Strongly recommended for FREM / high-dimensional models — a fixed count leaves a sample-count-dependent bias in the typical-value and Ω estimates. |
+| `impmap_max_time` | none | Wall-clock limit on the IMPMAP iterations, in seconds, as [`imp_max_time`](../estimation/importance-sampling.qmd#wall-clock-limit). |
 | `impmap_averaging` | `50` | Final iterations whose parameters are averaged into the reported estimate (Monte-Carlo variance reduction). |
 | `impmap_seed` | `12345` | RNG seed. Same seed → identical estimates. |
 | `impmap_low_ess_threshold` | `0.1` | Subjects with normalized ESS below this fraction are flagged as poorly sampled. |
 | `impmap_trace` | `false` | When `true`, collect per-iteration parameter values into `FitResult.impmap_trace` — analogous to NONMEM `.ext` output for traceplots. |
 | `impmap_mceta` | `0` | Number of additional random starting points for per-subject MAP optimization (analogous to NONMEM `MCETA`). Each start draws η from N(0, Ω). The start with the lowest individual NLL wins. `0` = single warm-start (default). `3` is a good choice for high-dimensional models (e.g. FREM with ≥ 5 ETAs). |
 | `impmap_sobol` | `false` | Build each IS draw from an Owen-scrambled Sobol quasi-random point instead of pseudo-random numbers — the normals, the Student-t scale and the defensive-mixture component alike, so it applies to every proposal form (#1965). Pays off on models with few ETAs: in the #1965 benchmark it cut the spread across seeds 2–44× at K = 100 on the normal proposal, and 1.2–60× at K = 100–300 on the default t₄ proposal. Under Sobol, a Student-t proposal is limited to 1000 degrees of freedom (use `normal` beyond that) and a draw to 1000 quasi-random coordinates (the ETAs, plus one each for a t proposal and the defensive mixture). See [IMPMAP → Quasi-random draws](../estimation/impmap.qmd#quasi-random-draws-impmap_sobol). |
-| `iscale_min` | `0.1` | Minimum proposal scaling factor for adaptive IS (NONMEM `ISCALE_MIN`). The IS proposal covariance is multiplied by `s²` where `s` is chosen from `[iscale_min, iscale_max]` to maximise per-subject ESS. Set both to `1.0` to disable. |
-| `iscale_max` | `10.0` | Maximum proposal scaling factor (NONMEM `ISCALE_MAX`). |
+
+### IMPMAP proposal scaling and FREM keys
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `iscale_min` | `0.1` | Minimum proposal scaling factor for adaptive IS (NONMEM `ISCALE_MIN`). The IS proposal covariance is multiplied by `s²` where `s` is chosen from `[iscale_min, iscale_max]` to maximise per-subject ESS. Set both to `1.0` to disable. Read by the estimating `imp` and `impmap` iterations only. A reported marginal draws at scale 1, and an `imp_eval_only` stage warns if this option is set, unless an `impmap` stage in the chain reads it; use `imp_adapt_passes` to adapt an evaluation's proposal. |
+| `iscale_max` | `10.0` | Maximum proposal scaling factor (NONMEM `ISCALE_MAX`). Same scope as `iscale_min`. |
 | `frem_rao_blackwell` | `true` | FREM only: Rao-Blackwellise the covariate ETAs (integrate them analytically, importance-sample only the PK ETAs). Strongly recommended — brute-force sampling of the near-singular covariate dimensions has very poor ESS. Set `false` only to diagnose the RB path against the full-dimensional sampler. |
+| `mstep_optimizer` | `auto` | `auto`, `bobyqa`, `lbfgs` or `newton`: weighted θ/σ M-step optimizer (`auto` is `newton` in its scope, `bobyqa` elsewhere); see the [SAEM table](#saem-specific-options) and the [SAEM page](../estimation/saem.qmd#saem-mstep-optimizer). |
 
 `impmap` reuses `inner_maxiter` / `inner_tol` for the per-iteration MAP step.
 Inter-occasion variability (`[iov]` / `kappa`) and SDE (`[diffusion]`) models
@@ -868,7 +1114,7 @@ Notes:
   or `gradient = fd`, where the outer loop runs on finite differences — it falls
   back to the derivative-free `bobyqa`. Models with more than 64 free parameters,
   and models with a residual `correlation` line together with `kappa` (#2122),
-  take `nlopt_lbfgs` regardless, and mixture models take `bobyqa` regardless (see
+  take `nlopt_lbfgs` regardless, and mixture models follow the same rule (see
   [the `auto` default](../estimation/optimizers.qmd#the-auto-default)). Benchmarking across ~10 real FOCEI datasets
   (#490) found `nlopt_lbfgs` fastest-to-optimum on every analytic-gradient problem
   and `bobyqa` both fastest and most reliable on the FD-only problems. The fit
@@ -962,11 +1208,82 @@ warnings.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `n_starts` | `1` | Number of independent optimization runs. `1` disables multi-start (no behaviour change). When `> 1`, all starts run in parallel via rayon; the converged run with the lowest OFV is returned. Start 0 always uses the exact initial values from the model file. |
+| `n_starts` | `1` | Number of independent optimization runs. `1` disables multi-start (no behaviour change). When `> 1`, all starts run in parallel via rayon; the converged run with the lowest OFV is returned. Selection reads `converged`, not the [fit status](../output.qmd#fit-status): a start that is `CONVERGED WITH ISSUES` still ranks as converged. Start 0 always uses the exact initial values from the model file. |
 | `start_sigma` | `0.3` | Log-space perturbation applied to initial theta values for starts 1..n. Log-packed thetas are multiplied by `exp(N(0, start_sigma))`; thetas with negative lower bounds are shifted additively. |
 | `multi_start_seed` | `42` | RNG seed for the multi-start theta perturbations. Independent of `seed` (SAEM) so that changing the SAEM seed does not silently alter which perturbed starting points are used in FOCE multi-start runs. |
 
 Multi-start is most useful for models prone to local minima: nonlinear elimination (Michaelis-Menten), full-block omega, or many covariate parameters. On an 8-core machine `n_starts = 8` costs the same wall-clock time as a single run but has ~8× lower probability of a local minimum.
+
+### What the starts did {#multi-start-spread}
+
+Every multi-start fit reports how its starts compare, whichever start wins. The
+[`multi_start`](../warnings.qmd#codes-run) info line reads, for
+`examples/mm_multistart.ferx` as shipped:
+
+```
+Multi-start: 8 starts, 8 converged; best OFV -221.8770 (start 6); all 8 converged starts within 1.0 of best (range 0.0000)
+```
+
+and for the same model with `start_sigma = 1.5`:
+
+```
+Multi-start: 8 starts, 8 converged; best OFV -221.8770 (start 2); 7 of 8 converged starts within 1.0 of best; 1 converged above it: start 4 (+5.27)
+```
+
+The first says the optimum is stable: start 6 is lower than start 0 by 1e-7 OFV,
+which is not a better optimum. The second says one start stopped somewhere else
+and called itself converged. The returned estimates are the same in both.
+
+| Part of the line | Meaning |
+|---|---|
+| `8 starts, 5 converged, 2 not converged, 1 failed` | Each start is counted once. A failed start returned no result; its error is in the `k of n starts failed` line and in the table below. |
+| `best OFV … (start k)` | The returned start. `(start k, not converged)` when no start converged. Under [`nn_l2` / `nn_smooth`](#covariate-nn-regularization-nn_l2-nn_smooth) it reads `best penalized objective`, because that is the value the starts are ranked on. |
+| `7 of 8 converged starts within 1.0 of best` | The converged starts are compared with the returned one. `range` is the largest distance among them. When no start converged, every start with an OFV is compared instead. |
+| `1 converged above it: start 4 (+5.27)` | The converged starts more than 1.0 above the returned one, with their distance. The first three are named. |
+| `1 not converged at a lower OFV: start 3 (-3.21)` | A converged start is always preferred, so a start that did not converge can have stopped lower than the returned one. |
+| `2 without a usable OFV` | Starts whose OFV is `NaN` or a divergence sentinel. They are left out of the count and the range. |
+| `no OFV to compare (start 0 returned)` | The returned start has no OFV, as for `method = vi` under `vi_final_ofv = none`. Under a penalty it reads `no penalized objective to compare` when the returned start has no finite penalized objective; the starts are then not compared on their OFV, which did not rank them. |
+
+The cutoff is fixed at 1.0 OFV. It is not tied to a convergence tolerance: in 30
+multi-start fits of the example models (macOS arm64), starts that stopped on the
+same optimum or the same ridge were at most 2.3e-6 apart in OFV under the
+gradient optimizers and at most 0.33 under `bobyqa`, and the nearest different
+stop was 5.00 away
+([#2867](https://github.com/FeRx-NLME/ferx-core/issues/2867)). For any other
+cutoff, read the table.
+
+The line compares objective values, not estimates. On a flat objective, starts
+within 1.0 OFV of each other can still differ in θ: the `bobyqa` start 0.33 above
+the best had `TVVMAX` 5.76 and `TVKM` 17.0 against 7.47 and 22.2, further along
+the same Vmax/Km ridge. The `theta` column of the table shows whether the
+estimates agree.
+
+A converged start far above the best is reported at `Info` severity and does not
+change the [fit status](../output.qmd#fit-status). It describes the objective
+surface and the width of the perturbation, not the returned fit. It occurred in
+12 of those 30 fits (macOS arm64), none of them at `start_sigma` ≤ 0.5 on a
+model without a covariate network.
+
+The per-start table is `FitResult.starts`, one row per start in start order
+(empty when `n_starts = 1`):
+
+| Field | Meaning |
+|---|---|
+| `start` | Start index. `0` is the model file's initial values. |
+| `ofv` | The start's reported OFV. Absent for a failed start and for a non-finite OFV. |
+| `penalized` | `true` when the start was ranked on a penalized objective and not on `ofv`: a start that ran under an active `nn_l2` / `nn_smooth` penalty. |
+| `objective` | The penalized objective a `penalized` start was ranked on. Absent when the start is not `penalized`, and when that value is not finite. |
+| `converged` | The start's own `converged`. |
+| `status`, `status_reasons` | The start's own [fit status](../output.qmd#fit-status), as its token (`converged`, `converged_with_issues`, `not_converged`) and the labels of its reasons. It is what the fit's status would be had this start been returned, before the fit-level multi-start notes are added. Absent for a failed start. |
+| `n_iterations`, `wall_time_secs` | Of this start alone. The starts run in parallel, so the times do not add up to the fit's. |
+| `theta` | The start's final θ, so two optima can be told apart without a refit. A non-finite value is written as `null`. |
+| `selected` | `true` on the returned start. |
+| `error`, `error_code` | A failed start's message, and its [error code](../warnings.qmd#fit-error-codes) when it has one. |
+
+The same rows are written to the fit YAML's
+[`multi_start:` block](../output.qmd#multi-start-block), the fit JSON and the
+`.fitrx` bundle. Only these rows are kept; the other starts' full results are
+dropped.
 
 ## Global Search
 
@@ -1073,7 +1390,7 @@ Enable optimizer trace and EBE guard:
 
 ## Optimizer Trace
 
-When `optimizer_trace = true`, a CSV is written to `/tmp/ferx_trace_<pid>_<ts>.csv` and the path is stored in `FitResult::trace_path`. Each row is one outer iteration.
+When `optimizer_trace = true`, a CSV is written to `/tmp/ferx_trace_<pid>_<ts>.csv` and the path is stored in `FitResult::trace_path`, with the text in `FitResult::trace_csv`. Each row is one outer iteration.
 
 | Column | Populated by | Description |
 |--------|-------------|-------------|
@@ -1086,7 +1403,7 @@ When `optimizer_trace = true`, a CSV is written to `/tmp/ferx_trace_<pid>_<ts>.c
 | `step_norm` | BFGS | Step size |
 | `inner_iter_count` | (reserved) | Reserved for future per-iteration inner-loop count; currently `NA` |
 | `optimizer` | FOCE/FOCEI | Active NLopt algorithm |
-| `lm_lambda` | GN | Levenberg-Marquardt damping factor |
+| `lm_lambda` | GN | Trust radius in scaled parameter space ([details](../estimation/gauss-newton.qmd#convergence)). The name is kept from the Levenberg-Marquardt loop GN replaced in 0.1.0 |
 | `ofv_delta` | GN | Change in OFV from previous iteration |
 | `step_accepted` | GN | Whether the GN step was accepted |
 | `cond_nll` | SAEM | Conditional observation NLL |

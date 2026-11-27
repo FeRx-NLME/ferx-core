@@ -34,10 +34,7 @@ use ferx_core::parser::model_parser::parse_model_file;
 use ferx_core::{fit, read_nonmem_csv, EstimationMethod, FitOptions};
 use std::path::Path;
 
-fn warfarin_data_and_model() -> (
-    ferx_core::types::CompiledModel,
-    ferx_core::types::Population,
-) {
+fn warfarin_data_and_model() -> (ferx_core::types::CompiledModel, ferx_core::types::Population) {
     let model =
         parse_model_file(Path::new("examples/warfarin.ferx")).expect("warfarin model must parse");
     let population = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None)
@@ -58,10 +55,7 @@ fn warfarin_data_and_model() -> (
 /// module-level "Baseline history" comment for why this differs from the
 /// pre-#130 Sheiner-Beal baseline (-285.7163).
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn gn_tr_warfarin_ofv_matches_slsqp_baseline() {
     const KNOWN_GOOD_OFV: f64 = -279.1136;
     const TOLERANCE: f64 = 0.25;
@@ -76,11 +70,7 @@ fn gn_tr_warfarin_ofv_matches_slsqp_baseline() {
     let result = fit(&model, &population, &model.default_params, &opts)
         .expect("GN trust-region fit must succeed");
 
-    assert!(
-        result.ofv.is_finite(),
-        "GN-TR OFV must be finite, got {}",
-        result.ofv
-    );
+    assert!(result.ofv.is_finite(), "GN-TR OFV must be finite, got {}", result.ofv);
     assert!(
         result.ofv <= KNOWN_GOOD_OFV + TOLERANCE,
         "GN-TR OFV {:.4} regressed above known-good {:.4} (tolerance {:.1})",
@@ -109,10 +99,7 @@ fn gn_tr_warfarin_ofv_matches_slsqp_baseline() {
 /// "Baseline history" comment for the Almquist Laplace shift from the
 /// pre-#130 SB baseline.
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn gn_hybrid_tr_warfarin_ofv_beats_slsqp_baseline() {
     const KNOWN_GOOD_OFV: f64 = -286.0042;
     const TOLERANCE: f64 = 0.25;
@@ -127,11 +114,7 @@ fn gn_hybrid_tr_warfarin_ofv_beats_slsqp_baseline() {
     let result =
         fit(&model, &population, &model.default_params, &opts).expect("GN-hybrid fit must succeed");
 
-    assert!(
-        result.ofv.is_finite(),
-        "GN-hybrid OFV must be finite, got {}",
-        result.ofv
-    );
+    assert!(result.ofv.is_finite(), "GN-hybrid OFV must be finite, got {}", result.ofv);
     assert!(
         result.ofv <= KNOWN_GOOD_OFV + TOLERANCE,
         "GN-hybrid OFV {:.4} regressed above known-good {:.4} (tolerance {:.1})",
@@ -153,10 +136,7 @@ fn gn_hybrid_tr_warfarin_ofv_beats_slsqp_baseline() {
 /// See the module-level "Baseline history" comment for the shift from the
 /// pre-#130 SB baseline (-1198.3229).
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn gn_tr_two_cpt_oral_cov_ofv_matches_slsqp_baseline() {
     const KNOWN_GOOD_OFV: f64 = -1153.0708;
     const TOLERANCE: f64 = 1.0;
@@ -174,16 +154,131 @@ fn gn_tr_two_cpt_oral_cov_ofv_matches_slsqp_baseline() {
     let result = fit(&model, &population, &model.default_params, &opts)
         .expect("GN trust-region fit must succeed");
 
-    assert!(
-        result.ofv.is_finite(),
-        "GN-TR OFV must be finite, got {}",
-        result.ofv
-    );
+    assert!(result.ofv.is_finite(), "GN-TR OFV must be finite, got {}", result.ofv);
     assert!(
         result.ofv <= KNOWN_GOOD_OFV + TOLERANCE,
         "GN-TR OFV {:.4} regressed above known-good {:.4} (tolerance {:.1})",
         result.ofv,
         KNOWN_GOOD_OFV,
         TOLERANCE,
+    );
+}
+
+/// #2740: `method = gn` on an M3 BLOQ FOCEI model must recover NONMEM's MLE.
+///
+/// M3 takes the kernel fixed-EBE score, which had no EBE-response correction (`tᵢ = 0`),
+/// so GN stepped along a gradient that disagreed with its own objective (θ: 49.86 vs a
+/// reconverged central difference of 6.86). The trust region collapsed and GN stopped
+/// 10.6 OFV above FOCEI. It now takes each subject's exact total derivative. The
+/// reference is the NONMEM 7.5.1 LAPLACE M3 fit `bloq_convergence.rs` anchors L-BFGS
+/// to (`tests/nonmem/warfarin_bloq.nm.json`), at the same tolerances.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn gn_warfarin_bloq_m3_matches_nonmem() {
+    let model = parse_model_file(Path::new("examples/warfarin_bloq.ferx"))
+        .expect("warfarin BLOQ model must parse");
+    let population = read_nonmem_csv(Path::new("data/warfarin_bloq.csv"), None, None)
+        .expect("warfarin BLOQ data must load");
+
+    let mut opts = FitOptions::default();
+    opts.method = EstimationMethod::FoceGn;
+    opts.outer_maxiter = 200;
+    opts.run_covariance_step = false;
+    opts.verbose = false;
+    let result =
+        fit(&model, &population, &model.default_params, &opts).expect("GN fit must succeed");
+    assert!(result.ofv.is_finite(), "OFV must be finite, got {}", result.ofv);
+    eprintln!(
+        "[#2740] GN warfarin_bloq: OFV {:.6}, θ {:?}, σ {:?}, converged {}",
+        result.ofv, result.theta, result.sigma, result.converged
+    );
+    // #2738: before #2740 this fit stopped at −206.196 (+10.6 above FOCEI's −216.8187,
+    // max |grad| 34.7) on a micro-step at a collapsed radius and reported converged. A
+    // `converged: true` must now sit at the optimum; 0.1 OFV is far below that gap.
+    assert!(
+        !result.converged || (result.ofv - (-216.8187)).abs() < 0.1,
+        "GN reports converged at OFV {} away from FOCEI's -216.8187",
+        result.ofv
+    );
+
+    let rel = |got: f64, want: f64| (got - want).abs() / want.abs();
+    for (name, got, want, tol) in [
+        ("TVCL", result.theta[0], 0.132801, 0.01),
+        ("TVV", result.theta[1], 7.73139, 0.01),
+        ("TVKA", result.theta[2], 0.809824, 0.02),
+        ("PROP", result.sigma[0], 0.0107600, 0.02),
+        ("ω²(CL)", result.omega[(0, 0)], 0.0288494, 0.05),
+        ("ω²(V)", result.omega[(1, 1)], 0.00954401, 0.05),
+        ("ω²(KA)", result.omega[(2, 2)], 0.335772, 0.05),
+    ] {
+        assert!(rel(got, want) < tol, "{name} {got} vs NONMEM {want} (rel {:.3e})", rel(got, want));
+    }
+}
+
+/// #2777: on `examples/one_cpt_transit.ferx` GN drives `TVV` onto its upper bound (500)
+/// with the gradient still pushing outward. Before the fix, rho was measured against the
+/// unclamped step's predicted reduction, which counted the reduction from the coordinate
+/// the clamp holds still, so rho was a fixed 0.214 at every radius and the fit stopped on
+/// "trust radius collapsed" at 1513.94. With the bound-active coordinate held and rho on
+/// the clamped step it ends at 1492.1729 (Linux x86_64). The bound stays active, and the
+/// gap to FOCEI (1215.98, in a different basin with `TVMTT` on its upper bound) is not
+/// this test's object.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn gn_one_cpt_transit_does_not_collapse_on_the_volume_bound() {
+    let model = parse_model_file(Path::new("examples/one_cpt_transit.ferx"))
+        .expect("one_cpt_transit model must parse");
+    let population = read_nonmem_csv(Path::new("data/datsim_oral.csv"), None, None)
+        .expect("datsim_oral data must load");
+
+    let mut opts = FitOptions::default();
+    opts.method = EstimationMethod::FoceGn;
+    opts.outer_maxiter = 500;
+    opts.run_covariance_step = false;
+    opts.verbose = false;
+    let result = fit(&model, &population, &model.default_params, &opts)
+        .expect("GN fit must return a result");
+
+    assert!(
+        !result.warnings.iter().any(|w| w.contains("trust radius collapsed")),
+        "GN collapsed its trust region: {:?}",
+        result.warnings
+    );
+    assert!(result.ofv.is_finite(), "OFV must be finite: {}", result.ofv);
+    // Measured 1492.1729 after the fix against 1513.94 before; 5 OFV of headroom.
+    assert!(result.ofv < 1497.0, "GN OFV {} regressed toward the collapsed 1513.94", result.ofv);
+}
+
+/// #2974: on `pkpd_nonmem`, GN's exact total-derivative rows reach a lower OFV than the
+/// fixed-mode rows did (−60.097043 against −60.097016, Linux x86_64), but near the optimum
+/// each predicted decrease falls below the objective's re-solve noise, the ratio test rejects
+/// step after step and the radius collapses. #2738's rule refuses a small change at a collapsed
+/// radius, so the fit ran on to a degenerate-BHHH collapse and reported `converged: false`. The
+/// BHHH Newton decrement at that point (1.34e-4 OFV) shows nothing left to gain, so it now
+/// stops converged. Mutation: `gn_collapsed_stop_converged` always false -> `converged` false.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn gn_pkpd_nonmem_converges_at_its_optimum() {
+    let model = parse_model_file(Path::new("examples/pkpd_nonmem.ferx"))
+        .expect("pkpd_nonmem model must parse");
+    let population = read_nonmem_csv(Path::new("data/pkpd_nonmem.csv"), None, None)
+        .expect("pkpd_nonmem data must load");
+    let mut opts = FitOptions::default();
+    opts.method = EstimationMethod::FoceGn;
+    opts.run_covariance_step = false;
+    opts.verbose = false;
+    let result =
+        fit(&model, &population, &model.default_params, &opts).expect("GN fit must succeed");
+    eprintln!(
+        "[#2974] GN pkpd_nonmem: OFV {:.6}, converged {}, warnings {:?}",
+        result.ofv, result.converged, result.warnings
+    );
+    assert!(result.ofv.is_finite(), "OFV {}", result.ofv);
+    assert!(result.converged, "GN must report convergence at its optimum");
+    // At or below the fixed-mode rows' stop (−60.097016); 1e-5 is the last printed digit.
+    assert!(
+        result.ofv < -60.097016 + 1e-5,
+        "OFV {:.6} above the fixed-mode rows' −60.097016",
+        result.ofv
     );
 }

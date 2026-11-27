@@ -24,7 +24,7 @@
 //! ```
 //!
 //! with `cα = (α−k21)/(α−β)`, `cβ = (k21−β)/(α−β)`. Every term is exact; the walk is one
-//! function over [`PkNum`], so `T = f64` is the prediction and `T = Dual2`/`Dual1` its
+//! function over [`PkNum`], so `T = f64` is the prediction and `T = Dual2`/`Dual2` its
 //! sensitivities (`crate::sens::provider`), with no second copy of the formula.
 //!
 //! ## Domain — the one owner of "walk or twin"
@@ -41,6 +41,7 @@ use crate::pk::analytical_absorption::{
     windowed_tilted_term, IgAbsorption, TiltedAbsorption, TransitAbsorption,
 };
 use crate::pk::event_driven::{is_record, EventKind, EventSchedule};
+use crate::sens::num::BranchCmp::{Gt, Le, Lt};
 use crate::sens::num::PkNum;
 use crate::sens::propagate::{propagate_two_cpt_core_g, PkDual, TwoCptEigen};
 use crate::types::{CompiledModel, PkModel, PkParams, Subject};
@@ -107,42 +108,47 @@ pub(crate) enum WalkDomain {
 /// serves `NaN` from that interval on (#2134). A `NaN` `Q` is left to [`fastest_rate`],
 /// whose `NaN` macro-rates send the subject to the twin, which serves the same `NaN`.
 fn disposition_is_nan<T: PkNum>(two_cpt: bool, p: &PkDual<T>) -> bool {
-    p.cl.val().is_nan() || p.v.val().is_nan() || (two_cpt && p.v2.val().is_nan())
+    p.cl.br_is_nan() || p.v.br_is_nan() || (two_cpt && p.v2.br_is_nan())
 }
 
 /// A `NaN` in a dose's kernel parameters (`n`/`MTT`, `MAT`/`CV²`): the walk serves `NaN`
 /// from the first interval that evaluates the dose (#2134).
 fn kernel_is_nan<T: PkNum>(d: &AbsDose<T>) -> bool {
-    d.a.val().is_nan() || d.b.val().is_nan()
+    d.a.br_is_nan() || d.b.br_is_nan()
 }
 
 /// The MGF abscissa of one dose's kernel: `KTR = (n+1)/MTT` (transit) or
 /// `1/(2·MAT·CV²)` (IG). `None` for non-physical kernel parameters.
-fn abscissa(kernel: Kernel, a: f64, b: f64) -> Option<f64> {
+fn abscissa<T: PkNum>(kernel: Kernel, a: T, b: T) -> Option<T> {
+    use crate::sens::num::BranchCmp::{Ge, Gt};
+    let one = T::from_f64(1.0);
     match kernel {
-        Kernel::Transit => (a >= 0.0 && b > 0.0).then(|| (a + 1.0) / b),
-        Kernel::Ig => (a > 0.0 && b > 0.0).then(|| 1.0 / (2.0 * a * b)),
+        Kernel::Transit => (a.br_cmp_c(Ge, 0.0) && b.br_cmp_c(Gt, 0.0)).then(|| (a + one) / b),
+        Kernel::Ig => {
+            (a.br_cmp_c(Gt, 0.0) && b.br_cmp_c(Gt, 0.0)).then(|| one / (T::from_f64(2.0) * a * b))
+        }
     }
 }
 
 /// The largest disposition rate the tilting factorisation evaluates on an interval —
 /// `ke` (1-cpt) or `α` (2-cpt) — or the reason there is none.
-fn fastest_rate(two_cpt: bool, p: &PkDual<f64>) -> Result<f64, WalkDomain> {
-    if !(p.cl > 0.0 && p.v > 0.0) {
+fn fastest_rate<T: PkNum>(two_cpt: bool, p: &PkDual<T>) -> Result<T, WalkDomain> {
+    use crate::sens::num::BranchCmp::{Eq, Gt, Lt};
+    if !(p.cl.br_cmp_c(Gt, 0.0) && p.v.br_cmp_c(Gt, 0.0)) {
         return Err(WalkDomain::Invalid);
     }
     if !two_cpt {
         return Ok(p.cl / p.v);
     }
-    if !(p.v2 > 0.0) || p.q < 0.0 {
+    if !p.v2.br_cmp_c(Gt, 0.0) || p.q.br_cmp_c(Lt, 0.0) {
         return Err(WalkDomain::Invalid);
     }
-    if p.q == 0.0 {
+    if p.q.br_cmp_c(Eq, 0.0) {
         // A disconnected peripheral: valid, but outside the eigen-carry this walk uses.
         return Err(WalkDomain::Twin);
     }
-    let (alpha, beta, _) = crate::sens::two_cpt::macro_rates_g::<f64>(p.cl, p.v, p.q, p.v2);
-    if (alpha - beta).abs() < 1e-12 {
+    let (alpha, beta, _) = crate::sens::two_cpt::macro_rates_g::<T>(p.cl, p.v, p.q, p.v2);
+    if (alpha - beta).br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0) {
         return Err(WalkDomain::Twin);
     }
     Ok(alpha)
@@ -151,9 +157,7 @@ fn fastest_rate(two_cpt: bool, p: &PkDual<f64>) -> Result<f64, WalkDomain> {
 /// The parameters governing each event's interval: the record terminating it (#1073).
 /// `None` only for a timeline with no record at all.
 fn governing<'a, T: PkNum>(
-    schedule: &EventSchedule,
-    pk_at_dose: &'a [PkDual<T>],
-    pk_at_obs: &'a [PkDual<T>],
+    schedule: &EventSchedule, pk_at_dose: &'a [PkDual<T>], pk_at_obs: &'a [PkDual<T>],
     pk_at_pk_only: &'a [PkDual<T>],
 ) -> Vec<Option<&'a PkDual<T>>> {
     let rec = crate::dosing::governing_record_indices(schedule.events.len(), |i| {
@@ -180,18 +184,13 @@ fn governing<'a, T: PkNum>(
 /// event-driven and ODE engines. The one owner of the rule: [`walk_domain`] stops there,
 /// and [`absorption_walk_g`] serves `NaN` from there on, whatever the verdict before it.
 fn nan_onset<T: PkNum>(
-    schedule: &EventSchedule,
-    doses: &[AbsDose<T>],
-    gov: &[Option<&PkDual<T>>],
-    two_cpt: bool,
+    schedule: &EventSchedule, doses: &[AbsDose<T>], gov: &[Option<&PkDual<T>>], two_cpt: bool,
 ) -> Option<(usize, f64)> {
     let mut cur_t = schedule.events.first()?.time;
     for (i, ev) in schedule.events.iter().enumerate() {
         if ev.time > cur_t {
             let disp_nan = gov[i].is_some_and(|p| disposition_is_nan(two_cpt, p));
-            let open_nan = doses
-                .iter()
-                .any(|d| d.arrival.val() <= cur_t && kernel_is_nan(d));
+            let open_nan = doses.iter().any(|d| d.arrival.br_cmp_c(Le, cur_t) && kernel_is_nan(d));
             if disp_nan || open_nan {
                 return Some((i, cur_t));
             }
@@ -208,12 +207,8 @@ fn nan_onset<T: PkNum>(
 /// the interval's start — including doses long since absorbed, because the walk evaluates
 /// their (vanishing) window too, and the factorisation diverges regardless of its size.
 pub(crate) fn walk_domain<T: PkNum>(
-    pk_model: PkModel,
-    schedule: &EventSchedule,
-    doses: &[AbsDose<T>],
-    pk_at_dose: &[PkDual<T>],
-    pk_at_obs: &[PkDual<T>],
-    pk_at_pk_only: &[PkDual<T>],
+    pk_model: PkModel, schedule: &EventSchedule, doses: &[AbsDose<T>], pk_at_dose: &[PkDual<T>],
+    pk_at_obs: &[PkDual<T>], pk_at_pk_only: &[PkDual<T>],
 ) -> WalkDomain {
     let Some((kernel, two_cpt)) = kernel_of(pk_model) else {
         return WalkDomain::Twin;
@@ -225,10 +220,10 @@ pub(crate) fn walk_domain<T: PkNum>(
     let onset = nan_onset(schedule, doses, &gov, two_cpt);
     let mut verdict = WalkDomain::Walk;
     for d in doses {
-        if onset.is_some_and(|(_, t)| !(d.arrival.val() < t)) {
+        if onset.is_some_and(|(_, t)| !d.arrival.br_cmp_c(Lt, t)) {
             continue;
         }
-        if !kernel_is_nan(d) && abscissa(kernel, d.a.val(), d.b.val()).is_none() {
+        if !kernel_is_nan(d) && abscissa(kernel, d.a, d.b).is_none() {
             verdict = WalkDomain::Invalid;
         }
     }
@@ -250,18 +245,8 @@ pub(crate) fn walk_domain<T: PkNum>(
             let Some(p) = gov[i] else {
                 return WalkDomain::Twin;
             };
-            let open = doses.iter().filter(|d| d.arrival.val() <= cur_t);
-            let vals = PkDual {
-                cl: p.cl.val(),
-                v: p.v.val(),
-                q: p.q.val(),
-                v2: p.v2.val(),
-                ka: 0.0,
-                q3: 0.0,
-                v3: 0.0,
-                f: 0.0,
-            };
-            let rate = match fastest_rate(two_cpt, &vals) {
+            let open = doses.iter().filter(|d| d.arrival.br_cmp_c(Le, cur_t));
+            let rate = match fastest_rate(two_cpt, p) {
                 Ok(r) => Some(r),
                 Err(WalkDomain::Twin) => return WalkDomain::Twin,
                 Err(_) => {
@@ -271,8 +256,8 @@ pub(crate) fn walk_domain<T: PkNum>(
             };
             if let Some(r) = rate {
                 for d in open {
-                    if let Some(abs) = abscissa(kernel, d.a.val(), d.b.val()) {
-                        if !(r < abs) {
+                    if let Some(abs) = abscissa(kernel, d.a, d.b) {
+                        if !r.br_cmp(Lt, abs) {
                             return WalkDomain::Twin;
                         }
                     }
@@ -287,12 +272,7 @@ pub(crate) fn walk_domain<T: PkNum>(
 /// Add one dose's delivery over `[s0, s1]` to the state, at the interval's disposition.
 /// `t0`, `t1` are the window limits in the dose's own clock (`s − arrival`).
 fn add_window<T: PkNum, A: TiltedAbsorption<T>>(
-    abs: &A,
-    mass: T,
-    t0: T,
-    t1: T,
-    disp: &Disp<T>,
-    state: &mut [T],
+    abs: &A, mass: T, t0: T, t1: T, disp: &Disp<T>, state: &mut [T],
 ) {
     match *disp {
         Disp::One { ke } => {
@@ -324,11 +304,7 @@ fn undelivered<T: PkNum>(kernel: Kernel, d: &AbsDose<T>, t: f64) -> T {
     let zero = T::from_f64(0.0);
     let cdf = match kernel {
         Kernel::Transit => TransitAbsorption { n: d.a, mtt: d.b }.tilted_cdf(tau, zero),
-        Kernel::Ig => IgAbsorption {
-            mat: d.a,
-            lambda: d.a / d.b,
-        }
-        .tilted_cdf(tau, zero),
+        Kernel::Ig => IgAbsorption { mat: d.a, lambda: d.a / d.b }.tilted_cdf(tau, zero),
     };
     d.mass * (T::from_f64(1.0) - cdf)
 }
@@ -342,13 +318,8 @@ fn undelivered<T: PkNum>(kernel: Kernel, d: &AbsDose<T>, t: f64) -> T {
 /// model's `analytical_compartment_names`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn absorption_walk_g<T: PkNum>(
-    pk_model: PkModel,
-    schedule: &EventSchedule,
-    doses: &[AbsDose<T>],
-    pk_at_dose: &[PkDual<T>],
-    pk_at_obs: &[PkDual<T>],
-    pk_at_pk_only: &[PkDual<T>],
-    n_obs: usize,
+    pk_model: PkModel, schedule: &EventSchedule, doses: &[AbsDose<T>], pk_at_dose: &[PkDual<T>],
+    pk_at_obs: &[PkDual<T>], pk_at_pk_only: &[PkDual<T>], n_obs: usize,
     mut states: Option<&mut Vec<Vec<T>>>,
 ) -> Option<Vec<T>> {
     let (kernel, two_cpt) = kernel_of(pk_model)?;
@@ -372,14 +343,7 @@ pub(crate) fn absorption_walk_g<T: PkNum>(
     // tilting terms are not evaluated: their `mgf` `debug_assert` rejects a `NaN` rate
     // (#386). A `NaN` `V` on an observation is still read as `NaN` by the readout.
     let onset = nan_onset(schedule, doses, &gov, two_cpt).map(|(k, _)| k);
-    match walk_domain(
-        pk_model,
-        schedule,
-        doses,
-        pk_at_dose,
-        pk_at_obs,
-        pk_at_pk_only,
-    ) {
+    match walk_domain(pk_model, schedule, doses, pk_at_dose, pk_at_obs, pk_at_pk_only) {
         WalkDomain::Twin => return None,
         WalkDomain::Invalid => {
             // The `0` penalty for a non-physical parameter before the onset; a `NaN`
@@ -411,13 +375,7 @@ pub(crate) fn absorption_walk_g<T: PkNum>(
             let dt = T::from_f64(ev.time - cur_t);
             let disp = if two_cpt {
                 let (alpha, beta, k21) = crate::sens::two_cpt::macro_rates_g(p.cl, p.v, p.q, p.v2);
-                let e = TwoCptEigen {
-                    alpha,
-                    beta,
-                    k10: p.cl / p.v,
-                    k12: p.q / p.v,
-                    k21,
-                };
+                let e = TwoCptEigen { alpha, beta, k10: p.cl / p.v, k12: p.q / p.v, k21 };
                 propagate_two_cpt_core_g(&mut state, dt, &e, zero, zero);
                 Disp::Two(e)
             } else {
@@ -437,10 +395,7 @@ pub(crate) fn absorption_walk_g<T: PkNum>(
                         add_window(&abs, d.mass, t0, t1, &disp, &mut state);
                     }
                     Kernel::Ig => {
-                        let abs = IgAbsorption {
-                            mat: d.a,
-                            lambda: d.a / d.b,
-                        };
+                        let abs = IgAbsorption { mat: d.a, lambda: d.a / d.b };
                         add_window(&abs, d.mass, t0, t1, &disp, &mut state);
                     }
                 }
@@ -453,7 +408,7 @@ pub(crate) fn absorption_walk_g<T: PkNum>(
                 let p = pk_now.expect("an observation is a record");
                 // A `NaN` volume is kept, as in `central_concentration_g` (#2039, #2134).
                 let per_volume = |amount: T, vol: T| {
-                    if vol.val() > 0.0 || vol.val().is_nan() {
+                    if vol.br_cmp_c(Gt, 0.0) || vol.br_is_nan() {
                         amount / vol
                     } else {
                         zero
@@ -461,7 +416,7 @@ pub(crate) fn absorption_walk_g<T: PkNum>(
                 };
                 let conc = per_volume(state[0], p.v);
                 // `conc < 0` is false for `NaN`, which is kept rather than floored to 0.
-                preds[ev.orig_idx] = if conc.val() < 0.0 { zero } else { conc };
+                preds[ev.orig_idx] = T::select_if(Lt, conc, zero, zero, conc);
                 if let Some(s) = states.as_deref_mut() {
                     // The analytical state convention (`single_dose_states`): the kernel
                     // `depot` as an amount, central and peripheral as concentrations.
@@ -480,10 +435,8 @@ pub(crate) fn absorption_walk_g<T: PkNum>(
                         vec![depot, conc]
                     };
                     // Floored like `analytical_state_at_times` (a `NaN` is kept).
-                    s[ev.orig_idx] = row
-                        .into_iter()
-                        .map(|x| if x.val() < 0.0 { zero } else { x })
-                        .collect();
+                    s[ev.orig_idx] =
+                        row.into_iter().map(|x| T::select_if(Lt, x, zero, zero, x)).collect();
                 }
             }
             EventKind::DoseRecord | EventKind::PkOnly => {}
@@ -509,15 +462,9 @@ pub(crate) fn absorption_walk_g<T: PkNum>(
 /// sends the subject to finite differences rather than to a wrong jet.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn closed_form_sens_walk_g<T: PkNum>(
-    pk_model: PkModel,
-    subject: &Subject,
-    schedule: &EventSchedule,
-    eff_doses: &[crate::types::DoseEvent],
-    dose_lag_dual: &[T],
-    dose_inf_dual: &[Option<(T, T)>],
-    pk_at_dose: &[PkDual<T>],
-    pk_at_obs: &[PkDual<T>],
-    pk_at_pk_only: &[PkDual<T>],
+    pk_model: PkModel, subject: &Subject, schedule: &EventSchedule,
+    eff_doses: &[crate::types::DoseEvent], dose_lag_dual: &[T], dose_inf_dual: &[Option<(T, T)>],
+    pk_at_dose: &[PkDual<T>], pk_at_obs: &[PkDual<T>], pk_at_pk_only: &[PkDual<T>],
     slot_dual: &dyn Fn(usize, usize) -> T,
 ) -> Option<Vec<T>> {
     use crate::types::{PK_IDX_CV2, PK_IDX_MAT, PK_IDX_MTT, PK_IDX_N};
@@ -581,7 +528,8 @@ pub(crate) fn closed_form_sens_walk_g<T: PkNum>(
 ///
 /// The last clause keeps the twin wherever the walk's **gradient** would not be analytic
 /// ([`crate::sens::provider::absorption_walk_sens_in_scope`]): the twin's ODE provider serves
-/// a wider scope (96 stacked IOV axes against the dual walk's 24), and the walk must not
+/// a wider scope (uncapped stacked IOV axes, `sens/ode_adjoint.rs`, against the dual
+/// walk's 24), and the walk must not
 /// trade a subject's analytic gradient for finite differences. Prediction and gradient read
 /// this one predicate, so they stay on the same engine.
 pub(crate) fn walk_eligible(model: &CompiledModel, subject: &Subject) -> bool {
@@ -599,45 +547,26 @@ pub(crate) fn walk_eligible(model: &CompiledModel, subject: &Subject) -> bool {
 
 /// The disposition slots of a `PkParams` as the walk's `f64` [`PkDual`].
 pub(crate) fn disp_f64(p: &PkParams) -> PkDual<f64> {
-    PkDual {
-        cl: p.cl(),
-        v: p.v(),
-        q: p.q(),
-        v2: p.v2(),
-        ka: 0.0,
-        q3: 0.0,
-        v3: 0.0,
-        f: p.f_bio(),
-    }
+    PkDual { cl: p.cl(), v: p.v(), q: p.q(), v2: p.v2(), ka: 0.0, q3: 0.0, v3: 0.0, f: p.f_bio() }
 }
 
 /// The dose-record attributes of `subject.doses[k]` as the walk's `f64` [`AbsDose`].
 pub(crate) fn dose_f64(
-    pk_model: PkModel,
-    subject: &Subject,
-    k: usize,
-    p: &PkParams,
+    pk_model: PkModel, subject: &Subject, k: usize, p: &PkParams,
 ) -> AbsDose<f64> {
     let (a, b) = match kernel_of(pk_model) {
         Some((Kernel::Ig, _)) => (p.mat(), p.cv2()),
         _ => (p.n_transit(), p.mtt()),
     };
     let d = &subject.doses[k];
-    AbsDose {
-        arrival: d.time + p.lagtime(),
-        mass: p.bioavailable_amount(d.amt),
-        a,
-        b,
-    }
+    AbsDose { arrival: d.time + p.lagtime(), mass: p.bioavailable_amount(d.amt), a, b }
 }
 
 /// The event schedule the walk runs on: the subject's timeline with each dose's arrival at
 /// its own record's lagtime. Transit/IG doses are boluses (infusions are routed away), so
 /// the schedule's infusion bounds are trivial.
 pub(crate) fn walk_schedule(
-    subject: &Subject,
-    pk_model: PkModel,
-    pk_at_dose: &[PkParams],
+    subject: &Subject, pk_model: PkModel, pk_at_dose: &[PkParams],
 ) -> EventSchedule {
     let lags: Vec<f64> = pk_at_dose.iter().map(|p| p.lagtime()).collect();
     EventSchedule::for_subject(subject, pk_model, &subject.doses, &lags)
@@ -653,10 +582,7 @@ struct F64Inputs {
 }
 
 fn f64_inputs(
-    pk_model: PkModel,
-    subject: &Subject,
-    pk_at_dose: &[PkParams],
-    pk_at_obs: &[PkParams],
+    pk_model: PkModel, subject: &Subject, pk_at_dose: &[PkParams], pk_at_obs: &[PkParams],
     pk_at_pk_only: &[PkParams],
 ) -> F64Inputs {
     F64Inputs {
@@ -676,32 +602,19 @@ fn f64_inputs(
 /// the walk serve this subject (in domain, or non-physical — both answered by the walk) or
 /// must the twin? The [`walk_domain`] verdict, nothing else.
 pub(crate) fn walk_serves(
-    pk_model: PkModel,
-    subject: &Subject,
-    pk_at_dose: &[PkParams],
-    pk_at_obs: &[PkParams],
+    pk_model: PkModel, subject: &Subject, pk_at_dose: &[PkParams], pk_at_obs: &[PkParams],
     pk_at_pk_only: &[PkParams],
 ) -> bool {
     let x = f64_inputs(pk_model, subject, pk_at_dose, pk_at_obs, pk_at_pk_only);
-    walk_domain(
-        pk_model,
-        &x.schedule,
-        &x.doses,
-        &x.dose_disp,
-        &x.obs_disp,
-        &x.only_disp,
-    ) != WalkDomain::Twin
+    walk_domain(pk_model, &x.schedule, &x.doses, &x.dose_disp, &x.obs_disp, &x.only_disp)
+        != WalkDomain::Twin
 }
 
 /// The value path: predictions (and optionally states) for an eligible subject from its
 /// per-event `f64` parameters, or `None` for the twin.
 pub(crate) fn absorption_walk_predictions(
-    pk_model: PkModel,
-    subject: &Subject,
-    pk_at_dose: &[PkParams],
-    pk_at_obs: &[PkParams],
-    pk_at_pk_only: &[PkParams],
-    states: Option<&mut Vec<Vec<f64>>>,
+    pk_model: PkModel, subject: &Subject, pk_at_dose: &[PkParams], pk_at_obs: &[PkParams],
+    pk_at_pk_only: &[PkParams], states: Option<&mut Vec<Vec<f64>>>,
 ) -> Option<Vec<f64>> {
     let x = f64_inputs(pk_model, subject, pk_at_dose, pk_at_obs, pk_at_pk_only);
     absorption_walk_g(

@@ -56,8 +56,8 @@ use nalgebra::{DMatrix, DVector};
 /// reported θ / Ω / σ / Ω_IOV / ρ under `model`; a fit whose estimates were edited
 /// after the fit, or a model of the same packed length with a different layout, is
 /// evaluated at the reported estimates instead. A fit with no vector — SAEM /
-/// importance-sampling / Bayes, a fit built in R, a bundle saved before #1815 or
-/// written by ferx-r — takes that re-decomposition fallback too.
+/// importance-sampling / Bayes, a fit built in R — takes that re-decomposition fallback
+/// too.
 ///
 /// The step starts from the EBEs the fit reports, which are the ones the inline step
 /// was handed — not always a cold solve: when the fit's final cold re-solve scored
@@ -67,11 +67,8 @@ use nalgebra::{DMatrix, DVector};
 /// an inline step — FOCE, FOCEI, Laplace, `gn`, `gn_hybrid`, SAEM, IMP, IMPMAP and VI —
 /// is repeated **bit for bit**, in memory and reloaded from a bundle `save_fit` wrote,
 /// which stores the EBEs exactly (#1847). So is a fit with a `profile`d level block,
-/// whose step re-profiles the levels from the reported estimates (#2173). A bundle saved
-/// before #1847 stored them to six decimals: such a reloaded fit runs from the cold
-/// solve, as it always did, which repeats FOCE / FOCEI / `gn_hybrid` exactly and the
-/// warm-started engines to finite-difference noise (about 1e-7 relative on the SEs).
-/// Bayes has no inline step to repeat.
+/// whose step re-profiles the levels from the reported estimates (#2173). Bayes has no
+/// inline step to repeat.
 ///
 /// # Failure semantics
 ///
@@ -116,11 +113,10 @@ use nalgebra::{DMatrix, DVector};
 ///   is by value, as in [`run_sir`](crate::run_sir): an explicit default
 ///   (`inner_optimizer = Auto` on a fit recorded `lbfgs`) cannot be told from an unset one
 ///   and yields to the record; to override with a default value, clear or edit
-///   `fit.scoring_settings` first. A fit without that record (a `.fitrx` written before
-///   #426) falls back to `fit.sir_settings.scoring`, then to `options` as given. The EBEs
-///   the step starts from are not among these settings: they are the fit's own (to within
-///   the rounding of a bundle saved before #1847), whatever the inner settings say (#2026,
-///   #1847). A non-default
+///   `fit.scoring_settings` first. A fit without that record falls back to
+///   `fit.sir_settings.scoring`, then to `options` as given. The EBEs the step starts from
+///   are not among these settings: they are the fit's own, whatever the inner settings say
+///   (#2026, #1847). A non-default
 ///   `inner_maxiter` / `inner_tol` / `inner_restarts` changes the cold re-solve they are
 ///   compared against, which can only move the start onto the fit's EBEs, and it changes
 ///   the reconvergence at every FD point; it does not change the central EBEs at which
@@ -136,9 +132,7 @@ use nalgebra::{DMatrix, DVector};
 ///   prepared as `fit()` prepared it — occasions derived under the fit's recorded rule
 ///   (`fit.iov_occasion`), DV log-transformed for a `log(DV) ~ …` model (#1783).
 pub fn run_covariance(
-    fit: &FitResult,
-    model: Option<&CompiledModel>,
-    population: Option<&Population>,
+    fit: &FitResult, model: Option<&CompiledModel>, population: Option<&Population>,
     options: &FitOptions,
 ) -> Result<FitResult, crate::diagnostics::EngineError> {
     crate::estimation::seqmap::refuse_posthoc_on_seqmap(fit, "run_covariance")?;
@@ -159,15 +153,11 @@ pub fn run_covariance(
     // file's. #426: the scope carries this call's `inner_optimizer` / `ebe_warm_start` the
     // same way, so the reconverged EBEs use the resolved inner solver — the same source as
     // `inner_maxiter` / `inner_tol` — and not whatever another fit in the process last set.
-    crate::api::with_fit_scope(options, || {
-        run_covariance_scoped(fit, model, population, options)
-    })?
+    crate::pool::with_fit_scope(options, || run_covariance_scoped(fit, model, population, options))?
 }
 
 fn run_covariance_scoped(
-    fit: &FitResult,
-    model: Option<&CompiledModel>,
-    population: Option<&Population>,
+    fit: &FitResult, model: Option<&CompiledModel>, population: Option<&Population>,
     options: &FitOptions,
 ) -> Result<FitResult, crate::diagnostics::EngineError> {
     // Input resolution mirrors `run_sir` exactly: stale-input errors win over
@@ -187,33 +177,44 @@ fn run_covariance_scoped(
     )?;
     let model_ref = inputs.model();
     let pop_ref = inputs.population();
+    // The plans' keys read these fingerprints; the plans leave with the call.
+    let _prints = crate::parser::model_parser::rhs_regcode::kernel_jit::register(
+        model_ref,
+        &pop_ref.subjects,
+    );
 
     // This entry point re-runs the inner loop (EBEs → the prediction walk), so
     // it needs the same dose-compartment precondition `fit()` enforces (#375) —
     // otherwise a caller-supplied population with an unroutable dose aborts the
     // process from inside the walk, from a `Result`-returning API. Matches the
     // `Result` form every other entry point uses (#898).
-    crate::diagnostics::first_error(&crate::api::check_dose_compartments(model_ref, pop_ref))?;
+    crate::diagnostics::first_error(&crate::model_checks::check_dose_compartments(
+        model_ref, pop_ref,
+    ))?;
     // …and the endpoint-routing precondition (#1199), as `fit()` enforces it: a
     // population read model-blind carries a joint model's event rows as Gaussian
     // observations, and the covariance step would be taken on the Gaussian half of
     // the likelihood. The re-read above is routed; this covers a supplied population.
-    crate::diagnostics::first_error(&crate::api::check_endpoint_routing(
+    crate::diagnostics::first_error(&crate::model_checks::check_endpoint_routing(
         model_ref, pop_ref, true,
     ))?;
     // A caller's `ode_method = Linear` asserts the exact path, as it does for `fit()` (#852).
-    crate::diagnostics::first_error(&crate::api::check_ode_method_linear(model_ref, options))
-        .map_err(|e| e.in_context("run_covariance"))?;
+    crate::diagnostics::first_error(&crate::model_checks::check_ode_method_linear(
+        model_ref, options,
+    ))
+    .map_err(|e| e.in_context("run_covariance"))?;
     // A drug-driven CTMM generator reading a TIME-dependent disposition is scored under a
     // frozen TIME=0 `[odes]` solve (#1918). `fit()` refuses it; a fit from before that
     // refusal, or a caller-supplied `FitResult`, must not have it re-scored here.
     #[cfg(feature = "markov")]
-    crate::diagnostics::first_error(&crate::api::check_ctmm_time_dependent_pk_diags(model_ref))?;
+    crate::diagnostics::first_error(&crate::model_checks::check_ctmm_time_dependent_pk_diags(
+        model_ref,
+    ))?;
     // …and the data-dependent covariate axis of the same freeze (#1854): a time-varying
     // covariate on an endpoint read at the baseline snapshot — for a drug-driven CTMM, one
     // reaching the disposition its `[odes]` solve integrates. `fit()` refuses it (#741).
     #[cfg(feature = "survival")]
-    crate::diagnostics::first_error(&crate::api::check_survival_tv_covariates(
+    crate::diagnostics::first_error(&crate::model_checks::check_survival_tv_covariates(
         model_ref, pop_ref,
     ))?;
 
@@ -226,7 +227,7 @@ fn run_covariance_scoped(
 
     // --- Sanity-check dimensions ------------------------------------------
     if !fit.subjects.is_empty() && fit.subjects[0].eta.len() != model_ref.n_eta {
-        return Err(crate::api::fit_input_model(format!(
+        return Err(crate::entry_refusals::fit_input_model(format!(
             "fit.subjects[0] has eta dim {} but model has n_eta = {}. \
              Subject EBEs are inconsistent with the supplied model.",
             fit.subjects[0].eta.len(),
@@ -286,6 +287,8 @@ fn run_covariance_scoped(
             warnings: new_warnings,
             sir_fallback_proposal: _,
             method: covariance_method,
+            newton_decrement,
+            non_stationary_optimum,
         },
         resolved,
     ) = crate::estimation::profile::replay_covariance(
@@ -317,6 +320,7 @@ fn run_covariance_scoped(
         extract_standard_errors(&covariance_matrix, &params);
     let se_residual_correlations =
         crate::api::extract_residual_correlation_se(&covariance_matrix, &params);
+    let se_mixture_overrides = crate::api::extract_mixture_override_se(&covariance_matrix, &params);
     let (cov_eigenvalues, cov_condition_number) = cov_diagnostics(covariance_matrix.as_ref());
     // Bayesian fits never run a Hessian covariance step; guard so a covariance
     // request against a Bayesian fit reports NotRequested rather than Failed.
@@ -333,6 +337,7 @@ fn run_covariance_scoped(
     out.se_sigma = se_sigma;
     out.se_kappa = se_kappa;
     out.se_residual_correlations = se_residual_correlations;
+    out.se_mixture_overrides = se_mixture_overrides;
     out.cov_eigenvalues = cov_eigenvalues;
     out.cov_condition_number = cov_condition_number;
     // #1382: overwrite, never merge. `out` is a clone of the incoming fit, so a
@@ -358,20 +363,46 @@ fn run_covariance_scoped(
     // `high_correlation`) are also stale after a re-run, but `run_covariance` does
     // not re-derive them at all; refreshing those is `fit_inner`'s postfit pass and
     // a separate change.
-    out.warnings.retain(|w| !is_covariance_step_warning(w));
+    //
+    // #2785: `W_NON_STATIONARY_OPTIMUM` is filed under `convergence`, not as a
+    // covariance-step code, but it is a finding of the replaced step all the same, so it
+    // goes with them. A step that finds the estimate non-stationary demotes the fit as the
+    // inline one would; one that finds it stationary does not promote it — `converged`
+    // carries the optimizer's other verdicts, which this call does not revisit.
+    out.warnings.retain(|w| {
+        !is_covariance_step_warning(w)
+            && !w.contains(crate::estimation::cov_diagnostics::NON_STATIONARY_OPTIMUM_TOKEN)
+    });
     out.warnings.extend(new_warnings);
+    out.newton_decrement = newton_decrement;
+    crate::estimation::covariance::demote_non_stationary_optimum(
+        non_stationary_optimum,
+        &mut out.converged,
+        &mut out.warnings,
+    );
     out.warnings.extend(resolved_warning);
-    out.warnings
-        .extend(crate::api::rsr_one_subject_levels_warning(
-            model_ref,
-            pop_ref,
-            out.covariance_method,
-        ));
+    out.warnings.extend(crate::levels::rsr_one_subject_levels_warning(
+        model_ref,
+        pop_ref,
+        out.covariance_method,
+    ));
     // The levels the replayed step held on their bound (#2112), and their warning: the
     // incoming fit's describe a step this call replaced.
     crate::api::refresh_profiled_bound_report(model_ref, pop_ref, &params, held_at_bound, &mut out);
+    // The guard warning's SE sentence and `held_at_bound` (#2797), from this step's matrix.
+    crate::api::refresh_held_at_bound_report(&params, &mut out);
+    // After the report above: the levels it lists are held too.
+    out.cov_fixed = crate::estimation::parameterization::cov_fixed_mask(&params, &out);
     crate::estimation::fit_inputs::note_unrecorded_fd_route(fit, model_ref, &mut out.warnings);
     inputs.note_warnings(&mut out.warnings);
+    // Subjects whose compiled plan failed in this step and took finite differences (#2786);
+    // the scope's failures leave with `_prints`, so this reads them first.
+    crate::api::postfit::refresh_plan_fd_fallback(
+        model_ref,
+        pop_ref,
+        "the covariance step",
+        &mut out,
+    );
     // Rebuild so the machine-readable payloads agree with the fields above: the
     // entries are keyed by message, so the surviving native ones are preserved and
     // the new covariance warnings get `details` sourced from the *refreshed*
@@ -380,18 +411,6 @@ fn run_covariance_scoped(
     crate::api::rebuild_warnings_structured(&mut out);
     Ok(out)
 }
-
-/// Absolute agreement within which EBEs read from a **six-decimal** `.fitrx` bundle are
-/// taken to be the cold solve's. Before #1847 the bundle wrote EBEs and κ̂ at six decimals,
-/// so such a reloaded fit's EBEs sit within 5e-7 of the values the fit held; twice that
-/// leaves headroom for the decimal round-trip. A fit that reported a non-cold candidate
-/// differs from the cold solve by far more on some subject — the solve it beat is a
-/// different local minimum — so the band does not mistake one for the other (#2026).
-///
-/// Every other fit is compared bit for bit: its EBEs are the ones the fit held, and the
-/// warm-started EBEs of Gauss–Newton, SAEM, IMP, IMPMAP and VI sit inside this band
-/// without being the cold solve (#1847).
-const LEGACY_REPORTED_EBE_TOL: f64 = 1e-6;
 
 /// The `(eta_hats, h_matrices, kappas)` the covariance step runs from: the EBEs the fit
 /// reports, which are the ones its inline covariance step was handed (#2026).
@@ -413,13 +432,6 @@ const LEGACY_REPORTED_EBE_TOL: f64 = 1e-6;
 /// about 1e-7, not bit for bit, so these engines take the reported branch and repeat their
 /// inline step exactly (#1847).
 ///
-/// A bundle written before #1847 stored EBEs and κ̂ at six decimals, so its EBEs are never
-/// bit-equal to anything the fit held. When every reported value has that spelling
-/// (`written_at_six_decimals`), the comparison widens to [`LEGACY_REPORTED_EBE_TOL`] and
-/// such a reloaded fit runs from the cold solve, as it did before; a non-cold candidate is
-/// still told apart, and runs from its rounded EBEs, close to the inline result but not
-/// bit-identical to it.
-///
 /// A `[mixture]` fit keeps the cold triple, and the guard only saves work: the mixture
 /// step reads none of the three. Its `r` stencil and base point score the K-fold
 /// `mixture_ofv`, which solves each class's modes itself (`compute_covariance_for`), and
@@ -428,14 +440,11 @@ const LEGACY_REPORTED_EBE_TOL: f64 = 1e-6;
 /// and no covariance can tell whether it is there: that removing it leaves the mixture
 /// rows of `tests/sir_scores_fitted_marginal.rs` green is by construction, not a gap.
 fn reported_ebe_inputs(
-    fit: &FitResult,
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
+    fit: &FitResult, model: &CompiledModel, population: &Population, params: &ModelParameters,
     options: &FitOptions,
 ) -> (Vec<DVector<f64>>, Vec<DMatrix<f64>>, Vec<Vec<DVector<f64>>>) {
     use crate::estimation::inner_optimizer::{
-        ebe_h_matrices_at, run_inner_loop_warm_seeded, InnerHessianSeed,
+        ebe_h_matrices_at, run_inner_loop_warm_seeded, InnerHessianSeed, PrevEtas,
     };
 
     let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
@@ -455,6 +464,7 @@ fn reported_ebe_inputs(
         options.inner_restarts,
         InnerHessianSeed::for_options(options),
         options,
+        PrevEtas::Placeholder,
     );
 
     let reported: Vec<DVector<f64>> = fit.subjects.iter().map(|s| s.eta.clone()).collect();
@@ -477,16 +487,8 @@ fn reported_ebe_inputs(
             .zip(&cold_kappas)
             .all(|(r, c)| r.len() == c.len() && r.iter().all(|k| k.len() == model.n_kappa));
     let agrees = || {
-        let tol = if written_at_six_decimals(&reported, &reported_kappas) {
-            LEGACY_REPORTED_EBE_TOL
-        } else {
-            0.0
-        };
-        reported_matches(&reported, &cold_ehs, tol)
-            && reported_kappas
-                .iter()
-                .zip(&cold_kappas)
-                .all(|(r, c)| reported_matches(r, c, tol))
+        reported_matches(&reported, &cold_ehs)
+            && reported_kappas.iter().zip(&cold_kappas).all(|(r, c)| reported_matches(r, c))
     };
     if params.mixture.is_some() || !comparable || agrees() {
         return (cold_ehs, cold_hms, cold_kappas);
@@ -495,36 +497,15 @@ fn reported_ebe_inputs(
     (reported, h_matrices, reported_kappas)
 }
 
-/// Do two per-subject (or per-occasion) EBE lists agree within `tol`? At `tol = 0` that is
-/// bit equality (`+0` and `-0` aside, which start the step identically). A length mismatch
-/// is not agreement, and a `NaN` on either side fails the comparison.
-fn reported_matches(reported: &[DVector<f64>], cold: &[DVector<f64>], tol: f64) -> bool {
+/// Do two per-subject (or per-occasion) EBE lists agree bit for bit (`+0` and `-0` aside,
+/// which start the step identically)? A length mismatch is not agreement, and a `NaN` on
+/// either side fails the comparison.
+fn reported_matches(reported: &[DVector<f64>], cold: &[DVector<f64>]) -> bool {
     reported.len() == cold.len()
-        && reported.iter().zip(cold).all(|(r, c)| {
-            r.len() == c.len() && r.iter().zip(c.iter()).all(|(a, b)| (a - b).abs() <= tol)
-        })
-}
-
-/// Is every reported η̂ and κ̂ a value a six-decimal `.fitrx` bundle could have written —
-/// the double nearest some `x.xxxxxx`? A bundle saved before #1847 wrote them that way
-/// (`{:.6}`), and so does nothing else: a full-precision EBE is such a value with odds of
-/// about one in 1e10, a fit holds one such value per subject and random effect, and all of
-/// them must have the spelling. A false positive costs nothing beyond the improvement: it
-/// falls back to the pre-#1847 band. Re-saving a reloaded old fit keeps the spelling, since
-/// the exact write gives back the value it was handed. The lone
-/// exception is an EBE that is exactly zero, which carries no information either way; a fit
-/// whose EBEs are all zero is compared within the band, as every fit was before #1847.
-///
-/// The spelling is read off the values rather than off a marker, so it covers every
-/// producer of such EBEs without a new field: a pre-#1847 bundle, and a ferx-r fit
-/// object rebuilt from one.
-fn written_at_six_decimals(reported: &[DVector<f64>], kappas: &[Vec<DVector<f64>>]) -> bool {
-    let six = |x: &f64| {
-        format!("{x:.6}")
-            .parse::<f64>()
-            .is_ok_and(|y| y.to_bits() == x.to_bits())
-    };
-    reported.iter().all(|e| e.iter().all(six)) && kappas.iter().flatten().all(|k| k.iter().all(six))
+        && reported
+            .iter()
+            .zip(cold)
+            .all(|(r, c)| r.len() == c.len() && r.iter().zip(c.iter()).all(|(a, b)| a == b))
 }
 
 /// Does this warning describe the covariance step itself — the step
@@ -614,9 +595,7 @@ mod tests {
     /// produce a matrix. The warfarin FD cov step is occasionally FD-unstable;
     /// the parity assertions require a non-None reference matrix.
     fn fit_with_cov_or_skip(
-        model_path: &str,
-        data_path: &str,
-        opts: FitOptions,
+        model_path: &str, data_path: &str, opts: FitOptions,
     ) -> Option<FitResult> {
         let fit = fit_from_files(model_path, Some(data_path), None, Some(opts))
             .expect("fit must converge");
@@ -690,20 +669,14 @@ mod tests {
             return;
         }
         // The whole point of the IOV variant: se_kappa must actually be exercised.
-        assert!(
-            fit_a.se_kappa.is_some(),
-            "inline IOV cov step must populate se_kappa"
-        );
+        assert!(fit_a.se_kappa.is_some(), "inline IOV cov step must populate se_kappa");
 
         // Fit B: identical settings, no inline covariance step.
         let fit_b = fit(
             &model,
             &pop,
             &model.default_params,
-            &FitOptions {
-                run_covariance_step: false,
-                ..opts.clone()
-            },
+            &FitOptions { run_covariance_step: false, ..opts.clone() },
         )
         .expect("iov fit B converges");
         assert!(
@@ -723,16 +696,11 @@ mod tests {
 
         assert_eq!(out.covariance_status, CovarianceStatus::Computed);
         let cov_ref = fit_a.covariance_matrix.as_ref().unwrap();
-        let cov_new = out
-            .covariance_matrix
-            .as_ref()
-            .expect("run_covariance populated covariance_matrix");
+        let cov_new =
+            out.covariance_matrix.as_ref().expect("run_covariance populated covariance_matrix");
         assert_eq!(cov_ref.shape(), cov_new.shape());
-        let max_abs_diff = cov_ref
-            .iter()
-            .zip(cov_new.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
+        let max_abs_diff =
+            cov_ref.iter().zip(cov_new.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
         assert!(
             max_abs_diff < 1e-12,
             "IOV run_covariance matrix diverged from inline cov (max abs diff {max_abs_diff})"
@@ -780,10 +748,7 @@ mod tests {
         };
 
         // Fit B: identical settings but no inline covariance step.
-        let opts_no_cov = FitOptions {
-            run_covariance_step: false,
-            ..opts.clone()
-        };
+        let opts_no_cov = FitOptions { run_covariance_step: false, ..opts.clone() };
         let fit_b = fit_from_files(
             model_path.to_str().unwrap(),
             Some(data_path.to_str().unwrap()),
@@ -800,16 +765,11 @@ mod tests {
 
         assert_eq!(out.covariance_status, CovarianceStatus::Computed);
         let cov_ref = fit_a.covariance_matrix.as_ref().unwrap();
-        let cov_new = out
-            .covariance_matrix
-            .as_ref()
-            .expect("run_covariance populated covariance_matrix");
+        let cov_new =
+            out.covariance_matrix.as_ref().expect("run_covariance populated covariance_matrix");
         assert_eq!(cov_ref.shape(), cov_new.shape());
-        let max_abs_diff = cov_ref
-            .iter()
-            .zip(cov_new.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
+        let max_abs_diff =
+            cov_ref.iter().zip(cov_new.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
         // `run_covariance` reuses the optimizer's exact packed vector
         // (`fit.packed_estimate`) to rebuild the parameters, so its `OmegaMatrix`
         // `Ω⁻¹` / `log|Ω|` are built from the same Cholesky factor `L` the inline
@@ -875,10 +835,7 @@ mod tests {
             model_path.to_str().unwrap(),
             Some(data_path.to_str().unwrap()),
             None,
-            Some(FitOptions {
-                run_covariance_step: false,
-                ..opts.clone()
-            }),
+            Some(FitOptions { run_covariance_step: false, ..opts.clone() }),
         )
         .expect("fit must converge");
 
@@ -908,11 +865,8 @@ mod tests {
         // Loose agreement with the inline step: the re-decomposition divergence is
         // ~0.1 here, so this only guards against gross regressions, not the
         // bit-for-bit exactness the reuse arm provides.
-        let max_abs_diff = cov_ref
-            .iter()
-            .zip(cov_new.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
+        let max_abs_diff =
+            cov_ref.iter().zip(cov_new.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
         assert!(
             max_abs_diff < 0.5,
             "fallback run_covariance grossly diverged from inline cov (max abs diff {max_abs_diff})"
@@ -950,10 +904,7 @@ mod tests {
             model_path.to_str().unwrap(),
             Some(data_path.to_str().unwrap()),
             None,
-            Some(FitOptions {
-                run_covariance_step: false,
-                ..quick_opts()
-            }),
+            Some(FitOptions { run_covariance_step: false, ..quick_opts() }),
         )
         .expect("fit must converge on the renamed dataset");
 
@@ -980,26 +931,17 @@ mod tests {
             model_path.to_str().unwrap(),
             Some(data_path.to_str().unwrap()),
             None,
-            Some(FitOptions {
-                run_covariance_step: false,
-                ..quick_opts()
-            }),
+            Some(FitOptions { run_covariance_step: false, ..quick_opts() }),
         )
         .expect("fit must converge");
 
-        let bad_opts = FitOptions {
-            fd_hessian_step: -1.0,
-            ..quick_opts()
-        };
+        let bad_opts = FitOptions { fd_hessian_step: -1.0, ..quick_opts() };
         let n_warn_before = fit.warnings.len();
         let out =
             run_covariance(&fit, None, None, &bad_opts).expect("failed cov step is Ok, not Err");
         assert!(out.covariance_matrix.is_none());
         assert_eq!(out.covariance_status, CovarianceStatus::Failed);
-        assert!(
-            out.warnings.len() > n_warn_before,
-            "a diagnostic warning must be appended"
-        );
+        assert!(out.warnings.len() > n_warn_before, "a diagnostic warning must be appended");
         assert!(
             out.warnings.iter().any(|w| w.contains("fd_hessian_step")),
             "warning should name fd_hessian_step, got: {:?}",
@@ -1021,10 +963,7 @@ mod tests {
         )
         .expect("fit must converge");
 
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&model_path)
-            .unwrap();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&model_path).unwrap();
         writeln!(f, "  ").unwrap();
         drop(f);
 
@@ -1050,10 +989,7 @@ mod tests {
         )
         .expect("fit must converge");
 
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&data_path)
-            .unwrap();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&data_path).unwrap();
         writeln!(f, "# tampered").unwrap();
         drop(f);
 
@@ -1083,10 +1019,7 @@ mod tests {
         .expect("fit must converge");
 
         {
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&model_path)
-                .unwrap();
+            let mut f = std::fs::OpenOptions::new().append(true).open(&model_path).unwrap();
             writeln!(f, "# tampered").unwrap();
         }
 
@@ -1154,10 +1087,7 @@ mod tests {
         ))
         .expect("parse warfarin_iov.ferx")
         .model;
-        assert!(
-            iov_model.n_kappa > 0,
-            "warfarin_iov.ferx must declare kappa"
-        );
+        assert!(iov_model.n_kappa > 0, "warfarin_iov.ferx must declare kappa");
 
         let err = run_covariance(&fit, Some(&iov_model), None, &quick_opts()).unwrap_err();
         assert!(
@@ -1183,13 +1113,8 @@ mod from_fit_bindings {
     }
 
     fn oracle(c: &Case) -> FitResult {
-        run_covariance(
-            &c.fit,
-            Some(&c.prep.parsed.model),
-            Some(&c.prep.population),
-            &c.opts,
-        )
-        .expect("the oracle runs")
+        run_covariance(&c.fit, Some(&c.prep.parsed.model), Some(&c.prep.population), &c.opts)
+            .expect("the oracle runs")
     }
 
     fn assert_same_covariance(got: &FitResult, want: &FitResult, what: &str) {
@@ -1205,9 +1130,7 @@ mod from_fit_bindings {
         assert_eq!(bits(got_cov), bits(want_cov), "{what}: covariance bits");
         assert_eq!(got.covariance_status, CovarianceStatus::Computed, "{what}");
         let se = |f: &FitResult| {
-            f.se_theta
-                .as_ref()
-                .map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
+            f.se_theta.as_ref().map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
         };
         assert_eq!(se(got), se(want), "{what}: se_theta bits");
     }
@@ -1221,10 +1144,8 @@ mod from_fit_bindings {
         {
             let c = case(kind);
             let bare = unbound(&c);
-            let symbolic = bare
-                .covariate_model
-                .as_ref()
-                .is_some_and(|s| !s.unresolved().is_empty());
+            let symbolic =
+                bare.covariate_model.as_ref().is_some_and(|s| !s.unresolved().is_empty());
             assert_eq!(
                 symbolic,
                 matches!(kind, Kind::Median | Kind::LevelMedian),
@@ -1271,10 +1192,7 @@ mod from_fit_bindings {
     /// 60 s under the coverage build of `Tests + coverage (core)`). Adds the plain
     /// control and the level kinds, where skipping the bind is refused on `n_theta`.
     #[test]
-    #[cfg_attr(
-        not(feature = "slow-tests"),
-        ignore = "slow: opt in with --features slow-tests"
-    )]
+    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
     fn the_re_read_equals_the_model_bound_on_the_fit_data() {
         for kind in [
             Kind::Plain,
@@ -1307,9 +1225,7 @@ mod from_fit_bindings {
             let mut c = case(kind);
             assert!(!c.fit.data_bindings.is_empty(), "{kind:?}");
             c.fit.data_bindings = Default::default();
-            let err = run_covariance(&c.fit, None, None, &c.opts)
-                .map(|_| ())
-                .expect_err("refused");
+            let err = run_covariance(&c.fit, None, None, &c.opts).map(|_| ()).expect_err("refused");
             assert!(
                 err.to_string().starts_with(
                     "run_covariance: this fit carries no data-derived bindings, so the model \
@@ -1318,8 +1234,7 @@ mod from_fit_bindings {
                 "{kind:?}: {err}"
             );
             assert_eq!(
-                err.to_string()
-                    .contains("its theta level block(s) `SHIFT[STUDY]`"),
+                err.to_string().contains("its theta level block(s) `SHIFT[STUDY]`"),
                 has_level,
                 "{kind:?}: {err}"
             );
@@ -1354,14 +1269,10 @@ mod from_fit_bindings {
     fn a_supplied_model_must_be_the_fitted_one() {
         let level = case(Kind::Level);
         let bare = unbound(&level);
-        let err = run_covariance(
-            &level.fit,
-            Some(&bare),
-            Some(&level.prep.population),
-            &level.opts,
-        )
-        .map(|_| ())
-        .unwrap_err();
+        let err =
+            run_covariance(&level.fit, Some(&bare), Some(&level.prep.population), &level.opts)
+                .map(|_| ())
+                .unwrap_err();
         assert_eq!(
             err.to_string(),
             "run_covariance: the supplied model is not bound with this fit's bindings: its \
@@ -1372,14 +1283,10 @@ mod from_fit_bindings {
 
         let mut no_bindings = level.fit.clone();
         no_bindings.data_bindings = Default::default();
-        let err = run_covariance(
-            &no_bindings,
-            Some(&bare),
-            Some(&level.prep.population),
-            &level.opts,
-        )
-        .map(|_| ())
-        .unwrap_err();
+        let err =
+            run_covariance(&no_bindings, Some(&bare), Some(&level.prep.population), &level.opts)
+                .map(|_| ())
+                .unwrap_err();
         assert_eq!(
             err.to_string(),
             "run_covariance: the model has n_theta = 6 but the fit has 8 θ. Verify you supplied \
@@ -1387,13 +1294,8 @@ mod from_fit_bindings {
              fit's `data_bindings`)."
         );
 
-        let got = run_covariance(
-            &level.fit,
-            Some(&level.prep.parsed.model),
-            None,
-            &level.opts,
-        )
-        .expect("a bound model re-reads its own population");
+        let got = run_covariance(&level.fit, Some(&level.prep.parsed.model), None, &level.opts)
+            .expect("a bound model re-reads its own population");
         assert_same_covariance(&got, &oracle(&level), "Level Some/None");
 
         // A population that is not the fit's subjects is refused: the EBEs are matched
@@ -1409,14 +1311,10 @@ mod from_fit_bindings {
         };
         let mut short = level.prep.population.clone();
         short.subjects.pop();
-        let err = run_covariance(
-            &level.fit,
-            Some(&level.prep.parsed.model),
-            Some(&short),
-            &level.opts,
-        )
-        .map(|_| ())
-        .unwrap_err();
+        let err =
+            run_covariance(&level.fit, Some(&level.prep.parsed.model), Some(&short), &level.opts)
+                .map(|_| ())
+                .unwrap_err();
         assert_eq!(err.to_string(), why("it has 29 subjects, the fit's has 30"));
         // #1813: coded, though `ferx check` (which has no fit) cannot raise it.
         assert_eq!(err.code(), Some("E_POPULATION_MISMATCH"), "{err}");
@@ -1424,18 +1322,11 @@ mod from_fit_bindings {
         // …then the right count in the wrong order, naming the first position.
         let mut swapped = level.prep.population.clone();
         swapped.subjects.swap(1, 2);
-        let err = run_covariance(
-            &level.fit,
-            Some(&level.prep.parsed.model),
-            Some(&swapped),
-            &level.opts,
-        )
-        .map(|_| ())
-        .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            why("its subject 2 is `3`, the fit's is `2`")
-        );
+        let err =
+            run_covariance(&level.fit, Some(&level.prep.parsed.model), Some(&swapped), &level.opts)
+                .map(|_| ())
+                .unwrap_err();
+        assert_eq!(err.to_string(), why("its subject 2 is `3`, the fit's is `2`"));
         // Finding 7: checked before binding, so a population with a level the fit
         // never saw hears that it is not the fit's, not the design advice of the
         // unseen-level refusal.
@@ -1444,36 +1335,23 @@ mod from_fit_bindings {
         newcomer.id = "99".to_string();
         newcomer.covariates.insert("STUDY".to_string(), 4.0);
         extra.subjects.push(newcomer);
-        let err = run_covariance(&level.fit, None, Some(&extra), &level.opts)
-            .map(|_| ())
-            .unwrap_err();
+        let err =
+            run_covariance(&level.fit, None, Some(&extra), &level.opts).map(|_| ()).unwrap_err();
         assert_eq!(err.to_string(), why("it has 31 subjects, the fit's has 30"));
 
         let median = case(Kind::Median);
         let bare = unbound(&median);
-        let err = run_covariance(
-            &median.fit,
-            Some(&bare),
-            Some(&median.prep.population),
-            &median.opts,
-        )
-        .map(|_| ())
-        .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("is not bound with this fit's bindings"),
-            "{err}"
-        );
+        let err =
+            run_covariance(&median.fit, Some(&bare), Some(&median.prep.population), &median.opts)
+                .map(|_| ())
+                .unwrap_err();
+        assert!(err.to_string().contains("is not bound with this fit's bindings"), "{err}");
         let mut no_bindings = median.fit.clone();
         no_bindings.data_bindings = Default::default();
-        let err = run_covariance(
-            &no_bindings,
-            Some(&bare),
-            Some(&median.prep.population),
-            &median.opts,
-        )
-        .map(|_| ())
-        .unwrap_err();
+        let err =
+            run_covariance(&no_bindings, Some(&bare), Some(&median.prep.population), &median.opts)
+                .map(|_| ())
+                .unwrap_err();
         assert!(
             err.to_string().starts_with(
                 "run_covariance: [covariate_model] relations still need data-derived statistics:"
@@ -1562,18 +1440,12 @@ mod from_fit_bindings {
         // Live: the design's WT median is not the fit's.
         let (mm, dm) = (wt_median(lent), wt_median(fitted));
         assert_ne!(mm, dm);
-        for (pop, source) in [
-            (Some(&c.prep.population), Source::Supplied),
-            (None, Source::ReRead),
-        ] {
+        for (pop, source) in [(Some(&c.prep.population), Source::Supplied), (None, Source::ReRead)]
+        {
             let err = run_covariance(&fit, Some(lent), pop, &c.opts)
                 .map(|_| ())
                 .expect_err("a design-bound model is refused");
-            assert_eq!(
-                err.to_string(),
-                stats_refusal(source, mm, dm, false),
-                "{source:?}"
-            );
+            assert_eq!(err.to_string(), stats_refusal(source, mm, dm, false), "{source:?}");
         }
     }
 
@@ -1596,14 +1468,9 @@ mod from_fit_bindings {
         let err = run_covariance(&fit, Some(lent), Some(&c.prep.population), &c.opts)
             .map(|_| ())
             .expect_err("refused");
-        assert_eq!(
-            err.to_string(),
-            stats_refusal(Source::Supplied, mm, dm, true)
-        );
+        assert_eq!(err.to_string(), stats_refusal(Source::Supplied, mm, dm, true));
 
-        let err = run_covariance(&fit, Some(lent), None, &c.opts)
-            .map(|_| ())
-            .expect_err("refused");
+        let err = run_covariance(&fit, Some(lent), None, &c.opts).map(|_| ()).expect_err("refused");
         assert!(
             err.to_string().starts_with(
                 "run_covariance: theta SHIFT[STUDY]: the design has 1 level(s) the fit \
@@ -1645,27 +1512,17 @@ mod from_fit_bindings {
             (&routed, None, Source::Routed),
         ];
         for (f, pop, source) in cells {
-            let err = run_covariance(f, Some(lent), pop, &c.opts)
-                .map(|_| ())
-                .expect_err("refused");
-            assert_eq!(
-                err.to_string(),
-                stats_refusal(source, mm, dm, false),
-                "{source:?}"
-            );
+            let err = run_covariance(f, Some(lent), pop, &c.opts).map(|_| ()).expect_err("refused");
+            assert_eq!(err.to_string(), stats_refusal(source, mm, dm, false), "{source:?}");
         }
         // #1685, the other side of the routed caveat's gate: no `model_path`, but
         // recorded settings, so the re-read did apply the selection and says nothing
         // about it.
         let mut recorded = fit.clone();
         recorded.model_path = None;
-        let err = run_covariance(&recorded, Some(lent), None, &c.opts)
-            .map(|_| ())
-            .expect_err("refused");
-        assert_eq!(
-            err.to_string(),
-            stats_refusal(Source::ReRead, mm, dm, false)
-        );
+        let err =
+            run_covariance(&recorded, Some(lent), None, &c.opts).map(|_| ()).expect_err("refused");
+        assert_eq!(err.to_string(), stats_refusal(Source::ReRead, mm, dm, false));
         // The supplied and re-read texts differ, so neither equality is the other's.
         assert_ne!(
             stats_refusal(Source::Supplied, mm, dm, false),
@@ -1747,9 +1604,8 @@ mod from_fit_bindings {
 
             let design = design(&c);
             let lent = &design.parsed.model;
-            let err = run_covariance(&fit, Some(lent), pop, &c.opts)
-                .map(|_| ())
-                .expect_err("refused");
+            let err =
+                run_covariance(&fit, Some(lent), pop, &c.opts).map(|_| ()).expect_err("refused");
             let (mm, dm) = (wt_median(lent), wt_median(&c.prep.parsed.model));
             assert_eq!(
                 err.to_string(),
@@ -1766,12 +1622,11 @@ mod from_fit_bindings {
             let text = std::fs::read_to_string(&c.model_path).unwrap();
             let mut parsed =
                 crate::parser::model_parser::parse_full_model_file(&c.model_path).unwrap();
-            crate::api::bind_covariate_stats(&mut parsed, &text, &c.prep.population).unwrap();
+            crate::covariate_stats::bind_covariate_stats(&mut parsed, &text, &c.prep.population)
+                .unwrap();
             let fresh = run_covariance(&fit, Some(&parsed.model), pop, &c.opts);
             if levels {
-                let err = fresh
-                    .map(|_| ())
-                    .expect_err("the level block stays unbound");
+                let err = fresh.map(|_| ()).expect_err("the level block stays unbound");
                 assert!(
                     err.to_string()
                         .starts_with("run_covariance: the model has n_theta = 6 but the fit has 8"),
@@ -1813,36 +1668,23 @@ mod from_fit_bindings {
 
         let text = std::fs::read_to_string(&c.model_path).unwrap();
         std::fs::write(&c.model_path, format!("{text}\n# edited after the fit\n")).unwrap();
-        let err = run_covariance(&legacy, Some(model), None, &c.opts)
-            .map(|_| ())
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .starts_with("run_covariance: model hash mismatch for "),
-            "{err}"
-        );
+        let err = run_covariance(&legacy, Some(model), None, &c.opts).map(|_| ()).unwrap_err();
+        assert!(err.to_string().starts_with("run_covariance: model hash mismatch for "), "{err}");
         // #1774: a file changed since the fit carries `E_FIT_INPUT_CHANGED` (it had no
         // code under #1746), and is still attributed to the entry point. Mutation:
         // code the hash failure as the read failure's `E_MODEL_READ` → this dies.
         assert_eq!(err.code(), Some("E_FIT_INPUT_CHANGED"), "{err}");
         assert_eq!(err.context(), Some("run_covariance"), "{err}");
+        assert!(err.message().starts_with("model hash mismatch for "), "{err}");
         assert!(
-            err.message().starts_with("model hash mismatch for "),
-            "{err}"
-        );
-        assert!(
-            err.to_string()
-                .ends_with(&format!("refusing to run against stale source.{BECAUSE}")),
+            err.to_string().ends_with(&format!("refusing to run against stale source.{BECAUSE}")),
             "{err}"
         );
 
         std::fs::remove_file(&c.model_path).unwrap();
-        let err = run_covariance(&legacy, Some(model), None, &c.opts)
-            .map(|_| ())
-            .unwrap_err();
+        let err = run_covariance(&legacy, Some(model), None, &c.opts).map(|_| ()).unwrap_err();
         assert!(
-            err.to_string()
-                .starts_with("run_covariance: cannot read the model file "),
+            err.to_string().starts_with("run_covariance: cannot read the model file "),
             "{err}"
         );
         assert!(err.to_string().ends_with(BECAUSE), "{err}");
@@ -1939,93 +1781,25 @@ mod packed_estimate_guard_per_engine {
 mod reported_ebes {
     use super::*;
 
-    /// #2026: the legacy band. An EBE that went through a pre-#1847 `.fitrx` round trip —
-    /// six decimals, the worst case half a unit in the last place — still agrees, so such a
-    /// reloaded cold-solve fit keeps the cold triple bit for bit; one twice that far off
-    /// does not, nor a `NaN` or a length mismatch. At `tol = 0` (#1847) only the identity
-    /// agrees. Mutation: drop the band to zero → the round-trip row dies; widen it past
-    /// 2e-6 → the off row dies.
+    /// #1847: the comparison is bit equality. Only the identity agrees: not one ULP off, a
+    /// `NaN`, a length mismatch or a missing list. `+0` and `-0` start the step identically,
+    /// so they agree. Mutation: compare within any tolerance → the ULP row dies.
     #[test]
-    fn reported_matches_holds_the_fitrx_rounding_and_nothing_wider() {
-        let tol = LEGACY_REPORTED_EBE_TOL;
+    fn reported_matches_is_bit_equality() {
         let v = |xs: &[f64]| vec![DVector::from_column_slice(xs)];
         let cold = v(&[0.123_456_5, -1.000_000_499_9, 0.0]);
-        let rounded: Vec<f64> = cold[0]
-            .iter()
-            .map(|x| format!("{x:.6}").parse().unwrap())
-            .collect();
-        assert!(
-            rounded.iter().zip(cold[0].iter()).any(|(r, c)| r != c),
-            "premise: the rounding must move the values"
-        );
-        assert!(
-            reported_matches(&v(&rounded), &cold, tol),
-            "a .fitrx round trip"
-        );
-        assert!(reported_matches(&cold, &cold, tol), "identity");
-        assert!(
-            !reported_matches(&v(&[0.123_458_5, -1.000_000_499_9, 0.0]), &cold, tol),
-            "2e-6 off on one coordinate"
-        );
-        assert!(
-            !reported_matches(&v(&[f64::NAN, -1.000_000_499_9, 0.0]), &cold, tol),
-            "NaN"
-        );
-        assert!(
-            !reported_matches(&v(&[0.123_456_5, -1.000_000_499_9]), &cold, tol),
-            "dimension"
-        );
-        assert!(!reported_matches(&[], &cold, tol), "subject count");
-        assert!(reported_matches(&cold, &cold, 0.0), "identity, exact");
+        assert!(reported_matches(&cold, &cold), "identity");
+        assert!(reported_matches(&v(&[0.123_456_5, -1.000_000_499_9, -0.0]), &cold), "signed zero");
         let one_ulp = v(&[0.123_456_5_f64.next_up(), -1.000_000_499_9, 0.0]);
-        assert!(
-            !reported_matches(&one_ulp, &cold, 0.0),
-            "one ULP off, exact"
-        );
+        assert!(!reported_matches(&one_ulp, &cold), "one ULP off");
+        assert!(!reported_matches(&v(&[f64::NAN, -1.000_000_499_9, 0.0]), &cold), "NaN");
+        assert!(!reported_matches(&v(&[0.123_456_5, -1.000_000_499_9]), &cold), "dimension");
+        assert!(!reported_matches(&[], &cold), "subject count");
     }
 
-    /// #1847: the six-decimal spelling that marks a pre-#1847 bundle's EBEs. Both sides of
-    /// the gate on one list: the rounded values have it, the full-precision ones they came
-    /// from do not, and one full-precision κ̂ among six-decimal η̂ (or the reverse) is
-    /// enough to lose it. All-zero EBEs count as six-decimal (doc). Mutation: test only the
-    /// η̂ → the κ̂ row dies; test any value instead of every one → the mixed η̂ row dies;
-    /// compare with a tolerance instead of bits → the full-precision row dies.
-    #[test]
-    fn written_at_six_decimals_reads_the_spelling_of_every_value() {
-        let v = |xs: &[f64]| DVector::from_column_slice(xs);
-        let exact = vec![v(&[0.123_456_5, -1.000_000_499_9]), v(&[0.25, 3e-7])];
-        let rounded: Vec<DVector<f64>> = exact
-            .iter()
-            .map(|e| e.map(|x| format!("{x:.6}").parse().unwrap()))
-            .collect();
-        let none: Vec<Vec<DVector<f64>>> = Vec::new();
-        assert!(written_at_six_decimals(&rounded, &none), "rounded");
-        assert!(!written_at_six_decimals(&exact, &none), "full precision");
-        let mut mixed = rounded.clone();
-        mixed[1][1] = 3e-7;
-        assert!(!written_at_six_decimals(&mixed, &none), "one exact η̂");
-        let kappas_rounded = vec![vec![v(&[0.5, -0.000_001])]];
-        let kappas_exact = vec![vec![v(&[0.5, -1.25e-6])]];
-        assert!(
-            written_at_six_decimals(&rounded, &kappas_rounded),
-            "κ̂ rounded"
-        );
-        assert!(
-            !written_at_six_decimals(&rounded, &kappas_exact),
-            "one exact κ̂"
-        );
-        assert!(
-            written_at_six_decimals(&[v(&[0.0, -0.0])], &none),
-            "all zero (doc)"
-        );
-    }
-
-    /// #1847: a fit whose reported EBEs sit within the legacy band of the cold solve but are
-    /// not bit-equal to it — what Gauss–Newton, SAEM, IMP, IMPMAP and VI report — runs from
-    /// the reported EBEs, while the same EBEs rounded to six decimals (a pre-#1847 bundle)
-    /// run from the cold solve. Mutation: compare within `LEGACY_REPORTED_EBE_TOL` always
-    /// (the pre-#1847 rule) → the first half dies; compare bits always (no legacy path) →
-    /// the second half dies.
+    /// #1847: a fit whose reported EBEs sit next to the cold solve but are not bit-equal to
+    /// it — what Gauss–Newton, SAEM, IMP, IMPMAP and VI report — runs from the reported EBEs.
+    /// Mutation: compare within a tolerance wider than 1e-8 → dies.
     #[test]
     fn a_near_cold_full_precision_fit_runs_from_its_own_ebes() {
         let prep = crate::prepare_run("examples/warfarin.ferx", Some("data/warfarin.csv"))
@@ -2036,7 +1810,6 @@ mod reported_ebes {
         let template = fit.subjects[0].clone();
         fit.subjects.clear();
         let (cold_etas, _, _) = reported_ebe_inputs(&fit, &model, &population, &params, &options);
-        // 1e-8 off, inside the band; full precision, so not the six-decimal spelling.
         fit.subjects = population
             .subjects
             .iter()
@@ -2048,25 +1821,9 @@ mod reported_ebes {
             })
             .collect();
         let near: Vec<DVector<f64>> = fit.subjects.iter().map(|s| s.eta.clone()).collect();
-        assert!(
-            reported_matches(&near, &cold_etas, LEGACY_REPORTED_EBE_TOL)
-                && !reported_matches(&near, &cold_etas, 0.0),
-            "premise: inside the legacy band, not bit-equal"
-        );
+        assert!(!reported_matches(&near, &cold_etas), "premise: not bit-equal");
         let (etas, _, _) = reported_ebe_inputs(&fit, &model, &population, &params, &options);
-        assert!(
-            etas == near,
-            "full precision: the step must run from the reported EBEs"
-        );
-
-        for s in &mut fit.subjects {
-            s.eta = s.eta.map(|x| format!("{x:.6}").parse().unwrap());
-        }
-        let (etas, _, _) = reported_ebe_inputs(&fit, &model, &population, &params, &options);
-        assert!(
-            etas == cold_etas,
-            "six decimals (a pre-#1847 bundle): the step must run from the cold solve"
-        );
+        assert!(etas == near, "the step must run from the reported EBEs");
     }
 
     /// #2026 review: an IOV fit that reports η̂ off the cold solve but no κ̂ has no
@@ -2090,10 +1847,7 @@ mod reported_ebes {
         fit.subjects.clear();
         let (cold_etas, _, cold_kappas) =
             reported_ebe_inputs(&fit, &model, &population, &params, &options);
-        assert!(
-            cold_kappas.iter().any(|k| !k.is_empty()),
-            "premise: the cold solve has κ̂"
-        );
+        assert!(cold_kappas.iter().any(|k| !k.is_empty()), "premise: the cold solve has κ̂");
 
         fit.subjects = population
             .subjects
@@ -2114,10 +1868,8 @@ mod reported_ebes {
         );
 
         // κ̂ off the cold solve too, so the reported κ̂ and the cold κ̂ are told apart.
-        fit.ebe_kappas = cold_kappas
-            .iter()
-            .map(|occ| occ.iter().map(|k| k.add_scalar(0.1)).collect())
-            .collect();
+        fit.ebe_kappas =
+            cold_kappas.iter().map(|occ| occ.iter().map(|k| k.add_scalar(0.1)).collect()).collect();
         assert!(fit.ebe_kappas != cold_kappas, "premise: reported κ̂ differ");
         let (etas, _, kappas) = reported_ebe_inputs(&fit, &model, &population, &params, &options);
         let reported: Vec<DVector<f64>> = fit.subjects.iter().map(|s| s.eta.clone()).collect();

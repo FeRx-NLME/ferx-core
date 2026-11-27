@@ -6,15 +6,18 @@
 # of your branch). See #1114.
 #
 # Boundary rule: `ferx-core` = one model, one dataset, one fit. `ferx-tools` =
-# many fits, resampling, model-space search. Statistical kernels stay in core;
-# orchestration of repeated fits lives in tools. `ferx-core` never depends on
-# either member (A1); the public-API baseline in `api/ferx-core-public-api.txt`
-# is what keeps the boundary honest (A2).
+# many fits of a given model (resampling, screening), `ferx-search` = many fits
+# over a space of models. Statistical kernels stay in core; orchestration of
+# repeated fits lives in the members. `ferx-search` -> `ferx-tools` ->
+# `ferx-core`, never the reverse (A1, #3185); the public-API baseline in
+# `api/ferx-core-public-api.txt` is what keeps the boundary honest (A2).
 [workspace]
 # `crates/docs-lint` is dev tooling, not part of the boundary above: it is a
 # member so it gets rustfmt / clippy / `cargo test`, it depends on nothing (not
-# even `ferx-core`), and nothing depends on it. See #1163.
-members = ["crates/ferx-tools", "crates/ferx-cli", "crates/docs-lint"]
+# even `ferx-core`), and nothing depends on it. See #1163. `crates/patterns-lint`
+# (#2634) is the same kind of member: source-pattern lints over test code, which
+# depends on no workspace crate (only `syn`) and which nothing depends on.
+members = ["crates/ferx-tools", "crates/ferx-search", "crates/ferx-cli", "crates/docs-lint", "crates/patterns-lint"]
 # Required to PRESERVE existing behaviour, not to change it: a standalone
 # edition-2021 package gets resolver v2 implicitly, but inside a workspace the
 # root package's edition no longer implies it — cargo would warn and fall back
@@ -53,6 +56,9 @@ readme = "README.md"
 exclude = [
   "data/mbma_naproxen*",
   "examples/mbma_naproxen.ferx",
+  # Regenerates tools/peak-memory/stiff_pkpd.csv (#3081) from repo paths that are
+  # themselves excluded (`tools/*`), so in the tarball it is an example that cannot run.
+  "examples/generate_peak_memory.rs",
   "api/*",
   # Repo infrastructure, not crate content. None of it is needed to build or
   # document the crate, and together it is roughly 7.5 MB of a 19.6 MB tarball.
@@ -111,11 +117,17 @@ serde = { version = "1", features = ["derive"] }
 # reads back — can return an estimate one bit from the one that was written.
 # Every consumer here is numeric output that is meant to reload as itself.
 serde_json = { version = "1", features = ["float_roundtrip"] }
-zip = { version = "9", default-features = false, features = ["deflate"] }
+# `deflate-flate2-zlib-rs`, not `deflate`: the latter also links the zopfli encoder,
+# which zip uses only for a compression level above 9 — never requested here, so
+# bundles are byte-identical without it.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 rayon = "1.10"
 rand = "0.10"
 rand_distr = "0.6"
-regex = "1.11"
+# Trimmed feature set: the model-text patterns need Unicode `\w`/`\s`/`\b` and `(?i)` case
+# folding (the keyword gate in the parser is pinned to agree with them on NBSP, `K`
+# (Kelvin), `İ`, ...), but never `\p{..}` classes, scripts or the perf-only engines.
+regex = { version = "1.11", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
 thiserror = "2"
 nlopt = "0.8"
 argmin = { version = "0.11", features = ["serde1"] }
@@ -124,10 +136,12 @@ tempfile = "3"
 sha2 = "0.11"
 sobol = "1.0"
 # Native code for the ODE right-hand side (`parser/rhs_jit.rs`). Not a feature: every
-# consumer (`ferx-cli`, `ferx-tools`, ferx-r) depends on `ferx-core` with
+# consumer (`ferx-cli`, `ferx-tools`, `ferx-search`, ferx-r) depends on `ferx-core` with
 # `default-features = false`, so a default feature would be off exactly where it matters.
 # A host Cranelift cannot target falls back to the register code at runtime.
-cranelift-codegen = "0.137"
+# No default features: `timing` (pass timers nothing reads) is the one default we can
+# drop — `std`/`unwind` are required by cranelift-jit anyway, `host-arch` is the ISA.
+cranelift-codegen = { version = "0.137", default-features = false, features = ["std", "host-arch"] }
 cranelift-frontend = "0.137"
 cranelift-jit = "0.137"
 cranelift-module = "0.137"
@@ -204,3 +218,16 @@ lto = "off"
 inherits = "ci-fast"
 debug-assertions = true
 overflow-checks = true
+
+# Used by the nightly cargo-mutants job only (`.github/workflows/mutants.yml`, #2633).
+# `ci-cov` — so a mutant a `debug_assert!` kills reads as caught, as it would be in
+# the per-PR coverage jobs that run the same `--lib` tests — plus `incremental`.
+# Every mutant is a one-function edit to the same crate, so incremental reuse is the
+# whole game: measured locally (macOS arm64, 10 cores, `--lib --features
+# ci,markov,nn`, one body edit in `src/api/levels.rs`) the rebuild + `--lib` run was
+# `ci-fast` 419 s + 34 s, `dev` 24 s + 503 s (debug fits), `dev` at opt-level 1
+# 247 s + 43 s, and `ci-fast` + incremental 210 s + 37 s. Release profiles default
+# `incremental = false`, which is why no existing profile has it.
+[profile.mutants]
+inherits = "ci-cov"
+incremental = true

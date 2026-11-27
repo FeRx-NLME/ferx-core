@@ -21,7 +21,7 @@ pub struct EnvironmentInfo {
 }
 
 impl Default for EnvironmentInfo {
-    /// Placeholder for `.fitrx` bundles saved before this field existed —
+    /// Placeholder for a result that recorded no environment, such as a hand-built one —
     /// distinguishable from a real detection, which never returns "unknown" arch/OS.
     fn default() -> Self {
         EnvironmentInfo {
@@ -119,10 +119,7 @@ mod tests {
 
     #[test]
     fn username_prefers_user_over_username() {
-        assert_eq!(
-            username_from_env(Some("alice".into()), Some("BOB".into())),
-            "alice"
-        );
+        assert_eq!(username_from_env(Some("alice".into()), Some("BOB".into())), "alice");
     }
 
     #[test]

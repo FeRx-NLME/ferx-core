@@ -73,11 +73,7 @@ pub(crate) struct SourceEstimate {
 /// guess, because reading a `.csv` as YAML would return an empty set and look
 /// like "the source model has no parameters".
 pub(crate) fn read_fit_estimates(path: &Path) -> Result<Vec<SourceEstimate>, String> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
     match ext.as_str() {
         "fitrx" => {
             let loaded = crate::io::fitrx::load_fit(path)
@@ -115,7 +111,7 @@ pub(crate) fn read_fit_estimates(path: &Path) -> Result<Vec<SourceEstimate>, Str
 /// reference the YAML reader is round-tripped against.
 ///
 /// **The set is exactly what the fit report lists**, which is why the two θ
-/// exclusions below are shared with [`crate::io::output::write_estimates_yaml`]
+/// exclusions are shared with [`crate::io::output::write_estimates_yaml`]
 /// rather than spelled again: a `[covariate_nn]` weight and a large `theta
 /// NAME[COL]` level block are generated coefficients, summarized in blocks
 /// rather than named one per line, and neither is something a user could have
@@ -126,24 +122,8 @@ pub(crate) fn read_fit_estimates(path: &Path) -> Result<Vec<SourceEstimate>, Str
 pub(crate) fn from_fit_result(fit: &FitResult) -> Vec<SourceEstimate> {
     let mut out = Vec::new();
 
-    #[cfg(feature = "nn")]
-    let nn_theta: std::collections::HashSet<usize> = fit
-        .neural_networks
-        .iter()
-        .flat_map(|nn| nn.weights_offset..nn.weights_offset + nn.n_weights)
-        .collect();
-    #[cfg(not(feature = "nn"))]
-    let nn_theta: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let blocked_theta: std::collections::HashSet<usize> =
-        crate::io::output::compact_theta_blocks(&fit.theta_names)
-            .into_iter()
-            .flat_map(|(_, r)| r)
-            .collect();
-
-    for (i, name) in fit.theta_names.iter().enumerate() {
-        if nn_theta.contains(&i) || blocked_theta.contains(&i) {
-            continue;
-        }
+    for i in crate::io::output::listed_theta_indices(fit) {
+        let name = &fit.theta_names[i];
         out.push(SourceEstimate {
             kind: EstimateKind::Theta,
             name: name.clone(),
@@ -174,11 +154,7 @@ pub(crate) fn from_fit_result(fit: &FitResult) -> Vec<SourceEstimate> {
     for (i, &value) in fit.sigma.iter().enumerate() {
         out.push(SourceEstimate {
             kind: EstimateKind::Sigma,
-            name: fit
-                .sigma_names
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| format!("sigma_{}", i + 1)),
+            name: fit.sigma_names.get(i).cloned().unwrap_or_else(|| format!("sigma_{}", i + 1)),
             value,
             se: se_of(fit.se_sigma.as_ref().and_then(|v| v.get(i).copied()))
                 .filter(|_| !fit.sigma_fixed.get(i).copied().unwrap_or(false)),
@@ -189,11 +165,7 @@ pub(crate) fn from_fit_result(fit: &FitResult) -> Vec<SourceEstimate> {
         for i in 0..iov.nrows() {
             out.push(SourceEstimate {
                 kind: EstimateKind::Kappa,
-                name: fit
-                    .kappa_names
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| format!("kappa_{}", i + 1)),
+                name: fit.kappa_names.get(i).cloned().unwrap_or_else(|| format!("kappa_{}", i + 1)),
                 value: iov[(i, i)],
                 se: se_of(fit.se_kappa.as_ref().and_then(|v| v.get(i).copied()))
                     .filter(|_| !fit.kappa_fixed.get(i).copied().unwrap_or(false)),
@@ -254,17 +226,11 @@ pub(crate) fn parse_estimates_yaml(text: &str) -> Result<Vec<SourceEstimate>, St
 
     // Close the open entry, pushing it when the section's value key was seen.
     fn flush(
-        out: &mut Vec<SourceEstimate>,
-        kind: EstimateKind,
+        out: &mut Vec<SourceEstimate>, kind: EstimateKind,
         entry: Option<(String, Option<f64>, Option<f64>, bool)>,
     ) {
         if let Some((name, Some(value), se, fixed)) = entry {
-            out.push(SourceEstimate {
-                kind,
-                name,
-                value,
-                se: se_of(se).filter(|_| !fixed),
-            });
+            out.push(SourceEstimate { kind, name, value, se: se_of(se).filter(|_| !fixed) });
         }
     }
 
@@ -301,7 +267,7 @@ pub(crate) fn parse_estimates_yaml(text: &str) -> Result<Vec<SourceEstimate>, St
             // keeps a mis-identified section from inventing a parameter called
             // `- name`.
             if let Some(name) = trimmed.strip_suffix(':').filter(|n| !n.starts_with('-')) {
-                entry = Some((name.to_string(), None, None, false));
+                entry = Some((unquote_name(name), None, None, false));
             }
             continue;
         }
@@ -326,13 +292,23 @@ pub(crate) fn parse_estimates_yaml(text: &str) -> Result<Vec<SourceEstimate>, St
     }
 
     if out.is_empty() {
-        return Err(
-            "no `theta:` / `omega:` / `sigma:` entries found — is this a ferx \
+        return Err("no `theta:` / `omega:` / `sigma:` entries found — is this a ferx \
              `{model}-fit.yaml`?"
-                .to_string(),
-        );
+            .to_string());
     }
     Ok(out)
+}
+
+/// An entry name as the writer spelled it: bare, or — for a name YAML would misread
+/// bare, such as `YES` or `NULL` (#2911) — double-quoted by `yaml_quote`, whose escapes
+/// are JSON's.
+fn unquote_name(name: &str) -> String {
+    if name.len() >= 2 && name.starts_with('"') && name.ends_with('"') {
+        if let Ok(s) = serde_json::from_str::<String>(name) {
+            return s;
+        }
+    }
+    name.to_string()
 }
 
 /// `~` (the writer's null) and anything unparseable read as absent.

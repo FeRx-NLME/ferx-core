@@ -28,73 +28,23 @@ pub(crate) const fn binom(n: usize, k: usize) -> usize {
     r
 }
 
-/// How many `(i, j)` monomial products of total degree ≤ `ord` a `(p, ord)` [`Table`]
-/// lists: the terms one product sums.
-pub(crate) const fn mul_len(p: usize, ord: usize) -> usize {
-    // Monomials of exact degree `d` in `p` variables: `C(d + p − 1, d)`.
-    let mut n = 0usize;
-    let mut a = 0usize;
-    while a <= ord {
-        let mut b = 0usize;
-        while a + b <= ord {
-            n += binom(a + p - 1, a) * binom(b + p - 1, b);
-            b += 1;
-        }
-        a += 1;
-    }
-    n
-}
-
 /// The monomial structure of one `(P, ORD)`.
 pub(crate) struct Table {
     /// Exponent vector of each monomial (`P` entries each), graded order; index 0 is `1`.
+    #[cfg(test)]
     pub(crate) exps: Vec<Vec<u8>>,
     /// Total degree of each monomial.
+    #[cfg(test)]
     pub(crate) deg: Vec<u8>,
     /// `(i, j, k)`: monomial `i` times monomial `j` is monomial `k` (degree ≤ `ORD`).
     pub(crate) mul: Vec<(u16, u16, u16)>,
-    /// For each monomial of degree ≥ 1: `(β, v)` with `α = β + e_v` (`β` earlier).
-    pub(crate) parent: Vec<(u16, u8)>,
     /// The index of `e_v`, the first-degree monomial of each variable.
     pub(crate) var: Vec<u16>,
-    /// [`LiveBasis`] of each live count `n ≤ P`, built on first use.
-    live: Vec<OnceLock<LiveBasis>>,
-}
-
-/// The monomials of degree ≥ 1 that read only the first `n` variables, in the table's order,
-/// with each one's parent in that same compact numbering (#2549): what an evaluation of the
-/// polynomial on `n` live directions needs, computed once per `(table, n)` instead of on
-/// every call.
-pub(crate) struct LiveBasis {
-    /// Table index of each kept monomial.
-    pub(crate) idx: Vec<usize>,
-    /// `(b, v)`: kept monomial `j` is `δp_v` when `b == 0`, else kept monomial `b − 1`
-    /// times `δp_v`.
-    pub(crate) parent: Vec<(usize, usize)>,
-}
-
-impl Table {
-    /// [`LiveBasis`] for `n` live directions.
-    pub(crate) fn live(&self, n: usize) -> &LiveBasis {
-        self.live[n].get_or_init(|| {
-            let keep = |k: usize| self.exps[k].iter().skip(n).all(|&x| x == 0);
-            let idx: Vec<usize> = (1..self.exps.len()).filter(|&k| keep(k)).collect();
-            let mut compact = vec![usize::MAX; self.exps.len()];
-            for (j, &k) in idx.iter().enumerate() {
-                compact[k] = j;
-            }
-            let parent = idx
-                .iter()
-                .map(|&k| {
-                    let (b, v) = self.parent[k];
-                    // A kept monomial's parent reads a subset of its variables: kept too.
-                    let b = if b == 0 { 0 } else { compact[b as usize] + 1 };
-                    (b, v as usize)
-                })
-                .collect();
-            LiveBasis { idx, parent }
-        })
-    }
+    /// Per degree `d`, the products of `mul` that a series division subtracts from the
+    /// quotient's degree-`d` monomials: those `(i, j, k)` with `deg k = d` and `i ≠ k`.
+    pub(crate) div: Vec<Vec<(u16, u16, u16)>>,
+    /// Per degree `d`, the monomials of that degree.
+    pub(crate) by_deg: Vec<Vec<u16>>,
 }
 
 const MAX_P: usize = 12;
@@ -105,10 +55,7 @@ static TABLES: [OnceLock<Table>; (MAX_P + 1) * (MAX_ORD + 1)] =
 
 /// The table of `(p, ord)`, built on first use.
 pub(crate) fn table(p: usize, ord: usize) -> &'static Table {
-    assert!(
-        p <= MAX_P && ord <= MAX_ORD,
-        "Taylor<{p}, {ord}> is past the served range"
-    );
+    assert!(p <= MAX_P && ord <= MAX_ORD, "Taylor<{p}, {ord}> is past the served range");
     TABLES[p * (MAX_ORD + 1) + ord].get_or_init(|| build(p, ord))
 }
 
@@ -132,11 +79,8 @@ fn build(p: usize, ord: usize) -> Table {
         prev = next;
     }
     let deg: Vec<u8> = exps.iter().map(|e| e.iter().sum()).collect();
-    let index: std::collections::HashMap<Vec<u8>, u16> = exps
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.clone(), i as u16))
-        .collect();
+    let index: std::collections::HashMap<Vec<u8>, u16> =
+        exps.iter().enumerate().map(|(i, e)| (e.clone(), i as u16)).collect();
     let mut mul = Vec::new();
     for (i, a) in exps.iter().enumerate() {
         for (j, b) in exps.iter().enumerate() {
@@ -147,13 +91,6 @@ fn build(p: usize, ord: usize) -> Table {
             mul.push((i as u16, j as u16, index[&s]));
         }
     }
-    let mut parent = vec![(0u16, 0u8); exps.len()];
-    for (k, e) in exps.iter().enumerate().skip(1) {
-        let v = e.iter().position(|&x| x > 0).expect("degree ≥ 1");
-        let mut b = e.clone();
-        b[v] -= 1;
-        parent[k] = (index[&b], v as u8);
-    }
     let var = (0..p)
         .map(|v| {
             let mut e = vec![0u8; p];
@@ -161,13 +98,26 @@ fn build(p: usize, ord: usize) -> Table {
             index[&e]
         })
         .collect();
+    let div = (0..=ord)
+        .map(|d| {
+            mul.iter()
+                .copied()
+                .filter(|&(i, _, k)| deg[k as usize] as usize == d && i != k)
+                .collect()
+        })
+        .collect();
+    let by_deg = (0..=ord)
+        .map(|d| (0..deg.len() as u16).filter(|&k| deg[k as usize] as usize == d).collect())
+        .collect();
     Table {
-        live: (0..=p).map(|_| OnceLock::new()).collect(),
+        #[cfg(test)]
         exps,
+        #[cfg(test)]
         deg,
         mul,
-        parent,
         var,
+        div,
+        by_deg,
     }
 }
 
@@ -260,6 +210,16 @@ impl<const P: usize, const ORD: usize, const L: usize> Mul for Taylor<P, ORD, L>
     #[inline]
     fn mul(self, o: Self) -> Self {
         let mut c = [0.0; L];
+        if P == 1 {
+            // One variable: the monomials are the powers, so the product is the convolution --
+            // the table's products in the table's order (`i` ascending), without the lookups.
+            for i in 0..L {
+                for j in 0..L - i {
+                    c[i + j] += self.c[i] * o.c[j];
+                }
+            }
+            return Taylor { c };
+        }
         for &(i, j, k) in &Self::tab().mul {
             c[k as usize] += self.c[i as usize] * o.c[j as usize];
         }
@@ -273,34 +233,52 @@ impl<const P: usize, const ORD: usize, const L: usize> Div for Taylor<P, ORD, L>
     /// bit, so a solve over this type takes the `f64` solve's steps.
     #[inline]
     fn div(self, o: Self) -> Self {
-        let t = Self::tab();
         let b0 = o.c[0];
         let mut q = [0.0; L];
+        if P == 1 {
+            for k in 0..L {
+                let mut acc = self.c[k];
+                for i in 0..k {
+                    acc -= q[i] * o.c[k - i];
+                }
+                q[k] = acc / b0;
+            }
+            return Taylor { c: q };
+        }
+        let t = Self::tab();
         let mut acc = self.c;
         // A term `q_i b_j` of `q_k` with `i ≠ k` has `deg i < deg k`, so degree by degree
         // every `q_i` it reads is already final.
-        for d in 0..=ORD as u8 {
-            for &(i, j, k) in &t.mul {
-                let (i, j, k) = (i as usize, j as usize, k as usize);
-                if t.deg[k] == d && i != k {
-                    acc[k] -= q[i] * o.c[j];
-                }
+        for d in 0..=ORD {
+            for &(i, j, k) in &t.div[d] {
+                acc[k as usize] -= q[i as usize] * o.c[j as usize];
             }
-            for k in 0..L {
-                if t.deg[k] == d {
-                    q[k] = acc[k] / b0;
-                }
+            for &k in &t.by_deg[d] {
+                q[k as usize] = acc[k as usize] / b0;
             }
         }
         Taylor { c: q }
     }
 }
 
+impl<const P: usize, const ORD: usize, const L: usize> crate::sens::num::RecHooks
+    for Taylor<P, ORD, L>
+{
+    crate::sens::num::plain_rechooks_methods!();
+}
+
+impl<const P: usize, const ORD: usize, const L: usize> crate::sens::num::NonRecording
+    for Taylor<P, ORD, L>
+{
+    #[inline]
+    fn val(self) -> f64 {
+        self.c[0]
+    }
+}
+
 impl<const P: usize, const ORD: usize, const L: usize> PkNum for Taylor<P, ORD, L> {
     const SECOND_ORDER: bool = ORD >= 2;
     const JET_ORDER: usize = ORD;
-    /// A product sums one term per pair of monomials of total degree ≤ `ORD`.
-    const WORK: usize = mul_len(P, ORD);
     #[inline]
     fn is_constant(self) -> bool {
         self.zero_jet()
@@ -311,9 +289,8 @@ impl<const P: usize, const ORD: usize, const L: usize> PkNum for Taylor<P, ORD, 
     fn var(x: f64, dim: usize) -> Self {
         Self::seed(x, dim)
     }
-    fn val(self) -> f64 {
-        self.c[0]
-    }
+    crate::sens::num::plain_pknum_methods!();
+    crate::sens::num::plain_sin_exprel!();
     fn exp(self) -> Self {
         let e = self.c[0].exp();
         self.compose(&[e; MAX_ORD + 1][..=ORD])
@@ -333,6 +310,11 @@ impl<const P: usize, const ORD: usize, const L: usize> PkNum for Taylor<P, ORD, 
     fn sqrt(self) -> Self {
         // `d_k = (1/2)(1/2 − 1)…(1/2 − k + 1) x^{1/2 − k}`.
         let x = self.c[0];
+        // Flat at a non-positive argument, as on every `PkNum` type: `x^{1/2 − k}` is
+        // `inf` at `x = 0`, and `compose` would turn `inf·0` into `NaN` (#2892).
+        if !(x > 0.0) {
+            return Self::constant(x.sqrt());
+        }
         let mut d = [0.0; MAX_ORD + 1];
         let mut a = 1.0;
         for k in 0..=ORD {
@@ -422,13 +404,7 @@ impl<const P: usize, const ORD: usize, const L: usize> PkNum for Taylor<P, ORD, 
     fn ln_gamma(self) -> Self {
         use crate::stats::special::{digamma, ln_gamma, pentagamma, tetragamma, trigamma};
         let x = self.c[0];
-        let d = [
-            ln_gamma(x),
-            digamma(x),
-            trigamma(x),
-            tetragamma(x),
-            pentagamma(x),
-        ];
+        let d = [ln_gamma(x), digamma(x), trigamma(x), tetragamma(x), pentagamma(x)];
         self.compose(&d[..=ORD])
     }
     fn jets_finite(self) -> bool {
@@ -508,10 +484,7 @@ impl<const P: usize, const ORD: usize, const L: usize> crate::sens::num::vm::VmA
         }
     }
     fn same_bits(&self, other: &Self) -> bool {
-        self.c
-            .iter()
-            .zip(&other.c)
-            .all(|(a, b)| a.to_bits() == b.to_bits())
+        self.c.iter().zip(&other.c).all(|(a, b)| a.to_bits() == b.to_bits())
     }
 }
 
@@ -524,19 +497,6 @@ mod tests {
     /// Every coefficient of a composite against its closed form: `f(x, y) = exp(x·y) /
     /// (1 + x²) + ln(y)·x³` at `(0.3, 1.7)`, whose normalised Taylor coefficients to third
     /// order are computed here by hand-expanded derivatives.
-    #[test]
-    fn the_work_counts_every_product_the_table_lists() {
-        for p in 1..=8 {
-            for ord in 1..=4 {
-                assert_eq!(
-                    mul_len(p, ord),
-                    table(p, ord).mul.len(),
-                    "p = {p}, ord = {ord}"
-                );
-            }
-        }
-    }
-
     #[test]
     fn third_order_coefficients_are_exact() {
         let (x0, y0) = (0.3f64, 1.7f64);
@@ -580,5 +540,29 @@ mod tests {
         assert!((l.c[1] - 0.5).abs() < 1e-15);
         assert!((l.c[2] + 0.125).abs() < 1e-15);
         assert!((l.c[3] - 1.0 / 24.0).abs() < 1e-15);
+    }
+
+    /// The one-variable product and quotient are the convolution, bit for bit the table-driven
+    /// ones: `Taylor<1, 3, 4>` against the pure-`x` coefficients of `Taylor<2, 3, 10>` (the
+    /// second variable never seeded), through a chain of products and quotients.
+    /// Mutation: reversing the accumulation order of either convolution changes the last bits.
+    #[test]
+    fn one_variable_arithmetic_is_the_table_arithmetic_bit_for_bit() {
+        fn chain<
+            T: Copy + Add<Output = T> + Mul<Output = T> + Div<Output = T> + Sub<Output = T>,
+        >(
+            x: T, k: impl Fn(f64) -> T,
+        ) -> T {
+            let u = (k(1.0) + k(2.0) * x + x * x * k(0.3)) / (k(3.0) - x * k(0.7));
+            let v = (u * x + k(1.5)) / (k(0.9) + u * u);
+            (v * u + x) / (k(1.1) + v)
+        }
+        let one = chain(Taylor::<1, 3, 4>::seed(0.37, 0), Taylor::<1, 3, 4>::constant);
+        let two = chain(Taylor::<2, 3, 10>::seed(0.37, 0), Taylor::<2, 3, 10>::constant);
+        let t = table(2, 3);
+        for k in 0..4 {
+            let idx = t.exps.iter().position(|e| e[0] as usize == k && e[1] == 0).unwrap();
+            assert_eq!(one.c[k].to_bits(), two.c[idx].to_bits(), "coefficient {k}");
+        }
     }
 }

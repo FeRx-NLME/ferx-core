@@ -58,17 +58,16 @@ const DOSE_KEY_REL_TOL: f64 = 1e-9;
 /// earliest observation time (ties by index). `Err` names what is missing when a
 /// [`SeqMapGroup::Column`] is not in the data.
 pub(crate) fn seqmap_groups(
-    subject: &Subject,
-    rule: &SeqMapGroup,
+    subject: &Subject, rule: &SeqMapGroup,
 ) -> Result<Vec<Vec<usize>>, String> {
     let n = subject.obs_times.len();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| subject.obs_times[a].total_cmp(&subject.obs_times[b]));
     let keys: Vec<f64> = match rule {
         SeqMapGroup::Obs => return Ok(order.into_iter().map(|j| vec![j]).collect()),
-        SeqMapGroup::Dose => (0..n)
-            .map(|j| subject.obs_times[j] - subject.time_after_dose(j))
-            .collect(),
+        SeqMapGroup::Dose => {
+            (0..n).map(|j| subject.obs_times[j] - subject.time_after_dose(j)).collect()
+        }
         SeqMapGroup::Column(name) => (0..n)
             .map(|j| {
                 subject
@@ -147,36 +146,15 @@ pub(crate) fn censor_covariates_after(subject: &Subject, t_cut: f64) -> Subject 
         .iter()
         .map(|d| d.time)
         .zip(&subject.dose_covariates)
-        .chain(
-            subject
-                .obs_times
-                .iter()
-                .copied()
-                .zip(&subject.obs_covariates),
-        )
-        .chain(
-            subject
-                .pk_only_times
-                .iter()
-                .copied()
-                .zip(&subject.pk_only_covariates),
-        )
-        .chain(
-            subject
-                .reset_times
-                .iter()
-                .copied()
-                .zip(&subject.reset_covariates),
-        )
+        .chain(subject.obs_times.iter().copied().zip(&subject.obs_covariates))
+        .chain(subject.pk_only_times.iter().copied().zip(&subject.pk_only_covariates))
+        .chain(subject.reset_times.iter().copied().zip(&subject.reset_covariates))
         .filter(|(t, _)| *t <= t_cut)
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .map_or_else(|| subject.covariates.clone(), |(_, c)| c.clone());
 
     fn censor(
-        times: impl Iterator<Item = f64>,
-        maps: &mut [Covariates],
-        t_cut: f64,
-        state: &Covariates,
+        times: impl Iterator<Item = f64>, maps: &mut [Covariates], t_cut: f64, state: &Covariates,
     ) {
         for (t, m) in times.zip(maps.iter_mut()) {
             if t > t_cut {
@@ -185,30 +163,10 @@ pub(crate) fn censor_covariates_after(subject: &Subject, t_cut: f64) -> Subject 
         }
     }
     let mut out = subject.clone();
-    censor(
-        subject.doses.iter().map(|d| d.time),
-        &mut out.dose_covariates,
-        t_cut,
-        &state,
-    );
-    censor(
-        subject.obs_times.iter().copied(),
-        &mut out.obs_covariates,
-        t_cut,
-        &state,
-    );
-    censor(
-        subject.pk_only_times.iter().copied(),
-        &mut out.pk_only_covariates,
-        t_cut,
-        &state,
-    );
-    censor(
-        subject.reset_times.iter().copied(),
-        &mut out.reset_covariates,
-        t_cut,
-        &state,
-    );
+    censor(subject.doses.iter().map(|d| d.time), &mut out.dose_covariates, t_cut, &state);
+    censor(subject.obs_times.iter().copied(), &mut out.obs_covariates, t_cut, &state);
+    censor(subject.pk_only_times.iter().copied(), &mut out.pk_only_covariates, t_cut, &state);
+    censor(subject.reset_times.iter().copied(), &mut out.reset_covariates, t_cut, &state);
     out
 }
 
@@ -233,11 +191,7 @@ pub(crate) struct SubjectEval {
 
 /// The time of the latest observation in `groups`, or `None` for no observations.
 fn last_time(subject: &Subject, groups: &[Vec<usize>]) -> Option<f64> {
-    groups
-        .iter()
-        .flatten()
-        .map(|&j| subject.obs_times[j])
-        .max_by(f64::total_cmp)
+    groups.iter().flatten().map(|&j| subject.obs_times[j]).max_by(f64::total_cmp)
 }
 
 /// The earliest record (dose, observation, pk-only or reset) of `subject` — the cut-off
@@ -258,13 +212,8 @@ fn first_record_time(subject: &Subject) -> f64 {
 /// from `warm[k]` when present, else from `η̂_<k−1`), forecast group `k` from it, and
 /// score the forecast.
 pub(crate) fn seqmap_subject(
-    model: &CompiledModel,
-    subject: &Subject,
-    groups: &[Vec<usize>],
-    params: &ModelParameters,
-    mu_k: &[f64],
-    options: &FitOptions,
-    warm: &[DVector<f64>],
+    model: &CompiledModel, subject: &Subject, groups: &[Vec<usize>], params: &ModelParameters,
+    mu_k: &[f64], options: &FitOptions, warm: &[DVector<f64>],
 ) -> SubjectEval {
     let n_obs = subject.obs_times.len();
     let n_eta = model.n_eta;
@@ -326,30 +275,16 @@ pub(crate) fn seqmap_subject(
     }
 
     let sum: f64 = terms.iter().sum();
-    let ofv = if sum.is_finite() {
-        sum
-    } else {
-        SUBJECT_SENTINEL_NLL
-    };
-    SubjectEval {
-        ofv,
-        forecast,
-        terms,
-        etas,
-        unconverged,
-    }
+    let ofv = if sum.is_finite() { sum } else { SUBJECT_SENTINEL_NLL };
+    SubjectEval { ofv, forecast, terms, etas, unconverged }
 }
 
 /// Evaluate every subject at `params`, warm-starting each (subject, group) MAP from
 /// `warm` and leaving the solved `η̂_<k` there for the next call. The population OFV is
 /// summed in subject order so it does not depend on the rayon worker count (#703).
 pub(crate) fn seqmap_population(
-    model: &CompiledModel,
-    population: &Population,
-    groups: &[Vec<Vec<usize>>],
-    params: &ModelParameters,
-    options: &FitOptions,
-    warm: &mut [Vec<DVector<f64>>],
+    model: &CompiledModel, population: &Population, groups: &[Vec<Vec<usize>>],
+    params: &ModelParameters, options: &FitOptions, warm: &mut [Vec<DVector<f64>>],
 ) -> (f64, Vec<SubjectEval>) {
     let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
     let evals: Vec<SubjectEval> = population
@@ -371,21 +306,14 @@ pub(crate) fn seqmap_population(
 /// error. `fit()` refuses the error up front (`check_model_options`), so the driver only
 /// sees `Ok`.
 pub(crate) fn population_groups(
-    population: &Population,
-    options: &FitOptions,
+    population: &Population, options: &FitOptions,
 ) -> Result<Vec<Vec<Vec<usize>>>, String> {
-    population
-        .subjects
-        .iter()
-        .map(|s| seqmap_groups(s, &options.seqmap_group))
-        .collect()
+    population.subjects.iter().map(|s| seqmap_groups(s, &options.seqmap_group)).collect()
 }
 
 /// The per-observation forecast table of a SEQMAP evaluation, for `FitResult::seqmap`.
 pub(crate) fn seqmap_result(
-    population: &Population,
-    groups: &[Vec<Vec<usize>>],
-    evals: &[SubjectEval],
+    population: &Population, groups: &[Vec<Vec<usize>>], evals: &[SubjectEval],
     options: &FitOptions,
 ) -> SeqMapResult {
     let subjects = population
@@ -427,10 +355,7 @@ pub(crate) fn seqmap_result(
 /// fit reports, and what `fit()` re-runs to build `FitResult::seqmap`, so the table and
 /// the OFV come from the same solves.
 pub(crate) fn evaluate_cold(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    options: &FitOptions,
+    model: &CompiledModel, population: &Population, params: &ModelParameters, options: &FitOptions,
 ) -> Result<(f64, SeqMapResult), String> {
     let groups = population_groups(population, options)?;
     let mut warm = vec![Vec::new(); population.subjects.len()];
@@ -445,13 +370,9 @@ pub(crate) const E_SEQMAP_UNSUPPORTED: &str = "E_SEQMAP_UNSUPPORTED";
 /// reason names the feature and why; `None` when the model is in scope. Empty unless the
 /// chain runs SEQMAP.
 pub(crate) fn unsupported_model_reasons(
-    model: &CompiledModel,
-    options: &FitOptions,
+    model: &CompiledModel, options: &FitOptions,
 ) -> Vec<String> {
-    if !options
-        .method_chain()
-        .contains(&crate::types::EstimationMethod::SeqMap)
-    {
+    if !options.method_chain().contains(&crate::types::EstimationMethod::SeqMap) {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -471,10 +392,7 @@ pub(crate) fn unsupported_model_reasons(
         );
     }
     if model.mixture.is_some() {
-        refuse(
-            "[mixture] models",
-            "the forecast would need a class-weighted MAP",
-        );
+        refuse("[mixture] models", "the forecast would need a class-weighted MAP");
     }
     #[cfg(feature = "survival")]
     if !model.endpoints.is_empty() {
@@ -484,10 +402,7 @@ pub(crate) fn unsupported_model_reasons(
         );
     }
     if model.is_sde() {
-        refuse(
-            "a [diffusion] block",
-            "the EKF likelihood is not a point-forecast score",
-        );
+        refuse("a [diffusion] block", "the EKF likelihood is not a point-forecast score");
     }
     if !model.residual_correlations.is_empty() || model.residual_serial.is_some() {
         refuse(
@@ -496,10 +411,7 @@ pub(crate) fn unsupported_model_reasons(
         );
     }
     if model.frem_config.is_some() {
-        refuse(
-            "FREM covariate observations",
-            "they are not forecastable samples",
-        );
+        refuse("FREM covariate observations", "they are not forecastable samples");
     }
     if matches!(model.bloq_in_force(), crate::types::BloqMethod::M3) {
         refuse(
@@ -513,14 +425,9 @@ pub(crate) fn unsupported_model_reasons(
             "the penalty is not added to the forecast objective",
         );
     }
-    if !matches!(
-        options.optimizer,
-        crate::types::Optimizer::Auto | crate::types::Optimizer::Bobyqa
-    ) {
-        refuse(
-            "the requested optimizer",
-            "SEQMAP runs BOBYQA (optimizer = auto or bobyqa)",
-        );
+    if !matches!(options.optimizer, crate::types::Optimizer::Auto | crate::types::Optimizer::Bobyqa)
+    {
+        refuse("the requested optimizer", "SEQMAP runs BOBYQA (optimizer = auto or bobyqa)");
     }
     out
 }
@@ -528,8 +435,7 @@ pub(crate) fn unsupported_model_reasons(
 /// [`unsupported_model_reasons`] as `E_SEQMAP_UNSUPPORTED` diagnostics, for
 /// `check_model_options`.
 pub(crate) fn check_seqmap_model(
-    model: &CompiledModel,
-    options: &FitOptions,
+    model: &CompiledModel, options: &FitOptions,
 ) -> Vec<crate::diagnostics::Diagnostic> {
     unsupported_model_reasons(model, options)
         .into_iter()
@@ -542,21 +448,15 @@ pub(crate) fn check_seqmap_model(
 
 /// The data side of the scope check: a `seqmap_group` column that some subject lacks.
 pub(crate) fn check_seqmap_data(
-    population: &Population,
-    options: &FitOptions,
+    population: &Population, options: &FitOptions,
 ) -> Vec<crate::diagnostics::Diagnostic> {
-    if !options
-        .method_chain()
-        .contains(&crate::types::EstimationMethod::SeqMap)
-    {
+    if !options.method_chain().contains(&crate::types::EstimationMethod::SeqMap) {
         return Vec::new();
     }
     match population_groups(population, options) {
         Ok(_) => Vec::new(),
-        Err(e) => vec![
-            crate::diagnostics::Diagnostic::error(E_SEQMAP_UNSUPPORTED, &e)
-                .with_block("fit_options"),
-        ],
+        Err(e) => vec![crate::diagnostics::Diagnostic::error(E_SEQMAP_UNSUPPORTED, &e)
+            .with_block("fit_options")],
     }
 }
 
@@ -564,21 +464,18 @@ pub(crate) fn check_seqmap_data(
 /// fit: both differentiate or resample the FOCE marginal, which is not the objective a
 /// SEQMAP fit minimised, so their answer would describe some other estimator.
 pub(crate) fn refuse_posthoc_on_seqmap(
-    fit: &crate::types::FitResult,
-    step: &str,
+    fit: &crate::types::FitResult, step: &str,
 ) -> Result<(), crate::diagnostics::EngineError> {
     if fit.method != crate::types::EstimationMethod::SeqMap {
         return Ok(());
     }
-    Err(crate::diagnostics::EngineError::from_diagnostic(
-        crate::diagnostics::Diagnostic::error(
-            E_SEQMAP_UNSUPPORTED,
-            format!(
-                "{step} does not apply to a method = seqmap fit: it scores the FOCE marginal \
+    Err(crate::diagnostics::EngineError::from_diagnostic(crate::diagnostics::Diagnostic::error(
+        E_SEQMAP_UNSUPPORTED,
+        format!(
+            "{step} does not apply to a method = seqmap fit: it scores the FOCE marginal \
                  likelihood, and SEQMAP's sequential-forecast objective is not a likelihood."
-            ),
         ),
-    ))
+    )))
 }
 
 /// Step, in the packed `log L_ii` coordinate, of the post-fit probe that asks whether
@@ -592,9 +489,7 @@ const FLAT_OMEGA_STEP: f64 = 0.1;
 /// (`final_inner_solve`), which the sdtab and diagnostics read. No covariance step is
 /// run.
 pub fn run_seqmap(
-    model: &CompiledModel,
-    population: &Population,
-    init_params: &ModelParameters,
+    model: &CompiledModel, population: &Population, init_params: &ModelParameters,
     options: &FitOptions,
 ) -> OuterResult {
     let mut warnings = Vec::new();
@@ -607,12 +502,7 @@ pub fn run_seqmap(
             .collect()
     });
 
-    let PackedStart {
-        packed: mut x0,
-        bounds,
-        fixed,
-        moves: _,
-    } = pack_with_bounds(init_params);
+    let PackedStart { packed: mut x0, bounds, fixed, moves: _ } = pack_with_bounds(init_params);
     clamp_to_bounds(&mut x0, &bounds);
     let free: Vec<usize> = (0..x0.len()).filter(|&i| !fixed[i]).collect();
     let expand = |z: &[f64]| -> Vec<f64> {
@@ -644,11 +534,7 @@ pub fn run_seqmap(
         if options.verbose {
             eprintln!("  SEQMAP eval {:>4}: OFV = {ofv:.6}", st.n_evals);
         }
-        let ofv = if ofv.is_finite() {
-            ofv
-        } else {
-            NONFINITE_OBJECTIVE
-        };
+        let ofv = if ofv.is_finite() { ofv } else { NONFINITE_OBJECTIVE };
         if ofv < st.best.0 {
             st.best = (ofv, z.to_vec());
         }
@@ -718,10 +604,7 @@ pub fn run_seqmap(
              final estimates."
         ));
     }
-    let n_sentinel = evals
-        .iter()
-        .filter(|e| e.ofv >= SUBJECT_SENTINEL_NLL)
-        .count();
+    let n_sentinel = evals.iter().filter(|e| e.ofv >= SUBJECT_SENTINEL_NLL).count();
     if n_sentinel > 0 {
         warnings.push(format!(
             "SEQMAP: {n_sentinel} subject(s) have a forecast whose residual variance could not \
@@ -754,32 +637,15 @@ pub fn run_seqmap(
 
     OuterResult {
         packed_estimate: Some(pack_params(&params)),
-        params,
         ofv,
         converged,
         n_iterations,
         eta_hats: posthoc.etas,
         h_matrices: posthoc.h_mats,
         kappas: posthoc.kappas,
-        covariance_matrix: None,
-        covariance_method: None,
-        covariance_wall_time_secs: 0.0,
         warnings,
-        saem_mu_ref_m_step_evals_saved: None,
-        saem_n_subjects_hmc: None,
-        saem_mh_accept_tail: None,
         ebe_convergence_warnings: unconverged,
-        max_unconverged_subjects: 0,
-        total_ebe_fallbacks: 0,
-        final_gradient: None,
-        final_gradient_source: None,
-        sir_fallback_proposal: None,
-        impmap_trace: None,
-        bayes: None,
-        cond_dist: None,
-        left_init: None,
-        mixture_posteriors: None,
-        vi: None,
+        ..OuterResult::from_params(params)
     }
 }
 
@@ -788,14 +654,8 @@ pub fn run_seqmap(
 /// sits wherever BOBYQA left it — typically an `η` no forecast is sensitive to.
 #[allow(clippy::too_many_arguments)]
 fn flat_omega_warnings(
-    model: &CompiledModel,
-    population: &Population,
-    groups: &[Vec<Vec<usize>>],
-    init_params: &ModelParameters,
-    x: &[f64],
-    fixed: &[bool],
-    ofv: f64,
-    options: &FitOptions,
+    model: &CompiledModel, population: &Population, groups: &[Vec<Vec<usize>>],
+    init_params: &ModelParameters, x: &[f64], fixed: &[bool], ofv: f64, options: &FitOptions,
 ) -> Vec<String> {
     let tol = flat_omega_tolerance(ofv);
     let kinds = coordinate_kinds(init_params);

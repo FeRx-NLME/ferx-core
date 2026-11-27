@@ -1,38 +1,18 @@
-#![allow(unused_imports)]
 //! Extracted verbatim from `api/mod.rs` (production peel). See the module-
 //! doc / Key Modules table for the split rationale.
 use super::*;
-use crate::diagnostics::{first_error, CheckReport, Diagnostic};
-use crate::estimation::outer_optimizer::optimize_population;
+use crate::cold_sort::ColdSort;
+use crate::estimation::parameterization::theta_se_from_packed;
 use crate::estimation::parameterization::{
-    chol_lt_idx, lower_tri_iter, omega_cholesky_jacobian, omega_packed_len, rho_chain,
-    rho_packed_start, theta_packs_log, PackedCoordKind,
-};
-use crate::estimation::saem;
-use crate::io::datareader::{
-    read_nonmem_csv_filtered_mapped, read_nonmem_csv_mapped,
-    read_nonmem_csv_with_covariates_filtered_mapped, read_nonmem_csv_with_covariates_mapped,
-    SelectionFilter, ERR_COV_MISSING_COLUMNS, ERR_COV_NON_NUMERIC,
-};
-use crate::pk;
-use crate::propensity_match::MatchMethod;
-use crate::sim::adaptive::{
-    AdaptiveRun, AdaptiveSubjectMetrics, ControllerCtx, DecisionLogEntry, DoseAction,
-    DoseLedgerEntry, MonitorSpec,
+    chol_lt_idx, omega_cholesky_jacobian, omega_packed_len, rho_chain, rho_packed_start,
+    PackedCoordKind,
 };
 use crate::stats::likelihood::{
     build_frem_r_override, compute_cwres_cov, foce_subject_nll_cov, foce_subject_nll_iov_cov,
     foce_subject_nll_iov_linearized, iov_linearization, population_variance_preds_iov,
 };
-use crate::stats::residual_error::{compute_iwres_with_correlations, iwres_autocorrelation};
-use crate::types::*;
+use crate::stats::residual_error::compute_iwres_with_correlations;
 use nalgebra::{DMatrix, DVector};
-use rand::{RngExt, SeedableRng};
-use rand_distr::{Distribution, Normal};
-use rayon::prelude::*;
-use std::collections::HashMap;
-use std::path::Path;
-use std::time::Instant;
 
 /// Rebuild `warnings_structured` from the current `warnings` vec.
 ///
@@ -124,8 +104,7 @@ pub(crate) struct DiagStats<'a> {
 /// `cov_condition_number` in particular is documented as `+Inf` for a
 /// near-singular parameter space, so it is dropped from the payload there.
 pub(crate) fn diagnostic_details(
-    code: &crate::types::WarningCode,
-    s: &DiagStats,
+    code: &crate::types::WarningCode, s: &DiagStats,
 ) -> Option<serde_json::Value> {
     use crate::types::WarningCode;
     match code {
@@ -176,11 +155,9 @@ pub(crate) fn diagnostic_details(
             }
             _ => None,
         },
-        WarningCode::CovarianceFailed | WarningCode::CovarianceRegularized => covariance_details(
-            s.cov_condition_number,
-            s.cov_eigenvalues,
-            s.covariance_method,
-        ),
+        WarningCode::CovarianceFailed | WarningCode::CovarianceRegularized => {
+            covariance_details(s.cov_condition_number, s.cov_eigenvalues, s.covariance_method)
+        }
         _ => None,
     }
 }
@@ -194,10 +171,7 @@ fn insert_covariance_method(
     covariance_method: Option<crate::types::CovarianceMethod>,
 ) {
     if let Some(m) = covariance_method {
-        obj.insert(
-            "covariance_method".to_string(),
-            serde_json::json!(m.label()),
-        );
+        obj.insert("covariance_method".to_string(), serde_json::json!(m.label()));
     }
 }
 
@@ -208,8 +182,7 @@ fn insert_covariance_method(
 /// diagnose a non-PD Hessian). Non-finite values are skipped; returns `None` if
 /// nothing usable is available.
 fn covariance_details(
-    cov_condition_number: Option<f64>,
-    cov_eigenvalues: Option<&[f64]>,
+    cov_condition_number: Option<f64>, cov_eigenvalues: Option<&[f64]>,
     covariance_method: Option<crate::types::CovarianceMethod>,
 ) -> Option<serde_json::Value> {
     let mut obj = serde_json::Map::new();
@@ -225,10 +198,7 @@ fn covariance_details(
             let min = finite.iter().copied().fold(f64::INFINITY, f64::min);
             let n_neg = finite.iter().filter(|&&v| v < 0.0).count();
             obj.insert("min_eigenvalue".to_string(), serde_json::json!(min));
-            obj.insert(
-                "n_negative_eigenvalues".to_string(),
-                serde_json::json!(n_neg),
-            );
+            obj.insert("n_negative_eigenvalues".to_string(), serde_json::json!(n_neg));
         }
     }
     if obj.is_empty() {
@@ -244,20 +214,13 @@ pub(crate) fn probe_nlopt_algorithms() -> Vec<String> {
         0.0
     }
     let available = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _opt = nlopt::Nlopt::new(
-            nlopt::Algorithm::Crs2Lm,
-            1,
-            dummy_obj,
-            nlopt::Target::Minimize,
-            (),
-        );
+        let _opt =
+            nlopt::Nlopt::new(nlopt::Algorithm::Crs2Lm, 1, dummy_obj, nlopt::Target::Minimize, ());
     }));
     if available.is_err() {
-        vec![
-            "NLopt CRS2-LM not available in this build — global_search = true will fail. \
+        vec!["NLopt CRS2-LM not available in this build — global_search = true will fail. \
              Install a full NLopt build: brew install nlopt / apt install libnlopt-dev"
-                .to_string(),
-        ]
+            .to_string()]
     } else {
         vec![]
     }
@@ -286,10 +249,7 @@ const OFFDIAG_EPS: f64 = 1e-15;
 /// Returns `None` when the matrix is diagonal (no off-diagonals above
 /// `OFFDIAG_EPS`).
 pub(crate) fn compute_param_corr(
-    omega: &DMatrix<f64>,
-    log_transformed: &[bool],
-    names: &[String],
-    warn_prefix: &str,
+    omega: &DMatrix<f64>, log_transformed: &[bool], names: &[String], warn_prefix: &str,
     warnings: &mut Vec<String>,
 ) -> Option<DMatrix<f64>> {
     let n = omega.nrows();
@@ -369,9 +329,7 @@ pub(crate) fn compute_param_corr(
 /// real estimator that owns the step itself, so it must not be skipped. Split out
 /// of `fit()` so the per-stage gating is unit-testable.
 pub(crate) fn is_last_estimating_stage(
-    chain: &[EstimationMethod],
-    stage_idx: usize,
-    eval_only: &[EstimationMethod],
+    chain: &[EstimationMethod], stage_idx: usize, eval_only: &[EstimationMethod],
 ) -> bool {
     let is_last = stage_idx + 1 == chain.len();
     // Every remaining stage is a pure evaluator, so *this* one is the last that estimates.
@@ -391,10 +349,15 @@ pub(crate) fn is_last_estimating_stage(
 /// chain — `fit_inner` blanks `stage_opts.methods` per stage, so the GN stage sees
 /// `method = gn` and no chain. This is the other half of that exemption, applied
 /// where the chain *is* visible: a GN stage followed by a further estimating stage
-/// drops the warning, a trailing one keeps it. Every other warning passes through.
+/// drops the warning, a trailing one keeps it. The #2438 BHHH rank warning, which also says
+/// to let something else finish the fit, follows the same rule. Every other warning passes
+/// through.
 pub(crate) fn keep_gn_zero_eta_warning(warning: &str, is_last_estimating: bool) -> bool {
+    use crate::estimation::gauss_newton::{
+        is_gn_rank_deficient_warning, GN_ZERO_ETA_NONCONVERGENCE_WARNING,
+    };
     is_last_estimating
-        || warning != crate::estimation::gauss_newton::GN_ZERO_ETA_NONCONVERGENCE_WARNING
+        || (warning != GN_ZERO_ETA_NONCONVERGENCE_WARNING && !is_gn_rank_deficient_warning(warning))
 }
 
 /// Resolve the reported [`CovarianceStatus`] from the three signals that
@@ -404,9 +367,7 @@ pub(crate) fn keep_gn_zero_eta_warning(warning: &str, is_last_estimating: bool) 
 /// covariance always wins over a fallback, which wins over a plain failure — is
 /// unit-testable without driving a full fit to a non-PD Hessian.
 pub(crate) fn resolve_covariance_status(
-    run_covariance_step: bool,
-    has_covariance_matrix: bool,
-    has_sir_fallback: bool,
+    run_covariance_step: bool, has_covariance_matrix: bool, has_sir_fallback: bool,
 ) -> CovarianceStatus {
     if !run_covariance_step {
         CovarianceStatus::NotRequested
@@ -435,10 +396,7 @@ pub(crate) fn resolve_covariance_status(
 /// though the rectified-|λ| proposal for exactly that case had already been
 /// built (#972).
 pub(crate) fn should_run_sir_fallback(
-    fallback_is_sir: bool,
-    sir_requested: bool,
-    has_covariance_matrix: bool,
-    normal_sir_ran: bool,
+    fallback_is_sir: bool, sir_requested: bool, has_covariance_matrix: bool, normal_sir_ran: bool,
     has_fallback_proposal: bool,
 ) -> bool {
     (fallback_is_sir || sir_requested)
@@ -473,12 +431,8 @@ pub(crate) fn should_run_sir_fallback(
 /// has already pushed its own `"SIR fallback failed: …"` warning, so this
 /// returns `None` to avoid stacking two messages on one failure.
 pub(crate) fn sir_unavailable_warning(
-    sir_requested: bool,
-    covariance_requested: bool,
-    bayes_fit: bool,
-    has_covariance_matrix: bool,
-    has_fallback_proposal: bool,
-    sir_ran: bool,
+    sir_requested: bool, covariance_requested: bool, bayes_fit: bool, has_covariance_matrix: bool,
+    has_fallback_proposal: bool, sir_ran: bool,
 ) -> Option<String> {
     if !sir_requested || has_covariance_matrix || sir_ran {
         return None;
@@ -536,16 +490,9 @@ pub(crate) fn sir_unavailable_warning(
 /// caller, so the unit test that reaches this path sees the warm start the fit hands.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_sir_fallback(
-    options: &FitOptions,
-    has_covariance_matrix: bool,
-    normal_sir_ran: bool,
-    fallback_proposal: Option<&DMatrix<f64>>,
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    eta_hats: &[DVector<f64>],
-    kappas: &[Vec<DVector<f64>>],
-    ofv: f64,
+    options: &FitOptions, has_covariance_matrix: bool, normal_sir_ran: bool,
+    fallback_proposal: Option<&DMatrix<f64>>, model: &CompiledModel, population: &Population,
+    params: &ModelParameters, eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], ofv: f64,
     warnings: &mut Vec<String>,
 ) -> Option<crate::estimation::sir::SirResult> {
     if crate::cancel::is_cancelled(&options.cancel) {
@@ -591,8 +538,7 @@ pub(crate) fn resolve_sir_fallback(
 /// whose SIR did not run reports `sir_seed = None` whatever seed it was handed
 /// (#1758).
 pub(crate) fn apply_sir_result(
-    out: &mut FitResult,
-    normal: Option<&crate::estimation::sir::SirResult>,
+    out: &mut FitResult, normal: Option<&crate::estimation::sir::SirResult>,
     fallback: Option<&crate::estimation::sir::SirResult>,
 ) {
     let sir = normal.or(fallback);
@@ -618,19 +564,14 @@ pub(crate) fn cov_diagnostics(cov: Option<&DMatrix<f64>>) -> (Option<Vec<f64>>, 
     }
     let sub = DMatrix::from_fn(free.len(), free.len(), |a, b| cov[(free[a], free[b])]);
     let std_devs: Vec<f64> = (0..free.len()).map(|a| sub[(a, a)].sqrt()).collect();
-    let cor = DMatrix::from_fn(free.len(), free.len(), |a, b| {
-        sub[(a, b)] / (std_devs[a] * std_devs[b])
-    });
+    let cor =
+        DMatrix::from_fn(free.len(), free.len(), |a, b| sub[(a, b)] / (std_devs[a] * std_devs[b]));
     let eig = cor.symmetric_eigen();
     let mut eigenvalues: Vec<f64> = eig.eigenvalues.iter().cloned().collect();
-    eigenvalues.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    eigenvalues.cold_sort_by(&|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
     let min_ev = eigenvalues.last().copied().unwrap_or(0.0);
     let max_ev = eigenvalues.first().copied().unwrap_or(0.0);
-    let condition_number = if min_ev > 1e-10 {
-        max_ev / min_ev
-    } else {
-        f64::INFINITY
-    };
+    let condition_number = if min_ev > 1e-10 { max_ev / min_ev } else { f64::INFINITY };
     (Some(eigenvalues), Some(condition_number))
 }
 
@@ -644,6 +585,9 @@ pub(crate) fn cov_diagnostics(cov: Option<&DMatrix<f64>>) -> (Option<Vec<f64>>, 
 /// typical values and silently corrupt IPRED/PRED/IWRES/CWRES (and the per-subject
 /// OFV) for every subject the fit assigned to another class. For the same reason
 /// the subject's Ω and Σ are its class's (`mixture::class_params`), not the base.
+///
+/// `agq` is the published objective's `(n_agq, anchor)` when it is a quadrature one: the
+/// OFV contribution is then that objective's term ([`ContributionSource`]).
 ///
 /// # Parallel over subjects, and why the stats come back as a value (#1329)
 ///
@@ -666,21 +610,14 @@ pub(crate) fn cov_diagnostics(cov: Option<&DMatrix<f64>>) -> (Option<Vec<f64>>, 
 /// Pass `false` on a model that integrates nothing: entering a scope *activates*
 /// per-segment recording, and a closed-form model has no segments to record.
 pub(crate) fn compute_subject_results(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    eta_hats: &[DVector<f64>],
-    h_matrices: &[DMatrix<f64>],
-    kappas_per_subject: &[Vec<DVector<f64>>],
-    interaction: bool,
-    mixest: Option<&[usize]>,
-    collect_solver_stats: bool,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    eta_hats: &[DVector<f64>], h_matrices: &[DMatrix<f64>],
+    kappas_per_subject: &[Vec<DVector<f64>>], interaction: bool, mixest: Option<&[usize]>,
+    agq: Option<(usize, crate::types::HessianAnchor)>, collect_solver_stats: bool,
 ) -> (Vec<SubjectResult>, crate::ode::solver::OdeSolverStats) {
-    let per_subject: Vec<(SubjectResult, crate::ode::solver::OdeSolverStats)> = population
-        .subjects
-        .par_iter()
-        .enumerate()
-        .map(|(i, subject)| {
+    let per_subject: Vec<(SubjectResult, crate::ode::solver::OdeSolverStats)> =
+        crate::par::map(population.subjects.len(), |i| {
+            let subject = &population.subjects[i];
             // Declared before the mixture guard so it is dropped *after* it: the
             // scope must still be open while this subject's integrations run.
             let stats_scope =
@@ -700,11 +637,8 @@ pub(crate) fn compute_subject_results(
             let params = class_params.as_ref().unwrap_or(params);
             let eta = &eta_hats[i];
             let h = &h_matrices[i];
-            let kappas: &[DVector<f64>] = if i < kappas_per_subject.len() {
-                kappas_per_subject[i].as_slice()
-            } else {
-                &[]
-            };
+            let kappas: &[DVector<f64>] =
+                if i < kappas_per_subject.len() { kappas_per_subject[i].as_slice() } else { &[] };
 
             // Individual predictions: f(eta_hat), with occasion-specific kappas for IOV.
             // Uses the continuous per-occasion-aware prediction (issue #104) for IOV
@@ -729,10 +663,7 @@ pub(crate) fn compute_subject_results(
             // CWRES and the OFV contribution below — the same `[η, κ₁…κ_K]` system the
             // fit's marginal scored (#1948).
             let omega_iov = (!kappas.is_empty()).then(|| {
-                params
-                    .omega_iov
-                    .as_ref()
-                    .expect("omega_iov present when kappas non-empty")
+                params.omega_iov.as_ref().expect("omega_iov present when kappas non-empty")
             });
             let iov_lin = omega_iov.and_then(|omega_iov| {
                 iov_linearization(
@@ -840,7 +771,7 @@ pub(crate) fn compute_subject_results(
                 ),
                 _ => None,
             };
-            let r_preds: Option<&[f64]> = if !model.error_spec.has_f_dependent_variance() {
+            let r_preds: Option<&[f64]> = if !model.has_f_dependent_variance() {
                 None
             } else if interaction {
                 Some(ipred.as_slice())
@@ -877,8 +808,19 @@ pub(crate) fn compute_subject_results(
                 }
             };
 
-            // OFV contribution
-            let ofv_i = if !kappas.is_empty() {
+            // OFV contribution: the quadrature objective's own term when it has one (#3149),
+            // so the contributions sum to its OFV; else the FOCE/FOCEI marginal.
+            let ofv_i = if let Some((n_agq, anchor)) = agq {
+                crate::estimation::agq::agq_subject_term(
+                    model,
+                    subject,
+                    params,
+                    eta.as_slice(),
+                    kappas,
+                    n_agq,
+                    anchor,
+                )
+            } else if !kappas.is_empty() {
                 match &iov_lin {
                     Some(lin) => foce_subject_nll_iov_linearized(
                         model,
@@ -928,6 +870,8 @@ pub(crate) fn compute_subject_results(
                 // Filled post-fit (only when npde_nsim > 0); see compute_npde_npd.
                 npde: vec![],
                 npd: vec![],
+                epred: vec![],
+                pwres: vec![],
                 ofv_contribution: 2.0 * ofv_i,
                 cens: subject.cens.clone(),
                 n_obs: subject.observations.len(),
@@ -942,12 +886,24 @@ pub(crate) fn compute_subject_results(
                 // EBE η (§8.8.5). Empty for every model without a binary endpoint, so
                 // existing output is untouched.
                 #[cfg(feature = "survival")]
-                discrete_rows: crate::categorical::binary_diagnostics(
-                    model,
-                    subject,
-                    &params.theta,
-                    eta.as_slice(),
-                ),
+                discrete_rows: {
+                    let mut rows = crate::categorical::binary_diagnostics(
+                        model,
+                        subject,
+                        &params.theta,
+                        eta.as_slice(),
+                    );
+                    // Count records (#2877): mean at η = 0 / EBE and the Pearson residual.
+                    rows.extend(crate::categorical::count_diagnostics(
+                        model,
+                        subject,
+                        &params.theta,
+                        eta.as_slice(),
+                    ));
+                    rows
+                },
+                #[cfg(not(feature = "survival"))]
+                discrete_rows: Vec::new(),
                 // TTE per-record residuals at the same EBE, off the curves the OFV
                 // contribution above scored (#901). Empty without a TTE endpoint.
                 #[cfg(feature = "survival")]
@@ -962,8 +918,7 @@ pub(crate) fn compute_subject_results(
             // scope (usually none) this worker had before.
             let stats = stats_scope.map(|s| s.collected()).unwrap_or_default();
             (subject_result, stats)
-        })
-        .collect();
+        });
 
     let mut solver_stats = crate::ode::solver::OdeSolverStats::default();
     let mut subjects = Vec::with_capacity(per_subject.len());
@@ -984,9 +939,7 @@ pub(crate) fn compute_subject_results(
 /// (the occasion's first observation, or the subject's covariates when the
 /// occasion carries only doses), matching the granularity κ is drawn at.
 pub(crate) fn kappa_weight_typicals(
-    model: &CompiledModel,
-    population: &Population,
-    theta: &[f64],
+    model: &CompiledModel, population: &Population, theta: &[f64],
 ) -> Vec<Option<f64>> {
     if !model.has_weighted_kappa() {
         return Vec::new();
@@ -1029,9 +982,7 @@ pub(crate) fn kappa_weight_typicals(
                         let occs: Vec<u32> = group.iter().map(|&g| cells[g].0).collect();
                         let pk_only = (0..subj.pk_only_times.len())
                             .find(|&m| {
-                                subj.pk_only_occasions
-                                    .get(m)
-                                    .is_some_and(|o| occs.contains(o))
+                                subj.pk_only_occasions.get(m).is_some_and(|o| occs.contains(o))
                             })
                             .map(|m| (subj.pk_only_cov(m), subj.param_time_pk_only(m)));
                         pk_only
@@ -1068,7 +1019,7 @@ pub(crate) fn kappa_weight_typicals(
             if vals.is_empty() {
                 return None;
             }
-            vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            vals.cold_sort_by(&|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             Some(vals[vals.len() / 2])
         })
         .collect()
@@ -1078,19 +1029,15 @@ pub(crate) fn kappa_weight_typicals(
 /// `informed` (parallel per subject, from `iov_group_informed`), with the group's
 /// position in that subject's own list kept. A group with no mask entry is kept.
 fn informed_kappas<'a>(
-    kappas_per_subject: &'a [Vec<DVector<f64>>],
-    informed: &'a [Vec<bool>],
+    kappas_per_subject: &'a [Vec<DVector<f64>>], informed: &'a [Vec<bool>],
 ) -> impl Iterator<Item = (usize, &'a DVector<f64>)> + 'a {
-    kappas_per_subject
-        .iter()
-        .enumerate()
-        .flat_map(move |(i, occ_kappas)| {
-            let mask = informed.get(i);
-            occ_kappas
-                .iter()
-                .enumerate()
-                .filter(move |(g, _)| mask.and_then(|m| m.get(*g)).copied().unwrap_or(true))
-        })
+    kappas_per_subject.iter().enumerate().flat_map(move |(i, occ_kappas)| {
+        let mask = informed.get(i);
+        occ_kappas
+            .iter()
+            .enumerate()
+            .filter(move |(g, _)| mask.and_then(|m| m.get(*g)).copied().unwrap_or(true))
+    })
 }
 
 /// `1 - sqrt(mean(κ̂²)) / sqrt(var)` over `kappas` for kappa `k`; NaN when `var` is
@@ -1121,20 +1068,15 @@ fn shrinkage_of(vals: &[f64], var: f64) -> f64 {
 /// contributes nothing. Returns NaN for a given kappa when the corresponding diagonal
 /// of `omega_iov` is non-positive or when fewer than two informed pairs remain.
 pub(crate) fn compute_kappa_shrinkage(
-    kappas_per_subject: &[Vec<DVector<f64>>],
-    informed: &[Vec<bool>],
-    omega_iov: &DMatrix<f64>,
+    kappas_per_subject: &[Vec<DVector<f64>>], informed: &[Vec<bool>], omega_iov: &DMatrix<f64>,
 ) -> Vec<f64> {
     let n_kappa = omega_iov.nrows();
     if n_kappa == 0 {
         return vec![];
     }
-    let all_kappas: Vec<&DVector<f64>> = informed_kappas(kappas_per_subject, informed)
-        .map(|(_, kv)| kv)
-        .collect();
-    (0..n_kappa)
-        .map(|k| kappa_shrinkage_over(&all_kappas, omega_iov[(k, k)], k))
-        .collect()
+    let all_kappas: Vec<&DVector<f64>> =
+        informed_kappas(kappas_per_subject, informed).map(|(_, kv)| kv).collect();
+    (0..n_kappa).map(|k| kappa_shrinkage_over(&all_kappas, omega_iov[(k, k)], k)).collect()
 }
 
 /// `(shrinkage_kappa, shrinkage_kappa_by_occ)` of a fit over `population`: both pooled
@@ -1143,9 +1085,7 @@ pub(crate) fn compute_kappa_shrinkage(
 /// `model` carries no state between records, so there only a group's own observations
 /// inform it.
 pub(crate) fn kappa_shrinkages(
-    model: &CompiledModel,
-    population: &Population,
-    kappas_per_subject: &[Vec<DVector<f64>>],
+    model: &CompiledModel, population: &Population, kappas_per_subject: &[Vec<DVector<f64>>],
     omega_iov: &DMatrix<f64>,
 ) -> (Vec<f64>, Vec<Vec<f64>>) {
     let informed: Vec<Vec<bool>> = population
@@ -1180,28 +1120,20 @@ pub(crate) struct NestedKappaFacts {
 }
 
 pub(crate) fn nested_kappa_facts(
-    model: &CompiledModel,
-    population: &Population,
-    kappas_per_subject: &[Vec<DVector<f64>>],
+    model: &CompiledModel, population: &Population, kappas_per_subject: &[Vec<DVector<f64>>],
     omega_iov: &DMatrix<f64>,
 ) -> Option<NestedKappaFacts> {
     use crate::stats::nested_levels::NestedLayout;
     let levels = model.nested_levels()?;
-    let kappa_levels: Vec<String> = levels
-        .kappa_level
-        .iter()
-        .map(|&l| levels.levels[l].name.clone())
-        .collect();
+    let kappa_levels: Vec<String> =
+        levels.kappa_level.iter().map(|&l| levels.levels[l].name.clone()).collect();
     let mut by_level: Vec<crate::types::LevelKappaEbes> = levels
         .levels
         .iter()
         .enumerate()
         .map(|(l, level)| crate::types::LevelKappaEbes {
             level: level.name.clone(),
-            columns: levels.levels[..=l]
-                .iter()
-                .map(|x| x.column.clone())
-                .collect(),
+            columns: levels.levels[..=l].iter().map(|x| x.column.clone()).collect(),
             kappa_names: (0..model.n_kappa)
                 .filter(|&k| levels.kappa_level[k] == l)
                 .map(|k| model.kappa_names[k].clone())
@@ -1241,23 +1173,15 @@ pub(crate) fn nested_kappa_facts(
                             pooled[k].push(v);
                         }
                     }
-                    crate::types::LevelGroupEbe {
-                        labels: layout.labels(g, l),
-                        kappa,
-                    }
+                    crate::types::LevelGroupEbe { labels: layout.labels(g, l), kappa }
                 })
                 .collect();
             entry.groups.push(groups);
         }
     }
-    let shrinkage = (0..model.n_kappa)
-        .map(|k| shrinkage_of(&pooled[k], omega_iov[(k, k)]))
-        .collect();
-    Some(NestedKappaFacts {
-        kappa_levels,
-        by_level,
-        shrinkage,
-    })
+    let shrinkage =
+        (0..model.n_kappa).map(|k| shrinkage_of(&pooled[k], omega_iov[(k, k)])).collect();
+    Some(NestedKappaFacts { kappa_levels, by_level, shrinkage })
 }
 
 /// Kappa shrinkage broken out by occasion index.
@@ -1281,20 +1205,14 @@ pub(crate) fn nested_kappa_facts(
 /// Returns an empty outer vec when fewer than two distinct occasions are present
 /// or no kappa parameters exist.
 pub(crate) fn compute_kappa_shrinkage_by_occ(
-    kappas_per_subject: &[Vec<DVector<f64>>],
-    informed: &[Vec<bool>],
-    omega_iov: &DMatrix<f64>,
+    kappas_per_subject: &[Vec<DVector<f64>>], informed: &[Vec<bool>], omega_iov: &DMatrix<f64>,
 ) -> Vec<Vec<f64>> {
     let n_kappa = omega_iov.nrows();
     if n_kappa == 0 {
         return vec![];
     }
     // Determine max number of occasions across subjects.
-    let n_occ = kappas_per_subject
-        .iter()
-        .map(|v| v.len())
-        .max()
-        .unwrap_or(0);
+    let n_occ = kappas_per_subject.iter().map(|v| v.len()).max().unwrap_or(0);
     if n_occ < 2 {
         return vec![];
     }
@@ -1304,9 +1222,7 @@ pub(crate) fn compute_kappa_shrinkage_by_occ(
                 .filter(|(g, _)| *g == occ_idx)
                 .map(|(_, kv)| kv)
                 .collect();
-            (0..n_kappa)
-                .map(|k| kappa_shrinkage_over(&occ_kappas, omega_iov[(k, k)], k))
-                .collect()
+            (0..n_kappa).map(|k| kappa_shrinkage_over(&occ_kappas, omega_iov[(k, k)], k)).collect()
         })
         .collect()
 }
@@ -1342,11 +1258,8 @@ pub(crate) fn compute_eta_shrinkage(subjects: &[SubjectResult], omega: &DMatrix<
 /// IWRES has model-imposed mean 0 and variance 1, so the uncentered second
 /// moment with `n` divisor is the natural estimator (matches NONMEM).
 pub(crate) fn compute_eps_shrinkage(subjects: &[SubjectResult]) -> f64 {
-    let vals: Vec<f64> = subjects
-        .iter()
-        .flat_map(|s| s.iwres.iter().copied())
-        .filter(|v| v.is_finite())
-        .collect();
+    let vals: Vec<f64> =
+        subjects.iter().flat_map(|s| s.iwres.iter().copied()).filter(|v| v.is_finite()).collect();
     let n = vals.len();
     if n < 2 {
         return f64::NAN;
@@ -1404,10 +1317,7 @@ pub(crate) fn high_shrinkage_eta_indices(shrinkage: &[f64]) -> Vec<usize> {
 /// when the name is missing — so both the message and the `details` payload
 /// stay unambiguous.
 fn eta_label(eta_names: &[String], i: usize) -> String {
-    eta_names
-        .get(i)
-        .cloned()
-        .unwrap_or_else(|| format!("eta_{i}"))
+    eta_names.get(i).cloned().unwrap_or_else(|| format!("eta_{i}"))
 }
 
 /// Build the user-facing warning for high ETA shrinkage, or `None` when no ETA
@@ -1448,7 +1358,7 @@ const BOUNDARY_REL_TOL: f64 = 1e-3;
 /// absolute gap. An identity-packed theta (lower bound `< 0`) is judged by
 /// its distance to **each bound on that bound's own scale**, never by its
 /// position as a fraction of the declared range: the two are the same thing
-/// for `(-1, 1)` and very different for PsN's `scm` defaults `(-100, 1e6)`,
+/// for `(-1, 1)` and very different for the `[covariate_model]` defaults `(-100, 1e6)`,
 /// where a range fraction would call every estimate below ~900 "at the lower
 /// bound" — which is what every `[covariate_model]` power / exponential θ
 /// carries, and what excluded every candidate of the first covsearch run
@@ -1527,11 +1437,8 @@ fn boundary_estimates(params: &ModelParameters) -> Vec<(String, f64, f64, &'stat
                     continue;
                 }
             }
-            let name = params
-                .theta_names
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| format!("THETA{}", i + 1));
+            let name =
+                params.theta_names.get(i).cloned().unwrap_or_else(|| format!("THETA{}", i + 1));
             hits.push((name, est, bound, side));
         }
     }
@@ -1592,9 +1499,7 @@ fn packed_guard_eq(estimate: f64, guard: f64) -> bool {
 /// introduced by optimizer scaling/unscaling. Degenerate or non-finite bounds
 /// are never internal guard hits.
 pub(crate) fn packed_guard_side(
-    estimate: f64,
-    lower: f64,
-    upper: f64,
+    estimate: f64, lower: f64, upper: f64,
 ) -> Option<(&'static str, f64)> {
     if !estimate.is_finite() || !lower.is_finite() || !upper.is_finite() || lower >= upper {
         return None;
@@ -1673,30 +1578,219 @@ pub(crate) fn collapsed_coordinates(params: &ModelParameters) -> Vec<(usize, Pac
         .collect()
 }
 
+/// The packed coordinates the covariance step holds at the internal guard (#2797): the
+/// [`collapsed_coordinates`] (a lower rail on a log-packed coordinate; a runaway is never
+/// held, D1), `[mixture]` per-class overrides included (#2809: listed with their class, so
+/// no consumer reads one as the base parameter). Ascending. One walk for the step and for
+/// `FitResult::held_at_bound`, so the list and the matrix cannot disagree on which
+/// coordinates are held.
+pub(crate) fn held_guard_coordinates(params: &ModelParameters) -> Vec<usize> {
+    collapsed_coordinates(params).into_iter().map(|(i, _)| i).collect()
+}
+
+/// `FitResult::held_at_bound` for the estimate `params` (#2797): the
+/// [`HeldReason::ProfiledBound`] levels (`profiled_levels_at_bound`, θ indices) and the
+/// [`HeldReason::CollapsedAtGuard`] coordinates ([`held_guard_coordinates`]), in packed
+/// order, each with the name and family the estimate table shows it under.
+pub(crate) fn held_at_bound_list(
+    params: &ModelParameters, profiled_levels_at_bound: &[usize],
+) -> Vec<HeldAtBound> {
+    use crate::estimation::parameterization::{coordinate_names, packed_segments};
+    let segs = packed_segments(params);
+    let names = coordinate_names(params);
+    let mut out: Vec<HeldAtBound> = profiled_levels_at_bound
+        .iter()
+        .filter(|&&k| k < params.theta.len())
+        .map(|&k| HeldAtBound {
+            name: params.theta_names.get(k).cloned().unwrap_or_default(),
+            kind: ParameterKind::Theta,
+            index: k,
+            packed_index: k,
+            reason: HeldReason::ProfiledBound,
+            class: None,
+        })
+        .collect();
+    for p in held_guard_coordinates(params) {
+        if out.iter().any(|h| h.packed_index == p) {
+            continue;
+        }
+        let Some((kind, index, class)) = packed_diagonal_parameter(params, &segs, p) else {
+            continue;
+        };
+        out.push(HeldAtBound {
+            name: names.get(p).cloned().unwrap_or_default(),
+            kind,
+            index,
+            packed_index: p,
+            reason: HeldReason::CollapsedAtGuard,
+            class,
+        });
+    }
+    out.sort_by_key(|h| h.packed_index);
+    out
+}
+
+/// The `(family, index, class)` a packed coordinate reports under — θ index, Ω diagonal,
+/// σ, or κ (Ω_IOV) diagonal — for a θ or a diagonal Ω / Ω_IOV coordinate (a block's packed
+/// `L_ii` names `Omega(i)`, D4) or a σ, with `class: None`. A `[mixture]` per-class
+/// override (#2809) names the base η or σ it replaces and its 1-based class
+/// (`omega(2)` → `Some(2)`); an Ω override is always diagonal (the parser refuses a block
+/// one). `None` for an off-diagonal or a ρ, neither of which is ever held.
+fn packed_diagonal_parameter(
+    params: &ModelParameters, segs: &crate::estimation::parameterization::PackedSegments, p: usize,
+) -> Option<(ParameterKind, usize, Option<usize>)> {
+    use crate::estimation::parameterization::lower_tri_iter;
+    let diag_of = |om: &crate::types::OmegaMatrix, off: usize| {
+        lower_tri_iter(om.dim(), om.diagonal).nth(off).and_then(|(i, j)| (i == j).then_some(i))
+    };
+    if p < segs.omega_start() {
+        Some((ParameterKind::Theta, p, None))
+    } else if p < segs.sigma_start() {
+        diag_of(&params.omega, p - segs.omega_start()).map(|i| (ParameterKind::Omega, i, None))
+    } else if p < segs.iov_start() {
+        Some((ParameterKind::Sigma, p - segs.sigma_start(), None))
+    } else if p < segs.mixture_omega_start() {
+        let iov = params.omega_iov.as_ref()?;
+        diag_of(iov, p - segs.iov_start()).map(|i| (ParameterKind::Kappa, i, None))
+    } else if p < segs.mixture_sigma_start() {
+        let mix = params.mixture.as_ref()?;
+        let &(c, e) = mix.omega_override_addr.get(p - segs.mixture_omega_start())?;
+        Some((ParameterKind::Omega, e, Some(c + 1)))
+    } else if p < segs.rho_start() {
+        let mix = params.mixture.as_ref()?;
+        let &(c, s) = mix.sigma_override_addr.get(p - segs.mixture_sigma_start())?;
+        Some((ParameterKind::Sigma, s, Some(c + 1)))
+    } else {
+        None
+    }
+}
+
 /// Construct a fit-end [`WarningEntry`] with the invariant fields every native
 /// emitter shares (`severity: Warning`, `source_method: None`), varying only
 /// `category`, `message`, and `details`.
 fn warning_entry(
-    category: WarningCode,
-    message: String,
-    details: Option<serde_json::Value>,
+    category: WarningCode, message: String, details: Option<serde_json::Value>,
 ) -> WarningEntry {
     warning_entry_with_severity(WarningSeverity::Warning, category, message, details)
 }
 
 /// [`warning_entry`] for the emitters whose severity depends on what they found.
 fn warning_entry_with_severity(
-    severity: WarningSeverity,
-    category: WarningCode,
-    message: String,
+    severity: WarningSeverity, category: WarningCode, message: String,
     details: Option<serde_json::Value>,
 ) -> WarningEntry {
-    WarningEntry {
-        severity,
-        category,
-        message,
-        source_method: None,
-        details,
+    WarningEntry { severity, category, message, source_method: None, details }
+}
+
+/// The `[odes]` RHS-route note (#2681) as a fit warning, once per fit: informational,
+/// with the construct that kept the interpreter (or why no native code) in `details`.
+/// `None` for a model with no `[odes]` block or one whose RHS runs as native code.
+pub(crate) fn ode_rhs_route_warning(model: &CompiledModel) -> Option<(String, WarningEntry)> {
+    let (_, msg, details) = model.ode_spec.as_ref()?.rhs_program.as_ref()?.route_note()?;
+    let entry = warning_entry_with_severity(
+        WarningSeverity::Info,
+        WarningCode::OdeRhsRoute,
+        msg.clone(),
+        Some(details),
+    );
+    Some((msg, entry))
+}
+
+/// The fit's subjects whose compiled plan failed at runtime and so took finite-difference
+/// derivatives (`W_PLAN_FD_FALLBACK`, #2786), counted from what ran: in theory never, so the
+/// message asks for a report. `None` when every plan held.
+pub(crate) fn plan_fd_fallback_warning(
+    counts: &crate::parser::model_parser::rhs_regcode::kernel_jit::PlanFailureCounts, n: usize,
+) -> (String, WarningEntry) {
+    let (k, why) = (counts.any, &counts.why);
+    let msg = format!(
+        "W_PLAN_FD_FALLBACK: {k} of {n} subjects fell back to finite-difference derivatives \
+         because their compiled plan failed ({why}); results are correct but slower — please \
+         report this as a bug."
+    );
+    let details = serde_json::json!({ "n_subjects": k, "n_total": n, "reason": why });
+    (msg.clone(), warning_entry(WarningCode::GradientFallback, msg, Some(details)))
+}
+
+/// A standalone post-fit step's (`run_covariance`, `run_sir`) own plan failures, over a clone of
+/// an earlier fit's result. The incoming fit's route labels and its `W_PLAN_FD_FALLBACK` describe
+/// how *its estimation* computed gradients, which this step did not rerun: they are kept as they
+/// are. A step whose own plans failed adds one more warning naming the step (`step`: "the
+/// covariance step"), replacing the one an earlier call of the same step left. Called while the
+/// call's [`register`](crate::parser::model_parser::rhs_regcode::kernel_jit::register) guard is
+/// alive, since the failures leave with the scope.
+pub(crate) fn refresh_plan_fd_fallback(
+    model: &CompiledModel, population: &Population, step: &str, out: &mut FitResult,
+) {
+    let tag = format!("W_PLAN_FD_FALLBACK ({step}):");
+    out.warnings.retain(|w| !w.starts_with(&tag));
+    out.warnings_structured.retain(|e| !e.message.starts_with(&tag));
+    let Some(c) = crate::parser::model_parser::rhs_regcode::kernel_jit::plan_failure_counts(
+        model,
+        &population.subjects,
+    ) else {
+        return;
+    };
+    let (n, why) = (population.subjects.len(), &c.why);
+    let msg = format!(
+        "{tag} {} of {n} subjects fell back to finite-difference derivatives in {step} because \
+         their compiled plan failed ({why}); the estimation's gradient routes above are \
+         unchanged; results are correct but slower — please report this as a bug.",
+        c.any
+    );
+    let details = serde_json::json!({
+        "step": step, "n_subjects": c.any, "n_total": n, "reason": why
+    });
+    out.warnings.push(msg.clone());
+    out.warnings_structured.push(warning_entry(WarningCode::GradientFallback, msg, Some(details)));
+}
+
+/// Report `counts` (`None`: no plan failed) on `out`: the warning, and each route's label from
+/// its own count — a θ-only failure is the outer gradient's alone, a covariance-step one
+/// neither's. The labels restart from the base route they were rewritten from, so a result that
+/// already carries a rewritten label (an earlier fit's) reads what these counts say and
+/// nothing else. The one place the warning and the labels are made from the same counts.
+pub(crate) fn apply_plan_failures(
+    out: &mut FitResult,
+    counts: Option<&crate::parser::model_parser::rhs_regcode::kernel_jit::PlanFailureCounts>,
+    n: usize,
+) {
+    let (inner, outer) = counts.map_or((0, 0), |c| (c.inner, c.outer));
+    out.gradient_method_inner =
+        plan_fallback_label(&plan_fallback_base(&out.gradient_method_inner), inner, n);
+    out.gradient_method_outer =
+        plan_fallback_label(&plan_fallback_base(&out.gradient_method_outer), outer, n);
+    if let Some(c) = counts {
+        let (msg, entry) = plan_fd_fallback_warning(c, n);
+        out.warnings.push(msg);
+        out.warnings_structured.push(entry);
+    }
+}
+
+/// The route label [`plan_fallback_label`] rewrote `label` from: `analytic` for either of its
+/// forms (it rewrites only an analytic route), `label` itself otherwise.
+fn plan_fallback_base(label: &str) -> String {
+    if label == PLAN_FAILED_ALL_FD || label.starts_with("analytic ×") {
+        crate::build_info::GradientMethodKind::Analytic.as_str().to_string()
+    } else {
+        label.to_string()
+    }
+}
+
+const PLAN_FAILED_ALL_FD: &str = "finite differences (compiled plan failed)";
+
+/// The route label of a fit with `k` of `n` subjects on finite differences because their
+/// plans failed (#2949): `label` unchanged for `k = 0` or for a label that is not the analytic
+/// route (`N/A`, or `finite differences` already: no plan fed that gradient, so none failed
+/// it); every subject on FD reads `finite differences (compiled plan failed)`; a split reads
+/// like the banner's, `analytic ×a, FD ×k`.
+pub(crate) fn plan_fallback_label(label: &str, k: usize, n: usize) -> String {
+    if k == 0 || !crate::build_info::is_analytic_label(label) {
+        label.to_string()
+    } else if k >= n {
+        PLAN_FAILED_ALL_FD.to_string()
+    } else {
+        format!("analytic ×{}, FD ×{k}", n - k)
     }
 }
 
@@ -1705,10 +1799,7 @@ fn warning_entry_with_severity(
 /// hit), format the message (`msg` over the joined list), build the structured
 /// `details`, and wrap it in a [`WarningEntry`] as `Some((message, entry))`.
 fn list_warning<H>(
-    hits: Vec<H>,
-    category: WarningCode,
-    line: impl Fn(&H) -> String,
-    msg: impl Fn(&str) -> String,
+    hits: Vec<H>, category: WarningCode, line: impl Fn(&H) -> String, msg: impl Fn(&str) -> String,
     details: impl Fn(&[H]) -> serde_json::Value,
 ) -> Option<(String, WarningEntry)> {
     if hits.is_empty() {
@@ -1729,11 +1820,8 @@ fn list_warning<H>(
 /// which relation by parsing θ names — exactly the string surgery this block
 /// exists to remove.
 pub(crate) fn covariate_relation_estimates(
-    model: &crate::types::CompiledModel,
-    theta_names: &[String],
-    theta: &[f64],
-    se_theta: Option<&Vec<f64>>,
-    theta_fixed: &[bool],
+    model: &crate::types::CompiledModel, theta_names: &[String], theta: &[f64],
+    se_theta: Option<&Vec<f64>>, theta_fixed: &[bool],
 ) -> Vec<crate::types::CovariateRelationEstimate> {
     let Some(spec) = model.covariate_model.as_ref() else {
         return Vec::new();
@@ -1821,9 +1909,7 @@ pub(crate) fn boundary_estimate_warning(
 /// `with_se`: the covariance step produced a matrix, which held these levels at their
 /// bounds; the warning then says what that does to the standard errors.
 pub(crate) fn profiled_bound_warning(
-    theta_names: &[String],
-    hits: &[(usize, f64, bool)],
-    with_se: bool,
+    theta_names: &[String], hits: &[(usize, f64, bool)], with_se: bool,
 ) -> Option<(String, WarningEntry)> {
     list_warning(
         hits.to_vec(),
@@ -1872,18 +1958,13 @@ const PROFILED_BOUND_PREFIX: &str = "Profiled level(s) on a declared bound:";
 /// matrix). The covariance step holds exactly these levels, derived from the same
 /// `(θ̂, box)`, so `fit()` and `run_covariance` both report them through here.
 pub(crate) fn profiled_bound_report(
-    model: &crate::types::CompiledModel,
-    population: &crate::types::Population,
-    params: &crate::types::ModelParameters,
-    with_se: bool,
+    model: &crate::types::CompiledModel, population: &crate::types::Population,
+    params: &crate::types::ModelParameters, with_se: bool,
 ) -> (Vec<usize>, Option<(String, WarningEntry)>) {
     let hits = crate::estimation::profile::ProfileLayout::build(model, population, params)
         .map(|layout| layout.at_bound(&params.theta))
         .unwrap_or_default();
-    (
-        sorted_indices(&hits),
-        profiled_bound_warning(&params.theta_names, &hits, with_se),
-    )
+    (sorted_indices(&hits), profiled_bound_warning(&params.theta_names, &hits, with_se))
 }
 
 /// `run_covariance`'s refresh of the at-bound report on a re-run step: the incoming fit's
@@ -1893,23 +1974,18 @@ pub(crate) fn profiled_bound_report(
 /// the step itself held (`ProfileCtx::covariance_at_estimate`), when it got that far;
 /// otherwise from `params`, as [`profiled_bound_report`] reads the fit's estimates.
 pub(crate) fn refresh_profiled_bound_report(
-    model: &crate::types::CompiledModel,
-    population: &crate::types::Population,
-    params: &crate::types::ModelParameters,
-    held: Option<Vec<(usize, f64, bool)>>,
+    model: &crate::types::CompiledModel, population: &crate::types::Population,
+    params: &crate::types::ModelParameters, held: Option<Vec<(usize, f64, bool)>>,
     result: &mut FitResult,
 ) {
     // The stale entry in `warnings_structured` goes with its message: `run_covariance`
     // rebuilds the structured list from `warnings` (`rebuild_warnings_structured`).
-    result
-        .warnings
-        .retain(|w| !w.starts_with(PROFILED_BOUND_PREFIX));
+    result.warnings.retain(|w| !w.starts_with(PROFILED_BOUND_PREFIX));
     let with_se = result.covariance_matrix.is_some();
     let (held, warning) = match held {
-        Some(hits) => (
-            sorted_indices(&hits),
-            profiled_bound_warning(&params.theta_names, &hits, with_se),
-        ),
+        Some(hits) => {
+            (sorted_indices(&hits), profiled_bound_warning(&params.theta_names, &hits, with_se))
+        }
         None => profiled_bound_report(model, population, params, with_se),
     };
     if let Some((msg, entry)) = warning {
@@ -1917,6 +1993,63 @@ pub(crate) fn refresh_profiled_bound_report(
         result.warnings_structured.push(entry);
     }
     result.profiled_levels_at_bound = held;
+}
+
+/// `FitResult::held_at_bound` and what follows from it (#2797), for the estimate `params`
+/// and the matrix already in `result`: the list (from `result.profiled_levels_at_bound`,
+/// final by now), and a `0.0` in `se_*` for each collapse the step held, as for a FIX
+/// parameter (a block's held `L_ii` would otherwise leave `Ω_ii` the SE of its free
+/// `L_ij` alone). One place for `fit()` and `run_covariance`, so both report the same.
+pub(crate) fn apply_held_at_bound(params: &ModelParameters, result: &mut FitResult) {
+    result.held_at_bound = held_at_bound_list(params, &result.profiled_levels_at_bound);
+    let cov = result.covariance_matrix.clone();
+    for h in &result.held_at_bound {
+        if h.reason != HeldReason::CollapsedAtGuard || !step_held(cov.as_ref(), h.packed_index) {
+            continue;
+        }
+        // A `[mixture]` override's slot is `se_mixture_overrides` (#2833), already `0.0`:
+        // the step left its covariance row zero. Its `(kind, index)` names the base
+        // parameter, whose SE it must not touch (#2809).
+        if h.class.is_some() {
+            continue;
+        }
+        // `se_omega` of a block Ω is its whole lower triangle, so the held variance's slot
+        // is read off the layout, not the ETA index (#2812 review r1 #1); `se_kappa` is one
+        // per κ whatever the block structure, as are `se_theta` and `se_sigma`.
+        let n_eta = result.omega.nrows();
+        let (se, slot) = match h.kind {
+            ParameterKind::Theta => (result.se_theta.as_mut(), Some(h.index)),
+            ParameterKind::Omega => {
+                let len = result.se_omega.as_ref().map_or(0, Vec::len);
+                (
+                    result.se_omega.as_mut(),
+                    crate::types::omega_se_slot(len, n_eta, h.index, h.index),
+                )
+            }
+            ParameterKind::Sigma => (result.se_sigma.as_mut(), Some(h.index)),
+            ParameterKind::Kappa => (result.se_kappa.as_mut(), Some(h.index)),
+        };
+        if let Some(v) = se.zip(slot).and_then(|(se, k)| se.get_mut(k)) {
+            *v = 0.0;
+        }
+    }
+}
+
+/// `run_covariance`'s refresh of the guard warning and `held_at_bound` (#2797): a re-run
+/// step can hold a collapse the incoming fit's did not, or fail where it succeeded, so the
+/// sentence about the standard errors is rebuilt from this step's matrix, and the old
+/// copy dropped. `converged` is not revisited: a runaway demoted it in `fit()` already,
+/// and this call never promotes.
+pub(crate) fn refresh_held_at_bound_report(params: &ModelParameters, result: &mut FitResult) {
+    result.warnings.retain(|w| !w.contains(RUNAWAY_GUARD_PREFIX));
+    let mut ignored = result.converged;
+    if let Some((msg, entry)) =
+        runaway_guard_warning_for(&mut ignored, params, result.covariance_matrix.as_ref())
+    {
+        result.warnings.push(msg);
+        result.warnings_structured.push(entry);
+    }
+    apply_held_at_bound(params, result);
 }
 
 /// `run_covariance`'s report of the profiled levels its step ran at (#2419). Handed level
@@ -1932,18 +2065,15 @@ pub(crate) fn refresh_profiled_bound_report(
 /// to its `at_bound` value. The objective and the EBEs are not recomputed, and the warning
 /// says that too. `with_matrix`: the step produced a matrix.
 pub(crate) fn report_resolved_levels(
-    levels: &[(usize, f64)],
-    params: &mut crate::types::ModelParameters,
-    with_matrix: bool,
+    levels: &[(usize, f64)], params: &mut crate::types::ModelParameters, with_matrix: bool,
 ) -> Option<String> {
     let moved: Vec<(usize, f64, f64)> = levels
         .iter()
         .filter(|&&(k, v)| params.theta[k].to_bits() != v.to_bits())
         .map(|&(k, v)| (k, params.theta[k], v))
         .collect();
-    let &(k, from, to) = moved
-        .iter()
-        .max_by(|a, b| (a.2 - a.1).abs().total_cmp(&(b.2 - b.1).abs()))?;
+    let &(k, from, to) =
+        moved.iter().max_by(|a, b| (a.2 - a.1).abs().total_cmp(&(b.2 - b.1).abs()))?;
     for &(k, _, v) in &moved {
         params.theta[k] = v;
     }
@@ -2002,7 +2132,7 @@ fn sorted_indices(hits: &[(usize, f64, bool)]) -> Vec<usize> {
 /// diverged. An `Err(String)` carries one line of prose and deletes the rest.
 /// Nor is the sentinel case an error in any useful sense: a repelled fit has
 /// real, finite parameter estimates and is exactly the "scored but rejected"
-/// candidate `ferx-tools`' model-space search expects from
+/// candidate `ferx-search`'s model-space search expects from
 /// [`crate::model_selection::Strictness::require_converged`] — turning it into
 /// an exception would abort a search instead of stepping past one candidate.
 /// The place to *error* on this population is the front door, where
@@ -2011,10 +2141,7 @@ fn sorted_indices(hits: &[(usize, f64, bool)]) -> Vec<usize> {
 /// the user strictly less. So: the boolean carries the verdict, the warning
 /// carries the reason, and `Err` stays for inputs that can be rejected up front.
 pub(crate) fn nonfinite_objective_warning(
-    converged: &mut bool,
-    ofv: f64,
-    method: EstimationMethod,
-    options: &FitOptions,
+    converged: &mut bool, ofv: f64, method: EstimationMethod, options: &FitOptions,
 ) -> Option<(String, WarningEntry)> {
     if crate::estimation::outer_optimizer::publishes_no_objective(method, options) {
         return None;
@@ -2034,6 +2161,177 @@ pub(crate) fn nonfinite_objective_warning(
     );
     Some((msg, entry))
 }
+
+/// Demote a fit whose importance-sampling marginal shows the run failed, and say
+/// which way (#2652).
+///
+/// `ofv` is not the number at stake here. Under IMP / IMPMAP it is a Laplace pass, so
+/// `nonfinite_objective_warning` never saw the two fits this exists for: cefepime with
+/// a marginal of `inf` (before #2651), and cefepime with a marginal of 13,354.7 (Linux,
+/// before #2650) against NONMEM's 4282.9. Both reported `converged: true`.
+///
+/// * **Unusable marginal.** The same two rules as
+///   `impmap::gate_converged_on_mcem_objective`. This arm also covers an
+///   `imp_eval_only` readout, where the estimates are another stage's: the fit still
+///   publishes a marginal it cannot stand behind.
+/// * **Risen marginal.** See `impmap::mcem_objective_rise`. `lowest` is `None` when
+///   no MCEM stage produced the reported estimates, so this arm needs an estimating
+///   IMP / IMPMAP stage.
+///
+/// `marginal` is `None` when no marginal was published, which leaves the verdict alone:
+/// an estimating stage whose marginal pass was skipped is not checked for a rise.
+pub(crate) fn mcem_marginal_warning(
+    converged: &mut bool, marginal: Option<f64>, lowest: Option<f64>, n_obs: usize,
+) -> Option<(String, WarningEntry)> {
+    use crate::estimation::impmap::{
+        mcem_objective_rise, objective_converged, MCEM_RISE_TOLERANCE,
+    };
+    use crate::estimation::outer_optimizer::{nonfinite_objective_reason, ofv_is_valid};
+    let marginal = marginal?;
+    let (msg, details) = if !(ofv_is_valid(marginal) && objective_converged(marginal)) {
+        let reason = nonfinite_objective_reason(marginal);
+        let msg = format!(
+            "{NONFINITE_MARGINAL_TOKEN}: the importance-sampling marginal −2 log L at the final \
+             estimates is {reason} ({marginal:?}), so the fit is reported converged: false."
+        );
+        let details = serde_json::json!({
+            "marginal": json_value(marginal),
+            "reason": reason,
+        });
+        (msg, details)
+    } else {
+        let lowest = lowest?;
+        let rise = mcem_objective_rise(marginal, lowest, n_obs)?;
+        let msg = format!(
+            "{MCEM_OBJECTIVE_ROSE_TOKEN}: the importance-sampling marginal −2 log L at the final \
+             estimates ({marginal:.4}) is {rise:.4} above the lowest value the iterations \
+             reached ({lowest:.4}), so the fit is reported converged: false. An EM iteration \
+             should not raise the objective, so the run left that point and did not return."
+        );
+        let details = serde_json::json!({
+            "marginal": marginal,
+            "lowest_iteration_objective": lowest,
+            "rise": rise,
+            "tolerance": MCEM_RISE_TOLERANCE,
+        });
+        (msg, details)
+    };
+    *converged = false;
+    let entry = warning_entry_with_severity(
+        WarningSeverity::Critical,
+        WarningCode::Convergence,
+        msg.clone(),
+        Some(details),
+    );
+    Some((msg, entry))
+}
+
+/// Demote a fit whose IMP / IMPMAP objective had not settled when the iteration limit
+/// stopped it, and say which way (#2686). See `impmap::McemObjectiveTrail::settling`.
+///
+/// `trail` is `None` when no MCEM stage produced the estimates. `marginal` is `None`
+/// when no marginal was published, which leaves only the falling-floor test.
+///
+/// A run too short to test keeps its verdict, and hears that the verdict then only says
+/// the run did not diverge. A run long enough whose trace cannot be read is demoted:
+/// nothing in it shows the run settled.
+pub(crate) fn mcem_settling_warning(
+    converged: &mut bool, trail: Option<&crate::estimation::impmap::McemObjectiveTrail>,
+    marginal: Option<crate::estimation::impmap::FinalMarginal>,
+) -> Option<(String, WarningEntry)> {
+    use crate::estimation::impmap::{McemSettling, MCEM_SETTLE_MIN_WINDOW};
+    let trail = trail?;
+    let label = &trail.label;
+    let n = trail.objectives.len();
+    let (severity, msg, details) = match trail.settling(marginal) {
+        McemSettling::Settled => return None,
+        McemSettling::TooShort => {
+            let needed = 3 * MCEM_SETTLE_MIN_WINDOW;
+            let msg = format!(
+                "{MCEM_SETTLING_UNTESTED_TOKEN}: {label}: {n} iteration(s) are too few to test \
+                 whether the objective settled, so `converged` only says the run did not \
+                 diverge. The test needs `{}` of at least {needed}.",
+                trail.iterations_option
+            );
+            let details = serde_json::json!({ "iterations": n, "needed": needed });
+            (WarningSeverity::Warning, msg, details)
+        }
+        McemSettling::Unusable { window, usable } => {
+            *converged = false;
+            let msg = format!(
+                "{MCEM_NOT_SETTLED_TOKEN}: {label}: the run's objective trace cannot be read, \
+                 so the fit is reported converged: false. One of its last two windows of \
+                 {window} iterations has only {usable} finite value(s) of objective or \
+                 Monte-Carlo SE, and reading a window takes {MCEM_SETTLE_MIN_WINDOW}. Those \
+                 iterations produced no usable likelihood, so find out why before relying on \
+                 the estimates."
+            );
+            let details = serde_json::json!({
+                "reason": "unusable_trace",
+                "window": window,
+                "usable": usable,
+                "needed": MCEM_SETTLE_MIN_WINDOW,
+            });
+            (WarningSeverity::Critical, msg, details)
+        }
+        McemSettling::Falling { window, previous_floor, floor, previous_mc_se, mc_se } => {
+            *converged = false;
+            let msg = format!(
+                "{MCEM_NOT_SETTLED_TOKEN}: {label}: the objective was still falling when the \
+                 run reached its limit of {n} iterations, so the fit is reported converged: \
+                 false. Its floor fell from {previous_floor:.2} to {floor:.2} over the last \
+                 two windows of {window} iterations (Monte-Carlo SEs {previous_mc_se:.2} and \
+                 {mc_se:.2}), so the estimates are likely short of the optimum. Raise `{}`.",
+                trail.iterations_option
+            );
+            let details = serde_json::json!({
+                "reason": "falling",
+                "window": window,
+                "previous_floor": previous_floor,
+                "floor": floor,
+                "previous_mc_se": previous_mc_se,
+                "mc_se": mc_se,
+            });
+            (WarningSeverity::Critical, msg, details)
+        }
+        McemSettling::AboveMarginal { window, floor, marginal, mc_se } => {
+            *converged = false;
+            let msg = format!(
+                "{MCEM_NOT_SETTLED_TOKEN}: {label}: the iteration objective stayed well above \
+                 the final marginal, so the fit is reported converged: false. Over the last \
+                 {window} iterations its floor was {floor:.2} (Monte-Carlo SE {mc_se:.2}) \
+                 against a marginal of {:.2} (SE {:.2}), so the iterations were not sampling \
+                 the posterior well and the estimates may be short of the optimum. Raise `{}`, \
+                 use a heavy-tailed proposal (`{}`), or chain a FOCE/FOCEI stage first.",
+                marginal.value, marginal.mc_se, trail.samples_option, trail.proposal_option
+            );
+            let details = serde_json::json!({
+                "reason": "above_marginal",
+                "window": window,
+                "floor": floor,
+                "marginal": marginal.value,
+                "marginal_mc_se": marginal.mc_se,
+                "mc_se": mc_se,
+            });
+            (WarningSeverity::Critical, msg, details)
+        }
+    };
+    let entry =
+        warning_entry_with_severity(severity, WarningCode::Convergence, msg.clone(), Some(details));
+    Some((msg, entry))
+}
+
+/// Stable token of [`mcem_settling_warning`]'s demoting arms.
+pub(crate) const MCEM_NOT_SETTLED_TOKEN: &str = "W_MCEM_NOT_SETTLED";
+
+/// Stable token of [`mcem_settling_warning`]'s note on a run too short to test.
+pub(crate) const MCEM_SETTLING_UNTESTED_TOKEN: &str = "W_MCEM_SETTLING_UNTESTED";
+
+/// Stable token of [`mcem_marginal_warning`]'s unusable-marginal arm.
+pub(crate) const NONFINITE_MARGINAL_TOKEN: &str = "W_NONFINITE_MARGINAL";
+
+/// Stable token of [`mcem_marginal_warning`]'s risen-marginal arm.
+pub(crate) const MCEM_OBJECTIVE_ROSE_TOKEN: &str = "W_MCEM_OBJECTIVE_ROSE";
 
 /// How many subjects `W_NONFINITE_OBJECTIVE`'s message names before it says "and N
 /// more"; the `details` payload lists every one (#2038).
@@ -2075,16 +2373,17 @@ pub(crate) struct ContributionTerm {
 /// What `SubjectResult::ofv_contribution` is, relative to the objective
 /// `W_NONFINITE_OBJECTIVE` gated (#2267).
 ///
-/// `compute_subject_results` always scores the post-hoc FOCE or FOCEI marginal
-/// (`foce_subject_nll_cov` / the IOV form), under the fitted class for a mixture. The
-/// published objective is classified by what it *is*, not by the estimator's name: FOCE,
-/// FOCEI, both Gauss–Newton methods, SAEM, IMP, IMPMAP (estimating or `imp_eval_only`
-/// standalone) and VI's `vi_final_ofv = laplace` all publish `2·pop_nll` — the sum of
-/// these same scores at the same EBEs. Only three objectives are something else, and
-/// can be unusable while every score is usable or the reverse:
+/// `compute_subject_results` scores a quadrature objective — `laplace` at any `n_agq`,
+/// `focei` with `n_agq > 1`, an `agq_eval_only` readout included — with its own term
+/// (`agq_subject_term`, #3149), and every other one with the post-hoc FOCE or FOCEI
+/// marginal (`foce_subject_nll_cov` / the IOV form), under the fitted class for a
+/// mixture. The published objective is classified by what it *is*, not by the
+/// estimator's name: FOCE, FOCEI, both Gauss–Newton methods, SAEM, IMP, IMPMAP
+/// (estimating or `imp_eval_only` standalone) and VI's `vi_final_ofv = laplace` all
+/// publish `2·pop_nll` — the sum of these same scores at the same EBEs. Only two
+/// objectives are something else, and can be unusable while every score is usable or
+/// the reverse:
 ///
-/// * quadrature — `laplace` at any `n_agq` (its exact-Hessian anchor already differs
-///   at one node) and `focei` with `n_agq > 1`, including an `agq_eval_only` readout;
 /// * `bayes`, whose `ofv` is `2·Σ` joint NLL at the posterior mean, not a marginal;
 /// * a mixture, whose objective is the class-marginal.
 ///
@@ -2093,8 +2392,8 @@ pub(crate) struct ContributionTerm {
 /// objective, a population-level term no subject carries.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ContributionSource {
-    /// `"FOCE"` or `"FOCEI"`: the marginal each contribution scores.
-    pub(crate) score: &'static str,
+    /// `"FOCE"`, `"FOCEI"` or the quadrature objective's name: what each contribution scores.
+    pub(crate) score: String,
     /// The objective's name when the contributions are not its terms, else `None`.
     pub(crate) objective: Option<String>,
     /// The parameter-prior penalty in the gated objective (`ofv_prior`; `0` unpriored).
@@ -2106,35 +2405,28 @@ impl ContributionSource {
     /// `options.interaction` (the post-fit options), `mixture` when the fit is one, and
     /// `prior` the penalty added to it.
     pub(crate) fn of(
-        method: EstimationMethod,
-        options: &FitOptions,
-        mixture: bool,
-        prior: f64,
+        method: EstimationMethod, options: &FitOptions, mixture: bool, prior: f64,
     ) -> Self {
-        let score = if options.interaction { "FOCEI" } else { "FOCE" };
         let agq = FitOptions::agq_nodes_for(method, options.n_agq);
-        let same = agq.is_none()
-            && method != EstimationMethod::Bayes
+        let mut name = method.label().to_string();
+        if let Some(n) = agq.filter(|&n| n > 1) {
+            name = format!("{name} (n_agq = {n})");
+        }
+        if method == EstimationMethod::Bayes {
+            name.push_str(" posterior-mean");
+        }
+        if mixture {
+            name.push_str(" mixture");
+        }
+        // A non-mixture quadrature objective is scored with its own term (#3149).
+        if agq.is_some() && !mixture {
+            return Self { score: name, objective: None, prior };
+        }
+        let same = method != EstimationMethod::Bayes
             && !mixture
             && crate::types::interaction_for(method, options.interaction) == options.interaction;
-        let objective = (!same).then(|| {
-            let mut name = method.label().to_string();
-            if let Some(n) = agq.filter(|&n| n > 1) {
-                name = format!("{name} (n_agq = {n})");
-            }
-            if method == EstimationMethod::Bayes {
-                name.push_str(" posterior-mean");
-            }
-            if mixture {
-                name.push_str(" mixture");
-            }
-            name
-        });
-        Self {
-            score,
-            objective,
-            prior,
-        }
+        let score = if options.interaction { "FOCEI" } else { "FOCE" }.to_string();
+        Self { score, objective: (!same).then_some(name), prior }
     }
 }
 
@@ -2156,13 +2448,8 @@ impl ContributionSource {
 /// Without a usable `h_matrix`, each non-Gaussian data term alone.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn contribution_terms(
-    model: &CompiledModel,
-    subject: &Subject,
-    params: &ModelParameters,
-    eta: &DVector<f64>,
-    h_matrix: Option<&DMatrix<f64>>,
-    interaction: bool,
-    kappas: &[DVector<f64>],
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta: &DVector<f64>,
+    h_matrix: Option<&DMatrix<f64>>, interaction: bool, kappas: &[DVector<f64>],
     mix_class: Option<usize>,
 ) -> Vec<ContributionTerm> {
     let iov = !kappas.is_empty();
@@ -2237,10 +2524,7 @@ pub(crate) fn contribution_terms(
         #[cfg(not(feature = "survival"))]
         _ => {}
     }
-    terms
-        .into_iter()
-        .map(|(name, nll)| ContributionTerm { name, nll })
-        .collect()
+    terms.into_iter().map(|(name, nll)| ContributionTerm { name, nll }).collect()
 }
 
 /// The per-subject term scorer `name_nonfinite_subjects` calls for each subject it
@@ -2317,8 +2601,8 @@ fn count_and_first(it: impl Iterator<Item = usize>) -> (usize, Option<usize>) {
 /// same cutoff, and shown as its raw `nll`: a raw term of `6e13` makes a `1.2e14`
 /// contribution and is named.
 ///
-/// The contributions are always the post-hoc FOCE/FOCEI score (`source`). When the
-/// objective is not their sum (see [`ContributionSource`]), the sentence says so after
+/// The contributions are the post-hoc FOCE/FOCEI score, or a quadrature objective's own
+/// term (`source`). When the objective is not their sum (see [`ContributionSource`]), the sentence says so after
 /// the list. An unusable parameter-prior penalty — a population-level term no subject
 /// carries — is named after the list too. And when no subject qualifies, the warning
 /// says why rather than ending silently (#2267), in the first of these that holds:
@@ -2344,15 +2628,9 @@ fn count_and_first(it: impl Iterator<Item = usize>) -> (usize, Option<usize>) {
 /// whose position does not match `population` gets no `TIME`, and since its `DV`s
 /// are then unknown, no likelihood clause and no terms either.
 pub(crate) fn name_nonfinite_subjects(
-    msg: String,
-    entry: &mut WarningEntry,
-    subjects: &[SubjectResult],
-    population: &Population,
-    model: &CompiledModel,
-    params: &ModelParameters,
-    mixest: Option<&[usize]>,
-    source: &ContributionSource,
-    terms: &TermScorer<'_>,
+    msg: String, entry: &mut WarningEntry, subjects: &[SubjectResult], population: &Population,
+    model: &CompiledModel, params: &ModelParameters, mixest: Option<&[usize]>,
+    source: &ContributionSource, terms: &TermScorer<'_>,
 ) -> String {
     use crate::estimation::outer_optimizer::ofv_is_valid;
     // A term's `nll` is raw; the contribution it sits in is `2·nll`-scaled.
@@ -2408,15 +2686,7 @@ pub(crate) fn name_nonfinite_subjects(
                 .map(|(j, _)| j),
             );
             let terms = data.map(|d| terms(i, d, s)).unwrap_or_default();
-            Named {
-                s,
-                n_bad,
-                first_bad,
-                n_unusable,
-                first_unusable,
-                data,
-                terms,
-            }
+            Named { s, n_bad, first_bad, n_unusable, first_unusable, data, terms }
         })
         .collect();
     let caveat = source.objective.as_deref().map(|objective| {
@@ -2482,9 +2752,11 @@ pub(crate) fn name_nonfinite_subjects(
     // largest contributions are where it comes from (#2265).
     let mut largest: Vec<&SubjectResult> = Vec::new();
     let full = if named.is_empty() {
-        let score = source.score;
+        let score = &source.score;
+        // A quadrature objective's contributions are its own terms, not a post-hoc score.
+        let post_hoc = if matches!(score.as_str(), "FOCE" | "FOCEI") { "post-hoc " } else { "" };
         let lead = format!(
-            "{msg} No subject can be named: every subject's post-hoc {score} contribution \
+            "{msg} No subject can be named: every subject's {post_hoc}{score} contribution \
              at these estimates is usable"
         );
         let prior = source.prior;
@@ -2649,10 +2921,7 @@ pub(crate) fn name_nonfinite_subjects(
         })
         .collect();
     if let Some(serde_json::Value::Object(map)) = entry.details.as_mut() {
-        map.insert(
-            "unusable_subjects".into(),
-            serde_json::Value::Array(payload),
-        );
+        map.insert("unusable_subjects".into(), serde_json::Value::Array(payload));
         map.insert("contribution_score".into(), serde_json::json!(source.score));
         map.insert(
             "contributions_are_objective_terms".into(),
@@ -2664,11 +2933,7 @@ pub(crate) fn name_nonfinite_subjects(
         }
         map.insert(
             "reason_read_from".into(),
-            serde_json::json!(if reread.is_some() {
-                "subjects"
-            } else {
-                "total"
-            }),
+            serde_json::json!(if reread.is_some() { "subjects" } else { "total" }),
         );
         if !largest.is_empty() {
             map.insert(
@@ -2701,9 +2966,25 @@ pub(crate) fn name_nonfinite_subjects(
 /// Which of the two a hit is comes from [`RunawayGuardHit::is_runaway`], not
 /// from the side: an Ω off-diagonal is rail-bounded symmetrically, so its lower
 /// rail is a runaway too.
-pub(crate) fn runaway_guard_warning(
-    converged: &mut bool,
-    params: &ModelParameters,
+/// The opening of the guard warning's text, by which a refresh finds the copy it replaces.
+const RUNAWAY_GUARD_PREFIX: &str = "Internal optimizer parameter guard reached by estimate(s):";
+
+/// Whether the covariance step held packed coordinate `p` (#2797): it produced a matrix
+/// and `p`'s row is the zero row [`crate::estimation::covariance::condition_on_held`]
+/// embeds. Read only for a coordinate [`held_guard_coordinates`] lists: a free coordinate
+/// the step did not hold has the positive diagonal of a positive-definite inverse.
+pub(crate) fn step_held(cov: Option<&DMatrix<f64>>, p: usize) -> bool {
+    cov.is_some_and(|m| p < m.nrows() && m[(p, p)] == 0.0)
+}
+
+/// The guard warning, given the covariance matrix the step produced (`None`: no
+/// matrix). A collapse is a [`HeldReason::CollapsedAtGuard`] coordinate, whose SE is not
+/// reported (#2797); the sentence saying so depends on whether the step held it (a clean
+/// `R`: the other SEs are conditional on it) or not (a floored `R` or an `S` fallback: no
+/// claim about the others), and is absent without a matrix — there are no SEs to qualify.
+/// A runaway is never held (D1). `details.parameters[].held` mirrors `cov_fixed`.
+pub(crate) fn runaway_guard_warning_for(
+    converged: &mut bool, params: &ModelParameters, cov: Option<&DMatrix<f64>>,
 ) -> Option<(String, WarningEntry)> {
     let hits = runaway_guard_estimates(params);
     if hits.is_empty() {
@@ -2755,18 +3036,35 @@ pub(crate) fn runaway_guard_warning(
     // unscaled DV (ng/mL, cell counts) can have a residual SD above it — and the
     // remediation is then the data scale, not the model. Name it, because the
     // generic advice above does not.
-    if hits
-        .iter()
-        .any(|hit| hit.is_runaway() && hit.kind == PackedCoordKind::Sigma)
-    {
+    if hits.iter().any(|hit| hit.is_runaway() && hit.kind == PackedCoordKind::Sigma) {
         guidance.push_str(
             " A SIGMA at the ceiling can also mean the residual error is genuinely that \
              large on the scale of the data: rescale DV, or use a proportional or \
              log-transformed error model.",
         );
     }
-    let msg =
-        format!("Internal optimizer parameter guard reached by estimate(s): {list}. {guidance}");
+    // #2797: the collapses the step reports no SE for (`held_guard_coordinates`, `[mixture]`
+    // overrides included since #2809), and whether it held them.
+    let held_set = held_guard_coordinates(params);
+    let collapsed: Vec<&RunawayGuardHit> =
+        hits.iter().filter(|hit| held_set.contains(&hit.index)).collect();
+    if cov.is_some() && !collapsed.is_empty() {
+        let held = collapsed.iter().all(|hit| step_held(cov, hit.index));
+        let subject = if has_runaway {
+            let names =
+                collapsed.iter().map(|hit| hit.name.as_str()).collect::<Vec<_>>().join(", ");
+            format!("The standard errors of the collapsed parameter(s) {names} are")
+        } else {
+            "Their standard errors are".to_string()
+        };
+        guidance.push_str(&format!(" {subject} not reported"));
+        guidance.push_str(if held {
+            "; the other standard errors are computed with them held at the floor."
+        } else {
+            "."
+        });
+    }
+    let msg = format!("{RUNAWAY_GUARD_PREFIX} {list}. {guidance}");
     let params_json: Vec<serde_json::Value> = hits
         .iter()
         .map(|hit| {
@@ -2777,6 +3075,7 @@ pub(crate) fn runaway_guard_warning(
                 "packed_guard": hit.packed_guard,
                 "side": hit.side,
                 "verdict": hit.verdict(),
+                "held": held_set.contains(&hit.index) && step_held(cov, hit.index),
             })
         })
         .collect();
@@ -2785,11 +3084,7 @@ pub(crate) fn runaway_guard_warning(
         "parameters": params_json,
     });
     let entry = warning_entry_with_severity(
-        if has_runaway {
-            WarningSeverity::Critical
-        } else {
-            WarningSeverity::Warning
-        },
+        if has_runaway { WarningSeverity::Critical } else { WarningSeverity::Warning },
         WarningCode::ParameterAtRunawayGuard,
         msg.clone(),
         Some(details),
@@ -2806,8 +3101,7 @@ const RSE_WARN_THRESHOLD_PCT: f64 = 50.0;
 /// threshold, as `(name, estimate, se, rse_pct)`. Empty when the covariance
 /// step produced no SEs, or none are imprecise. `RSE = 100 * se / |estimate|`.
 fn inflated_rse_thetas(
-    se_theta: &Option<Vec<f64>>,
-    params: &ModelParameters,
+    se_theta: &Option<Vec<f64>>, params: &ModelParameters,
 ) -> Vec<(String, f64, f64, f64)> {
     let Some(se) = se_theta else {
         return Vec::new();
@@ -2823,11 +3117,8 @@ fn inflated_rse_thetas(
         }
         let rse = 100.0 * se_i / est.abs();
         if rse.is_finite() && rse > RSE_WARN_THRESHOLD_PCT {
-            let name = params
-                .theta_names
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| format!("THETA{}", i + 1));
+            let name =
+                params.theta_names.get(i).cloned().unwrap_or_else(|| format!("THETA{}", i + 1));
             hits.push((name, est, se_i, rse));
         }
     }
@@ -2837,8 +3128,7 @@ fn inflated_rse_thetas(
 /// Build the human message + native structured entry (with `details`) for
 /// free THETAs whose relative standard error exceeds the threshold, or `None`.
 pub(crate) fn inflated_rse_warning(
-    se_theta: &Option<Vec<f64>>,
-    params: &ModelParameters,
+    se_theta: &Option<Vec<f64>>, params: &ModelParameters,
 ) -> Option<(String, WarningEntry)> {
     list_warning(
         inflated_rse_thetas(se_theta, params),
@@ -2886,8 +3176,7 @@ const CORRELATION_WARN_THRESHOLD: f64 = 0.95;
 /// packed labels are murkier). Fixed / zero-variance thetas (diagonal `<= 0`)
 /// are skipped. Empty when there is no covariance matrix.
 pub(crate) fn high_correlation_pairs(
-    cov: Option<&DMatrix<f64>>,
-    theta_names: &[String],
+    cov: Option<&DMatrix<f64>>, theta_names: &[String],
 ) -> Vec<(String, String, f64)> {
     let Some(cov) = cov else {
         return Vec::new();
@@ -2966,20 +3255,26 @@ pub(crate) fn high_correlation_warning(result: &FitResult) -> Option<(String, Wa
 /// is, whatever the start was worth.
 ///
 /// `converged` is deliberately left alone — unlike
-/// [`runaway_guard_warning`], which demotes it. A runaway hit is by construction
+/// [`runaway_guard_warning_for`], which demotes it. A runaway hit is by construction
 /// not an interior optimum; a stall at the start *can* be one (the initial
 /// estimates may simply be the optimum, the degenerate but real case of a fit
 /// restarted from its own output). What the warning asserts is that the OFV is
 /// the OFV of the initial values and so carries no information about the model —
 /// a judgement for the caller, and one `Strictness::reject_init_stall` already
 /// makes for search harnesses that want it fatal.
-pub(crate) fn stalled_at_init_warning(result: &FitResult) -> Option<(String, WarningEntry)> {
-    // An evaluation-only run (`outer_maxiter = 0`, NONMEM `MAXEVAL=0`) reports the
-    // objective at the initial estimates *by request*. The predicate is perfectly
-    // correct there and the warning tells the caller nothing they did not ask for,
-    // so it is suppressed — the one case where "the estimates are the initial
-    // values" is the answer rather than a symptom.
-    if result.outer_maxiter == 0 {
+pub(crate) fn stalled_at_init_warning(
+    result: &FitResult, options: &FitOptions,
+) -> Option<(String, WarningEntry)> {
+    // An evaluation-only run reports the objective at the initial estimates *by
+    // request*: `outer_maxiter = 0` (NONMEM `MAXEVAL=0`), or a chain with no estimating
+    // stage (a standalone `imp_eval_only` or `agq_eval_only`, #2716). The predicate is
+    // perfectly correct there and the warning tells the caller nothing they did not ask
+    // for, so it is suppressed — the one case where "the estimates are the initial
+    // values" is the answer rather than a symptom. The second spelling is read from
+    // `options` because the result records no trace of it: its `outer_maxiter` is the
+    // untouched default, and an estimating IMP fit carries the same `method_chain` and
+    // `importance_sampling`.
+    if result.outer_maxiter == 0 || options.evaluation_only_chain() {
         return None;
     }
     if crate::model_selection::stalled_at_init(result) != Some(true) {
@@ -2994,11 +3289,7 @@ pub(crate) fn stalled_at_init_warning(result: &FitResult) -> Option<(String, War
         .enumerate()
         .filter(|(i, _)| !result.theta_fixed.get(*i).copied().unwrap_or(false))
         .filter_map(|(i, name)| {
-            Some((
-                name.clone(),
-                *result.theta.get(i)?,
-                *result.theta_init.get(i)?,
-            ))
+            Some((name.clone(), *result.theta.get(i)?, *result.theta_init.get(i)?))
         })
         .collect();
     let list = free_thetas
@@ -3062,10 +3353,7 @@ pub(crate) fn stalled_at_init_warning(result: &FitResult) -> Option<(String, War
 /// fit already completed — pointing at the ODE `transit()`/`igd()` forcing form,
 /// which reroutes per-eval at the actual η.
 pub(crate) fn absorption_flip_flop_ebe_warning(
-    model: &CompiledModel,
-    population: &Population,
-    theta: &[f64],
-    eta_hats: &[DVector<f64>],
+    model: &CompiledModel, population: &Population, theta: &[f64], eta_hats: &[DVector<f64>],
 ) -> Option<(String, WarningEntry)> {
     // Only a twin-less transit/IG closed form can degenerate this way: a twin-carrying
     // model reroutes per-eval, a non-absorption model has no flip-flop regime.
@@ -3089,10 +3377,7 @@ pub(crate) fn absorption_flip_flop_ebe_warning(
     if crossers.is_empty() {
         return None;
     }
-    let is_transit = matches!(
-        model.pk_model,
-        PkModel::OneCptTransit | PkModel::TwoCptTransit
-    );
+    let is_transit = matches!(model.pk_model, PkModel::OneCptTransit | PkModel::TwoCptTransit);
     let (abscissa_label, ode_fn, params) = if is_transit {
         ("transit rate KTR = (n+1)/mtt", "transit()", "MTT / CL")
     } else {
@@ -3148,12 +3433,8 @@ pub(crate) fn absorption_flip_flop_ebe_warning(
 /// [`compute_subject_results`] takes them; `mixest` evaluates a mixture subject under its
 /// own fitted class.
 pub(crate) fn degenerate_cl_v_warning(
-    model: &CompiledModel,
-    population: &Population,
-    theta: &[f64],
-    eta_hats: &[DVector<f64>],
-    kappas: &[Vec<DVector<f64>>],
-    mixest: Option<&[usize]>,
+    model: &CompiledModel, population: &Population, theta: &[f64], eta_hats: &[DVector<f64>],
+    kappas: &[Vec<DVector<f64>>], mixest: Option<&[usize]>,
 ) -> Option<(String, WarningEntry)> {
     let no_kappas: Vec<DVector<f64>> = Vec::new();
     let hits: Vec<(String, Vec<(f64, bool)>)> = population
@@ -3171,10 +3452,7 @@ pub(crate) fn degenerate_cl_v_warning(
                 subject,
                 theta,
                 eta.as_slice(),
-                ks.iter()
-                    .map(|k| k.as_slice())
-                    .collect::<Vec<_>>()
-                    .as_slice(),
+                ks.iter().map(|k| k.as_slice()).collect::<Vec<_>>().as_slice(),
             );
             (!records.is_empty()).then(|| (subject.id.clone(), records))
         })
@@ -3302,6 +3580,20 @@ impl SolverStatsPhase {
         }
     }
 
+    /// What a wrongly integrated pass returns, as the object of "… and return …" (#3196
+    /// review): only a fit has an OFV.
+    fn wrong_result(self) -> &'static str {
+        match self {
+            Self::PostfitPredictions => "a wrong OFV",
+            Self::Predict => "wrong predictions",
+            #[cfg(feature = "survival")]
+            Self::PredictSurvival => "wrong predictions",
+            Self::Simulate | Self::SimulateAdaptive | Self::SimulateUncertainty => {
+                "wrong simulated trajectories"
+            }
+        }
+    }
+
     /// What paid for a discarded escalation *and* the re-solve that replaced it, as the
     /// subject of "… paid for both solves".
     ///
@@ -3393,10 +3685,7 @@ pub(crate) fn integrates_odes(model: &CompiledModel) -> bool {
 /// [`integrates_odes`] before opening a scope at all.
 pub(crate) fn solver_reporting_options(model: &CompiledModel) -> FitOptions {
     let spec = model.ode_spec.as_ref().or_else(|| {
-        model
-            .absorption_ode_equivalent
-            .as_ref()
-            .and_then(|eq| eq.built().ode_spec.as_ref())
+        model.absorption_ode_equivalent.as_ref().and_then(|eq| eq.built().ode_spec.as_ref())
     });
     let solver = spec.map(|s| s.effective_solver_opts()).unwrap_or_default();
     FitOptions {
@@ -3484,11 +3773,8 @@ pub(crate) fn solver_reporting_options(model: &CompiledModel) -> FitOptions {
 /// `OdeSolverStats::default()` on a model that integrates nothing (no scope, no counters, no
 /// warning — `ode_solver_diagnostics_warning` returns `None` on an all-zero payload).
 pub(crate) fn non_fit_diagnostics(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    stats: &crate::ode::OdeSolverStats,
-    phase: SolverStatsPhase,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    stats: &crate::ode::OdeSolverStats, phase: SolverStatsPhase,
 ) -> Vec<String> {
     let mut out: Vec<String> = model.parse_warnings.clone();
     // No `[data_selection]` clauses: these entry points are handed a `Population` the
@@ -3527,17 +3813,75 @@ pub(crate) fn non_fit_diagnostics(
         crate::api::validation::negative_lagtime_warning(model, population, &params.theta)
             .map(|d| d.message),
     );
-    out.extend(
-        crate::api::check_experimental_features(model)
-            .into_iter()
-            .map(|d| d.message),
-    );
+    out.extend(crate::api::check_experimental_features(model).into_iter().map(|d| d.message));
     if let Some((msg, _)) =
         ode_solver_diagnostics_warning(stats, &solver_reporting_options(model), phase)
     {
         out.push(msg);
     }
     out
+}
+
+/// The token of [`fd_h_not_tightened_warning`]; `classify_warning` matches it.
+const FD_H_NOT_TIGHTENED_TOKEN: &str = "W_FD_JACOBIAN_NOT_TIGHTENED";
+
+/// The warning for `redone` of `n_subjects` subjects whose finite-difference `H` at the final
+/// estimates fell back to the fit's own ODE settings (#2701), or `None` when none did. The
+/// wording holds for a fit tighter than the Jacobian's target too, whose tolerances are its own.
+pub(crate) fn fd_h_not_tightened_warning(
+    redone: usize, n_subjects: usize,
+) -> Option<(String, WarningEntry)> {
+    use crate::estimation::inner_optimizer::{
+        ODE_FD_JACOBIAN_ABSTOL, ODE_FD_JACOBIAN_MAX_STEPS_FACTOR, ODE_FD_JACOBIAN_RELTOL,
+    };
+    if redone == 0 {
+        return None;
+    }
+    let msg = format!(
+        "{FD_H_NOT_TIGHTENED_TOKEN}: {redone} of {n_subjects} subjects' finite-difference \
+         Jacobian could not be integrated cleanly at the final estimates, at no looser than \
+         ode_reltol = {ODE_FD_JACOBIAN_RELTOL:.0e} / ode_abstol = \
+         {ODE_FD_JACOBIAN_ABSTOL:.0e} with {ODE_FD_JACOBIAN_MAX_STEPS_FACTOR} times \
+         ode_max_steps, and was taken at the fit's own ODE settings instead. Integration \
+         error enters the objective's determinant term through this Jacobian, so the OFV \
+         may be off. Raise ode_max_steps or ode_stiff_abort_after, or name a stiff \
+         ode_method, so the solve can finish (#2701)."
+    );
+    let details = serde_json::json!({ "subjects": redone, "n_subjects": n_subjects });
+    let entry = warning_entry(WarningCode::OdeSolver, msg.clone(), Some(details));
+    Some((msg, entry))
+}
+
+/// The typed `W_ODE_OFV_NOT_SETTLED` warning for a tolerance check whose OFV moved (#2994), or
+/// `None` when it did not. The text is
+/// [`crate::estimation::ode_tolerance_check::not_settled_warning`]'s; the details carry both
+/// objectives and both tolerance pairs so a consumer need not parse the message.
+pub(crate) fn ode_ofv_not_settled_warning(
+    s: &crate::estimation::ode_tolerance_check::OdeToleranceShift,
+) -> Option<(String, WarningEntry)> {
+    let msg = crate::estimation::ode_tolerance_check::not_settled_warning(s)?;
+    let finite = |x: f64| x.is_finite().then_some(x);
+    let details = serde_json::json!({
+        "fit_ofv": finite(s.fit_ofv),
+        "tight_ofv": finite(s.tight_ofv),
+        "shift": finite(s.shift()),
+        "fit_reltol": s.fit_reltol,
+        "fit_abstol": s.fit_abstol,
+        "tight_reltol": s.tight_reltol,
+        "tight_abstol": s.tight_abstol,
+        "inner_tol": s.inner_tol,
+    });
+    let entry = warning_entry(WarningCode::OdeSolver, msg.clone(), Some(details));
+    Some((msg, entry))
+}
+
+/// The typed `W_ODE_OFV_SETTLEMENT_UNCHECKED` warning for a tolerance check that applied but
+/// could not run (#2994 review r1): the scope carrying the tighter tolerance could not be built.
+pub(crate) fn ode_ofv_not_checked_warning(reason: &str) -> (String, WarningEntry) {
+    let msg = crate::estimation::ode_tolerance_check::not_checked_warning(reason);
+    let details = serde_json::json!({ "reason": reason });
+    let entry = warning_entry(WarningCode::OdeSolver, msg.clone(), Some(details));
+    (msg, entry)
 }
 
 /// The one place a non-`fit()` entry point decides whether to open a
@@ -3571,102 +3915,12 @@ pub(crate) fn solver_stats_scope(
 /// propagates `?` out of the enclosing function, which a closure cannot do. An early return
 /// there simply drops the scope, which is right — nothing is reported on a run that failed.
 pub(crate) fn with_solver_stats<T>(
-    model: &CompiledModel,
-    f: impl FnOnce() -> T,
+    model: &CompiledModel, f: impl FnOnce() -> T,
 ) -> (T, crate::ode::OdeSolverStats) {
     let scope = solver_stats_scope(model);
     let out = f();
     let stats = scope.as_ref().map(|s| s.collected()).unwrap_or_default();
     (out, stats)
-}
-
-/// Re-run the analytic **sensitivity** solve once per subject at the final estimates, for its
-/// solver statistics only (#1204).
-///
-/// The post-fit prediction sweep is an `f64` sweep, and one whole class of solver decision is
-/// invisible to it: the `auto` escalation guard's jet-finiteness clause can only fire on a
-/// `Dual1`/`Dual2` instantiation, because `f64` carries no jets to check. A counter that no
-/// production path could ever set would be exactly the dead diagnostic #1080 item 3 existed to
-/// remove, so the diagnostic scope has to see a dual solve as well as a scalar one.
-///
-/// This is that solve: the same analytic sensitivity the fit's gradient evaluated throughout,
-/// evaluated once more per subject, inside the caller's
-/// [`crate::ode::solver::SolverStatsScope`]. The derivatives themselves are thrown away — the
-/// fit already has its EBEs and `h_matrix` — so the only product is the counters the
-/// integration deposits in the scope.
-///
-/// It must be the **same** provider the fit ran, for two reasons. The scope gates differ:
-/// the adjoint's `recorder_in_scope` describes the ODE recorder's analytical reach and says
-/// nothing about `gradient_method = fd`, SDE, or the other escape hatches, so it alone would
-/// sweep a dual solve for a fit that computed every gradient by finite differences and report
-/// counters from a code path that fit never took. `analytic_inner_common_bail` is the
-/// predicate the inner loop itself consults, so it is the veto used here.
-///
-/// And the *order* matters. The overflow this exists to observe reaches the Hessian first and
-/// the gradient only later — value `7.2e303`, gradient `1.4e306`, Hessian `NaN` on the #1204
-/// repro — so a first-order `Dual1` sweep would miss exactly the case the counter is named
-/// for. When the model has an analytic **outer** gradient the sweep runs the unified
-/// recorder's second-order η-jets (`adjoint::exact_inner_hessian`), which is what FOCEI
-/// differentiates; when only the inner loop is analytic it runs the first-order
-/// `adjoint::exact_obs_grads`, which is all that fit computes.
-///
-/// No-ops off the analytic ODE sensitivity path entirely: a closed-form model, an FD fit, or
-/// a model outside the adjoint's `recorder_in_scope` has no dual ODE solve to observe.
-///
-/// Like [`compute_subject_results`], this runs one independent task per subject on the fit's
-/// own pool and **returns** its counters rather than depositing them in a scope the caller
-/// opened (#1329): [`crate::ode::solver::SolverStatsScope`] is thread-local, so a caller-side
-/// scope would have come back empty and `auto_stiff_rejected_jets` — the one counter no `f64`
-/// pass can ever produce — would have been permanently zero again, which is the dead
-/// diagnostic #1080 existed to remove.
-pub(crate) fn sweep_sensitivity_solver_stats(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    eta_hats: &[DVector<f64>],
-    mixest: Option<&[usize]>,
-) -> crate::ode::solver::OdeSolverStats {
-    let mut merged = crate::ode::solver::OdeSolverStats::default();
-    if model.ode_spec.is_none()
-        || !crate::sens::ode_provider::adjoint::recorder_in_scope(model)
-        || crate::estimation::inner_optimizer::analytic_inner_common_bail(model)
-    {
-        return merged;
-    }
-    let second_order = crate::sens::provider::analytic_outer_gradient_available(model);
-    let per_subject: Vec<crate::ode::solver::OdeSolverStats> = population
-        .subjects
-        .par_iter()
-        .enumerate()
-        .map(|(i, subject)| {
-            let Some(eta) = eta_hats.get(i) else {
-                return crate::ode::solver::OdeSolverStats::default();
-            };
-            let stats_scope = crate::ode::solver::SolverStatsScope::enter();
-            // Same class binding the prediction sweep uses: a mixture subject's η̂ belongs to
-            // its winning class, so evaluating it under the class-1 default would integrate a
-            // trajectory the fit never reported.
-            let _mix_guard = mixest
-                .and_then(|m| m.get(i))
-                .map(|&c| crate::parser::model_parser::MixtureClassGuard::enter(c + 1));
-            let (theta, eta) = (&params.theta, eta.as_slice());
-            if second_order {
-                let _ = crate::sens::ode_provider::adjoint::exact_inner_hessian(
-                    model, subject, params, eta,
-                );
-            } else {
-                let _ =
-                    crate::sens::ode_provider::adjoint::exact_obs_grads(model, subject, theta, eta);
-            }
-            stats_scope.collected()
-        })
-        .collect();
-    // In subject order, so a future non-additive counter cannot become
-    // worker-count dependent.
-    for stats in &per_subject {
-        merged.merge(stats);
-    }
-    merged
 }
 
 /// Turn the post-fit pass's [`OdeSolverStats`] into the fit's one ODE-solver warning (#1080
@@ -3696,35 +3950,28 @@ pub(crate) fn sweep_sensitivity_solver_stats(
 /// the final estimates — one `f64` sweep, not the thousands of likelihood evaluations that
 /// preceded it.
 ///
-/// The exception is `auto_stiff_rejected_jets`, which comes from
-/// [`sweep_sensitivity_solver_stats`]: `f64` carries no jets, so no prediction sweep can ever
-/// take that decision and a counter reported only from here would be permanently zero. That
-/// sweep is collected in its own scope and only this one field is copied across — mixing its
-/// steps and clamps into the prediction counters would have the clamp clause below tell a
-/// user their *predictions* were freeze-padded on the strength of a clamp that happened in a
-/// gradient solve.
+/// The exception is `auto_stiff_rejected_jets`: `f64` carries no jets, so no prediction sweep
+/// can take that decision, and neither can a compiled plan's ODE loop, which integrates on the
+/// value lane. `fit_inner` therefore never sets it (#3076: the per-subject sensitivity sweep
+/// that once tried to read it observed only plans, and cost gigabytes). Only a caller that
+/// solves at a dual type directly can hand this function a non-zero count.
 ///
 /// A fit whose solver only misbehaved at parameter values the optimizer passed through and
 /// left behind therefore reads clean here, which is the honest scope: the warning is about the
 /// trajectories the fit *reports*, not about every one it visited.
 pub(crate) fn ode_solver_diagnostics_warning(
-    stats: &crate::ode::OdeSolverStats,
-    options: &FitOptions,
-    phase: SolverStatsPhase,
+    stats: &crate::ode::OdeSolverStats, options: &FitOptions, phase: SolverStatsPhase,
 ) -> Option<(String, WarningEntry)> {
     // Clamps taken inside escalations the guard discarded describe a trajectory nobody
     // received — the explicit re-solve replaced it — so they must not drive the freeze-padding
     // clause below. They are reported through `auto_stiff_rejected` instead. A stall *is* the
     // rejection trigger, so without this subtraction every rejected escalation would be told
     // its predictions were padded when the guard had just repaired them.
-    let clamped = stats
-        .min_step_clamped_steps
-        .saturating_sub(stats.discarded_clamped_steps);
+    let clamped = stats.kept_clamped_steps();
     let rejected = stats.auto_stiff_rejected;
-    // The rejections only a dual solve could have taken (#1204), carried here from the
-    // post-fit *sensitivity* sweep — `fit_inner` collects that sweep in its own scope and
-    // copies this one field across, so it is the single counter in this payload that does not
-    // describe the prediction pass. Reported as its own clause rather than folded into the
+    // The rejections only a dual solve could have taken (#1204): never set by `fit_inner`,
+    // whose solves are `f64` or plans (#3076), so non-zero only from a caller solving at a
+    // dual type. Reported as its own clause rather than folded into the
     // rejection wording above, because the remedy is the opposite one: an ordinary rejection
     // says "name a different stiff method", a jet rejection says naming one will not help.
     let rejected_jets = stats.auto_stiff_rejected_jets;
@@ -3732,9 +3979,7 @@ pub(crate) fn ode_solver_diagnostics_warning(
     // Like clamps, an unfinished stiff attempt that the guard discarded did not reach the
     // caller. Only the explicit fallback (or a named/kept method) belongs in the returned-
     // trajectory clause.
-    let unfinished_kept = stats
-        .unfinished_segments
-        .saturating_sub(stats.discarded_unfinished_segments);
+    let unfinished_kept = stats.kept_unfinished_segments();
     let aborted = stats.stiff_aborted_segments;
     // `unfinished_kept` is a roll-up: a segment abandoned by `ode_stiff_abort_after` stops
     // while `t < tf`, so it is *also* an unfinished segment, and the abort clause below already
@@ -3748,9 +3993,7 @@ pub(crate) fn ode_solver_diagnostics_warning(
     // subset of `unfinished_kept` — so it comes out of the remainder too. Their tails are `NaN`,
     // not freeze-padded, which is the whole reason they get a clause of their own.
     let diverged = stats.diverged_segments;
-    let unfinished_other = unfinished_kept
-        .saturating_sub(aborted)
-        .saturating_sub(diverged);
+    let unfinished_other = unfinished_kept.saturating_sub(aborted).saturating_sub(diverged);
     // Every damaged result is a divergence: no finite unfinished or aborted segment, and every
     // discarded escalation's explicit re-solve failed too (so none was repaired by the
     // fallback, which is the case the `rodas5p` advice is about). Then no `ode_method` or
@@ -3844,10 +4087,15 @@ pub(crate) fn ode_solver_diagnostics_warning(
             "{ODE_SOLVER_INFO_TOKEN}: ode_method = auto escalated {escalated} integration \
              segment(s) to a stiff stepper {at}; every other segment used \
              {explicit}, no escalation was rejected, and no step clamped at the minimum step \
-             size.{switched_info_clause} {provenance} Informational — set ode_method = \
-             {explicit} to pin the explicit stepper, or name a stiff method to pin the other \
-             half.",
+             size.{switched_info_clause} {provenance} Informational. The escalated \
+             segments are the ones the stiffness probe judged stiff, a verdict that can be wrong \
+             on a model that is not stiff. To skip the probe, name a stiff method (ode_method = \
+             rodas5p or rodas4), which then runs every segment. Pin {explicit} only if those \
+             segments are not stiff: on a stiff system it can exhaust its step budget, \
+             freeze-pad them and return {wrong}, which W_ODE_SOLVER_DIAGNOSTICS reports. \
+             Compare the results against a stiff method before keeping it.",
             explicit = crate::ode::OdeMethod::EXPLICIT_FALLBACK.as_str(),
+            wrong = phase.wrong_result(),
             at = phase.at_label(),
             provenance = phase.provenance(),
         );
@@ -3931,8 +4179,8 @@ pub(crate) fn ode_solver_diagnostics_warning(
     }
     if rejected_jets > 0 {
         // Self-contained, and deliberately not "N of the M rejections above": those come from
-        // the post-fit *prediction* sweep and this counter from the post-fit *sensitivity*
-        // sweep, so the two are not nested and phrasing them as a subset would invent a
+        // the post-fit *prediction* sweep and this counter from a dual *sensitivity* solve,
+        // so the two are not nested and phrasing them as a subset would invent a
         // relationship the numbers do not have. The remedy differs too — the clause above
         // sends the user to another `ode_method`, and this one explicitly tells them not to
         // bother, so the wording has to stand on its own or the two read as contradicting.
@@ -3944,7 +4192,7 @@ pub(crate) fn ode_solver_diagnostics_warning(
              a magnitude the sensitivities cannot represent, so naming a different ode_method \
              will not help. Check the model's units and scaling (a state in ng rather than mg, \
              an unbounded growth term, a rate constant on the wrong clock) before trusting the \
-             estimates. This count comes from the sensitivity sweep and is separate from the \
+             estimates. This count comes from a sensitivity solve and is separate from the \
              escalation counts reported above",
             explicit = crate::ode::OdeMethod::EXPLICIT_FALLBACK.as_str(),
         ));
@@ -3974,10 +4222,7 @@ pub(crate) fn ode_solver_diagnostics_warning(
         parts.push(format!(
             "{aborted} segment(s) were abandoned early by ode_stiff_abort_after{budget}, which \
              bounds their cost and freeze-pads their tails",
-            budget = options
-                .ode_stiff_abort_after
-                .map(|b| format!(" = {b}"))
-                .unwrap_or_default(),
+            budget = options.ode_stiff_abort_after.map(|b| format!(" = {b}")).unwrap_or_default(),
         ));
     }
 
@@ -4034,27 +4279,11 @@ pub(crate) fn ode_solver_diagnostics_warning(
     Some((msg, entry))
 }
 
-/// A θ's standard error on its own scale from its packed-scale variance `var`: the
-/// packed SE (`0.0` for a non-positive variance, as every `se_*` vector reports it)
-/// times the packing Jacobian. The one rule behind `se_theta` and a free level's
-/// standard error in `theta_level_values` (#1890), so the two are equal by
-/// construction rather than by a second formula.
-pub(crate) fn theta_se_from_packed(var: f64, theta: f64, theta_lower: f64) -> f64 {
-    let se_packed = if var > 0.0 { var.sqrt() } else { 0.0 };
-    crate::estimation::parameterization::theta_packing_jacobian(theta, theta_lower) * se_packed
-}
-
 /// Extract standard errors from covariance matrix on the packed parameter scale,
 /// then transform back to the original scale via delta method.
 pub(crate) fn extract_standard_errors(
-    cov: &Option<DMatrix<f64>>,
-    template: &ModelParameters,
-) -> (
-    Option<Vec<f64>>,
-    Option<Vec<f64>>,
-    Option<Vec<f64>>,
-    Option<Vec<f64>>,
-) {
+    cov: &Option<DMatrix<f64>>, template: &ModelParameters,
+) -> (Option<Vec<f64>>, Option<Vec<f64>>, Option<Vec<f64>>, Option<Vec<f64>>) {
     let cov = match cov {
         Some(c) => c,
         None => return (None, None, None, None),
@@ -4191,6 +4420,52 @@ pub(crate) fn extract_standard_errors(
     (Some(se_theta), Some(se_omega), Some(se_sigma), se_kappa)
 }
 
+/// Standard errors of a `[mixture]` fit's per-class overrides (#2833), parallel to
+/// [`FitResult::mixture_overrides`](crate::types::FitResult::mixture_overrides) and on its
+/// scales. Each override packs `ln` of its class's standard deviation — an Ω override the
+/// Cholesky diagonal `ln L_ee`, a σ override `ln σ` — so the delta method gives
+/// `SE(var) = 2·var·SE(packed)` for Ω and `SE(σ) = σ·SE(packed)` for Σ.
+///
+/// The Ω rule is exact only because an Ω override is accepted on a **diagonal** base
+/// alone (the parser refuses one on a block Ω, `mixture_block_omega_override_rejected`):
+/// there `L_ee = sd`. Lifting that refusal makes this formula wrong.
+///
+/// Rows come from [`mixture_override_params`](crate::estimation::parameterization::mixture_override_params),
+/// so the offsets are the packed-segment helpers', never re-spelled here. A fixed override
+/// reports `0.0`, as a pinned θ/Ω/σ does. `None` with no override or no matrix.
+pub(crate) fn extract_mixture_override_se(
+    cov: &Option<DMatrix<f64>>, template: &ModelParameters,
+) -> Option<Vec<f64>> {
+    let mix = template.mixture.as_ref()?;
+    let params = crate::estimation::parameterization::mixture_override_params(template);
+    if params.is_empty() {
+        return None;
+    }
+    let cov = cov.as_ref()?;
+    let n = cov.nrows();
+    Some(
+        params
+            .iter()
+            .map(|p| {
+                let idx = p.packed_index;
+                // A truncated `cov` reports 0.0, as the other `se_*` extractions do.
+                if p.fixed || idx >= n {
+                    return 0.0;
+                }
+                let var = cov[(idx, idx)];
+                let se_packed = if var > 0.0 { var.sqrt() } else { 0.0 };
+                let c = p.class - 1;
+                match p.kind {
+                    crate::types::ParameterKind::Omega => {
+                        2.0 * mix.omega[c].matrix[(p.index, p.index)] * se_packed
+                    }
+                    _ => mix.sigma[c].values[p.index] * se_packed,
+                }
+            })
+            .collect(),
+    )
+}
+
 /// Standard errors for the estimated `block_sigma` correlations (#847), on the
 /// natural ρ scale.
 ///
@@ -4204,8 +4479,7 @@ pub(crate) fn extract_standard_errors(
 /// excluded from the reduced-Hessian free set and reports `0.0`, exactly like a
 /// pinned theta/omega/sigma.
 pub(crate) fn extract_residual_correlation_se(
-    cov: &Option<DMatrix<f64>>,
-    template: &ModelParameters,
+    cov: &Option<DMatrix<f64>>, template: &ModelParameters,
 ) -> Option<Vec<f64>> {
     if template.residual_correlations.is_empty() {
         return None;

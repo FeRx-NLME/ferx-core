@@ -3,7 +3,7 @@
 //!
 //! Before #1907 the program evaluator returned `None` past 24 axes while the model-level
 //! gate still admitted the model, so every subject ran a reconverged finite-difference outer
-//! gradient, and a finite-difference inner one, under `analytic (Dual2)` labels — the one
+//! gradient, and a finite-difference inner one, under `analytic` labels — the one
 //! signal being the outer-fallback warning. The fixture is `examples/warfarin_iov.ferx`
 //! (3 θ, 3 η, 1 κ: 7 axes) padded with fixed thetas `P_i`, each entering `CL` at 0: 17 pads
 //! is the last single-chunk program (24 axes), 18 is one past it.
@@ -28,18 +28,14 @@ fn padded(n_pad: usize) -> String {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/warfarin_iov.ferx"),
     )
     .unwrap();
-    let pads: String = (1..=n_pad)
-        .map(|i| format!("  theta P{i}(0.0, -1.0, 1.0) FIX\n"))
-        .collect();
+    let pads: String = (1..=n_pad).map(|i| format!("  theta P{i}(0.0, -1.0, 1.0) FIX\n")).collect();
     let sum: String = (1..=n_pad).map(|i| format!(" + P{i}")).collect();
-    let text = base
-        .replacen("  omega ETA_CL ~", &format!("{pads}  omega ETA_CL ~"), 1)
-        .replacen(
-            // The leading newline skips the header comment's copy of the line.
-            "\n  CL = TVCL * exp(ETA_CL + KAPPA_CL)",
-            &format!("\n  CL = TVCL * exp(ETA_CL + KAPPA_CL{sum})"),
-            1,
-        );
+    let text = base.replacen("  omega ETA_CL ~", &format!("{pads}  omega ETA_CL ~"), 1).replacen(
+        // The leading newline skips the header comment's copy of the line.
+        "\n  CL = TVCL * exp(ETA_CL + KAPPA_CL)",
+        &format!("\n  CL = TVCL * exp(ETA_CL + KAPPA_CL{sum})"),
+        1,
+    );
     format!("{text}  maxiter    = 1\n  checkpoint = false\n")
 }
 
@@ -69,13 +65,11 @@ fn iov_program_one_past_the_axis_cap_keeps_the_analytic_gradient() {
             "{name}: a pad is not in the program: {:?}",
             r.warnings
         );
-        assert_eq!(r.gradient_method_inner, "analytic (Dual2)", "{name}: inner");
-        assert_eq!(r.gradient_method_outer, "analytic (Dual2)", "{name}: outer");
+        assert_eq!(r.gradient_method_inner, "analytic", "{name}: inner");
+        assert_eq!(r.gradient_method_outer, "analytic", "{name}: outer");
         // The inner route has no trial-point declines: any inner FD use is structural.
         assert!(
-            !r.warnings
-                .iter()
-                .any(|w| w.contains("finite-difference inner gradients")),
+            !r.warnings.iter().any(|w| w.contains("finite-difference inner gradients")),
             "{name}: a subject fell back to finite-difference inner gradients: {:?}",
             r.warnings
         );

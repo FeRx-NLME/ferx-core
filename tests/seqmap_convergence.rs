@@ -22,31 +22,14 @@ fn opts(method: EstimationMethod, outer_maxiter: usize) -> FitOptions {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn seqmap_converges_and_beats_focei_on_its_own_objective() {
-    let focei = fit_from_files(
-        MODEL,
-        Some(DATA),
-        None,
-        Some(opts(EstimationMethod::FoceI, 300)),
-    )
-    .expect("focei fit");
-    let seqmap = fit_from_files(
-        MODEL,
-        Some(DATA),
-        None,
-        Some(opts(EstimationMethod::SeqMap, 300)),
-    )
-    .expect("seqmap fit");
+    let focei = fit_from_files(MODEL, Some(DATA), None, Some(opts(EstimationMethod::FoceI, 300)))
+        .expect("focei fit");
+    let seqmap = fit_from_files(MODEL, Some(DATA), None, Some(opts(EstimationMethod::SeqMap, 300)))
+        .expect("seqmap fit");
     assert!(seqmap.converged, "warnings: {:?}", seqmap.warnings);
-    assert!(
-        seqmap.ofv.is_finite() && seqmap.ofv < 1e19,
-        "OFV {}",
-        seqmap.ofv
-    );
+    assert!(seqmap.ofv.is_finite() && seqmap.ofv < 1e19, "OFV {}", seqmap.ofv);
 
     // SEQMAP's objective at FOCEI's estimates: a `maxiter = 0` SEQMAP run from them.
     let model =
@@ -55,17 +38,10 @@ fn seqmap_converges_and_beats_focei_on_its_own_objective() {
     let focei_params =
         ferx_core::estimation::uncertainty_samples::fitted_params_from_result(&focei, &model)
             .expect("FOCEI estimates as parameters");
-    let at_focei = ferx_core::fit(
-        &model,
-        &population,
-        &focei_params,
-        &opts(EstimationMethod::SeqMap, 0),
-    )
-    .expect("seqmap evaluation at the FOCEI estimates");
-    eprintln!(
-        "SEQMAP OFV: {:.4} at its own estimates, {:.4} at FOCEI's",
-        seqmap.ofv, at_focei.ofv
-    );
+    let at_focei =
+        ferx_core::fit(&model, &population, &focei_params, &opts(EstimationMethod::SeqMap, 0))
+            .expect("seqmap evaluation at the FOCEI estimates");
+    eprintln!("SEQMAP OFV: {:.4} at its own estimates, {:.4} at FOCEI's", seqmap.ofv, at_focei.ofv);
     assert!(
         seqmap.ofv <= at_focei.ofv + 1e-6 * at_focei.ofv.abs(),
         "SEQMAP stopped above its own objective at FOCEI's estimates: {} vs {}",

@@ -1,16 +1,16 @@
 //! `ferx iivsearch` — variability-structure search (#1183).
 //!
 //! Thin by construction (#1114 A5): parse flags, load the `.ferxsearch`
-//! file, call [`ferx_tools::iivsearch::run_iivsearch`], print the model
+//! file, call [`ferx_search::iivsearch::run_iivsearch`], print the model
 //! table, pick an exit code. Every decision about candidates, ranking and
-//! selection lives in `ferx-tools`.
+//! selection lives in `ferx-search`.
 
 use std::path::PathBuf;
 
-use ferx_tools::iivsearch::{
+use ferx_search::iivsearch::{
     default_dir, render_summary, run_iivsearch, IivsearchEvent, IivsearchOptions, IivsearchRun,
 };
-use ferx_tools::search::SearchConfig;
+use ferx_search::search::SearchConfig;
 
 use crate::covsearch_cmd::{flag, parse_threads, scan_args, value};
 
@@ -111,11 +111,7 @@ fn run_iivsearch_command(args: &[String]) -> Result<i32, String> {
     eprintln!(
         "Algorithm:  {}{}, ranked on {}",
         options.algorithm.label(),
-        if options.block_stage() {
-            " + top_down_exhaustive blocks"
-        } else {
-            ""
-        },
+        if options.block_stage() { " + top_down_exhaustive blocks" } else { "" },
         options.criterion().label()
     );
     eprintln!("Directory:  {}", dir.display());
@@ -133,20 +129,12 @@ fn run_iivsearch_command(args: &[String]) -> Result<i32, String> {
             IivsearchEvent::BaseFinished { ofv, criterion } => {
                 eprintln!("Base model: OFV {ofv:.3}, criterion {criterion:.3}")
             }
-            IivsearchEvent::StepStarted {
-                step,
-                kind,
-                candidates,
-            } => eprintln!(
+            IivsearchEvent::StepStarted { step, kind, candidates } => eprintln!(
                 "Step {step} ({}): fitting {candidates} candidate{}...",
                 kind.label(),
                 if candidates == 1 { "" } else { "s" }
             ),
-            IivsearchEvent::StepFinished {
-                step,
-                best,
-                improved,
-            } => eprintln!(
+            IivsearchEvent::StepFinished { step, best, improved } => eprintln!(
                 "Step {step}: {} {} (criterion {:.3})",
                 if improved { "best" } else { "kept" },
                 best.0,
@@ -164,12 +152,7 @@ fn run_iivsearch_command(args: &[String]) -> Result<i32, String> {
     let result = run_iivsearch(
         &config,
         &base,
-        IivsearchRun {
-            dir: Some(dir.clone()),
-            threads,
-            cancel: None,
-            progress: Some(&progress),
-        },
+        IivsearchRun { dir: Some(dir.clone()), threads, cancel: None, progress: Some(&progress) },
     )?;
 
     print!("{}", render_summary(&result));
@@ -182,8 +165,8 @@ fn run_iivsearch_command(args: &[String]) -> Result<i32, String> {
     }
     eprintln!(
         "Model table written to {}; final model to {}",
-        ferx_tools::iivsearch::models_path(&dir).display(),
-        ferx_tools::iivsearch::final_model_path(&dir).display()
+        ferx_search::iivsearch::models_path(&dir).display(),
+        ferx_search::iivsearch::final_model_path(&dir).display()
     );
     Ok(if result.cancelled { 130 } else { 0 })
 }
@@ -293,40 +276,15 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(
-            run(&args(&[
-                "ferx",
-                "iivsearch",
-                &config.to_string_lossy(),
-                "--quiet"
-            ])),
-            1
-        );
+        assert_eq!(run(&args(&["ferx", "iivsearch", &config.to_string_lossy(), "--quiet"])), 1);
     }
 
     #[test]
     fn run_rejects_two_files_and_a_missing_file_and_prints_help() {
-        assert_eq!(
-            run(&args(&[
-                "ferx",
-                "iivsearch",
-                "a.ferxsearch",
-                "b.ferxsearch"
-            ])),
-            1
-        );
+        assert_eq!(run(&args(&["ferx", "iivsearch", "a.ferxsearch", "b.ferxsearch"])), 1);
         assert_eq!(run(&args(&["ferx", "iivsearch", "nope.ferxsearch"])), 1);
         assert_eq!(run(&args(&["ferx", "iivsearch", "-h"])), 0);
         assert_eq!(run(&args(&["ferx", "iivsearch"])), 1);
-        assert_eq!(
-            run(&args(&[
-                "ferx",
-                "iivsearch",
-                "x.ferxsearch",
-                "--samples",
-                "3"
-            ])),
-            1
-        );
+        assert_eq!(run(&args(&["ferx", "iivsearch", "x.ferxsearch", "--samples", "3"])), 1);
     }
 }

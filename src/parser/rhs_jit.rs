@@ -9,9 +9,9 @@
 //!
 //! **It is the register code's translation, lane for lane.** The program over a layout is
 //! first written out as scalar straight-line code (`super::ir`), each dual operation as
-//! the IEEE operations of that type's own body in its own order, and that is lowered here
-//! one instruction each. Cranelift never contracts a multiply and an add into a fused one
-//! and never folds `x·0`, so the arithmetic is IEEE's. `exp`, `ln`, `powf` and `round`
+//! the IEEE operations of that type's own body in its own order (an inline `if` as both arms
+//! and a select), and that is lowered here one instruction each. Cranelift never contracts a
+//! multiply and an add into a fused one and never folds `x·0`, so the arithmetic is IEEE's. `exp`, `ln`, `powf` and `round`
 //! call the Rust functions the interpreter calls, through `extern "C"` shims; `floor`,
 //! `ceil`, `abs` and `neg` are exact IEEE operations either way. The one thing not pinned is
 //! a `NaN`'s payload, which LLVM leaves unspecified for the Rust side too.
@@ -31,7 +31,6 @@
 //! binding does).
 use super::ir::{self, Cc, Func, Inst, Layout, Shim1};
 use super::Flat;
-use crate::sens::num::vm::RhsKernel;
 use cranelift_codegen::ir::condcodes::FloatCC;
 use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlagsData, Signature, Value};
 use cranelift_codegen::settings::{self, Configurable};
@@ -41,35 +40,14 @@ use cranelift_module::{default_libcall_names, Linkage, Module};
 use std::sync::{Arc, OnceLock};
 
 /// `fn(u, params, seeds, du)`; every pointer is to elements of one layout's lanes.
-type RhsFn = unsafe extern "C" fn(*const f64, *const f64, *const f64, *mut f64);
+pub(super) type RhsFn = unsafe extern "C" fn(*const f64, *const f64, *const f64, *mut f64);
 /// The hoisted pair ([`HoistPlan`]): `prep(params, seeds, cache)` writes the
 /// parameter-only values, `main(u, params, seeds, du, cache)` is the RHS reading them.
 pub(super) type PrepFn = unsafe extern "C" fn(*const f64, *const f64, *mut f64);
 pub(super) type MainFn =
     unsafe extern "C" fn(*const f64, *const f64, *const f64, *mut f64, *const f64);
-/// The reverse pass: `(u, params, seeds, du, ū, p̄, s̄, dū)`.
-type VjpFn = unsafe extern "C" fn(
-    *const f64,
-    *const f64,
-    *const f64,
-    *mut f64,
-    *mut f64,
-    *mut f64,
-    *mut f64,
-    *const f64,
-);
-
-extern "C" fn shim_exp(x: f64) -> f64 {
-    x.exp()
-}
-extern "C" fn shim_ln(x: f64) -> f64 {
-    x.ln()
-}
 extern "C" fn shim_powf(x: f64, e: f64) -> f64 {
     x.powf(e)
-}
-extern "C" fn shim_round(x: f64) -> f64 {
-    x.round()
 }
 
 /// The highest state, parameter and derivative index the program touches (+1), so a call
@@ -112,6 +90,9 @@ fn extent(code: &[Flat]) -> Extent {
 /// A caller that keeps a cache runs `prep` once and `main` per call: `main` loads those
 /// values instead of recomputing them. The operations and their inputs are the same, so
 /// the values are bit for bit the full function's.
+///
+/// Nothing inside an `if` is hoisted, nor the `if` itself: `prep` is straight-line code
+/// with no arms to select between. What an arm reads from before it still can be.
 #[derive(Debug, Default)]
 struct HoistPlan {
     /// Per instruction: computed by `prep` rather than `main`.
@@ -137,17 +118,23 @@ fn hoist_plan(code: &[Flat]) -> HoistPlan {
         .map_or(0, |m| m + 1);
     let mut producer = vec![usize::MAX; n_regs];
     let mut invariant = vec![false; code.len()];
+    // Every instruction from an `if`'s `Branch` to its end.
+    let mut in_if = vec![false; code.len()];
+    for (i, f) in code.iter().enumerate() {
+        if let Flat::Branch { to, .. } = *f {
+            if let Some(&Flat::Jump { to: end }) = code.get((to as usize).wrapping_sub(1)) {
+                in_if[i..end as usize].fill(true);
+            }
+        }
+    }
     let mut read_by_main = vec![false; code.len()];
     let mut param_slots = Vec::new();
     for (i, f) in code.iter().enumerate() {
         let mut g = *f;
         let (d, uses) = super::regs_of(&mut g);
-        let from: Vec<usize> = uses
-            .into_iter()
-            .flatten()
-            .map(|r| producer[*r as usize])
-            .collect();
+        let from: Vec<usize> = uses.into_iter().flatten().map(|r| producer[*r as usize]).collect();
         invariant[i] = match *f {
+            _ if in_if[i] => false,
             Flat::LoadParam { slot, .. } => {
                 param_slots.push(slot);
                 true
@@ -181,12 +168,7 @@ fn hoist_plan(code: &[Flat]) -> HoistPlan {
         .collect();
     param_slots.sort_unstable();
     param_slots.dedup();
-    HoistPlan {
-        invariant,
-        slot,
-        n_slots,
-        param_slots,
-    }
+    HoistPlan { invariant, slot, n_slots, param_slots }
 }
 
 /// Which function [`emit`] writes from the program.
@@ -203,6 +185,16 @@ enum Part<'a> {
 /// The program over `layout` as scalar code, whole or one half of the hoisted pair.
 fn emit(code: &[Flat], n_regs: usize, layout: Layout, part: Part<'_>) -> Func {
     match part {
+        Part::Full if layout.tan > 0 => {
+            // Forward tangents along the inputs, the seeds' included (the clock).
+            let base = layout.base();
+            ir::tangent_packed(
+                &ir::forward(code, n_regs, base),
+                layout.tan as usize,
+                base.lanes(),
+                true,
+            )
+        }
         Part::Full => ir::forward(code, n_regs, layout),
         // `prep(params, seeds, cache)`: no instruction it runs reads `u` or writes `du`.
         Part::Prep(plan) => {
@@ -212,7 +204,7 @@ fn emit(code: &[Flat], n_regs: usize, layout: Layout, part: Part<'_>) -> Func {
                 if !plan.invariant[i] {
                     continue;
                 }
-                l.flat(x, [0, 0, 1, 2]);
+                l.flat(i, x, [0, 0, 1, 2]);
                 if let (Some(slot), Some(d)) = (plan.slot[i], def_of(x)) {
                     let lanes = l.reg(d);
                     l.store(2, slot as usize, &lanes);
@@ -225,19 +217,24 @@ fn emit(code: &[Flat], n_regs: usize, layout: Layout, part: Part<'_>) -> Func {
             let mut l = ir::Lower::new(&mut f, layout, n_regs);
             for (i, x) in code.iter().enumerate() {
                 if !plan.invariant[i] {
-                    l.flat(x, [0, 1, 2, 3]);
-                } else if let (Some(slot), Some(d)) = (plan.slot[i], def_of(x)) {
-                    let lanes = l.load(4, slot as usize);
-                    l.set(d, lanes);
+                    l.flat(i, x, [0, 1, 2, 3]);
+                } else {
+                    // An `if` ending here closes before the cached value lands.
+                    l.reach(i);
+                    if let (Some(slot), Some(d)) = (plan.slot[i], def_of(x)) {
+                        let lanes = l.load(4, slot as usize);
+                        l.set(d, lanes);
+                    }
                 }
             }
+            l.reach(code.len());
             f
         }
     }
 }
 
 /// The register an instruction writes.
-fn def_of(f: &Flat) -> Option<u16> {
+fn def_of(f: &Flat) -> Option<u32> {
     let mut g = *f;
     let (d, _) = super::regs_of(&mut g);
     d.map(|r| *r)
@@ -266,32 +263,44 @@ pub(super) fn enabled_by(no_jit: Option<&str>) -> bool {
     no_jit != Some("1")
 }
 
+/// Why this process has no native function for a program (#2681): see
+/// [`super::NativeCause::of`].
+pub(super) fn native_cause() -> super::NativeCause {
+    super::NativeCause::of(jit_enabled(), cranelift_native::builder().is_ok())
+}
+
 /// A JIT module for the host, or `None` when Cranelift cannot target it (or the native code
 /// is switched off, [`jit_enabled`]).
+/// The Cranelift flags every native module this crate builds starts from — this file's RHS
+/// programs and `kernel_jit`'s derivative plans alike, so the two cannot drift apart again.
+///
+/// Stack probes are the load-bearing one. A wide program keeps many values live and spills a
+/// frame past a page. Windows commits a thread's stack one guard page at a time: a store
+/// beyond the guard page without a probe is an access violation, not a stack extension
+/// (Linux maps the stack without that requirement, so a missing probe never shows there).
+/// The derivative plans once built their own flags without probes, and the covariance
+/// R-matrix plan of a two-state ODE model crashed on Windows as soon as it reached the native
+/// tier (#2786 review).
+pub(super) fn host_flags() -> Option<settings::Builder> {
+    let mut flags = settings::builder();
+    flags.set("use_colocated_libcalls", "false").ok()?;
+    flags.set("is_pic", "false").ok()?;
+    flags.set("enable_probestack", "true").ok()?;
+    flags.set("probestack_strategy", "inline").ok()?;
+    Some(flags)
+}
+
 fn new_module(fast_alloc: bool) -> Option<JITModule> {
     if !jit_enabled() {
         return None;
     }
-    let mut flags = settings::builder();
+    let mut flags = host_flags()?;
     flags.set("opt_level", "speed").ok()?;
     if fast_alloc {
         flags.set("regalloc_algorithm", "single_pass").ok()?;
     }
-    flags.set("use_colocated_libcalls", "false").ok()?;
-    flags.set("is_pic", "false").ok()?;
-    // A wide program keeps many prologue loads live and spills a frame past a page. Windows
-    // commits a stack one guard page at a time: a store beyond it without a probe is an access
-    // violation, not a stack extension.
-    flags.set("enable_probestack", "true").ok()?;
-    flags.set("probestack_strategy", "inline").ok()?;
-    let isa = cranelift_native::builder()
-        .ok()?
-        .finish(settings::Flags::new(flags))
-        .ok()?;
-    Some(JITModule::new(JITBuilder::with_isa(
-        isa,
-        default_libcall_names(),
-    )))
+    let isa = cranelift_native::builder().ok()?.finish(settings::Flags::new(flags)).ok()?;
+    Some(JITModule::new(JITBuilder::with_isa(isa, default_libcall_names())))
 }
 
 /// Native functions and the module that owns their memory.
@@ -312,25 +321,26 @@ impl<F> Drop for Compiled<F> {
 
 /// Lower `funcs` into one module and finalize it; the addresses in `funcs`' order.
 fn compile(funcs: &[(&str, &Func)]) -> Option<(JITModule, Vec<*const u8>)> {
+    compile_with(funcs, MAX_INSTS, FAST_ALLOC_INSTS)
+}
+
+/// [`compile`] with its own size limits (a whole subject's plan, #2786).
+pub(super) fn compile_with(
+    funcs: &[(&str, &Func)], max_insts: usize, fast_alloc_insts: usize,
+) -> Option<(JITModule, Vec<*const u8>)> {
     let insts: usize = funcs.iter().map(|(_, f)| f.insts.len()).sum();
-    if insts > MAX_INSTS {
+    if insts > max_insts {
         return None;
     }
-    let mut module = new_module(insts > FAST_ALLOC_INSTS)?;
+    let mut module = new_module(insts > fast_alloc_insts)?;
     // A failure past this point must free what `module` mapped: it has no `Drop` that does.
-    let ids: Option<Vec<_>> = funcs
-        .iter()
-        .map(|(name, f)| lower(&mut module, name, f))
-        .collect();
+    let ids: Option<Vec<_>> = funcs.iter().map(|(name, f)| lower(&mut module, name, f)).collect();
     let Some(ids) = ids.filter(|_| module.finalize_definitions().is_ok()) else {
         // SAFETY: nothing was handed out from this module.
         unsafe { module.free_memory() };
         return None;
     };
-    let addrs = ids
-        .into_iter()
-        .map(|id| module.get_finalized_function(id))
-        .collect();
+    let addrs = ids.into_iter().map(|id| module.get_finalized_function(id)).collect();
     Some((module, addrs))
 }
 
@@ -366,51 +376,14 @@ fn lower(module: &mut JITModule, name: &str, f: &Func) -> Option<cranelift_modul
             let r = |x: ir::V| v[x as usize];
             let out = match *inst {
                 Inst::Load { arg, off } => {
-                    b.ins()
-                        .load(types::F64, flags, args[arg as usize], (off * 8) as i32)
+                    b.ins().load(types::F64, flags, args[arg as usize], (off * 8) as i32)
                 }
-                Inst::Const(bits) => b.ins().f64const(f64::from_bits(bits)),
-                Inst::Add(x, y) => b.ins().fadd(r(x), r(y)),
-                Inst::Sub(x, y) => b.ins().fsub(r(x), r(y)),
-                Inst::Mul(x, y) => b.ins().fmul(r(x), r(y)),
-                Inst::Div(x, y) => b.ins().fdiv(r(x), r(y)),
-                Inst::Neg(x) => b.ins().fneg(r(x)),
-                Inst::Abs(x) => b.ins().fabs(r(x)),
-                Inst::Floor(x) => b.ins().floor(r(x)),
-                Inst::Ceil(x) => b.ins().ceil(r(x)),
-                Inst::Call1(s, x) => {
-                    let f: extern "C" fn(f64) -> f64 = match s {
-                        Shim1::Exp => shim_exp,
-                        Shim1::Ln => shim_ln,
-                        Shim1::Round => shim_round,
-                    };
-                    let callee = b.ins().iconst(ptr, f as usize as i64);
-                    let call = b.ins().call_indirect(unary_ref, callee, &[r(x)]);
-                    b.inst_results(call)[0]
-                }
-                Inst::Powf(x, y) => {
-                    let f: extern "C" fn(f64, f64) -> f64 = shim_powf;
-                    let callee = b.ins().iconst(ptr, f as usize as i64);
-                    let call = b.ins().call_indirect(binary_ref, callee, &[r(x), r(y)]);
-                    b.inst_results(call)[0]
-                }
-                Inst::Cmp(cc, x, y) => {
-                    let cc = match cc {
-                        Cc::Lt => FloatCC::LessThan,
-                        Cc::Gt => FloatCC::GreaterThan,
-                        Cc::Ge => FloatCC::GreaterThanOrEqual,
-                        Cc::Eq => FloatCC::Equal,
-                    };
-                    b.ins().fcmp(cc, r(x), r(y))
-                }
-                Inst::And(x, y) => b.ins().band(r(x), r(y)),
-                Inst::Select(c, x, y) => b.ins().select(r(c), r(x), r(y)),
                 Inst::Store { arg, off, v: x } => {
-                    b.ins()
-                        .store(flags, r(x), args[arg as usize], (off * 8) as i32);
+                    b.ins().store(flags, r(x), args[arg as usize], (off * 8) as i32);
                     // A store has no value; nothing reads this slot.
                     r(x)
                 }
+                _ => lower_value_inst(&mut b, inst, &r, ptr, unary_ref, binary_ref)?,
             };
             v.push(out);
         }
@@ -423,13 +396,72 @@ fn lower(module: &mut JITModule, name: &str, f: &Func) -> Option<cranelift_modul
     Some(id)
 }
 
+/// Lower one `Inst` that neither reads nor writes memory — arithmetic, the shims, a
+/// compare, a select, the host hooks — from its operands' values (`r`): `None` for
+/// `Load` / `Store`, whose addressing each JIT owns. Shared by this RHS JIT and the
+/// kernel JIT, so the two lower the instruction set identically.
+pub(super) fn lower_value_inst(
+    b: &mut FunctionBuilder, inst: &Inst, r: impl Fn(ir::V) -> Value,
+    ptr: cranelift_codegen::ir::Type, unary: cranelift_codegen::ir::SigRef,
+    binary: cranelift_codegen::ir::SigRef,
+) -> Option<Value> {
+    type F1 = extern "C" fn(f64) -> f64;
+    type F2 = extern "C" fn(f64, f64) -> f64;
+    let call = |b: &mut FunctionBuilder, sig, fp: usize, args: &[Value]| {
+        let callee = b.ins().iconst(ptr, fp as i64);
+        let call = b.ins().call_indirect(sig, callee, args);
+        b.inst_results(call)[0]
+    };
+    Some(match *inst {
+        Inst::Load { .. } | Inst::Store { .. } => return None,
+        Inst::Const(bits) => b.ins().f64const(f64::from_bits(bits)),
+        Inst::Add(x, y) => b.ins().fadd(r(x), r(y)),
+        Inst::Sub(x, y) => b.ins().fsub(r(x), r(y)),
+        Inst::Mul(x, y) => b.ins().fmul(r(x), r(y)),
+        Inst::Div(x, y) => b.ins().fdiv(r(x), r(y)),
+        Inst::Neg(x) => b.ins().fneg(r(x)),
+        Inst::Abs(x) => b.ins().fabs(r(x)),
+        Inst::Floor(x) => b.ins().floor(r(x)),
+        Inst::Ceil(x) => b.ins().ceil(r(x)),
+        Inst::Call1(Shim1::Sqrt, x) => b.ins().sqrt(r(x)),
+        Inst::Call1(s, x) => call(b, unary, s.f() as usize, &[r(x)]),
+        Inst::Powf(x, y) => call(b, binary, shim_powf as F2 as usize, &[r(x), r(y)]),
+        Inst::Gamma { upper, i, j, a: x, x: y } => {
+            call(b, binary, ir::gamma_shim(upper, i, j) as usize, &[r(x), r(y)])
+        }
+        Inst::Cmp(cc, x, y) => {
+            let cc = match cc {
+                Cc::Lt => FloatCC::LessThan,
+                Cc::Le => FloatCC::LessThanOrEqual,
+                Cc::Gt => FloatCC::GreaterThan,
+                Cc::Ge => FloatCC::GreaterThanOrEqual,
+                Cc::Eq => FloatCC::Equal,
+                // `UN | LT | GT`: Rust's `!=`, true when either side is `NaN`.
+                Cc::Ne => FloatCC::NotEqual,
+            };
+            b.ins().fcmp(cc, r(x), r(y))
+        }
+        Inst::And(x, y) => b.ins().band(r(x), r(y)),
+        Inst::Or(x, y) => b.ins().bor(r(x), r(y)),
+        Inst::Select(c, x, y) => b.ins().select(r(c), r(x), r(y)),
+        Inst::StopGrad(x) => r(x),
+        Inst::HostArg(x) => call(b, unary, ir::host::arg_native as F1 as usize, &[r(x)]),
+        Inst::Host(f) => {
+            let arg = b.ins().f64const(f.index() as f64);
+            call(b, unary, ir::host::call_native as F1 as usize, &[arg])
+        }
+        Inst::HostOut(k) => {
+            let arg = b.ins().f64const(k as f64);
+            call(b, unary, ir::host::out_native as F1 as usize, &[arg])
+        }
+    })
+}
+
 /// The native functions of one register program, built on first use per layout and shared
 /// by every clone of the program.
 #[derive(Clone)]
 pub(super) struct JitCode {
     inner: Arc<JitInner>,
-    /// The same allocation as a tape's [`RhsKernel`], so recording a call borrows it.
-    kernel: Arc<dyn RhsKernel>,
 }
 
 struct JitInner {
@@ -439,7 +471,6 @@ struct JitInner {
     plan: HoistPlan,
     full: Box<[OnceLock<Option<Compiled<RhsFn>>>]>,
     pairs: Box<[OnceLock<Option<Compiled<(PrepFn, MainFn)>>>]>,
-    vjps: Box<[OnceLock<Option<Compiled<VjpFn>>>]>,
 }
 
 // SAFETY: the native code is immutable once finalized and reentrant (it touches only its
@@ -450,9 +481,7 @@ unsafe impl Sync for JitInner {}
 
 impl std::fmt::Debug for JitCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JitCode")
-            .field("instructions", &self.inner.code.len())
-            .finish()
+        f.debug_struct("JitCode").field("instructions", &self.inner.code.len()).finish()
     }
 }
 
@@ -469,17 +498,8 @@ impl JitCode {
             plan: hoist_plan(code),
             full: slots(),
             pairs: slots(),
-            vjps: slots(),
         });
-        JitCode {
-            kernel: inner.clone(),
-            inner,
-        }
-    }
-
-    /// This program as a tape's [`RhsKernel`].
-    pub(super) fn kernel(&self) -> &Arc<dyn RhsKernel> {
-        &self.kernel
+        JitCode { inner }
     }
 
     /// Whether a native function exists (or can be built) for `layout`.
@@ -497,12 +517,6 @@ impl JitCode {
     pub(super) fn resolve_hoisted(&self, layout: Layout) -> Option<Resolved<'_, (PrepFn, MainFn)>> {
         self.inner.resolve_hoisted(layout)
     }
-
-    /// The reverse pass over `layout`, built on first use.
-    #[cfg(test)]
-    pub(super) fn resolve_vjp(&self, layout: Layout) -> Option<Resolved<'_, VjpFn>> {
-        self.inner.resolve_vjp(layout)
-    }
 }
 
 impl JitInner {
@@ -515,10 +529,7 @@ impl JitInner {
                 let (module, a) = compile(&[("rhs", &f)])?;
                 // SAFETY: defined with exactly `RhsFn`'s signature.
                 let f = unsafe { std::mem::transmute::<*const u8, RhsFn>(a[0]) };
-                Some(Compiled {
-                    f,
-                    module: Some(module),
-                })
+                Some(Compiled { f, module: Some(module) })
             })
             .as_ref()?;
         Some(self.resolved(c.f, layout))
@@ -539,93 +550,14 @@ impl JitInner {
                         std::mem::transmute::<*const u8, MainFn>(a[1]),
                     )
                 };
-                Some(Compiled {
-                    f,
-                    module: Some(module),
-                })
-            })
-            .as_ref()?;
-        Some(self.resolved(c.f, layout))
-    }
-
-    fn resolve_vjp(&self, layout: Layout) -> Option<Resolved<'_, VjpFn>> {
-        let s = ir::slot(layout)?;
-        let inner = self;
-        let c = inner.vjps[s]
-            .get_or_init(|| {
-                let fwd = emit(&inner.code, inner.n_regs, layout, Part::Full);
-                let rev = ir::reverse(&fwd);
-                let (module, a) = compile(&[("rhs_vjp", &rev)])?;
-                // SAFETY: defined with exactly `VjpFn`'s signature (eight pointers).
-                let f = unsafe { std::mem::transmute::<*const u8, VjpFn>(a[0]) };
-                Some(Compiled {
-                    f,
-                    module: Some(module),
-                })
+                Some(Compiled { f, module: Some(module) })
             })
             .as_ref()?;
         Some(self.resolved(c.f, layout))
     }
 
     fn resolved<F: Copy>(&self, f: F, layout: Layout) -> Resolved<'_, F> {
-        Resolved {
-            f,
-            extent: self.extent,
-            lanes: layout.lanes(),
-            plan: &self.plan,
-        }
-    }
-}
-
-impl RhsKernel for JitInner {
-    fn extent(&self) -> (usize, usize, usize) {
-        (self.extent.u, self.extent.params, self.extent.du)
-    }
-    fn writes_every_du(&self) -> bool {
-        self.extent.du_dense
-    }
-    fn has_forward(&self, layout: Layout) -> bool {
-        self.resolve(layout).is_some()
-    }
-    fn has_reverse(&self, layout: Layout) -> bool {
-        self.resolve_vjp(layout).is_some()
-    }
-    unsafe fn forward(
-        &self,
-        layout: Layout,
-        u: *const f64,
-        params: *const f64,
-        seeds: *const f64,
-        du: *mut f64,
-    ) {
-        if let Some(f) = self.resolve(layout) {
-            f.call(u, params, seeds, du)
-        }
-    }
-    unsafe fn reverse(
-        &self,
-        layout: Layout,
-        u: *const f64,
-        params: *const f64,
-        seeds: *const f64,
-        u_bar: *mut f64,
-        p_bar: *mut f64,
-        s_bar: *mut f64,
-        du_bar: *const f64,
-    ) {
-        if let Some(f) = self.resolve_vjp(layout) {
-            // The reverse pass never touches `du` (its forward half drops the stores).
-            f.vjp(
-                u,
-                params,
-                seeds,
-                std::ptr::null_mut(),
-                u_bar,
-                p_bar,
-                s_bar,
-                du_bar,
-            )
-        }
+        Resolved { f, extent: self.extent, lanes: layout.lanes(), plan: &self.plan }
     }
 }
 
@@ -662,11 +594,7 @@ impl Resolved<'_, RhsFn> {
     /// overlap the inputs.
     #[inline(always)]
     pub(super) unsafe fn call(
-        &self,
-        u: *const f64,
-        params: *const f64,
-        seeds: *const f64,
-        du: *mut f64,
+        &self, u: *const f64, params: *const f64, seeds: *const f64, du: *mut f64,
     ) {
         (self.f)(u, params, seeds, du)
     }
@@ -690,6 +618,10 @@ impl Resolved<'_, (PrepFn, MainFn)> {
     pub(super) unsafe fn prep(&self, params: *const f64, seeds: *const f64, cache: *mut f64) {
         (self.f.0)(params, seeds, cache)
     }
+    /// [`Self::main`]'s native function, for a caller that makes the calls itself.
+    pub(super) fn main_fn(&self) -> MainFn {
+        self.f.1
+    }
     /// The RHS from a filled `cache`.
     ///
     /// # Safety
@@ -697,36 +629,9 @@ impl Resolved<'_, (PrepFn, MainFn)> {
     /// and `seeds[3]`.
     #[inline(always)]
     pub(super) unsafe fn main(
-        &self,
-        u: *const f64,
-        params: *const f64,
-        seeds: *const f64,
-        du: *mut f64,
+        &self, u: *const f64, params: *const f64, seeds: *const f64, du: *mut f64,
         cache: *const f64,
     ) {
         (self.f.1)(u, params, seeds, du, cache)
-    }
-}
-
-impl Resolved<'_, VjpFn> {
-    /// Add `dūᵀ·∂du/∂(u, params, seeds)` into `ū`, `p̄` and `s̄`.
-    ///
-    /// # Safety
-    /// As [`Resolved::call`] for the primal slices; each adjoint buffer is laid out like
-    /// its primal (`ū` like `u`, …, `dū` like `du`).
-    #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
-    pub(super) unsafe fn vjp(
-        &self,
-        u: *const f64,
-        params: *const f64,
-        seeds: *const f64,
-        du: *mut f64,
-        u_bar: *mut f64,
-        p_bar: *mut f64,
-        s_bar: *mut f64,
-        du_bar: *const f64,
-    ) {
-        (self.f)(u, params, seeds, du, u_bar, p_bar, s_bar, du_bar)
     }
 }

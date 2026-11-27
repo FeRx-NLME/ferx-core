@@ -62,24 +62,18 @@ fn assert_structured_sir(f: &FitResult) {
 }
 
 fn low_ess(f: &FitResult) -> Option<&String> {
-    f.warnings
-        .iter()
-        .find(|w| w.starts_with("SIR: effective sample size"))
+    f.warnings.iter().find(|w| w.starts_with("SIR: effective sample size"))
 }
 
 /// A fit with `sir = true` (1000 draws, 250 resamples, seed 1705) and the
 /// covariance step, plus what `run_sir` needs to re-run SIR on it.
 fn fit_with_sir(
-    model: &str,
-    data: &str,
-    tweak: impl Fn(&mut FitOptions),
+    model: &str, data: &str, tweak: impl Fn(&mut FitOptions),
 ) -> (FitResult, FitOptions, PreparedRun) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let prep = prepare_run(
-        root.join(model).to_str().unwrap(),
-        Some(root.join(data).to_str().unwrap()),
-    )
-    .expect("prepare");
+    let prep =
+        prepare_run(root.join(model).to_str().unwrap(), Some(root.join(data).to_str().unwrap()))
+            .expect("prepare");
     let mut opts = FitOptions {
         verbose: false,
         run_covariance_step: true,
@@ -90,22 +84,13 @@ fn fit_with_sir(
         ..prep.parsed.fit_options.clone()
     };
     tweak(&mut opts);
-    let f = fit(
-        &prep.parsed.model,
-        &prep.population,
-        &prep.init_params,
-        &opts,
-    )
-    .expect("fit");
+    let f = fit(&prep.parsed.model, &prep.population, &prep.init_params, &opts).expect("fit");
     assert!(f.covariance_matrix.is_some(), "covariance step failed");
     (f, opts, prep)
 }
 
 fn rerun(f: &FitResult, opts: &FitOptions, prep: &PreparedRun, scale: SirScale) -> FitResult {
-    let o = FitOptions {
-        sir_scale: scale,
-        ..opts.clone()
-    };
+    let o = FitOptions { sir_scale: scale, ..opts.clone() };
     run_sir(f, Some(&prep.parsed.model), Some(&prep.population), &o).expect("run_sir")
 }
 
@@ -125,10 +110,7 @@ fn rerun(f: &FitResult, opts: &FitOptions, prep: &PreparedRun, scale: SirScale) 
 /// reads 57.3 (#1723 amendment A0), so the ESS assertion is the re-centre's
 /// run-level kill.
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn warfarin_iov_focei_warns_and_names_the_shelf_variance_and_natural_does_not() {
     let (f, opts, prep) =
         fit_with_sir("examples/warfarin_iov.ferx", "data/warfarin_iov.csv", |o| {
@@ -168,10 +150,7 @@ fn warfarin_iov_focei_warns_and_names_the_shelf_variance_and_natural_does_not() 
     assert_ess(f.sir_ess, 3.549_036_206_647_439_7, "FOCEI packed");
     let w = low_ess(&f).unwrap_or_else(|| panic!("no low-ESS warning: {:?}", f.warnings));
     assert_eq!(
-        f.warnings
-            .iter()
-            .filter(|x| x.starts_with("SIR: effective"))
-            .count(),
+        f.warnings.iter().filter(|x| x.starts_with("SIR: effective")).count(),
         1,
         "{:?}",
         f.warnings
@@ -184,12 +163,7 @@ fn warfarin_iov_focei_warns_and_names_the_shelf_variance_and_natural_does_not() 
     ] {
         assert!(w.contains(s), "missing {s:?} in {w}");
     }
-    for s in [
-        "ETA_CL (ΔOFV",
-        "ETA_V (ΔOFV",
-        "KAPPA_CL (ΔOFV",
-        "sir_scale = packed",
-    ] {
+    for s in ["ETA_CL (ΔOFV", "ETA_V (ΔOFV", "KAPPA_CL (ΔOFV", "sir_scale = packed"] {
         assert!(!w.contains(s), "unexpected {s:?} in {w}");
     }
 
@@ -199,19 +173,12 @@ fn warfarin_iov_focei_warns_and_names_the_shelf_variance_and_natural_does_not() 
     assert!(low_ess(&nat).is_none(), "{:?}", nat.warnings);
 }
 
-/// S4: the healthy `warfarin_iov` FOCE fit (ESS 402.38098512621974 since #2549; 402.38186322963156 from #2462; 402.38245815217266 from #2443; 402.34727326791347 from #2261 PR 2; 402.3472759966188 from #2261 PR 1; 402.3856724693695 from #2280; 402.38107815756786 from #2210; 402.3820222439373 from #2217; 402.38567292526295 from #2202; 402.3856723316291 from #2093; 404.59 from #1722's frozen-variance FOCE EBEs; 396.21 before)
+/// S4: the healthy `warfarin_iov` FOCE fit (ESS 402.3820622609698 since #3019; 402.3820667781389 from #2786's last wave; 402.3883345788064 from #2706; 402.38098512621974 from #2549; 402.38186322963156 from #2462; 402.38245815217266 from #2443; 402.34727326791347 from #2261 PR 2; 402.3472759966188 from #2261 PR 1; 402.3856724693695 from #2280; 402.38107815756786 from #2210; 402.3820222439373 from #2217; 402.38567292526295 from #2202; 402.3856723316291 from #2093; 404.59 from #1722's frozen-variance FOCE EBEs; 396.21 before)
 /// carries no SIR warning at all.
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn warfarin_iov_foce_carries_no_sir_warning() {
-    let (f, _, _) = fit_with_sir(
-        "examples/warfarin_iov.ferx",
-        "data/warfarin_iov.csv",
-        |_| {},
-    );
+    let (f, _, _) = fit_with_sir("examples/warfarin_iov.ferx", "data/warfarin_iov.csv", |_| {});
     report(&[("FOCE packed", f.sir_ess)]);
     // #2093 moved every ESS literal in this file: the fit reaches the same optimum (OFV equal
     // to six decimals on all three fits, worst θ 4.8e-6 relative, measured against `main`), but the
@@ -269,7 +236,26 @@ fn warfarin_iov_foce_carries_no_sir_warning() {
     // aarch64): the L-BFGS stop now takes a verification leg at a tight inner tolerance,
     // which ends at the same optimum (OFV 205.090329604 with and without it, worst estimate
     // 2.1e-8 relative) in 70 evaluations instead of 49, so the proposal's covariance moves.
-    assert_ess(f.sir_ess, 402.380_985_126_219_74, "FOCE packed");
+    // #2706 moved it by +1.8e-5 relative (402.38098512621974 → 402.3883345788064; the x86_64
+    // CI slow-tests runs 42060576223 and 42078936113 agree to every printed digit, and `main`
+    // b9867c13 reproduces the old pin): this FOCE fit's θ are all mu-referenced, so its outer
+    // gradient reads them off the η-jets instead of the taped solve — the same derivatives to
+    // round-off (≤ 2.8e-14 relative) summed in another order. The last bits move the L-BFGS
+    // path to the same optimum (OFV 205.0903 on both, 55 → 64 iterations measured base
+    // 0dabda75 against head), and the fixed-seed SIR proposal is built from the covariance
+    // there. The FOCEI literals above stayed inside `ESS_REL_TOL`.
+    // #2786's last wave (edea3b69..dc3d1ccc) moved it by −1.6e-5
+    // relative (402.3883345788064 → 402.3820667781389; x86_64 CI slow-tests run 43794969148):
+    // the range adds the off-mode polish, EBE adoption and the coincident-break walk; which of
+    // them moves this fit's L-BFGS path (and the covariance the fixed-seed proposal is built
+    // from) was not isolated. The ESS stays 4× above the warning threshold.
+    // #3019 moved it by −1.1e-8 relative (402.3820667781389 → 402.3820622609698; x86_64 CI
+    // slow-tests runs 45805889208, 45806068784, 45806208547 and 45806553120 on `main` agree to
+    // every printed digit, as does Linux aarch64 at 0054d726, and its parent e70846f6 reproduces
+    // the old pin): past the Woodbury gate `foce_f` rotates the rows into `I + S` instead of
+    // factoring the dense `R̃`, the same objective rounded differently, so the L-BFGS path and
+    // the covariance the fixed-seed proposal is built from move in their last bits.
+    assert_ess(f.sir_ess, 402.382_062_260_969_8, "FOCE packed");
     assert!(sir_warnings(&f).is_empty(), "{:?}", f.warnings);
 }
 
@@ -277,14 +263,11 @@ fn warfarin_iov_foce_carries_no_sir_warning() {
 ///
 /// Packed (default): ESS 159.03340958544695 since #2549's warm verification legs (159.03342968405167 from #2549 with #2544; 159.0334071602698 from #2549 alone; 159.03319612992476 from #2544 alone; 159.03323734232006 from #2462; 159.0331768009516 from #2261 PR 2; 159.03317704270248 from #2261 PR 1; 159.03342053931178 from #2093; 143.22 before it), 1.59× the threshold, and no SIR
 /// warning — the closest healthy fixture to the threshold, so moving it to
-/// `sir_resamples` (250) reddens this half. Natural: ESS 43.099436598567785 since #2549's warm verification legs (43.09944471640555 from #2549 with #2544; 43.099435640565254 from #2549 alone; 43.099283326146214 from #2544 alone; 43.09929454157046 from #2462; 43.09925605709212 from #2261; 43.09944242607953 from #2093; 35.19 before it),
+/// `sir_resamples` (250) reddens this half. Natural: ESS 43.099436650396704 since #2786's last wave (43.099436598567785 from #2549's warm verification legs; 43.09944471640555 from #2549 with #2544; 43.099435640565254 from #2549 alone; 43.099283326146214 from #2544 alone; 43.09929454157046 from #2462; 43.09925605709212 from #2261; 43.09944242607953 from #2093; 35.19 before it),
 /// **with** the warning, which points back to `packed` and carries no box
 /// sentence. Flipping the default to natural reddens the packed half.
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn mbma_placebo_is_healthy_under_packed_and_warns_under_natural() {
     let (f, opts, prep) = fit_with_sir(
         "tests/data/mbma_placebo/mbma_placebo.ferx",
@@ -324,15 +307,16 @@ fn mbma_placebo_is_healthy_under_packed_and_warns_under_natural() {
     // 159.033_409_585_446_95, −1.3e-7; 43.099_444_716_405_55 → 43.099_436_598_567_785,
     // −1.9e-7; Linux x86_64): the #2462 leg now starts at the incumbent's own modes rather
     // than cold, so it stops at a slightly different point of the same optimum.
+    // #2786's last wave (edea3b69..dc3d1ccc) moved the natural one by +1.2e-9
+    // (43.099_436_598_567_785 → 43.099_436_650_396_704; x86_64 CI slow-tests run 43794969148):
+    // the same range as the FOCE note, cause not isolated. The packed one stayed inside
+    // `ESS_REL_TOL` (159.033_409_686_987_88 measured).
     assert_ess(f.sir_ess, 159.033_409_585_446_95, "MBMA packed");
     assert!(sir_warnings(&f).is_empty(), "{:?}", f.warnings);
 
-    assert_ess(nat.sir_ess, 43.099_436_598_567_785, "MBMA natural");
+    assert_ess(nat.sir_ess, 43.099_436_650_396_704, "MBMA natural");
     let w = low_ess(&nat).unwrap_or_else(|| panic!("no low-ESS warning: {:?}", nat.warnings));
-    assert!(
-        w.contains("`sir_scale = packed` may sample it better"),
-        "{w}"
-    );
+    assert!(w.contains("`sir_scale = packed` may sample it better"), "{w}");
     assert!(!w.contains("parameter box"), "{w}");
     // Through `run_sir`, whose result rebuilds the structured list.
     assert_structured_sir(&nat);

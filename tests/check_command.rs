@@ -5,6 +5,7 @@
 //! refactor kept `fit()`'s error string byte-identical to the diagnostic.
 //! All return immediately (no fit convergence), so they belong in Tier 2.
 
+use ferx_core::diagnostics::Severity;
 use ferx_core::{fit, parse_full_model_file, read_nonmem_csv, validate_model_file, FitOptions};
 use std::path::Path;
 
@@ -13,12 +14,8 @@ fn temp_model(tag: &str, content: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "ferx_check_{}_{}_{}.ferx",
-        tag,
-        std::process::id(),
-        n
-    ));
+    let path =
+        std::env::temp_dir().join(format!("ferx_check_{}_{}_{}.ferx", tag, std::process::id(), n));
     std::fs::write(&path, content).expect("write temp model");
     path
 }
@@ -44,11 +41,7 @@ const COV_MODEL: &str = "\
 #[test]
 fn valid_example_passes_with_no_diagnostics() {
     let report = validate_model_file("examples/warfarin_bobyqa.ferx", None);
-    assert!(
-        report.valid,
-        "unexpected diagnostics: {:?}",
-        report.diagnostics
-    );
+    assert!(report.valid, "unexpected diagnostics: {:?}", report.diagnostics);
     assert_eq!(report.error_count(), 0);
     assert_eq!(report.model, "warfarin_bobyqa");
 }
@@ -95,10 +88,7 @@ fn unknown_block_is_reported_as_e_unknown_block() {
     assert_eq!(d.code, "E_UNKNOWN_BLOCK");
     assert_eq!(d.block.as_deref(), Some("fit_option"));
     assert_eq!(d.line, Some(17));
-    assert_eq!(
-        d.suggestion.as_deref(),
-        Some("did you mean `[fit_options]`?")
-    );
+    assert_eq!(d.suggestion.as_deref(), Some("did you mean `[fit_options]`?"));
     assert!(
         d.message.contains("Valid blocks: "),
         "message must enumerate the valid set: {}",
@@ -112,19 +102,26 @@ fn unknown_block_is_reported_as_e_unknown_block() {
 /// unknown names were dropped in silence — never said so. It gets its own code
 /// and a remediation rather than a bare "unknown block", since no valid name is
 /// close enough for a did-you-mean.
+///
+/// A warning, not an error (#2913): the block was already inert, so an archived
+/// model carrying one has been fitting correctly all along and must still parse.
 #[test]
-fn deprecated_block_is_reported_as_e_deprecated_block() {
+fn deprecated_block_is_reported_as_w_deprecated_block() {
     let model = temp_model(
         "deprecated_block",
         &format!("{COV_MODEL}\n[initial_values]\n  theta = [0.2, 10.0]\n"),
     );
     let report = validate_model_file(model.to_str().unwrap(), None);
     assert!(
-        !report.valid,
-        "a deprecated block must invalidate the report"
+        report.diagnostics.iter().all(|d| d.code != "E_PARSE"),
+        "a deprecated block must not fail the parse: {:?}",
+        report.diagnostics
     );
-    let d = &report.diagnostics[0];
-    assert_eq!(d.code, "E_DEPRECATED_BLOCK");
+    let found: Vec<_> =
+        report.diagnostics.iter().filter(|d| d.code == "W_DEPRECATED_BLOCK").collect();
+    assert_eq!(found.len(), 1, "{:?}", report.diagnostics);
+    let d = found[0];
+    assert_eq!(d.severity, Severity::Warning);
     assert_eq!(d.block.as_deref(), Some("initial_values"));
     assert_eq!(d.line, Some(17));
     assert!(
@@ -132,18 +129,49 @@ fn deprecated_block_is_reported_as_e_deprecated_block() {
         "message must name the replacement: {}",
         d.message
     );
-    assert!(d.suggestion.is_none());
+    assert!(
+        d.message.contains("never affected the fit"),
+        "message must say deleting it is safe: {}",
+        d.message
+    );
+    // The located line is lifted into `line`, not left in the prose twice.
+    assert!(!d.message.contains("(line 17)"), "{}", d.message);
     let _ = std::fs::remove_file(&model);
 }
 
-/// The same rejection reaches `fit()` through `first_error`, byte-identical —
+/// The deprecated block is dropped, not read: a model with one fits exactly as
+/// the same model without it (#2913). Parsed through the file path `fit()` uses,
+/// the two compile to the same initial estimates and the only difference is the
+/// warning — whose contents (here deliberately different inits) were ignored.
+#[test]
+fn deprecated_block_parses_identically_to_its_absence() {
+    let with = temp_model(
+        "deprecated_block_with",
+        &format!("{COV_MODEL}\n[initial_values]\n  theta = [5.0, 99.0]\n"),
+    );
+    let without = temp_model("deprecated_block_without", COV_MODEL);
+    let a = parse_full_model_file(Path::new(with.to_str().unwrap()))
+        .expect("a deprecated block must not fail the parse");
+    let b = parse_full_model_file(Path::new(without.to_str().unwrap())).unwrap();
+    assert_eq!(a.model.default_params.theta, b.model.default_params.theta);
+    let extra: Vec<_> =
+        a.model.parse_warnings.iter().filter(|w| !b.model.parse_warnings.contains(w)).collect();
+    assert_eq!(extra.len(), 1, "{extra:?}");
+    assert!(
+        extra[0].starts_with("Deprecated block `[initial_values]` (line 17) is ignored:")
+            && extra[0].ends_with("(W_DEPRECATED_BLOCK)"),
+        "{}",
+        extra[0]
+    );
+    let _ = std::fs::remove_file(&with);
+    let _ = std::fs::remove_file(&without);
+}
+
+/// An unknown-block rejection reaches `fit()` through `first_error`, byte-identical —
 /// there is no separate path for the batch and the fail-fast callers.
 #[test]
 fn unknown_block_also_fails_the_parser_directly() {
-    let model = temp_model(
-        "unknown_block_parse",
-        &format!("{COV_MODEL}\n[scalings]\n  V = 1.0\n"),
-    );
+    let model = temp_model("unknown_block_parse", &format!("{COV_MODEL}\n[scalings]\n  V = 1.0\n"));
     let err = match parse_full_model_file(Path::new(model.to_str().unwrap())) {
         Err(e) => e,
         Ok(_) => panic!("unknown block must fail the parse"),
@@ -330,14 +358,8 @@ fn block_sd_tag_is_reported_as_its_own_code() {
     let base = std::fs::read_to_string("examples/warfarin_block_omega.ferx")
         .expect("read the bundled block-omega example");
     let untagged = "block_omega (ETA_CL, ETA_V) = [0.09, 0.02, 0.04]";
-    assert!(
-        base.contains(untagged),
-        "the example's block line moved; update this test"
-    );
-    let model = temp_model(
-        "block_sd_tag",
-        &base.replace(untagged, &format!("{untagged} (sd)")),
-    );
+    assert!(base.contains(untagged), "the example's block line moved; update this test");
+    let model = temp_model("block_sd_tag", &base.replace(untagged, &format!("{untagged} (sd)")));
     let report = validate_model_file(model.to_str().unwrap(), None);
     assert!(!report.valid);
     // Assert the count before indexing, so a regression that reports nothing
@@ -385,10 +407,7 @@ fn block_sd_tag_is_reported_as_its_own_code() {
     );
     let d = &report.diagnostics[0];
     assert_eq!(d.code, "E_BLOCK_VARIANCE_ONLY");
-    let s = d
-        .suggestion
-        .as_deref()
-        .expect("a `(variance)` tag must carry a suggestion too");
+    let s = d.suggestion.as_deref().expect("a `(variance)` tag must carry a suggestion too");
     assert!(
         s.contains("delete the tag") && !s.contains("square"),
         "a `(variance)` author must not be told to square anything: {s}"
@@ -397,11 +416,7 @@ fn block_sd_tag_is_reported_as_its_own_code() {
 
     // The control the widening rests on: the untouched example is still valid.
     let report = validate_model_file("examples/warfarin_block_omega.ferx", None);
-    assert!(
-        report.valid,
-        "the untagged example must stay valid: {:?}",
-        report.diagnostics
-    );
+    assert!(report.valid, "the untagged example must stay valid: {:?}", report.diagnostics);
 }
 
 /// #1377. Trailing text on *any* `[parameters]` line is an error now; before
@@ -413,20 +428,10 @@ fn trailing_text_in_parameters_is_e_parse() {
     let base = std::fs::read_to_string("examples/warfarin_block_omega.ferx")
         .expect("read the bundled block-omega example");
     let clean = "omega ETA_KA ~ 0.30";
-    assert!(
-        base.contains(clean),
-        "the example's diagonal omega line moved; update this test"
-    );
-    let model = temp_model(
-        "trailing_text",
-        &base.replace(clean, &format!("{clean} banana")),
-    );
+    assert!(base.contains(clean), "the example's diagonal omega line moved; update this test");
+    let model = temp_model("trailing_text", &base.replace(clean, &format!("{clean} banana")));
     let report = validate_model_file(model.to_str().unwrap(), None);
-    assert!(
-        !report.valid,
-        "trailing text must not validate clean: {:?}",
-        report.diagnostics
-    );
+    assert!(!report.valid, "trailing text must not validate clean: {:?}", report.diagnostics);
     assert_eq!(
         report.diagnostics.len(),
         1,
@@ -449,11 +454,7 @@ fn no_data_means_no_covariate_check() {
     // model is structurally valid.
     let model = temp_model("no_data", COV_MODEL);
     let report = validate_model_file(model.to_str().unwrap(), None);
-    assert!(
-        report.valid,
-        "unexpected diagnostics: {:?}",
-        report.diagnostics
-    );
+    assert!(report.valid, "unexpected diagnostics: {:?}", report.diagnostics);
     let _ = std::fs::remove_file(&model);
 }
 
@@ -463,10 +464,8 @@ fn no_data_means_no_covariate_check() {
 #[test]
 fn fit_error_matches_check_diagnostic_for_missing_covariate() {
     let model_path = temp_model("fit_regression", COV_MODEL);
-    let report = validate_model_file(
-        model_path.to_str().unwrap(),
-        Some("data/bioavailability.csv"),
-    );
+    let report =
+        validate_model_file(model_path.to_str().unwrap(), Some("data/bioavailability.csv"));
     let diag_msg = report
         .diagnostics
         .iter()
@@ -524,15 +523,9 @@ const COV_DECL_MODEL: &str = "\
 /// The bundled covariate example validates cleanly against its dataset.
 #[test]
 fn covariates_example_validates() {
-    let report = validate_model_file(
-        "examples/two_cpt_oral_cov.ferx",
-        Some("data/two_cpt_oral_cov.csv"),
-    );
-    assert!(
-        report.valid,
-        "unexpected diagnostics: {:?}",
-        report.diagnostics
-    );
+    let report =
+        validate_model_file("examples/two_cpt_oral_cov.ferx", Some("data/two_cpt_oral_cov.csv"));
+    assert!(report.valid, "unexpected diagnostics: {:?}", report.diagnostics);
 }
 
 /// `read_nonmem_csv_with_covariates` produces a table echoing the declared
@@ -541,16 +534,8 @@ fn covariates_example_validates() {
 fn covariate_table_built_from_declarations() {
     use ferx_core::{read_nonmem_csv_with_covariates, CovariateDecl, CovariateKind};
     let decls = vec![
-        CovariateDecl {
-            levels: None,
-            name: "WT".into(),
-            kind: CovariateKind::Continuous,
-        },
-        CovariateDecl {
-            levels: None,
-            name: "CRCL".into(),
-            kind: CovariateKind::Continuous,
-        },
+        CovariateDecl { levels: None, name: "WT".into(), kind: CovariateKind::Continuous },
+        CovariateDecl { levels: None, name: "CRCL".into(), kind: CovariateKind::Continuous },
     ];
     let (pop, table) =
         read_nonmem_csv_with_covariates(Path::new("data/two_cpt_oral_cov.csv"), &decls, &[], None)
@@ -609,21 +594,13 @@ fn undeclared_referenced_covariate_warns_not_errors() {
     // The model parses successfully (no parse error)...
     let parsed = parse_full_model_file(&model).expect("model should parse");
     assert!(
-        parsed
-            .model
-            .parse_warnings
-            .iter()
-            .any(|w| w.contains("WT") && w.contains("not declared")),
+        parsed.model.parse_warnings.iter().any(|w| w.contains("WT") && w.contains("not declared")),
         "expected an undeclared-covariate warning, got: {:?}",
         parsed.model.parse_warnings
     );
     // ...and `ferx check` (no data) reports no errors.
     let report = validate_model_file(model.to_str().unwrap(), None);
-    assert!(
-        report.valid,
-        "unexpected diagnostics: {:?}",
-        report.diagnostics
-    );
+    assert!(report.valid, "unexpected diagnostics: {:?}", report.diagnostics);
     let _ = std::fs::remove_file(&model);
 }
 
@@ -632,12 +609,8 @@ fn temp_data(tag: &str, content: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "ferx_check_{}_{}_{}.csv",
-        tag,
-        std::process::id(),
-        n
-    ));
+    let path =
+        std::env::temp_dir().join(format!("ferx_check_{}_{}_{}.csv", tag, std::process::id(), n));
     std::fs::write(&path, content).expect("write temp data");
     path
 }
@@ -720,10 +693,7 @@ fn referenced_absent_covariate_errors_even_with_block() {
 ",
     );
     // WT present (declared, numeric) but AGE (referenced, undeclared) is absent.
-    let data = temp_data(
-        "cov_masking",
-        "ID,TIME,DV,EVID,AMT,WT\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n",
-    );
+    let data = temp_data("cov_masking", "ID,TIME,DV,EVID,AMT,WT\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n");
     let report = validate_model_file(model.to_str().unwrap(), Some(data.to_str().unwrap()));
     assert!(!report.valid);
     assert!(
@@ -781,10 +751,8 @@ fn twin_less_flip_flop_transit_is_rejected_by_check() {
   DV ~ proportional(PROP)
 ",
     );
-    let data = temp_data(
-        "flipflop_notwin",
-        "ID,TIME,AMT,EVID,DV,MDV\n1,0,100,1,.,1\n1,2,0,1.0,0\n",
-    );
+    let data =
+        temp_data("flipflop_notwin", "ID,TIME,AMT,EVID,DV,MDV\n1,0,100,1,.,1\n1,2,0,1.0,0\n");
     let report = validate_model_file(model.to_str().unwrap(), Some(data.to_str().unwrap()));
     assert!(!report.valid, "twin-less flip-flop must fail ferx check");
     let d = report
@@ -838,21 +806,11 @@ fn unsupported_transit_feature_is_rejected_by_check() {
         "ID,TIME,AMT,EVID,DV,MDV,CMT\n1,0,100,1,.,1,2\n1,2,0,0,1.0,0,1\n",
     );
     let report = validate_model_file(model.to_str().unwrap(), Some(data.to_str().unwrap()));
+    assert!(!report.valid, "a non-depot (CMT≠1) dose on a transit model must fail ferx check");
     assert!(
-        !report.valid,
-        "a non-depot (CMT≠1) dose on a transit model must fail ferx check"
-    );
-    assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E_TRANSIT_UNSUPPORTED"),
+        report.diagnostics.iter().any(|d| d.code == "E_TRANSIT_UNSUPPORTED"),
         "expected E_TRANSIT_UNSUPPORTED, got: {:?}",
-        report
-            .diagnostics
-            .iter()
-            .map(|d| &d.code)
-            .collect::<Vec<_>>()
+        report.diagnostics.iter().map(|d| &d.code).collect::<Vec<_>>()
     );
     let _ = std::fs::remove_file(&model);
     let _ = std::fs::remove_file(&data);
@@ -901,21 +859,14 @@ fn ss_plus_lag_transit_is_rejected_by_check() {
         "ID,TIME,AMT,EVID,DV,MDV,SS,II\n1,0,100,1,.,1,1,24\n1,2,0,1.0,0,0,0\n",
     );
     let report = validate_model_file(model.to_str().unwrap(), Some(data.to_str().unwrap()));
-    assert!(
-        !report.valid,
-        "SS + lagtime transit dose must fail ferx check"
-    );
+    assert!(!report.valid, "SS + lagtime transit dose must fail ferx check");
     assert!(
         report
             .diagnostics
             .iter()
             .any(|d| d.code == "E_TRANSIT_UNSUPPORTED" && d.message.contains("lagtime")),
         "expected E_TRANSIT_UNSUPPORTED mentioning lagtime, got: {:?}",
-        report
-            .diagnostics
-            .iter()
-            .map(|d| (&d.code, &d.message))
-            .collect::<Vec<_>>()
+        report.diagnostics.iter().map(|d| (&d.code, &d.message)).collect::<Vec<_>>()
     );
     let _ = std::fs::remove_file(&model);
     let _ = std::fs::remove_file(&data);
@@ -931,26 +882,13 @@ fn ss_plus_lag_transit_is_rejected_by_check() {
 /// clean.
 #[test]
 fn compartment_free_model_does_not_warn_about_missing_doses() {
-    let report = validate_model_file(
-        "examples/emax_timecourse.ferx",
-        Some("data/emax_timecourse.csv"),
-    );
+    let report =
+        validate_model_file("examples/emax_timecourse.ferx", Some("data/emax_timecourse.csv"));
+    assert!(report.valid, "unexpected diagnostics: {:?}", report.diagnostics);
     assert!(
-        report.valid,
-        "unexpected diagnostics: {:?}",
-        report.diagnostics
-    );
-    assert!(
-        !report
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("W_NO_DOSES")),
+        !report.diagnostics.iter().any(|d| d.message.contains("W_NO_DOSES")),
         "a compartment-free model has nothing to dose: {:?}",
-        report
-            .diagnostics
-            .iter()
-            .map(|d| (&d.code, &d.message))
-            .collect::<Vec<_>>()
+        report.diagnostics.iter().map(|d| (&d.code, &d.message)).collect::<Vec<_>>()
     );
 
     // And the same pair through `fit()` — the agreement this test is about.
@@ -986,16 +924,9 @@ fn compartment_model_still_warns_about_missing_doses() {
     );
     let report = validate_model_file(model.to_str().unwrap(), Some("data/emax_timecourse.csv"));
     assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("W_NO_DOSES")),
+        report.diagnostics.iter().any(|d| d.message.contains("W_NO_DOSES")),
         "a PK model on dose-free data is still worth flagging: {:?}",
-        report
-            .diagnostics
-            .iter()
-            .map(|d| (&d.code, &d.message))
-            .collect::<Vec<_>>()
+        report.diagnostics.iter().map(|d| (&d.code, &d.message)).collect::<Vec<_>>()
     );
     let _ = std::fs::remove_file(&model);
 }
@@ -1073,10 +1004,7 @@ fn free_zero_omega_fails_fit_with_the_check_message() {
 
     assert_eq!(diag_msg, err);
     assert!(err.contains("`FIX`"), "{err}");
-    assert!(
-        err.contains("INITIAL ESTIMATE OF VARIANCE CANNOT BE ZERO UNLESS FIXED"),
-        "{err}"
-    );
+    assert!(err.contains("INITIAL ESTIMATE OF VARIANCE CANNOT BE ZERO UNLESS FIXED"), "{err}");
     let _ = std::fs::remove_file(&model_path);
 }
 
@@ -1088,10 +1016,7 @@ fn fixed_zero_omega_passes_check_and_starts_a_fit() {
     let model_path = temp_model("rail_fixed_zero", &rail_model_src("omega ETA_CL ~ 0.0 FIX"));
     let report = validate_model_file(model_path.to_str().unwrap(), None);
     assert!(
-        !report
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E_OMEGA_INIT_AT_RAIL"),
+        !report.diagnostics.iter().any(|d| d.code == "E_OMEGA_INIT_AT_RAIL"),
         "{:?}",
         report.diagnostics
     );
@@ -1100,11 +1025,8 @@ fn fixed_zero_omega_passes_check_and_starts_a_fit() {
     // model, not that the fit converges.
     let model = parse_full_model_file(&model_path).unwrap().model;
     let pop = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None).unwrap();
-    let options = FitOptions {
-        outer_maxiter: 1,
-        run_covariance_step: false,
-        ..FitOptions::default()
-    };
+    let options =
+        FitOptions { outer_maxiter: 1, run_covariance_step: false, ..FitOptions::default() };
     fit(&model, &pop, &model.default_params, &options).expect("`0.0 FIX` must still fit");
     let _ = std::fs::remove_file(&model_path);
 }
@@ -1144,9 +1066,15 @@ fn overridden_zero_variance_fails_fit_even_though_the_file_is_fine() {
 /// So the exemption has a price, and it is measured here rather than described:
 /// a declared free `~ 0.0` (stored as the `1e-8` regularisation floor) is
 /// evaluated at the rail variance `exp(-12) ≈ 6.14e-6`, 614× higher, with no
-/// diagnostic. That is pre-existing and not specific to Ω — a
-/// `theta TVCL(0.05, 0.1, 10.0)` starts at `0.1` the same way — so it is
-/// tracked as a follow-up rather than fixed inside a rail check.
+/// diagnostic. That is not specific to Ω — a `theta TVCL(0.05, 0.1, 10.0)` is
+/// scored at `0.1` the same way. The θ half is reported since #2865, as
+/// `W_THETA_INIT_OUTSIDE_BOUNDS`
+/// (`an_eval_only_theta_start_outside_its_range_warns_from_both_check_and_fit`
+/// below). The Ω half pinned here is still silent: #2865 left the internal
+/// rails at `maxiter = 0` as they were.
+///
+/// The model's only η is the placeholder, so #3150 keeps it (a `0 FIX` η is removed only when
+/// another η remains); beside a live η it is gone and has no rail to report.
 ///
 /// This goes through `fit()` rather than composing `pack_params` /
 /// `clamp_to_bounds` by hand: composing them would assert that
@@ -1159,16 +1087,10 @@ fn an_eval_only_fit_reports_the_rail_not_the_declared_zero() {
     let model = parse_full_model_file(&model_path).unwrap().model;
     let pop = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None).unwrap();
     let declared = model.default_params.omega.matrix[(0, 0)];
-    assert_eq!(
-        declared, 1e-8,
-        "premise: a declared zero is stored as the regularisation floor"
-    );
+    assert_eq!(declared, 1e-8, "premise: a declared zero is stored as the regularisation floor");
 
-    let eval_only = FitOptions {
-        outer_maxiter: 0,
-        run_covariance_step: false,
-        ..FitOptions::default()
-    };
+    let eval_only =
+        FitOptions { outer_maxiter: 0, run_covariance_step: false, ..FitOptions::default() };
     let evaluated = fit(&model, &pop, &model.default_params, &eval_only)
         .expect("an eval-only run must not be judged by the rail check");
     assert_eq!(
@@ -1184,10 +1106,7 @@ fn an_eval_only_fit_reports_the_rail_not_the_declared_zero() {
 
     // `FIX` is the remedy the diagnostic recommends, so it must not have this
     // problem: pinning makes `lower == packed`, so the clamp is a no-op.
-    let fixed_path = temp_model(
-        "rail_eval_only_fix",
-        &rail_model_src("omega ETA_CL ~ 0.0 FIX"),
-    );
+    let fixed_path = temp_model("rail_eval_only_fix", &rail_model_src("omega ETA_CL ~ 0.0 FIX"));
     let fixed = parse_full_model_file(&fixed_path).unwrap().model;
     let fixed_eval = fit(&fixed, &pop, &fixed.default_params, &eval_only).expect("`0.0 FIX` eval");
     let fixed_at = fixed_eval.omega[(0, 0)];
@@ -1257,36 +1176,173 @@ fn theta_start_outside_its_declared_range_is_reported_by_check_and_refused_by_fi
     let pop = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None).unwrap();
     let err = fit(&model, &pop, &model.default_params, &FitOptions::default())
         .expect_err("a start outside its own declared range must be refused");
-    assert_eq!(
-        d.message,
-        err.to_string(),
-        "check and fit must agree byte for byte"
-    );
-    assert_eq!(
-        err.code(),
-        Some(d.code.as_str()),
-        "check and fit carry one code"
-    );
+    assert_eq!(d.message, err.to_string(), "check and fit must agree byte for byte");
+    assert_eq!(err.code(), Some(d.code.as_str()), "check and fit carry one code");
 
     // The differential half: the same declaration with the start moved inside
     // its range is silent, so the two assertions above cannot be passing on a
     // blanket rejection of this model shape.
-    let ok_path = temp_model(
-        "box_theta_inside",
-        &box_model_src("theta TVCL(0.2, 0.1, 10.0)"),
-    );
+    let ok_path = temp_model("box_theta_inside", &box_model_src("theta TVCL(0.2, 0.1, 10.0)"));
     let ok_report = validate_model_file(ok_path.to_str().unwrap(), None);
     assert!(
-        !ok_report
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E_THETA_INIT_OUTSIDE_BOUNDS"),
+        !ok_report.diagnostics.iter().any(|d| d.code == "E_THETA_INIT_OUTSIDE_BOUNDS"),
         "{:?}",
         ok_report.diagnostics
     );
 
     let _ = std::fs::remove_file(&model_path);
     let _ = std::fs::remove_file(&ok_path);
+}
+
+/// #2865. At `maxiter = 0` a θ start outside its own declared range is clamped
+/// and **scored at the bound**. That is reported as a warning by `ferx check`
+/// and by `fit()`, with one message, and the numbers in the message are the
+/// numbers the run produced.
+///
+/// What each half is for:
+///
+/// * **The message against the run.** The warning says the OFV is that of
+///   `TVCL = 2e-1`. So the fit's reported TVCL must be `0.2`, its OFV must be
+///   the OFV of a file that *declares* `0.2`, and must not be the OFV of a file
+///   whose range admits the declared `0.5`. A message naming a value the run
+///   did not use fails here, which the unit tests on the string cannot see.
+/// * **No OFV changes.** The warning is the only difference from before #2865:
+///   the run is `Ok`, as `--dofv`, `ferx gam --no-fit` and the bootstrap Δofv
+///   sweep need — each is a `fit()` at `outer_maxiter = 0` — and its OFV equals
+///   the in-range twin's bit for bit.
+/// * **The straddle.** The same file with one outer iteration is refused with
+///   `E_THETA_INIT_OUTSIDE_BOUNDS` by both, so the warning cannot be passing on
+///   a check that stopped refusing.
+/// * **The category.** Start-side, not a boundary *estimate*: that category
+///   drives bootstrap's default-on replicate filter.
+///
+/// Tier 2: one objective evaluation per `fit()` call, no search.
+#[test]
+fn an_eval_only_theta_start_outside_its_range_warns_from_both_check_and_fit() {
+    const EVAL_ONLY: &str = "\n[fit_options]\n  maxiter = 0\n  covariance = false\n";
+    let src = format!("{}{EVAL_ONLY}", box_model_src("theta TVCL(0.5, 0.001, 0.2)"));
+    let model_path = temp_model("box_theta_eval_only", &src);
+
+    // ── `ferx check`, no `--data` ──
+    let report = validate_model_file(model_path.to_str().unwrap(), None);
+    assert!(report.valid, "a warning, so the file validates: {:?}", report.diagnostics);
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "W_THETA_INIT_OUTSIDE_BOUNDS")
+        .unwrap_or_else(|| panic!("code absent: {:?}", report.diagnostics));
+    assert_eq!(d.block.as_deref(), Some("parameters"));
+    assert_eq!(
+        d.suggestion.as_deref(),
+        Some("move TVCL's initial estimate inside (1e-3, 2e-1), or widen the declared range"),
+        "the help line `ferx check` prints under the warning"
+    );
+    assert!(
+        !report.diagnostics.iter().any(|d| d.code == "E_THETA_INIT_OUTSIDE_BOUNDS"),
+        "the error and the warning are one verdict, never both: {:?}",
+        report.diagnostics
+    );
+    assert!(
+        d.message.contains("starts at 5e-1, above its own declared upper bound of 2e-1")
+            && d.message.contains("those of TVCL = 2e-1, not of the declared 5e-1"),
+        "{}",
+        d.message
+    );
+
+    // ── `fit()` ──
+    let parsed = parse_full_model_file(&model_path).unwrap();
+    let pop = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None).unwrap();
+    assert_eq!(parsed.fit_options.outer_maxiter, 0, "premise: eval-only");
+    let res = fit(&parsed.model, &pop, &parsed.model.default_params, &parsed.fit_options)
+        .expect("an eval-only run is warned, never refused");
+    assert!(
+        res.warnings.iter().any(|w| *w == d.message),
+        "the same message must reach `FitResult.warnings`; got {:?}",
+        res.warnings
+    );
+
+    // The message against the run: scored at 0.2, as it says.
+    assert!(
+        (res.theta[0] - 0.2).abs() < 0.2 * 1e-12,
+        "the run reports TVCL at the bound the message names: {}",
+        res.theta[0]
+    );
+    let eval_of = |tag: &str, theta_line: &str| {
+        let path = temp_model(tag, &format!("{}{EVAL_ONLY}", box_model_src(theta_line)));
+        let parsed = parse_full_model_file(&path).unwrap();
+        let res = fit(&parsed.model, &pop, &parsed.model.default_params, &parsed.fit_options)
+            .unwrap_or_else(|e| panic!("`{theta_line}` must evaluate: {e}"));
+        let _ = std::fs::remove_file(&path);
+        res
+    };
+    let at_bound = eval_of("box_theta_eval_at_bound", "theta TVCL(0.2, 0.001, 10.0)");
+    let at_declared = eval_of("box_theta_eval_wide", "theta TVCL(0.5, 0.001, 10.0)");
+    assert!(
+        res.ofv.is_finite() && at_bound.ofv.is_finite() && at_declared.ofv.is_finite(),
+        "{} {} {}",
+        res.ofv,
+        at_bound.ofv,
+        at_declared.ofv
+    );
+    assert_eq!(
+        res.ofv.to_bits(),
+        at_bound.ofv.to_bits(),
+        "the OFV is the bound's, bit for bit: {} vs {}",
+        res.ofv,
+        at_bound.ofv
+    );
+    // Measured on macOS arm64: -200.2526 at 0.2 against 2544.1094 at 0.5. The
+    // bound below is 1 OFV, three orders under that gap.
+    assert!(
+        (res.ofv - at_declared.ofv).abs() > 1.0,
+        "and not the declared start's: {} vs {}",
+        res.ofv,
+        at_declared.ofv
+    );
+    // Neither twin is warned: both score exactly what they declare.
+    for twin in [&at_bound, &at_declared] {
+        assert!(
+            !twin.warnings.iter().any(|w| w.contains("W_THETA_INIT_OUTSIDE_BOUNDS")),
+            "{:?}",
+            twin.warnings
+        );
+    }
+
+    // The category: a start-side finding, not a boundary estimate.
+    let entry = res
+        .warnings_structured
+        .iter()
+        .find(|w| w.message.contains("W_THETA_INIT_OUTSIDE_BOUNDS"))
+        .expect("structured entry present");
+    assert_eq!(entry.category.as_str(), "init_outside_bounds");
+    assert!(
+        !res.warnings_structured.iter().any(|w| w.category.as_str() == "boundary_estimate"
+            && w.message.contains("W_THETA_INIT_OUTSIDE_BOUNDS")),
+        "a clamped *start* must not be filed as a boundary estimate"
+    );
+
+    // ── the straddle: one outer iteration, and both refuse ──
+    let searching_path = temp_model(
+        "box_theta_eval_only_searching",
+        &format!(
+            "{}\n[fit_options]\n  maxiter = 1\n  covariance = false\n",
+            box_model_src("theta TVCL(0.5, 0.001, 0.2)")
+        ),
+    );
+    let searching_report = validate_model_file(searching_path.to_str().unwrap(), None);
+    assert!(!searching_report.valid, "{:?}", searching_report.diagnostics);
+    assert!(
+        !searching_report.diagnostics.iter().any(|d| d.code == "W_THETA_INIT_OUTSIDE_BOUNDS"),
+        "{:?}",
+        searching_report.diagnostics
+    );
+    let searching = parse_full_model_file(&searching_path).unwrap();
+    let err = fit(&searching.model, &pop, &searching.model.default_params, &searching.fit_options)
+        .expect_err("with a search the same declaration is refused");
+    assert_eq!(err.code(), Some("E_THETA_INIT_OUTSIDE_BOUNDS"));
+
+    let _ = std::fs::remove_file(&model_path);
+    let _ = std::fs::remove_file(&searching_path);
 }
 
 /// The warning half reaches **both** channels (#1251, and the #1033 shape).
@@ -1315,11 +1371,7 @@ fn a_start_past_the_hidden_theta_cap_warns_from_both_check_and_fit() {
 
     let model = parse_full_model_file(&model_path).unwrap().model;
     let pop = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None).unwrap();
-    let opts = FitOptions {
-        outer_maxiter: 1,
-        run_covariance_step: false,
-        ..FitOptions::default()
-    };
+    let opts = FitOptions { outer_maxiter: 1, run_covariance_step: false, ..FitOptions::default() };
     let res = fit(&model, &pop, &model.default_params, &opts)
         .expect("a hidden-cap start is a warning, not a refusal");
 
@@ -1349,10 +1401,8 @@ fn a_start_past_the_hidden_theta_cap_warns_from_both_check_and_fit() {
         .expect("structured entry present");
     assert_eq!(entry.category.as_str(), "init_outside_bounds");
     assert!(
-        !res.warnings_structured
-            .iter()
-            .any(|w| w.category.as_str() == "boundary_estimate"
-                && w.message.contains("W_INIT_OUTSIDE_BOUNDS")),
+        !res.warnings_structured.iter().any(|w| w.category.as_str() == "boundary_estimate"
+            && w.message.contains("W_INIT_OUTSIDE_BOUNDS")),
         "a clamped *start* must not be filed as a boundary estimate; entries: {:#?}",
         res.warnings_structured
             .iter()
@@ -1390,17 +1440,9 @@ fn a_theta_with_an_empty_packed_box_is_refused_rather_than_aborting_the_fit() {
     let pop = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None).unwrap();
 
     for (tag, theta_line, cause) in [
-        (
-            "swapped",
-            "theta TVCL(1.0, 5.0, 2.0)",
-            "declared range is empty",
-        ),
+        ("swapped", "theta TVCL(1.0, 5.0, 2.0)", "declared range is empty"),
         ("above_cap", "theta TVCL(5e9, 2e9, 1e12)", "entirely above"),
-        (
-            "below_floor",
-            "theta TVCL(1e-12, 1e-13, 1e-11)",
-            "entirely below",
-        ),
+        ("below_floor", "theta TVCL(1e-12, 1e-13, 1e-11)", "entirely below"),
     ] {
         let model_path = temp_model(&format!("box_empty_{tag}"), &box_model_src(theta_line));
 
@@ -1418,17 +1460,10 @@ fn a_theta_with_an_empty_packed_box_is_refused_rather_than_aborting_the_fit() {
         // …and at `maxiter = 0`, which is where the abort was reachable even
         // though every other start-side check is exempt there:
         // `evaluate_at_initial_params` clamps before it evaluates.
-        let eval_only = FitOptions {
-            outer_maxiter: 0,
-            ..FitOptions::default()
-        };
+        let eval_only = FitOptions { outer_maxiter: 0, ..FitOptions::default() };
         let err0 = fit(&model, &pop, &model.default_params, &eval_only)
             .expect_err("the empty-box error is not exempt at maxiter = 0");
-        assert_eq!(
-            err0.to_string(),
-            err.to_string(),
-            "{tag}: same refusal at maxiter = 0"
-        );
+        assert_eq!(err0.to_string(), err.to_string(), "{tag}: same refusal at maxiter = 0");
 
         let report = validate_model_file(model_path.to_str().unwrap(), None);
         assert!(!report.valid, "{tag}: {:?}", report.diagnostics);
@@ -1438,11 +1473,7 @@ fn a_theta_with_an_empty_packed_box_is_refused_rather_than_aborting_the_fit() {
             .find(|d| d.code == "E_INIT_BOUNDS_INVERTED")
             .unwrap_or_else(|| panic!("{tag}: code absent: {:?}", report.diagnostics));
         assert!(d.message.contains(cause), "{tag}: {}", d.message);
-        assert_eq!(
-            d.message,
-            err.to_string(),
-            "{tag}: check and fit must agree byte for byte"
-        );
+        assert_eq!(d.message, err.to_string(), "{tag}: check and fit must agree byte for byte");
         assert_eq!(err.code(), Some("E_INIT_BOUNDS_INVERTED"), "{tag}");
 
         let _ = std::fs::remove_file(&model_path);
@@ -1451,16 +1482,10 @@ fn a_theta_with_an_empty_packed_box_is_refused_rather_than_aborting_the_fit() {
     // The differential half: one number moved so the box is non-empty, and the
     // same model fits. Without it the three arms above would pass for a check
     // that rejected every model it saw.
-    let ok_path = temp_model(
-        "box_empty_control",
-        &box_model_src("theta TVCL(1e-12, 1e-13, 1e-9)"),
-    );
+    let ok_path = temp_model("box_empty_control", &box_model_src("theta TVCL(1e-12, 1e-13, 1e-9)"));
     let ok_report = validate_model_file(ok_path.to_str().unwrap(), None);
     assert!(
-        !ok_report
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E_INIT_BOUNDS_INVERTED"),
+        !ok_report.diagnostics.iter().any(|d| d.code == "E_INIT_BOUNDS_INVERTED"),
         "an upper bound above the 1e-10 floor leaves a representable box: {:?}",
         ok_report.diagnostics
     );
@@ -1519,16 +1544,9 @@ fn a_fit_option_or_error_model_line_that_matches_nothing_fails_the_check() {
         &format!("{base}\n[error_model]\n  DV ~ proportional(PROP_ERR)\n\n[fit_options]\n  method saem\n  maxiter 42\n"),
     );
     let report = validate_model_file(bad.to_str().unwrap(), None);
+    assert!(!report.valid, "`method saem` must not report VALID: {:?}", report.diagnostics);
     assert!(
-        !report.valid,
-        "`method saem` must not report VALID: {:?}",
-        report.diagnostics
-    );
-    assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("method = saem")),
+        report.diagnostics.iter().any(|d| d.message.contains("method = saem")),
         "the diagnostic must name the repair: {:?}",
         report.diagnostics
     );
@@ -1546,10 +1564,7 @@ fn a_fit_option_or_error_model_line_that_matches_nothing_fails_the_check() {
         report.diagnostics
     );
     assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("banana")),
+        report.diagnostics.iter().any(|d| d.message.contains("banana")),
         "the diagnostic must quote the offending line: {:?}",
         report.diagnostics
     );
@@ -1606,27 +1621,18 @@ fn cmt_less_dataset_on_a_multi_state_ode_model_is_reported() {
     let data = temp_data("cmt_defaulted_ode", NO_CMT_CSV);
 
     let report = validate_model_file(model.to_str().unwrap(), Some(data.to_str().unwrap()));
-    let hits: Vec<_> = report
-        .diagnostics
-        .iter()
-        .filter(|d| d.message.contains("W_CMT_DEFAULTED"))
-        .collect();
+    let hits: Vec<_> =
+        report.diagnostics.iter().filter(|d| d.message.contains("W_CMT_DEFAULTED")).collect();
     assert_eq!(
         hits.len(),
         1,
         "exactly one W_CMT_DEFAULTED from `ferx check`, got: {:?}",
-        report
-            .diagnostics
-            .iter()
-            .map(|d| (&d.code, &d.message))
-            .collect::<Vec<_>>()
+        report.diagnostics.iter().map(|d| (&d.code, &d.message)).collect::<Vec<_>>()
     );
     // The code, not the `W_DATA` fallback: a consumer branches on this.
     assert_eq!(hits[0].code, "W_CMT_DEFAULTED");
     assert!(
-        hits[0]
-            .message
-            .contains("2 dose row(s) and 4 observation row(s)"),
+        hits[0].message.contains("2 dose row(s) and 4 observation row(s)"),
         "counts are per-population totals, not per-subject (2 doses, 4 obs), got: {}",
         hits[0].message
     );
@@ -1642,10 +1648,7 @@ fn cmt_less_dataset_on_a_multi_state_ode_model_is_reported() {
     };
     let result = fit(&parsed.model, &pop, &parsed.model.default_params, &opts).expect("fit runs");
     assert!(
-        result
-            .warnings
-            .iter()
-            .any(|w| w.starts_with("W_CMT_DEFAULTED")),
+        result.warnings.iter().any(|w| w.starts_with("W_CMT_DEFAULTED")),
         "fit() must carry it too: {:?}",
         result.warnings
     );
@@ -1675,26 +1678,16 @@ ID,TIME,DV,EVID,AMT,COMPT,MDV
         "cmt_remedy",
         &DEPOT_SECOND_ODE.replace(
             "[parameters]",
-            &format!(
-                "[data]\n  path = {}\n  CMT = COMPT\n\n[parameters]",
-                mapped.display()
-            ),
+            &format!("[data]\n  path = {}\n  CMT = COMPT\n\n[parameters]", mapped.display()),
         ),
     );
 
     // Half 1: the warning is silenced.
     let report = validate_model_file(model.to_str().unwrap(), None);
     assert!(
-        !report
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("W_CMT_DEFAULTED")),
+        !report.diagnostics.iter().any(|d| d.message.contains("W_CMT_DEFAULTED")),
         "mapping the column is the remedy the message prints; it must silence it: {:?}",
-        report
-            .diagnostics
-            .iter()
-            .map(|d| (&d.code, &d.message))
-            .collect::<Vec<_>>()
+        report.diagnostics.iter().map(|d| (&d.code, &d.message)).collect::<Vec<_>>()
     );
 
     // Half 2: the dose actually lands in compartment 2. Silencing the warning
@@ -1743,16 +1736,9 @@ fn cmt_less_dataset_on_an_analytical_pk_model_is_not_reported() {
 
     let report = validate_model_file(model.to_str().unwrap(), Some(data.to_str().unwrap()));
     assert!(
-        !report
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("W_CMT_DEFAULTED")),
+        !report.diagnostics.iter().any(|d| d.message.contains("W_CMT_DEFAULTED")),
         "a 1-cpt IV model has exactly one compartment a dose can reach: {:?}",
-        report
-            .diagnostics
-            .iter()
-            .map(|d| (&d.code, &d.message))
-            .collect::<Vec<_>>()
+        report.diagnostics.iter().map(|d| (&d.code, &d.message)).collect::<Vec<_>>()
     );
 
     let parsed = parse_full_model_file(&model).expect("control model parses");
@@ -1765,10 +1751,7 @@ fn cmt_less_dataset_on_an_analytical_pk_model_is_not_reported() {
     };
     let result = fit(&parsed.model, &pop, &parsed.model.default_params, &opts).expect("fit runs");
     assert!(
-        !result
-            .warnings
-            .iter()
-            .any(|w| w.contains("W_CMT_DEFAULTED")),
+        !result.warnings.iter().any(|w| w.contains("W_CMT_DEFAULTED")),
         "fit() must suppress it too: {:?}",
         result.warnings
     );
@@ -1804,16 +1787,9 @@ fn cmt_less_dataset_on_an_analytical_oral_model_is_reported() {
 
     let report = validate_model_file(model.to_str().unwrap(), Some(data.to_str().unwrap()));
     assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("W_CMT_DEFAULTED")),
+        report.diagnostics.iter().any(|d| d.message.contains("W_CMT_DEFAULTED")),
         "an oral model's CMT=2 is a central bolus, so compartment 1 was a choice: {:?}",
-        report
-            .diagnostics
-            .iter()
-            .map(|d| (&d.code, &d.message))
-            .collect::<Vec<_>>()
+        report.diagnostics.iter().map(|d| (&d.code, &d.message)).collect::<Vec<_>>()
     );
 
     // Both surfaces, because they are wired separately: `ferx check` filters through
@@ -1828,10 +1804,7 @@ fn cmt_less_dataset_on_an_analytical_oral_model_is_reported() {
     };
     let result = fit(&parsed.model, &pop, &parsed.model.default_params, &opts).expect("fit runs");
     assert!(
-        result
-            .warnings
-            .iter()
-            .any(|w| w.contains("W_CMT_DEFAULTED")),
+        result.warnings.iter().any(|w| w.contains("W_CMT_DEFAULTED")),
         "fit() must report it too: {:?}",
         result.warnings
     );

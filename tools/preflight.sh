@@ -60,7 +60,7 @@ export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
 # current user's numeric group IDs, and it wins. The first draft used it and
 # every group name silently became a GID — `unknown group 'check' — expected one
 # of: 20 12 61 ...`.
-ALL_GROUPS=(changelog fmt check clippy rustdoc docs public-api debug-assertions release-semantics)
+ALL_GROUPS=(changelog fmt check clippy rustdoc docs patterns public-api debug-assertions release-semantics)
 
 # Groups that are NOT in the default selection.
 #
@@ -141,8 +141,9 @@ one thing under a live guard and another without it. CI runs this one as
 NOT covered by the DEFAULT set: the test jobs. \`cargo check --tests\` COMPILES
 the test targets but runs nothing, so \`Tests + coverage (core)\` can still go red
 after a green preflight. The default set gates compilation and lint, not
-behaviour. Three exceptions: \`docs\`, whose gate IS its test run (a filesystem walk
-over \`docs/\`, not a fit), and the two opt-in suites above.
+behaviour. Four exceptions: \`docs\` and \`patterns\`, whose gates ARE their test
+runs (a walk over \`docs/\`, and a parse of the test code against
+\`tools/lint-rules/\` — not a fit), and the two opt-in suites above.
 
 \`changelog\` compiles nothing: it validates the \`changelog.d/\` fragments
 (#1545). Whether a PR needs one is \`tools/changelog.sh require\`, run in CI by
@@ -259,7 +260,7 @@ group_changelog() {
 group_fmt() {
   CI_JOB="Format"
   # `--all`: without it `cargo fmt` touches only the root package, so
-  # `crates/ferx-tools` and `crates/ferx-cli` go unchecked (#1114).
+  # the workspace members go unchecked (#1114).
   #
   # No `+nightly`: `rust-toolchain.toml` pins the channel locally and the
   # workflow exports `RUSTUP_TOOLCHAIN: nightly`. `.githooks/pre-commit` calls
@@ -310,7 +311,7 @@ group_check() {
   # contains this feature". Qualified this way it resolves to the SAME feature set
   # as the lines above, so the members link the rlib already built instead of
   # forcing a second `ferx-core` compile under a different feature hash.
-  run cargo check -p ferx-tools -p ferx-cli --tests --no-default-features --features ferx-core/ci
+  run cargo check -p ferx-tools -p ferx-search -p ferx-cli --tests --no-default-features --features ferx-core/ci
 }
 
 group_clippy() {
@@ -410,12 +411,12 @@ group_clippy() {
   # ferx-core line) because the members' test code is a meaningful share of their
   # line count while they are still small.
   #
-  # The `--` args reach BOTH `-p` packages, not just the last one — worth stating
+  # The `--` args reach EVERY `-p` package, not just the last one — worth stating
   # because the opposite would make half this line decoration, and it is not obvious
   # from cargo's docs. Verified by injecting an unused import into each crate on its
   # own: ferx-tools alone and ferx-cli alone each give `error: unused import` and
   # exit 101 from this exact command.
-  run cargo clippy -p ferx-tools -p ferx-cli --tests --no-default-features \
+  run cargo clippy -p ferx-tools -p ferx-search -p ferx-cli --tests --no-default-features \
     --features ferx-core/ci,ferx-core/markov,ferx-core/nn -- -Dunused
 }
 
@@ -431,7 +432,7 @@ group_docs() {
   run cargo test -p docs-lint
 
   # `docs-lint` is outside the `Clippy` group's package list (which is scoped to
-  # `ferx-core` and its two members), so without this line the crate would be
+  # `ferx-core` and the library/CLI members), so without this line the crate would be
   # linted by nothing. Cheap: the compile above already warmed it.
   #
   # `-Dunused` for the same reason as `group_clippy`, and it has to be repeated here
@@ -439,6 +440,29 @@ group_docs() {
   # whose lint coverage exists only because of this line would otherwise keep exactly
   # the exit-0 hole #1470 closed everywhere else.
   run cargo clippy -p docs-lint --all-targets -- -Dunused
+}
+
+group_patterns() {
+  CI_JOB="Patterns lint"
+  # Source-pattern lints (#2634), rule files and the shrink-only baseline under
+  # `tools/lint-rules/`. `nan-fold` lints test code; `recorded-value-read` (#2786) lints
+  # `src/` production code for a `.plain()` value read a recording could reach, and starts at
+  # zero (nothing for it in the baseline). Both run in `cargo test -p patterns-lint`.
+  #
+  # (`nan-fold`, in detail:) The first rule is `nan-fold`: a
+  # `x = x.max(e)` / `.fold(…, f64::max)` in a test discards NaN, so the
+  # assertion passes on the finite rows and a solver returning NaN goes green —
+  # the hole AGENTS.md documents and `pktte_tdep_nonmem_anchor` shipped with.
+  #
+  # Same shape as the `docs` group, for the same reason: the corpus check IS a
+  # test (`crates/patterns-lint/tests/patterns_corpus.rs`), a parse of the source tree
+  # rather than a fit, so running it is the gate. The crate depends on no
+  # workspace crate (only `syn`), so this never touches the `ferx-core` build.
+  run cargo test -p patterns-lint
+
+  # Outside the `Clippy` group's package list, like `docs-lint`; `-Dunused` for
+  # the same reason as there.
+  run cargo clippy -p patterns-lint --all-targets -- -Dunused
 }
 
 group_rustdoc() {
@@ -467,8 +491,8 @@ group_rustdoc() {
 
   # The members, for the same reason clippy checks them separately (#1114):
   # a workspace-root `cargo doc` documents only the root package, so
-  # `ferx-tools` and `ferx-cli` would be gated by nothing.
-  run env RUSTDOCFLAGS=-Dwarnings cargo doc -p ferx-tools -p ferx-cli --no-deps \
+  # `ferx-tools`, `ferx-search` and `ferx-cli` would be gated by nothing.
+  run env RUSTDOCFLAGS=-Dwarnings cargo doc -p ferx-tools -p ferx-search -p ferx-cli --no-deps \
     --no-default-features --features ferx-core/ci,ferx-core/markov,ferx-core/nn
 }
 

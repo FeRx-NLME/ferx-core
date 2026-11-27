@@ -12,8 +12,20 @@
 //! (sparse-data PK, strong nonlinearity).
 //!
 //! The kernel is rayon-parallel over subjects; per-subject RNGs are seeded
-//! from `options.imp_seed.wrapping_add(i as u64)` so the result is
-//! deterministic for a given seed.
+//! from `stream_seed(options.imp_seed, &[i])` (#3021: a hash, so runs under consecutive
+//! seeds share no subject stream) so the result is deterministic for a given seed.
+//!
+//! ## Adaptive evaluation (#2653)
+//!
+//! The Laplace proposal above is a poor match on a very sparse subject: its
+//! posterior can run along a long ridge, or hold a second mode, that a proposal
+//! built at the mode never reaches. `log p̂` then misses that mass, so the
+//! marginal reads high and the ESS-based MC SE does not show it. So unless
+//! `imp_adapt_passes = 0`, `adapt_proposal` first re-centres each subject's
+//! proposal on the weighted moments of pilot draws, and the estimate itself
+//! comes from fresh draws, of a proposal that also keeps at least
+//! `IS_EVAL_DEFENSIVE_ALPHA` of the prior. Fresh draws keep `p̂` unbiased: the
+//! pilot only chooses `q`.
 //!
 //! ## IOV (v2: joint sampling)
 //!
@@ -23,8 +35,11 @@
 //! IS weights include both the η and κ priors. This makes the IS -2LL directly
 //! comparable to FOCE and NONMEM's `$EST METHOD=IMP LAPLACIAN=1`.
 
+use crate::cold_sort::ColdSort;
+use crate::estimation::impmap::draw_obs_nll;
+use crate::pk::event_driven::EventSchedule;
 use crate::pk::{compute_predictions_with_tv_into, predict_iov, EventPkParams};
-use crate::stats::likelihood::{m3_logcdf, obs_nll_subject_into, SUBJECT_SENTINEL_NLL};
+use crate::stats::likelihood::{obs_nll_subject_into, obs_nll_subject_into_with_schedule};
 use crate::stats::special::ln_gamma;
 use crate::stats::stacked_layout::{kappa_offset, stacked_width};
 use crate::stats::util::{
@@ -37,7 +52,6 @@ use rand::rngs::StdRng;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand_distr::{ChiSquared, Distribution, StandardNormal};
-use rayon::prelude::*;
 
 /// `2π` as `f64`.  Used in the Gaussian-prior log-density.
 const TWO_PI: f64 = std::f64::consts::TAU;
@@ -56,13 +70,7 @@ pub(crate) fn inv_normal_cdf(u: f64) -> f64 {
     crate::stats::special::normal_inv_cdf(u.clamp(1e-15, 1.0 - 1e-15))
 }
 
-/// SplitMix64 finaliser: decorrelates the per-coordinate scramble seeds.
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
+use crate::rng::{splitmix64, stream_seed};
 
 /// Hash-based nested uniform (Owen) scramble of a 32-bit Sobol coordinate
 /// (Burley 2020, "Practical Hash-based Owen Scrambling", after Laine & Karras
@@ -92,9 +100,7 @@ fn u32_to_open_unit(x: u32) -> f64 {
 /// and appending coordinates leaves the earlier ones alone.
 fn owen_coordinate_seeds(dim: usize, seed: u64) -> Vec<u32> {
     let base = splitmix64(seed.wrapping_add(0x4F57_454E_0000_0000u64));
-    (0..dim)
-        .map(|j| (splitmix64(base ^ (j as u64)) >> 32) as u32)
-        .collect()
+    (0..dim).map(|j| (splitmix64(base ^ (j as u64)) >> 32) as u32).collect()
 }
 
 /// `k_samples` Sobol points of dimension `dim`, Owen-scrambled (#1965 Phase 2):
@@ -122,16 +128,13 @@ pub(crate) fn sobol_uniforms(dim: usize, k_samples: usize, seed: u64) -> Vec<Vec
 /// every coordinate, the direction number at the rightmost zero bit of `i − 1`)
 /// over the crate's own direction numbers, held in [`sobol_directions`].
 pub(crate) fn for_each_sobol_uniform(
-    dim: usize,
-    k_samples: usize,
-    seed: u64,
-    mut f: impl FnMut(&[f64]),
+    dim: usize, k_samples: usize, seed: u64, mut f: impl FnMut(&[f64]),
 ) {
     assert!(
         dim <= SOBOL_MAX_DIMS,
         "Sobol draws support at most {SOBOL_MAX_DIMS} dimensions but {dim} were requested"
     );
-    let dirs = &sobol_directions()[..dim];
+    let dirs = &sobol_directions(dim)[..dim];
     let seeds = owen_coordinate_seeds(dim, seed);
     let mut x = vec![0u32; dim];
     let mut u = vec![0.0f64; dim];
@@ -150,15 +153,36 @@ pub(crate) fn for_each_sobol_uniform(
     }
 }
 
-/// The 32-bit direction numbers of every coordinate [`sobol_params`] carries,
-/// built once. A coordinate's directions do not depend on how many follow it,
-/// so one table serves every dimension.
-fn sobol_directions() -> &'static [Vec<u32>] {
+/// The 32-bit direction numbers of the first `dim` coordinates, built once per process per
+/// table. A coordinate's directions do not depend on how many follow it, so one table serves
+/// every dimension up to its size. Up to [`SOBOL_MIN_DIMS`] coordinates — a random-effect
+/// screen or an importance-sampling draw of a model with at most that many ηs — the 100-row
+/// `minimal()` table is the one decompressed and expanded (a tenth of the work of the
+/// 1000-row one); it is the 1000-row table's own first 100 rows
+/// (`standard_sobol_table_extends_the_minimal_one`). Once the full table exists every call
+/// reads it, so a process never builds both for a small dimension.
+fn sobol_directions(dim: usize) -> &'static [Vec<u32>] {
+    use sobol::params::JoeKuoD6;
+    static SMALL: std::sync::OnceLock<Vec<Vec<u32>>> = std::sync::OnceLock::new();
     static DIRS: std::sync::OnceLock<Vec<Vec<u32>>> = std::sync::OnceLock::new();
-    DIRS.get_or_init(|| {
-        sobol::Sobol::<u32>::init_direction_vals(SOBOL_MAX_DIMS, 32, sobol_params())
-    })
+    if let Some(full) = DIRS.get() {
+        return full;
+    }
+    if dim <= SOBOL_MIN_DIMS {
+        SMALL.get_or_init(|| {
+            sobol::Sobol::<u32>::init_direction_vals(SOBOL_MIN_DIMS, 32, &JoeKuoD6::minimal())
+        })
+    } else {
+        DIRS.get_or_init(|| {
+            sobol::Sobol::<u32>::init_direction_vals(SOBOL_MAX_DIMS, 32, &JoeKuoD6::standard())
+        })
+    }
 }
+
+/// The rows of the `minimal()` Joe–Kuo table (`JoeKuoD6::minimal().max_dims()`, pinned by
+/// `the_small_and_full_direction_tables_agree_on_every_shared_coordinate`): the dimensions
+/// [`sobol_directions`] serves without the full one.
+const SOBOL_MIN_DIMS: usize = 100;
 
 /// Largest Sobol dimension [`sobol_params`] supports. A quasi-random draw uses
 /// `n_eta` coordinates plus one for a Student-t scale and one for a mixture
@@ -166,11 +190,10 @@ fn sobol_directions() -> &'static [Vec<u32>] {
 /// more, up front, rather than let `Sobol::new` panic.
 pub(crate) const SOBOL_MAX_DIMS: usize = 1000;
 
-/// Joe–Kuo D6 direction numbers for up to [`SOBOL_MAX_DIMS`] dimensions, parsed
-/// once. `JoeKuoD6::standard()` decompresses and parses its table on every
-/// call, and the samplers run once per subject per iteration. The 1000-row
-/// table is the 100-row `minimal()` table extended, so the first 100
-/// coordinates — every pre-#1965 Sobol draw — are unchanged.
+/// Joe–Kuo D6 direction numbers for up to [`SOBOL_MAX_DIMS`] dimensions, parsed once, for the
+/// tests that compare against the crate's own sequence. Production reads the expanded
+/// direction table ([`sobol_directions`]) and keeps no parsed parameters.
+#[cfg(test)]
 fn sobol_params() -> &'static sobol::params::JoeKuoD6 {
     static PARAMS: std::sync::OnceLock<sobol::params::JoeKuoD6> = std::sync::OnceLock::new();
     PARAMS.get_or_init(sobol::params::JoeKuoD6::standard)
@@ -212,13 +235,8 @@ enum DrawInputs {
 /// pre-#1965 per-site loops exactly, and with it every seeded result.
 #[allow(clippy::too_many_arguments)]
 fn draw_inputs(
-    idx: usize,
-    qmc: Option<&QmcDraws>,
-    mixture: Option<&DefensiveMixture>,
-    chi_sq: Option<&ChiSquared<f64>>,
-    nu: f64,
-    rng: &mut StdRng,
-    z: &mut [f64],
+    idx: usize, qmc: Option<&QmcDraws>, mixture: Option<&DefensiveMixture>,
+    chi_sq: Option<&ChiSquared<f64>>, nu: f64, rng: &mut StdRng, z: &mut [f64],
 ) -> DrawInputs {
     let from_broad = match (mixture, qmc) {
         (Some(m), Some(q)) => m.selects_broad(q.u_mix.as_ref().expect("u_mix with a mixture")[idx]),
@@ -251,10 +269,7 @@ fn sobol_qmc_draws(d: usize, k_samples: usize, seed: u64, nu: f64, mixture: bool
     let t = nu.is_finite();
     let dim = d + usize::from(t) + usize::from(mixture);
     let points = sobol_uniforms(dim, k_samples, seed);
-    let z = points
-        .iter()
-        .map(|p| p[..d].iter().map(|&u| inv_normal_cdf(u)).collect())
-        .collect();
+    let z = points.iter().map(|p| p[..d].iter().map(|&u| inv_normal_cdf(u)).collect()).collect();
     // Same open-interval clamp as the normals, so a shifted coordinate of
     // exactly 0 cannot produce a zero χ² (an infinite t scale).
     let chi_sq = t.then(|| {
@@ -267,15 +282,242 @@ fn sobol_qmc_draws(d: usize, k_samples: usize, seed: u64, nu: f64, mixture: bool
     QmcDraws { z, chi_sq, u_mix }
 }
 
+/// Smallest prior fraction of the proposal of an adaptive evaluation
+/// (`imp_adapt_passes > 0`); a larger `imp_defensive_alpha` is kept. Re-centring
+/// alone cannot reach a second posterior mode, and the prior's bounded weights
+/// can. On cefepime (#2653, K = 1000, reference 4297.2 / 4275.0 at two parameter
+/// points) adapting alone read 4299.1 / 4278.8 and adding this read 4298.1 / 4275.6.
+pub(crate) const IS_EVAL_DEFENSIVE_ALPHA: f64 = 0.1;
+
+/// Effective draws per sampled dimension (plus one) a pilot pass needs before
+/// its weighted covariance is used: `d + 1` points span a `d`-dimensional
+/// covariance at all, and a few draws that dominate the weights give one far
+/// too narrow.
+const IS_ADAPT_MIN_ESS_PER_DIM: f64 = 2.0;
+
+/// Below this many effective draws on its worst subject, a marginal is reported
+/// with a warning ([`marginal_reliability_warning`]).
+pub(crate) const IS_RELIABLE_MIN_ESS: f64 = 10.0;
+
+/// Separates the pilot streams of [`adapt_proposal`] from the final draws, which
+/// keep the subject's plain seed.
+const IS_ADAPT_SEED_TAG: u64 = 0x4144_4150_5400_0000;
+
+/// The stream of one pilot pass of the subject whose final draws use `seed`.
+fn pilot_seed(seed: u64, pass: usize) -> u64 {
+    splitmix64(seed ^ IS_ADAPT_SEED_TAG ^ pass as u64)
+}
+
+/// The defensive weight an evaluation runs with: the user's, raised to
+/// [`IS_EVAL_DEFENSIVE_ALPHA`] when it adapts. `imp_adapt_passes = 0` is the
+/// single-proposal evaluator, unchanged.
+fn eval_defensive_alpha(options: &FitOptions) -> f64 {
+    if options.imp_adapt_passes > 0 {
+        options.imp_defensive_alpha.max(IS_EVAL_DEFENSIVE_ALPHA)
+    } else {
+        options.imp_defensive_alpha
+    }
+}
+
+/// What a pilot pass keeps of its draws: the ESS fraction and the weighted moments.
+struct PilotMoments {
+    ess_fraction: f64,
+    mean: Vec<f64>,
+    second_moment: DMatrix<f64>,
+}
+
+/// One pilot pass: [`subject_is_draws_with`] at unit scale, without the per-draw `Vec`s it
+/// retains for the M-step (the draws are stored flat), so the same draws and weights, and the
+/// same moments bit for bit. A pass with no usable proposal reports ESS 0.
+#[allow(clippy::too_many_arguments)]
+fn subject_pilot_moments(
+    obs_nll: &SampleObsNll<'_>, eta_hat: &DVector<f64>, h: &DMatrix<f64>, omega_inv: &DMatrix<f64>,
+    log_det_omega: f64, d: usize, k_samples: usize, nu: f64, seed: u64,
+    scratch: &mut EventPkParams, mixture: Option<&DefensiveMixture>,
+) -> PilotMoments {
+    let mut flat: Vec<f64> = Vec::with_capacity(k_samples * d);
+    let Some(log_w) = is_log_weights(
+        obs_nll,
+        eta_hat,
+        h,
+        omega_inv,
+        log_det_omega,
+        d,
+        k_samples,
+        nu,
+        seed,
+        scratch,
+        1.0,
+        false,
+        mixture,
+        Some(&mut flat),
+    ) else {
+        return PilotMoments {
+            ess_fraction: 0.0,
+            mean: vec![0.0; d],
+            second_moment: DMatrix::zeros(d, d),
+        };
+    };
+    let (_, weights) = logsumexp_with_normalised(&log_w);
+    let ess_fraction = ess_from_weights(&weights) / (k_samples as f64);
+    let (mean, second_moment) = weighted_moments(&weights, &flat, d);
+    PilotMoments { ess_fraction, mean, second_moment }
+}
+
+/// The proposal centre and precision a pilot's weighted moments give, or `None`
+/// when they cannot be used: too few effective draws, a non-finite moment, or a
+/// covariance that is not positive-definite.
+fn proposal_from_moments(draws: &PilotMoments, k: usize) -> Option<(DVector<f64>, DMatrix<f64>)> {
+    let d = draws.mean.len();
+    let min_ess = IS_ADAPT_MIN_ESS_PER_DIM * (d + 1) as f64;
+    if !(draws.ess_fraction * k as f64 >= min_ess) {
+        return None;
+    }
+    let mean = DVector::from_row_slice(&draws.mean);
+    let cov = &draws.second_moment - &mean * mean.transpose();
+    if !mean.iter().chain(cov.iter()).all(|x| x.is_finite()) {
+        return None;
+    }
+    Some((mean, cov.cholesky()?.inverse()))
+}
+
+/// Move one subject's proposal onto its posterior: each of `passes` pilot passes
+/// draws `k_samples` from the current proposal and re-centres it on their
+/// weighted mean and covariance, as IMP does across iterations and NONMEM
+/// `EONLY=1` across `NITER` (#2653). A pass whose moments are unusable
+/// ([`proposal_from_moments`]) ends the adaptation at the last good proposal, so
+/// a subject no pilot can improve keeps the one it came in with.
+///
+/// The covariance is used as the Student-t *scale*, a little wider than the
+/// posterior, which suits a proposal. It is not capped at Ω as in the MCEM
+/// E-step: there a wide proposal feeds the Ω update, here it only costs ESS.
+#[allow(clippy::too_many_arguments)]
+fn adapt_proposal(
+    obs_nll: &SampleObsNll<'_>, center: &DVector<f64>, h: &DMatrix<f64>, omega_inv: &DMatrix<f64>,
+    log_det_omega: f64, d: usize, k_samples: usize, nu: f64, seed: u64,
+    scratch: &mut EventPkParams, passes: usize, mixture: Option<&DefensiveMixture>,
+    cancel: &Option<crate::cancel::CancelFlag>,
+) -> (DVector<f64>, DMatrix<f64>) {
+    let mut center = center.clone();
+    let mut h = h.clone();
+    for pass in 0..passes {
+        if crate::cancel::is_cancelled(cancel) {
+            break;
+        }
+        let draws = subject_pilot_moments(
+            obs_nll,
+            &center,
+            &h,
+            omega_inv,
+            log_det_omega,
+            d,
+            k_samples,
+            nu,
+            pilot_seed(seed, pass),
+            scratch,
+            mixture,
+        );
+        match proposal_from_moments(&draws, k_samples) {
+            Some((m, p)) => (center, h) = (m, p),
+            None => break,
+        }
+    }
+    (center, h)
+}
+
+/// [`adapt_proposal`] for an η-only subject, or the inputs unchanged at
+/// `passes = 0`.
+#[allow(clippy::too_many_arguments)]
+fn adapted_eta_proposal(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], sigma: &[f64], eta_hat: &DVector<f64>,
+    h: &DMatrix<f64>, omega_inv: &DMatrix<f64>, log_det_omega: f64, d: usize, k_samples: usize,
+    nu: f64, seed: u64, scratch: &mut EventPkParams, passes: usize,
+    mixture: Option<&DefensiveMixture>, cancel: &Option<crate::cancel::CancelFlag>,
+) -> (DVector<f64>, DMatrix<f64>) {
+    let obs_nll = |eta: &[f64], scratch: &mut EventPkParams| {
+        obs_nll_subject_into(
+            model,
+            subject,
+            theta,
+            sigma,
+            model.residual_cov_theta(theta),
+            eta,
+            scratch,
+        )
+    };
+    adapt_proposal(
+        &obs_nll,
+        eta_hat,
+        h,
+        omega_inv,
+        log_det_omega,
+        d,
+        k_samples,
+        nu,
+        seed,
+        scratch,
+        passes,
+        mixture,
+        cancel,
+    )
+}
+
+/// The warning for a marginal whose worst subject has too few effective draws
+/// to trust, or `None`. Too few draws under-sample the tails of `p(y|η)p(η)/q`,
+/// so `log p̂` falls short: the marginal reads high, and the MC SE, computed from
+/// the same draws, does not show it (#2653).
+pub(crate) fn marginal_reliability_warning(r: &ImportanceSamplingResult) -> Option<String> {
+    let worst = r.ess_min * r.n_samples as f64;
+    if worst >= IS_RELIABLE_MIN_ESS {
+        return None;
+    }
+    let fix = if r.adapt_passes == 0 {
+        "Set `imp_adapt_passes` above 0 or raise `imp_samples`."
+    } else {
+        "Raise `imp_samples`."
+    };
+    Some(format!(
+        "IMP: the marginal −2 log L is unreliable: the worst subject has {worst:.1} effective \
+         draws of K = {}. With so few, the marginal tends to read high and its MC SE \
+         understates the error. {fix}",
+        r.n_samples
+    ))
+}
+
+/// What every evaluator path must do with `imp_adapt_passes`, given `run(passes,
+/// alpha)` on a fixture. Each assertion fails on a different disconnection:
+/// the prior floor must reach the sampler, the adapted proposal must reach the
+/// final draws (else the pass count could not change them), and the marginal must
+/// not move beyond Monte-Carlo error.
+#[cfg(test)]
+pub(crate) fn assert_adaptive_evaluation_is_wired(
+    run: impl Fn(usize, f64) -> ImportanceSamplingResult,
+) {
+    let adapted = run(5, 0.0);
+    assert_eq!(adapted.adapt_passes, 5);
+    assert_eq!(
+        adapted.minus2_log_likelihood,
+        run(5, IS_EVAL_DEFENSIVE_ALPHA).minus2_log_likelihood,
+        "alpha 0 must run at the floor"
+    );
+    assert_ne!(
+        adapted.minus2_log_likelihood,
+        run(1, 0.0).minus2_log_likelihood,
+        "the adapted proposal did not reach the final draws"
+    );
+
+    let single = run(0, 0.0);
+    assert_eq!(single.adapt_passes, 0);
+    let gap = (adapted.minus2_log_likelihood - single.minus2_log_likelihood).abs();
+    let se = adapted.mc_standard_error.hypot(single.mc_standard_error);
+    assert!(gap < 4.0 * se.max(0.02), "gap {gap}, combined SE {se}");
+}
+
 /// Estimate `−2 log L` by importance sampling. See module docstring for the
 /// algorithm and IOV caveats.
 pub fn run_importance_sampling(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    eta_hats: &[DVector<f64>],
-    h_matrices: &[DMatrix<f64>],
-    kappas: &[Vec<DVector<f64>>],
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    eta_hats: &[DVector<f64>], h_matrices: &[DMatrix<f64>], kappas: &[Vec<DVector<f64>>],
     options: &FitOptions,
 ) -> Result<ImportanceSamplingResult, String> {
     let n_subjects = population.subjects.len();
@@ -304,12 +546,10 @@ pub fn run_importance_sampling(
     // SDE model would silently report a wrong −2 log L. Refuse upfront — the
     // user can still get the Laplace OFV via FOCE / FOCEI.
     if model.is_sde() {
-        return Err(
-            "Importance sampling is not yet supported for SDE / [diffusion] models. \
+        return Err("Importance sampling is not yet supported for SDE / [diffusion] models. \
              The EKF process-noise variance is not included in the IS observation likelihood, \
              so the marginal would be biased. Use FOCE / FOCEI for the Laplace OFV instead."
-                .to_string(),
-        );
+            .to_string());
     }
 
     // Defensive: every Jacobian must have shape (n_obs_i × n_eta). The only
@@ -366,14 +606,22 @@ pub fn run_importance_sampling(
     let nu = options.imp_proposal_df;
     let seed = options.imp_seed.unwrap_or(42);
     let threshold = options.imp_low_ess_threshold;
-    let defensive_alpha = options.imp_defensive_alpha;
+    let defensive_alpha = eval_defensive_alpha(options);
+    let adapt_passes = options.imp_adapt_passes;
     let cancel = &options.cancel;
 
     if k_samples < 2 {
         return Err(format!("IS: imp_samples must be >= 2, got {}", k_samples));
     }
-    if nu < 1.0 {
-        return Err(format!("IS: imp_proposal_df must be >= 1.0, got {}", nu));
+    // Draws per pilot pass: `imp_adapt_samples`, or the full `imp_samples` when unset (0).
+    // After the `k_samples >= 2` check: `clamp` panics when its bounds cross.
+    let pilot_k = if options.imp_adapt_samples == 0 {
+        k_samples
+    } else {
+        options.imp_adapt_samples.clamp(2, k_samples)
+    };
+    if nu.is_nan() || nu < 1.0 {
+        return Err(format!("IS: imp_proposal_df must be >= 1.0 or `normal`, got {}", nu));
     }
 
     let kappa_treatment = if model.n_kappa > 0 {
@@ -401,25 +649,46 @@ pub fn run_importance_sampling(
     // An IOV model (`n_kappa > 0`) must carry Ω_iov; enforce that here so the
     // per-subject joint path can rely on it without `Option` handling (and
     // `unwrap`) in the hot loop.
-    let (omega_iov_inv, log_det_omega_iov) = if let Some(ref iov) = params.omega_iov {
+    let joint_priors = if let Some(ref iov) = params.omega_iov {
         if !iov.log_det.is_finite() {
             return Err("IS: Ω_iov log-determinant is not finite — cannot evaluate κ prior".into());
         }
-        (Some(iov.inv.clone()), Some(iov.log_det))
+        // The joint prior `Ω ⊕ I_K ⊗ Ω_iov`, its log-det and its defensive
+        // component, one per distinct occasion count — the table the MCEM
+        // E-step builds, so the two cannot assemble it differently.
+        let n_occ_of: Vec<usize> = population
+            .subjects
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if kappas.get(i).is_some_and(|k| !k.is_empty()) {
+                    crate::stats::stacked_layout::group_count(s)
+                } else {
+                    0
+                }
+            })
+            .collect();
+        Some(crate::estimation::impmap::JointPriors::build(
+            &params.omega,
+            iov,
+            &n_occ_of,
+            defensive_alpha,
+        ))
     } else if model.n_kappa > 0 {
-        return Err(
-            "IS: model declares κ (IOV) but params.omega_iov is missing — \
+        return Err("IS: model declares κ (IOV) but params.omega_iov is missing — \
                     cannot build the joint (η, κ) proposal"
-                .into(),
-        );
+            .into());
     } else {
-        (None, None)
+        None
     };
 
     if options.verbose {
         eprintln!(
-            "Importance sampling: {} subjects, K={} per subject, t_{} proposal, seed={}",
-            n_subjects, k_samples, nu, seed
+            "Importance sampling: {} subjects, K={} per subject, {} proposal, seed={}",
+            n_subjects,
+            k_samples,
+            if nu.is_finite() { format!("t_{nu}") } else { "normal".to_string() },
+            seed
         );
     }
 
@@ -436,38 +705,26 @@ pub fn run_importance_sampling(
             .filter(|(pk, cov)| !pk.is_empty() && !cov.is_empty())
     };
 
-    let per_subject: Vec<SubjectIsOutput> = population
-        .subjects
-        .par_iter()
-        .enumerate()
-        .map_init(EventPkParams::default, |scratch, (i, subject)| {
+    let per_subject: Vec<SubjectIsOutput> =
+        crate::par::map_init(population.subjects.len(), EventPkParams::default, |scratch, i| {
+            let subject = &population.subjects[i];
             if crate::cancel::is_cancelled(cancel) {
                 return SubjectIsOutput::cancelled(subject.id.clone());
             }
             let eta_hat = &eta_hats[i];
             let kap = kappas.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
-            let subj_seed = seed.wrapping_add(i as u64);
+            let subj_seed = stream_seed(seed, &[i as u64]);
 
             if model.n_kappa > 0 && !kap.is_empty() {
                 // Joint (eta, kappa) sampling for IOV models. Ω_iov is guaranteed
-                // present by the up-front check in this function, so bind the
-                // references once instead of unwrapping in the hot path.
-                let omega_iov_inv = omega_iov_inv
-                    .as_ref()
-                    .expect("omega_iov present for IOV model (checked in run_importance_sampling)");
-                let log_det_omega_iov = log_det_omega_iov
-                    .expect("omega_iov present for IOV model (checked in run_importance_sampling)");
-
+                // present by the up-front check in this function.
                 let n_occ = crate::stats::stacked_layout::group_count(subject);
                 let n_iov = model.n_kappa;
                 let n_b = stacked_width(n_eta, n_iov, n_occ);
-
-                // Joint prior precision (block-diagonal: Ω_bsv⁻¹ plus one Ω_iov⁻¹
-                // block per occasion). Built once and shared by the Hessian
-                // assembly, the proposal, and the per-draw prior quadratic form.
-                let omega_joint_inv =
-                    build_joint_omega_inv(&omega_inv, omega_iov_inv, n_eta, n_iov, n_occ);
-                let log_det_omega_joint = log_det_omega + n_occ as f64 * log_det_omega_iov;
+                let prior = joint_priors
+                    .as_ref()
+                    .expect("omega_iov present for IOV model (checked in run_importance_sampling)")
+                    .get(n_occ);
 
                 // Build joint posterior Hessian via FD
                 let h_joint = compute_joint_posterior_hessian(
@@ -478,7 +735,7 @@ pub fn run_importance_sampling(
                     kap,
                     &params.sigma.values,
                     &h_matrices[i],
-                    &omega_joint_inv,
+                    &prior.inv,
                     n_eta,
                     n_iov,
                     n_occ,
@@ -496,23 +753,49 @@ pub fn run_importance_sampling(
                     }
                 }
 
+                // Adapt the proposal onto the posterior (#2653) when asked, then
+                // draw the readout from it. Either way the draws come from the
+                // E-step's sampler and per-draw scorer (#2627), against the joint
+                // prior and defensive component the E-step builds.
+                let (center, h_final) = if adapt_passes > 0 {
+                    let theta = &params.theta;
+                    let sigma = &params.sigma.values;
+                    let obs_nll = |b: &[f64], sc: &mut EventPkParams| {
+                        draw_obs_nll(model, subject, theta, sigma, b, None, sc)
+                    };
+                    adapt_proposal(
+                        &obs_nll,
+                        &DVector::from_row_slice(&mode_joint),
+                        &h_joint,
+                        &prior.inv,
+                        prior.log_det,
+                        n_b,
+                        pilot_k,
+                        nu,
+                        subj_seed,
+                        scratch,
+                        adapt_passes,
+                        prior.mixture.as_ref(),
+                        cancel,
+                    )
+                } else {
+                    (DVector::from_row_slice(&mode_joint), h_joint)
+                };
                 subject_is_estimate_joint(
                     model,
                     subject,
                     &params.theta,
                     &params.sigma.values,
-                    &mode_joint,
-                    &h_joint,
-                    &omega_joint_inv,
-                    log_det_omega_joint,
+                    center.as_slice(),
+                    &h_final,
+                    &prior.inv,
+                    prior.log_det,
                     n_b,
-                    n_eta,
-                    n_iov,
-                    n_occ,
                     k_samples,
                     nu,
                     subj_seed,
                     scratch,
+                    prior.mixture.as_ref(),
                 )
             } else {
                 // Non-IOV path: eta-only sampling
@@ -532,9 +815,9 @@ pub fn run_importance_sampling(
                 // draws routine and keep only its marginal-LL / ESS diagnostics.
                 // Fixed iscale=1.0, matching the non-RB branch below: this is the
                 // eval-only / final-marginal path (`imp_eval_only` and the
-                // post-convergence IS report), which intentionally does not
-                // retune the proposal so the reported metric stays reproducible
-                // and comparable run-to-run. Adaptive ISCALE for the RB path is
+                // post-convergence IS report). Its conditional PK proposal is
+                // well matched, so it takes the prior component of an adaptive
+                // evaluation but not the pilots. Adaptive ISCALE for the RB path is
                 // applied in the iterative MCEM E-step (`impmap.rs`) instead,
                 // where ESS quality actually drives the M-step (issue #406
                 // follow-up).
@@ -564,27 +847,40 @@ pub fn run_importance_sampling(
                                 false,
                                 defensive_alpha,
                             ) {
-                                let ess_fraction = rb.ess_fraction;
-                                let var_log_marginal = var_log_marginal_from_ess_fraction(
-                                    ess_fraction,
-                                    k_samples as f64,
+                                return SubjectIsOutput::new(
+                                    rb.log_marginal,
+                                    rb.ess_fraction,
+                                    k_samples,
                                 );
-                                return SubjectIsOutput {
-                                    log_marginal: rb.log_marginal,
-                                    var_log_marginal,
-                                    ess_fraction,
-                                };
                             }
                         }
                     }
                 }
-                subject_is_estimate(
+                let (center, h_final) = adapted_eta_proposal(
                     model,
                     subject,
                     &params.theta,
                     &params.sigma.values,
                     eta_hat,
                     &h_post,
+                    &omega_inv,
+                    log_det_omega,
+                    n_eta,
+                    pilot_k,
+                    nu,
+                    subj_seed,
+                    scratch,
+                    adapt_passes,
+                    defensive_mixture.as_ref(),
+                    cancel,
+                );
+                subject_is_estimate(
+                    model,
+                    subject,
+                    &params.theta,
+                    &params.sigma.values,
+                    &center,
+                    &h_final,
                     &omega_inv,
                     log_det_omega,
                     n_eta,
@@ -596,64 +892,23 @@ pub fn run_importance_sampling(
                     defensive_mixture.as_ref(),
                 )
             }
-        })
-        .collect();
+        });
 
     if crate::cancel::is_cancelled(&options.cancel) {
         return Err("cancelled by user".to_string());
     }
 
-    // Reduce across subjects.
-    let mut ll = 0.0_f64;
-    let mut var_ll = 0.0_f64;
-    let mut ess_fracs: Vec<f64> = Vec::with_capacity(n_subjects);
-    let mut low_ess: Vec<(String, f64)> = Vec::new();
-    for (i, out) in per_subject.iter().enumerate() {
-        ll += out.log_marginal;
-        var_ll += out.var_log_marginal;
-        ess_fracs.push(out.ess_fraction);
-        if out.ess_fraction < threshold {
-            low_ess.push((population.subjects[i].id.clone(), out.ess_fraction));
-        }
-    }
-    let minus2_ll = -2.0 * ll;
-    // Var(−2 LL) = 4 · Var(LL) = 4 · Σᵢ Var(log p̂(yᵢ)).
-    let mc_se = 2.0 * var_ll.max(0.0).sqrt();
-
-    ess_fracs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let ess_min = *ess_fracs.first().unwrap_or(&0.0);
-    let ess_median = if ess_fracs.is_empty() {
-        0.0
-    } else {
-        let mid = ess_fracs.len() / 2;
-        if ess_fracs.len().is_multiple_of(2) {
-            0.5 * (ess_fracs[mid - 1] + ess_fracs[mid])
-        } else {
-            ess_fracs[mid]
-        }
-    };
-
-    if options.verbose {
-        eprintln!(
-            "IS done. −2 log L = {:.4} ± {:.4} (ess_min/K = {:.3}, ess_med/K = {:.3}, low_ess = {})",
-            minus2_ll,
-            mc_se,
-            ess_min,
-            ess_median,
-            low_ess.len()
-        );
-    }
-
-    Ok(ImportanceSamplingResult {
-        minus2_log_likelihood: minus2_ll,
-        mc_standard_error: mc_se,
-        low_ess_subjects: low_ess,
-        n_samples: k_samples,
-        proposal_df: nu,
-        ess_min,
-        ess_median,
+    Ok(reduce_subjects(
+        "IS",
+        &per_subject,
+        population,
+        threshold,
+        options.verbose,
+        k_samples,
+        nu,
         kappa_treatment,
-    })
+        adapt_passes,
+    ))
 }
 
 /// Minimum class responsibility for a class's per-class ESS to count toward the
@@ -681,28 +936,21 @@ pub(crate) const MIX_ESS_PMIX_FLOOR: f64 = 1e-3;
 /// worker thread), so subject-level parallelism is preserved while the
 /// thread-local class index stays correct. IOV is not yet supported here.
 pub fn run_importance_sampling_mixture(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    options: &FitOptions,
+    model: &CompiledModel, population: &Population, params: &ModelParameters, options: &FitOptions,
 ) -> Result<ImportanceSamplingResult, String> {
     use crate::estimation::inner_optimizer::find_ebe;
     use crate::estimation::mixture::{class_params, combine_subject};
     use crate::parser::model_parser::{eval_mixing_log_probs, MixtureClassGuard};
 
-    let spec = model
-        .mixture
-        .as_ref()
-        .ok_or("run_importance_sampling_mixture on a non-mixture model")?;
+    let spec =
+        model.mixture.as_ref().ok_or("run_importance_sampling_mixture on a non-mixture model")?;
     if params.mixture.is_none() {
         return Err("IMP mixture objective requires params.mixture (per-class Ω/Σ)".to_string());
     }
     if model.n_kappa > 0 {
-        return Err(
-            "IMP objective evaluation for a mixture does not yet support inter-occasion \
+        return Err("IMP objective evaluation for a mixture does not yet support inter-occasion \
              variability (IOV); use FOCE/FOCEI for an IOV mixture (#985)"
-                .to_string(),
-        );
+            .to_string());
     }
     // Same two scope guards the single-population entry point applies (#992
     // review). With n_eta = 0 there is nothing to integrate — the class-
@@ -716,30 +964,29 @@ pub fn run_importance_sampling_mixture(
             .to_string());
     }
     if model.is_sde() {
-        return Err(
-            "Importance sampling is not yet supported for SDE / [diffusion] models. \
+        return Err("Importance sampling is not yet supported for SDE / [diffusion] models. \
              The EKF process-noise variance is not included in the IS observation likelihood, \
              so the marginal would be biased. Use FOCE / FOCEI for the Laplace OFV instead."
-                .to_string(),
-        );
+            .to_string());
     }
     let n_eta = model.n_eta;
     let k_samples = options.imp_samples;
     let nu = options.imp_proposal_df;
     let seed = options.imp_seed.unwrap_or(42);
     let threshold = options.imp_low_ess_threshold;
-    let defensive_alpha = options.imp_defensive_alpha;
+    let defensive_alpha = eval_defensive_alpha(options);
+    let adapt_passes = options.imp_adapt_passes;
     let cancel = &options.cancel;
     if k_samples < 2 {
         return Err(format!("IS: imp_samples must be >= 2, got {}", k_samples));
     }
-    if nu < 1.0 {
-        return Err(format!("IS: imp_proposal_df must be >= 1.0, got {}", nu));
+    if nu.is_nan() || nu < 1.0 {
+        return Err(format!("IS: imp_proposal_df must be >= 1.0 or `normal`, got {}", nu));
     }
     // Every class's Ω must admit a finite log-determinant before any sampling:
     // the single-population entry point rejects a degenerate Ω up front, and
-    // without the same check here a non-finite `log_det` flows into
-    // `subject_is_estimate` and yields a silently NaN/±inf marginal instead of a
+    // without the same check here a non-finite `log_det` flows into the
+    // per-class sampler and yields a silently NaN/±inf marginal instead of a
     // clear error (#992 review).
     if !params.omega.log_det.is_finite() {
         return Err("IS: Ω log-determinant is not finite — cannot evaluate η prior".into());
@@ -765,11 +1012,9 @@ pub fn run_importance_sampling_mixture(
         );
     }
 
-    let per_subject: Vec<SubjectIsOutput> = population
-        .subjects
-        .par_iter()
-        .enumerate()
-        .map_init(EventPkParams::default, |scratch, (i, subject)| {
+    let per_subject: Vec<SubjectIsOutput> =
+        crate::par::map_init(population.subjects.len(), EventPkParams::default, |scratch, i| {
+            let subject = &population.subjects[i];
             if crate::cancel::is_cancelled(cancel) {
                 return SubjectIsOutput::cancelled(subject.id.clone());
             }
@@ -805,16 +1050,32 @@ pub fn run_importance_sampling_mixture(
                     scratch,
                 );
                 let defensive = DefensiveMixture::new(&omega_inv, n_eta, defensive_alpha);
-                let subj_seed = seed
-                    .wrapping_add(i as u64)
-                    .wrapping_add((c as u64).wrapping_shl(40));
-                let out = subject_is_estimate(
+                let subj_seed = stream_seed(seed, &[i as u64, c as u64]);
+                let (center, h_final) = adapted_eta_proposal(
                     model,
                     subject,
                     &cp.theta,
                     &cp.sigma.values,
                     &ebe.eta,
                     &h_post,
+                    &omega_inv,
+                    cp.omega.log_det,
+                    n_eta,
+                    k_samples,
+                    nu,
+                    subj_seed,
+                    scratch,
+                    adapt_passes,
+                    defensive.as_ref(),
+                    cancel,
+                );
+                let out = subject_is_estimate(
+                    model,
+                    subject,
+                    &cp.theta,
+                    &cp.sigma.values,
+                    &center,
+                    &h_final,
                     &omega_inv,
                     cp.omega.log_det,
                     n_eta,
@@ -853,21 +1114,38 @@ pub fn run_importance_sampling_mixture(
                 // back to the worst class overall rather than claiming health.
                 ess_k.iter().copied().fold(f64::INFINITY, f64::min)
             };
-            SubjectIsOutput {
-                log_marginal,
-                var_log_marginal,
-                ess_fraction,
-            }
-        })
-        .collect();
+            SubjectIsOutput { log_marginal, var_log_marginal, ess_fraction }
+        });
 
     if crate::cancel::is_cancelled(&options.cancel) {
         return Err("cancelled by user".to_string());
     }
 
+    Ok(reduce_subjects(
+        "IS (mixture)",
+        &per_subject,
+        population,
+        threshold,
+        options.verbose,
+        k_samples,
+        nu,
+        KappaTreatment::NotApplicable,
+        adapt_passes,
+    ))
+}
+
+/// The population result from the per-subject IS outputs: `−2 log L` (the subjects' log
+/// marginals summed), its Monte-Carlo SE (`Var(−2 LL) = 4 · Var(LL) = 4 · Σᵢ Var(log p̂(yᵢ))`),
+/// the ESS/K minimum and median, and the subjects below `threshold` — printed under `label`
+/// when verbose.
+#[allow(clippy::too_many_arguments)]
+fn reduce_subjects(
+    label: &str, per_subject: &[SubjectIsOutput], population: &Population, threshold: f64,
+    verbose: bool, k_samples: usize, nu: f64, kappa_treatment: KappaTreatment, adapt_passes: usize,
+) -> ImportanceSamplingResult {
     let mut ll = 0.0_f64;
     let mut var_ll = 0.0_f64;
-    let mut ess_fracs: Vec<f64> = Vec::with_capacity(n_subjects);
+    let mut ess_fracs: Vec<f64> = Vec::with_capacity(per_subject.len());
     let mut low_ess: Vec<(String, f64)> = Vec::new();
     for (i, out) in per_subject.iter().enumerate() {
         ll += out.log_marginal;
@@ -879,8 +1157,7 @@ pub fn run_importance_sampling_mixture(
     }
     let minus2_ll = -2.0 * ll;
     let mc_se = 2.0 * var_ll.max(0.0).sqrt();
-
-    ess_fracs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    ess_fracs.cold_sort_by(&|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let ess_min = *ess_fracs.first().unwrap_or(&0.0);
     let ess_median = if ess_fracs.is_empty() {
         0.0
@@ -892,20 +1169,14 @@ pub fn run_importance_sampling_mixture(
             ess_fracs[mid]
         }
     };
-
-    if options.verbose {
+    if verbose {
         eprintln!(
-            "IS (mixture) done. −2 log L = {:.4} ± {:.4} (ess_min/K = {:.3}, ess_med/K = {:.3}, \
-             low_ess = {})",
-            minus2_ll,
-            mc_se,
-            ess_min,
-            ess_median,
+            "{label} done. −2 log L = {minus2_ll:.4} ± {mc_se:.4} (ess_min/K = {ess_min:.3}, \
+             ess_med/K = {ess_median:.3}, low_ess = {})",
             low_ess.len()
         );
     }
-
-    Ok(ImportanceSamplingResult {
+    ImportanceSamplingResult {
         minus2_log_likelihood: minus2_ll,
         mc_standard_error: mc_se,
         low_ess_subjects: low_ess,
@@ -913,8 +1184,9 @@ pub fn run_importance_sampling_mixture(
         proposal_df: nu,
         ess_min,
         ess_median,
-        kappa_treatment: KappaTreatment::NotApplicable,
-    })
+        kappa_treatment,
+        adapt_passes,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -933,154 +1205,62 @@ struct SubjectIsOutput {
 
 impl SubjectIsOutput {
     fn cancelled(_id: String) -> Self {
+        Self { log_marginal: 0.0, var_log_marginal: 0.0, ess_fraction: 0.0 }
+    }
+
+    /// A subject's marginal and ESS fraction, plus the Geweke MC variance of
+    /// `log p̂(yᵢ)` the population SE is built from.
+    fn new(log_marginal: f64, ess_fraction: f64, k_samples: usize) -> Self {
         Self {
-            log_marginal: 0.0,
-            var_log_marginal: 0.0,
-            ess_fraction: 0.0,
+            log_marginal,
+            var_log_marginal: var_log_marginal_from_ess_fraction(ess_fraction, k_samples as f64),
+            ess_fraction,
         }
     }
 }
 
+/// One subject's evaluation-only IS estimate: the marginal, its MC variance and the
+/// ESS fraction, from the same draws the MCEM E-step takes (`is_log_weights`,
+/// behind [`subject_is_draws`]).
+///
+/// This used to be a second copy of the sampler without the multivariate-normal
+/// branch, so `imp_eval_only` with `imp_proposal_df = normal` scored every draw
+/// with a `NaN` Student-t density at `ν = ∞` — one implementation now serves both.
+/// Pseudo-random only: the evaluator keeps its documented, seed-reproducible
+/// stream (`imp_sobol` does not apply to it).
 #[allow(clippy::too_many_arguments)]
 fn subject_is_estimate(
-    model: &CompiledModel,
-    subject: &Subject,
-    theta: &[f64],
-    sigma: &[f64],
-    eta_hat: &DVector<f64>,
-    h: &DMatrix<f64>,
-    omega_inv: &DMatrix<f64>,
-    log_det_omega: f64,
-    d: usize,
-    k_samples: usize,
-    nu: f64,
-    seed: u64,
-    scratch: &mut EventPkParams,
-    iscale: f64,
+    model: &CompiledModel, subject: &Subject, theta: &[f64], sigma: &[f64], eta_hat: &DVector<f64>,
+    h: &DMatrix<f64>, omega_inv: &DMatrix<f64>, log_det_omega: f64, d: usize, k_samples: usize,
+    nu: f64, seed: u64, scratch: &mut EventPkParams, iscale: f64,
     mixture: Option<&DefensiveMixture>,
 ) -> SubjectIsOutput {
-    let mut rng = StdRng::seed_from_u64(seed);
-
-    // Build proposal: t_ν(η̂, Σ) with Σ = (H + λI)⁻¹.
-    let proposal = match build_proposal(h, omega_inv, d) {
-        Some(p) => p,
-        None => {
-            // Even the omega-scale fallback failed (n_eta = 0?). Treat as a
-            // degenerate proposal with all weight at the prior mode.
-            return SubjectIsOutput {
-                log_marginal: 0.0,
-                var_log_marginal: 0.0,
-                ess_fraction: 0.0,
-            };
-        }
-    };
-
-    // Defensive-mixture component q_broad = N(0, Ω); see `subject_is_draws` and
-    // issue #528. `mixture == None` reproduces the single-proposal estimator
-    // exactly. The broad component is built once by the caller and shared.
-
-    let chi_sq = ChiSquared::new(nu).expect("ChiSquared requires nu > 0; checked by caller");
-
-    // Constant pieces of log q (Student-t) and log p_η (Gaussian) pulled out
-    // of the per-sample loop. ISCALE adjusts the proposal: Σ_prop = iscale² · Σ.
-    let half_d = 0.5 * d as f64;
-    let iscale_log_adj = -(d as f64) * iscale.ln();
-    let inv_iscale_sq = 1.0 / (iscale * iscale);
-    let log_t_const = student_t_gamma_ratio(nu, d) - half_d * (nu * std::f64::consts::PI).ln()
-        + 0.5 * proposal.log_det_inv_scale
-        + iscale_log_adj;
-    let log_p_eta_const = -half_d * TWO_PI.ln() - 0.5 * log_det_omega;
-
-    // Preallocate every per-sample buffer once. With K typically in the
-    // thousands per subject and n_subjects in the hundreds, repeated
-    // allocation of `z`, `eta_sample`, `diff` and the implicit `DVector`
-    // for the prior quadratic form would dominate the inner loop.
-    let mut log_w: Vec<f64> = Vec::with_capacity(k_samples);
-    let mut z = vec![0.0_f64; d];
-    let mut eta_sample = vec![0.0_f64; d];
-    let mut diff = vec![0.0_f64; d];
-
-    for sample_idx in 0..k_samples {
-        match draw_inputs(
-            sample_idx,
-            None,
-            mixture,
-            Some(&chi_sq),
-            nu,
-            &mut rng,
-            &mut z,
-        ) {
-            // Defensive draw η ~ N(0, Ω): centred at the prior mean (0), not η̂.
-            DrawInputs::Broad => mixture
-                .expect("mixture set when from_broad")
-                .broad_from_z(&z, &mut eta_sample),
-            // η = η̂ + iscale·sqrt(ν/c) · L_Σ z, via the precomputed factor.
-            DrawInputs::Narrow { t_scale } => {
-                proposal.apply_l_sigma(&z, &mut eta_sample, t_scale * iscale);
-                for (j, e) in eta_sample.iter_mut().enumerate() {
-                    *e += eta_hat[j];
-                }
-            }
-        }
-
-        let obs_nll = obs_nll_subject_into(
+    let obs_nll = |eta: &[f64], scratch: &mut EventPkParams| {
+        obs_nll_subject_into(
             model,
             subject,
             theta,
             sigma,
             model.residual_cov_theta(theta),
-            &eta_sample,
+            eta,
             scratch,
-        );
-        let log_p_y = -obs_nll;
-
-        // log p(η | θ): multivariate-normal quadratic form `η' Ω⁻¹ η`,
-        // computed allocation-free on slices. For d ≈ 2–10 the O(d²) double
-        // loop is far cheaper than building a `DVector` and a fresh
-        // `omega_inv * eta` allocation per sample.
-        let mut quad_form = 0.0_f64;
-        for i in 0..d {
-            let mut row = 0.0_f64;
-            for j in 0..d {
-                row += omega_inv[(i, j)] * eta_sample[j];
-            }
-            quad_form += row * eta_sample[i];
-        }
-        let log_p_eta = log_p_eta_const - 0.5 * quad_form;
-
-        // log q(η): multivariate t at (η̂, iscale²·Σ, ν).
-        for (k, d_slot) in diff.iter_mut().enumerate() {
-            *d_slot = eta_sample[k] - eta_hat[k];
-        }
-        let mahal = proposal.mahalanobis(&diff);
-        let log_q_narrow =
-            log_t_const - 0.5 * (nu + d as f64) * (1.0 + inv_iscale_sq * mahal / nu).ln();
-        // Defensive mixture q = (1−α)·q_narrow + α·N(0,Ω); the broad component's
-        // log-density is the prior `log_p_eta`. Scored for every sample.
-        let log_q = match mixture {
-            Some(m) => m.log_q(log_q_narrow, log_p_eta),
-            None => log_q_narrow,
-        };
-
-        log_w.push(log_p_y + log_p_eta - log_q);
-    }
-
-    // logsumexp + ESS.
-    let (lse, weights_norm) = logsumexp_with_normalised(&log_w);
-    let log_marginal = lse - (k_samples as f64).ln();
-    let ess = ess_from_weights(&weights_norm);
-    let ess_fraction = ess / (k_samples as f64);
-
-    // Asymptotic variance of log p̂(yᵢ) for a self-normalised IS estimator:
-    //   Var(log p̂) ≈ (K · Σ wₖ² − 1) / K = (1/ESS_fraction − 1) / K
-    // (Geweke 1989; equivalent to the standard "1/ESS − 1/K" relation.)
-    let var_log_marginal = var_log_marginal_from_ess_fraction(ess_fraction, k_samples as f64);
-
-    SubjectIsOutput {
-        log_marginal,
-        var_log_marginal,
-        ess_fraction,
-    }
+        )
+    };
+    subject_is_marginal_with(
+        &obs_nll,
+        eta_hat,
+        h,
+        omega_inv,
+        log_det_omega,
+        d,
+        k_samples,
+        nu,
+        seed,
+        scratch,
+        iscale,
+        false,
+        mixture,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1187,11 +1367,7 @@ pub(crate) fn frem_pk_cov_partition(fc: &FremConfig, n_eta: usize) -> (Vec<usize
 /// subject, or when any covariate has more than one pseudo-obs row (→ caller
 /// falls back to full-dimensional IS).
 pub(crate) fn subject_frem_partition(
-    subject: &Subject,
-    theta: &[f64],
-    fc: &FremConfig,
-    pk_idx: &[usize],
-    cov_idx: &[usize],
+    subject: &Subject, theta: &[f64], fc: &FremConfig, pk_idx: &[usize], cov_idx: &[usize],
 ) -> Option<(Vec<usize>, Vec<usize>, Vec<f64>)> {
     // eta_idx → (fremtype, theta_idx)
     let mut eta_to_ft: std::collections::HashMap<usize, (u16, usize)> =
@@ -1259,25 +1435,10 @@ fn submatrix(m: &DMatrix<f64>, rows: &[usize], cols: &[usize]) -> DMatrix<f64> {
 /// degenerate (caller then falls back to the full-dimensional [`subject_is_draws`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn subject_is_draws_frem_rb(
-    model: &CompiledModel,
-    subject: &Subject,
-    theta: &[f64],
-    sigma: &[f64],
-    eta_hat: &DVector<f64>,
-    h_post: &DMatrix<f64>,
-    omega_inv: &DMatrix<f64>,
-    omega_matrix: &DMatrix<f64>,
-    pk_idx: &[usize],
-    cov_idx: &[usize],
-    d: &[f64],
-    n_eta: usize,
-    k_samples: usize,
-    nu: f64,
-    seed: u64,
-    scratch: &mut EventPkParams,
-    iscale: f64,
-    use_sobol: bool,
-    defensive_alpha: f64,
+    model: &CompiledModel, subject: &Subject, theta: &[f64], sigma: &[f64], eta_hat: &DVector<f64>,
+    h_post: &DMatrix<f64>, omega_inv: &DMatrix<f64>, omega_matrix: &DMatrix<f64>, pk_idx: &[usize],
+    cov_idx: &[usize], d: &[f64], n_eta: usize, k_samples: usize, nu: f64, seed: u64,
+    scratch: &mut EventPkParams, iscale: f64, use_sobol: bool, defensive_alpha: f64,
 ) -> Option<SubjectDraws> {
     let np = pk_idx.len();
     let nc = cov_idx.len();
@@ -1285,7 +1446,6 @@ pub(crate) fn subject_is_draws_frem_rb(
         return None;
     }
     let fc = model.frem_config.as_ref()?;
-    let mvn = !nu.is_finite();
     let mut rng = StdRng::seed_from_u64(seed);
 
     // Conditional PK prior: precision P_pp, mean μ = −P_pp⁻¹ P_pc d.
@@ -1345,18 +1505,14 @@ pub(crate) fn subject_is_draws_frem_rb(
     let log_prior_const = -half_np * TWO_PI.ln() + 0.5 * logdet_p_pp;
     let iscale_log_adj = -(np as f64) * iscale.ln();
     let inv_iscale_sq = 1.0 / (iscale * iscale);
-    let log_q_const = if mvn {
-        -half_np * TWO_PI.ln() + 0.5 * proposal.log_det_inv_scale + iscale_log_adj
-    } else {
+    let log_q_const = if nu.is_finite() {
         student_t_gamma_ratio(nu, np) + 0.5 * proposal.log_det_inv_scale + iscale_log_adj
             - half_np * (nu * std::f64::consts::PI).ln()
+    } else {
+        mvn_log_q_const(np, proposal.log_det_inv_scale, iscale_log_adj)
     };
 
-    let chi_sq = if mvn {
-        None
-    } else {
-        Some(ChiSquared::new(nu).expect("ChiSquared requires nu > 0; checked by caller"))
-    };
+    let chi_sq = proposal_chi_sq(nu);
     let qmc = use_sobol.then(|| sobol_qmc_draws(np, k_samples, seed, nu, mixture.is_some()));
 
     let mut log_w: Vec<f64> = Vec::with_capacity(k_samples);
@@ -1428,11 +1584,7 @@ pub(crate) fn subject_is_draws_frem_rb(
             *dq = eta_p[j] - eta_hat_pk[j];
         }
         let mahal = proposal.mahalanobis(&diff_q);
-        let log_q_narrow = if mvn {
-            log_q_const - 0.5 * inv_iscale_sq * mahal
-        } else {
-            log_q_const - 0.5 * (nu + np as f64) * (1.0 + inv_iscale_sq * mahal / nu).ln()
-        };
+        let log_q_narrow = narrow_log_q(log_q_const, inv_iscale_sq * mahal, nu, np);
         // Mixture denominator q = (1−α)·q_narrow + α·q_cond_prior; the broad
         // component's log-density is the conditional prior `log_prior`.
         let log_q = match mixture.as_ref() {
@@ -1488,14 +1640,7 @@ pub(crate) fn subject_is_draws_frem_rb(
         }
     }
 
-    Some(SubjectDraws {
-        log_marginal,
-        ess_fraction,
-        etas,
-        weights,
-        mean,
-        second_moment,
-    })
+    Some(SubjectDraws { log_marginal, ess_fraction, etas, weights, mean, second_moment })
 }
 
 /// Draw `K` importance samples for one subject from a proposal centered at the
@@ -1504,8 +1649,9 @@ pub(crate) fn subject_is_draws_frem_rb(
 /// moment for the IMPMAP M-step.
 ///
 /// `nu = f64::INFINITY` selects a multivariate-normal proposal (NONMEM IMPMAP
-/// default); a finite `nu ≥ 1` selects a multivariate Student-t. The marginal-LL
-/// and weight math is otherwise identical to [`subject_is_estimate`].
+/// default); a finite `nu ≥ 1` selects a multivariate Student-t. The draws and
+/// weights are the evaluator's too (`is_log_weights`), so the marginal-LL and
+/// ESS match an `imp_eval_only` readout from the same proposal and seed.
 ///
 /// `iscale` scales the proposal standard deviation: Σ_prop = iscale² · H⁻¹.
 /// Use 1.0 for unscaled (default). NONMEM ISCALE range is typically [0.1, 10.0].
@@ -1515,25 +1661,13 @@ pub(crate) fn subject_is_draws_frem_rb(
 /// MVN or Student-t proposal, with or without the defensive mixture (#1965).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn subject_is_draws(
-    model: &CompiledModel,
-    subject: &Subject,
-    theta: &[f64],
-    sigma: &[f64],
-    eta_hat: &DVector<f64>,
-    h: &DMatrix<f64>,
-    omega_inv: &DMatrix<f64>,
-    log_det_omega: f64,
-    d: usize,
-    k_samples: usize,
-    nu: f64,
-    seed: u64,
-    scratch: &mut EventPkParams,
-    iscale: f64,
-    use_sobol: bool,
-    mixture: Option<&DefensiveMixture>,
+    model: &CompiledModel, subject: &Subject, theta: &[f64], sigma: &[f64], eta_hat: &DVector<f64>,
+    h: &DMatrix<f64>, omega_inv: &DMatrix<f64>, log_det_omega: f64, d: usize, k_samples: usize,
+    nu: f64, seed: u64, scratch: &mut EventPkParams, iscale: f64, use_sobol: bool,
+    mixture: Option<&DefensiveMixture>, schedule: Option<&EventSchedule>,
 ) -> SubjectDraws {
     let obs_nll = |eta: &[f64], scratch: &mut EventPkParams| {
-        obs_nll_subject_into(
+        obs_nll_subject_into_with_schedule(
             model,
             subject,
             theta,
@@ -1541,6 +1675,7 @@ pub(crate) fn subject_is_draws(
             model.residual_cov_theta(theta),
             eta,
             scratch,
+            schedule,
         )
     };
     subject_is_draws_with(
@@ -1565,43 +1700,25 @@ pub(crate) fn subject_is_draws(
 /// `[η, κ₁..κ_K]` of an IOV subject (the IMP/IMPMAP E-step, #2301).
 pub(crate) type SampleObsNll<'a> = dyn Fn(&[f64], &mut EventPkParams) -> f64 + 'a;
 
-/// [`subject_is_draws`] with the per-sample observation NLL supplied by the
-/// caller, so the same proposal, weighting and moment code serves the η-only
-/// and the joint (η, κ) sampling of an IOV subject (#2301). `omega_inv` /
-/// `log_det_omega` are the prior of the whole `d`-vector being sampled, and so
-/// is the defensive `mixture`'s broad component.
+/// Draw `K` importance samples for one subject and return their log importance
+/// weights `log p(y|b) + log p(b) − log q(b)`, in draw order. The one sampler
+/// behind both the MCEM E-step ([`subject_is_draws_with`]) and the
+/// evaluation-only readout ([`subject_is_marginal_with`]). `keep` receives each
+/// sampled vector when the caller needs them (the E-step's moments); the
+/// evaluator passes `None` and the draw buffer is reused. `None` when no
+/// proposal can be built: `d == 0` (every caller refuses `n_eta == 0` first), or
+/// neither the posterior precision nor the prior precision `Ω⁻¹` it falls back
+/// to has a Cholesky factor.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn subject_is_draws_with(
-    obs_nll: &SampleObsNll<'_>,
-    eta_hat: &DVector<f64>,
-    h: &DMatrix<f64>,
-    omega_inv: &DMatrix<f64>,
-    log_det_omega: f64,
-    d: usize,
-    k_samples: usize,
-    nu: f64,
-    seed: u64,
-    scratch: &mut EventPkParams,
-    iscale: f64,
-    use_sobol: bool,
-    mixture: Option<&DefensiveMixture>,
-) -> SubjectDraws {
-    let mvn = !nu.is_finite();
+fn is_log_weights(
+    obs_nll: &SampleObsNll<'_>, eta_hat: &DVector<f64>, h: &DMatrix<f64>, omega_inv: &DMatrix<f64>,
+    log_det_omega: f64, d: usize, k_samples: usize, nu: f64, seed: u64,
+    scratch: &mut EventPkParams, iscale: f64, use_sobol: bool, mixture: Option<&DefensiveMixture>,
+    mut keep: Option<&mut Vec<f64>>,
+) -> Option<Vec<f64>> {
     let mut rng = StdRng::seed_from_u64(seed);
 
-    let proposal = match build_proposal(h, omega_inv, d) {
-        Some(p) => p,
-        None => {
-            return SubjectDraws {
-                log_marginal: 0.0,
-                ess_fraction: 0.0,
-                etas: Vec::new(),
-                weights: Vec::new(),
-                mean: vec![0.0; d],
-                second_moment: DMatrix::zeros(d, d),
-            };
-        }
-    };
+    let proposal = build_proposal(h, omega_inv, d)?;
 
     // Defensive-mixture component q_broad = N(0, Ω) (issue #528). Drawing an
     // `alpha` fraction of samples from the prior — and scoring every sample
@@ -1619,12 +1736,7 @@ pub(crate) fn subject_is_draws_with(
     // so the α fraction is stratified across the point set rather than broken
     // out of it.
 
-    // Student-t scale mixing variable; unused for the MVN branch.
-    let chi_sq = if mvn {
-        None
-    } else {
-        Some(ChiSquared::new(nu).expect("ChiSquared requires nu > 0; checked by caller"))
-    };
+    let chi_sq = proposal_chi_sq(nu);
 
     let half_d = 0.5 * d as f64;
     let log_p_eta_const = -half_d * TWO_PI.ln() - 0.5 * log_det_omega;
@@ -1635,15 +1747,15 @@ pub(crate) fn subject_is_draws_with(
     // Student-t: Γ-ratio + ½log|Σ⁻¹| − d·log(iscale) − d/2·log(ν·π).
     let iscale_log_adj = -(d as f64) * iscale.ln();
     let inv_iscale_sq = 1.0 / (iscale * iscale);
-    let log_q_const = if mvn {
-        -half_d * TWO_PI.ln() + 0.5 * proposal.log_det_inv_scale + iscale_log_adj
-    } else {
+    let log_q_const = if nu.is_finite() {
         student_t_gamma_ratio(nu, d) + 0.5 * proposal.log_det_inv_scale + iscale_log_adj
             - half_d * (nu * std::f64::consts::PI).ln()
+    } else {
+        mvn_log_q_const(d, proposal.log_det_inv_scale, iscale_log_adj)
     };
 
     let mut log_w: Vec<f64> = Vec::with_capacity(k_samples);
-    let mut etas: Vec<Vec<f64>> = Vec::with_capacity(k_samples);
+    let mut eta_sample = vec![0.0_f64; d];
     let mut z = vec![0.0_f64; d];
     let mut diff = vec![0.0_f64; d];
 
@@ -1652,20 +1764,12 @@ pub(crate) fn subject_is_draws_with(
     let qmc = use_sobol.then(|| sobol_qmc_draws(d, k_samples, seed, nu, mixture.is_some()));
 
     for sample_idx in 0..k_samples {
-        let mut eta_sample = vec![0.0_f64; d];
-        match draw_inputs(
-            sample_idx,
-            qmc.as_ref(),
-            mixture,
-            chi_sq.as_ref(),
-            nu,
-            &mut rng,
-            &mut z,
-        ) {
+        match draw_inputs(sample_idx, qmc.as_ref(), mixture, chi_sq.as_ref(), nu, &mut rng, &mut z)
+        {
             // Defensive draw η ~ N(0, Ω): centred at the prior mean (0), not η̂.
-            DrawInputs::Broad => mixture
-                .expect("mixture set when from_broad")
-                .broad_from_z(&z, &mut eta_sample),
+            DrawInputs::Broad => {
+                mixture.expect("mixture set when from_broad").broad_from_z(&z, &mut eta_sample)
+            }
             DrawInputs::Narrow { t_scale } => {
                 proposal.apply_l_sigma(&z, &mut eta_sample, t_scale * iscale);
                 for (j, e) in eta_sample.iter_mut().enumerate() {
@@ -1690,11 +1794,7 @@ pub(crate) fn subject_is_draws_with(
             *d_slot = eta_sample[k] - eta_hat[k];
         }
         let mahal = proposal.mahalanobis(&diff);
-        let log_q_narrow = if mvn {
-            log_q_const - 0.5 * inv_iscale_sq * mahal
-        } else {
-            log_q_const - 0.5 * (nu + d as f64) * (1.0 + inv_iscale_sq * mahal / nu).ln()
-        };
+        let log_q_narrow = narrow_log_q(log_q_const, inv_iscale_sq * mahal, nu, d);
         // Mixture denominator: q = (1−α)·q_narrow + α·q_broad, with the broad
         // component's log-density equal to the Gaussian prior `log_p_eta`
         // (q_broad = N(0,Ω)). Evaluated for every sample (balance heuristic),
@@ -1705,18 +1805,68 @@ pub(crate) fn subject_is_draws_with(
         };
 
         log_w.push(log_p_y + log_p_eta - log_q);
-        etas.push(eta_sample);
+        if let Some(etas) = keep.as_deref_mut() {
+            etas.extend_from_slice(&eta_sample);
+        }
     }
+
+    Some(log_w)
+}
+
+/// [`subject_is_draws`] with the per-sample observation NLL supplied by the
+/// caller, so the same proposal, weighting and moment code serves the η-only
+/// and the joint (η, κ) sampling of an IOV subject (#2301). `omega_inv` /
+/// `log_det_omega` are the prior of the whole `d`-vector being sampled, and so
+/// is the defensive `mixture`'s broad component.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn subject_is_draws_with(
+    obs_nll: &SampleObsNll<'_>, eta_hat: &DVector<f64>, h: &DMatrix<f64>, omega_inv: &DMatrix<f64>,
+    log_det_omega: f64, d: usize, k_samples: usize, nu: f64, seed: u64,
+    scratch: &mut EventPkParams, iscale: f64, use_sobol: bool, mixture: Option<&DefensiveMixture>,
+) -> SubjectDraws {
+    let mut flat: Vec<f64> = Vec::with_capacity(k_samples * d);
+    let Some(log_w) = is_log_weights(
+        obs_nll,
+        eta_hat,
+        h,
+        omega_inv,
+        log_det_omega,
+        d,
+        k_samples,
+        nu,
+        seed,
+        scratch,
+        iscale,
+        use_sobol,
+        mixture,
+        Some(&mut flat),
+    ) else {
+        return SubjectDraws {
+            log_marginal: 0.0,
+            ess_fraction: 0.0,
+            etas: Vec::new(),
+            weights: Vec::new(),
+            mean: vec![0.0; d],
+            second_moment: DMatrix::zeros(d, d),
+        };
+    };
 
     let (lse, weights) = logsumexp_with_normalised(&log_w);
     let log_marginal = lse - (k_samples as f64).ln();
     let ess = ess_from_weights(&weights);
     let ess_fraction = ess / (k_samples as f64);
+    let (mean, second_moment) = weighted_moments(&weights, &flat, d);
+    let etas: Vec<Vec<f64>> = flat.chunks_exact(d).map(<[f64]>::to_vec).collect();
 
-    // Weighted first and second moments Σₖ w̃ₖ ηₖ and Σₖ w̃ₖ ηₖ ηₖᵀ.
+    SubjectDraws { log_marginal, ess_fraction, etas, weights, mean, second_moment }
+}
+
+/// Weighted first and second moments `Σₖ w̃ₖ ηₖ` and `Σₖ w̃ₖ ηₖ ηₖᵀ` of draws stored flat,
+/// `d` per sample.
+fn weighted_moments(weights: &[f64], flat: &[f64], d: usize) -> (Vec<f64>, DMatrix<f64>) {
     let mut mean = vec![0.0_f64; d];
     let mut second_moment = DMatrix::<f64>::zeros(d, d);
-    for (w, eta) in weights.iter().zip(etas.iter()) {
+    for (w, eta) in weights.iter().zip(flat.chunks_exact(d)) {
         for i in 0..d {
             mean[i] += w * eta[i];
             for j in 0..d {
@@ -1724,15 +1874,44 @@ pub(crate) fn subject_is_draws_with(
             }
         }
     }
+    (mean, second_moment)
+}
 
-    SubjectDraws {
-        log_marginal,
-        ess_fraction,
-        etas,
-        weights,
-        mean,
-        second_moment,
-    }
+/// The evaluation-only readout of [`subject_is_draws_with`]'s draws: the same
+/// samples and weights, so the same marginal and ESS bit for bit, without
+/// retaining the draws or forming the moments the M-step needs.
+#[allow(clippy::too_many_arguments)]
+fn subject_is_marginal_with(
+    obs_nll: &SampleObsNll<'_>, eta_hat: &DVector<f64>, h: &DMatrix<f64>, omega_inv: &DMatrix<f64>,
+    log_det_omega: f64, d: usize, k_samples: usize, nu: f64, seed: u64,
+    scratch: &mut EventPkParams, iscale: f64, use_sobol: bool, mixture: Option<&DefensiveMixture>,
+) -> SubjectIsOutput {
+    let Some(log_w) = is_log_weights(
+        obs_nll,
+        eta_hat,
+        h,
+        omega_inv,
+        log_det_omega,
+        d,
+        k_samples,
+        nu,
+        seed,
+        scratch,
+        iscale,
+        use_sobol,
+        mixture,
+        None,
+    ) else {
+        // No proposal (see `is_log_weights`): report the subject as collapsed —
+        // ESS 0 and the finite-but-inflated variance of a zero-ESS subject.
+        return SubjectIsOutput::new(0.0, 0.0, k_samples);
+    };
+    let (lse, weights) = logsumexp_with_normalised(&log_w);
+    SubjectIsOutput::new(
+        lse - (k_samples as f64).ln(),
+        ess_from_weights(&weights) / (k_samples as f64),
+        k_samples,
+    )
 }
 
 /// Shared grid-search core for a per-subject ISCALE pilot search. Tries a grid
@@ -1742,10 +1921,7 @@ pub(crate) fn subject_is_draws_with(
 /// draw (e.g. a non-PD proposal) — that scale is skipped, not treated as best.
 /// Returns 1.0 if ISCALE is disabled (`iscale_min >= iscale_max`, or both == 1.0).
 fn iscale_pilot_grid_search(
-    iscale_min: f64,
-    iscale_max: f64,
-    seed: u64,
-    mut pilot_ess: impl FnMut(f64, u64) -> Option<f64>,
+    iscale_min: f64, iscale_max: f64, seed: u64, mut pilot_ess: impl FnMut(f64, u64) -> Option<f64>,
 ) -> f64 {
     if iscale_min >= iscale_max || (iscale_min == 1.0 && iscale_max == 1.0) {
         return 1.0;
@@ -1760,9 +1936,7 @@ fn iscale_pilot_grid_search(
         let frac = g as f64 / (N_GRID - 1) as f64;
         let scale = (log_min + frac * (log_max - log_min)).exp();
         // Use a different seed per scale to avoid correlations
-        let pilot_seed = seed
-            .wrapping_add(0x4953_4341_4C45_0000u64)
-            .wrapping_add(g as u64);
+        let pilot_seed = stream_seed(seed, &[0x4953_4341_4C45_0000u64, g as u64]);
         if let Some(ess) = pilot_ess(scale, pilot_seed) {
             if ess > best_ess {
                 best_ess = ess;
@@ -1780,23 +1954,13 @@ fn iscale_pilot_grid_search(
 /// Returns 1.0 if ISCALE is disabled (min >= max or both == 1.0).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn find_optimal_iscale(
-    model: &CompiledModel,
-    subject: &Subject,
-    theta: &[f64],
-    sigma: &[f64],
-    eta_hat: &DVector<f64>,
-    h: &DMatrix<f64>,
-    omega_inv: &DMatrix<f64>,
-    log_det_omega: f64,
-    d: usize,
-    nu: f64,
-    seed: u64,
-    scratch: &mut EventPkParams,
-    iscale_min: f64,
-    iscale_max: f64,
+    model: &CompiledModel, subject: &Subject, theta: &[f64], sigma: &[f64], eta_hat: &DVector<f64>,
+    h: &DMatrix<f64>, omega_inv: &DMatrix<f64>, log_det_omega: f64, d: usize, nu: f64, seed: u64,
+    scratch: &mut EventPkParams, iscale_min: f64, iscale_max: f64,
+    schedule: Option<&EventSchedule>,
 ) -> f64 {
     let obs_nll = |eta: &[f64], scratch: &mut EventPkParams| {
-        obs_nll_subject_into(
+        obs_nll_subject_into_with_schedule(
             model,
             subject,
             theta,
@@ -1804,6 +1968,7 @@ pub(crate) fn find_optimal_iscale(
             model.residual_cov_theta(theta),
             eta,
             scratch,
+            schedule,
         )
     };
     find_optimal_iscale_with(
@@ -1826,16 +1991,8 @@ pub(crate) fn find_optimal_iscale(
 /// proposal is tuned on the joint ESS (#2301).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn find_optimal_iscale_with(
-    obs_nll: &SampleObsNll<'_>,
-    eta_hat: &DVector<f64>,
-    h: &DMatrix<f64>,
-    omega_inv: &DMatrix<f64>,
-    log_det_omega: f64,
-    d: usize,
-    nu: f64,
-    seed: u64,
-    scratch: &mut EventPkParams,
-    iscale_min: f64,
+    obs_nll: &SampleObsNll<'_>, eta_hat: &DVector<f64>, h: &DMatrix<f64>, omega_inv: &DMatrix<f64>,
+    log_det_omega: f64, d: usize, nu: f64, seed: u64, scratch: &mut EventPkParams, iscale_min: f64,
     iscale_max: f64,
 ) -> f64 {
     const N_PILOT: usize = 50;
@@ -1870,23 +2027,10 @@ pub(crate) fn find_optimal_iscale_with(
 /// reduced-dimension (PK-only) ESS instead of the full-dimensional one.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn find_optimal_iscale_frem_rb(
-    model: &CompiledModel,
-    subject: &Subject,
-    theta: &[f64],
-    sigma: &[f64],
-    eta_hat: &DVector<f64>,
-    h_post: &DMatrix<f64>,
-    omega_inv: &DMatrix<f64>,
-    omega_matrix: &DMatrix<f64>,
-    pk_idx: &[usize],
-    cov_idx: &[usize],
-    d: &[f64],
-    n_eta: usize,
-    nu: f64,
-    seed: u64,
-    scratch: &mut EventPkParams,
-    iscale_min: f64,
-    iscale_max: f64,
+    model: &CompiledModel, subject: &Subject, theta: &[f64], sigma: &[f64], eta_hat: &DVector<f64>,
+    h_post: &DMatrix<f64>, omega_inv: &DMatrix<f64>, omega_matrix: &DMatrix<f64>, pk_idx: &[usize],
+    cov_idx: &[usize], d: &[f64], n_eta: usize, nu: f64, seed: u64, scratch: &mut EventPkParams,
+    iscale_min: f64, iscale_max: f64,
 ) -> f64 {
     const N_PILOT: usize = 50;
     iscale_pilot_grid_search(iscale_min, iscale_max, seed, |scale, pilot_seed| {
@@ -1941,17 +2085,9 @@ fn kappa_fd_forced() -> bool {
 /// Jacobian of predictions w.r.t. b.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_joint_posterior_hessian(
-    model: &CompiledModel,
-    subject: &Subject,
-    theta: &[f64],
-    eta_hat: &DVector<f64>,
-    kappas: &[DVector<f64>],
-    sigma: &[f64],
-    jacobian_eta: &DMatrix<f64>,
-    omega_joint_inv: &DMatrix<f64>,
-    n_eta: usize,
-    n_iov: usize,
-    n_occ: usize,
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta_hat: &DVector<f64>,
+    kappas: &[DVector<f64>], sigma: &[f64], jacobian_eta: &DMatrix<f64>,
+    omega_joint_inv: &DMatrix<f64>, n_eta: usize, n_iov: usize, n_occ: usize,
     _scratch: &mut EventPkParams,
 ) -> DMatrix<f64> {
     let n_obs = subject.observations.len();
@@ -2007,11 +2143,8 @@ pub(crate) fn compute_joint_posterior_hessian(
     // search differentiates (`exact_kappa_jacobian`: its κ lanes only, the same layout
     // `kappa_offset` indexes).
     // The central difference over `predict_iov` remains where the recorders decline.
-    let stacked: Vec<f64> = eta_hat
-        .iter()
-        .chain(kappas.iter().flat_map(|k| k.iter()))
-        .copied()
-        .collect();
+    let stacked: Vec<f64> =
+        eta_hat.iter().chain(kappas.iter().flat_map(|k| k.iter())).copied().collect();
     let exact = if kappa_fd_forced() {
         None
     } else {
@@ -2082,156 +2215,46 @@ pub(crate) fn compute_joint_posterior_hessian(
 
 /// Build the joint prior precision matrix (block-diagonal: Omega_bsv^{-1} + K copies of Omega_iov^{-1}).
 pub(crate) fn build_joint_omega_inv(
-    omega_inv: &DMatrix<f64>,
-    omega_iov_inv: &DMatrix<f64>,
-    n_eta: usize,
-    n_iov: usize,
+    omega_inv: &DMatrix<f64>, omega_iov_inv: &DMatrix<f64>, n_eta: usize, n_iov: usize,
     n_occ: usize,
 ) -> DMatrix<f64> {
     debug_assert_eq!((omega_inv.nrows(), omega_iov_inv.nrows()), (n_eta, n_iov));
     crate::stats::stacked_layout::block_diag_stack(omega_inv, omega_iov_inv, n_occ)
 }
 
-/// Joint (eta, kappa) IS estimate for IOV models.
+/// Joint (η, κ) IS estimate for an IOV subject: the stacked `[η, κ₁..κ_K]` is
+/// sampled and scored exactly as the IMP/IMPMAP E-step does it (#2301) — the same
+/// draws (`is_log_weights`, behind [`subject_is_draws_with`]) and the same per-sample observation NLL
+/// (`impmap::draw_obs_nll`, i.e. `obs_nll_subject_into_iov`).
+///
+/// It used to inline its own copy of that NLL, which had drifted: no FREM
+/// covariate-σ override, no non-Gaussian (TTE / binary / categorical) data term,
+/// no multivariate-normal proposal and no defensive mixture. An `imp_eval_only`
+/// readout then scored a different likelihood than the one IMP/IMPMAP estimate.
 #[allow(clippy::too_many_arguments)]
 fn subject_is_estimate_joint(
-    model: &CompiledModel,
-    subject: &Subject,
-    theta: &[f64],
-    sigma: &[f64],
-    mode_joint: &[f64],
-    h_joint: &DMatrix<f64>,
-    omega_joint_inv: &DMatrix<f64>,
-    log_det_omega_joint: f64,
-    n_b: usize,
-    n_eta: usize,
-    n_iov: usize,
-    n_occ: usize,
-    k_samples: usize,
-    nu: f64,
-    seed: u64,
-    _scratch: &mut EventPkParams,
+    model: &CompiledModel, subject: &Subject, theta: &[f64], sigma: &[f64], mode_joint: &[f64],
+    h_joint: &DMatrix<f64>, omega_joint_inv: &DMatrix<f64>, log_det_omega_joint: f64, n_b: usize,
+    k_samples: usize, nu: f64, seed: u64, scratch: &mut EventPkParams,
+    mixture: Option<&DefensiveMixture>,
 ) -> SubjectIsOutput {
-    let mut rng = StdRng::seed_from_u64(seed);
-
-    // Build joint proposal
-    let proposal = match build_proposal(h_joint, omega_joint_inv, n_b) {
-        Some(p) => p,
-        None => {
-            return SubjectIsOutput {
-                log_marginal: 0.0,
-                var_log_marginal: 0.0,
-                ess_fraction: 0.0,
-            };
-        }
-    };
-
-    let normal = StandardNormal;
-    let chi_sq = ChiSquared::new(nu).expect("ChiSquared requires nu > 0; checked by caller");
-
-    let half_d = 0.5 * n_b as f64;
-    let log_t_const = student_t_gamma_ratio(nu, n_b) - half_d * (nu * std::f64::consts::PI).ln()
-        + 0.5 * proposal.log_det_inv_scale;
-    let log_p_joint_const = -half_d * TWO_PI.ln() - 0.5 * log_det_omega_joint;
-
-    let mut log_w: Vec<f64> = Vec::with_capacity(k_samples);
-    let mut z = vec![0.0_f64; n_b];
-    let mut sample_joint = vec![0.0_f64; n_b];
-    let mut diff = vec![0.0_f64; n_b];
-    // Reused across draws: overwriting in place avoids K allocations of the
-    // outer `Vec` plus its per-occasion κ vectors (a hot-loop allocator cost
-    // at K in the thousands).
-    let mut kappas_sampled: Vec<Vec<f64>> = (0..n_occ).map(|_| vec![0.0_f64; n_iov]).collect();
-    // #484/#1029: per-observation residual-magnitude multiplier. η-independent
-    // (θ / covariates / TIME only), so it is hoisted out of the draw loop and
-    // shared by every importance sample.
-    let ruv_mult = model.ruv_obs_mult(subject, theta);
-
-    for _ in 0..k_samples {
-        // Draw from joint proposal
-        for zi in z.iter_mut() {
-            *zi = normal.sample(&mut rng);
-        }
-        let c: f64 = chi_sq.sample(&mut rng).max(1e-300);
-        let scale = (nu / c).sqrt();
-        proposal.apply_l_sigma(&z, &mut sample_joint, scale);
-        for (j, e) in sample_joint.iter_mut().enumerate() {
-            *e += mode_joint[j];
-        }
-
-        // Split into eta and kappa parts (κ buffer reused across draws).
-        let eta_sample = &sample_joint[..n_eta];
-        for (k, kappa_occ) in kappas_sampled.iter_mut().enumerate() {
-            let start = kappa_offset(n_eta, n_iov, k);
-            kappa_occ.copy_from_slice(&sample_joint[start..start + n_iov]);
-        }
-
-        // Compute obs NLL with sampled eta and kappa using predict_iov
-        let ipreds = predict_iov(model, subject, theta, eta_sample, &kappas_sampled);
-
-        let m3 = matches!(model.bloq_in_force(), BloqMethod::M3);
-        // IIV on residual error (#409): scale by exp(2·η_ruv) for this draw's eta.
-        let ruv_scale = model.residual_var_scale(eta_sample);
-        // #658: per-observation residual endpoint keys (covariate selector or CMT).
-        let err_keys = model.error_spec.obs_keys(subject);
-        let mut obs_nll = 0.0_f64;
-        for (j, (&y, &f)) in subject.observations.iter().zip(ipreds.iter()).enumerate() {
-            let v = crate::stats::residual_error::guard_variance(
-                model.residual_variance_at_scaled(
-                    err_keys[j],
-                    f,
-                    sigma,
-                    ruv_mult.as_ref().map(|m| m[j].as_slice()),
-                ) * ruv_scale,
-            );
-            let cens = subject.cens.get(j).copied().unwrap_or(0);
-            if m3 && cens != 0 {
-                obs_nll += -m3_logcdf(y, f, v.sqrt(), cens);
-            } else {
-                obs_nll += 0.5 * (v.ln() + (y - f).powi(2) / v);
-            }
-        }
-        // #2440: the prediction is unfloored, so a NaN prediction makes a NaN NLL —
-        // map it to the 1e20 sentinel so the draw gets zero weight, not a NaN one.
-        if !obs_nll.is_finite() {
-            obs_nll = SUBJECT_SENTINEL_NLL;
-        }
-        let log_p_y = -obs_nll;
-
-        // Compute joint prior: eta' Omega^{-1} eta + sum_k kappa_k' Omega_iov^{-1} kappa_k
-        let mut quad_form = 0.0_f64;
-        for i in 0..n_b {
-            let mut row = 0.0_f64;
-            for j in 0..n_b {
-                row += omega_joint_inv[(i, j)] * sample_joint[j];
-            }
-            quad_form += row * sample_joint[i];
-        }
-        let log_p_joint = log_p_joint_const - 0.5 * quad_form;
-
-        // Compute proposal log-density
-        for (k, d_slot) in diff.iter_mut().enumerate() {
-            *d_slot = sample_joint[k] - mode_joint[k];
-        }
-        let mahal = proposal.mahalanobis(&diff);
-        let log_q = log_t_const - 0.5 * (nu + n_b as f64) * (1.0 + mahal / nu).ln();
-
-        log_w.push(log_p_y + log_p_joint - log_q);
-    }
-
-    // logsumexp + ESS
-    let (lse, weights_norm) = logsumexp_with_normalised(&log_w);
-    let log_marginal = lse - (k_samples as f64).ln();
-    let ess = ess_from_weights(&weights_norm);
-    let ess_fraction = ess / (k_samples as f64);
-
-    let var_log_marginal = var_log_marginal_from_ess_fraction(ess_fraction, k_samples as f64);
-
-    SubjectIsOutput {
-        log_marginal,
-        var_log_marginal,
-        ess_fraction,
-    }
+    let obs_nll =
+        |b: &[f64], sc: &mut EventPkParams| draw_obs_nll(model, subject, theta, sigma, b, None, sc);
+    subject_is_marginal_with(
+        &obs_nll,
+        &DVector::from_column_slice(mode_joint),
+        h_joint,
+        omega_joint_inv,
+        log_det_omega_joint,
+        n_b,
+        k_samples,
+        nu,
+        seed,
+        scratch,
+        1.0,
+        false,
+        mixture,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2264,11 +2287,7 @@ impl Proposal {
         }
         let l = h.clone().cholesky()?.l();
         let log_det = 2.0 * (0..d).map(|i| l[(i, i)].ln()).sum::<f64>();
-        Some(Proposal {
-            chol_h: l,
-            log_det_inv_scale: log_det,
-            d,
-        })
+        Some(Proposal { chol_h: l, log_det_inv_scale: log_det, d })
     }
 
     /// Apply `scale · L_Σ z` into `out`, where `L_Σ` is the Cholesky factor of
@@ -2323,9 +2342,7 @@ impl Proposal {
 ///
 /// Returns `None` only when `d == 0`.
 pub(crate) fn build_proposal(
-    h: &DMatrix<f64>,
-    omega_inv: &DMatrix<f64>,
-    d: usize,
+    h: &DMatrix<f64>, omega_inv: &DMatrix<f64>, d: usize,
 ) -> Option<Proposal> {
     if d == 0 {
         return None;
@@ -2359,8 +2376,8 @@ fn build_broad_proposal(omega_inv: &DMatrix<f64>, d: usize) -> Option<Proposal> 
 /// Defensive-mixture proposal component and precomputed log-mixing weights
 /// (issue #528). The proposal is `q = (1−α)·q_narrow + α·q_broad`; this struct
 /// owns the broad covering component `q_broad` and the per-component log-weights
-/// so the math lives in **one** place shared by `subject_is_estimate` and
-/// `subject_is_draws` (rather than being copy-pasted into each).
+/// so the math lives in **one** place shared by the sampler `is_log_weights`
+/// (the E-step's and the evaluator's) and the FREM Rao-Blackwell draws.
 ///
 /// `q_broad` depends only on Ω (not on the subject), so the caller builds this
 /// **once** before the parallel subject loop and shares it read-only across
@@ -2385,24 +2402,14 @@ impl DefensiveMixture {
             return None;
         }
         let broad = build_broad_proposal(omega_inv, d)?;
-        Some(Self {
-            broad,
-            alpha,
-            ln_alpha: alpha.ln(),
-            ln_one_minus_alpha: (1.0 - alpha).ln(),
-        })
+        Some(Self { broad, alpha, ln_alpha: alpha.ln(), ln_one_minus_alpha: (1.0 - alpha).ln() })
     }
 
     /// Build a defensive component from a pre-factored broad proposal (used by the
     /// FREM Rao-Blackwell path, whose covering distribution is the conditional PK
     /// prior `N(μ, P_pp⁻¹)` rather than `N(0, Ω)`).
     fn from_proposal(broad: Proposal, alpha: f64) -> Self {
-        Self {
-            broad,
-            alpha,
-            ln_alpha: alpha.ln(),
-            ln_one_minus_alpha: (1.0 - alpha).ln(),
-        }
+        Self { broad, alpha, ln_alpha: alpha.ln(), ln_one_minus_alpha: (1.0 - alpha).ln() }
     }
 
     /// Decide whether this draw comes from the broad component. Consumes exactly
@@ -2431,10 +2438,7 @@ impl DefensiveMixture {
     /// Gaussian prior for the `N(0,Ω)` component, or the conditional prior for the
     /// FREM RB component).
     fn log_q(&self, log_q_narrow: f64, log_q_broad: f64) -> f64 {
-        logsumexp2(
-            self.ln_one_minus_alpha + log_q_narrow,
-            self.ln_alpha + log_q_broad,
-        )
+        logsumexp2(self.ln_one_minus_alpha + log_q_narrow, self.ln_alpha + log_q_broad)
     }
 }
 
@@ -2444,16 +2448,43 @@ impl DefensiveMixture {
 
 /// Student-t proposal log-normaliser Γ-ratio: `ln Γ((ν+d)/2) − ln Γ(ν/2)`.
 ///
-/// This is the leftmost sub-expression of every Student-t log-q constant in
-/// this module (`subject_is_estimate`, `subject_is_draws`,
-/// `subject_is_draws_frem_rb`, `subject_is_estimate_joint`). Only the Γ-ratio
-/// is shared: the surrounding `−½d·ln(νπ)`, `½·log|Σ⁻¹|` and `−d·ln(iscale)`
-/// terms are summed in site-specific orders, so folding them in here would
-/// reorder the floating-point reduction. Callers append those terms in their
-/// own order, keeping each constant bit-identical to the pre-refactor code.
+/// This is the leftmost sub-expression of the Student-t log-q constant in its
+/// two callers, `is_log_weights` and `subject_is_draws_frem_rb`. Only the
+/// Γ-ratio is shared: the surrounding `−½d·ln(νπ)`, `½·log|Σ⁻¹|` and
+/// `−d·ln(iscale)` terms are summed in each caller's own order, and folding them
+/// in here would reorder that floating-point reduction.
 #[inline]
 fn student_t_gamma_ratio(nu: f64, d: usize) -> f64 {
     ln_gamma(0.5 * (nu + d as f64)) - ln_gamma(0.5 * nu)
+}
+
+/// The χ²_ν scale-mixing variable of a Student-t proposal, or `None` for the
+/// multivariate normal that `ν = ∞` selects (#2651). Every sampler in this module
+/// takes its mixing variable from here, so none can build a χ² at `ν = ∞`.
+fn proposal_chi_sq(nu: f64) -> Option<ChiSquared<f64>> {
+    nu.is_finite()
+        .then(|| ChiSquared::new(nu).expect("ChiSquared requires nu > 0; checked by caller"))
+}
+
+/// `log q` constant of the `ν = ∞` proposal in `d` dimensions:
+/// `−d/2·log(2π) + ½·log|Σ⁻¹|` plus the ISCALE adjustment. The Student-t
+/// constant has no such shared form (see [`student_t_gamma_ratio`]) and is `∞ − ∞`
+/// at `ν = ∞`, so the two must never be mixed.
+#[inline]
+fn mvn_log_q_const(d: usize, log_det_inv_scale: f64, iscale_log_adj: f64) -> f64 {
+    -0.5 * d as f64 * TWO_PI.ln() + 0.5 * log_det_inv_scale + iscale_log_adj
+}
+
+/// `log q` of one draw under the narrow proposal, from its constant and its
+/// squared Mahalanobis distance `mahal` in the proposal's own (ISCALE-applied)
+/// metric: the multivariate-t kernel for finite `ν`, its `ν → ∞` limit otherwise.
+#[inline]
+fn narrow_log_q(log_q_const: f64, mahal: f64, nu: f64, d: usize) -> f64 {
+    if nu.is_finite() {
+        log_q_const - 0.5 * (nu + d as f64) * (1.0 + mahal / nu).ln()
+    } else {
+        log_q_const - 0.5 * mahal
+    }
 }
 
 /// Asymptotic variance of `log p̂(yᵢ)` for a self-normalised IS estimator:
@@ -2477,15 +2508,8 @@ fn var_log_marginal_from_ess_fraction(ess_fraction: f64, k: f64) -> f64 {
 /// — it's the Laplace covariance's inverse.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_posterior_hessian(
-    model: &CompiledModel,
-    subject: &Subject,
-    theta: &[f64],
-    eta_hat: &DVector<f64>,
-    sigma: &[f64],
-    jacobian: &DMatrix<f64>,
-    omega_inv: &DMatrix<f64>,
-    n_eta: usize,
-    scratch: &mut EventPkParams,
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta_hat: &DVector<f64>, sigma: &[f64],
+    jacobian: &DMatrix<f64>, omega_inv: &DMatrix<f64>, n_eta: usize, scratch: &mut EventPkParams,
 ) -> DMatrix<f64> {
     let n_obs = subject.observations.len();
     if n_obs == 0 {
@@ -2498,9 +2522,8 @@ pub(crate) fn compute_posterior_hessian(
     // `H_post = Ω⁻¹ + Jᵀ R⁻¹ J`, so the Student-t proposal reflects the correlated
     // posterior shape (a diagonal-R proposal still yields correct importance
     // weights — those use the dense data term — but inflates the weight variance /
-    // lowers ESS). block_sigma is rejected with FREM and iiv_on_ruv, so no R
-    // overrides or residual-eta curvature apply. A non-PD R falls through to the
-    // diagonal approximation below.
+    // lowers ESS). block_sigma is rejected with FREM, so no R overrides apply. A non-PD
+    // R falls through to the diagonal approximation below.
     // #484/#1029: the per-observation magnitude multiplier rides the sigma
     // loadings, so the proposal precision is built from the same `R` the
     // importance weights score against.
@@ -2519,9 +2542,21 @@ pub(crate) fn compute_posterior_hessian(
             model.residual_cov_theta(theta),
             ruv_mult.as_deref(),
         );
+        // IIV on residual error (#2656): `R = exp(2·η̂_ruv)·R₀`, so the mode's precision
+        // reads the subject's own residual scale, and η_ruv — whose Jacobian column is
+        // zero — gets the curvature of `½·exp(−2η)·rᵀR₀⁻¹r`, which is `2·rᵀR⁻¹r`.
+        let r = r * model.residual_var_scale(eta_hat.as_slice());
         if let Some(chol) = r.cholesky() {
             let r_inv = chol.inverse();
-            return omega_inv + jacobian.transpose() * &r_inv * jacobian;
+            let mut h_post = omega_inv + jacobian.transpose() * &r_inv * jacobian;
+            if let Some(k) = model.residual_error_eta.filter(|&k| k < n_eta) {
+                let res = DVector::from_iterator(
+                    n_obs,
+                    subject.observations.iter().zip(ipreds.iter()).map(|(&y, &f)| y - f),
+                );
+                h_post[(k, k)] += 2.0 * res.dot(&chol.solve(&res));
+            }
+            return h_post;
         }
     }
     let mut r_diag = crate::stats::residual_error::compute_r_diag_maybe_scaled(
@@ -2578,12 +2613,8 @@ pub(crate) fn compute_posterior_hessian(
 /// diagonal η_ruv couplings are left at the Gauss-Newton level (zero), matching
 /// how the structural-eta block already drops `∂R/∂η` cross terms.
 fn add_ruv_posterior_curvature(
-    h_post: &mut DMatrix<f64>,
-    model: &CompiledModel,
-    subject: &Subject,
-    ipreds: &[f64],
-    r_diag: &[f64],
-    n_eta: usize,
+    h_post: &mut DMatrix<f64>, model: &CompiledModel, subject: &Subject, ipreds: &[f64],
+    r_diag: &[f64], n_eta: usize,
 ) {
     let Some(k) = model.residual_error_eta else {
         return;
@@ -2611,6 +2642,73 @@ fn add_ruv_posterior_curvature(
 mod tests {
     use super::*;
 
+    /// #2656: the dense proposal precision under `iiv_on_ruv`. At ρ = 0 the dense `R` is
+    /// the diagonal one, so a model with a free ρ at 0 must return what the same model with
+    /// no `correlation` line returns from the diagonal branch, whose `exp(2η̂_ruv)` scale and
+    /// `η_ruv` curvature are the reference. And ρ ≠ 0 must then move it.
+    #[test]
+    fn the_dense_proposal_carries_the_residual_scale_and_curvature() {
+        let dir = format!("{}/nonmem_anchor/iiv_ruv_dense", env!("CARGO_MANIFEST_DIR"));
+        let src = std::fs::read_to_string(format!("{dir}/triple.ferx")).unwrap();
+        let free = |rho: &str| src.replace("theta RHO(0.5, -0.9, 0.99) FIX", rho);
+        let load = |text: &str| {
+            let parsed = crate::parser::model_parser::parse_full_model(text).unwrap();
+            let (pop, _) = crate::api::read_population_for(
+                &parsed.model,
+                &parsed.covariate_decls,
+                &format!("{dir}/triple.csv"),
+                None,
+                None,
+                None,
+                &parsed.column_map,
+            )
+            .unwrap();
+            let mut s = pop.subjects[0].clone();
+            s.obs_rgroup = crate::stats::residual_error::residual_groups(&parsed.model, &s);
+            (parsed.model, s)
+        };
+        let precision =
+            |model: &CompiledModel, s: &Subject| {
+                let p = &model.default_params;
+                let n_obs = s.observations.len();
+                let jac = DMatrix::from_fn(n_obs, 3, |j, k| {
+                    if k == 2 {
+                        0.0
+                    } else {
+                        0.4 + 0.1 * (j + k) as f64
+                    }
+                });
+                compute_posterior_hessian(
+                    model,
+                    s,
+                    &p.theta,
+                    &DVector::from_vec(vec![0.1, -0.05, 0.6]),
+                    &p.sigma.values,
+                    &jac,
+                    &p.omega.inv,
+                    3,
+                    &mut EventPkParams::default(),
+                )
+            };
+        let (dense, s_dense) = load(&free("theta RHO(0.0, -0.9, 0.99)"));
+        assert!(dense.residual_is_dense());
+        let diagonal_src = free("theta RHO(0.0, -0.9, 0.99) FIX");
+        let (diagonal, s_diag) = load(&diagonal_src);
+        assert!(!diagonal.residual_is_dense(), "`FIX` 0 drops the line");
+        let (h_dense, h_diag) = (precision(&dense, &s_dense), precision(&diagonal, &s_diag));
+        let gap = (&h_dense - &h_diag).abs().max();
+        eprintln!("ρ = 0 dense vs diagonal proposal: {gap:.3e}");
+        assert!(gap.is_finite() && gap < 1e-9 * h_diag.abs().max(), "{gap:e}");
+        // Both halves are live: the scale on the structural block, the curvature on `η_ruv`.
+        assert!(h_diag[(0, 0)] > 2.0 * dense.default_params.omega.inv[(0, 0)]);
+        assert!(h_diag[(2, 2)] > 1.5 * dense.default_params.omega.inv[(2, 2)]);
+
+        let (correlated, s_corr) = load(&src);
+        assert!(correlated.residual_is_dense());
+        let moved = (&precision(&correlated, &s_corr) - &h_diag).abs().max();
+        assert!(moved > 1e-3 * h_diag.abs().max(), "{moved:e}");
+    }
+
     /// The κ columns of the joint IS proposal's `J` are exact (the stacked recording),
     /// replacing `2·K·n_κ` `predict_iov` solves: against the forced central difference the
     /// joint posterior Hessian agrees to the quotient's accuracy, the η block is untouched
@@ -2632,9 +2730,8 @@ mod tests {
             let n_occ = crate::stats::likelihood::iov_occasion_groups(s).len();
             let n_b = crate::stats::stacked_layout::stacked_width(n_eta, n_iov, n_occ);
             let eta = DVector::from_element(n_eta, 0.05);
-            let kappas: Vec<DVector<f64>> = (0..n_occ)
-                .map(|k| DVector::from_element(n_iov, 0.02 * (k as f64 + 1.0)))
-                .collect();
+            let kappas: Vec<DVector<f64>> =
+                (0..n_occ).map(|k| DVector::from_element(n_iov, 0.02 * (k as f64 + 1.0))).collect();
             let jac_eta = DMatrix::from_element(s.observations.len(), n_eta, 0.3);
             let prior = DMatrix::identity(n_b, n_b);
             let mut scratch = EventPkParams::default();
@@ -2686,37 +2783,18 @@ mod tests {
     #[test]
     fn ruv_posterior_curvature_adds_data_term_and_skips_frem() {
         use crate::types::{DoseEvent, GradientMethod, Subject};
-        use std::collections::HashMap;
 
         let mut subject = Subject {
-            obs_rgroup: Vec::new(),
             id: "1".into(),
             doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
             obs_times: vec![1.0, 2.0, 3.0],
-            obs_raw_times: Vec::new(),
             observations: vec![10.0, 8.0, 0.0],
             obs_cmts: vec![1; 3],
-            covariates: HashMap::new(),
-            dose_covariates: Vec::new(),
-            obs_covariates: Vec::new(),
-            pk_only_times: Vec::new(),
-            pk_only_raw_times: Vec::new(),
-            reset_period_times: Vec::new(),
-            pk_only_covariates: Vec::new(),
-            reset_times: Vec::new(),
-            reset_covariates: Vec::new(),
             cens: vec![0; 3],
             occasions: vec![1, 1, 1],
-            obs_l2: Vec::new(),
-            dose_occasions: Vec::new(),
-            reset_occasions: Vec::new(),
-            pk_only_occasions: Vec::new(),
             // 3rd row is a FREM covariate pseudo-observation.
             fremtype: vec![0, 0, 5],
-            obs_records: vec![],
-            endpoint_covariates: Vec::new(),
-            filled_cells: Vec::new(),
-            simulated_mixnum: None,
+            ..Default::default()
         };
         let ipreds = vec![9.0, 7.0, 99.0];
         let r_diag = vec![4.0, 2.0, 1.0];
@@ -2728,10 +2806,7 @@ mod tests {
         model.residual_error_eta = None;
         let mut h = DMatrix::<f64>::zeros(n_eta, n_eta);
         add_ruv_posterior_curvature(&mut h, &model, &subject, &ipreds, &r_diag, n_eta);
-        assert!(
-            h.iter().all(|&v| v == 0.0),
-            "no residual eta must be a no-op"
-        );
+        assert!(h.iter().all(|&v| v == 0.0), "no residual eta must be a no-op");
 
         // η_ruv at index 1: diagonal gains Σ 2·res²/R over PK rows only.
         // 2·(10−9)²/4 + 2·(8−7)²/2 = 0.5 + 1.0 = 1.5 (FREM row 3 excluded).
@@ -2745,10 +2820,7 @@ mod tests {
         let mut h2 = DMatrix::<f64>::zeros(n_eta, n_eta);
         model.residual_error_eta = Some(5);
         add_ruv_posterior_curvature(&mut h2, &model, &subject, &ipreds, &r_diag, n_eta);
-        assert!(
-            h2.iter().all(|&v| v == 0.0),
-            "out-of-range k must be a no-op"
-        );
+        assert!(h2.iter().all(|&v| v == 0.0), "out-of-range k must be a no-op");
 
         // Including a FREM row only (no PK rows) yields zero curvature.
         subject.fremtype = vec![1, 1, 1];
@@ -2800,10 +2872,7 @@ mod tests {
         assert!((logsumexp2(f64::NEG_INFINITY, 5.0) - 5.0).abs() < 1e-12);
         assert!((logsumexp2(5.0, f64::NEG_INFINITY) - 5.0).abs() < 1e-12);
         // Both degenerate → −∞ (no NaN).
-        assert_eq!(
-            logsumexp2(f64::NEG_INFINITY, f64::NEG_INFINITY),
-            f64::NEG_INFINITY
-        );
+        assert_eq!(logsumexp2(f64::NEG_INFINITY, f64::NEG_INFINITY), f64::NEG_INFINITY);
         // Stable for large magnitudes (no overflow).
         let big = logsumexp2(1000.0, 1001.0);
         assert!((big - (1001.0 + (1.0 + (-1.0_f64).exp()).ln())).abs() < 1e-9);
@@ -2908,13 +2977,19 @@ mod tests {
     }
 
     #[test]
-    fn build_proposal_falls_back_when_h_is_singular() {
-        // H = zero matrix — not positive-definite even with default jitter.
-        // Fallback uses Ω⁻¹'s Cholesky.
-        let h = DMatrix::zeros(2, 2);
-        let omega_inv = DMatrix::from_row_slice(2, 2, &[1.0, 0.0, 0.0, 1.0]);
-        let p = build_proposal(&h, &omega_inv, 2);
-        assert!(p.is_some(), "fallback to Ω-scale proposal should succeed");
+    fn build_proposal_falls_back_when_h_is_indefinite() {
+        // Only a matrix the jitter cannot rescue reaches Ω: Σ = Ω, so log|Σ⁻¹| = log 36.
+        // A singular PSD H is not one. Its zero curvature jitters to 1e−10, which
+        // factorises (#2538 pins that branch for AGQ, tape included), so a caller that
+        // wants Ω must not signal it with a zero matrix (#2650).
+        let h = DMatrix::from_row_slice(2, 2, &[1.0, 0.0, 0.0, -1.0]);
+        let omega_inv = DMatrix::from_row_slice(2, 2, &[4.0, 0.0, 0.0, 9.0]);
+        let p = build_proposal(&h, &omega_inv, 2).expect("Ω-scale fallback");
+        assert!(
+            (p.log_det_inv_scale - 36.0_f64.ln()).abs() < 1e-9,
+            "log|Σ⁻¹| = {}",
+            p.log_det_inv_scale
+        );
     }
 
     #[test]
@@ -3016,10 +3091,7 @@ mod tests {
         let mut map = std::collections::HashMap::new();
         map.insert(100u16, (5usize, 1usize)); // cov eta at index 1
         map.insert(200u16, (6usize, 3usize)); // cov eta at index 3
-        let fc = FremConfig {
-            fremtype_to_indices: map,
-            covariate_sigma_index: 0,
-        };
+        let fc = FremConfig { fremtype_to_indices: map, covariate_sigma_index: 0 };
         let (pk, cov) = frem_pk_cov_partition(&fc, 4);
         assert_eq!(pk, vec![0, 2]);
         assert_eq!(cov, vec![1, 3]);
@@ -3027,35 +3099,7 @@ mod tests {
 
     /// Build a Subject carrying only the fields `subject_frem_partition` reads.
     fn frem_subject(fremtype: Vec<u16>, observations: Vec<f64>) -> Subject {
-        Subject {
-            obs_rgroup: Vec::new(),
-            id: "t".into(),
-            doses: Vec::new(),
-            obs_times: Vec::new(),
-            obs_raw_times: Vec::new(),
-            observations,
-            obs_cmts: Vec::new(),
-            covariates: std::collections::HashMap::new(),
-            dose_covariates: Vec::new(),
-            obs_covariates: Vec::new(),
-            pk_only_times: Vec::new(),
-            pk_only_raw_times: Vec::new(),
-            reset_period_times: Vec::new(),
-            pk_only_covariates: Vec::new(),
-            reset_times: Vec::new(),
-            reset_covariates: Vec::new(),
-            cens: Vec::new(),
-            occasions: Vec::new(),
-            obs_l2: Vec::new(),
-            dose_occasions: Vec::new(),
-            reset_occasions: Vec::new(),
-            pk_only_occasions: Vec::new(),
-            fremtype,
-            obs_records: Vec::new(),
-            endpoint_covariates: Vec::new(),
-            filled_cells: Vec::new(),
-            simulated_mixnum: None,
-        }
+        Subject { id: "t".into(), observations, fremtype, ..Default::default() }
     }
 
     #[test]
@@ -3063,10 +3107,7 @@ mod tests {
         // One eta (idx 1) mapped to FREMTYPE 100; pk = {0}, cov = {1}.
         let mut map = std::collections::HashMap::new();
         map.insert(100u16, (0usize, 1usize)); // (theta_idx, eta_idx)
-        let fc = FremConfig {
-            fremtype_to_indices: map,
-            covariate_sigma_index: 0,
-        };
+        let fc = FremConfig { fremtype_to_indices: map, covariate_sigma_index: 0 };
         let theta = [0.0_f64];
         // Single covariate row → RB split is exact → Some.
         let single = frem_subject(vec![0, 100], vec![5.0, 1.2]);
@@ -3110,10 +3151,7 @@ mod tests {
         for i in 0..2 {
             assert!((mu_prec[i] - mu_cov[i]).abs() < 1e-10, "mu[{i}]");
             for j in 0..2 {
-                assert!(
-                    (sigma_prec[(i, j)] - sigma_cov[(i, j)]).abs() < 1e-10,
-                    "sigma[{i},{j}]"
-                );
+                assert!((sigma_prec[(i, j)] - sigma_cov[(i, j)]).abs() < 1e-10, "sigma[{i},{j}]");
             }
         }
     }
@@ -3204,6 +3242,26 @@ mod tests {
         assert_eq!(old, new);
     }
 
+    /// [`sobol_directions`]' routing: [`SOBOL_MIN_DIMS`] is the `minimal()` table's size, a
+    /// dimension above it gets the full table (at 101 and at [`SOBOL_MAX_DIMS`]), and once the
+    /// full table exists a small dimension reads it too. The tables' agreement on their shared
+    /// rows is `standard_sobol_table_extends_the_minimal_one`'s. Mutations: `SOBOL_MIN_DIMS =
+    /// 128` -> the `max_dims` pin fails; routing on `SOBOL_MAX_DIMS` -> dims 101 and 1000 get 100 rows;
+    /// dropping the `DIRS.get()` early return -> the small dimensions read the small table.
+    #[test]
+    fn sobol_directions_routes_by_the_minimal_tables_size() {
+        use sobol::{params::JoeKuoD6, SobolParams};
+        assert_eq!(JoeKuoD6::minimal().max_dims(), SOBOL_MIN_DIMS);
+        for dim in [SOBOL_MIN_DIMS + 1, SOBOL_MAX_DIMS] {
+            assert_eq!(sobol_directions(dim).len(), SOBOL_MAX_DIMS, "dim {dim}");
+        }
+        // The full table now exists: every dimension reads it.
+        let full = sobol_directions(SOBOL_MAX_DIMS);
+        for dim in [1, SOBOL_MIN_DIMS] {
+            assert!(std::ptr::eq(sobol_directions(dim), full), "dim {dim}");
+        }
+    }
+
     /// The defining property of Owen's nested scramble: points that share their
     /// first `t` binary digits still share `t` digits after scrambling, and the
     /// scramble permutes the 2ᵗ prefixes (a bijection at every depth). A
@@ -3220,11 +3278,7 @@ mod tests {
                     let x = (prefix << shift) | (rng.random::<u32>() >> t);
                     let y = (prefix << shift) | (rng.random::<u32>() >> t);
                     let (sx, sy) = (owen_scramble_u32(x, seed), owen_scramble_u32(y, seed));
-                    assert_eq!(
-                        sx >> shift,
-                        sy >> shift,
-                        "seed {seed:#x}, t {t}: not nested"
-                    );
+                    assert_eq!(sx >> shift, sy >> shift, "seed {seed:#x}, t {t}: not nested");
                     let p = (sx >> shift) as usize;
                     assert!(!seen[p], "seed {seed:#x}, t {t}: prefixes collide");
                     seen[p] = true;
@@ -3254,9 +3308,8 @@ mod tests {
             }
         }
         // Full width: 2¹⁶ distinct inputs give 2¹⁶ distinct outputs.
-        let mut out: Vec<u32> = (0..1u32 << 16)
-            .map(|i| owen_scramble_u32(i.wrapping_mul(0x9E37_79B9), 7))
-            .collect();
+        let mut out: Vec<u32> =
+            (0..1u32 << 16).map(|i| owen_scramble_u32(i.wrapping_mul(0x9E37_79B9), 7)).collect();
         out.sort_unstable();
         out.dedup();
         assert_eq!(out.len(), 1 << 16, "scramble collides at full width");
@@ -3266,11 +3319,7 @@ mod tests {
         let mut distinct = keys.clone();
         distinct.sort_unstable();
         distinct.dedup();
-        assert_eq!(
-            distinct.len(),
-            SOBOL_MAX_DIMS,
-            "coordinates share a scramble key"
-        );
+        assert_eq!(distinct.len(), SOBOL_MAX_DIMS, "coordinates share a scramble key");
         let other = owen_coordinate_seeds(SOBOL_MAX_DIMS, 2);
         assert!(keys.iter().zip(&other).all(|(a, b)| a != b));
         assert_eq!(owen_coordinate_seeds(3, 1)[..], keys[..3]);
@@ -3293,12 +3342,7 @@ mod tests {
             let shift: Vec<f64> = (0..d).map(|_| rng.random::<f64>()).collect();
             Sobol::<f64>::new(d, sobol_params())
                 .take(k)
-                .map(|p| {
-                    p.iter()
-                        .zip(shift.iter())
-                        .map(|(&u, &s)| (u + s) % 1.0)
-                        .collect()
-                })
+                .map(|p| p.iter().zip(shift.iter()).map(|(&u, &s)| (u + s) % 1.0).collect())
                 .collect()
         };
         let rmse = |k: usize, pts: &dyn Fn(usize, u64) -> Vec<Vec<f64>>| -> f64 {
@@ -3321,10 +3365,7 @@ mod tests {
         assert!([o256, o1024, s256, s1024].iter().all(|v| v.is_finite()));
         // 10.8× and 16.7× measured; 4× bounds.
         assert!(o256 * 4.0 < s256, "K=256: Owen {o256:e} vs shift {s256:e}");
-        assert!(
-            o1024 * 4.0 < s1024,
-            "K=1024: Owen {o1024:e} vs shift {s1024:e}"
-        );
+        assert!(o1024 * 4.0 < s1024, "K=1024: Owen {o1024:e} vs shift {s1024:e}");
         // Rate over the 4× step in K: Owen measured 6.9× (K^−1.39), the shift
         // 4.5× (K^−1.08); 5.5× sits between them.
         assert!(o256 / o1024 > 5.5, "Owen rate: {o256:e} → {o1024:e}");
@@ -3341,12 +3382,9 @@ mod tests {
         let omega_inv = DMatrix::from_diagonal(&DVector::from_vec(vec![4.0, 9.0, 1.0]));
         let mix = DefensiveMixture::new(&omega_inv, 3, 0.3).expect("PD Ω⁻¹ → mixture");
         let d = 3;
-        for (nu, with_mix) in [
-            (f64::INFINITY, false),
-            (5.0, false),
-            (f64::INFINITY, true),
-            (5.0, true),
-        ] {
+        for (nu, with_mix) in
+            [(f64::INFINITY, false), (5.0, false), (f64::INFINITY, true), (5.0, true)]
+        {
             let chi = nu.is_finite().then(|| ChiSquared::new(nu).unwrap());
             let mixture = with_mix.then_some(&mix);
             let mut rng = StdRng::seed_from_u64(99);
@@ -3382,11 +3420,7 @@ mod tests {
                 }
             }
             // Both components were exercised whenever the mixture is on.
-            assert_eq!(
-                n_broad > 0,
-                with_mix,
-                "nu={nu} mix={with_mix}: {n_broad} broad draws"
-            );
+            assert_eq!(n_broad > 0, with_mix, "nu={nu} mix={with_mix}: {n_broad} broad draws");
         }
     }
 
@@ -3421,10 +3455,7 @@ mod tests {
         assert_eq!(mvn.z, want);
 
         let full = sobol_qmc_draws(d, k, seed, 4.0, true);
-        assert_eq!(
-            full.z, mvn.z,
-            "t/mixture coordinates must follow the normals"
-        );
+        assert_eq!(full.z, mvn.z, "t/mixture coordinates must follow the normals");
         assert_eq!(full.chi_sq.as_ref().map(Vec::len), Some(k));
         assert_eq!(full.u_mix.as_ref().map(Vec::len), Some(k));
     }
@@ -3437,16 +3468,12 @@ mod tests {
     #[test]
     fn sobol_chi_sq_coordinate_has_the_chi_sq_marginal() {
         let (k, nu) = (1024, 4.0);
-        let mut chi = sobol_qmc_draws(2, k, 3, nu, false)
-            .chi_sq
-            .expect("t proposal");
-        chi.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mut chi = sobol_qmc_draws(2, k, 3, nu, false).chi_sq.expect("t proposal");
+        chi.cold_sort_by(&|a, b| a.partial_cmp(b).unwrap());
         let mut ks = 0.0_f64;
         for (i, &x) in chi.iter().enumerate() {
             let f = crate::stats::special::regularized_gamma_p(0.5 * nu, 0.5 * x);
-            ks = ks
-                .max((f - i as f64 / k as f64).abs())
-                .max((f - (i + 1) as f64 / k as f64).abs());
+            ks = ks.max((f - i as f64 / k as f64).abs()).max((f - (i + 1) as f64 / k as f64).abs());
         }
         assert!(ks.is_finite() && ks < 2.0 / k as f64, "KS distance {ks}");
     }
@@ -3521,6 +3548,7 @@ mod tests {
             1.0,
             true,
             Some(&mix),
+            None,
         );
         let q = sobol_qmc_draws(3, k, seed, nu, true);
         let mut n_broad = 0;
@@ -3532,10 +3560,7 @@ mod tests {
             let mut want = [0.0; 3];
             mix.broad_from_z(&q.z[idx], &mut want);
             assert_eq!(
-                draws.etas[idx]
-                    .iter()
-                    .map(|x| x.to_bits())
-                    .collect::<Vec<_>>(),
+                draws.etas[idx].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                 want.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                 "broad draw {idx} is not L_broad · z(Sobol)"
             );
@@ -3588,15 +3613,9 @@ mod tests {
         // Conditional PK prior N(μ_pc, P_pp⁻¹), rebuilt independently.
         let p_pp = submatrix(&omega_inv, &pk, &pk);
         let p_pc = submatrix(&omega_inv, &pk, &cov);
-        let mu_pc = p_pp
-            .clone()
-            .cholesky()
-            .unwrap()
-            .solve(&(-(&p_pc * DVector::from_column_slice(&d))));
-        assert!(
-            mu_pc.iter().any(|m| m.abs() > 1e-6),
-            "fixture must make μ_pc nonzero"
-        );
+        let mu_pc =
+            p_pp.clone().cholesky().unwrap().solve(&(-(&p_pc * DVector::from_column_slice(&d))));
+        assert!(mu_pc.iter().any(|m| m.abs() > 1e-6), "fixture must make μ_pc nonzero");
         let mix = DefensiveMixture::from_proposal(build_broad_proposal(&p_pp, 2).unwrap(), alpha);
         let q = sobol_qmc_draws(2, k, seed, nu, true);
         let mut n_broad = 0;
@@ -3663,10 +3682,7 @@ mod tests {
         }
         let (rms_qmc, rms_prng) = ((se_qmc / 16.0).sqrt(), (se_prng / 16.0).sqrt());
         assert!(rms_qmc.is_finite() && rms_prng.is_finite());
-        assert!(
-            rms_qmc * 5.0 < rms_prng,
-            "Sobol RMS {rms_qmc:e} vs pseudo-random {rms_prng:e}"
-        );
+        assert!(rms_qmc * 5.0 < rms_prng, "Sobol RMS {rms_qmc:e} vs pseudo-random {rms_prng:e}");
         // The scale itself: E[t²] = ν/(ν−2) = 2 for ν = 4; measured 1.979. The
         // bound is loose because t₄ is heavy-tailed; it still catches a missing
         // (E = 1) or inverted √(ν/χ²) scale.
@@ -3693,12 +3709,7 @@ mod tests {
         let (k, seed) = (64, 21);
         let mix = DefensiveMixture::new(&omega_inv, 3, 0.2).expect("PD Ω⁻¹ → mixture");
 
-        for (nu, alpha) in [
-            (f64::INFINITY, 0.0),
-            (4.0, 0.0),
-            (f64::INFINITY, 0.2),
-            (4.0, 0.2),
-        ] {
+        for (nu, alpha) in [(f64::INFINITY, 0.0), (4.0, 0.0), (f64::INFINITY, 0.2), (4.0, 0.2)] {
             let label = format!("nu={nu} alpha={alpha}");
             let full = |sobol: bool| {
                 let mixture = (alpha > 0.0).then_some(&mix);
@@ -3719,6 +3730,7 @@ mod tests {
                     1.0,
                     sobol,
                     mixture,
+                    None,
                 )
                 .etas
             };
@@ -3758,11 +3770,7 @@ mod tests {
                 .expect("well-formed RB partition")
                 .etas
             };
-            assert_ne!(
-                rb(true),
-                rb(false),
-                "FREM RB sampler, {label}: Sobol had no effect"
-            );
+            assert_ne!(rb(true), rb(false), "FREM RB sampler, {label}: Sobol had no effect");
         }
     }
 
@@ -3776,35 +3784,24 @@ mod tests {
             vec!["ETA_CL".into(), "ETA_V".into(), "ETA_WT_FREM".into()],
         );
         let default_params = ModelParameters {
-            residual_correlations: Vec::new(),
-            residual_correlation_fixed: Vec::new(),
             theta: vec![10.0, 100.0, 90.0],
             theta_names: vec!["TVCL".into(), "TVV".into(), "TV_WT".into()],
             theta_lower: vec![0.01, 1.0, 0.0],
             theta_upper: vec![100.0, 500.0, 200.0],
             theta_fixed: vec![false, false, true],
-            omega,
             omega_fixed: vec![false, false, false],
             sigma: SigmaVector {
                 values: vec![0.3, 1e-3],
                 names: vec!["RUV".into(), "EPSCOV".into()],
             },
             sigma_fixed: vec![false, true],
-            omega_iov: None,
             kappa_fixed: vec![],
-            mixture: None,
+            ..crate::types::test_helpers::bare_params(omega)
         };
         CompiledModel {
-            residual_serial: None,
-            priors: Vec::new(),
-            prior_from_fit: None,
-            covariate_model: None,
-            has_conditional_eta_params: false,
             name: "frem_rb_iscale_test".into(),
-            pk_model: PkModel::OneCptIv,
             error_model: ErrorModel::Additive,
             error_spec: ErrorSpec::Single(ErrorModel::Additive),
-            residual_correlations: Vec::new(),
             pk_param_fn: Box::new(
                 |theta: &[f64], eta: &[f64], _: &HashMap<String, f64>, _t: f64| {
                     let mut p = PkParams::default();
@@ -3816,46 +3813,16 @@ mod tests {
             n_theta: 3,
             n_eta: 3,
             n_epsilon: 2,
-            n_kappa: 0,
             kappa_names: vec![],
             theta_names: vec!["TVCL".into(), "TVV".into(), "TV_WT".into()],
             eta_names: vec!["ETA_CL".into(), "ETA_V".into(), "ETA_WT_FREM".into()],
             indiv_param_names: vec!["CL".into(), "V".into(), "COV_WT".into()],
             indiv_param_partials: IndivParamPartials::empty(),
-            default_params,
             omega_init_as_sd: vec![false; 3],
             sigma_init_as_sd: vec![false, false],
             kappa_init_as_sd: vec![],
-            kappa_weights: Vec::new(),
-            mu_refs: HashMap::new(),
-            covariate_mu_refs: Vec::new(),
-            kappa_mu_refs: HashMap::new(),
-            tv_fn: None,
-            pk_indices: vec![0, 1],
             eta_map: vec![0, 1, 2],
-            pk_idx_f64: vec![0.0, 1.0],
-            sel_flat: vec![1.0, 0.0],
-            ode_spec: None,
-            diffusion_theta_start: None,
-            diffusion_state_indices: Vec::new(),
-            bloq_method: BloqMethod::Drop,
-            referenced_covariates: Vec::new(),
             gradient_method: GradientMethod::default(),
-            parse_warnings: Vec::new(),
-            eta_param_info: Vec::new(),
-            kappa_param_types: Vec::new(),
-            theta_transform: Vec::new(),
-            theta_eta_linked: Vec::new(),
-            #[cfg(feature = "nn")]
-            covariate_nns: Vec::new(),
-            scaling: ScalingSpec::None,
-            log_transform: false,
-            dv_pre_logged: false,
-            derived_exprs: vec![],
-            output_columns: vec![],
-            dose_attr_map: Default::default(),
-            #[cfg(feature = "survival")]
-            endpoints: std::collections::BTreeMap::new(),
             frem_config: Some(FremConfig {
                 fremtype_to_indices: {
                     let mut m = HashMap::new();
@@ -3864,12 +3831,7 @@ mod tests {
                 },
                 covariate_sigma_index: 1,
             }),
-            residual_error_eta: None,
-            analytical_init: Vec::new(),
-            analytic_readout: None,
-            ruv_magnitude: None,
-            absorption_ode_equivalent: None,
-            mixture: None,
+            ..crate::types::test_helpers::bare_model(default_params)
         }
     }
 
@@ -3877,33 +3839,14 @@ mod tests {
     /// observations and the FREM covariate record (WT = 90).
     fn frem_rb_test_subject() -> Subject {
         Subject {
-            obs_rgroup: Vec::new(),
             id: "1".into(),
             doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
             obs_times: vec![1.0, 2.0, 0.0],
-            obs_raw_times: Vec::new(),
             observations: vec![5.0, 3.0, 90.0],
             obs_cmts: vec![1, 1, 1],
-            covariates: std::collections::HashMap::new(),
-            dose_covariates: Vec::new(),
-            obs_covariates: Vec::new(),
-            pk_only_times: Vec::new(),
-            pk_only_raw_times: Vec::new(),
-            reset_period_times: Vec::new(),
-            pk_only_covariates: Vec::new(),
-            reset_times: Vec::new(),
-            reset_covariates: Vec::new(),
             cens: vec![0, 0, 0],
-            occasions: Vec::new(),
-            obs_l2: Vec::new(),
-            dose_occasions: Vec::new(),
-            reset_occasions: Vec::new(),
-            pk_only_occasions: Vec::new(),
             fremtype: vec![0, 0, 100],
-            obs_records: vec![],
-            endpoint_covariates: Vec::new(),
-            filled_cells: Vec::new(),
-            simulated_mixnum: None,
+            ..Default::default()
         }
     }
 
@@ -3921,13 +3864,7 @@ mod tests {
 
         let theta = [10.0, 100.0, 90.0];
         let eta_hat = DVector::from_column_slice(&[0.05, -0.02, 0.0]);
-        let omega_inv = model
-            .default_params
-            .omega
-            .matrix
-            .clone()
-            .try_inverse()
-            .unwrap();
+        let omega_inv = model.default_params.omega.matrix.clone().try_inverse().unwrap();
         let omega_matrix = model.default_params.omega.matrix.clone();
         let pk_idx = vec![0usize, 1];
         let cov_idx = vec![2usize];
@@ -4028,31 +3965,296 @@ mod tests {
         );
     }
 
-    // ── Mixture class-marginal IS objective (#985) ──
+    // ── ν = ∞ on the evaluation path (#2651) ──
 
-    const MIX_MODEL: &str = r"
+    /// `y = A + ETA_I + ETA_S·TIME + S·TIME`, additive error: linear in η, so the
+    /// posterior *is* the Gaussian `N(η̂, H⁻¹)` and the marginal is closed-form.
+    /// An MVN proposal then has constant importance weights, which a t proposal
+    /// cannot reach; that is what makes the ν = ∞ density checkable exactly.
+    const LINEAR_MODEL: &str = r"
 [parameters]
-  theta TVCL1(1.0, 0.01, 100.0)
-  theta TVCL2(3.0, 0.01, 100.0)
-  theta TVV(10.0, 0.1, 1000.0)
-  theta MIXL(0.0, -10.0, 10.0)
-  omega ETA_CL ~ 0.09 FIX
-  sigma EPS ~ 0.04 FIX
-
-[mixture]
-  nsub = 2
-  logit(1) = MIXL
+  theta A(2.0, -10.0, 10.0)
+  theta S(0.5, -10.0, 10.0)
+  omega ETA_I ~ 0.5
+  omega ETA_S ~ 0.2
+  sigma EPS ~ 0.4 (sd)
 
 [individual_parameters]
-  CL = if (MIXNUM == 1) TVCL1 * exp(ETA_CL) else TVCL2 * exp(ETA_CL)
-  V  = TVV
+  B0 = A + ETA_I
+  B1 = S + ETA_S
 
 [structural_model]
-  pk one_cpt_iv(cl=CL, v=V)
+  y = B0 + B1 * TIME
 
 [error_model]
-  DV ~ proportional(EPS)
+  DV ~ additive(EPS)
 ";
+
+    /// [`LINEAR_MODEL`] with one κ on the intercept, for the joint (η, κ) sampler.
+    fn linear_iov_model() -> CompiledModel {
+        crate::parser::model_parser::parse_model_string(
+            &LINEAR_MODEL
+                .replace("  sigma EPS", "  kappa KAPPA_I ~ 0.3\n  sigma EPS")
+                .replace("B0 = A + ETA_I", "B0 = A + ETA_I + KAPPA_I"),
+        )
+        .unwrap()
+    }
+
+    const LINEAR_TIMES: [f64; 4] = [0.0, 1.0, 2.0, 4.0];
+    const LINEAR_DV: [[f64; 4]; 2] = [[2.6, 2.4, 3.9, 4.1], [1.1, 2.3, 2.2, 3.7]];
+
+    /// Two subjects on [`LINEAR_TIMES`]; occasion 1 is the first two records and
+    /// occasion 2 the last two.
+    fn linear_pop() -> crate::types::Population {
+        use std::io::Write;
+        let mut csv = String::from("ID,TIME,DV,AMT,EVID,CMT,OCC\n");
+        for (s, dv) in LINEAR_DV.iter().enumerate() {
+            for (j, (t, y)) in LINEAR_TIMES.iter().zip(dv).enumerate() {
+                csv.push_str(&format!("{},{t},{y},0,0,1,{}\n", s + 1, 1 + j / 2));
+            }
+        }
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(csv.as_bytes()).unwrap();
+        crate::read_nonmem_csv(f.path(), None, Some("OCC")).unwrap()
+    }
+
+    /// Design of the random effects: `[1, t]`, plus one occasion indicator column
+    /// per occasion when `iov`.
+    fn linear_design(iov: bool) -> DMatrix<f64> {
+        let cols = if iov { 4 } else { 2 };
+        DMatrix::from_fn(4, cols, |j, c| match c {
+            0 => 1.0,
+            1 => LINEAR_TIMES[j],
+            _ => f64::from(u8::from(c - 2 == j / 2)),
+        })
+    }
+
+    /// Prior variances of [`linear_design`]'s columns, and the residual variance.
+    fn linear_variances(iov: bool) -> (DVector<f64>, f64) {
+        let prior = if iov { vec![0.5, 0.2, 0.3, 0.3] } else { vec![0.5, 0.2] };
+        (DVector::from_vec(prior), 0.4 * 0.4)
+    }
+
+    fn linear_residual(s: usize) -> DVector<f64> {
+        DVector::from_fn(4, |j, _| LINEAR_DV[s][j] - (2.0 + 0.5 * LINEAR_TIMES[j]))
+    }
+
+    /// Exact `−2 log L` in the module's convention, which drops the `n·log 2π` of
+    /// the observation density: `Σᵢ log|V| + rᵀV⁻¹r`, `V = ZGZᵀ + σ²I`.
+    fn linear_exact_m2ll(iov: bool) -> f64 {
+        let z = linear_design(iov);
+        let (prior, s2) = linear_variances(iov);
+        let v = &z * DMatrix::from_diagonal(&prior) * z.transpose()
+            + DMatrix::<f64>::identity(4, 4) * s2;
+        let chol = v.cholesky().unwrap();
+        let log_det: f64 = 2.0 * chol.l().diagonal().iter().map(|x| x.ln()).sum::<f64>();
+        (0..2)
+            .map(|s| {
+                let r = linear_residual(s);
+                log_det + r.dot(&chol.solve(&r))
+            })
+            .sum()
+    }
+
+    /// The exact posterior modes `H⁻¹ZᵀR⁻¹r` of every subject, as `(η̂, κ̂)`.
+    fn linear_modes(iov: bool) -> (Vec<DVector<f64>>, Vec<Vec<DVector<f64>>>) {
+        let z = linear_design(iov);
+        let (prior, s2) = linear_variances(iov);
+        let h = z.transpose() * &z / s2 + DMatrix::from_diagonal(&prior.map(|p| 1.0 / p));
+        let chol = h.cholesky().unwrap();
+        let modes: Vec<DVector<f64>> =
+            (0..2).map(|s| chol.solve(&(z.transpose() * linear_residual(s) / s2))).collect();
+        let etas = modes.iter().map(|m| m.rows(0, 2).into_owned()).collect();
+        let kappas = modes
+            .iter()
+            .map(|m| {
+                if iov {
+                    vec![DVector::from_element(1, m[2]), DVector::from_element(1, m[3])]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        (etas, kappas)
+    }
+
+    /// `run_importance_sampling` on the linear fixture at its exact modes, from
+    /// the given proposal alone: these tests pin the sampler's kernel, and an
+    /// exact proposal is what makes its weights constant, so they do not adapt.
+    fn linear_is(
+        model: &CompiledModel, iov: bool, nu: f64, alpha: f64,
+    ) -> ImportanceSamplingResult {
+        linear_is_adapted(model, iov, nu, alpha, 0)
+    }
+
+    fn linear_is_adapted(
+        model: &CompiledModel, iov: bool, nu: f64, alpha: f64, passes: usize,
+    ) -> ImportanceSamplingResult {
+        let (etas, kappas) = linear_modes(iov);
+        let j = linear_design(false);
+        let mut opts = FitOptions::default();
+        opts.imp_samples = 2000;
+        opts.imp_seed = Some(3);
+        opts.imp_proposal_df = nu;
+        opts.imp_defensive_alpha = alpha;
+        opts.imp_adapt_passes = passes;
+        run_importance_sampling(
+            model,
+            &linear_pop(),
+            &model.default_params,
+            &etas,
+            &[j.clone(), j],
+            &kappas,
+            &opts,
+        )
+        .expect("IS on the linear fixture")
+    }
+
+    /// Both ν = ∞ samplers against the closed form. Constant weights pin the
+    /// kernel (a wrong quadratic term spreads them, so ESS falls) and the marginal
+    /// pins the normaliser (a constant error leaves ESS at 1 and moves only the
+    /// value), so neither assertion covers for the other. The t control straddles
+    /// the gate: it is what shows ESS can fall below the MVN bound on this fixture.
+    #[test]
+    fn normal_proposal_reproduces_the_closed_form_marginal() {
+        let eta_only = crate::parser::model_parser::parse_model_string(LINEAR_MODEL).unwrap();
+        let joint = linear_iov_model();
+        assert_eq!(joint.n_kappa, 1);
+        for (label, model, iov) in [("η", &eta_only, false), ("(η, κ)", &joint, true)] {
+            let exact = linear_exact_m2ll(iov);
+            let mvn = linear_is(model, iov, f64::INFINITY, 0.0);
+            let t = linear_is(model, iov, 5.0, 0.0);
+            eprintln!(
+                "{label}: exact {exact}, mvn {} (ess {}), t {} ± {} (ess {})",
+                mvn.minus2_log_likelihood,
+                mvn.ess_min,
+                t.minus2_log_likelihood,
+                t.mc_standard_error,
+                t.ess_min
+            );
+            assert!(mvn.proposal_df.is_infinite(), "{label}");
+            // Measured (macOS arm64): gaps 3.7e-8 (η) and 2.7e-7 (η, κ), ESS short
+            // of 1 by 7e-12 and 5e-11, all from `build_proposal`'s 1e-6 diagonal
+            // jitter. The t controls sit at ESS 0.916 and 0.858. Dropping the
+            // kernel's ½ gives ESS 9e-4, and dropping 2π from the constant moves
+            // the marginal by 7.4 with ESS unchanged.
+            assert!(
+                (mvn.minus2_log_likelihood - exact).abs() < 1e-5,
+                "{label}: mvn {} vs exact {exact}",
+                mvn.minus2_log_likelihood
+            );
+            assert!(mvn.ess_min > 1.0 - 1e-8, "{label}: mvn ess {}", mvn.ess_min);
+            assert!(t.ess_min < 0.99, "{label}: t ess {}", t.ess_min);
+            assert!(
+                (t.minus2_log_likelihood - exact).abs() < 5.0 * t.mc_standard_error,
+                "{label}: t {} ± {} vs exact {exact}",
+                t.minus2_log_likelihood,
+                t.mc_standard_error
+            );
+        }
+    }
+
+    /// An adaptive evaluation under ν = ∞ still reaches the closed form, on both
+    /// samplers. The pilots replace the exact proposal with an estimated one, so
+    /// this is a Monte-Carlo bound, not the bit-level one above. Measured (macOS
+    /// arm64): gaps 0.0157 (η) and 0.0200 (η, κ), each about 1 MC SE.
+    #[test]
+    fn adaptive_evaluation_with_a_normal_proposal_reaches_the_closed_form() {
+        let eta_only = crate::parser::model_parser::parse_model_string(LINEAR_MODEL).unwrap();
+        let joint = linear_iov_model();
+        for (label, model, iov) in [("η", &eta_only, false), ("(η, κ)", &joint, true)] {
+            let exact = linear_exact_m2ll(iov);
+            let r = linear_is_adapted(model, iov, f64::INFINITY, 0.0, 5);
+            let gap = (r.minus2_log_likelihood - exact).abs();
+            assert!(gap.is_finite() && r.mc_standard_error > 0.0, "{label}");
+            assert!(gap < 5.0 * r.mc_standard_error, "{label}: gap {gap}");
+        }
+    }
+
+    /// The defensive mixture scores ν = ∞ draws too: its denominator takes the
+    /// narrow log-density, so a NaN there would survive into every weight.
+    #[test]
+    fn normal_proposal_composes_with_the_defensive_mixture() {
+        let model = crate::parser::model_parser::parse_model_string(LINEAR_MODEL).unwrap();
+        let exact = linear_exact_m2ll(false);
+        let r = linear_is(&model, false, f64::INFINITY, 0.1);
+        eprintln!(
+            "exact {exact}, mixture {} ± {} (ess {})",
+            r.minus2_log_likelihood, r.mc_standard_error, r.ess_min
+        );
+        assert!(r.ess_min > 0.0 && r.mc_standard_error > 0.0);
+        assert!(
+            (r.minus2_log_likelihood - exact).abs() < 5.0 * r.mc_standard_error,
+            "{} ± {} vs exact {exact}",
+            r.minus2_log_likelihood,
+            r.mc_standard_error
+        );
+    }
+
+    /// The class-marginal entry point shares `subject_is_estimate`, so it takes
+    /// ν = ∞ as well, and agrees with its own t evaluation.
+    #[test]
+    fn mixture_is_evaluates_a_normal_proposal() {
+        let model = crate::parser::model_parser::parse_model_string(MIX_MODEL).unwrap();
+        let pop = mix_pop();
+        let mut opts = FitOptions::default();
+        opts.imp_samples = 2000;
+        opts.imp_seed = Some(7);
+        let t = run_importance_sampling_mixture(&model, &pop, &model.default_params, &opts)
+            .expect("mixture IS, t proposal");
+        opts.imp_proposal_df = f64::INFINITY;
+        let mvn = run_importance_sampling_mixture(&model, &pop, &model.default_params, &opts)
+            .expect("mixture IS, normal proposal");
+        eprintln!(
+            "t {} ± {}, mvn {} ± {} (ess {})",
+            t.minus2_log_likelihood,
+            t.mc_standard_error,
+            mvn.minus2_log_likelihood,
+            mvn.mc_standard_error,
+            mvn.ess_min
+        );
+        assert!(mvn.minus2_log_likelihood.is_finite() && mvn.ess_min > 0.0);
+        let se = t.mc_standard_error.hypot(mvn.mc_standard_error);
+        assert!(
+            (t.minus2_log_likelihood - mvn.minus2_log_likelihood).abs() < 5.0 * se,
+            "t {} vs mvn {} (combined SE {se})",
+            t.minus2_log_likelihood,
+            mvn.minus2_log_likelihood
+        );
+    }
+
+    /// NaN compares false with `nu < 1.0` and is non-finite, so without its own
+    /// check it would pass validation and be scored as a normal proposal.
+    #[test]
+    fn nan_proposal_df_is_refused_not_read_as_normal() {
+        let model = crate::parser::model_parser::parse_model_string(LINEAR_MODEL).unwrap();
+        let (etas, kappas) = linear_modes(false);
+        let j = linear_design(false);
+        let mut opts = FitOptions::default();
+        opts.imp_proposal_df = f64::NAN;
+        let err = run_importance_sampling(
+            &model,
+            &linear_pop(),
+            &model.default_params,
+            &etas,
+            &[j.clone(), j],
+            &kappas,
+            &opts,
+        )
+        .err()
+        .expect("NaN df must be refused");
+        assert!(err.contains("imp_proposal_df"), "{err}");
+
+        let mix = crate::parser::model_parser::parse_model_string(MIX_MODEL).unwrap();
+        let err = run_importance_sampling_mixture(&mix, &mix_pop(), &mix.default_params, &opts)
+            .err()
+            .expect("NaN df must be refused");
+        assert!(err.contains("imp_proposal_df"), "{err}");
+    }
+
+    // ── Mixture class-marginal IS objective (#985) ──
+
+    const MIX_MODEL: &str = crate::test_models::ONE_CPT_IV_5;
 
     fn mix_pop() -> crate::types::Population {
         use std::io::Write;
@@ -4180,10 +4382,7 @@ mod tests {
                 let err =
                     run_importance_sampling_mixture(&model, &pop, &model.default_params, &opts)
                         .expect_err("IOV mixture IS must be rejected");
-                assert!(
-                    err.contains("IOV") || err.contains("inter-occasion"),
-                    "got: {err}"
-                );
+                assert!(err.contains("IOV") || err.contains("inter-occasion"), "got: {err}");
             }
         }
     }
@@ -4248,10 +4447,7 @@ mod tests {
         // `from_matrix` regularises a singular Ω, so set the cached determinant
         // directly — the state a caller-supplied Ω can genuinely arrive in.
         mp.omega[1].log_det = f64::NAN;
-        assert!(
-            !mp.omega[1].log_det.is_finite(),
-            "test setup: class-2 log_det must be non-finite"
-        );
+        assert!(!mp.omega[1].log_det.is_finite(), "test setup: class-2 log_det must be non-finite");
         let opts = FitOptions::default();
         let err = run_importance_sampling_mixture(&model, &pop, &params, &opts)
             .expect_err("a non-finite class log-determinant must be rejected");
@@ -4322,16 +4518,12 @@ mod tests {
             eta_hat.as_slice(),
             &mut scratch,
         );
-        let mult = model
-            .ruv_obs_mult(&subject, &theta)
-            .expect("magnitude active");
+        let mult = model.ruv_obs_mult(&subject, &theta).expect("magnitude active");
         let reference = |scaled: bool| -> f64 {
             let mut acc = 1.0 / 0.04;
             for j in 0..3 {
                 let r = if scaled {
-                    model
-                        .error_spec
-                        .variance_at_scaled(1, ipreds[j], &sigma, &[], &mult[j])
+                    model.error_spec.variance_at_scaled(1, ipreds[j], &sigma, &[], &mult[j])
                 } else {
                     model.error_spec.variance_at(1, ipreds[j], &sigma)
                 };
@@ -4344,6 +4536,447 @@ mod tests {
         assert!(
             (reference(true) - reference(false)).abs() > 1e-6,
             "the weight must move the proposal precision, else this test proves nothing"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Adaptive evaluation (#2653)
+    // -----------------------------------------------------------------------
+
+    /// `−log N(η; m, s²)` of a 1-D sample, as an observation NLL.
+    fn normal_nll(m: f64, s: f64) -> impl Fn(&[f64], &mut EventPkParams) -> f64 {
+        move |eta, _| {
+            let z = (eta[0] - m) / s;
+            0.5 * z * z + s.ln() + 0.5 * TWO_PI.ln()
+        }
+    }
+
+    /// `−log[½N(η; −a, s²) + ½N(η; a, s²)]`: two modes, the shape a mode-centred
+    /// proposal cannot see. Under a N(0, 1) prior the marginal is exactly
+    /// `N(a; 0, 1 + s²)`, whatever the sampler.
+    fn two_mode_nll(a: f64, s: f64) -> impl Fn(&[f64], &mut EventPkParams) -> f64 {
+        move |eta, _| {
+            let lobe = |m: f64| {
+                let z = (eta[0] - m) / s;
+                -0.5 * z * z - s.ln() - 0.5 * TWO_PI.ln() + 0.5_f64.ln()
+            };
+            -logsumexp2(lobe(-a), lobe(a))
+        }
+    }
+
+    fn log_normal_pdf(x: f64, var: f64) -> f64 {
+        -0.5 * x * x / var - 0.5 * var.ln() - 0.5 * TWO_PI.ln()
+    }
+
+    fn scalar(x: f64) -> DMatrix<f64> {
+        DMatrix::from_element(1, 1, x)
+    }
+
+    /// Run [`adapt_proposal`] on a 1-D subject with a N(0, 1) prior.
+    fn adapt_1d(
+        obs_nll: &SampleObsNll<'_>, center: f64, precision: f64, k: usize, passes: usize,
+        mixture: Option<&DefensiveMixture>,
+    ) -> (DVector<f64>, DMatrix<f64>) {
+        adapt_proposal(
+            obs_nll,
+            &DVector::from_element(1, center),
+            &scalar(precision),
+            &scalar(1.0),
+            0.0,
+            1,
+            k,
+            5.0,
+            17,
+            &mut EventPkParams::default(),
+            passes,
+            mixture,
+            &None,
+        )
+    }
+
+    /// The exact posterior of a conjugate subject is the target: prior N(0, 1)
+    /// and likelihood N(y; η, 0.25) give N(0.8·y, 0.2). The start is three
+    /// posterior SDs off and four times too narrow, so the assertions fail if the
+    /// passes do not run or if either moment is dropped. Measured at K = 4000:
+    /// centre 1.5965 against 1.6, variance 0.1986 against 0.2; the bound is about
+    /// 5× the worse of those errors.
+    #[test]
+    fn adapt_proposal_moves_a_misplaced_proposal_onto_the_posterior() {
+        let nll = normal_nll(2.0, 0.5);
+        let (center, h) = adapt_1d(&nll, 0.26, 20.0, 4000, 3, None);
+        assert!((center[0] - 1.6).abs() < 0.02, "centre {}", center[0]);
+        assert!((1.0 / h[(0, 0)] - 0.2).abs() < 0.02, "precision {}", h[(0, 0)]);
+    }
+
+    #[test]
+    fn adapt_proposal_with_no_passes_returns_its_input() {
+        let nll = normal_nll(2.0, 0.5);
+        let (center, h) = adapt_1d(&nll, 0.26, 20.0, 100, 0, None);
+        assert_eq!((center[0], h[(0, 0)]), (0.26, 20.0));
+    }
+
+    /// A likelihood far sharper than anything the pilot can land on leaves one
+    /// draw holding the weight, whose covariance is not positive-definite. The
+    /// input must survive whole. The ESS floor is pinned separately, by
+    /// `proposal_from_moments_needs_enough_effective_draws`: this fixture stops
+    /// at the Cholesky with or without it.
+    #[test]
+    fn adapt_proposal_keeps_the_proposal_when_one_draw_holds_the_weight() {
+        let nll = normal_nll(0.3, 1e-7);
+        let (center, h) = adapt_1d(&nll, 0.0, 1.0, 200, 3, None);
+        assert_eq!((center[0], h[(0, 0)]), (0.0, 1.0));
+    }
+
+    #[test]
+    fn adapt_proposal_stops_when_cancelled() {
+        let nll = normal_nll(2.0, 0.5);
+        let cancel = Some(crate::cancel::CancelFlag::new());
+        cancel.as_ref().unwrap().cancel();
+        let (center, _) = adapt_proposal(
+            &nll,
+            &DVector::from_element(1, 0.26),
+            &scalar(20.0),
+            &scalar(1.0),
+            0.0,
+            1,
+            500,
+            5.0,
+            17,
+            &mut EventPkParams::default(),
+            3,
+            None,
+            &cancel,
+        );
+        assert_eq!(center[0], 0.26);
+    }
+
+    fn pilot(ess_fraction: f64, mean: f64, second_moment: f64) -> PilotMoments {
+        PilotMoments { ess_fraction, mean: vec![mean], second_moment: scalar(second_moment) }
+    }
+
+    #[test]
+    fn proposal_from_moments_inverts_the_weighted_covariance() {
+        let (m, h) = proposal_from_moments(&pilot(1.0, 1.0, 1.25), 100).expect("usable moments");
+        assert_eq!(m[0], 1.0);
+        approx::assert_relative_eq!(h[(0, 0)], 4.0, epsilon = 1e-12);
+    }
+
+    /// At d = 1 the floor is 4 effective draws: both sides of it, on K = 100.
+    #[test]
+    fn proposal_from_moments_needs_enough_effective_draws() {
+        assert!(proposal_from_moments(&pilot(0.04, 1.0, 1.25), 100).is_some());
+        assert!(proposal_from_moments(&pilot(0.0399, 1.0, 1.25), 100).is_none());
+        assert!(proposal_from_moments(&pilot(f64::NAN, 1.0, 1.25), 100).is_none());
+    }
+
+    #[test]
+    fn proposal_from_moments_refuses_unusable_moments() {
+        // Variance 1 − 1 = 0: not positive-definite.
+        assert!(proposal_from_moments(&pilot(1.0, 1.0, 1.0), 100).is_none());
+        assert!(proposal_from_moments(&pilot(1.0, f64::NAN, 1.25), 100).is_none());
+        assert!(proposal_from_moments(&pilot(1.0, 1.0, f64::INFINITY), 100).is_none());
+    }
+
+    #[test]
+    fn pilot_streams_differ_from_the_final_draws_and_each_other() {
+        let seed = 42;
+        let (a, b) = (pilot_seed(seed, 0), pilot_seed(seed, 1));
+        assert!(a != b && a != seed && b != seed);
+    }
+
+    #[test]
+    fn evaluation_alpha_floors_only_an_adaptive_evaluation() {
+        let mut opts = FitOptions::default();
+        opts.imp_adapt_passes = 0;
+        assert_eq!(eval_defensive_alpha(&opts), 0.0);
+        opts.imp_defensive_alpha = 0.03;
+        assert_eq!(eval_defensive_alpha(&opts), 0.03);
+        opts.imp_adapt_passes = 1;
+        assert_eq!(eval_defensive_alpha(&opts), IS_EVAL_DEFENSIVE_ALPHA);
+        opts.imp_defensive_alpha = 0.3;
+        assert_eq!(eval_defensive_alpha(&opts), 0.3);
+    }
+
+    /// The defect of #2653 in its smallest form, against an exact marginal: a
+    /// proposal built at one of two equal modes reports half the likelihood, so
+    /// `−2 log L` reads high by `2·ln 2 = 1.386`. Measured 1.387 at ESS/K = 0.91,
+    /// so the ESS gives no hint. Adapting with the prior component finds both:
+    /// measured −0.041 at ESS/K = 0.057, whose MC SE on this scale is about 0.13.
+    #[test]
+    fn adaptive_evaluation_recovers_the_mode_a_laplace_proposal_misses() {
+        let (a, s, k) = (2.5, 0.1, 4000);
+        let nll = two_mode_nll(a, s);
+        let exact = log_normal_pdf(a, 1.0 + s * s);
+        let prior = scalar(1.0);
+        let run = |center: &DVector<f64>, h: &DMatrix<f64>, mix: Option<&DefensiveMixture>| {
+            subject_is_draws_with(
+                &nll,
+                center,
+                h,
+                &prior,
+                0.0,
+                1,
+                k,
+                5.0,
+                29,
+                &mut EventPkParams::default(),
+                1.0,
+                false,
+                mix,
+            )
+        };
+
+        let laplace = run(&DVector::from_element(1, a), &scalar(1.0 / (s * s) + 1.0), None);
+        let gap = 2.0 * (exact - laplace.log_marginal);
+        assert!(gap > 1.0, "the mode-centred proposal must read high: {gap}");
+
+        let mix = DefensiveMixture::new(&prior, 1, IS_EVAL_DEFENSIVE_ALPHA).unwrap();
+        let (center, h) = adapt_1d(&nll, a, 1.0 / (s * s) + 1.0, k, 5, Some(&mix));
+        let adapted = run(&center, &h, Some(&mix));
+        let gap = 2.0 * (exact - adapted.log_marginal);
+        assert!(gap.abs() < 0.15, "the adapted marginal must be exact: {gap}");
+    }
+
+    fn is_result(ess_min: f64, n_samples: usize, adapt_passes: usize) -> ImportanceSamplingResult {
+        ImportanceSamplingResult {
+            minus2_log_likelihood: 0.0,
+            mc_standard_error: 0.0,
+            low_ess_subjects: Vec::new(),
+            n_samples,
+            proposal_df: 5.0,
+            ess_min,
+            ess_median: 0.5,
+            kappa_treatment: KappaTreatment::NotApplicable,
+            adapt_passes,
+        }
+    }
+
+    /// Both sides of the gate, on the count of draws rather than the fraction:
+    /// the same fraction clears it at a larger K.
+    #[test]
+    fn reliability_warning_gates_on_effective_draws() {
+        assert!(marginal_reliability_warning(&is_result(0.01, 1000, 5)).is_none());
+        assert!(marginal_reliability_warning(&is_result(0.0099, 1000, 5)).is_some());
+        assert!(marginal_reliability_warning(&is_result(0.0099, 2000, 5)).is_none());
+    }
+
+    #[test]
+    fn reliability_warning_states_the_count_and_what_it_means() {
+        let msg = marginal_reliability_warning(&is_result(0.0035, 1000, 5)).unwrap();
+        assert!(msg.contains("has 3.5 effective draws of K = 1000"), "{msg}");
+        assert!(msg.contains("tends to read high"), "{msg}");
+        assert!(msg.contains("MC SE understates the error"), "{msg}");
+    }
+
+    /// The advice is the one sentence that depends on the input, so assert the
+    /// discriminator and its negative: asking a user already adapting to adapt
+    /// would send them nowhere.
+    #[test]
+    fn reliability_warning_advice_follows_the_adaptation_state() {
+        let adapted = marginal_reliability_warning(&is_result(0.001, 1000, 5)).unwrap();
+        assert!(adapted.contains("Raise `imp_samples`."), "{adapted}");
+        assert!(!adapted.contains("imp_adapt_passes"), "{adapted}");
+
+        let single = marginal_reliability_warning(&is_result(0.001, 1000, 0)).unwrap();
+        assert!(
+            single.contains("Set `imp_adapt_passes` above 0 or raise `imp_samples`."),
+            "{single}"
+        );
+    }
+
+    #[test]
+    fn mixture_marginal_adapts_each_class_proposal() {
+        let model = crate::parser::model_parser::parse_model_string(MIX_MODEL).unwrap();
+        let pop = mix_pop();
+        let mut opts = FitOptions::default();
+        opts.imp_samples = 1000;
+        opts.imp_seed = Some(7);
+        assert_adaptive_evaluation_is_wired(|passes, alpha| {
+            let mut opts = opts.clone();
+            opts.imp_adapt_passes = passes;
+            opts.imp_defensive_alpha = alpha;
+            run_importance_sampling_mixture(&model, &pop, &model.default_params, &opts)
+                .expect("mixture IS")
+        });
+    }
+
+    #[test]
+    fn eta_only_marginal_adapts_each_subject_proposal() {
+        let model = crate::parser::model_parser::parse_model_string(
+            r"
+[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 1000.0)
+  omega ETA_CL ~ 0.09
+  sigma EPS ~ 0.04
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(EPS)
+",
+        )
+        .unwrap();
+        let pop = mix_pop();
+        let params = &model.default_params;
+        let ebes: Vec<_> = pop
+            .subjects
+            .iter()
+            .map(|s| {
+                crate::estimation::inner_optimizer::find_ebe(
+                    &model, s, params, 100, 1e-6, None, None, 0,
+                )
+            })
+            .collect();
+        let eta_hats: Vec<_> = ebes.iter().map(|e| e.eta.clone()).collect();
+        let jacobians: Vec<_> = ebes.iter().map(|e| e.h_matrix.clone()).collect();
+        let mut opts = FitOptions::default();
+        opts.imp_samples = 1000;
+        opts.imp_seed = Some(7);
+        assert_adaptive_evaluation_is_wired(|passes, alpha| {
+            let mut opts = opts.clone();
+            opts.imp_adapt_passes = passes;
+            opts.imp_defensive_alpha = alpha;
+            run_importance_sampling(&model, &pop, params, &eta_hats, &jacobians, &[], &opts)
+                .expect("IS on a one-η model")
+        });
+    }
+}
+
+/// The joint (η, κ) evaluator scores each draw with the IOV observation NLL the
+/// MCEM E-step uses (`impmap::draw_obs_nll`). Its former inline copy left out the
+/// FREM covariate σ and the non-Gaussian data term (#2627). Each test holds the
+/// proposal — centre, Hessian, seed — fixed and changes only what the scorer
+/// reads, so the old copy returned the same bits on both legs.
+#[cfg(test)]
+mod joint_eval_scorer_tests {
+    use super::*;
+
+    fn iov_subject() -> Subject {
+        let pop = crate::read_nonmem_csv(
+            std::path::Path::new("data/warfarin_iov.csv"),
+            None,
+            Some("OCC"),
+        )
+        .expect("warfarin_iov.csv reads");
+        let s = pop.subjects[0].clone();
+        assert_eq!(
+            crate::stats::stacked_layout::group_count(&s),
+            2,
+            "fixture subject has two occasions"
+        );
+        s
+    }
+
+    /// `subject_is_estimate_joint` at the prior mode with a fixed proposal
+    /// precision (4 · the joint prior precision): the same draws on every call.
+    fn joint_readout(model: &CompiledModel, subject: &Subject, sigma: &[f64]) -> SubjectIsOutput {
+        let params = &model.default_params;
+        let n_occ = crate::stats::stacked_layout::group_count(subject);
+        let (n_eta, n_iov) = (model.n_eta, model.n_kappa);
+        let n_b = stacked_width(n_eta, n_iov, n_occ);
+        let iov = params.omega_iov.as_ref().expect("IOV model");
+        let omega_joint_inv =
+            build_joint_omega_inv(&params.omega.inv, &iov.inv, n_eta, n_iov, n_occ);
+        let log_det = params.omega.log_det + n_occ as f64 * iov.log_det;
+        let h_joint = &omega_joint_inv * 4.0;
+        subject_is_estimate_joint(
+            model,
+            subject,
+            &params.theta,
+            sigma,
+            &vec![0.0; n_b],
+            &h_joint,
+            &omega_joint_inv,
+            log_det,
+            n_b,
+            500,
+            5.0,
+            17,
+            &mut EventPkParams::default(),
+            None,
+        )
+    }
+
+    /// FREM rows are scored with the covariate σ (EPSCOV), not the PK error. The
+    /// old copy never read EPSCOV, so doubling it left the readout bit-identical.
+    #[test]
+    fn joint_eval_scores_frem_rows_with_the_covariate_sigma() {
+        let src = include_str!("../../examples/warfarin_frem.ferx")
+            .replace("  sigma PROP_ERR ~ 0.02", "  kappa KAPPA_CL ~ 0.01\n  sigma PROP_ERR ~ 0.02")
+            .replace("exp(ETA_CL)", "exp(ETA_CL + KAPPA_CL)");
+        let model =
+            crate::parser::model_parser::parse_full_model(&src).expect("FREM + IOV parses").model;
+        assert_eq!(model.n_kappa, 1, "the κ edit must take");
+        let fc = model.frem_config.as_ref().expect("FREM config");
+        let cov_sigma = fc.covariate_sigma_index;
+        // One observation becomes a WT pseudo-observation near its typical value.
+        let mut subject = iov_subject();
+        let j = subject.observations.len() - 1;
+        subject.fremtype = vec![0; subject.observations.len()];
+        subject.fremtype[j] = 100;
+        subject.observations[j] = 72.5;
+
+        let sigma = model.default_params.sigma.values.clone();
+        let mut wider = sigma.clone();
+        wider[cov_sigma] *= 2.0;
+        let base = joint_readout(&model, &subject, &sigma);
+        let moved = joint_readout(&model, &subject, &wider);
+        eprintln!(
+            "EPSCOV {} → {}: log p̂ {} → {}",
+            sigma[cov_sigma], wider[cov_sigma], base.log_marginal, moved.log_marginal
+        );
+        assert!(base.log_marginal.is_finite() && moved.log_marginal.is_finite());
+        assert_ne!(
+            base.log_marginal.to_bits(),
+            moved.log_marginal.to_bits(),
+            "EPSCOV did not reach the FREM row"
+        );
+        // Control: without the FREMTYPE row, EPSCOV is read nowhere, so the same
+        // change must leave the readout bit-identical — the pair above moves
+        // because of the FREM row, not because σ moved some other term.
+        subject.fremtype[j] = 0;
+        assert_eq!(
+            joint_readout(&model, &subject, &sigma).log_marginal.to_bits(),
+            joint_readout(&model, &subject, &wider).log_marginal.to_bits(),
+            "EPSCOV moved a readout with no FREM row"
+        );
+    }
+
+    /// A `[binary_model]` record adds `log P(state)` < 0 to every draw, so the
+    /// readout with the records must sit strictly below the one without. The
+    /// old copy scored Gaussian rows only, so the two legs were bit-identical.
+    #[cfg(feature = "survival")]
+    #[test]
+    fn joint_eval_scores_the_binary_endpoint_of_an_iov_subject() {
+        let src = format!(
+            "{}\n[binary_model]\n  cmt   = 9\n  logit = -0.5 + 2.0 * ETA_V\n",
+            include_str!("../../examples/warfarin_iov.ferx")
+        );
+        let model =
+            crate::parser::model_parser::parse_full_model(&src).expect("IOV + binary parses").model;
+        assert_eq!(model.n_kappa, 1);
+        let plain = iov_subject();
+        let mut with_binary = plain.clone();
+        with_binary.obs_records = [(1.0, 1), (24.0, 0), (72.0, 1)]
+            .iter()
+            .map(|&(time, state)| ObsRecord::DiscreteState { time, raw_time: time, state, cmt: 9 })
+            .collect();
+        let sigma = model.default_params.sigma.values.clone();
+        let without = joint_readout(&model, &plain, &sigma);
+        let with = joint_readout(&model, &with_binary, &sigma);
+        eprintln!("log p̂ without binary {}, with {}", without.log_marginal, with.log_marginal);
+        assert!(without.log_marginal.is_finite() && with.log_marginal.is_finite());
+        assert!(
+            with.log_marginal < without.log_marginal,
+            "binary records must lower the marginal: {} vs {}",
+            with.log_marginal,
+            without.log_marginal
         );
     }
 }

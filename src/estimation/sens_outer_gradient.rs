@@ -12,62 +12,39 @@ use crate::estimation::parameterization::theta_packs_log;
 use crate::sens::ode_provider::adjoint::{Objective, PackedPoint};
 use crate::types::{CompiledModel, ModelParameters, Population, Subject};
 use nalgebra::DVector;
-use rayon::prelude::*;
 
 /// The exact per-subject FOCEI gradient `dFᵢ/dx` in the **packed** optimizer space, or
-/// `None` outside the adjoint's scope. `eta_hat` must be the EBE for `unpack_params(x)`.
+/// `None` outside the adjoint's scope. `eta_hat` must be the EBE for `unpack_params(x)`;
+/// an IOV subject passes the stacked EBE `[η_bsv, κ₁ … κ_K]`.
 pub fn subject_packed_gradient(
-    model: &CompiledModel,
-    subject: &Subject,
-    template: &ModelParameters,
-    x: &[f64],
+    model: &CompiledModel, subject: &Subject, template: &ModelParameters, x: &[f64],
     eta_hat: &[f64],
 ) -> Option<Vec<f64>> {
     subject_gradient(model, subject, template, x, eta_hat, true)
 }
 
-/// [`subject_packed_gradient`] for an **IOV** subject, over the stacked EBE
-/// `[η_bsv, κ₁ … κ_K]`.
-pub fn subject_packed_gradient_iov(
-    model: &CompiledModel,
-    subject: &Subject,
-    template: &ModelParameters,
-    x: &[f64],
-    stacked_eta_hat: &[f64],
-) -> Option<Vec<f64>> {
-    subject_gradient(model, subject, template, x, stacked_eta_hat, true)
-}
-
 /// The exact per-subject **FOCE** (Sheiner–Beal, no interaction) gradient `dFᵢ/dx` in the
 /// packed space, at FOCE's frozen-variance EBE.
-pub fn subject_packed_gradient_foce(
-    model: &CompiledModel,
-    subject: &Subject,
-    template: &ModelParameters,
-    x: &[f64],
+#[cfg(test)]
+pub(crate) fn subject_packed_gradient_foce(
+    model: &CompiledModel, subject: &Subject, template: &ModelParameters, x: &[f64],
     eta_hat: &[f64],
 ) -> Option<Vec<f64>> {
     subject_gradient(model, subject, template, x, eta_hat, false)
 }
 
-/// [`subject_packed_gradient_foce`] for an **IOV** subject, over the stacked EBE.
-pub fn subject_packed_gradient_foce_iov(
-    model: &CompiledModel,
-    subject: &Subject,
-    template: &ModelParameters,
-    x: &[f64],
+/// `subject_packed_gradient_foce` for an **IOV** subject, over the stacked EBE.
+#[cfg(test)]
+pub(crate) fn subject_packed_gradient_foce_iov(
+    model: &CompiledModel, subject: &Subject, template: &ModelParameters, x: &[f64],
     stacked_eta_hat: &[f64],
 ) -> Option<Vec<f64>> {
     subject_gradient(model, subject, template, x, stacked_eta_hat, false)
 }
 
 fn subject_gradient(
-    model: &CompiledModel,
-    subject: &Subject,
-    template: &ModelParameters,
-    x: &[f64],
-    eta_hat: &[f64],
-    interaction: bool,
+    model: &CompiledModel, subject: &Subject, template: &ModelParameters, x: &[f64],
+    eta_hat: &[f64], interaction: bool,
 ) -> Option<Vec<f64>> {
     if subject.observations.is_empty() && subject.obs_records.is_empty() {
         return Some(vec![0.0; x.len()]);
@@ -81,11 +58,22 @@ fn subject_gradient(
 /// evaluation rather than once per subject. `eta_hat` is the stacked `[η, κ₁ … κ_K]` under
 /// IOV, as for the per-subject wrappers above.
 pub(crate) fn subject_gradient_at(
-    model: &CompiledModel,
-    subject: &Subject,
-    pt: &PackedPoint<'_>,
-    eta_hat: &[f64],
+    model: &CompiledModel, subject: &Subject, pt: &PackedPoint<'_>, eta_hat: &[f64],
     interaction: bool,
+) -> Option<Vec<f64>> {
+    subject_objective_gradient_at(
+        model,
+        subject,
+        pt,
+        eta_hat,
+        if interaction { Objective::Focei } else { Objective::Foce },
+    )
+}
+
+/// [`subject_gradient_at`] for any [`Objective`] (the covariance step's may be a quadrature).
+pub(crate) fn subject_objective_gradient_at(
+    model: &CompiledModel, subject: &Subject, pt: &PackedPoint<'_>, eta_hat: &[f64],
+    objective: Objective,
 ) -> Option<Vec<f64>> {
     // No data at all contributes nothing; a subject with only non-Gaussian records still
     // carries its term (the adjoint folds it in).
@@ -93,15 +81,7 @@ pub(crate) fn subject_gradient_at(
         return Some(vec![0.0; pt.x.len()]);
     }
     crate::sens::ode_provider::adjoint::subject_adjoint_gradient_at(
-        model,
-        subject,
-        pt,
-        eta_hat,
-        if interaction {
-            Objective::Focei
-        } else {
-            Objective::Foce
-        },
+        model, subject, pt, eta_hat, objective,
     )
 }
 
@@ -114,57 +94,33 @@ pub(crate) fn subject_gradient_at(
 /// `MIXTURE_CLASS` thread-local is set **inside** each rayon worker, so `MIXNUM` resolves
 /// to class `k` there (the calling thread's guard does not reach the workers).
 pub fn per_subject_packed_gradients(
-    model: &CompiledModel,
-    population: &Population,
-    template: &ModelParameters,
-    x: &[f64],
-    eta_hats: &[DVector<f64>],
-    interaction: bool,
-    mixture_class: Option<usize>,
+    model: &CompiledModel, population: &Population, template: &ModelParameters, x: &[f64],
+    eta_hats: &[DVector<f64>], interaction: bool, mixture_class: Option<usize>,
 ) -> Vec<Option<Vec<f64>>> {
     // One unpack for the population (every subject is at the same packed point).
     let pt = PackedPoint::new(template, x);
-    population
-        .subjects
-        .par_iter()
-        .enumerate()
-        .map(|(i, subject)| {
-            let _guard = mixture_class.map(crate::parser::model_parser::MixtureClassGuard::enter);
-            subject_gradient_at(
-                model,
-                subject,
-                pt.as_ref()?,
-                eta_hats[i].as_slice(),
-                interaction,
-            )
-        })
-        .collect()
+    crate::par::map(population.subjects.len(), |i| {
+        let subject = &population.subjects[i];
+        let _guard = mixture_class.map(crate::parser::model_parser::MixtureClassGuard::enter);
+        subject_gradient_at(model, subject, pt.as_ref()?, eta_hats[i].as_slice(), interaction)
+    })
 }
 
 /// [`per_subject_packed_gradients`] for an **IOV** model: `eta_hats[i]` the BSV EBEs and
 /// `kappas[i]` the per-occasion κ̂, stacked into `[η_bsv, κ₁ … κ_K]` per subject.
 pub fn per_subject_packed_gradients_iov(
-    model: &CompiledModel,
-    population: &Population,
-    template: &ModelParameters,
-    x: &[f64],
-    eta_hats: &[DVector<f64>],
-    kappas: &[Vec<DVector<f64>>],
-    interaction: bool,
+    model: &CompiledModel, population: &Population, template: &ModelParameters, x: &[f64],
+    eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], interaction: bool,
 ) -> Vec<Option<Vec<f64>>> {
     let pt = PackedPoint::new(template, x);
-    population
-        .subjects
-        .par_iter()
-        .enumerate()
-        .map(|(i, subject)| {
-            let mut stacked: Vec<f64> = eta_hats[i].iter().copied().collect();
-            for kap in &kappas[i] {
-                stacked.extend(kap.iter().copied());
-            }
-            subject_gradient_at(model, subject, pt.as_ref()?, &stacked, interaction)
-        })
-        .collect()
+    crate::par::map(population.subjects.len(), |i| {
+        let subject = &population.subjects[i];
+        let mut stacked: Vec<f64> = eta_hats[i].iter().copied().collect();
+        for kap in &kappas[i] {
+            stacked.extend(kap.iter().copied());
+        }
+        subject_gradient_at(model, subject, pt.as_ref()?, &stacked, interaction)
+    })
 }
 
 /// θ→packed chain rule `∂θ/∂x`: `θ` when the parameter packs in log-space, else `1.0`.
@@ -175,35 +131,6 @@ pub(crate) fn theta_dx_chain(template: &ModelParameters, theta: &[f64], m: usize
     } else {
         1.0
     }
-}
-
-/// Per-subject `dη̂/dx` Jacobians (one `n_eta`-vector per packed coordinate) for the whole
-/// population, or `None` if any subject is unsupported: the exact mode response
-/// (`adjoint::subject_adjoint_eta_dx`) of the fit's own inner problem — FOCEI's conditional
-/// mode when `interaction`, FOCE's frozen-variance mode otherwise (#2093 review).
-pub fn population_eta_dx(
-    model: &CompiledModel,
-    population: &Population,
-    template: &ModelParameters,
-    x: &[f64],
-    eta_hats: &[DVector<f64>],
-    interaction: bool,
-) -> Option<Vec<Vec<DVector<f64>>>> {
-    let pt = PackedPoint::new(template, x)?;
-    population
-        .subjects
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            crate::sens::ode_provider::adjoint::subject_adjoint_eta_dx_at(
-                model,
-                s,
-                &pt,
-                eta_hats[i].as_slice(),
-                interaction,
-            )
-        })
-        .collect()
 }
 
 /// What an outer gradient evaluation hands the EBE warm start about each subject's mode
@@ -220,6 +147,11 @@ pub(crate) struct ModeResponses {
     /// Under the quadrature, each subject's exact packed score — the rows the gradient sums —
     /// kept for the BHHH decrement at a tolerance stop (`quadrature_predicted_remaining_gain`).
     pub(crate) scores: Option<Vec<Vec<f64>>>,
+    /// Per subject, the stacked `[η̂, κ̂]` its gradient was taken at when the pass polished an
+    /// off-mode start to the mode (`None` for one served where it stood; empty when no pass
+    /// ran). The caller's EBE store takes these ([`adopt_polished_modes`]), so the next
+    /// objective is evaluated at the `η̂` this gradient differentiates.
+    pub(crate) polished: Vec<Option<Vec<f64>>>,
 }
 
 /// The EBE warm start at `x_new` from the modes at `x_prev`: the mode map's first-order
@@ -237,10 +169,7 @@ pub(crate) struct ModeResponses {
 /// rescue that leaves every working prediction alone. A non-finite step leaves the mode, and
 /// a Jacobian column of the wrong length is skipped.
 pub fn predict_warm_etas(
-    prev_etas: &[DVector<f64>],
-    jacs: &[Vec<DVector<f64>>],
-    x_prev: &[f64],
-    x_new: &[f64],
+    prev_etas: &[DVector<f64>], jacs: &[Vec<DVector<f64>>], x_prev: &[f64], x_new: &[f64],
 ) -> Vec<DVector<f64>> {
     prev_etas
         .iter()
@@ -272,23 +201,12 @@ mod first_order_prediction_tests {
     #[test]
     fn the_start_is_the_whole_first_order_expansion() {
         let eta = vec![DVector::from_vec(vec![0.3, -0.1])];
-        let jac = vec![vec![
-            DVector::from_vec(vec![2.0, 0.0]),
-            DVector::from_vec(vec![0.5, -1.0]),
-        ]];
+        let jac = vec![vec![DVector::from_vec(vec![2.0, 0.0]), DVector::from_vec(vec![0.5, -1.0])]];
         for scale in [1e-3, 1.0, 50.0] {
             let p = predict_warm_etas(&eta, &jac, &[1.0, 2.0], &[1.0 + scale, 2.0 + scale]);
             let want = [0.3 + 2.5 * scale, -0.1 - scale];
-            assert!(
-                (p[0][0] - want[0]).abs() < 1e-12 * (1.0 + want[0].abs()),
-                "{}",
-                p[0]
-            );
-            assert!(
-                (p[0][1] - want[1]).abs() < 1e-12 * (1.0 + want[1].abs()),
-                "{}",
-                p[0]
-            );
+            assert!((p[0][0] - want[0]).abs() < 1e-12 * (1.0 + want[0].abs()), "{}", p[0]);
+            assert!((p[0][1] - want[1]).abs() < 1e-12 * (1.0 + want[1].abs()), "{}", p[0]);
         }
     }
 

@@ -24,7 +24,6 @@ use ferx_core::{
     fit, run_covariance, CompiledModel, CovarianceMethod, CovarianceStatus, DoseEvent,
     EstimationMethod, FitOptions, Population, Subject, WarningCode,
 };
-use std::collections::HashMap;
 
 /// One-compartment IV closed form — no ODE solve, so a covariance step that has
 /// to build a real FD Hessian stays fast.
@@ -50,38 +49,15 @@ fn one_cpt_model() -> CompiledModel {
 
 fn subject(id: &str, scale: f64) -> Subject {
     let obs_times: Vec<f64> = vec![0.5, 2.0, 8.0, 24.0];
-    let observations = obs_times
-        .iter()
-        .map(|t| scale * 10.0 * (-0.1 * t).exp())
-        .collect();
+    let observations = obs_times.iter().map(|t| scale * 10.0 * (-0.1 * t).exp()).collect();
     Subject {
-        obs_rgroup: Vec::new(),
         id: id.into(),
         doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
         obs_times,
-        obs_raw_times: Vec::new(),
         observations,
         obs_cmts: vec![1, 1, 1, 1],
-        covariates: HashMap::new(),
-        dose_covariates: Vec::new(),
-        obs_covariates: Vec::new(),
-        pk_only_times: Vec::new(),
-        pk_only_raw_times: Vec::new(),
-        reset_period_times: Vec::new(),
-        pk_only_covariates: Vec::new(),
-        reset_times: Vec::new(),
-        reset_covariates: Vec::new(),
         cens: vec![0; 4],
-        occasions: Vec::new(),
-        obs_l2: Vec::new(),
-        dose_occasions: Vec::new(),
-        reset_occasions: Vec::new(),
-        pk_only_occasions: Vec::new(),
-        fremtype: Vec::new(),
-        obs_records: vec![],
-        endpoint_covariates: Vec::new(),
-        filled_cells: Vec::new(),
-        simulated_mixnum: None,
+        ..Default::default()
     }
 }
 
@@ -92,9 +68,7 @@ fn subject(id: &str, scale: f64) -> Subject {
 /// nothing to do with the label.
 fn population() -> Population {
     Population {
-        subjects: (0..12)
-            .map(|i| subject(&format!("{i}"), 1.0 + 0.05 * i as f64))
-            .collect(),
+        subjects: (0..12).map(|i| subject(&format!("{i}"), 1.0 + 0.05 * i as f64)).collect(),
         covariate_names: Vec::new(),
         dv_column: "DV".into(),
         input_columns: Vec::new(),
@@ -133,18 +107,11 @@ fn a_fit_reports_the_estimator_its_standard_errors_came_from() {
     let model = one_cpt_model();
     let pop = population();
 
-    for requested in [
-        CovarianceMethod::Hessian,
-        CovarianceMethod::CrossProduct,
-        CovarianceMethod::Sandwich,
-    ] {
-        let fit = fit(
-            &model,
-            &pop,
-            &model.default_params,
-            &opts(requested, /* explicit */ true),
-        )
-        .expect("fit");
+    for requested in
+        [CovarianceMethod::Hessian, CovarianceMethod::CrossProduct, CovarianceMethod::Sandwich]
+    {
+        let fit = fit(&model, &pop, &model.default_params, &opts(requested, /* explicit */ true))
+            .expect("fit");
 
         assert!(
             fit.covariance_matrix.is_some(),
@@ -181,11 +148,7 @@ fn a_fit_with_no_covariance_matrix_names_no_estimator() {
     let fit = fit(&model, &pop, &model.default_params, &o).expect("fit");
 
     assert!(fit.covariance_matrix.is_none(), "premise");
-    assert_eq!(
-        fit.covariance_status,
-        CovarianceStatus::NotRequested,
-        "premise"
-    );
+    assert_eq!(fit.covariance_status, CovarianceStatus::NotRequested, "premise");
     assert_eq!(
         fit.covariance_method, None,
         "an estimator name must never outlive the matrix it describes — here there \
@@ -195,6 +158,52 @@ fn a_fit_with_no_covariance_matrix_names_no_estimator() {
         fit.cov_condition_number.is_none() && fit.cov_eigenvalues.is_none(),
         "premise: the quantities the label exists for are absent too"
     );
+}
+
+/// #2695: `cov_fixed` is the held-coordinate mask of the matrix a fit publishes, set by
+/// `fit()` and refreshed by `run_covariance`, and empty when there is no matrix. The FIX θ
+/// is what makes the mask more than a row of `false`. The post-hoc step starts from a fit
+/// whose mask was cleared, so inheriting it would fail; `interface_extras` is not the
+/// engine's to drop.
+#[test]
+fn cov_fixed_is_the_mask_of_the_published_matrix() {
+    let model = parse_model_string(
+        r#"
+[parameters]
+  theta TVCL(1.0, 0.1, 50.0)
+  theta TVV(10.0, 1.0, 500.0) FIX
+  omega ETA_CL ~ 0.04
+  sigma PROP ~ 0.04
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[error_model]
+  DV ~ proportional(PROP)
+"#,
+    )
+    .expect("parse");
+    let pop = population();
+    let o = opts(CovarianceMethod::Hessian, true);
+    let held = vec![false, true, false, false];
+
+    let mut fitted = fit(&model, &pop, &model.default_params, &o).expect("fit");
+    let dim = fitted.covariance_matrix.as_ref().expect("premise").nrows();
+    assert_eq!(dim, held.len(), "premise: the matrix spans the packed layout");
+    assert_eq!(fitted.cov_fixed, held);
+
+    fitted.cov_fixed.clear();
+    fitted.interface_extras = Some("{\"call\": 1}".into());
+    let rerun = run_covariance(&fitted, Some(&model), Some(&pop), &o).expect("run_covariance");
+    assert_eq!(rerun.cov_fixed, held);
+    assert_eq!(rerun.interface_extras, fitted.interface_extras);
+
+    let mut none = opts(CovarianceMethod::Hessian, true);
+    none.run_covariance_step = false;
+    let bare = fit(&model, &pop, &model.default_params, &none).expect("fit");
+    assert!(bare.covariance_matrix.is_none(), "premise");
+    assert!(bare.cov_fixed.is_empty());
 }
 
 /// **G3 — `run_covariance` relabels, and does not inherit — including in the
@@ -227,34 +236,22 @@ fn rerunning_the_covariance_step_relabels_the_result_and_its_payloads() {
     let model = one_cpt_model();
     let pop = population();
 
-    let fitted = fit(
-        &model,
-        &pop,
-        &model.default_params,
-        &opts(CovarianceMethod::Hessian, true),
-    )
-    .expect("fit");
+    let fitted = fit(&model, &pop, &model.default_params, &opts(CovarianceMethod::Hessian, true))
+        .expect("fit");
     assert_eq!(
         fitted.covariance_method,
         Some(CovarianceMethod::Hessian),
         "premise: the incoming fit must already carry a *different* label, or the \
          overwrite below is indistinguishable from doing nothing"
     );
-    let stale_payloads: Vec<_> = fitted
-        .warnings_structured
-        .iter()
-        .filter(|w| is_covariance_code(&w.category))
-        .collect();
+    let stale_payloads: Vec<_> =
+        fitted.warnings_structured.iter().filter(|w| is_covariance_code(&w.category)).collect();
     assert!(
         !stale_payloads.is_empty(),
         "premise: the incoming fit must carry a covariance-step warning whose \
          payload names `r`, or there is no stale provenance for the re-run to \
          correct and this test cannot fail. structured: {:?}",
-        fitted
-            .warnings_structured
-            .iter()
-            .map(|w| &w.category)
-            .collect::<Vec<_>>()
+        fitted.warnings_structured.iter().map(|w| &w.category).collect::<Vec<_>>()
     );
     assert!(
         stale_payloads.iter().any(|w| {
@@ -275,11 +272,7 @@ fn rerunning_the_covariance_step_relabels_the_result_and_its_payloads() {
     )
     .expect("run_covariance");
 
-    assert!(
-        rerun.covariance_matrix.is_some(),
-        "premise: {:?}",
-        rerun.warnings
-    );
+    assert!(rerun.covariance_matrix.is_some(), "premise: {:?}", rerun.warnings);
     // (1) the typed field
     assert_eq!(
         rerun.covariance_method,
@@ -306,10 +299,7 @@ fn rerunning_the_covariance_step_relabels_the_result_and_its_payloads() {
     // ...and the superseded covariance-step warnings are gone from the flat list
     // too, since the step they describe has been replaced.
     assert!(
-        !rerun
-            .warnings
-            .iter()
-            .any(|w| w.contains("eigenvalue floor applied to FD Hessian")),
+        !rerun.warnings.iter().any(|w| w.contains("eigenvalue floor applied to FD Hessian")),
         "the `r` step's eigenvalue-floor warning describes a step that no longer \
          exists — it cannot even arise under the cross-product: {:?}",
         rerun.warnings
@@ -320,11 +310,7 @@ fn rerunning_the_covariance_step_relabels_the_result_and_its_payloads() {
         rerun.warnings_structured.len(),
         "flat and structured warning lists disagree after a re-run:\nflat: {:?}\nstructured: {:?}",
         rerun.warnings,
-        rerun
-            .warnings_structured
-            .iter()
-            .map(|w| &w.message)
-            .collect::<Vec<_>>()
+        rerun.warnings_structured.iter().map(|w| &w.message).collect::<Vec<_>>()
     );
 }
 

@@ -55,8 +55,10 @@
 //! subject**, so that a single `z` mediates every observation. A time-varying NN
 //! input breaks that: there is then a distinct `z^{(e)}` per event, the bias FD
 //! returns `Σ_e ∂NLL/∂z_k^{(e)}`, and the per-event terms are not recoverable
-//! from it. [`NnGradPlan::build`] declines in that case and the caller keeps its
-//! per-θ FD loop — the AGENTS.md "route to FD via a support predicate, and
+//! from it. [`NnGradPlan::build`] declines in that case; the fixed-η score is then
+//! the adjoint's (`exact_theta_score` records the network per event, so a time-varying
+//! input is served exactly, #2786) and the caller's per-θ FD loop runs only when that
+//! adjoint declines — the AGENTS.md "route to FD via a support predicate, and
 //! unit-test the routing" rule. Non-NN θ are never touched by this module, so a
 //! model with no `[covariate_nn]` block is bit-for-bit unaffected.
 //!
@@ -119,20 +121,14 @@ impl NnGradPlan {
     /// own — they keep exactly the FD loop they had.
     #[cfg(not(feature = "nn"))]
     pub(crate) fn build(
-        _model: &CompiledModel,
-        _subject: &Subject,
-        _theta: &[f64],
-        _n_theta: usize,
+        _model: &CompiledModel, _subject: &Subject, _theta: &[f64], _n_theta: usize,
     ) -> Option<Self> {
         None
     }
 
     #[cfg(feature = "nn")]
     pub(crate) fn build(
-        model: &CompiledModel,
-        subject: &Subject,
-        theta: &[f64],
-        n_theta: usize,
+        model: &CompiledModel, subject: &Subject, theta: &[f64], n_theta: usize,
     ) -> Option<Self> {
         if model.covariate_nns.is_empty() {
             return None;
@@ -163,10 +159,7 @@ impl NnGradPlan {
             }
             let covariates = static_nn_input_map(subject, nn.mapper.input_names())?;
             let weights = &theta[nn.weights_offset..end];
-            let jz = nn
-                .mapper
-                .jacobian_preactivation_raw(weights, covariates)
-                .ok()?;
+            let jz = nn.mapper.jacobian_preactivation_raw(weights, covariates).ok()?;
 
             let bias_theta_idx = (0..nn.mapper.mlp().n_outputs())
                 .map(|k| nn.weights_offset + nn.mapper.mlp().output_bias_index(k))
@@ -223,13 +216,8 @@ impl NnGradPlan {
     /// reported gradient entry, it does not make `∂NLL/∂z_k` — which every
     /// other weight in the block needs — cease to exist.
     pub(crate) fn accumulate(
-        &self,
-        mut signed_deriv: impl FnMut(usize, f64) -> f64,
-        theta: &[f64],
-        theta_packs_log_mask: &[bool],
-        lower: &[f64],
-        upper: &[f64],
-        grad: &mut [f64],
+        &self, mut signed_deriv: impl FnMut(usize, f64) -> f64, theta: &[f64],
+        theta_packs_log_mask: &[bool], lower: &[f64], upper: &[f64], grad: &mut [f64],
     ) {
         for block in &self.blocks {
             let range = block.weights_offset..block.weights_offset + block.n_weights;
@@ -249,16 +237,8 @@ impl NnGradPlan {
                 if lower[g] == upper[g] {
                     continue;
                 }
-                let raw: f64 = dz
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &d)| d * block.jz[(k, j)])
-                    .sum();
-                grad[g] = if theta_packs_log_mask[g] {
-                    theta[g] * raw
-                } else {
-                    raw
-                };
+                let raw: f64 = dz.iter().enumerate().map(|(k, &d)| d * block.jz[(k, j)]).sum();
+                grad[g] = if theta_packs_log_mask[g] { theta[g] * raw } else { raw };
             }
         }
     }
@@ -284,8 +264,7 @@ impl NnGradPlan {
 /// correct regardless of which prediction path the subject ends up on.
 #[cfg(feature = "nn")]
 pub(crate) fn static_nn_input_map<'a>(
-    subject: &'a Subject,
-    input_names: &[String],
+    subject: &'a Subject, input_names: &[String],
 ) -> Option<&'a HashMap<String, f64>> {
     let base = &subject.covariates;
     let snapshots = subject

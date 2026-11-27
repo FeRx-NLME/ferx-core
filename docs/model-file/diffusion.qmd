@@ -36,7 +36,16 @@ is:
 V_total = P_ekf[obs_cmt, obs_cmt]  +  V_residual
 ```
 
-where `V_residual` is the variance from the `[error_model]` (sigma-based).
+where `V_residual` is the variance from the `[error_model]` (sigma-based). The
+Kalman update's measurement variance is that row's residual variance at the filter's own
+mean, so one solve gives both the mean and `P`. It is the row's conditional residual variance
+at the current random effects, built the way the row is scored: a custom magnitude (`proportional(SIGMA * THETA)`), a `weight =`, a `power(...)`
+exponent, `block_sigma` correlations and the `iiv_on_ruv` factor `exp(2η)` all reach it
+([#3126](https://github.com/FeRx-NLME/ferx-core/issues/3126)). Before that fix the filter used
+the bare `sigma` variance for every row, so `P` after a subject's first observation ignored
+those terms. Non-interaction FOCE scores its EBE search with the variance frozen at the
+population prediction and without `exp(2η)`; the filter's `R` is not frozen there — it stays
+the conditional variance at the filter's mean and the current η.
 
 So the residual actually scored is the ordinary ODE residual `DV - IPRED`, and
 the inflation `P` depends on the parameters, the sampling times and the residual
@@ -72,6 +81,10 @@ A large estimated `DIFF_CENTRAL` relative to sigma suggests that the ODE
 structure is missing an important mechanism (e.g., a compartment, a feedback
 loop, or a covariate effect).
 
+## Derivatives
+
+Every estimation route on an SDE model is exact (the EKF's process-noise variance is differentiated through the adjoint): FOCE/FOCEI, AGQ/Laplace, IOV, `[scaling]` and LTBS, time-varying covariates, and the covariance step. A steady-state dose, a modeled `RATE`/`D` dose and a rate-defined infusion under an estimated `F` are exact too: a moving infusion window end carries its derivatives through the filter.
+
 ## When to use SDE models
 
 `[diffusion]` buys one extra parameter per state: how much unexplained variance
@@ -86,7 +99,7 @@ observations, with inflations that do not depend on what was observed, so a
 diffusion term cannot follow a subject's drift — it re-weights the fit instead.
 Measured on a two-compartment population fitted as one compartment (40 subjects
 × 14 observations, 5 % proportional error; one variable changed, the
-`[diffusion]` block):
+`[diffusion]` block; Durbin-Watson as computed through 0.4.0, before it was pair-normalised):
 
 | Model | OFV | Durbin-Watson | Fitted CL (truth 1.0) |
 |---|---|---|---|
@@ -188,8 +201,10 @@ the ODE alone explains the data; a large value suggests model misspecification.
 | Situation | Behaviour |
 |---|---|
 | `[diffusion]` on an analytical PK model (`pk ...`) | Parse-time error |
-| `method = saem` with `[diffusion]` | Hard error at fit time |
-| Analytic gradients with `[diffusion]` | Not supported; use `gradient_method = fd` |
+| `method = saem` with `[diffusion]` and `block_sigma` | Hard error at fit time |
+| `[scaling]` or a log-transform-both-sides error model with `[diffusion]` | Parse-time error |
+| Analytic gradients with `[diffusion]` | Exact on every route: FOCE/FOCEI, AGQ/Laplace, the covariance step, fixed-EBE scores (GN, trust region), SAEM's IMH proposal, IOV, steady state, a modeled `RATE`/`D`, a custom magnitude, `weight =`, `power(...)` and `iiv_on_ruv` |
+| `block_sigma` with `[diffusion]` (FOCE/FOCEI, AGQ/Laplace) | Supported; the Kalman `R` carries the correlation. The gradient, inner gradient and covariance step use **finite differences** for this combination, so `optimizer = auto` resolves as it does without an exact gradient — BOBYQA, unless the model has more than 64 free parameters ([#3127](https://github.com/FeRx-NLME/ferx-core/issues/3127)) |
 | State name not in `states = [...]` | Parse-time error |
 | Negative initial value | Parse-time error |
 
@@ -262,8 +277,8 @@ dose): one `SS=1, II=12` record scored **610.41** where the 41 explicit records 
 **489.88**, while the ODE path gave the identical objective both ways. The two spellings
 now agree to `1e-9` relative in `IPRED` and in the filter covariance at every sample, and
 so does an `SS=1` infusion against its explicit infusion train on a right-hand side reading
-`TAD`. An `SS=1` infusion longer than `II` (overlapping pulses) is the one steady-state
-shape neither engine equilibrates; `W_STEADY_STATE_INFUSION` names it at check time.
+`TAD`, and an `SS=1` infusion longer than `II` (overlapping pulses) against its explicit
+overlapping train.
 
 The run-in reads model time the way the ODE run-in does: each cycle is integrated on a
 clock whose origin is its own pulse, so `TAD` is anchored per window, `T` / `TIME` take

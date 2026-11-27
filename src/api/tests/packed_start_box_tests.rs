@@ -20,6 +20,7 @@
 //!   predicate stops firing altogether.
 
 use super::*;
+use crate::diagnostics::Severity;
 use crate::estimation::parameterization::{
     coordinate_kinds, coordinates_outside_bounds, pack_params, pack_with_bounds, BoxSide,
     PackedCoordKind,
@@ -108,6 +109,17 @@ fn box_diags(params_block: &str) -> Vec<Diagnostic> {
     check_packed_start_in_box(&model.default_params, &FitOptions::default())
 }
 
+/// An evaluation-only run: `maxiter = 0` and no stage that searches anyway.
+fn eval_only() -> FitOptions {
+    FitOptions { outer_maxiter: 0, ..FitOptions::default() }
+}
+
+/// The check on an evaluation-only run.
+fn eval_only_diags(theta_line: &str) -> Vec<Diagnostic> {
+    let model = model_with_parameters(&params_with_theta(theta_line));
+    check_packed_start_in_box(&model.default_params, &eval_only())
+}
+
 fn only_message(diags: &[Diagnostic]) -> String {
     assert_eq!(
         diags.len(),
@@ -136,10 +148,7 @@ fn a_theta_start_strictly_outside_its_declared_range_is_an_error() {
     let below = box_diags(&params_with_theta("theta TVCL(0.05, 0.1, 10.0)"));
     let msg = only_message(&below);
     assert_eq!(below[0].code, "E_THETA_INIT_OUTSIDE_BOUNDS");
-    assert!(
-        below[0].is_error(),
-        "a declared bound is the user's own: {msg}"
-    );
+    assert!(below[0].is_error(), "a declared bound is the user's own: {msg}");
     assert!(msg.contains("TVCL"), "{msg}");
     assert!(msg.contains("below"), "{msg}");
 
@@ -222,10 +231,7 @@ fn a_theta_below_a_declared_lower_bound_of_zero_is_still_an_error() {
     assert_eq!(diags[0].code, "E_THETA_INIT_OUTSIDE_BOUNDS");
     assert!(diags[0].is_error(), "{msg}");
     assert!(msg.contains("starts at -5e0"), "{msg}");
-    assert!(
-        msg.contains("below its own declared lower bound of 0e0"),
-        "{msg}"
-    );
+    assert!(msg.contains("below its own declared lower bound of 0e0"), "{msg}");
     // The message names where the fit really begins — the floor, not the
     // declared bound. `1e-10` formats as `1e-10` under `{:e}`.
     assert!(
@@ -242,11 +248,7 @@ fn a_theta_below_a_declared_lower_bound_of_zero_is_still_an_error() {
         "1e-12 is inside [0, 10]; nothing here is an error — {control:#?}"
     );
     assert_eq!(
-        control
-            .iter()
-            .map(|d| d.code.as_str())
-            .collect::<Vec<_>>()
-            .as_slice(),
+        control.iter().map(|d| d.code.as_str()).collect::<Vec<_>>().as_slice(),
         ["W_INIT_NOT_REPRESENTABLE"],
         "the floor moving 1e-12 to 1e-10 is #1307's object, not this error's"
     );
@@ -275,10 +277,7 @@ fn a_fixed_theta_outside_its_declared_range_is_left_alone() {
     assert!(p.theta_fixed[0], "premise: the declaration is FIX-ed");
     let start = pack_with_bounds(p);
     assert_eq!(
-        (
-            start.bounds.lower[0].to_bits(),
-            start.bounds.upper[0].to_bits()
-        ),
+        (start.bounds.lower[0].to_bits(), start.bounds.upper[0].to_bits()),
         (start.packed[0].to_bits(), start.packed[0].to_bits()),
         "premise: the box is pinned to the packed start, so the fit runs at \
          the declared 0.05 and the clamp moves nothing"
@@ -337,7 +336,7 @@ fn the_theta_remedy_never_advertises_a_bound_ferx_cannot_represent() {
 /// premise.
 ///
 /// Both arms are shapes that live in this repo today: `theta TVF(1.0, 0.01,
-/// 1.0)` (`crates/ferx-tools/src/iivsearch/mod_tests.rs`) and `theta TVLAG(0.0,
+/// 1.0)` (`crates/ferx-search/src/iivsearch/mod_tests.rs`) and `theta TVLAG(0.0,
 /// 0.0, 12.0)` (`tests/per_route_lag.rs`). An inclusive rule would reject both
 /// to catch nothing.
 ///
@@ -346,19 +345,14 @@ fn the_theta_remedy_never_advertises_a_bound_ferx_cannot_represent() {
 /// that had simply stopped firing.
 #[test]
 fn a_theta_start_exactly_on_a_declared_bound_is_left_alone() {
-    for (line, on_upper) in [
-        ("theta TVCL(1.0, 0.01, 1.0)", true),
-        ("theta TVCL(0.0, 0.0, 12.0)", false),
-    ] {
+    for (line, on_upper) in
+        [("theta TVCL(1.0, 0.01, 1.0)", true), ("theta TVCL(0.0, 0.0, 12.0)", false)]
+    {
         let params = params_with_theta(line);
         let model = model_with_parameters(&params);
         let p = &model.default_params;
         let start = pack_with_bounds(p);
-        let bound = if on_upper {
-            start.bounds.upper[0]
-        } else {
-            start.bounds.lower[0]
-        };
+        let bound = if on_upper { start.bounds.upper[0] } else { start.bounds.lower[0] };
         assert_eq!(
             start.packed[0].to_bits(),
             bound.to_bits(),
@@ -398,19 +392,10 @@ fn a_theta_start_exactly_on_a_declared_bound_is_left_alone() {
 fn a_theta_start_past_the_hidden_upper_cap_is_a_warning_not_an_error() {
     let diags = box_diags(&params_with_theta("theta TVCL(1e11, 0.001, 1e12)"));
     let msg = only_message(&diags);
-    assert!(
-        !diags[0].is_error(),
-        "the cap is ferx's, not the user's: {msg}"
-    );
+    assert!(!diags[0].is_error(), "the cap is ferx's, not the user's: {msg}");
     assert_eq!(diags[0].code, "W_INIT_OUTSIDE_BOUNDS");
-    assert!(
-        msg.contains("internal"),
-        "the message must say whose bound this is: {msg}"
-    );
-    assert!(
-        !msg.contains("its own declared"),
-        "must not blame the declaration: {msg}"
-    );
+    assert!(msg.contains("internal"), "the message must say whose bound this is: {msg}");
+    assert!(!msg.contains("its own declared"), "must not blame the declaration: {msg}");
 
     // The premise, stated rather than assumed: the start really is inside the
     // declared box, and it is the cap that excludes it.
@@ -434,10 +419,7 @@ fn a_theta_start_past_the_hidden_upper_cap_is_a_warning_not_an_error() {
 fn a_free_omega_start_above_the_upper_rail_is_reported_as_a_warning() {
     let diags = box_diags(&params_with_omega("omega ETA_CL ~ 1e8"));
     let msg = only_message(&diags);
-    assert!(
-        !diags[0].is_error(),
-        "the rail recovers, so: warning — {msg}"
-    );
+    assert!(!diags[0].is_error(), "the rail recovers, so: warning — {msg}");
     assert_eq!(diags[0].code, "W_INIT_OUTSIDE_BOUNDS");
     assert!(msg.contains("ETA_CL"), "{msg}");
     assert!(msg.contains("above"), "{msg}");
@@ -469,10 +451,7 @@ fn a_fixed_omega_start_is_never_out_of_box_because_the_box_is_pinned_to_it() {
     assert!(start.fixed[i], "premise: the coordinate is FIX-ed");
     assert_eq!(start.bounds.lower[i].to_bits(), start.packed[i].to_bits());
     assert_eq!(start.bounds.upper[i].to_bits(), start.packed[i].to_bits());
-    assert!(
-        box_diags(&params).is_empty(),
-        "a pinned box cannot be strictly escaped"
-    );
+    assert!(box_diags(&params).is_empty(), "a pinned box cannot be strictly escaped");
     // The same declaration *without* `FIX` is reported — so the silence above
     // is the pin, not the predicate having stopped working.
     assert_eq!(box_diags(&params_with_omega("omega ETA_CL ~ 1e8")).len(), 1);
@@ -507,10 +486,7 @@ fn a_sigma_start_outside_either_rail_is_a_warning_that_does_not_refuse_the_fit()
     ] {
         let diags = box_diags(&params_with_sigma(line));
         let msg = only_message(&diags);
-        assert!(
-            !diags[0].is_error(),
-            "{line}: Σ recovers from its rails — {msg}"
-        );
+        assert!(!diags[0].is_error(), "{line}: Σ recovers from its rails — {msg}");
         assert_eq!(diags[0].code, "W_INIT_OUTSIDE_BOUNDS");
         assert!(msg.contains("PROP_ERR"), "{msg}");
         // The number itself, so a change of scale or of format reddens this.
@@ -543,37 +519,35 @@ fn a_sigma_start_outside_either_rail_is_a_warning_that_does_not_refuse_the_fit()
 
 // ── T7: the eval-only exemption, asserted as a straddle ───────────────────
 
-/// Regression: removing the `outer_search_runs` gate.
+/// Regression: removing the `outer_search_runs` gate, in either direction.
 ///
 /// An eval-only run clamps too — it just does not *hold* the clamped value
-/// through a search, which is the stickiness this check exists to warn about.
+/// through a search, which is the stickiness the **error** exists for.
 /// `tests/check_command.rs::an_eval_only_fit_reports_the_rail_not_the_declared_zero`
 /// pins that `fit()` succeeds at `outer_maxiter = 0`, so an eval-only error
-/// reddens it too.
+/// reddens it too. Since #2865 the same start is a **warning** there, because
+/// the one OFV such a run reports is the OFV of the bound.
 ///
-/// Asserted as a **straddle** — the same start under `= 0` and under `= 1` —
-/// so it cannot go quietly green by the predicate never firing at all.
+/// Asserted as a **straddle** — the same start under `= 0` and under `= 1`,
+/// with the code and the severity on both sides — so neither verdict can take
+/// over the other's side, and it cannot go green by the predicate never firing.
 #[test]
-fn the_eval_only_exemption_is_a_straddle_not_a_blanket_silence() {
+fn an_eval_only_run_warns_where_a_searching_run_refuses() {
     let model = model_with_parameters(&params_with_theta("theta TVCL(0.05, 0.1, 10.0)"));
     let p = &model.default_params;
 
-    let eval_only = FitOptions {
-        outer_maxiter: 0,
-        ..FitOptions::default()
-    };
-    let searching = FitOptions {
-        outer_maxiter: 1,
-        ..FitOptions::default()
-    };
-    assert!(
-        check_packed_start_in_box(p, &eval_only).is_empty(),
-        "an eval-only run is exempt"
-    );
+    let searching = FitOptions { outer_maxiter: 1, ..FitOptions::default() };
+    let at_zero = check_packed_start_in_box(p, &eval_only());
     assert_eq!(
-        check_packed_start_in_box(p, &searching).len(),
-        1,
-        "and one outer iteration is enough to make it matter"
+        at_zero.iter().map(|d| (d.code.as_str(), d.severity)).collect::<Vec<_>>(),
+        [("W_THETA_INIT_OUTSIDE_BOUNDS", Severity::Warning)],
+        "an eval-only run is warned, not refused"
+    );
+    let with_search = check_packed_start_in_box(p, &searching);
+    assert_eq!(
+        with_search.iter().map(|d| (d.code.as_str(), d.severity)).collect::<Vec<_>>(),
+        [("E_THETA_INIT_OUTSIDE_BOUNDS", Severity::Error)],
+        "and one outer iteration is enough to make it a refusal"
     );
 }
 
@@ -624,9 +598,8 @@ fn the_two_start_checks_partition_the_out_of_box_coordinates() {
 
     let start = pack_with_bounds(p);
     let kinds = coordinate_kinds(p);
-    let all: Vec<(usize, BoxSide)> = coordinates_outside_bounds(&start, &kinds)
-        .map(|h| (h.index, h.side))
-        .collect();
+    let all: Vec<(usize, BoxSide)> =
+        coordinates_outside_bounds(&start, &kinds).map(|h| (h.index, h.side)).collect();
     // Four kinds+sides, or the fixture has stopped exercising the partition.
     // Four of the nine reachable combinations, not all of them — see the doc
     // comment.
@@ -640,11 +613,7 @@ fn the_two_start_checks_partition_the_out_of_box_coordinates() {
     // diagonals, i.e. the `Below` half of the out-of-box set on those.
     let rails = check_variance_init_rails(p, &opts);
     let boxed = check_packed_start_in_box(p, &opts);
-    assert_eq!(
-        rails.len(),
-        1,
-        "ETA_CL below its rail, and only that: {rails:#?}"
-    );
+    assert_eq!(rails.len(), 1, "ETA_CL below its rail, and only that: {rails:#?}");
     assert_eq!(
         boxed.len(),
         3,
@@ -696,9 +665,10 @@ fn the_two_start_checks_partition_the_out_of_box_coordinates() {
 /// the box while another drifted in — this fails on the *identity* of the
 /// coordinate, so either direction reddens.
 ///
-/// The twelve entries below are all `OmegaDiagonal` / `Below`, i.e. all already
-/// in #1229's scope: nine simulate-only adaptive-dosing models declaring
-/// `omega ~ 1e-10` (the ninth is the #945 mrgsolve kit's model), two `reset_init_snapshot_*` anchors declaring `~ 0.0`, and
+/// The fourteen entries below are all `OmegaDiagonal` / `Below`, i.e. all already
+/// in #1229's scope: eleven simulate-only adaptive-dosing models declaring
+/// `omega ~ 1e-10` (the ninth is the #945 mrgsolve kit's model, the tenth #944's
+/// mg/kg example, the eleventh its `round_to` twin), two `reset_init_snapshot_*` anchors declaring `~ 0.0`, and
 /// `tests/fixtures/iov_scaling.ferx` declaring `kappa KAPPA_V ~ 0.000001`.
 /// **Zero** θ, Σ, off-diagonal or upper-rail hits — which is what makes this
 /// change safe for everything shipped.
@@ -707,7 +677,7 @@ fn the_two_start_checks_partition_the_out_of_box_coordinates() {
 /// Round 1's review verified the wider scope by hand and the committed test did
 /// not inherit it: `.ferx` files also live in `tests/fixtures/`, `tests/nonmem/`,
 /// `tests/reference/` and `tools/`, and `tests/fixtures/` is where the next
-/// fixture lands. The eleventh entry is exactly what the narrower sweep missed
+/// fixture lands. The `tests/fixtures/` entry is exactly what the narrower sweep missed
 /// (#1309 review).
 ///
 /// Both start-side predicates are ratcheted here, not just the out-of-box one.
@@ -717,13 +687,15 @@ fn the_two_start_checks_partition_the_out_of_box_coordinates() {
 /// no corpus guard at all. The corpus carries **zero** inverted boxes; this is
 /// what keeps that true.
 #[test]
-fn no_shipped_model_file_starts_outside_its_box_except_the_known_twelve() {
+fn no_shipped_model_file_starts_outside_its_box_except_the_known_fourteen() {
     let allowed: std::collections::BTreeSet<&str> = [
         "examples/adaptive_platelet_ladder.ferx::ETA_CL",
         "examples/adaptive_vanco_auc.ferx::ETA_CL",
         "examples/adaptive_vanco_iov.ferx::ETA_CL",
         "examples/adaptive_vanco_iov_loading.ferx::ETA_CL",
         "examples/adaptive_vanco_loading.ferx::ETA_CL",
+        "examples/adaptive_vanco_mgkg.ferx::ETA_CL",
+        "examples/adaptive_vanco_mgkg_rounded.ferx::ETA_CL",
         "examples/adaptive_vanco_renal.ferx::ETA_CL",
         "examples/adaptive_vanco_renal_iov.ferx::ETA_CL",
         "examples/adaptive_vanco_renal_loading.ferx::ETA_CL",
@@ -742,11 +714,7 @@ fn no_shipped_model_file_starts_outside_its_box_except_the_known_twelve() {
         };
         for e in entries.flatten() {
             let path = e.path();
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
+            let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
             if path.is_dir() {
                 // `target/` holds build output, `.claude/worktrees/` holds
                 // whole other checkouts of this repo — neither is this tree.
@@ -782,11 +750,7 @@ fn no_shipped_model_file_starts_outside_its_box_except_the_known_twelve() {
         let start = pack_with_bounds(p);
         let kinds = coordinate_kinds(p);
         let names = crate::estimation::parameterization::coordinate_names(p);
-        let file = path
-            .strip_prefix("./")
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string();
+        let file = path.strip_prefix("./").unwrap_or(path).to_string_lossy().to_string();
         for hit in coordinates_outside_bounds(&start, &kinds) {
             assert_eq!(
                 (hit.kind, hit.side),
@@ -833,10 +797,7 @@ fn no_shipped_model_file_starts_outside_its_box_except_the_known_twelve() {
          `E_THETA_INIT_OUTSIDE_BOUNDS` refuses these: {declared:?}"
     );
     let found_refs: std::collections::BTreeSet<&str> = found.iter().map(String::as_str).collect();
-    assert_eq!(
-        found_refs, allowed,
-        "the set of shipped out-of-box coordinates changed"
-    );
+    assert_eq!(found_refs, allowed, "the set of shipped out-of-box coordinates changed");
 }
 
 // ── T15 (#1309 review): an EMPTY box, which used to abort the process ──────
@@ -907,10 +868,7 @@ fn a_theta_whose_packed_box_is_empty_is_an_error_not_a_panic() {
         crate::diagnostics::first_error(&control).is_ok(),
         "an upper bound above the 1e-10 floor leaves a representable box — {control:#?}"
     );
-    assert!(
-        !control.iter().any(|d| d.code == "E_INIT_BOUNDS_INVERTED"),
-        "{control:#?}"
-    );
+    assert!(!control.iter().any(|d| d.code == "E_INIT_BOUNDS_INVERTED"), "{control:#?}");
 }
 
 /// The empty-box error is **not** exempt at `outer_maxiter = 0`, unlike every
@@ -923,10 +881,7 @@ fn a_theta_whose_packed_box_is_empty_is_an_error_not_a_panic() {
 /// out-of-box error on the same fixture shape, which *is* exempt.
 #[test]
 fn the_empty_box_error_survives_the_eval_only_exemption() {
-    let eval_only = FitOptions {
-        outer_maxiter: 0,
-        ..FitOptions::default()
-    };
+    let eval_only = FitOptions { outer_maxiter: 0, ..FitOptions::default() };
 
     let empty = model_with_parameters(&params_with_theta("theta TVCL(1.0, 5.0, 2.0)"));
     let d = check_packed_start_in_box(&empty.default_params, &eval_only);
@@ -934,12 +889,14 @@ fn the_empty_box_error_survives_the_eval_only_exemption() {
     assert_eq!(d[0].code, "E_INIT_BOUNDS_INVERTED");
 
     // The other side of the straddle: a merely out-of-box start on the same
-    // model shape stays exempt, so this test pins the *difference* rather than
-    // the exemption having been deleted wholesale.
+    // model shape is not an **error** at `maxiter = 0` (it is a warning since
+    // #2865), so this test pins the *difference* rather than the exemption
+    // having been deleted wholesale.
     let outside = model_with_parameters(&params_with_theta("theta TVCL(0.05, 0.1, 10.0)"));
+    let d = check_packed_start_in_box(&outside.default_params, &eval_only);
     assert!(
-        check_packed_start_in_box(&outside.default_params, &eval_only).is_empty(),
-        "a clamped-but-orderable start is still exempt at maxiter = 0"
+        d.iter().all(|x| x.severity != Severity::Error),
+        "a clamped-but-orderable start is never refused at maxiter = 0: {d:#?}"
     );
 }
 
@@ -965,9 +922,8 @@ fn an_omega_off_diagonal_above_its_rail_is_reported_as_a_warning() {
     // of box and it is the off-diagonal.
     let start = pack_with_bounds(p);
     let kinds = coordinate_kinds(p);
-    let hits: Vec<_> = coordinates_outside_bounds(&start, &kinds)
-        .map(|h| (h.kind, h.side))
-        .collect();
+    let hits: Vec<_> =
+        coordinates_outside_bounds(&start, &kinds).map(|h| (h.kind, h.side)).collect();
     assert_eq!(
         hits,
         vec![(PackedCoordKind::OmegaOffDiagonal, BoxSide::Above)],
@@ -976,19 +932,13 @@ fn an_omega_off_diagonal_above_its_rail_is_reported_as_a_warning() {
 
     let diags = check_packed_start_in_box(p, &FitOptions::default());
     let msg = only_message(&diags);
-    assert!(
-        !diags[0].is_error(),
-        "either rail is a runaway, not a collapse"
-    );
+    assert!(!diags[0].is_error(), "either rail is a runaway, not a collapse");
     assert_eq!(diags[0].code, "W_INIT_OUTSIDE_BOUNDS");
     assert!(
         msg.contains("Cholesky element"),
         "the off-diagonal arm names the coordinate it clamps: {msg}"
     );
-    assert!(
-        msg.contains("1.500e1"),
-        "the element, at three digits: {msg}"
-    );
+    assert!(msg.contains("1.500e1"), "the element, at three digits: {msg}");
     assert!(msg.contains("rail of 1e1"), "the rail: {msg}");
     assert!(msg.contains("covariances"), "the remedy: {msg}");
 
@@ -1024,10 +974,8 @@ fn a_block_omega_diagonal_is_reported_as_a_cholesky_diagonal_not_a_variance() {
     let p = &model.default_params;
     let diags = check_packed_start_in_box(p, &FitOptions::default());
 
-    let diag = diags
-        .iter()
-        .find(|d| d.message.contains("Cholesky diagonal"))
-        .unwrap_or_else(|| {
+    let diag =
+        diags.iter().find(|d| d.message.contains("Cholesky diagonal")).unwrap_or_else(|| {
             panic!(
                 "a block Ω diagonal must be described as one: {:#?}",
                 diags.iter().map(|d| &d.message).collect::<Vec<_>>()
@@ -1037,11 +985,7 @@ fn a_block_omega_diagonal_is_reported_as_a_cholesky_diagonal_not_a_variance() {
     assert!(diag.message.contains("`block_omega`"), "{}", diag.message);
     // The mechanism, not just the wording: the number quoted is L₂₂², and the
     // message says so rather than calling it ETA_V's variance.
-    assert!(
-        diag.message.contains("L² = 2.889e5"),
-        "quote L², at three digits: {}",
-        diag.message
-    );
+    assert!(diag.message.contains("L² = 2.889e5"), "quote L², at three digits: {}", diag.message);
     assert!(
         !diag.message.contains("a variance of"),
         "must not claim the declared variance on a block: {}",
@@ -1064,16 +1008,10 @@ fn a_block_omega_diagonal_is_reported_as_a_cholesky_diagonal_not_a_variance() {
         "a diagonal Ω keeps the variance wording, and there L_ii² *is* the \
          declared 1e8: {dmsg}"
     );
-    assert!(
-        !dmsg.contains("Cholesky diagonal"),
-        "and does not borrow the block wording: {dmsg}"
-    );
+    assert!(!dmsg.contains("Cholesky diagonal"), "and does not borrow the block wording: {dmsg}");
     // #1309 review: every computed number is at three digits. `{:e}` printed
     // this rail as `1.6275479141900392e5`.
-    assert!(
-        dmsg.contains("rail of 1.628e5"),
-        "the rail, at three digits: {dmsg}"
-    );
+    assert!(dmsg.contains("rail of 1.628e5"), "the rail, at three digits: {dmsg}");
 }
 
 // ── T18 (#1309 review round 2): an empty box silences one coordinate ───────
@@ -1186,10 +1124,8 @@ fn an_inverted_theta_is_not_also_reported_against_its_declared_range() {
 /// swapping in a silent one is process-global and races the parallel harness.
 #[test]
 fn clamping_into_an_empty_box_names_its_guarantor() {
-    let bounds = crate::estimation::parameterization::PackedBounds {
-        lower: vec![5.0],
-        upper: vec![2.0],
-    };
+    let bounds =
+        crate::estimation::parameterization::PackedBounds { lower: vec![5.0], upper: vec![2.0] };
     let caught = std::panic::catch_unwind(|| {
         let mut x = [3.0];
         crate::estimation::parameterization::clamp_to_bounds(&mut x, &bounds);
@@ -1206,10 +1142,7 @@ fn clamping_into_an_empty_box_names_its_guarantor() {
             "the guard must name the check that is supposed to have stopped the \
              fit first — got {msg:?}"
         );
-        assert!(
-            msg.contains("coordinate 0"),
-            "…and which coordinate — got {msg:?}"
-        );
+        assert!(msg.contains("coordinate 0"), "…and which coordinate — got {msg:?}");
     } else {
         assert!(
             msg.contains("min > max"),
@@ -1335,9 +1268,7 @@ fn a_fixed_theta_at_zero_is_reported_because_the_log_packing_cannot_hold_it() {
     // spelling takes a default lower bound of 1e-9, which selects log packing.
     assert!(p.theta_fixed[0]);
     assert_eq!(p.theta[0], 0.0);
-    assert!(crate::estimation::parameterization::theta_packs_log(
-        p.theta_lower[0]
-    ));
+    assert!(crate::estimation::parameterization::theta_packs_log(p.theta_lower[0]));
 
     let start = pack_with_bounds(p);
     assert_eq!(start.moves.len(), 1);
@@ -1395,10 +1326,7 @@ fn a_free_theta_below_the_log_floor_is_reported_where_both_box_walks_are_blind()
          equality is the blind spot"
     );
     assert_eq!(coordinates_outside_bounds(&start, &kinds).count(), 0);
-    assert_eq!(
-        crate::estimation::parameterization::theta_outside_declared_range(p).count(),
-        0
-    );
+    assert_eq!(crate::estimation::parameterization::theta_outside_declared_range(p).count(), 0);
 
     let diags = box_diags(&params);
     assert_eq!(only_message(&diags).is_empty(), false);
@@ -1447,10 +1375,7 @@ fn a_coordinate_the_box_also_moves_is_left_to_the_box_check() {
 /// *is* exempt, so it cannot pass by the predicate having stopped firing.
 #[test]
 fn a_value_the_packer_moved_is_reported_even_at_maxiter_zero() {
-    let eval_only = FitOptions {
-        outer_maxiter: 0,
-        ..FitOptions::default()
-    };
+    let eval_only = FitOptions { outer_maxiter: 0, ..FitOptions::default() };
 
     let held_zero = model_with_parameters(&params_with_theta("theta TVCL(0.0, FIX)"));
     let d = check_packed_start_in_box(&held_zero.default_params, &eval_only);
@@ -1486,10 +1411,7 @@ fn the_not_representable_warning_classifies_as_its_own_code() {
         msg.contains(START_OUT_OF_BOX_TOKEN),
         "the collision this test is about must actually be present — {msg}"
     );
-    assert_eq!(
-        classify_warning(&msg).category,
-        WarningCode::InitNotRepresentable
-    );
+    assert_eq!(classify_warning(&msg).category, WarningCode::InitNotRepresentable);
 }
 
 /// Regression: this check becoming noise.
@@ -1516,9 +1438,7 @@ fn only_one_shipped_model_file_declares_a_value_the_packer_cannot_hold() {
     // numerically indistinguishable from `0` in `exp(TVBETA · conc)` and is why
     // the anchor was green without anyone noticing (#1307).
     let allowed: std::collections::BTreeSet<String> =
-        ["./nonmem_anchor/ss_chz_const_fit.ferx::TVBETA".to_string()]
-            .into_iter()
-            .collect();
+        ["./nonmem_anchor/ss_chz_const_fit.ferx::TVBETA".to_string()].into_iter().collect();
 
     fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1526,11 +1446,7 @@ fn only_one_shipped_model_file_declares_a_value_the_packer_cannot_hold() {
         };
         for e in entries.flatten() {
             let path = e.path();
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
+            let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
             if path.is_dir() {
                 if matches!(name.as_str(), "target" | ".git" | ".claude" | "_site") {
                     continue;
@@ -1558,10 +1474,7 @@ fn only_one_shipped_model_file_declares_a_value_the_packer_cannot_hold() {
         let p = &model.default_params;
         let names = crate::estimation::parameterization::coordinate_names(p);
         for mv in &pack_with_bounds(p).moves {
-            let name = names
-                .get(mv.index)
-                .cloned()
-                .unwrap_or_else(|| format!("#{}", mv.index));
+            let name = names.get(mv.index).cloned().unwrap_or_else(|| format!("#{}", mv.index));
             found.insert(format!("{}::{name}", path.display()));
         }
     }
@@ -1610,10 +1523,7 @@ fn a_correlation_at_the_unit_boundary_is_reported_with_its_own_remedy() {
 
     let start = pack_with_bounds(&params);
     let idx = start.packed.len() - 1;
-    assert!(
-        start.packed[idx].is_finite(),
-        "atanh(1) is +inf and must not reach the optimizer"
-    );
+    assert!(start.packed[idx].is_finite(), "atanh(1) is +inf and must not reach the optimizer");
     assert_eq!(start.moves.len(), 1, "one guard, not the rail as well");
 
     let diags = check_packed_start_in_box(&params, &FitOptions::default());
@@ -1688,64 +1598,62 @@ fn a_fixed_correlation_above_the_old_unit_clamp_is_still_held_exactly() {
         "a FIX-ed ρ must be held exactly across the whole open interval; got {seen} \
          (the pre-review value was 0.999999)"
     );
-    assert!(
-        start.moves.is_empty(),
-        "an admissible ρ is not a guard hit: {:#?}",
-        start.moves
-    );
+    assert!(start.moves.is_empty(), "an admissible ρ is not a guard hit: {:#?}", start.moves);
     assert!(
         check_packed_start_in_box(p, &FitOptions::default()).is_empty(),
         "nothing was moved, so nothing is reported"
     );
 }
 
-/// Regression: the `claimed` set suppressing this arm at `maxiter = 0` while
-/// producing nothing itself.
+/// Regression: a coordinate two arms can see being reported by neither, or by
+/// both.
 ///
-/// `claimed` was built unconditionally from the two walks that sit *after* the
-/// eval-only early return. `theta TVCL(-5.0, 0.0, 10.0)` has both a `ValueFloor`
-/// move and a declared-range violation, so at `maxiter = 0` the move was
-/// filtered as "someone else will report it" and then nobody did — `ferx check`
-/// and `fit()` said **nothing at all** about a run that scores `1e-10` rather
-/// than the declared `-5`. That is the precise guarantee the arm exists to make.
+/// `theta TVCL(-5.0, 0.0, 10.0)` has both a `ValueFloor` move and a
+/// declared-range violation. `claimed` once held the declared-range walk
+/// unconditionally while that walk sat *after* the eval-only early return, so at
+/// `maxiter = 0` the move was filtered as "someone else will report it" and then
+/// nobody did — `ferx check` and `fit()` said **nothing at all** about a run
+/// that scores `1e-10` rather than the declared `-5` (#1307 review round 1).
 ///
-/// Asserted as a straddle: the same declaration with a search *is* claimed, and
-/// reports the declared-range error instead. Without that half this would pass
-/// for a check that had simply started double-reporting.
+/// Since #2865 the declared-range walk emits on every run, so it claims the
+/// coordinate on every run and the report is exactly one diagnostic either way:
+/// the warning at `maxiter = 0`, the error with a search. The eval-only message
+/// has to carry what the not-representable one used to say there — the value
+/// scored is the `1e-10` floor, which is neither the declared start nor the
+/// declared bound.
+///
+/// The rail walk is the arm that is still silent at `maxiter = 0`;
+/// `a_double_move_names_the_value_the_fit_actually_uses` is where the
+/// not-representable arm speaks for it.
 #[test]
-fn a_doubly_claimed_coordinate_is_still_reported_when_the_other_walk_is_exempt() {
+fn a_doubly_claimed_coordinate_is_reported_exactly_once_on_every_run() {
     let params = params_with_theta("theta TVCL(-5.0, 0.0, 10.0)");
     let model = model_with_parameters(&params);
     let p = &model.default_params;
 
     // Premise: this coordinate really is claimed by the declared-range walk, so
     // the suppression path is the one under test.
-    assert_eq!(
-        crate::estimation::parameterization::theta_outside_declared_range(p).count(),
-        1
-    );
+    assert_eq!(crate::estimation::parameterization::theta_outside_declared_range(p).count(), 1);
     assert_eq!(pack_with_bounds(p).moves.len(), 1);
 
-    // Eval-only: the other walk never runs, so this arm must speak.
-    let eval_only = FitOptions {
-        outer_maxiter: 0,
-        ..FitOptions::default()
-    };
-    let d = check_packed_start_in_box(p, &eval_only);
+    // Eval-only: the declared-range warning speaks, once, and names the floor.
+    let d = check_packed_start_in_box(p, &eval_only());
     assert_eq!(
         d.iter().map(|x| x.code.as_str()).collect::<Vec<_>>(),
-        ["W_INIT_NOT_REPRESENTABLE"],
-        "an eval-only run scores 1e-10 and must say so — {d:#?}"
+        ["W_THETA_INIT_OUTSIDE_BOUNDS"],
+        "an eval-only run scores 1e-10 and must say so, once — {d:#?}"
+    );
+    assert!(
+        d[0].message.contains("those of TVCL = 1e-10,"),
+        "the value scored is the floor, not the declared bound of 0: {}",
+        d[0].message
     );
 
     // With a search: the declared-range error is emitted, so this arm stands
     // down and the coordinate is reported exactly once.
     let searching = check_packed_start_in_box(p, &FitOptions::default());
     assert_eq!(
-        searching
-            .iter()
-            .map(|x| x.code.as_str())
-            .collect::<Vec<_>>(),
+        searching.iter().map(|x| x.code.as_str()).collect::<Vec<_>>(),
         ["E_THETA_INIT_OUTSIDE_BOUNDS"],
         "a searching run reports the declared violation, once — {searching:#?}"
     );
@@ -1767,17 +1675,11 @@ fn a_double_move_names_the_value_the_fit_actually_uses() {
     let model = model_with_parameters(&params);
     let p = &model.default_params;
 
-    let eval_only = FitOptions {
-        outer_maxiter: 0,
-        ..FitOptions::default()
-    };
+    let eval_only = FitOptions { outer_maxiter: 0, ..FitOptions::default() };
     let d = check_packed_start_in_box(p, &eval_only);
     let msg = only_message(&d);
     assert_eq!(d[0].code, "W_INIT_NOT_REPRESENTABLE");
-    assert!(
-        msg.contains("3.354626e-4"),
-        "must quote the rail the fit lands on — {msg}"
-    );
+    assert!(msg.contains("3.354626e-4"), "must quote the rail the fit lands on — {msg}");
     assert!(
         msg.contains("clamps to"),
         "and must name the second move rather than blaming the floor for a \
@@ -1786,4 +1688,346 @@ fn a_double_move_names_the_value_the_fit_actually_uses() {
     // The intermediate still appears, as the floor's own output, so the cause
     // explains the chain instead of skipping a step.
     assert!(msg.contains("floor of 1e-10"), "{msg}");
+}
+
+// ── #2865: the evaluation-only half of the declared-range verdict ──────────
+//
+// `W_THETA_INIT_OUTSIDE_BOUNDS` is a user-facing message, so every sentence of
+// it is pinned below and the PR records which test dies when each is deleted.
+// Its input space, enumerated before the prose was written:
+//
+// | input | cells | test |
+// |---|---|---|
+// | side | below the lower / above the upper | `…names_the_theta_its_start_the_bound_and_the_value_scored` |
+// | value scored | the declared bound / ferx's floor / ferx's cap | `…says_when_the_value_scored_is_not_the_declared_bound` |
+// | how many θ | one / several | `…is_one_warning_per_theta` |
+// | held | free / `FIX` | `…is_silent_where_nothing_is_moved` |
+// | position | outside / exactly on a bound / inside / no finite bound | same |
+// | run | `maxiter = 0` / `maxiter > 0` / `maxiter = 0` under saem, imp, impmap, bayes | `an_eval_only_run_warns_where_a_searching_run_refuses`, `a_stage_that_searches_at_maxiter_zero_is_still_refused` |
+// | box | orderable / empty | `at_maxiter_zero_an_empty_box_stays_an_error_and_gets_no_warning` |
+
+/// Regression: a message that names the wrong side, the wrong number, or no
+/// number — the #2846 failure, where every figure in a bug report was taken at
+/// a bound nobody had declared as the start.
+///
+/// Two arms that differ in the side only. Each asserts its own side **and the
+/// absence of the other's words**, so a message hardcoding one side, or naming
+/// both, fails the arm it is wrong for.
+#[test]
+fn the_eval_only_warning_names_the_theta_its_start_the_bound_and_the_value_scored() {
+    let below = only_message(&eval_only_diags("theta TVCL(0.05, 0.1, 10.0)"));
+    assert!(
+        below.contains("`theta TVCL` starts at 5e-2, below its own declared lower bound of 1e-1."),
+        "{below}"
+    );
+    assert!(!below.contains("above") && !below.contains("upper"), "{below}");
+    assert!(
+        below.contains("those of TVCL = 1e-1, not of the declared 5e-2."),
+        "must name the value scored and the value declared: {below}"
+    );
+
+    let above = only_message(&eval_only_diags("theta TVCL(0.5, 0.001, 0.2)"));
+    assert!(
+        above.contains("`theta TVCL` starts at 5e-1, above its own declared upper bound of 2e-1."),
+        "{above}"
+    );
+    assert!(!above.contains("below") && !above.contains("lower"), "{above}");
+    assert!(above.contains("those of TVCL = 2e-1, not of the declared 5e-1."), "{above}");
+
+    for msg in [&below, &above] {
+        // Why the number is the bound's: nothing searches, and the clamp runs.
+        assert!(
+            msg.contains("does not search (`maxiter = 0`)")
+                && msg.contains("the start is clamped into its box first"),
+            "{msg}"
+        );
+        // What is affected: the OFV first, since that is what such a run is for.
+        assert!(
+            msg.contains("so the OFV and every prediction and estimate reported are those of"),
+            "{msg}"
+        );
+    }
+
+    // The remedy, both ways, with this fixture's own numbers on each.
+    assert!(below.contains("To score 5e-2, widen the declared range to include it;"), "{below}");
+    assert!(below.contains("to score 1e-1, declare that as the start."), "{below}");
+    assert!(above.contains("To score 5e-1, widen the declared range to include it;"), "{above}");
+    assert!(above.contains("to score 2e-1, declare that as the start."), "{above}");
+}
+
+/// Regression: the last sentence of the message going stale.
+///
+/// It tells the reader what the same file does once `maxiter` is raised, and
+/// names the code. Asserted against the check itself, so the sentence is
+/// compared with the behaviour it describes and not with a string: if the
+/// searching verdict is renamed or downgraded, this fails.
+#[test]
+fn the_eval_only_warning_names_the_refusal_a_searching_run_gives() {
+    let model = model_with_parameters(&params_with_theta("theta TVCL(0.5, 0.001, 0.2)"));
+    let p = &model.default_params;
+    let warned = only_message(&check_packed_start_in_box(p, &eval_only()));
+    let refused = check_packed_start_in_box(p, &FitOptions::default());
+    assert_eq!(refused.len(), 1, "{refused:#?}");
+    assert_eq!(refused[0].severity, Severity::Error);
+    assert!(
+        warned.contains(&format!(
+            "A run that searches refuses this declaration with {}.",
+            refused[0].code
+        )),
+        "{warned}"
+    );
+}
+
+/// Regression: quoting a declared bound and a scored value that do not match,
+/// with no reason given — or giving the reason when they do match.
+///
+/// The value scored is the declared bound unless ferx cannot represent that
+/// bound: a declared lower at or below the `1e-10` log floor, or a declared
+/// upper above the `1e9` cap. Both sides of that gate are asserted here, in one
+/// test, so a gate stuck on either branch fails.
+#[test]
+fn the_eval_only_warning_says_when_the_value_scored_is_not_the_declared_bound() {
+    const STAND_IN: &str = "is the nearest value to that bound that ferx can represent.";
+
+    // Declared lower of 0: scored at the floor.
+    let floor = only_message(&eval_only_diags("theta TVCL(-5.0, 0.0, 10.0)"));
+    assert!(floor.contains("below its own declared lower bound of 0e0."), "{floor}");
+    assert!(floor.contains("those of TVCL = 1e-10, not of the declared -5e0."), "{floor}");
+    assert!(floor.contains(&format!(" 1e-10 {STAND_IN}")), "{floor}");
+    // The remedy's second half names the value scored, not the declared bound:
+    // declaring `0` as the start would be scored at `1e-10` again.
+    assert!(floor.contains("to score 1e-10, declare that as the start."), "{floor}");
+    assert!(!floor.contains("to score 0e0"), "{floor}");
+
+    // Declared upper of 1e12: scored at the cap.
+    let cap = only_message(&eval_only_diags("theta TVCL(1e13, 0.001, 1e12)"));
+    assert!(cap.contains("above its own declared upper bound of 1e12."), "{cap}");
+    assert!(cap.contains("those of TVCL = 1e9, not of the declared 1e13."), "{cap}");
+    assert!(cap.contains(&format!(" 1e9 {STAND_IN}")), "{cap}");
+    assert!(cap.contains("to score 1e9, declare that as the start."), "{cap}");
+    assert!(!cap.contains("to score 1e12"), "{cap}");
+
+    // The ordinary case: the value scored *is* the declared bound.
+    let plain = only_message(&eval_only_diags("theta TVCL(0.5, 0.001, 0.2)"));
+    assert!(!plain.contains("nearest value"), "{plain}");
+}
+
+/// Regression: one warning for the whole file, or one θ's numbers on another's
+/// line.
+#[test]
+fn the_eval_only_warning_is_one_warning_per_theta() {
+    let params = "  theta TVCL(0.5, 0.001, 0.2)\n\
+                  \x20 theta TVV(0.01, 0.1, 500.0)\n\
+                  \x20 omega ETA_CL ~ 0.09\n\
+                  \x20 sigma PROP_ERR ~ 0.04\n";
+    let model = model_with_parameters(params);
+    let d = check_packed_start_in_box(&model.default_params, &eval_only());
+    assert_eq!(
+        d.iter().map(|x| x.code.as_str()).collect::<Vec<_>>(),
+        ["W_THETA_INIT_OUTSIDE_BOUNDS", "W_THETA_INIT_OUTSIDE_BOUNDS"],
+        "{d:#?}"
+    );
+    assert!(
+        d[0].message.contains("`theta TVCL` starts at 5e-1, above")
+            && d[0].message.contains("those of TVCL = 2e-1,")
+            && !d[0].message.contains("TVV"),
+        "{}",
+        d[0].message
+    );
+    assert!(
+        d[1].message.contains("`theta TVV` starts at 1e-2, below")
+            && d[1].message.contains("those of TVV = 1e-1,")
+            && !d[1].message.contains("TVCL"),
+        "{}",
+        d[1].message
+    );
+}
+
+/// Regression: warning on a run that scores exactly what the file declares.
+///
+/// Four shapes where nothing is moved: a `FIX`ed θ outside its range (its box
+/// is pinned to its own value, so the run scores the declared number), a start
+/// exactly on a bound (the clamp is a no-op), a start inside its range, and a
+/// θ with no finite bound.
+///
+/// Each silent shape sits next to the same declaration made to fire, so the
+/// silence cannot be the check having stopped firing at `maxiter = 0`.
+#[test]
+fn the_eval_only_warning_is_silent_where_nothing_is_moved() {
+    for quiet in [
+        "theta TVCL(0.5, 0.001, 0.2, FIX)",
+        "theta TVCL(0.2, 0.001, 0.2)",
+        "theta TVCL(0.1, 0.001, 0.2)",
+        "theta TVCL(0.5)",
+    ] {
+        let d = eval_only_diags(quiet);
+        assert!(d.is_empty(), "`{quiet}` moves nothing: {d:#?}");
+    }
+    let d = eval_only_diags("theta TVCL(0.5, 0.001, 0.2)");
+    assert_eq!(d.len(), 1, "the free, strictly-outside twin fires: {d:#?}");
+}
+
+/// Regression: reading "`maxiter = 0`" as "nothing searches".
+///
+/// `saem`, `imp`, `impmap`, `bayes` and `vi` carry their own iteration counts,
+/// and the Gauss–Newton hybrid's FOCEI polish runs a fixed budget, so under
+/// each of them a start outside its range is held through a search at
+/// `maxiter = 0` too. They keep the refusal; the warning's "does not search"
+/// would be false there. The first version of the gate listed four of the six
+/// by hand and warned on `vi` and `gn_hybrid`: on warfarin `gn_hybrid` ended
+/// at TVCL 0.1327 under a warning saying the estimates were those of 0.2
+/// (#2865 review, row 1).
+///
+/// Both sides in one test: the four estimators that read `maxiter = 0` as
+/// `MAXEVAL=0` warn, the six that search refuse, and a chain refuses as soon
+/// as one of its stages searches.
+#[test]
+fn a_stage_that_searches_at_maxiter_zero_is_still_refused() {
+    use EstimationMethod::*;
+    let model = model_with_parameters(&params_with_theta("theta TVCL(0.5, 0.001, 0.2)"));
+    let codes = |methods: &[EstimationMethod]| {
+        let opts = FitOptions {
+            method: methods[methods.len() - 1],
+            methods: if methods.len() > 1 { methods.to_vec() } else { Vec::new() },
+            ..eval_only()
+        };
+        check_packed_start_in_box(&model.default_params, &opts)
+            .iter()
+            .map(|x| x.code.clone())
+            .collect::<Vec<_>>()
+    };
+    for method in [Saem, Imp, Impmap, Bayes, Vi, FoceGnHybrid] {
+        assert_eq!(
+            codes(&[method]),
+            ["E_THETA_INIT_OUTSIDE_BOUNDS"],
+            "{method:?} searches at maxiter = 0"
+        );
+    }
+    for method in [Foce, FoceI, FoceGn, Laplace] {
+        assert_eq!(
+            codes(&[method]),
+            ["W_THETA_INIT_OUTSIDE_BOUNDS"],
+            "{method:?} evaluates once at maxiter = 0"
+        );
+    }
+    assert_eq!(
+        codes(&[FoceGnHybrid, FoceI]),
+        ["E_THETA_INIT_OUTSIDE_BOUNDS"],
+        "one searching stage is enough"
+    );
+    assert_eq!(
+        codes(&[Foce, FoceI]),
+        ["W_THETA_INIT_OUTSIDE_BOUNDS"],
+        "a chain of evaluators is still an evaluation"
+    );
+}
+
+/// Regression: advising a widening that does not score the declared start, in
+/// the message or in the help line (#2865 review, rows 2 and 3).
+///
+/// "Widen the range to include it" is true only if ferx can hold the number
+/// once the range admits it. Following that advice on
+/// `theta TVCL(1e13, 0.001, 1e12)` gives `theta TVCL(1e13, 0.001, 1e14)`, which
+/// is in range, unreported at `maxiter = 0`, and scored at `1e9`.
+///
+/// Both sides of the gate, in one test. Each side asserts its own sentence and
+/// the absence of the other's, in the message and in the help line.
+#[test]
+fn the_eval_only_warning_offers_a_widening_only_where_it_scores_the_start() {
+    let one = |line: &str| {
+        let d = eval_only_diags(line);
+        assert_eq!(d.len(), 1, "`{line}`: {d:#?}");
+        (d[0].message.clone(), d[0].suggestion.clone().expect("a help line"))
+    };
+    const NO: &str = "cannot be scored while the lower bound is 0 or more: such a theta is \
+                      held on the log scale, between 1e-10 and 1e9;";
+
+    // Widening works: an ordinary start, a negative start under a lower bound
+    // of 0 (admitting it selects identity packing), and an identity-packed
+    // theta above the cap.
+    for (line, value, help) in [
+        (
+            "theta TVCL(0.5, 0.001, 0.2)",
+            "5e-1",
+            "move TVCL's initial estimate inside (1e-3, 2e-1), or widen the declared range",
+        ),
+        (
+            "theta TVCL(-5.0, 0.0, 10.0)",
+            "-5e0",
+            "move TVCL's initial estimate inside (1e-10, 1e1), or widen the declared range",
+        ),
+        (
+            "theta TVCL(1e13, -1.0, 1e12)",
+            "1e13",
+            "move TVCL's initial estimate inside (-1e0, 1e12), or widen the declared range",
+        ),
+    ] {
+        let (msg, got_help) = one(line);
+        assert!(
+            msg.contains(&format!("To score {value}, widen the declared range to include it;")),
+            "`{line}`: {msg}"
+        );
+        assert!(!msg.contains("cannot be scored"), "`{line}`: {msg}");
+        assert_eq!(got_help, help, "`{line}`");
+    }
+
+    // Widening does not: above the cap, exactly zero, and below the floor, each
+    // under a lower bound that keeps log packing.
+    for (line, value, help) in [
+        (
+            "theta TVCL(1e13, 0.001, 1e12)",
+            "1e13",
+            "move TVCL's initial estimate inside (1e-3, 1e9)",
+        ),
+        ("theta TVCL(0.0, 0.1, 10.0)", "0e0", "move TVCL's initial estimate inside (1e-1, 1e1)"),
+        (
+            "theta TVCL(1e-12, 0.1, 10.0)",
+            "1e-12",
+            "move TVCL's initial estimate inside (1e-1, 1e1)",
+        ),
+    ] {
+        let (msg, got_help) = one(line);
+        assert!(msg.contains(&format!("{value} {NO}")), "`{line}`: {msg}");
+        assert!(!msg.contains("widen"), "`{line}`: {msg}");
+        assert_eq!(got_help, help, "`{line}`");
+    }
+}
+
+/// Regression: an empty box picking up the eval-only warning as well.
+///
+/// `theta TVCL(1.0, 5.0, 2.0)` is below its declared lower *and* has an empty
+/// box. There is no bound to be scored at — the clamp has no interval — so the
+/// warning's claim would be false; the empty-box error is the whole report.
+#[test]
+fn at_maxiter_zero_an_empty_box_stays_an_error_and_gets_no_warning() {
+    let d = eval_only_diags("theta TVCL(1.0, 5.0, 2.0)");
+    assert_eq!(
+        d.iter().map(|x| x.code.as_str()).collect::<Vec<_>>(),
+        ["E_INIT_BOUNDS_INVERTED"],
+        "{d:#?}"
+    );
+}
+
+/// Regression: the warning being filed as a boundary **estimate**, or under no
+/// start-side category at all.
+///
+/// `classify_warning` matches substrings of the flat message. This one quotes
+/// a "bound", and the "optimizer bound" prose arm is `BoundaryEstimate`, whose
+/// category drops bootstrap replicates and rejects search candidates by
+/// default. The token is not a substring of `W_INIT_OUTSIDE_BOUNDS` either, so
+/// it needs its own arm; without one the message falls through.
+#[test]
+fn the_eval_only_warning_classifies_as_a_start_side_finding() {
+    use crate::types::{classify_warning, WarningCode, WarningSeverity};
+    for line in [
+        "theta TVCL(0.5, 0.001, 0.2)",
+        "theta TVCL(0.05, 0.1, 10.0)",
+        "theta TVCL(-5.0, 0.0, 10.0)",
+    ] {
+        let msg = only_message(&eval_only_diags(line));
+        assert!(msg.starts_with("W_THETA_INIT_OUTSIDE_BOUNDS: "), "{msg}");
+        let c = classify_warning(&msg);
+        assert_eq!(c.category, WarningCode::InitOutsideBounds, "{msg}");
+        assert_eq!(c.severity, WarningSeverity::Warning, "{msg}");
+    }
 }

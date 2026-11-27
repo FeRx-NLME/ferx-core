@@ -53,9 +53,7 @@ pub(crate) fn group_count(subject: &Subject) -> usize {
 /// `b` at the κ offsets. Serves both the prior covariance (`Ω`, `Ω_iov`) and the prior
 /// precision (`Ω⁻¹`, `Ω_iov⁻¹`), which have the same block structure.
 pub(crate) fn block_diag_stack(
-    a: &DMatrix<f64>,
-    b: &DMatrix<f64>,
-    n_groups: usize,
+    a: &DMatrix<f64>, b: &DMatrix<f64>, n_groups: usize,
 ) -> DMatrix<f64> {
     let n_a = a.nrows();
     let n_b = b.nrows();
@@ -93,6 +91,23 @@ pub(crate) fn count_build() {
     LAYOUT_BUILDS.with(|c| c.set(c.get() + 1));
 }
 
+/// A subject's layout, the caller's or the fit's shared one
+/// ([`StackedLayout::sens_of_cached`]): both read through `Deref`.
+pub(crate) enum LayRef<'a> {
+    Borrowed(&'a StackedLayout),
+    Shared(std::sync::Arc<StackedLayout>),
+}
+
+impl std::ops::Deref for LayRef<'_> {
+    type Target = StackedLayout;
+    fn deref(&self) -> &StackedLayout {
+        match self {
+            LayRef::Borrowed(l) => l,
+            LayRef::Shared(l) => l,
+        }
+    }
+}
+
 /// One subject's stacked `[η_bsv, κ…]` layout. See the module docs.
 #[derive(Debug, Clone)]
 pub(crate) struct StackedLayout {
@@ -109,6 +124,20 @@ pub(crate) struct StackedLayout {
     nested: Option<NestedLayout>,
 }
 
+impl StackedLayout {
+    /// The layout's structure, written to `h`: what a compiled plan recorded under it is keyed
+    /// by, compared exactly (#2786).
+    pub(crate) fn canon(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        (self.n_eta, self.n_kappa).hash(h);
+        self.groups.hash(h);
+        self.nested.is_some().hash(h);
+        if let Some(n) = &self.nested {
+            format!("{n:?}").hash(h);
+        }
+    }
+}
+
 /// An occasion → group map as a label-sorted list (labels are unique keys).
 fn sorted_occasions(map: &HashMap<u32, usize>) -> Vec<(u32, usize)> {
     let mut v: Vec<(u32, usize)> = map.iter().map(|(&o, &g)| (o, g)).collect();
@@ -123,14 +152,33 @@ impl StackedLayout {
         let groups = crate::stats::likelihood::iov_occasion_groups(subject);
         let occ_to_group = crate::stats::likelihood::iov_occ_to_k(&groups);
         let occ_sorted = sorted_occasions(&occ_to_group);
-        Self {
-            n_eta,
-            n_kappa,
-            groups,
-            occ_to_group,
-            occ_sorted,
-            nested: None,
-        }
+        Self { n_eta, n_kappa, groups, occ_to_group, occ_sorted, nested: None }
+    }
+
+    /// [`Self::new`], built once per fit for a registered subject
+    /// ([`kernel_jit::prepared`](crate::parser::model_parser::rhs_regcode::kernel_jit::prepared)):
+    /// the layout is a function of the subject and the two widths alone.
+    pub(crate) fn new_cached(
+        n_eta: usize, n_kappa: usize, subject: &Subject,
+    ) -> std::sync::Arc<Self> {
+        crate::parser::model_parser::rhs_regcode::kernel_jit::prepared(
+            subject,
+            ("layout", n_eta, n_kappa, 0),
+            || Self::new(n_eta, n_kappa, subject),
+        )
+    }
+
+    /// [`Self::sens_of`], built once per fit for a registered subject: a function of the subject
+    /// and the model's widths and nested levels, which the model's identity fixes.
+    pub(crate) fn sens_of_cached(
+        model: &CompiledModel, subject: &Subject,
+    ) -> Option<std::sync::Arc<Self>> {
+        let built = crate::parser::model_parser::rhs_regcode::kernel_jit::prepared(
+            subject,
+            ("sens", model.n_eta, model.n_kappa, model.plan_id.get()),
+            || Self::sens_of(model, subject).map(std::sync::Arc::new),
+        );
+        (*built).clone()
     }
 
     /// The layout of `subject` under `model`'s `n_eta` / `n_kappa`.
@@ -188,9 +236,8 @@ impl StackedLayout {
         }
         match &self.nested {
             Some(n) => {
-                let cells: Vec<&[f64]> = (0..self.n_groups())
-                    .map(|g| self.kappa(stacked, g))
-                    .collect();
+                let cells: Vec<&[f64]> =
+                    (0..self.n_groups()).map(|g| self.kappa(stacked, g)).collect();
                 n.compact(&stacked[..self.n_eta], &cells)
             }
             None => Some(stacked.to_vec()),
@@ -259,10 +306,7 @@ impl StackedLayout {
 
     /// The group of occasion label `occ`, or `None` for a label no group carries.
     pub(crate) fn group_of(&self, occ: u32) -> Option<usize> {
-        self.occ_sorted
-            .binary_search_by_key(&occ, |&(o, _)| o)
-            .ok()
-            .map(|i| self.occ_sorted[i].1)
+        self.occ_sorted.binary_search_by_key(&occ, |&(o, _)| o).ok().map(|i| self.occ_sorted[i].1)
     }
 
     /// Stacked index of group `g`'s first κ entry.
@@ -288,9 +332,7 @@ impl StackedLayout {
         if self.n_kappa == 0 {
             return Vec::new();
         }
-        stacked[self.n_eta.min(stacked.len())..]
-            .chunks(self.n_kappa)
-            .collect()
+        stacked[self.n_eta.min(stacked.len())..].chunks(self.n_kappa).collect()
     }
 
     /// The combined `[η_bsv, κ_g]` a record of group `g` sees.

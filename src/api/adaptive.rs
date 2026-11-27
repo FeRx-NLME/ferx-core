@@ -1,39 +1,15 @@
-#![allow(unused_imports)]
 //! Extracted verbatim from `api/mod.rs` (production peel). See the module-
 //! doc / Key Modules table for the split rationale.
 use super::*;
-use crate::diagnostics::{first_error, CheckReport, Diagnostic, EngineError};
-use crate::estimation::outer_optimizer::optimize_population;
-use crate::estimation::parameterization::{
-    chol_lt_idx, lower_tri_iter, omega_packed_len, theta_packs_log,
-};
-use crate::estimation::saem;
-use crate::io::datareader::{
-    read_nonmem_csv_filtered_mapped, read_nonmem_csv_mapped,
-    read_nonmem_csv_with_covariates_filtered_mapped, read_nonmem_csv_with_covariates_mapped,
-    SelectionFilter, ERR_COV_MISSING_COLUMNS, ERR_COV_NON_NUMERIC,
-};
-use crate::pk;
-use crate::propensity_match::MatchMethod;
+use crate::diagnostics::{first_error, EngineError};
 use crate::sim::adaptive::{
     AdaptiveRun, AdaptiveSubjectMetrics, ControllerCtx, DecisionLogEntry, DoseAction,
     DoseLedgerEntry, MonitorSpec,
 };
-use crate::stats::likelihood::{
-    build_frem_r_override, compute_cwres, foce_subject_nll, foce_subject_nll_iov,
-};
-use crate::stats::residual_error::{
-    compute_iwres_with_correlations, compute_r_matrix_with_correlations,
-    compute_r_matrix_with_correlations_scaled, iwres_autocorrelation,
-};
-use crate::types::*;
-use nalgebra::{DMatrix, DVector};
-use rand::{RngExt, SeedableRng};
-use rand_distr::{Distribution, Normal};
-use rayon::prelude::*;
+use nalgebra::DVector;
+use rand::RngExt;
+use rand_distr::Normal;
 use std::collections::HashMap;
-use std::path::Path;
-use std::time::Instant;
 
 /// Reject an adaptive-dosing simulation on a covariate-selected error model (#658).
 ///
@@ -45,7 +21,7 @@ use std::time::Instant;
 /// than emit NaN observations.
 pub(crate) fn reject_selected_error_for_adaptive(model: &CompiledModel) -> Result<(), EngineError> {
     if matches!(model.error_spec, ErrorSpec::Selected { .. }) {
-        return Err(super::entry_refusals::adaptive_unsupported(
+        return Err(crate::entry_refusals::adaptive_unsupported(
             Some("error_model"),
             "adaptive-dosing simulation does not support a covariate-selected `[error_model]` \
              (`if (COV …) { … } else { … }`): the assay keys residual error by the monitored \
@@ -65,11 +41,10 @@ pub(crate) fn reject_selected_error_for_adaptive(model: &CompiledModel) -> Resul
 /// `Ok` — the frozen-replay verifier passed too, since it replays the same
 /// snapshots (#1571).
 pub(crate) fn check_adaptive_model_data(
-    model: &CompiledModel,
-    population: &Population,
+    model: &CompiledModel, population: &Population,
 ) -> Result<(), EngineError> {
     if model.has_nested_levels() {
-        return Err(super::entry_refusals::nested_level_simulate_unsupported());
+        return Err(crate::entry_refusals::nested_level_simulate_unsupported());
     }
     first_error(&check_simulation_data(model, population))?;
     reject_selected_error_for_adaptive(model)
@@ -86,17 +61,18 @@ pub(crate) fn check_adaptive_model_data(
 /// Time-varying covariates (and a `TIME`-in-PK model) are **no longer** rejected:
 /// the driver recomputes PK per event/segment from the covariate active in that
 /// segment (#700). Inter-occasion variability (IOV / `kappa`) is **no longer**
-/// rejected either: a fresh κ is drawn per decision window and threaded through the
-/// per-segment eta (#701), with occasion = decision index. System-reset events
+/// rejected either: a fresh κ is drawn per decision (occasion g starts at decision g)
+/// and threaded through the per-segment eta (#701). A segment runs under the κ of the
+/// record that ends it, and every decision is a record, so the piece of a window that
+/// ends at decision g+1 runs under κ_{g+1} (#2771, #2895). System-reset events
 /// (EVID=3) are **no longer** rejected: the reactive driver now zeros the
 /// compartments at each reset and turns off infusions opened before it, and the
 /// frozen-replay verifier is reset-aware, so the reset is honored and checked (#716).
 pub(crate) fn reject_unsupported_adaptive(
-    model: &CompiledModel,
-    _population: &Population,
+    model: &CompiledModel, _population: &Population,
 ) -> Result<(), EngineError> {
     if model.is_sde() {
-        return Err(super::entry_refusals::adaptive_unsupported(
+        return Err(crate::entry_refusals::adaptive_unsupported(
             Some("diffusion"),
             "adaptive-dosing simulation does not support stochastic (`[diffusion]` / SDE) \
              models: the reactive integrator is deterministic and would silently drop the \
@@ -107,7 +83,7 @@ pub(crate) fn reject_unsupported_adaptive(
     // (`assay_resid_var`), which carries no between-row term: repeated readings in
     // one block would come out independent (#1081).
     if let Some(line) = crate::api::validation::residual_correlation_line(model) {
-        return Err(super::entry_refusals::adaptive_unsupported(
+        return Err(crate::entry_refusals::adaptive_unsupported(
             Some("error_model"),
             format!(
                 "adaptive-dosing simulation does not support `{line}`: the controller draws its \
@@ -121,7 +97,7 @@ pub(crate) fn reject_unsupported_adaptive(
     // signal would carry a log-scale σ on a linear value and every trajectory row
     // would disagree with `simulate()` (#2129).
     if model.log_transform {
-        return Err(super::entry_refusals::adaptive_unsupported(
+        return Err(crate::entry_refusals::adaptive_unsupported(
             Some("error_model"),
             "adaptive-dosing simulation does not support a log-transformed error model \
              (`log(DV) ~ …` / `DV ~ log_additive(…)`): the controller reads and noises the \
@@ -172,6 +148,22 @@ pub struct AdaptiveSimulateOptions {
     /// `decision_times`. A controller changes it with
     /// [`crate::sim::adaptive::DoseAction::SetInterval`].
     pub start_interval: Option<f64>,
+    /// Which covariate row a decision carries as a record (#2895): see
+    /// [`crate::sim::adaptive::DecisionCovariates`]. `None` (the default) is LOCF, the
+    /// row the controller reads. A declarative `[adaptive_dosing]` block sets it with its
+    /// own `decision_covariates` key instead, so `simulate_adaptive_from_spec` refuses a
+    /// `Some` here, as it refuses `decision_times`.
+    pub decision_covariates: Option<crate::sim::adaptive::DecisionCovariates>,
+    /// Assay replicates per `(draw, sim, subject)` (#946), `R ≥ 1`, default `1`. Each
+    /// subject's η and mixture class are drawn once per `(draw, sim)` and held fixed across
+    /// reps `1..=R`, while IOV κ and the `Dv` assay noise are redrawn per rep, so the
+    /// controller re-runs on the same patient under new within-subject noise. Every row
+    /// except the trajectories (`ledger`, `decisions`, `metrics`) carries its `rep`;
+    /// `trajectories` holds rep 1 only. `R ≥ 2` is what lets
+    /// [`super::decompose_adaptive`] separate the within-subject layer from BSV, at `R×`
+    /// the runs. `R = 1` is bit-identical to a run without replicates. Allowed on both
+    /// entries.
+    pub n_reps: usize,
 }
 
 impl Default for AdaptiveSimulateOptions {
@@ -183,6 +175,8 @@ impl Default for AdaptiveSimulateOptions {
             verify: true,
             max_decisions: 10_000,
             start_interval: None,
+            decision_covariates: None,
+            n_reps: 1,
         }
     }
 }
@@ -191,8 +185,9 @@ impl Default for AdaptiveSimulateOptions {
 /// returned as one verified unit so a caller can never pair a trajectory with
 /// the wrong ledger. All three are long-form rows tagged by `(draw, sim, id)`.
 ///
-/// `#[non_exhaustive]`: the remaining Part-D artifacts (population summary, run
-/// manifest) land as added fields without breaking callers who receive this struct.
+/// `#[non_exhaustive]`: the remaining Part-D artifacts (a run manifest) land as added
+/// fields without breaking callers who receive this struct. The population summary is
+/// not a field: [`super::summarize_adaptive`] computes it from this result.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct AdaptiveSimulationResult {
@@ -208,11 +203,16 @@ pub struct AdaptiveSimulationResult {
     pub decisions: Vec<DecisionLogEntry>,
     /// Per-subject outcome metrics (#391 S2.4): one row per realized `(subject,
     /// draw, sim)` run — cumulative dose, dose-change / hold / discontinuation
-    /// counts, the observed-signal summary, and `pct_time_in_window` when the block
+    /// counts, the signal summary (on the latent signal, #946), and `pct_readings_in_window` when the block
     /// declares a `target_window`. Derived from `ledger` + `decisions` alone (no
-    /// re-integration). The population summary *with bands* rides with the
-    /// uncertainty slice (S5), where bands carry meaning.
+    /// re-integration). The population summary with bands across parameter draws is
+    /// [`super::summarize_adaptive`].
     pub metrics: Vec<AdaptiveSubjectMetrics>,
+    /// The parameter sets of a run with parameter uncertainty
+    /// ([`AdaptiveInputs::with_uncertainty`], #946): one per draw, in draw order, the θ,
+    /// Ω, σ and Ω_IOV every row tagged with that `draw` was simulated under. Empty for a
+    /// run without uncertainty, whose every row is `draw = 1` at the inputs' parameters.
+    pub parameters: Vec<DrawnParameters>,
     /// The shared non-fit diagnostics bundle (#1280 / #1304): parse warnings, data-reader
     /// warnings, the model/data checks, experimental-feature notices, and this run's
     /// ODE-solver diagnostics — the same list [`crate::SimulationOutput::warnings`] carries,
@@ -228,6 +228,18 @@ pub struct AdaptiveSimulationResult {
     /// state — the note [`crate::SimulationOutput::warnings`] carries on the same input
     /// (#867, #1652). Empty for a clean run on a well-formed model.
     pub warnings: Vec<String>,
+}
+
+/// One parameter draw of an adaptive run with parameter uncertainty (#946): see
+/// [`AdaptiveSimulationResult::parameters`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct DrawnParameters {
+    /// The draw, 1-based: the `draw` tag of the rows simulated under it.
+    pub draw: usize,
+    /// θ, Ω, σ, Ω_IOV (and a `[mixture]` model's class overrides) of this draw, with
+    /// the fit's FIX and held-at-bound coordinates at their point estimates.
+    pub parameters: ModelParameters,
 }
 
 /// Simulate state-reactive ("adaptive" / feedback) dosing over a population
@@ -280,17 +292,15 @@ pub struct AdaptiveSimulationResult {
 ///   through the static engine and checked against the reactive trajectory; a
 ///   divergence beyond solver tolerance is an `Err`.
 ///
-/// The `draw` tag on every row is `1`: this slice carries no parameter
-/// uncertainty (that is Part C / a later slice), only between-subject η.
+/// Every row is tagged `draw = 1`: this entry draws only between-subject η, κ and the
+/// assay at the given parameters. To propagate a fit's parameter uncertainty as well,
+/// use [`simulate_adaptive_with_inputs`] with [`AdaptiveInputs::with_uncertainty`]
+/// (#946).
 ///
 /// Equivalent to [`simulate_adaptive_with_inputs`] with `AdaptiveInputs::new(params)`.
 pub fn simulate_adaptive<F, C>(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    n_sim: usize,
-    make_controller: F,
-    opts: &AdaptiveSimulateOptions,
+    model: &CompiledModel, population: &Population, params: &ModelParameters, n_sim: usize,
+    make_controller: F, opts: &AdaptiveSimulateOptions,
 ) -> Result<AdaptiveSimulationResult, EngineError>
 where
     F: Fn() -> C,
@@ -322,12 +332,8 @@ where
 /// from the class each η̂ was estimated under), the supplied η are not named as the model's, or a
 /// simulated subject has none under [`UnmatchedSubjects::Refuse`] (the default).
 pub fn simulate_adaptive_with_inputs<F, C>(
-    model: &CompiledModel,
-    population: &Population,
-    inputs: &AdaptiveInputs<'_>,
-    n_sim: usize,
-    make_controller: F,
-    opts: &AdaptiveSimulateOptions,
+    model: &CompiledModel, population: &Population, inputs: &AdaptiveInputs<'_>, n_sim: usize,
+    make_controller: F, opts: &AdaptiveSimulateOptions,
 ) -> Result<AdaptiveSimulationResult, EngineError>
 where
     F: Fn() -> C,
@@ -335,7 +341,7 @@ where
 {
     let params = inputs.params;
     let ode = model.ode_spec.as_ref().ok_or_else(|| {
-        super::entry_refusals::adaptive_unsupported(
+        crate::entry_refusals::adaptive_unsupported(
             None,
             "simulate_adaptive requires an ODE model (the reactive driver runs on the ODE \
              engine); this model has no [odes] block",
@@ -362,7 +368,7 @@ where
     // defaults to empty), so reject it rather than return a silent no-op — the
     // same "never a silent wrong answer" contract as the other preconditions.
     if opts.decision_times.is_empty() {
-        return Err(super::entry_refusals::adaptive_options(
+        return Err(crate::entry_refusals::adaptive_options(
             "simulate_adaptive requires a non-empty decision schedule \
              (`AdaptiveSimulateOptions::decision_times`); with no decision times the controller \
              is never consulted and no dose is ever issued",
@@ -377,18 +383,18 @@ where
     let monitors: Vec<crate::sim::adaptive::AdaptiveMonitor> = opts
         .monitors
         .iter()
-        .map(|spec| crate::sim::adaptive::AdaptiveMonitor {
-            spec,
-            observe: None,
-            obs_scale: None,
-        })
+        .map(|spec| crate::sim::adaptive::AdaptiveMonitor { spec, observe: None, obs_scale: None })
         .collect();
-    let make = move || {
+    // The caller's controllers take no subject: the factory ignores the index.
+    let make = move |_subject: usize, _drawn: &DrawnValues<'_>| {
         let mut c = make_controller();
-        move |ctx: &ControllerCtx| crate::sim::adaptive::ControllerDecision {
-            actions: c(ctx),
-            rule: None,
-        }
+        Ok((
+            move |ctx: &ControllerCtx| crate::sim::adaptive::ControllerDecision {
+                actions: c(ctx),
+                rule: None,
+            },
+            false,
+        ))
     };
     run_adaptive_population(
         model,
@@ -398,15 +404,18 @@ where
         n_sim,
         &opts.decision_times,
         &monitors,
-        make,
+        |_supplied: &[Option<Vec<f64>>]| Ok(make),
         // Programmatic path: no declarative block, so no target band — the
-        // window-dependent metric (`pct_time_in_window`) is left unreported.
+        // window-dependent metric (`pct_readings_in_window`) is left unreported.
         None,
         // ...and no `auc_target`, so the window AUC is skipped and
         // `auc_target_attainment` is left unreported.
         None,
         opts,
         AdaptiveEntry::Programmatic,
+        // A caller's controller has no dose expressions.
+        &[],
+        opts.decision_covariates.unwrap_or_default(),
     )
 }
 
@@ -428,7 +437,7 @@ impl AdaptiveEntry {
     /// `assay_cmt` on the other.
     fn dv_without_error_model(self, m: &crate::sim::adaptive::MonitorSpec) -> EngineError {
         match self {
-            AdaptiveEntry::Programmatic => super::entry_refusals::adaptive_options(format!(
+            AdaptiveEntry::Programmatic => crate::entry_refusals::adaptive_options(format!(
                 "monitor '{}' requests DV observation on compartment {} but no [error_model] \
                  defines residual error there",
                 m.name, m.cmt
@@ -451,7 +460,7 @@ impl AdaptiveEntry {
             (AdaptiveEntry::Spec { .. }, crate::ode::AdaptiveRefusalKind::ControllerAction) => {
                 spec_refusal(message)
             }
-            _ => super::entry_refusals::adaptive_driver_refusal(kind, message),
+            _ => crate::entry_refusals::adaptive_driver_refusal(kind, message),
         }
     }
 
@@ -482,9 +491,331 @@ impl AdaptiveEntry {
     }
 }
 
+/// Every subject's dose plan (#944), in population order: the block's numbers, with
+/// each dose expression evaluated from θ and the covariates in force at the first
+/// decision, `at[0]` — the row `locf_decision_cov` resolves there, the same resolver the
+/// driver hands `ctx.covariates` and the IOV block uses, so the expression reads what a
+/// controller reads at decision 0. Before the subject's first record that is
+/// `subject.covariates`, as in the driver. Every subject is checked here, before any is
+/// simulated: the first whose plan breaks an invariant is refused
+/// (`E_ADAPTIVE_DOSE_VALUE`). A block of numbers gives every subject the same plan.
+///
+/// An individual parameter that no draw reaches (no η, κ or `MIXNUM` upstream) is known for
+/// every subject and is evaluated at η = 0, where it is exact. When an expression reads a
+/// subject's own values (an individual parameter a draw reaches, a random effect), the
+/// knowledge rule decides per subject. A subject whose η are supplied
+/// reads its supplied η, with κ = 0: κ is drawn per occasion, so it is never known. A
+/// drawn subject's values are the simulation's truth, so under `dose_knowledge = known`
+/// the run is refused, naming the drawn subjects (`E_ADAPTIVE_DOSE_KNOWLEDGE`); under
+/// `oracle` its plan is `None` here and is evaluated per replicate, after the draw
+/// ([`oracle_dose_plan`]).
+fn resolve_dose_plans(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    spec: &crate::sim::adaptive::AdaptiveDosingSpec,
+    exprs: &crate::sim::adaptive_control::CompiledDoseExprs, supplied: &[Option<Vec<f64>>],
+) -> Result<Vec<Option<crate::sim::adaptive::SubjectDosePlan>>, EngineError> {
+    if let Some(plan) = spec.literal_dose_plan() {
+        return Ok(vec![Some(plan); population.subjects.len()]);
+    }
+    let reads_values = exprs.reads_subject_values();
+    let reads_pk = exprs.reads_indiv_params();
+    if reads_values && spec.dose_knowledge == crate::sim::adaptive::DoseKnowledge::Known {
+        let drawn: Vec<&str> = population
+            .subjects
+            .iter()
+            .zip(supplied)
+            .filter(|(_, e)| e.is_none())
+            .map(|(s, _)| s.id.as_str())
+            .collect();
+        if !drawn.is_empty() {
+            return Err(dose_knowledge_refusal(model, exprs, &drawn, population.subjects.len()));
+        }
+    }
+    population
+        .subjects
+        .iter()
+        .zip(supplied)
+        .map(|(subject, eta)| {
+            let n_full = model.n_eta + model.n_kappa;
+            let values = match (reads_values, eta) {
+                // Drawn, under `oracle` (a `known` run was refused above).
+                (true, None) => return Ok(None),
+                (true, Some(eta)) => {
+                    let mut e = eta.clone();
+                    e.resize(n_full, 0.0);
+                    Some(e)
+                }
+                // Only individual parameters no draw reaches (`TVCLW = TVCL * (WT / 70)`):
+                // exact at η = 0, so the same for every subject, supplied or drawn.
+                (false, _) if reads_pk => Some(vec![0.0; n_full]),
+                (false, _) => None,
+            };
+            subject_dose_plan(model, subject, &params.theta, spec, exprs, values.as_deref(), None)
+                .map(Some)
+        })
+        .collect()
+}
+
+/// One subject's dose plan, evaluated at the first decision `at[0]`: the covariates
+/// `locf_decision_cov` resolves there and, when `eta` is given (`[η | κ]`), the PK
+/// `pk_param_fn` gives under it at those covariates and at the `TIME` as written there
+/// (`param_time_at`, #1969) — the same call that builds `decision_pk[0]`, so an oracle
+/// subject under IOV reads exactly the PK its first dose acts under. A plan that breaks
+/// an invariant is `E_ADAPTIVE_DOSE_VALUE`, naming the replicate when there is one.
+fn subject_dose_plan(
+    model: &CompiledModel, subject: &Subject, theta: &[f64],
+    spec: &crate::sim::adaptive::AdaptiveDosingSpec,
+    exprs: &crate::sim::adaptive_control::CompiledDoseExprs, eta: Option<&[f64]>,
+    replicate: Option<crate::sim::adaptive::ReplicateTag>,
+) -> Result<crate::sim::adaptive::SubjectDosePlan, EngineError> {
+    let at0 = spec.at[0];
+    let records = crate::ode::predictions::AdaptiveRecordIndex::new(subject, subject.doses.len());
+    let covs =
+        crate::ode::predictions::locf_decision_cov(&records, at0, subject, &subject.covariates);
+    let pk = eta.map(|e| (model.pk_param_fn)(theta, e, covs, subject.param_time_at(at0)));
+    let values = eta
+        .zip(pk.as_ref())
+        .map(|(eta, pk)| crate::sim::adaptive_control::SubjectValues { eta, pk });
+    let r = exprs.resolve(spec, model, theta, covs, values.as_ref());
+    match r.violation {
+        None => Ok(r.plan),
+        Some(v) => Err(crate::entry_refusals::adaptive_dose_value(v.subject_message(
+            spec,
+            &r.plan,
+            &subject.id,
+            replicate,
+            &r.reads,
+        ))
+        .in_context("simulate_adaptive_from_spec")),
+    }
+}
+
+/// An oracle subject's dose plan in one replicate (`dose_knowledge = oracle`, #944):
+/// the expressions read the subject's drawn values — `[η | κ₀]`, the first decision's
+/// occasion under IOV — under the replicate's θ (its mixture class's, on a `[mixture]`
+/// model, whose class `MIXNUM` reads).
+fn oracle_dose_plan(
+    model: &CompiledModel, subject: &Subject, spec: &crate::sim::adaptive::AdaptiveDosingSpec,
+    exprs: &crate::sim::adaptive_control::CompiledDoseExprs, drawn: &DrawnValues<'_>,
+) -> Result<crate::sim::adaptive::SubjectDosePlan, EngineError> {
+    subject_dose_plan(
+        model,
+        subject,
+        drawn.theta,
+        spec,
+        exprs,
+        Some(drawn.eta),
+        Some(drawn.replicate),
+    )
+}
+
+/// `E_ADAPTIVE_DOSE_KNOWLEDGE` (#944): a dose expression reads a subject value and
+/// these subjects' η are drawn, under `dose_knowledge = known`. Names every key and value
+/// read, so a block is not refused one read at a time, and the drawn subjects only — a
+/// supplied subject may read them.
+fn dose_knowledge_refusal(
+    model: &CompiledModel, exprs: &crate::sim::adaptive_control::CompiledDoseExprs, drawn: &[&str],
+    n_subjects: usize,
+) -> EngineError {
+    let reads = exprs.subject_value_reads();
+    let kind = |name: &str| {
+        if model.eta_names.iter().any(|n| n == name) {
+            "a random effect"
+        } else {
+            "an individual parameter"
+        }
+    };
+    let what = reads
+        .iter()
+        .map(|(key, name)| format!("{key} reads {name}, {}", kind(name)))
+        .collect::<Vec<_>>()
+        .join(", and ");
+    let first = reads[0].1;
+    let (truth, it, value, column, those) = if reads.len() == 1 {
+        (format!("{first} is"), "it", "the known value", "a data column", "that")
+    } else {
+        ("these are".to_string(), "them", "the known values", "data columns", "those")
+    };
+    crate::entry_refusals::adaptive_dose_knowledge(format!(
+        "[adaptive_dosing] {what}, but the random effects of {} of {n_subjects} subject(s) \
+         are drawn by the simulation ({}), so {truth} the simulated truth, which no \
+         prescriber knows at dosing time. To dose from {it}: carry {value} as {column} \
+         (e.g. {first}_KNOWN) and read {those}; supply each subject's random effects (e.g. \
+         a previous fit's estimates, as `etas` in R, or through `AdaptiveInputs::with_etas` \
+         and `simulate_adaptive_from_spec_with_inputs` in Rust); or set dose_knowledge = \
+         oracle for a perfect-information comparison arm, which is flagged in the results.",
+        drawn.len(),
+        super::adaptive_inputs::list_ids(drawn),
+    ))
+    .in_context("simulate_adaptive_from_spec")
+}
+
+/// `W_ADAPTIVE_DOSE_ORACLE` (#944): `n_oracle` of the run's subjects were dosed from
+/// their drawn values. `None` when none was.
+fn dose_oracle_warning(
+    exprs: &crate::sim::adaptive_control::CompiledDoseExprs, n_oracle: usize, n_subjects: usize,
+) -> Option<String> {
+    if n_oracle == 0 {
+        return None;
+    }
+    let reads = exprs
+        .subject_value_reads()
+        .iter()
+        .map(|(key, name)| format!("{key} reads {name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "W_ADAPTIVE_DOSE_ORACLE: {n_oracle} of {n_subjects} subject(s) were dosed from their \
+         simulated individual values (dose_knowledge = oracle; {reads}). This is a \
+         perfect-information arm: no prescriber has these values. Each such subject's \
+         metrics have dose_oracle = true."
+    ))
+}
+
+/// One dose plan whose lowest reachable dose the smallest increase step cannot raise
+/// (#2810): the subject's index in the population, and the replicate for an oracle
+/// subject, whose plan is evaluated per replicate (with its parameter draw under
+/// uncertainty, #946).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct AbsorbedPlan {
+    pub(super) subject: usize,
+    pub(super) replicate: Option<crate::sim::adaptive::ReplicateTag>,
+    pub(super) found: crate::sim::adaptive::AbsorbedIncrease,
+}
+
+/// Subjects named per group in `W_ADAPTIVE_STEP_ABSORBED` before the rest are counted.
+const ABSORBED_STEP_SHOWN: usize = 10;
+
+/// `W_ADAPTIVE_STEP_ABSORBED` (#2810): with `round_to`, the smallest `increase N%`
+/// rounds back to the same dose at a dose some subjects can be at, so that rule fires
+/// there and the dose does not move. `None` when no plan in `plans` has such a dose. One
+/// line for the run: the subjects are counted, then named (the first
+/// [`ABSORBED_STEP_SHOWN`] of each group) with the dose, split by whether the start dose
+/// itself is absorbed.
+///
+/// An oracle subject's plan differs per replicate, so it is named per group with the
+/// number of replicates in that group, the first of them, and that replicate's dose. It
+/// is in both groups when its replicates differ in case (#2890 review r1 row 6).
+/// `n_replicates` is the run's replicate count, `n_draws × n_sim × n_reps` (#946), where
+/// the first replicate is named by its draw (under uncertainty), sim and rep (with
+/// replicates).
+pub(super) fn absorbed_step_warning(
+    spec: &crate::sim::adaptive::AdaptiveDosingSpec, population: &Population, n_replicates: usize,
+    mut plans: Vec<AbsorbedPlan>,
+) -> Option<String> {
+    use crate::sim::adaptive::{AbsorbedIncrease, DoseGrid};
+    let (s, p) = (spec.round_to?, spec.smallest_increase_percent()?);
+    plans.sort_by_key(|a| (a.subject, a.replicate));
+    let mut ids: Vec<usize> = plans.iter().map(|a| a.subject).collect();
+    ids.dedup();
+    if ids.is_empty() {
+        return None;
+    }
+    let group = |from_start: bool| {
+        // One entry per subject in this group: its first plan here, and how many.
+        let mut subjects: Vec<(AbsorbedPlan, usize)> = Vec::new();
+        for a in
+            plans.iter().filter(|a| matches!(a.found, AbsorbedIncrease::FromStart(_)) == from_start)
+        {
+            match subjects.last_mut() {
+                Some((first, n)) if first.subject == a.subject => *n += 1,
+                _ => subjects.push((*a, 1)),
+            }
+        }
+        let named: Vec<String> = subjects
+            .iter()
+            .map(|(a, n)| {
+                let id = &population.subjects[a.subject].id;
+                let dose = a.found.dose();
+                match a.replicate {
+                    None => format!("'{id}' at {dose}"),
+                    Some(k) => {
+                        let first = match (k.draw, k.rep) {
+                            (None, None) => k.sim.to_string(),
+                            _ => k.sim_label(),
+                        };
+                        format!(
+                            "'{id}' in {n} of {n_replicates} replicate(s), first in {first} at \
+                             {dose}"
+                        )
+                    }
+                }
+            })
+            .collect();
+        let shown = named.iter().take(ABSORBED_STEP_SHOWN).cloned().collect::<Vec<_>>().join(", ");
+        match named.len() {
+            0 => None,
+            n if n > ABSORBED_STEP_SHOWN => {
+                Some(format!("{shown} and {} more", n - ABSORBED_STEP_SHOWN))
+            }
+            _ => Some(shown),
+        }
+    };
+    let from_start =
+        group(true).map(|l| format!(" From the start dose on: {l}.")).unwrap_or_default();
+    let stepped_down = group(false)
+        .map(|l| format!(" Once the decrease rules have brought the dose down: {l}."))
+        .unwrap_or_default();
+    // The third remedy holds only where a subject's upper bound leaves room for it, and
+    // needs the start dose raised with the low bound (#2890 review r1 row 3).
+    let (lowest, or_higher_doses) = match DoseGrid::lowest_raised_by(s, p) {
+        Some(d) => (
+            format!(" The lowest dose this step can raise is {d}."),
+            format!(
+                ", or, where a subject's upper bound allows, a start dose and a dose_bounds \
+                 low of at least {d}"
+            ),
+        ),
+        None => (String::new(), String::new()),
+    };
+    Some(format!(
+        "W_ADAPTIVE_STEP_ABSORBED: with round_to = {s}, `increase {p}%` (the smallest \
+         increase step) cannot raise a dose that {} of {} subject(s) can be at: the step \
+         rounds back to the same dose, so each time that rule fires there the dose stays \
+         where it is.{from_start}{stepped_down}{lowest} To let these doses rise, use a \
+         smaller round_to or a larger increase step{or_higher_doses}.",
+        ids.len(),
+        population.subjects.len(),
+    ))
+}
+
+/// A subject's drawn values in one replicate, handed to the controller factory so an
+/// oracle dose plan can read them (#944): the replicate (with its parameter draw under
+/// uncertainty, #946), its θ, and `[η | κ₀]`.
+pub(crate) struct DrawnValues<'a> {
+    replicate: crate::sim::adaptive::ReplicateTag,
+    theta: &'a [f64],
+    eta: &'a [f64],
+}
+
+/// The remedy `W_FREM_DRAWN_ETA` gives on an adaptive run. When a dose expression reads a
+/// data covariate (#944), it first names the keys and covariates: the dose is computed
+/// from the data, while a drawn subject's PK follows its drawn covariate η (#2245).
+fn frem_drawn_remedy(dose_covariates: &[(&str, &str)]) -> String {
+    let doses = if dose_covariates.is_empty() {
+        String::new()
+    } else {
+        let reads = dose_covariates
+            .iter()
+            .map(|(key, cov)| format!("{key} reads {cov}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "The [adaptive_dosing] dose expressions compute each subject's doses from the \
+             covariate values in the data ({reads}), which these subjects' PK does not follow. "
+        )
+    };
+    format!(
+        "{doses}A controller reading `ControllerCtx::covariates` doses these subjects on \
+         covariate values their PK does not follow. Supply the FREM fit's EBEs as \
+         `SuppliedEtas` (`AdaptiveInputs::with_etas`), which are conditioned on each \
+         subject's covariate rows."
+    )
+}
+
 /// `E_ADAPTIVE_SPEC` (block `adaptive_dosing`) in `simulate_adaptive_from_spec`'s context.
 fn spec_refusal(message: String) -> EngineError {
-    EngineError::from_diagnostic(super::entry_refusals::adaptive_spec(message))
+    EngineError::from_diagnostic(crate::entry_refusals::adaptive_spec(message))
         .in_context("simulate_adaptive_from_spec")
 }
 
@@ -496,9 +827,7 @@ fn spec_refusal(message: String) -> EngineError {
 /// driver re-checks after every `SetInterval`, which this cannot foresee.
 fn check_start_interval(decision_times: &[f64], interval: f64) -> Result<(), String> {
     if !(interval.is_finite() && interval > 0.0) {
-        return Err(format!(
-            "start_interval must be positive and finite; got {interval}"
-        ));
+        return Err(format!("start_interval must be positive and finite; got {interval}"));
     }
     crate::ode::adaptive_walk_due_times(decision_times, decision_times[0], interval)
         .map_err(|msg| format!("start_interval {interval} {msg}"))
@@ -529,8 +858,7 @@ const MOVED_RESET_WARNING_CAP: usize = 10;
 /// Reads the written times the reader kept (`reset_period_times` and the raw-time
 /// vectors). An in-memory subject has none, so its two clocks agree and it never warns.
 fn decisions_before_moved_reset_warnings(
-    population: &Population,
-    decision_times: &[f64],
+    population: &Population, decision_times: &[f64],
 ) -> Vec<String> {
     use crate::ode::predictions::EVENT_MATCH_TOL;
     let after = |t: f64, reset: f64| t >= reset - EVENT_MATCH_TOL;
@@ -559,12 +887,7 @@ fn decisions_before_moved_reset_warnings(
                         .filter(|d| d.implied.is_none() && d.time < engine)
                         .map(|d| s.param_time_at(d.time)),
                 )
-                .chain(
-                    s.reset_times
-                        .iter()
-                        .filter(|&&t| t < engine)
-                        .map(|&t| s.param_time_at(t)),
-                );
+                .chain(s.reset_times.iter().filter(|&&t| t < engine).map(|&t| s.param_time_at(t)));
             // A restart ends the check for this subject, not just for this reset: from here
             // on decisions are written on the engine clock, so no later reset's written
             // `TIME` is on the decision clock, in order or not (#2595 review r1, row 1).
@@ -623,29 +946,33 @@ fn decisions_before_moved_reset_warnings(
 ///
 /// Both entries resolve `ode` and validate the schedule before calling, so this
 /// helper assumes them well-formed and focuses on the run loop.
+///
+/// `prepare` runs once, after the supplied η are resolved and before any subject is
+/// simulated, and returns the controller factory, which takes the subject's index in
+/// `population` and its drawn values in the replicate. The spec entry evaluates each
+/// subject's dose plan there (#944), so a subject whose dose values break an invariant
+/// is refused before any subject runs; only an oracle subject's plan waits for its draw.
+/// The factory returns the controller and whether its doses read drawn values (the
+/// metrics' `dose_oracle`).
 #[allow(clippy::too_many_arguments)]
-fn run_adaptive_population<F, C>(
-    model: &CompiledModel,
-    ode: &crate::ode::OdeSpec,
-    population: &Population,
-    inputs: &AdaptiveInputs<'_>,
-    n_sim: usize,
-    decision_times: &[f64],
-    monitors: &[crate::sim::adaptive::AdaptiveMonitor],
-    make_controller: F,
-    target_window: Option<(f64, f64)>,
-    auc_target: Option<(f64, f64)>,
-    opts: &AdaptiveSimulateOptions,
-    entry: AdaptiveEntry,
+fn run_adaptive_population<P, F, C>(
+    model: &CompiledModel, ode: &crate::ode::OdeSpec, population: &Population,
+    inputs: &AdaptiveInputs<'_>, n_sim: usize, decision_times: &[f64],
+    monitors: &[crate::sim::adaptive::AdaptiveMonitor], prepare: P,
+    target_window: Option<(f64, f64)>, auc_target: Option<(f64, f64)>,
+    opts: &AdaptiveSimulateOptions, entry: AdaptiveEntry, dose_covariates: &[(&str, &str)],
+    decision_covariates: crate::sim::adaptive::DecisionCovariates,
 ) -> Result<AdaptiveSimulationResult, EngineError>
 where
-    F: Fn() -> C,
+    P: FnOnce(&[Option<Vec<f64>>]) -> Result<F, EngineError>,
+    F: Fn(usize, &DrawnValues<'_>) -> Result<(C, bool), EngineError>,
     C: FnMut(&ControllerCtx) -> crate::sim::adaptive::ControllerDecision,
 {
     // Start the process-global SS-equilibration non-convergence sink clean (#867, #1652). This
     // must stay the FIRST statement: the base-snapshot precompute below runs its own SS
     // equilibrations, and a clear placed after it would drop the note they wrote. The frozen-
     // replay verifier writes into the same window — same run, deduped.
+    let _ss_run = crate::dosing::run_scope();
     crate::dosing::clear_ss_nonconvergence_warnings();
     let params = inputs.params;
 
@@ -678,16 +1005,20 @@ where
     // models, so an adaptive-dosing dataset with an out-of-range or `CMT=0`-infusion seed dose now
     // returns a recoverable `Err` here instead of the engine silently dropping it. (It was a no-op
     // for ODE models before #899 — do not "simplify" this call away as dead code.)
+    // It also runs `check_cmt_toggles` (#2732), on the base data alone: a compartment on/off
+    // record is honoured by the driver (#2753), and an observation row of a compartment the
+    // data leave off is still refused, though a controller dose would turn it on.
     first_error(&check_dose_compartments(model, population))?;
-    first_error(&check_absorption_closed_form_support_diags(
-        model, population,
-    ))?;
+    first_error(&check_absorption_closed_form_support_diags(model, population))?;
     first_error(&check_absorption_dosing(model, population))?;
 
     // Each subject's supplied η (#1594), in population order; `None` draws it. Refused
     // here, before any subject runs, when the η are not named as the model's or a
     // subject has none under `UnmatchedSubjects::Refuse`.
     let supplied_etas = inputs.resolve(model, population)?;
+    // Each subject's controller factory; on the spec entry, every subject's dose plan,
+    // evaluated and checked here (#944).
+    let make_controller = prepare(&supplied_etas)?;
 
     // The occasion bookkeeping assumes a strictly-increasing decision schedule:
     // `occasion_of` (per-decision-window κ selection) scans ascending and stops at the
@@ -701,7 +1032,7 @@ where
     // here too, at the shared funnel, with the *same* validator (finite + strictly
     // ascending ⇒ no duplicates) so the two paths cannot drift.
     crate::sim::adaptive::validate_increasing_finite(decision_times, "`decision_times`")
-        .map_err(super::entry_refusals::adaptive_options)?;
+        .map_err(crate::entry_refusals::adaptive_options)?;
     // Data-only, so once per run, not per replicate (#2559).
     let moved_reset_warnings = decisions_before_moved_reset_warnings(population, decision_times);
 
@@ -727,6 +1058,16 @@ where
         }
     };
 
+    // Parameter uncertainty (#946): the draws, on a stream of their own rooted at the
+    // same root, so the η `rng` above never sees them and draw 1 uses the normals the same
+    // seed gives without uncertainty. Without uncertainty the one "draw" is `params`.
+    let drawn_params = inputs.resolve_draws(model, assay_root)?;
+    let uncertain = drawn_params.is_some();
+    let draw_params: Vec<&ModelParameters> = match &drawn_params {
+        Some(d) => d.iter().collect(),
+        None => vec![params],
+    };
+
     let mut trajectories: Vec<SimulationResult> = Vec::new();
     let mut ledger: Vec<DoseLedgerEntry> = Vec::new();
     let mut decisions: Vec<DecisionLogEntry> = Vec::new();
@@ -750,7 +1091,7 @@ where
     // running infusion, an EVID=4 dose and a dose train across the reset
     // (`adaptive_base_regimen_with_reset_under_{tv_covariate,iov}_…`).
     if decision_times.len() > opts.max_decisions {
-        return Err(super::entry_refusals::adaptive_options(format!(
+        return Err(crate::entry_refusals::adaptive_options(format!(
             "decision schedule has {} points, exceeding max_decisions = {} (runaway guard); \
              raise `max_decisions` in the simulate options if the schedule is intentional",
             decision_times.len(),
@@ -758,12 +1099,27 @@ where
         )));
     }
     if let Some(d) = opts.start_interval {
-        check_start_interval(decision_times, d).map_err(super::entry_refusals::adaptive_options)?;
+        check_start_interval(decision_times, d).map_err(crate::entry_refusals::adaptive_options)?;
     }
-    for am in monitors {
+    if opts.n_reps == 0 {
+        return Err(crate::entry_refusals::adaptive_options(
+            "n_reps must be >= 1 (the number of assay replicates per subject run); 1 is a run \
+             without replicates"
+                .to_string(),
+        ));
+    }
+    for (k, am) in monitors.iter().enumerate() {
         let m = am.spec;
+        // Signals are keyed by name: with two monitors of one name the controller reads only
+        // the last (`ControllerCtx::signals` is a map), and the summary counts each run twice.
+        if monitors[..k].iter().any(|o| o.spec.name == m.name) {
+            return Err(crate::entry_refusals::adaptive_options(format!(
+                "two monitors are named '{}'; give each monitor its own name",
+                m.name
+            )));
+        }
         if m.cmt == 0 || m.cmt > ode.n_states {
-            return Err(super::entry_refusals::adaptive_options(format!(
+            return Err(crate::entry_refusals::adaptive_options(format!(
                 "monitor '{}' observes compartment {} but the model has {} state(s)",
                 m.name, m.cmt, ode.n_states
             )));
@@ -800,365 +1156,510 @@ where
     // into an inactive sink on every path a user could take.
     let stats_scope = super::solver_stats_scope(model);
 
-    // η (and κ below) are drawn from the declared Ω, a zero η exactly 0 (#1605). The
-    // verifier's κ re-draw resolves its factor through the same call. On a `[mixture]`
-    // model each subject draws a class first and runs under its Ω, Σ and `MIXNUM`
-    // (#2163), keyed off the same root as the assay and κ substreams.
-    let classes = super::simulate::SimClasses::new(model, params, assay_root)?;
-
-    for sim_idx in 0..n_sim {
-        let sim = sim_idx + 1;
-        for (subject, supplied) in population.subjects.iter().zip(&supplied_etas) {
-            // Held for the whole subject: the driver (and its window AUC) and the verifiers all
-            // read `MIXNUM`, and every use of `params` below is this class's.
-            let class = classes.enter(subject, 1, sim);
-            let params = class.params;
-            let eta_factor = class.eta_factor;
-            // Draw η ~ N(0, Ω). `eta_slice` (η with κ appended as zeros) is the
-            // **baseline** window — the parameters before the first decision, and
-            // the reactive driver's fixed eta on a non-IOV run.
-            //
-            // A supplied subject (#1594) still draws its `n_eta` normals and drops
-            // them: one stream serves every subject, so skipping the draw would shift
-            // every later subject's η off the values the same seed gives without it.
-            let z: Vec<f64> = (0..n_eta).map(|_| rng.sample(normal)).collect();
-            let mut eta_slice: Vec<f64> = match supplied {
-                Some(eta) => eta.clone(),
-                None => (eta_factor * DVector::from_column_slice(&z))
-                    .iter()
-                    .copied()
-                    .collect(),
-            };
-            eta_slice.resize(n_eta + model.n_kappa, 0.0);
-
-            // Inter-occasion variability (#701): draw a fresh κ per decision window
-            // and build the per-window eta `[η_bsv | κ_g]` the driver threads through
-            // each segment, plus `decision_pk[g]` = the PK at decision g under
-            // occasion g's κ. Occasion = decision index (per-decision-window). κ is
-            // drawn on a dedicated substream keyed by (subject, replicate), disjoint
-            // from the η and assay streams, so a non-IOV model (`n_kappa == 0`) draws
-            // nothing and this whole block is skipped — the path stays byte-identical.
-            let (eta_occ, decision_pk): (
-                Option<Vec<Vec<f64>>>,
-                Option<Vec<crate::types::PkParams>>,
-            ) = if model.n_kappa > 0 {
-                let omega_iov = params
-                    .omega_iov
-                    .as_ref()
-                    .expect("omega_iov present when n_kappa > 0");
-                let kappa_factor = omega_iov.sim_draw_factor(
-                    model.default_params.omega_iov.as_ref(),
-                    &model.default_params.kappa_fixed,
-                );
-                let kappa_base =
-                    crate::sim::adaptive::subject_kappa_base_seed(assay_root, &subject.id, sim);
-                let n_occ = decision_times.len();
-                // The subject as loaded carries only its base regimen, so every dose row
-                // is a record (`n_base = doses.len()`), exactly as in the driver.
-                let records =
+    // Every decision is a record (#2895), so an `ADDL`-implied dose between a decision and
+    // the next data record is governed by that decision. The driver, its replay and the #748
+    // check read this one copy per subject; the per-event condition is the one that gives the
+    // run its decision records below. It depends on the subject, the schedule and the rule
+    // alone, so it is built once, not per replicate (#2948 review row 5).
+    let governed_subjects: Vec<std::borrow::Cow<'_, Subject>> = population
+        .subjects
+        .iter()
+        .map(|subject| {
+            if model.n_kappa > 0 || crate::pk::subject_needs_per_event_pk(model, subject) {
+                let index =
                     crate::ode::predictions::AdaptiveRecordIndex::new(subject, subject.doses.len());
-                let mut eta_occ = Vec::with_capacity(n_occ);
-                let mut decision_pk = Vec::with_capacity(n_occ);
-                for g in 0..n_occ {
-                    let zk: Vec<f64> = (0..model.n_kappa)
-                        .map(|k| crate::sim::adaptive::kappa_standard_normal(kappa_base, g, k))
-                        .collect();
-                    let kappa_g = &*kappa_factor * DVector::from_column_slice(&zk);
-                    let mut e: Vec<f64> = eta_slice[..n_eta].to_vec();
-                    e.extend(kappa_g.iter().copied());
-                    // PK at decision g under occasion g's κ, at the covariate the
-                    // driver actually sees at that decision. This MUST match the
-                    // driver's live `decision_cov` (predictions.rs) exactly: the row of
-                    // the record in force at the decision — the latest dose / EVID=2 /
-                    // obs / EVID=3-4 reset row at or before it (#1148) — else the t=0
-                    // baseline. A private scan here is how this path once skipped dose
-                    // rows while the driver read them (2.6× apart on identical data), and
-                    // the frozen-replay verifier, which reuses this same `decision_pk`,
-                    // could not catch it. Sharing the one `locf_decision_cov` resolver the
-                    // driver uses makes the two a single source of truth (#701 review).
-                    let dcov = crate::ode::predictions::locf_decision_cov(
-                        &records,
-                        decision_times[g],
-                        subject,
-                        &subject.covariates,
-                    );
-                    // `TIME` as written at the decision (#1969): the identity unless the
-                    // decision falls in a reset period that restarts `TIME`.
-                    decision_pk.push((model.pk_param_fn)(
-                        &params.theta,
-                        &e,
-                        dcov,
-                        subject.param_time_at(decision_times[g]),
-                    ));
-                    eta_occ.push(e);
-                }
-                (Some(eta_occ), Some(decision_pk))
-            } else {
-                (None, None)
-            };
-
-            // Per-event PK when PK varies across the horizon: an IOV κ that switches
-            // per occasion (#701), or a time-varying covariate / pk-only row / `TIME`
-            // built-in (#700). The reactive driver then resolves PK per segment from
-            // these snapshots. `None` ⇒ constant PK, driven from the frozen `pk`
-            // snapshot below. The IOV snapshot is owned (recomputed per replicate as κ
-            // is redrawn); the #700-only path reuses `event_pk_buf`. One shared
-            // predicate (`subject_needs_per_event_pk`) gates the #700 branch, the
-            // materialiser, and the base × reset guard so they cannot drift apart.
-            let event_pk_iov: Option<crate::pk::EventPkParams> = eta_occ.as_ref().map(|eo| {
-                // IOV: each obs / pk-only record carries its occasion's κ (and any
-                // #700 covariate); records before the first decision use the baseline.
-                crate::pk::compute_event_pk_params_iov(
-                    model,
-                    subject,
-                    &params.theta,
-                    &eta_slice,
-                    eo,
+                let covs = crate::ode::predictions::decision_record_covs(
+                    decision_covariates,
+                    &index,
                     decision_times,
+                    subject,
+                );
+                crate::ode::predictions::with_implied_doses_governed_by_decisions(
+                    subject,
+                    decision_times,
+                    &covs,
                 )
-            });
-            let event_pk: Option<&crate::pk::EventPkParams> =
-                if let Some(ev) = event_pk_iov.as_ref() {
-                    Some(ev)
-                } else if crate::pk::subject_needs_per_event_pk(model, subject) {
-                    crate::pk::compute_event_pk_params_into(
-                        model,
-                        subject,
+            } else {
+                std::borrow::Cow::Borrowed(subject)
+            }
+        })
+        .collect();
+
+    // The draw loop is outermost (#946), and the η `rng` runs on across it: each draw
+    // simulates new virtual patients. Draw 1 uses the standard normals of the run without
+    // uncertainty, under its own Ω, so a draw at the point estimate reproduces that run.
+    for (draw_idx, &draw_params) in draw_params.iter().enumerate() {
+        let draw = draw_idx + 1;
+        // η (and κ below) are drawn from the declared Ω, a zero η exactly 0 (#1605). The
+        // verifier's κ re-draw resolves its factor through the same call. On a `[mixture]`
+        // model each subject draws a class first and runs under its Ω, Σ and `MIXNUM`
+        // (#2163), keyed off the same root as the assay and κ substreams. Rebuilt per draw:
+        // each class's parameters are the draw's.
+        let classes = super::simulate::SimClasses::new(model, draw_params, assay_root)?;
+        for sim_idx in 0..n_sim {
+            let sim = sim_idx + 1;
+            for (subject_idx, ((as_read, supplied), governed)) in
+                population.subjects.iter().zip(&supplied_etas).zip(&governed_subjects).enumerate()
+            {
+                let subject: &Subject = governed;
+                // Held for the whole subject: the driver (and its window AUC) and the verifiers all
+                // read `MIXNUM`, and every use of `params` below is this class's.
+                // The class is a between-subject draw: keyed by `(draw, sim)`, never by an
+                // assay replicate.
+                let class = classes.enter(subject, draw, sim);
+                let params = class.params;
+                let eta_factor = class.eta_factor;
+                // Draw η ~ N(0, Ω). `eta_slice` (η with κ appended as zeros) is the
+                // **baseline** window — the parameters before the first decision, and
+                // the reactive driver's fixed eta on a non-IOV run.
+                //
+                // A supplied subject (#1594) still draws its `n_eta` normals and drops
+                // them: one stream serves every subject, so skipping the draw would shift
+                // every later subject's η off the values the same seed gives without it.
+                let z: Vec<f64> = (0..n_eta).map(|_| rng.sample(normal)).collect();
+                let mut eta_slice: Vec<f64> = match supplied {
+                    Some(eta) => eta.clone(),
+                    None => (eta_factor * DVector::from_column_slice(&z)).iter().copied().collect(),
+                };
+                eta_slice.resize(n_eta + model.n_kappa, 0.0);
+
+                // Assay replicates (#946): η and the class above stay fixed while κ and the
+                // assay noise are redrawn per rep, through the rep in the substream key. A
+                // run with `n_reps = 1` makes one pass at `replicate_key(sim, draw, 1)`, the
+                // key it had before replicates existed.
+                for rep in 1..=opts.n_reps {
+                    // How messages name this run: "sim s", "draw d, sim s" under uncertainty,
+                    // then ", rep r" with replicates.
+                    let tag = crate::sim::adaptive::ReplicateTag {
+                        draw: uncertain.then_some(draw),
+                        sim,
+                        rep: (opts.n_reps > 1).then_some(rep),
+                    };
+                    let at = tag.sim_label();
+                    // The κ and assay substreams' replicate key: `sim` itself in draw 1, rep 1.
+                    let key = crate::sim::adaptive::replicate_key(sim, draw, rep);
+
+                    // Inter-occasion variability (#701): draw a fresh κ per decision and build
+                    // the per-occasion eta `[η_bsv | κ_g]`, plus `decision_pk[g]` = the PK at
+                    // decision g under occasion g's κ. Occasion g starts at decision g. The
+                    // driver threads into each segment the eta of the record that ENDS it, and
+                    // every decision is a record (#2895), so the piece ending at decision g+1 runs
+                    // under κ_{g+1}; `decision_pk[g]` is what the decision reads. κ is
+                    // drawn on a dedicated substream keyed by (subject, replicate), disjoint
+                    // from the η and assay streams, so a non-IOV model (`n_kappa == 0`) draws
+                    // nothing and this whole block is skipped — the path stays byte-identical.
+                    let (eta_occ, decision_pk): (
+                        Option<Vec<Vec<f64>>>,
+                        Option<Vec<crate::types::PkParams>>,
+                    ) = if model.n_kappa > 0 {
+                        let omega_iov =
+                            params.omega_iov.as_ref().expect("omega_iov present when n_kappa > 0");
+                        let kappa_factor = omega_iov.sim_draw_factor(
+                            model.default_params.omega_iov.as_ref(),
+                            &model.default_params.kappa_fixed,
+                        );
+                        let kappa_base = crate::sim::adaptive::subject_kappa_base_seed(
+                            assay_root,
+                            &subject.id,
+                            key,
+                        );
+                        let n_occ = decision_times.len();
+                        // The subject as loaded carries only its base regimen, so every dose row
+                        // is a record (`n_base = doses.len()`), exactly as in the driver.
+                        let records = crate::ode::predictions::AdaptiveRecordIndex::new(
+                            subject,
+                            subject.doses.len(),
+                        );
+                        let mut eta_occ = Vec::with_capacity(n_occ);
+                        let mut decision_pk = Vec::with_capacity(n_occ);
+                        for g in 0..n_occ {
+                            let zk: Vec<f64> = (0..model.n_kappa)
+                                .map(|k| {
+                                    crate::sim::adaptive::kappa_standard_normal(kappa_base, g, k)
+                                })
+                                .collect();
+                            let kappa_g = &*kappa_factor * DVector::from_column_slice(&zk);
+                            let mut e: Vec<f64> = eta_slice[..n_eta].to_vec();
+                            e.extend(kappa_g.iter().copied());
+                            // PK at decision g under occasion g's κ, at the covariate the
+                            // driver actually sees at that decision. This MUST match the
+                            // driver's live `decision_cov` (predictions.rs) exactly: the row of
+                            // the record in force at the decision — the latest dose / EVID=2 /
+                            // obs / EVID=3-4 reset row at or before it (#1148) — else the t=0
+                            // baseline. A private scan here is how this path once skipped dose
+                            // rows while the driver read them (2.6× apart on identical data), and
+                            // the frozen-replay verifier, which reuses this same `decision_pk`,
+                            // could not catch it. Sharing the one `locf_decision_cov` resolver the
+                            // driver uses makes the two a single source of truth (#701 review).
+                            let dcov = crate::ode::predictions::locf_decision_cov(
+                                &records,
+                                decision_times[g],
+                                subject,
+                                &subject.covariates,
+                            );
+                            // `TIME` as written at the decision (#1969): the identity unless the
+                            // decision falls in a reset period that restarts `TIME`.
+                            decision_pk.push((model.pk_param_fn)(
+                                &params.theta,
+                                &e,
+                                dcov,
+                                subject.param_time_at(decision_times[g]),
+                            ));
+                            eta_occ.push(e);
+                        }
+                        (Some(eta_occ), Some(decision_pk))
+                    } else {
+                        (None, None)
+                    };
+
+                    // Per-event PK when PK varies across the horizon: an IOV κ that switches
+                    // per occasion (#701), or a time-varying covariate / pk-only row / `TIME`
+                    // built-in (#700). The reactive driver then resolves PK per segment from
+                    // these snapshots. `None` ⇒ constant PK, driven from the frozen `pk`
+                    // snapshot below. The IOV snapshot is owned (recomputed per replicate as κ
+                    // is redrawn); the #700-only path reuses `event_pk_buf`. One shared
+                    // predicate (`subject_needs_per_event_pk`) gates the #700 branch, the
+                    // materialiser, and the base × reset guard so they cannot drift apart.
+                    let event_pk_iov: Option<crate::pk::EventPkParams> =
+                        eta_occ.as_ref().map(|eo| {
+                            // IOV: each obs / pk-only record carries its occasion's κ (and any
+                            // #700 covariate); records before the first decision use the baseline.
+                            crate::pk::compute_event_pk_params_iov(
+                                model,
+                                subject,
+                                &params.theta,
+                                &eta_slice,
+                                eo,
+                                decision_times,
+                            )
+                        });
+                    let event_pk: Option<&crate::pk::EventPkParams> =
+                        if let Some(ev) = event_pk_iov.as_ref() {
+                            Some(ev)
+                        } else if crate::pk::subject_needs_per_event_pk(model, subject) {
+                            crate::pk::compute_event_pk_params_into(
+                                model,
+                                subject,
+                                &params.theta,
+                                &eta_slice,
+                                &mut event_pk_buf,
+                            );
+                            Some(&event_pk_buf)
+                        } else {
+                            None
+                        };
+
+                    // Every decision is a record of the per-event walk (#2895): its covariate row
+                    // (`decision_covariates`), `TIME` as written at the decision, and the decision's
+                    // own `[η | κ_g]` — the `pk_param_fn` call that builds `decision_pk[g]` above,
+                    // so under `locf` the two are equal to the bit. The constant path has one PK
+                    // throughout and takes no records.
+                    let decision_records = event_pk.map(|_| {
+                        let index = crate::ode::predictions::AdaptiveRecordIndex::new(
+                            subject,
+                            subject.doses.len(),
+                        );
+                        let cov = crate::ode::predictions::decision_record_covs(
+                            decision_covariates,
+                            &index,
+                            decision_times,
+                            subject,
+                        );
+                        let pk = decision_times
+                            .iter()
+                            .zip(&cov)
+                            .enumerate()
+                            .map(|(g, (&t, c))| {
+                                let e: &[f64] = eta_occ.as_ref().map_or(&eta_slice, |eo| &eo[g]);
+                                (model.pk_param_fn)(&params.theta, e, c, subject.param_time_at(t))
+                            })
+                            .collect();
+                        crate::ode::predictions::DecisionRecords {
+                            times: decision_times,
+                            pk,
+                            cov,
+                            readout: decision_pk.clone(),
+                        }
+                    });
+
+                    // Baseline PK snapshot at the start of the simulation horizon (t=0).
+                    let pk =
+                        (model.pk_param_fn)(&params.theta, &eta_slice, &subject.covariates, 0.0);
+
+                    // Controller-assay capability for any `Dv` monitor: resolve the
+                    // endpoint's residual variance by CMT (scaled by this subject's
+                    // `ruv_scale` for IIV-on-RUV), or `None` when no [error_model] covers
+                    // that compartment (S1.5 edge a). The base seed keys this
+                    // (subject, replicate)'s controller-assay substream.
+                    let ruv_scale = model.residual_var_scale(&eta_slice);
+                    let resid_var = |row: &crate::sim::adaptive::AssayRow| {
+                        assay_resid_var(model, params, row, ruv_scale)
+                    };
+                    let assay = crate::sim::adaptive::AssayNoise {
+                        resid_var: &resid_var,
+                        needs_tad: model
+                            .ruv_magnitude
+                            .as_ref()
+                            .is_some_and(|rm| rm.is_active() && rm.uses_tad),
+                        base_seed: crate::sim::adaptive::subject_assay_base_seed(
+                            assay_root,
+                            &subject.id,
+                            key,
+                        ),
+                    };
+
+                    // `[scaling]` Form A/B divides the model's readout (#2129): a monitor that
+                    // reads it (no `observe` expression) gets the divisor of its compartment,
+                    // evaluated per subject as `apply_scaling` does, under the η the driver
+                    // hands the readout (the decision window's `[η | κ]` under IOV).
+                    let has_obs_scale = !matches!(model.scaling, crate::types::ScalingSpec::None);
+                    let monitor_scales: Vec<_> = monitors
+                        .iter()
+                        .map(|am| {
+                            let cmt = am.spec.cmt;
+                            move |eta: &[f64]| {
+                                crate::pk::obs_scale_divisors(
+                                    model,
+                                    subject,
+                                    &params.theta,
+                                    eta,
+                                    &[cmt],
+                                )[0]
+                            }
+                        })
+                        .collect();
+                    let subject_monitors: Vec<crate::sim::adaptive::AdaptiveMonitor> = monitors
+                        .iter()
+                        .zip(&monitor_scales)
+                        .map(|(am, scale)| crate::sim::adaptive::AdaptiveMonitor {
+                            spec: am.spec,
+                            observe: am.observe,
+                            obs_scale: (has_obs_scale && am.observe.is_none())
+                                .then_some(scale as &dyn Fn(&[f64]) -> f64),
+                        })
+                        .collect();
+                    let monitors = subject_monitors.as_slice();
+
+                    // A fresh controller per (subject, replicate) — see the factory note. An
+                    // oracle dose plan reads the first decision's `[η | κ₀]` (#944).
+                    let drawn = DrawnValues {
+                        replicate: tag,
+                        theta: &params.theta,
+                        eta: eta_occ.as_ref().map_or(&eta_slice, |e| &e[0]),
+                    };
+                    let (mut controller, dose_oracle) = make_controller(subject_idx, &drawn)?;
+                    // The exposure metric's window AUCs (#391 S2.5b), integrated by the driver on its
+                    // own walk (#943): requested only when an `auc_target` is declared (its sole
+                    // consumer) and a monitor exists to read.
+                    let mut window_aucs: Vec<f64> = Vec::new();
+                    let want_aucs = auc_target.is_some() && !monitors.is_empty();
+                    // A refusal carries the code of its kind; a runtime failure carries none (#1983).
+                    let run: AdaptiveRun = crate::ode::ode_predictions_adaptive_impl(
+                        ode,
+                        &pk.values,
+                        event_pk,
+                        decision_records.as_ref(),
+                        eta_occ.as_deref(),
                         &params.theta,
                         &eta_slice,
-                        &mut event_pk_buf,
-                    );
-                    Some(&event_pk_buf)
-                } else {
-                    None
-                };
+                        subject,
+                        decision_times,
+                        monitors,
+                        &mut controller,
+                        opts.max_decisions,
+                        Some(&assay),
+                        want_aucs.then_some(&mut window_aucs),
+                        opts.start_interval,
+                    )
+                    .map_err(|e| match e {
+                        crate::ode::AdaptiveDriverError::Refusal { kind, message } => entry
+                            .driver_refusal(
+                                kind,
+                                format!("subject '{}' ({at}): {message}", subject.id),
+                            ),
+                        crate::ode::AdaptiveDriverError::Runtime(message) => EngineError::uncoded(
+                            format!("subject '{}' ({at}): {message}", subject.id),
+                        ),
+                    })?;
 
-            // Baseline PK snapshot at the start of the simulation horizon (t=0).
-            let pk = (model.pk_param_fn)(&params.theta, &eta_slice, &subject.covariates, 0.0);
+                    if opts.verify {
+                        // #748: the frozen-replay verifier below reuses the *same* precomputed
+                        // snapshots (`event_pk`, `decision_pk`, `eta_occ`) the driver did, so it
+                        // validates that the two *consume* them identically — never that they are
+                        // *correct*. A build-loop that fed a leaf the wrong covariate / occasion /
+                        // κ (the #732 & #739 "decision covariate frozen at t=0" class) is applied
+                        // by both sides and passes the replay bit-exact. Close that blind spot by
+                        // independently re-deriving each snapshot from primitives and bit-asserting
+                        // it against what the driver was handed — default-on, before the replay.
+                        verify_adaptive_snapshots(
+                            model,
+                            params,
+                            subject,
+                            &eta_slice,
+                            decision_times,
+                            assay_root,
+                            (draw, sim, rep),
+                            eta_occ.as_deref(),
+                            decision_pk.as_deref(),
+                            event_pk,
+                        )
+                        .map_err(|e| {
+                            EngineError::uncoded(format!(
+                            "adaptive snapshot verification failed for subject '{}' ({at}): {e}",
+                            subject.id
+                        ))
+                        })?;
+                        if let Some(recs) = decision_records.as_ref() {
+                            let eta_of = |g: usize| -> Vec<f64> {
+                                eta_occ
+                                    .as_ref()
+                                    .map_or_else(|| eta_slice.clone(), |eo| eo[g].clone())
+                            };
+                            // The subject as read, not the re-governed copy: a re-governed implied
+                            // dose carries a row the code under check wrote (#2948 review row 2).
+                            verify_decision_records(
+                                model,
+                                &params.theta,
+                                as_read,
+                                decision_times,
+                                decision_covariates,
+                                &eta_of,
+                                recs,
+                            )
+                            .map_err(|e| {
+                                EngineError::uncoded(format!(
+                            "adaptive snapshot verification failed for subject '{}' ({at}): {e}",
+                            subject.id
+                        ))
+                            })?;
+                        }
 
-            // Controller-assay capability for any `Dv` monitor: resolve the
-            // endpoint's residual variance by CMT (scaled by this subject's
-            // `ruv_scale` for IIV-on-RUV), or `None` when no [error_model] covers
-            // that compartment (S1.5 edge a). The base seed keys this
-            // (subject, replicate)'s controller-assay substream.
-            let ruv_scale = model.residual_var_scale(&eta_slice);
-            let resid_var = |cmt: usize, ipred: f64| -> Option<f64> {
-                assay_resid_var(model, params, cmt, ipred, ruv_scale)
-            };
-            let assay = crate::sim::adaptive::AssayNoise {
-                resid_var: &resid_var,
-                base_seed: crate::sim::adaptive::subject_assay_base_seed(
-                    assay_root,
-                    &subject.id,
-                    sim,
-                ),
-            };
-
-            // `[scaling]` Form A/B divides the model's readout (#2129): a monitor that
-            // reads it (no `observe` expression) gets the divisor of its compartment,
-            // evaluated per subject as `apply_scaling` does, under the η the driver
-            // hands the readout (the decision window's `[η | κ]` under IOV).
-            let has_obs_scale = !matches!(model.scaling, crate::types::ScalingSpec::None);
-            let monitor_scales: Vec<_> = monitors
-                .iter()
-                .map(|am| {
-                    let cmt = am.spec.cmt;
-                    move |eta: &[f64]| {
-                        crate::pk::obs_scale_divisors(model, subject, &params.theta, eta, &[cmt])[0]
+                        crate::ode::verify_adaptive_frozen_replay(
+                            ode,
+                            &pk.values,
+                            event_pk,
+                            decision_records.as_ref(),
+                            eta_occ.as_deref(),
+                            &params.theta,
+                            &eta_slice,
+                            subject,
+                            decision_times,
+                            &run,
+                        )
+                        .map_err(|e| {
+                            EngineError::uncoded(format!(
+                        "frozen-schedule replay verification failed for subject '{}' ({at}): {e}",
+                        subject.id
+                    ))
+                        })?;
                     }
-                })
-                .collect();
-            let subject_monitors: Vec<crate::sim::adaptive::AdaptiveMonitor> = monitors
-                .iter()
-                .zip(&monitor_scales)
-                .map(|(am, scale)| crate::sim::adaptive::AdaptiveMonitor {
-                    spec: am.spec,
-                    observe: am.observe,
-                    obs_scale: (has_obs_scale && am.observe.is_none())
-                        .then_some(scale as &dyn Fn(&[f64]) -> f64),
-                })
-                .collect();
-            let monitors = subject_monitors.as_slice();
 
-            // A fresh controller per (subject, replicate) — see the factory note.
-            let mut controller = make_controller();
-            // The exposure metric's window AUCs (#391 S2.5b), integrated by the driver on its
-            // own walk (#943): requested only when an `auc_target` is declared (its sole
-            // consumer) and a monitor exists to read.
-            let mut window_aucs: Vec<f64> = Vec::new();
-            let want_aucs = auc_target.is_some() && !monitors.is_empty();
-            // A refusal carries the code of its kind; a runtime failure carries none (#1983).
-            let run: AdaptiveRun = crate::ode::ode_predictions_adaptive_impl(
-                ode,
-                &pk.values,
-                event_pk,
-                decision_pk.as_deref(),
-                eta_occ.as_deref(),
-                &params.theta,
-                &eta_slice,
-                subject,
-                decision_times,
-                monitors,
-                &mut controller,
-                opts.max_decisions,
-                Some(&assay),
-                want_aucs.then_some(&mut window_aucs),
-                opts.start_interval,
-            )
-            .map_err(|e| match e {
-                crate::ode::AdaptiveDriverError::Refusal { kind, message } => entry.driver_refusal(
-                    kind,
-                    format!("subject '{}' (sim {sim}): {message}", subject.id),
-                ),
-                crate::ode::AdaptiveDriverError::Runtime(message) => {
-                    EngineError::uncoded(format!("subject '{}' (sim {sim}): {message}", subject.id))
-                }
-            })?;
+                    // Tagged trajectory rows (Ipred only). `run.predictions` is indexed
+                    // by the subject's observation grid, exactly like `emit_subject_rows`.
+                    // The driver (and the replay that verified it) return the bare readout;
+                    // `adaptive_rows_to_model_scale` puts it on the scale `simulate()` reports
+                    // (`[scaling]`, #2129; the FREM covariate rows, #2156). Rep 1 only:
+                    // `SimulationResult` carries no rep tag (#946), so later reps' rows could
+                    // not be told apart; their outcomes are in the metrics, ledger and
+                    // decisions.
+                    let mut predictions = run.predictions;
+                    if rep > 1 {
+                        predictions.clear();
+                    } else {
+                        adaptive_rows_to_model_scale(
+                            model,
+                            subject,
+                            &params.theta,
+                            &eta_slice,
+                            eta_occ.as_deref(),
+                            decision_times,
+                            &mut predictions,
+                        );
+                    }
+                    for (j, &pred) in predictions.iter().enumerate() {
+                        trajectories.push(SimulationResult {
+                            draw,
+                            sim,
+                            id: subject.id.clone(),
+                            time: obs_row_time(subject, j),
+                            cmt: subject.obs_cmts[j],
+                            ipred: pred,
+                            outcome: SimOutcome::Continuous { value: pred },
+                            mixnum: class.mixnum(),
+                        });
+                    }
 
-            if opts.verify {
-                // #748: the frozen-replay verifier below reuses the *same* precomputed
-                // snapshots (`event_pk`, `decision_pk`, `eta_occ`) the driver did, so it
-                // validates that the two *consume* them identically — never that they are
-                // *correct*. A build-loop that fed a leaf the wrong covariate / occasion /
-                // κ (the #732 & #739 "decision covariate frozen at t=0" class) is applied
-                // by both sides and passes the replay bit-exact. Close that blind spot by
-                // independently re-deriving each snapshot from primitives and bit-asserting
-                // it against what the driver was handed — default-on, before the replay.
-                verify_adaptive_snapshots(
-                    model,
-                    params,
-                    subject,
-                    &eta_slice,
-                    decision_times,
-                    assay_root,
-                    sim,
-                    eta_occ.as_deref(),
-                    decision_pk.as_deref(),
-                    event_pk,
-                )
-                .map_err(|e| {
-                    EngineError::uncoded(format!(
-                        "adaptive snapshot verification failed for subject '{}' (sim {sim}): {e}",
-                        subject.id
-                    ))
-                })?;
-
-                crate::ode::verify_adaptive_frozen_replay(
-                    ode,
-                    &pk.values,
-                    event_pk,
-                    decision_pk.as_deref(),
-                    eta_occ.as_deref(),
-                    &params.theta,
-                    &eta_slice,
-                    subject,
-                    decision_times,
-                    &run,
-                )
-                .map_err(|e| {
-                    EngineError::uncoded(format!(
-                        "frozen-schedule replay verification failed for subject '{}' (sim {sim}): {e}",
-                        subject.id
-                    ))
-                })?;
-            }
-
-            // Tagged trajectory rows (Ipred only). `run.predictions` is indexed
-            // by the subject's observation grid, exactly like `emit_subject_rows`.
-            // The driver (and the replay that verified it) return the bare readout;
-            // `adaptive_rows_to_model_scale` puts it on the scale `simulate()` reports
-            // (`[scaling]`, #2129; the FREM covariate rows, #2156).
-            let mut predictions = run.predictions;
-            adaptive_rows_to_model_scale(
-                model,
-                subject,
-                &params.theta,
-                &eta_slice,
-                eta_occ.as_deref(),
-                decision_times,
-                &mut predictions,
-            );
-            for (j, &pred) in predictions.iter().enumerate() {
-                trajectories.push(SimulationResult {
-                    draw: 1,
-                    sim,
-                    id: subject.id.clone(),
-                    time: obs_row_time(subject, j),
-                    cmt: subject.obs_cmts[j],
-                    ipred: pred,
-                    outcome: SimOutcome::Continuous { value: pred },
-                    mixnum: class.mixnum(),
-                });
-            }
-
-            // The window AUCs cover the **realized** decisions only (the driver truncates to
-            // `run.decisions`), NOT the full scheduled `decision_times`: after a `Stop` the
-            // controller discontinues and the later scheduled decisions never happen, so
-            // scoring their dose-free, washed-out windows would fold discontinuation —
-            // already a first-class outcome (`discontinued` / `time_to_discontinuation`) —
-            // into the exposure metric as silent misses (double-counting one event into two
-            // metrics). Confining to realized decisions keeps `auc_target_attainment` a clean
-            // "of the windows we dosed, how many hit target", on the same realized basis as
-            // `pct_time_in_window`. For a run that never discontinues the two decision lists
-            // are identical.
-            //
-            // Dropping the post-`Stop` windows loses no *dosed* window: a declarative `Stop`
-            // is dose-free (`adaptive_control::Controller::apply` maps it to
-            // `[DoseAction::Stop]`, never `[dose, Stop]`), so the last realized window already
-            // covers the last dose. The one controller that *can* dose-then-stop is the
-            // programmatic `Vec<DoseAction>` API, and that path runs with `auc_target = None`
-            // (no AUC is requested) — so a dose issued *at* a stop never coincides with this
-            // metric. If that ever changes, the final dose's window would need explicit
-            // handling — the `debug_assert!` below is the tripwire for exactly that, and
-            // `sim::adaptive::run_has_dose_on_stop` (with its unit test plus the
-            // `..._after_discontinuation` test) pins the dose-free-`Stop` invariant this
-            // relies on.
-            debug_assert!(
-                !want_aucs || !crate::sim::adaptive::run_has_dose_on_stop(&run.decisions),
-                "auc_target_attainment: a Stop carried a final dose (`[dose, Stop]`); its \
+                    // The window AUCs cover the **realized** decisions only (the driver truncates to
+                    // `run.decisions`), NOT the full scheduled `decision_times`: after a `Stop` the
+                    // controller discontinues and the later scheduled decisions never happen, so
+                    // scoring their dose-free, washed-out windows would fold discontinuation —
+                    // already a first-class outcome (`discontinued` / `time_to_discontinuation`) —
+                    // into the exposure metric as silent misses (double-counting one event into two
+                    // metrics). Confining to realized decisions keeps `auc_target_attainment` a clean
+                    // "of the windows we dosed, how many hit target", on the same realized basis as
+                    // `pct_readings_in_window`. For a run that never discontinues the two decision lists
+                    // are identical.
+                    //
+                    // Dropping the post-`Stop` windows loses no *dosed* window: a declarative `Stop`
+                    // is dose-free (`adaptive_control::Controller::apply` maps it to
+                    // `[DoseAction::Stop]`, never `[dose, Stop]`), so the last realized window already
+                    // covers the last dose. The one controller that *can* dose-then-stop is the
+                    // programmatic `Vec<DoseAction>` API, and that path runs with `auc_target = None`
+                    // (no AUC is requested) — so a dose issued *at* a stop never coincides with this
+                    // metric. If that ever changes, the final dose's window would need explicit
+                    // handling — the `debug_assert!` below is the tripwire for exactly that, and
+                    // `sim::adaptive::run_has_dose_on_stop` (with its unit test plus the
+                    // `..._after_discontinuation` test) pins the dose-free-`Stop` invariant this
+                    // relies on.
+                    debug_assert!(
+                        !want_aucs || !crate::sim::adaptive::run_has_dose_on_stop(&run.decisions),
+                        "auc_target_attainment: a Stop carried a final dose (`[dose, Stop]`); its \
                  post-stop exposure window is unscored under realized-window scoring — the \
                  dose-free-Stop invariant no longer holds, so that window now needs explicit \
                  handling"
-            );
+                    );
 
-            // Per-subject outcome metrics for this run, computed from its realized
-            // ledger + decision log (S2.4) and the window AUC series (S2.5b). Taken
-            // before the rows are moved into the population vectors below; the
-            // `(subject, draw, sim)` key is stamped here rather than read from the
-            // rows (whose tags the single-subject driver still leaves at 0).
-            let mut subject_metrics = crate::sim::adaptive::compute_subject_metrics(
-                &subject.id,
-                1,
-                sim,
-                &run.ledger,
-                &run.decisions,
-                target_window,
-                auc_target,
-                &window_aucs,
-            );
-            subject_metrics.eta_supplied = supplied.is_some();
-            metrics.push(subject_metrics);
+                    // Per-subject outcome metrics for this run, computed from its realized
+                    // ledger + decision log (S2.4) and the window AUC series (S2.5b). Taken
+                    // before the rows are moved into the population vectors below; the
+                    // `(subject, draw, sim)` key is stamped here rather than read from the
+                    // rows (whose tags the single-subject driver still leaves at 0).
+                    let mut subject_metrics = crate::sim::adaptive::compute_subject_metrics(
+                        &subject.id,
+                        draw,
+                        sim,
+                        &run.ledger,
+                        &run.decisions,
+                        target_window,
+                        auc_target,
+                        &window_aucs,
+                    );
+                    subject_metrics.rep = rep;
+                    subject_metrics.eta_supplied = supplied.is_some();
+                    subject_metrics.dose_oracle = dose_oracle;
+                    metrics.push(subject_metrics);
 
-            // Stamp the replicate tags onto the ledger + decision rows — the
-            // single-subject driver emits draw/sim = 0.
-            for mut e in run.ledger {
-                e.draw = 1;
-                e.sim = sim;
-                ledger.push(e);
-            }
-            for mut d in run.decisions {
-                d.draw = 1;
-                d.sim = sim;
-                decisions.push(d);
+                    // Stamp the replicate tags onto the ledger + decision rows — the
+                    // single-subject driver emits draw/sim = 0.
+                    for mut e in run.ledger {
+                        e.draw = draw;
+                        e.sim = sim;
+                        e.rep = rep;
+                        ledger.push(e);
+                    }
+                    for mut d in run.decisions {
+                        d.draw = draw;
+                        d.sim = sim;
+                        d.rep = rep;
+                        decisions.push(d);
+                    }
+                }
             }
         }
     }
 
     // Read while the scope is still alive, then drop it.
-    let stats = stats_scope
-        .as_ref()
-        .map(|s| s.collected())
-        .unwrap_or_default();
+    let stats = stats_scope.as_ref().map(|s| s.collected()).unwrap_or_default();
     drop(stats_scope);
 
     // The SS note first, then the bundle — the order the simulate paths use.
@@ -1168,15 +1669,8 @@ where
     warnings.extend(super::frem_drawn_eta_warning(
         model,
         population.subjects.len(),
-        population
-            .subjects
-            .iter()
-            .zip(&supplied_etas)
-            .filter(|(_, e)| e.is_none())
-            .map(|(s, _)| s),
-        "A controller reading `ControllerCtx::covariates` doses these subjects on covariate \
-         values their PK does not follow. Supply the FREM fit's EBEs as `SuppliedEtas` \
-         (`AdaptiveInputs::with_etas`), which are conditioned on each subject's covariate rows.",
+        population.subjects.iter().zip(&supplied_etas).filter(|(_, e)| e.is_none()).map(|(s, _)| s),
+        &frem_drawn_remedy(dose_covariates),
     ));
     warnings.extend(moved_reset_warnings);
     warnings.extend(super::non_fit_diagnostics(
@@ -1186,13 +1680,13 @@ where
         &stats,
         super::SolverStatsPhase::SimulateAdaptive,
     ));
-    Ok(AdaptiveSimulationResult {
-        trajectories,
-        ledger,
-        decisions,
-        metrics,
-        warnings,
-    })
+    let parameters = drawn_params
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(k, parameters)| DrawnParameters { draw: k + 1, parameters })
+        .collect();
+    Ok(AdaptiveSimulationResult { trajectories, ledger, decisions, metrics, parameters, warnings })
 }
 
 /// Put the adaptive driver's bare readout rows on the scale `simulate()` reports: the
@@ -1216,13 +1710,8 @@ where
 /// Pinned bit for bit against the full sink by
 /// `adaptive_frem_tests::row_conversion_matches_the_full_pk_sink`.
 pub(crate) fn adaptive_rows_to_model_scale(
-    model: &CompiledModel,
-    subject: &Subject,
-    theta: &[f64],
-    eta_slice: &[f64],
-    eta_occ: Option<&[Vec<f64>]>,
-    decision_times: &[f64],
-    preds: &mut [f64],
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta_slice: &[f64],
+    eta_occ: Option<&[Vec<f64>]>, decision_times: &[f64], preds: &mut [f64],
 ) {
     match eta_occ {
         None => crate::pk::apply_scaling(model, subject, theta, eta_slice, preds),
@@ -1307,15 +1796,9 @@ pub(crate) fn adaptive_rows_to_model_scale(
 /// this function is therefore a no-op.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_adaptive_snapshots(
-    model: &CompiledModel,
-    params: &ModelParameters,
-    subject: &Subject,
-    eta_slice: &[f64],
-    decision_times: &[f64],
-    assay_root: u64,
-    sim: usize,
-    eta_occ: Option<&[Vec<f64>]>,
-    decision_pk: Option<&[PkParams]>,
+    model: &CompiledModel, params: &ModelParameters, subject: &Subject, eta_slice: &[f64],
+    decision_times: &[f64], assay_root: u64, (draw, sim, rep): (usize, usize, usize),
+    eta_occ: Option<&[Vec<f64>]>, decision_pk: Option<&[PkParams]>,
     event_pk: Option<&crate::pk::EventPkParams>,
 ) -> Result<(), String> {
     let n_eta = model.n_eta;
@@ -1354,8 +1837,13 @@ pub(crate) fn verify_adaptive_snapshots(
             model.default_params.omega_iov.as_ref(),
             &model.default_params.kappa_fixed,
         );
-        let kappa_base =
-            crate::sim::adaptive::subject_kappa_base_seed(assay_root, &subject.id, sim);
+        // The replicate key through the one helper the build loop calls (#946): the key is
+        // shared, the draw below is re-derived independently.
+        let kappa_base = crate::sim::adaptive::subject_kappa_base_seed(
+            assay_root,
+            &subject.id,
+            crate::sim::adaptive::replicate_key(sim, draw, rep),
+        );
         let n_occ = decision_times.len();
 
         if eta_occ.len() != n_occ || decision_pk.len() != n_occ {
@@ -1451,28 +1939,76 @@ pub(crate) fn verify_adaptive_snapshots(
     Ok(())
 }
 
-/// The controller-assay residual variance of one `Dv` reading at `ipred` on
-/// `cmt`, or `None` when no `[error_model]` covers that compartment (S1.5 edge
-/// a). It uses the `block_sigma` correlations of the parameter set being
-/// simulated (`draw_correlations`, #1733), not the model's declared ρ. One
-/// reading is one row, so only the within-observation cross term applies.
+/// The controller-assay residual variance of one `Dv` reading `row`: `simulate()`'s
+/// variance for an observation row at the decision (#2741) — the same magnitude
+/// evaluator (`RuvMagnitude::eval_key`, on `row.cmt`'s endpoint), the same variance
+/// tail (`residual_variance_for_key`), `ruv_scale` applied. `Ok(None)` when no
+/// `[error_model]` covers `row.cmt` (S1.5 edge a). It uses the `block_sigma`
+/// correlations of the parameter set being simulated (`draw_correlations`, #1733),
+/// not the model's declared ρ. One reading is one row, so only the
+/// within-observation cross term applies.
+///
+/// A model without an active magnitude passes `mult = None`, the legacy form: the
+/// `_scaled` form at a row of ones differs from it in the last bit on about half of
+/// all predictions (measured on #2741), so a bare model's readings stay bit-identical.
+///
+/// `Err` when a multiplier or a `power` exponent is not positive and finite at the
+/// decision. `check_residual_magnitude` sees the data's observation rows only, at the
+/// initial θ; a decision can sit on a row it never evaluated (an `EVID=2` row, a
+/// decision between records), so the assay checks its own.
 pub(crate) fn assay_resid_var(
-    model: &CompiledModel,
-    params: &ModelParameters,
-    cmt: usize,
-    ipred: f64,
+    model: &CompiledModel, params: &ModelParameters, row: &crate::sim::adaptive::AssayRow,
     ruv_scale: f64,
-) -> Option<f64> {
+) -> Result<Option<f64>, String> {
     let sigma = &params.sigma.values;
-    if !model.has_residual_error_for_cmt(cmt, sigma) {
-        return None;
+    if !model.has_residual_error_for_cmt(row.cmt, sigma) {
+        return Ok(None);
     }
+    let mult = match model.ruv_magnitude.as_ref().filter(|rm| rm.is_active()) {
+        Some(rm) => {
+            let m = rm.eval_key(row.cmt, &params.theta, row.cov, row.time, row.tad);
+            if let Some(k) = m.iter().position(|v| !(v.is_finite() && *v > 0.0)) {
+                return Err(assay_magnitude_message(model, params, row, k, m[k]));
+            }
+            Some(m)
+        }
+        None => None,
+    };
     let correlations = super::simulate::draw_correlations(model, params);
-    Some(
-        model
-            .error_spec
-            .variance_at_with_correlations(cmt, ipred, sigma, correlations.pairs)
-            * ruv_scale,
+    Ok(Some(model.residual_variance_for_key(
+        row.cmt,
+        row.ipred,
+        sigma,
+        correlations.pairs,
+        ruv_scale,
+        mult.as_deref(),
+    )))
+}
+
+/// The refusal of a magnitude entry `k` of the assay's row that evaluated to `value`
+/// (#2741). The lower half of the row is the multiplier per flat σ slot, the upper the
+/// `power` exponent (`RuvMagnitude::eval_obs`). A `CMT=N:` block names the endpoint,
+/// so the σ is found on its line.
+fn assay_magnitude_message(
+    model: &CompiledModel, params: &ModelParameters, row: &crate::sim::adaptive::AssayRow,
+    k: usize, value: f64,
+) -> String {
+    let n = params.sigma.values.len();
+    let (what, slot) = if k >= n { ("power exponent", k - n) } else { ("magnitude", k) };
+    let name =
+        params.sigma.names.get(slot).map_or_else(|| format!("slot {slot}"), |s| format!("`{s}`"));
+    let line = if matches!(model.error_spec, ErrorSpec::PerCmt(_)) {
+        format!(" on the `CMT={}:` line", row.cmt)
+    } else {
+        String::new()
+    };
+    format!(
+        "[error_model] the residual-error {what} of sigma {name}{line} evaluates to {value} at \
+         this `Dv` reading, TIME {} as written — it must be strictly positive and finite. The \
+         assay draws the reading's residual error from it, and the check on the data's \
+         observation rows does not see a decision. Check θ and the covariates its expression \
+         reads in the row in force at this decision.",
+        row.time
     )
 }
 
@@ -1486,10 +2022,7 @@ fn f64_bits_eq(a: f64, b: f64) -> bool {
 
 /// Bit-equality of two PK parameter snapshots (#748).
 pub(crate) fn pk_bits_eq(a: &PkParams, b: &PkParams) -> bool {
-    a.values
-        .iter()
-        .zip(b.values.iter())
-        .all(|(x, y)| f64_bits_eq(*x, *y))
+    a.values.iter().zip(b.values.iter()).all(|(x, y)| f64_bits_eq(*x, *y))
 }
 
 /// Bit-equality of two eta slices (#748).
@@ -1512,8 +2045,7 @@ fn slice_bits_eq(a: &[f64], b: &[f64]) -> bool {
 /// One sorted pass over the records walked alongside the decisions in time order, so this
 /// default-on check costs O((R + D) log) per subject and replicate, not O(R × D).
 pub(super) fn decision_covs_by_scan<'a>(
-    subject: &'a Subject,
-    decision_times: &[f64],
+    subject: &'a Subject, decision_times: &[f64],
 ) -> Vec<&'a HashMap<String, f64>> {
     // Pushed in processing order at an instant — resets, doses, EVID=2 rows, observations,
     // each kind in file order — and sorted by time only. `sort_by` is stable, so the push
@@ -1550,14 +2082,99 @@ pub(super) fn decision_covs_by_scan<'a>(
     out
 }
 
+/// The row of the next data record at or after each decision (`decision_covariates =
+/// nocb`, #2895), derived from the subject's raw records with **no code shared** with
+/// `AdaptiveRecordIndex`, as [`decision_covs_by_scan`] derives the LOCF row. `None` for a
+/// decision with no record at or after it. Parallel to `decision_times`.
+///
+/// The rule, written out: the record with the smallest time `≥ t`, compared exactly
+/// (decisions and records are bit-identical breaks); at one instant an EVID=3/4 reset
+/// first, then a dose (an `ADDL`-implied one too: it terminates a segment, carrying its
+/// governing record's covariates), an EVID=2 row, an observation — the first listed
+/// within a kind, except resets, where the last listed wins (the index keys co-timed
+/// resets by time and keeps the last).
+pub(super) fn decision_nocb_covs_by_scan<'a>(
+    subject: &'a Subject, decision_times: &[f64],
+) -> Vec<Option<&'a HashMap<String, f64>>> {
+    let mut rows: Vec<(f64, &HashMap<String, f64>)> = Vec::new();
+    // Reversed, so that the stable sort leaves the last listed reset first at its instant.
+    rows.extend(
+        (0..subject.reset_times.len())
+            .rev()
+            .map(|r| (subject.reset_times[r], subject.reset_cov(r))),
+    );
+    rows.extend((0..subject.doses.len()).map(|k| (subject.doses[k].time, subject.dose_cov(k))));
+    rows.extend(
+        (0..subject.pk_only_times.len())
+            .map(|m| (subject.pk_only_times[m], subject.pk_only_cov(m))),
+    );
+    rows.extend((0..subject.obs_times.len()).map(|j| (subject.obs_times[j], subject.obs_cov(j))));
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    decision_times
+        .iter()
+        .map(|&t| rows.get(rows.partition_point(|r| r.0 < t)).map(|r| r.1))
+        .collect()
+}
+
+/// The #748 check for the decision records of a per-event run (#2895): each decision's
+/// covariate row and PK snapshot re-derived from primitives and bit-compared with what the
+/// driver and its replay were both handed. A wrong record would be applied by both, so the
+/// replay cannot see it.
+///
+/// The row comes from the independent scans — [`decision_covs_by_scan`] for LOCF,
+/// [`decision_nocb_covs_by_scan`] (falling back to the LOCF scan past the last record) for
+/// NOCB — and the PK from `pk_param_fn` at that row, the decision's `TIME` as written and
+/// `eta(g)`: `[η | κ_g]` under IOV (already bit-checked by [`verify_adaptive_snapshots`]),
+/// else η.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_decision_records(
+    model: &CompiledModel, theta: &[f64], subject: &Subject, decision_times: &[f64],
+    rule: crate::sim::adaptive::DecisionCovariates, eta: &dyn Fn(usize) -> Vec<f64>,
+    records: &crate::ode::predictions::DecisionRecords,
+) -> Result<(), String> {
+    let n = decision_times.len();
+    if records.pk.len() != n
+        || records.cov.len() != n
+        || !slice_bits_eq(records.times, decision_times)
+    {
+        return Err(format!(
+            "the decision records are mis-sized or off the schedule: expected {n} (one per \
+             decision), got pk.len()={}, cov.len()={} (#2895)",
+            records.pk.len(),
+            records.cov.len()
+        ));
+    }
+    let locf = decision_covs_by_scan(subject, decision_times);
+    let nocb = match rule {
+        // Exhaustive on purpose (#2948 review row 1), like the engine's match: a new rule must
+        // get its own re-derivation, not fall into the LOCF one the engine might share.
+        crate::sim::adaptive::DecisionCovariates::Nocb => {
+            Some(decision_nocb_covs_by_scan(subject, decision_times))
+        }
+        crate::sim::adaptive::DecisionCovariates::Locf => None,
+    };
+    for (g, &t) in decision_times.iter().enumerate() {
+        let row = nocb.as_ref().and_then(|v| v[g]).unwrap_or(locf[g]);
+        check_decision_cov(g, t, row, records.cov[g])
+            .map_err(|e| format!("decision record (#2895): {e}"))?;
+        let want = (model.pk_param_fn)(theta, &eta(g), row, subject.param_time_at(t));
+        if !pk_bits_eq(&want, &records.pk[g]) {
+            return Err(format!(
+                "the record of decision {g} at t={t} carries a PK snapshot that diverges from an \
+                 independent re-derivation at its covariate row, its TIME and its occasion. The \
+                 driver and the frozen replay share this snapshot, so the replay cannot catch it \
+                 (#2895)."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Bit-compare the covariate row the shared record index picked for decision `g` against
 /// the independently derived one (#1599). Same keys, same bits, or an `Err` naming the
 /// decision and the first covariate that differs.
 pub(super) fn check_decision_cov(
-    g: usize,
-    t: f64,
-    derived: &HashMap<String, f64>,
-    picked: &HashMap<String, f64>,
+    g: usize, t: f64, derived: &HashMap<String, f64>, picked: &HashMap<String, f64>,
 ) -> Result<(), String> {
     let mut keys: Vec<&String> = derived.keys().chain(picked.keys()).collect();
     keys.sort();
@@ -1596,13 +2213,8 @@ pub(super) fn check_decision_cov(
 /// base subject carries no dose events, so `event_pk.dose` stays empty and the loop is a
 /// no-op.
 fn check_event_pk_records(
-    model: &CompiledModel,
-    theta: &[f64],
-    eta_slice: &[f64],
-    subject: &Subject,
-    decision_times: &[f64],
-    eta_occ_check: Option<&[Vec<f64>]>,
-    got: &crate::pk::EventPkParams,
+    model: &CompiledModel, theta: &[f64], eta_slice: &[f64], subject: &Subject,
+    decision_times: &[f64], eta_occ_check: Option<&[Vec<f64>]>, got: &crate::pk::EventPkParams,
 ) -> Result<(), String> {
     // Eta in effect at a record time `t`: occasion `g`'s per-window eta when IOV is
     // active and a window is open, else the baseline (matches the driver's `eta_for`
@@ -1698,10 +2310,7 @@ fn check_event_pk_records(
         ));
     }
     for r in 0..subject.reset_times.len() {
-        let (t, pt) = (
-            subject.reset_times[r],
-            subject.param_time_at(subject.reset_times[r]),
-        );
+        let (t, pt) = (subject.reset_times[r], subject.param_time_at(subject.reset_times[r]));
         let want = (model.pk_param_fn)(theta, eta_at(t), subject.reset_cov(r), pt);
         if !pk_bits_eq(&want, &got.reset[r]) {
             return Err(format!(
@@ -1751,12 +2360,8 @@ fn check_event_pk_records(
 /// Equivalent to [`simulate_adaptive_from_spec_with_inputs`] with
 /// `AdaptiveInputs::new(params)`.
 pub fn simulate_adaptive_from_spec(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    n_sim: usize,
-    spec: &crate::sim::adaptive::AdaptiveDosingSpec,
-    opts: &AdaptiveSimulateOptions,
+    model: &CompiledModel, population: &Population, params: &ModelParameters, n_sim: usize,
+    spec: &crate::sim::adaptive::AdaptiveDosingSpec, opts: &AdaptiveSimulateOptions,
 ) -> Result<AdaptiveSimulationResult, EngineError> {
     simulate_adaptive_from_spec_with_inputs(
         model,
@@ -1777,34 +2382,37 @@ pub fn simulate_adaptive_from_spec(
 /// As [`simulate_adaptive_from_spec`], plus `E_SUPPLIED_ETAS` as on
 /// [`simulate_adaptive_with_inputs`].
 pub fn simulate_adaptive_from_spec_with_inputs(
-    model: &CompiledModel,
-    population: &Population,
-    inputs: &AdaptiveInputs<'_>,
-    n_sim: usize,
-    spec: &crate::sim::adaptive::AdaptiveDosingSpec,
-    opts: &AdaptiveSimulateOptions,
+    model: &CompiledModel, population: &Population, inputs: &AdaptiveInputs<'_>, n_sim: usize,
+    spec: &crate::sim::adaptive::AdaptiveDosingSpec, opts: &AdaptiveSimulateOptions,
 ) -> Result<AdaptiveSimulationResult, EngineError> {
     let params = inputs.params;
     // The spec is the single source of truth for the decision schedule and the
     // monitored signal; an `opts` that *also* sets them is ambiguous (two
     // schedules, two monitors) — reject it rather than silently pick one.
     if !opts.decision_times.is_empty() {
-        return Err(super::entry_refusals::adaptive_options(
+        return Err(crate::entry_refusals::adaptive_options(
             "simulate_adaptive_from_spec takes its decision schedule from the \
              [adaptive_dosing] block's `at`; leave `opts.decision_times` empty",
         ));
     }
     if !opts.monitors.is_empty() {
-        return Err(super::entry_refusals::adaptive_options(
+        return Err(crate::entry_refusals::adaptive_options(
             "simulate_adaptive_from_spec takes its monitor from the [adaptive_dosing] \
              block's `observe`; leave `opts.monitors` empty",
         ));
     }
     if opts.start_interval.is_some() {
-        return Err(super::entry_refusals::adaptive_options(
+        return Err(crate::entry_refusals::adaptive_options(
             "simulate_adaptive_from_spec takes its dosing interval from the \
              [adaptive_dosing] block's `intervals` / `start_interval`; leave \
              `opts.start_interval` empty",
+        ));
+    }
+    if opts.decision_covariates.is_some() {
+        return Err(crate::entry_refusals::adaptive_options(
+            "simulate_adaptive_from_spec takes its decision covariates from the \
+             [adaptive_dosing] block's `decision_covariates`; leave \
+             `opts.decision_covariates` empty",
         ));
     }
     // The block's starting interval reaches the driver through the same option the
@@ -1844,8 +2452,30 @@ pub fn simulate_adaptive_from_spec_with_inputs(
     if !missing.is_empty() {
         let available = super::validation::available_covariate_columns(population);
         // The same cause as `ferx check`'s `E_MISSING_COVARIATE`, so the same code (#1774).
-        return Err(super::entry_refusals::observe_covariate_missing(format!(
+        return Err(crate::entry_refusals::observe_covariate_missing(format!(
             "[adaptive_dosing] `observe` references covariate(s) not found in data \
+             (case-sensitive): {}. Available covariate columns: {}.",
+            missing.join(", "),
+            available
+        ))
+        .in_context("simulate_adaptive_from_spec"));
+    }
+    // A dose expression's covariate likewise (#944): it would read 0.0 and dose from it.
+    // Reported for the first key that reads a missing one, listing that key's.
+    let dose_covs = compiled.dose_exprs.covariates();
+    if let Some(&(key, _)) =
+        dose_covs.iter().find(|(_, name)| !super::validation::population_carries(population, name))
+    {
+        let missing: Vec<&str> = dose_covs
+            .iter()
+            .filter(|(k, name)| {
+                *k == key && !super::validation::population_carries(population, name)
+            })
+            .map(|&(_, name)| name)
+            .collect();
+        let available = super::validation::available_covariate_columns(population);
+        return Err(crate::entry_refusals::observe_covariate_missing(format!(
+            "[adaptive_dosing] `{key}` references covariate(s) not found in data \
              (case-sensitive): {}. Available covariate columns: {}.",
             missing.join(", "),
             available
@@ -1865,7 +2495,23 @@ pub fn simulate_adaptive_from_spec_with_inputs(
         obs_scale: None,
     }];
 
-    run_adaptive_population(
+    let exprs = &compiled.dose_exprs;
+    // The plans whose smallest increase step the dose grid absorbs (#2810). An oracle
+    // subject's plan is evaluated inside the run, once per replicate, hence the lock.
+    let absorbed_store = std::sync::Mutex::new(Vec::<AbsorbedPlan>::new());
+    let absorbed = &absorbed_store;
+    let note_absorbed =
+        move |subject: usize,
+              replicate: Option<crate::sim::adaptive::ReplicateTag>,
+              plan: &crate::sim::adaptive::SubjectDosePlan| {
+            if let Some(found) = spec.absorbed_increase(plan) {
+                absorbed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(AbsorbedPlan { subject, replicate, found });
+            }
+        };
+    let mut result = run_adaptive_population(
         model,
         ode,
         population,
@@ -1873,9 +2519,26 @@ pub fn simulate_adaptive_from_spec_with_inputs(
         n_sim,
         &spec.at,
         &monitors,
-        compiled.make_controller.as_ref(),
+        |supplied: &[Option<Vec<f64>>]| {
+            let plans = resolve_dose_plans(model, population, params, spec, exprs, supplied)?;
+            for (i, plan) in plans.iter().enumerate() {
+                if let Some(plan) = plan {
+                    note_absorbed(i, None, plan);
+                }
+            }
+            let make = compiled.make_controller.as_ref();
+            Ok(move |i: usize, drawn: &DrawnValues<'_>| match &plans[i] {
+                Some(plan) => Ok((make(plan), false)),
+                None => {
+                    let plan =
+                        oracle_dose_plan(model, &population.subjects[i], spec, exprs, drawn)?;
+                    note_absorbed(i, Some(drawn.replicate), &plan);
+                    Ok((make(&plan), true))
+                }
+            })
+        },
         // The declarative block's optional therapeutic band feeds the
-        // `pct_time_in_window` metric (it never influences dosing).
+        // `pct_readings_in_window` metric (it never influences dosing).
         spec.target_window,
         // ...and the optional exposure band feeds `auc_target_attainment` (likewise
         // metrics-only); `Some` here is what turns on the window AUC.
@@ -1887,5 +2550,43 @@ pub fn simulate_adaptive_from_spec_with_inputs(
                 | crate::sim::adaptive::AdaptiveRoute::Infuse { cmt, .. } => cmt,
             },
         },
-    )
+        // `W_FREM_DRAWN_ETA` names only the covariates the model's own expressions do
+        // not read (#2667 review r1 row 6b). For a column the PK reads directly the
+        // clause "which these subjects' PK does not follow" would be false.
+        // `referenced_covariates` is wider than the PK (error magnitudes, endpoint and
+        // mixture expressions, level columns), so a covariate read only there is left
+        // out too (review r2 N4): the warning stays silent rather than say something
+        // false.
+        &frem_only_dose_covariates(model, &dose_covs),
+        spec.decision_covariates,
+    )?;
+    // Never silent (#944): the subjects dosed from their drawn values, counted once each.
+    let mut oracle_ids: Vec<&str> =
+        result.metrics.iter().filter(|m| m.dose_oracle).map(|m| m.subject.as_str()).collect();
+    oracle_ids.sort_unstable();
+    oracle_ids.dedup();
+    if let Some(w) = dose_oracle_warning(exprs, oracle_ids.len(), population.subjects.len()) {
+        result.warnings.push(w);
+    }
+    let absorbed_plans =
+        absorbed_store.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Under uncertainty every draw runs `n_sim` replicates, each `n_reps` times (#946).
+    let n_replicates = n_sim * result.parameters.len().max(1) * opts.n_reps;
+    if let Some(w) = absorbed_step_warning(spec, population, n_replicates, absorbed_plans) {
+        result.warnings.push(w);
+    }
+    Ok(result)
+}
+
+/// The dose-expression covariates (key, name) that the model's own expressions do not
+/// read (`referenced_covariates`): on a FREM model those reach a drawn subject's PK only
+/// through its drawn covariate η.
+fn frem_only_dose_covariates<'a>(
+    model: &CompiledModel, dose_covariates: &[(&'a str, &'a str)],
+) -> Vec<(&'a str, &'a str)> {
+    dose_covariates
+        .iter()
+        .filter(|(_, name)| !model.referenced_covariates.iter().any(|r| r == name))
+        .copied()
+        .collect()
 }

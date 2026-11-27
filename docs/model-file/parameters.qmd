@@ -111,7 +111,8 @@ restarts `TIME` the later period shares the earlier period's levels. Anything
 else is a covariate column, which the reader loads automatically.
 
 The two forms cannot be confused: brackets containing only digits are a level
-count, anything else is a column list.
+count, anything else is a column list. A data-driven block is read bare, as
+`PLACEBO` ([Where a block may be read](#where-a-block-may-be-read)).
 
 Only combinations the data actually shows become parameters — an unbalanced
 design does not acquire cells nobody measured.
@@ -136,7 +137,8 @@ fit's θ layout. See
 [Simulating with a fit's θ](../api/fitting.qmd#simulate-with-fit-theta).
 
 Levels are discovered from **Gaussian observation records**, and from the records of
-a `[binary_model]` predictor or a DTMM `[markov_model]` that reads the block (#2562).
+a `[binary_model]` predictor, a [`[count_model]`](count.qmd) mean (#2877) or a DTMM
+`[markov_model]` that reads the block (#2562).
 Those endpoints evaluate each record on its own, so each record is a level of the block
 and carries its own index, keyed on its `TIME` as written. A subject with neither — only
 time-to-event or CTMM records, or records of an endpoint that does not read the block —
@@ -177,15 +179,12 @@ compartment-free model. These two spellings fit identically:
 
 ferx moves a block read in the prediction into an individual parameter for
 you, the same way it handles a θ written there by name. Both keep the analytic
-gradient, with two exceptions. The first is an index that reads anything other
-than data columns, numbers and individual parameters: a compartment amount
-(`SCALE[central]`), `TIME` or `T`, a θ or η, another block, or an `if`. The
-second is a model with no spare parameter slot left for it; ferx warns, naming
-the block. In either case the read stays in the readout and uses
-finite-difference gradients, like any other readout term the analytic path
-cannot serve. An index that does not read a compartment amount can instead be
-computed in `[individual_parameters]` (`K = ...`, then `SCALE[K]`), which keeps
-the analytic gradient.
+gradient. An index that reads anything other than data columns, numbers and
+individual parameters (a compartment amount such as `SCALE[central]`, `TIME`
+or `T`, a θ or η, another block, or an `if`) stays in the readout, as does a
+read in a model with no spare parameter slot left for it; the adjoint reads
+such a block from the θ it records and selects the level at every evaluation,
+so the gradient is analytic there too.
 
 A block is readable exactly where a θ written by name is. Besides the two places
 above, that is a residual-error magnitude
@@ -201,8 +200,17 @@ parsed:
 - an error-model selector condition, `if (...)`.
 
 For the first three, assign the block in `[individual_parameters]`
-(`KM_I = KM[K]`) and use `KM_I`. A selector condition reads per-row data
-columns only, so put the grouping in a data column and select on that.
+(`KM_I = KM[K]`, or `KM_I = KM` for a data-driven block) and use `KM_I`. A
+selector condition reads per-row data columns only, so put the grouping in a data
+column and select on that.
+
+The subscripted reads above (`SCALE[STUDY]`, `KM[K]`) are of the counted form,
+where the index is yours. A data-driven block is read **bare**, as `PLACEBO`,
+in every one of these places, and each record reads the level its own columns
+select. A subscript on it (`PLACEBO[STUDY]`, `PLACEBO[TIME]`,
+`PLACEBO[STUDY + 0]`, `PLACEBO[2]`) is a parse error, since it would index the
+block by the number it evaluates to, which matches a level only by coincidence
+(#2744). To supply the index yourself, use the counted form.
 
 ### Identifiability
 
@@ -834,6 +842,14 @@ the unprofiled one (#2136):
   genuine second mode at OFV ≈ 104.68, where ω(ETA_EM) has collapsed, and both ferx and
   NONMEM report it as converged from a start near it. Try more than one start when the
   baseline's start is uncertain.
+- **A collapsed variance.** A free variance that the optimizer leaves below 1/1000 of
+  its initial value while the objective still falls as it rises is re-inflated to its
+  initial value and the fit resumed, or the fit is reported not converged (#3005,
+  [A variance collapsed far below its start](../estimation/optimizers.qmd#variance-collapsed-below-start)).
+- **A variance short of its guard.** A free variance that the optimizer leaves just above
+  its internal lower guard while the objective is lower on the guard is resumed from the
+  guard, or the fit is reported not converged (#2832,
+  [A variance stopped short of its guard](../estimation/optimizers.qmd#variance-short-of-guard)).
 - **Ending above its start.** A fit whose reported objective is materially above the
   one its first evaluation scored is reported not converged, with `W_ABOVE_START` (#2519,
   [When the fit ends above its start](../estimation/foce.qmd#above-start)). Both are
@@ -954,9 +970,9 @@ every prediction as `c × block` plus terms that do not read it, with `c` taken 
 the data alone (`/ WPSE` is fine). Each of the following is refused, never fitted
 some other way:
 
-- the block reached through a function (other than one logit link around the whole
-  prediction or the implicit one of a `[binary_model]` predictor, see
-  [Through a logit link](#through-a-logit-link)), a power, a state, a
+- the block reached through a function (other than one logit or probit link around the
+  whole prediction or the implicit one of a `[binary_model]` predictor, see
+  [Through a link](#through-a-link)), a power, a state, a
   divisor, a parameter coefficient, or an `if` whose condition reads more than data; two
   reads multiplied or divided; read with a second profiled block; or read by no
   prediction at all (`E_PROFILE_NOT_LINEAR`);
@@ -991,25 +1007,25 @@ An `if` on data and a sum of reads are affine too, and are accepted (#2114):
 
 ```
 if (WT > 70) {
-  B = PLACEBO[STUDY] * 2
+  B = PLACEBO * 2
 } else {
-  B = PLACEBO[STUDY]
+  B = PLACEBO
 }
-C = if (WT > 70) PLACEBO[STUDY] * 2 else PLACEBO[STUDY]
-D = PLACEBO[STUDY] * X + PLACEBO[STUDY] * Z
+C = if (WT > 70) PLACEBO * 2 else PLACEBO
+D = PLACEBO * X + PLACEBO * Z
 ```
 
 Each is `c × PLACEBO` with `c` from the data: `if (WT > 70) 2 else 1` for `B` and `C`,
 `X + Z` for `D`. A branch may also leave the block out, which is `c = 0` on its rows.
 The condition must read data only. One that reads a θ, an η or the block itself is
 refused, and so is every `max`, `min` or `clamp` of the block, since each compares the
-block. Every branch must itself be affine: a branch giving `PLACEBO[STUDY]` under one
-condition and `exp(PLACEBO[STUDY])` under the other is refused, naming the `exp`.
+block. Every branch must itself be affine: a branch giving `PLACEBO` under one
+condition and `exp(PLACEBO)` under the other is refused, naming the `exp`.
 
-##### Through a logit link
+##### Through a link
 
 A bounded endpoint, such as an observed proportion, can read the block through one
-logit link, as long as the link is the whole prediction (#2111):
+logit or probit link, as long as the link is the whole prediction (#2111, #2603):
 
 ```
 [individual_parameters]
@@ -1019,7 +1035,8 @@ logit link, as long as the link is the whole prediction (#2111):
   y = inv_logit(LP)
 ```
 
-`expit` is the same link, and it may also be written inline (`y = inv_logit(TVL +
+`expit` is the same link, and `pnorm` is the probit one (`y = pnorm(LP)`, `Φ(LP)`). Either
+may also be written inline (`y = inv_logit(TVL +
 PLACEBO + …)`), through a parameter (`P = inv_logit(LP)`, `y = P`), or on every branch of
 an `if` on data (`P = if (TRT > 0) inv_logit(LP) else inv_logit(LP2)`, or the same as two
 assignments). Inside the link the rule above applies unchanged: the argument must read
@@ -1039,10 +1056,11 @@ until it is positive definite, which costs steps but keeps each one a descent st
 `verbose` reports how many matrices of each kind it took. The profiled levels reach the
 unprofiled fit's optimum under `foce`, `focei`, `laplace` and adaptive quadrature, and
 NONMEM's, with every level a `THETA`, under FOCEI and LAPLACE (see
-`nonmem_anchor/README.md`).
+`nonmem_anchor/README.md`). Under `pnorm` the profiled and unprofiled objectives agree
+at the same point, as they do under `inv_logit`.
 
-A `[binary_model] logit` predictor reads a profiled block the same way, its logit link
-implicit (#2111):
+A `[binary_model]` predictor reads a profiled block the same way, its link implicit
+(#2111), and that holds for `probit =` as for `logit =` (#2603):
 
 ```
 [binary_model]
@@ -1056,8 +1074,7 @@ level, and the solve takes the exact Newton matrix as above. On a binary row `fo
 `focei` and `laplace` are one objective, the Laplace form, and adaptive quadrature is
 another; the profiled levels reach the unprofiled objective under each, and NONMEM's
 `METHOD=COND LAPLACE LIKE` objective with every level a `THETA` (see
-`nonmem_anchor/README.md`). A model may mix Gaussian and binary rows. ferx has no probit
-link yet (#2603). A block in a model with a time-to-event or `[markov_model]` endpoint is
+`nonmem_anchor/README.md`). A model may mix Gaussian and binary rows. A block in a model with a time-to-event or `[markov_model]` endpoint is
 refused with `E_PROFILE_SCOPE`, which names that endpoint.
 
 ##### Bounds on a profiled block
@@ -1174,7 +1191,7 @@ omega ETA_CL ~ 0.0          # rejected: E_OMEGA_INIT_AT_RAIL
 
 A *free* zero asks the optimizer to estimate a variance from a start it cannot
 leave. The optimizer works on `ln(L_ii)` (the log Cholesky diagonal), bounded
-below at `-6`; a declared zero is regularised to a variance of `1e-8`, which
+below at `-6`; a free declared zero is regularised to a variance of `1e-8`, which
 packs to `ln(L) = -9.21` — below its own bound — so the start is clamped onto
 the rail. From there the coordinate either stays collapsed or runs away to the
 opposite rail (variance ≈ 1.6e5), and the **theta** estimates move with it: on a
@@ -1197,8 +1214,9 @@ Two things are deliberately outside the check. **Sigma**: a free
 optimum, so it is not rejected. **Runs where nothing searches**: with
 `maxiter = 0` (NONMEM `MAXEVAL=0`) a zero variance is accepted — which is what
 lets `ferx gam --no-fit`, and any evaluation at fixed parameters, keep working.
-`saem`, `imp`, `impmap` and `bayes` carry their own iteration counts and are
-checked regardless of `maxiter`.
+`saem`, `imp`, `impmap`, `bayes` and `vi` carry their own iteration counts, and
+`gn_hybrid` runs a fixed polish budget, so all six are checked regardless of
+`maxiter`.
 
 ::: {.callout-warning}
 ## `maxiter = 0` still clamps the start
@@ -1210,10 +1228,14 @@ with `maxiter = 0`, a free `omega ETA_CL ~ 0.0` is **evaluated at the rail
 variance `exp(-12) ≈ 6.14e-6`**, not at the `1e-8` it is stored as, and nothing
 says so. Write `omega ETA_CL ~ 0.0 FIX` if you want the objective evaluated at
 the variance you declared — a fixed coordinate is pinned at its own packed
-start, so the clamp cannot move it.
+start, so the clamp cannot move it. (A fixed zero the model removes is held at 0,
+not evaluated: see [individual parameters](individual-parameters.qmd).)
 
-This is not specific to variances: a `theta TVCL(0.05, 0.1, 10.0)` starts at
-`0.1`, a factor of two. That is now reported too — see
+This is not specific to variances: a `theta TVCL(0.05, 0.1, 10.0)` is scored at
+`0.1`, a factor of two. The `theta` case is reported at `maxiter = 0`: the run
+carries a `W_THETA_INIT_OUTSIDE_BOUNDS` warning naming the declared start and
+the value scored, and `ferx check` shows the same warning. With `maxiter > 0`
+the declaration is refused — see
 [Bounds](../estimation/parameterization.qmd#the-same-box-on-the-way-in).
 :::
 

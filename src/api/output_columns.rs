@@ -1,39 +1,9 @@
-#![allow(unused_imports)]
 //! Extracted verbatim from `api/mod.rs` (production peel). See the module-
 //! doc / Key Modules table for the split rationale.
 use super::*;
-use crate::diagnostics::{first_error, CheckReport, Diagnostic};
-use crate::estimation::outer_optimizer::optimize_population;
-use crate::estimation::parameterization::{
-    chol_lt_idx, lower_tri_iter, omega_packed_len, theta_packs_log,
-};
-use crate::estimation::saem;
-use crate::io::datareader::{
-    read_nonmem_csv_filtered_mapped, read_nonmem_csv_mapped,
-    read_nonmem_csv_with_covariates_filtered_mapped, read_nonmem_csv_with_covariates_mapped,
-    SelectionFilter, ERR_COV_MISSING_COLUMNS, ERR_COV_NON_NUMERIC,
-};
-use crate::pk;
-use crate::propensity_match::MatchMethod;
-use crate::sim::adaptive::{
-    AdaptiveRun, AdaptiveSubjectMetrics, ControllerCtx, DecisionLogEntry, DoseAction,
-    DoseLedgerEntry, MonitorSpec,
-};
-use crate::stats::likelihood::{
-    build_frem_r_override, compute_cwres, foce_subject_nll, foce_subject_nll_iov,
-};
-use crate::stats::residual_error::{
-    compute_iwres_with_correlations, compute_r_matrix_with_correlations,
-    compute_r_matrix_with_correlations_scaled, iwres_autocorrelation,
-};
-use crate::types::*;
-use nalgebra::{DMatrix, DVector};
-use rand::{RngExt, SeedableRng};
-use rand_distr::{Distribution, Normal};
-use rayon::prelude::*;
+use crate::cold_sort::ColdSort;
+use nalgebra::DVector;
 use std::collections::HashMap;
-use std::path::Path;
-use std::time::Instant;
 
 /// Time after the most recent **absorbed** dose at time `t` (SS-aware), shifting
 /// each dose by its own lag from `dose_lagtimes`. Missing entries — a slice
@@ -58,6 +28,8 @@ use std::time::Instant;
 /// no lagged per-observation `TAD` was computed at all: that one reads
 /// [`crate::types::Subject::data_tad`], which is lag-free and carries #1182's tie convention.
 /// This is the lag-aware column those values populate.
+pub(crate) use crate::model_checks::{is_mixture_class_column, output_echo_columns, MIXNUM_COLUMN};
+
 fn tad_at_time(subject: &Subject, t: f64, dose_lagtimes: &[f64]) -> f64 {
     crate::dosing::tad_at(&subject.doses, dose_lagtimes, t)
 }
@@ -75,17 +47,11 @@ fn tad_at_time(subject: &Subject, t: f64, dose_lagtimes: &[f64]) -> f64 {
 /// pass `&[]`. TAFD is unaffected — measured from the raw first-dose time, not the
 /// lagged arrival.
 pub fn tafd_tad_for_subject(
-    subject: &Subject,
-    obs_idx: usize,
-    dose_lagtimes: &[f64],
+    subject: &Subject, obs_idx: usize, dose_lagtimes: &[f64],
 ) -> (f64, f64) {
     let obs_time = subject.obs_times[obs_idx];
     let first_dose_time = subject.occasion_first_dose_time(obs_time);
-    let tafd = if first_dose_time.is_finite() {
-        obs_time - first_dose_time
-    } else {
-        f64::NAN
-    };
+    let tafd = if first_dose_time.is_finite() { obs_time - first_dose_time } else { f64::NAN };
     let tad = tad_at_time(subject, obs_time, dose_lagtimes);
     (tafd, tad)
 }
@@ -103,28 +69,13 @@ pub(crate) fn trapezoid(points: &[(f64, f64)]) -> f64 {
         return f64::NAN;
     }
     let mut sorted = points.to_vec();
-    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    sorted.cold_sort_by(&|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut auc = 0.0;
     for w in sorted.windows(2) {
         let dt = w[1].0 - w[0].0;
         auc += dt * (w[0].1 + w[1].1) * 0.5;
     }
     auc
-}
-
-/// The `[output]` columns echoed from the subject's covariates (or, failing a
-/// covariate of that name, its individual parameters): every declared column but
-/// a `[derived]` one (filled by the derived pass), a mandatory sdtab column and an
-/// ETA (both ignored with `W_OUTPUT_DUPLICATE`). The single rule both
-/// [`compute_extra_output_columns`] and the reader's `W_COVARIATE_MISSING` gate
-/// (#2599) read, so the warning covers exactly the columns the echo reads.
-pub(crate) fn output_echo_columns(model: &CompiledModel) -> impl Iterator<Item = &String> {
-    model.output_columns.iter().filter(move |col| {
-        let is = |n: &str| n.eq_ignore_ascii_case(col);
-        !model.derived_exprs.iter().any(|d| is(&d.name))
-            && !OUTPUT_MANDATORY.iter().any(|m| is(m))
-            && !model.eta_names.iter().any(|e| is(e))
-    })
 }
 
 /// Compute all [derived] and [output] columns post-fit, storing results in
@@ -134,11 +85,8 @@ pub(crate) fn output_echo_columns(model: &CompiledModel) -> impl Iterator<Item =
 /// branch on `MIXNUM`, so each subject's columns are evaluated under its own class
 /// guard rather than the class-1 default.
 pub(crate) fn compute_extra_output_columns(
-    model: &CompiledModel,
-    population: &Population,
-    theta: &[f64],
-    kappas_per_subject: &[Vec<DVector<f64>>],
-    subjects: &mut [SubjectResult],
+    model: &CompiledModel, population: &Population, theta: &[f64],
+    kappas_per_subject: &[Vec<DVector<f64>>], subjects: &mut [SubjectResult],
     mixest: Option<&[usize]>,
 ) {
     use crate::types::{AggFunction, DerivedContext, DerivedKind, IntegralStep, IntegralWindow};
@@ -160,10 +108,8 @@ pub(crate) fn compute_extra_output_columns(
         // selection exactly so the post-fit derived/diagnostic columns use the
         // same per-occasion kappa as the predictions that drove the fit. Without
         // this the kappa slots silently read 0 for every observation (issue #238).
-        let subj_kappas: &[DVector<f64>] = kappas_per_subject
-            .get(si)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
+        let subj_kappas: &[DVector<f64>] =
+            kappas_per_subject.get(si).map(|v| v.as_slice()).unwrap_or(&[]);
         let layout = crate::stats::stacked_layout::StackedLayout::of(model, subject);
         let combined_for = |occ_id: u32| -> Vec<f64> {
             let mut c = Vec::with_capacity(eta_hat.len() + model.n_kappa);
@@ -191,7 +137,7 @@ pub(crate) fn compute_extra_output_columns(
         // subject (dose-indexed). Skipped entirely when the model declares no lag:
         // `dose_lagtimes` stays empty and `tad_at_time` falls back to zero lag,
         // so the common no-lag case pays nothing for this per-dose pass.
-        let dose_lagtimes: Vec<f64> = if model.has_lagtime() {
+        let dose_lagtimes: Vec<f64> = if model.has_dose_lag() {
             let mut pk_dose: Vec<_> = (0..subject.doses.len())
                 .map(|d| {
                     let occ = crate::pk::dose_row_occasion(subject, d).unwrap_or(u32::MAX);
@@ -222,9 +168,9 @@ pub(crate) fn compute_extra_output_columns(
                     // `ALAG2` leaves at 0 (TAD would then ignore that route's lag).
                     // The analytical engine has one fixed route → the bare lag.
                     match &model.ode_spec {
-                        Some(ode) => ode
-                            .dose_attr_map
-                            .lagtime(subject.doses[d].cmt_raw(), &pk_d.values),
+                        Some(ode) => {
+                            ode.dose_attr_map.lagtime_for_dose(&subject.doses[d], &pk_d.values)
+                        }
                         None => pk_d.lagtime(),
                     }
                 })
@@ -275,12 +221,7 @@ pub(crate) fn compute_extra_output_columns(
             .map(|s| s.state_names.as_slice())
             .unwrap_or_else(|| model.analytical_compartment_names());
         let per_obs_cmts: Vec<&[f64]> = (0..n_obs)
-            .map(|j| {
-                sr.compartment_states
-                    .get(j)
-                    .map(|v| v.as_slice())
-                    .unwrap_or(&[])
-            })
+            .map(|j| sr.compartment_states.get(j).map(|v| v.as_slice()).unwrap_or(&[]))
             .collect();
 
         // Session infrastructure for EVID=3/4 stacked subjects.
@@ -305,11 +246,7 @@ pub(crate) fn compute_extra_output_columns(
             }
             let shifts: Vec<f64> = groups
                 .iter()
-                .map(|g| {
-                    g.first()
-                        .map(|&j| subject.obs_times[j] - raw_time_of(j))
-                        .unwrap_or(0.0)
-                })
+                .map(|g| g.first().map(|&j| subject.obs_times[j] - raw_time_of(j)).unwrap_or(0.0))
                 .collect();
             (groups, shifts)
         };
@@ -347,6 +284,17 @@ pub(crate) fn compute_extra_output_columns(
             sr.extra_columns.push((col_name.clone(), col_vals));
         }
 
+        // `[output] MIXNUM` on a `[mixture]` model (#2784): the subject's class, a
+        // subject-level scalar repeated across its rows — the class its data were
+        // simulated under where there is one, else the class this pass runs under (the
+        // fitted MIXEST of a fit, the drawn class of a simulation). Written under the
+        // canonical name so the sdtab writer recognises it and does not emit its own
+        // simulated-class `MIXNUM` column beside it.
+        if model.output_columns.iter().any(|c| is_mixture_class_column(model, c)) {
+            let class = subject.simulated_mixnum.or(mix_class).map_or(f64::NAN, |k| k as f64);
+            sr.extra_columns.push((MIXNUM_COLUMN.to_string(), vec![class; n_obs]));
+        }
+
         // [derived] columns, evaluated in declaration order.
         // prev_derived_vecs stores the full per-row vector for each column evaluated
         // so far. For Aggregate/Integral (same scalar every row), all elements are
@@ -358,10 +306,8 @@ pub(crate) fn compute_extra_output_columns(
             let col_vals: Vec<f64> = match &spec.kind {
                 DerivedKind::PerRow { eval } => (0..n_obs)
                     .map(|j| {
-                        let row_prev: HashMap<String, f64> = prev_derived_vecs
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v[j]))
-                            .collect();
+                        let row_prev: HashMap<String, f64> =
+                            prev_derived_vecs.iter().map(|(k, v)| (k.clone(), v[j])).collect();
                         let ctx = DerivedContext {
                             theta,
                             eta: &per_obs_eta_full[j],
@@ -381,17 +327,11 @@ pub(crate) fn compute_extra_output_columns(
                     })
                     .collect(),
 
-                DerivedKind::Aggregate {
-                    func,
-                    value,
-                    filter,
-                } => {
+                DerivedKind::Aggregate { func, value, filter } => {
                     let mut qualifying: Vec<(usize, f64)> = Vec::new();
                     for j in 0..n_obs {
-                        let row_prev: HashMap<String, f64> = prev_derived_vecs
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v[j]))
-                            .collect();
+                        let row_prev: HashMap<String, f64> =
+                            prev_derived_vecs.iter().map(|(k, v)| (k.clone(), v[j])).collect();
                         let ctx = DerivedContext {
                             theta,
                             eta: &per_obs_eta_full[j],
@@ -416,14 +356,12 @@ pub(crate) fn compute_extra_output_columns(
                         f64::NAN
                     } else {
                         match func {
-                            AggFunction::Max => qualifying
-                                .iter()
-                                .map(|(_, v)| *v)
-                                .fold(f64::NEG_INFINITY, f64::max),
-                            AggFunction::Min => qualifying
-                                .iter()
-                                .map(|(_, v)| *v)
-                                .fold(f64::INFINITY, f64::min),
+                            AggFunction::Max => {
+                                qualifying.iter().map(|(_, v)| *v).fold(f64::NEG_INFINITY, f64::max)
+                            }
+                            AggFunction::Min => {
+                                qualifying.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min)
+                            }
                             AggFunction::Tmax => {
                                 // Time of maximum value; raw_time_of returns dataset
                                 // TIME so the sdtab column reflects the user's clock.
@@ -509,9 +447,7 @@ pub(crate) fn compute_extra_output_columns(
                         session_obs
                             .iter()
                             .map(|g| {
-                                g.first()
-                                    .map(|&j| per_obs_cov[j])
-                                    .unwrap_or(&subject.covariates)
+                                g.first().map(|&j| per_obs_cov[j]).unwrap_or(&subject.covariates)
                             })
                             .collect()
                     };
@@ -538,9 +474,7 @@ pub(crate) fn compute_extra_output_columns(
                         session_obs
                             .iter()
                             .map(|g| {
-                                g.first()
-                                    .map(|&j| per_obs_indiv[j].clone())
-                                    .unwrap_or_default()
+                                g.first().map(|&j| per_obs_indiv[j].clone()).unwrap_or_default()
                             })
                             .collect()
                     };
@@ -611,14 +545,34 @@ pub(crate) fn compute_extra_output_columns(
                                 // with an all-NaN column.
                                 //
                                 // Nor is `compute_predictions_with_states` a precedent
-                                // for widening: its ODE branch has two arms and *both*
-                                // return populated states — `uses_time` routes to
+                                // for widening: its ODE branch returns populated states
+                                // for an `[odes]` model (`uses_time` routes to
                                 // `ode_predictions_event_driven_with_states`, which
-                                // still computes states via `ode_dense_solve_states`.
-                                // The `vec![]` convention lives only in its analytical
-                                // branch. Widening here would make a `[derived]`
+                                // still computes states via `ode_dense_solve_states`),
+                                // and empty states only for a twin-served closed-form
+                                // subject (#1580), whose twin states have the wrong
+                                // layout. Widening here would make a `[derived]`
                                 // integral NaN while the adjacent per-obs
                                 // `compartments[i]` column stayed finite.
+                                vec![]
+                            } else if subject.has_cmt_toggles() {
+                                // The dense walk this grid would take has no compartment
+                                // on/off record, so it would integrate through the off
+                                // window (#2732). NaN, like every case here with no valid
+                                // answer.
+                                vec![]
+                            } else if model.ode_spec.is_none()
+                                && crate::pk::effective_model_for_eval(
+                                    model,
+                                    subject,
+                                    theta,
+                                    grid_eta_full,
+                                )
+                                .ode_spec
+                                .is_some()
+                            {
+                                // A closed-form transit/IG subject its ODE twin serves: no
+                                // states in the closed form's layout, as per-obs (#1580).
                                 vec![]
                             } else if let Some(ref ode) = model.ode_spec {
                                 // Time-independent params: the disposition is one snapshot
@@ -799,11 +753,8 @@ pub(crate) fn compute_extra_output_columns(
                     // crossing into the next session.
                     let session_grid_window =
                         |s: usize, from_raw: f64, to_raw: f64| -> Option<(f64, f64)> {
-                            let reset_start = if s == 0 {
-                                f64::NEG_INFINITY
-                            } else {
-                                subject.reset_times[s - 1]
-                            };
+                            let reset_start =
+                                if s == 0 { f64::NEG_INFINITY } else { subject.reset_times[s - 1] };
                             let reset_end =
                                 subject.reset_times.get(s).copied().unwrap_or(f64::INFINITY);
                             let from_sh = (from_raw + session_shift[s]).max(reset_start);

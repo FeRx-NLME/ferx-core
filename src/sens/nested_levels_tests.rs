@@ -32,6 +32,8 @@ enum Walk {
     Algebraic,
     ClosedForm,
     Ode,
+    /// A closed-form transit model whose subject is routed to its ODE twin (an infusion).
+    Transit,
 }
 
 fn fixture(walk: Walk) -> (CompiledModel, Subject) {
@@ -39,8 +41,20 @@ fn fixture(walk: Walk) -> (CompiledModel, Subject) {
         Walk::Algebraic => fx::algebraic(),
         Walk::ClosedForm => fx::closed_form(),
         Walk::Ode => fx::ode(),
+        Walk::Transit => fx::transit(),
     };
-    let (model, mut pop) = fx::prepared(&src, 1);
+    let (mut model, mut pop) = fx::prepared(&src, 1);
+    if matches!(walk, Walk::Transit) {
+        // The twin integrates at the tolerances the oracle's central differences need
+        // (the `ode()` fixture's own), not the parse default.
+        model.sync_ode_solver_opts(&crate::types::FitOptions {
+            ode_reltol: 1e-10,
+            ode_abstol: 1e-12,
+            ..Default::default()
+        });
+        // An infusion routes the subject to the ODE twin (`CompiledModel::effective_for`).
+        pop.subjects[0].doses[0] = crate::types::DoseEvent::new(0.0, 100.0, 1, 50.0, false, 0.0);
+    }
     assert!(model.has_nested_levels(), "{walk:?}: the fixture must nest");
     // Which engine the recording runs — asserted, so a fixture that slid onto another one
     // (or out of the recorders' scope) cannot pass for this one.
@@ -52,12 +66,16 @@ fn fixture(walk: Walk) -> (CompiledModel, Subject) {
                 && model.absorption_ode_equivalent.is_none()
         }
         Walk::Ode => model.ode_spec.is_some(),
+        Walk::Transit => {
+            // The recording runs on the twin, which carries the levels it lays κ out by.
+            let twin = model.effective_for(&pop.subjects[0]);
+            model.absorption_ode_equivalent.is_some()
+                && twin.ode_spec.is_some()
+                && twin.nested_levels() == model.nested_levels()
+        }
     };
     assert!(engine, "{walk:?}: the fixture is not on its engine");
-    assert!(
-        crate::sens::ode_provider::adjoint::model_in_scope(&model),
-        "{walk:?}"
-    );
+    assert!(crate::sens::ode_provider::adjoint::model_in_scope(&model), "{walk:?}");
     (model, pop.subjects.remove(0))
 }
 
@@ -78,13 +96,7 @@ struct Fd<'a> {
 
 impl Fd<'_> {
     fn pred(&self, b: &[f64], theta: &[f64]) -> Vec<f64> {
-        predict_iov(
-            self.model,
-            self.subject,
-            theta,
-            &b[..self.model.n_eta],
-            &self.layout.expand(b),
-        )
+        predict_iov(self.model, self.subject, theta, &b[..self.model.n_eta], &self.layout.expand(b))
     }
 
     fn shifted(v: &[f64], moves: &[(usize, f64)]) -> Vec<f64> {
@@ -123,21 +135,13 @@ fn assert_non_degenerate(walk: Walk, model: &CompiledModel, layout: &NestedLayou
     let scale = d.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
     for i in 0..layout.n_compact() {
         let live = (0..n_obs).any(|j| d[j][i].abs() > 1e-4 * scale);
-        assert!(
-            live,
-            "{walk:?}: {} carries no derivative",
-            fx::axis_label(model, layout, i)
-        );
+        assert!(live, "{walk:?}: {} carries no derivative", fx::axis_label(model, layout, i));
     }
     let k_a = model.kappa_names.iter().position(|n| n == "K_A").unwrap();
     let k_arm = model.kappa_names.iter().position(|n| n == "K_ARM").unwrap();
     // Observations 0..3 are arm 0 (study 1, arm 1), 3..6 arm 1 (study 1, arm 2).
     let study1 = layout.compact_index(0, k_a);
-    assert_eq!(
-        study1,
-        layout.compact_index(1, k_a),
-        "two arms, one study axis"
-    );
+    assert_eq!(study1, layout.compact_index(1, k_a), "two arms, one study axis");
     assert!(d[0][study1] != 0.0 && d[4][study1] != 0.0, "{walk:?}");
     if matches!(walk, Walk::Algebraic) {
         return;
@@ -147,14 +151,8 @@ fn assert_non_degenerate(walk: Walk, model: &CompiledModel, layout: &NestedLayou
     // its drug was dosed in study 1 arm 2.
     let arm0 = layout.compact_index(0, k_arm);
     let arm1 = layout.compact_index(1, k_arm);
-    assert!(
-        d[3][arm0].abs() > 1e-6 * scale,
-        "{walk:?}: no carryover into arm 2"
-    );
-    assert!(
-        d[6][arm1].abs() > 1e-6 * scale,
-        "{walk:?}: no carryover into study 2"
-    );
+    assert!(d[3][arm0].abs() > 1e-6 * scale, "{walk:?}: no carryover into arm 2");
+    assert!(d[6][arm1].abs() > 1e-6 * scale, "{walk:?}: no carryover into study 2");
 }
 
 /// The first-order recording — value and `∂f/∂b` — against FD of the prediction.
@@ -167,18 +165,10 @@ fn check_jacobian(walk: Walk) {
         .unwrap_or_else(|| panic!("{walk:?}: the recording declined"));
     let rows = exact_obs_grads(&model, &subject, &theta, &stacked)
         .unwrap_or_else(|| panic!("{walk:?}: the recording declined"));
-    let fd = Fd {
-        model: &model,
-        subject: &subject,
-        layout: &layout,
-    };
+    let fd = Fd { model: &model, subject: &subject, layout: &layout };
     let f0 = fd.pred(&b, &theta);
     assert_eq!(jac.nrows(), f0.len());
-    assert_eq!(
-        jac.ncols(),
-        n,
-        "{walk:?}: the jet is not over the compact axes"
-    );
+    assert_eq!(jac.ncols(), n, "{walk:?}: the jet is not over the compact axes");
     let mut worst = [0.0_f64; 2];
     for (j, o) in rows.iter().enumerate() {
         let e = margin(o.f, f0[j], 1e-9, 1e-12);
@@ -190,11 +180,7 @@ fn check_jacobian(walk: Walk) {
         let g = fd.grad(&b, &theta, k);
         for j in 0..f0.len() {
             // The two first-order entry points read one recording.
-            assert_eq!(
-                jac[(j, k)].to_bits(),
-                rows[j].df_deta[k].to_bits(),
-                "{walk:?}"
-            );
+            assert_eq!(jac[(j, k)].to_bits(), rows[j].df_deta[k].to_bits(), "{walk:?}");
             let e = margin(jac[(j, k)], g[j], 2e-4, 1e-7);
             worst[1] = worst[1].max(e);
             assert!(
@@ -286,6 +272,12 @@ fn nested_ode_recording_matches_fd_over_the_compact_vector() {
     check_inner_hessian(Walk::Ode);
 }
 
+#[test]
+fn nested_transit_twin_recording_matches_fd_over_the_compact_vector() {
+    check_jacobian(Walk::Transit);
+    check_inner_hessian(Walk::Transit);
+}
+
 /// #2468 review: the fixed-η θ adjoint (SAEM's M-step, VI's score) on a nested-level subject
 /// reads the per-cell stacked vector its callers hold, and records over the compact axes it
 /// expands from (`resolve`), not per cell: `∂f_j/∂θ` against central differences of the
@@ -294,11 +286,7 @@ fn nested_ode_recording_matches_fd_over_the_compact_vector() {
 fn check_fixed_eta_theta(walk: Walk) {
     let (model, subject) = fixture(walk);
     let (layout, b, stacked) = point(&model, &subject);
-    let fd = Fd {
-        model: &model,
-        subject: &subject,
-        layout: &layout,
-    };
+    let fd = Fd { model: &model, subject: &subject, layout: &layout };
     let theta = model.default_params.theta.clone();
     let n_obs = subject.observations.len();
     let x = fixed_eta_theta_adjoint(&model, &subject, &theta, &stacked, true, &vec![1.0; n_obs])
@@ -323,15 +311,12 @@ fn check_fixed_eta_theta(walk: Walk) {
         }
     }
     assert!(live, "{walk:?}: no θ moves a prediction");
-    assert!(
-        worst < 1.0,
-        "{walk:?}: fixed-η θ Jacobian vs FD, margin {worst:.2e}"
-    );
+    assert!(worst < 1.0, "{walk:?}: fixed-η θ Jacobian vs FD, margin {worst:.2e}");
 }
 
 #[test]
 fn nested_fixed_eta_theta_adjoint_matches_fd_over_theta() {
-    for walk in [Walk::Algebraic, Walk::ClosedForm, Walk::Ode] {
+    for walk in [Walk::Algebraic, Walk::ClosedForm, Walk::Ode, Walk::Transit] {
         check_fixed_eta_theta(walk);
     }
 }

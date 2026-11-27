@@ -3,7 +3,7 @@
 //! observations do, and each carries its own level index in its covariate snapshot.
 
 use super::*;
-use crate::api::levels::{level_index_finding, LevelIndexFinding};
+use crate::levels::{level_index_finding, LevelIndexFinding};
 use crate::types::{ObsRecord, ParsedModel};
 
 /// The binary MBMA shape of #2111's B1, small: one subject per study, an arm covariate
@@ -25,9 +25,7 @@ const BINARY: &str = r#"
 /// [`BINARY`] without the arm term, so no covariate varies within a subject and the
 /// reader writes no per-record snapshot: the binder has to make them.
 fn no_arm() -> String {
-    BINARY
-        .replace(" + EMAX * TRT", "")
-        .replace("  theta EMAX(0.5, -5.0, 5.0)\n", "")
+    BINARY.replace(" + EMAX * TRT", "").replace("  theta EMAX(0.5, -5.0, 5.0)\n", "")
 }
 
 const HEADER: &str = "ID,STUDY,TIME,DV,CMT,EVID,MDV,TRT\n";
@@ -96,8 +94,8 @@ fn record_levels(subject: &Subject) -> Vec<(f64, f64, f64)> {
 /// index is its position in the bound labels.
 ///
 /// Mutations: drop the discrete records from `level_rows` and the binding is refused
-/// ("the data carries no observation rows"); write the index into the baseline only and
-/// the visit-4 records read visit 0's index; skip materialising the snapshots and none
+/// as read by no endpoint through its implicit index (#2623); write the index into the
+/// baseline only and the visit-4 records read visit 0's index; skip materialising the snapshots and none
 /// is aligned.
 #[test]
 fn binary_records_define_the_levels_and_each_carries_its_own() {
@@ -109,9 +107,7 @@ fn binary_records_define_the_levels_and_each_carries_its_own() {
         "fixture precondition: the reader writes no snapshot without a time-varying covariate"
     );
     let (parsed, pop) = bound(&text, &data).expect("binary records define the levels");
-    let labels = parsed.model.theta_blocks().level_blocks()[0]
-        .labels()
-        .to_vec();
+    let labels = parsed.model.theta_blocks().level_blocks()[0].labels().to_vec();
     assert_eq!(
         labels,
         [1, 2, 3]
@@ -128,11 +124,8 @@ fn binary_records_define_the_levels_and_each_carries_its_own() {
         let levels = record_levels(subject);
         assert_eq!(levels.len(), 16, "subject {}", subject.id);
         for (study, time, index) in levels {
-            let want = labels
-                .iter()
-                .position(|l| *l == format!("STUDY={study},TIME={time}"))
-                .unwrap()
-                + 1;
+            let want =
+                labels.iter().position(|l| *l == format!("STUDY={study},TIME={time}")).unwrap() + 1;
             assert_eq!(index, want as f64, "subject {} TIME {time}", subject.id);
         }
     }
@@ -146,10 +139,7 @@ fn binary_records_carry_the_index_beside_their_own_covariates() {
     let s = &pop.subjects[1];
     let snaps = s.record_covariate_snapshots().expect("aligned");
     let trts: Vec<f64> = snaps.iter().map(|m| m["TRT"]).collect();
-    assert!(
-        trts.contains(&0.0) && trts.contains(&1.0),
-        "TRT kept: {trts:?}"
-    );
+    assert!(trts.contains(&0.0) && trts.contains(&1.0), "TRT kept: {trts:?}");
     let indices: Vec<f64> = record_levels(s).iter().map(|l| l.2).collect();
     assert_eq!(
         {
@@ -190,18 +180,11 @@ fn a_record_after_a_reset_keys_on_its_written_time() {
         .obs_records
         .iter()
         .any(|r| matches!(r, ObsRecord::DiscreteState { time, raw_time, .. } if time != raw_time));
-    assert!(
-        shifted,
-        "fixture precondition: the reset shifts the engine clock"
-    );
+    assert!(shifted, "fixture precondition: the reset shifts the engine clock");
     let (parsed, _) = bound(&text, &data).expect("binds");
-    let labels = parsed.model.theta_blocks().level_blocks()[0]
-        .labels()
-        .to_vec();
+    let labels = parsed.model.theta_blocks().level_blocks()[0].labels().to_vec();
     assert_eq!(labels.len(), 6, "3 studies × 2 written visits: {labels:?}");
-    assert!(labels
-        .iter()
-        .all(|l| l.ends_with("TIME=0") || l.ends_with("TIME=4")));
+    assert!(labels.iter().all(|l| l.ends_with("TIME=0") || l.ends_with("TIME=4")));
 }
 
 /// F1. The index check re-derives each binary record's index from its own level and
@@ -218,13 +201,7 @@ fn the_index_check_reads_each_binary_record() {
     let r = s.obs_records.len() - 1;
     s.endpoint_covariates[r].insert(col, 1.0);
     match level_index_finding(decl, &pop) {
-        Some(LevelIndexFinding::Misindexed {
-            id,
-            time,
-            label,
-            want,
-            got,
-        }) => {
+        Some(LevelIndexFinding::Misindexed { id, time, label, want, got }) => {
             assert_eq!(id, "3");
             assert_eq!(time, Some(4.0));
             assert_eq!(label, "STUDY=3,TIME=4");
@@ -276,17 +253,10 @@ fn a_subject_with_tte_records_is_refused_only_when_its_levels_differ() {
   family = exponential
   scale  = LAM
 "#;
-    let state = |time: f64, state: usize| ObsRecord::DiscreteState {
-        time,
-        raw_time: time,
-        state,
-        cmt: 1,
-    };
+    let state =
+        |time: f64, state: usize| ObsRecord::DiscreteState { time, raw_time: time, state, cmt: 1 };
     let subject = |id: u32, study: f64, times: [f64; 2]| {
-        let mut s = Subject {
-            id: id.to_string(),
-            ..Default::default()
-        };
+        let mut s = Subject { id: id.to_string(), ..Default::default() };
         s.covariates.insert("STUDY".into(), study);
         s.obs_records = vec![
             state(times[0], 1),
@@ -325,18 +295,11 @@ fn a_subject_with_tte_records_is_refused_only_when_its_levels_differ() {
          fit the time-to-event endpoint separately."
     );
     let mut p = parse_full_model(text).unwrap();
-    let mut pop = population(vec![
-        subject(1, 1.0, [0.0, 0.0]),
-        subject(2, 2.0, [4.0, 4.0]),
-    ]);
+    let mut pop = population(vec![subject(1, 1.0, [0.0, 0.0]), subject(2, 2.0, [4.0, 4.0])]);
     crate::api::bind_theta_levels(&mut p, text, &mut pop).expect("one level per subject binds");
     let col = level_index_column("PLACEBO");
     let got: Vec<f64> = pop.subjects.iter().map(|s| s.covariates[&col]).collect();
-    assert_eq!(
-        got,
-        vec![1.0, 2.0],
-        "each at its own level, in the baseline"
-    );
+    assert_eq!(got, vec![1.0, 2.0], "each at its own level, in the baseline");
 }
 
 /// Three studies (one subject each) of state records on CMT 5 at visits 0, 1, 2, 3,
@@ -345,10 +308,7 @@ fn a_subject_with_tte_records_is_refused_only_when_its_levels_differ() {
 fn state_population() -> Population {
     let subjects = (1..=3u32)
         .map(|s| {
-            let mut subject = Subject {
-                id: s.to_string(),
-                ..Default::default()
-            };
+            let mut subject = Subject { id: s.to_string(), ..Default::default() };
             subject.covariates.insert("STUDY".into(), f64::from(s));
             subject.obs_records = (0..8u32)
                 .map(|k| {
@@ -379,7 +339,7 @@ fn state_population() -> Population {
 /// binary predictor's do.
 ///
 /// Mutation: leave the DTMM arm out of `level_record_cmts` and the binding is refused
-/// as having no observation rows.
+/// as read by no endpoint through its implicit index.
 #[cfg(feature = "markov")]
 #[test]
 fn dtmm_records_define_the_levels_of_a_block_their_probabilities_read() {
@@ -400,18 +360,13 @@ fn dtmm_records_define_the_levels_of_a_block_their_probabilities_read() {
     let mut pop = state_population();
     crate::api::bind_theta_levels(&mut parsed, text, &mut pop)
         .unwrap_or_else(|e| panic!("DTMM records define the levels: {e}"));
-    let labels = parsed.model.theta_blocks().level_blocks()[0]
-        .labels()
-        .to_vec();
+    let labels = parsed.model.theta_blocks().level_blocks()[0].labels().to_vec();
     assert_eq!(labels.len(), 12, "3 studies × 4 visits: {labels:?}");
     for subject in &pop.subjects {
         let levels = record_levels(subject);
         for (study, time, index) in levels {
-            let want = labels
-                .iter()
-                .position(|l| *l == format!("STUDY={study},TIME={time}"))
-                .unwrap()
-                + 1;
+            let want =
+                labels.iter().position(|l| *l == format!("STUDY={study},TIME={time}")).unwrap() + 1;
             assert_eq!(index, want as f64, "subject {} TIME {time}", subject.id);
         }
     }
@@ -463,7 +418,7 @@ fn a_dtmm_chains_first_record_reads_no_level() {
     }
     crate::api::bind_theta_levels(&mut parsed, text, &mut pop)
         .unwrap_or_else(|e| panic!("DTMM records define the levels: {e}"));
-    let found = crate::api::levels::one_subject_levels(&parsed.model, &pop);
+    let found = crate::levels::one_subject_levels(&parsed.model, &pop);
     assert_eq!(found.len(), 1, "{found:?}");
     let (block, single, n) = &found[0];
     assert_eq!((block.as_str(), *n), ("PLACEBO", 12));
@@ -500,9 +455,7 @@ fn a_ctmm_generator_reading_a_changing_level_is_refused_naming_the_block() {
     .unwrap()
     .model;
     assert!(
-        model.theta_blocks().level_blocks()[0]
-            .record_cmts
-            .is_empty(),
+        model.theta_blocks().level_blocks()[0].record_cmts.is_empty(),
         "a CTMM's records define no levels"
     );
     let col = level_index_column("PLACEBO");
@@ -516,10 +469,8 @@ fn a_ctmm_generator_reading_a_changing_level_is_refused_naming_the_block() {
             ..Default::default()
         };
         s.covariates.insert(col.clone(), 1.0);
-        s.obs_covariates = vec![
-            HashMap::from([(col.clone(), 1.0)]),
-            HashMap::from([(col.clone(), second)]),
-        ];
+        s.obs_covariates =
+            vec![HashMap::from([(col.clone(), 1.0)]), HashMap::from([(col.clone(), second)])];
         Population {
             subjects: vec![s],
             covariate_names: Vec::new(),
@@ -557,18 +508,10 @@ fn a_ctmm_generator_reading_a_changing_level_is_refused_naming_the_block() {
 fn the_binary_refusal_names_a_changing_level_block_and_how_to_re_key_it() {
     let model = parse_full_model(&no_arm()).unwrap().model;
     let col = level_index_column("PLACEBO");
-    let mut s = Subject {
-        id: "7".into(),
-        ..Default::default()
-    };
+    let mut s = Subject { id: "7".into(), ..Default::default() };
     s.covariates.insert(col.clone(), 1.0);
     s.obs_records = vec![
-        ObsRecord::DiscreteState {
-            time: 0.0,
-            raw_time: 0.0,
-            state: 1,
-            cmt: 1,
-        },
+        ObsRecord::DiscreteState { time: 0.0, raw_time: 0.0, state: 1, cmt: 1 },
         ObsRecord::Event {
             time: 9.0,
             event_type: crate::types::EventType::RightCensored,
@@ -576,10 +519,8 @@ fn the_binary_refusal_names_a_changing_level_block_and_how_to_re_key_it() {
             cmt: 2,
         },
     ];
-    s.endpoint_covariates = vec![
-        HashMap::from([(col.clone(), 1.0)]),
-        HashMap::from([(col.clone(), 2.0)]),
-    ];
+    s.endpoint_covariates =
+        vec![HashMap::from([(col.clone(), 1.0)]), HashMap::from([(col.clone(), 2.0)])];
     let pop = Population {
         subjects: vec![s],
         covariate_names: Vec::new(),
@@ -592,7 +533,7 @@ fn the_binary_refusal_names_a_changing_level_block_and_how_to_re_key_it() {
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(
         refused[0].message,
-        "[binary_model] on CMT=1: the logit predictor references θ level block `PLACEBO`, \
+        "[binary_model] on CMT=1: the linear predictor references θ level block `PLACEBO`, \
          whose level changes between records, which is time-varying for subject `7`, but that \
          subject carries no per-record covariate snapshot aligned with its binary records (it \
          also has time-to-event records, or was built in memory without \
@@ -626,20 +567,12 @@ fn the_unindexed_refusal_names_the_records_that_define_levels() {
   scale  = LAM * exp(PLACEBO)
 "#;
     let subject = |id: u32, records: Vec<ObsRecord>| {
-        let mut s = Subject {
-            id: id.to_string(),
-            ..Default::default()
-        };
+        let mut s = Subject { id: id.to_string(), ..Default::default() };
         s.covariates.insert("STUDY".into(), f64::from(id));
         s.obs_records = records;
         s
     };
-    let state = |state: usize| ObsRecord::DiscreteState {
-        time: 0.0,
-        raw_time: 0.0,
-        state,
-        cmt: 1,
-    };
+    let state = |state: usize| ObsRecord::DiscreteState { time: 0.0, raw_time: 0.0, state, cmt: 1 };
     let tte = ObsRecord::Event {
         time: 9.0,
         event_type: crate::types::EventType::Exact,
@@ -671,20 +604,15 @@ fn the_unindexed_refusal_names_the_records_that_define_levels() {
     );
 
     // The fit's levels, re-read with subject 3: the same claim about the fit.
-    let fit_pop = |subjects: Vec<Subject>| Population {
-        subjects,
-        ..pop.clone()
-    };
+    let fit_pop = |subjects: Vec<Subject>| Population { subjects, ..pop.clone() };
     let mut parsed = parse_full_model(text).unwrap();
     // Subject 1 also carries an event, so `LAM` is identified on the fit's data.
     let mut with_event = pop.subjects[..2].to_vec();
-    with_event[0]
-        .obs_records
-        .push(pop.subjects[2].obs_records[0].clone());
+    with_event[0].obs_records.push(pop.subjects[2].obs_records[0].clone());
     let mut fitted = fit_pop(with_event);
     crate::api::bind_theta_levels(&mut parsed, text, &mut fitted).expect("studies 1 and 2 bind");
     let mut reread = fit_pop(pop.subjects.clone());
-    let err = crate::api::levels::write_fitted_level_columns(
+    let err = crate::levels::write_fitted_level_columns(
         &parsed.model,
         &mut reread,
         &parsed.model.data_bindings().levels,
@@ -713,10 +641,9 @@ fn the_unindexed_refusal_names_the_records_that_define_levels() {
 /// as absorbed.
 #[test]
 fn an_eta_on_the_arm_is_not_absorbed_by_a_visit_block() {
-    for logit in [
-        "TVL + PLACEBO + EMAX * TRT * exp(ETA_S)",
-        "TVL + PLACEBO + EMAX * TRT + ETA_S * TRT",
-    ] {
+    for logit in
+        ["TVL + PLACEBO + EMAX * TRT * exp(ETA_S)", "TVL + PLACEBO + EMAX * TRT + ETA_S * TRT"]
+    {
         let text = BINARY
             .replace(", contrast = sum_to_zero_within", "")
             .replace("TVL + PLACEBO + ETA_S + EMAX * TRT", logit);
@@ -735,10 +662,8 @@ fn an_eta_on_the_arm_is_not_absorbed_by_a_visit_block() {
 /// holds vacuously) and the η reads as absorbed.
 #[test]
 fn a_visit_block_shared_by_studies_does_not_absorb_the_study_eta() {
-    let text = BINARY.replace(
-        "PLACEBO[STUDY, TIME, contrast = sum_to_zero_within]",
-        "PLACEBO[TIME]",
-    );
+    let text =
+        BINARY.replace("PLACEBO[STUDY, TIME, contrast = sum_to_zero_within]", "PLACEBO[TIME]");
     let (parsed, _) = bound(&text, &csv(&[0, 4, 8], true)).unwrap_or_else(|e| panic!("{e}"));
     let decl = &parsed.model.theta_blocks().level_blocks()[0];
     assert_eq!(decl.contrast(), LevelContrast::SumToZero);
@@ -755,10 +680,7 @@ fn a_visit_block_shared_by_studies_does_not_absorb_the_study_eta() {
 #[test]
 fn a_subject_constant_block_reaches_snapshots_the_reader_wrote() {
     let text = BINARY
-        .replace(
-            "PLACEBO[STUDY, TIME, contrast = sum_to_zero_within]",
-            "PLACEBO[STUDY]",
-        )
+        .replace("PLACEBO[STUDY, TIME, contrast = sum_to_zero_within]", "PLACEBO[STUDY]")
         .replace(" + ETA_S", "")
         .replace("  omega ETA_S ~ 0.25\n", "");
     let (parsed, pop) = bound(&text, &csv(&[0, 4, 8], true)).unwrap_or_else(|e| panic!("{e}"));
@@ -779,13 +701,9 @@ fn a_subject_constant_block_reaches_snapshots_the_reader_wrote() {
 /// readout".
 #[test]
 fn the_share_site_names_the_binary_predictor() {
-    let text = BINARY.replace(
-        "PLACEBO[STUDY, TIME, contrast = sum_to_zero_within]",
-        "PLACEBO[STUDY]",
-    );
-    let err = bound(&text, &csv(&[0, 4], true))
-        .err()
-        .expect("not identified");
+    let text =
+        BINARY.replace("PLACEBO[STUDY, TIME, contrast = sum_to_zero_within]", "PLACEBO[STUDY]");
+    let err = bound(&text, &csv(&[0, 4], true)).err().expect("not identified");
     assert!(
         err.contains("the `[binary_model]` predictor reads this block and a random effect"),
         "{err}"
@@ -854,12 +772,7 @@ fn the_gather_index_check_reads_each_binary_record() {
             ..Default::default()
         };
         s.obs_records = [0.0, 4.0]
-            .map(|t| ObsRecord::DiscreteState {
-                time: t,
-                raw_time: t,
-                state: 1,
-                cmt: 1,
-            })
+            .map(|t| ObsRecord::DiscreteState { time: t, raw_time: t, state: 1, cmt: 1 })
             .to_vec();
         Population {
             subjects: vec![s],
@@ -880,10 +793,864 @@ fn the_gather_index_check_reads_each_binary_record() {
     let refused = codes(3.0);
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(refused[0].0, "E_THETA_GATHER_INDEX_RANGE");
-    assert!(
-        refused[0].1.contains("is 3 on subject `1` at TIME 4"),
-        "{}",
-        refused[0].1
-    );
+    assert!(refused[0].1.contains("is 3 on subject `1` at TIME 4"), "{}", refused[0].1);
     assert!(codes(2.0).is_empty(), "in range");
+}
+
+/// How the #2623 fixtures read the block: bare (the documented form), as a subscripted
+/// `PLACEBO[STUDY]` (refused at parse since #2744), or not at all.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Read {
+    Bare,
+    Indexed,
+    Unread,
+}
+
+/// Which observations the #2623 fixtures carry, and so which endpoints the model declares.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Rows {
+    Binary,
+    Gaussian,
+    Mixed,
+}
+
+/// A model for `rows` whose every predictor reads `PLACEBO[STUDY]` as `read` says. No
+/// random effect, so the one-subject-per-study layout is not refused for identifiability
+/// before the binder gets to the levels.
+fn read_model(rows: Rows, read: Read) -> String {
+    let term = match read {
+        Read::Bare => " + PLACEBO",
+        Read::Indexed => " + PLACEBO[STUDY]",
+        Read::Unread => "",
+    };
+    let mut text = String::from("[parameters]\n");
+    if rows != Rows::Gaussian {
+        text.push_str("  theta TVL(-0.3, -5.0, 5.0)\n");
+    }
+    if rows != Rows::Binary {
+        text.push_str("  theta B(1.0, -10.0, 10.0)\n");
+    }
+    text.push_str("  theta PLACEBO[STUDY](0.0, -5.0, 5.0)\n");
+    if rows != Rows::Binary {
+        text.push_str("  sigma ADD ~ 1.0\n");
+    }
+    text.push_str("[covariates]\n  STUDY categorical\n");
+    if rows != Rows::Binary {
+        text.push_str(&format!(
+            "[individual_parameters]\n  BASE = B{term}\n[structural_model]\n  y = BASE\n\
+             [error_model]\n  DV ~ additive(ADD)\n"
+        ));
+    }
+    if rows != Rows::Gaussian {
+        let cmt = if rows == Rows::Mixed { 2 } else { 1 };
+        text.push_str(&format!("[binary_model]\n  cmt   = {cmt}\n  logit = TVL{term}\n"));
+    }
+    text
+}
+
+/// Three studies, one subject each (`STUDY` = ID). Binary rows: six Bernoulli records on
+/// the binary endpoint's CMT at TIME 0..5, with a pattern that differs by study. Gaussian
+/// rows: three observations on CMT 1. With `records = false` on [`Rows::Binary`] the
+/// population is dose-only: no row of either kind.
+fn read_population(rows: Rows, records: bool) -> Population {
+    let binary_cmt = if rows == Rows::Mixed { 2 } else { 1 };
+    let subjects = (1..=3u32)
+        .map(|s| {
+            let mut subject = Subject { id: s.to_string(), ..Default::default() };
+            subject.covariates.insert("STUDY".into(), f64::from(s));
+            if records && rows != Rows::Gaussian {
+                subject.obs_records = (0..6u32)
+                    .map(|k| ObsRecord::DiscreteState {
+                        time: f64::from(k),
+                        raw_time: f64::from(k),
+                        state: usize::from((k + s) % 3 == 0),
+                        cmt: binary_cmt,
+                    })
+                    .collect();
+            }
+            if rows != Rows::Binary {
+                subject.obs_times = vec![1.0, 2.0, 3.0];
+                subject.observations = vec![1.0 + f64::from(s), 1.5, 0.5 * f64::from(s)];
+                subject.obs_cmts = vec![1; 3];
+                subject.cens = vec![0; 3];
+            }
+            subject
+        })
+        .collect();
+    Population {
+        subjects,
+        covariate_names: vec!["STUDY".into()],
+        dv_column: "DV".into(),
+        input_columns: Vec::new(),
+        exclusions: None,
+        warnings: Vec::new(),
+    }
+}
+
+/// Bind [`read_model`] on [`read_population`], returning the refusal as the diagnostic
+/// `ferx check --data` reports.
+fn bind_read(rows: Rows, read: Read, records: bool) -> Result<(), crate::diagnostics::Diagnostic> {
+    let text = read_model(rows, read);
+    let mut parsed = parse_full_model(&text).unwrap_or_else(|e| panic!("{rows:?}/{read:?}: {e}"));
+    let mut pop = read_population(rows, records);
+    crate::levels::bind_theta_levels_diag(&mut parsed, &text, &mut pop)
+}
+
+/// The sentences of the #2623 refusal, each asserted on its own so deleting any one
+/// reddens [`no_reading_endpoint_cells`].
+const NO_LEVELS: &str = "theta PLACEBO[STUDY]: the block has no levels.";
+const NO_GAUSSIAN: &str = "The data carries no Gaussian observation rows";
+const NO_READER: &str = "none of its discrete-state records is on an endpoint whose expression \
+                         reads the block through its implicit index";
+/// Conditional on no bare read, which since #2744 means nothing reads the block at all.
+const UNREAD: &str = "Nothing reads it:";
+/// The per-level check's wording for an all-dead block on Gaussian data, a different arm
+/// whose block may well be read (`0 * PLACEBO`), so it keeps pointing at the expression.
+const CHECK: &str = "Check the expression that reads it";
+const READ_BARE: &str = "a data-driven block is read bare, as `PLACEBO`; its index is implicit.";
+/// Conditional on a bare read whose only readers define no level (review r1 #1): a
+/// Gaussian prediction or a CTMM generator …
+const BARE_NO_DEFINER: &str = "The block is read bare, but only by a Gaussian prediction, a \
+                               `[markov_model]` CTMM generator or an `[event_model]` hazard, and \
+                               none of them defines a level on this data";
+const BARE_WHY: &str = "a CTMM generator is built once per subject from the baseline, and one \
+                        time-to-event row can yield zero or two records, so neither kind of \
+                        record defines a level.";
+/// #2819: the reason for the Gaussian reader, given in the non-definer arm only when the
+/// advice follows. Each discriminator spans the colon, so it pins where the reason sits.
+const BARE_WHY_GAUSSIAN: &str = "this data: it has no Gaussian rows, a CTMM generator";
+/// #2819: … and dropped when the cannot-estimate sentence follows, which states it.
+const BARE_WHY_SHORT: &str = "this data: a CTMM generator";
+const BARE_ADVICE: &str =
+    "Read the block in a `[binary_model]` predictor, a `[count_model]` mean or a DTMM \
+     `[markov_model]` transition.";
+/// … or a level-defining endpoint the data has no record for.
+const BARE_NO_RECORDS: &str = "The block is read bare by an endpoint whose records define levels \
+                               (CMT 1), but the data has no record there.";
+/// #2751: the closing sentence when the data has no discrete-state record, so no reader
+/// the model could add defines a level on it. It ends both the unread arm (review r1 #1)
+/// and the non-definer bare-read arm.
+const BARE_NO_DEFINER_DATA: &str = "Only Gaussian rows and the records of a `[binary_model]`, \
+                                    `[count_model]` or DTMM `[markov_model]` endpoint define a \
+                                    level, and this data has none of them, so it cannot estimate \
+                                    the block.";
+/// #2819: the half of the next step both arms share, wherever `BARE_NO_DEFINER_DATA` is.
+const ADD_ROWS: &str = "add rows that define a level, scored by an expression that reads it.";
+/// #2819: the unread arm's next step. It spans the sentence boundary, so it pins that the
+/// step follows the cannot-estimate sentence.
+const DROP_STEP: &str = "so it cannot estimate the block. Drop the block, or add rows";
+/// #2819 review r1 #1: the bare non-definer arm's next step. Not "drop the block": the
+/// bare `PLACEBO` would then read as a covariate.
+const SCALAR_STEP: &str = "so it cannot estimate the block. Declare it as one `theta PLACEBO` \
+                           without the index, or add rows";
+/// Every bare-read sentence, and the closing sentences the unread arm shares, for the cells
+/// where none belongs.
+const BARE_ANY: [&str; 10] = [
+    BARE_NO_DEFINER,
+    BARE_WHY,
+    BARE_WHY_GAUSSIAN,
+    BARE_WHY_SHORT,
+    BARE_ADVICE,
+    BARE_NO_DEFINER_DATA,
+    ADD_ROWS,
+    DROP_STEP,
+    SCALAR_STEP,
+    BARE_NO_RECORDS,
+];
+/// The pre-#2623 wording, still right when the data has no row at all.
+const NO_ROWS: &str = "the data carries no observation rows";
+
+/// #2623. The refusal's input space is data (binary-only, Gaussian-only, mixed) × how
+/// the predictors read the block (bare, or not at all — a subscripted read is refused
+/// at parse, #2744, see `a_subscripted_read_never_reaches_the_binder`). Only the
+/// binary-only data with no bare read has no row that defines a level, and only that
+/// cell carries the new refusal. Every other cell is unchanged: bare reads bind, and an
+/// unread block on data with Gaussian rows is refused by the per-level checks, which
+/// already point at the expression.
+///
+/// Mutations: drop the discrete-record test and the binary cell says "no observation
+/// rows"; delete any sentence of the message and its constant's assertion fails.
+#[test]
+fn no_reading_endpoint_cells() {
+    for rows in [Rows::Binary, Rows::Gaussian, Rows::Mixed] {
+        for read in [Read::Bare, Read::Unread] {
+            let cell = format!("{rows:?} × {read:?}");
+            let got = bind_read(rows, read, true);
+            match (rows, read) {
+                (Rows::Binary, Read::Unread) => {
+                    let d = got.expect_err(&cell);
+                    assert_eq!(d.code, "E_THETA_LEVEL_BINDING", "{cell}");
+                    let m = &d.message;
+                    for sentence in [NO_LEVELS, NO_GAUSSIAN, NO_READER, UNREAD, READ_BARE] {
+                        assert!(m.contains(sentence), "{cell}: missing {sentence:?} in {m}");
+                    }
+                    assert!(!m.contains(NO_ROWS), "{cell}: blames the data: {m}");
+                    for sentence in BARE_ANY {
+                        assert!(!m.contains(sentence), "{cell}: not read bare: {m}");
+                    }
+                }
+                (_, Read::Indexed) => unreachable!("refused at parse; not iterated"),
+                (_, Read::Bare) => {
+                    assert!(got.is_ok(), "{cell}: {got:?}");
+                }
+                (Rows::Gaussian | Rows::Mixed, Read::Unread) => {
+                    let m = got.expect_err(&cell).message;
+                    assert!(
+                        !m.contains("implicit index") && !m.contains(NO_ROWS),
+                        "{cell}: Gaussian rows define levels, so the per-level checks refuse: {m}"
+                    );
+                }
+            }
+        }
+    }
+    // The per-level check keeps its own wording on Gaussian data, and not the binder's.
+    let m =
+        bind_read(Rows::Gaussian, Read::Unread, true).expect_err("unread on Gaussian data").message;
+    assert!(m.contains("no level of the block affects the likelihood") && m.contains(CHECK), "{m}");
+}
+
+/// #2623, the other side of the discrete-record gate: with no row of any kind the data
+/// really carries no observation rows, and the refusal says so without blaming the
+/// expression.
+///
+/// Mutation: drop the gate (always blame the expression) and this fails.
+#[test]
+fn a_population_with_no_rows_still_says_so() {
+    let d = bind_read(Rows::Binary, Read::Unread, false).expect_err("no rows");
+    assert_eq!(d.code, "E_THETA_LEVEL_BINDING");
+    assert!(d.message.contains(NO_ROWS), "{}", d.message);
+    for sentence in [NO_GAUSSIAN, NO_READER, UNREAD, READ_BARE].into_iter().chain(BARE_ANY) {
+        assert!(!d.message.contains(sentence), "{sentence:?} in {}", d.message);
+    }
+}
+
+/// Assert the bare-read refusal of review r1 #1 on `m`: the shared facts, then exactly
+/// one bare-read arm — `no_records` picks which; in the non-definer arm `definable` (a
+/// discrete-state record off a CTMM, #2808) picks the advice — and never the "read it
+/// bare" advice, which would tell the user to do what they already did.
+fn assert_bare_read_refusal(cell: &str, m: &str, no_records: bool, definable: bool) {
+    for sentence in [NO_LEVELS, NO_GAUSSIAN, NO_READER] {
+        assert!(m.contains(sentence), "{cell}: missing {sentence:?} in {m}");
+    }
+    for sentence in [UNREAD, CHECK, READ_BARE, NO_ROWS] {
+        assert!(!m.contains(sentence), "{cell}: already read bare: {m}");
+    }
+    let (want, not): (&[&str], &[&str]) = if no_records {
+        (
+            &[BARE_NO_RECORDS],
+            &[
+                BARE_NO_DEFINER,
+                BARE_WHY,
+                BARE_WHY_GAUSSIAN,
+                BARE_WHY_SHORT,
+                BARE_ADVICE,
+                BARE_NO_DEFINER_DATA,
+                ADD_ROWS,
+                DROP_STEP,
+                SCALAR_STEP,
+            ],
+        )
+    } else if definable {
+        (
+            &[BARE_NO_DEFINER, BARE_WHY, BARE_WHY_GAUSSIAN, BARE_ADVICE],
+            &[
+                BARE_NO_RECORDS,
+                BARE_WHY_SHORT,
+                BARE_NO_DEFINER_DATA,
+                ADD_ROWS,
+                DROP_STEP,
+                SCALAR_STEP,
+            ],
+        )
+    } else {
+        (
+            &[
+                BARE_NO_DEFINER,
+                BARE_WHY,
+                BARE_WHY_SHORT,
+                BARE_NO_DEFINER_DATA,
+                SCALAR_STEP,
+                ADD_ROWS,
+            ],
+            &[BARE_NO_RECORDS, BARE_WHY_GAUSSIAN, BARE_ADVICE, DROP_STEP],
+        )
+    };
+    for sentence in want {
+        assert!(m.contains(sentence), "{cell}: missing {sentence:?} in {m}");
+    }
+    for sentence in not {
+        assert!(!m.contains(sentence), "{cell}: wrong arm, {sentence:?} in {m}");
+    }
+}
+
+/// Review r1 #1: a block read bare by a Gaussian `y` on binary-only data is read
+/// through its implicit index, only not by a reader whose rows define levels — so the
+/// refusal says that, not "check the expression". The binary predictor does not read it.
+///
+/// Mutations: drop `read_bare` (always false) and the cell gets `UNREAD`; route every
+/// bare read to the no-records arm and it gets `BARE_NO_RECORDS`.
+#[test]
+fn a_gaussian_bare_read_on_binary_rows_is_not_blamed_on_the_expression() {
+    let text = read_model(Rows::Mixed, Read::Unread).replace("BASE = B\n", "BASE = B + PLACEBO\n");
+    let mut parsed = parse_full_model(&text).unwrap();
+    let decl = &parsed.model.theta_blocks().level_blocks()[0];
+    assert!(
+        decl.read_bare && decl.record_cmts.is_empty(),
+        "fixture precondition: read bare by `y` alone"
+    );
+    let mut pop = read_population(Rows::Binary, true);
+    for s in &mut pop.subjects {
+        for r in &mut s.obs_records {
+            if let ObsRecord::DiscreteState { cmt, .. } = r {
+                *cmt = 2;
+            }
+        }
+    }
+    let d = crate::levels::bind_theta_levels_diag(&mut parsed, &text, &mut pop)
+        .expect_err("no Gaussian rows");
+    assert_eq!(d.code, "E_THETA_LEVEL_BINDING");
+    assert_bare_read_refusal("y bare", &d.message, false, true);
+}
+
+/// Review r2 #5: a block read bare by an `[event_model]` hazard alone is read through its
+/// implicit index too, but a time-to-event row defines no level (#2562), so the refusal
+/// is the bare-read arm that names the hazard, not "check the expression".
+///
+/// Mutation: drop `read_bare` and the cell gets `UNREAD`; drop the hazard from the arm's
+/// reader list and `BARE_NO_DEFINER` is missing.
+#[test]
+fn a_hazard_bare_read_on_binary_rows_is_not_blamed_on_the_expression() {
+    let text = read_model(Rows::Binary, Read::Unread).replace(
+        "theta TVL(-0.3, -5.0, 5.0)\n",
+        "theta TVL(-0.3, -5.0, 5.0)\n  theta LAM(0.1, 0.001, 10.0)\n",
+    )
+        + "[event_model]\n  cmt    = 2\n  family = exponential\n  scale  = LAM * exp(PLACEBO)\n";
+    let mut parsed = parse_full_model(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let decl = &parsed.model.theta_blocks().level_blocks()[0];
+    assert!(
+        decl.read_bare && decl.record_cmts.is_empty(),
+        "fixture precondition: read bare by the hazard alone"
+    );
+    let mut pop = read_population(Rows::Binary, true);
+    let d = crate::levels::bind_theta_levels_diag(&mut parsed, &text, &mut pop)
+        .expect_err("a hazard defines no levels");
+    assert_eq!(d.code, "E_THETA_LEVEL_BINDING");
+    assert_bare_read_refusal("hazard bare", &d.message, false, true);
+}
+
+/// Review r1 #1, the Markov cells: a block read bare by a CTMM generator alone (whose
+/// records define no level, #2562), and one read bare by a DTMM on CMT 1 when the data's
+/// records are all on another endpoint (CMT 5). Each names its own arm.
+///
+/// Mutations: drop `read_bare` and both get `UNREAD`; drop the `record_cmts` test and the
+/// DTMM cell gets the CTMM arm; swap the arms and each gets the other's sentence.
+#[cfg(feature = "markov")]
+#[test]
+fn a_markov_bare_read_names_why_it_defines_no_level() {
+    let ctmm = r"
+[parameters]
+  theta LQ01(-0.7, -6.0, 3.0)
+  theta LQ10(-1.2, -6.0, 3.0)
+  theta PLACEBO[STUDY](0.0)
+[covariates]
+  STUDY categorical
+[markov_model]
+  type   = ctmm
+  cmt    = 5
+  states = [awake=0, asleep=1]
+  transition awake  -> asleep = exp(LQ01 + PLACEBO)
+  transition asleep -> awake  = exp(LQ10)
+";
+    let mut parsed = parse_full_model(ctmm).unwrap();
+    let mut pop = state_population();
+    let d = crate::levels::bind_theta_levels_diag(&mut parsed, ctmm, &mut pop)
+        .expect_err("a CTMM defines no levels");
+    assert_eq!(d.code, "E_THETA_LEVEL_BINDING");
+    // #2808: its records are all on the CTMM, so no reader could define a level.
+    assert_bare_read_refusal("ctmm bare", &d.message, false, false);
+
+    let dtmm = r"
+[parameters]
+  theta A(-0.8, -10.0, 10.0)
+  theta PLACEBO[STUDY](0.0)
+[covariates]
+  STUDY categorical
+[markov_model reads]
+  type   = dtmm
+  cmt    = 1
+  states = [awake=0, asleep=1]
+  transition awake  -> asleep = inv_logit(A + PLACEBO)
+  transition asleep -> awake  = inv_logit(A)
+[markov_model other]
+  type   = dtmm
+  cmt    = 5
+  states = [awake=0, asleep=1]
+  transition awake  -> asleep = inv_logit(A)
+  transition asleep -> awake  = inv_logit(A)
+";
+    let mut parsed = parse_full_model(dtmm).unwrap();
+    assert_eq!(
+        parsed.model.theta_blocks().level_blocks()[0].record_cmts,
+        [1],
+        "fixture precondition: the CMT-1 DTMM reads the block"
+    );
+    let mut pop = state_population();
+    let d = crate::levels::bind_theta_levels_diag(&mut parsed, dtmm, &mut pop)
+        .expect_err("no record on CMT 1");
+    assert_bare_read_refusal("dtmm bare, records elsewhere", &d.message, true, true);
+}
+
+/// #2744: the subscripted read #2623 named in the binder's no-levels refusal is refused
+/// at parse now, on every data shape, so no binder cell can see it. The parse-side
+/// message is pinned sentence by sentence in the parser's own tests; this pins its
+/// code. A parse refusal, not the binder's `E_THETA_LEVEL_BINDING`: it fires before any
+/// data is read.
+///
+/// Mutation: drop the parse refusal and every row parses.
+#[test]
+fn a_subscripted_read_never_reaches_the_binder() {
+    for rows in [Rows::Binary, Rows::Gaussian, Rows::Mixed] {
+        let Err(err) = parse_full_model(&read_model(rows, Read::Indexed)) else {
+            panic!("{rows:?}: a subscripted read must not parse");
+        };
+        assert!(
+            err.contains("`PLACEBO[STUDY]`: `PLACEBO` is a data-driven θ level block"),
+            "{rows:?}: {err}"
+        );
+        assert_eq!(
+            crate::api::validation::parse_error_to_diagnostic(&err).code,
+            "E_PARSE",
+            "{rows:?}"
+        );
+    }
+}
+
+/// #2751: the clause naming the data's time-to-event records.
+const EVENT_CLAUSE: &str = ", and its time-to-event records define no level";
+/// #2751: the clause naming the data's count records.
+const COUNT_CLAUSE: &str = ", and none of its count records is on an endpoint whose expression \
+                            reads the block through its implicit index";
+
+/// The record kinds a #2751 cell's data carries, none of them on an endpoint that reads
+/// the block (CMT 3 and up; the reading endpoints are on CMT 1).
+#[derive(Debug, Clone, Copy)]
+struct Kinds {
+    discrete: bool,
+    events: bool,
+    counts: bool,
+}
+
+/// [`read_population`]'s three studies, record-free, each given one record of each
+/// kind in `kinds`: a discrete-state record on CMT 3, an exact TTE event on CMT 2 and a
+/// count on CMT 4. No Gaussian row, so no row defines a level.
+fn records_population(kinds: Kinds) -> Population {
+    let mut pop = read_population(Rows::Binary, false);
+    for s in &mut pop.subjects {
+        if kinds.discrete {
+            s.obs_records.push(ObsRecord::DiscreteState {
+                time: 1.0,
+                raw_time: 1.0,
+                state: 1,
+                cmt: 3,
+            });
+        }
+        if kinds.events {
+            s.obs_records.push(ObsRecord::Event {
+                time: 2.0,
+                event_type: crate::types::EventType::Exact,
+                entry_time: 0.0,
+                cmt: 2,
+            });
+        }
+        if kinds.counts {
+            s.obs_records.push(ObsRecord::Count { time: 3.0, raw_time: 3.0, count: 4, cmt: 4 });
+        }
+    }
+    pop
+}
+
+/// How a #2751 cell's model reads the block: not at all, bare by a level-defining endpoint
+/// (a `[binary_model]` on CMT 1, whose CMT the data has no record on), or bare by a reader
+/// that defines no level (a Gaussian prediction).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Reader {
+    Unread,
+    Definer,
+    NonDefiner,
+}
+
+fn reader_model(reader: Reader) -> String {
+    match reader {
+        Reader::Unread => read_model(Rows::Binary, Read::Unread),
+        Reader::Definer => read_model(Rows::Binary, Read::Bare),
+        Reader::NonDefiner => read_model(Rows::Gaussian, Read::Bare),
+    }
+}
+
+/// #2795 review r1b #1: the data paragraph is closed by its own full stop before the read
+/// arm starts. Since #2751 that paragraph is assembled from optional clauses, so the stop
+/// is a code path of its own, and deleting it leaves every clause and arm sentence intact.
+fn assert_data_paragraph_closed(cell: &str, m: &str) {
+    assert!(
+        m.contains(". Nothing reads it:")
+            || m.contains(". The block is read bare by an endpoint")
+            || m.contains(". The block is read bare, but only"),
+        "{cell}: the data paragraph is not closed before the read arm: {m}"
+    );
+}
+
+/// #2751. The refusal's input space is the record kinds the data carries (none; or any
+/// non-empty set of discrete-state, time-to-event and count, none of them defining a
+/// level) × how the block is read (unread, bare by a level-defining endpoint, bare only by
+/// a reader that defines none). Gaussian rows, or a discrete-state record on a reading
+/// endpoint, define a level and never reach the refusal. Each cell asserts both sides of
+/// the data-vs-expression gate: the population with records blames the expression and
+/// names exactly the kinds present, and the same model on the population stripped of its
+/// records says the data has no rows and blames nothing else.
+///
+/// Mutations: gate on discrete-state records alone (the #2623 gate) and every event-only
+/// and count-only cell says `NO_ROWS`; drop a kind's clause, or emit it unconditionally,
+/// and that kind's present or absent cells fail; give the `[binary_model]` advice whenever
+/// a discrete-state record is present and the discrete non-definer cells fail; delete the
+/// data paragraph's full stop and every cell fails.
+#[test]
+fn record_kind_cells() {
+    let sets = [
+        (false, true, false),
+        (false, false, true),
+        (false, true, true),
+        (true, false, false),
+        (true, true, true),
+    ];
+    for reader in [Reader::Unread, Reader::Definer, Reader::NonDefiner] {
+        let text = reader_model(reader);
+        for (discrete, events, counts) in sets {
+            let kinds = Kinds { discrete, events, counts };
+            let cell = format!("{kinds:?} × {reader:?}");
+            let bind = |pop: &mut Population| {
+                let mut parsed = parse_full_model(&text).unwrap_or_else(|e| panic!("{cell}: {e}"));
+                crate::levels::bind_theta_levels_diag(&mut parsed, &text, pop)
+            };
+            let d = bind(&mut records_population(kinds)).expect_err(&cell);
+            assert_eq!(d.code, "E_THETA_LEVEL_BINDING", "{cell}");
+            let m = &d.message;
+            // Data side: the data has rows, so it is not blamed.
+            assert!(!m.contains(NO_ROWS), "{cell}: blames the data: {m}");
+            assert_data_paragraph_closed(&cell, m);
+            for sentence in [NO_LEVELS, NO_GAUSSIAN] {
+                assert!(m.contains(sentence), "{cell}: missing {sentence:?} in {m}");
+            }
+            for (present, clause) in
+                [(discrete, NO_READER), (events, EVENT_CLAUSE), (counts, COUNT_CLAUSE)]
+            {
+                assert_eq!(
+                    m.contains(clause),
+                    present,
+                    "{cell}: {clause:?} present = {present} in {m}"
+                );
+            }
+            // Expression side: exactly one read arm. The discrete-state record sits on CMT 3,
+            // which no binary or DTMM endpoint scores, so no cell here has a record a reader
+            // could make define a level: the unread and non-definer arms end on the
+            // cannot-estimate sentence (#2808). `ctmm_records_define_no_level_cells` holds the
+            // other side of that gate.
+            let want: &[&str] = match reader {
+                Reader::Unread => &[UNREAD, READ_BARE, BARE_NO_DEFINER_DATA, DROP_STEP, ADD_ROWS],
+                Reader::Definer => &[BARE_NO_RECORDS],
+                Reader::NonDefiner => &[
+                    BARE_NO_DEFINER,
+                    BARE_WHY_SHORT,
+                    BARE_WHY,
+                    BARE_NO_DEFINER_DATA,
+                    SCALAR_STEP,
+                    ADD_ROWS,
+                ],
+            };
+            for sentence in [UNREAD, READ_BARE].into_iter().chain(BARE_ANY) {
+                assert_eq!(
+                    m.contains(sentence),
+                    want.contains(&sentence),
+                    "{cell}: {sentence:?} in {m}"
+                );
+            }
+            // The other side of the gate, same model: no record of any kind.
+            let none = bind(&mut records_population(Kinds {
+                discrete: false,
+                events: false,
+                counts: false,
+            }))
+            .expect_err(&cell)
+            .message;
+            assert!(none.contains(NO_ROWS), "{cell}, no rows: {none}");
+            for sentence in [NO_GAUSSIAN, NO_READER, EVENT_CLAUSE, COUNT_CLAUSE, UNREAD, READ_BARE]
+                .into_iter()
+                .chain(BARE_ANY)
+            {
+                assert!(!none.contains(sentence), "{cell}, no rows: {sentence:?} in {none}");
+            }
+        }
+    }
+}
+
+/// #2751, end to end through the CSV reader `ferx check --data` uses: a Weibull TTE model
+/// on TTE-only data, with the block read bare by the hazard or not at all. The reader
+/// routes every row to an `Event` record, so the data has observation rows and the refusal
+/// names them, never `NO_ROWS`. This is the measured repro of the issue: before the fix
+/// both cells said "the data carries no observation rows".
+///
+/// Mutation: gate on discrete-state records alone and both cells say `NO_ROWS`.
+#[test]
+fn tte_only_csv_is_not_called_rowless() {
+    use std::io::Write;
+    let bare =
+        "[parameters]\n  theta TVSCALE(20.0, 0.1, 500.0)\n  theta TVSHAPE(1.5, 0.1, 10.0)\n  \
+                theta PLACEBO[STUDY](0.0, -5.0, 5.0)\n[covariates]\n  STUDY categorical\n\
+                [event_model]\n  cmt    = 2\n  family = weibull\n  \
+                scale  = TVSCALE * exp(PLACEBO)\n  shape  = TVSHAPE\n";
+    let mut data = tempfile::Builder::new().suffix(".csv").tempfile().unwrap();
+    writeln!(data, "ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,STUDY").unwrap();
+    for i in 1..=6u32 {
+        writeln!(data, "{i},{},{},0,0,2,0,0,{}", 5 + i, i % 2, 1 + (i - 1) % 3).unwrap();
+    }
+    data.flush().unwrap();
+    // #2819 review r1 #1: each arm's next step, applied, clears every error; the step the
+    // bare arm must not give (drop the declaration) trades this refusal for a missing
+    // covariate, since the bare `PLACEBO` then reads as one.
+    let decl = "  theta PLACEBO[STUDY](0.0, -5.0, 5.0)\n";
+    let unread_text = bare.replace(" * exp(PLACEBO)", "");
+    for (label, text, want) in [
+        ("unread, block dropped", unread_text.replace(decl, ""), None),
+        ("bare, scalar theta", bare.replace("PLACEBO[STUDY](0.0", "PLACEBO(0.0"), None),
+        ("bare, block dropped", bare.replace(decl, ""), Some("E_MISSING_COVARIATE")),
+    ] {
+        let mut model = tempfile::Builder::new().suffix(".ferx").tempfile().unwrap();
+        model.write_all(text.as_bytes()).unwrap();
+        model.flush().unwrap();
+        let report = crate::api::validate_model_file(
+            model.path().to_str().unwrap(),
+            Some(data.path().to_str().unwrap()),
+        );
+        let errors: Vec<&str> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == crate::diagnostics::Severity::Error)
+            .map(|d| d.code.as_str())
+            .collect();
+        assert_eq!(errors, want.into_iter().collect::<Vec<_>>(), "{label}");
+    }
+    for (label, text, unread) in [
+        ("hazard bare", bare.to_string(), false),
+        ("unread", bare.replace(" * exp(PLACEBO)", ""), true),
+    ] {
+        let mut model = tempfile::Builder::new().suffix(".ferx").tempfile().unwrap();
+        model.write_all(text.as_bytes()).unwrap();
+        model.flush().unwrap();
+        let report = crate::api::validate_model_file(
+            model.path().to_str().unwrap(),
+            Some(data.path().to_str().unwrap()),
+        );
+        let d = report
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "E_THETA_LEVEL_BINDING")
+            .unwrap_or_else(|| panic!("{label}: {:?}", report.diagnostics));
+        let m = &d.message;
+        assert!(!m.contains(NO_ROWS), "{label}: blames the data: {m}");
+        for sentence in [NO_LEVELS, NO_GAUSSIAN, EVENT_CLAUSE] {
+            assert!(m.contains(sentence), "{label}: missing {sentence:?} in {m}");
+        }
+        for sentence in [NO_READER, COUNT_CLAUSE] {
+            assert!(!m.contains(sentence), "{label}: {sentence:?} in {m}");
+        }
+        assert_eq!(m.contains(UNREAD), unread, "{label}: {m}");
+        // Neither arm has a reader that could define a level on TTE-only data (r1 #1), so
+        // both end on the cannot-estimate sentence and the next step (#2819).
+        for sentence in [BARE_NO_DEFINER_DATA, ADD_ROWS] {
+            assert!(m.contains(sentence), "{label}: missing {sentence:?} in {m}");
+        }
+        // Each arm's own next step, and not the other's (review r1 #1).
+        assert_eq!(m.contains(DROP_STEP), unread, "{label}: {m}");
+        assert_eq!(m.contains(SCALAR_STEP), !unread, "{label}: {m}");
+        // #2819: the bare cell states "no Gaussian rows" in the data clause and the closing
+        // sentence only, not a third time in the reason for the Gaussian reader.
+        assert_eq!(m.contains(BARE_WHY_SHORT), !unread, "{label}: {m}");
+        assert!(!m.contains(BARE_WHY_GAUSSIAN), "{label}: {m}");
+    }
+}
+
+/// #2808. A CTMM's state rows are discrete-state records, but no reader can make them
+/// define a level, and their CMT has no other endpoint. So on data whose discrete-state
+/// records are all on a CTMM, the refusal ends on the cannot-estimate sentence in the
+/// unread and the non-definer arms, never on the "read it in a `[binary_model]`" advice.
+/// The input space is data (CTMM-only, or CTMM plus one record on a non-reading DTMM) × read state
+/// (unread, bare by the CTMM alone, bare by a binary endpoint whose CMT has no record).
+/// Each pair of rows on the same model differs only by the off-CTMM record, so the two
+/// straddle the gate: the CTMM-only row asserts the cannot-estimate sentence and not the
+/// advice, the mixed row the reverse.
+///
+/// Mutations: gate on any discrete-state record (the pre-#2808 `discrete`) and every
+/// CTMM-only row fails; gate on none (always cannot-estimate) and every mixed row fails;
+/// stop the parse filling `level_capable_cmts` and the mixed rows fail.
+#[cfg(feature = "markov")]
+#[test]
+fn ctmm_records_define_no_level_cells() {
+    let ctmm = |read: &str| {
+        format!(
+            "[parameters]\n  theta LQ01(-0.7, -6.0, 3.0)\n  theta LQ10(-1.2, -6.0, 3.0)\n  \
+             theta TVL(-0.3, -5.0, 5.0)\n  theta PLACEBO[STUDY](0.0)\n[covariates]\n  \
+             STUDY categorical\n[markov_model gen]\n  type   = ctmm\n  cmt    = 5\n  \
+             states = [awake=0, asleep=1]\n  \
+             transition awake  -> asleep = exp(LQ01{ctmm_read})\n  \
+             transition asleep -> awake  = exp(LQ10)\n[binary_model]\n  cmt   = 1\n  \
+             logit = TVL{binary_read}\n[markov_model other]\n  type   = dtmm\n  cmt    = 2\n  \
+             states = [awake=0, asleep=1]\n  transition awake  -> asleep = inv_logit(TVL)\n  \
+             transition asleep -> awake  = inv_logit(TVL)\n",
+            ctmm_read = if read == "ctmm" { " + PLACEBO" } else { "" },
+            binary_read = if read == "binary" { " + PLACEBO" } else { "" },
+        )
+    };
+    for (read, reader) in
+        [("none", Reader::Unread), ("ctmm", Reader::NonDefiner), ("binary", Reader::Definer)]
+    {
+        let text = ctmm(read);
+        let parsed = parse_full_model(&text).unwrap_or_else(|e| panic!("{read}: {e}"));
+        assert_eq!(
+            parsed.model.theta_blocks().level_blocks()[0].level_capable_cmts,
+            [1, 2],
+            "fixture precondition: the binary and DTMM CMTs, not the CTMM's"
+        );
+        for mixed in [false, true] {
+            let cell = format!("read {read} × mixed {mixed}");
+            let mut pop = state_population();
+            if mixed {
+                // One record on the DTMM at CMT 2, which does not read the block, so it
+                // defines no level either and the refusal is still reached; but a reader
+                // there could make it define one, so the advice is actionable.
+                pop.subjects[0].obs_records.push(ObsRecord::DiscreteState {
+                    time: 9.0,
+                    raw_time: 9.0,
+                    state: 1,
+                    cmt: 2,
+                });
+            }
+            let mut parsed = parse_full_model(&text).unwrap();
+            let d = crate::levels::bind_theta_levels_diag(&mut parsed, &text, &mut pop)
+                .expect_err(&cell);
+            assert_eq!(d.code, "E_THETA_LEVEL_BINDING", "{cell}");
+            let m = &d.message;
+            for sentence in [NO_LEVELS, NO_GAUSSIAN, NO_READER] {
+                assert!(m.contains(sentence), "{cell}: missing {sentence:?} in {m}");
+            }
+            assert!(!m.contains(NO_ROWS), "{cell}: blames the data: {m}");
+            assert_data_paragraph_closed(&cell, m);
+            let want: &[&str] = match (reader, mixed) {
+                (Reader::Unread, false) => {
+                    &[UNREAD, READ_BARE, BARE_NO_DEFINER_DATA, DROP_STEP, ADD_ROWS]
+                }
+                (Reader::Unread, true) => &[UNREAD, READ_BARE],
+                (Reader::NonDefiner, false) => &[
+                    BARE_NO_DEFINER,
+                    BARE_WHY_SHORT,
+                    BARE_WHY,
+                    BARE_NO_DEFINER_DATA,
+                    SCALAR_STEP,
+                    ADD_ROWS,
+                ],
+                (Reader::NonDefiner, true) => {
+                    &[BARE_NO_DEFINER, BARE_WHY_GAUSSIAN, BARE_WHY, BARE_ADVICE]
+                }
+                (Reader::Definer, _) => &[BARE_NO_RECORDS],
+            };
+            for sentence in [UNREAD, READ_BARE].into_iter().chain(BARE_ANY) {
+                assert_eq!(
+                    m.contains(sentence),
+                    want.contains(&sentence),
+                    "{cell}: {sentence:?} in {m}"
+                );
+            }
+        }
+    }
+}
+
+/// #2877 review r3: a count record on a `[count_model]` endpoint is a record a reader could
+/// make define a level, so on count-only data where the block is read only by a Gaussian
+/// prediction the refusal advises reading it in an endpoint expression rather than ending
+/// on the cannot-estimate sentence. The pair straddles the gate: the same data without the
+/// count endpoint (its records then sit on a CMT nothing scores) gets the cannot-estimate
+/// sentence and no advice.
+#[test]
+fn count_records_on_a_count_endpoint_are_level_capable() {
+    let base = reader_model(Reader::NonDefiner);
+    let with_count = format!("{base}[count_model]\n  cmt = 4\n  lambda = 2.0\n");
+    let message = |text: &str| {
+        let mut parsed = parse_full_model(text).unwrap();
+        let mut pop = records_population(Kinds { discrete: false, events: false, counts: true });
+        crate::levels::bind_theta_levels_diag(&mut parsed, text, &mut pop)
+            .expect_err("no level")
+            .message
+    };
+    let m = message(&with_count);
+    assert!(m.contains(BARE_ADVICE), "{m}");
+    assert!(m.contains(BARE_WHY_GAUSSIAN), "{m}");
+    assert!(!m.contains(BARE_NO_DEFINER_DATA), "{m}");
+    assert!(m.contains(COUNT_CLAUSE), "{m}");
+    let m = message(&base);
+    assert!(!m.contains(BARE_ADVICE), "{m}");
+    assert!(m.contains(BARE_NO_DEFINER_DATA), "{m}");
+}
+
+/// [`BINARY`] as a `[count_model]`: the same block and study η, read in the log mean (the
+/// fixture's 0/1 DVs are valid counts).
+fn count_model_text() -> String {
+    BINARY.replace(
+        "[binary_model]\n  cmt   = 1\n  logit = TVL + PLACEBO + ETA_S + EMAX * TRT",
+        "[count_model]\n  cmt        = 1\n  type       = negbin\n  log_lambda = TVL + PLACEBO + ETA_S + EMAX * TRT\n  r          = exp(EMAX)",
+    )
+}
+
+/// `contrast = auto` sees the study η a `[count_model]` mean reads beside the block, as
+/// for a binary predictor (#2877 review round 5): the block absorbs it, so auto resolves
+/// to the within-study contrast, not a global sum-to-zero.
+///
+/// Mutations: leave the count expressions out of the coupling walk's readouts and auto
+/// resolves to a global sum-to-zero; leave them out of the scale-share walk and the block
+/// shares no expression with the η.
+#[test]
+fn auto_sees_the_eta_the_count_mean_reads_with_the_block() {
+    let text = count_model_text().replace(", contrast = sum_to_zero_within", "");
+    assert!(text.contains("[count_model]") && !text.contains("[binary_model]"));
+    let (parsed, _) = bound(&text, &csv(&[0, 4, 8], true)).unwrap_or_else(|e| panic!("{e}"));
+    let decl = &parsed.model.theta_blocks().level_blocks()[0];
+    assert_eq!(decl.contrast(), LevelContrast::SumToZeroWithin);
+    assert!(
+        decl.shares_scale_with_eta(),
+        "the count mean reads the block and the η in one expression"
+    );
+}
+
+/// The identifiability refusal names the count expression where the block meets the
+/// random effect — the mean, or the size `r` — not `y` and not a binary predictor.
+///
+/// Mutations: give count expressions the binary label, or swap the mean and size labels,
+/// and one of the two messages names the wrong expression.
+#[test]
+fn the_share_site_names_the_count_expression() {
+    let text = count_model_text()
+        .replace("PLACEBO[STUDY, TIME, contrast = sum_to_zero_within]", "PLACEBO[STUDY]");
+    let err = bound(&text, &csv(&[0, 4], true)).err().expect("not identified");
+    assert!(err.contains("the `[count_model]` mean reads this block and a random effect"), "{err}");
+    assert!(!err.contains("the `y` readout"), "{err}");
+    assert!(!err.contains("[binary_model]"), "{err}");
+    assert!(!err.contains("size `r`"), "{err}");
+
+    // The block and the η met in the size instead.
+    let size = text
+        .replace("log_lambda = TVL + PLACEBO + ETA_S + EMAX * TRT", "log_lambda = TVL + EMAX * TRT")
+        .replace("r          = exp(EMAX)", "r          = exp(PLACEBO + ETA_S)");
+    let err = bound(&size, &csv(&[0, 4], true)).err().expect("not identified");
+    assert!(
+        err.contains("the `[count_model]` size `r` reads this block and a random effect"),
+        "{err}"
+    );
+    assert!(!err.contains("`[count_model]` mean"), "{err}");
 }

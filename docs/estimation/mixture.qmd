@@ -1,6 +1,6 @@
 ---
 pagetitle: "Mixture models in ferx"
-description-meta: "Fit latent subpopulation mixture models with FOCEI, SAEM, and Bayesian methods in the ferx NLME engine."
+description-meta: "Fit latent subpopulation mixture models with FOCEI, Laplace, AGQ, SAEM, and Bayesian methods in the ferx NLME engine."
 ---
 
 # Mixture Models
@@ -54,7 +54,7 @@ a softmax (reference class $K$ has logit 0), while `p(k)` is used as the
 probability directly and the class weights are renormalised to sum to one. A
 constant `p(1) = 0.3` is therefore identical to `logit(1) = \ln(0.3/0.7)`. The
 outer gradient is analytic for both forms: the softmax (`logit`) or clamp-and-renormalise
-(`p(k)`) map is differentiated exactly, so neither form takes a finite-difference gradient.
+(`p(k)`) map is differentiated exactly when the analytic mixture gradient runs.
 
 ## Objective
 
@@ -75,12 +75,54 @@ $$
 `nll_ik` is the ordinary per-subject FOCE/FOCEI negative log-likelihood evaluated
 with class-$k$ parameters and a **separate empirical Bayes solve per
 (subject × class)**. The mixing-logit coefficients are ordinary thetas and any
-per-class $\Omega$/$\Sigma$ are estimated jointly. Estimation defaults to the
-derivative-free BOBYQA outer optimizer; an analytic posterior-weighted outer
-gradient is available — exact also under IOV and with a block (correlated) $\Omega$ — so a
-user-selected NLopt gradient optimizer (SLSQP / L-BFGS / MMA) is honoured, with an automatic
-finite-difference fallback for subjects outside analytic scope. `MIXNUM`-branched typical
-values are in scope.
+per-class $\Omega$/$\Sigma$ are estimated jointly. Estimation defaults
+to NLopt L-BFGS on the analytic posterior-weighted outer gradient — exact also under IOV
+and with a block (correlated) $\Omega$ — like a single population; an explicit `bobyqa`
+or another NLopt optimizer (SLSQP / MMA) is honoured. A subject outside
+analytic scope is salvaged on its own: the other subjects keep their exact gradient, and only
+that subject's per-class terms are finite-differenced, re-solving its class modes at each
+probe. Such a subject is named in the "could not be given the exact analytic outer gradient"
+warning, as for a single population (#2906). `MIXNUM`-branched typical values are in scope.
+
+
+### Laplace and AGQ {#laplace-and-agq}
+
+`method = laplace`, and `method = focei` with `n_agq > 1`, fit a mixture too. The class
+objective $\mathrm{nll}_{ik}$ is then the single-population quadrature objective
+([Laplace and AGQ](agq.qmd)) evaluated with class-$k$ parameters at the class's own mode
+and on the class's own grid (the Hessian that scales the grid is class $k$'s, exact for
+Laplace and Gauss-Newton for FOCEI quadrature), instead of the FOCE/FOCEI marginal; the
+log-sum-exp over classes is unchanged. Under IOV the class mode is the stacked
+$[\hat\eta, \hat\kappa]$, as for a single population. The outer gradient, the
+covariance R-matrix and the score cross-product $S$ have exact routes for the same objective.
+For the outer gradient, a (subject $\times$ class) term the adjoint declines at run time
+uses a reconverged finite difference, as for FOCE/FOCEI.
+A mixture of identical classes reproduces the single-population Laplace/AGQ fit.
+The FOCE and FOCEI mixture objectives are unchanged; their default optimizer is not (below).
+
+`optimizer = auto` resolves for a mixture exactly as for a single population: NLopt L-BFGS on
+the exact mixture gradient for supported FOCE, FOCEI, Laplace, and AGQ fits.
+Laplace keeps L-BFGS with `gradient = fd` and supplies a finite-difference gradient.
+An explicit `optimizer = bobyqa` is honoured. `agq_eval_only = true` is refused on a mixture
+(`E_MIXTURE_METHOD`): the evaluation-only quadrature stage scores a single population and
+would replace the mixture objective with a one-class value; an estimating `laplace` stage
+already reports the mixture objective.
+
+Cross-checked against NONMEM 7.5.1 (`$MIX NSPOP=2`, `$EST METHOD=COND LAPLACIAN INTER`,
+`$COV MATRIX=R`; `nonmem_anchor/mixture_laplace.ctl` and the Tier-2
+`tests/mixture_laplace_nonmem_anchor.rs`) on the two-class clearance fixture of
+[Validation against NONMEM](#validation-against-nonmem):
+
+| Quantity | NONMEM | ferx |
+|---|---|---|
+| OFV (without constant) | 301.772953 | 301.772952 (at NONMEM's estimate: −3.8e-7) |
+| `TVCL1` (SE) | 0.949834 (0.1039) | 0.949848 (0.1042) |
+| `TVCL2` (SE) | 2.81952 (0.2533) | 2.81959 (0.2515) |
+| `V` (SE) | 10.0110 (0.1868) | 10.0110 (0.1867) |
+| `p(1)` (SE, delta-method) | 0.470531 (0.1021) | 0.470538 (0.1021) |
+
+The SEs are ferx's exact R and NONMEM's finite-difference R, evaluated at NONMEM's estimate;
+they agree to < 1 %, with `TVCL2` the largest gap, as under FOCEI below.
 
 ## Output
 
@@ -95,7 +137,16 @@ NONMEM reserved variables:
 A `ferx model.ferx --simulate` run adds a third: **`MIXNUM`**, the class each subject
 was *simulated* under (1-based), written before `MIXEST`. It is the generating class,
 so on a simulated dataset it is the truth `MIXEST` can be checked against. Data read
-from a file has no `MIXNUM` column.
+from a file has no `MIXNUM` column unless `[output]` asks for one.
+
+Listing `MIXNUM` in `[output]` writes the class, as NONMEM's `$TABLE MIXNUM` does and
+as `MIXNUM` means in every expression: the simulated class where the data were drawn
+under one, the fitted `MIXEST` otherwise, on every row of the subject — binary and
+time-to-event rows included. It is never a data column that happens to be called
+`MIXNUM` (no expression can read such a column either); with one present, `fit()` and
+`ferx check` warn `W_OUTPUT_MIXNUM_IS_CLASS`, so rename the column to table it. On a
+simulated dataset the requested column replaces the generating-class column rather than
+sitting beside it under the same name (#2784).
 
 Every other per-subject diagnostic is evaluated **in that subject's `MIXEST`
 class**: the reported $\hat\eta$ are the winning class's EBEs, and `IPRED`,
@@ -103,6 +154,50 @@ class**: the reported $\hat\eta$ are the winning class's EBEs, and `IPRED`,
 that branches on `MIXNUM` are all computed with `MIXNUM` set to that class. So a
 subject the fit assigns to class 2 gets class-2 typical values throughout its
 sdtab row, not the class-1 default.
+
+### Merged or empty classes
+
+A mixture objective has local optima where fewer than `nsub` classes are in use.
+Two classes can end up describing the same subpopulation, or one class can end up
+holding nobody. After every mixture fit, ferx checks the final evaluation for both
+and warns `W_MIXTURE_MERGED_CLASSES`, naming each pair or class it finds (#2907):
+
+- **Merged pair.** Both classes carry posterior mass, and no subject's data favours
+  one over the other by more than 1 log-likelihood unit:
+  $\max_i |\text{nll}_{ia} - \text{nll}_{ib}| < 1$. That is how far each subject's
+  posterior class odds moved from its prior odds,
+  $\ln(\text{PMIX}_{ia}/\text{PMIX}_{ib}) - \ln(p_{ia}/p_{ib})$. It is computed from
+  the class objectives, not rebuilt from $\text{PMIX}$, so a subject that a third class
+  dominates so strongly that both posteriors underflow to 0 still counts. The test is
+  on the objective, not on the parameters, so it also catches classes that are equal
+  but written two different ways.
+- **Empty class.** No subject's posterior probability of the class reaches 0.01.
+
+The thresholds were measured on `tests/nonmem/mixture_iv.csv` with Ω and Σ
+estimated. Started from the near-symmetric clearances 1.70 / 1.701, FOCEI with L-BFGS
+ends in a collapsed optimum (OFV 310.02, class clearances 1.73 / 1.74, ω_CL 0.35, which
+absorbs the bimodality). There the largest factor is 0.009. At the two-class optimum (OFV 299.86)
+it is 15.05, and at the NONMEM-matching optima of the Ω/Σ-fixed fixture and of
+`mixture_iv_iov.csv` (301.58, 470.81) it is 11.45 and 19.29. A mixing logit held at
+−9 leaves class 1 with a largest posterior of 3e-4, which is reported empty.
+
+The warning does not change the fit. A start with near-identical classes is a
+near-symmetric point of the objective, where the gradient barely separates the classes
+and the fit can settle on a saddle (at the collapsed optimum above the exact
+R-matrix has one negative eigenvalue, $-0.04$ against a largest of $5.5\times10^{3}$,
+while at the two-class optimum it is positive definite).
+With exactly symmetric starts in exchangeable classes, the derivative in the direction that
+separates the classes is zero. Give the classes distinct starting values to keep using
+L-BFGS. If the warning fires, move the class starts further apart and compare the objectives:
+on the fixture above, a start of 1.2 / 2.5 reaches 299.86 under the default L-BFGS.
+Since its verification leg leaves the collapsed saddle (#2837), the default L-BFGS
+reaches 299.86 under FOCEI from nine starts with class clearances 0.005 to 0.20 apart
+(1.705 / 1.71 to 1.60 / 1.80), and 300.16 under `n_agq = 3` from 1.70 / 1.71. From
+1.70 / 1.701, 0.001 apart, it still collapses, under FOCEI (310.02) and under `n_agq = 3`
+(310.73). `optimizer = bobyqa` reached the two-class optimum from every start probed,
+1.70 / 1.701 included (299.86 under FOCEI, 300.16 under `n_agq = 3`), so it is a second
+check once the warning fires. A few starts on one dataset do not make it a guarantee, so
+compare the objectives either way.
 
 ## Validation against NONMEM
 
@@ -129,7 +224,7 @@ assignment is identical for every subject.
 
 A mixture fit runs the covariance step like any other fit: the Hessian is built on the
 **mixture** objective (the K-fold log-sum-exp above) — an exact analytic R matrix under
-FOCE/FOCEI, the finite-difference stencil under Laplace/AGQ — and
+FOCE, FOCEI, Laplace and AGQ — and
 the standard errors are $\sqrt{\operatorname{diag}(R^{-1})}$. The mixing-fraction
 SE is reported on the scale the mixing form is written in — the coefficients of a
 `logit(k) = …` form carry a logit-scale SE, a `p(k) = …` probability an SE
@@ -152,6 +247,40 @@ All four agree to **< 1 %**. The `p(1)` row compares NONMEM's direct
 $P(1)=\theta_4$ SE to ferx's logit-scale SE mapped through
 $\operatorname{SE}(p) = p(1-p)\operatorname{SE}(\text{logit})$.
 
+#### Per-class overrides
+
+An `omega(k)` / `sigma(k)` override is an estimated coordinate like any other, and
+since #2833 it is reported with its estimate, SE and %RSE in the console, the fit
+YAML's `mixture_overrides:` section and `parameter_table`, named `<base>_MIX<k>`
+(see [Mixture per-class overrides](../output.qmd#mixture-overrides)). Each override
+packs the log of its class SD, so its SE is put on the reported scale by the delta
+method: $\operatorname{SE}(\omega^2_k) = 2\,\omega^2_k\,\operatorname{SE}(\ln \omega_k)$
+for an Ω override (exact because an Ω override is accepted on a diagonal base only)
+and $\operatorname{SE}(\sigma_k) = \sigma_k\,\operatorname{SE}(\ln \sigma_k)$ for a σ
+override.
+
+Cross-checked against NONMEM at ferx's FOCEI estimate on a 2-class, 80-subject
+population with both overrides interior (`nonmem_anchor/mix_override_se.ctl`: each
+override is a second `ETA` / `EPS` used only for `MIXNUM.EQ.2`, `$EST MAXEVAL=0`,
+`$COV MATRIX=R SIGL=8`). OFVs agree to 9e-8; NONMEM's σ SEs are converted from the
+variance by $\operatorname{SE}(\sigma^2)/2\sigma$:
+
+| SE | NONMEM (`SIGL=8`) | ferx (analytic R) | relative gap |
+|---|---|---|---|
+| `TVCL1` | 0.0536804 | 0.0536807 | 6.2e-6 |
+| `TVCL2` | 0.246881 | 0.246863 | 7.2e-5 |
+| `TVV` | 0.0772119 | 0.0772116 | 4.2e-6 |
+| `MIXL` | 0.263654 | 0.263651 | 9.8e-6 |
+| `ETA_CL` | 0.0168770 | 0.0168769 | 1.1e-6 |
+| `EPS` | 0.00583841 | 0.00583828 | 2.2e-5 |
+| **`ETA_CL_MIX2`** | 0.0649761 | 0.0649758 | 3.8e-6 |
+| **`EPS_MIX2`** | 0.0106680 | 0.0106675 | 4.1e-5 |
+
+`SIGL=8` matters here. At `SIGL=12` NONMEM's own finite-difference step moves
+`TVCL2` by 1 % and `EPS_MIX2` by 0.66 %, at `SIGL=14` `TVCL2` by 9 %, while ferx's
+analytic and finite-difference R agree with each other and with `SIGL=8`.
+`tests/mixture_override_se_nonmem_anchor.rs` pins each SE against its own bound.
+
 #### The `s` and `rsr` estimators
 
 `covariance_method = s` (`S⁻¹`) and `rsr` (`R⁻¹SR⁻¹`) need a per-subject score
@@ -166,83 +295,40 @@ $$
 where $w_{ik}$ is the subject's posterior class probability (the `PMIX` column) and
 each class's $\partial\,\mathrm{nll}_{ik}/\partial x$ is the ordinary FOCE/FOCEI
 subject score taken under that class — its typical values, its Ω/Σ overrides, and
-its own η̂ (and κ̂ under IOV). As for a single-population fit, η̂ is held at its
-value at the estimates (a fixed-mode score), so every class-specific θ and every
-mixing coefficient gets its own non-zero score column.
+its own η̂ (and κ̂ under IOV). As for a single-population fit, it is the total
+derivative of the class objective, η̂ re-estimated at every parameter value
+([#2974](https://github.com/FeRx-NLME/ferx-core/issues/2974)), so every
+class-specific θ and every mixing coefficient gets its own non-zero score column.
 
 Before #1956 the mixture score was taken from the single-population objective
 under class 1 only. The class-2 θ and the mixing-fraction columns of `S` were then
 exactly zero, so `s` was refused as singular and `rsr` reported wrong SEs for
-every parameter. At the NONMEM finals of `tests/nonmem/mixture_iv_cov.ctl`
-(evaluation-only, measured on macOS arm64), ferx now reports:
+every parameter.
 
-| SE | `r` | `s` | `rsr` |
+##### Against NONMEM
+
+At the NONMEM finals of `tests/nonmem/mixture_iv_cov.ctl` (evaluation-only,
+`MAXEVAL=0`, `tests/nonmem/mixture_iv_cov_{s,rsr,r0}.ctl`, NONMEM 7.5.1):
+
+| SE | NONMEM `MATRIX=S` | ferx `s` | ferx `s` before #2974 |
 |---|---|---|---|
-| `TVCL1` | 0.1058 | 0.1340 | 0.0874 |
-| `TVCL2` | 0.2543 | 0.2521 | 0.3044 |
-| `V` | 0.1861 | 0.2119 | 0.1704 |
-| `p(1)` | 0.1026 | 0.1226 | 0.1142 |
+| `TVCL1` | 0.13238 | 0.13237 | 0.13403 |
+| `TVCL2` | 0.29366 | 0.29366 | 0.25211 |
+| `V` | 0.21364 | 0.21364 | 0.21193 |
+| `p(1)` | 0.10881 | 0.10881 | 0.12260 |
 
-##### Against NONMEM: a different score convention
-
-NONMEM 7.5.1 at the same point (`MAXEVAL=0`,
-`tests/nonmem/mixture_iv_cov_{s,rsr,r0}.ctl`) gives:
-
-| SE | `MATRIX=R` | `MATRIX=S` | default ($R^{-1}SR^{-1}$) |
-|---|---|---|---|
-| `TVCL1` | 0.1053 | 0.1324 | 0.0847 |
-| `TVCL2` | 0.2542 | 0.2937 | 0.2241 |
-| `V` | 0.1861 | 0.2136 | 0.1687 |
-| `p(1)` | 0.1025 | 0.1088 | 0.1012 |
-
-`r` agrees to 0.45 % (`TVCL1`; the other three to 0.05 %), but `s` differs by up
-to 14 % (`TVCL2`) and `rsr` by up to 36 %. That is not a mixture defect. The two
-engines differentiate different objectives: NONMEM's score is the *total*
-derivative of $-2\log L_i$, with η̂ re-estimated at every perturbed parameter
-vector, while ferx holds η̂ and its prediction Jacobian at the estimates — for a
-mixture and for a single-population fit alike.
-
-`tests/nonmem/mixture_iv_cov_score_oracle.py` settles which is which. It computes
-each subject's FOCEI $-2\log L_i$ in closed form, outside both engines (it
-reproduces NONMEM's objective, 301.582018, to 4e-8), and forms $S$ from central
-differences under each convention:
-
-| `s` SE | NONMEM | oracle, η̂ re-estimated | oracle, η̂ held | ferx |
-|---|---|---|---|---|
-| `TVCL1` | 0.13238 | 0.13237 | 0.13403 | 0.13403 |
-| `TVCL2` | 0.29366 | 0.29366 | 0.25211 | 0.25211 |
-| `V` | 0.21364 | 0.21364 | 0.21193 | 0.21193 |
-| `p(1)` | 0.10881 | 0.10881 | 0.12260 | 0.12260 |
-
-Each engine matches its own column to better than 4e-6. The same split appears
-with no mixture at all. On the single-population twin of this model
-(`tests/nonmem/single_iv_cov_{s,rsr,r0}`: $CL = TVCL\,e^{\eta}$, same data,
-NONMEM 7.5.1 at OBJ 350.266132), $\operatorname{SE}(TVCL)$ is:
-
-| `TVCL` SE | NONMEM | oracle, η̂ re-estimated | oracle, η̂ held | ferx |
-|---|---|---|---|---|
-| `r` | 0.10068 | 0.10060 | — | 0.10060 |
-| `s` | 0.05379 | 0.05379 | 0.06262 | 0.06262 |
-| `rsr` | 0.18892 | 0.18865 | 0.16537 | 0.16537 |
-
-So the gap is 16 % on `s` and 12 % on `rsr`, while `r` agrees to 0.07 %.
-
-More subjects do not close it, because the held score is biased. At the MLE
-the total score sums to zero over subjects; the held one does not. Holding η̂
-is exact for the conditional part of $-2\log L_i$, which is stationary in η at
-the mode, but it drops the dependence of the FOCEI $\log|\tilde H|$ term on η̂
-and on the prediction Jacobian. On the twin, the re-estimated
-$\sum_i g_i$ on `TVCL` is $-4\times10^{-4}$ and the held one 33.2: every
-subject's score shifts by 1.105 on average (sd 0.669), against a mean $|g_i|$
-of 3.05. On the mixture, $\sum_i g_i$ on `TVCL2` is $3\times10^{-4}$
-re-estimated and 16.2 held. Replicating the subjects scales $\sum_i g_i$, $S$
-and $R$ alike, so the SE ratios do not move. The oracle prints these sums on
-every run.
-
-Until ferx's score carries the EBE response (#1817), expect `s` and `rsr` to
-differ from NONMEM's on any FOCE/FOCEI model, by an amount that depends on the
-model rather than on the number of subjects. `tests/mixture_cov_s_nonmem.rs`
-pins both halves, for the mixture and for its twin.
+`tests/nonmem/mixture_iv_cov_score_oracle.py` computes each subject's FOCEI
+$-2\log L_i$ in closed form, outside both engines (it reproduces NONMEM's
+objective, 301.582018, to 4e-8), and forms $S$ from central differences with η̂
+re-estimated at every point, NONMEM's convention and ferx's. Before #2974 ferx held
+η̂ and its prediction Jacobian at the estimates. That score is biased: at the MLE the
+total score sums to zero over subjects and the held one does not (on `TVCL2`,
+$3\times10^{-4}$ against 16.2), so the gap, 14 % on `s` and 36 % on `rsr`, did not
+shrink with more subjects. The one-population twin of this model
+(`tests/nonmem/single_iv_cov_{s,rsr,r0}`) shows the same. `tests/mixture_cov_s_nonmem.rs`
+pins ferx's `s` and `rsr` against NONMEM and the oracle for the mixture and its twin:
+`s` agrees with NONMEM's `MATRIX=S` to 3.9e-6 (NONMEM prints six figures) and with
+the oracle to 1.3e-8.
 
 ## Inter-occasion variability under a mixture
 
@@ -344,9 +430,10 @@ from the K-fold mixture marginal at the SAEM optimum, exactly as for FOCEI.
 Per-class **σ** overrides (`sigma(k)`) are the one piece not yet re-estimated
 under SAEM — they are held at their initial values (with a warning), and every
 class-`k` subject is *scored* under that held σ, so the free base σ is estimated
-only from the classes that actually share it. Being held, the overrides report a
-standard error of 0, as `FIX`ed parameters do; route the model to FOCEI if they
-must be fit. HMC and the conditional-distribution pass are disabled for a mixture
+only from the classes that actually share it. Being held, the overrides are reported
+as fixed, as `FIX`ed parameters are: `[FIX]` with SE `---` in the console and the
+parameter table, `fixed: true` in the YAML (#2833). Route the model to FOCEI if
+they must be fit. HMC and the conditional-distribution pass are disabled for a mixture
 (they are class-unaware); the MH E-step is used.
 
 Two further SAEM-specific rules follow from the separated M-step:
@@ -480,9 +567,14 @@ objective-evaluation pass, Ω/Σ FIXed:
 One SAEM run is one chain's draw, so ferx is anchored on the mean over ten
 seeds, compared with NONMEM's exact-likelihood IMPMAP estimate. The mean agrees
 to 0.6 % on `V` and 0.15 % on the clearances, and the 40-seed spread is 0.7 %
-(`TVCL1`), 0.45 % (`TVCL2`) and 0.9 % (`V`) per run. ferx reports the FOCEI-type
-mixture marginal as the SAEM OFV: 301.90 against NONMEM's FOCEI minimum of
-301.58, which it sits above because the estimate is the exact-likelihood MLE.
+(`TVCL1`), 0.45 % (`TVCL2`) and 0.9 % (`V`) per run. With `saem_ofv = focei` ferx reports
+the FOCEI-type mixture marginal as the SAEM OFV: 301.90 against NONMEM's FOCEI minimum of
+301.58, which it sits above because the estimate is the exact-likelihood MLE. A mixture has no NONMEM-anchored SAEM objective, so by default
+(`saem_ofv = saem` falls back to `imp` here with a warning, as does an explicit `saem_ofv = imp` without one) the SAEM `ofv` is the class-marginal importance-sampled
+`−2 log L`, the number NONMEM's `METHOD=IMP EONLY=1` pass reports (300.87 on this model;
+ferx's chained `[saem, imp]` evaluation is pinned to it in
+`tests/mixture_nonmem.rs::imp_mixture_marginal_matches_nonmem`), and the FOCEI value is kept
+as `saem_objective.foce_ofv`.
 Covariate-dependent mixing under SAEM is exercised end-to-end in
 `tests/mixture_nonmem.rs`.
 

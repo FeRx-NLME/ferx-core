@@ -3,26 +3,21 @@
 //! (prediction) and [`Dual2`](super::dual2::Dual2) (exact PK-parameter
 //! sensitivities). Mirrors [`crate::pk::three_compartment`]; only the central-
 //! compartment concentration is needed for the likelihood. The macro-rate cubic
-//! is solved by the same trigonometric (Vieta) method, which is why the dual
-//! number needs `cos`/`acos` (see [`super::num::PkNum`]).
+//! starts from the trigonometric solution on the values and is polished in the
+//! number type (`macro_rates_three_cpt_g`).
 // PK closed forms carry many positional params (dose descriptors + 6 PK params);
 // the wide signatures are inherent, not a smell.
 #![allow(clippy::too_many_arguments)]
 
-use super::num::PkNum;
+use super::num::{bateman, bateman_ss, ss_factor, PkNum};
+use super::one_cpt::{modal_sum, mode_infusion, mode_infusion_ss};
 use crate::types::DoseEvent;
 
-/// Macro-rate constants `(α, β, γ, k21, k31)` with `α > β > γ > 0`, via the
-/// trigonometric solution of the disposition cubic. Branches on `.val()` only,
-/// so the dual derivatives flow through the selected roots unchanged.
+/// Macro-rate constants `(α, β, γ, k21, k31)` with `α ≥ β ≥ γ ≥ 0`: the roots of the
+/// disposition cubic, ordered by construction (no sort), with exact jets of every order.
 #[allow(clippy::many_single_char_names)]
 pub(crate) fn macro_rates_three_cpt_g<T: PkNum>(
-    cl: T,
-    v1: T,
-    q2: T,
-    v2: T,
-    q3: T,
-    v3: T,
+    cl: T, v1: T, q2: T, v2: T, q3: T, v3: T,
 ) -> (T, T, T, T, T) {
     let k10 = cl / v1;
     let k12 = q2 / v1;
@@ -35,54 +30,45 @@ pub(crate) fn macro_rates_three_cpt_g<T: PkNum>(
     let s1 = k10 * k21 + k10 * k31 + k21 * k31 + k12 * k31 + k13 * k21;
     let s0 = k10 * k21 * k31;
 
-    // Depress the cubic: lambda = x + s2/3.
-    let third = T::from_f64(1.0 / 3.0);
-    let h = s2 * third;
-    let p = s1 - s2 * s2 * third;
-    let q = s1 * s2 * third - s2 * s2 * s2 * T::from_f64(2.0 / 27.0) - s0;
-
-    // Guard p = 0 (matches production `p.min(-1e-30)`); inactive for valid PK.
-    let p_safe = if p.val() < -1e-30 {
-        p
-    } else {
-        T::from_f64(-1e-30)
+    // Each root is polished in `T` by three Newton steps on the cubic from a start computed on
+    // the values (`value_only`): from a jet-free start each step doubles the orders its jets are
+    // exact to (1, 3, 7 — past every type's 4), and the value converges with them. So no jet
+    // flows through `acos` (unbounded as two roots meet) or a discriminant's square root (which
+    // cancels as they do); each root's jets are the implicit function's, `−∂P/∂θ / P'(λ)`.
+    let newton = |x0: T| {
+        (0..3).fold(x0, |x, _| {
+            let f = ((x - s2) * x + s1) * x - s0;
+            let df = (T::from_f64(3.0) * x - T::from_f64(2.0) * s2) * x + s1;
+            x - f / df
+        })
     };
+    let (c2, c1, c0) = (s2.value_only(), s1.value_only(), s0.value_only());
+    let third = T::from_f64(1.0 / 3.0);
+    let h = c2 * third;
+    let p = c1 - c2 * c2 * third;
+    let q = c1 * c2 * third - c2 * c2 * c2 * T::from_f64(2.0 / 27.0) - c0;
+    // Guard p = 0 (a triple root; inactive for valid PK) and the rounding of `arg` past ±1:
+    // the start only, which the Newton steps then converge from.
+    let p_safe =
+        if p.br_cmp_c(crate::sens::num::BranchCmp::Lt, -1e-30) { p } else { T::from_f64(-1e-30) };
     let m = (-(p_safe * third)).sqrt() * T::from_f64(2.0);
-    // arg = 3q / (p_safe·m), clamped to [-1, 1] (identity in the interior).
     let arg_raw = (q * T::from_f64(3.0)) / (p_safe * m);
-    let arg = if arg_raw.val() > 1.0 {
+    let arg = if arg_raw.br_cmp_c(crate::sens::num::BranchCmp::Gt, 1.0) {
         T::from_f64(1.0)
-    } else if arg_raw.val() < -1.0 {
+    } else if arg_raw.br_cmp_c(crate::sens::num::BranchCmp::Lt, -1.0) {
         T::from_f64(-1.0)
     } else {
         arg_raw
     };
-    let phi = arg.acos() * third;
-
-    let pi_2_3 = 2.0 * std::f64::consts::FRAC_PI_3;
-    let lambda0 = m * phi.cos() + h;
-    let lambda1 = m * (phi - T::from_f64(pi_2_3)).cos() + h;
-    let lambda2 = m * (phi - T::from_f64(2.0 * pi_2_3)).cos() + h;
-
-    // Sort by value: alpha > beta > gamma. The concentration is symmetric under
-    // root permutation, so selecting the dual by `.val()` is exact at distinct
-    // roots (the sort is locally constant there).
-    let (l0v, l1v, l2v) = (lambda0.val(), lambda1.val(), lambda2.val());
-    let alpha = if l0v >= l1v && l0v >= l2v {
-        lambda0
-    } else if l1v >= l2v {
-        lambda1
-    } else {
-        lambda2
-    };
-    let gamma = if l0v <= l1v && l0v <= l2v {
-        lambda0
-    } else if l1v <= l2v {
-        lambda1
-    } else {
-        lambda2
-    };
-    let beta = s2 - alpha - gamma;
+    // `α`: φ ∈ [0, π/3] makes `m·cos φ + h` the largest of the three roots.
+    let alpha = newton(m * (arg.acos() * third).cos() + h);
+    // `β`: the larger root of the deflated quadratic `λ² − (β+γ)·λ + βγ` (`βγ = s0/α`,
+    // `β + γ = (s1 − βγ)/α`), a sum of positives; `γ = s0/(αβ)` by Vieta, so the slow
+    // terminal root does not cancel.
+    let a0 = alpha.value_only();
+    let bg0 = c0 / a0;
+    let beta = newton(crate::sens::two_cpt::quadratic_roots((c1 - bg0) / a0, bg0).0);
+    let gamma = s0 / (alpha * beta);
 
     (alpha, beta, gamma, k21, k31)
 }
@@ -107,31 +93,29 @@ pub(crate) struct ThreeCpt<T> {
 impl<T: PkNum> ThreeCpt<T> {
     pub(crate) fn new(cl: T, v1: T, q2: T, v2: T, q3: T, v3: T) -> Self {
         let (alpha, beta, gamma, k21, k31) = macro_rates_three_cpt_g(cl, v1, q2, v2, q3, v3);
-        Self {
-            cl,
-            v1,
-            v2,
-            v3,
-            alpha,
-            beta,
-            gamma,
-            k21,
-            k31,
+        Self { cl, v1, v2, v3, alpha, beta, gamma, k21, k31 }
+    }
+
+    /// The disposition modes `(c, λ)` of the central impulse response `(1/V1)·Σ c·e^{−λt}`,
+    /// `c_λ = (λ − k21)(λ − k31)/Π_{μ≠λ}(λ − μ)` — all `≥ 0` (the roots interlace `k21`,
+    /// `k31`), so no closed form built on them cancels. `None` at a repeated root, which needs
+    /// a zero inter-compartmental clearance (a positive one keeps the roots of the
+    /// irreducible arrowhead generator distinct).
+    pub(crate) fn modes(&self) -> Option<[(T, T); 3]> {
+        let ThreeCpt { alpha: a, beta: b, gamma: g, k21, k31, .. } = *self;
+        use crate::sens::num::BranchCmp::Le;
+        if (a - b).br_cmp_c(Le, 0.0) || (b - g).br_cmp_c(Le, 0.0) {
+            return None;
         }
+        let c = |l: T, m: T, n: T| (l - k21) * (l - k31) / ((l - m) * (l - n));
+        Some([(c(a, b, g), a), (c(b, a, g), b), (c(g, a, b), g)])
     }
 }
 
 /// 3-cpt IV bolus: `C = A·e^{−αt} + B·e^{−βt} + G·e^{−γt}`.
 #[allow(clippy::too_many_arguments)]
 pub fn three_cpt_iv_bolus_g<T: PkNum>(
-    amt: f64,
-    t: T,
-    cl: T,
-    v1: T,
-    q2: T,
-    v2: T,
-    q3: T,
-    v3: T,
+    amt: f64, t: T, cl: T, v1: T, q2: T, v2: T, q3: T, v3: T,
 ) -> T {
     three_cpt_iv_bolus_d(amt, t, &ThreeCpt::new(cl, v1, q2, v2, q3, v3))
 }
@@ -148,14 +132,7 @@ pub(crate) fn three_cpt_iv_bolus_d<T: PkNum>(amt: f64, t: T, d: &ThreeCpt<T>) ->
 /// central impulse. The single-dose path delegates here with a constant `amt`.
 #[allow(clippy::too_many_arguments)]
 pub fn three_cpt_iv_bolus_amt_g<T: PkNum>(
-    amt: T,
-    t: T,
-    cl: T,
-    v1: T,
-    q2: T,
-    v2: T,
-    q3: T,
-    v3: T,
+    amt: T, t: T, cl: T, v1: T, q2: T, v2: T, q3: T, v3: T,
 ) -> T {
     three_cpt_iv_bolus_amt_d(amt, t, &ThreeCpt::new(cl, v1, q2, v2, q3, v3))
 }
@@ -164,20 +141,9 @@ pub fn three_cpt_iv_bolus_amt_g<T: PkNum>(
 /// parameter set, not once per dose and observation).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn three_cpt_iv_bolus_amt_d<T: PkNum>(amt: T, t: T, d: &ThreeCpt<T>) -> T {
-    let ThreeCpt {
-        cl,
-        v1,
-        v2,
-        v3,
-        alpha,
-        beta,
-        gamma,
-        k21,
-        k31,
-        ..
-    } = *d;
+    let ThreeCpt { cl, v1, v2, v3, .. } = *d;
 
-    if t.val() < 0.0 {
+    if t.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) {
         return T::from_f64(0.0);
     }
     // The shared #2104 rule: degenerate → 0, `NaN` → `NaN`, ahead of this form's own
@@ -185,41 +151,22 @@ pub(crate) fn three_cpt_iv_bolus_amt_d<T: PkNum>(amt: T, t: T, d: &ThreeCpt<T>) 
     if let Some(c) = crate::sens::propagate::dose_override_g(cl, v1) {
         return c;
     }
-    if v2.val() <= 0.0 || v3.val() <= 0.0 {
+    if v2.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
+        || v3.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
+    {
         return T::from_f64(0.0);
     }
 
-    let ab = alpha - beta;
-    let ag = alpha - gamma;
-    let bg = beta - gamma;
-    // Confluent eigenvalues (any of α≈β, α≈γ, β≈γ): the spectral form carries
-    // 1/(λ_i−λ_j) residue poles, undefined at exact root coalescence. Measure-zero
-    // for physical PK params (distinct real eigenvalues); return 0 rather than the
-    // confluent limit form — a deliberate edge (PR #381, review #1).
-    if ab.val().abs() < 1e-12 || ag.val().abs() < 1e-12 || bg.val().abs() < 1e-12 {
+    let Some(m) = d.modes() else {
         return T::from_f64(0.0);
-    }
-    let d = amt / v1;
-    let a = d * (alpha - k21) * (alpha - k31) / (ab * ag);
-    let b = d * (beta - k21) * (beta - k31) / (-(ab) * bg);
-    let g = d * (gamma - k21) * (gamma - k31) / (ag * bg);
-    let tt = t;
-    a * (-(alpha * tt)).exp() + b * (-(beta * tt)).exp() + g * (-(gamma * tt)).exp()
+    };
+    (amt / v1) * modal_sum(&m, |lam| (-(lam * t)).exp())
 }
 
 /// 3-cpt constant-rate IV infusion (duration `dur`, rate `rate`).
 #[allow(clippy::too_many_arguments)]
 pub fn three_cpt_infusion_g<T: PkNum>(
-    rate: f64,
-    dur: f64,
-    amt: f64,
-    t: T,
-    cl: T,
-    v1: T,
-    q2: T,
-    v2: T,
-    q3: T,
-    v3: T,
+    rate: f64, dur: f64, amt: f64, t: T, cl: T, v1: T, q2: T, v2: T, q3: T, v3: T,
 ) -> T {
     three_cpt_infusion_d(rate, dur, amt, t, &ThreeCpt::new(cl, v1, q2, v2, q3, v3))
 }
@@ -228,26 +175,11 @@ pub fn three_cpt_infusion_g<T: PkNum>(
 /// parameter set, not once per dose and observation).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn three_cpt_infusion_d<T: PkNum>(
-    rate: f64,
-    dur: f64,
-    amt: f64,
-    t: T,
-    d: &ThreeCpt<T>,
+    rate: f64, dur: f64, amt: f64, t: T, d: &ThreeCpt<T>,
 ) -> T {
-    let ThreeCpt {
-        cl,
-        v1,
-        v2,
-        v3,
-        alpha,
-        beta,
-        gamma,
-        k21,
-        k31,
-        ..
-    } = *d;
+    let ThreeCpt { cl, v1, v2, v3, .. } = *d;
 
-    if t.val() < 0.0 {
+    if t.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) {
         return T::from_f64(0.0);
     }
     // The shared #2104 rule: degenerate → 0, `NaN` → `NaN`, ahead of this form's own
@@ -255,58 +187,27 @@ pub(crate) fn three_cpt_infusion_d<T: PkNum>(
     if let Some(c) = crate::sens::propagate::dose_override_g(cl, v1) {
         return c;
     }
-    if v2.val() <= 0.0 || v3.val() <= 0.0 {
+    if v2.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
+        || v3.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
+    {
         return T::from_f64(0.0);
     }
     if dur <= 0.0 {
         return three_cpt_iv_bolus_d(amt, t, d);
     }
 
-    let ab = alpha - beta;
-    let ag = alpha - gamma;
-    let bg = beta - gamma;
-    if ab.val().abs() < 1e-12
-        || ag.val().abs() < 1e-12
-        || bg.val().abs() < 1e-12
-        || alpha.val().abs() < 1e-12
-        || beta.val().abs() < 1e-12
-        || gamma.val().abs() < 1e-12
-    {
+    let Some(m) = d.modes() else {
         return T::from_f64(0.0);
-    }
-    let rv = T::from_f64(rate) / v1;
-    let a_coeff = rv * (alpha - k21) * (alpha - k31) / (ab * ag * alpha);
-    let b_coeff = rv * (beta - k21) * (beta - k31) / (-(ab) * bg * beta);
-    let g_coeff = rv * (gamma - k21) * (gamma - k31) / (ag * bg * gamma);
-    let one = T::from_f64(1.0);
-    let dd = T::from_f64(dur);
-    if t.val() <= dur {
-        let tt = t;
-        a_coeff * (one - (-(alpha * tt)).exp())
-            + b_coeff * (one - (-(beta * tt)).exp())
-            + g_coeff * (one - (-(gamma * tt)).exp())
-    } else {
-        let dt = t - dd;
-        a_coeff * (one - (-(alpha * dd)).exp()) * (-(alpha * dt)).exp()
-            + b_coeff * (one - (-(beta * dd)).exp()) * (-(beta * dt)).exp()
-            + g_coeff * (one - (-(gamma * dd)).exp()) * (-(gamma * dt)).exp()
-    }
+    };
+    let (rv, dd) = (T::from_f64(rate) / v1, T::from_f64(dur));
+    modal_sum(&m, |lam| mode_infusion(lam, rv, dd, t))
 }
 
-/// 3-cpt oral (first-order absorption), with per-eigenvalue `ka ≈ λ` L'Hôpital
-/// limits in the Bateman function.
+/// 3-cpt oral (first-order absorption): `(F·D·KA/V1)·Σ c·B(λ, KA, t)` over the disposition
+/// modes, the Bateman function one smooth function through `KA = λ` (`bateman`).
 #[allow(clippy::too_many_arguments)]
 pub fn three_cpt_oral_g<T: PkNum>(
-    amt: f64,
-    t: T,
-    cl: T,
-    v1: T,
-    q2: T,
-    v2: T,
-    q3: T,
-    v3: T,
-    ka: T,
-    f_bio: T,
+    amt: f64, t: T, cl: T, v1: T, q2: T, v2: T, q3: T, v3: T, ka: T, f_bio: T,
 ) -> T {
     three_cpt_oral_d(amt, t, &ThreeCpt::new(cl, v1, q2, v2, q3, v3), ka, f_bio)
 }
@@ -322,16 +223,7 @@ pub(crate) fn three_cpt_oral_d<T: PkNum>(amt: f64, t: T, d: &ThreeCpt<T>, ka: T,
 /// initial-condition path passes a pre-loaded depot `A₀` as a dual with `F = 1`.
 #[allow(clippy::too_many_arguments)]
 pub fn three_cpt_oral_amt_g<T: PkNum>(
-    amt: T,
-    t: T,
-    cl: T,
-    v1: T,
-    q2: T,
-    v2: T,
-    q3: T,
-    v3: T,
-    ka: T,
-    f_bio: T,
+    amt: T, t: T, cl: T, v1: T, q2: T, v2: T, q3: T, v3: T, ka: T, f_bio: T,
 ) -> T {
     three_cpt_oral_amt_d(amt, t, &ThreeCpt::new(cl, v1, q2, v2, q3, v3), ka, f_bio)
 }
@@ -340,20 +232,9 @@ pub fn three_cpt_oral_amt_g<T: PkNum>(
 /// parameter set, not once per dose and observation).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn three_cpt_oral_amt_d<T: PkNum>(amt: T, t: T, d: &ThreeCpt<T>, ka: T, f_bio: T) -> T {
-    let ThreeCpt {
-        cl,
-        v1,
-        v2,
-        v3,
-        alpha,
-        beta,
-        gamma,
-        k21,
-        k31,
-        ..
-    } = *d;
+    let ThreeCpt { cl, v1, v2, v3, .. } = *d;
 
-    if t.val() < 0.0 {
+    if t.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) {
         return T::from_f64(0.0);
     }
     // The shared #2104 rule: degenerate → 0, `NaN` → `NaN`, ahead of this form's own
@@ -361,60 +242,23 @@ pub(crate) fn three_cpt_oral_amt_d<T: PkNum>(amt: T, t: T, d: &ThreeCpt<T>, ka: 
     if let Some(c) = crate::sens::propagate::dose_override_g(cl, v1) {
         return c;
     }
-    if v2.val() <= 0.0 || v3.val() <= 0.0 || ka.val() <= 0.0 {
+    if v2.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
+        || v3.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
+        || ka.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
+    {
         return T::from_f64(0.0);
     }
 
-    let ab = alpha - beta;
-    let ag = alpha - gamma;
-    let bg = beta - gamma;
-    // Confluent eigenvalues (any of α≈β, α≈γ, β≈γ): the spectral form carries
-    // 1/(λ_i−λ_j) residue poles, undefined at exact root coalescence. Measure-zero
-    // for physical PK params (distinct real eigenvalues); return 0 rather than the
-    // confluent limit form — a deliberate edge (PR #381, review #1).
-    if ab.val().abs() < 1e-12 || ag.val().abs() < 1e-12 || bg.val().abs() < 1e-12 {
+    let Some(m) = d.modes() else {
         return T::from_f64(0.0);
-    }
-    let coeff = f_bio * amt * ka / v1;
-    let a = (alpha - k21) * (alpha - k31) / (ab * ag);
-    let b = (beta - k21) * (beta - k31) / (-(ab) * bg);
-    let c = (gamma - k21) * (gamma - k31) / (ag * bg);
-    let tt = t;
-
-    // Bateman per eigenvalue λ with L'Hôpital limit when ka ≈ λ.
-    let bateman = |lambda: T| -> T {
-        if (ka.val() - lambda.val()).abs() < 1e-6 {
-            tt * (-(lambda * tt)).exp()
-        } else {
-            ((-(lambda * tt)).exp() - (-(ka * tt)).exp()) / (ka - lambda)
-        }
     };
-
-    coeff * (a * bateman(alpha) + b * bateman(beta) + c * bateman(gamma))
-}
-
-/// SS geometric-series factor `1/(1 − e^{−λ·ii})`.
-fn ss_coeff_g<T: PkNum>(lambda: T, ii: f64) -> T {
-    let denom = T::from_f64(1.0) - (-(lambda * T::from_f64(ii))).exp();
-    if denom.val() > 0.0 {
-        T::from_f64(1.0) / denom
-    } else {
-        T::from_f64(0.0)
-    }
+    (f_bio * amt * ka / v1) * modal_sum(&m, |lam| bateman(lam, ka, t))
 }
 
 /// 3-cpt IV bolus at steady state.
 #[allow(clippy::too_many_arguments)]
 pub fn three_cpt_iv_bolus_ss_g<T: PkNum>(
-    amt: f64,
-    t: T,
-    ii: f64,
-    cl: T,
-    v1: T,
-    q2: T,
-    v2: T,
-    q3: T,
-    v3: T,
+    amt: f64, t: T, ii: f64, cl: T, v1: T, q2: T, v2: T, q3: T, v3: T,
 ) -> T {
     three_cpt_iv_bolus_ss_d(amt, t, ii, &ThreeCpt::new(cl, v1, q2, v2, q3, v3))
 }
@@ -423,20 +267,9 @@ pub fn three_cpt_iv_bolus_ss_g<T: PkNum>(
 /// parameter set, not once per dose and observation).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn three_cpt_iv_bolus_ss_d<T: PkNum>(amt: f64, t: T, ii: f64, d: &ThreeCpt<T>) -> T {
-    let ThreeCpt {
-        cl,
-        v1,
-        v2,
-        v3,
-        alpha,
-        beta,
-        gamma,
-        k21,
-        k31,
-        ..
-    } = *d;
+    let ThreeCpt { cl, v1, v2, v3, .. } = *d;
 
-    if t.val() < 0.0 {
+    if t.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) {
         return T::from_f64(0.0);
     }
     // The shared #2104 rule: degenerate → 0, `NaN` → `NaN`, ahead of this form's own
@@ -444,80 +277,37 @@ pub(crate) fn three_cpt_iv_bolus_ss_d<T: PkNum>(amt: f64, t: T, ii: f64, d: &Thr
     if let Some(c) = crate::sens::propagate::dose_override_g(cl, v1) {
         return c;
     }
-    if v2.val() <= 0.0 || v3.val() <= 0.0 || ii <= 0.0 {
+    if v2.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
+        || v3.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
+        || ii <= 0.0
+    {
         return T::from_f64(0.0);
     }
 
-    let ab = alpha - beta;
-    let ag = alpha - gamma;
-    let bg = beta - gamma;
-    // Confluent eigenvalues (any of α≈β, α≈γ, β≈γ): the spectral form carries
-    // 1/(λ_i−λ_j) residue poles, undefined at exact root coalescence. Measure-zero
-    // for physical PK params (distinct real eigenvalues); return 0 rather than the
-    // confluent limit form — a deliberate edge (PR #381, review #1).
-    if ab.val().abs() < 1e-12 || ag.val().abs() < 1e-12 || bg.val().abs() < 1e-12 {
+    let Some(m) = d.modes() else {
         return T::from_f64(0.0);
-    }
-    let d = T::from_f64(amt) / v1;
-    let a = d * (alpha - k21) * (alpha - k31) / (ab * ag);
-    let b = d * (beta - k21) * (beta - k31) / (-(ab) * bg);
-    let g = d * (gamma - k21) * (gamma - k31) / (ag * bg);
-    let tt = t;
-    a * (-(alpha * tt)).exp() * ss_coeff_g(alpha, ii)
-        + b * (-(beta * tt)).exp() * ss_coeff_g(beta, ii)
-        + g * (-(gamma * tt)).exp() * ss_coeff_g(gamma, ii)
+    };
+    (T::from_f64(amt) / v1) * modal_sum(&m, |lam| (-(lam * t)).exp() * ss_factor(lam, ii))
 }
 
-/// 3-cpt oral at steady state, with per-eigenvalue `ka ≈ λ` L'Hôpital limits.
+/// 3-cpt oral at steady state: `(F·D·KA/V1)·Σ c·B_ss(λ, KA, t)`, smooth through `KA = λ`
+/// (`bateman_ss`).
 #[allow(clippy::too_many_arguments)]
 pub fn three_cpt_oral_ss_g<T: PkNum>(
-    amt: f64,
-    t: T,
-    ii: f64,
-    cl: T,
-    v1: T,
-    q2: T,
-    v2: T,
-    q3: T,
-    v3: T,
-    ka: T,
-    f_bio: T,
+    amt: f64, t: T, ii: f64, cl: T, v1: T, q2: T, v2: T, q3: T, v3: T, ka: T, f_bio: T,
 ) -> T {
-    three_cpt_oral_ss_d(
-        amt,
-        t,
-        ii,
-        &ThreeCpt::new(cl, v1, q2, v2, q3, v3),
-        ka,
-        f_bio,
-    )
+    three_cpt_oral_ss_d(amt, t, ii, &ThreeCpt::new(cl, v1, q2, v2, q3, v3), ka, f_bio)
 }
 
 /// [`three_cpt_oral_ss_g`] over a precomputed disposition (its macro rates computed once per
 /// parameter set, not once per dose and observation).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn three_cpt_oral_ss_d<T: PkNum>(
-    amt: f64,
-    t: T,
-    ii: f64,
-    d: &ThreeCpt<T>,
-    ka: T,
-    f_bio: T,
+    amt: f64, t: T, ii: f64, d: &ThreeCpt<T>, ka: T, f_bio: T,
 ) -> T {
-    let ThreeCpt {
-        cl,
-        v1,
-        v2,
-        v3,
-        alpha,
-        beta,
-        gamma,
-        k21,
-        k31,
-        ..
-    } = *d;
+    let ThreeCpt { cl, v1, v2, v3, .. } = *d;
 
-    if t.val() < 0.0 {
+    if t.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) {
         return T::from_f64(0.0);
     }
     // The shared #2104 rule: degenerate → 0, `NaN` → `NaN`, ahead of this form's own
@@ -525,97 +315,38 @@ pub(crate) fn three_cpt_oral_ss_d<T: PkNum>(
     if let Some(c) = crate::sens::propagate::dose_override_g(cl, v1) {
         return c;
     }
-    if v2.val() <= 0.0 || v3.val() <= 0.0 || ka.val() <= 0.0 || ii <= 0.0 {
+    if v2.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
+        || v3.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
+        || ka.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
+        || ii <= 0.0
+    {
         return T::from_f64(0.0);
     }
 
-    let ab = alpha - beta;
-    let ag = alpha - gamma;
-    let bg = beta - gamma;
-    // Confluent eigenvalues (any of α≈β, α≈γ, β≈γ): the spectral form carries
-    // 1/(λ_i−λ_j) residue poles, undefined at exact root coalescence. Measure-zero
-    // for physical PK params (distinct real eigenvalues); return 0 rather than the
-    // confluent limit form — a deliberate edge (PR #381, review #1).
-    if ab.val().abs() < 1e-12 || ag.val().abs() < 1e-12 || bg.val().abs() < 1e-12 {
+    let Some(m) = d.modes() else {
         return T::from_f64(0.0);
-    }
-    let coeff = f_bio * T::from_f64(amt) * ka / v1;
-    let a = (alpha - k21) * (alpha - k31) / (ab * ag);
-    let b = (beta - k21) * (beta - k31) / (-(ab) * bg);
-    let c = (gamma - k21) * (gamma - k31) / (ag * bg);
-    let tt = t;
-
-    // SS Bateman per eigenvalue λ, with L'Hôpital limit when ka ≈ λ:
-    //   Σ_n (τ + n·II)·e^{−λ(τ+nII)} = e^{−λτ}·[τ/(1−x) + II·x/(1−x)²], x=e^{−λII}.
-    let bateman_ss = |lambda: T| -> T {
-        if (ka.val() - lambda.val()).abs() < 1e-6 {
-            let x = (-(lambda * T::from_f64(ii))).exp();
-            let omx = T::from_f64(1.0) - x;
-            if omx.val() <= 0.0 {
-                return T::from_f64(0.0);
-            }
-            (-(lambda * tt)).exp() * (tt / omx + (x * T::from_f64(ii)) / (omx * omx))
-        } else {
-            ((-(lambda * tt)).exp() * ss_coeff_g(lambda, ii)
-                - (-(ka * tt)).exp() * ss_coeff_g(ka, ii))
-                / (ka - lambda)
-        }
     };
-
-    coeff * (a * bateman_ss(alpha) + b * bateman_ss(beta) + c * bateman_ss(gamma))
+    (f_bio * T::from_f64(amt) * ka / v1) * modal_sum(&m, |lam| bateman_ss(lam, ka, t, ii))
 }
 
 /// 3-cpt infusion at steady state (interval `ii`), for any `dur` — including
 /// overlapping pulses (`dur > ii`). Mirrors production `three_cpt_infusion_ss`.
 #[allow(clippy::too_many_arguments)]
 pub fn three_cpt_infusion_ss_g<T: PkNum>(
-    rate: f64,
-    dur: f64,
-    amt: f64,
-    t: T,
-    ii: f64,
-    cl: T,
-    v1: T,
-    q2: T,
-    v2: T,
-    q3: T,
-    v3: T,
+    rate: f64, dur: f64, amt: f64, t: T, ii: f64, cl: T, v1: T, q2: T, v2: T, q3: T, v3: T,
 ) -> T {
-    three_cpt_infusion_ss_d(
-        rate,
-        dur,
-        amt,
-        t,
-        ii,
-        &ThreeCpt::new(cl, v1, q2, v2, q3, v3),
-    )
+    three_cpt_infusion_ss_d(rate, dur, amt, t, ii, &ThreeCpt::new(cl, v1, q2, v2, q3, v3))
 }
 
 /// [`three_cpt_infusion_ss_g`] over a precomputed disposition (its macro rates computed once per
 /// parameter set, not once per dose and observation).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn three_cpt_infusion_ss_d<T: PkNum>(
-    rate: f64,
-    dur: f64,
-    amt: f64,
-    t: T,
-    ii: f64,
-    d: &ThreeCpt<T>,
+    rate: f64, dur: f64, amt: f64, t: T, ii: f64, d: &ThreeCpt<T>,
 ) -> T {
-    let ThreeCpt {
-        cl,
-        v1,
-        v2,
-        v3,
-        alpha,
-        beta,
-        gamma,
-        k21,
-        k31,
-        ..
-    } = *d;
+    let ThreeCpt { cl, v1, v2, v3, .. } = *d;
 
-    if t.val() < 0.0 {
+    if t.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) {
         return T::from_f64(0.0);
     }
     // The shared #2104 rule: degenerate → 0, `NaN` → `NaN`, ahead of this form's own
@@ -623,119 +354,45 @@ pub(crate) fn three_cpt_infusion_ss_d<T: PkNum>(
     if let Some(c) = crate::sens::propagate::dose_override_g(cl, v1) {
         return c;
     }
-    if v2.val() <= 0.0 || v3.val() <= 0.0 || ii <= 0.0 {
+    if v2.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
+        || v3.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
+        || ii <= 0.0
+    {
         return T::from_f64(0.0);
     }
     if dur <= 0.0 {
         return three_cpt_iv_bolus_ss_d(amt, t, ii, d);
     }
 
-    let ab = alpha - beta;
-    let ag = alpha - gamma;
-    let bg = beta - gamma;
-    if ab.val().abs() < 1e-12
-        || ag.val().abs() < 1e-12
-        || bg.val().abs() < 1e-12
-        || alpha.val().abs() < 1e-12
-        || beta.val().abs() < 1e-12
-        || gamma.val().abs() < 1e-12
-    {
+    let Some(m) = d.modes() else {
         return T::from_f64(0.0);
-    }
-    let rv = T::from_f64(rate) / v1;
-    let a_coeff = rv * (alpha - k21) * (alpha - k31) / (ab * ag * alpha);
-    let b_coeff = rv * (beta - k21) * (beta - k31) / (-(ab) * bg * beta);
-    let g_coeff = rv * (gamma - k21) * (gamma - k31) / (ag * bg * gamma);
-    let one = T::from_f64(1.0);
-    let dd = T::from_f64(dur);
-
-    if dur > ii {
-        // Overlapping infusions: superpose the past pulse train per eigenvalue
-        // (mirror of `crate::pk::three_cpt_infusion_ss`). `N` = count of pulses
-        // still infusing at phase `t`, a locally-constant integer seeded by value.
-        let n_active = (((dur - t.val()) / ii).floor() + 1.0).max(0.0);
-        let nii = T::from_f64(n_active * ii);
-        let overlap = |c: T, lambda: T| -> T {
-            let sc = ss_coeff_g(lambda, ii);
-            let a = T::from_f64(n_active)
-                - (-(lambda * t)).exp() * (one - (-(lambda * nii)).exp()) * sc;
-            let d = (one - (-(lambda * dd)).exp()) * (-(lambda * (t - dd + nii))).exp() * sc;
-            c * (a + d)
-        };
-        return overlap(a_coeff, alpha) + overlap(b_coeff, beta) + overlap(g_coeff, gamma);
-    }
-
-    let dt = t - dd;
-    // Past pulses (n ≥ 1): always "after-infusion" since τ + n·II ≥ II ≥ dur.
-    let past = |coeff: T, lambda: T| -> T {
-        coeff
-            * (one - (-(lambda * dd)).exp())
-            * (-(lambda * dt)).exp()
-            * (-(lambda * T::from_f64(ii))).exp()
-            * ss_coeff_g(lambda, ii)
     };
-
-    if t.val() <= dur {
-        let tt = t;
-        a_coeff * (one - (-(alpha * tt)).exp())
-            + b_coeff * (one - (-(beta * tt)).exp())
-            + g_coeff * (one - (-(gamma * tt)).exp())
-            + past(a_coeff, alpha)
-            + past(b_coeff, beta)
-            + past(g_coeff, gamma)
-    } else {
-        a_coeff * (one - (-(alpha * dd)).exp()) * (-(alpha * dt)).exp() * ss_coeff_g(alpha, ii)
-            + b_coeff * (one - (-(beta * dd)).exp()) * (-(beta * dt)).exp() * ss_coeff_g(beta, ii)
-            + g_coeff
-                * (one - (-(gamma * dd)).exp())
-                * (-(gamma * dt)).exp()
-                * ss_coeff_g(gamma, ii)
-    }
+    let rv = T::from_f64(rate) / v1;
+    modal_sum(&m, |lam| mode_infusion_ss(lam, rv, dur, ii, t))
 }
 
 /// Central-compartment concentration contribution of a single dose at elapsed
 /// time `t`, dispatching bolus / infusion / oral and their SS variants — the
-/// 3-cpt counterpart to [`super::two_cpt::two_cpt_conc_g`].
+/// 3-cpt counterpart to `super::two_cpt::two_cpt_conc_g`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn three_cpt_conc_g<T: PkNum>(
-    dose: &DoseEvent,
-    t: T,
-    cl: T,
-    v1: T,
-    q2: T,
-    v2: T,
-    q3: T,
-    v3: T,
-    ka: T,
-    f_bio: T,
-    oral: bool,
+pub(crate) fn three_cpt_conc_g<T: PkNum>(
+    dose: &DoseEvent, t: T, cl: T, v1: T, q2: T, v2: T, q3: T, v3: T, ka: T, f_bio: T, oral: bool,
 ) -> T {
-    three_cpt_conc_d(
-        dose,
-        t,
-        &ThreeCpt::new(cl, v1, q2, v2, q3, v3),
-        ka,
-        f_bio,
-        oral,
-    )
+    three_cpt_conc_d(dose, t, &ThreeCpt::new(cl, v1, q2, v2, q3, v3), ka, f_bio, oral)
 }
 
-/// [`three_cpt_conc_g`] over a precomputed disposition (its macro rates computed once per
+/// `three_cpt_conc_g` over a precomputed disposition (its macro rates computed once per
 /// parameter set, not once per dose and observation).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn three_cpt_conc_d<T: PkNum>(
-    dose: &DoseEvent,
-    t: T,
-    d: &ThreeCpt<T>,
-    ka: T,
-    f_bio: T,
-    oral: bool,
+    dose: &DoseEvent, t: T, d: &ThreeCpt<T>, ka: T, f_bio: T, oral: bool,
 ) -> T {
     // The shared #2104 rule decides an arrived dose before `F` scales it, as
     // `pk::single_dose_concentration` does: a degenerate `CL`/`V` drops the dose (0 even
     // when `F` is `NaN` or infinite, which the post-multiply below would turn `NaN`), a
     // `NaN` one serves `NaN`. Before arrival the leaf kernels read 0.
-    if t.val() >= 0.0 {
+    if t.br_cmp_c(crate::sens::num::BranchCmp::Ge, 0.0) {
         if let Some(c) = crate::sens::propagate::dose_override_g(d.cl, d.v1) {
             return c;
         }
@@ -808,10 +465,7 @@ mod tests {
                 "value {} vs f64 {v64} for {dose:?}",
                 d.value
             );
-            assert!(
-                d.grad.iter().all(|g| g.is_finite()),
-                "non-finite grad for {dose:?}"
-            );
+            assert!(d.grad.iter().all(|g| g.is_finite()), "non-finite grad for {dose:?}");
         }
     }
 }

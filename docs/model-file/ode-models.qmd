@@ -54,6 +54,28 @@ Expressions can reference:
   that aren't assigned in the firing branch this step receive a derivative
   of `0`.
 
+  An `if` that switches during the integration at a time a model parameter can
+  move is a **moving switch**: `if (tau > LAGT)`, and also the example above,
+  since `central` depends on the parameters in its equation. `TAD` and `TAFD`
+  move with an estimated lag. The integrator locates each one: when a step
+  crosses it, the step is shortened to end on the crossing, so the right-hand
+  side changes arm there rather than somewhere inside a step, and the exact
+  derivatives jump there by the sensitivity the switching time carries (#2649).
+  Values change too, by about the solver tolerance: a step no longer straddles
+  the switch. A model without a moving switch is integrated exactly as before.
+
+  Nothing is located for a clock or a state that no parameter reaches against a
+  literal (`if (TIME > 24)`), a comparison by `==` or `!=`, `min`, `max`, `clamp`
+  with literal bounds, or an inline `if` whose arms meet at its switch, such as
+  the Friberg feedback `if (rb < CIRC0) (CIRC0 / rb)^0.16 else 1.0`, where both
+  arms are 1 at `rb = CIRC0`: a right-hand side continuous at the switch puts no
+  jump in the first-order sensitivities. Its gradient is still inexact to second
+  order, by about 1% on a measured feedback model. ferx checks the arms by
+  evaluating them at points on the switch, and locates the switch when it
+  cannot: for a compound condition, a nested `if`, `mod`, any function other than
+  `log` and `sqrt`, a condition that is not linear in what it reads, or an arm so
+  steep that rounding hides the gap at the switch.
+
 ### `TAD` before the first dose arrives
 
 `TAD` is time since the most recent dose *arrival* — the dose record's time plus
@@ -381,17 +403,78 @@ equations by default, and integrates non-stiff systems with an adaptive Dormand-
 
 The solver automatically adapts step sizes based on local error estimates.
 
+### Is the OFV settled at the tolerance? {#ofv-tolerance-check}
+
+The default tolerance is accurate enough for most models, but not for all of them. On a
+stiff PK–neutrophil model with a `(BASE/neut)^GAM` feedback term the default left about 4 OFV
+units of error against NONMEM, and the sign of the error changed with the data
+([#2994](https://github.com/FeRx-NLME/ferx-core/issues/2994)). An error that size is more than
+the 3.84 of a 1-df likelihood-ratio test, so a model comparison made at the default can come
+out the wrong way.
+
+So after a fit of a model that integrates an ODE, ferx re-finds the EBEs and re-scores the
+objective once at the final estimates, with `ode_reltol` and `ode_abstol` one decade tighter
+(and ten times `ode_max_steps`). When the OFV moves by more than 0.1 units, or the tighter
+solve gives a non-finite objective, the fit carries `W_ODE_OFV_NOT_SETTLED` (category
+`ode_solver`), with both objectives and both tolerance pairs in its `details`. The remedy is
+to refit at the tighter tolerance and compare again, until the OFV stops moving. The
+estimates and the reported OFV are not changed by the check.
+
+On `examples/mm_iv.ferx` at its initial estimates, the shift for one decade is 0.052 at the
+default (its error against `ode_reltol = 1e-10` is 0.050), 1.41 at `1e-3` and 3e-8 at `1e-10`.
+So that model has no warning at the default and gets one at `1e-3`.
+
+Scope and limits:
+
+- It checks the objective the fit publishes, so it runs when that objective comes from
+  `foce`, `focei`, `gn`, `gn_hybrid` or `laplace` (also with `n_agq > 1`). A trailing
+  `agq_eval_only` readout owns the published OFV, so `method = [focei, laplace]` is checked on
+  the quadrature marginal and `method = [vi, laplace]` is checked too, under the readout's
+  settings. A `[mixture]` model and an objective published by
+  a Monte-Carlo estimator are not checked. A model whose PK is solved exactly by the
+  [matrix exponential](#linear-exact) is checked: its objective can still integrate at the
+  tolerance (a drug-driven CTMM likelihood, or a segment that falls back to integration),
+  and where nothing integrates both sides agree and no warning is given.
+- A re-scored objective is used only if it can be trusted. The fit carries
+  `W_ODE_OFV_SETTLEMENT_UNCHECKED` instead, naming every reason, when the tighter solve
+  cannot be set up (its worker pool cannot be built), or when either side has
+  - an integration that is not clean: a step forced at the minimum step size, a segment
+    left unfinished (which includes stiff-aborted and diverged ones), or an abandoned
+    timeline. Every integration
+    behind the objective is counted, including the EBE search, `H` and each AGQ node, not
+    only the prediction at the mode;
+  - or EBEs that fail the fit's own convergence guard: a subject hard-rejected at its
+    start, or more unconverged subjects than `max_unconverged_frac` allows.
+
+  Each of those can still return a finite OFV, so a check that did not really run never
+  reads as a settled objective.
+- Both sides re-find the EBEs the same way: one warm solve per subject from the fit's modes,
+  under the settings of the stage that published the OFV (such as the tighter `inner_tol` a
+  `laplace` stage uses). Only the ODE tolerance differs between them, so further movement of
+  the EBEs is not reported as a tolerance shift. The fit-tolerance side therefore agrees
+  with the reported OFV only as closely as the fit's EBEs were converged.
+- It costs two inner-loop passes over all subjects, one at each tolerance. A cancelled fit
+  stops the check and does not report it.
+- Neither tolerance goes below its floor (`ode_reltol = 1e-12`, `ode_abstol = 1e-14`), since
+  one more decade would measure round-off. A tolerance already at its floor stays there while
+  the other is tightened, and only a fit with both at their floors is not checked.
+- One decade estimates the remaining error. It does not bound it. When something other
+  than the tolerance limits the step size, such as the spacing of the output times or the
+  initial step, two tolerances can accept the same steps. On `mm_iv`, `ode_reltol = 1e-1`
+  and `1e-2` score within 1e-8 of each other and 1.47 units from the converged value. So no
+  warning does not prove the tolerance is tight enough, but a warning does mean it is too loose.
+
 ### Native right-hand side {#native-rhs}
 
 The equations in `[odes]` are evaluated at every stage of every step of every solve, so their
-cost is most of an ODE fit's time. When a model is loaded, ferx compiles a straight-line
-`[odes]` block to machine code with [Cranelift](https://cranelift.dev). The program is first
+cost is most of an ODE fit's time. When a model is loaded, ferx compiles the `[odes]`
+block to machine code with [Cranelift](https://cranelift.dev). The program is first
 written out per number type as scalar code — the value and every derivative part as plain
 arithmetic, each type's own operations in its own order — and that one form is compiled two
 ways:
 
 - **forward**, for every number type whose parts are all plain numbers: the predictions, the
-  inner gradient's first-order sensitivities (up to 48 random effects) and the exact inner
+  inner gradient's first-order sensitivities and the exact inner
   Hessian's second-order ones (Laplace). The integrators call it directly at every stage and
   Jacobian column, and values that depend only on the parameters are computed once per solve;
 - **in reverse**, as the right-hand side's vector-Jacobian product. The adjoint gradient's
@@ -412,9 +495,13 @@ adjoints in a different order than a node-per-operation tape, so the outer gradi
 in the last bits (measured: within `4e-15` relative on random programs). An optimizer that
 reads it can then take a slightly different path: on the benchmarks below the objective
 values agree to five or more significant digits, some with one or two iterations more or
-fewer. A block keeps the interpreter if it uses an inline `if`, `sqrt`, `inv_logit`, `logit`
-or `mod`, or reads anything other than the states, the individual parameters, its own
-intermediate variables, literals and the time variables.
+fewer. A block keeps the interpreter if it uses a statement-level `if (cond) { ... }` block,
+`inv_logit`, `logit`, `tanh`, `softplus`, `sin`, `cos`, `pnorm` or `mod`, or reads anything
+other than the states, the individual parameters, its own intermediate variables, literals and
+the time variables. `sqrt` compiles (as `sqrt(max(x, 0))`, the interpreter's guard, with a
+zero derivative where the argument is not positive), so a
+quasi-steady-state root such as `0.5 * (B + sqrt(B * B + 4 * KSS * CT))` no longer needs to be
+written with `^ 0.5` to get native code.
 
 Whole fits (FOCEI with the covariance step, one thread) with forward native code alone
 ("before") and with the direct stepper calls, the compiled reverse pass and the PK-space
@@ -442,6 +529,51 @@ A fit whose outer gradient changed in the last bits can take a different path: f
 on `two_cpt_oral_ode` ran 48 iterations instead of 39 here, and the same fit started from
 four perturbed initial estimates came out 0.91× to 1.21× either way — the spread of the
 path, not of the per-evaluation cost.
+
+#### Inline conditionals {#inline-conditionals}
+
+An inline `if (cond) a else b` — and `min`, `max` and `clamp`, which are written as one — is
+compiled (#2680). The native code computes both arms and keeps the taken one, which gives the
+same bits as running the taken arm alone; where the untaken arm produces a `NaN` or an
+infinity (a negative base under a fractional power, say), its derivatives are masked to an
+exact zero, so it cannot reach a gradient. A taped evaluation records the taken arm only, as
+the interpreter does. The condition itself carries no derivative; a parameter that moves *when*
+a condition switches is handled separately (see the conditional-logic notes above). The
+block form of the saturable-elimination example above therefore runs on the interpreter, and
+the same model written inline runs native:
+`d/dt(central) = KA * depot - (if (central > KM_THRESHOLD) VMAX * central / (KM + central) else CL_LIN * central)`.
+
+Before and after, one thread, Linux, the mean of two interleaved runs:
+
+| Model | Fit | Before (s) | After (s) | Speed-up | OFV |
+|---|---|---:|---:|---:|---|
+| `warfarin_ode_time` (two inline `if`s) | FOCE to convergence | 63.2 | 18.2 | 3.5× | identical, same iterations |
+| 8-state Friberg neutropenia, `if (rb < CIRC0)` feedback, 512 subjects | FOCEI, `maxiter = 0` | 146.9 | 34.9 | 4.2× | identical |
+
+The neutropenia model written jump-free with `abs` ran in 32–36 s on both builds, so the
+inline `if` now costs what the hand rewrite did.
+
+#### Which engine ran it {#rhs-route-note}
+
+A fit reports the right-hand side's engine when it is not native code, once, as an
+informational entry in `warnings` / `warning_details` (category `ode_rhs_route`), and
+`ferx check` reports the same text as an `info` row
+([#2681](https://github.com/FeRx-NLME/ferx-core/issues/2681)):
+
+- `W_ODE_RHS_INTERPRETED`: the block keeps the interpreter. The message names the
+  construct (an `if (…) { … }` statement, `tanh`, a read of `L` before it is assigned, …)
+  and the statement it is in (`d/dt(sm)`, the assignment to `E`). `sin` and `cos`
+  ([#2720](https://github.com/FeRx-NLME/ferx-core/issues/2720)) are among the functions
+  the compiler does not translate, as are `pnorm`, `tanh`, `softplus`, `logit` and `inv_logit`;
+  `sqrt` is translated ([#2844](https://github.com/FeRx-NLME/ferx-core/issues/2844)).
+- `W_ODE_RHS_NOT_NATIVE`: the block compiled, but runs as register code, because
+  `FERX_NO_RHS_JIT=1` is set, Cranelift cannot target the host, or the native compiler did
+  not build the program.
+
+A compiled block that runs as native code gets no entry. To keep a block compiled, rewrite
+the construct the message names: an `if (…) { … }` statement as inline `if`s (see
+[Inline conditionals](#inline-conditionals)); a `tanh` of individual parameters only moves
+to `[individual_parameters]`.
 
 ### Sensitivities in PK space {#pk-space-sensitivities}
 
@@ -692,8 +824,8 @@ time without buying accuracy — see below.
   ode_abstol = 1e-11
 ```
 
-A stiff step is more expensive than an explicit one — it builds a finite-difference Jacobian
-(`n + 1` extra right-hand-side evaluations) and factorizes an `n × n` matrix once per step —
+A stiff step is more expensive than an explicit one — it builds the right-hand side's exact Jacobian
+(a forward tangent of the compiled `[odes]` program along each state and the clock) and factorizes an `n × n` matrix once per step —
 so on a non-stiff one- to three-compartment model RK45 remains faster. Switch only when
 stiffness, not accuracy, is what is capping the step size.
 
@@ -707,6 +839,11 @@ pin a stepper, name one:
 [fit_options]
   ode_method = rk45      # or rodas4, rodas5p, rosenbrock23, vern7
 ```
+
+Pinning `rk45` on a model that is stiff does not skip a cost, it can change the answer: `rk45`
+can exhaust its step budget on the stiff segments and freeze-pad them, and the OFV can then be
+wrong by orders of magnitude (#3154), which `W_ODE_SOLVER_DIAGNOSTICS` reports. The `W_ODE_SOLVER_ESCALATION_NOTE` says how many segments
+`auto` escalated; compare the OFV against a stiff method before pinning `rk45`.
 
 Before each integration, ferx builds the Jacobian `J = ∂f/∂u` of your `[odes]` right-hand
 side at the state that integration is about to start from, and reads its eigenvalues. The
@@ -880,9 +1017,17 @@ stability signal used by the original Dormand–Prince stiffness detector. Conse
 verdicts switch to the stiff method without another RHS evaluation. Those verdict counters
 belong to the subject solve and survive event boundaries, even though the stepper workspace is
 rebuilt because a dose or forcing change invalidates its stages. Every 25 accepted steps `auto`
-also re-runs the Jacobian probe as a backstop. If either detector changes the verdict, it
+also re-runs the Jacobian probe as a backstop. If either detector finds the segment stiff, it
 **swaps the stepper in place**: the segment keeps everything it has integrated so far and
-carries on with the other method, rather than restarting or re-solving.
+carries on with the stiff method, rather than restarting or re-solving.
+
+The switch is **one-way**: explicit to stiff, never back (#2845). Once a segment is on a stiff
+stepper it is not re-probed, so a fast mode that relaxes later in the segment does not demote it
+to RK45. Demotion on a single probe reading used to do exactly that on a full-TMDD model whose
+binding mode relaxes after the dose: the tail was integrated at explicit accuracy, at a point set
+by step counts, so `auto` carried RK45's OFV error and its jitter in θ instead of `rodas4`'s. A
+stiff stepper integrates a non-stiff tail correctly, only at a higher cost per step, and the
+next segment is probed afresh at its entry state, so that cost never outlives the segment.
 
 A switch onto a stiff method is guarded exactly like a start-of-segment escalation: if that half
 comes back non-finite or clamps at the minimum step, the segment is discarded and re-solved with
@@ -900,8 +1045,8 @@ prediction.
 Being threshold tests, both detectors add a **discontinuity** in the objective as a function
 of θ: a segment whose stage estimate or `|Re λ|max` sits near its threshold can switch at θ
 and not at θ+h, and the two trajectories differ by far more than the solver tolerance. The
-start-of-segment probe and the escalation guard have the same property — re-probing adds up to
-eight more decision points per segment. Unlike `ode_stiff_abort_after` this is
+start-of-segment probe and the escalation guard have the same property — re-probing adds one
+more decision per segment, the step at which it escalates. Unlike `ode_stiff_abort_after` this is
 still on by default, because on a segment that actually turns stiff the alternative is not a
 slightly different trajectory but a 143 %-wrong one. If a covariance step returns implausible
 standard errors on a model whose `ode_solver` warning reports mid-segment switches, re-run it
@@ -943,13 +1088,11 @@ limited. Run your model and look at the solver's step counts:
 #### Where the step counts show up
 
 After a fit, ferx runs one pass over every subject at the final estimates — the ordinary
-prediction dispatch, plus one analytic sensitivity solve per subject for models on the
-analytic ODE sensitivity path — and reports what the solver did there as an `ode_solver`
+prediction dispatch — and reports what the solver did there as an `ode_solver`
 warning (see [Warnings](../warnings.qmd#warning-codes)). It fires when a step clamped at the
 minimum
 step size, when a returned segment stopped before its requested end, when an `auto` escalation
-had to be discarded and re-solved explicitly, when that explicit fallback also failed, when an
-escalation was discarded because its derivatives overflowed, when `ode_stiff_abort_after`
+had to be discarded and re-solved explicitly, when that explicit fallback also failed, when `ode_stiff_abort_after`
 cut a segment short, or when a walk was abandoned *before integrating* because the subject's
 timeline could not be ordered — and, at `Info` severity, when `auto` escalated
 and everything worked, so an escalation is never invisible. Either way it says how many
@@ -997,13 +1140,13 @@ running at the edge of what `f64` can represent. Naming a different method will 
 Check the units and scaling instead: a state carried in ng rather than mg, a rate constant on
 a per-second clock, or a growth term with nothing bounding it.
 
-Because no `f64` pass can observe that decision, the post-fit sweep runs a sensitivity solve
-of its own to report it: the second-order provider (gradient **and** Hessian, what FOCEI
-differentiates) when the model has an analytic outer gradient, and the light first-order one
-when only the inner loop is analytic. A fit run with `gradient = fd` sweeps nothing, because
-it computed no analytic derivatives to overflow. The counter is collected separately from the
-prediction pass, so it is the one key in the warning's `details` payload that is disjoint from
-the escalation counts rather than a subset of them.
+This decision is taken only by a solve carried out directly at a dual number type. A fit's
+analytic derivatives come from compiled plans instead, whose ODE loops integrate on the values
+and so cannot take it, and the post-fit prediction pass is plain `f64`. So `fit()` currently
+always reports `auto_stiff_rejected_jets` as 0. It no longer runs a separate sensitivity solve
+per subject to look for it, because that solve went through the same plans, could not observe
+the decision either, and cost gigabytes of memory on large ODE models (#3076). On a fit, an
+overflow like this shows up as a failed analytic Hessian, not as this counter.
 
 Only a segment that *entered* with finite jets is scored. Derivatives that have already
 overflowed stay overflowed for the rest of a subject's event chain, and re-solving a later
@@ -1364,10 +1507,9 @@ a compartment the model does not have — or any `D{cmt}` on a transit /
 inverse-Gaussian absorption model — is still **rejected at parse time**; use an
 `ode(...)` model for those.
 
-> One subtlety: when a subject has any modeled-`RATE` dose (`RATE=-2` or `-1`) on
-> an **analytical** model, that subject's inner-loop gradient falls back to finite
-> differences, because the analytic sensitivity kernels cannot carry the modeled
-> duration/rate's `∂/∂η`. Results are unchanged; only the gradient route differs.
+> A modeled-`RATE` dose (`RATE=-2` or `-1`) on an **analytical** model keeps the exact
+> gradient on both loops: the infusion window's end is a moving boundary carried in the
+> dual sub-interval lengths.
 
 ### Modeled infusion rate (`Rn`, `RATE=-1`)
 
@@ -1400,7 +1542,7 @@ exactly as for `D{n}` above
 ([#1284](https://github.com/FeRx-NLME/ferx-core/issues/1284) — the damage ran the
 other way there, a `NaN` clamped to `RATE_FLOOR = 1e-8` spreading the dose over
 `AMT/1e-8` time units so that essentially nothing was delivered); and a
-modeled-rate dose routes its analytical gradient to finite differences. Internally,
+modeled-rate dose keeps its exact analytic gradient. Internally,
 `RATE=-1 R{n}=r` resolves to exactly the explicit `RATE = r` infusion.
 
 > ⚠️ **Bioavailability `F ≠ 1`.** ferx applies `F` by scaling the infusion *rate*
@@ -1422,7 +1564,7 @@ with sigma and omega.
 ## Limitations
 
 - The observable compartment contains the amount (not concentration). Divide by volume in the ODE equations if needed
-- SDE (`[diffusion]`) is not compatible with SAEM or the analytic gradient path (uses FD)
+- SDE (`[diffusion]`) is not compatible with SAEM; under FOCE/FOCEI it runs on the exact gradient
 
 Steady-state (`SS=1`) is supported for ODE models via numerical
 pulse-expansion equilibration — see [Steady-State Doses](steady-state.qmd)
