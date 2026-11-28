@@ -81,8 +81,8 @@ fn every_toolchain_job_overrides_rust_toolchain_toml() {
     assert!(
         missing.is_empty(),
         "these jobs reach the Rust toolchain without `RUSTUP_TOOLCHAIN`, so rustup would \
-         honour rust-toolchain.toml and its `components` list (a missing nightly component \
-         fails or silently rolls back the install): {missing:?}"
+         honour rust-toolchain.toml: its channel instead of the job's, and its `components` \
+         list, which the job never uses: {missing:?}"
     );
 }
 
