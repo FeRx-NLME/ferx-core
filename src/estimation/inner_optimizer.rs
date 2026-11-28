@@ -295,7 +295,11 @@ pub(crate) fn fd_fallback_warning_skipping(
     let (mut n_survival, mut n_shape) = (0usize, 0usize);
     // Per subject on the pool: each probe records a real gradient, which costs ≈0.4 s on a
     // 112-dose ODE-twin subject, so a serial loop held the fit on one core for ≈40 s
-    // before its first inner solve.
+    // before its first inner solve. The probes also read thread-locals (forced FD via
+    // `GradientMethod::forced_fd`, the ODE override and inner settings, the fit id), so they
+    // are right only on the fit pool, whose workers carry the fit's scope
+    // (`pool::FitScope::install_on_worker`); `fit_inner` runs there. Called from elsewhere, they would
+    // see the global pool's defaults.
     let subjects = &population.subjects;
     let reasons = crate::par::map(subjects.len(), |i| {
         subject_inner_fd_reason(model, &subjects[i], theta, &zeros)
