@@ -108,7 +108,9 @@ fn literal_channels_in_run(run: &str) -> Vec<String> {
     for marker in ["RUSTUP_TOOLCHAIN=", "cargo +", "rustup run "] {
         for (at, _) in run.match_indices(marker) {
             let rest = &run[at + marker.len()..];
-            let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
+            // `'\x22'` is the double-quote char. Written bare, it would throw off the
+            // string-literal scanner in `tests/slow_test_path_filter.rs` (it pairs every one).
+            let rest = rest.strip_prefix(['\x22', '\'']).unwrap_or(rest);
             let value: String =
                 rest.chars().take_while(|c| !c.is_whitespace() && !"\"'`;)".contains(*c)).collect();
             if !value.is_empty() && !value.starts_with('$') {
@@ -165,7 +167,8 @@ fn every_channel_declaration_names_ci_s_channel() {
     let file_channel = toml
         .lines()
         .find_map(|l| l.trim_start().strip_prefix("channel"))
-        .and_then(|rest| rest.split('"').nth(1))
+        // `'\x22'`: the double quote, spelled so; see `literal_channels_in_run`.
+        .and_then(|rest| rest.split('\x22').nth(1))
         .expect("rust-toolchain.toml has a quoted `channel`");
     note("rust-toolchain.toml".into(), &Value::from(file_channel));
 
