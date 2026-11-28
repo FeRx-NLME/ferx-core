@@ -15,9 +15,9 @@
 //! or an action that does (`rust-cache`, `audit-check`) without `RUSTUP_TOOLCHAIN` in
 //! scope. A new action that shells out to cargo needs adding to `USES_MARKERS`.
 //!
-//! Set is not enough: every `RUSTUP_TOOLCHAIN` and the file's `channel` must also name the
-//! same channel, `ci.yml`'s workflow-level value (#3244 review row 4), so no workflow's
-//! numbers come from a toolchain the build does not use.
+//! Set is not enough: every channel a workflow names, and the file's `channel`, must be
+//! the same one, `ci.yml`'s workflow-level value (#3244 review rows 4 and r2-1), so no
+//! workflow's numbers come from a toolchain the build does not use.
 
 use serde_json::Value;
 use std::path::PathBuf;
@@ -99,10 +99,30 @@ fn every_toolchain_job_overrides_rust_toolchain_toml() {
     );
 }
 
-/// The one channel: `ci.yml`'s workflow-level `RUSTUP_TOOLCHAIN`. Every workflow- or
-/// job-level `RUSTUP_TOOLCHAIN` and `rust-toolchain.toml`'s `channel` must equal it.
-/// `public-api`'s dated nightly is exported through `$GITHUB_ENV` in a step, never as an
-/// `env:` key, so it is outside this check by construction.
+/// The literal channels a `run:` script names: `RUSTUP_TOOLCHAIN=<x>` (an export to
+/// `$GITHUB_ENV`, or an inline env) and `cargo +<x>`. A computed value (`$toolchain`,
+/// `${…}`) is not a literal and is skipped: it cannot be checked statically.
+fn literal_channels_in_run(run: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for marker in ["RUSTUP_TOOLCHAIN=", "cargo +"] {
+        for (at, _) in run.match_indices(marker) {
+            let rest = &run[at + marker.len()..];
+            let value: String =
+                rest.chars().take_while(|c| !c.is_whitespace() && !"\"'`;)".contains(*c)).collect();
+            if !value.is_empty() && !value.starts_with('$') {
+                out.push(value);
+            }
+        }
+    }
+    out
+}
+
+/// The one channel: `ci.yml`'s workflow-level `RUSTUP_TOOLCHAIN`. Every `RUSTUP_TOOLCHAIN`
+/// at workflow, job or step level, every literal channel in a `run:` script, and
+/// `rust-toolchain.toml`'s `channel` must equal it. `public-api`'s dated nightly is
+/// exported as `RUSTUP_TOOLCHAIN=$toolchain`, a computed value read from
+/// `tools/update-public-api.sh`, so it is skipped; that one site is what this check
+/// cannot see.
 #[test]
 fn every_channel_declaration_names_ci_s_channel() {
     let all = workflows();
@@ -128,6 +148,14 @@ fn every_channel_declaration_names_ci_s_channel() {
             if let Some(v) = body["env"].get("RUSTUP_TOOLCHAIN") {
                 note(format!("{name}:{job}"), v);
             }
+            for (i, step) in body["steps"].as_array().into_iter().flatten().enumerate() {
+                if let Some(v) = step["env"].get("RUSTUP_TOOLCHAIN") {
+                    note(format!("{name}:{job}:step {i} env"), v);
+                }
+                for c in literal_channels_in_run(step["run"].as_str().unwrap_or("")) {
+                    note(format!("{name}:{job}:step {i} run"), &Value::from(c));
+                }
+            }
         }
     }
     let toml = std::fs::read_to_string(root().join("rust-toolchain.toml"))
@@ -148,6 +176,22 @@ fn every_channel_declaration_names_ci_s_channel() {
         "these name a different channel from ci.yml's `{channel}`, so their numbers come \
          from a toolchain the build does not use: {wrong:?}"
     );
+}
+
+#[test]
+fn literal_channels_in_run_reads_literals_and_skips_computed_values() {
+    // The positive side: each spelling the channel check relies on is read.
+    assert_eq!(
+        literal_channels_in_run("echo \"RUSTUP_TOOLCHAIN=nightly\" >> \"$GITHUB_ENV\""),
+        ["nightly"]
+    );
+    assert_eq!(literal_channels_in_run("RUSTUP_TOOLCHAIN=beta cargo test"), ["beta"]);
+    assert_eq!(literal_channels_in_run("cargo +nightly-2026-05-29 doc"), ["nightly-2026-05-29"]);
+    // The negative side: `public-api`'s computed export, and scripts naming no channel.
+    assert!(literal_channels_in_run("echo \"RUSTUP_TOOLCHAIN=$toolchain\" >> \"$GITHUB_ENV\"")
+        .is_empty());
+    assert!(literal_channels_in_run("echo \"RUSTUP_TOOLCHAIN=${t}\"").is_empty());
+    assert!(literal_channels_in_run("cargo test --workspace").is_empty());
 }
 
 #[test]

@@ -22,7 +22,8 @@ set -euo pipefail
 # `rust-toolchain.toml` says `stable`, and an unpinned nightly would make this
 # baseline drift on its own and produce red diffs unrelated to any PR.
 # `RUSTUP_TOOLCHAIN` takes precedence over `rust-toolchain.toml` (the same
-# override every CI job uses to name its channel), so pin a *dated* nightly here. Bumping it is a deliberate act: bump
+# override every CI job uses to name its channel), so pin a *dated* nightly
+# here. Bumping it is a deliberate act: bump
 # the date, rerun without `--check`, and commit the regenerated baseline in the
 # same PR.
 PINNED_TOOLCHAIN="${FERX_API_TOOLCHAIN:-nightly-2026-05-29}"
