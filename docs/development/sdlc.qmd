@@ -578,17 +578,19 @@ finds *zero* inputs. It writes `robots.txt` and `sitemap.xml`, renders not one
 page, prints no warning and **exits 0**. The script stages `docs/` outside the
 dot directory in that case, and fails loudly if a render produces no pages.
 
-### 8.6 Build portability (stock nightly)
+### 8.6 Build portability (stable)
 
-ferx-core builds on a **stock nightly** toolchain — no custom compiler. The exact
-FOCE/FOCEI and HMC gradients come from hand-rolled analytic `Dual2` sensitivities
-(`sens/`), and models outside the provider's scope fall back to finite differences.
+ferx-core builds, lints and tests on the **stable** toolchain users build it with
+— no custom compiler, no nightly-only code. The exact FOCE/FOCEI and HMC gradients
+come from hand-rolled analytic `Dual2` sensitivities (`sens/`), and models outside
+the provider's scope fall back to finite differences.
 
-In fact there is no nightly-only code left, which is why the three coverage jobs
-in `ci.yml` override `RUSTUP_TOOLCHAIN` to **stable**: stable's rustc version
-holds for ~6 weeks against nightly's daily bump, keeping their instrumented build
-cache warm. `rust-toolchain.toml` still pins nightly as the default, and `Check` /
-`Clippy` / `Format` run on it.
+`rust-toolchain.toml` pins `stable`, and every workflow sets `RUSTUP_TOOLCHAIN:
+stable` (#3238), so the slow-test anchors and golden fits measure the same
+compiler the ferx R package ships with. A stable rustc also holds for ~6 weeks, so
+a moved fit number points at a merge rather than a daily toolchain roll. The one
+exception is the `Public API baseline` job: rustdoc JSON needs a nightly, so it
+pins a dated one in `tools/update-public-api.sh`.
 
 - **Keep the build toolchain-light.** Standard-Rust users (Mac / Linux / Windows)
   and CI install ferx with `cargo build` alone. Do not reintroduce a dependency on
@@ -856,9 +858,9 @@ posture: push these checks into CI rather than bolt them on later.
   demand).
 - **Dependabot** (`.github/dependabot.yml`) opens weekly `cargo` and
   `github-actions` update PRs for ferx-core. *(ferx-r: still to add.)*
-- Pin the nightly toolchain (`rust-toolchain.toml`) and bump it deliberately;
-  a toolchain roll should not silently change numerical behaviour
-  ([§8](#cicd-and-quality-gates)).
+- Pin the stable channel (`rust-toolchain.toml`), and the public-API job's dated
+  nightly; bump the latter deliberately. A toolchain roll should not silently
+  change numerical behaviour ([§8](#cicd-and-quality-gates)).
 
 **Native / unsafe code.** Review any `unsafe` and the **extendr FFI boundary**
 (`src/rust/src/lib.rs` in ferx-r) with extra care — a memory-safety bug there
