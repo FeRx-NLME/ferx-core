@@ -14471,11 +14471,20 @@ fn absorption_ode_equivalent_source(extracted: &ExtractedBlocks) -> Option<Strin
     // asserts on the re-emitted source directly. Second, the twin is reached only through
     // `CompiledModel::effective_for` on the prediction path (`pk/mod.rs`), which reads no controller
     // spec (`simulate_adaptive_from_spec` takes the primary's), so a carried block would be stale.
+    //
+    // `covariate_model` is dropped because it has already been applied (#3243): this source is
+    // built after `apply_covariate_model_block` wrote every relation into the re-emitted
+    // `[individual_parameters]` and `[parameters]`, so carrying the block too made the twin's own
+    // parse desugar it a second time — each factor applied twice under auto-generated θ names,
+    // and the twin declined outright (a duplicate θ) under explicit `=> NAME(...)` ones.
     let mut src = String::new();
     let mut names: Vec<&String> = extracted.unnamed.keys().collect();
     names.sort();
     for name in names {
-        if matches!(name.as_str(), "structural_model" | "odes" | "scaling" | "adaptive_dosing") {
+        if matches!(
+            name.as_str(),
+            "structural_model" | "odes" | "scaling" | "adaptive_dosing" | "covariate_model"
+        ) {
             continue;
         }
         src.push_str(&format!("[{name}]\n"));

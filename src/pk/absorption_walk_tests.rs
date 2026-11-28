@@ -1108,3 +1108,242 @@ fn a_nan_wins_over_a_finite_non_physical_parameter_in_the_walk() {
         }
     }
 }
+
+// ── A `[covariate_model]` reaches the twin once (#3243) ─────────────────────────────────
+
+/// A closed-form 2-cpt absorption model whose covariate effects come from a
+/// `[covariate_model]` block holding `relations` (one per line).
+fn model_2cpt_covmodel(kernel: &str, relations: &str) -> CompiledModel {
+    let (thetas, params, pk) = match kernel {
+        "transit" => (
+            "  theta TVA(3.0, 0.0, 30.0)\n  theta TVB(2.5, 0.05, 24.0)",
+            "  NTR = TVA\n  MTT = TVB",
+            "pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)",
+        ),
+        "ig" => (
+            "  theta TVA(2.5, 0.05, 24.0)\n  theta TVB(0.5, 0.01, 5.0)",
+            "  MAT = TVA\n  CV2 = TVB",
+            "pk two_cpt_ig(cl=CL, v1=V1, q=Q, v2=V2, mat=MAT, cv2=CV2)",
+        ),
+        other => panic!("unknown kernel {other}"),
+    };
+    let src = format!(
+        r#"
+[parameters]
+  theta TVCL(4.0, 0.1, 100.0)
+  theta TVV1(30.0, 1.0, 500.0)
+  theta TVQ(3.0, 0.1, 100.0)
+  theta TVV2(60.0, 1.0, 1000.0)
+{thetas}
+  omega ETA_CL ~ 0.09
+  omega ETA_V1 ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL  = TVCL * exp(ETA_CL)
+  V1  = TVV1 * exp(ETA_V1)
+  Q   = TVQ
+  V2  = TVV2
+{params}
+[structural_model]
+  {pk}
+[covariates]
+  WT  continuous
+  SEX categorical(levels = [0, 1])
+[covariate_model]
+{relations}
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+  ode_reltol = 1e-12
+  ode_abstol = 1e-14
+"#
+    );
+    parse_model_string(&src).expect("the covariate-model fixture parses")
+}
+
+/// #3243: the ODE twin of a closed-form transit/IG model applies a `[covariate_model]`
+/// relation exactly once, as the closed form does. The twin's source is rebuilt from the
+/// blocks *after* the covariate desugar has written each relation into
+/// `[individual_parameters]`; re-emitting the `[covariate_model]` block as well made the
+/// twin's own parse desugar it a second time (twin/walk = 1/f_CL on the #3234 data).
+///
+/// Engines: the closed side is the walk (`absorption_walk_predictions`, called directly);
+/// the other is `compute_predictions_with_tv` on the twin, an ODE model. η = 0, static
+/// covariates away from every centre (`WT = 52` vs 70, `SEX = 1` vs ref 0) — static, baseline
+/// included, because the twin's `obs_scale = V1` is a baseline snapshot (`apply_scaling`), so
+/// a time-varying covariate on V1 is a separate disagreement — and three doses
+/// 12 h apart observed to 48 h, so every observation after the first dose carries residual
+/// drug. Each relation set is its own case — CL alone (seen in trough and AUC), V1 alone
+/// (seen only in the shape and the peak), and both plus a categorical on CL — so a double
+/// application on either parameter reddens its own case.
+///
+/// The re-emitted block failed two ways, and the cases cover both: with auto-generated θ
+/// names (`cl`, `v1`) the second desugar defers to the θ the first one declared and
+/// multiplies the factor in again; with explicit `=> NAME(...)` names (`cl_v1_sex`) it
+/// declares that θ twice, so the twin's parse fails and the model silently has no twin
+/// (`twin()` panics).
+#[test]
+fn the_twin_applies_a_covariate_model_relation_once() {
+    let mut subject = subject_from(
+        &[(0.0, 1, 52.0), (12.0, 1, 52.0), (24.0, 1, 52.0)],
+        &[
+            (1.0, 1, 52.0),
+            (3.0, 1, 52.0),
+            (6.0, 1, 52.0),
+            (11.0, 1, 52.0),
+            (14.0, 1, 52.0),
+            (23.0, 1, 52.0),
+            (26.0, 1, 52.0),
+            (30.0, 1, 52.0),
+            (36.0, 1, 52.0),
+            (48.0, 1, 52.0),
+        ],
+    );
+    subject.occasions.clear();
+    subject.dose_occasions.clear();
+    let with_sex = |m: &mut HashMap<String, f64>| {
+        m.insert("WT".to_string(), 52.0);
+        m.insert("SEX".to_string(), 1.0);
+    };
+    with_sex(&mut subject.covariates);
+    subject.dose_covariates.iter_mut().for_each(with_sex);
+    subject.obs_covariates.iter_mut().for_each(with_sex);
+    let cases = [
+        ("cl", "  CL ~ WT power(center = 70)"),
+        ("v1", "  V1 ~ WT power(center = 70)"),
+        (
+            "cl_v1_sex",
+            "  CL ~ WT power(center = 70) => THETA_CL_WT(0.75, 0.01, 5.0)\n  \
+             CL ~ SEX categorical(ref = 0) => THETA_CL_SEX_1(-0.3, -1.0, 5.0)\n  \
+             V1 ~ WT power(center = 70) => THETA_V1_WT(1.0, 0.01, 5.0)",
+        ),
+    ];
+    let eta = [0.0, 0.0];
+    for kernel in ["transit", "ig"] {
+        for (case, relations) in cases {
+            let model = model_2cpt_covmodel(kernel, relations);
+            // Auto-generated θ start at PsN's scm defaults (~0.001), where every factor is
+            // ≈ 1; set each covariate θ so its factor is far from 1 (0.80, 0.74, 0.70).
+            let mut theta = model.default_params.theta.clone();
+            for (name, value) in
+                [("THETA_CL_WT", 0.75), ("THETA_V1_WT", 1.0), ("THETA_CL_SEX_1", -0.3)]
+            {
+                if let Some(i) = model.theta_names.iter().position(|n| n == name) {
+                    theta[i] = value;
+                }
+            }
+            let mut ev = crate::pk::EventPkParams::default();
+            crate::pk::compute_event_pk_params_into(&model, &subject, &theta, &eta, &mut ev);
+            let walk = absorption_walk_predictions(
+                model.pk_model,
+                &subject,
+                &ev.dose,
+                &ev.obs,
+                &ev.pk_only,
+                None,
+            )
+            .unwrap_or_else(|| panic!("{kernel}/{case}: the fixture sits in the tilting domain"));
+            let tw = crate::pk::compute_predictions_with_tv(twin(&model), &subject, &theta, &eta);
+            let rel = worst_rel(&tw, &walk);
+            println!("#3243 {kernel}/{case}: twin vs walk {rel:.3e}");
+            // Realised at c92fa891d + fix: ≤ 4.6e-13 (ig/v1), the twin's own
+            // `ode_reltol = 1e-12` error; ~11x headroom. Unfixed: 0.32 (transit/cl).
+            assert!(rel < 5e-12, "{kernel}/{case}: twin vs walk {rel:.3e}");
+        }
+    }
+}
+
+/// #3243 NONMEM anchor (`nonmem_anchor/transit_covmodel_twin.ctl`): a 2-cpt transit model whose
+/// covariate effects on CL (WT, SEX), V1 (WT) and MTT (FORM) all come from a
+/// `[covariate_model]`, against NONMEM's typical profile (ADVAN13 TOL=12, explicit n = 3
+/// Erlang chain, all θ FIX, zero Ω/Σ). `FORM = 1` (MTT × 20, KTR = 0.1) puts four of the eight
+/// subjects in flip-flop, so the production route sends them to the ODE **twin**; the other four
+/// stay on the closed-form **walk**. The route is asserted per subject, so each engine is
+/// anchored on its own four subjects.
+///
+/// The covariate θ are declared in `[parameters]` under the names the relations auto-generate,
+/// so the desugar defers to them — the path on which the pre-#3243 twin multiplied every factor
+/// in a second time (measured with the fix reverted: twin subjects 1.0 relative off NONMEM,
+/// walk subjects unchanged at 6.7e-12).
+#[test]
+fn covariate_model_on_both_routes_matches_nonmem() {
+    let model = parse_model_string(
+        r#"
+[parameters]
+  theta TVCL(4.0, FIX)
+  theta TVV1(30.0, FIX)
+  theta TVQ(3.0, FIX)
+  theta TVV2(60.0, FIX)
+  theta TVMTT(2.0, FIX)
+  theta THETA_CL_WT(0.75, FIX)
+  theta THETA_CL_SEX_1(-0.3, FIX)
+  theta THETA_V1_WT(1.0, FIX)
+  theta THETA_MTT_FORM_1(19.0, FIX)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL  = TVCL * exp(ETA_CL)
+  V1  = TVV1
+  Q   = TVQ
+  V2  = TVV2
+  MTT = TVMTT
+  NTR = 3
+[covariates]
+  WT   continuous
+  SEX  categorical(levels = [0, 1])
+  FORM categorical(levels = [0, 1])
+[covariate_model]
+  CL  ~ WT   power(center = 70)
+  CL  ~ SEX  categorical(ref = 0)
+  V1  ~ WT   power(center = 70)
+  MTT ~ FORM categorical(ref = 0)
+[structural_model]
+  pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+  ode_reltol = 1e-12
+  ode_abstol = 1e-14
+"#,
+    )
+    .expect("the anchor model parses");
+    let tw = twin(&model);
+    let pop = crate::read_nonmem_csv(
+        std::path::Path::new("nonmem_anchor/transit_covmodel_twin_ferx.csv"),
+        None,
+        None,
+    )
+    .expect("the anchor data loads");
+    // NONMEM's IPRED per subject, observation rows (MDV = 0) in record order.
+    let rows = nm_rows("nonmem_anchor/results/transit_covmodel_twin.tab");
+    let header = rows.iter().find(|r| r.first().map(String::as_str) == Some("ID")).expect("header");
+    let at = |l: &str| header.iter().position(|h| h == l).expect(l);
+    let (id, ipred, mdv) = (at("ID"), at("IPRED"), at("MDV"));
+    let mut nm: HashMap<String, Vec<f64>> = HashMap::new();
+    for r in rows.iter().filter(|r| r.len() == header.len() && r[0] != "ID") {
+        let num = |i: usize| -> f64 { r[i].parse().expect("a float") };
+        if num(mdv) == 0.0 {
+            nm.entry(format!("{}", num(id) as i64)).or_default().push(num(ipred));
+        }
+    }
+    let theta = model.default_params.theta.clone();
+    let eta = [0.0];
+    let mut worst = [0.0f64; 2]; // [walk, twin]
+    let mut on_twin = 0usize;
+    for s in &pop.subjects {
+        let slow = s.covariates["FORM"] == 1.0;
+        let route = crate::pk::effective_model_for_eval(&model, s, &theta, &eta);
+        assert_eq!(std::ptr::eq(route, tw), slow, "subject {}: FORM = 1 iff twin", s.id);
+        on_twin += usize::from(slow);
+        let got = crate::pk::compute_predictions_with_tv(&model, s, &theta, &eta);
+        let rel = worst_rel(&got, &nm[&s.id]);
+        let w = &mut worst[usize::from(slow)];
+        *w = w.max(rel); // nan-ok: worst_rel asserts every value finite
+    }
+    println!("#3243 anchor: walk vs NONMEM {:.3e}, twin vs NONMEM {:.3e}", worst[0], worst[1]);
+    assert_eq!((pop.subjects.len(), on_twin), (8, 4), "subjects, of which on the twin");
+    // Realised at c92fa891d + fix (macOS arm64): walk 6.7e-12, twin 4.3e-10 — the twin's
+    // RK45 at `ode_reltol = 1e-12` against ADVAN13 TOL=12. ~15x / ~12x headroom.
+    assert!(worst[0] < 1e-10, "walk vs NONMEM {:.3e}", worst[0]);
+    assert!(worst[1] < 5e-9, "twin vs NONMEM {:.3e}", worst[1]);
+}
