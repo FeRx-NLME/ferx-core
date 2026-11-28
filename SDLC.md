@@ -202,15 +202,12 @@ selected packages contains this feature"*. Qualifying them also keeps the
 members linking the `ferx-core` rlib the previous step just built rather than
 forcing a second compile under a different feature hash.
 
-`rust-toolchain.toml` pins a stock nightly, and `Check`, `Clippy` and `Format`
-use it. `Public API baseline` overrides to a *dated* nightly (via the same
-`RUSTUP_TOOLCHAIN` mechanism) because its output is rustdoc-derived and would
-otherwise drift nightly-to-nightly; the pin lives in
-`tools/update-public-api.sh` and the workflow reads it from there. The three coverage jobs deliberately override to **stable** via
-`RUSTUP_TOOLCHAIN` — the crate has no nightly-only code, and stable's rustc
-version holds for ~6 weeks against nightly's daily bump, which keeps their
-instrumented build cache (keyed on rustc version) warm instead of cold-rebuilding
-the dependency graph under coverage `RUSTFLAGS` on every run.
+`rust-toolchain.toml` pins `stable`, and every workflow job sets
+`RUSTUP_TOOLCHAIN: stable` (#3238). `Public API baseline` overrides to a *dated*
+nightly (via the same `RUSTUP_TOOLCHAIN` mechanism) because its output is
+rustdoc-JSON-derived, which only nightly emits, and would otherwise drift
+nightly-to-nightly; the pin lives in `tools/update-public-api.sh` and the workflow
+reads it from there.
 
 ### Future CI additions
 
