@@ -384,10 +384,10 @@ fn ctmm_intensity_time_varying_covariate_is_rejected() {
     assert_eq!(
         msg,
         "[markov_model] on CMT=2: a transition intensity references covariate `WT`, which is \
-         time-varying for subject `S3`. Time-varying covariates on the generator are not yet \
-         supported — the generator is evaluated at the baseline covariate value \
-         (time-homogeneous CTMM), so the fit would silently use the wrong intensity (#741). A \
-         drug-driven Q(t) is Phase 6; use a time-constant (baseline) covariate for now."
+         time-varying for subject `S3`. Time-varying covariates on the transition intensities \
+         are not yet supported — they are evaluated at the baseline covariate value, so the \
+         fit would silently use the wrong intensity (#741). Use a time-constant (baseline) \
+         covariate for now."
     );
     assert!(
         check_survival_tv_covariates(&model, &tte_cov_snapshot_pop("S3", snaps(70.0))).is_empty(),

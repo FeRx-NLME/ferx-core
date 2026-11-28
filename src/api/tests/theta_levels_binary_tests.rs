@@ -442,14 +442,16 @@ fn a_ctmm_generator_reading_a_changing_level_is_refused_naming_the_block() {
 [parameters]
   theta LQ01(-0.7, -6.0, 3.0)
   theta LQ10(-1.2, -6.0, 3.0)
+  theta B(0.1, -5.0, 5.0)
   theta PLACEBO[STUDY, TIME](0.0)
 [covariates]
   STUDY categorical
+  X     continuous
 [markov_model]
   type   = ctmm
   cmt    = 5
   states = [awake=0, asleep=1]
-  transition awake  -> asleep = exp(LQ01 + PLACEBO)
+  transition awake  -> asleep = exp(LQ01 + PLACEBO + B * X)
   transition asleep -> awake  = exp(LQ10)
 ",
     )
@@ -459,15 +461,16 @@ fn a_ctmm_generator_reading_a_changing_level_is_refused_naming_the_block() {
         model.theta_blocks().level_blocks()[0].record_cmts.is_empty(),
         "a CTMM's records define no levels"
     );
+    let (level, covariate) = both_sides(&model, true);
+    assert!(covariate.ends_with("(#741). Use a time-constant (baseline) covariate for now."));
     assert_eq!(
-        changing_level_refusal(&model),
+        level,
         "[markov_model] on CMT=5: a transition intensity references θ level block `PLACEBO`, \
          whose level changes between records, which is time-varying for subject `1`. \
-         Time-varying covariates on the generator are not yet supported — the generator is \
-         evaluated at the baseline covariate value (time-homogeneous CTMM), so the fit would \
-         silently use the wrong intensity (#741). A drug-driven Q(t) is Phase 6. Key `PLACEBO` \
-         on columns that are constant within the subject, or keep the block out of the \
-         generator."
+         Time-varying covariates on the transition intensities are not yet supported — they \
+         are evaluated at the baseline covariate value, so the fit would silently use the \
+         wrong intensity (#741). Key `PLACEBO` on columns that are constant within the \
+         subject, or keep the block out of the intensities."
     );
 }
 
@@ -511,6 +514,34 @@ fn changing_level_refusal(model: &crate::types::CompiledModel) -> String {
     msg
 }
 
+/// Both sides of an arm's level-or-covariate gate, for a model whose arm reads the data
+/// covariate `X` as well as `PLACEBO` (#2592): the [`changing_level_refusal`] text, and
+/// the text when `X` changes instead, which must name `X` with no re-key remedy.
+///
+/// With `by_reader` (an arm that names the input it reads, not the first one that varies),
+/// the level text must not change when an unread `AGE` also varies. `AGE` sorts before
+/// `__level_PLACEBO`, so a remedy taken from the first varying input, not from the
+/// reported one, gives `AGE`'s covariate advice.
+fn both_sides(model: &crate::types::CompiledModel, by_reader: bool) -> (String, String) {
+    let level = changing_level_refusal(model);
+    if by_reader {
+        let beside =
+            crate::api::check_survival_tv_covariates(model, &vary(changing_level(2.0), "AGE"));
+        assert_eq!(beside.len(), 1, "{beside:?}");
+        assert_eq!(beside[0].message, level, "an unread AGE must not change the text");
+    }
+    let refused = crate::api::check_survival_tv_covariates(model, &vary(changing_level(1.0), "X"));
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let covariate = refused[0].message.clone();
+    assert!(
+        covariate.contains("covariate `X`")
+            && !covariate.contains("θ level block")
+            && !covariate.contains("Key `"),
+        "{covariate}"
+    );
+    (level, covariate)
+}
+
 /// #2592: an analytic hazard reading a block whose level changes within the subject is
 /// refused naming the block, with the re-key remedy, not "a time-constant (baseline)
 /// covariate". The covariate text is pinned in
@@ -523,25 +554,30 @@ fn an_analytic_hazard_reading_a_changing_level_is_refused_naming_the_block() {
         r"
 [parameters]
   theta LAM(0.1, 0.001, 10.0)
+  theta B(0.1, -5.0, 5.0)
   theta PLACEBO[STUDY, TIME](0.0)
 [covariates]
   STUDY categorical
+  X     continuous
 [event_model]
   cmt    = 2
   family = exponential
-  scale  = LAM * exp(PLACEBO)
+  scale  = LAM * exp(PLACEBO + B * X)
 ",
     )
     .unwrap()
     .model;
+    let (level, covariate) = both_sides(&model, true);
+    assert!(covariate
+        .ends_with("(#741). Use a time-constant (baseline) covariate on the hazard for now."));
     assert_eq!(
-        changing_level_refusal(&model),
+        level,
         "[event_model] on CMT=2: the survival hazard references θ level block `PLACEBO`, whose \
          level changes between records, which is time-varying for subject `1`. Time-varying \
          covariates on a hazard are not yet supported — the analytic hazard is evaluated at \
          the baseline covariate value, so the fit would silently use the wrong hazard (#741). \
-         Key `PLACEBO` on columns that are constant within the subject, or remove the block \
-         from the hazard."
+         Key `PLACEBO` on columns that are constant within the subject, or keep the block out \
+         of the hazard's parameters."
     );
 }
 
@@ -571,22 +607,28 @@ const ODE_HAZARD_LEVEL: &str = r"
   DV ~ proportional(PROP)
 ";
 
-/// The ODE-accumulated arm names the first time-varying input in byte order (`tv` is a
-/// `BTreeSet`), so beside a changing level index (`__level_PLACEBO`) an uppercase column
-/// is named as a covariate, with today's text, and a lowercase one sorts after the index,
-/// which is named as the block (#2592).
+/// Give subject `1` of `pop` a data column `column` stepping from 70 to 80 between its two
+/// observations, so it is time-varying.
+fn vary(mut pop: Population, column: &str) -> Population {
+    let s = &mut pop.subjects[0];
+    s.covariates.insert(column.into(), 70.0);
+    for (snap, v) in s.obs_covariates.iter_mut().zip([70.0, 80.0]) {
+        snap.insert(column.into(), v);
+    }
+    pop
+}
+
+/// The ODE-accumulated arm names the first time-varying input in byte order (the names
+/// come out of a `BTreeSet`), so beside a changing level index (`__level_PLACEBO`) an
+/// uppercase column is named as a covariate, with the covariate text, and a lowercase one
+/// sorts after the index, which is named as the block, with the re-key remedy (#2592).
 ///
 /// Mutation: name every input as a block, or every one as a covariate, and one side dies.
 #[test]
 fn an_ode_hazard_names_the_first_changing_input_in_byte_order() {
     let model = parse_full_model(ODE_HAZARD_LEVEL).unwrap().model;
     let msg = |column: &str| {
-        let mut pop = changing_level(2.0);
-        let s = &mut pop.subjects[0];
-        s.covariates.insert(column.into(), 70.0);
-        for (snap, v) in s.obs_covariates.iter_mut().zip([70.0, 80.0]) {
-            snap.insert(column.into(), v);
-        }
+        let pop = vary(changing_level(2.0), column);
         let refused = crate::api::check_survival_tv_covariates(&model, &pop);
         assert_eq!(refused.len(), 1, "{refused:?}");
         refused[0].message.clone()
@@ -604,7 +646,8 @@ fn an_ode_hazard_names_the_first_changing_input_in_byte_order() {
     assert!(
         lower.contains(
             "but θ level block `PLACEBO`, whose level changes between records, is time-varying"
-        ) && !lower.contains("`wt`")
+        ) && lower.contains("Key `PLACEBO` on columns that are constant within the subject")
+            && !lower.contains("`wt`")
             && !lower.contains("__level_"),
         "{lower}"
     );
@@ -719,7 +762,7 @@ fn ferx_check_names_a_changing_level_block_on_a_hazard() {
     }
 }
 
-/// A drug-driven CTMM whose `CL` reads `PLACEBO`, a block keyed on `TIME`: the generator
+/// A drug-driven CTMM whose `CL` reads `PLACEBO`, a block keyed on `TIME`, and `X`: the generator
 /// reads `central / V`, solved under the baseline snapshot (#1854).
 #[cfg(feature = "markov")]
 const DRUG_DRIVEN_CTMM_LEVEL: &str = r"
@@ -729,12 +772,14 @@ const DRUG_DRIVEN_CTMM_LEVEL: &str = r"
   theta LQ01(-0.7, -6.0, 3.0)
   theta LQ10(-1.2, -6.0, 3.0)
   theta SLOPE(0.4, -5.0, 5.0)
+  theta B(0.1, -5.0, 5.0)
   theta PLACEBO[STUDY, TIME](0.0)
   sigma PROP ~ 0.04 (sd)
 [covariates]
   STUDY categorical
+  X     continuous
 [individual_parameters]
-  CL = TVCL * exp(PLACEBO)
+  CL = TVCL * exp(PLACEBO + B * X)
   V  = TVV
 [structural_model]
   ode(obs_cmt=central, states=[central])
@@ -760,8 +805,10 @@ const DRUG_DRIVEN_CTMM_LEVEL: &str = r"
 #[test]
 fn a_drug_driven_ctmm_disposition_reading_a_changing_level_is_refused_naming_the_block() {
     let model = parse_full_model(DRUG_DRIVEN_CTMM_LEVEL).unwrap().model;
+    let (level, covariate) = both_sides(&model, true);
+    assert!(covariate.ends_with("Hold `X` constant within each subject for now."), "{covariate}");
     assert_eq!(
-        changing_level_refusal(&model),
+        level,
         "[markov_model] on CMT=5: the drug-driven (time-inhomogeneous) CTMM generator reads \
          model states solved with the individual parameters at their baseline covariate \
          values, but `CL` reads θ level block `PLACEBO`, whose level changes between records, \
@@ -784,8 +831,15 @@ fn a_drug_driven_ctmm_disposition_reading_a_changing_level_is_refused_naming_the
 fn a_drug_driven_ctmm_without_its_ode_program_names_a_changing_level_block() {
     let mut model = parse_full_model(DRUG_DRIVEN_CTMM_LEVEL).unwrap().model;
     model.ode_spec.as_mut().expect("ODE model").rhs_program = None;
+    // This arm names the first varying input (`tv[0]`), so no unread column beside it.
+    let (level, covariate) = both_sides(&model, false);
+    assert!(
+        covariate.contains("so whether the covariate reaches that solve")
+            && covariate.ends_with(", or hold the covariate constant within each subject."),
+        "{covariate}"
+    );
     assert_eq!(
-        changing_level_refusal(&model),
+        level,
         "[markov_model] on CMT=5: θ level block `PLACEBO`, whose level changes between \
          records, is time-varying for subject `1`, and this model's drug-driven \
          (time-inhomogeneous) CTMM generator reads an [odes] solve run at the baseline \

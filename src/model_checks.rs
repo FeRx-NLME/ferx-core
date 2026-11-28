@@ -1089,26 +1089,6 @@ pub(crate) fn check_covariate_levels(
     diags
 }
 
-/// Reject a model / dataset where a **survival hazard references a time-varying covariate**,
-/// currently silently frozen at its baseline value (#741).
-///
-/// The analytic hazard [`crate::types::HazardParamFn`] takes no time argument and sees the
-/// baseline covariate snapshot; the ODE-accumulated (joint PK-TTE) hazard is integrated with
-/// the PK-parameter vector frozen at `t=0` (`survival::ode_cumhaz_hazard`). Either would use the
-/// wrong hazard silently, so reject up front, as `check_transit_support` does on the PK path.
-///
-/// The scope is deliberately tight:
-///   * an **analytic** hazard rejects only when a covariate its *own* closed-form parameters
-///     reference (`hazard_covariates`) is time-varying (a covariate used solely by a shared PK
-///     model, e.g. a frailty-only joint fit, is fine);
-///   * an **ODE-accumulated** hazard rejects on *any* time-varying covariate, since the whole
-///     PK-parameter vector is frozen at `t=0`.
-///
-/// Returns an empty list when none applies, else one `E_ENDPOINT_TV_COVARIATE` error whose block
-/// is the endpoint's (`binary_model`, `markov_model` or `event_model`). `fit()` and every predict
-/// / simulate entry point surface it as an `Err` (#898); `ferx check` through
-/// [`check_model_data_rule`] (#1774).
-///
 /// How an `E_ENDPOINT_TV_COVARIATE` message names the time-varying input `name`: a data covariate
 /// by its column, a θ level block's synthesized index column (#2562) by the block (`__level_*` is
 /// engine plumbing).
@@ -1124,9 +1104,15 @@ pub(crate) fn tv_reference(name: &str) -> String {
 #[cfg(feature = "survival")]
 pub(crate) fn tv_remedy(name: &str, otherwise: &str) -> String {
     match tv_level_block(name) {
-        Some(block) => format!("Key {}, or {otherwise}.", tv_rekey(block)),
+        Some(block) => tv_level_remedy(block, otherwise),
         None => format!("Hold `{name}` constant within the subject, or {otherwise}."),
     }
+}
+
+/// The re-key remedy sentence for level block `block`, ending in `otherwise`.
+#[cfg(feature = "survival")]
+fn tv_level_remedy(block: &str, otherwise: &str) -> String {
+    format!("Key {}, or {otherwise}.", tv_rekey(block))
 }
 
 /// The θ level block whose synthesized index column `name` is, if it is one: the one test
@@ -1146,10 +1132,9 @@ fn tv_rekey(block: &str) -> String {
 /// (whose remedy sentence differs per arm, #2592).
 #[cfg(feature = "survival")]
 fn tv_remedy_or(name: &str, otherwise: &str, covariate: &str) -> String {
-    if tv_level_block(name).is_some() {
-        tv_remedy(name, otherwise)
-    } else {
-        covariate.to_string()
+    match tv_level_block(name) {
+        Some(block) => tv_level_remedy(block, otherwise),
+        None => covariate.to_string(),
     }
 }
 
@@ -1165,13 +1150,32 @@ fn tv_subject(name: &str) -> String {
     }
 }
 
+/// Reject a model / dataset where a **survival hazard references a time-varying covariate**,
+/// currently silently frozen at its baseline value (#741).
+///
+/// The analytic hazard [`crate::types::HazardParamFn`] takes no time argument and sees the
+/// baseline covariate snapshot; the ODE-accumulated (joint PK-TTE) hazard is integrated with
+/// the PK-parameter vector frozen at `t=0` (`survival::ode_cumhaz_hazard`). Either would use the
+/// wrong hazard silently, so reject up front, as `check_transit_support` does on the PK path.
+///
+/// The scope is deliberately tight:
+///   * an **analytic** hazard rejects only when a covariate its *own* closed-form parameters
+///     reference (`hazard_covariates`) is time-varying (a covariate used solely by a shared PK
+///     model, e.g. a frailty-only joint fit, is fine);
+///   * an **ODE-accumulated** hazard rejects on *any* time-varying covariate, since the whole
+///     PK-parameter vector is frozen at `t=0`.
+///
+/// Returns an empty list when none applies, else one `E_ENDPOINT_TV_COVARIATE` error whose block
+/// is the endpoint's (`binary_model`, `count_model`, `markov_model` or `event_model`). `fit()`
+/// and every predict / simulate entry point surface it as an `Err` (#898); `ferx check` through
+/// [`check_model_data_rule`] (#1774).
 #[cfg(feature = "survival")]
 pub(crate) fn check_survival_tv_covariates(
     model: &CompiledModel, population: &Population,
 ) -> Vec<Diagnostic> {
     use crate::types::{EndpointLikelihood, HazardSpec};
-    // One code for the four texts: the cause is the same (a time-varying covariate read
-    // by a closure that takes no time), and only the endpoint's block differs.
+    // One code for every text: the cause is the same (a time-varying covariate read by a
+    // closure that takes no time), and only the endpoint's block differs.
     let refuse = |block: &str, message: String| {
         vec![Diagnostic::error("E_ENDPOINT_TV_COVARIATE", message).with_block(block)]
     };
@@ -1271,8 +1275,8 @@ pub(crate) fn check_survival_tv_covariates(
                 }
                 continue;
             }
-            // CTMM (#759): the generator is built once per subject from the baseline
-            // covariate snapshot (time-homogeneous — a drug-driven Q(t) is Phase 6), so a
+            // CTMM (#759): the intensities read the subject's baseline covariate snapshot,
+            // whether the generator is time-homogeneous or drug-driven (#1854), so a
             // time-varying covariate on a transition intensity would be silently frozen.
             #[cfg(feature = "markov")]
             if let EndpointLikelihood::Ctmm { generator_covariates, generator_states, .. } =
@@ -1284,21 +1288,19 @@ pub(crate) fn check_survival_tv_covariates(
                     return refuse(
                         "markov_model",
                         format!(
-                        "[markov_model] on CMT={cmt}: a transition intensity references {}, \
+                            "[markov_model] on CMT={cmt}: a transition intensity references {}, \
                          which is time-varying for subject `{}`. Time-varying covariates \
-                         on the generator are not yet supported — the generator is evaluated at the \
-                         baseline covariate value (time-homogeneous CTMM), so the fit would \
-                         silently use the wrong intensity (#741). A drug-driven Q(t) is \
-                         Phase 6{}",
-                        tv_reference(name),
-                        subject.id,
-                        // The level remedy is a sentence of its own.
-                        if tv_level_block(name).is_some() {
-                            format!(". {}", tv_remedy(name, "keep the block out of the generator"))
-                        } else {
-                            "; use a time-constant (baseline) covariate for now.".to_string()
-                        },
-                    ),
+                         on the transition intensities are not yet supported — they are \
+                         evaluated at the baseline covariate value, so the fit would \
+                         silently use the wrong intensity (#741). {}",
+                            tv_reference(name),
+                            subject.id,
+                            tv_remedy_or(
+                                name,
+                                "keep the block out of the intensities",
+                                "Use a time-constant (baseline) covariate for now.",
+                            ),
+                        ),
                     );
                 }
                 // A drug-driven generator also reads the `[odes]` solve, which runs under
@@ -1384,7 +1386,7 @@ pub(crate) fn check_survival_tv_covariates(
                             subject.id,
                             tv_remedy_or(
                                 name,
-                                "remove the block from the hazard",
+                                "keep the block out of the hazard's parameters",
                                 "Use a time-constant (baseline) covariate on the hazard for now.",
                             ),
                         ),
