@@ -859,7 +859,7 @@ discriminator is the fastest mode,
 $$\lambda_{\max} = \max_i |\operatorname{Re} \lambda_i(J)|, \qquad \tau_{\text{fast}} = 1/\lambda_{\max},$$
 
 and a system whose fastest mode decays faster than `1/30` of a time unit
-(`λ_max ≥ 30`) starts on a stiff method — `rodas4`, or `rodas5p` when `ode_reltol ≤ 1e-8`.
+(`λ_max ≥ 30`) starts on a stiff method — `rodas4`, or `rodas5p` when `ode_reltol ≤ 1e-9`.
 Everything else stays on the explicit default. Naming any other `ode_method` still forces that
 method exactly; `auto` is the only value that decides anything.
 

@@ -431,6 +431,11 @@ fn a_stiff_ode_fit_reports_the_solver_decisions() {
     let result = fit(&model, &pop, &model.default_params, &one_iteration_opts()).expect("fit");
     let note = &ode_solver_entry(&result).expect("an ode_solver warning").message;
     assert!(note.contains("ode_method = rodas5p"), "{note}");
+    // …and a caller's own `ode_reltol` wins over the pin, as it does in the integrator.
+    let opts = FitOptions { ode_reltol: 1e-6, ..one_iteration_opts() };
+    let result = fit(&model, &pop, &model.default_params, &opts).expect("fit");
+    let note = &ode_solver_entry(&result).expect("an ode_solver warning").message;
+    assert!(note.contains("ode_method = rodas4"), "{note}");
 }
 
 /// …and a model the probe reads as non-stiff stays silent, so the diagnostic does not become

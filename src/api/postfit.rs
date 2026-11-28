@@ -4105,8 +4105,9 @@ pub(crate) fn ode_solver_diagnostics_warning(
              segments are the ones the stiffness probe judged stiff, a verdict that can be wrong \
              on a model that is not stiff. To skip the probe, name the stiff method \
              (ode_method = {stiff}, the one auto escalated to), which then runs every segment. \
-             Pin {explicit} only if those segments are not stiff: on a stiff system it can exhaust its step budget, \
-             freeze-pad them and return {wrong}, which W_ODE_SOLVER_DIAGNOSTICS reports. \
+             Pin {explicit} only if those segments are not stiff: on a stiff system it can \
+             exhaust its step budget, freeze-pad them and return {wrong}, which \
+             W_ODE_SOLVER_DIAGNOSTICS reports. \
              Compare the results against a stiff method before keeping it.",
             explicit = crate::ode::OdeMethod::EXPLICIT_FALLBACK.as_str(),
             // #3206: the method `auto` escalates to, not a fixed pair.

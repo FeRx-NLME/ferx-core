@@ -374,8 +374,8 @@ fn unchecked_warning(what: &str) -> String {
         "{NOT_CHECKED_TOKEN}: whether the OFV is settled at the fit's ODE tolerance {what}. The \
          missing check did not change the OFV, and nothing vouches for it either: refit once \
          with tighter ode_reltol / ode_abstol and compare the OFV before comparing models by it \
-         (#2994). A re-solve that did not integrate cleanly, or a W_ODE_SOLVER_DIAGNOSTICS \
-         that reports freeze-padded segments, means the OFV is not reliable at all (#3154)."
+         (#2994). Next to a W_ODE_SOLVER_DIAGNOSTICS that reports freeze-padded segments, the \
+         OFV is not reliable at all (#3154)."
     )
 }
 

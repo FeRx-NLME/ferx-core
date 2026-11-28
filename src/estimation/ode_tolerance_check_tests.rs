@@ -342,7 +342,7 @@ fn a_check_that_could_not_run_is_reported_not_silent() {
         "whether the OFV is settled at the fit's ODE tolerance could not be checked",
         "could not be completed, because pool build failed.",
         "The missing check did not change the OFV, and nothing vouches for it either",
-        "or a W_ODE_SOLVER_DIAGNOSTICS that reports freeze-padded segments, means the OFV is not",
+        "Next to a W_ODE_SOLVER_DIAGNOSTICS that reports freeze-padded segments, the OFV is not",
         "refit once with tighter ode_reltol / ode_abstol and compare the OFV",
     ] {
         assert!(msg.contains(clause), "missing {clause:?} in {msg}");
