@@ -86,6 +86,7 @@ on:
       - 'examples/**'                       # `.ferx` models the anchors load (e.g. the adaptive vanco suite)
       - 'nonmem_anchor/**'                  # committed NONMEM control streams, data and `.phi` references
       - 'src/**'                            # everything linked into the fits
+      - 'stan_anchor/**'                    # Stan reference models + draws the density posterior anchor reads (#2669)
       - 'tests/**'                          # the gated fits themselves + the shared tests/common harness
       - 'tools/**'                          # scripts CI itself executes (preflight, the API baseline)
 
