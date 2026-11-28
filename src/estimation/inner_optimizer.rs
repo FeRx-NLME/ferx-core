@@ -2613,9 +2613,11 @@ fn find_ebe_impl_from(
     );
     // Every consumer sizes κ̂ by the occasion groups (`stacked_mode`, the R-matrix, fitrx),
     // so the route must hand back exactly that many blocks or the subject is silently
-    // declined to FD (#3233). Checked at the exit so it covers both routes. A `hard_reject`
-    // (the nested `unprepared` placeholder carries no κ) is never stacked; it is exempt by
-    // its flag, since asking `unprepared` here would build the subject's layout once more
+    // declined to FD (#3233). Checked at the exit so it covers both routes. Any
+    // `hard_reject` is exempt: the outer loop never stacks one (the nested `unprepared`
+    // placeholder carries no κ; the ODE-IOV start reject and the cancelled placeholder
+    // carry theirs). The flag is read rather than `unprepared` itself, which would build
+    // the subject's layout once more
     // (`an_ebe_search_builds_the_subject_layout_a_fixed_number_of_times`).
     debug_assert!(
         ebe.hard_reject || ebe.kappas.len() == kappa_group_count(model, subject),
