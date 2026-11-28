@@ -960,6 +960,160 @@ fn route_is_decided_per_subject_at_its_parameters_on_both_sides_of_flip_flop() {
     }
 }
 
+// ── A time-varying covariate on V1 reaches the twin's `obs_scale` (#3248) ───────────────
+
+/// #3248: the ODE twin of a closed-form transit/IG model divides each observation by V1 at
+/// that record's covariates, as the walk reads its concentration. The twin's
+/// `obs_scale = V1` was evaluated once at the baseline, so with `V1 ∝ WT` and
+/// `WT = 52 + 3j` on observation `j` it read twin/walk = WT_j/52 (1.000 → 1.519).
+///
+/// Engines: the walk (`absorption_walk_predictions`, called directly) vs
+/// `compute_predictions_with_tv` on the twin, an ODE model. η ≠ 0 on both CL and V1; three
+/// doses 12 h apart observed to 48 h, so every observation after the first carries residual
+/// drug from a dose given at another WT. The covariate is written in
+/// `[individual_parameters]` (not a `[covariate_model]`, which #3243 is about).
+#[test]
+fn the_twin_divides_by_v1_at_each_records_covariates() {
+    let obs: Vec<(f64, u32, f64)> = [1.0, 3.0, 6.0, 11.0, 14.0, 23.0, 26.0, 30.0, 36.0, 48.0]
+        .iter()
+        .enumerate()
+        .map(|(j, &t)| (t, 1, 52.0 + 3.0 * j as f64))
+        .collect();
+    let mut subject = subject_from(&[(0.0, 1, 52.0), (12.0, 1, 55.0), (24.0, 1, 64.0)], &obs);
+    subject.covariates = wt(52.0);
+    subject.occasions.clear();
+    subject.dose_occasions.clear();
+    let eta = [0.15, -0.2];
+    for kernel in ["transit", "ig"] {
+        let (thetas, params, pk) = match kernel {
+            "transit" => (
+                "  theta TVA(3.0, 0.0, 30.0)\n  theta TVB(2.5, 0.05, 24.0)",
+                "  NTR = TVA\n  MTT = TVB",
+                "pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)",
+            ),
+            _ => (
+                "  theta TVA(2.5, 0.05, 24.0)\n  theta TVB(0.5, 0.01, 5.0)",
+                "  MAT = TVA\n  CV2 = TVB",
+                "pk two_cpt_ig(cl=CL, v1=V1, q=Q, v2=V2, mat=MAT, cv2=CV2)",
+            ),
+        };
+        let model = parse_model_string(&format!(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV1(30.0, 1.0, 500.0)\n  \
+             theta TVQ(3.0, 0.1, 100.0)\n  theta TVV2(60.0, 1.0, 1000.0)\n{thetas}\n  \
+             omega ETA_CL ~ 0.09\n  omega ETA_V1 ~ 0.09\n  sigma PROP_ERR ~ 0.1 (sd)\n\
+             [individual_parameters]\n  CL = TVCL * (WT/70)^0.75 * exp(ETA_CL)\n  \
+             V1 = TVV1 * (WT/70) * exp(ETA_V1)\n  Q = TVQ\n  V2 = TVV2\n{params}\n\
+             [structural_model]\n  {pk}\n[error_model]\n  DV ~ proportional(PROP_ERR)\n\
+             [fit_options]\n  ode_reltol = 1e-12\n  ode_abstol = 1e-14\n"
+        ))
+        .expect("the #3248 twin fixture parses");
+        let theta = model.default_params.theta.clone();
+        let mut ev = crate::pk::EventPkParams::default();
+        crate::pk::compute_event_pk_params_into(&model, &subject, &theta, &eta, &mut ev);
+        let walk = absorption_walk_predictions(
+            model.pk_model,
+            &subject,
+            &ev.dose,
+            &ev.obs,
+            &ev.pk_only,
+            None,
+        )
+        .unwrap_or_else(|| panic!("{kernel}: the fixture sits in the tilting domain"));
+        let tw = crate::pk::compute_predictions_with_tv(twin(&model), &subject, &theta, &eta);
+        let rel = worst_rel(&tw, &walk);
+        println!("#3248 {kernel}: twin vs walk {rel:.3e}");
+        // Realised: 4.6e-13 (transit), 5.2e-13 (ig), the twin's `ode_reltol = 1e-12`
+        // error; ~10x headroom.
+        assert!(rel < 5e-12, "{kernel}: twin vs walk {rel:.3e}");
+    }
+}
+
+/// #3248 NONMEM anchor (`nonmem_anchor/obs_scale_tv_wt.ctl`): a 2-cpt model with an n = 3
+/// transit chain and `V1 ∝ WT`, WT changing on every record (doubling over 96 h), observed as
+/// NONMEM's `S5 = V1` — compartment 5 scaled by V1 on the current record. ADVAN13 TOL=12, all
+/// θ FIX, zero Ω/Σ, so IPRED is the typical profile. Two ferx models read it:
+///
+/// - a plain `[odes]` model, the explicit chain with `[scaling] obs_scale = V1`, on the
+///   NONMEM-keyed data: the ODE event walk on all eight subjects;
+/// - the closed form `pk two_cpt_transit` on the ferx-keyed data, whose `FORM = 1` subjects
+///   (MTT × 20, flip-flop) the router sends to the ODE **twin** (`obs_scale = V1`) and whose
+///   `FORM = 0` subjects stay on the closed-form **walk**. The route is asserted per subject.
+///
+/// Before #3248 both `obs_scale` routes divided by the baseline V1, so they missed NONMEM by up
+/// to V1(96 h)/V1(0) − 1 = 1.0 relative, while the walk, which reads its concentration at the
+/// record's V1, matched.
+#[test]
+fn obs_scale_under_a_time_varying_v1_matches_nonmem_on_every_route() {
+    let common = "[parameters]\n  theta TVCL(4.0, FIX)\n  theta TVV1(30.0, FIX)\n  \
+                  theta TVQ(3.0, FIX)\n  theta TVV2(60.0, FIX)\n  theta TVMTT(2.0, FIX)\n  \
+                  omega ETA_CL ~ 0.09\n  sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n  \
+                  CL = TVCL * (WT/70)^0.75 * exp(ETA_CL)\n  V1 = TVV1 * (WT/70)\n  Q = TVQ\n  \
+                  V2 = TVV2\n  MTT = TVMTT * (1 + 19 * FORM)\n";
+    let tail = "[error_model]\n  DV ~ proportional(PROP_ERR)\n[fit_options]\n  \
+                ode_reltol = 1e-12\n  ode_abstol = 1e-14\n";
+    let ode = parse_model_string(&format!(
+        "{common}  KTR = 4 / MTT\n[structural_model]\n  \
+         ode(obs_cmt=central, states=[tr1, tr2, tr3, tr4, central, periph])\n[odes]\n  \
+         d/dt(tr1) = -KTR * tr1\n  d/dt(tr2) = KTR * tr1 - KTR * tr2\n  \
+         d/dt(tr3) = KTR * tr2 - KTR * tr3\n  d/dt(tr4) = KTR * tr3 - KTR * tr4\n  \
+         d/dt(central) = KTR * tr4 - (CL/V1 + Q/V1) * central + Q/V2 * periph\n  \
+         d/dt(periph) = Q/V1 * central - Q/V2 * periph\n[scaling]\n  obs_scale = V1\n{tail}"
+    ))
+    .expect("the ODE anchor model parses");
+    let closed = parse_model_string(&format!(
+        "{common}  NTR = 3\n[structural_model]\n  \
+         pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)\n{tail}"
+    ))
+    .expect("the closed-form anchor model parses");
+    let tw = twin(&closed);
+    let load = |f: &str| {
+        crate::read_nonmem_csv(std::path::Path::new(&format!("nonmem_anchor/{f}")), None, None)
+            .expect("the anchor data loads")
+    };
+    let (pop_ode, pop_closed) = (load("obs_scale_tv_wt.csv"), load("obs_scale_tv_wt_ferx.csv"));
+    // NONMEM's IPRED per subject, observation rows (MDV = 0) in record order.
+    let rows = nm_rows("nonmem_anchor/results/obs_scale_tv_wt.tab");
+    let header = rows.iter().find(|r| r.first().map(String::as_str) == Some("ID")).expect("header");
+    let at = |l: &str| header.iter().position(|h| h == l).expect(l);
+    let (id, ipred, mdv) = (at("ID"), at("IPRED"), at("MDV"));
+    let mut nm: HashMap<String, Vec<f64>> = HashMap::new();
+    for r in rows.iter().filter(|r| r.len() == header.len() && r[0] != "ID") {
+        let num = |i: usize| -> f64 { r[i].parse().expect("a float") };
+        if num(mdv) == 0.0 {
+            nm.entry(format!("{}", num(id) as i64)).or_default().push(num(ipred));
+        }
+    }
+    let theta = closed.default_params.theta.clone();
+    let eta = [0.0];
+    let mut worst = [0.0f64; 3]; // [ODE, walk, twin]
+    let mut on_twin = 0usize;
+    for (so, sc) in pop_ode.subjects.iter().zip(&pop_closed.subjects) {
+        assert!(so.has_tv_covariates() && sc.has_tv_covariates(), "subject {}", so.id);
+        let rel =
+            worst_rel(&crate::pk::compute_predictions_with_tv(&ode, so, &theta, &eta), &nm[&so.id]);
+        worst[0] = worst[0].max(rel); // nan-ok: worst_rel asserts every value finite
+        let slow = sc.covariates["FORM"] == 1.0;
+        let route = crate::pk::effective_model_for_eval(&closed, sc, &theta, &eta);
+        assert_eq!(std::ptr::eq(route, tw), slow, "subject {}: FORM = 1 iff twin", sc.id);
+        on_twin += usize::from(slow);
+        let got = crate::pk::compute_predictions_with_tv(&closed, sc, &theta, &eta);
+        let rel = worst_rel(&got, &nm[&sc.id]);
+        let w = &mut worst[1 + usize::from(slow)];
+        *w = w.max(rel); // nan-ok: worst_rel asserts every value finite
+    }
+    println!(
+        "#3248 anchor vs NONMEM: ODE {:.3e}, walk {:.3e}, twin {:.3e}",
+        worst[0], worst[1], worst[2]
+    );
+    assert_eq!((pop_closed.subjects.len(), on_twin), (8, 4), "subjects, of which on the twin");
+    // Realised (Linux x86_64 and macOS arm64 alike): ODE 4.2e-10, walk 8.6e-12, twin 4.2e-10 — the ODE routes' RK45
+    // at `ode_reltol = 1e-12` against ADVAN13 TOL=12; ~12x headroom. With the value path put
+    // back on the baseline snapshot: ODE and twin 1.0 relative off, the walk unchanged.
+    assert!(worst[0] < 5e-9, "ODE vs NONMEM {:.3e}", worst[0]);
+    assert!(worst[1] < 1e-10, "walk vs NONMEM {:.3e}", worst[1]);
+    assert!(worst[2] < 5e-9, "twin vs NONMEM {:.3e}", worst[2]);
+}
+
 // ── A NaN parameter (#2134) ─────────────────────────────────────────────────────────────
 
 /// The four closed-form absorption models on a static subject, and the observation index
@@ -1317,9 +1471,9 @@ fn model_2cpt_covmodel(kernel: &str, relations: &str) -> CompiledModel {
 ///
 /// Engines: the closed side is the walk (`absorption_walk_predictions`, called directly);
 /// the other is `compute_predictions_with_tv` on the twin, an ODE model. η = 0, static
-/// covariates away from every centre (`WT = 52` vs 70, `SEX = 1` vs ref 0) — static, baseline
-/// included, because the twin's `obs_scale = V1` is a baseline snapshot (`apply_scaling`), so
-/// a time-varying covariate on V1 is a separate disagreement — and three doses
+/// covariates away from every centre (`WT = 52` vs 70, `SEX = 1` vs ref 0) — static, so this
+/// case is about the covariate model alone (a time-varying V1 is
+/// `the_twin_divides_by_v1_at_each_records_covariates`, #3248) — and three doses
 /// 12 h apart observed to 48 h, so every observation after the first dose carries residual
 /// drug. Each relation set is its own case — CL alone (seen in trough and AUC), V1 alone
 /// (seen only in the shape and the peak), and both plus a categorical on CL — so a double

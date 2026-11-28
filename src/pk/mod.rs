@@ -555,7 +555,7 @@ impl RecordParamMemo {
 
 /// Divide each prediction in-place by the scale derived from `model.scaling`
 /// (**divisive**: `obs_scale = 1000` maps mg/L → mg/mL). `ScalingSpec::None` is a no-op.
-/// `ExpressionScale` is evaluated on a subject-static `pk_param_fn` snapshot. Form C
+/// `ExpressionScale` is evaluated per observation (`obs_scale_divisors`). Form C
 /// (`y = <expr>`) does not come through here.
 #[inline]
 pub fn apply_scaling(
@@ -567,33 +567,55 @@ pub fn apply_scaling(
     if matches!(model.scaling, ScalingSpec::None) {
         return;
     }
-    let scales = obs_scale_divisors(model, subject, theta, eta, &subject.obs_cmts);
+    let scales = obs_scale_divisors(model, subject, theta, eta, 0..subject.obs_cmts.len());
     for (i, pred) in preds.iter_mut().enumerate() {
         *pred = divide_by_obs_scale(*pred, scales.get(i).copied().unwrap_or(f64::NAN));
     }
 }
 
-/// The `[scaling]` Form A/B divisor for each entry of `cmts`, under the subject-static
-/// snapshot [`apply_scaling`] divides by (`pk_param_fn` at baseline covariates, `t = 0`).
-/// Shared with the adaptive driver (#2129). Invalid scales come back `NaN` (see
+/// The `[scaling]` Form A/B divisor of each observation in `obs`, evaluated as NONMEM's `S2 = V`
+/// reads `V`: at that record's own covariates and `TIME` (#3248; it was a baseline `t = 0`
+/// snapshot for the whole subject). One `pk_param_fn` evaluation serves consecutive
+/// observations with the same inputs ([`RecordParamMemo`]), so a subject-static subject still
+/// evaluates once. The adjoint plan divides by the same scale (`divide_by_obs_scales` in
+/// `sens/ode_adjoint.rs`). Invalid scales come back `NaN` (see
 /// [`ScalingSpec::build_obs_scale_array`]).
 pub(crate) fn obs_scale_divisors(
-    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], cmts: &[usize],
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+    obs: impl Iterator<Item = usize>,
 ) -> Vec<f64> {
-    // Shared `ScalingSpec::build_obs_scale_array` keeps FD and AD (`inner_optimizer.rs`)
-    // identical. Only evaluate pk when an ExpressionScale actually needs it.
+    let mut memo = RecordParamMemo::new(model);
+    obs.map(|j| {
+        let (cov, t) = (subject.obs_cov(j), subject.param_time_obs(j));
+        let pk = if model.scaling.needs_pk_eval() {
+            memo.get_ref(0, cov, t, || (model.pk_param_fn)(theta, eta, cov, t))
+        } else {
+            &DEFAULT_PK
+        };
+        model.scaling.scale_for_cmt(theta, eta, cov, pk, subject.obs_cmts[j])
+    })
+    .collect()
+}
+
+/// The `[scaling]` divisor for an observation on `cmt` at the `(cov, time)` record inputs:
+/// one entry of [`obs_scale_divisors`], for a caller holding its own record (the adaptive
+/// driver, #2129).
+pub(crate) fn obs_scale_at(
+    model: &CompiledModel, theta: &[f64], eta: &[f64],
+    cov: &std::collections::HashMap<String, f64>, time: f64, cmt: usize,
+) -> f64 {
     let pk_owned;
-    let pk_ref: &PkParams = if model.scaling.needs_pk_eval() {
-        // Subject-static scale snapshot (the divisive scale is applied to the
-        // whole prediction vector): typical values at t=0.
-        pk_owned = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
+    let pk: &PkParams = if model.scaling.needs_pk_eval() {
+        pk_owned = (model.pk_param_fn)(theta, eta, cov, time);
         &pk_owned
     } else {
-        static DEFAULT_PK: PkParams = PkParams { values: [0.0; crate::types::MAX_PK_PARAMS] };
         &DEFAULT_PK
     };
-    model.scaling.build_obs_scale_array(theta, eta, &subject.covariates, pk_ref, cmts)
+    model.scaling.scale_for_cmt(theta, eta, cov, pk, cmt)
 }
+
+/// The `pk` a scale that reads none is handed.
+static DEFAULT_PK: PkParams = PkParams { values: [0.0; crate::types::MAX_PK_PARAMS] };
 
 /// Divide one prediction by its `[scaling]` divisor, or `NaN` when the divisor is
 /// not a finite positive number. [`ScalingSpec::build_obs_scale_array`] already
@@ -1748,19 +1770,26 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
         } else {
             // Every observation is owned by exactly one group, so no κ=0 base pass is
             // needed (#769).
-            let raw = preds.clone();
+            // Each group divides only its own observations, so a TV-covariate subject
+            // evaluates one divisor per observation, not one per (group, observation).
+            // Dividing in place makes "exactly one group" load-bearing: a twice-owned
+            // observation would be divided twice.
+            debug_assert_eq!(
+                layout.groups().iter().map(|(_, o)| o.len()).sum::<usize>(),
+                preds.len(),
+                "every observation is owned by exactly one occasion group"
+            );
             for (occ_id, obs_indices) in layout.groups() {
-                // Dose-only occasions own no observations, so their scaling pass
-                // would write nothing — skip the redundant full `apply_scaling`
-                // (+ clone) rather than compute and discard it.
-                if obs_indices.is_empty() {
-                    continue;
-                }
                 let combined = combined_for(*occ_id);
-                let mut scaled = raw.clone();
-                apply_scaling(model, subject, theta, &combined, &mut scaled);
-                for &j in obs_indices {
-                    preds[j] = scaled[j];
+                let scales = obs_scale_divisors(
+                    model,
+                    subject,
+                    theta,
+                    &combined,
+                    obs_indices.iter().copied(),
+                );
+                for (&j, s) in obs_indices.iter().zip(scales) {
+                    preds[j] = divide_by_obs_scale(preds[j], s);
                 }
             }
         }
@@ -4449,6 +4478,139 @@ mod tests {
         let mut cov = HashMap::new();
         cov.insert("CR".to_string(), 1.0);
         make_subject_with_tv(cov, Vec::new(), Vec::new(), 1, 3)
+    }
+
+    // ── per-observation `obs_scale` (#3248) ─────────────────────────────────────
+
+    /// A one-compartment oral `[odes]` model whose `V` is `v` and whose `[scaling]` line is
+    /// `scaling` (Form B `obs_scale = …` or Form C `y = …`).
+    fn ode_wt_on_v(v: &str, scaling: &str) -> CompiledModel {
+        crate::parser::model_parser::parse_model_string(&format!(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+             theta TVKA(1.2, 0.05, 20.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.06\n  \
+             sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+             V = {v}\n  KA = TVKA\n[structural_model]\n  \
+             ode(obs_cmt=central, states=[depot, central])\n[odes]\n  \
+             d/dt(depot) = -KA * depot\n  d/dt(central) = KA * depot - (CL/V) * central\n\
+             [scaling]\n  {scaling}\n[error_model]\n  DV ~ proportional(PROP_ERR)\n\
+             [fit_options]\n  ode_reltol = 1e-12\n  ode_abstol = 1e-14\n"
+        ))
+        .expect("the #3248 fixture parses")
+    }
+
+    /// Two doses 12 h apart, ten observations to 48 h. `tv`: `WT = 52 + 3j` on observation
+    /// `j` (52 on the doses and the baseline); else `WT = 52` throughout, no TV maps.
+    fn wt_subject(tv: bool) -> Subject {
+        let times = [1.0, 3.0, 6.0, 11.0, 14.0, 18.0, 23.0, 30.0, 36.0, 48.0];
+        let wt = |w: f64| HashMap::from([("WT".to_string(), w)]);
+        let n = times.len();
+        Subject {
+            id: "1".into(),
+            doses: vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            ],
+            obs_times: times.to_vec(),
+            observations: vec![1.0; n],
+            obs_cmts: vec![2; n],
+            covariates: wt(52.0),
+            dose_covariates: if tv { vec![wt(52.0); 2] } else { Vec::new() },
+            obs_covariates: if tv {
+                (0..n).map(|j| wt(52.0 + 3.0 * j as f64)).collect()
+            } else {
+                Vec::new()
+            },
+            cens: vec![0; n],
+            ..Default::default()
+        }
+    }
+
+    /// #3248: an `obs_scale` expression is evaluated per observation, at that record's
+    /// covariates — as NONMEM's `S2 = V` reads `V` on the current record — not once at the
+    /// baseline. Both kinds of divisor input are pinned: an individual parameter
+    /// (`obs_scale = V`, `V ∝ WT`) and a covariate the expression reads itself
+    /// (`obs_scale = WT`). Engine: the ODE event walk (`compute_predictions_with_tv`).
+    #[test]
+    fn obs_scale_reads_each_observations_covariates() {
+        let s = wt_subject(true);
+        let (theta, eta) = ([4.0, 30.0, 1.2], [0.1, -0.2]);
+        let model = ode_wt_on_v("TVV * (WT/70) * exp(ETA_V)", "obs_scale = V");
+        let div = obs_scale_divisors(&model, &s, &theta, &eta, 0..10);
+        for (j, &d) in div.iter().enumerate() {
+            let v = (model.pk_param_fn)(&theta, &eta, s.obs_cov(j), s.param_time_obs(j)).v();
+            assert_eq!(d, v, "obs {j}: the divisor is V at the record's WT");
+        }
+        // Non-degenerate: the record's V is not the baseline's past the first observation.
+        assert!(div[9] / div[0] > 1.5, "{} / {}", div[9], div[0]);
+        // The predictions equal Form C's `y = central / V`, which has always read the
+        // record's V (#650): one ODE trajectory, divided by the same V.
+        let form_c = ode_wt_on_v("TVV * (WT/70) * exp(ETA_V)", "y = central / V");
+        let b = crate::pk::compute_predictions_with_tv(&model, &s, &theta, &eta);
+        let c = crate::pk::compute_predictions_with_tv(&form_c, &s, &theta, &eta);
+        let mut worst = 0.0f64;
+        for (x, y) in b.iter().zip(&c) {
+            assert!(x.is_finite() && y.is_finite(), "{x} vs {y}");
+            worst = worst.max((x - y).abs() / y.abs()); // nan-ok: both asserted finite
+        }
+        println!("#3248 Form B vs Form C: {worst:.3e}");
+        assert!(worst < 1e-15, "Form B vs Form C {worst:.3e}");
+        // A covariate the expression reads directly is the record's too.
+        let direct = ode_wt_on_v("TVV * exp(ETA_V)", "obs_scale = WT");
+        let div = obs_scale_divisors(&direct, &s, &theta, &eta, 0..10);
+        let wts: Vec<f64> = (0..10).map(|j| 52.0 + 3.0 * j as f64).collect();
+        assert_eq!(div, wts, "obs_scale = WT divides by each record's WT");
+    }
+
+    /// #3248: `TIME` in an individual parameter an `obs_scale` reads resolves to the
+    /// observation's own time as written (`param_time_obs`, the `$PK` convention), not 0.
+    /// `TIME` written in the `obs_scale` expression itself stays a parse error (#1028).
+    #[test]
+    fn obs_scale_reads_an_individual_parameter_at_the_observations_time() {
+        let mut s = wt_subject(false);
+        // A data-file clock offset from the engine's, so `t_obs` as written is what is read.
+        s.obs_raw_times = s.obs_times.iter().map(|t| t + 100.0).collect();
+        let (theta, eta) = ([4.0, 30.0, 1.2], [0.1, -0.2]);
+        let model = ode_wt_on_v("TVV * (1 + 0.01 * TIME) * exp(ETA_V)", "obs_scale = V");
+        let div = obs_scale_divisors(&model, &s, &theta, &eta, 0..10);
+        for (j, &d) in div.iter().enumerate() {
+            let want = 30.0 * (1.0 + 0.01 * (s.obs_times[j] + 100.0)) * (-0.2f64).exp();
+            assert!((d - want).abs() < 1e-12 * want, "obs {j}: {d} vs V(TIME = t_obs) {want}");
+        }
+        let err = crate::parser::model_parser::parse_model_string(
+            &crate::test_models::ODE_6.replace("y = central / V", "obs_scale = V * TIME"),
+        )
+        .err()
+        .expect("TIME in obs_scale is rejected");
+        assert!(err.contains("#1028") && err.contains("Form C"), "{err}");
+    }
+
+    /// #3248: a subject whose covariates do not vary is divided by exactly what it was
+    /// before the per-observation divisor — the baseline `t = 0` `pk_param_fn` snapshot —
+    /// bit for bit, on the ODE walk and on the closed form (whose scale also reads `WT`).
+    #[test]
+    fn static_covariate_obs_scale_is_bit_identical_to_the_baseline_snapshot() {
+        let s = wt_subject(false);
+        let (theta, eta) = ([4.0, 30.0, 1.2], [0.1, -0.2]);
+        let ode = ode_wt_on_v("TVV * (WT/70) * exp(ETA_V)", "obs_scale = V");
+        let closed = crate::parser::model_parser::parse_model_string(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+             theta TVKA(1.2, 0.05, 20.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.06\n  \
+             sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+             V = TVV * (WT/70) * exp(ETA_V)\n  KA = TVKA\n[structural_model]\n  \
+             pk one_cpt_oral(cl=CL, v=V, ka=KA)\n[scaling]\n  obs_scale = V * WT / 700\n\
+             [error_model]\n  DV ~ proportional(PROP_ERR)\n",
+        )
+        .expect("the closed-form fixture parses");
+        for mut model in [ode, closed] {
+            let scaled = crate::pk::compute_predictions_with_tv(&model, &s, &theta, &eta);
+            let pk0 = (model.pk_param_fn)(&theta, &eta, &s.covariates, 0.0);
+            let base =
+                model.scaling.build_obs_scale_array(&theta, &eta, &s.covariates, &pk0, &s.obs_cmts);
+            model.scaling = ScalingSpec::None;
+            let raw = crate::pk::compute_predictions_with_tv(&model, &s, &theta, &eta);
+            let want: Vec<f64> = raw.iter().zip(&base).map(|(r, b)| r / b).collect();
+            assert_eq!(scaled, want);
+        }
     }
 
     #[test]

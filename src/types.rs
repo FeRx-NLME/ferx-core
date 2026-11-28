@@ -4182,28 +4182,15 @@ pub enum ScalingSpec {
 }
 
 impl ScalingSpec {
-    /// Materialise the per-observation scale factors for one subject.
+    /// Materialise the scale factors of observations on `obs_cmts`, all at one
+    /// `(covariates, pk)` snapshot.
     ///
-    /// Returns a `Vec<f64>` of length `obs_cmts.len()`. The vector is the
-    /// canonical source of truth used by both the FD path
-    /// (`pk::apply_scaling`) and the AD path (threaded as a `Const` slice
-    /// into the four AD entry points). Keeping a single materialiser
-    /// avoids drift between the two — every change to the scaling
-    /// semantics is felt by both paths automatically.
-    ///
-    /// All variants are subject-static: the closure (`ExpressionScale`)
-    /// is evaluated at most once per subject. AD therefore treats the
-    /// scale as a constant w.r.t. eta. For a genuinely eta-independent
-    /// scale (`WT/70`, `TVV/1000` — covariates/thetas only) this materialised
-    /// value is the whole story. For a scale that depends on eta (e.g.
-    /// `obs_scale = V` with `V = TVV*exp(ETA_V)`, or `1000/V`) this frozen
-    /// materialisation drops `d obs_scale / d eta`, which is why the live
-    /// FOCE/FOCEI gradient does NOT take the η/θ derivative from it: since #486
-    /// the inner and outer gradients apply the exact quotient rule analytically
-    /// (`provider::apply_expression_scale[_inner]`), with FD kept only for
-    /// LTBS / TV-cov / IOV combinations. See `docs/model-file/scaling.qmd`.
-    /// (The retired-AD-era classifier `inner_optimizer::analytical_ad_unsupported`
-    /// / `ScalingSpec::breaks_ad_inner_gradient` is vestigial and routes nothing.)
+    /// Returns a `Vec<f64>` of length `obs_cmts.len()`, each entry
+    /// `scale_for_cmt`. Production does not divide by one snapshot for a whole
+    /// subject: `pk::obs_scale_divisors` evaluates each observation at its own record's
+    /// covariates and `TIME`, as NONMEM's `S2 = V` reads `V` on the current record (#3248),
+    /// and the adjoint plan divides by the same per-observation scale on the tape. See
+    /// `docs/model-file/scaling.qmd`.
     ///
     /// Invalid scale values (0, negative, NaN, inf — e.g. from a covariate
     /// that's missing, or from a `1/(TVV-x)` near a singularity) propagate
@@ -4214,51 +4201,38 @@ impl ScalingSpec {
         &self, theta: &[f64], eta: &[f64], covariates: &HashMap<String, f64>, pk: &PkParams,
         obs_cmts: &[usize],
     ) -> Vec<f64> {
-        let n = obs_cmts.len();
-        match self {
-            Self::None => vec![1.0; n],
-            Self::ScalarScale(k) => {
-                let v = if *k > 0.0 && k.is_finite() { *k } else { f64::NAN };
-                vec![v; n]
-            }
-            Self::ExpressionScale { scale_fn, .. } => {
-                let s = scale_fn(theta, eta, covariates, pk);
-                let v = if s > 0.0 && s.is_finite() { s } else { f64::NAN };
-                vec![v; n]
-            }
-            Self::PerCmt(map) => obs_cmts
-                .iter()
-                .map(|cmt| match map.get(cmt) {
-                    Some(inner) => {
-                        let s = match inner {
-                            Self::None => 1.0,
-                            Self::ScalarScale(k) => *k,
-                            Self::ExpressionScale { scale_fn, .. } => {
-                                scale_fn(theta, eta, covariates, pk)
-                            }
-                            Self::PerCmt(_) => {
-                                // Nested PerCmt is rejected at parse time;
-                                // a hand-constructed CompiledModel that
-                                // bypasses validation lands here. Return
-                                // NaN (loud failure → NaN OFV) rather than
-                                // 1.0, which would silently produce a
-                                // mis-scaled fit in release builds where
-                                // the debug_assert is stripped. (Caught by
-                                // Copilot review on PR #85.)
-                                debug_assert!(false, "nested PerCmt rejected at parse time");
-                                f64::NAN
-                            }
-                        };
-                        if s > 0.0 && s.is_finite() {
-                            s
-                        } else {
-                            f64::NAN
-                        }
-                    }
-                    // Validation in `fit()` catches this; defensive NaN.
-                    None => f64::NAN,
-                })
-                .collect(),
+        obs_cmts.iter().map(|&cmt| self.scale_for_cmt(theta, eta, covariates, pk, cmt)).collect()
+    }
+
+    /// The divisor of one observation on compartment `cmt`, at the `(covariates, pk)` snapshot
+    /// the caller evaluated for it: the single implementation behind
+    /// [`Self::build_obs_scale_array`] and `pk::obs_scale_divisors` (#3248). Invalid values
+    /// come back `NaN`, as documented there.
+    pub(crate) fn scale_for_cmt(
+        &self, theta: &[f64], eta: &[f64], covariates: &HashMap<String, f64>, pk: &PkParams,
+        cmt: usize,
+    ) -> f64 {
+        let s = match self {
+            Self::None => return 1.0,
+            Self::ScalarScale(k) => *k,
+            Self::ExpressionScale { scale_fn, .. } => scale_fn(theta, eta, covariates, pk),
+            Self::PerCmt(map) => match map.get(&cmt) {
+                // Nested PerCmt is rejected at parse time; a hand-constructed CompiledModel
+                // that bypasses validation lands here and gets NaN (loud failure → NaN OFV)
+                // rather than 1.0, which would silently mis-scale a release-build fit (PR #85).
+                Some(Self::PerCmt(_)) => {
+                    debug_assert!(false, "nested PerCmt rejected at parse time");
+                    f64::NAN
+                }
+                Some(inner) => return inner.scale_for_cmt(theta, eta, covariates, pk, cmt),
+                // Validation in `fit()` catches this; defensive NaN.
+                None => f64::NAN,
+            },
+        };
+        if s > 0.0 && s.is_finite() {
+            s
+        } else {
+            f64::NAN
         }
     }
 
