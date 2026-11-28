@@ -1131,6 +1131,29 @@ pub(crate) fn tv_remedy(name: &str, otherwise: &str) -> String {
     }
 }
 
+/// [`tv_remedy`] for a θ level block's index; `covariate`, verbatim, for a data covariate
+/// (whose remedy sentence differs per arm, #2592).
+#[cfg(feature = "survival")]
+fn tv_remedy_or(name: &str, otherwise: &str, covariate: &str) -> String {
+    if name.starts_with(crate::parser::model_parser::LEVEL_INDEX_PREFIX) {
+        tv_remedy(name, otherwise)
+    } else {
+        covariate.to_string()
+    }
+}
+
+/// [`tv_reference`] as the subject of "is time-varying": a level block's relative clause
+/// is closed by a comma (#2592).
+#[cfg(feature = "survival")]
+fn tv_subject(name: &str) -> String {
+    let reference = tv_reference(name);
+    if name.starts_with(crate::parser::model_parser::LEVEL_INDEX_PREFIX) {
+        reference + ","
+    } else {
+        reference
+    }
+}
+
 #[cfg(feature = "survival")]
 pub(crate) fn check_survival_tv_covariates(
     model: &CompiledModel, population: &Population,
@@ -1275,14 +1298,21 @@ pub(crate) fn check_survival_tv_covariates(
                                     "[markov_model] on CMT={cmt}: the drug-driven \
                                  (time-inhomogeneous) CTMM generator reads model states solved \
                                  with the individual parameters at their baseline covariate \
-                                 values, but `{param}` reads covariate `{name}`, which is \
-                                 time-varying for subject `{}`, and {site} it. Time-varying \
-                                 covariates on the disposition a state-driven transition \
-                                 intensity reads are not yet supported (#1854): the Gaussian \
-                                 predictions evaluate `[individual_parameters]` at every record \
-                                 while the CTMM pass keeps the baseline value. Hold `{name}` \
-                                 constant within each subject for now.",
-                                    subject.id
+                                 values, but `{param}` reads {}, which is time-varying for \
+                                 subject `{}`, and {site} it. Time-varying covariates on the \
+                                 disposition a state-driven transition intensity reads are not \
+                                 yet supported (#1854): the Gaussian predictions evaluate \
+                                 `[individual_parameters]` at every record while the CTMM pass \
+                                 keeps the baseline value. {}",
+                                    tv_reference(&name),
+                                    subject.id,
+                                    tv_remedy_or(
+                                        &name,
+                                        "keep the block out of the disposition",
+                                        &format!(
+                                            "Hold `{name}` constant within each subject for now."
+                                        ),
+                                    ),
                                 ),
                             );
                         }
@@ -1291,17 +1321,32 @@ pub(crate) fn check_survival_tv_covariates(
                             return refuse(
                                 "markov_model",
                                 format!(
-                                "[markov_model] on CMT={cmt}: covariate `{name}` is time-varying \
+                                    "[markov_model] on CMT={cmt}: {} is time-varying \
                                  for subject `{}`, and this model's drug-driven \
                                  (time-inhomogeneous) CTMM generator reads an [odes] solve run \
                                  at the baseline covariate values, but it has no compiled \
                                  `[odes]` / `[individual_parameters]` program, so whether the \
                                  covariate reaches that solve cannot be determined (#1854). \
                                  Build the model through `parse_model_string` / \
-                                 `parse_model_file`, or hold the covariate constant within each \
-                                 subject.",
-                                subject.id
-                            ),
+                                 `parse_model_file`{}",
+                                    tv_subject(name),
+                                    subject.id,
+                                    // The level remedy is a sentence of its own.
+                                    if name.starts_with(
+                                        crate::parser::model_parser::LEVEL_INDEX_PREFIX
+                                    ) {
+                                        format!(
+                                            ". {}",
+                                            tv_remedy(
+                                                name,
+                                                "keep the block out of the disposition"
+                                            )
+                                        )
+                                    } else {
+                                        ", or hold the covariate constant within each subject."
+                                            .to_string()
+                                    },
+                                ),
                             );
                         }
                     }
@@ -1319,13 +1364,18 @@ pub(crate) fn check_survival_tv_covariates(
                         return refuse(
                             "event_model",
                             format!(
-                            "[event_model] on CMT={cmt}: the survival hazard references covariate \
-                             `{name}`, which is time-varying for subject `{}`. Time-varying \
+                            "[event_model] on CMT={cmt}: the survival hazard references {}, \
+                             which is time-varying for subject `{}`. Time-varying \
                              covariates on a hazard are not yet supported — the analytic hazard is \
                              evaluated at the baseline covariate value, so the fit would silently \
-                             use the wrong hazard (#741). Use a time-constant (baseline) covariate \
-                             on the hazard for now.",
-                            subject.id
+                             use the wrong hazard (#741). {}",
+                            tv_reference(name),
+                            subject.id,
+                            tv_remedy_or(
+                                name,
+                                "remove the block from the hazard",
+                                "Use a time-constant (baseline) covariate on the hazard for now.",
+                            ),
                         ),
                         );
                     }
@@ -1338,11 +1388,16 @@ pub(crate) fn check_survival_tv_covariates(
                         "event_model",
                         format!(
                         "[event_model] on CMT={cmt}: the ODE-accumulated (joint PK-TTE) hazard is \
-                         integrated with covariates frozen at their t=0 baseline, but covariate \
-                         `{name}` is time-varying for subject `{}`. Time-varying covariates on a \
-                         drug-driven hazard are not yet supported (#741). Hold the covariate \
-                         constant within each subject for now.",
-                        subject.id
+                         integrated with covariates frozen at their t=0 baseline, but {} \
+                         is time-varying for subject `{}`. Time-varying covariates on a \
+                         drug-driven hazard are not yet supported (#741). {}",
+                        tv_subject(name),
+                        subject.id,
+                        tv_remedy_or(
+                            name,
+                            "remove the block from the model",
+                            "Hold the covariate constant within each subject for now.",
+                        ),
                     ),
                     );
                 }
