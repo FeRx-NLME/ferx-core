@@ -1323,14 +1323,21 @@ mod tests {
             cases.push((a, x, false));
         }
         assert_eq!(subnormal, 2);
+        // `a < 0`: below the bound, but the `lnΓ ≥ −0.1215` premise fails, and the body's value
+        // (measured `NaN`) is not the limit, so the arm must not fire (its `a > 0` gate).
+        let (a_neg, x_neg) = (-100.5, x_at_exponent(-100.5, -748.0, true));
+        let q_neg = without_arm(|| gamma_pq_g(a_neg, x_neg, true));
+        assert_ne!(q_neg.to_bits(), 0.0f64.to_bits(), "a < 0: the body's Q is the limit");
+        cases.push((a_neg, x_neg, true));
         for &(a, x, below) in &cases {
             let u = a * x.ln() - x;
             assert!(x.is_finite() && x > 0.0, "a = {a}: x = {x}");
             assert_eq!(u < -747.0, below, "a = {a}, x = {x:e}: a·ln x − x = {u}");
+            let fires = below && a > 0.0;
             for upper in [false, true] {
                 GAMMA_UNDERFLOW_RETURNS.set(0);
                 let v = gamma_pq_g(a, x, upper);
-                assert_eq!(GAMMA_UNDERFLOW_RETURNS.get() > 0, below, "a = {a}, u = {u}: arm");
+                assert_eq!(GAMMA_UNDERFLOW_RETURNS.get() > 0, fires, "a = {a}, u = {u}: arm");
                 let body = without_arm(|| gamma_pq_g(a, x, upper));
                 assert_eq!(v.to_bits(), body.to_bits(), "f64 a = {a}, u = {u}, upper = {upper}");
 
