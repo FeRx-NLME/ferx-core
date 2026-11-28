@@ -1,157 +1,181 @@
 use super::compute_param_corr;
 use crate::types::EtaParamType;
+use crate::types::EtaParamType::{Additive, Custom, LogNormal, Logit, LogitProbability};
 use nalgebra::DMatrix;
 
 fn names(ns: &[&str]) -> Vec<String> {
     ns.iter().map(|s| s.to_string()).collect()
 }
 
-/// Lognormal pair: uses the bivariate lognormal formula.
-#[test]
-fn lognormal_pair() {
-    // ω = [[0.09, 0.045], [0.045, 0.09]]
-    let w11 = 0.09_f64;
-    let w12 = 0.045_f64;
-    let mut omega = DMatrix::zeros(2, 2);
-    omega[(0, 0)] = w11;
-    omega[(1, 1)] = w11;
-    omega[(0, 1)] = w12;
-    omega[(1, 0)] = w12;
-
+/// `(corr[(1,0)], warnings)` for a two-ETA block `[w11, w12, w22]` named
+/// `ETA_CL`, `ETA_V` with these types.
+fn pair(w: [f64; 3], types: [Option<EtaParamType>; 2]) -> (f64, Vec<String>) {
+    let omega = DMatrix::from_row_slice(2, 2, &[w[0], w[1], w[1], w[2]]);
     let mut warnings = Vec::new();
-    let corr = compute_param_corr(
-        &omega,
-        &[true, true],
-        &[None, None],
-        &names(&["ETA_CL", "ETA_V"]),
-        "test",
-        &mut warnings,
-    )
-    .expect("should return Some for block omega");
-
-    assert!(warnings.is_empty());
-    // diagonal must be 1
-    assert!((corr[(0, 0)] - 1.0).abs() < 1e-12);
-    assert!((corr[(1, 1)] - 1.0).abs() < 1e-12);
-    // lognormal formula: (exp(w12) - 1) / sqrt((exp(w11)-1)*(exp(w11)-1))
-    let expected = (w12.exp() - 1.0) / (w11.exp() - 1.0);
-    assert!(
-        (corr[(0, 1)] - expected).abs() < 1e-10,
-        "lognormal corr {:.6} != expected {:.6}",
-        corr[(0, 1)],
-        expected
-    );
+    let corr =
+        compute_param_corr(&omega, &types, &names(&["ETA_CL", "ETA_V"]), "test", &mut warnings)
+            .expect("a block returns Some");
+    assert_eq!(corr[(0, 1)], corr[(1, 0)], "symmetric");
+    assert_eq!((corr[(0, 0)], corr[(1, 1)]), (1.0, 1.0), "unit diagonal");
+    (corr[(1, 0)], warnings)
 }
 
-/// Additive pair: falls back to eta-level formula (cov/sqrt(var_i*var_j)).
+/// Log-normal pair: the bivariate log-normal formula.
 #[test]
-fn additive_pair() {
-    let w11 = 4.0_f64;
-    let w12 = 1.0_f64;
-    let mut omega = DMatrix::zeros(2, 2);
-    omega[(0, 0)] = w11;
-    omega[(1, 1)] = w11;
-    omega[(0, 1)] = w12;
-    omega[(1, 0)] = w12;
-
-    let mut warnings = Vec::new();
-    let corr = compute_param_corr(
-        &omega,
-        &[false, false],
-        &[None, None],
-        &names(&["ETA_CL", "ETA_V"]),
-        "test",
-        &mut warnings,
-    )
-    .expect("should return Some");
-
-    assert!(warnings.is_empty());
-    let expected = w12 / w11;
-    assert!((corr[(0, 1)] - expected).abs() < 1e-12);
+fn ln_ln_pair() {
+    let (c, w) = pair([0.09, 0.045, 0.09], [Some(LogNormal), Some(LogNormal)]);
+    assert!(w.is_empty(), "{w:?}");
+    let expected = (0.045_f64.exp() - 1.0) / (0.09_f64.exp() - 1.0);
+    assert!((c - expected).abs() < 1e-15, "{c} vs {expected}");
 }
 
-/// Mixed pair (one lognormal, one additive) falls back to eta-level and emits a warning.
+/// Additive pair: eta-level, no warning.
 #[test]
-fn mixed_pair_warns_and_falls_back() {
-    let w11 = 0.09_f64;
-    let w12 = 0.03_f64;
-    let mut omega = DMatrix::zeros(2, 2);
-    omega[(0, 0)] = w11;
-    omega[(1, 1)] = w11;
-    omega[(0, 1)] = w12;
-    omega[(1, 0)] = w12;
-
-    let mut warnings = Vec::new();
-    let corr = compute_param_corr(
-        &omega,
-        &[true, false],
-        &[None, None],
-        &names(&["ETA_CL", "ETA_V"]),
-        "test",
-        &mut warnings,
-    )
-    .expect("should return Some");
-
-    assert_eq!(
-        warnings,
-        ["test: ETA_V × ETA_CL are not both log-normal; falling back to eta-level correlation"]
-    );
-    // eta-level fallback
-    let expected = w12 / w11;
-    assert!((corr[(0, 1)] - expected).abs() < 1e-12);
+fn add_add_pair() {
+    let (c, w) = pair([4.0, 1.0, 4.0], [Some(Additive), Some(Additive)]);
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(c, 0.25);
 }
 
-/// The mixed-pair warning for a two-ETA block with these types.
-fn mixed_warning(types: [Option<EtaParamType>; 2]) -> Vec<String> {
-    let omega = DMatrix::from_row_slice(2, 2, &[0.09, 0.03, 0.03, 0.09]);
-    let mut warnings = Vec::new();
-    compute_param_corr(
-        &omega,
-        &[true, false],
-        &types,
-        &names(&["ETA_V", "ETA_CL"]),
-        "test",
-        &mut warnings,
-    );
-    warnings
-}
-
-/// #3249: the warning names each ETA's type, so a shaped ETA reads `custom`
-/// and an additive one `additive`. Dies under: the old "mixed
-/// lognormal/additive" text; swapping `name_i`/`name_j` or their types.
+/// Log-normal × additive: `ω_ij / √(ω_jj (e^{ω_ii} − 1))` with the
+/// log-normal index in the exponent, against a 2-D trapezoid quadrature of
+/// `corr(A·e^{η_i}, B + η_j)` (801² nodes, ±10 SD; `python3
+/// ~/ferx-probes/3256/oracle.py`). Realised gap to the closed form ≤ 6e-12;
+/// bound 5e-11 (8× headroom).
+/// Dies under: eta-level for this pair (0.25, 0.4); the exponent on the
+/// additive index (0.2401 for 0.2444); the orientation arms swapped.
 #[test]
-fn mixed_pair_names_each_eta_type() {
-    use EtaParamType::{Additive, Custom, LogNormal};
-    let tail = "; falling back to eta-level correlation";
-    assert_eq!(
-        mixed_warning([Some(LogNormal), Some(Custom)]),
-        [format!(
-            "test: ETA_CL × ETA_V are not both log-normal (ETA_CL is custom, ETA_V is log_normal){tail}"
-        )]
-    );
-    assert_eq!(
-        mixed_warning([Some(LogNormal), Some(Additive)]),
-        [format!(
-            "test: ETA_CL × ETA_V are not both log-normal (ETA_CL is additive, ETA_V is log_normal){tail}"
-        )]
-    );
+fn ln_add_pair_matches_quadrature() {
+    let cases = [
+        ([0.09, 0.03, 0.16], [Some(LogNormal), Some(Additive)], 0.244396566688),
+        ([0.09, 0.03, 0.16], [Some(Additive), Some(LogNormal)], 0.240069315992),
+        ([1.0, 0.4, 1.0], [Some(LogNormal), Some(Additive)], 0.305149591346),
+    ];
+    for (w, types, quad) in cases {
+        let (c, warnings) = pair(w, types);
+        assert!(warnings.is_empty(), "{types:?}: {warnings:?}");
+        let eta = w[1] / (w[0] * w[2]).sqrt();
+        assert!((c - quad).abs() < 5e-11, "{types:?}: {c} vs quadrature {quad}");
+        assert!((c - eta).abs() > 4e-3, "{types:?}: must differ from eta-level {eta}");
+    }
 }
 
-/// The types are named only when both are known and agree with the flag that
-/// chose the formula; otherwise the warning says only "not both log-normal".
-/// Dies under: dropping either side of the agreement check in `named_scale`.
+/// NONMEM 7.6.0 `$SIM` anchor `nonmem_anchor/param_corr_sim.ctl`: the
+/// empirical Pearson correlation of the simulated parameters, mean of 20
+/// subproblems of 100 000 subjects (`param_corr_sim_gen.py sim.tab`), at
+/// `ω = [[1, 0.4], [0.4, 1]]`: CL log-normal × V additive 0.305019 (SE of
+/// the mean 7.6e-4), log-normal × log-normal 0.282434 (SE 1.5e-3).
+/// Realised gaps to `compute_param_corr`: 1.3e-4 and 3.8e-3; bound 1e-2.
+/// The eta-level 0.4 is ≥ 0.095 from both, so the bound separates them.
+/// Dies under: eta-level for either pair.
 #[test]
-fn mixed_pair_omits_unknown_or_contradicting_types() {
-    use EtaParamType::{Custom, LogNormal};
-    let bare =
-        "test: ETA_CL × ETA_V are not both log-normal; falling back to eta-level correlation";
-    // One unknown.
-    assert_eq!(mixed_warning([Some(LogNormal), None]), [bare]);
-    assert_eq!(mixed_warning([None, Some(Custom)]), [bare]);
-    // ETA_V is log-normal by its flag but typed custom; ETA_CL is not by its
-    // flag but typed log-normal.
-    assert_eq!(mixed_warning([Some(Custom), Some(Custom)]), [bare]);
-    assert_eq!(mixed_warning([Some(LogNormal), Some(LogNormal)]), [bare]);
+fn ln_pairs_match_nonmem_sim() {
+    let w = [1.0, 0.4, 1.0];
+    for (types, nonmem) in [
+        ([Some(LogNormal), Some(Additive)], 0.305019),
+        ([Some(LogNormal), Some(LogNormal)], 0.282434),
+    ] {
+        let (c, _) = pair(w, types);
+        assert!((c - nonmem).abs() < 1e-2, "{types:?}: {c} vs NONMEM {nonmem}");
+        assert!((0.4 - nonmem).abs() > 5e-2, "the anchor must separate the formulas");
+    }
+}
+
+/// Every pair with no closed form: eta-level, one warning naming both types
+/// (`unknown` for an untyped ETA).
+/// Dies under: such a pair taking a closed-form arm silently (the old
+/// `!lt_i && !lt_j` arm); a type name dropped or swapped; `None` not named.
+#[test]
+fn non_closed_form_pairs_warn() {
+    let cases = [
+        ([Some(Custom), Some(Custom)], "custom", "custom"),
+        ([Some(Logit), Some(Additive)], "logit", "additive"),
+        ([Some(LogitProbability), Some(LogNormal)], "logit_probability", "log_normal"),
+        ([Some(Custom), Some(Additive)], "custom", "additive"),
+        ([None, Some(LogNormal)], "unknown", "log_normal"),
+        ([None, None], "unknown", "unknown"),
+    ];
+    for (types, s_cl, s_v) in cases {
+        let (c, w) = pair([0.09, 0.03, 0.16], types);
+        assert!((c - 0.25).abs() < 1e-15, "{types:?}: eta-level, got {c}");
+        assert_eq!(
+            w,
+            [format!(
+                "test: ETA_V × ETA_CL are not both log-normal (ETA_V is {s_v}, ETA_CL is \
+                 {s_cl}); falling back to eta-level correlation"
+            )],
+            "{types:?}"
+        );
+        if !types.contains(&Some(LogNormal)) {
+            assert!(!w[0].contains("log_normal"), "{w:?}");
+        }
+    }
+}
+
+/// `(corr(V, CL), warnings)` for `block_omega (ETA_CL, ETA_V) = [0.09, 0.03,
+/// 0.16]` under these `[individual_parameters]`, with the ETA types read the
+/// way `fit()` reads them.
+fn geometry(indiv: &str) -> (f64, Vec<String>) {
+    let src = format!(
+        "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  \
+         theta TH_WT(0.75, -10.0, 10.0)\n  block_omega (ETA_CL, ETA_V) = [0.09, 0.03, 0.16]\n  \
+         kappa K ~ 0.04\n  sigma EPS ~ 0.01\n\n[individual_parameters]\n{indiv}\n\n\
+         [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+         [error_model]\n  DV ~ proportional(EPS)\n"
+    );
+    let m = crate::parser::model_parser::parse_model_string(&src)
+        .unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+    let names = names(&["ETA_CL", "ETA_V"]);
+    assert_eq!(m.eta_names, names);
+    let types = crate::api::postfit::eta_types(&m, &names);
+    pair([0.09, 0.03, 0.16], [types[0], types[1]])
+}
+
+/// A1 (#3256): every geometry the pre-#3256 mu-ref flag classified apart
+/// from the ETA's type, found by a probe over every parsed model in the lib
+/// tests and every `.ferx` file (`~/ferx-probes/3256/a1groups.txt`). Each
+/// row's number moved; the old value is in the row.
+/// Dies under: keying any ETA's formula on the mu-ref flag again; reading the
+/// types anywhere but `eta_types`.
+#[test]
+fn param_corr_follows_the_eta_type_per_geometry() {
+    let v = "  V = TVV * exp(ETA_V)";
+    let ln_ln = 0.238244262257; // quadrature, as in `ln_add_pair_matches_quadrature`
+    let ln_add = 0.244396566688;
+    let cases: [(&str, String, f64, bool); 7] = [
+        // Typical value not one bare θ (covariate): old 0.25 + warning.
+        ("covariate", format!("  CL = TVCL * (WT / 70)^TH_WT * exp(ETA_CL)\n{v}"), ln_ln, false),
+        // Log-θ form: old 0.25 + warning.
+        ("log theta", format!("  CL = exp(TVCL + ETA_CL)\n{v}"), ln_ln, false),
+        // Several random effects in one `exp`: old 0.25 + warning.
+        ("shared exp", format!("  CL = TVCL * exp(ETA_CL + K)\n{v}"), ln_ln, false),
+        // Conditional typical value: old 0.25 + warning.
+        (
+            "conditional",
+            format!("  CL = if (WT > 70) TVCL * exp(ETA_CL) else 2 * TVCL * exp(ETA_CL)\n{v}"),
+            ln_ln,
+            false,
+        ),
+        // Both flags false, so old 0.25 silently.
+        (
+            "covariate x additive",
+            "  CL = TVCL * (WT / 70)^TH_WT * exp(ETA_CL)\n  V = TVV + ETA_V".to_string(),
+            ln_add,
+            false,
+        ),
+        // One ETA at two scales: flag true, type custom. Old 0.238 silently.
+        ("two scales", format!("  CL = TVCL * exp(ETA_CL)\n  Q = TVCL + ETA_CL\n{v}"), 0.25, true),
+        // One ETA twice in a product: flag true, type custom. Old 0.238 silently.
+        ("twice in a product", format!("  CL = TVCL * exp(ETA_CL) * exp(ETA_CL)\n{v}"), 0.25, true),
+    ];
+    for (label, indiv, want, warns) in cases {
+        let (c, w) = geometry(&indiv);
+        assert!((c - want).abs() < 5e-11, "{label}: {c} vs {want}");
+        assert_eq!(w.len(), usize::from(warns), "{label}: {w:?}");
+        if warns {
+            assert!(w[0].contains("ETA_CL is custom"), "{label}: {w:?}");
+        }
+    }
 }
 
 /// Diagonal omega returns None (no off-diagonals to report).
@@ -161,14 +185,8 @@ fn diagonal_returns_none() {
     omega[(0, 0)] = 0.09;
     omega[(1, 1)] = 0.04;
     let mut warnings = Vec::new();
-    let result = compute_param_corr(
-        &omega,
-        &[true, true],
-        &[None, None],
-        &names(&["A", "B"]),
-        "test",
-        &mut warnings,
-    );
+    let result =
+        compute_param_corr(&omega, &[None, None], &names(&["A", "B"]), "test", &mut warnings);
     assert!(result.is_none());
     assert!(warnings.is_empty());
 }

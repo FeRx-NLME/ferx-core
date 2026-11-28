@@ -1,7 +1,6 @@
-//! The parameter-correlation fallback warning names each ETA's actual scale
-//! (#3249). A pair that is not both log-normal falls back to the eta-level
-//! correlation; the warning used to call every non-log-normal ETA "additive",
-//! so a shaped (`custom`) ETA was misdescribed. Evaluation-only fits
+//! The parameter-scale correlation is chosen from each ETA's type (#3256),
+//! and a pair with no closed form warns, naming each ETA's actual scale
+//! (#3249; a shaped ETA reads `custom`, not "additive"). Evaluation-only fits
 //! (`outer_maxiter = 0`): the warning is computed from the reported matrix,
 //! whatever the optimizer did.
 
@@ -41,9 +40,7 @@ const BSV_SRC: &str = "
 ";
 
 /// A block kappa whose `KAPPA_CL` sits in a Box-Cox sum (`custom`), beside a
-/// log-normal `KAPPA_V`. `KAPPA_V` stands alone in its `exp` so it is
-/// mu-referenced (log-normal flag set); inside `exp(ETA_V + KAPPA_V)` it is
-/// not, and both kappas would take the eta-level formula without a warning.
+/// log-normal `KAPPA_V`.
 const IOV_SRC: &str = "
 [parameters]
   theta TVCL(0.2, 0.001, 10.0)
@@ -100,7 +97,7 @@ fn a_shaped_eta_is_named_custom_not_additive() {
 }
 
 /// The kappa call site reads `kappa_param_types`.
-/// Dies under: passing no kappa types (the parenthetical disappears).
+/// Dies under: passing no kappa types (the types read `unknown`).
 #[test]
 fn a_shaped_kappa_is_named_custom_not_additive() {
     let r = evaluate(IOV_SRC, "data/warfarin_iov.csv", Some("OCC"));
@@ -110,4 +107,67 @@ fn a_shaped_kappa_is_named_custom_not_additive() {
         "omega_iov_param_corr: KAPPA_V × KAPPA_CL are not both log-normal \
          (KAPPA_V is log_normal, KAPPA_CL is custom); falling back to eta-level correlation",
     );
+}
+
+/// #3256: kappas inside `exp(ETA + KAPPA)` are typed `log_normal` but carry
+/// no mu-ref log flag, so the old flag-keyed choice reported the eta-level
+/// 0.2 without a warning.
+const IOV_SHARED_EXP_SRC: &str = "
+[parameters]
+  theta TVCL(0.2, 0.001, 10.0)
+  theta TVV(10.0, 0.1, 500.0)
+  theta TVKA(1.5, 0.01, 50.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.04
+  omega ETA_KA ~ 0.30
+  block_kappa (KAPPA_CL, KAPPA_V) = [0.01, 0.002, 0.01]
+  sigma PROP_ERR ~ 0.2 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL + KAPPA_CL)
+  V  = TVV  * exp(ETA_V + KAPPA_V)
+  KA = TVKA * exp(ETA_KA)
+
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[fit_options]
+  method = foce
+";
+
+/// The log-normal formula at `[0.01, 0.002, 0.01]`, against a 2-D trapezoid
+/// quadrature of `corr(e^{κ_1}, e^{κ_2})` (`python3
+/// ~/ferx-probes/3256/oracle.py`): 0.199200801098, realised gap 3e-11 to the
+/// closed form; bound 1e-10. Eta-level is 0.2.
+/// Dies under: keying the kappa formula on the mu-ref flag again (0.2).
+#[test]
+fn kappa_in_shared_exp_takes_lognormal() {
+    let r = evaluate(IOV_SHARED_EXP_SRC, "data/warfarin_iov.csv", Some("OCC"));
+    let corr = r.omega_iov_param_corr.as_ref().expect("a block kappa reports a correlation");
+    let c = corr[(1, 0)];
+    assert!((c - 0.199200801098).abs() < 1e-10, "{c}");
+    let hits: Vec<_> = r.warnings.iter().filter(|w| w.contains("param_corr")).collect();
+    assert!(hits.is_empty(), "{hits:?}");
+}
+
+/// `BSV_SRC` with `V` additive: a shaped (`custom`) ETA beside an additive
+/// one has no closed form, so it warns and reports eta-level
+/// `0.02/√(0.09·0.04)`.
+/// Dies under: the old silent arm for two non-log-normal ETAs coming back.
+#[test]
+fn a_shaped_eta_beside_an_additive_eta_warns() {
+    let src = BSV_SRC.replace("V  = TVV  * exp(ETA_V)", "V  = TVV  + ETA_V");
+    assert_ne!(src, BSV_SRC, "the replace must hit");
+    let r = evaluate(&src, "data/warfarin_block_omega.csv", None);
+    let w = corr_warning(&r, "omega_param_corr:");
+    assert_eq!(
+        w,
+        "omega_param_corr: ETA_V × ETA_CL are not both log-normal \
+         (ETA_V is additive, ETA_CL is custom); falling back to eta-level correlation",
+    );
+    let c = r.omega_param_corr.as_ref().expect("a block reports a correlation")[(1, 0)];
+    assert!((c - 1.0 / 3.0).abs() < 1e-12, "{c}");
 }
