@@ -553,9 +553,6 @@ fn walk_domain_is_decided_per_interval_and_open_dose_pair() {
     .is_none());
 }
 
-// ── Routing (T6) ──────────────────────────────────────────────────────────────────────
-
-/// Whitespace-split rows of a NONMEM output file.
 /// #3234 fix B: a recording of the walk at a point whose own values send it to the twin (the
 /// per-pair flip-flop check, `fastest_rate`'s `Q = 0` and confluent arms) fails as that
 /// **point's** (`FailScope::Point`: FD for this call only), never as the subject's. Each arm is
@@ -704,6 +701,9 @@ fn the_walk_reaches_the_gamma_underflow_arm_and_it_changes_no_bit() {
     assert!(d_on.iter().any(|d| d.grad[0] != 0.0 && d.grad[1] != 0.0), "the jets carry both lanes");
 }
 
+// ── Routing (T6) ──────────────────────────────────────────────────────────────────────
+
+/// Whitespace-split rows of a NONMEM output file.
 fn nm_rows(path: &str) -> Vec<Vec<String>> {
     std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("{path}: {e}"))

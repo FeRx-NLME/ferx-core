@@ -464,7 +464,9 @@ pub(crate) fn absorption_walk_g<T: PkNum>(
 /// `dose_lag_dual` (or the schedule's constant lag when the model has none in scope).
 /// `None` when [`walk_domain`] sends the subject to the twin: the router decides that on the
 /// same values before calling, so it means a routing disagreement, and the caller's `None`
-/// sends the subject to finite differences rather than to a wrong jet.
+/// takes finite differences rather than a wrong jet. Under a recording, the flip-flop pair,
+/// `Q = 0` and confluent verdicts are the point's own values (#3234): that recording fails as
+/// the point's, FD at that point only. Every other `None` fails the subject.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn closed_form_sens_walk_g<T: PkNum>(
     pk_model: PkModel, subject: &Subject, schedule: &EventSchedule,
