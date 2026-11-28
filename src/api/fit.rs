@@ -1137,9 +1137,9 @@ fn fit_unstamped(
     // `E_RTTE_RECORDS` (#1788).
     #[cfg(feature = "survival")]
     first_error(&check_rtte_records_diags(model, population))?;
-    // A survival hazard that references a time-varying covariate would be silently
-    // evaluated at the baseline value (analytic hazard) or with PK params frozen at t=0
-    // (ODE-accumulated hazard) — reject rather than mis-fit (#741).
+    // A survival hazard that reads a time-varying covariate would be silently evaluated
+    // at the baseline value (analytic hazard) or with PK params frozen at t=0 (ODE-accumulated
+    // hazard, through an individual parameter, #3155) — reject rather than mis-fit (#741).
     #[cfg(feature = "survival")]
     first_error(&check_survival_tv_covariates(model, population))?;
     // The `TIME` axis of the same freeze: an ODE-accumulated hazard integrates the

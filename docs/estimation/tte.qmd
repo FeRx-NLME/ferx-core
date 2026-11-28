@@ -191,10 +191,11 @@ When `loghr` is omitted it defaults to 0 (no effect).
   loghr  = BETA_WT * WT
 ```
 
-> **Covariates on a hazard must be constant within each subject.** Time-varying
-> covariates on a hazard are not yet supported. A covariate referenced by a hazard
-> — in `scale` / `shape` / `alpha` / `gamma` / `loghr`, or in a drug-driven
-> `hazard =` expression — would otherwise be read at its baseline value (the analytic
+> **Covariates a hazard reads must be constant within each subject.** Time-varying
+> covariates on a hazard are not yet supported. A covariate a hazard reads — in
+> `scale` / `shape` / `alpha` / `gamma` / `loghr`, or, for a drug-driven `hazard =`
+> expression, through an individual parameter it or the `[odes]` system reads (the
+> expression reads no data column directly) — would otherwise be read at its baseline value (the analytic
 > hazard families take no time argument, and the joint PK-TTE ODE hazard integrates
 > with the PK parameters frozen at `t = 0`), silently fitting the wrong hazard.
 > `fit()` therefore rejects such a model up front (and `predict()` / `simulate()`

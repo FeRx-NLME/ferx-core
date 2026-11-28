@@ -4720,8 +4720,8 @@ pub enum EndpointLikelihood {
         /// [`HazardParamFn`] takes no time argument), so a time-varying covariate
         /// here would be silently frozen; `crate::model_checks::check_survival_tv_covariates`
         /// rejects that up front (#741). Empty for [`HazardSpec::OdeAccumulated`],
-        /// whose covariate dependencies flow through the ODE system and are guarded
-        /// by the whole-subject time-varying-covariate check instead.
+        /// whose covariate dependencies flow through the ODE system: that check refuses a
+        /// time-varying covariate reaching the accumulator through an individual parameter (#3155).
         hazard_covariates: Vec<String>,
         /// Resolved, dual-evaluable form of an [`HazardSpec::Analytic`] hazard's parameter
         /// expressions, in the [`HazardParamFn`] layout minus a trailing absent `loghr`, for

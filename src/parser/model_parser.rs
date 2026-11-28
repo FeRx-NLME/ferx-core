@@ -9024,8 +9024,8 @@ fn parse_event_model_block(
                 hazard: HazardSpec::OdeAccumulated { chz_state },
                 recurrence,
                 // The ODE-accumulated hazard's covariate dependencies flow through the
-                // injected `d/dt(__chz)` derivative; the whole-subject time-varying check
-                // (the ODE solve freezes PK params at t=0) guards them, not this list.
+                // injected `d/dt(__chz)` derivative; the time-varying check walks that
+                // accumulator's slice (the ODE solve freezes PK params at t=0, #3155).
                 hazard_covariates: Vec::new(),
                 hazard_program: None,
             },

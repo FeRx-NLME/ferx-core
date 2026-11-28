@@ -364,7 +364,7 @@ fn ode_accumulated_hazard_without_compiled_programs_rejects_any_time_varying_cov
 /// #3155: an ODE-accumulated hazard refuses a time-varying column only when it reaches the
 /// accumulator through an individual parameter. On `examples/pktte_joint.ferx`, `WT` on `V` (read
 /// by `central / V`) is refused naming `V`; `WT` on a state the hazard never reads, and `VISIT`,
-/// which nothing reads, are not, and `VISIT` leaves the objective bit-identical.
+/// which nothing reads, are not, and `fit()`'s objective is bit-identical without them.
 #[cfg(feature = "survival")]
 #[test]
 fn an_ode_hazard_refuses_only_a_time_varying_column_that_reaches_it() {
@@ -400,6 +400,9 @@ fn an_ode_hazard_refuses_only_a_time_varying_column_that_reaches_it() {
     assert!(d.is_empty(), "WT reaches only a state the hazard does not read: {d:?}");
     let (d, m, pop) = run(&base, f.path().to_str().unwrap());
     assert!(d.is_empty(), "VISIT and WT are read by nothing: {d:?}");
+    // `fit()`, not the raw `individual_nll`: fit clears the snapshots of columns the model never
+    // references (`prune_irrelevant_tv_covariates`), so they cannot move the solve onto the
+    // time-varying path, whose solve differs at the 1e-8 level (relative).
     let opts = FitOptions { outer_maxiter: 0, run_covariance_step: false, ..FitOptions::default() };
     let (_, m0, pop0) = run(&base, "data/pktte_joint.csv");
     let ofv = |m: &CompiledModel, p: &Population| fit(m, p, &m.default_params, &opts).unwrap().ofv;
