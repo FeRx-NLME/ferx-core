@@ -248,7 +248,9 @@ pub(crate) fn walk_domain<T: PkNum>(
             let open = doses.iter().filter(|d| d.arrival.br_cmp_c(Le, cur_t));
             let rate = match fastest_rate(two_cpt, p) {
                 Ok(r) => Some(r),
-                Err(WalkDomain::Twin) => return WalkDomain::Twin,
+                Err(WalkDomain::Twin) => {
+                    return point_twin::<T>("a confluent or disconnected 2-cpt disposition")
+                }
                 Err(_) => {
                     verdict = WalkDomain::Invalid;
                     None
@@ -258,7 +260,7 @@ pub(crate) fn walk_domain<T: PkNum>(
                 for d in open {
                     if let Some(abs) = abscissa(kernel, d.a, d.b) {
                         if !r.br_cmp(Lt, abs) {
-                            return WalkDomain::Twin;
+                            return point_twin::<T>("a flip-flop (interval, dose) pair");
                         }
                     }
                 }
@@ -267,6 +269,13 @@ pub(crate) fn walk_domain<T: PkNum>(
         }
     }
     verdict
+}
+
+/// [`WalkDomain::Twin`] for a reason that holds at this point's values only: a recording of the
+/// walk that reaches it declines the point, and the subject keeps its plan (#3234).
+fn point_twin<T: PkNum>(why: &str) -> WalkDomain {
+    T::note_point_decline(why);
+    WalkDomain::Twin
 }
 
 /// Add one dose's delivery over `[s0, s1]` to the state, at the interval's disposition.

@@ -173,6 +173,8 @@ pub(crate) fn subject_adjoint_packed_gradient(
 /// IOV) and `η̂`.
 pub(super) struct Scoped<'m> {
     pub model: &'m CompiledModel,
+    /// The model before routing, which [`Scoped::engine_at`] resolves at another `η`.
+    pub root: &'m CompiledModel,
     /// The engine production evaluates FOCE's typical-value variance `R⁰ = f(η = 0)` on: the
     /// model resolved at `η = 0`, which a closed-form absorption model near its flip-flop switch
     /// may route differently from `model` (resolved at `η̂`).
@@ -250,16 +252,9 @@ pub(super) fn scope<'m>(
     model: &'m CompiledModel, subject: &Subject, pt: &'m PackedPoint<'_>, eta_hat: &[f64],
 ) -> Option<Scoped<'m>> {
     let (template, x, params) = (pt.template, pt.x, &pt.params);
-    let pop_model = if model.n_kappa > 0 {
-        crate::pk::effective_model_for_eval_iov(
-            model,
-            subject,
-            &params.theta,
-            &vec![0.0; eta_hat.len()],
-        )
-    } else {
-        crate::pk::effective_model_for_eval(model, subject, &params.theta, &vec![0.0; model.n_eta])
-    };
+    let root = model;
+    let n_zeros = if model.n_kappa > 0 { eta_hat.len() } else { model.n_eta };
+    let pop_model = engine_at(model, subject, &params.theta, &vec![0.0; n_zeros]);
     let (model, width, eta, lay) = resolve(model, subject, &params.theta, eta_hat, None)?;
     let supported = if !subject.obs_records.is_empty() {
         non_gaussian_terms_supported(model, subject)
@@ -299,7 +294,21 @@ pub(super) fn scope<'m>(
     {
         return None;
     }
-    Some(Scoped { model, pop_model, params, width, eta, layout: lay })
+    Some(Scoped { model, root, pop_model, params, width, eta, layout: lay })
+}
+
+impl<'m> Scoped<'m> {
+    /// The engine the predictor routes `subject` to at `eta` (in the recordings' basis, like
+    /// [`Scoped::eta`]): a polish step off `η̂` may cross the walk/twin switch, and a
+    /// derivative is recorded on the engine its own point routes to (#3234). `None` where
+    /// `eta` does not expand.
+    fn engine_at(&self, subject: &Subject, eta: &[f64]) -> Option<&'m CompiledModel> {
+        let stacked = match expand_nested(self.root, self.layout.as_deref(), eta, eta)? {
+            Some((v, _)) => std::borrow::Cow::Owned(v),
+            None => std::borrow::Cow::Borrowed(eta),
+        };
+        Some(engine_at(self.root, subject, &self.params.theta, &stacked))
+    }
 }
 
 /// `subject_adjoint_packed_gradient` for any [`Objective`].
@@ -807,59 +816,65 @@ fn adjoint_gradient(
         sc: &Scoped, subject: &Subject, template: &ModelParameters, x: &[f64],
         objective: Objective, held: bool, eta_dx: Option<&mut ModeOut>,
     ) -> Option<Vec<f64>> {
-        let go_run = |eta: &[f64], eta_dx: Option<&mut ModeOut>| match objective {
-            Objective::Agq { n_agq, exact } => run_agq(
-                sc.model,
-                subject,
-                sc.layout.as_deref(),
-                template,
-                sc.params,
-                x,
-                eta,
-                n_agq,
-                exact,
-                held,
-                eta_dx,
-            ),
-            _ => run(
-                sc.model,
-                sc.pop_model,
-                subject,
-                sc.layout.as_deref(),
-                template,
-                sc.params,
-                x,
-                eta,
-                objective != Objective::Foce,
-                eta_dx,
-            ),
-        };
-        let attempt = |eta: &[f64], eta_dx: Option<&mut ModeOut>| match eta_dx {
-            None => go_run(eta, None),
-            // The mode response shares the gradient's sweeps, and a lane that fails there (a
-            // non-finite row adjoint, say from a near-singular `H`) fails the whole pass. The
-            // gradient must not depend on whether the response was asked for, so a failed
-            // fused pass is re-run as the gradient alone, whose Ψ is the same arithmetic, and
-            // reports no response (#2549 review r2 #2).
-            Some(o) => match go_run(eta, Some(&mut *o)) {
-                Some(g) => Some(g),
-                None if o.want_dx => {
-                    let mut lite = ModeOut { want_hessian: o.want_hessian, ..ModeOut::default() };
-                    let g = go_run(eta, Some(&mut lite));
-                    o.eta_dx = None;
-                    o.hessian = lite.hessian;
-                    g
-                }
-                None => None,
-            },
-        };
+        let go_run =
+            |model: &CompiledModel, eta: &[f64], eta_dx: Option<&mut ModeOut>| match objective {
+                Objective::Agq { n_agq, exact } => run_agq(
+                    model,
+                    subject,
+                    sc.layout.as_deref(),
+                    template,
+                    sc.params,
+                    x,
+                    eta,
+                    n_agq,
+                    exact,
+                    held,
+                    eta_dx,
+                ),
+                _ => run(
+                    model,
+                    sc.pop_model,
+                    subject,
+                    sc.layout.as_deref(),
+                    template,
+                    sc.params,
+                    x,
+                    eta,
+                    objective != Objective::Foce,
+                    eta_dx,
+                ),
+            };
+        let attempt =
+            |model: &CompiledModel, eta: &[f64], eta_dx: Option<&mut ModeOut>| match eta_dx {
+                None => go_run(model, eta, None),
+                // The mode response shares the gradient's sweeps, and a lane that fails there (a
+                // non-finite row adjoint, say from a near-singular `H`) fails the whole pass. The
+                // gradient must not depend on whether the response was asked for, so a failed
+                // fused pass is re-run as the gradient alone, whose Ψ is the same arithmetic, and
+                // reports no response (#2549 review r2 #2).
+                Some(o) => match go_run(model, eta, Some(&mut *o)) {
+                    Some(g) => Some(g),
+                    None if o.want_dx => {
+                        let mut lite =
+                            ModeOut { want_hessian: o.want_hessian, ..ModeOut::default() };
+                        let g = go_run(model, eta, Some(&mut lite));
+                        o.eta_dx = None;
+                        o.hessian = lite.hessian;
+                        g
+                    }
+                    None => None,
+                },
+            };
         let mut own = ModeOut::default();
         let o = eta_dx.unwrap_or(&mut own);
-        let first = attempt(&sc.eta, Some(&mut *o));
+        let first = attempt(sc.model, &sc.eta, Some(&mut *o));
         if first.is_some() || held {
             return first;
         }
-        polish_mode(&sc.eta, o, polish_steps(), |eta, o| attempt(eta, Some(o)))
+        // Each polished point is recorded on the engine it routes to, not `η̂`'s (#3234).
+        polish_mode(&sc.eta, o, polish_steps(), |eta, o| {
+            attempt(sc.engine_at(subject, eta)?, eta, Some(o))
+        })
     }
     go(&sc, subject, template, x, objective, held, eta_dx)
 }
@@ -2837,8 +2852,11 @@ fn resolve<'m, 'l>(
     layout: Option<&'l crate::stats::stacked_layout::StackedLayout>,
 ) -> Option<(&'m CompiledModel, usize, Vec<f64>, Option<crate::stats::stacked_layout::LayRef<'l>>)>
 {
-    let (eff, w, e, lay) = if model.n_kappa > 0 {
-        let eff = crate::pk::effective_model_for_eval_iov(model, subject, theta, eta);
+    if model.n_kappa == 0 && eta.len() != model.n_eta {
+        return None;
+    }
+    let eff = engine_at(model, subject, theta, eta);
+    let (w, e, lay) = if model.n_kappa > 0 {
         // The caller's layout is the subject's under any route: an ODE twin has the
         // model's `n_eta` / `n_kappa` and, being parsed from the emitted source, its levels.
         let lay = match layout {
@@ -2850,16 +2868,25 @@ fn resolve<'m, 'l>(
         if model.has_nested_levels() && lay.nested().is_none() {
             return None;
         }
-        (eff, lay.n_axes(), lay.to_axes(eta)?, Some(lay))
+        (lay.n_axes(), lay.to_axes(eta)?, Some(lay))
     } else {
-        if eta.len() != model.n_eta {
-            return None;
-        }
         let mut e = crate::scratch::take_with_capacity(eta.len());
         e.extend_from_slice(eta);
-        (crate::pk::effective_model_for_eval(model, subject, theta, eta), model.n_eta, e, None)
+        (model.n_eta, e, None)
     };
     Some((eff, w, e, lay))
+}
+
+/// The model the predictor evaluates `subject` on at `(theta, eta)`, `eta` stacked under IOV:
+/// `model`, or the ODE twin a closed-form absorption model routes to.
+fn engine_at<'m>(
+    model: &'m CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+) -> &'m CompiledModel {
+    if model.n_kappa > 0 {
+        crate::pk::effective_model_for_eval_iov(model, subject, theta, eta)
+    } else {
+        crate::pk::effective_model_for_eval(model, subject, theta, eta)
+    }
 }
 
 /// The number of random effects a recording of `subject` is over: `n_eta`, the stacked

@@ -12589,3 +12589,142 @@ fn box_cox_through_lambda_zero_matches_reconverged_fd() {
 /// Measured worst 9.5e-15 over the ten cases above (closed form, IOV and ODE; FOCEI and
 /// FOCE): rounding, since neither side is FD. About 10× headroom.
 const SHAPE_TWIN_TOL: f64 = 1e-13;
+
+/// The `m4b_iov` model of #3234 at the `TVMTT(8)` start: a 2-cpt transit with IOV on CL and
+/// covariates on CL and V1, whose walk/twin switch (`α < KTR`) the fit's trajectory reaches.
+const M4B_IOV_MTT8: &str = "
+[parameters]
+  theta TVCL(4, 0.1, 100)
+  theta TVV1(40, 1, 1000)
+  theta TVQ(8, 0.1, 200)
+  theta TVV2(80, 1, 2000)
+  theta TVMTT(8, 0.05, 24)
+  theta TVNTR(3, 0.5, 30)
+  block_omega (ETA_CL, ETA_V1) = [0.1, 0.02, 0.1]
+  omega ETA_MTT ~ 0.1
+  kappa KAPPA_CL ~ 0.02
+  sigma PROP ~ 0.2 (sd)
+  sigma ADD  ~ 0.1 (sd)
+[covariates]
+  WT   continuous
+  CRCL continuous
+  AGE  continuous
+  SEX  categorical(levels = [0, 1])
+[individual_parameters]
+  CL  = TVCL * exp(ETA_CL + KAPPA_CL)
+  V1  = TVV1 * exp(ETA_V1)
+  Q   = TVQ
+  V2  = TVV2
+  MTT = TVMTT * exp(ETA_MTT)
+  NTR = TVNTR
+[covariate_model]
+  CL ~ WT   power(center = 70)
+  CL ~ CRCL power(center = 100)
+  CL ~ SEX  categorical(ref = 0)
+  V1 ~ WT   power(center = 70)
+[structural_model]
+  pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)
+[error_model]
+  DV ~ combined(PROP, ADD)
+[fit_options]
+  method = focei
+  iov_column = OCC
+";
+
+/// Subject 136 of the #3234 data (100 mg BID over two occasions) and the model, read the way
+/// a fit reads them.
+fn m4b_subject_136() -> (CompiledModel, Subject) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mp, dp) = (dir.path().join("m.ferx"), dir.path().join("d.csv"));
+    std::fs::write(&mp, M4B_IOV_MTT8).unwrap();
+    std::fs::write(
+        &dp,
+        "ID,TIME,DV,AMT,CMT,EVID,MDV,ADDL,II,OCC,WT,CRCL,SEX,AGE
+136,0,0,100,1,1,1,69,12,1,54,47,1,28
+136,674,4.287,0,2,0,0,0,0,1,54,47,1,28
+136,680,3.384,0,2,0,0,0,0,1,54,47,1,28
+136,840,0,100,1,1,1,41,12,2,54,47,1,28
+136,1322,3.864,0,2,0,0,0,0,2,54,47,1,28
+136,1328,4.654,0,2,0,0,0,0,2,54,47,1,28
+",
+    )
+    .unwrap();
+    let parsed = crate::parser::model_parser::parse_full_model_file(&mp).unwrap();
+    let (pop, _) = crate::api::read_population_as_fitted(&parsed, dp.to_str().unwrap()).unwrap();
+    (parsed.model, pop.subjects.into_iter().next().unwrap())
+}
+
+/// The #3234 point: subject 136 at the `TVMTT(8)` start's eval-45 θ, Ω, Ω_iov and σ, and the
+/// stacked `[η̂, κ̂]` its inner search handed the outer gradient. `H` is indefinite there, so
+/// the pass polishes, and the polish ends across the walk/twin switch (`α < KTR`).
+fn m4b_switch_point(model: &CompiledModel) -> (ModelParameters, Vec<f64>) {
+    let mut params = model.default_params.clone();
+    params.theta = vec![
+        5.65705642155048,
+        44.04790369545317,
+        12.944176502373683,
+        111.0258751425808,
+        3.263504655201477,
+        2.9747342315756216,
+        0.13182342383918086,
+        0.4339458411285692,
+        -0.11134099733113881,
+        0.06233633426315249,
+    ];
+    let (o, io) = (&params.omega, params.omega_iov.as_ref().unwrap());
+    let om = [0.11653279238558861, 0.056103225346367545, 0.0, 0.056103225346367545];
+    let om = [om[0], om[1], om[2], om[3], 0.1196065380796534, 0.0, 0.0, 0.0, 0.9830401454539603];
+    let omega = crate::types::OmegaMatrix::from_matrix(
+        DMatrix::from_row_slice(3, 3, &om),
+        o.eta_names.clone(),
+        o.diagonal,
+    );
+    let iov = DMatrix::from_row_slice(1, 1, &[0.017227437376043257]);
+    params.omega_iov =
+        Some(crate::types::OmegaMatrix::from_matrix(iov, io.eta_names.clone(), io.diagonal));
+    params.omega = omega;
+    params.sigma.values = vec![0.08137453588741696, 0.06556696265600606];
+    let stacked = vec![
+        -0.49135785086337447,
+        -0.1064654718063891,
+        0.9101016693447748,
+        -0.011861020045522393,
+        -0.07242956642911784,
+    ];
+    (params, stacked)
+}
+
+/// #3234 fix A: a polish step that crosses the walk/twin switch is recorded on the engine its
+/// own point routes to, so the outer gradient is served exactly, and the subject keeps its plan
+/// for the inner search that follows (on main the walk was recorded at the twin point, the
+/// recorder returned `None`, and the subject ran finite differences for the rest of the fit,
+/// inner search included). The straddle itself is asserted: the router says walk at the handed
+/// `η̂` and twin at the polished one. Engines: the walk at `η̂`, the ODE twin at the polished
+/// point (plan path; no FD fallback). Mutations: record every polish attempt on `sc.model` (drop
+/// `Scoped::engine_at` from `adjoint_gradient`) -> the gradient is `None`; with that and the
+/// `point_twin` hook both dropped (main) -> the inner search takes FD steps.
+#[test]
+fn a_polish_across_the_walk_twin_switch_is_served_on_the_engine_it_reaches() {
+    use crate::estimation::inner_optimizer::{find_ebe_for_stage, IOV_AGRAD_ROUTE};
+    use crate::types::{EstimationMethod, FitOptions};
+    let (model, s) = m4b_subject_136();
+    let (params, eta) = m4b_switch_point(&model);
+    let x = pack_params(&params);
+    let walks = |e: &[f64]| {
+        std::ptr::eq(crate::pk::effective_model_for_eval_iov(&model, &s, &params.theta, e), &model)
+    };
+    let pt = PackedPoint::new(&params, &x).expect("packed point");
+    let mut out = ModeOut::default();
+    let g = subject_adjoint_gradient_and_mode_at(&model, &s, &pt, &eta, Objective::Focei, &mut out)
+        .expect("the polish across the switch is served");
+    assert!(g.iter().all(|v| v.is_finite()) && g.iter().any(|v| *v != 0.0));
+    let polished = out.eta_polished.expect("the pass polished");
+    assert!(walks(&eta) && !walks(&polished), "the polish straddles the switch: {polished:?}");
+    // The inner search after it: the exact gradient on every step, none by FD.
+    let stage =
+        FitOptions { method: EstimationMethod::FoceI, interaction: true, ..FitOptions::default() };
+    IOV_AGRAD_ROUTE.with(|c| c.set((0, 0)));
+    find_ebe_for_stage(&model, &s, &params, 200, 1e-8, None, None, 0, &stage);
+    let (exact, fd) = IOV_AGRAD_ROUTE.with(|c| c.get());
+    assert!(exact >= 3 && fd == 0, "inner gradient steps: {exact} exact, {fd} FD");
+}

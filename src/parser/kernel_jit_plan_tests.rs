@@ -2764,3 +2764,47 @@ fn a_tighter_ode_scope_leaves_its_pools_workers_empty() {
     assert_eq!(after, vec![0, 0], "the scope's workers were left empty");
     drop(guard);
 }
+
+/// A walk recorded at a point the walk does not serve — a flip-flop (interval, dose) pair, or
+/// `fastest_rate`'s disconnected peripheral (`Q = 0`) — declines that point (`Point`), never the
+/// subject: the f64 router sends the same subject to the walk at a neighbouring point, and a
+/// polish step or FD point a hair across the switch must not condemn it for the fit (#3234).
+/// Control: a bare `end(None)` after a walk-served verdict keeps the subject's scope, so the
+/// hook fires on the twin arms only. Mutations: make `Tr::note_point_decline` a no-op -> the
+/// flip-flop and `Q = 0` rows read `Subject`; drop the `point_twin` call on either arm -> that
+/// row reads `Subject`.
+#[test]
+fn a_walk_recorded_at_a_twin_point_declines_the_point_not_the_subject() {
+    use crate::pk::absorption_walk::{walk_domain, AbsDose, WalkDomain};
+    use crate::pk::event_driven::EventSchedule;
+    use crate::sens::propagate::PkDual;
+    use crate::types::{DoseEvent, PkModel, Subject};
+    let mut s = Subject::default();
+    s.doses = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    s.obs_times = vec![1.0, 4.0];
+    s.observations = vec![1.0, 1.0];
+    // KTR = (n + 1)/MTT = 4/2 = 2 against ke = CL/V: 0.5 is in domain, 3 is flip-flop.
+    for (label, pk, cl, q, want, scope) in [
+        ("walk", PkModel::OneCptTransit, 5.0, 0.0, WalkDomain::Walk, FailScope::Subject),
+        ("flip-flop", PkModel::OneCptTransit, 30.0, 0.0, WalkDomain::Twin, FailScope::Point),
+        ("Q = 0", PkModel::TwoCptTransit, 5.0, 0.0, WalkDomain::Twin, FailScope::Point),
+        ("2-cpt walk", PkModel::TwoCptTransit, 5.0, 2.0, WalkDomain::Walk, FailScope::Subject),
+    ] {
+        let sch = EventSchedule::for_subject(&s, pk, &s.doses, &[0.0]);
+        begin();
+        let k = Tr::k;
+        let p = PkDual {
+            cl: Tr::eta(0, cl),
+            v: k(10.0),
+            q: k(q),
+            v2: k(20.0),
+            ka: k(0.0),
+            q3: k(0.0),
+            v3: k(0.0),
+            f: k(1.0),
+        };
+        let d = AbsDose { arrival: k(0.0), mass: k(100.0), a: k(3.0), b: k(2.0) };
+        assert_eq!(walk_domain(pk, &sch, &[d], &[p], &[p, p], &[]), want, "{label}");
+        assert_eq!(end(None).err().expect("a bare None fails").1, scope, "{label}");
+    }
+}
