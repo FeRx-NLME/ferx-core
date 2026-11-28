@@ -432,7 +432,15 @@ pub(super) fn fd_oracle(model: &CompiledModel, s: &Subject, interaction: bool) -
 pub(super) fn fd_oracle_on(
     model: &CompiledModel, oracle: &CompiledModel, s: &Subject, interaction: bool,
 ) -> f64 {
-    let params = moved_params(model);
+    fd_oracle_at(model, oracle, s, &moved_params(model), interaction)
+}
+
+/// [`fd_oracle_on`] at `params` instead of [`moved_params`].
+pub(super) fn fd_oracle_at(
+    model: &CompiledModel, oracle: &CompiledModel, s: &Subject, params: &ModelParameters,
+    interaction: bool,
+) -> f64 {
+    let params = params.clone();
     let x = pack_params(&params);
     let eta = ebe_for(model, s, &params, ORACLE_EBE_TOL.get(), interaction);
     let adj = subject_adjoint_packed_gradient(model, s, &params, &x, eta.as_slice(), interaction)
@@ -12634,9 +12642,14 @@ const M4B_IOV_MTT8: &str = "
 /// Subject 136 of the #3234 data (100 mg BID over two occasions) and the model, read the way
 /// a fit reads them.
 fn m4b_subject_136() -> (CompiledModel, Subject) {
+    m4b_subject_136_with("")
+}
+
+/// [`m4b_subject_136`] with `fit_options` lines appended to the model's `[fit_options]`.
+fn m4b_subject_136_with(fit_options: &str) -> (CompiledModel, Subject) {
     let dir = tempfile::tempdir().unwrap();
     let (mp, dp) = (dir.path().join("m.ferx"), dir.path().join("d.csv"));
-    std::fs::write(&mp, M4B_IOV_MTT8).unwrap();
+    std::fs::write(&mp, format!("{M4B_IOV_MTT8}{fit_options}")).unwrap();
     std::fs::write(
         &dp,
         "ID,TIME,DV,AMT,CMT,EVID,MDV,ADDL,II,OCC,WT,CRCL,SEX,AGE
@@ -12727,4 +12740,64 @@ fn a_polish_across_the_walk_twin_switch_is_served_on_the_engine_it_reaches() {
     find_ebe_for_stage(&model, &s, &params, 200, 1e-8, None, None, 0, &stage);
     let (exact, fd) = IOV_AGRAD_ROUTE.with(|c| c.get());
     assert!(exact >= 3 && fd == 0, "inner gradient steps: {exact} exact, {fd} FD");
+}
+
+/// #3234 step 5 on the walk it was measured for: subject 136's 112-dose BID regimen over two
+/// IOV occasions, a covariate on CL, κ ≠ 0, at the issue's `TVMTT = 1`. The walk reaches `gamma_pq_g`'s underflowed-prefactor
+/// return, and its predictions (bits) and exact η-Jacobian (`==`, so `±0` agree) equal those of
+/// the same walk with the return switched off. Engine: the walk (the router says walk at this
+/// point; asserted). Mutation: delete the arm -> the counter reads 0.
+#[test]
+fn the_walk_takes_the_gamma_underflow_return_and_keeps_its_numbers() {
+    use crate::stats::special::{GAMMA_UNDERFLOW_ARM_OFF, GAMMA_UNDERFLOW_RETURNS};
+    let (model, s) = m4b_subject_136();
+    // At the issue's start, `TVMTT = 1` (`KTR ≈ 4/h`): a window's `x = (KTR − k)·t` passes 747
+    // within days, where at the switch point's `MTT ≈ 8` it never does over this regimen.
+    let (mut params, mut eta) = m4b_switch_point(&model);
+    params.theta[4] = 1.0;
+    eta[2] = 0.0;
+    let th = &params.theta;
+    let route = crate::pk::effective_model_for_eval_iov(&model, &s, th, &eta);
+    assert!(std::ptr::eq(route, &model), "the walk serves this point");
+    let kappas = vec![vec![eta[3]], vec![eta[4]]];
+    let run = |off: bool| {
+        GAMMA_UNDERFLOW_ARM_OFF.with(|c| c.set(off));
+        GAMMA_UNDERFLOW_RETURNS.with(|c| c.set(0));
+        let f = crate::pk::predict_iov(&model, &s, th, &eta[..3], &kappas);
+        let j = exact_eta_jacobian(&model, &s, th, &eta).expect("the walk's η-Jacobian");
+        GAMMA_UNDERFLOW_ARM_OFF.with(|c| c.set(false));
+        (f, j, GAMMA_UNDERFLOW_RETURNS.with(|c| c.get()))
+    };
+    let (f_ref, j_ref, n_ref) = run(true);
+    let (f, j, n) = run(false);
+    assert_eq!(n_ref, 0, "the switch turns the return off");
+    assert!(n > 0, "the walk never reached the underflow return");
+    assert!(f.iter().all(|v| v.is_finite()) && f.len() == s.obs_times.len());
+    for (a, b) in f.iter().zip(&f_ref) {
+        assert_eq!(a.to_bits(), b.to_bits(), "prediction {a:e} vs {b:e}");
+    }
+    assert_eq!(j.len(), j_ref.len());
+    for (a, b) in j.iter().zip(&j_ref) {
+        assert!(a.is_finite() && a == b, "η-Jacobian entry {a:e} vs {b:e}");
+    }
+    eprintln!("underflow returns: {n}");
+}
+
+#[test]
+fn probe_t4() {
+    let (model, s) = m4b_subject_136_with("  ode_reltol = 1e-12\n  ode_abstol = 1e-14\n");
+    let (mut params, _) = m4b_switch_point(&model);
+    let d: f64 = std::env::var("P_DMTT").map(|v| v.parse().unwrap()).unwrap_or(0.0);
+    params.theta[4] *= d.exp();
+    let eta = ebe_for(&model, &s, &params, 1e-12, true);
+    let walks = std::ptr::eq(
+        crate::pk::effective_model_for_eval_iov(&model, &s, &params.theta, eta.as_slice()),
+        &model,
+    );
+    eprintln!("dMTT {d} mode walks {walks} eta {:?}", eta.as_slice());
+    let t = std::time::Instant::now();
+    if std::env::var("P_RUN").is_ok() {
+        let worst = fd_oracle_at(&model, &model, &s, &params, true);
+        eprintln!("worst {worst:.3e} in {:.1}s", t.elapsed().as_secs_f64());
+    }
 }

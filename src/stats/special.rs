@@ -828,12 +828,41 @@ pub(crate) fn gamma_pq_g<T: PkNum>(a: T, x: T, upper: bool) -> T {
     if x.br_cmp_c(BranchCmp::Le, 0.0) {
         return if upper { one } else { T::from_f64(0.0) };
     }
-    match (x.br_cmp(BranchCmp::Lt, a + one), upper) {
+    let series = x.br_cmp(BranchCmp::Lt, a + one);
+    // The series' `P` and the fraction's `Q` are each `pref · (finite)`, and the prefactor
+    // `exp(a·ln x − x − ln Γ(a))` underflows to exactly 0 once `a·ln x − x < −747`: `ln Γ(a)`
+    // is at least −0.1215 (its minimum, at a ≈ 1.4616), and exp underflows below −745.13. So
+    // that side's value is 0 and every jet ±0, and its iteration is skipped (#3234: 65 % of
+    // the absorption walk's gamma calls on a long BID regimen).
+    if (a * x.ln() - x).br_cmp_c(BranchCmp::Lt, -747.0) && !gamma_underflow_arm_off() {
+        #[cfg(test)]
+        GAMMA_UNDERFLOW_RETURNS.with(|c| c.set(c.get() + 1));
+        return if series == upper { one } else { T::from_f64(0.0) };
+    }
+    match (series, upper) {
         (true, false) => gamma_p_series(a, x),
         (true, true) => one - gamma_p_series(a, x),
         (false, false) => one - gamma_q_cf(a, x),
         (false, true) => gamma_q_cf(a, x),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`gamma_pq_g`]'s underflowed-prefactor returns on this thread.
+    pub(crate) static GAMMA_UNDERFLOW_RETURNS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Test switch: [`gamma_pq_g`] iterates where its prefactor underflowed, the reference its
+    /// early return is compared with.
+    pub(crate) static GAMMA_UNDERFLOW_ARM_OFF: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn gamma_underflow_arm_off() -> bool {
+    #[cfg(test)]
+    return GAMMA_UNDERFLOW_ARM_OFF.with(|c| c.get());
+    #[cfg(not(test))]
+    false
 }
 
 /// `∂^(i+j) P / ∂aⁱ ∂xʲ` at `(a, x)` — of `Q` when `upper`, which is `1 − P`, so every
@@ -1238,6 +1267,84 @@ mod tests {
 
     use super::*;
     use approx::assert_relative_eq;
+
+    /// [`gamma_pq_g`] without its underflowed-prefactor arm: the reference the arm must match.
+    fn gamma_pq_body<T: PkNum>(a: T, x: T, upper: bool) -> T {
+        let one = T::from_f64(1.0);
+        match (x.br_cmp(BranchCmp::Lt, a + one), upper) {
+            (true, false) => gamma_p_series(a, x),
+            (true, true) => one - gamma_p_series(a, x),
+            (false, false) => one - gamma_q_cf(a, x),
+            (false, true) => gamma_q_cf(a, x),
+        }
+    }
+
+    /// The `x` on `side` (`x > a`: the fraction's; `x < a`: the series') where `a·ln x − x = c`.
+    fn x_at(a: f64, c: f64, large: bool) -> f64 {
+        let mut x: f64 = if large { -c } else { (c / a).exp() };
+        for _ in 0..60 {
+            let (f, df) = (a * x.ln() - x - c, a / x - 1.0);
+            x -= f / df;
+        }
+        assert!((a * x.ln() - x - c).abs() < 1e-9 && (x > a) == large, "a {a} c {c}: x {x}");
+        x
+    }
+
+    /// #3234: where the prefactor underflows (`a·ln x − x < −747`) [`gamma_pq_g`] returns the
+    /// limit without iterating, bit-identical to the body in value and `==` in every jet (the
+    /// body's are `±0`), for `f64`, `Dual2` and a two-variable order-3 Taylor polynomial, on both
+    /// sides: the fraction's (`Q = 0`, `P = 1`) and the series' at a tiny `x` (`P = 0`,
+    /// `Q = 1`). Just above the bound the arm does not fire. The bound has slack: the fraction's
+    /// `Q = pref·h` with `h ≈ 1/x` is already 0 below about −738, so a bound anywhere down to
+    /// there is bit-identical too; for `a ≤ 1` at −737 the body's `Q` is a nonzero subnormal no
+    /// bound may flush. Mutations: loosen the bound to −736 -> the −737 rows' `Q` reads 0;
+    /// return the fraction side's limit on the series side too -> the tiny-`x` rows read
+    /// `P = 1`; drop the arm -> the counter reads 0.
+    #[test]
+    fn an_underflowed_gamma_prefactor_returns_the_limit_bit_for_bit() {
+        use crate::sens::dual2::Dual2;
+        use crate::sens::taylor::Taylor;
+        let mut rows = Vec::new();
+        for a in [0.5, 1.0, 4.11, 30.0] {
+            rows.push((a, x_at(a, -747.1, true), true));
+            rows.push((a, x_at(a, -746.9, true), false));
+            if a > 1.01 {
+                rows.push((a, x_at(a, -747.1, false), true));
+                rows.push((a, x_at(a, -746.9, false), false));
+            } else {
+                rows.push((a, x_at(a, -737.0, true), false));
+            }
+        }
+        for &(a, x, dead) in &rows {
+            for upper in [false, true] {
+                let label = format!("a {a} x {x:e} upper {upper}");
+                GAMMA_UNDERFLOW_RETURNS.with(|c| c.set(0));
+                let got = gamma_pq_g(a, x, upper);
+                assert_eq!(GAMMA_UNDERFLOW_RETURNS.with(|c| c.get()), usize::from(dead), "{label}");
+                let want = gamma_pq_body(a, x, upper);
+                assert!(
+                    want.is_finite() && got.to_bits() == want.to_bits(),
+                    "{label}: {got:e} vs {want:e}"
+                );
+                if dead {
+                    // The limit: 1 on the side that is not the underflowed one.
+                    assert_eq!(got, if (x < a + 1.0) == upper { 1.0 } else { 0.0 }, "{label}");
+                }
+                let (da, dx) = (Dual2::<2>::var(a, 0), Dual2::<2>::var(x, 1));
+                let (g, w) = (gamma_pq_g(da, dx, upper), gamma_pq_body(da, dx, upper));
+                assert!(g.value.to_bits() == w.value.to_bits(), "{label}: Dual2 value");
+                assert!(g.grad == w.grad && g.hess == w.hess, "{label}: Dual2 {g:?} vs {w:?}");
+                let (ta, tx) = (Taylor::<2, 3, 10>::seed(a, 0), Taylor::<2, 3, 10>::seed(x, 1));
+                let (g, w) = (gamma_pq_g(ta, tx, upper), gamma_pq_body(ta, tx, upper));
+                assert!(g.c[0].to_bits() == w.c[0].to_bits() && g.c == w.c, "{label}: Taylor");
+            }
+        }
+        // The −737 rows are the gap a bound must leave: `Q` there is a nonzero subnormal.
+        for a in [0.5, 1.0] {
+            let q = gamma_pq_g(a, x_at(a, -737.0, true), true);
+            assert!(q > 0.0 && q < f64::MIN_POSITIVE, "a {a}: Q at −737 {q:e}");
+        }
+    }
 
     #[test]
     fn erf_zero() {
