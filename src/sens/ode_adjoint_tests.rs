@@ -12733,6 +12733,31 @@ fn a_polish_across_the_walk_twin_switch_records_on_the_engine_of_its_point() {
     assert!(!twin_at(&eta_hat), "the straddle: η̂ routes to the walk");
     assert!(twin_at(&polished), "the straddle: the polished mode routes to the twin");
     assert!(g.iter().all(|v| v.is_finite()), "{g:?}");
+    // The reference: a fresh pass handed the polished mode itself, which `scope` resolves to
+    // the twin with no polish. A polish that recorded on the wrong engine, `pop_model` or
+    // width would differ from it.
+    let mut fresh = ModeOut::default();
+    let reference = subject_adjoint_gradient_and_mode_at(
+        &model,
+        &subject,
+        &pt,
+        &polished,
+        Objective::Focei,
+        &mut fresh,
+    )
+    .expect("served at the mode");
+    let worst = g
+        .iter()
+        .zip(&reference)
+        .map(|(a, b)| {
+            assert!(b.is_finite());
+            (a - b).abs() / (1.0 + b.abs())
+        })
+        .fold(0.0, f64::max); // nan-ok: both sides asserted finite
+
+    // Measured 0 (macOS): the same η on the same engine, so the same arithmetic.
+    eprintln!("#3234 T1: polished vs fresh-at-mode gradient, worst rel {worst:.3e}");
+    assert_eq!(worst, 0.0, "polished vs fresh at the mode");
 }
 
 /// T3 (#3234): the outer pass at [`walk_twin_switch_fixture`]'s crossing condemns nothing, so
@@ -12741,7 +12766,9 @@ fn a_polish_across_the_walk_twin_switch_records_on_the_engine_of_its_point() {
 /// is not asserted (T1 owns it), so this reaches its own assertion under its own mutation.
 /// Either fix keeps it exact (A records on the twin; B makes a walk recording at a twin point
 /// the point's failure), so it dies only with **both** reverted: the subject-level outcome, not
-/// a gate of its own. Engine: the plan (walk and twin).
+/// a gate of its own. With A in place no known production input reaches B (the polish was the
+/// one caller recording off its resolved point), so B is defensive; T2 pins it directly.
+/// Engine: the plan (walk and twin).
 #[test]
 fn the_inner_search_stays_exact_after_an_outer_pass_across_the_switch() {
     let (model, subject, eta_hat) = walk_twin_switch_fixture(3.0, "");
