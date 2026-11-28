@@ -4929,7 +4929,7 @@ fn compute_jacobian_fd_iov(
     let n_obs = subject.obs_times.len();
     let n_eta = eta.len();
 
-    let mut h = with_fd_jacobian_integration(model, |eps| {
+    let mut h = with_fd_jacobian_integration(model, n_obs, n_eta, |eps| {
         let mut h = DMatrix::zeros(n_obs, n_eta);
         let mut eta_pert = eta.to_vec();
 
@@ -8461,8 +8461,16 @@ fn fd_jacobian_ode_override(
 /// count against it. Otherwise it is redone at the fit's own settings with the same step, and
 /// counted in [`FD_H_REDONE`], which is how the fit reports it to the user.
 fn with_fd_jacobian_integration(
-    model: &CompiledModel, mut difference: impl FnMut(f64) -> DMatrix<f64>,
+    model: &CompiledModel, n_obs: usize, n_eta: usize,
+    mut difference: impl FnMut(f64) -> DMatrix<f64>,
 ) -> DMatrix<f64> {
+    // No Gaussian rows (doses only, or endpoint rows only): `H` is `0 × n_eta`, with nothing
+    // to difference and no tolerance to miss (#3245).
+    if n_obs == 0 {
+        return DMatrix::zeros(0, n_eta);
+    }
+    #[cfg(test)]
+    FD_JACOBIAN_BUILDS.with(|c| c.set(c.get() + 1));
     let step =
         if model.integrator_spec().is_some() { ODE_FD_JACOBIAN_STEP } else { FD_JACOBIAN_STEP };
     if let Some(tight) = fd_jacobian_ode_override(model) {
@@ -8486,6 +8494,12 @@ thread_local! {
     /// FD Jacobians on this thread that [`with_fd_jacobian_integration`] redid at the fit's
     /// tolerance. Read as a difference around one subject's `H`, on the thread that built it.
     static FD_H_REDONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// FD η-Jacobians [`with_fd_jacobian_integration`] built on this thread (#3245).
+    static FD_JACOBIAN_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// FD Jacobians redone on this thread so far, read on either side of building one `H`.
@@ -8549,7 +8563,7 @@ fn compute_jacobian_fd(
     let n_obs = subject.obs_times.len();
     let n_eta = eta.len();
 
-    let mut h = with_fd_jacobian_integration(model, |eps| {
+    let mut h = with_fd_jacobian_integration(model, n_obs, n_eta, |eps| {
         let mut h = DMatrix::zeros(n_obs, n_eta);
         let mut eta_pert = eta.to_vec();
 
