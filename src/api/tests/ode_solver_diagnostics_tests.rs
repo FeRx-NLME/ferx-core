@@ -424,6 +424,13 @@ fn a_stiff_ode_fit_reports_the_solver_decisions() {
         "the plain-text warnings must carry it too: {:?}",
         result.warnings
     );
+    // #3206: a model file's `ode_reltol` pin, with the caller's options at their default, names
+    // the stiff method that tolerance escalates to (rodas5p at 1e-10, not 1e-4's rodas4).
+    let mut model = model;
+    model.ode_spec.as_mut().unwrap().solver_opts.reltol = 1e-10;
+    let result = fit(&model, &pop, &model.default_params, &one_iteration_opts()).expect("fit");
+    let note = &ode_solver_entry(&result).expect("an ode_solver warning").message;
+    assert!(note.contains("ode_method = rodas5p"), "{note}");
 }
 
 /// …and a model the probe reads as non-stiff stays silent, so the diagnostic does not become

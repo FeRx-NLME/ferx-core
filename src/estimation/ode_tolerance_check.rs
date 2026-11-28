@@ -372,8 +372,10 @@ pub(crate) fn check_off_warning() -> String {
 fn unchecked_warning(what: &str) -> String {
     format!(
         "{NOT_CHECKED_TOKEN}: whether the OFV is settled at the fit's ODE tolerance {what}. The \
-         fit and its OFV are unaffected; refit once with tighter ode_reltol / ode_abstol and \
-         compare the OFV before comparing models by it (#2994)."
+         missing check did not change the OFV, and nothing vouches for it either: refit once \
+         with tighter ode_reltol / ode_abstol and compare the OFV before comparing models by it \
+         (#2994). A re-solve that did not integrate cleanly, or a W_ODE_SOLVER_DIAGNOSTICS \
+         that reports freeze-padded segments, means the OFV is not reliable at all (#3154)."
     )
 }
 
