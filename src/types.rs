@@ -7691,7 +7691,8 @@ pub enum WarningCode {
     HighCorrelation,
     /// Dataset-quality issue (missing DV, ADDL/II, non-positive DV, …).
     DataQuality,
-    /// Omega structure caveat (a block pairing ETAs that are not both log-normal).
+    /// Omega structure caveat (a block pairing ETAs with no closed-form
+    /// parameter-scale correlation, reported at the eta level).
     OmegaStructure,
     /// A gradient / sampler fallback was taken (e.g. HMC → Metropolis-Hastings).
     GradientFallback,
@@ -9005,8 +9006,12 @@ pub struct FitResult {
     /// have the matrix's dimension.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cov_fixed: Vec<bool>,
-    /// Whether each BSV eta is lognormally parameterised (`true`) or
-    /// additive/unknown (`false`). Parallel to `eta_names` / omega diagonal.
+    /// Whether each BSV eta has a single-θ log mu-reference (`TVCL * exp(ETA)`,
+    /// `true`). Parallel to `eta_names` / omega diagonal. This is not the
+    /// ETA's type: a log-normal ETA with a covariate-scaled or log-θ typical
+    /// value, in a conditional, or sharing its `exp` with another random
+    /// effect is `false` here (#3256); the OMEGA rows' type is
+    /// [`EtaParamInfo::param_type`].
     pub eta_log_transformed: Vec<bool>,
     /// Parameter-level correlation matrix for BSV omega, chosen from each
     /// ETA's type (#3256): the correlation of the `exp(η)` factors for
