@@ -83,7 +83,7 @@ fn corr_warning(r: &FitResult, prefix: &str) -> String {
 }
 
 /// Dies under: the pre-#3249 "mixed lognormal/additive" text; dropping the
-/// per-ETA types at the BSV call site (the parenthetical disappears).
+/// per-ETA types at the BSV call site (the types read `unknown`).
 #[test]
 fn a_shaped_eta_is_named_custom_not_additive() {
     let r = evaluate(BSV_SRC, "data/warfarin_block_omega.csv", None);

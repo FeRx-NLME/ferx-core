@@ -20,13 +20,14 @@ fn pair(w: [f64; 3], types: [Option<EtaParamType>; 2]) -> (f64, Vec<String>) {
     (corr[(1, 0)], warnings)
 }
 
-/// Log-normal pair: the bivariate log-normal formula.
+/// Log-normal pair: the bivariate log-normal formula, against the 2-D
+/// trapezoid quadrature of `corr(A·e^{η_i}, B·e^{η_j})` (as in
+/// `ln_add_pair_matches_quadrature`). Realised gap 2e-12; bound 5e-11.
 #[test]
 fn ln_ln_pair() {
-    let (c, w) = pair([0.09, 0.045, 0.09], [Some(LogNormal), Some(LogNormal)]);
+    let (c, w) = pair([0.09, 0.03, 0.16], [Some(LogNormal), Some(LogNormal)]);
     assert!(w.is_empty(), "{w:?}");
-    let expected = (0.045_f64.exp() - 1.0) / (0.09_f64.exp() - 1.0);
-    assert!((c - expected).abs() < 1e-15, "{c} vs {expected}");
+    assert!((c - 0.238244262257).abs() < 5e-11, "{c} vs quadrature 0.238244262257");
 }
 
 /// Additive pair: eta-level, no warning.
@@ -62,22 +63,36 @@ fn ln_add_pair_matches_quadrature() {
 
 /// NONMEM 7.6.0 `$SIM` anchor `nonmem_anchor/param_corr_sim.ctl`: the
 /// empirical Pearson correlation of the simulated parameters, mean of 20
-/// subproblems of 100 000 subjects (`param_corr_sim_gen.py sim.tab`), at
-/// `ω = [[1, 0.4], [0.4, 1]]`: CL log-normal × V additive 0.305019 (SE of
-/// the mean 7.6e-4), log-normal × log-normal 0.282434 (SE 1.5e-3).
-/// Realised gaps to `compute_param_corr`: 1.3e-4 and 3.8e-3; bound 1e-2.
-/// The eta-level 0.4 is ≥ 0.095 from both, so the bound separates them.
-/// Dies under: eta-level for either pair.
+/// subproblems of 100 000 subjects (`results/param_corr_sim.summary.txt`).
+/// Per row: NONMEM mean (SE of the mean), realised gap to
+/// `compute_param_corr`, bound (about 4 SE):
+/// - LN × Add at `[[1, 0.4], [0.4, 1]]`: 0.303720 (8.9e-4), 1.4e-3, 4e-3;
+/// - LN × LN at the same ω: 0.284278 (2.3e-3), 2.0e-3, 1e-2;
+/// - LN × Add at `[[0.5, 0.3], [0.3, 1.5]]`: 0.303593 (6.0e-4), 5.3e-4,
+///   2.5e-3. The swapped orientation (0.2274) and eta-level (0.3464) are 71 SE
+///   or more away, so this row pins the orientation.
+///
+/// Each row also asserts the fixture separates the formula from eta-level
+/// (and, for LN × Add, from the swapped orientation) by more than its bound.
+/// Dies under: eta-level for any pair; the exponent on the additive index
+/// (third row).
 #[test]
 fn ln_pairs_match_nonmem_sim() {
-    let w = [1.0, 0.4, 1.0];
-    for (types, nonmem) in [
-        ([Some(LogNormal), Some(Additive)], 0.305019),
-        ([Some(LogNormal), Some(LogNormal)], 0.282434),
-    ] {
-        let (c, _) = pair(w, types);
-        assert!((c - nonmem).abs() < 1e-2, "{types:?}: {c} vs NONMEM {nonmem}");
-        assert!((0.4 - nonmem).abs() > 5e-2, "the anchor must separate the formulas");
+    let cases = [
+        ([1.0, 0.4, 1.0], [Some(LogNormal), Some(Additive)], 0.303720, 4e-3),
+        ([1.0, 0.4, 1.0], [Some(LogNormal), Some(LogNormal)], 0.284278, 1e-2),
+        ([0.5, 0.3, 1.5], [Some(LogNormal), Some(Additive)], 0.303593, 2.5e-3),
+    ];
+    for (w, types, nonmem, bound) in cases {
+        let (c, warnings) = pair(w, types);
+        assert!(warnings.is_empty(), "{types:?}: {warnings:?}");
+        assert!((c - nonmem).abs() < bound, "{types:?}: {c} vs NONMEM {nonmem}");
+        let eta = w[1] / (w[0] * w[2]).sqrt();
+        assert!((nonmem - eta).abs() > 3.0 * bound, "{w:?}: must separate from eta-level");
+        if types[1] == Some(Additive) && w[0] != w[2] {
+            let swapped = w[1] / (w[0] * w[2].exp_m1()).sqrt();
+            assert!((nonmem - swapped).abs() > 3.0 * bound, "{w:?}: must separate orientations");
+        }
     }
 }
 

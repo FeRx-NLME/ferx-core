@@ -4,7 +4,7 @@
 Run from nonmem_anchor/.
 
   param_corr_sim_gen.py            writes param_corr_sim.csv (N subjects, one record each)
-  param_corr_sim_gen.py sim.tab    prints the Pearson correlation of (CL, V) and (CL2, V2)
+  param_corr_sim_gen.py sim.tab    prints the Pearson correlation of (CL, V), (CL2, V2), (CL3, V3)
                                    over the subproblems of the table param_corr_sim.ctl
                                    writes: mean, SD and SE of the mean
 
@@ -30,7 +30,12 @@ def summarise(path):
     rows = [list(map(float, line.split())) for line in open(path) if line.strip()]
     assert len(rows) % N == 0, len(rows)
     reps = [rows[k : k + N] for k in range(0, len(rows), N)]
-    for label, a, b in [("CL, V   log-normal x additive  ", 1, 2), ("CL2, V2 log-normal x log-normal", 3, 4)]:
+    pairs = [
+        ("CL, V   log-normal x additive  ", 1, 2),
+        ("CL2, V2 log-normal x log-normal", 3, 4),
+        ("CL3, V3 log-normal x additive, unequal variances", 5, 6),
+    ]
+    for label, a, b in pairs:
         rs = [pearson([r[a] for r in rep], [r[b] for r in rep]) for rep in reps]
         m = sum(rs) / len(rs)
         sd = math.sqrt(sum((r - m) ** 2 for r in rs) / (len(rs) - 1))
