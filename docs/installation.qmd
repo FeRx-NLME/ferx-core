@@ -7,7 +7,9 @@ description: "Install ferx on Linux, macOS, or Windows; build the Rust NLME engi
 
 ferx-core builds on the standard **stable** Rust toolchain, which its
 `rust-toolchain.toml` pins, so inside the checkout `cargo build` is all you
-need and rustup fetches anything missing for you. The exact FOCE/FOCEI and HMC
+need and rustup fetches anything missing for you. rustup does not update a
+stable you already have, so if rustup was installed before, run
+`rustup update stable` first. The exact FOCE/FOCEI and HMC
 gradients come from hand-rolled analytic `Dual2` sensitivities where
 available, with finite differences used elsewhere. The
 [ferx R package](#installing-the-ferx-r-package) builds on stable too.

@@ -10,13 +10,13 @@
 | Current version | 0.1.0 (active development) |
 | Binary name | `ferx` |
 | Repository | GitHub (FeRx-NLME/ferx-core) |
-| Toolchain | Stock Rust nightly (pinned in `rust-toolchain.toml`) |
+| Toolchain | Stable Rust (pinned in `rust-toolchain.toml`) |
 
 ## 2. Development Environment Setup
 
 ### Prerequisites
 
-- Stock Rust nightly (pinned in `rust-toolchain.toml`)
+- Stable Rust (pinned in `rust-toolchain.toml`)
 - Standard system C linker
 
 ### Build commands
@@ -256,7 +256,7 @@ notices with `tools/third-party-notices.py`.
 ### Contributing
 
 A `CONTRIBUTING.md` file should be created to document:
-- How to set up the development environment (stock Rust nightly)
+- How to set up the development environment (stable Rust)
 - Code style expectations
 - Pull request process
 - How to run validation models
