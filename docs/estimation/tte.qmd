@@ -199,8 +199,9 @@ When `loghr` is omitted it defaults to 0 (no effect).
 > with the PK parameters frozen at `t = 0`), silently fitting the wrong hazard.
 > `fit()` therefore rejects such a model up front (and `predict()` / `simulate()`
 > error), naming the covariate and the subject (#741). A time-varying covariate used
-> only elsewhere — e.g. on the PK parameters of a joint model whose hazard does not
-> reference it — is unaffected.
+> only elsewhere is unaffected. Under a drug-driven hazard that means a column no
+> individual parameter on the hazard's path reads: `WT` on a `V` that `central / V`
+> reads is refused, a visit counter nothing reads is not (#3155).
 > The same freeze on the `TIME` axis — an individual parameter that reads `TIME` and is
 > integrated by a drug-driven hazard — is refused too; see
 > [A `TIME`-dependent disposition is refused](#time-dependent-disposition) (#1853).

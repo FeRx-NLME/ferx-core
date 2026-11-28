@@ -31911,7 +31911,7 @@ fn compute_source_dependent_mask(
 /// a `[covariate_nn]` output (its inputs are covariates, chosen outside this program, so
 /// any NN read counts as reading the set), and an unresolved `Covariate` / `Variable`
 /// name, which the resolved program does not contain.
-#[cfg(feature = "markov")]
+#[cfg(feature = "survival")]
 fn compute_covariate_dependent_mask(
     stmts: &[Statement], n_vars: usize, cov_idx: &[usize],
 ) -> Vec<bool> {
@@ -32410,7 +32410,7 @@ impl IndivParamProgram {
     /// mask does not cover. A name this block never reads contributes nothing, but a
     /// `[covariate_nn]` output read counts as reading every name (see
     /// [`compute_covariate_dependent_mask`]).
-    #[cfg(feature = "markov")]
+    #[cfg(feature = "survival")]
     pub(crate) fn params_reading_covariates(&self, names: &[&str]) -> Vec<bool> {
         let cov_idx: Vec<usize> = self
             .cov_names

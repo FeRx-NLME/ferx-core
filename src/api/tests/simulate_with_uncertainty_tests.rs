@@ -331,10 +331,9 @@ fn analytic_hazard_ignores_tv_covariate_it_does_not_reference() {
 
 #[cfg(feature = "survival")]
 #[test]
-fn ode_accumulated_hazard_rejects_any_time_varying_covariate() {
-    // The survival ODE solve freezes the whole PK-parameter vector at t=0, so ANY
-    // time-varying covariate corrupts the drug-driven hazard — even one not listed in
-    // `hazard_covariates` (empty for the ODE variant).
+fn ode_accumulated_hazard_without_compiled_programs_rejects_any_time_varying_covariate() {
+    // A hand-built ODE hazard has no compiled `[odes]` / `[individual_parameters]` program, so
+    // whether a covariate reaches it cannot be decided: the check fails closed (#3155).
     let mut model = parse_tte_hazard_cov_model();
     model.endpoints.insert(
         2,
@@ -360,6 +359,55 @@ fn ode_accumulated_hazard_rejects_any_time_varying_covariate() {
     );
     assert!(msg.contains("WT"), "must name the covariate: {msg}");
     assert!(msg.contains("#741"), "must cite the issue: {msg}");
+}
+
+/// #3155: an ODE-accumulated hazard refuses a time-varying column only when it reaches the
+/// accumulator through an individual parameter. On `examples/pktte_joint.ferx`, `WT` on `V` (read
+/// by `central / V`) is refused naming `V`; `WT` on a state the hazard never reads, and `VISIT`,
+/// which nothing reads, are not, and `VISIT` leaves the objective bit-identical.
+#[cfg(feature = "survival")]
+#[test]
+fn an_ode_hazard_refuses_only_a_time_varying_column_that_reaches_it() {
+    use crate::parser::model_parser::parse_model_string;
+    let base = std::fs::read_to_string("examples/pktte_joint.ferx").unwrap();
+    let csv = std::fs::read_to_string("data/pktte_joint.csv").unwrap();
+    let (mut lines, mut prev, mut k) =
+        (vec!["ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,WT,VISIT".to_string()], "", 0);
+    for l in csv.lines().skip(1) {
+        let id = l.split(',').next().unwrap();
+        k = if id == prev { k + 1 } else { 0 };
+        prev = id;
+        lines.push(format!("{l},{},{k}", if k == 0 { 70 } else { 90 }));
+    }
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    std::io::Write::write_all(&mut f, (lines.join("\n") + "\n").as_bytes()).unwrap();
+    let run = |src: &str, data: &str| {
+        let m = parse_model_string(src).unwrap();
+        let (pop, _) =
+            crate::api::read_population_for(&m, &None, data, None, None, None, &[]).unwrap();
+        (check_survival_tv_covariates(&m, &pop), m, pop)
+    };
+    let (d, ..) =
+        run(&base.replace("V    = TVV", "V    = TVV * (WT / 70)"), f.path().to_str().unwrap());
+    let msg = &d.first().expect("WT on V reaches the hazard").message;
+    assert!(msg.contains("covariate `WT`") && msg.contains("`V` reads it"), "{msg}");
+    let other = base
+        .replace("  KA   = TVKA\n", "  KA   = TVKA\n  KO   = TVKA * (WT / 70)\n")
+        .replace("states=[depot, central]", "states=[depot, central, other]")
+        .replace("  d/dt(central) =", "  d/dt(other)   = -KO * other\n  d/dt(central) =");
+    assert!(other.contains("KO   =") && other.contains("-KO * other") && other.contains("other]"));
+    let (d, ..) = run(&other, f.path().to_str().unwrap());
+    assert!(d.is_empty(), "WT reaches only a state the hazard does not read: {d:?}");
+    let (d, m, pop) = run(&base, f.path().to_str().unwrap());
+    assert!(d.is_empty(), "VISIT and WT are read by nothing: {d:?}");
+    let opts = FitOptions { outer_maxiter: 0, run_covariance_step: false, ..FitOptions::default() };
+    let (_, m0, pop0) = run(&base, "data/pktte_joint.csv");
+    let ofv = |m: &CompiledModel, p: &Population| fit(m, p, &m.default_params, &opts).unwrap().ofv;
+    assert_eq!(
+        ofv(&m, &pop).to_bits(),
+        ofv(&m0, &pop0).to_bits(),
+        "an unread column changes nothing"
+    );
 }
 
 /// The CTMM text (#759): a time-varying covariate on a transition intensity is refused on
