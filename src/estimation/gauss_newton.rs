@@ -2877,7 +2877,9 @@ mod tests {
 
     /// tr_ratio: a non-finite trial OFV or a step not predicted to descend gives −1, which
     /// `update_trust_radius` rejects; a finite predicted descent gives the plain ratio
-    /// (#2519). Mutation `else { -1.0 }` → `else { 1.0 }` reddens the rejected rows.
+    /// (#2519). Reddens on `else { -1.0 }` → `1.0`, `0.25` or `0.2`; on `&&` → `||`;
+    /// on `pred_taken > 0.0` → `>= 0.0`; on dropping either operand of the `&&`; and on
+    /// `!(pred_taken <= 0.0)`, which lets a NaN `pred_taken` through.
     #[test]
     fn tr_ratio_rejects_a_non_finite_or_non_descending_trial() {
         let (ofv, ok) = (10.0, 8.0);
