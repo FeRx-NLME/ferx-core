@@ -145,10 +145,12 @@ fn fastest_rate<T: PkNum>(two_cpt: bool, p: &PkDual<T>) -> Result<T, WalkDomain>
     }
     if p.q.br_cmp_c(Eq, 0.0) {
         // A disconnected peripheral: valid, but outside the eigen-carry this walk uses.
+        T::note_point_decline("absorption walk: Q = 0 at this point");
         return Err(WalkDomain::Twin);
     }
     let (alpha, beta, _) = crate::sens::two_cpt::macro_rates_g::<T>(p.cl, p.v, p.q, p.v2);
     if (alpha - beta).br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0) {
+        T::note_point_decline("absorption walk: confluent macro rates at this point");
         return Err(WalkDomain::Twin);
     }
     Ok(alpha)
@@ -258,6 +260,9 @@ pub(crate) fn walk_domain<T: PkNum>(
                 for d in open {
                     if let Some(abs) = abscissa(kernel, d.a, d.b) {
                         if !r.br_cmp(Lt, abs) {
+                            // The point's own values send it to the twin (#3234): a recording
+                            // of the walk here declines this point, not the subject.
+                            T::note_point_decline("absorption walk: flip-flop pair at this point");
                             return WalkDomain::Twin;
                         }
                     }

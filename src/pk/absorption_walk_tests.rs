@@ -556,6 +556,80 @@ fn walk_domain_is_decided_per_interval_and_open_dose_pair() {
 // ── Routing (T6) ──────────────────────────────────────────────────────────────────────
 
 /// Whitespace-split rows of a NONMEM output file.
+/// #3234 fix B: a recording of the walk at a point whose own values send it to the twin (the
+/// per-pair flip-flop check, `fastest_rate`'s `Q = 0` and confluent arms) fails as that
+/// **point's** (`FailScope::Point`: FD for this call only), never as the subject's. Each arm is
+/// named by the failure text, so deleting any one call reddens its own case. Controls: the same
+/// pair inside the domain is `Walk`; a bare finite `end(None)` and the structural reset arm stay
+/// `Subject`, which condemns. Mutation: `note_point_decline` a no-op for `Tr` → `Subject`.
+#[test]
+fn a_walk_recording_at_a_point_routed_to_the_twin_fails_as_that_point() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit::{begin, end, FailScope, Tr};
+    let disp = |cl: Tr, q: f64, v2: f64| PkDual {
+        cl,
+        v: Tr::from_f64(10.0),
+        q: Tr::from_f64(q),
+        v2: Tr::from_f64(v2),
+        ka: Tr::from_f64(0.0),
+        q3: Tr::from_f64(0.0),
+        v3: Tr::from_f64(0.0),
+        f: Tr::from_f64(1.0),
+    };
+    let dose = |arrival: f64, ktr: f64| AbsDose {
+        arrival: Tr::from_f64(arrival),
+        mass: Tr::from_f64(100.0),
+        a: Tr::from_f64(2.0),
+        b: Tr::from_f64(3.0 / ktr),
+    };
+    let mut subject = subject_from(
+        &[(0.0, 1, 70.0), (6.0, 2, 70.0)],
+        &[(3.0, 1, 70.0), (8.0, 2, 70.0), (12.0, 2, 70.0)],
+    );
+    // Records the domain of `model` with `ke` per occasion (occasion 2's an η, so its check is
+    // recorded) and
+    // the 2-cpt `(q, v2)`; the verdict and how `end(None)` (the walk's `None`) fails.
+    let record = |model: &CompiledModel, subject: &Subject, ke: [f64; 2], q: f64, v2: f64| {
+        begin();
+        let lo = disp(Tr::from_f64(ke[0] * 10.0), q, v2);
+        let hi = disp(Tr::eta(0, ke[1]) * Tr::from_f64(10.0), q, v2);
+        let doses = [dose(0.0, 0.3), dose(6.0, 3.0)];
+        let schedule =
+            EventSchedule::for_subject(subject, model.pk_model, &subject.doses, &[0.0; 2]);
+        let d = walk_domain(model.pk_model, &schedule, &doses, &[lo, hi], &[lo, hi, hi], &[]);
+        let (why, scope) = end(None).err().expect("a bare end(None) fails");
+        (d, why, scope)
+    };
+    let one = model_1cpt("transit");
+    let (d, why, scope) = record(&one, &subject, [0.1, 0.4], 0.0, 0.0);
+    assert_eq!(d, WalkDomain::Twin, "slow open dose × fast ke");
+    assert!(why.contains("flip-flop pair"), "{why}");
+    assert_eq!(scope, FailScope::Point, "a value-dependent twin verdict is the point's");
+    // The straddle's other side: inside the domain nothing is noted, and a bare `end(None)`
+    // (any other failure of the walk) still condemns the subject.
+    let (d, why, scope) = record(&one, &subject, [0.1, 0.2], 0.0, 0.0);
+    assert_eq!(d, WalkDomain::Walk);
+    assert_eq!((why.as_str(), scope), ("the recorder returned None", FailScope::Subject));
+
+    let two = model_2cpt("transit");
+    let (d, why, scope) = record(&two, &subject, [0.1, 0.02], 0.0, 60.0);
+    assert_eq!(d, WalkDomain::Twin, "a disconnected peripheral");
+    assert!(why.contains("Q = 0"), "{why}");
+    assert_eq!(scope, FailScope::Point);
+    // `k10 = k21 = 1` with `k12 = 1e-17`: `s² − 4d` rounds to 0, so `α = β`, on both
+    // occasions (occasion 2's `k10` a recorded value).
+    let (d, why, scope) = record(&two, &subject, [1.0, 1.0], 1e-16, 1e-16);
+    assert_eq!(d, WalkDomain::Twin, "confluent macro rates");
+    assert!(why.contains("confluent"), "{why}");
+    assert_eq!(scope, FailScope::Point);
+
+    // The structural reset arm sends the subject to the twin at every point: a walk recording
+    // there is a routing defect, and stays the subject's.
+    subject.reset_times = vec![7.0];
+    let (d, why, scope) = record(&one, &subject, [0.1, 0.2], 0.0, 0.0);
+    assert_eq!(d, WalkDomain::Twin, "a reset timeline");
+    assert_eq!((why.as_str(), scope), ("the recorder returned None", FailScope::Subject));
+}
+
 fn nm_rows(path: &str) -> Vec<Vec<String>> {
     std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("{path}: {e}"))
