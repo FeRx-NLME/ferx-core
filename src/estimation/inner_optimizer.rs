@@ -129,8 +129,15 @@ pub(crate) fn gradient_route_summary(
     model: &CompiledModel, population: &Population, requested: GradientMethod,
 ) -> String {
     let (mut analytic, mut fd) = (0usize, 0usize);
-    for subject in &population.subjects {
-        match resolve_gradient_method_for_reporting(model, subject, &model.default_params.theta) {
+    // On the pool: an IOV subject's route probe records a real gradient (see
+    // `fd_fallback_warning_skipping`).
+    let subjects = &population.subjects;
+    let theta = &model.default_params.theta;
+    let routes = crate::par::map(subjects.len(), |i| {
+        resolve_gradient_method_for_reporting(model, &subjects[i], theta)
+    });
+    for route in routes {
+        match route {
             InnerGradientMethod::Analytic => analytic += 1,
             InnerGradientMethod::Fd => fd += 1,
         }
@@ -286,8 +293,15 @@ pub(crate) fn fd_fallback_warning_skipping(
     let zeros = vec![0.0; model.n_eta];
     let n_total = population.subjects.len();
     let (mut n_survival, mut n_shape) = (0usize, 0usize);
-    for s in &population.subjects {
-        match subject_inner_fd_reason(model, s, theta, &zeros) {
+    // Per subject on the pool: each probe records a real gradient, which costs ≈0.4 s on a
+    // 112-dose ODE-twin subject, so a serial loop held the fit on one core for ≈40 s
+    // before its first inner solve.
+    let subjects = &population.subjects;
+    let reasons = crate::par::map(subjects.len(), |i| {
+        subject_inner_fd_reason(model, &subjects[i], theta, &zeros)
+    });
+    for reason in reasons {
+        match reason {
             Some(InnerFdReason::Survival) => n_survival += 1,
             Some(InnerFdReason::Shape) => n_shape += 1,
             None => {}
@@ -401,20 +415,26 @@ fn iov_fd_fallback_warning(
     let n_total = population.subjects.len();
     let mut n_fd = 0usize;
     let mut reasons: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for subject in &population.subjects {
+    // On the pool, as the non-IOV probe: each route probe records a real gradient.
+    let subjects = &population.subjects;
+    let fd_reasons = crate::par::map(subjects.len(), |i| {
+        let subject = &subjects[i];
         // A refused subject's search is skipped, so it runs no gradient of either kind.
         if refused_skipped && crate::stats::likelihood::iov_refuses_frem(model, subject) {
-            continue;
+            return None;
         }
         // A subject with no observations has a prior-only inner problem and no data gradient of
         // either kind (`subject_inner_runs_fd`'s rule); the route is `None` for its empty list.
         if subject.obs_times.is_empty() && subject.obs_records.is_empty() {
-            continue;
+            return None;
         }
-        if iov_inner_subject_route(model, subject, theta).is_none() {
-            n_fd += 1;
-            *reasons.entry(iov_fd_reason(model, subject)).or_insert(0) += 1;
-        }
+        iov_inner_subject_route(model, subject, theta)
+            .is_none()
+            .then(|| iov_fd_reason(model, subject))
+    });
+    for reason in fd_reasons.into_iter().flatten() {
+        n_fd += 1;
+        *reasons.entry(reason).or_insert(0) += 1;
     }
     // Mirror the non-IOV contract, its #926 clause included: warn for a *mixed*
     // population, and for an all-FD one whose model-level report still claims analytic
