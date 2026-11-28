@@ -3705,9 +3705,17 @@ fn fit_inner(
         .map(|name| model.mu_refs.get(name).map(|r| r.log_transformed()).unwrap_or(false))
         .collect();
 
+    let eta_types: Vec<_> = result
+        .params
+        .omega
+        .eta_names
+        .iter()
+        .map(|name| crate::io::output::eta_type(&model.eta_param_info, name))
+        .collect();
     let omega_param_corr = compute_param_corr(
         &result.params.omega.matrix,
         &eta_log_transformed,
+        &eta_types,
         &result.params.omega.eta_names,
         "omega_param_corr",
         &mut warnings,
@@ -3719,9 +3727,12 @@ fn fit_inner(
             .iter()
             .map(|name| model.kappa_mu_refs.get(name).map(|r| r.log_transformed()).unwrap_or(false))
             .collect();
+        let kappa_types: Vec<_> =
+            (0..model.kappa_names.len()).map(|k| model.kappa_param_types.get(k).copied()).collect();
         compute_param_corr(
             &iov.matrix,
             &kappa_log,
+            &kappa_types,
             &model.kappa_names,
             "omega_iov_param_corr",
             &mut warnings,

@@ -225,9 +225,8 @@ fn typical_cv_yaml_line(t: Option<EtaParamType>, var_at: f64) -> Option<String> 
 /// The type of the ETA called `name`, looked up **by name** in `eta_param_info`
 /// (statement order, one entry per use): all agree → that type; disagreement →
 /// `Custom`; none → `None`.
-fn eta_type(result: &FitResult, name: &str) -> Option<EtaParamType> {
-    let mut types =
-        result.eta_param_info.iter().filter(|i| i.eta_name == name).map(|i| i.param_type);
+pub(crate) fn eta_type(info: &[EtaParamInfo], name: &str) -> Option<EtaParamType> {
+    let mut types = info.iter().filter(|i| i.eta_name == name).map(|i| i.param_type);
     let first = types.next()?;
     Some(if types.all(|t| t == first) { first } else { EtaParamType::Custom })
 }
@@ -304,7 +303,9 @@ impl<'a> OmegaRowsInput<'a> {
             eta_names: &r.eta_names,
             omega_fixed: &r.omega_fixed,
             se_omega: r.se_omega.as_deref(),
-            eta_param_types: (0..n_eta).map(|i| eta_type(r, eta_name(r, i))).collect(),
+            eta_param_types: (0..n_eta)
+                .map(|i| eta_type(&r.eta_param_info, eta_name(r, i)))
+                .collect(),
             omega_init_as_sd: &r.omega_init_as_sd,
             eta_linked_thetas: (0..n_eta).map(|i| eta_linked_theta(r, eta_name(r, i))).collect(),
             covariance_status: r.covariance_status.clone(),
@@ -598,7 +599,7 @@ fn format_mixture_override_rows(result: &FitResult) -> String {
         let se = row.se_text();
         let _ = match row.param.kind {
             ParameterKind::Omega => {
-                let t = eta_type(result, row.base_name(result));
+                let t = eta_type(&result.eta_param_info, row.base_name(result));
                 let note = note_suffix(variance_note(t, row.value, false), show_cv);
                 writeln!(out, "  {:<20} = {:.6}{}  SE = {}", label, row.value, note, se)
             }
@@ -8293,9 +8294,9 @@ mod tests {
             linked_theta: None,
             individual_param_name: "Q".into(),
         });
-        assert_eq!(eta_type(&both, "eta_V"), Some(EtaParamType::Custom));
-        assert_eq!(eta_type(&both, "eta_CL"), Some(EtaParamType::LogNormal));
-        assert_eq!(eta_type(&both, "eta_KA"), None);
+        assert_eq!(eta_type(&both.eta_param_info, "eta_V"), Some(EtaParamType::Custom));
+        assert_eq!(eta_type(&both.eta_param_info, "eta_CL"), Some(EtaParamType::LogNormal));
+        assert_eq!(eta_type(&both.eta_param_info, "eta_KA"), None);
         assert!(line_with(&format_omega_rows(&both), "eta_V").contains("= 0.200000  SE ="));
     }
 

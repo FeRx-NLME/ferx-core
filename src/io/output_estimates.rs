@@ -356,7 +356,7 @@ pub(crate) fn omega_section(result: &FitResult) -> Section {
             .unwrap_or_else(|| format!("omega_{}_{}", i + 1, i + 1));
         let mut e = Entry::new(name.clone());
         e.push("variance", Value::Num(var));
-        if let Some((k, v)) = spread_field(eta_type(result, &name), var) {
+        if let Some((k, v)) = spread_field(eta_type(&result.eta_param_info, &name), var) {
             e.push(k, v);
         }
         e.push_se(SeState::of(result, ParameterKind::Omega, i, fixed, se));
@@ -566,7 +566,9 @@ pub(crate) fn mixture_overrides_section(result: &FitResult) -> Option<Section> {
             ParameterKind::Omega => {
                 e.push("kind", Value::Token("omega".into()));
                 e.push("variance", Value::Num(row.value));
-                if let Some((k, v)) = spread_field(eta_type(result, base), row.value) {
+                if let Some((k, v)) =
+                    spread_field(eta_type(&result.eta_param_info, base), row.value)
+                {
                     e.push(k, v);
                 }
             }
