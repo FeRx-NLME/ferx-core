@@ -280,7 +280,7 @@ pub(crate) const SIGMA_PACK_UPPER: f64 = 5.0;
 /// `E_OMEGA_INIT_AT_RAIL` (#1229) both *compares against* it and quotes
 /// `exp(2·lower)` back at the user as the largest variance that lands on it —
 /// a number that was a hand-typed decimal literal until #1242; and
-/// `ferx-tools`' search seeder carried a **seventh** copy of that same decimal,
+/// `ferx-search`'s search seeder carried a **seventh** copy of that same decimal,
 /// in a crate that cannot see this constant, until the same change gave it
 /// [`omega_variance_at_or_below_rail`] to ask instead.
 ///
@@ -376,11 +376,11 @@ pub(crate) fn rail_variance_at(rail: f64) -> f64 {
 ///
 /// # Why this is public API
 ///
-/// `ferx-tools` seeds a search child's Ω and must not hand the engine a start
+/// `ferx-search` seeds a search child's Ω and must not hand the engine a start
 /// the engine will refuse. Before #1408's review it asked that question with its
 /// own copy of the answer — `const RAIL_VARIANCE: f64 = 6.144_212_353_328_21e-6`
 /// in `search/seed.rs`, a *seventh* spelling of this rail, in a crate that
-/// cannot see a `pub(crate)` constant. Moving the rail left every `ferx-tools`
+/// cannot see a `pub(crate)` constant. Moving the rail left every `ferx-search`
 /// test green (verified: at `OMEGA_CHOL_PACKED_LOWER = -4.0` the rail variance
 /// is 3.35e-4, 55x the seeder's own threshold, and 602 tests still passed) while
 /// every seeded candidate would have been refused by `fit()`.
@@ -1635,10 +1635,16 @@ pub(crate) struct OutOfDeclaredRange {
 /// the shape most likely to carry the defect was the one shape invisible to
 /// the packed predicate. NM-TRAN rejects `$THETA (0, -5, 10)` with error 24.
 ///
-/// On the declared sides this predicate is **strictly stronger** than the
-/// packed one and never weaker: for a log-packed θ with `theta_lower >
+/// On the declared sides this predicate is **stronger** than the packed one, and
+/// weaker only where a bound's round trip moves its own `ln` (see below): for a
+/// log-packed θ with `theta_lower >
 /// LOG_PACK_FLOOR`, `packed < lower` holds exactly when `theta < theta_lower`
-/// up to `ln`'s rounding, which can only lose hits, never invent them. Measured
+/// up to `ln`'s rounding. That rounding used to invent hits: an estimate on a bound
+/// unpacks as `exp(ln(bound))`, one ULP either side of it, so a fit's own estimates read
+/// as outside their range when passed back as a start (#2896). A bound's round trip
+/// now counts as inside. Where `ln(exp(ln b)) != ln b` (3 of 2,000,000 random bounds,
+/// none of 200,000 round ones), the packed walk alone still reports that estimate.
+/// Measured
 /// over every `.ferx` in the tree at the time of writing — 154 that parse — it
 /// finds **zero** violations, the same answer the packed walk gives.
 ///
@@ -1675,9 +1681,12 @@ pub(crate) fn theta_outside_declared_range(
         if params.theta_fixed.get(index).copied().unwrap_or(false) {
             return None;
         }
-        let (side, bound) = if lower.is_finite() && value < lower {
+        // A log-packed bound unpacks as `exp(ln(bound))`, one ULP either side of it (#2896):
+        // what a fit reports for an estimate on the bound, so it is inside.
+        let rt = |b: f64| if theta_packs_log(lower) { b.ln().exp() } else { b };
+        let (side, bound) = if lower.is_finite() && value < lower.min(rt(lower)) {
             (BoxSide::Below, lower)
-        } else if upper.is_finite() && value > upper {
+        } else if upper.is_finite() && value > upper.max(rt(upper)) {
             (BoxSide::Above, upper)
         } else {
             return None;
@@ -3348,7 +3357,7 @@ mod tests {
     /// equality has to count as "at or below".
     ///
     /// It also gives the predicate a test in its **own** crate. It is public API
-    /// whose only consumer is `ferx-tools`, and a `ferx-core` item covered only
+    /// whose only consumer is `ferx-search`, and a `ferx-core` item covered only
     /// by another crate's suite is one the core coverage run never executes
     /// (which is how it first landed with 88% patch coverage).
     ///
@@ -3372,7 +3381,7 @@ mod tests {
         assert!(!omega_variance_at_or_below_rail(f64::from_bits(rail.to_bits() + 1)));
         assert!(!omega_variance_at_or_below_rail(0.09));
 
-        // The consumer's contract, without depending on `ferx-tools`: its
+        // The consumer's contract, without depending on `ferx-search`: its
         // seeding threshold (`MIN_CHOLESKY_VARIANCE = 8e-6`) must be startable.
         // `seed_tests::min_cholesky_variance_still_clears_the_engine_rail`
         // asserts the same thing from the other side, against the real constant.

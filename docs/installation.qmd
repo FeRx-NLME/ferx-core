@@ -5,10 +5,14 @@ description: "Install ferx on Linux, macOS, or Windows; build the Rust NLME engi
 
 # Installation
 
-ferx-core builds with a recent **nightly** Rust toolchain (pinned in
-`rust-toolchain.toml`) — `cargo build` is all you need. The exact FOCE/FOCEI
-and HMC gradients come from hand-rolled analytic `Dual2` sensitivities where
-available, with finite differences used elsewhere. A stock nightly suffices.
+ferx-core's `rust-toolchain.toml` pins a stock **nightly** Rust toolchain, so
+inside the checkout `cargo build` is all you need and rustup fetches that
+nightly for you. Nightly is the pinned default, not a requirement: the code
+uses no nightly-only features, and a stable toolchain builds it too. The exact
+FOCE/FOCEI and HMC gradients come from hand-rolled analytic `Dual2`
+sensitivities where available, with finite differences used elsewhere.
+The [ferx R package](#installing-the-ferx-r-package) needs only a standard
+**stable** toolchain, because its build selects stable itself through rustup.
 
 Pick your platform:
 
@@ -179,7 +183,15 @@ the [ferx-r README](https://github.com/FeRx-NLME/ferx-r#docker) and the
 
 ## Installing the ferx R package
 
-The R package handles the Rust build for you:
+The R package handles the Rust build for you. A standard **stable** Rust
+toolchain is all it needs (no nightly), and the first install compiles the
+engine, so it takes a few minutes. The build selects stable itself through
+rustup; on Windows that is the GNU-ABI toolchain
+(`stable-x86_64-pc-windows-gnu`), not the MSVC one listed under
+[Windows](#windows) above, which is for building from source (see the
+[ferx-r README](https://github.com/FeRx-NLME/ferx-r#windows)). If the build
+picks the wrong compiler, check `Sys.which("rustc")` and any
+`RUSTUP_TOOLCHAIN` in `~/.Renviron`. To install:
 
 ```r
 pak::pak("FeRx-NLME/ferx-r")
@@ -246,10 +258,13 @@ sudo dnf install NLopt-devel
 
 ## Troubleshooting
 
-### `"error: the option 'Z' is only accepted on the nightly compiler"`
-Your shell (or R) is finding a non-nightly `rustc`. Check `rustc --version` and
-your `PATH`. For R, verify `Sys.which("rustc")` and `~/.Renviron`. ferx-core
-builds on the nightly toolchain pinned in `rust-toolchain.toml`.
+### `` error: the option `Z` is only accepted on the nightly compiler ``
+A `-Z` flag (for example `cargo test -- -Zunstable-options`, or one in
+`RUSTFLAGS`) reached a stable compiler while you were building ferx-core or the
+`ferx` CLI from source. Inside the checkout rustup picks the nightly pinned in
+`rust-toolchain.toml`; check `rustup show`, `RUSTUP_TOOLCHAIN`, and whether the
+`cargo` on your `PATH` is rustup's. The ferx R package builds on stable and
+passes no `-Z` flags, so R users do not need nightly.
 
 ### The build fails on NLopt
 Install the NLopt C library for your platform (see [Dependencies](#dependencies)).
