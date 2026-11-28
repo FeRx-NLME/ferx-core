@@ -1477,7 +1477,7 @@ When a `block_omega` (or `block_kappa`) is estimated, ferx reports a **parameter
 | Both etas lognormal (`THETA * exp(ETA)`) | `(exp(ω_ij) − 1) / √((exp(ω_ii) − 1)(exp(ω_jj) − 1))` |
 |---|---|
 | Both etas additive (`THETA + ETA`) | `ω_ij / √(ω_ii · ω_jj)` (same as eta-level) |
-| Mixed or complex expressions | Falls back to eta-level; a warning is added to `FitResult.warnings` |
+| One lognormal, one not | Falls back to eta-level; a warning in `FitResult.warnings` names each ETA's type, e.g. `ETA_V × ETA_CL are not both log-normal (ETA_V is log_normal, ETA_CL is custom)` |
 
 The formula for lognormal pairs is the standard bivariate lognormal identity and reflects the correlation between the actual PK/PD parameters (e.g. CL and V) rather than their underlying normal variates.
 

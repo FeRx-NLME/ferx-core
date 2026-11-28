@@ -225,9 +225,8 @@ fn typical_cv_yaml_line(t: Option<EtaParamType>, var_at: f64) -> Option<String> 
 /// The type of the ETA called `name`, looked up **by name** in `eta_param_info`
 /// (statement order, one entry per use): all agree → that type; disagreement →
 /// `Custom`; none → `None`.
-fn eta_type(result: &FitResult, name: &str) -> Option<EtaParamType> {
-    let mut types =
-        result.eta_param_info.iter().filter(|i| i.eta_name == name).map(|i| i.param_type);
+pub(crate) fn eta_type(info: &[EtaParamInfo], name: &str) -> Option<EtaParamType> {
+    let mut types = info.iter().filter(|i| i.eta_name == name).map(|i| i.param_type);
     let first = types.next()?;
     Some(if types.all(|t| t == first) { first } else { EtaParamType::Custom })
 }
@@ -258,6 +257,10 @@ pub struct EtaLinkedTheta {
     /// The θ's transform (`FitResult::theta_transform`); `None` when unknown.
     /// Decides whether a logit ETA's θ is already a probability.
     pub transform: Option<ThetaTransform>,
+    /// The θ's declared lower bound (`FitResult::theta_lower`, `-inf` when
+    /// unbounded); `None` when unknown. Decides whether an additive ETA's θ is a
+    /// positive quantity that a CV% applies to (#3236).
+    pub lower: Option<f64>,
 }
 
 /// The facts an `--- OMEGA Estimates ---` row reads, borrowed from a [`FitResult`]
@@ -304,7 +307,9 @@ impl<'a> OmegaRowsInput<'a> {
             eta_names: &r.eta_names,
             omega_fixed: &r.omega_fixed,
             se_omega: r.se_omega.as_deref(),
-            eta_param_types: (0..n_eta).map(|i| eta_type(r, eta_name(r, i))).collect(),
+            eta_param_types: (0..n_eta)
+                .map(|i| eta_type(&r.eta_param_info, eta_name(r, i)))
+                .collect(),
             omega_init_as_sd: &r.omega_init_as_sd,
             eta_linked_thetas: (0..n_eta).map(|i| eta_linked_theta(r, eta_name(r, i))).collect(),
             covariance_status: r.covariance_status.clone(),
@@ -329,6 +334,7 @@ fn eta_linked_theta(result: &FitResult, name: &str) -> Option<EtaLinkedTheta> {
         name: first.to_string(),
         value: *result.theta.get(k)?,
         transform: result.theta_transform.get(k).copied(),
+        lower: result.theta_lower.get(k).copied(),
     })
 }
 
@@ -341,8 +347,9 @@ pub struct OmegaRowsOptions {
     /// unknown type.
     pub type_tag: bool,
     /// Extend the note with the ETA's spread at its linked θ: additive
-    /// `CV% = SD/|θ|·100 at NAME = θ` (when `|θ| > 1e-12`), logit `+/-1 SD = [lo, hi]`
-    /// on the probability scale. Absent whenever the note is.
+    /// `CV% = SD/θ·100 at NAME = θ` when θ is a positive quantity (θ > 0 and,
+    /// when its lower bound is known, declared non-negative; #3236), logit
+    /// `+/-1 SD = [lo, hi]` on the probability scale. Absent whenever the note is.
     pub typical_value_spread: bool,
     /// `  [initial specified as SD]` after the SE of an ETA whose initial value
     /// was written `omega NAME ~ X (sd)`.
@@ -369,8 +376,18 @@ fn eta_type_tag(t: Option<EtaParamType>) -> &'static str {
     }
 }
 
+/// Whether an additive ETA's CV% at its linked θ means anything: θ must be a
+/// positive quantity, so θ > 0 and, when the lower bound is known, declared
+/// non-negative by the optimizer's own rule (`theta_packs_log`). A θ the model
+/// lets go negative is a location (an intercept, an offset), whose CV% grows
+/// without limit as it nears 0 (#3236).
+fn additive_cv_applies(theta: &EtaLinkedTheta) -> bool {
+    theta.value > 0.0
+        && theta.lower.map_or(true, crate::estimation::parameterization::theta_packs_log)
+}
+
 /// The clause [`OmegaRowsOptions::typical_value_spread`] appends, or `None`:
-/// additive `, CV% = … at NAME = …` (nothing for `|θ| ≤ 1e-12`), logit
+/// additive `, CV% = … at NAME = …` when [`additive_cv_applies`], logit
 /// `, +/-1 SD = [lo, hi]` around `logit(θ)` when θ is a probability, skipped when
 /// not finite.
 fn typical_value_clause(
@@ -379,9 +396,9 @@ fn typical_value_clause(
     use crate::sens::num::PkNum;
     let sd = sd_from_var(var);
     match t {
-        Some(EtaParamType::Additive) if theta.value.abs() > 1e-12 => Some(format!(
-            ", CV% = {:.1} at {} = {:.4}",
-            sd / theta.value.abs() * 100.0,
+        Some(EtaParamType::Additive) if additive_cv_applies(theta) => Some(format!(
+            ", CV% = {} at {} = {:.4}",
+            console_cv_pct(sd / theta.value * 100.0),
             theta.name,
             theta.value
         )),
@@ -466,38 +483,146 @@ fn format_omega_rows_held(
     out
 }
 
-/// The `--- SIGMA Estimates ---` rows: `name = σ  (CV% = σ·100)  SE = …` for a
-/// proportional σ (SD scale), `name = σ  SE = …` for additive, `[FIX]` with
-/// `SE = ---` when fixed.
+/// The CV% of a residual-error component with SD `sigma`, or `None` when it is in
+/// `DV` units (an additive σ on the natural scale, a `log_combined` ADD): the exact
+/// log-normal [`cv_pct`]`(σ²)` for an SD on the log scale under log-transform-both-
+/// sides (`log_scale`), `σ·100` for a natural-scale proportional σ (exact:
+/// `SD(Y)/F = σ`). The one rule for every σ CV%: console, mixture overrides, YAML,
+/// and a wrapper's rows through [`format_sigma_row`] (#3236).
+fn sigma_cv_pct(t: Option<SigmaType>, log_scale: bool, sigma: f64) -> Option<f64> {
+    if log_scale {
+        return Some(cv_pct(sigma * sigma));
+    }
+    (t == Some(SigmaType::Proportional)).then_some(sigma * 100.0)
+}
+
+/// Whether σ `i` of `result` is an SD on the log scale; `false` when unrecorded.
+fn sigma_log_scale_at(result: &FitResult, i: usize) -> bool {
+    result.sigma_log_scale.get(i).copied().unwrap_or(false)
+}
+
+/// One `--- SIGMA ---` row as [`format_sigma_row`] prints it: a base σ, or a
+/// `[mixture]` per-class σ override, read on its base's scale. The console builds it
+/// from a [`FitResult`]; a wrapper (ferx-r) builds it from its copy of the fit, so
+/// both print the row, and its CV%, the engine computes (#3236).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SigmaRow<'a> {
+    /// The label; ` [FIX]` is appended when `fixed`.
+    pub name: &'a str,
+    /// σ, on the SD scale (`FitResult::sigma`).
+    pub value: f64,
+    /// `FitResult::sigma_types`; `None` when unknown (no CV%, no type tag).
+    pub sigma_type: Option<SigmaType>,
+    /// `FitResult::sigma_log_scale`: an SD on the log scale under
+    /// log-transform-both-sides, whose CV% is `√(exp(σ²) − 1)·100`.
+    pub log_scale: bool,
+    /// Fixed by the model: the label gets ` [FIX]`, the SE prints `---`.
+    pub fixed: bool,
+    /// The SE; `None` (none computed, or held at a bound) prints `N/A`.
+    pub se: Option<f64>,
+    /// `FitResult::sigma_init_as_sd`, for [`SigmaRowsOptions::init_as_sd`].
+    pub init_as_sd: bool,
+}
+
+/// How [`format_sigma_row`] renders a row. `Default` is what the CLI and
+/// [`format_summary`] print; build with `..Default::default()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SigmaRowsOptions {
+    /// `[proportional]` / `[additive]` after the name, in a 14-wide column;
+    /// nothing for an unknown type.
+    pub type_tag: bool,
+    /// `var = σ²` in the note.
+    pub variance: bool,
+    /// `SD = σ` in the note of an additive σ.
+    pub additive_sd: bool,
+    /// `  [initial specified as SD]` after the SE of a σ declared `(sd)`.
+    pub init_as_sd: bool,
+    /// The width the name (with ` [FIX]`) is padded to: 20 on the console.
+    pub name_width: usize,
+}
+
+impl Default for SigmaRowsOptions {
+    fn default() -> Self {
+        Self {
+            type_tag: false,
+            variance: false,
+            additive_sd: false,
+            init_as_sd: false,
+            name_width: 20,
+        }
+    }
+}
+
+/// One SIGMA row, newline included: `  NAME = σ  (note)  SE = …`. The note joins,
+/// in this order, an additive σ's `SD = …` ([`SigmaRowsOptions::additive_sd`]),
+/// `var = …` ([`SigmaRowsOptions::variance`]) and the CV% where one applies (a
+/// proportional σ, or an SD on the log scale); it is left out when empty.
+///
+/// With every option on (name width 16, or 20 for an override) this is ferx-r's SIGMA
+/// row, byte for byte, for every realistic σ. Two edges differ: a CV% of 1e6 or more
+/// prints in scientific notation (`1.34e6`, as every console CV% does), and a
+/// non-finite SE prints `N/A`.
+pub fn format_sigma_row(row: &SigmaRow, opts: SigmaRowsOptions) -> String {
+    let name = if row.fixed { fixed_label(row.name) } else { row.name.to_string() };
+    let tag = match (opts.type_tag, row.sigma_type) {
+        (true, Some(SigmaType::Proportional)) => format!(" {:<14}", "[proportional]"),
+        (true, Some(SigmaType::Additive)) => format!(" {:<14}", "[additive]"),
+        _ => String::new(),
+    };
+    let mut note = Vec::new();
+    if opts.additive_sd && row.sigma_type == Some(SigmaType::Additive) {
+        note.push(format!("SD = {:.4}", row.value));
+    }
+    if opts.variance {
+        note.push(format!("var = {:.6}", row.value * row.value));
+    }
+    if let Some(cv) = sigma_cv_pct(row.sigma_type, row.log_scale, row.value) {
+        note.push(format!("CV% = {}", console_cv_pct(cv)));
+    }
+    let note = if note.is_empty() { String::new() } else { format!("  ({})", note.join(", ")) };
+    let se = if row.fixed { "---".to_string() } else { se_cell(row.se) };
+    let sd_mark =
+        if opts.init_as_sd && row.init_as_sd { "  [initial specified as SD]" } else { "" };
+    format!(
+        "  {name:<width$}{tag} = {:.6}{note}  SE = {se}{sd_mark}\n",
+        row.value,
+        width = opts.name_width
+    )
+}
+
+/// The [`SigmaRow`] of σ `i` of `result` labelled `name` at `value` (a base σ or an
+/// override of it), not fixed and without an SE: the caller sets those.
+fn sigma_row_at<'a>(result: &FitResult, i: usize, name: &'a str, value: f64) -> SigmaRow<'a> {
+    SigmaRow {
+        name,
+        value,
+        sigma_type: result.sigma_types.get(i).copied(),
+        log_scale: sigma_log_scale_at(result, i),
+        fixed: false,
+        se: None,
+        init_as_sd: result.sigma_init_as_sd.get(i).copied().unwrap_or(false),
+    }
+}
+
+/// The `--- SIGMA Estimates ---` rows, one [`format_sigma_row`] per σ at the default
+/// options: `name = σ  (CV% = …)  SE = …` where [`sigma_cv_pct`] gives a CV% (a
+/// proportional σ, or an SD on the log scale), `name = σ  SE = …` otherwise, `[FIX]`
+/// with `SE = ---` when fixed.
 fn format_sigma_rows(result: &FitResult) -> String {
-    use std::fmt::Write;
     let mut out = String::new();
     for (i, &s) in result.sigma.iter().enumerate() {
         let name = result.sigma_names.get(i).map(|n| n.as_str()).unwrap_or("EPS");
-        let is_fixed = result.sigma_fixed.get(i).copied().unwrap_or(false);
-        let label = if is_fixed { fixed_label(name) } else { name.to_string() };
-        let se_str = if is_fixed {
-            "---".to_string()
-        } else {
-            se_cell(
-                result
-                    .se_sigma
-                    .as_ref()
-                    .and_then(|se| se.get(i).copied())
-                    .filter(|_| se_held(result, ParameterKind::Sigma, i).is_none()),
-            )
+        let se = result
+            .se_sigma
+            .as_ref()
+            .and_then(|se| se.get(i).copied())
+            .filter(|_| se_held(result, ParameterKind::Sigma, i).is_none());
+        let row = SigmaRow {
+            fixed: result.sigma_fixed.get(i).copied().unwrap_or(false),
+            se,
+            ..sigma_row_at(result, i, name, s)
         };
-        let _ = match result.sigma_types.get(i).copied() {
-            Some(SigmaType::Proportional) => writeln!(
-                out,
-                "  {:<20} = {:.6}  (CV% = {:.1})  SE = {}",
-                label,
-                s,
-                s * 100.0,
-                se_str,
-            ),
-            _ => writeln!(out, "  {:<20} = {:.6}  SE = {}", label, s, se_str),
-        };
+        out.push_str(&format_sigma_row(&row, SigmaRowsOptions::default()));
     }
     out
 }
@@ -598,21 +723,24 @@ fn format_mixture_override_rows(result: &FitResult) -> String {
         let se = row.se_text();
         let _ = match row.param.kind {
             ParameterKind::Omega => {
-                let t = eta_type(result, row.base_name(result));
+                let t = eta_type(&result.eta_param_info, row.base_name(result));
                 let note = note_suffix(variance_note(t, row.value, false), show_cv);
                 writeln!(out, "  {:<20} = {:.6}{}  SE = {}", label, row.value, note, se)
             }
-            _ => match result.sigma_types.get(row.param.index).copied() {
-                Some(SigmaType::Proportional) => writeln!(
-                    out,
-                    "  {:<20} = {:.6}  (CV% = {:.1})  SE = {}",
-                    label,
-                    row.value,
-                    row.value * 100.0,
-                    se
-                ),
-                _ => writeln!(out, "  {:<20} = {:.6}  SE = {}", label, row.value, se),
-            },
+            _ => {
+                let (fixed, se) = match row.se {
+                    OverrideSe::Held(_) => (false, None),
+                    OverrideSe::Fixed => (true, None),
+                    OverrideSe::Free(se) => (false, se),
+                };
+                let sigma = SigmaRow {
+                    fixed,
+                    se,
+                    ..sigma_row_at(result, row.param.index, name, row.value)
+                };
+                out.push_str(&format_sigma_row(&sigma, SigmaRowsOptions::default()));
+                Ok(())
+            }
         };
     }
     out
@@ -3791,6 +3919,8 @@ mod tests {
             kappa_param_types: Vec::new(),
             data_bindings: Default::default(),
             theta_transform: Vec::new(),
+            theta_lower: Vec::new(),
+            sigma_log_scale: Vec::new(),
             sigma_types,
             cov_eigenvalues: None,
             cov_condition_number: None,
@@ -5173,6 +5303,8 @@ mod tests {
             kappa_param_types: Vec::new(),
             data_bindings: Default::default(),
             theta_transform: Vec::new(),
+            theta_lower: Vec::new(),
+            sigma_log_scale: Vec::new(),
             sigma_types,
             cov_eigenvalues: None,
             cov_condition_number: None,
@@ -8293,9 +8425,9 @@ mod tests {
             linked_theta: None,
             individual_param_name: "Q".into(),
         });
-        assert_eq!(eta_type(&both, "eta_V"), Some(EtaParamType::Custom));
-        assert_eq!(eta_type(&both, "eta_CL"), Some(EtaParamType::LogNormal));
-        assert_eq!(eta_type(&both, "eta_KA"), None);
+        assert_eq!(eta_type(&both.eta_param_info, "eta_V"), Some(EtaParamType::Custom));
+        assert_eq!(eta_type(&both.eta_param_info, "eta_CL"), Some(EtaParamType::LogNormal));
+        assert_eq!(eta_type(&both.eta_param_info, "eta_KA"), None);
         assert!(line_with(&format_omega_rows(&both), "eta_V").contains("= 0.200000  SE ="));
     }
 
@@ -8798,7 +8930,12 @@ mod tests {
                 "eta_LP" => ("TH_LP", 0.7, ThetaTransform::LogitProbability),
                 _ => return None,
             };
-            Some(EtaLinkedTheta { name: name.into(), value, transform: Some(transform) })
+            Some(EtaLinkedTheta {
+                name: name.into(),
+                value,
+                transform: Some(transform),
+                lower: None,
+            })
         };
         let mut options = Vec::new();
         for type_tag in [false, true] {
@@ -8936,8 +9073,11 @@ mod tests {
     }
 
     /// #1884 extras: the spread clause's edge cases on `typical_value_clause`
-    /// directly, and `eta_linked_theta`'s by-name rule. Additive: a θ of 0
-    /// adds nothing, a negative θ uses `|θ|`. Logit: the θ's transform decides
+    /// directly, and `eta_linked_theta`'s by-name rule. Additive (#3236): a CV%
+    /// only for a θ > 0 declared non-negative (lower bound ≥ 0, the packing
+    /// rule); a lower bound below 0, `-inf` or `NaN` (JSON's `-inf`) is a
+    /// location and gets none, whatever θ's sign; an unknown bound falls back to
+    /// θ > 0. Logit: the lower bound plays no part; the θ's transform decides
     /// the scale and wins over the ETA's type; an unknown transform falls back
     /// to the ETA's type, both ways (the pair straddles that gate); a
     /// probability-scale θ outside (0, 1) adds nothing. Log-normal and custom
@@ -8945,13 +9085,38 @@ mod tests {
     #[test]
     fn omega_rows_typical_value_clause_edges() {
         use EtaParamType::*;
-        let th = |value, transform| EtaLinkedTheta { name: "TH".into(), value, transform };
+        let th =
+            |value, transform| EtaLinkedTheta { name: "TH".into(), value, transform, lower: None };
         let id = Some(ThetaTransform::Identity);
-        assert_eq!(typical_value_clause(Some(Additive), 0.25, &th(0.0, id)), None);
-        assert_eq!(
-            typical_value_clause(Some(Additive), 0.25, &th(-2.0, id)).as_deref(),
-            Some(", CV% = 25.0 at TH = -2.0000")
-        );
+        let add = |lower: Option<f64>, value: f64| {
+            let theta = EtaLinkedTheta { lower, ..th(value, id) };
+            typical_value_clause(Some(Additive), 0.25, &theta)
+        };
+        // Rows a–k of the #3236 plan; SD = 0.5, so CV% = 50/θ.
+        let cv = [
+            ("a", Some(0.01), 5.0, ", CV% = 10.0 at TH = 5.0000"),
+            ("b", Some(0.0), 3.0, ", CV% = 16.7 at TH = 3.0000"),
+            ("i", None, 0.7, ", CV% = 71.4 at TH = 0.7000"),
+            // A tiny θ with no known bound: the console's scientific spelling, not
+            // 36 digits (#3246 review round 1, finding 4).
+            ("m", None, 1e-12, ", CV% = 5.00e13 at TH = 0.0000"),
+        ];
+        for (row, lower, value, want) in cv {
+            assert_eq!(add(lower, value).as_deref(), Some(want), "row {row}");
+        }
+        let none = [
+            ("c", Some(-50.0), -4.13),
+            ("d", Some(-50.0), 0.5),
+            ("e", Some(-50.0), 28.6),
+            ("f", Some(f64::NEG_INFINITY), 3.0),
+            ("g", Some(f64::NAN), 3.0),
+            ("h", Some(0.0), 0.0),
+            ("j", None, -2.0),
+            ("k", None, 0.0),
+        ];
+        for (row, lower, value) in none {
+            assert_eq!(add(lower, value), None, "row {row}");
+        }
         let as_logit = Some(", +/-1 SD = [0.538, 0.777]");
         let as_prob = Some(", +/-1 SD = [0.574, 0.801]");
         for (t, tf, want) in [
@@ -8964,6 +9129,13 @@ mod tests {
                 typical_value_clause(Some(t), 0.3, &th(0.7, tf)).as_deref(),
                 want,
                 "{t:?} {tf:?}"
+            );
+            // Row l: a location-like lower bound does not reach the logit arm.
+            let bounded = EtaLinkedTheta { lower: Some(-50.0), ..th(0.7, tf) };
+            assert_eq!(
+                typical_value_clause(Some(t), 0.3, &bounded).as_deref(),
+                want,
+                "row l {t:?} {tf:?}"
             );
         }
         assert_eq!(
@@ -8987,9 +9159,14 @@ mod tests {
             Some(EtaLinkedTheta {
                 name: "TH_LP".into(),
                 value: 0.7,
-                transform: Some(ThetaTransform::LogitProbability)
+                transform: Some(ThetaTransform::LogitProbability),
+                lower: None,
             })
         );
+        // The lower bound is read at the θ's own index (#3236); `-inf` survives.
+        r.theta_lower = vec![0.01, 0.1, f64::NEG_INFINITY, -50.0];
+        assert_eq!(eta_linked_theta(&r, "eta_LP").and_then(|t| t.lower), Some(-50.0));
+        assert_eq!(eta_linked_theta(&r, "eta_LGT").and_then(|t| t.lower), Some(f64::NEG_INFINITY));
         let info = |n: &str, th: &str| EtaParamInfo {
             eta_name: n.into(),
             param_type: Additive,
@@ -9054,6 +9231,94 @@ mod tests {
         r.sigma_fixed = vec![false, false, fix, false];
         r.se_sigma = se.map(|n| (1..=n).map(|k| k as f64 / 100.0).collect());
         r
+    }
+
+    /// #3236: `format_sigma_row` with every option on reproduces ferx-r's own
+    /// SIGMA rows, so the wrapper can print the engine's row (and its CV%) instead
+    /// of computing one. The first five strings are the output of ferx-r's
+    /// `.ferx_sigma_row()` at ferx-r `4d0c374`, run under Rscript: proportional,
+    /// fixed additive, unknown type, an `(sd)` init, a width-20 override. The
+    /// sixth is the LTBS row R gets wrong (no CV%): the engine adds the exact
+    /// log-normal one. Each option is straddled (off drops exactly its part), so
+    /// a stuck option reddens one row. Default options are pinned by
+    /// `sigma_rows_match_frozen_rows`.
+    #[test]
+    fn sigma_row_reproduces_ferx_r_layout() {
+        use SigmaType::*;
+        let r_opts = |name_width| SigmaRowsOptions {
+            type_tag: true,
+            variance: true,
+            additive_sd: true,
+            init_as_sd: true,
+            name_width,
+        };
+        let row = |name, value, sigma_type, fixed, se, init_as_sd| SigmaRow {
+            name,
+            value,
+            sigma_type,
+            log_scale: false,
+            fixed,
+            se,
+            init_as_sd,
+        };
+        let cases = [
+            (
+                row("EPS_PROP", 0.15, Some(Proportional), false, Some(0.01), false),
+                16,
+                "  EPS_PROP         [proportional] = 0.150000  (var = 0.022500, CV% = 15.0)  SE = 0.010000\n",
+            ),
+            (
+                row("EPS_ADD", 0.8, Some(Additive), true, None, false),
+                16,
+                "  EPS_ADD [FIX]    [additive]     = 0.800000  (SD = 0.8000, var = 0.640000)  SE = ---\n",
+            ),
+            (
+                row("EPS_X", 1.2, None, false, None, false),
+                16,
+                "  EPS_X            = 1.200000  (var = 1.440000)  SE = N/A\n",
+            ),
+            (
+                row("PROP_SD", 0.1, Some(Proportional), false, Some(0.02), true),
+                16,
+                "  PROP_SD          [proportional] = 0.100000  (var = 0.010000, CV% = 10.0)  SE = 0.020000  [initial specified as SD]\n",
+            ),
+            (
+                row("add (class 2)", 0.7, Some(Additive), false, Some(0.035), false),
+                20,
+                "  add (class 2)        [additive]     = 0.700000  (SD = 0.7000, var = 0.490000)  SE = 0.035000\n",
+            ),
+            (
+                SigmaRow { log_scale: true, ..row("S", 0.5, Some(Additive), false, None, false) },
+                16,
+                "  S                [additive]     = 0.500000  (SD = 0.5000, var = 0.250000, CV% = 53.3)  SE = N/A\n",
+            ),
+        ];
+        for (r, width, want) in &cases {
+            assert_eq!(format_sigma_row(r, r_opts(*width)), *want);
+        }
+        // Each option off removes exactly its own part.
+        let (prop, add, sd) = (&cases[0].0, &cases[1].0, &cases[3].0);
+        let off = |f: fn(&mut SigmaRowsOptions)| {
+            let mut o = r_opts(16);
+            f(&mut o);
+            o
+        };
+        assert_eq!(
+            format_sigma_row(prop, off(|o| o.type_tag = false)),
+            "  EPS_PROP         = 0.150000  (var = 0.022500, CV% = 15.0)  SE = 0.010000\n"
+        );
+        assert_eq!(
+            format_sigma_row(prop, off(|o| o.variance = false)),
+            "  EPS_PROP         [proportional] = 0.150000  (CV% = 15.0)  SE = 0.010000\n"
+        );
+        assert_eq!(
+            format_sigma_row(add, off(|o| o.additive_sd = false)),
+            "  EPS_ADD [FIX]    [additive]     = 0.800000  (var = 0.640000)  SE = ---\n"
+        );
+        assert_eq!(
+            format_sigma_row(sd, off(|o| o.init_as_sd = false)),
+            "  PROP_SD          [proportional] = 0.100000  (var = 0.010000, CV% = 10.0)  SE = 0.020000\n"
+        );
     }
 
     /// #1884 review finding 2: the SIGMA rows, frozen from what

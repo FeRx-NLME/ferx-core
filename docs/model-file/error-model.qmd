@@ -1112,17 +1112,39 @@ no synthetic `CMT` recoding required on either side.
 
 **All sigma parameters are estimated and reported on the standard-deviation scale**, not the variance scale. This is true for both proportional and additive components, and for both elements of a combined error model.
 
-In particular:
+The initial value is read as a **variance** unless it is marked `(sd)`, as for `omega`: `sigma PROP_ERR ~ 0.01` and `sigma PROP_ERR ~ 0.1 (sd)` both start at SD 0.1, a 10% CV. A bare `sigma PROP_ERR ~ 0.1` starts at SD √0.1 ≈ 0.316.
 
-| Error model       | Initial value `sigma = X` means …                                       |
-|-------------------|--------------------------------------------------------------------------|
-| `proportional`    | The residual SD scales as `X · f`, i.e. **CV% = `X · 100`**             |
-| `additive`        | The residual SD is `X` in the units of `DV` (no CV interpretation)     |
-| `combined`        | First sigma is proportional (CV-style), second is additive (units of `DV`) |
+What the reported SD `σ` means, and the CV% printed beside it:
 
-So `sigma PROP_ERR ~ 0.1` for a proportional model is a **10% CV** initial value, not 1%. Likewise, the SE on a proportional sigma is on the SD scale — multiply by 100 for an SE in CV-percentage points.
+| Error model | `σ` is … | CV% |
+|---|---|---|
+| `proportional` | the residual SD relative to `f` (`Y = f·(1 + ε)`) | `σ · 100` |
+| `additive` | the residual SD in the units of `DV` | none |
+| `combined` | first σ proportional, second additive | first only, `σ · 100` |
+| `log(DV) ~ additive` / `log_additive` | the residual SD of `log(DV)` | `√(exp(σ²) − 1) · 100` |
+| `log(DV) ~ combined` / `log_combined` | first σ (PROP): the SD of `log(DV)`; second σ (ADD): in the units of `DV` | first only, `√(exp(σ²) − 1) · 100` |
 
-The fitted YAML emits both the SD (`estimate`) and the variance (`variance: estimate²`); for proportional components it also emits `cv_pct = estimate · 100` so downstream tooling does not have to re-derive it.
+Under log-transform-both-sides, `Y = log(f) + ε` makes the natural-scale observation `f·exp(ε)`, log-normal, so its CV is the exact log-normal one, the same formula as a log-normal ETA's. `σ · 100` is only its first-order approximation: σ = 0.3 is a 30.7% CV, and σ = 0.5 a 53.3% CV (#3236).
+
+The SE on a proportional sigma is on the SD scale: multiply by 100 for an SE in CV-percentage points.
+
+The fitted YAML emits both the SD (`estimate`) and the variance (`variance: estimate²`), and the same `cv_pct` as the console for every component that has one, so downstream tooling does not have to re-derive it.
+
+### Printing the SIGMA rows from a wrapper
+
+A wrapper prints the engine's SIGMA rows rather than computing its own CV%, as it does for the OMEGA rows. `format_sigma_row(&SigmaRow, SigmaRowsOptions)` in `ferx_core::io::output` returns one row, newline included. `SigmaRow` holds the facts the wrapper copied from the fit: name, σ, `sigma_type`, `log_scale` (`FitResult::sigma_log_scale`), fixed, SE (`None` prints `N/A`) and `init_as_sd`. A `[mixture]` per-class σ override is a `SigmaRow` with its base's type and scale.
+
+The default options print what the CLI and `format_summary()` print. The options add what a wrapper's print may want:
+
+| Option | Adds |
+|---|---|
+| `type_tag` | `[proportional]` or `[additive]` after the name, in a 14-wide column |
+| `variance` | `var = σ²` in the note |
+| `additive_sd` | `SD = σ` in the note of an additive σ |
+| `init_as_sd` | `[initial specified as SD]` after the SE of a σ declared `(sd)` |
+| `name_width` | the width the name is padded to (20 by default) |
+
+The CV% in the note is always the engine's: `σ · 100` for a proportional σ, `√(exp(σ²) − 1) · 100` for an SD on the log scale, none for one in `DV` units.
 
 ## Examples
 
