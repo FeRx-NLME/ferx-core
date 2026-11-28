@@ -1039,10 +1039,13 @@ pub fn run_foce_gn(
 /// runs instead (`kept_gn_check`, [`gn_ebe_check`] in production, #2097) — only then,
 /// since it costs a cold inner pass.
 ///
-/// A separate function because the rejected side cannot be pinned through
-/// `run_foce_gn`: the polish starts at the GN endpoint and keeps its best point,
-/// so it is rejected only on an exact tie, and no fixture ties on every
-/// platform — the one tried did on macOS and lost by 3.5e-4 OFV on Linux CI.
+/// A polish is rejected on an exact tie, and also when the EBE guard rejects every
+/// evaluation it makes (an `inner_maxiter` too small to converge cold at the GN
+/// endpoint): it then reports its start re-scored, above the GN result
+/// (`gn_hybrid_discards_a_polish_that_scores_above_the_gn_result` in
+/// `tests/gn_convergence.rs`, #2519). A separate function because the in-crate
+/// fixture reaches only the accepted side through `run_foce_gn`, so the unit tests
+/// pin the rejected side here.
 fn absorb_polish_warnings(
     warnings: &mut Vec<String>, polish: Vec<String>, accepted: bool,
     kept_gn_check: impl FnOnce() -> Vec<String>,
@@ -5748,7 +5751,9 @@ mod tests {
     /// 57706.3 → 28.6 from every start tried, and the polish budget is hard-coded
     /// to 100 evaluations inside `run_foce_gn`, so it cannot be starved into
     /// losing.) A future edit that adds gradient handling to the `else` arm needs
-    /// its own fixture; this one would not see it.
+    /// its own fixture; this one would not see it. A rejected polish is reached by
+    /// `gn_hybrid_discards_a_polish_that_scores_above_the_gn_result`
+    /// (`tests/gn_convergence.rs`, #2519).
     #[test]
     fn the_gn_phase_reports_its_own_gradient_under_the_optimizer_label() {
         let model = make_model();
