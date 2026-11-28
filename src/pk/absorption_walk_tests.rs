@@ -630,6 +630,80 @@ fn a_walk_recording_at_a_point_routed_to_the_twin_fails_as_that_point() {
     assert_eq!((why.as_str(), scope), ("the recorder returned None", FailScope::Subject));
 }
 
+/// #3234 step 5 on the walk: a long regimen's old windows have incomplete gammas whose prefactor
+/// underflows, so the walk reaches `gamma_pq_g`'s underflow arm (counted), and the arm changes
+/// no prediction bit and no jet (`==`, ±0 equal) against the body evaluated without it. 2-cpt
+/// transit, 40 BID doses over two occasions with κ on `CL`, `n`, `MTT` and `F`, `WT` on `CL`
+/// changing at every dose. The jets are over a shared shift of every dose's `MTT` (lane 0) and
+/// every record's `CL` (lane 1). Mutation: delete the arm → the count is 0.
+#[test]
+fn the_walk_reaches_the_gamma_underflow_arm_and_it_changes_no_bit() {
+    use crate::sens::dual2::Dual2;
+    use crate::stats::special::{GAMMA_UNDERFLOW_ARM_OFF, GAMMA_UNDERFLOW_RETURNS};
+    let model = model_2cpt("transit");
+    let theta = model.default_params.theta.clone();
+    let occ = |k: usize| if k < 20 { 1 } else { 2 };
+    let doses: Vec<_> = (0..40).map(|k| (12.0 * k as f64, occ(k), 60.0 + k as f64)).collect();
+    let obs: Vec<_> = (0..40).map(|k| (12.0 * k as f64 + 3.0, occ(k), 60.0 + k as f64)).collect();
+    let subject = subject_from(&doses, &obs);
+    let kappas = vec![vec![0.10, 0.25, -0.30, 0.05], vec![-0.15, -0.20, 0.20, -0.10]];
+    let (dose, at_obs, only) = iov_event_params(&model, &subject, &theta, &[ETA_V], &kappas);
+    let x = f64_inputs(model.pk_model, &subject, &dose, &at_obs, &only);
+    type D = Dual2<2>;
+    let k = D::from_f64;
+    let lift = |p: &PkDual<f64>| PkDual {
+        cl: D::var(p.cl, 1),
+        v: k(p.v),
+        q: k(p.q),
+        v2: k(p.v2),
+        ka: k(p.ka),
+        q3: k(p.q3),
+        v3: k(p.v3),
+        f: k(p.f),
+    };
+    let d_doses: Vec<_> = x
+        .doses
+        .iter()
+        .map(|d| AbsDose { arrival: k(d.arrival), mass: k(d.mass), a: k(d.a), b: D::var(d.b, 0) })
+        .collect();
+    let (dd, od, pd): (Vec<_>, Vec<_>, Vec<_>) = (
+        x.dose_disp.iter().map(lift).collect(),
+        x.obs_disp.iter().map(lift).collect(),
+        x.only_disp.iter().map(lift).collect(),
+    );
+    let eval = || {
+        let f = absorption_walk_predictions(model.pk_model, &subject, &dose, &at_obs, &only, None)
+            .expect("the fixture sits inside the tilting domain");
+        let n = f.len();
+        let d = absorption_walk_g(model.pk_model, &x.schedule, &d_doses, &dd, &od, &pd, n, None)
+            .expect("the dual walk serves it too");
+        (f, d)
+    };
+    GAMMA_UNDERFLOW_RETURNS.set(0);
+    let (f_on, d_on) = eval();
+    let hits = GAMMA_UNDERFLOW_RETURNS.get();
+    GAMMA_UNDERFLOW_ARM_OFF.set(true);
+    let (f_off, d_off) = eval();
+    GAMMA_UNDERFLOW_ARM_OFF.set(false);
+    println!("#3234 walk: {hits} underflow returns over {} predictions", f_on.len());
+    assert!(hits > 0, "the walk never reached the underflow arm");
+    assert!(f_on.iter().all(|v| v.is_finite() && *v > 0.0), "{f_on:?}");
+    let same = |a: f64, b: f64| a == b || a.to_bits() == b.to_bits();
+    for (i, (a, b)) in f_on.iter().zip(&f_off).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "prediction {i}: {a:e} vs {b:e}");
+    }
+    for (i, (a, b)) in d_on.iter().zip(&d_off).enumerate() {
+        assert_eq!(a.value.to_bits(), b.value.to_bits(), "dual value {i}");
+        let (ja, jb) = (
+            [a.grad.to_vec(), a.hess.concat()].concat(),
+            [b.grad.to_vec(), b.hess.concat()].concat(),
+        );
+        assert!(ja.iter().all(|v| v.is_finite()), "jet {i}: {ja:?}");
+        assert!(ja.iter().zip(&jb).all(|(p, q)| same(*p, *q)), "jet {i}: {ja:?} vs {jb:?}");
+    }
+    assert!(d_on.iter().any(|d| d.grad[0] != 0.0 && d.grad[1] != 0.0), "the jets carry both lanes");
+}
+
 fn nm_rows(path: &str) -> Vec<Vec<String>> {
     std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("{path}: {e}"))
