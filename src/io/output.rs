@@ -2090,8 +2090,20 @@ pub fn format_comparison(runs: &[(String, &FitResult)]) -> String {
     out
 }
 
-/// Generate SDTAB-like output as vectors of (header, values) pairs
+/// Generate SDTAB-like output as vectors of (header, values) pairs.
+///
+/// The `ID` column is a best-effort number: the subject's ID parsed as `f64`, or its
+/// 1-based position when the ID is not numeric. It is lossy for text IDs and for IDs
+/// such as `1` / `1.0` / `001`. [`write_sdtab_csv`] writes the ID text from the data
+/// instead (#3231).
 pub fn sdtab(result: &FitResult, population: &Population) -> Vec<(String, Vec<f64>)> {
+    sdtab_rows(result, population).0
+}
+
+/// [`sdtab`]'s columns, plus each row's 0-based index into `result.subjects`.
+fn sdtab_rows(
+    result: &FitResult, population: &Population,
+) -> (Vec<(String, Vec<f64>)>, Vec<usize>) {
     let n_total: usize = result.subjects.iter().map(|s| s.ipred.len()).sum();
 
     let any_cens = result.subjects.iter().any(|s| s.cens.iter().any(|&c| c != 0));
@@ -2108,6 +2120,7 @@ pub fn sdtab(result: &FitResult, population: &Population) -> Vec<(String, Vec<f6
         any_discrete || population.subjects.iter().any(|s| s.obs_cmts.iter().any(|&c| c != 1));
 
     let mut ids = Vec::with_capacity(n_total);
+    let mut row_subject = Vec::with_capacity(n_total);
     let mut times = Vec::with_capacity(n_total);
     let mut dvs = Vec::with_capacity(n_total);
     let mut cens_col = Vec::with_capacity(n_total);
@@ -2148,6 +2161,7 @@ pub fn sdtab(result: &FitResult, population: &Population) -> Vec<(String, Vec<f6
         let subj = &population.subjects[si];
         for j in 0..sr.ipred.len() {
             ids.push(sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0));
+            row_subject.push(si);
             // Raw data TIME (joins back to the input CSV and covtab); falls back to
             // `obs_times` for in-memory subjects.
             times.push(subj.readout_time(j));
@@ -2319,11 +2333,13 @@ pub fn sdtab(result: &FitResult, population: &Population) -> Vec<(String, Vec<f6
         }
     }
 
-    append_discrete_rows(&mut cols, result, population);
+    append_discrete_rows(&mut cols, &mut row_subject, result, population);
     #[cfg(feature = "survival")]
-    append_tte_rows(&mut cols, result, population);
+    append_tte_rows(&mut cols, &mut row_subject, result, population);
 
-    cols
+    // One entry per row: an over-long map would give later blocks stale subjects.
+    debug_assert_eq!(row_subject.len(), cols[0].1.len(), "sdtab row→subject map length");
+    (cols, row_subject)
 }
 
 /// Whether `[output]` asked for `MIXNUM` on a `[mixture]` model (#2784), written by
@@ -2346,7 +2362,8 @@ fn subject_mixnum(result: &FitResult, population: &Population, si: usize, reques
 /// so new columns stay correct by default. `CWRES` is blank (no Gaussian residual
 /// variance); `IWRES` carries the Pearson residual.
 fn append_discrete_rows(
-    cols: &mut [(String, Vec<f64>)], result: &FitResult, population: &Population,
+    cols: &mut [(String, Vec<f64>)], row_subject: &mut Vec<usize>, result: &FitResult,
+    population: &Population,
 ) {
     let n_discrete: usize = result.subjects.iter().map(|s| s.discrete_rows.len()).sum();
     if n_discrete == 0 {
@@ -2357,7 +2374,13 @@ fn append_discrete_rows(
         for (si, sr) in result.subjects.iter().enumerate() {
             for row in &sr.discrete_rows {
                 values.push(match name.as_str() {
-                    "ID" => sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0),
+                    // The ID column exists exactly once (`ID` is in `OUTPUT_MANDATORY`,
+                    // so `[output]` cannot echo it, and `DERIVED_BUILTIN_NAMES` refuses
+                    // a `[derived] ID`), so this records each row once.
+                    "ID" => {
+                        row_subject.push(si);
+                        sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0)
+                    }
                     "TIME" => row.time,
                     "DV" => row.dv,
                     "CMT" => row.cmt as f64,
@@ -2395,7 +2418,8 @@ pub const TTE_RESIDUAL_COLUMNS: [&str; 4] = ["COXSNELL", "MARTINGALE", "DEVIANCE
 /// is blank.
 #[cfg(feature = "survival")]
 fn append_tte_rows(
-    cols: &mut Vec<(String, Vec<f64>)>, result: &FitResult, population: &Population,
+    cols: &mut Vec<(String, Vec<f64>)>, row_subject: &mut Vec<usize>, result: &FitResult,
+    population: &Population,
 ) {
     let n_tte: usize = result.subjects.iter().map(|s| s.tte_rows.len()).sum();
     if n_tte == 0 {
@@ -2410,7 +2434,13 @@ fn append_tte_rows(
         for (si, sr) in result.subjects.iter().enumerate() {
             for row in &sr.tte_rows {
                 values.push(match name.as_str() {
-                    "ID" => sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0),
+                    // The ID column exists exactly once (`ID` is in `OUTPUT_MANDATORY`,
+                    // so `[output]` cannot echo it, and `DERIVED_BUILTIN_NAMES` refuses
+                    // a `[derived] ID`), so this records each row once.
+                    "ID" => {
+                        row_subject.push(si);
+                        sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0)
+                    }
                     "TIME" => row.time,
                     "DV" => row.dv,
                     "CMT" => row.cmt as f64,
@@ -2451,7 +2481,7 @@ pub fn write_sdtab_csv(
         }
     }
 
-    let cols = sdtab(result, population);
+    let (cols, row_subject) = sdtab_rows(result, population);
     if cols.is_empty() {
         return Err("No data to write".to_string());
     }
@@ -2468,12 +2498,16 @@ pub fn write_sdtab_csv(
 
     // Any non-finite value is written as an empty cell. Broader than `fmt_num`
     // (which blanks only NaN), so switching to it would change derived columns.
+    // The ID cell is the subject's ID text, verbatim (#3231): the numeric column
+    // merges `1` / `1.0` / `001` and turns text IDs into positions.
     for row in 0..n_rows {
         let vals: Vec<String> = cols
             .iter()
-            .map(|(_, values)| {
+            .map(|(name, values)| {
                 let v = values[row];
-                if !v.is_finite() {
+                if name == "ID" {
+                    crate::io::fitrx::csv_escape(&result.subjects[row_subject[row]].id)
+                } else if !v.is_finite() {
                     String::new()
                 } else {
                     format!("{:.6}", v)
@@ -6083,11 +6117,9 @@ mod tests {
 
     // ── Fix 4: non-numeric subject IDs fall back to 1-based loop index ───────
 
-    /// When a subject ID cannot be parsed as f64 the sdtab ID column falls
-    /// back to the 1-based loop index rather than panicking or silently
-    /// emitting 0.  This test pins the fallback behavior; a separate warning
-    /// is issued by fit_inner() for callers that go through the estimation
-    /// path.
+    /// When a subject ID cannot be parsed as f64 the in-memory sdtab ID column
+    /// falls back to the 1-based loop index rather than panicking or silently
+    /// emitting 0. The written CSV carries the ID text instead (#3231).
     #[test]
     fn sdtab_id_column_falls_back_for_non_numeric_ids() {
         let result = minimal_sdtab_result(vec![
@@ -6119,6 +6151,148 @@ mod tests {
             vec![1.0, 2.0],
             "non-numeric IDs should fall back to 1-based index, got {:?}",
             id_col
+        );
+    }
+
+    // ── #3231: the written sdtab carries the subject's ID text ───────────────
+
+    /// A population whose subject `i` has `ids[i]` and `n_obs[i]` Gaussian rows.
+    fn id_text_population(ids: &[&str], n_obs: &[usize]) -> Population {
+        Population {
+            subjects: ids
+                .iter()
+                .zip(n_obs)
+                .map(|(id, &n)| sdtab_subject(id, n, vec![1; n]))
+                .collect(),
+            covariate_names: vec![],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+        }
+    }
+
+    /// The `ID` cells of `write_sdtab_csv`'s file, parsed back with the `csv` crate.
+    fn written_sdtab_ids(result: &FitResult, population: &Population) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sdtab.csv");
+        write_sdtab_csv(result, population, path.to_str().unwrap()).expect("write sdtab");
+        let mut reader = csv::Reader::from_path(&path).expect("open sdtab");
+        let n_cols = reader.headers().expect("header").len();
+        assert_eq!(&reader.headers().unwrap()[0], "ID");
+        reader
+            .records()
+            .map(|r| {
+                let r = r.expect("record");
+                assert_eq!(r.len(), n_cols, "a split row: {r:?}");
+                r[0].to_string()
+            })
+            .collect()
+    }
+
+    /// Each subject's ID text is written verbatim, so IDs the numeric column merges
+    /// (`1` / `1.0` / `001`), or turns into a position that collides with a real
+    /// subject (`S1` at position 4, next to `4`), stay distinct. Unequal obs counts
+    /// make row index ≠ subject index.
+    ///
+    /// Dies on: the `{:.6}` numeric ID writer; dropping `csv_escape` (`P,7` splits
+    /// the row); `result.subjects[row].id` without the row→subject map.
+    #[test]
+    fn written_sdtab_id_is_the_subject_id_text_verbatim() {
+        let ids = ["1", "1.0", "001", "S1", "4", "P,7"];
+        let n_obs = [2, 1, 3, 1, 2, 1];
+        let result = minimal_sdtab_result(
+            ids.iter().zip(n_obs).map(|(id, n)| sdtab_subject_result(id, n)).collect(),
+        );
+        let population = id_text_population(&ids, &n_obs);
+
+        let written = written_sdtab_ids(&result, &population);
+        let want: Vec<String> = ids
+            .iter()
+            .zip(n_obs)
+            .flat_map(|(id, n)| std::iter::repeat(id.to_string()).take(n))
+            .collect();
+        assert_eq!(written, want);
+        let distinct: std::collections::BTreeSet<&String> = written.iter().collect();
+        assert_eq!(distinct.len(), ids.len(), "the six IDs stay pairwise distinct");
+    }
+
+    /// Numeric IDs are written as the data spells them, not as `101.000000`; `NaN`
+    /// and `1e400` (which parse as non-finite numbers) are not blanked; an ID
+    /// reused in a non-contiguous block (two subjects, one text) keeps its text on
+    /// both and is not renumbered.
+    ///
+    /// Dies on: the `{:.6}` numeric ID writer.
+    #[test]
+    fn written_sdtab_numeric_ids_are_not_reformatted() {
+        let ids = ["101", "202", "NaN", "1e400", "101"];
+        let n_obs = [1, 1, 1, 1, 1];
+        let result = minimal_sdtab_result(
+            ids.iter().zip(n_obs).map(|(id, n)| sdtab_subject_result(id, n)).collect(),
+        );
+        let population = id_text_population(&ids, &n_obs);
+        assert_eq!(written_sdtab_ids(&result, &population), ids);
+    }
+
+    /// Discrete rows (appended after every Gaussian row) name the subject that owns
+    /// them, not the subject at the same row position.
+    ///
+    /// Dies on: the discrete append site not recording (or misrecording) its row's
+    /// subject.
+    #[test]
+    fn written_sdtab_discrete_rows_name_their_subject() {
+        let discrete = |time: f64| crate::types::DiscreteObsDiagnostic {
+            cmt: 2,
+            time,
+            dv: 1.0,
+            pred: 0.5,
+            ipred: 0.6,
+            iwres: 0.8,
+        };
+        let s0 = sdtab_subject_result("A", 1);
+        let mut s1 = sdtab_subject_result("B7", 2);
+        s1.discrete_rows.push(discrete(3.0));
+        s1.discrete_rows.push(discrete(4.0));
+        let mut s2 = sdtab_subject_result("C", 1);
+        s2.discrete_rows.push(discrete(5.0));
+        let result = minimal_sdtab_result(vec![s0, s1, s2]);
+        let population = id_text_population(&["A", "B7", "C"], &[1, 2, 1]);
+        assert_eq!(
+            written_sdtab_ids(&result, &population),
+            ["A", "B7", "B7", "C", "B7", "B7", "C"],
+            "4 Gaussian rows, then 3 discrete rows"
+        );
+    }
+
+    /// Time-to-event rows (the last block) name the subject that owns them, after a
+    /// discrete row, so the discrete → TTE hand-off is exercised.
+    ///
+    /// Dies on: the TTE append site not recording (or misrecording) its row's
+    /// subject; either append site recording once per column instead of once per
+    /// row (the row-map length assert in `sdtab_rows`, PR #3263 review S1).
+    #[cfg(feature = "survival")]
+    #[test]
+    fn written_sdtab_tte_rows_name_their_subject() {
+        let mut s0 = sdtab_subject_result("A", 2);
+        s0.discrete_rows.push(crate::types::DiscreteObsDiagnostic {
+            cmt: 2,
+            time: 3.0,
+            dv: 1.0,
+            pred: 0.5,
+            ipred: 0.6,
+            iwres: 0.8,
+        });
+        let mut s1 = sdtab_subject_result("B7", 1);
+        s1.tte_rows.push(tte_row(5.0, 1.0, 0.5));
+        s1.tte_rows.push(tte_row(9.0, 0.0, 0.75));
+        let mut s2 = sdtab_subject_result("C", 1);
+        s2.tte_rows.push(tte_row(7.0, 1.0, 0.25));
+        let result = minimal_sdtab_result(vec![s0, s1, s2]);
+        let population = id_text_population(&["A", "B7", "C"], &[2, 1, 1]);
+        assert_eq!(
+            written_sdtab_ids(&result, &population),
+            ["A", "A", "B7", "C", "A", "B7", "B7", "C"],
+            "4 Gaussian rows, 1 discrete row, then 3 TTE rows"
         );
     }
 
@@ -6190,8 +6364,8 @@ mod tests {
 
         let rows: Vec<&str> = lines.collect();
         assert_eq!(rows.len(), 2, "two observation rows expected");
-        // Numeric ID is preserved verbatim (parses to 7.0).
-        assert!(rows[0].starts_with("7.000000,"));
+        // The ID cell is the data's ID text, not `7.000000` (#3231).
+        assert!(rows[0].starts_with("7,"), "row={}", rows[0]);
         // BLOQ row: trailing CWRES/IWRES cells are blank (empty between commas).
         assert!(rows[1].contains(",,"), "NaN residuals should be blank cells, got: {}", rows[1]);
     }
