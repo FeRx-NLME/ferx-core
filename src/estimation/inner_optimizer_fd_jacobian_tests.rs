@@ -782,8 +782,10 @@ fn chain_subject_observed_at(obs: &[f64]) -> Population {
 }
 
 /// #3245: a subject with no Gaussian rows has a `0 × n_eta` `H` and takes no FD pass, on
-/// either route. The models starve the Jacobian's tight pass, so a pass that ran would also
-/// count the subject as redone. One row is enough to take the pass again.
+/// either route. The models starve the Jacobian's tight pass. Without the guard, the non-IOV
+/// dose-only pass misses and the subject is counted as redone (measured `redone = 1`). The IOV
+/// one does not miss (`redone = 0`), so there only the build count sees the pass. One row is
+/// enough to take the pass again.
 #[test]
 fn a_subject_with_no_gaussian_rows_takes_no_fd_jacobian_pass() {
     for model in [budget_starved_chain(), budget_starved_chain_iov()] {
@@ -810,8 +812,10 @@ fn a_subject_with_no_gaussian_rows_takes_no_fd_jacobian_pass() {
         assert!(dose_only.subjects[0].obs_times.is_empty(), "fixture: no rows");
         assert_eq!(iov_route(&model, &dose_only.subjects[0]), iov, "fixture: the route");
         let (h, builds) = h_and_builds(&dose_only);
-        assert_eq!(h.shape(), (0, model.n_eta), "iov={iov}");
+        // The FD path returns the same empty matrix, so this pins the guard's own shape only.
+        assert_eq!(h.shape(), (0, model.n_eta), "iov={iov}: the guard's H is 0 × n_eta");
         assert_eq!(builds, 0, "iov={iov}: no FD pass over zero rows");
+        // Catches the deleted guard on the non-IOV route only (see the doc comment).
         assert_eq!(fd_h_subjects_redone(&model, &dose_only, &params, etas, &kappas), 0);
 
         // The negative: one row still takes the FD pass, and the starved budget redoes it.
