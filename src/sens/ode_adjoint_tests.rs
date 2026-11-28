@@ -12801,7 +12801,8 @@ fn the_inner_search_stays_exact_after_an_outer_pass_across_the_switch() {
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn outer_gradient_matches_reconverged_fd_on_each_side_of_the_walk_twin_switch() {
-    // Measured (macOS, ci-test): walk 1.65e-11, twin 3.97e-9; about 5x headroom. Both sides at
+    // Measured on Linux (slow-tests run 46185291090): walk 1.75e-11, twin 3.54e-9 (macOS
+    // 1.65e-11, 3.97e-9); about 5.7x headroom over Linux. Both sides at
     // the tight tolerances, set in `[fit_options]` so the twin (parsed from the model's emitted
     // source) gets them too: `tight` sets the parsed model's options only, and at the twin's
     // default tolerances the gap was 1.15e-3 against a default oracle and 4.27e-4 against a
