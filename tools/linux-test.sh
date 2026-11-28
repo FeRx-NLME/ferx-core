@@ -42,8 +42,9 @@ usage() {
   cat <<'EOF'
 usage: tools/linux-test.sh [--amd64] [--jobs N] [--dry-run] -- <cargo args>
 
-Runs `cargo <cargo args>` on Linux in Docker (image rustlang/rust:nightly) against a
-read-only copy of this checkout. Exit status is cargo's.
+Runs `cargo <cargo args>` on Linux in Docker (image rust:1) against a read-only copy
+of this checkout. Exit status is cargo's. The channel comes from rust-toolchain.toml,
+which rustup in the container installs on every run, not from the image tag.
 
   --amd64     run linux/amd64 (emulated on Apple silicon; slow). Default: the host's
               native Linux arch. Each arch has its own cache volumes.
@@ -57,7 +58,7 @@ Example (the slow-tests.yml core leg):
 The docker binary is $FERX_DOCKER (default: docker).
 
 Ctrl-C does not stop a running container (#1693); stop it with
-  docker kill $(docker ps -q --filter ancestor=rustlang/rust:nightly)
+  docker kill $(docker ps -q --filter ancestor=rust:1)
 
 Caches live in Docker volumes, not in this tree:
   ferx-linux-target, ferx-linux-registry   (and *-amd64 under --amd64)
@@ -101,7 +102,7 @@ git_dir="$(git -C "$tree" rev-parse --absolute-git-dir)"
 # A worktree's git dir lives under the common dir; a main checkout's IS the common dir.
 git_common="$(cd "$tree" && cd "$(git rev-parse --git-common-dir)" && pwd)"
 
-image="rustlang/rust:nightly"
+image="rust:1"
 suffix=""
 platform_args=()
 if [ "$amd64" -eq 1 ]; then

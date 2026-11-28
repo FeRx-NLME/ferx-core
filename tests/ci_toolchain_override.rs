@@ -1,14 +1,15 @@
 //! Guard: CI never reads `rust-toolchain.toml`'s `components` list (#2637).
 //!
 //! `rust-toolchain.toml` lists `rust-analyzer`, `clippy` and `rustfmt`, so a fresh
-//! checkout gets find-references in agent sessions. Honoured, that list is a hazard for a
-//! fresh-nightly CI install: when a component is missing from the day's nightly, rustup
-//! either fails or walks back to an older nightly that has it. CI is immune only because
-//! every job that touches the Rust toolchain sets `RUSTUP_TOOLCHAIN` (workflow- or
-//! job-level), and an explicit `RUSTUP_TOOLCHAIN` makes rustup ignore the file entirely,
-//! components included. Measured with rustup 1.29.1: a toolchain file naming a component
-//! that does not exist runs `cargo --version` cleanly with `RUSTUP_TOOLCHAIN=nightly`
-//! set, and triggers a download without it.
+//! checkout gets find-references in agent sessions. Honoured, that list makes a CI job
+//! download components it never uses, and a job that leaves the channel to the file gets
+//! whatever the file says, not what the job needs (`public-api` needs a dated nightly for
+//! rustdoc JSON; the file says `stable`, #3238). CI is
+//! immune only because every job that touches the Rust toolchain names its channel in
+//! `RUSTUP_TOOLCHAIN` (workflow- or job-level), and an explicit `RUSTUP_TOOLCHAIN` makes
+//! rustup ignore the file entirely, components included. Measured with rustup 1.29.1: a
+//! toolchain file naming a component that does not exist runs `cargo --version` cleanly
+//! with `RUSTUP_TOOLCHAIN=nightly` set, and triggers a download without it.
 //!
 //! So this test fails if a workflow job runs cargo / rustc / rustup, a script that does,
 //! or an action that does (`rust-cache`, `audit-check`) without `RUSTUP_TOOLCHAIN` in

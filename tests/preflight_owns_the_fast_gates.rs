@@ -579,18 +579,26 @@ fn the_failure_diagnostic_names_the_group_that_actually_failed() {
 
 /// The gates must run on the channel CI runs, not on whatever rustup resolves.
 ///
-/// `rust-toolchain.toml` says `nightly`, but it is not the last word: an inherited
+/// `rust-toolchain.toml` names a channel, but it is not the last word: an inherited
 /// `RUSTUP_TOOLCHAIN`, or a `rustup override` on this directory or any parent, beats it.
 /// Measured in this repo, `RUSTUP_TOOLCHAIN=stable cargo fmt --version` reports
-/// `rustfmt 1.9.0-stable` where a plain `cargo fmt --version` reports `1.10.0-nightly`.
-/// A developer with a stable override would get a quietly laxer clippy — whole lint
-/// groups are nightly-only — which is the local/CI split this whole script exists to
-/// remove. `ci.yml` pins the channel at workflow level; the script has to as well.
+/// `rustfmt 1.9.0-stable` where a nightly override reports `1.10.0-nightly`. A developer
+/// with an override would lint with a different clippy lint set — which is the local/CI
+/// split this whole script exists to remove. `ci.yml` pins the channel at workflow level;
+/// the script's default has to be that same value, read from `ci.yml` here so the two
+/// cannot drift (#3238).
 #[test]
 fn the_gates_run_on_ci_s_toolchain_unless_the_caller_says_otherwise() {
+    let ci_text = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml"))
+        .expect("read .github/workflows/ci.yml");
+    let ci: serde_json::Value =
+        serde_saphyr::from_str(&ci_text).expect("ci.yml does not parse as YAML");
+    let ci_toolchain = ci["env"]["RUSTUP_TOOLCHAIN"]
+        .as_str()
+        .expect("ci.yml sets no workflow-level RUSTUP_TOOLCHAIN");
     let (counter, path) = fake_cargo_on_path("toolchain");
 
-    // Nothing set, and a `rustup override` may well be in force: must still be nightly.
+    // Nothing set, and a `rustup override` may well be in force: must still be CI's.
     let _ = std::fs::remove_file(&counter);
     let out = Command::new("bash")
         .arg(preflight())
@@ -603,10 +611,11 @@ fn the_gates_run_on_ci_s_toolchain_unless_the_caller_says_otherwise() {
         .expect("run tools/preflight.sh check");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "all commands passed but the script failed:\n{stdout}");
+    let expected = format!("fake cargo saw RUSTUP_TOOLCHAIN={ci_toolchain}\n");
     assert!(
-        stdout.contains("RUSTUP_TOOLCHAIN=nightly"),
-        "the gates did not run on nightly, so a local `rustup override` would silently \
-         check something CI never checks:\n{stdout}"
+        stdout.contains(&expected),
+        "the gates did not run on ci.yml's `{ci_toolchain}`, so a local `rustup override` \
+         would silently check something CI never checks:\n{stdout}"
     );
 
     // A deliberate choice by the caller still wins — this is a default, not a clamp.

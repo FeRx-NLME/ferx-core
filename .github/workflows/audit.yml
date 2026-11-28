@@ -30,8 +30,8 @@ jobs:
   audit:
     name: cargo audit
     runs-on: ubuntu-latest
-    # rust-toolchain.toml pins nightly, but cargo-audit doesn't need it.
-    # Override to stable so the action's `cargo install cargo-audit` /
+    # Stable, the channel rust-toolchain.toml names. Set explicitly so rustup skips
+    # the file's `components` list and the action's `cargo install cargo-audit` /
     # `cargo audit` run on the stable toolchain preinstalled on ubuntu-latest.
     env:
       RUSTUP_TOOLCHAIN: stable
