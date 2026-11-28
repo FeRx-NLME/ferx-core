@@ -104,12 +104,14 @@ fn sigma_cv_pct_follows_log_scale_in_every_renderer() {
     let yaml = yaml_of(&r);
     assert!(yaml.contains("cv_pct: 41.65"), "{yaml}");
     assert!(yaml.contains("cv_pct: 5.00"), "{yaml}");
-    assert_eq!(sigma_cv_pct(&r, 0, 0.05), Some(5.0));
-    assert_eq!(sigma_cv_pct(&r, 1, 0.0), Some(0.0));
-    r.sigma_log_scale = vec![false, false];
-    assert_eq!(sigma_cv_pct(&r, 1, 0.4), None);
+    use SigmaType::*;
+    assert_eq!(sigma_cv_pct(Some(Proportional), false, 0.05), Some(5.0));
+    assert_eq!(sigma_cv_pct(Some(Additive), true, 0.0), Some(0.0));
+    assert_eq!(sigma_cv_pct(Some(Additive), false, 0.4), None);
+    assert_eq!(sigma_cv_pct(None, false, 0.4), None);
     // A σ beyond the recorded types and flags (a hand-built result) has no CV%.
-    assert_eq!(sigma_cv_pct(&r, 5, 0.4), None);
+    let beyond = format_sigma_row(&sigma_row_at(&r, 5, "X", 0.4), SigmaRowsOptions::default());
+    assert_eq!(beyond, format!("  {:<20} = 0.400000  SE = N/A\n", "X"));
 }
 
 /// T2 (#2833): the covariance labels name every packed row — the overrides by their

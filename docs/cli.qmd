@@ -291,7 +291,8 @@ diffing two fits, or piping into a report. The summary covers:
   with CV% and off-diagonal correlations, KAPPA (IOV) variances for a fit with
   occasion effects (the same rows the fit prints, including a weighted kappa's
   `weight = …` line) with a `block_kappa`'s off-diagonal correlations (#1667),
-  and SIGMA (with CV% for the proportional component).
+  and SIGMA (with CV% for a proportional component and for an SD on the log scale
+  under log-transform-both-sides).
   `[FIX]`-flagged parameters show `---` for SE.
 - **Diagnostics** — covariance status, condition number, and η / ε shrinkage,
   plus kappa shrinkage (pooled, then per occasion slot) for a fit with occasion

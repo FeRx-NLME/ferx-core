@@ -485,48 +485,137 @@ fn format_omega_rows_held(
 /// The `--- SIGMA Estimates ---` rows: `name = σ  (CV% = σ·100)  SE = …` for a
 /// proportional σ (SD scale), `name = σ  SE = …` for additive, `[FIX]` with
 /// `SE = ---` when fixed.
-/// The CV% of residual-error component `i` at SD `sigma`, or `None` when it is in
+/// The CV% of a residual-error component with SD `sigma`, or `None` when it is in
 /// `DV` units (an additive σ on the natural scale, a `log_combined` ADD): the exact
 /// log-normal [`cv_pct`]`(σ²)` for an SD on the log scale under log-transform-both-
-/// sides (`FitResult::sigma_log_scale`), `σ·100` for a natural-scale proportional σ
-/// (exact: `SD(Y)/F = σ`). The one rule for every σ row: console, mixture
-/// overrides, YAML (#3236).
-fn sigma_cv_pct(result: &FitResult, i: usize, sigma: f64) -> Option<f64> {
-    if result.sigma_log_scale.get(i).copied().unwrap_or(false) {
+/// sides (`log_scale`), `σ·100` for a natural-scale proportional σ (exact:
+/// `SD(Y)/F = σ`). The one rule for every σ CV%: console, mixture overrides, YAML,
+/// and a wrapper's rows through [`format_sigma_row`] (#3236).
+fn sigma_cv_pct(t: Option<SigmaType>, log_scale: bool, sigma: f64) -> Option<f64> {
+    if log_scale {
         return Some(cv_pct(sigma * sigma));
     }
-    (result.sigma_types.get(i) == Some(&SigmaType::Proportional)).then_some(sigma * 100.0)
+    (t == Some(SigmaType::Proportional)).then_some(sigma * 100.0)
+}
+
+/// Whether σ `i` of `result` is an SD on the log scale; `false` when unrecorded.
+fn sigma_log_scale_at(result: &FitResult, i: usize) -> bool {
+    result.sigma_log_scale.get(i).copied().unwrap_or(false)
+}
+
+/// One `--- SIGMA ---` row as [`format_sigma_row`] prints it: a base σ, or a
+/// `[mixture]` per-class σ override, read on its base's scale. The console builds it
+/// from a [`FitResult`]; a wrapper (ferx-r) builds it from its copy of the fit, so
+/// both print the row, and its CV%, the engine computes (#3236).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SigmaRow<'a> {
+    /// The label; ` [FIX]` is appended when `fixed`.
+    pub name: &'a str,
+    /// σ, on the SD scale (`FitResult::sigma`).
+    pub value: f64,
+    /// `FitResult::sigma_types`; `None` when unknown (no CV%, no type tag).
+    pub sigma_type: Option<SigmaType>,
+    /// `FitResult::sigma_log_scale`: an SD on the log scale under
+    /// log-transform-both-sides, whose CV% is `√(exp(σ²) − 1)·100`.
+    pub log_scale: bool,
+    /// Fixed by the model: the label gets ` [FIX]`, the SE prints `---`.
+    pub fixed: bool,
+    /// The SE; `None` (none computed, or held at a bound) prints `N/A`.
+    pub se: Option<f64>,
+    /// `FitResult::sigma_init_as_sd`, for [`SigmaRowsOptions::init_as_sd`].
+    pub init_as_sd: bool,
+}
+
+/// How [`format_sigma_row`] renders a row. `Default` is what the CLI and
+/// [`format_summary`] print; build with `..Default::default()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SigmaRowsOptions {
+    /// `[proportional]` / `[additive]` after the name, in a 14-wide column;
+    /// nothing for an unknown type.
+    pub type_tag: bool,
+    /// `var = σ²` in the note.
+    pub variance: bool,
+    /// `SD = σ` in the note of an additive σ.
+    pub additive_sd: bool,
+    /// `  [initial specified as SD]` after the SE of a σ declared `(sd)`.
+    pub init_as_sd: bool,
+    /// The width the name (with ` [FIX]`) is padded to: 20 on the console.
+    pub name_width: usize,
+}
+
+impl Default for SigmaRowsOptions {
+    fn default() -> Self {
+        Self {
+            type_tag: false,
+            variance: false,
+            additive_sd: false,
+            init_as_sd: false,
+            name_width: 20,
+        }
+    }
+}
+
+/// One SIGMA row, newline included: `  NAME = σ  (note)  SE = …`. The note joins,
+/// in this order, an additive σ's `SD = …` ([`SigmaRowsOptions::additive_sd`]),
+/// `var = …` ([`SigmaRowsOptions::variance`]) and the CV% where one applies (a
+/// proportional σ, or an SD on the log scale); it is left out when empty.
+pub fn format_sigma_row(row: &SigmaRow, opts: SigmaRowsOptions) -> String {
+    let name = if row.fixed { fixed_label(row.name) } else { row.name.to_string() };
+    let tag = match (opts.type_tag, row.sigma_type) {
+        (true, Some(SigmaType::Proportional)) => format!(" {:<14}", "[proportional]"),
+        (true, Some(SigmaType::Additive)) => format!(" {:<14}", "[additive]"),
+        _ => String::new(),
+    };
+    let mut note = Vec::new();
+    if opts.additive_sd && row.sigma_type == Some(SigmaType::Additive) {
+        note.push(format!("SD = {:.4}", row.value));
+    }
+    if opts.variance {
+        note.push(format!("var = {:.6}", row.value * row.value));
+    }
+    if let Some(cv) = sigma_cv_pct(row.sigma_type, row.log_scale, row.value) {
+        note.push(format!("CV% = {}", console_cv_pct(cv)));
+    }
+    let note = if note.is_empty() { String::new() } else { format!("  ({})", note.join(", ")) };
+    let se = if row.fixed { "---".to_string() } else { se_cell(row.se) };
+    let sd_mark =
+        if opts.init_as_sd && row.init_as_sd { "  [initial specified as SD]" } else { "" };
+    format!(
+        "  {name:<width$}{tag} = {:.6}{note}  SE = {se}{sd_mark}\n",
+        row.value,
+        width = opts.name_width
+    )
+}
+
+/// The [`SigmaRow`] of σ `i` of `result` labelled `name` at `value` (a base σ or an
+/// override of it), not fixed and without an SE: the caller sets those.
+fn sigma_row_at<'a>(result: &FitResult, i: usize, name: &'a str, value: f64) -> SigmaRow<'a> {
+    SigmaRow {
+        name,
+        value,
+        sigma_type: result.sigma_types.get(i).copied(),
+        log_scale: sigma_log_scale_at(result, i),
+        fixed: false,
+        se: None,
+        init_as_sd: result.sigma_init_as_sd.get(i).copied().unwrap_or(false),
+    }
 }
 
 fn format_sigma_rows(result: &FitResult) -> String {
-    use std::fmt::Write;
     let mut out = String::new();
     for (i, &s) in result.sigma.iter().enumerate() {
         let name = result.sigma_names.get(i).map(|n| n.as_str()).unwrap_or("EPS");
-        let is_fixed = result.sigma_fixed.get(i).copied().unwrap_or(false);
-        let label = if is_fixed { fixed_label(name) } else { name.to_string() };
-        let se_str = if is_fixed {
-            "---".to_string()
-        } else {
-            se_cell(
-                result
-                    .se_sigma
-                    .as_ref()
-                    .and_then(|se| se.get(i).copied())
-                    .filter(|_| se_held(result, ParameterKind::Sigma, i).is_none()),
-            )
+        let se = result
+            .se_sigma
+            .as_ref()
+            .and_then(|se| se.get(i).copied())
+            .filter(|_| se_held(result, ParameterKind::Sigma, i).is_none());
+        let row = SigmaRow {
+            fixed: result.sigma_fixed.get(i).copied().unwrap_or(false),
+            se,
+            ..sigma_row_at(result, i, name, s)
         };
-        let _ = match sigma_cv_pct(result, i, s) {
-            Some(cv) => writeln!(
-                out,
-                "  {:<20} = {:.6}  (CV% = {})  SE = {}",
-                label,
-                s,
-                console_cv_pct(cv),
-                se_str,
-            ),
-            None => writeln!(out, "  {:<20} = {:.6}  SE = {}", label, s, se_str),
-        };
+        out.push_str(&format_sigma_row(&row, SigmaRowsOptions::default()));
     }
     out
 }
@@ -631,17 +720,20 @@ fn format_mixture_override_rows(result: &FitResult) -> String {
                 let note = note_suffix(variance_note(t, row.value, false), show_cv);
                 writeln!(out, "  {:<20} = {:.6}{}  SE = {}", label, row.value, note, se)
             }
-            _ => match sigma_cv_pct(result, row.param.index, row.value) {
-                Some(cv) => writeln!(
-                    out,
-                    "  {:<20} = {:.6}  (CV% = {})  SE = {}",
-                    label,
-                    row.value,
-                    console_cv_pct(cv),
-                    se
-                ),
-                None => writeln!(out, "  {:<20} = {:.6}  SE = {}", label, row.value, se),
-            },
+            _ => {
+                let (fixed, se) = match row.se {
+                    OverrideSe::Held(_) => (false, None),
+                    OverrideSe::Fixed => (true, None),
+                    OverrideSe::Free(se) => (false, se),
+                };
+                let sigma = SigmaRow {
+                    fixed,
+                    se,
+                    ..sigma_row_at(result, row.param.index, name, row.value)
+                };
+                out.push_str(&format_sigma_row(&sigma, SigmaRowsOptions::default()));
+                Ok(())
+            }
         };
     }
     out
@@ -9129,6 +9221,94 @@ mod tests {
         r.sigma_fixed = vec![false, false, fix, false];
         r.se_sigma = se.map(|n| (1..=n).map(|k| k as f64 / 100.0).collect());
         r
+    }
+
+    /// #3236: `format_sigma_row` with every option on reproduces ferx-r's own
+    /// SIGMA rows, so the wrapper can print the engine's row (and its CV%) instead
+    /// of computing one. The first five strings are the output of ferx-r's
+    /// `.ferx_sigma_row()` at ferx-r `4d0c374`, run under Rscript: proportional,
+    /// fixed additive, unknown type, an `(sd)` init, a width-20 override. The
+    /// sixth is the LTBS row R gets wrong (no CV%): the engine adds the exact
+    /// log-normal one. Each option is straddled (off drops exactly its part), so
+    /// a stuck option reddens one row. Default options are pinned by
+    /// `sigma_rows_match_frozen_rows`.
+    #[test]
+    fn sigma_row_reproduces_ferx_r_layout() {
+        use SigmaType::*;
+        let r_opts = |name_width| SigmaRowsOptions {
+            type_tag: true,
+            variance: true,
+            additive_sd: true,
+            init_as_sd: true,
+            name_width,
+        };
+        let row = |name, value, sigma_type, fixed, se, init_as_sd| SigmaRow {
+            name,
+            value,
+            sigma_type,
+            log_scale: false,
+            fixed,
+            se,
+            init_as_sd,
+        };
+        let cases = [
+            (
+                row("EPS_PROP", 0.15, Some(Proportional), false, Some(0.01), false),
+                16,
+                "  EPS_PROP         [proportional] = 0.150000  (var = 0.022500, CV% = 15.0)  SE = 0.010000\n",
+            ),
+            (
+                row("EPS_ADD", 0.8, Some(Additive), true, None, false),
+                16,
+                "  EPS_ADD [FIX]    [additive]     = 0.800000  (SD = 0.8000, var = 0.640000)  SE = ---\n",
+            ),
+            (
+                row("EPS_X", 1.2, None, false, None, false),
+                16,
+                "  EPS_X            = 1.200000  (var = 1.440000)  SE = N/A\n",
+            ),
+            (
+                row("PROP_SD", 0.1, Some(Proportional), false, Some(0.02), true),
+                16,
+                "  PROP_SD          [proportional] = 0.100000  (var = 0.010000, CV% = 10.0)  SE = 0.020000  [initial specified as SD]\n",
+            ),
+            (
+                row("add (class 2)", 0.7, Some(Additive), false, Some(0.035), false),
+                20,
+                "  add (class 2)        [additive]     = 0.700000  (SD = 0.7000, var = 0.490000)  SE = 0.035000\n",
+            ),
+            (
+                SigmaRow { log_scale: true, ..row("S", 0.5, Some(Additive), false, None, false) },
+                16,
+                "  S                [additive]     = 0.500000  (SD = 0.5000, var = 0.250000, CV% = 53.3)  SE = N/A\n",
+            ),
+        ];
+        for (r, width, want) in &cases {
+            assert_eq!(format_sigma_row(r, r_opts(*width)), *want);
+        }
+        // Each option off removes exactly its own part.
+        let (prop, add, sd) = (&cases[0].0, &cases[1].0, &cases[3].0);
+        let off = |f: fn(&mut SigmaRowsOptions)| {
+            let mut o = r_opts(16);
+            f(&mut o);
+            o
+        };
+        assert_eq!(
+            format_sigma_row(prop, off(|o| o.type_tag = false)),
+            "  EPS_PROP         = 0.150000  (var = 0.022500, CV% = 15.0)  SE = 0.010000\n"
+        );
+        assert_eq!(
+            format_sigma_row(prop, off(|o| o.variance = false)),
+            "  EPS_PROP         [proportional] = 0.150000  (CV% = 15.0)  SE = 0.010000\n"
+        );
+        assert_eq!(
+            format_sigma_row(add, off(|o| o.additive_sd = false)),
+            "  EPS_ADD [FIX]    [additive]     = 0.800000  (var = 0.640000)  SE = ---\n"
+        );
+        assert_eq!(
+            format_sigma_row(sd, off(|o| o.init_as_sd = false)),
+            "  PROP_SD          [proportional] = 0.100000  (var = 0.010000, CV% = 10.0)  SE = 0.020000\n"
+        );
     }
 
     /// #1884 review finding 2: the SIGMA rows, frozen from what

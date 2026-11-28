@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use ferx_core::io::output::format_summary;
+use ferx_core::io::output::{format_sigma_row, format_summary, SigmaRow, SigmaRowsOptions};
 use ferx_core::parser::model_parser::parse_full_model;
 use ferx_core::types::{FitOptions, FitResult};
 use ferx_core::{fit, read_nonmem_csv};
@@ -66,6 +66,39 @@ fn log_scale_sigma_prints_the_exact_log_normal_cv() {
     assert_eq!(ltbs.sigma_log_scale, vec![true]);
     let row = sigma_row(&ltbs, "S");
     assert!(row.contains("= 0.500000  (CV% = 53.3)  SE ="), "{row}");
+
+    // The `(sd)` twin: the same σ declared as an SD prints the same console row;
+    // only the R-layout `[initial specified as SD]` note tells them apart.
+    let sd = eval_only("log(DV) ~ additive(S)", "  sigma S ~ 0.5 (sd)\n");
+    assert_eq!((sd.sigma.clone(), sd.sigma_log_scale.clone()), (vec![0.5], vec![true]));
+    assert_eq!(
+        (ltbs.sigma_init_as_sd.clone(), sd.sigma_init_as_sd.clone()),
+        (vec![false], vec![true])
+    );
+    assert_eq!(sigma_row(&sd, "S"), sigma_row(&ltbs, "S"));
+    let r_row = |r: &FitResult| {
+        let row = SigmaRow {
+            name: "S",
+            value: r.sigma[0],
+            sigma_type: r.sigma_types.first().copied(),
+            log_scale: r.sigma_log_scale[0],
+            fixed: false,
+            se: None,
+            init_as_sd: r.sigma_init_as_sd[0],
+        };
+        let opts = SigmaRowsOptions {
+            type_tag: true,
+            variance: true,
+            additive_sd: true,
+            init_as_sd: true,
+            name_width: 16,
+        };
+        format_sigma_row(&row, opts)
+    };
+    let body = "  S                [additive]     = 0.500000  \
+                (SD = 0.5000, var = 0.250000, CV% = 53.3)  SE = N/A";
+    assert_eq!(r_row(&ltbs), format!("{body}\n"));
+    assert_eq!(r_row(&sd), format!("{body}  [initial specified as SD]\n"));
 
     // The natural-scale twin: an additive σ in DV units, no CV%.
     let natural = eval_only("DV ~ additive(S)", "  sigma S ~ 0.25\n");

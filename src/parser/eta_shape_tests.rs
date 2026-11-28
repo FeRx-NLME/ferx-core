@@ -290,7 +290,9 @@ fn empty_parentheses_declare_the_shape_theta() {
 
 /// A shaped ETA is labelled `Custom` (#1714): `exp(h(η))` is not log-normal,
 /// so no CV% is printed for it until the shape-aware report lands. Both
-/// spellings, and the unshaped ETA beside it keeps its label.
+/// spellings, log-normal and additive (`TV + h(η)` is not additive either, so
+/// the additive CV%-at-θ of #3236 never reaches it), and the unshaped ETA beside
+/// it keeps its label.
 #[test]
 fn a_shaped_eta_is_labelled_custom() {
     for m in [
@@ -298,6 +300,12 @@ fn a_shaped_eta_is_labelled_custom() {
         shaped(
             "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)",
             "[eta_shape]\n  ETA_CL ~ boxcox(L)\n",
+        )
+        .unwrap(),
+        shaped("  CL = TVCL + boxcox(ETA_CL, L)\n  V = TVV * exp(ETA_V)", "").unwrap(),
+        shaped(
+            "  CL = TVCL + ETA_CL\n  V = TVV * exp(ETA_V)",
+            "[eta_shape]\n  ETA_CL ~ tdist(NU)\n",
         )
         .unwrap(),
     ] {
