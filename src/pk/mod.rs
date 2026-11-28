@@ -567,13 +567,13 @@ pub fn apply_scaling(
     if matches!(model.scaling, ScalingSpec::None) {
         return;
     }
-    let scales = obs_scale_divisors(model, subject, theta, eta);
+    let scales = obs_scale_divisors(model, subject, theta, eta, 0..subject.obs_cmts.len());
     for (i, pred) in preds.iter_mut().enumerate() {
         *pred = divide_by_obs_scale(*pred, scales.get(i).copied().unwrap_or(f64::NAN));
     }
 }
 
-/// The `[scaling]` Form A/B divisor of each observation, evaluated as NONMEM's `S2 = V`
+/// The `[scaling]` Form A/B divisor of each observation in `obs`, evaluated as NONMEM's `S2 = V`
 /// reads `V`: at that record's own covariates and `TIME` (#3248; it was a baseline `t = 0`
 /// snapshot for the whole subject). One `pk_param_fn` evaluation serves consecutive
 /// observations with the same inputs ([`RecordParamMemo`]), so a subject-static subject still
@@ -582,19 +582,19 @@ pub fn apply_scaling(
 /// [`ScalingSpec::build_obs_scale_array`]).
 pub(crate) fn obs_scale_divisors(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+    obs: impl Iterator<Item = usize>,
 ) -> Vec<f64> {
     let mut memo = RecordParamMemo::new(model);
-    (0..subject.obs_cmts.len())
-        .map(|j| {
-            let (cov, t) = (subject.obs_cov(j), subject.param_time_obs(j));
-            let pk = if model.scaling.needs_pk_eval() {
-                memo.get_ref(0, cov, t, || (model.pk_param_fn)(theta, eta, cov, t))
-            } else {
-                &DEFAULT_PK
-            };
-            model.scaling.scale_for_cmt(theta, eta, cov, pk, subject.obs_cmts[j])
-        })
-        .collect()
+    obs.map(|j| {
+        let (cov, t) = (subject.obs_cov(j), subject.param_time_obs(j));
+        let pk = if model.scaling.needs_pk_eval() {
+            memo.get_ref(0, cov, t, || (model.pk_param_fn)(theta, eta, cov, t))
+        } else {
+            &DEFAULT_PK
+        };
+        model.scaling.scale_for_cmt(theta, eta, cov, pk, subject.obs_cmts[j])
+    })
+    .collect()
 }
 
 /// The `[scaling]` divisor for an observation on `cmt` at the `(cov, time)` record inputs:
@@ -1770,19 +1770,19 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
         } else {
             // Every observation is owned by exactly one group, so no κ=0 base pass is
             // needed (#769).
-            let raw = preds.clone();
+            // Each group divides only its own observations, so a TV-covariate subject
+            // evaluates one divisor per observation, not one per (group, observation).
             for (occ_id, obs_indices) in layout.groups() {
-                // Dose-only occasions own no observations, so their scaling pass
-                // would write nothing — skip the redundant full `apply_scaling`
-                // (+ clone) rather than compute and discard it.
-                if obs_indices.is_empty() {
-                    continue;
-                }
                 let combined = combined_for(*occ_id);
-                let mut scaled = raw.clone();
-                apply_scaling(model, subject, theta, &combined, &mut scaled);
-                for &j in obs_indices {
-                    preds[j] = scaled[j];
+                let scales = obs_scale_divisors(
+                    model,
+                    subject,
+                    theta,
+                    &combined,
+                    obs_indices.iter().copied(),
+                );
+                for (&j, s) in obs_indices.iter().zip(scales) {
+                    preds[j] = divide_by_obs_scale(preds[j], s);
                 }
             }
         }
@@ -4528,7 +4528,7 @@ mod tests {
         let s = wt_subject(true);
         let (theta, eta) = ([4.0, 30.0, 1.2], [0.1, -0.2]);
         let model = ode_wt_on_v("TVV * (WT/70) * exp(ETA_V)", "obs_scale = V");
-        let div = obs_scale_divisors(&model, &s, &theta, &eta);
+        let div = obs_scale_divisors(&model, &s, &theta, &eta, 0..10);
         for (j, &d) in div.iter().enumerate() {
             let v = (model.pk_param_fn)(&theta, &eta, s.obs_cov(j), s.param_time_obs(j)).v();
             assert_eq!(d, v, "obs {j}: the divisor is V at the record's WT");
@@ -4549,7 +4549,7 @@ mod tests {
         assert!(worst < 1e-15, "Form B vs Form C {worst:.3e}");
         // A covariate the expression reads directly is the record's too.
         let direct = ode_wt_on_v("TVV * exp(ETA_V)", "obs_scale = WT");
-        let div = obs_scale_divisors(&direct, &s, &theta, &eta);
+        let div = obs_scale_divisors(&direct, &s, &theta, &eta, 0..10);
         let wts: Vec<f64> = (0..10).map(|j| 52.0 + 3.0 * j as f64).collect();
         assert_eq!(div, wts, "obs_scale = WT divides by each record's WT");
     }
@@ -4564,7 +4564,7 @@ mod tests {
         s.obs_raw_times = s.obs_times.iter().map(|t| t + 100.0).collect();
         let (theta, eta) = ([4.0, 30.0, 1.2], [0.1, -0.2]);
         let model = ode_wt_on_v("TVV * (1 + 0.01 * TIME) * exp(ETA_V)", "obs_scale = V");
-        let div = obs_scale_divisors(&model, &s, &theta, &eta);
+        let div = obs_scale_divisors(&model, &s, &theta, &eta, 0..10);
         for (j, &d) in div.iter().enumerate() {
             let want = 30.0 * (1.0 + 0.01 * (s.obs_times[j] + 100.0)) * (-0.2f64).exp();
             assert!((d - want).abs() < 1e-12 * want, "obs {j}: {d} vs V(TIME = t_obs) {want}");

@@ -232,7 +232,9 @@ pub(crate) use simulate::{correlated_residual_draw, draw_correlations, SimClasse
 ///
 /// Production code routes through [`pk::compute_predictions_with_tv`] (the
 /// TV-covariate-aware dispatcher) instead; this baseline-only helper now only
-/// backs the TV-vs-no-TV gap assertions in the regression tests.
+/// backs the TV-vs-no-TV gap assertions in the regression tests. Its `[scaling]` step
+/// is `apply_scaling`, per observation since #3248, so only the structural part is
+/// baseline.
 #[cfg(test)]
 pub(crate) fn model_preds(
     model: &CompiledModel, subject: &Subject, pk_params: &PkParams, theta: &[f64], eta: &[f64],

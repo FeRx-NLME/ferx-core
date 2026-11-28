@@ -1323,9 +1323,9 @@ fn model_2cpt_covmodel(kernel: &str, relations: &str) -> CompiledModel {
 ///
 /// Engines: the closed side is the walk (`absorption_walk_predictions`, called directly);
 /// the other is `compute_predictions_with_tv` on the twin, an ODE model. η = 0, static
-/// covariates away from every centre (`WT = 52` vs 70, `SEX = 1` vs ref 0) — static, baseline
-/// included, because the twin's `obs_scale = V1` is a baseline snapshot (`apply_scaling`), so
-/// a time-varying covariate on V1 is a separate disagreement — and three doses
+/// covariates away from every centre (`WT = 52` vs 70, `SEX = 1` vs ref 0) — static, so this
+/// case is about the covariate model alone (a time-varying V1 is
+/// `the_twin_divides_by_v1_at_each_records_covariates`, #3248) — and three doses
 /// 12 h apart observed to 48 h, so every observation after the first dose carries residual
 /// drug. Each relation set is its own case — CL alone (seen in trough and AUC), V1 alone
 /// (seen only in the shape and the peak), and both plus a categorical on CL — so a double

@@ -121,10 +121,10 @@ differences. Covariate changes carried by EVID=2 records between observations ar
 supported, as are combinations with EVID 3/4 resets, **steady-state dosing**, a
 **constant `obs_scale` divisor**, and **inter-occasion variability (IOV)** (the
 covariate and κ both switch the individual parameters across occasions, including
-subject-static expression `obs_scale` divisors since #590). A non-IOV **ODE** model
+expression `obs_scale` divisors since #590, evaluated per observation since #3248). A non-IOV **ODE** model
 with time-varying covariates now also stays analytic when combined with an
 **expression-based output scaling** (`obs_scale = <expr>`, applied as a
-subject-static post-walk quotient), an **`EVID=2` covariate-only breakpoint**, or
+post-walk quotient at each observation's own record, #3248), an **`EVID=2` covariate-only breakpoint**, or
 **`init(...)` initial conditions** (seeded at the subject's first-record covariate
 snapshot, all since #486) — including when `init(...)` is combined with an
 **EVID 3/4 reset**. Time-varying covariates with **dose lagtime** on the

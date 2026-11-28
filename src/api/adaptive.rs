@@ -1433,23 +1433,16 @@ where
 
                     // `[scaling]` Form A/B divides the model's readout (#2129): a monitor that
                     // reads it (no `observe` expression) gets the divisor of its compartment,
-                    // evaluated at the subject's baseline covariates and `t = 0` (the monitor reads a
-                    // compartment, not a record; unchanged by #3248), under the η the driver
+                    // at the covariate row and written `TIME` the driver reads it at, as an
+                    // observation row on that record divides by (#3248), under the η the driver
                     // hands the readout (the decision window's `[η | κ]` under IOV).
                     let has_obs_scale = !matches!(model.scaling, crate::types::ScalingSpec::None);
                     let monitor_scales: Vec<_> = monitors
                         .iter()
                         .map(|am| {
                             let cmt = am.spec.cmt;
-                            move |eta: &[f64]| {
-                                crate::pk::obs_scale_at(
-                                    model,
-                                    &params.theta,
-                                    eta,
-                                    &subject.covariates,
-                                    0.0,
-                                    cmt,
-                                )
+                            move |eta: &[f64], cov: &HashMap<String, f64>, t: f64| {
+                                crate::pk::obs_scale_at(model, &params.theta, eta, cov, t, cmt)
                             }
                         })
                         .collect();
@@ -1460,7 +1453,7 @@ where
                             spec: am.spec,
                             observe: am.observe,
                             obs_scale: (has_obs_scale && am.observe.is_none())
-                                .then_some(scale as &dyn Fn(&[f64]) -> f64),
+                                .then_some(scale as &crate::sim::adaptive::MonitorScale<'_>),
                         })
                         .collect();
                     let monitors = subject_monitors.as_slice();

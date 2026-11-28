@@ -530,7 +530,7 @@ switch and 1-cpt oral), `iov_time_builtin_provider_matches_fd_of_predict_iov`
 `ode_time_builtin_provider_matches_fd_of_production` (non-IOV ODE), and
 `ode_iov_time_builtin_provider_matches_fd_of_predict_iov` (ODE IOV) — including in
 combination with an η-dependent `ExpressionScale` obs_scale (the event-driven walk
-now applies the subject-static scale quotient post-walk). A direct
+now applies the scale quotient post-walk, per observation since #3248). A direct
 `pk(...=TIME)` structural mapping is served analytically too: the parser desugars
 the mapped slot into a hidden individual parameter (`__ferx_pktime_*`), so it is
 exactly the explicit `[individual_parameters]` form and rides the same per-event

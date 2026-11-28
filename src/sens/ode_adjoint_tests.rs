@@ -2995,8 +2995,10 @@ fn tv_v_scale_subject(model: &CompiledModel) -> Subject {
     };
     s.observations =
         preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.12 * (1.7 * j as f64).sin())).collect();
-    let div = crate::pk::obs_scale_divisors(model, &s, theta, &[0.1, -0.05]);
-    assert!(div[8] / div[0] > 2.0, "the divisor must move: {div:?}");
+    // The divisor of the model the subject is served on (a transit twin's `obs_scale`).
+    let route = crate::pk::effective_model_for_eval(model, &s, theta, &[0.1, -0.05]);
+    let div = crate::pk::obs_scale_divisors(route, &s, theta, &[0.1, -0.05], 0..times.len());
+    assert!(div[8] / div[0] > 1.4, "the divisor must move: {div:?}");
     let p = model.default_params.clone();
     let stacked = ebe_for(model, &s, &p, 1e-11, true);
     assert!(
@@ -3038,6 +3040,33 @@ fn time_varying_obs_scale_matches_reconverged_fd_on_every_recorder() {
     }
     // Every cell reports, so a mutation shows which recorder it reaches.
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// #3248: a closed-form transit subject the router sends to its ODE twin (flip-flop:
+/// `ktr = 4/40 = 0.1 < ke ≈ 0.13`) is recorded on the twin, whose `obs_scale = V` the plan
+/// divides by per observation too. `V ∝ WT` as in [`tv_v_scale_src`]; the route is asserted.
+///
+/// Regression: the ODE event walk's scale put back on observation 0's parameters (the
+/// `record_ode` mutation that reddens `ode = true, iov = false` above) reddens this one.
+#[test]
+fn time_varying_obs_scale_on_the_transit_twin_matches_reconverged_fd() {
+    let model = parse_model_string(
+        "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+         theta TVMTT(40.0, 1.0, 200.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.06\n  \
+         sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+         V = TVV * (WT/70) * exp(ETA_V)\n  NTR = 3\n  MTT = TVMTT\n[structural_model]\n  \
+         pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)\n[error_model]\n  \
+         DV ~ proportional(PROP_ERR)\n[fit_options]\n  ode_reltol = 1e-12\n  ode_abstol = 1e-14\n",
+    )
+    .unwrap();
+    let s = tv_v_scale_subject(&model);
+    let theta = &model.default_params.theta;
+    let route = crate::pk::effective_model_for_eval(&model, &s, theta, &[0.1, -0.05]);
+    assert!(!std::ptr::eq(route, &model), "the subject must be on the twin");
+    let worst = fd_oracle(&model, &s, true);
+    println!("#3248 transit twin: adjoint vs reconverged FD {worst:.2e}");
+    // Measured 4.5e-9 (macOS arm64), the Richardson floor; ~10x headroom.
+    assert!(worst < 5e-8, "transit twin: {worst:.2e}");
 }
 
 /// Regression (`warfarin_bloq` fit diverged): a fit arms M3 through the call-scoped

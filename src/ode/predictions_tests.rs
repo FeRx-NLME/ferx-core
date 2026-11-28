@@ -971,11 +971,11 @@ fn adaptive_window_auc_is_in_observation_units() {
     let decisions = [0.0, 24.0, 48.0];
     let eta = [0.3];
     let seen = std::cell::RefCell::new(Vec::<Vec<f64>>::new());
-    let four = |e: &[f64]| {
+    let four = |e: &[f64], _: &HashMap<String, f64>, _: f64| {
         seen.borrow_mut().push(e.to_vec());
         4.0
     };
-    let run_with = |obs_scale: Option<&dyn Fn(&[f64]) -> f64>| {
+    let run_with = |obs_scale: Option<&crate::sim::adaptive::MonitorScale<'_>>| {
         let spec = MonitorSpec::new("A", 1, ObserveMode::Ipred);
         let mons = vec![AdaptiveMonitor { spec: &spec, observe: None, obs_scale }];
         let mut decide = |_: &ControllerCtx| ControllerDecision {
