@@ -723,8 +723,8 @@ pub fn run_foce_gn(
         // `gn_hybrid` is exempt: at `maxiter ≥ 1` its FOCEI polish re-optimises
         // from here and recovers the optimum. At `maxiter = 0` there is no polish
         // (#3261) and the run is an evaluation, unconverged by request, so the
-        // exemption still holds; pure `gn` warns there (not measured). A hand-written `method = [gn, focei]` chain
-        // earns the same exemption, but this function cannot see it — `api::fit`
+        // exemption still holds; pure `gn` warns there (not measured). A
+        // hand-written `method = [gn, focei]` chain earns the same exemption, but this function cannot see it — `api::fit`
         // blanks `stage_opts.methods` per stage — so that case is suppressed by
         // name in `fit_inner` via [`GN_ZERO_ETA_NONCONVERGENCE_WARNING`].
         // `ferx check` flags the same combination up front as
