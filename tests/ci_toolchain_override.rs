@@ -100,13 +100,15 @@ fn every_toolchain_job_overrides_rust_toolchain_toml() {
 }
 
 /// The literal channels a `run:` script names: `RUSTUP_TOOLCHAIN=<x>` (an export to
-/// `$GITHUB_ENV`, or an inline env) and `cargo +<x>`. A computed value (`$toolchain`,
-/// `${…}`) is not a literal and is skipped: it cannot be checked statically.
+/// `$GITHUB_ENV`, an `export`, or an inline env; `<x>` bare or in one pair of quotes),
+/// `cargo +<x>` and `rustup run <x>`. A computed value (`$toolchain`, `${…}`) is not a
+/// literal and is skipped: it cannot be checked statically.
 fn literal_channels_in_run(run: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for marker in ["RUSTUP_TOOLCHAIN=", "cargo +"] {
+    for marker in ["RUSTUP_TOOLCHAIN=", "cargo +", "rustup run "] {
         for (at, _) in run.match_indices(marker) {
             let rest = &run[at + marker.len()..];
+            let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
             let value: String =
                 rest.chars().take_while(|c| !c.is_whitespace() && !"\"'`;)".contains(*c)).collect();
             if !value.is_empty() && !value.starts_with('$') {
@@ -187,10 +189,17 @@ fn literal_channels_in_run_reads_literals_and_skips_computed_values() {
     );
     assert_eq!(literal_channels_in_run("RUSTUP_TOOLCHAIN=beta cargo test"), ["beta"]);
     assert_eq!(literal_channels_in_run("cargo +nightly-2026-05-29 doc"), ["nightly-2026-05-29"]);
+    assert_eq!(
+        literal_channels_in_run("export RUSTUP_TOOLCHAIN=\"nightly\"; cargo b"),
+        ["nightly"]
+    );
+    assert_eq!(literal_channels_in_run("RUSTUP_TOOLCHAIN='beta' cargo build"), ["beta"]);
+    assert_eq!(literal_channels_in_run("rustup run nightly cargo build"), ["nightly"]);
     // The negative side: `public-api`'s computed export, and scripts naming no channel.
     assert!(literal_channels_in_run("echo \"RUSTUP_TOOLCHAIN=$toolchain\" >> \"$GITHUB_ENV\"")
         .is_empty());
     assert!(literal_channels_in_run("echo \"RUSTUP_TOOLCHAIN=${t}\"").is_empty());
+    assert!(literal_channels_in_run("RUSTUP_TOOLCHAIN=\"$toolchain\" cargo doc").is_empty());
     assert!(literal_channels_in_run("cargo test --workspace").is_empty());
 }
 

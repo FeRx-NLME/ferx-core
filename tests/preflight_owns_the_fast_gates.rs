@@ -752,9 +752,10 @@ fn load_bearing_flags_and_feature_coverage_survive_in_the_command_list() {
     // alone PRINTS 819 warn-level clippy findings — 272 `field_reassign_with_default`, 74
     // `too_many_arguments`, 67 `type_complexity`, … — and CI installs the current stable
     // every run, whose lint set grows with each release, so denying the whole moving
-    // surface would redden PRs on lints that did not exist when they were opened. (Count printed diagnostics, not cargo's per-unit counters:
-    // those read 356 for `lib` and 579 for `lib test`, and 354 of the second is the first
-    // counted again, so adding them overstates the total by a third.)
+    // surface would redden PRs on lints that did not exist when they were opened. (Count
+    // printed diagnostics, not cargo's per-unit counters: those read 356 for `lib` and
+    // 579 for `lib test`, and 354 of the second is the first counted again, so adding them
+    // overstates the total by a third.)
     //
     // `unused` is smaller on that count and SLOWER, not still. Measured with
     // `rustc -W help`: the group holds 23 lints on `stable` and on `nightly-2026-05-29`,
