@@ -12638,8 +12638,8 @@ fn a_dose_only_iov_count_subject_gets_the_exact_outer_gradient() {
     for interaction in [true, false] {
         let worst = fd_oracle(&model, &s, interaction);
         eprintln!("dose-only IOV count subject, interaction={interaction}: worst {worst:.2e}");
-        // Measured worst 1.18e-12 (macOS, both interactions: the FD noise on the two Ω
-        // axes the count rows never read); ~85× headroom for the oracle's platform drift.
-        assert!(worst < 1e-10, "interaction={interaction}: worst {worst:.2e}");
+        // Measured worst 1.18e-12 on Linux x86_64 and macOS arm64 alike, both interactions:
+        // the FD noise on the two Ω axes the count rows never read. About 10× headroom.
+        assert!(worst < 1e-11, "interaction={interaction}: worst {worst:.2e}");
     }
 }
