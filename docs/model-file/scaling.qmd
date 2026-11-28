@@ -83,9 +83,9 @@ Expressions may reference:
 - etas (e.g. `ETA_CL`),
 - covariates (e.g. `WT`, `CR`),
 - individual parameters declared in `[individual_parameters]` (e.g.
-  `V`, `CL`) — these are resolved from a subject-static evaluation of
-  `pk_param_fn` at scale-evaluation time, so `obs_scale = 1000 / V`
-  uses the per-subject V (typical value times the EBE eta). On a
+  `V`, `CL`) — these are evaluated at each observation's own record, so
+  `obs_scale = 1000 / V` uses that subject's V (typical value times the
+  EBE eta) at that observation's covariates. On a
   built-in `pk <model>(...)` block, referencing the same name bound to
   its `v`/`v1` role divides by that volume a second time — see the note
   above. On a `pk <model>(...)` block, a parameter **no** `pk(...)` role
@@ -95,15 +95,23 @@ Expressions may reference:
   `y = …` and `[initial_conditions]`; more distinct such parameters than
   the model leaves free is a parse error (inline the expression instead).
 
-The scale is evaluated **once per subject** with subject-level
-covariates (matching the no-TV path). Time-varying covariate support for
-expression scales is a Phase 1.5 follow-up.
+The scale is evaluated **per observation**, at that record's covariates and
+time, as NONMEM's `S2 = V` reads `V` on the current record. With a time-varying
+covariate on `V` (`V = TVV * WT/70`, `WT` changing between visits), each
+observation is divided by `V` at its own `WT`. Until
+[#3248](https://github.com/FeRx-NLME/ferx-core/issues/3248) the scale was
+evaluated once per subject at the baseline covariates and `t = 0`, so every
+later observation was divided by the baseline `V`. A subject whose covariates do
+not change is divided by exactly what it was before. The NONMEM anchor
+`nonmem_anchor/obs_scale_tv_wt.ctl` (WT doubling over the profile, `S5 = V1`)
+matches on the plain `[odes]` route, and on both routes of a closed-form
+transit model (the walk and its ODE twin).
 
-Because the divisor is subject-static, `obs_scale` **cannot reference the
-`TIME` built-in** (or its `T` alias): it is evaluated once, at `t = 0`, and the
-result divides every observation, so a `TIME` reference would always read `0`.
-The parser rejects it and points you at Form C, where the readout is evaluated
-per observation and `TIME` resolves to each row's own time.
+An individual parameter that reads the `TIME` built-in is evaluated at the
+observation's time, so `V = TVV * (1 + K * TIME)` with `obs_scale = V` divides each
+observation by `V` at that observation's `TIME`. `obs_scale` itself still
+**cannot reference `TIME`** (or its `T` alias): the parser rejects it and points
+you at Form C, where `TIME` in the readout resolves to each row's own time.
 
 ## Form C — explicit output expression
 
@@ -141,7 +149,7 @@ The right-hand side may reference state names (`depot`, `central`),
 individual parameters (`CL`, `V`, `KA`), thetas (`TVCL`), etas
 (`ETA_CL`), and covariates (`WT`). All five name classes are looked up
 at evaluation time — states from the ODE solver, individual parameters
-from the subject-static `pk_param_fn`, and thetas/etas/covariates from
+at the observation's own record, and thetas/etas/covariates from
 the values supplied by the caller.
 
 ### Signed readouts (since #1020)

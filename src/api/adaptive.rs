@@ -1433,7 +1433,8 @@ where
 
                     // `[scaling]` Form A/B divides the model's readout (#2129): a monitor that
                     // reads it (no `observe` expression) gets the divisor of its compartment,
-                    // evaluated per subject as `apply_scaling` does, under the η the driver
+                    // evaluated at the subject's baseline covariates and `t = 0` (the monitor reads a
+                    // compartment, not a record; unchanged by #3248), under the η the driver
                     // hands the readout (the decision window's `[η | κ]` under IOV).
                     let has_obs_scale = !matches!(model.scaling, crate::types::ScalingSpec::None);
                     let monitor_scales: Vec<_> = monitors
@@ -1441,13 +1442,14 @@ where
                         .map(|am| {
                             let cmt = am.spec.cmt;
                             move |eta: &[f64]| {
-                                crate::pk::obs_scale_divisors(
+                                crate::pk::obs_scale_at(
                                     model,
-                                    subject,
                                     &params.theta,
                                     eta,
-                                    &[cmt],
-                                )[0]
+                                    &subject.covariates,
+                                    0.0,
+                                    cmt,
+                                )
                             }
                         })
                         .collect();
@@ -1755,13 +1757,14 @@ pub(crate) fn adaptive_rows_to_model_scale(
             for (j, pred) in preds.iter_mut().enumerate() {
                 let eta_j = crate::pk::occasion_of(decision_times, subject.obs_times[j])
                     .map_or(eta_slice, |g| eo[g].as_slice());
-                let scale = crate::pk::obs_scale_divisors(
+                let scale = crate::pk::obs_scale_at(
                     model,
-                    subject,
                     theta,
                     eta_j,
-                    &subject.obs_cmts[j..=j],
-                )[0];
+                    subject.obs_cov(j),
+                    subject.param_time_obs(j),
+                    subject.obs_cmts[j],
+                );
                 *pred = crate::pk::divide_by_obs_scale(*pred, scale);
             }
         }

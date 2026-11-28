@@ -15107,7 +15107,7 @@ fn test_scaling_intermediate_keeps_the_analytic_readout_path() {
     }
 }
 
-/// `obs_scale` is a subject-static divisor, so a `TIME` reference in it is
+/// An `obs_scale` expression is handed no time, so a `TIME` reference in it is
 /// rejected (#1028). Routing that reference through an intermediate must not
 /// launder it — the inlining happens before the check.
 #[test]
@@ -15115,7 +15115,7 @@ fn test_scaling_intermediate_cannot_smuggle_time_into_obs_scale() {
     let src = analytical_model_with_scaling(Some("  K = 1 + TIME\n  obs_scale = K\n"));
     let err = parse_model_string(&src).expect_err("TIME in obs_scale must be rejected");
     assert!(
-        err.contains("subject-static divisor"),
+        err.contains("has no `TIME` of its own"),
         "expected the obs_scale TIME rejection, got: {}",
         err
     );
@@ -16320,9 +16320,8 @@ fn scaling_obs_scale_indiv_param_is_not_a_covariate() {
     );
 }
 
-/// `obs_scale` is a subject-static divisor — `apply_scaling` evaluates it once per
-/// subject at t = 0 and divides the whole prediction vector by the result — so a
-/// `TIME` reference in it would always read the t=0 value. Reject it (naming Form C
+/// An `obs_scale` expression is evaluated per observation (#3248) but handed no time,
+/// so a `TIME` reference in it would always read the t=0 default. Reject it (naming Form C
 /// as the place for a time-dependent readout) rather than serve the silent
 /// collapse. Both spellings of the built-in are caught.
 #[test]
@@ -16332,9 +16331,12 @@ fn scaling_obs_scale_rejects_the_time_builtin() {
         let err =
             parse_model_string(&src).expect_err("obs_scale referencing TIME must be rejected");
         assert!(
-            err.contains("subject-static") && err.contains("y = <expr>"),
-            "error for `{expr}` must explain the subject-static divisor and point at \
-             Form C, got: {err}"
+            err.contains("no `TIME` of its own")
+                && err.contains("individual parameter the scale reads")
+                && err.contains("y = <expr>")
+                && !err.contains("subject-static"),
+            "error for `{expr}` must say the expression has no TIME, point at an individual \
+             parameter and at Form C, and not call the divisor subject-static (#3248), got: {err}"
         );
     }
 }

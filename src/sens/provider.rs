@@ -852,7 +852,7 @@ pub(crate) fn tvcov_analytical_supported(model: &CompiledModel) -> bool {
         return false;
     }
     // Output scaling: `None` / constant `ScalarScale` (a uniform per-jet divisor), or an
-    // η-dependent `ExpressionScale` whose subject-static quotient is applied post-walk by
+    // η-dependent `ExpressionScale` whose per-observation quotient is applied post-walk by
     // the adjoint's `closed_form_finish` (the same output stage the dose-superposition path
     // uses, #486 — closes the TV-cov + expression-scale gap). `scaling_supported` bounds the
     // scale program to the dispatch table; `PerCmt` is still not walk-served. LTBS is now admitted

@@ -2936,6 +2936,110 @@ fn expression_scale_on_the_closed_form_engine_matches_reconverged_fd() {
     assert!(worst < 1e-6, "worst relative difference {worst:.2e}");
 }
 
+// ---- per-observation `obs_scale` under a time-varying V (#3248) -----------------------
+
+/// A one-compartment oral model with `V ∝ WT` and `[scaling] obs_scale = V * WT / 700`, so
+/// the divisor reads a time-varying covariate both through an individual parameter and
+/// directly: the ODE form (`ode`) or the closed form, with a κ on CL and V (`iov`) or not.
+fn tv_v_scale_src(ode: bool, iov: bool) -> String {
+    let (k, kcl, kv, iov_opt) = if iov {
+        (
+            "  kappa KAPPA_CL ~ 0.03\n  kappa KAPPA_V ~ 0.02\n",
+            " + KAPPA_CL",
+            " + KAPPA_V",
+            "[fit_options]\n  iov_column = OCC\n",
+        )
+    } else {
+        ("", "", "", "")
+    };
+    let structural = if ode {
+        "  ode(obs_cmt=central, states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  \
+         d/dt(central) = KA * depot - (CL/V) * central\n"
+    } else {
+        "  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n"
+    };
+    format!(
+        "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+         theta TVKA(1.2, 0.05, 20.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.06\n{k}  \
+         sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL{kcl})\n  \
+         V = TVV * (WT/70) * exp(ETA_V{kv})\n  KA = TVKA\n[structural_model]\n{structural}\
+         [scaling]\n  obs_scale = V * WT / 700\n[error_model]\n  DV ~ proportional(PROP_ERR)\n\
+         {iov_opt}"
+    )
+}
+
+/// [`iov_subject`]'s design (three doses 12 h apart, nine observations, three occasions under
+/// IOV) with `WT = 52 + 3j` on observation `j` and 52/58/70 on the doses, observed at the
+/// reference η (and κ), perturbed. Asserts the subject is served by the adjoint and that its
+/// divisor moves between records (the straddle the baseline snapshot cannot see).
+fn tv_v_scale_subject(model: &CompiledModel) -> Subject {
+    let times = [1.0, 4.0, 10.0, 13.0, 16.0, 22.0, 25.0, 28.0, 34.0];
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(24.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let w = |v: f64| HashMap::from([("WT".to_string(), v)]);
+    let mut s = subject_shell(doses, &times);
+    s.covariates = w(52.0);
+    s.dose_covariates = vec![w(52.0), w(58.0), w(70.0)];
+    s.obs_covariates = (0..times.len()).map(|j| w(52.0 + 3.0 * j as f64)).collect();
+    let theta = &model.default_params.theta;
+    let preds = if model.n_kappa > 0 {
+        s.occasions = vec![1, 1, 1, 2, 2, 2, 3, 3, 3];
+        s.dose_occasions = vec![1, 2, 3];
+        let kappas = vec![vec![0.1, -0.05], vec![-0.08, 0.04], vec![0.05, 0.06]];
+        crate::pk::predict_iov(model, &s, theta, &[0.1, -0.05], &kappas)
+    } else {
+        crate::pk::compute_predictions_with_tv(model, &s, theta, &[0.1, -0.05])
+    };
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.12 * (1.7 * j as f64).sin())).collect();
+    let div = crate::pk::obs_scale_divisors(model, &s, theta, &[0.1, -0.05]);
+    assert!(div[8] / div[0] > 2.0, "the divisor must move: {div:?}");
+    let p = model.default_params.clone();
+    let stacked = ebe_for(model, &s, &p, 1e-11, true);
+    assert!(
+        subject_adjoint_packed_gradient(model, &s, &p, &pack_params(&p), stacked.as_slice(), true)
+            .is_some(),
+        "the adjoint must serve the fixture"
+    );
+    s
+}
+
+/// #3248: the adjoint plan divides each observation by its own record's `obs_scale` — the
+/// taped parameters and covariates of that record — as production's per-observation
+/// `obs_scale_divisors` does, on every recorder whose divisor moved: the ODE event walk
+/// (`record_ode`), the ODE IOV walk (`record_ode_iov`), and the closed-form event engine
+/// (`record_analytic_events`) without and with IOV. Each case dies alone when its recorder's
+/// scale is put back on the subject-static baseline snapshot (the value path, per
+/// observation, then disagrees with the plan).
+#[test]
+fn time_varying_obs_scale_matches_reconverged_fd_on_every_recorder() {
+    // `(ode, iov, bound)`. Measured worst, Linux x86_64 (macOS arm64): 1.2e-9, 1.6e-7, 1.3e-9 (8.8e-10),
+    // 3.4e-12 (4.1e-12), the
+    // Richardson FD floor of each engine; ~10x headroom. All four cells cost 1.6 s together.
+    let cases =
+        [(true, false, 1.5e-8), (true, true, 2e-6), (false, false, 1e-8), (false, true, 5e-11)];
+    let mut failed = Vec::new();
+    for (ode, iov, bound) in oracle_cells(cases.to_vec(), &[0, 1, 2, 3]) {
+        let mut model = parse_model_string(&tv_v_scale_src(ode, iov)).unwrap();
+        if ode {
+            model = tight(model);
+        }
+        assert!(matches!(model.scaling, crate::types::ScalingSpec::ExpressionScale { .. }));
+        assert_eq!(model.ode_spec.is_some(), ode);
+        let s = tv_v_scale_subject(&model);
+        let worst = fd_oracle(&model, &s, true);
+        println!("#3248 ode = {ode}, iov = {iov}: adjoint vs reconverged FD {worst:.2e}");
+        if !(worst < bound) {
+            failed.push(format!("ode = {ode}, iov = {iov}: {worst:.2e}"));
+        }
+    }
+    // Every cell reports, so a mutation shows which recorder it reaches.
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
 /// Regression (`warfarin_bloq` fit diverged): a fit arms M3 through the call-scoped
 /// `bloq_in_force` override, with `model.bloq_method` left at its default. The kernel must
 /// score the censored rows as the objective does.

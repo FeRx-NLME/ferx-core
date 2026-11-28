@@ -99,8 +99,8 @@ pub(crate) fn ode_walk_model_scope(model: &CompiledModel) -> bool {
     // constant `ScalarScale` divisor (`f/k`), and the LTBS log (`ln f`). An η-dependent
     // `ExpressionScale` divisor (`obs_scale = expr(θ,η)`) is ALSO analytic (#486): applied post-walk
     // on the tape via the adjoint's `apply_expression_scale` (quotient rule) on the static AND the
-    // event-driven walk (the scale is subject-static even under TV covariates: production
-    // `apply_scaling` reads `subject.covariates`, not a per-event snapshot). Under LTBS the readout
+    // event-driven walk (each observation at its own record's parameters and covariates, as
+    // production's `obs_scale_divisors`, #3248). Under LTBS the readout
     // defers its log to that quotient (`apply_output_transform`), reproducing production's
     // scale-then-log `ln(f/s)`. Both compose with a Form-C readout (`y = state/V`). Allowlist (not
     // denylist), so a future scaling variant can only *narrow* the analytic scope. (ODE models have no
@@ -455,16 +455,15 @@ fn event_walk_scope(model: &CompiledModel, subject: &Subject) -> bool {
         return false;
     }
     // An η-dependent `ExpressionScale` `obs_scale` divisor IS served on this non-IOV TV-cov
-    // walk now (#486): the scale is **subject-static even for TV-cov subjects** (production
-    // `apply_scaling` reads `subject.covariates`), so the adjoint's `record_ode` applies it
-    // as a single subject-static post-walk quotient (`apply_expression_scale`) — the
-    // IOV per-occasion-group machinery (#590) collapses to one jet because there is no κ.
+    // walk now (#486): the adjoint's `record_ode` applies it as a post-walk quotient
+    // (`apply_expression_scale`), each observation at its own record's taped parameters and
+    // covariates (production's `obs_scale_divisors`, #3248).
     // Admissibility (`!log_transform`, axis counts, axis cap) was enforced upstream by the
     // pre-#2093 `ode_analytical_supported`'s scaling allowlist (only `None`/`ScalarScale`/an
     // axis-admissible `ExpressionScale` reach here), so no extra guard is needed; under LTBS
     // the log follows the quotient (`apply_expression_scale`). A `TIME`-built-in
     // structural parameter is served here too (per-event dynamic, mirrors TV-cov) and
-    // composes with the same subject-static scale quotient.
+    // composes with the same per-observation scale quotient.
     // Estimated lagtime IS supported here (bare or per-compartment `ALAGn`):
     // `integrate_tvcov_g` shifts each dose to `t_dose + lag` and injects the event-time
     // (saltation) sensitivity, propagated exactly through the per-event params (#439).

@@ -12954,20 +12954,18 @@ fn build_obs_scale_spec(
     // Named intermediates are inlined before any of the checks below, so each one
     // sees the expression the user would have had to write by hand (#1030).
     inline_scaling_intermediates(&mut expr, intermediates, ctx)?;
-    // `obs_scale` is a **subject-static** divisor: `apply_scaling` evaluates it once
-    // per subject against the baseline covariate map and a `t = 0` `pk_param_fn`
-    // snapshot, then divides the whole prediction vector by the result. A `TIME`
-    // reference in it would therefore read whatever the model-time thread-local
-    // happened to hold — in practice the `0.0` default — and silently scale every
-    // observation by the t=0 value. Reject it rather than serve that (#1028); a
-    // genuinely time-dependent readout is Form C's job, where `TIME` resolves per
-    // observation.
+    // `obs_scale` is evaluated per observation (#3248), but its `scale_fn` is handed the
+    // record's covariates and individual parameters, not its time: a `TIME` reference in
+    // the expression itself would read whatever the model-time thread-local happened to
+    // hold — in practice the `0.0` default. Reject it rather than serve that (#1028). An
+    // individual parameter it reads is evaluated at the observation's time, and a
+    // time-dependent readout is Form C's job, where `TIME` resolves per observation.
     if expr_references_time_builtin(&expr, declared_covariates) {
         return Err(format!(
             "[scaling] obs_scale: `{}` references the `TIME` built-in (or its `T` alias), \
-             but `obs_scale` is a subject-static divisor — it is evaluated once per \
-             subject at t = 0 and applied to every observation, so `TIME` would always \
-             read 0. Write the time-dependent readout as Form C instead \
+             but an `obs_scale` expression has no `TIME` of its own, so it would always \
+             read 0. Put the time dependence in an individual parameter the scale reads \
+             (it is evaluated at each observation's time), or write the readout as Form C \
              (`y = <expr>`, or `y[CMT=N] = <expr>`), where `TIME` resolves to each \
              observation's own time. See issue #1028.",
             value.trim()
@@ -13797,15 +13795,15 @@ pub(crate) fn build_y_output_fn(
 ///
 /// `is_ode = true` enables Form C and lets expressions reference state names. `pk_indices` is
 /// parallel to `indiv_var_names` (`pk_indices[i]` is the `PkParams.values` slot of the i-th
-/// individual parameter), used by Form B to look up indiv-param values (e.g. `V`) from a
-/// subject-static `pk_param_fn` evaluation supplied to `scale_fn` at call time.
+/// individual parameter), used by Form B to look up indiv-param values (e.g. `V`) from the
+/// observation's own `pk_param_fn` evaluation supplied to `scale_fn` at call time (#3248).
 ///
 /// Validation (errors unless noted):
 /// - unknown keys (anything other than `obs_scale[…]` / `y[…]`); `y[…]` on an analytical model;
 /// - mixing uniform (`obs_scale = K`) with per-CMT (`obs_scale[CMT=N] = K`) in one group;
 ///   duplicate `[CMT=N]` keys;
-/// - `obs_scale` referencing the `TIME` built-in (or its `T` alias): the divisor is
-///   subject-static, so `TIME` would always read the t=0 default (#1028); Form C `y = <expr>` is
+/// - `obs_scale` referencing the `TIME` built-in (or its `T` alias): the expression is handed
+///   no time, so `TIME` would always read the t=0 default (#1028); Form C `y = <expr>` is
 ///   where a time-dependent readout belongs;
 /// - `obs_scale` referencing the individual parameter bound to a built-in `pk <model>(...)`
 ///   block's `v`/`v1` role is a **warning** (`parse_warnings`): supported, but also the signature
