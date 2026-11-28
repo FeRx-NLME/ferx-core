@@ -3024,3 +3024,53 @@ fn test_block_sigma_with_iov_takes_one_foce_and_focei_step() {
         );
     }
 }
+
+/// `W_IOV_NO_OCCASIONS` counts only subjects with a record κ can reach. A subject with only
+/// non-Gaussian rows (an undosed placebo arm with counts) is skipped: κ cannot reach those
+/// rows and they carry no occasion label. Each κ-reaching record kind is pinned by its own
+/// case, so deleting any arm of the gate (or the gate) reddens that case.
+#[test]
+fn no_occasion_warning_skips_a_subject_whose_records_kappa_cannot_reach() {
+    let count_only = Subject {
+        id: "placebo".into(),
+        obs_records: vec![ObsRecord::Count { time: 168.0, raw_time: 168.0, count: 3, cmt: 4 }],
+        ..Default::default()
+    };
+    let pop = |subjects: Vec<Subject>| Population {
+        subjects,
+        covariate_names: Vec::new(),
+        dv_column: "DV".to_string(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    };
+    let warn = |p: &Population| super::no_occasion_warning(true, p, "e", "r");
+
+    assert_eq!(warn(&pop(vec![count_only.clone()])), None, "count-only subject alone");
+
+    let dose = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
+    let cases: [(&str, Subject); 4] = [
+        ("dose", Subject { doses: vec![dose], ..Default::default() }),
+        (
+            "gaussian obs",
+            Subject {
+                obs_times: vec![1.0],
+                observations: vec![1.0],
+                obs_cmts: vec![1],
+                cens: vec![0],
+                ..Default::default()
+            },
+        ),
+        ("pk-only row", Subject { pk_only_times: vec![1.0], ..Default::default() }),
+        ("reset", Subject { reset_times: vec![1.0], ..Default::default() }),
+    ];
+    for (what, s) in cases {
+        let s = Subject { id: "unlabelled".into(), ..s };
+        let w = warn(&pop(vec![s, count_only.clone()]))
+            .unwrap_or_else(|| panic!("an unlabelled subject with a {what} must still warn"));
+        assert!(
+            w.starts_with("W_IOV_NO_OCCASIONS") && w.contains("1 of 2 subject(s)"),
+            "{what}: {w}"
+        );
+    }
+}

@@ -1932,6 +1932,12 @@ pub(crate) fn with_derived_occasions<'a>(
 /// κ for any subject). That one gate also covers a model with no κ: every caller refuses
 /// an Ω_IOV handed to one (`check_param_shape`).
 ///
+/// A subject with only non-Gaussian rows (`obs_records`: counts, discrete states, events)
+/// is not counted: κ cannot reach those rows (the parser refuses κ in every endpoint
+/// predictor, through `[individual_parameters]` too), and they never carry an occasion
+/// label, so the warning's "label the occasions" would be wrong for them (an undosed
+/// placebo arm with counts).
+///
 /// `effect` completes "so …" with what ran at κ = 0 and `remedy` is the closing
 /// sentence: only the caller knows where its rule comes from and whether its population
 /// has a data column to label.
@@ -1944,7 +1950,7 @@ pub(crate) fn no_occasion_warning(
     let n_unlabelled = population
         .subjects
         .iter()
-        .filter(|s| crate::stats::stacked_layout::group_count(s) == 0)
+        .filter(|s| crate::stats::stacked_layout::group_count(s) == 0 && kappa_reaches(s))
         .count();
     (n_unlabelled > 0).then(|| {
         format!(
@@ -1954,6 +1960,16 @@ pub(crate) fn no_occasion_warning(
             population.subjects.len()
         )
     })
+}
+
+/// Whether `subject` has a record κ can reach: the records
+/// [`crate::stats::likelihood::iov_occasion_groups`] reads (Gaussian observations, doses,
+/// pk-only rows, resets).
+fn kappa_reaches(subject: &Subject) -> bool {
+    !subject.obs_times.is_empty()
+        || !subject.doses.is_empty()
+        || !subject.pk_only_times.is_empty()
+        || !subject.reset_times.is_empty()
 }
 
 /// `W_FREM_DRAWN_ETA` when a FREM model is simulated with η drawn from Ω for some
