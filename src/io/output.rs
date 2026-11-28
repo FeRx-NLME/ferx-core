@@ -2336,6 +2336,8 @@ fn sdtab_rows(
     #[cfg(feature = "survival")]
     append_tte_rows(&mut cols, &mut row_subject, result, population);
 
+    // One entry per row: an over-long map would give later blocks stale subjects.
+    debug_assert_eq!(row_subject.len(), cols[0].1.len(), "sdtab row→subject map length");
     (cols, row_subject)
 }
 
@@ -2371,7 +2373,9 @@ fn append_discrete_rows(
         for (si, sr) in result.subjects.iter().enumerate() {
             for row in &sr.discrete_rows {
                 values.push(match name.as_str() {
-                    // The ID column exists exactly once, so this records each row once.
+                    // The ID column exists exactly once (`ID` is in `OUTPUT_MANDATORY`,
+                    // so `[output]` cannot echo it, and `DERIVED_BUILTIN_NAMES` refuses
+                    // a `[derived] ID`), so this records each row once.
                     "ID" => {
                         row_subject.push(si);
                         sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0)
@@ -2429,7 +2433,9 @@ fn append_tte_rows(
         for (si, sr) in result.subjects.iter().enumerate() {
             for row in &sr.tte_rows {
                 values.push(match name.as_str() {
-                    // The ID column exists exactly once, so this records each row once.
+                    // The ID column exists exactly once (`ID` is in `OUTPUT_MANDATORY`,
+                    // so `[output]` cannot echo it, and `DERIVED_BUILTIN_NAMES` refuses
+                    // a `[derived] ID`), so this records each row once.
                     "ID" => {
                         row_subject.push(si);
                         sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0)
@@ -6257,14 +6263,24 @@ mod tests {
         );
     }
 
-    /// Time-to-event rows (the last block) name the subject that owns them.
+    /// Time-to-event rows (the last block) name the subject that owns them, after a
+    /// discrete row, so the discrete → TTE hand-off is exercised.
     ///
     /// Dies on: the TTE append site not recording (or misrecording) its row's
-    /// subject.
+    /// subject; either append site recording once per column instead of once per
+    /// row (the row-map length assert in `sdtab_rows`, PR #3263 review S1).
     #[cfg(feature = "survival")]
     #[test]
     fn written_sdtab_tte_rows_name_their_subject() {
-        let s0 = sdtab_subject_result("A", 2);
+        let mut s0 = sdtab_subject_result("A", 2);
+        s0.discrete_rows.push(crate::types::DiscreteObsDiagnostic {
+            cmt: 2,
+            time: 3.0,
+            dv: 1.0,
+            pred: 0.5,
+            ipred: 0.6,
+            iwres: 0.8,
+        });
         let mut s1 = sdtab_subject_result("B7", 1);
         s1.tte_rows.push(tte_row(5.0, 1.0, 0.5));
         s1.tte_rows.push(tte_row(9.0, 0.0, 0.75));
@@ -6274,8 +6290,8 @@ mod tests {
         let population = id_text_population(&["A", "B7", "C"], &[2, 1, 1]);
         assert_eq!(
             written_sdtab_ids(&result, &population),
-            ["A", "A", "B7", "C", "B7", "B7", "C"],
-            "4 Gaussian rows, then 3 TTE rows"
+            ["A", "A", "B7", "C", "A", "B7", "B7", "C"],
+            "4 Gaussian rows, 1 discrete row, then 3 TTE rows"
         );
     }
 
