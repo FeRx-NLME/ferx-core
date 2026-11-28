@@ -1039,9 +1039,10 @@ pub fn run_foce_gn(
 /// runs instead (`kept_gn_check`, [`gn_ebe_check`] in production, #2097) — only then,
 /// since it costs a cold inner pass.
 ///
-/// A polish is rejected on an exact tie, and also when the EBE guard rejects every
-/// evaluation it makes (an `inner_maxiter` too small to converge cold at the GN
-/// endpoint): it then reports its start re-scored, above the GN result
+/// A polish is rejected whenever its penalized objective is not below the GN result:
+/// on an exact tie, or when the EBE guard rejects every evaluation it makes (an
+/// `inner_maxiter` too small to converge cold at the GN endpoint), so that it reports
+/// its start re-scored by a cold re-solve, which can land above the GN result
 /// (`gn_hybrid_discards_a_polish_that_scores_above_the_gn_result` in
 /// `tests/gn_convergence.rs`, #2519). A separate function because the in-crate
 /// fixture reaches only the accepted side through `run_foce_gn`, so the unit tests

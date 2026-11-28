@@ -389,6 +389,9 @@ fn gn_hybrid_discards_a_polish_that_scores_above_the_gn_result() {
     );
     assert_eq!(hybrid.ofv.to_bits(), gn.to_bits(), "hybrid {} must report gn's {gn}", hybrid.ofv);
     assert!(hybrid.ofv <= start, "hybrid {} above its start {start}", hybrid.ofv);
+    // Cannot fail today: `W_ABOVE_START`'s only emitter is `floor_escape.rs`, which the
+    // GN arm of `fit` does not reach. It guards a future edit that routes GN through
+    // that check: a fit that ends below its start must not carry the warning.
     assert!(
         !hybrid.warnings.iter().any(|w| w.starts_with("W_ABOVE_START")),
         "{:?}",
