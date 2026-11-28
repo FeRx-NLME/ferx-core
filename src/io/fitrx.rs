@@ -1013,7 +1013,7 @@ macro_rules! str_enum_map {
         $to_fn:ident($to_arg:ty), $from_fn:ident,
         { $($variant:ident => $lit:literal),+ $(,)? }
     ) => {
-        fn $to_fn(v: $to_arg) -> &'static str {
+        pub(crate) fn $to_fn(v: $to_arg) -> &'static str {
             match v {
                 $($enum::$variant => $lit,)+
             }

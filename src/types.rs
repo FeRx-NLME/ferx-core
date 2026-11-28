@@ -7691,7 +7691,7 @@ pub enum WarningCode {
     HighCorrelation,
     /// Dataset-quality issue (missing DV, ADDL/II, non-positive DV, …).
     DataQuality,
-    /// Omega structure caveat (mixed lognormal / additive block).
+    /// Omega structure caveat (a block pairing ETAs that are not both log-normal).
     OmegaStructure,
     /// A gradient / sampler fallback was taken (e.g. HMC → Metropolis-Hastings).
     GradientFallback,
@@ -8336,7 +8336,11 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         || lower.contains("lagtime evaluates")
     {
         (WarningSeverity::Warning, WarningCode::DataQuality)
-    } else if lower.contains("mixed lognormal") || lower.contains("mixed log-normal") {
+    } else if lower.contains("not both log-normal")
+        // The pre-#3249 wording, still in warnings saved by earlier fits.
+        || lower.contains("mixed lognormal")
+        || lower.contains("mixed log-normal")
+    {
         (WarningSeverity::Warning, WarningCode::OmegaStructure)
     } else if lower.contains("hmc is unavailable") {
         // "falls back to" intentionally removed: no emitted message uses that exact
