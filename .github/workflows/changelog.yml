@@ -25,14 +25,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # `base...HEAD` needs the merge base, so the base commit must be present.
+          # `require` diffs against `HEAD^1`, so history must be present.
           fetch-depth: 0
       - name: Require a fragment for user-facing changes
         # Values go through `env`, never interpolated into the script. The opt-out
         # is an exact-match boolean, not a joined label list: joining loses label
         # boundaries, so one label named `x,no-changelog` would read as two.
+        # The base is `HEAD^1`, the `main` side of the merge commit being checked:
+        # `pull_request.base.sha` can be days older, and `main`'s own changes since
+        # then (an `assemble`) were read as this PR's (#3235).
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR: ${{ github.event.pull_request.number }}
           NO_CHANGELOG: ${{ contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
-        run: tools/changelog.sh require "$BASE_SHA" --pr "$PR" --opt-out "$NO_CHANGELOG"
+        run: tools/changelog.sh require HEAD^1 --pr "$PR" --opt-out "$NO_CHANGELOG"
