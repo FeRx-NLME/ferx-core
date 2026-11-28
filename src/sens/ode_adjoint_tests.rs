@@ -350,9 +350,16 @@ fn reconverged_f_for(
     if model.n_kappa > 0 {
         // IOV: the BSV H-matrix at the stacked mode, κ̂ per occasion group.
         let n = model.n_eta;
-        let jac = exact_eta_jacobian(model, s, &params.theta, eta.as_slice())
-            .expect("stacked η-Jacobian");
-        let hm = jac.columns(0, n).into_owned();
+        // No Gaussian rows (a dose-only IOV subject scored on its endpoint rows, #3233):
+        // H is 0 × n_eta, with no recording to ask.
+        let hm = if s.obs_times.is_empty() {
+            nalgebra::DMatrix::zeros(0, n)
+        } else {
+            exact_eta_jacobian(model, s, &params.theta, eta.as_slice())
+                .expect("stacked η-Jacobian")
+                .columns(0, n)
+                .into_owned()
+        };
         let kap: Vec<nalgebra::DVector<f64>> = eta.as_slice()[n..]
             .chunks(model.n_kappa)
             .map(nalgebra::DVector::from_column_slice)
@@ -12788,5 +12795,52 @@ fn outer_gradient_matches_reconverged_fd_on_each_side_of_the_walk_twin_switch() 
         assert_eq!(!std::ptr::eq(eff, &model), twin_side, "TVMTT = {tvmtt}: η̂ {eta:?}");
         eprintln!("#3234 T4 TVMTT = {tvmtt} (twin side {twin_side}): worst {worst:.2e}");
         assert!(worst < bound, "TVMTT = {tvmtt}: {worst:.2e}");
+    }
+}
+
+/// #3233: an IOV subject with doses at two occasions and count rows but no PK rows gets the
+/// exact outer gradient. Before, `find_ebe` took the η-only search (its `subject.occasions`
+/// is empty), returned no κ̂, and the stacked point `ebe_for` hands the adjoint was
+/// η-wide: `fd_oracle`'s `subject_adjoint_packed_gradient` declined and its `expect` panics.
+#[cfg(feature = "survival")]
+#[test]
+fn a_dose_only_iov_count_subject_gets_the_exact_outer_gradient() {
+    let model = parse_model_string(
+        "[parameters]\n  theta TVCL(0.2, 0.001, 10.0)\n  theta TVV(10.0, 0.1, 500.0)\n\
+         theta TVKA(1.5, 0.01, 50.0)\n  theta BASE(3.0, 0.1, 50.0)\n\
+         omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.04\n  omega ETA_BASE ~ 0.2\n\
+         kappa KAPPA_CL ~ 0.01\n  sigma PROP_ERR ~ 0.2 (sd)\n\
+         [individual_parameters]\n  CL = TVCL * exp(ETA_CL + KAPPA_CL)\n\
+         V = TVV * exp(ETA_V)\n  KA = TVKA\n\
+         [structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\
+         [count_model]\n  cmt = 4\n  type = poisson\n  log_lambda = log(BASE) + ETA_BASE\n\
+         [error_model]\n  DV ~ proportional(PROP_ERR)\n\
+         [fit_options]\n  iov_column = OCC\n",
+    )
+    .expect("parse");
+    let count = |time: f64, count: u32| crate::types::ObsRecord::Count {
+        time,
+        raw_time: time,
+        count,
+        cmt: 4,
+    };
+    let s = Subject {
+        id: "dose_only".into(),
+        doses: vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(120.0, 100.0, 1, 0.0, false, 0.0),
+        ],
+        dose_occasions: vec![1, 2],
+        obs_records: vec![count(24.0, 2), count(72.0, 5), count(144.0, 4)],
+        ..Default::default()
+    };
+    assert!(s.obs_times.is_empty() && s.occasions.is_empty(), "fixture: no PK rows");
+    assert_eq!(crate::stats::stacked_layout::group_count(&s), 2, "fixture");
+    for interaction in [true, false] {
+        let worst = fd_oracle(&model, &s, interaction);
+        eprintln!("dose-only IOV count subject, interaction={interaction}: worst {worst:.2e}");
+        // Measured worst 1.18e-12 on Linux x86_64 and macOS arm64 alike, both interactions:
+        // the FD noise on the two Ω axes the count rows never read. About 10× headroom.
+        assert!(worst < 1e-11, "interaction={interaction}: worst {worst:.2e}");
     }
 }

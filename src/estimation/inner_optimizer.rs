@@ -5,7 +5,7 @@ use crate::stats::likelihood::{
 };
 #[cfg(test)]
 use crate::stats::likelihood::{individual_nll_into_with_schedule, individual_nll_iov};
-use crate::stats::stacked_layout::{kappa_range, stacked_width};
+use crate::stats::stacked_layout::{iov_route, kappa_group_count, kappa_range, stacked_width};
 use crate::types::*;
 use nalgebra::{DMatrix, DVector};
 use std::cell::RefCell;
@@ -625,7 +625,7 @@ pub struct EbeResult {
 ///   start-dependent point (slow-tests red since #1389, #1474). These models keep the
 ///   historical solve; the seed's speedup was measured on PK surfaces and is retained there.
 fn inner_seed_declined(model: &CompiledModel, subject: &Subject) -> bool {
-    if model.n_kappa > 0 && !subject.occasions.is_empty() {
+    if iov_route(model, subject) {
         return true;
     }
     if analytic_inner_common_bail(model) {
@@ -810,7 +810,7 @@ fn analytic_inner_seed_hessian(
 pub(crate) fn analytic_terminal_work(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta: &[f64],
 ) -> Option<(DMatrix<f64>, DMatrix<f64>)> {
-    if model.n_kappa > 0 && !subject.occasions.is_empty() {
+    if iov_route(model, subject) {
         return None;
     }
     if !crate::estimation::agq::analytic_score_supported(model) {
@@ -2598,6 +2598,45 @@ fn find_ebe_impl_from(
     schedule: Option<&pk::event_driven::EventSchedule>, policy: InnerSolvePolicy,
     predicted_from: Option<PredictedFrom<'_>>,
 ) -> EbeResult {
+    let ebe = find_ebe_routed(
+        model,
+        subject,
+        params,
+        max_iter,
+        tol,
+        eta_init,
+        mu_k,
+        restarts,
+        schedule,
+        policy,
+        predicted_from,
+    );
+    // Every consumer sizes κ̂ by the occasion groups (`stacked_mode`, the R-matrix, fitrx),
+    // so the route must hand back exactly that many blocks or the subject is silently
+    // declined to FD (#3233). Checked at the exit so it covers both routes. Any
+    // `hard_reject` is exempt: the outer loop never stacks one (the nested `unprepared`
+    // placeholder carries no κ; the ODE-IOV start reject and the cancelled placeholder
+    // carry theirs). The flag is read rather than `unprepared` itself, which would build
+    // the subject's layout once more
+    // (`an_ebe_search_builds_the_subject_layout_a_fixed_number_of_times`).
+    debug_assert!(
+        ebe.hard_reject || ebe.kappas.len() == kappa_group_count(model, subject),
+        "subject {}: {} κ blocks returned, {} occasion groups",
+        subject.id,
+        ebe.kappas.len(),
+        kappa_group_count(model, subject),
+    );
+    ebe
+}
+
+/// The body of [`find_ebe_impl_from`]: picks the IOV or the η-only search.
+#[allow(clippy::too_many_arguments)]
+fn find_ebe_routed(
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, max_iter: usize, tol: f64,
+    eta_init: Option<&[f64]>, mu_k: Option<&[f64]>, restarts: usize,
+    schedule: Option<&pk::event_driven::EventSchedule>, policy: InnerSolvePolicy,
+    predicted_from: Option<PredictedFrom<'_>>,
+) -> EbeResult {
     if inner_profile_enabled() {
         PROFILE_INNER_SOLVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -2630,9 +2669,10 @@ fn find_ebe_impl_from(
     }
 
     // ── IOV branch ─────────────────────────────────────────────────────────
-    // When the model has kappa declarations AND this subject has occasion labels,
+    // When the model has kappa declarations AND this subject has an occasion group (a
+    // dose-only occasion counts, #3233),
     // optimize over the flat vector [bsv_eta (n_eta), kappa_1 (n_kappa), ..., kappa_K (n_kappa)].
-    if model.n_kappa > 0 && !subject.occasions.is_empty() {
+    if iov_route(model, subject) {
         let refused = crate::stats::likelihood::iov_refuses_frem(model, subject);
         if policy.skip_refused && refused {
             return refused_iov_ebe(model, subject);
@@ -3919,18 +3959,13 @@ pub(crate) fn ebe_h_matrices_at(
     })
 }
 
-/// Whether `subject`'s `H` is the IOV one: the same branch `find_ebe_impl` takes.
-fn iov_h_route(model: &CompiledModel, subject: &Subject) -> bool {
-    model.n_kappa > 0 && !subject.occasions.is_empty()
-}
-
 /// One subject's `H` at its EBE, by the rule the inner loop finishes with and with no captured
 /// Jacobian. `kappas` is read on the IOV route only.
 fn ebe_h_matrix_of(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta: &[f64],
     kappas: &[DVector<f64>],
 ) -> DMatrix<f64> {
-    if iov_h_route(model, subject) {
+    if iov_route(model, subject) {
         iov_ebe_h_matrix(model, subject, params, eta, kappas)
     } else {
         let schedule = cacheable_schedule(model, subject);
@@ -8488,7 +8523,7 @@ pub(crate) fn fd_h_subjects_redone(
                 return false;
             };
             let subject_kappas = kappas.get(i).map_or(&[][..], Vec::as_slice);
-            if iov_h_route(model, subject) && subject_kappas.is_empty() {
+            if iov_route(model, subject) && subject_kappas.is_empty() {
                 return false;
             }
             let before = fd_h_redone_on_this_thread();
@@ -8775,8 +8810,7 @@ fn cancelled_ebe_placeholder(
         Some(e) if e.len() >= model.n_eta => DVector::from_column_slice(&e[..model.n_eta]),
         _ => DVector::zeros(model.n_eta),
     };
-    let n_occ =
-        if model.n_kappa > 0 { crate::stats::stacked_layout::group_count(subject) } else { 0 };
+    let n_occ = kappa_group_count(model, subject);
     EbeResult {
         eta,
         h_matrix: DMatrix::zeros(subject.obs_times.len(), model.n_eta),

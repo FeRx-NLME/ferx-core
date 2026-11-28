@@ -241,16 +241,26 @@ pub(crate) fn probe_nlopt_algorithms() -> Vec<String> {
 /// in `io/output.rs` when emitting the `correlation:` field.
 const OFFDIAG_EPS: f64 = 1e-15;
 
+/// ETA `k`'s type name for the mixed-pair warning, or `None` when it is
+/// unknown or disagrees with the `log_transformed` flag that chose the
+/// formula (the warning then says only "not both log-normal").
+fn named_scale(types: &[Option<EtaParamType>], k: usize, lt: bool) -> Option<&'static str> {
+    let t = types.get(k).copied().flatten()?;
+    ((t == EtaParamType::LogNormal) == lt).then(|| crate::io::fitrx::eta_param_type_to_str(t))
+}
+
 /// Compute a parameter-level correlation matrix from an omega/kappa matrix.
 ///
 /// For lognormal pairs uses `(exp(ω_ij)−1)/√((exp(ω_ii)−1)(exp(ω_jj)−1))`.
 /// For additive pairs uses `ω_ij/√(ω_ii·ω_jj)` (eta-level).
-/// Mixed pairs fall back to eta-level and append a warning.
+/// Mixed pairs fall back to eta-level and append a warning naming each
+/// ETA's scale from `types` (parallel to the diagonal, the type the OMEGA
+/// rows report; #3249).
 /// Returns `None` when the matrix is diagonal (no off-diagonals above
 /// `OFFDIAG_EPS`).
 pub(crate) fn compute_param_corr(
-    omega: &DMatrix<f64>, log_transformed: &[bool], names: &[String], warn_prefix: &str,
-    warnings: &mut Vec<String>,
+    omega: &DMatrix<f64>, log_transformed: &[bool], types: &[Option<EtaParamType>],
+    names: &[String], warn_prefix: &str, warnings: &mut Vec<String>,
 ) -> Option<DMatrix<f64>> {
     let n = omega.nrows();
     debug_assert_eq!(
@@ -300,10 +310,15 @@ pub(crate) fn compute_param_corr(
             } else {
                 let name_i = names.get(i).map(|s| s.as_str()).unwrap_or("?");
                 let name_j = names.get(j).map(|s| s.as_str()).unwrap_or("?");
+                let scales = match (named_scale(types, i, lt_i), named_scale(types, j, lt_j)) {
+                    (Some(s_i), Some(s_j)) => {
+                        format!(" ({name_i} is {s_i}, {name_j} is {s_j})")
+                    }
+                    _ => String::new(),
+                };
                 warnings.push(format!(
-                    "{}: {} × {} have mixed lognormal/additive parameterizations; \
+                    "{warn_prefix}: {name_i} × {name_j} are not both log-normal{scales}; \
                      falling back to eta-level correlation",
-                    warn_prefix, name_i, name_j
                 ));
                 let den = (w_ii * w_jj).sqrt();
                 if den > 0.0 {

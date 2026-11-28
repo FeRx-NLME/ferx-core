@@ -1448,6 +1448,12 @@ fn classify_warning_roundtrips_every_engine_message() {
             Warning,
             "omega_structure",
         ),
+        (
+            "omega_param_corr: ETA_V × ETA_CL are not both log-normal \
+             (ETA_V is log_normal, ETA_CL is custom); falling back to eta-level correlation",
+            Warning,
+            "omega_structure",
+        ),
         ("mu-ref: CL, V, KA", Info, "mu_referencing"),
         (
             "SAEM: individual parameter(s) not mu-referenced: V. This can strongly \
