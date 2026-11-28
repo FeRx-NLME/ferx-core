@@ -482,9 +482,6 @@ fn format_omega_rows_held(
     out
 }
 
-/// The `--- SIGMA Estimates ---` rows: `name = σ  (CV% = σ·100)  SE = …` for a
-/// proportional σ (SD scale), `name = σ  SE = …` for additive, `[FIX]` with
-/// `SE = ---` when fixed.
 /// The CV% of a residual-error component with SD `sigma`, or `None` when it is in
 /// `DV` units (an additive σ on the natural scale, a `log_combined` ADD): the exact
 /// log-normal [`cv_pct`]`(σ²)` for an SD on the log scale under log-transform-both-
@@ -559,6 +556,11 @@ impl Default for SigmaRowsOptions {
 /// in this order, an additive σ's `SD = …` ([`SigmaRowsOptions::additive_sd`]),
 /// `var = …` ([`SigmaRowsOptions::variance`]) and the CV% where one applies (a
 /// proportional σ, or an SD on the log scale); it is left out when empty.
+///
+/// With every option on (name width 16, or 20 for an override) this is ferx-r's SIGMA
+/// row, byte for byte, for every realistic σ. Two edges differ: a CV% of 1e6 or more
+/// prints in scientific notation (`1.34e6`, as every console CV% does), and a
+/// non-finite SE prints `N/A`.
 pub fn format_sigma_row(row: &SigmaRow, opts: SigmaRowsOptions) -> String {
     let name = if row.fixed { fixed_label(row.name) } else { row.name.to_string() };
     let tag = match (opts.type_tag, row.sigma_type) {
@@ -601,6 +603,10 @@ fn sigma_row_at<'a>(result: &FitResult, i: usize, name: &'a str, value: f64) -> 
     }
 }
 
+/// The `--- SIGMA Estimates ---` rows, one [`format_sigma_row`] per σ at the default
+/// options: `name = σ  (CV% = …)  SE = …` where [`sigma_cv_pct`] gives a CV% (a
+/// proportional σ, or an SD on the log scale), `name = σ  SE = …` otherwise, `[FIX]`
+/// with `SE = ---` when fixed.
 fn format_sigma_rows(result: &FitResult) -> String {
     let mut out = String::new();
     for (i, &s) in result.sigma.iter().enumerate() {

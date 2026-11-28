@@ -104,6 +104,9 @@ fn sigma_cv_pct_follows_log_scale_in_every_renderer() {
     let yaml = yaml_of(&r);
     assert!(yaml.contains("cv_pct: 41.65"), "{yaml}");
     assert!(yaml.contains("cv_pct: 5.00"), "{yaml}");
+    // The override's YAML entry carries the console row's CV%, 79.52 (review
+    // round 1, finding 1): no other entry of the fixture has that value.
+    assert!(yaml.contains("cv_pct: 79.52"), "{yaml}");
     use SigmaType::*;
     assert_eq!(sigma_cv_pct(Some(Proportional), false, 0.05), Some(5.0));
     assert_eq!(sigma_cv_pct(Some(Additive), true, 0.0), Some(0.0));
