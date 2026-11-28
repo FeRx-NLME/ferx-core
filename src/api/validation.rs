@@ -5671,7 +5671,7 @@ fn residual_correlation_inert(model: &CompiledModel, population: &Population) ->
 ///
 /// `maxiter > 0` always searches. At `maxiter = 0` a stage searches unless its estimator reads that
 /// as `MAXEVAL=0` (`EstimationMethod::evaluates_at_maxiter_zero`, the engine's own list; a local
-/// list missed `vi` and `gn_hybrid`, which search at `maxiter = 0`, #2865). Not
+/// list missed `vi`, which searches at `maxiter = 0`, #2865). Not
 /// `!FitOptions::evaluation_only_run()`: that also counts a standalone `imp_eval_only` /
 /// `agq_eval_only` run as evaluation-only at any `maxiter`, which the start-side checks never exempted.
 fn outer_search_runs(options: &FitOptions) -> bool {

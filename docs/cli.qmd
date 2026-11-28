@@ -90,8 +90,8 @@ ferx gam model.ferx --data data.csv --no-fit
 `--from-fit` needs `--data` as well when the bundle was written without
 `--include-data`; the dataset must be the one the fit was run on, since ETAs are
 matched to covariates by subject position. `--no-fit` is refused for methods
-that would estimate anyway — SAEM, IMPMAP, Bayes, VI, and `gn_hybrid`, whose
-FOCEI polish runs a fixed 100 iterations regardless of `outer_maxiter`.
+that would estimate anyway — SAEM, IMPMAP, Bayes and VI. `gn` and `gn_hybrid`
+are allowed: at `outer_maxiter = 0` the hybrid skips its FOCEI polish.
 
 | flag | default | meaning |
 |---|---|---|

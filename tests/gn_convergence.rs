@@ -282,3 +282,53 @@ fn gn_pkpd_nonmem_converges_at_its_optimum() {
         result.ofv
     );
 }
+
+/// At `maxiter = 0` the Gauss–Newton hybrid, alone or ahead of `focei`, is an evaluation
+/// (#3261): its OFV and θ are bit-equal to pure GN's at `maxiter = 0`, it does not report
+/// convergence, and `FitResult.evaluation_only` says so. Compared with `gn`, not with the
+/// input: the pack/unpack round trip moves θ by ~2.2e-16 on every method.
+///
+/// Not gated: this evaluates once and never runs to convergence (#1132). Before the fix
+/// the polish ran and the hybrid reported −286.004220, converged, against `gn`'s
+/// −182.666708 (macOS arm64, `b0a3f5cc5`). Mutations: delete the `runs_outer_optimizer`
+/// conjunct on `do_polish` → the OFV assert; drop `FoceGnHybrid` from
+/// `evaluates_at_maxiter_zero` → the `evaluation_only` assert.
+#[test]
+fn gn_hybrid_at_maxiter_zero_is_gns_evaluation() {
+    let (model, population) = warfarin_data_and_model();
+    let run = |methods: &[EstimationMethod]| {
+        let opts = FitOptions {
+            method: methods[methods.len() - 1],
+            methods: if methods.len() > 1 { methods.to_vec() } else { Vec::new() },
+            outer_maxiter: 0,
+            run_covariance_step: false,
+            threads: Some(1),
+            verbose: false,
+            ..FitOptions::default()
+        };
+        fit(&model, &population, &model.default_params, &opts).expect("evaluation must succeed")
+    };
+    let gn = run(&[EstimationMethod::FoceGn]);
+    assert!(gn.ofv.is_finite(), "gn OFV {}", gn.ofv);
+    assert!(gn.evaluation_only && !gn.converged, "gn at maxiter 0 is the twin evaluation");
+    let bits = |r: &ferx_core::FitResult| -> Vec<u64> {
+        std::iter::once(r.ofv).chain(r.theta.iter().copied()).map(f64::to_bits).collect()
+    };
+    for chain in [
+        &[EstimationMethod::FoceGnHybrid][..],
+        &[EstimationMethod::FoceGnHybrid, EstimationMethod::FoceI][..],
+    ] {
+        let r = run(chain);
+        assert_eq!(
+            bits(&r),
+            bits(&gn),
+            "{chain:?}: OFV {:.6} θ {:?} vs gn OFV {:.6} θ {:?}",
+            r.ofv,
+            r.theta,
+            gn.ofv,
+            gn.theta
+        );
+        assert!(!r.converged, "{chain:?}: an evaluation does not converge");
+        assert!(r.evaluation_only, "{chain:?}: evaluation_only must be true");
+    }
+}

@@ -765,7 +765,10 @@ pub fn run_foce_gn(
     // Penalized: this is what the FOCEI polish below is ranked against.
     let gn_ofv = ofv;
     let gn_ofv_clean = ofv_clean;
-    let do_polish = matches!(options.method, EstimationMethod::FoceGnHybrid);
+    // At `outer_maxiter = 0` the hybrid is an evaluation, exactly like pure GN: the
+    // polish must not search (#3261).
+    let do_polish = matches!(options.method, EstimationMethod::FoceGnHybrid)
+        && crate::estimation::outer_optimizer::runs_outer_optimizer(options);
 
     // ---- Optional hybrid: polish with FOCEI from GN result ----
     if do_polish && verbose {
@@ -5764,6 +5767,42 @@ mod tests {
             "and `report_final_gradient = false` must not suppress a gradient the \
              optimizer produced anyway"
         );
+    }
+
+    /// At `outer_maxiter = 0` the hybrid is an evaluation: bit-equal to pure GN at
+    /// `outer_maxiter = 0`, unconverged, its polish never run (#3261). Compared with
+    /// GN, not with the input: the pack/unpack round trip moves θ by ~2.2e-16 on every
+    /// method.
+    ///
+    /// Measured with the guard deleted (macOS arm64): the polish runs and the hybrid
+    /// reports OFV 28.616820 against GN's 57706.314556, a gap of 57677.7, so the
+    /// mutation cannot pass by accident.
+    #[test]
+    fn the_hybrid_at_maxiter_zero_evaluates_like_pure_gn() {
+        let model = make_model();
+        let pop = make_population();
+        let run = |method| {
+            run_foce_gn(
+                &model,
+                &pop,
+                &model.default_params,
+                &FitOptions { method, outer_maxiter: 0, ..hybrid_opts(true) },
+            )
+        };
+        let gn = run(crate::types::EstimationMethod::FoceGn);
+        let hybrid = run(crate::types::EstimationMethod::FoceGnHybrid);
+        let bits = |r: &OuterResult| -> Vec<u64> {
+            let p = &r.params;
+            std::iter::once(r.ofv)
+                .chain(p.theta.iter().copied())
+                .chain(p.omega.matrix.iter().copied())
+                .chain(p.sigma.values.iter().copied())
+                .map(f64::to_bits)
+                .collect()
+        };
+        assert_eq!(bits(&hybrid), bits(&gn), "OFV, θ, Ω, σ must be GN's evaluation, bit for bit");
+        assert!(!gn.converged && !hybrid.converged, "an evaluation does not converge");
+        assert_eq!(hybrid.final_gradient_source, gn.final_gradient_source);
     }
 
     // ── Non-Gaussian data terms reach the fixed-EBE gradient ──
