@@ -241,33 +241,67 @@ pub(crate) fn probe_nlopt_algorithms() -> Vec<String> {
 /// in `io/output.rs` when emitting the `correlation:` field.
 const OFFDIAG_EPS: f64 = 1e-15;
 
-/// ETA `k`'s type name for the mixed-pair warning, or `None` when it is
-/// unknown or disagrees with the `log_transformed` flag that chose the
-/// formula (the warning then says only "not both log-normal").
-fn named_scale(types: &[Option<EtaParamType>], k: usize, lt: bool) -> Option<&'static str> {
-    let t = types.get(k).copied().flatten()?;
-    ((t == EtaParamType::LogNormal) == lt).then(|| crate::io::fitrx::eta_param_type_to_str(t))
+/// Each BSV ETA's type, the one its OMEGA row reports: what
+/// [`compute_param_corr`] keys on.
+pub(crate) fn eta_types(model: &CompiledModel, eta_names: &[String]) -> Vec<Option<EtaParamType>> {
+    eta_names.iter().map(|name| crate::io::output::eta_type(&model.eta_param_info, name)).collect()
+}
+
+/// ETA `k`'s type name for the eta-level warning (`unknown` when untyped).
+fn named_scale(types: &[Option<EtaParamType>], k: usize) -> &'static str {
+    types.get(k).copied().flatten().map_or("unknown", crate::io::fitrx::eta_param_type_to_str)
+}
+
+/// `ω_ij / √(ω_ii ω_jj)`, or 0 when a variance is not positive.
+fn eta_level(cov: f64, w_ii: f64, w_jj: f64) -> f64 {
+    let den = (w_ii * w_jj).sqrt();
+    if den > 0.0 {
+        cov / den
+    } else {
+        0.0
+    }
+}
+
+/// `corr(e^{η_i}, η_j) = ω_ij / √(ω_jj (e^{ω_ii} − 1))`, by Stein's lemma
+/// (`Cov(e^{η_i}, η_j) = ω_ij e^{ω_ii/2}`, `Var(e^{η_i}) = e^{ω_ii}(e^{ω_ii} − 1)`).
+/// Not symmetric: `i` is the log-normal index (#3256).
+fn ln_add(cov: f64, w_ii: f64, w_jj: f64) -> f64 {
+    let den = (w_jj * w_ii.exp_m1()).sqrt();
+    if den > 0.0 {
+        cov / den
+    } else {
+        0.0
+    }
 }
 
 /// Compute a parameter-level correlation matrix from an omega/kappa matrix.
 ///
-/// For lognormal pairs uses `(exp(ω_ij)−1)/√((exp(ω_ii)−1)(exp(ω_jj)−1))`.
-/// For additive pairs uses `ω_ij/√(ω_ii·ω_jj)` (eta-level).
-/// Mixed pairs fall back to eta-level and append a warning naming each
-/// ETA's scale from `types` (parallel to the diagonal, the type the OMEGA
-/// rows report; #3249).
+/// The formula is chosen from each ETA's type alone (`types`, parallel to
+/// the diagonal: the type the OMEGA rows report; #3256). `log_normal` means
+/// `P = A · e^η` with `A` free of that ETA (a shift or power after the `exp`
+/// is `custom`: `model_parser_tests.rs` "(c) shifted (was LogNormal)"), so
+/// the value is the correlation of the `e^η` factors:
+///
+/// - log_normal × log_normal: `(e^{ω_ij}−1)/√((e^{ω_ii}−1)(e^{ω_jj}−1))`;
+/// - additive × additive: `ω_ij/√(ω_ii·ω_jj)` (eta-level);
+/// - log_normal(i) × additive(j): `ω_ij/√(ω_jj (e^{ω_ii}−1))`;
+/// - any pair with `logit`, `logit_probability`, `custom` or an unknown type:
+///   eta-level, with a warning naming both types. No closed form exists
+///   (for logit the value depends on the typical value).
+///
 /// Returns `None` when the matrix is diagonal (no off-diagonals above
 /// `OFFDIAG_EPS`).
 pub(crate) fn compute_param_corr(
-    omega: &DMatrix<f64>, log_transformed: &[bool], types: &[Option<EtaParamType>],
-    names: &[String], warn_prefix: &str, warnings: &mut Vec<String>,
+    omega: &DMatrix<f64>, types: &[Option<EtaParamType>], names: &[String], warn_prefix: &str,
+    warnings: &mut Vec<String>,
 ) -> Option<DMatrix<f64>> {
+    use EtaParamType::{Additive, LogNormal};
     let n = omega.nrows();
     debug_assert_eq!(
-        log_transformed.len(),
+        types.len(),
         n,
-        "log_transformed must be parallel to omega diagonal (got {} for n={})",
-        log_transformed.len(),
+        "types must be parallel to omega diagonal (got {} for n={})",
+        types.len(),
         n,
     );
     debug_assert_eq!(
@@ -290,41 +324,28 @@ pub(crate) fn compute_param_corr(
             }
             let w_ii = omega[(i, i)];
             let w_jj = omega[(j, j)];
-            let lt_i = *log_transformed.get(i).unwrap_or(&false);
-            let lt_j = *log_transformed.get(j).unwrap_or(&false);
-            let c = if lt_i && lt_j {
-                let num = cov.exp() - 1.0;
-                let den = ((w_ii.exp() - 1.0) * (w_jj.exp() - 1.0)).sqrt();
-                if den > 0.0 {
-                    num / den
-                } else {
-                    0.0
-                }
-            } else if !lt_i && !lt_j {
-                let den = (w_ii * w_jj).sqrt();
-                if den > 0.0 {
-                    cov / den
-                } else {
-                    0.0
-                }
-            } else {
-                let name_i = names.get(i).map(|s| s.as_str()).unwrap_or("?");
-                let name_j = names.get(j).map(|s| s.as_str()).unwrap_or("?");
-                let scales = match (named_scale(types, i, lt_i), named_scale(types, j, lt_j)) {
-                    (Some(s_i), Some(s_j)) => {
-                        format!(" ({name_i} is {s_i}, {name_j} is {s_j})")
+            let c = match (types.get(i).copied().flatten(), types.get(j).copied().flatten()) {
+                (Some(LogNormal), Some(LogNormal)) => {
+                    let num = cov.exp() - 1.0;
+                    let den = ((w_ii.exp() - 1.0) * (w_jj.exp() - 1.0)).sqrt();
+                    if den > 0.0 {
+                        num / den
+                    } else {
+                        0.0
                     }
-                    _ => String::new(),
-                };
-                warnings.push(format!(
-                    "{warn_prefix}: {name_i} × {name_j} are not both log-normal{scales}; \
-                     falling back to eta-level correlation",
-                ));
-                let den = (w_ii * w_jj).sqrt();
-                if den > 0.0 {
-                    cov / den
-                } else {
-                    0.0
+                }
+                (Some(Additive), Some(Additive)) => eta_level(cov, w_ii, w_jj),
+                (Some(LogNormal), Some(Additive)) => ln_add(cov, w_ii, w_jj),
+                (Some(Additive), Some(LogNormal)) => ln_add(cov, w_jj, w_ii),
+                _ => {
+                    let name_i = names.get(i).map(|s| s.as_str()).unwrap_or("?");
+                    let name_j = names.get(j).map(|s| s.as_str()).unwrap_or("?");
+                    let (s_i, s_j) = (named_scale(types, i), named_scale(types, j));
+                    warnings.push(format!(
+                        "{warn_prefix}: {name_i} × {name_j} are not both log-normal \
+                         ({name_i} is {s_i}, {name_j} is {s_j}); falling back to eta-level correlation",
+                    ));
+                    eta_level(cov, w_ii, w_jj)
                 }
             };
             corr[(i, j)] = c;

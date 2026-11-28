@@ -9008,10 +9008,12 @@ pub struct FitResult {
     /// Whether each BSV eta is lognormally parameterised (`true`) or
     /// additive/unknown (`false`). Parallel to `eta_names` / omega diagonal.
     pub eta_log_transformed: Vec<bool>,
-    /// Parameter-level correlation matrix for BSV omega.  Entry `[i,j]` uses
-    /// the lognormal formula `(exp(ω_ij)−1)/√((exp(ω_ii)−1)(exp(ω_jj)−1))`
-    /// when both etas are lognormal, otherwise falls back to
-    /// `ω_ij/√(ω_ii·ω_jj)`.  `None` when omega is diagonal (no off-diagonals).
+    /// Parameter-level correlation matrix for BSV omega, chosen from each
+    /// ETA's type (#3256): the correlation of the `exp(η)` factors for
+    /// log-normal × log-normal `(exp(ω_ij)−1)/√((exp(ω_ii)−1)(exp(ω_jj)−1))`
+    /// and log-normal(i) × additive(j) `ω_ij/√(ω_jj(exp(ω_ii)−1))`;
+    /// `ω_ij/√(ω_ii·ω_jj)` for additive × additive, and for any other pair
+    /// with a warning.  `None` when omega is diagonal (no off-diagonals).
     #[serde(with = "crate::serde_nalgebra::option_dmatrix")]
     pub omega_param_corr: Option<DMatrix<f64>>,
     /// Parameter-level correlation matrix for IOV block kappa, analogous to
