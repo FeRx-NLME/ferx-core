@@ -12801,9 +12801,10 @@ fn the_walk_takes_the_gamma_underflow_return_and_keeps_its_numbers() {
 #[test]
 fn the_adjoint_matches_reconverged_fd_on_both_sides_of_the_walk_twin_switch() {
     let (model, s) = m4b_subject_136_with("  ode_reltol = 1e-12\n  ode_abstol = 1e-14\n");
-    // Measured on macOS, worst over the 19 packed coordinates: 7.7e-12 on the walk,
-    // 3.4e-8 on the twin. About 10x headroom.
-    let cases = vec![("walk", 0.0, true, 1e-10), ("twin", 1.5, false, 3e-7)];
+    // Measured worst over the 19 packed coordinates, Linux x86_64 (slow-tests, ci-test
+    // profile) / macOS arm64: walk 7.9e-12 / 7.7e-12, twin 2.6e-7 / 3.4e-8 (the twin's
+    // reconverged FD at tolerance 1e-12 is the noisier oracle). About 10x headroom on Linux.
+    let cases = vec![("walk", 0.0, true, 1e-10), ("twin", 1.5, false, 2.5e-6)];
     for (label, d_mtt, walks, bound) in oracle_cells(cases, &[]) {
         let (mut params, _) = m4b_switch_point(&model);
         params.theta[4] *= f64::exp(d_mtt);
