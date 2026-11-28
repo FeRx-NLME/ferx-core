@@ -396,8 +396,8 @@ fn typical_value_clause(
     let sd = sd_from_var(var);
     match t {
         Some(EtaParamType::Additive) if additive_cv_applies(theta) => Some(format!(
-            ", CV% = {:.1} at {} = {:.4}",
-            sd / theta.value * 100.0,
+            ", CV% = {} at {} = {:.4}",
+            console_cv_pct(sd / theta.value * 100.0),
             theta.name,
             theta.value
         )),
@@ -9096,6 +9096,9 @@ mod tests {
             ("a", Some(0.01), 5.0, ", CV% = 10.0 at TH = 5.0000"),
             ("b", Some(0.0), 3.0, ", CV% = 16.7 at TH = 3.0000"),
             ("i", None, 0.7, ", CV% = 71.4 at TH = 0.7000"),
+            // A tiny θ with no known bound: the console's scientific spelling, not
+            // 36 digits (#3246 review round 1, finding 4).
+            ("m", None, 1e-12, ", CV% = 5.00e13 at TH = 0.0000"),
         ];
         for (row, lower, value, want) in cv {
             assert_eq!(add(lower, value).as_deref(), Some(want), "row {row}");
