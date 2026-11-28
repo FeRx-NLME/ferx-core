@@ -258,6 +258,10 @@ pub struct EtaLinkedTheta {
     /// The θ's transform (`FitResult::theta_transform`); `None` when unknown.
     /// Decides whether a logit ETA's θ is already a probability.
     pub transform: Option<ThetaTransform>,
+    /// The θ's declared lower bound (`FitResult::theta_lower`, `-inf` when
+    /// unbounded); `None` when unknown. Decides whether an additive ETA's θ is a
+    /// positive quantity that a CV% applies to (#3236).
+    pub lower: Option<f64>,
 }
 
 /// The facts an `--- OMEGA Estimates ---` row reads, borrowed from a [`FitResult`]
@@ -329,6 +333,7 @@ fn eta_linked_theta(result: &FitResult, name: &str) -> Option<EtaLinkedTheta> {
         name: first.to_string(),
         value: *result.theta.get(k)?,
         transform: result.theta_transform.get(k).copied(),
+        lower: result.theta_lower.get(k).copied(),
     })
 }
 
@@ -341,8 +346,9 @@ pub struct OmegaRowsOptions {
     /// unknown type.
     pub type_tag: bool,
     /// Extend the note with the ETA's spread at its linked θ: additive
-    /// `CV% = SD/|θ|·100 at NAME = θ` (when `|θ| > 1e-12`), logit `+/-1 SD = [lo, hi]`
-    /// on the probability scale. Absent whenever the note is.
+    /// `CV% = SD/θ·100 at NAME = θ` when θ is a positive quantity (θ > 0 and,
+    /// when its lower bound is known, declared non-negative; #3236), logit
+    /// `+/-1 SD = [lo, hi]` on the probability scale. Absent whenever the note is.
     pub typical_value_spread: bool,
     /// `  [initial specified as SD]` after the SE of an ETA whose initial value
     /// was written `omega NAME ~ X (sd)`.
@@ -369,8 +375,18 @@ fn eta_type_tag(t: Option<EtaParamType>) -> &'static str {
     }
 }
 
+/// Whether an additive ETA's CV% at its linked θ means anything: θ must be a
+/// positive quantity, so θ > 0 and, when the lower bound is known, declared
+/// non-negative by the optimizer's own rule (`theta_packs_log`). A θ the model
+/// lets go negative is a location (an intercept, an offset), whose CV% grows
+/// without limit as it nears 0 (#3236).
+fn additive_cv_applies(theta: &EtaLinkedTheta) -> bool {
+    theta.value > 0.0
+        && theta.lower.map_or(true, crate::estimation::parameterization::theta_packs_log)
+}
+
 /// The clause [`OmegaRowsOptions::typical_value_spread`] appends, or `None`:
-/// additive `, CV% = … at NAME = …` (nothing for `|θ| ≤ 1e-12`), logit
+/// additive `, CV% = … at NAME = …` when [`additive_cv_applies`], logit
 /// `, +/-1 SD = [lo, hi]` around `logit(θ)` when θ is a probability, skipped when
 /// not finite.
 fn typical_value_clause(
@@ -379,9 +395,9 @@ fn typical_value_clause(
     use crate::sens::num::PkNum;
     let sd = sd_from_var(var);
     match t {
-        Some(EtaParamType::Additive) if theta.value.abs() > 1e-12 => Some(format!(
+        Some(EtaParamType::Additive) if additive_cv_applies(theta) => Some(format!(
             ", CV% = {:.1} at {} = {:.4}",
-            sd / theta.value.abs() * 100.0,
+            sd / theta.value * 100.0,
             theta.name,
             theta.value
         )),
@@ -3791,6 +3807,7 @@ mod tests {
             kappa_param_types: Vec::new(),
             data_bindings: Default::default(),
             theta_transform: Vec::new(),
+            theta_lower: Vec::new(),
             sigma_types,
             cov_eigenvalues: None,
             cov_condition_number: None,
@@ -5173,6 +5190,7 @@ mod tests {
             kappa_param_types: Vec::new(),
             data_bindings: Default::default(),
             theta_transform: Vec::new(),
+            theta_lower: Vec::new(),
             sigma_types,
             cov_eigenvalues: None,
             cov_condition_number: None,
@@ -8798,7 +8816,12 @@ mod tests {
                 "eta_LP" => ("TH_LP", 0.7, ThetaTransform::LogitProbability),
                 _ => return None,
             };
-            Some(EtaLinkedTheta { name: name.into(), value, transform: Some(transform) })
+            Some(EtaLinkedTheta {
+                name: name.into(),
+                value,
+                transform: Some(transform),
+                lower: None,
+            })
         };
         let mut options = Vec::new();
         for type_tag in [false, true] {
@@ -8936,8 +8959,11 @@ mod tests {
     }
 
     /// #1884 extras: the spread clause's edge cases on `typical_value_clause`
-    /// directly, and `eta_linked_theta`'s by-name rule. Additive: a θ of 0
-    /// adds nothing, a negative θ uses `|θ|`. Logit: the θ's transform decides
+    /// directly, and `eta_linked_theta`'s by-name rule. Additive (#3236): a CV%
+    /// only for a θ > 0 declared non-negative (lower bound ≥ 0, the packing
+    /// rule); a lower bound below 0, `-inf` or `NaN` (JSON's `-inf`) is a
+    /// location and gets none, whatever θ's sign; an unknown bound falls back to
+    /// θ > 0. Logit: the lower bound plays no part; the θ's transform decides
     /// the scale and wins over the ETA's type; an unknown transform falls back
     /// to the ETA's type, both ways (the pair straddles that gate); a
     /// probability-scale θ outside (0, 1) adds nothing. Log-normal and custom
@@ -8945,13 +8971,35 @@ mod tests {
     #[test]
     fn omega_rows_typical_value_clause_edges() {
         use EtaParamType::*;
-        let th = |value, transform| EtaLinkedTheta { name: "TH".into(), value, transform };
+        let th =
+            |value, transform| EtaLinkedTheta { name: "TH".into(), value, transform, lower: None };
         let id = Some(ThetaTransform::Identity);
-        assert_eq!(typical_value_clause(Some(Additive), 0.25, &th(0.0, id)), None);
-        assert_eq!(
-            typical_value_clause(Some(Additive), 0.25, &th(-2.0, id)).as_deref(),
-            Some(", CV% = 25.0 at TH = -2.0000")
-        );
+        let add = |lower: Option<f64>, value: f64| {
+            let theta = EtaLinkedTheta { lower, ..th(value, id) };
+            typical_value_clause(Some(Additive), 0.25, &theta)
+        };
+        // Rows a–k of the #3236 plan; SD = 0.5, so CV% = 50/θ.
+        let cv = [
+            ("a", Some(0.01), 5.0, ", CV% = 10.0 at TH = 5.0000"),
+            ("b", Some(0.0), 3.0, ", CV% = 16.7 at TH = 3.0000"),
+            ("i", None, 0.7, ", CV% = 71.4 at TH = 0.7000"),
+        ];
+        for (row, lower, value, want) in cv {
+            assert_eq!(add(lower, value).as_deref(), Some(want), "row {row}");
+        }
+        let none = [
+            ("c", Some(-50.0), -4.13),
+            ("d", Some(-50.0), 0.5),
+            ("e", Some(-50.0), 28.6),
+            ("f", Some(f64::NEG_INFINITY), 3.0),
+            ("g", Some(f64::NAN), 3.0),
+            ("h", Some(0.0), 0.0),
+            ("j", None, -2.0),
+            ("k", None, 0.0),
+        ];
+        for (row, lower, value) in none {
+            assert_eq!(add(lower, value), None, "row {row}");
+        }
         let as_logit = Some(", +/-1 SD = [0.538, 0.777]");
         let as_prob = Some(", +/-1 SD = [0.574, 0.801]");
         for (t, tf, want) in [
@@ -8964,6 +9012,13 @@ mod tests {
                 typical_value_clause(Some(t), 0.3, &th(0.7, tf)).as_deref(),
                 want,
                 "{t:?} {tf:?}"
+            );
+            // Row l: a location-like lower bound does not reach the logit arm.
+            let bounded = EtaLinkedTheta { lower: Some(-50.0), ..th(0.7, tf) };
+            assert_eq!(
+                typical_value_clause(Some(t), 0.3, &bounded).as_deref(),
+                want,
+                "row l {t:?} {tf:?}"
             );
         }
         assert_eq!(
@@ -8987,9 +9042,14 @@ mod tests {
             Some(EtaLinkedTheta {
                 name: "TH_LP".into(),
                 value: 0.7,
-                transform: Some(ThetaTransform::LogitProbability)
+                transform: Some(ThetaTransform::LogitProbability),
+                lower: None,
             })
         );
+        // The lower bound is read at the θ's own index (#3236); `-inf` survives.
+        r.theta_lower = vec![0.01, 0.1, f64::NEG_INFINITY, -50.0];
+        assert_eq!(eta_linked_theta(&r, "eta_LP").and_then(|t| t.lower), Some(-50.0));
+        assert_eq!(eta_linked_theta(&r, "eta_LGT").and_then(|t| t.lower), Some(f64::NEG_INFINITY));
         let info = |n: &str, th: &str| EtaParamInfo {
             eta_name: n.into(),
             param_type: Additive,

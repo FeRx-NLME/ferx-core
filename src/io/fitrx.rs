@@ -611,6 +611,10 @@ struct ThetaWire {
     se: Option<Vec<f64>>,
     fixed: Vec<bool>,
     transform: Vec<String>,
+    /// Declared lower bound of each θ (`None` = unbounded), or empty when
+    /// unknown (a bundle written before #3236).
+    #[serde(default)]
+    lower: Vec<Option<f64>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1640,6 +1644,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
                 .iter()
                 .map(|t| theta_transform_to_str(*t).into())
                 .collect(),
+            lower: r.theta_lower.iter().map(|&lo| lo.is_finite().then_some(lo)).collect(),
         },
         omega: OmegaWire {
             names: r.eta_names.clone(),
@@ -3342,6 +3347,13 @@ fn validate_parallel_lengths(w: &FitWire) -> Result<(), FitrxError> {
             n_theta
         ));
     }
+    if !w.theta.lower.is_empty() && w.theta.lower.len() != n_theta {
+        return bail(format!(
+            "theta.lower ({}) does not match theta.estimates ({})",
+            w.theta.lower.len(),
+            n_theta
+        ));
+    }
     if let Some(se) = &w.theta.se {
         if se.len() != n_theta {
             return bail(format!(
@@ -3795,6 +3807,7 @@ fn wire_to_fit_result(
         eta_param_info,
         kappa_param_types,
         theta_transform,
+        theta_lower: w.theta.lower.into_iter().map(|lo| lo.unwrap_or(f64::NEG_INFINITY)).collect(),
         sigma_types,
         cov_eigenvalues: w.cov_eigenvalues,
         cov_condition_number: w.cov_condition_number,
@@ -5482,6 +5495,39 @@ mod tests {
                 }
                 other => panic!("sir_seed {seed}: expected Corrupt, got {:?}", other.map(|_| ())),
             }
+        }
+    }
+
+    /// #3236: the θ lower bounds survive a save/load (an unbounded `-inf`
+    /// included), so a reloaded fit prints the OMEGA CV% the live one did. A
+    /// bundle written before the field loads as empty (unknown, the θ > 0
+    /// fallback); a `lower` of the wrong length is `Corrupt`.
+    #[test]
+    fn roundtrip_theta_lower() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("theta_lower.fitrx");
+        let mut r = minimal_fit_result();
+        r.theta_lower = vec![0.01, f64::NEG_INFINITY, -50.0];
+        let p = dummy_population(&["S1", "S2"], 3);
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        let loaded = load_fit(&path).unwrap();
+        assert_eq!(loaded.fit.theta_lower, r.theta_lower);
+
+        let load_edited = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = serde_json::to_value(build_fit_wire(&r)).unwrap();
+            edit(&mut value);
+            let wire: FitWire = serde_json::from_value(value).unwrap();
+            wire_to_fit_result(wire, r.subjects.clone(), Vec::new())
+        };
+        let old = load_edited(&|v| {
+            v["theta"].as_object_mut().unwrap().remove("lower");
+        });
+        assert_eq!(old.unwrap().theta_lower, Vec::<f64>::new());
+        match load_edited(&|v| v["theta"]["lower"] = serde_json::json!([0.01])) {
+            Err(FitrxError::Corrupt(msg)) => {
+                assert!(msg.contains("theta.lower (1) does not match theta.estimates (3)"), "{msg}")
+            }
+            other => panic!("expected Corrupt, got {:?}", other.map(|_| ())),
         }
     }
 

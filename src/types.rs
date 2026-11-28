@@ -8973,6 +8973,11 @@ pub struct FitResult {
     /// Per-theta transformation (Identity / Log / Logit), parallel to `theta`.
     /// Tells the R layer whether a theta must be back-transformed before display.
     pub theta_transform: Vec<ThetaTransform>,
+    /// Declared lower bound of each θ, parallel to `theta` (`-inf` when
+    /// unbounded). Empty when unknown (a hand-built result or older JSON).
+    /// Decides whether an additive ETA's OMEGA row may show a CV% (#3236).
+    #[serde(default)]
+    pub theta_lower: Vec<f64>,
     /// Per-sigma type (Proportional / Additive), parallel to `sigma`.
     pub sigma_types: Vec<SigmaType>,
     /// Eigenvalues of the correlation matrix of free (non-fixed) parameters,
