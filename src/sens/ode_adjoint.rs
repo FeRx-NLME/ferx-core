@@ -803,13 +803,24 @@ fn adjoint_gradient(
         }
         objective => objective,
     };
+    #[allow(clippy::too_many_arguments)]
     fn go(
-        sc: &Scoped, subject: &Subject, template: &ModelParameters, x: &[f64],
-        objective: Objective, held: bool, eta_dx: Option<&mut ModeOut>,
+        model: &CompiledModel, sc: &Scoped, subject: &Subject, template: &ModelParameters,
+        x: &[f64], objective: Objective, held: bool, eta_dx: Option<&mut ModeOut>,
     ) -> Option<Vec<f64>> {
+        // A polish step can cross the walk/twin switch, so each attempt records on the engine
+        // its own `eta` routes to, never on the one `scope` resolved at `η̂` (#3234). `eta` is
+        // in the recordings' axis basis; the router reads the stacked vector.
+        let engine = |eta: &[f64]| -> Option<&CompiledModel> {
+            let theta = &sc.params.theta;
+            Some(match expand_nested(model, sc.layout.as_deref(), eta, eta)? {
+                Some((stacked, _)) => engine_at(model, subject, theta, &stacked),
+                None => engine_at(model, subject, theta, eta),
+            })
+        };
         let go_run = |eta: &[f64], eta_dx: Option<&mut ModeOut>| match objective {
             Objective::Agq { n_agq, exact } => run_agq(
-                sc.model,
+                engine(eta)?,
                 subject,
                 sc.layout.as_deref(),
                 template,
@@ -822,7 +833,7 @@ fn adjoint_gradient(
                 eta_dx,
             ),
             _ => run(
-                sc.model,
+                engine(eta)?,
                 sc.pop_model,
                 subject,
                 sc.layout.as_deref(),
@@ -861,7 +872,7 @@ fn adjoint_gradient(
         }
         polish_mode(&sc.eta, o, polish_steps(), |eta, o| attempt(eta, Some(o)))
     }
-    go(&sc, subject, template, x, objective, held, eta_dx)
+    go(model, &sc, subject, template, x, objective, held, eta_dx)
 }
 
 /// The gradient [`polish_mode`] walks `‖∇_η l‖∞` down to.
@@ -2837,8 +2848,8 @@ fn resolve<'m, 'l>(
     layout: Option<&'l crate::stats::stacked_layout::StackedLayout>,
 ) -> Option<(&'m CompiledModel, usize, Vec<f64>, Option<crate::stats::stacked_layout::LayRef<'l>>)>
 {
+    let eff = engine_at(model, subject, theta, eta);
     let (eff, w, e, lay) = if model.n_kappa > 0 {
-        let eff = crate::pk::effective_model_for_eval_iov(model, subject, theta, eta);
         // The caller's layout is the subject's under any route: an ODE twin has the
         // model's `n_eta` / `n_kappa` and, being parsed from the emitted source, its levels.
         let lay = match layout {
@@ -2857,9 +2868,23 @@ fn resolve<'m, 'l>(
         }
         let mut e = crate::scratch::take_with_capacity(eta.len());
         e.extend_from_slice(eta);
-        (crate::pk::effective_model_for_eval(model, subject, theta, eta), model.n_eta, e, None)
+        (eff, model.n_eta, e, None)
     };
     Some((eff, w, e, lay))
+}
+
+/// The engine the predictor evaluates `subject` on at `(theta, eta)` (`eta` stacked under
+/// IOV): a closed-form absorption model may route to its ODE twin near its flip-flop switch.
+/// [`resolve`] and every polish attempt of [`adjoint_gradient`] ask it at their own point, so
+/// a derivative is recorded on the engine its point routes to (#3234).
+fn engine_at<'m>(
+    model: &'m CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+) -> &'m CompiledModel {
+    if model.n_kappa > 0 {
+        crate::pk::effective_model_for_eval_iov(model, subject, theta, eta)
+    } else {
+        crate::pk::effective_model_for_eval(model, subject, theta, eta)
+    }
 }
 
 /// The number of random effects a recording of `subject` is over: `n_eta`, the stacked

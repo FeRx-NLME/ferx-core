@@ -589,6 +589,12 @@ pub(crate) trait RecHooks: Sized {
     #[cfg(feature = "markov")]
     #[inline]
     fn note_declined() {}
+    /// This engine declines the point being recorded because of the point's own values (the
+    /// absorption walk's flip-flop check sends it to the ODE twin, #3234), so a recording
+    /// that fails here is the point's failure, not the subject's. Nothing but a recording
+    /// type has anything to note.
+    #[inline]
+    fn note_point_decline(_why: &str) {}
     /// The span [`Self::span_hint`] left, taken (`None` once taken, and on every type but a
     /// recording one).
     #[inline]

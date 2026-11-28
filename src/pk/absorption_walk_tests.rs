@@ -553,6 +553,154 @@ fn walk_domain_is_decided_per_interval_and_open_dose_pair() {
     .is_none());
 }
 
+/// #3234 fix B: a recording of the walk at a point whose own values send it to the twin (the
+/// per-pair flip-flop check, `fastest_rate`'s `Q = 0` and confluent arms) fails as that
+/// **point's** (`FailScope::Point`: FD for this call only), never as the subject's. Each arm is
+/// named by the failure text, so deleting any one call reddens its own case. Controls: the same
+/// pair inside the domain is `Walk`; a bare finite `end(None)` and the structural reset arm stay
+/// `Subject`, which condemns. Mutation: `note_point_decline` a no-op for `Tr` → `Subject`.
+#[test]
+fn a_walk_recording_at_a_point_routed_to_the_twin_fails_as_that_point() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit::{begin, end, FailScope, Tr};
+    let disp = |cl: Tr, q: f64, v2: f64| PkDual {
+        cl,
+        v: Tr::from_f64(10.0),
+        q: Tr::from_f64(q),
+        v2: Tr::from_f64(v2),
+        ka: Tr::from_f64(0.0),
+        q3: Tr::from_f64(0.0),
+        v3: Tr::from_f64(0.0),
+        f: Tr::from_f64(1.0),
+    };
+    let dose = |arrival: f64, ktr: f64| AbsDose {
+        arrival: Tr::from_f64(arrival),
+        mass: Tr::from_f64(100.0),
+        a: Tr::from_f64(2.0),
+        b: Tr::from_f64(3.0 / ktr),
+    };
+    let mut subject = subject_from(
+        &[(0.0, 1, 70.0), (6.0, 2, 70.0)],
+        &[(3.0, 1, 70.0), (8.0, 2, 70.0), (12.0, 2, 70.0)],
+    );
+    // Records the domain of `model` with `ke` per occasion (occasion 2's an η, so its check is
+    // recorded) and
+    // the 2-cpt `(q, v2)`; the verdict and how `end(None)` (the walk's `None`) fails.
+    let record = |model: &CompiledModel, subject: &Subject, ke: [f64; 2], q: f64, v2: f64| {
+        begin();
+        let lo = disp(Tr::from_f64(ke[0] * 10.0), q, v2);
+        let hi = disp(Tr::eta(0, ke[1]) * Tr::from_f64(10.0), q, v2);
+        let doses = [dose(0.0, 0.3), dose(6.0, 3.0)];
+        let schedule =
+            EventSchedule::for_subject(subject, model.pk_model, &subject.doses, &[0.0; 2]);
+        let d = walk_domain(model.pk_model, &schedule, &doses, &[lo, hi], &[lo, hi, hi], &[]);
+        let (why, scope) = end(None).err().expect("a bare end(None) fails");
+        (d, why, scope)
+    };
+    let one = model_1cpt("transit");
+    let (d, why, scope) = record(&one, &subject, [0.1, 0.4], 0.0, 0.0);
+    assert_eq!(d, WalkDomain::Twin, "slow open dose × fast ke");
+    assert!(why.contains("flip-flop pair"), "{why}");
+    assert_eq!(scope, FailScope::Point, "a value-dependent twin verdict is the point's");
+    // The straddle's other side: inside the domain nothing is noted, and a bare `end(None)`
+    // (any other failure of the walk) still condemns the subject.
+    let (d, why, scope) = record(&one, &subject, [0.1, 0.2], 0.0, 0.0);
+    assert_eq!(d, WalkDomain::Walk);
+    assert_eq!((why.as_str(), scope), ("the recorder returned None", FailScope::Subject));
+
+    let two = model_2cpt("transit");
+    let (d, why, scope) = record(&two, &subject, [0.1, 0.02], 0.0, 60.0);
+    assert_eq!(d, WalkDomain::Twin, "a disconnected peripheral");
+    assert!(why.contains("Q = 0"), "{why}");
+    assert_eq!(scope, FailScope::Point);
+    // `k10 = k21 = 1` with `k12 = 1e-17`: `s² − 4d` rounds to 0, so `α = β`, on both
+    // occasions (occasion 2's `k10` a recorded value).
+    let (d, why, scope) = record(&two, &subject, [1.0, 1.0], 1e-16, 1e-16);
+    assert_eq!(d, WalkDomain::Twin, "confluent macro rates");
+    assert!(why.contains("confluent"), "{why}");
+    assert_eq!(scope, FailScope::Point);
+
+    // The structural reset arm sends the subject to the twin at every point: a walk recording
+    // there is a routing defect, and stays the subject's.
+    subject.reset_times = vec![7.0];
+    let (d, why, scope) = record(&one, &subject, [0.1, 0.2], 0.0, 0.0);
+    assert_eq!(d, WalkDomain::Twin, "a reset timeline");
+    assert_eq!((why.as_str(), scope), ("the recorder returned None", FailScope::Subject));
+}
+
+/// #3234 step 5 on the walk: a long regimen's old windows have incomplete gammas whose prefactor
+/// underflows, so the walk reaches `gamma_pq_g`'s underflow arm (counted), and the arm changes
+/// no prediction bit and no jet (`==`, ±0 equal) against the body evaluated without it. 2-cpt
+/// transit, 40 BID doses over two occasions with κ on `CL`, `n`, `MTT` and `F`, `WT` on `CL`
+/// changing at every dose. The jets are over a shared shift of every dose's `MTT` (lane 0) and
+/// every record's `CL` (lane 1). Mutation: delete the arm → the count is 0.
+#[test]
+fn the_walk_reaches_the_gamma_underflow_arm_and_it_changes_no_bit() {
+    use crate::sens::dual2::Dual2;
+    use crate::stats::special::{GAMMA_UNDERFLOW_ARM_OFF, GAMMA_UNDERFLOW_RETURNS};
+    let model = model_2cpt("transit");
+    let theta = model.default_params.theta.clone();
+    let occ = |k: usize| if k < 20 { 1 } else { 2 };
+    let doses: Vec<_> = (0..40).map(|k| (12.0 * k as f64, occ(k), 60.0 + k as f64)).collect();
+    let obs: Vec<_> = (0..40).map(|k| (12.0 * k as f64 + 3.0, occ(k), 60.0 + k as f64)).collect();
+    let subject = subject_from(&doses, &obs);
+    let kappas = vec![vec![0.10, 0.25, -0.30, 0.05], vec![-0.15, -0.20, 0.20, -0.10]];
+    let (dose, at_obs, only) = iov_event_params(&model, &subject, &theta, &[ETA_V], &kappas);
+    let x = f64_inputs(model.pk_model, &subject, &dose, &at_obs, &only);
+    type D = Dual2<2>;
+    let k = D::from_f64;
+    let lift = |p: &PkDual<f64>| PkDual {
+        cl: D::var(p.cl, 1),
+        v: k(p.v),
+        q: k(p.q),
+        v2: k(p.v2),
+        ka: k(p.ka),
+        q3: k(p.q3),
+        v3: k(p.v3),
+        f: k(p.f),
+    };
+    let d_doses: Vec<_> = x
+        .doses
+        .iter()
+        .map(|d| AbsDose { arrival: k(d.arrival), mass: k(d.mass), a: k(d.a), b: D::var(d.b, 0) })
+        .collect();
+    let (dd, od, pd): (Vec<_>, Vec<_>, Vec<_>) = (
+        x.dose_disp.iter().map(lift).collect(),
+        x.obs_disp.iter().map(lift).collect(),
+        x.only_disp.iter().map(lift).collect(),
+    );
+    let eval = || {
+        let f = absorption_walk_predictions(model.pk_model, &subject, &dose, &at_obs, &only, None)
+            .expect("the fixture sits inside the tilting domain");
+        let n = f.len();
+        let d = absorption_walk_g(model.pk_model, &x.schedule, &d_doses, &dd, &od, &pd, n, None)
+            .expect("the dual walk serves it too");
+        (f, d)
+    };
+    GAMMA_UNDERFLOW_RETURNS.set(0);
+    let (f_on, d_on) = eval();
+    let hits = GAMMA_UNDERFLOW_RETURNS.get();
+    GAMMA_UNDERFLOW_ARM_OFF.set(true);
+    let (f_off, d_off) = eval();
+    GAMMA_UNDERFLOW_ARM_OFF.set(false);
+    println!("#3234 walk: {hits} underflow returns over {} predictions", f_on.len());
+    assert!(hits > 0, "the walk never reached the underflow arm");
+    assert!(f_on.iter().all(|v| v.is_finite() && *v > 0.0), "{f_on:?}");
+    let same = |a: f64, b: f64| a == b || a.to_bits() == b.to_bits();
+    for (i, (a, b)) in f_on.iter().zip(&f_off).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "prediction {i}: {a:e} vs {b:e}");
+    }
+    for (i, (a, b)) in d_on.iter().zip(&d_off).enumerate() {
+        assert_eq!(a.value.to_bits(), b.value.to_bits(), "dual value {i}");
+        let (ja, jb) = (
+            [a.grad.to_vec(), a.hess.concat()].concat(),
+            [b.grad.to_vec(), b.hess.concat()].concat(),
+        );
+        assert!(ja.iter().all(|v| v.is_finite()), "jet {i}: {ja:?}");
+        assert!(ja.iter().zip(&jb).all(|(p, q)| same(*p, *q)), "jet {i}: {ja:?} vs {jb:?}");
+    }
+    assert!(d_on.iter().any(|d| d.grad[0] != 0.0 && d.grad[1] != 0.0), "the jets carry both lanes");
+}
+
 // ── Routing (T6) ──────────────────────────────────────────────────────────────────────
 
 /// Whitespace-split rows of a NONMEM output file.
