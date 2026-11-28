@@ -1180,8 +1180,8 @@ fn model_2cpt_covmodel(kernel: &str, relations: &str) -> CompiledModel {
 /// The re-emitted block failed two ways, and the cases cover both: with auto-generated θ
 /// names (`cl`, `v1`) the second desugar defers to the θ the first one declared and
 /// multiplies the factor in again; with explicit `=> NAME(...)` names (`cl_v1_sex`) it
-/// declares that θ twice, so the twin's parse fails and the model silently has no twin
-/// (`twin()` panics).
+/// declares that θ twice, so the twin's parse fails and the model silently has no twin.
+/// Every case is evaluated before the one assertion, so a red run lists all six.
 #[test]
 fn the_twin_applies_a_covariate_model_relation_once() {
     let mut subject = subject_from(
@@ -1219,9 +1219,15 @@ fn the_twin_applies_a_covariate_model_relation_once() {
         ),
     ];
     let eta = [0.0, 0.0];
+    // Every case is checked before anything is asserted, so one run names each red case.
+    let mut red: Vec<String> = Vec::new();
     for kernel in ["transit", "ig"] {
         for (case, relations) in cases {
             let model = model_2cpt_covmodel(kernel, relations);
+            let Some(tw) = model.absorption_ode_equivalent.as_ref().map(|e| e.built()) else {
+                red.push(format!("{kernel}/{case}: no ODE twin was built"));
+                continue;
+            };
             // Auto-generated θ start at PsN's scm defaults (~0.001), where every factor is
             // ≈ 1; set each covariate θ so its factor is far from 1 (0.80, 0.74, 0.70).
             let mut theta = model.default_params.theta.clone();
@@ -1243,14 +1249,17 @@ fn the_twin_applies_a_covariate_model_relation_once() {
                 None,
             )
             .unwrap_or_else(|| panic!("{kernel}/{case}: the fixture sits in the tilting domain"));
-            let tw = crate::pk::compute_predictions_with_tv(twin(&model), &subject, &theta, &eta);
+            let tw = crate::pk::compute_predictions_with_tv(tw, &subject, &theta, &eta);
             let rel = worst_rel(&tw, &walk);
             println!("#3243 {kernel}/{case}: twin vs walk {rel:.3e}");
             // Realised at c92fa891d + fix: ≤ 4.6e-13 (ig/v1), the twin's own
             // `ode_reltol = 1e-12` error; ~11x headroom. Unfixed: 0.32 (transit/cl).
-            assert!(rel < 5e-12, "{kernel}/{case}: twin vs walk {rel:.3e}");
+            if !(rel < 5e-12) {
+                red.push(format!("{kernel}/{case}: twin vs walk {rel:.3e}"));
+            }
         }
     }
+    assert!(red.is_empty(), "twin and walk disagree:\n{}", red.join("\n"));
 }
 
 /// #3243 NONMEM anchor (`nonmem_anchor/transit_covmodel_twin.ctl`): a 2-cpt transit model whose
