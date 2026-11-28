@@ -82,6 +82,36 @@ fn yaml_of(r: &FitResult) -> String {
     std::fs::read_to_string(&path).expect("yaml read")
 }
 
+/// #3236: the σ CV% follows `sigma_log_scale` in every renderer (console σ rows,
+/// mixture override rows, YAML), through the one `sigma_cv_pct`. A log-scale SD
+/// gets the exact `√(exp(σ²) − 1)·100`: `add` 0.4 → 41.7 (not 40.0), `add_MIX2`
+/// 0.7 → 79.5 (not 70.0). A natural proportional σ keeps `σ·100` (`prop` 0.05 →
+/// 5.0), and a natural additive σ none. Mutations: `σ·100` for the log-scale arm
+/// (41.7 → 40.0); drop the log-scale arm (no CV% on `add`); index the override by
+/// its row instead of `param.index`.
+#[test]
+fn sigma_cv_pct_follows_log_scale_in_every_renderer() {
+    let mut r = result();
+    let natural = format_summary(&r);
+    assert!(!row(&natural, "add").contains("CV%"), "{natural}");
+    assert!(!row(&natural, "add_MIX2").contains("CV%"), "{natural}");
+    assert!(row(&natural, "prop").contains("(CV% = 5.0)"), "{natural}");
+    r.sigma_log_scale = vec![false, true];
+    let text = format_summary(&r);
+    assert!(row(&text, "prop").contains("(CV% = 5.0)"), "{text}");
+    assert!(row(&text, "add").contains("= 0.400000  (CV% = 41.7)  SE ="), "{text}");
+    assert!(row(&text, "add_MIX2").contains("= 0.700000  (CV% = 79.5)  SE ="), "{text}");
+    let yaml = yaml_of(&r);
+    assert!(yaml.contains("cv_pct: 41.65"), "{yaml}");
+    assert!(yaml.contains("cv_pct: 5.00"), "{yaml}");
+    assert_eq!(sigma_cv_pct(&r, 0, 0.05), Some(5.0));
+    assert_eq!(sigma_cv_pct(&r, 1, 0.0), Some(0.0));
+    r.sigma_log_scale = vec![false, false];
+    assert_eq!(sigma_cv_pct(&r, 1, 0.4), None);
+    // A σ beyond the recorded types and flags (a hand-built result) has no CV%.
+    assert_eq!(sigma_cv_pct(&r, 5, 0.4), None);
+}
+
 /// T2 (#2833): the covariance labels name every packed row — the overrides by their
 /// descriptors (`log_chol_` for Ω, bare for σ), then ρ — with or without a recorded Ω
 /// layout, and each label is `coordinate_names`' entry for that row (with the

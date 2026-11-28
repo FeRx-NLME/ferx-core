@@ -485,6 +485,19 @@ fn format_omega_rows_held(
 /// The `--- SIGMA Estimates ---` rows: `name = σ  (CV% = σ·100)  SE = …` for a
 /// proportional σ (SD scale), `name = σ  SE = …` for additive, `[FIX]` with
 /// `SE = ---` when fixed.
+/// The CV% of residual-error component `i` at SD `sigma`, or `None` when it is in
+/// `DV` units (an additive σ on the natural scale, a `log_combined` ADD): the exact
+/// log-normal [`cv_pct`]`(σ²)` for an SD on the log scale under log-transform-both-
+/// sides (`FitResult::sigma_log_scale`), `σ·100` for a natural-scale proportional σ
+/// (exact: `SD(Y)/F = σ`). The one rule for every σ row: console, mixture
+/// overrides, YAML (#3236).
+fn sigma_cv_pct(result: &FitResult, i: usize, sigma: f64) -> Option<f64> {
+    if result.sigma_log_scale.get(i).copied().unwrap_or(false) {
+        return Some(cv_pct(sigma * sigma));
+    }
+    (result.sigma_types.get(i) == Some(&SigmaType::Proportional)).then_some(sigma * 100.0)
+}
+
 fn format_sigma_rows(result: &FitResult) -> String {
     use std::fmt::Write;
     let mut out = String::new();
@@ -503,16 +516,16 @@ fn format_sigma_rows(result: &FitResult) -> String {
                     .filter(|_| se_held(result, ParameterKind::Sigma, i).is_none()),
             )
         };
-        let _ = match result.sigma_types.get(i).copied() {
-            Some(SigmaType::Proportional) => writeln!(
+        let _ = match sigma_cv_pct(result, i, s) {
+            Some(cv) => writeln!(
                 out,
-                "  {:<20} = {:.6}  (CV% = {:.1})  SE = {}",
+                "  {:<20} = {:.6}  (CV% = {})  SE = {}",
                 label,
                 s,
-                s * 100.0,
+                console_cv_pct(cv),
                 se_str,
             ),
-            _ => writeln!(out, "  {:<20} = {:.6}  SE = {}", label, s, se_str),
+            None => writeln!(out, "  {:<20} = {:.6}  SE = {}", label, s, se_str),
         };
     }
     out
@@ -618,16 +631,16 @@ fn format_mixture_override_rows(result: &FitResult) -> String {
                 let note = note_suffix(variance_note(t, row.value, false), show_cv);
                 writeln!(out, "  {:<20} = {:.6}{}  SE = {}", label, row.value, note, se)
             }
-            _ => match result.sigma_types.get(row.param.index).copied() {
-                Some(SigmaType::Proportional) => writeln!(
+            _ => match sigma_cv_pct(result, row.param.index, row.value) {
+                Some(cv) => writeln!(
                     out,
-                    "  {:<20} = {:.6}  (CV% = {:.1})  SE = {}",
+                    "  {:<20} = {:.6}  (CV% = {})  SE = {}",
                     label,
                     row.value,
-                    row.value * 100.0,
+                    console_cv_pct(cv),
                     se
                 ),
-                _ => writeln!(out, "  {:<20} = {:.6}  SE = {}", label, row.value, se),
+                None => writeln!(out, "  {:<20} = {:.6}  SE = {}", label, row.value, se),
             },
         };
     }
@@ -3808,6 +3821,7 @@ mod tests {
             data_bindings: Default::default(),
             theta_transform: Vec::new(),
             theta_lower: Vec::new(),
+            sigma_log_scale: Vec::new(),
             sigma_types,
             cov_eigenvalues: None,
             cov_condition_number: None,
@@ -5191,6 +5205,7 @@ mod tests {
             data_bindings: Default::default(),
             theta_transform: Vec::new(),
             theta_lower: Vec::new(),
+            sigma_log_scale: Vec::new(),
             sigma_types,
             cov_eigenvalues: None,
             cov_condition_number: None,

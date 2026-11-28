@@ -424,8 +424,8 @@ pub(crate) fn sigma_section(result: &FitResult) -> Section {
                 .to_string(),
             ),
         );
-        if matches!(sigma_type, Some(SigmaType::Proportional)) {
-            e.push("cv_pct", Value::Pct(s * 100.0));
+        if let Some(cv) = sigma_cv_pct(result, i, s) {
+            e.push("cv_pct", Value::Cv(cv));
         }
         e.push_se(SeState::of(result, ParameterKind::Sigma, i, fixed, se));
         section.entries.push(e);

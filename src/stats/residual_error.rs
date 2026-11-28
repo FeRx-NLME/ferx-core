@@ -624,10 +624,31 @@ impl ErrorSpec {
     /// referenced by any endpoint default to `Additive`. Either way the
     /// returned length always equals `n_sigma`.
     pub fn sigma_types(&self, n_sigma: usize) -> Vec<SigmaType> {
-        let mut out = vec![SigmaType::Additive; n_sigma];
+        self.per_sigma(n_sigma, SigmaType::Additive, ErrorModel::sigma_types)
+    }
+
+    /// Whether each entry of the flat sigma vector is an SD on the log scale, as
+    /// a `Vec` of length `n_sigma`: under log-transform-both-sides
+    /// (`log_transform`, all endpoints or none), an additive endpoint's σ and a
+    /// `log_combined` endpoint's PROP. A `log_combined` ADD is in natural `DV`
+    /// units. Its CV% is the log-normal `√(exp(σ²) − 1)`, not `σ` (#3236).
+    pub(crate) fn sigma_log_scale(&self, n_sigma: usize, log_transform: bool) -> Vec<bool> {
+        self.per_sigma(n_sigma, false, |em| match em {
+            ErrorModel::Additive => vec![log_transform],
+            ErrorModel::LogCombined => vec![log_transform, false],
+            _ => vec![false; em.n_sigma()],
+        })
+    }
+
+    /// One `T` per entry of the flat sigma vector: `of(error_model)` stamped into
+    /// the slots each endpoint owns (`Single`: the leading ones), `default` elsewhere.
+    fn per_sigma<T: Copy>(
+        &self, n_sigma: usize, default: T, of: impl Fn(ErrorModel) -> Vec<T>,
+    ) -> Vec<T> {
+        let mut out = vec![default; n_sigma];
         match self {
             ErrorSpec::Single(em) => {
-                for (i, t) in em.sigma_types().into_iter().enumerate() {
+                for (i, t) in of(*em).into_iter().enumerate() {
                     if i < out.len() {
                         out[i] = t;
                     }
@@ -635,7 +656,7 @@ impl ErrorSpec {
             }
             ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
                 for ep in map.values() {
-                    let types = ep.error_model.sigma_types();
+                    let types = of(ep.error_model);
                     for (k, &idx) in ep.sigma_idx.iter().enumerate() {
                         if idx < out.len() {
                             out[idx] = types[k];
@@ -3163,6 +3184,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #3236: which σ is an SD on the log scale. Under LTBS an additive σ and a
+    /// `log_combined` PROP are; a `log_combined` ADD (natural `DV` units), a
+    /// trailing σ no endpoint owns, and every σ without LTBS are not. Per endpoint
+    /// the endpoint's own slots, in its order. Mutations: `vec![true, false]` →
+    /// `[true, true]` for `LogCombined` (the ADD row); ignore `log_transform` (the
+    /// natural rows); default `true` (the trailing slot).
+    #[test]
+    fn sigma_log_scale_input_space() {
+        use ErrorModel::*;
+        let single = |em, n, ltbs| ErrorSpec::Single(em).sigma_log_scale(n, ltbs);
+        assert_eq!(single(Additive, 1, true), vec![true]);
+        assert_eq!(single(Additive, 1, false), vec![false]);
+        assert_eq!(single(LogCombined, 2, true), vec![true, false]);
+        assert_eq!(single(Additive, 3, true), vec![true, false, false]);
+        for em in [Proportional, Combined] {
+            assert_eq!(single(em, 2, false), vec![false, false], "{em:?}");
+        }
+        let mut map = HashMap::new();
+        map.insert(1, EndpointError { error_model: Additive, sigma_idx: vec![2] });
+        map.insert(2, EndpointError { error_model: LogCombined, sigma_idx: vec![3, 0] });
+        let spec = ErrorSpec::PerCmt(map);
+        assert_eq!(spec.sigma_log_scale(5, true), vec![false, false, true, true, false]);
+        assert_eq!(spec.sigma_log_scale(5, false), vec![false; 5]);
     }
 
     /// Per-endpoint dispatch of the `LogCombined` loadings (the parser refuses LTBS per
