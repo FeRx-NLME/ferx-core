@@ -539,6 +539,8 @@ which the fit JSON and the `.fitrx` bundle carry as `starts`.
 - **covariance_method**: which estimator produced the standard errors — `r`, `s`
   or `rsr`. Present only when a covariance matrix was produced; see below.
 
+#### Estimation timing and environment
+
 The `estimation:` block replaces the standalone `{model}-timing.txt` file
 (removed in #704): `wall_time_secs` measures only the estimation step itself
 (not model parsing or data reading — the old timing file's `elapsed_seconds`
