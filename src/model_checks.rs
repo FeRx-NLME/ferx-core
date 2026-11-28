@@ -1114,7 +1114,7 @@ pub(crate) fn check_covariate_levels(
 /// engine plumbing).
 #[cfg(feature = "survival")]
 pub(crate) fn tv_reference(name: &str) -> String {
-    match name.strip_prefix(crate::parser::model_parser::LEVEL_INDEX_PREFIX) {
+    match tv_level_block(name) {
         Some(block) => format!("θ level block `{block}`, whose level changes between records"),
         None => format!("covariate `{name}`"),
     }
@@ -1123,19 +1123,30 @@ pub(crate) fn tv_reference(name: &str) -> String {
 /// The remedy sentence for [`tv_reference`]'s input, ending in `otherwise`.
 #[cfg(feature = "survival")]
 pub(crate) fn tv_remedy(name: &str, otherwise: &str) -> String {
-    match name.strip_prefix(crate::parser::model_parser::LEVEL_INDEX_PREFIX) {
-        Some(block) => format!(
-            "Key `{block}` on columns that are constant within the subject, or {otherwise}."
-        ),
+    match tv_level_block(name) {
+        Some(block) => format!("Key {}, or {otherwise}.", tv_rekey(block)),
         None => format!("Hold `{name}` constant within the subject, or {otherwise}."),
     }
+}
+
+/// The θ level block whose synthesized index column `name` is, if it is one: the one test
+/// every `E_ENDPOINT_TV_COVARIATE` text branches on (#2592).
+#[cfg(feature = "survival")]
+fn tv_level_block(name: &str) -> Option<&str> {
+    name.strip_prefix(crate::parser::model_parser::LEVEL_INDEX_PREFIX)
+}
+
+/// The object of the re-key remedy, after "key": the one wording every level arm uses.
+#[cfg(feature = "survival")]
+fn tv_rekey(block: &str) -> String {
+    format!("`{block}` on columns that are constant within the subject")
 }
 
 /// [`tv_remedy`] for a θ level block's index; `covariate`, verbatim, for a data covariate
 /// (whose remedy sentence differs per arm, #2592).
 #[cfg(feature = "survival")]
 fn tv_remedy_or(name: &str, otherwise: &str, covariate: &str) -> String {
-    if crate::parser::model_parser::is_level_index_column(name) {
+    if tv_level_block(name).is_some() {
         tv_remedy(name, otherwise)
     } else {
         covariate.to_string()
@@ -1147,7 +1158,7 @@ fn tv_remedy_or(name: &str, otherwise: &str, covariate: &str) -> String {
 #[cfg(feature = "survival")]
 fn tv_subject(name: &str) -> String {
     let reference = tv_reference(name);
-    if crate::parser::model_parser::is_level_index_column(name) {
+    if tv_level_block(name).is_some() {
         reference + ","
     } else {
         reference
@@ -1282,7 +1293,7 @@ pub(crate) fn check_survival_tv_covariates(
                         tv_reference(name),
                         subject.id,
                         // The level remedy is a sentence of its own.
-                        if crate::parser::model_parser::is_level_index_column(name) {
+                        if tv_level_block(name).is_some() {
                             format!(". {}", tv_remedy(name, "keep the block out of the generator"))
                         } else {
                             "; use a time-constant (baseline) covariate for now.".to_string()
@@ -1326,16 +1337,8 @@ pub(crate) fn check_survival_tv_covariates(
                             let name = &tv[0];
                             // The remedy is the second of two alternatives, so it is not
                             // `tv_remedy`'s sentence.
-                            let (what, remedy) = match name
-                                .strip_prefix(crate::parser::model_parser::LEVEL_INDEX_PREFIX)
-                            {
-                                Some(block) => (
-                                    "the block",
-                                    format!(
-                                        "key `{block}` on columns that are constant within the \
-                                         subject"
-                                    ),
-                                ),
+                            let (what, remedy) = match tv_level_block(name) {
+                                Some(block) => ("the block", format!("key {}", tv_rekey(block))),
                                 None => (
                                     "the covariate",
                                     "hold the covariate constant within each subject".to_string(),
