@@ -1135,7 +1135,7 @@ pub(crate) fn tv_remedy(name: &str, otherwise: &str) -> String {
 /// (whose remedy sentence differs per arm, #2592).
 #[cfg(feature = "survival")]
 fn tv_remedy_or(name: &str, otherwise: &str, covariate: &str) -> String {
-    if name.starts_with(crate::parser::model_parser::LEVEL_INDEX_PREFIX) {
+    if crate::parser::model_parser::is_level_index_column(name) {
         tv_remedy(name, otherwise)
     } else {
         covariate.to_string()
@@ -1147,7 +1147,7 @@ fn tv_remedy_or(name: &str, otherwise: &str, covariate: &str) -> String {
 #[cfg(feature = "survival")]
 fn tv_subject(name: &str) -> String {
     let reference = tv_reference(name);
-    if name.starts_with(crate::parser::model_parser::LEVEL_INDEX_PREFIX) {
+    if crate::parser::model_parser::is_level_index_column(name) {
         reference + ","
     } else {
         reference
@@ -1318,6 +1318,23 @@ pub(crate) fn check_survival_tv_covariates(
                         }
                         Err(()) => {
                             let name = &tv[0];
+                            // The remedy is the second of two alternatives, so it is not
+                            // `tv_remedy`'s sentence.
+                            let (what, remedy) = match name
+                                .strip_prefix(crate::parser::model_parser::LEVEL_INDEX_PREFIX)
+                            {
+                                Some(block) => (
+                                    "the block",
+                                    format!(
+                                        "key `{block}` on columns that are constant within the \
+                                         subject"
+                                    ),
+                                ),
+                                None => (
+                                    "the covariate",
+                                    "hold the covariate constant within each subject".to_string(),
+                                ),
+                            };
                             return refuse(
                                 "markov_model",
                                 format!(
@@ -1325,27 +1342,12 @@ pub(crate) fn check_survival_tv_covariates(
                                  for subject `{}`, and this model's drug-driven \
                                  (time-inhomogeneous) CTMM generator reads an [odes] solve run \
                                  at the baseline covariate values, but it has no compiled \
-                                 `[odes]` / `[individual_parameters]` program, so whether the \
-                                 covariate reaches that solve cannot be determined (#1854). \
+                                 `[odes]` / `[individual_parameters]` program, so whether \
+                                 {what} reaches that solve cannot be determined (#1854). \
                                  Build the model through `parse_model_string` / \
-                                 `parse_model_file`{}",
+                                 `parse_model_file`, or {remedy}.",
                                     tv_subject(name),
                                     subject.id,
-                                    // The level remedy is a sentence of its own.
-                                    if name.starts_with(
-                                        crate::parser::model_parser::LEVEL_INDEX_PREFIX
-                                    ) {
-                                        format!(
-                                            ". {}",
-                                            tv_remedy(
-                                                name,
-                                                "keep the block out of the disposition"
-                                            )
-                                        )
-                                    } else {
-                                        ", or hold the covariate constant within each subject."
-                                            .to_string()
-                                    },
                                 ),
                             );
                         }
