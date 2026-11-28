@@ -517,8 +517,8 @@ FOCE/FOCEI outer gradient with no `gradient = fd` needed.
 **Inner EBE loop also handles expression scaling analytically (since #486).** The
 light inner-gradient provider now carries the η-only quotient rule
 `∂(f/scale)/∂η = (∂f/∂η)/scale − f·(∂scale/∂η)/scale²` — the η-block of the outer's
-quotient rule, evaluated once per subject over the same `Dual2`-differentiable scale
-program — so the per-subject inner EBE loop is exact for an η-dependent expression
+quotient rule, evaluated at each observation's record over the same differentiable scale
+program (#3248) — so the per-subject inner EBE loop is exact for an η-dependent expression
 `obs_scale` like `1000 / V`, not just the outer gradient. The ODE (`[odes]`) path also
 serves an η-dependent `obs_scale` analytically on both loops: on the static walk since
 #486, on the **non-IOV time-varying-covariate** walk since #486 (each observation's

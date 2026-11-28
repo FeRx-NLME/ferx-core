@@ -1749,7 +1749,7 @@ fn closed_form_finish<T: VmNum>(
 /// `fill_iov_record_params` build them. Serves time-varying covariates, `TIME`, oral
 /// infusion and closed-form IOV, with analytic `init(...)` impulses, a Form C readout
 /// (at each observation's own parameters, as production evaluates it under IOV too) and
-/// output scaling (per occasion group under IOV).
+/// output scaling (per observation, under its occasion's κ under IOV, #3248).
 fn record_analytic_events<T: VmNum>(
     model: &CompiledModel, subject: &Subject,
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], eta: &[f64],

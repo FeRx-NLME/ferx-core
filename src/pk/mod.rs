@@ -1772,6 +1772,13 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
             // needed (#769).
             // Each group divides only its own observations, so a TV-covariate subject
             // evaluates one divisor per observation, not one per (group, observation).
+            // Dividing in place makes "exactly one group" load-bearing: a twice-owned
+            // observation would be divided twice.
+            debug_assert_eq!(
+                layout.groups().iter().map(|(_, o)| o.len()).sum::<usize>(),
+                preds.len(),
+                "every observation is owned by exactly one occasion group"
+            );
             for (occ_id, obs_indices) in layout.groups() {
                 let combined = combined_for(*occ_id);
                 let scales = obs_scale_divisors(

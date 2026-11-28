@@ -841,7 +841,7 @@ The result bundles four tidy, long-form artifacts — each tagged by
   the window — and, under a time-varying covariate, `TIME` in the PK or IOV, every data
   record, where the PK snapshot changes — so a discontinuity integrates exactly; each
   segment is read under the PK, κ and covariate row of the record that governs it (the
-  `[scaling]` divisor keeps the baseline covariates, as `simulate()` does). Requesting it
+  `[scaling]` divisor too, as `simulate()` divides each observation by its record's, #3248). Requesting it
   leaves the run
   bit-identical (#943). It is scored over the windows between **realized**
   decisions, so if a run discontinues (a `Stop`) the later, dose-free scheduled

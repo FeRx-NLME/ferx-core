@@ -1724,8 +1724,8 @@ where
 /// steps the `pk` sink (`compute_predictions_with_tv` / `predict_iov`) runs after the
 /// engine, in the sink's order.
 ///
-/// 1. `[scaling]` Form A/B (#2129): one divisor per subject, or — under IOV — each row
-///    divided under its decision window's `[η | κ]`, the eta the driver read the row with
+/// 1. `[scaling]` Form A/B (#2129): each row's divisor at its record (#3248) — under IOV,
+///    under its decision window's `[η | κ]`, the eta the driver read the row with
 ///    (`occasion_of`, as `compute_event_pk_params_iov` resolves it), as `predict_iov`
 ///    scales each occasion under its own κ.
 /// 2. The LTBS log-wrap. A no-op today, since `reject_unsupported_adaptive` refuses a

@@ -3065,7 +3065,7 @@ fn time_varying_obs_scale_on_the_transit_twin_matches_reconverged_fd() {
     assert!(!std::ptr::eq(route, &model), "the subject must be on the twin");
     let worst = fd_oracle(&model, &s, true);
     println!("#3248 transit twin: adjoint vs reconverged FD {worst:.2e}");
-    // Measured 4.5e-9 (macOS arm64), the Richardson floor; ~10x headroom.
+    // Measured 3.8e-9 Linux x86_64 (4.5e-9 macOS arm64), the Richardson floor; ~10x headroom.
     assert!(worst < 5e-8, "transit twin: {worst:.2e}");
 }
 

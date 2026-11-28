@@ -1108,10 +1108,9 @@ pub(crate) fn ode_iov_walk_scope(
         }
     }
     // IOV + `ExpressionScale` `obs_scale` is served as a post-walk quotient. The scale
-    // materialisation mirrors production `predict_iov`: one scale per occasion group,
-    // evaluated at the subject-level covariate snapshot. A TV-cov subject may still use
-    // this route; the event walk gets TV-cov PK params, while scaling follows the live
-    // subject-static semantics (#590).
+    // materialisation mirrors production `predict_iov`: each observation's scale at its own
+    // record's covariates, `TIME` and occasion `[η, κ]` (#3248), the same snapshots the
+    // event walk reads for a TV-cov subject (#590).
     // #419: rate-defined infusion under `F ≠ 1` is handled via the rate-off saltation
     // (moving window boundary) — including a steady-state rate-defined infusion (#486:
     // `equilibrate_ss_state_g`'s per-cycle active/quiet split reads the same `F`-scaled

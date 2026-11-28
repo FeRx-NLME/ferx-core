@@ -684,7 +684,7 @@ fn iov_analytical_supported_core(model: &CompiledModel, require_theta_axis: bool
     }
     // Output scaling: `None` (raw jet), a constant `ScalarScale` divisor, or a differentiable
     // `ExpressionScale` `obs_scale` divisor whose (θ, η) axis counts match the model and fit the
-    // scale dispatch table. The `ExpressionScale` quotient is a per-occasion-group post-walk step
+    // scale dispatch table. The `ExpressionScale` quotient is a per-observation post-walk step
     // in the adjoint's `record_analytic_events` (the closed-form twin of the ODE-IOV path,
     // #575/#590); a constant `ScalarScale k` is the trivial case of that quotient — a
     // covariate/η/κ-independent `f/k` applied uniformly to every jet entry (#486 IOV-scope parity,
