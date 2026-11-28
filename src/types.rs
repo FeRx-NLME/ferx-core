@@ -9142,10 +9142,10 @@ pub struct FitResult {
     pub eval_budget_spent: bool,
     /// Whether no stage of the run estimated: it scored the given values by request
     /// (#2799). That is `maxiter = 0` on an estimator that reads it as NONMEM's
-    /// `MAXEVAL=0` (FOCE, FOCEI, Laplace/AGQ, pure Gauss–Newton, profiled and mixture fits),
-    /// or a standalone `imp_eval_only` / `agq_eval_only` chain. Not `maxiter = 0` alone:
-    /// SAEM, IMP, IMPMAP, Bayes, VI and the Gauss–Newton hybrid's polish search
-    /// regardless of it. Read by [`Self::status`].
+    /// `MAXEVAL=0` (FOCE, FOCEI, Laplace/AGQ, Gauss–Newton and the Gauss–Newton hybrid,
+    /// profiled and mixture fits), or a standalone `imp_eval_only` / `agq_eval_only` chain.
+    /// Not `maxiter = 0` alone: SAEM, IMP, IMPMAP, Bayes and VI search regardless of it.
+    /// Read by [`Self::status`].
     #[serde(default)]
     pub evaluation_only: bool,
     // ── Run settings (for runlog / reproducibility) ──────────────────────────
@@ -11166,7 +11166,8 @@ pub enum HessianAnchor {
 
 impl EstimationMethod {
     /// Whether this estimator reads `outer_maxiter = 0` as NONMEM `MAXEVAL=0` (FOCE, FOCEI,
-    /// Laplace, pure Gauss–Newton). The one list behind [`FitOptions::evaluation_only_run`]
+    /// Laplace, Gauss–Newton and the GN hybrid, whose FOCEI polish is skipped at
+    /// `maxiter = 0`, #3261). The one list behind [`FitOptions::evaluation_only_run`]
     /// and `api::validation::outer_search_runs` (#2865). An allow-list: a new estimator
     /// counts as searching until added.
     pub(crate) fn evaluates_at_maxiter_zero(self) -> bool {
@@ -11175,6 +11176,7 @@ impl EstimationMethod {
             EstimationMethod::Foce
                 | EstimationMethod::FoceI
                 | EstimationMethod::FoceGn
+                | EstimationMethod::FoceGnHybrid
                 | EstimationMethod::Laplace
         )
     }
