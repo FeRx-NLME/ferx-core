@@ -3025,10 +3025,11 @@ fn test_block_sigma_with_iov_takes_one_foce_and_focei_step() {
     }
 }
 
-/// `W_IOV_NO_OCCASIONS` counts only subjects with a record κ can reach. A subject with only
-/// non-Gaussian rows (an undosed placebo arm with counts) is skipped: κ cannot reach those
-/// rows and they carry no occasion label. Each κ-reaching record kind is pinned by its own
-/// case, so deleting any arm of the gate (or the gate) reddens that case.
+/// `W_IOV_NO_OCCASIONS` counts only subjects with a record `iov_occasion_groups` reads. A
+/// subject with only non-Gaussian rows (an undosed placebo arm with counts) is skipped: κ
+/// cannot reach those rows and they carry no occasion label. Each record kind is pinned by
+/// its own case, so deleting any arm of the gate (or the gate) reddens that case; the mixed
+/// case kills a gate rewritten as "has no endpoint rows".
 #[test]
 fn no_occasion_warning_skips_a_subject_whose_records_kappa_cannot_reach() {
     let count_only = Subject {
@@ -3050,7 +3051,7 @@ fn no_occasion_warning_skips_a_subject_whose_records_kappa_cannot_reach() {
 
     let dose = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
     let cases: [(&str, Subject); 4] = [
-        ("dose", Subject { doses: vec![dose], ..Default::default() }),
+        ("dose", Subject { doses: vec![dose.clone()], ..Default::default() }),
         (
             "gaussian obs",
             Subject {
@@ -3073,4 +3074,11 @@ fn no_occasion_warning_skips_a_subject_whose_records_kappa_cannot_reach() {
             "{what}: {w}"
         );
     }
+
+    // A subject with endpoint rows AND an unlabelled dose is still counted: the gate asks
+    // for a record `iov_occasion_groups` reads, not for the absence of endpoint rows.
+    let mixed = Subject { id: "mixed".into(), doses: vec![dose], ..count_only.clone() };
+    let w = warn(&pop(vec![mixed, count_only.clone()]))
+        .expect("a dosed, unlabelled subject with count rows must still warn");
+    assert!(w.contains("1 of 2 subject(s)"), "mixed: {w}");
 }
