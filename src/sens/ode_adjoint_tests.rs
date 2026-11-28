@@ -12783,21 +12783,29 @@ fn the_walk_takes_the_gamma_underflow_return_and_keeps_its_numbers() {
     eprintln!("underflow returns: {n}");
 }
 
+/// #3234 parity (the AGENTS dual-vs-FD rule): the adjoint gradient against the reconverged-FD
+/// oracle on each side of the walk/twin switch, at the switch point's Omega, Omega_iov and
+/// sigma, with `TVMTT` moved so subject 136's mode sits on that side (asserted). Engines: the
+/// walk at `TVMTT * e^0`, the ODE twin at `TVMTT * e^1.5` (`ode_reltol = 1e-12`, so the twin's
+/// integration error stays below the bound). Each cell is a full oracle on a 112-dose regimen
+/// (90 s on the walk and 41 min on the twin in a debug build), and the per-PR guard of
+/// the fix is `a_polish_across_the_walk_twin_switch_is_served_on_the_engine_it_reaches`, so
+/// both cells run under `slow-tests` only.
 #[test]
-fn probe_t4() {
+fn the_adjoint_matches_reconverged_fd_on_both_sides_of_the_walk_twin_switch() {
     let (model, s) = m4b_subject_136_with("  ode_reltol = 1e-12\n  ode_abstol = 1e-14\n");
-    let (mut params, _) = m4b_switch_point(&model);
-    let d: f64 = std::env::var("P_DMTT").map(|v| v.parse().unwrap()).unwrap_or(0.0);
-    params.theta[4] *= d.exp();
-    let eta = ebe_for(&model, &s, &params, 1e-12, true);
-    let walks = std::ptr::eq(
-        crate::pk::effective_model_for_eval_iov(&model, &s, &params.theta, eta.as_slice()),
-        &model,
-    );
-    eprintln!("dMTT {d} mode walks {walks} eta {:?}", eta.as_slice());
-    let t = std::time::Instant::now();
-    if std::env::var("P_RUN").is_ok() {
+    // Measured on macOS, worst over the 19 packed coordinates: 7.7e-12 on the walk,
+    // 3.4e-8 on the twin. About 10x headroom.
+    let cases = vec![("walk", 0.0, true, 1e-10), ("twin", 1.5, false, 3e-7)];
+    for (label, d_mtt, walks, bound) in oracle_cells(cases, &[]) {
+        let (mut params, _) = m4b_switch_point(&model);
+        params.theta[4] *= f64::exp(d_mtt);
+        let eta = ebe_for(&model, &s, &params, 1e-12, true);
+        let route =
+            crate::pk::effective_model_for_eval_iov(&model, &s, &params.theta, eta.as_slice());
+        assert_eq!(std::ptr::eq(route, &model), walks, "{label}: the mode's engine");
         let worst = fd_oracle_at(&model, &model, &s, &params, true);
-        eprintln!("worst {worst:.3e} in {:.1}s", t.elapsed().as_secs_f64());
+        eprintln!("{label}: worst relative gap {worst:.2e}");
+        assert!(worst < bound, "{label}: {worst:.2e}");
     }
 }
