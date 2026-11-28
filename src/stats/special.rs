@@ -831,10 +831,14 @@ pub(crate) fn gamma_pq_g<T: PkNum>(a: T, x: T, upper: bool) -> T {
     let series = x.br_cmp(BranchCmp::Lt, a + one);
     // The series' `P` and the fraction's `Q` are each `pref · (finite)`, and the prefactor
     // `exp(a·ln x − x − ln Γ(a))` underflows to exactly 0 once `a·ln x − x < −747`: `ln Γ(a)`
-    // is at least −0.1215 (its minimum, at a ≈ 1.4616), and exp underflows below −745.13. So
-    // that side's value is 0 and every jet ±0, and its iteration is skipped (#3234: 65 % of
-    // the absorption walk's gamma calls on a long BID regimen).
-    if (a * x.ln() - x).br_cmp_c(BranchCmp::Lt, -747.0) && !gamma_underflow_arm_off() {
+    // is at least −0.1215 for `a > 0` (its minimum, at a ≈ 1.4616), and exp underflows below
+    // −745.13. So that side's value is 0 and every jet ±0, and its iteration is skipped (#3234:
+    // 65 % of the absorption walk's gamma calls on a long BID regimen). For `a ≤ 0` the bound
+    // on `ln |Γ(a)|` does not hold, so that input keeps the body.
+    if a.br_cmp_c(BranchCmp::Gt, 0.0)
+        && (a * x.ln() - x).br_cmp_c(BranchCmp::Lt, -747.0)
+        && !gamma_underflow_arm_off()
+    {
         #[cfg(test)]
         GAMMA_UNDERFLOW_RETURNS.with(|c| c.set(c.get() + 1));
         return if series == upper { one } else { T::from_f64(0.0) };
@@ -1299,7 +1303,8 @@ mod tests {
     /// there is bit-identical too; for `a ≤ 1` at −737 the body's `Q` is a nonzero subnormal no
     /// bound may flush. Mutations: loosen the bound to −736 -> the −737 rows' `Q` reads 0;
     /// return the fraction side's limit on the series side too -> the tiny-`x` rows read
-    /// `P = 1`; drop the arm -> the counter reads 0.
+    /// `P = 1`; drop the arm -> the counter reads 0; drop the `a > 0` condition -> the
+    /// `a ≤ 0` rows count a return.
     #[test]
     fn an_underflowed_gamma_prefactor_returns_the_limit_bit_for_bit() {
         use crate::sens::dual2::Dual2;
@@ -1337,6 +1342,17 @@ mod tests {
                 let (ta, tx) = (Taylor::<2, 3, 10>::seed(a, 0), Taylor::<2, 3, 10>::seed(x, 1));
                 let (g, w) = (gamma_pq_g(ta, tx, upper), gamma_pq_body(ta, tx, upper));
                 assert!(g.c[0].to_bits() == w.c[0].to_bits() && g.c == w.c, "{label}: Taylor");
+            }
+        }
+        // `a ≤ 0`: the `ln Γ` bound does not hold, so the arm keeps out even where
+        // `a·ln x − x < −747` (here −817 and −800), and the body answers.
+        for a in [-2.5, 0.0] {
+            for upper in [false, true] {
+                GAMMA_UNDERFLOW_RETURNS.with(|c| c.set(0));
+                let got = gamma_pq_g(a, 800.0, upper);
+                assert_eq!(GAMMA_UNDERFLOW_RETURNS.with(|c| c.get()), 0, "a {a} upper {upper}");
+                let want = gamma_pq_body(a, 800.0, upper);
+                assert_eq!(got.to_bits(), want.to_bits(), "a {a} upper {upper}");
             }
         }
         // The −737 rows are the gap a bound must leave: `Q` there is a nonzero subnormal.
