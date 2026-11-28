@@ -284,7 +284,7 @@ fn gn_pkpd_nonmem_converges_at_its_optimum() {
 }
 
 /// At `maxiter = 0` the Gauss–Newton hybrid, alone or ahead of `focei`, is an evaluation
-/// (#3261): its OFV and θ are bit-equal to pure GN's at `maxiter = 0`, it does not report
+/// (#3261): its OFV, θ, Ω and σ are bit-equal to pure GN's at `maxiter = 0`, it does not report
 /// convergence, and `FitResult.evaluation_only` says so. Compared with `gn`, not with the
 /// input: the pack/unpack round trip moves θ by ~2.2e-16 on every method.
 ///
@@ -312,7 +312,12 @@ fn gn_hybrid_at_maxiter_zero_is_gns_evaluation() {
     assert!(gn.ofv.is_finite(), "gn OFV {}", gn.ofv);
     assert!(gn.evaluation_only && !gn.converged, "gn at maxiter 0 is the twin evaluation");
     let bits = |r: &ferx_core::FitResult| -> Vec<u64> {
-        std::iter::once(r.ofv).chain(r.theta.iter().copied()).map(f64::to_bits).collect()
+        std::iter::once(r.ofv)
+            .chain(r.theta.iter().copied())
+            .chain(r.omega.iter().copied())
+            .chain(r.sigma.iter().copied())
+            .map(f64::to_bits)
+            .collect()
     };
     for chain in [
         &[EstimationMethod::FoceGnHybrid][..],
