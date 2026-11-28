@@ -14,6 +14,10 @@
 //! So this test fails if a workflow job runs cargo / rustc / rustup, a script that does,
 //! or an action that does (`rust-cache`, `audit-check`) without `RUSTUP_TOOLCHAIN` in
 //! scope. A new action that shells out to cargo needs adding to `USES_MARKERS`.
+//!
+//! Set is not enough: every `RUSTUP_TOOLCHAIN` and the file's `channel` must also name the
+//! same channel, `ci.yml`'s workflow-level value (#3244 review row 4), so no workflow's
+//! numbers come from a toolchain the build does not use.
 
 use serde_json::Value;
 use std::path::PathBuf;
@@ -44,11 +48,10 @@ fn sets_toolchain(env: &Value) -> bool {
     env.get("RUSTUP_TOOLCHAIN").is_some()
 }
 
-#[test]
-fn every_toolchain_job_overrides_rust_toolchain_toml() {
+/// Every `.github/workflows/*.yml`, parsed, with its file name.
+fn workflows() -> Vec<(String, Value)> {
     let dir = root().join(".github/workflows/");
-    let mut checked = Vec::new();
-    let mut missing = Vec::new();
+    let mut out = Vec::new();
     for entry in std::fs::read_dir(&dir).expect("read .github/workflows") {
         let path = entry.expect("dir entry").path();
         if path.extension().and_then(|e| e.to_str()) != Some("yml") {
@@ -58,6 +61,16 @@ fn every_toolchain_job_overrides_rust_toolchain_toml() {
         let text = std::fs::read_to_string(&path).expect("read workflow");
         let yml: Value = serde_saphyr::from_str(&text)
             .unwrap_or_else(|e| panic!("{name} does not parse as YAML: {e}"));
+        out.push((name, yml));
+    }
+    out
+}
+
+#[test]
+fn every_toolchain_job_overrides_rust_toolchain_toml() {
+    let mut checked = Vec::new();
+    let mut missing = Vec::new();
+    for (name, yml) in workflows() {
         let workflow_level = sets_toolchain(&yml["env"]);
         let jobs =
             yml["jobs"].as_object().unwrap_or_else(|| panic!("{name} has no `jobs:` mapping"));
@@ -83,6 +96,57 @@ fn every_toolchain_job_overrides_rust_toolchain_toml() {
         "these jobs reach the Rust toolchain without `RUSTUP_TOOLCHAIN`, so rustup would \
          honour rust-toolchain.toml: its channel instead of the job's, and its `components` \
          list, which the job never uses: {missing:?}"
+    );
+}
+
+/// The one channel: `ci.yml`'s workflow-level `RUSTUP_TOOLCHAIN`. Every workflow- or
+/// job-level `RUSTUP_TOOLCHAIN` and `rust-toolchain.toml`'s `channel` must equal it.
+/// `public-api`'s dated nightly is exported through `$GITHUB_ENV` in a step, never as an
+/// `env:` key, so it is outside this check by construction.
+#[test]
+fn every_channel_declaration_names_ci_s_channel() {
+    let all = workflows();
+    let ci = &all.iter().find(|(n, _)| n == "ci.yml").expect("ci.yml exists").1;
+    let channel = ci["env"]["RUSTUP_TOOLCHAIN"]
+        .as_str()
+        .expect("ci.yml sets a workflow-level RUSTUP_TOOLCHAIN");
+
+    let mut seen = Vec::new();
+    let mut wrong = Vec::new();
+    let mut note = |site: String, value: &Value| {
+        let v = value.as_str().unwrap_or("<not a string>").to_string();
+        if v != channel {
+            wrong.push(format!("{site} = {v}"));
+        }
+        seen.push(site);
+    };
+    for (name, yml) in &all {
+        if let Some(v) = yml["env"].get("RUSTUP_TOOLCHAIN") {
+            note(name.clone(), v);
+        }
+        for (job, body) in yml["jobs"].as_object().into_iter().flatten() {
+            if let Some(v) = body["env"].get("RUSTUP_TOOLCHAIN") {
+                note(format!("{name}:{job}"), v);
+            }
+        }
+    }
+    let toml = std::fs::read_to_string(root().join("rust-toolchain.toml"))
+        .expect("read rust-toolchain.toml");
+    let file_channel = toml
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("channel"))
+        .and_then(|rest| rest.split('"').nth(1))
+        .expect("rust-toolchain.toml has a quoted `channel`");
+    note("rust-toolchain.toml".into(), &Value::from(file_channel));
+
+    // Non-vacuous: the sites that moved in #3238 are all seen.
+    for site in ["slow-tests.yml", "golden-fits.yml", "peak-memory.yml", "rust-toolchain.toml"] {
+        assert!(seen.iter().any(|s| s == site), "{site} was not checked: {seen:?}");
+    }
+    assert!(
+        wrong.is_empty(),
+        "these name a different channel from ci.yml's `{channel}`, so their numbers come \
+         from a toolchain the build does not use: {wrong:?}"
     );
 }
 
