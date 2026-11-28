@@ -3695,8 +3695,9 @@ fn fit_inner(
         cov_diagnostics(result.covariance_matrix.as_ref());
 
     // Derive per-eta lognormal flags from mu_refs, keyed by eta name.
-    // Etas absent from mu_refs (conditional / complex / logit) are treated as
-    // additive (false) and a warning is added when they participate in a block.
+    // Etas absent from mu_refs (conditional / complex / logit / shaped) get flag
+    // false and take the eta-level formula; a warning naming each ETA's type
+    // (`eta_types` below) is added when one is paired with a log-normal ETA.
     let eta_log_transformed: Vec<bool> = result
         .params
         .omega
