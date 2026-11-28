@@ -35,7 +35,7 @@ A CSV file with per-observation diagnostics, one row per observation per subject
 
 | Column | Description |
 |--------|-------------|
-| `ID` | Subject identifier |
+| `ID` | Subject identifier, as written in the data (text, verbatim: `001` stays `001`, `S1` stays `S1`) |
 | `TIME` | Observation time |
 | `DV` | Observed value |
 | `CENS` | Censoring flag (`0`, `1`, or `-1`); omitted when no censored observations |
