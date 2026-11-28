@@ -3914,7 +3914,11 @@ fn fit_inner(
         kappa_param_types: model.kappa_param_types.clone(),
         data_bindings: model.data_bindings().clone(),
         theta_transform: model.theta_transform.clone(),
+        theta_lower: result.params.theta_lower.clone(),
         sigma_types: model.error_spec.sigma_types(result.params.sigma.values.len()),
+        sigma_log_scale: model
+            .error_spec
+            .sigma_log_scale(result.params.sigma.values.len(), model.log_transform),
         cov_eigenvalues,
         cov_condition_number,
         bic_inputs,
