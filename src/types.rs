@@ -7665,7 +7665,8 @@ pub enum WarningCode {
     HighCorrelation,
     /// Dataset-quality issue (missing DV, ADDL/II, non-positive DV, …).
     DataQuality,
-    /// Omega structure caveat (a block pairing ETAs that are not both log-normal).
+    /// Omega structure caveat (a block pairing ETAs with no closed-form
+    /// parameter-scale correlation, reported at the eta level).
     OmegaStructure,
     /// A gradient / sampler fallback was taken (e.g. HMC → Metropolis-Hastings).
     GradientFallback,
@@ -8979,13 +8980,19 @@ pub struct FitResult {
     /// have the matrix's dimension.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cov_fixed: Vec<bool>,
-    /// Whether each BSV eta is lognormally parameterised (`true`) or
-    /// additive/unknown (`false`). Parallel to `eta_names` / omega diagonal.
+    /// Whether each BSV eta has a single-θ log mu-reference (`TVCL * exp(ETA)`,
+    /// `true`). Parallel to `eta_names` / omega diagonal. This is not the
+    /// ETA's type: a log-normal ETA with a covariate-scaled or log-θ typical
+    /// value, in a conditional, or sharing its `exp` with another random
+    /// effect is `false` here (#3256); the OMEGA rows' type is
+    /// [`EtaParamInfo::param_type`].
     pub eta_log_transformed: Vec<bool>,
-    /// Parameter-level correlation matrix for BSV omega.  Entry `[i,j]` uses
-    /// the lognormal formula `(exp(ω_ij)−1)/√((exp(ω_ii)−1)(exp(ω_jj)−1))`
-    /// when both etas are lognormal, otherwise falls back to
-    /// `ω_ij/√(ω_ii·ω_jj)`.  `None` when omega is diagonal (no off-diagonals).
+    /// Parameter-level correlation matrix for BSV omega, chosen from each
+    /// ETA's type (#3256): the correlation of the `exp(η)` factors for
+    /// log-normal × log-normal `(exp(ω_ij)−1)/√((exp(ω_ii)−1)(exp(ω_jj)−1))`
+    /// and log-normal(i) × additive(j) `ω_ij/√(ω_jj(exp(ω_ii)−1))`;
+    /// `ω_ij/√(ω_ii·ω_jj)` for additive × additive, and for any other pair
+    /// with a warning.  `None` when omega is diagonal (no off-diagonals).
     #[serde(with = "crate::serde_nalgebra::option_dmatrix")]
     pub omega_param_corr: Option<DMatrix<f64>>,
     /// Parameter-level correlation matrix for IOV block kappa, analogous to

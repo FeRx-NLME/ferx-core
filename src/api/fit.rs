@@ -3673,10 +3673,10 @@ fn fit_inner(
     let (cov_eigenvalues, cov_condition_number) =
         cov_diagnostics(result.covariance_matrix.as_ref());
 
-    // Derive per-eta lognormal flags from mu_refs, keyed by eta name.
-    // Etas absent from mu_refs (conditional / complex / logit / shaped) get flag
-    // false and take the eta-level formula; a warning naming each ETA's type
-    // (`eta_types` below) is added when one is paired with a log-normal ETA.
+    // Per-eta mu-ref log flags, stored on `FitResult::eta_log_transformed`
+    // (and in `.fitrx`). The parameter-scale correlation does not read them:
+    // it is keyed on each ETA's type alone (#3256), because the flag is false
+    // for a log-normal kappa inside `exp(ETA_V + KAPPA_V)`.
     let eta_log_transformed: Vec<bool> = result
         .params
         .omega
@@ -3685,16 +3685,9 @@ fn fit_inner(
         .map(|name| model.mu_refs.get(name).map(|r| r.log_transformed()).unwrap_or(false))
         .collect();
 
-    let eta_types: Vec<_> = result
-        .params
-        .omega
-        .eta_names
-        .iter()
-        .map(|name| crate::io::output::eta_type(&model.eta_param_info, name))
-        .collect();
+    let eta_types = super::postfit::eta_types(model, &result.params.omega.eta_names);
     let omega_param_corr = compute_param_corr(
         &result.params.omega.matrix,
-        &eta_log_transformed,
         &eta_types,
         &result.params.omega.eta_names,
         "omega_param_corr",
@@ -3702,16 +3695,10 @@ fn fit_inner(
     );
 
     let omega_iov_param_corr = result.params.omega_iov.as_ref().and_then(|iov| {
-        let kappa_log: Vec<bool> = model
-            .kappa_names
-            .iter()
-            .map(|name| model.kappa_mu_refs.get(name).map(|r| r.log_transformed()).unwrap_or(false))
-            .collect();
         let kappa_types: Vec<_> =
             (0..model.kappa_names.len()).map(|k| model.kappa_param_types.get(k).copied()).collect();
         compute_param_corr(
             &iov.matrix,
-            &kappa_log,
             &kappa_types,
             &model.kappa_names,
             "omega_iov_param_corr",
