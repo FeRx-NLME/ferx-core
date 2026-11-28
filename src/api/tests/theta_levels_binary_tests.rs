@@ -429,10 +429,11 @@ fn a_dtmm_chains_first_record_reads_no_level() {
 /// A CTMM generator is built once per subject from the baseline, so its records define
 /// no levels (#2562), and a block whose index changes within a subject (here between two
 /// Gaussian observations) is refused by `E_ENDPOINT_TV_COVARIATE`, naming the block
-/// rather than its synthesized `__level_` column. The control: an index constant within
-/// the subject passes.
+/// rather than its synthesized `__level_` column, with the re-key remedy rather than the
+/// covariate one (#2592). The control: an index constant within the subject passes.
 ///
-/// Mutation: name the input as a covariate and the message names `__level_PLACEBO`.
+/// Mutations: name the input as a covariate and the message names `__level_PLACEBO`; give
+/// the covariate remedy and the text dies.
 #[cfg(feature = "markov")]
 #[test]
 fn a_ctmm_generator_reading_a_changing_level_is_refused_naming_the_block() {
@@ -464,8 +465,9 @@ fn a_ctmm_generator_reading_a_changing_level_is_refused_naming_the_block() {
          whose level changes between records, which is time-varying for subject `1`. \
          Time-varying covariates on the generator are not yet supported — the generator is \
          evaluated at the baseline covariate value (time-homogeneous CTMM), so the fit would \
-         silently use the wrong intensity (#741). A drug-driven Q(t) is Phase 6; use a \
-         time-constant (baseline) covariate for now."
+         silently use the wrong intensity (#741). A drug-driven Q(t) is Phase 6. Key `PLACEBO` \
+         on columns that are constant within the subject, or keep the block out of the \
+         generator."
     );
 }
 
@@ -624,6 +626,97 @@ fn an_ode_hazard_under_a_changing_level_is_refused_naming_the_block() {
          a drug-driven hazard are not yet supported (#741). Key `PLACEBO` on columns that are \
          constant within the subject, or remove the block from the model."
     );
+}
+
+/// #2592 end to end through `ferx check` (`validate_model_file`): the CSV reader writes the
+/// records, the binder (`bind_theta_levels`, whose rank check runs first) writes each
+/// record's level index, and the time-varying check names the block. Two shapes measured
+/// in the #2592 plan (M1, M2): an analytic hazard reading `PLACEBO[PER]` with `PER` 1 → 2
+/// within each subject, and an ODE-accumulated hazard under `PLACEBO[TIME]`, where the
+/// index is the only time-varying input.
+///
+/// Mutation: leave the TTE arms on `covariate \`{name}\`` and both cells name
+/// `__level_PLACEBO`; drop the level index from the binder's snapshots and the refusal
+/// disappears.
+#[test]
+fn ferx_check_names_a_changing_level_block_on_a_hazard() {
+    use std::io::Write as _;
+    let pk = "[parameters]\n  theta TVCL(1.0, 0.01, 100.0)\n  theta TVV(10.0, 0.1, 500.0)\n";
+    let analytic = format!(
+        "{pk}  theta LAM(0.05, 0.001, 10.0)\n  theta PLACEBO[PER, contrast = sum_to_zero](0.0)\n  \
+         omega ETA_CL ~ 0.09\n  sigma PROP ~ 0.1 (sd)\n[covariates]\n  PER categorical\n\
+         [individual_parameters]\n  CL = TVCL * exp(ETA_CL + PLACEBO)\n  V  = TVV\n\
+         [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  \
+         DV ~ proportional(PROP)\n[event_model]\n  cmt    = 2\n  family = exponential\n  \
+         scale  = LAM * exp(PLACEBO)\n"
+    );
+    let ode = format!(
+        "{pk}  theta TVH0(0.01, 1e-5, 10.0)\n  theta PLACEBO[TIME, contrast = sum_to_zero](0.0)\n  \
+         omega ETA_CL ~ 0.09\n  sigma PROP ~ 0.1 (sd)\n[individual_parameters]\n  \
+         CL = TVCL * exp(ETA_CL + PLACEBO)\n  V  = TVV\n  H0 = TVH0\n[structural_model]\n  \
+         ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -(CL/V) * central\n\
+         [event_model]\n  cmt    = 2\n  hazard = H0 * exp(central / V)\n[error_model]\n  \
+         DV ~ proportional(PROP)\n"
+    );
+    // Six subjects: a dose, two observations in period 1, two in period 2, one TTE row.
+    // Without `per` the period column is left out, so the ODE cell's only time-varying
+    // input is the `[TIME]` block's index.
+    let data = |per: bool| {
+        let col = |p: u32| if per { format!(",{p}") } else { String::new() };
+        let mut csv = format!("ID,TIME,DV,EVID,AMT,CMT,MDV{}\n", if per { ",PER" } else { "" });
+        for i in 1..=6u32 {
+            let f = 1.0 - 0.005 * f64::from(i);
+            csv += &format!("{i},0,.,1,100,1,1{}\n", col(1));
+            for (t, p) in [(1.0, 1), (4.0, 1), (30.0, 2), (34.0, 2)] {
+                let dv = 10.0 * f * (-0.1f64 * t).exp();
+                csv += &format!("{i},{t},{dv:.4},0,.,1,0{}\n", col(p));
+            }
+            csv += &format!("{i},{},{},0,.,2,0{}\n", 40 + i, i % 2, col(2));
+        }
+        let mut f = tempfile::Builder::new().suffix(".csv").tempfile().unwrap();
+        f.write_all(csv.as_bytes()).unwrap();
+        f.flush().unwrap();
+        f
+    };
+    for (label, text, data, want) in [
+        (
+            "analytic",
+            analytic,
+            data(true),
+            "the survival hazard references θ level block `PLACEBO`, whose level changes \
+             between records, which is time-varying for subject `1`.",
+        ),
+        (
+            "ode",
+            ode,
+            data(false),
+            "but θ level block `PLACEBO`, whose level changes between records, is time-varying \
+             for subject `1`.",
+        ),
+    ] {
+        let mut model = tempfile::Builder::new().suffix(".ferx").tempfile().unwrap();
+        model.write_all(text.as_bytes()).unwrap();
+        model.flush().unwrap();
+        let report = crate::api::validate_model_file(
+            model.path().to_str().unwrap(),
+            Some(data.path().to_str().unwrap()),
+        );
+        let found: Vec<&str> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "E_ENDPOINT_TV_COVARIATE")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(found.len(), 1, "{label}: {:?}", report.diagnostics);
+        assert!(
+            found[0].contains(want)
+                && found[0]
+                    .contains("Key `PLACEBO` on columns that are constant within the subject")
+                && !found[0].contains("__level_"),
+            "{label}: {}",
+            found[0]
+        );
+    }
 }
 
 /// A drug-driven CTMM whose `CL` reads `PLACEBO`, a block keyed on `TIME`: the generator

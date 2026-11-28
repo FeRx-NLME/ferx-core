@@ -1277,10 +1277,16 @@ pub(crate) fn check_survival_tv_covariates(
                          which is time-varying for subject `{}`. Time-varying covariates \
                          on the generator are not yet supported — the generator is evaluated at the \
                          baseline covariate value (time-homogeneous CTMM), so the fit would \
-                         silently use the wrong intensity (#741). A drug-driven Q(t) is Phase 6; \
-                         use a time-constant (baseline) covariate for now.",
+                         silently use the wrong intensity (#741). A drug-driven Q(t) is \
+                         Phase 6{}",
                         tv_reference(name),
-                        subject.id
+                        subject.id,
+                        // The level remedy is a sentence of its own.
+                        if crate::parser::model_parser::is_level_index_column(name) {
+                            format!(". {}", tv_remedy(name, "keep the block out of the generator"))
+                        } else {
+                            "; use a time-constant (baseline) covariate for now.".to_string()
+                        },
                     ),
                     );
                 }
