@@ -5693,6 +5693,59 @@ fn iov_solved_zero_start_runs_no_multistart() {
     }
 }
 
+/// #3177: the claim behind #3022's gate. For a subject none of whose η and κ a prediction reads,
+/// the scan the gate skips changes neither the EBE nor the objective: a cold solve with restarts
+/// (one multi-start, whose scan finds nothing lower) and a solved zero start (none) agree to
+/// 1e-12. Mutation: `is_warm_start(..)` back at the multi-start gate → the second solve scans
+/// (the counter reads 1); a scan that moves an inert coordinate → the equality fails.
+#[test]
+fn an_inert_subject_keeps_its_ebe_and_objective_under_a_solved_zero_start() {
+    let src = include_str!("../../examples/warfarin_iov.ferx").replace(
+        "CL = TVCL * exp(ETA_CL + KAPPA_CL)\n  V  = TVV  * exp(ETA_V)\n  KA = TVKA * exp(ETA_KA)",
+        "CL = TVCL\n  V  = TVV\n  KA = TVKA",
+    );
+    assert!(src.contains("CL = TVCL\n  V  = TVV"), "the random effects are declared and unread");
+    let model = crate::parser::model_parser::parse_model_string(&src).expect("inert IOV model");
+    let pop = crate::io::datareader::read_nonmem_csv(
+        std::path::Path::new("data/warfarin_iov.csv"),
+        None,
+        Some("OCC"),
+    )
+    .expect("data");
+    let subject = &pop.subjects[0];
+    let started = || EBE_MULTISTARTS_STARTED.with(|n| n.get());
+    let solve = |start: Option<&[f64]>, prev| {
+        let before = started();
+        let r = find_ebe_for_stage_with_prev(
+            &model,
+            subject,
+            &model.default_params,
+            500,
+            1e-6,
+            start,
+            None,
+            4,
+            &crate::types::FitOptions::default(),
+            prev,
+        );
+        (r, started() - before)
+    };
+    let (cold, scans) = solve(None, PrevEtas::Placeholder);
+    assert_eq!(scans, 1, "a cold solve with restarts scans");
+    let zero = vec![0.0; cold.eta.len() + cold.kappas.iter().map(|k| k.len()).sum::<usize>()];
+    let (solved, scans) = solve(Some(&zero), PrevEtas::Solved);
+    assert_eq!(scans, 0, "a solved zero start does not");
+    let worst = cold
+        .eta
+        .iter()
+        .chain(cold.kappas.iter().flat_map(|k| k.iter()))
+        .zip(solved.eta.iter().chain(solved.kappas.iter().flat_map(|k| k.iter())))
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max); // nan-ok: asserted finite on the next line
+    assert!(worst < 1e-12, "EBE differs by {worst:e}");
+    assert!((cold.nll - solved.nll).abs() < 1e-12, "{} vs {}", cold.nll, solved.nll);
+}
+
 /// #2900: the same start is seeded with the Gauss–Newton metric as a solved zero joint start
 /// and left unseeded as the cold placeholder or a solved η̂ alone, as the non-IOV solve does.
 /// Mutation: `is_warm_start(eta_init, init_is_mode)` back at the seed gate -> the first row
