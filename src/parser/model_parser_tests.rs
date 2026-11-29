@@ -37223,3 +37223,23 @@ fn the_factor_sign_is_measured_on_the_consumed_parameter() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// #3274 review r1 finding 3: walking every definition must not count the
+/// parser's readout mirror `__ferx_ro_eta0 = ETA_CL` (a bare copy, #486) as
+/// a `+η` use, or a negated ETA read by a Form-C readout would have no sign.
+/// Dies under: the synthetic-parameter skip removed from `walked_scale`.
+#[test]
+fn a_readout_mirror_is_not_a_use_of_the_eta() {
+    let src = ode_model_with_scaling(
+        "ode(states=[depot, central])",
+        Some("  y = central / V * TVCL + ETA_CL\n"),
+    )
+    .replace("  CL = TVCL * exp(ETA_CL)", "  CL = TVCL / exp(ETA_CL)");
+    let model = parse_model_string(&src).expect("parses");
+    assert!(
+        model.indiv_param_names.iter().any(|n| n.starts_with("__ferx_ro_eta")),
+        "the readout must create the ETA mirror: {:?}",
+        model.indiv_param_names
+    );
+    assert_eq!(model.random_effect_signs[0].eta, Some(-1));
+}
