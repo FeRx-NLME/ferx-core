@@ -442,8 +442,9 @@ thread_local! {
     static ORACLE_EBE_TOL: std::cell::Cell<f64> = const { std::cell::Cell::new(1e-12) };
     /// The IOV oracle's EBE start for every re-solve (`None`: the search's own). A start also
     /// pins the engine: each re-found mode must route to the walk or the twin as the start
-    /// does, so an oracle that hopped to the mode across the switch fails instead of
-    /// differencing two objectives (#3234).
+    /// does. A guard, not a gate: no current input hops (the furthest re-found mode in the
+    /// crossing test is 2.7e-3 from its start, on the twin), but an oracle that did would
+    /// difference two objectives instead of failing (#3234).
     static ORACLE_EBE_START: std::cell::RefCell<Option<Vec<f64>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -12998,8 +12999,8 @@ fn outer_gradient_matches_reconverged_fd_on_each_side_of_the_walk_twin_switch() 
 /// objective has two modes, the walk-side one a cold search finds and the twin-side one the
 /// polish reaches, so every re-solve starts at the polished η and must stay on the twin
 /// (`ORACLE_EBE_START`). Engine: the plan, walk at `η̂`, twin at the mode and at every oracle
-/// point, tight tolerances. Mutation: drop the start -> the oracle differences the walk-side
-/// objective, worst gap 0.63 (macOS).
+/// point, tight tolerances. Mutations: drop the start -> the oracle differences the walk-side
+/// objective, worst gap 0.63 (macOS); the shared step 1e-3 -> x[17] reads 2.07e-4.
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_polished_gradient_across_the_switch_matches_reconverged_fd_at_its_mode() {
@@ -13025,9 +13026,13 @@ fn a_polished_gradient_across_the_switch_matches_reconverged_fd_at_its_mode() {
     let polished = out.eta_polished.expect("η̂ is off the mode: the pass polishes");
     assert!(walks(&eta_hat) && !walks(&polished), "the straddle: {polished:?}");
     ORACLE_EBE_START.with(|c| *c.borrow_mut() = Some(polished));
-    // Step 3e-3: at this mode the reconverged objective is noisy at about 1e-7 along
-    // `log σ_ADD` (x[17], |g| = 3.3e-3), so the shared 1e-3 step reads 3.18e-3 there and
-    // 1e-5 reads −1.1e-3, while 1e-2 and 3e-3 agree with the adjoint (3.3334e-3, 3.3332e-3).
+    // Step 3e-3, not the shared 1e-3: started next to its mode, the IOV inner search does not
+    // take a move of 7e-6 or less. Along `log σ_ADD` (x[17]) the mode moves 7.07e-6 per 1e-3,
+    // so at h = 1e-3 the re-solves stay about 1e-7 short, FOCEI's objective (not stationary in
+    // η) carries that to first order, and the FD read 3.18e-3 (−4.9e-4 at 1e-4) against the
+    // adjoint's 3.33314e-3, at inner tolerance 1e-12 and 1e-15 alike. At 3e-3 the move is
+    // 2.1e-5 and the FD reads 3.33317e-3 (3.33341e-3 at 1e-2). A start 1e-3 off the mode
+    // instead fixes x[17] at h = 1e-3 but leaves 6.6e-7 on x[12].
     let worst = fd_gap(&model, &subject, &params, &g, true, 3e-3);
     ORACLE_EBE_START.with(|c| *c.borrow_mut() = None);
     eprintln!("#3234 crossing: polished gradient vs reconverged FD at its mode, worst {worst:.2e}");
