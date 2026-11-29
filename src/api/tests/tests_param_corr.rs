@@ -121,24 +121,30 @@ fn ln_pairs_match_nonmem_sim() {
 /// as [`ln_pairs_match_nonmem_sim`] (`results/param_corr_neg_sim.summary.txt`).
 /// Per row: NONMEM mean (SE of the mean), realised gap to `compute_param_corr`,
 /// bound (about 4 SE):
-/// - LN × negated LN: −0.192962 (8.0e-4), 1.1e-3, 3.5e-3;
-/// - LN × negated additive: −0.304716 (8.0e-4), 4.3e-4, 3.5e-3.
+/// - D, LN × negated LN: −0.191347 (7.6e-4), 5.2e-4, 3e-3;
+/// - E, LN × negated additive: −0.303275 (9.2e-4), 1.9e-3, 3.7e-3;
+/// - F, LN × LN with a negative factor (#3274 review r1 finding 4): −0.284604
+///   (1.2e-3), 1.6e-3, 4.6e-3.
 ///
-/// The unsigned values (+0.2862, +0.3051) are more than 500 SE away.
-/// Dies under: the sign dropped from either pair.
+/// The unsigned values (+0.2862, +0.3051, +0.2862) are more than 3 bounds away.
+/// Dies under: the η sign dropped (D, E); the factor sign dropped (F).
 #[test]
 fn negated_pairs_match_nonmem_sim() {
     let w = [1.0, 0.4, 1.0];
+    let (ln, add) = (Some(LogNormal), Some(Additive));
+    let s = |eta, factor| Some(RandomEffectSign { eta: Some(eta), factor: Some(factor) });
+    let plain = s(1, 1);
     let cases = [
-        ([Some(LogNormal), Some(LogNormal)], -0.192962),
-        ([Some(LogNormal), Some(Additive)], -0.304716),
+        ("D", [ln, ln], [plain, s(-1, 1)], -0.191347, 3e-3),
+        ("E", [ln, add], [plain, s(-1, 1)], -0.303275, 3.7e-3),
+        ("F", [ln, ln], [plain, s(1, -1)], -0.284604, 4.6e-3),
     ];
-    for (types, nonmem) in cases {
-        let (c, warnings) = pair_signed(w, types, [Some(1), Some(-1)]);
-        assert!(warnings.is_empty(), "{types:?}: {warnings:?}");
-        assert!((c - nonmem).abs() < 3.5e-3, "{types:?}: {c} vs NONMEM {nonmem}");
+    for (label, types, signs, nonmem, bound) in cases {
+        let (c, warnings) = pair_full(w, types, signs);
+        assert!(warnings.is_empty(), "{label}: {warnings:?}");
+        assert!((c - nonmem).abs() < bound, "{label}: {c} vs NONMEM {nonmem}");
         let (unsigned, _) = pair(w, types);
-        assert!((nonmem - unsigned).abs() > 3.0 * 3.5e-3, "{types:?}: must separate");
+        assert!((nonmem - unsigned).abs() > 3.0 * bound, "{label}: must separate");
     }
 }
 

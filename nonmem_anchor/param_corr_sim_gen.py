@@ -37,6 +37,7 @@ PAIRS = [
 NEG_PAIRS = [
     ("CL, V   log-normal x negated log-normal", 1, 2),
     ("CL2, V2 log-normal x negated additive", 3, 4),
+    ("CL3, V3 log-normal x log-normal with a negative factor", 5, 6),
 ]
 
 
