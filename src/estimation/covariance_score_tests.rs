@@ -390,6 +390,34 @@ fn fewer_subjects_than_parameters_states_the_rank_only_below_the_count() {
     assert!(!both.contains("collinear") && !both.contains("rsr"), "{both}");
 }
 
+/// Subjects with no scored record have a zero score row, so the design sentence counts only the
+/// others (#3092): 10 listed, 2 scored, 3 free parameters is rank at most 2, not collinearity.
+/// Mutation: count `subjects.len()` → the message says "are collinear".
+#[test]
+fn the_design_sentence_counts_only_subjects_with_a_score() {
+    let scored = |id: &str| crate::types::Subject {
+        id: id.into(),
+        obs_times: vec![1.0],
+        observations: vec![1.0],
+        ..Default::default()
+    };
+    let mut subjects: Vec<_> =
+        (0..8).map(|i| crate::types::Subject { id: i.to_string(), ..Default::default() }).collect();
+    subjects.extend([scored("a"), scored("b")]);
+    let pop = crate::types::Population {
+        subjects,
+        covariate_names: Vec::new(),
+        dv_column: "DV".into(),
+        input_columns: Vec::new(),
+        exclusions: None,
+        warnings: Vec::new(),
+    };
+    let n = super::n_scoring_subjects(&pop);
+    assert_eq!(n, 2);
+    let m = singular_msg(&cross(&[[1.0, 2.0, 0.5], [-1.0, 0.5, 2.0]]), n);
+    assert!(m.contains("With 2 subjects and 3 free parameters S has rank at most 2"), "{m}");
+}
+
 /// Two parameters whose scores cancel in every subject (the likelihood reads only their ratio)
 /// are named, and the third is not; the same design with the pair informed separately inverts.
 #[test]

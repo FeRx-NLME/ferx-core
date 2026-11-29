@@ -492,6 +492,13 @@ pub(crate) fn free_coordinate_names(template: &ModelParameters, free_idx: &[usiz
         .collect()
 }
 
+/// The subjects with a scored record. The others have a zero score row (`subject_total_score`),
+/// so `S` has rank at most this many, not `population.subjects.len()` (#3092). A chain endpoint's
+/// single record is counted although it scores nothing, so this stays an upper bound.
+pub(crate) fn n_scoring_subjects(population: &Population) -> usize {
+    population.subjects.iter().filter(|s| s.n_scored_rows() > 0).count()
+}
+
 /// The step's reason when [`invert_cross_product`] rejects `S` under `covariance_method = s`,
 /// naming the cause (#1780), judged on the matrix the inverse judges (its unit-free scaling and
 /// floor): free coordinates whose score is zero in every subject; fewer subjects than free
@@ -871,7 +878,7 @@ pub(crate) fn subject_total_score(
     options: &FitOptions,
 ) -> Vec<f64> {
     let subject = &population.subjects[subj_idx];
-    if subject.observations.is_empty() && subject.obs_records.is_empty() {
+    if subject.n_scored_rows() == 0 {
         return vec![0.0; x.len()];
     }
     let analytic = crate::sens::provider::analytic_outer_gradient_available(model)
@@ -2431,7 +2438,7 @@ fn covariance_step(
                 &s_free,
                 &unit_coords,
                 &free_coordinate_names(template, &free_idx),
-                population.subjects.len(),
+                n_scoring_subjects(population),
             )));
         };
         // #2797: `S⁻¹` conditional on the coordinates collapsed on the guard, once `S` itself
