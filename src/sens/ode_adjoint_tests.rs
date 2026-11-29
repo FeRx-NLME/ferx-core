@@ -13081,6 +13081,8 @@ fn unlabelled_iov_observations_read_kappa_zero_on_both_engines() {
                 Some(&schedule),
             ));
         }
+        assert_eq!(want.len(), s.obs_times.len());
+        assert!(paths.iter().all(|p| p.len() == want.len()), "every path predicts each obs");
         for (j, (g, w)) in paths.iter().flatten().zip(want.iter().cycle()).enumerate() {
             assert!(
                 g.is_finite() && (g - w).abs() <= 1e-12 * w.abs(),
@@ -13102,7 +13104,8 @@ fn unlabelled_iov_observations_match_reconverged_fd_on_the_closed_form() {
     let s = unlabelled_obs_subject(&model);
     let worst = fd_oracle(&model, &s, true);
     println!("#3271 closed form: adjoint vs reconverged FD {worst:.2e}");
-    // Measured 5.6e-12 macOS arm64, the Richardson floor; ~10x headroom.
+    // Measured 5.6e-12 on Linux aarch64 (glibc 2.41) and macOS arm64, the Richardson floor;
+    // ~10x headroom.
     assert!(worst < 6e-11, "closed form: {worst:.2e}");
 }
 
