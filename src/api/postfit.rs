@@ -283,7 +283,7 @@ pub(crate) fn param_corrs(
 /// The two signs a random effect enters its parameter with (#3262), both by
 /// use: `eta`, η's sign on its scale ([`CompiledModel::random_effect_signs`]),
 /// and `factor`, the sign of a log-normal parameter's value on the data
-/// ([`factor_signs`]). `None` is "not of one sign".
+/// ([`factor_signs`]). `None` is "no single sign".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RandomEffectSign {
     pub(crate) eta: Option<i8>,
@@ -332,7 +332,8 @@ pub(crate) fn kappa_signs(
 /// `∂ log|P| / ∂η = ±1`, checked by central differences at η = 0 and η = 0.5
 /// at the subject's first record where `P` is finite and non-zero, so an
 /// additive `P = A + η` with `|A| = 1` does not pass. `None` when the sign differs between parameters, subjects or
-/// records; `Some(1)` when no parameter qualifies.
+/// records, or when a parameter of the slot is not evaluated; `Some(1)` when no
+/// parameter qualifies.
 pub(crate) fn factor_signs(
     model: &CompiledModel, theta: &[f64], population: &Population,
 ) -> Vec<Option<i8>> {
@@ -345,6 +346,18 @@ pub(crate) fn factor_signs(
             (0..model.indiv_param_names.len())
                 .filter(|&i| names.is_some_and(|n| n.contains(&model.indiv_param_names[i])))
                 .collect()
+        })
+        .collect();
+    // A slot with a parameter that is not evaluated (an `if`/`else` name read only
+    // by `[binary_model]` or `[markov_model]`, which `indiv_param_names` does not
+    // promote) cannot be measured: `None`, never a silent `+` (#3274 review r5).
+    let unevaluated: Vec<bool> = (0..n_slots)
+        .map(|k| {
+            model
+                .indiv_param_partials
+                .slot_parameters
+                .get(k)
+                .is_some_and(|names| names.iter().any(|n| !model.indiv_param_names.contains(n)))
         })
         .collect();
     let classes: Vec<Option<usize>> = match &model.mixture {
@@ -405,8 +418,11 @@ pub(crate) fn factor_signs(
         }
     }
     seen.into_iter()
-        .map(|s| {
-            if s.is_empty() {
+        .zip(unevaluated)
+        .map(|(s, unevaluated)| {
+            if unevaluated {
+                None
+            } else if s.is_empty() {
                 Some(1)
             } else {
                 crate::parser::model_parser::agreed_sign(s.into_iter())
@@ -562,15 +578,12 @@ pub(crate) fn compute_param_corr(
                         .into_iter()
                         .filter_map(|(s, name)| s.is_none().then_some(name))
                         .collect();
-                    let whose = match mixed[..] {
-                        [x] => format!("the parameter of {x} is"),
-                        _ => format!("the parameters of {} are", mixed.join(" and ")),
-                    };
                     warnings.push(format!(
-                        "{warn_prefix}: {name_i} × {name_j}: {whose} not of one sign (its \
-                         factor besides exp(η) is positive for some parameters, subjects or records and \
-                         negative for others); \
-                         falling back to eta-level correlation",
+                        "{warn_prefix}: {name_i} × {name_j}: {} no single parameter sign on \
+                         the data (its factor besides exp(η) differs in sign between its \
+                         parameters, subjects, records or mixture classes, or a parameter of \
+                         it is not evaluated); falling back to eta-level correlation",
+                        named_pair(&mixed, "has", "have"),
                     ));
                     eta_level(cov, w_ii, w_jj)
                 }

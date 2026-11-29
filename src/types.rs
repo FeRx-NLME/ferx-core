@@ -8327,7 +8327,7 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         || lower.contains("enters with both signs")
         || lower.contains("enter with both signs")
         // A log-normal parameter whose η-free factor changes sign (#3274 r1 finding 4).
-        || lower.contains("not of one sign")
+        || lower.contains("no single parameter sign")
         // The pre-#3249 wording, still in warnings saved by earlier fits.
         || lower.contains("mixed lognormal")
         || lower.contains("mixed log-normal")
@@ -9012,8 +9012,9 @@ pub struct FitResult {
     /// `c_ij/√(ω_ii·ω_jj)`, each times `a_i·a_j`, the signs of the log-normal
     /// members' parameter values on the data (`a = 1` for an additive one).
     /// Eta-level `ω_ij/√(ω_ii·ω_jj)`, with a warning, for any other pair, an
-    /// ETA that enters with both signs, or a log-normal parameter not of one
-    /// sign across its parameters, subjects, records and mixture classes.
+    /// ETA that enters with both signs, or a log-normal ETA with no single
+    /// parameter sign on the data (across its parameters, subjects, records and
+    /// mixture classes, or with a parameter that is not evaluated).
     /// `None` when omega is diagonal (no
     /// off-diagonals).
     #[serde(with = "crate::serde_nalgebra::option_dmatrix")]

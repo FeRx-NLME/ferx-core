@@ -408,7 +408,7 @@ fn a_negative_factor_flips_the_log_normal_correlation() {
     let s = |eta, factor| Some(RandomEffectSign { eta, factor });
     let ln_ln = 0.238244262257;
     let ln_add = 0.244396566688; // ETA_CL log-normal, ETA_V additive
-    let factor_text = "not of one sign";
+    let factor_text = "no single parameter sign";
     // (types, signs, value, warning phrase or "")
     let cases: [([Option<EtaParamType>; 2], [Option<RandomEffectSign>; 2], f64, &str); 9] = [
         ([ln, ln], [s(Some(1), Some(-1)), s(Some(1), Some(1))], -ln_ln, ""),
@@ -422,13 +422,13 @@ fn a_negative_factor_flips_the_log_normal_correlation() {
             [ln, ln],
             [s(Some(1), None), s(Some(1), Some(1))],
             0.25,
-            "the parameter of ETA_CL is not of one sign",
+            "ETA_CL has no single parameter sign",
         ),
         (
             [ln, ln],
             [s(Some(1), None), s(Some(1), None)],
             0.25,
-            "the parameters of ETA_V and ETA_CL are not of one sign",
+            "ETA_V and ETA_CL have no single parameter sign",
         ),
         ([ln, ln], [s(None, None), s(Some(1), Some(1))], 0.25, "ETA_CL enters with both signs"),
     ];
@@ -504,9 +504,21 @@ fn on_population(
 fn the_factor_sign_is_measured_on_the_data() {
     let cl = "  CL = TVCL * exp(ETA_CL)";
     let (ln_ln, flipped) = (0.238244262257, -0.238244262257);
-    let not_one_sign = "the parameter of ETA_V is not of one sign";
+    let not_one_sign = "ETA_V has no single parameter sign";
     // (label, V lines, TH_WT init, corr, warning phrase or "", ETA_V factor)
-    let cases: [(&str, &str, f64, f64, &str, Option<i8>); 26] = [
+    let cases: [(&str, &str, f64, f64, &str, Option<i8>); 27] = [
+        // Review r5 finding 1: two parameters of one ETA reached through one
+        // intermediate (`EV`, memoised once): both are the ETA's, `V` + and
+        // the unread `Q` −. Dies under: the memo deduplicating on (type, sign)
+        // and so keeping one parameter.
+        (
+            "two parameters through one intermediate",
+            "  EV = exp(ETA_V)\n  V = TVV * EV\n  Q = -TVV * EV",
+            0.1,
+            0.25,
+            "ETA_V has no single parameter sign",
+            None,
+        ),
         // `V` reads the consumed `CL`, so it is log-normal on ETA_CL too, but
         // it is ETA_V's parameter, not ETA_CL's: ETA_CL stays `+` (checked on
         // `f[0]` below). Dies under: each slot measured on every slot's
@@ -636,9 +648,10 @@ fn two_parameters_of_opposite_sign_have_no_single_sign() {
     assert!((c - 0.25).abs() < 1e-15, "{c}");
     assert_eq!(
         w,
-        ["omega_param_corr: ETA_V × ETA_CL: the parameter of ETA_CL is not of one sign (its \
-          factor besides exp(η) is positive for some parameters, subjects or records and \
-          negative for others); falling back to eta-level correlation"]
+        ["omega_param_corr: ETA_V × ETA_CL: ETA_CL has no single parameter sign on the data \
+          (its factor besides exp(η) differs in sign between its parameters, subjects, records \
+          or mixture classes, or a parameter of it is not evaluated); falling back to eta-level \
+          correlation"]
     );
 }
 
@@ -667,7 +680,7 @@ fn a_covariate_that_changes_within_a_subject_has_no_single_sign() {
     let (c, w, f) = on_population(v, 0.1, "", set_wt(50.0));
     assert_eq!(f[1], None, "{f:?}");
     assert!((c - 0.25).abs() < 1e-15, "{c}");
-    assert!(w.len() == 1 && w[0].contains("the parameter of ETA_V is not of one sign"), "{w:?}");
+    assert!(w.len() == 1 && w[0].contains("ETA_V has no single parameter sign"), "{w:?}");
     let (c, w, f) = on_population(v, 0.1, "", set_wt(90.0));
     assert_eq!(f[1], Some(1), "{f:?}");
     assert!((c - 0.238244262257).abs() < 5e-11 && w.is_empty(), "{c} {w:?}");
@@ -689,7 +702,7 @@ fn every_mixture_class_is_read() {
     );
     assert_eq!(f[1], None, "{f:?}");
     assert!((c - 0.25).abs() < 1e-15, "{c}");
-    assert!(w.len() == 1 && w[0].contains("not of one sign"), "{w:?}");
+    assert!(w.len() == 1 && w[0].contains("no single parameter sign"), "{w:?}");
     let (c, _, f) = on_population(
         &format!("{cl}\n  V = if (MIXNUM == 1) -TVV * exp(ETA_V) else -2 * TVV * exp(ETA_V)"),
         0.1,
@@ -698,6 +711,47 @@ fn every_mixture_class_is_read() {
     );
     assert_eq!(f[1], Some(-1), "{f:?}");
     assert!((c + 0.238244262257).abs() < 5e-11, "{c}");
+}
+
+/// Review r5 finding 2: a parameter assigned in both branches of an `if` and
+/// read only by `[binary_model]` is not evaluated (`indiv_param_names` does not
+/// promote it), so its sign cannot be measured: eta-level with the warning,
+/// never a silent `+`. The control, the same `S` at top level, is measured
+/// (`−`): `−ω_ij/√(ω_ii(e^{ω_jj}−1))` = −0.240069316 with ETA_S log-normal on
+/// ω 0.16 and ETA_0 additive on ω 0.09.
+/// Dies under: an unevaluated parameter skipped (the slot then reads `+`).
+#[test]
+fn an_unevaluated_parameter_has_no_single_sign() {
+    let corr = |indiv: &str| {
+        let src = format!(
+            "[parameters]\n  theta TH0(0.0, -10.0, 10.0)\n  theta TVS(0.5, 0.0001, 10.0)\n  \
+             theta TVCL(1.0, 0.01, 10.0)\n  theta TVV(10.0, 0.1, 100.0)\n  \
+             block_omega (ETA_0, ETA_S) = [0.09, 0.03, 0.16]\n  sigma EPS ~ 0.01\n\n\
+             [covariates]\n  X continuous\n\n\
+             [individual_parameters]\n  CL = TVCL\n  V = TVV\n{indiv}\n\n\
+             [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+             [error_model]\n  DV ~ proportional(EPS)\n\n\
+             [binary_model]\n  cmt   = 3\n  logit = B0 + S * TIME\n"
+        );
+        let m = crate::parser::model_parser::parse_full_model(&src)
+            .unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"))
+            .model;
+        let pop =
+            crate::read_nonmem_csv(std::path::Path::new("data/binary_logistic.csv"), None, None)
+                .expect("the dataset loads");
+        let mut w = Vec::new();
+        let (bsv, _) = crate::api::postfit::param_corrs(&m, &m.default_params, &pop, &mut w);
+        (bsv.expect("a block reports a correlation")[(1, 0)], w)
+    };
+    let (c, w) = corr(
+        "  B0 = TH0 + ETA_0\n  if (X > -1000) {\n    S = -TVS * exp(ETA_S)\n  } else {\n    \
+         S = -2 * TVS * exp(ETA_S)\n  }",
+    );
+    assert!((c - 0.25).abs() < 1e-15, "{c}");
+    assert!(w.len() == 1 && w[0].contains("ETA_S has no single parameter sign"), "{w:?}");
+    let (c, w) = corr("  B0 = TH0 + ETA_0\n  S = -TVS * exp(ETA_S)");
+    assert!(w.is_empty(), "{w:?}");
+    assert!((c + 0.240069316).abs() < 1e-9, "{c}");
 }
 
 /// A kappa's factor is measured on its own slot, after the BSV ETAs.

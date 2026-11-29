@@ -3553,7 +3553,10 @@ fn classify_kappa_params(
 /// definition that reads it: top level and inside `if` branches, with or
 /// without an `else`. With them, the variables the walk took as its
 /// **parameters** (where a leaf ended at a root, deduplicated): the one set
-/// the type, the η sign and the fit-time factor sign all read (#3274 review r4).
+/// the η sign and the fit-time factor sign read (#3274 review r4), and a
+/// kappa's type. A BSV ETA's type is still read per use by `emit_eta_infos`,
+/// which skips an `if` without an `else`; an ETA seen only there has no type,
+/// so its pairs fall back to eta-level (review r5).
 /// A parser-internal readout mirror (`__ferx_ro_*`, a bare copy of an ETA) is
 /// not a parameterisation and is skipped; a readout may not read a kappa
 /// (#107), and a `__ferx_pktime_*` line is a bare `TIME`.
@@ -5816,7 +5819,20 @@ pub fn parse_full_model_with(
     // the statements rather than read off the labels above (#1669 review).
     indiv_param_partials.mu_ref_owners = mu_ref_owners;
     indiv_param_partials.mu_fold = mu_fold;
-    indiv_param_partials.slot_parameters = slot_parameters;
+    // A walk parameter that is neither evaluated nor read by a consuming block is
+    // dead code (an `if` without `else` assigning a name nothing reads): it moves
+    // nothing, so it is not a parameter to measure (#3274 review r5).
+    indiv_param_partials.slot_parameters = slot_parameters
+        .into_iter()
+        .map(|names| {
+            names
+                .into_iter()
+                .filter(|n| {
+                    indiv_var_names.contains(n) || param_consumers.contains(&n.to_ascii_uppercase())
+                })
+                .collect()
+        })
+        .collect();
     indiv_param_partials.lognormal_eta_chain = Some(lognormal_eta_chain_exact(
         &indiv_stmts,
         &indiv_var_names,
