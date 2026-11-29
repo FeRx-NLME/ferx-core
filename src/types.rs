@@ -3999,6 +3999,25 @@ pub enum EtaParamType {
     Custom,
 }
 
+/// The two signs a random effect enters its parameter with (#3262), read by the
+/// parameter-scale correlation (`omega_param_corr`, `omega_iov_param_corr`). Both
+/// are taken by **use**: on the parameters a consuming block reads, as the ETA's
+/// type is (`MTT = TV * exp(η)` read only as `KTR = 4 / MTT` is `−` on `KTR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RandomEffectSign {
+    /// The sign of η on its scale: `Some(1)` for `exp(η)` or `TV + η`,
+    /// `Some(-1)` for `exp(-η)`, `TV / exp(η)` or `TV - η`, `None` when its uses
+    /// disagree (`+η` in one parameter or `if` branch, `-η` in another).
+    /// Meaningful only beside a `LogNormal` or `Additive` type.
+    pub eta: Option<i8>,
+    /// The sign of the parameter's value, i.e. of the η-free factor `A` of a
+    /// log-normal `P = A·e^{±η}` (`-TVCL * exp(η)` is `Some(-1)`), measured on
+    /// the derivative program at fixed probe points (#1724). `None` when it
+    /// differs between parameters or probes; `Some(1)` when nothing measures it
+    /// (a parameter assigned inside an `if`). A θ is seen at its initial value.
+    pub factor: Option<i8>,
+}
+
 /// Per-ETA transformation metadata, carried in `FitResult`.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct EtaParamInfo {
@@ -5363,15 +5382,10 @@ pub struct CompiledModel {
     /// assignment, `Custom` otherwise (or when its uses disagree). Never
     /// `LogitProbability`. Forwarded into `FitResult`.
     pub kappa_param_types: Vec<EtaParamType>,
-    /// The sign each random effect enters its scale with (#3262): `Some(1)` for
-    /// `exp(η)` or `TV + η`, `Some(-1)` for `exp(-η)`, `TV / exp(η)` or `TV - η`,
-    /// `None` when its uses disagree (`+η` in one parameter or `if` arm, `-η` in
-    /// another). Indexed by slot: the BSV ETAs (`eta_names`), then the kappas
-    /// (`kappa_names`). Meaningful only beside a `LogNormal` or `Additive` type.
-    /// The sign of an η-free factor (`-(TV * exp(η))`) is not tracked.
-    /// `omega_param_corr` and `omega_iov_param_corr` use it: their closed forms
-    /// read `s_i·s_j·ω_ij`.
-    pub random_effect_signs: Vec<Option<i8>>,
+    /// The signs each random effect enters its parameter with ([`RandomEffectSign`],
+    /// #3262), by slot: the BSV ETAs (`eta_names`), then the kappas
+    /// (`kappa_names`). `omega_param_corr` and `omega_iov_param_corr` read them.
+    pub random_effect_signs: Vec<RandomEffectSign>,
     /// Per-theta transformation: `theta_transform[i]` describes whether theta i
     /// is used on the natural (Identity), log, or logit scale. Length == n_theta.
     pub theta_transform: Vec<ThetaTransform>,
@@ -8324,6 +8338,8 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // An ETA with no single sign (#3262).
         || lower.contains("enters with both signs")
         || lower.contains("enter with both signs")
+        // A log-normal parameter whose η-free factor changes sign (#3274 r1 finding 4).
+        || lower.contains("not of one sign")
         // The pre-#3249 wording, still in warnings saved by earlier fits.
         || lower.contains("mixed lognormal")
         || lower.contains("mixed log-normal")

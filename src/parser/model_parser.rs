@@ -2897,17 +2897,24 @@ fn classify_indiv_params(
 /// value; an ETA row on an intermediate is checked against every such parameter, as is a kappa.
 /// A row the derivative program does not hold (a variable assigned inside an `if`, or reading
 /// a neural-network output or unresolved name) is not checked and keeps its label.
+///
+/// It returns each random effect's **factor sign**, by slot (BSV ETAs, then kappas; #3262,
+/// #3274 review r1 finding 4): the sign of the value, at every probe, of every consumed row
+/// whose slope on that axis is non-zero. That is the sign of the η-free factor `A` of a
+/// log-normal `P = A·e^{±η}`, however it is spelled (`-TVCL * exp(η)` puts the minus on a
+/// sibling of the η path, so the fold cannot see it). `None` when the sign differs between
+/// rows or probes; `Some(1)` when no row is measured (assumed positive, as before).
 #[allow(clippy::too_many_arguments)]
 fn withdraw_multiplied_scales(
     partials: &IndivParamPartials, stmts: &[Statement], consumers: &HashSet<String>, theta: &[f64],
     n_cov: usize, eta_names_bsv: &[String], eta_infos: &mut [crate::types::EtaParamInfo],
     kappa_types: &mut [crate::types::EtaParamType],
-) {
+) -> Vec<Option<i8>> {
     use crate::types::EtaParamType::{self, *};
     let n = partials.names.len();
     let n_axes = eta_names_bsv.len() + kappa_types.len();
     if n == 0 || partials.d_d_eta.iter().any(|r| r.len() != n_axes) {
-        return;
+        return vec![Some(1); n_axes];
     }
     let in_if: HashSet<String> = stmts
         .iter()
@@ -3027,6 +3034,25 @@ fn withdraw_multiplied_scales(
             *t = Custom;
         }
     }
+
+    let value = &value;
+    (0..n_axes)
+        .map(|k| {
+            let signs = consumed
+                .iter()
+                .filter(|&&i| (0..PROBES.len()).any(|p| slope[p][k][i] != 0.0))
+                .flat_map(|&i| (0..PROBES.len()).map(move |p| value[p][i]))
+                // A zero (or non-finite) value says nothing about the sign.
+                .filter(|v| v.is_finite() && *v != 0.0)
+                .map(|v| Some(if v > 0.0 { 1 } else { -1 }));
+            let mut signs = signs.peekable();
+            if signs.peek().is_none() {
+                Some(1)
+            } else {
+                agreed_sign(signs)
+            }
+        })
+        .collect()
 }
 
 /// Shared inputs of the positional ETA classification in [`classify_indiv_params`].
@@ -5774,12 +5800,12 @@ pub fn parse_full_model_with(
     // Uses BSV-only eta names (no kappas).
     let (mut eta_param_info, theta_transform) =
         classify_indiv_params(&indiv_stmts, &theta_names, &eta_names_bsv, &param_consumers);
-    let random_effect_signs = classify_random_effect_signs(
+    let eta_signs = classify_random_effect_signs(
         &indiv_stmts,
         eta_names_bsv.len() + kappa_names.len(),
         &param_consumers,
     );
-    withdraw_multiplied_scales(
+    let factor_signs = withdraw_multiplied_scales(
         &indiv_param_partials,
         &indiv_stmts,
         &param_consumers,
@@ -5789,6 +5815,11 @@ pub fn parse_full_model_with(
         &mut eta_param_info,
         &mut kappa_param_types,
     );
+    let random_effect_signs: Vec<crate::types::RandomEffectSign> = eta_signs
+        .into_iter()
+        .zip(factor_signs)
+        .map(|(eta, factor)| crate::types::RandomEffectSign { eta, factor })
+        .collect();
     // What the closed-form log-normal sensitivity fallback needs, measured on
     // the statements rather than read off the labels above (#1669 review).
     indiv_param_partials.mu_ref_owners = mu_ref_owners;

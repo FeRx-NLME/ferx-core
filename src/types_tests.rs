@@ -1466,6 +1466,13 @@ fn classify_warning_roundtrips_every_engine_message() {
             Warning,
             "omega_structure",
         ),
+        (
+            "omega_param_corr: ETA_V × ETA_CL: the parameter of ETA_V is not of one sign (its \
+             factor besides exp(η) is positive in some cases, negative in others); falling \
+             back to eta-level correlation",
+            Warning,
+            "omega_structure",
+        ),
         ("mu-ref: CL, V, KA", Info, "mu_referencing"),
         (
             "SAEM: individual parameter(s) not mu-referenced: V. This can strongly \

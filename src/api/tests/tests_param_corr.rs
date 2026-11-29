@@ -1,6 +1,6 @@
 use super::compute_param_corr;
-use crate::types::EtaParamType;
 use crate::types::EtaParamType::{Additive, Custom, LogNormal, Logit, LogitProbability};
+use crate::types::{EtaParamType, RandomEffectSign};
 use nalgebra::DMatrix;
 
 fn names(ns: &[&str]) -> Vec<String> {
@@ -13,9 +13,17 @@ fn pair(w: [f64; 3], types: [Option<EtaParamType>; 2]) -> (f64, Vec<String>) {
     pair_signed(w, types, [Some(1), Some(1)])
 }
 
-/// [`pair`] with each ETA's sign (#3262).
+/// [`pair`] with each ETA's η sign (#3262), both factors positive.
 fn pair_signed(
     w: [f64; 3], types: [Option<EtaParamType>; 2], signs: [Option<i8>; 2],
+) -> (f64, Vec<String>) {
+    let sign = |eta| Some(RandomEffectSign { eta, factor: Some(1) });
+    pair_full(w, types, [sign(signs[0]), sign(signs[1])])
+}
+
+/// [`pair`] with each ETA's full signs (η and factor).
+fn pair_full(
+    w: [f64; 3], types: [Option<EtaParamType>; 2], signs: [Option<RandomEffectSign>; 2],
 ) -> (f64, Vec<String>) {
     let omega = DMatrix::from_row_slice(2, 2, &[w[0], w[1], w[1], w[2]]);
     let mut warnings = Vec::new();
@@ -182,7 +190,7 @@ fn geometry(indiv: &str) -> (f64, Vec<String>) {
     assert_eq!(m.eta_names, names);
     let types = crate::api::postfit::eta_types(&m, &names);
     let signs = crate::api::postfit::eta_signs(&m, &names);
-    pair_signed([0.09, 0.03, 0.16], [types[0], types[1]], [signs[0], signs[1]])
+    pair_full([0.09, 0.03, 0.16], [types[0], types[1]], [signs[0], signs[1]])
 }
 
 /// #3262: a negated ETA's parameter factor is `e^{−η}` or `−η`, whose
@@ -374,6 +382,83 @@ fn param_corr_follows_the_eta_type_per_geometry() {
             assert!(w[0].contains("ETA_CL is custom"), "{label}: {w:?}");
         }
     }
+}
+
+/// #3274 review r1 finding 4: a log-normal `P = A·e^{±η}` with `A < 0` flips
+/// the whole correlation, so the closed form is multiplied by the factor
+/// signs of its log-normal members; an additive `A ± η` correlates as `±η`
+/// whatever `A`. A log-normal factor with no single sign falls back to
+/// eta-level with its own sentence; the type, then the η sign, are checked
+/// first. Values: the closed forms of `ln_ln_pair` / `ln_add_pair_matches_quadrature`
+/// (quadrature-checked there), negated.
+/// Dies under: the factor not applied (rows 1, 3, 7); applied to an additive
+/// member (rows 4, 5); `fa·fb` replaced by `fa` (row 2); the factor check
+/// before the η-sign check (row 9); the factor sentence for an additive
+/// member (row 5); one name dropped or the verb not agreeing (row 8).
+#[test]
+fn a_negative_factor_flips_the_log_normal_correlation() {
+    let w = [0.09, 0.03, 0.16];
+    let (ln, add) = (Some(LogNormal), Some(Additive));
+    let s = |eta, factor| Some(RandomEffectSign { eta, factor });
+    let ln_ln = 0.238244262257;
+    let ln_add = 0.244396566688; // ETA_CL log-normal, ETA_V additive
+    let factor_text = "not of one sign";
+    // (types, signs, value, warning phrase or "")
+    let cases: [([Option<EtaParamType>; 2], [Option<RandomEffectSign>; 2], f64, &str); 9] = [
+        ([ln, ln], [s(Some(1), Some(-1)), s(Some(1), Some(1))], -ln_ln, ""),
+        ([ln, ln], [s(Some(1), Some(-1)), s(Some(1), Some(-1))], ln_ln, ""),
+        ([ln, add], [s(Some(1), Some(-1)), s(Some(1), Some(1))], -ln_add, ""),
+        ([add, add], [s(Some(1), Some(-1)), s(Some(1), Some(1))], 0.25, ""),
+        ([ln, add], [s(Some(1), Some(1)), s(Some(1), None)], ln_add, ""),
+        // Both η and factor negated: the two flips are independent.
+        ([ln, ln], [s(Some(-1), Some(-1)), s(Some(1), Some(1))], 0.231203080199, ""),
+        (
+            [ln, ln],
+            [s(Some(1), None), s(Some(1), Some(1))],
+            0.25,
+            "the parameter of ETA_CL is not of one sign",
+        ),
+        (
+            [ln, ln],
+            [s(Some(1), None), s(Some(1), None)],
+            0.25,
+            "the parameters of ETA_V and ETA_CL are not of one sign",
+        ),
+        ([ln, ln], [s(None, None), s(Some(1), Some(1))], 0.25, "ETA_CL enters with both signs"),
+    ];
+    for (types, signs, want, says) in cases {
+        let (c, warnings) = pair_full(w, types, signs);
+        assert!(c.is_finite(), "{types:?} {signs:?}: {c}");
+        assert!((c - want).abs() < 1e-11, "{types:?} {signs:?}: {c} vs {want}");
+        if says.is_empty() {
+            assert!(warnings.is_empty(), "{types:?} {signs:?}: {warnings:?}");
+        } else {
+            assert_eq!(warnings.len(), 1, "{types:?} {signs:?}: {warnings:?}");
+            assert!(warnings[0].contains(says), "{types:?} {signs:?}: {warnings:?}");
+            let other = if says.contains(factor_text) { "both signs" } else { factor_text };
+            assert!(!warnings[0].contains(other), "{types:?} {signs:?}: {warnings:?}");
+        }
+    }
+}
+
+/// #3274 review r1 finding 4, end to end through the parser: a minus on the
+/// θ, a sibling of the η path, flips the correlation; a covariate that
+/// changes the parameter's sign warns.
+/// Dies under: the measured factor not reaching `eta_signs`.
+#[test]
+fn a_negative_typical_value_flips_the_correlation() {
+    let cl = "  CL = TVCL * exp(ETA_CL)";
+    let (c, w) = geometry(&format!("{cl}\n  V = -TVV * exp(ETA_V)"));
+    assert!(w.is_empty(), "{w:?}");
+    assert!((c + 0.238244262257).abs() < 5e-11, "{c}");
+    let (c, w) = geometry(&format!("{cl}\n  V = (WT - 1.5) * exp(ETA_V)"));
+    assert!((c - 0.25).abs() < 1e-15, "{c}");
+    assert_eq!(
+        w,
+        ["test: ETA_V × ETA_CL: the parameter of ETA_V is not of one sign (its factor besides \
+          exp(η) is positive in some cases, negative in others); falling back to eta-level \
+          correlation"]
+    );
 }
 
 /// Diagonal omega returns None (no off-diagonals to report).

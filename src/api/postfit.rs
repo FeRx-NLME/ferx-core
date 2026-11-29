@@ -247,22 +247,31 @@ pub(crate) fn eta_types(model: &CompiledModel, eta_names: &[String]) -> Vec<Opti
     eta_names.iter().map(|name| crate::io::output::eta_type(&model.eta_param_info, name)).collect()
 }
 
-/// Each BSV ETA's sign ([`CompiledModel::random_effect_signs`], #3262), by name.
-pub(crate) fn eta_signs(model: &CompiledModel, eta_names: &[String]) -> Vec<Option<i8>> {
+/// Each BSV ETA's signs ([`CompiledModel::random_effect_signs`], #3262), by name.
+pub(crate) fn eta_signs(
+    model: &CompiledModel, eta_names: &[String],
+) -> Vec<Option<RandomEffectSign>> {
     eta_names
         .iter()
         .map(|name| {
             let k = model.eta_names.iter().position(|n| n == name)?;
-            model.random_effect_signs.get(k).copied().flatten()
+            model.random_effect_signs.get(k).copied()
         })
         .collect()
 }
 
-/// Each kappa's sign, parallel to `kappa_names` (#3262).
-pub(crate) fn kappa_signs(model: &CompiledModel) -> Vec<Option<i8>> {
+/// Each kappa's signs, parallel to `kappa_names` (#3262).
+pub(crate) fn kappa_signs(model: &CompiledModel) -> Vec<Option<RandomEffectSign>> {
     (0..model.kappa_names.len())
-        .map(|k| model.random_effect_signs.get(model.eta_names.len() + k).copied().flatten())
+        .map(|k| model.random_effect_signs.get(model.eta_names.len() + k).copied())
         .collect()
+}
+
+/// `"X"`, or `"X and Y"`, for the ETAs of a pair that a fallback names, with
+/// the verb agreeing (`one`, `many`).
+fn named_pair(names: &[&str], one: &str, many: &str) -> String {
+    let verb = if names.len() == 1 { one } else { many };
+    format!("{} {verb}", names.join(" and "))
 }
 
 /// ETA `k`'s type name for the eta-level warning (`unknown` when untyped).
@@ -327,15 +336,19 @@ fn closed_form(ln_i: bool, ln_j: bool, cov: f64, w_ii: f64, w_jj: f64) -> f64 {
 ///
 /// The closed forms read `s_i·s_j·ω_ij`, with `s` each ETA's sign (`signs`,
 /// parallel to `types`; #3262): `exp(-η)` and `TV - η` are `e^{−η}` and `−η`,
-/// whose covariance with the other factor flips. An ETA with no single sign
-/// (`None`: `+η` in one use, `-η` in another) falls back to eta-level with a
-/// warning naming it. The type is checked first, so a pair has one reason.
+/// whose covariance with the other factor flips. A log-normal ETA's parameter
+/// `P = A·e^{±η}` with `A < 0` flips the whole correlation, so it is multiplied
+/// by the factor signs `a` of its log-normal members (an additive `A ± η`
+/// correlates as `±η`, whatever `A`; #3274 review r1 finding 4). An ETA with
+/// no single η sign, or a log-normal one whose factor has no single sign,
+/// falls back to eta-level with a warning naming it. The type is checked
+/// first, then the η sign, then the factor, so a pair has one reason.
 ///
 /// Returns `None` when the matrix is diagonal (no off-diagonals above
 /// `OFFDIAG_EPS`).
 pub(crate) fn compute_param_corr(
-    omega: &DMatrix<f64>, types: &[Option<EtaParamType>], signs: &[Option<i8>], names: &[String],
-    warn_prefix: &str, warnings: &mut Vec<String>,
+    omega: &DMatrix<f64>, types: &[Option<EtaParamType>], signs: &[Option<RandomEffectSign>],
+    names: &[String], warn_prefix: &str, warnings: &mut Vec<String>,
 ) -> Option<DMatrix<f64>> {
     use EtaParamType::{Additive, LogNormal};
     let n = omega.nrows();
@@ -371,7 +384,17 @@ pub(crate) fn compute_param_corr(
             let name_j = names.get(j).map(|s| s.as_str()).unwrap_or("?");
             let (t_i, t_j) = (types.get(i).copied().flatten(), types.get(j).copied().flatten());
             let closed = |t| matches!(t, Some(LogNormal | Additive));
-            let (s_i, s_j) = (signs.get(i).copied().flatten(), signs.get(j).copied().flatten());
+            let (r_i, r_j) = (signs.get(i).copied().flatten(), signs.get(j).copied().flatten());
+            let ln = |t| t == Some(LogNormal);
+            let factor = |r: Option<RandomEffectSign>, t| {
+                if ln(t) {
+                    r.and_then(|r| r.factor)
+                } else {
+                    Some(1)
+                }
+            };
+            let (s_i, s_j) = (r_i.and_then(|r| r.eta), r_j.and_then(|r| r.eta));
+            let (a_i, a_j) = (factor(r_i, t_i), factor(r_j, t_j));
             // The type first: a pair with no closed form is the plain
             // eta-level value its warning names, whatever the signs (review r1
             // finding 1). The sign enters only the closed forms.
@@ -383,18 +406,34 @@ pub(crate) fn compute_param_corr(
                 ));
                 eta_level(cov, w_ii, w_jj)
             } else if let (Some(a), Some(b)) = (s_i, s_j) {
-                let ln = |t| t == Some(LogNormal);
-                closed_form(ln(t_i), ln(t_j), f64::from(a * b) * cov, w_ii, w_jj)
+                if let (Some(fa), Some(fb)) = (a_i, a_j) {
+                    let c = closed_form(ln(t_i), ln(t_j), f64::from(a * b) * cov, w_ii, w_jj);
+                    f64::from(fa * fb) * c
+                } else {
+                    let mixed: Vec<&str> = [(a_i, name_i), (a_j, name_j)]
+                        .into_iter()
+                        .filter_map(|(s, name)| s.is_none().then_some(name))
+                        .collect();
+                    let whose = match mixed[..] {
+                        [x] => format!("the parameter of {x} is"),
+                        _ => format!("the parameters of {} are", mixed.join(" and ")),
+                    };
+                    warnings.push(format!(
+                        "{warn_prefix}: {name_i} × {name_j}: {whose} not of one sign (its \
+                         factor besides exp(η) is positive in some cases, negative in others); \
+                         falling back to eta-level correlation",
+                    ));
+                    eta_level(cov, w_ii, w_jj)
+                }
             } else {
                 let mixed: Vec<&str> = [(s_i, name_i), (s_j, name_j)]
                     .into_iter()
                     .filter_map(|(s, name)| s.is_none().then_some(name))
                     .collect();
-                let verb = if mixed.len() == 1 { "enters" } else { "enter" };
                 warnings.push(format!(
-                    "{warn_prefix}: {name_i} × {name_j}: {} {verb} with both signs \
+                    "{warn_prefix}: {name_i} × {name_j}: {} with both signs \
                      (+η and −η); falling back to eta-level correlation",
-                    mixed.join(" and "),
+                    named_pair(&mixed, "enters", "enter"),
                 ));
                 eta_level(cov, w_ii, w_jj)
             };
