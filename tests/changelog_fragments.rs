@@ -687,8 +687,8 @@ fn the_preflight_group_fails_when_the_fragments_do() {
 }
 
 /// The workflow's wiring is what makes `require` a gate: each of these lines has a
-/// one-token edit (`base.sha` -> `github.sha`, dropping `unlabeled`, a shallow
-/// checkout) that leaves every test above green and the gate inert or stale.
+/// one-token edit (`HEAD^1` -> `HEAD`, dropping `unlabeled`, a shallow checkout)
+/// that leaves every test above green and the gate inert or stale.
 #[test]
 fn the_changelog_workflow_is_wired_to_the_pr_base_and_its_labels() {
     let p = repo_root().join(".github").join("workflows").join("changelog.yml");
@@ -705,15 +705,15 @@ fn the_changelog_workflow_is_wired_to_the_pr_base_and_its_labels() {
     }
     for want in [
         "fetch-depth: 0",
-        "BASE_SHA: ${{ github.event.pull_request.base.sha }}",
         "PR: ${{ github.event.pull_request.number }}",
         "NO_CHANGELOG: ${{ contains(github.event.pull_request.labels.*.name, 'no-changelog') }}",
-        r#"run: tools/changelog.sh require "$BASE_SHA" --pr "$PR" --opt-out "$NO_CHANGELOG""#,
+        r#"run: tools/changelog.sh require HEAD^1 --pr "$PR" --opt-out "$NO_CHANGELOG""#,
     ] {
         assert!(lines.contains(&want), "changelog.yml lost `{want}` — see #1545");
     }
-    // The default checkout is the PR's merge commit. A `ref:` override (e.g. to
-    // `base.sha`) makes HEAD the base, the diff empty, and the gate inert.
+    // The default checkout is the PR's merge commit, whose first parent `HEAD^1` is the
+    // `main` it was built on (#3235). A `ref:` override makes HEAD the base (an empty
+    // diff) or a plain PR commit (a diff of its last commit only): the gate goes inert.
     assert!(
         !lines.iter().any(|l| l.starts_with("ref:")),
         "changelog.yml overrides the checkout ref"
