@@ -559,6 +559,15 @@ fn ss_nonconvergence_sink() -> &'static SsSink {
     SINK.get_or_init(std::sync::Mutex::default)
 }
 
+/// The run sink, recovered from a poisoned lock as [`ss_at_estimates_lock`] is: a panic in one
+/// task must not lose every later note of the run (#3174).
+fn ss_sink_lock() -> std::sync::MutexGuard<
+    'static,
+    std::collections::HashMap<u64, std::collections::BTreeSet<String>>,
+> {
+    ss_nonconvergence_sink().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The sink bucket of the run the calling thread belongs to.
 fn ss_run_key() -> u64 {
     use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
@@ -586,9 +595,7 @@ impl Drop for SsRunScope {
 
 /// Forget run `run`'s bucket (its scope ended).
 pub(crate) fn drop_ss_run(run: u64) {
-    if let Ok(mut m) = ss_nonconvergence_sink().lock() {
-        m.remove(&run);
-    }
+    ss_sink_lock().remove(&run);
 }
 
 /// Estimate the un-taken tail of a cycle-capped SS equilibration and, if non-negligible, note a
@@ -608,9 +615,7 @@ pub(crate) fn note_ss_nonconvergence_if_capped(
                 set.insert(msg.clone());
             }
         }
-        if let Ok(mut m) = ss_nonconvergence_sink().lock() {
-            m.entry(ss_run_key()).or_default().insert(msg);
-        }
+        ss_sink_lock().entry(ss_run_key()).or_default().insert(msg);
     }
 }
 
@@ -722,12 +727,7 @@ fn ss_equilibration_tail_warning(
 pub(crate) fn take_ss_nonconvergence_warnings() -> Vec<String> {
     #[cfg(test)]
     SS_SINK_DRAINS.with(|c| c.set(c.get() + 1));
-    ss_nonconvergence_sink()
-        .lock()
-        .ok()
-        .and_then(|mut m| m.remove(&ss_run_key()))
-        .map(|set| set.into_iter().collect())
-        .unwrap_or_default()
+    ss_sink_lock().remove(&ss_run_key()).map(|set| set.into_iter().collect()).unwrap_or_default()
 }
 
 /// Clear any residual SS non-convergence warnings so a top-level `api` call starts from a clean
@@ -826,12 +826,30 @@ mod ss_warn_tests {
             let run = run_scope();
             let fit = current_fit();
             note_ss_nonconvergence_if_capped(false, 1.0, 2.0, 10.0);
-            assert!(ss_nonconvergence_sink().lock().unwrap().contains_key(&fit));
+            assert!(ss_sink_lock().contains_key(&fit));
             drop(run);
             fit
         };
-        let m = ss_nonconvergence_sink().lock().unwrap();
+        let m = ss_sink_lock();
         assert!(![fa, fb, left].iter().any(|k| m.contains_key(k)));
+    }
+
+    /// #3174: a panic that poisons the run sink does not lose the run's later notes, nor leave its
+    /// bucket behind. Mutation: `.lock().ok()` / `if let Ok` at the sink's sites → the note is
+    /// lost and the take returns nothing.
+    #[test]
+    fn a_poisoned_run_sink_still_keeps_and_frees_the_notes() {
+        let _run = run_scope();
+        clear_ss_nonconvergence_warnings();
+        let poisoner = std::thread::spawn(|| {
+            let _held = ss_nonconvergence_sink().lock().unwrap();
+            panic!("poison the sink");
+        });
+        assert!(poisoner.join().is_err() && ss_nonconvergence_sink().is_poisoned());
+        note_ss_nonconvergence_if_capped(false, 1.0, 2.0, 10.0);
+        let want = ss_equilibration_tail_warning(false, 1.0, 2.0, 10.0).unwrap();
+        assert_eq!(take_ss_nonconvergence_warnings(), vec![want]);
+        assert!(take_ss_nonconvergence_warnings().is_empty());
     }
 
     /// Every clear and every take counts as a drain on the calling thread (#2071).
