@@ -155,7 +155,8 @@ fn a_filter_that_empties_every_subject_is_refused_naming_the_filter() {
 
 /// **#3190: an emptied population is refused as empty on a model that reads a covariate.**
 /// The covariate-read check used to run first and name the unread `WT` column, a symptom of
-/// having no subjects. Mutation: delete the empty-population return in `check_covariates` →
+/// having no subjects; an unbound level block and an endpoint with no records read the same
+/// way. Mutation: delete the empty-population return in `check_model_data_rule_at` →
 /// `E_MISSING_COVARIATE` is the first error.
 #[test]
 fn a_filter_that_empties_the_population_of_a_covariate_model_is_refused_as_empty() {
@@ -174,6 +175,24 @@ fn a_filter_that_empties_the_population_of_a_covariate_model_is_refused_as_empty
     let report = validate_model_file(m, Some(d));
     assert_eq!(coded(&report).len(), 1, "{:?}", report.diagnostics);
     assert!(!report.diagnostics.iter().any(|x| x.code == "E_MISSING_COVARIATE"));
+    let err = run_model_with_data(m, Some(d)).map(|(r, _)| r.ofv).unwrap_err();
+    assert_eq!(err.code(), Some(CODE), "{err}");
+}
+
+/// **#3190: the same on a binary endpoint.** The endpoint-routing check used to refuse the emptied
+/// population first, telling the user to check the CMT column.
+#[cfg(feature = "survival")]
+#[test]
+fn a_filter_that_empties_the_population_of_an_endpoint_model_is_refused_as_empty() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(root.join("examples/binary_logistic.ferx")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let m = dir.path().join("m.ferx");
+    std::fs::write(&m, format!("{text}\n[data_selection]\n  ignore = TIME >= 0\n")).unwrap();
+    let d = root.join("data/binary_logistic.csv");
+    let (m, d) = (m.to_str().unwrap(), d.to_str().unwrap());
+    let report = validate_model_file(m, Some(d));
+    assert_eq!(coded(&report).len(), 1, "{:?}", report.diagnostics);
     let err = run_model_with_data(m, Some(d)).map(|(r, _)| r.ofv).unwrap_err();
     assert_eq!(err.code(), Some(CODE), "{err}");
 }
