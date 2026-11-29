@@ -365,8 +365,8 @@ mod ctmm_smoke {
              drug-driven generator alike, so TIME would silently read 0. For an intensity \
              that changes over time, reference a state of an ODE model in the transition: a \
              drug concentration, or a clock `d/dt(clock) = 1`, which counts time from the \
-             subject's first record other than a [markov_model] state row (from TIME 0 if it \
-             has none) and restarts at an EVID 3/4 reset. See the drug-driven intensities \
+             subject's first dose, Gaussian observation, EVID 2 row or reset (from TIME 0 if \
+             it has none) and restarts at an EVID 3/4 reset. See the drug-driven intensities \
              section of the [markov_model] docs.";
         // Every refused cell, checked in one pass so a mutation reports each cell it reddens.
         let mut refused: Vec<(&str, String)> = Vec::new();
@@ -959,8 +959,9 @@ mod ctmm_smoke {
     }
 
     /// Where the clock state that the TIME refusal recommends starts counting (#3275): at the
-    /// subject's first record other than a `[markov_model]` state row, from 0 when it has
-    /// only state rows, and again from 0 at an EVID 3/4 reset. Each claim is a pair of
+    /// subject's first dose, Gaussian observation, EVID 2 row or reset (state rows and every
+    /// other non-Gaussian endpoint row live in `obs_records` and do not count), from 0 when
+    /// it has none, and again from 0 at an EVID 3/4 reset. Each claim is a pair of
     /// subjects whose clock origin is the same under it, plus a control whose origin differs
     /// (so the pair is not equal for an origin-blind reason). The state rows are identical
     /// and all after every origin.

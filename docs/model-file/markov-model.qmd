@@ -280,9 +280,10 @@ drug effect from the Gillespie-simulated data.
 
 An intensity cannot read `TIME` (it is rejected at parse), so a trend in time is written
 with a clock state, `d/dt(clock) = 1`, referenced like any other state. The ODE solve, and
-so the clock, starts at the subject's first record other than a `[markov_model]` state row:
-a dose, a Gaussian observation, an `EVID=2` row or a reset. Before it, ODE states are held
-at their initial value. A subject with only state rows counts from `TIME = 0`. An `EVID=3`/`4`
+so the clock, starts at the subject's first dose, Gaussian observation, `EVID=2` row or
+reset. `[markov_model]` state rows, and the rows of every other non-Gaussian endpoint
+(time-to-event, count, binary, ordinal), do not move it. Before it, ODE states are held at
+their initial value. A subject with none of those rows counts from `TIME = 0`. An `EVID=3`/`4`
 reset re-seeds every state, so the clock restarts there.
 
 A CTMM-only model needs the ODE scaffold for this: `[structural_model] ode(...)`, an

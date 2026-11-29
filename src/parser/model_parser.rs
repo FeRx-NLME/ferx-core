@@ -10060,8 +10060,8 @@ fn parse_markov_model_block(
                  drug-driven generator alike, so TIME would silently read 0. For an intensity \
                  that changes over time, reference a state of an ODE model in the transition: \
                  a drug concentration, or a clock `d/dt(clock) = 1`, which counts time from \
-                 the subject's first record other than a [markov_model] state row (from TIME \
-                 0 if it has none) and restarts at an EVID 3/4 reset. See the drug-driven \
+                 the subject's first dose, Gaussian observation, EVID 2 row or reset (from \
+                 TIME 0 if it has none) and restarts at an EVID 3/4 reset. See the drug-driven \
                  intensities section of the [markov_model] docs."
                 .to_string());
         }
