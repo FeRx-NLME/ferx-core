@@ -351,13 +351,44 @@ mod ctmm_smoke {
         .is_err());
     }
 
-    /// A transition intensity that references `TIME` is rejected at parse: the CTMM is
-    /// time-homogeneous (the generator is built outside any model-time scope), so `TIME`
-    /// would silently resolve to 0 and drop the time term.
+    /// A transition intensity that references `TIME` is rejected at parse, for a
+    /// time-homogeneous and a drug-driven generator alike, and for an mCTMM: no CTMM path
+    /// evaluates an intensity inside a model-time scope, so `TIME` would silently resolve
+    /// to 0 and drop the time term (#3275). The message's remedy (a clock ODE state)
+    /// parses as a drug-driven generator. DTMM + `TIME` is accepted; that is pinned by
+    /// `time_term_reads_the_current_record` in `src/markov/dtmm_tests.rs`, not here.
     #[test]
     fn ctmm_intensity_references_time_rejected() {
-        // Direct TIME in an intensity.
-        const DIRECT: &str = r"
+        const EXPECTED: &str = "[markov_model]: a transition intensity references TIME. \
+             Intensities are evaluated without the record time, for a time-homogeneous and a \
+             drug-driven generator alike, so TIME would silently read 0. For an intensity \
+             that changes over time, reference a state of an ODE model in the transition: a \
+             drug concentration, or a clock `d/dt(clock) = 1`, which counts time from the \
+             subject's first dose (from TIME 0 if it has none). See the drug-driven \
+             intensities section of the [markov_model] docs.";
+        // Every refused cell, checked in one pass so a mutation reports each cell it reddens.
+        let mut refused: Vec<(&str, String)> = Vec::new();
+        let generator_states_of = |label: &str, src: &str| {
+            let model = parse_model_string(src).unwrap_or_else(|e| panic!("{label}: {e}"));
+            match model.endpoints.get(&5) {
+                Some(EndpointLikelihood::Ctmm { generator_states, .. }) => generator_states.clone(),
+                other => panic!("{label}: expected a Ctmm endpoint, got {other:?}"),
+            }
+        };
+
+        // `drug(tail)` rewrites the drug-driven fixture's `awake -> asleep` intensity tail;
+        // `with_lt` adds an [individual_parameters] value `LT = SLOPE * TIME` (the
+        // [individual_parameters] cells need the full scaffold, or they fail on a missing
+        // block before the TIME gate).
+        assert!(DRUG_DRIVEN_MODEL.contains("SLOPE * (central / V))"));
+        assert!(DRUG_DRIVEN_MODEL.contains("  KA = TVKA\n"));
+        let drug = |tail: &str| DRUG_DRIVEN_MODEL.replace("SLOPE * (central / V))", tail);
+        let with_lt =
+            |src: String| src.replace("  KA = TVKA\n", "  KA = TVKA\n  LT = SLOPE * TIME\n");
+
+        // Cells 1–2: time-homogeneous generator (no state in the intensity), TIME directly
+        // in a bare CTMM / through an [individual_parameters] value.
+        const HOMOG: &str = r"
 [parameters]
   theta LQ01(-0.7, -6.0, 3.0)
   theta LQ10(-1.2, -6.0, 3.0)
@@ -370,31 +401,94 @@ mod ctmm_smoke {
   transition a -> b = exp(LQ01 + BT * TIME)
   transition b -> a = exp(LQ10)
 ";
-        let err = parse_model_string(DIRECT)
-            .expect_err("a direct TIME reference in a CTMM intensity must be rejected");
-        assert!(err.contains("TIME"), "message should name TIME, got: {err}");
+        refused.push(("cell 1", HOMOG.to_string()));
+        refused.push(("cell 2", with_lt(drug("LT)"))));
+        // Cell 2's scaffold is homogeneous: its TIME-free twin reads no state.
+        assert!(
+            generator_states_of("cell 2 twin", &drug("LQ10)")).is_empty(),
+            "cell 2 must be time-homogeneous"
+        );
 
-        // TIME reached transitively through an [individual_parameters] value.
-        const VIA_INDIV: &str = r"
+        // Cells 3–5: drug-driven generator (`central / V` in the intensity). Cell 5 is the
+        // TIME-free twin of cell 3, one term apart: the TIME term alone causes the refusal.
+        refused.push(("cell 3", drug("SLOPE * (central / V) + SLOPE * TIME)")));
+        refused.push(("cell 4", with_lt(drug("SLOPE * (central / V) + LT)"))));
+        assert_eq!(
+            generator_states_of("cell 5", &drug("SLOPE * (central / V))")),
+            vec![("central".to_string(), 1)],
+            "cell 5: the TIME-free twin of cell 3 must parse as drug-driven"
+        );
+
+        // Cell 6: the remedy the message offers — a clock state, with the scaffold it needs
+        // ([structural_model] ode(...), [individual_parameters], [error_model], σ FIXed) —
+        // parses as a drug-driven generator that reads `clock`.
+        const CLOCK: &str = r"
 [parameters]
   theta LQ01(-0.7, -6.0, 3.0)
   theta LQ10(-1.2, -6.0, 3.0)
-  theta BT(0.1, -5.0, 5.0)
+  theta SLOPE(0.1, -5.0, 5.0)
+  sigma ADD ~ 1.0 FIX
 
 [individual_parameters]
-  LQ = LQ01 + BT * TIME
+  ONE = 1
+
+[structural_model]
+  ode(obs_cmt=clock, states=[clock])
+
+[odes]
+  d/dt(clock) = ONE
+
+[error_model]
+  DV ~ additive(ADD)
 
 [markov_model]
   type   = ctmm
   cmt    = 5
-  states = [a=0, b=1]
-  transition a -> b = exp(LQ)
-  transition b -> a = exp(LQ10)
+  states = [awake=0, asleep=1]
+  transition awake  -> asleep = exp(LQ01 + SLOPE * clock)
+  transition asleep -> awake  = exp(LQ10)
 ";
-        assert!(
-            parse_model_string(VIA_INDIV).is_err(),
-            "TIME reached through an [individual_parameters] value must be rejected"
+        assert_eq!(
+            generator_states_of("cell 6", CLOCK),
+            vec![("clock".to_string(), 0)],
+            "cell 6: the clock remedy must be a drug-driven generator reading `clock`"
         );
+
+        // Cell 8: an mCTMM derives its transitions from `tau`/`lp`/`cutpoints`, which feed
+        // the same gate; TIME in each key, and through an [individual_parameters] value
+        // feeding `tau`, carries the same text. The fixture is the drug-driven scaffold with
+        // its [markov_model] block swapped for an mCTMM one.
+        let scaffold = &DRUG_DRIVEN_MODEL[..DRUG_DRIVEN_MODEL
+            .find("[markov_model]")
+            .expect("fixture has a [markov_model] block")];
+        let mctmm = |keys: &str| {
+            format!(
+                "{scaffold}[markov_model]\n  type = mctmm\n  cmt = 5\n  \
+                 states = [none=0, mild=1, severe=2]\n{keys}"
+            )
+        };
+        const CUTS: &str = "  cutpoints = [LQ10, LQ10 + exp(SLOPE)]\n";
+        refused.push(("cell 8 tau", mctmm(&format!("  tau = exp(LQ01 + 0.1 * TIME)\n{CUTS}"))));
+        refused
+            .push(("cell 8 lp", mctmm(&format!("  tau = exp(LQ01)\n  lp = 0.1 * TIME\n{CUTS}"))));
+        refused.push((
+            "cell 8 cutpoints",
+            mctmm("  tau = exp(LQ01)\n  cutpoints = [LQ10 + 0.1 * TIME, LQ10 + exp(SLOPE)]\n"),
+        ));
+        refused.push(("cell 8 indiv", with_lt(mctmm(&format!("  tau = exp(LQ01 + LT)\n{CUTS}")))));
+        // The mCTMM fixture parses without TIME, so the refusals above are the TIME term's.
+        generator_states_of("cell 8 twin", &mctmm(&format!("  tau = exp(LQ01)\n{CUTS}")));
+
+        // Each refused cell carries the full text; collect every miss before failing.
+        let misses: Vec<String> = refused
+            .iter()
+            .filter_map(|(label, src)| match parse_model_string(src) {
+                Err(e) if e.to_string() == EXPECTED => None,
+                Err(e) => Some(format!("{label}: wrong error: {e}")),
+                Ok(_) => Some(format!("{label}: parsed, expected the TIME refusal")),
+            })
+            .collect();
+        assert!(misses.is_empty(), "expected:\n{EXPECTED}\nmisses:\n{}", misses.join("\n"));
     }
 
     /// A CTMM endpoint has no simulation path yet: `simulate()` fails loud (panics at the
