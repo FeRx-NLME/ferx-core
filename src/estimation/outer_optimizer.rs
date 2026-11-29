@@ -3044,8 +3044,9 @@ pub(crate) fn ebe_not_stationary_warning(ids: &[String]) -> Option<String> {
              were accepted where the inner search stalled at a gradient norm of 1 or more, and \
              the point was not checked for a minimum. On a non-smooth individual objective (a \
              clipped prediction) this is a kink the search could not cross; their EBEs, \
-             objective contributions and the diagnostics built on them may be off. With \
-             `gradient = fd` the kink escape does not run: an analytic gradient lets it try.",
+             objective contributions and the diagnostics built on them may be off. The kink \
+             escape runs only on an analytic gradient, and on a model with no detected kink only \
+             with `inner_kick = true`.",
             counted_subjects(ids)
         )
     })

@@ -109,8 +109,9 @@ pub(super) enum Stall {
 /// The search stalled at `x` (objective `f0`), stepping from a point whose raw gradient was
 /// `g_prev`. [`Stall::Clean`] when the gradient at `x` is below [`STALL_GNORM`], `x` is
 /// stationary in Clarke's sense, or no lower point was found; [`Stall::Uncleared`] when a
-/// non-finite sample or objective stopped the check; otherwise a lower point reached along the descent direction of the gradients
-/// sampled `±SAMPLE_RADIUS` along each axis, from which the caller restarts its metric.
+/// non-finite sample or objective stopped the check; otherwise a lower point reached along the
+/// descent direction of the gradients sampled `±SAMPLE_RADIUS` along each axis, from which the
+/// caller restarts its metric.
 ///
 /// `‖g_prev‖ < STALL_GNORM` declines without a gradient evaluation, so a stall on a smooth
 /// objective stays free; the gate itself is the stalled point's own raw ‖∇f(x)‖, the quantity

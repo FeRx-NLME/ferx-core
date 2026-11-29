@@ -7060,7 +7060,7 @@ fn lbfgs_run(
             // `analytic_inner_grad_supported` / `analytic_iov_inner_supported` verdict, and `inner_kick`.
             // A large-gradient stall no escape looked at is flagged (#3205): none ran (an FD
             // gradient, a kink-free model, the escapes spent), or its samples were not finite.
-            let mut uncleared = l2_norm(&g) >= kink::STALL_GNORM;
+            let mut checked = false;
             if allow_kink_escape && escapes < kink::MAX_STALL_ESCAPES {
                 escapes += 1;
                 match kink::stall_escape(obj, grad, x, f_cur, &g) {
@@ -7075,11 +7075,17 @@ fn lbfgs_run(
                         best_gnorm = f64::INFINITY;
                         continue;
                     }
-                    kink::Stall::Clean => uncleared = false,
+                    kink::Stall::Clean => checked = true,
                     kink::Stall::Uncleared => {}
                 }
             }
-            return if uncleared { InnerExit::KinkStall } else { InnerExit::Converged };
+            // The gradient at the stalled point, as `stall_escape` reads it, not the previous one.
+            let at_x = verified_g.take().unwrap_or_else(|| grad(x));
+            return if !checked && l2_norm(&at_x) >= kink::STALL_GNORM {
+                InnerExit::KinkStall
+            } else {
+                InnerExit::Converged
+            };
         }
         enable_stall = enable_stall || stall_at(x);
 
@@ -7412,7 +7418,7 @@ fn dense_bfgs_run(
             // `analytic_inner_grad_supported` / `analytic_iov_inner_supported` verdict, and `inner_kick`.
             // A large-gradient stall no escape looked at is flagged (#3205): none ran (an FD
             // gradient, a kink-free model, the escapes spent), or its samples were not finite.
-            let mut uncleared = l2_norm(&g) >= kink::STALL_GNORM;
+            let mut checked = false;
             if allow_kink_escape && escapes < kink::MAX_STALL_ESCAPES {
                 escapes += 1;
                 match kink::stall_escape(obj, grad, x, f_cur, &g) {
@@ -7426,11 +7432,17 @@ fn dense_bfgs_run(
                         best_gnorm = f64::INFINITY;
                         continue;
                     }
-                    kink::Stall::Clean => uncleared = false,
+                    kink::Stall::Clean => checked = true,
                     kink::Stall::Uncleared => {}
                 }
             }
-            return if uncleared { InnerExit::KinkStall } else { InnerExit::Converged };
+            // The gradient at the stalled point, as `stall_escape` reads it, not the previous one.
+            let at_x = verified_g.take().unwrap_or_else(|| grad(x));
+            return if !checked && l2_norm(&at_x) >= kink::STALL_GNORM {
+                InnerExit::KinkStall
+            } else {
+                InnerExit::Converged
+            };
         }
         enable_stall = enable_stall || stall_at(x);
 
