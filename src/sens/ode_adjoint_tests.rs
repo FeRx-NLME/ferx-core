@@ -1230,16 +1230,24 @@ fn ode_jumping_moving_switch_on_an_observed_state_matches_reconverged_fd() {
 #[test]
 fn ode_jumping_moving_switch_hessian_matches_fd_of_the_gradient() {
     let (model, s) = moving_jump_fixture(3.0);
-    // Measured 6.4e-8 (FOCEI) on Linux x86_64; about 15× headroom. Mutations: one chord step
-    // 1.1e-4, two 1.7e-4, the forced arm dropped from the locating steps 2.4e-5.
-    let (vs_fd, _) = hessian_gaps_for(&model, &s, Objective::Focei);
+    // The Hessian under test at the fixture's reltol 1e-12; the reference (modes and gradients
+    // the difference is taken of) at 1e-13, where its own integration error is below the bounds:
+    // at 1e-12 it alone read 3.4e-7 on Linux x86_64 for both objectives (#3180). The exact
+    // derivatives are the same to 11 digits from reltol 1e-10 to 1e-14 (#3048). Asserted, so a
+    // fixture collapsed back to 1e-12 by its value cannot hide it.
+    let oracle = moving_jump_fixture_at(3.0, 1e-13, 1e-15).0;
+    let reltol = |m: &CompiledModel| m.ode_spec.as_ref().unwrap().solver_opts.reltol;
+    assert!(reltol(&oracle) < reltol(&model), "the oracle must be tighter than the model");
+    // Measured 7.2e-8 (FOCEI) on Linux x86_64 (6.9e-8 at 1e-14, the floor); about 14× headroom.
+    // Mutations (measured earlier, both sides at 1e-12): one chord step 1.1e-4, two 1.7e-4, the
+    // forced arm dropped from the locating steps 2.4e-5.
+    let (vs_fd, _) = hessian_gaps_vs(&model, &oracle, &s, Objective::Focei);
     assert!(vs_fd < 1e-6, "FOCEI Hessian vs FD of the gradient {vs_fd:.2e}");
     // Laplace's exact anchor reads `∂²f/∂η²` in the objective, so its Hessian reads one order
-    // more of the jump than FOCEI's: measured 6.4e-8 with four chord steps, 6.6e-7 with three
+    // more of the jump than FOCEI's: measured 7.0e-8 with four chord steps, 6.6e-7 with three
     // (which FOCEI's above does not see), so the bound pins the fourth.
     let laplace = Objective::Agq { n_agq: 1, exact: true };
-    let (vs_fd, _) = hessian_gaps_for(&model, &s, laplace);
-    eprintln!("jumping switch, Laplace Hessian {vs_fd:.3e}");
+    let (vs_fd, _) = hessian_gaps_vs(&model, &oracle, &s, laplace);
     assert!(vs_fd < 3e-7, "Laplace Hessian vs FD of the gradient {vs_fd:.2e}");
 }
 
@@ -5240,6 +5248,14 @@ pub(super) fn hessian_gaps(model: &CompiledModel, s: &Subject, interaction: bool
 pub(super) fn hessian_gaps_for(
     model: &CompiledModel, s: &Subject, objective: Objective,
 ) -> (f64, f64) {
+    hessian_gaps_vs(model, model, s, objective)
+}
+
+/// [`hessian_gaps_for`] with the reference's modes and gradients taken on `oracle`, the same
+/// model at a tighter integrator tolerance (#3180); `model` carries the Hessian under test.
+pub(super) fn hessian_gaps_vs(
+    model: &CompiledModel, oracle: &CompiledModel, s: &Subject, objective: Objective,
+) -> (f64, f64) {
     let interaction = objective != Objective::Foce;
     use crate::estimation::parameterization::unpack_params;
     let params = moved_params(model);
@@ -5254,11 +5270,11 @@ pub(super) fn hessian_gaps_for(
     // kernel's inner gradient does not carry, are left as found.)
     let polish = interaction && s.obs_records.is_empty();
     let ebe = |p: &ModelParameters| {
-        let mut e = ebe_for(model, s, p, 1e-12, interaction);
+        let mut e = ebe_for(oracle, s, p, 1e-12, interaction);
         for _ in 0..3 * usize::from(polish) {
             let (Some(g), Some(h)) = (
-                exact_inner_gradient(model, s, p, e.as_slice(), None),
-                exact_inner_hessian(model, s, p, e.as_slice()),
+                exact_inner_gradient(oracle, s, p, e.as_slice(), None),
+                exact_inner_hessian(oracle, s, p, e.as_slice()),
             ) else {
                 break;
             };
@@ -5370,7 +5386,7 @@ pub(super) fn hessian_gaps_for(
             xp[i] += d;
             let pp = unpack_params(&xp, &params);
             let e = ebe(&pp);
-            subject_adjoint_gradient(model, s, &params, &xp, e.as_slice(), objective)
+            subject_adjoint_gradient(oracle, s, &params, &xp, e.as_slice(), objective)
                 .expect("gradient in scope")
         };
         // Richardson over central differences at h and h/2: O(h⁴) truncation, and a step
