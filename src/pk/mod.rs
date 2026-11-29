@@ -943,7 +943,10 @@ pub(crate) fn pk_only_row_occasion(subject: &Subject, m: usize) -> Option<u32> {
 
 /// The occasion label for observation `j`'s `$PK` on the IOV path, or `None` (κ = 0) when
 /// the subject stores no observation labels, as for an unlabelled dose or pk-only row (#3271).
-/// Read by the structural parameters, the `[scaling]` divisor and the adjoint recorder alike.
+/// Read by the structural parameters (`fill_iov_record_params`, `fill_iov_record_table`), the
+/// adjoint recorder's records (`record_pk_inputs`) and the reported parameter columns.
+/// `predict_iov`'s `[scaling]` and readout passes reach κ = 0 separately, through
+/// `subject.occasions.is_empty()`.
 /// NONMEM has no spelling of this row (every record carries `OCC`); the data reader labels
 /// every observation or none, so only a hand-built subject reaches `None` with groups present.
 pub(crate) fn obs_row_occasion(subject: &Subject, j: usize) -> Option<u32> {
