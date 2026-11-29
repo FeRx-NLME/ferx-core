@@ -337,3 +337,87 @@ fn gn_hybrid_at_maxiter_zero_is_gns_evaluation() {
         assert!(r.evaluation_only, "{chain:?}: evaluation_only must be true");
     }
 }
+
+/// Fit `model` on `population` from `default_params` with every θ scaled by
+/// `theta_scale`, no covariance step, at the given method and budgets.
+fn gn_fit(
+    model: &ferx_core::types::CompiledModel, population: &ferx_core::types::Population,
+    method: EstimationMethod, outer_maxiter: usize, inner_maxiter: usize, theta_scale: f64,
+) -> ferx_core::types::FitResult {
+    let mut params = model.default_params.clone();
+    for t in params.theta.iter_mut() {
+        *t *= theta_scale;
+    }
+    let opts = FitOptions {
+        method,
+        outer_maxiter,
+        inner_maxiter,
+        run_covariance_step: false,
+        ..FitOptions::default()
+    };
+    fit(model, population, &params, &opts).expect("GN fit must succeed")
+}
+
+/// #2519: a `gn_hybrid` fit whose FOCE-I polish scores above the GN result reports the
+/// GN result, never the polish. The gate is `polish_accepted = polish_penalized < gn_ofv`
+/// (`gauss_newton.rs`), and the GN-family fits run no `W_ABOVE_START` check of their own.
+///
+/// `two_cpt_oral_cov`, full population, `inner_maxiter = 2`: GN ends at −1199.313867.
+/// The polish's first evaluation, at the GN endpoint, is guard-rejected (29 of 30
+/// subjects unconverged cold, 9 after the warm re-solve); it finds no feasible
+/// evaluation and reports the GN endpoint's own parameters re-scored at 166.420650,
+/// which is 906.87 above the start (−740.452988, `gn` at `maxiter = 0`). The hybrid
+/// discards it and reports pure `gn`'s value bit for bit.
+///
+/// Measured at `b0a3f5cc5`, macOS arm64 and Linux x86_64 (identical to 6 decimals).
+/// Mutation `polish_accepted = true` → hybrid 166.420650 > start, reddens this test.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn gn_hybrid_discards_a_polish_that_scores_above_the_gn_result() {
+    let model = parse_model_file(Path::new("examples/two_cpt_oral_cov.ferx"))
+        .expect("two_cpt_oral_cov model must parse");
+    let population = read_nonmem_csv(Path::new("data/two_cpt_oral_cov.csv"), None, None)
+        .expect("two_cpt_oral_cov data must load");
+    let start = gn_fit(&model, &population, EstimationMethod::FoceGn, 0, 2, 1.0).ofv;
+    let gn = gn_fit(&model, &population, EstimationMethod::FoceGn, 200, 2, 1.0).ofv;
+    let hybrid = gn_fit(&model, &population, EstimationMethod::FoceGnHybrid, 200, 2, 1.0);
+    eprintln!("[#2519 T1] start {start:.6}, gn {gn:.6}, gn_hybrid {:.6}", hybrid.ofv);
+    assert!(
+        start.is_finite() && gn.is_finite() && hybrid.ofv.is_finite(),
+        "start {start}, gn {gn}, hybrid {}",
+        hybrid.ofv
+    );
+    assert_eq!(hybrid.ofv.to_bits(), gn.to_bits(), "hybrid {} must report gn's {gn}", hybrid.ofv);
+    assert!(hybrid.ofv <= start, "hybrid {} above its start {start}", hybrid.ofv);
+    // Cannot fail today: `W_ABOVE_START`'s only emitter is `floor_escape.rs`, which the
+    // GN arm of `fit` does not reach. It guards a future edit that routes GN through
+    // that check: a fit that ends below its start must not carry the warning.
+    assert!(
+        !hybrid.warnings.iter().any(|w| w.starts_with("W_ABOVE_START")),
+        "{:?}",
+        hybrid.warnings
+    );
+}
+
+/// #2519: a `gn` fit keeps a trust-region step only when it lowers the objective, so it
+/// never reports above its start. The gate is `update_trust_radius`'s `rho ≥ 0.25`
+/// together with the `if !accepted` revert at its call site (`gauss_newton.rs`).
+///
+/// `warfarin`, first 4 subjects, θ × 0.3, `inner_maxiter = 1`: start 3902.243656
+/// (`maxiter = 0`), reported −133.363727. With the revert removed (`if !accepted` →
+/// `if false`) the fit reports 226279.422552 on macOS arm64 and 226260.103640 on Linux
+/// x86_64; `update_trust_radius` accepting ρ < 0.25 reports the same. Start and baseline
+/// agree on both platforms to 6 decimals (measured at `b0a3f5cc5`). The mutant matches
+/// the baseline through `outer_maxiter = 10` (#2519 plan, §0), so this needs the full
+/// budget.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn gn_never_reports_above_its_start() {
+    let (model, mut population) = warfarin_data_and_model();
+    population.subjects.truncate(4);
+    let start = gn_fit(&model, &population, EstimationMethod::FoceGn, 0, 1, 0.3).ofv;
+    let reported = gn_fit(&model, &population, EstimationMethod::FoceGn, 200, 1, 0.3).ofv;
+    eprintln!("[#2519 T2] start {start:.6}, gn {reported:.6}");
+    assert!(start.is_finite() && reported.is_finite(), "start {start}, gn {reported}");
+    assert!(reported <= start, "gn {reported} above its start {start}");
+}

@@ -567,14 +567,7 @@ pub fn run_foce_gn(
         let ofv_try =
             ofv_try_clean + nn_reg.penalty_value(&params_try.theta) + priors.penalty(&x_try);
 
-        // TR ratio: actual OFV decrease vs quadratic model decrease.
-        // rho < 0 or non-finite OFV → reject.
-        // A clamped step the model no longer predicts to descend is rejected too.
-        let rho = if ofv_try.is_finite() && pred_taken > 0.0 {
-            (ofv - ofv_try) / pred_taken
-        } else {
-            -1.0
-        };
+        let rho = tr_ratio(ofv, ofv_try, pred_taken);
 
         let radius_before = trust_radius;
         let (new_radius, accepted) = update_trust_radius(rho, trust_radius, delta_max);
@@ -1039,10 +1032,14 @@ pub fn run_foce_gn(
 /// runs instead (`kept_gn_check`, [`gn_ebe_check`] in production, #2097) — only then,
 /// since it costs a cold inner pass.
 ///
-/// A separate function because the rejected side cannot be pinned through
-/// `run_foce_gn`: the polish starts at the GN endpoint and keeps its best point,
-/// so it is rejected only on an exact tie, and no fixture ties on every
-/// platform — the one tried did on macOS and lost by 3.5e-4 OFV on Linux CI.
+/// A polish is rejected whenever its penalized objective is not below the GN result:
+/// on an exact tie, or when the EBE guard rejects every evaluation it makes (an
+/// `inner_maxiter` too small to converge cold at the GN endpoint), so that it reports
+/// its start re-scored by a cold re-solve, which can land above the GN result
+/// (`gn_hybrid_discards_a_polish_that_scores_above_the_gn_result` in
+/// `tests/gn_convergence.rs`, #2519). A separate function because the in-crate
+/// fixture reaches only the accepted side through `run_foce_gn`, so the unit tests
+/// pin the rejected side here.
 fn absorb_polish_warnings(
     warnings: &mut Vec<String>, polish: Vec<String>, accepted: bool,
     kept_gn_check: impl FnOnce() -> Vec<String>,
@@ -1083,6 +1080,18 @@ fn gn_trace_method_phase(method: EstimationMethod) -> (&'static str, &'static st
     match method {
         EstimationMethod::FoceGnHybrid => ("gn_hybrid", "gn"),
         _ => ("gn", ""),
+    }
+}
+
+/// TR ratio ρ: actual OFV decrease over the quadratic model's predicted decrease.
+///
+/// A non-finite trial OFV, or a clamped step the model no longer predicts to descend
+/// (`pred_taken ≤ 0`, or NaN), gives −1, so `update_trust_radius` rejects it.
+fn tr_ratio(ofv: f64, ofv_try: f64, pred_taken: f64) -> f64 {
+    if ofv_try.is_finite() && pred_taken > 0.0 {
+        (ofv - ofv_try) / pred_taken
+    } else {
+        -1.0
     }
 }
 
@@ -2864,6 +2873,34 @@ mod tests {
         let (radius, accepted) = update_trust_radius(0.9, 6.0, 10.0);
         assert!(accepted);
         assert!((radius - 10.0).abs() < 1e-12, "radius must be capped at 10: got {radius}");
+    }
+
+    /// tr_ratio: a non-finite trial OFV or a step not predicted to descend gives −1, which
+    /// `update_trust_radius` rejects; a finite predicted descent gives the plain ratio
+    /// (#2519). Reddens on `else { -1.0 }` → `1.0`, `0.25` or `0.2`; on `&&` → `||`;
+    /// on `pred_taken > 0.0` → `>= 0.0`; on dropping either operand of the `&&`; and on
+    /// `!(pred_taken <= 0.0)`, which lets a NaN `pred_taken` through.
+    #[test]
+    fn tr_ratio_rejects_a_non_finite_or_non_descending_trial() {
+        let (ofv, ok) = (10.0, 8.0);
+        let rejected = [
+            ("NaN trial OFV", ofv, f64::NAN, 1.0),
+            ("+inf trial OFV", ofv, f64::INFINITY, 1.0),
+            ("-inf trial OFV", ofv, f64::NEG_INFINITY, 1.0),
+            ("pred_taken = 0", ofv, ok, 0.0),
+            ("pred_taken < 0", ofv, ok, -0.5),
+            ("pred_taken NaN", ofv, ok, f64::NAN),
+        ];
+        for (case, ofv, ofv_try, pred) in rejected {
+            let rho = tr_ratio(ofv, ofv_try, pred);
+            assert_eq!(rho.to_bits(), (-1.0f64).to_bits(), "{case}: rho {rho}");
+            assert!(!update_trust_radius(rho, 1.0, 10.0).1, "{case}: step accepted");
+        }
+        // Finite descent: (10 − 8) / 4 = 0.5, accepted. Pins that the reject arm is not
+        // the only one reached.
+        let rho = tr_ratio(ofv, ok, 4.0);
+        assert_eq!(rho, 0.5);
+        assert!(update_trust_radius(rho, 1.0, 10.0).1);
     }
 
     /// update_trust_radius: rho < 0.25 shrinks (÷ 4) and rejects.
@@ -5748,7 +5785,9 @@ mod tests {
     /// 57706.3 → 28.6 from every start tried, and the polish budget is hard-coded
     /// to 100 evaluations inside `run_foce_gn`, so it cannot be starved into
     /// losing.) A future edit that adds gradient handling to the `else` arm needs
-    /// its own fixture; this one would not see it.
+    /// its own fixture; this one would not see it. A rejected polish is reached by
+    /// `gn_hybrid_discards_a_polish_that_scores_above_the_gn_result`
+    /// (`tests/gn_convergence.rs`, #2519).
     #[test]
     fn the_gn_phase_reports_its_own_gradient_under_the_optimizer_label() {
         let model = make_model();
