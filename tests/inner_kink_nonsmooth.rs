@@ -198,3 +198,17 @@ fn an_estimating_fit_reports_the_kicked_ebes() {
         kicked.warnings
     );
 }
+
+/// #3205: under `gradient = fd` the stall escape does not run, and subject 17 is certified 4.6e-3
+/// from its minimum at ‖g‖ ≥ 1: that is named in `W_EBE_NOT_STATIONARY`. The analytic gradient
+/// clears the same stall and warns of nothing.
+#[test]
+fn a_stall_the_escape_did_not_clear_is_named_in_a_warning() {
+    let named = |extra: &str| -> Option<String> {
+        let fit = fit_with("bfgs", &format!("  inner_kick = true\n{extra}"));
+        fit.warnings.iter().find(|w| w.contains("W_EBE_NOT_STATIONARY")).cloned()
+    };
+    let w = named("  gradient = fd\n").expect("the FD fit warns");
+    assert!(w.contains("17"), "{w}");
+    assert_eq!(named(""), None);
+}

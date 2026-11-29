@@ -16540,6 +16540,7 @@ mod guard_stop {
             hard_reject: true,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
             ipreds: None,
         };
         stop.record(&population.subjects[0], &rejected);
@@ -16631,6 +16632,7 @@ mod guard_stop {
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
             ipreds: None,
         };
         let subject = Subject { id: "1".into(), observations: vec![1.0; 4], ..Default::default() };
