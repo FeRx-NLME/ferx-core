@@ -1224,7 +1224,6 @@ fn test_ebe_result_converged_flag() {
         converged: true,
         used_fallback: false,
         nm_polished: false,
-        grad_norm: 0.0,
         nll: 1.5,
         kappas: Vec::new(),
         hard_reject: false,
@@ -1233,7 +1232,6 @@ fn test_ebe_result_converged_flag() {
     };
     assert!(r.converged);
     assert!(!r.used_fallback);
-    assert_eq!(r.grad_norm, 0.0);
 }
 
 #[test]
@@ -1443,7 +1441,7 @@ fn hessian_seed_declines_under_the_fd_inner_gradient_hatch() {
             InnerSolvePolicy { seed, ebe_variance: EbeVariance::Conditional, ..Default::default() },
             h.map(|h| PredictedFrom { mode: &warm, seed: Some(h) }),
         );
-        (r.eta, r.h_matrix, r.grad_norm, r.nll)
+        (r.eta, r.h_matrix, r.nll)
     };
     let solve = |model: &CompiledModel, seed: InnerHessianSeed| solve_from(model, seed, None);
     let analytic_off = solve(&model, InnerHessianSeed::None);
@@ -1502,7 +1500,7 @@ fn hessian_seed_applies_only_to_genuinely_warm_started_solves() {
             None,
             InnerSolvePolicy { seed, ebe_variance: EbeVariance::Conditional, ..Default::default() },
         );
-        (r.eta, r.h_matrix, r.grad_norm, r.nll)
+        (r.eta, r.h_matrix, r.nll)
     };
     let cold_unseeded = solve(None, InnerHessianSeed::None);
     for kind in [InnerHessianSeed::GaussNewton, InnerHessianSeed::Exact] {
@@ -1531,14 +1529,14 @@ fn hessian_seed_applies_only_to_genuinely_warm_started_solves() {
         .expect("premise: the seed is in scope on this fixture");
         assert_ne!(
             (&forced.eta, forced.nll),
-            (&cold_unseeded.0, cold_unseeded.3),
+            (&cold_unseeded.0, cold_unseeded.2),
             "premise: the {kind:?}-seeded cold solve must differ in its last bits"
         );
         assert!(
-            (forced.nll - cold_unseeded.3).abs() < 1e-9,
+            (forced.nll - cold_unseeded.2).abs() < 1e-9,
             "premise: both metrics reach the same mode ({} vs {})",
             forced.nll,
-            cold_unseeded.3
+            cold_unseeded.2
         );
         assert_eq!(
             solve(None, kind),
@@ -1706,7 +1704,6 @@ fn test_inner_loop_stats_min_obs_filter() {
             converged: false, // unconverged
             used_fallback: false,
             nm_polished: false,
-            grad_norm: 0.0,
             nll: 1.0,
             kappas: Vec::new(),
             hard_reject: false,
@@ -1722,7 +1719,6 @@ fn test_inner_loop_stats_min_obs_filter() {
             converged: false, // also unconverged
             used_fallback: true,
             nm_polished: false,
-            grad_norm: 0.0,
             nll: 2.0,
             kappas: Vec::new(),
             hard_reject: false,
@@ -1759,7 +1755,6 @@ fn test_inner_loop_stats_counts_hard_reject_regardless_of_obs() {
         converged: false,
         used_fallback: false,
         nm_polished: false,
-        grad_norm: 0.0,
         nll: 1.0,
         kappas: Vec::new(),
         hard_reject,
@@ -6364,7 +6359,6 @@ fn an_unusable_predicted_start_or_end_takes_the_mode() {
             converged: false,
             used_fallback: true,
             nm_polished: false,
-            grad_norm: 1.0,
             nll: at_start,
             kappas: Vec::new(),
             hard_reject: false,
@@ -7145,7 +7139,6 @@ mod guard_stop {
             converged,
             used_fallback: false,
             nm_polished: false,
-            grad_norm: 0.0,
             nll: 0.0,
             kappas: Vec::new(),
             hard_reject,

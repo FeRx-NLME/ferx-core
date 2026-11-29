@@ -759,7 +759,6 @@ pub mod ferx_core::estimation::inner_optimizer
 pub struct ferx_core::estimation::inner_optimizer::EbeResult
 pub ferx_core::estimation::inner_optimizer::EbeResult::converged: bool
 pub ferx_core::estimation::inner_optimizer::EbeResult::eta: nalgebra::base::alias::DVector<f64>
-pub ferx_core::estimation::inner_optimizer::EbeResult::grad_norm: f64
 pub ferx_core::estimation::inner_optimizer::EbeResult::h_matrix: nalgebra::base::alias::DMatrix<f64>
 pub ferx_core::estimation::inner_optimizer::EbeResult::hard_reject: bool
 pub ferx_core::estimation::inner_optimizer::EbeResult::kappas: alloc::vec::Vec<nalgebra::base::alias::DVector<f64>>
