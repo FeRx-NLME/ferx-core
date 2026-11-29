@@ -3580,8 +3580,10 @@ fn parameter_names(stmts: &[Statement], consumers: &HashSet<String>) -> HashSet<
             visit_expr_nodes(e, &mut |n| found |= is_var(n));
             found
         });
-        let last = !walk.assigns[def + 1..].iter().any(|(lhs, _)| lhs == var);
-        if last && !read_later {
+        // No "last definition" test: a statement that reads a later definition
+        // comes after this one too, so a name whose last definition is read is
+        // read after every earlier one (mutant H8, #3274 r3, was equivalent).
+        if !read_later {
             out.insert(var.to_ascii_uppercase());
         }
     }
