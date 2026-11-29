@@ -2414,14 +2414,16 @@ pub(crate) struct ContributionTerm {
 /// (`agq_subject_term`, #3149), and every other one with the post-hoc FOCE or FOCEI
 /// marginal (`foce_subject_nll_cov` / the IOV form), under the fitted class for a
 /// mixture. The published objective is classified by what it *is*, not by the
-/// estimator's name: FOCE, FOCEI, both Gauss–Newton methods, SAEM, IMP, IMPMAP
-/// (estimating or `imp_eval_only` standalone) and VI's `vi_final_ofv = laplace` all
-/// publish `2·pop_nll` — the sum of these same scores at the same EBEs. Only two
-/// objectives are something else, and can be unusable while every score is usable or
-/// the reverse:
+/// estimator's name: FOCE, FOCEI, both Gauss–Newton methods, SAEM without its own
+/// objective, IMP, IMPMAP (estimating or `imp_eval_only` standalone) and VI's
+/// `vi_final_ofv = laplace` all publish `2·pop_nll` — the sum of these same scores at
+/// the same EBEs. Only three objectives are something else, and can be unusable while
+/// every score is usable or the reverse:
 ///
 /// * `bayes`, whose `ofv` is `2·Σ` joint NLL at the posterior mean, not a marginal;
-/// * a mixture, whose objective is the class-marginal.
+/// * a mixture, whose objective is the class-marginal;
+/// * a SAEM fit's own `saem_objective` (`saem_ofv = saem`, `imp`, `agq`), which
+///   [`ContributionSource::published_by`] names, as [`ContributionSource::of`] cannot see it.
 ///
 /// Plus the case where the objective's FOCE/FOCEI flag is not the one the scores were
 /// computed under. `prior` is the parameter-prior penalty `fit()` adds to the data
@@ -2465,12 +2467,11 @@ impl ContributionSource {
         Self { score, objective: (!same).then_some(name), prior }
     }
 
-    /// A SAEM fit whose `ofv` is its `saem_ofv` evaluator's (`FitResult::saem_objective`),
-    /// not the sum of these scores, which is `foce_ofv` (#3168).
-    pub(crate) fn published_by(mut self, saem: Option<&crate::types::SaemObjective>) -> Self {
-        if let (Some(o), None) = (saem, &self.objective) {
-            let kind = format!("{:?}", o.kind).to_lowercase();
-            self.objective = Some(format!("SAEM (saem_ofv = {kind})"));
+    /// A SAEM fit that published its own objective (`FitResult::saem_objective`, whichever
+    /// evaluator): its `ofv` is not the sum of these scores, which is `foce_ofv` (#3168).
+    pub(crate) fn published_by(mut self, saem: bool) -> Self {
+        if saem && self.objective.is_none() {
+            self.objective = Some("reported SAEM".into());
         }
         self
     }

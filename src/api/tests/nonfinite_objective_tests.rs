@@ -2133,28 +2133,19 @@ fn the_contribution_source_names_every_objective_it_is_not_a_term_of() {
     }
 }
 
-/// #3168: a SAEM fit that published its own `saem_ofv` evaluator is not the sum of these
-/// scores, and says which evaluator it is. A fit that fell back to the FOCE objective (no
-/// `saem_objective`) keeps the row above, and a mixture keeps its own name.
+/// #3168: a SAEM fit that published its own objective (`saem_objective`) is not the sum of
+/// these scores, and says so. A fit that fell back to the FOCE objective keeps the row above,
+/// and a mixture keeps its own name.
 #[test]
-fn a_saem_objective_from_its_own_evaluator_is_not_the_contributions_sum() {
-    use crate::types::{SaemObjective, SaemOfv};
-    let of = |mixture, kind: Option<SaemOfv>| {
-        let obj = kind.map(|kind| SaemObjective {
-            kind,
-            mc_standard_error: None,
-            n_samples: None,
-            n_nodes: None,
-            foce_ofv: 0.0,
-        });
+fn a_saem_objective_of_its_own_is_not_the_contributions_sum() {
+    let of = |mixture, own| {
         ContributionSource::of(EstimationMethod::Saem, &FitOptions::default(), mixture, 0.0)
-            .published_by(obj.as_ref())
+            .published_by(own)
             .objective
     };
-    assert_eq!(of(false, None), None);
-    assert_eq!(of(false, Some(SaemOfv::Saem)).as_deref(), Some("SAEM (saem_ofv = saem)"));
-    assert_eq!(of(false, Some(SaemOfv::Agq)).as_deref(), Some("SAEM (saem_ofv = agq)"));
-    assert_eq!(of(true, Some(SaemOfv::Imp)).as_deref(), Some("SAEM mixture"));
+    assert_eq!(of(false, false), None);
+    assert_eq!(of(false, true).as_deref(), Some("reported SAEM"));
+    assert_eq!(of(true, true).as_deref(), Some("SAEM mixture"));
 }
 
 /// **T3 — an objective the contributions are not terms of says so, and says why it

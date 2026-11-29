@@ -3453,7 +3453,7 @@ fn fit_inner(
         // the FOCE/FOCEI curvature parts are not parts of its term (#3149).
         let source =
             ContributionSource::of(objective_stage, options, mixest_classes.is_some(), ofv_prior)
-                .published_by(saem_objective.as_ref());
+                .published_by(saem_objective.is_some());
         let scorer = |i: usize, data: &Subject, s: &SubjectResult| {
             contribution_terms(
                 model,
