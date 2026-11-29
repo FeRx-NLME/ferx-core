@@ -506,7 +506,19 @@ fn the_factor_sign_is_measured_on_the_data() {
     let (ln_ln, flipped) = (0.238244262257, -0.238244262257);
     let not_one_sign = "the parameter of ETA_V is not of one sign";
     // (label, V lines, TH_WT init, corr, warning phrase or "", ETA_V factor)
-    let cases: [(&str, &str, f64, f64, &str, Option<i8>); 25] = [
+    let cases: [(&str, &str, f64, f64, &str, Option<i8>); 26] = [
+        // `V` reads the consumed `CL`, so it is log-normal on ETA_CL too, but
+        // it is ETA_V's parameter, not ETA_CL's: ETA_CL stays `+` (checked on
+        // `f[0]` below). Dies under: each slot measured on every slot's
+        // parameters.
+        (
+            "another slot's parameter reading this ETA",
+            "  V = -TVV * exp(ETA_V) * CL / TVCL",
+            0.1,
+            flipped,
+            "",
+            Some(-1),
+        ),
         // Review r4 finding 1: an unread derived parameter is not the ETA's
         // parameter (the walk stops at the consumed `CL`), so it is not measured.
         ("K = CL / V, unread", "  V = -TVV * exp(ETA_V)\n  K = CL / V", 0.1, flipped, "", Some(-1)),
