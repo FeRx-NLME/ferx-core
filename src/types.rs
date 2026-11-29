@@ -5364,6 +5364,17 @@ pub struct CompiledModel {
     /// assignment, `Custom` otherwise (or when its uses disagree). Never
     /// `LogitProbability`. Forwarded into `FitResult`.
     pub kappa_param_types: Vec<EtaParamType>,
+    /// The sign each random effect enters its scale with (#3262), by slot: the
+    /// BSV ETAs (`eta_names`), then the kappas (`kappa_names`). `Some(1)` for
+    /// `exp(η)` or `TV + η`, `Some(-1)` for `exp(-η)`, `TV / exp(η)` or `TV - η`,
+    /// `None` when its uses disagree (`+η` in one parameter or `if` branch, `-η`
+    /// in another). Read **by use**, on the variables the scale walk takes as
+    /// the ETA's parameters (one a consuming block reads, or one nothing reads),
+    /// as the ETA's type is (`MTT = TV * exp(η)` read only as `KTR = 4 / MTT` is
+    /// `−`). Meaningful only beside a `LogNormal` or `Additive` type. The sign of
+    /// the η-free factor (`-TV * exp(η)`) is measured at fit time instead, on the
+    /// data. `omega_param_corr` and `omega_iov_param_corr` read both.
+    pub random_effect_signs: Vec<Option<i8>>,
     /// Per-theta transformation: `theta_transform[i]` describes whether theta i
     /// is used on the natural (Identity), log, or logit scale. Length == n_theta.
     pub theta_transform: Vec<ThetaTransform>,
@@ -8313,6 +8324,11 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
     {
         (WarningSeverity::Warning, WarningCode::DataQuality)
     } else if lower.contains("not both log-normal")
+        // An ETA with no single sign (#3262).
+        || lower.contains("enters with both signs")
+        || lower.contains("enter with both signs")
+        // A log-normal parameter whose η-free factor changes sign (#3274 r1 finding 4).
+        || lower.contains("no single parameter sign")
         // The pre-#3249 wording, still in warnings saved by earlier fits.
         || lower.contains("mixed lognormal")
         || lower.contains("mixed log-normal")
@@ -8989,11 +9005,19 @@ pub struct FitResult {
     /// [`EtaParamInfo::param_type`].
     pub eta_log_transformed: Vec<bool>,
     /// Parameter-level correlation matrix for BSV omega, chosen from each
-    /// ETA's type (#3256): the correlation of the `exp(η)` factors for
-    /// log-normal × log-normal `(exp(ω_ij)−1)/√((exp(ω_ii)−1)(exp(ω_jj)−1))`
-    /// and log-normal(i) × additive(j) `ω_ij/√(ω_jj(exp(ω_ii)−1))`;
-    /// `ω_ij/√(ω_ii·ω_jj)` for additive × additive, and for any other pair
-    /// with a warning.  `None` when omega is diagonal (no off-diagonals).
+    /// ETA's type (#3256): the correlation of the `exp(±η)` (or `±η`) factors,
+    /// with `c_ij = s_i·s_j·ω_ij` and `s` each ETA's sign
+    /// ([`CompiledModel::random_effect_signs`], #3262), for log-normal ×
+    /// log-normal `(exp(c_ij)−1)/√((exp(ω_ii)−1)(exp(ω_jj)−1))`, log-normal(i)
+    /// × additive(j) `c_ij/√(ω_jj(exp(ω_ii)−1))` and additive × additive
+    /// `c_ij/√(ω_ii·ω_jj)`, each times `a_i·a_j`, the signs of the log-normal
+    /// members' parameter values on the data (`a = 1` for an additive one).
+    /// Eta-level `ω_ij/√(ω_ii·ω_jj)`, with a warning, for any other pair, an
+    /// ETA that enters with both signs, or a log-normal ETA with no single
+    /// parameter sign on the data (across its parameters, subjects, records and
+    /// mixture classes, or with a parameter that is not evaluated).
+    /// `None` when omega is diagonal (no
+    /// off-diagonals).
     #[serde(with = "crate::serde_nalgebra::option_dmatrix")]
     pub omega_param_corr: Option<DMatrix<f64>>,
     /// Parameter-level correlation matrix for IOV block kappa, analogous to

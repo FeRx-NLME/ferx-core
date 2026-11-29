@@ -114,7 +114,7 @@ pub(crate) use output_columns::{compute_extra_output_columns, trapezoid};
 // call them directly.
 pub(crate) use postfit::{
     absorption_flip_flop_ebe_warning, apply_held_at_bound, apply_sir_result,
-    boundary_estimate_warning, compute_eps_shrinkage, compute_eta_shrinkage, compute_param_corr,
+    boundary_estimate_warning, compute_eps_shrinkage, compute_eta_shrinkage,
     compute_subject_results, contribution_terms, cov_diagnostics, covariate_relation_estimates,
     degenerate_cl_v_warning, eps_shrinkage_warning, eta_shrinkage_warning,
     extract_mixture_override_se, extract_residual_correlation_se, extract_standard_errors,

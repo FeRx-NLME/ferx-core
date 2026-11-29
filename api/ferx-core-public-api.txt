@@ -3314,6 +3314,7 @@ pub ferx_core::types::CompiledModel::plan_id: ferx_core::PlanId
 pub ferx_core::types::CompiledModel::prediction_has_kink: bool
 pub ferx_core::types::CompiledModel::prior_from_fit: core::option::Option<alloc::string::String>
 pub ferx_core::types::CompiledModel::priors: alloc::vec::Vec<ferx_core::ParameterPrior>
+pub ferx_core::types::CompiledModel::random_effect_signs: alloc::vec::Vec<core::option::Option<i8>>
 pub ferx_core::types::CompiledModel::referenced_covariates: alloc::vec::Vec<alloc::string::String>
 pub ferx_core::types::CompiledModel::residual_correlations: alloc::vec::Vec<ferx_core::ResidualCorrelation>
 pub ferx_core::types::CompiledModel::residual_error_eta: core::option::Option<usize>
@@ -5133,6 +5134,7 @@ pub ferx_core::CompiledModel::plan_id: ferx_core::PlanId
 pub ferx_core::CompiledModel::prediction_has_kink: bool
 pub ferx_core::CompiledModel::prior_from_fit: core::option::Option<alloc::string::String>
 pub ferx_core::CompiledModel::priors: alloc::vec::Vec<ferx_core::ParameterPrior>
+pub ferx_core::CompiledModel::random_effect_signs: alloc::vec::Vec<core::option::Option<i8>>
 pub ferx_core::CompiledModel::referenced_covariates: alloc::vec::Vec<alloc::string::String>
 pub ferx_core::CompiledModel::residual_correlations: alloc::vec::Vec<ferx_core::ResidualCorrelation>
 pub ferx_core::CompiledModel::residual_error_eta: core::option::Option<usize>

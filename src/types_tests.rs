@@ -1454,6 +1454,26 @@ fn classify_warning_roundtrips_every_engine_message() {
             Warning,
             "omega_structure",
         ),
+        (
+            "omega_param_corr: ETA_V × ETA_CL: ETA_V enters with both signs (+η and −η); \
+             falling back to eta-level correlation",
+            Warning,
+            "omega_structure",
+        ),
+        (
+            "omega_iov_param_corr: K_V × K_CL: K_V and K_CL enter with both signs \
+             (+η and −η); falling back to eta-level correlation",
+            Warning,
+            "omega_structure",
+        ),
+        (
+            "omega_param_corr: ETA_V × ETA_CL: ETA_V has no single parameter sign on the data \
+             (the factor besides exp(η) differs in sign between parameters, subjects, records \
+             or mixture classes, or a parameter is not evaluated); falling back to eta-level \
+             correlation",
+            Warning,
+            "omega_structure",
+        ),
         ("mu-ref: CL, V, KA", Info, "mu_referencing"),
         (
             "SAEM: individual parameter(s) not mu-referenced: V. This can strongly \

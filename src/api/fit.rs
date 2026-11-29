@@ -3685,26 +3685,8 @@ fn fit_inner(
         .map(|name| model.mu_refs.get(name).map(|r| r.log_transformed()).unwrap_or(false))
         .collect();
 
-    let eta_types = super::postfit::eta_types(model, &result.params.omega.eta_names);
-    let omega_param_corr = compute_param_corr(
-        &result.params.omega.matrix,
-        &eta_types,
-        &result.params.omega.eta_names,
-        "omega_param_corr",
-        &mut warnings,
-    );
-
-    let omega_iov_param_corr = result.params.omega_iov.as_ref().and_then(|iov| {
-        let kappa_types: Vec<_> =
-            (0..model.kappa_names.len()).map(|k| model.kappa_param_types.get(k).copied()).collect();
-        compute_param_corr(
-            &iov.matrix,
-            &kappa_types,
-            &model.kappa_names,
-            "omega_iov_param_corr",
-            &mut warnings,
-        )
-    });
+    let (omega_param_corr, omega_iov_param_corr) =
+        super::postfit::param_corrs(model, &result.params, population, &mut warnings);
 
     // DW autocorrelation warnings
     let serial_line = model
