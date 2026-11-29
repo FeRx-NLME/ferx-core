@@ -415,6 +415,9 @@ pub(crate) struct ObsRouting {
     /// CMTs whose integer-DV rows become `ObsRecord::DiscreteState`
     /// (binary / ordinal / Markov state index).
     pub discrete: HashSet<usize>,
+    /// The subset of [`Self::discrete`] that is a Markov chain (DTMM / CTMM): its likelihood
+    /// scores transitions, so a subject's chain needs two records to score anything (#3207).
+    pub chain: HashSet<usize>,
     /// CMTs whose non-negative-integer-DV rows become `ObsRecord::Count`
     /// (Poisson / negative-binomial).
     pub count: HashSet<usize>,
@@ -474,6 +477,28 @@ impl ObsRouting {
     pub(crate) fn with_count(mut self, count: HashSet<usize>) -> Self {
         self.count = count;
         self
+    }
+
+    /// Mark the Markov chain CMTs among the discrete-state ones (builder form, #3207).
+    pub(crate) fn with_chain(mut self, chain: HashSet<usize>) -> Self {
+        self.chain = chain;
+        self
+    }
+
+    /// Rows of `subject` that score: Gaussian observations and endpoint records, a chain
+    /// endpoint's only from two upward (#3207). `Subject::n_scored_rows` counts a chain's first.
+    fn scoring_rows(&self, subject: &Subject) -> usize {
+        let mut chains: HashMap<usize, usize> = HashMap::new();
+        let mut n = subject.observations.len();
+        for r in &subject.obs_records {
+            match r {
+                crate::types::ObsRecord::DiscreteState { cmt, .. } if self.chain.contains(cmt) => {
+                    *chains.entry(*cmt).or_default() += 1
+                }
+                _ => n += 1,
+            }
+        }
+        n + chains.values().filter(|&&k| k >= 2).sum::<usize>()
     }
 
     /// Register the per-CMT placeholder DV for integer-coded design rows under
@@ -1093,7 +1118,7 @@ fn read_nonmem_csv_impl(
                  observations remain — predictions will be undefined."
             ));
         }
-        if excluded_obs && !has_obs && has_doses {
+        if excluded_obs && routing.scoring_rows(&subject) == 0 && has_doses {
             population_warnings.push(format!(
                 "subject {id}: all observation records were excluded by [data_selection] but \
                  dose records remain — subject contributes nothing to the likelihood."

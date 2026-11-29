@@ -788,6 +788,30 @@ fn a_subject_with_endpoint_rows_left_is_warned_about_what_the_filter_took() {
 }
 
 #[test]
+fn a_subject_left_with_one_chain_record_is_warned_it_scores_nothing() {
+    // #3207: a Markov chain's likelihood scores transitions, so a subject whose Gaussian rows
+    // the filter took and who keeps one state record scores nothing, as one with none. Subject
+    // 1 keeps one record of the chain on CMT 3 (warned); subject 2 keeps two (not warned);
+    // subject 3's single record is a binary endpoint's (CMT 4), which scores (not warned).
+    // Mutation: count every discrete-state record → subject 1 is not warned.
+    let routing = ObsRouting {
+        discrete: [3, 4].into_iter().collect(),
+        chain: [3].into_iter().collect(),
+        ..Default::default()
+    };
+    let csv = "ID,TIME,DV,EVID,MDV,AMT,CMT,FLAG\n\
+               1,0,.,1,1,100,1,0\n1,1,5.0,0,0,.,1,1\n1,1,1,0,0,.,3,0\n\
+               2,0,.,1,1,100,1,0\n2,1,5.0,0,0,.,1,1\n2,1,1,0,0,.,3,0\n2,2,0,0,0,.,3,0\n\
+               3,0,.,1,1,100,1,0\n3,1,5.0,0,0,.,1,1\n3,1,1,0,0,.,4,0\n";
+    let pop = read_ignoring_flag(csv, &routing);
+    assert_eq!(pop.subjects.len(), 3);
+    let warned = |id: &str| {
+        pop.warnings.iter().any(|w| w.contains(&format!("subject {id}: all observation records")))
+    };
+    assert!(warned("1") && !warned("2") && !warned("3"), "{:?}", pop.warnings);
+}
+
+#[test]
 fn test_no_filter_keeps_subject_with_only_other_events() {
     // Regression: without a [data_selection] filter, a subject made up solely
     // of EVID=2 (other-event) rows has empty doses+observations but must

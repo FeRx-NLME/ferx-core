@@ -1717,7 +1717,15 @@ pub(crate) fn obs_routing_for(model: &CompiledModel, missing_dv: MissingDvPolicy
     #[cfg(not(feature = "survival"))]
     let count_cmts: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
+    // The Markov chains among them score transitions, so one record scores nothing (#3207).
+    #[cfg(feature = "markov")]
+    let chain_cmts: std::collections::HashSet<usize> =
+        model.ctmm_cmts().into_iter().chain(model.dtmm_cmts()).collect();
+    #[cfg(not(feature = "markov"))]
+    let chain_cmts: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
     ObsRouting::tte_and_discrete(&tte_cmts, &discrete_cmts)
+        .with_chain(chain_cmts)
         .with_count(count_cmts)
         .with_missing_dv(missing_dv)
         .with_design_states(design_states)
