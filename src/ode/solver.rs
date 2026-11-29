@@ -5961,4 +5961,24 @@ mod tests {
         assert!(matches!(got, ThresholdCrossing::Failed(_)), "{got:?}");
         assert_eq!(scope.collected().attempted_steps, 0);
     }
+
+    /// An attempt that cannot be formed even at `min_dt` counts as a clamp and a rejection, as the
+    /// dense driver counts it (#1412). The span starts where the right-hand side is already `NaN`,
+    /// so the step-start Jacobian makes `W` singular at every `dt` and the driver leaves through
+    /// that branch; a `NaN` that starts mid-span clamps through `record`'s force-accept instead
+    /// and cannot see it. Read on `threshold_search`'s own stats, below the `Failed` no-tee.
+    /// Mutation: `record(..)` in place of `record_min_step_failure()` -> 0 clamps.
+    #[test]
+    fn an_unformable_threshold_step_counts_as_a_clamp() {
+        let rhs = |u: &[f64], _p: &[f64], t: f64, du: &mut [f64]| {
+            du[0] = if t >= 0.5 { f64::NAN } else { 1.0 + u[0] };
+        };
+        let opts = OdeSolverOptions { method: OdeMethod::Rodas4, ..Default::default() };
+        let mut stats = OdeSolverStats::default();
+        let mut u = vec![1.0];
+        let got = threshold_search(&rhs, &mut u, (0.5, 2.0), &[], &opts, 0, 1e9, None, &mut stats);
+        assert!(matches!(got, ThresholdCrossing::Failed(_)), "{got:?}");
+        assert_eq!(stats.min_step_clamped_steps, 1, "{stats:?}");
+        assert_eq!(stats.stiff_min_step_clamped_steps, 1, "{stats:?}");
+    }
 }
