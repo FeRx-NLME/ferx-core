@@ -7113,8 +7113,8 @@ pub(crate) fn ode_predictions_adaptive_impl(
             // below) and the pre-event value at `t_end` (pushed after it, before the next
             // break's events). All read under this segment's `seg_pk` / `seg_eta` and the
             // covariate row of the record that governs it — the snapshot the state was
-            // integrated with. The `[scaling]` divisor inside `scale_readout` keeps the
-            // subject's t = 0 covariates, as `simulate()` divides by (#2129).
+            // integrated with. The `[scaling]` divisor inside `scale_readout` reads that
+            // row too, as `simulate()` divides each observation by its record's (#3248).
             let seg_cov = if tv && auc.is_some() {
                 governing_segment_cov_at(t_end, &records, decision_records, subject, last_cov)
             } else {
@@ -7888,7 +7888,7 @@ const ADAPTIVE_AUC_PANELS: usize = 128;
 
 /// The value monitor `am` presents at state `u`, in observation units: its compiled
 /// `observe` expression when it has one, else the model readout on `am.spec.cmt` divided
-/// by its `[scaling]` divisor under `eta` (#2129).
+/// by its `[scaling]` divisor under `eta` at `cov` and `t` (#2129, #3248).
 ///
 /// `t` is the `TIME` the readout reads: the TIME as written at the point
 /// (`Subject::param_time_at` of its engine time), not the engine clock. They differ in a
@@ -7919,7 +7919,7 @@ fn adaptive_monitor_signal(
     };
     // The caller sets `obs_scale` only on a monitor with no `observe` expression, so this
     // is the identity on the `Some(f)` arm.
-    am.scale_readout(latent, eta)
+    am.scale_readout(latent, eta, cov, t)
 }
 
 /// Tolerance for matching a due time to a review-grid point (#945): relative, so a

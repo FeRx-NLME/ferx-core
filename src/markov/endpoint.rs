@@ -6,8 +6,9 @@
 //!
 //! - **build the generator** `Q(θ, η, cov)` from the endpoint's
 //!   [`GeneratorFn`] (the `[markov_model] transition`
-//!   intensities, diagonal filled row-sum-zero), once per subject
-//!   (time-homogeneous — a drug-driven `Q(t)` is Phase 6);
+//!   intensities, diagonal filled row-sum-zero): once per subject for a
+//!   time-homogeneous generator; a drug-driven one is evaluated at the ODE
+//!   states along each gap (`ctmm_endpoint_nll_inhomogeneous`);
 //! - **collect the observations** — map each subject
 //!   [`ObsRecord::DiscreteState`] row on the endpoint's CMT to a
 //!   [`StateObs`], translating its raw DV code to the 0-based generator index via

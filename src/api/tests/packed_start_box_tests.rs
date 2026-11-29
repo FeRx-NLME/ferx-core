@@ -1870,16 +1870,15 @@ fn the_eval_only_warning_is_silent_where_nothing_is_moved() {
 /// Regression: reading "`maxiter = 0`" as "nothing searches".
 ///
 /// `saem`, `imp`, `impmap`, `bayes` and `vi` carry their own iteration counts,
-/// and the Gauss–Newton hybrid's FOCEI polish runs a fixed budget, so under
-/// each of them a start outside its range is held through a search at
+/// so under each of them a start outside its range is held through a search at
 /// `maxiter = 0` too. They keep the refusal; the warning's "does not search"
-/// would be false there. The first version of the gate listed four of the six
-/// by hand and warned on `vi` and `gn_hybrid`: on warfarin `gn_hybrid` ended
-/// at TVCL 0.1327 under a warning saying the estimates were those of 0.2
-/// (#2865 review, row 1).
+/// would be false there. The first version of the gate listed four of them by
+/// hand and warned on `vi` (#2865 review, row 1). The Gauss–Newton hybrid used
+/// to search here too (its polish ran at `maxiter = 0`); since #3261 it skips
+/// the polish and evaluates once, so it warns.
 ///
-/// Both sides in one test: the four estimators that read `maxiter = 0` as
-/// `MAXEVAL=0` warn, the six that search refuse, and a chain refuses as soon
+/// Both sides in one test: the five estimators that read `maxiter = 0` as
+/// `MAXEVAL=0` warn, the five that search refuse, and a chain refuses as soon
 /// as one of its stages searches.
 #[test]
 fn a_stage_that_searches_at_maxiter_zero_is_still_refused() {
@@ -1896,14 +1895,14 @@ fn a_stage_that_searches_at_maxiter_zero_is_still_refused() {
             .map(|x| x.code.clone())
             .collect::<Vec<_>>()
     };
-    for method in [Saem, Imp, Impmap, Bayes, Vi, FoceGnHybrid] {
+    for method in [Saem, Imp, Impmap, Bayes, Vi] {
         assert_eq!(
             codes(&[method]),
             ["E_THETA_INIT_OUTSIDE_BOUNDS"],
             "{method:?} searches at maxiter = 0"
         );
     }
-    for method in [Foce, FoceI, FoceGn, Laplace] {
+    for method in [Foce, FoceI, FoceGn, FoceGnHybrid, Laplace] {
         assert_eq!(
             codes(&[method]),
             ["W_THETA_INIT_OUTSIDE_BOUNDS"],
@@ -1911,9 +1910,14 @@ fn a_stage_that_searches_at_maxiter_zero_is_still_refused() {
         );
     }
     assert_eq!(
-        codes(&[FoceGnHybrid, FoceI]),
+        codes(&[Saem, FoceI]),
         ["E_THETA_INIT_OUTSIDE_BOUNDS"],
         "one searching stage is enough"
+    );
+    assert_eq!(
+        codes(&[FoceGnHybrid, FoceI]),
+        ["W_THETA_INIT_OUTSIDE_BOUNDS"],
+        "the hybrid evaluates once at maxiter = 0 (#3261)"
     );
     assert_eq!(
         codes(&[Foce, FoceI]),

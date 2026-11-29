@@ -1883,7 +1883,7 @@ fn append_drawn_parameters(
         let layout = crate::stats::stacked_layout::StackedLayout::of(model, subject);
         let n_obs = subject.obs_times.len();
         let values_at = |j: usize| -> Vec<f64> {
-            let occ = subject.occasions.get(j).copied().unwrap_or(0);
+            let occ = crate::pk::obs_row_occasion(subject, j).unwrap_or(u32::MAX);
             model.indiv_param_values(
                 theta,
                 &d.eta_at(model, &layout, occ),

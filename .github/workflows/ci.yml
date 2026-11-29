@@ -28,7 +28,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTUP_TOOLCHAIN: nightly
+  # Stable, the toolchain users build with (#3238). `public-api` is the one job that
+  # overrides it (a dated nightly, for rustdoc JSON). `tools/preflight.sh` defaults to
+  # this same value; `tests/preflight_owns_the_fast_gates.rs` pins the two equal.
+  RUSTUP_TOOLCHAIN: stable
   # ferx_core's hot paths (`obs_nll_sum`, `foce_population_nll`, EKF/SDE)
   # use rayon::par_iter over subjects. cargo test already parallelises tests
   # across cores, so unconstrained rayon causes N×N thread oversubscription
@@ -42,23 +45,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install nightly toolchain
-        run: rustup toolchain install nightly --profile minimal
-      - name: Drop the runner image's stable toolchain from the cache key (#2184)
-        # rust-cache hashes EVERY installed toolchain into its key (`rustup toolchain
-        # list`), including the stable the runner image ships, so while a new image rolls
-        # out two runners on the same nightly get different keys. Measured over the last 40
-        # runs on main (2026-10-17..20): 4 of 160 jobs in `check`/`clippy`/`rustdoc`/
-        # `public-api` missed for that reason alone — e3fb3d1e's Clippy and Public API
-        # (image 20261018.339, stable 1.99.1) next to Check and Rustdoc hitting on
-        # 20261012.334 (1.99.0), and a66b5788 the other way round. Nothing in these jobs
-        # uses stable (`RUSTUP_TOOLCHAIN` is nightly workflow-wide), so it goes; the jobs
-        # that build WITH stable keep it, since there it is the toolchain. `rustup default`
-        # first, so the default never names a removed toolchain; the uninstall exits 0 when
-        # an image ships no stable. Same step as slow-tests.yml (#2185).
-        run: |
-          rustup default nightly
-          rustup toolchain uninstall stable
+      - name: Install stable toolchain
+        run: rustup toolchain install stable --profile minimal
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -111,13 +99,6 @@ jobs:
         shard: [1, 2, 3, 4]
     # Not in the merge queue: the tests already ran on the PR (#2042, see `on:`).
     if: github.event_name != 'merge_group'
-    # Override the global nightly: the crate has no nightly-only code, so this
-    # job builds fine on stable. Stable's rustc version holds for ~6 weeks vs
-    # nightly's daily bump, so the instrumented cache (keyed on rustc version)
-    # stays warm instead of cold-rebuilding the whole dep graph under coverage
-    # RUSTFLAGS every run.
-    env:
-      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
@@ -249,10 +230,6 @@ jobs:
     runs-on: ubuntu-latest
     # Not in the merge queue: it already ran on the PR (#2042, see `on:`).
     if: github.event_name != 'merge_group'
-    # Stable, like the coverage jobs: no nightly-only code, and `rust-cache` keys on
-    # the rustc version, so nightly would cold-rebuild the dep graph daily.
-    env:
-      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
@@ -277,10 +254,6 @@ jobs:
     runs-on: ubuntu-latest
     # Not in the merge queue: it already ran on the PR (#2042, see `on:`).
     if: github.event_name != 'merge_group'
-    # Stable, like `release-semantics`: `rust-cache` keys on the rustc version, so
-    # nightly would cold-rebuild the dep graph daily.
-    env:
-      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
@@ -298,13 +271,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install nightly toolchain
-        run: rustup toolchain install nightly --profile minimal -c clippy
-      - name: Drop the runner image's stable toolchain from the cache key (#2184)
-        # See the same step in the `check` job.
-        run: |
-          rustup default nightly
-          rustup toolchain uninstall stable
+      - name: Install stable toolchain
+        run: rustup toolchain install stable --profile minimal -c clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -327,13 +295,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install nightly toolchain
-        run: rustup toolchain install nightly --profile minimal
-      - name: Drop the runner image's stable toolchain from the cache key (#2184)
-        # See the same step in the `check` job.
-        run: |
-          rustup default nightly
-          rustup toolchain uninstall stable
+      - name: Install stable toolchain
+        run: rustup toolchain install stable --profile minimal
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -358,18 +321,15 @@ jobs:
   public-api:
     name: Public API baseline
     runs-on: ubuntu-latest
-    # `rust-toolchain.toml` says a bare `nightly`, but the output is
-    # rustdoc-JSON-derived and moves with rustdoc, so an unpinned nightly would
-    # produce red diffs unrelated to any PR. The pinned date lives in the script
-    # and is READ from it here rather than repeated, so the two cannot drift.
+    # rustdoc JSON needs a nightly, and the output moves with rustdoc, so an
+    # unpinned nightly would produce red diffs unrelated to any PR. The pinned date
+    # lives in the script and is READ from it here rather than repeated, so the two
+    # cannot drift.
     steps:
       - uses: actions/checkout@v7
-      # The workflow-level `RUSTUP_TOOLCHAIN: nightly` (top of this file) would
-      # otherwise override the pin for every later step: rustup auto-installs
-      # from that env var, so the job would silently pull a SECOND, unpinned
-      # nightly, and `rust-cache` keys `ci-public-api` off `rustc -vV` — which
-      # then changes daily, so the restore never hits and this job does a cold
-      # rustdoc build of `ferx-core` on every run. Exporting the pinned date to
+      # The workflow-level `RUSTUP_TOOLCHAIN: stable` (top of this file) would
+      # otherwise override the pin for every later step, and `rust-cache` keys
+      # `ci-public-api` off `rustc -vV`. Exporting the pinned date to
       # `$GITHUB_ENV` here (before the cache step) makes the pin actually stick.
       - name: Install the nightly pinned by tools/update-public-api.sh
         run: |
@@ -379,10 +339,15 @@ jobs:
           rustup toolchain install "$toolchain" --profile minimal
           echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
       - name: Drop the runner image's stable toolchain from the cache key (#2184)
-        # See the same step in the `check` job. The pinned nightly never moves, so before
+        # rust-cache hashes EVERY installed toolchain into its key (`rustup toolchain
+        # list`), including the stable the runner image ships, so while a new image rolls
+        # out two runners on the same pin get different keys. Measured over the last 40
+        # runs on main (2026-10-17..20): 4 of 160 jobs missed for that reason alone. This
+        # job never uses stable, so it goes. The pinned nightly never moves, so before
         # this the runner image was the only input besides Cargo.lock and the manifests that
-        # could change this job's key (931d38c8 → 1f12a6f1 on e3fb3d1e). The default is the
-        # pin itself (exported above), not a bare `nightly`, which this job never installs.
+        # could change this job's key (931d38c8 → 1f12a6f1 on e3fb3d1e). `rustup default`
+        # first (to the pin exported above), so the default never names a removed
+        # toolchain; the uninstall exits 0 when an image ships no stable.
         run: |
           rustup default "$RUSTUP_TOOLCHAIN"
           rustup toolchain uninstall stable
@@ -405,8 +370,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install nightly toolchain
-        run: rustup toolchain install nightly --profile minimal -c rustfmt
+      - name: Install stable toolchain
+        run: rustup toolchain install stable --profile minimal -c rustfmt
 
       - name: cargo fmt (via tools/preflight.sh)
         run: tools/preflight.sh fmt
@@ -431,8 +396,6 @@ jobs:
     # each crate's `cargo package --list`, and the generated third-party notices
     # behind `ferx --licenses`. Compiles nothing; `cargo metadata` downloads the
     # dependency sources whose license files the notices copy.
-    env:
-      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
@@ -447,8 +410,6 @@ jobs:
     # a push to `main`, which is too late to block a bad page. `docs-lint`
     # depends on nothing and never links `ferx-core`, so this job is seconds of
     # compile, not minutes (#1163).
-    env:
-      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
@@ -475,8 +436,6 @@ jobs:
     # files and the shrink-only baseline live in `tools/lint-rules/`. Like
     # `docs-lint`, `patterns-lint` links no workspace crate (only `syn`), so this
     # job compiles in seconds and stays off the `ferx-core` path.
-    env:
-      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
@@ -495,10 +454,6 @@ jobs:
     name: Tests + coverage (full, slow-tests)
     runs-on: ubuntu-latest
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    # Stable, not nightly: `--features ci,slow-tests` has no nightly-only code.
-    # Keeps the instrumented `ci-slow` cache warm. See the endpoints job.
-    env:
-      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
@@ -538,10 +493,9 @@ jobs:
   # The per-PR run of the base (`--features ci`) test suite AND the patch-coverage
   # gate — one instrumented build serving both. It used to be paired with a
   # separate uninstrumented `Test` job (`cargo test --lib` + two explicit
-  # `--test`s on nightly); that job was a strict subset of this one — same
+  # `--test`s); that job was a strict subset of this one — same
   # features, and `--tests` ⊇ `--lib` plus both of those integration files — so it
-  # was removed rather than kept paying an 11-min lib compile twice over. The
-  # nightly toolchain is still exercised per-PR by `Check`, `Clippy` and `Format`.
+  # was removed rather than kept paying an 11-min lib compile twice over.
   #
   # Sharded by test binary (#2167): `--tests` ran the ~300 binaries serially, ~44
   # of a ~56 min job. Each matrix runner builds the same instrumented workspace
@@ -570,11 +524,6 @@ jobs:
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     permissions:
       contents: read
-    # Stable, not nightly: `--features ci` has no nightly-only code.
-    # Keeps the instrumented `ci-cov` cache warm across runs
-    # (stable rustc bumps ~6-weekly vs nightly daily). See the endpoints job.
-    env:
-      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain

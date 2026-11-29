@@ -16,7 +16,7 @@
 //! and the concentration produced by an `[scaling] obs_scale = V1` divisor (`A1/V1`),
 //! rather than the analytical `two_cpt_iv` of the #455 test or a Form-C `y = central/V1`
 //! readout. So a match against the same NONMEM PREDs confirms the production ODE
-//! predictor carries the `EVID=2` covariate breakpoint **and** applies the subject-static
+//! predictor carries the `EVID=2` covariate breakpoint **and** applies the
 //! `obs_scale` quotient correctly — the prediction the #486 analytic gradient is built on
 //! (the gradient itself is validated against this predictor by the `sens::ode_provider`
 //! unit tests). `obs_scale = V1` exercises the `ExpressionScale` apply path even though

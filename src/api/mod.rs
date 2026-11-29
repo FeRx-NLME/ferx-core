@@ -114,7 +114,7 @@ pub(crate) use output_columns::{compute_extra_output_columns, trapezoid};
 // call them directly.
 pub(crate) use postfit::{
     absorption_flip_flop_ebe_warning, apply_held_at_bound, apply_sir_result,
-    boundary_estimate_warning, compute_eps_shrinkage, compute_eta_shrinkage, compute_param_corr,
+    boundary_estimate_warning, compute_eps_shrinkage, compute_eta_shrinkage,
     compute_subject_results, contribution_terms, cov_diagnostics, covariate_relation_estimates,
     degenerate_cl_v_warning, eps_shrinkage_warning, eta_shrinkage_warning,
     extract_mixture_override_se, extract_residual_correlation_se, extract_standard_errors,
@@ -232,7 +232,9 @@ pub(crate) use simulate::{correlated_residual_draw, draw_correlations, SimClasse
 ///
 /// Production code routes through [`pk::compute_predictions_with_tv`] (the
 /// TV-covariate-aware dispatcher) instead; this baseline-only helper now only
-/// backs the TV-vs-no-TV gap assertions in the regression tests.
+/// backs the TV-vs-no-TV gap assertions in the regression tests. Its `[scaling]` step
+/// is `apply_scaling`, per observation since #3248, so only the structural part is
+/// baseline.
 #[cfg(test)]
 pub(crate) fn model_preds(
     model: &CompiledModel, subject: &Subject, pk_params: &PkParams, theta: &[f64], eta: &[f64],

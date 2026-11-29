@@ -1006,6 +1006,8 @@ mod tests {
             kappa_param_types: Vec::new(),
             data_bindings: Default::default(),
             theta_transform: vec![],
+            theta_lower: Vec::new(),
+            sigma_log_scale: Vec::new(),
             sigma_types: vec![],
             cov_eigenvalues: None,
             cov_condition_number: None,

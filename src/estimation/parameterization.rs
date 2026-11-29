@@ -27,6 +27,9 @@ pub struct PackedBounds {
 /// `max(1e-10)` floor handling the boundary). This preserves the
 /// optimizer conditioning that established users rely on for
 /// sign-constrained parameters that can span many orders of magnitude.
+///
+/// The OMEGA printout reads the same rule: an additive ETA's CV% is shown only
+/// for a θ declared non-negative here (`additive_cv_applies`, #3236).
 #[inline]
 pub(crate) fn theta_packs_log(theta_lower: f64) -> bool {
     theta_lower >= 0.0

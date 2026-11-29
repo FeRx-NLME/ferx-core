@@ -3059,11 +3059,12 @@ fn emit_eta_infos(
             match cx.walk.def_of(e) {
                 Some(def) => cx.walk.resolved_leaf_scales(def, &is_eta, &mut seen),
                 // Unreachable: every expression comes from the statements the
-                // walk was built from. Unknown is `Custom`, never a guess.
-                None => seen.push(EtaParamType::Custom),
+                // walk was built from. Unknown is `Custom`, never a guess (and
+                // a `Custom` sign is never read).
+                None => seen.push((EtaParamType::Custom, 1, None)),
             }
         }
-        common_scale(&seen)
+        common_scale(&seen).0
     };
     let pattern_eta = class.as_ref().map(|c| c.eta_idx);
     if let Some(mut c) = class {
@@ -3181,8 +3182,10 @@ struct ScaleWalk<'a> {
     scopes: Vec<Scope>,
     ifs: Vec<IfShape>,
     consumers: &'a HashSet<String>,
-    /// Per definition, one slot per [`Pending`] state ([`Pending::slot`]).
-    memo: std::cell::RefCell<Vec<[Option<Vec<crate::types::EtaParamType>>; 2]>>,
+    /// Per definition, one slot per [`Pending`] state ([`Pending::slot`]). The
+    /// signs are relative to the definition's root, so one entry serves every
+    /// leaf that reaches it, whatever that leaf's own sign (#3262).
+    memo: std::cell::RefCell<Vec<[Option<Vec<SignedScale>>; 2]>>,
 }
 
 /// Where one definition is **in force**, per branch path, as a walk over the
@@ -3267,13 +3270,20 @@ impl<'a> ScaleWalk<'a> {
     /// The scale of every leaf that `is_leaf` picks out in definition `def`,
     /// with a leaf that reached the root resolved by [`Self::root_scale`].
     fn resolved_leaf_scales(
-        &self, def: usize, is_leaf: &dyn Fn(&Expression) -> bool,
-        out: &mut Vec<crate::types::EtaParamType>,
+        &self, def: usize, is_leaf: &dyn Fn(&Expression) -> bool, out: &mut Vec<SignedScale>,
     ) {
         for r in leaf_scales(self.assigns[def].1, is_leaf, Pending::Sum) {
-            match r {
-                LeafReach::At(t) => out.push(t),
-                LeafReach::Root(p) => out.extend(self.root_scale(def, p)),
+            self.resolve(def, r, out);
+        }
+    }
+
+    /// Push the scale(s) of one leaf of definition `def`: its own, or for a leaf
+    /// open at the root, [`Self::root_scale`]'s, times the leaf's sign.
+    fn resolve(&self, def: usize, r: LeafReach, out: &mut Vec<SignedScale>) {
+        match r {
+            LeafReach::At(t, s) => out.push((t, s, None)),
+            LeafReach::Root(p, s) => {
+                out.extend(self.root_scale(def, p).into_iter().map(|(t, r, d)| (t, s * r, d)))
             }
         }
     }
@@ -3298,8 +3308,9 @@ impl<'a> ScaleWalk<'a> {
     ///
     /// A reader is always a later definition, so the recursion terminates: an
     /// in-place reassignment (`A = A + 1`) never reads itself.
-    fn root_scale(&self, def: usize, pending: Pending) -> Vec<crate::types::EtaParamType> {
-        use crate::types::EtaParamType;
+    ///
+    /// Each sign is relative to the variable's own (#3262).
+    fn root_scale(&self, def: usize, pending: Pending) -> Vec<SignedScale> {
         #[cfg(test)]
         ROOT_SCALE_CALLS.with(|c| c.set(c.get() + 1));
         if let Some(done) = &self.memo.borrow()[def][pending.slot()] {
@@ -3320,10 +3331,7 @@ impl<'a> ScaleWalk<'a> {
             if !consumed || *lhs == var {
                 for r in leaf_scales(e, &is_var, pending) {
                     read = true;
-                    match r {
-                        LeafReach::At(t) => out.push(t),
-                        LeafReach::Root(p) => out.extend(self.root_scale(j, p)),
-                    }
+                    self.resolve(j, r, &mut out);
                 }
             }
             if *lhs == var && in_force.end(other, &self.ifs) {
@@ -3332,9 +3340,9 @@ impl<'a> ScaleWalk<'a> {
             }
         }
         if !read || (consumed && !replaced) {
-            out.push(pending.at_root());
+            out.push((pending.at_root(), 1, Some(def)));
         }
-        let mut distinct: Vec<EtaParamType> = Vec::new();
+        let mut distinct: Vec<SignedScale> = Vec::new();
         for t in out {
             if !distinct.contains(&t) {
                 distinct.push(t);
@@ -3346,12 +3354,23 @@ impl<'a> ScaleWalk<'a> {
 }
 
 /// The common type of every scale a random effect was seen at; `Custom` on any
-/// disagreement, and when it was seen at none (read only in a condition).
-fn common_scale(seen: &[crate::types::EtaParamType]) -> crate::types::EtaParamType {
-    match seen.split_first() {
-        Some((first, rest)) if rest.iter().all(|t| t == first) => *first,
+/// disagreement, and when it was seen at none (read only in a condition). With
+/// it, the common sign ([`agreed_sign`]).
+fn common_scale(seen: &[SignedScale]) -> (crate::types::EtaParamType, Option<i8>) {
+    let t = match seen.split_first() {
+        Some((first, rest)) if rest.iter().all(|t| t.0 == first.0) => first.0,
         _ => crate::types::EtaParamType::Custom,
-    }
+    };
+    (t, agreed_sign(seen.iter().map(|s| Some(s.1))))
+}
+
+/// The sign every one of `signs` agrees on; `None` when one is `None`, two
+/// differ, or there are none (#3262). An `if` with `+η` in one arm and `-η` in
+/// the other, or one ETA entering two parameters with opposite signs, has no
+/// sign: no single `s·ω_ij` describes it.
+pub(crate) fn agreed_sign(mut signs: impl Iterator<Item = Option<i8>>) -> Option<i8> {
+    let first = signs.next()??;
+    signs.all(|s| s == Some(first)).then_some(first)
 }
 
 /// Blocks that read an `[individual_parameters]` variable **as a parameter**:
@@ -3526,22 +3545,60 @@ fn is_mixture_class_variance_line(line: &str) -> bool {
 fn classify_kappa_params(
     stmts: &[Statement], n_eta: usize, kappa_names: &[String], consumers: &HashSet<String>,
 ) -> Vec<crate::types::EtaParamType> {
-    // Every assignment, top level and inside `if` branches. No synthetic-parameter
-    // skip, unlike `classify_indiv_params`: a readout may not read a kappa (#107),
-    // so no `__ferx_ro_*` mirror holds one, and a `__ferx_pktime_*` line is a bare
-    // `TIME`.
     let walk = ScaleWalk::new(stmts, consumers);
-    (0..kappa_names.len())
-        .map(|k| {
-            let slot = n_eta + k;
-            let is_kappa = |e: &Expression| matches!(e, Expression::Eta(i) if *i == slot);
-            let mut seen = Vec::new();
-            for def in 0..walk.assigns.len() {
-                walk.resolved_leaf_scales(def, &is_kappa, &mut seen);
-            }
-            common_scale(&seen)
+    (0..kappa_names.len()).map(|k| walked_scale(&walk, n_eta + k).0 .0).collect()
+}
+
+/// The scale and sign ([`common_scale`]) of random effect `slot` over every
+/// definition that reads it: top level and inside `if` branches, with or
+/// without an `else`. With them, the variables the walk took as its
+/// **parameters** (where a leaf ended at a root, deduplicated): the one set
+/// the η sign and the fit-time factor sign read (#3274 review r4), and a
+/// kappa's type. A BSV ETA's type is still read per use by `emit_eta_infos`,
+/// which skips an `if` without an `else`; an ETA seen only there has no type,
+/// so its pairs fall back to eta-level (review r5).
+/// A parser-internal readout mirror (`__ferx_ro_*`, a bare copy of an ETA) is
+/// not a parameterisation and is skipped; a readout may not read a kappa
+/// (#107), and a `__ferx_pktime_*` line is a bare `TIME`.
+fn walked_scale(
+    walk: &ScaleWalk<'_>, slot: usize,
+) -> ((crate::types::EtaParamType, Option<i8>), Vec<String>) {
+    let is_slot = |e: &Expression| matches!(e, Expression::Eta(i) if *i == slot);
+    let mut seen = Vec::new();
+    for def in 0..walk.assigns.len() {
+        if !is_synthetic_readout_param(walk.assigns[def].0) {
+            walk.resolved_leaf_scales(def, &is_slot, &mut seen);
+        }
+    }
+    let mut params: Vec<String> = Vec::new();
+    for d in seen.iter().filter_map(|s| s.2) {
+        let var = walk.assigns[d].0;
+        if !params.iter().any(|p| p == var) {
+            params.push(var.to_owned());
+        }
+    }
+    (common_scale(&seen), params)
+}
+
+/// Every random effect's sign, by slot (the BSV ETAs, then the kappas;
+/// [`crate::types::CompiledModel::random_effect_signs`], #3262): the one every
+/// definition that reads it agrees on ([`walked_scale`]). Unlike the ETA's
+/// type, which [`classify_indiv_params`] reads only from parameters assigned
+/// on every branch, this sees an `if` without an `else` too, so a `-η` there
+/// is a disagreement (#3274 review r1 finding 3).
+///
+/// With them, each slot's parameters ([`walked_scale`]), which the fit-time
+/// factor sign is measured on ([`IndivParamPartials::slot_parameters`]).
+fn classify_random_effect_signs(
+    stmts: &[Statement], n_slots: usize, consumers: &HashSet<String>,
+) -> (Vec<Option<i8>>, Vec<Vec<String>>) {
+    let walk = ScaleWalk::new(stmts, consumers);
+    (0..n_slots)
+        .map(|slot| {
+            let ((_, sign), params) = walked_scale(&walk, slot);
+            (sign, params)
         })
-        .collect()
+        .unzip()
 }
 
 /// Push the scale of every occurrence of `Eta(slot)` in `expr` onto `out`,
@@ -3551,8 +3608,8 @@ fn classify_kappa_params(
 fn classify_kappa_scale(expr: &Expression, slot: usize, out: &mut Vec<crate::types::EtaParamType>) {
     let is_eta = |e: &Expression| matches!(e, Expression::Eta(i) if *i == slot);
     out.extend(leaf_scales(expr, &is_eta, Pending::Sum).into_iter().map(|r| match r {
-        LeafReach::At(t) => t,
-        LeafReach::Root(p) => p.at_root(),
+        LeafReach::At(t, _) => t,
+        LeafReach::Root(p, _) => p.at_root(),
     }));
 }
 
@@ -3583,24 +3640,40 @@ impl Pending {
     }
 }
 
+/// A random effect's scale, the sign it enters that scale with, `1` or `-1`
+/// (#3262): `exp(-η)` and `TV / exp(η)` are `(LogNormal, -1, _)`, `TV - η` is
+/// `(Additive, -1, _)`, and the definition (an index into
+/// [`ScaleWalk::assigns`]) whose variable the walk took as the **parameter**,
+/// where the leaf ended at a root ([`Pending::at_root`]); `None` when it ended
+/// at a scale inside a statement. The sign is relative to where the walk
+/// started, and means something only beside `LogNormal` or `Additive`.
+type SignedScale = (crate::types::EtaParamType, i8, Option<usize>);
+
 /// Where a leaf's path ended: at a scale, or still open at the root of its
-/// assignment, for the caller to resolve by the variable's use.
+/// assignment, for the caller to resolve by the variable's use. Each carries
+/// the sign folded so far ([`SignedScale`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LeafReach {
-    At(crate::types::EtaParamType),
-    Root(Pending),
+    At(crate::types::EtaParamType, i8),
+    Root(Pending, i8),
 }
 
 /// One ancestor on a leaf's path, as [`leaf_scales`]'s fold reads it.
 #[derive(Clone, Copy)]
 enum PathOp {
-    /// `+`, `-`.
+    /// `+`, and the left operand of `-`.
     AddSub,
+    /// The right operand of `-`: flips the sign in [`Pending::Sum`] (#3262).
+    SubRight,
     /// Unary minus (`0 - x`): a sign, which no scale's CV depends on, so it
-    /// leaves either state as it is (#1724).
+    /// leaves either state as it is (#1724). In [`Pending::Sum`] it flips the
+    /// sign of η; in [`Pending::Product`] it is the sign of the η-free factor
+    /// (`-(TV * exp(η))`), which `fit()` measures on the data (#3262).
     Neg,
-    /// `*`, `/`.
+    /// `*`, and the left operand of `/`.
     MulDiv,
+    /// The right operand of `/`: flips the sign in [`Pending::Product`] (#3262).
+    DivRight,
     Exp,
     /// `inv_logit`, `expit`.
     Logit,
@@ -3622,6 +3695,12 @@ enum PathOp {
 /// the root is [`LeafReach::Root`], which the caller resolves by use. An inline `if`
 /// is transparent; a leaf in a condition or a gather index is not a scale
 /// position and is not counted.
+///
+/// The fold also carries η's sign (#3262): unary minus and the right operand of
+/// `-` flip it in `Sum`, the right operand of `/` flips it in `Product`. Every
+/// other place those operators can sit is already `Custom`, except unary minus
+/// in `Product`, which negates the η-free factor and leaves η's sign alone. So
+/// the sign is that of `∂P/∂η` (`Sum`) or `∂ log|P|/∂η` (`Product`).
 fn leaf_scales(
     expr: &Expression, is_leaf: &dyn Fn(&Expression) -> bool, start: Pending,
 ) -> Vec<LeafReach> {
@@ -3629,18 +3708,19 @@ fn leaf_scales(
 
     /// `path` is root first, so it is folded in reverse.
     fn fold(path: &[PathOp], start: Pending) -> LeafReach {
-        let mut state = start;
+        let (mut state, mut sign) = (start, 1);
         for op in path.iter().rev() {
-            state = match (state, op) {
-                (Pending::Sum, PathOp::AddSub) => Pending::Sum,
-                (Pending::Sum, PathOp::Exp) => Pending::Product,
-                (Pending::Sum, PathOp::Logit) => return LeafReach::At(EtaParamType::Logit),
-                (Pending::Product, PathOp::MulDiv) => Pending::Product,
-                (state, PathOp::Neg) => state,
-                _ => return LeafReach::At(EtaParamType::Custom),
+            (state, sign) = match (state, op) {
+                (Pending::Sum, PathOp::AddSub) => (Pending::Sum, sign),
+                (Pending::Sum, PathOp::SubRight | PathOp::Neg) => (Pending::Sum, -sign),
+                (Pending::Sum, PathOp::Exp) => (Pending::Product, sign),
+                (Pending::Sum, PathOp::Logit) => return LeafReach::At(EtaParamType::Logit, sign),
+                (Pending::Product, PathOp::MulDiv | PathOp::Neg) => (Pending::Product, sign),
+                (Pending::Product, PathOp::DivRight) => (Pending::Product, -sign),
+                _ => return LeafReach::At(EtaParamType::Custom, sign),
             };
         }
-        LeafReach::Root(state)
+        LeafReach::Root(state, sign)
     }
 
     fn walk(
@@ -3651,18 +3731,26 @@ fn leaf_scales(
             out.push(fold(path, start));
             return;
         }
-        let (op, args): (PathOp, [Option<&Expression>; 2]) = match e {
+        // Each operand with the op it sits under: the two sides of `-` and `/`
+        // differ in sign (#3262).
+        let args: [Option<(&Expression, PathOp)>; 2] = match e {
             Expression::BinOp(l, BinOp::Sub, r) if is_literal_zero(l) => {
-                (PathOp::Neg, [Some(r), None])
+                [Some((r, PathOp::Neg)), None]
             }
-            Expression::BinOp(l, BinOp::Add | BinOp::Sub, r) => {
-                (PathOp::AddSub, [Some(l), Some(r)])
+            Expression::BinOp(l, BinOp::Add, r) => {
+                [Some((l, PathOp::AddSub)), Some((r, PathOp::AddSub))]
             }
-            Expression::BinOp(l, BinOp::Mul | BinOp::Div, r) => {
-                (PathOp::MulDiv, [Some(l), Some(r)])
+            Expression::BinOp(l, BinOp::Sub, r) => {
+                [Some((l, PathOp::AddSub)), Some((r, PathOp::SubRight))]
+            }
+            Expression::BinOp(l, BinOp::Mul, r) => {
+                [Some((l, PathOp::MulDiv)), Some((r, PathOp::MulDiv))]
+            }
+            Expression::BinOp(l, BinOp::Div, r) => {
+                [Some((l, PathOp::MulDiv)), Some((r, PathOp::DivRight))]
             }
             Expression::BinOp(l, _, r) | Expression::Power(l, r) => {
-                (PathOp::Other, [Some(l), Some(r)])
+                [Some((l, PathOp::Other)), Some((r, PathOp::Other))]
             }
             Expression::UnaryFn(name, a) => {
                 let op = match name.as_str() {
@@ -3670,7 +3758,7 @@ fn leaf_scales(
                     "inv_logit" | "expit" => PathOp::Logit,
                     _ => PathOp::Other,
                 };
-                (op, [Some(a), None])
+                [Some((a, op)), None]
             }
             // Transparent, like a statement-level `if`: each value branch keeps
             // the path above it, and a leaf read only in the condition is not
@@ -3682,11 +3770,11 @@ fn leaf_scales(
             }
             _ => return,
         };
-        path.push(op);
-        for a in args.into_iter().flatten() {
+        for (a, op) in args.into_iter().flatten() {
+            path.push(op);
             walk(a, is_leaf, start, path, out);
+            path.pop();
         }
-        path.pop();
     }
     let mut out = Vec::new();
     walk(expr, is_leaf, start, &mut Vec::new(), &mut out);
@@ -5712,6 +5800,11 @@ pub fn parse_full_model_with(
     // Uses BSV-only eta names (no kappas).
     let (mut eta_param_info, theta_transform) =
         classify_indiv_params(&indiv_stmts, &theta_names, &eta_names_bsv, &param_consumers);
+    let (random_effect_signs, slot_parameters) = classify_random_effect_signs(
+        &indiv_stmts,
+        eta_names_bsv.len() + kappa_names.len(),
+        &param_consumers,
+    );
     withdraw_multiplied_scales(
         &indiv_param_partials,
         &indiv_stmts,
@@ -5726,6 +5819,22 @@ pub fn parse_full_model_with(
     // the statements rather than read off the labels above (#1669 review).
     indiv_param_partials.mu_ref_owners = mu_ref_owners;
     indiv_param_partials.mu_fold = mu_fold;
+    // A walk parameter that is neither evaluated nor read by a consuming block is
+    // dead code (an `if`-assigned name nothing reads, with or without an `else`):
+    // it moves nothing, so its factor is not measured (#3274 review r5). The η
+    // sign still sees it, so a dead `-η` there reads as both signs, a loud
+    // fallback (review r6).
+    indiv_param_partials.slot_parameters = slot_parameters
+        .into_iter()
+        .map(|names| {
+            names
+                .into_iter()
+                .filter(|n| {
+                    indiv_var_names.contains(n) || param_consumers.contains(&n.to_ascii_uppercase())
+                })
+                .collect()
+        })
+        .collect();
     indiv_param_partials.lognormal_eta_chain = Some(lognormal_eta_chain_exact(
         &indiv_stmts,
         &indiv_var_names,
@@ -5892,6 +6001,7 @@ pub fn parse_full_model_with(
         prediction_has_kink,
         eta_param_info,
         kappa_param_types,
+        random_effect_signs,
         theta_transform,
         theta_eta_linked,
         scaling: ScalingSpec::None,
@@ -10033,12 +10143,14 @@ fn parse_markov_model_block(
     }
 
     // Reject a literal `TIME` reference in an intensity (or in an
-    // `[individual_parameters]` value an intensity reaches). The CTMM is
-    // time-homogeneous: the generator is built once per subject, *outside* any
-    // model-time scope (unlike the binary logit, which is wrapped per record), so
+    // `[individual_parameters]` value an intensity reaches). Neither generator kind
+    // binds model time: a time-homogeneous generator is built once per subject, and a
+    // drug-driven one is evaluated at the ODE states along each gap — both *outside*
+    // any model-time scope (unlike the binary logit, which is wrapped per record). So
     // `Expression::Time` would resolve to the thread-local default 0.0 and the fit
     // would silently drop the time term. The TV-covariate guard does not catch this —
-    // `TIME` is not a covariate. A drug/time-driven Q(t) is Phase 6.
+    // `TIME` is not a covariate. A time-varying intensity references an ODE state
+    // instead (a concentration, or a clock `d/dt(clock) = 1`).
     {
         let mut time_hit = false;
         {
@@ -10053,11 +10165,14 @@ fn parse_markov_model_block(
             visit_stmt_nodes(&needed_indiv_stmts, &mut mark);
         }
         if time_hit {
-            return Err("[markov_model]: a transition intensity references TIME. The CTMM is \
-                 time-homogeneous — the generator is built once per subject and evaluated \
-                 outside any model-time scope, so TIME would silently resolve to 0. Write the \
-                 intensity in terms of θ/η/covariates only; a time-varying (drug-driven) \
-                 generator Q(t) is Phase 6."
+            return Err("[markov_model]: a transition intensity references TIME. Intensities \
+                 are evaluated without the record time, for a time-homogeneous and a \
+                 drug-driven generator alike, so TIME would silently read 0. For an intensity \
+                 that changes over time, reference a state of an ODE model in the transition: \
+                 a drug concentration, or a clock `d/dt(clock) = 1`, which counts time from \
+                 the subject's first dose, Gaussian observation, EVID 2 row or reset (from \
+                 TIME 0 if it has none) and restarts at an EVID 3/4 reset. See the drug-driven \
+                 intensities section of the [markov_model] docs."
                 .to_string());
         }
     }
@@ -12954,20 +13069,18 @@ fn build_obs_scale_spec(
     // Named intermediates are inlined before any of the checks below, so each one
     // sees the expression the user would have had to write by hand (#1030).
     inline_scaling_intermediates(&mut expr, intermediates, ctx)?;
-    // `obs_scale` is a **subject-static** divisor: `apply_scaling` evaluates it once
-    // per subject against the baseline covariate map and a `t = 0` `pk_param_fn`
-    // snapshot, then divides the whole prediction vector by the result. A `TIME`
-    // reference in it would therefore read whatever the model-time thread-local
-    // happened to hold — in practice the `0.0` default — and silently scale every
-    // observation by the t=0 value. Reject it rather than serve that (#1028); a
-    // genuinely time-dependent readout is Form C's job, where `TIME` resolves per
-    // observation.
+    // `obs_scale` is evaluated per observation (#3248), but its `scale_fn` is handed the
+    // record's covariates and individual parameters, not its time: a `TIME` reference in
+    // the expression itself would read whatever the model-time thread-local happened to
+    // hold — in practice the `0.0` default. Reject it rather than serve that (#1028). An
+    // individual parameter it reads is evaluated at the observation's time, and a
+    // time-dependent readout is Form C's job, where `TIME` resolves per observation.
     if expr_references_time_builtin(&expr, declared_covariates) {
         return Err(format!(
             "[scaling] obs_scale: `{}` references the `TIME` built-in (or its `T` alias), \
-             but `obs_scale` is a subject-static divisor — it is evaluated once per \
-             subject at t = 0 and applied to every observation, so `TIME` would always \
-             read 0. Write the time-dependent readout as Form C instead \
+             but an `obs_scale` expression has no `TIME` of its own, so it would always \
+             read 0. Put the time dependence in an individual parameter the scale reads \
+             (it is evaluated at each observation's time), or write the readout as Form C \
              (`y = <expr>`, or `y[CMT=N] = <expr>`), where `TIME` resolves to each \
              observation's own time. See issue #1028.",
             value.trim()
@@ -13797,15 +13910,15 @@ pub(crate) fn build_y_output_fn(
 ///
 /// `is_ode = true` enables Form C and lets expressions reference state names. `pk_indices` is
 /// parallel to `indiv_var_names` (`pk_indices[i]` is the `PkParams.values` slot of the i-th
-/// individual parameter), used by Form B to look up indiv-param values (e.g. `V`) from a
-/// subject-static `pk_param_fn` evaluation supplied to `scale_fn` at call time.
+/// individual parameter), used by Form B to look up indiv-param values (e.g. `V`) from the
+/// observation's own `pk_param_fn` evaluation supplied to `scale_fn` at call time (#3248).
 ///
 /// Validation (errors unless noted):
 /// - unknown keys (anything other than `obs_scale[…]` / `y[…]`); `y[…]` on an analytical model;
 /// - mixing uniform (`obs_scale = K`) with per-CMT (`obs_scale[CMT=N] = K`) in one group;
 ///   duplicate `[CMT=N]` keys;
-/// - `obs_scale` referencing the `TIME` built-in (or its `T` alias): the divisor is
-///   subject-static, so `TIME` would always read the t=0 default (#1028); Form C `y = <expr>` is
+/// - `obs_scale` referencing the `TIME` built-in (or its `T` alias): the expression is handed
+///   no time, so `TIME` would always read the t=0 default (#1028); Form C `y = <expr>` is
 ///   where a time-dependent readout belongs;
 /// - `obs_scale` referencing the individual parameter bound to a built-in `pk <model>(...)`
 ///   block's `v`/`v1` role is a **warning** (`parse_warnings`): supported, but also the signature
@@ -14471,11 +14584,20 @@ fn absorption_ode_equivalent_source(extracted: &ExtractedBlocks) -> Option<Strin
     // asserts on the re-emitted source directly. Second, the twin is reached only through
     // `CompiledModel::effective_for` on the prediction path (`pk/mod.rs`), which reads no controller
     // spec (`simulate_adaptive_from_spec` takes the primary's), so a carried block would be stale.
+    //
+    // `covariate_model` is dropped because it has already been applied (#3243): this source is
+    // built after `apply_covariate_model_block` wrote every relation into the re-emitted
+    // `[individual_parameters]` and `[parameters]`, so carrying the block too made the twin's own
+    // parse desugar it a second time — each factor applied twice under auto-generated θ names,
+    // and the twin declined outright (a duplicate θ) under explicit `=> NAME(...)` ones.
     let mut src = String::new();
     let mut names: Vec<&String> = extracted.unnamed.keys().collect();
     names.sort();
     for name in names {
-        if matches!(name.as_str(), "structural_model" | "odes" | "scaling" | "adaptive_dosing") {
+        if matches!(
+            name.as_str(),
+            "structural_model" | "odes" | "scaling" | "adaptive_dosing" | "covariate_model"
+        ) {
             continue;
         }
         src.push_str(&format!("[{name}]\n"));
@@ -33561,6 +33683,12 @@ pub struct IndivParamPartials {
     /// The mu lines and θ the covariance Hessian folds into η-space ([`MuFoldSpec`], #2982).
     /// Empty for hand-built fixtures, which then take no fold.
     pub(crate) mu_fold: MuFoldSpec,
+    /// Per random-effect slot (BSV ETAs, then kappas), the variables the scale walk
+    /// took as that slot's **parameters** (`walked_scale`) that are evaluated or
+    /// read by a consuming block: the η sign's set, less dead code. Read at fit time by the factor sign of the
+    /// parameter-scale correlation (#3262, #3274 review r4). Empty for hand-built
+    /// fixtures, which then measure no factor.
+    pub(crate) slot_parameters: Vec<Vec<String>>,
     /// The names a `[derived]` expression looks up at evaluation time (#2599),
     /// read through [`crate::CompiledModel::derived_reads`]. Parser bookkeeping
     /// kept here rather than on the public `DerivedExprSpec`, whose fields are
@@ -33597,6 +33725,7 @@ impl IndivParamPartials {
             nested_levels: None,
             mu_ref_owners: std::collections::BTreeMap::new(),
             mu_fold: MuFoldSpec::default(),
+            slot_parameters: Vec::new(),
             derived_reads: Vec::new(),
             random_indiv_params: None,
         }
@@ -33669,6 +33798,7 @@ fn build_indiv_param_partials(
         nested_levels: None,
         mu_ref_owners: std::collections::BTreeMap::new(),
         mu_fold: MuFoldSpec::default(),
+        slot_parameters: Vec::new(),
         derived_reads: Vec::new(),
         random_indiv_params: None,
     }

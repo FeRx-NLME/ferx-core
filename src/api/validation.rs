@@ -1932,6 +1932,12 @@ pub(crate) fn with_derived_occasions<'a>(
 /// κ for any subject). That one gate also covers a model with no κ: every caller refuses
 /// an Ω_IOV handed to one (`check_param_shape`).
 ///
+/// A subject with no record [`crate::stats::likelihood::iov_occasion_groups`] reads (only
+/// non-Gaussian `obs_records`: counts, discrete states, events) is not counted: those rows
+/// never carry an occasion label, and κ cannot reach them (the parser refuses κ in every
+/// endpoint predictor, through `[individual_parameters]` too), so the warning's "label the
+/// occasions" would be wrong for them (an undosed placebo arm with counts).
+///
 /// `effect` completes "so …" with what ran at κ = 0 and `remedy` is the closing
 /// sentence: only the caller knows where its rule comes from and whether its population
 /// has a data column to label.
@@ -1944,7 +1950,10 @@ pub(crate) fn no_occasion_warning(
     let n_unlabelled = population
         .subjects
         .iter()
-        .filter(|s| crate::stats::stacked_layout::group_count(s) == 0)
+        .filter(|s| {
+            crate::stats::stacked_layout::group_count(s) == 0
+                && crate::stats::likelihood::has_iov_group_record(s)
+        })
         .count();
     (n_unlabelled > 0).then(|| {
         format!(
@@ -5671,7 +5680,7 @@ fn residual_correlation_inert(model: &CompiledModel, population: &Population) ->
 ///
 /// `maxiter > 0` always searches. At `maxiter = 0` a stage searches unless its estimator reads that
 /// as `MAXEVAL=0` (`EstimationMethod::evaluates_at_maxiter_zero`, the engine's own list; a local
-/// list missed `vi` and `gn_hybrid`, which search at `maxiter = 0`, #2865). Not
+/// list missed `vi`, which searches at `maxiter = 0`, #2865). Not
 /// `!FitOptions::evaluation_only_run()`: that also counts a standalone `imp_eval_only` /
 /// `agq_eval_only` run as evaluation-only at any `maxiter`, which the start-side checks never exempted.
 fn outer_search_runs(options: &FitOptions) -> bool {

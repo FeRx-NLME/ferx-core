@@ -57,8 +57,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Stable, like the coverage jobs: no nightly-only code, and `rust-cache` keys on
-  # the rustc version, so nightly would cold-rebuild the dep graph every night.
+  # Stable, the channel every other workflow uses (#3238).
   RUSTUP_TOOLCHAIN: stable
   RAYON_NUM_THREADS: 1
   # The feature union the `endpoints` coverage job builds. Without `markov`/`nn`
