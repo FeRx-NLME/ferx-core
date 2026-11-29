@@ -485,20 +485,18 @@ impl ObsRouting {
         self
     }
 
-    /// Rows of `subject` that score: Gaussian observations and endpoint records, a chain
-    /// endpoint's only from two upward (#3207). `Subject::n_scored_rows` counts a chain's first.
+    /// Rows of `subject` that score: [`Subject::n_scored_rows`] less each chain endpoint holding a
+    /// single record, which scores no transition (#3207).
     fn scoring_rows(&self, subject: &Subject) -> usize {
         let mut chains: HashMap<usize, usize> = HashMap::new();
-        let mut n = subject.observations.len();
         for r in &subject.obs_records {
-            match r {
-                crate::types::ObsRecord::DiscreteState { cmt, .. } if self.chain.contains(cmt) => {
-                    *chains.entry(*cmt).or_default() += 1
+            if let crate::types::ObsRecord::DiscreteState { cmt, .. } = r {
+                if self.chain.contains(cmt) {
+                    *chains.entry(*cmt).or_default() += 1;
                 }
-                _ => n += 1,
             }
         }
-        n + chains.values().filter(|&&k| k >= 2).sum::<usize>()
+        subject.n_scored_rows() - chains.values().filter(|&&k| k == 1).count()
     }
 
     /// Register the per-CMT placeholder DV for integer-coded design rows under
@@ -1119,9 +1117,14 @@ fn read_nonmem_csv_impl(
             ));
         }
         if excluded_obs && routing.scoring_rows(&subject) == 0 && has_doses {
+            let left = if has_obs {
+                "only one record of a Markov chain remains, which scores no transition"
+            } else {
+                "all observation records were excluded by [data_selection]"
+            };
             population_warnings.push(format!(
-                "subject {id}: all observation records were excluded by [data_selection] but \
-                 dose records remain — subject contributes nothing to the likelihood."
+                "subject {id}: {left} but dose records remain — subject contributes nothing to \
+                 the likelihood."
             ));
         }
 

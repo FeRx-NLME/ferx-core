@@ -806,9 +806,21 @@ fn a_subject_left_with_one_chain_record_is_warned_it_scores_nothing() {
     let pop = read_ignoring_flag(csv, &routing);
     assert_eq!(pop.subjects.len(), 3);
     let warned = |id: &str| {
-        pop.warnings.iter().any(|w| w.contains(&format!("subject {id}: all observation records")))
+        pop.warnings.iter().any(|w| w.contains(&format!("subject {id}: only one record of a")))
     };
     assert!(warned("1") && !warned("2") && !warned("3"), "{:?}", pop.warnings);
+}
+
+/// #3207: the model's routing marks its chain CMTs, a subset of its discrete-state ones, which
+/// the reader's warning reads. Mutation: drop `.with_chain(..)` in `obs_routing_for` → empty.
+#[cfg(feature = "markov")]
+#[test]
+fn a_markov_models_routing_marks_its_chain_cmts() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/dtmm_2state.ferx");
+    let model = crate::parser::model_parser::parse_model_file(&path).unwrap();
+    let r = crate::model_checks::obs_routing_for(&model, MissingDvPolicy::Skip);
+    assert_eq!(r.chain, HashSet::from([5]));
+    assert!(r.chain.is_subset(&r.discrete));
 }
 
 #[test]
