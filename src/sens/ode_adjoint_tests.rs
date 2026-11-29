@@ -1166,6 +1166,21 @@ fn moving_jump_fixture_at(ct: f64, reltol: f64, abstol: f64) -> (CompiledModel, 
     (model, s)
 }
 
+/// [`moving_jump_fixture`] at the tighter tolerance the reference of a test takes its modes and
+/// gradients at (#3043, #3180): the adjoint under test stays at 1e-12, and the reference's own
+/// integration error must be below the bounds. Asserted tighter on both tolerances, so a fixture
+/// collapsed back to 1e-12 by its value cannot hide it.
+fn moving_jump_oracle(ct: f64, model: &CompiledModel) -> CompiledModel {
+    let oracle = moving_jump_fixture_at(ct, 1e-13, 1e-15).0;
+    let tol = |m: &CompiledModel| {
+        let o = &m.ode_spec.as_ref().unwrap().solver_opts;
+        (o.reltol, o.abstol)
+    };
+    let (r, a) = (tol(&oracle), tol(model));
+    assert!(r.0 < a.0 && r.1 < a.1, "the oracle must be tighter than the model: {r:?} vs {a:?}");
+    oracle
+}
+
 /// How many times the concentration crosses the threshold between records at the moved
 /// parameters: the fixture's straddle, read off the production predictor.
 fn threshold_crossings(model: &CompiledModel, s: &Subject) -> usize {
@@ -1201,9 +1216,7 @@ fn ode_jumping_moving_switch_on_an_observed_state_matches_reconverged_fd() {
     // 1.14e-6 on macOS arm64 (past the bound) but 5.3e-7 on Linux x86_64 (under it), so the
     // tolerance is asserted: Linux cannot see a fixture collapsed back to 1e-12 by its value.
     // The adjoint is the same to 11 digits from reltol 1e-10 to 1e-14.
-    let oracle = |ct| moving_jump_fixture_at(ct, 1e-13, 1e-15).0;
-    let reltol = |m: &CompiledModel| m.ode_spec.as_ref().unwrap().solver_opts.reltol;
-    assert!(reltol(&oracle(3.0)) < reltol(&model), "the oracle must be tighter than the model");
+    let oracle = |ct| moving_jump_oracle(ct, &model);
     let worst = fd_oracle_on(&model, &oracle(3.0), &s, true);
     eprintln!("jumping switch, crossing: worst {worst:.3e}");
     // Measured 2.6e-8 on Linux x86_64, about 38x headroom (3.3e-8 on macOS arm64). Mutations,
@@ -1230,24 +1243,23 @@ fn ode_jumping_moving_switch_on_an_observed_state_matches_reconverged_fd() {
 #[test]
 fn ode_jumping_moving_switch_hessian_matches_fd_of_the_gradient() {
     let (model, s) = moving_jump_fixture(3.0);
-    // The Hessian under test at the fixture's reltol 1e-12; the reference (modes and gradients
-    // the difference is taken of) at 1e-13, where its own integration error is below the bounds:
-    // at 1e-12 it alone read 3.4e-7 on Linux x86_64 for both objectives (#3180). The exact
-    // derivatives are the same to 11 digits from reltol 1e-10 to 1e-14 (#3048). Asserted, so a
-    // fixture collapsed back to 1e-12 by its value cannot hide it.
-    let oracle = moving_jump_fixture_at(3.0, 1e-13, 1e-15).0;
-    let reltol = |m: &CompiledModel| m.ode_spec.as_ref().unwrap().solver_opts.reltol;
-    assert!(reltol(&oracle) < reltol(&model), "the oracle must be tighter than the model");
-    // Measured 7.2e-8 (FOCEI) on Linux x86_64 (6.9e-8 at 1e-14, the floor); about 14× headroom.
-    // Mutations (measured earlier, both sides at 1e-12): one chord step 1.1e-4, two 1.7e-4, the
-    // forced arm dropped from the locating steps 2.4e-5.
-    let (vs_fd, _) = hessian_gaps_vs(&model, &oracle, &s, Objective::Focei);
+    // Measured 3.3e-7 (FOCEI) on Linux x86_64 with both sides at reltol 1e-12, 3× headroom (the
+    // reference's own integration error, see Laplace below). Mutations (measured earlier, both
+    // sides at 1e-12): one chord step 1.1e-4, two 1.7e-4, the forced arm dropped from the
+    // locating steps 2.4e-5.
+    let (vs_fd, _) = hessian_gaps_for(&model, &s, Objective::Focei);
+    eprintln!("jumping switch, FOCEI Hessian {vs_fd:.3e}");
     assert!(vs_fd < 1e-6, "FOCEI Hessian vs FD of the gradient {vs_fd:.2e}");
     // Laplace's exact anchor reads `∂²f/∂η²` in the objective, so its Hessian reads one order
-    // more of the jump than FOCEI's: measured 7.0e-8 with four chord steps, 6.6e-7 with three
-    // (which FOCEI's above does not see), so the bound pins the fourth.
+    // more of the jump than FOCEI's: 6.6e-7 with three chord steps (which FOCEI's above does not
+    // see), against 7.0e-8 with four, so the bound pins the fourth. The reference takes its modes
+    // and gradients at reltol 1e-13, where its own error is below the bound: at 1e-12 it alone
+    // read 3.4e-7 on Linux x86_64 (#3180), 3e-7 being the bound; 1e-14 reads 6.8e-8, the floor.
+    // Measured 7.0e-8 on Linux x86_64, 4.3× headroom.
     let laplace = Objective::Agq { n_agq: 1, exact: true };
+    let oracle = moving_jump_oracle(3.0, &model);
     let (vs_fd, _) = hessian_gaps_vs(&model, &oracle, &s, laplace);
+    eprintln!("jumping switch, Laplace Hessian {vs_fd:.3e}");
     assert!(vs_fd < 3e-7, "Laplace Hessian vs FD of the gradient {vs_fd:.2e}");
 }
 
@@ -5253,7 +5265,7 @@ pub(super) fn hessian_gaps_for(
 
 /// [`hessian_gaps_for`] with the reference's modes and gradients taken on `oracle`, the same
 /// model at a tighter integrator tolerance (#3180); `model` carries the Hessian under test.
-pub(super) fn hessian_gaps_vs(
+fn hessian_gaps_vs(
     model: &CompiledModel, oracle: &CompiledModel, s: &Subject, objective: Objective,
 ) -> (f64, f64) {
     let interaction = objective != Objective::Foce;
