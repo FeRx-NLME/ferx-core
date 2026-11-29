@@ -6527,42 +6527,22 @@ fn a_carried_exact_seed_replaces_the_fresh_one_and_reaches_the_same_mode() {
     assert!(worst < 1e-10, "carried vs fresh seed reach different modes ({worst:.3e})");
 }
 
-/// The full-TMDD fixture of #2845 / #2868 (public: model and data inlined there), subject 13
-/// alone, at `TVKON = 1.342` and pinned `rodas4` at the default tolerances.
+/// The full-TMDD fixture of #2845 / #2868 (public: `tests/fixtures/tmdd_auto_2845`, the one copy,
+/// #3169), subject 13 alone, at `TVKON = 1.342` and pinned `rodas4` at the default tolerances.
 fn tmdd_2868_fixture() -> (CompiledModel, Subject, ModelParameters) {
-    let mut model = crate::parser::model_parser::parse_model_string(
-        "[parameters]\n  theta TVCL(0.3, 0.001, 10.0)\n  theta TVV(3.0, 0.1, 100.0)\n  \
-         theta TVKON(1.342, 0.01, 50.0)\n  theta TVKOFF(0.1, 0.001, 10.0)\n  \
-         theta TVKINT(0.05, 0.001, 5.0)\n  theta TVKSYN(0.5, 0.001, 50.0)\n  \
-         theta TVKDEG(0.05, 0.001, 5.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.04\n  \
-         sigma PROP_ERR ~ 0.04 (sd)\n\
-         [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)\n  \
-         KON = TVKON\n  KOFF = TVKOFF\n  KINT = TVKINT\n  KSYN = TVKSYN\n  KDEG = TVKDEG\n  \
-         KEL = CL / V\n\
-         [structural_model]\n  ode(obs_cmt=drug, states=[drug, target, complex])\n\
-         [odes]\n  init(target) = KSYN / KDEG\n  \
-         d/dt(drug) = -KEL * drug - (KON / V) * drug * target + KOFF * complex\n  \
-         d/dt(target) = KSYN - KDEG * target - (KON / V) * drug * target + KOFF * complex\n  \
-         d/dt(complex) = (KON / V) * drug * target - (KOFF + KINT) * complex\n\
-         [scaling]\n  y = drug / V\n\
-         [error_model]\n  DV ~ proportional(PROP_ERR)\n",
-    )
-    .expect("TMDD parses");
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tmdd_auto_2845");
+    let src = include_str!("../../tests/fixtures/tmdd_auto_2845/model.ferx");
+    assert!(src.contains("TVKON(1.0,"), "the committed model's TVKON start moved");
+    let mut model =
+        crate::parser::model_parser::parse_model_string(&src.replace("TVKON(1.0,", "TVKON(1.342,"))
+            .expect("TMDD parses");
     model.ode_spec.as_mut().expect("an ODE model").solver_opts.method =
         crate::ode::OdeMethod::Rodas4;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let csv = dir.path().join("tmdd13.csv");
-    std::fs::write(
-        &csv,
-        "ID,TIME,DV,EVID,AMT,CMT,RATE,MDV\n13,0,.,1,500,1,0,1\n13,0.1,160.221,0,.,1,0,0\n\
-         13,0.5,161.833,0,.,1,0,0\n13,1,144.889,0,.,1,0,0\n13,2,129.135,0,.,1,0,0\n\
-         13,4,91.0425,0,.,1,0,0\n13,8,46.391,0,.,1,0,0\n13,24,2.69504,0,.,1,0,0\n\
-         13,48,0.05433,0,.,1,0,0\n13,96,0.002801,0,.,1,0,0\n",
-    )
-    .expect("write csv");
-    let pop = crate::read_nonmem_csv(&csv, None, None).expect("TMDD data loads");
+    let pop = crate::read_nonmem_csv(&dir.join("data.csv"), None, None).expect("TMDD data loads");
+    let subject = pop.subjects.iter().find(|s| s.id == "13").expect("subject 13").clone();
     let params = model.default_params.clone();
-    (model, pop.subjects[0].clone(), params)
+    (model, subject, params)
 }
 
 /// #2868: the FD inner gradient on an integrating objective must find the mode the analytic
