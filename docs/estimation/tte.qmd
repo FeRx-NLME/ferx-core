@@ -198,7 +198,9 @@ When `loghr` is omitted it defaults to 0 (no effect).
 > hazard families take no time argument, and the joint PK-TTE ODE hazard integrates
 > with the PK parameters frozen at `t = 0`), silently fitting the wrong hazard.
 > `fit()` therefore rejects such a model up front (and `predict()` / `simulate()`
-> error), naming the covariate and the subject (#741). A time-varying covariate used
+> error), naming the covariate and the subject (#741). A θ level block whose level
+> changes within a subject is the same freeze: the refusal names the block and says to
+> key it on columns that are constant within the subject (#2592). A time-varying covariate used
 > only elsewhere — e.g. on the PK parameters of a joint model whose hazard does not
 > reference it — is unaffected.
 > The same freeze on the `TIME` axis — an individual parameter that reads `TIME` and is
