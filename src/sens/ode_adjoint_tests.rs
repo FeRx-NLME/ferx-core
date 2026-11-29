@@ -13026,13 +13026,15 @@ fn a_polished_gradient_across_the_switch_matches_reconverged_fd_at_its_mode() {
     let polished = out.eta_polished.expect("η̂ is off the mode: the pass polishes");
     assert!(walks(&eta_hat) && !walks(&polished), "the straddle: {polished:?}");
     ORACLE_EBE_START.with(|c| *c.borrow_mut() = Some(polished));
-    // Step 3e-3, not the shared 1e-3: started next to its mode, the IOV inner search does not
-    // take a move of 7e-6 or less. Along `log σ_ADD` (x[17]) the mode moves 7.07e-6 per 1e-3,
-    // so at h = 1e-3 the re-solves stay about 1e-7 short, FOCEI's objective (not stationary in
-    // η) carries that to first order, and the FD read 3.18e-3 (−4.9e-4 at 1e-4) against the
-    // adjoint's 3.33314e-3, at inner tolerance 1e-12 and 1e-15 alike. At 3e-3 the move is
-    // 2.1e-5 and the FD reads 3.33317e-3 (3.33341e-3 at 1e-2). A start 1e-3 off the mode
-    // instead fixes x[17] at h = 1e-3 but leaves 6.6e-7 on x[12].
+    // Step 3e-3, not the shared 1e-3: started at its previous mode, the IOV inner search does
+    // not complete a move of about 7e-6. Along `log σ_ADD` (x[17]) the mode moves 7.07e-6 per
+    // 1e-3, and at h = 1e-3 each re-solve stops about 1.1e-7 (in η) short of the mode a start
+    // 1e-3 off it reaches, at inner tolerance 1e-12 and 1e-15 alike. FOCEI's objective is not
+    // stationary in η, so the shortfall enters it at first order: this Richardson FD read
+    // 3.125e-3 on x[17] (plain central differences 3.18e-3 at h = 1e-3, −4.9e-4 at 1e-4)
+    // against the adjoint's 3.33314e-3. At 3e-3 the move is 2.1e-5 and is completed: the FD
+    // reads 3.33317e-3 (3.33341e-3 at 1e-2). The offset start instead fixes x[17] at h = 1e-3
+    // but leaves 6.6e-7 on x[12].
     let worst = fd_gap(&model, &subject, &params, &g, true, 3e-3);
     ORACLE_EBE_START.with(|c| *c.borrow_mut() = None);
     eprintln!("#3234 crossing: polished gradient vs reconverged FD at its mode, worst {worst:.2e}");
