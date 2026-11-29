@@ -450,19 +450,30 @@ fn a_negative_factor_flips_the_log_normal_correlation() {
 /// `(corr(V, CL), warnings, factor signs by slot)` for `[individual_parameters]`
 /// `indiv` under `block_omega (ETA_CL, ETA_V) = [0.09, 0.03, 0.16]`, through
 /// [`crate::api::postfit::param_corrs`] at the initial θ on
-/// `data/covmuref_power.csv` (24 subjects, WT 46.8–109.3; #3274 review r2).
+/// `data/covmuref_power.csv` (60 subjects, WT 46.8–109.3, each subject's WT
+/// constant; #3274 review r2).
 fn on_data(indiv: &str, th_small: f64) -> (f64, Vec<String>, Vec<Option<i8>>) {
+    on_population(indiv, th_small, "", |_| {})
+}
+
+/// [`on_data`] with extra `[parameters]` lines and blocks (`extra`, appended
+/// to the source) and the population edited by `edit` first.
+fn on_population(
+    indiv: &str, th_small: f64, extra: &str, edit: impl Fn(&mut crate::types::Population),
+) -> (f64, Vec<String>, Vec<Option<i8>>) {
     let src = format!(
         "[parameters]\n  theta TVCL(1.0, 0.0001, 100.0)\n  theta TVV(10.0, 0.0001, 1000.0)\n  \
          theta TH_WT({th_small}, -10.0, 10.0)\n  block_omega (ETA_CL, ETA_V) = [0.09, 0.03, 0.16]\n  \
          sigma EPS ~ 0.01\n\n[individual_parameters]\n{indiv}\n\n\
          [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
-         [error_model]\n  DV ~ proportional(EPS)\n"
+         [error_model]\n  DV ~ proportional(EPS)\n{extra}"
     );
     let m = crate::parser::model_parser::parse_model_string(&src)
         .unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
-    let pop = crate::read_nonmem_csv(std::path::Path::new("data/covmuref_power.csv"), None, None)
-        .expect("the dataset loads");
+    let mut pop =
+        crate::read_nonmem_csv(std::path::Path::new("data/covmuref_power.csv"), None, None)
+            .expect("the dataset loads");
+    edit(&mut pop);
     let mut warnings = Vec::new();
     let (bsv, _) = crate::api::postfit::param_corrs(&m, &m.default_params, &pop, &mut warnings);
     let c = bsv.expect("a block reports a correlation")[(1, 0)];
@@ -478,17 +489,47 @@ fn on_data(indiv: &str, th_small: f64) -> (f64, Vec<String>, Vec<Option<i8>>) {
 /// rows "small θ" and "centred covariate": the #1724 probe points read both as
 /// changing sign, on this data neither does.
 /// Dies under: the factor not measured (every `-1` row); measured on every
-/// assigned name, not only the consumed ones ("negative intermediate, positive
-/// parameter"); the log-normal test at one η only (`-1 + ETA_V`, whose
-/// `d log|V|/dη` is −1 at η = 0 only); the records' covariates not read
-/// ("WT − 70"); `agreed_sign` replaced by the first record.
+/// assigned name, not only the parameters ("negative intermediate, positive
+/// parameter"); on the consumed names only ("a variable nothing reads");
+/// the log-normal test at η = 0.5 only (`-1 + ETA_V`) or at η = 0 only
+/// (`-1.5 + ETA_V`); decided at the first record whatever its value, or the
+/// `P ≠ 0` filter dropped (the "zero at the first record" rows); the subjects
+/// not all read ("WT − 70", WT constant per subject); `agreed_sign` replaced by
+/// the first record. The per-record covariates and the mixture classes have
+/// their own tests below. `fit()` passes the fitted θ (`&result.params`) to
+/// `param_corrs`; every end-to-end fixture here runs at the initial θ.
 #[test]
 fn the_factor_sign_is_measured_on_the_data() {
     let cl = "  CL = TVCL * exp(ETA_CL)";
     let (ln_ln, flipped) = (0.238244262257, -0.238244262257);
     let not_one_sign = "the parameter of ETA_V is not of one sign";
     // (label, V lines, TH_WT init, corr, warning phrase or "", ETA_V factor)
-    let cases: [(&str, &str, f64, f64, &str, Option<i8>); 15] = [
+    let cases: [(&str, &str, f64, f64, &str, Option<i8>); 20] = [
+        // Review r3 finding 1: `V` is 0 at every subject's first observation
+        // (TIME 0.5), where `ln|V|` has no slope; it is decided at the next.
+        (
+            "zero at the first record",
+            "  V = TVV * max(TIME - 1, 0) * exp(ETA_V)",
+            0.1,
+            ln_ln,
+            "",
+            Some(1),
+        ),
+        (
+            "zero at the first record, negative after",
+            "  V = -TVV * max(TIME - 1, 0) * exp(ETA_V)",
+            0.1,
+            flipped,
+            "",
+            Some(-1),
+        ),
+        // Review r3 finding 2: a variable nothing reads is a parameter, as the
+        // type walk has it.
+        ("a variable nothing reads", "  X = -TVV * exp(ETA_V)\n  V = TVV", 0.1, flipped, "", Some(-1)),
+        // Review r3 finding 4: `d log|V|/dη` is −1 at η = 0.5 only.
+        ("additive with A = −1.5", "  V = -1.5 + ETA_V", 0.1, 0.0, "", Some(1)),
+        // A minus on the type's parameter, with a non-parameter intermediate.
+        ("an intermediate read on", "  E = TVV * exp(ETA_V)\n  V = -E", 0.1, flipped, "", Some(-1)),
         ("plain", "  V = TVV * exp(ETA_V)", 0.1, ln_ln, "", Some(1)),
         ("a minus on the θ", "  V = -TVV * exp(ETA_V)", 0.1, flipped, "", Some(-1)),
         ("a literal −1", "  V = TVV * -1 * exp(ETA_V)", 0.1, flipped, "", Some(-1)),
@@ -546,6 +587,64 @@ fn the_factor_sign_is_measured_on_the_data() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Review r3 finding 4: each observation record's covariates are read, not
+/// only the subject's baseline. Every subject's baseline and first WT are 90
+/// and its later WTs 50, so `(WT - 70)` is positive then negative within
+/// every subject: no single sign. The control (every WT 90) is `+`.
+/// Dies under: the baseline covariates used for every record.
+#[test]
+fn a_covariate_that_changes_within_a_subject_has_no_single_sign() {
+    let v = "  CL = TVCL * exp(ETA_CL)\n  V = (WT - 70) * exp(ETA_V)";
+    let set_wt = |later: f64| {
+        move |pop: &mut crate::types::Population| {
+            for s in &mut pop.subjects {
+                s.covariates.insert("WT".into(), 90.0);
+                s.obs_covariates = (0..s.obs_times.len())
+                    .map(|j| {
+                        let mut c = s.covariates.clone();
+                        c.insert("WT".into(), if j == 0 { 90.0 } else { later });
+                        c
+                    })
+                    .collect();
+            }
+        }
+    };
+    let (c, w, f) = on_population(v, 0.1, "", set_wt(50.0));
+    assert_eq!(f[1], None, "{f:?}");
+    assert!((c - 0.25).abs() < 1e-15, "{c}");
+    assert!(w.len() == 1 && w[0].contains("the parameter of ETA_V is not of one sign"), "{w:?}");
+    let (c, w, f) = on_population(v, 0.1, "", set_wt(90.0));
+    assert_eq!(f[1], Some(1), "{f:?}");
+    assert!((c - 0.238244262257).abs() < 5e-11 && w.is_empty(), "{c} {w:?}");
+}
+
+/// Review r3 finding 4: every mixture class is read. `V` is positive in class
+/// 1 and negative in class 2: no single sign; the control, negative in both,
+/// is `−`.
+/// Dies under: one class read (the unclassed evaluation).
+#[test]
+fn every_mixture_class_is_read() {
+    let mix = "\n[mixture]\n  nsub = 2\n  logit(1) = TH_WT\n";
+    let cl = "  CL = TVCL * exp(ETA_CL)";
+    let (c, w, f) = on_population(
+        &format!("{cl}\n  V = if (MIXNUM == 1) TVV * exp(ETA_V) else -TVV * exp(ETA_V)"),
+        0.1,
+        mix,
+        |_| {},
+    );
+    assert_eq!(f[1], None, "{f:?}");
+    assert!((c - 0.25).abs() < 1e-15, "{c}");
+    assert!(w.len() == 1 && w[0].contains("not of one sign"), "{w:?}");
+    let (c, _, f) = on_population(
+        &format!("{cl}\n  V = if (MIXNUM == 1) -TVV * exp(ETA_V) else -2 * TVV * exp(ETA_V)"),
+        0.1,
+        mix,
+        |_| {},
+    );
+    assert_eq!(f[1], Some(-1), "{f:?}");
+    assert!((c + 0.238244262257).abs() < 5e-11, "{c}");
 }
 
 /// A kappa's factor is measured on its own slot, after the BSV ETAs.

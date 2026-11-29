@@ -173,7 +173,7 @@ fn a_shaped_eta_beside_an_additive_eta_warns() {
 }
 
 /// #3262 review r1 finding 5: the signs reach both `compute_param_corr`
-/// calls in `fit()`. BSV slots 0 and 1 are `+`, the block pair (`ETA_V` +,
+/// calls, in `postfit::param_corrs` (which `fit()` calls). BSV slots 0 and 1 are `+`, the block pair (`ETA_V` +,
 /// `ETA_KA` −) has product −, and the κ pair (`KAPPA_CL` +, `KAPPA_V` −) has
 /// product −, so a κ read from the BSV slots (`[+, +]`) or either call site
 /// fed `+1` turns its pair positive.
@@ -208,7 +208,7 @@ const SIGNED_SRC: &str = "
 /// +0.199201). The closed forms are checked against quadrature in
 /// `tests_param_corr.rs`; this pins the wiring. Bound 1e-10.
 /// Dies under: `kappa_signs` reading `random_effect_signs[k]`; `vec![Some(1)]`
-/// at either `compute_param_corr` call in `fit()`.
+/// for either matrix in `postfit::param_corrs`, which `fit()` calls.
 #[test]
 fn signs_reach_both_param_corr_calls() {
     let r = evaluate(SIGNED_SRC, "data/warfarin_iov.csv", Some("OCC"));

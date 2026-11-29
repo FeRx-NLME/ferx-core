@@ -3565,6 +3565,29 @@ fn walked_scale(walk: &ScaleWalk<'_>, slot: usize) -> (crate::types::EtaParamTyp
     common_scale(&seen)
 }
 
+/// The upper-cased names that are parameters by use, as [`ScaleWalk::root_scale`]
+/// decides: every name in `consumers` (a consuming block reads it), and every
+/// assigned variable whose last definition no later statement reads ("with none it
+/// is a parameter too"). So a variable read only by `[derived]`, or by nothing, is
+/// one (#3274 review r3 finding 2).
+fn parameter_names(stmts: &[Statement], consumers: &HashSet<String>) -> HashSet<String> {
+    let walk = ScaleWalk::new(stmts, consumers);
+    let mut out = consumers.clone();
+    for (def, (var, _)) in walk.assigns.iter().enumerate() {
+        let is_var = |e: &Expression| matches!(e, Expression::Variable(n) if n == var);
+        let read_later = walk.assigns[def + 1..].iter().any(|(_, e)| {
+            let mut found = false;
+            visit_expr_nodes(e, &mut |n| found |= is_var(n));
+            found
+        });
+        let last = !walk.assigns[def + 1..].iter().any(|(lhs, _)| lhs == var);
+        if last && !read_later {
+            out.insert(var.to_ascii_uppercase());
+        }
+    }
+    out
+}
+
 /// Every random effect's sign, by slot (the BSV ETAs, then the kappas;
 /// [`crate::types::CompiledModel::random_effect_signs`], #3262): the one every
 /// definition that reads it agrees on ([`walked_scale`]). Unlike the ETA's
@@ -5793,7 +5816,7 @@ pub fn parse_full_model_with(
     // the statements rather than read off the labels above (#1669 review).
     indiv_param_partials.mu_ref_owners = mu_ref_owners;
     indiv_param_partials.mu_fold = mu_fold;
-    indiv_param_partials.consumed_names = param_consumers.clone();
+    indiv_param_partials.parameter_names = parameter_names(&indiv_stmts, &param_consumers);
     indiv_param_partials.lognormal_eta_chain = Some(lognormal_eta_chain_exact(
         &indiv_stmts,
         &indiv_var_names,
@@ -33637,11 +33660,12 @@ pub struct IndivParamPartials {
     /// The mu lines and θ the covariance Hessian folds into η-space ([`MuFoldSpec`], #2982).
     /// Empty for hand-built fixtures, which then take no fold.
     pub(crate) mu_fold: MuFoldSpec,
-    /// The upper-cased identifiers a consuming block reads ([`PARAM_CONSUMER_BLOCKS`]):
-    /// which individual parameters are parameters, by use. Read at fit time by the
-    /// factor sign of the parameter-scale correlation (#3262). Empty for
+    /// The upper-cased names of the individual parameters that are **parameters** by
+    /// use, as [`ScaleWalk::root_scale`] decides: a variable a consuming block reads
+    /// ([`PARAM_CONSUMER_BLOCKS`]), or one no later statement reads. Read at fit time
+    /// by the factor sign of the parameter-scale correlation (#3262). Empty for
     /// hand-built fixtures, which then measure no factor.
-    pub(crate) consumed_names: HashSet<String>,
+    pub(crate) parameter_names: HashSet<String>,
     /// The names a `[derived]` expression looks up at evaluation time (#2599),
     /// read through [`crate::CompiledModel::derived_reads`]. Parser bookkeeping
     /// kept here rather than on the public `DerivedExprSpec`, whose fields are
@@ -33678,7 +33702,7 @@ impl IndivParamPartials {
             nested_levels: None,
             mu_ref_owners: std::collections::BTreeMap::new(),
             mu_fold: MuFoldSpec::default(),
-            consumed_names: HashSet::new(),
+            parameter_names: HashSet::new(),
             derived_reads: Vec::new(),
             random_indiv_params: None,
         }
@@ -33751,7 +33775,7 @@ fn build_indiv_param_partials(
         nested_levels: None,
         mu_ref_owners: std::collections::BTreeMap::new(),
         mu_fold: MuFoldSpec::default(),
-        consumed_names: HashSet::new(),
+        parameter_names: HashSet::new(),
         derived_reads: Vec::new(),
         random_indiv_params: None,
     }

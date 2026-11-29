@@ -8,8 +8,8 @@ Run from nonmem_anchor/.
                                    over the subproblems of the table param_corr_sim.ctl
                                    writes: mean, SD and SE of the mean
   param_corr_sim_gen.py simneg.tab neg
-                                   the same for param_corr_neg_sim.ctl's negated pairs
-                                   (CL, V) and (CL2, V2) (#3262)
+                                   the same for param_corr_neg_sim.ctl's pairs
+                                   (CL, V), (CL2, V2) and (CL3, V3) (#3262)
 
 The two correlations are what `src/api/tests/tests_param_corr.rs` compares against
 `compute_param_corr`'s log-normal x additive and log-normal x log-normal formulas.
