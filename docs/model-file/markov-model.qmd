@@ -200,8 +200,8 @@ An intensity may carry between-subject variability and covariates:
   transition asleep -> awake  = exp(LQ10)
 ```
 
-The generator is built once per subject from a **baseline** covariate snapshot (a
-*time-homogeneous* generator). A covariate that is time-varying in the data is therefore
+The intensities read a **baseline** covariate snapshot, once per subject, for a
+time-homogeneous and a drug-driven generator alike. A covariate that is time-varying in the data is therefore
 rejected at fit setup rather than silently frozen. For the same reason a bare `TIME` in an
 intensity is rejected at parse (it would silently resolve to 0). Intensities are evaluated
 with per-subject (BSV) η only, so an inter-occasion (`[iov]` / κ) reference is rejected.
