@@ -36976,7 +36976,7 @@ fn eta_v_sign(indiv: &str) -> (Option<crate::types::EtaParamType>, Option<i8>, C
     };
     let m = eta_scale_model(&indiv, "");
     let k = m.eta_names.iter().position(|n| n == "ETA_V").expect("ETA_V declared");
-    (crate::io::output::eta_type(&m.eta_param_info, "ETA_V"), m.random_effect_signs[k].eta, m)
+    (crate::io::output::eta_type(&m.eta_param_info, "ETA_V"), m.random_effect_signs[k], m)
 }
 
 /// The sign rows of #3262: `(label, [individual_parameters], type, sign)`.
@@ -37139,7 +37139,7 @@ fn a_kappa_carries_its_sign() {
         let m = eta_scale_model(&format!("  CL = TVCL * exp(ETA_CL)\n{line}"), "");
         assert_eq!(m.random_effect_signs.len(), m.n_eta + m.n_kappa, "{label}");
         assert_eq!(m.kappa_param_types, [LogNormal], "{label}");
-        let eta: Vec<_> = m.random_effect_signs.iter().map(|s| s.eta).collect();
+        let eta = &m.random_effect_signs;
         assert_eq!(eta[m.n_eta], want, "{label}: kappa");
         assert_eq!(eta[..m.n_eta], [Some(1), Some(1)], "{label}: ETAs");
     }
@@ -37171,59 +37171,6 @@ fn negated_etas_are_not_mu_referenced() {
     }
 }
 
-/// #3274 review r1 finding 4: each random effect's factor sign, the sign of
-/// its consumed parameter's value at the #1724 probe points, so it sees a
-/// minus wherever it is spelled (on a sibling of the η path too). By use, as
-/// the η sign: `V = 4 / MTT` is measured on `V`.
-/// Dies under: the factor taken as `+` always (every `-1` row); the slope
-/// filter dropped, so a row without the ETA counts (`CL` is `+` beside a
-/// negative `V`); `agreed_sign` replaced by the first probe (the covariate
-/// row); a kappa axis not measured (the kappa row).
-#[test]
-fn the_factor_sign_is_measured_on_the_consumed_parameter() {
-    let cases: [(&str, &str, Option<i8>); 12] = [
-        ("plain", "  V = TVV * exp(ETA_V)", Some(1)),
-        ("leading minus on the θ", "  V = -TVV * exp(ETA_V)", Some(-1)),
-        ("a literal −1 factor", "  V = TVV * -1 * exp(ETA_V)", Some(-1)),
-        ("a negated product", "  V = -(TVV * exp(ETA_V))", Some(-1)),
-        ("subtracted from zero", "  V = 0 - TVV * exp(ETA_V)", Some(-1)),
-        ("a minus on the exp factor", "  V = TVV * -exp(ETA_V)", Some(-1)),
-        ("a negative intermediate", "  A = -TVV\n  V = A * exp(ETA_V)", Some(-1)),
-        ("two minus signs", "  V = -TVV * -exp(ETA_V)", Some(1)),
-        // WT at the probes is 1, 1.9, 0.6, 3.3: `WT − 1.5` changes sign.
-        ("a covariate changes the sign", "  V = (WT - 1.5) * exp(ETA_V)", None),
-        ("by use: a reciprocal of a positive MTT", "  MTT = TVV * exp(ETA_V)\n  V = 4 / MTT", Some(1)),
-        ("by use: a reciprocal of a negative MTT", "  MTT = -TVV * exp(ETA_V)\n  V = 4 / MTT", Some(-1)),
-        // A parameter assigned inside an `if` has no derivative program row:
-        // not measured, taken as positive (the documented limitation).
-        (
-            "inside an if: not measured",
-            "  if (WT > 70) {\n    V = -TVV * exp(ETA_V)\n  } else {\n    V = -TVV * exp(ETA_V)\n  }",
-            Some(1),
-        ),
-    ];
-    let mut wrong = Vec::new();
-    for (label, line, want) in cases {
-        let (_, _, m) = eta_v_sign(line);
-        let k = m.eta_names.iter().position(|n| n == "ETA_V").unwrap();
-        let got = m.random_effect_signs[k].factor;
-        if got != want {
-            wrong.push(format!("{label}: {got:?}, want {want:?}"));
-        }
-        let cl = m.random_effect_signs[0].factor;
-        if cl != Some(1) {
-            wrong.push(format!("{label}: ETA_CL's factor {cl:?}, want Some(1)"));
-        }
-    }
-    // A kappa is measured on its own axis.
-    let m = eta_scale_model("  CL = TVCL * exp(ETA_CL)\n  V = -TVV * exp(ETA_V + K)", "");
-    let factors: Vec<_> = m.random_effect_signs.iter().map(|s| s.factor).collect();
-    if factors != [Some(1), Some(-1), Some(-1)] {
-        wrong.push(format!("kappa: {factors:?}, want [Some(1), Some(-1), Some(-1)]"));
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
-}
-
 /// #3274 review r1 finding 3: walking every definition must not count the
 /// parser's readout mirror `__ferx_ro_eta0 = ETA_CL` (a bare copy, #486) as
 /// a `+η` use, or a negated ETA read by a Form-C readout would have no sign.
@@ -37241,5 +37188,5 @@ fn a_readout_mirror_is_not_a_use_of_the_eta() {
         "the readout must create the ETA mirror: {:?}",
         model.indiv_param_names
     );
-    assert_eq!(model.random_effect_signs[0].eta, Some(-1));
+    assert_eq!(model.random_effect_signs[0], Some(-1));
 }

@@ -1491,9 +1491,9 @@ An ETA that enters with both signs has no single factor. Examples: `+ETA_V` in o
 
 ### A negative typical value {#param-corr-negative-factor}
 
-A log-normal parameter whose η-free part is negative, `P = −A · exp(η)` (`-TVV * exp(ETA_V)`, `TVV * -exp(ETA_V)`, `-(TVV * exp(ETA_V))`), is minus a log-normal factor, so the whole correlation flips sign. ferx measures the sign of each parameter's value at a few fixed points (near the θ initial values, at the covariate values the [#1724 coefficient check](https://github.com/FeRx-NLME/ferx-core/issues/1724) uses) and multiplies the log-normal formulas by it. An additive parameter `A ± η` correlates as `±η` whatever the sign of `A`, so its sign is not used.
+A log-normal parameter whose η-free part is negative, `P = −A · exp(η)` (`-TVV * exp(ETA_V)`, `TVV * -exp(ETA_V)`, a θ estimated below zero), is minus a log-normal factor, so the whole correlation flips sign. After the fit, ferx evaluates every parameter at the estimated θ, `η = 0` and each subject's covariates at each of its records, takes the sign of the parameters each ETA is log-normal on (those with `∂ log|P| / ∂η = ±1`, the [#1724](https://github.com/FeRx-NLME/ferx-core/issues/1724) definition), and multiplies the log-normal formulas by it. An additive parameter `A ± η` correlates as `±η` whatever the sign of `A`, so its sign is not used.
 
-A parameter whose value changes sign between those points, such as `(WT - 1.5) * exp(ETA_V)`, has no single factor sign. Its pairs are reported eta-level with the warning `the parameter of ETA_V is not of one sign`. A parameter assigned inside an `if` statement is not measured and is taken as positive. A θ is measured at its initial value, so a θ whose estimate changes sign is not seen.
+A parameter whose value is positive for some subjects or records and negative for others, such as `(WT - 70) * exp(ETA_V)` on a dataset with weights on both sides of 70, has no single factor sign. Its pairs are reported eta-level with the warning `the parameter of ETA_V is not of one sign`.
 
 ### Which parameter {#param-corr-which-parameter}
 

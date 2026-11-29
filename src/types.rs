@@ -3999,25 +3999,6 @@ pub enum EtaParamType {
     Custom,
 }
 
-/// The two signs a random effect enters its parameter with (#3262), read by the
-/// parameter-scale correlation (`omega_param_corr`, `omega_iov_param_corr`). Both
-/// are taken by **use**: on the parameters a consuming block reads, as the ETA's
-/// type is (`MTT = TV * exp(η)` read only as `KTR = 4 / MTT` is `−` on `KTR`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RandomEffectSign {
-    /// The sign of η on its scale: `Some(1)` for `exp(η)` or `TV + η`,
-    /// `Some(-1)` for `exp(-η)`, `TV / exp(η)` or `TV - η`, `None` when its uses
-    /// disagree (`+η` in one parameter or `if` branch, `-η` in another).
-    /// Meaningful only beside a `LogNormal` or `Additive` type.
-    pub eta: Option<i8>,
-    /// The sign of the parameter's value, i.e. of the η-free factor `A` of a
-    /// log-normal `P = A·e^{±η}` (`-TVCL * exp(η)` is `Some(-1)`), measured on
-    /// the derivative program at fixed probe points (#1724). `None` when it
-    /// differs between parameters or probes; `Some(1)` when nothing measures it
-    /// (a parameter assigned inside an `if`). A θ is seen at its initial value.
-    pub factor: Option<i8>,
-}
-
 /// Per-ETA transformation metadata, carried in `FitResult`.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct EtaParamInfo {
@@ -5382,10 +5363,16 @@ pub struct CompiledModel {
     /// assignment, `Custom` otherwise (or when its uses disagree). Never
     /// `LogitProbability`. Forwarded into `FitResult`.
     pub kappa_param_types: Vec<EtaParamType>,
-    /// The signs each random effect enters its parameter with ([`RandomEffectSign`],
-    /// #3262), by slot: the BSV ETAs (`eta_names`), then the kappas
-    /// (`kappa_names`). `omega_param_corr` and `omega_iov_param_corr` read them.
-    pub random_effect_signs: Vec<RandomEffectSign>,
+    /// The sign each random effect enters its scale with (#3262), by slot: the
+    /// BSV ETAs (`eta_names`), then the kappas (`kappa_names`). `Some(1)` for
+    /// `exp(η)` or `TV + η`, `Some(-1)` for `exp(-η)`, `TV / exp(η)` or `TV - η`,
+    /// `None` when its uses disagree (`+η` in one parameter or `if` branch, `-η`
+    /// in another). Read **by use**, on the parameters a consuming block reads,
+    /// as the ETA's type is (`MTT = TV * exp(η)` read only as `KTR = 4 / MTT` is
+    /// `−`). Meaningful only beside a `LogNormal` or `Additive` type. The sign of
+    /// the η-free factor (`-TV * exp(η)`) is measured at fit time instead, on the
+    /// data. `omega_param_corr` and `omega_iov_param_corr` read both.
+    pub random_effect_signs: Vec<Option<i8>>,
     /// Per-theta transformation: `theta_transform[i]` describes whether theta i
     /// is used on the natural (Identity), log, or logit scale. Length == n_theta.
     pub theta_transform: Vec<ThetaTransform>,
@@ -9021,9 +9008,12 @@ pub struct FitResult {
     /// ([`CompiledModel::random_effect_signs`], #3262), for log-normal ×
     /// log-normal `(exp(c_ij)−1)/√((exp(ω_ii)−1)(exp(ω_jj)−1))`, log-normal(i)
     /// × additive(j) `c_ij/√(ω_jj(exp(ω_ii)−1))` and additive × additive
-    /// `c_ij/√(ω_ii·ω_jj)`. Eta-level `ω_ij/√(ω_ii·ω_jj)`, with a warning, for
-    /// any other pair or an ETA that enters with both signs. `None` when
-    /// omega is diagonal (no off-diagonals).
+    /// `c_ij/√(ω_ii·ω_jj)`, each times `a_i·a_j`, the signs of the log-normal
+    /// members' parameter values on the data (`a = 1` for an additive one).
+    /// Eta-level `ω_ij/√(ω_ii·ω_jj)`, with a warning, for any other pair, an
+    /// ETA that enters with both signs, or a log-normal parameter not of one
+    /// sign across the subjects. `None` when omega is diagonal (no
+    /// off-diagonals).
     #[serde(with = "crate::serde_nalgebra::option_dmatrix")]
     pub omega_param_corr: Option<DMatrix<f64>>,
     /// Parameter-level correlation matrix for IOV block kappa, analogous to

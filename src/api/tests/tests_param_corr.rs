@@ -1,6 +1,6 @@
-use super::compute_param_corr;
+use crate::api::postfit::{compute_param_corr, RandomEffectSign};
+use crate::types::EtaParamType;
 use crate::types::EtaParamType::{Additive, Custom, LogNormal, Logit, LogitProbability};
-use crate::types::{EtaParamType, RandomEffectSign};
 use nalgebra::DMatrix;
 
 fn names(ns: &[&str]) -> Vec<String> {
@@ -195,7 +195,7 @@ fn geometry(indiv: &str) -> (f64, Vec<String>) {
     let names = names(&["ETA_CL", "ETA_V"]);
     assert_eq!(m.eta_names, names);
     let types = crate::api::postfit::eta_types(&m, &names);
-    let signs = crate::api::postfit::eta_signs(&m, &names);
+    let signs = crate::api::postfit::eta_signs(&m, &names, &[]);
     pair_full([0.09, 0.03, 0.16], [types[0], types[1]], [signs[0], signs[1]])
 }
 
@@ -447,24 +447,122 @@ fn a_negative_factor_flips_the_log_normal_correlation() {
     }
 }
 
-/// #3274 review r1 finding 4, end to end through the parser: a minus on the
-/// θ, a sibling of the η path, flips the correlation; a covariate that
-/// changes the parameter's sign warns.
-/// Dies under: the measured factor not reaching `eta_signs`.
-#[test]
-fn a_negative_typical_value_flips_the_correlation() {
-    let cl = "  CL = TVCL * exp(ETA_CL)";
-    let (c, w) = geometry(&format!("{cl}\n  V = -TVV * exp(ETA_V)"));
-    assert!(w.is_empty(), "{w:?}");
-    assert!((c + 0.238244262257).abs() < 5e-11, "{c}");
-    let (c, w) = geometry(&format!("{cl}\n  V = (WT - 1.5) * exp(ETA_V)"));
-    assert!((c - 0.25).abs() < 1e-15, "{c}");
-    assert_eq!(
-        w,
-        ["test: ETA_V × ETA_CL: the parameter of ETA_V is not of one sign (its factor besides \
-          exp(η) is positive in some cases, negative in others); falling back to eta-level \
-          correlation"]
+/// `(corr(V, CL), warnings, factor signs by slot)` for `[individual_parameters]`
+/// `indiv` under `block_omega (ETA_CL, ETA_V) = [0.09, 0.03, 0.16]`, through
+/// [`crate::api::postfit::param_corrs`] at the initial θ on
+/// `data/covmuref_power.csv` (24 subjects, WT 46.8–109.3; #3274 review r2).
+fn on_data(indiv: &str, th_small: f64) -> (f64, Vec<String>, Vec<Option<i8>>) {
+    let src = format!(
+        "[parameters]\n  theta TVCL(1.0, 0.0001, 100.0)\n  theta TVV(10.0, 0.0001, 1000.0)\n  \
+         theta TH_WT({th_small}, -10.0, 10.0)\n  block_omega (ETA_CL, ETA_V) = [0.09, 0.03, 0.16]\n  \
+         sigma EPS ~ 0.01\n\n[individual_parameters]\n{indiv}\n\n\
+         [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+         [error_model]\n  DV ~ proportional(EPS)\n"
     );
+    let m = crate::parser::model_parser::parse_model_string(&src)
+        .unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+    let pop = crate::read_nonmem_csv(std::path::Path::new("data/covmuref_power.csv"), None, None)
+        .expect("the dataset loads");
+    let mut warnings = Vec::new();
+    let (bsv, _) = crate::api::postfit::param_corrs(&m, &m.default_params, &pop, &mut warnings);
+    let c = bsv.expect("a block reports a correlation")[(1, 0)];
+    let factors = crate::api::postfit::factor_signs(&m, &m.default_params.theta, &pop);
+    (c, warnings, factors)
+}
+
+/// #3274 review r1 finding 4, as decided in r2: the factor sign is the sign of
+/// each consumed log-normal parameter's value at the fitted θ, η = 0 and every
+/// subject's covariates, so a minus anywhere in the η-free factor (a θ, a
+/// literal, an intermediate, an `if` branch) flips the correlation, and a
+/// covariate that changes the sign on the data warns. The r2 regressions are
+/// rows "small θ" and "centred covariate": the #1724 probe points read both as
+/// changing sign, on this data neither does.
+/// Dies under: the factor not measured (every `-1` row); measured on every
+/// assigned name, not only the consumed ones ("negative intermediate, positive
+/// parameter"); the log-normal test at one η only (`-1 + ETA_V`, whose
+/// `d log|V|/dη` is −1 at η = 0 only); the records' covariates not read
+/// ("WT − 70"); `agreed_sign` replaced by the first record.
+#[test]
+fn the_factor_sign_is_measured_on_the_data() {
+    let cl = "  CL = TVCL * exp(ETA_CL)";
+    let (ln_ln, flipped) = (0.238244262257, -0.238244262257);
+    let not_one_sign = "the parameter of ETA_V is not of one sign";
+    // (label, V lines, TH_WT init, corr, warning phrase or "", ETA_V factor)
+    let cases: [(&str, &str, f64, f64, &str, Option<i8>); 15] = [
+        ("plain", "  V = TVV * exp(ETA_V)", 0.1, ln_ln, "", Some(1)),
+        ("a minus on the θ", "  V = -TVV * exp(ETA_V)", 0.1, flipped, "", Some(-1)),
+        ("a literal −1", "  V = TVV * -1 * exp(ETA_V)", 0.1, flipped, "", Some(-1)),
+        ("a negated product", "  V = -(TVV * exp(ETA_V))", 0.1, flipped, "", Some(-1)),
+        ("a minus on the exp factor", "  V = TVV * -exp(ETA_V)", 0.1, flipped, "", Some(-1)),
+        ("a negative intermediate", "  A = -TVV\n  V = A * exp(ETA_V)", 0.1, flipped, "", Some(-1)),
+        ("two minus signs", "  V = -TVV * -exp(ETA_V)", 0.1, ln_ln, "", Some(1)),
+        ("a negative θ", "  V = TH_WT * exp(ETA_V)", -0.5, flipped, "", Some(-1)),
+        ("small θ (r2 regression)", "  V = TH_WT * exp(ETA_V)", 0.01, ln_ln, "", Some(1)),
+        (
+            "centred covariate (r2 regression)",
+            "  V = TVV * (1 + TH_WT * (WT - 70)) * exp(ETA_V)",
+            0.005,
+            ln_ln,
+            "",
+            Some(1),
+        ),
+        ("WT − 70 changes sign on the data", "  V = (WT - 70) * exp(ETA_V)", 0.1, 0.25, not_one_sign, None),
+        ("WT − 40 does not", "  V = (WT - 40) * exp(ETA_V)", 0.1, ln_ln, "", Some(1)),
+        (
+            "negative intermediate, positive parameter",
+            "  E = -TVV * exp(ETA_V)\n  V = -E",
+            0.1,
+            ln_ln,
+            "",
+            Some(1),
+        ),
+        (
+            "inside an if",
+            "  if (WT > 70) {\n    V = -TVV * exp(ETA_V)\n  } else {\n    V = -2 * TVV * exp(ETA_V)\n  }",
+            0.1,
+            flipped,
+            "",
+            Some(-1),
+        ),
+        // Additive, |A| = 1: `d log|V|/dη` is −1 at η = 0 but −2 at η = 0.5,
+        // so V is not log-normal on ETA_V and no factor is read.
+        ("additive with A = −1", "  V = -1 + ETA_V", 0.1, 0.0, "", Some(1)),
+    ];
+    let mut wrong = Vec::new();
+    for (label, v, th, want, says, factor) in cases {
+        let (c, w, f) = on_data(&format!("{cl}\n{v}"), th);
+        if f[1] != factor || f[0] != Some(1) {
+            wrong.push(format!("{label}: factors {f:?}, want [Some(1), {factor:?}]"));
+        }
+        if label.starts_with("additive") {
+            continue; // the additive pair's value is checked in `ln_add_pair_matches_quadrature`
+        }
+        if !c.is_finite() || (c - want).abs() > 5e-11 {
+            wrong.push(format!("{label}: corr {c}, want {want}"));
+        }
+        let ok = if says.is_empty() { w.is_empty() } else { w.len() == 1 && w[0].contains(says) };
+        if !ok {
+            wrong.push(format!("{label}: warnings {w:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A kappa's factor is measured on its own slot, after the BSV ETAs.
+/// Dies under: the kappa slots not measured.
+#[test]
+fn a_kappa_factor_is_measured_on_its_slot() {
+    let src =
+        "[parameters]\n  theta TVCL(1.0, 0.0001, 100.0)\n  theta TVV(10.0, 0.0001, 1000.0)\n  \
+               omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.16\n  kappa K ~ 0.04\n  sigma EPS ~ 0.01\n\n\
+               [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = -TVV * exp(ETA_V + K)\n\n\
+               [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+               [error_model]\n  DV ~ proportional(EPS)\n";
+    let m = crate::parser::model_parser::parse_model_string(src).expect("parses");
+    let pop = crate::read_nonmem_csv(std::path::Path::new("data/covmuref_power.csv"), None, None)
+        .expect("the dataset loads");
+    let f = crate::api::postfit::factor_signs(&m, &m.default_params.theta, &pop);
+    assert_eq!(f, [Some(1), Some(-1), Some(-1)]);
 }
 
 /// Diagonal omega returns None (no off-diagonals to report).

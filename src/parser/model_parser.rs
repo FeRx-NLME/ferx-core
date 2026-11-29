@@ -2897,24 +2897,17 @@ fn classify_indiv_params(
 /// value; an ETA row on an intermediate is checked against every such parameter, as is a kappa.
 /// A row the derivative program does not hold (a variable assigned inside an `if`, or reading
 /// a neural-network output or unresolved name) is not checked and keeps its label.
-///
-/// It returns each random effect's **factor sign**, by slot (BSV ETAs, then kappas; #3262,
-/// #3274 review r1 finding 4): the sign of the value, at every probe, of every consumed row
-/// whose slope on that axis is non-zero. That is the sign of the η-free factor `A` of a
-/// log-normal `P = A·e^{±η}`, however it is spelled (`-TVCL * exp(η)` puts the minus on a
-/// sibling of the η path, so the fold cannot see it). `None` when the sign differs between
-/// rows or probes; `Some(1)` when no row is measured (assumed positive, as before).
 #[allow(clippy::too_many_arguments)]
 fn withdraw_multiplied_scales(
     partials: &IndivParamPartials, stmts: &[Statement], consumers: &HashSet<String>, theta: &[f64],
     n_cov: usize, eta_names_bsv: &[String], eta_infos: &mut [crate::types::EtaParamInfo],
     kappa_types: &mut [crate::types::EtaParamType],
-) -> Vec<Option<i8>> {
+) {
     use crate::types::EtaParamType::{self, *};
     let n = partials.names.len();
     let n_axes = eta_names_bsv.len() + kappa_types.len();
     if n == 0 || partials.d_d_eta.iter().any(|r| r.len() != n_axes) {
-        return vec![Some(1); n_axes];
+        return;
     }
     let in_if: HashSet<String> = stmts
         .iter()
@@ -3034,25 +3027,6 @@ fn withdraw_multiplied_scales(
             *t = Custom;
         }
     }
-
-    let value = &value;
-    (0..n_axes)
-        .map(|k| {
-            let signs = consumed
-                .iter()
-                .filter(|&&i| (0..PROBES.len()).any(|p| slope[p][k][i] != 0.0))
-                .flat_map(|&i| (0..PROBES.len()).map(move |p| value[p][i]))
-                // A zero (or non-finite) value says nothing about the sign.
-                .filter(|v| v.is_finite() && *v != 0.0)
-                .map(|v| Some(if v > 0.0 { 1 } else { -1 }));
-            let mut signs = signs.peekable();
-            if signs.peek().is_none() {
-                Some(1)
-            } else {
-                agreed_sign(signs)
-            }
-        })
-        .collect()
 }
 
 /// Shared inputs of the positional ETA classification in [`classify_indiv_params`].
@@ -3394,7 +3368,7 @@ fn common_scale(seen: &[SignedScale]) -> (crate::types::EtaParamType, Option<i8>
 /// differ, or there are none (#3262). An `if` with `+η` in one arm and `-η` in
 /// the other, or one ETA entering two parameters with opposite signs, has no
 /// sign: no single `s·ω_ij` describes it.
-fn agreed_sign(mut signs: impl Iterator<Item = Option<i8>>) -> Option<i8> {
+pub(crate) fn agreed_sign(mut signs: impl Iterator<Item = Option<i8>>) -> Option<i8> {
     let first = signs.next()??;
     signs.all(|s| s == Some(first)).then_some(first)
 }
@@ -3668,7 +3642,7 @@ enum PathOp {
     /// Unary minus (`0 - x`): a sign, which no scale's CV depends on, so it
     /// leaves either state as it is (#1724). In [`Pending::Sum`] it flips the
     /// sign of η; in [`Pending::Product`] it is the sign of the η-free factor
-    /// (`-(TV * exp(η))`), which is not tracked (#3262).
+    /// (`-(TV * exp(η))`), which `fit()` measures on the data (#3262).
     Neg,
     /// `*`, and the left operand of `/`.
     MulDiv,
@@ -5800,12 +5774,12 @@ pub fn parse_full_model_with(
     // Uses BSV-only eta names (no kappas).
     let (mut eta_param_info, theta_transform) =
         classify_indiv_params(&indiv_stmts, &theta_names, &eta_names_bsv, &param_consumers);
-    let eta_signs = classify_random_effect_signs(
+    let random_effect_signs = classify_random_effect_signs(
         &indiv_stmts,
         eta_names_bsv.len() + kappa_names.len(),
         &param_consumers,
     );
-    let factor_signs = withdraw_multiplied_scales(
+    withdraw_multiplied_scales(
         &indiv_param_partials,
         &indiv_stmts,
         &param_consumers,
@@ -5815,15 +5789,11 @@ pub fn parse_full_model_with(
         &mut eta_param_info,
         &mut kappa_param_types,
     );
-    let random_effect_signs: Vec<crate::types::RandomEffectSign> = eta_signs
-        .into_iter()
-        .zip(factor_signs)
-        .map(|(eta, factor)| crate::types::RandomEffectSign { eta, factor })
-        .collect();
     // What the closed-form log-normal sensitivity fallback needs, measured on
     // the statements rather than read off the labels above (#1669 review).
     indiv_param_partials.mu_ref_owners = mu_ref_owners;
     indiv_param_partials.mu_fold = mu_fold;
+    indiv_param_partials.consumed_names = param_consumers.clone();
     indiv_param_partials.lognormal_eta_chain = Some(lognormal_eta_chain_exact(
         &indiv_stmts,
         &indiv_var_names,
@@ -33667,6 +33637,11 @@ pub struct IndivParamPartials {
     /// The mu lines and θ the covariance Hessian folds into η-space ([`MuFoldSpec`], #2982).
     /// Empty for hand-built fixtures, which then take no fold.
     pub(crate) mu_fold: MuFoldSpec,
+    /// The upper-cased identifiers a consuming block reads ([`PARAM_CONSUMER_BLOCKS`]):
+    /// which individual parameters are parameters, by use. Read at fit time by the
+    /// factor sign of the parameter-scale correlation (#3262). Empty for
+    /// hand-built fixtures, which then measure no factor.
+    pub(crate) consumed_names: HashSet<String>,
     /// The names a `[derived]` expression looks up at evaluation time (#2599),
     /// read through [`crate::CompiledModel::derived_reads`]. Parser bookkeeping
     /// kept here rather than on the public `DerivedExprSpec`, whose fields are
@@ -33703,6 +33678,7 @@ impl IndivParamPartials {
             nested_levels: None,
             mu_ref_owners: std::collections::BTreeMap::new(),
             mu_fold: MuFoldSpec::default(),
+            consumed_names: HashSet::new(),
             derived_reads: Vec::new(),
             random_indiv_params: None,
         }
@@ -33775,6 +33751,7 @@ fn build_indiv_param_partials(
         nested_levels: None,
         mu_ref_owners: std::collections::BTreeMap::new(),
         mu_fold: MuFoldSpec::default(),
+        consumed_names: HashSet::new(),
         derived_reads: Vec::new(),
         random_indiv_params: None,
     }

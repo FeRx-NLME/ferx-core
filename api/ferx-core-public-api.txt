@@ -3315,7 +3315,7 @@ pub ferx_core::types::CompiledModel::plan_id: ferx_core::PlanId
 pub ferx_core::types::CompiledModel::prediction_has_kink: bool
 pub ferx_core::types::CompiledModel::prior_from_fit: core::option::Option<alloc::string::String>
 pub ferx_core::types::CompiledModel::priors: alloc::vec::Vec<ferx_core::ParameterPrior>
-pub ferx_core::types::CompiledModel::random_effect_signs: alloc::vec::Vec<ferx_core::RandomEffectSign>
+pub ferx_core::types::CompiledModel::random_effect_signs: alloc::vec::Vec<core::option::Option<i8>>
 pub ferx_core::types::CompiledModel::referenced_covariates: alloc::vec::Vec<alloc::string::String>
 pub ferx_core::types::CompiledModel::residual_correlations: alloc::vec::Vec<ferx_core::ResidualCorrelation>
 pub ferx_core::types::CompiledModel::residual_error_eta: core::option::Option<usize>
@@ -4060,9 +4060,6 @@ pub ferx_core::types::PriorSummary::prior_lower_95: f64
 pub ferx_core::types::PriorSummary::prior_upper_95: f64
 pub ferx_core::types::PriorSummary::prior_value: f64
 pub ferx_core::types::PriorSummary::shift_in_prior_sds: f64
-pub struct ferx_core::types::RandomEffectSign
-pub ferx_core::types::RandomEffectSign::eta: core::option::Option<i8>
-pub ferx_core::types::RandomEffectSign::factor: core::option::Option<i8>
 pub struct ferx_core::types::ResidualCorrelation
 pub ferx_core::types::ResidualCorrelation::rho: f64
 pub ferx_core::types::ResidualCorrelation::sigma_i: usize
@@ -5138,7 +5135,7 @@ pub ferx_core::CompiledModel::plan_id: ferx_core::PlanId
 pub ferx_core::CompiledModel::prediction_has_kink: bool
 pub ferx_core::CompiledModel::prior_from_fit: core::option::Option<alloc::string::String>
 pub ferx_core::CompiledModel::priors: alloc::vec::Vec<ferx_core::ParameterPrior>
-pub ferx_core::CompiledModel::random_effect_signs: alloc::vec::Vec<ferx_core::RandomEffectSign>
+pub ferx_core::CompiledModel::random_effect_signs: alloc::vec::Vec<core::option::Option<i8>>
 pub ferx_core::CompiledModel::referenced_covariates: alloc::vec::Vec<alloc::string::String>
 pub ferx_core::CompiledModel::residual_correlations: alloc::vec::Vec<ferx_core::ResidualCorrelation>
 pub ferx_core::CompiledModel::residual_error_eta: core::option::Option<usize>
@@ -6050,9 +6047,6 @@ pub ferx_core::PriorSummary::prior_lower_95: f64
 pub ferx_core::PriorSummary::prior_upper_95: f64
 pub ferx_core::PriorSummary::prior_value: f64
 pub ferx_core::PriorSummary::shift_in_prior_sds: f64
-pub struct ferx_core::RandomEffectSign
-pub ferx_core::RandomEffectSign::eta: core::option::Option<i8>
-pub ferx_core::RandomEffectSign::factor: core::option::Option<i8>
 #[non_exhaustive] pub struct ferx_core::ReaderSettings
 pub ferx_core::ReaderSettings::accept_exprs: alloc::vec::Vec<alloc::string::String>
 pub ferx_core::ReaderSettings::column_map: alloc::vec::Vec<(alloc::string::String, alloc::string::String)>

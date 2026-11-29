@@ -247,23 +247,161 @@ pub(crate) fn eta_types(model: &CompiledModel, eta_names: &[String]) -> Vec<Opti
     eta_names.iter().map(|name| crate::io::output::eta_type(&model.eta_param_info, name)).collect()
 }
 
-/// Each BSV ETA's signs ([`CompiledModel::random_effect_signs`], #3262), by name.
+/// The BSV and IOV parameter-scale correlations of a fit (`FitResult::omega_param_corr`,
+/// `omega_iov_param_corr`), from each random effect's type and signs at the fitted
+/// `params` on `population` (#3256, #3262). Split out of `fit()` so the whole path,
+/// the measured factor included, is unit-testable.
+pub(crate) fn param_corrs(
+    model: &CompiledModel, params: &ModelParameters, population: &Population,
+    warnings: &mut Vec<String>,
+) -> (Option<DMatrix<f64>>, Option<DMatrix<f64>>) {
+    let names = &params.omega.eta_names;
+    let factors = factor_signs(model, &params.theta, population);
+    let bsv = compute_param_corr(
+        &params.omega.matrix,
+        &eta_types(model, names),
+        &eta_signs(model, names, &factors),
+        names,
+        "omega_param_corr",
+        warnings,
+    );
+    let iov = params.omega_iov.as_ref().and_then(|iov| {
+        let kappa_types: Vec<_> =
+            (0..model.kappa_names.len()).map(|k| model.kappa_param_types.get(k).copied()).collect();
+        compute_param_corr(
+            &iov.matrix,
+            &kappa_types,
+            &kappa_signs(model, &factors),
+            &model.kappa_names,
+            "omega_iov_param_corr",
+            warnings,
+        )
+    });
+    (bsv, iov)
+}
+
+/// The two signs a random effect enters its parameter with (#3262), both by
+/// use: `eta`, η's sign on its scale ([`CompiledModel::random_effect_signs`]),
+/// and `factor`, the sign of a log-normal parameter's value on the data
+/// ([`factor_signs`]). `None` is "not of one sign".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RandomEffectSign {
+    pub(crate) eta: Option<i8>,
+    pub(crate) factor: Option<i8>,
+}
+
+/// Slot `slot`'s signs, from the parsed η sign and the measured `factors`.
+fn signs_at(model: &CompiledModel, factors: &[Option<i8>], slot: usize) -> RandomEffectSign {
+    RandomEffectSign {
+        eta: model.random_effect_signs.get(slot).copied().flatten(),
+        factor: factors.get(slot).copied().unwrap_or(Some(1)),
+    }
+}
+
+/// Each BSV ETA's signs, by name (#3262). `factors` is [`factor_signs`], by slot.
 pub(crate) fn eta_signs(
-    model: &CompiledModel, eta_names: &[String],
+    model: &CompiledModel, eta_names: &[String], factors: &[Option<i8>],
 ) -> Vec<Option<RandomEffectSign>> {
     eta_names
         .iter()
         .map(|name| {
             let k = model.eta_names.iter().position(|n| n == name)?;
-            model.random_effect_signs.get(k).copied()
+            Some(signs_at(model, factors, k))
         })
         .collect()
 }
 
 /// Each kappa's signs, parallel to `kappa_names` (#3262).
-pub(crate) fn kappa_signs(model: &CompiledModel) -> Vec<Option<RandomEffectSign>> {
+pub(crate) fn kappa_signs(
+    model: &CompiledModel, factors: &[Option<i8>],
+) -> Vec<Option<RandomEffectSign>> {
     (0..model.kappa_names.len())
-        .map(|k| model.random_effect_signs.get(model.eta_names.len() + k).copied())
+        .map(|k| Some(signs_at(model, factors, model.eta_names.len() + k)))
+        .collect()
+}
+
+/// Each random effect's **factor sign**, by slot (BSV ETAs, then kappas; #3262,
+/// #3274 review r1 finding 4, r2): the sign of every consumed parameter on which
+/// it is log-normal, at the fitted `theta`, η = 0 and each subject's covariates
+/// at each of its records (every mixture class). That is the sign of the
+/// η-free factor `A` of `P = A·e^{±η}`, however it is spelled, from a negative
+/// θ or a covariate. "Log-normal on `P`" is the #1724 definition,
+/// `∂ log|P| / ∂η = ±1`, checked by central differences at η = 0 and η = 0.5
+/// on the subject's first record, so an additive `P = A + η` with `|A| = 1`
+/// does not pass. `None` when the sign differs between parameters, subjects or
+/// records; `Some(1)` when no parameter qualifies.
+pub(crate) fn factor_signs(
+    model: &CompiledModel, theta: &[f64], population: &Population,
+) -> Vec<Option<i8>> {
+    const H: f64 = 1e-4;
+    let n_slots = model.n_eta + model.n_kappa;
+    let consumers = &model.indiv_param_partials.consumed_names;
+    let consumed: Vec<usize> = (0..model.indiv_param_names.len())
+        .filter(|&i| consumers.contains(&model.indiv_param_names[i].to_ascii_uppercase()))
+        .collect();
+    let classes: Vec<Option<usize>> = match &model.mixture {
+        Some(m) => (1..=m.n_classes).map(Some).collect(),
+        None => vec![None],
+    };
+    let mut seen: Vec<Vec<Option<i8>>> = vec![Vec::new(); n_slots];
+    for subject in &population.subjects {
+        let records: Vec<(&std::collections::HashMap<String, f64>, f64)> =
+            if subject.obs_times.is_empty() {
+                vec![(&subject.covariates, 0.0)]
+            } else {
+                (0..subject.obs_times.len())
+                    .map(|j| (subject.obs_cov(j), subject.param_time_obs(j)))
+                    .collect()
+            };
+        for &class in &classes {
+            let at =
+                |cov, time, eta: &[f64]| model.indiv_param_values(theta, eta, cov, time, class);
+            let (cov0, time0) = records[0];
+            // The consumed parameters each slot is log-normal on, at this subject.
+            let ln_on: Vec<Vec<usize>> = (0..n_slots)
+                .map(|k| {
+                    let slope = |e: f64| {
+                        let mut eta = vec![0.0; n_slots];
+                        eta[k] = e + H;
+                        let up = at(cov0, time0, &eta);
+                        eta[k] = e - H;
+                        let down = at(cov0, time0, &eta);
+                        (up, down)
+                    };
+                    let (u0, d0) = slope(0.0);
+                    let (u1, d1) = slope(0.5);
+                    let unit = |u: f64, d: f64| {
+                        let c = (u.abs().ln() - d.abs().ln()) / (2.0 * H);
+                        c.is_finite() && (c.abs() - 1.0).abs() < 1e-5
+                    };
+                    consumed
+                        .iter()
+                        .copied()
+                        .filter(|&i| unit(u0[i], d0[i]) && unit(u1[i], d1[i]))
+                        .collect()
+                })
+                .collect();
+            let zero = vec![0.0; n_slots];
+            for &(cov, time) in &records {
+                let p = at(cov, time, &zero);
+                for (k, rows) in ln_on.iter().enumerate() {
+                    for &i in rows {
+                        if p[i].is_finite() && p[i] != 0.0 {
+                            seen[k].push(Some(if p[i] > 0.0 { 1 } else { -1 }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    seen.into_iter()
+        .map(|s| {
+            if s.is_empty() {
+                Some(1)
+            } else {
+                crate::parser::model_parser::agreed_sign(s.into_iter())
+            }
+        })
         .collect()
 }
 
