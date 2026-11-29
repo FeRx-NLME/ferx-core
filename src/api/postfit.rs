@@ -2464,6 +2464,16 @@ impl ContributionSource {
         let score = if options.interaction { "FOCEI" } else { "FOCE" }.to_string();
         Self { score, objective: (!same).then_some(name), prior }
     }
+
+    /// A SAEM fit whose `ofv` is its `saem_ofv` evaluator's (`FitResult::saem_objective`),
+    /// not the sum of these scores, which is `foce_ofv` (#3168).
+    pub(crate) fn published_by(mut self, saem: Option<&crate::types::SaemObjective>) -> Self {
+        if let (Some(o), None) = (saem, &self.objective) {
+            let kind = format!("{:?}", o.kind).to_lowercase();
+            self.objective = Some(format!("SAEM (saem_ofv = {kind})"));
+        }
+        self
+    }
 }
 
 /// The separately scored terms of `subject`'s contribution at `eta` (#2267), for

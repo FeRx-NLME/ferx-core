@@ -2110,8 +2110,8 @@ fn the_contribution_source_names_every_objective_it_is_not_a_term_of() {
         (Laplace, true, 1, false, "LAPLACE", None),
         (Laplace, true, 5, false, "LAPLACE (n_agq = 5)", None),
         (Laplace, true, 1, true, "FOCEI", Some("LAPLACE mixture")),
-        // SAEM, IMP, IMPMAP and VI's `vi_final_ofv = laplace` publish `2·pop_nll`,
-        // the sum of these scores (review r1).
+        // SAEM (when it publishes `2·pop_nll`: see the test below), IMP, IMPMAP and VI's
+        // `vi_final_ofv = laplace` publish the sum of these scores (review r1).
         (Saem, true, 1, false, "FOCEI", None),
         (Imp, false, 1, false, "FOCE", None),
         (Impmap, true, 1, false, "FOCEI", None),
@@ -2131,6 +2131,30 @@ fn the_contribution_source_names_every_objective_it_is_not_a_term_of() {
             "{method:?}, interaction {interaction}, n_agq {n_agq}, mixture {mixture}"
         );
     }
+}
+
+/// #3168: a SAEM fit that published its own `saem_ofv` evaluator is not the sum of these
+/// scores, and says which evaluator it is. A fit that fell back to the FOCE objective (no
+/// `saem_objective`) keeps the row above, and a mixture keeps its own name.
+#[test]
+fn a_saem_objective_from_its_own_evaluator_is_not_the_contributions_sum() {
+    use crate::types::{SaemObjective, SaemOfv};
+    let of = |mixture, kind: Option<SaemOfv>| {
+        let obj = kind.map(|kind| SaemObjective {
+            kind,
+            mc_standard_error: None,
+            n_samples: None,
+            n_nodes: None,
+            foce_ofv: 0.0,
+        });
+        ContributionSource::of(EstimationMethod::Saem, &FitOptions::default(), mixture, 0.0)
+            .published_by(obj.as_ref())
+            .objective
+    };
+    assert_eq!(of(false, None), None);
+    assert_eq!(of(false, Some(SaemOfv::Saem)).as_deref(), Some("SAEM (saem_ofv = saem)"));
+    assert_eq!(of(false, Some(SaemOfv::Agq)).as_deref(), Some("SAEM (saem_ofv = agq)"));
+    assert_eq!(of(true, Some(SaemOfv::Imp)).as_deref(), Some("SAEM mixture"));
 }
 
 /// **T3 — an objective the contributions are not terms of says so, and says why it
