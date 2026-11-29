@@ -60,7 +60,7 @@ The `[data_selection]` block accepts two optional directives:
 
 Only one of `ignore` / `accept` may be specified per model.
 
-The filter expression can reference any column in the dataset (`DV`, `TIME`, `OCC`, `CMT`, covariates, …). Dose rows are filtered like any other row: a dose that matches an `ignore` clause (or fails an `accept` clause) is dropped and counted in the exclusion summary (`n_dose_excluded`, [details](../model-file/data-selection.qmd)). A subject left with observations but no dose is kept and warned about ("all dose records were excluded by [data_selection] but observations remain"), so write the rule to keep the dose rows it should not touch.
+The filter expression can reference any column in the dataset (`DV`, `TIME`, `OCC`, `CMT`, covariates, …). Dose rows are filtered like any other row. A dose that matches an `ignore` clause, or fails an `accept` clause, is dropped and counted in the exclusion summary (`n_dose_excluded`, [details](../model-file/data-selection.qmd)). A dose's `DV` is `.`, which never matches a comparison, so `ignore = DV < 1.0` leaves doses alone but `accept = DV >= 1.0` drops every one: write `ignore = EVID == 0 && DV < 1.0` to be explicit. A subject left with observations but no dose at all is kept and warned about ("all dose records were excluded by [data_selection] but observations remain"); one that loses only some of its doses is not, and shows only in `n_dose_excluded`.
 
 ## Running the fit
 
@@ -83,12 +83,12 @@ The console summary reports how many observations were excluded:
 Data: 32 subjects, 192 observations (12 excluded by data_selection)
 ```
 
-Excluded rows do not contribute to the OFV, EBE optimisation, or sdtab output. Dose rows are always retained.
+Excluded rows do not contribute to the OFV, EBE optimisation, or sdtab output. Dose rows are excluded only where the filter matches them; the `Doses excluded` count says how many.
 
 ## Tips
 
 - **Prefer `ignore` for LLOQ exclusion** — `ignore = DV < lloq` is the direct analogue of NONMEM `IGNORE=(DV.LT.lloq)`.
 - **Column names are case-insensitive** — `ignore = dv < 1.0` and `ignore = DV < 1.0` are equivalent.
 - **Combine with `[data_selection]` for study-design subsets**: `accept = OCC == 1` restricts the fit to the first occasion without touching the data file.
-- **Dose rows are protected**: the engine never excludes EVID=1 rows, so PK history is always complete even when observations are filtered.
+- **Doses are filtered too**: an `accept` rule on an observation column drops the dose rows as well; check `Doses excluded` in the console summary, or write the rule as an `ignore` on `EVID == 0`.
 - **LOQ-censored observations**: if you use the M3 method (`[fit_options] bloq = m3`) alongside `[data_selection]`, set the filter so censored rows (`CENS != 0`) are *not* excluded — the M3 likelihood uses them. Use a tighter filter or remove the `ignore` entirely and rely on M3 alone.
