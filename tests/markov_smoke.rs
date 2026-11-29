@@ -355,8 +355,9 @@ mod ctmm_smoke {
     /// time-homogeneous and a drug-driven generator alike, and for an mCTMM: no CTMM path
     /// evaluates an intensity inside a model-time scope, so `TIME` would silently resolve
     /// to 0 and drop the time term (#3275). The message's remedy (a clock ODE state)
-    /// parses as a drug-driven generator. DTMM + `TIME` is accepted; that is pinned by
-    /// `time_term_reads_the_current_record` in `src/markov/dtmm_tests.rs`, not here.
+    /// parses as a drug-driven generator. Cell 7 of the plan (DTMM + `TIME` is accepted) is
+    /// pinned by `time_term_reads_the_current_record` in `src/markov/dtmm_tests.rs`, not
+    /// here. Where the clock starts counting is pinned by `ctmm_clock_state_origin`.
     #[test]
     fn ctmm_intensity_references_time_rejected() {
         const EXPECTED: &str = "[markov_model]: a transition intensity references TIME. \
@@ -364,8 +365,9 @@ mod ctmm_smoke {
              drug-driven generator alike, so TIME would silently read 0. For an intensity \
              that changes over time, reference a state of an ODE model in the transition: a \
              drug concentration, or a clock `d/dt(clock) = 1`, which counts time from the \
-             subject's first dose (from TIME 0 if it has none). See the drug-driven \
-             intensities section of the [markov_model] docs.";
+             subject's first record other than a [markov_model] state row (from TIME 0 if it \
+             has none) and restarts at an EVID 3/4 reset. See the drug-driven intensities \
+             section of the [markov_model] docs.";
         // Every refused cell, checked in one pass so a mutation reports each cell it reddens.
         let mut refused: Vec<(&str, String)> = Vec::new();
         let generator_states_of = |label: &str, src: &str| {
@@ -954,6 +956,99 @@ mod ctmm_smoke {
             nll.is_finite() && nll < SENTINEL,
             "a pre-dose state observation must score finite, not repel (got {nll})"
         );
+    }
+
+    /// Where the clock state that the TIME refusal recommends starts counting (#3275): at the
+    /// subject's first record other than a `[markov_model]` state row, from 0 when it has
+    /// only state rows, and again from 0 at an EVID 3/4 reset. Each claim is a pair of
+    /// subjects whose clock origin is the same under it, plus a control whose origin differs
+    /// (so the pair is not equal for an origin-blind reason). The state rows are identical
+    /// and all after every origin.
+    #[test]
+    fn ctmm_clock_state_origin() {
+        use ferx_core::markov::endpoint::ctmm_subject_nll;
+        use ferx_core::types::{DoseEvent, ObsRecord, Subject};
+
+        const M: &str = r"
+[parameters]
+  theta KE(0.3, 0.01, 10.0)
+  theta LQ01(-0.7, -6.0, 3.0)
+  theta LQ10(-1.2, -6.0, 3.0)
+  theta SLOPE(0.3, -5.0, 5.0)
+  sigma ADD ~ 1.0 FIX
+
+[individual_parameters]
+  KEi = KE
+  ONE = 1
+
+[structural_model]
+  ode(obs_cmt=dummy, states=[dummy, clock])
+
+[odes]
+  d/dt(dummy) = -KEi * dummy
+  d/dt(clock) = ONE
+
+[error_model]
+  DV ~ additive(ADD)
+
+[markov_model]
+  type   = ctmm
+  cmt    = 5
+  states = [awake=0, asleep=1]
+  transition awake  -> asleep = exp(LQ01 + SLOPE * clock)
+  transition asleep -> awake  = exp(LQ10)
+";
+        let model = parse_model_string(M).expect("clock model must parse");
+        let theta = &model.default_params.theta;
+        // `doses` into `dummy` (CMT 1), Gaussian obs on `dummy`, resets; same state rows.
+        let nll = |doses: &[f64], obs: &[f64], resets: &[f64]| {
+            let mut s: Subject = common::subject(
+                "1",
+                doses.iter().map(|&t| DoseEvent::new(t, 10.0, 1, 0.0, false, 0.0)).collect(),
+                obs.to_vec(),
+                vec![1.0; obs.len()],
+                vec![1; obs.len()],
+            );
+            s.reset_times = resets.to_vec();
+            s.obs_records = [(5.0_f64, 0usize), (6.0, 1), (8.0, 0), (9.5, 1)]
+                .iter()
+                .map(|&(time, state)| ObsRecord::DiscreteState {
+                    time,
+                    raw_time: time,
+                    state,
+                    cmt: 5,
+                })
+                .collect();
+            let v = ctmm_subject_nll(&model, &s, theta, &[]);
+            assert!(v.is_finite() && v < 1e20, "NLL must be finite and not the sentinel: {v}");
+            v
+        };
+        let first_dose_3 = nll(&[3.0], &[], &[]);
+        let obs_1_then_dose_3 = nll(&[3.0], &[1.0], &[]);
+        let dose_1 = nll(&[1.0], &[], &[]);
+        let state_rows_only = nll(&[], &[], &[]);
+        let dose_0 = nll(&[0.0], &[], &[]);
+        let dose_0_reset_4 = nll(&[0.0], &[], &[4.0]);
+        let dose_4 = nll(&[4.0], &[], &[]);
+
+        let gaps = [
+            ("obs at 1 then dose at 3 == dose at 1", (obs_1_then_dose_3 - dose_1).abs()),
+            ("state rows only == dose at 0", (state_rows_only - dose_0).abs()),
+            ("dose at 0, reset at 4 == dose at 4", (dose_0_reset_4 - dose_4).abs()),
+        ];
+        let controls = [
+            ("obs at 1 then dose at 3 != dose at 3", (obs_1_then_dose_3 - first_dose_3).abs()),
+            ("state rows only != dose at 1", (state_rows_only - dose_1).abs()),
+            ("dose at 0, reset at 4 != dose at 0", (dose_0_reset_4 - dose_0).abs()),
+        ];
+        // Measured: every pair is bit-identical (the dose into `dummy` never reaches the
+        // clock), and the controls differ by 0.227, 0.192 and 0.426.
+        for (what, gap) in gaps {
+            assert!(gap == 0.0, "{what}: gap {gap}");
+        }
+        for (what, gap) in controls {
+            assert!(gap > 1e-2, "{what}: gap {gap} (the pair would be equal for any origin)");
+        }
     }
 
     /// An unconstrained (non-`exp`) linear intensity driven **negative** by the concentration

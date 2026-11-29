@@ -276,15 +276,20 @@ A complete runnable model is `examples/ctmm_pd_2state.ferx` (with `data/ctmm_pd_
 a concentration-driven 2-state process where ferx recovers the transition intensities and the
 drug effect from the Gillespie-simulated data.
 
-### Time since first dose: a clock state
+### A trend in time: a clock state
 
 An intensity cannot read `TIME` (it is rejected at parse), so a trend in time is written
-with a clock state, `d/dt(clock) = 1`, referenced like any other state. The clock counts
-time from the subject's first dose; before it, ODE states are held at their initial value.
-A subject with no dose counts from `TIME = 0`. A CTMM-only model needs the ODE scaffold
-for this: `[structural_model] ode(...)`, an `[individual_parameters]` block and an
-`[error_model]`. With no Gaussian observations, FIX the sigma, or the covariance step
-reports it as flat:
+with a clock state, `d/dt(clock) = 1`, referenced like any other state. The ODE solve, and
+so the clock, starts at the subject's first record other than a `[markov_model]` state row:
+a dose, a Gaussian observation, an `EVID=2` row or a reset. Before it, ODE states are held
+at their initial value. A subject with only state rows counts from `TIME = 0`. An `EVID=3`/`4`
+reset re-seeds every state, so the clock restarts there.
+
+A CTMM-only model needs the ODE scaffold for this: `[structural_model] ode(...)`, an
+`[individual_parameters]` block and an `[error_model]`. With no Gaussian observations, FIX
+the sigma, or the covariance step reports it as flat. In the example below `clock` is the
+only state, so the data must have no dose records (a dose into CMT 1 would add its amount
+to the clock); beside a PK model, add the clock as one more state:
 
 ```default
 [parameters]
