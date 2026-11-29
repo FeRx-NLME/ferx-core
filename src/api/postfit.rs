@@ -321,12 +321,12 @@ pub(crate) fn kappa_signs(
 }
 
 /// Each random effect's **factor sign**, by slot (BSV ETAs, then kappas; #3262,
-/// #3274 review r1 finding 4, r2): the sign of every consumed parameter on which
-/// it is log-normal, at the fitted `theta`, η = 0 and each subject's covariates
-/// at each of its observation records (its baseline covariates when it has
-/// none), in every mixture class. "Parameter" is the scale walk's own:
-/// a variable a consuming block reads, or one nothing reads
-/// (`IndivParamPartials::parameter_names`). That is the sign of the
+/// #3274 review r1 finding 4, r2): the sign of every parameter of the slot on
+/// which it is log-normal, at the fitted `theta`, η = 0 and each subject's
+/// covariates at each of its observation records (its baseline covariates when
+/// it has none), in every mixture class. A slot's parameters are the scale
+/// walk's own (`IndivParamPartials::slot_parameters`, review r4), the set its
+/// type and η sign are read on. That is the sign of the
 /// η-free factor `A` of `P = A·e^{±η}`, however it is spelled, from a negative
 /// θ or a covariate. "Log-normal on `P`" is the #1724 definition,
 /// `∂ log|P| / ∂η = ±1`, checked by central differences at η = 0 and η = 0.5
@@ -338,9 +338,14 @@ pub(crate) fn factor_signs(
 ) -> Vec<Option<i8>> {
     const H: f64 = 1e-4;
     let n_slots = model.n_eta + model.n_kappa;
-    let parameters = &model.indiv_param_partials.parameter_names;
-    let params: Vec<usize> = (0..model.indiv_param_names.len())
-        .filter(|&i| parameters.contains(&model.indiv_param_names[i].to_ascii_uppercase()))
+    // Each slot's parameters, as indices into `indiv_param_names`.
+    let slot_params: Vec<Vec<usize>> = (0..n_slots)
+        .map(|k| {
+            let names = model.indiv_param_partials.slot_parameters.get(k);
+            (0..model.indiv_param_names.len())
+                .filter(|&i| names.is_some_and(|n| n.contains(&model.indiv_param_names[i])))
+                .collect()
+        })
         .collect();
     let classes: Vec<Option<usize>> = match &model.mixture {
         Some(m) => (1..=m.n_classes).map(Some).collect(),
@@ -362,13 +367,15 @@ pub(crate) fn factor_signs(
             // Whether slot `k` is log-normal on parameter `i`, decided once per
             // subject, at the first record where `i` is finite and non-zero
             // (#3274 review r3 finding 1): `ln|P|` has no slope where `P = 0`.
-            let mut ln_on: Vec<Vec<Option<bool>>> = vec![vec![None; params.len()]; n_slots];
+            let mut ln_on: Vec<Vec<Option<bool>>> =
+                slot_params.iter().map(|ps| vec![None; ps.len()]).collect();
             let zero = vec![0.0; n_slots];
             for &(cov, time) in &records {
                 let p = at(cov, time, &zero);
-                let usable: Vec<bool> =
-                    params.iter().map(|&i| p[i].is_finite() && p[i] != 0.0).collect();
                 for (k, decided) in ln_on.iter_mut().enumerate() {
+                    let params = &slot_params[k];
+                    let usable: Vec<bool> =
+                        params.iter().map(|&i| p[i].is_finite() && p[i] != 0.0).collect();
                     if (0..params.len()).any(|r| usable[r] && decided[r].is_none()) {
                         let slope = |e: f64| {
                             let mut eta = vec![0.0; n_slots];
@@ -561,7 +568,8 @@ pub(crate) fn compute_param_corr(
                     };
                     warnings.push(format!(
                         "{warn_prefix}: {name_i} × {name_j}: {whose} not of one sign (its \
-                         factor besides exp(η) is positive in some cases, negative in others); \
+                         factor besides exp(η) is positive for some parameters, subjects or records and \
+                         negative for others); \
                          falling back to eta-level correlation",
                     ));
                     eta_level(cov, w_ii, w_jj)

@@ -3061,7 +3061,7 @@ fn emit_eta_infos(
                 // Unreachable: every expression comes from the statements the
                 // walk was built from. Unknown is `Custom`, never a guess (and
                 // a `Custom` sign is never read).
-                None => seen.push((EtaParamType::Custom, 1)),
+                None => seen.push((EtaParamType::Custom, 1, None)),
             }
         }
         common_scale(&seen).0
@@ -3281,9 +3281,9 @@ impl<'a> ScaleWalk<'a> {
     /// open at the root, [`Self::root_scale`]'s, times the leaf's sign.
     fn resolve(&self, def: usize, r: LeafReach, out: &mut Vec<SignedScale>) {
         match r {
-            LeafReach::At(t, s) => out.push((t, s)),
+            LeafReach::At(t, s) => out.push((t, s, None)),
             LeafReach::Root(p, s) => {
-                out.extend(self.root_scale(def, p).into_iter().map(|(t, r)| (t, s * r)))
+                out.extend(self.root_scale(def, p).into_iter().map(|(t, r, d)| (t, s * r, d)))
             }
         }
     }
@@ -3340,7 +3340,7 @@ impl<'a> ScaleWalk<'a> {
             }
         }
         if !read || (consumed && !replaced) {
-            out.push((pending.at_root(), 1));
+            out.push((pending.at_root(), 1, Some(def)));
         }
         let mut distinct: Vec<SignedScale> = Vec::new();
         for t in out {
@@ -3546,15 +3546,20 @@ fn classify_kappa_params(
     stmts: &[Statement], n_eta: usize, kappa_names: &[String], consumers: &HashSet<String>,
 ) -> Vec<crate::types::EtaParamType> {
     let walk = ScaleWalk::new(stmts, consumers);
-    (0..kappa_names.len()).map(|k| walked_scale(&walk, n_eta + k).0).collect()
+    (0..kappa_names.len()).map(|k| walked_scale(&walk, n_eta + k).0 .0).collect()
 }
 
 /// The scale and sign ([`common_scale`]) of random effect `slot` over every
 /// definition that reads it: top level and inside `if` branches, with or
-/// without an `else`. A parser-internal readout mirror (`__ferx_ro_*`, a bare
-/// copy of an ETA) is not a parameterisation and is skipped; a readout may
-/// not read a kappa (#107), and a `__ferx_pktime_*` line is a bare `TIME`.
-fn walked_scale(walk: &ScaleWalk<'_>, slot: usize) -> (crate::types::EtaParamType, Option<i8>) {
+/// without an `else`. With them, the variables the walk took as its
+/// **parameters** (where a leaf ended at a root, deduplicated): the one set
+/// the type, the η sign and the fit-time factor sign all read (#3274 review r4).
+/// A parser-internal readout mirror (`__ferx_ro_*`, a bare copy of an ETA) is
+/// not a parameterisation and is skipped; a readout may not read a kappa
+/// (#107), and a `__ferx_pktime_*` line is a bare `TIME`.
+fn walked_scale(
+    walk: &ScaleWalk<'_>, slot: usize,
+) -> ((crate::types::EtaParamType, Option<i8>), Vec<String>) {
     let is_slot = |e: &Expression| matches!(e, Expression::Eta(i) if *i == slot);
     let mut seen = Vec::new();
     for def in 0..walk.assigns.len() {
@@ -3562,32 +3567,14 @@ fn walked_scale(walk: &ScaleWalk<'_>, slot: usize) -> (crate::types::EtaParamTyp
             walk.resolved_leaf_scales(def, &is_slot, &mut seen);
         }
     }
-    common_scale(&seen)
-}
-
-/// The upper-cased names that are parameters by use, as [`ScaleWalk::root_scale`]
-/// decides: every name in `consumers` (a consuming block reads it), and every
-/// assigned variable whose last definition no later statement reads ("with none it
-/// is a parameter too"). So a variable read only by `[derived]`, or by nothing, is
-/// one (#3274 review r3 finding 2).
-fn parameter_names(stmts: &[Statement], consumers: &HashSet<String>) -> HashSet<String> {
-    let walk = ScaleWalk::new(stmts, consumers);
-    let mut out = consumers.clone();
-    for (def, (var, _)) in walk.assigns.iter().enumerate() {
-        let is_var = |e: &Expression| matches!(e, Expression::Variable(n) if n == var);
-        let read_later = walk.assigns[def + 1..].iter().any(|(_, e)| {
-            let mut found = false;
-            visit_expr_nodes(e, &mut |n| found |= is_var(n));
-            found
-        });
-        // No "last definition" test: a statement that reads a later definition
-        // comes after this one too, so a name whose last definition is read is
-        // read after every earlier one (mutant H8, #3274 r3, was equivalent).
-        if !read_later {
-            out.insert(var.to_ascii_uppercase());
+    let mut params: Vec<String> = Vec::new();
+    for d in seen.iter().filter_map(|s| s.2) {
+        let var = walk.assigns[d].0;
+        if !params.iter().any(|p| p == var) {
+            params.push(var.to_owned());
         }
     }
-    out
+    (common_scale(&seen), params)
 }
 
 /// Every random effect's sign, by slot (the BSV ETAs, then the kappas;
@@ -3596,11 +3583,19 @@ fn parameter_names(stmts: &[Statement], consumers: &HashSet<String>) -> HashSet<
 /// type, which [`classify_indiv_params`] reads only from parameters assigned
 /// on every branch, this sees an `if` without an `else` too, so a `-η` there
 /// is a disagreement (#3274 review r1 finding 3).
+///
+/// With them, each slot's parameters ([`walked_scale`]), which the fit-time
+/// factor sign is measured on ([`IndivParamPartials::slot_parameters`]).
 fn classify_random_effect_signs(
     stmts: &[Statement], n_slots: usize, consumers: &HashSet<String>,
-) -> Vec<Option<i8>> {
+) -> (Vec<Option<i8>>, Vec<Vec<String>>) {
     let walk = ScaleWalk::new(stmts, consumers);
-    (0..n_slots).map(|slot| walked_scale(&walk, slot).1).collect()
+    (0..n_slots)
+        .map(|slot| {
+            let ((_, sign), params) = walked_scale(&walk, slot);
+            (sign, params)
+        })
+        .unzip()
 }
 
 /// Push the scale of every occurrence of `Eta(slot)` in `expr` onto `out`,
@@ -3642,11 +3637,14 @@ impl Pending {
     }
 }
 
-/// A random effect's scale and the sign it enters that scale with, `1` or `-1`
-/// (#3262): `exp(-η)` and `TV / exp(η)` are `(LogNormal, -1)`, `TV - η` is
-/// `(Additive, -1)`. The sign is relative to where the walk started, and means
-/// something only beside `LogNormal` or `Additive`.
-type SignedScale = (crate::types::EtaParamType, i8);
+/// A random effect's scale, the sign it enters that scale with, `1` or `-1`
+/// (#3262): `exp(-η)` and `TV / exp(η)` are `(LogNormal, -1, _)`, `TV - η` is
+/// `(Additive, -1, _)`, and the definition (an index into
+/// [`ScaleWalk::assigns`]) whose variable the walk took as the **parameter**,
+/// where the leaf ended at a root ([`Pending::at_root`]); `None` when it ended
+/// at a scale inside a statement. The sign is relative to where the walk
+/// started, and means something only beside `LogNormal` or `Additive`.
+type SignedScale = (crate::types::EtaParamType, i8, Option<usize>);
 
 /// Where a leaf's path ended: at a scale, or still open at the root of its
 /// assignment, for the caller to resolve by the variable's use. Each carries
@@ -5799,7 +5797,7 @@ pub fn parse_full_model_with(
     // Uses BSV-only eta names (no kappas).
     let (mut eta_param_info, theta_transform) =
         classify_indiv_params(&indiv_stmts, &theta_names, &eta_names_bsv, &param_consumers);
-    let random_effect_signs = classify_random_effect_signs(
+    let (random_effect_signs, slot_parameters) = classify_random_effect_signs(
         &indiv_stmts,
         eta_names_bsv.len() + kappa_names.len(),
         &param_consumers,
@@ -5818,7 +5816,7 @@ pub fn parse_full_model_with(
     // the statements rather than read off the labels above (#1669 review).
     indiv_param_partials.mu_ref_owners = mu_ref_owners;
     indiv_param_partials.mu_fold = mu_fold;
-    indiv_param_partials.parameter_names = parameter_names(&indiv_stmts, &param_consumers);
+    indiv_param_partials.slot_parameters = slot_parameters;
     indiv_param_partials.lognormal_eta_chain = Some(lognormal_eta_chain_exact(
         &indiv_stmts,
         &indiv_var_names,
@@ -33662,12 +33660,12 @@ pub struct IndivParamPartials {
     /// The mu lines and θ the covariance Hessian folds into η-space ([`MuFoldSpec`], #2982).
     /// Empty for hand-built fixtures, which then take no fold.
     pub(crate) mu_fold: MuFoldSpec,
-    /// The upper-cased names of the individual parameters that are **parameters** by
-    /// use, as [`ScaleWalk::root_scale`] decides: a variable a consuming block reads
-    /// ([`PARAM_CONSUMER_BLOCKS`]), or one no later statement reads. Read at fit time
-    /// by the factor sign of the parameter-scale correlation (#3262). Empty for
-    /// hand-built fixtures, which then measure no factor.
-    pub(crate) parameter_names: HashSet<String>,
+    /// Per random-effect slot (BSV ETAs, then kappas), the variables the scale walk
+    /// took as that slot's **parameters** (`walked_scale`): the same set its type
+    /// and η sign are read on. Read at fit time by the factor sign of the
+    /// parameter-scale correlation (#3262, #3274 review r4). Empty for hand-built
+    /// fixtures, which then measure no factor.
+    pub(crate) slot_parameters: Vec<Vec<String>>,
     /// The names a `[derived]` expression looks up at evaluation time (#2599),
     /// read through [`crate::CompiledModel::derived_reads`]. Parser bookkeeping
     /// kept here rather than on the public `DerivedExprSpec`, whose fields are
@@ -33704,7 +33702,7 @@ impl IndivParamPartials {
             nested_levels: None,
             mu_ref_owners: std::collections::BTreeMap::new(),
             mu_fold: MuFoldSpec::default(),
-            parameter_names: HashSet::new(),
+            slot_parameters: Vec::new(),
             derived_reads: Vec::new(),
             random_indiv_params: None,
         }
@@ -33777,7 +33775,7 @@ fn build_indiv_param_partials(
         nested_levels: None,
         mu_ref_owners: std::collections::BTreeMap::new(),
         mu_fold: MuFoldSpec::default(),
-        parameter_names: HashSet::new(),
+        slot_parameters: Vec::new(),
         derived_reads: Vec::new(),
         random_indiv_params: None,
     }

@@ -482,7 +482,7 @@ fn on_population(
 }
 
 /// #3274 review r1 finding 4, as decided in r2: the factor sign is the sign of
-/// each consumed log-normal parameter's value at the fitted θ, η = 0 and every
+/// each of the ETA's log-normal parameters' values (the walk's parameters) at the fitted θ, η = 0 and every
 /// subject's covariates, so a minus anywhere in the η-free factor (a θ, a
 /// literal, an intermediate, an `if` branch) flips the correlation, and a
 /// covariate that changes the sign on the data warns. The r2 regressions are
@@ -495,7 +495,9 @@ fn on_population(
 /// (`-1.5 + ETA_V`); decided at the first record whatever its value, or the
 /// `P ≠ 0` filter dropped (the "zero at the first record" rows); the subjects
 /// not all read ("WT − 70", WT constant per subject); `agreed_sign` replaced by
-/// the first record. The per-record covariates and the mixture classes have
+/// the first record; the parameter set not the walk's (the unread derived
+/// `K`, `THALF` rows, the condition-read row, P11 and P12, review r4). The
+/// per-record covariates and the mixture classes have
 /// their own tests below. `fit()` passes the fitted θ (`&result.params`) to
 /// `param_corrs`; every end-to-end fixture here runs at the initial θ.
 #[test]
@@ -504,9 +506,28 @@ fn the_factor_sign_is_measured_on_the_data() {
     let (ln_ln, flipped) = (0.238244262257, -0.238244262257);
     let not_one_sign = "the parameter of ETA_V is not of one sign";
     // (label, V lines, TH_WT init, corr, warning phrase or "", ETA_V factor)
-    let cases: [(&str, &str, f64, f64, &str, Option<i8>); 20] = [
-        // Review r3 finding 1: `V` is 0 at every subject's first observation
-        // (TIME 0.5), where `ln|V|` has no slope; it is decided at the next.
+    let cases: [(&str, &str, f64, f64, &str, Option<i8>); 25] = [
+        // Review r4 finding 1: an unread derived parameter is not the ETA's
+        // parameter (the walk stops at the consumed `CL`), so it is not measured.
+        ("K = CL / V, unread", "  V = -TVV * exp(ETA_V)\n  K = CL / V", 0.1, flipped, "", Some(-1)),
+        ("THALF, unread", "  V = -TVV * exp(ETA_V)\n  THALF = 0.693 * V / CL", 0.1, flipped, "", Some(-1)),
+        // Review r4 finding 2: read only in an inline-`if` condition, `X` is a
+        // parameter to the walk (a condition is no scale position).
+        (
+            "read only in a condition",
+            "  X = -TVV * exp(ETA_V)\n  V = if (X < 0) TVV else 2 * TVV",
+            0.1,
+            flipped,
+            "",
+            Some(-1),
+        ),
+        // Review r4 finding 3: a consumed V read by an unread V2 is still V's
+        // (P11); a reassigned variable nothing reads is a parameter (P12).
+        ("consumed V read by an unread V2", "  V = -TVV * exp(ETA_V)\n  V2 = V + 1", 0.1, flipped, "", Some(-1)),
+        ("a reassigned variable nothing reads", "  X = -TVV * exp(ETA_V)\n  X = X * 2\n  V = TVV", 0.1, flipped, "", Some(-1)),
+        // Review r3 finding 1: `V` is 0 at every subject's first two
+        // observations (TIME 0.5 and 1), where `ln|V|` has no slope; it is
+        // decided at the third.
         (
             "zero at the first record",
             "  V = TVV * max(TIME - 1, 0) * exp(ETA_V)",
@@ -587,6 +608,26 @@ fn the_factor_sign_is_measured_on_the_data() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Review r4 finding 4: one ETA on two parameters with opposite factor signs
+/// (`CL` positive, an unread `Q` negative) has no single factor sign either;
+/// the message names parameters as well as subjects and records.
+/// Dies under: a slot measured on its first parameter only.
+#[test]
+fn two_parameters_of_opposite_sign_have_no_single_sign() {
+    let (c, w, f) = on_data(
+        "  CL = TVCL * exp(ETA_CL)\n  Q = -TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)",
+        0.1,
+    );
+    assert_eq!(f[0], None, "{f:?}");
+    assert!((c - 0.25).abs() < 1e-15, "{c}");
+    assert_eq!(
+        w,
+        ["omega_param_corr: ETA_V × ETA_CL: the parameter of ETA_CL is not of one sign (its \
+          factor besides exp(η) is positive for some parameters, subjects or records and \
+          negative for others); falling back to eta-level correlation"]
+    );
 }
 
 /// Review r3 finding 4: each observation record's covariates are read, not

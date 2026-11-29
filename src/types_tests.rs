@@ -1468,7 +1468,8 @@ fn classify_warning_roundtrips_every_engine_message() {
         ),
         (
             "omega_param_corr: ETA_V × ETA_CL: the parameter of ETA_V is not of one sign (its \
-             factor besides exp(η) is positive in some cases, negative in others); falling \
+             factor besides exp(η) is positive for some parameters, subjects or records and \
+             negative for others); falling \
              back to eta-level correlation",
             Warning,
             "omega_structure",

@@ -5367,7 +5367,8 @@ pub struct CompiledModel {
     /// BSV ETAs (`eta_names`), then the kappas (`kappa_names`). `Some(1)` for
     /// `exp(η)` or `TV + η`, `Some(-1)` for `exp(-η)`, `TV / exp(η)` or `TV - η`,
     /// `None` when its uses disagree (`+η` in one parameter or `if` branch, `-η`
-    /// in another). Read **by use**, on the parameters a consuming block reads,
+    /// in another). Read **by use**, on the variables the scale walk takes as
+    /// the ETA's parameters (one a consuming block reads, or one nothing reads),
     /// as the ETA's type is (`MTT = TV * exp(η)` read only as `KTR = 4 / MTT` is
     /// `−`). Meaningful only beside a `LogNormal` or `Additive` type. The sign of
     /// the η-free factor (`-TV * exp(η)`) is measured at fit time instead, on the
@@ -9012,7 +9013,8 @@ pub struct FitResult {
     /// members' parameter values on the data (`a = 1` for an additive one).
     /// Eta-level `ω_ij/√(ω_ii·ω_jj)`, with a warning, for any other pair, an
     /// ETA that enters with both signs, or a log-normal parameter not of one
-    /// sign across the subjects. `None` when omega is diagonal (no
+    /// sign across its parameters, subjects, records and mixture classes.
+    /// `None` when omega is diagonal (no
     /// off-diagonals).
     #[serde(with = "crate::serde_nalgebra::option_dmatrix")]
     pub omega_param_corr: Option<DMatrix<f64>>,
