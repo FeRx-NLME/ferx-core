@@ -13089,3 +13089,127 @@ fn a_dose_only_iov_count_subject_gets_the_exact_outer_gradient() {
         assert!(worst < 1e-11, "interaction={interaction}: worst {worst:.2e}");
     }
 }
+
+// ---- an IOV subject with no observation labels reads κ = 0 everywhere (#3271) ----------
+
+/// [`tv_v_scale_subject`]'s design with `WT` fixed, doses labelled `0, 1, 2` (an occasion-0
+/// group exists) and **no** observation labels, observed at its own prediction, perturbed.
+fn unlabelled_obs_subject(model: &CompiledModel) -> Subject {
+    let times = [1.0, 4.0, 10.0, 13.0, 16.0, 22.0, 25.0, 28.0, 34.0];
+    let doses = (0..3).map(|i| DoseEvent::new(12.0 * i as f64, 100.0, 1, 0.0, false, 0.0));
+    let mut s = subject_shell(doses.collect(), &times);
+    s.covariates = HashMap::from([("WT".to_string(), 60.0)]);
+    s.dose_occasions = vec![0, 1, 2];
+    s.occasions.clear();
+    let preds = crate::pk::predict_iov(
+        model,
+        &s,
+        &model.default_params.theta,
+        &[0.1, -0.05],
+        &unlabelled_obs_kappas(),
+    );
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.12 * (1.7 * j as f64).sin())).collect();
+    s
+}
+
+fn unlabelled_obs_kappas() -> Vec<Vec<f64>> {
+    vec![vec![0.1, -0.05], vec![-0.08, 0.04], vec![0.05, 0.06]]
+}
+
+/// #3271: an unlabelled observation of an IOV subject gets κ = 0 in its structural
+/// parameters and its `[scaling]` divisor, on the closed form and the ODE engine: its
+/// prediction equals the same subject's with every observation labelled by a fresh
+/// occasion whose κ is zero. `V` carries `KAPPA_V`, so `obs_scale = V·WT/700` reads κ.
+///
+/// Regression: `fill_iov_record_params` / `fill_iov_record_table` mapping an unlabelled
+/// observation to occasion 0 gave it occasion 0's κ in its structure only.
+#[test]
+fn unlabelled_iov_observations_read_kappa_zero_on_both_engines() {
+    for ode in [false, true] {
+        let model = parse_model_string(&tv_v_scale_src(ode, true)).unwrap();
+        assert_eq!(model.ode_spec.is_some(), ode);
+        let s = unlabelled_obs_subject(&model);
+        let theta = &model.default_params.theta;
+        let kappas = unlabelled_obs_kappas();
+        let got = crate::pk::predict_iov(&model, &s, theta, &[0.1, -0.05], &kappas);
+        let mut labelled = s.clone();
+        labelled.occasions = vec![9; s.obs_times.len()];
+        let layout = crate::stats::stacked_layout::StackedLayout::of(&model, &labelled);
+        // Observation groups come first (`iov_occasion_groups`), then dose-only ones.
+        assert_eq!(layout.group_of(9), Some(0), "label 9 is the first group");
+        assert_eq!(layout.group_of(2), Some(3));
+        let k4: Vec<Vec<f64>> =
+            std::iter::once(vec![0.0, 0.0]).chain(kappas.iter().cloned()).collect();
+        let want = crate::pk::predict_iov(&model, &labelled, theta, &[0.1, -0.05], &k4);
+        // The straddle: occasion 0's κ moves the prediction, so reading it is visible.
+        let mut occ0 = labelled.clone();
+        occ0.occasions = vec![0; s.obs_times.len()];
+        let wrong = crate::pk::predict_iov(&model, &occ0, theta, &[0.1, -0.05], &kappas);
+        assert!(wrong.iter().zip(&want).all(|(a, b)| (a - b).abs() > 1e-3 * b.abs()));
+        // The closed form's cached-schedule path reads the record table
+        // (`fill_iov_record_table`) instead of per-record copies.
+        let mut paths = vec![got];
+        if !ode {
+            let schedule = crate::estimation::inner_optimizer::cacheable_schedule_iov(&model, &s)
+                .expect("the closed-form subject has a cacheable schedule");
+            let own = crate::stats::stacked_layout::StackedLayout::of(&model, &s);
+            paths.push(crate::pk::predict_iov_in(
+                &model,
+                &s,
+                &own,
+                theta,
+                &[0.1, -0.05],
+                &kappas,
+                &mut crate::pk::EventPkParams::default(),
+                Some(&schedule),
+            ));
+        }
+        assert_eq!(want.len(), s.obs_times.len());
+        assert!(paths.iter().all(|p| p.len() == want.len()), "every path predicts each obs");
+        for (j, (g, w)) in paths.iter().flatten().zip(want.iter().cycle()).enumerate() {
+            assert!(
+                g.is_finite() && (g - w).abs() <= 1e-12 * w.abs(),
+                "ode={ode} j={j}: {g} vs {w}"
+            );
+        }
+    }
+}
+
+/// #3271: the closed-form event recorder's plan of that subject (`record_analytic_events`,
+/// through `record_pk_inputs`) agrees with the reconverged FD of the value path.
+///
+/// Regression: `record_pk_inputs` mapping an unlabelled observation to occasion 0 gave the
+/// plan occasion 0's κ in the structure and scale the value path takes at κ = 0.
+#[test]
+fn unlabelled_iov_observations_match_reconverged_fd_on_the_closed_form() {
+    let model = parse_model_string(&tv_v_scale_src(false, true)).unwrap();
+    assert!(model.ode_spec.is_none());
+    let s = unlabelled_obs_subject(&model);
+    let worst = fd_oracle(&model, &s, true);
+    println!("#3271 closed form: adjoint vs reconverged FD {worst:.2e}");
+    // Measured 5.6e-12 on Linux aarch64 (glibc 2.41) and macOS arm64, the Richardson floor;
+    // ~10x headroom.
+    assert!(worst < 6e-11, "closed form: {worst:.2e}");
+}
+
+/// #3271: the ODE IOV recorder (`record_ode_iov`) declines that subject — `seed_iov_events`
+/// seeds only labelled observations — so its gradient is FD of the κ = 0 value path, which
+/// [`unlabelled_iov_observations_read_kappa_zero_on_both_engines`] pins. A plan that took it
+/// would need its own parity cell here.
+#[test]
+fn ode_iov_recorder_declines_an_unlabelled_observation_subject() {
+    let model = tight(parse_model_string(&tv_v_scale_src(true, true)).unwrap());
+    let s = unlabelled_obs_subject(&model);
+    let p = model.default_params.clone();
+    let stacked = ebe_for(&model, &s, &p, 1e-11, true);
+    let x = pack_params(&p);
+    let adj = subject_adjoint_packed_gradient(&model, &s, &p, &x, stacked.as_slice(), true);
+    assert!(adj.is_none(), "the ODE IOV plan must decline the unlabelled subject");
+    // The negative: the same subject with its observations labelled is served.
+    let mut labelled = s.clone();
+    labelled.occasions = vec![0, 0, 0, 1, 1, 1, 2, 2, 2];
+    let stacked = ebe_for(&model, &labelled, &p, 1e-11, true);
+    let adj = subject_adjoint_packed_gradient(&model, &labelled, &p, &x, stacked.as_slice(), true);
+    assert!(adj.is_some(), "the labelled subject must be served");
+}

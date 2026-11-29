@@ -422,7 +422,7 @@ fn fill_iov_record_params(
     inherit_parent_dose_attrs(model, subject, dose);
     obs.reserve_exact(subject.obs_times.len());
     for j in 0..subject.obs_times.len() {
-        let occ = subject.occasions.get(j).copied().unwrap_or(0);
+        let occ = obs_row_occasion(subject, j).unwrap_or(u32::MAX);
         push(obs, occ, subject.obs_cov(j), subject.param_time_obs(j));
     }
     pk_only.reserve_exact(subject.pk_only_times.len());
@@ -497,7 +497,7 @@ fn fill_iov_record_table(
         table[dose_ix[k] as usize].values[slot] = v;
     }
     for j in 0..subject.obs_times.len() {
-        let occ = subject.occasions.get(j).copied().unwrap_or(0);
+        let occ = obs_row_occasion(subject, j).unwrap_or(u32::MAX);
         push(table, &mut held, obs_ix, occ, subject.obs_cov(j), subject.param_time_obs(j));
     }
     for m in 0..subject.pk_only_times.len() {
@@ -941,6 +941,18 @@ pub(crate) fn pk_only_row_occasion(subject: &Subject, m: usize) -> Option<u32> {
     subject.pk_only_occasions.get(m).copied()
 }
 
+/// The occasion label for observation `j`'s `$PK` on the IOV path, or `None` (κ = 0) when
+/// the subject stores no observation labels, as for an unlabelled dose or pk-only row (#3271).
+/// Read by the structural parameters (`fill_iov_record_params`, `fill_iov_record_table`), the
+/// adjoint recorder's records (`record_pk_inputs`) and the reported parameter columns.
+/// `predict_iov`'s `[scaling]` and readout passes reach κ = 0 separately, through
+/// `subject.occasions.is_empty()`.
+/// NONMEM has no spelling of this row (every record carries `OCC`); the data reader labels
+/// every observation or none, so only a hand-built subject reaches `None` with groups present.
+pub(crate) fn obs_row_occasion(subject: &Subject, j: usize) -> Option<u32> {
+    subject.occasions.get(j).copied()
+}
+
 /// The occasion label for dose `d`'s `$PK` on the IOV path (#2065), read by
 /// [`predict_iov`] and both `sens/` walks: the dose's own label, or `None` (κ = 0) when
 /// `dose_occasions` is short (#1153).
@@ -1030,15 +1042,14 @@ fn reset_pk_inputs(subject: &Subject) -> impl Iterator<Item = PkInputs<'_>> {
 
 /// Every dose, observation and PK-only record of `subject`, in that order, as
 /// `(occasion label, covariate snapshot, parameter time)` — the records the closed-form
-/// recorder evaluates `$PK` over. An unlabelled dose/PK-only row is `u32::MAX`, an
-/// unlabelled observation 0.
+/// recorder evaluates `$PK` over. An unlabelled row of any kind is `u32::MAX` (κ = 0).
 pub(crate) fn record_pk_inputs(
     subject: &Subject,
 ) -> Vec<(u32, &std::collections::HashMap<String, f64>, f64)> {
     let dose_occ =
         (0..subject.doses.len()).map(|k| dose_row_occasion(subject, k).unwrap_or(u32::MAX));
     let obs_occ =
-        (0..subject.obs_times.len()).map(|j| subject.occasions.get(j).copied().unwrap_or(0));
+        (0..subject.obs_times.len()).map(|j| obs_row_occasion(subject, j).unwrap_or(u32::MAX));
     let pk_only_occ = (0..subject.pk_only_times.len())
         .map(|m| pk_only_row_occasion(subject, m).unwrap_or(u32::MAX));
     dose_occ

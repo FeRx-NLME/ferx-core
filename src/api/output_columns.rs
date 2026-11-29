@@ -125,7 +125,7 @@ pub(crate) fn compute_extra_output_columns(
             c
         };
         let per_obs_eta_full: Vec<Vec<f64>> = (0..n_obs)
-            .map(|j| combined_for(subject.occasions.get(j).copied().unwrap_or(0)))
+            .map(|j| combined_for(crate::pk::obs_row_occasion(subject, j).unwrap_or(u32::MAX)))
             .collect();
 
         // Per-dose absorption lag, each evaluated with that dose's occasion kappa
