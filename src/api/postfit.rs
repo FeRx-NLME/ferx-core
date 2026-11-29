@@ -326,7 +326,7 @@ pub(crate) fn kappa_signs(
 /// covariates at each of its observation records (its baseline covariates when
 /// it has none), in every mixture class. A slot's parameters are the scale
 /// walk's own (`IndivParamPartials::slot_parameters`, review r4), the set its
-/// type and η sign are read on. That is the sign of the
+/// η sign is read on, less dead code. That is the sign of the
 /// η-free factor `A` of `P = A·e^{±η}`, however it is spelled, from a negative
 /// θ or a covariate. "Log-normal on `P`" is the #1724 definition,
 /// `∂ log|P| / ∂η = ±1`, checked by central differences at η = 0 and η = 0.5
@@ -349,7 +349,8 @@ pub(crate) fn factor_signs(
         })
         .collect();
     // A slot with a parameter that is not evaluated (an `if`/`else` name read only
-    // by `[binary_model]` or `[markov_model]`, which `indiv_param_names` does not
+    // by `[binary_model]`, `[count_model]` or `[markov_model]`, which
+    // `indiv_param_names` does not
     // promote) cannot be measured: `None`, never a silent `+` (#3274 review r5).
     let unevaluated: Vec<bool> = (0..n_slots)
         .map(|k| {
@@ -580,9 +581,9 @@ pub(crate) fn compute_param_corr(
                         .collect();
                     warnings.push(format!(
                         "{warn_prefix}: {name_i} × {name_j}: {} no single parameter sign on \
-                         the data (its factor besides exp(η) differs in sign between its \
-                         parameters, subjects, records or mixture classes, or a parameter of \
-                         it is not evaluated); falling back to eta-level correlation",
+                         the data (the factor besides exp(η) differs in sign between \
+                         parameters, subjects, records or mixture classes, or a parameter is \
+                         not evaluated); falling back to eta-level correlation",
                         named_pair(&mixed, "has", "have"),
                     ));
                     eta_level(cov, w_ii, w_jj)

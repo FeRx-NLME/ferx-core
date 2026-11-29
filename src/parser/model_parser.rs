@@ -5820,8 +5820,10 @@ pub fn parse_full_model_with(
     indiv_param_partials.mu_ref_owners = mu_ref_owners;
     indiv_param_partials.mu_fold = mu_fold;
     // A walk parameter that is neither evaluated nor read by a consuming block is
-    // dead code (an `if` without `else` assigning a name nothing reads): it moves
-    // nothing, so it is not a parameter to measure (#3274 review r5).
+    // dead code (an `if`-assigned name nothing reads, with or without an `else`):
+    // it moves nothing, so its factor is not measured (#3274 review r5). The η
+    // sign still sees it, so a dead `-η` there reads as both signs, a loud
+    // fallback (review r6).
     indiv_param_partials.slot_parameters = slot_parameters
         .into_iter()
         .map(|names| {
@@ -33677,8 +33679,8 @@ pub struct IndivParamPartials {
     /// Empty for hand-built fixtures, which then take no fold.
     pub(crate) mu_fold: MuFoldSpec,
     /// Per random-effect slot (BSV ETAs, then kappas), the variables the scale walk
-    /// took as that slot's **parameters** (`walked_scale`): the same set its type
-    /// and η sign are read on. Read at fit time by the factor sign of the
+    /// took as that slot's **parameters** (`walked_scale`) that are evaluated or
+    /// read by a consuming block: the η sign's set, less dead code. Read at fit time by the factor sign of the
     /// parameter-scale correlation (#3262, #3274 review r4). Empty for hand-built
     /// fixtures, which then measure no factor.
     pub(crate) slot_parameters: Vec<Vec<String>>,

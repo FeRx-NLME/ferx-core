@@ -1468,9 +1468,9 @@ fn classify_warning_roundtrips_every_engine_message() {
         ),
         (
             "omega_param_corr: ETA_V × ETA_CL: ETA_V has no single parameter sign on the data \
-             (its factor besides exp(η) differs in sign between its parameters, subjects, \
-             records or mixture classes, or a parameter of it is not evaluated); falling back \
-             to eta-level correlation",
+             (the factor besides exp(η) differs in sign between parameters, subjects, records \
+             or mixture classes, or a parameter is not evaluated); falling back to eta-level \
+             correlation",
             Warning,
             "omega_structure",
         ),

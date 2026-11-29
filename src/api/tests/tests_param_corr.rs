@@ -660,8 +660,8 @@ fn two_parameters_of_opposite_sign_have_no_single_sign() {
     assert_eq!(
         w,
         ["omega_param_corr: ETA_V × ETA_CL: ETA_CL has no single parameter sign on the data \
-          (its factor besides exp(η) differs in sign between its parameters, subjects, records \
-          or mixture classes, or a parameter of it is not evaluated); falling back to eta-level \
+          (the factor besides exp(η) differs in sign between parameters, subjects, records or \
+          mixture classes, or a parameter is not evaluated); falling back to eta-level \
           correlation"]
     );
 }
@@ -730,10 +730,16 @@ fn every_mixture_class_is_read() {
 /// never a silent `+`. The control, the same `S` at top level, is measured
 /// (`−`): `−ω_ij/√(ω_ii(e^{ω_jj}−1))` = −0.240069316 with ETA_S log-normal on
 /// ω 0.16 and ETA_0 additive on ω 0.09.
-/// Dies under: an unevaluated parameter skipped (the slot then reads `+`).
+/// The lowercase twin pins the upper-cased consumer lookup of the parse-time
+/// filter (review r6). `[binary_model]` needs the `survival` feature, the only
+/// build in which this path exists (`[markov_model]` needs `markov`).
+/// Dies under: an unevaluated parameter skipped (the slot then reads `+`); the
+/// filter's consumer lookup not upper-cased (the lowercase `s` is then dropped
+/// as dead code and reads `+`).
+#[cfg(feature = "survival")]
 #[test]
 fn an_unevaluated_parameter_has_no_single_sign() {
-    let corr = |indiv: &str| {
+    let corr = |indiv: &str, slope: &str| {
         let src = format!(
             "[parameters]\n  theta TH0(0.0, -10.0, 10.0)\n  theta TVS(0.5, 0.0001, 10.0)\n  \
              theta TVCL(1.0, 0.01, 10.0)\n  theta TVV(10.0, 0.1, 100.0)\n  \
@@ -742,7 +748,7 @@ fn an_unevaluated_parameter_has_no_single_sign() {
              [individual_parameters]\n  CL = TVCL\n  V = TVV\n{indiv}\n\n\
              [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
              [error_model]\n  DV ~ proportional(EPS)\n\n\
-             [binary_model]\n  cmt   = 3\n  logit = B0 + S * TIME\n"
+             [binary_model]\n  cmt   = 3\n  logit = B0 + {slope} * TIME\n"
         );
         let m = crate::parser::model_parser::parse_full_model(&src)
             .unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"))
@@ -754,13 +760,21 @@ fn an_unevaluated_parameter_has_no_single_sign() {
         let (bsv, _) = crate::api::postfit::param_corrs(&m, &m.default_params, &pop, &mut w);
         (bsv.expect("a block reports a correlation")[(1, 0)], w)
     };
-    let (c, w) = corr(
-        "  B0 = TH0 + ETA_0\n  if (X > -1000) {\n    S = -TVS * exp(ETA_S)\n  } else {\n    \
-         S = -2 * TVS * exp(ETA_S)\n  }",
-    );
-    assert!((c - 0.25).abs() < 1e-15, "{c}");
-    assert!(w.len() == 1 && w[0].contains("ETA_S has no single parameter sign"), "{w:?}");
-    let (c, w) = corr("  B0 = TH0 + ETA_0\n  S = -TVS * exp(ETA_S)");
+    for name in ["S", "s"] {
+        let (c, w) = corr(
+            &format!(
+                "  B0 = TH0 + ETA_0\n  if (X > -1000) {{\n    {name} = -TVS * exp(ETA_S)\n  }} \
+                 else {{\n    {name} = -2 * TVS * exp(ETA_S)\n  }}"
+            ),
+            name,
+        );
+        assert!((c - 0.25).abs() < 1e-15, "{name}: {c}");
+        assert!(
+            w.len() == 1 && w[0].contains("ETA_S has no single parameter sign"),
+            "{name}: {w:?}"
+        );
+    }
+    let (c, w) = corr("  B0 = TH0 + ETA_0\n  S = -TVS * exp(ETA_S)", "S");
     assert!(w.is_empty(), "{w:?}");
     assert!((c + 0.240069316).abs() < 1e-9, "{c}");
 }
