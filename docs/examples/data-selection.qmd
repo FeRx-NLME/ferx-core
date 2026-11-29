@@ -60,7 +60,7 @@ The `[data_selection]` block accepts two optional directives:
 
 Only one of `ignore` / `accept` may be specified per model.
 
-The filter expression can reference any column in the dataset (`DV`, `TIME`, `OCC`, `CMT`, covariates, …). Dose rows (`EVID = 1`) are never dropped regardless of the filter, preserving dose history for all subjects.
+The filter expression can reference any column in the dataset (`DV`, `TIME`, `OCC`, `CMT`, covariates, …). Dose rows are filtered like any other row: a dose that matches an `ignore` clause (or fails an `accept` clause) is dropped and counted in the exclusion summary (`n_dose_excluded`, [details](../model-file/data-selection.qmd)). A subject left with observations but no dose is kept and warned about ("all dose records were excluded by [data_selection] but observations remain"), so write the rule to keep the dose rows it should not touch.
 
 ## Running the fit
 
