@@ -506,7 +506,18 @@ fn the_factor_sign_is_measured_on_the_data() {
     let (ln_ln, flipped) = (0.238244262257, -0.238244262257);
     let not_one_sign = "ETA_V has no single parameter sign";
     // (label, V lines, TH_WT init, corr, warning phrase or "", ETA_V factor)
-    let cases: [(&str, &str, f64, f64, &str, Option<i8>); 27] = [
+    let cases: [(&str, &str, f64, f64, &str, Option<i8>); 28] = [
+        // Review r5: a variable assigned in an `if` without an `else` that
+        // nothing reads is dead code, not an unevaluated parameter, so it does
+        // not stop the measurement. Dies under: the dead-code filter dropped.
+        (
+            "dead code in an if without else",
+            "  V = TVV * exp(ETA_V)\n  if (WT > 70) {\n    DBG = -TVV * exp(ETA_V)\n  }",
+            0.1,
+            ln_ln,
+            "",
+            Some(1),
+        ),
         // Review r5 finding 1: two parameters of one ETA reached through one
         // intermediate (`EV`, memoised once): both are the ETA's, `V` + and
         // the unread `Q` −. Dies under: the memo deduplicating on (type, sign)
