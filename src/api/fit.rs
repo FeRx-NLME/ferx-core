@@ -3454,7 +3454,7 @@ fn fit_inner(
         let source =
             ContributionSource::of(objective_stage, options, mixest_classes.is_some(), ofv_prior);
         let scorer = |i: usize, data: &Subject, s: &SubjectResult| {
-            contribution_terms(
+            let mut terms = contribution_terms(
                 model,
                 data,
                 &result.params,
@@ -3463,7 +3463,15 @@ fn fit_inner(
                 options.interaction,
                 result.kappas.get(i).map_or(&[][..], |k| k.as_slice()),
                 mixest_classes.as_ref().and_then(|m| m.get(i).copied()),
-            )
+            );
+            // The quadrature contribution is one term, which fails whole (#3195).
+            if let Some((n_agq, _)) = agq_term {
+                terms.push(crate::api::postfit::ContributionTerm {
+                    name: format!("quadrature marginal (n_agq = {n_agq})"),
+                    nll: s.ofv_contribution / 2.0,
+                });
+            }
+            terms
         };
         let msg = name_nonfinite_subjects(
             msg,

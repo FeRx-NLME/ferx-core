@@ -724,7 +724,7 @@ be named (#2267), with the first of these that applies:
 
 Under Laplace and adaptive quadrature (`n_agq > 1`, including an `agq_eval_only`
 readout) each contribution is the subject's own quadrature term, so they sum to the
-objective (#3149). Otherwise they are the post-hoc FOCE/FOCEI score at the EBEs,
+objective (#3149), and a named subject's one failed term is `quadrature marginal (n_agq = N)` (#3195). Otherwise they are the post-hoc FOCE/FOCEI score at the EBEs,
 and ferx classifies the objective by what was published rather than by the method
 name. FOCE, FOCEI, both Gauss–Newton methods, SAEM, IMP, IMPMAP and VI's
 `vi_final_ofv = laplace` all publish the sum of these same scores. The ones that
