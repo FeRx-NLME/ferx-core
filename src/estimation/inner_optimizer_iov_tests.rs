@@ -5735,13 +5735,14 @@ fn an_inert_subject_keeps_its_ebe_and_objective_under_a_solved_zero_start() {
     let zero = vec![0.0; cold.eta.len() + cold.kappas.iter().map(|k| k.len()).sum::<usize>()];
     let (solved, scans) = solve(Some(&zero), PrevEtas::Solved);
     assert_eq!(scans, 0, "a solved zero start does not");
-    let worst = cold
-        .eta
-        .iter()
-        .chain(cold.kappas.iter().flat_map(|k| k.iter()))
-        .zip(solved.eta.iter().chain(solved.kappas.iter().flat_map(|k| k.iter())))
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0, f64::max); // nan-ok: asserted finite on the next line
+    let flat = |r: &EbeResult| -> Vec<f64> {
+        r.eta.iter().chain(r.kappas.iter().flat_map(|k| k.iter())).copied().collect()
+    };
+    let (a, b) = (flat(&cold), flat(&solved));
+    assert!(
+        !cold.kappas.is_empty() && a.len() == b.len() && a.iter().chain(&b).all(|v| v.is_finite())
+    );
+    let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
     assert!(worst < 1e-12, "EBE differs by {worst:e}");
     assert!((cold.nll - solved.nll).abs() < 1e-12, "{} vs {}", cold.nll, solved.nll);
 }
