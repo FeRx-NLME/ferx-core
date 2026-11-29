@@ -28389,10 +28389,10 @@ fn walk_counted(src: &str) -> (Vec<crate::types::EtaParamType>, crate::types::Et
     let tn: Vec<String> = ["TVCL", "TVV"].iter().map(|s| s.to_string()).collect();
     let consumers: HashSet<String> = ["CL".to_string()].into();
     super::ROOT_SCALE_CALLS.with(|c| c.set(0));
-    let (infos, _, _) = classify_indiv_params(&stmts, &tn, &["ETA_CL".to_string()], &consumers);
+    let (infos, _) = classify_indiv_params(&stmts, &tn, &["ETA_CL".to_string()], &consumers);
     let kappa = classify_kappa_params(&stmts, 1, &["K".to_string()], &consumers);
     let calls = super::ROOT_SCALE_CALLS.with(|c| c.get());
-    (infos.iter().map(|i| i.param_type).collect(), kappa[0].0, calls)
+    (infos.iter().map(|i| i.param_type).collect(), kappa[0], calls)
 }
 
 /// A diamond of intermediates `depth` levels deep below the random effect `re`:
@@ -37029,6 +37029,20 @@ fn sign_rows() -> Vec<(&'static str, &'static str, crate::types::EtaParamType, O
             "  if (WT > 70) {\n    V = TVV * exp(ETA_V)\n  } else {\n    V = TVV / exp(ETA_V)\n  }",
             LogNormal,
             None,
+        ),
+        // #3274 review r1 finding 3: an `if` without an `else` is a use too
+        // (its type is not, so the type stays the top-level one).
+        (
+            "if without else, opposite sign",
+            "  V = TVV * exp(ETA_V)\n  if (WT > 70) {\n    V = TVV * exp(-ETA_V)\n  }",
+            LogNormal,
+            None,
+        ),
+        (
+            "if without else, same sign",
+            "  V = TVV * exp(ETA_V)\n  if (WT > 70) {\n    V = 2 * TVV * exp(ETA_V)\n  }",
+            LogNormal,
+            Some(1),
         ),
         // Audit row 4: the sign is merged across every use of the ETA.
         (

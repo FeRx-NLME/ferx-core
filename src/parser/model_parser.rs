@@ -2794,14 +2794,11 @@ fn indiv_var_deps(
 /// transform, and their non-additive answers stand (a hand-written
 /// `1/(1 + exp(-(TH + ETA)))` is logit, though the walk would see `exp`).
 ///
-/// The third element is each BSV ETA's sign, parallel to `eta_names`: the one
-/// every entry for it agrees on, else `None` ([`agreed_sign`], #3262).
-///
 /// Note: new metadata types (`EtaParamInfo`, `ThetaTransform`, `SigmaType`) are not yet
 /// written to the fit YAML — `io/output.rs` will be updated alongside ferx#53.
 fn classify_indiv_params(
     stmts: &[Statement], theta_names: &[String], eta_names: &[String], consumers: &HashSet<String>,
-) -> (Vec<crate::types::EtaParamInfo>, Vec<crate::types::ThetaTransform>, Vec<Option<i8>>) {
+) -> (Vec<crate::types::EtaParamInfo>, Vec<crate::types::ThetaTransform>) {
     use crate::types::{EtaParamInfo, ThetaTransform};
 
     // `eta_names` is the BSV ηs, so its length is `classify_expr`'s `n_bsv`. Here that
@@ -2811,7 +2808,6 @@ fn classify_indiv_params(
     let n_theta = theta_names.len();
     let mut theta_transform = vec![ThetaTransform::Identity; n_theta];
     let mut eta_infos: Vec<EtaParamInfo> = Vec::new();
-    let mut eta_signs: Vec<Vec<Option<i8>>> = vec![Vec::new(); eta_names.len()];
     let walk = ScaleWalk::new(stmts, consumers);
     let cx = EtaScaleCx { theta_names, eta_names, walk: &walk };
 
@@ -2839,7 +2835,6 @@ fn classify_indiv_params(
                     &cx,
                     &mut theta_transform,
                     &mut eta_infos,
-                    &mut eta_signs,
                 );
             }
             Statement::If { .. } => {
@@ -2870,7 +2865,6 @@ fn classify_indiv_params(
                             &cx,
                             &mut theta_transform,
                             &mut eta_infos,
-                            &mut eta_signs,
                         );
                     }
                     // if_branch_exprs returns None when a branch omits the param
@@ -2881,8 +2875,7 @@ fn classify_indiv_params(
         }
     }
 
-    let eta_signs = eta_signs.into_iter().map(|uses| agreed_sign(uses.into_iter())).collect();
-    (eta_infos, theta_transform, eta_signs)
+    (eta_infos, theta_transform)
 }
 
 /// Withdraw a scale label whose random effect enters its scale with a constant coefficient
@@ -3053,13 +3046,10 @@ struct EtaScaleCx<'a> {
 /// (`ECL = TVCL + ETA_CL`, `CL = exp(ECL)` is log-normal). Every other ETA —
 /// all of them when no pattern matched, or one beside the pattern's — gets its
 /// positional scale and no linked θ (#1656).
-///
-/// Each entry's sign goes to `eta_signs[eta]`, one per entry, for
-/// [`classify_indiv_params`] to merge across uses (#3262).
 fn emit_eta_infos(
     param_name: &str, exprs: &[&Expression], class: Option<ExprClass>, cx: &EtaScaleCx<'_>,
     theta_transform: &mut Vec<crate::types::ThetaTransform>,
-    eta_infos: &mut Vec<crate::types::EtaParamInfo>, eta_signs: &mut [Vec<Option<i8>>],
+    eta_infos: &mut Vec<crate::types::EtaParamInfo>,
 ) {
     use crate::types::EtaParamType;
     let scale = |ei: usize| {
@@ -3074,18 +3064,12 @@ fn emit_eta_infos(
                 None => seen.push((EtaParamType::Custom, 1)),
             }
         }
-        common_scale(&seen)
+        common_scale(&seen).0
     };
     let pattern_eta = class.as_ref().map(|c| c.eta_idx);
     if let Some(mut c) = class {
-        // Walked once: its type may replace the pattern's, and its sign is the
-        // entry's. `apply_class` pushes an entry exactly when the index is in range.
-        let walked = (c.eta_idx < cx.eta_names.len()).then(|| scale(c.eta_idx));
-        if let Some((_, sign)) = walked {
-            eta_signs[c.eta_idx].push(sign);
-        }
-        if let (EtaParamType::Additive, Some((t, _))) = (c.param_type, walked) {
-            c.param_type = t;
+        if c.param_type == EtaParamType::Additive && c.eta_idx < cx.eta_names.len() {
+            c.param_type = scale(c.eta_idx);
             // Resolved by use to another scale: the pattern's θ is the anchor of
             // the intermediate, not of the parameter, and its (Identity)
             // transform would contradict the same model written inline
@@ -3095,13 +3079,13 @@ fn emit_eta_infos(
                 c.theta_idx = None;
                 c.theta_transform = None;
             }
-        } else if let (EtaParamType::LogNormal, Some((t, _))) = (c.param_type, walked) {
+        } else if c.param_type == EtaParamType::LogNormal && c.eta_idx < cx.eta_names.len() {
             // A log-normal pattern is resolved by use too: `VI = TVV *
             // exp(ETA_V)` matches it, and `V = VI^0.5` makes it custom (#1714).
             // On a change the θ is the intermediate's anchor and is dropped, but
             // the transform stays: a `Log` from `exp(TH + ETA)` is θ's own scale,
             // and how θ is reported does not depend on the ETA's label.
-            c.param_type = t;
+            c.param_type = scale(c.eta_idx);
             if c.param_type != EtaParamType::LogNormal {
                 // `apply_class` sets a transform only beside a linked θ.
                 if let (Some(ti), Some(tt)) = (c.theta_idx, c.theta_transform) {
@@ -3119,11 +3103,9 @@ fn emit_eta_infos(
         }
     }
     for ei in etas {
-        let (param_type, sign) = scale(ei);
-        eta_signs[ei].push(sign);
         eta_infos.push(crate::types::EtaParamInfo {
             eta_name: cx.eta_names[ei].clone(),
-            param_type,
+            param_type: scale(ei),
             linked_theta: None,
             individual_param_name: param_name.to_owned(),
         });
@@ -3559,27 +3541,41 @@ fn is_mixture_class_variance_line(line: &str) -> bool {
 /// those statements with the same walk (#1659 review).
 ///
 /// A kappa referenced in several places takes their common type; any
-/// disagreement, and a kappa nothing reads, is `Custom`. Its sign is the one
-/// every reference agrees on, else `None` (#3262).
+/// disagreement, and a kappa nothing reads, is `Custom`.
 fn classify_kappa_params(
     stmts: &[Statement], n_eta: usize, kappa_names: &[String], consumers: &HashSet<String>,
-) -> Vec<(crate::types::EtaParamType, Option<i8>)> {
-    // Every assignment, top level and inside `if` branches. No synthetic-parameter
-    // skip, unlike `classify_indiv_params`: a readout may not read a kappa (#107),
-    // so no `__ferx_ro_*` mirror holds one, and a `__ferx_pktime_*` line is a bare
-    // `TIME`.
+) -> Vec<crate::types::EtaParamType> {
     let walk = ScaleWalk::new(stmts, consumers);
-    (0..kappa_names.len())
-        .map(|k| {
-            let slot = n_eta + k;
-            let is_kappa = |e: &Expression| matches!(e, Expression::Eta(i) if *i == slot);
-            let mut seen = Vec::new();
-            for def in 0..walk.assigns.len() {
-                walk.resolved_leaf_scales(def, &is_kappa, &mut seen);
-            }
-            common_scale(&seen)
-        })
-        .collect()
+    (0..kappa_names.len()).map(|k| walked_scale(&walk, n_eta + k).0).collect()
+}
+
+/// The scale and sign ([`common_scale`]) of random effect `slot` over every
+/// definition that reads it: top level and inside `if` branches, with or
+/// without an `else`. A parser-internal readout mirror (`__ferx_ro_*`, a bare
+/// copy of an ETA) is not a parameterisation and is skipped; a readout may
+/// not read a kappa (#107), and a `__ferx_pktime_*` line is a bare `TIME`.
+fn walked_scale(walk: &ScaleWalk<'_>, slot: usize) -> (crate::types::EtaParamType, Option<i8>) {
+    let is_slot = |e: &Expression| matches!(e, Expression::Eta(i) if *i == slot);
+    let mut seen = Vec::new();
+    for def in 0..walk.assigns.len() {
+        if !is_synthetic_readout_param(walk.assigns[def].0) {
+            walk.resolved_leaf_scales(def, &is_slot, &mut seen);
+        }
+    }
+    common_scale(&seen)
+}
+
+/// Every random effect's sign, by slot (the BSV ETAs, then the kappas;
+/// [`crate::types::CompiledModel::random_effect_signs`], #3262): the one every
+/// definition that reads it agrees on ([`walked_scale`]). Unlike the ETA's
+/// type, which [`classify_indiv_params`] reads only from parameters assigned
+/// on every branch, this sees an `if` without an `else` too, so a `-η` there
+/// is a disagreement (#3274 review r1 finding 3).
+fn classify_random_effect_signs(
+    stmts: &[Statement], n_slots: usize, consumers: &HashSet<String>,
+) -> Vec<Option<i8>> {
+    let walk = ScaleWalk::new(stmts, consumers);
+    (0..n_slots).map(|slot| walked_scale(&walk, slot).1).collect()
 }
 
 /// Push the scale of every occurrence of `Eta(slot)` in `expr` onto `out`,
@@ -4625,10 +4621,8 @@ pub fn parse_full_model_with(
     // The stop set is the blocks that consume a parameter (#1662), not the
     // tier-2 `downstream_refs` above: `[derived]` only reports a value.
     let param_consumers = identifiers_of_blocks(&extracted, PARAM_CONSUMER_BLOCKS);
-    let (mut kappa_param_types, kappa_signs): (Vec<_>, Vec<_>) =
-        classify_kappa_params(&indiv_stmts, n_eta, &kappa_names, &param_consumers)
-            .into_iter()
-            .unzip();
+    let mut kappa_param_types =
+        classify_kappa_params(&indiv_stmts, n_eta, &kappa_names, &param_consumers);
     if !weighted_kappa_slots.is_empty() {
         // A weighted kappa outside `[individual_parameters]` would read as the
         // *unweighted* κ — a plausible wrong answer rather than an error, which
@@ -5778,9 +5772,13 @@ pub fn parse_full_model_with(
 
     // Classify [individual_parameters] expressions for the R metadata layer.
     // Uses BSV-only eta names (no kappas).
-    let (mut eta_param_info, theta_transform, mut random_effect_signs) =
+    let (mut eta_param_info, theta_transform) =
         classify_indiv_params(&indiv_stmts, &theta_names, &eta_names_bsv, &param_consumers);
-    random_effect_signs.extend(kappa_signs);
+    let random_effect_signs = classify_random_effect_signs(
+        &indiv_stmts,
+        eta_names_bsv.len() + kappa_names.len(),
+        &param_consumers,
+    );
     withdraw_multiplied_scales(
         &indiv_param_partials,
         &indiv_stmts,
