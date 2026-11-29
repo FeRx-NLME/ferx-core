@@ -5363,6 +5363,15 @@ pub struct CompiledModel {
     /// assignment, `Custom` otherwise (or when its uses disagree). Never
     /// `LogitProbability`. Forwarded into `FitResult`.
     pub kappa_param_types: Vec<EtaParamType>,
+    /// The sign each random effect enters its scale with (#3262): `Some(1)` for
+    /// `exp(η)` or `TV + η`, `Some(-1)` for `exp(-η)`, `TV / exp(η)` or `TV - η`,
+    /// `None` when its uses disagree (`+η` in one parameter or `if` arm, `-η` in
+    /// another). Indexed by slot: the BSV ETAs (`eta_names`), then the kappas
+    /// (`kappa_names`). Meaningful only beside a `LogNormal` or `Additive` type.
+    /// The sign of an η-free factor (`-(TV * exp(η))`) is not tracked.
+    /// `omega_param_corr` and `omega_iov_param_corr` use it: their closed forms
+    /// read `s_i·s_j·ω_ij`.
+    pub random_effect_signs: Vec<Option<i8>>,
     /// Per-theta transformation: `theta_transform[i]` describes whether theta i
     /// is used on the natural (Identity), log, or logit scale. Length == n_theta.
     pub theta_transform: Vec<ThetaTransform>,
@@ -8312,6 +8321,9 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
     {
         (WarningSeverity::Warning, WarningCode::DataQuality)
     } else if lower.contains("not both log-normal")
+        // An ETA with no single sign (#3262).
+        || lower.contains("enters with both signs")
+        || lower.contains("enter with both signs")
         // The pre-#3249 wording, still in warnings saved by earlier fits.
         || lower.contains("mixed lognormal")
         || lower.contains("mixed log-normal")

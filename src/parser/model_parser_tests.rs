@@ -28389,10 +28389,10 @@ fn walk_counted(src: &str) -> (Vec<crate::types::EtaParamType>, crate::types::Et
     let tn: Vec<String> = ["TVCL", "TVV"].iter().map(|s| s.to_string()).collect();
     let consumers: HashSet<String> = ["CL".to_string()].into();
     super::ROOT_SCALE_CALLS.with(|c| c.set(0));
-    let (infos, _) = classify_indiv_params(&stmts, &tn, &["ETA_CL".to_string()], &consumers);
+    let (infos, _, _) = classify_indiv_params(&stmts, &tn, &["ETA_CL".to_string()], &consumers);
     let kappa = classify_kappa_params(&stmts, 1, &["K".to_string()], &consumers);
     let calls = super::ROOT_SCALE_CALLS.with(|c| c.get());
-    (infos.iter().map(|i| i.param_type).collect(), kappa[0], calls)
+    (infos.iter().map(|i| i.param_type).collect(), kappa[0].0, calls)
 }
 
 /// A diamond of intermediates `depth` levels deep below the random effect `re`:
@@ -36962,4 +36962,196 @@ fn prediction_has_kink_flags_an_eta_or_state_branch_on_the_prediction_path() {
         }
     }
     assert!(wrong.is_empty(), "rows the flag got wrong: {wrong:#?}");
+}
+
+// ── #3262: the sign a random effect enters its scale with ──────────────────
+
+/// `(ETA_V's type, its sign)` in `eta_scale_model(indiv)`, with `CL` log-normal
+/// on `ETA_CL` prepended when `indiv` does not assign it, and the model.
+fn eta_v_sign(indiv: &str) -> (Option<crate::types::EtaParamType>, Option<i8>, CompiledModel) {
+    let indiv = if indiv.contains("CL =") {
+        indiv.to_string()
+    } else {
+        format!("  CL = TVCL * exp(ETA_CL)\n{indiv}")
+    };
+    let m = eta_scale_model(&indiv, "");
+    let k = m.eta_names.iter().position(|n| n == "ETA_V").expect("ETA_V declared");
+    (crate::io::output::eta_type(&m.eta_param_info, "ETA_V"), m.random_effect_signs[k], m)
+}
+
+/// The sign rows of #3262: `(label, [individual_parameters], type, sign)`.
+fn sign_rows() -> Vec<(&'static str, &'static str, crate::types::EtaParamType, Option<i8>)> {
+    use crate::types::EtaParamType::{Additive, LogNormal};
+    vec![
+        ("plain exp", "  V = TVV * exp(ETA_V)", LogNormal, Some(1)),
+        ("negated inside exp", "  V = TVV * exp(-ETA_V)", LogNormal, Some(-1)),
+        ("divided by exp", "  V = TVV / exp(ETA_V)", LogNormal, Some(-1)),
+        ("double flip: / and unary minus", "  V = TVV / exp(-ETA_V)", LogNormal, Some(1)),
+        ("subtracted inside exp", "  V = exp(TVV - ETA_V)", LogNormal, Some(-1)),
+        ("added inside exp", "  V = exp(TVV + ETA_V)", LogNormal, Some(1)),
+        // The sign of the η-free factor `A` is out of scope (#3262): η's own
+        // sign is +, as `∂ log|V|/∂η` is.
+        ("negated product (sign of A)", "  V = -(TVV * exp(ETA_V))", LogNormal, Some(1)),
+        ("negated exp factor (sign of A)", "  V = TVV * -exp(ETA_V)", LogNormal, Some(1)),
+        ("added", "  V = TVV + ETA_V", Additive, Some(1)),
+        ("subtracted", "  V = TVV - ETA_V", Additive, Some(-1)),
+        ("double flip: two subtractions", "  V = TVV - (TH_WT - ETA_V)", Additive, Some(1)),
+        ("unary minus in a sum", "  V = TVV + -ETA_V", Additive, Some(-1)),
+        ("leading unary minus", "  V = -ETA_V + TVV", Additive, Some(-1)),
+        ("negated alias", "  E = -ETA_V\n  V = TVV * exp(E)", LogNormal, Some(-1)),
+        ("alias negated at its use", "  E = ETA_V\n  V = TVV * exp(-E)", LogNormal, Some(-1)),
+        ("negated alias divided", "  E = -ETA_V\n  V = TVV / exp(E)", LogNormal, Some(1)),
+        // A pattern (`TV * exp(η)`, `TV + η`) on an intermediate the parameter
+        // reads negated: the pattern ETA's sign comes from the walk too.
+        (
+            "log-normal pattern divided into",
+            "  VI = TVV * exp(ETA_V)\n  V = TVCL / VI",
+            LogNormal,
+            Some(-1),
+        ),
+        ("additive pattern subtracted", "  E = TVV + ETA_V\n  V = TH_WT - E", Additive, Some(-1)),
+        // Audit row 3: the memo of `E`'s scale is relative to `E`, so its two
+        // leaves (+ and −) each multiply it by their own sign.
+        (
+            "alias with both signs",
+            "  E = if (WT > 70) ETA_V else -ETA_V\n  V = TVV * exp(E)",
+            LogNormal,
+            None,
+        ),
+        (
+            "inline if, both signs",
+            "  V = if (WT > 70) TVV * exp(ETA_V) else TVV * exp(-ETA_V)",
+            LogNormal,
+            None,
+        ),
+        (
+            "statement if, both signs",
+            "  if (WT > 70) {\n    V = TVV * exp(ETA_V)\n  } else {\n    V = TVV / exp(ETA_V)\n  }",
+            LogNormal,
+            None,
+        ),
+        // Audit row 4: the sign is merged across every use of the ETA.
+        (
+            "two parameters, opposite signs",
+            "  CL = TVCL * exp(ETA_CL)\n  Q = TVCL * exp(-ETA_V)\n  V = TVV * exp(ETA_V)",
+            LogNormal,
+            None,
+        ),
+        (
+            "two parameters, one sign",
+            "  CL = TVCL * exp(ETA_CL)\n  Q = TVCL / exp(ETA_V)\n  V = TVV * exp(-ETA_V)",
+            LogNormal,
+            Some(-1),
+        ),
+    ]
+}
+
+/// #3262: the scale fold carries η's sign. Unary minus and the right operand
+/// of `-` flip it in a sum, the right operand of `/` flips it in a product,
+/// and the type is unchanged (CV% does not depend on the sign, #1724).
+/// Dies under: each flip rule removed in turn (the `exp(-η)`, `/ exp`,
+/// `TVV - η`, `exp(TVV - η)` rows); a flip applied in the wrong state (the
+/// sign-of-A rows); the leaf's sign not applied to an alias's scale (the alias
+/// rows); a memo holding absolute signs ("alias with both signs");
+/// `common_scale` taking the first leaf's sign (the `if` rows); the per-use
+/// signs not merged (the two-parameter rows).
+#[test]
+fn the_scale_fold_carries_the_eta_sign() {
+    let mut wrong = Vec::new();
+    for (label, indiv, want_t, want_s) in sign_rows() {
+        let (t, s, _) = eta_v_sign(indiv);
+        if (t, s) != (Some(want_t), want_s) {
+            wrong.push(format!("{label}: {t:?} {s:?}, want {want_t:?} {want_s:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #3262 P2: the fold's sign is the sign of the measured coefficient, `∂P/∂η`
+/// for `Additive` and `∂ log|P|/∂η` for `LogNormal`, by central differences of
+/// `V` on the value path at three ETA_V values (and both `WT` sides of an
+/// `if`). A row with no sign is skipped. An independent oracle: the fold is
+/// syntactic, the value path evaluates the model.
+/// Dies under: the fold and the value path disagreeing on any row.
+#[test]
+fn the_folded_sign_is_the_sign_of_the_measured_coefficient() {
+    use crate::types::EtaParamType::LogNormal;
+    let mut wrong = Vec::new();
+    for (label, indiv, want_t, want_s) in sign_rows() {
+        let Some(want_s) = want_s else { continue };
+        let (_, _, m) = eta_v_sign(indiv);
+        let k = m.eta_names.iter().position(|n| n == "ETA_V").unwrap();
+        let n_axes = m.n_eta + m.n_kappa;
+        for wt in [60.0, 80.0] {
+            let cov: HashMap<String, f64> = [("WT".to_string(), wt)].into();
+            for e0 in [-0.3, 0.0, 0.4] {
+                let v_at = |e: f64| {
+                    let mut eta = vec![0.05; n_axes];
+                    eta[k] = e;
+                    let map =
+                        m.indiv_param_value_map(&m.default_params.theta, &eta, &cov, 0.0, None);
+                    let v = map["V"];
+                    if want_t == LogNormal {
+                        v.abs().ln()
+                    } else {
+                        v
+                    }
+                };
+                let h = 1e-5;
+                let d = (v_at(e0 + h) - v_at(e0 - h)) / (2.0 * h);
+                assert!(d.is_finite(), "{label}: {d}");
+                if (d - f64::from(want_s)).abs() > 1e-6 {
+                    wrong.push(format!("{label} (WT {wt}, η {e0}): measured {d}, fold {want_s}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #3262 audit row 8: a kappa carries its sign the same way, on its own slot
+/// after the BSV ETAs (`random_effect_signs[n_eta + k]`).
+/// Dies under: the kappa signs not appended (a short vector), appended in
+/// place of the ETAs', or the fold's sign dropped for a kappa.
+#[test]
+fn a_kappa_carries_its_sign() {
+    use crate::types::EtaParamType::LogNormal;
+    let cases = [
+        ("subtracted inside exp", "  V = TVV * exp(ETA_V - K)", Some(-1)),
+        ("added inside exp", "  V = TVV * exp(ETA_V + K)", Some(1)),
+        ("two uses, both signs", "  V = TVV * exp(ETA_V + K)\n  Q = TVV * exp(-K)", None),
+    ];
+    for (label, line, want) in cases {
+        let m = eta_scale_model(&format!("  CL = TVCL * exp(ETA_CL)\n{line}"), "");
+        assert_eq!(m.random_effect_signs.len(), m.n_eta + m.n_kappa, "{label}");
+        assert_eq!(m.kappa_param_types, [LogNormal], "{label}");
+        assert_eq!(m.random_effect_signs[m.n_eta], want, "{label}: kappa");
+        assert_eq!(m.random_effect_signs[..m.n_eta], [Some(1), Some(1)], "{label}: ETAs");
+    }
+}
+
+/// #3262 P3: none of the negated forms is mu-referenced, so SAEM, IMP and
+/// Bayes never read them as `θ + η` and need no sign. The plain forms are, as
+/// the control. Pins step 1 of the plan.
+/// Dies under: `find_exp_eta_in_mul` taking `exp(η1 - η2)` or `exp(-η)` like
+/// `exp(η1 + η2)`, or the product walk entering `/`; `detect_pattern` taking
+/// `θ - η` like `θ + η`.
+#[test]
+fn negated_etas_are_not_mu_referenced() {
+    let (th, et) = (&["TVV"][..], &["ETA_V", "K"][..]);
+    let negated = [
+        "V = TVV * exp(-ETA_V)",
+        "V = TVV / exp(ETA_V)",
+        "V = exp(TVV - ETA_V)",
+        "V = TVV - ETA_V",
+        "V = TVV * exp(ETA_V - K)",
+        "V = TVV * exp(K - ETA_V)",
+    ];
+    for src in negated {
+        assert!(!detect_plain(src, th, et).contains_key("ETA_V"), "{src}");
+    }
+    let plain = ["V = TVV * exp(ETA_V)", "V = TVV + ETA_V", "V = TVV * exp(ETA_V + K)"];
+    for src in plain {
+        assert!(detect_plain(src, th, et).contains_key("ETA_V"), "control: {src}");
+    }
 }

@@ -247,6 +247,24 @@ pub(crate) fn eta_types(model: &CompiledModel, eta_names: &[String]) -> Vec<Opti
     eta_names.iter().map(|name| crate::io::output::eta_type(&model.eta_param_info, name)).collect()
 }
 
+/// Each BSV ETA's sign ([`CompiledModel::random_effect_signs`], #3262), by name.
+pub(crate) fn eta_signs(model: &CompiledModel, eta_names: &[String]) -> Vec<Option<i8>> {
+    eta_names
+        .iter()
+        .map(|name| {
+            let k = model.eta_names.iter().position(|n| n == name)?;
+            model.random_effect_signs.get(k).copied().flatten()
+        })
+        .collect()
+}
+
+/// Each kappa's sign, parallel to `kappa_names` (#3262).
+pub(crate) fn kappa_signs(model: &CompiledModel) -> Vec<Option<i8>> {
+    (0..model.kappa_names.len())
+        .map(|k| model.random_effect_signs.get(model.eta_names.len() + k).copied().flatten())
+        .collect()
+}
+
 /// ETA `k`'s type name for the eta-level warning (`unknown` when untyped).
 fn named_scale(types: &[Option<EtaParamType>], k: usize) -> &'static str {
     types.get(k).copied().flatten().map_or("unknown", crate::io::fitrx::eta_param_type_to_str)
@@ -289,11 +307,17 @@ fn ln_add(cov: f64, w_ii: f64, w_jj: f64) -> f64 {
 ///   eta-level, with a warning naming both types. No closed form exists
 ///   (for logit the value depends on the typical value).
 ///
+/// The closed forms read `s_i·s_j·ω_ij`, with `s` each ETA's sign (`signs`,
+/// parallel to `types`; #3262): `exp(-η)` and `TV - η` are `e^{−η}` and `−η`,
+/// whose covariance with the other factor flips. An ETA with no single sign
+/// (`None`: `+η` in one use, `-η` in another) falls back to eta-level with a
+/// warning naming it. The type is checked first, so a pair has one reason.
+///
 /// Returns `None` when the matrix is diagonal (no off-diagonals above
 /// `OFFDIAG_EPS`).
 pub(crate) fn compute_param_corr(
-    omega: &DMatrix<f64>, types: &[Option<EtaParamType>], names: &[String], warn_prefix: &str,
-    warnings: &mut Vec<String>,
+    omega: &DMatrix<f64>, types: &[Option<EtaParamType>], signs: &[Option<i8>], names: &[String],
+    warn_prefix: &str, warnings: &mut Vec<String>,
 ) -> Option<DMatrix<f64>> {
     use EtaParamType::{Additive, LogNormal};
     let n = omega.nrows();
@@ -311,6 +335,7 @@ pub(crate) fn compute_param_corr(
         names.len(),
         n,
     );
+    debug_assert_eq!(signs.len(), n, "signs must be parallel to omega diagonal");
     let has_offdiag = (0..n).any(|i| (0..i).any(|j| omega[(i, j)].abs() > OFFDIAG_EPS));
     if !has_offdiag {
         return None;
@@ -324,7 +349,32 @@ pub(crate) fn compute_param_corr(
             }
             let w_ii = omega[(i, i)];
             let w_jj = omega[(j, j)];
-            let c = match (types.get(i).copied().flatten(), types.get(j).copied().flatten()) {
+            let name_i = names.get(i).map(|s| s.as_str()).unwrap_or("?");
+            let name_j = names.get(j).map(|s| s.as_str()).unwrap_or("?");
+            let (t_i, t_j) = (types.get(i).copied().flatten(), types.get(j).copied().flatten());
+            let closed = |t| matches!(t, Some(LogNormal | Additive));
+            let (s_i, s_j) = (signs.get(i).copied().flatten(), signs.get(j).copied().flatten());
+            let cov = match (s_i, s_j) {
+                (Some(a), Some(b)) => f64::from(a * b) * cov,
+                _ if closed(t_i) && closed(t_j) => {
+                    let mixed: Vec<&str> = [(s_i, name_i), (s_j, name_j)]
+                        .into_iter()
+                        .filter_map(|(s, name)| s.is_none().then_some(name))
+                        .collect();
+                    let verb = if mixed.len() == 1 { "enters" } else { "enter" };
+                    warnings.push(format!(
+                        "{warn_prefix}: {name_i} × {name_j}: {} {verb} with both signs \
+                         (+η and −η); falling back to eta-level correlation",
+                        mixed.join(" and "),
+                    ));
+                    corr[(i, j)] = eta_level(cov, w_ii, w_jj);
+                    corr[(j, i)] = corr[(i, j)];
+                    continue;
+                }
+                // The type arm below warns; the sign is never read there.
+                _ => cov,
+            };
+            let c = match (t_i, t_j) {
                 (Some(LogNormal), Some(LogNormal)) => {
                     let num = cov.exp() - 1.0;
                     let den = ((w_ii.exp() - 1.0) * (w_jj.exp() - 1.0)).sqrt();
@@ -338,8 +388,6 @@ pub(crate) fn compute_param_corr(
                 (Some(LogNormal), Some(Additive)) => ln_add(cov, w_ii, w_jj),
                 (Some(Additive), Some(LogNormal)) => ln_add(cov, w_jj, w_ii),
                 _ => {
-                    let name_i = names.get(i).map(|s| s.as_str()).unwrap_or("?");
-                    let name_j = names.get(j).map(|s| s.as_str()).unwrap_or("?");
                     let (s_i, s_j) = (named_scale(types, i), named_scale(types, j));
                     warnings.push(format!(
                         "{warn_prefix}: {name_i} × {name_j} are not both log-normal \

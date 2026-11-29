@@ -3686,9 +3686,11 @@ fn fit_inner(
         .collect();
 
     let eta_types = super::postfit::eta_types(model, &result.params.omega.eta_names);
+    let eta_signs = super::postfit::eta_signs(model, &result.params.omega.eta_names);
     let omega_param_corr = compute_param_corr(
         &result.params.omega.matrix,
         &eta_types,
+        &eta_signs,
         &result.params.omega.eta_names,
         "omega_param_corr",
         &mut warnings,
@@ -3700,6 +3702,7 @@ fn fit_inner(
         compute_param_corr(
             &iov.matrix,
             &kappa_types,
+            &super::postfit::kappa_signs(model),
             &model.kappa_names,
             "omega_iov_param_corr",
             &mut warnings,

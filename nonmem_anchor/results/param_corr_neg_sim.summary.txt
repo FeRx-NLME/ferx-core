@@ -1,0 +1,6 @@
+# NONMEM 7.6.0 (image nonmem:7.6.0-anchor, via nm3), nonmem_anchor/param_corr_neg_sim.ctl (#3262).
+# Regenerate from nonmem_anchor/: python3 param_corr_sim_gen.py; nm3 param_corr_neg_sim.ctl
+# (nm3 reports "anchor run failed": a $SIMULATION ONLYSIMULATION run has no OFV to compare);
+# python3 param_corr_sim_gen.py nm3/anchor/simneg.tab neg
+corr(CL, V   log-normal x negated log-normal): mean -0.192962, SD 0.003594, SE of mean 0.000804, 20 subproblems of 100000
+corr(CL2, V2 log-normal x negated additive): mean -0.304716, SD 0.003579, SE of mean 0.000800, 20 subproblems of 100000

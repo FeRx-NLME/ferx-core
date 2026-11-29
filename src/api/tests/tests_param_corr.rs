@@ -8,13 +8,26 @@ fn names(ns: &[&str]) -> Vec<String> {
 }
 
 /// `(corr[(1,0)], warnings)` for a two-ETA block `[w11, w12, w22]` named
-/// `ETA_CL`, `ETA_V` with these types.
+/// `ETA_CL`, `ETA_V` with these types, both entering with `+η`.
 fn pair(w: [f64; 3], types: [Option<EtaParamType>; 2]) -> (f64, Vec<String>) {
+    pair_signed(w, types, [Some(1), Some(1)])
+}
+
+/// [`pair`] with each ETA's sign (#3262).
+fn pair_signed(
+    w: [f64; 3], types: [Option<EtaParamType>; 2], signs: [Option<i8>; 2],
+) -> (f64, Vec<String>) {
     let omega = DMatrix::from_row_slice(2, 2, &[w[0], w[1], w[1], w[2]]);
     let mut warnings = Vec::new();
-    let corr =
-        compute_param_corr(&omega, &types, &names(&["ETA_CL", "ETA_V"]), "test", &mut warnings)
-            .expect("a block returns Some");
+    let corr = compute_param_corr(
+        &omega,
+        &types,
+        &signs,
+        &names(&["ETA_CL", "ETA_V"]),
+        "test",
+        &mut warnings,
+    )
+    .expect("a block returns Some");
     assert_eq!(corr[(0, 1)], corr[(1, 0)], "symmetric");
     assert_eq!((corr[(0, 0)], corr[(1, 1)]), (1.0, 1.0), "unit diagonal");
     (corr[(1, 0)], warnings)
@@ -96,6 +109,31 @@ fn ln_pairs_match_nonmem_sim() {
     }
 }
 
+/// NONMEM 7.6.0 `$SIM` anchor `nonmem_anchor/param_corr_neg_sim.ctl` (#3262),
+/// as [`ln_pairs_match_nonmem_sim`] (`results/param_corr_neg_sim.summary.txt`).
+/// Per row: NONMEM mean (SE of the mean), realised gap to `compute_param_corr`,
+/// bound (about 4 SE):
+/// - LN × negated LN: −0.192962 (8.0e-4), 1.1e-3, 3.5e-3;
+/// - LN × negated additive: −0.304716 (8.0e-4), 4.3e-4, 3.5e-3.
+///
+/// The unsigned values (+0.2862, +0.3051) are more than 500 SE away.
+/// Dies under: the sign dropped from either pair.
+#[test]
+fn negated_pairs_match_nonmem_sim() {
+    let w = [1.0, 0.4, 1.0];
+    let cases = [
+        ([Some(LogNormal), Some(LogNormal)], -0.192962),
+        ([Some(LogNormal), Some(Additive)], -0.304716),
+    ];
+    for (types, nonmem) in cases {
+        let (c, warnings) = pair_signed(w, types, [Some(1), Some(-1)]);
+        assert!(warnings.is_empty(), "{types:?}: {warnings:?}");
+        assert!((c - nonmem).abs() < 3.5e-3, "{types:?}: {c} vs NONMEM {nonmem}");
+        let (unsigned, _) = pair(w, types);
+        assert!((nonmem - unsigned).abs() > 3.0 * 3.5e-3, "{types:?}: must separate");
+    }
+}
+
 /// Every pair with no closed form: eta-level, one warning naming both types
 /// (`unknown` for an untyped ETA).
 /// Dies under: such a pair taking a closed-form arm silently (the old
@@ -128,8 +166,8 @@ fn non_closed_form_pairs_warn() {
 }
 
 /// `(corr(V, CL), warnings)` for `block_omega (ETA_CL, ETA_V) = [0.09, 0.03,
-/// 0.16]` under these `[individual_parameters]`, with the ETA types read the
-/// way `fit()` reads them.
+/// 0.16]` under these `[individual_parameters]`, with the ETA types and signs
+/// read the way `fit()` reads them.
 fn geometry(indiv: &str) -> (f64, Vec<String>) {
     let src = format!(
         "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  \
@@ -143,7 +181,136 @@ fn geometry(indiv: &str) -> (f64, Vec<String>) {
     let names = names(&["ETA_CL", "ETA_V"]);
     assert_eq!(m.eta_names, names);
     let types = crate::api::postfit::eta_types(&m, &names);
-    pair([0.09, 0.03, 0.16], [types[0], types[1]])
+    let signs = crate::api::postfit::eta_signs(&m, &names);
+    pair_signed([0.09, 0.03, 0.16], [types[0], types[1]], [signs[0], signs[1]])
+}
+
+/// #3262: a negated ETA's parameter factor is `e^{−η}` or `−η`, whose
+/// covariance with the other factor is `−ω_ij`, so each closed form reads
+/// `s_i·s_j·ω_ij`. Expected values: 2-D trapezoid quadrature of the
+/// parameter-scale correlation at this `geometry()` ω (801² nodes, ±10 SD;
+/// `python3 ~/ferx-probes/3262/neg.py ~/ferx-probes/3256` and `neg2.py`),
+/// printed to 10 digits. Realised worst gap 1.0e-10, at R5, where it is the
+/// quadrature's own error (its gap to the closed form, 1.1e-10); bound 2e-10.
+/// Each closed form has its own row (LN × LN R1, R4, R6; LN × additive R2;
+/// additive × additive R5), and the sign is applied once, before the arms.
+/// Dies under: the sign dropped (every row but R3); `s_i·s_j` replaced by `−1`
+/// whenever either is negated (R3); unary minus not flipping in `Sum` (R1,
+/// R3); the right operand of `/` not flipping in `Product` (R4); the right
+/// operand of `-` not flipping in `Sum` (R5, R6).
+#[test]
+fn param_corr_carries_the_eta_sign() {
+    let cases = [
+        ("R1", "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(-ETA_V)", -0.2312030802),
+        ("R2", "  CL = TVCL + ETA_CL\n  V = TVV * exp(-ETA_V)", -0.2400693160),
+        ("R3", "  CL = TVCL * exp(-ETA_CL)\n  V = TVV * exp(-ETA_V)", 0.2382442623),
+        ("R4", "  CL = TVCL * exp(ETA_CL)\n  V = TVV / exp(ETA_V)", -0.2312030802),
+        ("R5", "  CL = TVCL - ETA_CL\n  V = TVV + ETA_V", -0.2499999999),
+        ("R6", "  CL = exp(TH_WT - ETA_CL)\n  V = TVV * exp(ETA_V)", -0.2312030802),
+    ];
+    let mut worst: f64 = 0.0;
+    for (label, indiv, want) in cases {
+        let (c, w) = geometry(indiv);
+        assert!(w.is_empty(), "{label}: {w:?}");
+        assert!(c.is_finite(), "{label}: {c}");
+        worst = worst.max((c - want).abs()); // nan-ok: c asserted finite above
+        assert!((c - want).abs() < 2e-10, "{label}: {c} vs quadrature {want}");
+    }
+    eprintln!("param_corr_carries_the_eta_sign: worst gap {worst:.1e}");
+}
+
+/// #3262 R7 and audit row 4: an ETA with no single sign has no parameter-scale
+/// correlation (`+η` in one `if` arm or parameter, `−η` in another), so the
+/// pair falls back to eta-level (0.25) with the sign warning. The other side
+/// of the gate in the same test: the same shapes with one sign keep the
+/// closed form, silently.
+/// Dies under: `common_scale` taking the first leaf's sign (the inline `if`);
+/// the signs of an ETA's uses not merged (two parameters); and either side
+/// under a gate stuck on one branch.
+#[test]
+fn an_eta_with_both_signs_falls_back_to_eta_level() {
+    let cl = "  CL = TVCL * exp(ETA_CL)";
+    let mixed = [
+        (
+            "if arms",
+            format!("{cl}\n  V = if (WT > 70) TVV * exp(ETA_V) else TVV * exp(-ETA_V)"),
+            "ETA_V",
+        ),
+        (
+            "two parameters",
+            format!("{cl}\n  Q = TVCL * exp(-ETA_CL)\n  V = TVV * exp(ETA_V)"),
+            "ETA_CL",
+        ),
+    ];
+    for (label, indiv, eta) in mixed {
+        let (c, w) = geometry(&indiv);
+        assert!((c - 0.25).abs() < 1e-15, "{label}: eta-level, got {c}");
+        assert_eq!(
+            w,
+            [format!(
+                "test: ETA_V × ETA_CL: {eta} enters with both signs (+η and −η); \
+                 falling back to eta-level correlation"
+            )],
+            "{label}"
+        );
+    }
+    let one_sign = [
+        ("if arms", format!("{cl}\n  V = if (WT > 70) TVV * exp(ETA_V) else 2 * TVV * exp(ETA_V)")),
+        ("two parameters", format!("{cl}\n  Q = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)")),
+    ];
+    for (label, indiv) in one_sign {
+        let (c, w) = geometry(&indiv);
+        assert!(w.is_empty(), "{label}: {w:?}");
+        assert!((c - 0.238244262257).abs() < 5e-11, "{label}: {c}");
+    }
+}
+
+/// #3262 audit row 10, the input space of the fallback warning. A pair has one
+/// reason, the type checked first: a non-closed-form type gives the type
+/// sentence and nothing about a sign, even when a sign is mixed; two
+/// closed-form types with a mixed sign give the sign sentence, naming every
+/// mixed ETA, and never "not both log-normal". Known signs, either way, warn
+/// nothing.
+/// Dies under: the sign check placed before the type check (rows 2, 3); the
+/// type sentence reused for the sign case (rows 4–6); a mixed ETA dropped from
+/// the list or the verb not agreeing (row 6).
+#[test]
+fn param_corr_warning_names_one_reason() {
+    let w = [0.09, 0.03, 0.16];
+    let (ln, add) = (Some(LogNormal), Some(Additive));
+    let type_text = "are not both log-normal";
+    let sign_text = "with both signs";
+    // (types, signs, discriminating phrase, absent phrase)
+    let cases: [([Option<EtaParamType>; 2], [Option<i8>; 2], &str, &str); 7] = [
+        ([ln, add], [Some(-1), Some(-1)], "", ""),
+        ([Some(Custom), ln], [Some(1), None], "(ETA_V is log_normal, ETA_CL is custom)", sign_text),
+        ([Some(Logit), add], [None, None], "(ETA_V is additive, ETA_CL is logit)", sign_text),
+        ([ln, ln], [Some(1), None], "ETA_V × ETA_CL: ETA_V enters with both signs", type_text),
+        ([add, ln], [None, Some(-1)], "ETA_V × ETA_CL: ETA_CL enters with both signs", type_text),
+        (
+            [add, add],
+            [None, None],
+            "ETA_V × ETA_CL: ETA_V and ETA_CL enter with both signs",
+            type_text,
+        ),
+        (
+            [Some(Custom), Some(Custom)],
+            [Some(1), Some(1)],
+            "(ETA_V is custom, ETA_CL is custom)",
+            sign_text,
+        ),
+    ];
+    for (types, signs, says, not) in cases {
+        let (c, warnings) = pair_signed(w, types, signs);
+        if says.is_empty() {
+            assert!(warnings.is_empty(), "{types:?} {signs:?}: {warnings:?}");
+            continue;
+        }
+        assert!((c - 0.25).abs() < 1e-15, "{types:?} {signs:?}: eta-level, got {c}");
+        assert_eq!(warnings.len(), 1, "{types:?} {signs:?}: {warnings:?}");
+        assert!(warnings[0].contains(says), "{types:?} {signs:?}: {warnings:?}");
+        assert!(!warnings[0].contains(not), "{types:?} {signs:?}: {warnings:?}");
+    }
 }
 
 /// A1 (#3256): every geometry the pre-#3256 mu-ref flag classified apart
@@ -200,8 +367,14 @@ fn diagonal_returns_none() {
     omega[(0, 0)] = 0.09;
     omega[(1, 1)] = 0.04;
     let mut warnings = Vec::new();
-    let result =
-        compute_param_corr(&omega, &[None, None], &names(&["A", "B"]), "test", &mut warnings);
+    let result = compute_param_corr(
+        &omega,
+        &[None, None],
+        &[None, None],
+        &names(&["A", "B"]),
+        "test",
+        &mut warnings,
+    );
     assert!(result.is_none());
     assert!(warnings.is_empty());
 }

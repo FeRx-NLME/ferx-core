@@ -7,6 +7,9 @@ Run from nonmem_anchor/.
   param_corr_sim_gen.py sim.tab    prints the Pearson correlation of (CL, V), (CL2, V2), (CL3, V3)
                                    over the subproblems of the table param_corr_sim.ctl
                                    writes: mean, SD and SE of the mean
+  param_corr_sim_gen.py simneg.tab neg
+                                   the same for param_corr_neg_sim.ctl's negated pairs
+                                   (CL, V) and (CL2, V2) (#3262)
 
 The two correlations are what `src/api/tests/tests_param_corr.rs` compares against
 `compute_param_corr`'s log-normal x additive and log-normal x log-normal formulas.
@@ -26,15 +29,21 @@ def pearson(xs, ys):
     return sxy / math.sqrt(sxx * syy)
 
 
-def summarise(path):
+PAIRS = [
+    ("CL, V   log-normal x additive  ", 1, 2),
+    ("CL2, V2 log-normal x log-normal", 3, 4),
+    ("CL3, V3 log-normal x additive, unequal variances", 5, 6),
+]
+NEG_PAIRS = [
+    ("CL, V   log-normal x negated log-normal", 1, 2),
+    ("CL2, V2 log-normal x negated additive", 3, 4),
+]
+
+
+def summarise(path, pairs):
     rows = [list(map(float, line.split())) for line in open(path) if line.strip()]
     assert len(rows) % N == 0, len(rows)
     reps = [rows[k : k + N] for k in range(0, len(rows), N)]
-    pairs = [
-        ("CL, V   log-normal x additive  ", 1, 2),
-        ("CL2, V2 log-normal x log-normal", 3, 4),
-        ("CL3, V3 log-normal x additive, unequal variances", 5, 6),
-    ]
     for label, a, b in pairs:
         rs = [pearson([r[a] for r in rep], [r[b] for r in rep]) for rep in reps]
         m = sum(rs) / len(rs)
@@ -45,7 +54,7 @@ def summarise(path):
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
-        summarise(sys.argv[1])
+        summarise(sys.argv[1], NEG_PAIRS if sys.argv[2:] == ["neg"] else PAIRS)
     else:
         with open("param_corr_sim.csv", "w") as f:
             f.write("ID,TIME,DV\n")

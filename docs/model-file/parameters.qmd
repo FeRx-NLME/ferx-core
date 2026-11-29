@@ -1481,7 +1481,26 @@ When a `block_omega` (or `block_kappa`) is estimated, ferx reports a **parameter
 | `log_normal` (`i`) × `additive` (`j`) | `ω_ij / √(ω_jj (exp(ω_ii) − 1))` (the log-normal index sits in the exponent) |
 | any pair with a `logit`, `logit_probability`, `custom` or unknown type | Eta-level; a warning in `FitResult.warnings` names each ETA's type, e.g. `ETA_V × ETA_CL are not both log-normal (ETA_V is log_normal, ETA_CL is custom)` |
 
-For log-normal and additive ETAs the value is the correlation of the `exp(η)` factors (or of `η` itself for an additive one). That equals the correlation of the parameters (e.g. CL and V) when each parameter carries only that ETA, unconditionally, with a positive typical value. A second random effect in the same `exp` (`exp(ETA_CL + KAPPA_CL)`) dilutes the parameter correlation toward zero relative to the reported one. For a conditional parameter such as `if (WT > 70) TVCL * exp(ETA) else TVCL`, it is the correlation within the branch that carries the ETA. For a `block_kappa` it is the within-subject, between-occasion correlation of the kappa factors. The log-normal × log-normal formula is the bivariate log-normal identity; the log-normal × additive one follows from Stein's lemma. Neither depends on the size of a positive typical value. A logit or shaped ETA has no such closed form: its parameter-scale correlation depends on the typical value, so ferx reports the eta-level number and says so.
+For log-normal and additive ETAs the value is the correlation of each parameter's η factor: `exp(±η)` for a log-normal one, `±η` for an additive one.
+
+### A negated ETA {#param-corr-negated-eta}
+
+An ETA can enter its parameter with a minus sign: `TVV * exp(-ETA_V)`, `TVV / exp(ETA_V)`, `exp(TVV - ETA_V)` or `TVV - ETA_V`. Its factor is then `exp(−η)` or `−η`, so its covariance with the other ETA's factor is `−ω_ij`. Every formula in the table reads `s_i · s_j · ω_ij` in place of `ω_ij`, with `s = −1` for a negated ETA and `+1` otherwise. Two negated ETAs give the same value as two plain ones. The type, and so the CV% or SD, does not change.
+
+An ETA that enters with both signs, such as `+ETA_V` in one `if` branch and `-ETA_V` in the other, or `exp(ETA_CL)` in `CL` and `exp(-ETA_CL)` in `Q`, has no single factor. Its pairs are reported eta-level, with a warning that names it: `ETA_V × ETA_CL: ETA_V enters with both signs (+η and −η); falling back to eta-level correlation`. A pair whose type has no closed form gets only the type warning above.
+
+A minus sign on the η-free part of a parameter (`-(TVV * exp(ETA_V))`, or a negative typical value) is not tracked: the table assumes a positive typical value.
+
+NONMEM check (#3262, `nonmem_anchor/param_corr_neg_sim.ctl`): NONMEM 7.6.0 `$SIMULATION`, the mean empirical correlation of 20 subproblems of 100 000 subjects at `ω = [[1, 0.4], [0.4, 1]]`.
+
+| Pair | NONMEM (SE) | ferx | Without the sign |
+|---|---|---|---|
+| `THETA * exp(ETA_1)` × `THETA * exp(-ETA_2)` | −0.192962 (8.0e-4) | −0.191866 | +0.286231 |
+| `THETA * exp(ETA_1)` × `THETA - ETA_2` | −0.304716 (8.0e-4) | −0.305150 | +0.305150 |
+
+### What the value means {#param-corr-meaning}
+
+The reported value equals the correlation of the parameters (e.g. CL and V) when each parameter carries only that ETA, unconditionally, with a positive typical value. A second random effect in the same `exp` (`exp(ETA_CL + KAPPA_CL)`) dilutes the parameter correlation toward zero relative to the reported one. For a conditional parameter such as `if (WT > 70) TVCL * exp(ETA) else TVCL`, it is the correlation within the branch that carries the ETA. For a `block_kappa` it is the within-subject, between-occasion correlation of the kappa factors. The log-normal × log-normal formula is the bivariate log-normal identity; the log-normal × additive one follows from Stein's lemma. Neither depends on the size of a positive typical value. A logit or shaped ETA has no such closed form: its parameter-scale correlation depends on the typical value, so ferx reports the eta-level number and says so.
 
 The result is exposed as `FitResult.omega_param_corr` (BSV) and `FitResult.omega_iov_param_corr` (IOV), and is used wherever ferx prints a `corr` or `correlation` value for a block omega pair.
 
