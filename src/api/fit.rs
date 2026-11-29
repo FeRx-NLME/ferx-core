@@ -3450,7 +3450,8 @@ fn fit_inner(
         // share before any reread.
         // The source says what the contributions score, and the scorer splits out the terms
         // the predictions cannot describe (#2267): under quadrature only the data terms, as
-        // the FOCE/FOCEI curvature parts are not parts of its term (#3149).
+        // the FOCE/FOCEI curvature parts are not parts of its term (#3149), and the quadrature
+        // term itself where no data term failed (#3195).
         let source =
             ContributionSource::of(objective_stage, options, mixest_classes.is_some(), ofv_prior);
         let scorer = |i: usize, data: &Subject, s: &SubjectResult| {
@@ -3464,8 +3465,11 @@ fn fit_inner(
                 result.kappas.get(i).map_or(&[][..], |k| k.as_slice()),
                 mixest_classes.as_ref().and_then(|m| m.get(i).copied()),
             );
-            // The quadrature contribution is one term, which fails whole (#3195).
-            if let Some((n_agq, _)) = agq_term {
+            // Under quadrature a subject no other term explains is named by its one term (#3195).
+            let explained = terms
+                .iter()
+                .any(|t| !crate::estimation::outer_optimizer::ofv_is_valid(2.0 * t.nll));
+            if let (Some((n_agq, _)), false) = (agq_term, explained) {
                 terms.push(crate::api::postfit::ContributionTerm {
                     name: format!("quadrature marginal (n_agq = {n_agq})"),
                     nll: s.ofv_contribution / 2.0,

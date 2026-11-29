@@ -1506,8 +1506,9 @@ fn a_negative_covariate_on_every_record_names_its_subject() {
 /// **N5q — the same subject under quadrature carries no FOCE/FOCEI curvature part** (#3149,
 /// #3166 review). N5's fit names `Gaussian residual term = NaN, curvature (H̃ not positive
 /// definite) = NaN` for subject 3; under `laplace` the contribution is the quadrature term,
-/// whose parts those are not, so the subject is named with that one term (#3195). A differential pair on one population: FOCEI names the parts and
-/// Laplace does not, so a gate that is always open or always shut fails one half.
+/// whose parts those are not, so the subject is named with that one term (#3195). A
+/// differential pair on one population: FOCEI names the parts and Laplace does not, so a gate
+/// that is always open or always shut fails one half; `n_agq = 3` names its own node count.
 ///
 /// Mutation (run): drop the `.filter(|_| agq_term.is_none())` on the scorer's `h_matrices` →
 /// the Laplace half names the FOCEI parts.
@@ -1515,9 +1516,10 @@ fn a_negative_covariate_on_every_record_names_its_subject() {
 fn a_quadrature_fits_unusable_subject_names_no_focei_curvature_part() {
     let model = wt_power_model(false);
     let pop = warfarin_with_wt(NegativeWt::EveryRecord);
-    let run = |method: EstimationMethod| {
+    let run = |method: EstimationMethod, n_agq: usize| {
         let opts = FitOptions {
             method,
+            n_agq,
             outer_maxiter: 0,
             run_covariance_step: false,
             threads: Some(1),
@@ -1525,7 +1527,7 @@ fn a_quadrature_fits_unusable_subject_names_no_focei_curvature_part() {
         };
         fit(&model, &pop, &model.default_params, &opts).expect("fit")
     };
-    let focei = run(EstimationMethod::FoceI);
+    let focei = run(EstimationMethod::FoceI, 1);
     let (_, subjects) = named_subjects(&focei);
     assert_eq!(subjects.len(), 1, "{subjects:?}");
     assert_eq!(
@@ -1534,7 +1536,7 @@ fn a_quadrature_fits_unusable_subject_names_no_focei_curvature_part() {
         "premise: FOCEI names its Gaussian and curvature parts: {subjects:?}"
     );
 
-    let laplace = run(EstimationMethod::Laplace);
+    let laplace = run(EstimationMethod::Laplace, 1);
     let (message, subjects) = named_subjects(&laplace);
     assert_eq!(subjects.len(), 1, "only subject 3 is named: {subjects:?}");
     assert_eq!(subjects[0]["id"], "3");
@@ -1545,6 +1547,8 @@ fn a_quadrature_fits_unusable_subject_names_no_focei_curvature_part() {
     assert_eq!(failed[0]["term"], "quadrature marginal (n_agq = 1)", "{subjects:?}");
     assert!(message.contains("failed term: quadrature marginal (n_agq = 1) = 1e20)."), "{message}");
     assert!(!message.contains("curvature"), "{message}");
+    let (message, _) = named_subjects(&run(EstimationMethod::Laplace, 3));
+    assert!(message.contains("failed term: quadrature marginal (n_agq = 3) = "), "{message}");
 }
 
 /// **N6 — end to end, one bad record, on both engines.** A negative `WT` on subject
