@@ -171,3 +171,52 @@ fn a_shaped_eta_beside_an_additive_eta_warns() {
     let c = r.omega_param_corr.as_ref().expect("a block reports a correlation")[(1, 0)];
     assert!((c - 1.0 / 3.0).abs() < 1e-12, "{c}");
 }
+
+/// #3262 review r1 finding 5: the signs reach both `compute_param_corr`
+/// calls in `fit()`. BSV slots 0 and 1 are `+`, the block pair (`ETA_V` +,
+/// `ETA_KA` −) has product −, and the κ pair (`KAPPA_CL` +, `KAPPA_V` −) has
+/// product −, so a κ read from the BSV slots (`[+, +]`) or either call site
+/// fed `+1` turns its pair positive.
+const SIGNED_SRC: &str = "
+[parameters]
+  theta TVCL(0.2, 0.001, 10.0)
+  theta TVV(10.0, 0.1, 500.0)
+  theta TVKA(1.5, 0.01, 50.0)
+  omega ETA_CL ~ 0.09
+  block_omega (ETA_V, ETA_KA) = [0.04, 0.02, 0.30]
+  block_kappa (KAPPA_CL, KAPPA_V) = [0.01, 0.002, 0.01]
+  sigma PROP_ERR ~ 0.2 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL + KAPPA_CL)
+  V  = TVV  * exp(ETA_V - KAPPA_V)
+  KA = TVKA / exp(ETA_KA)
+
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[fit_options]
+  method = foce
+";
+
+/// The log-normal closed forms with `s_i·s_j = −1`: BSV
+/// `(e^{−0.02}−1)/√((e^{0.04}−1)(e^{0.30}−1))` = −0.165714483092 (unsigned
+/// +0.169062), κ `(e^{−0.002}−1)/(e^{0.01}−1)` = −0.198802797599 (unsigned
+/// +0.199201). The closed forms are checked against quadrature in
+/// `tests_param_corr.rs`; this pins the wiring. Bound 1e-10.
+/// Dies under: `kappa_signs` reading `random_effect_signs[k]`; `vec![Some(1)]`
+/// at either `compute_param_corr` call in `fit()`.
+#[test]
+fn signs_reach_both_param_corr_calls() {
+    let r = evaluate(SIGNED_SRC, "data/warfarin_iov.csv", Some("OCC"));
+    let bsv = r.omega_param_corr.as_ref().expect("a block reports a correlation");
+    let kappa = r.omega_iov_param_corr.as_ref().expect("a block kappa reports a correlation");
+    let (b, k) = (bsv[(2, 1)], kappa[(1, 0)]);
+    assert!((b - -0.165714483092).abs() < 1e-10, "BSV {b}");
+    assert!((k - -0.198802797599).abs() < 1e-10, "kappa {k}");
+    let hits: Vec<_> = r.warnings.iter().filter(|w| w.contains("param_corr")).collect();
+    assert!(hits.is_empty(), "{hits:?}");
+}
