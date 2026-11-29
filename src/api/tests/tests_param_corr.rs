@@ -190,8 +190,9 @@ fn geometry(indiv: &str) -> (f64, Vec<String>) {
 /// `s_i·s_j·ω_ij`. Expected values: 2-D trapezoid quadrature of the
 /// parameter-scale correlation at this `geometry()` ω (801² nodes, ±10 SD;
 /// `python3 ~/ferx-probes/3262/neg.py ~/ferx-probes/3256` and `neg2.py`),
-/// printed to 10 digits. Realised worst gap 1.0e-10, at R5, where it is the
-/// quadrature's own error (its gap to the closed form, 1.1e-10); bound 2e-10.
+/// printed to 10 digits; R5 is the exact `−ω_ij/√(ω_ii ω_jj)` = −0.25, since
+/// the quadrature's own error there (1.1e-10) exceeds its rounding. Realised
+/// worst gap 4.5e-11 (the 10-digit rounding); bound 1e-10.
 /// Each closed form has its own row (LN × LN R1, R4, R6; LN × additive R2;
 /// additive × additive R5), and the sign is applied once, before the arms.
 /// Dies under: the sign dropped (every row but R3); `s_i·s_j` replaced by `−1`
@@ -205,7 +206,7 @@ fn param_corr_carries_the_eta_sign() {
         ("R2", "  CL = TVCL + ETA_CL\n  V = TVV * exp(-ETA_V)", -0.2400693160),
         ("R3", "  CL = TVCL * exp(-ETA_CL)\n  V = TVV * exp(-ETA_V)", 0.2382442623),
         ("R4", "  CL = TVCL * exp(ETA_CL)\n  V = TVV / exp(ETA_V)", -0.2312030802),
-        ("R5", "  CL = TVCL - ETA_CL\n  V = TVV + ETA_V", -0.2499999999),
+        ("R5", "  CL = TVCL - ETA_CL\n  V = TVV + ETA_V", -0.25),
         ("R6", "  CL = exp(TH_WT - ETA_CL)\n  V = TVV * exp(ETA_V)", -0.2312030802),
     ];
     let mut worst: f64 = 0.0;
@@ -214,7 +215,7 @@ fn param_corr_carries_the_eta_sign() {
         assert!(w.is_empty(), "{label}: {w:?}");
         assert!(c.is_finite(), "{label}: {c}");
         worst = worst.max((c - want).abs()); // nan-ok: c asserted finite above
-        assert!((c - want).abs() < 2e-10, "{label}: {c} vs quadrature {want}");
+        assert!((c - want).abs() < 1e-10, "{label}: {c} vs quadrature {want}");
     }
     eprintln!("param_corr_carries_the_eta_sign: worst gap {worst:.1e}");
 }

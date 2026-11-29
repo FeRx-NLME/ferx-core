@@ -9000,11 +9000,14 @@ pub struct FitResult {
     /// [`EtaParamInfo::param_type`].
     pub eta_log_transformed: Vec<bool>,
     /// Parameter-level correlation matrix for BSV omega, chosen from each
-    /// ETA's type (#3256): the correlation of the `exp(η)` factors for
-    /// log-normal × log-normal `(exp(ω_ij)−1)/√((exp(ω_ii)−1)(exp(ω_jj)−1))`
-    /// and log-normal(i) × additive(j) `ω_ij/√(ω_jj(exp(ω_ii)−1))`;
-    /// `ω_ij/√(ω_ii·ω_jj)` for additive × additive, and for any other pair
-    /// with a warning.  `None` when omega is diagonal (no off-diagonals).
+    /// ETA's type (#3256): the correlation of the `exp(±η)` (or `±η`) factors,
+    /// with `c_ij = s_i·s_j·ω_ij` and `s` each ETA's sign
+    /// ([`CompiledModel::random_effect_signs`], #3262), for log-normal ×
+    /// log-normal `(exp(c_ij)−1)/√((exp(ω_ii)−1)(exp(ω_jj)−1))`, log-normal(i)
+    /// × additive(j) `c_ij/√(ω_jj(exp(ω_ii)−1))` and additive × additive
+    /// `c_ij/√(ω_ii·ω_jj)`. Eta-level `ω_ij/√(ω_ii·ω_jj)`, with a warning, for
+    /// any other pair or an ETA that enters with both signs. `None` when
+    /// omega is diagonal (no off-diagonals).
     #[serde(with = "crate::serde_nalgebra::option_dmatrix")]
     pub omega_param_corr: Option<DMatrix<f64>>,
     /// Parameter-level correlation matrix for IOV block kappa, analogous to
