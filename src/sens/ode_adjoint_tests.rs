@@ -62,9 +62,17 @@ fn parity_foce(model: &CompiledModel, s: &Subject) -> f64 {
 pub(super) fn ebe_for(
     model: &CompiledModel, s: &Subject, params: &ModelParameters, tol: f64, interaction: bool,
 ) -> nalgebra::DVector<f64> {
+    ebe_from(model, s, params, tol, interaction, None)
+}
+
+/// [`ebe_for`] with the search started at `start` (the stacked `[η, κ…]` under IOV).
+fn ebe_from(
+    model: &CompiledModel, s: &Subject, params: &ModelParameters, tol: f64, interaction: bool,
+    start: Option<&[f64]>,
+) -> nalgebra::DVector<f64> {
     use crate::estimation::inner_optimizer::{find_ebe_with_variance, EbeVariance};
     let v = EbeVariance::for_stage(crate::types::EstimationMethod::Foce, interaction, 0, model);
-    let r = find_ebe_with_variance(model, s, params, 500, tol, None, None, 0, v);
+    let r = find_ebe_with_variance(model, s, params, 500, tol, start, None, 0, v);
     // Under IOV the gradient takes the stacked `[η, κ_0, …, κ_{K−1}]`.
     let mut stacked: Vec<f64> = r.eta.iter().copied().collect();
     for k in &r.kappas {
@@ -346,7 +354,15 @@ fn reconverged_f_for(
     model: &CompiledModel, s: &Subject, template: &ModelParameters, x: &[f64], interaction: bool,
 ) -> f64 {
     let params = crate::estimation::parameterization::unpack_params(x, template);
-    let eta = ebe_for(model, s, &params, ORACLE_EBE_TOL.get(), interaction);
+    let start = ORACLE_EBE_START.with(|c| c.borrow().clone());
+    let eta = ebe_from(model, s, &params, ORACLE_EBE_TOL.get(), interaction, start.as_deref());
+    if let Some(st) = &start {
+        let walks = |e: &[f64]| {
+            let route = crate::pk::effective_model_for_eval_iov(model, s, &params.theta, e);
+            std::ptr::eq(route, model)
+        };
+        assert_eq!(walks(eta.as_slice()), walks(st), "the re-found mode left its start's engine");
+    }
     if model.n_kappa > 0 {
         // IOV: the BSV H-matrix at the stacked mode, κ̂ per occasion group.
         let n = model.n_eta;
@@ -424,6 +440,13 @@ pub(super) fn oracle_cells<T>(cases: Vec<T>, per_pr: &[usize]) -> Vec<T> {
 thread_local! {
     /// The oracle's EBE tolerance (the base point's and every re-solve's).
     static ORACLE_EBE_TOL: std::cell::Cell<f64> = const { std::cell::Cell::new(1e-12) };
+    /// The IOV oracle's EBE start for every re-solve (`None`: the search's own). A start also
+    /// pins the engine: each re-found mode must route to the walk or the twin as the start
+    /// does. A guard, not a gate: no current input hops (the furthest re-found mode in the
+    /// crossing test is 2.7e-3 from its start, on the twin), but an oracle that did would
+    /// difference two objectives instead of failing (#3234).
+    static ORACLE_EBE_START: std::cell::RefCell<Option<Vec<f64>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Worst relative gap `|adj − FD|/(1 + |FD|)` between the adjoint gradient and a
@@ -451,6 +474,16 @@ fn fd_oracle_at(
     let eta = ebe_for(model, s, params, ORACLE_EBE_TOL.get(), interaction);
     let adj = subject_adjoint_packed_gradient(model, s, params, &x, eta.as_slice(), interaction)
         .expect("subject must be in adjoint scope");
+    (fd_gap(oracle, s, params, &adj, interaction, 1e-3), eta)
+}
+
+/// Worst relative gap `|adj − FD|/(1 + |FD|)` between `adj` and the reconverged-FD gradient at
+/// `params` (see [`fd_oracle`]), Richardson over the steps `h` and `2h`.
+fn fd_gap(
+    oracle: &CompiledModel, s: &Subject, params: &ModelParameters, adj: &[f64], interaction: bool,
+    h: f64,
+) -> f64 {
+    let x = pack_params(params);
     let mut worst = 0.0f64;
     for k in 0..x.len() {
         let fd = |h: f64| {
@@ -462,7 +495,7 @@ fn fd_oracle_at(
                 - reconverged_f_for(oracle, s, params, &xm, interaction))
                 / (2.0 * h)
         };
-        let rich = (4.0 * fd(1e-3) - fd(2e-3)) / 3.0;
+        let rich = (4.0 * fd(h) - fd(2.0 * h)) / 3.0;
         assert!(rich.is_finite() && adj[k].is_finite(), "x[{k}] adj={} fd={rich}", adj[k]);
         let rel = (adj[k] - rich).abs() / (1.0 + rich.abs());
         eprintln!("x[{k}] adjoint={:.10e} reconverged-FD={rich:.10e} rel={rel:.2e}", adj[k]);
@@ -472,7 +505,7 @@ fn fd_oracle_at(
         adj.iter().map(|v| v.abs()).fold(0.0, f64::max) > 1e-2, // nan-ok: each `adj[k]` asserted finite in the loop
         "gradient too small to test"
     );
-    (worst, eta)
+    worst
 }
 
 // ---- closed-form (analytical) engine --------------------------------------------------
@@ -12957,6 +12990,57 @@ fn outer_gradient_matches_reconverged_fd_on_each_side_of_the_walk_twin_switch() 
         eprintln!("#3234 T4 TVMTT = {tvmtt} (twin side {twin_side}): worst {worst:.2e}");
         assert!(worst < bound, "TVMTT = {tvmtt}: {worst:.2e}");
     }
+}
+
+/// #3234 (crossing parity): the gradient a polish serves after crossing the walk/twin switch,
+/// against the reconverged-FD oracle at the mode it reached. T1 shows it equals a fresh pass
+/// at that mode, and T4 checks a fresh twin pass against FD at another point
+/// (`TVMTT = 12`); this checks the crossing's own mode. At [`walk_twin_switch_fixture`]'s point with `ω_MTT = 3` the inner
+/// objective has two modes, the walk-side one a cold search finds and the twin-side one the
+/// polish reaches, so every re-solve starts at the polished η and must stay on the twin
+/// (`ORACLE_EBE_START`). Engine: the plan, walk at `η̂`, twin at the mode and at every oracle
+/// point, tight tolerances. Mutations: drop the start -> the oracle differences the walk-side
+/// objective, worst gap 0.63 (macOS); the shared step 1e-3 -> x[17] reads 2.07e-4.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn a_polished_gradient_across_the_switch_matches_reconverged_fd_at_its_mode() {
+    let (model, subject, eta_hat) = walk_twin_switch_fixture(3.0, TIGHT_FIT_OPTIONS);
+    let mut params = model.default_params.clone();
+    params.theta = SWITCH_THETA.to_vec();
+    let x = pack_params(&params);
+    let walks = |e: &[f64]| {
+        let eff = crate::pk::effective_model_for_eval_iov(&model, &subject, &params.theta, e);
+        std::ptr::eq(eff, &model)
+    };
+    let pt = PackedPoint::new(&params, &x).expect("packed point");
+    let mut out = ModeOut::default();
+    let g = subject_adjoint_gradient_and_mode_at(
+        &model,
+        &subject,
+        &pt,
+        &eta_hat,
+        Objective::Focei,
+        &mut out,
+    )
+    .expect("the polish across the switch is served");
+    let polished = out.eta_polished.expect("η̂ is off the mode: the pass polishes");
+    assert!(walks(&eta_hat) && !walks(&polished), "the straddle: {polished:?}");
+    ORACLE_EBE_START.with(|c| *c.borrow_mut() = Some(polished));
+    // Step 3e-3, not the shared 1e-3: started at its previous mode, the IOV inner search does
+    // not complete a move of about 7e-6. Along `log σ_ADD` (x[17]) the mode moves 7.07e-6 per
+    // 1e-3, and at h = 1e-3 each re-solve stops about 1.1e-7 (in η) short of the mode a start
+    // 1e-3 off it reaches, at inner tolerance 1e-12 and 1e-15 alike. FOCEI's objective is not
+    // stationary in η, so the shortfall enters it at first order: this Richardson FD read
+    // 3.125e-3 on x[17] (plain central differences 3.18e-3 at h = 1e-3, −4.9e-4 at 1e-4)
+    // against the adjoint's 3.33314e-3. At 3e-3 the move is 2.1e-5 and is completed: the FD
+    // reads 3.33317e-3 (3.33341e-3 at 1e-2). The offset start instead fixes x[17] at h = 1e-3
+    // but leaves 6.6e-7 on x[12].
+    let worst = fd_gap(&model, &subject, &params, &g, true, 3e-3);
+    ORACLE_EBE_START.with(|c| *c.borrow_mut() = None);
+    eprintln!("#3234 crossing: polished gradient vs reconverged FD at its mode, worst {worst:.2e}");
+    // Measured worst over the 19 packed coordinates (ci-test profile): 1.48e-8 macOS arm64,
+    // 1.34e-8 Linux aarch64. About 10x headroom.
+    assert!(worst < 1.5e-7, "{worst:.2e}");
 }
 
 /// #3233: an IOV subject with doses at two occasions and count rows but no PK rows gets the

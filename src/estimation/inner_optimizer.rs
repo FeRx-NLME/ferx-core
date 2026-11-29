@@ -604,8 +604,6 @@ pub struct EbeResult {
     /// point is not a fallback, so this and `used_fallback` are never both set (#2589).
     /// Always false under every other `inner_optimizer` (#2571).
     pub nm_polished: bool,
-    /// L2 gradient norm at the solution; 0.0 when Nelder-Mead was used.
-    pub grad_norm: f64,
     pub nll: f64,
     /// Per-occasion kappas (empty when n_kappa == 0).
     /// `kappas[k]` corresponds to the k-th unique occasion (same order as
@@ -2683,7 +2681,6 @@ fn find_ebe_routed(
             converged: false,
             used_fallback: false,
             nm_polished: false,
-            grad_norm: 0.0,
             nll: SUBJECT_SENTINEL_NLL,
             kappas: Vec::new(),
             hard_reject: true,
@@ -3087,7 +3084,6 @@ fn find_ebe_solve(
             converged: true,
             used_fallback: false,
             nm_polished: false,
-            grad_norm: 0.0,
             nll,
             kappas: Vec::new(),
             hard_reject: false,
@@ -3875,7 +3871,6 @@ fn find_ebe_solve(
         converged: ebe_exit.converged(),
         used_fallback,
         nm_polished: ebe_exit == InnerExit::NmMoved,
-        grad_norm: 0.0, // not computed to avoid extra FD calls; available via nll.is_finite()
         nll,
         kappas: Vec::new(),
         hard_reject: false,
@@ -4478,7 +4473,6 @@ fn find_ebe_iov_seeded(
             converged: false,
             used_fallback: false,
             nm_polished: false,
-            grad_norm: 0.0,
             nll: start_nll,
             kappas: kappas_vec,
             hard_reject: true,
@@ -4814,7 +4808,6 @@ fn find_ebe_iov_seeded(
         converged: ebe_exit.converged() && nll.is_finite(),
         used_fallback,
         nm_polished: ebe_exit == InnerExit::NmMoved,
-        grad_norm: 0.0,
         nll,
         kappas: kappas_vec,
         hard_reject: false,
@@ -4837,7 +4830,6 @@ fn refused_iov_ebe(model: &CompiledModel, subject: &Subject) -> EbeResult {
         converged: true,
         used_fallback: false,
         nm_polished: false,
-        grad_norm: 0.0,
         nll: crate::stats::likelihood::IOV_FREM_REFUSAL_NLL,
         kappas: (0..k_occasions).map(|_| DVector::zeros(model.n_kappa)).collect(),
         hard_reject: false,
@@ -8858,7 +8850,6 @@ fn cancelled_ebe_placeholder(
         converged: false,
         used_fallback: false,
         nm_polished: false,
-        grad_norm: 0.0,
         nll: f64::INFINITY,
         kappas: vec![DVector::zeros(model.n_kappa); n_occ],
         hard_reject: true,
