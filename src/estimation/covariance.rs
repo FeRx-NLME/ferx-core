@@ -492,6 +492,18 @@ pub(crate) fn free_coordinate_names(template: &ModelParameters, free_idx: &[usiz
         .collect()
 }
 
+/// The subjects whose score row can be non-zero: those with a scored record, since the others
+/// return a zero row (`subject_total_score`), so `S` has rank at most this many, not
+/// `population.subjects.len()` (#3092). A mixture's mixing coordinate scores every subject, and a
+/// chain endpoint's single record is counted although it scores nothing: the first keeps the
+/// full count, the second is an over-count, so this stays an upper bound.
+pub(crate) fn n_scoring_subjects(model: &CompiledModel, population: &Population) -> usize {
+    if model.mixture.is_some() {
+        return population.subjects.len();
+    }
+    population.subjects.iter().filter(|s| s.n_scored_rows() > 0).count()
+}
+
 /// The step's reason when [`invert_cross_product`] rejects `S` under `covariance_method = s`,
 /// naming the cause (#1780), judged on the matrix the inverse judges (its unit-free scaling and
 /// floor): free coordinates whose score is zero in every subject; fewer subjects than free
@@ -503,6 +515,52 @@ pub(crate) fn free_coordinate_names(template: &ModelParameters, free_idx: &[usiz
 pub(crate) fn s_singular_msg(
     s: &DMatrix<f64>, units: &[CoordUnits], names: &[String], n_subjects: usize,
 ) -> String {
+    let n = s.nrows();
+    let by_design = n_subjects < n;
+    let (mut cause, zero) = s_parameter_causes(s, units, names, by_design);
+    if zero.len() < n && by_design {
+        let subjects = if n_subjects == 1 { "subject" } else { "subjects" };
+        cause.push(format!(
+            "With {n_subjects} {subjects} and {n} free parameters S has rank at most {n_subjects}, \
+             so it is singular on this design at any estimate."
+        ));
+        if zero.is_empty() {
+            cause.push(
+                "Use covariance_method = r or rsr, which never invert S; both need R positive \
+                 definite at the estimate, which after saem, imp, impmap or vi it may not be."
+                    .to_string(),
+            );
+        }
+    }
+    format!(
+        "Covariance step failed: the score cross-product matrix S is singular \
+         (covariance_method = s). {} SE estimates not available.",
+        cause.join(" ")
+    )
+}
+
+/// Why `S` cannot replace `R` on the #1781 fallback (#3093): the parameters
+/// [`s_parameter_causes`] names, as a clause of the warning's sentence. A design cause alone, or
+/// no finding, keeps the hedge [`S_RANK_DEFICIENT_REASON`], which the message replaces by the rank.
+fn fallback_s_reason(
+    s: &DMatrix<f64>, units: &[CoordUnits], names: &[String], n_subjects: usize,
+) -> String {
+    let (causes, _) = s_parameter_causes(s, units, names, n_subjects < s.nrows());
+    let reason = causes.join(" ");
+    let mut chars = reason.trim_end_matches('.').chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => S_RANK_DEFICIENT_REASON.to_string(),
+    }
+}
+
+/// What singular `S` says about the parameters, shared by `covariance_method = s` and the #1781
+/// fallback to it, so both routes name the same ones (#3093): the free coordinates whose score is
+/// zero in every subject (the second value) and, unless the design already explains the rank
+/// (`by_design`), the coordinates collinear or nearly zero. Empty for a design cause alone.
+pub(crate) fn s_parameter_causes(
+    s: &DMatrix<f64>, units: &[CoordUnits], names: &[String], by_design: bool,
+) -> (Vec<String>, Vec<usize>) {
     let n = s.nrows();
     let list = |ix: &[usize]| ix.iter().map(|&i| names[i].as_str()).collect::<Vec<_>>().join(", ");
     let c = unit_coordinate_scales(s, units).map_or_else(|| s.clone(), |d| unit_free(s, &d));
@@ -523,20 +581,7 @@ pub(crate) fn s_singular_msg(
             list(&zero)
         ));
     }
-    if zero.len() < n && n_subjects < n {
-        let subjects = if n_subjects == 1 { "subject" } else { "subjects" };
-        cause.push(format!(
-            "With {n_subjects} {subjects} and {n} free parameters S has rank at most {n_subjects}, \
-             so it is singular on this design at any estimate."
-        ));
-        if zero.is_empty() {
-            cause.push(
-                "Use covariance_method = r or rsr, which never invert S; both need R positive \
-                 definite at the estimate, which after saem, imp, impmap or vi it may not be."
-                    .to_string(),
-            );
-        }
-    } else if zero.len() < n {
+    if zero.len() < n && !by_design {
         // On the scored coordinates only: a zero score's null direction is degenerate with a
         // collinear one, so the eigensolver could mix the two and miscount `low`.
         let nz: Vec<usize> = (0..n).filter(|i| !zero.contains(i)).collect();
@@ -567,11 +612,7 @@ pub(crate) fn s_singular_msg(
             ));
         }
     }
-    format!(
-        "Covariance step failed: the score cross-product matrix S is singular \
-         (covariance_method = s). {} SE estimates not available.",
-        cause.join(" ")
-    )
+    (cause, zero)
 }
 
 /// The eigenvalue floor of [`invert_psd_with_floor`] for a spectrum whose largest is `max_eig`.
@@ -871,7 +912,7 @@ pub(crate) fn subject_total_score(
     options: &FitOptions,
 ) -> Vec<f64> {
     let subject = &population.subjects[subj_idx];
-    if subject.observations.is_empty() && subject.obs_records.is_empty() {
+    if subject.n_scored_rows() == 0 {
         return vec![0.0; x.len()];
     }
     let analytic = crate::sens::provider::analytic_outer_gradient_available(model)
@@ -2431,7 +2472,7 @@ fn covariance_step(
                 &s_free,
                 &unit_coords,
                 &free_coordinate_names(template, &free_idx),
-                population.subjects.len(),
+                n_scoring_subjects(model, population),
             )));
         };
         // #2797: `S⁻¹` conditional on the coordinates collapsed on the guard, once `S` itself
@@ -2888,7 +2929,7 @@ fn covariance_step(
             max_eigenvalue: inv.max_eigenvalue,
             s_unavailable,
             quadrature_nodes,
-            n_subjects: population.subjects.len(),
+            n_subjects: n_scoring_subjects(model, population),
             n_free: free_idx.len(),
             sir_interaction: options.interaction,
             sir_armed: sir_fallback_armed,
@@ -2953,8 +2994,14 @@ fn covariance_step(
                     fallback_to_s,
                     "only `CrossProduct` fails to combine, and a requested `s` returned before `R`"
                 );
+                let reason = fallback_s_reason(
+                    &s_free,
+                    &unit_coords,
+                    &free_coordinate_names(template, &free_idx),
+                    n_scoring_subjects(model, population),
+                );
                 return Some(CovarianceStepResult::FailedNonPd {
-                    reason: non_stationary(Some(S_RANK_DEFICIENT_REASON)),
+                    reason: non_stationary(Some(&reason)),
                     fallback_proposal: build_non_pd_fallback_proposal(
                         &hess_free_sym,
                         &free_idx,

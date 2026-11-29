@@ -1560,7 +1560,8 @@ impl Subject {
     /// two for one scored transition. Measured on the
     /// Gaussian observations alone, a binary-only or time-to-event-only subject counted as
     /// having none, so its unconverged EBE was never counted and never warned about. The reader's
-    /// "emptied by `[data_selection]`" test reads it too (#3148).
+    /// "emptied by `[data_selection]`" test reads it too (#3148), and so does the covariance step:
+    /// a subject with none has a zero score row (`n_scoring_subjects`, #3092).
     pub(crate) fn n_scored_rows(&self) -> usize {
         self.observations.len() + self.obs_records.len()
     }
