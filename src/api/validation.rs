@@ -86,6 +86,11 @@ pub(crate) fn undeclared_random_effect_message(names: &[&str]) -> String {
 /// A bound level block's synthesized index column is never named here:
 /// [`check_level_index_columns`] reports an unbound population first (#1647).
 pub(crate) fn check_covariates(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
+    // No subject carries anything: the empty population is `check_scored_observations`'s to
+    // refuse, naming the filter, not a covariate-read error that is only its symptom (#3190).
+    if population.subjects.is_empty() {
+        return Vec::new();
+    }
     let level_columns = bound_level_columns(model);
     let missing: Vec<&str> = model
         .referenced_covariates
