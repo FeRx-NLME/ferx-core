@@ -552,7 +552,8 @@ pub(crate) const SS_WARN_REL_TOL: f64 = 1e-2;
 /// `fit` neither clears nor drains this sink: it reports the notes of its pass at the
 /// estimates ([`ss_notes_at_estimates`], #1522), and its run's search notes leave with its
 /// [`run_scope`].
-type SsSink = std::sync::Mutex<std::collections::HashMap<u64, std::collections::BTreeSet<String>>>;
+type SsMap = std::collections::HashMap<u64, std::collections::BTreeSet<String>>;
+type SsSink = std::sync::Mutex<SsMap>;
 
 fn ss_nonconvergence_sink() -> &'static SsSink {
     static SINK: std::sync::OnceLock<SsSink> = std::sync::OnceLock::new();
@@ -560,11 +561,9 @@ fn ss_nonconvergence_sink() -> &'static SsSink {
 }
 
 /// The run sink, recovered from a poisoned lock as [`ss_at_estimates_lock`] is: a panic in one
-/// task must not lose every later note of the run (#3174).
-fn ss_sink_lock() -> std::sync::MutexGuard<
-    'static,
-    std::collections::HashMap<u64, std::collections::BTreeSet<String>>,
-> {
+/// task must not lose every later note of the run (#3174). Sound because every update under it is
+/// one idempotent insert or remove, so a panic cannot leave the map half-written.
+fn ss_sink_lock() -> std::sync::MutexGuard<'static, SsMap> {
     ss_nonconvergence_sink().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -623,10 +622,7 @@ pub(crate) fn note_ss_nonconvergence_if_capped(
 /// ([`ss_notes_at_estimates`]); [`SS_COLLECTING`] counts them, so a note written while none is
 /// collecting takes no lock here. A poisoned lock is recovered, on both sides, so a note is never
 /// dropped for it.
-fn ss_at_estimates_lock() -> std::sync::MutexGuard<
-    'static,
-    std::collections::HashMap<u64, std::collections::BTreeSet<String>>,
-> {
+fn ss_at_estimates_lock() -> std::sync::MutexGuard<'static, SsMap> {
     static AT: std::sync::OnceLock<SsSink> = std::sync::OnceLock::new();
     AT.get_or_init(std::sync::Mutex::default)
         .lock()
@@ -835,8 +831,8 @@ mod ss_warn_tests {
     }
 
     /// #3174: a panic that poisons the run sink does not lose the run's later notes, nor leave its
-    /// bucket behind. Mutation: `.lock().ok()` / `if let Ok` at the sink's sites → the note is
-    /// lost and the take returns nothing.
+    /// bucket behind when the run ends. Mutation: `.lock().ok()` in the drain → the take returns
+    /// nothing; `if let Ok` in `drop_ss_run` → the bucket outlives its scope.
     #[test]
     fn a_poisoned_run_sink_still_keeps_and_frees_the_notes() {
         let _run = run_scope();
@@ -846,10 +842,15 @@ mod ss_warn_tests {
             panic!("poison the sink");
         });
         assert!(poisoner.join().is_err() && ss_nonconvergence_sink().is_poisoned());
-        note_ss_nonconvergence_if_capped(false, 1.0, 2.0, 10.0);
         let want = ss_equilibration_tail_warning(false, 1.0, 2.0, 10.0).unwrap();
+        note_ss_nonconvergence_if_capped(false, 1.0, 2.0, 10.0);
         assert_eq!(take_ss_nonconvergence_warnings(), vec![want]);
-        assert!(take_ss_nonconvergence_warnings().is_empty());
+        note_ss_nonconvergence_if_capped(false, 1.0, 2.0, 10.0);
+        let key = ss_run_key();
+        assert!(ss_sink_lock().contains_key(&key));
+        drop_ss_run(key);
+        assert!(!ss_sink_lock().contains_key(&key));
+        ss_nonconvergence_sink().clear_poison();
     }
 
     /// Every clear and every take counts as a drain on the calling thread (#2071).
