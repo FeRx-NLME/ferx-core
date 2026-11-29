@@ -3765,7 +3765,7 @@ impl ProfileCtx<'_> {
                     &s,
                     &units,
                     &crate::estimation::covariance::free_coordinate_names(&unheld, &free_all),
-                    crate::estimation::covariance::n_scoring_subjects(self.population),
+                    crate::estimation::covariance::n_scoring_subjects(self.model, self.population),
                 )
             })?;
         // #2816: `S⁻¹` conditional on the coordinates collapsed on the guard, once `S` itself

@@ -412,7 +412,8 @@ fn the_design_sentence_counts_only_subjects_with_a_score() {
         exclusions: None,
         warnings: Vec::new(),
     };
-    let n = super::n_scoring_subjects(&pop);
+    let (model, _, _) = crate::estimation::inner_optimizer::test_helpers::warfarin_iov_fixture();
+    let n = super::n_scoring_subjects(&model, &pop);
     assert_eq!(n, 2);
     let m = singular_msg(&cross(&[[1.0, 2.0, 0.5], [-1.0, 0.5, 2.0]]), n);
     assert!(m.contains("With 2 subjects and 3 free parameters S has rank at most 2"), "{m}");

@@ -492,10 +492,15 @@ pub(crate) fn free_coordinate_names(template: &ModelParameters, free_idx: &[usiz
         .collect()
 }
 
-/// The subjects with a scored record. The others have a zero score row (`subject_total_score`),
-/// so `S` has rank at most this many, not `population.subjects.len()` (#3092). A chain endpoint's
-/// single record is counted although it scores nothing, so this stays an upper bound.
-pub(crate) fn n_scoring_subjects(population: &Population) -> usize {
+/// The subjects whose score row can be non-zero: those with a scored record, since the others
+/// return a zero row (`subject_total_score`), so `S` has rank at most this many, not
+/// `population.subjects.len()` (#3092). A mixture's mixing coordinate scores every subject, and a
+/// chain endpoint's single record is counted although it scores nothing: the first keeps the
+/// full count, the second is an over-count, so this stays an upper bound.
+pub(crate) fn n_scoring_subjects(model: &CompiledModel, population: &Population) -> usize {
+    if model.mixture.is_some() {
+        return population.subjects.len();
+    }
     population.subjects.iter().filter(|s| s.n_scored_rows() > 0).count()
 }
 
@@ -2438,7 +2443,7 @@ fn covariance_step(
                 &s_free,
                 &unit_coords,
                 &free_coordinate_names(template, &free_idx),
-                n_scoring_subjects(population),
+                n_scoring_subjects(model, population),
             )));
         };
         // #2797: `S⁻¹` conditional on the coordinates collapsed on the guard, once `S` itself
@@ -2895,7 +2900,7 @@ fn covariance_step(
             max_eigenvalue: inv.max_eigenvalue,
             s_unavailable,
             quadrature_nodes,
-            n_subjects: population.subjects.len(),
+            n_subjects: n_scoring_subjects(model, population),
             n_free: free_idx.len(),
             sir_interaction: options.interaction,
             sir_armed: sir_fallback_armed,
