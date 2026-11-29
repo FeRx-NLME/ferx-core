@@ -10033,12 +10033,14 @@ fn parse_markov_model_block(
     }
 
     // Reject a literal `TIME` reference in an intensity (or in an
-    // `[individual_parameters]` value an intensity reaches). The CTMM is
-    // time-homogeneous: the generator is built once per subject, *outside* any
-    // model-time scope (unlike the binary logit, which is wrapped per record), so
+    // `[individual_parameters]` value an intensity reaches). Neither generator kind
+    // binds model time: a time-homogeneous generator is built once per subject, and a
+    // drug-driven one is evaluated at the ODE states along each gap — both *outside*
+    // any model-time scope (unlike the binary logit, which is wrapped per record). So
     // `Expression::Time` would resolve to the thread-local default 0.0 and the fit
     // would silently drop the time term. The TV-covariate guard does not catch this —
-    // `TIME` is not a covariate. A drug/time-driven Q(t) is Phase 6.
+    // `TIME` is not a covariate. A time-varying intensity references an ODE state
+    // instead (a concentration, or a clock `d/dt(clock) = 1`).
     {
         let mut time_hit = false;
         {
@@ -10053,11 +10055,14 @@ fn parse_markov_model_block(
             visit_stmt_nodes(&needed_indiv_stmts, &mut mark);
         }
         if time_hit {
-            return Err("[markov_model]: a transition intensity references TIME. The CTMM is \
-                 time-homogeneous — the generator is built once per subject and evaluated \
-                 outside any model-time scope, so TIME would silently resolve to 0. Write the \
-                 intensity in terms of θ/η/covariates only; a time-varying (drug-driven) \
-                 generator Q(t) is Phase 6."
+            return Err("[markov_model]: a transition intensity references TIME. Intensities \
+                 are evaluated without the record time, for a time-homogeneous and a \
+                 drug-driven generator alike, so TIME would silently read 0. For an intensity \
+                 that changes over time, reference a state of an ODE model in the transition: \
+                 a drug concentration, or a clock `d/dt(clock) = 1`, which counts time from \
+                 the subject's first dose, Gaussian observation, EVID 2 row or reset (from \
+                 TIME 0 if it has none) and restarts at an EVID 3/4 reset. See the drug-driven \
+                 intensities section of the [markov_model] docs."
                 .to_string());
         }
     }

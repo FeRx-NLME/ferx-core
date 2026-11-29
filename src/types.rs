@@ -4736,9 +4736,10 @@ pub enum EndpointLikelihood {
     /// `s ∈ {0..S−1}` is observed via [`ObsRecord::DiscreteState`] at irregular
     /// times, and the per-subject data term is `−Σ_m log P(Δt_m)[s_m, s_{m+1}]`
     /// with the transition-probability matrix `P(Δt) = expm(Q·Δt)` (§3.4/§8.7 of
-    /// `plans/tte-survival-markov.md`). **Time-homogeneous** (Phase 5): the
-    /// generator `Q(θ,η,cov)` is built once per subject from a baseline covariate
-    /// snapshot; a drug-driven `Q(t)` is Phase 6. Gated behind `markov`
+    /// `plans/tte-survival-markov.md`). A time-homogeneous generator `Q(θ,η,cov)`
+    /// is built once per subject from a baseline covariate snapshot; a drug-driven
+    /// one (non-empty `generator_states`) is evaluated at the ODE states along
+    /// each gap. Neither reads the record time. Gated behind `markov`
     /// (which implies `survival`).
     #[cfg(feature = "markov")]
     Ctmm {
