@@ -281,7 +281,22 @@ fn param_corr_warning_names_one_reason() {
     let type_text = "are not both log-normal";
     let sign_text = "with both signs";
     // (types, signs, discriminating phrase, absent phrase)
-    let cases: [([Option<EtaParamType>; 2], [Option<i8>; 2], &str, &str); 7] = [
+    let cases: [([Option<EtaParamType>; 2], [Option<i8>; 2], &str, &str); 9] = [
+        // Review r1 finding 1: a known, opposite sign beside a non-closed type
+        // is still the plain eta-level value the warning names (+0.25, not
+        // −0.25). Dies under: the sign applied before the type check.
+        (
+            [Some(Custom), ln],
+            [Some(-1), Some(1)],
+            "(ETA_V is log_normal, ETA_CL is custom)",
+            sign_text,
+        ),
+        (
+            [Some(Logit), ln],
+            [Some(1), Some(-1)],
+            "(ETA_V is log_normal, ETA_CL is logit)",
+            sign_text,
+        ),
         ([ln, add], [Some(-1), Some(-1)], "", ""),
         ([Some(Custom), ln], [Some(1), None], "(ETA_V is log_normal, ETA_CL is custom)", sign_text),
         ([Some(Logit), add], [None, None], "(ETA_V is additive, ETA_CL is logit)", sign_text),

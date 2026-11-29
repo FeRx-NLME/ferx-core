@@ -292,6 +292,24 @@ fn ln_add(cov: f64, w_ii: f64, w_jj: f64) -> f64 {
     }
 }
 
+/// The closed-form parameter-scale correlation of a pair of log-normal (`ln_*`)
+/// or additive ETAs at covariance `cov` (already signed, #3262).
+fn closed_form(ln_i: bool, ln_j: bool, cov: f64, w_ii: f64, w_jj: f64) -> f64 {
+    match (ln_i, ln_j) {
+        (true, true) => {
+            let den = ((w_ii.exp() - 1.0) * (w_jj.exp() - 1.0)).sqrt();
+            if den > 0.0 {
+                (cov.exp() - 1.0) / den
+            } else {
+                0.0
+            }
+        }
+        (false, false) => eta_level(cov, w_ii, w_jj),
+        (true, false) => ln_add(cov, w_ii, w_jj),
+        (false, true) => ln_add(cov, w_jj, w_ii),
+    }
+}
+
 /// Compute a parameter-level correlation matrix from an omega/kappa matrix.
 ///
 /// The formula is chosen from each ETA's type alone (`types`, parallel to
@@ -354,47 +372,31 @@ pub(crate) fn compute_param_corr(
             let (t_i, t_j) = (types.get(i).copied().flatten(), types.get(j).copied().flatten());
             let closed = |t| matches!(t, Some(LogNormal | Additive));
             let (s_i, s_j) = (signs.get(i).copied().flatten(), signs.get(j).copied().flatten());
-            let cov = match (s_i, s_j) {
-                (Some(a), Some(b)) => f64::from(a * b) * cov,
-                _ if closed(t_i) && closed(t_j) => {
-                    let mixed: Vec<&str> = [(s_i, name_i), (s_j, name_j)]
-                        .into_iter()
-                        .filter_map(|(s, name)| s.is_none().then_some(name))
-                        .collect();
-                    let verb = if mixed.len() == 1 { "enters" } else { "enter" };
-                    warnings.push(format!(
-                        "{warn_prefix}: {name_i} × {name_j}: {} {verb} with both signs \
-                         (+η and −η); falling back to eta-level correlation",
-                        mixed.join(" and "),
-                    ));
-                    corr[(i, j)] = eta_level(cov, w_ii, w_jj);
-                    corr[(j, i)] = corr[(i, j)];
-                    continue;
-                }
-                // The type arm below warns; the sign is never read there.
-                _ => cov,
-            };
-            let c = match (t_i, t_j) {
-                (Some(LogNormal), Some(LogNormal)) => {
-                    let num = cov.exp() - 1.0;
-                    let den = ((w_ii.exp() - 1.0) * (w_jj.exp() - 1.0)).sqrt();
-                    if den > 0.0 {
-                        num / den
-                    } else {
-                        0.0
-                    }
-                }
-                (Some(Additive), Some(Additive)) => eta_level(cov, w_ii, w_jj),
-                (Some(LogNormal), Some(Additive)) => ln_add(cov, w_ii, w_jj),
-                (Some(Additive), Some(LogNormal)) => ln_add(cov, w_jj, w_ii),
-                _ => {
-                    let (s_i, s_j) = (named_scale(types, i), named_scale(types, j));
-                    warnings.push(format!(
-                        "{warn_prefix}: {name_i} × {name_j} are not both log-normal \
-                         ({name_i} is {s_i}, {name_j} is {s_j}); falling back to eta-level correlation",
-                    ));
-                    eta_level(cov, w_ii, w_jj)
-                }
+            // The type first: a pair with no closed form is the plain
+            // eta-level value its warning names, whatever the signs (review r1
+            // finding 1). The sign enters only the closed forms.
+            let c = if !(closed(t_i) && closed(t_j)) {
+                let (s_i, s_j) = (named_scale(types, i), named_scale(types, j));
+                warnings.push(format!(
+                    "{warn_prefix}: {name_i} × {name_j} are not both log-normal \
+                     ({name_i} is {s_i}, {name_j} is {s_j}); falling back to eta-level correlation",
+                ));
+                eta_level(cov, w_ii, w_jj)
+            } else if let (Some(a), Some(b)) = (s_i, s_j) {
+                let ln = |t| t == Some(LogNormal);
+                closed_form(ln(t_i), ln(t_j), f64::from(a * b) * cov, w_ii, w_jj)
+            } else {
+                let mixed: Vec<&str> = [(s_i, name_i), (s_j, name_j)]
+                    .into_iter()
+                    .filter_map(|(s, name)| s.is_none().then_some(name))
+                    .collect();
+                let verb = if mixed.len() == 1 { "enters" } else { "enter" };
+                warnings.push(format!(
+                    "{warn_prefix}: {name_i} × {name_j}: {} {verb} with both signs \
+                     (+η and −η); falling back to eta-level correlation",
+                    mixed.join(" and "),
+                ));
+                eta_level(cov, w_ii, w_jj)
             };
             corr[(i, j)] = c;
             corr[(j, i)] = c;
