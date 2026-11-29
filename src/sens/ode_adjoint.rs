@@ -1972,10 +1972,7 @@ fn record_analytic_events<T: VmNum>(
     }
     // Scaling then LTBS, each observation at its own record's parameters (its occasion's
     // `[η, κ_g]` under IOV): production's per-observation `obs_scale_divisors` (#3248).
-    // Asymmetry, recorded: an unlabelled observation of an IOV subject reads occasion 0 here
-    // (`record_pk_inputs`), as its structural parameters already do in `predict_iov`, whose
-    // scale for a subject with no occasion labels at all uses κ = 0 instead. Only a
-    // hand-built subject with no labels and an occasion-0 dose row reaches the gap.
+    // An unlabelled observation reads κ = 0, as in `predict_iov` (`obs_row_occasion`, #3271).
     let key = |j: usize| obs[j];
     let slot = |j: usize, sl: usize| snaps[obs[j]].1.get(sl).copied().unwrap_or(T::from_f64(0.0));
     closed_form_finish(model, subject, theta, eta, th, et, prog, Some((&key, &slot)), preds)
