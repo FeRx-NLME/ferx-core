@@ -7266,10 +7266,19 @@ fn foce_kernel_declines_woodbury_on_a_near_singular_row() {
     FORCE_WOODBURY.with(|c| c.set(false));
     eprintln!("near-singular row: gated F gap {:.3e}, ungated {:.3e}", gated.0, ungated.0);
     // Measured on macOS arm64 (#2441, t = 20 h): ungated 7.4e-2 relative, gated 7.7e-12 (3.2e-11
-    // since #2988 rotates the rows into `I + S` rather than factoring the dense `R̃`). Linux
+    // since #2988 rotates the rows into `I + S`, see below). Linux
     // x86_64 (#2988): ungated 1.03e-2 (1.5× over its bound), gated 3.198e-11 (7.8× headroom on
     // the 2.5e-10 bound, kept from the t = 23 h fixture, 2.3e-11). Either reddens if the gate
     // stops separating them.
+    //
+    // Whose error the 3.2e-11 is (#3175): the oracle's. In 80-digit arithmetic on this fixture's
+    // dumped inputs (`F = ½(r̃ᵀR̃⁻¹r̃ + log|R̃|)`, `R̃ = R⁰ + HΩHᵀ`; exact 12154.06558139076821),
+    // `F_kernel − F_exact` is −3.89e-7 for production's dense Cholesky (3.2e-11 relative), −1.4e-11
+    // for the rotated kernel (1.2e-15) and +125.14 for the Woodbury kernel (1.0e-2). That is
+    // consistent with rounding at cond₂(R̃) = 1.8e6 (≈ cond·ε·|F| ≈ 2e-6); the rotation works on
+    // the factor of `I + S`, cond(I + S) = 2.8e17, never on `I + S` itself. The old dense kernel
+    // shared the oracle's error, so it read 7.7e-12; the accurate rotation exposes it. Linux
+    // x86_64; the 2.5e-10 bound is headroom over that, and the script is in #3175's description.
     assert!(
         ungated.0 > 7e-3,
         "the fixture no longer exposes the Woodbury loss (ungated gap {:.2e})",
