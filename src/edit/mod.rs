@@ -317,11 +317,35 @@ impl ModelText {
         code_of(&self.lines[i])
     }
 
-    /// Replace line `i`, keeping its original indentation and terminator.
+    /// Replace line `i`, keeping its original indentation and terminator. The comment goes: it
+    /// described the code that was there.
     pub(crate) fn set_code(&mut self, i: usize, code: &str) {
         let indent = leading_ws(&self.lines[i]).to_string();
         let term = terminator_of(&self.lines[i]).to_string();
         self.lines[i] = format!("{indent}{code}{term}");
+    }
+
+    /// [`set_code`](Self::set_code) for a rewrite that gives the same line a new value: the
+    /// end-of-line comment stays, with the spacing before it (#3229). Dropped if the new code
+    /// would swallow it into an open quote.
+    pub(crate) fn set_value(&mut self, i: usize, code: &str) {
+        let line = &self.lines[i];
+        let term = terminator_of(line);
+        let Some(at) = comment_start(line) else { return self.set_code(i, code) };
+        let body = &line[..line.len() - term.len()];
+        let comment = &body[body[..at].trim_end().len()..];
+        let kept = format!("{code}{comment}");
+        let fits =
+            comment_start(&kept) == Some(code.len() + comment.len() - comment.trim_start().len());
+        let tail = if fits { comment } else { "" };
+        self.lines[i] = format!("{}{code}{tail}{term}", leading_ws(line));
+    }
+
+    /// [`set_span`](Self::set_span) through [`set_value`](Self::set_value).
+    #[must_use]
+    pub(crate) fn set_span_value(&mut self, span: &Range<usize>, code: &str) -> Vec<usize> {
+        self.set_value(span.start, code);
+        (span.start + 1..span.end).collect()
     }
 
     /// Delete the given line indices.
@@ -450,6 +474,11 @@ fn split_keeping_terminators(src: &str) -> Vec<String> {
 /// towards keeping text: a hash that keeps too much costs a refit, one that
 /// keeps too little costs a wrong answer.
 pub(crate) fn code_of(line: &str) -> &str {
+    line[..comment_start(line).unwrap_or(line.len())].trim()
+}
+
+/// Where `line`'s comment starts (the rule of [`code_of`]), if it has one.
+fn comment_start(line: &str) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut quote: Option<u8> = None;
     for (i, &b) in bytes.iter().enumerate() {
@@ -461,13 +490,11 @@ pub(crate) fn code_of(line: &str) -> &str {
             }
             None if b == b'"' || b == b'\'' => quote = Some(b),
             // Both markers are ASCII, so `i` is always a char boundary.
-            None if b == b'#' || (b == b'/' && bytes.get(i + 1) == Some(&b'/')) => {
-                return line[..i].trim();
-            }
+            None if b == b'#' || (b == b'/' && bytes.get(i + 1) == Some(&b'/')) => return Some(i),
             None => {}
         }
     }
-    line.trim()
+    None
 }
 
 /// The leading whitespace of a line, excluding its own terminator (a blank

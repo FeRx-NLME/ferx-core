@@ -272,6 +272,63 @@ fn code_of_still_strips_a_comment_that_follows_a_quoted_value() {
     assert_eq!(slashes.canonical_hash(), without.canonical_hash());
 }
 
+#[test]
+fn a_value_rewrite_keeps_its_end_of_line_comment_and_a_structural_one_does_not() {
+    // #3229: `set_code` kept a line's indentation and terminator but not its comment, so every
+    // edit dropped one (ferx-r documents that they are kept). A rewrite that gives the same line
+    // a new value (`SetFitOption`, `SeedInits`) keeps it, with the spacing before it, `#` or
+    // `//`, CRLF; a line with no comment gains none; a new value that opens a quote keeps none
+    // (the comment would read as quoted). A rewrite that changes what the line says, here a
+    // reordered σ pair, drops it: the comment described the old line, and kept in place it would
+    // label another σ.
+    let mut text = ModelText::parse(
+        "[fit_options]\r\n  method  = foce   # the estimator\r\n  maxiter = 300 // budget\r\n  \
+         gradient = fd\n  label = x  # note\n",
+    )
+    .unwrap();
+    for (key, value) in
+        [("method", "focei"), ("maxiter", "500"), ("gradient", "analytic"), ("label", "it's")]
+    {
+        apply(&mut text, ModelEdit::SetFitOption { key: key.into(), value: value.into() });
+    }
+    let out = text.render();
+    for want in [
+        "  method  = focei   # the estimator\r\n",
+        "  maxiter = 500 // budget\r\n",
+        "  gradient = analytic\n",
+        "  label = it's\n",
+    ] {
+        assert!(out.contains(want), "missing {want:?} in {out:?}");
+    }
+
+    let fit = fit_with(&["TVCL"], &[0.35], &["ETA_CL"], &[0.22], &["PROP_ERR"], &[0.05]);
+    let mut text = ModelText::parse(
+        "[parameters]\n  theta TVCL(0.2, 0.001, 10.0)  # clearance\n  omega ETA_CL ~ 0.09 // IIV\n  \
+         sigma PROP_ERR ~ 0.02 (sd)   # proportional\n  sigma ADD_ERR ~ 0.5 (sd)  # additive\n",
+    )
+    .unwrap();
+    apply(&mut text, ModelEdit::SeedInits(&fit));
+    let params = text.render();
+    assert!(params.contains("  theta TVCL(0.35, 0.001, 10.0)  # clearance\n"), "{params}");
+    assert!(params.contains("  omega ETA_CL ~ 0.22 // IIV\n"), "{params}");
+    assert!(params.contains("  sigma PROP_ERR ~ 0.05 (sd)   # proportional\n"), "{params}");
+
+    apply(
+        &mut text,
+        ModelEdit::SetErrorModel(ErrorSpecText::new(
+            "DV",
+            ErrorForm::Combined,
+            vec![
+                SigmaDecl { name: "ADD_ERR".into(), init: 0.5, as_sd: true },
+                SigmaDecl { name: "PROP_ERR".into(), init: 0.05, as_sd: true },
+            ],
+        )),
+    );
+    let out = text.render();
+    let sigmas: Vec<&str> = out.lines().filter(|l| l.contains("sigma ")).collect();
+    assert_eq!(sigmas, ["  sigma ADD_ERR ~ 0.5 (sd)", "  sigma PROP_ERR ~ 0.05 (sd)"], "{out}");
+}
+
 // ── SetFitOption ───────────────────────────────────────────────────────────
 
 #[test]

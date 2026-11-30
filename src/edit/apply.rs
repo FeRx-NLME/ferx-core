@@ -1391,7 +1391,7 @@ fn seed_inits(text: &mut ModelText, fit: &FitResult) -> Result<(), String> {
         let Some((line, decl)) = crate::parser::eta_shape::pin_auto_theta(&code, init_of) else {
             continue;
         };
-        let stale = text.set_span(&span, &line);
+        let stale = text.set_span_value(&span, &line);
         text.delete_lines(stale);
         text.append_to_block("parameters", &decl);
     }
@@ -1432,7 +1432,7 @@ fn seed_inits(text: &mut ModelText, fit: &FitResult) -> Result<(), String> {
             // for free, which is right: it has no single init to write.
             if let Some(v) = theta.get(&caps[2]).copied().filter(|v| v.is_finite()) {
                 let new = format!("{}{}{}", &caps[1], num(v), &caps[4]);
-                stale.extend(text.set_span(&span, &new));
+                stale.extend(text.set_span_value(&span, &new));
             }
         } else if let Some(caps) = OMEGA_RE.captures(&code) {
             let Some(k) = eta_index.get(&caps[2]).copied() else {
@@ -1445,14 +1445,18 @@ fn seed_inits(text: &mut ModelText, fit: &FitResult) -> Result<(), String> {
             // The declaration's own scale wins: rewriting `(sd)` as a variance
             // would change the number's meaning as well as its value.
             let value = if SD_RE.is_match(&code) { var.sqrt() } else { var };
-            stale.extend(text.set_span(&span, &format!("{}{}{}", &caps[1], num(value), &caps[4])));
+            stale.extend(
+                text.set_span_value(&span, &format!("{}{}{}", &caps[1], num(value), &caps[4])),
+            );
         } else if let Some(caps) = SIGMA_RE.captures(&code) {
             // `FitResult::sigma` is on the SD scale throughout the engine.
             let Some(sd) = sigma.get(&caps[2]).copied().filter(|v| v.is_finite()) else {
                 continue;
             };
             let value = if SD_RE.is_match(&code) { sd } else { sd * sd };
-            stale.extend(text.set_span(&span, &format!("{}{}{}", &caps[1], num(value), &caps[4])));
+            stale.extend(
+                text.set_span_value(&span, &format!("{}{}{}", &caps[1], num(value), &caps[4])),
+            );
         } else if let Some(caps) = BLOCK_OMEGA_RE.captures(&code) {
             let idx: Option<Vec<usize>> =
                 block_names(&caps[2]).iter().map(|n| eta_index.get(n.as_str()).copied()).collect();
@@ -1460,9 +1464,10 @@ fn seed_inits(text: &mut ModelText, fit: &FitResult) -> Result<(), String> {
             let Some(values) = triangle_of(&fit.omega, &idx) else {
                 continue;
             };
-            stale.extend(
-                text.set_span(&span, &format!("{}[{}]{}", &caps[1], values.join(", "), &caps[4])),
-            );
+            stale.extend(text.set_span_value(
+                &span,
+                &format!("{}[{}]{}", &caps[1], values.join(", "), &caps[4]),
+            ));
         } else if let Some(caps) = KAPPA_RE.captures(&code) {
             let (Some(k), Some(iov)) = (kappa_index.get(&caps[2]).copied(), omega_iov) else {
                 continue;
@@ -1472,7 +1477,9 @@ fn seed_inits(text: &mut ModelText, fit: &FitResult) -> Result<(), String> {
                 continue;
             }
             let value = if SD_RE.is_match(&code) { var.sqrt() } else { var };
-            stale.extend(text.set_span(&span, &format!("{}{}{}", &caps[1], num(value), &caps[4])));
+            stale.extend(
+                text.set_span_value(&span, &format!("{}{}{}", &caps[1], num(value), &caps[4])),
+            );
         } else if let Some(caps) = BLOCK_KAPPA_RE.captures(&code) {
             let Some(iov) = omega_iov else { continue };
             let idx: Option<Vec<usize>> = block_names(&caps[2])
@@ -1483,9 +1490,10 @@ fn seed_inits(text: &mut ModelText, fit: &FitResult) -> Result<(), String> {
             let Some(values) = triangle_of(iov, &idx) else {
                 continue;
             };
-            stale.extend(
-                text.set_span(&span, &format!("{}[{}]{}", &caps[1], values.join(", "), &caps[4])),
-            );
+            stale.extend(text.set_span_value(
+                &span,
+                &format!("{}[{}]{}", &caps[1], values.join(", "), &caps[4]),
+            ));
         }
     }
     text.delete_lines(stale);
@@ -1518,7 +1526,7 @@ fn set_fit_option(text: &mut ModelText, key: &str, value: &str) -> Result<(), St
             // Keep the author's column alignment: only the value is replaced.
             let code = text.code(i).to_string();
             let (lhs, _) = code.split_once('=').expect("matched on the `=`");
-            text.set_code(i, &format!("{lhs}= {}", value.trim()));
+            text.set_value(i, &format!("{lhs}= {}", value.trim()));
         }
         None => text.append_to_block("fit_options", &format!("{key} = {}", value.trim())),
     }
