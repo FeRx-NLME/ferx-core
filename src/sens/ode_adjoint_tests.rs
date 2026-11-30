@@ -7265,6 +7265,115 @@ const SS_ORAL_Q24: &str = r#"
   DV ~ proportional(PROP_ERR)
 "#;
 
+/// A double-double number `hi + lo` (~32 significant digits): the extended-precision oracle
+/// of [`foce_f_double_double`] without a new dependency (#3175).
+#[derive(Clone, Copy)]
+struct Dd(f64, f64);
+
+impl Dd {
+    fn of(x: f64) -> Self {
+        Dd(x, 0.0)
+    }
+    fn renorm(s: f64, e: f64) -> Self {
+        let hi = s + e;
+        Dd(hi, e - (hi - s))
+    }
+    /// `ln(hi + lo)`: `ln(hi)` (one rounding, absolute error ≤ 0.5 ulp of `|ln hi|`) plus
+    /// the first-order term in `lo/hi`.
+    fn ln(self) -> f64 {
+        self.0.ln() + self.1 / self.0
+    }
+}
+
+impl std::ops::Add for Dd {
+    type Output = Dd;
+    fn add(self, y: Dd) -> Dd {
+        let s = self.0 + y.0;
+        let bb = s - self.0;
+        let e = (self.0 - (s - bb)) + (y.0 - bb);
+        Dd::renorm(s, e + self.1 + y.1)
+    }
+}
+
+impl std::ops::Sub for Dd {
+    type Output = Dd;
+    fn sub(self, y: Dd) -> Dd {
+        self + Dd(-y.0, -y.1)
+    }
+}
+
+impl std::ops::Mul for Dd {
+    type Output = Dd;
+    fn mul(self, y: Dd) -> Dd {
+        let p = self.0 * y.0;
+        let e = self.0.mul_add(y.0, -p);
+        Dd::renorm(p, e + self.0 * y.1 + self.1 * y.0)
+    }
+}
+
+impl std::ops::Div for Dd {
+    type Output = Dd;
+    fn div(self, y: Dd) -> Dd {
+        let q1 = self.0 / y.0;
+        let r = self - y * Dd::of(q1);
+        let q2 = r.0 / y.0;
+        let r = r - y * Dd::of(q2);
+        Dd::renorm(q1, q2) + Dd::of(r.0 / y.0)
+    }
+}
+
+/// FOCE's linearised `F = ½(rᵀR̃⁻¹r + log|R̃|)` in double-double, from the `f64` inputs
+/// taken as exact: `r = y − f + Gη`, `R̃ = diag(R⁰) + GΩGᵀ`, eliminated without pivoting
+/// (`R̃` is SPD). Its error is ~`1e-32·cond(R̃)`, so at `cond(R̃) ≈ 1e11` it outranks any
+/// `f64` evaluation by ten orders (#3175).
+fn foce_f_double_double(
+    y: &[f64], f: &[f64], g: &[Vec<f64>], eta: &[f64], omega: &[Vec<f64>], r0: &[f64],
+) -> f64 {
+    let (n, m) = (y.len(), eta.len());
+    let sum = |it: &mut dyn Iterator<Item = Dd>| it.fold(Dd::of(0.0), |a, b| a + b);
+    let r: Vec<Dd> = (0..n)
+        .map(|j| {
+            Dd::of(y[j]) - Dd::of(f[j]) + sum(&mut (0..m).map(|k| Dd::of(g[j][k]) * Dd::of(eta[k])))
+        })
+        .collect();
+    let mut a: Vec<Vec<Dd>> = (0..n)
+        .map(|i| {
+            let mut row: Vec<Dd> = (0..n)
+                .map(|j| {
+                    let gog = sum(&mut (0..m).flat_map(|k| {
+                        (0..m).map(move |l| Dd::of(g[i][k]) * Dd::of(omega[k][l]) * Dd::of(g[j][l]))
+                    }));
+                    if i == j {
+                        gog + Dd::of(r0[i])
+                    } else {
+                        gog
+                    }
+                })
+                .collect();
+            row.push(r[i]);
+            row
+        })
+        .collect();
+    let mut log_det = 0.0;
+    for c in 0..n {
+        let piv = a[c][c];
+        assert!(piv.0 > 0.0, "R̃ not positive definite at pivot {c}");
+        log_det += piv.ln();
+        for i in c + 1..n {
+            let fac = a[i][c] / piv;
+            for k in c..=n {
+                a[i][k] = a[i][k] - fac * a[c][k];
+            }
+        }
+    }
+    let mut x = vec![Dd::of(0.0); n];
+    for i in (0..n).rev() {
+        x[i] = (a[i][n] - sum(&mut (i + 1..n).map(|k| a[i][k] * x[k]))) / a[i][i];
+    }
+    let quad = sum(&mut (0..n).map(|i| r[i] * x[i]));
+    0.5 * (quad.0 + quad.1 + log_det)
+}
+
 /// #2093 review (round 2, finding 9): base's `foce_rtilde_inverse` declined the Woodbury
 /// identity above `1 + tr(S) = 1e6` (#1498), and the adjoint's FOCE kernel had no such gate.
 /// On this subject the typical prediction at t = 20 h is ~5.3e-8, so its `R⁰` is ~1.1e-18
@@ -7313,6 +7422,48 @@ fn foce_kernel_declines_woodbury_on_a_near_singular_row() {
         ungated.0
     );
     assert!(gated.0 < 2.5e-10, "gated FOCE F vs production: {:.2e}", gated.0);
+
+    // #3175: production's dense Cholesky of `R̃` at `cond(R̃) ≈ 1e11` is no oracle for the
+    // rotation, so the gap above cannot say whose error it is. Measured on Linux x86_64
+    // against `F` in double-double from the same inputs: the rotation 1.197e-15 relative,
+    // production's dense `F` 3.198e-11. A one-off exact-rational evaluation of the dumped
+    // inputs agrees: rotation 1.150e-15, dense 3.198e-11, forced Woodbury 1.030e-2 (the
+    // double-double oracle's own error is its final `f64` rounding, ~7e-17 relative). The
+    // whole gated gap is the oracle's. The 1e-14 bound sits 8.4× over the rotation and
+    // 3200× under the dense factor, which is the straddle: serving these rows through a
+    // dense factor of `R̃` instead of the rotation reddens it.
+    let preds = crate::pk::compute_predictions_with_tv(&model, &s, &p.theta, eta.as_slice());
+    let hm = exact_eta_jacobian(&model, &s, &p.theta, eta.as_slice()).expect("η-Jacobian");
+    let g: Vec<Vec<f64>> = (0..hm.nrows()).map(|j| hm.row(j).iter().copied().collect()).collect();
+    let frozen = crate::stats::likelihood::population_variance_preds(&model, &s, &p.theta, 3)
+        .expect("FOCE freezes the variance at η = 0");
+    let r0: Vec<f64> =
+        frozen.iter().map(|&f| model.residual_variance_at(1, f, &p.sigma.values)).collect();
+    let omega: Vec<Vec<f64>> =
+        (0..3).map(|i| (0..3).map(|j| p.omega.matrix[(i, j)]).collect()).collect();
+    let exact = foce_f_double_double(&s.observations, &preds, &g, eta.as_slice(), &omega, &r0);
+    let ctx = crate::sens::focei_kernel::LikCtx::new(&model, &s, &p);
+    let pt = crate::sens::focei_kernel::ParT::of(&model, &s, &p);
+    let rotated =
+        crate::sens::focei_kernel::foce_f(&ctx, &preds, &g, eta.as_slice(), Some(&frozen), &pt)
+            .expect("kernel F");
+    let dense = crate::stats::likelihood::foce_subject_nll_cov(
+        &model,
+        &s,
+        &p.theta,
+        &nalgebra::DVector::from_column_slice(eta.as_slice()),
+        &hm,
+        &p.omega,
+        &p.sigma.values,
+        model.residual_cov_with(&p.residual_correlations, &p.theta),
+        false,
+    );
+    assert!(exact.is_finite() && rotated.is_finite() && dense.is_finite());
+    let rel = |v: f64| (v - exact).abs() / (1.0 + exact.abs());
+    let (rot_gap, dense_gap) = (rel(rotated), rel(dense));
+    eprintln!("vs double-double F: rotated {rot_gap:.3e}, production dense {dense_gap:.3e}");
+    assert!(rot_gap < 1e-14, "rotated FOCE F vs double-double: {rot_gap:.2e}");
+    assert!(dense_gap > 1e-14, "the dense factor no longer straddles the bound: {dense_gap:.2e}");
 }
 
 /// #1353: an `SS=1` dose whose lag is longer than `II` (`nonmem_anchor/ss_lag_ge_ii`, ID 2:
