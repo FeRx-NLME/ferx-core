@@ -13250,3 +13250,59 @@ fn ode_iov_recorder_declines_an_unlabelled_observation_subject() {
     let adj = subject_adjoint_packed_gradient(&model, &labelled, &p, &x, stacked.as_slice(), true);
     assert!(adj.is_some(), "the labelled subject must be served");
 }
+
+/// A Hill term below 1 on a state that is exactly zero when the oral dose lands (#3158).
+const HILL_ZERO_BASE: &str = r#"
+[parameters]
+  theta TVCL(5.0, 0.1, 50.0)
+  theta TVV(50.0, 5.0, 500.0)
+  theta TVKA(1.0, 0.05, 20.0)
+  theta TVKE0(0.3, 0.01, 5.0)
+  theta TVEC50(0.5, 0.01, 100.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V  ~ 0.09
+  sigma ADD_ERR ~ 0.05 (sd)
+[individual_parameters]
+  CL   = TVCL * exp(ETA_CL)
+  V    = TVV  * exp(ETA_V)
+  KA   = TVKA
+  KE0  = TVKE0
+  EC50 = TVEC50
+[structural_model]
+  ode(obs_cmt=effect, states=[depot, central, effect])
+[odes]
+  d/dt(depot)   = -KA * depot
+  d/dt(central) =  KA * depot - CL/V * central
+  d/dt(effect)  =  KE0 * ((central/V)^0.56 / (EC50^0.56 + (central/V)^0.56) - effect)
+[scaling]
+  y = effect
+[error_model]
+  DV ~ additive(ADD_ERR)
+"#;
+
+/// The adjoint gradient of the zero-base Hill model (#3158) against the reconverged-FD oracle,
+/// on the Rosenbrock path (whose `J` holds the zero-base `Powf` slope and whose reverse pass
+/// differentiates it) and on `rk45` (whose stages reach the zero base through the value path's
+/// reverse rule alone). The forward value at the zero base is the objective the oracle
+/// differences, so this pins the zero-slope convention of `rhs_ir::powf_base_slope` and the
+/// recorded `Flat::Pow` tangent against the value path: with the literal `y·0^(y−1)` in either
+/// one, the adjoint goes non-finite and declines the subject, so the oracle's in-scope
+/// expectation fails (checked by mutation on each side). Two doses, so the second dose's
+/// incoming side is live. Measured worst (macOS): 6.7e-9 `rodas5p`, 5.0e-9 `rk45`; ~10×
+/// headroom.
+#[test]
+fn adjoint_matches_reconverged_fd_on_a_hill_power_at_a_zero_base() {
+    use crate::ode::solver::OdeMethod;
+    for method in [OdeMethod::Rodas5P, OdeMethod::Rk45] {
+        let mut model = tight(parse_model_string(HILL_ZERO_BASE).unwrap());
+        model.ode_spec.as_mut().unwrap().solver_opts.method = method;
+        let doses = vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+        ];
+        let s = subject(&model, doses, &TIMES, &[0.1, -0.05]);
+        let worst = parity(&model, &s);
+        eprintln!("{method:?}: worst relative difference {worst:.2e}");
+        assert!(worst < 7e-8, "{method:?}: worst relative difference {worst:.2e}");
+    }
+}
