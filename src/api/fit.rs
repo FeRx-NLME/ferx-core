@@ -3451,8 +3451,13 @@ fn fit_inner(
         // The source says what the contributions score, and the scorer splits out the terms
         // the predictions cannot describe (#2267): under quadrature only the data terms, as
         // the FOCE/FOCEI curvature parts are not parts of its term (#3149).
-        let source =
-            ContributionSource::of(objective_stage, options, mixest_classes.is_some(), ofv_prior);
+        let source = ContributionSource::of(
+            objective_stage,
+            options,
+            mixest_classes.is_some(),
+            ofv_prior,
+            saem_objective.as_ref().map(|o| o.kind),
+        );
         let scorer = |i: usize, data: &Subject, s: &SubjectResult| {
             contribution_terms(
                 model,
