@@ -1394,11 +1394,13 @@ pub(crate) struct ClassScorer<'a> {
 
 /// Central-FD outer gradient of the mixture OFV in real packed space: the `gradient = fd`
 /// opt-out's outer gradient ([`mixture_outer_gradient`]) and the test oracle for the exact
-/// one ([`mixture_gradient_salvaged`]). Re-runs `mixture_ofv` at `x ± hᵢ` per coordinate (`2·n` cold evals).
+/// one ([`mixture_gradient_salvaged`]). Re-runs `mixture_ofv` at `x ± hᵢ` per coordinate (`2·n`
+/// cold evals, and 4 per step floor for a floored coordinate, whose gate may grow the step).
 ///
 /// `hᵢ = 1e-5·floorᵢ`, `floor` from `fd_step_floors`: a flat `1e-5` on every coordinate
 /// but a small identity-packed θ, whose packed coordinate is the θ itself, so a flat step
-/// is absolute in its own units — 1.2 % of a θ of 8e-4. There it is `1e-5·|θ₀|` (#2187).
+/// is absolute in its own units — 1.2 % of a θ of 8e-4. There it starts at `1e-5·|θ₀|` (#2187)
+/// and the gate grows it (#3096).
 ///
 /// Each probe is clamped to `init_params`' packed box — the box the outer optimizer
 /// searches — and the difference divided by the clamped span, as `central_diff_packed_gated`
@@ -1422,16 +1424,23 @@ pub(crate) fn mixture_gradient_fd(
     use crate::estimation::parameterization::unpack_params;
     let floor = crate::estimation::parameterization::fd_step_floors(init_params, model);
     let bounds = crate::estimation::parameterization::compute_bounds(init_params);
-    let tight_options = FitOptions { inner_tol: tight_tol(options.inner_tol), ..options.clone() };
+    let tight_options = floor
+        .iter()
+        .any(|&f| f < 1.0)
+        .then(|| FitOptions { inner_tol: tight_tol(options.inner_tol), ..options.clone() });
     // The objective at `xv`, its probes re-solved at the stencil's tolerance or, `tight`, at its
     // τ/100 twin, which is missing where a class solve fell to Nelder–Mead or did not converge.
     let probe = |xv: &[f64], tight: bool| {
+        // A cancelled probe is a missing one: the gate would otherwise grow through every floor.
+        if crate::cancel::is_cancelled(&options.cancel) {
+            return None;
+        }
         let p = unpack_params(xv, init_params);
         let (eval, _) = mixture_ofv_cached(
             model,
             population,
             &p,
-            if tight { &tight_options } else { options },
+            if tight { tight_options.as_ref().unwrap_or(options) } else { options },
             None,
             schedules,
         );
@@ -2977,36 +2986,34 @@ mod tests {
 
     /// #3096: a floored θ (an O(1) exponent on CL declared at `1e-6`, so its `1e-5·|θ₀|` step is
     /// `1e-11`) is differenced through the #2406 resolution gate, where the objective's own
-    /// rounding dominated the difference. The reconverged FD gradient against the exact one, the
-    /// worst coordinate relative to `1 + |exact|`, FOCEI and Laplace: 2.7e-5 / 2.8e-6 without the
-    /// gate, 3.4e-9 / 6.7e-10 with it (Linux x86_64). The bound is 30x over the gated gap and 280x
-    /// under the ungated one. Mutation: the gate off (`floor[i] < 1.0` never true) -> both fail.
+    /// rounding dominated the difference. The reconverged FD gradient of that coordinate against
+    /// the exact one, relative to `1 + |exact|`, FOCEI and Laplace: 2.7e-5 / 2.8e-6 without the
+    /// gate, 3.4e-9 / 2.5e-9 with it (Linux x86_64). The bound is 30x over the gated gap and 28x
+    /// (Laplace) to 270x (FOCEI) under the ungated one. Mutation: the gate off (`floor[i] < 1.0`
+    /// never true) -> both fail.
     #[test]
     fn a_floored_exponent_is_differenced_through_the_resolution_gate() {
-        use crate::estimation::parameterization::{pack_params, packed_fixed_mask};
+        use crate::estimation::parameterization::{fd_step_floors, pack_params};
         let src = MIX_PARITY_MODEL
             .replace(
                 "  theta BWT(0.05, -5.0, 5.0)\n",
                 "  theta BWT(0.05, -5.0, 5.0)\n  theta EXPO(1e-6, -5.0, 5.0)\n",
             )
             .replace("CL = TVCL * exp(ETA_CL)", "CL = TVCL * exp(ETA_CL) * (WT / 75) ^ EXPO");
+        assert!(src.contains("^ EXPO") && src.contains("theta EXPO(1e-6"), "fixture: EXPO moved");
         let model = crate::parser::model_parser::parse_model_string(&src).unwrap();
         let pop = read_pop(&bimodal_csv(4, 1.0, 3.0));
         let params = &model.default_params;
-        let (x, fixed) = (pack_params(params), packed_fixed_mask(params));
-        for (kind, opts) in
-            objective_cases().into_iter().filter(|(k, _)| matches!(*k, "focei" | "laplace"))
-        {
+        let x = pack_params(params);
+        let k = model.theta_names.iter().position(|n| n == "EXPO").unwrap();
+        assert_eq!(x[k], 1e-6, "fixture: EXPO is identity-packed");
+        assert!(fd_step_floors(params, &model)[k] < 1.0, "fixture: EXPO is floored");
+        let filter = |(kind, _): &(&str, _)| matches!(*kind, "focei" | "laplace");
+        for (kind, opts) in objective_cases().into_iter().filter(filter) {
             let exact = exact_mixture_grad(&model, &pop, params, &opts);
             let fd = super::mixture_gradient_fd(&model, &pop, &x, params, &opts, None);
-            let worst = exact
-                .iter()
-                .zip(&fd)
-                .zip(&fixed)
-                .filter(|(_, fx)| !**fx)
-                .map(|((e, f), _)| (e - f).abs() / (1.0 + e.abs()))
-                .fold(0.0f64, f64::max); // nan-ok: asserted finite on the next line
-            assert!(worst.is_finite() && worst < 1e-7, "{kind}: worst coordinate {worst:.2e}");
+            let rel = (exact[k] - fd[k]).abs() / (1.0 + exact[k].abs());
+            assert!(rel.is_finite() && rel < 1e-7, "{kind}: EXPO {rel:.2e}");
         }
     }
 
@@ -3287,7 +3294,10 @@ mod tests {
             let exact = exact_mixture_grad(&model, &pop, &model.default_params, &opts);
             (k * fd[1], k * exact[1])
         };
-        let (_, reference) = scaled(1.0);
+        let reference = {
+            let model = crate::parser::model_parser::parse_model_string(MIX_PARITY_MODEL).unwrap();
+            exact_mixture_grad(&model, &pop, &model.default_params, &opts)[1]
+        };
         assert!(
             reference.is_finite() && reference.abs() > 1e-3,
             "fixture: live gradient ({reference})"
