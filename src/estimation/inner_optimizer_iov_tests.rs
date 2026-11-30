@@ -5693,6 +5693,55 @@ fn iov_solved_zero_start_runs_no_multistart() {
     }
 }
 
+/// #3177: the claim behind #3022's gate. For a subject none of whose η and κ a prediction
+/// reads, the cold solve's scan (`restarts > 0`) and a solved zero joint start (no scan)
+/// return the same EBE and `−2LL`: the scan cannot move an inert subject, so skipping it
+/// loses nothing. Mutations: `is_warm_start(eta_init, init_is_mode)` back at the multi-start
+/// gate -> the second count reads 1; the scan's swap guard (`cand_nll + 1e-9 < nll && …`)
+/// replaced by `cand_nll.is_finite()` -> a seed moves κ to 1.0 and the EBE equality fails.
+#[test]
+fn iov_inert_subject_keeps_its_ebe_and_ofv_under_a_solved_zero_start() {
+    let mut model = make_iov_model();
+    // Declared and unused: CL and V read θ alone.
+    model.pk_param_fn = Box::new(|theta: &[f64], _: &[f64], _: &HashMap<String, f64>, _t: f64| {
+        let mut p = PkParams::default();
+        p.values[0] = theta[0];
+        p.values[1] = theta[1];
+        p
+    });
+    // A reset scans every coordinate (`scan_all`); without it an inert subject's coordinates
+    // are sharp and barrier-free, no seed runs, and the scan could not move anything.
+    let subject = Subject { reset_times: vec![3.5], ..make_iov_subject() };
+    let started = || EBE_MULTISTARTS_STARTED.with(|n| n.get());
+    let seeds = || IOV_AXIS_SEEDS_RUN.with(|n| n.get());
+    let (before, seeds_before) = (started(), seeds());
+    let cold = cold_iov_solve(&model, &subject, 4, 1e-6, None);
+    assert_eq!(started() - before, 1, "the cold solve scans");
+    assert!(seeds() > seeds_before, "and its scan runs seeds");
+    let zero = vec![0.0; cold.eta.len() + cold.kappas.iter().map(|k| k.len()).sum::<usize>()];
+    let before = started();
+    let solved = find_ebe_for_stage_with_prev(
+        &model,
+        &subject,
+        &model.default_params,
+        500,
+        1e-6,
+        Some(&zero),
+        None,
+        4,
+        &crate::types::FitOptions::default(),
+        PrevEtas::Solved,
+    );
+    assert_eq!(started() - before, 0, "a solved zero start does not");
+    let flat = |r: &EbeResult| -> Vec<f64> {
+        r.eta.iter().chain(r.kappas.iter().flat_map(|k| k.iter())).copied().collect()
+    };
+    assert_eq!(flat(&cold), flat(&solved), "EBE");
+    assert!(flat(&cold).iter().all(|&v| v == 0.0), "inert: the mode is 0, {:?}", flat(&cold));
+    assert!(cold.nll.is_finite());
+    assert_eq!(cold.nll.to_bits(), solved.nll.to_bits(), "{} vs {}", cold.nll, solved.nll);
+}
+
 /// #2900: the same start is seeded with the Gauss–Newton metric as a solved zero joint start
 /// and left unseeded as the cold placeholder or a solved η̂ alone, as the non-IOV solve does.
 /// Mutation: `is_warm_start(eta_init, init_is_mode)` back at the seed gate -> the first row
