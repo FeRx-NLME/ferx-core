@@ -53,6 +53,7 @@ pub(crate) use validation::check_survival_time_dependent_pk;
 
 // ── production submodules (peeled from this file) ──
 mod adaptive;
+mod adaptive_contrast;
 mod adaptive_decomposition;
 mod adaptive_inputs;
 mod adaptive_summary;
@@ -76,8 +77,11 @@ pub use crate::covariate_stats::{assert_covariate_model_bound, bind_covariate_st
 pub(crate) use crate::entry_refusals::{adaptive_spec, adaptive_unsupported_diag};
 pub use adaptive::{
     simulate_adaptive, simulate_adaptive_from_spec, simulate_adaptive_from_spec_with_inputs,
-    simulate_adaptive_with_inputs, AdaptiveSimulateOptions, AdaptiveSimulationResult,
-    DrawnParameters,
+    simulate_adaptive_with_inputs, AdaptiveRunManifest, AdaptiveSimulateOptions,
+    AdaptiveSimulationResult, DrawnParameters,
+};
+pub use adaptive_contrast::{
+    decompose_contrast, summarize_contrast, AdaptiveArmLabels, AdaptiveContrast,
 };
 pub use adaptive_decomposition::{
     decompose_adaptive, AdaptiveComponentStatus, AdaptiveDecomposition, AdaptiveDecompositionSkip,
@@ -110,7 +114,7 @@ pub(crate) use output_columns::{compute_extra_output_columns, trapezoid};
 // call them directly.
 pub(crate) use postfit::{
     absorption_flip_flop_ebe_warning, apply_held_at_bound, apply_sir_result,
-    boundary_estimate_warning, compute_eps_shrinkage, compute_eta_shrinkage, compute_param_corr,
+    boundary_estimate_warning, compute_eps_shrinkage, compute_eta_shrinkage,
     compute_subject_results, contribution_terms, cov_diagnostics, covariate_relation_estimates,
     degenerate_cl_v_warning, eps_shrinkage_warning, eta_shrinkage_warning,
     extract_mixture_override_se, extract_residual_correlation_se, extract_standard_errors,
@@ -228,7 +232,9 @@ pub(crate) use simulate::{correlated_residual_draw, draw_correlations, SimClasse
 ///
 /// Production code routes through [`pk::compute_predictions_with_tv`] (the
 /// TV-covariate-aware dispatcher) instead; this baseline-only helper now only
-/// backs the TV-vs-no-TV gap assertions in the regression tests.
+/// backs the TV-vs-no-TV gap assertions in the regression tests. Its `[scaling]` step
+/// is `apply_scaling`, per observation since #3248, so only the structural part is
+/// baseline.
 #[cfg(test)]
 pub(crate) fn model_preds(
     model: &CompiledModel, subject: &Subject, pk_params: &PkParams, theta: &[f64], eta: &[f64],
@@ -563,6 +569,9 @@ mod tests_derived_iov_kappa;
 mod adaptive_sim_tests;
 
 // ── Tests: the population summary, bands and prediction interval (#946 PR2) ──
+#[cfg(test)]
+#[path = "tests/adaptive_contrast_tests.rs"]
+mod adaptive_contrast_tests;
 #[cfg(test)]
 #[path = "tests/adaptive_decomposition_tests.rs"]
 mod adaptive_decomposition_tests;

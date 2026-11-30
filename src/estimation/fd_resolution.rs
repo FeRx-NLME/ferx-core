@@ -397,7 +397,6 @@ mod tests {
             converged,
             used_fallback,
             nm_polished,
-            grad_norm: 0.0,
             nll: 1.0,
             kappas: Vec::new(),
             hard_reject: false,

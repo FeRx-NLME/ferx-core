@@ -213,6 +213,10 @@ pub struct AdaptiveSimulationResult {
     /// Ω, σ and Ω_IOV every row tagged with that `draw` was simulated under. Empty for a
     /// run without uncertainty, whose every row is `draw = 1` at the inputs' parameters.
     pub parameters: Vec<DrawnParameters>,
+    /// The run's inputs that fix its random numbers (#946): the seed, the point parameters
+    /// and the decision grid. [`super::decompose_contrast`] and
+    /// [`super::summarize_contrast`] read it to refuse two arms that do not share them.
+    pub manifest: AdaptiveRunManifest,
     /// The shared non-fit diagnostics bundle (#1280 / #1304): parse warnings, data-reader
     /// warnings, the model/data checks, experimental-feature notices, and this run's
     /// ODE-solver diagnostics — the same list [`crate::SimulationOutput::warnings`] carries,
@@ -228,6 +232,25 @@ pub struct AdaptiveSimulationResult {
     /// state — the note [`crate::SimulationOutput::warnings`] carries on the same input
     /// (#867, #1652). Empty for a clean run on a well-formed model.
     pub warnings: Vec<String>,
+}
+
+/// The inputs of an adaptive run that fix its random numbers (#946): see
+/// [`AdaptiveSimulationResult::manifest`]. With the same seed, parameters and grid, two runs
+/// of one model and population draw the same η, κ, assay ε, mixture classes and parameter
+/// draws, whatever their controllers do: η is drawn once per `(draw, sim, subject)` before
+/// the controller runs, and κ and ε are keyed by the grid index, never by how many doses or
+/// decisions came before.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct AdaptiveRunManifest {
+    /// [`AdaptiveSimulateOptions::seed`]. `None` drew from entropy.
+    pub seed: Option<u64>,
+    /// The parameters the run was given ([`AdaptiveInputs`]'s `params`); under parameter
+    /// uncertainty the point estimate the draws centre on.
+    pub point_parameters: ModelParameters,
+    /// The decision grid the controller was consulted on, which keys the κ occasions and
+    /// the assay draws.
+    pub decision_times: Vec<f64>,
 }
 
 /// One parameter draw of an adaptive run with parameter uncertainty (#946): see
@@ -1410,21 +1433,16 @@ where
 
                     // `[scaling]` Form A/B divides the model's readout (#2129): a monitor that
                     // reads it (no `observe` expression) gets the divisor of its compartment,
-                    // evaluated per subject as `apply_scaling` does, under the η the driver
+                    // at the covariate row and written `TIME` the driver reads it at, as an
+                    // observation row on that record divides by (#3248), under the η the driver
                     // hands the readout (the decision window's `[η | κ]` under IOV).
                     let has_obs_scale = !matches!(model.scaling, crate::types::ScalingSpec::None);
                     let monitor_scales: Vec<_> = monitors
                         .iter()
                         .map(|am| {
                             let cmt = am.spec.cmt;
-                            move |eta: &[f64]| {
-                                crate::pk::obs_scale_divisors(
-                                    model,
-                                    subject,
-                                    &params.theta,
-                                    eta,
-                                    &[cmt],
-                                )[0]
+                            move |eta: &[f64], cov: &HashMap<String, f64>, t: f64| {
+                                crate::pk::obs_scale_at(model, &params.theta, eta, cov, t, cmt)
                             }
                         })
                         .collect();
@@ -1435,7 +1453,7 @@ where
                             spec: am.spec,
                             observe: am.observe,
                             obs_scale: (has_obs_scale && am.observe.is_none())
-                                .then_some(scale as &dyn Fn(&[f64]) -> f64),
+                                .then_some(scale as &crate::sim::adaptive::MonitorScale<'_>),
                         })
                         .collect();
                     let monitors = subject_monitors.as_slice();
@@ -1686,15 +1704,28 @@ where
         .enumerate()
         .map(|(k, parameters)| DrawnParameters { draw: k + 1, parameters })
         .collect();
-    Ok(AdaptiveSimulationResult { trajectories, ledger, decisions, metrics, parameters, warnings })
+    let manifest = AdaptiveRunManifest {
+        seed: opts.seed,
+        point_parameters: params.clone(),
+        decision_times: decision_times.to_vec(),
+    };
+    Ok(AdaptiveSimulationResult {
+        trajectories,
+        ledger,
+        decisions,
+        metrics,
+        parameters,
+        manifest,
+        warnings,
+    })
 }
 
 /// Put the adaptive driver's bare readout rows on the scale `simulate()` reports: the
 /// steps the `pk` sink (`compute_predictions_with_tv` / `predict_iov`) runs after the
 /// engine, in the sink's order.
 ///
-/// 1. `[scaling]` Form A/B (#2129): one divisor per subject, or — under IOV — each row
-///    divided under its decision window's `[η | κ]`, the eta the driver read the row with
+/// 1. `[scaling]` Form A/B (#2129): each row's divisor at its record (#3248) — under IOV,
+///    under its decision window's `[η | κ]`, the eta the driver read the row with
 ///    (`occasion_of`, as `compute_event_pk_params_iov` resolves it), as `predict_iov`
 ///    scales each occasion under its own κ.
 /// 2. The LTBS log-wrap. A no-op today, since `reject_unsupported_adaptive` refuses a
@@ -1719,13 +1750,14 @@ pub(crate) fn adaptive_rows_to_model_scale(
             for (j, pred) in preds.iter_mut().enumerate() {
                 let eta_j = crate::pk::occasion_of(decision_times, subject.obs_times[j])
                     .map_or(eta_slice, |g| eo[g].as_slice());
-                let scale = crate::pk::obs_scale_divisors(
+                let scale = crate::pk::obs_scale_at(
                     model,
-                    subject,
                     theta,
                     eta_j,
-                    &subject.obs_cmts[j..=j],
-                )[0];
+                    subject.obs_cov(j),
+                    subject.param_time_obs(j),
+                    subject.obs_cmts[j],
+                );
                 *pred = crate::pk::divide_by_obs_scale(*pred, scale);
             }
         }

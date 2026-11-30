@@ -355,14 +355,19 @@ fn reader_warning_code(w: &str) -> &str {
     }
 }
 
-/// Per-CMT scaling needs every observed CMT to have an entry in the
-/// `ScalingSpec::PerCmt` / `OdeReadout::PerCmt` map. Wraps the existing
-/// `pk::validate_per_cmt_scaling` (which the parser can't run — it doesn't see
-/// the data), preserving its message verbatim.
+/// Per-CMT scaling needs every observed CMT to have an entry in the `ScalingSpec::PerCmt` map
+/// or the per-CMT `y[CMT=N]` readout, of an `[odes]`, analytical or compartment-free model
+/// (#1457). Wraps `pk::validate_per_cmt_scaling` (which the parser can't run — it doesn't see
+/// the data), preserving its message verbatim; the diagnostic's block is the one the message
+/// opens with, so the two cannot disagree.
 fn check_per_cmt_scaling(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
     match pk::validate_per_cmt_scaling(model, &population.subjects) {
         Ok(()) => Vec::new(),
-        Err(msg) => vec![Diagnostic::error("E_PER_CMT_SCALING", msg).with_block("scaling")],
+        Err(msg) => {
+            let block = msg.strip_prefix('[').and_then(|m| m.split_once(']')).map(|(b, _)| b);
+            let block = block.expect("validate_per_cmt_scaling opens with its block").to_string();
+            vec![Diagnostic::error("E_PER_CMT_SCALING", msg).with_block(&block)]
+        }
     }
 }
 
@@ -1932,6 +1937,12 @@ pub(crate) fn with_derived_occasions<'a>(
 /// κ for any subject). That one gate also covers a model with no κ: every caller refuses
 /// an Ω_IOV handed to one (`check_param_shape`).
 ///
+/// A subject with no record [`crate::stats::likelihood::iov_occasion_groups`] reads (only
+/// non-Gaussian `obs_records`: counts, discrete states, events) is not counted: those rows
+/// never carry an occasion label, and κ cannot reach them (the parser refuses κ in every
+/// endpoint predictor, through `[individual_parameters]` too), so the warning's "label the
+/// occasions" would be wrong for them (an undosed placebo arm with counts).
+///
 /// `effect` completes "so …" with what ran at κ = 0 and `remedy` is the closing
 /// sentence: only the caller knows where its rule comes from and whether its population
 /// has a data column to label.
@@ -1944,7 +1955,10 @@ pub(crate) fn no_occasion_warning(
     let n_unlabelled = population
         .subjects
         .iter()
-        .filter(|s| crate::stats::stacked_layout::group_count(s) == 0)
+        .filter(|s| {
+            crate::stats::stacked_layout::group_count(s) == 0
+                && crate::stats::likelihood::has_iov_group_record(s)
+        })
         .count();
     (n_unlabelled > 0).then(|| {
         format!(
@@ -5671,7 +5685,7 @@ fn residual_correlation_inert(model: &CompiledModel, population: &Population) ->
 ///
 /// `maxiter > 0` always searches. At `maxiter = 0` a stage searches unless its estimator reads that
 /// as `MAXEVAL=0` (`EstimationMethod::evaluates_at_maxiter_zero`, the engine's own list; a local
-/// list missed `vi` and `gn_hybrid`, which search at `maxiter = 0`, #2865). Not
+/// list missed `vi`, which searches at `maxiter = 0`, #2865). Not
 /// `!FitOptions::evaluation_only_run()`: that also counts a standalone `imp_eval_only` /
 /// `agq_eval_only` run as evaluation-only at any `maxiter`, which the start-side checks never exempted.
 fn outer_search_runs(options: &FitOptions) -> bool {
@@ -6707,6 +6721,16 @@ pub(crate) fn check_packed_start_in_box(
         if declared_hits.contains(&(hit.index, hit.side)) {
             continue;
         }
+        // A θ past a bound the packer can represent is the one-ULP round trip the declared walk
+        // accepts (#2896), and the clamp moves it by that ULP: no cap is involved.
+        if hit.kind == PackedCoordKind::Theta
+            && match hit.side {
+                BoxSide::Above => init_params.theta_upper[hit.index] <= THETA_PACK_CEIL,
+                BoxSide::Below => init_params.theta_lower[hit.index] > LOG_PACK_FLOOR,
+            }
+        {
+            continue;
+        }
         let names = names.get_or_insert_with(|| coordinate_names(init_params));
         let name = names.get(hit.index).cloned().unwrap_or_else(|| format!("#{}", hit.index));
         let side = hit.side.direction();
@@ -6729,7 +6753,8 @@ pub(crate) fn check_packed_start_in_box(
             // `lower = max(θ_lower, 1e-10).ln()` fires only when
             // `θ_lower > 1e-10` and `θ < θ_lower`, which is a *declared*
             // violation and so was claimed by `theta_outside_declared_range`
-            // above; on the identity branch `packed` and `lower` are the
+            // above (or, within a ULP of a bound, skipped above, #2896); on the
+            // identity branch `packed` and `lower` are the
             // declared numbers themselves, likewise claimed. `Above`: the same
             // argument leaves only `θ_upper > THETA_PACK_CEIL`, where the cap
             // ferx substitutes is what the start exceeds. A declared range
@@ -7734,8 +7759,9 @@ pub(crate) fn check_nn_bare_output_start(model: &CompiledModel, theta: &[f64]) -
 /// `a = √(6 / (fan_in + fan_out))` a pre-activation past `3` puts `tanh` (and the sigmoid,
 /// twice as wide) where its derivative is below 1e-2, so an input past `3 / a` does it alone.
 /// There the layer is nearly blind to its input, and which optimum a fit reaches depends on
-/// the path to it: on `examples/warfarin_dcm.ferx` without normalisation, starts perturbed by
-/// 1e-6 ended at OFV −164 or −1173 depending only on the inner warm-start strategy. Saturating
+/// the path to it: on `examples/warfarin_dcm.ferx` before it declared `init` (a bare head and no
+/// normalisation), starts perturbed by 1e-6 ended at OFV −164 or −1173 depending only on the
+/// inner warm-start strategy. Saturating
 /// hidden activations only; one warning per block, naming every such input.
 #[cfg(feature = "nn")]
 pub(crate) fn check_nn_input_scale(
@@ -7834,6 +7860,8 @@ fn parse_warning_to_code(w: &str) -> &'static str {
         "W_DERIVED_STEP_IGNORED"
     } else if w.contains("W_ABSORPTION_TWIN_DECLINED") {
         "W_ABSORPTION_TWIN_DECLINED"
+    } else if w.starts_with(crate::types::ZERO_FIX_ETA_TOKEN) {
+        crate::types::ZERO_FIX_ETA_TOKEN
     } else if w.contains(crate::parser::model_parser::DEPRECATED_BLOCK_CODE) {
         crate::parser::model_parser::DEPRECATED_BLOCK_CODE
     } else {

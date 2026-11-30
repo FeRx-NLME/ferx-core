@@ -3581,6 +3581,17 @@ pub fn iov_occasion_groups(subject: &Subject) -> Vec<(u32, Vec<usize>)> {
     groups
 }
 
+/// Whether `subject` has a record of a kind [`iov_occasion_groups`] reads: a Gaussian
+/// observation, a dose, a pk-only row or a reset. Read from those kinds' *times*, so it
+/// holds for an unlabelled subject too (whose `*_occasions` are empty). A new
+/// occasion-carrying record kind added there must be added here.
+pub(crate) fn has_iov_group_record(subject: &Subject) -> bool {
+    !subject.obs_times.is_empty()
+        || !subject.doses.is_empty()
+        || !subject.pk_only_times.is_empty()
+        || !subject.reset_times.is_empty()
+}
+
 /// Whether any scored observation can read each [`iov_occasion_groups`] entry's κ
 /// (#1911). A group owning an observation is informed. Otherwise, with
 /// `carries_state = false` (`$PRED`-style) it never is; else it is informed when some

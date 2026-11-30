@@ -73,6 +73,7 @@ website:
           - model-file/individual-parameters.qmd
           - model-file/covariates.qmd
           - model-file/covariate-model.qmd
+          - model-file/eta-shape.qmd
           - model-file/structural-model.qmd
           - model-file/lagtime.qmd
           - model-file/steady-state.qmd
@@ -175,6 +176,8 @@ website:
           - api/model-editing.qmd
       - text: "FAQ"
         href: faq.qmd
+      - text: "License"
+        href: license.qmd
       - text: "Development"
         href: development/index.qmd
         contents:
@@ -187,7 +190,7 @@ website:
   page-footer:
     background: light
     border: true
-    left: "© 2026 FeRx-NLME · MIT licensed"
+    left: "© 2026 FeRx-NLME · MIT and LGPL-3.0 licensed"
     right: "Fe · 26 · Rx · 2026"
 
 format:

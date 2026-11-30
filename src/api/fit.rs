@@ -2127,27 +2127,6 @@ fn fit_inner(
         accumulated_warnings.extend(suggested.warnings);
     }
 
-    // Warn if any subject has a non-numeric ID.  sdtab() parses subject IDs
-    // as f64 and falls back to a 1-based loop index when parsing fails; the
-    // fallback produces a misleading ID column that breaks downstream joins.
-    // NONMEM data always uses numeric IDs, so this fires only for malformed
-    // input.
-    let non_numeric_ids: Vec<&str> = population
-        .subjects
-        .iter()
-        .filter(|s| s.id.parse::<f64>().is_err())
-        .map(|s| s.id.as_str())
-        .collect();
-    if !non_numeric_ids.is_empty() {
-        accumulated_warnings.push(format!(
-            "Non-numeric subject IDs detected ({} subject(s), e.g. {:?}). \
-             The sdtab ID column will fall back to a 1-based loop index for \
-             these subjects, which will break any downstream join by ID.",
-            non_numeric_ids.len(),
-            non_numeric_ids.first().unwrap_or(&""),
-        ));
-    }
-
     // Capture initial parameter values after NCA override so the stored
     // values reflect what the optimizer actually started from.  Placed here
     // rather than at the top of the function so that inits_from_nca-derived
@@ -2959,6 +2938,13 @@ fn fit_inner(
     // subjects (#1329) and `SolverStatsScope` is thread-local — a scope held on this thread
     // would have reported zero of everything. The `bool` is what the `.then()` used to decide.
     let ode_model = integrates_odes(model);
+    // A quadrature objective's own `(n_agq, anchor)`, so each subject's contribution is its
+    // term (#3149). Not a mixture's: its class-marginal is not split by subject.
+    let agq_term = objective_stage_opts
+        .as_ref()
+        .filter(|_| mixest_classes.is_none())
+        .and_then(|o| Some((o.agq_nodes()?, o.hessian_anchor())));
+    let t_subject_results = std::time::Instant::now();
     // The SS non-convergence notes this fit reports are this pass's, at its estimates (#1522).
     let ((mut subjects, ode_solver_stats), ss_notes) = crate::dosing::ss_notes_at_estimates(|| {
         compute_subject_results(
@@ -2970,10 +2956,12 @@ fn fit_inner(
             &result.kappas,
             options.interaction,
             mixest_classes.as_deref(),
+            agq_term,
             ode_model,
         )
     });
     result.warnings.extend(ss_notes);
+    let subject_results_wall_time_secs = t_subject_results.elapsed().as_secs_f64();
     // No second, sensitivity sweep here (#3076). One used to run the analytic η-Hessian per
     // subject at the estimates, for the one counter an `f64` pass cannot set,
     // `auto_stiff_rejected_jets` — but the derivative solves are compiled plans whose ODE loops
@@ -3460,9 +3448,9 @@ fn fit_inner(
         // subjects (#2038) and rereads the label from them (#2265) — after the
         // de-duplication, which matches the estimator's copy on the sentence both
         // share before any reread.
-        // The contributions are the post-hoc FOCE/FOCEI score whatever produced the
-        // objective, so the source says which, and the scorer splits out the terms the
-        // predictions cannot describe (#2267).
+        // The source says what the contributions score, and the scorer splits out the terms
+        // the predictions cannot describe (#2267): under quadrature only the data terms, as
+        // the FOCE/FOCEI curvature parts are not parts of its term (#3149).
         let source =
             ContributionSource::of(objective_stage, options, mixest_classes.is_some(), ofv_prior);
         let scorer = |i: usize, data: &Subject, s: &SubjectResult| {
@@ -3471,7 +3459,7 @@ fn fit_inner(
                 data,
                 &result.params,
                 &s.eta,
-                result.h_matrices.get(i),
+                result.h_matrices.get(i).filter(|_| agq_term.is_none()),
                 options.interaction,
                 result.kappas.get(i).map_or(&[][..], |k| k.as_slice()),
                 mixest_classes.as_ref().and_then(|m| m.get(i).copied()),
@@ -3571,6 +3559,7 @@ fn fit_inner(
     // objective is the K-class marginal, which this single-population re-score would not
     // reproduce, and the Monte-Carlo estimators publish an objective it does not compute, so
     // both are out of scope.
+    let mut ofv_settlement_wall_time_secs = 0.0;
     {
         use crate::estimation::ode_tolerance_check as otc;
         use crate::parser::model_parser::rhs_regcode::kernel_jit::release_fit_plans;
@@ -3581,21 +3570,31 @@ fn fit_inner(
             // The check re-records every subject at a tighter solver override, which a plan
             // carries (`Plan::ode_override`): it starts from no plans of the phases before it
             // (SIR's draws, the output columns) and leaves none behind (#3077).
-            let applies = otc::tightened_override(model, &stage).is_some();
-            if applies {
+            let shift = if otc::tightened_override(model, &stage).is_none() {
+                None
+            } else if !stage.ode_ofv_check {
+                let (msg, entry) = super::postfit::ode_ofv_check_off_warning();
+                warnings.push(msg);
+                native_warnings.push(entry);
+                None
+            } else {
+                let t_check = std::time::Instant::now();
                 release_fit_plans();
-            }
-            let shift = otc::ofv_tolerance_shift(
-                model,
-                population,
-                &result.params,
-                &result.eta_hats,
-                &result.kappas,
-                &stage,
-            );
-            if applies {
+                let shift = otc::ofv_tolerance_shift(
+                    model,
+                    population,
+                    &result.params,
+                    &result.eta_hats,
+                    &result.kappas,
+                    &stage,
+                );
                 release_fit_plans();
-            }
+                // A check cancelled mid-pass did not run: its time stays `0.0`.
+                if shift.is_some() {
+                    ofv_settlement_wall_time_secs = t_check.elapsed().as_secs_f64();
+                }
+                shift
+            };
             match shift {
                 Some(Ok(shift)) => {
                     if let Some((msg, entry)) = super::postfit::ode_ofv_not_settled_warning(&shift)
@@ -3674,9 +3673,10 @@ fn fit_inner(
     let (cov_eigenvalues, cov_condition_number) =
         cov_diagnostics(result.covariance_matrix.as_ref());
 
-    // Derive per-eta lognormal flags from mu_refs, keyed by eta name.
-    // Etas absent from mu_refs (conditional / complex / logit) are treated as
-    // additive (false) and a warning is added when they participate in a block.
+    // Per-eta mu-ref log flags, stored on `FitResult::eta_log_transformed`
+    // (and in `.fitrx`). The parameter-scale correlation does not read them:
+    // it is keyed on each ETA's type alone (#3256), because the flag is false
+    // for a log-normal kappa inside `exp(ETA_V + KAPPA_V)`.
     let eta_log_transformed: Vec<bool> = result
         .params
         .omega
@@ -3685,28 +3685,8 @@ fn fit_inner(
         .map(|name| model.mu_refs.get(name).map(|r| r.log_transformed()).unwrap_or(false))
         .collect();
 
-    let omega_param_corr = compute_param_corr(
-        &result.params.omega.matrix,
-        &eta_log_transformed,
-        &result.params.omega.eta_names,
-        "omega_param_corr",
-        &mut warnings,
-    );
-
-    let omega_iov_param_corr = result.params.omega_iov.as_ref().and_then(|iov| {
-        let kappa_log: Vec<bool> = model
-            .kappa_names
-            .iter()
-            .map(|name| model.kappa_mu_refs.get(name).map(|r| r.log_transformed()).unwrap_or(false))
-            .collect();
-        compute_param_corr(
-            &iov.matrix,
-            &kappa_log,
-            &model.kappa_names,
-            "omega_iov_param_corr",
-            &mut warnings,
-        )
-    });
+    let (omega_param_corr, omega_iov_param_corr) =
+        super::postfit::param_corrs(model, &result.params, population, &mut warnings);
 
     // DW autocorrelation warnings
     let serial_line = model
@@ -3757,6 +3737,8 @@ fn fit_inner(
         method_chain: chain.clone(),
         method_wall_times_secs,
         covariance_wall_time_secs,
+        ofv_settlement_wall_time_secs,
+        subject_results_wall_time_secs,
         converged,
         ofv,
         ofv_data,
@@ -3892,7 +3874,11 @@ fn fit_inner(
         kappa_param_types: model.kappa_param_types.clone(),
         data_bindings: model.data_bindings().clone(),
         theta_transform: model.theta_transform.clone(),
+        theta_lower: result.params.theta_lower.clone(),
         sigma_types: model.error_spec.sigma_types(result.params.sigma.values.len()),
+        sigma_log_scale: model
+            .error_spec
+            .sigma_log_scale(result.params.sigma.values.len(), model.log_transform),
         cov_eigenvalues,
         cov_condition_number,
         bic_inputs,

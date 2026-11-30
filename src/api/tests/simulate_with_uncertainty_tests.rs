@@ -384,10 +384,10 @@ fn ctmm_intensity_time_varying_covariate_is_rejected() {
     assert_eq!(
         msg,
         "[markov_model] on CMT=2: a transition intensity references covariate `WT`, which is \
-         time-varying for subject `S3`. Time-varying covariates on the generator are not yet \
-         supported — the generator is evaluated at the baseline covariate value \
-         (time-homogeneous CTMM), so the fit would silently use the wrong intensity (#741). A \
-         drug-driven Q(t) is Phase 6; use a time-constant (baseline) covariate for now."
+         time-varying for subject `S3`. Time-varying covariates on the transition intensities \
+         are not yet supported — they are evaluated at the baseline covariate value, so the \
+         fit would silently use the wrong intensity (#741). Use a time-constant (baseline) \
+         covariate for now."
     );
     assert!(
         check_survival_tv_covariates(&model, &tte_cov_snapshot_pop("S3", snaps(70.0))).is_empty(),
@@ -586,6 +586,8 @@ pub(super) fn synthetic_fit(template: &ModelParameters) -> FitResult {
         method_chain: vec![EstimationMethod::FoceI],
         method_wall_times_secs: vec![0.0],
         covariance_wall_time_secs: 0.0,
+        ofv_settlement_wall_time_secs: 0.0,
+        subject_results_wall_time_secs: 0.0,
         converged: true,
         ofv: 0.0,
         aic: Some(0.0),
@@ -673,6 +675,8 @@ pub(super) fn synthetic_fit(template: &ModelParameters) -> FitResult {
         kappa_param_types: Vec::new(),
         data_bindings: Default::default(),
         theta_transform: vec![],
+        theta_lower: Vec::new(),
+        sigma_log_scale: Vec::new(),
         sigma_types: vec![],
         cov_eigenvalues: None,
         cov_condition_number: None,

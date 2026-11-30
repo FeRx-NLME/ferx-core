@@ -22,7 +22,13 @@ ferx ruvsearch <search.ferxsearch> [--directory DIR] [--threads N] [--resume]
 ferx allometry <model.ferx> --data <data.csv> [--covariate WT] [--reference 70] [--estimate]
 ferx --help                    # or -h; also: ferx check --help, ferx summary --help,
                                # ferx bootstrap --help, ferx covsearch --help
+ferx --licenses                # licenses and third-party notices of this binary
 ```
+
+`ferx --licenses` prints the MIT license, the LGPL-3.0 and GPL-3.0 texts that
+cover the linked `ferx-search` crate, the third-party notices (NLopt among
+them), and how to rebuild the binary with a modified `ferx-search`; see
+[License](license.qmd).
 
 ## Commands
 
@@ -84,8 +90,8 @@ ferx gam model.ferx --data data.csv --no-fit
 `--from-fit` needs `--data` as well when the bundle was written without
 `--include-data`; the dataset must be the one the fit was run on, since ETAs are
 matched to covariates by subject position. `--no-fit` is refused for methods
-that would estimate anyway — SAEM, IMPMAP, Bayes, VI, and `gn_hybrid`, whose
-FOCEI polish runs a fixed 100 iterations regardless of `outer_maxiter`.
+that would estimate anyway — SAEM, IMPMAP, Bayes and VI. `gn` and `gn_hybrid`
+are allowed: at `outer_maxiter = 0` the hybrid skips its FOCEI polish.
 
 | flag | default | meaning |
 |---|---|---|
@@ -285,7 +291,8 @@ diffing two fits, or piping into a report. The summary covers:
   with CV% and off-diagonal correlations, KAPPA (IOV) variances for a fit with
   occasion effects (the same rows the fit prints, including a weighted kappa's
   `weight = …` line) with a `block_kappa`'s off-diagonal correlations (#1667),
-  and SIGMA (with CV% for the proportional component).
+  and SIGMA (with CV% for a proportional component and for an SD on the log scale
+  under log-transform-both-sides).
   `[FIX]`-flagged parameters show `---` for SE.
 - **Diagnostics** — covariance status, condition number, and η / ε shrinkage,
   plus kappa shrinkage (pooled, then per occasion slot) for a fit with occasion
@@ -532,8 +539,9 @@ That last split decides which error you get when the argument resolves to
 nothing:
 
 ```bash
-$ ferx covsearch run1.ferxsearch      # on a build without covsearch
-Error: tool `covsearch` not recognized.
+$ ferx covsearh run1.ferxsearch       # a tool this build does not have
+Error: tool `covsearh` not recognized.
+Did you mean `covsearch`?
 Available tools: check, summary, bootstrap, gam, ...
 To fit a model, give its file path: ferx run1.ferx --data data.csv
 
@@ -543,6 +551,15 @@ Error: the model `run1.ferx` was not found at this location. Please check folder
 
 A tool name within two edits of a real one also gets a `Did you mean ...?`
 line. Both cases exit `1`.
+
+A binary built without model search (see [Building](#building)) still knows
+the eight search tool names, and says what is missing instead (exit `1`):
+
+```bash
+$ ferx covsearch run1.ferxsearch
+Error: `covsearch` is a model-search tool, and this ferx was built without the `search` feature.
+Rebuild ferx-cli with its default features (or `--features search`) to use it.
+```
 
 A path the filesystem cannot answer for — an unreadable parent directory, a
 symlink loop — is not reported as missing: it goes to the fit path, which
@@ -573,4 +590,10 @@ cargo build --release -p ferx-cli
 
 # Run directly via cargo
 cargo run --release -p ferx-cli -- model.ferx --data data.csv
+
+# Without the model-search tools (covsearch, allometry, modelsearch, ruvsearch,
+# iivsearch, iovsearch, amd, globalsearch) and their ferx-search dependency
+cargo build --release -p ferx-cli --no-default-features
 ```
+
+Model search is the `search` feature of `ferx-cli`, on by default.

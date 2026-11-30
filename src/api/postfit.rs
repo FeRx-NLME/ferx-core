@@ -241,23 +241,287 @@ pub(crate) fn probe_nlopt_algorithms() -> Vec<String> {
 /// in `io/output.rs` when emitting the `correlation:` field.
 const OFFDIAG_EPS: f64 = 1e-15;
 
+/// Each BSV ETA's type, the one its OMEGA row reports: what
+/// [`compute_param_corr`] keys on.
+pub(crate) fn eta_types(model: &CompiledModel, eta_names: &[String]) -> Vec<Option<EtaParamType>> {
+    eta_names.iter().map(|name| crate::io::output::eta_type(&model.eta_param_info, name)).collect()
+}
+
+/// The BSV and IOV parameter-scale correlations of a fit (`FitResult::omega_param_corr`,
+/// `omega_iov_param_corr`), from each random effect's type and signs at the fitted
+/// `params` on `population` (#3256, #3262). Split out of `fit()` so the whole path,
+/// the measured factor included, is unit-testable.
+pub(crate) fn param_corrs(
+    model: &CompiledModel, params: &ModelParameters, population: &Population,
+    warnings: &mut Vec<String>,
+) -> (Option<DMatrix<f64>>, Option<DMatrix<f64>>) {
+    let names = &params.omega.eta_names;
+    let factors = factor_signs(model, &params.theta, population);
+    let bsv = compute_param_corr(
+        &params.omega.matrix,
+        &eta_types(model, names),
+        &eta_signs(model, names, &factors),
+        names,
+        "omega_param_corr",
+        warnings,
+    );
+    let iov = params.omega_iov.as_ref().and_then(|iov| {
+        let kappa_types: Vec<_> =
+            (0..model.kappa_names.len()).map(|k| model.kappa_param_types.get(k).copied()).collect();
+        compute_param_corr(
+            &iov.matrix,
+            &kappa_types,
+            &kappa_signs(model, &factors),
+            &model.kappa_names,
+            "omega_iov_param_corr",
+            warnings,
+        )
+    });
+    (bsv, iov)
+}
+
+/// The two signs a random effect enters its parameter with (#3262), both by
+/// use: `eta`, η's sign on its scale ([`CompiledModel::random_effect_signs`]),
+/// and `factor`, the sign of a log-normal parameter's value on the data
+/// ([`factor_signs`]). `None` is "no single sign".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RandomEffectSign {
+    pub(crate) eta: Option<i8>,
+    pub(crate) factor: Option<i8>,
+}
+
+/// Slot `slot`'s signs, from the parsed η sign and the measured `factors`.
+fn signs_at(model: &CompiledModel, factors: &[Option<i8>], slot: usize) -> RandomEffectSign {
+    RandomEffectSign {
+        eta: model.random_effect_signs.get(slot).copied().flatten(),
+        factor: factors.get(slot).copied().unwrap_or(Some(1)),
+    }
+}
+
+/// Each BSV ETA's signs, by name (#3262). `factors` is [`factor_signs`], by slot.
+pub(crate) fn eta_signs(
+    model: &CompiledModel, eta_names: &[String], factors: &[Option<i8>],
+) -> Vec<Option<RandomEffectSign>> {
+    eta_names
+        .iter()
+        .map(|name| {
+            let k = model.eta_names.iter().position(|n| n == name)?;
+            Some(signs_at(model, factors, k))
+        })
+        .collect()
+}
+
+/// Each kappa's signs, parallel to `kappa_names` (#3262).
+pub(crate) fn kappa_signs(
+    model: &CompiledModel, factors: &[Option<i8>],
+) -> Vec<Option<RandomEffectSign>> {
+    (0..model.kappa_names.len())
+        .map(|k| Some(signs_at(model, factors, model.eta_names.len() + k)))
+        .collect()
+}
+
+/// Each random effect's **factor sign**, by slot (BSV ETAs, then kappas; #3262,
+/// #3274 review r1 finding 4, r2): the sign of every parameter of the slot on
+/// which it is log-normal, at the fitted `theta`, η = 0 and each subject's
+/// covariates at each of its observation records (its baseline covariates when
+/// it has none), in every mixture class. A slot's parameters are the scale
+/// walk's own (`IndivParamPartials::slot_parameters`, review r4), the set its
+/// η sign is read on, less dead code. That is the sign of the
+/// η-free factor `A` of `P = A·e^{±η}`, however it is spelled, from a negative
+/// θ or a covariate. "Log-normal on `P`" is the #1724 definition,
+/// `∂ log|P| / ∂η = ±1`, checked by central differences at η = 0 and η = 0.5
+/// at the subject's first record where `P` is finite and non-zero, so an
+/// additive `P = A + η` with `|A| = 1` does not pass. `None` when the sign differs between parameters, subjects or
+/// records, or when a parameter of the slot is not evaluated; `Some(1)` when no
+/// parameter qualifies.
+pub(crate) fn factor_signs(
+    model: &CompiledModel, theta: &[f64], population: &Population,
+) -> Vec<Option<i8>> {
+    const H: f64 = 1e-4;
+    let n_slots = model.n_eta + model.n_kappa;
+    // Each slot's parameters, as indices into `indiv_param_names`.
+    let slot_params: Vec<Vec<usize>> = (0..n_slots)
+        .map(|k| {
+            let names = model.indiv_param_partials.slot_parameters.get(k);
+            (0..model.indiv_param_names.len())
+                .filter(|&i| names.is_some_and(|n| n.contains(&model.indiv_param_names[i])))
+                .collect()
+        })
+        .collect();
+    // A slot with a parameter that is not evaluated (an `if`/`else` name read only
+    // by `[binary_model]`, `[count_model]` or `[markov_model]`, which
+    // `indiv_param_names` does not
+    // promote) cannot be measured: `None`, never a silent `+` (#3274 review r5).
+    let unevaluated: Vec<bool> = (0..n_slots)
+        .map(|k| {
+            model
+                .indiv_param_partials
+                .slot_parameters
+                .get(k)
+                .is_some_and(|names| names.iter().any(|n| !model.indiv_param_names.contains(n)))
+        })
+        .collect();
+    let classes: Vec<Option<usize>> = match &model.mixture {
+        Some(m) => (1..=m.n_classes).map(Some).collect(),
+        None => vec![None],
+    };
+    let mut seen: Vec<Vec<Option<i8>>> = vec![Vec::new(); n_slots];
+    for subject in &population.subjects {
+        let records: Vec<(&std::collections::HashMap<String, f64>, f64)> =
+            if subject.obs_times.is_empty() {
+                vec![(&subject.covariates, 0.0)]
+            } else {
+                (0..subject.obs_times.len())
+                    .map(|j| (subject.obs_cov(j), subject.param_time_obs(j)))
+                    .collect()
+            };
+        for &class in &classes {
+            let at =
+                |cov, time, eta: &[f64]| model.indiv_param_values(theta, eta, cov, time, class);
+            // Whether slot `k` is log-normal on parameter `i`, decided once per
+            // subject, at the first record where `i` is finite and non-zero
+            // (#3274 review r3 finding 1): `ln|P|` has no slope where `P = 0`.
+            let mut ln_on: Vec<Vec<Option<bool>>> =
+                slot_params.iter().map(|ps| vec![None; ps.len()]).collect();
+            let zero = vec![0.0; n_slots];
+            for &(cov, time) in &records {
+                let p = at(cov, time, &zero);
+                for (k, decided) in ln_on.iter_mut().enumerate() {
+                    let params = &slot_params[k];
+                    let usable: Vec<bool> =
+                        params.iter().map(|&i| p[i].is_finite() && p[i] != 0.0).collect();
+                    if (0..params.len()).any(|r| usable[r] && decided[r].is_none()) {
+                        let slope = |e: f64| {
+                            let mut eta = vec![0.0; n_slots];
+                            eta[k] = e + H;
+                            let up = at(cov, time, &eta);
+                            eta[k] = e - H;
+                            (up, at(cov, time, &eta))
+                        };
+                        let ((u0, d0), (u1, d1)) = (slope(0.0), slope(0.5));
+                        let unit = |u: f64, d: f64| {
+                            let c = (u.abs().ln() - d.abs().ln()) / (2.0 * H);
+                            c.is_finite() && (c.abs() - 1.0).abs() < 1e-5
+                        };
+                        for (r, &i) in params.iter().enumerate() {
+                            if usable[r] && decided[r].is_none() {
+                                decided[r] = Some(unit(u0[i], d0[i]) && unit(u1[i], d1[i]));
+                            }
+                        }
+                    }
+                    for (r, &i) in params.iter().enumerate() {
+                        if usable[r] && decided[r] == Some(true) {
+                            seen[k].push(Some(if p[i] > 0.0 { 1 } else { -1 }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    seen.into_iter()
+        .zip(unevaluated)
+        .map(|(s, unevaluated)| {
+            if unevaluated {
+                None
+            } else if s.is_empty() {
+                Some(1)
+            } else {
+                crate::parser::model_parser::agreed_sign(s.into_iter())
+            }
+        })
+        .collect()
+}
+
+/// `"X"`, or `"X and Y"`, for the ETAs of a pair that a fallback names, with
+/// the verb agreeing (`one`, `many`).
+fn named_pair(names: &[&str], one: &str, many: &str) -> String {
+    let verb = if names.len() == 1 { one } else { many };
+    format!("{} {verb}", names.join(" and "))
+}
+
+/// ETA `k`'s type name for the eta-level warning (`unknown` when untyped).
+fn named_scale(types: &[Option<EtaParamType>], k: usize) -> &'static str {
+    types.get(k).copied().flatten().map_or("unknown", crate::io::fitrx::eta_param_type_to_str)
+}
+
+/// `ω_ij / √(ω_ii ω_jj)`, or 0 when a variance is not positive.
+fn eta_level(cov: f64, w_ii: f64, w_jj: f64) -> f64 {
+    let den = (w_ii * w_jj).sqrt();
+    if den > 0.0 {
+        cov / den
+    } else {
+        0.0
+    }
+}
+
+/// `corr(e^{η_i}, η_j) = ω_ij / √(ω_jj (e^{ω_ii} − 1))`, by Stein's lemma
+/// (`Cov(e^{η_i}, η_j) = ω_ij e^{ω_ii/2}`, `Var(e^{η_i}) = e^{ω_ii}(e^{ω_ii} − 1)`).
+/// Not symmetric: `i` is the log-normal index (#3256).
+fn ln_add(cov: f64, w_ii: f64, w_jj: f64) -> f64 {
+    let den = (w_jj * w_ii.exp_m1()).sqrt();
+    if den > 0.0 {
+        cov / den
+    } else {
+        0.0
+    }
+}
+
+/// The closed-form parameter-scale correlation of a pair of log-normal (`ln_*`)
+/// or additive ETAs at covariance `cov` (already signed, #3262).
+fn closed_form(ln_i: bool, ln_j: bool, cov: f64, w_ii: f64, w_jj: f64) -> f64 {
+    match (ln_i, ln_j) {
+        (true, true) => {
+            let den = ((w_ii.exp() - 1.0) * (w_jj.exp() - 1.0)).sqrt();
+            if den > 0.0 {
+                (cov.exp() - 1.0) / den
+            } else {
+                0.0
+            }
+        }
+        (false, false) => eta_level(cov, w_ii, w_jj),
+        (true, false) => ln_add(cov, w_ii, w_jj),
+        (false, true) => ln_add(cov, w_jj, w_ii),
+    }
+}
+
 /// Compute a parameter-level correlation matrix from an omega/kappa matrix.
 ///
-/// For lognormal pairs uses `(exp(ω_ij)−1)/√((exp(ω_ii)−1)(exp(ω_jj)−1))`.
-/// For additive pairs uses `ω_ij/√(ω_ii·ω_jj)` (eta-level).
-/// Mixed pairs fall back to eta-level and append a warning.
+/// The formula is chosen from each ETA's type alone (`types`, parallel to
+/// the diagonal: the type the OMEGA rows report; #3256). `log_normal` means
+/// `P = A · e^η` with `A` free of that ETA (a shift or power after the `exp`
+/// is `custom`: `model_parser_tests.rs` "(c) shifted (was LogNormal)"), so
+/// the value is the correlation of the `e^η` factors:
+///
+/// - log_normal × log_normal: `(e^{ω_ij}−1)/√((e^{ω_ii}−1)(e^{ω_jj}−1))`;
+/// - additive × additive: `ω_ij/√(ω_ii·ω_jj)` (eta-level);
+/// - log_normal(i) × additive(j): `ω_ij/√(ω_jj (e^{ω_ii}−1))`;
+/// - any pair with `logit`, `logit_probability`, `custom` or an unknown type:
+///   eta-level, with a warning naming both types. No closed form exists
+///   (for logit the value depends on the typical value).
+///
+/// The closed forms read `s_i·s_j·ω_ij`, with `s` each ETA's sign (`signs`,
+/// parallel to `types`; #3262): `exp(-η)` and `TV - η` are `e^{−η}` and `−η`,
+/// whose covariance with the other factor flips. A log-normal ETA's parameter
+/// `P = A·e^{±η}` with `A < 0` flips the whole correlation, so it is multiplied
+/// by the factor signs `a` of its log-normal members (an additive `A ± η`
+/// correlates as `±η`, whatever `A`; #3274 review r1 finding 4). An ETA with
+/// no single η sign, or a log-normal one whose factor has no single sign,
+/// falls back to eta-level with a warning naming it. The type is checked
+/// first, then the η sign, then the factor, so a pair has one reason.
+///
 /// Returns `None` when the matrix is diagonal (no off-diagonals above
 /// `OFFDIAG_EPS`).
 pub(crate) fn compute_param_corr(
-    omega: &DMatrix<f64>, log_transformed: &[bool], names: &[String], warn_prefix: &str,
-    warnings: &mut Vec<String>,
+    omega: &DMatrix<f64>, types: &[Option<EtaParamType>], signs: &[Option<RandomEffectSign>],
+    names: &[String], warn_prefix: &str, warnings: &mut Vec<String>,
 ) -> Option<DMatrix<f64>> {
+    use EtaParamType::{Additive, LogNormal};
     let n = omega.nrows();
     debug_assert_eq!(
-        log_transformed.len(),
+        types.len(),
         n,
-        "log_transformed must be parallel to omega diagonal (got {} for n={})",
-        log_transformed.len(),
+        "types must be parallel to omega diagonal (got {} for n={})",
+        types.len(),
         n,
     );
     debug_assert_eq!(
@@ -267,6 +531,7 @@ pub(crate) fn compute_param_corr(
         names.len(),
         n,
     );
+    debug_assert_eq!(signs.len(), n, "signs must be parallel to omega diagonal");
     let has_offdiag = (0..n).any(|i| (0..i).any(|j| omega[(i, j)].abs() > OFFDIAG_EPS));
     if !has_offdiag {
         return None;
@@ -280,37 +545,60 @@ pub(crate) fn compute_param_corr(
             }
             let w_ii = omega[(i, i)];
             let w_jj = omega[(j, j)];
-            let lt_i = *log_transformed.get(i).unwrap_or(&false);
-            let lt_j = *log_transformed.get(j).unwrap_or(&false);
-            let c = if lt_i && lt_j {
-                let num = cov.exp() - 1.0;
-                let den = ((w_ii.exp() - 1.0) * (w_jj.exp() - 1.0)).sqrt();
-                if den > 0.0 {
-                    num / den
+            let name_i = names.get(i).map(|s| s.as_str()).unwrap_or("?");
+            let name_j = names.get(j).map(|s| s.as_str()).unwrap_or("?");
+            let (t_i, t_j) = (types.get(i).copied().flatten(), types.get(j).copied().flatten());
+            let closed = |t| matches!(t, Some(LogNormal | Additive));
+            let (r_i, r_j) = (signs.get(i).copied().flatten(), signs.get(j).copied().flatten());
+            let ln = |t| t == Some(LogNormal);
+            let factor = |r: Option<RandomEffectSign>, t| {
+                if ln(t) {
+                    r.and_then(|r| r.factor)
                 } else {
-                    0.0
+                    Some(1)
                 }
-            } else if !lt_i && !lt_j {
-                let den = (w_ii * w_jj).sqrt();
-                if den > 0.0 {
-                    cov / den
+            };
+            let (s_i, s_j) = (r_i.and_then(|r| r.eta), r_j.and_then(|r| r.eta));
+            let (a_i, a_j) = (factor(r_i, t_i), factor(r_j, t_j));
+            // The type first: a pair with no closed form is the plain
+            // eta-level value its warning names, whatever the signs (review r1
+            // finding 1). The sign enters only the closed forms.
+            let c = if !(closed(t_i) && closed(t_j)) {
+                let (s_i, s_j) = (named_scale(types, i), named_scale(types, j));
+                warnings.push(format!(
+                    "{warn_prefix}: {name_i} × {name_j} are not both log-normal \
+                     ({name_i} is {s_i}, {name_j} is {s_j}); falling back to eta-level correlation",
+                ));
+                eta_level(cov, w_ii, w_jj)
+            } else if let (Some(a), Some(b)) = (s_i, s_j) {
+                if let (Some(fa), Some(fb)) = (a_i, a_j) {
+                    let c = closed_form(ln(t_i), ln(t_j), f64::from(a * b) * cov, w_ii, w_jj);
+                    f64::from(fa * fb) * c
                 } else {
-                    0.0
+                    let mixed: Vec<&str> = [(a_i, name_i), (a_j, name_j)]
+                        .into_iter()
+                        .filter_map(|(s, name)| s.is_none().then_some(name))
+                        .collect();
+                    warnings.push(format!(
+                        "{warn_prefix}: {name_i} × {name_j}: {} no single parameter sign on \
+                         the data (the factor besides exp(η) differs in sign between \
+                         parameters, subjects, records or mixture classes, or a parameter is \
+                         not evaluated); falling back to eta-level correlation",
+                        named_pair(&mixed, "has", "have"),
+                    ));
+                    eta_level(cov, w_ii, w_jj)
                 }
             } else {
-                let name_i = names.get(i).map(|s| s.as_str()).unwrap_or("?");
-                let name_j = names.get(j).map(|s| s.as_str()).unwrap_or("?");
+                let mixed: Vec<&str> = [(s_i, name_i), (s_j, name_j)]
+                    .into_iter()
+                    .filter_map(|(s, name)| s.is_none().then_some(name))
+                    .collect();
                 warnings.push(format!(
-                    "{}: {} × {} have mixed lognormal/additive parameterizations; \
-                     falling back to eta-level correlation",
-                    warn_prefix, name_i, name_j
+                    "{warn_prefix}: {name_i} × {name_j}: {} with both signs \
+                     (+η and −η); falling back to eta-level correlation",
+                    named_pair(&mixed, "enters", "enter"),
                 ));
-                let den = (w_ii * w_jj).sqrt();
-                if den > 0.0 {
-                    cov / den
-                } else {
-                    0.0
-                }
+                eta_level(cov, w_ii, w_jj)
             };
             corr[(i, j)] = c;
             corr[(j, i)] = c;
@@ -586,6 +874,9 @@ pub(crate) fn cov_diagnostics(cov: Option<&DMatrix<f64>>) -> (Option<Vec<f64>>, 
 /// OFV) for every subject the fit assigned to another class. For the same reason
 /// the subject's Ω and Σ are its class's (`mixture::class_params`), not the base.
 ///
+/// `agq` is the published objective's `(n_agq, anchor)` when it is a quadrature one: the
+/// OFV contribution is then that objective's term ([`ContributionSource`]).
+///
 /// # Parallel over subjects, and why the stats come back as a value (#1329)
 ///
 /// Each subject is independent — one prediction sweep, no cross-subject term and
@@ -610,7 +901,7 @@ pub(crate) fn compute_subject_results(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
     eta_hats: &[DVector<f64>], h_matrices: &[DMatrix<f64>],
     kappas_per_subject: &[Vec<DVector<f64>>], interaction: bool, mixest: Option<&[usize]>,
-    collect_solver_stats: bool,
+    agq: Option<(usize, crate::types::HessianAnchor)>, collect_solver_stats: bool,
 ) -> (Vec<SubjectResult>, crate::ode::solver::OdeSolverStats) {
     let per_subject: Vec<(SubjectResult, crate::ode::solver::OdeSolverStats)> =
         crate::par::map(population.subjects.len(), |i| {
@@ -805,8 +1096,19 @@ pub(crate) fn compute_subject_results(
                 }
             };
 
-            // OFV contribution
-            let ofv_i = if !kappas.is_empty() {
+            // OFV contribution: the quadrature objective's own term when it has one (#3149),
+            // so the contributions sum to its OFV; else the FOCE/FOCEI marginal.
+            let ofv_i = if let Some((n_agq, anchor)) = agq {
+                crate::estimation::agq::agq_subject_term(
+                    model,
+                    subject,
+                    params,
+                    eta.as_slice(),
+                    kappas,
+                    n_agq,
+                    anchor,
+                )
+            } else if !kappas.is_empty() {
                 match &iov_lin {
                     Some(lin) => foce_subject_nll_iov_linearized(
                         model,
@@ -2359,16 +2661,17 @@ pub(crate) struct ContributionTerm {
 /// What `SubjectResult::ofv_contribution` is, relative to the objective
 /// `W_NONFINITE_OBJECTIVE` gated (#2267).
 ///
-/// `compute_subject_results` always scores the post-hoc FOCE or FOCEI marginal
-/// (`foce_subject_nll_cov` / the IOV form), under the fitted class for a mixture. The
-/// published objective is classified by what it *is*, not by the estimator's name: FOCE,
-/// FOCEI, both Gauss–Newton methods, SAEM, IMP, IMPMAP (estimating or `imp_eval_only`
-/// standalone) and VI's `vi_final_ofv = laplace` all publish `2·pop_nll` — the sum of
-/// these same scores at the same EBEs. Only three objectives are something else, and
-/// can be unusable while every score is usable or the reverse:
+/// `compute_subject_results` scores a quadrature objective — `laplace` at any `n_agq`,
+/// `focei` with `n_agq > 1`, an `agq_eval_only` readout included — with its own term
+/// (`agq_subject_term`, #3149), and every other one with the post-hoc FOCE or FOCEI
+/// marginal (`foce_subject_nll_cov` / the IOV form), under the fitted class for a
+/// mixture. The published objective is classified by what it *is*, not by the
+/// estimator's name: FOCE, FOCEI, both Gauss–Newton methods, SAEM, IMP, IMPMAP
+/// (estimating or `imp_eval_only` standalone) and VI's `vi_final_ofv = laplace` all
+/// publish `2·pop_nll` — the sum of these same scores at the same EBEs. Only two
+/// objectives are something else, and can be unusable while every score is usable or
+/// the reverse:
 ///
-/// * quadrature — `laplace` at any `n_agq` (its exact-Hessian anchor already differs
-///   at one node) and `focei` with `n_agq > 1`, including an `agq_eval_only` readout;
 /// * `bayes`, whose `ofv` is `2·Σ` joint NLL at the posterior mean, not a marginal;
 /// * a mixture, whose objective is the class-marginal.
 ///
@@ -2377,8 +2680,8 @@ pub(crate) struct ContributionTerm {
 /// objective, a population-level term no subject carries.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ContributionSource {
-    /// `"FOCE"` or `"FOCEI"`: the marginal each contribution scores.
-    pub(crate) score: &'static str,
+    /// `"FOCE"`, `"FOCEI"` or the quadrature objective's name: what each contribution scores.
+    pub(crate) score: String,
     /// The objective's name when the contributions are not its terms, else `None`.
     pub(crate) objective: Option<String>,
     /// The parameter-prior penalty in the gated objective (`ofv_prior`; `0` unpriored).
@@ -2392,26 +2695,26 @@ impl ContributionSource {
     pub(crate) fn of(
         method: EstimationMethod, options: &FitOptions, mixture: bool, prior: f64,
     ) -> Self {
-        let score = if options.interaction { "FOCEI" } else { "FOCE" };
         let agq = FitOptions::agq_nodes_for(method, options.n_agq);
-        let same = agq.is_none()
-            && method != EstimationMethod::Bayes
+        let mut name = method.label().to_string();
+        if let Some(n) = agq.filter(|&n| n > 1) {
+            name = format!("{name} (n_agq = {n})");
+        }
+        if method == EstimationMethod::Bayes {
+            name.push_str(" posterior-mean");
+        }
+        if mixture {
+            name.push_str(" mixture");
+        }
+        // A non-mixture quadrature objective is scored with its own term (#3149).
+        if agq.is_some() && !mixture {
+            return Self { score: name, objective: None, prior };
+        }
+        let same = method != EstimationMethod::Bayes
             && !mixture
             && crate::types::interaction_for(method, options.interaction) == options.interaction;
-        let objective = (!same).then(|| {
-            let mut name = method.label().to_string();
-            if let Some(n) = agq.filter(|&n| n > 1) {
-                name = format!("{name} (n_agq = {n})");
-            }
-            if method == EstimationMethod::Bayes {
-                name.push_str(" posterior-mean");
-            }
-            if mixture {
-                name.push_str(" mixture");
-            }
-            name
-        });
-        Self { score, objective, prior }
+        let score = if options.interaction { "FOCEI" } else { "FOCE" }.to_string();
+        Self { score, objective: (!same).then_some(name), prior }
     }
 }
 
@@ -2586,8 +2889,8 @@ fn count_and_first(it: impl Iterator<Item = usize>) -> (usize, Option<usize>) {
 /// same cutoff, and shown as its raw `nll`: a raw term of `6e13` makes a `1.2e14`
 /// contribution and is named.
 ///
-/// The contributions are always the post-hoc FOCE/FOCEI score (`source`). When the
-/// objective is not their sum (see [`ContributionSource`]), the sentence says so after
+/// The contributions are the post-hoc FOCE/FOCEI score, or a quadrature objective's own
+/// term (`source`). When the objective is not their sum (see [`ContributionSource`]), the sentence says so after
 /// the list. An unusable parameter-prior penalty — a population-level term no subject
 /// carries — is named after the list too. And when no subject qualifies, the warning
 /// says why rather than ending silently (#2267), in the first of these that holds:
@@ -2737,9 +3040,11 @@ pub(crate) fn name_nonfinite_subjects(
     // largest contributions are where it comes from (#2265).
     let mut largest: Vec<&SubjectResult> = Vec::new();
     let full = if named.is_empty() {
-        let score = source.score;
+        let score = &source.score;
+        // A quadrature objective's contributions are its own terms, not a post-hoc score.
+        let post_hoc = if matches!(score.as_str(), "FOCE" | "FOCEI") { "post-hoc " } else { "" };
         let lead = format!(
-            "{msg} No subject can be named: every subject's post-hoc {score} contribution \
+            "{msg} No subject can be named: every subject's {post_hoc}{score} contribution \
              at these estimates is usable"
         );
         let prior = source.prior;
@@ -3563,6 +3868,20 @@ impl SolverStatsPhase {
         }
     }
 
+    /// What a wrongly integrated pass returns, as the object of "… and return …" (#3196
+    /// review): only a fit has an OFV.
+    fn wrong_result(self) -> &'static str {
+        match self {
+            Self::PostfitPredictions => "a wrong OFV",
+            Self::Predict => "wrong predictions",
+            #[cfg(feature = "survival")]
+            Self::PredictSurvival => "wrong predictions",
+            Self::Simulate | Self::SimulateAdaptive | Self::SimulateUncertainty => {
+                "wrong simulated trajectories"
+            }
+        }
+    }
+
     /// What paid for a discarded escalation *and* the re-solve that replaced it, as the
     /// subject of "… paid for both solves".
     ///
@@ -3847,7 +4166,19 @@ pub(crate) fn ode_ofv_not_settled_warning(
 /// The typed `W_ODE_OFV_SETTLEMENT_UNCHECKED` warning for a tolerance check that applied but
 /// could not run (#2994 review r1): the scope carrying the tighter tolerance could not be built.
 pub(crate) fn ode_ofv_not_checked_warning(reason: &str) -> (String, WarningEntry) {
-    let msg = crate::estimation::ode_tolerance_check::not_checked_warning(reason);
+    unchecked_entry(crate::estimation::ode_tolerance_check::not_checked_warning(reason), reason)
+}
+
+/// The typed `W_ODE_OFV_SETTLEMENT_UNCHECKED` warning for a tolerance check the fit's own
+/// options switched off (`ode_ofv_check = false`, #3157).
+pub(crate) fn ode_ofv_check_off_warning() -> (String, WarningEntry) {
+    unchecked_entry(
+        crate::estimation::ode_tolerance_check::check_off_warning(),
+        "ode_ofv_check = false",
+    )
+}
+
+fn unchecked_entry(msg: String, reason: &str) -> (String, WarningEntry) {
     let details = serde_json::json!({ "reason": reason });
     let entry = warning_entry(WarningCode::OdeSolver, msg.clone(), Some(details));
     (msg, entry)
@@ -4056,10 +4387,15 @@ pub(crate) fn ode_solver_diagnostics_warning(
             "{ODE_SOLVER_INFO_TOKEN}: ode_method = auto escalated {escalated} integration \
              segment(s) to a stiff stepper {at}; every other segment used \
              {explicit}, no escalation was rejected, and no step clamped at the minimum step \
-             size.{switched_info_clause} {provenance} Informational — set ode_method = \
-             {explicit} to pin the explicit stepper, or name a stiff method to pin the other \
-             half.",
+             size.{switched_info_clause} {provenance} Informational. The escalated \
+             segments are the ones the stiffness probe judged stiff, a verdict that can be wrong \
+             on a model that is not stiff. To skip the probe, name a stiff method (ode_method = \
+             rodas5p or rodas4), which then runs every segment. Pin {explicit} only if those \
+             segments are not stiff: on a stiff system it can exhaust its step budget, \
+             freeze-pad them and return {wrong}, which W_ODE_SOLVER_DIAGNOSTICS reports. \
+             Compare the results against a stiff method before keeping it.",
             explicit = crate::ode::OdeMethod::EXPLICIT_FALLBACK.as_str(),
+            wrong = phase.wrong_result(),
             at = phase.at_label(),
             provenance = phase.provenance(),
         );

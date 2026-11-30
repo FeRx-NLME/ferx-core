@@ -5170,6 +5170,7 @@ fn iov_solve_at_a_tight_tolerance_certifies_a_partial_at_its_mode() {
             false,
             false,
             InnerHessianSeed::None,
+            false,
         )
     };
     let flat = |r: &EbeResult| {
@@ -5720,6 +5721,7 @@ fn iov_solved_zero_start_is_seeded() {
             false,
             warm,
             InnerHessianSeed::GaussNewton,
+            false,
         );
         let used = LAST_INITIAL_HESSIAN.with(|h| h.borrow().is_some());
         assert_eq!(used, seeded, "warm {warm}, start of {}", start.len());
@@ -6300,4 +6302,44 @@ fn iov_ebe_search_memoises_the_fused_value() {
         let puts = IOV_MEMO_FUSED_PUTS.with(|c| c.get());
         assert!(puts > 0, "{variance:?}: no fused value reached the memo");
     }
+}
+
+/// #3233: doses at occasions 1 and 2, no observations. `subject.occasions` (observation
+/// occasions) is empty, but every κ̂ consumer sizes by the occasion groups (2).
+pub(crate) fn make_dose_only_iov_subject() -> Subject {
+    Subject {
+        id: "dose_only".into(),
+        doses: vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(120.0, 100.0, 1, 0.0, false, 0.0),
+        ],
+        dose_occasions: vec![1, 2],
+        ..Default::default()
+    }
+}
+
+/// #3233: a dose-only IOV subject takes the IOV route and returns one κ̂ per occasion
+/// group. Before, it took the η-only search, came back with `kappas = []`, and
+/// `stacked_mode` declined it to FD for the outer gradient and the R-matrix.
+#[test]
+fn dose_only_iov_subject_returns_one_kappa_per_occasion_group() {
+    let model = make_iov_model();
+    let subject = make_dose_only_iov_subject();
+    assert!(subject.occasions.is_empty(), "fixture: no observation occasions");
+    assert_eq!(crate::stats::stacked_layout::group_count(&subject), 2, "fixture");
+    let params = model.default_params.clone();
+    let r = find_ebe(&model, &subject, &params, 200, 1e-8, None, None, 0);
+    assert_eq!(r.kappas.len(), 2, "one κ̂ per occasion group");
+    assert!(r.converged, "prior-only subject: the start is the mode");
+    // No data: the mode is the prior's, exactly zero.
+    assert_eq!(r.eta.as_slice(), &[0.0]);
+    for k in &r.kappas {
+        assert_eq!(k.as_slice(), &[0.0]);
+    }
+    let mode =
+        crate::estimation::covariance::stacked_mode(&model, &subject, &r.eta, Some(&r.kappas))
+            .expect("κ̂ matches the occasion groups");
+    assert_eq!(mode.len(), stacked_width(model.n_eta, model.n_kappa, 2));
+    // The Hessian seed stays off the IOV subject (#3233, `inner_seed_declined`).
+    assert!(inner_seed_declined(&model, &subject));
 }

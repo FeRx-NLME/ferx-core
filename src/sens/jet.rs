@@ -191,6 +191,9 @@ impl<const N: usize, B: PkNum> crate::sens::num::RecHooks for DualT<N, B> {
     fn note_declined() {
         B::note_declined();
     }
+    fn note_point_decline(why: &str) {
+        B::note_point_decline(why);
+    }
     fn floor_c(self) -> Self {
         DualT { v: self.v.floor_c(), g: [B::from_f64(0.0); N] }
     }

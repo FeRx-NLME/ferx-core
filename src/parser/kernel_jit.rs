@@ -1033,6 +1033,9 @@ impl RecHooks for Tr {
     fn note_declined() {
         note_nonfinite();
     }
+    fn note_point_decline(why: &str) {
+        fail_here(why);
+    }
     /// A chunk boundary: sharing (hash-consing) restarts, so a chunk's text depends only
     /// on its own event, never on which values an earlier event happened to compute.
     fn chunk_mark() {
