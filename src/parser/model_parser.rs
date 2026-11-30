@@ -18699,9 +18699,10 @@ impl Drop for KeepZeroFixEtas {
 const ZERO_ETA_EXPRESSION_BLOCKS: [&str; 4] =
     ["individual_parameters", "odes", "scaling", "derived"];
 
-/// Design A2 of #3150: an `omega NAME ~ 0 FIX` η (or every name of an all-zero `FIX`
-/// `block_omega`) is held at 0, as NONMEM holds `$OMEGA 0 FIX`, so it is taken out of the model
-/// instead of being carried through every subject's inner problem at variance `1e-8`.
+/// Design A2 of #3150, extended to κ (#3201): an `omega NAME ~ 0 FIX` η, a `kappa NAME ~ 0 FIX`
+/// (or every name of an all-zero `FIX` `block_omega` / `block_kappa`) is held at 0, as NONMEM
+/// holds `$OMEGA 0 FIX`, so it is taken out of the model instead of being carried through every
+/// subject's inner problem (a κ at every occasion) at variance `1e-8`.
 ///
 /// A text pass on the extracted blocks, run before anything reads them: the declaration is
 /// removed, a term `+ NAME`, `- NAME`, `NAME +` or `-NAME +` is deleted from the sum it is in,
@@ -18710,10 +18711,10 @@ const ZERO_ETA_EXPRESSION_BLOCKS: [&str; 4] =
 /// deleted spellings the model that results is the one written without the placeholder.
 ///
 /// A placeholder goes only if its declaration is its single mention in `[parameters]` and its
-/// other mentions all sit in [`ZERO_ETA_EXPRESSION_BLOCKS`]; a block goes whole or not at all.
-/// A `kappa NAME ~ 0 FIX` is not an `omega` and stays. Nothing goes when it would leave no η
-/// (SAEM, IMP, IMPMAP and Bayes refuse a model with none). Returns the one
-/// `W_ZERO_FIX_ETA_DROPPED` note, or nothing.
+/// other mentions all sit in [`ZERO_ETA_EXPRESSION_BLOCKS`]; a block goes whole or not at all. A
+/// κ with a `weight` or an `at LEVEL` tail stays. Nothing of one kind goes when it would leave
+/// none of it (SAEM, IMP, IMPMAP and Bayes refuse a model with no η; an IOV column with no κ is
+/// no IOV). Returns the one `W_ZERO_FIX_ETA_DROPPED` note, or nothing.
 fn apply_zero_fix_etas(
     extracted: &mut ExtractedBlocks, level_bindings: &LevelBindings,
 ) -> Vec<String> {
@@ -18722,21 +18723,22 @@ fn apply_zero_fix_etas(
         return Vec::new();
     }
     let Some(lines) = extracted.unnamed.get("parameters") else { return Vec::new() };
-    // The common model has no fixed omega: no second parse, no regex.
-    let fixed_omega = |l: &String| {
+    // The common model has no fixed omega or kappa: no second parse, no regex.
+    let fixed_random = |l: &String| {
         let l = l.to_ascii_lowercase();
-        l.contains("omega") && l.contains("fix")
+        (l.contains("omega") || l.contains("kappa")) && l.contains("fix")
     };
-    if !lines.iter().any(fixed_omega) {
+    if !lines.iter().any(fixed_random) {
         return Vec::new();
     }
-    let Ok((_, omegas, blocks, ..)) = parse_parameters(lines, level_bindings) else {
+    let Ok((_, omegas, blocks, _, _, _, kappas, ..)) = parse_parameters(lines, level_bindings)
+    else {
         return Vec::new();
     };
     // A mention in any case keeps the placeholder. η names bind case-sensitively, so a differently
     // cased mention reads as a covariate; matching it anyway only ever keeps more, never drops.
     let word = |n: &str| Regex::new(&format!(r"(?i)\b{}\b", regex::escape(n))).unwrap();
-    let decl = Regex::new(r"(?i)^\s*(omega|block_omega)\b").unwrap();
+    let decl = Regex::new(r"(?i)^\s*(omega|block_omega|kappa|block_kappa)\b").unwrap();
     let goes = |name: &String| {
         let w = word(name);
         let mut own = lines.iter().filter(|l| w.is_match(l));
@@ -18748,17 +18750,52 @@ fn apply_zero_fix_etas(
             && extracted.unnamed.iter().filter(|(ty, _)| *ty != "parameters").all(elsewhere)
             && !extracted.named.values().flat_map(|m| m.values().flatten()).any(|l| w.is_match(l))
     };
+    // A κ with a `weight = …` or `at LEVEL` tail is read by more than its name.
+    let plain_kappa = |name: &String| {
+        kappas
+            .names_ordered
+            .iter()
+            .position(|n| n == name)
+            .is_some_and(|k| kappas.weights[k].is_none() && kappas.at[k].is_none())
+    };
     // Groups that go together: each zero diagonal alone, each all-zero `FIX` block whole.
-    let groups =
+    let eta_groups =
         omegas.iter().filter(|o| o.fixed && o.variance == 0.0).map(|o| vec![o.name.clone()]).chain(
             blocks
                 .iter()
                 .filter(|b| b.fixed && b.lower_triangle.iter().all(|&v| v == 0.0))
                 .map(|b| b.names.clone()),
         );
-    let dropped: Vec<String> = groups.filter(|g| g.iter().all(goes)).flatten().collect();
-    let declared = omegas.len() + blocks.iter().map(|b| b.names.len()).sum::<usize>();
-    if dropped.is_empty() || dropped.len() >= declared {
+    let kappa_groups = kappas
+        .diagonal
+        .iter()
+        .filter(|k| k.fixed && k.variance == 0.0)
+        .map(|k| vec![k.name.clone()])
+        .chain(
+            kappas
+                .block
+                .iter()
+                .filter(|b| b.fixed && b.lower_triangle.iter().all(|&v| v == 0.0))
+                .map(|b| b.names.clone()),
+        );
+    let removable = |groups: &mut dyn Iterator<Item = Vec<String>>, declared: usize| {
+        let gone: Vec<String> = groups
+            .filter(|g| {
+                g.iter().all(|n| goes(n) && (!kappas.names_ordered.contains(n) || plain_kappa(n)))
+            })
+            .flatten()
+            .collect();
+        if gone.len() >= declared {
+            Vec::new()
+        } else {
+            gone
+        }
+    };
+    let eta_declared = omegas.len() + blocks.iter().map(|b| b.names.len()).sum::<usize>();
+    let dropped_etas = removable(&mut { eta_groups }, eta_declared);
+    let dropped_kappas = removable(&mut { kappa_groups }, kappas.names_ordered.len());
+    let dropped: Vec<String> = dropped_etas.iter().chain(&dropped_kappas).cloned().collect();
+    if dropped.is_empty() {
         return Vec::new();
     }
     let alt = dropped.iter().map(|n| regex::escape(n)).collect::<Vec<_>>().join("|");
@@ -18785,12 +18822,24 @@ fn apply_zero_fix_etas(
             *l = any_name.replace_all(&text, "0").into_owned();
         }
     }
+    let sentence = |kind: &str, names: &[String]| {
+        (!names.is_empty()).then(|| {
+            format!(
+                "{kind} {} ~ 0 FIX {} held at 0 and removed from the model",
+                names.join(", "),
+                if names.len() == 1 { "is" } else { "are" },
+            )
+        })
+    };
+    let said: Vec<String> = [sentence("omega", &dropped_etas), sentence("kappa", &dropped_kappas)]
+        .into_iter()
+        .flatten()
+        .collect();
     vec![format!(
-        "{ZERO_FIX_ETA_TOKEN}: omega {} ~ 0 FIX {} held at 0 and removed from the model, as \
-         NONMEM holds `$OMEGA 0 FIX`: no row in Ω, the EBEs or the shrinkage tables, and a \
-         supplied Ω or per-subject η sized for the declared shape is refused (#3150).",
-        dropped.join(", "),
-        if dropped.len() == 1 { "is" } else { "are" },
+        "{ZERO_FIX_ETA_TOKEN}: {}, as NONMEM holds `$OMEGA 0 FIX`: no row in Ω, the EBEs or the \
+         shrinkage tables, and a supplied Ω or per-subject η sized for the declared shape is \
+         refused (#3150).",
+        said.join("; ")
     )]
 }
 

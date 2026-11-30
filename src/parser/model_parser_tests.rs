@@ -36819,9 +36819,10 @@ fn a_placeholder_that_anything_else_reads_keeps_its_declaration() {
     kept("no η would remain", all_zero.to_string(), &["ETA_Z1", "ETA_Z2"]);
 }
 
-/// A zero `FIX` block goes whole, and a zero `FIX` κ is not an `omega`, so it stays.
+/// A zero `FIX` block goes whole. A zero `FIX` κ goes as an `omega` does (#3201), unless it is
+/// the only κ, or has a `weight`, or a `block_kappa` has a live member.
 #[test]
-fn a_zero_fix_block_goes_whole_and_a_zero_fix_kappa_stays() {
+fn a_zero_fix_block_goes_whole_and_a_zero_fix_kappa_goes_unless_it_is_the_last_or_read_more() {
     let block = parse_model_string(&zero_eta_src(
         "  block_omega (ETA_Z1, ETA_Z2) = [0, 0, 0] FIX\n",
         "TVCL * exp(ETA_CL + ETA_Z1)",
@@ -36832,16 +36833,45 @@ fn a_zero_fix_block_goes_whole_and_a_zero_fix_kappa_stays() {
     assert_eq!(block.eta_names, ["ETA_CL", "ETA_V"]);
     assert!(dropped_note(&block).is_some_and(|n| n.contains("ETA_Z1, ETA_Z2")));
 
-    let kappa = parse_model_string(&zero_eta_src(
+    let kappas = |decl: &str, cl: &str, v: &str| {
+        parse_model_string(&zero_eta_src(
+            &format!("  kappa KAPPA_CL ~ 0.01\n{decl}"),
+            cl,
+            v,
+            "[fit_options]\n  iov_column = OCC\n",
+        ))
+        .expect("parses")
+    };
+    // Dropped beside a live κ, singly and as a zero block; the note names both kinds.
+    let m = kappas(
+        "  omega ETA_Z1 ~ 0.0 FIX\n  kappa KAPPA_Z1 ~ 0.0 FIX\n  \
+         block_kappa (KAPPA_Z2, KAPPA_Z3) = [0, 0, 0] FIX\n",
+        "TVCL * exp(ETA_CL + KAPPA_CL + KAPPA_Z1 + ETA_Z1)",
+        "TVV * exp(KAPPA_Z2 + KAPPA_Z3)",
+    );
+    assert_eq!(m.kappa_names, ["KAPPA_CL"]);
+    let note = dropped_note(&m).expect("a note");
+    assert!(
+        note.contains("omega ETA_Z1 ~ 0 FIX is held at 0 and removed from the model; kappa KAPPA_Z1, KAPPA_Z2, KAPPA_Z3 ~ 0 FIX are held"),
+        "{note}"
+    );
+    // The only κ stays (no IOV left), and so does one with a weight or a live block member.
+    let only = parse_model_string(&zero_eta_src(
         "  omega ETA_Z1 ~ 0.0 FIX\n  kappa KAPPA_CL ~ 0.0 FIX\n",
         "TVCL * exp(ETA_CL + ETA_Z1 + KAPPA_CL)",
         "TVV",
         "",
     ))
     .expect("parses");
-    assert_eq!(kappa.eta_names, ["ETA_CL", "ETA_V"]);
-    assert_eq!(kappa.kappa_names, ["KAPPA_CL"], "a κ placeholder is left as declared");
-    assert!(dropped_note(&kappa).is_some_and(|n| n.contains("omega ETA_Z1 ~ 0 FIX is held")));
+    assert_eq!(only.kappa_names, ["KAPPA_CL"], "the last κ is left as declared");
+    assert!(dropped_note(&only).is_some_and(|n| n.contains("omega ETA_Z1 ~ 0 FIX is held")));
+    let live_block = kappas(
+        "  block_kappa (KAPPA_A, KAPPA_B) = [0.01, 0, 0] FIX\n",
+        "TVCL * exp(ETA_CL + KAPPA_CL + KAPPA_A)",
+        "TVV * exp(KAPPA_B)",
+    );
+    assert_eq!(live_block.kappa_names, ["KAPPA_CL", "KAPPA_A", "KAPPA_B"]);
+    assert!(dropped_note(&live_block).is_none());
 }
 
 /// The kink flag that turns the inner stall escape on by default (#3210). A branch counts when
