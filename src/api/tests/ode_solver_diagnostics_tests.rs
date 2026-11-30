@@ -184,7 +184,9 @@ fn a_switch_is_reported_alongside_an_unclean_solve() {
 /// A rejected escalation is the actionable one: the stiff attempt failed and the explicit
 /// re-solve repaired it, so the advice names the explicit method and never sends the user to a
 /// stiff one, which has no fallback (#3158: it used to recommend `rodas5p`, which fails the same
-/// way). Mutation that reddens it: restore the old `rodas5p` recommendation.
+/// way). Here 237 escalations kept their stiff solution, so pinning `rk45` for the whole run is
+/// *not* advised (#3158 review): the message says to keep `auto`. Mutations that redden it:
+/// restore the old `rodas5p` recommendation; drop the `kept == 0` gate.
 #[test]
 fn a_rejected_escalation_is_a_warning_that_names_the_explicit_method() {
     let stats = OdeSolverStats {
@@ -203,8 +205,10 @@ fn a_rejected_escalation_is_a_warning_that_names_the_explicit_method() {
     assert_eq!(entry.category, WarningCode::OdeSolver);
     assert!(msg.contains("3 of 240"), "{msg}");
     assert!(msg.contains("the stiff method it picked could not integrate them"), "{msg}");
-    assert!(msg.contains("rk45, which auto fell back to, integrated them,"), "{msg}");
-    assert!(msg.contains("naming ode_method = rk45 gives the same result"), "{msg}");
+    assert!(msg.contains("rk45, which auto fell back to, integrated them."), "{msg}");
+    assert!(msg.contains("Keep ode_method = auto rather than naming rk45"), "{msg}");
+    assert!(msg.contains("the stiff solution of the other 237 escalation(s)"), "{msg}");
+    assert!(!msg.contains("gives the same result"), "{msg}");
     assert!(msg.contains("is not the remedy"), "{msg}");
     for stiff in ["rodas5p", "rosenbrock23", "rodas4"] {
         assert!(!msg.contains(&format!("ode_method = {stiff}")), "{stiff}: {msg}");
@@ -214,6 +218,30 @@ fn a_rejected_escalation_is_a_warning_that_names_the_explicit_method() {
     // The free-text classifier must reach the same code, so a caller that only sees
     // `FitResult.warnings` and re-classifies still gets `ode_solver`.
     assert_eq!(classify_warning(&msg).category, WarningCode::OdeSolver);
+}
+
+/// The other side of the `kept == 0` gate (#3158 review): when every escalation was rejected,
+/// `auto`'s whole result is the `rk45` re-solve, so naming `rk45` reproduces it and the message
+/// says so, without the keep-`auto` advice. Mutation that reddens it: drop the gate either way.
+#[test]
+fn every_escalation_rejected_recommends_pinning_the_explicit_method() {
+    let stats =
+        OdeSolverStats { auto_stiff_segments: 4, auto_stiff_rejected: 4, ..Default::default() };
+    let (msg, _) = ode_solver_diagnostics_warning(
+        &stats,
+        &FitOptions::default(),
+        SolverStatsPhase::PostfitPredictions,
+    )
+    .expect("a warning");
+    assert!(msg.contains("4 of 4"), "{msg}");
+    assert!(
+        msg.contains("integrated them, so naming ode_method = rk45 gives the same result"),
+        "{msg}"
+    );
+    assert!(!msg.contains("Keep ode_method = auto"), "{msg}");
+    for stiff in ["rodas5p", "rosenbrock23", "rodas4"] {
+        assert!(!msg.contains(&format!("ode_method = {stiff}")), "{stiff}: {msg}");
+    }
 }
 
 /// The guard cannot repair a segment when its explicit re-solve fails too. This is more severe

@@ -4463,23 +4463,37 @@ pub(crate) fn ode_solver_diagnostics_warning(
             " — the stiff method it picked could not integrate them"
         };
         // What was observed is that the stiff attempt failed and the explicit re-solve
-        // repaired the segment, so the explicit method is the one to name, never another stiff
-        // one (#3158: the advice used to send users to `rodas5p`, which failed the same way).
+        // repaired the segment, so the advice names the explicit method (for the whole run only
+        // when no stiff solution was kept), never another stiff one (#3158: the advice used to send users to `rodas5p`, which failed the same way).
         // Only a repaired segment supports it: one whose re-solve failed too is the
         // `fallback_failed` clause's.
         let repaired = rejected.saturating_sub(fallback_failed);
+        let explicit = crate::ode::OdeMethod::EXPLICIT_FALLBACK.as_str();
         let next = if repaired == 0 {
             String::new()
         } else {
             let which =
                 if fallback_failed > 0 { format!("{repaired} of them") } else { "them".into() };
+            // Pinning the explicit method reproduces `auto`'s result only when `auto` kept no
+            // stiff solution: every escalation rejected. Otherwise the kept ones are segments
+            // the explicit method may not integrate, so the advice is to stay on `auto`.
+            let kept = escalated.saturating_sub(rejected);
+            let pin = if kept == 0 {
+                format!(
+                    ", so naming ode_method = {explicit} gives the same result without the \
+                     discarded stiff attempts"
+                )
+            } else {
+                format!(
+                    ". Keep ode_method = auto rather than naming {explicit} for the whole run: \
+                     auto kept the stiff solution of the other {kept} escalation(s), which \
+                     {explicit} may not integrate"
+                )
+            };
             format!(
-                "; {explicit}, which auto fell back to, integrated {which}, so naming \
-                 ode_method = {explicit} gives the same result without the discarded stiff \
-                 attempts. Naming a stiff method (rodas5p, rosenbrock23, rodas4) explicitly is \
-                 not the remedy: a named method has no fallback, so it returns whatever it could \
-                 integrate",
-                explicit = crate::ode::OdeMethod::EXPLICIT_FALLBACK.as_str(),
+                "; {explicit}, which auto fell back to, integrated {which}{pin}. Naming a stiff \
+                 method (rodas5p, rosenbrock23, rodas4) explicitly is not the remedy: a named \
+                 method has no fallback, so it returns whatever it could integrate",
             )
         };
         parts.push(format!(
