@@ -581,8 +581,8 @@ fn an_analytic_hazard_reading_a_changing_level_is_refused_naming_the_block() {
     );
 }
 
-/// A joint PK-TTE model whose `CL` reads `PLACEBO`, a block keyed on `TIME`, under an
-/// ODE-accumulated hazard.
+/// A joint PK-TTE model whose `CL` reads `PLACEBO`, a block keyed on `TIME`, and whose `V` reads
+/// `WT`, under an ODE-accumulated hazard (a column no parameter reads is not refused, #3155).
 const ODE_HAZARD_LEVEL: &str = r"
 [parameters]
   theta TVCL(1.0, 0.01, 100.0)
@@ -594,7 +594,7 @@ const ODE_HAZARD_LEVEL: &str = r"
   STUDY categorical
 [individual_parameters]
   CL = TVCL * exp(PLACEBO)
-  V  = TVV
+  V  = TVV * (WT / 70)
   H0 = TVH0
 [structural_model]
   ode(obs_cmt=central, states=[central])
@@ -636,9 +636,9 @@ fn an_ode_hazard_names_the_first_changing_input_in_byte_order() {
     let upper = msg("WT");
     assert!(
         upper.contains(
-            "but covariate `WT` is time-varying for subject `1`. Time-varying covariates on a \
-             drug-driven hazard are not yet supported (#741). Hold the covariate constant \
-             within each subject for now."
+            "but covariate `WT` is time-varying for subject `1`, and `V` reads it and the [odes] \
+             RHS reads that parameter. Time-varying covariates on a drug-driven hazard are not \
+             yet supported (#741). Hold the covariate constant within each subject for now."
         ) && !upper.contains("level"),
         "{upper}"
     );
@@ -665,9 +665,10 @@ fn an_ode_hazard_under_a_changing_level_is_refused_naming_the_block() {
         changing_level_refusal(&model),
         "[event_model] on CMT=2: the ODE-accumulated (joint PK-TTE) hazard is integrated with \
          covariates frozen at their t=0 baseline, but θ level block `PLACEBO`, whose level \
-         changes between records, is time-varying for subject `1`. Time-varying covariates on \
-         a drug-driven hazard are not yet supported (#741). Key `PLACEBO` on columns that are \
-         constant within the subject, or remove the block from the model."
+         changes between records, is time-varying for subject `1`, and `CL` reads it and the \
+         [odes] RHS reads that parameter. Time-varying covariates on a drug-driven hazard are \
+         not yet supported (#741). Key `PLACEBO` on columns that are constant within the \
+         subject, or remove the block from the model."
     );
 }
 
