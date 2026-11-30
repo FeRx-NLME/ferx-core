@@ -41,25 +41,30 @@ realization, so ferx must match the GLMM, not the data-generating values (the fr
 |---|---|---|---|
 | Poisson-LN GLMM (exact MLE) | 0.14062 | 0.16455 | — |
 | **NONMEM** LAPLACE (`nonmem.ctl`) | **0.140618** (SE 0.01274) | **0.164496** (SE 0.07283) | **1748.493** |
-| **ferx FOCEI** | **0.14062** (SE 0.01098) | **0.164714** (SE 0.07468) | **1748.493** |
+| **ferx FOCEI** | **0.14062** (SE 0.01099) | **0.164552** (SE 0.07485) | **1748.493** |
 | **ferx SAEM** (seed 31) | 0.14141 (SE 0.01097) | 0.123552 (SE 0.07498) | 1748.872 |
-| ferx SAEM, seeds 1–20 (range) | 0.1331–0.1551 | 0.1078–0.1848 | 1748.50–1750.37 |
+| ferx SAEM, seeds 1–20 (range; mean) | 0.1331–0.1551 | 0.1078–0.1848; mean 0.1512 | 1748.50–1750.37 |
 | data-generating | 0.15000 | 0.09000 | — |
 
 ferx FOCEI reproduces **NONMEM LAPLACE to 4–5 significant figures on every parameter and
 the OFV to the decimal** (1748.493), and both land on the exact Poisson-LN GLMM MLE. ferx
 SAEM is stochastic: with this chain length (400 + 200 iterations) its `omega^2` moves by
-±0.04 from seed to seed, so one seed's value is a draw, not an anchor. The seed-31 row is
-one draw; the seeds 1–20 row is the spread (ferx v0.5.0, `3e3c1be7d`; SAEM OFV column is
-the FOCE/Laplace diagnostic OFV at the estimates). Rerun both after any SAEM change.
+about ±0.04 from seed to seed, so one seed's value is a draw, not an anchor. It also sits
+**low**: the seeds 1–20 mean is 0.1512 (sd 0.0178), 3.35 SE below the GLMM 0.16455, and
+only 3 of the 20 seeds land above it. Whether that is a regression or a property of the
+estimator is not settled. The SAEM OFV column is the FOCE/Laplace diagnostic OFV at the
+estimates, not SAEMOBJ. Every ferx row was measured at `3e3c1be7d` (v0.5.0) on Linux
+aarch64 and macOS arm64, which agree to every printed digit. Rerun them after any SAEM or
+FOCEI change.
 
 ## Notes
 
 - **Laplace is unbiased here.** The Karlsson et al. (2009) −91…−96% `omega^2` bias for
   RTTE under Laplace is a *low-event-rate* phenomenon (event rate < 43%). This dataset is
-  event-rich (every subject has events, mean 3.05), so FOCEI ≈ SAEM ≈ NONMEM ≈ GLMM. The
+  event-rich (every subject has events, mean 3.05), so FOCEI ≈ NONMEM ≈ GLMM. The
   ferx `method = saem`/`imp` recommendation warning still fires (it is a standing caution),
-  but the estimates coincide. A sparser design would separate them.
+  but FOCEI is not biased here. A sparser design would separate them. SAEM's low `omega^2`
+  (above) is a separate effect, not the Karlsson bias.
 - **OFV convention.** ferx and NONMEM (LIKELIHOOD) report `−2·Σ log L` without the
   Gaussian `N·log(2π)` constant (there are no normally-distributed observations), so the
   OFVs are directly comparable — hence the exact 1748.493 match.
