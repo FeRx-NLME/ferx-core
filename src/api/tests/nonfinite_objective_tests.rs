@@ -1503,17 +1503,19 @@ fn a_negative_covariate_on_every_record_names_its_subject() {
     );
 }
 
-/// **N5q — the same subject under quadrature carries no FOCE/FOCEI curvature part** (#3149,
-/// #3166 review). N5's fit names `Gaussian residual term = NaN, curvature (H̃ not positive
-/// definite) = NaN` for subject 3; under `laplace` the contribution is the quadrature term,
-/// whose parts those are not, so the subject is still named (its predictions are `NaN`) and
-/// `failed_terms` is empty. A differential pair on one population: FOCEI names the parts and
-/// Laplace does not, so a gate that is always open or always shut fails one half.
+/// **N5q — the same subject under quadrature names the quadrature term, not the FOCE/FOCEI
+/// curvature part** (#3149, #3166 review, #3195). N5's fit names `Gaussian residual term =
+/// NaN, curvature (H̃ not positive definite) = NaN` for subject 3; under `laplace` the
+/// contribution is the quadrature term, whose parts those are not, so the subject is named
+/// (its predictions are `NaN`) with that term alone as its failed term. A differential pair
+/// on one population: FOCEI names the parts and Laplace the quadrature term, so a gate that
+/// is always open or always shut fails one half.
 ///
-/// Mutation (run): drop the `.filter(|_| agq_term.is_none())` on the scorer's `h_matrices` →
-/// the Laplace half names the FOCEI parts.
+/// Mutations (run): drop the `.filter(|_| agq_term.is_none())` on the scorer's `h_matrices`
+/// → the Laplace half names the FOCEI parts too; drop the scorer's quadrature term → the
+/// Laplace sentence ends without a term clause and `failed_terms` is empty (#3195).
 #[test]
-fn a_quadrature_fits_unusable_subject_names_no_focei_curvature_part() {
+fn a_quadrature_fits_unusable_subject_names_its_quadrature_term() {
     let model = wt_power_model(false);
     let pop = warfarin_with_wt(NegativeWt::EveryRecord);
     let run = |method: EstimationMethod| {
@@ -1540,8 +1542,18 @@ fn a_quadrature_fits_unusable_subject_names_no_focei_curvature_part() {
     assert_eq!(subjects.len(), 1, "only subject 3 is named: {subjects:?}");
     assert_eq!(subjects[0]["id"], "3");
     assert_eq!(subjects[0]["nonfinite_predictions"], 11, "{subjects:?}");
-    assert_eq!(subjects[0]["failed_terms"], serde_json::json!([]), "{subjects:?}");
-    assert!(!message.contains("failed term"), "{message}");
+    assert_eq!(
+        subjects[0]["failed_terms"],
+        serde_json::json!([{"term": "quadrature marginal (n_agq = 1)", "nll": 1e20}]),
+        "{subjects:?}"
+    );
+    assert!(
+        message.ends_with(
+            "a non-finite IPRED or PRED on 11 of 11 observations, the first at TIME 0.5, \
+             failed term: quadrature marginal (n_agq = 1) = 1e20)."
+        ),
+        "{message}"
+    );
 }
 
 /// **N6 — end to end, one bad record, on both engines.** A negative `WT` on subject

@@ -2880,7 +2880,8 @@ fn count_and_first(it: impl Iterator<Item = usize>) -> (usize, Option<usize>) {
 /// floor), a residual variance that is not finite and positive, the censored (M3) term,
 /// the random-effect prior, the curvature log-determinant or an `H̃` that is not
 /// positive definite — a time-to-event term at the `1e20` hazard sentinel, a
-/// categorical or CTMM term, or the IOV + FREM refusal. When every scored term is
+/// categorical or CTMM term, the IOV + FREM refusal, or a quadrature objective's own
+/// term, which `fit` scores first (#3195). When every scored term is
 /// usable it says that, so a reader knows the failure is in how they combine (only
 /// their sum, FOCE's linearization, the non-Gaussian curvature) rather than in one of
 /// them.

@@ -3450,11 +3450,17 @@ fn fit_inner(
         // share before any reread.
         // The source says what the contributions score, and the scorer splits out the terms
         // the predictions cannot describe (#2267): under quadrature only the data terms, as
-        // the FOCE/FOCEI curvature parts are not parts of its term (#3149).
+        // the FOCE/FOCEI curvature parts are not parts of its term (#3149). The quadrature
+        // term itself is then scored first, so a subject with no non-Gaussian data term
+        // still names the term that failed (#3195).
         let source =
             ContributionSource::of(objective_stage, options, mixest_classes.is_some(), ofv_prior);
         let scorer = |i: usize, data: &Subject, s: &SubjectResult| {
-            contribution_terms(
+            let quadrature = agq_term.map(|(n_agq, _)| super::postfit::ContributionTerm {
+                name: format!("quadrature marginal (n_agq = {n_agq})"),
+                nll: s.ofv_contribution / 2.0,
+            });
+            let data_terms = contribution_terms(
                 model,
                 data,
                 &result.params,
@@ -3463,7 +3469,8 @@ fn fit_inner(
                 options.interaction,
                 result.kappas.get(i).map_or(&[][..], |k| k.as_slice()),
                 mixest_classes.as_ref().and_then(|m| m.get(i).copied()),
-            )
+            );
+            quadrature.into_iter().chain(data_terms).collect()
         };
         let msg = name_nonfinite_subjects(
             msg,
