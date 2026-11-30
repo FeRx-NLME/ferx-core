@@ -411,6 +411,58 @@ fn reconverged_f_for(
     )
 }
 
+/// #3194: `(central/V)^GAMMA` with an η on `GAMMA` takes the forward lanes' general arm of
+/// `Lower::pow`, `exp(e·ln a)`, and `central` is 0 at the dose time: `ln 0 = −∞` made the
+/// tangent `0/0` and the subject left the adjoint's scope. `fd_oracle` panics on a declined
+/// subject, so reaching the comparison is the scope check.
+#[test]
+fn an_eta_exponent_at_a_zero_base_stays_in_adjoint_scope() {
+    let model = with_tol(
+        parse_model_string(
+            r"
+[parameters]
+  theta TVCL(4.0, 0.1, 100.0)
+  theta TVV(30.0, 1.0, 500.0)
+  theta TVKA(1.2, 0.05, 20.0)
+  theta TVGAMMA(1.6, 0.1, 5.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.06
+  omega ETA_G ~ 0.04
+  sigma ADD_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV * exp(ETA_V)
+  KA = TVKA
+  GAMMA = TVGAMMA * exp(ETA_G)
+[structural_model]
+  ode(states=[depot, central, effect])
+[odes]
+  d/dt(depot) = -KA * depot
+  d/dt(central) = KA * depot - (CL/V) * central
+  d/dt(effect) = 0.3 * ((central/V)^GAMMA / (2^GAMMA + (central/V)^GAMMA) - effect)
+[scaling]
+  y = 1 + 5 * effect
+[error_model]
+  DV ~ additive(ADD_ERR)
+",
+        )
+        .unwrap(),
+        1e-12,
+        1e-14,
+    );
+    let s = subject(
+        &model,
+        vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        &TIMES,
+        &[0.1, -0.05, 0.02],
+    );
+    // Measured on macOS arm64: 7.7e-8; the bound is 6.5x over it. The covariance Hessian's
+    // second-order pass still reads the exponent's `ln 0` in the reverse and tangent programs
+    // (#3173, fixed by #3170 for any exponent); `hessian_gaps` joins this test with it.
+    let worst = fd_oracle(&model, &s, true);
+    assert!(worst < 5e-7, "worst relative difference {worst:.2e}");
+}
+
 #[test]
 fn adjoint_matches_reconverged_finite_differences_of_the_objective() {
     let model = with_tol(parse_model_string(ONE_CPT_ORAL_ODE).unwrap(), 1e-12, 1e-14);
