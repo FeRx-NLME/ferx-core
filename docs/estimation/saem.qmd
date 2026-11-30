@@ -500,7 +500,7 @@ evaluations are all served by the prediction memo (below) and Newton's fused pas
 work for no fewer evaluations. IMP and IMPMAP keep `newton` for a σ-only solve: their
 BOBYQA keeps no memo, so there Newton's is the gain. It is a rule, not a request the model
 can fail, so it is silent; the fit file records the result (`mstep_optimizer: newton` under `model`)
-and `FitResult::mstep_optimizer_used` carries it (both are absent where SAEM runs no numerical solve at all: a single additive or proportional σ with every free θ mu-referenced is updated in closed form). BOBYQA reads only objective *values*: it
+and `FitResult::mstep_optimizer_used` carries it (both are absent where SAEM runs no numerical solve at all: a single additive or proportional σ is updated in closed form when every free θ is a single-anchor mu-reference, `log θ + η`; a θ moved by a [covariate mu-reference](#saem-mstep-covariate-mu-ref), such as an estimated allometric exponent, does not qualify, so its model keeps a σ-only numerical solve and `auto` records `bobyqa` for it, [#3321](https://github.com/FeRx-NLME/ferx-core/issues/3321)). BOBYQA reads only objective *values*: it
 spends `2n + 1` of them on its first interpolation model and several more per step. The
 same fit can instead read the exact derivatives, which the adjoint produces from one
 recording of the predictions:
