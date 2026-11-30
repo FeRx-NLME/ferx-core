@@ -3598,6 +3598,16 @@ pub(crate) fn final_ebe_check(
 ///     `PLATEAU_MIN_FLAT_EVALS`;
 ///   - **consistency**: the cold `final_ofv` is not materially *worse* than
 ///     `best_seen_ofv` (materially better is [`cold_solve_beats_best_seen`]'s, #1565).
+///
+/// It reads neither the gradient norm nor the verification's predicted Newton gain, on
+/// measurement (#3172). `warfarin_dcm` with a bare NN head stopped here at OFV −231.51
+/// with |g|∞ = 1158 and a predicted gain of 24.1, and was a local minimum: along −g the
+/// curvature is ~4.7e8, so steepest descent can gain at most g²/2K ≈ 2.5e-3 (realised:
+/// −1.3e-3 at α = 1e-6, +8.2e-3 at 1e-5), and the BHHH step gains nothing at any fraction
+/// (+2.6e-3 at 1e-6, +35 at 1e-2). The |g| measured curvature on unscaled NN inputs; the
+/// gain was the rank-deficient-`S` constant that `newton_gain_warrants_a_leg` refuses (130
+/// coordinates, 30 subjects). A worse basin is the start's to avoid
+/// (`W_NN_BARE_OUTPUT_START`), not this test's to demote.
 fn failure_is_converged_plateau(
     feasible_evals: usize, last_sig_feasible_eval: usize, best_seen_ofv: Option<f64>,
     final_ofv: f64, left_init: bool,
