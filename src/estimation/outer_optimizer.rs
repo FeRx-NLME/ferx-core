@@ -4553,6 +4553,12 @@ thread_local! {
     /// leg count as still descending, so the run reaches the leg cap (#1782).
     pub(crate) static POLISH_MIN_GAIN_OVERRIDE: std::cell::Cell<Option<f64>> =
         const { std::cell::Cell::new(None) };
+    /// With a leg forced to stop at its start (`forced_stop_at_start`), report that stop as a
+    /// bare `Failure` after a plateau, with the best-seen objective the basin check reads
+    /// raised by this much (#2903): a stop its acceptance rule takes with displacement and
+    /// rejects without it, and a basin gap once the raise exceeds `BASIN_SHIFT_ABS_TOL`.
+    pub(crate) static FORCED_STOP_PLATEAU: std::cell::Cell<Option<f64>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The best point an optimizer has seen — the single source of truth for "where the fit is",
@@ -7710,10 +7716,16 @@ fn optimize_nlopt_attempt_probed(
     };
     let opt = opt_slot;
     #[cfg(test)]
-    let (result, polish_end, verified_stop) = match forced_stop.and_then(|stop| stop.status) {
-        Some(status) => (Ok((status, f64::NAN)), PolishEnd::NotNeeded, false),
-        None => (result, polish_end, verified_stop),
-    };
+    let forced_plateau = forced_stop.and(FORCED_STOP_PLATEAU.with(|c| c.get()));
+    #[cfg(test)]
+    let (result, polish_end, verified_stop) =
+        match (forced_plateau, forced_stop.and_then(|stop| stop.status)) {
+            (Some(_), _) => {
+                (Err((nlopt::FailState::Failure, f64::NAN)), PolishEnd::NotNeeded, false)
+            }
+            (None, Some(status)) => (Ok((status, f64::NAN)), PolishEnd::NotNeeded, false),
+            (None, None) => (result, polish_end, verified_stop),
+        };
 
     // `max_eval_reached` distinguishes a spent evaluation budget from other
     // non-convergence: it gets its own warning ("increase maxiter") rather than
@@ -8153,8 +8165,19 @@ fn optimize_nlopt_attempt_probed(
     let consistency_ofv = cold_ofv.unwrap_or(final_ofv);
     // #1565, read here rather than with its warning below because a restart leg's probe
     // (#2707) is not run on a leg that will be restarted on a basin shift anyway.
+    #[cfg(not(test))]
     let basin_gap = cold_solve_beats_best_seen(cold_ofv, best_seen_ofv);
+    #[cfg(test)]
+    let basin_gap = cold_solve_beats_best_seen(
+        cold_ofv,
+        best_seen_ofv.map(|best| best + forced_plateau.unwrap_or(0.0)),
+    );
     let (_, last_sig_feasible_eval, feasible_evals) = *plateau_tracker.lock().unwrap();
+    #[cfg(test)]
+    let (last_sig_feasible_eval, feasible_evals) = match forced_plateau {
+        Some(_) => (2, 2 + PLATEAU_MIN_FLAT_EVALS),
+        None => (last_sig_feasible_eval, feasible_evals),
+    };
     // The acceptance rule of a stop whose `converged` is decided here (a bare `Failure` /
     // `ForcedStop`, a latched stop, or a verified one — `stationarity_check_pending`), as a
     // function of whether the leg left its start: the #2462 verified-stop branch, else
