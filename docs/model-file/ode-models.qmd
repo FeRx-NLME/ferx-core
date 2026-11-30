@@ -448,17 +448,17 @@ So that model has no warning at the default and gets one at `1e-3`.
 
   Each of those can still return a finite OFV, so a check that did not really run never
   reads as a settled objective. When the side at the fit's **own** tolerance did not
-  integrate cleanly, the published OFV itself was computed from freeze-padded or unfinished
-  trajectories, and the warning says it is not reliable rather than calling it unaffected:
-  name a stiff `ode_method` or raise `ode_max_steps` until the solve is clean, then refit
-  (#3154).
+  integrate cleanly, the published OFV itself rests on that solve, and the warning says it
+  is not reliable rather than calling it unaffected; fix the failure the reason or
+  `W_ODE_SOLVER_DIAGNOSTICS` names, then refit (#3154).
 - The check is two inner-loop passes over every subject, which on a run that only scores a
   model at given estimates (`maxiter = 0`) can cost as much as the evaluation, and on a stiff
   model much more: the tighter pass integrates at a tolerance where the stepper may take
   many times the steps. `ofv_settlement_wall_time_secs` in the fit's `estimation:` block
   says what it took. `ode_ofv_check = false` skips it; the fit then carries
   `W_ODE_OFV_SETTLEMENT_UNCHECKED` with `ode_ofv_check = false` as its reason, so a skipped
-  check never reads as a settled objective either (#3157).
+  check never reads as a settled objective either (#3157). It too says the OFV is not
+  reliable when the post-fit solve at the final estimates did not integrate cleanly.
 - Both sides re-find the EBEs the same way: one warm solve per subject from the fit's modes,
   under the settings of the stage that published the OFV (such as the tighter `inner_tol` a
   `laplace` stage uses). Only the ODE tolerance differs between them, so further movement of

@@ -383,37 +383,41 @@ pub(crate) const NOT_CHECKED_TOKEN: &str = "W_ODE_OFV_SETTLEMENT_UNCHECKED";
 /// a solve that did not integrate cleanly, so the warning says so instead of calling the OFV
 /// unaffected (#3154).
 pub(crate) fn not_checked_warning(reason: &str, ofv_unreliable: bool) -> String {
-    let what = format!(
-        "could not be checked: re-solving at a tighter ode_reltol / ode_abstol could not be \
-         completed, because {reason}"
-    );
-    if !ofv_unreliable {
-        return unchecked_warning(&what);
-    }
-    format!(
-        "{NOT_CHECKED_TOKEN}: whether the OFV is settled at the fit's ODE tolerance {what}. The \
-         OFV was computed from predictions that did not integrate cleanly (segments that \
-         clamped at the minimum step size or stopped short are freeze-padded), so it is not \
-         reliable and must not be used to compare models. Name a stiff ode_method (rodas5p) \
-         or raise ode_max_steps until W_ODE_SOLVER_DIAGNOSTICS no longer reports damaged \
-         segments, then refit (#3154)."
+    unchecked_warning(
+        &format!(
+            "could not be checked: re-solving at a tighter ode_reltol / ode_abstol could not be \
+             completed, because {reason}"
+        ),
+        ofv_unreliable,
     )
 }
 
 /// The note for a check the user switched off (`ode_ofv_check = false`, #3157): the same token
 /// and advice as a check that could not run, so a fit that skipped it never reads like a
-/// settled one.
-pub(crate) fn check_off_warning() -> String {
-    unchecked_warning("was not checked, because `ode_ofv_check = false`")
+/// settled one. `ofv_unreliable` is the post-fit solver pass's verdict at the final estimates
+/// ([`unclean_integration`]): with the check off it is the only solver-health reading there
+/// is, and a damaged solve must not be called unaffected here either (#3154 review).
+pub(crate) fn check_off_warning(ofv_unreliable: bool) -> String {
+    unchecked_warning("was not checked, because `ode_ofv_check = false`", ofv_unreliable)
 }
 
-/// `what` happened to the check, then the one piece of advice every unchecked fit gets.
-fn unchecked_warning(what: &str) -> String {
-    format!(
-        "{NOT_CHECKED_TOKEN}: whether the OFV is settled at the fit's ODE tolerance {what}. The \
-         fit and its OFV are unaffected; refit once with tighter ode_reltol / ode_abstol and \
-         compare the OFV before comparing models by it (#2994)."
-    )
+/// `what` happened to the check, then what that leaves the OFV.
+///
+/// The unreliable wording names no remedy of its own: an unclean integration can be a clamped
+/// or unfinished segment (a solver setting can help), a diverged one (`NaN` tail; no setting
+/// helps) or a timeline abandoned before integrating (a data or model problem), so the
+/// remedy belongs to the reason this message names or to `W_ODE_SOLVER_DIAGNOSTICS`, which
+/// tells them apart.
+fn unchecked_warning(what: &str, ofv_unreliable: bool) -> String {
+    let consequence = if ofv_unreliable {
+        "The solve at the fit's own ODE tolerance did not integrate cleanly, so the OFV is not \
+         reliable and must not be used to compare models. Resolve the integration failure \
+         named here or in W_ODE_SOLVER_DIAGNOSTICS, then refit (#3154)."
+    } else {
+        "The fit and its OFV are unaffected; refit once with tighter ode_reltol / ode_abstol \
+         and compare the OFV before comparing models by it (#2994)."
+    };
+    format!("{NOT_CHECKED_TOKEN}: whether the OFV is settled at the fit's ODE tolerance {what}. {consequence}")
 }
 
 /// The `W_ODE_OFV_NOT_SETTLED` text for `s`, or `None` when the objective is settled.

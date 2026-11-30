@@ -3578,7 +3578,10 @@ fn fit_inner(
             let shift = if otc::tightened_override(model, &stage).is_none() {
                 None
             } else if !stage.ode_ofv_check {
-                let (msg, entry) = super::postfit::ode_ofv_check_off_warning();
+                // With the check off, the post-fit pass is the only solver-health reading at
+                // the final estimates, so a damaged solve is not called unaffected (#3154).
+                let unreliable = otc::unclean_integration(&ode_solver_stats).is_some();
+                let (msg, entry) = super::postfit::ode_ofv_check_off_warning(unreliable);
                 warnings.push(msg);
                 native_warnings.push(entry);
                 None

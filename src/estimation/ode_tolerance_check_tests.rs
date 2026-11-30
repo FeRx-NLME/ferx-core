@@ -375,7 +375,7 @@ fn an_unchecked_warning_over_an_unclean_objective_says_the_ofv_is_not_reliable()
         "W_ODE_OFV_SETTLEMENT_UNCHECKED: ",
         "could not be completed, because at the fit's own tolerance",
         "is not reliable and must not be used to compare models",
-        "Name a stiff ode_method (rodas5p)",
+        "named here or in W_ODE_SOLVER_DIAGNOSTICS, then refit",
     ] {
         assert!(bad.contains(clause), "missing {clause:?} in {bad}");
         assert_eq!(
@@ -396,6 +396,25 @@ fn an_unchecked_warning_over_an_unclean_objective_says_the_ofv_is_not_reliable()
     assert_eq!(entry.message, bad);
     assert_eq!(entry.details.as_ref().unwrap()["ofv_unreliable"], true);
     assert_eq!(crate::types::classify_warning(&bad).severity, WarningSeverity::Warning);
+    // The unreliable wording prescribes no solver knob: the failure may be a diverged segment
+    // or an abandoned timeline, which no ode_method or step budget repairs (#3154 review).
+    for knob in ["rodas5p", "ode_max_steps", "freeze-padded"] {
+        assert!(!bad.contains(knob), "{knob:?} in {bad}");
+    }
+
+    // The switched-off check takes the same two wordings (#3154 review).
+    let off_bad = check_off_warning(true);
+    let off_ok = check_off_warning(false);
+    for m in [&off_bad, &off_ok] {
+        assert!(m.contains("was not checked, because `ode_ofv_check = false`"), "{m}");
+    }
+    assert!(off_bad.contains("is not reliable") && !off_bad.contains("unaffected"), "{off_bad}");
+    assert!(off_ok.contains("unaffected") && !off_ok.contains("not reliable"), "{off_ok}");
+    let (_, e) = crate::api::postfit::ode_ofv_check_off_warning(true);
+    assert_eq!(e.message, off_bad);
+    assert_eq!(e.details.as_ref().unwrap()["ofv_unreliable"], true);
+    let (_, e) = crate::api::postfit::ode_ofv_check_off_warning(false);
+    assert_eq!(e.details.as_ref().unwrap()["ofv_unreliable"], false);
 }
 
 /// A kept clamp, a kept unfinished segment or an abandoned walk makes a pass unclean, by name;
@@ -487,6 +506,33 @@ fn a_tight_pass_that_clamped_is_reported_unchecked_not_compared() {
     assert!(msg.contains("the solve did not integrate cleanly:"), "{msg}");
     assert!(msg.contains("is not reliable"), "{msg}");
     assert!(!msg.contains("unaffected"), "{msg}");
+
+    // With the check switched off, the verdict comes from the post-fit prediction pass
+    // (#3154 review). That pass sees fewer integrations than the re-score (no EBE search):
+    // measured here (macOS arm64) it is clean at 1e-6 and 1e-8 and clamps at 1e-10, so the
+    // pair is 1e-10 / 1e-6, each side's straddle asserted.
+    let off = |tol: f64| {
+        let opts = FitOptions {
+            verbose: false,
+            outer_maxiter: 0,
+            run_covariance_step: false,
+            ode_reltol: tol,
+            ode_abstol: tol,
+            ode_method: crate::ode::OdeMethod::Rk45,
+            ode_ofv_check: false,
+            ..prep.parsed.fit_options.clone()
+        };
+        let r = crate::fit(&prep.parsed.model, &prep.population, &prep.init_params, &opts)
+            .expect("the evaluation runs");
+        let w = r.warnings.iter().find(|w| w.starts_with("W_ODE_OFV_SETTLEMENT_UNCHECKED:"));
+        (w.cloned().expect("the skip note"), r.warnings.clone())
+    };
+    let (bad, all) = off(1e-10);
+    assert!(all.iter().any(|w| w.starts_with("W_ODE_SOLVER_DIAGNOSTICS")), "fixture: {all:?}");
+    assert!(bad.contains("is not reliable") && !bad.contains("unaffected"), "{bad}");
+    let (ok, all) = off(1e-6);
+    assert!(!all.iter().any(|w| w.starts_with("W_ODE_SOLVER_DIAGNOSTICS")), "fixture: {all:?}");
+    assert!(ok.contains("unaffected") && !ok.contains("not reliable"), "{ok}");
     let entry = r
         .warnings_structured
         .iter()

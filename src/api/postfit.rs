@@ -4187,11 +4187,12 @@ pub(crate) fn ode_ofv_not_checked_warning(
 
 /// The typed `W_ODE_OFV_SETTLEMENT_UNCHECKED` warning for a tolerance check the fit's own
 /// options switched off (`ode_ofv_check = false`, #3157).
-pub(crate) fn ode_ofv_check_off_warning() -> (String, WarningEntry) {
+/// `ofv_unreliable`: the post-fit solver pass at the final estimates did not integrate cleanly.
+pub(crate) fn ode_ofv_check_off_warning(ofv_unreliable: bool) -> (String, WarningEntry) {
     unchecked_entry(
-        crate::estimation::ode_tolerance_check::check_off_warning(),
+        crate::estimation::ode_tolerance_check::check_off_warning(ofv_unreliable),
         "ode_ofv_check = false",
-        false,
+        ofv_unreliable,
     )
 }
 
