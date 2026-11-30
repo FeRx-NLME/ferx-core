@@ -3980,7 +3980,7 @@ pub(crate) fn ebe_h_matrices_at(
 
 /// One subject's `H` at its EBE, by the rule the inner loop finishes with and with no captured
 /// Jacobian. `kappas` is read on the IOV route only.
-fn ebe_h_matrix_of(
+pub(crate) fn ebe_h_matrix_of(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta: &[f64],
     kappas: &[DVector<f64>],
 ) -> DMatrix<f64> {
