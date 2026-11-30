@@ -3453,8 +3453,13 @@ fn fit_inner(
         // the FOCE/FOCEI curvature parts are not parts of its term (#3149). The quadrature
         // term itself is then scored first, so a subject with no non-Gaussian data term
         // still names the term that failed (#3195).
-        let source =
-            ContributionSource::of(objective_stage, options, mixest_classes.is_some(), ofv_prior);
+        let source = ContributionSource::of(
+            objective_stage,
+            options,
+            mixest_classes.is_some(),
+            ofv_prior,
+            saem_objective.as_ref().map(|o| o.kind),
+        );
         let scorer = |i: usize, data: &Subject, s: &SubjectResult| {
             let quadrature = agq_term.map(|(n_agq, _)| super::postfit::ContributionTerm {
                 name: format!("quadrature marginal (n_agq = {n_agq})"),

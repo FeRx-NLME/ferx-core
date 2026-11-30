@@ -872,7 +872,8 @@ impl<'a> Lower<'a> {
     }
     /// the forward dual's `pow`: a constant exponent (no tangent) is `powf` lifted with
     /// `h1 = n·powf(a, n − 1)` and `h2 = n·(n − 1)·powf(a, n − 2)` (the constant `powf(a,
-    /// n)` at `a = 0`); otherwise `exp(e · ln a)`.
+    /// n)` at `a = 0`); otherwise `exp(e · ln a)`, except at `a = 0`, where it is that same
+    /// flat `powf(a, e)`.
     ///
     /// Every arm is computed and the selects keep one, so an arm a select discards runs on
     /// a safe operand (`1`) instead: the kept arm's values are unchanged, and the discarded
@@ -919,13 +920,16 @@ impl<'a> Lower<'a> {
         let Some(cond) = all_zero else {
             return const_exp;
         };
-        // The general arm, kept when the exponent carries a tangent.
+        // The general arm, kept when the exponent carries a tangent and `a ≠ 0`. At `a = 0`
+        // it would read `ln 0 = −∞` (a `0/0` tangent, #3194); there the constant-exponent
+        // arm's flat `0ᵉ` is kept, the same convention, and `ln` runs on the safe `1`.
+        let keep = self.ins(Inst::Or(cond, a_zero));
         let ones = self.constant(one);
-        let a_g = self.select(cond, &ones, a);
+        let a_g = self.select(keep, &ones, a);
         let l = self.ln(&a_g);
         let el = self.mul(e, &l);
         let general = self.exp(&el);
-        self.select(cond, &const_exp, &general)
+        self.select(keep, &const_exp, &general)
     }
 
     /// Emit register instruction `at` (after [`Self::reach`]ing it); `args` are the argument

@@ -727,11 +727,13 @@ Under Laplace and adaptive quadrature (`n_agq > 1`, including an `agq_eval_only`
 readout) each contribution is the subject's own quadrature term, so they sum to the
 objective (#3149). Otherwise they are the post-hoc FOCE/FOCEI score at the EBEs,
 and ferx classifies the objective by what was published rather than by the method
-name. FOCE, FOCEI, both Gauss–Newton methods, SAEM, IMP, IMPMAP and VI's
-`vi_final_ofv = laplace` all publish the sum of these same scores. The ones that
-do not are BAYES (whose `ofv` is a joint NLL at the posterior mean) and a
-mixture's class-marginal (#2267). After a list of named subjects the warning then
-adds:
+name. FOCE, FOCEI, both Gauss–Newton methods, SAEM with `saem_ofv = focei`, IMP,
+IMPMAP and VI's `vi_final_ofv = laplace` all publish the sum of these same scores.
+The ones that do not are BAYES (whose `ofv` is a joint NLL at the posterior mean),
+a SAEM fit whose `ofv` is the SAEM objective (`SAEMOBJ`, the default) or its
+importance-sampled or quadrature readout (#3168; its contributions sum to
+`saem_objective.foce_ofv` instead), and a mixture's class-marginal (#2267). After
+a list of named subjects the warning then adds:
 
 ```text
 These are post-hoc FOCEI contributions at the EBEs, not terms of the BAYES
