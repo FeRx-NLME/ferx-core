@@ -746,13 +746,17 @@ Poisson-lognormal GLMM on the counts is the exact MLE (`count_equivalence.R`).
 | ferx fixed-effects | 0.15250 | — | 1757.16 |
 | Poisson-LN GLMM (exact mixed MLE) | 0.14062 | 0.16455 | — |
 | **NONMEM** LAPLACE | 0.14062 | 0.16450 | 1748.49 |
-| **ferx** FOCEI | 0.14060 | 0.16448 | 1748.49 |
-| ferx SAEM (seed 31) | 0.14033 | 0.16993 | 1748.50 |
+| **ferx** FOCEI | 0.14062 | 0.16455 | 1748.49 |
+| ferx SAEM (seed 31) | 0.14141 | 0.12355 | 1748.87 |
+| ferx SAEM, seeds 1–20 (range; mean) | 0.133–0.155 | 0.108–0.185; mean 0.151 | 1748.50–1750.37 |
 
 ferx FOCEI reproduces NONMEM LAPLACE to 4–5 significant figures and the OFV to the
 decimal (1748.49), and both land on the exact Poisson-LN GLMM MLE. The frailty ω² is
-well-identified here because the design is event-rich, so FOCEI, SAEM, NONMEM and the
-GLMM coincide — the Karlsson Laplace bias is a *low-event-rate* effect. Full write-up
+well-identified here because the design is event-rich, so FOCEI shows no Laplace bias —
+the Karlsson bias is a *low-event-rate* effect. SAEM's ω² moves by about ±0.04 from seed
+to seed at this chain length, and it sits low: the seeds 1–20 mean is 0.151, against the
+GLMM's 0.1646, with only 3 of 20 seeds above it. The SAEM rows' OFV is the FOCE/Laplace
+diagnostic at the estimates, not the SAEM objective the fit reports as its OFV. Full write-up
 in `tests/reference/rtte_exponential/expected.md`.
 
 ### Simulating repeated events
