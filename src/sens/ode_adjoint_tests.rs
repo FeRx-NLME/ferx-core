@@ -4927,6 +4927,28 @@ fn closed_form_init_reseeded_at_a_reset_matches_reconverged_fd() {
     assert!(worst < 5e-9, "{worst:.2e}");
 }
 
+/// #3203 review r1 #1: a covariate the decay reads (`CL ~ WT`) steps at the reset, 70 → 140.
+/// The re-seed must use one parameter snapshot in the value (`pk`) and the adjoint
+/// (`provider`) alike. The reverted `cae7739b1` moved only `pk`'s decay to the reset row:
+/// worst rel 1.003 here, against 9.2e-10 for the same subject with `WT` unchanged.
+#[test]
+fn closed_form_init_reseed_with_a_reset_covariate_step_matches_reconverged_fd() {
+    let src =
+        CF_INIT.replace("CL = TVCL * exp(ETA_CL)", "CL = TVCL * (WT / 70.0)^0.75 * exp(ETA_CL)");
+    let model = parse_model_string(&src).unwrap();
+    let mut s = subject_shell(vec![DoseEvent::new(2.0, 100.0, 1, 0.0, false, 0.0)], &TIMES);
+    s.covariates.insert("WT".into(), 70.0);
+    s.reset_times = vec![5.0];
+    s.reset_covariates = vec![HashMap::from([("WT".to_string(), 140.0)])];
+    let theta = &model.default_params.theta;
+    let preds = crate::pk::compute_predictions_with_tv(&model, &s, theta, &[0.1, -0.05]);
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.15 * (1.3 * j as f64).sin())).collect();
+    let worst = fd_oracle(&model, &s, true);
+    eprintln!("reset-covariate parity worst {worst:.2e}");
+    assert!(worst < 5e-9, "{worst:.2e}");
+}
+
 /// #527, restored on the adjoint (#2093 review round 2, finding 3): an `init()` amount that
 /// evaluates to exactly 0 still carries a gradient. At `TVC0 = 0` (bounds admit it, and the
 /// oracle's `moved_params` keeps it at 0) `A₀ = TVC0·V = 0` but `∂A₀/∂TVC0 = V`, so the
