@@ -3608,8 +3608,8 @@ fn fit_inner(
                         native_warnings.push(entry);
                     }
                 }
-                Some(Err(reason)) => {
-                    let (msg, entry) = super::postfit::ode_ofv_not_checked_warning(&reason);
+                Some(Err(unchecked)) => {
+                    let (msg, entry) = super::postfit::ode_ofv_not_checked_warning(&unchecked);
                     warnings.push(msg);
                     native_warnings.push(entry);
                 }

@@ -4177,8 +4177,12 @@ pub(crate) fn ode_ofv_not_settled_warning(
 
 /// The typed `W_ODE_OFV_SETTLEMENT_UNCHECKED` warning for a tolerance check that applied but
 /// could not run (#2994 review r1): the scope carrying the tighter tolerance could not be built.
-pub(crate) fn ode_ofv_not_checked_warning(reason: &str) -> (String, WarningEntry) {
-    unchecked_entry(crate::estimation::ode_tolerance_check::not_checked_warning(reason), reason)
+pub(crate) fn ode_ofv_not_checked_warning(
+    u: &crate::estimation::ode_tolerance_check::Unchecked,
+) -> (String, WarningEntry) {
+    let msg =
+        crate::estimation::ode_tolerance_check::not_checked_warning(&u.reason, u.ofv_unreliable);
+    unchecked_entry(msg, &u.reason, u.ofv_unreliable)
 }
 
 /// The typed `W_ODE_OFV_SETTLEMENT_UNCHECKED` warning for a tolerance check the fit's own
@@ -4187,11 +4191,12 @@ pub(crate) fn ode_ofv_check_off_warning() -> (String, WarningEntry) {
     unchecked_entry(
         crate::estimation::ode_tolerance_check::check_off_warning(),
         "ode_ofv_check = false",
+        false,
     )
 }
 
-fn unchecked_entry(msg: String, reason: &str) -> (String, WarningEntry) {
-    let details = serde_json::json!({ "reason": reason });
+fn unchecked_entry(msg: String, reason: &str, ofv_unreliable: bool) -> (String, WarningEntry) {
+    let details = serde_json::json!({ "reason": reason, "ofv_unreliable": ofv_unreliable });
     let entry = warning_entry(WarningCode::OdeSolver, msg.clone(), Some(details));
     (msg, entry)
 }

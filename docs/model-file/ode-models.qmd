@@ -424,7 +424,7 @@ On `examples/mm_iv.ferx` at its initial estimates, the shift for one decade is 0
 default (its error against `ode_reltol = 1e-10` is 0.050), 1.41 at `1e-3` and 3e-8 at `1e-10`.
 So that model has no warning at the default and gets one at `1e-3`.
 
-Scope and limits:
+#### Scope and limits {#ofv-tolerance-check-scope}
 
 - It checks the objective the fit publishes, so it runs when that objective comes from
   `foce`, `focei`, `gn`, `gn_hybrid` or `laplace` (also with `n_agq > 1`). A trailing
@@ -447,7 +447,11 @@ Scope and limits:
     start, or more unconverged subjects than `max_unconverged_frac` allows.
 
   Each of those can still return a finite OFV, so a check that did not really run never
-  reads as a settled objective.
+  reads as a settled objective. When the side at the fit's **own** tolerance did not
+  integrate cleanly, the published OFV itself was computed from freeze-padded or unfinished
+  trajectories, and the warning says it is not reliable rather than calling it unaffected:
+  name a stiff `ode_method` or raise `ode_max_steps` until the solve is clean, then refit
+  (#3154).
 - The check is two inner-loop passes over every subject, which on a run that only scores a
   model at given estimates (`maxiter = 0`) can cost as much as the evaluation, and on a stiff
   model much more: the tighter pass integrates at a tolerance where the stepper may take

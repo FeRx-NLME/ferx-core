@@ -336,7 +336,7 @@ fn a_vi_fit_finished_by_an_agq_readout_is_checked() {
 /// A check that applied but could not run says so, typed, and is not the not-settled finding.
 #[test]
 fn a_check_that_could_not_run_is_reported_not_silent() {
-    let msg = not_checked_warning("pool build failed");
+    let msg = not_checked_warning("pool build failed", false);
     for clause in [
         "W_ODE_OFV_SETTLEMENT_UNCHECKED: ",
         "whether the OFV is settled at the fit's ODE tolerance could not be checked",
@@ -347,13 +347,55 @@ fn a_check_that_could_not_run_is_reported_not_silent() {
         assert!(msg.contains(clause), "missing {clause:?} in {msg}");
     }
     assert!(!msg.contains("W_ODE_OFV_NOT_SETTLED"), "{msg}");
-    let (_, entry) = crate::api::postfit::ode_ofv_not_checked_warning("pool build failed");
+    assert!(!msg.contains("not reliable"), "{msg}");
+    let (_, entry) = crate::api::postfit::ode_ofv_not_checked_warning(&Unchecked {
+        reason: "pool build failed".into(),
+        ofv_unreliable: false,
+    });
     assert_eq!(entry.category, WarningCode::OdeSolver);
     assert_eq!(entry.severity, WarningSeverity::Warning);
     assert_eq!(entry.details.as_ref().unwrap()["reason"], "pool build failed");
+    assert_eq!(entry.details.as_ref().unwrap()["ofv_unreliable"], false);
     let classified = crate::types::classify_warning(&msg);
     assert_eq!(classified.category, WarningCode::OdeSolver);
     assert_eq!(classified.severity, WarningSeverity::Warning);
+}
+
+/// #3154: when the objective itself came from a solve that did not integrate cleanly, the
+/// unchecked warning says the OFV is not reliable and drops "unaffected" and the refit-and-
+/// compare advice, which would invite comparing models by it. Both sides of the flag in one
+/// test, so a wording stuck on either branch fails.
+#[test]
+fn an_unchecked_warning_over_an_unclean_objective_says_the_ofv_is_not_reliable() {
+    let reason = "at the fit's own tolerance, the solve did not integrate cleanly: 3 unfinished \
+                  segments";
+    let bad = not_checked_warning(reason, true);
+    let ok = not_checked_warning(reason, false);
+    for clause in [
+        "W_ODE_OFV_SETTLEMENT_UNCHECKED: ",
+        "could not be completed, because at the fit's own tolerance",
+        "is not reliable and must not be used to compare models",
+        "Name a stiff ode_method (rodas5p)",
+    ] {
+        assert!(bad.contains(clause), "missing {clause:?} in {bad}");
+        assert_eq!(
+            ok.contains(clause),
+            clause.starts_with("W_ODE") || clause.starts_with("could not"),
+            "{clause:?} in {ok}"
+        );
+    }
+    for clause in ["The fit and its OFV are unaffected", "compare the OFV before comparing models"]
+    {
+        assert!(!bad.contains(clause), "{clause:?} in {bad}");
+        assert!(ok.contains(clause), "missing {clause:?} in {ok}");
+    }
+    let (_, entry) = crate::api::postfit::ode_ofv_not_checked_warning(&Unchecked {
+        reason: reason.into(),
+        ofv_unreliable: true,
+    });
+    assert_eq!(entry.message, bad);
+    assert_eq!(entry.details.as_ref().unwrap()["ofv_unreliable"], true);
+    assert_eq!(crate::types::classify_warning(&bad).severity, WarningSeverity::Warning);
 }
 
 /// A kept clamp, a kept unfinished segment or an abandoned walk makes a pass unclean, by name;
@@ -429,6 +471,22 @@ fn a_tight_pass_that_clamped_is_reported_unchecked_not_compared() {
     assert!(msg.contains("because at the tighter tolerance, "), "{msg}");
     assert!(msg.contains("the solve did not integrate cleanly:"), "{msg}");
     assert!(msg.contains("steps clamped at the minimum step size"), "{msg}");
+    // Only the tighter side was unclean, so the published OFV is not impugned (#3154).
+    assert!(msg.contains("The fit and its OFV are unaffected"), "{msg}");
+    assert!(!msg.contains("not reliable"), "{msg}");
+
+    // The other side of the pair: at 1e-8 the fit-side re-solve clamps too, so the published
+    // objective rests on freeze-padded trajectories and must not be called unaffected (#3154).
+    let r = evaluate(&prep, 1e-8);
+    let msg = r
+        .warnings
+        .iter()
+        .find(|w| w.starts_with("W_ODE_OFV_SETTLEMENT_UNCHECKED:"))
+        .unwrap_or_else(|| panic!("no unchecked warning in {:?}", r.warnings));
+    assert!(msg.contains("because at the fit's own tolerance, "), "{msg}");
+    assert!(msg.contains("the solve did not integrate cleanly:"), "{msg}");
+    assert!(msg.contains("is not reliable"), "{msg}");
+    assert!(!msg.contains("unaffected"), "{msg}");
     let entry = r
         .warnings_structured
         .iter()
