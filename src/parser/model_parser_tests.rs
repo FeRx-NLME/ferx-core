@@ -36872,6 +36872,14 @@ fn a_zero_fix_block_goes_whole_and_a_zero_fix_kappa_goes_unless_it_is_the_last_o
     );
     assert_eq!(live_block.kappa_names, ["KAPPA_CL", "KAPPA_A", "KAPPA_B"]);
     assert!(dropped_note(&live_block).is_none());
+    // A weighted zero κ is read by its weight expression too: it stays beside a live κ.
+    let weighted = kappas(
+        "  kappa KAPPA_W ~ 0.0 FIX weight = WT\n",
+        "TVCL * exp(ETA_CL + KAPPA_CL + KAPPA_W)",
+        "TVV",
+    );
+    assert_eq!(weighted.kappa_names, ["KAPPA_CL", "KAPPA_W"]);
+    assert!(dropped_note(&weighted).is_none());
 }
 
 /// The kink flag that turns the inner stall escape on by default (#3210). A branch counts when

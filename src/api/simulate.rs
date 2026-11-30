@@ -525,8 +525,9 @@ pub(crate) fn check_param_shape(
             ParamBlock::OmegaIov(got) => {
                 match (got.map(|(r, _)| r), want.omega_iov.as_ref().map(|m| m.dim())) {
                     (Some(g), Some(w)) if g != w => format!(
-                        "the supplied omega_iov is {g}×{g} but this model has {w} kappa; {}",
-                        by_position("random effects")
+                        "the supplied omega_iov is {g}×{g} but this model has {w} kappa; {}{}",
+                        by_position("random effects"),
+                        dropped_note(model),
                     ),
                     (None, Some(w)) => format!(
                         "the supplied parameters carry no omega_iov but this model has {w} kappa; \

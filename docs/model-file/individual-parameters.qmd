@@ -580,8 +580,9 @@ is deleted from its sum; in any other spelling, such as `ETA_CL * k`, the η rea
 value, but mu-referencing is read from the text and can differ.) Before, the placeholder stayed a full
 dimension of every subject's inner problem at a variance of `1e-8`, which made a fit with six of
 them 2.5 times slower and moved the OFV by a few units in the sixth decimal. A `block_omega` whose
-entries are all `0` and `FIX` goes the same way, and so does a `kappa NAME ~ 0 FIX` or an all-zero
-`FIX` `block_kappa` (#3201), unless it is the model's only κ or carries a `weight` or `at` tail. The model carries one
+entries are all `0` and `FIX` goes the same way, and so does a `kappa NAME ~ 0 FIX` or an
+all-zero `FIX` `block_kappa` (#3201), unless that would leave no κ or the κ carries a `weight` or
+`at` tail. The model carries one
 `W_ZERO_FIX_ETA_DROPPED` note naming what was removed.
 
 What follows from the removal:

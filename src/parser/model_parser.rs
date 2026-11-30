@@ -18836,9 +18836,9 @@ fn apply_zero_fix_etas(
         .flatten()
         .collect();
     vec![format!(
-        "{ZERO_FIX_ETA_TOKEN}: {}, as NONMEM holds `$OMEGA 0 FIX`: no row in Ω, the EBEs or the \
-         shrinkage tables, and a supplied Ω or per-subject η sized for the declared shape is \
-         refused (#3150).",
+        "{ZERO_FIX_ETA_TOKEN}: {}, as NONMEM holds `$OMEGA 0 FIX`: no row in Ω, Ω_IOV, the EBEs, \
+         the κ̂ or the shrinkage tables, and a supplied Ω, Ω_IOV or per-subject η sized for the \
+         declared shape is refused (#3150, #3201).",
         said.join("; ")
     )]
 }

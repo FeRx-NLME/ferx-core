@@ -126,6 +126,29 @@ fn an_omega_sized_for_the_declared_shape_is_refused_naming_the_dropped_etas() {
     assert!(!err.to_string().contains("W_ZERO_FIX_ETA_DROPPED"), "{err}");
 }
 
+/// The same for `omega … ~ 0 FIX`'s κ twin (#3201): a model that dropped a `kappa … ~ 0 FIX`
+/// placeholder has a smaller Ω_IOV than the one written, and an Ω_IOV sized for the declared shape
+/// is refused naming it.
+#[test]
+fn an_omega_iov_sized_for_the_declared_shape_is_refused_naming_the_dropped_kappas() {
+    let src = ONE_CPT_IV
+        .replace(
+            "  omega ETA_CL ~ 0.09\n",
+            "  omega ETA_CL ~ 0.09\n  kappa KAPPA_CL ~ 0.01\n  kappa KAPPA_Z ~ 0 FIX\n",
+        )
+        .replace("exp(ETA_CL)", "exp(ETA_CL + KAPPA_CL + KAPPA_Z)");
+    let m = parse_model_string(&src).expect("parses");
+    assert_eq!(m.kappa_names, ["KAPPA_CL"]);
+    let err = check_param_shape(&m, &[ParamBlock::OmegaIov(Some((2, 2)))])
+        .expect_err("refused")
+        .to_string();
+    assert!(err.starts_with("the supplied omega_iov is 2×2 but this model has 1 kappa; "), "{err}");
+    assert!(
+        err.contains("Note: W_ZERO_FIX_ETA_DROPPED: kappa KAPPA_Z ~ 0 FIX is held at 0"),
+        "{err}"
+    );
+}
+
 /// Every block mis-shaped one at a time against `p`, each FIX vector resized with it so the
 /// shape is the only thing wrong. On a model with κ the Ω_IOV cells are mis-sized, non-square
 /// and absent; without κ, one present Ω_IOV. Ω is also non-square, 1×2 (the model's row
