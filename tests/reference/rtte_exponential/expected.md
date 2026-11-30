@@ -51,11 +51,11 @@ the OFV to the decimal** (1748.493), and both land on the exact Poisson-LN GLMM 
 SAEM is stochastic: with this chain length (400 + 200 iterations) its `omega^2` moves by
 about ±0.04 from seed to seed, so one seed's value is a draw, not an anchor. It also sits
 **low**: the seeds 1–20 mean is 0.1512 (sd 0.0178), 3.35 SE below the GLMM 0.16455, and
-only 3 of the 20 seeds land above it. Whether that is a regression or a property of the
-estimator is not settled. The SAEM OFV column is the FOCE/Laplace diagnostic OFV at the
-estimates, not SAEMOBJ. Every ferx row was measured at `3e3c1be7d` (v0.5.0) on Linux
-aarch64 and macOS arm64, which agree to every printed digit. Rerun them after any SAEM or
-FOCEI change.
+only 3 of the 20 seeds land above it. The suspected cause is tracked in #3306 (SAEM does
+not detect the mu-reference in `[event_model]`). The SAEM OFV column is the FOCE/Laplace
+diagnostic OFV at the estimates, not SAEMOBJ. Every ferx row in this table was measured at
+`3e3c1be7d` (v0.5.0) on Linux aarch64 and macOS arm64, which agree to every printed digit.
+Rerun them after any SAEM or FOCEI change.
 
 ## Notes
 
