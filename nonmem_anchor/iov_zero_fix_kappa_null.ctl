@@ -1,0 +1,30 @@
+$PROBLEM iov_zero_fix_kappa_null  warfarin_iov (1-cpt oral, IOV on CL), the model written without the placeholders (#3201)
+$INPUT ID TIME DV EVID AMT CMT=DROP RATE=DROP MDV OCC
+$DATA warfarin_iov.csv IGNORE=@
+$SUBROUTINES ADVAN2 TRANS2
+$PK
+  IOVCL = 0
+  IF (OCC.EQ.1) THEN
+    IOVCL = ETA(4)
+  ENDIF
+  IF (OCC.EQ.2) THEN
+    IOVCL = ETA(5)
+  ENDIF
+  CL = THETA(1) * EXP(ETA(1) + IOVCL)
+  V  = THETA(2) * EXP(ETA(2))
+  KA = THETA(3) * EXP(ETA(3))
+  S2 = V
+$ERROR
+  IPRED = F
+  Y = IPRED * (1 + EPS(1))
+$THETA (0.001, 0.2, 10.0)   ; TVCL
+$THETA (0.1, 10.0, 500.0)   ; TVV
+$THETA (0.01, 1.5, 50.0)    ; TVKA
+$OMEGA 0.09   ; ETA_CL
+$OMEGA 0.04   ; ETA_V
+$OMEGA 0.30   ; ETA_KA
+$OMEGA BLOCK(1) 0.01  ; KAPPA_CL, occasion 1
+$OMEGA BLOCK(1) SAME  ; KAPPA_CL, occasion 2
+$SIGMA 0.04
+$ESTIMATION METHOD=1 MAXEVAL=0 POSTHOC NOABORT PRINT=1
+$TABLE ID TIME OCC IPRED NOPRINT ONEHEADER FILE=iov_zero_fix_kappa_null.tab FORMAT=,1PE17.10

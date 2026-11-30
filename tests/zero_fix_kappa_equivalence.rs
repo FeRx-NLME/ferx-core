@@ -2,7 +2,9 @@
 //! placeholder: carried per occasion through every subject's inner problem it moved the OFV by
 //! 2.7e-4 at the initials and cost about 20% of a fit on this fixture. With the placeholders gone
 //! the model is the one written without them, so the OFV, every subject's η̂ and κ̂ are its bit
-//! for bit.
+//! for bit. NONMEM 7.5.1 (`nonmem_anchor/iov_zero_fix_kappa.ctl` and `_null.ctl`, `METHOD=1
+//! MAXEVAL=0 POSTHOC`, `data/warfarin_iov.csv`) holds an `$OMEGA BLOCK(1) 0 FIX` IOV placeholder at
+//! 0 and gives the same objective with and without them, 332.26485163709236 to every digit.
 use ferx_core::parser::model_parser::parse_full_model;
 use ferx_core::{fit, read_nonmem_csv, FitOptions};
 use std::path::Path;
@@ -44,4 +46,27 @@ fn zero_fix_kappa_placeholders_are_the_reduced_models_bit_for_bit() {
             assert_eq!(bits(ka.as_slice()), bits(kb.as_slice()), "κ̂ of subject {}", a.id);
         }
     }
+}
+
+/// The `OBJ` of the `ITERATION = -1000000000` row of a NONMEM `.ext`.
+fn nonmem_ofv(run: &str) -> f64 {
+    let text = std::fs::read_to_string(format!("nonmem_anchor/results/{run}.ext")).unwrap();
+    let last = text.lines().find(|l| l.split_whitespace().next() == Some("-1000000000"));
+    last.and_then(|l| l.split_whitespace().last()).expect("final row").parse().unwrap()
+}
+
+/// ferx's OFV with the placeholders is NONMEM's, with and without them.
+///
+/// Measured (Linux x86_64, `ci-test`): NONMEM 332.26485163709236 both ways; ferx 332.2648517377 both
+/// ways (identical), 1.0e-7 from NONMEM (the closed form's own rounding). Before the change the
+/// placeholders moved ferx's OFV to 332.2645799208 (2.7e-4 below); the bound is 270x under that and
+/// 10x over the measured gap.
+#[test]
+fn zero_fix_kappa_placeholders_do_not_move_the_objective_and_match_nonmem() {
+    let (nm_with, nm_null) =
+        (nonmem_ofv("iov_zero_fix_kappa"), nonmem_ofv("iov_zero_fix_kappa_null"));
+    assert_eq!(nm_with, nm_null, "NONMEM: a `0 FIX` IOV placeholder changes nothing");
+    let (with, null) = (run(&with_placeholders()).1.ofv, run(IOV).1.ofv);
+    assert_eq!(with.to_bits(), null.to_bits());
+    assert!((with - nm_with).abs() < 1e-6, "ferx {with} vs NONMEM {nm_with}");
 }
