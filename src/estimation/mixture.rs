@@ -1406,36 +1406,89 @@ pub(crate) struct ClassScorer<'a> {
 /// evaluated at a point the optimizer can never reach. A FIX coordinate's box is pinned
 /// to a point, so its span is zero and its gradient stays 0.
 ///
-/// It takes no #2406 resolution gate. Its probes re-solve every class's EBEs cold, not warm
-/// from the mode, so they do not stop inside τ of the centre's; that mechanism was not
-/// isolated. Measured on `MIX_PARITY_MODEL` with an O(1) exponent on CL declared at `1e-4`
-/// and `1e-6` (#2678): within 1.4e-7 and 2.8e-5 of the exact gradient, against 4.6e-7
-/// declared at 1.
+/// A floored coordinate (a small identity-packed θ, `floor < 1`) goes through the #2406 resolution
+/// gate ([`resolve_floored_step`]), as `central_diff_packed_gated` does for the other FD
+/// gradients (#3096): its `1e-5·|θ₀|` step is so small that the objective's own rounding
+/// dominates the difference, and `tight` is the same objective re-solved at τ/100, missing where
+/// a class solve fell to Nelder–Mead or did not converge. Measured on `MIX_PARITY_MODEL` with an
+/// O(1) exponent on CL declared at `1e-6` (FOCEI, worst coordinate against the exact gradient):
+/// 2.7e-5 before the gate, 3.4e-9 with it, against 2.2e-9 declared at 1. Floor-1 coordinates
+/// take the ungated difference.
 pub(crate) fn mixture_gradient_fd(
     model: &CompiledModel, population: &Population, x: &[f64], init_params: &ModelParameters,
     options: &FitOptions, schedules: Option<&ScheduleCache>,
 ) -> Vec<f64> {
+    use crate::estimation::fd_resolution::{inner_resolved, resolve_floored_step, tight_tol};
+    use crate::estimation::parameterization::unpack_params;
     let floor = crate::estimation::parameterization::fd_step_floors(init_params, model);
     let bounds = crate::estimation::parameterization::compute_bounds(init_params);
+    let tight_options = FitOptions { inner_tol: tight_tol(options.inner_tol), ..options.clone() };
+    // The objective at `xv`, its probes re-solved at the stencil's tolerance or, `tight`, at its
+    // τ/100 twin, which is missing where a class solve fell to Nelder–Mead or did not converge.
+    let probe = |xv: &[f64], tight: bool| {
+        let p = unpack_params(xv, init_params);
+        let (eval, _) = mixture_ofv_cached(
+            model,
+            population,
+            &p,
+            if tight { &tight_options } else { options },
+            None,
+            schedules,
+        );
+        (!tight || inner_resolved(&eval.ebe_stats)).then_some(eval.ofv)
+    };
     let n = x.len();
     let mut g = vec![0.0f64; n];
     for i in 0..n {
-        let h = 1e-5 * floor[i];
-        let mut xp = x.to_vec();
-        let mut xm = x.to_vec();
-        xp[i] = (x[i] + h).min(bounds.upper[i]);
-        xm[i] = (x[i] - h).max(bounds.lower[i]);
-        // Collapsed probes only — see `central_diff_packed_gated`: an absolute cutoff on the span
-        // would zero a θ declared below ~1e-11 (#2187 review).
-        if xp[i] <= xm[i] {
+        // The box probes are clamped to, the difference divided by the clamped span, as
+        // `central_diff_packed_gated` does: a coordinate on a bound is differenced one-sidedly
+        // inside it, and a FIX coordinate's box is a point, so its gradient stays 0. Collapsed
+        // probes only: an absolute cutoff on the span would zero a θ declared below ~1e-11
+        // (#2187 review).
+        let span = |fl: f64| {
+            let h = 1e-5 * fl;
+            ((x[i] + h).min(bounds.upper[i]), (x[i] - h).max(bounds.lower[i]))
+        };
+        // A floored coordinate (a small identity-packed θ) goes through the #2406 resolution
+        // gate (#3096): its `1e-5·|θ₀|` step is small enough for the objective's own rounding to
+        // dominate the difference.
+        if floor[i] < 1.0 {
+            let resolved = resolve_floored_step(floor[i], |fl, tight| {
+                let (xp, xm) = span(fl);
+                if xp <= xm {
+                    return None;
+                }
+                let at = |v: f64| {
+                    let mut xv = x.to_vec();
+                    xv[i] = v;
+                    probe(&xv, tight)
+                        .filter(|v| crate::stats::likelihood::is_usable_subject_nll(*v))
+                };
+                let (fp, fm) = (at(xp)?, at(xm)?);
+                Some(crate::estimation::fd_resolution::Difference {
+                    value: (fp - fm) / (xp - xm),
+                    numer: (fp - fm).abs(),
+                    scale: fp.abs().max(fm.abs()),
+                    span: xp - xm,
+                })
+            });
+            if let Some(r) = resolved.filter(|r| r.value.is_finite()) {
+                g[i] = r.value;
+                continue;
+            }
+        }
+        let (xp_i, xm_i) = span(floor[i]);
+        if xp_i <= xm_i {
             continue;
         }
-        let denom = xp[i] - xm[i];
-        let pp = crate::estimation::parameterization::unpack_params(&xp, init_params);
-        let pm = crate::estimation::parameterization::unpack_params(&xm, init_params);
-        let fp = mixture_ofv_cached(model, population, &pp, options, None, schedules).0.ofv;
-        let fm = mixture_ofv_cached(model, population, &pm, options, None, schedules).0.ofv;
-        g[i] = (fp - fm) / denom;
+        let mut xp = x.to_vec();
+        let mut xm = x.to_vec();
+        xp[i] = xp_i;
+        xm[i] = xm_i;
+        let (fp, fm) = (probe(&xp, false), probe(&xm, false));
+        if let (Some(fp), Some(fm)) = (fp, fm) {
+            g[i] = (fp - fm) / (xp_i - xm_i);
+        }
     }
     g
 }
@@ -2922,6 +2975,41 @@ mod tests {
         );
     }
 
+    /// #3096: a floored θ (an O(1) exponent on CL declared at `1e-6`, so its `1e-5·|θ₀|` step is
+    /// `1e-11`) is differenced through the #2406 resolution gate, where the objective's own
+    /// rounding dominated the difference. The reconverged FD gradient against the exact one, the
+    /// worst coordinate relative to `1 + |exact|`, FOCEI and Laplace: 2.7e-5 / 2.8e-6 without the
+    /// gate, 3.4e-9 / 6.7e-10 with it (Linux x86_64). The bound is 30x over the gated gap and 280x
+    /// under the ungated one. Mutation: the gate off (`floor[i] < 1.0` never true) -> both fail.
+    #[test]
+    fn a_floored_exponent_is_differenced_through_the_resolution_gate() {
+        use crate::estimation::parameterization::{pack_params, packed_fixed_mask};
+        let src = MIX_PARITY_MODEL
+            .replace(
+                "  theta BWT(0.05, -5.0, 5.0)\n",
+                "  theta BWT(0.05, -5.0, 5.0)\n  theta EXPO(1e-6, -5.0, 5.0)\n",
+            )
+            .replace("CL = TVCL * exp(ETA_CL)", "CL = TVCL * exp(ETA_CL) * (WT / 75) ^ EXPO");
+        let model = crate::parser::model_parser::parse_model_string(&src).unwrap();
+        let pop = read_pop(&bimodal_csv(4, 1.0, 3.0));
+        let params = &model.default_params;
+        let (x, fixed) = (pack_params(params), packed_fixed_mask(params));
+        for (kind, opts) in
+            objective_cases().into_iter().filter(|(k, _)| matches!(*k, "focei" | "laplace"))
+        {
+            let exact = exact_mixture_grad(&model, &pop, params, &opts);
+            let fd = super::mixture_gradient_fd(&model, &pop, &x, params, &opts, None);
+            let worst = exact
+                .iter()
+                .zip(&fd)
+                .zip(&fixed)
+                .filter(|(_, fx)| !**fx)
+                .map(|((e, f), _)| (e - f).abs() / (1.0 + e.abs()))
+                .fold(0.0f64, f64::max); // nan-ok: asserted finite on the next line
+            assert!(worst.is_finite() && worst < 1e-7, "{kind}: worst coordinate {worst:.2e}");
+        }
+    }
+
     /// #3034 review 4 + 6: the covariance step's exact R takes the cold class modes as they are
     /// (it has no iterate to refuse), as it did before the candidate API existed, while the trust
     /// region's `mixture_candidate_hessian` still reports the same unconverged modes as
@@ -3170,17 +3258,19 @@ mod tests {
         }
     }
 
-    /// #2187: `mixture_gradient_fd` steps a small identity-packed θ by `1e-5·|θ₀|`, not a
-    /// flat `1e-5` in its own units. `MIX_PARITY_MODEL` with `V = TVV_S / k`, `TVV_S`
-    /// identity-packed at `10·k`: `k·∂OFV/∂TVV_S` at `k = 1e-4` is `∂OFV/∂TVV_S` at `k = 1`,
-    /// whose floor is 1 and so keeps the flat step. Measured (macOS arm64): 4.1e-9 relative;
-    /// the flat step, 1 % of `TVV_S`, gives 2.8e-3. The bound sits between the two.
+    /// #2187: `mixture_gradient_fd` steps a small identity-packed θ relatively, not by a flat
+    /// `1e-5` in its own units. `MIX_PARITY_MODEL` with `V = TVV_S / k`, `TVV_S` identity-packed
+    /// at `10·k`: `k·∂OFV/∂TVV_S` at `k = 1e-4` and `1e-14` against the exact gradient. Since
+    /// #3096 a floored coordinate goes through the resolution gate, so the reference is the
+    /// exact gradient rather than the floor-1 FD at `k = 1`, which sits 1.5e-6 from it itself.
+    /// Measured (Linux x86_64): 1.4e-8 relative at both `k`; the flat step, 1 % of `TVV_S`, gives
+    /// 2.8e-3. The bound sits between the two.
     #[test]
     fn mixture_gradient_fd_steps_a_small_identity_theta_relatively() {
         use crate::estimation::parameterization::pack_params;
         let pop = read_pop(&bimodal_csv(4, 1.0, 3.0));
         let opts = crate::types::FitOptions::default();
-        let scaled = |k: f64| -> f64 {
+        let scaled = |k: f64| -> (f64, f64) {
             let tvv = 10.0 * k;
             let src = MIX_PARITY_MODEL
                 .replace(
@@ -3194,9 +3284,10 @@ mod tests {
             assert_eq!(x[1], tvv, "fixture: TVV_S is identity-packed");
             let fd =
                 super::mixture_gradient_fd(&model, &pop, &x, &model.default_params, &opts, None);
-            k * fd[1]
+            let exact = exact_mixture_grad(&model, &pop, &model.default_params, &opts);
+            (k * fd[1], k * exact[1])
         };
-        let reference = scaled(1.0);
+        let (_, reference) = scaled(1.0);
         assert!(
             reference.is_finite() && reference.abs() > 1e-3,
             "fixture: live gradient ({reference})"
@@ -3204,10 +3295,10 @@ mod tests {
         // `1e-14` puts the probe span (`2e-5·|θ₀|` = 2e-18) under the absolute `1e-16`
         // cutoff the stencil once skipped on, which returned an exact 0 (#2187 review).
         for k in [1e-4, 1e-14] {
-            let small = scaled(k);
+            let (small, exact) = scaled(k);
             assert!(small.is_finite(), "k = {k:e}");
-            let rel = (small - reference).abs() / reference.abs();
-            eprintln!("MEASURE #2187 mixture k={k:e}: {reference:e} vs {small:e}, rel {rel:e}");
+            let rel = (small - exact).abs() / exact.abs();
+            eprintln!("MEASURE #2187 mixture k={k:e}: exact {exact:e} vs {small:e}, rel {rel:e}");
             assert!(rel < 1e-6, "k = {k:e}: rel {rel:e}");
         }
     }
