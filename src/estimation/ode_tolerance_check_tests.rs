@@ -464,8 +464,15 @@ fn an_estimating_laplace_stage_is_checked_under_its_own_stage_options() {
 
 /// #2994 review r3: the counters cover every integration that forms the re-scored objective,
 /// not a prediction at the mode. Each AGQ node integrates the subject again, so the same
-/// re-score counts more accepted steps at 3 nodes than at 1; a mode-only sweep counts the
+/// re-score counts more accepted steps at 3 nodes than at 2; a mode-only sweep counts the
 /// same at both. And the per-subject score is `pop_nll_opts`' objective at the re-found modes.
+///
+/// 2 nodes, not 1 (#3167): one node seeds the EBE search with the exact Hessian and more
+/// than one with Gauss-Newton (`InnerHessianSeed::for_options`), so 1 against 3 compares two
+/// different searches as well as the scoring. Measured accepted steps, 1 / 2 / 3 nodes: 5899 /
+/// 5291 / 5941 (Linux x86_64, AMD Zen 4, glibc 2.44); a Xeon Platinum 8488C (glibc 2.28) read
+/// 5964 at 1 node and 5941 at 3, which failed the old 1-vs-3 comparison. The mutant that
+/// collects the counters before scoring (a mode-only sweep) reads 4641 at both 2 and 3.
 #[test]
 fn the_rescore_counts_the_integrations_behind_every_term() {
     let prep = mm_iv();
@@ -479,14 +486,15 @@ fn the_rescore_counts_the_integrations_behind_every_term() {
         rescore_counted(model, &prep.population, params, &etas, &kappas, &opts)
     };
     let (ofv1, ebe1, one) = at(1);
+    let (_, _, two) = at(2);
     let (_, _, three) = at(3);
     assert_eq!(ebe1.n_start_rejected, 0);
     assert!(one.accepted_steps > 0, "integrations were counted");
     assert!(
-        three.accepted_steps > one.accepted_steps,
-        "AGQ nodes integrate: {} at 3 nodes vs {} at 1",
+        three.accepted_steps > two.accepted_steps,
+        "AGQ nodes integrate: {} at 3 nodes vs {} at 2",
         three.accepted_steps,
-        one.accepted_steps
+        two.accepted_steps
     );
 
     let opts = FitOptions { method: EstimationMethod::Laplace, ..FitOptions::default() };
