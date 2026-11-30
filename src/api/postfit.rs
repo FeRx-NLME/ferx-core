@@ -2666,13 +2666,16 @@ pub(crate) struct ContributionTerm {
 /// (`agq_subject_term`, #3149), and every other one with the post-hoc FOCE or FOCEI
 /// marginal (`foce_subject_nll_cov` / the IOV form), under the fitted class for a
 /// mixture. The published objective is classified by what it *is*, not by the
-/// estimator's name: FOCE, FOCEI, both Gauss–Newton methods, SAEM, IMP, IMPMAP
-/// (estimating or `imp_eval_only` standalone) and VI's `vi_final_ofv = laplace` all
-/// publish `2·pop_nll` — the sum of these same scores at the same EBEs. Only two
-/// objectives are something else, and can be unusable while every score is usable or
-/// the reverse:
+/// estimator's name: FOCE, FOCEI, both Gauss–Newton methods, SAEM under
+/// `saem_ofv = focei`, IMP, IMPMAP (estimating or `imp_eval_only` standalone) and VI's
+/// `vi_final_ofv = laplace` all publish `2·pop_nll` — the sum of these same scores at the
+/// same EBEs. Three objectives are something else, and can be unusable while every score
+/// is usable or the reverse:
 ///
 /// * `bayes`, whose `ofv` is `2·Σ` joint NLL at the posterior mean, not a marginal;
+/// * a SAEM objective that replaced `2·pop_nll` (`FitResult::saem_objective`: SAEMOBJ, or
+///   the importance-sampled or quadrature readout, #3168), whose contributions still sum
+///   to `SaemObjective::foce_ofv`;
 /// * a mixture, whose objective is the class-marginal.
 ///
 /// Plus the case where the objective's FOCE/FOCEI flag is not the one the scores were
@@ -2691,12 +2694,20 @@ pub(crate) struct ContributionSource {
 impl ContributionSource {
     /// The source for the objective `method` published, with contributions scored under
     /// `options.interaction` (the post-fit options), `mixture` when the fit is one, and
-    /// `prior` the penalty added to it.
+    /// `prior` the penalty added to it. `saem` is `FitResult::saem_objective`'s kind: the
+    /// evaluator that replaced a SAEM fit's `2·pop_nll` objective, if one did (#3168).
     pub(crate) fn of(
         method: EstimationMethod, options: &FitOptions, mixture: bool, prior: f64,
+        saem: Option<crate::types::SaemOfv>,
     ) -> Self {
+        use crate::types::SaemOfv;
         let agq = FitOptions::agq_nodes_for(method, options.n_agq);
-        let mut name = method.label().to_string();
+        let mut name = match saem {
+            Some(SaemOfv::Saem) => "SAEM (SAEMOBJ)".to_string(),
+            Some(SaemOfv::Imp) => "SAEM importance-sampled".to_string(),
+            Some(SaemOfv::Agq) => "SAEM adaptive-quadrature".to_string(),
+            Some(SaemOfv::Focei) | None => method.label().to_string(),
+        };
         if let Some(n) = agq.filter(|&n| n > 1) {
             name = format!("{name} (n_agq = {n})");
         }
@@ -2711,6 +2722,7 @@ impl ContributionSource {
             return Self { score: name, objective: None, prior };
         }
         let same = method != EstimationMethod::Bayes
+            && saem.is_none()
             && !mixture
             && crate::types::interaction_for(method, options.interaction) == options.interaction;
         let score = if options.interaction { "FOCEI" } else { "FOCE" }.to_string();
