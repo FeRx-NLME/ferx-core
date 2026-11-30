@@ -9165,7 +9165,7 @@ pub(crate) fn reconverged_fd_gradient(
     // Same bounded central-difference policy as the per-subject reconverged-FD gradients —
     // shared so the `eps`/clamp/missing-probe convention can't drift (#466 review round 4 #8).
     let floor = fd_step_floors(init_params, model);
-    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight)
+    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight).grad
 }
 
 /// [`central_diff_packed_gated`] for a stencil whose probes re-solve the inner loop and so
@@ -9182,7 +9182,7 @@ pub(crate) fn central_diff_until_cancel(
     x: &[f64], fixed: &[bool], floor: &[f64], bounds: &PackedBounds,
     cancel: &Option<crate::cancel::CancelFlag>, eval: impl Fn(&[f64]) -> f64,
     tight: impl Fn(&[f64]) -> Option<f64>,
-) -> Vec<f64> {
+) -> GatedDiff {
     let live = || !crate::cancel::is_cancelled(cancel);
     let eval = |xv: &[f64]| if live() { eval(xv) } else { f64::NAN };
     let tight = |xv: &[f64]| live().then(|| tight(xv)).flatten();
@@ -9490,7 +9490,7 @@ fn reporting_fd_gradient(
         crate::estimation::fd_resolution::inner_resolved(&stats).then_some(v)
     };
     let floor = fd_step_floors(init_params, model);
-    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight)
+    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight).grad
 }
 
 /// Bounded central-difference of a packed-space scalar `eval`, skipping fixed
@@ -9523,13 +9523,18 @@ fn reporting_fd_gradient(
 /// at its own floor, with its one-sided fallback — the covariance gate's fallback too. Floor 1
 /// was the worst step there: on a `V = TVV/k` volume it is the step through `V ≤ 0` that made
 /// the probe go missing (#2406 review r1).
+///
+/// A coordinate whose difference is not finite — both probes usable, but the quotient
+/// overflowed — is left at 0 and listed in `GatedDiff::nonfinite`, so a caller that must
+/// not read a 0 there can decline (#3097).
 pub(crate) fn central_diff_packed_gated(
     x: &[f64], fixed: &[bool], floor: &[f64], bounds: &PackedBounds, eval: impl Fn(&[f64]) -> f64,
     tight: Option<&dyn Fn(&[f64]) -> Option<f64>>,
-) -> Vec<f64> {
+) -> GatedDiff {
     let n = x.len();
     let eps = 1e-4;
     let mut grad = vec![0.0_f64; n];
+    let mut nonfinite = Vec::new();
     let mut xw = x.to_vec();
     let usable = crate::stats::likelihood::is_usable_subject_nll;
     let mut centre: Option<f64> = None;
@@ -9565,6 +9570,8 @@ pub(crate) fn central_diff_packed_gated(
             if let Some(r) = resolved {
                 if r.value.is_finite() {
                     grad[k] = r.value;
+                } else {
+                    nonfinite.push(k);
                 }
                 continue;
             }
@@ -9601,9 +9608,19 @@ pub(crate) fn central_diff_packed_gated(
         };
         if d.is_finite() {
             grad[k] = d;
+        } else {
+            nonfinite.push(k);
         }
     }
-    grad
+    GatedDiff { grad, nonfinite }
+}
+
+/// `central_diff_packed_gated`'s gradient, and the coordinates it zeroed for a non-finite
+/// difference (#3097).
+pub(crate) struct GatedDiff {
+    pub(crate) grad: Vec<f64>,
+    /// Ascending; each is 0 in `grad`.
+    pub(crate) nonfinite: Vec<usize>,
 }
 
 /// [`central_diff_packed_gated`] without the gate: the difference every coordinate took before
@@ -9612,7 +9629,7 @@ pub(crate) fn central_diff_packed_gated(
 fn central_diff_packed(
     x: &[f64], fixed: &[bool], floor: &[f64], bounds: &PackedBounds, eval: impl Fn(&[f64]) -> f64,
 ) -> Vec<f64> {
-    central_diff_packed_gated(x, fixed, floor, bounds, eval, None)
+    central_diff_packed_gated(x, fixed, floor, bounds, eval, None).grad
 }
 
 /// Per-subject packed gradient `dᵢ = d(nllᵢ)/dx` at the **held** EBE `η̂ᵢ` and held
@@ -9919,7 +9936,7 @@ fn subject_central_diff(
         resolved.then_some(v)
     };
     let floor = fd_step_floors(init_params, model);
-    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight)
+    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight).grad
 }
 
 /// The exact analytic per-subject packed **outer** gradient at the packed point `pt` the

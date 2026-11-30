@@ -1369,7 +1369,8 @@ impl<'a> SubjectScoreContext<'a> {
     /// one-sided difference against the centre (both failing leaves that coordinate 0).
     /// Without it, a probe that fails at a coordinate's first step declines the score, as
     /// before #2678; one that fails only at a floor the gate grew to keeps what the smaller
-    /// floors resolved, the gate's own policy.
+    /// floors resolved, the gate's own policy. A coordinate the helper zeroed for a
+    /// non-finite difference declines it too, as before #2992 (#3097); `salvage` keeps the 0.
     ///
     /// Cancel (#2776, #3136): the wrapper skips every probe once `options.cancel` is set, so
     /// the centre solve — which it does not see — is polled here, and a non-`salvage` score
@@ -1404,8 +1405,12 @@ impl<'a> SubjectScoreContext<'a> {
             },
             tight,
         );
-        (salvage || !(missing.get() || crate::cancel::is_cancelled(&self.options.cancel)))
-            .then_some(g)
+        // Lazy: the salvage reads no decline, so it polls no cancel here (#3137 review r1).
+        let keep = salvage
+            || !(missing.get()
+                || !g.nonfinite.is_empty()
+                || crate::cancel::is_cancelled(&self.options.cancel));
+        keep.then_some(g.grad)
     }
 }
 
