@@ -1757,7 +1757,13 @@ fn tangent(g: &Flat, h: &impl Fn(u32) -> Tr, tan: &HashMap<u32, Tr, FxBuild>) ->
             y
         }),
         Flat::Pow { d, a, e } => {
-            let base = t(a).map(|x| h(e) * h(a).pow(h(e) - Tr::k(1.0)) * x);
+            // `e·aᵉ⁻¹`, and `0` at a zero base, as the forward duals and the native tangent
+            // (`rhs_ir`'s `powf_base_slope`) have it: taken literally, `0.56·0^(−0.44)` is
+            // `inf`, a `NaN` once a zero tangent multiplies it (#3158). The power reads `1` off
+            // the zero base, so the arm not taken stays finite.
+            let at0 = |x: Tr, y: Tr| Tr::select_if(BranchCmp::Eq, h(a), Tr::k(0.0), x, y);
+            let base = t(a)
+                .map(|x| at0(Tr::k(0.0), h(e) * at0(Tr::k(1.0), h(a)).pow(h(e) - Tr::k(1.0))) * x);
             let expo = t(e).map(|y| {
                 // `aᵉ·ln a`, defined for `a > 0`; `0^e` is flat in `e` there. A selection, not
                 // a branch (see `Unary::Abs` below); `ln` reads `1` off the domain, so the arm

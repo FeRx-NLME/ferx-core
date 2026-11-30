@@ -181,10 +181,12 @@ fn a_switch_is_reported_alongside_an_unclean_solve() {
     assert_eq!(classify_warning(&msg).category, WarningCode::OdeSolver);
 }
 
-/// A rejected escalation is the actionable one: the probe was right about the stiffness and
-/// wrong about the method, and only the user can pick another.
+/// A rejected escalation is the actionable one: the stiff attempt failed and the explicit
+/// re-solve repaired it, so the advice names the explicit method and never sends the user to a
+/// stiff one, which has no fallback (#3158: it used to recommend `rodas5p`, which fails the same
+/// way). Mutation that reddens it: restore the old `rodas5p` recommendation.
 #[test]
-fn a_rejected_escalation_is_a_warning_that_names_the_next_thing_to_try() {
+fn a_rejected_escalation_is_a_warning_that_names_the_explicit_method() {
     let stats = OdeSolverStats {
         min_step_clamped_steps: 12,
         auto_stiff_segments: 240,
@@ -200,7 +202,14 @@ fn a_rejected_escalation_is_a_warning_that_names_the_next_thing_to_try() {
     assert_eq!(entry.severity, WarningSeverity::Warning);
     assert_eq!(entry.category, WarningCode::OdeSolver);
     assert!(msg.contains("3 of 240"), "{msg}");
-    assert!(msg.contains("rodas5p"), "{msg}");
+    assert!(msg.contains("the stiff method it picked could not integrate them"), "{msg}");
+    assert!(msg.contains("rk45, which auto fell back to, integrated them,"), "{msg}");
+    assert!(msg.contains("naming ode_method = rk45 gives the same result"), "{msg}");
+    assert!(msg.contains("is not the remedy"), "{msg}");
+    for stiff in ["rodas5p", "rosenbrock23", "rodas4"] {
+        assert!(!msg.contains(&format!("ode_method = {stiff}")), "{stiff}: {msg}");
+    }
+    assert!(!msg.contains("next thing to try"), "{msg}");
     assert!(msg.contains("clamped at the minimum step size"), "{msg}");
     // The free-text classifier must reach the same code, so a caller that only sees
     // `FitResult.warnings` and re-classifies still gets `ode_solver`.
@@ -228,6 +237,8 @@ fn a_failed_explicit_fallback_reports_that_both_attempts_failed() {
     .expect("a warning");
     assert_eq!(entry.severity, WarningSeverity::Warning);
     assert!(msg.contains("1 segment(s) had both attempts fail"), "{msg}");
+    // Nothing was repaired, so nothing may claim the explicit re-solve integrated it (#3158).
+    assert!(!msg.contains("which auto fell back to"), "{msg}");
     // Self-contained: the clause must not lean on the `rejected` clause happening to precede it.
     assert!(!msg.contains("of those explicit re-solves"), "{msg}");
     assert!(msg.contains("1 returned segment(s) stopped"), "{msg}");
@@ -1227,7 +1238,8 @@ fn the_solver_advice_is_dropped_only_when_every_damaged_segment_diverged() {
     );
 
     // Leg 3 — a divergence beside a rejected escalation that the explicit re-solve *repaired*
-    // (2 rejected, 1 fallback failed): the `rodas5p` advice is true of the repaired one.
+    // (2 rejected, 1 fallback failed): the explicit-method advice is true of the repaired one,
+    // and says only of that one.
     let repaired = OdeSolverStats {
         auto_stiff_segments: 2,
         auto_stiff_rejected: 2,
@@ -1244,11 +1256,11 @@ fn the_solver_advice_is_dropped_only_when_every_damaged_segment_diverged() {
     )
     .expect("a warning");
     assert!(msg.contains("1 returned segment(s) had a state"), "{msg}");
-    assert!(msg.contains("rodas5p"), "{msg}");
+    assert!(msg.contains("rk45, which auto fell back to, integrated 1 of them,"), "{msg}");
     assert!(msg.contains("consider a different ode_method"), "{msg}");
     // The other side of leg 1's diagnosis gate (#1577 review, row 2): with a repaired rejection
-    // present, the stiffness diagnosis is true again and must still be said.
-    assert!(msg.contains("the stiffness probe was right"), "{msg}");
+    // present, the diagnosis is true again and must still be said.
+    assert!(msg.contains("the stiff method it picked could not integrate them"), "{msg}");
 
     // Leg 4 — a divergence beside a finite segment cut short by `ode_stiff_abort_after`, with
     // no ordinary unfinished remainder (`2 − 1 aborted − 1 diverged = 0`). The aborted segment

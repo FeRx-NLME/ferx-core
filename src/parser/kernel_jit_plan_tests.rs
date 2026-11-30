@@ -2764,3 +2764,28 @@ fn a_tighter_ode_scope_leaves_its_pools_workers_empty() {
     assert_eq!(after, vec![0, 0], "the scope's workers were left empty");
     drop(guard);
 }
+
+/// The exact Jacobian of a power below 1 at a zero base (`kernel_jit::jacobian`, what a
+/// Rosenbrock step's start body records) is the forward duals' zero slope, finite to second
+/// order — not `0.56·0^(−0.44) = inf`, which left `W` singular at every step size, so a Hill
+/// term on a concentration that starts at zero never took a stiff step (#3158). Recorded on
+/// either side of the zero base and run on either side. Dies when the `Flat::Pow` tangent
+/// drops its zero-base selection.
+#[test]
+fn a_recorded_jacobian_of_a_power_below_one_is_zero_at_a_zero_base() {
+    let jac_of = |e: &[Tr]| -> Vec<Tr> {
+        let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+            du[0] = PkNum::pow(u[0], Tr::k(0.56)) * p[0]
+        };
+        let (mut f, mut j, mut ft) = ([Tr::k(0.0)], [Tr::k(0.0)], [Tr::k(0.0)]);
+        jacobian(&rhs, &e[..1], &e[1..], Tr::k(0.0), &mut f, &mut j, &mut ft);
+        vec![j[0]]
+    };
+    for (record_at, at) in [(0.5, 0.0), (0.0, 0.0), (0.0, 0.5)] {
+        let out = run2(jac_of, [record_at, 3.0], [at, 3.0]);
+        assert!(out[0].iter().all(|x| x.is_finite()), "recorded at {record_at}: {:?}", out[0]);
+        let slope = if at == 0.0 { 0.0 } else { 0.56 * f64::powf(at, -0.44) };
+        close(out[0][0], slope * 3.0, &format!("J at {at}"));
+        close(out[0][2], slope, &format!("dJ/dp at {at}"));
+    }
+}

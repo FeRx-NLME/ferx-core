@@ -925,9 +925,10 @@ step counts, and ride along in the `ode_solver` warning's `details` payload:
 - **auto-switched segments** — of those, the ones whose stepper changed *part-way through the
   segment* (see below). One per segment, however many times it changed its mind.
 - **auto-stiff rejections** — escalations whose result was thrown away and re-solved
-  explicitly. A subset of the first, and normally `0`. A non-zero count means the probe was
-  right that the system is stiff but the method it picked could not integrate it — try naming
-  `rodas5p` or `rosenbrock23` explicitly.
+  explicitly. A subset of the first, and normally `0`. A non-zero count means the stiff method
+  could not integrate those segments and `rk45` could, so naming `ode_method = rk45` gives the
+  same result without paying for the discarded attempts. Naming a stiff method instead is not
+  the remedy: a named method has no fallback (#3158).
 
 Four more counters close the guard's last ambiguity. Unlike the three above, the first two are
 recorded under *every* `ode_method`, not just `auto` — an `rk45` fit that runs out of steps shows
@@ -1107,10 +1108,10 @@ segments changed stepper part-way through, because that changes how the step cou
 read: the steps before a switch were taken by a different method than the ones after it. Clamps taken inside an escalation
 the guard *discarded* are reported as part of that rejection rather than as freeze-padding:
 the trajectory they produced was thrown away and re-solved explicitly. A **rejected** escalation is the
-most actionable line ferx prints about the solver: the probe was right that the segment is
-stiff and wrong about which stiff method could integrate it, which is the case for naming
-`ode_method = rodas5p` (or `rosenbrock23`) by hand. The counters ride along in the warning's
-`details` payload.
+most actionable line ferx prints about the solver: the stiff method could not integrate the
+segment and the `rk45` re-solve did, so the warning names `ode_method = rk45`, which skips the
+discarded attempts, and says that naming a stiff method is not the remedy (#3158). The
+counters ride along in the warning's `details` payload.
 
 The abandoned-walk case is the odd one out, and has its own counter
 (`abandoned_non_finite_timeline`) for that reason. A `NaN` or infinite dose time, lagtime,

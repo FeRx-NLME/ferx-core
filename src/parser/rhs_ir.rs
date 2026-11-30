@@ -348,6 +348,21 @@ impl Func {
     fn k(&mut self, c: f64) -> V {
         self.push(Inst::Const(c.to_bits()))
     }
+    /// `∂(xʸ)/∂x = y·x^(y−1)`, and `0` at a zero base: the forward duals' convention at `x = 0`
+    /// (`DualT::pow`, `Dual2::powd`, the lane `pow` above), which [`tangent`] and [`reverse`]
+    /// must share. Taken literally, `0.56·0^(−0.44)` is `inf`, and `inf` times a zero tangent is
+    /// `NaN`: a Rosenbrock `J` with a `NaN` entry leaves `W` singular at every step size, so
+    /// a Hill term below 1 on a concentration that starts at zero never took a stiff step
+    /// (#3158). The power runs on `1` at the zero base, so the discarded arm stays finite.
+    fn powf_base_slope(&mut self, x: V, y: V) -> V {
+        let (z, one) = (self.k(0.0), self.k(1.0));
+        let at0 = self.push(Inst::Cmp(Cc::Eq, x, z));
+        let xs = self.push(Inst::Select(at0, one, x));
+        let ym1 = self.push(Inst::Sub(y, one));
+        let p = self.push(Inst::Powf(xs, ym1));
+        let d = self.push(Inst::Mul(y, p));
+        self.push(Inst::Select(at0, z, d))
+    }
 
     /// This function as a kernel keeps it to run and lower: its instructions at their length,
     /// without `live`, which only the transforms read ([`reverse`], [`tangent`],
@@ -1435,12 +1450,10 @@ pub(super) fn reverse(fwd: &Func) -> Func {
                 acc(&mut b, &mut adj, live, x, d, true);
             }
             Inst::Powf(x, y) => {
-                // `r = xʸ`: `dx = g·y·x^(y−1)`; `dy = g·r·ln x` for `x > 0`, and `0` where
-                // the logarithm does not exist (`0^y` is flat in `y` for `y > 0`).
-                let one = b.k(1.0);
-                let ym1 = b.push(Inst::Sub(fw(y), one));
-                let p = b.push(Inst::Powf(fw(x), ym1));
-                let yp = b.push(Inst::Mul(fw(y), p));
+                // `r = xʸ`: `dx = g·y·x^(y−1)` (`0` at `x = 0`, `powf_base_slope`); `dy =
+                // g·r·ln x` for `x > 0`, and `0` where the logarithm does not exist (`0^y` is
+                // flat in `y` for `y > 0`).
+                let yp = b.powf_base_slope(fw(x), fw(y));
                 let dx = b.push(Inst::Mul(g, yp));
                 acc(&mut b, &mut adj, live, x, dx, false);
                 let lx = b.push(Inst::Call1(Shim1::Ln, fw(x)));
@@ -1645,11 +1658,8 @@ pub(super) fn tangent(f: &Func, k: usize, prefix: usize) -> (Func, usize) {
                 unary(&mut b, x, Shim1::Jet(g, e.saturating_add(1)), false)
             }
             Inst::Powf(x, y) if t(x).is_some() || t(y).is_some() => {
-                // As the reverse: `y·x^(y−1)` and, for `x > 0`, `r·ln x`.
-                let one = b.k(1.0);
-                let ym1 = b.push(Inst::Sub(fw(y), one));
-                let p = b.push(Inst::Powf(fw(x), ym1));
-                let dx = b.push(Inst::Mul(fw(y), p));
+                // As the reverse: `y·x^(y−1)` (`0` at `x = 0`) and, for `x > 0`, `r·ln x`.
+                let dx = b.powf_base_slope(fw(x), fw(y));
                 let lx = b.push(Inst::Call1(Shim1::Ln, fw(x)));
                 let rl = b.push(Inst::Mul(map[i], lx));
                 let z = b.k(0.0);

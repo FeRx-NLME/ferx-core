@@ -4454,17 +4454,32 @@ pub(crate) fn ode_solver_diagnostics_warning(
         ));
     }
     if rejected > 0 {
-        // Both halves are about a segment the stiff method could not integrate but some method
-        // could. When every damaged segment diverged, neither is true: the escalation failed
+        // The diagnosis is about a segment the stiff method could not integrate but some method
+        // could. When every damaged segment diverged, it is not true: the escalation failed
         // because the state went non-finite, which no method integrates (#1577 review, row 2).
-        let (diagnosis, next) = if only_diverged {
-            ("", "")
+        let diagnosis = if only_diverged {
+            ""
         } else {
-            (
-                " — the stiffness probe was right that those segments are stiff and wrong \
-                 that the stiff method it picked could integrate them",
-                "; naming ode_method = rodas5p (or rosenbrock23) explicitly is the next thing \
-                 to try",
+            " — the stiff method it picked could not integrate them"
+        };
+        // What was observed is that the stiff attempt failed and the explicit re-solve
+        // repaired the segment, so the explicit method is the one to name, never another stiff
+        // one (#3158: the advice used to send users to `rodas5p`, which failed the same way).
+        // Only a repaired segment supports it: one whose re-solve failed too is the
+        // `fallback_failed` clause's.
+        let repaired = rejected.saturating_sub(fallback_failed);
+        let next = if repaired == 0 {
+            String::new()
+        } else {
+            let which =
+                if fallback_failed > 0 { format!("{repaired} of them") } else { "them".into() };
+            format!(
+                "; {explicit}, which auto fell back to, integrated {which}, so naming \
+                 ode_method = {explicit} gives the same result without the discarded stiff \
+                 attempts. Naming a stiff method (rodas5p, rosenbrock23, rodas4) explicitly is \
+                 not the remedy: a named method has no fallback, so it returns whatever it could \
+                 integrate",
+                explicit = crate::ode::OdeMethod::EXPLICIT_FALLBACK.as_str(),
             )
         };
         parts.push(format!(
