@@ -705,31 +705,13 @@ fn add_analytical_init_with(
         for (i, &t) in subject.obs_times.iter().enumerate() {
             // Laid down at the time origin (t = 0) and at every reset (internal clock): it
             // decays from the latest of them, and a pre-origin observation sees none of it.
-            let raw_origin = crate::sens::provider::reset_floor_at(subject, t);
-            let origin = raw_origin.max(0.0);
+            let origin = crate::sens::provider::reset_floor_at(subject, t).max(0.0);
             if t < origin {
                 continue;
             }
-            // A reset re-seed (not the original t=0 baseline, #3140 review) decays under that
-            // reset row's own `$PK` — its covariates and `TIME`, as `[odes] init(...)`'s re-seed
-            // reads them (#1133) — not the subject-static `amount_pk`, when nothing closer (IOV's
-            // per-observation `obs_decay_pk`) already carries it.
-            let reset_pk = (obs_decay_pk.is_none() && raw_origin.is_finite()).then(|| {
-                let r = subject
-                    .reset_times
-                    .iter()
-                    .position(|&rt| rt == raw_origin)
-                    .expect("reset_floor_at returns a member of reset_times");
-                (model.pk_param_fn)(
-                    theta,
-                    eta,
-                    subject.reset_cov(r),
-                    subject.param_time_at(raw_origin),
-                )
-            });
             let decay_pk = match obs_decay_pk {
                 Some(ps) => ps.get(i).unwrap_or(amount_pk),
-                None => reset_pk.as_ref().unwrap_or(amount_pk),
+                None => amount_pk,
             };
             let t = t - origin;
             if let Some(pred) = preds.get_mut(i) {

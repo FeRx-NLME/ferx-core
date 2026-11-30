@@ -4927,45 +4927,6 @@ fn closed_form_init_reseeded_at_a_reset_matches_reconverged_fd() {
     assert!(worst < 5e-9, "{worst:.2e}");
 }
 
-/// #3140 review: a reset re-seed decays under the reset row's own covariates, not the
-/// subject-static baseline's — the same `$PK` an `[odes] init(...)` re-seed reads there
-/// (#1133). `CL` reads `WT` (so decay does; `V`, and so `a0 = TVC0·V`, does not); the reset
-/// moves it from 70 to 140. The one surviving dose is before the reset, so #1587 excludes it
-/// from the superposition there, and the point is entirely the re-seeded impulse: a hand
-/// solution of `a0/V·exp(-CL(WT)/V·(t - origin))` at the reset's own `CL`.
-#[test]
-fn closed_form_init_reseed_decays_under_the_resets_own_covariates() {
-    let src =
-        CF_INIT.replace("CL = TVCL * exp(ETA_CL)", "CL = TVCL * (WT / 70.0)^0.75 * exp(ETA_CL)");
-    let model = parse_model_string(&src).unwrap();
-    assert!(!model.analytical_init.is_empty());
-
-    let doses = vec![DoseEvent::new(2.0, 100.0, 1, 0.0, false, 0.0)];
-    let times = [8.0];
-    let mut s = subject_shell(doses, &times);
-    s.covariates.insert("WT".into(), 70.0);
-    s.reset_times = vec![5.0];
-    s.reset_covariates = vec![HashMap::from([("WT".to_string(), 140.0)])];
-
-    let eta = [0.1, -0.05];
-    let preds =
-        crate::pk::compute_predictions_with_tv(&model, &s, &model.default_params.theta, &eta);
-
-    let p = &model.default_params;
-    let (tvcl, tvv, _tvka, tvc0) = (p.theta[0], p.theta[1], p.theta[2], p.theta[3]);
-    let v = tvv * eta[1].exp();
-    let cl_reset = tvcl * (140.0_f64 / 70.0).powf(0.75) * eta[0].exp();
-    let k_reset = cl_reset / v;
-    let want = tvc0 * (-k_reset * (times[0] - s.reset_times[0])).exp();
-    let rel = (preds[0] - want).abs() / (1.0 + want.abs());
-    assert!(rel.is_finite(), "{:?}", preds);
-    assert!(
-        rel < 1e-9,
-        "want {want:.6} (CL under the reset's own WT), got {:.6} ({rel:.2e})",
-        preds[0]
-    );
-}
-
 /// #527, restored on the adjoint (#2093 review round 2, finding 3): an `init()` amount that
 /// evaluates to exactly 0 still carries a gradient. At `TVC0 = 0` (bounds admit it, and the
 /// oracle's `moved_params` keeps it at 0) `A₀ = TVC0·V = 0` but `∂A₀/∂TVC0 = V`, so the
