@@ -2524,4 +2524,128 @@ mod tests {
         assert_eq!(salvaged.len(), live.len());
         assert!(salvaged.iter().all(|v| *v == 0.0), "skipped probes left {salvaged:?}");
     }
+
+    /// #3098, the AGQ twin's Nelder–Mead rejection: `reconverged_nll(.., tight = true)` returns
+    /// `None` for a re-solve that fell back to Nelder–Mead or was polished out of it
+    /// (`ebe_resolved`), which the plain re-solve accepts as converged. A differential pair on
+    /// one subject from one warm start: at `inner_maxiter = 20` the plain solve is usable and the
+    /// tight one (τ/100) is not; at 200 both are, and agree to 1e-9. Without the pair a `tight`
+    /// that is the plain solve at a smaller tolerance, or one that never rejects, reads the same.
+    ///
+    /// Mutation: drop `(tight && !ebe_resolved(&ebe))` → the first arm reads `Some`.
+    #[test]
+    fn the_tight_twin_rejects_a_resolve_that_fell_to_nelder_mead() {
+        use crate::estimation::inner_optimizer::test_helpers::{
+            on_one_thread, warfarin_iov_fixture,
+        };
+        let (model, pop, opts) = warfarin_iov_fixture();
+        let p = &model.default_params;
+        let x = crate::estimation::parameterization::pack_params(p);
+        let bounds = crate::estimation::parameterization::compute_bounds(p);
+        let subject = &pop.subjects[0];
+        let n = model.n_eta + model.n_kappa * crate::stats::stacked_layout::group_count(subject);
+        let warm = vec![0.3; n];
+        let at = |inner_maxiter: usize| {
+            let o = crate::types::FitOptions {
+                method: crate::types::EstimationMethod::Laplace,
+                inner_maxiter,
+                ..opts.clone()
+            };
+            on_one_thread(|| {
+                let ctx = SubjectScoreContext::new(&model, p, &x, &o, &bounds, true);
+                (
+                    ctx.reconverged_nll(subject, &x, &warm, false),
+                    ctx.reconverged_nll(subject, &x, &warm, true),
+                )
+            })
+        };
+        let (plain, tight) = at(20);
+        assert!(plain.is_some() && tight.is_none(), "{plain:?} / {tight:?}");
+        // The reason is the clause under test, not an unconverged solve: the τ/100 solve at 20
+        // converged and fell back to Nelder–Mead (or was polished out of it).
+        let tol = crate::estimation::fd_resolution::tight_tol(
+            SubjectScoreContext::new(
+                &model,
+                p,
+                &x,
+                &crate::types::FitOptions {
+                    method: crate::types::EstimationMethod::Laplace,
+                    ..opts.clone()
+                },
+                &bounds,
+                true,
+            )
+            .fd_inner_tol,
+        );
+        let mu = crate::estimation::parameterization::compute_mu_k(
+            &model,
+            &p.theta,
+            opts.mu_referencing,
+        );
+        let ebe = crate::estimation::inner_optimizer::find_ebe(
+            &model,
+            subject,
+            p,
+            20,
+            tol,
+            Some(&warm),
+            Some(&mu),
+            opts.inner_restarts,
+        );
+        assert!(ebe.converged && (ebe.used_fallback || ebe.nm_polished), "the tight solve at 20");
+        let (plain, tight) = at(200);
+        let (plain, tight) = (plain.expect("plain"), tight.expect("the resolved twin"));
+        // Measured 0 on Linux x86_64: both solves end on the same mode. The bound only says the
+        // pair agree, not how closely.
+        assert!((plain - tight).abs() < 1e-9 * plain.abs(), "{plain} vs {tight}");
+    }
+
+    /// #3098, the `salvage` flag of the reconverged AGQ score. `KA` reads `(1.50001 − TVKA)^0.5`,
+    /// so the `+` probe of `TVKA`'s first step (1.5·e^(4e-5) > 1.50001) is NaN and its re-solve
+    /// is unusable while the centre and every other probe are fine. The plain score declines (a
+    /// probe missing at a coordinate's first step), the salvage keeps the helper's one-sided
+    /// difference for it and the other coordinates' central ones.
+    ///
+    /// Mutation: ignore `salvage` at the return → either the plain arm reads `Some` or the
+    /// salvage reads `None`.
+    #[test]
+    fn the_salvage_keeps_a_score_whose_first_probe_failed_and_the_plain_one_declines() {
+        use crate::estimation::inner_optimizer::test_helpers::{load_iov_fixture, on_one_thread};
+        let src = include_str!("../../examples/warfarin_iov.ferx")
+            .replace("KA = TVKA * exp(ETA_KA)", "KA = (1.50001 - TVKA) ^ 0.5 * exp(ETA_KA)");
+        assert!(src.contains("(1.50001 - TVKA)"), "fixture: the example's KA line moved");
+        let (model, pop, opts) = load_iov_fixture(&src, "data/warfarin_iov.csv", 2);
+        let o =
+            crate::types::FitOptions { method: crate::types::EstimationMethod::Laplace, ..opts };
+        let p = &model.default_params;
+        let x = crate::estimation::parameterization::pack_params(p);
+        let bounds = crate::estimation::parameterization::compute_bounds(p);
+        let subject = &pop.subjects[0];
+        let n = model.n_eta + model.n_kappa * crate::stats::stacked_layout::group_count(subject);
+        let warm = vec![0.0; n];
+        let (centre, plain, salvage) = on_one_thread(|| {
+            let ctx = SubjectScoreContext::new(&model, p, &x, &o, &bounds, true);
+            (
+                ctx.reconverged_nll(subject, &x, &warm, false),
+                ctx.finite_difference_score(subject, &warm, false),
+                ctx.finite_difference_score(subject, &warm, true),
+            )
+        });
+        assert!(centre.is_some(), "fixture: the centre solve is usable");
+        let ka = model.theta_names.iter().position(|t| t == "TVKA").expect("TVKA");
+        // The fixture's probe: TVKA a little above its start is unusable, a little below is not.
+        let at_ka = |d: f64| {
+            let mut xv = x.clone();
+            xv[ka] += d;
+            on_one_thread(|| {
+                SubjectScoreContext::new(&model, p, &x, &o, &bounds, true)
+                    .reconverged_nll(subject, &xv, &warm, false)
+            })
+        };
+        assert!(at_ka(1e-4).is_none() && at_ka(-1e-4).is_some(), "fixture: the + probe fails");
+        assert_eq!(plain, None, "a probe failed at a coordinate's first step");
+        let g = salvage.expect("the salvage keeps what resolved");
+        assert_eq!(g.len(), x.len());
+        assert!(g.iter().all(|v| v.is_finite()) && g[ka] != 0.0, "{g:?}");
+    }
 }
