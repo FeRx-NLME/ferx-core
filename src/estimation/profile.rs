@@ -1025,6 +1025,16 @@ impl ProfileCtx<'_> {
         }
     }
 
+    /// Subject `i`'s term (OFV scale) at `params`, re-solved from `warm` as [`Self::resolve`]
+    /// does, or `None` when that solve is not [`SubjectState::resolved`]: the #2406 twin of
+    /// [`Self::subject_structural_fd`], run on a context at τ/100.
+    fn resolved_term(
+        &self, i: usize, params: &ModelParameters, warm: &DVector<f64>,
+    ) -> Option<f64> {
+        let s = self.resolve(i, params, warm);
+        s.resolved.then_some(2.0 * s.nll)
+    }
+
     /// Subject `i`'s term of **the fit's own objective** at `params`, at the mode
     /// `(η̂, κ̂)` with `h` its `H`: the FOCE / FOCEI term ([`subject_nll`] under the fit's
     /// `interaction`) when the stage has no quadrature, and the quadrature term
@@ -3995,10 +4005,7 @@ impl ProfileCtx<'_> {
         };
         // `x_hat` carries `β̂` in the level coordinates, which `hold` keeps fixed.
         let at = |x: &[f64]| 2.0 * self.resolve(i, &unpack_params(x, hold), warm).nll;
-        let tight = |x: &[f64]| {
-            let s = tight_ctx.resolve(i, &unpack_params(x, hold), warm);
-            s.resolved.then_some(2.0 * s.nll)
-        };
+        let tight = |x: &[f64]| tight_ctx.resolved_term(i, &unpack_params(x, hold), warm);
         // One subject's stencil inside the population's step: no progress lines of its own.
         let quiet = FitOptions { verbose: false, ..self.options.clone() };
         match fd_ofv_hessian_gated(

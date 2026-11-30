@@ -5018,6 +5018,35 @@ fn a_certified_fallback_takes_the_adjoint_level_gradient() {
     assert!(nested_short > 1.0, "the straddle is gone: {nested_short:.3e} SE");
 }
 
+/// #3098: the #2406 twin of a subject's structural FD block (`resolved_term`, the τ/100
+/// re-solve of `subject_structural_fd`) declines a re-solve that fell to Nelder–Mead, though
+/// it converged. The fallback is the certified one of [`certified_and_short_gaps`]: a short
+/// BFGS warm-started off the mode, which the certificate passes, so `resolve` returns a
+/// finite term that `off_mode` keeps — only the twin's `resolved` test turns it away. The
+/// same subject re-solved from its mode is resolved and keeps its term. Mutation: reading
+/// `Some(2.0 * s.nll)` in `resolved_term` (or `resolved: true` in `resolve`) fails the first
+/// assertion.
+#[test]
+fn the_profile_twin_declines_a_converged_fallback() {
+    let p = prep(F2, F2_DATA, Some(3), |t| t);
+    let layout = layout_of(&p);
+    let o = options(&p);
+    let short = FitOptions { inner_maxiter: 2, ..o.clone() };
+    let (cf, cs) = (ctx(&p, &layout, &o), ctx(&p, &layout, &short));
+    let params = &p.init_params;
+    let mode = cf.resolve(0, params, &DVector::zeros(cf.model.n_eta));
+    assert!(!mode.off_mode && mode.resolved, "fixture: the reference is a resolved mode");
+    let off = mode.warm().add_scalar(1e-2);
+    let fb = cs.resolve(0, params, &off);
+    assert!(
+        !fb.unconverged && fb.fallback && !fb.off_mode && fb.nll.is_finite(),
+        "fixture: not a certified fallback: {fb:?}"
+    );
+    assert_eq!(cs.resolved_term(0, params, &off), None, "the twin kept a fallback's term");
+    let at_mode = cf.resolved_term(0, params, &mode.warm()).expect("a resolved re-solve");
+    assert!(at_mode.is_finite(), "{at_mode}");
+}
+
 /// #2588 (M8): the profile solve's `n_nm_polished` is the population loop's count at the
 /// start levels **plus** its own re-solved states. Asserting only that the solve's count is
 /// non-zero (as [`under_nelder_mead_a_state_on_the_adjoint_is_a_mode`] does) passes on the
