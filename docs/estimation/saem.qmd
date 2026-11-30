@@ -481,10 +481,11 @@ Combined or multi-endpoint error, `block_sigma`, M3 censoring, IOV,
 `iiv_on_ruv`, FREM, custom residual magnitude, log-transform-both-sides,
 mixtures, fixed residual SDs, models with a free numerical structural theta, and
 models with a [covariate mu-reference](#saem-mstep-covariate-mu-ref) continue to use
-the general NLopt M-step. Every theta of a covariate mu-reference disqualifies the
-model, its anchor typical value included and even when its exponent is `FIX`ed
-(measured on `two_cpt_oral_cov` with `THETA_WT` and `THETA_CRCL` fixed); a literal
-exponent (`(WT/70)^0.75`) keeps the closed form.
+the general NLopt M-step: the group's eta leaves the single-anchor pairs, so its free
+anchor typical value takes no single-anchor shift. That holds even when the exponent is
+`FIX`ed, since a fixed theta still makes the value read two thetas (measured on
+`two_cpt_oral_cov` with `THETA_WT` and `THETA_CRCL` fixed); a literal exponent
+(`(WT/70)^0.75`) keeps it a single anchor and the closed form applies.
 
 #### The NLopt M-step (BOBYQA) {#saem-mstep-bobyqa}
 
@@ -506,7 +507,7 @@ evaluations are all served by the prediction memo (below) and Newton's fused pas
 work for no fewer evaluations. IMP and IMPMAP keep `newton` for a σ-only solve: their
 BOBYQA keeps no memo, so there Newton's is the gain. It is a rule, not a request the model
 can fail, so it is silent; the fit file records the result (`mstep_optimizer: newton` under `model`)
-and `FitResult::mstep_optimizer_used` carries it (both are absent where SAEM runs no numerical solve at all: where the [scalar residual-error update](#scalar-residual-error-update) moves the only σ and every free θ is owned by a closed-form step. A model with a [covariate mu-reference](#saem-mstep-covariate-mu-ref) does not qualify for that update; when the group's θ are its only θ outside the closed-form steps the solve is σ-only and `auto` records `bobyqa`, and with another free θ, one with no η, it records `newton` where `newton` is in scope. Under `mstep_solver = score_sa` nothing is recorded. [#3321](https://github.com/FeRx-NLME/ferx-core/issues/3321)). BOBYQA reads only objective *values*: it
+and `FitResult::mstep_optimizer_used` carries it (both are absent where SAEM runs no numerical solve at all: where the [scalar residual-error update](#scalar-residual-error-update) moves the only σ and every free θ is owned by a closed-form step. A model with a [covariate mu-reference](#saem-mstep-covariate-mu-ref) does not qualify for that update; when every other free θ takes a single-anchor shift (the group's own θ are owned by the group step) the solve is σ-only and `auto` records `bobyqa`, and with another free θ, one with no η, it records `newton` where `newton` is in scope. When `mstep_solver = score_sa` runs, nothing is recorded. [#3321](https://github.com/FeRx-NLME/ferx-core/issues/3321)). BOBYQA reads only objective *values*: it
 spends `2n + 1` of them on its first interpolation model and several more per step. The
 same fit can instead read the exact derivatives, which the adjoint produces from one
 recording of the predictions:
