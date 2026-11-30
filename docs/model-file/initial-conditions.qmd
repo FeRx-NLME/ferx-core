@@ -7,7 +7,7 @@ pagetitle: "ODE initial conditions"
 > **Maturity: beta** — see [Feature Maturity](../maturity.qmd) for what this means.
 
 The optional `[initial_conditions]` block declares a **non-zero starting amount**
-in one or more compartments at the subject's time origin (t = 0) for an
+in one or more compartments at the subject's first record for an
 **analytical** (closed-form) PK model. It is the analytical-path equivalent of
 NONMEM's `A_0(cmt)` and of the ODE-path `init(state) = <expr>` directive in
 `[odes]`.
@@ -61,7 +61,8 @@ covariate to `0`, dropping the baseline with no warning (issue #765).
 ## How it works
 
 For a **linear** disposition, an initial amount $A_0$ in compartment $c$ is
-identical to an $F$-bypassed bolus of $A_0$ into $c$ at $t = 0$. Because the
+identical to an $F$-bypassed bolus of $A_0$ into $c$ at the subject's first
+record $t_0$ (its earliest record of any kind). Because the
 system is linear, this contribution **superimposes** on the dose-driven
 prediction:
 
@@ -75,7 +76,7 @@ at each observation time, **before** any `[scaling]` divisor or log-transform �
 so a scaling factor applies to the dose + init total, matching the ODE path.
 
 A central initial amount decays as the IV-bolus impulse (e.g. for one compartment
-$\;(A_0/V)\,e^{-(CL/V)\,t}$); a depot initial amount is absorbed first-order
+$\;(A_0/V)\,e^{-(CL/V)\,(t - t_0)}$); a depot initial amount is absorbed first-order
 through `ka` with $F = 1$ (it is an initial condition, not an absorbed dose, so
 bioavailability does not apply).
 
@@ -90,6 +91,10 @@ IF(A_0FLG.EQ.1) A_0(2) = CONC0 * V    ; initial amount in central
 The ferx analytical equivalent is `init(central) = CONC0 * V`. NONMEM applies
 this inside the closed-form `ADVAN2`; ferx applies it as the closed-form impulse
 above — numerically equivalent, and still allocation-free.
+Both lay the amount down at the subject's first record, so a subject whose
+records start at `TIME = 10` reads the full baseline at 10, as the `[odes]`
+`init(...)` does (#3142; before, the closed form started it at `t = 0`).
+Anchored against NONMEM 7.6.0 (ADVAN13) in `nonmem_anchor/trough_tie.ctl`.
 
 ## Limitations
 

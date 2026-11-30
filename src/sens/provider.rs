@@ -258,6 +258,18 @@ pub(crate) fn reset_floor_at(subject: &Subject, t_obs: f64) -> f64 {
     subject.reset_times.iter().copied().filter(|&r| r <= t_obs).fold(f64::NEG_INFINITY, f64::max)
 }
 
+/// When the closed-form `init(...)` baseline an observation at `t_obs` sees was last laid
+/// down: the subject's first record `t_first` ([`subject_integration_start`], where NONMEM
+/// applies `A_0`, #3142) or the latest EVID=3/4 reset at or before `t_obs` (#3140), whichever
+/// is later. Shared by the value path (`pk::add_analytical_init_with`) and
+/// [`add_closed_form_init_g`], so the gradient decays from the same instant.
+///
+/// [`subject_integration_start`]: crate::ode::predictions::subject_integration_start
+#[inline]
+pub(crate) fn init_laid_down_at(subject: &Subject, t_first: f64, t_obs: f64) -> f64 {
+    reset_floor_at(subject, t_obs).max(t_first)
+}
+
 /// Superpose one observation's dose contributions through the closed-form PK kernel the
 /// `flags` select: `f = Σ conc(dose, elapsed)`, restricted to the current reset segment
 /// (a dose **recorded** before `reset_floor` is excluded, even one whose lagged arrival
@@ -1250,7 +1262,7 @@ pub struct ObsGrad {
 
 /// The closed-form `init(...)` impulses over `T` (`pk::add_analytical_init_with`): each
 /// `A₀ = amount(θ, η, p)` from its compiled program, decayed by the closed-form kernel from
-/// the latest of `t = 0` and the resets before each observation, added to `preds` — before
+/// the latest of the first record and the resets before each observation ([`init_laid_down_at`]), added to `preds` — before
 /// any scaling, as production adds them. `amount` is the PK-slot vector the amounts read; `decay[j]` the
 /// one observation `j` decays with (`None`: `amount`'s, the non-IOV convention). `None`
 /// when an init has no compiled amount program.
@@ -1268,8 +1280,9 @@ pub(crate) fn add_closed_form_init_g<T: crate::sens::num::vm::VmNum>(
         if !a0.br_abs_lt(f64::INFINITY) {
             continue;
         }
+        let t_first = crate::ode::predictions::subject_integration_start(subject);
         for (j, &t) in subject.obs_times.iter().enumerate() {
-            let origin = reset_floor_at(subject, t).max(0.0);
+            let origin = init_laid_down_at(subject, t_first, t);
             if t < origin {
                 continue;
             }
