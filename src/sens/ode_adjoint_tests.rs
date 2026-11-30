@@ -1287,12 +1287,17 @@ fn ode_jumping_moving_switch_hessian_matches_fd_of_the_gradient() {
     let (vs_fd, _) = hessian_gaps_for(&model, &s, Objective::Focei);
     assert!(vs_fd < 1e-6, "FOCEI Hessian vs FD of the gradient {vs_fd:.2e}");
     // Laplace's exact anchor reads `∂²f/∂η²` in the objective, so its Hessian reads one order
-    // more of the jump than FOCEI's: measured 6.4e-8 with four chord steps, 6.6e-7 with three
-    // (which FOCEI's above does not see), so the bound pins the fourth.
+    // more of the jump than FOCEI's, and the bound pins the fourth chord step, which FOCEI's
+    // above does not see. It is read at reltol 1e-13 (#3167): at 1e-12 the integration's own
+    // noise sets a floor that moves with the host (6.4e-8, 2.1e-7 and 3.4e-7 on three Linux
+    // x86_64 hosts, the last past the old 3e-7 bound) within 2-3x of the three-step mutant.
+    // Measured on Linux x86_64 (AMD Zen 4, glibc 2.44): 3.5e-8 with four chord steps, 6.55e-7
+    // with three (unchanged from 1e-12); 2e-7 is 5.7x the first and 3.3x under the second.
+    let (tight, ts) = moving_jump_fixture_at(3.0, 1e-13, 1e-15);
     let laplace = Objective::Agq { n_agq: 1, exact: true };
-    let (vs_fd, _) = hessian_gaps_for(&model, &s, laplace);
+    let (vs_fd, _) = hessian_gaps_for(&tight, &ts, laplace);
     eprintln!("jumping switch, Laplace Hessian {vs_fd:.3e}");
-    assert!(vs_fd < 3e-7, "Laplace Hessian vs FD of the gradient {vs_fd:.2e}");
+    assert!(vs_fd < 2e-7, "Laplace Hessian vs FD of the gradient {vs_fd:.2e}");
 }
 
 /// #2124: the static dual walk (`integrate_g`) reads a record one ULP before a co-timed
