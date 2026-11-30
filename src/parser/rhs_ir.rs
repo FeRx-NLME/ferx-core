@@ -348,12 +348,14 @@ impl Func {
     fn k(&mut self, c: f64) -> V {
         self.push(Inst::Const(c.to_bits()))
     }
-    /// `∂(xʸ)/∂x = y·x^(y−1)`, and `0` at a zero base: the forward duals' convention at `x = 0`
-    /// (`DualT::pow`, `Dual2::powd`, the lane `pow` above), which [`tangent`] and [`reverse`]
-    /// must share. Taken literally, `0.56·0^(−0.44)` is `inf`, and `inf` times a zero tangent is
-    /// `NaN`: a Rosenbrock `J` with a `NaN` entry leaves `W` singular at every step size, so
-    /// a Hill term below 1 on a concentration that starts at zero never took a stiff step
-    /// (#3158). The power runs on `1` at the zero base, so the discarded arm stays finite.
+    /// `∂(xʸ)/∂x = y·x^(y−1)`; at a zero base, `1` for `y = 1` (`x¹` is `x`) and `0` for every
+    /// other exponent: the forward duals' convention at `x = 0` (`DualT::pow`, `Dual2::powd`,
+    /// `Taylor::pow`, the lane `pow` above), which [`tangent`] and [`reverse`] must share. Taken
+    /// literally, `0.56·0^(−0.44)` is `inf`, and `inf` times a zero tangent is `NaN`: a
+    /// Rosenbrock `J` with a `NaN` entry leaves `W` singular at every step size, so a Hill term
+    /// below 1 on a concentration that starts at zero never took a stiff step (#3158). The power
+    /// runs on `1` at the zero base, so the discarded arm stays finite, and there `y·1^(y−1)`
+    /// is already the `1` that `y = 1` keeps.
     fn powf_base_slope(&mut self, x: V, y: V) -> V {
         let (z, one) = (self.k(0.0), self.k(1.0));
         let at0 = self.push(Inst::Cmp(Cc::Eq, x, z));
@@ -361,7 +363,9 @@ impl Func {
         let ym1 = self.push(Inst::Sub(y, one));
         let p = self.push(Inst::Powf(xs, ym1));
         let d = self.push(Inst::Mul(y, p));
-        self.push(Inst::Select(at0, z, d))
+        let not_linear = self.push(Inst::Cmp(Cc::Ne, y, one));
+        let flat = self.push(Inst::And(at0, not_linear));
+        self.push(Inst::Select(flat, z, d))
     }
 
     /// This function as a kernel keeps it to run and lower: its instructions at their length,
@@ -887,7 +891,8 @@ impl<'a> Lower<'a> {
     }
     /// the forward dual's `pow`: a constant exponent (no tangent) is `powf` lifted with
     /// `h1 = n·powf(a, n − 1)` and `h2 = n·(n − 1)·powf(a, n − 2)` (the constant `powf(a,
-    /// n)` at `a = 0`); otherwise `exp(e · ln a)`.
+    /// n)` at `a = 0`, except `n = 1`, which stays the lifted `a`: `x¹` is `x`, #3158);
+    /// otherwise `exp(e · ln a)`.
     ///
     /// Every arm is computed and the selects keep one, so an arm a select discards runs on
     /// a safe operand (`1`) instead: the kept arm's values are unchanged, and the discarded
@@ -930,7 +935,9 @@ impl<'a> Lower<'a> {
         a_l[0] = al;
         let lifted = self.unary(&a_l, pv, h1, h2);
         let flat = self.constant(pv);
-        let const_exp = self.select(a_zero, &flat, &lifted);
+        let not_linear = self.ins(Inst::Cmp(Cc::Ne, n, one));
+        let flat_at = self.ins(Inst::And(a_zero, not_linear));
+        let const_exp = self.select(flat_at, &flat, &lifted);
         let Some(cond) = all_zero else {
             return const_exp;
         };
