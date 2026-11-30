@@ -2346,7 +2346,8 @@ fn overflowing_tte(overflow: bool) -> (CompiledModel, Population) {
 /// Laplace one.** Subject 3 of a TTE-only population has an overflowing hazard. Before
 /// #2267 it was named "every IPRED and PRED finite", which it meets trivially: it has
 /// no Gaussian prediction. Now the sentence names the TTE term at its sentinel, under
-/// Laplace too, whose contributions are its own terms (#3149). The control (`Z = 0`) pins that
+/// Laplace too, whose contributions are its own terms (#3149) and which lists that
+/// quadrature term first (#3195). The control (`Z = 0`) pins that
 /// the naming is caused by the overflow and that a healthy fit stays silent.
 ///
 /// Mutation (run): pass a scorer returning no term in `fit_inner` → the "failed
@@ -2366,11 +2367,21 @@ fn an_overflowing_hazard_names_its_time_to_event_term() {
         };
         fit(&model, &pop, &model.default_params, &opts).expect("fit")
     };
-    let subject_3 = "3 (contribution 2e20, no Gaussian observation, failed term: \
-                     time-to-event on CMT 2 = 1e20).";
-    for (method, tail) in
-        [(EstimationMethod::FoceI, String::new()), (EstimationMethod::Laplace, String::new())]
-    {
+    let tte = serde_json::json!({"term": "time-to-event on CMT 2", "nll": 1e20});
+    // Under Laplace the subject's own quadrature term is listed first (#3195).
+    let quadrature = serde_json::json!({"term": "quadrature marginal (n_agq = 1)", "nll": 1e20});
+    for (method, clause, failed) in [
+        (
+            EstimationMethod::FoceI,
+            "failed term: time-to-event on CMT 2 = 1e20",
+            serde_json::json!([tte.clone()]),
+        ),
+        (
+            EstimationMethod::Laplace,
+            "failed terms: quadrature marginal (n_agq = 1) = 1e20, time-to-event on CMT 2 = 1e20",
+            serde_json::json!([quadrature, tte.clone()]),
+        ),
+    ] {
         let control = run(method, false);
         assert!(
             crate::estimation::outer_optimizer::ofv_is_valid(control.ofv),
@@ -2387,14 +2398,10 @@ fn an_overflowing_hazard_names_its_time_to_event_term() {
         let (message, subjects) = named_subjects(&result);
         let want = format!(
             " 1 of 30 subjects have an objective contribution that is itself unusable: \
-             {subject_3}{tail}"
+             3 (contribution 2e20, no Gaussian observation, {clause})."
         );
         assert!(message.ends_with(&want), "{method:?}: {message}");
-        assert_eq!(
-            subjects[0]["failed_terms"],
-            serde_json::json!([{"term": "time-to-event on CMT 2", "nll": 1e20}]),
-            "{method:?}"
-        );
+        assert_eq!(subjects[0]["failed_terms"], failed, "{method:?}");
     }
 }
 
