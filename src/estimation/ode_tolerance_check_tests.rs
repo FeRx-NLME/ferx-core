@@ -464,8 +464,9 @@ fn an_estimating_laplace_stage_is_checked_under_its_own_stage_options() {
 
 /// #2994 review r3: the counters cover every integration that forms the re-scored objective,
 /// not a prediction at the mode. Each AGQ node integrates the subject again, so the same
-/// re-score counts more accepted steps at 3 nodes than at 1; a mode-only sweep counts the
-/// same at both. And the per-subject score is `pop_nll_opts`' objective at the re-found modes.
+/// re-score counts more accepted steps at 5 nodes than at 3 (the same inner solve, #3167); a
+/// mode-only sweep counts the same at both. And the per-subject score is `pop_nll_opts`'
+/// objective at the re-found modes.
 #[test]
 fn the_rescore_counts_the_integrations_behind_every_term() {
     let prep = mm_iv();
@@ -479,14 +480,20 @@ fn the_rescore_counts_the_integrations_behind_every_term() {
         rescore_counted(model, &prep.population, params, &etas, &kappas, &opts)
     };
     let (ofv1, ebe1, one) = at(1);
-    let (_, _, three) = at(3);
     assert_eq!(ebe1.n_start_rejected, 0);
     assert!(one.accepted_steps > 0, "integrations were counted");
+    // Three nodes against five, not against one: the inner solve's Hessian seed is the exact one
+    // at one node and Gauss-Newton at two or more, so the EBE solve, which is most of a re-score
+    // from a zero start, is a different search at 1 and 3 nodes (1053 against 234 steps for one
+    // subject on a Xeon Platinum 8488C, which put 3 nodes 10 steps *under* 1 there, #3167). At 3
+    // and 5 it is the same solve, so only the nodes differ: 5941 and 8021 steps there.
+    let (_, _, three) = at(3);
+    let (_, _, five) = at(5);
     assert!(
-        three.accepted_steps > one.accepted_steps,
-        "AGQ nodes integrate: {} at 3 nodes vs {} at 1",
-        three.accepted_steps,
-        one.accepted_steps
+        five.accepted_steps > three.accepted_steps,
+        "AGQ nodes integrate: {} at 5 nodes vs {} at 3",
+        five.accepted_steps,
+        three.accepted_steps
     );
 
     let opts = FitOptions { method: EstimationMethod::Laplace, ..FitOptions::default() };
