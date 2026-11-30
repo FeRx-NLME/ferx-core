@@ -42,12 +42,16 @@ realization, so ferx must match the GLMM, not the data-generating values (the fr
 | Poisson-LN GLMM (exact MLE) | 0.14062 | 0.16455 | — |
 | **NONMEM** LAPLACE (`nonmem.ctl`) | **0.140618** (SE 0.01274) | **0.164496** (SE 0.07283) | **1748.493** |
 | **ferx FOCEI** | **0.14062** (SE 0.01098) | **0.164714** (SE 0.07468) | **1748.493** |
-| **ferx SAEM** (seed 31) | 0.14033 (SE 0.01101) | 0.169931 (SE 0.07532) | 1748.498 |
+| **ferx SAEM** (seed 31) | 0.14141 (SE 0.01097) | 0.123552 (SE 0.07498) | 1748.872 |
+| ferx SAEM, seeds 1–20 (range) | 0.1331–0.1551 | 0.1078–0.1848 | 1748.50–1750.37 |
 | data-generating | 0.15000 | 0.09000 | — |
 
 ferx FOCEI reproduces **NONMEM LAPLACE to 4–5 significant figures on every parameter and
 the OFV to the decimal** (1748.493), and both land on the exact Poisson-LN GLMM MLE. ferx
-SAEM agrees within its stochastic tolerance.
+SAEM is stochastic: with this chain length (400 + 200 iterations) its `omega^2` moves by
+±0.04 from seed to seed, so one seed's value is a draw, not an anchor. The seed-31 row is
+one draw; the seeds 1–20 row is the spread (ferx v0.5.0, `3e3c1be7d`; SAEM OFV column is
+the FOCE/Laplace diagnostic OFV at the estimates). Rerun both after any SAEM change.
 
 ## Notes
 
@@ -70,6 +74,8 @@ SAEM agrees within its stochastic tolerance.
 Rscript simulate.R                 # regenerate rtte_exp.csv (seed 31)
 Rscript count_equivalence.R        # exact fixed + mixed anchors (base R + lme4)
 ferx rtte_exp_fixed.ferx --data rtte_exp.csv   # ferx fixed-effects  -> 0.15250
-ferx rtte_exp.ferx       --data rtte_exp.csv   # ferx SAEM mixed fit
+ferx rtte_exp.ferx       --data rtte_exp.csv   # ferx SAEM mixed fit (seed 31)
+# seed spread: rerun with saem_seed = 1..20 in [fit_options]
+# both need a CLI built with: cargo build --release -p ferx-cli --features ferx-core/survival
 # NONMEM (Docker): nmfe76 nonmem.ctl nonmem.lst
 ```
