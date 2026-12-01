@@ -353,3 +353,23 @@ fn check_model_data_carries_it() {
         }
     }
 }
+
+/// `ferx check` **with** `--data` reports the refusal exactly once: the model-only pass and
+/// `check_model_data` (#1926) both produce it, and the data pass drops its copy. Mutation —
+/// remove that filter and this sees two hits.
+#[test]
+fn ferx_check_with_data_reports_the_refusal_once() {
+    let mut f = tempfile::Builder::new().suffix(".ferx").tempfile().expect("create temp model");
+    f.write_all(MODEL.replace("CL_EXPR", TIME_CL).as_bytes()).expect("write temp model");
+    let mut d = tempfile::Builder::new().suffix(".csv").tempfile().expect("create temp csv");
+    d.write_all(DATA.as_bytes()).expect("write temp csv");
+    let report = validate_model_file(
+        f.path().to_str().expect("utf-8 path"),
+        Some(d.path().to_str().expect("utf-8 path")),
+    );
+    let hits: Vec<_> =
+        report.diagnostics.iter().filter(|d| d.code == "E_ENDPOINT_TIME_DEPENDENT_PK").collect();
+    assert!(!report.valid, "{:?}", report.diagnostics);
+    assert_eq!(hits.len(), 1, "{:?}", report.diagnostics);
+    assert_is_the_1918_refusal("ferx check --data", &hits[0].message);
+}

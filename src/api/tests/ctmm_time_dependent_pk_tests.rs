@@ -86,11 +86,10 @@ fn a_time_dependent_disposition_on_a_drug_driven_ctmm_is_refused() {
     assert_message_is_well_formed("the RHS refusal", &msg);
     for want in [
         "[markov_model] on CMT=5",
-        "reads model states solved with the individual parameters frozen at their TIME=0 \
-         values",
+        "generator reads model states",
         "`CL` reads the `TIME` built-in and the [odes] RHS reads it",
         "not yet supported (#1918)",
-        "the CTMM pass keeps the TIME=0 value",
+        "no reference has validated that pass under one",
         "Hold `CL` constant in TIME for now",
     ] {
         assert!(msg.contains(want), "missing {want:?} in: {msg}");
@@ -179,9 +178,6 @@ fn a_time_free_drug_driven_ctmm_is_not_refused() {
 #[test]
 fn the_diagnostic_is_coded_on_the_markov_model_block() {
     let model = ctmm_model(TIME_CL_IP, PLAIN_ODES, CENTRAL_DRIVER);
-    // The hazard check's wrapper — which `predict()` / `simulate()` also call — stays
-    // silent: those entry points never run the frozen CTMM solve (round-1 review).
-    assert!(check_survival_time_dependent_pk_diags(&model).is_empty());
     let diags = check_ctmm_time_dependent_pk_diags(&model);
     assert_eq!(diags.len(), 1, "{diags:?}");
     assert_eq!(diags[0].code, "E_ENDPOINT_TIME_DEPENDENT_PK");

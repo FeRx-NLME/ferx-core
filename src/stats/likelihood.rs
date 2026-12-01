@@ -35,8 +35,8 @@ pub(crate) fn m3_logcdf(limit: f64, f: f64, sd: f64, cens: i8) -> f64 {
 ///
 /// This and the other public `individual_nll*` entries are hot-path kernels: they check
 /// neither the model nor the data. A model `fit()` would refuse (a survival hazard that
-/// reads a time-varying covariate, #741, or a `TIME`-dependent disposition under an
-/// ODE-accumulated hazard, #1853) is scored here with its frozen snapshot, silently. Run
+/// reads a time-varying covariate, #741, or a `TIME`-dependent disposition under a
+/// drug-driven CTMM generator, #1918) is scored here silently. Run
 /// [`crate::api::check_model_data`] once, and stop on its first error, before calling these
 /// (#1926).
 pub fn individual_nll(

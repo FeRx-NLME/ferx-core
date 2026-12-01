@@ -249,17 +249,20 @@ no closed form once `Q` varies within the gap), scoring the same
 `transition` line. This requires an ODE (`[odes]`) model; the occupancy integration uses the
 model's ODE tolerance (`TOL`).
 
-The `[odes]` solve behind a drug-driven intensity runs under the individual parameters
-evaluated once, at `TIME = 0` (dose quantities — `F`, `ALAG`, `D{n}`, absorption — are read
-at each dose record). So an `[individual_parameters]` value that reads `TIME` and reaches a
-state the intensities read — through the `[odes]` right-hand side or an `init(...)` seed —
-would be frozen there while the Gaussian predictions read it at every record. `fit()`,
-`ferx check`, `run_covariance()` and `run_sir()` refuse such a model with `E_ENDPOINT_TIME_DEPENDENT_PK`, naming the parameter
+The `[odes]` solve behind a drug-driven intensity reads `$PK` per record, as the Gaussian
+predictions and a drug-driven hazard do
+([#1920](https://github.com/FeRx-NLME/ferx-core/issues/1920)); dose quantities — `F`, `ALAG`,
+`D{n}`, absorption — at each dose record. An `[individual_parameters]` value that reads `TIME`
+and reaches a state the intensities read — through the `[odes]` right-hand side or an
+`init(...)` seed — is nevertheless still refused, since no reference has been compared against
+this endpoint under one: `fit()`, `ferx check`, `run_covariance()` and `run_sir()` refuse such a
+model with `E_ENDPOINT_TIME_DEPENDENT_PK`, naming the parameter
 ([#1918](https://github.com/FeRx-NLME/ferx-core/issues/1918)); a `TIME`-dependent parameter
 the intensities' states do not depend on, and a time-homogeneous CTMM, are unaffected.
 
-The same solve reads the **baseline** covariate snapshot, so a covariate that is
-time-varying in the data and reaches such a parameter — `CL = TVCL * (WT / 70)`, with `WT`
+The same holds on the covariate axis (the state rows themselves carry no per-row snapshot and
+read the **baseline** one), so a covariate that is time-varying in the data and reaches such a
+parameter — `CL = TVCL * (WT / 70)`, with `WT`
 changing within a subject — is refused the same way, with `E_ENDPOINT_TV_COVARIATE` on
 `[markov_model]`, naming the covariate and the parameter
 ([#1854](https://github.com/FeRx-NLME/ferx-core/issues/1854)), although no intensity names

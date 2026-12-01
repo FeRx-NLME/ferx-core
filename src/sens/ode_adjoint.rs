@@ -3237,11 +3237,14 @@ pub(crate) fn ode_hazard_walk_in_scope(model: &CompiledModel, subject: &Subject)
         && (static_hazard_walk(model, subject) || event_walk_subject_supported(model, subject))
 }
 
-/// Whether the hazard solve takes the static walk: no steady state and the static walk's
+/// Whether the hazard solve takes the static walk: no steady state, one `$PK` snapshot for
+/// every record (the static walk has no per-record disposition, #1920) and the static walk's
 /// scope. Anything else takes the event-driven walk.
 #[cfg(feature = "survival")]
 fn static_hazard_walk(model: &CompiledModel, subject: &Subject) -> bool {
-    !subject.has_ss_doses() && static_walk_subject_supported(model, subject)
+    !subject.has_ss_doses()
+        && !crate::pk::subject_needs_per_event_pk(model, subject)
+        && static_walk_subject_supported(model, subject)
 }
 
 /// `H(t) = u[chz_state]` and `h(t) = u̇[chz_state]` at `times` from a solve saved there
@@ -3267,7 +3270,7 @@ pub(crate) fn cumhaz_hazard_from_states<T: VmNum>(
         super::eval_rhs_anchored::<T>(
             program,
             st,
-            &solved.params,
+            solved.params_at(t),
             T::from_f64(t),
             solved.first_dose_time,
             tad_anchor_g(&subject.doses, &solved.dose_lags, t),
@@ -3325,25 +3328,40 @@ fn tad_anchor_g<T: VmNum>(doses: &[crate::types::DoseEvent], lags: &[T], t: f64)
     })
 }
 
-/// [`ode_states_at_g`]'s result: the ODE state at each requested time, with the parameter
-/// vector (the disposition) and first-dose time the solve ran under, and each dose's lag
-/// (empty without one).
+/// [`ode_states_at_g`]'s result: the ODE state at each requested time, with the disposition
+/// and first-dose time the solve ran under, and each dose's lag (empty without one).
 #[cfg(feature = "survival")]
 pub(crate) struct DualStates<T> {
     pub(crate) states: Vec<Vec<T>>,
-    pub(crate) params: Vec<T>,
+    /// The one disposition, or, with `records`, the `TIME = 0` snapshot nothing reads.
+    params: Vec<T>,
+    /// The per-record dispositions (#1920), when the subject's records differ.
+    records: Option<crate::dosing::GoverningRecords<Vec<T>>>,
     pub(crate) first_dose_time: f64,
     pub(crate) dose_lags: Vec<T>,
 }
 
+#[cfg(feature = "survival")]
+impl<T> DualStates<T> {
+    /// The disposition the interval ending at `t` ran under.
+    fn params_at(&self, t: f64) -> &[T] {
+        self.records.as_ref().map_or(&self.params[..], |r| &r.at(t)[..])
+    }
+}
+
 /// The subject's ODE state at `times` (sorted, non-decreasing) on any VM number type — what a
 /// state-driven endpoint (an ODE-accumulated hazard, a drug-driven CTMM intensity) reads —
-/// solved as production's single-pass hazard solve (`survival::ode_cumhaz_hazard`) solves it:
-/// one disposition snapshot, `$PK` at `TIME = 0` (#610), with every dose quantity (kernel, lag,
-/// `F`, modeled `D`/`R`, the steady-state run-in) read at its own dose record (#1575). The
-/// static dual walk (`integrate_g`) serves the subjects in its scope, where the two readings
-/// coincide; the event-driven walk (`integrate_tvcov_g`, every segment on the disposition)
-/// every other. `None` outside both, or on a non-finite state.
+/// solved as production's state pass (`survival::EndpointStatePk`) solves it: every dose
+/// quantity (kernel, lag, `F`, modeled `D`/`R`, the steady-state run-in) read at its own dose
+/// record (#1575), and the disposition and `init()` per record (#1920), or at the one
+/// `TIME = 0` snapshot for a subject whose records share it.
+///
+/// The static dual walk (`integrate_g`) serves the one-snapshot subjects in its scope; the
+/// event-driven walk (`integrate_tvcov_g`) every other. A per-record subject's save times are
+/// merged with its record times, each taking the snapshot of the record governing it
+/// (`dosing::GoverningRecords`): the walk reads every save time as a record, so a save time
+/// that is not one then subdivides its record's interval, as a non-record break does. `None`
+/// outside both walks, or on a non-finite state.
 #[cfg(feature = "survival")]
 pub(crate) fn ode_states_at_g<T: VmNum>(
     model: &CompiledModel, subject: &Subject, theta: &[T], eta: &[T], times: &[f64],
@@ -3374,6 +3392,8 @@ pub(crate) fn ode_states_at_g<T: VmNum>(
     let init =
         super::init_seed::<T>(ode, &params).unwrap_or_else(|| vec![T::from_f64(0.0); ode.n_states]);
     let first_dose_time = subject.doses.iter().map(|d| d.time).fold(f64::INFINITY, f64::min);
+    let per_record = crate::pk::subject_needs_per_event_pk(model, subject);
+    let mut records = None;
     let (states, dose_lags) = if static_hazard_walk(model, subject) {
         if params[crate::types::PK_IDX_LAGTIME]
             .abs()
@@ -3402,7 +3422,7 @@ pub(crate) fn ode_states_at_g<T: VmNum>(
         (states, Vec::new())
     } else {
         let uses_time = crate::parser::model_parser::compiled_model_uses_time_builtin(model);
-        let (pk_at_dose, ..) =
+        let (pk_at_dose, pk_at_obs, pk_at_pk_only, pk_at_reset) =
             seed_tvcov_snapshots::<T>(model, subject, uses_time, |cov, time| {
                 let _time_guard =
                     crate::parser::model_parser::ModelTimeGuard::enter_if(uses_time, time);
@@ -3428,25 +3448,61 @@ pub(crate) fn ode_states_at_g<T: VmNum>(
             .zip(&pk_at_dose)
             .map(|(d, p)| p[super::f_bio_slot(ode, d.cmt_raw())])
             .collect();
-        let same = |n: usize| vec![params.clone(); n];
-        let states = integrate_tvcov_g::<T>(
-            program,
-            ode,
-            ode.n_states,
-            subject,
-            times,
-            &pk_at_dose,
-            &same(times.len()),
-            &same(subject.pk_only_times.len()),
-            &same(subject.reset_times.len()),
-            &f_bio,
-            &init,
-            first_dose_time,
-            &lag_slot,
-            &modeled_slot,
-            &ode.effective_solver_opts(),
-            Some(&params),
-        );
+        let walk = |obs_times: &[f64],
+                    pk_at_obs: &[Vec<T>],
+                    pk_at_pk_only: &[Vec<T>],
+                    pk_at_reset: &[Vec<T>],
+                    init: &[T],
+                    disposition: Option<&[T]>| {
+            integrate_tvcov_g::<T>(
+                program,
+                ode,
+                ode.n_states,
+                subject,
+                obs_times,
+                &pk_at_dose,
+                pk_at_obs,
+                pk_at_pk_only,
+                pk_at_reset,
+                &f_bio,
+                init,
+                first_dose_time,
+                &lag_slot,
+                &modeled_slot,
+                &ode.effective_solver_opts(),
+                disposition,
+            )
+        };
+        let states = if per_record {
+            use crate::dosing::FirstRecord;
+            let at = |r: FirstRecord| match r {
+                FirstRecord::Dose(k) => &pk_at_dose[k],
+                FirstRecord::PkOnly(m) => &pk_at_pk_only[m],
+                FirstRecord::Obs(j) => &pk_at_obs[j],
+            };
+            let first =
+                crate::dosing::first_record(subject, subject.doses.len()).map_or(&params, at);
+            let init = super::init_seed::<T>(ode, first)
+                .unwrap_or_else(|| vec![T::from_f64(0.0); ode.n_states]);
+            let recs = crate::dosing::GoverningRecords::new(subject, |r| at(r).clone())?;
+            let mut merged: Vec<f64> = times.iter().chain(recs.times()).copied().collect();
+            crate::survival::sort_dedup(&mut merged);
+            let merged_pk: Vec<Vec<T>> = merged.iter().map(|&t| recs.at(t).clone()).collect();
+            let all = walk(&merged, &merged_pk, &pk_at_pk_only, &pk_at_reset, &init, None);
+            records = Some(recs);
+            let at = |t: f64| merged.binary_search_by(|x| x.total_cmp(&t)).ok();
+            times.iter().map(|&t| at(t).and_then(|i| all.get(i).cloned())).collect::<Option<_>>()?
+        } else {
+            let same = |n: usize| vec![params.clone(); n];
+            walk(
+                times,
+                &same(times.len()),
+                &same(subject.pk_only_times.len()),
+                &same(subject.reset_times.len()),
+                &init,
+                Some(&params),
+            )
+        };
         let lags = lag_slot.iter().zip(&pk_at_dose).map(|(&s, p)| p[s]).collect();
         (states, lags)
     };
@@ -3454,7 +3510,7 @@ pub(crate) fn ode_states_at_g<T: VmNum>(
     // at or before each segment, so a hazard reading it before the first dose integrates a
     // `NaN` the value path (anchored at the first arrival) does not.
     (states.len() == times.len() && states.iter().flatten().all(|v| v.br_abs_lt(f64::INFINITY)))
-        .then_some(DualStates { states, params, first_dose_time, dose_lags })
+        .then_some(DualStates { states, params, records, first_dose_time, dose_lags })
 }
 
 /// The fixed-η data objective `½·data_l` — `−log p(y | f(θ, η))` up to its constant, the
