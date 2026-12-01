@@ -2655,31 +2655,35 @@ mod tests {
         });
     }
 
-    /// #3098: a probe missing only at a floor the gate grew to. The τ and τ/100 differences at
-    /// floors 1e-4 and 1e-3 agree bit for bit (each solve stops where the other does), which
-    /// resolves nothing, so the gate grows to 1e-2, whose + probe is past the wall, and on
-    /// to the cap with every larger + probe missing too. It keeps floor 1e-3's τ/100
-    /// difference, and the forced-FD score keeps it as well: the miss is not at the first
-    /// step. Mutation: `first_step` reading true everywhere fails "a grown-floor miss declined".
+    /// #3098: a probe missing only at a floor the gate grew to. The wall sits between the first
+    /// step (floor 1e-4) and floor 1e-3's. At the first step the τ/100 difference's numerator
+    /// is below the noise guard (`|f₊ − f₋| ≈ 1.5e-8` against `√ε·|f| ≈ 1.6e-6`), so the gate
+    /// cannot accept there on any platform and grows to 1e-3, whose + probe is past the wall,
+    /// then to the cap with every larger + probe missing too. No floor after the first has a
+    /// τ/100 difference to compare with it, so it keeps the first step's, and the forced-FD
+    /// score keeps it as well: the miss is not at the first step. (An earlier version put the
+    /// wall at floor 1e-2 and leaned on floor 1e-3's τ and τ/100 solves stopping at the same
+    /// iterate, which held on macOS and not on Linux.) Mutation: `first_step` reading true
+    /// everywhere fails "a grown-floor miss declined".
     #[test]
     fn an_agq_fd_score_missing_only_at_a_grown_floor_keeps_the_smaller_floor() {
-        with_walled_beta(1e-4 + 5e-7, 200, |context, subject, eta, x| {
+        use crate::estimation::fd_resolution::NOISE_GUARD;
+        with_walled_beta(1e-4 + 5e-8, 200, |context, subject, eta, x| {
             let warm = eta.as_slice();
             let at =
                 |d: f64, tight: bool| context.reconverged_nll(subject, &beta_at(x, d), warm, tight);
-            let (h1, h2) = (beta_step(x, 1e-3), beta_step(x, 1e-2));
-            assert!(h1 < 5e-7 && h2 > 5e-7, "fixture: the wall sits between {h1:e} and {h2:e}");
-            assert_eq!(at(h2, false), None, "fixture: floor 1e-2's + probe is missing");
-            for floor in [1e-4, 1e-3] {
-                let h = beta_step(x, floor);
-                assert_eq!(
-                    (at(h, false), at(-h, false)),
-                    (at(h, true), at(-h, true)),
-                    "fixture: floor {floor:e} resolves nothing, so the gate grows past it"
-                );
-            }
-            let (fp, fm) = (at(h1, true).expect("+"), at(-h1, true).expect("−"));
-            let (xp, xm) = (x[WALLED_BETA] + h1, x[WALLED_BETA] - h1);
+            let (h0, h1) = (beta_step(x, 1e-4), beta_step(x, 1e-3));
+            assert!(h0 < 5e-8 && h1 > 5e-8, "fixture: the wall sits between {h0:e} and {h1:e}");
+            assert_eq!(at(h1, false), None, "fixture: floor 1e-3's + probe is missing");
+            assert!(at(h0, false).is_some(), "fixture: the first step's + probe is not");
+            let (fp, fm) = (at(h0, true).expect("+"), at(-h0, true).expect("−"));
+            let guard = NOISE_GUARD * f64::EPSILON.sqrt() * fp.abs().max(fm.abs());
+            assert!(
+                (fp - fm).abs() < guard,
+                "fixture: the first step could be accepted ({:e} vs guard {guard:e})",
+                (fp - fm).abs()
+            );
+            let (xp, xm) = (x[WALLED_BETA] + h0, x[WALLED_BETA] - h0);
             let kept = (fp - fm) / (xp - xm);
             assert!(kept.is_finite() && kept != 0.0, "fixture: {kept}");
             let g = context.score(subject, warm, &[]).expect("a grown-floor miss declined");
