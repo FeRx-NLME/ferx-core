@@ -37190,3 +37190,50 @@ fn a_readout_mirror_is_not_a_use_of_the_eta() {
     );
     assert_eq!(model.random_effect_signs[0], Some(-1));
 }
+
+/// #3342: `has_structural_model` is false exactly for the endpoint-only models,
+/// whose `pk_model` is a placeholder, and true for analytical PK, ODE,
+/// compartment-free and PK-driven TTE models.
+#[test]
+fn has_structural_model_is_false_only_without_a_structural_model() {
+    let parse = |name: &str, src: &str| {
+        parse_model_string(src).unwrap_or_else(|e| panic!("{name} should parse: {e}"))
+    };
+    #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
+    let mut with: Vec<(&str, &str)> = vec![
+        ("warfarin", include_str!("../../examples/warfarin.ferx")),
+        ("warfarin_ode", include_str!("../../examples/warfarin_ode.ferx")),
+    ];
+    #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
+    let mut without: Vec<(&str, &str)> = Vec::new();
+    #[cfg(feature = "survival")]
+    {
+        // A TTE with an analytical PK structure (#3342: ferx-r keeps its PK label) and
+        // a joint PK-TTE on ODEs.
+        with.push(("tte_exponential", include_str!("../../examples/tte_exponential.ferx")));
+        with.push(("pktte_joint", include_str!("../../examples/pktte_joint.ferx")));
+        without.push(("binary_logistic", include_str!("../../examples/binary_logistic.ferx")));
+        without.push(("tte_weibull", include_str!("../../examples/tte_weibull.ferx")));
+        without.push(("rtte_exponential", include_str!("../../examples/rtte_exponential.ferx")));
+        without.push(("count_pois", include_str!("../../nonmem_anchor/count_pois.ferx")));
+    }
+    #[cfg(feature = "markov")]
+    {
+        with.push(("ctmm_pd_2state", include_str!("../../examples/ctmm_pd_2state.ferx")));
+        without.push(("ctmm_2state", include_str!("../../examples/ctmm_2state.ferx")));
+        without.push(("dtmm_2state", include_str!("../../examples/dtmm_2state.ferx")));
+    }
+    for (name, src) in with {
+        assert!(parse(name, src).has_structural_model(), "{name} declares a structural model");
+    }
+    for (name, src) in without {
+        let model = parse(name, src);
+        assert!(!model.has_structural_model(), "{name} has no structural model");
+        assert!(!model.is_ode_based() && !model.is_algebraic(), "{name}");
+    }
+    let algebraic =
+        parse("algebraic", &algebraic_model_str("  y = E0 - EMAX * TIME / (ET50 + TIME)\n"));
+    assert!(algebraic.is_algebraic() && algebraic.has_structural_model());
+    // A hand-built model always carries a real `pk_model`.
+    assert!(!IndivParamPartials::empty().endpoint_only);
+}

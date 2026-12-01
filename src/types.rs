@@ -5843,6 +5843,19 @@ impl CompiledModel {
             && self.analytic_readout.as_ref().is_some_and(|ar| ar.state_names.is_empty())
     }
 
+    /// True unless the model declares no structural model at all (#3342).
+    ///
+    /// An endpoint-only model (binary, count, CTMM, DTMM, or a TTE/RTTE whose hazard
+    /// reads no PK) has no `[structural_model]` block, and its
+    /// [`pk_model`](Self::pk_model) is a placeholder that must never be dispatched on
+    /// or reported. Analytical PK, ODE and compartment-free
+    /// ([`is_algebraic`](Self::is_algebraic)) models, including a TTE/RTTE whose
+    /// hazard is driven by a declared PK structure, return `true`. Hand-built models
+    /// return `true`.
+    pub fn has_structural_model(&self) -> bool {
+        !self.indiv_param_partials.endpoint_only
+    }
+
     /// The model that should actually serve `subject`'s predictions / sensitivities.
     ///
     /// For a closed-form absorption model (transit `one_cpt_transit` / `two_cpt_transit`, or
