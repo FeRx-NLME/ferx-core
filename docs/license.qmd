@@ -24,8 +24,7 @@ are MIT: they call Pharmpy as a program and contain none of its code.
 ### Why ferx-search is LGPL
 
 The search tools follow the behaviour of
-[Pharmpy](https://github.com/pharmpy/pharmpy) (LGPL-3.0-or-later), and parts of
-them were written with its source as a reference. The crate's
+[Pharmpy](https://github.com/pharmpy/pharmpy) (LGPL-3.0-or-later). The crate's
 `NOTICE` records this. The LGPL version 3 is a set of additional permissions on
 top of the GNU GPL version 3, so the crate ships both texts.
 
