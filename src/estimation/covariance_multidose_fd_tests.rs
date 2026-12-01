@@ -139,22 +139,33 @@ fn multidose_lag_fd_covariance_gap_is_stencil_truncation() {
     let analytic = se(true, 1e-2);
     let fd_h = se(false, 1e-2);
     let fd_half = se(false, 5e-3);
+    let fd_small = se(false, 3e-3);
     // Richardson: the O(h²) term cancels in (4·SE(h/2) − SE(h)) / 3.
     let richardson: Vec<f64> =
         fd_half.iter().zip(&fd_h).map(|(a, b)| (4.0 * a - b) / 3.0).collect();
     let gap_h = worst(&fd_h, &analytic);
     let gap_half = worst(&fd_half, &analytic);
+    let gap_small = worst(&fd_small, &analytic);
     let gap_rich = worst(&richardson, &analytic);
     eprintln!(
-        "#1526: FD vs analytic at h = 1e-2 {gap_h:.3e}, h = 5e-3 {gap_half:.3e}, \
-         Richardson {gap_rich:.3e}\nanalytic {analytic:?}\nfd 1e-2  {fd_h:?}\nfd 5e-3  {fd_half:?}"
+        "#1526: FD vs analytic at h = 1e-2 {gap_h:.3e}, 5e-3 {gap_half:.3e}, 3e-3 \
+         {gap_small:.3e}, Richardson {gap_rich:.3e}\nanalytic {analytic:?}\nfd 1e-2  {fd_h:?}\n\
+         fd 5e-3  {fd_half:?}"
     );
-    // The gap at the default step is real (measured 5.08e-2).
+    // The claim: the FD route converges onto the analytic R-matrix, so the default-step gap is
+    // the stencil's truncation and the analytic SEs are right. Two independent checks.
+    //
+    // 1. At a step that balances truncation against EBE-reconvergence noise, FD matches the
+    //    analytic SEs (measured 4.31e-3; bound 2.3×). The `2e-1` FD bound #1526 asked to
+    //    tighten, on this fixture.
+    assert!(gap_small < 1e-2, "FD at h = 3e-3 vs analytic {gap_small:.3e}");
+    // 2. With the h² term removed by Richardson, FD lands on the analytic SEs (measured 8.8e-4;
+    //    bound 3.4×). A 2 % error in the analytic Hessian reads 1.03e-2 here.
+    assert!(gap_rich < 3e-3, "Richardson FD vs analytic {gap_rich:.3e}");
+    // Precondition for reading (2) as truncation: the default-step gap sits well above the
+    // ~2.5e-3 noise floor (measured 5.08e-2), and halving the step quarters it (measured ratio
+    // 4.22), so it is the h² term and not a bias that stays as h → 0.
     assert!(gap_h > 2.5e-2, "FD gap at the default step {gap_h:.3e}");
-    // Halving the step quarters it (measured ratio 4.22): truncation, not noise or a bias that
-    // stays as h → 0.
     let ratio = gap_h / gap_half;
     assert!((3.5..4.6).contains(&ratio), "gap ratio {ratio:.3}");
-    // With the h² term removed, FD lands on the analytic SEs (measured 8.8e-4; bound 3.4×).
-    assert!(gap_rich < 3e-3, "Richardson FD vs analytic {gap_rich:.3e}");
 }
