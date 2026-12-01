@@ -13938,6 +13938,49 @@ fn test_diffusion_block_fix_flag() {
     assert!(m.default_params.theta_fixed[idx], "DIFF_CENTRAL should be FIX");
 }
 
+/// `(index, lower, upper, fixed)` of `DIFF_CENTRAL` in a parsed diffusion model.
+fn diff_central_bounds(diffusion_lines: &str) -> (f64, f64, f64, bool) {
+    let parsed = parse_full_model(&minimal_ode_model_with_diffusion(diffusion_lines)).unwrap();
+    let p = &parsed.model.default_params;
+    let idx = parsed.model.theta_names.iter().position(|n| n == "DIFF_CENTRAL").unwrap();
+    (p.theta[idx], p.theta_lower[idx], p.theta_upper[idx], p.theta_fixed[idx])
+}
+
+#[test]
+fn test_diffusion_block_default_bounds() {
+    assert_eq!(diff_central_bounds("  central ~ 0.05"), (0.05, 0.0, f64::INFINITY, false));
+}
+
+#[test]
+fn test_diffusion_block_explicit_bounds() {
+    // #19: `STATE ~ init (lower, upper)` sets the DIFF_<STATE> theta bounds.
+    assert_eq!(diff_central_bounds("  central ~ 0.1 (1e-6, 100.0)"), (0.1, 1e-6, 100.0, false));
+    assert_eq!(diff_central_bounds("  central ~ 0.1(1e-6,100)"), (0.1, 1e-6, 100.0, false));
+    assert_eq!(diff_central_bounds("  central ~ 0.1 (1e-6, 100.0) FIX"), (0.1, 1e-6, 100.0, true));
+    assert_eq!(
+        diff_central_bounds("  central ~ 0.1 (1e-6, 100.0) # note"),
+        (0.1, 1e-6, 100.0, false)
+    );
+}
+
+#[test]
+fn test_diffusion_block_rejects_bad_bounds() {
+    for (line, needle) in [
+        // trailing text used to be silently dropped by the unanchored regex
+        ("  central ~ 0.1 (1e-6)", "invalid line"),
+        ("  central ~ 0.1 junk", "invalid line"),
+        ("  central ~ 0.1 (-1, 100)", "0 <= lower < upper"),
+        ("  central ~ 0.1 (1, 1)", "0 <= lower < upper"),
+        ("  central ~ 0.1 (0.2, 100)", "outside its bounds"),
+        ("  central ~ 200 (0.2, 100)", "outside its bounds"),
+    ] {
+        let Err(err) = parse_full_model(&minimal_ode_model_with_diffusion(line)) else {
+            panic!("`{line}` must be rejected")
+        };
+        assert!(err.contains(needle), "`{line}`: expected `{needle}` in: {err}");
+    }
+}
+
 #[test]
 fn test_diffusion_block_unknown_state_error() {
     let src = minimal_ode_model_with_diffusion("  depot ~ 0.01");

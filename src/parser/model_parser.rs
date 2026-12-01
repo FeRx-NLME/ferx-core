@@ -14,8 +14,14 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::LazyLock;
 
-static DIFFUSION_LINE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(\w+)\s*~\s*([0-9eE.+-]+)(?:\s+(FIX)\b)?").unwrap());
+/// `STATE ~ init [(lower, upper)] [FIX]`, anchored at both ends so trailing text
+/// (e.g. a malformed bounds group) is an error rather than silently dropped (#19).
+static DIFFUSION_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(\w+)\s*~\s*([0-9eE.+-]+)(?:\s*\(\s*([0-9eE.+-]+)\s*,\s*([0-9eE.+-]+)\s*\))?(?:\s+(FIX))?\s*$",
+    )
+    .unwrap()
+});
 
 /// Identifier scanner for `[error_model]` argument text, hoisted because the regex
 /// compile costs far more than the scan and it runs on every parse. Every identifier
@@ -4847,15 +4853,7 @@ pub fn parse_full_model_with(
     let mut chz_state_map: std::collections::HashMap<usize, usize> =
         std::collections::HashMap::new();
 
-    let (
-        pk_model,
-        mut pk_param_map,
-        mut ode_spec,
-        diffusion_theta_names,
-        diffusion_theta_inits,
-        diffusion_theta_fixed,
-        diffusion_state_indices,
-    ) = if is_ode {
+    let (pk_model, mut pk_param_map, mut ode_spec, diffusion_decls) = if is_ode {
         #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
         let (mut state_names, obs_cmt_name) = parse_ode_structural(struct_lines)?;
         // Owned copy of the [odes] derivative lines so joint PK-TTE can append a
@@ -4904,43 +4902,28 @@ pub fn parse_full_model_with(
             &chz_state_slots,
         )?;
 
-        // Parse optional [diffusion] block
-        let (diff_var, diff_names, diff_fixed, diff_state_idx) =
-            if let Some(diff_lines) = blocks.get("diffusion") {
-                let (variances, names, fixed) = parse_diffusion_block(diff_lines, &state_names)?;
-                // Collect indices of states that actually have diffusion
-                let state_idx: Vec<usize> =
-                    names.iter().enumerate().filter_map(|(i, n)| n.as_ref().map(|_| i)).collect();
-                (variances, names, fixed, state_idx)
-            } else {
-                (
-                    vec![0.0; state_names.len()],
-                    vec![None; state_names.len()],
-                    vec![false; state_names.len()],
-                    Vec::new(),
-                )
-            };
+        // Parse optional [diffusion] block: one `DIFF_<STATE>` theta per declared state.
+        let diffusion_decls: Vec<(usize, String, DiffusionDecl)> = match blocks.get("diffusion") {
+            Some(diff_lines) => parse_diffusion_block(diff_lines, &state_names)?
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, d)| {
+                    d.map(|d| (i, format!("DIFF_{}", state_names[i].to_uppercase()), d))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
 
-        // Store initial diffusion variances in the ODE spec (non-zero states only)
-        if !diff_state_idx.is_empty() {
-            ode_spec.diffusion_var = diff_var.clone();
+        // Store initial diffusion variances in the ODE spec (declared states only)
+        if !diffusion_decls.is_empty() {
+            let mut diff_var = vec![0.0; state_names.len()];
+            for (i, _, d) in &diffusion_decls {
+                diff_var[*i] = d.init;
+            }
+            ode_spec.diffusion_var = diff_var;
         }
-
-        // Collect diffusion parameters that will become thetas (non-zero, non-fixed)
-        let diff_theta_names: Vec<String> = diff_names.iter().filter_map(|n| n.clone()).collect();
-        let diff_theta_inits: Vec<f64> = diff_state_idx.iter().map(|&i| diff_var[i]).collect();
-        let diff_theta_fixed_vec: Vec<bool> =
-            diff_state_idx.iter().map(|&i| diff_fixed[i]).collect();
         // PK model not used for ODE, but we need a placeholder + empty param map
-        (
-            PkModel::OneCptOral,
-            HashMap::new(),
-            Some(ode_spec),
-            diff_theta_names,
-            diff_theta_inits,
-            diff_theta_fixed_vec,
-            diff_state_idx,
-        )
+        (PkModel::OneCptOral, HashMap::new(), Some(ode_spec), diffusion_decls)
     } else {
         // [diffusion] outside an ODE model is an error
         if blocks.contains_key("diffusion") {
@@ -4961,7 +4944,7 @@ pub fn parse_full_model_with(
         } else {
             parse_structural_model(struct_lines)?
         };
-        (pk_model, pk_param_map, None, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        (pk_model, pk_param_map, None, Vec::new())
     };
 
     // #486 — desugar a direct `pk(...=TIME)` structural mapping into a synthetic
@@ -5464,16 +5447,16 @@ pub fn parse_full_model_with(
     }
 
     let diff_theta_start = theta_values.len(); // index of first diffusion theta
-    for (i, &init) in diffusion_theta_inits.iter().enumerate() {
-        let is_fixed = diffusion_theta_fixed[i];
+    for (_, name, d) in &diffusion_decls {
         // Only clamp estimated params — a fixed 0.0 diffusion should stay 0.0
-        let clamped = if is_fixed { init } else { init.max(1e-10) };
+        let clamped = if d.fixed { d.init } else { d.init.max(1e-10) };
         theta_values.push(clamped);
-        theta_names.push(diffusion_theta_names[i].clone());
-        theta_lower.push(0.0);
-        theta_upper.push(f64::INFINITY);
-        theta_fixed.push(is_fixed);
+        theta_names.push(name.clone());
+        theta_lower.push(d.lower);
+        theta_upper.push(d.upper);
+        theta_fixed.push(d.fixed);
     }
+    let diffusion_state_indices: Vec<usize> = diffusion_decls.iter().map(|(i, _, _)| *i).collect();
     // set here after diffusion thetas are appended above
     n_theta = theta_names.len();
     // BSV omega is built from the BSV-only eta names (no kappas). An empty eta list
@@ -14694,13 +14677,23 @@ fn parse_ode_structural(lines: &[String]) -> Result<(Vec<String>, Option<String>
 /// States not listed default to 0 (no diffusion).
 ///
 /// Also validates that all named states exist in `state_names`.
+/// One `[diffusion]` declaration: the `DIFF_<STATE>` theta's initial variance,
+/// bounds and FIX flag.
+#[derive(Clone, Debug, PartialEq)]
+struct DiffusionDecl {
+    init: f64,
+    lower: f64,
+    upper: f64,
+    fixed: bool,
+}
+
+/// Parses `[diffusion]` into one optional declaration per ODE state (index-aligned
+/// with `state_names`). Without an explicit `(lower, upper)` the bounds are
+/// `[0, +inf)`: a variance cannot be negative.
 fn parse_diffusion_block(
     lines: &[String], state_names: &[String],
-) -> Result<(Vec<f64>, Vec<Option<String>>, Vec<bool>), String> {
-    let n = state_names.len();
-    let mut variances = vec![0.0f64; n];
-    let mut names: Vec<Option<String>> = vec![None; n];
-    let mut fixed = vec![false; n];
+) -> Result<Vec<Option<DiffusionDecl>>, String> {
+    let mut decls: Vec<Option<DiffusionDecl>> = vec![None; state_names.len()];
 
     for line in lines {
         let line = line.trim();
@@ -14709,15 +14702,25 @@ fn parse_diffusion_block(
         }
         let caps = DIFFUSION_LINE_RE.captures(line).ok_or_else(|| {
             format!(
-                "[diffusion] invalid line (expected `STATE ~ value` or `STATE ~ value FIX`): `{}`",
+                "[diffusion] invalid line (expected `STATE ~ value`, optionally followed by \
+                 `(lower, upper)` and/or `FIX`): `{}`",
                 line
             )
         })?;
         let state = caps[1].to_string();
-        let value: f64 = caps[2]
-            .parse()
-            .map_err(|_| format!("[diffusion] bad variance value in: `{}`", line))?;
-        let is_fixed = caps.get(3).is_some();
+        let num = |i: usize| -> Result<Option<f64>, String> {
+            caps.get(i)
+                .map(|m| {
+                    m.as_str().parse::<f64>().map_err(|_| {
+                        format!("[diffusion] bad number `{}` in: `{}`", m.as_str(), line)
+                    })
+                })
+                .transpose()
+        };
+        let init = num(2)?.expect("init is a required capture");
+        let lower = num(3)?.unwrap_or(0.0);
+        let upper = num(4)?.unwrap_or(f64::INFINITY);
+        let fixed = caps.get(5).is_some();
 
         let idx =
             state_names.iter().position(|s| s.eq_ignore_ascii_case(&state)).ok_or_else(|| {
@@ -14729,18 +14732,25 @@ fn parse_diffusion_block(
                 )
             })?;
 
-        if value < 0.0 {
+        if init < 0.0 {
+            return Err(format!("[diffusion] variance for `{}` must be >= 0, got {}", state, init));
+        }
+        if lower < 0.0 || lower >= upper {
             return Err(format!(
-                "[diffusion] variance for `{}` must be >= 0, got {}",
-                state, value
+                "[diffusion] bounds for `{}` must satisfy 0 <= lower < upper, got ({}, {})",
+                state, lower, upper
             ));
         }
-        variances[idx] = value;
-        names[idx] = Some(format!("DIFF_{}", state.to_uppercase()));
-        fixed[idx] = is_fixed;
+        if init < lower || init > upper {
+            return Err(format!(
+                "[diffusion] initial variance {} for `{}` is outside its bounds ({}, {})",
+                init, state, lower, upper
+            ));
+        }
+        decls[idx] = Some(DiffusionDecl { init, lower, upper, fixed });
     }
 
-    Ok((variances, names, fixed))
+    Ok(decls)
 }
 
 // ── [covariate_nn NAME] block ────────────────────────────────────────────────
