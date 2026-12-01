@@ -355,8 +355,8 @@ fn a_clamp_on_a_state_is_served() {
         let tight_model = tight(model);
         let one = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
         let worst = parity(&tight_model, &subject(&tight_model, one, &TIMES, &[0.1]));
-        eprintln!("{ce}: parity {worst:.3e}");
-        assert!(worst < 1e-6, "{ce}: worst relative difference {worst:.2e}");
+        // Measured 1.2e-9 for both spellings (Linux x86_64); about 8× headroom.
+        assert!(worst < 1e-8, "{ce}: worst relative difference {worst:.2e}");
     }
 }
 
