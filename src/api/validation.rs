@@ -1522,9 +1522,7 @@ fn check_single_derived_occasion(
 /// #1405), so it says what the filter removed, not that it removed every *scored*
 /// observation.
 fn check_scored_observations(population: &Population) -> Vec<Diagnostic> {
-    let n_scored: usize =
-        population.subjects.iter().map(|s| s.observations.len() + s.obs_records.len()).sum();
-    if n_scored > 0 {
+    if population.n_scored_records() > 0 {
         return Vec::new();
     }
     let count = format!(

@@ -248,7 +248,7 @@ pub fn run_foce_gn(
 
     if verbose {
         eprintln!("Starting FOCE Gauss-Newton estimation...");
-        eprintln!("  {} subjects, {} observations", n_subj, population.n_obs());
+        eprintln!("  {} subjects, {} observations", n_subj, population.n_scored_records());
         eprintln!("  {} packed parameters, initial trust radius={:.4}", n_packed, trust_radius);
     }
 

@@ -4059,6 +4059,7 @@ pub ferx_core::types::Population::subjects: alloc::vec::Vec<ferx_core::Subject>
 pub ferx_core::types::Population::warnings: alloc::vec::Vec<alloc::string::String>
 impl ferx_core::Population
 pub fn ferx_core::Population::n_obs(&self) -> usize
+pub fn ferx_core::Population::n_scored_records(&self) -> usize
 pub fn ferx_core::Population::prune_irrelevant_tv_covariates(&mut self, referenced: &[alloc::string::String]) -> usize
 #[non_exhaustive] pub struct ferx_core::types::PopulationFingerprint
 impl ferx_core::PopulationFingerprint
@@ -6032,6 +6033,7 @@ pub ferx_core::Population::subjects: alloc::vec::Vec<ferx_core::Subject>
 pub ferx_core::Population::warnings: alloc::vec::Vec<alloc::string::String>
 impl ferx_core::Population
 pub fn ferx_core::Population::n_obs(&self) -> usize
+pub fn ferx_core::Population::n_scored_records(&self) -> usize
 pub fn ferx_core::Population::prune_irrelevant_tv_covariates(&mut self, referenced: &[alloc::string::String]) -> usize
 #[non_exhaustive] pub struct ferx_core::PopulationFingerprint
 impl ferx_core::PopulationFingerprint
