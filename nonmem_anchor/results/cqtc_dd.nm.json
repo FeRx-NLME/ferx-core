@@ -1,0 +1,99 @@
+{
+ "nonmem_version": "7.5.1",
+ "data_file": "cqtc_dd_dofetilide.csv",
+ "data_records": 328,
+ "observations": 328,
+ "individuals": 22,
+ "nmtran_warnings": [2],
+ "markers": [
+  "MINIMIZATION TERMINATED",
+  "ROUNDING ERRORS"
+ ],
+ "steps": [
+  {
+   "method": "First Order Conditional Estimation",
+   "objv": 2028.794,
+   "objv_without_constant": 2028.794267203963,
+   "objv_with_constant": 2631.6179449862284,
+   "function_evaluations": 600,
+   "significant_digits": 1.5,
+   "etabar": [
+    [7.7589e-05, 0.00019288]
+   ],
+   "etabar_se": [
+    [0.89806, 1.0398]
+   ],
+   "p_val": [
+    [0.99993, 0.99985]
+   ],
+   "etashrinksd": [
+    [29.227, 11.998]
+   ],
+   "etashrinkvr": [
+    [49.912, 22.556]
+   ],
+   "ebvshrinksd": [
+    [29.245, 11.996]
+   ],
+   "ebvshrinkvr": [
+    [49.937, 22.553]
+   ],
+   "relativeinf": [
+    [41.891, 64.805]
+   ],
+   "epsshrinksd": [
+    [4.3719]
+   ],
+   "epsshrinkvr": [
+    [8.5527]
+   ],
+   "final": {
+    "theta": [-3.81, 28.6, 0.0576],
+    "omega": {
+     "ETA1": [35.4],
+     "ETA2": [0.0, 30.7]
+    },
+    "sigma": {
+     "EPS1": [146.0]
+    }
+   },
+   "standard_error": {
+    "theta": [1.96, 1.47, 0.112],
+    "omega": {
+     "ETA1": [21.5],
+     "ETA2": [null, 12.1]
+    },
+    "sigma": {
+     "EPS1": [12.1]
+    }
+   },
+   "markers": [
+    "MINIMIZATION TERMINATED",
+    "ROUNDING ERRORS"
+   ]
+  }
+ ],
+ "control_stream_as_run": [
+  "$PROBLEM Placebo-corrected (ddQTcF) concentration-QTc model, dofetilide (#3163)",
+  "; ddQTcF = (TH1 + TH3*BLC + ETA1) + (TH2 + ETA2)*CONC + EPS1",
+  "; Crossover: drug dQTcF minus the subject's time-matched placebo dQTcF.",
+  "; Data: cqtc_dd_dofetilide.csv, built by cqtc_prep.R. ferx twin: cqtc_dd_fit.ferx.",
+  "$INPUT ID TIME DV MDV CONC BLC",
+  "$DATA cqtc_dd_dofetilide.csv IGNORE=@",
+  "",
+  "$PRED",
+  "INT = THETA(1) + THETA(3)*BLC + ETA(1)",
+  "SL  = THETA(2) + ETA(2)",
+  "Y = INT + SL*CONC + EPS(1)",
+  "",
+  "$THETA (-50, 0.1, 50)    ; TVINT",
+  "$THETA (-50, 20, 100)  ; SLOPE",
+  "$THETA (-2, 0.01, 2)      ; BLFX",
+  "$OMEGA 100             ; ETA_INT",
+  "$OMEGA 10              ; ETA_SLOPE",
+  "$SIGMA 100             ; ADD (variance)",
+  "",
+  "$ESTIMATION METHOD=1 SLOW MAXEVAL=9999 PRINT=5 NOABORT SIGDIGITS=4",
+  "$COVARIANCE MATRIX=R UNCONDITIONAL"
+ ]
+}
