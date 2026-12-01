@@ -1996,7 +1996,7 @@ impl Population {
 
     /// Every record the fit scores: Gaussian observations plus non-Gaussian records
     /// (time-to-event, discrete-state, count), summed over
-    /// [`Subject::n_scored_rows`]. The `n` of the BIC, `FitResult::n_obs` and the
+    /// `Subject::n_scored_rows`. The `n` of the BIC, `FitResult::n_obs` and the
     /// "N observations" log lines, so an endpoint-only fit no longer reports 0 (#3232).
     pub fn n_scored_records(&self) -> usize {
         self.subjects.iter().map(Subject::n_scored_rows).sum()
