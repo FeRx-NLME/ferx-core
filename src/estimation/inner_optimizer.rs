@@ -950,13 +950,17 @@ impl EbeVariance {
     /// estimators' own E-steps sample the conditional posterior and never come here).
     /// Additive error is `Conditional`: its variance is constant in `f`, so the two
     /// conventions are the same objective and the conditional path stays bit-identical.
+    ///
+    /// A non-interaction `laplace` stage (#3156) is `Population` too: its marginal is the
+    /// Laplace one of the same frozen objective ([`crate::types::HessianAnchor::ExactFrozen`]).
     pub(crate) fn for_stage(
         method: crate::types::EstimationMethod, interaction: bool, n_agq: usize,
         model: &CompiledModel,
     ) -> Self {
-        let sheiner_beal =
-            !interaction && crate::types::FitOptions::agq_nodes_for(method, n_agq).is_none();
-        if sheiner_beal && model.has_f_dependent_variance() {
+        let frozen = !interaction
+            && (method == crate::types::EstimationMethod::Laplace
+                || crate::types::FitOptions::agq_nodes_for(method, n_agq).is_none());
+        if frozen && model.has_f_dependent_variance() {
             Self::Population
         } else {
             Self::Conditional

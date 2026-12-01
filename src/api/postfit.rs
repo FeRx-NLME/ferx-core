@@ -2725,7 +2725,11 @@ impl ContributionSource {
         let same = method != EstimationMethod::Bayes
             && saem.is_none()
             && !mixture
-            && crate::types::interaction_for(method, options.interaction) == options.interaction;
+            && crate::types::interaction_for(
+                method,
+                options.interaction,
+                options.laplace_interaction,
+            ) == options.interaction;
         let score = if options.interaction { "FOCEI" } else { "FOCE" }.to_string();
         Self { score, objective: (!same).then_some(name), prior }
     }

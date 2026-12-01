@@ -1153,6 +1153,9 @@ pub(crate) fn analytic_cov_model_declines(
     {
         out.push(CovScopeDecline::NonGaussianEndpoint);
     }
+    if options.agq_nodes().is_some() && options.hessian_anchor().frozen_for(model) {
+        out.push(CovScopeDecline::FrozenLaplace);
+    }
     out
 }
 
@@ -1453,6 +1456,11 @@ pub(super) fn analytic_cov_assembly(
     use crate::sens::ode_provider::adjoint::{
         subject_adjoint_cov_block_at, subject_adjoint_cov_hessian_at,
     };
+    // The adjoint records the conditional objective, not a frozen-`R⁰` Laplace one (#3156):
+    // the stencil differentiates the objective the fit minimised.
+    if analytic_cov_model_declines(model, options).contains(&CovScopeDecline::FrozenLaplace) {
+        return AnalyticCovAssembly::Unavailable;
+    }
     let n = x_hat.len();
     let free_axes = analytic_cov_axes(model, template, n);
     let Some(per_subject) = per_subject_adjoint(

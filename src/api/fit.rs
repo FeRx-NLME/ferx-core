@@ -1167,6 +1167,8 @@ fn fit_unstamped(
     // Monte-Carlo method at every stage. `E_IIV_ON_RUV_SHARED_ETA` /
     // `E_IIV_ON_RUV_METHOD` (#1788).
     first_error(&crate::api::validation::check_iiv_on_ruv(model, options))?;
+    // `interaction = false` on `method = laplace` where it is not wired yet (#3156).
+    first_error(&crate::api::validation::check_laplace_interaction(model, options))?;
     // Data-dependent fatal checks (covariates present, per-CMT scaling and
     // per-CMT error-model coverage). These can't run in the parser — it doesn't
     // see the data. `ferx check` runs the same `check_model_data` to report
@@ -1646,8 +1648,13 @@ fn saem_reported_objective(
             let mut o = opts.clone();
             o.method = EstimationMethod::Laplace;
             o.methods = Vec::new();
-            o.interaction =
-                crate::types::interaction_for(EstimationMethod::Laplace, opts.interaction);
+            // A SAEM fit's quadrature readout keeps the SAEM stage's flag: `interaction` is a
+            // `method = laplace` key (#3156), not this readout's.
+            o.interaction = crate::types::interaction_for(
+                EstimationMethod::Laplace,
+                opts.interaction,
+                opts.interaction,
+            );
             o.n_agq = n_nodes;
             o.inner_tol = o.inner_tol.min(1e-8);
             let warm =
@@ -2345,7 +2352,8 @@ fn fit_inner(
         stage_opts.method = method;
         stage_opts.methods = Vec::new();
         // Per-stage interaction flag: FOCEI=on, FOCE=off, others inherit from user options.
-        stage_opts.interaction = crate::types::interaction_for(method, options.interaction);
+        stage_opts.interaction =
+            crate::types::interaction_for(method, options.interaction, options.laplace_interaction);
         // AGQ resolves `auto` to L-BFGS, because it *has* a gradient: the analytic
         // posterior-weighted score over the quadrature nodes (`estimation::agq`), with the
         // reconverged-FD gradient as the always-correct fallback.
@@ -2917,7 +2925,11 @@ fn fit_inner(
     // SIR ESS of 4.9 / 1000 where the fitted marginal gives 396. Shadowed, so no reader below
     // can reach the unresolved flag.
     let post_opts = FitOptions {
-        interaction: crate::types::interaction_for(final_method, options.interaction),
+        interaction: crate::types::interaction_for(
+            final_method,
+            options.interaction,
+            options.laplace_interaction,
+        ),
         ..options.clone()
     };
     let options = &post_opts;

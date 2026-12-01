@@ -11938,7 +11938,11 @@ pub fn apply_method_option(opts: &mut FitOptions, value: &str) -> Result<(), Str
         // built on that number compared two different objectives. A
         // `foce` / `focei` *stage* still sets its own flag per stage in
         // `api::fit` (FOCEI on, FOCE off).
-        opts.interaction = crate::types::interaction_for(*chain.last().unwrap(), opts.interaction);
+        opts.interaction = crate::types::interaction_for(
+            *chain.last().unwrap(),
+            opts.interaction,
+            opts.laplace_interaction,
+        );
         opts.method = *chain.last().unwrap();
         opts.methods = chain;
     } else {
@@ -11948,7 +11952,8 @@ pub fn apply_method_option(opts: &mut FitOptions, value: &str) -> Result<(), Str
         // `foce` clears the flag as `focei` sets it (#1710): left at the `true`
         // default, a file `method = foce` scored its SIR weights and CWRES under
         // the FOCEI marginal while estimating under the FOCE one.
-        opts.interaction = crate::types::interaction_for(m, opts.interaction);
+        opts.interaction =
+            crate::types::interaction_for(m, opts.interaction, opts.laplace_interaction);
     }
     opts.user_set_keys.push("method".to_string());
     Ok(())
@@ -12611,6 +12616,16 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
                 ));
             }
             opts.n_agq = v;
+        }
+        // `method = laplace` only (#3156): `false` is NONMEM `LAPLACE` without `INTERACTION`.
+        "interaction" => {
+            opts.laplace_interaction = parse_bool("interaction")?;
+            // Re-resolved, as `method` resolves it, so the key's order in the block is moot.
+            opts.interaction = crate::types::interaction_for(
+                opts.method,
+                opts.interaction,
+                opts.laplace_interaction,
+            );
         }
         "imp_samples" => {
             let v = parse_usize("imp_samples")?;

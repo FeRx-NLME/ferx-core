@@ -3696,15 +3696,19 @@ fn each_covariance_estimator_prints_a_distinct_matrix_expression() {
 fn interaction_for_truth_table() {
     use EstimationMethod::*;
     for inherited in [true, false] {
-        assert!(interaction_for(FoceI, inherited), "FoceI, inherited {inherited}");
-        assert!(!interaction_for(Foce, inherited), "Foce, inherited {inherited}");
-        // Every other variant of the enum, so no pass-through method can be hard-wired.
-        for m in [FoceGn, FoceGnHybrid, Saem, Imp, Impmap, Bayes, Laplace, Vi] {
-            assert_eq!(
-                interaction_for(m, inherited),
-                inherited,
-                "{m:?} must pass the inherited flag through"
-            );
+        for laplace in [true, false] {
+            assert!(interaction_for(FoceI, inherited, laplace), "FoceI, inherited {inherited}");
+            assert!(!interaction_for(Foce, inherited, laplace), "Foce, inherited {inherited}");
+            // Laplace reads its own key, never the inherited flag a `foce` stage left (#3156).
+            assert_eq!(interaction_for(Laplace, inherited, laplace), laplace, "Laplace");
+            // Every other variant of the enum, so no pass-through method can be hard-wired.
+            for m in [FoceGn, FoceGnHybrid, Saem, Imp, Impmap, Bayes, Vi] {
+                assert_eq!(
+                    interaction_for(m, inherited, laplace),
+                    inherited,
+                    "{m:?} must pass the inherited flag through"
+                );
+            }
         }
     }
 }
