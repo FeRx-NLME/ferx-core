@@ -549,7 +549,8 @@ The last two arguments give each level its uncertainty
   free θ. The covariance is on the packed scale the optimizer works in, so `d`
   is the packing Jacobian: θ for a level θ with a lower bound of 0 or more
   (log-packed), 1 otherwise. Its `sir_ci` is the 2.5th and 97.5th percentile of
-  the negated sum over the draws, computed draw by draw.
+  the negated sum over the draws, computed draw by draw, under the rule in
+  [How the intervals are computed](../estimation/sir.qmd#how-the-intervals-are-computed).
 - A level with an empty range (a `ref` reference level, or a group with no θ
   at all) is a constant: `se` and `sir_ci` are `None`.
 - A `FIX` block reports `se` 0 for its free and its dependent levels, as

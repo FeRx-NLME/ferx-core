@@ -310,6 +310,7 @@ pub(crate) fn empty_fit_result() -> FitResult {
         sir_ci_kappa: None,
         sir_ess: None,
         sir_resamples_packed: None,
+        sir_resamples_columns: None,
         importance_sampling: None,
         saem_objective: None,
         impmap_trace: None,
