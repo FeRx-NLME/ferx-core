@@ -228,7 +228,8 @@ pub(crate) fn absorption_flip_flop_at(
 /// order (#2104). `nan` is `false` where the parameters are degenerate per
 /// [`crate::sens::propagate::cl_or_v_degenerate`] (served 0), `true` where one is `NaN`
 /// (served `NaN` once a dose has arrived, 0 before). Empty for a model the rule does not
-/// govern ([`crate::sens::propagate::cl_v_rule_governs`]).
+/// govern ([`crate::sens::propagate::cl_v_rule_governs`]), and for one whose `pk_model` is
+/// a placeholder ([`CompiledModel::has_structural_model`], #3342).
 ///
 /// Each record is evaluated as the prediction evaluates it (own covariates, `TIME`, and
 /// IOV occasion κ). `kappas` is ignored when `model.n_kappa == 0`.
@@ -238,6 +239,7 @@ pub(crate) fn invalid_cl_v_records<K: AsRef<[f64]>>(
     if !crate::sens::propagate::cl_v_rule_governs(model.pk_model)
         || model.ode_spec.is_some()
         || model.is_algebraic()
+        || !model.has_structural_model()
     {
         return Vec::new();
     }
