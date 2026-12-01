@@ -1863,17 +1863,49 @@ pub(crate) fn profile_fd_gradient_warning(
     ))
 }
 
-/// The subjects of `log` — each covariance-stencil solve's level-gradient FD fallbacks, by
-/// the point it ran at — at the points `stencil`'s Hessian read (`FdStencil::reads`). With
-/// no stencil (a cancel, or a failed solve at the estimate) only the estimate's own solve
-/// was read (#3097).
-fn read_fd_subjects(
-    log: Vec<(Vec<f64>, Vec<usize>)>, stencil: Option<&FdStencil>, x_hat: &[f64],
-) -> std::collections::BTreeSet<usize> {
-    log.into_iter()
-        .filter(|(xv, _)| stencil.map_or(xv.as_slice() == x_hat, |st| st.reads(x_hat, xv)))
-        .flat_map(|(_, subjects)| subjects)
-        .collect()
+/// The covariance stencil's level-gradient FD fallbacks, as subject sets rather than points,
+/// so the log stays O(n_free) however many points the stencil solves (#3097 review r2). The
+/// estimate's solve and the off-diagonal pairs' are read by every stencil that completes
+/// (`fd_ofv_hessian_gated` takes the pairs only after the gate has settled the floors), so
+/// their subjects are pooled. Only an axis point can be discarded — a halving pass of the step
+/// probe, a floor the gate grew past — so it is keyed by its coordinate and value, and counts
+/// where the stencil read it (`FdStencil::reads`).
+#[derive(Default)]
+struct StencilFallbacks {
+    centre: std::collections::BTreeSet<usize>,
+    pairs: std::collections::BTreeSet<usize>,
+    axis: std::collections::BTreeMap<(usize, u64), std::collections::BTreeSet<usize>>,
+}
+
+impl StencilFallbacks {
+    /// `subjects` fell back to FD in the solve at `xv`.
+    fn record(&mut self, x_hat: &[f64], xv: &[f64], subjects: &[usize]) {
+        let mut moved = x_hat.iter().zip(xv).enumerate().filter(|(_, (c, v))| c != v);
+        let set = match (moved.next(), moved.next()) {
+            (None, _) => &mut self.centre,
+            (Some((i, (_, v))), None) => self.axis.entry((i, v.to_bits())).or_default(),
+            _ => &mut self.pairs,
+        };
+        set.extend(subjects.iter().copied());
+    }
+
+    /// The subjects at points `stencil` read. With no stencil (a cancel, or a failed solve at
+    /// the estimate) only the estimate's own solve was read.
+    fn read(self, stencil: Option<&FdStencil>, x_hat: &[f64]) -> std::collections::BTreeSet<usize> {
+        let mut out = self.centre;
+        if let Some(st) = stencil {
+            out.extend(self.pairs);
+            let mut xv = x_hat.to_vec();
+            for ((i, bits), subjects) in self.axis {
+                xv[i] = f64::from_bits(bits);
+                if st.reads(x_hat, &xv) {
+                    out.extend(subjects);
+                }
+                xv[i] = x_hat[i];
+            }
+        }
+        out
+    }
 }
 
 /// The two parts every profile FD-fallback warning opens with: `"N of M subjects"` and
@@ -3429,10 +3461,10 @@ impl ProfileCtx<'_> {
         // halving pass the step probe threw away (#3097). The first solve is at the estimate
         // itself, so it sees what the re-solve before the step saw; collecting that one too
         // was a second gate on the same inputs.
-        let fd_gradients: Mutex<Vec<(Vec<f64>, Vec<usize>)>> = Mutex::new(Vec::new());
+        let fd_gradients = Mutex::new(StencilFallbacks::default());
         let record = |xv: &[f64], s: &ProfileSolve| {
             if !s.fd_gradient_subjects.is_empty() {
-                fd_gradients.lock().unwrap().push((xv.to_vec(), s.fd_gradient_subjects.clone()));
+                fd_gradients.lock().unwrap().record(x_hat, xv, &s.fd_gradient_subjects);
             }
         };
         let f = |xv: &[f64]| match cov_ctx.solve(&unpack_params(xv, hold), &warm) {
@@ -3465,7 +3497,7 @@ impl ProfileCtx<'_> {
             let (out, stencil) = self
                 .covariance_stencil(hold, x_hat, free, solve, start, &cov_ctx, &f, &tight, None);
             let log = std::mem::take(&mut *fd_gradients.lock().unwrap());
-            (out, read_fd_subjects(log, stencil.as_ref(), x_hat))
+            (out, log.read(stencil.as_ref(), x_hat))
         };
         if let Some(w) =
             profile_fd_gradient_warning(self.population, &reported, "during the covariance step")

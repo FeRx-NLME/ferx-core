@@ -2823,10 +2823,11 @@ fn the_profiled_covariance_stencil_reports_its_fd_profile_gradients() {
     assert!(mine(&plain).is_empty(), "{:?}", plain.warnings);
 }
 
-/// #3097: `read_fd_subjects` keeps a solve's subjects only where the stencil's Hessian read
-/// its point: the estimate and a kept axis step, not a step the stencil never took (a
-/// discarded floor or halving pass). With no stencil only the estimate counts. Dies when
-/// the filter is dropped (subject 2 appears) or rejects read points (0 or 1 disappear).
+/// #3097: `StencilFallbacks` keeps a solve's subjects only where the stencil's Hessian read
+/// its point: the estimate, a kept axis step and an off-diagonal pair, not an axis step the
+/// stencil never took (a discarded floor or halving pass). With no stencil only the estimate
+/// counts. Two solves at one axis point pool into one key. Dies when the axis filter is
+/// dropped (subject 2 appears), rejects read points (1 disappears), or a bucket is lost.
 #[test]
 fn the_covariance_warning_reads_only_the_stencils_points() {
     use crate::estimation::covariance::fd_ofv_hessian_gated;
@@ -2836,17 +2837,20 @@ fn the_covariance_warning_reads_only_the_stencils_points() {
     let opts = FitOptions::default();
     let st =
         fd_ofv_hessian_gated(2, &x_hat, &[0, 1], &floor, eps, f(&x_hat), &f, None, &opts).unwrap();
-    let h = fd_step(eps, x_hat[0], floor[0]);
+    let (h0, h1) = (fd_step(eps, x_hat[0], floor[0]), fd_step(eps, x_hat[1], floor[1]));
     let log = || {
-        vec![
-            (x_hat.to_vec(), vec![0]),
-            (vec![x_hat[0] + h, x_hat[1]], vec![1]),
-            (vec![x_hat[0] + 0.5 * h, x_hat[1]], vec![2]),
-        ]
+        let mut log = StencilFallbacks::default();
+        log.record(&x_hat, &x_hat, &[0]);
+        log.record(&x_hat, &[x_hat[0] + h0, x_hat[1]], &[1]);
+        log.record(&x_hat, &[x_hat[0] + h0, x_hat[1]], &[4]);
+        log.record(&x_hat, &[x_hat[0] + 0.5 * h0, x_hat[1]], &[2]);
+        log.record(&x_hat, &[x_hat[0] - h0, x_hat[1] + h1], &[3]);
+        assert_eq!(log.axis.len(), 2, "one key per axis point");
+        log
     };
     let set = |v: &[usize]| v.iter().copied().collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(read_fd_subjects(log(), Some(&st), &x_hat), set(&[0, 1]));
-    assert_eq!(read_fd_subjects(log(), None, &x_hat), set(&[0]));
+    assert_eq!(log().read(Some(&st), &x_hat), set(&[0, 1, 3, 4]));
+    assert_eq!(log().read(None, &x_hat), set(&[0]));
 }
 
 /// #2405: the warning is classified by its code, not its prose. Both phases' text is

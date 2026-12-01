@@ -11843,6 +11843,64 @@ fn an_agq_fd_score_resolves_a_small_exponents_step() {
     assert!(rel < 1e-6, "rel {rel:e}");
 }
 
+/// #3097: a non-finite reconverged difference declines the AGQ FD score; the salvage keeps
+/// a 0 there. `CL` jumps ×2 as `BE` crosses 0, where `BE` sits, and the box pins `BE` to
+/// `±1e-310`, so its probes are usable but `(f₊ − f₋)/2e-310` overflows. The straddle: the
+/// same model in its declared box scores, a finite (steep) difference. Dies when the score
+/// stops reading the helper's `nonfinite` (it would return the silent 0), or when the
+/// salvage starts declining on it.
+#[test]
+fn an_agq_fd_score_declines_a_non_finite_difference() {
+    use crate::estimation::agq::SubjectScoreContext;
+    use crate::types::{EstimationMethod, FitOptions};
+    let model = parse_model_string(
+        "[parameters]
+  theta TVCL(0.2, 0.001, 10.0)
+  theta TVV(10.0, 0.1, 500.0)
+  theta TVKA(1.5, 0.01, 50.0)
+  theta BE(0.0, -5.0, 5.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.04
+  sigma PROP_ERR ~ 0.04
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL) * (if (BE > 0) 2 else 1)
+  V  = TVV * exp(ETA_V)
+  KA = TVKA
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+",
+    )
+    .unwrap();
+    let params = model.default_params.clone();
+    let x = pack_params(&params);
+    let k = model.theta_names.iter().position(|n| n == "BE").unwrap();
+    assert_eq!(x[k], 0.0, "fixture: BE is identity-packed at 0");
+    let times = [0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0];
+    let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let subj = Subject { id: "1".into(), ..subject(&model, dose, &times, &[0.2, -0.1]) };
+    let eta = ebe_for(&model, &subj, &params, 1e-12, true);
+    let options = FitOptions { method: EstimationMethod::Laplace, ..FitOptions::default() };
+    let declared = crate::estimation::parameterization::compute_bounds(&params);
+    let mut pinned = crate::estimation::parameterization::compute_bounds(&params);
+    (pinned.lower[k], pinned.upper[k]) = (-1e-310, 1e-310);
+    let score = |bounds, salvage: bool| {
+        let ctx = SubjectScoreContext::new(&model, &params, &x, &options, bounds, true);
+        if salvage {
+            ctx.reconverged_score(&subj, eta.as_slice())
+        } else {
+            ctx.score(&subj, eta.as_slice(), &[])
+        }
+    };
+    let wide = score(&declared, false).expect("the declared box scores");
+    assert!(wide[k].is_finite() && wide[k].abs() > 1.0, "fixture: a live jump ({})", wide[k]);
+    assert_eq!(score(&pinned, false), None, "a non-finite difference declines the score");
+    let salvaged = score(&pinned, true).expect("the salvage keeps the score");
+    assert_eq!(salvaged[k], 0.0);
+    assert!(salvaged.iter().all(|v| v.is_finite()) && salvaged.iter().any(|v| *v != 0.0));
+}
+
 /// A linear `[odes]` model whose infusion end moves with η (`D1`, `RATE=-2`).
 const ONE_CPT_D1_ODE: &str = r#"
 [parameters]

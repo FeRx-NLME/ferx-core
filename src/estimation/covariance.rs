@@ -6776,6 +6776,14 @@ mod tests {
             discarded.iter().all(|x| loose.contains(x)),
             "fixture: the discarded floors were evaluated"
         );
+        // The premise `StencilFallbacks` pools pair subjects on (profile.rs): every point the
+        // stencil solves that moves two coordinates is read, the gate's growth included.
+        let pairs: Vec<_> = loose
+            .iter()
+            .filter(|x| x.iter().zip(&x_hat).filter(|(a, b)| a != b).count() == 2)
+            .collect();
+        assert_eq!(pairs.len(), 4, "fixture: the pair points were evaluated");
+        assert!(pairs.iter().all(|x| st.reads(&x_hat, x)), "{pairs:?}");
         let tight = tight.into_inner().unwrap();
         let tight_read = tight.iter().filter(|x| st.reads(&x_hat, x)).count();
         assert_eq!(tight_read, 3, "the twin's centre and its kept pair: {tight:?}");
