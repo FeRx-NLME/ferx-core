@@ -35,7 +35,7 @@ A CSV file with per-observation diagnostics, one row per observation per subject
 
 | Column | Description |
 |--------|-------------|
-| `ID` | Subject identifier |
+| `ID` | Subject identifier, as written in the data (text, verbatim: `001` stays `001`, `S1` stays `S1`) |
 | `TIME` | Observation time |
 | `DV` | Observed value |
 | `CENS` | Censoring flag (`0`, `1`, or `-1`); omitted when no censored observations |
@@ -48,7 +48,7 @@ A CSV file with per-observation diagnostics, one row per observation per subject
 | `NPDE`, `NPD` | Simulation-based normalized prediction (distribution) errors; only with `npde_nsim > 0` |
 | `EPRED` | Monte-Carlo expected prediction `E_sim[y]` from the NPDE simulation; only with `npde_nsim > 0` |
 | `EWRES`, `PWRES` | Monte-Carlo population-weighted residual `Σ_sim^(-1/2)(y − EPRED)`, one value under its NONMEM and its Monolix name; only with `npde_nsim > 0` |
-| `EBE_OFV` | Each subject's contribution to the total OFV; they sum to it for `foce`, `focei`, `laplace` and AGQ, and for other objectives it is the post-hoc FOCE/FOCEI score ([warnings](warnings.qmd#contributions-from-another-objective)) |
+| `EBE_OFV` | Each subject's contribution to the total OFV; they sum to it for `foce`, `focei`, `laplace` and AGQ, and for other objectives it is the post-hoc FOCE/FOCEI score ([warnings](warnings.qmd#contributions-from-another-objective)). A SAEM fit's contributions sum to `saem_objective.foce_ofv`, which is its `ofv` only under `saem_ofv = focei` |
 | `N_OBS` | Number of observations for the subject |
 | `TAFD` | Time after first dose |
 | `TAD` | Time after most recent dose (SS-aware) |
@@ -756,7 +756,7 @@ Each reason has one source, and they are listed in this order:
 
 | Reason | Source |
 |---|---|
-| `evaluation_only` | `evaluation_only`: no stage estimated. That is `maxiter = 0` on FOCE, FOCEI, Laplace/AGQ or pure Gauss–Newton (which read it as NONMEM's `MAXEVAL=0`), or a standalone `imp_eval_only` / `agq_eval_only` run |
+| `evaluation_only` | `evaluation_only`: no stage estimated. That is `maxiter = 0` on FOCE, FOCEI, Laplace/AGQ, Gauss–Newton or the Gauss–Newton hybrid (which read it as NONMEM's `MAXEVAL=0`; the hybrid skips its polish), or a standalone `imp_eval_only` / `agq_eval_only` run |
 | `budget_spent` | `eval_budget_spent`: the outer optimizer used its whole `maxiter` budget. Set by NLopt (profiled or not), the trust region, pure Gauss–Newton and `optimizer = bfgs`. Not by SAEM, IMP, IMPMAP, Bayes or VI, which report their own iteration caps in warnings, nor by the Gauss–Newton hybrid, whose polish runs a fixed budget |
 | a warning code, e.g. `condition_number` | each distinct code of a `Critical` [structured warning](warnings.qmd#severity), in order of first appearance. An earlier chain stage's counts. `covariance_failed` never appears here |
 | `covariance_failed` | `covariance_status` is `Failed` |

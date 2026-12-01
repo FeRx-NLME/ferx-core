@@ -1448,6 +1448,32 @@ fn classify_warning_roundtrips_every_engine_message() {
             Warning,
             "omega_structure",
         ),
+        (
+            "omega_param_corr: ETA_V × ETA_CL are not both log-normal \
+             (ETA_V is log_normal, ETA_CL is custom); falling back to eta-level correlation",
+            Warning,
+            "omega_structure",
+        ),
+        (
+            "omega_param_corr: ETA_V × ETA_CL: ETA_V enters with both signs (+η and −η); \
+             falling back to eta-level correlation",
+            Warning,
+            "omega_structure",
+        ),
+        (
+            "omega_iov_param_corr: K_V × K_CL: K_V and K_CL enter with both signs \
+             (+η and −η); falling back to eta-level correlation",
+            Warning,
+            "omega_structure",
+        ),
+        (
+            "omega_param_corr: ETA_V × ETA_CL: ETA_V has no single parameter sign on the data \
+             (the factor besides exp(η) differs in sign between parameters, subjects, records \
+             or mixture classes, or a parameter is not evaluated); falling back to eta-level \
+             correlation",
+            Warning,
+            "omega_structure",
+        ),
         ("mu-ref: CL, V, KA", Info, "mu_referencing"),
         (
             "SAEM: individual parameter(s) not mu-referenced: V. This can strongly \
@@ -4174,11 +4200,12 @@ fn multi_start_notes_classify_info_whatever_error_text_they_carry() {
 
 /// #2799: `FitOptions::evaluation_only_run`, the source of `FitResult::evaluation_only`. Every
 /// stage must be an evaluator: `maxiter = 0` on a method that reads it as `MAXEVAL=0` (FOCE,
-/// FOCEI, Laplace, pure GN), or a standalone `imp_eval_only` / `agq_eval_only`. SAEM, IMP,
-/// IMPMAP, Bayes, VI and the GN hybrid (fixed 100-eval polish) search regardless, so
-/// `maxiter = 0` on them is not evaluation-only; one estimating stage in a chain makes the run
-/// estimate. Mutation: widen the method list to any method → the SAEM/VI/hybrid rows; drop the
-/// `eval_only_methods` arm → the IMP/AGQ rows.
+/// FOCEI, Laplace, pure GN, and the GN hybrid, whose polish is skipped there, #3261), or a
+/// standalone `imp_eval_only` / `agq_eval_only`. SAEM, IMP, IMPMAP, Bayes and VI search
+/// regardless, so `maxiter = 0` on them is not evaluation-only; one estimating stage in a chain
+/// makes the run estimate. Mutation: widen the method list to any method → the SAEM/VI rows;
+/// drop `FoceGnHybrid` from it → the two hybrid rows; drop the `eval_only_methods` arm → the
+/// IMP/AGQ rows.
 #[test]
 fn evaluation_only_run_reads_each_estimators_own_meaning_of_maxiter_zero() {
     use EstimationMethod::*;
@@ -4197,7 +4224,8 @@ fn evaluation_only_run_reads_each_estimators_own_meaning_of_maxiter_zero() {
         ("laplace maxiter 0", opts(&[Laplace], 0, false, false), true),
         ("pure gn maxiter 0", opts(&[FoceGn], 0, false, false), true),
         ("focei maxiter 500", opts(&[FoceI], 500, false, false), false),
-        ("gn hybrid maxiter 0", opts(&[FoceGnHybrid], 0, false, false), false),
+        ("gn hybrid maxiter 0", opts(&[FoceGnHybrid], 0, false, false), true),
+        ("gn hybrid then focei, maxiter 0", opts(&[FoceGnHybrid, FoceI], 0, false, false), true),
         ("saem maxiter 0", opts(&[Saem], 0, false, false), false),
         ("imp maxiter 0", opts(&[Imp], 0, false, false), false),
         ("impmap maxiter 0", opts(&[Impmap], 0, false, false), false),

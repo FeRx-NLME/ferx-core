@@ -35,7 +35,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTUP_TOOLCHAIN: nightly
+  RUSTUP_TOOLCHAIN: stable
   # Kept for cargo; it does NOT pin the fits. ferx sizes its own pool (#1460), so
   # golden.py passes `--threads 1` to every fit and rejects a result whose
   # `n_threads_used` is not 1 — the fits are compared digit for digit, and the
@@ -53,10 +53,10 @@ jobs:
         with:
           fetch-depth: 0   # the release tags
 
-      - name: Install nightly toolchain
+      - name: Install stable toolchain
         run: |
-          rustup toolchain install nightly --profile minimal
-          rustup default nightly
+          rustup toolchain install stable --profile minimal
+          rustup default stable
 
       - name: Last release tag
         id: release

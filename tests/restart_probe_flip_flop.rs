@@ -31,7 +31,7 @@
 //! macOS arm64 numbers are still to be measured on the #3153 seed.
 
 use ferx_core::parser::model_parser::parse_full_model;
-use ferx_core::types::{FitResult, WarningCode};
+use ferx_core::types::{FitResult, OmegaMatrix, WarningCode};
 use ferx_core::{fit, read_nonmem_csv};
 use std::path::Path;
 
@@ -167,6 +167,93 @@ fn a_verified_basin_shift_restart_is_converged_closed_form() {
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_verified_basin_shift_restart_is_converged_ode_twin() {
     assert_restart_reported_converged(ODE_TWIN, -3392.136568, 112);
+}
+
+/// #2905 — a warm start at the optimum is verified by the first attempt's start probe, even
+/// when the probe's own leg lands in another EBE basin.
+///
+/// The fit starts at the estimates its model's cold fit reaches (printed at full precision;
+/// the cold fits end at [`OPTIMUM`]), so the first attempt does not leave its start and is
+/// handed the #2506 probe. From the perturbed start, the probe's first leg is trapped: its
+/// basin probe finds four subjects in a lower cold mode (cold OFV −3386.45, both models) and
+/// ends the leg for a basin-shift restart. Before #2905 the first attempt's probe ran that
+/// single leg, so it returned no verdict on a start that is an optimum: the closed form was
+/// reported with `W_STALLED_AT_INIT` and `stationary_start = false` after 46 evaluations, the
+/// ODE twin `converged: false` after 64. Now the probe runs the fit's restart chain and comes
+/// back to the optimum (closed form 97 evaluations, ODE twin 161; macOS arm64, release).
+///
+/// `probe_less_evals` is the single-leg count above: the fit must spend more, or the chain
+/// this tests did not run.
+fn assert_warm_start_verified(
+    model: &str, theta: [f64; 3], omega: [f64; 3], sigma: f64, probe_less_evals: usize,
+) {
+    let text = std::fs::read_to_string(model).expect("model");
+    let parsed = parse_full_model(&text).expect("model parses");
+    let population = read_nonmem_csv(Path::new(DATA), None, None).expect("data loads");
+    let mut opts = parsed.fit_options.clone();
+    opts.verbose = false;
+    opts.run_covariance_step = false;
+    let mut start = parsed.model.default_params.clone();
+    start.theta = theta.to_vec();
+    start.omega = OmegaMatrix::from_matrix(
+        nalgebra::DMatrix::from_diagonal(&nalgebra::DVector::from_column_slice(&omega)),
+        start.omega.eta_names.clone(),
+        start.omega.diagonal,
+    );
+    start.sigma.values = vec![sigma];
+    let result = fit(&parsed.model, &population, &start, &opts).expect("the fit returns a result");
+    eprintln!(
+        "MEASURE #2905 {model}: OFV {:.9} (|Δ| {:.3e}), {} evaluations, converged {}",
+        result.ofv,
+        (result.ofv - OPTIMUM).abs(),
+        result.n_iterations,
+        result.converged
+    );
+    assert!(result.ofv.is_finite(), "{model}: OFV {}", result.ofv);
+    // The probe's restart chain ran: its single trapped leg ends at `probe_less_evals`.
+    assert!(
+        result.n_iterations > probe_less_evals,
+        "{model}: {} evaluations, no more than the {probe_less_evals} of the probe's single leg",
+        result.n_iterations
+    );
+    // Realised |Δ| 1.9e-7 (closed form) and 4.0e-7 (ODE twin) on macOS arm64; 25× headroom.
+    assert!(
+        (result.ofv - OPTIMUM).abs() < 1e-5,
+        "{model}: the optimum ({OPTIMUM}); got {}",
+        result.ofv
+    );
+    assert!(result.converged, "{model}: a verified warm start is converged: {:?}", result.warnings);
+    assert_eq!(result.left_init, Some(false), "{model}: the reported point is the user's start");
+    assert!(result.stationary_start, "{model}: the probe verified the start");
+    assert!(
+        !result.warnings_structured.iter().any(|w| w.category == WarningCode::StalledAtInit),
+        "{model}: a verified warm start is not a stall at the inits: {:?}",
+        result.warnings
+    );
+}
+
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn a_warm_start_at_the_optimum_is_verified_through_a_basin_shift_closed_form() {
+    assert_warm_start_verified(
+        CLOSED_FORM,
+        [1.0375994741536163, 9.352938650773613, 0.1864986525736563],
+        [0.0834674068123316, 0.07473494185399815, 1.0419741402714169],
+        0.10065394512534265,
+        46,
+    );
+}
+
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn a_warm_start_at_the_optimum_is_verified_through_a_basin_shift_ode_twin() {
+    assert_warm_start_verified(
+        ODE_TWIN,
+        [1.037599963632098, 9.35293579861892, 0.1864986757299107],
+        [0.0834673819105929, 0.07473495388148717, 1.0419746316182237],
+        0.10065394474172315,
+        64,
+    );
 }
 
 /// The probe and its restart chain run on what is left of the fit's `maxiter` budget, not on

@@ -145,10 +145,12 @@ fn fastest_rate<T: PkNum>(two_cpt: bool, p: &PkDual<T>) -> Result<T, WalkDomain>
     }
     if p.q.br_cmp_c(Eq, 0.0) {
         // A disconnected peripheral: valid, but outside the eigen-carry this walk uses.
+        T::note_point_decline("absorption walk: Q = 0 at this point");
         return Err(WalkDomain::Twin);
     }
     let (alpha, beta, _) = crate::sens::two_cpt::macro_rates_g::<T>(p.cl, p.v, p.q, p.v2);
     if (alpha - beta).br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0) {
+        T::note_point_decline("absorption walk: confluent macro rates at this point");
         return Err(WalkDomain::Twin);
     }
     Ok(alpha)
@@ -258,6 +260,9 @@ pub(crate) fn walk_domain<T: PkNum>(
                 for d in open {
                     if let Some(abs) = abscissa(kernel, d.a, d.b) {
                         if !r.br_cmp(Lt, abs) {
+                            // The point's own values send it to the twin (#3234): a recording
+                            // of the walk here declines this point, not the subject.
+                            T::note_point_decline("absorption walk: flip-flop pair at this point");
                             return WalkDomain::Twin;
                         }
                     }
@@ -459,7 +464,9 @@ pub(crate) fn absorption_walk_g<T: PkNum>(
 /// `dose_lag_dual` (or the schedule's constant lag when the model has none in scope).
 /// `None` when [`walk_domain`] sends the subject to the twin: the router decides that on the
 /// same values before calling, so it means a routing disagreement, and the caller's `None`
-/// sends the subject to finite differences rather than to a wrong jet.
+/// takes finite differences rather than a wrong jet. Under a recording, the flip-flop pair,
+/// `Q = 0` and confluent verdicts are the point's own values (#3234): that recording fails as
+/// the point's, FD at that point only. Every other `None` fails the subject.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn closed_form_sens_walk_g<T: PkNum>(
     pk_model: PkModel, subject: &Subject, schedule: &EventSchedule,

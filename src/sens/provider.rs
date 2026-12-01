@@ -254,8 +254,20 @@ impl<T: PkNum> SeededPkDuals<T> {
 /// the compartments, so the superposition excludes them — mirroring the event-driven
 /// walker's `event_reset_floor`.
 #[inline]
-fn reset_floor_at(subject: &Subject, t_obs: f64) -> f64 {
+pub(crate) fn reset_floor_at(subject: &Subject, t_obs: f64) -> f64 {
     subject.reset_times.iter().copied().filter(|&r| r <= t_obs).fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// When the closed-form `init(...)` baseline an observation at `t_obs` sees was last laid
+/// down: the subject's first record `t_first` ([`subject_integration_start`], where NONMEM
+/// applies `A_0`, #3142) or the latest EVID=3/4 reset at or before `t_obs` (#3140), whichever
+/// is later. Shared by the value path (`pk::add_analytical_init_with`) and
+/// [`add_closed_form_init_g`], so the gradient decays from the same instant.
+///
+/// [`subject_integration_start`]: crate::ode::predictions::subject_integration_start
+#[inline]
+pub(crate) fn init_laid_down_at(subject: &Subject, t_first: f64, t_obs: f64) -> f64 {
+    reset_floor_at(subject, t_obs).max(t_first)
 }
 
 /// Superpose one observation's dose contributions through the closed-form PK kernel the
@@ -684,7 +696,7 @@ fn iov_analytical_supported_core(model: &CompiledModel, require_theta_axis: bool
     }
     // Output scaling: `None` (raw jet), a constant `ScalarScale` divisor, or a differentiable
     // `ExpressionScale` `obs_scale` divisor whose (θ, η) axis counts match the model and fit the
-    // scale dispatch table. The `ExpressionScale` quotient is a per-occasion-group post-walk step
+    // scale dispatch table. The `ExpressionScale` quotient is a per-observation post-walk step
     // in the adjoint's `record_analytic_events` (the closed-form twin of the ODE-IOV path,
     // #575/#590); a constant `ScalarScale k` is the trivial case of that quotient — a
     // covariate/η/κ-independent `f/k` applied uniformly to every jet entry (#486 IOV-scope parity,
@@ -852,7 +864,7 @@ pub(crate) fn tvcov_analytical_supported(model: &CompiledModel) -> bool {
         return false;
     }
     // Output scaling: `None` / constant `ScalarScale` (a uniform per-jet divisor), or an
-    // η-dependent `ExpressionScale` whose subject-static quotient is applied post-walk by
+    // η-dependent `ExpressionScale` whose per-observation quotient is applied post-walk by
     // the adjoint's `closed_form_finish` (the same output stage the dose-superposition path
     // uses, #486 — closes the TV-cov + expression-scale gap). `scaling_supported` bounds the
     // scale program to the dispatch table; `PerCmt` is still not walk-served. LTBS is now admitted
@@ -1249,16 +1261,15 @@ pub struct ObsGrad {
 }
 
 /// The closed-form `init(...)` impulses over `T` (`pk::add_analytical_init_with`): each
-/// `A₀ = amount(θ, η, p)` from its compiled program, decayed by the closed-form kernel at
-/// every observation before the first reset, added to `preds` — before any scaling, as
-/// production adds them. `amount` is the PK-slot vector the amounts read; `decay[j]` the
+/// `A₀ = amount(θ, η, p)` from its compiled program, decayed by the closed-form kernel from
+/// the latest of the first record and the resets before each observation ([`init_laid_down_at`]), added to `preds` — before
+/// any scaling, as production adds them. `amount` is the PK-slot vector the amounts read; `decay[j]` the
 /// one observation `j` decays with (`None`: `amount`'s, the non-IOV convention). `None`
 /// when an init has no compiled amount program.
 pub(crate) fn add_closed_form_init_g<T: crate::sens::num::vm::VmNum>(
     model: &CompiledModel, subject: &Subject, theta: &[T], eta: &[T], amount: &[T],
     decay: Option<&[Vec<T>]>, preds: &mut [T],
 ) -> Option<()> {
-    let first_reset = subject.reset_times.iter().copied().fold(f64::INFINITY, f64::min);
     let slot = |p: &[T], s: usize| p.get(s).copied().unwrap_or(T::from_f64(0.0));
     for init in &model.analytical_init {
         let prog = init.amount_deriv.as_ref()?;
@@ -1269,8 +1280,10 @@ pub(crate) fn add_closed_form_init_g<T: crate::sens::num::vm::VmNum>(
         if !a0.br_abs_lt(f64::INFINITY) {
             continue;
         }
+        let t_first = crate::ode::predictions::subject_integration_start(subject);
         for (j, &t) in subject.obs_times.iter().enumerate() {
-            if t < 0.0 || t >= first_reset {
+            let origin = init_laid_down_at(subject, t_first, t);
+            if t < origin {
                 continue;
             }
             let p: &[T] = decay.and_then(|d| d.get(j)).map_or(amount, |v| v.as_slice());
@@ -1278,7 +1291,7 @@ pub(crate) fn add_closed_form_init_g<T: crate::sens::num::vm::VmNum>(
                 model.pk_model,
                 init.cmt,
                 a0,
-                T::from_f64(t),
+                T::from_f64(t - origin),
                 slot(p, PK_IDX_CL),
                 slot(p, PK_IDX_V),
                 slot(p, PK_IDX_Q),

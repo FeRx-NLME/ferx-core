@@ -1,0 +1,6 @@
+# NONMEM 7.6.0 (image nonmem:7.6.0-anchor), nonmem_anchor/param_corr_sim.ctl (#3256).
+# Regenerate from nonmem_anchor/: python3 param_corr_sim_gen.py; nmfe76 param_corr_sim.ctl param_corr_sim.lst;
+# python3 param_corr_sim_gen.py sim.tab
+corr(CL, V   log-normal x additive  ): mean 0.303720, SD 0.003967, SE of mean 0.000887, 20 subproblems of 100000
+corr(CL2, V2 log-normal x log-normal): mean 0.284278, SD 0.010240, SE of mean 0.002290, 20 subproblems of 100000
+corr(CL3, V3 log-normal x additive, unequal variances): mean 0.303593, SD 0.002685, SE of mean 0.000600, 20 subproblems of 100000

@@ -1148,13 +1148,8 @@ fn fit_unstamped(
     // (ODE-accumulated hazard) — reject rather than mis-fit (#741).
     #[cfg(feature = "survival")]
     first_error(&check_survival_tv_covariates(model, population))?;
-    // The `TIME` axis of the same freeze: an ODE-accumulated hazard integrates the
-    // disposition at its TIME=0 snapshot while the Gaussian half reads `$PK` at every
-    // record, so a TIME-dependent CL/V/init would put the two halves of the objective on
-    // different concentration curves (#1853).
-    #[cfg(feature = "survival")]
-    first_error(&check_survival_time_dependent_pk_diags(model))?;
-    // The same freeze on a drug-driven CTMM generator's `[odes]` solve (#1918).
+    // A TIME-dependent disposition on a drug-driven CTMM generator's `[odes]` solve
+    // (#1918). The ODE-accumulated hazard's state pass reads `$PK` per record (#1920).
     #[cfg(feature = "markov")]
     first_error(&check_ctmm_time_dependent_pk_diags(model))?;
     // Binary/categorical (#760): reject an observed state outside {0,1} up front. The
@@ -2133,27 +2128,6 @@ fn fit_inner(
         let suggested = crate::suggest_start::inits_from_nca(model, population, method)?;
         stage_params = suggested.params;
         accumulated_warnings.extend(suggested.warnings);
-    }
-
-    // Warn if any subject has a non-numeric ID.  sdtab() parses subject IDs
-    // as f64 and falls back to a 1-based loop index when parsing fails; the
-    // fallback produces a misleading ID column that breaks downstream joins.
-    // NONMEM data always uses numeric IDs, so this fires only for malformed
-    // input.
-    let non_numeric_ids: Vec<&str> = population
-        .subjects
-        .iter()
-        .filter(|s| s.id.parse::<f64>().is_err())
-        .map(|s| s.id.as_str())
-        .collect();
-    if !non_numeric_ids.is_empty() {
-        accumulated_warnings.push(format!(
-            "Non-numeric subject IDs detected ({} subject(s), e.g. {:?}). \
-             The sdtab ID column will fall back to a 1-based loop index for \
-             these subjects, which will break any downstream join by ID.",
-            non_numeric_ids.len(),
-            non_numeric_ids.first().unwrap_or(&""),
-        ));
     }
 
     // Capture initial parameter values after NCA override so the stored
@@ -3209,7 +3183,9 @@ fn fit_inner(
         // An `[odes] init(...)` re-seeded at a reset reads the reset row's own snapshot
         // in the state pass, as `ipred` does (#1133, #2133); only the disposition stays
         // at the first-observation snapshot, which W_DERIVED_CMT_TV_ODE above covers.
-        if model.ode_spec.is_none() && all_records.subjects.iter().any(|s| s.has_resets()) {
+        // A reset on the subject's first record is a no-op, so its states exist (#3094).
+        if model.ode_spec.is_none() && all_records.subjects.iter().any(|s| s.has_effective_resets())
+        {
             warnings.push(
                 "W_DERIVED_CMT_RESET_ANALYTICAL: analytical model with EVID=3/4 \
                  reset events — compartment states and compartment-based integrals \
@@ -3495,11 +3471,22 @@ fn fit_inner(
         // share before any reread.
         // The source says what the contributions score, and the scorer splits out the terms
         // the predictions cannot describe (#2267): under quadrature only the data terms, as
-        // the FOCE/FOCEI curvature parts are not parts of its term (#3149).
-        let source =
-            ContributionSource::of(objective_stage, options, mixest_classes.is_some(), ofv_prior);
+        // the FOCE/FOCEI curvature parts are not parts of its term (#3149). The quadrature
+        // term itself is then scored first, so a subject with no non-Gaussian data term
+        // still names the term that failed (#3195).
+        let source = ContributionSource::of(
+            objective_stage,
+            options,
+            mixest_classes.is_some(),
+            ofv_prior,
+            saem_objective.as_ref().map(|o| o.kind),
+        );
         let scorer = |i: usize, data: &Subject, s: &SubjectResult| {
-            contribution_terms(
+            let quadrature = agq_term.map(|(n_agq, _)| super::postfit::ContributionTerm {
+                name: format!("quadrature marginal (n_agq = {n_agq})"),
+                nll: s.ofv_contribution / 2.0,
+            });
+            let data_terms = contribution_terms(
                 model,
                 data,
                 &result.params,
@@ -3508,7 +3495,8 @@ fn fit_inner(
                 options.interaction,
                 result.kappas.get(i).map_or(&[][..], |k| k.as_slice()),
                 mixest_classes.as_ref().and_then(|m| m.get(i).copied()),
-            )
+            );
+            quadrature.into_iter().chain(data_terms).collect()
         };
         let msg = name_nonfinite_subjects(
             msg,
@@ -3618,7 +3606,10 @@ fn fit_inner(
             let shift = if otc::tightened_override(model, &stage).is_none() {
                 None
             } else if !stage.ode_ofv_check {
-                let (msg, entry) = super::postfit::ode_ofv_check_off_warning();
+                // With the check off, the post-fit pass is the only solver-health reading at
+                // the final estimates, so a damaged solve is not called unaffected (#3154).
+                let unreliable = otc::unclean_integration(&ode_solver_stats).is_some();
+                let (msg, entry) = super::postfit::ode_ofv_check_off_warning(unreliable);
                 warnings.push(msg);
                 native_warnings.push(entry);
                 None
@@ -3648,8 +3639,8 @@ fn fit_inner(
                         native_warnings.push(entry);
                     }
                 }
-                Some(Err(reason)) => {
-                    let (msg, entry) = super::postfit::ode_ofv_not_checked_warning(&reason);
+                Some(Err(unchecked)) => {
+                    let (msg, entry) = super::postfit::ode_ofv_not_checked_warning(&unchecked);
                     warnings.push(msg);
                     native_warnings.push(entry);
                 }
@@ -3721,9 +3712,10 @@ fn fit_inner(
     let (cov_eigenvalues, cov_condition_number) =
         cov_diagnostics(result.covariance_matrix.as_ref());
 
-    // Derive per-eta lognormal flags from mu_refs, keyed by eta name.
-    // Etas absent from mu_refs (conditional / complex / logit) are treated as
-    // additive (false) and a warning is added when they participate in a block.
+    // Per-eta mu-ref log flags, stored on `FitResult::eta_log_transformed`
+    // (and in `.fitrx`). The parameter-scale correlation does not read them:
+    // it is keyed on each ETA's type alone (#3256), because the flag is false
+    // for a log-normal kappa inside `exp(ETA_V + KAPPA_V)`.
     let eta_log_transformed: Vec<bool> = result
         .params
         .omega
@@ -3732,28 +3724,8 @@ fn fit_inner(
         .map(|name| model.mu_refs.get(name).map(|r| r.log_transformed()).unwrap_or(false))
         .collect();
 
-    let omega_param_corr = compute_param_corr(
-        &result.params.omega.matrix,
-        &eta_log_transformed,
-        &result.params.omega.eta_names,
-        "omega_param_corr",
-        &mut warnings,
-    );
-
-    let omega_iov_param_corr = result.params.omega_iov.as_ref().and_then(|iov| {
-        let kappa_log: Vec<bool> = model
-            .kappa_names
-            .iter()
-            .map(|name| model.kappa_mu_refs.get(name).map(|r| r.log_transformed()).unwrap_or(false))
-            .collect();
-        compute_param_corr(
-            &iov.matrix,
-            &kappa_log,
-            &model.kappa_names,
-            "omega_iov_param_corr",
-            &mut warnings,
-        )
-    });
+    let (omega_param_corr, omega_iov_param_corr) =
+        super::postfit::param_corrs(model, &result.params, population, &mut warnings);
 
     // DW autocorrelation warnings
     let serial_line = model
@@ -3872,6 +3844,7 @@ fn fit_inner(
         sir_ci_kappa: None,
         sir_ess: None,
         sir_resamples_packed: None,
+        sir_resamples_columns: None,
         importance_sampling: is_result,
         saem_objective,
         impmap_trace: result.impmap_trace.clone(),
@@ -3942,7 +3915,11 @@ fn fit_inner(
         kappa_param_types: model.kappa_param_types.clone(),
         data_bindings: model.data_bindings().clone(),
         theta_transform: model.theta_transform.clone(),
+        theta_lower: result.params.theta_lower.clone(),
         sigma_types: model.error_spec.sigma_types(result.params.sigma.values.len()),
+        sigma_log_scale: model
+            .error_spec
+            .sigma_log_scale(result.params.sigma.values.len(), model.log_transform),
         cov_eigenvalues,
         cov_condition_number,
         bic_inputs,

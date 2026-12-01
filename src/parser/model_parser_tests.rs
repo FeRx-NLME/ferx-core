@@ -1584,6 +1584,31 @@ fn dose_attr_read_in_odes_rhs_is_matched_case_insensitively() {
     );
 }
 
+/// #1931: the #993 walk counts only reads that can reach a derivative row. `F` read into an
+/// intermediate that a later line overwrites on every path is never applied, so the model is
+/// accepted; the same read with the kill removed, or with the overwrite inside one `if` arm
+/// (the other path keeps the `F`-reading value), is the double use and is rejected.
+#[test]
+fn a_killed_dose_attr_read_in_odes_is_not_a_double_use() {
+    let with =
+        |body: &str| dose_attr_rhs_model("F").replace("  d/dt(central) = -F * central", body);
+    let killed = with("  K = F * central\n  K = 0.1 * central\n  d/dt(central) = -K");
+    if let Err(e) = parse_model_string(&killed) {
+        panic!("a killed read of F applies it nowhere: {e}");
+    }
+    for (what, body) in [
+        ("live twin", "  K = F * central\n  d/dt(central) = -K"),
+        (
+            "conditional overwrite",
+            "  K = F * central\n  if (central > 1.0) {\n    K = 0.1 * central\n  }\n  \
+             d/dt(central) = -K",
+        ),
+    ] {
+        let err = expect_parse_err(&with(body));
+        assert!(err.contains("reserved dose-attribute name"), "{what}: {err}");
+    }
+}
+
 /// Build a 1-compartment ODE model that declares dose attribute `name` and reads it
 /// in an `init(...)` seed — never in the RHS. Companion to [`dose_attr_rhs_model`],
 /// which is the rejected shape; this is the accepted one (#1046).
@@ -13914,6 +13939,49 @@ fn test_diffusion_block_fix_flag() {
     assert!(m.default_params.theta_fixed[idx], "DIFF_CENTRAL should be FIX");
 }
 
+/// `(index, lower, upper, fixed)` of `DIFF_CENTRAL` in a parsed diffusion model.
+fn diff_central_bounds(diffusion_lines: &str) -> (f64, f64, f64, bool) {
+    let parsed = parse_full_model(&minimal_ode_model_with_diffusion(diffusion_lines)).unwrap();
+    let p = &parsed.model.default_params;
+    let idx = parsed.model.theta_names.iter().position(|n| n == "DIFF_CENTRAL").unwrap();
+    (p.theta[idx], p.theta_lower[idx], p.theta_upper[idx], p.theta_fixed[idx])
+}
+
+#[test]
+fn test_diffusion_block_default_bounds() {
+    assert_eq!(diff_central_bounds("  central ~ 0.05"), (0.05, 0.0, f64::INFINITY, false));
+}
+
+#[test]
+fn test_diffusion_block_explicit_bounds() {
+    // #19: `STATE ~ init (lower, upper)` sets the DIFF_<STATE> theta bounds.
+    assert_eq!(diff_central_bounds("  central ~ 0.1 (1e-6, 100.0)"), (0.1, 1e-6, 100.0, false));
+    assert_eq!(diff_central_bounds("  central ~ 0.1(1e-6,100)"), (0.1, 1e-6, 100.0, false));
+    assert_eq!(diff_central_bounds("  central ~ 0.1 (1e-6, 100.0) FIX"), (0.1, 1e-6, 100.0, true));
+    assert_eq!(
+        diff_central_bounds("  central ~ 0.1 (1e-6, 100.0) # note"),
+        (0.1, 1e-6, 100.0, false)
+    );
+}
+
+#[test]
+fn test_diffusion_block_rejects_bad_bounds() {
+    for (line, needle) in [
+        // trailing text used to be silently dropped by the unanchored regex
+        ("  central ~ 0.1 (1e-6)", "invalid line"),
+        ("  central ~ 0.1 junk", "invalid line"),
+        ("  central ~ 0.1 (-1, 100)", "0 <= lower < upper"),
+        ("  central ~ 0.1 (1, 1)", "0 <= lower < upper"),
+        ("  central ~ 0.1 (0.2, 100)", "outside its bounds"),
+        ("  central ~ 200 (0.2, 100)", "outside its bounds"),
+    ] {
+        let Err(err) = parse_full_model(&minimal_ode_model_with_diffusion(line)) else {
+            panic!("`{line}` must be rejected")
+        };
+        assert!(err.contains(needle), "`{line}`: expected `{needle}` in: {err}");
+    }
+}
+
 #[test]
 fn test_diffusion_block_unknown_state_error() {
     let src = minimal_ode_model_with_diffusion("  depot ~ 0.01");
@@ -15108,7 +15176,7 @@ fn test_scaling_intermediate_keeps_the_analytic_readout_path() {
     }
 }
 
-/// `obs_scale` is a subject-static divisor, so a `TIME` reference in it is
+/// An `obs_scale` expression is handed no time, so a `TIME` reference in it is
 /// rejected (#1028). Routing that reference through an intermediate must not
 /// launder it — the inlining happens before the check.
 #[test]
@@ -15116,7 +15184,7 @@ fn test_scaling_intermediate_cannot_smuggle_time_into_obs_scale() {
     let src = analytical_model_with_scaling(Some("  K = 1 + TIME\n  obs_scale = K\n"));
     let err = parse_model_string(&src).expect_err("TIME in obs_scale must be rejected");
     assert!(
-        err.contains("subject-static divisor"),
+        err.contains("has no `TIME` of its own"),
         "expected the obs_scale TIME rejection, got: {}",
         err
     );
@@ -16321,9 +16389,8 @@ fn scaling_obs_scale_indiv_param_is_not_a_covariate() {
     );
 }
 
-/// `obs_scale` is a subject-static divisor — `apply_scaling` evaluates it once per
-/// subject at t = 0 and divides the whole prediction vector by the result — so a
-/// `TIME` reference in it would always read the t=0 value. Reject it (naming Form C
+/// An `obs_scale` expression is evaluated per observation (#3248) but handed no time,
+/// so a `TIME` reference in it would always read the t=0 default. Reject it (naming Form C
 /// as the place for a time-dependent readout) rather than serve the silent
 /// collapse. Both spellings of the built-in are caught.
 #[test]
@@ -16333,9 +16400,12 @@ fn scaling_obs_scale_rejects_the_time_builtin() {
         let err =
             parse_model_string(&src).expect_err("obs_scale referencing TIME must be rejected");
         assert!(
-            err.contains("subject-static") && err.contains("y = <expr>"),
-            "error for `{expr}` must explain the subject-static divisor and point at \
-             Form C, got: {err}"
+            err.contains("no `TIME` of its own")
+                && err.contains("individual parameter the scale reads")
+                && err.contains("y = <expr>")
+                && !err.contains("subject-static"),
+            "error for `{expr}` must say the expression has no TIME, point at an individual \
+             parameter and at Form C, and not call the divisor subject-static (#3248), got: {err}"
         );
     }
 }
@@ -16822,7 +16892,7 @@ fn dm_reference(e: &Expression, vars: &[Dm], covs: &[f64], time: f64) -> Dm {
                 BinOp::Mul => a * b,
                 BinOp::Div if b.value.abs() < 1e-30 => Dm::constant(0.0),
                 BinOp::Div => a / b,
-                BinOp::Mod => unreachable!("not used by these fixtures"),
+                BinOp::Mod | BinOp::Shape(..) => unreachable!("not used by these fixtures"),
             }
         }
         Expression::UnaryFn(name, arg) if name == "exp" => {
@@ -24103,10 +24173,11 @@ fn a_time_dependent_hazard_does_not_make_the_pk_block_non_autonomous() {
     );
 }
 
-/// The narrowing is scoped to joint models by construction: with no injected
-/// lines the filter is empty and the new flag *is* the old one. Asserted for
-/// both a time-reading and an autonomous RHS, and in a build without the
-/// `survival` feature this is the only shape that exists.
+/// The `__chz` narrowing is scoped to joint models by construction: with no
+/// injected lines the filter removes only dead assignments (#1931), so on a
+/// program without one the new flag *is* the old one. Asserted for both a
+/// time-reading and an autonomous RHS, and in a build without the `survival`
+/// feature this is the only shape that exists.
 #[test]
 fn without_an_event_model_the_narrow_flag_equals_the_wide_one() {
     fn flags(term: &str) -> (bool, bool, bool) {
@@ -24150,6 +24221,46 @@ fn without_an_event_model_the_narrow_flag_equals_the_wide_one() {
             "pk_reads_absolute_time on `{term}` with no [event_model]"
         );
     }
+}
+
+/// #1931: the PK-block view is kill-aware. A `TIME` read in an `[odes]` intermediate that a
+/// later line overwrites before any derivative reads it never reaches a state, so the PK block
+/// is autonomous — while the wide flag, which asks whether any statement reads `TIME` at all,
+/// still says yes (the straddle). With the kill removed, or the overwrite inside one `if` arm,
+/// the read reaches `central` and the PK block is non-autonomous.
+#[test]
+fn a_killed_time_read_does_not_make_the_pk_block_non_autonomous() {
+    fn flags(body: &str) -> (bool, bool) {
+        let src = format!(
+            r"
+[parameters]
+  theta TVCL(1.0, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+[odes]
+{body}
+  d/dt(central) = -K * (CL/V) * central
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"
+        );
+        let m = parse_model_string(&src).expect("parse");
+        let p = m.ode_spec.as_ref().and_then(|o| o.rhs_program.as_ref()).expect("rhs program");
+        (p.reads_model_time(), p.pk_reads_model_time())
+    }
+    assert_eq!(flags("  K = 1.0 + 0.01 * TIME\n  K = 2.0"), (true, false), "killed TIME read");
+    assert_eq!(flags("  K = 1.0 + 0.01 * TIME"), (true, true), "live twin");
+    assert_eq!(
+        flags("  K = 1.0 + 0.01 * TIME\n  if (central > 1.0) {\n    K = 2.0\n  }"),
+        (true, true),
+        "an overwrite inside one `if` arm is not a kill"
+    );
 }
 
 /// The exclusion is keyed on the **slot** the parser injected, never on the name.
@@ -27951,11 +28062,11 @@ fn the_pattern_three_pair_straddles_the_old_gate() {
         Expression::BinOp(Box::new(Expression::Theta(1)), BinOp::Add, Box::new(Expression::Eta(1)));
     let three = Expression::BinOp(Box::new(two.clone()), BinOp::Add, Box::new(Expression::Eta(2)));
     assert_eq!(
-        classify_expr(&two, 4).map(|c| c.param_type),
+        classify_expr(&two, 4, 4).map(|c| c.param_type),
         Some(Additive),
         "twin 1 must be the old Pattern 3"
     );
-    assert_eq!(classify_expr(&three, 4), None, "twin 2 must miss every pattern");
+    assert_eq!(classify_expr(&three, 4, 4), None, "twin 2 must miss every pattern");
 
     let base = "  CL = TVCL * exp(ETA_CL)\n";
     let m1 = eta_scale_model(&format!("{base}  V = TVV + ETA_V"), "");
@@ -29586,8 +29697,8 @@ fn assert_inliner_matches_eager(
         n += 1;
         changed += usize::from(format!("{raw:?}") != format!("{want:?}"));
         assert_eq!(
-            format!("{:?}", classify_mu_ref(view, tn, en, &[])),
-            format!("{:?}", classify_mu_ref(want, tn, en, &[])),
+            format!("{:?}", classify_mu_ref(view, tn, en, en.len(), &[])),
+            format!("{:?}", classify_mu_ref(want, tn, en, en.len(), &[])),
             "{label}: `{name}` mu-ref"
         );
         // A group's typical value compares by value: the program keeps each
@@ -30609,7 +30720,7 @@ fn too_many_unbound_parameters_for_the_free_slots_is_refused() {
 /// `--features survival`"), so an ungated test here is red in the `--features ci` job and
 /// green in the one that has it. `cargo check --tests` cannot see it — the gate is the
 /// parser's answer at run time, not a compile error.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 fn time_taint_model(ip: &str) -> CompiledModel {
     let m = format!(
         r"
@@ -30644,7 +30755,7 @@ fn time_taint_model(ip: &str) -> CompiledModel {
 }
 
 /// `(name, reads TIME)` pairs, in declaration order, for the model built from `ip`.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 fn time_mask_of(ip: &str) -> Vec<(String, bool)> {
     let model = time_taint_model(ip);
     let mask = model
@@ -30663,7 +30774,7 @@ fn time_mask_of(ip: &str) -> Vec<(String, bool)> {
 
 /// `name`'s entry in the mask; panics if the model has no such parameter, so a renamed
 /// fixture fails loudly instead of silently asserting about nothing.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 fn reads_time(mask: &[(String, bool)], name: &str) -> bool {
     mask.iter()
         .find(|(n, _)| n == name)
@@ -30675,7 +30786,7 @@ fn reads_time(mask: &[(String, bool)], name: &str) -> bool {
 /// is flagged and its time-free siblings are not. Both halves matter — a mask stuck
 /// on `true` (the whole-block flag `uses_time_builtin`, which the refusal must not
 /// use) passes the first assertion and fails the rest.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 #[test]
 fn the_time_mask_flags_only_the_parameter_that_reads_time() {
     let mask = time_mask_of(
@@ -30694,7 +30805,7 @@ fn the_time_mask_flags_only_the_parameter_that_reads_time() {
 /// Taint is **transitive**: a parameter whose own right-hand side never mentions
 /// `TIME` still depends on it through an intermediate that does. The fixpoint is
 /// what finds this; a single straight-line pass would miss the forward reference.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 #[test]
 fn the_time_mask_propagates_through_an_intermediate() {
     let mask = time_mask_of(
@@ -30714,7 +30825,7 @@ fn the_time_mask_propagates_through_an_intermediate() {
 /// no branch body mentions `TIME`: which value `CL` takes is a function of `TIME`.
 /// `V` is assigned in the same `if` to pin that the rule is the condition's, not the
 /// branch's: both are tainted here, and the time-free control is `KA`, outside.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 #[test]
 fn the_time_mask_taints_an_assignment_under_a_time_reading_condition() {
     let mask = time_mask_of(
@@ -30749,7 +30860,7 @@ fn the_time_mask_taints_an_assignment_under_a_time_reading_condition() {
 ///
 /// `AUX` is the control: it is assigned in the `TIME`-reading arm, so it must be tainted
 /// either way, and `KA` outside the `if` must not be.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 #[test]
 fn the_time_mask_taints_an_else_if_body_governed_by_an_earlier_time_condition() {
     let mask = time_mask_of(
@@ -30778,7 +30889,7 @@ fn the_time_mask_taints_an_else_if_body_governed_by_an_earlier_time_condition() 
 
 /// No `TIME` anywhere in `[individual_parameters]` ⇒ every entry is `false`. The
 /// straddle against the three tests above, and the fast path the #1853 gate exits on.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 #[test]
 fn the_time_mask_is_empty_for_a_time_free_block() {
     let ip = "  CL   = TVCL * exp(ETA_CL)\n\
@@ -33512,8 +33623,8 @@ fn profile_accepts_every_affine_route_with_a_data_coefficient() {
     parse_full_model(&f1).unwrap_or_else(|e| panic!("F1: {e}"));
 }
 
-/// Through a function, a power, a remainder or an inline `if`: the construct and
-/// the site are named.
+/// Through a function, a power, a remainder, a shape transform or an inline `if`: the
+/// construct and the site are named.
 #[test]
 fn profile_refuses_a_route_through_a_function_power_or_inline_if() {
     for (indiv, y, construct, at) in [
@@ -33533,6 +33644,14 @@ fn profile_refuses_a_route_through_a_function_power_or_inline_if() {
             "  BASE = TVE0 + ETA_E0 + ETA_EM",
             "BASE + PLACEBO[STUDY] mod 2",
             "a remainder (`mod`)",
+            "in the `y` readout",
+        ),
+        // Nonlinear, but its second argument is data, which the generic binary
+        // arm reads as a data coefficient (#1716).
+        (
+            "  BASE = TVE0 + ETA_E0 + ETA_EM",
+            "BASE + boxcox(PLACEBO[STUDY], 0.5)",
+            "`boxcox(...)`",
             "in the `y` readout",
         ),
         (
@@ -34859,7 +34978,7 @@ fn a_log_normal_pattern_is_resolved_by_use() {
     );
     for e in [&mul, &sum] {
         assert_eq!(
-            classify_expr(e, 4).map(|c| c.param_type),
+            classify_expr(e, 4, 4).map(|c| c.param_type),
             Some(LogNormal),
             "{e:?} must be a log-normal pattern"
         );
@@ -36447,6 +36566,69 @@ fn mstep_optimizer_accepts_newton_and_names_it_in_the_error() {
     assert!(err.contains("bobyqa/lbfgs/newton"), "{err}");
 }
 
+// ── #1716: symbolic partials through a shape transform ──────────────────────
+
+/// The symbolic `IndivParamPartials` of a shaped parameter match FD of
+/// `pk_param_fn`, for every θ (the shape θ included) and every η: the
+/// `differentiate_with_chain` arm `∂h = ∂h/∂η·l' + ∂h/∂s·r'`.
+/// Dies under: the `DEta`/`DShape` partial nodes swapped, or either term of the
+/// chain dropped.
+#[test]
+fn indiv_partials_through_shape_transforms_match_fd() {
+    let model_str = "
+[parameters]
+  theta TVCL(7.5)
+  theta TVV(75.0)
+  theta TVKA(1.05)
+  theta LAMBDA(0.4)
+  theta NU(6.0)
+  theta LJD(0.7)
+  omega ETA_CL ~ 0.135
+  omega ETA_V  ~ 0.135
+  omega ETA_KA ~ 0.225
+  sigma EPS ~ 0.245
+
+[individual_parameters]
+  CL = TVCL * exp(boxcox(ETA_CL, LAMBDA))
+  V  = TVV  * exp(tdist(ETA_V, NU))
+  KA = TVKA * exp(johndraper(ETA_KA, LJD))
+
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+
+[error_model]
+  DV ~ proportional(EPS)
+";
+    let parsed = super::parse_full_model(model_str).unwrap();
+    let m = &parsed.model;
+    let partials = &m.indiv_param_partials;
+    assert_eq!(partials.names, vec!["CL", "V", "KA"]);
+    let theta = &[7.5, 75.0, 1.05, 0.4, 6.0, 0.7];
+    let cov: HashMap<String, f64> = HashMap::new();
+    for eta in [[0.3, -0.25, 0.4], [-0.35, 0.2, -0.15]] {
+        for i in 0..3 {
+            for k in 0..theta.len() {
+                let sym = eval_partial(partials, i, DiffAxis::Theta(k), theta, &eta, &cov);
+                let fd = fd_d_theta(m, i, k, theta, &eta, &cov);
+                assert!(
+                    (sym - fd).abs() < 1e-6 * sym.abs().max(fd.abs()).max(1e-8),
+                    "∂{}/∂θ_{k} at {eta:?}: sym={sym}, fd={fd}",
+                    partials.names[i],
+                );
+            }
+            for k in 0..3 {
+                let sym = eval_partial(partials, i, DiffAxis::Eta(k), theta, &eta, &cov);
+                let fd = fd_d_eta(m, i, k, theta, &eta, &cov);
+                assert!(
+                    (sym - fd).abs() < 1e-6 * sym.abs().max(fd.abs()).max(1e-8),
+                    "∂{}/∂η_{k} at {eta:?}: sym={sym}, fd={fd}",
+                    partials.names[i],
+                );
+            }
+        }
+    }
+}
+
 // ---- residual magnitudes that read the prediction (#3121) ------------------------------
 
 /// A compartment-free model with structural name `EFF` and readout `y`, under `error`.
@@ -36770,4 +36952,409 @@ fn a_zero_fix_block_goes_whole_and_a_zero_fix_kappa_stays() {
     assert_eq!(kappa.eta_names, ["ETA_CL", "ETA_V"]);
     assert_eq!(kappa.kappa_names, ["KAPPA_CL"], "a κ placeholder is left as declared");
     assert!(dropped_note(&kappa).is_some_and(|n| n.contains("omega ETA_Z1 ~ 0 FIX is held")));
+}
+
+/// The kink flag that turns the inner stall escape on by default (#3210). A branch counts when
+/// its condition or operand reads a random effect or a state, in `[individual_parameters]` or a
+/// `y` readout; a branch on time, a covariate or θ alone, one in `[derived]`, and an `[odes]`
+/// switch do not. Each mutation reddens its own rows: the predicate stuck at `true` reddens every
+/// negative, stuck at `false` every positive; dropping the dependence test reddens the TIME, WT
+/// and θ rows only; skipping block `if` conditions reddens the block-`if` row only, and not
+/// recursing into an `if` body or an `else` body reddens its nested row only; a taint blind to
+/// κ slots reddens the κ row only.
+#[test]
+fn prediction_has_kink_flags_an_eta_or_state_branch_on_the_prediction_path() {
+    let model = |indiv: &str, odes: &str, scaling: &str| {
+        format!(
+            "[parameters]\n  theta TVBASE(10.0, 0.1, 100.0)\n  theta K(0.15, 0.001, 5.0)\n  \
+             theta TVTH(4.0, 0.01, 50.0)\n  omega ETA_BASE ~ 0.04\n  omega ETA_TH ~ 0.09\n  \
+             sigma ADD_ERR ~ 0.15 (sd)\n[individual_parameters]\n  BASE = TVBASE * exp(ETA_BASE)\n  \
+             TH = TVTH * exp(ETA_TH)\n  F1 = BASE\n{indiv}\n[structural_model]\n  \
+             ode(obs_cmt=eff, states=[eff])\n[odes]\n  d/dt(eff) = {odes}\n[scaling]\n  \
+             y = {scaling}\n[error_model]\n  DV ~ additive(ADD_ERR)\n"
+        )
+    };
+    let decay = "-KI * eff";
+    let mut rows: Vec<(String, String, bool)> = ["abs", "floor", "ceil", "round"]
+        .iter()
+        .map(|f| {
+            let indiv = format!("  KI = K * exp({f}(ETA_BASE))");
+            (format!("{f}(η) in an individual parameter"), model(&indiv, decay, "eff"), true)
+        })
+        .collect();
+    rows.extend(
+        [
+            (
+                "clipped readout (state and η)",
+                model("  KI = K", decay, "if (eff - TH < 0) 0 else eff - TH"),
+                true,
+            ),
+            ("max readout, η in TH", model("  KI = K", decay, "max(eff - TH, 0)"), true),
+            (
+                "a readout branch on the state alone",
+                model("  KI = K", decay, "if (eff > 5) eff else 2 * eff"),
+                true,
+            ),
+            (
+                "an η reached through TH only",
+                model("  KI = if (TH > 5) K else 2 * K", decay, "eff"),
+                true,
+            ),
+            (
+                "block if on η",
+                model(
+                    "  if (ETA_BASE > 0) {\n    KI = K\n  } else {\n    KI = 2 * K\n  }",
+                    decay,
+                    "eff",
+                ),
+                true,
+            ),
+            (
+            "nested block if on η",
+            model(
+                "  if (K > 1) {\n    if (ETA_BASE > 0) {\n      KI = K\n    } else {\n      KI = 2 * K\n    \
+                 }\n  } else {\n    KI = 3 * K\n  }",
+                decay,
+                "eff",
+            ),
+            true,
+        ),
+        (
+            "block if on η inside an else body",
+            model(
+                "  if (K > 1) {\n    KI = K\n  } else {\n    KI = 2 * K\n    if (ETA_BASE > 0) {\n      \
+                 KI = 3 * K\n    }\n  }",
+                decay,
+                "eff",
+            ),
+            true,
+        ),
+        (
+            "a branch on a κ alone",
+            model("  KI = if (KAPPA_TH > 0) K else 2 * K", decay, "eff")
+                .replace("  sigma ADD_ERR", "  kappa KAPPA_TH ~ 0.04\n  sigma ADD_ERR"),
+            true,
+        ),
+        ("if on TIME", model("  KI = K", decay, "if (TIME > 6) eff else 2 * eff"), false),
+            ("if on WT", model("  KI = if (WT > 70) K else 2 * K", decay, "eff"), false),
+            ("a branch on θ alone", model("  KI = if (K > 1) K else 2 * K", decay, "eff"), false),
+            (
+                "an [odes] switch on the observed state",
+                model("  KI = K", "if (eff > 5) -KI * eff else -2 * KI * eff", "eff"),
+                false,
+            ),
+            ("a smooth readout", model("  KI = K", decay, "eff - TH"), false),
+        ]
+        .map(|(what, src, want)| (what.to_string(), src, want)),
+    );
+    let mut wrong = Vec::new();
+    for (what, src, want) in &rows {
+        let got = parse_full_model(src).unwrap_or_else(|e| panic!("{what}: {e}")).model;
+        if got.prediction_has_kink != *want {
+            wrong.push(format!("{what}: {}", got.prediction_has_kink));
+        }
+    }
+    // `warfarin_ode_time` has a branch on an unobserved state and on TAD in `[odes]`, and
+    // `max(IPRED)` in `[derived]`; the six done-5 ODE examples have no branch (#3210 m1).
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    for name in [
+        "warfarin_ode_time",
+        "mm_iv",
+        "mm_oral",
+        "emax_pkpd",
+        "one_cpt_iv_ode",
+        "pkpd_nonmem",
+        "transit_2cpt",
+    ] {
+        let parsed = parse_full_model_file(&dir.join(format!("{name}.ferx"))).expect(name);
+        if parsed.model.prediction_has_kink {
+            wrong.push(format!("{name}: true"));
+        }
+    }
+    assert!(wrong.is_empty(), "rows the flag got wrong: {wrong:#?}");
+}
+
+// ── #3262: the sign a random effect enters its scale with ──────────────────
+
+/// `(ETA_V's type, its sign)` in `eta_scale_model(indiv)`, with `CL` log-normal
+/// on `ETA_CL` prepended when `indiv` does not assign it, and the model.
+fn eta_v_sign(indiv: &str) -> (Option<crate::types::EtaParamType>, Option<i8>, CompiledModel) {
+    let indiv = if indiv.contains("CL =") {
+        indiv.to_string()
+    } else {
+        format!("  CL = TVCL * exp(ETA_CL)\n{indiv}")
+    };
+    let m = eta_scale_model(&indiv, "");
+    let k = m.eta_names.iter().position(|n| n == "ETA_V").expect("ETA_V declared");
+    (crate::io::output::eta_type(&m.eta_param_info, "ETA_V"), m.random_effect_signs[k], m)
+}
+
+/// The sign rows of #3262: `(label, [individual_parameters], type, sign)`.
+fn sign_rows() -> Vec<(&'static str, &'static str, crate::types::EtaParamType, Option<i8>)> {
+    use crate::types::EtaParamType::{Additive, LogNormal};
+    vec![
+        ("plain exp", "  V = TVV * exp(ETA_V)", LogNormal, Some(1)),
+        ("negated inside exp", "  V = TVV * exp(-ETA_V)", LogNormal, Some(-1)),
+        ("divided by exp", "  V = TVV / exp(ETA_V)", LogNormal, Some(-1)),
+        ("double flip: / and unary minus", "  V = TVV / exp(-ETA_V)", LogNormal, Some(1)),
+        ("subtracted inside exp", "  V = exp(TVV - ETA_V)", LogNormal, Some(-1)),
+        ("added inside exp", "  V = exp(TVV + ETA_V)", LogNormal, Some(1)),
+        // The sign of the η-free factor `A` is out of scope (#3262): η's own
+        // sign is +, as `∂ log|V|/∂η` is.
+        ("negated product (sign of A)", "  V = -(TVV * exp(ETA_V))", LogNormal, Some(1)),
+        ("negated exp factor (sign of A)", "  V = TVV * -exp(ETA_V)", LogNormal, Some(1)),
+        ("added", "  V = TVV + ETA_V", Additive, Some(1)),
+        ("subtracted", "  V = TVV - ETA_V", Additive, Some(-1)),
+        ("double flip: two subtractions", "  V = TVV - (TH_WT - ETA_V)", Additive, Some(1)),
+        ("unary minus in a sum", "  V = TVV + -ETA_V", Additive, Some(-1)),
+        ("leading unary minus", "  V = -ETA_V + TVV", Additive, Some(-1)),
+        ("negated alias", "  E = -ETA_V\n  V = TVV * exp(E)", LogNormal, Some(-1)),
+        ("alias negated at its use", "  E = ETA_V\n  V = TVV * exp(-E)", LogNormal, Some(-1)),
+        ("negated alias divided", "  E = -ETA_V\n  V = TVV / exp(E)", LogNormal, Some(1)),
+        // A pattern (`TV * exp(η)`, `TV + η`) on an intermediate the parameter
+        // reads negated: the pattern ETA's sign comes from the walk too.
+        (
+            "log-normal pattern divided into",
+            "  VI = TVV * exp(ETA_V)\n  V = TVCL / VI",
+            LogNormal,
+            Some(-1),
+        ),
+        ("additive pattern subtracted", "  E = TVV + ETA_V\n  V = TH_WT - E", Additive, Some(-1)),
+        // Audit row 3: the memo of `E`'s scale is relative to `E`, so its two
+        // leaves (+ and −) each multiply it by their own sign.
+        (
+            "alias with both signs",
+            "  E = if (WT > 70) ETA_V else -ETA_V\n  V = TVV * exp(E)",
+            LogNormal,
+            None,
+        ),
+        (
+            "inline if, both signs",
+            "  V = if (WT > 70) TVV * exp(ETA_V) else TVV * exp(-ETA_V)",
+            LogNormal,
+            None,
+        ),
+        (
+            "statement if, both signs",
+            "  if (WT > 70) {\n    V = TVV * exp(ETA_V)\n  } else {\n    V = TVV / exp(ETA_V)\n  }",
+            LogNormal,
+            None,
+        ),
+        // #3274 review r1 finding 3: an `if` without an `else` is a use too
+        // (its type is not, so the type stays the top-level one).
+        (
+            "if without else, opposite sign",
+            "  V = TVV * exp(ETA_V)\n  if (WT > 70) {\n    V = TVV * exp(-ETA_V)\n  }",
+            LogNormal,
+            None,
+        ),
+        (
+            "if without else, same sign",
+            "  V = TVV * exp(ETA_V)\n  if (WT > 70) {\n    V = 2 * TVV * exp(ETA_V)\n  }",
+            LogNormal,
+            Some(1),
+        ),
+        // Audit row 4: the sign is merged across every use of the ETA.
+        (
+            "two parameters, opposite signs",
+            "  CL = TVCL * exp(ETA_CL)\n  Q = TVCL * exp(-ETA_V)\n  V = TVV * exp(ETA_V)",
+            LogNormal,
+            None,
+        ),
+        (
+            "two parameters, one sign",
+            "  CL = TVCL * exp(ETA_CL)\n  Q = TVCL / exp(ETA_V)\n  V = TVV * exp(-ETA_V)",
+            LogNormal,
+            Some(-1),
+        ),
+    ]
+}
+
+/// #3262: the scale fold carries η's sign. Unary minus and the right operand
+/// of `-` flip it in a sum, the right operand of `/` flips it in a product,
+/// and the type is unchanged (CV% does not depend on the sign, #1724).
+/// Dies under: each flip rule removed in turn (the `exp(-η)`, `/ exp`,
+/// `TVV - η`, `exp(TVV - η)` rows); a flip applied in the wrong state (the
+/// sign-of-A rows); the leaf's sign not applied to an alias's scale (the alias
+/// rows); a memo holding absolute signs ("alias with both signs");
+/// `common_scale` taking the first leaf's sign (the `if` rows); the per-use
+/// signs not merged (the two-parameter rows).
+#[test]
+fn the_scale_fold_carries_the_eta_sign() {
+    let mut wrong = Vec::new();
+    for (label, indiv, want_t, want_s) in sign_rows() {
+        let (t, s, _) = eta_v_sign(indiv);
+        if (t, s) != (Some(want_t), want_s) {
+            wrong.push(format!("{label}: {t:?} {s:?}, want {want_t:?} {want_s:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #3262 P2: the fold's sign is the sign of the measured coefficient, `∂P/∂η`
+/// for `Additive` and `∂ log|P|/∂η` for `LogNormal`, by central differences of
+/// `V` on the value path at three ETA_V values (and both `WT` sides of an
+/// `if`). A row with no sign is skipped. An independent oracle: the fold is
+/// syntactic, the value path evaluates the model.
+/// Dies under: the fold and the value path disagreeing on any row.
+#[test]
+fn the_folded_sign_is_the_sign_of_the_measured_coefficient() {
+    use crate::types::EtaParamType::LogNormal;
+    let mut wrong = Vec::new();
+    for (label, indiv, want_t, want_s) in sign_rows() {
+        let Some(want_s) = want_s else { continue };
+        let (_, _, m) = eta_v_sign(indiv);
+        let k = m.eta_names.iter().position(|n| n == "ETA_V").unwrap();
+        let n_axes = m.n_eta + m.n_kappa;
+        for wt in [60.0, 80.0] {
+            let cov: HashMap<String, f64> = [("WT".to_string(), wt)].into();
+            for e0 in [-0.3, 0.0, 0.4] {
+                let v_at = |e: f64| {
+                    let mut eta = vec![0.05; n_axes];
+                    eta[k] = e;
+                    let map =
+                        m.indiv_param_value_map(&m.default_params.theta, &eta, &cov, 0.0, None);
+                    let v = map["V"];
+                    if want_t == LogNormal {
+                        v.abs().ln()
+                    } else {
+                        v
+                    }
+                };
+                let h = 1e-5;
+                let d = (v_at(e0 + h) - v_at(e0 - h)) / (2.0 * h);
+                assert!(d.is_finite(), "{label}: {d}");
+                if (d - f64::from(want_s)).abs() > 1e-6 {
+                    wrong.push(format!("{label} (WT {wt}, η {e0}): measured {d}, fold {want_s}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #3262 audit row 8: a kappa carries its sign the same way, on its own slot
+/// after the BSV ETAs (`random_effect_signs[n_eta + k]`).
+/// Dies under: the kappa signs not appended (a short vector), appended in
+/// place of the ETAs', or the fold's sign dropped for a kappa.
+#[test]
+fn a_kappa_carries_its_sign() {
+    use crate::types::EtaParamType::LogNormal;
+    let cases = [
+        ("subtracted inside exp", "  V = TVV * exp(ETA_V - K)", Some(-1)),
+        ("added inside exp", "  V = TVV * exp(ETA_V + K)", Some(1)),
+        ("two uses, both signs", "  V = TVV * exp(ETA_V + K)\n  Q = TVV * exp(-K)", None),
+    ];
+    for (label, line, want) in cases {
+        let m = eta_scale_model(&format!("  CL = TVCL * exp(ETA_CL)\n{line}"), "");
+        assert_eq!(m.random_effect_signs.len(), m.n_eta + m.n_kappa, "{label}");
+        assert_eq!(m.kappa_param_types, [LogNormal], "{label}");
+        let eta = &m.random_effect_signs;
+        assert_eq!(eta[m.n_eta], want, "{label}: kappa");
+        assert_eq!(eta[..m.n_eta], [Some(1), Some(1)], "{label}: ETAs");
+    }
+}
+
+/// #3262 P3: none of the negated forms is mu-referenced, so SAEM, IMP and
+/// Bayes never read them as `θ + η` and need no sign. The plain forms are, as
+/// the control. Pins step 1 of the plan.
+/// Dies under: `find_exp_eta_in_mul` taking `exp(η1 - η2)` or `exp(-η)` like
+/// `exp(η1 + η2)`, or the product walk entering `/`; `detect_pattern` taking
+/// `θ - η` like `θ + η`.
+#[test]
+fn negated_etas_are_not_mu_referenced() {
+    let (th, et) = (&["TVV"][..], &["ETA_V", "K"][..]);
+    let negated = [
+        "V = TVV * exp(-ETA_V)",
+        "V = TVV / exp(ETA_V)",
+        "V = exp(TVV - ETA_V)",
+        "V = TVV - ETA_V",
+        "V = TVV * exp(ETA_V - K)",
+        "V = TVV * exp(K - ETA_V)",
+    ];
+    for src in negated {
+        assert!(!detect_plain(src, th, et).contains_key("ETA_V"), "{src}");
+    }
+    let plain = ["V = TVV * exp(ETA_V)", "V = TVV + ETA_V", "V = TVV * exp(ETA_V + K)"];
+    for src in plain {
+        assert!(detect_plain(src, th, et).contains_key("ETA_V"), "control: {src}");
+    }
+}
+
+/// #3274 review r1 finding 3: walking every definition must not count the
+/// parser's readout mirror `__ferx_ro_eta0 = ETA_CL` (a bare copy, #486) as
+/// a `+η` use, or a negated ETA read by a Form-C readout would have no sign.
+/// Dies under: the synthetic-parameter skip removed from `walked_scale`.
+#[test]
+fn a_readout_mirror_is_not_a_use_of_the_eta() {
+    let src = ode_model_with_scaling(
+        "ode(states=[depot, central])",
+        Some("  y = central / V * TVCL + ETA_CL\n"),
+    )
+    .replace("  CL = TVCL * exp(ETA_CL)", "  CL = TVCL / exp(ETA_CL)");
+    let model = parse_model_string(&src).expect("parses");
+    assert!(
+        model.indiv_param_names.iter().any(|n| n.starts_with("__ferx_ro_eta")),
+        "the readout must create the ETA mirror: {:?}",
+        model.indiv_param_names
+    );
+    assert_eq!(model.random_effect_signs[0], Some(-1));
+}
+
+/// #3342: `has_structural_model` is false exactly for the endpoint-only models,
+/// whose `pk_model` is a placeholder, and true for analytical PK, ODE,
+/// compartment-free and PK-driven TTE models.
+#[test]
+fn has_structural_model_is_false_only_without_a_structural_model() {
+    let parse = |name: &str, src: &str| {
+        parse_model_string(src).unwrap_or_else(|e| panic!("{name} should parse: {e}"))
+    };
+    #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
+    let mut with: Vec<(&str, &str)> = vec![
+        ("warfarin", include_str!("../../examples/warfarin.ferx")),
+        ("warfarin_ode", include_str!("../../examples/warfarin_ode.ferx")),
+    ];
+    #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
+    let mut without: Vec<(&str, &str)> = Vec::new();
+    #[cfg(feature = "survival")]
+    {
+        // A TTE with an analytical PK structure (#3342: ferx-r keeps its PK label) and
+        // a joint PK-TTE on ODEs.
+        with.push(("tte_exponential", include_str!("../../examples/tte_exponential.ferx")));
+        with.push(("pktte_joint", include_str!("../../examples/pktte_joint.ferx")));
+        without.push(("binary_logistic", include_str!("../../examples/binary_logistic.ferx")));
+        without.push(("tte_weibull", include_str!("../../examples/tte_weibull.ferx")));
+        without.push(("rtte_exponential", include_str!("../../examples/rtte_exponential.ferx")));
+        without.push(("count_pois", include_str!("../../nonmem_anchor/count_pois.ferx")));
+    }
+    #[cfg(feature = "markov")]
+    {
+        with.push(("ctmm_pd_2state", include_str!("../../examples/ctmm_pd_2state.ferx")));
+        without.push(("ctmm_2state", include_str!("../../examples/ctmm_2state.ferx")));
+        without.push(("dtmm_2state", include_str!("../../examples/dtmm_2state.ferx")));
+    }
+    for (name, src) in with {
+        assert!(parse(name, src).has_structural_model(), "{name} declares a structural model");
+    }
+    for (name, src) in without {
+        let mut model = parse(name, src);
+        assert!(!model.has_structural_model(), "{name} has no structural model");
+        assert!(!model.is_ode_based() && !model.is_algebraic(), "{name}");
+        // Derived from the model's structure, not from analysis metadata that a
+        // caller may replace.
+        model.indiv_param_partials = IndivParamPartials::empty();
+        assert!(!model.has_structural_model(), "{name} after replacing its partials");
+    }
+    let algebraic =
+        parse("algebraic", &algebraic_model_str("  y = E0 - EMAX * TIME / (ET50 + TIME)\n"));
+    assert!(algebraic.is_algebraic() && algebraic.has_structural_model());
+    // The invariant the derivation rests on: a structural model never comes with an
+    // empty error spec, because an empty `[error_model]` is refused.
+    let warfarin = include_str!("../../examples/warfarin.ferx");
+    let cut = warfarin.find("[error_model]").expect("warfarin has an [error_model]");
+    let rest = &warfarin[cut + "[error_model]".len()..];
+    let end = rest.find("\n[").map_or(warfarin.len(), |k| cut + "[error_model]".len() + k);
+    let emptied = format!("{}[error_model]\n{}", &warfarin[..cut], &warfarin[end..]);
+    let err = parse_model_string(&emptied).expect_err("an empty [error_model] must not parse");
+    assert!(err.contains("Missing [error_model]"), "refused for its error model: {err}");
 }

@@ -121,10 +121,10 @@ differences. Covariate changes carried by EVID=2 records between observations ar
 supported, as are combinations with EVID 3/4 resets, **steady-state dosing**, a
 **constant `obs_scale` divisor**, and **inter-occasion variability (IOV)** (the
 covariate and κ both switch the individual parameters across occasions, including
-subject-static expression `obs_scale` divisors since #590). A non-IOV **ODE** model
+expression `obs_scale` divisors since #590, evaluated per observation since #3248). A non-IOV **ODE** model
 with time-varying covariates now also stays analytic when combined with an
 **expression-based output scaling** (`obs_scale = <expr>`, applied as a
-subject-static post-walk quotient), an **`EVID=2` covariate-only breakpoint**, or
+post-walk quotient at each observation's own record, #3248), an **`EVID=2` covariate-only breakpoint**, or
 **`init(...)` initial conditions** (seeded at the subject's first-record covariate
 snapshot, all since #486) — including when `init(...)` is combined with an
 **EVID 3/4 reset**. Time-varying covariates with **dose lagtime** on the
@@ -152,10 +152,10 @@ the compartment restarts at `1400`, not `700`. The same holds for the row's `OCC
 `iov_column`: a reset that opens a new occasion re-seeds under that occasion's κ. Anchored
 against NONMEM 7.6.0 in `nonmem_anchor/reset_init_snapshot_{A,B,C,D,E,F,G,H,J}.ctl`.
 
-One gap remains (#1135): an **analytical** (closed-form) model using
-`[initial_conditions]` drops its baseline at the first reset and never re-deposits it,
-where NONMEM re-applies `A_0`. Use an `[odes]` model if you need a baseline that
-survives a reset.
+One gap remains: an **analytical** (closed-form) model using `[initial_conditions]`
+re-deposits its baseline at a reset (#3140) but evaluates it once per subject, at `t = 0`,
+so the `1400` above stays `700` there. Use an `[odes]` model if the baseline reads a
+covariate, or an individual parameter that reads `TIME`, that steps at a reset.
 :::
 
 ## Covariate table

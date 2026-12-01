@@ -157,28 +157,36 @@ fn model_path(args: &[String]) -> Result<&str, String> {
 ///
 /// The `outer_maxiter == 0` short-circuit lives in `optimize_population` (the
 /// `_ =>` arm in `api/fit.rs`), so it only applies to methods that actually
-/// reach that arm. Two families do not:
+/// reach that arm. `gn` and `gn_hybrid` go to `gauss_newton::run_foce_gn`
+/// instead, which runs zero GN iterations and skips the hybrid's FOCEI polish
+/// at `outer_maxiter = 0` (#3261), so they are allowed too. **SAEM / IMP /
+/// IMPMAP / Bayes / VI** each dispatch to their own runner first, so
+/// `outer_maxiter = 0` has no effect at all. The exception is `imp_eval_only`
+/// (NONMEM `EONLY=1`), which evaluates `-2 log L` at the fixed input parameters
+/// without updating them — that is already what `--no-fit` asks for, so it is
+/// allowed.
 ///
-/// - **SAEM / IMP / IMPMAP / Bayes / VI** each dispatch to their own runner
-///   first, so `outer_maxiter = 0` has no effect at all. The exception is
-///   `imp_eval_only` (NONMEM `EONLY=1`), which evaluates `-2 log L` at the
-///   fixed input parameters without updating them — that is already what
-///   `--no-fit` asks for, so it is allowed.
-/// - **`gn_hybrid`** is dispatched to `gauss_newton::run_foce_gn` alongside
-///   `gn`, bypassing `optimize_population` entirely. Its GN loop is
-///   `0..outer_maxiter` and so does run zero iterations — but it then falls
-///   through to the FOCEI polish, which **hard-sets**
-///   `polish_options.outer_maxiter = 100` (`estimation/gauss_newton.rs`)
-///   rather than deriving it from `options`. So `--no-fit` on a `gn_hybrid`
-///   model would quietly perform a 100-iteration estimation. Pure `gn` is safe,
-///   but only because it returns before reaching that polish.
+/// A hand copy of ferx-core's `EstimationMethod::evaluates_at_maxiter_zero`
+/// (which is not public); keep the two in step.
 fn no_fit_supported(m: ferx_core::EstimationMethod, imp_eval_only: bool) -> bool {
     use ferx_core::EstimationMethod::*;
     match m {
         Imp => imp_eval_only,
-        Saem | Impmap | Bayes | Vi | FoceGnHybrid => false,
+        Saem | Impmap | Bayes | Vi => false,
         _ => true,
     }
+}
+
+/// The `--no-fit` refusal for a method `no_fit_supported` rejects.
+fn no_fit_refusal(m: ferx_core::EstimationMethod) -> String {
+    format!(
+        "--no-fit is not supported with method '{}': \
+         outer_maxiter=0 only short-circuits the FOCE/BFGS and Gauss-Newton \
+         outer loops. SAEM, IMP, IMPMAP, Bayes, and VI have their own runners, \
+         which would run a full estimation. Run the fit first and use --from-fit \
+         instead.",
+        m.label()
+    )
 }
 
 /// `gam_screen` pairs `fit.subjects[i]` with `population.subjects[i]` **by
@@ -344,22 +352,14 @@ fn run_gam(args: &[String]) -> Result<i32, String> {
         if no_fit {
             // NONMEM MAXEVAL=0 equivalent: compute EBEs at initial params only.
             // Guard: the outer_maxiter=0 short-circuit only applies to methods
-            // that go through optimize_population (FOCE, Laplace, GN, …); see
-            // `no_fit_supported` for the two families that do not.
+            // that go through optimize_population or run_foce_gn (FOCE, Laplace,
+            // GN, …); see `no_fit_supported` for the runners that do not.
             let opts = &prepared.parsed.fit_options;
             let eval_only = opts.imp_eval_only;
             if let Some(bad) =
                 opts.method_chain().into_iter().find(|m| !no_fit_supported(*m, eval_only))
             {
-                return Err(format!(
-                    "--no-fit is not supported with method '{}': \
-                     outer_maxiter=0 only short-circuits the FOCE/BFGS \
-                     outer loop. SAEM, IMP, IMPMAP, Bayes, and VI have their \
-                     own runners, and gn_hybrid falls through to a FOCEI polish \
-                     with a hard-coded 100 iterations — all of which would run a \
-                     full estimation. Run the fit first and use --from-fit instead.",
-                    bad.label()
-                ));
+                return Err(no_fit_refusal(bad));
             }
             prepared.parsed.fit_options.outer_maxiter = 0;
         }
@@ -706,16 +706,23 @@ mod tests {
     }
 
     #[test]
-    fn no_fit_supported_rejects_gn_hybrid() {
-        // `gn_hybrid` bypasses `optimize_population` (it dispatches to
-        // `gauss_newton::run_foce_gn` alongside `gn`), and its FOCEI polish
-        // hard-sets `outer_maxiter = 100` rather than reading it from the
-        // options — so `--no-fit` would run a full 100-iteration estimation.
-        // Pure `gn` returns before that polish and stays allowed.
+    fn no_fit_supported_allows_gn_hybrid() {
+        // At `outer_maxiter = 0` `run_foce_gn` skips the hybrid's FOCEI polish,
+        // so `--no-fit` evaluates once, as on pure `gn` (#3261). The refusal
+        // for the runners that still search no longer names the hybrid.
         use ferx_core::EstimationMethod::*;
-        assert!(!no_fit_supported(FoceGnHybrid, false));
-        assert!(!no_fit_supported(FoceGnHybrid, true));
+        assert!(no_fit_supported(FoceGnHybrid, false));
+        assert!(no_fit_supported(FoceGnHybrid, true));
         assert!(no_fit_supported(FoceGn, false));
+        let msg = no_fit_refusal(Saem);
+        assert!(
+            msg.contains("method 'SAEM'") && msg.contains("SAEM, IMP, IMPMAP, Bayes, and VI"),
+            "{msg}"
+        );
+        assert!(msg.contains("--from-fit"), "{msg}");
+        for stale in ["gn_hybrid", "polish", "100"] {
+            assert!(!msg.contains(stale), "{stale} in {msg}");
+        }
     }
 
     #[test]

@@ -10,13 +10,13 @@
 | Current version | 0.1.0 (active development) |
 | Binary name | `ferx` |
 | Repository | GitHub (FeRx-NLME/ferx-core) |
-| Toolchain | Stock Rust nightly (pinned in `rust-toolchain.toml`) |
+| Toolchain | Stable Rust (pinned in `rust-toolchain.toml`) |
 
 ## 2. Development Environment Setup
 
 ### Prerequisites
 
-- Stock Rust nightly (pinned in `rust-toolchain.toml`)
+- Stable Rust (pinned in `rust-toolchain.toml`)
 - Standard system C linker
 
 ### Build commands
@@ -177,6 +177,7 @@ A GitHub Actions CI pipeline runs on every push to `main` and on pull requests (
 | **Tests + coverage (TTE/CTMM endpoints)** | `codecov/codecov-action` on the shard reports | Uploads the four shards' lcov files as one report (`survival` + `markov` + `nn` flags) |
 | **Clippy** | `tools/preflight.sh clippy` | Lint `ferx-core` under `ci,markov,nn` with `--all-targets` (without it a third of the repo — every `#[cfg(test)]` module and all of `tests/` — goes unlinted, #1023), then the workspace members |
 | **Format** | `tools/preflight.sh fmt` | Enforce consistent formatting (`--all`: the workspace members too). `.githooks/pre-commit` runs this same group |
+| **Licenses** | `tools/preflight.sh licenses` | License fields, SPDX headers on `ferx-search`, the license files in each crate's `cargo package --list`, and the third-party notices behind `ferx --licenses` (#3183) |
 | **Public API baseline** | `tools/update-public-api.sh --check` | Diff `ferx-core`'s public surface against `api/ferx-core-public-api.txt`; any widening fails until the baseline is regenerated in the same PR (#1114) |
 
 There is deliberately **no** separate uninstrumented `Test` job, and no separate
@@ -201,15 +202,12 @@ selected packages contains this feature"*. Qualifying them also keeps the
 members linking the `ferx-core` rlib the previous step just built rather than
 forcing a second compile under a different feature hash.
 
-`rust-toolchain.toml` pins a stock nightly, and `Check`, `Clippy` and `Format`
-use it. `Public API baseline` overrides to a *dated* nightly (via the same
-`RUSTUP_TOOLCHAIN` mechanism) because its output is rustdoc-derived and would
-otherwise drift nightly-to-nightly; the pin lives in
-`tools/update-public-api.sh` and the workflow reads it from there. The three coverage jobs deliberately override to **stable** via
-`RUSTUP_TOOLCHAIN` — the crate has no nightly-only code, and stable's rustc
-version holds for ~6 weeks against nightly's daily bump, which keeps their
-instrumented build cache (keyed on rustc version) warm instead of cold-rebuilding
-the dependency graph under coverage `RUSTFLAGS` on every run.
+`rust-toolchain.toml` pins `stable`, and every workflow job sets
+`RUSTUP_TOOLCHAIN: stable` (#3238). `Public API baseline` overrides to a *dated*
+nightly (via the same `RUSTUP_TOOLCHAIN` mechanism) because its output is
+rustdoc-JSON-derived, which only nightly emits, and would otherwise drift
+nightly-to-nightly; the pin lives in `tools/update-public-api.sh` and the workflow
+reads it from there.
 
 ### Future CI additions
 
@@ -246,12 +244,19 @@ An R package (`ferx`) wraps the Rust engine via the [extendr](https://extendr.gi
 
 ### License
 
-A license should be added to the repository root (`LICENSE` file) to clarify usage terms.
+`ferx-core`, `ferx-tools` and the `ferx-cli` source are MIT; `crates/ferx-search`
+is LGPL-3.0-or-later (#3183). The root `LICENSE` states the split, and
+`docs/license.qmd` explains it. Every crate tarball carries its own texts, the
+`ferx` binary prints its licenses and generated third-party notices with
+`ferx --licenses`, and `tools/preflight.sh licenses` (`tools/check-licenses.sh`)
+fails if a license field, an SPDX header, a packaged license file or the
+notices go missing or stale. After a `Cargo.lock` change, regenerate the
+notices with `tools/third-party-notices.py`.
 
 ### Contributing
 
 A `CONTRIBUTING.md` file should be created to document:
-- How to set up the development environment (stock Rust nightly)
+- How to set up the development environment (stable Rust)
 - Code style expectations
 - Pull request process
 - How to run validation models

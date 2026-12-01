@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! The `.ferxsearch` file: what to search over, and how to fit and judge each
 //! candidate (#1179).
 //!
@@ -24,6 +25,7 @@
 //! require_converged    = true
 //! max_condition_number = 1000.0
 //! max_correlation      = 0.95
+//! max_rse_pct          = 1000.0
 //! reject_on_boundary   = true
 //!
 //! [run]
@@ -213,6 +215,8 @@ pub struct StrictnessConfig {
     #[serde(default)]
     pub max_correlation: Option<f64>,
     #[serde(default)]
+    pub max_rse_pct: Option<f64>,
+    #[serde(default)]
     pub reject_on_boundary: Option<bool>,
     #[serde(default)]
     pub reject_init_stall: Option<bool>,
@@ -233,6 +237,9 @@ impl StrictnessConfig {
         }
         if let Some(v) = self.max_correlation {
             s.max_correlation = Some(v);
+        }
+        if let Some(v) = self.max_rse_pct {
+            s.max_rse_pct = Some(v);
         }
         if let Some(v) = self.reject_on_boundary {
             s.reject_on_boundary = v;
