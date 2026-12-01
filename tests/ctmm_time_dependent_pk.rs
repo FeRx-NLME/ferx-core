@@ -38,8 +38,8 @@ use ferx_core::api::read_population_for;
 use ferx_core::parser::model_parser::parse_model_string;
 use ferx_core::types::{CompiledModel, Population};
 use ferx_core::{
-    fit, predict, run_covariance, run_sir, simulate, validate_model_file, EstimationMethod,
-    FitOptions,
+    check_model_data, fit, predict, run_covariance, run_sir, simulate, validate_model_file,
+    EstimationMethod, FitOptions,
 };
 use std::io::Write;
 
@@ -330,6 +330,26 @@ fn run_covariance_and_run_sir_refuse_a_tv_covariate_on_the_disposition() {
     ] {
         if let Err(e) = out {
             assert_ne!(e.code(), Some("E_ENDPOINT_TV_COVARIATE"), "{entry}: {e}");
+        }
+    }
+}
+
+/// #1926: the public `check_model_data`, the validation a caller of the unvalidated
+/// `stats::likelihood::individual_nll*` kernels runs once, carries this refusal too; the
+/// time-free control has none. Mutation — drop the line from `check_model_data_rule_at`.
+#[test]
+fn check_model_data_carries_it() {
+    for (cl, refused) in [(TIME_CL, true), (FREE_CL, false)] {
+        let m = model(cl);
+        let diags = check_model_data(&m, &population(&m));
+        let hits: Vec<_> =
+            diags.iter().filter(|d| d.code == "E_ENDPOINT_TIME_DEPENDENT_PK").collect();
+        if refused {
+            assert_eq!(hits.len(), 1, "{cl}: {diags:?}");
+            assert_eq!(hits[0].block.as_deref(), Some("markov_model"));
+            assert_is_the_1918_refusal("check_model_data", &hits[0].message);
+        } else {
+            assert!(hits.is_empty(), "{cl}: {hits:?}");
         }
     }
 }

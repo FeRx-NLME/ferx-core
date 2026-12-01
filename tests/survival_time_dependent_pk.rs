@@ -49,8 +49,8 @@ use ferx_core::api::{read_population_for, simulate_with_options};
 use ferx_core::parser::model_parser::parse_model_string;
 use ferx_core::types::{CompiledModel, Population};
 use ferx_core::{
-    fit, predict, predict_survival, validate_model_file, EstimationMethod, FitOptions,
-    SimulateOptions,
+    check_model_data, fit, predict, predict_survival, validate_model_file, EstimationMethod,
+    FitOptions, SimulateOptions,
 };
 use std::io::Write;
 
@@ -294,4 +294,47 @@ fn the_time_free_control_is_accepted_by_every_entry_point() {
         sim.iter().any(|s| s.cmt == 2),
         "the control simulation must emit the TTE endpoint's rows"
     );
+}
+
+/// #1926: `stats::likelihood::individual_nll*` are `pub` and validate nothing, so the public
+/// `check_model_data` is the one call a caller below the entry points makes to guard them. It
+/// must carry the #1853 refusal (coded, same text) beside #741's; the control stays clean, so
+/// a list that refused every joint PK-TTE model would die too. Mutation — drop the line from
+/// `check_model_data_rule_at` and the refusing arm finds no hit.
+#[test]
+fn check_model_data_carries_the_refusal_for_the_low_level_entries() {
+    for (m, refused) in [(time_dependent(), true), (time_free(), false)] {
+        let diags = check_model_data(&m, &population(&m));
+        let hits: Vec<_> =
+            diags.iter().filter(|d| d.code == "E_ENDPOINT_TIME_DEPENDENT_PK").collect();
+        if refused {
+            assert_eq!(hits.len(), 1, "{diags:?}");
+            assert!(hits[0].is_error());
+            assert_eq!(hits[0].block.as_deref(), Some("event_model"));
+            assert_is_the_1853_refusal("check_model_data", &hits[0].message);
+        } else {
+            assert!(diags.iter().all(|d| !d.is_error()), "control: {diags:?}");
+        }
+    }
+}
+
+/// `ferx check` **with** `--data` reports the refusal exactly once: the model-only pass and
+/// `check_model_data` (#1926) both produce it, and the data pass drops its copy. Mutation —
+/// remove that filter and this sees two hits.
+#[test]
+fn ferx_check_with_data_reports_the_refusal_once() {
+    let mut f = tempfile::Builder::new().suffix(".ferx").tempfile().expect("create temp model");
+    f.write_all(MODEL.replace("CL_EXPR", "TVCL * (1.0 + TVKT * TIME) * exp(ETA_CL)").as_bytes())
+        .expect("write temp model");
+    let mut d = tempfile::Builder::new().suffix(".csv").tempfile().expect("create temp csv");
+    d.write_all(DATA.as_bytes()).expect("write temp csv");
+    let report = validate_model_file(
+        f.path().to_str().expect("utf-8 path"),
+        Some(d.path().to_str().expect("utf-8 path")),
+    );
+    let hits: Vec<_> =
+        report.diagnostics.iter().filter(|d| d.code == "E_ENDPOINT_TIME_DEPENDENT_PK").collect();
+    assert!(!report.valid, "{:?}", report.diagnostics);
+    assert_eq!(hits.len(), 1, "{:?}", report.diagnostics);
+    assert_is_the_1853_refusal("ferx check --data", &hits[0].message);
 }
