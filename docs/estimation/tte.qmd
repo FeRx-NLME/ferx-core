@@ -436,8 +436,10 @@ two kinds of row (an `EVID = 2` row was kept only with time-varying covariates),
 clock started at the first dose or scored observation. Since
 [#2368](https://github.com/FeRx-NLME/ferx-core/issues/2368) an event row, and an
 observation row the reader skips for its missing `DV` (`W_MISSING_DV`), are records too,
-but an event row ahead of every other record starts no clock: a subject with only event
-rows integrates from 0, where a NONMEM dataset carries a `TIME = 0` record.
+and since [#3095](https://github.com/FeRx-NLME/ferx-core/issues/3095) an event, count or
+discrete-state row starts the clock wherever it falls in the file, as soon as the subject
+has any other record. Only a subject with nothing but such rows keeps none of them as
+records: it integrates from 0, where a NONMEM dataset carries a `TIME = 0` record.
 
 ### A time-dependent hazard keeps the single shared solve {#time-dependent-hazard}
 

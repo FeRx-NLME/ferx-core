@@ -1235,20 +1235,49 @@ fn an_endpoint_row_is_a_record_that_can_govern_an_implied_dose() {
         assert_eq!(s.pk_only_times, vec![2.0], "{routing:?}");
         assert_eq!(s.pk_only_cov(0)["X"], 2.0, "{routing:?}");
         assert_eq!(dose_x(&s), vec![(0.0, 1.0), (1.0, 2.0)], "{routing:?}");
-        // Ahead of every other record it starts no clock, so it is not a pk-only record.
-        let f = write_csv("ID,TIME,DV,EVID,MDV,AMT,CMT\n1,2,1,0,0,.,3\n1,4,5,0,0,.,1\n");
+        // Ahead of every other record it is still a record, since the subject has another
+        // one (#3095): file position decides nothing, so the unsorted twin, the same rows in
+        // the other order, reads the same.
+        for csv in [
+            "ID,TIME,DV,EVID,MDV,AMT,CMT\n1,2,1,0,0,.,3\n1,4,5,0,0,.,1\n",
+            "ID,TIME,DV,EVID,MDV,AMT,CMT\n1,4,5,0,0,.,1\n1,2,1,0,0,.,3\n",
+        ] {
+            let f = write_csv(csv);
+            let s = read_nonmem_csv_filtered_routed(f.path(), &routing).unwrap();
+            assert_eq!(s.subjects[0].pk_only_times, vec![2.0], "{routing:?} {csv}");
+        }
+        // A subject of endpoint rows only keeps none of them: it integrates from 0.
+        let f = write_csv("ID,TIME,DV,EVID,MDV,AMT,CMT\n1,2,1,0,0,.,3\n1,4,1,0,0,.,3\n");
         let s = read_nonmem_csv_filtered_routed(f.path(), &routing).unwrap();
         assert!(s.subjects[0].pk_only_times.is_empty(), "{routing:?}");
     }
-    // A TTE row is never skipped for its DV, so a leading one with DV `.` is no record either:
-    // its clock would start at the event, where `H = 0` (#2943 review r1).
+    // A leading TTE row with DV `.` (never skipped for its DV) is a record by the same rule
+    // (#2943 review r1, #3095).
     #[cfg(feature = "survival")]
     {
         let routing = ObsRouting { tte: [3].into_iter().collect(), ..Default::default() };
         let f = write_csv("ID,TIME,DV,EVID,MDV,AMT,CMT\n1,2,.,0,0,.,3\n1,4,5,0,0,.,1\n");
         let s = read_nonmem_csv_filtered_routed(f.path(), &routing).unwrap();
-        assert!(s.subjects[0].pk_only_times.is_empty());
+        assert_eq!(s.subjects[0].pk_only_times, vec![2.0]);
     }
+    // A missing-DV count row is read as MDV=1, an ordinary record, so it alone keeps the
+    // endpoint rows of the subject too.
+    let routing = ObsRouting { count: [3].into_iter().collect(), ..Default::default() };
+    // The dropped rows take their filled cells (`Subject::filled_cells`) with them: the
+    // endpoint-only subject reads none, its twin with a later observation reads the one at 4.
+    let filled = |csv: &str| {
+        let f = write_csv(csv);
+        let (pop, _) =
+            read_nonmem_csv_routed(f.path(), Some(&["WT"]), None, &[], None, None, &routing, &[])
+                .unwrap();
+        pop.subjects[0].filled_cells.clone()
+    };
+    let head = "ID,TIME,DV,EVID,MDV,AMT,CMT,WT\n1,2,1,0,0,.,3,70\n1,4,1,0,0,.,3,.\n";
+    assert!(filled(head).is_empty());
+    assert_eq!(filled(&format!("{head}1,6,5,0,0,.,1,70\n")), vec![("WT".to_string(), 4.0)]);
+    let f = write_csv("ID,TIME,DV,EVID,MDV,AMT,CMT\n1,2,1,0,0,.,3\n1,4,.,0,0,.,3\n");
+    let s = read_nonmem_csv_filtered_routed(f.path(), &routing).unwrap();
+    assert_eq!(s.subjects[0].pk_only_times, vec![2.0, 4.0]);
 }
 
 /// `(parent, TIME $PK reads)` of each dose; `None` for a dose record. Every parent the
@@ -3626,11 +3655,12 @@ fn a_tte_row_dropped_for_entry_after_event_is_not_counted_as_an_observation() {
 }
 
 /// #2943 review r2: the `TENTRY > TIME` warning says whether the unscored row is a record of
-/// the PK model, and that turns on `has_record`, as the push does. Both sides in one test, so
-/// a message stuck on either branch, or a push that stops following `has_record`, fails here.
+/// the PK model, and that turns on `has_record` (a record other than endpoint rows, #3095), as
+/// the push does. Both sides in one test, so a message stuck on either branch, or a push that
+/// stops following `has_record`, fails here.
 #[cfg(feature = "survival")]
 #[test]
-fn a_tte_row_with_entry_after_event_is_a_record_only_after_another_record() {
+fn a_tte_row_with_entry_after_event_is_a_record_only_beside_another_record() {
     let routing = ObsRouting { tte: [3].into_iter().collect(), ..Default::default() };
     let read = |csv: &str| {
         let f = write_csv(csv);
@@ -3645,21 +3675,25 @@ fn a_tte_row_with_entry_after_event_is_a_record_only_after_another_record() {
     };
     let (stays, not_a) = (
         "stays a record of the PK model, as in NONMEM",
-        "is not a record of the PK model either, since it comes before every other record of \
-         the subject",
+        "is not a record of the PK model either, since the subject has no record other than \
+         endpoint rows",
     );
 
-    // After a dose: a record, and the warning says so.
-    let (times, warn) =
-        read("ID,TIME,DV,EVID,MDV,AMT,CMT,TENTRY\n1,0,.,1,1,100,1,0\n1,20,1,0,0,.,3,50\n");
-    assert_eq!(times, vec![20.0], "after a dose the row is a record");
-    assert!(warn.contains(stays) && !warn.contains(not_a), "after a dose: {warn}");
+    // Beside a dose, before or after it: a record, and the warning says so.
+    for csv in [
+        "ID,TIME,DV,EVID,MDV,AMT,CMT,TENTRY\n1,0,.,1,1,100,1,0\n1,20,1,0,0,.,3,50\n",
+        "ID,TIME,DV,EVID,MDV,AMT,CMT,TENTRY\n1,20,1,0,0,.,3,50\n1,30,.,1,1,100,1,0\n",
+    ] {
+        let (times, warn) = read(csv);
+        assert_eq!(times, vec![20.0], "beside a dose the row is a record: {csv}");
+        assert!(warn.contains(stays) && !warn.contains(not_a), "beside a dose: {warn}");
+    }
 
-    // Ahead of every other record: no record, and the warning does not claim one.
+    // Endpoint rows only: no record, and the warning does not claim one.
     let (times, warn) =
         read("ID,TIME,DV,EVID,MDV,AMT,CMT,TENTRY\n1,20,1,0,0,.,3,50\n1,30,0,0,0,.,3,0\n");
-    assert!(times.is_empty(), "a leading row is no record: {times:?}");
-    assert!(warn.contains(not_a) && !warn.contains(stays), "leading: {warn}");
+    assert!(times.is_empty(), "an endpoint-only subject keeps no record: {times:?}");
+    assert!(warn.contains(not_a) && !warn.contains(stays), "endpoint-only: {warn}");
 }
 
 /// The other half of the same move, on the Gaussian arm: a missing-DV row skipped
