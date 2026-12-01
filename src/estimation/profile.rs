@@ -3800,7 +3800,7 @@ impl ProfileCtx<'_> {
         let layout = self.layout;
         let nf = free.len();
         let l = layout.coords.len();
-        let (theta_steps, level_steps) = self.block_steps(hold, x_hat, free, solve)?;
+        let (theta_floors, level_steps) = self.block_steps(hold, free, solve)?;
         let adjoint = self.cov_is_analytic();
         // A declined subject's `Aᵢ` steps as the profile stencil does (#2414,
         // [`Self::subject_structural_fd`]); its `Bᵢ` keeps `B`'s global step on either route
@@ -3834,7 +3834,7 @@ impl ProfileCtx<'_> {
                             x_hat,
                             free,
                             solve,
-                            &theta_steps,
+                            &theta_floors,
                             &level_steps,
                         );
                         let a = adjoint
@@ -3890,18 +3890,13 @@ impl ProfileCtx<'_> {
     }
 
     /// The FD steps of [`Self::subject_blocks_fd`]: per structural free coordinate the
-    /// covariance stencil's, and per level `COV_STEP_SE` of its conditional SE. `Err` when a
-    /// level has no curvature to step in.
+    /// covariance stencil's step floor, and per level `COV_STEP_SE` of its conditional SE.
+    /// `Err` when a level has no curvature to step in.
     fn block_steps(
-        &self, hold: &ModelParameters, x_hat: &[f64], free: &[usize], solve: &ProfileSolve,
+        &self, hold: &ModelParameters, free: &[usize], solve: &ProfileSolve,
     ) -> Result<(Vec<f64>, Vec<f64>), String> {
-        let theta_steps: Vec<f64> = free
-            .iter()
-            .map(|&i| {
-                let floor = fd_step_floor(hold, self.model, i);
-                fd_step(self.options.fd_hessian_step, x_hat[i], floor)
-            })
-            .collect();
+        let theta_floors: Vec<f64> =
+            free.iter().map(|&i| fd_step_floor(hold, self.model, i)).collect();
         let level_steps: Vec<f64> = solve.level_scale.iter().map(|s| COV_STEP_SE * s).collect();
         let stepped = |s: f64| s.is_finite() && s > 0.0;
         if !solve.se_scale.iter().all(|&s| stepped(s))
@@ -3913,18 +3908,28 @@ impl ProfileCtx<'_> {
                     .to_string(),
             );
         }
-        Ok((theta_steps, level_steps))
+        Ok((theta_floors, level_steps))
     }
 
     /// Subject `i`'s `(Dᵢ, Bᵢ)` (OFV scale; `k × k` over its levels and `nf × k`) by central
     /// differences of its term over the structural free coordinates and its own levels, the
     /// EBE re-solved at every point. The route where the adjoint does not serve the
     /// covariance step, and its oracle.
+    ///
+    /// A `Bᵢ` cell whose θ is `|θ₀|`-floored (floor below 1) passes the #2406 gate: its mixed
+    /// difference is re-solved a second time with the subject at τ/100, and the θ step grows
+    /// ×10 (never past floor 1) until the two agree; the cell is the τ/100 difference there
+    /// (#3096). Measured on F2 with a Hill exponent `G` declared at `1e-6`, the worst `G`-row
+    /// cell against the adjoint's: 9.7e-5 ungated, 5.4e-5 gated, 3.5e-4 declared at 1 (its
+    /// step's truncation). So the ungated step was not wrong there, its warm re-solves
+    /// resolving it to 1e-4, and the stencil route's covariances of `G` with the levels are
+    /// the same to three digits either way (`the_profile_b_block_resolves_a_small_exponents_step`).
     #[allow(clippy::too_many_arguments)]
     fn subject_blocks_fd(
         &self, i: usize, hold: &ModelParameters, x_hat: &[f64], free: &[usize],
-        solve: &ProfileSolve, theta_steps: &[f64], level_steps: &[f64],
+        solve: &ProfileSolve, theta_floors: &[f64], level_steps: &[f64],
     ) -> (DMatrix<f64>, DMatrix<f64>) {
+        use crate::estimation::fd_resolution::{resolve_floored_step, tight_tol, Difference};
         let nf = free.len();
         let reads = &self.layout.reads[i];
         let k = reads.len();
@@ -3932,14 +3937,42 @@ impl ProfileCtx<'_> {
         // A packed point moved along structural coordinates `ds` and the subject's levels
         // `dl`, scored as subject `i`'s term (OFV scale). `x_hat` already carries `β̂` in
         // the level coordinates.
-        let at = |ds: &[(usize, f64)], dl: &[(usize, f64)]| -> f64 {
+        let point = |ds: &[(usize, f64)], dl: &[(usize, f64)]| -> ModelParameters {
             let mut x = x_hat.to_vec();
             for &(a, d) in ds {
                 x[free[a]] += d;
             }
-            let p = shifted(&unpack_params(&x, hold), reads, dl);
-            2.0 * self.resolve(i, &p, warm).nll
+            shifted(&unpack_params(&x, hold), reads, dl)
         };
+        let at = |ds: &[(usize, f64)], dl: &[(usize, f64)]| -> f64 {
+            2.0 * self.resolve(i, &point(ds, dl), warm).nll
+        };
+        // The #2406 twin: the subject re-solved at τ/100, `None` unless that solve resolved.
+        let tight_ctx = ProfileCtx { inner_tol: tight_tol(self.inner_tol), ..*self };
+        let at_tight = |ds: &[(usize, f64)], dl: &[(usize, f64)]| -> Option<f64> {
+            let st = tight_ctx.resolve(i, &point(ds, dl), warm);
+            st.resolved.then_some(2.0 * st.nll)
+        };
+        let usable = crate::stats::likelihood::is_usable_subject_nll;
+        // `Bᵢ[s, a]` at θ step `hs`, its points at τ or (`tight`) τ/100; `None` when one is
+        // missing.
+        let mixed = |s: usize, a: usize, hs: f64, tight: bool| -> Option<Difference> {
+            let h = level_steps[reads[a].level];
+            let f = |ss: f64, sa: f64| {
+                let (ds, dl) = ([(s, ss * hs)], [(a, sa * h)]);
+                if tight { at_tight(&ds, &dl) } else { Some(at(&ds, &dl)) }.filter(|&v| usable(v))
+            };
+            let (pp, pm, mp, mm) = (f(1.0, 1.0)?, f(1.0, -1.0)?, f(-1.0, 1.0)?, f(-1.0, -1.0)?);
+            let numer = pp - pm - mp + mm;
+            Some(Difference {
+                value: numer / (4.0 * hs * h),
+                numer: numer.abs(),
+                scale: pp.abs().max(pm.abs()).max(mp.abs()).max(mm.abs()),
+                span: 2.0 * hs,
+            })
+        };
+        let theta_step =
+            |s: usize, fl: f64| fd_step(self.options.fd_hessian_step, x_hat[free[s]], fl);
         let f0 = at(&[], &[]);
         let mut d = DMatrix::zeros(k, k);
         for a in 0..k {
@@ -3958,8 +3991,17 @@ impl ProfileCtx<'_> {
         }
         let mut b = DMatrix::zeros(nf, k);
         for s in 0..nf {
-            let hs = theta_steps[s];
+            let hs = theta_step(s, theta_floors[s]);
             for a in 0..k {
+                if theta_floors[s] < 1.0 {
+                    let r = resolve_floored_step(theta_floors[s], |fl, tight| {
+                        mixed(s, a, theta_step(s, fl), tight)
+                    });
+                    if let Some(v) = r.map(|r| r.value).filter(|v| v.is_finite()) {
+                        b[(s, a)] = v;
+                        continue;
+                    }
+                }
                 let h = level_steps[reads[a].level];
                 b[(s, a)] = (at(&[(s, hs)], &[(a, h)])
                     - at(&[(s, hs)], &[(a, -h)])
