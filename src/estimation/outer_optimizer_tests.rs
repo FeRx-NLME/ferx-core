@@ -14800,6 +14800,25 @@ fn a_verified_start_reports_the_probe_and_skips_the_stall_retry() {
         start_ofv + 1e-3,
         "the penalized objective decides which point is reported"
     );
+    // No verdict: the probe's spent budget and its advice (and only that, of its warnings)
+    // are the first attempt's when the budget cut it (#2902), and nothing when it did not.
+    let budget_tag = eval_budget_warning(3);
+    for budget in [false, true] {
+        let mut warnings = vec![probe_tag.to_string()];
+        if budget {
+            warnings.push(budget_tag.clone());
+        }
+        let probe = OuterResult { eval_budget_spent: budget, warnings, ..at(&off, 4, false) };
+        let ((result, _), skip) =
+            settle_start_probe((first(), None), false, Some((probe, None, None)), |r| r.ofv);
+        assert!(!skip, "budget = {budget}: no verdict, retried");
+        assert_eq!(result.eval_budget_spent, budget, "budget = {budget}");
+        let mut expected = vec![first_tag.to_string()];
+        if budget {
+            expected.push(budget_tag.clone());
+        }
+        assert_eq!(result.warnings, expected, "budget = {budget}");
+    }
     // Unprobed, the retry follows `left_init` alone.
     for left in [false, true] {
         let (_, skip) = settle_start_probe((at(&init, 1, left), None), left, None, |r| r.ofv);
@@ -15171,6 +15190,54 @@ fn a_stall_at_the_inits_stays_flagged_when_the_probe_finds_lower() {
         );
         assert!(!v.passed, "{status:?}: a stall fails the default strictness: {v:?}");
     }
+}
+
+/// #2902, end to end through `fit()`, per PR: a first attempt stopped at its start on
+/// `xtol` (not on its budget: a status-less forced stop is a one-evaluation `maxeval`, which
+/// already carries the budget signal itself) hands the probe the rest of the budget, and a
+/// budget too small for the probe to return from its perturbed start cuts it before a
+/// verdict. The first attempt is reported, and the budget the probe spent is the fit's:
+/// `eval_budget_spent` and exactly one "increase maxiter" advice, as the restart probe's
+/// (#2821). Started at `two_cpt_iv`'s FOCEI optimum, so the cut probe ends above the start,
+/// not below it (which would be the `Some(false)` stall verdict instead).
+#[test]
+fn a_first_attempt_probe_cut_by_the_budget_hands_on_the_spent_budget() {
+    let (mut model, pop) = two_cpt_iv_fixture();
+    model.name = "start_probe_budget_2902".into();
+    forced_stop_at_start::set(&model.name, Some(nlopt::SuccessState::XtolReached), false);
+    let opts = FitOptions { outer_maxiter: 2, ..options_2506(crate::types::Optimizer::NloptLbfgs) };
+    let mut at_optimum = model.default_params.clone();
+    at_optimum.theta = vec![4.414381, 15.532451, 3.137725, 29.347620];
+    at_optimum.omega = OmegaMatrix::from_diagonal(
+        &[0.0758052, 0.1038978, 0.1011922, 0.1555683],
+        model.default_params.omega.eta_names.clone(),
+    );
+    at_optimum.sigma.values = vec![0.01013468];
+    let result = crate::api::fit(&model, &pop, &at_optimum, &opts).expect("fit");
+    eprintln!(
+        "MEASURE #2902: {} evaluations, ofv {}, converged {}, left_init {:?}, stationary {}, \
+         warnings {:?}",
+        result.n_iterations,
+        result.ofv,
+        result.converged,
+        result.left_init,
+        result.stationary_start,
+        result.warnings
+    );
+    // The straddle: the probe ran, spent the budget, and returned no verdict.
+    let budget = 2 * (pack_params(&at_optimum).len() + 1);
+    assert!(result.n_iterations >= budget, "the probe spent the budget: {}", result.n_iterations);
+    assert!(!result.stationary_start, "no verdict: not verified");
+    assert!(
+        !result.warnings.iter().any(|w| w.contains("stalled on its initial estimates")),
+        "no verdict: not the stall verdict either: {:?}",
+        result.warnings
+    );
+    assert!(result.eval_budget_spent, "a budget spent by the probe is the fit's");
+    let advice: Vec<_> =
+        result.warnings.iter().filter(|w| w.contains("increase maxiter")).collect();
+    assert_eq!(advice.len(), 1, "the budget advice, once: {:?}", result.warnings);
+    assert!(advice[0].contains("(maxiter = 2)"), "{}", advice[0]);
 }
 
 /// #2506, end to end through `fit()`: a refit at a converged fit's estimates comes

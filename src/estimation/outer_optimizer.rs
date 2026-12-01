@@ -3727,7 +3727,9 @@ fn start_probe_due(
 ///
 /// - `Some(false)` — the first attempt, a stall, with [`start_probe_stall_warning`]; retried.
 /// - `Some(true)` — [`verified_start_result`]; no retry.
-/// - `None` — the first attempt, retried exactly when it did not leave its start.
+/// - `None` — the first attempt, retried exactly when it did not leave its start. A probe
+///   the budget cut before its verdict hands on the spent budget and its advice
+///   ([`take_probe_budget`]).
 ///
 /// The probe's evaluations count in `n_iterations` either way.
 type ProbedAttempt = (OuterResult, Option<RestartCause>, Option<bool>);
@@ -3754,7 +3756,7 @@ fn settle_start_probe(
             ((verified_start_result(found, left, first, start_wins), found_cause), true)
         }
         Some((spent, _, None)) => {
-            first.n_iterations += spent.n_iterations;
+            take_probe_budget(&mut first, spent);
             ((first, first_cause), first_left_init)
         }
         None => ((first, first_cause), first_left_init),
@@ -3810,19 +3812,24 @@ fn settle_restart_probe(
             (found, found_cause, true, false)
         }
         Some((spent, _, None)) => {
-            restarted.n_iterations += spent.n_iterations;
-            // A probe cut by the budget before its verdict spent the rest of this fit's: the
-            // restart's own leg stopped short of it, so the spent budget and the advice the
-            // probe was given are the fit's (#2821 review r1).
-            if spent.eval_budget_spent && !restarted.eval_budget_spent {
-                restarted.eval_budget_spent = true;
-                restarted.warnings.extend(
-                    spent.warnings.into_iter().filter(|w| w.starts_with(EVAL_BUDGET_WARNING_HEAD)),
-                );
-            }
+            take_probe_budget(&mut restarted, spent);
             (restarted, cause, false, false)
         }
         None => (restarted, cause, false, false),
+    }
+}
+
+/// What a leg keeps from a start probe that returned no verdict, the first attempt's
+/// (#2506) or a restart leg's (#2707): the probe's evaluations, and, when the budget cut it,
+/// the spent budget and the advice the probe was given. The probe spent the rest of the
+/// fit's budget the leg's own run stopped short of, so they are the fit's (#2821 review r1,
+/// #2902). A #751 stall retry adopted after the first attempt reports its own instead.
+fn take_probe_budget(leg: &mut OuterResult, spent: OuterResult) {
+    leg.n_iterations += spent.n_iterations;
+    if spent.eval_budget_spent && !leg.eval_budget_spent {
+        leg.eval_budget_spent = true;
+        leg.warnings
+            .extend(spent.warnings.into_iter().filter(|w| w.starts_with(EVAL_BUDGET_WARNING_HEAD)));
     }
 }
 
