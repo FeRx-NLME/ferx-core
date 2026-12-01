@@ -836,6 +836,7 @@ pub(crate) fn apply_sir_result(
     out.sir_ci_kappa = sir.and_then(|s| s.kappa_ci());
     out.sir_ess = sir.map(|s| s.effective_sample_size);
     out.sir_resamples_packed = sir.and_then(|s| s.resamples_packed.clone());
+    out.sir_resamples_columns = sir.and_then(|s| s.resamples_columns.clone());
     out.sir_seed = sir.map(|s| s.settings.seed);
     out.sir_settings = sir.map(|s| s.settings.clone());
 }

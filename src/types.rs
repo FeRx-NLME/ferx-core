@@ -8704,11 +8704,18 @@ pub struct FitResult {
     pub sir_ess: Option<f64>,
     /// Resampled packed parameter vectors retained from the SIR step, available
     /// when `FitOptions.sir_keep_samples = true`. Each `Vec<f64>` is a draw in
-    /// the packed parameter space — same layout as `pack_params`:
-    /// `[log-theta, Cholesky-omega, log-sigma]`, with the IOV Cholesky block
-    /// appended when the model has kappa declarations.
+    /// the packed parameter space — same layout as `pack_params`; column `k` is
+    /// described by `sir_resamples_columns[k]`.
     /// Consumed by `simulate_with_uncertainty()` with `UncertaintyMethod::Sir`.
     pub sir_resamples_packed: Option<Vec<Vec<f64>>>,
+    /// One descriptor per column of `sir_resamples_packed` — name, block and
+    /// packing kind, in pack order (#1863) — so a reader can back-transform each
+    /// column with [`PackingKind::unpack`](crate::estimation::parameterization::PackingKind::unpack)
+    /// instead of rebuilding the packing rule from the model file. Set whenever
+    /// `sir_resamples_packed` is by a SIR run; `None` in `.fitrx` bundles written
+    /// before #1863.
+    #[serde(default)]
+    pub sir_resamples_columns: Option<Vec<crate::estimation::parameterization::PackedColumn>>,
     /// Importance-sampling marginal log-likelihood result. `Some` when an
     /// `Imp` stage ran in the method chain (`method = [..., imp]`). The
     /// `−2 log L_IS` value is lower-bias than the FOCE/Laplace `ofv` for
