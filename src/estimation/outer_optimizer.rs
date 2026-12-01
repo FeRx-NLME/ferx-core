@@ -1712,6 +1712,13 @@ impl NloptState {
             self.cached_etas_kind = PrevEtas::Solved;
         }
     }
+
+    /// The warm starts a pass just read, as [`outer_cache_warm_starts`]'s `held`: `None`
+    /// when they were the cold placeholder (a pass leaves a placeholder kind unchanged,
+    /// [`PrevEtas::after_pass`]).
+    fn held_warm_starts(&self) -> Option<&[DVector<f64>]> {
+        (self.cached_etas_kind != PrevEtas::Placeholder).then_some(self.cached_etas.as_slice())
+    }
 }
 
 /// Whether the EBE convergence guard rejects this outer trial:
@@ -3135,7 +3142,12 @@ fn absorb_cold_incumbent(
     last_gradient: &mut Option<Vec<f64>>, plateau: &mut (f64, usize, usize),
     (ofv, ofv_clean): (f64, f64), model: &CompiledModel, solve: IncumbentSolve,
 ) {
-    state.restart_from_modes(Some(outer_cache_warm_starts(model, &solve.etas, &solve.kappas)));
+    state.restart_from_modes(Some(outer_cache_warm_starts(
+        model,
+        &solve.etas,
+        &solve.kappas,
+        None,
+    )));
     if ofv < state.best_ofv {
         state.best_ofv = ofv;
     }
@@ -4284,18 +4296,58 @@ pub(crate) fn joint_warm_starts(
 }
 
 /// The warm starts the FOCE/FOCEI outer caches hand the next evaluation:
-/// [`joint_warm_starts`] (`η̂` then every `κ̂`, #2261), except on ODE + IOV, where they are
-/// `η̂` alone and κ restarts at 0 (#2508): there the BFGS partial depends on its start on the
-/// RK45 noise floor, so the objective became path-dependent (busulfan: OFV moved 2–4e-3 on
-/// re-evaluation, 118 evaluations to the latch instead of 63).
+/// [`joint_warm_starts`] (`η̂` then every `κ̂`, #2261), except on ODE + IOV.
+///
+/// There the κ part is a fixed seed, not the last pass's `κ̂`: handing `κ̂` on made the
+/// objective path-dependent, since the BFGS partial depends on its start on the RK45 noise
+/// floor (#2508; busulfan: OFV moved 2–4e-3 on re-evaluation, 118 evaluations to the latch
+/// instead of 63). Nor can κ restart at 0: a non-zero `η̂` makes the start warm, so the
+/// multi-start never scans κ again and a subject with a second κ mode is scored in the one a
+/// descent from 0 reaches at every evaluation after the first (#3176; the public
+/// `iov_kappa_two_mode` fixture written in `[odes]` never left its start). The seed is the
+/// `κ̂` of a pass that started cold, which the multi-start scanned: each subject keeps the κ
+/// part of `held`, the warm starts the pass read, and takes `kappas` only where `held` is
+/// `None` or carries no κ: the pass started from the placeholder, `kappas` are a cold
+/// re-solve's, or a leg restarts at the incumbent's modes (whose `κ̂` descend from the seed).
 pub(super) fn outer_cache_warm_starts(
     model: &CompiledModel, ehs: &[DVector<f64>], kappas: &[Vec<DVector<f64>>],
+    held: Option<&[DVector<f64>]>,
 ) -> Vec<DVector<f64>> {
-    if crate::estimation::inner_optimizer::is_ode_iov(model) {
-        ehs.to_vec()
-    } else {
-        joint_warm_starts(ehs, kappas)
+    if !crate::estimation::inner_optimizer::is_ode_iov(model) {
+        return joint_warm_starts(ehs, kappas);
     }
+    ehs.iter()
+        .enumerate()
+        .map(|(i, eta)| match held.and_then(|h| h.get(i)).filter(|h| h.len() > eta.len()) {
+            Some(seed) => DVector::from_iterator(
+                seed.len(),
+                eta.iter().chain(seed.iter().skip(eta.len())).copied(),
+            ),
+            None => joint_warm_start(eta, kappas.get(i).map(Vec::as_slice).unwrap_or(&[])),
+        })
+        .collect()
+}
+
+/// A mixture's per-class warm-start cache (`[class][subject]`): each class's modes through
+/// [`outer_cache_warm_starts`], so an ODE + IOV class keeps the κ seed of `held` (the cache
+/// the pass read) as the single population does (#3176), and every other IOV class carries
+/// its `κ̂` (#2261).
+fn mixture_cache_warm_starts(
+    model: &CompiledModel, etas_by_class: &[Vec<DVector<f64>>],
+    modes: &crate::estimation::mixture::MixtureClassModes, held: Option<&[Vec<DVector<f64>>]>,
+) -> Vec<Vec<DVector<f64>>> {
+    etas_by_class
+        .iter()
+        .enumerate()
+        .map(|(c, etas)| {
+            outer_cache_warm_starts(
+                model,
+                etas,
+                modes.kappas.get(c).map(Vec::as_slice).unwrap_or(&[]),
+                held.and_then(|h| h.get(c)).map(Vec::as_slice),
+            )
+        })
+        .collect()
 }
 
 /// One subject's [`joint_warm_starts`]: `eta`, then each of its κ `cells` in order.
@@ -6359,29 +6411,20 @@ fn optimize_nlopt_attempt_probed(
             let solved = if params.mixture.is_some() {
                 let warm = (!state.cached_etas_by_class.is_empty())
                     .then_some(state.cached_etas_by_class.as_slice());
-                let mut m =
-                    if grad.is_some() && crate::estimation::mixture::needs_class_modes(&params) {
-                        let (m, modes) = crate::estimation::mixture::mixture_ofv_cached(
-                            model,
-                            population,
-                            &params,
-                            eval_options,
-                            warm,
-                            Some(&schedule_cache),
-                        );
-                        mixmodes = Some(modes);
-                        m
-                    } else {
-                        crate::estimation::mixture::mixture_ofv_cached(
-                            model,
-                            population,
-                            &params,
-                            eval_options,
-                            warm,
-                            Some(&schedule_cache),
-                        )
-                        .0
-                    };
+                let (mut m, modes) = crate::estimation::mixture::mixture_ofv_cached(
+                    model,
+                    population,
+                    &params,
+                    eval_options,
+                    warm,
+                    Some(&schedule_cache),
+                );
+                // Each class's warm starts as the single population's (#3176): on ODE + IOV
+                // the κ seed `warm` holds, or this pass's κ̂ when it started cold.
+                let class_warm = mixture_cache_warm_starts(model, &m.etas_by_class, &modes, warm);
+                if grad.is_some() && crate::estimation::mixture::needs_class_modes(&params) {
+                    mixmodes = Some(modes);
+                }
                 let stats = InnerLoopStats {
                     n_unconverged: m.ebe_stats.n_unconverged,
                     n_fallback: m.ebe_stats.n_fallback,
@@ -6389,14 +6432,12 @@ fn optimize_nlopt_attempt_probed(
                     n_start_rejected: m.ebe_stats.n_start_rejected,
                 };
                 let ofv = m.ofv;
-                // A derivative-free eval (`grad` is `None` — e.g. BOBYQA)
-                // never touches `mixeval` or the analytic gradient, so avoid the full
-                // per-class EBE cache clone: move `etas_by_class` straight into the
-                // warm-start cache and the MIXEST EBEs into the result. When a gradient
-                // *is* requested the analytic path reads `m.etas_by_class`, so it must
-                // stay intact and the cache takes a clone.
+                // A derivative-free eval (`grad` is `None` — e.g. BOBYQA) never touches
+                // `mixeval` or the analytic gradient, so the MIXEST EBEs move straight into
+                // the result. When a gradient *is* requested the analytic path reads `m`
+                // whole, so it stays intact.
+                state.cached_etas_by_class = class_warm;
                 if grad.is_some() {
-                    state.cached_etas_by_class = m.etas_by_class.clone();
                     let out = (
                         m.mixest_etas.clone(),
                         m.mixest_h_mats.clone(),
@@ -6408,7 +6449,6 @@ fn optimize_nlopt_attempt_probed(
                     mixeval = Some(m);
                     out
                 } else {
-                    state.cached_etas_by_class = std::mem::take(&mut m.etas_by_class);
                     (
                         std::mem::take(&mut m.mixest_etas),
                         std::mem::take(&mut m.mixest_h_mats),
@@ -6519,7 +6559,7 @@ fn optimize_nlopt_attempt_probed(
                 let warm = if params.mixture.is_some() {
                     state.cached_etas.clone()
                 } else {
-                    outer_cache_warm_starts(model, &solved.0, &solved.3)
+                    outer_cache_warm_starts(model, &solved.0, &solved.3, state.held_warm_starts())
                 };
                 cold_start = Some(ColdStart {
                     cached_etas: std::mem::replace(&mut state.cached_etas, warm),
@@ -6793,8 +6833,9 @@ fn optimize_nlopt_attempt_probed(
             );
             // The next evaluation starts every subject at this one's whole mode, κ̂ with
             // η̂, rather than restarting an IOV subject's κ at 0 (#2261) — except on an
-            // ODE + IOV model, see `outer_cache_warm_starts` (#2508).
-            state.cached_etas = outer_cache_warm_starts(model, &ehs, &kappas);
+            // ODE + IOV model, see `outer_cache_warm_starts` (#2508, #3176).
+            state.cached_etas =
+                outer_cache_warm_starts(model, &ehs, &kappas, state.held_warm_starts());
             state.cached_etas_kind = state.cached_etas_kind.after_pass(true);
             // The next evaluation predicts its warm start from this incumbent's mode
             // response; a gradient-free evaluation keeps the last response, re-anchored here.
@@ -7384,7 +7425,7 @@ fn optimize_nlopt_attempt_probed(
                     .unwrap()
                     .as_ref()
                     .filter(|inc| inc.xs == best_x)
-                    .map(|inc| outer_cache_warm_starts(model, &inc.etas, &inc.kappas)),
+                    .map(|inc| outer_cache_warm_starts(model, &inc.etas, &inc.kappas, None)),
                 LegStart::ColdModes => {
                     let x_inc: Vec<f64> = best_x.iter().zip(&scale).map(|(v, s)| v * s).collect();
                     let p = unpack_params(&x_inc, init_params);
@@ -7418,7 +7459,7 @@ fn optimize_nlopt_attempt_probed(
                     if moved == 0 {
                         return None;
                     }
-                    Some(outer_cache_warm_starts(model, &cold.etas, &cold.kappas))
+                    Some(outer_cache_warm_starts(model, &cold.etas, &cold.kappas, None))
                 }
                 LegStart::NewtonStep => {
                     let incumbent = best_solve_cl.lock().unwrap();
@@ -7450,7 +7491,7 @@ fn optimize_nlopt_attempt_probed(
                         .zip(&scale)
                         .map(|(v, s)| v / s)
                         .collect();
-                    Some(outer_cache_warm_starts(model, &inc.etas, &inc.kappas))
+                    Some(outer_cache_warm_starts(model, &inc.etas, &inc.kappas, None))
                 }
             };
             let mut state = opt_slot.take()?.recover_user_data();
@@ -8722,6 +8763,7 @@ fn optimize_bfgs(
      -> (f64, Vec<f64>, Vec<DVector<f64>>, Vec<DMatrix<f64>>, Vec<f64>) {
         let params = unpack_params(x, init_params);
         let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
+        let prev = cached_etas_kind.replace(PrevEtas::Solved);
         let (mut ehs, mut hms, _, mut kappas, nll, _, contribs) = run_inner_loop_and_nll_prepared(
             model,
             population,
@@ -8732,7 +8774,7 @@ fn optimize_bfgs(
             Some(&mu_k),
             None,
             None,
-            cached_etas_kind.replace(PrevEtas::Solved),
+            prev,
             None, // the built-in BFGS loop polls between iterations (#574)
             None,
         );
@@ -8788,8 +8830,9 @@ fn optimize_bfgs(
         let ofv = ofv + priors.penalty_and_gradient(x, &mut g);
         let f = if ofv.is_finite() { ofv } else { 1e20 };
         // The EBEs come back as the next solve's warm starts, κ̂ with η̂ (#2261), except
-        // on an ODE + IOV model (#2508).
-        (f, g, outer_cache_warm_starts(model, &ehs, &kappas), hms, contribs)
+        // on an ODE + IOV model (#2508, #3176).
+        let held = (prev != PrevEtas::Placeholder).then_some(prev_etas);
+        (f, g, outer_cache_warm_starts(model, &ehs, &kappas, held), hms, contribs)
     };
 
     // Per-element scale factors for the BFGS outer loop.
