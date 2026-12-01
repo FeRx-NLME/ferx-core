@@ -751,6 +751,29 @@ fn a_conditional_overwrite_does_not_kill_a_time_dependent_definition() {
     );
 }
 
+/// #1931: a derivative row is a cell of its own, written in order, so an unconditional
+/// `d/dt(central)` **kills** an earlier conditional one: the `CL`-reading row below never
+/// survives to the integrator, and the model whose surviving row is time-free is accepted.
+/// The twin swaps the two lines, so the conditional row is the later one and keeps `CL` on
+/// the path that takes it — refused, naming `CL`.
+#[test]
+fn an_unconditional_derivative_row_kills_an_earlier_one() {
+    let ip = "  CL   = TVCL * (1.0 + TVKT * TIME) * exp(ETA_CL)\n  \
+              V    = TVV\n  KA   = TVKA\n  H0   = TVH0\n  BETA = TVBETA\n";
+    let cond = "  if (depot > 1.0) {\n    d/dt(central) = KA * depot - (CL/V) * central\n  }\n";
+    let plain = "  d/dt(central) = KA * depot - 0.1 * central\n";
+    let depot = "  d/dt(depot)   = -KA * depot\n";
+    let killed = joint_model(ip, &format!("{depot}{cond}{plain}"));
+    assert_eq!(
+        check_survival_time_dependent_pk(&killed),
+        None,
+        "the CL-reading derivative row is overwritten on every path"
+    );
+    let msg = check_survival_time_dependent_pk(&joint_model(ip, &format!("{depot}{plain}{cond}")))
+        .expect("the conditional row is the later one: CL reaches the accumulator");
+    assert!(msg.contains("`CL` reads the `TIME` built-in"), "must name CL: {msg}");
+}
+
 /// Scope: the freeze this refuses is the **ODE-accumulated** hazard's single `$PK`
 /// snapshot, so a model with no such endpoint is not this check's business however its
 /// `$PK` reads `TIME`. (An analytic hazard has its own frozen-snapshot question — its
