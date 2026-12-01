@@ -173,7 +173,7 @@ fn a_time_free_drug_driven_ctmm_is_not_refused() {
     assert_eq!(check_ctmm_time_dependent_pk(&model), None);
 }
 
-/// The diagnostic only `fit()` and `ferx check` report: `E_ENDPOINT_TIME_DEPENDENT_PK` on block
+/// The diagnostic only `fit()`, `check_model_data` and `ferx check` report: `E_ENDPOINT_TIME_DEPENDENT_PK` on block
 /// `markov_model`, exactly once, carrying the check's text.
 #[test]
 fn the_diagnostic_is_coded_on_the_markov_model_block() {

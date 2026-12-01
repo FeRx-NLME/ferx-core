@@ -38,8 +38,8 @@ use ferx_core::api::{read_population_for, simulate_with_options};
 use ferx_core::parser::model_parser::parse_model_string;
 use ferx_core::types::{CompiledModel, Population};
 use ferx_core::{
-    fit, predict, predict_survival, validate_model_file, EstimationMethod, FitOptions,
-    SimulateOptions,
+    check_model_data, fit, predict, predict_survival, validate_model_file, EstimationMethod,
+    FitOptions, SimulateOptions,
 };
 use std::io::Write;
 
@@ -199,5 +199,25 @@ fn every_entry_point_accepts_a_time_dependent_disposition() {
     let mut f = tempfile::Builder::new().suffix(".ferx").tempfile().expect("create temp model");
     f.write_all(MODEL.replace("CL_EXPR", TIME_CL).as_bytes()).expect("write temp model");
     let report = validate_model_file(f.path().to_str().expect("utf-8 path"), None);
+    assert!(report.valid, "{:?}", report.diagnostics);
+}
+
+/// `check_model_data` (#1926, the guard a caller of the public `individual_nll*` kernels runs)
+/// and `ferx check --data` no longer refuse the model: the hazard the kernels score reads `$PK`
+/// per record, so nothing is frozen to guard against (#1920).
+#[test]
+fn check_model_data_and_ferx_check_with_data_accept_it() {
+    let m = model(TIME_CL);
+    let diags = check_model_data(&m, &population(&m));
+    assert!(diags.iter().all(|d| !d.is_error()), "{diags:?}");
+
+    let mut f = tempfile::Builder::new().suffix(".ferx").tempfile().expect("create temp model");
+    f.write_all(MODEL.replace("CL_EXPR", TIME_CL).as_bytes()).expect("write temp model");
+    let mut d = tempfile::Builder::new().suffix(".csv").tempfile().expect("create temp csv");
+    d.write_all(DATA.as_bytes()).expect("write temp csv");
+    let report = validate_model_file(
+        f.path().to_str().expect("utf-8 path"),
+        Some(d.path().to_str().expect("utf-8 path")),
+    );
     assert!(report.valid, "{:?}", report.diagnostics);
 }

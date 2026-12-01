@@ -1376,6 +1376,11 @@ pub(crate) fn check_simulation_data(
 /// `fit()` so the first error is unchanged: covariates, endpoint routing (#1199,
 /// ahead of the per-CMT checks so it names the cause), scaling, error model,
 /// iov occasions.
+///
+/// It is also the validation a caller of the public low-level entries
+/// (`stats::likelihood::individual_nll*`) must run itself, once per model and dataset:
+/// those entries check nothing, and its frozen-snapshot refusals (#741, #1918) are
+/// the ones whose silent alternative is a wrong likelihood (#1926).
 pub fn check_model_data(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
     // Default (no model-side occasion rule): occasions, if any, come from the data.
     check_model_data_rule(model, population, &IovOccasionRule::Column)
@@ -1430,6 +1435,13 @@ pub(crate) fn check_model_data_rule_at(
     diags.extend(check_analytic_readout_support(model, population));
     #[cfg(feature = "survival")]
     diags.extend(check_survival_tv_covariates(model, population));
+    // A TIME-dependent disposition on a drug-driven CTMM generator (#1918). A function of
+    // the model alone, but listed here too so this public list is the one call that guards
+    // the public low-level entries (`stats::likelihood::individual_nll*`), which validate
+    // nothing (#1926). `ferx check` also reports it without `--data`, and drops this copy.
+    // An ODE-accumulated hazard reads `$PK` per record and is not refused (#1920).
+    #[cfg(feature = "markov")]
+    diags.extend(check_ctmm_time_dependent_pk_diags(model));
     // The same for the endpoint records `fit()` refuses inline: RTTE records out of order
     // or interval-censored, a binary state outside {0, 1}, CTMM states and times (#1788).
     #[cfg(feature = "survival")]
@@ -8194,11 +8206,17 @@ pub fn validate_model_file_with(
                 if let Err(d) = binding {
                     diags.push(d);
                 } else {
-                    diags.extend(check_model_data_rule(
-                        &parsed.model,
-                        &population,
-                        &parsed.fit_options.iov_occasion,
-                    ));
+                    // Minus the model-only `TIME`-freeze refusal (#1926): section 2c'
+                    // above already reported them, with or without a dataset.
+                    diags.extend(
+                        check_model_data_rule(
+                            &parsed.model,
+                            &population,
+                            &parsed.fit_options.iov_occasion,
+                        )
+                        .into_iter()
+                        .filter(|d| d.code != "E_ENDPOINT_TIME_DEPENDENT_PK"),
+                    );
                     // The AGQ grid under IOV, whose size depends on the occasion count
                     // (#1788).
                     diags.extend(check_agq_grid_iov(
