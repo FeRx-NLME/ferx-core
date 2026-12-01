@@ -671,6 +671,7 @@ alike. A failed factorization stops the marginal: the part that failed is listed
 | `censored (M3) term` | both | the censored rows' `−log Φ` tail, under `bloq_method = m3` | an LLOQ far from the prediction |
 | `random-effect prior` | FOCEI | `½(η̂ᵀΩ⁻¹η̂ + ln\|Ω\|)` (FOCE carries it inside `R̃`) | a runaway EBE |
 | `curvature log-determinant` | FOCEI | `½ ln\|H̃\|`; named `curvature (H̃ not positive definite)` when it does not factor | a non-finite `∂f/∂η`, or censored rows the model cannot fit |
+| `quadrature marginal (n_agq = n)` | Laplace, AGQ | the subject's whole quadrature term, listed first; the FOCE/FOCEI parts above are not parts of it, so only it and the non-Gaussian data terms are scored (#3195) | any of the causes above, met at the mode or at every node (the `1e20` sentinel) |
 | `time-to-event on CMT n`, `categorical`, `CTMM` | both | each non-Gaussian data term | an overflowing or non-positive hazard (the `1e20` sentinel) |
 | `non-Gaussian curvature (η-Hessian … not finite)` | both | in place of the curvature, when those terms' η-Hessian is not finite | a hazard that overflows next to the EBE |
 | `curvature (H̃ not positive definite once the non-Gaussian Hessian is added)` | both | in place of the curvature, when the Gaussian side alone factors | a non-Gaussian term strongly non-convex at the EBE |
