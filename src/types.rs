@@ -1988,8 +1988,18 @@ pub struct Population {
 }
 
 impl Population {
+    /// Gaussian observations only. A binary, count, Markov or time-to-event record
+    /// is not one; [`Self::n_scored_records`] counts those too.
     pub fn n_obs(&self) -> usize {
         self.subjects.iter().map(|s| s.observations.len()).sum()
+    }
+
+    /// Every record the fit scores: Gaussian observations plus non-Gaussian records
+    /// (time-to-event, discrete-state, count), summed over
+    /// [`Subject::n_scored_rows`]. The `n` of the BIC, `FitResult::n_obs` and the
+    /// "N observations" log lines, so an endpoint-only fit no longer reports 0 (#3232).
+    pub fn n_scored_records(&self) -> usize {
+        self.subjects.iter().map(Subject::n_scored_rows).sum()
     }
 
     /// Drop per-event covariate snapshots that don't carry any
@@ -8699,6 +8709,8 @@ pub struct FitResult {
     /// default.
     pub sigma_init_as_sd: Vec<bool>,
     pub subjects: Vec<SubjectResult>,
+    /// Every record the fit scored, Gaussian and non-Gaussian alike
+    /// ([`Population::n_scored_records`]): the `n` of the BIC (#3232).
     pub n_obs: usize,
     pub n_subjects: usize,
     pub n_parameters: usize,

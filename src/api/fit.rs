@@ -1863,7 +1863,11 @@ fn fit_inner(
             n_threads,
             thread_word
         );
-        eprintln!("  {} subjects, {} observations", population.subjects.len(), population.n_obs());
+        eprintln!(
+            "  {} subjects, {} observations",
+            population.subjects.len(),
+            population.n_scored_records()
+        );
         eprintln!("  {} thetas, {} etas, {} sigmas", model.n_theta, model.n_eta, model.n_epsilon);
         // Report the route each method actually uses. Gradient-based estimators
         // (FOCE/FOCEI/GN) are driven by the inner-loop gradient; IMP consumes
@@ -3050,7 +3054,7 @@ fn fit_inner(
         }
     }
 
-    let n_obs = population.n_obs();
+    let n_obs = population.n_scored_records();
     // #1065: a profiled block's levels are held from the optimizer but estimated from
     // the data, so they count — the profiled and unprofiled fits of one model report one
     // `n_parameters` and one BIC.
@@ -3088,12 +3092,8 @@ fn fit_inner(
     // A non-finite value (a VI fit with no objective, a record-free BIC) is `None` too: one
     // way to say "no information criterion", and a `.fitrx` round trip that is lossless.
     let aic = ic_ofv.map(|o| o + 2.0 * n_params as f64).filter(|v| v.is_finite());
-    // BIC = OFV + k·ln(n). For TTE-only models n_obs == 0 (no Gaussian records),
-    // giving ln(0) = -inf. Use total record count (Gaussian + TTE) so BIC is finite.
-    #[cfg(feature = "survival")]
-    let n_for_bic: usize =
-        n_obs + population.subjects.iter().map(|s| s.obs_records.len()).sum::<usize>();
-    #[cfg(not(feature = "survival"))]
+    // BIC = OFV + k·ln(n), n every scored record (Gaussian and non-Gaussian), so an
+    // endpoint-only fit's BIC is finite.
     let n_for_bic: usize = n_obs;
     let bic = ic_ofv
         .filter(|_| n_for_bic > 0)
