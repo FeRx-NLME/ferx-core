@@ -3399,32 +3399,21 @@ pub(crate) fn runaway_guard_warning_for(
 /// effects (well-estimated parameters typically sit well below it).
 const RSE_WARN_THRESHOLD_PCT: f64 = 50.0;
 
-/// Free (non-fixed) THETA estimates with a relative standard error above the
-/// threshold, as `(name, estimate, se, rse_pct)`. Empty when the covariance
-/// step produced no SEs, or none are imprecise. `RSE = 100 * se / |estimate|`.
+/// Free THETAs whose RSE exceeds [`RSE_WARN_THRESHOLD_PCT`]; empty when the
+/// covariance step produced no SEs.
 fn inflated_rse_thetas(
     se_theta: &Option<Vec<f64>>, params: &ModelParameters,
 ) -> Vec<(String, f64, f64, f64)> {
     let Some(se) = se_theta else {
         return Vec::new();
     };
-    let mut hits = Vec::new();
-    for i in 0..params.theta.len() {
-        if params.theta_fixed.get(i).copied().unwrap_or(false) {
-            continue;
-        }
-        let (est, se_i) = (params.theta[i], se.get(i).copied().unwrap_or(f64::NAN));
-        if est.abs() <= 1e-12 || !se_i.is_finite() {
-            continue;
-        }
-        let rse = 100.0 * se_i / est.abs();
-        if rse.is_finite() && rse > RSE_WARN_THRESHOLD_PCT {
-            let name =
-                params.theta_names.get(i).cloned().unwrap_or_else(|| format!("THETA{}", i + 1));
-            hits.push((name, est, se_i, rse));
-        }
-    }
-    hits
+    crate::model_selection::theta_rses_above(
+        &params.theta,
+        &params.theta_fixed,
+        &params.theta_names,
+        se,
+        RSE_WARN_THRESHOLD_PCT,
+    )
 }
 
 /// Build the human message + native structured entry (with `details`) for

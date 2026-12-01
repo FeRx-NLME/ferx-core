@@ -1452,6 +1452,7 @@ pub ferx_core::model_selection::BicType::Random
 pub struct ferx_core::model_selection::Strictness
 pub ferx_core::model_selection::Strictness::max_condition_number: core::option::Option<f64>
 pub ferx_core::model_selection::Strictness::max_correlation: core::option::Option<f64>
+pub ferx_core::model_selection::Strictness::max_rse_pct: core::option::Option<f64>
 pub ferx_core::model_selection::Strictness::reject_init_stall: bool
 pub ferx_core::model_selection::Strictness::reject_on_boundary: bool
 pub ferx_core::model_selection::Strictness::require_converged: bool
@@ -6235,6 +6236,7 @@ pub ferx_core::StartRecord::wall_time_secs: f64
 pub struct ferx_core::Strictness
 pub ferx_core::Strictness::max_condition_number: core::option::Option<f64>
 pub ferx_core::Strictness::max_correlation: core::option::Option<f64>
+pub ferx_core::Strictness::max_rse_pct: core::option::Option<f64>
 pub ferx_core::Strictness::reject_init_stall: bool
 pub ferx_core::Strictness::reject_on_boundary: bool
 pub ferx_core::Strictness::require_converged: bool
