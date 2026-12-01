@@ -3164,7 +3164,9 @@ fn fit_inner(
         // An `[odes] init(...)` re-seeded at a reset reads the reset row's own snapshot
         // in the state pass, as `ipred` does (#1133, #2133); only the disposition stays
         // at the first-observation snapshot, which W_DERIVED_CMT_TV_ODE above covers.
-        if model.ode_spec.is_none() && all_records.subjects.iter().any(|s| s.has_resets()) {
+        // A reset on the subject's first record is a no-op, so its states exist (#3094).
+        if model.ode_spec.is_none() && all_records.subjects.iter().any(|s| s.has_effective_resets())
+        {
             warnings.push(
                 "W_DERIVED_CMT_RESET_ANALYTICAL: analytical model with EVID=3/4 \
                  reset events — compartment states and compartment-based integrals \
