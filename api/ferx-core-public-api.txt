@@ -3370,6 +3370,7 @@ pub fn ferx_core::CompiledModel::has_non_gaussian(&self) -> bool
 pub fn ferx_core::CompiledModel::has_residual_error_for_cmt(&self, cmt: usize, sigma: &[f64]) -> bool
 pub fn ferx_core::CompiledModel::has_rtte(&self) -> bool
 pub fn ferx_core::CompiledModel::has_ruv_exponent(&self) -> bool
+pub fn ferx_core::CompiledModel::has_structural_model(&self) -> bool
 pub fn ferx_core::CompiledModel::has_theta_dependent_ruv_magnitude(&self) -> bool
 pub fn ferx_core::CompiledModel::has_tte(&self) -> bool
 pub fn ferx_core::CompiledModel::has_weighted_kappa(&self) -> bool
@@ -5191,6 +5192,7 @@ pub fn ferx_core::CompiledModel::has_non_gaussian(&self) -> bool
 pub fn ferx_core::CompiledModel::has_residual_error_for_cmt(&self, cmt: usize, sigma: &[f64]) -> bool
 pub fn ferx_core::CompiledModel::has_rtte(&self) -> bool
 pub fn ferx_core::CompiledModel::has_ruv_exponent(&self) -> bool
+pub fn ferx_core::CompiledModel::has_structural_model(&self) -> bool
 pub fn ferx_core::CompiledModel::has_theta_dependent_ruv_magnitude(&self) -> bool
 pub fn ferx_core::CompiledModel::has_tte(&self) -> bool
 pub fn ferx_core::CompiledModel::has_weighted_kappa(&self) -> bool
