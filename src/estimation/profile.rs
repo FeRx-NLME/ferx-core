@@ -1863,6 +1863,19 @@ pub(crate) fn profile_fd_gradient_warning(
     ))
 }
 
+/// The subjects of `log` — each covariance-stencil solve's level-gradient FD fallbacks, by
+/// the point it ran at — at the points `stencil`'s Hessian read (`FdStencil::reads`). With
+/// no stencil (a cancel, or a failed solve at the estimate) only the estimate's own solve
+/// was read (#3097).
+fn read_fd_subjects(
+    log: Vec<(Vec<f64>, Vec<usize>)>, stencil: Option<&FdStencil>, x_hat: &[f64],
+) -> std::collections::BTreeSet<usize> {
+    log.into_iter()
+        .filter(|(xv, _)| stencil.map_or(xv.as_slice() == x_hat, |st| st.reads(x_hat, xv)))
+        .flat_map(|(_, subjects)| subjects)
+        .collect()
+}
+
 /// The two parts every profile FD-fallback warning opens with: `"N of M subjects"` and
 /// `" (e.g. subject <id>)"` naming the `first` of the `n` subjects.
 fn fd_fallback_subjects(population: &Population, first: usize, n: usize) -> (String, String) {
@@ -3451,16 +3464,8 @@ impl ProfileCtx<'_> {
         } else {
             let (out, stencil) = self
                 .covariance_stencil(hold, x_hat, free, solve, start, &cov_ctx, &f, &tight, None);
-            // With no stencil (a cancel, or a failed solve at the estimate) only the
-            // estimate's own solve was read.
-            let read = |xv: &[f64]| stencil.as_ref().map_or(xv == x_hat, |st| st.reads(x_hat, xv));
-            let reported: std::collections::BTreeSet<usize> =
-                std::mem::take(&mut *fd_gradients.lock().unwrap())
-                    .into_iter()
-                    .filter(|(xv, _)| read(xv))
-                    .flat_map(|(_, subjects)| subjects)
-                    .collect();
-            (out, reported)
+            let log = std::mem::take(&mut *fd_gradients.lock().unwrap());
+            (out, read_fd_subjects(log, stencil.as_ref(), x_hat))
         };
         if let Some(w) =
             profile_fd_gradient_warning(self.population, &reported, "during the covariance step")
