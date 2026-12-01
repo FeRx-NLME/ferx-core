@@ -9846,6 +9846,53 @@ fn time_read_only_by_the_error_model_leaves_uses_time_flag_unset() {
     assert_eq!((at(1.0), at(10.0)), (1.0, 3.0));
 }
 
+/// The ODE case (#3349): with `W` read only by `[error_model]`, the routing flag is unset (the
+/// check that fails on `main`) and the model evaluates to the inline spelling's OFV; `F`, which
+/// the engine applies to the dose without a mention, keeps the flag set.
+#[test]
+fn an_error_model_only_time_weight_takes_the_inline_route_on_an_ode() {
+    use crate::types::{DoseEvent, FitOptions, Population, Subject};
+    let src = |ip: &str, mag: &str| {
+        format!(
+            "[parameters]\n  theta TVCL (1.0, 0.01, 100.0)\n  theta TVV (10.0, 0.1, 500.0)\n  \
+             omega ETA_CL ~ 0.09\n  sigma ADD ~ 0.2 (sd)\n[individual_parameters]\n  \
+             CL = TVCL * exp(ETA_CL)\n  V = TVV\n{ip}[structural_model]\n  \
+             ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -CL / V * central\n\
+             [scaling]\n  y = central / V\n[error_model]\n  DV ~ additive({mag} * ADD)\n"
+        )
+    };
+    let (w, inline) = (
+        parse_model_string(&src("  W = if (TIME > 6) 3 else 1\n", "W")).unwrap(),
+        parse_model_string(&src("", "(if (TIME > 6) 3 else 1)")).unwrap(),
+    );
+    assert!(!compiled_model_uses_time_builtin(&w));
+    let f = src("  F = if (TIME > 6) 1 else 0.5\n", "F");
+    assert!(compiled_model_uses_time_builtin(&parse_model_string(&f).unwrap()));
+    let times = [1.0, 2.0, 4.0, 8.0, 12.0, 24.0];
+    let s = Subject {
+        id: "1".to_string(),
+        doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        obs_times: times.to_vec(),
+        observations: vec![9.1, 8.4, 6.9, 4.4, 3.1, 0.8],
+        obs_cmts: vec![1; times.len()],
+        cens: vec![0; times.len()],
+        occasions: vec![1; times.len()],
+        ..Default::default()
+    };
+    let pop = Population {
+        subjects: vec![s],
+        covariate_names: Vec::new(),
+        dv_column: "DV".to_string(),
+        input_columns: Vec::new(),
+        exclusions: None,
+        warnings: Vec::new(),
+    };
+    let opts = FitOptions { outer_maxiter: 0, run_covariance_step: false, ..FitOptions::default() };
+    let ofv = |m: &CompiledModel| crate::api::fit(m, &pop, &m.default_params, &opts).unwrap().ofv;
+    let (a, b) = (ofv(&w), ofv(&inline));
+    assert!((a - b).abs() <= 1e-9 * (1.0 + b.abs()), "{a} vs {b}");
+}
+
 #[test]
 fn test_covariates_referenced_but_undeclared_warns_not_errors() {
     // CL uses WT, but only SEX is declared. This is allowed (WT is still

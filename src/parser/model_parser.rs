@@ -23124,7 +23124,9 @@ fn build_pk_param_fn(
         let inert = |i: usize| {
             vars_in_order.get(i).is_some_and(|n| time_inert.contains(&n.to_ascii_uppercase()))
         };
-        (0..n_vars).any(|i| mask.get(i).copied().unwrap_or(true) && !inert(i))
+        // A read the mask attributes to no slot keeps the flag: unattributed is not inert.
+        !mask.iter().any(|&b| b)
+            || (0..n_vars).any(|i| mask.get(i).copied().unwrap_or(true) && !inert(i))
     };
 
     let indiv_param_program = IndivParamProgram {
@@ -32551,11 +32553,10 @@ impl IndivParamProgram {
     /// `bool` per entry of [`crate::types::CompiledModel::indiv_param_names`] and in
     /// that order (#1853).
     ///
-    /// The per-parameter refinement of [`Self::uses_time_builtin`] (a superset of
-    /// [`Self::time_reaches_model`]'s names): that flag answers
-    /// "does this block read `TIME` at all", the evaluation guard's question, and
-    /// [`Self::time_reaches_model`] is what the *routing* gates ask
-    /// ([`compiled_model_uses_time_builtin`]), while a refusal has to name the parameter
+    /// The per-parameter refinement of [`Self::uses_time_builtin`], which answers "does this
+    /// block read `TIME` at all" (the evaluation guard's question; it holds whenever
+    /// [`Self::time_reaches_model`], the routing gates' question, does —
+    /// [`compiled_model_uses_time_builtin`]), while a refusal has to name the parameter
     /// and must not fire on a model whose only `TIME`-reading parameter is one the
     /// engines already read at each dose record (#1575). See
     /// [`compute_time_dependent_mask`] for the walk and for why `TIME` is the only axis.
