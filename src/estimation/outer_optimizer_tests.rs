@@ -12678,12 +12678,13 @@ fn gauss_newton_trial_starts_at_previous_iov_mode() {
     assert_eq!(counts, WarmCounts { iov: 2, plain: 1 }, "warfarin_iov gn");
 }
 
-/// #2508: on an ODE + IOV model the FOCE/FOCEI outer caches hand the next evaluation `η̂`
-/// alone, so each IOV subject's next solve restarts κ at 0 — the other side of
+/// #2508, #3176: on an ODE + IOV model the FOCE/FOCEI outer caches hand the next evaluation
+/// `η̂` with the κ seed the pass itself was handed, not the pass's own κ̂ — the other side of
 /// `outer_cache_warm_starts`'s gate from the closed-form tests above, which run the same
-/// optimizers on the same data and must see κ̂ carried. The previous pass's κ̂ must be
-/// nonzero, or a carried κ̂ would read as a restart.
-fn assert_next_pass_restarts_kappa(
+/// optimizers on the same data and must see κ̂ carried. Pass `a` is handed the pre-flight's
+/// joint modes, whose κ̂ is the seed (a cold, scanned solve); the seed must be non-zero, or a
+/// held seed would read as a restart at 0 (the pre-#3176 behaviour, which never re-scanned).
+fn assert_next_pass_holds_the_kappa_seed(
     label: &str, run: impl FnOnce(&CompiledModel, &Population, &FitOptions) + Send,
 ) {
     use crate::estimation::inner_optimizer::record_inner_solves;
@@ -12714,24 +12715,32 @@ fn assert_next_pass_restarts_kappa(
                 .unwrap_or_else(|| panic!("{label}: subject {} missing from pass {k}", subject.id))
         };
         let (prev, next) = (of(a), of(b));
+        let held = prev
+            .init
+            .as_deref()
+            .unwrap_or_else(|| panic!("{label}: subject {}: pass {a} is cold", subject.id));
         let init = next
             .init
             .as_deref()
             .unwrap_or_else(|| panic!("{label}: subject {}: pass {b} is cold", subject.id));
-        let eta_bits: Vec<u64> = prev.eta.iter().map(|x| x.to_bits()).collect();
+        let n_eta = prev.eta.len();
+        let expected: Vec<u64> =
+            prev.eta.iter().chain(&held[n_eta.min(held.len())..]).map(|x| x.to_bits()).collect();
         let init_bits: Vec<u64> = init.iter().map(|x| x.to_bits()).collect();
         assert_eq!(
-            init_bits, eta_bits,
-            "{label}: subject {}: pass {b} was handed {init:?}, not pass {a}'s η̂ {:?} alone",
+            init_bits, expected,
+            "{label}: subject {}: pass {b} was handed {init:?}, not pass {a}'s η̂ {:?} with the \
+             κ seed of {held:?}",
             subject.id, prev.eta
         );
         if prev.kappas.is_empty() {
+            assert_eq!(init.len(), n_eta, "{label}: subject {}: no κ, η̂ alone", subject.id);
             continue;
         }
         n_iov += 1;
         assert!(
-            prev.kappas.iter().flatten().any(|&v| v != 0.0),
-            "{label}: subject {}: fixture: every κ̂ is 0, so a carried κ block cannot show",
+            held[n_eta..].iter().any(|&v| v != 0.0),
+            "{label}: subject {}: fixture: the κ seed is 0, so a restart at 0 cannot show",
             subject.id
         );
         let start = rec
@@ -12739,9 +12748,11 @@ fn assert_next_pass_restarts_kappa(
             .iter()
             .find(|s| s.pass == Some(b) && s.subject == subject.id)
             .unwrap_or_else(|| panic!("{label}: subject {}: no IOV start in pass {b}", subject.id));
-        assert!(
-            start.kappas.iter().flatten().all(|&v| v == 0.0),
-            "{label}: subject {}: pass {b} started κ at {:?}, not 0",
+        let start_kappas: Vec<f64> = start.kappas.iter().flatten().copied().collect();
+        assert_eq!(
+            start_kappas,
+            held[n_eta..],
+            "{label}: subject {}: pass {b} started κ at {:?}, not at the seed",
             subject.id,
             start.kappas
         );
@@ -12750,13 +12761,13 @@ fn assert_next_pass_restarts_kappa(
 }
 
 #[test]
-fn nlopt_eval_restarts_kappa_on_an_ode_iov_model() {
-    assert_next_pass_restarts_kappa("warfarin_iov_ode nlopt", nlopt_second_eval);
+fn nlopt_eval_holds_the_kappa_seed_on_an_ode_iov_model() {
+    assert_next_pass_holds_the_kappa_seed("warfarin_iov_ode nlopt", nlopt_second_eval);
 }
 
 #[test]
-fn bfgs_probe_restarts_kappa_on_an_ode_iov_model() {
-    assert_next_pass_restarts_kappa("warfarin_iov_ode bfgs", bfgs_first_probe);
+fn bfgs_probe_holds_the_kappa_seed_on_an_ode_iov_model() {
+    assert_next_pass_holds_the_kappa_seed("warfarin_iov_ode bfgs", bfgs_first_probe);
 }
 
 /// #2261, the other side of the gate on a whole model: with no κ declared anywhere, every
@@ -16268,18 +16279,20 @@ fn a_quadrature_polish_that_cannot_take_its_predicted_gain_is_stalled() {
     assert!(w.contains("3.830e1") && w.contains("not reported as converged"), "{w}");
 }
 
-/// #2675: `outer_cache_warm_starts` hands an ODE + IOV model `η̂` alone (each inner solve
-/// restarts κ at 0, #2508) and every other model the joint `η̂ ++ κ̂` start (#2261).
+/// #2675, #3176: `outer_cache_warm_starts` hands every model the joint `η̂ ++ κ̂` start
+/// (#2261), except that on ODE + IOV the κ part is the seed `held` carries, not this pass's
+/// `κ̂` (#2508), and this pass's `κ̂` only where `held` is `None` or carries no κ.
 /// Three models differ only in the structural engine — same ω/κ/σ, same κ on CL — and
 /// cover both engine disjuncts of `is_ode_iov` plus its negative: a user `[odes]` model
 /// (`ode_spec`), a closed-form transit model whose IOV routes to an ODE twin
 /// (`absorption_ode_equivalent`, #814), and a closed-form oral model (neither). Each
 /// leg's routing is asserted, so the set cannot silently collapse onto one arm.
-/// Mutations this kills (checked by hand on the PR): the ODE + IOV arm returning
-/// `joint_warm_starts`; the joint arm returning `ehs.to_vec()`; and the helper's
-/// `is_ode_iov(model)` narrowed to `n_kappa > 0 && ode_spec.is_some()` (transit leg).
+/// Mutations this kills: the ODE + IOV arm ignoring `held` (`joint_warm_starts`); the
+/// closed-form arm reading `held`; the seed taken from this pass's `κ̂`; an η̂-only `held`
+/// read as a seed; and the helper's `is_ode_iov(model)` narrowed to
+/// `n_kappa > 0 && ode_spec.is_some()` (transit leg).
 #[test]
-fn outer_cache_warm_starts_drops_kappa_only_on_an_ode_iov_model() {
+fn outer_cache_warm_starts_hold_the_kappa_seed_only_on_an_ode_iov_model() {
     use crate::estimation::inner_optimizer::is_ode_iov;
     use crate::parser::model_parser::parse_model_string;
 
@@ -16337,23 +16350,40 @@ fn outer_cache_warm_starts_drops_kappa_only_on_an_ode_iov_model() {
         vec![DVector::from_vec(vec![-0.41]), DVector::from_vec(vec![0.42])],
     ];
 
+    let joint = vec![
+        DVector::from_vec(vec![0.11, -0.12, 0.13, 0.31]),
+        DVector::from_vec(vec![-0.21, 0.22, -0.23, -0.41, 0.42]),
+    ];
+    // The seed a cold pass left: other η, other κ in every cell.
+    let held = vec![
+        DVector::from_vec(vec![9.1, 9.2, 9.3, 5.1]),
+        DVector::from_vec(vec![9.4, 9.5, 9.6, -5.2, 5.3]),
+    ];
+    let seeded = vec![
+        DVector::from_vec(vec![0.11, -0.12, 0.13, 5.1]),
+        DVector::from_vec(vec![-0.21, 0.22, -0.23, -5.2, 5.3]),
+    ];
+    for (name, m) in [("ODE + IOV", &ode), ("transit + IOV (ODE twin)", &transit)] {
+        assert_eq!(
+            outer_cache_warm_starts(m, &ehs, &kappas, Some(&held)),
+            seeded,
+            "{name}: η̂ from this pass, κ from the held seed (#3176)"
+        );
+        assert_eq!(
+            outer_cache_warm_starts(m, &ehs, &kappas, None),
+            joint,
+            "{name}: a pass from the placeholder seeds κ with its own κ̂ (#3176)"
+        );
+        assert_eq!(
+            outer_cache_warm_starts(m, &ehs, &kappas, Some(&ehs)),
+            joint,
+            "{name}: a held start without κ is no seed (#3176)"
+        );
+    }
     assert_eq!(
-        outer_cache_warm_starts(&ode, &ehs, &kappas),
-        ehs,
-        "ODE + IOV: warm start is η̂ alone (κ restarts at 0, #2508)"
-    );
-    assert_eq!(
-        outer_cache_warm_starts(&transit, &ehs, &kappas),
-        ehs,
-        "transit + IOV (ODE twin): warm start is η̂ alone (κ restarts at 0, #2508)"
-    );
-    assert_eq!(
-        outer_cache_warm_starts(&closed, &ehs, &kappas),
-        vec![
-            DVector::from_vec(vec![0.11, -0.12, 0.13, 0.31]),
-            DVector::from_vec(vec![-0.21, 0.22, -0.23, -0.41, 0.42]),
-        ],
-        "closed-form IOV: warm start is η̂ then every cell's κ̂ (#2261)"
+        outer_cache_warm_starts(&closed, &ehs, &kappas, Some(&held)),
+        joint,
+        "closed-form IOV: warm start is η̂ then every cell's κ̂, whatever was held (#2261)"
     );
 }
 
