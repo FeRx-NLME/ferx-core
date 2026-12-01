@@ -5843,17 +5843,21 @@ impl CompiledModel {
             && self.analytic_readout.as_ref().is_some_and(|ar| ar.state_names.is_empty())
     }
 
-    /// True unless the model declares no structural model at all (#3342).
+    /// False when the model declares no structural model at all (#3342): no
+    /// `[structural_model]` block, as in an endpoint-only binary, count, CTMM, DTMM or
+    /// TTE/RTTE model. Its [`pk_model`](Self::pk_model) is then a placeholder that must
+    /// never be dispatched on or reported. True for analytical PK, ODE and
+    /// compartment-free ([`is_algebraic`](Self::is_algebraic)) models, and for any
+    /// TTE/RTTE model that declares a structural model, whether or not its hazard reads it.
     ///
-    /// An endpoint-only model (binary, count, CTMM, DTMM, or a TTE/RTTE whose hazard
-    /// reads no PK) has no `[structural_model]` block, and its
-    /// [`pk_model`](Self::pk_model) is a placeholder that must never be dispatched on
-    /// or reported. Analytical PK, ODE and compartment-free
-    /// ([`is_algebraic`](Self::is_algebraic)) models, including a TTE/RTTE whose
-    /// hazard is driven by a declared PK structure, return `true`. Hand-built models
-    /// return `true`.
+    /// **Derived, not stored**: the parser accepts a missing `[structural_model]` only
+    /// together with a missing `[error_model]`, which leaves an empty per-CMT
+    /// [`error_spec`](Self::error_spec), and every model with a structural model has a
+    /// non-empty one.
     pub fn has_structural_model(&self) -> bool {
-        !self.indiv_param_partials.endpoint_only
+        self.ode_spec.is_some()
+            || self.is_algebraic()
+            || !matches!(&self.error_spec, ErrorSpec::PerCmt(m) if m.is_empty())
     }
 
     /// The model that should actually serve `subject`'s predictions / sensitivities.

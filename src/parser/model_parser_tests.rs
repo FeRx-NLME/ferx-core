@@ -37227,13 +37227,24 @@ fn has_structural_model_is_false_only_without_a_structural_model() {
         assert!(parse(name, src).has_structural_model(), "{name} declares a structural model");
     }
     for (name, src) in without {
-        let model = parse(name, src);
+        let mut model = parse(name, src);
         assert!(!model.has_structural_model(), "{name} has no structural model");
         assert!(!model.is_ode_based() && !model.is_algebraic(), "{name}");
+        // Derived from the model's structure, not from analysis metadata that a
+        // caller may replace.
+        model.indiv_param_partials = IndivParamPartials::empty();
+        assert!(!model.has_structural_model(), "{name} after replacing its partials");
     }
     let algebraic =
         parse("algebraic", &algebraic_model_str("  y = E0 - EMAX * TIME / (ET50 + TIME)\n"));
     assert!(algebraic.is_algebraic() && algebraic.has_structural_model());
-    // A hand-built model always carries a real `pk_model`.
-    assert!(!IndivParamPartials::empty().endpoint_only);
+    // The invariant the derivation rests on: a structural model never comes with an
+    // empty error spec, because an empty `[error_model]` is refused.
+    let warfarin = include_str!("../../examples/warfarin.ferx");
+    let cut = warfarin.find("[error_model]").expect("warfarin has an [error_model]");
+    let rest = &warfarin[cut + "[error_model]".len()..];
+    let end = rest.find("\n[").map_or(warfarin.len(), |k| cut + "[error_model]".len() + k);
+    let emptied = format!("{}[error_model]\n{}", &warfarin[..cut], &warfarin[end..]);
+    let err = parse_model_string(&emptied).expect_err("an empty [error_model] must not parse");
+    assert!(err.contains("Missing [error_model]"), "refused for its error model: {err}");
 }

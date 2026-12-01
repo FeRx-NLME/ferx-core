@@ -5389,7 +5389,6 @@ pub fn parse_full_model_with(
     // reads its copy from `indiv_param_partials` (ODE models route to the ODE
     // provider, so the partials copy is unused there — a single parse-time clone).
     indiv_param_partials.indiv_param_program = Some(indiv_param_program.clone());
-    indiv_param_partials.endpoint_only = is_endpoint_only;
     // Keep additive parser metadata inside the existing opaque placeholder.
     // Adding it directly to public `CompiledModel` would break every external
     // struct literal.
@@ -33701,12 +33700,6 @@ pub struct IndivParamPartials {
     /// fixture that never went through the parser, which every consumer treats as "every
     /// individual parameter is random" (the conservative answer).
     pub(crate) random_indiv_params: Option<Vec<String>>,
-    /// Whether the model was parsed with no `[structural_model]` block at all (an
-    /// endpoint-only model: binary, count, CTMM, DTMM, PK-free TTE/RTTE), so its
-    /// `pk_model` is a placeholder (#3342). Read through
-    /// [`crate::CompiledModel::has_structural_model`]. Stored as the *absence* so a
-    /// hand-built fixture, which always carries a real `pk_model`, defaults to having one.
-    pub(crate) endpoint_only: bool,
 }
 
 impl IndivParamPartials {
@@ -33735,7 +33728,6 @@ impl IndivParamPartials {
             slot_parameters: Vec::new(),
             derived_reads: Vec::new(),
             random_indiv_params: None,
-            endpoint_only: false,
         }
     }
 
@@ -33809,7 +33801,6 @@ fn build_indiv_param_partials(
         slot_parameters: Vec::new(),
         derived_reads: Vec::new(),
         random_indiv_params: None,
-        endpoint_only: false,
     }
 }
 
