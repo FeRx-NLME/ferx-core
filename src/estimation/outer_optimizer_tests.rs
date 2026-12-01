@@ -14958,6 +14958,48 @@ fn an_unmoved_leg_rejected_on_other_grounds_is_not_probed_as_a_restart() {
     }
 }
 
+/// #2903, the restart gate's basin-shift condition as wired at the call site: a leg stopped
+/// at its start on a bare `Failure` after a plateau (`FORCED_STOP_PLATEAU`) is one that
+/// displacement alone rejects, so as a restart it is probed — unless its cold re-solve beats
+/// the best seen (#1565), which restarts it on a basin shift instead and costs no probe.
+/// Raising the best seen by 0 and by 1 (> `BASIN_SHIFT_ABS_TOL`) straddles that condition on
+/// one fixture; the gap is asserted through `basin_shift`, the stop through
+/// `mid_descent_stall`. Dies if `basin_gap.is_some()` at the call site is pinned either way.
+#[test]
+fn a_restart_leg_restarted_on_a_basin_shift_is_not_probed() {
+    let (mut model, pop) = two_cpt_iv_fixture();
+    let opts = options_2506(crate::types::Optimizer::NloptLbfgs);
+    let init = model.default_params.clone();
+    for (raise, gap) in [(0.0, false), (1.0, true)] {
+        model.name = format!("restart_probe_basin_gate_2903_{gap}");
+        forced_stop_at_start::set(&model.name, None, false);
+        FORCED_STOP_PLATEAU.with(|c| c.set(Some(raise)));
+        let calls = std::cell::Cell::new(0);
+        let probe = |_: &ModelParameters, _: f64, _: usize| calls.set(calls.get() + 1);
+        let (result, outcome) = optimize_nlopt_attempt_probed(
+            &model,
+            &pop,
+            &init,
+            &opts,
+            false,
+            &OuterFdDeclineLog::new(pop.subjects.len()),
+            None,
+            None,
+            &[],
+            false,
+            Some((&probe, ProbeWhen::DisplacementAloneRejects)),
+        );
+        FORCED_STOP_PLATEAU.with(|c| c.set(None));
+        assert!(
+            !outcome.left_init && outcome.plateau_checked && outcome.mid_descent_stall,
+            "gap = {gap}: fixture precondition — an unmoved plateau `Failure`, rejected \
+             on displacement alone"
+        );
+        assert_eq!(outcome.basin_shift, gap, "gap = {gap}: the basin gap: {:?}", result.warnings);
+        assert_eq!(calls.get(), usize::from(!gap), "gap = {gap}: probe calls");
+    }
+}
+
 /// #2707: the first attempt is probed whenever it did not leave its start; a restart leg
 /// only when displacement is the one thing its acceptance rule rejects it on. From the one
 /// input set where the restart gate opens, each condition flipped alone closes it — so the
