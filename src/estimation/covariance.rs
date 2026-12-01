@@ -7056,3 +7056,7 @@ mod tests {
         assert_starts_at_modes("S-matrix FD score", &rec, |_| true, &pop, &etas, &kappas);
     }
 }
+
+#[cfg(test)]
+#[path = "covariance_multidose_fd_tests.rs"]
+mod multidose_fd_tests;
