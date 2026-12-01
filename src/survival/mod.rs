@@ -962,6 +962,90 @@ pub(crate) fn tte_cause_params(
     Some((*family, param_fn(theta, eta, covariates)))
 }
 
+/// The `$PK` a state-driven endpoint's state pass reads — an ODE-accumulated hazard
+/// ([`ode_cumhaz_hazard`], `draw_ode_tte_latent`) or a drug-driven CTMM generator: every
+/// dose-record quantity (kernel, fractions, lags, `dur`, `F`, SS run-in) at its own dose record
+/// (#1575), and the disposition and `init()` per record, as the Gaussian predictions read them
+/// (#1920). The segment ending at a record integrates under that record's snapshot, an
+/// endpoint row (a TTE event, a CTMM state) included: the reader keeps it as a pk-only record
+/// (#2368), since NONMEM runs `$PK` there too.
+///
+/// A subject whose every record shares one snapshot (no time-varying covariate, a `$PK` that
+/// does not read `TIME`: [`crate::pk::subject_needs_per_event_pk`]) keeps the one `TIME = 0`
+/// snapshot and the walk it always had, bit for bit.
+pub(crate) struct EndpointStatePk {
+    /// The one snapshot, at `TIME = 0`; also the fallback of a subject with no record.
+    shared: crate::types::PkParams,
+    pk_at_dose: Vec<crate::types::PkParams>,
+    per_record: Option<PerRecordPk>,
+}
+
+/// [`EndpointStatePk`]'s per-record half: the records' snapshots, the first record's (the
+/// `init()` seed) and each reset row's (its re-seed, #1133).
+struct PerRecordPk {
+    records: crate::dosing::GoverningRecords<crate::types::PkParams>,
+    first: crate::types::PkParams,
+    reset: Vec<crate::types::PkParams>,
+}
+
+impl EndpointStatePk {
+    pub(crate) fn new(
+        model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+    ) -> Self {
+        use crate::dosing::FirstRecord;
+        let shared = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
+        if !crate::pk::subject_needs_per_event_pk(model, subject) {
+            let mut pk_at_dose = Vec::new();
+            crate::pk::compute_dose_pk_params_into(model, subject, theta, eta, &mut pk_at_dose);
+            return EndpointStatePk { shared, pk_at_dose, per_record: None };
+        }
+        let ev = crate::pk::compute_event_pk_params(model, subject, theta, eta);
+        let at = |r: FirstRecord| match r {
+            FirstRecord::Dose(k) => ev.dose[k],
+            FirstRecord::PkOnly(m) => ev.pk_only[m],
+            FirstRecord::Obs(j) => ev.obs[j],
+        };
+        let records = crate::dosing::GoverningRecords::new(subject, at);
+        let first = crate::dosing::first_record(subject, subject.doses.len()).map_or(shared, at);
+        let per_record = records.map(|records| PerRecordPk { records, first, reset: ev.reset });
+        EndpointStatePk { shared, pk_at_dose: ev.dose, per_record }
+    }
+
+    pub(crate) fn dose_reads(&self) -> crate::ode::predictions::DoseReads<'_> {
+        crate::ode::predictions::DoseReads::PerDose(&self.pk_at_dose)
+    }
+
+    pub(crate) fn disposition(&self) -> crate::ode::predictions::DispositionReads<'_> {
+        use crate::ode::predictions::DispositionReads;
+        match &self.per_record {
+            Some(p) => DispositionReads::PerRecord(&p.records),
+            None => DispositionReads::Shared(&self.shared.values),
+        }
+    }
+
+    pub(crate) fn init_reads(&self) -> crate::ode::predictions::InitReads<'_> {
+        use crate::ode::predictions::InitReads;
+        match &self.per_record {
+            Some(p) => InitReads::PerRecord { first: &p.first.values, reset: &p.reset },
+            None => InitReads::Disposition,
+        }
+    }
+
+    /// The subject's ODE state at each of `times`.
+    pub(crate) fn solve_states(
+        &self, ode: &crate::ode::OdeSpec, subject: &Subject, times: &[f64],
+    ) -> Vec<Vec<f64>> {
+        crate::ode::predictions::ode_dense_solve_states_seeded(
+            ode,
+            self.disposition(),
+            self.init_reads(),
+            self.dose_reads(),
+            subject,
+            times,
+        )
+    }
+}
+
 /// Solve a subject's augmented ODE at `(theta, eta)` and read `H(t) = u[chz_state]` and
 /// `h(t) = u̇[chz_state]` at each of `times` (joint PK-TTE, #564). Returns `(H, h)`
 /// aligned to `times`, NaN where the solve did not reach. Shared by `tte_ode_nll` and
@@ -976,22 +1060,16 @@ pub(crate) fn ode_cumhaz_hazard(
     let Some(ode) = model.ode_spec.as_ref() else {
         return (cum, haz);
     };
-    // Single-pass integration: the disposition and `init()` read `TIME` at t=0 (#610);
-    // every dose-record quantity (kernel, fractions, lags, `dur`, `F`, SS run-in) is read
-    // at its own dose record, as the Gaussian predictions do (#1575).
-    let pk = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
-    let mut pk_at_dose = Vec::new();
-    crate::pk::compute_dose_pk_params_into(model, subject, theta, eta, &mut pk_at_dose);
-    let dose_reads = crate::ode::predictions::DoseReads::PerDose(&pk_at_dose);
-    let states = crate::ode::predictions::ode_dense_solve_states_reading(
-        ode, &pk.values, dose_reads, subject, times,
-    );
+    let pk = EndpointStatePk::new(model, subject, theta, eta);
+    let states = pk.solve_states(ode, subject, times);
     if states.len() != n {
         return (cum, haz);
     }
-    // `h(t)` is the hazard RHS at the integrated state; one buffer, only `chz_state` read.
+    // `h(t)` is the hazard RHS at the integrated state, under the disposition of the interval
+    // ending at `t`; one buffer, only `chz_state` read.
     let mut du = vec![0.0; ode.n_states];
-    let dose_lagtimes = crate::ode::predictions::dose_lagtimes_reading(subject, ode, dose_reads);
+    let dose_lagtimes =
+        crate::ode::predictions::dose_lagtimes_reading(subject, ode, pk.dose_reads());
     let first_dose_time = crate::ode::predictions::earliest_dose_time(&subject.doses);
     for (i, &t) in times.iter().enumerate() {
         cum[i] = states[i][chz_state];
@@ -999,7 +1077,7 @@ pub(crate) fn ode_cumhaz_hazard(
             &subject.doses,
             &dose_lagtimes,
             first_dose_time,
-            &pk.values,
+            pk.disposition().at(t),
             t,
         );
         (ode.rhs)(&states[i], &rhs_params, t, &mut du);
@@ -1024,16 +1102,15 @@ fn draw_ode_tte_latent<R: rand::Rng>(
     );
     let u: f64 = rng.sample(rand::distr::Open01);
     let threshold = -u.ln();
-    // Integrated exactly as `ode_cumhaz_hazard` does (#610, #1575), so a simulated event
+    // Integrated exactly as `ode_cumhaz_hazard` does (#1575, #1920), so a simulated event
     // time is consistent with the fitted hazard.
-    let pk = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
-    let mut pk_at_dose = Vec::new();
-    crate::pk::compute_dose_pk_params_into(model, subject, theta, eta, &mut pk_at_dose);
+    let pk = EndpointStatePk::new(model, subject, theta, eta);
     let ode = model.ode_spec.as_ref().expect("ODE-accumulated hazard requires an [odes] block");
     match crate::ode::predictions::ode_solve_until_chz_threshold(
         ode,
-        &pk.values,
-        crate::ode::predictions::DoseReads::PerDose(&pk_at_dose),
+        pk.disposition(),
+        pk.init_reads(),
+        pk.dose_reads(),
         subject,
         chz_state,
         threshold,
@@ -1659,6 +1736,10 @@ mod endpoint_order_tests;
 #[cfg(test)]
 #[path = "degenerate_tally_tests.rs"]
 mod degenerate_tally_tests;
+
+#[cfg(test)]
+#[path = "per_record_tests.rs"]
+mod per_record_tests;
 
 #[cfg(test)]
 mod tests {

@@ -559,9 +559,7 @@ pub(crate) fn check_param_shape(
 /// path. `simulate()` runs no `check_model_data`, so without these a modeled-`RATE` dose
 /// (#324), an unroutable dose compartment (#375), an unsupported transit / IG closed form, a
 /// twin-less flip-flop typical value, a time-varying covariate on a hazard (#741 — it would
-/// be silently frozen), an individual parameter that reads `TIME` and reaches an
-/// ODE-accumulated hazard (#1853 — the same freeze on the `TIME` axis, and
-/// `draw_ode_tte_latent` root-finds that frozen snapshot for its event times), a
+/// be silently frozen), a
 /// depot-reading analytic readout on a subject superposition cannot reconstruct (#650 / #375 /
 /// #1488) or a malformed built-in absorption input rate (#588) reaches the emitter and
 /// produces wrong rows or a panic deep in the prediction loop.
@@ -617,10 +615,6 @@ impl<'a> DrawIndependentChecked<'a> {
         first_error(&check_absorption_closed_form_support_diags(model, population))?;
         #[cfg(feature = "survival")]
         first_error(&check_survival_tv_covariates(model, population))?;
-        // Same freeze on the `TIME` axis — `draw_ode_tte_latent` root-finds the same frozen
-        // snapshot for its event times (#1853; as fit() does).
-        #[cfg(feature = "survival")]
-        first_error(&check_survival_time_dependent_pk_diags(model))?;
         // A Form C readout of the oral depot amount on a subject whose doses superposition
         // cannot reconstruct — an EVID=3/4 reset (#650) or a dose outside the default
         // compartment (#375). Without it a release build returns rows from a phantom depot

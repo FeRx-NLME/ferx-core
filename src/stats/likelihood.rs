@@ -30,6 +30,15 @@ pub(crate) fn m3_logcdf(limit: f64, f: f64, sd: f64, cens: i8) -> f64 {
 ///   - `(y_j - f_j)² / V_j + log(V_j)` for quantified observations, or
 ///   - `-2·log Φ((LLOQ_j - f_j)/√V_j)` for M3 left-censored rows (CENS=1), or
 ///   - `-2·log Φ((f_j - ULOQ_j)/√V_j)` for M3 right-censored rows (CENS=-1).
+///
+/// # No validation
+///
+/// This and the other public `individual_nll*` entries are hot-path kernels: they check
+/// neither the model nor the data. A model `fit()` would refuse (a survival hazard that
+/// reads a time-varying covariate, #741, or a `TIME`-dependent disposition under a
+/// drug-driven CTMM generator, #1918) is scored here silently. Run
+/// [`crate::api::check_model_data`] once, and stop on its first error, before calling these
+/// (#1926).
 pub fn individual_nll(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], omega: &OmegaMatrix,
     sigma_values: &[f64],
@@ -41,7 +50,7 @@ pub fn individual_nll(
 }
 
 /// [`individual_nll`] with a caller-owned scratch buffer (SAEM MH hot path: one
-/// buffer reused across all proposed `eta`s).
+/// buffer reused across all proposed `eta`s). Validates nothing; see [`individual_nll`].
 pub fn individual_nll_into(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], omega: &OmegaMatrix,
     sigma_values: &[f64], scratch: &mut pk::EventPkParams,
@@ -608,7 +617,8 @@ pub(crate) fn iov_refuses_frem(model: &CompiledModel, subject: &Subject) -> bool
 /// Hot-path variant taking a pre-built [`pk::event_driven::EventSchedule`] (built once
 /// per `find_ebe` call). `residual_correlations` carries the **live** `block_sigma`
 /// off-diagonals as `sigma_values` carries live σ (#847): FOCE/FOCEI pass the current
-/// ρ; estimators holding ρ fixed pass `&model.residual_correlations`.
+/// ρ; estimators holding ρ fixed pass `&model.residual_correlations`. Validates nothing;
+/// see [`individual_nll`].
 pub fn individual_nll_into_with_schedule(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], omega: &OmegaMatrix,
     sigma_values: &[f64], residual_correlations: &[ResidualCorrelation],
@@ -3692,6 +3702,7 @@ pub(crate) fn build_block_diag_omega(
 /// Predictions come from [`pk::predict_iov`], which carries amounts continuously
 /// across occasions, so an earlier dose decays with the later occasion's clearance as
 /// in NONMEM (#104). The FD Jacobian and `foce_subject_nll_iov` use the same prediction.
+/// Validates nothing; see [`individual_nll`].
 pub fn individual_nll_iov(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], kappas: &[Vec<f64>],
     omega: &OmegaMatrix, omega_iov: Option<&OmegaMatrix>, sigma_values: &[f64],

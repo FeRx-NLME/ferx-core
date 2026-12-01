@@ -172,7 +172,8 @@ pub(crate) fn governing_record_indices(
 }
 
 /// One of a subject's records, by kind and index into that kind's vector: `subject.doses`,
-/// `subject.pk_only_times`, `subject.obs_times`. What [`first_record`] returns.
+/// `subject.pk_only_times`, `subject.obs_times`. What [`first_record`] returns, and what
+/// `GoverningRecords::new` hands its snapshot closure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FirstRecord {
     Dose(usize),
@@ -210,6 +211,63 @@ pub(crate) fn first_record(subject: &Subject, n_doses: usize) -> Option<FirstRec
         consider(t, FirstRecord::Obs(j));
     }
     best.map(|(_, rec)| rec)
+}
+
+/// Every data record of a subject with its `$PK` snapshot, in the event walk's order (time,
+/// then dose < pk-only < observation, then index): what a state-driven endpoint's state pass (an
+/// ODE-accumulated hazard, a drug-driven CTMM generator) integrates its disposition under
+/// (#1920).
+///
+/// NONMEM runs `$PK` at every record and advances *to* it, so the interval ending at a record
+/// runs on that record's snapshot ([`governing_record_indices`]). An endpoint row (a TTE event, a
+/// CTMM state) is a record too, which the reader keeps as a pk-only record (#2368), so the
+/// hazard over `(t_8, t_20]` before an event row at 20 runs on the event row's `$PK`. Resets are
+/// not listed: as in the event walk, the segment ending at one is overwritten by its re-seed,
+/// which reads the reset row directly. Generic over the snapshot so the `f64` pass and the dual
+/// walk resolve governance by this one rule.
+#[cfg(feature = "survival")]
+pub(crate) struct GoverningRecords<S> {
+    times: Vec<f64>,
+    snaps: Vec<S>,
+}
+
+#[cfg(feature = "survival")]
+impl<S> GoverningRecords<S> {
+    /// The subject's records, `snapshot` taking each one's. `None` for a subject with none.
+    pub(crate) fn new(
+        subject: &Subject, mut snapshot: impl FnMut(FirstRecord) -> S,
+    ) -> Option<Self> {
+        let mut recs: Vec<(f64, u8, FirstRecord)> = Vec::new();
+        recs.extend(
+            subject.doses.iter().enumerate().map(|(k, d)| (d.time, 0, FirstRecord::Dose(k))),
+        );
+        recs.extend(
+            subject.pk_only_times.iter().enumerate().map(|(m, &t)| (t, 1, FirstRecord::PkOnly(m))),
+        );
+        recs.extend(
+            subject.obs_times.iter().enumerate().map(|(j, &t)| (t, 2, FirstRecord::Obs(j))),
+        );
+        if recs.is_empty() {
+            return None;
+        }
+        // Stable, so equal (time, kind) keeps index order.
+        recs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let times = recs.iter().map(|r| r.0).collect();
+        let snaps = recs.into_iter().map(|r| snapshot(r.2)).collect();
+        Some(GoverningRecords { times, snaps })
+    }
+
+    /// The record times, ascending.
+    pub(crate) fn times(&self) -> &[f64] {
+        &self.times
+    }
+
+    /// The snapshot governing the interval ending at `t`: the first record at or after `t`,
+    /// past the last record the last one ([`governing_record_indices`]' forward fill).
+    pub(crate) fn at(&self, t: f64) -> &S {
+        let i = self.times.partition_point(|&r| r < t).min(self.snaps.len() - 1);
+        &self.snaps[i]
+    }
 }
 
 /// Dosing cycles simulated when pre-equilibrating an SS=1 dose. For t₁/₂/II < 2 the
@@ -1984,6 +2042,42 @@ mod governing_record_tests {
         // A dose arrival before any observation still runs on the record that
         // terminates its interval.
         assert_eq!(idx(3, &[2]), vec![Some(2), Some(2), Some(2)]);
+    }
+}
+
+#[cfg(all(test, feature = "survival"))]
+mod governing_records_tests {
+    use super::{FirstRecord as R, GoverningRecords};
+    use crate::types::{DoseEvent, Subject};
+
+    /// A dose at 0, an EVID=2 row and an observation both at 3, an observation at 5.
+    fn subject() -> Subject {
+        Subject {
+            doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+            pk_only_times: vec![3.0],
+            obs_times: vec![3.0, 5.0],
+            ..Subject::default()
+        }
+    }
+
+    /// Records sort by time, then dose < pk-only < observation (the event walk's order); the
+    /// interval ending at `t` runs on the first record at or after `t`, so a co-timed pk-only
+    /// row governs ahead of the observation; past the last record the last one (forward fill).
+    #[test]
+    fn the_first_record_at_or_after_t_governs_and_the_tail_keeps_the_last() {
+        let r = GoverningRecords::new(&subject(), |r| r).unwrap();
+        assert_eq!(r.times(), &[0.0, 3.0, 3.0, 5.0]);
+        assert_eq!(*r.at(0.0), R::Dose(0));
+        assert_eq!(*r.at(1.0), R::PkOnly(0));
+        assert_eq!(*r.at(3.0), R::PkOnly(0));
+        assert_eq!(*r.at(4.0), R::Obs(1));
+        assert_eq!(*r.at(5.0), R::Obs(1));
+        assert_eq!(*r.at(9.0), R::Obs(1));
+    }
+
+    #[test]
+    fn a_subject_with_no_record_has_none() {
+        assert!(GoverningRecords::new(&Subject::default(), |r| r).is_none());
     }
 }
 

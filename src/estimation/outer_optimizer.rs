@@ -3726,20 +3726,21 @@ fn start_probe_due(
 /// retry ([`resolve_stall_retry`]).
 ///
 /// - `Some(false)` — the first attempt, a stall, with [`start_probe_stall_warning`]; retried.
-/// - `Some(true)` — [`verified_start_result`]; no retry.
+/// - `Some(true)` — [`verified_start_result`], with no restart cause: the probe ran the fit's
+///   restart chain, so it has had its restarts (#2905); no retry.
 /// - `None` — the first attempt, retried exactly when it did not leave its start. A probe
 ///   the budget cut before its verdict hands on the spent budget and its advice
 ///   ([`take_probe_budget`]).
 ///
 /// The probe's evaluations count in `n_iterations` either way.
-type ProbedAttempt = (OuterResult, Option<RestartCause>, Option<bool>);
+type ProbedAttempt = (OuterResult, Option<bool>);
 fn settle_start_probe(
     first: (OuterResult, Option<RestartCause>), first_left_init: bool,
     probed: Option<ProbedAttempt>, penalized: impl Fn(&OuterResult) -> f64,
 ) -> ((OuterResult, Option<RestartCause>), bool) {
     let (mut first, first_cause) = first;
     match probed {
-        Some((found, _, Some(false))) => {
+        Some((found, Some(false))) => {
             first.warnings.push(start_probe_stall_warning(
                 first.ofv,
                 first.n_iterations,
@@ -3749,13 +3750,14 @@ fn settle_start_probe(
             first.n_iterations += found.n_iterations;
             ((first, first_cause), first_left_init)
         }
-        Some((found, found_cause, Some(true))) => {
+        Some((found, Some(true))) => {
             let start_wins = penalized(&first) <= penalized(&found);
-            // A start that wins is the user's own, never left.
+            // A start that wins is the user's own, never left. The probe has had its
+            // restarts, so no restart cause is carried on.
             let left = found.left_init != Some(false) && !start_wins;
-            ((verified_start_result(found, left, first, start_wins), found_cause), true)
+            ((verified_start_result(found, left, first, start_wins), None), true)
         }
-        Some((spent, _, None)) => {
+        Some((spent, None)) => {
             take_probe_budget(&mut first, spent);
             ((first, first_cause), first_left_init)
         }
@@ -3769,7 +3771,7 @@ fn settle_start_probe(
 ///
 /// - `Some(true)` — the probe's result, through [`verified_start_result`] as for the first
 ///   attempt ([`settle_start_probe`]): the restart's point is an optimum an independent run
-///   came back to, and the probe's own verdict, warnings and restart cause stand, at the
+///   came back to, and the probe's own verdict and warnings stand, at the
 ///   restart's point when that is at or below the probe's. One difference: the published
 ///   `left_init` is the reported point's own, measured from the user's start, and
 ///   `stationary_start` its negation, whichever point wins.
@@ -3783,8 +3785,9 @@ fn settle_start_probe(
 ///
 /// Every probe's evaluations count in `n_iterations`, whichever result is kept. No probe ran
 /// (`probed` is `None`) unless the restart did not leave its start and displacement was all
-/// its acceptance rule rejected it on. Returns the result, the restart cause, whether the
-/// reported point is the probe's, and whether the probe verified the point (`Some(true)`),
+/// its acceptance rule rejected it on. Returns the result, the restart cause (none once a
+/// probe's verdict stands: the probe ran the restart chain), whether the reported point is
+/// the probe's, and whether the probe verified the point (`Some(true)`),
 /// which lets a mid-descent restart that ties its stalled leg be adopted.
 fn settle_restart_probe(
     restarted: (OuterResult, Option<RestartCause>), probed: Option<ProbedAttempt>,
@@ -3792,26 +3795,21 @@ fn settle_restart_probe(
 ) -> (OuterResult, Option<RestartCause>, bool, bool) {
     let (mut restarted, cause) = restarted;
     match probed {
-        Some((found, found_cause, Some(true))) => {
+        Some((found, Some(true))) => {
             let start_wins = penalized(&restarted) <= penalized(&found);
             // The displacement published is the reported point's own, from the user's start
             // (both legs measure it against `escape_from`): a restart's start is the previous
             // leg's estimates, so a restart whose point wins is not, as on the first attempt,
             // a start the fit never left.
             let left = if start_wins { &restarted } else { &found }.left_init != Some(false);
-            (
-                verified_start_result(found, left, restarted, start_wins),
-                found_cause,
-                !start_wins,
-                true,
-            )
+            (verified_start_result(found, left, restarted, start_wins), None, !start_wins, true)
         }
-        Some((mut found, found_cause, Some(false))) => {
+        Some((mut found, Some(false))) => {
             found.start_eval = restarted.start_eval;
             found.n_iterations += restarted.n_iterations;
-            (found, found_cause, true, false)
+            (found, None, true, false)
         }
-        Some((spent, _, None)) => {
+        Some((spent, None)) => {
             take_probe_budget(&mut restarted, spent);
             (restarted, cause, false, false)
         }
@@ -4834,14 +4832,14 @@ pub(crate) fn optimize_nlopt(
         }
         (restarted, restarted_cause, verified)
     };
-    // The probe. With `chain`, its leg runs the fit's own restart chain
-    // ([`resolve_restart_chain`]) before its verdict is read (#2707): from a perturbation of
-    // a restart's point, on a multimodal inner problem, the probe's warm EBEs can be trapped
-    // as the fit's were, and a probe stopped at a basin shift has not finished — it would
-    // return no verdict on a start that is an optimum. The chain's last restart cause is not
-    // carried on: the probe has had its restarts. The first attempt's probe keeps #2506's
-    // single leg.
-    let probe_for = |chain: bool| {
+    // The probe, the first attempt's (#2506) and every restart leg's (#2707) alike. Its leg
+    // runs the fit's own restart chain ([`resolve_restart_chain`]) before its verdict is
+    // read: from a perturbation of the start, on a multimodal inner problem, the probe's
+    // warm EBEs can be trapped as the fit's were, and a probe stopped at a basin shift has
+    // not finished — it would return no verdict on a start that is an optimum (#2905: the
+    // flip-flop fixture warm-started from its own estimates). The chain's last restart cause
+    // is not carried on: the probe has had its restarts.
+    let probe = {
         let (restart_leg, probed, penalized) = (&restart_leg, &probed, &penalized);
         move |start: &ModelParameters, start_ofv: f64, spent_evals: usize| {
             // Its covariance step is deferred like every attempt's: `optimize_nlopt` runs it
@@ -4859,24 +4857,19 @@ pub(crate) fn optimize_nlopt(
                 identity_scales,
                 true,
             );
-            let (result, cause) = if chain {
-                let finished = resolve_restart_chain(
-                    options.verbose,
-                    crate::cancel::is_cancelled(&options.cancel),
-                    (result, outcome.restart_cause()),
-                    |stalled, cause| {
-                        restart_leg(
-                            stalled,
-                            cause,
-                            RestartLegOwner::Probe { spent_before: spent_evals },
-                        )
-                    },
-                    penalized,
-                );
-                (finished, None)
-            } else {
-                (result, outcome.restart_cause())
-            };
+            let result = resolve_restart_chain(
+                options.verbose,
+                crate::cancel::is_cancelled(&options.cancel),
+                (result, outcome.restart_cause()),
+                |stalled, cause| {
+                    restart_leg(
+                        stalled,
+                        cause,
+                        RestartLegOwner::Probe { spent_before: spent_evals },
+                    )
+                },
+                penalized,
+            );
             let verdict = start_probe_verdict(start_ofv, penalized(&result), result.converged);
             if options.verbose {
                 eprintln!(
@@ -4887,11 +4880,10 @@ pub(crate) fn optimize_nlopt(
                     result.converged,
                 );
             }
-            *probed.borrow_mut() = Some((result, cause, verdict));
+            *probed.borrow_mut() = Some((result, verdict));
         }
     };
-    let (first_probe, restart_probe) = (probe_for(false), probe_for(true));
-    let ((first, first_cause), first_left_init) = attempt(init_params, false, Some(&first_probe));
+    let ((first, first_cause), first_left_init) = attempt(init_params, false, Some(&probe));
     let first_attempt =
         settle_start_probe((first, first_cause), first_left_init, probed.take(), &penalized);
     let (first, restart_cause) = resolve_stall_retry(
@@ -4910,7 +4902,7 @@ pub(crate) fn optimize_nlopt(
         options.verbose,
         crate::cancel::is_cancelled(&options.cancel),
         (first, restart_cause),
-        |stalled, cause| restart_leg(stalled, cause, RestartLegOwner::Fit(&restart_probe)),
+        |stalled, cause| restart_leg(stalled, cause, RestartLegOwner::Fit(&probe)),
         &penalized,
     );
     // The covariance step, once, on the attempt reported, at the exact packed vector it
@@ -9195,7 +9187,7 @@ pub(crate) fn reconverged_fd_gradient(
     // Same bounded central-difference policy as the per-subject reconverged-FD gradients —
     // shared so the `eps`/clamp/missing-probe convention can't drift (#466 review round 4 #8).
     let floor = fd_step_floors(init_params, model);
-    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight)
+    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight).grad
 }
 
 /// [`central_diff_packed_gated`] for a stencil whose probes re-solve the inner loop and so
@@ -9212,7 +9204,7 @@ pub(crate) fn central_diff_until_cancel(
     x: &[f64], fixed: &[bool], floor: &[f64], bounds: &PackedBounds,
     cancel: &Option<crate::cancel::CancelFlag>, eval: impl Fn(&[f64]) -> f64,
     tight: impl Fn(&[f64]) -> Option<f64>,
-) -> Vec<f64> {
+) -> GatedDiff {
     let live = || !crate::cancel::is_cancelled(cancel);
     let eval = |xv: &[f64]| if live() { eval(xv) } else { f64::NAN };
     let tight = |xv: &[f64]| live().then(|| tight(xv)).flatten();
@@ -9520,7 +9512,7 @@ fn reporting_fd_gradient(
         crate::estimation::fd_resolution::inner_resolved(&stats).then_some(v)
     };
     let floor = fd_step_floors(init_params, model);
-    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight)
+    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight).grad
 }
 
 /// Bounded central-difference of a packed-space scalar `eval`, skipping fixed
@@ -9553,13 +9545,18 @@ fn reporting_fd_gradient(
 /// at its own floor, with its one-sided fallback — the covariance gate's fallback too. Floor 1
 /// was the worst step there: on a `V = TVV/k` volume it is the step through `V ≤ 0` that made
 /// the probe go missing (#2406 review r1).
+///
+/// A coordinate whose difference is not finite — both probes usable, but the quotient
+/// overflowed — is left at 0 and listed in `GatedDiff::nonfinite`, so a caller that must
+/// not read a 0 there can decline (#3097).
 pub(crate) fn central_diff_packed_gated(
     x: &[f64], fixed: &[bool], floor: &[f64], bounds: &PackedBounds, eval: impl Fn(&[f64]) -> f64,
     tight: Option<&dyn Fn(&[f64]) -> Option<f64>>,
-) -> Vec<f64> {
+) -> GatedDiff {
     let n = x.len();
     let eps = 1e-4;
     let mut grad = vec![0.0_f64; n];
+    let mut nonfinite = Vec::new();
     let mut xw = x.to_vec();
     let usable = crate::stats::likelihood::is_usable_subject_nll;
     let mut centre: Option<f64> = None;
@@ -9595,6 +9592,8 @@ pub(crate) fn central_diff_packed_gated(
             if let Some(r) = resolved {
                 if r.value.is_finite() {
                     grad[k] = r.value;
+                } else {
+                    nonfinite.push(k);
                 }
                 continue;
             }
@@ -9631,9 +9630,19 @@ pub(crate) fn central_diff_packed_gated(
         };
         if d.is_finite() {
             grad[k] = d;
+        } else {
+            nonfinite.push(k);
         }
     }
-    grad
+    GatedDiff { grad, nonfinite }
+}
+
+/// `central_diff_packed_gated`'s gradient, and the coordinates it zeroed for a non-finite
+/// difference (#3097).
+pub(crate) struct GatedDiff {
+    pub(crate) grad: Vec<f64>,
+    /// Ascending; each is 0 in `grad`.
+    pub(crate) nonfinite: Vec<usize>,
 }
 
 /// [`central_diff_packed_gated`] without the gate: the difference every coordinate took before
@@ -9642,7 +9651,7 @@ pub(crate) fn central_diff_packed_gated(
 fn central_diff_packed(
     x: &[f64], fixed: &[bool], floor: &[f64], bounds: &PackedBounds, eval: impl Fn(&[f64]) -> f64,
 ) -> Vec<f64> {
-    central_diff_packed_gated(x, fixed, floor, bounds, eval, None)
+    central_diff_packed_gated(x, fixed, floor, bounds, eval, None).grad
 }
 
 /// Per-subject packed gradient `dᵢ = d(nllᵢ)/dx` at the **held** EBE `η̂ᵢ` and held
@@ -9949,7 +9958,7 @@ fn subject_central_diff(
         resolved.then_some(v)
     };
     let floor = fd_step_floors(init_params, model);
-    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight)
+    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight).grad
 }
 
 /// The exact analytic per-subject packed **outer** gradient at the packed point `pt` the
