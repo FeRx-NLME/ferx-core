@@ -30610,7 +30610,7 @@ fn too_many_unbound_parameters_for_the_free_slots_is_refused() {
 /// `--features survival`"), so an ungated test here is red in the `--features ci` job and
 /// green in the one that has it. `cargo check --tests` cannot see it — the gate is the
 /// parser's answer at run time, not a compile error.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 fn time_taint_model(ip: &str) -> CompiledModel {
     let m = format!(
         r"
@@ -30645,7 +30645,7 @@ fn time_taint_model(ip: &str) -> CompiledModel {
 }
 
 /// `(name, reads TIME)` pairs, in declaration order, for the model built from `ip`.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 fn time_mask_of(ip: &str) -> Vec<(String, bool)> {
     let model = time_taint_model(ip);
     let mask = model
@@ -30664,7 +30664,7 @@ fn time_mask_of(ip: &str) -> Vec<(String, bool)> {
 
 /// `name`'s entry in the mask; panics if the model has no such parameter, so a renamed
 /// fixture fails loudly instead of silently asserting about nothing.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 fn reads_time(mask: &[(String, bool)], name: &str) -> bool {
     mask.iter()
         .find(|(n, _)| n == name)
@@ -30676,7 +30676,7 @@ fn reads_time(mask: &[(String, bool)], name: &str) -> bool {
 /// is flagged and its time-free siblings are not. Both halves matter — a mask stuck
 /// on `true` (the whole-block flag `uses_time_builtin`, which the refusal must not
 /// use) passes the first assertion and fails the rest.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 #[test]
 fn the_time_mask_flags_only_the_parameter_that_reads_time() {
     let mask = time_mask_of(
@@ -30695,7 +30695,7 @@ fn the_time_mask_flags_only_the_parameter_that_reads_time() {
 /// Taint is **transitive**: a parameter whose own right-hand side never mentions
 /// `TIME` still depends on it through an intermediate that does. The fixpoint is
 /// what finds this; a single straight-line pass would miss the forward reference.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 #[test]
 fn the_time_mask_propagates_through_an_intermediate() {
     let mask = time_mask_of(
@@ -30715,7 +30715,7 @@ fn the_time_mask_propagates_through_an_intermediate() {
 /// no branch body mentions `TIME`: which value `CL` takes is a function of `TIME`.
 /// `V` is assigned in the same `if` to pin that the rule is the condition's, not the
 /// branch's: both are tainted here, and the time-free control is `KA`, outside.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 #[test]
 fn the_time_mask_taints_an_assignment_under_a_time_reading_condition() {
     let mask = time_mask_of(
@@ -30750,7 +30750,7 @@ fn the_time_mask_taints_an_assignment_under_a_time_reading_condition() {
 ///
 /// `AUX` is the control: it is assigned in the `TIME`-reading arm, so it must be tainted
 /// either way, and `KA` outside the `if` must not be.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 #[test]
 fn the_time_mask_taints_an_else_if_body_governed_by_an_earlier_time_condition() {
     let mask = time_mask_of(
@@ -30779,7 +30779,7 @@ fn the_time_mask_taints_an_else_if_body_governed_by_an_earlier_time_condition() 
 
 /// No `TIME` anywhere in `[individual_parameters]` ⇒ every entry is `false`. The
 /// straddle against the three tests above, and the fast path the #1853 gate exits on.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 #[test]
 fn the_time_mask_is_empty_for_a_time_free_block() {
     let ip = "  CL   = TVCL * exp(ETA_CL)\n\

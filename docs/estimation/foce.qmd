@@ -290,8 +290,8 @@ endpoints — drug-driven hazards and generators and IOV included — and a `[mi
 gradient under IOV or a block Ω are exact too; they used to be differenced on every loop. On a
 joint PK-TTE model the ODE-accumulated hazard term is exact for every subject the dual walks
 serve — a steady-state dose, a lag, a modeled dose or a `TIME`-reading `$PK` included: the
-hazard solve then takes the event-driven walk, one disposition snapshot (`$PK` at `TIME = 0`)
-with every dose quantity read at its own record, as production's single-pass hazard solve does.
+hazard solve then takes the event-driven walk, with `$PK` read per record (#1920) and every dose
+quantity at its own record, as production's hazard solve does.
 An SDE `[diffusion]` model is exact on every route too, a modeled `RATE`/`D` dose and a
 rate-defined infusion under an estimated `F` included: the filter's moving window end carries its
 derivatives through the mean solve and the covariance quadrature.

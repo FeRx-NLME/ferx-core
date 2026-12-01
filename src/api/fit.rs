@@ -1142,13 +1142,8 @@ fn fit_unstamped(
     // (ODE-accumulated hazard) — reject rather than mis-fit (#741).
     #[cfg(feature = "survival")]
     first_error(&check_survival_tv_covariates(model, population))?;
-    // The `TIME` axis of the same freeze: an ODE-accumulated hazard integrates the
-    // disposition at its TIME=0 snapshot while the Gaussian half reads `$PK` at every
-    // record, so a TIME-dependent CL/V/init would put the two halves of the objective on
-    // different concentration curves (#1853).
-    #[cfg(feature = "survival")]
-    first_error(&check_survival_time_dependent_pk_diags(model))?;
-    // The same freeze on a drug-driven CTMM generator's `[odes]` solve (#1918).
+    // A TIME-dependent disposition on a drug-driven CTMM generator's `[odes]` solve
+    // (#1918). The ODE-accumulated hazard's state pass reads `$PK` per record (#1920).
     #[cfg(feature = "markov")]
     first_error(&check_ctmm_time_dependent_pk_diags(model))?;
     // Binary/categorical (#760): reject an observed state outside {0,1} up front. The

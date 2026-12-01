@@ -206,9 +206,9 @@ When `loghr` is omitted it defaults to 0 (no effect).
 > disposition it integrates: a covariate on `V` reaches `central / V` and is refused, naming
 > `V`, while a column nothing reads, or one read only by a state the hazard never depends on,
 > is accepted (#3155).
-> The same freeze on the `TIME` axis — an individual parameter that reads `TIME` and is
-> integrated by a drug-driven hazard — is refused too; see
-> [A `TIME`-dependent disposition is refused](#time-dependent-disposition) (#1853).
+> The `TIME` axis is not refused: an individual parameter that reads `TIME` and is
+> integrated by a drug-driven hazard is read per record; see
+> [A `TIME`-dependent disposition is read per record](#time-dependent-disposition) (#1920).
 > On an **analytic** hazard the `TIME` axis is refused at parse: a `scale` / `shape` /
 > `alpha` / `gamma` / `loghr` that reads `TIME`, directly or through an individual parameter,
 > would be evaluated with no time argument and silently read 0 (#1919).
@@ -488,65 +488,34 @@ relative at every event record, and the per-subject objective matches the `.phi`
 6.0e-8 absolute with **no** additive constant between the two conventions
 (`tests/pktte_tdep_nonmem_anchor.rs`).
 
-### A `TIME`-dependent disposition is refused {#time-dependent-disposition}
+### A `TIME`-dependent disposition is read per record {#time-dependent-disposition}
 
-The hazard pass integrates the augmented system under **one** `$PK` snapshot, taken at
-`TIME = 0`. Since
-[#1575](https://github.com/FeRx-NLME/ferx-core/issues/1575) every *dose-record* quantity
-— absorption kernel, pathway fraction, route lag, zero-order `dur`, compartment lag, `F`,
-`D{n}`/`R{n}`, the `SS=1` run-in — is read at its own dose record instead, so a
-`TIME`-reading `MTT` or `ALAG1` is exact and keeps fitting. What is still one snapshot is
-the **disposition**: the parameters the `[odes]` RHS integrates (CL, V, …), the parameters
-the `hazard =` expression itself reads, and `init(...)`.
+The hazard pass runs `$PK` at every record, as NONMEM does and as the Gaussian predictions
+do: the interval ending at a record integrates under that record's individual parameters,
+the TTE row itself and an `EVID=2` row included
+([#1920](https://github.com/FeRx-NLME/ferx-core/issues/1920)). So a disposition that reads
+`TIME` — `CL = TVCL · (1 + KT · TIME)` integrated by the `[odes]` RHS a drug-driven hazard
+depends on — reaches the hazard as it reaches the concentrations, and the PK and survival
+halves of the objective integrate the same curve. Every *dose-record* quantity (absorption
+kernel, pathway fraction, route lag, zero-order `dur`, compartment lag, `F`, `D{n}`/`R{n}`,
+the `SS=1` run-in) is read at its own dose record
+([#1575](https://github.com/FeRx-NLME/ferx-core/issues/1575)), `init(...)` at the subject's
+first record, and an EVID=3/4 reset re-seeds from its own row. The objective, its exact
+gradients, `predict_survival()` and `simulate()`'s event times all read the same per-record
+convention.
 
-The Gaussian half of the same objective does not freeze them — a model whose `$PK` reads
-`TIME` routes its predictions through the per-record event-driven walk, which evaluates
-`[individual_parameters]` at every record, as NONMEM's `$PK` does, while the hazard pass
-keeps the `TIME = 0` value. The two halves can therefore integrate different
-concentration curves. Measured on a 1-cpt IV model with
-`CL = TVCL · (1 + 0.05 · TIME)`, `V = 10`, a 100 mg bolus and `hazard = H0 · exp(BETA · C)`:
-at `t = 8` the Gaussian pass predicts `central = 33.79` while the hazard pass reads
-`44.93`; at `t = 20`, `3.07` against `13.53`. `H(20)` comes out 10.1 % high and the
-exact-event `−log L` is off by 0.046 per subject. Worse, the frozen hazard is *bit-identical*
-whether the `TIME` coefficient is `0` or `0.05` — the term has no influence at all on the
-survival half it was written for.
+On a 1-cpt IV model with `CL = TVCL · (1 + 0.05 · TIME)`, `V = 10`, a 100 mg bolus, records at
+1 and 8 and an exact event at 20, `hazard = H0 · exp(BETA · C)`: ferx's `H(20)` matches the
+per-record closed form (0.5773045875) to 7e-13 relative, where the single `TIME = 0` snapshot
+it used before (refused since
+[#1853](https://github.com/FeRx-NLME/ferx-core/issues/1853)) read 0.6356
+(`tests/survival_time_dependent_pk.rs`). Validated against NONMEM 7.5.1 on
+`nonmem_anchor/pktte_tdep_pk.ctl` (`$PK` reading `TIME`, a second dose, an `EVID=2` record and
+a subject with no Gaussian observation): `H(t)` to 1.4e-10 and `h(t)` to 4.2e-11 relative, and
+the per-subject objective to 2.0e-9, at every record (`tests/pktte_tdep_pk_nonmem_anchor.rs`).
 
-`fit()` therefore rejects such a model up front, and `predict()` / `predict_survival()` /
-`simulate()` return the same error, naming the parameter and whether the `[odes]` RHS or an
-`init(...)` seed reads it
-([#1853](https://github.com/FeRx-NLME/ferx-core/issues/1853)):
-
-```
-[event_model] on CMT=2: the ODE-accumulated (joint PK-TTE) hazard is integrated with the
-individual parameters frozen at their TIME=0 values, but `CL` reads the `TIME` built-in and
-the [odes] RHS reads it. ...
-```
-
-The refusal is narrow in three ways, so what it stops is a model whose two halves can
-disagree — narrow by *structure*, not by value (see the caveats below it):
-
-- a `TIME` read that stays inside the `[odes]` **RHS** — `d/dt(central) = … · (1 + K · TIME)`,
-  or a Weibull / Gompertz baseline hazard — is fine: the integrator resolves `TIME` at
-  every step, so nothing there is frozen;
-- a `TIME`-reading **dose-record** quantity is fine, as above;
-- a `TIME`-reading parameter the **hazard does not depend on** is fine. `hazard = H0` with
-  a time-dependent `CL` integrates a constant, so the accumulator is the same whatever
-  snapshot the hazard pass runs under; ferx cuts a dependency slice back from each
-  `d/dt(__chz_<cmt>)` row — data reads, the state dynamics behind them, the `init(...)` of
-  a state they reach, and the `if` conditions governing any of it — and refuses only what
-  lands in it. On a competing-risks model the error names the endpoint whose own hazard is
-  affected.
-
-Two cases are still refused that need not be, both because the test is structural rather
-than value-based. A `TIME`-dependent definition that a later line overwrites before
-anything reads it is followed anyway
-([#1931](https://github.com/FeRx-NLME/ferx-core/issues/1931)); and a `TIME` term that
-cancels — `CL = TVCL + 0.0 * TIME` — counts as a `TIME` read. In both the remedy is to
-delete the line or the term, which is what the model already means.
-
-Hold the *individual parameters a drug-driven hazard depends on* constant in `TIME` for
-now; a per-record disposition for the hazard pass is tracked in
-[#1920](https://github.com/FeRx-NLME/ferx-core/issues/1920).
+A subject whose records all share one snapshot — no time-varying covariate and a `$PK` that
+does not read `TIME` — keeps the single-snapshot solve, bit for bit.
 
 ### Simulating drug-driven event times
 

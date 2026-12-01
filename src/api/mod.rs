@@ -41,15 +41,11 @@ pub use validation::{
     validate_output_columns,
 };
 #[cfg(feature = "survival")]
-pub(crate) use validation::{
-    check_rtte_records_diags, check_survival_time_dependent_pk_diags, check_survival_tv_covariates,
-};
+pub(crate) use validation::{check_rtte_records_diags, check_survival_tv_covariates};
 pub(crate) use validation::{data_read_diagnostic, model_source_refusal};
 // The `Option<String>` core the `_diags` form wraps; only its unit tests read it directly.
 #[cfg(all(test, feature = "markov"))]
 pub(crate) use validation::check_ctmm_time_dependent_pk;
-#[cfg(all(test, feature = "survival"))]
-pub(crate) use validation::check_survival_time_dependent_pk;
 
 // ── production submodules (peeled from this file) ──
 mod adaptive;
@@ -472,12 +468,7 @@ mod simulate_with_uncertainty_tests;
 #[path = "tests/sim_zero_omega_tests.rs"]
 mod sim_zero_omega_tests;
 
-// #1853: an ODE-accumulated hazard integrates one `TIME = 0` `$PK` snapshot, so a
-// `TIME`-dependent disposition / `init()` is refused — the `TIME` axis of #741's freeze.
-#[cfg(all(test, feature = "survival"))]
-#[path = "tests/survival_time_dependent_pk_tests.rs"]
-mod survival_time_dependent_pk_tests;
-// #1918: the same freeze on a drug-driven CTMM generator's `[odes]` solve.
+// #1918: a TIME-dependent disposition on a drug-driven CTMM generator's `[odes]` solve.
 #[cfg(all(test, feature = "markov"))]
 #[path = "tests/ctmm_time_dependent_pk_tests.rs"]
 mod ctmm_time_dependent_pk_tests;

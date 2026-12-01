@@ -31306,10 +31306,10 @@ impl OdeRhsProgram {
     /// `bool` per var slot of this compiled `[odes]` block, `true` where that slot's
     /// value can affect the accumulator (#1853, round-1 review of PR #1924).
     ///
-    /// This is the predicate the #1853 refusal needs, and a syntactic "does the RHS
-    /// mention it" is not: on a model with `CL = TVCL·(1 + K·TIME)`,
-    /// `d/dt(central) = −(CL/V)·central` and `hazard = H0`, the accumulator integrates
-    /// `H0` alone, so freezing `CL` at `TIME = 0` cannot move `H` or `h` and refusing the
+    /// This is the predicate the state-dependency refusals need (#1918, #3155), and a
+    /// syntactic "does the RHS mention it" is not: on a model with `CL = TVCL·WT/70`, `WT`
+    /// time-varying, `d/dt(central) = −(CL/V)·central` and `hazard = H0`, the accumulator
+    /// integrates `H0` alone, so reading `CL` at baseline cannot move `H` or `h` and refusing the
     /// model would be a false refusal of a correctly-handled one. `d/dt(chz)` reading
     /// `central` is what pulls `central` — and through its own derivative `CL` and `V` —
     /// into the slice.
@@ -31922,7 +31922,7 @@ fn compute_cov_static_mask(stmts: &[Statement], n_vars: usize) -> Vec<bool> {
 /// `compute_cov_static_mask` skips them: the snapshot this runs on is the *resolved*
 /// program (`build_pk_param_fn` clones `stmts_owned` after `resolve_variable_indices`),
 /// where every assignment carries its slot.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 fn compute_time_dependent_mask(stmts: &[Statement], n_vars: usize) -> Vec<bool> {
     compute_source_dependent_mask(stmts, n_vars, &stmts_read_time_builtin, &cond_reads_time_builtin)
 }
@@ -32519,7 +32519,7 @@ impl IndivParamProgram {
     /// length is `indiv_param_names[i]` (#1356, pinned by
     /// `indiv_param_values_are_var_slot_ordered`). A slot the mask does not cover reads
     /// `true` — a missing answer must not look like "time-free" to a gate.
-    #[cfg(feature = "survival")]
+    #[cfg(feature = "markov")]
     pub(crate) fn params_reading_time(&self) -> Vec<bool> {
         let mask = compute_time_dependent_mask(&self.stmts, self.n_vars);
         (0..self.n_top_level_vars).map(|i| mask.get(i).copied().unwrap_or(true)).collect()

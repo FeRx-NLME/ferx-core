@@ -1433,21 +1433,17 @@ pub(crate) fn check_survival_tv_covariates(
 }
 
 /// Reject a model whose **time-inhomogeneous (drug-driven) CTMM generator** reads a
-/// `TIME`-dependent disposition: the #1853 freeze on the `[markov_model]` endpoint (#1918).
+/// `TIME`-dependent disposition (#1918).
 ///
-/// `markov::endpoint`'s inhomogeneous scorer solves the `[odes]` system under one `$PK` snapshot,
-/// `(model.pk_param_fn)(…, 0.0)`, and samples the states the intensities read. Dose-record
-/// quantities are read per dose record (#1575), so what stays frozen is the integrated disposition
-/// and `init()`. The intensity expressions themselves cannot read `TIME` (the parser refuses that).
+/// Until #1920 `markov::endpoint`'s inhomogeneous scorer solved the `[odes]` system under one
+/// `$PK` snapshot at `TIME = 0`: measured on a 1-cpt IV model, `CL = TVCL·(1 + KT·TIME)`, both
+/// intensities scaled by `central/V`, the CTMM `−log L` was **bit-identical** at `KT = 0` and
+/// `KT = 0.05` (3.3747459385), against 3.3778309 for the per-record convention. The state pass now
+/// reads `$PK` per record, as the ODE hazard's does (`survival::EndpointStatePk`), but no
+/// reference has been compared against it on this endpoint yet, so the refusal stays. The
+/// intensity expressions themselves cannot read `TIME` (the parser refuses that).
 ///
-/// Measured on a 1-cpt IV model, `CL = TVCL·(1 + KT·TIME)`, `V = 10`, a 100 mg bolus and both
-/// intensities scaled by `central/V`: the CTMM `−log L` is **bit-identical** at `KT = 0` and
-/// `KT = 0.05` (3.3747459385), matching the frozen-`CL` closed form (3.3747459877) to the scorer's
-/// sub-grid error, against 3.3778309 for the per-record convention; `central(20)` is 13.53 frozen
-/// against 3.68 per record.
-///
-/// The predicate is [`check_survival_time_dependent_pk`]'s, per parameter and per endpoint: the
-/// dependency slice is the union of
+/// The predicate is per parameter and per endpoint: the dependency slice is the union of
 /// [`crate::parser::model_parser::OdeRhsProgram::chz_dependency_slice`] over every state the
 /// generator reads. A time-**homogeneous** CTMM reads no ODE state and returns `None`. Fails closed
 /// like the hazard check.
@@ -1471,9 +1467,9 @@ pub(crate) fn check_ctmm_time_dependent_pk(model: &CompiledModel) -> Option<Stri
     let unanalysable = |what: &str, how: &str| -> Option<String> {
         Some(format!(
             "[markov_model] on CMT={first_cmt}: this model carries a drug-driven \
-             (time-inhomogeneous) CTMM generator, whose [odes] solve runs under the individual \
-             parameters frozen at their TIME=0 values, but it has no {what}, so whether that \
-             freeze applies cannot be determined (#1918). Every model parsed from a `.ferx` \
+             (time-inhomogeneous) CTMM generator, which does not yet support a TIME-dependent \
+             disposition, but it has no {what}, so whether one reaches the generator cannot be \
+             determined (#1918). Every model parsed from a `.ferx` \
              file carries one; a `CompiledModel` assembled or edited by hand may not. Build it \
              through `parse_model_string` / `parse_model_file`{how}."
         ))
@@ -1499,12 +1495,10 @@ pub(crate) fn check_ctmm_time_dependent_pk(model: &CompiledModel) -> Option<Stri
         if let Some((name, site)) = first_param_reaching_slice(model, rhs, &reads_time, &slice) {
             return Some(format!(
                 "[markov_model] on CMT={cmt}: the drug-driven (time-inhomogeneous) CTMM \
-                 generator reads model states solved with the individual parameters frozen at \
-                 their TIME=0 values, but `{name}` reads the `TIME` built-in and {site} it. A \
-                 TIME-dependent disposition on a state-driven transition intensity is not yet \
-                 supported (#1918): the Gaussian predictions evaluate `[individual_parameters]` \
-                 at every record while the CTMM pass keeps the TIME=0 value. Hold `{name}` \
-                 constant in TIME for now."
+                 generator reads model states, and `{name}` reads the `TIME` built-in and {site} \
+                 it. A TIME-dependent disposition on a state-driven transition intensity is not \
+                 yet supported (#1918): no reference has validated that pass under one. Hold \
+                 `{name}` constant in TIME for now."
             ));
         }
     }
