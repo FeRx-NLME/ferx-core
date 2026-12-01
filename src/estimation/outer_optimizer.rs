@@ -4328,6 +4328,28 @@ pub(super) fn outer_cache_warm_starts(
         .collect()
 }
 
+/// A mixture's per-class warm-start cache (`[class][subject]`): each class's modes through
+/// [`outer_cache_warm_starts`], so an ODE + IOV class keeps the κ seed of `held` (the cache
+/// the pass read) as the single population does (#3176), and every other IOV class carries
+/// its `κ̂` (#2261).
+fn mixture_cache_warm_starts(
+    model: &CompiledModel, etas_by_class: &[Vec<DVector<f64>>],
+    modes: &crate::estimation::mixture::MixtureClassModes, held: Option<&[Vec<DVector<f64>>]>,
+) -> Vec<Vec<DVector<f64>>> {
+    etas_by_class
+        .iter()
+        .enumerate()
+        .map(|(c, etas)| {
+            outer_cache_warm_starts(
+                model,
+                etas,
+                modes.kappas.get(c).map(Vec::as_slice).unwrap_or(&[]),
+                held.and_then(|h| h.get(c)).map(Vec::as_slice),
+            )
+        })
+        .collect()
+}
+
 /// One subject's [`joint_warm_starts`]: `eta`, then each of its κ `cells` in order.
 pub(crate) fn joint_warm_start(eta: &DVector<f64>, cells: &[DVector<f64>]) -> DVector<f64> {
     DVector::from_iterator(
@@ -6389,29 +6411,20 @@ fn optimize_nlopt_attempt_probed(
             let solved = if params.mixture.is_some() {
                 let warm = (!state.cached_etas_by_class.is_empty())
                     .then_some(state.cached_etas_by_class.as_slice());
-                let mut m =
-                    if grad.is_some() && crate::estimation::mixture::needs_class_modes(&params) {
-                        let (m, modes) = crate::estimation::mixture::mixture_ofv_cached(
-                            model,
-                            population,
-                            &params,
-                            eval_options,
-                            warm,
-                            Some(&schedule_cache),
-                        );
-                        mixmodes = Some(modes);
-                        m
-                    } else {
-                        crate::estimation::mixture::mixture_ofv_cached(
-                            model,
-                            population,
-                            &params,
-                            eval_options,
-                            warm,
-                            Some(&schedule_cache),
-                        )
-                        .0
-                    };
+                let (mut m, modes) = crate::estimation::mixture::mixture_ofv_cached(
+                    model,
+                    population,
+                    &params,
+                    eval_options,
+                    warm,
+                    Some(&schedule_cache),
+                );
+                // Each class's warm starts as the single population's (#3176): on ODE + IOV
+                // the κ seed `warm` holds, or this pass's κ̂ when it started cold.
+                let class_warm = mixture_cache_warm_starts(model, &m.etas_by_class, &modes, warm);
+                if grad.is_some() && crate::estimation::mixture::needs_class_modes(&params) {
+                    mixmodes = Some(modes);
+                }
                 let stats = InnerLoopStats {
                     n_unconverged: m.ebe_stats.n_unconverged,
                     n_fallback: m.ebe_stats.n_fallback,
@@ -6419,14 +6432,12 @@ fn optimize_nlopt_attempt_probed(
                     n_start_rejected: m.ebe_stats.n_start_rejected,
                 };
                 let ofv = m.ofv;
-                // A derivative-free eval (`grad` is `None` — e.g. BOBYQA)
-                // never touches `mixeval` or the analytic gradient, so avoid the full
-                // per-class EBE cache clone: move `etas_by_class` straight into the
-                // warm-start cache and the MIXEST EBEs into the result. When a gradient
-                // *is* requested the analytic path reads `m.etas_by_class`, so it must
-                // stay intact and the cache takes a clone.
+                // A derivative-free eval (`grad` is `None` — e.g. BOBYQA) never touches
+                // `mixeval` or the analytic gradient, so the MIXEST EBEs move straight into
+                // the result. When a gradient *is* requested the analytic path reads `m`
+                // whole, so it stays intact.
+                state.cached_etas_by_class = class_warm;
                 if grad.is_some() {
-                    state.cached_etas_by_class = m.etas_by_class.clone();
                     let out = (
                         m.mixest_etas.clone(),
                         m.mixest_h_mats.clone(),
@@ -6438,7 +6449,6 @@ fn optimize_nlopt_attempt_probed(
                     mixeval = Some(m);
                     out
                 } else {
-                    state.cached_etas_by_class = std::mem::take(&mut m.etas_by_class);
                     (
                         std::mem::take(&mut m.mixest_etas),
                         std::mem::take(&mut m.mixest_h_mats),

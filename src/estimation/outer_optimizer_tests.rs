@@ -16385,6 +16385,38 @@ fn outer_cache_warm_starts_hold_the_kappa_seed_only_on_an_ode_iov_model() {
         joint,
         "closed-form IOV: warm start is η̂ then every cell's κ̂, whatever was held (#2261)"
     );
+
+    // A mixture's cache goes class by class through the same rule (#3176 review): class 0 is
+    // held with a seed, class 1 was held without κ, so it takes its own κ̂. Swapping the
+    // classes' `held` or `kappas` reddens this.
+    let other_kappas = vec![
+        vec![DVector::from_vec(vec![0.61])],
+        vec![DVector::from_vec(vec![-0.71]), DVector::from_vec(vec![0.72])],
+    ];
+    let modes = crate::estimation::mixture::MixtureClassModes {
+        kappas: vec![kappas.clone(), other_kappas],
+    };
+    let by_class = vec![ehs.clone(), ehs.clone()];
+    let held_by_class = vec![held.clone(), ehs.clone()];
+    let class_1 = vec![
+        DVector::from_vec(vec![0.11, -0.12, 0.13, 0.61]),
+        DVector::from_vec(vec![-0.21, 0.22, -0.23, -0.71, 0.72]),
+    ];
+    assert_eq!(
+        mixture_cache_warm_starts(&ode, &by_class, &modes, Some(&held_by_class)),
+        vec![seeded.clone(), class_1.clone()],
+        "ODE + IOV mixture: each class seeded from its own held start"
+    );
+    assert_eq!(
+        mixture_cache_warm_starts(&ode, &by_class, &modes, None),
+        vec![joint.clone(), class_1.clone()],
+        "ODE + IOV mixture from a cold pass: each class's own κ̂"
+    );
+    assert_eq!(
+        mixture_cache_warm_starts(&closed, &by_class, &modes, Some(&held_by_class)),
+        vec![joint, class_1],
+        "closed-form IOV mixture: each class carries its κ̂ (#2261)"
+    );
 }
 
 /// #2682: a first evaluation the EBE guard rejects on its unconverged fraction is solved
