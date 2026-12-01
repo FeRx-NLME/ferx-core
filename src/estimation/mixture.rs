@@ -3940,6 +3940,7 @@ mod tests {
                 None,
             )
             .expect("finite S")
+            .0
         };
         let reference = run(1e-8, None);
         let probe = run(1.0, Some(1e-8));
@@ -3978,7 +3979,7 @@ mod tests {
         assert_eq!(free, [0, 1, 2, 3], "the four θ are the free coordinates");
         let opts = crate::types::FitOptions { interaction: true, ..Default::default() };
         let eval = super::mixture_ofv(&model, &pop, params, &opts, None);
-        let s = assemble_score_cross_product(
+        let (s, _) = assemble_score_cross_product(
             &x,
             params,
             &model,
