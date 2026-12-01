@@ -7297,6 +7297,31 @@ pub(crate) mod outer_fd_fallback {
     /// objective it is accepted at the first step, from two twin probes, and takes the twin's
     /// difference there. The twin's slope in `x₀` is the objective's plus 1e-5, well inside
     /// `RESOLVED_REL` but a different number, so the difference shows which side it came from.
+    /// #3097: a coordinate whose difference overflows with both probes usable is zeroed and
+    /// reported, gated or not. Coordinate 0 is declared at `1e-300`, so its span is `2e-304`
+    /// and a jump of `2e19` (each side below the `1e20` wall) gives `1e323`; the twin never
+    /// resolves, so the gate keeps its first step's difference. Coordinate 1 is an ordinary
+    /// difference and is not reported. Dies when the helper drops the report on either path.
+    #[test]
+    fn the_gradient_helper_reports_a_coordinate_zeroed_for_a_non_finite_difference() {
+        let x = [0.0, 1.5];
+        let fixed = [false, false];
+        let bounds = PackedBounds { lower: vec![-10.0; 2], upper: vec![10.0; 2] };
+        let f = |v: &[f64]| 1e19 * v[0].signum() * f64::from(v[0] != 0.0) + v[1] * v[1];
+        let floor = [1e-300, 1.0];
+        let unresolved = |_: &[f64]| -> Option<f64> { None };
+        for tight in [None, Some(&unresolved as &dyn Fn(&[f64]) -> Option<f64>)] {
+            let d = central_diff_packed_gated(&x, &fixed, &floor, &bounds, f, tight);
+            assert_eq!(d.nonfinite, vec![0], "gated: {}", tight.is_some());
+            assert_eq!(d.grad[0], 0.0);
+            assert!((d.grad[1] - 3.0).abs() < 1e-6, "{}", d.grad[1]);
+        }
+        // The straddle: a jump the span does not overflow is a value, not a report.
+        let small = |v: &[f64]| f(v) * 1e-30;
+        let d = central_diff_packed_gated(&x, &fixed, &floor, &bounds, small, None);
+        assert!(d.nonfinite.is_empty() && d.grad[0] > 1e200, "{:?} {:?}", d.nonfinite, d.grad);
+    }
+
     #[test]
     fn the_gradient_gate_leaves_floor_one_and_resolved_coordinates_alone() {
         use crate::estimation::parameterization::fd_step;
@@ -7306,7 +7331,8 @@ pub(crate) mod outer_fd_fallback {
         let f = |v: &[f64]| 3.0 * v[0] + 5.0 * v[0] * v[0] + 0.5 * v[1] * v[1] + v[0] * v[1];
         let bits = |g: &[f64]| g.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         let panics = |_: &[f64]| -> Option<f64> { panic!("a floor-1 coordinate reached the gate") };
-        let gated = central_diff_packed_gated(&x, &fixed, &[1.0; 2], &bounds, f, Some(&panics));
+        let gated =
+            central_diff_packed_gated(&x, &fixed, &[1.0; 2], &bounds, f, Some(&panics)).grad;
         let ungated = central_diff_packed(&x, &fixed, &[1.0; 2], &bounds, f);
         assert_eq!(bits(&gated), bits(&ungated));
 
@@ -7317,7 +7343,7 @@ pub(crate) mod outer_fd_fallback {
             calls.set(calls.get() + 1);
             Some(shifted(v))
         };
-        let gated = central_diff_packed_gated(&x, &fixed, &floor, &bounds, f, Some(&twin));
+        let gated = central_diff_packed_gated(&x, &fixed, &floor, &bounds, f, Some(&twin)).grad;
         let ungated = central_diff_packed(&x, &fixed, &floor, &bounds, f);
         assert_eq!(calls.get(), 2, "accepted at the first step, on its two twin probes");
         let h = fd_step(1e-4, x[0], floor[0]);
@@ -7355,7 +7381,8 @@ pub(crate) mod outer_fd_fallback {
         let twin = |v: &[f64]| Some(g(v));
         let want = 3.0 + 10.0 * x[0];
 
-        let gated = central_diff_packed_gated(&x, &fixed, &floor, &bounds, stalled, Some(&twin));
+        let gated =
+            central_diff_packed_gated(&x, &fixed, &floor, &bounds, stalled, Some(&twin)).grad;
         let ungated = central_diff_packed(&x, &fixed, &floor, &bounds, stalled);
         let (rel_gated, rel_ungated) =
             ((gated[0] - want).abs() / want, (ungated[0] - want).abs() / want);
@@ -7392,7 +7419,7 @@ pub(crate) mod outer_fd_fallback {
             }
         };
         let twin = |v: &[f64]| Some(f(v));
-        let gated = central_diff_packed_gated(&x, &fixed, &[1e-3], &bounds, f, Some(&twin));
+        let gated = central_diff_packed_gated(&x, &fixed, &[1e-3], &bounds, f, Some(&twin)).grad;
         let at_floor_one = central_diff_packed(&x, &fixed, &[1.0], &bounds, f);
         let at_own_floor = central_diff_packed(&x, &fixed, &[1e-3], &bounds, f);
         assert_eq!(gated[0].to_bits(), at_own_floor[0].to_bits(), "{gated:?} vs {at_own_floor:?}");
@@ -7543,7 +7570,8 @@ pub(crate) mod outer_fd_fallback {
                 &bounds,
                 |xv| probe(xv, tol).0,
                 Some(&tight),
-            )[ib];
+            )
+            .grad[ib];
             let evals = n.replace(0);
             let ungated =
                 central_diff_packed(&x, &only, &floors, &bounds, |xv| probe(xv, tol).0)[ib];
@@ -14800,6 +14828,25 @@ fn a_verified_start_reports_the_probe_and_skips_the_stall_retry() {
         start_ofv + 1e-3,
         "the penalized objective decides which point is reported"
     );
+    // No verdict: the probe's spent budget and its advice (and only that, of its warnings)
+    // are the first attempt's when the budget cut it (#2902), and nothing when it did not.
+    let budget_tag = eval_budget_warning(3);
+    for budget in [false, true] {
+        let mut warnings = vec![probe_tag.to_string()];
+        if budget {
+            warnings.push(budget_tag.clone());
+        }
+        let probe = OuterResult { eval_budget_spent: budget, warnings, ..at(&off, 4, false) };
+        let ((result, _), skip) =
+            settle_start_probe((first(), None), false, Some((probe, None, None)), |r| r.ofv);
+        assert!(!skip, "budget = {budget}: no verdict, retried");
+        assert_eq!(result.eval_budget_spent, budget, "budget = {budget}");
+        let mut expected = vec![first_tag.to_string()];
+        if budget {
+            expected.push(budget_tag.clone());
+        }
+        assert_eq!(result.warnings, expected, "budget = {budget}");
+    }
     // Unprobed, the retry follows `left_init` alone.
     for left in [false, true] {
         let (_, skip) = settle_start_probe((at(&init, 1, left), None), left, None, |r| r.ofv);
@@ -15213,6 +15260,54 @@ fn a_stall_at_the_inits_stays_flagged_when_the_probe_finds_lower() {
         );
         assert!(!v.passed, "{status:?}: a stall fails the default strictness: {v:?}");
     }
+}
+
+/// #2902, end to end through `fit()`, per PR: a first attempt stopped at its start on
+/// `xtol` (not on its budget: a status-less forced stop is a one-evaluation `maxeval`, which
+/// already carries the budget signal itself) hands the probe the rest of the budget, and a
+/// budget too small for the probe to return from its perturbed start cuts it before a
+/// verdict. The first attempt is reported, and the budget the probe spent is the fit's:
+/// `eval_budget_spent` and exactly one "increase maxiter" advice, as the restart probe's
+/// (#2821). Started at `two_cpt_iv`'s FOCEI optimum, so the cut probe ends above the start,
+/// not below it (which would be the `Some(false)` stall verdict instead).
+#[test]
+fn a_first_attempt_probe_cut_by_the_budget_hands_on_the_spent_budget() {
+    let (mut model, pop) = two_cpt_iv_fixture();
+    model.name = "start_probe_budget_2902".into();
+    forced_stop_at_start::set(&model.name, Some(nlopt::SuccessState::XtolReached), false);
+    let opts = FitOptions { outer_maxiter: 2, ..options_2506(crate::types::Optimizer::NloptLbfgs) };
+    let mut at_optimum = model.default_params.clone();
+    at_optimum.theta = vec![4.414381, 15.532451, 3.137725, 29.347620];
+    at_optimum.omega = OmegaMatrix::from_diagonal(
+        &[0.0758052, 0.1038978, 0.1011922, 0.1555683],
+        model.default_params.omega.eta_names.clone(),
+    );
+    at_optimum.sigma.values = vec![0.01013468];
+    let result = crate::api::fit(&model, &pop, &at_optimum, &opts).expect("fit");
+    eprintln!(
+        "MEASURE #2902: {} evaluations, ofv {}, converged {}, left_init {:?}, stationary {}, \
+         warnings {:?}",
+        result.n_iterations,
+        result.ofv,
+        result.converged,
+        result.left_init,
+        result.stationary_start,
+        result.warnings
+    );
+    // The straddle: the probe ran, spent the budget, and returned no verdict.
+    let budget = 2 * (pack_params(&at_optimum).len() + 1);
+    assert!(result.n_iterations >= budget, "the probe spent the budget: {}", result.n_iterations);
+    assert!(!result.stationary_start, "no verdict: not verified");
+    assert!(
+        !result.warnings.iter().any(|w| w.contains("stalled on its initial estimates")),
+        "no verdict: not the stall verdict either: {:?}",
+        result.warnings
+    );
+    assert!(result.eval_budget_spent, "a budget spent by the probe is the fit's");
+    let advice: Vec<_> =
+        result.warnings.iter().filter(|w| w.contains("increase maxiter")).collect();
+    assert_eq!(advice.len(), 1, "the budget advice, once: {:?}", result.warnings);
+    assert!(advice[0].contains("(maxiter = 2)"), "{}", advice[0]);
 }
 
 /// #2506, end to end through `fit()`: a refit at a converged fit's estimates comes

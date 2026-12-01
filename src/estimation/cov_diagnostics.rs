@@ -1292,6 +1292,10 @@ pub(crate) struct NonStationaryFacts<'a> {
     pub max_eigenvalue: f64,
     /// `Some(reason)` when `S` could not be formed or inverted, so no covariance is returned.
     pub s_unavailable: Option<&'a str>,
+    /// The parameters a singular `S` is attributed to (`covariance::s_parameter_causes`),
+    /// printed after the failure so this route names what `covariance_method = s` names
+    /// (#3093). Empty when `S` was unavailable rather than singular, or no parameter is named.
+    pub s_causes: &'a [String],
     /// `Some(n)` when `R` is the #1781 `n`-node quadrature marginal's Hessian.
     pub quadrature_nodes: Option<usize>,
     /// Subjects in the population: `S` is a sum of one rank-one term per subject (#2536).
@@ -1306,13 +1310,6 @@ pub(crate) struct NonStationaryFacts<'a> {
     /// failure is followed by SIR intervals rather than by none.
     pub sir_armed: bool,
 }
-
-/// The reason the #1781 fallback gives when `S⁻¹` cannot be formed. With fewer subjects than
-/// free parameters the message states the exact rank instead (#2536 review r1 §6), so the
-/// hedge is replaced there; the constant is how the formatter recognises it.
-pub(crate) const S_RANK_DEFICIENT_REASON: &str =
-    "S is singular or rank-deficient: typically fewer subjects than free parameters, or \
-     collinear per-subject scores";
 
 /// How to get an `R`-based covariance for `method`'s fit: a chain whose last estimating stage
 /// minimises `objective`. IMP may only be a chain's final stage, so its route is the reverse
@@ -1406,12 +1403,7 @@ pub(crate) fn format_non_stationary_warning(f: &NonStationaryFacts) -> String {
             } else {
                 String::new()
             };
-            // The design sentence states the rank exactly, so the hedge is not repeated.
-            let reason = if by_design && reason == S_RANK_DEFICIENT_REASON {
-                "S is singular"
-            } else {
-                reason
-            };
+            let causes: String = f.s_causes.iter().map(|c| format!(" {c}")).collect();
             // The draws are weighted by FOCE(I), whose minimum this estimate need not be — the
             // reason SIR's intervals can sit off it (#2536: TVE0 43.85 outside [45.14, 51.24]).
             let sir_obj = if f.sir_interaction { "FOCEI" } else { "FOCE" };
@@ -1433,7 +1425,7 @@ pub(crate) fn format_non_stationary_warning(f: &NonStationaryFacts) -> String {
             format!(
                 "{NON_STATIONARY_TOKEN}: Covariance step failed: {head}, and the score \
                  cross-product S that would replace it is unavailable ({reason}). SE estimates \
-                 not available.{design} {why} {remedy} {sir}"
+                 not available.{causes}{design} {why} {remedy} {sir}"
             )
         }
     }

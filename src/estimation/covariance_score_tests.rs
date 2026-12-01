@@ -472,3 +472,49 @@ fn collinear_scores_name_the_parameters_they_cancel_in() {
         "{rank1}"
     );
 }
+
+/// #3093: the #1781 fallback (a non-positive-definite `R` falling back to `S`) and
+/// `covariance_method = s` name the same parameters for one singular `S` — a zero score and a
+/// collinear pair, with enough subjects and below the design's rank — and the fallback never
+/// carries the `s`-route's design sentence or its `r`/`rsr` advice, which `R` has just failed.
+#[test]
+fn the_r_fallback_names_the_parameters_covariance_method_s_names() {
+    use super::CoordUnits::{Dimensionless, IdentityTheta};
+    use crate::estimation::cov_diagnostics::{format_non_stationary_warning, NonStationaryFacts};
+    use crate::types::{CovarianceMethod, EstimationMethod};
+    let names = ["TVKON".to_string(), "TVVB".into(), "TVV".into()];
+    let units = [Dimensionless, Dimensionless, IdentityTheta];
+    let zero = cross(&[[1.0, 0.0, 2.0], [3.0, 0.0, -1.0], [2.0, 0.0, 5.0]]);
+    let collinear =
+        cross(&[[1.0, -1.0, 40.0], [2.0, -2.0, -30.0], [-0.5, 0.5, 70.0], [3.0, -3.0, 10.0]]);
+    let cases = [
+        (&zero, 3, "The score for TVVB is zero in every subject"),
+        (&zero, 2, "The score for TVVB is zero in every subject"),
+        (&collinear, 4, "The per-subject scores of TVKON, TVVB are collinear"),
+    ];
+    for (s, n_subjects, want) in cases {
+        let (causes, _) = super::s_parameter_causes(s, &units, &names, n_subjects);
+        assert_eq!(causes.len(), 1, "{causes:?}");
+        assert!(causes[0].starts_with(want), "{causes:?}");
+        let s_route = singular_msg(s, n_subjects);
+        let fallback = format_non_stationary_warning(&NonStationaryFacts {
+            method: EstimationMethod::Saem,
+            objective: EstimationMethod::FoceI,
+            requested: CovarianceMethod::Hessian,
+            min_eigenvalue: -0.1,
+            max_eigenvalue: 10.0,
+            s_unavailable: Some("S is singular"),
+            s_causes: &causes,
+            quadrature_nodes: None,
+            n_subjects,
+            n_free: 3,
+            sir_interaction: true,
+            sir_armed: false,
+        });
+        for m in [&s_route, &fallback] {
+            assert!(m.contains(&format!("{} ", causes[0])), "{m}");
+        }
+        assert!(!fallback.contains("covariance_method = r or rsr"), "{fallback}");
+        assert_eq!(fallback.matches("rank at most").count(), usize::from(n_subjects < 3));
+    }
+}
