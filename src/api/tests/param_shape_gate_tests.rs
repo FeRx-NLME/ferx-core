@@ -476,3 +476,117 @@ fn the_gate_admits_parameters_of_the_models_own_shape() {
         });
     }
 }
+
+/// One-compartment IV with a correlated combined error: two σ and one `block_sigma`
+/// correlation (#1838).
+const ONE_CPT_IV_BLOCK_SIGMA: &str = "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  \
+    theta TVV(20.0, 0.001, 500.0)\n  omega ETA_CL ~ 0.09\n  \
+    block_sigma (PROP, ADD) = [0.04, 0.1, 1.0]\n\
+    [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V  = TVV\n[structural_model]\n  \
+    pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ combined(PROP, ADD)\n";
+
+/// Every reader of `ModelParameters::residual_correlations` refuses a correlation whose σ
+/// index is past the model's σ, or whose ρ is outside `[−1, 1]` or `NaN`, with
+/// `E_PARAM_SHAPE` (#1838); the same set with the model's own correlation runs.
+///
+/// Measured before: an index past σ made `variance_at_scaled` read `NaN`, and `simulate()`
+/// returned `Ok` with `NaN` DVs and `compute_npde_npd` `Ok` with every score `NaN`.
+/// Mutations — delete the `Correlations` arm and every cell goes `Ok` on simulate / npde;
+/// drop either index comparison and that index's cell does; drop the ρ range and the ρ
+/// cells do; leave `Correlations` out of `all_of` and the `ModelParameters` entries go `Ok`;
+/// leave it out of `fitted_params_from_result` and the `simulate_with_uncertainty` and
+/// `fitted_params_from_result` arms do.
+#[test]
+fn every_reader_refuses_a_residual_correlation_outside_the_sigma_layout() {
+    use crate::estimation::uncertainty_samples::fitted_params_from_result;
+    use crate::types::ResidualCorrelation;
+    let model = parse_model_string(ONE_CPT_IV_BLOCK_SIGMA).expect("parse");
+    let pop = population(false);
+    let own = model.default_params.clone();
+    assert_eq!(own.sigma.values.len(), 2);
+    assert_eq!(own.residual_correlations.len(), 1, "fixture carries one correlation");
+    let fit_with = |p: &ModelParameters| {
+        let mut f = fit_of(p);
+        f.residual_correlations = p.residual_correlations.clone();
+        f.residual_correlation_fixed = vec![false; p.residual_correlations.len()];
+        f
+    };
+    let uo = SimulateUncertaintyOptions {
+        n_uncertainty_draws: 0,
+        n_sim_per_draw: 1,
+        seed: Some(3),
+        ..Default::default()
+    };
+    let opts = SimulateOptions { seed: Some(5), ..Default::default() };
+
+    let cells = [
+        ("sigma_i past σ", 2, 0, 0.5),
+        ("sigma_j past σ", 1, 2, 0.5),
+        ("ρ above 1", 1, 0, 1.5),
+        ("ρ below −1", 1, 0, -1.5),
+        ("ρ NaN", 1, 0, f64::NAN),
+    ];
+    for (label, sigma_i, sigma_j, rho) in cells {
+        let mut params = own.clone();
+        params.residual_correlations = vec![ResidualCorrelation { sigma_i, sigma_j, rho }];
+        let cell = Cell {
+            label,
+            message: format!(
+                "the supplied residual correlation (sigma {sigma_i}, sigma {sigma_j}, rho = {rho}) \
+                 is not valid for this model's 2 sigma values; each index must be below 2 and \
+                 rho a finite value in [-1, 1]"
+            ),
+            params,
+        };
+        let p = &cell.params;
+        let e = fit(&model, &pop, p, &short_fit()).expect_err("fit");
+        assert_eq!(e.to_string(), cell.message, "fit, {label}");
+        assert_eq!(e.code(), Some("E_PARAM_SHAPE"), "fit, {label}");
+        let npde = crate::stats::npde::compute_npde_npd(&model, &pop, p, 20, Some(4), None);
+        assert_refused(&npde.expect_err("compute_npde_npd"), &cell, "compute_npde_npd");
+        let sims = [
+            ("simulate", simulate(&model, &pop, p, 1).err()),
+            ("simulate_with_seed", simulate_with_seed(&model, &pop, p, 1, 5).err()),
+            (
+                "simulate_with_options_diag",
+                simulate_with_options_diag(&model, &pop, p, 1, &opts).err(),
+            ),
+            (
+                "simulate_with_uncertainty",
+                simulate_with_uncertainty(&model, &pop, &fit_with(p), &uo).err(),
+            ),
+            ("fitted_params_from_result", fitted_params_from_result(&fit_with(p), &model).err()),
+        ];
+        for (entry, e) in sims {
+            let e = e.unwrap_or_else(|| panic!("{entry} accepted {label}"));
+            assert_refused(&e, &cell, entry);
+        }
+    }
+
+    // The twin: the model's own correlation, a valid index, runs to finite output.
+    let sims = simulate_with_seed(&model, &pop, &own, 1, 5).expect("simulate, own correlation");
+    assert!(
+        !sims.is_empty() && sims.iter().all(|r| r.outcome.continuous_value().is_finite()),
+        "simulate, own"
+    );
+    let npde = crate::stats::npde::compute_npde_npd(&model, &pop, &own, 20, Some(4), None)
+        .expect("compute_npde_npd, own correlation");
+    assert!(npde.iter().all(|s| s.npde.iter().all(|v| v.is_finite())), "npde, own");
+    simulate_with_uncertainty(&model, &pop, &fit_with(&own), &uo)
+        .expect("simulate_with_uncertainty, own correlation");
+    let rebuilt = fitted_params_from_result(&fit_with(&own), &model).expect("own correlation");
+    assert_eq!(rebuilt.residual_correlations.len(), 1);
+}
+
+/// ρ at either edge of `[−1, 1]` passes the gate (#1838): the range is closed, as a fixed
+/// perfect correlation is a valid, if degenerate, draw. Mutation — make the range open and
+/// this reddens.
+#[test]
+fn the_correlation_gate_admits_rho_at_plus_or_minus_one() {
+    let model = parse_model_string(ONE_CPT_IV_BLOCK_SIGMA).expect("parse");
+    for rho in [-1.0, 1.0] {
+        let pairs = [crate::types::ResidualCorrelation { sigma_i: 1, sigma_j: 0, rho }];
+        check_param_shape(&model, &[ParamBlock::Correlations(&pairs)])
+            .unwrap_or_else(|e| panic!("rho = {rho} refused: {e}"));
+    }
+}

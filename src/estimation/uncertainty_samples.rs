@@ -92,6 +92,7 @@ pub fn fitted_params_from_result(
         ParamBlock::Omega(fit_result.omega.shape()),
         ParamBlock::Sigma(fit_result.sigma.len()),
         ParamBlock::OmegaIov(fit_result.omega_iov.as_ref().map(|m| m.shape())),
+        ParamBlock::Correlations(&fit_result.residual_correlations),
     ];
     crate::api::check_param_shape(model, &blocks)?;
     let template = &model.default_params;
