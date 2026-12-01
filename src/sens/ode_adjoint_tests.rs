@@ -62,9 +62,17 @@ fn parity_foce(model: &CompiledModel, s: &Subject) -> f64 {
 pub(super) fn ebe_for(
     model: &CompiledModel, s: &Subject, params: &ModelParameters, tol: f64, interaction: bool,
 ) -> nalgebra::DVector<f64> {
+    ebe_from(model, s, params, tol, interaction, None)
+}
+
+/// [`ebe_for`] with the search started at `start` (the stacked `[η, κ…]` under IOV).
+fn ebe_from(
+    model: &CompiledModel, s: &Subject, params: &ModelParameters, tol: f64, interaction: bool,
+    start: Option<&[f64]>,
+) -> nalgebra::DVector<f64> {
     use crate::estimation::inner_optimizer::{find_ebe_with_variance, EbeVariance};
     let v = EbeVariance::for_stage(crate::types::EstimationMethod::Foce, interaction, 0, model);
-    let r = find_ebe_with_variance(model, s, params, 500, tol, None, None, 0, v);
+    let r = find_ebe_with_variance(model, s, params, 500, tol, start, None, 0, v);
     // Under IOV the gradient takes the stacked `[η, κ_0, …, κ_{K−1}]`.
     let mut stacked: Vec<f64> = r.eta.iter().copied().collect();
     for k in &r.kappas {
@@ -346,13 +354,28 @@ fn reconverged_f_for(
     model: &CompiledModel, s: &Subject, template: &ModelParameters, x: &[f64], interaction: bool,
 ) -> f64 {
     let params = crate::estimation::parameterization::unpack_params(x, template);
-    let eta = ebe_for(model, s, &params, ORACLE_EBE_TOL.get(), interaction);
+    let start = ORACLE_EBE_START.with(|c| c.borrow().clone());
+    let eta = ebe_from(model, s, &params, ORACLE_EBE_TOL.get(), interaction, start.as_deref());
+    if let Some(st) = &start {
+        let walks = |e: &[f64]| {
+            let route = crate::pk::effective_model_for_eval_iov(model, s, &params.theta, e);
+            std::ptr::eq(route, model)
+        };
+        assert_eq!(walks(eta.as_slice()), walks(st), "the re-found mode left its start's engine");
+    }
     if model.n_kappa > 0 {
         // IOV: the BSV H-matrix at the stacked mode, κ̂ per occasion group.
         let n = model.n_eta;
-        let jac = exact_eta_jacobian(model, s, &params.theta, eta.as_slice())
-            .expect("stacked η-Jacobian");
-        let hm = jac.columns(0, n).into_owned();
+        // No Gaussian rows (a dose-only IOV subject scored on its endpoint rows, #3233):
+        // H is 0 × n_eta, with no recording to ask.
+        let hm = if s.obs_times.is_empty() {
+            nalgebra::DMatrix::zeros(0, n)
+        } else {
+            exact_eta_jacobian(model, s, &params.theta, eta.as_slice())
+                .expect("stacked η-Jacobian")
+                .columns(0, n)
+                .into_owned()
+        };
         let kap: Vec<nalgebra::DVector<f64>> = eta.as_slice()[n..]
             .chunks(model.n_kappa)
             .map(nalgebra::DVector::from_column_slice)
@@ -386,6 +409,58 @@ fn reconverged_f_for(
         model.residual_cov_with(&params.residual_correlations, &params.theta),
         interaction,
     )
+}
+
+/// #3194: `(central/V)^GAMMA` with an η on `GAMMA` takes the forward lanes' general arm of
+/// `Lower::pow`, `exp(e·ln a)`, and `central` is 0 at the dose time: `ln 0 = −∞` made the
+/// tangent `0/0` and the subject left the adjoint's scope. `fd_oracle` panics on a declined
+/// subject, so reaching the comparison is the scope check.
+#[test]
+fn an_eta_exponent_at_a_zero_base_stays_in_adjoint_scope() {
+    let model = with_tol(
+        parse_model_string(
+            r"
+[parameters]
+  theta TVCL(4.0, 0.1, 100.0)
+  theta TVV(30.0, 1.0, 500.0)
+  theta TVKA(1.2, 0.05, 20.0)
+  theta TVGAMMA(1.6, 0.1, 5.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.06
+  omega ETA_G ~ 0.04
+  sigma ADD_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV * exp(ETA_V)
+  KA = TVKA
+  GAMMA = TVGAMMA * exp(ETA_G)
+[structural_model]
+  ode(states=[depot, central, effect])
+[odes]
+  d/dt(depot) = -KA * depot
+  d/dt(central) = KA * depot - (CL/V) * central
+  d/dt(effect) = 0.3 * ((central/V)^GAMMA / (2^GAMMA + (central/V)^GAMMA) - effect)
+[scaling]
+  y = 1 + 5 * effect
+[error_model]
+  DV ~ additive(ADD_ERR)
+",
+        )
+        .unwrap(),
+        1e-12,
+        1e-14,
+    );
+    let s = subject(
+        &model,
+        vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        &TIMES,
+        &[0.1, -0.05, 0.02],
+    );
+    // Measured on macOS arm64: 7.7e-8; the bound is 6.5x over it. The covariance Hessian's
+    // second-order pass still reads the exponent's `ln 0` in the reverse and tangent programs
+    // (#3173, fixed by #3170 for any exponent); `hessian_gaps` joins this test with it.
+    let worst = fd_oracle(&model, &s, true);
+    assert!(worst < 5e-7, "worst relative difference {worst:.2e}");
 }
 
 #[test]
@@ -473,17 +548,50 @@ pub(super) fn oracle_cells<T>(cases: Vec<T>, per_pr: &[usize]) -> Vec<T> {
 thread_local! {
     /// The oracle's EBE tolerance (the base point's and every re-solve's).
     static ORACLE_EBE_TOL: std::cell::Cell<f64> = const { std::cell::Cell::new(1e-12) };
+    /// The IOV oracle's EBE start for every re-solve (`None`: the search's own). A start also
+    /// pins the engine: each re-found mode must route to the walk or the twin as the start
+    /// does. A guard, not a gate: no current input hops (the furthest re-found mode in the
+    /// crossing test is 2.7e-3 from its start, on the twin), but an oracle that did would
+    /// difference two objectives instead of failing (#3234).
+    static ORACLE_EBE_START: std::cell::RefCell<Option<Vec<f64>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Worst relative gap `|adj − FD|/(1 + |FD|)` between the adjoint gradient and a
 /// Richardson-extrapolated central difference of the objective with the EBE re-found at
 /// every point: an oracle that shares no derivative code with either provider.
 pub(super) fn fd_oracle(model: &CompiledModel, s: &Subject, interaction: bool) -> f64 {
-    let params = moved_params(model);
-    let x = pack_params(&params);
-    let eta = ebe_for(model, s, &params, ORACLE_EBE_TOL.get(), interaction);
-    let adj = subject_adjoint_packed_gradient(model, s, &params, &x, eta.as_slice(), interaction)
+    fd_oracle_on(model, model, s, interaction)
+}
+
+/// [`fd_oracle`] with the reconverged difference taken on `oracle`, the same model at a tighter
+/// integrator tolerance, so the oracle's own integration error stays below the bound while the
+/// adjoint under test keeps `model`'s (#3043).
+pub(super) fn fd_oracle_on(
+    model: &CompiledModel, oracle: &CompiledModel, s: &Subject, interaction: bool,
+) -> f64 {
+    fd_oracle_at(model, oracle, s, &moved_params(model), interaction).0
+}
+
+/// [`fd_oracle_on`] at `params`; also returns the base point's EBE (stacked under IOV).
+fn fd_oracle_at(
+    model: &CompiledModel, oracle: &CompiledModel, s: &Subject, params: &ModelParameters,
+    interaction: bool,
+) -> (f64, nalgebra::DVector<f64>) {
+    let x = pack_params(params);
+    let eta = ebe_for(model, s, params, ORACLE_EBE_TOL.get(), interaction);
+    let adj = subject_adjoint_packed_gradient(model, s, params, &x, eta.as_slice(), interaction)
         .expect("subject must be in adjoint scope");
+    (fd_gap(oracle, s, params, &adj, interaction, 1e-3), eta)
+}
+
+/// Worst relative gap `|adj − FD|/(1 + |FD|)` between `adj` and the reconverged-FD gradient at
+/// `params` (see [`fd_oracle`]), Richardson over the steps `h` and `2h`.
+fn fd_gap(
+    oracle: &CompiledModel, s: &Subject, params: &ModelParameters, adj: &[f64], interaction: bool,
+    h: f64,
+) -> f64 {
+    let x = pack_params(params);
     let mut worst = 0.0f64;
     for k in 0..x.len() {
         let fd = |h: f64| {
@@ -491,17 +599,20 @@ pub(super) fn fd_oracle(model: &CompiledModel, s: &Subject, interaction: bool) -
             xp[k] += h;
             let mut xm = x.clone();
             xm[k] -= h;
-            (reconverged_f_for(model, s, &params, &xp, interaction)
-                - reconverged_f_for(model, s, &params, &xm, interaction))
+            (reconverged_f_for(oracle, s, params, &xp, interaction)
+                - reconverged_f_for(oracle, s, params, &xm, interaction))
                 / (2.0 * h)
         };
-        let rich = (4.0 * fd(1e-3) - fd(2e-3)) / 3.0;
+        let rich = (4.0 * fd(h) - fd(2.0 * h)) / 3.0;
         assert!(rich.is_finite() && adj[k].is_finite(), "x[{k}] adj={} fd={rich}", adj[k]);
         let rel = (adj[k] - rich).abs() / (1.0 + rich.abs());
         eprintln!("x[{k}] adjoint={:.10e} reconverged-FD={rich:.10e} rel={rel:.2e}", adj[k]);
-        worst = worst.max(rel);
+        worst = worst.max(rel); // nan-ok: `rich` and `adj[k]` are asserted finite above
     }
-    assert!(adj.iter().map(|v| v.abs()).fold(0.0, f64::max) > 1e-2, "gradient too small to test");
+    assert!(
+        adj.iter().map(|v| v.abs()).fold(0.0, f64::max) > 1e-2, // nan-ok: each `adj[k]` asserted finite in the loop
+        "gradient too small to test"
+    );
     worst
 }
 
@@ -1142,10 +1253,15 @@ const ODE_MOVING_JUMP_SWITCH: &str = r#"
 /// earlier fixture with a record at 4 h had its EBE settle on that kink, crossing at
 /// 4.0000000001, where central FD averages two one-sided slopes.
 fn moving_jump_fixture(ct: f64) -> (CompiledModel, Subject) {
+    // 1e-12 is the tolerance the adjoint is tested at; the gradient test's oracle runs tighter,
+    // see there for its figures.
+    moving_jump_fixture_at(ct, 1e-12, 1e-14)
+}
+
+/// [`moving_jump_fixture`] at the integrator tolerance `(reltol, abstol)`.
+fn moving_jump_fixture_at(ct: f64, reltol: f64, abstol: f64) -> (CompiledModel, Subject) {
     let src = ODE_MOVING_JUMP_SWITCH.replace("TVCT(3.0,", &format!("TVCT({ct},"));
-    // At reltol 1e-12: the oracle's gap measured 5.9e-4, 1.9e-5 and 3.2e-7 at reltol 1e-8,
-    // 1e-10 and 1e-12, the integrator's error, falling with its tolerance to the FD floor.
-    let model = with_tol(parse_model_string(&src).unwrap(), 1e-12, 1e-14);
+    let model = with_tol(parse_model_string(&src).unwrap(), reltol, abstol);
     let s = subject(
         &model,
         vec![
@@ -1188,18 +1304,27 @@ fn ode_jumping_moving_switch_on_an_observed_state_matches_reconverged_fd() {
     assert_eq!(program.switch_count(), 1);
     assert!(threshold_crossings(&model, &s) >= 3, "the switch is not live");
     assert!(in_scope(&model, &s), "the exact gradient must serve it");
-    let worst = fd_oracle(&model, &s, true);
+    // The adjoint at the fixture's reltol 1e-12; the oracle's reconverged difference at 1e-13,
+    // where its own integration error is below the bound (#3043). At 1e-12 that error alone read
+    // 1.14e-6 on macOS arm64 (past the bound) but 5.3e-7 on Linux x86_64 (under it), so the
+    // tolerance is asserted: Linux cannot see a fixture collapsed back to 1e-12 by its value.
+    // The adjoint is the same to 11 digits from reltol 1e-10 to 1e-14.
+    let oracle = |ct| moving_jump_fixture_at(ct, 1e-13, 1e-15).0;
+    let reltol = |m: &CompiledModel| m.ode_spec.as_ref().unwrap().solver_opts.reltol;
+    assert!(reltol(&oracle(3.0)) < reltol(&model), "the oracle must be tighter than the model");
+    let worst = fd_oracle_on(&model, &oracle(3.0), &s, true);
     eprintln!("jumping switch, crossing: worst {worst:.3e}");
-    // Measured 1.2e-7 on Linux x86_64, at the Richardson floor; about 8× headroom. Mutations:
-    // no jump 2.9e2, no event location 1.15, one chord step 3.1e-3, the forced arm dropped from
-    // the locating steps 1.7e-4.
+    // Measured 2.6e-8 on Linux x86_64, about 38x headroom (3.3e-8 on macOS arm64). Mutations,
+    // measured with both at reltol 1e-12 on Linux x86_64: no jump 2.9e2, no event location 1.15,
+    // one chord step 3.1e-3 (3.1e-3 again at this oracle, macOS), the forced arm dropped from the
+    // locating steps 1.7e-4.
     assert!(worst < 1e-6, "worst relative difference {worst:.2e}");
 
     let (control, cs) = moving_jump_fixture(0.001);
     assert_eq!(threshold_crossings(&control, &cs), 0, "the control crosses");
-    let worst = fd_oracle(&control, &cs, true);
+    let worst = fd_oracle_on(&control, &oracle(0.001), &cs, true);
     eprintln!("jumping switch, control: worst {worst:.3e}");
-    // Measured 1.5e-8.
+    // Measured 2.4e-8 on Linux x86_64, about 43x headroom (2.4e-8 on macOS arm64).
     assert!(worst < 1e-6, "worst relative difference {worst:.2e}");
 }
 
@@ -1218,12 +1343,17 @@ fn ode_jumping_moving_switch_hessian_matches_fd_of_the_gradient() {
     let (vs_fd, _) = hessian_gaps_for(&model, &s, Objective::Focei);
     assert!(vs_fd < 1e-6, "FOCEI Hessian vs FD of the gradient {vs_fd:.2e}");
     // Laplace's exact anchor reads `∂²f/∂η²` in the objective, so its Hessian reads one order
-    // more of the jump than FOCEI's: measured 6.4e-8 with four chord steps, 6.6e-7 with three
-    // (which FOCEI's above does not see), so the bound pins the fourth.
+    // more of the jump than FOCEI's, and the bound pins the fourth chord step, which FOCEI's
+    // above does not see. It is read at reltol 1e-13 (#3167): at 1e-12 the integration's own
+    // noise sets a floor that moves with the host (6.4e-8, 2.1e-7 and 3.4e-7 on three Linux
+    // x86_64 hosts, the last past the old 3e-7 bound) within 2-3x of the three-step mutant.
+    // Measured on Linux x86_64 (AMD Zen 4, glibc 2.44): 3.5e-8 with four chord steps, 6.55e-7
+    // with three (unchanged from 1e-12); 2e-7 is 5.7x the first and 3.3x under the second.
+    let (tight, ts) = moving_jump_fixture_at(3.0, 1e-13, 1e-15);
     let laplace = Objective::Agq { n_agq: 1, exact: true };
-    let (vs_fd, _) = hessian_gaps_for(&model, &s, laplace);
+    let (vs_fd, _) = hessian_gaps_for(&tight, &ts, laplace);
     eprintln!("jumping switch, Laplace Hessian {vs_fd:.3e}");
-    assert!(vs_fd < 3e-7, "Laplace Hessian vs FD of the gradient {vs_fd:.2e}");
+    assert!(vs_fd < 2e-7, "Laplace Hessian vs FD of the gradient {vs_fd:.2e}");
 }
 
 /// #2124: the static dual walk (`integrate_g`) reads a record one ULP before a co-timed
@@ -2689,6 +2819,42 @@ fn a_refused_subjects_inner_search_is_skipped_for_the_foce_family_only() {
     assert!(r.eta.iter().chain(r.kappas.iter().flatten()).any(|v| *v != 0.0));
 }
 
+/// #2900 review: the zeros `refused_iov_ebe` reports are a placeholder, not a solve, so a later
+/// stage that does solve the refused subject (`agq_eval_only`, `PrevEtas::Solved`) treats them
+/// as cold and starts the guarded multi-start; an unrefused subject's solved zero joint start
+/// is warm and starts none. Mutation: pass `policy.init_is_warm` unmasked to
+/// `find_ebe_iov_seeded` -> the refused row reads 0.
+#[test]
+fn a_refused_subjects_zero_mode_is_not_a_solved_warm_start() {
+    use crate::estimation::inner_optimizer::{
+        find_ebe_for_stage_with_prev, PrevEtas, EBE_MULTISTARTS_STARTED,
+    };
+    use crate::types::{EstimationMethod, FitOptions};
+    let model = frem_iov_ode();
+    let (plain, refused) = frem_iov_pair(&model);
+    let params = moved_params(&model);
+    let agq = FitOptions { method: EstimationMethod::Laplace, n_agq: 3, ..FitOptions::default() };
+    for (s, runs) in [(&refused, 1), (&plain, 0)] {
+        let zero =
+            vec![0.0; model.n_eta + model.n_kappa * crate::stats::stacked_layout::group_count(s)];
+        let before = EBE_MULTISTARTS_STARTED.with(|n| n.get());
+        find_ebe_for_stage_with_prev(
+            &model,
+            s,
+            &params,
+            200,
+            1e-8,
+            Some(&zero),
+            None,
+            4,
+            &agq,
+            PrevEtas::Solved,
+        );
+        let n = EBE_MULTISTARTS_STARTED.with(|n| n.get()) - before;
+        assert_eq!(n, runs, "refused: {}", std::ptr::eq(s, &refused));
+    }
+}
+
 /// A FOCE fit of a FREM + κ ODE population with one refused subject reports no
 /// finite-difference inner subjects and no `W_PLAN_FD_FALLBACK`: the refused subject was the
 /// only FD route under κ. Its objective is the constant, the others' are live.
@@ -2928,6 +3094,139 @@ fn expression_scale_on_the_closed_form_engine_matches_reconverged_fd() {
     let worst = parity(&model, &s);
     // Measured 2.0e-7 vs reconverged FD (Richardson, EBE re-solved per point); 5× headroom.
     assert!(worst < 1e-6, "worst relative difference {worst:.2e}");
+}
+
+// ---- per-observation `obs_scale` under a time-varying V (#3248) -----------------------
+
+/// A one-compartment oral model with `V ∝ WT` and `[scaling] obs_scale = V * WT / 700`, so
+/// the divisor reads a time-varying covariate both through an individual parameter and
+/// directly: the ODE form (`ode`) or the closed form, with a κ on CL and V (`iov`) or not.
+fn tv_v_scale_src(ode: bool, iov: bool) -> String {
+    let (k, kcl, kv, iov_opt) = if iov {
+        (
+            "  kappa KAPPA_CL ~ 0.03\n  kappa KAPPA_V ~ 0.02\n",
+            " + KAPPA_CL",
+            " + KAPPA_V",
+            "[fit_options]\n  iov_column = OCC\n",
+        )
+    } else {
+        ("", "", "", "")
+    };
+    let structural = if ode {
+        "  ode(obs_cmt=central, states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  \
+         d/dt(central) = KA * depot - (CL/V) * central\n"
+    } else {
+        "  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n"
+    };
+    format!(
+        "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+         theta TVKA(1.2, 0.05, 20.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.06\n{k}  \
+         sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL{kcl})\n  \
+         V = TVV * (WT/70) * exp(ETA_V{kv})\n  KA = TVKA\n[structural_model]\n{structural}\
+         [scaling]\n  obs_scale = V * WT / 700\n[error_model]\n  DV ~ proportional(PROP_ERR)\n\
+         {iov_opt}"
+    )
+}
+
+/// [`iov_subject`]'s design (three doses 12 h apart, nine observations, three occasions under
+/// IOV) with `WT = 52 + 3j` on observation `j` and 52/58/70 on the doses, observed at the
+/// reference η (and κ), perturbed. Asserts the subject is served by the adjoint and that its
+/// divisor moves between records (the straddle the baseline snapshot cannot see).
+fn tv_v_scale_subject(model: &CompiledModel) -> Subject {
+    let times = [1.0, 4.0, 10.0, 13.0, 16.0, 22.0, 25.0, 28.0, 34.0];
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(24.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let w = |v: f64| HashMap::from([("WT".to_string(), v)]);
+    let mut s = subject_shell(doses, &times);
+    s.covariates = w(52.0);
+    s.dose_covariates = vec![w(52.0), w(58.0), w(70.0)];
+    s.obs_covariates = (0..times.len()).map(|j| w(52.0 + 3.0 * j as f64)).collect();
+    let theta = &model.default_params.theta;
+    let preds = if model.n_kappa > 0 {
+        s.occasions = vec![1, 1, 1, 2, 2, 2, 3, 3, 3];
+        s.dose_occasions = vec![1, 2, 3];
+        let kappas = vec![vec![0.1, -0.05], vec![-0.08, 0.04], vec![0.05, 0.06]];
+        crate::pk::predict_iov(model, &s, theta, &[0.1, -0.05], &kappas)
+    } else {
+        crate::pk::compute_predictions_with_tv(model, &s, theta, &[0.1, -0.05])
+    };
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.12 * (1.7 * j as f64).sin())).collect();
+    // The divisor of the model the subject is served on (a transit twin's `obs_scale`).
+    let route = crate::pk::effective_model_for_eval(model, &s, theta, &[0.1, -0.05]);
+    let div = crate::pk::obs_scale_divisors(route, &s, theta, &[0.1, -0.05], 0..times.len());
+    assert!(div[8] / div[0] > 1.4, "the divisor must move: {div:?}");
+    let p = model.default_params.clone();
+    let stacked = ebe_for(model, &s, &p, 1e-11, true);
+    assert!(
+        subject_adjoint_packed_gradient(model, &s, &p, &pack_params(&p), stacked.as_slice(), true)
+            .is_some(),
+        "the adjoint must serve the fixture"
+    );
+    s
+}
+
+/// #3248: the adjoint plan divides each observation by its own record's `obs_scale` — the
+/// taped parameters and covariates of that record — as production's per-observation
+/// `obs_scale_divisors` does, on every recorder whose divisor moved: the ODE event walk
+/// (`record_ode`), the ODE IOV walk (`record_ode_iov`), and the closed-form event engine
+/// (`record_analytic_events`) without and with IOV. Each case dies alone when its recorder's
+/// scale is put back on the subject-static baseline snapshot (the value path, per
+/// observation, then disagrees with the plan).
+#[test]
+fn time_varying_obs_scale_matches_reconverged_fd_on_every_recorder() {
+    // `(ode, iov, bound)`. Measured worst, Linux x86_64 (macOS arm64): 1.2e-9, 1.6e-7, 1.3e-9 (8.8e-10),
+    // 3.4e-12 (4.1e-12), the
+    // Richardson FD floor of each engine; ~10x headroom. All four cells cost 1.6 s together.
+    let cases =
+        [(true, false, 1.5e-8), (true, true, 2e-6), (false, false, 1e-8), (false, true, 5e-11)];
+    let mut failed = Vec::new();
+    for (ode, iov, bound) in oracle_cells(cases.to_vec(), &[0, 1, 2, 3]) {
+        let mut model = parse_model_string(&tv_v_scale_src(ode, iov)).unwrap();
+        if ode {
+            model = tight(model);
+        }
+        assert!(matches!(model.scaling, crate::types::ScalingSpec::ExpressionScale { .. }));
+        assert_eq!(model.ode_spec.is_some(), ode);
+        let s = tv_v_scale_subject(&model);
+        let worst = fd_oracle(&model, &s, true);
+        println!("#3248 ode = {ode}, iov = {iov}: adjoint vs reconverged FD {worst:.2e}");
+        if !(worst < bound) {
+            failed.push(format!("ode = {ode}, iov = {iov}: {worst:.2e}"));
+        }
+    }
+    // Every cell reports, so a mutation shows which recorder it reaches.
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// #3248: a closed-form transit subject the router sends to its ODE twin (flip-flop:
+/// `ktr = 4/40 = 0.1 < ke ≈ 0.13`) is recorded on the twin, whose `obs_scale = V` the plan
+/// divides by per observation too. `V ∝ WT` as in [`tv_v_scale_src`]; the route is asserted.
+///
+/// Regression: the ODE event walk's scale put back on observation 0's parameters (the
+/// `record_ode` mutation that reddens `ode = true, iov = false` above) reddens this one.
+#[test]
+fn time_varying_obs_scale_on_the_transit_twin_matches_reconverged_fd() {
+    let model = parse_model_string(
+        "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+         theta TVMTT(40.0, 1.0, 200.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.06\n  \
+         sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+         V = TVV * (WT/70) * exp(ETA_V)\n  NTR = 3\n  MTT = TVMTT\n[structural_model]\n  \
+         pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)\n[error_model]\n  \
+         DV ~ proportional(PROP_ERR)\n[fit_options]\n  ode_reltol = 1e-12\n  ode_abstol = 1e-14\n",
+    )
+    .unwrap();
+    let s = tv_v_scale_subject(&model);
+    let theta = &model.default_params.theta;
+    let route = crate::pk::effective_model_for_eval(&model, &s, theta, &[0.1, -0.05]);
+    assert!(!std::ptr::eq(route, &model), "the subject must be on the twin");
+    let worst = fd_oracle(&model, &s, true);
+    println!("#3248 transit twin: adjoint vs reconverged FD {worst:.2e}");
+    // Measured 3.8e-9 Linux x86_64 (4.5e-9 macOS arm64), the Richardson floor; ~10x headroom.
+    assert!(worst < 5e-8, "transit twin: {worst:.2e}");
 }
 
 /// Regression (`warfarin_bloq` fit diverged): a fit arms M3 through the call-scoped
@@ -4904,6 +5203,66 @@ fn closed_form_init_impulse_static_and_event_walk() {
     let worst = fd_oracle(&m2, &s2, true);
     // Measured worst 1.7e-7 on Linux (#2093 review round 2); ~10× headroom.
     assert!(worst < 1.7e-6, "event walk: {worst:.2e}");
+}
+
+/// #3142: the closed-form `init()` impulse is laid down at the subject's first record, in the
+/// value (`pk`) and the adjoint (`provider`) alike. The static subject above shifted 5 h later
+/// (first record at 5.25): its predictions equal the unshifted ones, and the gradient matches
+/// the reconverged FD objective.
+#[test]
+fn closed_form_init_laid_down_at_a_late_first_record_matches_reconverged_fd() {
+    let model = parse_model_string(CF_INIT).unwrap();
+    let eta = [0.1, -0.05];
+    let dose = |t: f64| vec![DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)];
+    let late: Vec<f64> = TIMES.iter().map(|t| t + 5.0).collect();
+    let s0 = subject(&model, dose(2.0), &TIMES, &eta);
+    let s = subject(&model, dose(7.0), &late, &eta);
+    let theta = &model.default_params.theta;
+    let p0 = crate::pk::compute_predictions_with_tv(&model, &s0, theta, &eta);
+    let p = crate::pk::compute_predictions_with_tv(&model, &s, theta, &eta);
+    for (a, b) in p.iter().zip(&p0) {
+        assert!(a.is_finite() && (a - b).abs() <= 1e-12 * b.abs(), "shifted {a} vs {b}");
+    }
+    let worst = fd_oracle(&model, &s, true);
+    // Measured 1.0e-9 on macOS arm64; ~5× headroom, the bound of the #3140 reset tests.
+    assert!(worst < 5e-9, "{worst:.2e}");
+}
+
+/// #3140: a reset re-seeds the closed-form `init()` impulse in the value (`pk`) and in the
+/// adjoint (`provider`) alike. A dose before the reset, observations on both sides of it: a
+/// re-seed in only one of the two paths reddens this (measured 83.8 with only `provider`'s, 1.01
+/// with only `pk`'s).
+#[test]
+fn closed_form_init_reseeded_at_a_reset_matches_reconverged_fd() {
+    let model = parse_model_string(CF_INIT).unwrap();
+    let dose = vec![DoseEvent::new(2.0, 100.0, 1, 0.0, false, 0.0)];
+    let mut s = subject(&model, dose, &TIMES, &[0.1, -0.05]);
+    s.reset_times = vec![5.0];
+    let worst = fd_oracle(&model, &s, true);
+    // Measured 4.3e-10 on Linux x86_64; ~10× headroom.
+    assert!(worst < 5e-9, "{worst:.2e}");
+}
+
+/// #3203 review r1 #1: a covariate the decay reads (`CL ~ WT`) steps at the reset, 70 → 140.
+/// The re-seed must use one parameter snapshot in the value (`pk`) and the adjoint
+/// (`provider`) alike. The reverted `cae7739b1` moved only `pk`'s decay to the reset row:
+/// worst rel 1.003 here, against 9.2e-10 for the same subject with `WT` unchanged.
+#[test]
+fn closed_form_init_reseed_with_a_reset_covariate_step_matches_reconverged_fd() {
+    let src =
+        CF_INIT.replace("CL = TVCL * exp(ETA_CL)", "CL = TVCL * (WT / 70.0)^0.75 * exp(ETA_CL)");
+    let model = parse_model_string(&src).unwrap();
+    let mut s = subject_shell(vec![DoseEvent::new(2.0, 100.0, 1, 0.0, false, 0.0)], &TIMES);
+    s.covariates.insert("WT".into(), 70.0);
+    s.reset_times = vec![5.0];
+    s.reset_covariates = vec![HashMap::from([("WT".to_string(), 140.0)])];
+    let theta = &model.default_params.theta;
+    let preds = crate::pk::compute_predictions_with_tv(&model, &s, theta, &[0.1, -0.05]);
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.15 * (1.3 * j as f64).sin())).collect();
+    let worst = fd_oracle(&model, &s, true);
+    eprintln!("reset-covariate parity worst {worst:.2e}");
+    assert!(worst < 5e-9, "{worst:.2e}");
 }
 
 /// #527, restored on the adjoint (#2093 review round 2, finding 3): an `init()` amount that
@@ -7042,6 +7401,115 @@ const SS_ORAL_Q24: &str = r#"
   DV ~ proportional(PROP_ERR)
 "#;
 
+/// A double-double number `hi + lo` (~32 significant digits): the extended-precision oracle
+/// of [`foce_f_double_double`] without a new dependency (#3175).
+#[derive(Clone, Copy)]
+struct Dd(f64, f64);
+
+impl Dd {
+    fn of(x: f64) -> Self {
+        Dd(x, 0.0)
+    }
+    fn renorm(s: f64, e: f64) -> Self {
+        let hi = s + e;
+        Dd(hi, e - (hi - s))
+    }
+    /// `ln(hi + lo)`: `ln(hi)` (one rounding, absolute error ≤ 0.5 ulp of `|ln hi|`) plus
+    /// the first-order term in `lo/hi`.
+    fn ln(self) -> f64 {
+        self.0.ln() + self.1 / self.0
+    }
+}
+
+impl std::ops::Add for Dd {
+    type Output = Dd;
+    fn add(self, y: Dd) -> Dd {
+        let s = self.0 + y.0;
+        let bb = s - self.0;
+        let e = (self.0 - (s - bb)) + (y.0 - bb);
+        Dd::renorm(s, e + self.1 + y.1)
+    }
+}
+
+impl std::ops::Sub for Dd {
+    type Output = Dd;
+    fn sub(self, y: Dd) -> Dd {
+        self + Dd(-y.0, -y.1)
+    }
+}
+
+impl std::ops::Mul for Dd {
+    type Output = Dd;
+    fn mul(self, y: Dd) -> Dd {
+        let p = self.0 * y.0;
+        let e = self.0.mul_add(y.0, -p);
+        Dd::renorm(p, e + self.0 * y.1 + self.1 * y.0)
+    }
+}
+
+impl std::ops::Div for Dd {
+    type Output = Dd;
+    fn div(self, y: Dd) -> Dd {
+        let q1 = self.0 / y.0;
+        let r = self - y * Dd::of(q1);
+        let q2 = r.0 / y.0;
+        let r = r - y * Dd::of(q2);
+        Dd::renorm(q1, q2) + Dd::of(r.0 / y.0)
+    }
+}
+
+/// FOCE's linearised `F = ½(rᵀR̃⁻¹r + log|R̃|)` in double-double, from the `f64` inputs
+/// taken as exact: `r = y − f + Gη`, `R̃ = diag(R⁰) + GΩGᵀ`, eliminated without pivoting
+/// (`R̃` is SPD). Its error is ~`1e-32·cond(R̃)`, so at `cond(R̃) ≈ 1e11` it outranks any
+/// `f64` evaluation by ten orders (#3175).
+fn foce_f_double_double(
+    y: &[f64], f: &[f64], g: &[Vec<f64>], eta: &[f64], omega: &[Vec<f64>], r0: &[f64],
+) -> f64 {
+    let (n, m) = (y.len(), eta.len());
+    let sum = |it: &mut dyn Iterator<Item = Dd>| it.fold(Dd::of(0.0), |a, b| a + b);
+    let r: Vec<Dd> = (0..n)
+        .map(|j| {
+            Dd::of(y[j]) - Dd::of(f[j]) + sum(&mut (0..m).map(|k| Dd::of(g[j][k]) * Dd::of(eta[k])))
+        })
+        .collect();
+    let mut a: Vec<Vec<Dd>> = (0..n)
+        .map(|i| {
+            let mut row: Vec<Dd> = (0..n)
+                .map(|j| {
+                    let gog = sum(&mut (0..m).flat_map(|k| {
+                        (0..m).map(move |l| Dd::of(g[i][k]) * Dd::of(omega[k][l]) * Dd::of(g[j][l]))
+                    }));
+                    if i == j {
+                        gog + Dd::of(r0[i])
+                    } else {
+                        gog
+                    }
+                })
+                .collect();
+            row.push(r[i]);
+            row
+        })
+        .collect();
+    let mut log_det = 0.0;
+    for c in 0..n {
+        let piv = a[c][c];
+        assert!(piv.0 > 0.0, "R̃ not positive definite at pivot {c}");
+        log_det += piv.ln();
+        for i in c + 1..n {
+            let fac = a[i][c] / piv;
+            for k in c..=n {
+                a[i][k] = a[i][k] - fac * a[c][k];
+            }
+        }
+    }
+    let mut x = vec![Dd::of(0.0); n];
+    for i in (0..n).rev() {
+        x[i] = (a[i][n] - sum(&mut (i + 1..n).map(|k| a[i][k] * x[k]))) / a[i][i];
+    }
+    let quad = sum(&mut (0..n).map(|i| r[i] * x[i]));
+    0.5 * (quad.0 + quad.1 + log_det)
+}
+
 /// #2093 review (round 2, finding 9): base's `foce_rtilde_inverse` declined the Woodbury
 /// identity above `1 + tr(S) = 1e6` (#1498), and the adjoint's FOCE kernel had no such gate.
 /// On this subject the typical prediction at t = 20 h is ~5.3e-8, so its `R⁰` is ~1.1e-18
@@ -7079,16 +7547,141 @@ fn foce_kernel_declines_woodbury_on_a_near_singular_row() {
     let ungated = objective_gaps_for(&model, &s, &p, eta.as_slice(), false);
     FORCE_WOODBURY.with(|c| c.set(false));
     eprintln!("near-singular row: gated F gap {:.3e}, ungated {:.3e}", gated.0, ungated.0);
-    // Measured on macOS arm64 (#2441, t = 20 h): ungated 7.4e-2 relative, gated 7.7e-12. The
-    // ungated bound sits 10× inside its side; the gated one (kept from the Linux-measured
-    // t = 23 h fixture, 2.3e-11) has ~30× headroom here. Either reddens if the gate stops
-    // separating them.
+    // Measured on macOS arm64 (#2441, t = 20 h): ungated 7.4e-2 relative, gated 7.7e-12 (3.2e-11
+    // since #2988 rotates the rows into `I + S` rather than factoring the dense `R̃`). Linux
+    // x86_64 (#2988): ungated 1.03e-2 (1.5× over its bound), gated 3.198e-11 (7.8× headroom on
+    // the 2.5e-10 bound, kept from the t = 23 h fixture, 2.3e-11). Either reddens if the gate
+    // stops separating them.
     assert!(
         ungated.0 > 7e-3,
         "the fixture no longer exposes the Woodbury loss (ungated gap {:.2e})",
         ungated.0
     );
     assert!(gated.0 < 2.5e-10, "gated FOCE F vs production: {:.2e}", gated.0);
+
+    // #3175: production's dense Cholesky of `R̃` at `cond(R̃) ≈ 1e11` is no oracle for the
+    // rotation, so the gap above cannot say whose error it is. Measured on Linux x86_64
+    // against `F` in double-double from the same inputs: the rotation 1.197e-15 relative,
+    // production's dense `F` 3.198e-11. A one-off exact-rational evaluation of the dumped
+    // inputs agrees: rotation 1.150e-15, dense 3.198e-11, forced Woodbury 1.030e-2 (the
+    // double-double oracle's own error is its final `f64` rounding, ~7e-17 relative). The
+    // whole gated gap is the oracle's. The 1e-14 bound sits 8.4× over the rotation and
+    // 3200× under the dense factor, which is the straddle: serving these rows through a
+    // dense factor of `R̃` instead of the rotation reddens it.
+    let preds = crate::pk::compute_predictions_with_tv(&model, &s, &p.theta, eta.as_slice());
+    let hm = exact_eta_jacobian(&model, &s, &p.theta, eta.as_slice()).expect("η-Jacobian");
+    let g: Vec<Vec<f64>> = (0..hm.nrows()).map(|j| hm.row(j).iter().copied().collect()).collect();
+    let frozen = crate::stats::likelihood::population_variance_preds(&model, &s, &p.theta, 3)
+        .expect("FOCE freezes the variance at η = 0");
+    let r0: Vec<f64> =
+        frozen.iter().map(|&f| model.residual_variance_at(1, f, &p.sigma.values)).collect();
+    let omega: Vec<Vec<f64>> =
+        (0..3).map(|i| (0..3).map(|j| p.omega.matrix[(i, j)]).collect()).collect();
+    let exact = foce_f_double_double(&s.observations, &preds, &g, eta.as_slice(), &omega, &r0);
+    let ctx = crate::sens::focei_kernel::LikCtx::new(&model, &s, &p);
+    let pt = crate::sens::focei_kernel::ParT::of(&model, &s, &p);
+    let rotated =
+        crate::sens::focei_kernel::foce_f(&ctx, &preds, &g, eta.as_slice(), Some(&frozen), &pt)
+            .expect("kernel F");
+    let dense = crate::stats::likelihood::foce_subject_nll_cov(
+        &model,
+        &s,
+        &p.theta,
+        &nalgebra::DVector::from_column_slice(eta.as_slice()),
+        &hm,
+        &p.omega,
+        &p.sigma.values,
+        model.residual_cov_with(&p.residual_correlations, &p.theta),
+        false,
+    );
+    assert!(exact.is_finite() && rotated.is_finite() && dense.is_finite());
+    let rel = |v: f64| (v - exact).abs() / (1.0 + exact.abs());
+    let (rot_gap, dense_gap) = (rel(rotated), rel(dense));
+    eprintln!("vs double-double F: rotated {rot_gap:.3e}, production dense {dense_gap:.3e}");
+    assert!(rot_gap < 1e-14, "rotated FOCE F vs double-double: {rot_gap:.2e}");
+    assert!(dense_gap > 1e-14, "the dense factor no longer straddles the bound: {dense_gap:.2e}");
+}
+
+/// #1353: an `SS=1` dose whose lag is longer than `II` (`nonmem_anchor/ss_lag_ge_ii`, ID 2:
+/// `ALAG1 = 15`, `II = 12`) on the closed form, against reconverged FD, with the lag below `II`
+/// and at it beside it so the straddle is asserted. The arrival term runs through every kernel
+/// of the ladder, so it takes the one- and two-compartment IV bolus, the oral bolus and an
+/// `SS=1` infusion. And (#3028) a readout of the oral depot, whose amounts wrapped there too;
+/// every arm's closed-form central state equals its concentration, and the oral depot at lag
+/// 15 equals its hand-computed value, `F·amt·(e^{−ka·t}/(1 − e^{−ka·II}) + e^{−ka·(t − 15)}·[t ≥ 15])`
+/// (`F = 1`), which no jet shares. The closed form's superposition wrapped the pre-arrival
+/// phase and collapsed the arrival there, where the predictions clamp and split (#1121).
+///
+/// Measured on Linux x86_64, worst relative gap against reconverged FD (lag 15 unless named):
+/// one-compartment IV 1.3e-9, at `lag = II` 5.2e-10, infusion 1.2e-9, two-compartment IV
+/// 5.9e-10, oral 7.8e-9, oral depot readout 6.0e-9; lag 3: IV 1.2e-9, infusion 3.2e-9, oral
+/// 7.9e-9, oral depot readout 3.1e-9. The 1e-7 bound is 12× over the worst and 7 orders under
+/// the defect (0.8 to 3.9 on the arms that split, with the arrival term dropped). The central
+/// states equal the concentrations bit for bit, and the depot sits 1.5e-16 from the hand value,
+/// against a 1e-10 bound.
+#[test]
+fn ss_bolus_with_a_lag_past_ii_matches_reconverged_fd() {
+    let depot = "[scaling]\n  y = (central + 0.3 * depot) / V\n";
+    let iv = "one_cpt_iv(cl=CL, v=V";
+    let oral = "one_cpt_oral(cl=CL, v=V, ka=1.2";
+    let two = "two_cpt_iv(cl=CL, v1=V, q=8.0, v2=30.0";
+    // `rate`: a 2 h infusion into central, which the static superposition serves too.
+    for (lag, pk, readout, rate) in [
+        (3.0, iv, "", 0.0),
+        (15.0, iv, "", 0.0),
+        (12.0, iv, "", 0.0),
+        (3.0, iv, "", 300.0),
+        (15.0, iv, "", 300.0),
+        (15.0, two, "", 0.0),
+        (3.0, oral, "", 0.0),
+        (15.0, oral, "", 0.0),
+        (3.0, oral, depot, 0.0),
+        (15.0, oral, depot, 0.0),
+    ] {
+        let model = parse_model_string(&format!(
+            "[parameters]\n  theta TVCL(10.0, 1.0, 100.0)\n  theta TVV(50.0, 5.0, 500.0)\n  \
+             theta TVLAG({lag}, 0.1, 40.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.09\n  \
+             sigma PROP_ERR ~ 0.05 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+             V = TVV * exp(ETA_V)\n  LAG = TVLAG\n[structural_model]\n  \
+             pk {pk}, lagtime=LAG)\n{readout}[error_model]\n  DV ~ proportional(PROP_ERR)\n"
+        ))
+        .unwrap();
+        let s = subject(
+            &model,
+            vec![DoseEvent::new(0.0, 600.0, 1, rate, true, 12.0)],
+            &[1.0, 2.0, 4.0, 6.0, 8.0, 10.0, 13.0, 14.5, 16.0, 20.0, 26.0],
+            &[0.1, -0.1],
+        );
+        let worst = fd_oracle(&model, &s, true);
+        assert!(
+            worst < 1e-7,
+            "{pk} {readout} rate {rate} lag {lag}: worst relative difference {worst:.2e}"
+        );
+        let pk_p =
+            (model.pk_param_fn)(&model.default_params.theta, &[0.0; 2], &HashMap::new(), 0.0);
+        let states = crate::pk::predict_all_states(model.pk_model, &s, &pk_p);
+        for (&t, st) in s.obs_times.iter().zip(&states) {
+            let c = crate::pk::predict_concentration(model.pk_model, &s.doses, t, &pk_p);
+            let central = if pk == two { st[0] } else { *st.last().unwrap() };
+            assert!(
+                (central - c).abs() <= 1e-10 * c.abs(),
+                "{pk} lag {lag}, t = {t}: central state {central} against concentration {c}"
+            );
+            if pk == oral && lag == 15.0 {
+                // The depot by hand: the train from its pulse on the record (the clamped phase
+                // is 0) plus the one real dose, arrived at the lag (`F = 1`).
+                let ka = 1.2_f64;
+                let by_hand = 600.0
+                    * ((-ka * t).exp() / (1.0 - (-ka * 12.0).exp())
+                        + if t >= lag { (-ka * (t - lag)).exp() } else { 0.0 });
+                assert!(
+                    (st[0] - by_hand).abs() <= 1e-10 * by_hand,
+                    "lag {lag}, t = {t}: depot state {} against {by_hand}",
+                    st[0]
+                );
+            }
+        }
+    }
 }
 
 /// #2093 review (round 2, finding 17): a subject with no observation rows (a dose-only record,
@@ -11306,6 +11899,64 @@ fn an_agq_fd_score_resolves_a_small_exponents_step() {
     assert!(rel < 1e-6, "rel {rel:e}");
 }
 
+/// #3097: a non-finite reconverged difference declines the AGQ FD score; the salvage keeps
+/// a 0 there. `CL` jumps ×2 as `BE` crosses 0, where `BE` sits, and the box pins `BE` to
+/// `±1e-310`, so its probes are usable but `(f₊ − f₋)/2e-310` overflows. The straddle: the
+/// same model in its declared box scores, a finite (steep) difference. Dies when the score
+/// stops reading the helper's `nonfinite` (it would return the silent 0), or when the
+/// salvage starts declining on it.
+#[test]
+fn an_agq_fd_score_declines_a_non_finite_difference() {
+    use crate::estimation::agq::SubjectScoreContext;
+    use crate::types::{EstimationMethod, FitOptions};
+    let model = parse_model_string(
+        "[parameters]
+  theta TVCL(0.2, 0.001, 10.0)
+  theta TVV(10.0, 0.1, 500.0)
+  theta TVKA(1.5, 0.01, 50.0)
+  theta BE(0.0, -5.0, 5.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.04
+  sigma PROP_ERR ~ 0.04
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL) * (if (BE > 0) 2 else 1)
+  V  = TVV * exp(ETA_V)
+  KA = TVKA
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+",
+    )
+    .unwrap();
+    let params = model.default_params.clone();
+    let x = pack_params(&params);
+    let k = model.theta_names.iter().position(|n| n == "BE").unwrap();
+    assert_eq!(x[k], 0.0, "fixture: BE is identity-packed at 0");
+    let times = [0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0];
+    let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let subj = Subject { id: "1".into(), ..subject(&model, dose, &times, &[0.2, -0.1]) };
+    let eta = ebe_for(&model, &subj, &params, 1e-12, true);
+    let options = FitOptions { method: EstimationMethod::Laplace, ..FitOptions::default() };
+    let declared = crate::estimation::parameterization::compute_bounds(&params);
+    let mut pinned = crate::estimation::parameterization::compute_bounds(&params);
+    (pinned.lower[k], pinned.upper[k]) = (-1e-310, 1e-310);
+    let score = |bounds, salvage: bool| {
+        let ctx = SubjectScoreContext::new(&model, &params, &x, &options, bounds, true);
+        if salvage {
+            ctx.reconverged_score(&subj, eta.as_slice())
+        } else {
+            ctx.score(&subj, eta.as_slice(), &[])
+        }
+    };
+    let wide = score(&declared, false).expect("the declared box scores");
+    assert!(wide[k].is_finite() && wide[k].abs() > 1.0, "fixture: a live jump ({})", wide[k]);
+    assert_eq!(score(&pinned, false), None, "a non-finite difference declines the score");
+    let salvaged = score(&pinned, true).expect("the salvage keeps the score");
+    assert_eq!(salvaged[k], 0.0);
+    assert!(salvaged.iter().all(|v| v.is_finite()) && salvaged.iter().any(|v| *v != 0.0));
+}
+
 /// A linear `[odes]` model whose infusion end moves with η (`D1`, `RATE=-2`).
 const ONE_CPT_D1_ODE: &str = r#"
 [parameters]
@@ -11516,8 +12167,8 @@ fn structured_reduce_is_shared_across_subjects_exactly() {
     });
 }
 
-/// A FOCE subject past the Woodbury gate (`1 + tr(LᵀSL) > 1e6`, where production factors `R̃`
-/// itself) is outside the structured kernel's form, so its passes take the recorded kernel
+/// A FOCE subject past the Woodbury gate (`1 + tr(LᵀSL) > 1e6`, where `foce_f` leaves
+/// Woodbury's form) is outside the structured kernel's form, so its passes take the recorded kernel
 /// rather than declining the subject (#2980 review). The pair straddles the gate: at the
 /// fixture's σ the subject takes the structured kernel, at a σ shrunk `1e-5`× (the trace far
 /// past `1e6`) none of its passes does — both asserted — and each Hessian matches the recorded
@@ -11570,6 +12221,93 @@ fn foce_past_the_woodbury_gate_takes_the_recorded_kernel() {
             assert!(gap < 1e-12, "{gap:.2e}");
         }
     });
+}
+
+/// `foce_f`'s inputs for `s` at `eta` (`f`, `G`, FOCE's `f(η = 0)`, the parameters) and the
+/// gate's `1 + tr S`.
+fn foce_inputs(
+    model: &CompiledModel, s: &Subject, p: &ModelParameters, eta: &[f64],
+) -> (Vec<f64>, Vec<Vec<f64>>, Vec<f64>, crate::sens::focei_kernel::ParT<f64>, f64) {
+    let (n, nn) = (s.obs_times.len(), eta.len());
+    let f = crate::pk::compute_predictions_with_tv(model, s, &p.theta, eta);
+    let hm = exact_eta_jacobian(model, s, &p.theta, eta).expect("η-Jacobian");
+    let g: Vec<Vec<f64>> = (0..n).map(|j| (0..nn).map(|k| hm[(j, k)]).collect()).collect();
+    let f0 = crate::stats::likelihood::population_variance_preds(model, s, &p.theta, nn)
+        .expect("FOCE's frozen predictions");
+    let par = crate::sens::focei_kernel::ParT::of(model, s, p);
+    let ltg = |j: usize, c: usize| (c..nn).map(|r| par.omega.chol[r][c] * g[j][r]).sum::<f64>();
+    let tr = 1.0
+        + (0..n)
+            .map(|j| {
+                let r0 = model.residual_variance_at(1, f0[j], &p.sigma.values);
+                (0..nn).map(|c| ltg(j, c).powi(2)).sum::<f64>() / r0
+            })
+            .sum::<f64>();
+    (f, g, f0, par, tr)
+}
+
+/// Past the Woodbury gate `foce_f` rotates each row into `I + S` (#2988), so the program it
+/// records grows linearly in the rows; the dense `R̃` factor it replaced records `O(nq³)`.
+/// Recorded over 2 and 20 rows of the straddle's subject at a σ shrunk `1e-5`× (gate asserted):
+/// linear growth is at most 10× (measured 9.0× on Linux x86_64: 246 and 2208 ops), the dense
+/// factor's 37× (165 and 6099).
+/// Mutation: restore `if !woodbury` for the dense factor → 20 rows record ≫ 10× the ops.
+#[test]
+fn foce_past_the_woodbury_gate_records_a_program_linear_in_the_rows() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+    use crate::sens::focei_kernel::{foce_f, foce_woodbury_ok, LikCtx};
+    let model = parse_model_string(ONE_CPT_ORAL).unwrap();
+    let mut p = moved_params(&model);
+    p.sigma.values[0] *= 1e-5;
+    let eta = [0.1, -0.05, 0.2];
+    let ops = |n: usize| {
+        let times: Vec<f64> = (1..=n).map(|j| j as f64).collect();
+        let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+        let s = subject(&model, dose, &times, &eta);
+        let (f, g, f0, par, tr) = foce_inputs(&model, &s, &p, &eta);
+        assert!(
+            !foce_woodbury_ok(tr - 1.0),
+            "the fixture is inside the gate (1 + tr S = {tr:.2e})"
+        );
+        let ctx = LikCtx::new(&model, &s, &p);
+        let k = std::cell::Cell::new(0);
+        let lift = |x: f64| {
+            k.set(k.get() + 1);
+            kj::Tr::theta(k.get() - 1, x)
+        };
+        kj::begin();
+        let v = |x: &[f64]| x.iter().map(|&x| lift(x)).collect::<Vec<_>>();
+        let (fl, el, f0l) = (v(&f), v(&eta), v(&f0));
+        let gl: Vec<Vec<kj::Tr>> = g.iter().map(|r| v(r)).collect();
+        let out = foce_f(&ctx, &fl, &gl, &el, Some(&f0l), &par.map(lift)).expect("F");
+        kj::end(Some(vec![out.reg()])).expect("records").n_ops()
+    };
+    let (few, many) = (ops(2), ops(20));
+    eprintln!("past the gate: {few} ops at 2 rows, {many} at 20");
+    assert!(many < 10 * few, "{many} ops at 20 rows against {few} at 2: not linear in the rows");
+}
+
+/// The #2988 rotation's derivative against the reconverged-FD oracle: FOCE's outer gradient on
+/// `ONE_CPT_ORAL`'s subject at a σ shrunk `2e-3`×, past the gate (asserted at the EBE).
+/// Measured on Linux x86_64 (EBE tol 1e-15, `1 + tr S` 4.3e6): θ and σ coordinates 3e-9 …
+/// 2.3e-7, the three Ω coordinates 3.0e-4, 1.3e-2, 1.3e-3. The Ω gap is the oracle's, not the
+/// rotation's: at σ × 1e-3 (EBE tol 1e-12) the dense factor this branch replaced sits at the
+/// same 4.5e-2 as the rotation. Mutation: `ld` without the factor 2 of `2 ln r_kk` → 2.7e-1.
+#[test]
+fn foce_gradient_past_the_woodbury_gate_matches_reconverged_fd() {
+    let mut model = parse_model_string(ONE_CPT_ORAL).unwrap();
+    model.default_params.sigma.values[0] *= 2e-3;
+    let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let s = subject(&model, dose, &TIMES, &[0.1, -0.05, 0.2]);
+    let p = moved_params(&model);
+    let eta = ebe_for(&model, &s, &p, 1e-12, false);
+    let tr = foce_inputs(&model, &s, &p, eta.as_slice()).4;
+    assert!(tr > 1e6, "the fixture is inside the gate (1 + tr S = {tr:.2e})");
+    ORACLE_EBE_TOL.set(1e-15);
+    let gap = parity_foce(&model, &s);
+    ORACLE_EBE_TOL.set(1e-12);
+    eprintln!("past the gate: 1 + tr S {tr:.2e}, worst gradient gap {gap:.2e}");
+    assert!(gap < 3e-2, "{gap:.2e}");
 }
 
 /// A shared kernel (`kernel_run_shared`) serves a point on the other side of a branch its
@@ -12155,5 +12893,761 @@ fn checkpointed_loop_logs_give_the_full_logs_derivatives_bit_for_bit() {
                 f64::from_bits(*b)
             );
         }
+    }
+}
+
+// ---- #1716: random-effect shape transforms ---------------------------------------------
+
+/// The worst relative gap `|a − b| / (1 + |b|)` between the adjoint gradients of `shaped`
+/// and of `twin`, the same model with every shape transform spelled out in ordinary DSL
+/// arithmetic. Both are taken at `shaped`'s EBE and parameters. One function, two jet paths:
+/// the `shape_g` kernel behind `Op::Shape` against the VM's generic `exp` / `/` / `^` / `if`.
+/// Neither is FD, so a gap above rounding is a defect in one of them. Also returns the
+/// shaped gradient, so a caller can check that the shape θ is live.
+fn shape_twin_gap(
+    shaped: &CompiledModel, twin: &CompiledModel, s: &Subject, interaction: bool,
+) -> (f64, Vec<f64>, nalgebra::DVector<f64>) {
+    let params = moved_params(shaped);
+    let x = pack_params(&params);
+    let eta = ebe_for(shaped, s, &params, 1e-12, interaction);
+    let a = subject_adjoint_packed_gradient(shaped, s, &params, &x, eta.as_slice(), interaction)
+        .expect("a shaped model is in adjoint scope");
+    let b = subject_adjoint_packed_gradient(twin, s, &params, &x, eta.as_slice(), interaction)
+        .expect("the hand-written twin is in adjoint scope");
+    assert_eq!(a.len(), b.len());
+    let mut worst = 0.0f64;
+    for (k, (ak, bk)) in a.iter().zip(&b).enumerate() {
+        assert!(ak.is_finite() && bk.is_finite(), "x[{k}] shaped={ak} twin={bk}");
+        worst = worst.max((ak - bk).abs() / (1.0 + bk.abs()));
+    }
+    (worst, a, eta)
+}
+
+/// `boxcox`, `tdist` and `johndraper` on a closed-form 2-cpt IV model, each with its own
+/// shape θ (θ₃..θ₅).
+const SHAPED_2CPT: &str = r#"
+[parameters]
+  theta TVCL(10.0, 1.0, 100.0)
+  theta TVV1(50.0, 5.0, 500.0)
+  theta TVV2(100.0, 10.0, 1000.0)
+  theta LAMBDA(0.8, -3.0, 3.0)
+  theta NU(4.0, 3.0, 100.0)
+  theta LJD(0.6, -3.0, 3.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V1 ~ 0.09
+  omega ETA_V2 ~ 0.09
+  sigma PROP_ERR ~ 0.2 (sd)
+[individual_parameters]
+  CL = TVCL * exp(boxcox(ETA_CL, LAMBDA))
+  V1 = TVV1 * exp(tdist(ETA_V1, NU))
+  V2 = TVV2 * exp(johndraper(ETA_V2, LJD))
+  Q = CL * 0.5
+[structural_model]
+  pk two_cpt_iv(cl=CL, v1=V1, q=Q, v2=V2)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"#;
+
+/// [`SHAPED_2CPT`] with each transform written out: Box-Cox as `(exp(λη) − 1)/λ`, the
+/// t-distribution's series term by term, John-Draper on its two branches.
+const SHAPED_2CPT_TWIN: &str = r#"
+[parameters]
+  theta TVCL(10.0, 1.0, 100.0)
+  theta TVV1(50.0, 5.0, 500.0)
+  theta TVV2(100.0, 10.0, 1000.0)
+  theta LAMBDA(0.8, -3.0, 3.0)
+  theta NU(4.0, 3.0, 100.0)
+  theta LJD(0.6, -3.0, 3.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V1 ~ 0.09
+  omega ETA_V2 ~ 0.09
+  sigma PROP_ERR ~ 0.2 (sd)
+[individual_parameters]
+  HCL = (exp(LAMBDA * ETA_CL) - 1) / LAMBDA
+  E2 = ETA_V1 * ETA_V1
+  HV1 = ETA_V1 * (1 + (E2 + 1) / (4 * NU) + (5 * E2 * E2 + 16 * E2 + 3) / (96 * NU * NU) + (3 * E2 * E2 * E2 + 19 * E2 * E2 + 17 * E2 - 15) / (384 * NU * NU * NU))
+  HV2 = if (ETA_V2 >= 0) ((ETA_V2 + 1)^LJD - 1) / LJD else 0 - ((1 - ETA_V2)^LJD - 1) / LJD
+  CL = TVCL * exp(HCL)
+  V1 = TVV1 * exp(HV1)
+  V2 = TVV2 * exp(HV2)
+  Q = CL * 0.5
+[structural_model]
+  pk two_cpt_iv(cl=CL, v1=V1, q=Q, v2=V2)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"#;
+
+/// #1716: the adjoint gradient through every shape transform on the closed-form engine,
+/// FOCEI and FOCE, is its hand-written twin's. Multi-dose (the 12 h dose lands on residual
+/// drug). The two subjects put the John-Draper η's EBE on opposite sides of 0, so both
+/// branches are checked, and every shape θ's gradient is asserted non-zero.
+/// Dies under: the generic VM lifting `Op::Shape` as a constant (drops its jets), or a
+/// kernel term dropped from `shape_g`'s jets but not its value.
+#[test]
+fn the_adjoint_through_shape_transforms_is_the_hand_written_ones() {
+    let shaped = parse_model_string(SHAPED_2CPT).expect("parse shaped model");
+    let twin = parse_model_string(SHAPED_2CPT_TWIN).expect("parse twin");
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let times = [1.0, 4.0, 11.0, 13.0, 16.0, 24.0, 48.0];
+    let mut jd_signs = Vec::new();
+    for eta_ref in [[0.25, -0.3, 0.4], [-0.35, 0.2, -0.3]] {
+        let s = subject(&shaped, doses.clone(), &times, &eta_ref);
+        for interaction in [true, false] {
+            let (worst, g, eta) = shape_twin_gap(&shaped, &twin, &s, interaction);
+            eprintln!("closed form, η_ref={eta_ref:?}, interaction={interaction}: {worst:.2e}");
+            assert!(worst < SHAPE_TWIN_TOL, "closed form: {worst:.2e}");
+            for (k, name) in [(3, "LAMBDA"), (4, "NU"), (5, "LJD")] {
+                assert!(g[k].abs() > 1e-6, "∂/∂{name} is live: {}", g[k]);
+            }
+            jd_signs.push(eta[2] > 0.0);
+        }
+    }
+    assert!(
+        jd_signs.contains(&true) && jd_signs.contains(&false),
+        "both John-Draper branches: {jd_signs:?}"
+    );
+}
+
+/// #1716: the IOV adjoint through shape transforms, with the occasion κ inside each
+/// transform, so `∂/∂κ` runs through `h′` too. Three occasions, a dose in each, so a later
+/// occasion starts on residual drug.
+/// Dies under: the generic VM lifting `Op::Shape` as a constant.
+#[test]
+fn the_iov_adjoint_through_shape_transforms_is_the_hand_written_ones() {
+    const IOV_SHAPED: &str = r#"
+[parameters]
+  theta TVCL(4.0, 0.1, 100.0)
+  theta TVV(30.0, 1.0, 500.0)
+  theta TVKA(1.2, 0.05, 20.0)
+  theta LAMBDA(0.8, -3.0, 3.0)
+  theta NU(5.0, 3.0, 100.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.06
+  kappa KAPPA_CL ~ 0.03
+  kappa KAPPA_V ~ 0.02
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(boxcox(ETA_CL + KAPPA_CL, LAMBDA))
+  V = TVV * exp(tdist(ETA_V + KAPPA_V, NU))
+  KA = TVKA
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+  iov_column = OCC
+"#;
+    let twin_src = IOV_SHAPED
+        .replace(
+            "  CL = TVCL * exp(boxcox(ETA_CL + KAPPA_CL, LAMBDA))",
+            "  U = ETA_CL + KAPPA_CL\n  CL = TVCL * exp((exp(LAMBDA * U) - 1) / LAMBDA)",
+        )
+        .replace(
+            "  V = TVV * exp(tdist(ETA_V + KAPPA_V, NU))",
+            "  W = ETA_V + KAPPA_V\n  E2 = W * W\n  HV = W * (1 + (E2 + 1) / (4 * NU) + (5 * E2 * E2 + 16 * E2 + 3) / (96 * NU * NU) + (3 * E2 * E2 * E2 + 19 * E2 * E2 + 17 * E2 - 15) / (384 * NU * NU * NU))\n  V = TVV * exp(HV)",
+        );
+    let shaped = parse_model_string(IOV_SHAPED).expect("parse shaped IOV");
+    let twin = parse_model_string(&twin_src).expect("parse IOV twin");
+    assert_eq!(shaped.n_kappa, 2);
+    let s = iov_subject(&shaped);
+    for interaction in [true, false] {
+        let (worst, g, _) = shape_twin_gap(&shaped, &twin, &s, interaction);
+        eprintln!("IOV, interaction={interaction}: {worst:.2e}");
+        assert!(worst < SHAPE_TWIN_TOL, "IOV: {worst:.2e}");
+        for (k, name) in [(3, "LAMBDA"), (4, "NU")] {
+            assert!(g[k].abs() > 1e-6, "∂/∂{name} is live: {}", g[k]);
+        }
+    }
+}
+
+/// #1716: the ODE engine's adjoint through shape transforms (Box-Cox and John-Draper).
+/// Multi-dose, the 12 h dose on residual drug.
+/// Dies under: the generic VM lifting `Op::Shape` as a constant.
+#[test]
+fn the_ode_adjoint_through_shape_transforms_is_the_hand_written_ones() {
+    const ODE_SHAPED: &str = r#"
+[parameters]
+  theta TVCL(0.2, 0.001, 10.0)
+  theta TVV(10.0, 0.1, 500.0)
+  theta LAMBDA(0.8, -3.0, 3.0)
+  theta LJD(0.6, -3.0, 3.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V  ~ 0.04
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(boxcox(ETA_CL, LAMBDA))
+  V  = TVV * exp(johndraper(ETA_V, LJD))
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+[odes]
+  d/dt(central) = -(CL/V) * central
+[scaling]
+  obs_scale = V
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"#;
+    let twin_src = ODE_SHAPED
+        .replace(
+            "  CL = TVCL * exp(boxcox(ETA_CL, LAMBDA))",
+            "  CL = TVCL * exp((exp(LAMBDA * ETA_CL) - 1) / LAMBDA)",
+        )
+        .replace(
+            "  V  = TVV * exp(johndraper(ETA_V, LJD))",
+            "  HV = if (ETA_V >= 0) ((ETA_V + 1)^LJD - 1) / LJD else 0 - ((1 - ETA_V)^LJD - 1) / LJD\n  V  = TVV * exp(HV)",
+        );
+    let shaped = tight(parse_model_string(ODE_SHAPED).expect("parse shaped ODE"));
+    let twin = tight(parse_model_string(&twin_src).expect("parse ODE twin"));
+    assert!(shaped.ode_spec.is_some(), "the ODE engine");
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let times = [0.5, 2.0, 6.0, 11.5, 12.5, 16.0, 24.0];
+    for eta_ref in [[0.25, -0.3], [-0.35, 0.2]] {
+        let s = subject(&shaped, doses.clone(), &times, &eta_ref);
+        let (worst, g, _) = shape_twin_gap(&shaped, &twin, &s, true);
+        eprintln!("ODE, η_ref={eta_ref:?}: {worst:.2e}");
+        assert!(worst < SHAPE_TWIN_TOL, "ODE: {worst:.2e}");
+        for (k, name) in [(2, "LAMBDA"), (3, "LJD")] {
+            assert!(g[k].abs() > 1e-6, "∂/∂{name} is live: {}", g[k]);
+        }
+    }
+}
+
+/// #1716: the plan through Box-Cox at λ = 0 exactly, where the closed form `expm1(λη)/λ` is
+/// `0/0` and the transform is `η·exprel(0)`, and at λ = −2.5 with η̂ < 0 on
+/// `exprel`'s closed-form side (`|λη| > 2`) — against reconverged FD of the objective, which
+/// shares no derivative code with the plan. The twins above sit at `|λη| ≲ 0.3`.
+#[test]
+fn box_cox_through_lambda_zero_matches_reconverged_fd() {
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let times = [1.0, 4.0, 11.0, 13.0, 16.0, 24.0, 48.0];
+    for (lambda, eta_ref) in [(0.0, [0.25, -0.3, 0.4]), (-2.5, [-1.2, -0.3, 0.4])] {
+        let src = SHAPED_2CPT
+            .replace("theta LAMBDA(0.8, -3.0, 3.0)", &format!("theta LAMBDA({lambda}, -3.0, 3.0)"));
+        let model = parse_model_string(&src).expect("parse shaped model");
+        let s = subject(&model, doses.clone(), &times, &eta_ref);
+        // The point the oracle differentiates at: `moved_params`' λ and the EBE there.
+        let params = moved_params(&model);
+        let eta = ebe_for(&model, &s, &params, 1e-12, true);
+        let z = params.theta[3] * eta[0];
+        assert!(if lambda == 0.0 { z == 0.0 } else { z > 2.0 }, "λη̂ = {z}");
+        let worst = fd_oracle(&model, &s, true);
+        eprintln!("λ = {lambda}: λη̂ = {z:.3}, worst {worst:.2e}");
+        // Measured worst 2.05e-9 (λ = 0) and 1.06e-9 (λ = −2.5, λη̂ = 2.51), the Richardson FD
+        // noise floor; ~25× headroom for the FD oracle's platform drift. (At λ = +2.5 the same
+        // fixture leaves the adjoint's scope, and so does its hand-written twin: CL is ~130× its
+        // typical value and the predictions collapse.)
+        assert!(worst < 5e-8, "λ = {lambda}: worst relative difference {worst:.2e}");
+    }
+}
+
+/// Measured worst 9.5e-15 over the ten cases above (closed form, IOV and ODE; FOCEI and
+/// FOCE): rounding, since neither side is FD. About 10× headroom.
+const SHAPE_TWIN_TOL: f64 = 1e-13;
+
+/// The #3234 model (`m4b_iov.ferx`: 2-cpt transit, IOV on `CL`, `[covariate_model]` on `CL` and
+/// `V1`) with its parameters at a point the slow `TVMTT(8)` fit reached, and subject 136 of the
+/// tutorial's data (100 mg BID over two occasions, four observations). `η̂` sits within a polish
+/// step of the walk/twin switch: the router says Walk at `η̂` and Twin a polish step away.
+fn walk_twin_switch_fixture(
+    omega_mtt: f64, fit_options: &str,
+) -> (CompiledModel, Subject, Vec<f64>) {
+    use std::io::Write;
+    let model = parse_model_string(&format!(
+        r#"
+[parameters]
+  theta TVCL(4, 0.1, 100)
+  theta TVV1(40, 1, 1000)
+  theta TVQ(8, 0.1, 200)
+  theta TVV2(80, 1, 2000)
+  theta TVMTT(8, 0.05, 24)
+  theta TVNTR(3, 0.5, 30)
+  block_omega (ETA_CL, ETA_V1) = [0.1, 0.02, 0.1]
+  omega ETA_MTT ~ {omega_mtt}
+  kappa KAPPA_CL ~ 0.02
+  sigma PROP ~ 0.2 (sd)
+  sigma ADD  ~ 0.1 (sd)
+[covariates]
+  WT   continuous
+  CRCL continuous
+  AGE  continuous
+  SEX  categorical(levels = [0, 1])
+[individual_parameters]
+  CL  = TVCL * exp(ETA_CL + KAPPA_CL)
+  V1  = TVV1 * exp(ETA_V1)
+  Q   = TVQ
+  V2  = TVV2
+  MTT = TVMTT * exp(ETA_MTT)
+  NTR = TVNTR
+[covariate_model]
+  CL ~ WT   power(center = 70)
+  CL ~ CRCL power(center = 100)
+  CL ~ SEX  categorical(ref = 0)
+  V1 ~ WT   power(center = 70)
+[structural_model]
+  pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)
+[error_model]
+  DV ~ combined(PROP, ADD)
+[fit_options]
+  method = focei
+  bloq_method = m3
+  iov_column = OCC
+{fit_options}"#
+    ))
+    .expect("the #3234 model parses");
+    let csv = "ID,TIME,DV,AMT,CMT,EVID,MDV,ADDL,II,CENS,OCC,STUDY,WT,CRCL,SEX,AGE,DDOSE\n\
+               136,0,0,100,1,1,1,69,12,0,1,2,54,47,1,28,100\n\
+               136,674,4.287,0,2,0,0,0,0,0,1,2,54,47,1,28,100\n\
+               136,680,3.384,0,2,0,0,0,0,0,1,2,54,47,1,28,100\n\
+               136,840,0,100,1,1,1,41,12,0,2,2,54,47,1,28,100\n\
+               136,1322,3.864,0,2,0,0,0,0,0,2,2,54,47,1,28,100\n\
+               136,1328,4.654,0,2,0,0,0,0,0,2,2,54,47,1,28,100\n";
+    let mut f = tempfile::NamedTempFile::new().expect("tmp");
+    f.write_all(csv.as_bytes()).expect("write");
+    let (pop, _) = crate::api::read_population_for(
+        &model,
+        &None,
+        f.path().to_str().expect("path"),
+        None,
+        Some("OCC"),
+        None,
+        &[],
+    )
+    .expect("subject 136 reads");
+    let subject = pop.subjects.into_iter().next().expect("one subject");
+    // [η_CL, η_V1, η_MTT, κ_1, κ_2] at the point.
+    let eta_hat = vec![
+        -0.49135785086337447,
+        -0.1064654718063891,
+        0.9101016693447748,
+        -0.011861020045522393,
+        -0.07242956642911784,
+    ];
+    (model, subject, eta_hat)
+}
+
+/// The tight integrator tolerances of [`tight`], as `[fit_options]` lines.
+const TIGHT_FIT_OPTIONS: &str = "  ode_reltol = 1e-10\n  ode_abstol = 1e-12\n";
+
+/// The fixture's θ: `[TVCL, TVV1, TVQ, TVV2, TVMTT, TVNTR, CL~WT, CL~CRCL, CL~SEX_1, V1~WT]`.
+const SWITCH_THETA: [f64; 10] = [
+    5.65705642155048,
+    44.04790369545317,
+    12.944176502373683,
+    111.0258751425808,
+    3.263504655201477,
+    2.9747342315756216,
+    0.13182342383918086,
+    0.4339458411285692,
+    -0.11134099733113881,
+    0.06233633426315249,
+];
+
+/// T1 (#3234 fix A): a polish step that crosses the walk/twin switch records on the engine its
+/// own point routes to. At [`walk_twin_switch_fixture`]'s point with `ω_MTT = 3`, `η̂` routes to
+/// the walk and the mode it polishes to routes to the twin (the straddle, asserted), and the
+/// gradient is served. Engine: the plan, walk-recorded at `η̂`, twin-recorded at the mode.
+/// Mutation: record every attempt on the engine `scope` resolved at `η̂` (`sc.model`) → the
+/// walk is recorded at a twin point → `None`.
+#[test]
+fn a_polish_across_the_walk_twin_switch_records_on_the_engine_of_its_point() {
+    let (model, subject, eta_hat) = walk_twin_switch_fixture(3.0, "");
+    let mut params = model.default_params.clone();
+    params.theta = SWITCH_THETA.to_vec();
+    let x = pack_params(&params);
+    let twin_at = |e: &[f64]| {
+        let eff = crate::pk::effective_model_for_eval_iov(&model, &subject, &params.theta, e);
+        !std::ptr::eq(eff, &model)
+    };
+    let pt = PackedPoint::new(&params, &x).expect("packed point");
+    let mut out = ModeOut::default();
+    let g = subject_adjoint_gradient_and_mode_at(
+        &model,
+        &subject,
+        &pt,
+        &eta_hat,
+        Objective::Focei,
+        &mut out,
+    );
+    let g = g.expect("the polish across the switch is served");
+    let polished = out.eta_polished.clone().expect("η̂ is off the mode: the pass polishes");
+    assert!(!twin_at(&eta_hat), "the straddle: η̂ routes to the walk");
+    assert!(twin_at(&polished), "the straddle: the polished mode routes to the twin");
+    assert!(g.iter().all(|v| v.is_finite()), "{g:?}");
+    // The reference: a fresh pass handed the polished mode itself, which `scope` resolves to
+    // the twin with no polish. A polish that recorded on the wrong engine, `pop_model` or
+    // width would differ from it.
+    let mut fresh = ModeOut::default();
+    let reference = subject_adjoint_gradient_and_mode_at(
+        &model,
+        &subject,
+        &pt,
+        &polished,
+        Objective::Focei,
+        &mut fresh,
+    )
+    .expect("served at the mode");
+    let worst = g
+        .iter()
+        .zip(&reference)
+        .map(|(a, b)| {
+            assert!(b.is_finite());
+            (a - b).abs() / (1.0 + b.abs())
+        })
+        .fold(0.0, f64::max); // nan-ok: both sides asserted finite
+
+    // Measured 0 (macOS): the same η on the same engine, so the same arithmetic.
+    eprintln!("#3234 T1: polished vs fresh-at-mode gradient, worst rel {worst:.3e}");
+    assert_eq!(worst, 0.0, "polished vs fresh at the mode");
+}
+
+/// T3 (#3234): the outer pass at [`walk_twin_switch_fixture`]'s crossing condemns nothing, so
+/// the IOV inner search after it takes the exact gradient at every step (on main the failed
+/// walk recording marked the subject bad, and every later inner step was FD). The outer result
+/// is not asserted (T1 owns it), so this reaches its own assertion under its own mutation.
+/// Either fix keeps it exact (A records on the twin; B makes a walk recording at a twin point
+/// the point's failure), so it dies only with **both** reverted: the subject-level outcome, not
+/// a gate of its own. With A in place no known production input reaches B (the polish was the
+/// one caller recording off its resolved point), so B is defensive; T2 pins it directly.
+/// Engine: the plan (walk and twin).
+#[test]
+fn the_inner_search_stays_exact_after_an_outer_pass_across_the_switch() {
+    let (model, subject, eta_hat) = walk_twin_switch_fixture(3.0, "");
+    let mut params = model.default_params.clone();
+    params.theta = SWITCH_THETA.to_vec();
+    let x = pack_params(&params);
+    let _ = subject_adjoint_packed_gradient(&model, &subject, &params, &x, &eta_hat, true);
+    use crate::estimation::inner_optimizer::{find_ebe_for_stage, IOV_AGRAD_ROUTE};
+    let stage = crate::types::FitOptions {
+        method: crate::types::EstimationMethod::FoceI,
+        interaction: true,
+        ..crate::types::FitOptions::default()
+    };
+    IOV_AGRAD_ROUTE.with(|c| c.set((0, 0)));
+    let ebe = find_ebe_for_stage(&model, &subject, &params, 200, 1e-8, None, None, 0, &stage);
+    let (analytic, fd) = IOV_AGRAD_ROUTE.with(|c| c.get());
+    assert!(ebe.nll.is_finite(), "inner nll {}", ebe.nll);
+    assert!(analytic >= 3, "{analytic} analytic inner steps");
+    assert_eq!(fd, 0, "{fd} inner steps fell back to FD");
+}
+
+/// T4 (#3234): dual-vs-FD parity of the outer FOCEI gradient on each side of the walk/twin
+/// switch, at [`walk_twin_switch_fixture`]'s θ and `ω_MTT = 0.1`: as fitted (`TVMTT = 3.26`) the
+/// EBE routes to the walk; with `TVMTT = 12` (past the switch, `MTT ≈ 8.25` at this subject's
+/// disposition) to the twin, each asserted at the oracle's own EBE. (A wide `ω_MTT` gives a
+/// twin-side mode too, but the oracle's cold search finds the walk-side one.) The oracle is the
+/// reconverged central difference on the tight-tolerance model. Engine: the plan, walk-recorded on one side and twin-recorded on the
+/// other. Needs #3243 (one covariate model on the twin): before it, the twin side's objective
+/// was not the walk's, and its parity was of another function.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn outer_gradient_matches_reconverged_fd_on_each_side_of_the_walk_twin_switch() {
+    // Measured on Linux (slow-tests run 46185291090): walk 1.75e-11, twin 3.54e-9 (macOS
+    // 1.65e-11, 3.97e-9); about 5.7x headroom over Linux. Both sides at
+    // the tight tolerances, set in `[fit_options]` so the twin (parsed from the model's emitted
+    // source) gets them too: `tight` sets the parsed model's options only, and at the twin's
+    // default tolerances the gap was 1.15e-3 against a default oracle and 4.27e-4 against a
+    // tight one, the integrator's error, not the derivative's.
+    for (tvmtt, twin_side, bound) in [(SWITCH_THETA[4], false, 1e-10), (12.0, true, 2e-8)] {
+        let (model, subject, _) = walk_twin_switch_fixture(0.1, TIGHT_FIT_OPTIONS);
+        let oracle = walk_twin_switch_fixture(0.1, TIGHT_FIT_OPTIONS).0;
+        let mut params = model.default_params.clone();
+        params.theta = SWITCH_THETA.to_vec();
+        params.theta[4] = tvmtt;
+        let (worst, eta) = fd_oracle_at(&model, &oracle, &subject, &params, true);
+        let eff = crate::pk::effective_model_for_eval_iov(
+            &model,
+            &subject,
+            &params.theta,
+            eta.as_slice(),
+        );
+        assert_eq!(!std::ptr::eq(eff, &model), twin_side, "TVMTT = {tvmtt}: η̂ {eta:?}");
+        eprintln!("#3234 T4 TVMTT = {tvmtt} (twin side {twin_side}): worst {worst:.2e}");
+        assert!(worst < bound, "TVMTT = {tvmtt}: {worst:.2e}");
+    }
+}
+
+/// #3234 (crossing parity): the gradient a polish serves after crossing the walk/twin switch,
+/// against the reconverged-FD oracle at the mode it reached. T1 shows it equals a fresh pass
+/// at that mode, and T4 checks a fresh twin pass against FD at another point
+/// (`TVMTT = 12`); this checks the crossing's own mode. At [`walk_twin_switch_fixture`]'s point with `ω_MTT = 3` the inner
+/// objective has two modes, the walk-side one a cold search finds and the twin-side one the
+/// polish reaches, so every re-solve starts at the polished η and must stay on the twin
+/// (`ORACLE_EBE_START`). Engine: the plan, walk at `η̂`, twin at the mode and at every oracle
+/// point, tight tolerances. Mutations: drop the start -> the oracle differences the walk-side
+/// objective, worst gap 0.63 (macOS); the shared step 1e-3 -> x[17] reads 2.07e-4.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn a_polished_gradient_across_the_switch_matches_reconverged_fd_at_its_mode() {
+    let (model, subject, eta_hat) = walk_twin_switch_fixture(3.0, TIGHT_FIT_OPTIONS);
+    let mut params = model.default_params.clone();
+    params.theta = SWITCH_THETA.to_vec();
+    let x = pack_params(&params);
+    let walks = |e: &[f64]| {
+        let eff = crate::pk::effective_model_for_eval_iov(&model, &subject, &params.theta, e);
+        std::ptr::eq(eff, &model)
+    };
+    let pt = PackedPoint::new(&params, &x).expect("packed point");
+    let mut out = ModeOut::default();
+    let g = subject_adjoint_gradient_and_mode_at(
+        &model,
+        &subject,
+        &pt,
+        &eta_hat,
+        Objective::Focei,
+        &mut out,
+    )
+    .expect("the polish across the switch is served");
+    let polished = out.eta_polished.expect("η̂ is off the mode: the pass polishes");
+    assert!(walks(&eta_hat) && !walks(&polished), "the straddle: {polished:?}");
+    ORACLE_EBE_START.with(|c| *c.borrow_mut() = Some(polished));
+    // Step 3e-3, not the shared 1e-3: started at its previous mode, the IOV inner search does
+    // not complete a move of about 7e-6. Along `log σ_ADD` (x[17]) the mode moves 7.07e-6 per
+    // 1e-3, and at h = 1e-3 each re-solve stops about 1.1e-7 (in η) short of the mode a start
+    // 1e-3 off it reaches, at inner tolerance 1e-12 and 1e-15 alike. FOCEI's objective is not
+    // stationary in η, so the shortfall enters it at first order: this Richardson FD read
+    // 3.125e-3 on x[17] (plain central differences 3.18e-3 at h = 1e-3, −4.9e-4 at 1e-4)
+    // against the adjoint's 3.33314e-3. At 3e-3 the move is 2.1e-5 and is completed: the FD
+    // reads 3.33317e-3 (3.33341e-3 at 1e-2). The offset start instead fixes x[17] at h = 1e-3
+    // but leaves 6.6e-7 on x[12].
+    let worst = fd_gap(&model, &subject, &params, &g, true, 3e-3);
+    ORACLE_EBE_START.with(|c| *c.borrow_mut() = None);
+    eprintln!("#3234 crossing: polished gradient vs reconverged FD at its mode, worst {worst:.2e}");
+    // Measured worst over the 19 packed coordinates (ci-test profile): 1.48e-8 macOS arm64,
+    // 1.34e-8 Linux aarch64. About 10x headroom.
+    assert!(worst < 1.5e-7, "{worst:.2e}");
+}
+
+/// #3233: an IOV subject with doses at two occasions and count rows but no PK rows gets the
+/// exact outer gradient. Before, `find_ebe` took the η-only search (its `subject.occasions`
+/// is empty), returned no κ̂, and the stacked point `ebe_for` hands the adjoint was
+/// η-wide: `fd_oracle`'s `subject_adjoint_packed_gradient` declined and its `expect` panics.
+#[cfg(feature = "survival")]
+#[test]
+fn a_dose_only_iov_count_subject_gets_the_exact_outer_gradient() {
+    let model = parse_model_string(
+        "[parameters]\n  theta TVCL(0.2, 0.001, 10.0)\n  theta TVV(10.0, 0.1, 500.0)\n\
+         theta TVKA(1.5, 0.01, 50.0)\n  theta BASE(3.0, 0.1, 50.0)\n\
+         omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.04\n  omega ETA_BASE ~ 0.2\n\
+         kappa KAPPA_CL ~ 0.01\n  sigma PROP_ERR ~ 0.2 (sd)\n\
+         [individual_parameters]\n  CL = TVCL * exp(ETA_CL + KAPPA_CL)\n\
+         V = TVV * exp(ETA_V)\n  KA = TVKA\n\
+         [structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\
+         [count_model]\n  cmt = 4\n  type = poisson\n  log_lambda = log(BASE) + ETA_BASE\n\
+         [error_model]\n  DV ~ proportional(PROP_ERR)\n\
+         [fit_options]\n  iov_column = OCC\n",
+    )
+    .expect("parse");
+    let count = |time: f64, count: u32| crate::types::ObsRecord::Count {
+        time,
+        raw_time: time,
+        count,
+        cmt: 4,
+    };
+    let s = Subject {
+        id: "dose_only".into(),
+        doses: vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(120.0, 100.0, 1, 0.0, false, 0.0),
+        ],
+        dose_occasions: vec![1, 2],
+        obs_records: vec![count(24.0, 2), count(72.0, 5), count(144.0, 4)],
+        ..Default::default()
+    };
+    assert!(s.obs_times.is_empty() && s.occasions.is_empty(), "fixture: no PK rows");
+    assert_eq!(crate::stats::stacked_layout::group_count(&s), 2, "fixture");
+    for interaction in [true, false] {
+        let worst = fd_oracle(&model, &s, interaction);
+        eprintln!("dose-only IOV count subject, interaction={interaction}: worst {worst:.2e}");
+        // Measured worst 1.18e-12 on Linux x86_64 and macOS arm64 alike, both interactions:
+        // the FD noise on the two Ω axes the count rows never read. About 10× headroom.
+        assert!(worst < 1e-11, "interaction={interaction}: worst {worst:.2e}");
+    }
+}
+
+// ---- an IOV subject with no observation labels reads κ = 0 everywhere (#3271) ----------
+
+/// [`tv_v_scale_subject`]'s design with `WT` fixed, doses labelled `0, 1, 2` (an occasion-0
+/// group exists) and **no** observation labels, observed at its own prediction, perturbed.
+fn unlabelled_obs_subject(model: &CompiledModel) -> Subject {
+    let times = [1.0, 4.0, 10.0, 13.0, 16.0, 22.0, 25.0, 28.0, 34.0];
+    let doses = (0..3).map(|i| DoseEvent::new(12.0 * i as f64, 100.0, 1, 0.0, false, 0.0));
+    let mut s = subject_shell(doses.collect(), &times);
+    s.covariates = HashMap::from([("WT".to_string(), 60.0)]);
+    s.dose_occasions = vec![0, 1, 2];
+    s.occasions.clear();
+    let preds = crate::pk::predict_iov(
+        model,
+        &s,
+        &model.default_params.theta,
+        &[0.1, -0.05],
+        &unlabelled_obs_kappas(),
+    );
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.12 * (1.7 * j as f64).sin())).collect();
+    s
+}
+
+fn unlabelled_obs_kappas() -> Vec<Vec<f64>> {
+    vec![vec![0.1, -0.05], vec![-0.08, 0.04], vec![0.05, 0.06]]
+}
+
+/// #3271: an unlabelled observation of an IOV subject gets κ = 0 in its structural
+/// parameters and its `[scaling]` divisor, on the closed form and the ODE engine: its
+/// prediction equals the same subject's with every observation labelled by a fresh
+/// occasion whose κ is zero. `V` carries `KAPPA_V`, so `obs_scale = V·WT/700` reads κ.
+///
+/// Regression: `fill_iov_record_params` / `fill_iov_record_table` mapping an unlabelled
+/// observation to occasion 0 gave it occasion 0's κ in its structure only.
+#[test]
+fn unlabelled_iov_observations_read_kappa_zero_on_both_engines() {
+    for ode in [false, true] {
+        let model = parse_model_string(&tv_v_scale_src(ode, true)).unwrap();
+        assert_eq!(model.ode_spec.is_some(), ode);
+        let s = unlabelled_obs_subject(&model);
+        let theta = &model.default_params.theta;
+        let kappas = unlabelled_obs_kappas();
+        let got = crate::pk::predict_iov(&model, &s, theta, &[0.1, -0.05], &kappas);
+        let mut labelled = s.clone();
+        labelled.occasions = vec![9; s.obs_times.len()];
+        let layout = crate::stats::stacked_layout::StackedLayout::of(&model, &labelled);
+        // Observation groups come first (`iov_occasion_groups`), then dose-only ones.
+        assert_eq!(layout.group_of(9), Some(0), "label 9 is the first group");
+        assert_eq!(layout.group_of(2), Some(3));
+        let k4: Vec<Vec<f64>> =
+            std::iter::once(vec![0.0, 0.0]).chain(kappas.iter().cloned()).collect();
+        let want = crate::pk::predict_iov(&model, &labelled, theta, &[0.1, -0.05], &k4);
+        // The straddle: occasion 0's κ moves the prediction, so reading it is visible.
+        let mut occ0 = labelled.clone();
+        occ0.occasions = vec![0; s.obs_times.len()];
+        let wrong = crate::pk::predict_iov(&model, &occ0, theta, &[0.1, -0.05], &kappas);
+        assert!(wrong.iter().zip(&want).all(|(a, b)| (a - b).abs() > 1e-3 * b.abs()));
+        // The closed form's cached-schedule path reads the record table
+        // (`fill_iov_record_table`) instead of per-record copies.
+        let mut paths = vec![got];
+        if !ode {
+            let schedule = crate::estimation::inner_optimizer::cacheable_schedule_iov(&model, &s)
+                .expect("the closed-form subject has a cacheable schedule");
+            let own = crate::stats::stacked_layout::StackedLayout::of(&model, &s);
+            paths.push(crate::pk::predict_iov_in(
+                &model,
+                &s,
+                &own,
+                theta,
+                &[0.1, -0.05],
+                &kappas,
+                &mut crate::pk::EventPkParams::default(),
+                Some(&schedule),
+            ));
+        }
+        assert_eq!(want.len(), s.obs_times.len());
+        assert!(paths.iter().all(|p| p.len() == want.len()), "every path predicts each obs");
+        for (j, (g, w)) in paths.iter().flatten().zip(want.iter().cycle()).enumerate() {
+            assert!(
+                g.is_finite() && (g - w).abs() <= 1e-12 * w.abs(),
+                "ode={ode} j={j}: {g} vs {w}"
+            );
+        }
+    }
+}
+
+/// #3271: the closed-form event recorder's plan of that subject (`record_analytic_events`,
+/// through `record_pk_inputs`) agrees with the reconverged FD of the value path.
+///
+/// Regression: `record_pk_inputs` mapping an unlabelled observation to occasion 0 gave the
+/// plan occasion 0's κ in the structure and scale the value path takes at κ = 0.
+#[test]
+fn unlabelled_iov_observations_match_reconverged_fd_on_the_closed_form() {
+    let model = parse_model_string(&tv_v_scale_src(false, true)).unwrap();
+    assert!(model.ode_spec.is_none());
+    let s = unlabelled_obs_subject(&model);
+    let worst = fd_oracle(&model, &s, true);
+    println!("#3271 closed form: adjoint vs reconverged FD {worst:.2e}");
+    // Measured 5.6e-12 on Linux aarch64 (glibc 2.41) and macOS arm64, the Richardson floor;
+    // ~10x headroom.
+    assert!(worst < 6e-11, "closed form: {worst:.2e}");
+}
+
+/// #3271: the ODE IOV recorder (`record_ode_iov`) declines that subject — `seed_iov_events`
+/// seeds only labelled observations — so its gradient is FD of the κ = 0 value path, which
+/// [`unlabelled_iov_observations_read_kappa_zero_on_both_engines`] pins. A plan that took it
+/// would need its own parity cell here.
+#[test]
+fn ode_iov_recorder_declines_an_unlabelled_observation_subject() {
+    let model = tight(parse_model_string(&tv_v_scale_src(true, true)).unwrap());
+    let s = unlabelled_obs_subject(&model);
+    let p = model.default_params.clone();
+    let stacked = ebe_for(&model, &s, &p, 1e-11, true);
+    let x = pack_params(&p);
+    let adj = subject_adjoint_packed_gradient(&model, &s, &p, &x, stacked.as_slice(), true);
+    assert!(adj.is_none(), "the ODE IOV plan must decline the unlabelled subject");
+    // The negative: the same subject with its observations labelled is served.
+    let mut labelled = s.clone();
+    labelled.occasions = vec![0, 0, 0, 1, 1, 1, 2, 2, 2];
+    let stacked = ebe_for(&model, &labelled, &p, 1e-11, true);
+    let adj = subject_adjoint_packed_gradient(&model, &labelled, &p, &x, stacked.as_slice(), true);
+    assert!(adj.is_some(), "the labelled subject must be served");
+}
+
+/// A Hill term below 1 on a state that is exactly zero when the oral dose lands (#3158).
+const HILL_ZERO_BASE: &str = r#"
+[parameters]
+  theta TVCL(5.0, 0.1, 50.0)
+  theta TVV(50.0, 5.0, 500.0)
+  theta TVKA(1.0, 0.05, 20.0)
+  theta TVKE0(0.3, 0.01, 5.0)
+  theta TVEC50(0.5, 0.01, 100.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V  ~ 0.09
+  sigma ADD_ERR ~ 0.05 (sd)
+[individual_parameters]
+  CL   = TVCL * exp(ETA_CL)
+  V    = TVV  * exp(ETA_V)
+  KA   = TVKA
+  KE0  = TVKE0
+  EC50 = TVEC50
+[structural_model]
+  ode(obs_cmt=effect, states=[depot, central, effect])
+[odes]
+  d/dt(depot)   = -KA * depot
+  d/dt(central) =  KA * depot - CL/V * central
+  d/dt(effect)  =  KE0 * ((central/V)^0.56 / (EC50^0.56 + (central/V)^0.56) - effect)
+[scaling]
+  y = effect
+[error_model]
+  DV ~ additive(ADD_ERR)
+"#;
+
+/// The adjoint gradient of the zero-base Hill model (#3158) against the reconverged-FD oracle,
+/// on the Rosenbrock path (whose `J` holds the zero-base `Powf` slope and whose reverse pass
+/// differentiates it) and on `rk45` (whose stages reach the zero base through the value path's
+/// reverse rule alone). The forward value at the zero base is the objective the oracle
+/// differences, so this pins the zero-slope convention of `rhs_ir::powf_base_slope` and the
+/// recorded `Flat::Pow` tangent against the value path: with the literal `y·0^(y−1)` in either
+/// one, the adjoint goes non-finite and declines the subject, so the oracle's in-scope
+/// expectation fails (checked by mutation on each side). Two doses, so the second dose's
+/// incoming side is live. Measured worst (macOS): 6.7e-9 `rodas5p`, 5.0e-9 `rk45`; ~10×
+/// headroom.
+#[test]
+fn adjoint_matches_reconverged_fd_on_a_hill_power_at_a_zero_base() {
+    use crate::ode::solver::OdeMethod;
+    for method in [OdeMethod::Rodas5P, OdeMethod::Rk45] {
+        let mut model = tight(parse_model_string(HILL_ZERO_BASE).unwrap());
+        model.ode_spec.as_mut().unwrap().solver_opts.method = method;
+        let doses = vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+        ];
+        let s = subject(&model, doses, &TIMES, &[0.1, -0.05]);
+        let worst = parity(&model, &s);
+        eprintln!("{method:?}: worst relative difference {worst:.2e}");
+        assert!(worst < 7e-8, "{method:?}: worst relative difference {worst:.2e}");
     }
 }

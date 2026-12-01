@@ -1082,7 +1082,8 @@ fn read_nonmem_csv_impl(
         // `population_warnings` (not printed) per the warning convention —
         // they surface via `FitResult.warnings`.
         let has_doses = !subject.doses.is_empty();
-        let has_obs = !subject.observations.is_empty();
+        // Scored rows: Gaussian observations and endpoint records (binary, TTE, count, state).
+        let has_obs = subject.n_scored_rows() > 0;
         let excluded_doses = subj_excl.n_dose_excluded > 0;
         let excluded_obs = subj_excl.n_obs_excluded > 0;
 
@@ -1100,11 +1101,12 @@ fn read_nonmem_csv_impl(
         }
 
         // Drop a subject as "excluded by data selection" only when the filter
-        // removed at least one of its records and left it empty; subjects empty
-        // for other reasons (only EVID=2/3) are kept as before.
+        // removed at least one of its records and left it empty (no doses, no
+        // observations, no endpoint records, #3148); subjects empty for other
+        // reasons (only EVID=2/3) are kept as before.
         let had_exclusions =
             subj_excl.n_obs_excluded + subj_excl.n_dose_excluded + subj_excl.n_other_excluded > 0;
-        if had_exclusions && subject.doses.is_empty() && subject.observations.is_empty() {
+        if had_exclusions && subject.doses.is_empty() && !has_obs {
             // Subject entirely excluded by the filter — do not add to the list.
             excl_summary.excluded_subject_ids.push(id.clone());
             continue;
@@ -2126,19 +2128,27 @@ fn take_tte_pending(pending: &mut Vec<(usize, (f64, f64))>, cmt: usize) -> Optio
     Some(pending.remove(i).1)
 }
 
-/// What the `TENTRY > TIME` warning says about the TTE row it leaves unscored (rather than
-/// an invalid NLL). Such a row is a record of the PK model only after another record: the
-/// `has_record` test that decides its `push_pk_only!` decides this clause too (#2943 r2).
-/// A function, not an inline `if`, so the gated block holds no comment or brace-only line
-/// that the non-`survival` coverage build reads as missed (#293).
+/// The `TENTRY > TIME` warning for the TTE row it leaves unscored (rather than an invalid
+/// NLL). Emitted after the subject is read, since whether the row stays a record of the PK
+/// model turns on `has_record`: whether the subject has a record other than endpoint rows,
+/// the same test that keeps or drops its pk-only record (#2943 r2, #3095). A function, not
+/// an inline block, so the gated code holds no comment or brace-only line that the
+/// non-`survival` coverage build reads as missed (#293).
 #[cfg(feature = "survival")]
-fn tentry_record_clause(has_record: bool) -> &'static str {
-    if has_record {
+fn tentry_after_event_warning(
+    id: &str, (entry, time, cmt): (f64, f64, usize), has_record: bool,
+) -> String {
+    let clause = if has_record {
         "stays a record of the PK model, as in NONMEM"
     } else {
-        "is not a record of the PK model either, since it comes before every other record of \
-         the subject"
-    }
+        "is not a record of the PK model either, since the subject has no record other than \
+         endpoint rows"
+    };
+    format!(
+        "Subject {id}: TENTRY={entry} > TIME={time} on CMT={cmt} — entry time after the \
+         event/censoring time yields a negative effective cumulative hazard; the row is not \
+         scored and {clause}"
+    )
 }
 
 fn parse_subject(
@@ -2312,6 +2322,13 @@ fn parse_subject(
     let mut pk_only_times: Vec<f64> = Vec::new();
     let mut pk_only_covariates: Vec<HashMap<String, f64>> = Vec::new();
     let mut pk_only_occasions: Vec<u32> = Vec::new();
+    // How many of the pk-only records are endpoint rows (#3095): the post-pass after the
+    // row loop drops them when the subject has no other record.
+    let mut endpoint_pk_only: usize = 0;
+    // `(TENTRY, TIME, CMT)` of each TTE row left unscored for `TENTRY > TIME`, warned about
+    // once the post-pass knows whether the row stays a record.
+    #[cfg(feature = "survival")]
+    let mut tentry_after_event: Vec<(f64, f64, usize)> = Vec::new();
     // EVID=3 (reset) and EVID=4 (reset + dose) rows. Both zero every
     // compartment amount at `time`; EVID=4 additionally records a dose
     // (handled in the `evid == 1 || evid == 4` arm below).
@@ -2769,19 +2786,17 @@ fn parse_subject(
             }
             // NONMEM has no endpoint kinds: an endpoint row, or one skipped for its missing DV
             // as MDV=1, is a record whose `$PK` runs and whose snapshot governs the interval
-            // ending at it, as an `EVID=2` row's does (#2368). An endpoint row ahead of every
-            // other record starts no clock: ferx integrates a subject with no other record
-            // from 0 (`subject_integration_start`), where a NONMEM dataset carries a TIME=0
-            // record for it. A TTE row is never skipped for its DV (see above).
+            // ending at it, as an `EVID=2` row's does (#2368). A subject with no record other
+            // than endpoint rows keeps none of them, so it still integrates from 0
+            // (`subject_integration_start`): the post-pass after this loop decides that from
+            // the whole subject, never from file position (#3095). A TTE row is never skipped
+            // for its DV (see above).
             let tte = routing.tte.contains(&cmt);
-            let has_record = !(dose_rec.is_empty()
-                && obs_rec.is_empty()
-                && pk_only_rec.is_empty()
-                && reset_rec.is_empty());
-            if (skip_missing_dv && !tte)
-                || ((tte || routing.integer_kind(cmt).is_some()) && has_record)
-            {
+            if skip_missing_dv && !tte {
                 push_pk_only!();
+            } else if tte || routing.integer_kind(cmt).is_some() {
+                push_pk_only!();
+                endpoint_pk_only += 1;
             }
 
             // Route a TTE / discrete-state / count CMT to `obs_records` (disjoint
@@ -2806,12 +2821,7 @@ fn parse_subject(
                         .unwrap_or(0.0)
                         .max(0.0);
                     if raw_entry > time + 1e-12 {
-                        parse_warnings.push(format!(
-                            "Subject {id}: TENTRY={raw_entry} > TIME={time} on CMT={cmt} \
-                             — entry time after the event/censoring time yields a negative \
-                             effective cumulative hazard; the row is not scored and {}",
-                            tentry_record_clause(has_record)
-                        ));
+                        tentry_after_event.push((raw_entry, time, cmt));
                         continue;
                     }
                     let entry_time = raw_entry;
@@ -3036,6 +3046,27 @@ fn parse_subject(
             push_pk_only!();
         }
     }
+
+    // ── A subject of endpoint rows only keeps none of them as records (#3095) ──
+    // Such a subject integrates from 0 as before; one with any other record (dose,
+    // observation, reset or unscored row) keeps every endpoint row, as NONMEM does. Only
+    // endpoint rows can be noted in `filled_cells` then, so it is cleared with them.
+    let has_record = !(doses.is_empty()
+        && obs_rec.is_empty()
+        && reset_rec.is_empty()
+        && endpoint_pk_only == pk_only_rec.len());
+    if !has_record {
+        pk_only_times.clear();
+        pk_only_raw_times.clear();
+        pk_only_rec.clear();
+        pk_only_covariates.clear();
+        pk_only_occasions.clear();
+        filled_cells.clear();
+    }
+    #[cfg(feature = "survival")]
+    parse_warnings.extend(
+        tentry_after_event.into_iter().map(|w| tentry_after_event_warning(id, w, has_record)),
+    );
 
     // Sort doses by time, keeping dose_occasions and dose_covariates in sync.
     let n_doses = doses.len();

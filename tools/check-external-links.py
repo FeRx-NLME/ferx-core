@@ -10,7 +10,8 @@ repo root), fetches each one following redirects, and requires a 2xx. For a URL
 with a `#fragment` it also requires the final page to carry `id="<fragment>"` or
 `name="<fragment>"` -- a renamed heading on a linked page is the failure this
 exists to catch (`docs/model-file/mbma.qmd` links a section of the ferx book by
-its anchor).
+its anchor). A fragment-free `blob/main/` or `tree/main/` link into this repo is
+checked against the checkout instead of fetched (`OWN_FILE`).
 
 Why this is not a docs-lint rule: `crates/docs-lint` depends on no crate and makes
 no network call by design (#969, #1163), so its R4 checks internal links only.
@@ -79,10 +80,20 @@ SKIP_URLS = [
     # error, a mistyped number, still answers 200 and no fetch can catch it.
     # Fetching them anyway only spends anonymous github.com requests from shared
     # runner IPs, the likeliest source of a flaky 429. Blob and tree links stay
-    # checked: a moved or renamed file does break those.
+    # checked (a moved or renamed file does break those), against the checkout:
+    # see `OWN_FILE`.
     (re.compile(r"https://github\.com/FeRx-NLME/[^/]+/(issues|pull)/\d+/?"),
      "own-repo issue/PR number"),
 ]
+
+# A `blob/main/` or `tree/main/` link into this repo is checked against the
+# checkout the script runs from (the workflow checks out `main`), with no request.
+# Fetching them failed 7 of ~35 such links with HTTP 503 after 4 attempts on
+# 2026-11-30 (#3296), every file present and every URL answering 200 when
+# re-fetched, so the network only added noise to a question the checkout answers
+# exactly. A link with a `#fragment` is still fetched: the anchor lives in the
+# page GitHub renders.
+OWN_FILE = re.compile(r"https://github\.com/FeRx-NLME/ferx-core/(blob|tree)/main/([^?]+?)/?")
 
 # `http://` or `https://` up to whitespace or a character that ends a URL in
 # markdown, HTML or a Quarto shortcode. Trailing punctuation is stripped after.
@@ -211,6 +222,18 @@ def fetch_with_retries(page, follow, want_body, timeout, retries, backoff):
     return None, None, None, detail + f" (after {retries + 1} attempts)"
 
 
+def check_own_file(kind, rel):
+    """`(ok, detail)` for a `blob`/`tree` path into this repo, from the checkout."""
+    root = REPO_ROOT.resolve()
+    path = (root / urllib.parse.unquote(rel)).resolve()
+    if root not in path.parents:
+        return False, "path leaves the repository"
+    if path.is_file() if kind == "blob" else path.is_dir():
+        return True, f"{kind} present in the checkout"
+    want = "file" if kind == "blob" else "directory"
+    return False, f"no such {want} in the checkout: {path.relative_to(root)}"
+
+
 def check_page(page, links, timeout, retries, backoff):
     """Check one page (URL without fragment) and every link to it.
 
@@ -223,6 +246,10 @@ def check_page(page, links, timeout, retries, backoff):
     for pattern, reason in SKIP_URLS:
         if pattern.fullmatch(page):
             return [(u, None, f"skipped: {reason} (SKIP_URLS)") for u in urls]
+    own = OWN_FILE.fullmatch(page)
+    if own and not any(f for _, f in links):
+        ok, detail = check_own_file(own.group(1), own.group(2))
+        return [(u, ok, detail) for u in urls]
     if policy == "skip":
         return [(u, None, f"skipped: host {domain} is on the skip list") for u in urls]
 

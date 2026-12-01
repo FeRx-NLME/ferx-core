@@ -611,6 +611,10 @@ struct ThetaWire {
     se: Option<Vec<f64>>,
     fixed: Vec<bool>,
     transform: Vec<String>,
+    /// Declared lower bound of each θ (`None` = unbounded), or empty when
+    /// unknown (a bundle written before #3236).
+    #[serde(default)]
+    lower: Vec<Option<f64>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -634,6 +638,10 @@ struct SigmaWire {
     se: Option<Vec<f64>>,
     fixed: Vec<bool>,
     types: Vec<String>,
+    /// Per-sigma: an SD on the log scale (`FitResult.sigma_log_scale`), or empty
+    /// when unknown (a bundle written before #3236).
+    #[serde(default)]
+    log_scale: Vec<bool>,
     /// Per-sigma SD-init flag (see `FitResult.sigma_init_as_sd`).
     init_as_sd: Vec<bool>,
     /// `block_sigma` correlations (#1100). Omitted for the common diagonal-sigma case.
@@ -659,6 +667,10 @@ struct SirWire {
     /// Retained packed-parameter draws when `sir_keep_samples = true` was set.
     /// `None` otherwise; consumed by `simulate_with_uncertainty()`.
     resamples_packed: Option<Vec<Vec<f64>>>,
+    /// One descriptor per column of `resamples_packed` (#1863). Absent in bundles
+    /// written before #1863, and whenever no draws were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resamples_columns: Option<Vec<crate::estimation::parameterization::PackedColumn>>,
     /// The settings the draws were scored under (#1758).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<SirSettingsWire>,
@@ -696,6 +708,8 @@ struct ScoringSettingsWire {
     inner_restarts: usize,
     inner_screen: usize,
     inner_twin_seed: bool,
+    #[serde(default)]
+    inner_kick: bool,
     mu_referencing: bool,
     n_agq: usize,
     inner_optimizer: String,
@@ -712,6 +726,25 @@ struct ScoringSettingsWire {
     nn_l2_lambda: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nn_smooth_lambda: Option<f64>,
+}
+
+/// `sir.resamples_columns` describes `sir.resamples_packed` (#1863): with both
+/// present, every draw has one value per described column. A descriptor that does
+/// not line up would label columns with the wrong name and back-transform, which
+/// is the misreading it exists to prevent, so the bundle is `Corrupt`.
+fn check_resample_columns(
+    draws: Option<&[Vec<f64>]>,
+    columns: Option<&[crate::estimation::parameterization::PackedColumn]>,
+) -> Result<(), FitrxError> {
+    let (Some(draws), Some(columns)) = (draws, columns) else { return Ok(()) };
+    match draws.iter().position(|d| d.len() != columns.len()) {
+        Some(k) => Err(FitrxError::Corrupt(format!(
+            "sir.resamples_packed[{k}] has {} values but sir.resamples_columns describes {}",
+            draws[k].len(),
+            columns.len()
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// An enum's serde token: its `[fit_options]` spelling.
@@ -761,6 +794,7 @@ impl From<&crate::ScoringSettings> for ScoringSettingsWire {
             inner_restarts: s.inner_restarts,
             inner_screen: s.inner_screen,
             inner_twin_seed: s.inner_twin_seed,
+            inner_kick: s.inner_kick,
             mu_referencing: s.mu_referencing,
             n_agq: s.n_agq,
             inner_optimizer: enum_token(&s.inner_optimizer),
@@ -824,6 +858,7 @@ impl ScoringSettingsWire {
             inner_restarts: self.inner_restarts,
             inner_screen: self.inner_screen,
             inner_twin_seed: self.inner_twin_seed,
+            inner_kick: self.inner_kick,
             mu_referencing: self.mu_referencing,
             n_agq: self.n_agq,
             inner_optimizer: enum_from_token(block, "inner_optimizer", self.inner_optimizer)?,
@@ -1001,7 +1036,7 @@ macro_rules! str_enum_map {
         $to_fn:ident($to_arg:ty), $from_fn:ident,
         { $($variant:ident => $lit:literal),+ $(,)? }
     ) => {
-        fn $to_fn(v: $to_arg) -> &'static str {
+        pub(crate) fn $to_fn(v: $to_arg) -> &'static str {
             match v {
                 $($enum::$variant => $lit,)+
             }
@@ -1636,6 +1671,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
                 .iter()
                 .map(|t| theta_transform_to_str(*t).into())
                 .collect(),
+            lower: r.theta_lower.iter().map(|&lo| lo.is_finite().then_some(lo)).collect(),
         },
         omega: OmegaWire {
             names: r.eta_names.clone(),
@@ -1653,6 +1689,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
             se: r.se_sigma.clone(),
             fixed: r.sigma_fixed.clone(),
             types: r.sigma_types.iter().map(|t| sigma_type_to_str(*t).into()).collect(),
+            log_scale: r.sigma_log_scale.clone(),
             init_as_sd: r.sigma_init_as_sd.clone(),
             residual_correlations: r.residual_correlations.clone(),
             residual_correlation_fixed: r.residual_correlation_fixed.clone(),
@@ -1679,6 +1716,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
                 ci_kappa: r.sir_ci_kappa.clone(),
                 ess: r.sir_ess,
                 resamples_packed: r.sir_resamples_packed.clone(),
+                resamples_columns: r.sir_resamples_columns.clone(),
                 settings: r.sir_settings.as_ref().map(SirSettingsWire::from),
             })
         } else {
@@ -2216,7 +2254,7 @@ fn fmt_f64(v: f64) -> String {
     }
 }
 
-fn csv_escape(s: &str) -> String {
+pub(crate) fn csv_escape(s: &str) -> String {
     if s.contains(',') || s.contains('"') || s.contains('\n') {
         let escaped = s.replace('"', "\"\"");
         format!("\"{}\"", escaped)
@@ -3338,6 +3376,13 @@ fn validate_parallel_lengths(w: &FitWire) -> Result<(), FitrxError> {
             n_theta
         ));
     }
+    if !w.theta.lower.is_empty() && w.theta.lower.len() != n_theta {
+        return bail(format!(
+            "theta.lower ({}) does not match theta.estimates ({})",
+            w.theta.lower.len(),
+            n_theta
+        ));
+    }
     if let Some(se) = &w.theta.se {
         if se.len() != n_theta {
             return bail(format!(
@@ -3407,6 +3452,13 @@ fn validate_parallel_lengths(w: &FitWire) -> Result<(), FitrxError> {
         return bail(format!(
             "sigma.types ({}) does not match sigma.estimates ({})",
             w.sigma.types.len(),
+            n_sigma
+        ));
+    }
+    if !w.sigma.log_scale.is_empty() && w.sigma.log_scale.len() != n_sigma {
+        return bail(format!(
+            "sigma.log_scale ({}) does not match sigma.estimates ({})",
+            w.sigma.log_scale.len(),
             n_sigma
         ));
     }
@@ -3634,18 +3686,23 @@ fn wire_to_fit_result(
         sir_ci_kappa,
         sir_ess,
         sir_resamples_packed,
+        sir_resamples_columns,
         sir_settings,
     ) = match w.sir {
-        Some(s) => (
-            s.ci_theta,
-            s.ci_omega,
-            s.ci_sigma,
-            s.ci_kappa,
-            s.ess,
-            s.resamples_packed,
-            s.settings.map(SirSettingsWire::into_settings).transpose()?,
-        ),
-        None => (None, None, None, None, None, None, None),
+        Some(s) => {
+            check_resample_columns(s.resamples_packed.as_deref(), s.resamples_columns.as_deref())?;
+            (
+                s.ci_theta,
+                s.ci_omega,
+                s.ci_sigma,
+                s.ci_kappa,
+                s.ess,
+                s.resamples_packed,
+                s.resamples_columns,
+                s.settings.map(SirSettingsWire::into_settings).transpose()?,
+            )
+        }
+        None => (None, None, None, None, None, None, None, None),
     };
     let scoring_settings =
         w.scoring_settings.map(|s| s.into_settings("scoring_settings")).transpose()?;
@@ -3681,6 +3738,8 @@ fn wire_to_fit_result(
         method_chain,
         method_wall_times_secs: w.method_wall_times_secs,
         covariance_wall_time_secs: w.covariance_wall_time_secs,
+        ofv_settlement_wall_time_secs: 0.0,
+        subject_results_wall_time_secs: 0.0,
         converged: w.converged,
         ofv: w.ofv,
         ofv_data: w.ofv_data,
@@ -3727,6 +3786,7 @@ fn wire_to_fit_result(
         sir_ci_kappa,
         sir_ess,
         sir_resamples_packed,
+        sir_resamples_columns,
         importance_sampling,
         saem_objective: w.saem_objective,
         impmap_trace: w.impmap_trace,
@@ -3789,7 +3849,9 @@ fn wire_to_fit_result(
         eta_param_info,
         kappa_param_types,
         theta_transform,
+        theta_lower: w.theta.lower.into_iter().map(|lo| lo.unwrap_or(f64::NEG_INFINITY)).collect(),
         sigma_types,
+        sigma_log_scale: w.sigma.log_scale,
         cov_eigenvalues: w.cov_eigenvalues,
         cov_condition_number: w.cov_condition_number,
         cov_fixed: w.cov_fixed,
@@ -5143,6 +5205,79 @@ mod tests {
         assert_eq!(loaded.fit.sir_ci_kappa, r.sir_ci_kappa);
     }
 
+    /// A SIR fit with two kept draws over three packed columns and their
+    /// descriptors (#1863), one per packing kind a θ / Ω / ρ column can take.
+    fn sir_fit_with_columns() -> FitResult {
+        use crate::estimation::parameterization::{PackedBlock, PackedColumn, PackingKind};
+        let col = |name: &str, block, packing| PackedColumn { name: name.into(), block, packing };
+        let mut r = minimal_fit_result();
+        r.sir_ess = Some(50.0);
+        r.sir_resamples_packed = Some(vec![vec![0.1, -0.2, 0.3], vec![0.4, -0.5, 0.6]]);
+        r.sir_resamples_columns = Some(vec![
+            col("ADD_CL", PackedBlock::Theta, PackingKind::Identity),
+            col("ETA_V~ETA_CL", PackedBlock::Omega, PackingKind::CholOffdiag),
+            col("P1~P2", PackedBlock::SigmaOffdiag, PackingKind::FisherZ),
+        ]);
+        r
+    }
+
+    /// #1863: `sir.resamples_columns` survives the bundle next to the draws, and
+    /// travels in the `parameterization.qmd` vocabulary a non-Rust reader (ferx-r,
+    /// a GUI reading the zip) keys on. Mutations: drop the field from either side
+    /// of the wire (the equality dies), or drop a `rename_all` (a token changes).
+    #[test]
+    fn roundtrip_keeps_sir_resamples_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sir_columns.fitrx");
+        let r = sir_fit_with_columns();
+        let wire = serde_json::to_value(build_fit_wire(&r)).unwrap();
+        assert_eq!(
+            wire["sir"]["resamples_columns"],
+            serde_json::json!([
+                {"name": "ADD_CL", "block": "theta", "packing": "identity"},
+                {"name": "ETA_V~ETA_CL", "block": "omega", "packing": "chol_offdiag"},
+                {"name": "P1~P2", "block": "sigma_offdiag", "packing": "fisher_z"},
+            ])
+        );
+        let p = dummy_population(&["S1", "S2"], 3);
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        let loaded = load_fit(&path).unwrap();
+        assert_eq!(loaded.fit.sir_resamples_columns, r.sir_resamples_columns);
+        assert_eq!(loaded.fit.sir_resamples_packed, r.sir_resamples_packed);
+    }
+
+    /// #1863: a bundle written before the descriptor existed still loads, its
+    /// draws intact and `sir_resamples_columns = None`; a descriptor whose length
+    /// disagrees with a draw is `Corrupt`, naming both keys. Mutation: delete
+    /// `check_resample_columns`'s call (the second half loads), or make it reject
+    /// a missing descriptor (the first half fails).
+    #[test]
+    fn sir_resamples_columns_absent_loads_and_misaligned_is_corrupt() {
+        let r = sir_fit_with_columns();
+        let load = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = serde_json::to_value(build_fit_wire(&r)).unwrap();
+            edit(&mut value);
+            let wire: FitWire = serde_json::from_value(value).unwrap();
+            wire_to_fit_result(wire, r.subjects.clone(), Vec::new())
+        };
+        let old = load(&|v| {
+            v["sir"].as_object_mut().unwrap().remove("resamples_columns");
+        })
+        .unwrap_or_else(|e| panic!("a pre-#1863 bundle must load: {e:?}"));
+        assert_eq!(old.sir_resamples_columns, None);
+        assert_eq!(old.sir_resamples_packed, r.sir_resamples_packed);
+
+        match load(&|v| {
+            v["sir"]["resamples_packed"][1].as_array_mut().unwrap().pop();
+        }) {
+            Err(FitrxError::Corrupt(msg)) => {
+                assert!(msg.contains("sir.resamples_packed[1] has 2 values"), "{msg}");
+                assert!(msg.contains("sir.resamples_columns describes 3"), "{msg}");
+            }
+            other => panic!("expected Corrupt, got {:?}", other.map(|_| ())),
+        }
+    }
+
     /// A SIR record with every field, and every enum, off its default — so a
     /// wire that dropped a field, or decoded a token to the default, differs.
     fn off_default_sir_settings() -> crate::estimation::sir::SirSettings {
@@ -5165,6 +5300,7 @@ mod tests {
             inner_restarts: 4,
             inner_screen: 7,
             inner_twin_seed: false,
+            inner_kick: false,
             mu_referencing: false,
             n_agq: 5,
             inner_optimizer: crate::types::InnerOptimizer::NelderMead,
@@ -5475,6 +5611,52 @@ mod tests {
                 }
                 other => panic!("sir_seed {seed}: expected Corrupt, got {:?}", other.map(|_| ())),
             }
+        }
+    }
+
+    /// #3236: the θ lower bounds (an unbounded `-inf` included) and the σ
+    /// log-scale flags survive a save/load, so a reloaded fit prints the OMEGA and
+    /// SIGMA CV% the live one did. A bundle written before the fields loads them
+    /// as empty (unknown: the θ > 0 fallback, natural-scale σ); a wrong length is
+    /// `Corrupt`.
+    #[test]
+    fn roundtrip_theta_lower_and_sigma_log_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("theta_lower.fitrx");
+        let mut r = minimal_fit_result();
+        r.theta_lower = vec![0.01, f64::NEG_INFINITY, -50.0];
+        r.sigma_log_scale = vec![true];
+        let p = dummy_population(&["S1", "S2"], 3);
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        let loaded = load_fit(&path).unwrap();
+        assert_eq!(loaded.fit.theta_lower, r.theta_lower);
+        assert_eq!(loaded.fit.sigma_log_scale, vec![true]);
+
+        let load_edited = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = serde_json::to_value(build_fit_wire(&r)).unwrap();
+            edit(&mut value);
+            let wire: FitWire = serde_json::from_value(value).unwrap();
+            wire_to_fit_result(wire, r.subjects.clone(), Vec::new())
+        };
+        let old = load_edited(&|v| {
+            v["theta"].as_object_mut().unwrap().remove("lower");
+            v["sigma"].as_object_mut().unwrap().remove("log_scale");
+        })
+        .unwrap();
+        assert_eq!(old.theta_lower, Vec::<f64>::new());
+        assert_eq!(old.sigma_log_scale, Vec::<bool>::new());
+        match load_edited(&|v| v["sigma"]["log_scale"] = serde_json::json!([true, false])) {
+            Err(FitrxError::Corrupt(msg)) => assert!(
+                msg.contains("sigma.log_scale (2) does not match sigma.estimates (1)"),
+                "{msg}"
+            ),
+            other => panic!("expected Corrupt, got {:?}", other.map(|_| ())),
+        }
+        match load_edited(&|v| v["theta"]["lower"] = serde_json::json!([0.01])) {
+            Err(FitrxError::Corrupt(msg)) => {
+                assert!(msg.contains("theta.lower (1) does not match theta.estimates (3)"), "{msg}")
+            }
+            other => panic!("expected Corrupt, got {:?}", other.map(|_| ())),
         }
     }
 

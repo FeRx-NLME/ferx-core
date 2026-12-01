@@ -84,52 +84,65 @@ fn prog_covers_required_pk_slots(
 /// Elapsed time since a dose's *lagged* arrival, as a dual carrying the lagtime
 /// sensitivity (`∂elapsed/∂lagtime = −1`). Mirrors `crate::pk::predict_concentration`:
 /// the dose contributes from `dose.time + lagtime` onward, and a steady-state
-/// dose additionally shows its pre-arrival tail (the previous interval's pulse)
-/// by wrapping the negative elapsed time up into `[0, II)`. Returns `None` when
-/// the dose does not contribute at `t_obs`. `lag_d` is the seeded lagtime dual;
-/// `lag_val` its value (kept separate to branch on `.val()` without a borrow).
+/// dose additionally shows its pre-arrival tail, the previous interval's pulse at
+/// `t_eff − II`. Returns `None` when the dose does not contribute at `t_obs`. `lag_d` is the
+/// seeded lagtime dual; `lag_val` its value (kept separate to branch on `.val()` without a
+/// borrow).
 ///
-/// Known divergence, confined to `ALAG > II`: this *wraps* the pre-arrival phase where
-/// production `crate::dosing::ss_seed_phase` clamps (wrapping was measured wrong against
-/// NONMEM 7.6.0 — `nonmem_anchor/results/ss_lag_ge_ii`), and always takes the collapsed
-/// `C_ss(t − t_eff)` where production splits into tail + arrival once
-/// `!crate::dosing::ss_arrival_is_trough`; predictions measured up to ~19 % from production's
-/// there. It needs its own fix and its own anchor.
+/// An `SS=1` dose whose lag is past `II` is not served here: its callers take
+/// [`ss_lag_past_ii`] there, so a pre-arrival tail is at most one interval old and its
+/// elapsed time `t_obs − dose.time + II − lag` is in `[0, II)`.
 #[inline]
 fn lagged_elapsed<T: PkNum>(dose: &DoseEvent, t_obs: f64, lag_val: f64, lag_d: T) -> Option<T> {
-    use crate::sens::num::BranchCmp as B;
-    let t_eff = dose.time + lag_val;
-    // A recording decides on its own lag, through the branch API (#2786): the same sum.
-    let arrived = if T::RECORDS_BRANCHES {
-        lag_d.br_shift_cmp(dose.time, B::Le, t_obs)
-    } else {
-        t_eff <= t_obs
-    };
-    if arrived {
+    if arrived(dose, t_obs, lag_val, lag_d) {
         // `elapsed = (t_obs − dose.time) − lagtime`.
         Some(T::from_f64(t_obs - dose.time) - lag_d)
     } else if dose.ss && dose.ii > 0.0 && t_obs >= dose.time {
-        // Pre-arrival steady-state tail: the most recent pulse landed at
-        // `t_eff − n·II`; wrap the negative elapsed up into `[0, II)`. `n` is
-        // locally constant, so `∂elapsed/∂lagtime = −1` still holds.
-        let raw = t_obs - t_eff;
-        let n = (-raw / dose.ii).ceil();
-        if T::RECORDS_BRANCHES {
-            // `n` is a step function of the lag: keep it, `n − 1 < (t_eff − t_obs)/II ≤ n`,
-            // on the recorded quotient (the same operations: `−(a − b) = b − a` exactly).
-            let q = (T::from_f64(dose.time) + lag_d - T::from_f64(t_obs)) / T::from_f64(dose.ii);
-            if !(q.br_cmp_c(B::Gt, n - 1.0) && q.br_cmp_c(B::Le, n)) {
-                return None;
-            }
-        }
-        let wrapped = T::from_f64(t_obs - dose.time + n * dose.ii) - lag_d;
-        if wrapped.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) {
-            None
-        } else {
-            Some(wrapped)
-        }
+        Some(T::from_f64(t_obs - dose.time + dose.ii) - lag_d)
     } else {
         None
+    }
+}
+
+/// An `SS=1` dose whose lag is past `II`, as `crate::pk::predict_concentration` and
+/// `crate::pk::analytical_state_at_times` read it (#1121, #3028): the train from its pulse on
+/// the record (`crate::dosing::ss_seed_phase` is `0`), plus the one real dose arriving at
+/// `t_eff` once it has — `(ss_elapsed, arrival_elapsed)`. `None` for every other dose, which
+/// [`lagged_elapsed`] serves (#1353: its wrap and collapsed arrival put the jets ~19 % from
+/// these predictions, the outer gradient 100 % off).
+#[inline]
+fn ss_lag_past_ii<T: PkNum>(
+    dose: &DoseEvent, t_obs: f64, lag_val: f64, lag_d: T,
+) -> Option<(T, Option<T>)> {
+    if !(dose.ss
+        && dose.ii > 0.0
+        && t_obs >= dose.time
+        && !crate::dosing::ss_arrival_is_trough_g(dose, lag_d))
+    {
+        return None;
+    }
+    let since = T::from_f64(t_obs - dose.time);
+    Some((since, arrived(dose, t_obs, lag_val, lag_d).then(|| since - lag_d)))
+}
+
+/// The elapsed times `dose` is superposed at by `t_obs`: [`ss_lag_past_ii`]'s pair past
+/// `lag = II`, else [`lagged_elapsed`]'s one term (the only route to it). `None`: no term.
+#[inline]
+fn lagged_terms<T: PkNum>(
+    dose: &DoseEvent, t_obs: f64, lag_val: f64, lag_d: T,
+) -> Option<(T, Option<T>)> {
+    ss_lag_past_ii(dose, t_obs, lag_val, lag_d)
+        .or_else(|| lagged_elapsed(dose, t_obs, lag_val, lag_d).map(|e| (e, None)))
+}
+
+/// Whether `dose` has arrived by `t_obs` (`dose.time + lag ≤ t_obs`); a recording decides on its
+/// own lag, through the branch API (#2786): the same sum.
+#[inline]
+fn arrived<T: PkNum>(dose: &DoseEvent, t_obs: f64, lag_val: f64, lag_d: T) -> bool {
+    if T::RECORDS_BRANCHES {
+        lag_d.br_shift_cmp(dose.time, crate::sens::num::BranchCmp::Le, t_obs)
+    } else {
+        dose.time + lag_val <= t_obs
     }
 }
 
@@ -241,8 +254,20 @@ impl<T: PkNum> SeededPkDuals<T> {
 /// the compartments, so the superposition excludes them — mirroring the event-driven
 /// walker's `event_reset_floor`.
 #[inline]
-fn reset_floor_at(subject: &Subject, t_obs: f64) -> f64 {
+pub(crate) fn reset_floor_at(subject: &Subject, t_obs: f64) -> f64 {
     subject.reset_times.iter().copied().filter(|&r| r <= t_obs).fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// When the closed-form `init(...)` baseline an observation at `t_obs` sees was last laid
+/// down: the subject's first record `t_first` ([`subject_integration_start`], where NONMEM
+/// applies `A_0`, #3142) or the latest EVID=3/4 reset at or before `t_obs` (#3140), whichever
+/// is later. Shared by the value path (`pk::add_analytical_init_with`) and
+/// [`add_closed_form_init_g`], so the gradient decays from the same instant.
+///
+/// [`subject_integration_start`]: crate::ode::predictions::subject_integration_start
+#[inline]
+pub(crate) fn init_laid_down_at(subject: &Subject, t_first: f64, t_obs: f64) -> f64 {
+    reset_floor_at(subject, t_obs).max(t_first)
 }
 
 /// Superpose one observation's dose contributions through the closed-form PK kernel the
@@ -250,7 +275,8 @@ fn reset_floor_at(subject: &Subject, t_obs: f64) -> f64 {
 /// (a dose **recorded** before `reset_floor` is excluded, even one whose lagged arrival
 /// comes after the reset: NONMEM cancels it, and so does the event-driven walk, #1587 —
 /// before which both kept it, PR #381 #2). `elapsed`
-/// carries the lagtime shift and the SS pre-arrival tail wrap (`lagged_elapsed`).
+/// carries the lagtime shift and the SS pre-arrival tail ([`lagged_elapsed`], or
+/// [`ss_lag_past_ii`] with its arrival as a term of its own).
 /// Generic over the seeded number type, so every recording the adjoint makes through
 /// `analytic_static_predictions` shares the one dispatch ladder.
 #[inline]
@@ -266,38 +292,49 @@ fn superpose_doses<T: PkNum>(
         {
             continue;
         }
-        let Some(elapsed) = lagged_elapsed(dose, t_obs, d.lag_val, d.lag_d) else {
+        let Some((elapsed, arrival)) = lagged_terms(dose, t_obs, d.lag_val, d.lag_d) else {
             continue;
         };
-        // Each dose's term its own chunk: its code depends on the dose's kind and the model, not
-        // on how many doses came before, so subjects with different designs share it (their
-        // times and amounts are the chunk's literals) and it is compiled once per model (#2980).
+        // Each dose's term its own chunk (an arrival past `lag = II` one more): its code depends
+        // on the dose's kind and the model, not on how many doses came before, so subjects with
+        // different designs share it (their times and amounts are the chunk's literals) and it is
+        // compiled once per model (#2980).
         T::chunk_mark();
         // A degenerate `CL` or `V` drops the dose and a `NaN` one makes it `NaN`: the value
         // path's own override in `pk::single_dose_concentration`, from the same helper, so
         // this recording and the prediction it differentiates serve the same constant
         // (#2104). First in the ladder, so a disposition `with_disposition` declined to
         // build is never asked for.
-        let c = if let Some(v) = d.dose_override(flags) {
-            v
-        } else if flags.transit {
-            one_cpt_transit_conc_g(dose, elapsed, d.cl_d, d.v1_d, d.n_d, d.mtt_d, d.f_d)
-        } else if flags.two_cpt_transit {
-            two_cpt_transit_conc_g(
-                dose, elapsed, d.cl_d, d.v1_d, d.q_d, d.v2_d, d.n_d, d.mtt_d, d.f_d,
-            )
-        } else if flags.ig {
-            one_cpt_ig_conc_g(dose, elapsed, d.cl_d, d.v1_d, d.mat_d, d.cv2_d, d.f_d)
-        } else if flags.two_cpt_ig {
-            two_cpt_ig_conc_g(dose, elapsed, d.cl_d, d.v1_d, d.q_d, d.v2_d, d.mat_d, d.cv2_d, d.f_d)
-        } else if let Some(disp) = d.three.as_ref().filter(|_| flags.three_cpt) {
-            three_cpt_conc_d(dose, elapsed, disp, d.ka_d, d.f_d, flags.oral)
-        } else if let Some(disp) = d.two.as_ref().filter(|_| flags.two_cpt) {
-            two_cpt_conc_d(dose, elapsed, disp, d.ka_d, d.f_d, flags.oral)
-        } else {
-            one_cpt_conc_g(dose, elapsed, d.cl_d, d.v1_d, d.ka_d, d.f_d, flags.oral)
+        let conc = |dose: &DoseEvent, elapsed: T| {
+            if let Some(v) = d.dose_override(flags) {
+                v
+            } else if flags.transit {
+                one_cpt_transit_conc_g(dose, elapsed, d.cl_d, d.v1_d, d.n_d, d.mtt_d, d.f_d)
+            } else if flags.two_cpt_transit {
+                two_cpt_transit_conc_g(
+                    dose, elapsed, d.cl_d, d.v1_d, d.q_d, d.v2_d, d.n_d, d.mtt_d, d.f_d,
+                )
+            } else if flags.ig {
+                one_cpt_ig_conc_g(dose, elapsed, d.cl_d, d.v1_d, d.mat_d, d.cv2_d, d.f_d)
+            } else if flags.two_cpt_ig {
+                two_cpt_ig_conc_g(
+                    dose, elapsed, d.cl_d, d.v1_d, d.q_d, d.v2_d, d.mat_d, d.cv2_d, d.f_d,
+                )
+            } else if let Some(disp) = d.three.as_ref().filter(|_| flags.three_cpt) {
+                three_cpt_conc_d(dose, elapsed, disp, d.ka_d, d.f_d, flags.oral)
+            } else if let Some(disp) = d.two.as_ref().filter(|_| flags.two_cpt) {
+                two_cpt_conc_d(dose, elapsed, disp, d.ka_d, d.f_d, flags.oral)
+            } else {
+                one_cpt_conc_g(dose, elapsed, d.cl_d, d.v1_d, d.ka_d, d.f_d, flags.oral)
+            }
         };
-        fd = fd + c;
+        fd = fd + conc(dose, elapsed);
+        if let Some(a) = arrival {
+            T::chunk_mark();
+            let mut single = dose.clone();
+            single.ss = false;
+            fd = fd + conc(&single, a);
+        }
     }
     fd
 }
@@ -448,7 +485,7 @@ pub(crate) fn apply_closed_form_readout_g<'p, T: crate::sens::num::vm::VmNum>(
 
 /// The oral depot amount at every observation (`pk::analytical_state_at_times`, slot 0) over
 /// the recording's number type: the superposed `F·amt·e^{−ka·τ}` of every bolus into the
-/// depot (an infusion bypasses it), `τ` the lagged elapsed time of [`lagged_elapsed`], an SS
+/// depot (an infusion bypasses it), `τ` the lagged elapsed times of [`lagged_terms`], an SS
 /// bolus scaled by the steady-state factor, floored at zero — all at the **one** snapshot
 /// `pk` production reads it from (the subject-static `t = 0` parameters of the occasion), so
 /// on a time-varying-covariate subject it is not the per-observation snapshot the readout's own
@@ -473,7 +510,7 @@ pub(crate) fn closed_form_depot_amounts_g<T: PkNum>(
                 {
                     continue;
                 }
-                let Some(tau) = lagged_elapsed(dose, t_obs, d.lag_val, d.lag_d) else {
+                let Some((tau, arrival)) = lagged_terms(dose, t_obs, d.lag_val, d.lag_d) else {
                     continue;
                 };
                 if d.ka_d.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
@@ -481,13 +518,17 @@ pub(crate) fn closed_form_depot_amounts_g<T: PkNum>(
                 {
                     continue;
                 }
-                let a = d.f_d * T::from_f64(dose.amt) * (-(d.ka_d * tau)).exp();
+                let depot = |tau: T| d.f_d * T::from_f64(dose.amt) * (-(d.ka_d * tau)).exp();
+                let a = depot(tau);
                 acc = acc
                     + if dose.ss && dose.ii > 0.0 {
                         a * crate::sens::num::ss_factor(d.ka_d, dose.ii)
                     } else {
                         a
                     };
+                if let Some(t) = arrival {
+                    acc = acc + depot(t);
+                }
             }
             if acc.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) {
                 T::from_f64(0.0)
@@ -655,7 +696,7 @@ fn iov_analytical_supported_core(model: &CompiledModel, require_theta_axis: bool
     }
     // Output scaling: `None` (raw jet), a constant `ScalarScale` divisor, or a differentiable
     // `ExpressionScale` `obs_scale` divisor whose (θ, η) axis counts match the model and fit the
-    // scale dispatch table. The `ExpressionScale` quotient is a per-occasion-group post-walk step
+    // scale dispatch table. The `ExpressionScale` quotient is a per-observation post-walk step
     // in the adjoint's `record_analytic_events` (the closed-form twin of the ODE-IOV path,
     // #575/#590); a constant `ScalarScale k` is the trivial case of that quotient — a
     // covariate/η/κ-independent `f/k` applied uniformly to every jet entry (#486 IOV-scope parity,
@@ -823,7 +864,7 @@ pub(crate) fn tvcov_analytical_supported(model: &CompiledModel) -> bool {
         return false;
     }
     // Output scaling: `None` / constant `ScalarScale` (a uniform per-jet divisor), or an
-    // η-dependent `ExpressionScale` whose subject-static quotient is applied post-walk by
+    // η-dependent `ExpressionScale` whose per-observation quotient is applied post-walk by
     // the adjoint's `closed_form_finish` (the same output stage the dose-superposition path
     // uses, #486 — closes the TV-cov + expression-scale gap). `scaling_supported` bounds the
     // scale program to the dispatch table; `PerCmt` is still not walk-served. LTBS is now admitted
@@ -1220,16 +1261,15 @@ pub struct ObsGrad {
 }
 
 /// The closed-form `init(...)` impulses over `T` (`pk::add_analytical_init_with`): each
-/// `A₀ = amount(θ, η, p)` from its compiled program, decayed by the closed-form kernel at
-/// every observation before the first reset, added to `preds` — before any scaling, as
-/// production adds them. `amount` is the PK-slot vector the amounts read; `decay[j]` the
+/// `A₀ = amount(θ, η, p)` from its compiled program, decayed by the closed-form kernel from
+/// the latest of the first record and the resets before each observation ([`init_laid_down_at`]), added to `preds` — before
+/// any scaling, as production adds them. `amount` is the PK-slot vector the amounts read; `decay[j]` the
 /// one observation `j` decays with (`None`: `amount`'s, the non-IOV convention). `None`
 /// when an init has no compiled amount program.
 pub(crate) fn add_closed_form_init_g<T: crate::sens::num::vm::VmNum>(
     model: &CompiledModel, subject: &Subject, theta: &[T], eta: &[T], amount: &[T],
     decay: Option<&[Vec<T>]>, preds: &mut [T],
 ) -> Option<()> {
-    let first_reset = subject.reset_times.iter().copied().fold(f64::INFINITY, f64::min);
     let slot = |p: &[T], s: usize| p.get(s).copied().unwrap_or(T::from_f64(0.0));
     for init in &model.analytical_init {
         let prog = init.amount_deriv.as_ref()?;
@@ -1240,8 +1280,10 @@ pub(crate) fn add_closed_form_init_g<T: crate::sens::num::vm::VmNum>(
         if !a0.br_abs_lt(f64::INFINITY) {
             continue;
         }
+        let t_first = crate::ode::predictions::subject_integration_start(subject);
         for (j, &t) in subject.obs_times.iter().enumerate() {
-            if t < 0.0 || t >= first_reset {
+            let origin = init_laid_down_at(subject, t_first, t);
+            if t < origin {
                 continue;
             }
             let p: &[T] = decay.and_then(|d| d.get(j)).map_or(amount, |v| v.as_slice());
@@ -1249,7 +1291,7 @@ pub(crate) fn add_closed_form_init_g<T: crate::sens::num::vm::VmNum>(
                 model.pk_model,
                 init.cmt,
                 a0,
-                T::from_f64(t),
+                T::from_f64(t - origin),
                 slot(p, PK_IDX_CL),
                 slot(p, PK_IDX_V),
                 slot(p, PK_IDX_Q),

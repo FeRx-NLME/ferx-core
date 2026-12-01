@@ -188,7 +188,7 @@ pub(crate) fn unclean_integration(st: &crate::ode::solver::OdeSolverStats) -> Op
 fn rescore_checked(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
     eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], options: &FitOptions,
-) -> Option<Result<f64, String>> {
+) -> Option<Result<f64, Unchecked>> {
     let (ofv, ebe_stats, solver) =
         rescore_counted(model, population, params, eta_hats, kappas, options);
     if crate::cancel::is_cancelled(&options.cancel) {
@@ -212,10 +212,28 @@ fn rescore_checked(
             options.max_unconverged_frac
         ));
     }
-    if let Some(counters) = unclean_integration(&solver) {
+    let integration = unclean_integration(&solver);
+    if let Some(counters) = &integration {
         why.push(format!("the solve did not integrate cleanly: {counters}"));
     }
-    Some(if why.is_empty() { Ok(ofv) } else { Err(why.join("; ")) })
+    Some(if why.is_empty() {
+        Ok(ofv)
+    } else {
+        Err(Unchecked { reason: why.join("; "), ofv_unreliable: integration.is_some() })
+    })
+}
+
+/// Why a check that applied could not be completed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Unchecked {
+    /// Every reason, for the warning.
+    pub(crate) reason: String,
+    /// The re-score at the fit's **own** tolerance did not integrate cleanly, so the published
+    /// OFV rests on freeze-padded or unfinished trajectories and the warning must not call it
+    /// unaffected (#3154). `false` for a failure on the tighter side, a scope that could not be
+    /// built, or an EBE pass alone failing its guard: none of those says anything about the
+    /// integrations behind the published objective.
+    pub(crate) ofv_unreliable: bool,
 }
 
 /// [`rescore_checked`]'s objective, with the EBE pass's statistics and the solver counters of
@@ -321,20 +339,26 @@ fn score_subject(
 pub(crate) fn ofv_tolerance_shift(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
     eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], options: &FitOptions,
-) -> Option<Result<OdeToleranceShift, String>> {
+) -> Option<Result<OdeToleranceShift, Unchecked>> {
     let eff = model.integrator_spec()?.effective_solver_opts();
     let tight = tightened_override(model, options)?;
     let fit_ofv = match rescore_checked(model, population, params, eta_hats, kappas, options)? {
         Ok(v) => v,
-        Err(why) => return Some(Err(format!("at the fit's own tolerance, {why}"))),
+        Err(u) => {
+            return Some(Err(Unchecked {
+                reason: format!("at the fit's own tolerance, {}", u.reason),
+                ..u
+            }))
+        }
     };
+    let tight_side = |reason: String| Some(Err(Unchecked { reason, ofv_unreliable: false }));
     let tight_ofv = match crate::pool::with_fit_scope_ode(options, tight, || {
         rescore_checked(model, population, params, eta_hats, kappas, options)
     }) {
         Ok(None) => return None,
         Ok(Some(Ok(v))) => v,
-        Ok(Some(Err(why))) => return Some(Err(format!("at the tighter tolerance, {why}"))),
-        Err(e) => return Some(Err(format!("its scope could not be set up: {e}"))),
+        Ok(Some(Err(u))) => return tight_side(format!("at the tighter tolerance, {}", u.reason)),
+        Err(e) => return tight_side(format!("its scope could not be set up: {e}")),
     };
     Some(Ok(OdeToleranceShift {
         fit_reltol: eff.reltol,
@@ -354,13 +378,46 @@ pub(crate) const NOT_CHECKED_TOKEN: &str = "W_ODE_OFV_SETTLEMENT_UNCHECKED";
 /// carrying the tighter tolerance could not be built, or a re-scored side did not integrate
 /// cleanly or failed the EBE convergence guard. Never silent: an inapplicable check, a failed one and a settled objective must not
 /// read the same (#2994 review r1, r2).
-pub(crate) fn not_checked_warning(reason: &str) -> String {
-    format!(
-        "{NOT_CHECKED_TOKEN}: whether the OFV is settled at the fit's ODE tolerance could not \
-         be checked: re-solving at a tighter ode_reltol / ode_abstol could not be completed, \
-         because {reason}. The fit and its OFV are unaffected; refit once with tighter \
-         ode_reltol / ode_abstol and compare the OFV before comparing models by it (#2994)."
+///
+/// With `ofv_unreliable` ([`Unchecked::ofv_unreliable`]) the objective itself was computed from
+/// a solve that did not integrate cleanly, so the warning says so instead of calling the OFV
+/// unaffected (#3154).
+pub(crate) fn not_checked_warning(reason: &str, ofv_unreliable: bool) -> String {
+    unchecked_warning(
+        &format!(
+            "could not be checked: re-solving at a tighter ode_reltol / ode_abstol could not be \
+             completed, because {reason}"
+        ),
+        ofv_unreliable,
     )
+}
+
+/// The note for a check the user switched off (`ode_ofv_check = false`, #3157): the same token
+/// and advice as a check that could not run, so a fit that skipped it never reads like a
+/// settled one. `ofv_unreliable` is the post-fit solver pass's verdict at the final estimates
+/// ([`unclean_integration`]): with the check off it is the only solver-health reading there
+/// is, and a damaged solve must not be called unaffected here either (#3154 review).
+pub(crate) fn check_off_warning(ofv_unreliable: bool) -> String {
+    unchecked_warning("was not checked, because `ode_ofv_check = false`", ofv_unreliable)
+}
+
+/// `what` happened to the check, then what that leaves the OFV.
+///
+/// The unreliable wording names no remedy of its own: an unclean integration can be a clamped
+/// or unfinished segment (a solver setting can help), a diverged one (`NaN` tail; no setting
+/// helps) or a timeline abandoned before integrating (a data or model problem), so the
+/// remedy belongs to the reason this message names or to `W_ODE_SOLVER_DIAGNOSTICS`, which
+/// tells them apart.
+fn unchecked_warning(what: &str, ofv_unreliable: bool) -> String {
+    let consequence = if ofv_unreliable {
+        "The solve at the fit's own ODE tolerance did not integrate cleanly, so the OFV is not \
+         reliable and must not be used to compare models. Resolve the integration failure \
+         named here or in W_ODE_SOLVER_DIAGNOSTICS, then refit (#3154)."
+    } else {
+        "The fit and its OFV are unaffected; refit once with tighter ode_reltol / ode_abstol \
+         and compare the OFV before comparing models by it (#2994)."
+    };
+    format!("{NOT_CHECKED_TOKEN}: whether the OFV is settled at the fit's ODE tolerance {what}. {consequence}")
 }
 
 /// The `W_ODE_OFV_NOT_SETTLED` text for `s`, or `None` when the objective is settled.

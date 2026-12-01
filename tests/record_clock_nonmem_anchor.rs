@@ -11,7 +11,7 @@
 //!   file order.
 //!
 //! The control streams are the drafts NONMEM 7.6.0 ran (`nonmem:7.6.0-anchor`, `METHOD=0
-//! MAXEVAL=0`), identical to each `.lst`'s echo; @TeunP ran them on PR #1875 and posted the
+//! MAXEVAL=0`), identical to each run's echo (`control_stream_as_run`); @TeunP ran them on PR #1875 and posted the
 //! `results/` files and the `_fit.ferx` twins. The comparison is `PRED` (η = 0) against the
 //! `.tab`, printed to 11 significant figures, so the `$ESTIMATION` method does not enter.
 //! On the merge-base `9a12c915`, TeunP measured the worst `PRED` error as 3.90, 4.00 and 2.47,
@@ -29,7 +29,7 @@
 //!   an explicit dose governs, after the implied one (13) or tied with it (14). Each case
 //!   is multi-dose, so each implied dose lands on residual drug. The analytic and ODE twins
 //!   run against the same `.tab`. NONMEM 7.5.1, `METHOD=0 MAXEVAL=0`, `.tab` at 17
-//!   significant figures. The control stream equals the `.lst`'s echo up to layout. A
+//!   significant figures. The control stream equals the run's echo up to layout. A
 //!   closed form outside both engines, a sum of exponentials over the records,
 //!   reproduces the `.tab` to rounding under this rule. Under the parent-row rule it
 //!   reproduces ferx before the fix: a worst error of 2.34 (30 %, ID 9 at `TIME 30`).
@@ -197,7 +197,9 @@ fn an_addl_implied_dose_runs_under_the_record_that_ends_its_interval_matches_non
 #[cfg(feature = "survival")]
 #[test]
 fn an_endpoint_or_missing_dv_row_governs_an_addl_implied_dose_matches_nonmem() {
-    // ID 7's endpoint row at 0 leads every other record, so it is not one.
+    // ID 7's endpoint row at 0 leads every other record and is still one, as in NONMEM
+    // (#3095): the subject has other records. Listed before the co-timed dose, it sits one
+    // ULP below 0 (#1810).
     let at15: &[f64] = &[15.0];
     let pk_only: &[(&str, &[f64])] = &[
         ("1", &[12.0]),
@@ -206,7 +208,7 @@ fn an_endpoint_or_missing_dv_row_governs_an_addl_implied_dose_matches_nonmem() {
         ("4", at15),
         ("5", at15),
         ("6", &[15.0, 24.0]),
-        ("7", at15),
+        ("7", &[0.0, 15.0]),
     ];
     worst_pred_error("addl_endpoint", "addl_endpoint", "addl_endpoint", pk_only);
     worst_pred_error("addl_endpoint", "addl_endpoint_ode", "addl_endpoint", pk_only);

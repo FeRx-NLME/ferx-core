@@ -546,6 +546,7 @@ const T_JET: u8 = 30;
 const T_FLOOR: u8 = 31;
 const T_CEIL: u8 = 33;
 const T_ROUND: u8 = 34;
+const T_SQRT_VM: u8 = 35;
 const T_GATE: u8 = 32;
 /// A comparison: this plus its `ir::Cc`.
 const T_CMP: u8 = 40;
@@ -1032,6 +1033,9 @@ impl RecHooks for Tr {
     fn note_declined() {
         note_nonfinite();
     }
+    fn note_point_decline(why: &str) {
+        fail_here(why);
+    }
     /// A chunk boundary: sharing (hash-consing) restarts, so a chunk's text depends only
     /// on its own event, never on which values an earlier event happened to compute.
     fn chunk_mark() {
@@ -1047,7 +1051,7 @@ impl RecHooks for Tr {
         auto: &mut dyn std::any::Any,
     ) -> Option<(Vec<crate::ode::SolPointG<Self>>, Vec<crate::ode::SolPointG<Self>>)> {
         let auto = auto.downcast_mut::<crate::ode::solver::OdeAutoSwitchState>()?;
-        ode_loop::record_segment(rhs, u0, t_span, params, saveat, interp_at, opts, auto)
+        Some(ode_loop::record_segment(rhs, u0, t_span, params, saveat, interp_at, opts, auto))
     }
     fn span_hint(t0: Self, t1: Self) {
         SPAN.with(|s| s.set(Some((t0.r, t0.v, t0.dep, t1.r, t1.v, t1.dep))));
@@ -1192,6 +1196,10 @@ impl crate::sens::num::vm::VmArith for Tr {
     }
     fn same_bits(&self, other: &Self) -> bool {
         self.r == other.r && self.dep == other.dep && self.v.to_bits() == other.v.to_bits()
+    }
+    fn sqrt_vm(self) -> Self {
+        let v = if self.v >= 0.0 { self.v } else { 0.0 };
+        self.unary(T_SQRT_VM, Unary::SqrtRhs, v.sqrt())
     }
 }
 
@@ -1749,7 +1757,17 @@ fn tangent(g: &Flat, h: &impl Fn(u32) -> Tr, tan: &HashMap<u32, Tr, FxBuild>) ->
             y
         }),
         Flat::Pow { d, a, e } => {
-            let base = t(a).map(|x| h(e) * h(a).pow(h(e) - Tr::k(1.0)) * x);
+            // `e·aᵉ⁻¹`; at a zero base `1` for `e = 1` and `0` otherwise, as the forward duals
+            // and the native tangent (`rhs_ir`'s `powf_base_slope`) have it: taken literally,
+            // `0.56·0^(−0.44)` is `inf`, a `NaN` once a zero tangent multiplies it (#3158). The
+            // power reads `1` off the zero base, so the arm not taken stays finite, and there
+            // `e·1^(e−1)` is already the `1` that `e = 1` keeps.
+            let at0 = |x: Tr, y: Tr| Tr::select_if(BranchCmp::Eq, h(a), Tr::k(0.0), x, y);
+            let linear = |x: Tr, y: Tr| Tr::select_if(BranchCmp::Eq, h(e), Tr::k(1.0), x, y);
+            let base = t(a).map(|x| {
+                let d = h(e) * at0(Tr::k(1.0), h(a)).pow(h(e) - Tr::k(1.0));
+                at0(linear(d, Tr::k(0.0)), d) * x
+            });
             let expo = t(e).map(|y| {
                 // `aᵉ·ln a`, defined for `a > 0`; `0^e` is flat in `e` there. A selection, not
                 // a branch (see `Unary::Abs` below); `ln` reads `1` off the domain, so the arm
@@ -1830,6 +1848,12 @@ fn tangent(g: &Flat, h: &impl Fn(u32) -> Tr, tan: &HashMap<u32, Tr, FxBuild>) ->
 }
 
 impl Recording {
+    /// The recorded program's length: what a structural test of a kernel's cost reads.
+    #[cfg(test)]
+    pub(crate) fn n_ops(&self) -> usize {
+        self.code.len()
+    }
+
     /// Whether every register's recorded value was finite: the point is one the value path can
     /// score (a plan that does not serve at its own point says something about the plan only
     /// then).

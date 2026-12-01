@@ -2250,6 +2250,39 @@ fn profile_solve_from_a_previous_solve_starts_at_its_mode() {
     );
 }
 
+/// #2899: a subject with no observations, whose mode is exactly zero, is multi-started by the
+/// cold start solve and not again by one warm from a previous solve (#2691's `Solved`); before,
+/// its zero read as the cold placeholder at every start solve (on F1 with one such subject,
+/// 47 multi-starts in a fit against 14).
+#[test]
+fn profile_start_solve_takes_a_solved_zero_mode_as_warm() {
+    use crate::estimation::inner_optimizer::record_inner_solves;
+    use crate::estimation::inner_optimizer::test_helpers::on_one_thread;
+    let mut p = prep(F1, F1_DATA, Some(2), |t| t);
+    let empty = p.population.subjects.len() - 1;
+    let s = &mut p.population.subjects[empty];
+    s.id = "EMPTY".into();
+    s.obs_times.clear();
+    s.observations.clear();
+    s.obs_cmts.clear();
+    s.cens.clear();
+    s.occasions.clear();
+    let layout = layout_of(&p);
+    let o = options(&p);
+    let c = ctx(&p, &layout, &o);
+    let runs = |warm: &ProfileWarm, at: &ModelParameters| {
+        let (s, rec) = on_one_thread(|| {
+            record_inner_solves(|| c.solve(at, warm).expect("the solve converges"))
+        });
+        let n = rec.multistarts.iter().filter(|id| *id == "EMPTY").count();
+        (s, n)
+    };
+    let (first, cold) = runs(&ProfileWarm::from_template(&layout, &p.init_params), &p.init_params);
+    let (_, warm) = runs(&ProfileWarm::from_solve(&layout, &first), &first.params);
+    assert!(cold > 0, "the cold start solve multi-starts it");
+    assert_eq!(warm, 0, "a start solve warm from its zero mode does not");
+}
+
 /// The profiled covariance step handed the fit's (η̂, κ̂) — what `fit()` and `run_covariance`
 /// both hand it — starts its re-profiling pass there. Every later re-solve warm-starts from a
 /// mode an earlier solve of the same subject returned, κ̂ included: the re-profiling solves
@@ -2762,6 +2795,62 @@ fn the_profiled_covariance_step_reports_its_fd_profile_gradients() {
             p.population.subjects.len()
         )
     );
+}
+
+/// #3097: on the stencil route (`analytic_cov_hessian = false`) the step reports the
+/// fallbacks of the stencil's own solves, at the points its Hessian read: subject 0 declined
+/// in every solve is named, and the same step without the decline names nobody. One rayon
+/// thread, so the decline reaches the stencil's solves. Dies when the stencil route drops
+/// its solves' fallbacks, or `reads` rejects every point.
+#[test]
+fn the_profiled_covariance_stencil_reports_its_fd_profile_gradients() {
+    use crate::estimation::inner_optimizer::test_helpers::on_one_thread;
+    let p = prep(F2, F2_DATA, Some(2), |t| t);
+    let o = FitOptions { analytic_cov_hessian: false, ..options(&p) };
+    let mine = |out: &CovStepOutcome| -> Vec<String> {
+        out.warnings.iter().filter(|w| w.contains("during the covariance step")).cloned().collect()
+    };
+    let (forced, n) = on_one_thread(|| with_declined(0, || cov_step(&p, &o)));
+    assert_eq!(n, 0, "fixture: the stencil route, not the Schur complement");
+    let want = profile_fd_gradient_warning(
+        &p.population,
+        &std::collections::BTreeSet::from([0]),
+        "during the covariance step",
+    )
+    .unwrap();
+    assert_eq!(mine(&forced), vec![want], "{:?}", forced.warnings);
+    let (plain, _) = on_one_thread(|| cov_step(&p, &o));
+    assert!(mine(&plain).is_empty(), "{:?}", plain.warnings);
+}
+
+/// #3097: `StencilFallbacks` keeps a solve's subjects only where the stencil's Hessian read
+/// its point: the estimate, a kept axis step and an off-diagonal pair, not an axis step the
+/// stencil never took (a discarded floor or halving pass). With no stencil only the estimate
+/// counts. Two solves at one axis point pool into one key. Dies when the axis filter is
+/// dropped (subject 2 appears), rejects read points (1 disappears), or a bucket is lost.
+#[test]
+fn the_covariance_warning_reads_only_the_stencils_points() {
+    use crate::estimation::covariance::fd_ofv_hessian_gated;
+    use crate::estimation::parameterization::fd_step;
+    let (x_hat, floor, eps) = ([1.0, 2.0], [1.0, 1.0], 1e-2);
+    let f = |x: &[f64]| x[0] * x[0] + x[0] * x[1] + x[1] * x[1];
+    let opts = FitOptions::default();
+    let st =
+        fd_ofv_hessian_gated(2, &x_hat, &[0, 1], &floor, eps, f(&x_hat), &f, None, &opts).unwrap();
+    let (h0, h1) = (fd_step(eps, x_hat[0], floor[0]), fd_step(eps, x_hat[1], floor[1]));
+    let log = || {
+        let mut log = StencilFallbacks::default();
+        log.record(&x_hat, &x_hat, &[0]);
+        log.record(&x_hat, &[x_hat[0] + h0, x_hat[1]], &[1]);
+        log.record(&x_hat, &[x_hat[0] + h0, x_hat[1]], &[4]);
+        log.record(&x_hat, &[x_hat[0] + 0.5 * h0, x_hat[1]], &[2]);
+        log.record(&x_hat, &[x_hat[0] - h0, x_hat[1] + h1], &[3]);
+        assert_eq!(log.axis.len(), 2, "one key per axis point");
+        log
+    };
+    let set = |v: &[usize]| v.iter().copied().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(log().read(Some(&st), &x_hat), set(&[0, 1, 3, 4]));
+    assert_eq!(log().read(None, &x_hat), set(&[0]));
 }
 
 /// #2405: the warning is classified by its code, not its prose. Both phases' text is
@@ -4254,24 +4343,18 @@ fn level_block_gaps(p: &crate::api::PreparedRun) -> (f64, f64, f64, f64) {
     let o = options(p);
     let cp = cov_point(p, &layout, &o);
     let c = cov_ctx(p, &layout, &o);
-    let (_, ls) = c.block_steps(&cp.hold, &cp.x_hat, &cp.free, &cp.solve).unwrap();
+    let (tf, ls) = c.block_steps(&cp.hold, &cp.free, &cp.solve).unwrap();
     // The structural steps well below the stencil's default, whose truncation would be
     // most of the gap (`level_blocks_over_levels_are_the_theta_hessian`).
-    let ts: Vec<f64> = cp
-        .free
-        .iter()
-        .map(|&i| {
-            let floor = fd_step_floor(&cp.hold, &c.model, i);
-            fd_step(LEVEL_BLOCKS_ORACLE_STEP, cp.x_hat[i], floor)
-        })
-        .collect();
+    let ob = FitOptions { fd_hessian_step: LEVEL_BLOCKS_ORACLE_STEP, ..o.clone() };
+    let cb = cov_ctx(p, &layout, &ob);
     let pt = crate::sens::ode_provider::adjoint::PackedPoint::new(&cp.hold, &cp.x_hat).unwrap();
     let per: Vec<(f64, f64, f64, f64)> = (0..p.population.subjects.len())
         .into_par_iter()
         .map(|i| {
             assert!(!cp.solve.off_mode[i], "subject {i} is off its mode");
             let (fd_d, fd_b) =
-                c.subject_blocks_fd(i, &cp.hold, &cp.x_hat, &cp.free, &cp.solve, &ts, &ls);
+                cb.subject_blocks_fd(i, &cp.hold, &cp.x_hat, &cp.free, &cp.solve, &tf, &ls);
             // `Aᵢ`'s FD at the step production gives a declined subject (`level_blocks`).
             let fd_a = c.subject_structural_fd(i, &cp.hold, &cp.x_hat, &cp.free, &cp.solve);
             let (ad_a, ad_b, ad_d) = c
@@ -4983,6 +5066,35 @@ fn a_certified_fallback_takes_the_adjoint_level_gradient() {
     assert!(f2 <= CERTIFIED_FALLBACK_GAP, "F2: {f2:.3e} SE");
     assert!(nested <= CERTIFIED_FALLBACK_GAP, "nested: {nested:.3e} SE");
     assert!(nested_short > 1.0, "the straddle is gone: {nested_short:.3e} SE");
+}
+
+/// #3098: the #2406 twin of a subject's structural FD block (`resolved_term`, the τ/100
+/// re-solve of `subject_structural_fd`) declines a re-solve that fell to Nelder–Mead, though
+/// it converged. The fallback is the certified one of [`certified_and_short_gaps`]: a short
+/// BFGS warm-started off the mode, which the certificate passes, so `resolve` returns a
+/// finite term that `off_mode` keeps — only the twin's `resolved` test turns it away. The
+/// same subject re-solved from its mode is resolved and keeps its term. Mutation: reading
+/// `Some(2.0 * s.nll)` in `resolved_term` (or `resolved: true` in `resolve`) fails the first
+/// assertion.
+#[test]
+fn the_profile_twin_declines_a_converged_fallback() {
+    let p = prep(F2, F2_DATA, Some(3), |t| t);
+    let layout = layout_of(&p);
+    let o = options(&p);
+    let short = FitOptions { inner_maxiter: 2, ..o.clone() };
+    let (cf, cs) = (ctx(&p, &layout, &o), ctx(&p, &layout, &short));
+    let params = &p.init_params;
+    let mode = cf.resolve(0, params, &DVector::zeros(cf.model.n_eta));
+    assert!(!mode.off_mode && mode.resolved, "fixture: the reference is a resolved mode");
+    let off = mode.warm().add_scalar(1e-2);
+    let fb = cs.resolve(0, params, &off);
+    assert!(
+        !fb.unconverged && fb.fallback && !fb.off_mode && fb.nll.is_finite(),
+        "fixture: not a certified fallback: {fb:?}"
+    );
+    assert_eq!(cs.resolved_term(0, params, &off), None, "the twin kept a fallback's term");
+    let at_mode = cf.resolved_term(0, params, &mode.warm()).expect("a resolved re-solve");
+    assert!(at_mode.is_finite(), "{at_mode}");
 }
 
 /// #2588 (M8): the profile solve's `n_nm_polished` is the population loop's count at the
@@ -6270,7 +6382,7 @@ fn floor_warning(f: &crate::FitResult) -> Option<&String> {
 
 /// T4. F2, two studies, unprofiled, `inner_maxiter = 1` (#2629): the first L-BFGS run puts
 /// TVE0 on the floor, the floor escape restarts it, and the restart stops at 42.788001 with
-/// EMAX = 3.309e-10 — 1.197 ln-units above the floor, so not on it, where raising EMAX to
+/// EMAX = 3.298e-10 — 1.193 ln-units above the floor, so not on it, where raising EMAX to
 /// its probe point 0.008 still drops the OFV by 0.021. The optimum is 22.139638. Before the
 /// fix this was reported `converged: true` with the restart's success warning. The
 /// re-scored reported point is the same 42.788001 at any inner budget, so the budget is not
@@ -6284,8 +6396,8 @@ fn a_restart_left_just_above_the_floor_is_not_reported_converged() {
     assert!(!trapped.converged, "{:?}", trapped.warnings);
     let w = floor_warning(&trapped).expect("a floor-escape warning");
     assert!(
-        w.contains("but stopped with EMAX below 1/1000 of its start (EMAX = 3.309e-10)")
-            && w.contains("(OFV 42.766729 with it at EMAX = 8.000e-3, against 42.788001")
+        w.contains("but stopped with EMAX below 1/1000 of its start (EMAX = 3.298e-10)")
+            && w.contains("(OFV 42.766730 with it at EMAX = 8.000e-3, against 42.788001")
             && w.contains("the fit is not reported as converged")
             && !w.contains("on the floor again")
             && !w.contains("TVE0 just above"),
@@ -6383,20 +6495,11 @@ fn a_profiled_budget_is_spent_only_before_or_during_a_leg() {
     }
 }
 
-/// #2678: the profile's two finite-difference Hessians, the `A_p` stencil (off the exact route)
-/// and a declined subject's `Aᵢ`, step a small identity-packed θ by its `|θ₀|` floor. F2 with a
-/// Hill exponent `HH = 1 + G + c`, `G` declared at `1e-4` and shifted to F2's optimum
-/// `Ĝ = 1.1064`, so it is the objective with `G` on a floored step. Ungated, both steps
-/// failed as not positive definite (eigenvalues to −4.8e4 and −967); with `G` declared at 1
-/// both succeed. Gated, the #2406 twin re-solves the profile (the subject) at τ/100. Measured
-/// (macOS arm64): the stencil's var(G) 1.3e-4 from the exact route's, and the mixed step
-/// 6.7e-4 from the exact one on the correlation scale; with `G` declared at 1, 3.8e-4 and
-/// 6.6e-4. The stencil's G row, through the ungated `Bᵢ`: 8.4e-4 (declared at 1: 9.2e-4). Needs F2's twelve studies: on fewer, κ collapses and neither route is positive
-/// definite.
-#[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
-fn the_profile_stencils_resolve_a_small_exponents_step() {
-    let (t0, g_hat) = (1e-4, 1.1063515493553668);
+/// F2 with a Hill exponent `HH = 1 + G + c`, `G` declared at `t0` and shifted to F2's optimum
+/// `Ĝ = 1.1064`, so it is the objective with `G` on a `|t0|`-floored step; the other
+/// parameters at F2's estimates.
+fn f2_hill(t0: f64) -> crate::api::PreparedRun {
+    let g_hat = 1.1063515493553668;
     let edit = move |t: String| {
         let t = t
             .replace(
@@ -6427,6 +6530,22 @@ fn the_profile_stencils_resolve_a_small_exponents_step() {
         &[1.0371184297143634],
         vec!["KAPPA_ARM".into()],
     ));
+    p
+}
+
+/// #2678: the profile's two finite-difference Hessians, the `A_p` stencil (off the exact route)
+/// and a declined subject's `Aᵢ`, step a small identity-packed θ by its `|θ₀|` floor.
+/// [`f2_hill`] with `G` declared at `1e-4`. Ungated, both steps
+/// failed as not positive definite (eigenvalues to −4.8e4 and −967); with `G` declared at 1
+/// both succeed. Gated, the #2406 twin re-solves the profile (the subject) at τ/100. Measured
+/// (macOS arm64): the stencil's var(G) 1.3e-4 from the exact route's, and the mixed step
+/// 6.7e-4 from the exact one on the correlation scale; with `G` declared at 1, 3.8e-4 and
+/// 6.6e-4. The stencil's G row, through the gated `Bᵢ` (#3096): 8.4e-4 (declared at 1: 9.2e-4). Needs F2's twelve studies: on fewer, κ collapses and neither route is positive
+/// definite.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn the_profile_stencils_resolve_a_small_exponents_step() {
+    let p = f2_hill(1e-4);
     let gk = p.parsed.model.theta_names.iter().position(|n| n == "G").unwrap();
     let o = options(&p);
     let exact = cov_step(&p, &o).0.matrix.expect("the exact route's matrix");
@@ -6449,12 +6568,65 @@ fn the_profile_stencils_resolve_a_small_exponents_step() {
             })
     };
     let gap = (0..exact.nrows()).map(|i| row_gap(&mixed, i)).fold(0.0, f64::max); // nan-ok: row_gap asserts each entry finite
-                                                                                  // G's covariances with the levels run through the ungated `Bᵢ` (#2992 review r1 row 5).
+                                                                                  // G's covariances with the levels run through `Bᵢ` (#2992 review r1 row 5, #3096).
     let g_row = row_gap(&stencil, gk);
+    let levels = layout_of(&p).coords;
+    let g_levels = levels
+        .iter()
+        .map(|&j| {
+            let g = (stencil[(gk, j)] - exact[(gk, j)]).abs()
+                / (exact[(gk, gk)] * exact[(j, j)]).sqrt();
+            assert!(g.is_finite());
+            g
+        })
+        .fold(0.0_f64, f64::max); // nan-ok: each entry asserted finite
     eprintln!(
-        "MEASURE #2678 profile: stencil var(G) rel {rel:e}, G row {g_row:e}, mixed gap {gap:e}"
+        "MEASURE #2678 profile: stencil var(G) rel {rel:e}, G row {g_row:e}, G-level {g_levels:e}, mixed gap {gap:e}"
     );
     assert!(rel < 2e-3, "stencil var(G): rel {rel:e}");
     assert!(g_row < 2e-3, "stencil G row: {g_row:e}");
     assert!(gap < R2_MIXED_GAP, "mixed gap {gap:e}");
+}
+
+/// #3096: a subject's re-solved `Bᵢ` ([`ProfileCtx::subject_blocks_fd`]) passes the #2406 gate
+/// on a floored θ. On [`f2_hill`] with `G` declared at `1e-6`, every subject's `G` row of
+/// `Bᵢ` at the production steps against the adjoint's, worst cell relative. Measured (macOS
+/// arm64): 5.4e-5 gated (1e-4 declared: 5.4e-5), 9.7e-5 ungated (6.5e-5); declared at 1
+/// (floor 1, no gate) 3.5e-4, its step's truncation. So the ungated step is not wrong here,
+/// the warm re-solves resolving it to 1e-4, and the gate tightens it 1.8×. On the stencil
+/// route's covariance matrix the two are the same to three digits (`G`'s covariances with
+/// the levels 1.37e-4 from the exact route's either way, at `1e-4` and `1e-6`). Dies if the
+/// gate is dropped from `subject_blocks_fd` (9.7e-5 > the bound).
+#[test]
+fn the_profile_b_block_resolves_a_small_exponents_step() {
+    let p = f2_hill(1e-6);
+    let gk = p.parsed.model.theta_names.iter().position(|n| n == "G").unwrap();
+    let layout = layout_of(&p);
+    let o = options(&p);
+    let cp = cov_point(&p, &layout, &o);
+    let c = cov_ctx(&p, &layout, &o);
+    let (floors, ls) = c.block_steps(&cp.hold, &cp.free, &cp.solve).unwrap();
+    let s = cp.free.iter().position(|&i| i == gk).unwrap();
+    assert_eq!(floors[s], 1e-6, "fixture: G is floored at its declared value");
+    let pt = crate::sens::ode_provider::adjoint::PackedPoint::new(&cp.hold, &cp.x_hat).unwrap();
+    let worst = (0..p.population.subjects.len())
+        .into_par_iter()
+        .map(|i| {
+            let (_, fd) =
+                c.subject_blocks_fd(i, &cp.hold, &cp.x_hat, &cp.free, &cp.solve, &floors, &ls);
+            let (_, ad, _) = c
+                .subject_blocks_adjoint(i, &pt, &cp.free, &cp.solve)
+                .unwrap_or_else(|| panic!("subject {i}: the adjoint declined"));
+            (0..fd.ncols())
+                .map(|a| {
+                    assert!(ad[(s, a)].abs() > 0.1, "fixture: subject {i} reads G ({ad})");
+                    let rel = (fd[(s, a)] - ad[(s, a)]).abs() / ad[(s, a)].abs();
+                    assert!(rel.is_finite(), "subject {i}: FD {}", fd[(s, a)]);
+                    rel
+                })
+                .fold(0.0_f64, f64::max) // nan-ok: each entry asserted finite
+        })
+        .reduce(|| 0.0, f64::max); // nan-ok: each entry asserted finite
+    eprintln!("MEASURE #3096 profile Bi G row at 1e-6: worst rel {worst:e}");
+    assert!(worst < 7.5e-5, "worst rel {worst:e}");
 }

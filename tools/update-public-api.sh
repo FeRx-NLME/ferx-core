@@ -5,7 +5,7 @@
 #   tools/update-public-api.sh          # rewrite api/ferx-core-public-api.txt
 #   tools/update-public-api.sh --check  # diff against it; non-zero on drift
 #
-# This is A2 of #1114: `ferx-tools` can only touch `pub` items, so the way the
+# This is A2 of #1114: the members can only touch `pub` items, so the way the
 # boundary rots is `ferx-core` growing an ad-hoc `pub` in the same PR that needs
 # it. Committing the surface and diffing it in CI turns every widening into an
 # explicit reviewable line in the diff instead of something buried in a 400-line
@@ -18,11 +18,12 @@ set -euo pipefail
 
 # ── Pinned toolchain ────────────────────────────────────────────────────────
 # The output is rustdoc-JSON-derived, so it moves whenever rustdoc's JSON format
-# or rendering does — i.e. potentially every night. `rust-toolchain.toml` says a
-# bare `nightly`, which would make this baseline drift on its own and produce
-# red diffs unrelated to any PR. `RUSTUP_TOOLCHAIN` takes precedence over
-# `rust-toolchain.toml` (the same override the coverage jobs use to pin
-# `stable`), so pin a *dated* nightly here. Bumping it is a deliberate act: bump
+# or rendering does — i.e. potentially every night — and only nightly emits it.
+# `rust-toolchain.toml` says `stable`, and an unpinned nightly would make this
+# baseline drift on its own and produce red diffs unrelated to any PR.
+# `RUSTUP_TOOLCHAIN` takes precedence over `rust-toolchain.toml` (the same
+# override every CI job uses to name its channel), so pin a *dated* nightly
+# here. Bumping it is a deliberate act: bump
 # the date, rerun without `--check`, and commit the regenerated baseline in the
 # same PR.
 PINNED_TOOLCHAIN="${FERX_API_TOOLCHAIN:-nightly-2026-05-29}"
