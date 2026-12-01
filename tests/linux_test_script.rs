@@ -51,14 +51,20 @@ fn run_script(docker: &Path, args: &[&str]) -> Output {
         .expect("spawn bash tools/linux-test.sh")
 }
 
-/// The two halves of a `--dry-run`: the `docker run` argv (whitespace-split) and the
-/// in-container script's lines.
+/// The three parts of a `--dry-run`: the image tag and its recipe, the `docker run` argv
+/// (whitespace-split) and the in-container script's lines.
 struct DryRun {
+    image: String,
+    recipe: Vec<String>,
     argv: Vec<String>,
     inner: Vec<String>,
 }
 
 fn dry_run(args: &[&str]) -> DryRun {
+    dry_run_of(&repo_root().join("tools/linux-test.sh"), args, &[])
+}
+
+fn dry_run_of(script: &Path, args: &[&str], env: &[(&str, &str)]) -> DryRun {
     let dir = scratch_dir();
     // A docker that leaves evidence if anything calls it. `/nonexistent` would also do for
     // "not called", but only by failing loudly; this one proves the negative even if a
@@ -66,7 +72,14 @@ fn dry_run(args: &[&str]) -> DryRun {
     let sentinel = dir.path().join("docker-was-called");
     let docker =
         write_exe(dir.path(), "docker", &format!("touch '{}'\nexit 0", sentinel.display()));
-    let out = run_script(&docker, args);
+    let out = Command::new("bash")
+        .arg(script)
+        .args(args)
+        .env("FERX_DOCKER", &docker)
+        .envs(env.iter().copied())
+        .current_dir(repo_root())
+        .output()
+        .expect("spawn bash linux-test.sh");
     assert!(
         out.status.success(),
         "--dry-run must exit 0 without docker; got {:?}\nstderr: {}",
@@ -79,7 +92,14 @@ fn dry_run(args: &[&str]) -> DryRun {
     );
     let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
     let mut lines = stdout.lines();
-    assert_eq!(lines.next(), Some("# docker command:"), "dry-run layout:\n{stdout}");
+    let image = lines
+        .next()
+        .and_then(|l| l.strip_prefix("# image "))
+        .and_then(|l| l.strip_suffix(", built on first use from:"))
+        .unwrap_or_else(|| panic!("dry-run layout:\n{stdout}"))
+        .to_string();
+    let recipe =
+        lines.by_ref().take_while(|l| *l != "# docker command:").map(str::to_string).collect();
     let argv = lines
         .next()
         .expect("the docker argv line")
@@ -87,7 +107,7 @@ fn dry_run(args: &[&str]) -> DryRun {
         .map(str::to_string)
         .collect();
     assert_eq!(lines.next(), Some("# inner script ($inner):"), "dry-run layout:\n{stdout}");
-    DryRun { argv, inner: lines.map(str::to_string).collect() }
+    DryRun { image, recipe, argv, inner: lines.map(str::to_string).collect() }
 }
 
 impl DryRun {
@@ -98,6 +118,16 @@ impl DryRun {
 
     fn inner_line(&self, pred: impl Fn(&str) -> bool) -> Option<usize> {
         self.inner.iter().position(|l| pred(l))
+    }
+
+    /// The name of the volume mounted at `dest`.
+    fn volume_at(&self, dest: &str) -> String {
+        let suffix = format!(":{dest}");
+        let v = self.values("-v");
+        v.iter()
+            .find_map(|m| m.strip_suffix(suffix.as_str()))
+            .unwrap_or_else(|| panic!("no volume mounted at {dest}: {v:?}"))
+            .to_string()
     }
 }
 
@@ -227,19 +257,199 @@ fn amd64_switches_platform_and_volumes_together() {
         "--amd64 must pass --platform linux/amd64"
     );
 
-    let nv = native.values("-v");
-    let av = amd.values("-v");
+    // Every cache and the image tag switch together: a cross-arch target dir fails with
+    // `exec format error`, not a rebuild, and one local tag holds one platform.
+    for dest in ["/target", "/usr/local/cargo/registry", "/usr/local/rustup"] {
+        let (n, a) = (native.volume_at(dest), amd.volume_at(dest));
+        assert!(
+            !n.ends_with("-amd64") && a == format!("{n}-amd64"),
+            "--amd64 must use the native volume's -amd64 twin at {dest}: {n} vs {a}"
+        );
+    }
     assert!(
-        nv.contains(&"ferx-linux-target:/target")
-            && nv.contains(&"ferx-linux-registry:/usr/local/cargo/registry"),
-        "native run uses the unsuffixed volumes: {nv:?}"
+        !native.image.ends_with("-amd64") && amd.image == format!("{}-amd64", native.image),
+        "--amd64 must tag its own image: {} vs {}",
+        native.image,
+        amd.image
     );
     assert!(
-        av.contains(&"ferx-linux-target-amd64:/target")
-            && av.contains(&"ferx-linux-registry-amd64:/usr/local/cargo/registry"),
-        "--amd64 must use its own -amd64 volumes (a cross-arch target dir fails with \
-         `exec format error`, not a rebuild): {av:?}"
+        native.argv.contains(&native.image) && amd.argv.contains(&amd.image),
+        "docker run must use the image the dry-run names"
     );
+}
+
+#[test]
+fn image_carries_cmake_so_runs_need_no_apt() {
+    let d = dry_run(&["--dry-run", "--", "test"]);
+    assert!(
+        d.image.starts_with("ferx-linux-test:"),
+        "the run image is the derived one, not bare rust:1: {}",
+        d.image
+    );
+    assert_eq!(d.recipe.first().map(String::as_str), Some("FROM rust:1"), "{:?}", d.recipe);
+    assert!(
+        d.recipe.iter().any(|l| l.contains("apt-get install") && l.contains("cmake")),
+        "the image recipe must install cmake (nlopt needs it): {:?}",
+        d.recipe
+    );
+    assert!(
+        !d.inner.iter().any(|l| l.contains("apt-get")),
+        "the per-run script must not apt-install anything (#1694: offline runs exit 2):\n{}",
+        d.inner.join("\n")
+    );
+}
+
+#[test]
+fn toolchain_is_installed_explicitly_into_a_rustup_volume() {
+    let d = dry_run(&["--dry-run", "--", "test"]);
+    assert_eq!(d.volume_at("/usr/local/rustup"), "ferx-linux-rustup");
+
+    let install = d.inner_line(|l| l.starts_with("rustup toolchain install")).expect(
+        "the inner script must run `rustup toolchain install` (auto-install is deprecated)",
+    );
+    let cd = d.inner_line(|l| l == "cd /src").expect("cd /src");
+    let marker = d.inner_line(|l| l.starts_with("echo \"ferx-platform:")).expect("marker");
+    assert!(
+        cd < install && install < marker,
+        "install must run inside /src (where rust-toolchain.toml is) and before the marker \
+         reads `rustc -V`:\n{}",
+        d.inner.join("\n")
+    );
+    // No argument: the channel comes from rust-toolchain.toml, never from this script.
+    assert!(
+        d.inner[install].trim_end_matches(['\\', ' ']).ends_with("2>&1")
+            && !d.inner[install].contains("stable"),
+        "`rustup toolchain install` takes no toolchain argument: {}",
+        d.inner[install]
+    );
+    // Offline, a failed install warns and carries on with the volume's toolchain.
+    let fallback = &d.inner[install + 1];
+    assert!(
+        fallback.trim_start().starts_with("|| echo")
+            && fallback.contains("offline")
+            && !fallback.contains("exit"),
+        "a failed install must warn, not abort: {fallback}"
+    );
+}
+
+/// A throwaway git repo holding a copy of the script, so the script sees another tree.
+fn script_in_other_tree(dir: &Path) -> PathBuf {
+    let ok = Command::new("git").args(["init", "-q"]).arg(dir).status().expect("git init");
+    assert!(ok.success(), "git init failed");
+    std::fs::create_dir(dir.join("tools")).expect("mkdir tools");
+    let script = dir.join("tools/linux-test.sh");
+    std::fs::copy(repo_root().join("tools/linux-test.sh"), &script).expect("copy script");
+    script
+}
+
+#[test]
+fn each_worktree_gets_its_own_target_volume() {
+    let here = dry_run(&["--dry-run", "--", "test"]).volume_at("/target");
+    let again = dry_run(&["--dry-run", "--", "test"]).volume_at("/target");
+    let dir = scratch_dir();
+    let other = dry_run_of(&script_in_other_tree(dir.path()), &["--dry-run", "--", "test"], &[]);
+    let there = other.volume_at("/target");
+
+    let hash = here.strip_prefix("ferx-linux-target-").unwrap_or_else(|| panic!("{here}"));
+    assert!(
+        hash.len() == 12 && hash.chars().all(|c| c.is_ascii_hexdigit()),
+        "target volume is ferx-linux-target-<12 hex>: {here}"
+    );
+    assert_eq!(here, again, "the same tree must reuse its volume, or every run is cold");
+    assert_ne!(
+        here, there,
+        "two trees must not share a target volume: one links against the other's \
+         artifacts and reports its tests (#1694)"
+    );
+    // The caches that are safe to share stay shared.
+    for dest in ["/usr/local/cargo/registry", "/usr/local/rustup"] {
+        assert_eq!(
+            dry_run(&["--dry-run", "--", "test"]).volume_at(dest),
+            other.volume_at(dest),
+            "{dest} is shared across trees"
+        );
+    }
+}
+
+#[test]
+fn cold_build_checks_free_space_first() {
+    let d = dry_run(&["--dry-run", "--", "test"]);
+    let gate = d
+        .inner_line(|l| l.contains("-z \"$(ls -A /target)\""))
+        .expect("the free-space check is gated on an empty target volume");
+    assert!(
+        d.inner[gate].starts_with("if [ 30 -gt 0 ]"),
+        "default threshold is 30 GB (a cold build takes ~25): {}",
+        d.inner[gate]
+    );
+    let refuse = d
+        .inner_line(|l| l.contains("cold build into an empty target volume"))
+        .expect("the refusal message");
+    assert!(
+        d.inner[refuse - 1].contains("-lt 30") && d.inner[refuse + 1].trim() == "exit 2",
+        "below the threshold the run must refuse with exit 2:\n{}",
+        d.inner.join("\n")
+    );
+    let cargo = d.inner_line(|l| l.starts_with("cargo ")).expect("cargo");
+    assert!(gate < cargo, "the check must run before cargo");
+
+    let off = dry_run_of(
+        &repo_root().join("tools/linux-test.sh"),
+        &["--dry-run", "--", "test"],
+        &[("FERX_LINUX_MIN_FREE_GB", "0")],
+    );
+    assert!(
+        off.inner.iter().any(|l| l.starts_with("if [ 0 -gt 0 ]")),
+        "FERX_LINUX_MIN_FREE_GB=0 must disable the check:\n{}",
+        off.inner.join("\n")
+    );
+
+    let dir = scratch_dir();
+    let docker = write_exe(dir.path(), "docker", "exit 0");
+    let out = Command::new("bash")
+        .arg(repo_root().join("tools/linux-test.sh"))
+        .args(["--dry-run", "--", "test"])
+        .env("FERX_DOCKER", &docker)
+        .env("FERX_LINUX_MIN_FREE_GB", "lots")
+        .output()
+        .expect("spawn");
+    assert_eq!(out.status.code(), Some(2), "a non-numeric threshold is a usage error");
+}
+
+#[test]
+fn image_is_built_only_when_missing() {
+    let dir = scratch_dir();
+    let log = dir.path().join("calls");
+    let marker = dir.path().join("image-present");
+    // Logs each subcommand; `image inspect` succeeds only once the marker exists.
+    let docker = write_exe(
+        dir.path(),
+        "docker",
+        &format!(
+            "echo \"$1\" >> '{log}'\n\
+             case \"$1\" in\n\
+               image) [ -e '{marker}' ] ;;\n\
+               build) cat > /dev/null; exit 0 ;;\n\
+               *) exit 0 ;;\n\
+             esac",
+            log = log.display(),
+            marker = marker.display()
+        ),
+    );
+    let calls = || {
+        let c = std::fs::read_to_string(&log).expect("read call log");
+        std::fs::remove_file(&log).expect("reset call log");
+        c.lines().map(str::to_string).collect::<Vec<_>>()
+    };
+
+    let out = run_script(&docker, &["--", "test"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(calls(), ["info", "image", "build", "run"], "missing image: build, then run");
+
+    std::fs::write(&marker, "").expect("mark image present");
+    let out = run_script(&docker, &["--", "test"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(calls(), ["info", "image", "run"], "present image: no rebuild");
 }
 
 #[test]
