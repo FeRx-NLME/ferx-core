@@ -512,16 +512,16 @@ fn a_live_exponent_at_a_zero_base_stays_in_adjoint_scope() {
     // `TVGAMMA` starts at 0.8 (the oracle's point, `moved_params`, is 0.73: the slope is infinite
     // at a zero base, #3151) and at 1.6 (1.46: the path that was never broken). Measured on
     // Linux x86_64: gradient vs `fd_oracle` 1.2e-8 and 8.0e-9, covariance Hessian vs
-    // `hessian_gaps` 3.3e-10 and 1.1e-10 (macOS arm64 agrees to the printed digits, TeunP's
-    // review of #3170); the bounds are 40x and 30x over those. The Hessian is the second-order
-    // pass through the `tangent` arm and the exponent's `ln 0` (#3173): per PR only at 0.8.
+    // `hessian_gaps` 3.3e-10 and 1.1e-10; the bounds are 40x and 30x over those. The Hessian is
+    // the second-order pass through the `tangent` arm and the exponent's `ln 0` (#3173), the
+    // cell that runs per PR (at 0.8); the gradient (#3151) is `powf_base_slope`'s (#3320).
     let model_at = |start: &str| {
         with_tol(parse_model_string(&hill.replace("START", start)).unwrap(), 1e-12, 1e-14)
     };
     let subject_of = |model: &CompiledModel| {
         subject(model, vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)], &TIMES, &[0.1, -0.05])
     };
-    for start in ["0.8", "1.6"] {
+    for start in oracle_cells(vec!["0.8", "1.6"], &[]) {
         let model = model_at(start);
         let worst = fd_oracle(&model, &subject_of(&model), true);
         assert!(worst < 5e-7, "GAMMA {start}: worst relative difference {worst:.2e}");
