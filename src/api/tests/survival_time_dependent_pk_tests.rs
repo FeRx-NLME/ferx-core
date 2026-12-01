@@ -591,29 +591,26 @@ fn missing_analysis_metadata_is_refused_rather_than_passed() {
     );
 }
 
-/// **A pinned limitation, not a desired property** (round-3 review of PR #1924, tracked as
-/// #1931). Both analyses are flow-insensitive with respect to *kills*: they union over
-/// every write to a slot and never notice that a later unconditional write discards an
-/// earlier one. So a model whose `TIME`-dependent definition is dead — overwritten before
-/// anything reads it — is refused although its effective `$PK` is time-free.
+/// #1931 (round-3 review of PR #1924): both analyses are aware of *kills*, so a model whose
+/// `TIME`-dependent definition is dead — overwritten before anything reads it — is accepted,
+/// since its effective `$PK` is time-free.
 ///
 /// Two shapes, one per analysis: a dead store in `[individual_parameters]` (the taint
 /// mask) and one among the `[odes]` intermediates (the dependency slice). Each is paired
-/// with its **live twin**, differing only in the dead line's absence, which must be
-/// accepted or refused for the real reason — that is what keeps this from being a test
-/// that passes because everything is refused.
+/// with a **twin** differing by one line: the `[individual_parameters]` one without the
+/// dead line (accepted), the `[odes]` one without the kill (refused for `CL`, so the slice
+/// still follows a live read). The `[individual_parameters]` mask's live side is
+/// `a_conditional_overwrite_does_not_kill_a_time_dependent_definition`.
 ///
 /// A third arm covers the sibling imprecision — a `TIME` term that **cancels**
 /// (`+ 0.0 * TIME`) is a `TIME` read to a structural test — which is not #1931: no
 /// definition is killed there, the value simply does not depend on `TIME`, and deciding it
 /// would mean constant-folding the program.
 ///
-/// The error direction is the safe one in all three: a loud over-refusal whose remedy
-/// (delete the dead line, or the cancelling term) is right for the model anyway, rather
-/// than a silent freeze. When #1931 lands, its two `assert!(… .is_some())` below become
-/// `assert_eq!(…, None)`; the cancelling arm stays as it is.
+/// The cancelling arm stays a pinned limitation: a loud over-refusal whose remedy (delete the
+/// term) is right for the model anyway, rather than a silent freeze.
 #[test]
-fn the_time_mask_and_the_slice_ignore_a_killed_definition() {
+fn the_time_mask_and_the_slice_drop_a_killed_definition() {
     // `[individual_parameters]`: `CL`'s TIME-dependent definition is overwritten.
     let dead_indiv = joint_model(
         "  CL   = TVCL * (1.0 + TVKT * TIME) * exp(ETA_CL)\n  \
@@ -624,9 +621,10 @@ fn the_time_mask_and_the_slice_ignore_a_killed_definition() {
          BETA = TVBETA\n",
         PLAIN_ODES,
     );
-    assert!(
-        check_survival_time_dependent_pk(&dead_indiv).is_some(),
-        "#1931: the dead TIME-dependent definition of CL is still followed"
+    assert_eq!(
+        check_survival_time_dependent_pk(&dead_indiv),
+        None,
+        "#1931: the dead TIME-dependent definition of CL must not be followed"
     );
     // Its live twin: the dead line gone, nothing else changed — accepted.
     assert_eq!(
@@ -663,9 +661,10 @@ fn the_time_mask_and_the_slice_ignore_a_killed_definition() {
          d/dt(depot)   = -KA * depot\n  \
          d/dt(central) =  KA * depot - KEFF * central\n",
     );
-    assert!(
-        check_survival_time_dependent_pk(&dead_odes).is_some(),
-        "#1931: the dead read of CL in the [odes] intermediate is still followed"
+    assert_eq!(
+        check_survival_time_dependent_pk(&dead_odes),
+        None,
+        "#1931: the dead read of CL in the [odes] intermediate must not be followed"
     );
     // Its live twin: the same block with the kill removed, so `CL` genuinely reaches the
     // accumulator — refused, and for the right reason, which the message states.
@@ -684,6 +683,71 @@ fn the_time_mask_and_the_slice_ignore_a_killed_definition() {
     assert!(
         msg.contains("`CL` reads the `TIME` built-in and the [odes] RHS reads it"),
         "the live twin must be refused for CL: {msg}"
+    );
+}
+
+/// **A write inside an `if` arm is not a kill** (#1931): the path that skips the arm keeps
+/// the old value, so a `TIME`-dependent definition overwritten only conditionally is still
+/// live and must be refused. This is the false accept a kill-aware pass can make, and the
+/// reason the two passes take the union over an `if`'s paths rather than letting any write
+/// replace the taint.
+///
+/// Per analysis, two conditional overwrites — in the `then` arm with no `else` (the
+/// fall-through path keeps the old value) and in the `else` arm (the `then` arm keeps it) —
+/// must refuse, naming `CL`. Beside them, an `if`/`else` overwriting `CL` on **both** paths
+/// is a genuine kill and is accepted, so the refusals above are about the path that keeps
+/// the old value and not about the `if` itself. The conditions read only a θ (or a state),
+/// so no arm is refused for a `TIME`-reading condition.
+#[test]
+fn a_conditional_overwrite_does_not_kill_a_time_dependent_definition() {
+    const TIME_CL: &str = "  CL   = TVCL * (1.0 + TVKT * TIME) * exp(ETA_CL)\n";
+    const REST: &str = "  V    = TVV\n  KA   = TVKA\n  H0   = TVH0\n  BETA = TVBETA\n";
+    const FREE_CL: &str = "CL = TVCL * exp(ETA_CL)";
+    let refused_for_cl = |what: &str, model: &CompiledModel| {
+        let msg = check_survival_time_dependent_pk(model)
+            .unwrap_or_else(|| panic!("{what}: the TIME-dependent CL is live on one path"));
+        assert!(msg.contains("`CL` reads the `TIME` built-in"), "{what}: must name CL: {msg}");
+    };
+
+    // `[individual_parameters]`.
+    for (what, branch) in [
+        ("indiv, then arm", format!("  if (TVH0 > 0.0) {{\n    {FREE_CL}\n  }}\n")),
+        (
+            "indiv, else arm",
+            format!("  if (TVH0 > 0.0) {{\n    AUX = 1.0\n  }} else {{\n    {FREE_CL}\n  }}\n"),
+        ),
+    ] {
+        refused_for_cl(what, &joint_model(&format!("{TIME_CL}{branch}{REST}"), PLAIN_ODES));
+    }
+    let both = format!(
+        "{TIME_CL}  if (TVH0 > 0.0) {{\n    {FREE_CL}\n  }} else {{\n    CL = TVCL\n  }}\n{REST}"
+    );
+    assert_eq!(
+        check_survival_time_dependent_pk(&joint_model(&both, PLAIN_ODES)),
+        None,
+        "indiv: CL overwritten on both paths is a kill"
+    );
+
+    // `[odes]`: `KEFF = CL / V` overwritten only on one path still carries `CL`.
+    let ip = format!("{TIME_CL}{REST}");
+    let tail = "  d/dt(depot)   = -KA * depot\n  d/dt(central) =  KA * depot - KEFF * central\n";
+    for (what, branch) in [
+        ("odes, then arm", "  if (depot > 1.0) {\n    KEFF = 0.1\n  }\n"),
+        (
+            "odes, else arm",
+            "  if (depot > 1.0) {\n    AUX = 1.0\n  } else {\n    KEFF = 0.1\n  }\n",
+        ),
+    ] {
+        let odes = format!("  KEFF = CL / V\n{branch}{tail}");
+        refused_for_cl(what, &joint_model(&ip, &odes));
+    }
+    let odes = format!(
+        "  KEFF = CL / V\n  if (depot > 1.0) {{\n    KEFF = 0.1\n  }} else {{\n    KEFF = 0.2\n  }}\n{tail}"
+    );
+    assert_eq!(
+        check_survival_time_dependent_pk(&joint_model(&ip, &odes)),
+        None,
+        "odes: KEFF overwritten on both paths is a kill"
     );
 }
 

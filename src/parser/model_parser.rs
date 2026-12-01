@@ -31314,11 +31314,16 @@ impl OdeRhsProgram {
     /// `central` is what pulls `central` — and through its own derivative `CL` and `V` —
     /// into the slice.
     ///
-    /// A standard backward slice, by fixpoint over the var slots (a slot can be written
-    /// after the statement that reads it, so one pass is not enough):
+    /// A standard backward slice: a reverse pass over the statements maintaining the set
+    /// of **live** slots, repeated to a fixpoint over the states only (a state read at the
+    /// RHS's entry makes its own derivative needed):
     ///
     /// * seed `chz_slot` itself;
-    /// * a statement writing a slot already in the slice puts everything it reads in;
+    /// * a statement writing a live slot puts everything it reads in; an unconditional
+    ///   write also **kills** the slot, so a definition a later assignment discards never
+    ///   reaches the slice (#1931). A write inside an `if` arm kills only on that arm's
+    ///   path: the slots live before the `if` are the union over its arms and the
+    ///   fall-through;
     /// * an `if` whose branch `k` writes a slot in the slice puts the reads of
     ///   conditions **`0..=k`** in — and of no later one — since branch `k` runs exactly
     ///   when those decided it should; a needed `else` takes the whole prefix. Adding
@@ -31341,54 +31346,69 @@ impl OdeRhsProgram {
     /// `stmts`, so this falls out rather than needing a rule.
     #[cfg(feature = "survival")]
     pub(crate) fn chz_dependency_slice(&self, chz_slot: usize) -> Vec<bool> {
-        /// Every slot any statement in `stmts` writes, recursively.
-        fn writes_into(stmts: &[Statement], out: &mut Vec<usize>) {
-            for s in stmts {
-                match s {
-                    Statement::AssignBc(i, _)
-                    | Statement::AssignIdx(i, _)
-                    | Statement::DiffEqBc(i, _)
-                    | Statement::DiffEqIdx(i, _) => out.push(*i),
-                    Statement::Assign(..) | Statement::DiffEq(..) => {}
-                    Statement::If { branches, else_body } => {
-                        for (_, body) in branches {
-                            writes_into(body, out);
-                        }
-                        if let Some(eb) = else_body {
-                            writes_into(eb, out);
-                        }
-                    }
+        /// Does `stmts` write, on some path, a value something after it needs: a var slot
+        /// live after it, or the derivative of a needed state?
+        fn needed_write(stmts: &[Statement], live: &[bool], states: &[bool]) -> bool {
+            stmts.iter().any(|s| match s {
+                Statement::AssignBc(i, _) | Statement::AssignIdx(i, _) => {
+                    live.get(*i).copied().unwrap_or(true)
+                }
+                Statement::DiffEqBc(i, _) | Statement::DiffEqIdx(i, _) => {
+                    states.get(*i).copied().unwrap_or(true)
+                }
+                Statement::Assign(..) | Statement::DiffEq(..) => true,
+                Statement::If { branches, else_body } => {
+                    branches.iter().any(|(_, b)| needed_write(b, live, states))
+                        || else_body.as_deref().is_some_and(|b| needed_write(b, live, states))
+                }
+            })
+        }
+        /// Mark live (and in the slice) every slot `read(t)` says is read.
+        fn gen(read: impl Fn(usize) -> bool, live: &mut [bool], slice: &mut [bool]) {
+            for t in 0..live.len() {
+                if read(t) {
+                    live[t] = true;
+                    slice[t] = true;
                 }
             }
         }
-        fn add(slot: usize, needed: &mut [bool], changed: &mut bool) {
-            if let Some(x) = needed.get_mut(slot) {
-                if !*x {
-                    *x = true;
-                    *changed = true;
-                }
-            }
-        }
-        fn expand(stmts: &[Statement], n: usize, needed: &mut Vec<bool>, changed: &mut bool) {
-            for s in stmts {
+        /// One **backward** pass over `stmts` (#1931): `live` holds the var slots whose
+        /// value is read later on entry, and on return the ones read before `stmts`
+        /// overwrites them. `states` are the states whose derivative is needed.
+        fn back(stmts: &[Statement], states: &[bool], live: &mut Vec<bool>, slice: &mut [bool]) {
+            for s in stmts.iter().rev() {
+                let one = std::slice::from_ref(s);
                 match s {
-                    Statement::AssignBc(i, _)
-                    | Statement::AssignIdx(i, _)
-                    | Statement::DiffEqBc(i, _)
-                    | Statement::DiffEqIdx(i, _) => {
+                    Statement::AssignBc(i, _) | Statement::AssignIdx(i, _) => {
                         // A write to a slot outside the mask (`usize::MAX`, an
                         // unresolvable name) is treated as needed: its reads go in.
-                        if !needed.get(*i).copied().unwrap_or(true) {
+                        if !live.get(*i).copied().unwrap_or(true) {
                             continue;
                         }
-                        let one = std::slice::from_ref(s);
-                        for t in 0..n {
-                            if stmts_read_slots(one, &[t]) {
-                                add(t, needed, changed);
-                            }
+                        // Statements run in order, so this write is a **kill**: what is
+                        // read below sees this value, not the one before it.
+                        if let Some(x) = live.get_mut(*i) {
+                            *x = false;
+                        }
+                        gen(|t| stmts_read_slots(one, &[t]), live, slice);
+                    }
+                    // A derivative row writes `du`, not the state slot it is named after,
+                    // so it kills nothing.
+                    Statement::DiffEqBc(i, _) | Statement::DiffEqIdx(i, _) => {
+                        if states.get(*i).copied().unwrap_or(true) {
+                            gen(|t| stmts_read_slots(one, &[t]), live, slice);
                         }
                     }
                     Statement::If { branches, else_body } => {
+                        // Exactly one arm runs, or none without an `else`, so what is live
+                        // before the `if` is the **union over paths**: each arm walked back
+                        // from the live-out set (its own kills are real on its own path),
+                        // plus the live-out set itself for the fall-through. A write in
+                        // one arm never kills for the other path — the false accept a
+                        // kill-aware slice must not make.
+                        let out = live.clone();
+                        let mut before =
+                            if else_body.is_some() { vec![false; out.len()] } else { out.clone() };
                         // Control dependence, **per arm**. Branch `k` runs only when
                         // conditions `0..k` were all false and its own is true, so a
                         // needed write inside it is governed by conditions `0..=k` — and
@@ -31403,63 +31423,65 @@ impl OdeRhsProgram {
                         // would be pulled in (round-2 review of PR #1924). Adding only
                         // the needed arm's own condition would under-approximate the
                         // other way, which is a false accept — hence the prefix.
-                        let needed_write = |body: &[Statement], needed: &[bool]| -> bool {
-                            let mut written: Vec<usize> = Vec::new();
-                            writes_into(body, &mut written);
-                            written.iter().any(|&w| needed.get(w).copied().unwrap_or(true))
-                        };
                         let mut upto: Option<usize> = None;
-                        for (k, (_, body)) in branches.iter().enumerate() {
-                            if needed_write(body, needed) {
-                                upto = Some(k);
+                        let arms =
+                            branches.iter().map(|(_, b)| b.as_slice()).chain(else_body.as_deref());
+                        for (k, body) in arms.enumerate() {
+                            if needed_write(body, &out, states) {
+                                upto = Some(k.min(branches.len().saturating_sub(1)));
+                            }
+                            let mut arm = out.clone();
+                            back(body, states, &mut arm, slice);
+                            for (acc, x) in before.iter_mut().zip(arm) {
+                                *acc |= x;
                             }
                         }
-                        if let Some(eb) = else_body {
-                            if needed_write(eb, needed) {
-                                upto = branches.len().checked_sub(1);
-                            }
-                        }
+                        // The conditions are evaluated before any arm runs, so their reads
+                        // are live at the `if` itself.
                         if let Some(upto) = upto {
                             for (cond, _) in branches.iter().take(upto + 1) {
-                                for t in 0..n {
-                                    if cond_reads_slots(cond, &[t]) {
-                                        add(t, needed, changed);
-                                    }
-                                }
+                                gen(|t| cond_reads_slots(cond, &[t]), &mut before, slice);
                             }
                         }
-                        for (_, body) in branches {
-                            expand(body, n, needed, changed);
-                        }
-                        if let Some(eb) = else_body {
-                            expand(eb, n, needed, changed);
-                        }
+                        *live = before;
                     }
                     // Unresolved arms cannot be attributed to a slot; the resolved
                     // program has none (`resolve_variable_indices` rewrites every one to
                     // `AssignBc`/`DiffEqBc`). Degrade to "everything reaches the hazard",
                     // which is the pre-slice syntactic answer.
-                    Statement::Assign(..) | Statement::DiffEq(..) => {
-                        for t in 0..n {
-                            add(t, needed, changed);
-                        }
-                    }
+                    Statement::Assign(..) | Statement::DiffEq(..) => gen(|_| true, live, slice),
                 }
             }
         }
 
+        // The RHS runs once per solver stage on a `vars` buffer re-zeroed per call (or one
+        // `rhs_defines_before_reads` proves needs no re-zero), so what is live at its
+        // entry and is not a state, parameter or seeded time slot reads `0` — a constant.
+        // What *does* carry across calls is a state: one live at entry makes its
+        // derivative needed, which can make more slots live, hence the fixpoint over the
+        // needed states alone (monotone, at most `state_count` rounds).
         let n = self.n_vars_total;
-        let mut needed = vec![false; n];
-        let mut changed = false;
-        add(chz_slot, &mut needed, &mut changed);
+        let mut slice = vec![false; n];
+        let mut states = vec![false; n];
+        if let Some(x) = slice.get_mut(chz_slot) {
+            *x = true;
+            states[chz_slot] = true;
+        }
         loop {
+            let mut live = vec![false; n];
+            back(&self.stmts, &states, &mut live, &mut slice);
             let mut changed = false;
-            expand(&self.stmts, n, &mut needed, &mut changed);
+            for (need, l) in states.iter_mut().zip(live).take(self.state_count) {
+                if l && !*need {
+                    *need = true;
+                    changed = true;
+                }
+            }
             if !changed {
                 break;
             }
         }
-        needed
+        slice
     }
 
     /// Does individual parameter `i` (declaration order, parallel to
@@ -31909,8 +31931,11 @@ fn compute_cov_static_mask(stmts: &[Statement], n_vars: usize) -> Vec<bool> {
 /// mapping is desugared into a `__ferx_pktime_* = TIME` statement upstream (#486), so it
 /// is an ordinary assignment here.
 ///
-/// Same monotone fixpoint as `compute_cov_static_mask`, for the same reason (var
-/// references can be forward, so one pass is not enough), and the same branch rule: an
+/// One ordered pass, aware of **kills** (#1931): an unconditional write replaces the
+/// slot's taint, so a `TIME`-dependent definition a later assignment discards does not
+/// count, while a write inside an `if` arm never clears what the other path keeps. (Unlike
+/// `compute_cov_static_mask`'s fixpoint, which still unions over every write — the safe
+/// direction for a fold.) The branch rule is the same as there: an
 /// assignment under an `if` whose condition reads `TIME` is time-dependent however
 /// time-free its own right-hand side is, because *which* value it takes depends on
 /// `TIME`. The four walks it asks — [`stmts_read_time_builtin`], [`stmts_read_slots`],
@@ -31939,31 +31964,42 @@ fn compute_source_dependent_mask(
     stmts: &[Statement], n_vars: usize, reads: &dyn Fn(&[Statement]) -> bool,
     cond_reads: &dyn Fn(&Condition) -> bool,
 ) -> Vec<bool> {
+    /// One ordered pass, with `mask` the taint of every slot *at this point* of the
+    /// program (#1931). The block runs top to bottom on a buffer re-zeroed per call
+    /// (`eval_vars_g`), so no fixpoint is needed: a write **replaces** the slot's taint
+    /// rather than adding to it, which is what drops a definition a later assignment
+    /// kills; and a forward reference reads the zeroed slot, a constant, which the mask
+    /// at that point (still clear) already says.
+    ///
+    /// `governed`: some enclosing condition reads the source, so *which* value any
+    /// write below takes depends on it, however source-free its right-hand side.
     fn walk(
-        stmts: &[Statement], ctx_time: bool, time_vars: &mut Vec<bool>, changed: &mut bool,
+        stmts: &[Statement], governed: bool, mask: &mut Vec<bool>,
         reads: &dyn Fn(&[Statement]) -> bool, cond_reads: &dyn Fn(&Condition) -> bool,
     ) {
-        // The slot list the two slot-walks take, rebuilt per statement group from the
-        // current mask (`n_vars` is tens, and this runs once per model).
+        // The slot list the two slot-walks take, rebuilt from the current mask
+        // (`n_vars` is tens, and this runs once per model).
         let tainted = |mask: &[bool]| -> Vec<usize> {
             mask.iter().enumerate().filter_map(|(i, &t)| t.then_some(i)).collect()
         };
         for s in stmts {
             match s {
                 Statement::AssignBc(idx, _) | Statement::AssignIdx(idx, _) => {
-                    if time_vars.get(*idx).copied().unwrap_or(true) {
-                        continue;
-                    }
                     let one = std::slice::from_ref(s);
-                    let slots = tainted(time_vars);
-                    if ctx_time || reads(one) || stmts_read_slots(one, &slots) {
-                        if let Some(slot) = time_vars.get_mut(*idx) {
-                            *slot = true;
-                            *changed = true;
-                        }
+                    let now = governed || reads(one) || stmts_read_slots(one, &tainted(mask));
+                    if let Some(slot) = mask.get_mut(*idx) {
+                        *slot = now;
                     }
                 }
                 Statement::If { branches, else_body } => {
+                    // Exactly one arm runs, or none when there is no `else`, so the
+                    // taint after the `if` is the **union over paths**: each arm walked
+                    // from the entry taint (inside an arm execution is sequential again,
+                    // so its own kills are real), plus the entry taint itself for the
+                    // fall-through path. A write in one arm therefore never clears a
+                    // taint the other path keeps — the false accept a kill-aware pass
+                    // must not make.
+                    //
                     // Branch `k` fires only when conditions `0..k` were all false and its
                     // own is true, so it is governed by **every condition up to and
                     // including its own** — not by its own alone. An `else if` whose
@@ -31978,16 +32014,28 @@ fn compute_source_dependent_mask(
                     // this gate exists to prevent (round-1 review of PR #1924). The
                     // `else` arm is governed by all of them, which is the same variable
                     // after the loop. `compute_cov_static_mask` uses the same
-                    // accumulation for its own question (#1927).
-                    let mut governed = ctx_time;
+                    // accumulation for its own question (#1927). Every condition is
+                    // evaluated before any arm runs, so all of them read the entry taint.
+                    let entry = mask.clone();
+                    let slots = tainted(&entry);
+                    let mut after =
+                        if else_body.is_some() { vec![false; entry.len()] } else { entry.clone() };
+                    let mut arm = |body: &[Statement], g: bool| {
+                        let mut out = entry.clone();
+                        walk(body, g, &mut out, reads, cond_reads);
+                        for (acc, t) in after.iter_mut().zip(out) {
+                            *acc |= t;
+                        }
+                    };
+                    let mut g = governed;
                     for (cond, body) in branches {
-                        let slots = tainted(time_vars);
-                        governed = governed || cond_reads(cond) || cond_reads_slots(cond, &slots);
-                        walk(body, governed, time_vars, changed, reads, cond_reads);
+                        g = g || cond_reads(cond) || cond_reads_slots(cond, &slots);
+                        arm(body, g);
                     }
                     if let Some(eb) = else_body {
-                        walk(eb, governed, time_vars, changed, reads, cond_reads);
+                        arm(eb, g);
                     }
+                    *mask = after;
                 }
                 // No wildcard arm, for the reason `bytecode_is_dynamic`'s `Op` list has
                 // none: a `Statement` variant this walk cannot attribute to a slot must
@@ -31998,14 +32046,7 @@ fn compute_source_dependent_mask(
                 // none (`resolve_variable_indices` rewrites every assignment to
                 // `AssignBc`), but if one ever reached here its slot is unknown, and the
                 // conservative direction is a false refusal, not a false accept.
-                Statement::Assign(..) | Statement::DiffEq(..) => {
-                    for i in 0..time_vars.len() {
-                        if !time_vars[i] {
-                            time_vars[i] = true;
-                            *changed = true;
-                        }
-                    }
-                }
+                Statement::Assign(..) | Statement::DiffEq(..) => mask.fill(true),
                 // `d/dt(...)` is only legal in `[odes]`; the individual-parameter program
                 // this runs on has no derivative statements to taint through.
                 Statement::DiffEqBc(..) | Statement::DiffEqIdx(..) => {}
@@ -32013,15 +32054,9 @@ fn compute_source_dependent_mask(
         }
     }
 
-    let mut time_vars = vec![false; n_vars];
-    loop {
-        let mut changed = false;
-        walk(stmts, false, &mut time_vars, &mut changed, reads, cond_reads);
-        if !changed {
-            break;
-        }
-    }
-    time_vars
+    let mut mask = vec![false; n_vars];
+    walk(stmts, false, &mut mask, reads, cond_reads);
+    mask
 }
 
 /// Classify each individual-parameter var slot as dependent (`true`) on any of the

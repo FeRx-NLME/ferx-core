@@ -3373,10 +3373,11 @@ pub(crate) fn iov_single_occasion(message: impl Into<String>) -> Diagnostic {
 ///
 /// **Both halves are structural, not value-based**, so a parameter whose `TIME` term cancels
 /// (`CL = TVCL + 0.0 * TIME`) is still refused; deciding that would mean constant-folding, and the
-/// remedy (delete the term) is right anyway. Both analyses are also flow-insensitive with respect
-/// to *kills* (#1931): a `TIME`-dependent definition a later unconditional assignment discards is
-/// still followed. That errs loud; a kill-aware pass could false-*accept* by mistaking a
-/// conditional write for a kill. Pinned by `the_time_mask_and_the_slice_ignore_a_killed_definition`.
+/// remedy (delete the term) is right anyway. Both analyses are aware of *kills* (#1931): a
+/// `TIME`-dependent definition a later assignment discards on every path is not followed, while
+/// one overwritten only inside an `if` arm still is, since the other path keeps it. Pinned by
+/// `the_time_mask_and_the_slice_drop_a_killed_definition` and
+/// `a_conditional_overwrite_does_not_kill_a_time_dependent_definition`.
 ///
 /// Returns `None` for a model with no `OdeAccumulated` hazard or none of whose `TIME`-dependent
 /// individual parameters can reach one. `fit()` and every predict / simulate entry point surface it
