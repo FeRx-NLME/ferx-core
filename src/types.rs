@@ -11232,7 +11232,7 @@ pub enum HessianAnchor {
     /// `INTERACTION` (#3156, `interaction = false` on `method = laplace`). The integrand reads
     /// `R⁰` too, and the mode's Hessian is a finite difference of that frozen objective. A
     /// model whose variance does not read the prediction is [`Exact`](Self::Exact) here
-    /// ([`Self::frozen_for`]).
+    /// (`frozen_for`).
     ExactFrozen,
 }
 
