@@ -29,14 +29,23 @@ use rand_distr::{weighted::WeightedIndex, ChiSquared, Distribution, StandardNorm
 /// Results from the SIR procedure.
 #[derive(Debug, Clone)]
 pub struct SirResult {
-    /// 95% CI (2.5th, 97.5th percentile) for each theta on original scale
+    /// 95% CI for each theta on its natural (reported) scale.
+    ///
+    /// Every `ci_*` is computed the same way (#1864): unpack each of the
+    /// `n_resamples` resampled vectors (unweighted: the importance weights are
+    /// spent by the resampling) with
+    /// [`unpack_params`],
+    /// read the parameter's natural-scale value, and take the 2.5th and 97.5th
+    /// percentiles under Hyndman–Fan type 7 (R's `quantile()` default): with
+    /// the values sorted ascending as `x[0..n]` and `h = (n − 1)·p`, the
+    /// `p`-quantile is `(1 − g)·x[⌊h⌋] + g·x[⌊h⌋ + 1]`, `g = h − ⌊h⌋`.
     pub ci_theta: Vec<(f64, f64)>,
-    /// 95% CI for each omega diagonal element
+    /// 95% CI for each omega diagonal element, as a variance (see `ci_theta`).
     pub ci_omega: Vec<(f64, f64)>,
-    /// 95% CI for each sigma
+    /// 95% CI for each sigma, as `ModelParameters::sigma` holds it (see `ci_theta`).
     pub ci_sigma: Vec<(f64, f64)>,
     /// 95% CI for each IOV kappa variance (the `omega_iov` diagonal, packed
-    /// order). Empty when the model declares no kappa (#1705).
+    /// order; see `ci_theta`). Empty when the model declares no kappa (#1705).
     pub ci_kappa: Vec<(f64, f64)>,
     /// Effective sample size (ESS = 1 / sum(w_k^2))
     pub effective_sample_size: f64,
@@ -1666,19 +1675,30 @@ fn lgamma(x: f64) -> f64 {
     0.5 * (2.0 * std::f64::consts::PI).ln() + (xm1 + 0.5) * t.ln() - t + sum.ln()
 }
 
-/// Compute 2.5th and 97.5th percentiles from a sample.
+/// The 95% interval SIR reports: the 2.5th and 97.5th percentiles of `values`
+/// under Hyndman–Fan type 7 (#1864), the default of R's `quantile()`, numpy's
+/// `quantile` and Julia's `Statistics.quantile`, so a consumer recomputes it
+/// from the resamples with any of them. `(NaN, NaN)` for an empty sample.
 pub(crate) fn percentile_ci(values: &[f64]) -> (f64, f64) {
     if values.is_empty() {
         return (f64::NAN, f64::NAN);
     }
     let mut sorted = values.to_vec();
     sorted.cold_sort_by(&|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = sorted.len();
-    let lo_idx = ((n as f64) * 0.025).floor() as usize;
-    let hi_idx = ((n as f64) * 0.975).ceil() as usize;
-    let lo = sorted[lo_idx.min(n - 1)];
-    let hi = sorted[hi_idx.min(n - 1)];
-    (lo, hi)
+    (quantile_type7(&sorted, 0.025), quantile_type7(&sorted, 0.975))
+}
+
+/// Hyndman–Fan type 7 quantile of an ascending, non-empty sample: with
+/// `h = (n − 1)·p`, `(1 − g)·x[⌊h⌋] + g·x[⌊h⌋ + 1]` (0-based, `g = h − ⌊h⌋`),
+/// R's own arithmetic, which skips the blend when `g = 0`.
+fn quantile_type7(sorted: &[f64], p: f64) -> f64 {
+    let h = (sorted.len() - 1) as f64 * p;
+    let lo = h.floor() as usize;
+    let g = h - lo as f64;
+    if g == 0.0 {
+        return sorted[lo];
+    }
+    (1.0 - g) * sorted[lo] + g * sorted[lo + 1]
 }
 
 #[cfg(test)]
@@ -1862,6 +1882,93 @@ mod tests {
         assert_eq!(e.block(), Some("parameters"));
         assert_eq!(e.to_string(), err);
     }
+    /// #1864: every reported `ci_*` is what a consumer recomputes from
+    /// `resamples_packed` with the rule documented on `SirResult::ci_theta`
+    /// (and in `docs/estimation/sir.qmd`): unpack each row, read the natural
+    /// value (Ω as a variance), take Hyndman–Fan type 7 at 0.025 / 0.975. The
+    /// oracle below is written from that text, not from `percentile_ci`.
+    /// Mutations: the old nearest-rank rule, a dropped blend, or Ω read as an SD
+    /// each break an endpoint here. 199 resamples puts `g = 0.95` / `0.05` on
+    /// both sides, so a blend that swaps `g` and `1 − g` dies too.
+    #[test]
+    fn sir_cis_are_type7_percentiles_of_the_unpacked_resamples() {
+        let model = crate::parser::model_parser::parse_model_string(
+            "
+[parameters]
+  theta TVCL(5.0, 0.01, 100)
+  theta TVV(50.0, -1000, 1000)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.15 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+",
+        )
+        .expect("parse");
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("d.csv");
+        std::fs::write(
+            &data,
+            "ID,TIME,AMT,EVID,CMT,DV,MDV\n\
+             1,0,100,1,1,.,1\n1,1,0,0,1,1.8,0\n1,4,0,0,1,1.3,0\n\
+             2,0,100,1,1,.,1\n2,1,0,0,1,2.1,0\n2,4,0,0,1,1.6,0\n",
+        )
+        .unwrap();
+        let pop = crate::io::datareader::read_nonmem_csv(&data, None, None).unwrap();
+        let params = model.default_params.clone();
+        let n_packed = crate::estimation::parameterization::packed_len(&params);
+        let mut cov = DMatrix::identity(n_packed, n_packed) * 0.01;
+        cov[(1, 1)] = 4.0; // TVV packs as θ itself (negative lower bound)
+        let etas = vec![DVector::zeros(1); pop.subjects.len()];
+        let opts = FitOptions {
+            sir_samples: 400,
+            sir_resamples: 199,
+            sir_keep_samples: true,
+            sir_seed: Some(1864),
+            verbose: false,
+            ..FitOptions::default()
+        };
+        let r = run_sir_core(&model, &pop, &params, &etas, &cov, 0.0, &opts).expect("sir");
+        let rows = r.resamples_packed.as_ref().expect("kept");
+        assert_eq!(rows.len(), 199);
+
+        let type7 = |mut x: Vec<f64>, p: f64| -> f64 {
+            assert!(x.iter().all(|v| v.is_finite()));
+            x.sort_by(|a, b| a.total_cmp(b));
+            let h = (x.len() - 1) as f64 * p;
+            let (j, g) = (h.floor() as usize, h - h.floor());
+            if g == 0.0 {
+                x[j]
+            } else {
+                (1.0 - g) * x[j] + g * x[j + 1]
+            }
+        };
+        let unpacked: Vec<ModelParameters> =
+            rows.iter().map(|x| unpack_params(x, &params)).collect();
+        let ci = |f: &dyn Fn(&ModelParameters) -> f64| -> (f64, f64) {
+            let v: Vec<f64> = unpacked.iter().map(f).collect();
+            (type7(v.clone(), 0.025), type7(v, 0.975))
+        };
+        let want_theta = [ci(&|p| p.theta[0]), ci(&|p| p.theta[1])];
+        let want_omega = [ci(&|p| p.omega.matrix[(0, 0)])];
+        let want_sigma = [ci(&|p| p.sigma.values[0])];
+        assert_eq!(r.ci_theta, want_theta);
+        assert_eq!(r.ci_omega, want_omega);
+        assert_eq!(r.ci_sigma, want_sigma);
+        assert!(r.ci_kappa.is_empty());
+        // Non-degenerate: each interval has width, so the rank chosen matters.
+        for (lo, hi) in want_theta.iter().chain(&want_omega).chain(&want_sigma) {
+            assert!(hi > lo, "degenerate interval ({lo}, {hi})");
+        }
+    }
+
     // Target sd of ln θ is 6.9/sqrt(12) = 2.0, so 4000 resamples give SE >= 0.03
     // (more after weighting); measured error 0.005. 0.25 is ~5 SE and 6x short
     // of the 1.6 gap to the no-Jacobian target.
@@ -2400,12 +2507,25 @@ mod tests {
         assert!(!d.contains("P2"), "{d}");
     }
 
+    /// #1864: the bounds are Hyndman–Fan type 7, so symmetric. On `1..=200`,
+    /// `h = 199 × 0.025 = 4.975`: `x[4] + 0.975 = 5.975` and its mirror
+    /// `195.025`, what R's `quantile(1:200, c(0.025, 0.975))` prints. The
+    /// nearest-rank rule this replaced gives `(6, 197)`, one rank up on both
+    /// sides; dropping the blend (`sorted[lo]`) gives `(5, 195)`. Shuffled input
+    /// pins the sort.
     #[test]
     fn test_percentile_ci_sorted() {
-        let values: Vec<f64> = (0..1000).map(|i| i as f64 / 1000.0).collect();
+        let mut values: Vec<f64> = (1..=200).map(f64::from).collect();
+        values.reverse();
+        values.swap(3, 150);
         let (lo, hi) = percentile_ci(&values);
-        assert!(lo >= 0.02 && lo <= 0.03, "lo={}", lo);
-        assert!(hi >= 0.97 && hi <= 0.98, "hi={}", hi);
+        assert!((lo - 5.975).abs() < 1e-12, "lo={lo}");
+        assert!((hi - 195.025).abs() < 1e-12, "hi={hi}");
+        assert!((lo - 1.0 - (200.0 - hi)).abs() < 1e-12, "asymmetric: ({lo}, {hi})");
+        // Default `sir_resamples = 250`: `h = 6.225` and `242.775`.
+        let v: Vec<f64> = (0..250).map(f64::from).collect();
+        let (lo, hi) = percentile_ci(&v);
+        assert!((lo - 6.225).abs() < 1e-12 && (hi - 242.775).abs() < 1e-12, "({lo}, {hi})");
     }
 
     #[test]
