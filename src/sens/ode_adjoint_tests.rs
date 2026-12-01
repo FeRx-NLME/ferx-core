@@ -1197,8 +1197,8 @@ const ODE_MOVING_JUMP_SWITCH: &str = r#"
 /// earlier fixture with a record at 4 h had its EBE settle on that kink, crossing at
 /// 4.0000000001, where central FD averages two one-sided slopes.
 fn moving_jump_fixture(ct: f64) -> (CompiledModel, Subject) {
-    // 1e-12 is the tolerance the adjoint is tested at; the gradient test's oracle runs tighter,
-    // see there for its figures.
+    // 1e-12 is the tolerance the adjoint is tested at; the gradient and Hessian tests' oracles
+    // run tighter, see there for their figures.
     moving_jump_fixture_at(ct, 1e-12, 1e-14)
 }
 
@@ -1282,22 +1282,36 @@ fn ode_jumping_moving_switch_on_an_observed_state_matches_reconverged_fd() {
 #[test]
 fn ode_jumping_moving_switch_hessian_matches_fd_of_the_gradient() {
     let (model, s) = moving_jump_fixture(3.0);
-    // Measured 6.4e-8 (FOCEI) on Linux x86_64; about 15× headroom. Mutations: one chord step
-    // 1.1e-4, two 1.7e-4, the forced arm dropped from the locating steps 2.4e-5.
-    let (vs_fd, _) = hessian_gaps_for(&model, &s, Objective::Focei);
-    assert!(vs_fd < 1e-6, "FOCEI Hessian vs FD of the gradient {vs_fd:.2e}");
+    // The gap is the reference's error, not the Hessian's (#3180): against one reference the
+    // Hessian reads the same at reltol 1e-12 and 1e-13. So the Hessian under test stays at the
+    // fixture's 1e-12, and the reference moves on both of its error sources:
+    // - its gradients at reltol 1e-13, the gradient test's oracle-only split (#3043). At 1e-12
+    //   its integration error moved with the host (FOCEI/Laplace at the old 1e-3 step: 2.1e-7
+    //   Linux aarch64, 4.4e-7 Linux x86_64, past the old 3e-7 bound; 3.4e-7 on the issue's
+    //   x86_64 box), and still reads 6.5e-8 to 7.8e-8 at this step;
+    // - its step 4e-3, not the shared 1e-3: at 1e-13 the Richardson quotient's round-off then
+    //   set a 1.2e-7 floor on Linux x86_64 (4.9e-8 macOS arm64, 3.5e-8 Linux aarch64), which
+    //   shrinks as the step grows (x86_64: 2.8e-7 at 2.5e-4, 1.9e-8 at 4e-3, 1.1e-8 at 8e-3).
+    // The oracle's tolerance is asserted, so a reference collapsed back onto the model's cannot
+    // pass by its value.
+    let oracle = moving_jump_fixture_at(3.0, 1e-13, 1e-15).0;
+    let reltol = |m: &CompiledModel| m.ode_spec.as_ref().unwrap().solver_opts.reltol;
+    assert!(reltol(&oracle) < reltol(&model), "the oracle must be tighter than the model");
+    let gap = |objective| hessian_gaps_vs(&model, &oracle, &s, objective, 4e-3).0;
+    // Measured worst over both rows: 1.87e-8 Linux x86_64 (glibc 2.41), 8.9e-9 Linux aarch64,
+    // 7.9e-9 macOS arm64; 1e-7 is 5.3x the first. FOCEI mutations (at the 1e-3 step, macOS
+    // arm64): one chord step 1.1e-4, two 1.7e-4; the forced arm dropped from the locating
+    // steps 2.4e-5.
+    let vs_fd = gap(Objective::Focei);
+    eprintln!("jumping switch, FOCEI Hessian {vs_fd:.3e}");
+    assert!(vs_fd < 1e-7, "FOCEI Hessian vs FD of the gradient {vs_fd:.2e}");
     // Laplace's exact anchor reads `∂²f/∂η²` in the objective, so its Hessian reads one order
     // more of the jump than FOCEI's, and the bound pins the fourth chord step, which FOCEI's
-    // above does not see. It is read at reltol 1e-13 (#3167): at 1e-12 the integration's own
-    // noise sets a floor that moves with the host (6.4e-8, 2.1e-7 and 3.4e-7 on three Linux
-    // x86_64 hosts, the last past the old 3e-7 bound) within 2-3x of the three-step mutant.
-    // Measured on Linux x86_64 (AMD Zen 4, glibc 2.44): 3.5e-8 with four chord steps, 6.55e-7
-    // with three (unchanged from 1e-12); 2e-7 is 5.7x the first and 3.3x under the second.
-    let (tight, ts) = moving_jump_fixture_at(3.0, 1e-13, 1e-15);
-    let laplace = Objective::Agq { n_agq: 1, exact: true };
-    let (vs_fd, _) = hessian_gaps_for(&tight, &ts, laplace);
+    // above does not see: three steps read 6.62e-7 Linux x86_64, 6.60e-7 Linux aarch64 and
+    // 6.61e-7 macOS arm64, 6.6x the bound.
+    let vs_fd = gap(Objective::Agq { n_agq: 1, exact: true });
     eprintln!("jumping switch, Laplace Hessian {vs_fd:.3e}");
-    assert!(vs_fd < 2e-7, "Laplace Hessian vs FD of the gradient {vs_fd:.2e}");
+    assert!(vs_fd < 1e-7, "Laplace Hessian vs FD of the gradient {vs_fd:.2e}");
 }
 
 /// #2124: the static dual walk (`integrate_g`) reads a record one ULP before a co-timed
@@ -5357,6 +5371,15 @@ pub(super) fn hessian_gaps(model: &CompiledModel, s: &Subject, interaction: bool
 pub(super) fn hessian_gaps_for(
     model: &CompiledModel, s: &Subject, objective: Objective,
 ) -> (f64, f64) {
+    hessian_gaps_vs(model, model, s, objective, 1e-3)
+}
+
+/// [`hessian_gaps_for`] with the FD reference's gradients (and their re-solved EBEs) taken on
+/// `oracle`, the same model at tighter solver tolerances, and its base step `step` (scaled by
+/// `1 + |x_i|`); the Hessian under test stays on `model`.
+fn hessian_gaps_vs(
+    model: &CompiledModel, oracle: &CompiledModel, s: &Subject, objective: Objective, step: f64,
+) -> (f64, f64) {
     let interaction = objective != Objective::Foce;
     use crate::estimation::parameterization::unpack_params;
     let params = moved_params(model);
@@ -5370,7 +5393,7 @@ pub(super) fn hessian_gaps_for(
     // same mode. (FOCE's frozen-variance mode, and a subject with a non-Gaussian term the
     // kernel's inner gradient does not carry, are left as found.)
     let polish = interaction && s.obs_records.is_empty();
-    let ebe = |p: &ModelParameters| {
+    let ebe_on = |model: &CompiledModel, p: &ModelParameters| {
         let mut e = ebe_for(model, s, p, 1e-12, interaction);
         for _ in 0..3 * usize::from(polish) {
             let (Some(g), Some(h)) = (
@@ -5391,7 +5414,7 @@ pub(super) fn hessian_gaps_for(
         }
         e
     };
-    let eta = ebe(&params);
+    let eta = ebe_on(model, &params);
     // On a thread with the fit pool's worker stack (`FIT_RAYON_STACK_SIZE`), where
     // production runs the nested-dual passes; a test thread's default 2 MB is too small.
     // `(reverse per direction, every plan along the directions, no mu fold)`; returns the
@@ -5486,13 +5509,13 @@ pub(super) fn hessian_gaps_for(
             let mut xp = x.clone();
             xp[i] += d;
             let pp = unpack_params(&xp, &params);
-            let e = ebe(&pp);
-            subject_adjoint_gradient(model, s, &params, &xp, e.as_slice(), objective)
+            let e = ebe_on(oracle, &pp);
+            subject_adjoint_gradient(oracle, s, &params, &xp, e.as_slice(), objective)
                 .expect("gradient in scope")
         };
         // Richardson over central differences at h and h/2: O(h⁴) truncation, and a step
         // large enough that the EBE's convergence noise stays below it.
-        let h = 1e-3 * (1.0 + x[i].abs());
+        let h = step * (1.0 + x[i].abs());
         let central = |h: f64| {
             let (gp, gm) = (grad_at(h), grad_at(-h));
             (0..n).map(|j| (gp[j] - gm[j]) / (2.0 * h)).collect::<Vec<_>>()
