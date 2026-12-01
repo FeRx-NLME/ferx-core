@@ -3094,15 +3094,14 @@ fn fit_inner(
     let aic = ic_ofv.map(|o| o + 2.0 * n_params as f64).filter(|v| v.is_finite());
     // BIC = OFV + k·ln(n), n every scored record (Gaussian and non-Gaussian), so an
     // endpoint-only fit's BIC is finite.
-    let n_for_bic: usize = n_obs;
     let bic = ic_ofv
-        .filter(|_| n_for_bic > 0)
-        .map(|o| o + n_params as f64 * (n_for_bic as f64).ln())
+        .filter(|_| n_obs > 0)
+        .map(|o| o + n_params as f64 * (n_obs as f64).ln())
         .filter(|v| v.is_finite());
     // Delattre class tally behind the BIC variants (#1177): the same packed
     // held mask `n_params` was counted from, split by segment.
     let bic_inputs =
-        crate::model_selection::bic_inputs_for(model, init_params, &counted_mask, n_for_bic);
+        crate::model_selection::bic_inputs_for(model, init_params, &counted_mask, n_obs);
     debug_assert_eq!(
         bic_inputs.n_free(),
         n_params,

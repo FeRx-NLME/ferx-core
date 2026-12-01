@@ -85,6 +85,7 @@ mod binary_smoke {
         assert_eq!(pop.n_scored_records(), 18);
         assert_eq!(res.n_obs, 18);
         assert_eq!(res.bic_inputs.n_obs, res.n_obs);
+        assert!(res.bic.is_some_and(f64::is_finite), "BIC over 18 records, got {:?}", res.bic);
     }
 
     /// Fixed-effects (n_eta = 0) logistic — the empty-Omega path — read from the CSV through

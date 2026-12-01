@@ -7056,7 +7056,9 @@ pub struct SubjectResult {
     /// for those marginals (not `bayes`, a mixture, or SAEM/IMP readouts of another objective).
     pub ofv_contribution: f64,
     pub cens: Vec<i8>,
-    /// Number of observations for this subject (MDV=0 rows).
+    /// Number of Gaussian observations for this subject (MDV=0 rows). Unlike
+    /// [`FitResult::n_obs`], a binary, count, Markov or time-to-event record is not counted,
+    /// so these do not sum to it for a fit with such records (#3232).
     pub n_obs: usize,
     /// Posterior class-membership probabilities `PMIX_ik` for a `[mixture]` model
     /// (length = number of classes `K`); `None` for non-mixture fits. Formed from
