@@ -1051,7 +1051,7 @@ impl RecHooks for Tr {
         auto: &mut dyn std::any::Any,
     ) -> Option<(Vec<crate::ode::SolPointG<Self>>, Vec<crate::ode::SolPointG<Self>>)> {
         let auto = auto.downcast_mut::<crate::ode::solver::OdeAutoSwitchState>()?;
-        ode_loop::record_segment(rhs, u0, t_span, params, saveat, interp_at, opts, auto)
+        Some(ode_loop::record_segment(rhs, u0, t_span, params, saveat, interp_at, opts, auto))
     }
     fn span_hint(t0: Self, t1: Self) {
         SPAN.with(|s| s.set(Some((t0.r, t0.v, t0.dep, t1.r, t1.v, t1.dep))));

@@ -202,7 +202,10 @@ When `loghr` is omitted it defaults to 0 (no effect).
 > changes within a subject is the same freeze: the refusal names the block and says to
 > key it on columns that are constant within the subject (#2592). A time-varying covariate used
 > only elsewhere — e.g. on the PK parameters of a joint model whose hazard does not
-> reference it — is unaffected.
+> reference it — is unaffected. For a drug-driven hazard "reference" includes the
+> disposition it integrates: a covariate on `V` reaches `central / V` and is refused, naming
+> `V`, while a column nothing reads, or one read only by a state the hazard never depends on,
+> is accepted (#3155).
 > The same freeze on the `TIME` axis — an individual parameter that reads `TIME` and is
 > integrated by a drug-driven hazard — is refused too; see
 > [A `TIME`-dependent disposition is refused](#time-dependent-disposition) (#1853).

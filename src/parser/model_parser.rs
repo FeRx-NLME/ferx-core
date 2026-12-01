@@ -9134,8 +9134,8 @@ fn parse_event_model_block(
                 hazard: HazardSpec::OdeAccumulated { chz_state },
                 recurrence,
                 // The ODE-accumulated hazard's covariate dependencies flow through the
-                // injected `d/dt(__chz)` derivative; the whole-subject time-varying check
-                // (the ODE solve freezes PK params at t=0) guards them, not this list.
+                // injected `d/dt(__chz)` derivative and `[individual_parameters]`; the
+                // time-varying check walks that dependency slice (#3155), not this list.
                 hazard_covariates: Vec::new(),
                 hazard_program: None,
             },
@@ -32033,7 +32033,7 @@ fn compute_source_dependent_mask(
 /// a `[covariate_nn]` output (its inputs are covariates, chosen outside this program, so
 /// any NN read counts as reading the set), and an unresolved `Covariate` / `Variable`
 /// name, which the resolved program does not contain.
-#[cfg(feature = "markov")]
+#[cfg(feature = "survival")]
 fn compute_covariate_dependent_mask(
     stmts: &[Statement], n_vars: usize, cov_idx: &[usize],
 ) -> Vec<bool> {
@@ -32532,7 +32532,7 @@ impl IndivParamProgram {
     /// mask does not cover. A name this block never reads contributes nothing, but a
     /// `[covariate_nn]` output read counts as reading every name (see
     /// [`compute_covariate_dependent_mask`]).
-    #[cfg(feature = "markov")]
+    #[cfg(feature = "survival")]
     pub(crate) fn params_reading_covariates(&self, names: &[&str]) -> Vec<bool> {
         let cov_idx: Vec<usize> = self
             .cov_names

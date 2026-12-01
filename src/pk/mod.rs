@@ -693,8 +693,8 @@ pub fn apply_analytic_readout(
 }
 
 /// Layer analytical initial-compartment amounts onto `preds` (#521): for a linear
-/// disposition, `A₀` in compartment `c` at t=0 is the impulse response of an F-bypassed
-/// bolus. `A₀` is evaluated once per subject. Called **before** `[scaling]` and the
+/// disposition, `A₀` in compartment `c` at the subject's first record is the impulse
+/// response of an F-bypassed bolus. `A₀` is evaluated once per subject. Called **before** `[scaling]` and the
 /// log-transform, matching the ODE path. No-op for ODE models and without
 /// `[initial_conditions]`. `preds` is parallel to `subject.obs_times`.
 pub fn add_analytical_init(
@@ -704,15 +704,17 @@ pub fn add_analytical_init(
         return;
     }
     // Non-IOV path: one subject-static PK snapshot drives both the baseline
-    // amount and its decay kernel. The baseline is seeded at the record start
-    // (t=0), so the `TIME` built-in resolves there.
+    // amount and its decay kernel, evaluated at `TIME = 0` (the baseline itself is
+    // laid down at the first record, #3142).
     let pk = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
     add_analytical_init_with(model, subject, theta, eta, &pk, None, preds);
 }
 
 /// Core of [`add_analytical_init`]. `amount_pk` evaluates `A₀` (BSV snapshot);
 /// `obs_decay_pk`, when `Some`, supplies per-observation params for the decay kernel (IOV,
-/// #521 review), else `amount_pk` drives it. An EVID=3/4 reset wipes the residue and lays the
+/// #521 review), else `amount_pk` drives it. The amount is laid down at the subject's first
+/// record, as NONMEM applies `A_0` and `[odes] init(...)` seeds there (#573, #3142,
+/// `nonmem_anchor/trough_tie.ctl`), not at `t = 0`. An EVID=3/4 reset wipes the residue and lays the
 /// amount down again, as NONMEM re-applies `A_0` there (#3140,
 /// `nonmem_anchor/param_time_reset_seed.ctl`) and `[odes] init(...)` re-seeds (#1133).
 fn add_analytical_init_with(
@@ -724,10 +726,11 @@ fn add_analytical_init_with(
         if a0 == 0.0 || !a0.is_finite() {
             continue;
         }
+        let t_first = crate::ode::predictions::subject_integration_start(subject);
         for (i, &t) in subject.obs_times.iter().enumerate() {
-            // Laid down at the time origin (t = 0) and at every reset (internal clock): it
-            // decays from the latest of them, and a pre-origin observation sees none of it.
-            let origin = crate::sens::provider::reset_floor_at(subject, t).max(0.0);
+            // Laid down at the subject's first record (#3142) and at every reset (internal
+            // clock): it decays from the latest of them.
+            let origin = crate::sens::provider::init_laid_down_at(subject, t_first, t);
             if t < origin {
                 continue;
             }
@@ -1765,8 +1768,8 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
     // Analytical initial amounts (#521), before scaling: `eta_bsv` drives the baseline
     // amount, the per-occasion `obs_params` drive its decay (#521 review).
     if !model.analytical_init.is_empty() && model.ode_spec.is_none() {
-        // Baseline amount is seeded at the record start (internal t=0 under the
-        // subject-relative time origin), so the `TIME` built-in resolves there.
+        // The baseline amount is evaluated at `TIME = 0`; it is laid down at the first
+        // record (#3142).
         let amount_pk = (model.pk_param_fn)(theta, eta_bsv, &subject.covariates, 0.0);
         add_analytical_init_with(
             model,
