@@ -10,6 +10,8 @@
 //! - without the git common dir mounted at its own path, every `git ls-files` test fails;
 //! - above one build job, the full sweep is OOM-killed on Docker Desktop's default VM;
 //! - an arch-shared target volume fails with `exec format error`, not a clean rebuild.
+//! - with cargo in the foreground of the container's PID-1 bash, Ctrl-C left the container
+//!   running and the next run blocked on the cargo lock (#1693).
 //!
 //! `--dry-run` prints the command without touching docker, so these run on every PR with
 //! no daemon. Tier 2: they spawn `bash` and read no numerical path.
@@ -172,11 +174,39 @@ fn dry_run_prints_the_measured_container_layout() {
 
     // The script's exit status is cargo's: a red Linux run must not report success.
     assert!(
-        d.inner.get(cargo + 1).map(String::as_str) == Some("code=$?")
+        d.inner.get(cargo + 1).map(String::as_str) == Some("wait $!")
+            && d.inner.get(cargo + 2).map(String::as_str) == Some("code=$?")
             && d.inner.last().map(String::as_str) == Some("exit \"$code\""),
-        "the inner script must capture cargo's status on the next line and exit with it:\n{}",
+        "the inner script must wait for cargo, capture its status on the next line and exit \
+         with it:\n{}",
         d.inner.join("\n")
     );
+
+    // Ctrl-C stops the container (#1693). bash is PID 1, so a signal it has no handler for
+    // is dropped, and a trap only runs once a FOREGROUND child exits: cargo must run in the
+    // background under INT and TERM traps that kill every other process in the container.
+    // Measured: without them the container was still Up 10 s after SIGINT; with them the
+    // client exits 130 within 1 s and the next run does not block on the cargo lock.
+    assert!(
+        d.inner[cargo].ends_with(" &"),
+        "cargo must run in the background, or bash defers the INT trap until it exits: {}",
+        d.inner[cargo]
+    );
+    let stop = d
+        .inner_line(|l| l.starts_with("stop() {"))
+        .expect("the inner script defines the stop() trap handler");
+    assert!(
+        d.inner[stop].contains("kill -TERM -1") && d.inner[stop].contains("exit \"$1\""),
+        "stop() must signal every process in the container and exit with its argument: {}",
+        d.inner[stop]
+    );
+    for (sig, code) in [("INT", 130), ("TERM", 143)] {
+        let trap = format!("trap 'stop {code}' {sig}");
+        let at = d.inner_line(|l| l == trap).unwrap_or_else(|| {
+            panic!("the inner script must carry `{trap}`:\n{}", d.inner.join("\n"))
+        });
+        assert!(stop < at && at < cargo, "`{trap}` must be set after stop() and before cargo");
+    }
 
     // `set -e` is off around cargo, or a failing cargo exits the script before the OOM
     // hint below can ever print.
