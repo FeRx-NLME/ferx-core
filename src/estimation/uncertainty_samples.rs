@@ -367,7 +367,7 @@ pub(crate) fn regularised_cholesky(cov: &DMatrix<f64>) -> Result<DMatrix<f64>, S
 /// declared bound of `θ ≥ 1` (a `LogitProbability` θ declared with an upper
 /// bound above 1, or with none — the parser defaults it to `1e9`) to the logit
 /// scale would otherwise give `+inf`.
-const LOGIT_DRAW_LIMIT: f64 = 34.538776394910684;
+pub(crate) const LOGIT_DRAW_LIMIT: f64 = 34.538776394910684;
 
 /// A θ coordinate the uncertainty samplers draw on the **logit** scale (#1548).
 ///
