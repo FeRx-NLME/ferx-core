@@ -1584,6 +1584,31 @@ fn dose_attr_read_in_odes_rhs_is_matched_case_insensitively() {
     );
 }
 
+/// #1931: the #993 walk counts only reads that can reach a derivative row. `F` read into an
+/// intermediate that a later line overwrites on every path is never applied, so the model is
+/// accepted; the same read with the kill removed, or with the overwrite inside one `if` arm
+/// (the other path keeps the `F`-reading value), is the double use and is rejected.
+#[test]
+fn a_killed_dose_attr_read_in_odes_is_not_a_double_use() {
+    let with =
+        |body: &str| dose_attr_rhs_model("F").replace("  d/dt(central) = -F * central", body);
+    let killed = with("  K = F * central\n  K = 0.1 * central\n  d/dt(central) = -K");
+    if let Err(e) = parse_model_string(&killed) {
+        panic!("a killed read of F applies it nowhere: {e}");
+    }
+    for (what, body) in [
+        ("live twin", "  K = F * central\n  d/dt(central) = -K"),
+        (
+            "conditional overwrite",
+            "  K = F * central\n  if (central > 1.0) {\n    K = 0.1 * central\n  }\n  \
+             d/dt(central) = -K",
+        ),
+    ] {
+        let err = expect_parse_err(&with(body));
+        assert!(err.contains("reserved dose-attribute name"), "{what}: {err}");
+    }
+}
+
 /// Build a 1-compartment ODE model that declares dose attribute `name` and reads it
 /// in an `init(...)` seed — never in the RHS. Companion to [`dose_attr_rhs_model`],
 /// which is the rejected shape; this is the accepted one (#1046).
@@ -24104,10 +24129,11 @@ fn a_time_dependent_hazard_does_not_make_the_pk_block_non_autonomous() {
     );
 }
 
-/// The narrowing is scoped to joint models by construction: with no injected
-/// lines the filter is empty and the new flag *is* the old one. Asserted for
-/// both a time-reading and an autonomous RHS, and in a build without the
-/// `survival` feature this is the only shape that exists.
+/// The `__chz` narrowing is scoped to joint models by construction: with no
+/// injected lines the filter removes only dead assignments (#1931), so on a
+/// program without one the new flag *is* the old one. Asserted for both a
+/// time-reading and an autonomous RHS, and in a build without the `survival`
+/// feature this is the only shape that exists.
 #[test]
 fn without_an_event_model_the_narrow_flag_equals_the_wide_one() {
     fn flags(term: &str) -> (bool, bool, bool) {
@@ -24151,6 +24177,46 @@ fn without_an_event_model_the_narrow_flag_equals_the_wide_one() {
             "pk_reads_absolute_time on `{term}` with no [event_model]"
         );
     }
+}
+
+/// #1931: the PK-block view is kill-aware. A `TIME` read in an `[odes]` intermediate that a
+/// later line overwrites before any derivative reads it never reaches a state, so the PK block
+/// is autonomous — while the wide flag, which asks whether any statement reads `TIME` at all,
+/// still says yes (the straddle). With the kill removed, or the overwrite inside one `if` arm,
+/// the read reaches `central` and the PK block is non-autonomous.
+#[test]
+fn a_killed_time_read_does_not_make_the_pk_block_non_autonomous() {
+    fn flags(body: &str) -> (bool, bool) {
+        let src = format!(
+            r"
+[parameters]
+  theta TVCL(1.0, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+[odes]
+{body}
+  d/dt(central) = -K * (CL/V) * central
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"
+        );
+        let m = parse_model_string(&src).expect("parse");
+        let p = m.ode_spec.as_ref().and_then(|o| o.rhs_program.as_ref()).expect("rhs program");
+        (p.reads_model_time(), p.pk_reads_model_time())
+    }
+    assert_eq!(flags("  K = 1.0 + 0.01 * TIME\n  K = 2.0"), (true, false), "killed TIME read");
+    assert_eq!(flags("  K = 1.0 + 0.01 * TIME"), (true, true), "live twin");
+    assert_eq!(
+        flags("  K = 1.0 + 0.01 * TIME\n  if (central > 1.0) {\n    K = 2.0\n  }"),
+        (true, true),
+        "an overwrite inside one `if` arm is not a kill"
+    );
 }
 
 /// The exclusion is keyed on the **slot** the parser injected, never on the name.

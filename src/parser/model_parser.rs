@@ -16214,13 +16214,10 @@ fn build_ode_spec_with(
     // unshifted, each table byte-identical to its twin seeding from an ordinary parameter. Likewise a
     // `D{n}`/`R{n}` read in an init is not a prediction-path read: the marking loop below is driven
     // by this same `rhs_reads` set, so leaving init out keeps it from recording one.
-    let mut rhs_reads: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut collect_reads = |e: &Expression| {
-        if let Expression::Variable(name) = e {
-            rhs_reads.insert(name.to_ascii_uppercase());
-        }
-    };
-    visit_stmt_nodes(&stmts_owned, &mut collect_reads);
+    //
+    // Only reads that can reach a derivative row count (#1931): `K = F * central` overwritten by
+    // `K = 0.1 * central` before `d/dt(central) = -K` reads it never applies `F`.
+    let rhs_reads = live_variable_reads(&stmts_owned);
     check_dose_attr_double_use(
         &indiv_names_owned,
         &indiv_slots_owned,
@@ -16493,15 +16490,13 @@ fn build_ode_spec_with(
     // f(TT)`) is an ordinary assignment, and keeping it made the PK block read
     // time although no PK derivative depends on it (#1279). So the view is a
     // **dataflow cut** — an intermediate survives only if some retained
-    // derivative line transitively reads it; see `pk_block_statements`.
-    let pk_stmts: Vec<Statement> = if chz_state_slots.is_empty() {
-        Vec::new()
-    } else {
-        pk_block_statements(&stmts_owned, chz_state_slots)
-    };
+    // derivative line transitively reads it; see `pk_block_statements`. The cut is also
+    // kill-aware (#1931), on every model, not only a joint one: a time read in an assignment
+    // a later one overwrites before any derivative reads it does not make the block
+    // non-autonomous, since the value it computes never reaches a state.
+    //
     // The one view every PK-block-only question below is asked of, so the `__chz`
-    // exclusion has a single implementation. With no injected lines the filter is a
-    // no-op, so the *clone* is skipped and the whole program is the PK block.
+    // exclusion has a single implementation.
     //
     // #1166 kept a second `if chz_state_slots.is_empty()` arm here, reusing the
     // already-computed `uses_time_vars || rhs_reads_time_builtin` so the common case did no
@@ -16509,7 +16504,8 @@ fn build_ode_spec_with(
     // three walks below are what replaces it — one per slot group plus one built-in walk,
     // with `pk_reads_model_time` *derived* rather than re-walked. `uses_time_vars` unions all
     // three time slots and cannot be decomposed after the fact, so it stays its own walk.
-    let pk_view: &[Statement] = if chz_state_slots.is_empty() { &stmts_owned } else { &pk_stmts };
+    let pk_stmts = pk_block_statements(&stmts_owned, chz_state_slots, n_vars_total);
+    let pk_view: &[Statement] = &pk_stmts;
     // The **absolute-clock** half of `pk_reads_model_time`, split by spelling (#1139 T3).
     //
     // `tad_slot` is deliberately absent: `TAD` is bounded inside one dosing interval, so a
@@ -30152,88 +30148,216 @@ fn stmts_read_slots(stmts: &[Statement], slots: &[usize]) -> bool {
 /// The statements the **PK block** depends on: the RHS with the injected
 /// joint-PK-TTE hazard lines (`d/dt(__chz_*)`, slots in `chz_state_slots`)
 /// removed, and with every assignment removed that no retained derivative line
-/// reads, directly or through a chain of intermediates (#1279).
+/// reads, directly or through a chain of intermediates (#1279) — the
+/// [`live_statements`] of every other derivative row. Kill-aware (#1931): an
+/// assignment a later one overwrites on every path before any retained read is
+/// removed too.
 ///
-/// A fixpoint over the set of *live* assignment targets: start with none live,
-/// cut, then mark live every target the cut program reads, and repeat until the
-/// set stops growing. It only grows, so it terminates. Flow-insensitive — a
-/// target is live if *any* retained statement reads it, wherever the read sits —
-/// which can only keep more than strictly needed, never less.
-///
-/// An `if` survives when any arm keeps a statement, with the conditions up to and
-/// including the last such arm (all of them when the `else` keeps one), so a
-/// condition guarding a retained statement still counts as a read and one that
-/// only follows it does not. An
-/// unresolved `Assign` / `DiffEq` has no slot to test and is always kept, and
+/// An unresolved `Assign` / `DiffEq` has no slot to test and is always kept, and
 /// `DiffEqIdx` / `AssignIdx` are matched alongside the bytecode forms: silently
 /// dropping a shape this does not model would narrow the flag, not widen it.
-fn pk_block_statements(stmts: &[Statement], chz_state_slots: &[usize]) -> Vec<Statement> {
-    fn cut(stmts: &[Statement], chz: &[usize], live: &[usize]) -> Vec<Statement> {
-        stmts
-            .iter()
-            .filter_map(|s| match s {
-                Statement::DiffEqBc(k, _) | Statement::DiffEqIdx(k, _) => {
-                    (!chz.contains(k)).then(|| s.clone())
+fn pk_block_statements(
+    stmts: &[Statement], chz_state_slots: &[usize], n_vars: usize,
+) -> Vec<Statement> {
+    let spec = slot_live_spec(n_vars);
+    let mut live: HashSet<Def<usize>> = HashSet::new();
+    collect_derivs(stmts, &spec, &mut live);
+    live.retain(|d| !matches!(d, Def::Deriv(k) if chz_state_slots.contains(k)));
+    live_statements(stmts, &spec, &mut live)
+}
+
+/// What a statement defines, for [`live_statements`]: a variable, or the derivative row
+/// of a state. The two are different cells — `d/dt(X)` writes `du`, not the slot a read of
+/// `X` sees — so a derivative write never kills a state read, nor the reverse.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Def<K> {
+    Var(K),
+    Deriv(K),
+}
+
+/// How [`live_statements`] sees one program's statements: `def` names what a non-`if`
+/// statement writes (`None` for one it cannot attribute, which is kept and kills nothing),
+/// `reads` / `cond_reads` the variables a non-`if` statement / a condition reads.
+struct LiveSpec<'a, K> {
+    def: Box<dyn Fn(&Statement) -> Option<Def<K>> + 'a>,
+    reads: Box<dyn Fn(&Statement) -> Vec<K> + 'a>,
+    cond_reads: Box<dyn Fn(&Condition) -> Vec<K> + 'a>,
+}
+
+/// Insert every `Def::Deriv` the program writes into `out`.
+fn collect_derivs<K: Clone + Eq + std::hash::Hash>(
+    stmts: &[Statement], spec: &LiveSpec<'_, K>, out: &mut HashSet<Def<K>>,
+) {
+    for s in stmts {
+        match s {
+            Statement::If { branches, else_body } => {
+                for (_, b) in branches {
+                    collect_derivs(b, spec, out);
                 }
-                Statement::AssignBc(t, _) | Statement::AssignIdx(t, _) => {
-                    live.contains(t).then(|| s.clone())
+                if let Some(b) = else_body {
+                    collect_derivs(b, spec, out);
                 }
-                Statement::Assign(..) | Statement::DiffEq(..) => Some(s.clone()),
-                Statement::If { branches, else_body } => {
-                    let mut branches: Vec<(Condition, Vec<Statement>)> =
-                        branches.iter().map(|(c, b)| (c.clone(), cut(b, chz, live))).collect();
-                    let else_body =
-                        else_body.as_deref().map(|b| cut(b, chz, live)).filter(|b| !b.is_empty());
-                    // Arm `k` runs only after conditions `0..k` failed, so a retained
-                    // arm depends on its own condition and every earlier one — never
-                    // on a later one. Keep the condition prefix through the last live
-                    // arm (all of them when the `else` survives), as
-                    // `chz_dependency_slice` does: a trailing `else if (TT > 5)` whose
-                    // arm fed only the hazard must not make `TT` live.
-                    if else_body.is_none() {
-                        let live_arms =
-                            branches.iter().rposition(|(_, b)| !b.is_empty()).map_or(0, |k| k + 1);
-                        branches.truncate(live_arms);
-                    }
-                    (!branches.is_empty()).then_some(Statement::If { branches, else_body })
+            }
+            _ => {
+                if let Some(d @ Def::Deriv(_)) = (spec.def)(s) {
+                    out.insert(d);
                 }
-            })
-            .collect()
-    }
-    fn targets(stmts: &[Statement], out: &mut Vec<usize>) {
-        for s in stmts {
-            match s {
-                Statement::AssignBc(t, _) | Statement::AssignIdx(t, _) => {
-                    if !out.contains(t) {
-                        out.push(*t);
-                    }
-                }
-                Statement::If { branches, else_body } => {
-                    for (_, b) in branches {
-                        targets(b, out);
-                    }
-                    if let Some(b) = else_body {
-                        targets(b, out);
-                    }
-                }
-                _ => {}
             }
         }
     }
-    let mut all = Vec::new();
-    targets(stmts, &mut all);
-    let mut live: Vec<usize> = Vec::new();
-    loop {
-        let kept = cut(stmts, chz_state_slots, &live);
-        let before = live.len();
-        for t in &all {
-            if !live.contains(t) && stmts_read_slots(&kept, &[*t]) {
-                live.push(*t);
+}
+
+/// **Dead-store elimination** (#1931): the statements of `stmts` that can affect a cell in
+/// `live` (the cells read after `stmts`, on entry), and on return `live` holds the cells
+/// read before `stmts` writes them. One backward pass; statements run in order on a buffer
+/// re-zeroed per call, so no fixpoint is needed.
+///
+/// * A statement writing a live cell is kept, and puts what it reads in. Its write is a
+///   **kill**: what is read below it sees its value, not the one before.
+/// * An `if` takes the **union over paths**: each arm walked back from the live-out set (its
+///   own kills are real on its path), plus the live-out set itself for the fall-through
+///   when there is no `else`. A write inside one arm never kills for the other path — the
+///   false accept a kill-aware analysis must not make.
+/// * **Control dependence per arm**: arm `k` runs only when conditions `0..k` were all false
+///   and its own is true, so a kept `if` keeps — and reads — conditions `0..=k` through its
+///   last kept arm, all of them when the `else` keeps something, and no later one. Adding
+///   every condition over-refuses a `TIME`-reading condition on a sibling arm (round-2
+///   review of PR #1924); adding only the kept arm's own under-approximates.
+fn live_statements<K: Clone + Eq + std::hash::Hash>(
+    stmts: &[Statement], spec: &LiveSpec<'_, K>, live: &mut HashSet<Def<K>>,
+) -> Vec<Statement> {
+    let mut kept: Vec<Statement> = Vec::new();
+    for s in stmts.iter().rev() {
+        match s {
+            Statement::If { branches, else_body } => {
+                let out = live.clone();
+                let mut before = if else_body.is_some() { HashSet::new() } else { out.clone() };
+                let mut arm = |body: &[Statement]| {
+                    let mut l = out.clone();
+                    let k = live_statements(body, spec, &mut l);
+                    before.extend(l);
+                    k
+                };
+                let mut arms: Vec<(Condition, Vec<Statement>)> =
+                    branches.iter().map(|(c, b)| (c.clone(), arm(b))).collect();
+                let else_kept = else_body.as_deref().map(&mut arm).filter(|b| !b.is_empty());
+                if else_kept.is_none() {
+                    arms.truncate(
+                        arms.iter().rposition(|(_, b)| !b.is_empty()).map_or(0, |k| k + 1),
+                    );
+                }
+                for (c, _) in &arms {
+                    before.extend((spec.cond_reads)(c).into_iter().map(Def::Var));
+                }
+                *live = before;
+                if !arms.is_empty() {
+                    kept.push(Statement::If { branches: arms, else_body: else_kept });
+                }
+            }
+            _ => {
+                let def = (spec.def)(s);
+                if def.as_ref().is_some_and(|d| !live.remove(d)) {
+                    continue;
+                }
+                live.extend((spec.reads)(s).into_iter().map(Def::Var));
+                kept.push(s.clone());
             }
         }
-        if live.len() == before {
-            return kept;
+    }
+    kept.reverse();
+    kept
+}
+
+/// Every variable a [`live_statements`] result reads: its statements' reads and its kept
+/// conditions'.
+fn kept_reads<K: Clone + Eq + std::hash::Hash>(
+    stmts: &[Statement], spec: &LiveSpec<'_, K>, out: &mut HashSet<K>,
+) {
+    for s in stmts {
+        match s {
+            Statement::If { branches, else_body } => {
+                for (c, b) in branches {
+                    out.extend((spec.cond_reads)(c));
+                    kept_reads(b, spec, out);
+                }
+                if let Some(b) = else_body {
+                    kept_reads(b, spec, out);
+                }
+            }
+            _ => out.extend((spec.reads)(s)),
         }
+    }
+}
+
+/// The variable names (upper-cased) the name-based, unresolved `[odes]` program reads on a
+/// path to some derivative row: the reads of its [`live_statements`], every row live. A
+/// resolved statement carries no name, so it is kept and reads nothing — the resolved forms
+/// do not occur before `resolve_variable_indices`.
+fn live_variable_reads(stmts: &[Statement]) -> HashSet<String> {
+    let names = |visit: &dyn Fn(&mut dyn FnMut(&Expression))| -> Vec<String> {
+        let mut out = Vec::new();
+        visit(&mut |e| {
+            if let Expression::Variable(n) = e {
+                out.push(n.to_ascii_uppercase());
+            }
+        });
+        out
+    };
+    let spec = LiveSpec {
+        def: Box::new(|s: &Statement| match s {
+            Statement::Assign(n, _) => Some(Def::Var(n.to_ascii_uppercase())),
+            Statement::DiffEq(n, _) => Some(Def::Deriv(n.to_ascii_uppercase())),
+            _ => None,
+        }),
+        reads: Box::new(move |s: &Statement| match s {
+            Statement::Assign(_, e)
+            | Statement::AssignIdx(_, e)
+            | Statement::DiffEq(_, e)
+            | Statement::DiffEqIdx(_, e) => names(&|f| visit_expr_nodes(e, f)),
+            _ => Vec::new(),
+        }),
+        cond_reads: Box::new(move |c: &Condition| names(&|f| visit_condition_nodes(c, f))),
+    };
+    let mut live = HashSet::new();
+    collect_derivs(stmts, &spec, &mut live);
+    let kept = live_statements(stmts, &spec, &mut live);
+    let mut read = HashSet::new();
+    kept_reads(&kept, &spec, &mut read);
+    read
+}
+
+/// [`LiveSpec`]'s `def` over the resolved, slot-indexed program of `n_vars` slots. A write
+/// to a slot outside it (`usize::MAX`, an unresolvable name) and an unresolved name-based
+/// statement are unattributable: kept, killing nothing.
+fn slot_def(s: &Statement, n_vars: usize) -> Option<Def<usize>> {
+    match s {
+        Statement::AssignBc(i, _) | Statement::AssignIdx(i, _) => {
+            (*i < n_vars).then_some(Def::Var(*i))
+        }
+        Statement::DiffEqBc(i, _) | Statement::DiffEqIdx(i, _) => {
+            (*i < n_vars).then_some(Def::Deriv(*i))
+        }
+        Statement::Assign(..) | Statement::DiffEq(..) | Statement::If { .. } => None,
+    }
+}
+
+/// [`LiveSpec`] over the resolved program of `n_vars` slots. Each read set is probed with
+/// [`stmts_read_slots`] / [`cond_reads_slots`] one slot at a time rather than extracted by a
+/// new walk, so there is no second reader of the bytecode to drift from them. An unresolved
+/// name-based statement reads every slot, so an unresolved snapshot degrades to the
+/// syntactic answer rather than to a false accept.
+fn slot_live_spec(n_vars: usize) -> LiveSpec<'static, usize> {
+    // `n_vars` is tens and these run once per model.
+    fn probe(n: usize, hit: impl Fn(usize) -> bool) -> Vec<usize> {
+        (0..n).filter(|&t| hit(t)).collect()
+    }
+    LiveSpec {
+        def: Box::new(move |s: &Statement| slot_def(s, n_vars)),
+        reads: Box::new(move |s: &Statement| match s {
+            Statement::Assign(..) | Statement::DiffEq(..) => (0..n_vars).collect(),
+            _ => probe(n_vars, |t| stmts_read_slots(std::slice::from_ref(s), &[t])),
+        }),
+        cond_reads: Box::new(move |c: &Condition| probe(n_vars, |t| cond_reads_slots(c, &[t]))),
     }
 }
 
@@ -31314,24 +31438,16 @@ impl OdeRhsProgram {
     /// `central` is what pulls `central` — and through its own derivative `CL` and `V` —
     /// into the slice.
     ///
-    /// A standard backward slice, by fixpoint over the var slots (a slot can be written
-    /// after the statement that reads it, so one pass is not enough):
-    ///
-    /// * seed `chz_slot` itself;
-    /// * a statement writing a slot already in the slice puts everything it reads in;
-    /// * an `if` whose branch `k` writes a slot in the slice puts the reads of
-    ///   conditions **`0..=k`** in — and of no later one — since branch `k` runs exactly
-    ///   when those decided it should; a needed `else` takes the whole prefix. Adding
-    ///   every condition instead over-refuses a `TIME`-reading condition that governs
-    ///   only a sibling arm the hazard never sees, and adding the needed arm's own
-    ///   condition alone under-approximates the other way (round-2 review of PR #1924);
-    /// * a name-based `Statement::Assign` / `DiffEq` — which the resolved program does
-    ///   not contain — puts *every* slot in, so an unresolved snapshot degrades to the
-    ///   syntactic answer rather than to a false accept.
-    ///
-    /// Each statement's read set is probed with [`stmts_read_slots`] one slot at a time
-    /// rather than extracted by a new walk, so there is no second reader of the bytecode
-    /// to drift from it; `n_vars_total` is tens and this runs once per model.
+    /// The reads of the [`live_statements`] of `d/dt(chz)` — dead-store elimination, so
+    /// a definition a later write discards on every path never reaches the slice, and a
+    /// write inside one `if` arm kills only on that arm's path (#1931); the conditions
+    /// governing a kept arm are in, through that arm and no later one — repeated to a
+    /// fixpoint over the derivative rows, since a state read at the RHS's entry makes
+    /// its own row needed. `chz_slot` itself is always in. A derivative row is its own
+    /// cell, so a later unconditional `d/dt(X)` kills an earlier one. A name-based
+    /// `Statement::Assign` / `DiffEq` — which the resolved program does not contain —
+    /// reads every slot, so an unresolved snapshot degrades to the syntactic answer
+    /// rather than to a false accept.
     ///
     /// **What it deliberately leaves out** is the dose-record half: the input-rate
     /// forcings (absorption kernel, pathway fraction, route lag), `F`/`ALAG`/`D`/`R` and
@@ -31341,125 +31457,29 @@ impl OdeRhsProgram {
     /// `stmts`, so this falls out rather than needing a rule.
     #[cfg(feature = "survival")]
     pub(crate) fn chz_dependency_slice(&self, chz_slot: usize) -> Vec<bool> {
-        /// Every slot any statement in `stmts` writes, recursively.
-        fn writes_into(stmts: &[Statement], out: &mut Vec<usize>) {
-            for s in stmts {
-                match s {
-                    Statement::AssignBc(i, _)
-                    | Statement::AssignIdx(i, _)
-                    | Statement::DiffEqBc(i, _)
-                    | Statement::DiffEqIdx(i, _) => out.push(*i),
-                    Statement::Assign(..) | Statement::DiffEq(..) => {}
-                    Statement::If { branches, else_body } => {
-                        for (_, body) in branches {
-                            writes_into(body, out);
-                        }
-                        if let Some(eb) = else_body {
-                            writes_into(eb, out);
-                        }
-                    }
-                }
-            }
-        }
-        fn add(slot: usize, needed: &mut [bool], changed: &mut bool) {
-            if let Some(x) = needed.get_mut(slot) {
-                if !*x {
-                    *x = true;
-                    *changed = true;
-                }
-            }
-        }
-        fn expand(stmts: &[Statement], n: usize, needed: &mut Vec<bool>, changed: &mut bool) {
-            for s in stmts {
-                match s {
-                    Statement::AssignBc(i, _)
-                    | Statement::AssignIdx(i, _)
-                    | Statement::DiffEqBc(i, _)
-                    | Statement::DiffEqIdx(i, _) => {
-                        // A write to a slot outside the mask (`usize::MAX`, an
-                        // unresolvable name) is treated as needed: its reads go in.
-                        if !needed.get(*i).copied().unwrap_or(true) {
-                            continue;
-                        }
-                        let one = std::slice::from_ref(s);
-                        for t in 0..n {
-                            if stmts_read_slots(one, &[t]) {
-                                add(t, needed, changed);
-                            }
-                        }
-                    }
-                    Statement::If { branches, else_body } => {
-                        // Control dependence, **per arm**. Branch `k` runs only when
-                        // conditions `0..k` were all false and its own is true, so a
-                        // needed write inside it is governed by conditions `0..=k` — and
-                        // by no later one. A needed write in the `else` is governed by
-                        // all of them.
-                        //
-                        // Taking the highest such arm covers every lower one
-                        // (`0..=k ⊇ 0..=j` for `j < k`), so this is one prefix, not a
-                        // union of ranges. Adding *every* condition whenever *anything*
-                        // inside is needed over-refuses: a `TIME`-reading condition on a
-                        // sibling arm that only writes a state the hazard never sees
-                        // would be pulled in (round-2 review of PR #1924). Adding only
-                        // the needed arm's own condition would under-approximate the
-                        // other way, which is a false accept — hence the prefix.
-                        let needed_write = |body: &[Statement], needed: &[bool]| -> bool {
-                            let mut written: Vec<usize> = Vec::new();
-                            writes_into(body, &mut written);
-                            written.iter().any(|&w| needed.get(w).copied().unwrap_or(true))
-                        };
-                        let mut upto: Option<usize> = None;
-                        for (k, (_, body)) in branches.iter().enumerate() {
-                            if needed_write(body, needed) {
-                                upto = Some(k);
-                            }
-                        }
-                        if let Some(eb) = else_body {
-                            if needed_write(eb, needed) {
-                                upto = branches.len().checked_sub(1);
-                            }
-                        }
-                        if let Some(upto) = upto {
-                            for (cond, _) in branches.iter().take(upto + 1) {
-                                for t in 0..n {
-                                    if cond_reads_slots(cond, &[t]) {
-                                        add(t, needed, changed);
-                                    }
-                                }
-                            }
-                        }
-                        for (_, body) in branches {
-                            expand(body, n, needed, changed);
-                        }
-                        if let Some(eb) = else_body {
-                            expand(eb, n, needed, changed);
-                        }
-                    }
-                    // Unresolved arms cannot be attributed to a slot; the resolved
-                    // program has none (`resolve_variable_indices` rewrites every one to
-                    // `AssignBc`/`DiffEqBc`). Degrade to "everything reaches the hazard",
-                    // which is the pre-slice syntactic answer.
-                    Statement::Assign(..) | Statement::DiffEq(..) => {
-                        for t in 0..n {
-                            add(t, needed, changed);
-                        }
-                    }
-                }
-            }
-        }
-
+        // The RHS runs once per solver stage on a `vars` buffer re-zeroed per call (or one
+        // `rhs_defines_before_reads` proves needs no re-zero), so what is live at its
+        // entry and is not a state, parameter or seeded time slot reads `0` — a constant.
+        // What *does* carry across calls is a state: one live at entry makes its
+        // derivative row needed, which can make more slots live, hence the fixpoint over
+        // the needed derivative rows alone (monotone, at most `state_count` rounds).
         let n = self.n_vars_total;
-        let mut needed = vec![false; n];
-        let mut changed = false;
-        add(chz_slot, &mut needed, &mut changed);
+        let spec = slot_live_spec(n);
+        let mut rows: HashSet<Def<usize>> = HashSet::from([Def::Deriv(chz_slot)]);
         loop {
-            let mut changed = false;
-            expand(&self.stmts, n, &mut needed, &mut changed);
-            if !changed {
-                break;
+            let mut live = rows.clone();
+            let kept = live_statements(&self.stmts, &spec, &mut live);
+            let before = rows.len();
+            rows.extend(live.into_iter().filter_map(|d| match d {
+                Def::Var(s) if s < self.state_count => Some(Def::Deriv(s)),
+                _ => None,
+            }));
+            if rows.len() == before {
+                let mut read: HashSet<usize> = HashSet::new();
+                kept_reads(&kept, &spec, &mut read);
+                return (0..n).map(|t| t == chz_slot || read.contains(&t)).collect();
             }
         }
-        needed
     }
 
     /// Does individual parameter `i` (declaration order, parallel to
@@ -31548,8 +31568,9 @@ impl OdeRhsProgram {
     /// system, which is what a steady-state dose equilibrates — `__chz` included,
     /// and a time-reading `__chz` line does break that state's cycle recurrence.
     ///
-    /// Safe to ask on a non-joint model: with no injected lines the two are equal
-    /// by construction, asserted rather than assumed.
+    /// Safe to ask on a non-joint model: with no injected lines the two differ only
+    /// where a time read sits in a dead assignment — one a later write discards before
+    /// any derivative reads it (#1931) — which this one ignores.
     ///
     /// The exclusion is a dataflow cut, not a statement-kind filter (#1279): an
     /// `[odes]` intermediate consumed only by the hazard (`TT = TIME` … `hazard =
@@ -31909,8 +31930,11 @@ fn compute_cov_static_mask(stmts: &[Statement], n_vars: usize) -> Vec<bool> {
 /// mapping is desugared into a `__ferx_pktime_* = TIME` statement upstream (#486), so it
 /// is an ordinary assignment here.
 ///
-/// Same monotone fixpoint as `compute_cov_static_mask`, for the same reason (var
-/// references can be forward, so one pass is not enough), and the same branch rule: an
+/// One ordered pass, aware of **kills** (#1931): an unconditional write replaces the
+/// slot's taint, so a `TIME`-dependent definition a later assignment discards does not
+/// count, while a write inside an `if` arm never clears what the other path keeps. (Unlike
+/// `compute_cov_static_mask`'s fixpoint, which still unions over every write — the safe
+/// direction for a fold.) The branch rule is the same as there: an
 /// assignment under an `if` whose condition reads `TIME` is time-dependent however
 /// time-free its own right-hand side is, because *which* value it takes depends on
 /// `TIME`. The four walks it asks — [`stmts_read_time_builtin`], [`stmts_read_slots`],
@@ -31939,31 +31963,42 @@ fn compute_source_dependent_mask(
     stmts: &[Statement], n_vars: usize, reads: &dyn Fn(&[Statement]) -> bool,
     cond_reads: &dyn Fn(&Condition) -> bool,
 ) -> Vec<bool> {
+    /// One ordered pass, with `mask` the taint of every slot *at this point* of the
+    /// program (#1931). The block runs top to bottom on a buffer re-zeroed per call
+    /// (`eval_vars_g`), so no fixpoint is needed: a write **replaces** the slot's taint
+    /// rather than adding to it, which is what drops a definition a later assignment
+    /// kills; and a forward reference reads the zeroed slot, a constant, which the mask
+    /// at that point (still clear) already says.
+    ///
+    /// `governed`: some enclosing condition reads the source, so *which* value any
+    /// write below takes depends on it, however source-free its right-hand side.
     fn walk(
-        stmts: &[Statement], ctx_time: bool, time_vars: &mut Vec<bool>, changed: &mut bool,
+        stmts: &[Statement], governed: bool, mask: &mut Vec<bool>,
         reads: &dyn Fn(&[Statement]) -> bool, cond_reads: &dyn Fn(&Condition) -> bool,
     ) {
-        // The slot list the two slot-walks take, rebuilt per statement group from the
-        // current mask (`n_vars` is tens, and this runs once per model).
+        // The slot list the two slot-walks take, rebuilt from the current mask
+        // (`n_vars` is tens, and this runs once per model).
         let tainted = |mask: &[bool]| -> Vec<usize> {
             mask.iter().enumerate().filter_map(|(i, &t)| t.then_some(i)).collect()
         };
         for s in stmts {
             match s {
                 Statement::AssignBc(idx, _) | Statement::AssignIdx(idx, _) => {
-                    if time_vars.get(*idx).copied().unwrap_or(true) {
-                        continue;
-                    }
                     let one = std::slice::from_ref(s);
-                    let slots = tainted(time_vars);
-                    if ctx_time || reads(one) || stmts_read_slots(one, &slots) {
-                        if let Some(slot) = time_vars.get_mut(*idx) {
-                            *slot = true;
-                            *changed = true;
-                        }
+                    let now = governed || reads(one) || stmts_read_slots(one, &tainted(mask));
+                    if let Some(slot) = mask.get_mut(*idx) {
+                        *slot = now;
                     }
                 }
                 Statement::If { branches, else_body } => {
+                    // Exactly one arm runs, or none when there is no `else`, so the
+                    // taint after the `if` is the **union over paths**: each arm walked
+                    // from the entry taint (inside an arm execution is sequential again,
+                    // so its own kills are real), plus the entry taint itself for the
+                    // fall-through path. A write in one arm therefore never clears a
+                    // taint the other path keeps — the false accept a kill-aware pass
+                    // must not make.
+                    //
                     // Branch `k` fires only when conditions `0..k` were all false and its
                     // own is true, so it is governed by **every condition up to and
                     // including its own** — not by its own alone. An `else if` whose
@@ -31978,16 +32013,28 @@ fn compute_source_dependent_mask(
                     // this gate exists to prevent (round-1 review of PR #1924). The
                     // `else` arm is governed by all of them, which is the same variable
                     // after the loop. `compute_cov_static_mask` uses the same
-                    // accumulation for its own question (#1927).
-                    let mut governed = ctx_time;
+                    // accumulation for its own question (#1927). Every condition is
+                    // evaluated before any arm runs, so all of them read the entry taint.
+                    let entry = mask.clone();
+                    let slots = tainted(&entry);
+                    let mut after =
+                        if else_body.is_some() { vec![false; entry.len()] } else { entry.clone() };
+                    let mut arm = |body: &[Statement], g: bool| {
+                        let mut out = entry.clone();
+                        walk(body, g, &mut out, reads, cond_reads);
+                        for (acc, t) in after.iter_mut().zip(out) {
+                            *acc |= t;
+                        }
+                    };
+                    let mut g = governed;
                     for (cond, body) in branches {
-                        let slots = tainted(time_vars);
-                        governed = governed || cond_reads(cond) || cond_reads_slots(cond, &slots);
-                        walk(body, governed, time_vars, changed, reads, cond_reads);
+                        g = g || cond_reads(cond) || cond_reads_slots(cond, &slots);
+                        arm(body, g);
                     }
                     if let Some(eb) = else_body {
-                        walk(eb, governed, time_vars, changed, reads, cond_reads);
+                        arm(eb, g);
                     }
+                    *mask = after;
                 }
                 // No wildcard arm, for the reason `bytecode_is_dynamic`'s `Op` list has
                 // none: a `Statement` variant this walk cannot attribute to a slot must
@@ -31998,14 +32045,7 @@ fn compute_source_dependent_mask(
                 // none (`resolve_variable_indices` rewrites every assignment to
                 // `AssignBc`), but if one ever reached here its slot is unknown, and the
                 // conservative direction is a false refusal, not a false accept.
-                Statement::Assign(..) | Statement::DiffEq(..) => {
-                    for i in 0..time_vars.len() {
-                        if !time_vars[i] {
-                            time_vars[i] = true;
-                            *changed = true;
-                        }
-                    }
-                }
+                Statement::Assign(..) | Statement::DiffEq(..) => mask.fill(true),
                 // `d/dt(...)` is only legal in `[odes]`; the individual-parameter program
                 // this runs on has no derivative statements to taint through.
                 Statement::DiffEqBc(..) | Statement::DiffEqIdx(..) => {}
@@ -32013,15 +32053,9 @@ fn compute_source_dependent_mask(
         }
     }
 
-    let mut time_vars = vec![false; n_vars];
-    loop {
-        let mut changed = false;
-        walk(stmts, false, &mut time_vars, &mut changed, reads, cond_reads);
-        if !changed {
-            break;
-        }
-    }
-    time_vars
+    let mut mask = vec![false; n_vars];
+    walk(stmts, false, &mut mask, reads, cond_reads);
+    mask
 }
 
 /// Classify each individual-parameter var slot as dependent (`true`) on any of the
