@@ -610,9 +610,19 @@ pub(crate) const SS_WARN_REL_TOL: f64 = 1e-2;
 /// `fit` neither clears nor drains this sink: it reports the notes of its pass at the
 /// estimates ([`ss_notes_at_estimates`], #1522), and its run's search notes leave with its
 /// [`run_scope`].
+///
+/// A poisoned lock is recovered, as in [`ss_at_estimates_lock`], so a panic in one task holding
+/// it neither drops the run's later notes nor strands its bucket (#3174).
 type SsSink = std::sync::Mutex<std::collections::HashMap<u64, std::collections::BTreeSet<String>>>;
 
-fn ss_nonconvergence_sink() -> &'static SsSink {
+fn ss_nonconvergence_sink() -> std::sync::MutexGuard<
+    'static,
+    std::collections::HashMap<u64, std::collections::BTreeSet<String>>,
+> {
+    ss_sink_mutex().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn ss_sink_mutex() -> &'static SsSink {
     static SINK: std::sync::OnceLock<SsSink> = std::sync::OnceLock::new();
     SINK.get_or_init(std::sync::Mutex::default)
 }
@@ -644,9 +654,7 @@ impl Drop for SsRunScope {
 
 /// Forget run `run`'s bucket (its scope ended).
 pub(crate) fn drop_ss_run(run: u64) {
-    if let Ok(mut m) = ss_nonconvergence_sink().lock() {
-        m.remove(&run);
-    }
+    ss_nonconvergence_sink().remove(&run);
 }
 
 /// Estimate the un-taken tail of a cycle-capped SS equilibration and, if non-negligible, note a
@@ -666,9 +674,7 @@ pub(crate) fn note_ss_nonconvergence_if_capped(
                 set.insert(msg.clone());
             }
         }
-        if let Ok(mut m) = ss_nonconvergence_sink().lock() {
-            m.entry(ss_run_key()).or_default().insert(msg);
-        }
+        ss_nonconvergence_sink().entry(ss_run_key()).or_default().insert(msg);
     }
 }
 
@@ -781,9 +787,7 @@ pub(crate) fn take_ss_nonconvergence_warnings() -> Vec<String> {
     #[cfg(test)]
     SS_SINK_DRAINS.with(|c| c.set(c.get() + 1));
     ss_nonconvergence_sink()
-        .lock()
-        .ok()
-        .and_then(|mut m| m.remove(&ss_run_key()))
+        .remove(&ss_run_key())
         .map(|set| set.into_iter().collect())
         .unwrap_or_default()
 }
@@ -884,12 +888,38 @@ mod ss_warn_tests {
             let run = run_scope();
             let fit = current_fit();
             note_ss_nonconvergence_if_capped(false, 1.0, 2.0, 10.0);
-            assert!(ss_nonconvergence_sink().lock().unwrap().contains_key(&fit));
+            assert!(ss_nonconvergence_sink().contains_key(&fit));
             drop(run);
             fit
         };
-        let m = ss_nonconvergence_sink().lock().unwrap();
+        let m = ss_nonconvergence_sink();
         assert!(![fa, fb, left].iter().any(|k| m.contains_key(k)));
+    }
+
+    /// #3174: once a task panics holding the sink, a run still writes, takes and frees its
+    /// bucket. Mutations: skip the write on a poisoned lock -> the take is empty; skip the take ->
+    /// empty; skip the removal in `drop_ss_run` -> the bucket outlives its run.
+    #[test]
+    fn a_poisoned_sink_still_collects_and_frees_the_run() {
+        use crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit;
+        let poisoner = std::thread::spawn(|| {
+            let _held = ss_nonconvergence_sink();
+            panic!("task panics holding the sink");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(ss_sink_mutex().is_poisoned(), "the fixture must poison the sink");
+        let want = ss_equilibration_tail_warning(false, 1.0, 2.0, 10.0).expect("fixture warns");
+        let fit = {
+            let _run = run_scope();
+            clear_ss_nonconvergence_warnings();
+            note_ss_nonconvergence_if_capped(false, 1.0, 2.0, 10.0);
+            assert_eq!(take_ss_nonconvergence_warnings(), vec![want]);
+            note_ss_nonconvergence_if_capped(false, 1.0, 2.0, 10.0);
+            let fit = current_fit();
+            assert!(ss_nonconvergence_sink().contains_key(&fit));
+            fit
+        };
+        assert!(!ss_nonconvergence_sink().contains_key(&fit));
     }
 
     /// Every clear and every take counts as a drain on the calling thread (#2071).
