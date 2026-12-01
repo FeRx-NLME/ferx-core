@@ -9826,6 +9826,27 @@ fn test_no_time_builtin_leaves_uses_time_flag_unset() {
 }
 
 #[test]
+fn time_read_only_by_the_error_model_leaves_uses_time_flag_unset() {
+    // `W` reads `TIME` but only `[error_model]` reads `W` (it substitutes it, #2915), so the
+    // dynamics stay static; once the structural model reads `W` too, the flag is set.
+    let model = |v: &str| {
+        format!(
+            "[parameters]\n  theta TVCL (1.0, 0.01, 100.0)\n  theta TVV (10.0, 0.1, 500.0)\n  \
+             sigma PROP ~ 0.1\n[individual_parameters]\n  W = if (TIME > 5) 3 else 1\n  \
+             CL = TVCL\n  V = {v}\n[structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\
+             [error_model]\n  DV ~ proportional(W * PROP)\n"
+        )
+    };
+    let flag = |v: &str| compiled_model_uses_time_builtin(&parse_model_string(&model(v)).unwrap());
+    assert!(!flag("TVV"));
+    assert!(flag("TVV * W"));
+    // The parameter's reported value still follows `TIME`.
+    let m = parse_model_string(&model("TVV")).unwrap();
+    let at = |t| m.indiv_param_value_map(&[1.0, 10.0], &[], &Default::default(), t, None)["W"];
+    assert_eq!((at(1.0), at(10.0)), (1.0, 3.0));
+}
+
+#[test]
 fn test_covariates_referenced_but_undeclared_warns_not_errors() {
     // CL uses WT, but only SEX is declared. This is allowed (WT is still
     // usable) — the parser warns rather than erroring.

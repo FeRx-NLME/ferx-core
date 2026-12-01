@@ -5366,6 +5366,31 @@ pub fn parse_full_model_with(
         }
     }
 
+    // Names only `[error_model]` reads. It substitutes them (#2915), so a `TIME` read in such a
+    // definition never reaches the dynamics: the whole-block `TIME` flag skips them, and the ODE
+    // keeps its static route. A dose attribute the engine reads without a mention is not one.
+    let time_inert: HashSet<String> = {
+        let mut elsewhere = HashSet::new();
+        for (ty, _, lines) in every_block_body(&extracted)
+            .filter(|(ty, ..)| !matches!(*ty, "individual_parameters" | "error_model"))
+        {
+            collect_referenced_identifiers(&reading_lines(ty, lines), &mut elsewhere);
+        }
+        let in_error = identifiers_of_blocks(&extracted, &["error_model"]);
+        indiv_var_names
+            .iter()
+            .enumerate()
+            .filter(|(i, n)| {
+                let u = n.to_ascii_uppercase();
+                let engine_read = !is_algebraic
+                    && (crate::types::DoseAttr::is_read_by_name(n, is_ode)
+                        || is_ode
+                            && ode_slot_map.get(*i).is_some_and(|s| RESERVED_PK_SLOTS.contains(s)));
+                in_error.contains(&u) && !elsewhere.contains(&u) && !engine_read
+            })
+            .map(|(_, n)| n.to_ascii_uppercase())
+            .collect()
+    };
     let (pk_param_fn, referenced_covariates, mut indiv_param_partials, indiv_param_program) =
         build_pk_param_fn(
             indiv_stmts.clone(),
@@ -5374,6 +5399,7 @@ pub fn parse_full_model_with(
             &ode_slot_map,
             &analytical_modeled_slots,
             &readout_extra_slots,
+            &time_inert,
             thetas.len(),
             n_eta_extended_for_partials,
             #[cfg(feature = "nn")]
@@ -22781,6 +22807,8 @@ fn build_pk_param_fn(
     // closure AND carried in the program's `pk_var_slots` — the readout needs their
     // exact `∂/∂(θ,η)`. Empty for ODE models and readout-free models.
     readout_extra_slots: &[(String, usize)],
+    // Upper-cased names whose `TIME` dependence cannot reach the dynamics (see the call site).
+    time_inert: &HashSet<String>,
     n_theta_base: usize,
     n_eta_extended: usize,
     #[cfg(feature = "nn")] covariate_nns: &[crate::nn::CovariateNn],
@@ -23090,6 +23118,15 @@ fn build_pk_param_fn(
     // statement upstream (#486), so `stmts_use_time` already covers it — no separate
     // literal-TIME-binding term is needed.
     let uses_time_builtin = stmts_use_time;
+    // Whether that `TIME` can reach anything but a name only `[error_model]` reads.
+    let time_reaches_model = stmts_use_time && {
+        let mask = compute_time_dependent_mask(&stmts_owned, n_vars);
+        let inert = |i: usize| {
+            vars_in_order.get(i).is_some_and(|n| time_inert.contains(&n.to_ascii_uppercase()))
+        };
+        (0..n_vars).any(|i| mask.get(i).copied().unwrap_or(true) && !inert(i))
+    };
+
     let indiv_param_program = IndivParamProgram {
         stmts: stmts_owned.clone(),
         n_vars,
@@ -23100,6 +23137,7 @@ fn build_pk_param_fn(
         n_eta: n_eta_extended,
         cov_names: cov_names_for_lookup.clone(),
         uses_time_builtin,
+        time_reaches_model,
         // `all_var_names` starts as a copy of `var_names` (= `indiv_param_names`)
         // and only appends if-body names after it, so this prefix length is exactly
         // the top-level individual parameters (#1356).
@@ -26188,12 +26226,14 @@ fn stmts_assign_mixnum(stmts: &[Statement]) -> bool {
     })
 }
 
+/// Whether a `TIME` read of `[individual_parameters]` can reach the model's dynamics: the
+/// routing predicate ([`IndivParamProgram::time_reaches_model`]).
 pub(crate) fn compiled_model_uses_time_builtin(model: &CompiledModel) -> bool {
     model
         .indiv_param_partials
         .indiv_param_program
         .as_ref()
-        .is_some_and(|program| program.uses_time_builtin)
+        .is_some_and(|program| program.time_reaches_model)
 }
 
 /// Built-in names an `[odes] init(state) = ...` expression may reference **in
@@ -31922,7 +31962,6 @@ fn compute_cov_static_mask(stmts: &[Statement], n_vars: usize) -> Vec<bool> {
 /// `compute_cov_static_mask` skips them: the snapshot this runs on is the *resolved*
 /// program (`build_pk_param_fn` clones `stmts_owned` after `resolve_variable_indices`),
 /// where every assignment carries its slot.
-#[cfg(feature = "markov")]
 fn compute_time_dependent_mask(stmts: &[Statement], n_vars: usize) -> Vec<bool> {
     compute_source_dependent_mask(stmts, n_vars, &stmts_read_time_builtin, &cond_reads_time_builtin)
 }
@@ -31934,7 +31973,6 @@ fn compute_time_dependent_mask(stmts: &[Statement], n_vars: usize) -> Vec<bool> 
 /// read the source itself"; the slot propagation and the branch rule are this walk's,
 /// shared so the two questions cannot drift apart. See [`compute_time_dependent_mask`]
 /// for why each rule is what it is.
-#[cfg(feature = "survival")]
 fn compute_source_dependent_mask(
     stmts: &[Statement], n_vars: usize, reads: &dyn Fn(&[Statement]) -> bool,
     cond_reads: &dyn Fn(&Condition) -> bool,
@@ -32472,8 +32510,13 @@ pub struct IndivParamProgram {
     /// Covariate names in `referenced_covariates` order (for the cov slice).
     cov_names: Vec<String>,
     /// Whether `[individual_parameters]` or a direct analytical `pk(...=TIME)`
-    /// mapping reads the event-time built-in.
+    /// mapping reads the event-time built-in: the evaluations that report a parameter's
+    /// value hold the `TIME` guard on it.
     uses_time_builtin: bool,
+    /// [`Self::uses_time_builtin`] unless every `TIME`-dependent name is one only
+    /// `[error_model]` reads (it substitutes them, #2915): such a read never reaches the
+    /// dynamics, so the routing gates ([`compiled_model_uses_time_builtin`]) skip it.
+    time_reaches_model: bool,
     /// How many leading var slots are top-level individual parameters, i.e. the
     /// length of `CompiledModel::indiv_param_names`.
     ///
@@ -32508,8 +32551,10 @@ impl IndivParamProgram {
     /// `bool` per entry of [`crate::types::CompiledModel::indiv_param_names`] and in
     /// that order (#1853).
     ///
-    /// The per-parameter refinement of [`Self::uses_time_builtin`]: that flag answers
-    /// "does this block read `TIME` at all", which is what the *routing* gates need
+    /// The per-parameter refinement of [`Self::uses_time_builtin`] (a superset of
+    /// [`Self::time_reaches_model`]'s names): that flag answers
+    /// "does this block read `TIME` at all", the evaluation guard's question, and
+    /// [`Self::time_reaches_model`] is what the *routing* gates ask
     /// ([`compiled_model_uses_time_builtin`]), while a refusal has to name the parameter
     /// and must not fire on a model whose only `TIME`-reading parameter is one the
     /// engines already read at each dose record (#1575). See
