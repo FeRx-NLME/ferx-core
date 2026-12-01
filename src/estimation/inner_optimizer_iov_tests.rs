@@ -5827,6 +5827,42 @@ fn iov_multistart_scans_every_coordinate_of_a_reset_subject_only() {
     assert_eq!(IOV_AXIS_SEEDS_RUN.with(|n| n.get()) - before, 2 * 4);
 }
 
+/// #3094: an `EVID=4` on the subject's first record, the common NONMEM spelling of a first
+/// dose, re-seeds the state the solve starts from and so is a no-op: the subject multi-starts
+/// as its `EVID=1` spelling does, not on the scan-every-coordinate arm. Subject 2 is
+/// unimodal, so the seed count is what tells the arms apart (`2·4` on the reset arm, above);
+/// the reset sends the predictions down the event walk, so the EBEs agree to rounding.
+#[test]
+fn iov_first_record_reset_multistarts_like_its_evid1_spelling() {
+    let src = std::fs::read_to_string("nonmem_anchor/iov_kappa_two_mode_noreset.csv").unwrap();
+    let evid4 = src.replacen("\n2,0.0,.,1,100.0,1,1\n", "\n2,0.0,.,4,100.0,1,1\n", 1);
+    assert_ne!(evid4, src, "test premise: subject 2's first dose was rewritten");
+    let dir = tempfile::tempdir().unwrap();
+    let solve = |csv: &str| {
+        let path = dir.path().join("data.csv");
+        std::fs::write(&path, csv).unwrap();
+        let (model, _) = two_mode_fixture(TWO_MODE_NO_RESET, "2");
+        let pop = crate::io::datareader::read_nonmem_csv(&path, None, Some("OCC")).unwrap();
+        let subject = pop.subjects.into_iter().find(|s| s.id == "2").unwrap();
+        let before = IOV_AXIS_SEEDS_RUN.with(|n| n.get());
+        let r = cold_iov_solve(&model, &subject, 1, 1e-6, None);
+        (subject, r, IOV_AXIS_SEEDS_RUN.with(|n| n.get()) - before)
+    };
+    let (plain, plain_r, plain_seeds) = solve(&src);
+    let (first, first_r, first_seeds) = solve(&evid4);
+    assert!(!plain.has_resets(), "the EVID=1 spelling carries no reset");
+    assert!(first.has_resets() && !first.has_effective_resets(), "{:?}", first.reset_times);
+    assert!(plain_seeds < 2 * 4, "premise: the EVID=1 spelling scans only flagged coordinates");
+    assert_eq!(first_seeds, plain_seeds, "the first-record reset took the scan-all arm");
+    let flat = |r: &EbeResult| -> Vec<f64> {
+        r.eta.iter().chain(r.kappas.iter().flat_map(|k| k.iter())).copied().collect()
+    };
+    for (a, b) in flat(&first_r).iter().zip(flat(&plain_r)) {
+        assert!((a - b).abs() < 1e-6, "{:?} vs {:?}", flat(&first_r), flat(&plain_r));
+    }
+    assert!((first_r.nll - plain_r.nll).abs() < 1e-8, "{} vs {}", first_r.nll, plain_r.nll);
+}
+
 /// A seed sits about the prior's centre, which for the BSV block of the search vector is
 /// `μ`. A two-mode `η` here, with `μ` far enough from 0 that a seed placed about 0 is
 /// past the shallow mode on the wrong side and returns to it.

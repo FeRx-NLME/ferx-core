@@ -1415,6 +1415,15 @@ impl Subject {
     /// comes first in the file still counts. A subject with endpoint records counts as having
     /// one whenever it has a reset. A leading row skipped for its missing `DV`
     /// (`W_MISSING_DV`) is read as an `MDV=1` record (#2368), so a reset after it is effective.
+    ///
+    /// Read by what a no-op reset should not change: the inner multi-start's scan, the
+    /// analytical `[derived]` states and `W_DERIVED_CMT_RESET_ANALYTICAL`, and `W_SDE_RESET`
+    /// (#3094). Engine routing stays on [`Self::has_resets`]: which engine computes a
+    /// prediction, its gradient and its cached schedule are chosen by one predicate in
+    /// `pk`, `sens/provider`, `absorption_walk`, `modified_release` and `cacheable_schedule`,
+    /// and moving one alone would split a subject's value and gradient across engines
+    /// (the results agree to rounding either way, #2081). The entry refusals of a reset on
+    /// an absorption closed form or a depot readout stay with that routing.
     pub(crate) fn has_effective_resets(&self) -> bool {
         if !self.has_resets() {
             return false;
