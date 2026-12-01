@@ -96,7 +96,8 @@ pub struct PredictionOutput {
 /// block is the one exception to `fit()`'s text: it reports `E_THETA_LEVELS_UNBOUND`'s message,
 /// as the simulate paths do, followed by that diagnostic's suggestion for `predict` (#1644).
 /// A θ whose length is not the model's is refused as the simulate paths refuse it,
-/// with `E_THETA_LENGTH`'s message (#1615).
+/// with `E_THETA_LENGTH`'s message (#1615), and a residual correlation whose σ index is past
+/// the model's σ or whose ρ is outside `[−1, 1]` with `E_PARAM_SHAPE` (#1838).
 /// An input failing several at once reports the first in *this* function's order, which is
 /// not `fit()`'s.
 /// [`predict`] returns that same text. Adding another check is explicitly *not* how a
@@ -145,6 +146,12 @@ pub(crate) fn predict_diag_undrained(
     // predicted 0, a long one dropped its tail. After the unbound-block arm, whose θ
     // count is not yet the bound model's, so that refusal names the real cause.
     super::check_theta_length(model, &params.theta)?;
+    // The residual correlations only (#1838): a σ index past the model's σ is the same
+    // malformed set `simulate()` and NPDE refuse. Ω / σ / Ω_IOV are not read here (η = 0).
+    super::check_param_shape(
+        model,
+        &[super::ParamBlock::Correlations(&params.residual_correlations)],
+    )?;
     // A bound block on a population never bound for it has no index column to gather
     // on: name the binder before the covariate check, which leaves that column out
     // (#1647).

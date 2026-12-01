@@ -490,8 +490,8 @@ impl<'a> ParamBlock<'a> {
 /// solve (`Gemv: dimensions mismatch`), a short σ panicked indexing the residual
 /// variance, a long σ or an Ω_IOV on a model without κ ran to `Ok` with the block
 /// silently ignored, and a fit with no Ω_IOV was run post hoc on the model's initial
-/// one. `predict` and the survival predictors read none of these blocks (η = 0, no σ), so they
-/// do not call this; `compute_npde_npd` leaves out an absent Ω_IOV, which it documents
+/// one. `predict` reads none of Ω, σ and Ω_IOV (η = 0), so it passes only the residual
+/// correlations (#1838); the survival predictors call none of this; `compute_npde_npd` leaves out an absent Ω_IOV, which it documents
 /// as κ = 0.
 pub(crate) fn check_param_shape(
     model: &CompiledModel, supplied: &[ParamBlock],

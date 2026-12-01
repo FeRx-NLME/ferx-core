@@ -16,7 +16,8 @@
 //! | `run_covariance` | `Err` (no code) | panic | `Ok` | `Err` (n_eta) | panic | `Ok`, no κ | — |
 //! | `predict` / `predict_diag` | gated | `Ok`, unread | `Ok`, unread | `Ok`, unread | `Ok`, unread | `Ok`, unread | `Ok`, unread |
 //!
-//! `predict` runs at η = 0 and reads none of the three, so it is not gated. The adaptive
+//! `predict` runs at η = 0 and reads none of the three, so it is not gated on them (only on
+//! the residual correlations, #1838). The adaptive
 //! entries are pinned in `adaptive_sim_tests.rs`, which owns their fixtures.
 //!
 //! # Engine
@@ -491,7 +492,9 @@ const ONE_CPT_IV_BLOCK_SIGMA: &str = "[parameters]\n  theta TVCL(1.0, 0.001, 100
 ///
 /// Measured before: an index past σ made `variance_at_scaled` read `NaN`, and `simulate()`
 /// returned `Ok` with `NaN` DVs and `compute_npde_npd` `Ok` with every score `NaN`.
+/// `predict` reads no σ, but refuses the same malformed set rather than return `Ok` on it.
 /// Mutations — delete the `Correlations` arm and every cell goes `Ok` on simulate / npde;
+/// delete the call in `predict_diag_undrained` and the `predict*` arms do;
 /// drop either index comparison and that index's cell does; drop the ρ range and the ρ
 /// cells do; leave `Correlations` out of `all_of` and the `ModelParameters` entries go `Ok`;
 /// leave it out of `fitted_params_from_result` and the `simulate_with_uncertainty` and
@@ -541,6 +544,9 @@ fn every_reader_refuses_a_residual_correlation_outside_the_sigma_layout() {
         let p = &cell.params;
         let e = fit(&model, &pop, p, &short_fit()).expect_err("fit");
         assert_eq!(e.to_string(), cell.message, "fit, {label}");
+        assert_refused(&predict(&model, &pop, p).expect_err("predict"), &cell, "predict");
+        let e = predict_diag(&model, &pop, p).expect_err("predict_diag");
+        assert_refused(&e, &cell, "predict_diag");
         assert_eq!(e.code(), Some("E_PARAM_SHAPE"), "fit, {label}");
         let npde = crate::stats::npde::compute_npde_npd(&model, &pop, p, 20, Some(4), None);
         assert_refused(&npde.expect_err("compute_npde_npd"), &cell, "compute_npde_npd");
@@ -564,6 +570,9 @@ fn every_reader_refuses_a_residual_correlation_outside_the_sigma_layout() {
     }
 
     // The twin: the model's own correlation, a valid index, runs to finite output.
+    let rows = predict(&model, &pop, &own).expect("predict, own correlation");
+    assert!(!rows.is_empty() && rows.iter().all(|r| r.pred.is_finite()), "predict, own");
+    predict_diag(&model, &pop, &own).expect("predict_diag, own correlation");
     let sims = simulate_with_seed(&model, &pop, &own, 1, 5).expect("simulate, own correlation");
     assert!(
         !sims.is_empty() && sims.iter().all(|r| r.outcome.continuous_value().is_finite()),
