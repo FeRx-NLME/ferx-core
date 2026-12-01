@@ -2797,6 +2797,62 @@ fn the_profiled_covariance_step_reports_its_fd_profile_gradients() {
     );
 }
 
+/// #3097: on the stencil route (`analytic_cov_hessian = false`) the step reports the
+/// fallbacks of the stencil's own solves, at the points its Hessian read: subject 0 declined
+/// in every solve is named, and the same step without the decline names nobody. One rayon
+/// thread, so the decline reaches the stencil's solves. Dies when the stencil route drops
+/// its solves' fallbacks, or `reads` rejects every point.
+#[test]
+fn the_profiled_covariance_stencil_reports_its_fd_profile_gradients() {
+    use crate::estimation::inner_optimizer::test_helpers::on_one_thread;
+    let p = prep(F2, F2_DATA, Some(2), |t| t);
+    let o = FitOptions { analytic_cov_hessian: false, ..options(&p) };
+    let mine = |out: &CovStepOutcome| -> Vec<String> {
+        out.warnings.iter().filter(|w| w.contains("during the covariance step")).cloned().collect()
+    };
+    let (forced, n) = on_one_thread(|| with_declined(0, || cov_step(&p, &o)));
+    assert_eq!(n, 0, "fixture: the stencil route, not the Schur complement");
+    let want = profile_fd_gradient_warning(
+        &p.population,
+        &std::collections::BTreeSet::from([0]),
+        "during the covariance step",
+    )
+    .unwrap();
+    assert_eq!(mine(&forced), vec![want], "{:?}", forced.warnings);
+    let (plain, _) = on_one_thread(|| cov_step(&p, &o));
+    assert!(mine(&plain).is_empty(), "{:?}", plain.warnings);
+}
+
+/// #3097: `StencilFallbacks` keeps a solve's subjects only where the stencil's Hessian read
+/// its point: the estimate, a kept axis step and an off-diagonal pair, not an axis step the
+/// stencil never took (a discarded floor or halving pass). With no stencil only the estimate
+/// counts. Two solves at one axis point pool into one key. Dies when the axis filter is
+/// dropped (subject 2 appears), rejects read points (1 disappears), or a bucket is lost.
+#[test]
+fn the_covariance_warning_reads_only_the_stencils_points() {
+    use crate::estimation::covariance::fd_ofv_hessian_gated;
+    use crate::estimation::parameterization::fd_step;
+    let (x_hat, floor, eps) = ([1.0, 2.0], [1.0, 1.0], 1e-2);
+    let f = |x: &[f64]| x[0] * x[0] + x[0] * x[1] + x[1] * x[1];
+    let opts = FitOptions::default();
+    let st =
+        fd_ofv_hessian_gated(2, &x_hat, &[0, 1], &floor, eps, f(&x_hat), &f, None, &opts).unwrap();
+    let (h0, h1) = (fd_step(eps, x_hat[0], floor[0]), fd_step(eps, x_hat[1], floor[1]));
+    let log = || {
+        let mut log = StencilFallbacks::default();
+        log.record(&x_hat, &x_hat, &[0]);
+        log.record(&x_hat, &[x_hat[0] + h0, x_hat[1]], &[1]);
+        log.record(&x_hat, &[x_hat[0] + h0, x_hat[1]], &[4]);
+        log.record(&x_hat, &[x_hat[0] + 0.5 * h0, x_hat[1]], &[2]);
+        log.record(&x_hat, &[x_hat[0] - h0, x_hat[1] + h1], &[3]);
+        assert_eq!(log.axis.len(), 2, "one key per axis point");
+        log
+    };
+    let set = |v: &[usize]| v.iter().copied().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(log().read(Some(&st), &x_hat), set(&[0, 1, 3, 4]));
+    assert_eq!(log().read(None, &x_hat), set(&[0]));
+}
+
 /// #2405: the warning is classified by its code, not its prose. Both phases' text is
 /// `GradientFallback` at `Info`; the same text without the code is not, so the straddle
 /// is asserted and the arm cannot quietly become a prose match. Dies when the arm is

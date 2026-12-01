@@ -7297,6 +7297,31 @@ pub(crate) mod outer_fd_fallback {
     /// objective it is accepted at the first step, from two twin probes, and takes the twin's
     /// difference there. The twin's slope in `x₀` is the objective's plus 1e-5, well inside
     /// `RESOLVED_REL` but a different number, so the difference shows which side it came from.
+    /// #3097: a coordinate whose difference overflows with both probes usable is zeroed and
+    /// reported, gated or not. Coordinate 0 is declared at `1e-300`, so its span is `2e-304`
+    /// and a jump of `2e19` (each side below the `1e20` wall) gives `1e323`; the twin never
+    /// resolves, so the gate keeps its first step's difference. Coordinate 1 is an ordinary
+    /// difference and is not reported. Dies when the helper drops the report on either path.
+    #[test]
+    fn the_gradient_helper_reports_a_coordinate_zeroed_for_a_non_finite_difference() {
+        let x = [0.0, 1.5];
+        let fixed = [false, false];
+        let bounds = PackedBounds { lower: vec![-10.0; 2], upper: vec![10.0; 2] };
+        let f = |v: &[f64]| 1e19 * v[0].signum() * f64::from(v[0] != 0.0) + v[1] * v[1];
+        let floor = [1e-300, 1.0];
+        let unresolved = |_: &[f64]| -> Option<f64> { None };
+        for tight in [None, Some(&unresolved as &dyn Fn(&[f64]) -> Option<f64>)] {
+            let d = central_diff_packed_gated(&x, &fixed, &floor, &bounds, f, tight);
+            assert_eq!(d.nonfinite, vec![0], "gated: {}", tight.is_some());
+            assert_eq!(d.grad[0], 0.0);
+            assert!((d.grad[1] - 3.0).abs() < 1e-6, "{}", d.grad[1]);
+        }
+        // The straddle: a jump the span does not overflow is a value, not a report.
+        let small = |v: &[f64]| f(v) * 1e-30;
+        let d = central_diff_packed_gated(&x, &fixed, &floor, &bounds, small, None);
+        assert!(d.nonfinite.is_empty() && d.grad[0] > 1e200, "{:?} {:?}", d.nonfinite, d.grad);
+    }
+
     #[test]
     fn the_gradient_gate_leaves_floor_one_and_resolved_coordinates_alone() {
         use crate::estimation::parameterization::fd_step;
@@ -7306,7 +7331,8 @@ pub(crate) mod outer_fd_fallback {
         let f = |v: &[f64]| 3.0 * v[0] + 5.0 * v[0] * v[0] + 0.5 * v[1] * v[1] + v[0] * v[1];
         let bits = |g: &[f64]| g.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         let panics = |_: &[f64]| -> Option<f64> { panic!("a floor-1 coordinate reached the gate") };
-        let gated = central_diff_packed_gated(&x, &fixed, &[1.0; 2], &bounds, f, Some(&panics));
+        let gated =
+            central_diff_packed_gated(&x, &fixed, &[1.0; 2], &bounds, f, Some(&panics)).grad;
         let ungated = central_diff_packed(&x, &fixed, &[1.0; 2], &bounds, f);
         assert_eq!(bits(&gated), bits(&ungated));
 
@@ -7317,7 +7343,7 @@ pub(crate) mod outer_fd_fallback {
             calls.set(calls.get() + 1);
             Some(shifted(v))
         };
-        let gated = central_diff_packed_gated(&x, &fixed, &floor, &bounds, f, Some(&twin));
+        let gated = central_diff_packed_gated(&x, &fixed, &floor, &bounds, f, Some(&twin)).grad;
         let ungated = central_diff_packed(&x, &fixed, &floor, &bounds, f);
         assert_eq!(calls.get(), 2, "accepted at the first step, on its two twin probes");
         let h = fd_step(1e-4, x[0], floor[0]);
@@ -7355,7 +7381,8 @@ pub(crate) mod outer_fd_fallback {
         let twin = |v: &[f64]| Some(g(v));
         let want = 3.0 + 10.0 * x[0];
 
-        let gated = central_diff_packed_gated(&x, &fixed, &floor, &bounds, stalled, Some(&twin));
+        let gated =
+            central_diff_packed_gated(&x, &fixed, &floor, &bounds, stalled, Some(&twin)).grad;
         let ungated = central_diff_packed(&x, &fixed, &floor, &bounds, stalled);
         let (rel_gated, rel_ungated) =
             ((gated[0] - want).abs() / want, (ungated[0] - want).abs() / want);
@@ -7392,7 +7419,7 @@ pub(crate) mod outer_fd_fallback {
             }
         };
         let twin = |v: &[f64]| Some(f(v));
-        let gated = central_diff_packed_gated(&x, &fixed, &[1e-3], &bounds, f, Some(&twin));
+        let gated = central_diff_packed_gated(&x, &fixed, &[1e-3], &bounds, f, Some(&twin)).grad;
         let at_floor_one = central_diff_packed(&x, &fixed, &[1.0], &bounds, f);
         let at_own_floor = central_diff_packed(&x, &fixed, &[1e-3], &bounds, f);
         assert_eq!(gated[0].to_bits(), at_own_floor[0].to_bits(), "{gated:?} vs {at_own_floor:?}");
@@ -7543,7 +7570,8 @@ pub(crate) mod outer_fd_fallback {
                 &bounds,
                 |xv| probe(xv, tol).0,
                 Some(&tight),
-            )[ib];
+            )
+            .grad[ib];
             let evals = n.replace(0);
             let ungated =
                 central_diff_packed(&x, &only, &floors, &bounds, |xv| probe(xv, tol).0)[ib];

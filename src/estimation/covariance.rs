@@ -1542,6 +1542,31 @@ pub(super) struct FdStencil {
     pub(super) diag_nan: HashSet<usize>,
     /// Free indices appearing in a non-finite cross-partial stencil.
     pub(super) offdiag_nan: HashSet<usize>,
+    /// The step the entries were taken at: coordinate `i` moved by
+    /// `fd_step(eps, x̂ᵢ, floor[i])`. Under the #2406 gate `floor` is each coordinate's kept
+    /// floor, not the one it started from.
+    eps: f64,
+    floor: Vec<f64>,
+}
+
+impl FdStencil {
+    /// Whether the Hessian read the objective at `x`: `x̂` itself, or a point moving at most
+    /// two coordinates, each by exactly its step `±fd_step(eps, x̂ᵢ, floor[i])`, as
+    /// `eval_fd_point` writes it. A point at a floor the gate grew past, or of a halving pass
+    /// the step probe threw away, is not one, so a caller can report only what the result
+    /// used (#3097).
+    pub(super) fn reads(&self, x_hat: &[f64], x: &[f64]) -> bool {
+        let mut moved = 0;
+        x_hat.len() == x.len()
+            && x_hat.iter().zip(x).enumerate().all(|(i, (&c, &v))| {
+                if v == c {
+                    return true;
+                }
+                moved += 1;
+                let h = fd_step(self.eps, c, self.floor[i]);
+                moved <= 2 && (v == c + h || v == c + -h)
+            })
+    }
 }
 
 /// Reconverged-OFV second-difference Hessian: 3-point diagonal, 4-point off-diagonal, over
@@ -1664,7 +1689,7 @@ pub(super) fn fd_ofv_stencil<F: Fn(&[f64]) -> f64 + Sync>(
             offdiag_nan.insert(j);
         }
     }
-    Some(FdStencil { hess, diag_nan, offdiag_nan })
+    Some(FdStencil { hess, diag_nan, offdiag_nan, eps, floor: floor.to_vec() })
 }
 
 /// The FD-of-OFV Hessian as the covariance step builds it: [`select_fd_step`] sizes the step,
@@ -6712,6 +6737,79 @@ mod tests {
             assert_eq!(gated.hess[ij].to_bits(), at_grown.hess[ij].to_bits(), "H{ij:?}");
         }
         assert_ne!(at_grown.hess[(0, 1)], ungated.hess[(0, 1)], "fixture: the pair reads its step");
+    }
+
+    /// #3097: the stalled fixture above settles coordinate 0 at floor ×100, so of the τ points
+    /// on its axis the step probe's at the starting floor and the gate's at ×10 are discarded
+    /// and the ×100 pair is kept. `reads` names exactly the kept ones — the centre, both axes at
+    /// their kept steps, the four pair points — and so does the τ/100 twin's log. Dies when
+    /// `reads` (or the stencil's `floor`) keeps the starting floor, or drops the step check.
+    #[test]
+    fn the_hessian_stencil_reads_only_the_kept_floors() {
+        use super::{fd_ofv_hessian_gated, fd_step};
+        use crate::estimation::fd_resolution::STEP_GROWTH;
+        use std::sync::Mutex;
+
+        let opts = crate::types::FitOptions::default();
+        let x_hat = [0.0077f64, 7.7];
+        let s = 1e-5;
+        let (loose, tight) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+        let stalled = |x: &[f64]| {
+            loose.lock().unwrap().push(x.to_vec());
+            gate_fixture(x) - (x[0] - x_hat[0]).powi(2).min(s * s)
+        };
+        let twin = |x: &[f64]| {
+            tight.lock().unwrap().push(x.to_vec());
+            Some(gate_fixture(x))
+        };
+        let (eps, floor) = (1e-2, [0.0077, 1.0]);
+        let f0 = gate_fixture(&x_hat);
+        let st =
+            fd_ofv_hessian_gated(2, &x_hat, &[0, 1], &floor, eps, f0, &stalled, Some(&twin), &opts)
+                .unwrap();
+
+        let step = |fl: f64| fd_step(eps, x_hat[0], fl);
+        let (h0, h1) = (step(floor[0] * STEP_GROWTH * STEP_GROWTH), fd_step(eps, x_hat[1], 1.0));
+        let at = |d0: f64, d1: f64| vec![x_hat[0] + d0, x_hat[1] + d1];
+        let mut kept = vec![x_hat.to_vec(), at(h0, 0.0), at(-h0, 0.0), at(0.0, h1), at(0.0, -h1)];
+        for (a, b) in [(1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), (-1.0, 1.0)] {
+            kept.push(at(a * h0, b * h1));
+        }
+        for x in &kept {
+            assert!(st.reads(&x_hat, x), "kept point {x:?} not read");
+        }
+        let discarded: Vec<Vec<f64>> = [floor[0], floor[0] * STEP_GROWTH]
+            .iter()
+            .flat_map(|&fl| [at(step(fl), 0.0), at(-step(fl), 0.0)])
+            .collect();
+        for x in &discarded {
+            assert!(!st.reads(&x_hat, x), "discarded point {x:?} read");
+        }
+        // A step the stencil never took.
+        assert!(!st.reads(&x_hat, &at(h0 * 0.5, 0.0)));
+
+        // Against the stencil's own evaluations: every logged point is one of the two sets.
+        let loose = loose.into_inner().unwrap();
+        for x in &loose {
+            assert!(kept.contains(x) || discarded.contains(x), "unexpected τ point {x:?}");
+            assert_eq!(st.reads(&x_hat, x), kept.contains(x), "{x:?}");
+        }
+        assert!(
+            discarded.iter().all(|x| loose.contains(x)),
+            "fixture: the discarded floors were evaluated"
+        );
+        // The premise `StencilFallbacks` pools pair subjects on (profile.rs): every point the
+        // stencil solves that moves two coordinates is read, the gate's growth included.
+        let pairs: Vec<_> = loose
+            .iter()
+            .filter(|x| x.iter().zip(&x_hat).filter(|(a, b)| a != b).count() == 2)
+            .collect();
+        assert_eq!(pairs.len(), 4, "fixture: the pair points were evaluated");
+        assert!(pairs.iter().all(|x| st.reads(&x_hat, x)), "{pairs:?}");
+        let tight = tight.into_inner().unwrap();
+        let tight_read = tight.iter().filter(|x| st.reads(&x_hat, x)).count();
+        assert_eq!(tight_read, 3, "the twin's centre and its kept pair: {tight:?}");
+        assert!(tight.len() > tight_read, "fixture: the twin ran at a discarded floor");
     }
 
     /// #1935: `map_subjects` with `parallel = true` really re-solves subjects concurrently,

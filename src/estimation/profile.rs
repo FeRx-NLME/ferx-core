@@ -52,7 +52,7 @@ use nalgebra::{DMatrix, DVector};
 
 #[cfg(test)]
 use crate::estimation::covariance::fd_ofv_hessian;
-use crate::estimation::covariance::{fd_ofv_hessian_gated, CovStepOutcome};
+use crate::estimation::covariance::{fd_ofv_hessian_gated, CovStepOutcome, FdStencil};
 use crate::estimation::inner_optimizer::{
     find_ebe_for_stage, run_inner_loop_warm_map, InnerHessianSeed, InnerLoopStats,
     InnerSolvePolicy, PrevEtas,
@@ -1873,6 +1873,51 @@ pub(crate) fn profile_fd_gradient_warning(
     ))
 }
 
+/// The covariance stencil's level-gradient FD fallbacks, as subject sets rather than points,
+/// so the log stays O(n_free) however many points the stencil solves (#3097 review r2). The
+/// estimate's solve and the off-diagonal pairs' are read by every stencil that completes
+/// (`fd_ofv_hessian_gated` takes the pairs only after the gate has settled the floors), so
+/// their subjects are pooled. Only an axis point can be discarded — a halving pass of the step
+/// probe, a floor the gate grew past — so it is keyed by its coordinate and value, and counts
+/// where the stencil read it (`FdStencil::reads`).
+#[derive(Default)]
+struct StencilFallbacks {
+    centre: std::collections::BTreeSet<usize>,
+    pairs: std::collections::BTreeSet<usize>,
+    axis: std::collections::BTreeMap<(usize, u64), std::collections::BTreeSet<usize>>,
+}
+
+impl StencilFallbacks {
+    /// `subjects` fell back to FD in the solve at `xv`.
+    fn record(&mut self, x_hat: &[f64], xv: &[f64], subjects: &[usize]) {
+        let mut moved = x_hat.iter().zip(xv).enumerate().filter(|(_, (c, v))| c != v);
+        let set = match (moved.next(), moved.next()) {
+            (None, _) => &mut self.centre,
+            (Some((i, (_, v))), None) => self.axis.entry((i, v.to_bits())).or_default(),
+            _ => &mut self.pairs,
+        };
+        set.extend(subjects.iter().copied());
+    }
+
+    /// The subjects at points `stencil` read. With no stencil (a cancel, or a failed solve at
+    /// the estimate) only the estimate's own solve was read.
+    fn read(self, stencil: Option<&FdStencil>, x_hat: &[f64]) -> std::collections::BTreeSet<usize> {
+        let mut out = self.centre;
+        if let Some(st) = stencil {
+            out.extend(self.pairs);
+            let mut xv = x_hat.to_vec();
+            for ((i, bits), subjects) in self.axis {
+                xv[i] = f64::from_bits(bits);
+                if st.reads(x_hat, &xv) {
+                    out.extend(subjects);
+                }
+                xv[i] = x_hat[i];
+            }
+        }
+        out
+    }
+}
+
 /// The two parts every profile FD-fallback warning opens with: `"N of M subjects"` and
 /// `" (e.g. subject <id>)"` naming the `first` of the `n` subjects.
 fn fd_fallback_subjects(population: &Population, first: usize, n: usize) -> (String, String) {
@@ -3421,13 +3466,20 @@ impl ProfileCtx<'_> {
         }
         let cov_ctx = self.at_cov_tol();
         let warm = ProfileWarm::from_solve(self.layout, solve);
-        // The subjects whose level gradient fell back to FD in the stencil's solves. The
-        // first of them is at the estimate itself, so it sees what the re-solve before the
-        // step saw; collecting that one too was a second gate on the same inputs.
-        let fd_gradients = Mutex::new(std::collections::BTreeSet::new());
+        // Each stencil solve's level-gradient FD fallbacks, by the point it ran at: only the
+        // points the Hessian read are reported, not a floor the #2406 gate grew past or a
+        // halving pass the step probe threw away (#3097). The first solve is at the estimate
+        // itself, so it sees what the re-solve before the step saw; collecting that one too
+        // was a second gate on the same inputs.
+        let fd_gradients = Mutex::new(StencilFallbacks::default());
+        let record = |xv: &[f64], s: &ProfileSolve| {
+            if !s.fd_gradient_subjects.is_empty() {
+                fd_gradients.lock().unwrap().record(x_hat, xv, &s.fd_gradient_subjects);
+            }
+        };
         let f = |xv: &[f64]| match cov_ctx.solve(&unpack_params(xv, hold), &warm) {
             Ok(s) => {
-                fd_gradients.lock().unwrap().extend(s.fd_gradient_subjects.iter().copied());
+                record(xv, &s);
                 s.ofv
             }
             Err(_) => f64::NAN,
@@ -3440,21 +3492,26 @@ impl ProfileCtx<'_> {
         };
         let tight = |xv: &[f64]| {
             let s = tight_ctx.solve(&unpack_params(xv, hold), &warm).ok()?;
-            crate::estimation::fd_resolution::inner_resolved(&s.ebe).then_some(s.ofv)
+            let resolved = crate::estimation::fd_resolution::inner_resolved(&s.ebe);
+            if resolved {
+                record(xv, &s);
+            }
+            resolved.then_some(s.ofv)
         };
-        let mut out = if cov_ctx.cov_is_analytic() {
+        let (mut out, reported) = if cov_ctx.cov_is_analytic() {
             // No stencil runs, so the estimate's own solve is the one whose fallbacks the
             // step reports.
-            fd_gradients.lock().unwrap().extend(solve.fd_gradient_subjects.iter().copied());
-            cov_ctx.exact_covariance(hold, x_hat, free, solve, start)
+            let out = cov_ctx.exact_covariance(hold, x_hat, free, solve, start);
+            (out, solve.fd_gradient_subjects.iter().copied().collect())
         } else {
-            self.covariance_stencil(hold, x_hat, free, solve, start, &cov_ctx, &f, &tight, None)
+            let (out, stencil) = self
+                .covariance_stencil(hold, x_hat, free, solve, start, &cov_ctx, &f, &tight, None);
+            let log = std::mem::take(&mut *fd_gradients.lock().unwrap());
+            (out, log.read(stencil.as_ref(), x_hat))
         };
-        if let Some(w) = profile_fd_gradient_warning(
-            self.population,
-            &fd_gradients.into_inner().unwrap(),
-            "during the covariance step",
-        ) {
+        if let Some(w) =
+            profile_fd_gradient_warning(self.population, &reported, "during the covariance step")
+        {
             out.warnings.push(w);
         }
         out
@@ -3548,13 +3605,14 @@ impl ProfileCtx<'_> {
     }
 
     /// [`Self::covariance`] from the profile objective `f` on: the stencil of `A_p`, then
-    /// the level blocks (`blocks`, when the caller has them).
+    /// the level blocks (`blocks`, when the caller has them). Returns the stencil too, when
+    /// one ran, so the caller can tell which points it read (`FdStencil::reads`).
     #[allow(clippy::too_many_arguments)]
     fn covariance_stencil<F: Fn(&[f64]) -> f64 + Sync>(
         &self, hold: &ModelParameters, x_hat: &[f64], free: &[usize], solve: &ProfileSolve,
         start: Instant, cov_ctx: &ProfileCtx<'_>, f: &F,
         tight: crate::estimation::covariance::TightOfv<'_>, blocks: Option<LevelBlocks>,
-    ) -> CovStepOutcome {
+    ) -> (CovStepOutcome, Option<FdStencil>) {
         let fail = |reason: String| CovStepOutcome {
             matrix: None,
             wall_time_secs: start.elapsed().as_secs_f64(),
@@ -3568,7 +3626,7 @@ impl ProfileCtx<'_> {
         let n = x_hat.len();
         let f0 = f(x_hat);
         if !f0.is_finite() {
-            return fail(PROFILE_NOT_FINITE_AT_ESTIMATE.to_string());
+            return (fail(PROFILE_NOT_FINITE_AT_ESTIMATE.to_string()), None);
         }
         let floor = fd_step_floors(hold, self.model);
         let Some(stencil) = fd_ofv_hessian_gated(
@@ -3582,18 +3640,21 @@ impl ProfileCtx<'_> {
             Some(tight),
             options,
         ) else {
-            return fail(crate::estimation::covariance::COV_CANCELLED_MSG.to_string());
+            return (fail(crate::estimation::covariance::COV_CANCELLED_MSG.to_string()), None);
         };
         if !stencil.diag_nan.is_empty() || !stencil.offdiag_nan.is_empty() {
-            return fail(
+            let out = fail(
                 "Covariance step failed: the profile objective is not finite at some \
                  finite-difference point. SE estimates not available."
                     .to_string(),
             );
+            return (out, Some(stencil));
         }
         let nf = free.len();
         let a_p = DMatrix::from_fn(nf, nf, |a, b| stencil.hess[(free[a], free[b])]);
-        cov_ctx.covariance_from_profile_hessian(hold, x_hat, free, solve, &a_p, start, blocks)
+        let out =
+            cov_ctx.covariance_from_profile_hessian(hold, x_hat, free, solve, &a_p, start, blocks);
+        (out, Some(stencil))
     }
 
     /// The rest of [`Self::covariance`] once `A_p` (the profile objective's OFV Hessian over
