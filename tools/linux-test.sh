@@ -27,6 +27,15 @@
 #     slow sweep is OOM-killed at the default job count and at 2; at 1 it completes in
 #     ~21 min with a 6.9 GB peak. Raise it with --jobs only after raising Docker's memory.
 #   - RAYON_NUM_THREADS=1, as ci.yml and slow-tests.yml set it.
+#   - The whole workload (copy, free-space check, `rustup toolchain install`, and
+#     cargo) runs in ONE background subshell, under INT/TERM traps set first, that kill
+#     every process in the container (#1693). The container's PID 1 is bash, and the
+#     kernel drops a signal PID 1 has no handler for; with any step in the foreground
+#     bash also defers its traps until that step exits. So the SIGINT docker forwards
+#     on Ctrl-C did nothing (container still Up 10 s later, `--init` the same) and the
+#     next run blocked on the cargo lock in the target volume. `wait` returns on a
+#     trapped signal at once. `kill -1` reaches every process but the caller, which in
+#     the container's own PID namespace is exactly the workload.
 #
 # What persists between runs, and why (#1694):
 #
@@ -77,9 +86,6 @@ Example (the slow-tests.yml core leg):
       --features ci,survival,slow-tests --profile ci-test --no-fail-fast
 
 The docker binary is $FERX_DOCKER (default: docker).
-
-Ctrl-C does not stop a running container (#1693); stop it with
-  docker kill $(docker ps -q --filter label=ferx.linux-test)
 
 Caches live in Docker volumes, not in this tree (*-amd64 under --amd64):
   ferx-linux-target-<hash>   one per worktree (~25 GB each once built); the hash
@@ -153,7 +159,11 @@ fi
 cargo_cmd="cargo$(printf ' %q' "$@")"
 
 # Runs inside the container. `%q`-quoted values are substituted on the host.
-inner="set -euo pipefail
+inner="stop() { kill -TERM -1 2>/dev/null; wait; exit \"\$1\"; }
+trap 'stop 130' INT
+trap 'stop 143' TERM
+(
+set -euo pipefail
 tar -C /ro --exclude=./target --exclude=./.git --exclude=./.claude --exclude=./.cargo -cf - . \\
   | { mkdir -p /src && tar -C /src -xf -; }
 printf 'gitdir: %s\\n' $(printf '%q' "$git_dir") > /src/.git
@@ -176,7 +186,9 @@ wait
 if [ \"\$code\" -ne 0 ] && grep -q 'SIGKILL' /tmp/cargo.stderr; then
   echo 'linux-test: a process was SIGKILLed (likely out of memory) — lower --jobs or raise Docker'\"'\"'s memory' >&2
 fi
-exit \"\$code\""
+exit \"\$code\"
+) &
+wait \$!"
 
 docker_argv=(
   "$docker_bin" run --rm --label ferx.linux-test
