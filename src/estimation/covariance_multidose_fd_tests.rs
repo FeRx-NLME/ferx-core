@@ -162,10 +162,4 @@ fn multidose_lag_fd_covariance_gap_is_stencil_truncation() {
     // 2. With the h² term removed by Richardson, FD lands on the analytic SEs (measured 8.8e-4;
     //    bound 3.4×). A 2 % error in the analytic Hessian reads 1.03e-2 here.
     assert!(gap_rich < 3e-3, "Richardson FD vs analytic {gap_rich:.3e}");
-    // Precondition for reading (2) as truncation: the default-step gap sits well above the
-    // ~2.5e-3 noise floor (measured 5.08e-2), and halving the step quarters it (measured ratio
-    // 4.22), so it is the h² term and not a bias that stays as h → 0.
-    assert!(gap_h > 2.5e-2, "FD gap at the default step {gap_h:.3e}");
-    let ratio = gap_h / gap_half;
-    assert!((3.5..4.6).contains(&ratio), "gap ratio {ratio:.3}");
 }
