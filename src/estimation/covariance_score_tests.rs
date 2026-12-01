@@ -183,7 +183,7 @@ fn the_fd_fallback_rows_of_s_use_the_covariance_inner_tolerance() {
     let PackedStart { packed: x, bounds, fixed, .. } = pack_with_bounds(template);
     let (etas, _, kappas) = modes(&model, &pop, &opts, 1e-12);
     let free: Vec<usize> = (0..x.len()).filter(|&j| !fixed[j]).collect();
-    let s = assemble_score_cross_product(
+    let (s, _) = assemble_score_cross_product(
         &x, template, &model, &pop, &etas, &kappas, &bounds, &opts, &free, None,
     )
     .expect("S assembles");
@@ -278,7 +278,7 @@ fn iov_s_matrix_is_the_adjoint_rows_over_the_stacked_mode() {
     let free: Vec<usize> = (0..x.len()).filter(|&j| !fixed[j]).collect();
     let (etas, _, kappas) = modes(&model, &pop, &opts, 1e-10);
     assert!(kappas.iter().any(|k| !k.is_empty()), "fixture: some subject carries κ̂");
-    let s = assemble_score_cross_product(
+    let (s, _) = assemble_score_cross_product(
         &x, template, &model, &pop, &etas, &kappas, &bounds, &opts, &free, None,
     )
     .expect("S");
@@ -388,6 +388,53 @@ fn fewer_subjects_than_parameters_states_the_rank_only_below_the_count() {
         "{both}"
     );
     assert!(!both.contains("collinear") && !both.contains("rsr"), "{both}");
+}
+
+/// #3092: the design sentence counts the subjects that score, not the subjects listed. Ten
+/// subjects, two with a score on the three free coordinates, one scoring only on a fixed
+/// coordinate: `S` has rank at most 2, which is the cause to name. Counting the listed subjects
+/// (10 ≥ 3) reports collinearity among all three instead, which the straddle asserts.
+/// Mutations: count every row, or judge a row on its fixed coordinate too, and the count fails.
+#[test]
+fn zero_score_subjects_do_not_count_toward_the_design() {
+    let mut rows = vec![vec![0.0; 4]; 10];
+    rows[2] = vec![1.0, 2.0, 0.5, 0.0];
+    rows[6] = vec![-1.0, 0.5, 2.0, 0.0];
+    rows[8] = vec![0.0, 0.0, 0.0, 7.0]; // nonzero only on the fixed coordinate 3
+    let (s, n_scoring) = super::score_cross_product_of(&rows, &[0, 1, 2]);
+    assert_eq!(n_scoring, 2);
+    assert_eq!(s, cross(&[[1.0, 2.0, 0.5], [-1.0, 0.5, 2.0]]));
+    let m = singular_msg(&s, n_scoring);
+    assert!(m.contains("With 2 subjects and 3 free parameters S has rank at most 2"), "{m}");
+    assert!(!m.contains("collinear"), "{m}");
+    let listed = singular_msg(&s, rows.len());
+    assert!(listed.contains("are collinear") && !listed.contains("rank at most"), "{listed}");
+}
+
+/// #3092, through the assembly: a dose-only subject (no scored record) adds a zero row and is
+/// not counted; the scoring subjects are. Mutation: return `n_subj` and the count fails.
+#[test]
+fn the_score_assembly_counts_only_scoring_subjects() {
+    let (model, mut pop, opts) = warfarin(3, true);
+    let template = &model.default_params;
+    let PackedStart { packed: x, bounds, fixed, .. } = pack_with_bounds(template);
+    let (mut etas, _, mut kappas) = modes(&model, &pop, &opts, 1e-10);
+    let first = &pop.subjects[0];
+    pop.subjects.push(crate::types::Subject {
+        id: "dose-only".into(),
+        doses: first.doses.clone(),
+        covariates: first.covariates.clone(),
+        ..Default::default()
+    });
+    etas.push(DVector::zeros(etas[0].len()));
+    kappas.push(Vec::new());
+    let free: Vec<usize> = (0..x.len()).filter(|&j| !fixed[j]).collect();
+    let (_, n_scoring) = assemble_score_cross_product(
+        &x, template, &model, &pop, &etas, &kappas, &bounds, &opts, &free, None,
+    )
+    .expect("S");
+    assert_eq!(pop.subjects.len(), 4);
+    assert_eq!(n_scoring, 3);
 }
 
 /// Two parameters whose scores cancel in every subject (the likelihood reads only their ratio)

@@ -715,7 +715,7 @@ fn test_assemble_score_cross_product_cancelled() {
     let mut options = FitOptions::default();
     options.cancel = Some(flag);
 
-    let s = assemble_score_cross_product(
+    let (s, _) = assemble_score_cross_product(
         &x,
         &template,
         &model,

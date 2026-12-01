@@ -1521,7 +1521,7 @@ fn the_analytic_rsr_step_keeps_s_with_r_at_the_fit_tolerance() {
     let bounds = crate::estimation::parameterization::pack_with_bounds(p).bounds;
     let units = super::free_coordinate_units(p, &x, &free_idx, &default.nn_weight_theta_ranges());
     let compose = |m: &crate::types::CompiledModel, modes: &Modes| {
-        let s = super::assemble_score_cross_product(
+        let (s, _) = super::assemble_score_cross_product(
             &x,
             p,
             m,

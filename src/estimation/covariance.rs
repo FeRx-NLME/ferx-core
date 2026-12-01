@@ -497,7 +497,9 @@ pub(crate) fn free_coordinate_names(template: &ModelParameters, free_idx: &[usiz
 /// floor): free coordinates whose score is zero in every subject; fewer subjects than free
 /// coordinates; else the other coordinates loading on the eigenvectors the floor clips (at
 /// least 0.1 of each one's largest loading): one alone is a near-zero score, and `k` clipped
-/// eigenvalues need `k` of them fixed. `names` are the free coordinates', in `s`'s order.
+/// eigenvalues need `k` of them fixed. `names` are the free coordinates', in `s`'s order;
+/// `n_subjects` counts the subjects with a non-zero score row ([`score_cross_product_of`],
+/// #3092), not those listed: a subject that scores nothing adds no rank.
 /// Only a design with no zero score is advised `r`/`rsr`: otherwise the objective is flat along
 /// the same direction, so `R` is singular too.
 pub(crate) fn s_singular_msg(
@@ -728,14 +730,15 @@ fn cov_progress(label: &'static str, total: usize, verbose: bool) -> impl Fn() +
     }
 }
 
+/// The score cross-product `S` over `free_idx` and the number of subjects that score
+/// ([`score_cross_product_of`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble_score_cross_product(
     x_hat: &[f64], template: &ModelParameters, model: &CompiledModel, population: &Population,
     eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], bounds: &PackedBounds,
     options: &FitOptions, free_idx: &[usize],
     schedules: Option<&crate::estimation::mixture::ScheduleCache>,
-) -> Result<DMatrix<f64>, String> {
-    let n_free = free_idx.len();
+) -> Result<(DMatrix<f64>, usize), String> {
     let n_subj = population.subjects.len();
     let quadrature_options = options.agq_nodes().map(|_| FitOptions {
         inner_tol: options.effective_cov_inner_tol(model.uses_closed_form_ltbs_inner()),
@@ -824,19 +827,33 @@ pub(crate) fn assemble_score_cross_product(
         Ok(gi)
     });
 
-    let mut s = DMatrix::zeros(n_free, n_free);
-    for gi in scores {
-        let gi = gi?;
-        let gi_free = DVector::from_iterator(n_free, free_idx.iter().map(|&k| gi[k]));
-        s.ger(1.0, &gi_free, &gi_free, 1.0); // s += gi_free * gi_freeᵀ (full outer product)
-    }
+    let rows = scores.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let (s, n_scoring) = score_cross_product_of(&rows, free_idx);
     if s.iter().any(|v| !v.is_finite()) {
         return Err(
             "Covariance step failed: non-finite score cross-product. SE estimates not available."
                 .into(),
         );
     }
-    Ok(s)
+    Ok((s, n_scoring))
+}
+
+/// `S = Σᵢ gᵢgᵢᵀ` over the coordinates `free_idx` of the per-subject scores `rows`, and the
+/// number of subjects whose free score is not identically zero (#3092): the rank `S` can
+/// reach, which [`s_singular_msg`] judges the design by. A subject with no scored record, or
+/// one repelled at the point, contributes a zero row and so no rank.
+fn score_cross_product_of(rows: &[Vec<f64>], free_idx: &[usize]) -> (DMatrix<f64>, usize) {
+    let n_free = free_idx.len();
+    let mut s = DMatrix::zeros(n_free, n_free);
+    let mut n_scoring = 0;
+    for gi in rows {
+        let gi_free = DVector::from_iterator(n_free, free_idx.iter().map(|&k| gi[k]));
+        if gi_free.iter().any(|&v| v != 0.0) {
+            n_scoring += 1;
+        }
+        s.ger(1.0, &gi_free, &gi_free, 1.0); // s += gi_free * gi_freeᵀ (full outer product)
+    }
+    (s, n_scoring)
 }
 
 /// One subject's single-population score `dnllᵢ/dx` — the row `assemble_score_cross_product`
@@ -2422,7 +2439,7 @@ fn covariance_step(
         let Some(s_free) = score_cross_product() else {
             return Some(CovarianceStepResult::Unusable(COV_CANCELLED_MSG.to_string()));
         };
-        let s_free = match s_free {
+        let (s_free, n_scoring) = match s_free {
             Ok(s) => s,
             Err(reason) => return Some(CovarianceStepResult::Unusable(reason)),
         };
@@ -2431,7 +2448,7 @@ fn covariance_step(
                 &s_free,
                 &unit_coords,
                 &free_coordinate_names(template, &free_idx),
-                population.subjects.len(),
+                n_scoring,
             )));
         };
         // #2797: `S⁻¹` conditional on the coordinates collapsed on the guard, once `S` itself
@@ -2551,7 +2568,7 @@ fn covariance_step(
             return Some(CovarianceStepResult::Unusable(COV_CANCELLED_MSG.to_string()));
         };
         match s_free {
-            Ok(s) => Some(s),
+            Ok((s, _)) => Some(s),
             Err(reason) => return Some(CovarianceStepResult::Unusable(reason)),
         }
     } else {
@@ -2924,7 +2941,7 @@ fn covariance_step(
         let s_free = match s_first {
             Some(s) => Ok(s),
             None => match score_cross_product() {
-                Some(s) => s,
+                Some(s) => s.map(|(s, _)| s),
                 None => {
                     return Some(CovarianceStepResult::Unusable(COV_CANCELLED_MSG.to_string()));
                 }
@@ -6173,7 +6190,7 @@ mod tests {
         let super::PackedStart { bounds, fixed, .. } = super::pack_with_bounds(&p);
         let free_idx: Vec<usize> = (0..x.len()).filter(|&i| !fixed[i]).collect();
         assert_eq!(free_idx.len(), 1, "fixture: ω² alone is free");
-        let s = super::assemble_score_cross_product(
+        let (s, _) = super::assemble_score_cross_product(
             &x, &p, &model, &pop, &etas, &kappas, &bounds, &opts, &free_idx, None,
         )
         .expect("S");
@@ -6901,6 +6918,7 @@ mod tests {
                     &x, p, &model, &pop, &etas, &kappas, &bounds, &opts, &free, None,
                 )
                 .expect("the S matrix")
+                .0
             })
             .1
         });
