@@ -1573,6 +1573,10 @@ pub fn agq_population_gradient(
     template: &ModelParameters, x: &[f64], eta_hats: &[nalgebra::DVector<f64>],
     kappas: &[Vec<nalgebra::DVector<f64>>], n_nodes: usize, anchor: HessianAnchor,
 ) -> Option<Vec<f64>> {
+    if anchor.frozen_for(model) {
+        // The adjoint records the conditional objective, not the frozen-`R⁰` one (#3156).
+        return None;
+    }
     let n_packed = x.len();
     let _ = params;
     // One unpack for the population: every subject is at the same packed point.

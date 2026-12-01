@@ -940,9 +940,9 @@ impl EbeVariance {
     /// **single** decision every FOCE-path caller reads, so the EBE search and the
     /// marginal it feeds cannot disagree about it.
     ///
-    /// `Population` exactly when the marginal these EBEs feed is the Sheiner–Beal one —
-    /// interaction off and no quadrature — and the error model's variance depends on the
-    /// prediction. Keyed on the **marginal**, not on the estimator: the `interaction`
+    /// `Population` exactly when the marginal these EBEs feed holds `R⁰` — the Sheiner–Beal
+    /// one (interaction off, no quadrature) or a non-interaction `laplace` stage's (any node
+    /// count, #3156) — and the error model's variance depends on the prediction. Keyed on the **marginal**, not on the estimator: the `interaction`
     /// flag is what `foce_subject_nll` reads, so `method = foce` with a caller-supplied
     /// `interaction = true` scores (and must solve EBEs for) the FOCEI marginal, while a
     /// non-interaction SAEM, IMP, Bayes or VI fit reports its OFV, covariance and SIR
@@ -951,8 +951,8 @@ impl EbeVariance {
     /// Additive error is `Conditional`: its variance is constant in `f`, so the two
     /// conventions are the same objective and the conditional path stays bit-identical.
     ///
-    /// A non-interaction `laplace` stage (#3156) is `Population` too: its marginal is the
-    /// Laplace one of the same frozen objective ([`crate::types::HessianAnchor::ExactFrozen`]).
+    /// The `laplace` stage's marginal is the Laplace one of the same frozen objective
+    /// ([`crate::types::HessianAnchor::ExactFrozen`]).
     pub(crate) fn for_stage(
         method: crate::types::EstimationMethod, interaction: bool, n_agq: usize,
         model: &CompiledModel,

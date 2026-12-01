@@ -1655,6 +1655,7 @@ fn saem_reported_objective(
                 opts.interaction,
                 opts.interaction,
             );
+            o.laplace_interaction = o.interaction;
             o.n_agq = n_nodes;
             o.inner_tol = o.inner_tol.min(1e-8);
             let warm =

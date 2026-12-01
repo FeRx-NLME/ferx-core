@@ -9907,8 +9907,10 @@ pub struct FitOptions {
     /// with a warning about the cost.
     pub covariance_method_set: bool,
     /// The η–ε interaction flag a stage whose method does not fix it inherits
-    /// (Gauss-Newton, Laplace, …); FOCE and FOCEI override it per stage through
-    /// `interaction_for`, so read it through that rather than directly (#1710).
+    /// (Gauss-Newton, …); FOCE and FOCEI override it per stage through
+    /// `interaction_for`, so read it through that rather than directly (#1710). A
+    /// `laplace` stage reads [`laplace_interaction`](Self::laplace_interaction) instead
+    /// (#3156): set that one for NONMEM `LAPLACE` without `INTERACTION`.
     /// `tests/interaction_for_is_the_one_resolver.rs` fails on a new production read
     /// of the field outside its allow-list (#1727).
     pub interaction: bool,

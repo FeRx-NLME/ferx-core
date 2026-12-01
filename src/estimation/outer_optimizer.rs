@@ -436,9 +436,10 @@ pub fn optimize_population(
     // which evaluations ran, and the log is empty for every route that never reaches the
     // analytic branch — so no route gate is needed and none can go stale.
     // A frozen-`R⁰` Laplace stage (#3156) takes the finite difference by design, not because
-    // a recorder failed: say so, rather than the per-subject decline's reason.
+    // a recorder failed: say so, rather than the per-subject decline's reason (every subject
+    // of it is forced onto that route, so the log holds nothing else).
     let frozen = options.agq_nodes().is_some() && options.hessian_anchor().frozen_for(model);
-    if frozen && !declines.declined_indices().is_empty() {
+    if frozen {
         result.warnings.push(FROZEN_LAPLACE_FD_NOTE.to_string());
     } else if let Some(w) = outer_fd_fallback_warning(population, &declines) {
         result.warnings.push(w);
@@ -449,9 +450,9 @@ pub fn optimize_population(
 /// The note a fit with `interaction = false` on `method = laplace` carries in place of the
 /// per-subject FD-fallback warning (#3156).
 pub(crate) const FROZEN_LAPLACE_FD_NOTE: &str = "Laplace without interaction \
-     (interaction = false) has no analytic outer gradient yet: every subject used \
-     reconverged finite-difference outer gradients, and the covariance step the \
-     finite-difference R-matrix. Results are correct but slower.";
+     (interaction = false) has no analytic outer gradient yet: its outer gradient is the \
+     reconverged finite difference, and its covariance step's R-matrix the finite-difference \
+     one. Results are correct but slower.";
 
 /// What the flat-theta pre-flight ([`freeze_flat_thetas`]) hands back to
 /// [`optimize_population`].

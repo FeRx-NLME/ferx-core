@@ -3160,16 +3160,6 @@ pub(crate) fn check_ltbs_model(model: &CompiledModel) -> Vec<Diagnostic> {
     diags
 }
 
-/// IIV on residual error (`iiv_on_ruv`, #409) the fit cannot represent (#1788):
-///
-/// - `E_IIV_ON_RUV_SHARED_ETA` (block `error_model`): the residual-error η is also used in
-///   `[individual_parameters]`. The FOCEI `c̃` column assumes its prediction-Jacobian
-///   column is zero, so it must be a dedicated random effect;
-/// - `E_IIV_ON_RUV_METHOD` (block `fit_options`): a non-interaction stage in the chain.
-///   `Y = IPRED + EPS·EXP(ETA)` makes the residual variance η-dependent, and a
-///   non-interaction marginal integrates the η out through a sensitivity column that is
-///   identically zero. `options.non_interaction_stage()` is the one predicate `ruvsearch`
-///   consults before proposing the feature.
 /// `interaction = false` on `method = laplace` (#3156) where the frozen-`R⁰` objective is not
 /// wired yet: `E_LAPLACE_INTERACTION_SCOPE` (block `fit_options`). NONMEM's `LAPLACE` without
 /// `INTERACTION` keeps an M3 row's likelihood at the conditional prediction, which the frozen
@@ -3203,6 +3193,16 @@ pub(crate) fn check_laplace_interaction(
     .with_block("fit_options")]
 }
 
+/// IIV on residual error (`iiv_on_ruv`, #409) the fit cannot represent (#1788):
+///
+/// - `E_IIV_ON_RUV_SHARED_ETA` (block `error_model`): the residual-error η is also used in
+///   `[individual_parameters]`. The FOCEI `c̃` column assumes its prediction-Jacobian
+///   column is zero, so it must be a dedicated random effect;
+/// - `E_IIV_ON_RUV_METHOD` (block `fit_options`): a non-interaction stage in the chain.
+///   `Y = IPRED + EPS·EXP(ETA)` makes the residual variance η-dependent, and a
+///   non-interaction marginal integrates the η out through a sensitivity column that is
+///   identically zero. `options.non_interaction_stage()` is the one predicate `ruvsearch`
+///   consults before proposing the feature.
 pub(crate) fn check_iiv_on_ruv(model: &CompiledModel, options: &FitOptions) -> Vec<Diagnostic> {
     let Some(k) = model.residual_error_eta else {
         return Vec::new();

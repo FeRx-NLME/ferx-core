@@ -1308,7 +1308,12 @@ fn per_subject_adjoint<R: Send>(
     // The adjoint's profile Hessian (`sens::ode_provider::adjoint::subject_adjoint_cov_hessian`)
     // differentiates every one of these objectives — FOCE (its frozen-variance mode
     // included), FOCEI, and the quadrature marginal under either anchor, Laplace's exact `H`
-    // carried by an inner η-dual — so there is no anchor or estimator to decline here.
+    // carried by an inner η-dual — so the one objective to decline here is a frozen-`R⁰`
+    // Laplace stage's (#3156), which it does not record: every caller (the analytic R, the
+    // identity-scale pre-flight) then takes its finite-difference route.
+    if options.agq_nodes().is_some() && options.hessian_anchor().frozen_for(model) {
+        return None;
+    }
     let objective = cov_objective(options);
     // One unpack for the population: every subject is at `x`.
     let pt = crate::sens::ode_provider::adjoint::PackedPoint::new(template, x)?;
@@ -1456,11 +1461,6 @@ pub(super) fn analytic_cov_assembly(
     use crate::sens::ode_provider::adjoint::{
         subject_adjoint_cov_block_at, subject_adjoint_cov_hessian_at,
     };
-    // The adjoint records the conditional objective, not a frozen-`R⁰` Laplace one (#3156):
-    // the stencil differentiates the objective the fit minimised.
-    if analytic_cov_model_declines(model, options).contains(&CovScopeDecline::FrozenLaplace) {
-        return AnalyticCovAssembly::Unavailable;
-    }
     let n = x_hat.len();
     let free_axes = analytic_cov_axes(model, template, n);
     let Some(per_subject) = per_subject_adjoint(
