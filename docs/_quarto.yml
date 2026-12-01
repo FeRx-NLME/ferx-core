@@ -166,6 +166,7 @@ website:
           - examples/sde.qmd
           - examples/frem.qmd
           - examples/multistart.qmd
+          - examples/concentration-qtc.qmd
       - text: "Rust API"
         href: api/index.qmd
         contents:

@@ -193,6 +193,9 @@ Inside the equation you may reference individual parameters, thetas, etas, the
 `TIME` built-in, `if`/`else`, and **any data column**. A name the model does not
 define is a covariate: that is how a model reaches the per-row data it regresses
 on (dose, arm size, a study-level flag), and the column then becomes required.
+The [Concentration-QTc example](../examples/concentration-qtc.qmd) is a worked
+compartment-free model on real data: drug concentration read from a column, categorical
+time as indicator columns, and a NONMEM `$PRED` comparison.
 
 ### What a compartment-free model does not have
 

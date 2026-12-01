@@ -115,6 +115,7 @@ their numbers to `results/run.nm.json` (#3182).
 | **`obs_scale = V1` under a time-varying WT** | `[scaling] obs_scale = V1` with `V1 ∝ WT` and WT changing on every record (doubling over 96 h), against NONMEM's `S5 = V1` (compartment 5 scaled by V1 on the current record) — [#3248](https://github.com/FeRx-NLME/ferx-core/issues/3248). Two ferx models: a plain `[odes]` explicit chain on all eight subjects, and `pk two_cpt_transit`, whose `FORM = 1` subjects (MTT × 20, flip-flop) are served by the ODE twin and `FORM = 0` by the closed-form walk, route asserted per subject (`ADVAN13 TOL=12`, an explicit n = 3 Erlang chain, all θ `FIX`, zero `$OMEGA`/`$SIGMA`, `$SIMULATION ONLYSIMULATION`, `FORMAT=s1PE23.16`; deterministic design from `make_obs_scale_tv_wt_data.py`, three doses 12 h apart). Measured, typical IPRED over 120 observations: ODE **4.2e-10**, walk **8.6e-12**, twin **4.2e-10** max rel. With the value path put back on the baseline snapshot, the ODE and twin missed by **1.0** relative, the walk unchanged. NONMEM 7.6.0, `anchor` image, 2026-11-28 | `obs_scale_tv_wt.ctl` | *(in `src/pk/absorption_walk_tests.rs`, `obs_scale_under_a_time_varying_v1_matches_nonmem_on_every_route`)* |
 | **Exact linear-ODE path (`ADVAN5`)** | depot → two transits → liver ⇄ central ⇄ peripheral as rate constants, defective (repeated transit rate) and stiff — [#852](https://github.com/FeRx-NLME/ferx-core/issues/852). `_sim` simulated the DV; the anchor is FOCEI at fixed parameters | `advan5_liver.ctl`, `advan5_liver_sim.ctl` | *(in `tests/advan5_linear_nonmem_anchor.rs`)* |
 | **Compartment-free structural model** | an algebraic `[structural_model]` (Emax time course, no doses) against `$PRED` — [#811](https://github.com/FeRx-NLME/ferx-core/issues/811) | `algebraic_emax.ctl` | *(in `tests/algebraic_pred_nonmem_anchor.rs`)* |
+| **Concentration-QTc (`$PRED`) on real data** | the Garnett 2018 Eq. 1 white-paper model (treatment, slope with IIV, categorical TIME as 14 indicator covariates, centred baseline, 2×2 Ω block) on dofetilide and verapamil ΔQTcF, and the placebo-subtracted ΔΔQTcF variant, with the delta-method 90% CI at GM Cmax — [#3163](https://github.com/FeRx-NLME/ferx-core/issues/3163). PhysioNet ECGRDVQ data; nlme is the third engine. See [Concentration-QTc](#concentration-qtc-3163) below | `cqtc_eq1_{dofetilide,verapamil}.ctl`, `cqtc_dd.ctl` | `cqtc_eq1_fit.ferx`, `cqtc_dd_fit.ferx` *(in `tests/cqtc_nonmem_anchor.rs`)* |
 | **`sin` / `cos` with η in the argument** | a circadian baseline `BASE·(1 + AMP1·cos(2π(TIME + SHIFT)/24 − PHS1) + AMP2·sin(4π(TIME + SHIFT)/24 − PHS2))` with a phase η (`SHIFT`) inside both functions and an η on the amplitude — [#2720](https://github.com/FeRx-NLME/ferx-core/issues/2720) (`$PRED`, FOCE-I). Three runs: `MAXEVAL=0 POSTHOC` at initial estimates off the truth (objective, η̂, PRED, IPRED), a fit to convergence, and `$COV MATRIX=R` alone at that optimum at tight `SIGL`/`TOL` — the default-precision `$COV` put the phase SEs ~30 % above the Hessian of the objective, which ferx's exact and FD Hessians both measure. Data: `circadian_cos.csv` (`simulate_circadian_cos.py`, seed 2720). | `circadian_cos{,_est,_cov}.ctl` | `circadian_cos_fit.ferx` *(in `tests/circadian_cos_nonmem_anchor.rs`)* |
 | **Covariate mu-referencing, a typical value reading another eta's anchor** | `examples/two_cpt_oral_cov.ferx` under SAEM with `V1`'s typical value reading `TVCL` (case A) or `TVV2` (case B) — [#1630](https://github.com/FeRx-NLME/ferx-core/issues/1630) | `covmuref_anchor_{a,b}_saem.ctl` | `covmuref_anchor_{a,b}_saem_fit.ferx` *(in `tests/saem_covariate_mu_ref.rs`)* |
 | **Dosing forms × lagtime × time-varying covariate** | the #1060 record convention when what crosses the covariate change is not an oral bolus: a lagged infusion, an `EVID=4` reset, and `SS=1` with and without lag / with a flat `WT` control — [#1073](https://github.com/FeRx-NLME/ferx-core/issues/1073); the `SS=1` infusion, a mid-stream `SS=1` record and a sample inside the pre-arrival window — [#1121](https://github.com/FeRx-NLME/ferx-core/issues/1121) | `dose_form_lag_{infusion,reset}.ctl`, `dose_form_lag_ss{,_flatwt,_nolag,_infusion,_midstream,_prearrival}.ctl` | `dose_form_lag_*_fit.ferx` *(in `tests/dose_form_lag_nonmem_anchor.rs`)* |
@@ -1635,3 +1636,34 @@ adjoint; ferx sits below NONMEM both times, whose levels are the end of a 4.1 / 
 significant-digit fit. `$COV` at `SIGL=12` is precise here, so the structural SEs are
 compared with it directly. The same file's `slow-tests` twin fits from the model file's
 inits and lands on each OBJ. Numbers are macOS arm64; the Linux run agrees.
+
+## Concentration-QTc (#3163)
+
+The models of `docs/examples/concentration-qtc.qmd`. **Data:** PhysioNet ECGRDVQ
+(Johannesen et al., *Clin Pharmacol Ther* 2014;96:549; doi:10.13026/C2HP45), licensed
+under the [Open Data Commons Attribution License v1.0](https://opendatacommons.org/licenses/by/1-0/).
+`cqtc_eq1_dofetilide.csv`, `cqtc_eq1_verapamil.csv` and `cqtc_dd_dofetilide.csv` are
+aggregates derived from `SCR-002.Clinical.Data.csv` (v1.0.0) by `cqtc_prep.R`
+(triplicate-mean QTcF, period-baseline change, placebo matching; the script's header
+lists every step). Verapamil concentrations are in units of 100 ng/mL, so one set of
+initial estimates serves both drugs.
+
+**Engines:** NONMEM 7.5.1 (`pharma_ai_r:issue-230` image, `nmfe75`, 2026-12-01), results
+in `results/cqtc_*.{ext,cov,phi,nm.json}`; nlme 3.1.168 under R 4.5.3 (`cqtc_nlme.R`,
+`method = "ML"`). Every model is linear in η with additive error, so the FOCE objective is
+the exact −2 log-likelihood in all three engines. NONMEM needs `SLOW`: plain `METHOD=1`
+stops at iteration 0 with `NUMERICAL HESSIAN OF OBJ. FUNC. FOR COMPUTING CONDITIONAL
+ESTIMATE IS NON POSITIVE DEFINITE`. Every run ends `ROUNDING ERRORS (ERROR=134)` at the
+optimum (gradients ≤ 6e-3). A `$OMEGA BLOCK` initial covariance of exactly 0 stayed at
+0 in NONMEM (verapamil then sat 2.2 OFV above the optimum), hence the −1.
+
+| | OFV ferx / NONMEM / nlme | ΔΔQTcF at GM Cmax, 90% CI (ferx) |
+|---|---|---|
+| Eq. 1 dofetilide (2.71 ng/mL) | 3700.2346 / 3700.2346 / 3700.2346 | 71.1 (65.0–77.3) ms |
+| Eq. 1 verapamil (113.6 ng/mL) | 3090.9101 / 3090.9109 / 3090.9100 | 4.4 (1.2–7.5) ms |
+| ΔΔQTcF dofetilide (2.71 ng/mL) | 2028.7943 / 2028.7943 / 2028.7943 | 73.7 (67.6–79.7) ms |
+
+Evaluated at NONMEM's estimates, ferx reproduces its OFV to 4e-8 and its CI to 5e-6 ms
+(Tier 2); fitted from the inits, it reaches nlme's optimum (θ, Ω, σ² to 2.5e-5 relative)
+(`slow-tests`). Tolerances and the expected-vs-observed-information gap to nlme's CI are
+in `tests/cqtc_nonmem_anchor.rs`.
