@@ -13,8 +13,8 @@ use crate::estimation::covariance::{free_coordinate_units, unit_coordinate_scale
 use crate::estimation::inner_optimizer::{run_inner_loop_warm_map, InnerSolvePolicy};
 use crate::estimation::outer_optimizer::pop_nll_opts;
 use crate::estimation::parameterization::{
-    compute_mu_k, coordinate_names, coordinate_values, pack_with_bounds, packed_segments,
-    unpack_params, PackedBounds, PackedStart,
+    compute_mu_k, coordinate_columns, coordinate_names, coordinate_values, pack_with_bounds,
+    packed_segments, unpack_params, PackedBounds, PackedStart,
 };
 use crate::estimation::uncertainty_samples::{
     admissible_values, bounds_to_draw_scale, from_draw_scale, log_abs_jacobian,
@@ -44,6 +44,9 @@ pub struct SirResult {
     /// `FitOptions.sir_keep_samples = true`. `None` otherwise.
     /// Length equals `FitOptions.sir_resamples` when populated.
     pub resamples_packed: Option<Vec<Vec<f64>>>,
+    /// One descriptor per column of `resamples_packed` — name, block, packing —
+    /// in pack order (#1863). `Some` exactly when `resamples_packed` is.
+    pub resamples_columns: Option<Vec<crate::estimation::parameterization::PackedColumn>>,
     /// Diagnostics about the proposal that callers should surface to the user
     /// — currently the rank deficiency and the bound-driven shrinkage the
     /// proposal needed (#1021). Empty on a clean run.
@@ -1412,10 +1415,11 @@ fn run_sir_in_box(
     let ci_sigma: Vec<(f64, f64)> = sigma_samples.iter().map(|s| percentile_ci(s)).collect();
     let ci_kappa: Vec<(f64, f64)> = kappa_samples.iter().map(|s| percentile_ci(s)).collect();
 
-    let resamples_packed = if options.sir_keep_samples {
-        Some(resampled_indices.iter().map(|&idx| samples[idx].clone()).collect())
+    let (resamples_packed, resamples_columns) = if options.sir_keep_samples {
+        let draws = resampled_indices.iter().map(|&idx| samples[idx].clone()).collect();
+        (Some(draws), Some(coordinate_columns(params)))
     } else {
-        None
+        (None, None)
     };
 
     Ok(SirResult {
@@ -1425,6 +1429,7 @@ fn run_sir_in_box(
         ci_kappa,
         effective_sample_size: ess,
         resamples_packed,
+        resamples_columns,
         warnings,
         settings,
     })
@@ -1727,6 +1732,7 @@ mod tests {
             ci_kappa: Vec::new(),
             effective_sample_size: 10.0,
             resamples_packed: None,
+            resamples_columns: None,
             warnings: Vec::new(),
             settings: SirSettings::default(),
         };
@@ -2562,5 +2568,88 @@ mod tests {
             "Student-t (nu=1000) vs MVN: diff = {:.4e}",
             (log_t - log_mvn).abs()
         );
+    }
+
+    /// #1863: kept resamples carry one descriptor per column, in pack order, and
+    /// `PackingKind::unpack` on each column reproduces the `ci_*` intervals under
+    /// `percentile_ci` exactly — θ and σ as unpacked, an Ω diagonal as `L²`. The
+    /// identity-packed θ (`SHIFT`, negative lower bound) is the column a "θ is
+    /// log" reader misreads: its `exp`-mapped interval is asserted to differ, so
+    /// the row can fail. Without kept samples there is no descriptor. Mutations:
+    /// `Some(coordinate_columns(..))` regardless of `sir_keep_samples` (the last
+    /// assertion), a `Log`/`Identity` swap (the `SHIFT` row).
+    #[test]
+    fn kept_resamples_describe_their_columns_and_reproduce_the_intervals() {
+        let model_src = "
+[parameters]
+  theta TVCL(5.0, 0.01, 100)
+  theta TVV(50.0, FIX)
+  theta TVKA(1.5, FIX)
+  theta SHIFT(0.02, -0.5, 0.5)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.15 (sd)
+
+[individual_parameters]
+  CL = (TVCL + SHIFT) * exp(ETA_CL)
+  V  = TVV
+  KA = TVKA
+
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+";
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("d.csv");
+        std::fs::write(
+            &data,
+            "ID,TIME,AMT,EVID,CMT,DV,MDV\n\
+             1,0,100,1,1,.,1\n1,1,0,0,1,1.2,0\n1,4,0,0,1,1.4,0\n\
+             2,0,100,1,1,.,1\n2,1,0,0,1,1.0,0\n2,4,0,0,1,1.6,0\n",
+        )
+        .unwrap();
+        let pop = crate::io::datareader::read_nonmem_csv(&data, None, None).unwrap();
+        let model = crate::parser::model_parser::parse_model_string(model_src).expect("parse");
+        let params = model.default_params.clone();
+        let n_packed = crate::estimation::parameterization::packed_len(&params);
+        let mut cov = DMatrix::zeros(n_packed, n_packed);
+        for (k, v) in [(0, 0.04), (3, 1e-4), (4, 0.04), (5, 0.04)] {
+            cov[(k, k)] = v;
+        }
+        let etas = vec![DVector::zeros(1); pop.subjects.len()];
+        let run = |keep: bool| {
+            let opts = FitOptions {
+                sir_samples: 600,
+                sir_resamples: 300,
+                sir_keep_samples: keep,
+                sir_seed: Some(7),
+                verbose: false,
+                ..FitOptions::default()
+            };
+            run_sir_core(&model, &pop, &params, &etas, &cov, 0.0, &opts).expect("sir")
+        };
+        let r = run(true);
+        let cols = r.resamples_columns.as_ref().expect("columns kept with the draws");
+        assert_eq!(cols, &coordinate_columns(&params));
+        let draws = r.resamples_packed.as_ref().expect("kept");
+        let ci_of = |k: usize, f: &dyn Fn(f64) -> f64| {
+            percentile_ci(
+                &draws.iter().map(|d| f(cols[k].packing.unpack(d[k]))).collect::<Vec<_>>(),
+            )
+        };
+        let same = |f: f64| f;
+        for k in 0..4 {
+            assert_eq!(ci_of(k, &same), r.ci_theta[k], "{}", cols[k].name);
+        }
+        assert_eq!(ci_of(4, &|l| l * l), r.ci_omega[0], "ETA_CL");
+        assert_eq!(ci_of(5, &same), r.ci_sigma[0], "PROP_ERR");
+
+        assert_eq!(cols[3].packing, crate::estimation::parameterization::PackingKind::Identity);
+        assert!(r.ci_theta[3].0 < r.ci_theta[3].1, "SHIFT interval is not a point");
+        assert_ne!(ci_of(3, &f64::exp), r.ci_theta[3], "exp on an identity column");
+
+        let bare = run(false);
+        assert!(bare.resamples_packed.is_none() && bare.resamples_columns.is_none());
     }
 }

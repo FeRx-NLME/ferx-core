@@ -833,14 +833,34 @@ pub ferx_core::estimation::outer_optimizer::OuterResult::warnings: alloc::vec::V
 pub fn ferx_core::estimation::outer_optimizer::optimize_population(model: &ferx_core::CompiledModel, population: &ferx_core::Population, init_params: &ferx_core::ModelParameters, options: &ferx_core::FitOptions) -> ferx_core::estimation::outer_optimizer::OuterResult
 pub fn ferx_core::estimation::outer_optimizer::optimize_population_warm(model: &ferx_core::CompiledModel, population: &ferx_core::Population, init_params: &ferx_core::ModelParameters, options: &ferx_core::FitOptions, warm_etas: &[nalgebra::base::alias::DVector<f64>], warm_h_mats: &[nalgebra::base::alias::DMatrix<f64>]) -> ferx_core::estimation::outer_optimizer::OuterResult
 pub mod ferx_core::estimation::parameterization
+pub enum ferx_core::estimation::parameterization::PackedBlock
+pub ferx_core::estimation::parameterization::PackedBlock::Kappa
+pub ferx_core::estimation::parameterization::PackedBlock::Mixture
+pub ferx_core::estimation::parameterization::PackedBlock::Omega
+pub ferx_core::estimation::parameterization::PackedBlock::Sigma
+pub ferx_core::estimation::parameterization::PackedBlock::SigmaOffdiag
+pub ferx_core::estimation::parameterization::PackedBlock::Theta
+pub enum ferx_core::estimation::parameterization::PackingKind
+pub ferx_core::estimation::parameterization::PackingKind::CholOffdiag
+pub ferx_core::estimation::parameterization::PackingKind::FisherZ
+pub ferx_core::estimation::parameterization::PackingKind::Identity
+pub ferx_core::estimation::parameterization::PackingKind::Log
+pub ferx_core::estimation::parameterization::PackingKind::LogCholDiag
+impl ferx_core::estimation::parameterization::PackingKind
+pub fn ferx_core::estimation::parameterization::PackingKind::unpack(self, x: f64) -> f64
 pub struct ferx_core::estimation::parameterization::PackedBounds
 pub ferx_core::estimation::parameterization::PackedBounds::lower: alloc::vec::Vec<f64>
 pub ferx_core::estimation::parameterization::PackedBounds::upper: alloc::vec::Vec<f64>
+pub struct ferx_core::estimation::parameterization::PackedColumn
+pub ferx_core::estimation::parameterization::PackedColumn::block: ferx_core::estimation::parameterization::PackedBlock
+pub ferx_core::estimation::parameterization::PackedColumn::name: alloc::string::String
+pub ferx_core::estimation::parameterization::PackedColumn::packing: ferx_core::estimation::parameterization::PackingKind
 pub fn ferx_core::estimation::parameterization::apply_scale(x: &[f64], scale: &[f64]) -> alloc::vec::Vec<f64>
 pub fn ferx_core::estimation::parameterization::clamp_to_bounds(x: &mut [f64], bounds: &ferx_core::estimation::parameterization::PackedBounds)
 pub fn ferx_core::estimation::parameterization::compute_bounds(template: &ferx_core::ModelParameters) -> ferx_core::estimation::parameterization::PackedBounds
 pub fn ferx_core::estimation::parameterization::compute_mu_k(model: &ferx_core::CompiledModel, theta: &[f64], enabled: bool) -> alloc::vec::Vec<f64>
 pub fn ferx_core::estimation::parameterization::compute_scale(x: &[f64]) -> alloc::vec::Vec<f64>
+pub fn ferx_core::estimation::parameterization::coordinate_columns(params: &ferx_core::ModelParameters) -> alloc::vec::Vec<ferx_core::estimation::parameterization::PackedColumn>
 pub fn ferx_core::estimation::parameterization::coordinate_names(params: &ferx_core::ModelParameters) -> alloc::vec::Vec<alloc::string::String>
 pub fn ferx_core::estimation::parameterization::coordinate_values(params: &ferx_core::ModelParameters) -> alloc::vec::Vec<f64>
 pub fn ferx_core::estimation::parameterization::coordinate_values_raw(theta: &[f64], omega_mat: &nalgebra::base::alias::DMatrix<f64>, omega_diagonal: bool, sigma: &[f64], iov: core::option::Option<(&nalgebra::base::alias::DMatrix<f64>, bool)>) -> alloc::vec::Vec<f64>
@@ -872,6 +892,7 @@ pub ferx_core::estimation::sir::SirResult::ci_omega: alloc::vec::Vec<(f64, f64)>
 pub ferx_core::estimation::sir::SirResult::ci_sigma: alloc::vec::Vec<(f64, f64)>
 pub ferx_core::estimation::sir::SirResult::ci_theta: alloc::vec::Vec<(f64, f64)>
 pub ferx_core::estimation::sir::SirResult::effective_sample_size: f64
+pub ferx_core::estimation::sir::SirResult::resamples_columns: core::option::Option<alloc::vec::Vec<ferx_core::estimation::parameterization::PackedColumn>>
 pub ferx_core::estimation::sir::SirResult::resamples_packed: core::option::Option<alloc::vec::Vec<alloc::vec::Vec<f64>>>
 pub ferx_core::estimation::sir::SirResult::settings: ferx_core::estimation::sir::SirSettings
 pub ferx_core::estimation::sir::SirResult::warnings: alloc::vec::Vec<alloc::string::String>
@@ -3828,6 +3849,7 @@ pub ferx_core::types::FitResult::sir_ci_omega: core::option::Option<alloc::vec::
 pub ferx_core::types::FitResult::sir_ci_sigma: core::option::Option<alloc::vec::Vec<(f64, f64)>>
 pub ferx_core::types::FitResult::sir_ci_theta: core::option::Option<alloc::vec::Vec<(f64, f64)>>
 pub ferx_core::types::FitResult::sir_ess: core::option::Option<f64>
+pub ferx_core::types::FitResult::sir_resamples_columns: core::option::Option<alloc::vec::Vec<ferx_core::estimation::parameterization::PackedColumn>>
 pub ferx_core::types::FitResult::sir_resamples_packed: core::option::Option<alloc::vec::Vec<alloc::vec::Vec<f64>>>
 pub ferx_core::types::FitResult::sir_seed: core::option::Option<u64>
 pub ferx_core::types::FitResult::sir_settings: core::option::Option<ferx_core::estimation::sir::SirSettings>
@@ -5728,6 +5750,7 @@ pub ferx_core::FitResult::sir_ci_omega: core::option::Option<alloc::vec::Vec<(f6
 pub ferx_core::FitResult::sir_ci_sigma: core::option::Option<alloc::vec::Vec<(f64, f64)>>
 pub ferx_core::FitResult::sir_ci_theta: core::option::Option<alloc::vec::Vec<(f64, f64)>>
 pub ferx_core::FitResult::sir_ess: core::option::Option<f64>
+pub ferx_core::FitResult::sir_resamples_columns: core::option::Option<alloc::vec::Vec<ferx_core::estimation::parameterization::PackedColumn>>
 pub ferx_core::FitResult::sir_resamples_packed: core::option::Option<alloc::vec::Vec<alloc::vec::Vec<f64>>>
 pub ferx_core::FitResult::sir_seed: core::option::Option<u64>
 pub ferx_core::FitResult::sir_settings: core::option::Option<ferx_core::estimation::sir::SirSettings>
