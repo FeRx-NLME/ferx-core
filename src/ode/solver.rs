@@ -643,8 +643,9 @@ pub struct OdeSolverStats {
     /// A subset of [`auto_stiff_segments`](Self::auto_stiff_segments). The stiff attempt's
     /// steps stay counted in the other fields — they were really taken — so a fit that reads
     /// slow *and* shows a non-zero count here is paying for both solves. Non-zero means the
-    /// probe was right that the system is stiff and wrong that this stiff method could
-    /// integrate it; naming `rodas5p` (or `rosenbrock23`) explicitly is the next thing to try.
+    /// stiff method could not integrate the segment and the explicit re-solve did (unless
+    /// [`auto_fallback_failed`](Self::auto_fallback_failed) counts it too), so naming the
+    /// explicit method skips the wasted attempt, and naming a stiff method is not the remedy (#3158).
     pub auto_stiff_rejected: usize,
     /// Of [`auto_stiff_rejected`](Self::auto_stiff_rejected), the escalations rejected
     /// **only** because their derivative jets were non-finite while every saved value was
