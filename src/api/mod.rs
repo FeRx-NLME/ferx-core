@@ -218,7 +218,9 @@ pub(crate) use run::derive_output_occasions;
 pub(crate) use scoring_horizon::scored_population;
 #[cfg(test)]
 pub(crate) use simulate::emit_correlated_residual_rows;
-pub(crate) use simulate::{correlated_residual_draw, draw_correlations, SimClasses};
+pub(crate) use simulate::{
+    correlated_residual_draw, draw_correlations, propensity_fitted_etas, SimClasses,
+};
 
 /// Route predictions through analytical PK or ODE solver, then apply
 /// `model.scaling` so simulate / predict / post-fit IPRED see the same

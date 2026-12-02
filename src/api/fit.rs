@@ -3032,6 +3032,7 @@ fn fit_inner(
             // `population` already carries the labels a derived `iov_occasion` rule gives
             // (`fitted_population`), so there is no rule to apply here (#1980).
             None,
+            options.npde_match,
         )?;
         // The reference distribution's flip-flop count (#1928) has no other channel: the
         // η = 0 refusal and the #785 EBE warning never see the reference draws. Only that
@@ -3962,6 +3963,7 @@ fn fit_inner(
         } else {
             None
         },
+        npde_match: options.npde_match.filter(|_| options.npde_nsim > 0),
         bloq_method: model.bloq_in_force().label().to_string(),
         outer_maxiter: options.outer_maxiter,
         outer_gtol: options.outer_gtol,

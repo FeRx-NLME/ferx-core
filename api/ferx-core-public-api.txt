@@ -2047,6 +2047,12 @@ pub enum ferx_core::propensity_match::MatchMethod
 pub ferx_core::propensity_match::MatchMethod::Nearest
 pub ferx_core::propensity_match::MatchMethod::Optimal
 pub ferx_core::propensity_match::MatchMethod::Rank
+impl ferx_core::propensity_match::MatchMethod
+pub const ferx_core::propensity_match::MatchMethod::ALL: [ferx_core::propensity_match::MatchMethod; 3]
+pub fn ferx_core::propensity_match::MatchMethod::label(self) -> &'static str
+impl core::str::traits::FromStr for ferx_core::propensity_match::MatchMethod
+pub type ferx_core::propensity_match::MatchMethod::Err = alloc::string::String
+pub fn ferx_core::propensity_match::MatchMethod::from_str(s: &str) -> core::result::Result<Self, alloc::string::String>
 pub fn ferx_core::propensity_match::greedy_assignment(cost: &nalgebra::base::alias::DMatrix<f64>) -> alloc::vec::Vec<usize>
 pub fn ferx_core::propensity_match::mahalanobis_sq(a: &[f64], b: &[f64], omega_inv: &nalgebra::base::alias::DMatrix<f64>) -> f64
 pub fn ferx_core::propensity_match::match_draws_to_fitted(pool: &[nalgebra::base::alias::DVector<f64>], fitted: &[nalgebra::base::alias::DVector<f64>], omega_inv: &nalgebra::base::alias::DMatrix<f64>, method: ferx_core::propensity_match::MatchMethod) -> alloc::vec::Vec<usize>
@@ -2700,8 +2706,8 @@ pub ferx_core::stats::npde::TteNpde::imputed: bool
 pub ferx_core::stats::npde::TteNpde::npde: f64
 pub ferx_core::stats::npde::TteNpde::pd: f64
 pub ferx_core::stats::npde::TteNpde::time: f64
-pub fn ferx_core::stats::npde::compute_npde_npd(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, nsim: usize, seed: core::option::Option<u64>, iov_occasion: core::option::Option<&ferx_core::IovOccasionRule>) -> core::result::Result<alloc::vec::Vec<ferx_core::stats::npde::SubjectNpde>, ferx_core::diagnostics::EngineError>
-pub fn ferx_core::stats::npde::compute_npde_npd_diag(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, nsim: usize, seed: core::option::Option<u64>, iov_occasion: core::option::Option<&ferx_core::IovOccasionRule>) -> core::result::Result<(alloc::vec::Vec<ferx_core::stats::npde::SubjectNpde>, alloc::vec::Vec<alloc::string::String>), ferx_core::diagnostics::EngineError>
+pub fn ferx_core::stats::npde::compute_npde_npd(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, nsim: usize, seed: core::option::Option<u64>, iov_occasion: core::option::Option<&ferx_core::IovOccasionRule>, match_method: core::option::Option<ferx_core::propensity_match::MatchMethod>) -> core::result::Result<alloc::vec::Vec<ferx_core::stats::npde::SubjectNpde>, ferx_core::diagnostics::EngineError>
+pub fn ferx_core::stats::npde::compute_npde_npd_diag(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, nsim: usize, seed: core::option::Option<u64>, iov_occasion: core::option::Option<&ferx_core::IovOccasionRule>, match_method: core::option::Option<ferx_core::propensity_match::MatchMethod>) -> core::result::Result<(alloc::vec::Vec<ferx_core::stats::npde::SubjectNpde>, alloc::vec::Vec<alloc::string::String>), ferx_core::diagnostics::EngineError>
 pub fn ferx_core::stats::npde::compute_tte_npde(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, nsim: usize, seed: core::option::Option<u64>, iov_occasion: core::option::Option<&ferx_core::IovOccasionRule>) -> core::result::Result<(alloc::vec::Vec<alloc::vec::Vec<ferx_core::stats::npde::TteNpde>>, alloc::vec::Vec<alloc::string::String>), ferx_core::diagnostics::EngineError>
 pub fn ferx_core::stats::npde::effective_seed(seed: core::option::Option<u64>) -> u64
 pub mod ferx_core::stats::residual_error
@@ -3635,6 +3641,7 @@ pub ferx_core::types::FitOptions::n_agq: usize
 pub ferx_core::types::FitOptions::n_starts: usize
 pub ferx_core::types::FitOptions::nn_l2_lambda: f64
 pub ferx_core::types::FitOptions::nn_smooth_lambda: f64
+pub ferx_core::types::FitOptions::npde_match: core::option::Option<ferx_core::propensity_match::MatchMethod>
 pub ferx_core::types::FitOptions::npde_nsim: usize
 pub ferx_core::types::FitOptions::npde_seed: core::option::Option<u64>
 pub ferx_core::types::FitOptions::ode_abstol: f64
@@ -3798,6 +3805,7 @@ pub ferx_core::types::FitResult::n_threads_used: usize
 pub ferx_core::types::FitResult::neural_networks: alloc::vec::Vec<ferx_core::NeuralNetworkInfo>
 pub ferx_core::types::FitResult::newton_decrement: core::option::Option<f64>
 pub ferx_core::types::FitResult::nlopt_missing_algorithms: alloc::vec::Vec<alloc::string::String>
+pub ferx_core::types::FitResult::npde_match: core::option::Option<ferx_core::propensity_match::MatchMethod>
 pub ferx_core::types::FitResult::npde_seed: core::option::Option<u64>
 pub ferx_core::types::FitResult::obs_time_range: core::option::Option<(f64, f64)>
 pub ferx_core::types::FitResult::ode_linear_exact: bool
@@ -4651,6 +4659,12 @@ pub enum ferx_core::MatchMethod
 pub ferx_core::MatchMethod::Nearest
 pub ferx_core::MatchMethod::Optimal
 pub ferx_core::MatchMethod::Rank
+impl ferx_core::propensity_match::MatchMethod
+pub const ferx_core::propensity_match::MatchMethod::ALL: [ferx_core::propensity_match::MatchMethod; 3]
+pub fn ferx_core::propensity_match::MatchMethod::label(self) -> &'static str
+impl core::str::traits::FromStr for ferx_core::propensity_match::MatchMethod
+pub type ferx_core::propensity_match::MatchMethod::Err = alloc::string::String
+pub fn ferx_core::propensity_match::MatchMethod::from_str(s: &str) -> core::result::Result<Self, alloc::string::String>
 pub enum ferx_core::MstepOptimizer
 pub ferx_core::MstepOptimizer::Auto
 pub ferx_core::MstepOptimizer::Bobyqa
@@ -5541,6 +5555,7 @@ pub ferx_core::FitOptions::n_agq: usize
 pub ferx_core::FitOptions::n_starts: usize
 pub ferx_core::FitOptions::nn_l2_lambda: f64
 pub ferx_core::FitOptions::nn_smooth_lambda: f64
+pub ferx_core::FitOptions::npde_match: core::option::Option<ferx_core::propensity_match::MatchMethod>
 pub ferx_core::FitOptions::npde_nsim: usize
 pub ferx_core::FitOptions::npde_seed: core::option::Option<u64>
 pub ferx_core::FitOptions::ode_abstol: f64
@@ -5704,6 +5719,7 @@ pub ferx_core::FitResult::n_threads_used: usize
 pub ferx_core::FitResult::neural_networks: alloc::vec::Vec<ferx_core::NeuralNetworkInfo>
 pub ferx_core::FitResult::newton_decrement: core::option::Option<f64>
 pub ferx_core::FitResult::nlopt_missing_algorithms: alloc::vec::Vec<alloc::string::String>
+pub ferx_core::FitResult::npde_match: core::option::Option<ferx_core::propensity_match::MatchMethod>
 pub ferx_core::FitResult::npde_seed: core::option::Option<u64>
 pub ferx_core::FitResult::obs_time_range: core::option::Option<(f64, f64)>
 pub ferx_core::FitResult::ode_linear_exact: bool

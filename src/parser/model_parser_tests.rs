@@ -4297,6 +4297,26 @@ fn test_apply_fit_option_npde() {
     assert_eq!(opts.npde_seed, None);
 }
 
+/// #3388: `npde_match` names each method, case-insensitively, and `none` turns it off.
+#[test]
+fn test_apply_fit_option_npde_match() {
+    use crate::propensity_match::MatchMethod;
+    let mut opts = FitOptions::default();
+    assert_eq!(opts.npde_match, None, "unmatched by default");
+    for (v, want) in [
+        ("optimal", MatchMethod::Optimal),
+        ("Nearest", MatchMethod::Nearest),
+        ("RANK", MatchMethod::Rank),
+    ] {
+        assert_eq!(apply_fit_option(&mut opts, "npde_match", v), Ok(true));
+        assert_eq!(opts.npde_match, Some(want), "{v}");
+    }
+    assert_eq!(apply_fit_option(&mut opts, "npde_match", "none"), Ok(true));
+    assert_eq!(opts.npde_match, None);
+    let err = apply_fit_option(&mut opts, "npde_match", "greedy").unwrap_err();
+    assert!(err.contains("unknown value `greedy`"), "{err}");
+}
+
 #[test]
 fn test_apply_fit_option_threads_variants() {
     let mut opts = FitOptions::default();
