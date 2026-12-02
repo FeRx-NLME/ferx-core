@@ -707,3 +707,16 @@ fn time_reads_the_written_clock_across_a_reset() {
     let (v, _) = dtmm_subject_eta_grad(&run.parsed.model, s, &theta, &eta).unwrap();
     assert_eq!(v.to_bits(), got.to_bits(), "the analytic path reads the same clock");
 }
+
+#[test]
+fn obs_routing_marks_dtmm_and_ctmm_cmts_markov() {
+    // #3207: the reader's "contributes nothing" warning counts a Markov chain from two
+    // records, so the routing has to say which discrete CMTs are Markov.
+    use crate::io::datareader::MissingDvPolicy;
+    for src in [TWO_STATE, crate::test_models::MODEL_1] {
+        let model = parse_model_string(src).expect("parse");
+        let routing = crate::model_checks::obs_routing_for(&model, MissingDvPolicy::Skip);
+        assert_eq!(routing.markov, [5].into_iter().collect());
+        assert!(routing.discrete.contains(&5));
+    }
+}
