@@ -3052,12 +3052,17 @@ fn until_threshold_with(
             let y1 = stepper.u_new()[monitor];
 
             if !y1.is_finite() {
+                // The step can carry an unmonitored state's divergence into the monitored one
+                // (an implicit stepper's linear solve couples them, #2088), so name every
+                // state the step made non-finite. One step cannot order them, so the sentence
+                // joins them without saying which came first.
+                let monitored = monitored_label(labels, monitor);
+                let subject = match nonfinite_states(stepper.u_new(), labels, Some(monitor)) {
+                    Some(others) => format!("{others} and {monitored}"),
+                    None => monitored,
+                };
                 return failed(
-                    format!(
-                        "{} became non-finite at t={:.6}",
-                        monitored_label(labels, monitor),
-                        t + dt_eff
-                    ),
+                    format!("{subject} became non-finite at t={:.6}", t + dt_eff),
                     ran_stiff,
                 );
             }
@@ -3193,21 +3198,29 @@ fn until_threshold_with(
 fn with_nonfinite_state_note(
     u: &[f64], t: f64, labels: Option<&[String]>, clause: String,
 ) -> String {
+    match nonfinite_states(u, labels, None) {
+        Some(bad) => format!("{bad} became non-finite before t={t:.6}; {clause}"),
+        None => clause,
+    }
+}
+
+/// The non-finite states of `u` other than `skip`, as the subject of a `Failed` sentence:
+/// `state 1`, `states 0, 2`, or with `labels` the labels comma-joined. `None` when every
+/// state (but `skip`) is finite.
+fn nonfinite_states(u: &[f64], labels: Option<&[String]>, skip: Option<usize>) -> Option<String> {
     let bad: Vec<String> = u
         .iter()
         .enumerate()
-        .filter(|(_, x)| !x.is_finite())
+        .filter(|&(k, x)| Some(k) != skip && !x.is_finite())
         .map(|(k, _)| state_label(labels, k))
         .collect();
     match (bad.len(), labels.is_some()) {
-        (0, _) => clause,
+        (0, _) => None,
         // A label is a full noun phrase (`` [odes] state `x` ``, "the cumulative hazard of
         // CMT=3"), so the labelled form carries no "state(s)" prefix of its own.
-        (_, true) => format!("{} became non-finite before t={t:.6}; {clause}", bad.join(", ")),
-        (1, false) => format!("state {} became non-finite before t={t:.6}; {clause}", bad[0]),
-        (_, false) => {
-            format!("states {} became non-finite before t={t:.6}; {clause}", bad.join(", "))
-        }
+        (_, true) => Some(bad.join(", ")),
+        (1, false) => Some(format!("state {}", bad[0])),
+        (_, false) => Some(format!("states {}", bad.join(", "))),
     }
 }
 
@@ -5737,6 +5750,52 @@ mod tests {
             "step budget (5) exhausted before reaching t_end=1000000.000000 (reached t=78.100000)",
             "the finite-state budget text must be the pre-#1578 text"
         );
+    }
+
+    /// #2088: on the #1578 fixture `rodas5p` force-accepts a step at the pole whose linear
+    /// solve turns *both* states `NaN` (measured: pre-step `u = [0.0200, -3.27e29]`, post-step
+    /// `[NaN, NaN]`, at t=2.000425), so it leaves through the monitored-state guard, not the
+    /// budget return T1 covers. The message must name the unmonitored state 1 too, and keep
+    /// the monitored state as the guard's own fact.
+    ///
+    /// Engine: `until_threshold_with` at `f64`, `rodas5p`. Mutations that redden it: drop the
+    /// `nonfinite_states` scan at the guard (prints `monitored state 0 became …`); scan without
+    /// skipping the monitor (prints `states 0, 1 and monitored state 0`).
+    #[test]
+    fn threshold_nonfinite_guard_names_the_unmonitored_state() {
+        let opts = OdeSolverOptions { method: OdeMethod::Rodas5P, ..Default::default() };
+        let mut u = [0.0, 1.0];
+        let msg = failed_text(solve_ode_until_threshold(
+            &accumulator_next_to_pole,
+            &mut u,
+            (0.0, 10.0),
+            &[],
+            &opts,
+            0,
+            1e9,
+        ));
+        assert!(
+            msg.starts_with("state 1 and monitored state 0 became non-finite at t=2.0"),
+            "{msg}"
+        );
+        assert!(!msg.contains("step budget"), "{msg}");
+    }
+
+    /// `nonfinite_states` skips the monitored index, and with labels names the rest by label;
+    /// all-finite but the skipped state is `None`, which is what keeps the guard's
+    /// single-state text (T5b) unchanged.
+    #[test]
+    fn nonfinite_states_skips_the_monitor() {
+        let labels: Vec<String> = ["the cumulative hazard", "[odes] state `x`", "[odes] state `y`"]
+            .map(String::from)
+            .to_vec();
+        let u = [f64::NAN, f64::INFINITY, f64::NAN];
+        assert_eq!(nonfinite_states(&u, None, Some(0)).as_deref(), Some("states 1, 2"));
+        assert_eq!(
+            nonfinite_states(&u, Some(&labels), Some(0)).as_deref(),
+            Some("[odes] state `x`, [odes] state `y`")
+        );
+        assert_eq!(nonfinite_states(&[f64::NAN, 1.0, 2.0], None, Some(0)), None);
     }
 
     /// The helper's own two-state leg (the plural form), which no fixture above reaches.
