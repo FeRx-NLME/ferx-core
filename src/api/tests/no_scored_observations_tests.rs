@@ -136,10 +136,10 @@ fn an_accept_on_an_absent_column_is_refused_naming_the_column() {
     let absent: Vec<&String> =
         err.warnings().iter().filter(|w| w.starts_with("W_FILTER_COLUMN_ABSENT")).collect();
     assert_eq!(absent.len(), 1, "one absent-column warning: {:?}", err.warnings());
-    assert!(absent[0].contains("study"), "it names the column: {}", absent[0]);
     assert!(
-        absent[0].contains("an `accept` on them excludes every row"),
-        "it says what an `accept` on it costs: {}",
+        absent[0]
+            .contains("`accept` conditions on study never match, so they exclude every record"),
+        "it names the column and says what an `accept` on it costs: {}",
         absent[0]
     );
     assert!(err.to_string().contains("\nWarning: W_FILTER_COLUMN_ABSENT"), "{err}");
