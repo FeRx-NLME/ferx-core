@@ -7786,6 +7786,11 @@ pub enum WarningCode {
     /// host has no native code for it (`W_ODE_RHS_NOT_NATIVE`), #2681. The results are
     /// unchanged; the fit is slower.
     OdeRhsRoute,
+    /// `W_LOWER_OPTIMUM_FOUND` (#3366): the fit converged with an estimated Ω correlation
+    /// at `|ρ| ≥ 0.99`, and a single refit from its own θ̂/σ̂ with the initial Ω reached an
+    /// OFV more than 0.5 lower. The reported estimates are a local optimum; the refit's
+    /// estimates are in the message and the reported fit is unchanged.
+    LowerOptimumFound,
     /// Unrecognised message — fallback bucket.
     General,
 }
@@ -7834,6 +7839,7 @@ impl WarningCode {
             WarningCode::UncertaintyDrawsSkipped => "uncertainty_draws_skipped",
             WarningCode::DegenerateClearanceOrVolume => "degenerate_clearance_or_volume",
             WarningCode::OdeRhsRoute => "ode_rhs_route",
+            WarningCode::LowerOptimumFound => "lower_optimum_found",
             WarningCode::General => "general",
         }
     }
@@ -8019,6 +8025,12 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // consumer branching on `convergence` would read the opposite of what
         // happened.
         (WarningSeverity::Warning, WarningCode::StalledAtInit)
+    } else if lower.starts_with("w_lower_optimum_found") {
+        // #3366: a refit from the final θ̂/σ̂ with the initial Ω found a lower OFV. A token
+        // arm ahead of the prose ones: the message names omega, a correlation and "local
+        // optimum", which prose arms could claim. Critical, so the fit's status reads
+        // `converged_with_issues`; `converged` itself is not touched.
+        (WarningSeverity::Critical, WarningCode::LowerOptimumFound)
     } else if lower.contains("w_ebe_start_dependent") {
         // #833: the inner loop has more than one mode at the final estimates. Matched
         // on its `W_` token and placed with the other token arms: the message quotes

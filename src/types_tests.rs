@@ -1190,6 +1190,7 @@ fn warning_code_tokens_are_stable() {
         (UncertaintyDrawsSkipped, "uncertainty_draws_skipped"),
         (DegenerateClearanceOrVolume, "degenerate_clearance_or_volume"),
         (OdeRhsRoute, "ode_rhs_route"),
+        (LowerOptimumFound, "lower_optimum_found"),
     ];
     // The list is hand-maintained, and had silently fallen four variants behind
     // when `StalledAtInit` was added (#997) — `FlipFlop`, `AbsorptionTwinDeclined`,
@@ -1241,11 +1242,12 @@ fn warning_code_tokens_are_stable() {
             UncertaintyDrawsSkipped => 37,
             DegenerateClearanceOrVolume => 38,
             OdeRhsRoute => 39,
+            LowerOptimumFound => 40,
         }
     }
     assert_eq!(
         expected.len(),
-        40,
+        41,
         "every arm of `_every_variant_is_listed_above` needs a row in `expected`"
     );
     for (i, (code, _)) in expected.iter().enumerate() {

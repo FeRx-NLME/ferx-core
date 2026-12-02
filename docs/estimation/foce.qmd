@@ -1067,6 +1067,42 @@ more (a re-score would repeat the same solve), when the re-score fails as well, 
 evaluation-only fit. The unprofiled loop never needs this: an inner loop that runs out of
 iterations still scores, and the guard rejects the start as above.
 
+### When Ω converges next to singular {#lower-optimum-probe}
+
+A fit can converge to a genuine local minimum while a lower one exists at a different
+*population* mode, for example with the inter-individual variability carried by a different
+parameter. The EBE checks of [the final inner loop](#final-inner-loop) cannot see this,
+because the EBEs are not what moved. The one sign ferx reads is an estimated Ω correlation
+at the edge of the positive-definite cone: when a converged single-start `foce`, `focei`,
+`laplace`, `gn` or `gn_hybrid` fit ends with an estimated (not fixed, not structural)
+correlation at `|ρ| ≥ 0.99`, ferx **refits once** from the fit's own θ and σ with the model's
+initial Ω, without the covariance step
+([#3366](https://github.com/FeRx-NLME/ferx-core/issues/3366)). When that refit reaches an OFV
+more than 0.5 below the reported one, the fit carries `W_LOWER_OPTIMUM_FOUND`, with the
+refit's OFV, θ and Ω diagonal, and its status reads `CONVERGED WITH ISSUES`. The reported
+estimates are not replaced and `converged` is not changed: the message is for you to refit
+from the values it gives, or with `n_starts > 1`, and compare. A refit within 0.5, or one
+that fails, says nothing. The 0.5 sits above the 0.33 OFV that `bobyqa` starts on one optimum
+were measured apart, so a derivative-free stop short of the same optimum does not warn.
+
+A multi-start fit (`n_starts > 1`) and a method chain are not probed: the first already
+compares starts, and the probe would restart only the chain's last stage. The refit's cost,
+one more fit without the covariance step, is paid only when the trigger fires, and is not
+counted in the reported wall time.
+
+On a melphalan two-compartment ODE model (68 subjects, 221 observations, block Ω on CL, V
+and V2; macOS arm64):
+
+| Run | OFV | ω²(V) | ω²(V2) |
+|---|---|---|---|
+| ferx from the model's initial values | 2686.6707 | 0.185 | 0.423 |
+| the probe's refit | 2685.9107 | 0.357 | 0.187 |
+| NONMEM 7 FOCEI, stopped at its evaluation limit | 2686.2386 | 0.360 | 0.183 |
+
+The first run converges with ρ(η_CL, η_V) = 0.999 and the variability on V2, and now warns;
+the refit carries it on V, with ρ ≈ 0.86. ferx scores NONMEM's final estimates at 2686.2388,
+so the three runs share one objective: NONMEM was on its way into the lower basin.
+
 ## Warm Starting
 
 The inner loop warm-starts EBE estimation from the previous outer iteration's EBEs. This significantly reduces computation time, especially in later iterations when parameters change slowly.
