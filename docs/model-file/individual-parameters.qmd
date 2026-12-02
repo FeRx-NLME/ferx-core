@@ -594,13 +594,16 @@ What follows from the removal:
 A zero-`FIX` `kappa` (or an all-zero `FIX` `block_kappa`) goes the same way (#3201): NONMEM holds
 a zero-`FIX` IOV block at 0 too, and a κ is carried once per occasion, so it costs more than an η.
 An η read by an endpoint block (`[binary_model]`, `[event_model]`, `[count_model]`,
-`[markov_model]`, unnamed or named) is removed too: those blocks read it as a plain value.
+`[markov_model]`, unnamed or named) is removed too: those blocks read it as a plain value. Only
+their expressions are rewritten; a key's metadata (`family = exponential`, `states = [...]`) is
+left as written, whatever word it spells.
 
 A placeholder **stays** when anything else reads it: `iiv_on_ruv = NAME`, a `[mixture]` per-class
 override, `frem_predictions`, `[eta_shape]`, or a second line of `[parameters]` that mentions it.
 No η is removed when that would leave the model with no η, since `saem`, `imp`, `impmap` and
-`bayes` refuse a model without one, and no κ when that would leave its level (the occasion level,
-or an `at LEVEL` level) with no κ. A placeholder that stays behaves as below.
+`bayes` refuse a model without one, and no κ when that would leave the model with no κ. (A nested
+`level` whose only κ goes is left with none, which is allowed.) A placeholder that stays behaves as
+below.
 
 In a **simulation** (`simulate`, VPC, `simulate_adaptive`, the NPDE reference distribution) a zero
 `omega` or `kappa` that stays draws exactly `ETA_CL = 0` for every subject, as NONMEM's

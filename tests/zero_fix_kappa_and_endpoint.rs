@@ -105,3 +105,23 @@ fn an_eta_placeholder_read_by_an_endpoint_block_is_dropped() {
     let note = dropped_note(&w_with).expect("the dropped η is named");
     assert!(note.contains("omega ETA_Z ~ 0 FIX is held at 0"), "{note}");
 }
+
+/// A level whose only κ is a placeholder is left with none, and the model still evaluates as the
+/// one written without that κ (#3201 review): `nonmem_anchor/nested_levels_3.ferx` with
+/// `K_ARM ~ 0 FIX` equals it with `K_ARM` deleted and `level ARM` kept. Mutation: keep a level's
+/// last κ and `K_ARM` stays in the inner problem.
+#[test]
+fn a_levels_only_kappa_placeholder_goes_and_leaves_the_level_empty() {
+    let base = std::fs::read_to_string("nonmem_anchor/nested_levels_3.ferx").unwrap();
+    let k_arm = "  kappa K_ARM ~ 3.75478 at ARM weight = NARM\n";
+    assert!(base.contains(k_arm) && base.contains("ETA_SP + K_ST + K_ARM"), "the fixture took");
+    let with = base.replace(k_arm, "  kappa K_ARM ~ 0.0 FIX at ARM\n");
+    let without = base.replace(k_arm, "").replace("ETA_SP + K_ST + K_ARM", "ETA_SP + K_ST");
+    let data = "nonmem_anchor/nested_levels_3.csv";
+    let ((w_with, with), (_, without)) = (evaluate(&with, data), evaluate(&without, data));
+    assert_eq!(with.kappa_names, ["K_ST"]);
+    assert!(with.ofv.is_finite(), "{}", with.ofv);
+    assert_same_fit(&with, &without);
+    let note = dropped_note(&w_with).expect("the dropped κ is named");
+    assert!(note.contains("kappa K_ARM ~ 0 FIX is held at 0"), "{note}");
+}

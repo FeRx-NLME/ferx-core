@@ -37015,11 +37015,11 @@ fn a_placeholder_read_by_a_named_endpoint_block_goes() {
 }
 
 /// A zero `FIX` κ goes as a zero `FIX` η does (#3201), a zero `FIX` `block_kappa` whole, and one
-/// note names both kinds. A level keeps every κ when all of them would go, so the only κ of a
-/// model (or of an `at LEVEL` level) stays. Mutation: drop the per-level guard and the sole κ
-/// goes; leave κ out of the groups and `KAPPA_Z` stays.
+/// note names both kinds. No κ goes when none would be left, so the only κ of a model stays,
+/// while the only κ of one `at LEVEL` level goes when another level keeps one (#3201 review).
+/// Mutation: drop the guard and the sole κ goes; leave κ out of the groups and `KAPPA_Z` stays.
 #[test]
-fn a_zero_fix_kappa_goes_unless_its_level_would_have_none() {
+fn a_zero_fix_kappa_goes_unless_no_kappa_would_be_left() {
     let src = |decl: &str, cl: &str| zero_eta_src(decl, cl, "TVV * exp(ETA_V)", "");
     let both = parse_model_string(&src(
         "  omega ETA_Z1 ~ 0.0 FIX\n  kappa KAPPA_CL ~ 0.01\n  kappa KAPPA_Z ~ 0.0 FIX\n  \
@@ -37036,7 +37036,7 @@ fn a_zero_fix_kappa_goes_unless_its_level_would_have_none() {
         ),
         "{note}"
     );
-    // The only κ, and the only κ of its level, stay.
+    // The only κ stays.
     let sole =
         parse_model_string(&src("  kappa KAPPA_Z ~ 0.0 FIX\n", "TVCL * exp(ETA_CL + KAPPA_Z)"))
             .expect("parses");
@@ -37044,12 +37044,30 @@ fn a_zero_fix_kappa_goes_unless_its_level_would_have_none() {
     assert!(dropped_note(&sole).is_none());
     let levels = parse_model_string(&src(
         "  level OCC by OCC in ID\n  level DAY by DAY in OCC\n  kappa KAPPA_CL ~ 0.01 at OCC\n  \
-         kappa KAPPA_Z ~ 0.0 FIX at DAY\n  kappa KAPPA_Y ~ 0.0 FIX at OCC\n",
-        "TVCL * exp(ETA_CL + KAPPA_CL + KAPPA_Z + KAPPA_Y)",
+         kappa KAPPA_Z ~ 0.0 FIX at DAY\n",
+        "TVCL * exp(ETA_CL + KAPPA_CL + KAPPA_Z)",
     ))
-    .expect("parses");
-    assert_eq!(levels.kappa_names, ["KAPPA_CL", "KAPPA_Z"], "DAY keeps its only κ");
-    assert!(dropped_note(&levels).is_some_and(|n| n.contains("kappa KAPPA_Y ~ 0 FIX is held")));
+    .expect("a level left with no κ parses");
+    assert_eq!(levels.kappa_names, ["KAPPA_CL"], "DAY's only κ goes");
+    assert!(dropped_note(&levels).is_some_and(|n| n.contains("kappa KAPPA_Z ~ 0 FIX is held")));
+}
+
+/// An endpoint block's metadata is not an η whatever it spells: a placeholder named
+/// `exponential` goes, its hazard term with it, and `family = exponential` is left as written
+/// (#3201 review). Mutation: rewrite the whole line and the family reads `0`, so the parse fails.
+#[cfg(feature = "survival")]
+#[test]
+fn an_endpoint_blocks_metadata_is_not_rewritten() {
+    let m = parse_model_string(&zero_eta_src(
+        "  omega exponential ~ 0 FIX\n",
+        "TVCL * exp(ETA_CL)",
+        "TVV * exp(ETA_V)",
+        "[event_model]\n  cmt = 2\n  family = exponential\n  \
+         scale = 0.05 * exp(ETA_CL + exponential)\n",
+    ))
+    .expect("the family survives the rewrite");
+    assert_eq!(m.eta_names, ["ETA_CL", "ETA_V"]);
+    assert!(dropped_note(&m).is_some_and(|n| n.contains("omega exponential ~ 0 FIX is held")));
 }
 
 /// The kink flag that turns the inner stall escape on by default (#3210). A branch counts when

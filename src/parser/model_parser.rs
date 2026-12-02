@@ -18721,7 +18721,8 @@ impl Drop for KeepZeroFixEtas {
 /// parses every right-hand side as an expression that reads an η by name (#3201). A placeholder
 /// mentioned anywhere else (`iiv_on_ruv = NAME` in `[error_model]`, a `[mixture]` override,
 /// `frem_predictions`, `[eta_shape]`) keeps its declaration: those read the η by name or by
-/// position, which dropping it would move.
+/// position, which dropping it would move. The four structural blocks come first
+/// ([`expression_start`] reads every line of those as an expression).
 const ZERO_ETA_EXPRESSION_BLOCKS: [&str; 8] = [
     "individual_parameters",
     "odes",
@@ -18732,6 +18733,45 @@ const ZERO_ETA_EXPRESSION_BLOCKS: [&str; 8] = [
     "count_model",
     "markov_model",
 ];
+
+/// The keys of an endpoint block whose value is an expression; a `transition A -> B = <expr>`
+/// line is one too. Every other key (`cmt`, `family`, `type`, `link`, `clock`, `states`) holds
+/// metadata, which may spell a word that is also an η's name.
+const ENDPOINT_EXPRESSION_KEYS: [&str; 15] = [
+    "scale",
+    "rate",
+    "shape",
+    "alpha",
+    "gamma",
+    "loghr",
+    "hazard",
+    "logit",
+    "probit",
+    "lambda",
+    "log_lambda",
+    "r",
+    "tau",
+    "lp",
+    "cutpoints",
+];
+
+/// Where the expression of a line of block `ty` starts: the whole line in the structural
+/// blocks, the text after `=` of an expression key in an endpoint block, and nothing (the
+/// line's end) for an endpoint block's metadata line.
+fn expression_start(ty: &str, line: &str) -> usize {
+    if ZERO_ETA_EXPRESSION_BLOCKS[..4].contains(&ty) {
+        return 0;
+    }
+    let Some(eq) = line.find('=') else { return line.len() };
+    let key = line[..eq].trim();
+    let transition =
+        key.strip_prefix("transition").is_some_and(|r| r.starts_with(char::is_whitespace));
+    if transition || ENDPOINT_EXPRESSION_KEYS.contains(&key) {
+        eq + 1
+    } else {
+        line.len()
+    }
+}
 
 /// Design A2 of #3150: an `omega NAME ~ 0 FIX` η (or every name of an all-zero `FIX`
 /// `block_omega`) is held at 0, as NONMEM holds `$OMEGA 0 FIX`, so it is taken out of the model
@@ -18748,7 +18788,7 @@ const ZERO_ETA_EXPRESSION_BLOCKS: [&str; 8] = [
 /// A placeholder goes only if its declaration is its single mention in `[parameters]` and its
 /// other mentions all sit in [`ZERO_ETA_EXPRESSION_BLOCKS`]; a block goes whole or not at all.
 /// No η goes when it would leave no η (SAEM, IMP, IMPMAP and Bayes refuse a model with none),
-/// and no κ goes when it would leave its level (`at LEVEL`, or the one IOV level) with no κ.
+/// and no κ when it would leave no κ.
 /// Returns the one `W_ZERO_FIX_ETA_DROPPED` note, or nothing.
 fn apply_zero_fix_etas(
     extracted: &mut ExtractedBlocks, level_bindings: &LevelBindings,
@@ -18824,14 +18864,9 @@ fn apply_zero_fix_etas(
         .filter(|g| g.iter().all(goes))
         .flatten()
         .collect();
-    // A level every κ of which would go keeps them all. A block's names share its `at`.
-    let level = |a: &Option<String>| a.as_deref().map(str::to_ascii_lowercase);
-    let declared = || kappas.names_ordered.iter().zip(&kappas.at);
-    let emptied: Vec<Option<String>> = declared()
-        .map(|(_, a)| level(a))
-        .filter(|l| declared().all(|(n, a)| level(a) != *l || kappa_names.contains(n)))
-        .collect();
-    kappa_names.retain(|n| declared().any(|(k, a)| k == n && !emptied.contains(&level(a))));
+    if kappa_names.len() >= kappas.names_ordered.len() {
+        kappa_names.clear();
+    }
     let dropped: Vec<&String> = etas.iter().chain(&kappa_names).collect();
     if dropped.is_empty() {
         return Vec::new();
@@ -18846,8 +18881,11 @@ fn apply_zero_fix_etas(
     // is left of the name (`NAME * y`, `exp(-NAME)`) reads as 0.
     let trailing = Regex::new(&format!(r"([\w)])\s*[+-]\s*\b({alt})\b(\s*[)+,-]|\s*$)")).unwrap();
     let leading = Regex::new(&format!(r"(^|[(,=])\s*-?\s*\b({alt})\b\s*\+\s*")).unwrap();
-    let rewrite = |l: &mut String| {
-        let mut text = l.clone();
+    // Only the expression of a line is rewritten: an endpoint block's metadata (`family =
+    // exponential`, `states = [...]`, a transition's `A -> B`) is not an η, whatever its name.
+    let rewrite = |ty: &str, l: &mut String| {
+        let start = expression_start(ty, l);
+        let mut text = l[start..].to_string();
         loop {
             let next = trailing.replace_all(&text, "$1$3").into_owned();
             let next = leading.replace_all(&next, "$1").into_owned();
@@ -18856,12 +18894,12 @@ fn apply_zero_fix_etas(
             }
             text = next;
         }
-        *l = any_name.replace_all(&text, "0").into_owned();
+        *l = format!("{}{}", &l[..start], any_name.replace_all(&text, "0"));
     };
     for ty in ZERO_ETA_EXPRESSION_BLOCKS {
-        extracted.unnamed.get_mut(ty).into_iter().flatten().for_each(rewrite);
+        extracted.unnamed.get_mut(ty).into_iter().flatten().for_each(|l| rewrite(ty, l));
         let named = extracted.named.get_mut(ty).into_iter().flat_map(|m| m.values_mut());
-        named.flatten().for_each(rewrite);
+        named.flatten().for_each(|l| rewrite(ty, l));
     }
     let kind = |word: &str, names: &[String]| {
         (!names.is_empty()).then(|| format!("{word} {} ~ 0 FIX", names.join(", ")))
