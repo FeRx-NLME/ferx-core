@@ -804,6 +804,39 @@ fn vi_never_reaches_a_mixture_override_fit() {
     );
 }
 
+/// #1953: both Gauss-Newton arms finish with `mixture_posteriors: None` and an empty κ̂
+/// (`estimation/gauss_newton.rs`), so a GN mixture fit would publish the single-population
+/// objective with κ = 0 postfit (#1932 through another door). The up-front method refusal
+/// is the only thing keeping GN out; pinned for every GN method, at `outer_maxiter = 0`
+/// (evaluation) and above, since the refusal must not depend on whether a stage runs.
+/// Mutation: add `| EstimationMethod::FoceGn` to the mixture allow-list → this test dies.
+#[test]
+fn gn_never_reaches_a_mixture_fit() {
+    let model = ferx_core::parse_model_string(MIX_OVERRIDE).expect("mixture model must parse");
+    let pop = read_nonmem_csv(Path::new("tests/nonmem/mixture_iv.csv"), Some(&["WT"]), None)
+        .expect("mixture data must load");
+    for method in [EstimationMethod::FoceGn, EstimationMethod::FoceGnHybrid] {
+        for outer_maxiter in [0, 5] {
+            let opts = FitOptions { method, outer_maxiter, ..sir_defaults() };
+            let refusal = fit(&model, &pop, &model.default_params, &opts)
+                .map(|_| ())
+                .err()
+                .map(|e| e.to_string());
+            assert!(
+                refusal
+                    .as_deref()
+                    .is_some_and(|e| e.contains("is not yet wired for mixtures")
+                        && e.contains(method.label())),
+                "{method:?} x [mixture] at outer_maxiter = {outer_maxiter} must be the \
+                 up-front method refusal, got {refusal:?}. If GN was deliberately wired for \
+                 mixtures, route its final arm through the #1952 MixtureEval -> postfit-parts \
+                 helper so the result carries MixturePosteriors and kappa-hat, then replace \
+                 this test with one that pins them."
+            );
+        }
+    }
+}
+
 /// #1847: a `.fitrx` bundle stores the EBEs exactly, and they warm-start every SIR draw, so
 /// `run_sir` on a reloaded FOCEI fit repeats the in-fit SIR bit for bit. Before, the bundle
 /// held them at six decimals and the ESS moved (8.5e-11 relative on this fixture, macOS

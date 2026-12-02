@@ -1433,21 +1433,16 @@ where
 
                     // `[scaling]` Form A/B divides the model's readout (#2129): a monitor that
                     // reads it (no `observe` expression) gets the divisor of its compartment,
-                    // evaluated per subject as `apply_scaling` does, under the η the driver
+                    // at the covariate row and written `TIME` the driver reads it at, as an
+                    // observation row on that record divides by (#3248), under the η the driver
                     // hands the readout (the decision window's `[η | κ]` under IOV).
                     let has_obs_scale = !matches!(model.scaling, crate::types::ScalingSpec::None);
                     let monitor_scales: Vec<_> = monitors
                         .iter()
                         .map(|am| {
                             let cmt = am.spec.cmt;
-                            move |eta: &[f64]| {
-                                crate::pk::obs_scale_divisors(
-                                    model,
-                                    subject,
-                                    &params.theta,
-                                    eta,
-                                    &[cmt],
-                                )[0]
+                            move |eta: &[f64], cov: &HashMap<String, f64>, t: f64| {
+                                crate::pk::obs_scale_at(model, &params.theta, eta, cov, t, cmt)
                             }
                         })
                         .collect();
@@ -1458,7 +1453,7 @@ where
                             spec: am.spec,
                             observe: am.observe,
                             obs_scale: (has_obs_scale && am.observe.is_none())
-                                .then_some(scale as &dyn Fn(&[f64]) -> f64),
+                                .then_some(scale as &crate::sim::adaptive::MonitorScale<'_>),
                         })
                         .collect();
                     let monitors = subject_monitors.as_slice();
@@ -1729,8 +1724,8 @@ where
 /// steps the `pk` sink (`compute_predictions_with_tv` / `predict_iov`) runs after the
 /// engine, in the sink's order.
 ///
-/// 1. `[scaling]` Form A/B (#2129): one divisor per subject, or — under IOV — each row
-///    divided under its decision window's `[η | κ]`, the eta the driver read the row with
+/// 1. `[scaling]` Form A/B (#2129): each row's divisor at its record (#3248) — under IOV,
+///    under its decision window's `[η | κ]`, the eta the driver read the row with
 ///    (`occasion_of`, as `compute_event_pk_params_iov` resolves it), as `predict_iov`
 ///    scales each occasion under its own κ.
 /// 2. The LTBS log-wrap. A no-op today, since `reject_unsupported_adaptive` refuses a
@@ -1755,13 +1750,14 @@ pub(crate) fn adaptive_rows_to_model_scale(
             for (j, pred) in preds.iter_mut().enumerate() {
                 let eta_j = crate::pk::occasion_of(decision_times, subject.obs_times[j])
                     .map_or(eta_slice, |g| eo[g].as_slice());
-                let scale = crate::pk::obs_scale_divisors(
+                let scale = crate::pk::obs_scale_at(
                     model,
-                    subject,
                     theta,
                     eta_j,
-                    &subject.obs_cmts[j..=j],
-                )[0];
+                    subject.obs_cov(j),
+                    subject.param_time_obs(j),
+                    subject.obs_cmts[j],
+                );
                 *pred = crate::pk::divide_by_obs_scale(*pred, scale);
             }
         }

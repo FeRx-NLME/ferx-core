@@ -91,7 +91,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTUP_TOOLCHAIN: nightly
+  # Stable, like every per-PR test job and the build ferx-r ships (#3238), so these
+  # anchors measure the toolchain users build with.
+  RUSTUP_TOOLCHAIN: stable
   RAYON_NUM_THREADS: 1
 
 jobs:
@@ -129,22 +131,8 @@ jobs:
         shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
-      - name: Install nightly toolchain
-        run: rustup toolchain install nightly --profile minimal
-
-      - name: Drop the runner image's stable toolchain from the cache key (#2184)
-        # rust-cache hashes EVERY installed toolchain into its key (`rustup toolchain
-        # list`), including the stable the runner image ships. While a new image rolls out,
-        # two runners with the same nightly get different keys: on `fcad163d` the core leg
-        # (image 20261018.339, stable 1.99.1) missed under `897d571a` while the nn leg
-        # (20261012.334, stable 1.99.0) hit `f7f40fb1`. Nothing here uses stable —
-        # `RUSTUP_TOOLCHAIN: nightly` is set workflow-wide — so the toolchain part of the
-        # key now follows the nightly alone (Cargo.lock, the manifests and the job still
-        # count). `rustup default nightly` first, so the default never names a removed
-        # toolchain; the uninstall exits 0 when an image ships no stable at all.
-        run: |
-          rustup default nightly
-          rustup toolchain uninstall stable
+      - name: Install stable toolchain
+        run: rustup toolchain install stable --profile minimal
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -162,13 +150,14 @@ jobs:
           # `success() || CACHE_ON_FAILURE`). A run cancelled during the ~30 s dependency
           # compile of a miss saves part of `deps/`; later runs are exact hits, which
           # rust-cache never re-saves, so each rebuilds the missing crates (≤ ~26 s) until
-          # the next nightly rolls the key — within a day. `save-if` cannot tell a cancel
-          # apart (it is read at job start), and a cold miss on every red run costs more.
+          # the key rolls (a stable release; daily while this ran nightly, before #3238).
+          # `save-if` cannot tell a cancel apart (it is read at job start), and a cold
+          # miss on every red run costs more.
           #
           # Measured over 70 jobs (35 runs on main, 2026-10-17..20), this is a small win,
           # not the 6 min #2184 first suspected. 19 jobs missed: 10 races (an earlier
-          # same-key run was still going), 8 new keys (6 nightly, 2 runner image — the
-          # step above), 1 after red runs that saved nothing (this setting). A miss costs
+          # same-key run was still going), 8 new keys (6 nightly toolchain rolls, from
+          # before #3238, and 2 runner image), 1 after red runs that saved nothing (this setting). A miss costs
           # ~26 s of dependency builds (median; hits 16.6 vs misses 17.4 min mean); the
           # 11–15 vs 17–20 min compile split is the runner draw, not the cache.
           cache-on-failure: true
@@ -329,13 +318,8 @@ jobs:
     timeout-minutes: 85
     steps:
       - uses: actions/checkout@v7
-      - name: Install nightly toolchain
-        run: rustup toolchain install nightly --profile minimal
-      - name: Drop the runner image's stable toolchain from the cache key (#2184)
-        # See the same step on `shards`.
-        run: |
-          rustup default nightly
-          rustup toolchain uninstall stable
+      - name: Install stable toolchain
+        run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-slow-nn

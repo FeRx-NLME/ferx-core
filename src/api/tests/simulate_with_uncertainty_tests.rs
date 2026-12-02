@@ -329,37 +329,115 @@ fn analytic_hazard_ignores_tv_covariate_it_does_not_reference() {
     );
 }
 
+/// A joint PK-TTE model: `V` reads `WT`, and `central / V` is in the hazard; `KE` reads `AGE`
+/// and drives an `effect` state the hazard never reads. `VISIT` is read by nothing.
+#[cfg(feature = "survival")]
+const ODE_HAZARD_TV: &str = r"
+[parameters]
+  theta TVCL(1.0, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 500.0)
+  theta TVKE(0.5, 0.01, 10.0)
+  theta TVH0(0.01, 1e-5, 10.0)
+  theta TVBETA(0.5, -10.0, 10.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.05 (sd)
+[individual_parameters]
+  CL   = TVCL * exp(ETA_CL)
+  V    = TVV * (WT / 70)
+  KE   = TVKE * (AGE / 40)
+  H0   = TVH0
+  BETA = TVBETA
+[structural_model]
+  ode(obs_cmt=central, states=[central, effect])
+[odes]
+  d/dt(central) = -(CL/V) * central
+  d/dt(effect)  = KE * (central - effect)
+[event_model]
+  cmt    = 3
+  hazard = H0 * exp(BETA * (central / V))
+[error_model]
+  DV ~ proportional(PROP_ERR)
+";
+
+/// #3155: the ODE-accumulated arm refuses a time-varying column only when it reaches the
+/// cumulative-hazard state's dependency slice. Both sides in one test: `WT` (read by `V`,
+/// which `central / V` in the hazard reads) is refused naming `V`; `VISIT` (read by nothing)
+/// and `AGE` (read by `KE`, which only the unread `effect` state sees) are accepted, alone
+/// and together.
+///
+/// Mutations: restore "refuse on `tv[0]`" and the accepted cells die (on main `VISIT` was
+/// refused); return `Ok(None)` unconditionally and the `WT` cell dies; take the slice of
+/// every state instead of the accumulator's and the `AGE` cell dies.
 #[cfg(feature = "survival")]
 #[test]
-fn ode_accumulated_hazard_rejects_any_time_varying_covariate() {
-    // The survival ODE solve freezes the whole PK-parameter vector at t=0, so ANY
-    // time-varying covariate corrupts the drug-driven hazard — even one not listed in
-    // `hazard_covariates` (empty for the ODE variant).
-    let mut model = parse_tte_hazard_cov_model();
-    model.endpoints.insert(
-        2,
-        crate::types::EndpointLikelihood::Tte {
-            hazard: crate::types::HazardSpec::OdeAccumulated { chz_state: 0 },
-            recurrence: crate::types::TteRecurrence::Single,
-            hazard_covariates: Vec::new(),
-            hazard_program: None,
-        },
-    );
-    let pop = tte_cov_snapshot_pop(
-        "S9",
-        vec![HashMap::from([("WT".to_string(), 70.0)]), HashMap::from([("WT".to_string(), 90.0)])],
-    );
+fn ode_accumulated_hazard_refuses_only_a_covariate_reaching_the_hazard() {
+    use crate::parser::model_parser::parse_model_string;
+    let model = parse_model_string(ODE_HAZARD_TV).expect("joint PK-TTE model parses");
+    let snaps = |varying: &[&str]| {
+        (0..2)
+            .map(|k| {
+                let mut m = HashMap::from([
+                    ("WT".to_string(), 70.0),
+                    ("AGE".to_string(), 40.0),
+                    ("VISIT".to_string(), 1.0),
+                ]);
+                for &c in varying {
+                    *m.get_mut(c).unwrap() += 10.0 * k as f64;
+                }
+                m
+            })
+            .collect::<Vec<_>>()
+    };
+    for accepted in [&["VISIT"][..], &["AGE"], &["AGE", "VISIT"]] {
+        let pop = tte_cov_snapshot_pop("S9", snaps(accepted));
+        assert_eq!(pop.subjects[0].time_varying_covariate_names().len(), accepted.len());
+        let diags = check_survival_tv_covariates(&model, &pop);
+        assert!(diags.is_empty(), "{accepted:?} cannot reach the hazard: {diags:?}");
+    }
+    // `AGE` sorts before `WT`, so a check that named the first varying column would name it.
+    let pop = tte_cov_snapshot_pop("S9", snaps(&["AGE", "VISIT", "WT"]));
     let msg = tv_refusal(&model, &pop, "event_model");
     assert_eq!(
         msg,
-        "[event_model] on CMT=2: the ODE-accumulated (joint PK-TTE) hazard is integrated with \
-         covariates frozen at their t=0 baseline, but covariate `WT` is time-varying for \
-         subject `S9`. Time-varying covariates on a drug-driven hazard are not yet supported \
-         (#741). Hold the covariate constant within each subject for now.",
+        "[event_model] on CMT=3: the ODE-accumulated (joint PK-TTE) hazard is integrated with \
+         the individual parameters at their baseline covariate values, but `V` reads covariate \
+         `WT`, which is time-varying for subject `S9`, and the [odes] RHS reads it. \
+         Time-varying covariates on the disposition a drug-driven hazard reads are not yet \
+         supported (#741): the Gaussian predictions evaluate `[individual_parameters]` at \
+         every record while the hazard pass keeps the baseline value. Hold `WT` constant \
+         within each subject for now.",
         "the whole text (#1774)"
     );
-    assert!(msg.contains("WT"), "must name the covariate: {msg}");
-    assert!(msg.contains("#741"), "must cite the issue: {msg}");
+}
+
+/// #3155: without a compiled `[odes]` program, whether a time-varying covariate reaches the
+/// ODE-accumulated hazard cannot be decided, so the arm fails closed on the first one, even
+/// `VISIT`, which the parsed model shows reaches nothing.
+///
+/// Mutation: map `Err(())` to "accept" and this dies.
+#[cfg(feature = "survival")]
+#[test]
+fn ode_accumulated_hazard_tv_check_fails_closed_without_the_ode_program() {
+    use crate::parser::model_parser::parse_model_string;
+    let mut model = parse_model_string(ODE_HAZARD_TV).expect("joint PK-TTE model parses");
+    let pop = tte_cov_snapshot_pop(
+        "S9",
+        vec![
+            HashMap::from([("VISIT".to_string(), 1.0)]),
+            HashMap::from([("VISIT".to_string(), 2.0)]),
+        ],
+    );
+    assert!(check_survival_tv_covariates(&model, &pop).is_empty(), "control");
+    model.ode_spec.as_mut().expect("ODE model").rhs_program = None;
+    assert_eq!(
+        tv_refusal(&model, &pop, "event_model"),
+        "[event_model] on CMT=3: covariate `VISIT` is time-varying for subject `S9`, and this \
+         model's ODE-accumulated (joint PK-TTE) hazard is integrated at the baseline covariate \
+         values, but it has no compiled `[odes]` / `[individual_parameters]` program, so \
+         whether the covariate reaches that solve cannot be determined (#3155). Build the \
+         model through `parse_model_string` / `parse_model_file`, or hold the covariate \
+         constant within each subject."
+    );
 }
 
 /// The CTMM text (#759): a time-varying covariate on a transition intensity is refused on
@@ -384,10 +462,10 @@ fn ctmm_intensity_time_varying_covariate_is_rejected() {
     assert_eq!(
         msg,
         "[markov_model] on CMT=2: a transition intensity references covariate `WT`, which is \
-         time-varying for subject `S3`. Time-varying covariates on the generator are not yet \
-         supported — the generator is evaluated at the baseline covariate value \
-         (time-homogeneous CTMM), so the fit would silently use the wrong intensity (#741). A \
-         drug-driven Q(t) is Phase 6; use a time-constant (baseline) covariate for now."
+         time-varying for subject `S3`. Time-varying covariates on the transition intensities \
+         are not yet supported — they are evaluated at the baseline covariate value, so the \
+         fit would silently use the wrong intensity (#741). Use a time-constant (baseline) \
+         covariate for now."
     );
     assert!(
         check_survival_tv_covariates(&model, &tte_cov_snapshot_pop("S3", snaps(70.0))).is_empty(),
@@ -623,6 +701,7 @@ pub(super) fn synthetic_fit(template: &ModelParameters) -> FitResult {
         sir_ci_kappa: None,
         sir_ess: None,
         sir_resamples_packed: None,
+        sir_resamples_columns: None,
         importance_sampling: None,
         saem_objective: None,
         impmap_trace: None,
@@ -675,6 +754,8 @@ pub(super) fn synthetic_fit(template: &ModelParameters) -> FitResult {
         kappa_param_types: Vec::new(),
         data_bindings: Default::default(),
         theta_transform: vec![],
+        theta_lower: Vec::new(),
+        sigma_log_scale: Vec::new(),
         sigma_types: vec![],
         cov_eigenvalues: None,
         cov_condition_number: None,

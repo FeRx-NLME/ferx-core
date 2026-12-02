@@ -3,7 +3,7 @@
 //! The window AUC is integrated on the reactive driver's own walk, each segment under the
 //! snapshot the state was integrated with: the PK, κ and covariate row of the record that
 //! governs it (the record that terminates it, #1073), and the `[scaling]` divisor under
-//! that κ at the subject's t = 0 covariates (the divisor `simulate()` uses, #2129).
+//! that κ at that covariate row (as `simulate()` divides each observation, #2129, #3248).
 //!
 //! Validation follows the adaptive-dosing exception in AGENTS.md (no NONMEM): exact closed
 //! forms for a 1-cpt bolus model, whose elimination rate and readout factor are constant on

@@ -52,7 +52,7 @@ use nalgebra::{DMatrix, DVector};
 
 #[cfg(test)]
 use crate::estimation::covariance::fd_ofv_hessian;
-use crate::estimation::covariance::{fd_ofv_hessian_gated, CovStepOutcome};
+use crate::estimation::covariance::{fd_ofv_hessian_gated, CovStepOutcome, FdStencil};
 use crate::estimation::inner_optimizer::{
     find_ebe_for_stage, run_inner_loop_warm_map, InnerHessianSeed, InnerLoopStats,
     InnerSolvePolicy, PrevEtas,
@@ -1025,6 +1025,16 @@ impl ProfileCtx<'_> {
         }
     }
 
+    /// Subject `i`'s term (OFV scale) at `params`, re-solved from `warm` as [`Self::resolve`]
+    /// does, or `None` when that solve is not [`SubjectState::resolved`]: the #2406 twin of
+    /// [`Self::subject_structural_fd`], run on a context at τ/100.
+    fn resolved_term(
+        &self, i: usize, params: &ModelParameters, warm: &DVector<f64>,
+    ) -> Option<f64> {
+        let s = self.resolve(i, params, warm);
+        s.resolved.then_some(2.0 * s.nll)
+    }
+
     /// Subject `i`'s term of **the fit's own objective** at `params`, at the mode
     /// `(η̂, κ̂)` with `h` its `H`: the FOCE / FOCEI term ([`subject_nll`] under the fit's
     /// `interaction`) when the stage has no quadrature, and the quadrature term
@@ -1861,6 +1871,51 @@ pub(crate) fn profile_fd_gradient_warning(
          profile solve {during}{example}, and their profiled levels' gradients used reconverged finite \
          differences, which are correct but slower."
     ))
+}
+
+/// The covariance stencil's level-gradient FD fallbacks, as subject sets rather than points,
+/// so the log stays O(n_free) however many points the stencil solves (#3097 review r2). The
+/// estimate's solve and the off-diagonal pairs' are read by every stencil that completes
+/// (`fd_ofv_hessian_gated` takes the pairs only after the gate has settled the floors), so
+/// their subjects are pooled. Only an axis point can be discarded — a halving pass of the step
+/// probe, a floor the gate grew past — so it is keyed by its coordinate and value, and counts
+/// where the stencil read it (`FdStencil::reads`).
+#[derive(Default)]
+struct StencilFallbacks {
+    centre: std::collections::BTreeSet<usize>,
+    pairs: std::collections::BTreeSet<usize>,
+    axis: std::collections::BTreeMap<(usize, u64), std::collections::BTreeSet<usize>>,
+}
+
+impl StencilFallbacks {
+    /// `subjects` fell back to FD in the solve at `xv`.
+    fn record(&mut self, x_hat: &[f64], xv: &[f64], subjects: &[usize]) {
+        let mut moved = x_hat.iter().zip(xv).enumerate().filter(|(_, (c, v))| c != v);
+        let set = match (moved.next(), moved.next()) {
+            (None, _) => &mut self.centre,
+            (Some((i, (_, v))), None) => self.axis.entry((i, v.to_bits())).or_default(),
+            _ => &mut self.pairs,
+        };
+        set.extend(subjects.iter().copied());
+    }
+
+    /// The subjects at points `stencil` read. With no stencil (a cancel, or a failed solve at
+    /// the estimate) only the estimate's own solve was read.
+    fn read(self, stencil: Option<&FdStencil>, x_hat: &[f64]) -> std::collections::BTreeSet<usize> {
+        let mut out = self.centre;
+        if let Some(st) = stencil {
+            out.extend(self.pairs);
+            let mut xv = x_hat.to_vec();
+            for ((i, bits), subjects) in self.axis {
+                xv[i] = f64::from_bits(bits);
+                if st.reads(x_hat, &xv) {
+                    out.extend(subjects);
+                }
+                xv[i] = x_hat[i];
+            }
+        }
+        out
+    }
 }
 
 /// The two parts every profile FD-fallback warning opens with: `"N of M subjects"` and
@@ -3411,13 +3466,20 @@ impl ProfileCtx<'_> {
         }
         let cov_ctx = self.at_cov_tol();
         let warm = ProfileWarm::from_solve(self.layout, solve);
-        // The subjects whose level gradient fell back to FD in the stencil's solves. The
-        // first of them is at the estimate itself, so it sees what the re-solve before the
-        // step saw; collecting that one too was a second gate on the same inputs.
-        let fd_gradients = Mutex::new(std::collections::BTreeSet::new());
+        // Each stencil solve's level-gradient FD fallbacks, by the point it ran at: only the
+        // points the Hessian read are reported, not a floor the #2406 gate grew past or a
+        // halving pass the step probe threw away (#3097). The first solve is at the estimate
+        // itself, so it sees what the re-solve before the step saw; collecting that one too
+        // was a second gate on the same inputs.
+        let fd_gradients = Mutex::new(StencilFallbacks::default());
+        let record = |xv: &[f64], s: &ProfileSolve| {
+            if !s.fd_gradient_subjects.is_empty() {
+                fd_gradients.lock().unwrap().record(x_hat, xv, &s.fd_gradient_subjects);
+            }
+        };
         let f = |xv: &[f64]| match cov_ctx.solve(&unpack_params(xv, hold), &warm) {
             Ok(s) => {
-                fd_gradients.lock().unwrap().extend(s.fd_gradient_subjects.iter().copied());
+                record(xv, &s);
                 s.ofv
             }
             Err(_) => f64::NAN,
@@ -3430,21 +3492,26 @@ impl ProfileCtx<'_> {
         };
         let tight = |xv: &[f64]| {
             let s = tight_ctx.solve(&unpack_params(xv, hold), &warm).ok()?;
-            crate::estimation::fd_resolution::inner_resolved(&s.ebe).then_some(s.ofv)
+            let resolved = crate::estimation::fd_resolution::inner_resolved(&s.ebe);
+            if resolved {
+                record(xv, &s);
+            }
+            resolved.then_some(s.ofv)
         };
-        let mut out = if cov_ctx.cov_is_analytic() {
+        let (mut out, reported) = if cov_ctx.cov_is_analytic() {
             // No stencil runs, so the estimate's own solve is the one whose fallbacks the
             // step reports.
-            fd_gradients.lock().unwrap().extend(solve.fd_gradient_subjects.iter().copied());
-            cov_ctx.exact_covariance(hold, x_hat, free, solve, start)
+            let out = cov_ctx.exact_covariance(hold, x_hat, free, solve, start);
+            (out, solve.fd_gradient_subjects.iter().copied().collect())
         } else {
-            self.covariance_stencil(hold, x_hat, free, solve, start, &cov_ctx, &f, &tight, None)
+            let (out, stencil) = self
+                .covariance_stencil(hold, x_hat, free, solve, start, &cov_ctx, &f, &tight, None);
+            let log = std::mem::take(&mut *fd_gradients.lock().unwrap());
+            (out, log.read(stencil.as_ref(), x_hat))
         };
-        if let Some(w) = profile_fd_gradient_warning(
-            self.population,
-            &fd_gradients.into_inner().unwrap(),
-            "during the covariance step",
-        ) {
+        if let Some(w) =
+            profile_fd_gradient_warning(self.population, &reported, "during the covariance step")
+        {
             out.warnings.push(w);
         }
         out
@@ -3538,13 +3605,14 @@ impl ProfileCtx<'_> {
     }
 
     /// [`Self::covariance`] from the profile objective `f` on: the stencil of `A_p`, then
-    /// the level blocks (`blocks`, when the caller has them).
+    /// the level blocks (`blocks`, when the caller has them). Returns the stencil too, when
+    /// one ran, so the caller can tell which points it read (`FdStencil::reads`).
     #[allow(clippy::too_many_arguments)]
     fn covariance_stencil<F: Fn(&[f64]) -> f64 + Sync>(
         &self, hold: &ModelParameters, x_hat: &[f64], free: &[usize], solve: &ProfileSolve,
         start: Instant, cov_ctx: &ProfileCtx<'_>, f: &F,
         tight: crate::estimation::covariance::TightOfv<'_>, blocks: Option<LevelBlocks>,
-    ) -> CovStepOutcome {
+    ) -> (CovStepOutcome, Option<FdStencil>) {
         let fail = |reason: String| CovStepOutcome {
             matrix: None,
             wall_time_secs: start.elapsed().as_secs_f64(),
@@ -3558,7 +3626,7 @@ impl ProfileCtx<'_> {
         let n = x_hat.len();
         let f0 = f(x_hat);
         if !f0.is_finite() {
-            return fail(PROFILE_NOT_FINITE_AT_ESTIMATE.to_string());
+            return (fail(PROFILE_NOT_FINITE_AT_ESTIMATE.to_string()), None);
         }
         let floor = fd_step_floors(hold, self.model);
         let Some(stencil) = fd_ofv_hessian_gated(
@@ -3572,18 +3640,21 @@ impl ProfileCtx<'_> {
             Some(tight),
             options,
         ) else {
-            return fail(crate::estimation::covariance::COV_CANCELLED_MSG.to_string());
+            return (fail(crate::estimation::covariance::COV_CANCELLED_MSG.to_string()), None);
         };
         if !stencil.diag_nan.is_empty() || !stencil.offdiag_nan.is_empty() {
-            return fail(
+            let out = fail(
                 "Covariance step failed: the profile objective is not finite at some \
                  finite-difference point. SE estimates not available."
                     .to_string(),
             );
+            return (out, Some(stencil));
         }
         let nf = free.len();
         let a_p = DMatrix::from_fn(nf, nf, |a, b| stencil.hess[(free[a], free[b])]);
-        cov_ctx.covariance_from_profile_hessian(hold, x_hat, free, solve, &a_p, start, blocks)
+        let out =
+            cov_ctx.covariance_from_profile_hessian(hold, x_hat, free, solve, &a_p, start, blocks);
+        (out, Some(stencil))
     }
 
     /// The rest of [`Self::covariance`] once `A_p` (the profile objective's OFV Hessian over
@@ -3685,7 +3756,7 @@ impl ProfileCtx<'_> {
         // the structural block is `A_p⁻¹(Σ sᵢᵉᶠᶠsᵢᵉᶠᶠᵀ)A_p⁻¹` over the efficient scores, the
         // θθ block of the unprofiled sandwich. The level blocks are that sandwich's too.
         let (matrix, method) = if options.covariance_method == CovarianceMethod::Sandwich {
-            let (s, free_all, _) = match self.score_cross_product(hold, x_hat, solve) {
+            let (s, _, free_all, _) = match self.score_cross_product(hold, x_hat, solve) {
                 Ok(v) => v,
                 Err(reason) => return fail(reason),
             };
@@ -3717,16 +3788,17 @@ impl ProfileCtx<'_> {
 
     /// The score cross-product `S = Σᵢ sᵢsᵢᵀ` of the unprofiled step
     /// (`assemble_score_cross_product`, each subject's total derivative at the solve's modes) over
-    /// every free packed coordinate, the profiled levels included, with those coordinates
-    /// and the template they are free in ([`unheld_template`]): the levels are scored as the
-    /// free θ they are in the fit's template, not held.
+    /// every free packed coordinate, the profiled levels included, with the number of subjects
+    /// that score (#3092), those coordinates and the template they are free in
+    /// ([`unheld_template`]): the levels are scored as the free θ they are in the fit's
+    /// template, not held.
     fn score_cross_product(
         &self, hold: &ModelParameters, x_hat: &[f64], solve: &ProfileSolve,
-    ) -> Result<(DMatrix<f64>, Vec<usize>, ModelParameters), String> {
+    ) -> Result<(DMatrix<f64>, usize, Vec<usize>, ModelParameters), String> {
         let unheld = unheld_template(self.layout, hold);
         let PackedStart { bounds, fixed, .. } = pack_with_bounds(&unheld);
         let free_all: Vec<usize> = (0..x_hat.len()).filter(|&i| !fixed[i]).collect();
-        let s = crate::estimation::covariance::assemble_score_cross_product(
+        let (s, n_scoring) = crate::estimation::covariance::assemble_score_cross_product(
             x_hat,
             &unheld,
             self.model,
@@ -3741,7 +3813,7 @@ impl ProfileCtx<'_> {
         if crate::cancel::is_cancelled(&self.options.cancel) {
             return Err(crate::estimation::covariance::COV_CANCELLED_MSG.to_string());
         }
-        Ok((s, free_all, unheld))
+        Ok((s, n_scoring, free_all, unheld))
     }
 
     /// `covariance_method = s` for a profiled fit: `S⁻¹` over every free packed coordinate,
@@ -3752,7 +3824,7 @@ impl ProfileCtx<'_> {
     fn cross_product_covariance(
         &self, hold: &ModelParameters, x_hat: &[f64], solve: &ProfileSolve,
     ) -> Result<DMatrix<f64>, String> {
-        let (s, free_all, unheld) = self.score_cross_product(hold, x_hat, solve)?;
+        let (s, n_scoring, free_all, unheld) = self.score_cross_product(hold, x_hat, solve)?;
         let units = crate::estimation::covariance::free_coordinate_units(
             &unheld,
             x_hat,
@@ -3765,7 +3837,7 @@ impl ProfileCtx<'_> {
                     &s,
                     &units,
                     &crate::estimation::covariance::free_coordinate_names(&unheld, &free_all),
-                    self.population.subjects.len(),
+                    n_scoring,
                 )
             })?;
         // #2816: `S⁻¹` conditional on the coordinates collapsed on the guard, once `S` itself
@@ -3800,7 +3872,7 @@ impl ProfileCtx<'_> {
         let layout = self.layout;
         let nf = free.len();
         let l = layout.coords.len();
-        let (theta_steps, level_steps) = self.block_steps(hold, x_hat, free, solve)?;
+        let (theta_floors, level_steps) = self.block_steps(hold, free, solve)?;
         let adjoint = self.cov_is_analytic();
         // A declined subject's `Aᵢ` steps as the profile stencil does (#2414,
         // [`Self::subject_structural_fd`]); its `Bᵢ` keeps `B`'s global step on either route
@@ -3834,7 +3906,7 @@ impl ProfileCtx<'_> {
                             x_hat,
                             free,
                             solve,
-                            &theta_steps,
+                            &theta_floors,
                             &level_steps,
                         );
                         let a = adjoint
@@ -3890,18 +3962,13 @@ impl ProfileCtx<'_> {
     }
 
     /// The FD steps of [`Self::subject_blocks_fd`]: per structural free coordinate the
-    /// covariance stencil's, and per level `COV_STEP_SE` of its conditional SE. `Err` when a
-    /// level has no curvature to step in.
+    /// covariance stencil's step floor, and per level `COV_STEP_SE` of its conditional SE.
+    /// `Err` when a level has no curvature to step in.
     fn block_steps(
-        &self, hold: &ModelParameters, x_hat: &[f64], free: &[usize], solve: &ProfileSolve,
+        &self, hold: &ModelParameters, free: &[usize], solve: &ProfileSolve,
     ) -> Result<(Vec<f64>, Vec<f64>), String> {
-        let theta_steps: Vec<f64> = free
-            .iter()
-            .map(|&i| {
-                let floor = fd_step_floor(hold, self.model, i);
-                fd_step(self.options.fd_hessian_step, x_hat[i], floor)
-            })
-            .collect();
+        let theta_floors: Vec<f64> =
+            free.iter().map(|&i| fd_step_floor(hold, self.model, i)).collect();
         let level_steps: Vec<f64> = solve.level_scale.iter().map(|s| COV_STEP_SE * s).collect();
         let stepped = |s: f64| s.is_finite() && s > 0.0;
         if !solve.se_scale.iter().all(|&s| stepped(s))
@@ -3913,18 +3980,28 @@ impl ProfileCtx<'_> {
                     .to_string(),
             );
         }
-        Ok((theta_steps, level_steps))
+        Ok((theta_floors, level_steps))
     }
 
     /// Subject `i`'s `(Dᵢ, Bᵢ)` (OFV scale; `k × k` over its levels and `nf × k`) by central
     /// differences of its term over the structural free coordinates and its own levels, the
     /// EBE re-solved at every point. The route where the adjoint does not serve the
     /// covariance step, and its oracle.
+    ///
+    /// A `Bᵢ` cell whose θ is `|θ₀|`-floored (floor below 1) passes the #2406 gate: its mixed
+    /// difference is re-solved a second time with the subject at τ/100, and the θ step grows
+    /// ×10 (never past floor 1) until the two agree; the cell is the τ/100 difference there
+    /// (#3096). Measured on F2 with a Hill exponent `G` declared at `1e-6`, the worst `G`-row
+    /// cell against the adjoint's: 9.7e-5 ungated, 5.4e-5 gated, 3.5e-4 declared at 1 (its
+    /// step's truncation). So the ungated step was not wrong there, its warm re-solves
+    /// resolving it to 1e-4, and the stencil route's covariances of `G` with the levels are
+    /// the same to three digits either way (`the_profile_b_block_resolves_a_small_exponents_step`).
     #[allow(clippy::too_many_arguments)]
     fn subject_blocks_fd(
         &self, i: usize, hold: &ModelParameters, x_hat: &[f64], free: &[usize],
-        solve: &ProfileSolve, theta_steps: &[f64], level_steps: &[f64],
+        solve: &ProfileSolve, theta_floors: &[f64], level_steps: &[f64],
     ) -> (DMatrix<f64>, DMatrix<f64>) {
+        use crate::estimation::fd_resolution::{resolve_floored_step, tight_tol, Difference};
         let nf = free.len();
         let reads = &self.layout.reads[i];
         let k = reads.len();
@@ -3932,14 +4009,42 @@ impl ProfileCtx<'_> {
         // A packed point moved along structural coordinates `ds` and the subject's levels
         // `dl`, scored as subject `i`'s term (OFV scale). `x_hat` already carries `β̂` in
         // the level coordinates.
-        let at = |ds: &[(usize, f64)], dl: &[(usize, f64)]| -> f64 {
+        let point = |ds: &[(usize, f64)], dl: &[(usize, f64)]| -> ModelParameters {
             let mut x = x_hat.to_vec();
             for &(a, d) in ds {
                 x[free[a]] += d;
             }
-            let p = shifted(&unpack_params(&x, hold), reads, dl);
-            2.0 * self.resolve(i, &p, warm).nll
+            shifted(&unpack_params(&x, hold), reads, dl)
         };
+        let at = |ds: &[(usize, f64)], dl: &[(usize, f64)]| -> f64 {
+            2.0 * self.resolve(i, &point(ds, dl), warm).nll
+        };
+        // The #2406 twin: the subject re-solved at τ/100, `None` unless that solve resolved.
+        let tight_ctx = ProfileCtx { inner_tol: tight_tol(self.inner_tol), ..*self };
+        let at_tight = |ds: &[(usize, f64)], dl: &[(usize, f64)]| -> Option<f64> {
+            let st = tight_ctx.resolve(i, &point(ds, dl), warm);
+            st.resolved.then_some(2.0 * st.nll)
+        };
+        let usable = crate::stats::likelihood::is_usable_subject_nll;
+        // `Bᵢ[s, a]` at θ step `hs`, its points at τ or (`tight`) τ/100; `None` when one is
+        // missing.
+        let mixed = |s: usize, a: usize, hs: f64, tight: bool| -> Option<Difference> {
+            let h = level_steps[reads[a].level];
+            let f = |ss: f64, sa: f64| {
+                let (ds, dl) = ([(s, ss * hs)], [(a, sa * h)]);
+                if tight { at_tight(&ds, &dl) } else { Some(at(&ds, &dl)) }.filter(|&v| usable(v))
+            };
+            let (pp, pm, mp, mm) = (f(1.0, 1.0)?, f(1.0, -1.0)?, f(-1.0, 1.0)?, f(-1.0, -1.0)?);
+            let numer = pp - pm - mp + mm;
+            Some(Difference {
+                value: numer / (4.0 * hs * h),
+                numer: numer.abs(),
+                scale: pp.abs().max(pm.abs()).max(mp.abs()).max(mm.abs()),
+                span: 2.0 * hs,
+            })
+        };
+        let theta_step =
+            |s: usize, fl: f64| fd_step(self.options.fd_hessian_step, x_hat[free[s]], fl);
         let f0 = at(&[], &[]);
         let mut d = DMatrix::zeros(k, k);
         for a in 0..k {
@@ -3958,8 +4063,17 @@ impl ProfileCtx<'_> {
         }
         let mut b = DMatrix::zeros(nf, k);
         for s in 0..nf {
-            let hs = theta_steps[s];
+            let hs = theta_step(s, theta_floors[s]);
             for a in 0..k {
+                if theta_floors[s] < 1.0 {
+                    let r = resolve_floored_step(theta_floors[s], |fl, tight| {
+                        mixed(s, a, theta_step(s, fl), tight)
+                    });
+                    if let Some(v) = r.map(|r| r.value).filter(|v| v.is_finite()) {
+                        b[(s, a)] = v;
+                        continue;
+                    }
+                }
                 let h = level_steps[reads[a].level];
                 b[(s, a)] = (at(&[(s, hs)], &[(a, h)])
                     - at(&[(s, hs)], &[(a, -h)])
@@ -3995,10 +4109,7 @@ impl ProfileCtx<'_> {
         };
         // `x_hat` carries `β̂` in the level coordinates, which `hold` keeps fixed.
         let at = |x: &[f64]| 2.0 * self.resolve(i, &unpack_params(x, hold), warm).nll;
-        let tight = |x: &[f64]| {
-            let s = tight_ctx.resolve(i, &unpack_params(x, hold), warm);
-            s.resolved.then_some(2.0 * s.nll)
-        };
+        let tight = |x: &[f64]| tight_ctx.resolved_term(i, &unpack_params(x, hold), warm);
         // One subject's stencil inside the population's step: no progress lines of its own.
         let quiet = FitOptions { verbose: false, ..self.options.clone() };
         match fd_ofv_hessian_gated(

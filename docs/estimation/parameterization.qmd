@@ -39,6 +39,7 @@ adding IOV or mixture parameters never shifts an existing index.
 | Sigma | $\log \sigma_k$ | |
 | Omega (IOV) | same as BSV Omega | Only when the model has an `[iov]` block |
 | Mixture overrides | $\log$ of the class Cholesky diagonal / $\log$ class $\sigma$ | Only per-class Ω/Σ overrides are packed (#977) |
+| `block_sigma` correlations | $\operatorname{atanh} \rho$ (Fisher z) | Packed last (#847) |
 
 For a two-eta diagonal model with two thetas and one sigma:
 
@@ -577,7 +578,8 @@ It is not purely internal; it shows up in several user-visible places.
   from it by the delta method. See [Output Files](../output.qmd).
 - **SIR.** The proposal, the resamples, and the retained
   `sir_resamples_packed` pool are all in packed space; SIR's bound-collapse
-  diagnostics are phrased in it too. See [SIR](sir.qmd).
+  diagnostics are phrased in it too. See [SIR](sir.qmd) and
+  [Column descriptors](#column-descriptors) for reading the pool.
 - **Simulation with uncertainty.** Asymptotic draws are MVN **in packed
   space**, which is what keeps every draw a valid parameter set. See
   [Simulation](../api/simulation.qmd#uncertainty-distribution).
@@ -589,6 +591,46 @@ It is not purely internal; it shows up in several user-visible places.
 - **Gradients.** The analytic outer gradient is assembled directly in packed
   coordinates (including the $\times L_{ii}$ chain factor on the log-Cholesky
   diagonal), which is what analytic-vs-finite-difference parity tests compare.
+
+## Column descriptors {#column-descriptors}
+
+`coordinate_columns(params)` lists one descriptor per packed coordinate, in
+pack order: its `name` (as `coordinate_names` spells it), its `block` and its
+`packing`. SIR attaches the list to its kept draws as
+`FitResult.sir_resamples_columns`, written to `.fitrx` as
+`sir.resamples_columns` next to `sir.resamples_packed`, so a reader of the pool
+never rebuilds the packing rule from the model file (#1863). A bundle written
+before #1863 has no `sir.resamples_columns` and loads with `None`.
+
+| `block` | Column |
+|---|---|
+| `theta` | a θ |
+| `omega` | a BSV Ω Cholesky entry |
+| `sigma` | a σ (SD scale) |
+| `kappa` | an IOV Ω Cholesky entry |
+| `mixture` | a `[mixture]` class Ω or σ override |
+| `sigma_offdiag` | a `block_sigma` correlation |
+
+| `packing` | Value of packed $x$ | Used by |
+|---|---|---|
+| `log` | $\exp(x)$ | θ with `theta_lower` $\ge 0$, σ, a mixture σ override |
+| `identity` | $x$ | θ with a negative `theta_lower` |
+| `log_chol_diag` | $L_{ii} = \exp(x)$ | Ω / κ diagonal, a mixture Ω override |
+| `chol_offdiag` | $L_{ij} = x$ | Ω / κ off-diagonal |
+| `fisher_z` | $\rho = \tanh(x)$ | `block_sigma` correlation |
+
+`PackingKind::unpack` applies the table. A Cholesky column gives an entry of
+$L$, not of Ω: rebuild $\Omega = L L^\top$ from the block's columns. For a
+diagonal Ω, and a mixture Ω override, the variance is $L_{ii}^2$. A
+logit-probability θ is packed like any θ, `log` or `identity` by its lower bound;
+only SIR's proposal is drawn on the logit scale.
+
+The SIR intervals take the 2.5th and 97.5th order statistics of each
+back-transformed column, so mapping a column through its `packing` (and
+squaring a diagonal-Ω column) reproduces `sir_ci_theta`, `sir_ci_omega`,
+`sir_ci_sigma` and `sir_ci_kappa` exactly. Assuming every θ column is `log`
+does not: with `theta ADD_CL(0.0, -0.1, 0.1)` the column is `identity`, and
+`exp` of it is wrong.
 
 ## Consequences worth knowing
 

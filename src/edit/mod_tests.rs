@@ -1627,6 +1627,42 @@ fn seed_inits_fills_a_multi_line_block_omega() {
     assert!(!text.render().contains("0.006"), "{}", text.render());
 }
 
+#[test]
+fn a_rewritten_line_keeps_its_end_of_line_comment() {
+    // #3229: `set_span` kept a line's indentation but dropped its trailing
+    // comment, so every rewrite (here, `SeedInits` over `[parameters]`)
+    // silently deleted the author's annotation. Both markers, with the
+    // author's spacing before them.
+    let src = BASE
+        .replace("theta TVCL(0.2, 0.001, 10.0)", "theta TVCL(0.2, 0.001, 10.0)   # clearance")
+        .replace("omega ETA_V  ~ 0.04", "omega ETA_V  ~ 0.04 // volume IIV");
+    let fit = fit_with(&["TVCL"], &[0.35], &["ETA_V"], &[0.11], &[], &[]);
+    let mut text = ModelText::parse(&src).unwrap();
+    apply(&mut text, ModelEdit::SeedInits(&fit));
+    let out = text.render();
+    assert!(out.contains("  theta TVCL(0.35, 0.001, 10.0)   # clearance\n"), "{out}");
+    assert!(out.contains("  omega ETA_V  ~ 0.11 // volume IIV\n"), "{out}");
+
+    // A `[covariate_model]` line through the same primitive, and a CRLF file:
+    // the comment goes before the terminator, not after it.
+    let src = "[parameters]\r\n  theta TVCL(1, 0, 10)\r\n[covariate_model]\r\n  CL ~ WT \
+               power(center = 70)  # allometry\r\n";
+    let mut text = ModelText::parse(src).unwrap();
+    let (span, _) = text.logical_lines("covariate_model").remove(0);
+    let stale = text.set_span(&span, "CL ~ WT power(center = 70) => B_WT(0.75)");
+    assert!(stale.is_empty());
+    assert!(
+        text.render().ends_with("  CL ~ WT power(center = 70) => B_WT(0.75)  # allometry\r\n"),
+        "{:?}",
+        text.render()
+    );
+    // A marker inside a quoted value is content, not a comment to carry.
+    let src = "[data]\n  path = \"s3://bucket/a.csv\"\n";
+    let mut text = ModelText::parse(src).unwrap();
+    text.set_code(1, "path = \"b.csv\"");
+    assert_eq!(text.render(), "[data]\n  path = \"b.csv\"\n");
+}
+
 // ── Number formatting ──────────────────────────────────────────────────────
 
 #[test]
@@ -2520,4 +2556,58 @@ fn dropping_a_random_effect_off_a_modeled_duration_keeps_the_duration() {
     apply(&mut text, ModelEdit::DropIiv { param: "D1".into() });
     let indiv = text.block_lines("individual_parameters");
     assert!(indiv.contains(&"D1 = TVX".to_string()), "{indiv:?}");
+}
+
+// ── [eta_shape] (#1721 review) ─────────────────────────────────────────────
+
+const SHAPED: &str = "[parameters]
+  theta TVCL(0.2, 0.001, 10.0)
+  theta TVV(10.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V  ~ 0.04
+  sigma PROP_ERR ~ 0.02
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV  * exp(ETA_V)
+
+[eta_shape]
+  ETA_CL ~ boxcox()
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+";
+
+/// Dropping a shaped ETA removes its `[eta_shape]` line with its omega, and the edited
+/// model parses. Dies under: the shape line left behind ("not a declared ETA"), or kept
+/// alive as a reader so the omega stays.
+#[test]
+fn drop_iiv_takes_the_eta_shape_line_with_it() {
+    let mut text = ModelText::parse(SHAPED).unwrap();
+    apply(&mut text, ModelEdit::DropIiv { param: "CL".into() });
+    let out = text.render();
+    assert!(!out.contains("ETA_CL"), "{out}");
+    crate::parser::model_parser::parse_model_string(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
+}
+
+/// `SeedInits` carries an auto-declared shape θ over: the `[eta_shape]` line names it and
+/// `[parameters]` declares it at the fitted value, so a warm start does not restart λ at
+/// 0.01. Dies under: the auto-declared θ skipped.
+#[test]
+fn seed_inits_carries_an_auto_declared_shape_theta() {
+    let fit = fit_with(&["TVCL", "LAMBDA_ETA_CL"], &[0.3, -0.42], &["ETA_CL"], &[0.1], &[], &[]);
+    let mut text = ModelText::parse(SHAPED).unwrap();
+    apply(&mut text, ModelEdit::SeedInits(&fit));
+    assert!(text.block_lines("eta_shape").contains(&"ETA_CL ~ boxcox(LAMBDA_ETA_CL)".to_string()));
+    assert!(
+        text.block_lines("parameters").contains(&"theta LAMBDA_ETA_CL(-0.42, -3, 3)".to_string()),
+        "{:?}",
+        text.block_lines("parameters")
+    );
+    let m = crate::parser::model_parser::parse_model_string(&text.render()).unwrap();
+    let k = m.theta_names.iter().position(|n| n == "LAMBDA_ETA_CL").unwrap();
+    assert_eq!(m.default_params.theta[k], -0.42);
 }

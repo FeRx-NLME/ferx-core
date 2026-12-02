@@ -252,7 +252,7 @@ On *analytical* (closed-form 1-/2-/3-cpt) models, **IIV-on-residual-error** (`ii
 
 #### Output scaling {#analytic-scope-output-scaling}
 
-An η-dependent expression `obs_scale` is fully analytic on both loops (since #486): on *analytical* models the inner EBE gradient applies the η-block of the outer's scale quotient rule; on *ODE* models the same quotient is applied on the static walk and on the event-driven walk (**time-varying covariates and/or the `TIME` built-in**) — the divisor is subject-static (production evaluates it at the subject covariate snapshot), so the non-IOV event-driven walk applies one subject-static jet since #486 — and the IOV ODE walk evaluates one scale jet per occasion group so IOV + time-varying covariates (and `TIME`) remains analytic since #590 (combined with LTBS too: the walk applies the scale quotient before the `ln`). A **constant** `ScalarScale` output divisor (`f/k`) is analytic under IOV on **both** engines since #486 — the trivial covariate/η/κ-independent case of the same quotient: on *analytical* (closed-form) models it divides the final jet uniformly, and on *ODE* models the in-walk readout already divides `p/k` over the stacked dual.
+An η-dependent expression `obs_scale` is fully analytic on both loops (since #486): on *analytical* models the inner EBE gradient applies the η-block of the outer's scale quotient rule; on *ODE* models the same quotient is applied on the static walk and on the event-driven walk (**time-varying covariates and/or the `TIME` built-in**) — since #3248 each observation's divisor at its own record's covariates and `TIME`, as production evaluates it — and the IOV ODE walk does the same under each occasion's κ, so IOV + time-varying covariates (and `TIME`) remains analytic since #590 (combined with LTBS too: the walk applies the scale quotient before the `ln`). A **constant** `ScalarScale` output divisor (`f/k`) is analytic under IOV on **both** engines since #486 — the trivial covariate/η/κ-independent case of the same quotient: on *analytical* (closed-form) models it divides the final jet uniformly, and on *ODE* models the in-walk readout already divides `p/k` over the stacked dual.
 
 ### Analytic scope: dose events {#analytic-scope-dose-events}
 
@@ -290,8 +290,8 @@ endpoints — drug-driven hazards and generators and IOV included — and a `[mi
 gradient under IOV or a block Ω are exact too; they used to be differenced on every loop. On a
 joint PK-TTE model the ODE-accumulated hazard term is exact for every subject the dual walks
 serve — a steady-state dose, a lag, a modeled dose or a `TIME`-reading `$PK` included: the
-hazard solve then takes the event-driven walk, one disposition snapshot (`$PK` at `TIME = 0`)
-with every dose quantity read at its own record, as production's single-pass hazard solve does.
+hazard solve then takes the event-driven walk, with `$PK` read per record (#1920) and every dose
+quantity at its own record, as production's hazard solve does.
 An SDE `[diffusion]` model is exact on every route too, a modeled `RATE`/`D` dose and a
 rate-defined infusion under an estimated `F` included: the filter's moving window end carries its
 derivatives through the mean solve and the covariance quadrature.
@@ -306,7 +306,7 @@ An `input_rate` forcing combined with an SDE `[diffusion]` block is not a fallba
 
 The objective's $H = \partial f / \partial \eta$ comes from an exact Jacobian wherever one serves the model. Otherwise, under `gradient = fd` or for a model the recorders decline, it is a central difference. Integration error reaches that difference as error divided by the step, and from there the determinant term, so it raises the objective at an unchanged mode and residuals.
 
-So on a model with an integrator, $H$ is differenced with a step of `1e-3` per unit of $1 + |\eta|$, at no looser than `ode_reltol = 1e-8` / `ode_abstol = 1e-10`, with a step budget 32 times `ode_max_steps`. A closed form keeps a step of `1e-6`. Predictions and the EBE search stay at the fit's tolerance, so a fit's cost barely moves: $H$ is built once per subject per objective, not per inner step. This pass runs on a fit already that tight too, at the fit's own tolerances. If it gives a non-finite $H$, leaves a segment unfinished, or force-accepts a step at the minimum step size, it is redone at the fit's own settings with the same step, and `W_FD_JACOBIAN_NOT_TIGHTENED` reports how many subjects that happened to at the final estimates, counting every class that contributes to a `[mixture]` subject. A redo earlier in the fit is not reported, since the OFV does not read that $H$.
+So on a model with an integrator, $H$ is differenced with a step of `1e-3` per unit of $1 + |\eta|$, at no looser than `ode_reltol = 1e-8` / `ode_abstol = 1e-10`, with a step budget 32 times `ode_max_steps`. A closed form keeps a step of `1e-6`. Predictions and the EBE search stay at the fit's tolerance, so a fit's cost barely moves: $H$ is built once per subject per objective, not per inner step. This pass runs on a fit already that tight too, at the fit's own tolerances. If it gives a non-finite $H$, leaves a segment unfinished, or force-accepts a step at the minimum step size, it is redone at the fit's own settings with the same step, and `W_FD_JACOBIAN_NOT_TIGHTENED` reports how many subjects that happened to at the final estimates, counting every class that contributes to a `[mixture]` subject. A redo earlier in the fit is not reported, since the OFV does not read that $H$. A subject with no Gaussian rows (doses only, or count, TTE or categorical rows only) has an $H$ with no rows: it takes no pass and is never counted (#3245).
 
 Measured on an 8-state neutropenia model with an `if` in `[odes]`, 5112 subjects, FOCEI, `maxiter = 0`, macOS arm64 ([#2701](https://github.com/FeRx-NLME/ferx-core/issues/2701)). The analytic route scores the same model at −5732.82, and NONMEM 7.5.1 at −5790.14 with its own EBE modes:
 
@@ -428,7 +428,7 @@ A larger `reconverge_gradient_interval` trades that accuracy back for speed: rec
 
 #### The step of a small θ {#small-theta-fd-step}
 
-A small identity-packed θ (declared at $0 < |\theta_0| < 1$) is stepped relative to $|\theta_0|$ ([#2187](https://github.com/FeRx-NLME/ferx-core/issues/2187)). That is the right step when the objective's sensitivity scales as $1/\theta_0$, e.g. a volume written `TVV/k`. It is the wrong step when the sensitivity is O(1), e.g. a covariate exponent declared near 0: the probes move too little for their re-solves to follow, so they stop inside the inner tolerance and the difference is that of a part-reconverged objective. Which case a coordinate is in cannot be read off the model, so ferx measures it ([#2406](https://github.com/FeRx-NLME/ferx-core/issues/2406)). It re-solves that coordinate's probes a second time, at a hundredth of the tolerance, and keeps the step only when the two differences agree to $10^{-5}$ relative and the difference's numerator clears about $\sqrt{\varepsilon}\,|f|$. That is the noise floor of a re-solved objective: the inner solve resolves η only to about $\sqrt{\varepsilon}$, while the marginal's $\log\det H$ term reads that η error at first order. Below it a re-solve can stop where the first one did, and the two differences agree because neither measured anything. Otherwise the step grows ×10, at most to the step a θ declared at 1 takes, and the tighter difference is used. Growth stops early once the tighter difference moves, from one step to the next, by more than a hundred times the two steps' disagreements between the two tolerances. Such a move is the larger step's own truncation error, not resolution, so the smaller step's difference is kept. A re-solve that falls back to Nelder–Mead or does not converge counts as a disagreement. When that happens at every step, nothing was measured, and the first step's difference is kept. A step whose probe goes missing, e.g. one through `V ≤ 0`, keeps what the smaller steps measured. On the first 8 subjects of `data/two_cpt_oral_cov.csv`, with an exponent `BETA` on CRCL added to `examples/two_cpt_oral_cov.ferx` and declared at $10^{-4}$, the reconverged gradient's relative error in `BETA` falls from $2.8 \times 10^{-3}$ to $5.8 \times 10^{-9}$, at 20 re-solves of the population instead of 2. A `TVV/k` volume is accepted at its first step. At its stationary point (the estimate), its gradient is too small for either test to pass, and growth stops on the truncation test at the second step. It keeps the first step's difference, as close to the exact gradient as the ungated step. Without that stop the step grew until truncation made the difference pass: 2550× worse on a scaled-volume fixture. Every other coordinate is stepped exactly as before. The covariance step's finite-difference R-matrix runs the same test on each such θ's diagonal entry, re-solving at a hundredth of `cov_inner_tol`, and takes the pairs that θ enters at the grown step. On the same model at its estimate with `BETA` declared at $10^{-4}$, the finite-difference SE(`BETA`) is $4 \times 10^{-5}$ relative from the analytic R-matrix's, where it was 96% off. Since [#2678](https://github.com/FeRx-NLME/ferx-core/issues/2678) the same gate also serves the reconverged finite-difference score of an AGQ or Laplace subject the adjoint declines, and the profiled covariance step's structural stencils, the population's and a declined subject's own. The level blocks' θ steps (`Bᵢ`) are not gated yet. An AGQ or Laplace subject's score is declined, as before, only when a probe at the coordinate's first step goes missing: one that goes missing at a larger step keeps what the smaller steps measured.
+A small identity-packed θ (declared at $0 < |\theta_0| < 1$) is stepped relative to $|\theta_0|$ ([#2187](https://github.com/FeRx-NLME/ferx-core/issues/2187)). That is the right step when the objective's sensitivity scales as $1/\theta_0$, e.g. a volume written `TVV/k`. It is the wrong step when the sensitivity is O(1), e.g. a covariate exponent declared near 0: the probes move too little for their re-solves to follow, so they stop inside the inner tolerance and the difference is that of a part-reconverged objective. Which case a coordinate is in cannot be read off the model, so ferx measures it ([#2406](https://github.com/FeRx-NLME/ferx-core/issues/2406)). It re-solves that coordinate's probes a second time, at a hundredth of the tolerance, and keeps the step only when the two differences agree to $10^{-5}$ relative and the difference's numerator clears about $\sqrt{\varepsilon}\,|f|$. That is the noise floor of a re-solved objective: the inner solve resolves η only to about $\sqrt{\varepsilon}$, while the marginal's $\log\det H$ term reads that η error at first order. Below it a re-solve can stop where the first one did, and the two differences agree because neither measured anything. Otherwise the step grows ×10, at most to the step a θ declared at 1 takes, and the tighter difference is used. Growth stops early once the tighter difference moves, from one step to the next, by more than a hundred times the two steps' disagreements between the two tolerances. Such a move is the larger step's own truncation error, not resolution, so the smaller step's difference is kept. A re-solve that falls back to Nelder–Mead or does not converge counts as a disagreement. When that happens at every step, nothing was measured, and the first step's difference is kept. A step whose probe goes missing, e.g. one through `V ≤ 0`, keeps what the smaller steps measured. On the first 8 subjects of `data/two_cpt_oral_cov.csv`, with an exponent `BETA` on CRCL added to `examples/two_cpt_oral_cov.ferx` and declared at $10^{-4}$, the reconverged gradient's relative error in `BETA` falls from $2.8 \times 10^{-3}$ to $5.8 \times 10^{-9}$, at 20 re-solves of the population instead of 2. A `TVV/k` volume is accepted at its first step. At its stationary point (the estimate), its gradient is too small for either test to pass, and growth stops on the truncation test at the second step. It keeps the first step's difference, as close to the exact gradient as the ungated step. Without that stop the step grew until truncation made the difference pass: 2550× worse on a scaled-volume fixture. Every other coordinate is stepped exactly as before. The covariance step's finite-difference R-matrix runs the same test on each such θ's diagonal entry, re-solving at a hundredth of `cov_inner_tol`, and takes the pairs that θ enters at the grown step. On the same model at its estimate with `BETA` declared at $10^{-4}$, the finite-difference SE(`BETA`) is $4 \times 10^{-5}$ relative from the analytic R-matrix's, where it was 96% off. Since [#2678](https://github.com/FeRx-NLME/ferx-core/issues/2678) the same gate also serves the reconverged finite-difference score of an AGQ or Laplace subject the adjoint declines, and the profiled covariance step's structural stencils, the population's and a declined subject's own. Since [#3096](https://github.com/FeRx-NLME/ferx-core/issues/3096) it also serves the profiled level blocks' θ steps (`Bᵢ`) and a `[mixture]` model's `gradient = fd` outer gradient, whose cold re-solves were 46% off on a covariate exponent declared at $10^{-6}$. An AGQ or Laplace subject's score is declined, as before, only when a probe at the coordinate's first step goes missing, or when its difference overflows ([#3097](https://github.com/FeRx-NLME/ferx-core/issues/3097)): one that goes missing at a larger step keeps what the smaller steps measured.
 
 ## FOCE vs FOCEI
 
@@ -1040,7 +1040,11 @@ loop and the outer loop of a fit with a
 both objectives are the profiled one, the levels solved at the point: the start's is what
 `maxiter = 0` reports, plus any covariate-network penalty. On the profile tests' MBMA fixture with `inner_maxiter = 2`, the guard
 rejects the start (OFV 26.47) and the run ends at 66.02, which is now reported not
-converged. `gn` and `gn_hybrid` (including its FOCE-I polish) do not run the check.
+converged. `gn` and `gn_hybrid` need no check: a trust-region step is kept only when it
+lowers the objective, the FOCE-I polish only when it ends below the GN result, and a start
+probe only when it beats the start, all on the penalized objective. On `two_cpt_oral_cov`
+with `inner_maxiter = 2` the polish found no feasible evaluation and scored the GN endpoint
+at 166.42, above the start's −740.45, so it was discarded (#2519).
 
 On that transit fit, `max_unconverged_frac = 0.3` lets the optimizer rank the start: the
 same L-BFGS fit then stays at OFV −228.8107 (macOS), reported with `W_STALLED_AT_INIT`,
@@ -1062,6 +1066,54 @@ The start is left unscored, and not compared, when it fails at `inner_maxiter` o
 more (a re-score would repeat the same solve), when the re-score fails as well, and in an
 evaluation-only fit. The unprofiled loop never needs this: an inner loop that runs out of
 iterations still scores, and the guard rejects the start as above.
+
+### When Ω converges next to singular {#lower-optimum-probe}
+
+A fit can converge to a genuine local minimum while a lower one exists at a different
+*population* mode, for example with the inter-individual variability carried by a different
+parameter. The EBE checks of [the final inner loop](#final-inner-loop) cannot see this,
+because the EBEs are not what moved. The one sign ferx reads is an estimated Ω correlation
+at the edge of the positive-definite cone: when a converged single-start `foce`, `focei`,
+`laplace`, `gn` or `gn_hybrid` fit ends with an estimated (not fixed, not structural)
+correlation at `|ρ| ≥ 0.99`, ferx **refits once** from the fit's own θ and σ with the model's
+initial Ω, without the covariance step
+([#3366](https://github.com/FeRx-NLME/ferx-core/issues/3366)). When that refit reaches an OFV
+more than 0.5 below the reported one, the fit carries `W_LOWER_OPTIMUM_FOUND` and its status
+reads `CONVERGED WITH ISSUES`. The message gives the refit's OFV and every estimate a restart
+needs (θ, the whole Ω, Ω_IOV, σ and residual correlations), and the warning's `details` carry
+the same values as JSON (`refit.theta`, `refit.omega`, `refit.sigma`, …). The reported
+estimates are not replaced and `converged` is not changed: the message is for you to refit
+from those values, or with `n_starts > 1`, and compare. A refit within 0.5, or one that
+fails, is noted at `Info` as `W_LOWER_OPTIMUM_NOT_FOUND` (same code, `lower_optimum_probe`),
+so a run says that it checked; the status is unchanged. Under a covariate-network penalty (`nn_l2` / `nn_smooth`) the two fits
+are compared on the penalized objective they both minimised, as multi-start ranks its starts. The 0.5 sits above the 0.33 OFV that `bobyqa` starts on one optimum
+were measured apart, so a derivative-free stop short of the same optimum does not warn.
+
+A multi-start fit (`n_starts > 1`), a method chain and a `[mixture]` model are not probed:
+the first already compares starts, the probe would restart only the chain's last stage, and
+the restart does not carry a mixture's per-class Ω. The refit's cost,
+one more fit without the covariance step, is paid only when the trigger fires, and is not
+counted in the reported wall time. It can exceed the fit's own: on the synthetic fixture of
+`tests/lower_optimum_probe.rs` the fit takes 0.8 s and the refit 5.4 s (macOS arm64, one
+thread), and on the melphalan model below 1.1 s and 0.4 s.
+
+The probe is a single restart, not a search, and on a flat objective its outcome can depend
+on the platform: on that fixture the refit lands 3.15 below the fit on macOS arm64 (a
+warning) and 0.08 below it on Linux arm64 (a note). A clean note is not proof that no lower
+optimum exists.
+
+On a melphalan two-compartment ODE model (68 subjects, 221 observations, block Ω on CL, V
+and V2; macOS arm64):
+
+| Run | OFV | ω²(V) | ω²(V2) |
+|---|---|---|---|
+| ferx from the model's initial values | 2686.6707 | 0.185 | 0.423 |
+| the probe's refit | 2685.9107 | 0.357 | 0.187 |
+| NONMEM 7 FOCEI, stopped at its evaluation limit | 2686.2386 | 0.360 | 0.183 |
+
+The first run converges with ρ(η_CL, η_V) = 0.999 and the variability on V2, and now warns;
+the refit carries it on V, with ρ ≈ 0.86. ferx scores NONMEM's final estimates at 2686.2388,
+so the three runs share one objective: NONMEM was on its way into the lower basin.
 
 ## Warm Starting
 

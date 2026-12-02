@@ -214,11 +214,15 @@ pub fn compute_npde_npd_diag(
     // θ against the model's layout (#1615): the reference distribution is simulated
     // from it, and a θ read past its end is `0.0`.
     crate::api::check_theta_length(model, &params.theta)?;
-    // …and Ω / σ / Ω_IOV (#1764): a mis-sized block panicked in the draw. An absent
+    // …and Ω / σ / Ω_IOV (#1764): a mis-sized block panicked in the draw; and the σ
+    // correlations (#1838), whose index past σ scored every npd `NaN`. An absent
     // Ω_IOV is not checked: it falls back to κ = 0, as documented above.
-    let [omega, sigma, omega_iov] = crate::api::ParamBlock::all_of(params);
-    let blocks =
-        if params.omega_iov.is_some() { vec![omega, sigma, omega_iov] } else { vec![omega, sigma] };
+    let [omega, sigma, omega_iov, correlations] = crate::api::ParamBlock::all_of(params);
+    let blocks = if params.omega_iov.is_some() {
+        vec![omega, sigma, omega_iov, correlations]
+    } else {
+        vec![omega, sigma, correlations]
+    };
     crate::api::check_param_shape(model, &blocks)?;
     if let Some(omega_iov) = &params.omega_iov {
         crate::stats::nested_levels::check_cross_level_omega_iov(model, &omega_iov.matrix)?;
