@@ -599,7 +599,8 @@ their expressions are rewritten; a key's metadata (`family = exponential`, `stat
 left as written, whatever word it spells.
 
 A placeholder **stays** when anything else reads it: `iiv_on_ruv = NAME`, a `[mixture]` per-class
-override, `frem_predictions`, `[eta_shape]`, or a second line of `[parameters]` that mentions it.
+override, `frem_predictions`, `[eta_shape]`, a second line of `[parameters]` that mentions it, or
+a `prior(...)` on its own line (refused, as a prior on any fixed parameter is).
 No η is removed when that would leave the model with no η, since `saem`, `imp`, `impmap` and
 `bayes` refuse a model without one, and no κ when that would leave the model with no κ. (A nested
 `level` whose only κ goes is left with none, which is allowed.) A placeholder that stays behaves as

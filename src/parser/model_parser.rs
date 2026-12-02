@@ -18786,7 +18786,8 @@ fn expression_start(ty: &str, line: &str) -> usize {
 /// deleted spellings the model that results is the one written without the placeholder.
 ///
 /// A placeholder goes only if its declaration is its single mention in `[parameters]` and its
-/// other mentions all sit in [`ZERO_ETA_EXPRESSION_BLOCKS`]; a block goes whole or not at all.
+/// other mentions all sit in [`ZERO_ETA_EXPRESSION_BLOCKS`], and it carries no `prior(...)`; a
+/// block goes whole or not at all.
 /// No η goes when it would leave no η (SAEM, IMP, IMPMAP and Bayes refuse a model with none),
 /// and no κ when it would leave no κ.
 /// Returns the one `W_ZERO_FIX_ETA_DROPPED` note, or nothing.
@@ -18806,7 +18807,8 @@ fn apply_zero_fix_etas(
     if !lines.iter().any(fixed_variance) {
         return Vec::new();
     }
-    let Ok((_, omegas, blocks, _, _, _, kappas, ..)) = parse_parameters(lines, level_bindings)
+    let Ok((_, omegas, blocks, _, _, _, kappas, _, _, _, priors)) =
+        parse_parameters(lines, level_bindings)
     else {
         return Vec::new();
     };
@@ -18822,7 +18824,10 @@ fn apply_zero_fix_etas(
         let elsewhere = |(ty, ls): (&String, &Vec<String>)| {
             expression_block(ty) || !ls.iter().any(|l| w.is_match(l))
         };
+        // A `prior(...)` tail is a directive the prior checks must see (a prior on a fixed
+        // parameter is refused), so a placeholder that carries one stays.
         declared_once
+            && !priors.iter().any(|p| p.name == *name)
             && extracted.unnamed.iter().filter(|(ty, _)| *ty != "parameters").all(elsewhere)
             && !extracted
                 .named
