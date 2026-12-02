@@ -23,6 +23,7 @@
 //! Tier 1. `fit()` is called, but only on inputs it refuses before its first iteration.
 
 use super::*;
+use crate::diagnostics::EngineError;
 use crate::parser::model_parser::{parse_full_model, parse_model_string};
 use crate::types::{DoseEvent, FitOptions, Population, RateMode, Subject};
 use std::collections::HashMap;
@@ -81,8 +82,19 @@ fn unroutable() -> (CompiledModel, Population) {
 /// What `fit()` says about this input — the reference every other entry point is held to.
 fn fit_err(model: &CompiledModel, pop: &Population, params: &ModelParameters) -> String {
     match fit(model, pop, params, &FitOptions::default()) {
-        Err(e) => e.to_string(),
+        Err(e) => refusal_text(&e),
         Ok(_) => panic!("fixture is supposed to be refused by fit()"),
+    }
+}
+
+/// A `fit()` error's text without the data-reader warnings it lists after the refusal
+/// (#3209): the other entry points carry none, so their text is compared with this.
+fn refusal_text(e: &EngineError) -> String {
+    let shown = e.to_string();
+    let tail: String = e.warnings().iter().map(|w| format!("\nWarning: {w}")).collect();
+    match shown.strip_suffix(&tail) {
+        Some(head) => head.to_string(),
+        None => panic!("the reader warnings close the text: {shown}"),
     }
 }
 
@@ -451,7 +463,7 @@ fn fit_refusals_carry_the_code_predict_carries() {
             Ok(out) => panic!("{}: predict accepted, {} rows", f.name, out.results.len()),
         };
         assert_eq!(got.code(), f.code, "{}: fit()'s code", f.name);
-        assert_eq!(got.to_string(), predicted.to_string(), "{}: text", f.name);
+        assert_eq!(refusal_text(&got), predicted.to_string(), "{}: text", f.name);
         assert_eq!(got.block(), predicted.block(), "{}: block", f.name);
         assert_eq!(got.suggestion(), predicted.suggestion(), "{}: suggestion", f.name);
     }

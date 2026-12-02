@@ -1036,8 +1036,9 @@ fn read_nonmem_csv_impl(
     if !filter_absent_cols.is_empty() {
         population_warnings.push(format!(
             "W_FILTER_COLUMN_ABSENT: data-selection filter references column(s) not found in the \
-             data: {}. These conditions never match, so no rows are excluded for them — check for \
-             a typo in the column name. Available columns: {}.",
+             data: {}. These conditions never match: an `ignore` on them excludes no row, an \
+             `accept` on them excludes every row — check for a typo in the column name. \
+             Available columns: {}.",
             filter_absent_cols.join(", "),
             headers.join(", ")
         ));
