@@ -32,7 +32,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
-pub const FORMAT_VERSION: &str = "2";
+pub const FORMAT_VERSION: &str = "3";
 
 // Serde helpers for non-finite floats (non-finite -> JSON `null`, `null` ->
 // `NaN`) live in the shared `crate::io::serde_nan` module; fields reference them
@@ -4205,6 +4205,12 @@ mod tests {
         assert!(row.values[0].is_nan(), "{:?}", row.values);
         assert_eq!(row.values[1], 41.0);
         assert_eq!(back.theta, fit.theta);
+
+        // #3369: another schema version is refused with its own message, not read.
+        let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        v["schema_version"] = 1.into();
+        let err = FitResult::from_json_str(&v.to_string()).unwrap_err().to_string();
+        assert!(err.contains("unsupported fit JSON schema_version 1; expected 2"), "{err}");
     }
 
     #[test]
@@ -6370,7 +6376,7 @@ mod tests {
         let p = dummy_population(&["S1", "S2"], 3);
         save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
         let loaded = load_fit(&path).unwrap();
-        assert_eq!(loaded.manifest.format_version, "2");
+        assert_eq!(loaded.manifest.format_version, "3");
         assert_eq!(loaded.manifest.ferx_version, "0.1.0");
         assert!(loaded.manifest.entries.contains(&"fit.json".to_string()));
     }
@@ -7265,7 +7271,7 @@ mod tests {
         });
         let err = load_fit(&v1).map(|_| ()).unwrap_err();
         assert!(matches!(&err, FitrxError::UnsupportedVersion(v) if v == "1"), "got {err:?}");
-        assert_eq!(err.to_string(), "unsupported .fitrx format_version \"1\"; expected \"2\"");
+        assert_eq!(err.to_string(), "unsupported .fitrx format_version \"1\"; expected \"3\"");
     }
 
     /// #2867: the per-start rows of a multi-start fit survive a save and load unchanged —

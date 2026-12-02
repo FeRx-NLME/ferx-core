@@ -193,7 +193,11 @@ per-subject records (`eta`, `ipred`, residuals, …), warnings, and provenance
 **Schema guarantees** (so consumers can pin against it):
 
 - A top-level `schema_version` integer. It is bumped only on a *breaking* change
-  (renamed/removed field, changed nesting); additive fields do not bump it.
+  (renamed/removed field, changed nesting, a new required field); additive
+  optional fields do not bump it. A reader refuses any other version: there is
+  no migration, so an older fit JSON has to be refitted. Version 2
+  ([#3369](https://github.com/FeRx-NLME/ferx-core/issues/3369)) added the
+  required `used` flag to each `covariate_table` row.
 - Matrices (`omega`, `covariance_matrix`, …) serialize as
   `{ "rows": r, "cols": c, "data": [..] }` with `data` in **row-major** order.
   Vectors (a subject's `eta`, …) serialize as flat JSON arrays.
@@ -206,7 +210,7 @@ per-subject records (`eta`, `ipred`, residuals, …), warnings, and provenance
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "converged": true,
   "method": "FoceI",
   "ofv": -280.36,

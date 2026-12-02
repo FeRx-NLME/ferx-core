@@ -9545,7 +9545,10 @@ impl FitResult {
     /// Bump on any breaking change to the JSON shape (renamed/removed fields,
     /// changed nesting). Additive fields do not require a bump. Agent/tool
     /// consumers pin on this via the top-level `schema_version` key.
-    pub const JSON_SCHEMA_VERSION: u32 = 1;
+    /// [`Self::from_json_str`] refuses any other version.
+    ///
+    /// 2 (#3369): `covariate_table` rows gained the required `used` flag.
+    pub const JSON_SCHEMA_VERSION: u32 = 2;
 
     /// Serialize this fit to a complete, agent-friendly `serde_json::Value`,
     /// with a top-level `schema_version` key injected alongside every field.
@@ -9581,10 +9584,19 @@ impl FitResult {
     /// `NaN` (an `Option<f64>` reads it as `None`). A plain
     /// `serde_json::from_str::<FitResult>` refuses such a file — any fit whose
     /// diagnostics came out undefined, e.g. `dw_statistic` when no subject has
-    /// two IWRES values. The `schema_version` and `status` keys are ignored (the status is
+    /// two IWRES values. A `schema_version` other than [`Self::JSON_SCHEMA_VERSION`] is
+    /// refused (there is no migration: refit); the `status` key is ignored (the status is
     /// recomputed from the fields by [`Self::status`]).
     pub fn from_json_str(text: &str) -> Result<FitResult, serde_json::Error> {
         let value: serde_json::Value = serde_json::from_str(text)?;
+        if let Some(v) = value.get("schema_version") {
+            if *v != Self::JSON_SCHEMA_VERSION {
+                return Err(serde::de::Error::custom(format!(
+                    "unsupported fit JSON schema_version {v}; expected {} (refit to read it)",
+                    Self::JSON_SCHEMA_VERSION
+                )));
+            }
+        }
         serde::Deserialize::deserialize(crate::io::serde_nan::NullAsNan(value))
     }
 }

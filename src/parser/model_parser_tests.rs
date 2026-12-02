@@ -37422,3 +37422,16 @@ fn has_structural_model_is_false_only_without_a_structural_model() {
     let err = parse_model_string(&emptied).expect_err("an empty [error_model] must not parse");
     assert!(err.contains("Missing [error_model]"), "refused for its error model: {err}");
 }
+
+/// #3369: the covariate table writes its own `USED` column, so a covariate of that
+/// name (any case) is refused; a name merely containing it is not.
+#[test]
+fn a_covariate_named_used_is_reserved() {
+    let block = |line: &str| parse_covariates_block(&[line.to_string()]);
+    for line in ["USED continuous", "used categorical"] {
+        let e = block(line).unwrap_err();
+        assert!(e.contains("is reserved") && e.contains("`USED` column"), "{line}: {e}");
+    }
+    let ok = block("USED_DOSE continuous").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ok[0].name, "USED_DOSE");
+}

@@ -156,7 +156,7 @@ lets `run_covariance` and `run_sir` repeat the fit's own covariance step and SIR
 
 ```json
 {
-  "format_version": "2",
+  "format_version": "3",
   "ferx_version": "0.1.0",
   "model_name": "warfarin",
   "created_at": "2026-05-15T18:06:56Z",
@@ -164,7 +164,7 @@ lets `run_covariance` and `run_sir` repeat the fit's own covariance step and SIR
 }
 ```
 
-- `format_version` — currently `"2"`. Loaders should refuse unknown values
+- `format_version` — currently `"3"`. Loaders should refuse unknown values
   rather than try to parse them. New keys may be added within a version;
   removals or semantic changes bump the version. See [Versioning](#versioning).
 - `created_at` — ISO-8601 UTC timestamp (seconds resolution).
@@ -704,11 +704,13 @@ Present only when the model declares a `[covariates]` block. One row per input r
 dose rows included, as in the `{model}-covtab.csv` a run writes, but with exact doubles.
 
 ```
-ID,TIME,EVID,WT,AGE,SEX
-1,0.0,1,70.5,,1.0
+ID,TIME,EVID,USED,WT,AGE,SEX
+1,0.0,1,1,70.5,,1.0
 ```
 
-The columns after `EVID` are the covariates in declaration order. A missing value is
+`USED` is `1` for a record the fit used and `0` for one `[data_selection]` removed,
+or whose subject it dropped ([#3369](https://github.com/FeRx-NLME/ferx-core/issues/3369)).
+The columns after `USED` are the covariates in declaration order. A missing value is
 an empty cell. `fit.json:covariate_types` gives each one's kind. On load the entry
 becomes `FitResult::covariate_table`.
 
@@ -766,6 +768,9 @@ There is no migration between versions. `load_fit` refuses any other
 `format_version` with `FitrxError::UnsupportedVersion`, before it reads anything else,
 so a bundle written by an older ferx has to be refitted. That includes one named by
 `[priors] from_fit`.
+
+Version `3` ([#3369](https://github.com/FeRx-NLME/ferx-core/issues/3369)) added the
+`USED` column to `covtab.csv`, after `EVID`.
 
 Version `2` ([#2695](https://github.com/FeRx-NLME/ferx-core/issues/2695)) added
 `predictions_discrete.csv`, `covtab.csv`, `trace.csv` and `interface_extras.json`, and
