@@ -124,7 +124,8 @@ Anchored against NONMEM 7.6.0 (ADVAN13) in `nonmem_anchor/trough_tie.ctl`.
   kappa reference would silently see `kappa = 0`. The parser rejects it (the same
   guard as a Form C ODE readout, issue #107); reference the occasion-dependent
   structural parameter (e.g. `CL`) instead. The baseline's *decay* over time does
-  use each observation's occasion-specific PK parameters on the IOV path.
+  use each observation's occasion κ on the IOV path, at the covariates and `TIME` of the
+  record that laid the baseline down.
 ### Resets and steady state
 
 - **System resets re-deposit the baseline.**
@@ -147,10 +148,10 @@ Anchored against NONMEM 7.6.0 (ADVAN13) in `nonmem_anchor/trough_tie.ctl`.
     that reads a covariate (`init(central) = BASE * V` with `V ~ WT`) restarts on the reset
     row's value, and its decay, so a covariate read only by the elimination (`CL ~ WT`) moves
     how fast the re-seeded baseline falls. An individual parameter that reads `TIME` is
-    evaluated at the reset row's written time. Two reset rows at one time: the later row's
-    values, as NONMEM's `$PK` at the later record wins. Under IOV the amount uses the
-    between-subject η only and the decay each observation's occasion parameters, as for the
-    first-record baseline. Anchored against NONMEM 7.6.0 (ADVAN1) in
+    evaluated at the reset row's written time. Two reset rows at one time (the first record's
+    included): the later row's values, as NONMEM's `$PK` at the later record wins. Under IOV
+    the amount uses the between-subject η only, and the decay each observation's occasion κ,
+    always at the lay-down row's covariates and `TIME`, never the observation's. Anchored against NONMEM 7.6.0 (ADVAN1) in
     `nonmem_anchor/param_time_reset_seed.ctl` (a re-seed reading `TIME`) and
     `nonmem_anchor/reset_init_cf_cov.ctl` (a weight read by the amount and the clearance,
     stepping at an `EVID = 4` reset: `|ΔOFV|` 3.5e-10, against 215 before #3304).
@@ -173,7 +174,7 @@ Anchored against NONMEM 7.6.0 (ADVAN13) in `nonmem_anchor/trough_tie.ctl`.
   on the time-varying-covariate walk, and the baseline **under IOV** (kappa) on
   both the closed-form and ODE engines. For an IOV baseline the amount `A₀` is
   driven by the between-subject (BSV) parameters while the decay kernel follows
-  each occasion's clearance, matching the `predict_iov` prediction. On ODE
+  each occasion's κ, matching the `predict_iov` prediction. On ODE
   `[odes]` models the same applies when the baseline is combined with a finite
   infusion, an estimated lagtime, a built-in input-rate forcing, steady-state
   dosing, a modeled-duration/rate dose, or an EVID 3/4 reset (production re-applies

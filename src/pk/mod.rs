@@ -715,32 +715,42 @@ pub fn add_analytical_init(
 /// `nonmem_anchor/param_time_reset_seed.ctl`) and `[odes] init(...)` re-seeds (#1133).
 ///
 /// Each lay-down reads its own record's `$PK` inputs (`sens::provider::init_origin_inputs`):
-/// the first record's subject-static covariates at `TIME = 0`, or the reset row's snapshot
-/// and written time (#3304, `nonmem_anchor/reset_init_cf_*.ctl`). That snapshot drives
-/// `A₀` and, unless `obs_decay_pk` gives per-observation params (IOV, #521 review), the decay
-/// kernel. `eta` is the BSV η under IOV.
+/// the first record's, or the reset row's snapshot and written time (#3304,
+/// `nonmem_anchor/reset_init_cf_cov.ctl`). Those inputs drive both `A₀` and its decay
+/// kernel. `eta` is the BSV η the amount reads. Under IOV, `iov = (occ_of, combined_for)`:
+/// observation `j` decays under its occasion `occ_of(j)`'s combined `[η, κ]` (#521 review),
+/// read at the same lay-down inputs — an observation's own covariates or `TIME` never
+/// replace them.
 fn add_analytical_init_with(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
-    obs_decay_pk: Option<&[PkParams]>, preds: &mut [f64],
+    iov: Option<(&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>)>, preds: &mut [f64],
 ) {
     use crate::sens::provider::{init_origin, init_origin_inputs};
     let t_first = crate::ode::predictions::subject_integration_start(subject);
     // Each origin's snapshot and amounts (one per init), once: index 0 the first record,
     // `1 + r` reset row `r`.
     let mut snaps: Vec<Option<(PkParams, Vec<f64>)>> = vec![None; subject.reset_times.len() + 1];
+    // Under IOV, each (origin, occasion)'s decay parameters, once.
+    let mut decays: std::collections::HashMap<(usize, u32), PkParams> =
+        std::collections::HashMap::new();
     for (i, &t) in subject.obs_times.iter().enumerate() {
         let (origin, row) = init_origin(subject, t_first, t);
         if t < origin {
             continue;
         }
-        let (pk, a0s) = snaps[row.map_or(0, |r| r + 1)].get_or_insert_with(|| {
-            let (cov, time) = init_origin_inputs(subject, row);
+        let k = row.map_or(0, |r| r + 1);
+        let (cov, time) = init_origin_inputs(subject, t_first, row);
+        let (pk, a0s) = snaps[k].get_or_insert_with(|| {
             let pk = (model.pk_param_fn)(theta, eta, cov, time);
             let a0s = model.analytical_init.iter().map(|x| (x.amount_fn)(theta, eta, cov, &pk));
             (pk, a0s.collect())
         });
-        let decay_pk = match obs_decay_pk {
-            Some(ps) => ps.get(i).unwrap_or(pk),
+        let decay_pk: &PkParams = match iov {
+            Some((occ_of, combined_for)) => {
+                decays.entry((k, occ_of(i))).or_insert_with_key(|&(_, occ)| {
+                    pk_params_at_time(model, theta, &combined_for(occ), cov, time)
+                })
+            }
             None => pk,
         };
         for (init, &a0) in model.analytical_init.iter().zip(a0s.iter()) {
@@ -1780,17 +1790,12 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
     };
 
     // Analytical initial amounts (#521), before scaling: `eta_bsv` drives the baseline
-    // amount, the per-occasion `obs_params` drive its decay (#521 review).
+    // amount, each observation's occasion κ its decay (#521 review), both at the lay-down
+    // record's inputs (#3304).
     if !model.analytical_init.is_empty() && model.ode_spec.is_none() {
-        // Each lay-down's amount at its own record (#3142, #3304).
-        add_analytical_init_with(
-            model,
-            subject,
-            theta,
-            eta_bsv,
-            Some(obs_params.as_slice()),
-            &mut preds,
-        );
+        let occ_of = |j: usize| obs_row_occasion(subject, j).unwrap_or(u32::MAX);
+        let iov: (&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>) = (&occ_of, &combined_for);
+        add_analytical_init_with(model, subject, theta, eta_bsv, Some(iov), &mut preds);
     }
 
     // `[scaling]` applied **per occasion** so a κ-dependent scale uses that occasion's κ.

@@ -5265,38 +5265,89 @@ fn closed_form_init_reseed_with_a_reset_covariate_step_matches_reconverged_fd() 
     }
 }
 
+/// #3304 review r1: under IOV the re-seed's decay reads the reset row's inputs too, with each
+/// observation's occasion κ. The reset row alone carries `WT = 140` (every observation reads 70),
+/// `CL ~ WT`, `CL` with a κ, and no dose after the reset, so every post-reset prediction is the
+/// re-seeded baseline alone: `C₀·exp(−CL·(t − 5)/V)` with `CL` at `WT = 140` and the
+/// observation's κ. Reading the observation row's snapshot instead (the r1 defect: its
+/// `obs_params`) gives `WT = 70`'s `CL`, 2.18× the prediction at `t = 12`; the value and the
+/// adjoint read the same snapshot, so the reconverged FD gradient matches too.
+#[test]
+fn closed_form_init_reseed_under_iov_decays_at_the_reset_row() {
+    let src = CF_INIT
+        .replace("  omega ETA_V ~ 0.06\n", "  omega ETA_V ~ 0.06\n  kappa KAPPA_CL ~ 0.03\n")
+        .replace("CL = TVCL * exp(ETA_CL)", "CL = TVCL * (WT / 70.0)^0.75 * exp(ETA_CL + KAPPA_CL)")
+        .replace("[error_model]", "[fit_options]\n  iov_column = OCC\n[error_model]");
+    let model = tight(parse_model_string(&src).unwrap());
+    assert_eq!(model.n_kappa, 1);
+    let times = [1.0, 4.0, 6.0, 8.0, 12.0, 16.0];
+    let mut s = subject_shell(vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)], &times);
+    s.covariates = HashMap::from([("WT".to_string(), 70.0)]);
+    s.occasions = vec![1, 1, 2, 2, 3, 3];
+    s.dose_occasions = vec![1];
+    s.reset_times = vec![5.0];
+    s.reset_occasions = vec![2];
+    s.reset_covariates = vec![HashMap::from([("WT".to_string(), 140.0)])];
+    let theta = &model.default_params.theta;
+    let (eta, kappas) = ([0.1, -0.05], vec![vec![0.1], vec![-0.08], vec![0.05]]);
+    let preds = crate::pk::predict_iov(&model, &s, theta, &eta, &kappas);
+    let (tvcl, tvv, c0) = (theta[0], theta[1], theta[3]);
+    let v = tvv * f64::exp(eta[1]);
+    let mut worst = 0.0_f64;
+    for (j, &t) in times.iter().enumerate().filter(|&(_, &t)| t > 5.0) {
+        let kappa = kappas[s.occasions[j] as usize - 1][0];
+        let cl = |wt: f64| tvcl * (wt / 70.0_f64).powf(0.75) * f64::exp(eta[0] + kappa);
+        let want = c0 * f64::exp(-cl(140.0) / v * (t - 5.0));
+        let stale = c0 * f64::exp(-cl(70.0) / v * (t - 5.0));
+        assert!(preds[j].is_finite() && want.is_finite() && stale.is_finite());
+        // Premise: the observation row's snapshot would give a different decay.
+        assert!((stale - want).abs() > 1e-2 * want, "t = {t}: premise");
+        worst = worst.max((preds[j] - want).abs() / want); // nan-ok: all asserted finite above
+    }
+    eprintln!("IOV reset-row decay worst rel {worst:.2e}");
+    assert!(worst < 1e-12, "IOV reset-row decay worst rel {worst:.2e}");
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.12 * (1.7 * j as f64).sin())).collect();
+    let fd = iov_parity(&model, &s, true);
+    eprintln!("IOV reset-row decay parity worst {fd:.2e}");
+    assert!(fd < 5e-9, "{fd:.2e}");
+}
+
 /// #3304: which record an observation's closed-form re-seed reads (`provider::init_origin`).
-/// A reset on the first record is that record's lay-down (row `None`, so an `EVID=4` first dose
-/// reads the subject-static snapshot as its `EVID=1` spelling does); two resets at one time give
-/// the later row, NONMEM's rule; a reset before the first record is not an origin. In the value
-/// path, the earlier of two co-timed rows is never read: changing its `WT` leaves every
-/// prediction bit-identical, changing the later one's moves them.
+/// Two resets at one time give the later row, NONMEM's rule, the first record's time included;
+/// a reset before the first record is not an origin. In the value path the earlier of two
+/// co-timed rows is never read — changing its `WT` leaves every prediction bit-identical,
+/// changing the later one's moves them — at the first record and after it alike.
 #[test]
 fn closed_form_init_origin_is_the_latest_reset_row() {
     use crate::sens::provider::init_origin;
     let mut s = subject_shell(vec![DoseEvent::new(2.0, 100.0, 1, 0.0, false, 0.0)], &TIMES);
-    s.reset_times = vec![1.0, 2.0, 5.0, 5.0, 9.0];
+    s.reset_times = vec![1.0, 2.0, 2.0, 5.0, 5.0, 9.0];
     assert_eq!(init_origin(&s, 2.0, 1.5), (2.0, None), "a reset before the first record");
-    assert_eq!(init_origin(&s, 2.0, 4.0), (2.0, None), "a reset on the first record");
-    assert_eq!(init_origin(&s, 2.0, 5.0), (5.0, Some(3)), "the later of two co-timed rows");
-    assert_eq!(init_origin(&s, 2.0, 8.0), (5.0, Some(3)));
-    assert_eq!(init_origin(&s, 2.0, 24.0), (9.0, Some(4)));
+    assert_eq!(init_origin(&s, 2.0, 4.0), (2.0, Some(2)), "the later of two first-record rows");
+    assert_eq!(init_origin(&s, 2.0, 5.0), (5.0, Some(4)), "the later of two co-timed rows");
+    assert_eq!(init_origin(&s, 2.0, 8.0), (5.0, Some(4)));
+    assert_eq!(init_origin(&s, 2.0, 24.0), (9.0, Some(5)));
+    s.reset_times.clear();
+    assert_eq!(init_origin(&s, 2.0, 24.0), (2.0, None), "no reset");
 
     let src = CF_INIT.replace("V = TVV * exp(ETA_V)", "V = TVV * (WT / 70.0) * exp(ETA_V)");
     let model = parse_model_string(&src).unwrap();
     let theta = &model.default_params.theta;
     let wt = |w: f64| HashMap::from([("WT".to_string(), w)]);
-    let preds = |w_first: f64, w_later: f64| {
-        let mut s = subject_shell(vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)], &TIMES);
-        s.covariates = wt(70.0);
-        s.reset_times = vec![5.0, 5.0];
-        s.reset_covariates = vec![wt(w_first), wt(w_later)];
-        crate::pk::compute_predictions_with_tv(&model, &s, theta, &[0.1, -0.05])
-    };
-    let base = preds(100.0, 140.0);
-    assert!(base.iter().all(|p| p.is_finite()));
-    assert_eq!(base, preds(200.0, 140.0), "the earlier co-timed row is read");
-    assert_ne!(base, preds(100.0, 200.0), "the later co-timed row is not read");
+    for at in [0.0, 5.0] {
+        let preds = |w_first: f64, w_later: f64| {
+            let mut s = subject_shell(vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)], &TIMES);
+            s.covariates = wt(70.0);
+            s.reset_times = vec![at, at];
+            s.reset_covariates = vec![wt(w_first), wt(w_later)];
+            crate::pk::compute_predictions_with_tv(&model, &s, theta, &[0.1, -0.05])
+        };
+        let base = preds(100.0, 140.0);
+        assert!(base.iter().all(|p| p.is_finite()));
+        assert_eq!(base, preds(200.0, 140.0), "resets at {at}: the earlier row is read");
+        assert_ne!(base, preds(100.0, 200.0), "resets at {at}: the later row is not read");
+    }
 }
 
 /// #527, restored on the adjoint (#2093 review round 2, finding 3): an `init()` amount that

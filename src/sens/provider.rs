@@ -261,11 +261,9 @@ pub(crate) fn reset_floor_at(subject: &Subject, t_obs: f64) -> f64 {
 /// When, and at which record, the closed-form `init(...)` baseline an observation at `t_obs`
 /// sees was last laid down: the subject's first record `t_first`
 /// ([`subject_integration_start`], where NONMEM applies `A_0`, #3142; row `None`) or the
-/// latest EVID=3/4 reset after it and at or before `t_obs` (#3140; row `Some(r)`, an index
-/// into `reset_times`). A reset on the first record is that record's lay-down, so an `EVID=4`
-/// first dose predicts what its `EVID=1` spelling does (the reader moves a reset that is not
-/// first past every record before it). Two reset rows at one time: the later row, as NONMEM's
-/// `$PK` at the later record wins (#3304). Shared by the value path
+/// latest EVID=3/4 reset at or after it and at or before `t_obs` (#3140; row `Some(r)`, an
+/// index into `reset_times`). Two reset rows at one time, the first record's included: the
+/// later row, as NONMEM's `$PK` at the later record wins (#3304). Shared by the value path
 /// (`pk::add_analytical_init_with`) and [`add_closed_form_init_g`], so the gradient decays from
 /// the same instant and reads the same snapshot ([`init_origin_inputs`]).
 ///
@@ -273,22 +271,27 @@ pub(crate) fn reset_floor_at(subject: &Subject, t_obs: f64) -> f64 {
 pub(crate) fn init_origin(subject: &Subject, t_first: f64, t_obs: f64) -> (f64, Option<usize>) {
     let mut origin = (t_first, None);
     for (r, &t) in subject.reset_times.iter().enumerate() {
-        if t > t_first && t <= t_obs && t >= origin.0 {
+        if t >= origin.0 && t <= t_obs {
             origin = (t, Some(r));
         }
     }
     origin
 }
 
-/// The `$PK` inputs of the record an [`init_origin`] row names: the subject-static
-/// covariates at `TIME = 0` for the first record (`None`), the reset row's own snapshot and
-/// written time otherwise, as NONMEM re-evaluates `A_0` there and `[odes] init(...)`
-/// re-seeds from it (#1133, #3304). Both the amount and its decay kernel read it.
+/// The `$PK` inputs of the record an [`init_origin`] row names, which both the amount and
+/// its decay kernel read: the subject-static covariates at `TIME = 0` for the first record
+/// (`None`); otherwise the reset row's own snapshot and written time, as NONMEM re-evaluates
+/// `A_0` there and `[odes] init(...)` re-seeds from it (#1133, #3304). A reset row on the
+/// first record keeps the first record's `TIME = 0`, so an `EVID=4` first dose reads what its
+/// `EVID=1` spelling does.
 pub(crate) fn init_origin_inputs(
-    subject: &Subject, row: Option<usize>,
+    subject: &Subject, t_first: f64, row: Option<usize>,
 ) -> (&std::collections::HashMap<String, f64>, f64) {
     match row {
-        Some(r) => (subject.reset_cov(r), subject.param_time_at(subject.reset_times[r])),
+        Some(r) if subject.reset_times[r] > t_first => {
+            (subject.reset_cov(r), subject.param_time_at(subject.reset_times[r]))
+        }
+        Some(r) => (subject.reset_cov(r), 0.0),
         None => (&subject.covariates, 0.0),
     }
 }
@@ -1288,12 +1291,13 @@ pub struct ObsGrad {
 /// the latest of the first record and the resets before each observation ([`init_origin`]),
 /// added to `preds` — before any scaling, as production adds them. `amount_at(row)` is the
 /// PK-slot vector at that origin's snapshot ([`init_origin_inputs`]), which the amount reads
-/// and, unless `decay` is given, the decay kernel too; `decay[j]` is the one observation `j`
-/// decays with (IOV: its own occasion's parameters). `None` when an init has no compiled
-/// amount program or `amount_at` declines.
+/// and, unless `decay_at` is given, the decay kernel too; `decay_at(row, j)` is the one
+/// observation `j` decays with from that origin (IOV: the origin's inputs under `j`'s
+/// occasion κ). `None` when an init has no compiled amount program or a closure declines.
 pub(crate) fn add_closed_form_init_g<T: crate::sens::num::vm::VmNum>(
     model: &CompiledModel, subject: &Subject, theta: &[T], eta: &[T],
-    amount_at: &dyn Fn(Option<usize>) -> Option<Vec<T>>, decay: Option<&[Vec<T>]>, preds: &mut [T],
+    amount_at: &dyn Fn(Option<usize>) -> Option<Vec<T>>,
+    decay_at: Option<&dyn Fn(Option<usize>, usize) -> Option<Vec<T>>>, preds: &mut [T],
 ) -> Option<()> {
     let slot = |p: &[T], s: usize| p.get(s).copied().unwrap_or(T::from_f64(0.0));
     let t_first = crate::ode::predictions::subject_integration_start(subject);
@@ -1307,6 +1311,13 @@ pub(crate) fn add_closed_form_init_g<T: crate::sens::num::vm::VmNum>(
             snaps[k] = Some(amount_at(row)?);
         }
     }
+    // Under IOV, each observation's decay slots from its origin.
+    let decays: Option<Vec<Vec<T>>> = match decay_at {
+        Some(f) => Some(
+            origins.iter().enumerate().map(|(j, &(_, row))| f(row, j)).collect::<Option<_>>()?,
+        ),
+        None => None,
+    };
     for init in &model.analytical_init {
         let prog = init.amount_deriv.as_ref()?;
         // Each origin's `A₀`, at its own snapshot.
@@ -1315,7 +1326,7 @@ pub(crate) fn add_closed_form_init_g<T: crate::sens::num::vm::VmNum>(
             .enumerate()
             .map(|(k, p)| {
                 let p = p.as_ref()?;
-                let (cov, _) = init_origin_inputs(subject, k.checked_sub(1));
+                let (cov, _) = init_origin_inputs(subject, t_first, k.checked_sub(1));
                 let vars: Vec<T> = prog.var_to_pk_slot().iter().map(|&s| slot(p, s)).collect();
                 Some(prog.eval_scale_g(theta, eta, cov, &vars))
             })
@@ -1333,7 +1344,7 @@ pub(crate) fn add_closed_form_init_g<T: crate::sens::num::vm::VmNum>(
             if !a0.br_abs_lt(f64::INFINITY) {
                 continue;
             }
-            let p: &[T] = decay.and_then(|d| d.get(j)).map_or(amount, |v| v.as_slice());
+            let p: &[T] = decays.as_ref().map_or(amount, |d| d[j].as_slice());
             let c = crate::pk::analytical_init_concentration_g(
                 model.pk_model,
                 init.cmt,

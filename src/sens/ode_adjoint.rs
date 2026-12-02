@@ -1927,26 +1927,30 @@ fn record_analytic_events<T: VmNum>(
         &at_pk_only,
         &slot_dual,
     )?;
-    // Analytic `init(...)` impulses before scaling: the amount at each origin's own record
-    // (the first record's `t = 0` snapshot or the reset row's, #3304), BSV η only under IOV
-    // (κ = 0, as `predict_iov`); the decay at that snapshot, or under IOV at each
-    // observation's own occasion parameters.
+    // Analytic `init(...)` impulses before scaling, each at its lay-down record's inputs (the
+    // first record's `t = 0` snapshot or the reset row's, #3304): the amount with BSV η only
+    // under IOV (κ = 0, as `predict_iov`), the decay at the same inputs, under IOV with each
+    // observation's occasion κ.
     if !model.analytical_init.is_empty() {
+        let t_first = crate::ode::predictions::subject_integration_start(subject);
         let amount = |row: Option<usize>| {
-            let (cov, time) = pv::init_origin_inputs(subject, row);
+            let (cov, time) = pv::init_origin_inputs(subject, t_first, row);
             Some(at(u32::MAX, cov, time).1)
         };
-        let decay: Option<Vec<Vec<T>>> =
-            iov.then(|| obs.iter().map(|&s| snaps[s].1.clone()).collect());
-        pv::add_closed_form_init_g(
-            model,
-            subject,
-            th,
-            &et[..n_eta],
-            &amount,
-            decay.as_deref(),
-            &mut preds,
-        )?;
+        // Once per (origin, occasion): observations sharing both share one recording.
+        let memo: std::cell::RefCell<std::collections::HashMap<(Option<usize>, u32), Vec<T>>> =
+            Default::default();
+        let decay = |row: Option<usize>, j: usize| {
+            let occ = crate::pk::obs_row_occasion(subject, j).unwrap_or(u32::MAX);
+            let mut memo = memo.borrow_mut();
+            let p = memo.entry((row, occ)).or_insert_with(|| {
+                let (cov, time) = pv::init_origin_inputs(subject, t_first, row);
+                at(occ, cov, time).1
+            });
+            Some(p.clone())
+        };
+        let decay: Option<&dyn Fn(Option<usize>, usize) -> Option<Vec<T>>> = iov.then_some(&decay);
+        pv::add_closed_form_init_g(model, subject, th, &et[..n_eta], &amount, decay, &mut preds)?;
     }
     // The Form C readout, after the init impulses (production's order): at each observation's
     // own parameters, beside the depot amount at the occasion's subject-static `t = 0` snapshot
