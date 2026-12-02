@@ -5349,15 +5349,14 @@ pub fn parse_full_model_with(
         }
     }
 
-    // Every block's reads but the error model's and the block's own (#3349).
-    let read_outside_error_model = {
-        let kinds: Vec<&str> = BLOCK_REGISTRY
-            .iter()
-            .map(|&(name, _, _)| name)
-            .filter(|name| !matches!(*name, "error_model" | "individual_parameters"))
-            .collect();
-        identifiers_of_blocks(&extracted, &kinds)
-    };
+    // What every reading block but the error model reads (#3349): right-hand sides
+    // only, so a declaration (`theta W(...)`) or a key being written is not a read.
+    let mut read_outside_error_model = HashSet::new();
+    for (ty, _, lines) in every_block_body(&extracted) {
+        if ty != "error_model" && !NON_READING_BLOCKS.contains(&ty) {
+            collect_read_identifiers(ty, &reading_lines(ty, lines), &mut read_outside_error_model);
+        }
+    }
     let (pk_param_fn, referenced_covariates, mut indiv_param_partials, indiv_param_program) =
         build_pk_param_fn(
             indiv_stmts.clone(),
@@ -22797,8 +22796,8 @@ fn build_pk_param_fn(
     // closure AND carried in the program's `pk_var_slots` — the readout needs their
     // exact `∂/∂(θ,η)`. Empty for ODE models and readout-free models.
     readout_extra_slots: &[(String, usize)],
-    // Upper-cased identifiers of every block but `[individual_parameters]` and
-    // `[error_model]`: the names something besides the error model reads (#3349).
+    // Upper-cased identifiers the reading blocks other than `[error_model]` read
+    // (`collect_read_identifiers`): the names something besides it reads (#3349).
     read_outside_error_model: &HashSet<String>,
     n_theta_base: usize,
     n_eta_extended: usize,

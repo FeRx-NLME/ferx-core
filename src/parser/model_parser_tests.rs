@@ -8947,6 +8947,11 @@ fn time_read_only_by_error_model_leaves_the_routing_flag_unset() {
     };
     assert!(!ode(W, "PROP_ERR * W"));
     assert!(ode("  F1 = if (TIME > 5) 0.5 else 1", "PROP_ERR"));
+    // A θ of the same name declares `W` without reading it: the error model alone
+    // still reads the assigned value (review 1).
+    let src = ruv_indiv_model(W, "PROP_ERR * W")
+        .replace("  theta RUV_K(1.5, 0.0, 10.0)", "  theta RUV_K(1.5, 0.0, 10.0)\n  theta W(2.0)");
+    assert!(!compiled_model_uses_time_builtin(&parse_full_model(&src).unwrap().model));
     // A name assigned inside an `if` still counts, read or not.
     assert!(time_routes("  if (TIME > 5) {\n    W2 = 3\n  } else {\n    W2 = 1\n  }", "PROP_ERR"));
 }
