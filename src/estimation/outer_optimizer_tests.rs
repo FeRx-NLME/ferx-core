@@ -14351,6 +14351,38 @@ mod above_start {
         assert_eq!(leg.start_eval, Some(handed));
     }
 
+    /// The hand-off that joins the two tests above, inside `optimize_nlopt` (#2518): a
+    /// restart leg the chain builds and adopts publishes the **first** leg's start, not its
+    /// own first evaluation (which sits at the first leg's converged estimates, far below).
+    /// The hook makes the first attempt report a basin shift; one is adopted on a tie, so
+    /// the restart from a converged point is reported. Building the leg with
+    /// `start_eval: None` publishes `None`; with the leg's own start, its converged OFV.
+    #[test]
+    fn an_adopted_restart_in_optimize_nlopt_publishes_the_first_legs_start() {
+        let (model, pop, opts) = one_cpt_iv();
+        let first = run_once(&model, &pop, &opts, None, None);
+        let fits_start = first.start_eval.expect("the first evaluation is recorded");
+        assert!(first.converged, "{:?}", first.warnings);
+        NLOPT_ATTEMPTS.with(|c| c.set(0));
+        FORCE_BASIN_SHIFT_ONCE.with(|f| f.set(true));
+        let r = optimize_population(&model, &pop, &model.default_params, &opts);
+        let hook_left = FORCE_BASIN_SHIFT_ONCE.with(|f| f.replace(false));
+        assert!(!hook_left, "optimize_nlopt consumed the hook");
+        assert!(NLOPT_ATTEMPTS.with(|c| c.get()) >= 2, "a restart leg ran");
+        assert!(
+            r.warnings.iter().any(|w| w.contains("resumed from the best point seen")),
+            "the restart was adopted: {:?}",
+            r.warnings
+        );
+        let published = r.start_eval.expect("an adopted restart publishes the fit's start");
+        eprintln!(
+            "fit's start {:.9}, published {:.9}, reported {:.9}",
+            fits_start.ofv, published.ofv, r.ofv
+        );
+        assert_eq!(published, fits_start);
+        assert!(published.ofv > r.ofv + 1.0, "the leg's own start would be its converged OFV");
+    }
+
     /// The wiring end to end on a real fit, through `fit`'s own composition
     /// (`escape_floor` around `optimize_population`): the same converged fit, with only the
     /// published start moved 1000 below its result, is demoted and carries the warning;
