@@ -3231,6 +3231,7 @@ pub ferx_core::types::WarningCode::ImportanceSampling
 pub ferx_core::types::WarningCode::InflatedRse
 pub ferx_core::types::WarningCode::InitNotRepresentable
 pub ferx_core::types::WarningCode::InitOutsideBounds
+pub ferx_core::types::WarningCode::LowerOptimumProbe
 pub ferx_core::types::WarningCode::MuReferencing
 pub ferx_core::types::WarningCode::MultiStart
 pub ferx_core::types::WarningCode::OdeRhsRoute
@@ -4876,6 +4877,7 @@ pub ferx_core::WarningCode::ImportanceSampling
 pub ferx_core::WarningCode::InflatedRse
 pub ferx_core::WarningCode::InitNotRepresentable
 pub ferx_core::WarningCode::InitOutsideBounds
+pub ferx_core::WarningCode::LowerOptimumProbe
 pub ferx_core::WarningCode::MuReferencing
 pub ferx_core::WarningCode::MultiStart
 pub ferx_core::WarningCode::OdeRhsRoute

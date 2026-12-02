@@ -7786,6 +7786,14 @@ pub enum WarningCode {
     /// host has no native code for it (`W_ODE_RHS_NOT_NATIVE`), #2681. The results are
     /// unchanged; the fit is slower.
     OdeRhsRoute,
+    /// The near-singular-Ω probe (#3366): the fit converged with an estimated Ω
+    /// correlation at `|ρ| ≥ 0.99`, so ferx refit once from its own θ̂/σ̂ with the initial
+    /// Ω. `W_LOWER_OPTIMUM_FOUND` (Critical): the refit reached an OFV (penalized objective
+    /// under a covariate-NN penalty) more than 0.5 lower, so the reported estimates — left
+    /// unchanged — are a local optimum; the refit's estimates are in the message and, as
+    /// JSON, in the entry's `details.refit`. `W_LOWER_OPTIMUM_NOT_FOUND` (Info): the refit
+    /// did not land that much lower, or failed.
+    LowerOptimumProbe,
     /// Unrecognised message — fallback bucket.
     General,
 }
@@ -7834,6 +7842,7 @@ impl WarningCode {
             WarningCode::UncertaintyDrawsSkipped => "uncertainty_draws_skipped",
             WarningCode::DegenerateClearanceOrVolume => "degenerate_clearance_or_volume",
             WarningCode::OdeRhsRoute => "ode_rhs_route",
+            WarningCode::LowerOptimumProbe => "lower_optimum_probe",
             WarningCode::General => "general",
         }
     }
@@ -8019,6 +8028,16 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // consumer branching on `convergence` would read the opposite of what
         // happened.
         (WarningSeverity::Warning, WarningCode::StalledAtInit)
+    } else if lower.starts_with("w_lower_optimum_found") {
+        // #3366: a refit from the final θ̂/σ̂ with the initial Ω found a lower OFV. A token
+        // arm ahead of the prose ones: the message names omega, a correlation and "local
+        // optimum", which prose arms could claim. Critical, so the fit's status reads
+        // `converged_with_issues`; `converged` itself is not touched.
+        (WarningSeverity::Critical, WarningCode::LowerOptimumProbe)
+    } else if lower.starts_with("w_lower_optimum_not_found") {
+        // #3366: the same probe ran and found nothing lower (or its refit failed, whose
+        // interpolated error text is why this is a token arm ahead of the prose ones).
+        (WarningSeverity::Info, WarningCode::LowerOptimumProbe)
     } else if lower.contains("w_ebe_start_dependent") {
         // #833: the inner loop has more than one mode at the final estimates. Matched
         // on its `W_` token and placed with the other token arms: the message quotes

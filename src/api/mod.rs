@@ -54,6 +54,7 @@ mod adaptive_decomposition;
 mod adaptive_inputs;
 mod adaptive_summary;
 mod fit;
+mod lower_optimum_probe;
 mod output_columns;
 pub(crate) mod postfit;
 mod predict;
