@@ -480,6 +480,15 @@ that reason. A covariate the substituted definition reads must be declared in
 `[covariates]`, like one written in the expression itself. A name that is
 neither declared nor assigned is rejected too, since it would silently read `0`.
 
+Because the error model evaluates the substituted definition at each
+observation, a name it alone reads may depend on `TIME`
+(`WSD = if (TIME > 168) 3 else 1`, then `DV ~ additive(WSD * S)`) without
+making the model time-varying: it takes the same route, and gives the same OFV,
+as the `TIME` expression written inside `[error_model]` (#3349). A `TIME` read
+that reaches a name any other block reads, a dose attribute (`F1`, `ALAG1`, …)
+or a name assigned inside an `if` still sends an ODE model down the slower
+per-event route.
+
 This includes a θ that the block reassigns under its own name — `theta CL` with
 `CL = CL * exp(ETA_CL)`. In the error model `CL` means the assigned value, as in
 `[structural_model]`, not the raw θ: that one is rejected for its η, while an
