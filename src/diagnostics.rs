@@ -493,6 +493,12 @@ pub fn first_error(diagnostics: &[Diagnostic]) -> Result<(), EngineError> {
 /// [`message`](Self::message) stays the bare message and the suggestion is only in
 /// [`suggestion`](Self::suggestion). So a renderer shows either `to_string()` alone,
 /// or `message()` and `suggestion()` side by side — never the advice twice.
+///
+/// A refused fit also carries the data reader's warnings ([`warnings`](Self::warnings),
+/// #3209): the refusal can be caused by what they report (an `accept` on a column the
+/// data lacks empties the population), and with no `FitResult` they have nowhere else
+/// to go. `Display` lists them after the message, one `Warning: ` line each, so a
+/// caller printing `to_string()` shows them; `message()` stays bare.
 #[derive(Debug, Clone)]
 pub struct EngineError {
     diagnostic: Option<Diagnostic>,
@@ -500,6 +506,7 @@ pub struct EngineError {
     context: Option<String>,
     /// `Display` appends the diagnostic's suggestion as a sentence after the message.
     suggestion_in_display: bool,
+    warnings: Vec<String>,
 }
 
 impl EngineError {
@@ -510,6 +517,7 @@ impl EngineError {
             diagnostic: Some(d),
             context: None,
             suggestion_in_display: false,
+            warnings: Vec::new(),
         }
     }
 
@@ -542,6 +550,7 @@ impl EngineError {
             message: message.into(),
             context: None,
             suggestion_in_display: false,
+            warnings: Vec::new(),
         }
     }
 
@@ -549,6 +558,18 @@ impl EngineError {
     pub(crate) fn in_context(mut self, context: impl Into<String>) -> Self {
         self.context = Some(context.into());
         self
+    }
+
+    /// This error, carrying the data reader's `warnings` (#3209).
+    pub(crate) fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings = warnings;
+        self
+    }
+
+    /// The data reader's warnings on the population a fit refused (#3209); empty
+    /// for every other error.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// The diagnostic `ferx check` reports for this refusal, if it has one.
@@ -595,6 +616,9 @@ impl std::fmt::Display for EngineError {
                     write!(f, " {}{}.", first.to_uppercase(), chars.as_str())?;
                 }
             }
+        }
+        for w in &self.warnings {
+            write!(f, "\nWarning: {w}")?;
         }
         Ok(())
     }
@@ -719,6 +743,20 @@ mod tests {
             Diagnostic::error("E_X", "Short.").with_suggestion("advice"),
         );
         assert_eq!(plain_coded.to_string(), "Short.");
+    }
+
+    /// #3209: a refused fit's reader warnings follow the message (and a folded
+    /// suggestion) in `Display`, one `Warning: ` line each, while `message()` stays bare.
+    #[test]
+    fn warnings_follow_the_message_in_display_only() {
+        let e = EngineError::with_suggestion_in_display(
+            Diagnostic::error("E_X", "Short.").with_suggestion("advice"),
+        )
+        .with_warnings(vec!["W_A: one".into(), "W_B: two".into()]);
+        assert_eq!(e.message(), "Short.");
+        assert_eq!(e.warnings(), ["W_A: one", "W_B: two"]);
+        assert_eq!(e.to_string(), "Short. Advice.\nWarning: W_A: one\nWarning: W_B: two");
+        assert!(EngineError::uncoded("x").warnings().is_empty());
     }
 
     #[test]
