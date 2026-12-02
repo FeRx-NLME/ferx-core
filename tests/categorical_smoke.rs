@@ -80,6 +80,12 @@ mod binary_smoke {
         let res = fit(&model, &pop, &model.default_params, &smoke_opts())
             .expect("mixed-effects binary fit must return Ok");
         assert!(res.ofv.is_finite(), "OFV must be finite, got {}", res.ofv);
+        // Every binary record is scored and counted: n_obs is the BIC's n, not 0 (#3232).
+        assert_eq!(pop.n_obs(), 0, "no Gaussian observation in a binary-only population");
+        assert_eq!(pop.n_scored_records(), 18);
+        assert_eq!(res.n_obs, 18);
+        assert_eq!(res.bic_inputs.n_obs, res.n_obs);
+        assert!(res.bic.is_some_and(f64::is_finite), "BIC over 18 records, got {:?}", res.bic);
     }
 
     /// Fixed-effects (n_eta = 0) logistic — the empty-Omega path — read from the CSV through

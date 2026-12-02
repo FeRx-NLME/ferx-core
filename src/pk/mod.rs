@@ -228,7 +228,8 @@ pub(crate) fn absorption_flip_flop_at(
 /// order (#2104). `nan` is `false` where the parameters are degenerate per
 /// [`crate::sens::propagate::cl_or_v_degenerate`] (served 0), `true` where one is `NaN`
 /// (served `NaN` once a dose has arrived, 0 before). Empty for a model the rule does not
-/// govern ([`crate::sens::propagate::cl_v_rule_governs`]).
+/// govern ([`crate::sens::propagate::cl_v_rule_governs`]), and for one whose `pk_model` is
+/// a placeholder ([`CompiledModel::has_structural_model`], #3342).
 ///
 /// Each record is evaluated as the prediction evaluates it (own covariates, `TIME`, and
 /// IOV occasion κ). `kappas` is ignored when `model.n_kappa == 0`.
@@ -238,6 +239,7 @@ pub(crate) fn invalid_cl_v_records<K: AsRef<[f64]>>(
     if !crate::sens::propagate::cl_v_rule_governs(model.pk_model)
         || model.ode_spec.is_some()
         || model.is_algebraic()
+        || !model.has_structural_model()
     {
         return Vec::new();
     }
@@ -422,7 +424,7 @@ fn fill_iov_record_params(
     inherit_parent_dose_attrs(model, subject, dose);
     obs.reserve_exact(subject.obs_times.len());
     for j in 0..subject.obs_times.len() {
-        let occ = subject.occasions.get(j).copied().unwrap_or(0);
+        let occ = obs_row_occasion(subject, j).unwrap_or(u32::MAX);
         push(obs, occ, subject.obs_cov(j), subject.param_time_obs(j));
     }
     pk_only.reserve_exact(subject.pk_only_times.len());
@@ -497,7 +499,7 @@ fn fill_iov_record_table(
         table[dose_ix[k] as usize].values[slot] = v;
     }
     for j in 0..subject.obs_times.len() {
-        let occ = subject.occasions.get(j).copied().unwrap_or(0);
+        let occ = obs_row_occasion(subject, j).unwrap_or(u32::MAX);
         push(table, &mut held, obs_ix, occ, subject.obs_cov(j), subject.param_time_obs(j));
     }
     for m in 0..subject.pk_only_times.len() {
@@ -555,7 +557,7 @@ impl RecordParamMemo {
 
 /// Divide each prediction in-place by the scale derived from `model.scaling`
 /// (**divisive**: `obs_scale = 1000` maps mg/L → mg/mL). `ScalingSpec::None` is a no-op.
-/// `ExpressionScale` is evaluated on a subject-static `pk_param_fn` snapshot. Form C
+/// `ExpressionScale` is evaluated per observation (`obs_scale_divisors`). Form C
 /// (`y = <expr>`) does not come through here.
 #[inline]
 pub fn apply_scaling(
@@ -567,33 +569,55 @@ pub fn apply_scaling(
     if matches!(model.scaling, ScalingSpec::None) {
         return;
     }
-    let scales = obs_scale_divisors(model, subject, theta, eta, &subject.obs_cmts);
+    let scales = obs_scale_divisors(model, subject, theta, eta, 0..subject.obs_cmts.len());
     for (i, pred) in preds.iter_mut().enumerate() {
         *pred = divide_by_obs_scale(*pred, scales.get(i).copied().unwrap_or(f64::NAN));
     }
 }
 
-/// The `[scaling]` Form A/B divisor for each entry of `cmts`, under the subject-static
-/// snapshot [`apply_scaling`] divides by (`pk_param_fn` at baseline covariates, `t = 0`).
-/// Shared with the adaptive driver (#2129). Invalid scales come back `NaN` (see
+/// The `[scaling]` Form A/B divisor of each observation in `obs`, evaluated as NONMEM's `S2 = V`
+/// reads `V`: at that record's own covariates and `TIME` (#3248; it was a baseline `t = 0`
+/// snapshot for the whole subject). One `pk_param_fn` evaluation serves consecutive
+/// observations with the same inputs ([`RecordParamMemo`]), so a subject-static subject still
+/// evaluates once. The adjoint plan divides by the same scale (`divide_by_obs_scales` in
+/// `sens/ode_adjoint.rs`). Invalid scales come back `NaN` (see
 /// [`ScalingSpec::build_obs_scale_array`]).
 pub(crate) fn obs_scale_divisors(
-    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], cmts: &[usize],
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+    obs: impl Iterator<Item = usize>,
 ) -> Vec<f64> {
-    // Shared `ScalingSpec::build_obs_scale_array` keeps FD and AD (`inner_optimizer.rs`)
-    // identical. Only evaluate pk when an ExpressionScale actually needs it.
+    let mut memo = RecordParamMemo::new(model);
+    obs.map(|j| {
+        let (cov, t) = (subject.obs_cov(j), subject.param_time_obs(j));
+        let pk = if model.scaling.needs_pk_eval() {
+            memo.get_ref(0, cov, t, || (model.pk_param_fn)(theta, eta, cov, t))
+        } else {
+            &DEFAULT_PK
+        };
+        model.scaling.scale_for_cmt(theta, eta, cov, pk, subject.obs_cmts[j])
+    })
+    .collect()
+}
+
+/// The `[scaling]` divisor for an observation on `cmt` at the `(cov, time)` record inputs:
+/// one entry of [`obs_scale_divisors`], for a caller holding its own record (the adaptive
+/// driver, #2129).
+pub(crate) fn obs_scale_at(
+    model: &CompiledModel, theta: &[f64], eta: &[f64],
+    cov: &std::collections::HashMap<String, f64>, time: f64, cmt: usize,
+) -> f64 {
     let pk_owned;
-    let pk_ref: &PkParams = if model.scaling.needs_pk_eval() {
-        // Subject-static scale snapshot (the divisive scale is applied to the
-        // whole prediction vector): typical values at t=0.
-        pk_owned = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
+    let pk: &PkParams = if model.scaling.needs_pk_eval() {
+        pk_owned = (model.pk_param_fn)(theta, eta, cov, time);
         &pk_owned
     } else {
-        static DEFAULT_PK: PkParams = PkParams { values: [0.0; crate::types::MAX_PK_PARAMS] };
         &DEFAULT_PK
     };
-    model.scaling.build_obs_scale_array(theta, eta, &subject.covariates, pk_ref, cmts)
+    model.scaling.scale_for_cmt(theta, eta, cov, pk, cmt)
 }
+
+/// The `pk` a scale that reads none is handed.
+static DEFAULT_PK: PkParams = PkParams { values: [0.0; crate::types::MAX_PK_PARAMS] };
 
 /// Divide one prediction by its `[scaling]` divisor, or `NaN` when the divisor is
 /// not a finite positive number. [`ScalingSpec::build_obs_scale_array`] already
@@ -671,8 +695,8 @@ pub fn apply_analytic_readout(
 }
 
 /// Layer analytical initial-compartment amounts onto `preds` (#521): for a linear
-/// disposition, `A₀` in compartment `c` at t=0 is the impulse response of an F-bypassed
-/// bolus. `A₀` is evaluated once per subject. Called **before** `[scaling]` and the
+/// disposition, `A₀` in compartment `c` at the subject's first record is the impulse
+/// response of an F-bypassed bolus. Called **before** `[scaling]` and the
 /// log-transform, matching the ODE path. No-op for ODE models and without
 /// `[initial_conditions]`. `preds` is parallel to `subject.obs_times`.
 pub fn add_analytical_init(
@@ -681,40 +705,66 @@ pub fn add_analytical_init(
     if model.analytical_init.is_empty() || model.ode_spec.is_some() {
         return;
     }
-    // Non-IOV path: one subject-static PK snapshot drives both the baseline
-    // amount and its decay kernel. The baseline is seeded at the record start
-    // (t=0), so the `TIME` built-in resolves there.
-    let pk = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
-    add_analytical_init_with(model, subject, theta, eta, &pk, None, preds);
+    add_analytical_init_with(model, subject, theta, eta, None, preds);
 }
 
-/// Core of [`add_analytical_init`]. `amount_pk` evaluates `A₀` (BSV snapshot);
-/// `obs_decay_pk`, when `Some`, supplies per-observation params for the decay kernel (IOV,
-/// #521 review), else `amount_pk` drives it. An EVID=3/4 reset zeros the baseline, so it
-/// contributes only to observations strictly before the first reset (internal clock).
+/// Core of [`add_analytical_init`]. The amount is laid down at the subject's first record,
+/// as NONMEM applies `A_0` and `[odes] init(...)` seeds there (#573, #3142,
+/// `nonmem_anchor/trough_tie.ctl`), not at `t = 0`. An EVID=3/4 reset wipes the residue and
+/// lays the amount down again, as NONMEM re-applies `A_0` there (#3140,
+/// `nonmem_anchor/param_time_reset_seed.ctl`) and `[odes] init(...)` re-seeds (#1133).
+///
+/// Each lay-down reads its own record's `$PK` inputs (`sens::provider::init_origin_inputs`):
+/// the first record's, or the reset row's snapshot and written time (#3304,
+/// `nonmem_anchor/reset_init_cf_cov.ctl`). Those inputs drive both `A₀` and its decay
+/// kernel. `eta` is the BSV η the amount reads. Under IOV, `iov = (occ_of, combined_for)`:
+/// observation `j` decays under its occasion `occ_of(j)`'s combined `[η, κ]` (#521 review),
+/// read at the same lay-down inputs — an observation's own covariates or `TIME` never
+/// replace them.
 fn add_analytical_init_with(
-    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], amount_pk: &PkParams,
-    obs_decay_pk: Option<&[PkParams]>, preds: &mut [f64],
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+    iov: Option<(&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>)>, preds: &mut [f64],
 ) {
-    let first_reset = subject.reset_times.iter().copied().fold(f64::INFINITY, f64::min);
-    for init in &model.analytical_init {
-        let a0 = (init.amount_fn)(theta, eta, &subject.covariates, amount_pk);
-        if a0 == 0.0 || !a0.is_finite() {
+    use crate::sens::provider::{init_origin, init_origin_inputs};
+    let t_first = crate::ode::predictions::subject_integration_start(subject);
+    // Each origin's snapshot and amounts (one per init), once: index 0 the first record,
+    // `1 + r` reset row `r`.
+    let mut snaps: Vec<Option<(PkParams, Vec<f64>)>> = vec![None; subject.reset_times.len() + 1];
+    // Under IOV, each (origin, occasion)'s decay parameters, once.
+    let mut decays: std::collections::HashMap<(usize, u32), PkParams> =
+        std::collections::HashMap::new();
+    for (i, &t) in subject.obs_times.iter().enumerate() {
+        let (origin, row) = init_origin(subject, t_first, t);
+        if t < origin {
             continue;
         }
-        for (i, &t) in subject.obs_times.iter().enumerate() {
-            // The initial amount is laid down at the subject's time origin
-            // (t=0); a pre-origin observation sees none of it, and a reset
-            // wipes it for every observation at/after the reset time.
-            if t < 0.0 || t >= first_reset {
+        let k = row.map_or(0, |r| r + 1);
+        let (cov, time) = init_origin_inputs(subject, t_first, row);
+        let (pk, a0s) = snaps[k].get_or_insert_with(|| {
+            let pk = (model.pk_param_fn)(theta, eta, cov, time);
+            let a0s = model.analytical_init.iter().map(|x| (x.amount_fn)(theta, eta, cov, &pk));
+            (pk, a0s.collect())
+        });
+        let decay_pk: &PkParams = match iov {
+            Some((occ_of, combined_for)) => {
+                decays.entry((k, occ_of(i))).or_insert_with_key(|&(_, occ)| {
+                    pk_params_at_time(model, theta, &combined_for(occ), cov, time)
+                })
+            }
+            None => pk,
+        };
+        for (init, &a0) in model.analytical_init.iter().zip(a0s.iter()) {
+            if a0 == 0.0 || !a0.is_finite() {
                 continue;
             }
-            let decay_pk = match obs_decay_pk {
-                Some(ps) => ps.get(i).unwrap_or(amount_pk),
-                None => amount_pk,
-            };
             if let Some(pred) = preds.get_mut(i) {
-                *pred += analytical_init_concentration(model.pk_model, init.cmt, a0, t, decay_pk);
+                *pred += analytical_init_concentration(
+                    model.pk_model,
+                    init.cmt,
+                    a0,
+                    t - origin,
+                    decay_pk,
+                );
             }
         }
     }
@@ -787,9 +837,13 @@ pub(crate) fn analytical_init_concentration_g<T: crate::sens::num::PkNum>(
     }
 }
 
-/// Validate that every observed CMT has an entry in the model's `ScalingSpec::PerCmt` map
-/// (or nested `OdeReadout::PerCmt`). Called once at the top of `fit()`; the error names
-/// every missing CMT. `Ok(())` for non-PerCmt scaling.
+/// Validate that every observed CMT has an entry in the model's `ScalingSpec::PerCmt` map, or
+/// in its per-CMT `y[CMT=N]` readout: an `[odes]` model's `OdeReadout::PerCmt`, or the
+/// `AnalyticReadout` of an analytical or compartment-free model (#1457). Called once at the top
+/// of `fit()`; the error names every missing CMT and opens with the block the entries are
+/// written in (`[structural_model]` on a compartment-free model, `[scaling]` otherwise), which
+/// `api::validation`'s `E_PER_CMT_SCALING` reads back as its block.
+/// `Ok(())` for non-PerCmt scaling.
 pub fn validate_per_cmt_scaling(model: &CompiledModel, subjects: &[Subject]) -> Result<(), String> {
     use std::collections::BTreeSet;
 
@@ -814,14 +868,19 @@ pub fn validate_per_cmt_scaling(model: &CompiledModel, subjects: &[Subject]) -> 
         }
     }
 
-    // Check OdeReadout::PerCmt coverage (Form C per-CMT).
-    if let Some(ref ode) = model.ode_spec {
-        if let crate::ode::OdeReadout::PerCmt(map) = &ode.readout {
+    // Check OdeReadout::PerCmt coverage (Form C per-CMT): an `[odes]` model's, and an analytical
+    // or compartment-free model's (`AnalyticReadout`, #1457), whose entries a compartment-free
+    // model writes in `[structural_model]` (#1827).
+    let readouts = (model.ode_spec.iter().map(|o| &o.readout))
+        .chain(model.analytic_readout.iter().map(|a| &a.readout));
+    for readout in readouts {
+        if let crate::ode::OdeReadout::PerCmt(map) = readout {
             let missing: Vec<usize> =
                 observed_cmts.iter().copied().filter(|c| !map.contains_key(c)).collect();
             if !missing.is_empty() {
+                let block = if model.is_algebraic() { "[structural_model]" } else { "[scaling]" };
                 return Err(format!(
-                    "[scaling]: per-CMT `y[CMT=N]` Form C is missing entries for observed CMTs {:?}. \
+                    "{block}: the per-CMT `y[CMT=N]` readout is missing entries for observed CMTs {:?}. \
                      Every observed CMT must have a `y[CMT=N]` entry.",
                     missing
                 ));
@@ -919,6 +978,18 @@ pub(crate) fn pk_only_row_occasion(subject: &Subject, m: usize) -> Option<u32> {
     subject.pk_only_occasions.get(m).copied()
 }
 
+/// The occasion label for observation `j`'s `$PK` on the IOV path, or `None` (κ = 0) when
+/// the subject stores no observation labels, as for an unlabelled dose or pk-only row (#3271).
+/// Read by the structural parameters (`fill_iov_record_params`, `fill_iov_record_table`), the
+/// adjoint recorder's records (`record_pk_inputs`) and the reported parameter columns.
+/// `predict_iov`'s `[scaling]` and readout passes reach κ = 0 separately, through
+/// `subject.occasions.is_empty()`.
+/// NONMEM has no spelling of this row (every record carries `OCC`); the data reader labels
+/// every observation or none, so only a hand-built subject reaches `None` with groups present.
+pub(crate) fn obs_row_occasion(subject: &Subject, j: usize) -> Option<u32> {
+    subject.occasions.get(j).copied()
+}
+
 /// The occasion label for dose `d`'s `$PK` on the IOV path (#2065), read by
 /// [`predict_iov`] and both `sens/` walks: the dose's own label, or `None` (κ = 0) when
 /// `dose_occasions` is short (#1153).
@@ -1008,15 +1079,14 @@ fn reset_pk_inputs(subject: &Subject) -> impl Iterator<Item = PkInputs<'_>> {
 
 /// Every dose, observation and PK-only record of `subject`, in that order, as
 /// `(occasion label, covariate snapshot, parameter time)` — the records the closed-form
-/// recorder evaluates `$PK` over. An unlabelled dose/PK-only row is `u32::MAX`, an
-/// unlabelled observation 0.
+/// recorder evaluates `$PK` over. An unlabelled row of any kind is `u32::MAX` (κ = 0).
 pub(crate) fn record_pk_inputs(
     subject: &Subject,
 ) -> Vec<(u32, &std::collections::HashMap<String, f64>, f64)> {
     let dose_occ =
         (0..subject.doses.len()).map(|k| dose_row_occasion(subject, k).unwrap_or(u32::MAX));
     let obs_occ =
-        (0..subject.obs_times.len()).map(|j| subject.occasions.get(j).copied().unwrap_or(0));
+        (0..subject.obs_times.len()).map(|j| obs_row_occasion(subject, j).unwrap_or(u32::MAX));
     let pk_only_occ = (0..subject.pk_only_times.len())
         .map(|m| pk_only_row_occasion(subject, m).unwrap_or(u32::MAX));
     dose_occ
@@ -1720,20 +1790,12 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
     };
 
     // Analytical initial amounts (#521), before scaling: `eta_bsv` drives the baseline
-    // amount, the per-occasion `obs_params` drive its decay (#521 review).
+    // amount, each observation's occasion κ its decay (#521 review), both at the lay-down
+    // record's inputs (#3304).
     if !model.analytical_init.is_empty() && model.ode_spec.is_none() {
-        // Baseline amount is seeded at the record start (internal t=0 under the
-        // subject-relative time origin), so the `TIME` built-in resolves there.
-        let amount_pk = (model.pk_param_fn)(theta, eta_bsv, &subject.covariates, 0.0);
-        add_analytical_init_with(
-            model,
-            subject,
-            theta,
-            eta_bsv,
-            &amount_pk,
-            Some(obs_params.as_slice()),
-            &mut preds,
-        );
+        let occ_of = |j: usize| obs_row_occasion(subject, j).unwrap_or(u32::MAX);
+        let iov: (&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>) = (&occ_of, &combined_for);
+        add_analytical_init_with(model, subject, theta, eta_bsv, Some(iov), &mut preds);
     }
 
     // `[scaling]` applied **per occasion** so a κ-dependent scale uses that occasion's κ.
@@ -1748,19 +1810,26 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
         } else {
             // Every observation is owned by exactly one group, so no κ=0 base pass is
             // needed (#769).
-            let raw = preds.clone();
+            // Each group divides only its own observations, so a TV-covariate subject
+            // evaluates one divisor per observation, not one per (group, observation).
+            // Dividing in place makes "exactly one group" load-bearing: a twice-owned
+            // observation would be divided twice.
+            debug_assert_eq!(
+                layout.groups().iter().map(|(_, o)| o.len()).sum::<usize>(),
+                preds.len(),
+                "every observation is owned by exactly one occasion group"
+            );
             for (occ_id, obs_indices) in layout.groups() {
-                // Dose-only occasions own no observations, so their scaling pass
-                // would write nothing — skip the redundant full `apply_scaling`
-                // (+ clone) rather than compute and discard it.
-                if obs_indices.is_empty() {
-                    continue;
-                }
                 let combined = combined_for(*occ_id);
-                let mut scaled = raw.clone();
-                apply_scaling(model, subject, theta, &combined, &mut scaled);
-                for &j in obs_indices {
-                    preds[j] = scaled[j];
+                let scales = obs_scale_divisors(
+                    model,
+                    subject,
+                    theta,
+                    &combined,
+                    obs_indices.iter().copied(),
+                );
+                for (&j, s) in obs_indices.iter().zip(scales) {
+                    preds[j] = divide_by_obs_scale(preds[j], s);
                 }
             }
         }
@@ -1863,9 +1932,7 @@ pub fn predict_concentration(
             // from the preceding pulse is `t − dose.time + p`, `p = max(II − lagtime, 0)`:
             // it CLAMPS for `lagtime ≥ II` (NONMEM 7.6.0, `crate::dosing::ss_seed_phase`).
             let tau = t - dose.time + crate::dosing::ss_seed_phase(dose, lagtime);
-            if tau >= 0.0 {
-                conc += single_dose_concentration(pk_model, dose, tau, pk_params);
-            }
+            conc += single_dose_concentration(pk_model, dose, tau, pk_params);
         }
     }
     // Floor at zero, but preserve `NaN` (`f64::max` would discard it, #1284, #1399
@@ -2086,7 +2153,7 @@ pub fn analytical_state_at_times(
     pk_model: PkModel, subject: &Subject, pk_params: &PkParams, times: &[f64],
 ) -> Vec<Vec<f64>> {
     debug_assert!(
-        subject.reset_times.is_empty(),
+        !subject.has_effective_resets(),
         "analytical_state_at_times called on a subject with EVID=3/4 resets — \
          superposition is invalid across reset boundaries; the caller should \
          return empty states for analytical+reset subjects instead"
@@ -2108,18 +2175,32 @@ pub fn analytical_state_at_times(
                 if !crate::dosing::ss_reset_live(&subject.doses, cutoff, k) {
                     continue;
                 }
+                // `predict_concentration`'s two cases, term for term (#1121, #3028).
                 let t_eff = dose.time + lagtime;
                 let tau = if t_eff <= t {
-                    t - t_eff
-                } else if dose.ss && dose.ii > 0.0 && t >= dose.time {
-                    let raw = t - t_eff;
-                    let n = (-raw / dose.ii).ceil();
-                    let wrapped = raw + n * dose.ii;
-                    if wrapped >= 0.0 {
-                        wrapped
-                    } else {
+                    if dose.ss
+                        && dose.ii > 0.0
+                        && !crate::dosing::ss_arrival_is_trough(dose, lagtime)
+                    {
+                        // Past `lag = II`: the train from its pulse on the record, plus the one
+                        // real arrival on its own.
+                        let mut arrival = dose.clone();
+                        arrival.ss = false;
+                        let tail = t - dose.time + crate::dosing::ss_seed_phase(dose, lagtime);
+                        for (s, (a, b)) in state.iter_mut().zip(
+                            single_dose_states(pk_model, dose, tail, pk_params)
+                                .into_iter()
+                                .zip(single_dose_states(pk_model, &arrival, t - t_eff, pk_params)),
+                        ) {
+                            *s += a;
+                            *s += b;
+                        }
                         continue;
                     }
+                    t - t_eff
+                } else if dose.ss && dose.ii > 0.0 && t >= dose.time {
+                    // The pre-arrival tail: the pulse before the record, `ss_seed_phase` old.
+                    t - dose.time + crate::dosing::ss_seed_phase(dose, lagtime)
                 } else {
                     continue;
                 };
@@ -2162,8 +2243,12 @@ pub fn predict_all_states(
 pub fn compute_predictions_with_states(
     model: &crate::types::CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> (Vec<f64>, Vec<Vec<f64>>) {
-    // A transit subject the closed form can't serve routes to its ODE twin, so states
-    // come from the ODE integration (matches `compute_predictions_with_tv`, #486).
+    // A transit/IG subject the closed form can't serve routes to its ODE twin, for IPRED as
+    // in `compute_predictions_with_tv` (#486). The twin's states (`[central(, periph)]`
+    // amounts) are not the closed form's `[depot, central(, peripheral)]` concentrations
+    // `[derived]` names them by, so such a subject reports none (#1580,
+    // `W_DERIVED_CMT_TWIN_ANALYTICAL`).
+    let closed_form = model.ode_spec.is_none();
     let model = effective_model_for_eval(model, subject, theta, eta);
     let uses_time = model_uses_time_anywhere(model);
     if let Some(ref ode) = model.ode_spec {
@@ -2191,7 +2276,7 @@ pub fn compute_predictions_with_states(
         // The sink's tail ([scaling], LTBS, FREM override), as in
         // compute_predictions_with_tv_into_with_schedule (#2259).
         to_observation_scale(model, subject, theta, eta, &mut ipred);
-        (ipred, states)
+        (ipred, if closed_form { vec![] } else { states })
     } else {
         // Analytical path: ipred via compute_predictions_with_tv (handles SS, resets,
         // TV covariates); states via predict_all_states (superposition only — valid
@@ -2204,10 +2289,11 @@ pub fn compute_predictions_with_states(
             // [initial_conditions] baseline (#521): superposition states don't seed it, so
             // return NaN rather than disagree with ipred (W_DERIVED_INIT_ANALYTICAL).
             vec![]
-        } else if subject.has_resets() {
+        } else if subject.has_effective_resets() {
             // Superposition is invalid across resets; return outer-empty vec so
             // compartments[i] → NaN via the .unwrap_or(&[]) fallback. Consistent
             // with the IOV convention. W_DERIVED_CMT_RESET_ANALYTICAL explains why.
+            // A first-record reset is a no-op, so superposition serves it (#3094).
             vec![]
         } else if subject.has_tv_covariates() || uses_time {
             // Superposition would use baseline pk_params while ipred honours per-event
@@ -4433,6 +4519,139 @@ mod tests {
         let mut cov = HashMap::new();
         cov.insert("CR".to_string(), 1.0);
         make_subject_with_tv(cov, Vec::new(), Vec::new(), 1, 3)
+    }
+
+    // ── per-observation `obs_scale` (#3248) ─────────────────────────────────────
+
+    /// A one-compartment oral `[odes]` model whose `V` is `v` and whose `[scaling]` line is
+    /// `scaling` (Form B `obs_scale = …` or Form C `y = …`).
+    fn ode_wt_on_v(v: &str, scaling: &str) -> CompiledModel {
+        crate::parser::model_parser::parse_model_string(&format!(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+             theta TVKA(1.2, 0.05, 20.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.06\n  \
+             sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+             V = {v}\n  KA = TVKA\n[structural_model]\n  \
+             ode(obs_cmt=central, states=[depot, central])\n[odes]\n  \
+             d/dt(depot) = -KA * depot\n  d/dt(central) = KA * depot - (CL/V) * central\n\
+             [scaling]\n  {scaling}\n[error_model]\n  DV ~ proportional(PROP_ERR)\n\
+             [fit_options]\n  ode_reltol = 1e-12\n  ode_abstol = 1e-14\n"
+        ))
+        .expect("the #3248 fixture parses")
+    }
+
+    /// Two doses 12 h apart, ten observations to 48 h. `tv`: `WT = 52 + 3j` on observation
+    /// `j` (52 on the doses and the baseline); else `WT = 52` throughout, no TV maps.
+    fn wt_subject(tv: bool) -> Subject {
+        let times = [1.0, 3.0, 6.0, 11.0, 14.0, 18.0, 23.0, 30.0, 36.0, 48.0];
+        let wt = |w: f64| HashMap::from([("WT".to_string(), w)]);
+        let n = times.len();
+        Subject {
+            id: "1".into(),
+            doses: vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            ],
+            obs_times: times.to_vec(),
+            observations: vec![1.0; n],
+            obs_cmts: vec![2; n],
+            covariates: wt(52.0),
+            dose_covariates: if tv { vec![wt(52.0); 2] } else { Vec::new() },
+            obs_covariates: if tv {
+                (0..n).map(|j| wt(52.0 + 3.0 * j as f64)).collect()
+            } else {
+                Vec::new()
+            },
+            cens: vec![0; n],
+            ..Default::default()
+        }
+    }
+
+    /// #3248: an `obs_scale` expression is evaluated per observation, at that record's
+    /// covariates — as NONMEM's `S2 = V` reads `V` on the current record — not once at the
+    /// baseline. Both kinds of divisor input are pinned: an individual parameter
+    /// (`obs_scale = V`, `V ∝ WT`) and a covariate the expression reads itself
+    /// (`obs_scale = WT`). Engine: the ODE event walk (`compute_predictions_with_tv`).
+    #[test]
+    fn obs_scale_reads_each_observations_covariates() {
+        let s = wt_subject(true);
+        let (theta, eta) = ([4.0, 30.0, 1.2], [0.1, -0.2]);
+        let model = ode_wt_on_v("TVV * (WT/70) * exp(ETA_V)", "obs_scale = V");
+        let div = obs_scale_divisors(&model, &s, &theta, &eta, 0..10);
+        for (j, &d) in div.iter().enumerate() {
+            let v = (model.pk_param_fn)(&theta, &eta, s.obs_cov(j), s.param_time_obs(j)).v();
+            assert_eq!(d, v, "obs {j}: the divisor is V at the record's WT");
+        }
+        // Non-degenerate: the record's V is not the baseline's past the first observation.
+        assert!(div[9] / div[0] > 1.5, "{} / {}", div[9], div[0]);
+        // The predictions equal Form C's `y = central / V`, which has always read the
+        // record's V (#650): one ODE trajectory, divided by the same V.
+        let form_c = ode_wt_on_v("TVV * (WT/70) * exp(ETA_V)", "y = central / V");
+        let b = crate::pk::compute_predictions_with_tv(&model, &s, &theta, &eta);
+        let c = crate::pk::compute_predictions_with_tv(&form_c, &s, &theta, &eta);
+        let mut worst = 0.0f64;
+        for (x, y) in b.iter().zip(&c) {
+            assert!(x.is_finite() && y.is_finite(), "{x} vs {y}");
+            worst = worst.max((x - y).abs() / y.abs()); // nan-ok: both asserted finite
+        }
+        println!("#3248 Form B vs Form C: {worst:.3e}");
+        assert!(worst < 1e-15, "Form B vs Form C {worst:.3e}");
+        // A covariate the expression reads directly is the record's too.
+        let direct = ode_wt_on_v("TVV * exp(ETA_V)", "obs_scale = WT");
+        let div = obs_scale_divisors(&direct, &s, &theta, &eta, 0..10);
+        let wts: Vec<f64> = (0..10).map(|j| 52.0 + 3.0 * j as f64).collect();
+        assert_eq!(div, wts, "obs_scale = WT divides by each record's WT");
+    }
+
+    /// #3248: `TIME` in an individual parameter an `obs_scale` reads resolves to the
+    /// observation's own time as written (`param_time_obs`, the `$PK` convention), not 0.
+    /// `TIME` written in the `obs_scale` expression itself stays a parse error (#1028).
+    #[test]
+    fn obs_scale_reads_an_individual_parameter_at_the_observations_time() {
+        let mut s = wt_subject(false);
+        // A data-file clock offset from the engine's, so `t_obs` as written is what is read.
+        s.obs_raw_times = s.obs_times.iter().map(|t| t + 100.0).collect();
+        let (theta, eta) = ([4.0, 30.0, 1.2], [0.1, -0.2]);
+        let model = ode_wt_on_v("TVV * (1 + 0.01 * TIME) * exp(ETA_V)", "obs_scale = V");
+        let div = obs_scale_divisors(&model, &s, &theta, &eta, 0..10);
+        for (j, &d) in div.iter().enumerate() {
+            let want = 30.0 * (1.0 + 0.01 * (s.obs_times[j] + 100.0)) * (-0.2f64).exp();
+            assert!((d - want).abs() < 1e-12 * want, "obs {j}: {d} vs V(TIME = t_obs) {want}");
+        }
+        let err = crate::parser::model_parser::parse_model_string(
+            &crate::test_models::ODE_6.replace("y = central / V", "obs_scale = V * TIME"),
+        )
+        .err()
+        .expect("TIME in obs_scale is rejected");
+        assert!(err.contains("#1028") && err.contains("Form C"), "{err}");
+    }
+
+    /// #3248: a subject whose covariates do not vary is divided by exactly what it was
+    /// before the per-observation divisor — the baseline `t = 0` `pk_param_fn` snapshot —
+    /// bit for bit, on the ODE walk and on the closed form (whose scale also reads `WT`).
+    #[test]
+    fn static_covariate_obs_scale_is_bit_identical_to_the_baseline_snapshot() {
+        let s = wt_subject(false);
+        let (theta, eta) = ([4.0, 30.0, 1.2], [0.1, -0.2]);
+        let ode = ode_wt_on_v("TVV * (WT/70) * exp(ETA_V)", "obs_scale = V");
+        let closed = crate::parser::model_parser::parse_model_string(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+             theta TVKA(1.2, 0.05, 20.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.06\n  \
+             sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+             V = TVV * (WT/70) * exp(ETA_V)\n  KA = TVKA\n[structural_model]\n  \
+             pk one_cpt_oral(cl=CL, v=V, ka=KA)\n[scaling]\n  obs_scale = V * WT / 700\n\
+             [error_model]\n  DV ~ proportional(PROP_ERR)\n",
+        )
+        .expect("the closed-form fixture parses");
+        for mut model in [ode, closed] {
+            let scaled = crate::pk::compute_predictions_with_tv(&model, &s, &theta, &eta);
+            let pk0 = (model.pk_param_fn)(&theta, &eta, &s.covariates, 0.0);
+            let base =
+                model.scaling.build_obs_scale_array(&theta, &eta, &s.covariates, &pk0, &s.obs_cmts);
+            model.scaling = ScalingSpec::None;
+            let raw = crate::pk::compute_predictions_with_tv(&model, &s, &theta, &eta);
+            let want: Vec<f64> = raw.iter().zip(&base).map(|(r, b)| r / b).collect();
+            assert_eq!(scaled, want);
+        }
     }
 
     #[test]

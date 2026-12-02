@@ -853,6 +853,7 @@ fn each_parsable_refusal_names_its_construct_and_statement() {
         ("  d/dt(x1) = sin(x1)", "`sin`", "`d/dt(x1)`"),
         ("  d/dt(x1) = cos(x1)", "`cos`", "`d/dt(x1)`"),
         ("  d/dt(x1) = pnorm(x1)", "`pnorm`", "`d/dt(x1)`"),
+        ("  d/dt(x1) = -boxcox(x1, 0.5)", "`boxcox`", "`d/dt(x1)`"),
         // The site is the assignment, not the derivative that reads it.
         ("  E = tanh(A)\n  d/dt(x1) = -E * x1", "`tanh`", "the assignment to `E`"),
         // A later statement: the first refusal in program order is the one named.
@@ -1195,6 +1196,52 @@ fn sqrt_at_its_guard_is_the_interpreter_bit_for_bit_on_every_route() {
     }
 }
 
+/// An `[odes]` `sqrt` recorded through `apply_unary` (the interpreter, over the recording type)
+/// at a positive argument and run at zero or below holds the plan's checks, with the VM's flat
+/// `+0` and zero jets to second order (#3002). With the guarded branches in `Op::Sqrt` instead,
+/// each was a guard and the plan declined the segment.
+#[test]
+fn a_recorded_ode_sqrt_holds_at_a_non_positive_argument() {
+    use super::kernel_jit::{begin, end, Tr};
+    use crate::sens::num::vm::Layout;
+    let prog = program("  d/dt(x1) = sqrt(x1)\n  d/dt(x2) = 0\n  d/dt(x3) = 0");
+    begin();
+    let c = |v| <Tr as PkNum>::from_f64(v);
+    let mut vars = bind(
+        &prog,
+        &[Tr::eta(0, 0.25), c(0.0), c(0.0)],
+        &vec![c(0.0); crate::types::MAX_PK_PARAMS + 2],
+        &[c(1.75); 4],
+    );
+    let mut du = vec![c(0.0); 3];
+    let _time = ModelTimeGuard::enter(1.75);
+    eval_statements_g::<Tr>(
+        &prog.stmts,
+        &[],
+        &[],
+        &[],
+        &mut vars,
+        Some(&mut du),
+        &mut vec![],
+        &[],
+        &[],
+    );
+    let rec = end(Some(vec![du[0].reg()])).expect("records");
+    let lay = Layout { n: 1, m: 1, th: false, wide: false, tan: 0 };
+    let plan = rec.plan(lay, 1, 0).expect("plans");
+    let l = lay.lanes();
+    for (at, want) in
+        [(0.36, [0.6, 1.0 / 1.2, -0.25 / 0.36f64.powf(1.5)]), (0.0, [0.0; 3]), (-0.25, [0.0; 3])]
+    {
+        let mut du = vec![0.0; 2 * l];
+        plan.forward_layout(lay, &[at, 1.0, 0.0], &[], &mut du).expect("runs");
+        assert_eq!(du[l], 1.0, "the plan's checks hold at {at}");
+        for (k, w) in want.iter().enumerate() {
+            assert!((du[k] - w).abs() < 1e-12, "sqrt({at}) lane {k}: {} vs {w}", du[k]);
+        }
+    }
+}
+
 /// `sqrt`'s jets on the compiled routes against central finite differences of the `f64`
 /// RHS: the register code (`Dual2`), at points
 /// where every `sqrt` argument is positive, plus the reverse pass against forward tangents.
@@ -1267,4 +1314,83 @@ fn sqrt_derivatives_match_finite_differences() {
         worst = worst.max(w);
     }
     assert!(worst < 1e-12, "reverse vs forward tangents {worst:e}");
+}
+
+/// Powers whose base is exactly zero: below 1 (a Hill term on a concentration that starts at
+/// zero), through a parameter, and exactly 1.
+const ZERO_BASE_POW_ODES: &str = "  d/dt(x1) = x1^0.56
+  d/dt(x2) = x2^C
+  d/dt(x3) = x3^1";
+
+/// The native tangent Jacobian (`OdeRhsProgram::native_jacobian`, a Rosenbrock step's `J`) at a
+/// zero base is the jet fallback's, bit for bit: the forward duals' slope there, `1` for `x¹`
+/// (which is `x`) and `0` for every other exponent, finite. Taken
+/// literally, `0.56·0^(−0.44)` is `inf`, and a zero tangent times it is `NaN`; that left `W`
+/// singular at every step size, so `rodas5p`, `rosenbrock23` and `rodas4` could not take one
+/// step from an oral dose on a Hill coefficient below 1 (#3158). At a positive base the two
+/// still agree, the control. Dies when `powf_base_slope` drops its zero-base selection in
+/// `rhs_ir::tangent` (the `NaN`), or drops its `y ≠ 1` conjunct (`x3^1`'s slope reads `0`).
+#[test]
+fn the_native_jacobian_of_a_power_at_a_zero_base_is_the_jets() {
+    let prog = program(ZERO_BASE_POW_ODES);
+    let n_params = crate::types::MAX_PK_PARAMS + 2;
+    let p: Vec<f64> = (0..n_params).map(|i| 0.4 + i as f64 / 5.0).collect();
+    let native = prog.program_jacobian(false).expect("powers compile natively");
+    for x in [0.0, 0.7] {
+        let u = [x, x, x];
+        let (mut a, mut at) = (vec![9.0; 9], vec![9.0; 3]);
+        let (mut b, mut bt) = (vec![9.0; 9], vec![9.0; 3]);
+        assert!(native.eval(&u, &p, 1.0, &mut a, &mut at));
+        crate::ode::predictions::jet_jacobian(&prog, &u, &p, 1.0, false, &mut b, &mut bt);
+        assert!(a.iter().all(|v| v.is_finite()), "x = {x}: {a:?}");
+        assert!(bits_eq(&a, &b) && bits_eq(&at, &bt), "x = {x}: native {a:?} vs jet {b:?}");
+        if x == 0.0 {
+            // `x¹ = x` keeps its slope; the others are flat at the zero base.
+            let want = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+            assert!(bits_eq(&a, &want), "zero-base slopes: {a:?}");
+        } else {
+            assert!(a[0] > 0.0 && a[4] > 0.0 && a[8] == 1.0, "live slopes: {a:?}");
+        }
+    }
+}
+
+/// The reverse pass at a zero base takes the same zero slope as the forward tangent
+/// (`powf_base_slope`), so its adjoint is finite (before #3158 it was `g·inf`), and `x¹`'s is
+/// the seed itself. Dies when `rhs_ir::reverse` drops the zero-base selection.
+#[test]
+fn the_reverse_pass_of_a_power_at_a_zero_base_is_finite() {
+    use super::ir;
+    let prog = program(ZERO_BASE_POW_ODES);
+    let reg = prog.reg.as_ref().expect("powers compile");
+    let fwd = ir::forward(&reg.code, reg.n_regs, ir::Layout::F64);
+    let rev = ir::reverse(&fwd);
+    let n_params = crate::types::MAX_PK_PARAMS + 2;
+    let mut u = vec![0.0; 3];
+    let mut p: Vec<f64> = (0..n_params).map(|i| 0.4 + i as f64 / 5.0).collect();
+    let (mut s, mut du) = (vec![1.0, 0.0, 0.0, f64::EPSILON], vec![0.0; 3]);
+    let (mut ub, mut pb, mut sb) = (vec![0.0; 3], vec![0.0; n_params], vec![0.0; 4]);
+    let mut db = vec![1.0; 3];
+    ir::interpret(&rev, &mut [&mut u, &mut p, &mut s, &mut du, &mut ub, &mut pb, &mut sb, &mut db]);
+    assert!(bits_eq(&ub, &[0.0, 0.0, 1.0]), "zero-base adjoints: {ub:?}");
+    assert!(pb.iter().all(|v| v.is_finite()), "{pb:?}");
+}
+
+/// Every dual route takes the zero-base slope `powf_base_slope` takes: `1` for `x¹` (it is `x`,
+/// #3158 review), `0` for an exponent below 1 (whose true slope is infinite) and above 1, with
+/// the value `powf`'s. Mutation that reddens it: any of `DualT::pow`, `Dual2::powd` or
+/// `Taylor::pow` back to a constant at `x¹`.
+#[test]
+fn every_dual_takes_the_zero_base_power_slope() {
+    use crate::sens::jet::DualT;
+    use crate::sens::taylor::Taylor;
+    for (n, slope) in [(0.56, 0.0), (1.0, 1.0), (1.6, 0.0)] {
+        let d2 = PkNum::pow(<Dual2<1> as PkNum>::var(0.0, 0), <Dual2<1> as PkNum>::from_f64(n));
+        assert_eq!((d2.value, d2.grad[0]), (0.0, slope), "Dual2, n = {n}");
+        let dt = PkNum::pow(<DualT<1, f64> as PkNum>::var(0.0, 0), DualT::<1, f64>::from_f64(n));
+        assert_eq!((dt.v, dt.g[0]), (0.0, slope), "DualT, n = {n}");
+        type S = Taylor<1, 3, 4>;
+        let ty = PkNum::pow(<S as PkNum>::var(0.0, 0), <S as PkNum>::from_f64(n));
+        assert_eq!((ty.c[0], ty.c[1]), (0.0, slope), "Taylor, n = {n}");
+        assert!(ty.c[2..].iter().all(|&c| c == 0.0), "Taylor, n = {n}: {:?}", ty.c);
+    }
 }

@@ -7,7 +7,7 @@ description-meta: "The .ferxsearch file: a TOML search configuration whose space
 
 > **Maturity: alpha** — see [Feature Maturity](../maturity.qmd) for what this means.
 
-Every automated model-development tool in `ferx-tools` — covariate search,
+Every automated model-development tool in `ferx-search` — covariate search,
 structural search, variability search — is the same loop: generate a candidate
 model, fit it, rank it. What differs between runs is *what to search over*, and
 that is configuration, not model. The
@@ -46,6 +46,7 @@ cutoff = 3.84
 require_converged    = true
 max_condition_number = 1000.0
 max_correlation      = 0.95
+max_rse_pct          = 1000.0
 reject_on_boundary   = true
 
 [run]
@@ -286,9 +287,12 @@ a structural search) is the tool's, and omitting it leaves the tool's default.
 
 `[strictness]` maps one-to-one onto `ferx-core`'s `Strictness` predicate
 (#1177): `require_converged`, `require_covariance`, `max_condition_number`,
-`max_correlation`, `reject_on_boundary`, `reject_init_stall`. Every key is
-optional; an unstated key keeps the engine default. While either threshold
-is enabled (both are by default), a candidate whose covariance step had to floor a Hessian
+`max_correlation`, `max_rse_pct`, `reject_on_boundary`, `reject_init_stall`.
+Every key is optional; an unstated key keeps the engine default.
+`max_rse_pct` (default 1000) excludes a candidate with a free θ whose relative
+standard error exceeds that percentage — a collapsed compartment whose
+covariance matrix is otherwise well-conditioned (#1557). While any threshold
+is enabled (all three are by default), a candidate whose covariance step had to floor a Hessian
 eigenvalue is excluded too, since the floor hides exactly the collapse the
 thresholds look for (#1512; see
 [Strictness](../api/fitting.qmd#strictness-check_strictness)). Under automation an init
@@ -318,7 +322,7 @@ data with the same settings is re-scored under this file's `[rank]` and
 ## From Rust
 
 ```rust
-use ferx_tools::search::SearchConfig;
+use ferx_search::search::SearchConfig;
 
 let cfg = SearchConfig::load("warfarin.ferxsearch")?;   // parsed + coverage-checked
 let base = cfg.load_base()?;                              // model text, parsed model, data

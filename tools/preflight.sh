@@ -36,19 +36,20 @@ script_path="${BASH_SOURCE[0]}"
 repo_root="$(cd "$(dirname "$script_path")/.." && pwd)"
 cd "$repo_root"
 
-# Mirror `ci.yml`'s workflow-level `RUSTUP_TOOLCHAIN: nightly`.
+# Mirror `ci.yml`'s workflow-level `RUSTUP_TOOLCHAIN: stable`
+# (`tests/preflight_owns_the_fast_gates.rs` pins the two equal).
 #
-# `rust-toolchain.toml` says `nightly`, but it is NOT the last word: an inherited
+# `rust-toolchain.toml` says `stable`, but it is NOT the last word: an inherited
 # `RUSTUP_TOOLCHAIN`, or a `rustup override` on this directory or any parent,
 # both beat it. Measured in this repo — `RUSTUP_TOOLCHAIN=stable cargo fmt
-# --version` reports `rustfmt 1.9.0-stable` where a plain `cargo fmt --version`
-# reports `1.10.0-nightly`. Running the fast gates on a channel CI never uses is
-# the exact local/CI split this script exists to remove, and clippy is where it
-# bites: whole lint groups are nightly-only, so a stable run is quietly laxer.
+# --version` reports `rustfmt 1.9.0-stable` where a nightly override reports
+# `1.10.0-nightly`. Running the fast gates on a channel CI never uses is the
+# exact local/CI split this script exists to remove, and clippy is where it
+# bites: the lint set differs by channel (nightly's `unused` group is larger).
 #
 # `:-` so a caller who sets it deliberately (bisecting a toolchain regression,
 # say) still wins.
-export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
 
 # ── The group list ──────────────────────────────────────────────────────────
 # The ONE place groups are enumerated. Argument validation, the default
@@ -60,7 +61,7 @@ export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
 # current user's numeric group IDs, and it wins. The first draft used it and
 # every group name silently became a GID — `unknown group 'check' — expected one
 # of: 20 12 61 ...`.
-ALL_GROUPS=(changelog fmt check clippy rustdoc docs patterns public-api debug-assertions release-semantics)
+ALL_GROUPS=(changelog licenses fmt check clippy rustdoc docs patterns public-api debug-assertions release-semantics no-search)
 
 # Groups that are NOT in the default selection.
 #
@@ -87,9 +88,13 @@ ALL_GROUPS=(changelog fmt check clippy rustdoc docs patterns public-api debug-as
 # any more. Both directions are pinned in
 # `tests/preflight_owns_the_fast_gates.rs`.
 #
+# `no-search` (#3187) is the third, and not part of the pair: it RUNS the `ferx-cli`
+# tests on the build without model search, and asserts that build's dependency graph.
+# Its compile and lint halves sit in `check` and `clippy`, which are default.
+#
 # `--help` and `--list` still enumerate them, and that test pins this array, so an
 # opt-in group cannot quietly become a group that nothing ever runs.
-OPT_IN_GROUPS=(debug-assertions release-semantics)
+OPT_IN_GROUPS=(debug-assertions release-semantics no-search)
 
 is_opt_in() {
   local candidate="$1" g
@@ -141,9 +146,13 @@ one thing under a live guard and another without it. CI runs this one as
 NOT covered by the DEFAULT set: the test jobs. \`cargo check --tests\` COMPILES
 the test targets but runs nothing, so \`Tests + coverage (core)\` can still go red
 after a green preflight. The default set gates compilation and lint, not
-behaviour. Four exceptions: \`docs\` and \`patterns\`, whose gates ARE their test
+behaviour. Exceptions: \`docs\` and \`patterns\`, whose gates ARE their test
 runs (a walk over \`docs/\`, and a parse of the test code against
-\`tools/lint-rules/\` — not a fit), and the two opt-in suites above.
+\`tools/lint-rules/\` — not a fit), and the opt-in suites above.
+
+\`no-search\` RUNS the \`ferx-cli\` tests on the binary built without its
+\`search\` feature (#3187), and asserts that build does not depend on
+\`ferx-search\`. CI runs it as \`No-search build\`.
 
 \`changelog\` compiles nothing: it validates the \`changelog.d/\` fragments
 (#1545). Whether a PR needs one is \`tools/changelog.sh require\`, run in CI by
@@ -257,13 +266,24 @@ group_changelog() {
   run tools/changelog.sh check
 }
 
+group_licenses() {
+  CI_JOB="Licenses"
+  # #3183: ferx-search is LGPL-3.0-or-later, the rest MIT, and every crate
+  # tarball must carry its own texts (the 0.4.0 ferx-tools and ferx-cli
+  # tarballs had none). Checks the `license` fields, the SPDX headers, the
+  # license files in `cargo package --list`, and that
+  # crates/ferx-cli/THIRD-PARTY-NOTICES.txt (`ferx --licenses`) matches
+  # Cargo.lock. No compile.
+  run tools/check-licenses.sh
+}
+
 group_fmt() {
   CI_JOB="Format"
   # `--all`: without it `cargo fmt` touches only the root package, so
-  # `crates/ferx-tools` and `crates/ferx-cli` go unchecked (#1114).
+  # the workspace members go unchecked (#1114).
   #
-  # No `+nightly`: `rust-toolchain.toml` pins the channel locally and the
-  # workflow exports `RUSTUP_TOOLCHAIN: nightly`. `.githooks/pre-commit` calls
+  # No `+stable`: `rust-toolchain.toml` pins the channel locally and the
+  # workflow exports `RUSTUP_TOOLCHAIN: stable`. `.githooks/pre-commit` calls
   # THIS group rather than repeating the command, so the hook, the local gate
   # and CI are one owner.
   run cargo fmt --all -- --check
@@ -278,7 +298,7 @@ group_check() {
   # other per-PR job sets both — so those Tier-3 TTE tests compile in *neither*.
   # Without this a renamed public API or changed `FitResult` field lands green and
   # only breaks the nightly slow-tests run, decoupled from the offending PR.
-  # Compile-only: the tests themselves stay nightly per the tier rules.
+  # Compile-only: the tests themselves run in `slow-tests.yml` per the tier rules.
   # (#441 review finding #3.)
   run cargo check --tests --no-default-features --features ci,survival,slow-tests
 
@@ -311,7 +331,16 @@ group_check() {
   # contains this feature". Qualified this way it resolves to the SAME feature set
   # as the lines above, so the members link the rlib already built instead of
   # forcing a second `ferx-core` compile under a different feature hash.
-  run cargo check -p ferx-tools -p ferx-cli --tests --no-default-features --features ferx-core/ci
+  #
+  # `ferx-cli/search` by name: `--no-default-features` reaches every selected package,
+  # so without it the eight search subcommands and their tests drop out of this line
+  # with the line still green (#3187).
+  run cargo check -p ferx-tools -p ferx-search -p ferx-cli --tests --no-default-features --features ferx-core/ci,ferx-cli/search
+
+  # The other side of that feature: the binary built WITHOUT model search (#3187), so a
+  # search-only import or helper left ungated in `ferx-cli` fails here, not in the first
+  # downstream build that turns `search` off. Same `ferx-core/ci` hash as above.
+  run cargo check -p ferx-cli --tests --no-default-features --features ferx-core/ci
 }
 
 group_clippy() {
@@ -338,14 +367,13 @@ group_clippy() {
   # and 579 for `lib test`, and 354 of the second number is the first counted again,
   # so adding them overstates the total by a third. Measured that way once here, and
   # the corrected figures are the ones above.) It would also put a MOVING surface in
-  # the gate: CI installs a fresh
-  # nightly every run (see the note below), and clippy's warn-level lint set grows
-  # with it, so an unrelated PR would go red on a lint that did not exist when it was
-  # opened. `unused` is smaller on the first count and SLOWER, not still, on the second.
+  # the gate: clippy's warn-level lint set grows with every toolchain roll (see the
+  # note below), so an unrelated PR would go red on a lint that did not exist when it
+  # was opened. `unused` is smaller on the first count and SLOWER, not still, on the second.
   # Measured with `rustc -W help` on the three toolchains installed here: the group holds
   # 23 lints on `stable` and on `nightly-2026-05-29`, and 25 on the `nightly` of
   # 2026-08-29 — `repeated_reprs` and `unreachable_cfg_select_predicates` joined it
-  # inside three months of one channel. So the argument is blast radius and recovery, not
+  # inside three months of the nightly channel (CI ran nightly until #3238). So the argument is blast radius and recovery, not
   # stasis: a couple of lints a quarter, each stating that one item is unused, where the
   # fix is deleting the item rather than an 800-finding cleanup. Do not write this down as
   # "long-stable" again — one `rustc -W help` is the measurement.
@@ -353,7 +381,7 @@ group_clippy() {
   # Two consequences worth knowing before you hit one. Denying a GROUP also promotes its
   # allow-by-default members: `unused_extern_crates` and `unused_macro_rules` are `allow`
   # in `rustc -W help` but in `unused`, so a `macro_rules!` arm nothing invokes is an
-  # error here even though a plain nightly build never mentions it. And `dead_code` never
+  # error here even though a plain build never mentions it. And `dead_code` never
   # fires on a `pub` item and counts a test-only reader as a use under `--all-targets` —
   # which is exactly what the two `#[cfg(test)]`s in #1470 rely on, and the reason a green
   # run means "nothing unused among non-`pub` items", not "no dead code". The tree is
@@ -371,7 +399,7 @@ group_clippy() {
   #
   # What it does NOT cover: `slow-tests` is off here, so an unused item inside a
   # `slow-tests`-gated body is still invisible. Denying it would also be wrong — the
-  # nightly job that compiles that code is where it is used.
+  # scheduled slow-tests job that compiles that code is where it is used.
   #
   # `markov` and `nn` so the CTMM module and the covariate-NN / DCM stack are linted
   # too (both compiled out of the base `ci` build). `markov = ["survival"]`, so this
@@ -383,10 +411,10 @@ group_clippy() {
   # That gap hid 6 `approx_constant` ERRORS (not warnings) that the default
   # invocation exits 0 on (#1023).
   #
-  # NOTE: CI installs a FRESH nightly every run, so its lint set is newer than a
-  # local toolchain unless you have updated recently — one of those 6
+  # NOTE: CI installs the CURRENT stable every run, so after a stable release its
+  # lint set is newer than a local toolchain you have not updated — one of those 6
   # (`EULER_GAMMA`, `src/stats/special.rs`) is invisible to an old clippy. Run
-  # `rustup update nightly` before trusting a green result here.
+  # `rustup update stable` before trusting a green result here.
   run cargo clippy --no-default-features --features ci,markov,nn --all-targets -- -Dunused
 
   # The same gate on the feature set ferx-core SHIPS with (`default = []`, which is what
@@ -411,13 +439,19 @@ group_clippy() {
   # ferx-core line) because the members' test code is a meaningful share of their
   # line count while they are still small.
   #
-  # The `--` args reach BOTH `-p` packages, not just the last one — worth stating
+  # The `--` args reach EVERY `-p` package, not just the last one — worth stating
   # because the opposite would make half this line decoration, and it is not obvious
   # from cargo's docs. Verified by injecting an unused import into each crate on its
   # own: ferx-tools alone and ferx-cli alone each give `error: unused import` and
   # exit 101 from this exact command.
-  run cargo clippy -p ferx-tools -p ferx-cli --tests --no-default-features \
-    --features ferx-core/ci,ferx-core/markov,ferx-core/nn -- -Dunused
+  # `ferx-cli/search` for the reason given in `group_check` (#3187).
+  run cargo clippy -p ferx-tools -p ferx-search -p ferx-cli --tests --no-default-features \
+    --features ferx-core/ci,ferx-core/markov,ferx-core/nn,ferx-cli/search -- -Dunused
+
+  # The no-search binary (#3187). `-Dunused` is the point: an item read only by a search
+  # subcommand is dead here, and `-Dunused` is per feature set, so the line above cannot
+  # see it. `ferx-core/ci` alone shares the `--lib` line's ferx-core build.
+  run cargo clippy -p ferx-cli --tests --no-default-features --features ferx-core/ci -- -Dunused
 }
 
 group_docs() {
@@ -432,7 +466,7 @@ group_docs() {
   run cargo test -p docs-lint
 
   # `docs-lint` is outside the `Clippy` group's package list (which is scoped to
-  # `ferx-core` and its two members), so without this line the crate would be
+  # `ferx-core` and the library/CLI members), so without this line the crate would be
   # linted by nothing. Cheap: the compile above already warmed it.
   #
   # `-Dunused` for the same reason as `group_clippy`, and it has to be repeated here
@@ -491,9 +525,9 @@ group_rustdoc() {
 
   # The members, for the same reason clippy checks them separately (#1114):
   # a workspace-root `cargo doc` documents only the root package, so
-  # `ferx-tools` and `ferx-cli` would be gated by nothing.
-  run env RUSTDOCFLAGS=-Dwarnings cargo doc -p ferx-tools -p ferx-cli --no-deps \
-    --no-default-features --features ferx-core/ci,ferx-core/markov,ferx-core/nn
+  # `ferx-tools`, `ferx-search` and `ferx-cli` would be gated by nothing.
+  run env RUSTDOCFLAGS=-Dwarnings cargo doc -p ferx-tools -p ferx-search -p ferx-cli --no-deps \
+    --no-default-features --features ferx-core/ci,ferx-core/markov,ferx-core/nn,ferx-cli/search
 }
 
 group_public_api() {
@@ -601,6 +635,23 @@ group_release_semantics() {
   # second copy of the coverage jobs with every test still green.
   run env FERX_REQUIRE_NO_DEBUG_ASSERTIONS=1 cargo test --lib --profile ci-fast \
     --no-default-features --features ci,markov,nn
+}
+
+group_no_search() {
+  CI_JOB="No-search build"
+  # `ferx-cli` with its default-on `search` feature OFF (#3187). The compile and lint
+  # halves are in `check` and `clippy`; this group holds what they cannot show.
+  #
+  # The graph first: an unconditional `ferx-search` edge (or a member feature that turns
+  # it back on) builds and passes every test below while the binary still carries the
+  # whole search layer.
+  run tools/no-search-tree.sh
+
+  # The CLI tests on that build: the search names still dispatch, to the
+  # built-without-search error, and every other tool behaves as in the default build.
+  # The dev profile: the fits these tests run are small (the whole run is ~2 s locally),
+  # so an optimised build would cost more compile than it saves.
+  run cargo test -p ferx-cli --no-default-features --features ferx-core/ci
 }
 
 # ── Drive ───────────────────────────────────────────────────────────────────

@@ -90,7 +90,8 @@ impl<const N: usize> Dual2<N> {
         }
         let (n, a) = (e.value, self.value);
         if a == 0.0 {
-            return Self::constant(a.powf(n));
+            // `x¹` is `x`, whose slope at zero is `1`; every other exponent is flat (#3158).
+            return if n == 1.0 { self } else { Self::constant(a.powf(n)) };
         }
         self.lift2(a.powf(n), n * a.powf(n - 1.0), n * (n - 1.0) * a.powf(n - 2.0))
     }

@@ -32,8 +32,9 @@ pub(crate) use validation::{
     check_covariate_levels, check_covariate_model_bound, check_covariates, check_dose_compartments,
     check_endpoint_routing, check_kappa_weights, check_level_index_columns,
     check_modeled_dose_rates, check_ode_method_linear, check_packed_start_in_box,
-    check_residual_magnitude, check_simulation_data, check_unbound_theta_levels,
-    check_variance_init_rails, unbound_level_refusal, LevelDataEntry, UnboundLevelsEntry,
+    check_per_cmt_scaling, check_residual_magnitude, check_simulation_data,
+    check_unbound_theta_levels, check_variance_init_rails, unbound_level_refusal, LevelDataEntry,
+    UnboundLevelsEntry,
 };
 pub use validation::{
     check_experimental_features, check_model_data, check_model_data_rule,
@@ -41,22 +42,20 @@ pub use validation::{
     validate_output_columns,
 };
 #[cfg(feature = "survival")]
-pub(crate) use validation::{
-    check_rtte_records_diags, check_survival_time_dependent_pk_diags, check_survival_tv_covariates,
-};
+pub(crate) use validation::{check_rtte_records_diags, check_survival_tv_covariates};
 pub(crate) use validation::{data_read_diagnostic, model_source_refusal};
 // The `Option<String>` core the `_diags` form wraps; only its unit tests read it directly.
 #[cfg(all(test, feature = "markov"))]
 pub(crate) use validation::check_ctmm_time_dependent_pk;
-#[cfg(all(test, feature = "survival"))]
-pub(crate) use validation::check_survival_time_dependent_pk;
 
 // ── production submodules (peeled from this file) ──
 mod adaptive;
+mod adaptive_contrast;
 mod adaptive_decomposition;
 mod adaptive_inputs;
 mod adaptive_summary;
 mod fit;
+mod lower_optimum_probe;
 mod output_columns;
 pub(crate) mod postfit;
 mod predict;
@@ -76,8 +75,11 @@ pub use crate::covariate_stats::{assert_covariate_model_bound, bind_covariate_st
 pub(crate) use crate::entry_refusals::{adaptive_spec, adaptive_unsupported_diag};
 pub use adaptive::{
     simulate_adaptive, simulate_adaptive_from_spec, simulate_adaptive_from_spec_with_inputs,
-    simulate_adaptive_with_inputs, AdaptiveSimulateOptions, AdaptiveSimulationResult,
-    DrawnParameters,
+    simulate_adaptive_with_inputs, AdaptiveRunManifest, AdaptiveSimulateOptions,
+    AdaptiveSimulationResult, DrawnParameters,
+};
+pub use adaptive_contrast::{
+    decompose_contrast, summarize_contrast, AdaptiveArmLabels, AdaptiveContrast,
 };
 pub use adaptive_decomposition::{
     decompose_adaptive, AdaptiveComponentStatus, AdaptiveDecomposition, AdaptiveDecompositionSkip,
@@ -110,7 +112,7 @@ pub(crate) use output_columns::{compute_extra_output_columns, trapezoid};
 // call them directly.
 pub(crate) use postfit::{
     absorption_flip_flop_ebe_warning, apply_held_at_bound, apply_sir_result,
-    boundary_estimate_warning, compute_eps_shrinkage, compute_eta_shrinkage, compute_param_corr,
+    boundary_estimate_warning, compute_eps_shrinkage, compute_eta_shrinkage,
     compute_subject_results, contribution_terms, cov_diagnostics, covariate_relation_estimates,
     degenerate_cl_v_warning, eps_shrinkage_warning, eta_shrinkage_warning,
     extract_mixture_override_se, extract_residual_correlation_se, extract_standard_errors,
@@ -228,7 +230,9 @@ pub(crate) use simulate::{correlated_residual_draw, draw_correlations, SimClasse
 ///
 /// Production code routes through [`pk::compute_predictions_with_tv`] (the
 /// TV-covariate-aware dispatcher) instead; this baseline-only helper now only
-/// backs the TV-vs-no-TV gap assertions in the regression tests.
+/// backs the TV-vs-no-TV gap assertions in the regression tests. Its `[scaling]` step
+/// is `apply_scaling`, per observation since #3248, so only the structural part is
+/// baseline.
 #[cfg(test)]
 pub(crate) fn model_preds(
     model: &CompiledModel, subject: &Subject, pk_params: &PkParams, theta: &[f64], eta: &[f64],
@@ -466,12 +470,7 @@ mod simulate_with_uncertainty_tests;
 #[path = "tests/sim_zero_omega_tests.rs"]
 mod sim_zero_omega_tests;
 
-// #1853: an ODE-accumulated hazard integrates one `TIME = 0` `$PK` snapshot, so a
-// `TIME`-dependent disposition / `init()` is refused — the `TIME` axis of #741's freeze.
-#[cfg(all(test, feature = "survival"))]
-#[path = "tests/survival_time_dependent_pk_tests.rs"]
-mod survival_time_dependent_pk_tests;
-// #1918: the same freeze on a drug-driven CTMM generator's `[odes]` solve.
+// #1918: a TIME-dependent disposition on a drug-driven CTMM generator's `[odes]` solve.
 #[cfg(all(test, feature = "markov"))]
 #[path = "tests/ctmm_time_dependent_pk_tests.rs"]
 mod ctmm_time_dependent_pk_tests;
@@ -563,6 +562,9 @@ mod tests_derived_iov_kappa;
 mod adaptive_sim_tests;
 
 // ── Tests: the population summary, bands and prediction interval (#946 PR2) ──
+#[cfg(test)]
+#[path = "tests/adaptive_contrast_tests.rs"]
+mod adaptive_contrast_tests;
 #[cfg(test)]
 #[path = "tests/adaptive_decomposition_tests.rs"]
 mod adaptive_decomposition_tests;
