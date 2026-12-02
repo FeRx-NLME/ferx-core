@@ -596,7 +596,7 @@ The following IOV-related fields are populated on `FitResult` and printed by `pr
 | `se_kappa` | Standard errors for IOV omega elements (requires `covariance = true`) |
 | `ebe_kappas` | Per-subject, per-occasion kappa EBEs. `ebe_kappas[i][k]` is the kappa vector for subject *i*, occasion *k* |
 
-When the dataset has occasion labels the sdtab CSV gains an `OCC` column (one row per observation, the subject's occasion index for that row).
+When the dataset has occasion labels the sdtab CSV gains an `OCC` column (one row per observation, the subject's occasion index for that row). An observation with no label, which reads κ = 0, gets an empty `OCC` cell there and in a `.fitrx` bundle's `predictions.csv`, not `0`, which may be a real occasion (issue #3279).
 
 `shrinkage_kappa` (pooled) and `shrinkage_kappa_by_occ` (per occasion slot) report kappa shrinkage over the occasion groups an observation informs; a group no observation can read is left out (#1911). See [Output files](../output.qmd).
 

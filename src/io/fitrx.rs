@@ -87,7 +87,8 @@ pub struct LoadedFit {
 struct RecordedRows {
     time: Vec<f64>,
     dv: Vec<f64>,
-    occ: Vec<u32>,
+    /// `None` is an unlabelled observation, which reads κ = 0 (#3271).
+    occ: Vec<Option<u32>>,
 }
 
 /// Where `predictions.csv` gets the columns [`FitResult`] does not hold.
@@ -122,12 +123,12 @@ impl ObservedRows<'_> {
         }
     }
 
-    fn occ(&self, subject: usize, j: usize) -> u32 {
-        let occasions = match self {
-            Self::Population(p) => &p.subjects[subject].occasions,
-            Self::Recorded(rows) => &rows[subject].occ,
-        };
-        occasions.get(j).copied().unwrap_or(0)
+    /// The observation's occasion label; `None` (an empty cell) when it has none.
+    fn occ(&self, subject: usize, j: usize) -> Option<u32> {
+        match self {
+            Self::Population(p) => crate::pk::obs_row_occasion(&p.subjects[subject], j),
+            Self::Recorded(rows) => rows[subject].occ.get(j).copied().flatten(),
+        }
     }
 }
 
@@ -2128,7 +2129,9 @@ fn write_predictions_csv<W: Write>(
             }
             if any_occ {
                 row.push(',');
-                row.push_str(&rows.occ(si, j).to_string());
+                if let Some(occ) = rows.occ(si, j) {
+                    row.push_str(&occ.to_string());
+                }
             }
             writeln!(w, "{}", row)?;
         }
@@ -2455,7 +2458,7 @@ fn parse_recorded_rows(preds_csv: &str, subjects: &[SubjectResult]) -> Vec<Recor
                     recorded.dv.push(number(&fields, i));
                 }
                 if let Some(i) = occ_i {
-                    recorded.occ.push(fields.get(i).and_then(|c| c.parse().ok()).unwrap_or(0));
+                    recorded.occ.push(fields.get(i).and_then(|c| c.parse().ok()));
                 }
             }
             recorded
@@ -9042,6 +9045,30 @@ mod tests {
         let preds = std::str::from_utf8(&b["predictions.csv"]).unwrap();
         assert!(preds.contains(",OCC") && preds.contains("24.125"), "{preds}");
         assert_eq!(a, b);
+    }
+
+    /// An unlabelled observation reads κ = 0 (#3271): `predictions.csv` leaves its `OCC`
+    /// empty rather than writing occasion 0 (#3279), and a re-save from the bundle alone
+    /// reads the empty cell back as unlabelled, so the two bundles agree.
+    #[test]
+    fn an_unlabelled_observation_has_an_empty_occ_cell() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut r, mut p) = fixture_2696();
+        r.model_text = Some("src\n".into());
+        for s in &mut p.subjects {
+            s.occasions = vec![0, 2];
+        }
+        let first = save_fit_to_bytes(&r, &p, "src\n", SaveFitOptions::default()).unwrap();
+        let entries = entries_2696(&first);
+        let preds = std::str::from_utf8(&entries["predictions.csv"]).unwrap();
+        let occ: Vec<&str> = preds.lines().skip(1).map(|l| l.rsplit(',').next().unwrap()).collect();
+        // The fixture's S2 holds two observations, both labelled.
+        assert_eq!(occ, ["0", "2", "", "0", "2"], "{preds}");
+
+        let loaded = load_fit_from_bytes_without_population(&first).unwrap();
+        let path = dir.path().join("second.fitrx");
+        save_fit_from_bundle(&loaded.fit, &first, &path, SaveFitOptions::default()).unwrap();
+        assert_eq!(entries, entries_2696(&std::fs::read(&path).unwrap()));
     }
 
     /// With no `model_text` the bundle's `model.ferx` is the text written.
