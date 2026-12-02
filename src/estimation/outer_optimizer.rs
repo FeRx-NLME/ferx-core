@@ -4616,6 +4616,12 @@ thread_local! {
     /// rejects without it, and a basin gap once the raise exceeds `BASIN_SHIFT_ABS_TOL`.
     pub(crate) static FORCED_STOP_PLATEAU: std::cell::Cell<Option<f64>> =
         const { std::cell::Cell::new(None) };
+    /// Makes the next attempt `optimize_nlopt` runs on this thread report
+    /// [`RestartCause::BasinShift`], once, so a test reaches the restart-chain hand-off
+    /// (`RestartLeg::continuing`) on a fixture that never shifts basin by itself (#2518). A
+    /// basin shift is adopted on a tie, so a converged first attempt still hands over.
+    pub(crate) static FORCE_BASIN_SHIFT_ONCE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// The best point an optimizer has seen — the single source of truth for "where the fit is",
@@ -4798,6 +4804,10 @@ pub(crate) fn optimize_nlopt(
             true,
             probe.map(|p| (p, ProbeWhen::Unmoved)),
         );
+        #[cfg(test)]
+        if FORCE_BASIN_SHIFT_ONCE.with(|f| f.replace(false)) {
+            return ((result, Some(RestartCause::BasinShift)), outcome.left_init);
+        }
         ((result, outcome.restart_cause()), outcome.left_init)
     };
     // #2506: a first attempt that never leaves its start is probed — restarted from a
