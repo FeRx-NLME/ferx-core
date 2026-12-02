@@ -1327,6 +1327,9 @@ fn direct_pk_time_synth_param_not_flagged_unused() {
         "direct pk(q=TIME) must not flag the synthetic __ferx_pktime_q as dead: {:?}",
         p.model.parse_warnings
     );
+    // No block's text names the synthetic slot, so only the analytical structural
+    // slots keep its TIME read on the time-varying route (#3349).
+    assert!(compiled_model_uses_time_builtin(&p.model));
 }
 
 /// #486: a user parameter using the reserved `__ferx_pktime_` prefix is rejected, and
@@ -8904,6 +8907,63 @@ fn ruv_indiv_mults(model_str: &str, wts: &[f64]) -> Vec<f64> {
 fn ruv_magnitude_reads_a_constant_assigned_in_individual_parameters() {
     let m = ruv_indiv_mults(&ruv_indiv_model("  ISPK = 3", "PROP_ERR * ISPK"), &[70.0]);
     assert_eq!(m, vec![3.0]);
+}
+
+/// #3349: a `TIME` read that reaches only names `[error_model]` reads does not
+/// set the routing flag. The magnitude substitutes the definition and evaluates it
+/// per observation (#2915), so the dynamics stay on the static route.
+fn time_routes(indiv: &str, mag: &str) -> bool {
+    let model = parse_full_model(&ruv_indiv_model(indiv, mag)).unwrap().model;
+    compiled_model_uses_time_builtin(&model)
+}
+
+#[test]
+fn time_read_only_by_error_model_leaves_the_routing_flag_unset() {
+    const W: &str = "  W = if (TIME > 5) 3 else 1";
+    // The issue's case, and the same TIME read reaching the error model through an
+    // intermediate: neither reaches the dynamics.
+    assert!(!time_routes(W, "PROP_ERR * W"));
+    assert!(!time_routes("  A = if (TIME > 5) 3 else 1\n  W = A * 2", "PROP_ERR * W"));
+    // Straddle: the structural model reading the same name, or a structural
+    // parameter reading the intermediate, sets it.
+    let cl_reads_w = format!("{W}\n  CL2 = CL * W");
+    let src = ruv_indiv_model(&cl_reads_w, "PROP_ERR * W")
+        .replace("pk one_cpt_iv(cl=CL, v=V)", "pk one_cpt_iv(cl=CL2, v=V)");
+    assert!(compiled_model_uses_time_builtin(&parse_full_model(&src).unwrap().model));
+    let src = ruv_indiv_model(
+        "  A = if (TIME > 5) 3 else 1\n  W = A * 2\n  CL2 = CL * A",
+        "PROP_ERR * W",
+    )
+    .replace("pk one_cpt_iv(cl=CL, v=V)", "pk one_cpt_iv(cl=CL2, v=V)");
+    assert!(compiled_model_uses_time_builtin(&parse_full_model(&src).unwrap().model));
+    // The ODE spelling the issue measured, and a dose attribute the engine reads by
+    // name with no textual reader, which counts.
+    let ode = |indiv: &str, mag: &str| {
+        let src = ruv_indiv_model(indiv, mag).replace(
+            "pk one_cpt_iv(cl=CL, v=V)",
+            "ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -(CL/V) * central",
+        );
+        compiled_model_uses_time_builtin(&parse_full_model(&src).unwrap().model)
+    };
+    assert!(!ode(W, "PROP_ERR * W"));
+    assert!(ode("  F1 = if (TIME > 5) 0.5 else 1", "PROP_ERR"));
+    // A name assigned inside an `if` still counts, read or not.
+    assert!(time_routes("  if (TIME > 5) {\n    W2 = 3\n  } else {\n    W2 = 1\n  }", "PROP_ERR"));
+}
+
+/// #3349: the routing flag cleared, the parameter is still evaluated at the time
+/// asked for when a caller reads it back (sdtab, postfit): the `TIME` guard follows
+/// the block's raw read, not the routing flag.
+#[test]
+fn time_read_only_by_error_model_still_evaluates_at_the_record_time() {
+    let src = ruv_indiv_model("  W = if (TIME > 5) 3 else 1", "PROP_ERR * W");
+    let model = parse_full_model(&src).unwrap().model;
+    assert!(!compiled_model_uses_time_builtin(&model));
+    let w = model.indiv_param_names.iter().position(|n| n == "W").unwrap();
+    let theta = model.default_params.theta.clone();
+    let cov = HashMap::from([("WT".to_string(), 70.0)]);
+    let at = |t| model.indiv_param_values(&theta, &[0.0], &cov, t, None)[w];
+    assert_eq!((at(1.0), at(10.0)), (1.0, 3.0));
 }
 
 /// A θ- and covariate-dependent definition, through a chain of two names: the
@@ -34528,10 +34588,10 @@ mod analytic_hazard_time_1919 {
             let model =
                 parse_model_string(&model(&ip, "  family = exponential\n  scale = LAM", ""))
                     .unwrap_or_else(|e| panic!("{label}: must parse, got: {e}"));
-            assert!(
-                compiled_model_uses_time_builtin(&model),
-                "{label}: straddle — the block must read TIME"
-            );
+            // The raw read: the routing flag is clear here, since no value the
+            // model reads depends on `TIME` (#3349).
+            let program = model.indiv_param_partials.indiv_param_program.as_ref().unwrap();
+            assert!(program.reads_time_builtin, "{label}: straddle — the block must read TIME");
         }
     }
 
