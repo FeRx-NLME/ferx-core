@@ -1240,12 +1240,19 @@ fn fit_unstamped(
     if options.n_starts <= 1 {
         // #3366: a converged fit with a near-singular Ω correlation is refit once from its
         // own θ̂/σ̂ with the initial Ω, on the same pool, and warns when that lands lower.
+        // Compared on the objective the fits minimised, as multi-start ranks them.
+        let nn_reg = crate::estimation::nn_reg::NnRegularizer::build(model, population, options);
+        let ranking = super::lower_optimum_probe::Ranking {
+            rank: |r: &FitResult| r.ofv + nn_reg.penalty_value(&r.theta),
+            penalized: nn_reg.is_active(),
+        };
         let run = || {
             fit_inner(model, scored_ref, pop_ref, init_params, options).map(|result| {
                 let probe = super::lower_optimum_probe::lower_optimum_warning(
                     &result,
                     init_params,
                     options,
+                    &ranking,
                     |start, opts| fit_inner(model, scored_ref, pop_ref, start, opts),
                 );
                 (result, probe)
@@ -1257,7 +1264,10 @@ fn fit_unstamped(
         // rather than turning a previously-successful default fit into an `Err`.
         let res = install_on_fit_pool(options, run)?;
         return res.map(|(mut result, probe)| {
-            result.warnings.extend(probe);
+            if let Some((msg, entry)) = probe {
+                result.warnings.push(msg);
+                result.warnings_structured.push(entry);
+            }
             result.warnings.splice(0..0, ltbs_warnings);
             rebuild_warnings_structured(&mut result);
             result

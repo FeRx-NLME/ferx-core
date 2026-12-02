@@ -1190,7 +1190,7 @@ fn warning_code_tokens_are_stable() {
         (UncertaintyDrawsSkipped, "uncertainty_draws_skipped"),
         (DegenerateClearanceOrVolume, "degenerate_clearance_or_volume"),
         (OdeRhsRoute, "ode_rhs_route"),
-        (LowerOptimumFound, "lower_optimum_found"),
+        (LowerOptimumProbe, "lower_optimum_probe"),
     ];
     // The list is hand-maintained, and had silently fallen four variants behind
     // when `StalledAtInit` was added (#997) — `FlipFlop`, `AbsorptionTwinDeclined`,
@@ -1242,7 +1242,7 @@ fn warning_code_tokens_are_stable() {
             UncertaintyDrawsSkipped => 37,
             DegenerateClearanceOrVolume => 38,
             OdeRhsRoute => 39,
-            LowerOptimumFound => 40,
+            LowerOptimumProbe => 40,
         }
     }
     assert_eq!(
