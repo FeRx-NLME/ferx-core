@@ -36920,7 +36920,7 @@ fn zero_fix_placeholders_are_dropped_and_leave_the_model_written_without_them() 
 /// whole or not at all), and a model whose every η is a placeholder (SAEM / IMP / IMPMAP /
 /// Bayes refuse an η-free model, so none goes). Each is asserted both ways: the placeholder is
 /// still declared and the note is absent. Mutation: drop the `declared_once` condition and the
-/// mixture case drops its η; drop the `dropped.len() >= declared` guard and the all-zero model
+/// mixture case drops its η; drop the `etas.len() >= …` guard and the all-zero model
 /// loses every η.
 #[test]
 fn a_placeholder_that_anything_else_reads_keeps_its_declaration() {
@@ -36938,18 +36938,6 @@ fn a_placeholder_that_anything_else_reads_keeps_its_declaration() {
         assert!(dropped_note(&m).is_none(), "{name}: {:?}", dropped_note(&m));
     };
     kept("iiv_on_ruv", zero_eta_src(z1, sum, "TVV", "  iiv_on_ruv = ETA_Z1\n"), &["ETA_Z1"]);
-    // A named endpoint block that reads it.
-    #[cfg(feature = "survival")]
-    kept(
-        "named endpoint block",
-        zero_eta_src(
-            z1,
-            sum,
-            "TVV",
-            "[event_model cause_a]\n  cmt = 2\n  family = exponential\n  scale = 0.05 * exp(ETA_Z1)\n",
-        ),
-        &["ETA_Z1"],
-    );
     // A zero block: one name read by `iiv_on_ruv` keeps the whole block.
     let block = "  block_omega (ETA_Z1, ETA_Z2) = [0, 0, 0] FIX\n";
     kept(
@@ -36993,9 +36981,9 @@ fn a_placeholder_that_anything_else_reads_keeps_its_declaration() {
     kept("no η would remain", all_zero.to_string(), &["ETA_Z1", "ETA_Z2"]);
 }
 
-/// A zero `FIX` block goes whole, and a zero `FIX` κ is not an `omega`, so it stays.
+/// A zero `FIX` block goes whole.
 #[test]
-fn a_zero_fix_block_goes_whole_and_a_zero_fix_kappa_stays() {
+fn a_zero_fix_block_goes_whole() {
     let block = parse_model_string(&zero_eta_src(
         "  block_omega (ETA_Z1, ETA_Z2) = [0, 0, 0] FIX\n",
         "TVCL * exp(ETA_CL + ETA_Z1)",
@@ -37005,17 +36993,63 @@ fn a_zero_fix_block_goes_whole_and_a_zero_fix_kappa_stays() {
     .expect("parses");
     assert_eq!(block.eta_names, ["ETA_CL", "ETA_V"]);
     assert!(dropped_note(&block).is_some_and(|n| n.contains("ETA_Z1, ETA_Z2")));
+}
 
-    let kappa = parse_model_string(&zero_eta_src(
-        "  omega ETA_Z1 ~ 0.0 FIX\n  kappa KAPPA_CL ~ 0.0 FIX\n",
-        "TVCL * exp(ETA_CL + ETA_Z1 + KAPPA_CL)",
-        "TVV",
-        "",
+/// An η read by a named endpoint block goes (#3201): the block is rewritten with the others, so
+/// the model parses with the placeholder gone. Mutation: rewrite only the unnamed blocks and the
+/// parse fails on the undeclared `ETA_Z1`; take the endpoint blocks out of
+/// `ZERO_ETA_EXPRESSION_BLOCKS` and `ETA_Z1` stays.
+#[cfg(feature = "survival")]
+#[test]
+fn a_placeholder_read_by_a_named_endpoint_block_goes() {
+    let m = parse_model_string(&zero_eta_src(
+        "  omega ETA_Z1 ~ 0.0 FIX\n",
+        "TVCL * exp(ETA_CL)",
+        "TVV * exp(ETA_V)",
+        "[event_model cause_a]\n  cmt = 2\n  family = exponential\n  \
+         scale = 0.05 * exp(ETA_CL + ETA_Z1)\n",
     ))
     .expect("parses");
-    assert_eq!(kappa.eta_names, ["ETA_CL", "ETA_V"]);
-    assert_eq!(kappa.kappa_names, ["KAPPA_CL"], "a κ placeholder is left as declared");
-    assert!(dropped_note(&kappa).is_some_and(|n| n.contains("omega ETA_Z1 ~ 0 FIX is held")));
+    assert_eq!(m.eta_names, ["ETA_CL", "ETA_V"]);
+    assert!(dropped_note(&m).is_some_and(|n| n.contains("omega ETA_Z1 ~ 0 FIX is held")));
+}
+
+/// A zero `FIX` κ goes as a zero `FIX` η does (#3201), a zero `FIX` `block_kappa` whole, and one
+/// note names both kinds. A level keeps every κ when all of them would go, so the only κ of a
+/// model (or of an `at LEVEL` level) stays. Mutation: drop the per-level guard and the sole κ
+/// goes; leave κ out of the groups and `KAPPA_Z` stays.
+#[test]
+fn a_zero_fix_kappa_goes_unless_its_level_would_have_none() {
+    let src = |decl: &str, cl: &str| zero_eta_src(decl, cl, "TVV * exp(ETA_V)", "");
+    let both = parse_model_string(&src(
+        "  omega ETA_Z1 ~ 0.0 FIX\n  kappa KAPPA_CL ~ 0.01\n  kappa KAPPA_Z ~ 0.0 FIX\n  \
+         block_kappa (KAPPA_B1, KAPPA_B2) = [0, 0, 0] FIX\n",
+        "TVCL * exp(ETA_CL + ETA_Z1 + KAPPA_CL + KAPPA_Z + KAPPA_B1 + KAPPA_B2)",
+    ))
+    .expect("parses");
+    assert_eq!(both.eta_names, ["ETA_CL", "ETA_V"]);
+    assert_eq!(both.kappa_names, ["KAPPA_CL"]);
+    let note = dropped_note(&both).expect("named");
+    assert!(
+        note.contains(
+            "omega ETA_Z1 ~ 0 FIX and kappa KAPPA_Z, KAPPA_B1, KAPPA_B2 ~ 0 FIX are held"
+        ),
+        "{note}"
+    );
+    // The only κ, and the only κ of its level, stay.
+    let sole =
+        parse_model_string(&src("  kappa KAPPA_Z ~ 0.0 FIX\n", "TVCL * exp(ETA_CL + KAPPA_Z)"))
+            .expect("parses");
+    assert_eq!(sole.kappa_names, ["KAPPA_Z"], "a model with no κ left");
+    assert!(dropped_note(&sole).is_none());
+    let levels = parse_model_string(&src(
+        "  level OCC by OCC in ID\n  level DAY by DAY in OCC\n  kappa KAPPA_CL ~ 0.01 at OCC\n  \
+         kappa KAPPA_Z ~ 0.0 FIX at DAY\n  kappa KAPPA_Y ~ 0.0 FIX at OCC\n",
+        "TVCL * exp(ETA_CL + KAPPA_CL + KAPPA_Z + KAPPA_Y)",
+    ))
+    .expect("parses");
+    assert_eq!(levels.kappa_names, ["KAPPA_CL", "KAPPA_Z"], "DAY keeps its only κ");
+    assert!(dropped_note(&levels).is_some_and(|n| n.contains("kappa KAPPA_Y ~ 0 FIX is held")));
 }
 
 /// The kink flag that turns the inner stall escape on by default (#3210). A branch counts when
