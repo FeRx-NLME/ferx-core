@@ -351,6 +351,9 @@ struct FitWire {
     imp_seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     npde_seed: Option<u64>,
+    /// Its `[fit_options] npde_match` spelling (#3388); absent when unmatched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    npde_match: Option<crate::propensity_match::MatchMethod>,
     bloq_method: String,
     outer_maxiter: usize,
     outer_gtol: f64,
@@ -1802,6 +1805,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
         scoring_settings: r.scoring_settings.as_ref().map(ScoringSettingsWire::from),
         imp_seed: r.imp_seed,
         npde_seed: r.npde_seed,
+        npde_match: r.npde_match,
         bloq_method: r.bloq_method.clone(),
         outer_maxiter: r.outer_maxiter,
         outer_gtol: r.outer_gtol,
@@ -3896,6 +3900,7 @@ fn wire_to_fit_result(
         scoring_settings,
         imp_seed: w.imp_seed,
         npde_seed: w.npde_seed,
+        npde_match: w.npde_match,
         bloq_method: w.bloq_method,
         outer_maxiter: w.outer_maxiter,
         outer_gtol: w.outer_gtol,
@@ -4682,6 +4687,28 @@ mod tests {
         let r0 = minimal_fit_result(); // npde_seed defaults to None
         save_fit(&r0, &p, "src\n", &none, SaveFitOptions::default()).unwrap();
         assert_eq!(load_fit(&none).unwrap().fit.npde_seed, None);
+    }
+
+    /// #3388: the NPDE match method round-trips, each method and `None`; an unknown
+    /// token is refused rather than read as unmatched.
+    #[test]
+    fn roundtrip_preserves_npde_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dummy_population(&["S1", "S2"], 3);
+        let path = dir.path().join("match.fitrx");
+        for m in [
+            None,
+            Some(crate::MatchMethod::Optimal),
+            Some(crate::MatchMethod::Nearest),
+            Some(crate::MatchMethod::Rank),
+        ] {
+            let mut r = minimal_fit_result();
+            r.npde_match = m;
+            save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+            assert_eq!(load_fit(&path).unwrap().fit.npde_match, m);
+        }
+        let token: Result<crate::MatchMethod, _> = serde_json::from_str("\"greedy\"");
+        assert!(token.is_err());
     }
 
     /// The tally behind the BIC variants and the optimizer's init-escape

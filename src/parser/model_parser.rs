@@ -12758,18 +12758,14 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         "npde_nsim" => opts.npde_nsim = parse_usize("npde_nsim")?,
         "npde_seed" => opts.npde_seed = parse_u64_opt("npde_seed")?,
         "npde_match" => {
-            use crate::propensity_match::MatchMethod;
             opts.npde_match = match value.to_lowercase().as_str() {
-                "optimal" => Some(MatchMethod::Optimal),
-                "nearest" => Some(MatchMethod::Nearest),
-                "rank" => Some(MatchMethod::Rank),
                 "none" => None,
-                other => {
-                    return Err(format!(
+                other => Some(other.parse().map_err(|_| {
+                    format!(
                         "fit option `npde_match`: unknown value `{other}` — expected 'optimal', \
                          'nearest', 'rank' or 'none'"
-                    ));
-                }
+                    )
+                })?),
             };
         }
         "mu_referencing" => opts.mu_referencing = parse_bool("mu_referencing")?,

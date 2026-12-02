@@ -3963,6 +3963,7 @@ fn fit_inner(
         } else {
             None
         },
+        npde_match: options.npde_match.filter(|_| options.npde_nsim > 0),
         bloq_method: model.bloq_in_force().label().to_string(),
         outer_maxiter: options.outer_maxiter,
         outer_gtol: options.outer_gtol,

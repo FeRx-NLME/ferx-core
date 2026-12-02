@@ -205,7 +205,9 @@ fn mahalanobis_cost(
 }
 
 /// How drawn etas are reassigned to subjects per replicate. See the module docs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Serialised as its [`MatchMethod::label`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum MatchMethod {
     /// Global minimum total Mahalanobis distance (linear assignment).
     /// `MatchIt(method = "optimal")`. Recommended default.
@@ -215,6 +217,32 @@ pub enum MatchMethod {
     Nearest,
     /// Pair by Mahalanobis-norm rank (k-th order statistic to k-th).
     Rank,
+}
+
+impl MatchMethod {
+    /// Every method, in declaration order.
+    pub const ALL: [MatchMethod; 3] =
+        [MatchMethod::Optimal, MatchMethod::Nearest, MatchMethod::Rank];
+
+    /// The method's `[fit_options] npde_match` spelling, also the one the fit YAML and
+    /// `.fitrx` record (#3388).
+    pub fn label(self) -> &'static str {
+        match self {
+            MatchMethod::Optimal => "optimal",
+            MatchMethod::Nearest => "nearest",
+            MatchMethod::Rank => "rank",
+        }
+    }
+}
+
+/// The inverse of [`MatchMethod::label`], case-insensitive. The `Err` is the
+/// unrecognised text.
+impl std::str::FromStr for MatchMethod {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        MatchMethod::ALL.into_iter().find(|m| m.label().eq_ignore_ascii_case(s)).ok_or(s.into())
+    }
 }
 
 /// For each subject (indexed by `fitted`), pick the drawn pool index that
@@ -376,6 +404,19 @@ mod tests {
         for method in [MatchMethod::Optimal, MatchMethod::Nearest, MatchMethod::Rank] {
             let assign = match_draws_to_fitted(&pool, &fitted, &omega_inv, method);
             assert_eq!(assign, vec![0, 1, 2], "method {method:?}");
+        }
+    }
+
+    #[test]
+    fn label_round_trips_through_from_str() {
+        for m in MatchMethod::ALL {
+            assert_eq!(m.label().parse::<MatchMethod>(), Ok(m));
+            assert_eq!(m.label().to_uppercase().parse::<MatchMethod>(), Ok(m));
+        }
+        assert_eq!("greedy".parse::<MatchMethod>(), Err("greedy".to_string()));
+        for m in MatchMethod::ALL {
+            let token = serde_json::to_value(m).unwrap();
+            assert_eq!(token, serde_json::Value::String(m.label().into()), "serde vs label");
         }
     }
 

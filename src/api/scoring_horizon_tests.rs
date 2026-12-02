@@ -500,6 +500,15 @@ fn npde_match_reaches_the_post_fit_reference() {
     );
     assert!(matched.subjects.iter().all(|s| s.npd.iter().all(|x| x.is_finite())));
     assert_ne!(numbers(&matched), numbers(&unmatched), "matching must change the reference");
+    // …and the result records it, only when NPDE ran (#3388).
+    assert_eq!(matched.npde_match, Some(crate::MatchMethod::Optimal));
+    assert_eq!(unmatched.npde_match, None);
+    let no_npde = FitOptions {
+        npde_nsim: 0,
+        npde_match: Some(crate::MatchMethod::Optimal),
+        ..options.clone()
+    };
+    assert_eq!(fitted(&full, &no_npde).npde_match, None, "NPDE did not run");
 }
 
 // ── the horizon, at the objective ────────────────────────────────────────────

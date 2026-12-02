@@ -9318,6 +9318,11 @@ pub struct FitResult {
     /// reproducible from this field alone. `None` when NPDE did not run
     /// (`npde_nsim = 0`).
     pub npde_seed: Option<u64>,
+    /// The propensity-score match method the NPDE/NPD reference ran under
+    /// (`[fit_options] npde_match`, #3388). `None` when NPDE did not run or ran
+    /// unmatched, so with [`FitResult::npde_seed`] the scores are reproducible from the
+    /// result alone.
+    pub npde_match: Option<crate::propensity_match::MatchMethod>,
     /// LOQ censoring handling method: "drop" (treat CENS rows as ordinary) or
     /// "m3" (M3 likelihood for censored observations).
     pub bloq_method: String,

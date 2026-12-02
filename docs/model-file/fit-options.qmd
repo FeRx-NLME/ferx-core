@@ -628,6 +628,9 @@ matched NPDE. The test oracles are the unmatched reference (one subject, where t
 assignment is the identity) and the matched simulation, which draws the same η per
 subject and replicate from the same stream (`src/stats/npde_match_tests.rs`).
 `stats::npde::compute_npde_npd` takes the same choice as its `match_method` argument.
+A matched fit records the method as `model: npde_match:` in `{model}-fit.yaml` (and in
+`.fitrx`), beside `npde_seed`, so the matched scores can be regenerated from the saved
+fit. The line is absent when the reference was unmatched.
 
 ### Limitations
 
