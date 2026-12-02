@@ -1499,12 +1499,16 @@ fn seed_inits(text: &mut ModelText, fit: &FitResult) -> Result<(), String> {
                 .map(|(n, a)| (n.trim().to_string(), a.to_string()))
                 .collect();
         // `{:?}` round-trips exactly: a 15-digit init on a default bound computed at full
-        // precision (`1/(centre - min)`) could land outside it.
+        // precision (`1/(centre - min)`) could land outside it. A log-packed θ on a stated
+        // bound carries the `exp(ln(bound))` noise `{:?}` keeps, so it is clamped back.
         let parts: Vec<String> = rel
             .thetas
             .iter()
             .map(|t| match stated.get(&t.name).and_then(|a| a.split_once(',')) {
-                Some((_, bounds)) => format!("{}({:?}, {})", t.name, t.estimate, bounds.trim()),
+                Some((_, bounds)) => {
+                    let est = clamp_into_stated(t.estimate, bounds);
+                    format!("{}({est:?}, {})", t.name, bounds.trim())
+                }
                 None => format!("{}({:?})", t.name, t.estimate),
             })
             .collect();
@@ -1512,6 +1516,14 @@ fn seed_inits(text: &mut ModelText, fit: &FitResult) -> Result<(), String> {
     }
     text.delete_lines(stale);
     Ok(())
+}
+
+/// `estimate` inside a `=>` part's stated `lower, upper`.
+fn clamp_into_stated(estimate: f64, bounds: &str) -> f64 {
+    match bounds.split_once(',').map(|(l, u)| (l.trim().parse::<f64>(), u.trim().parse::<f64>())) {
+        Some((Ok(lower), Ok(upper))) => estimate.max(lower).min(upper),
+        _ => estimate,
+    }
 }
 
 // ── [fit_options] ───────────────────────────────────────────────────────────

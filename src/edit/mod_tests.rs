@@ -1532,7 +1532,9 @@ fn seed_inits_carries_estimates_over_by_name_not_position() {
 /// gets one part per level, in the form's order. A `FIX` relation, one whose θ `[parameters]`
 /// declares, one with a non-finite estimate and one of another form are left alone.
 /// Re-parsed, every coefficient starts at its exact estimate (`1/29`, which 15 digits would
-/// round past a default bound of that value) with the bounds it had.
+/// round past a default bound of that value) with the bounds it had. On a stated bound it
+/// starts at that bound: `exp(ln(10))` is above 10, `exp(ln(5))` below 5, and a
+/// full-precision bound survives.
 #[test]
 fn seed_inits_writes_covariate_model_coefficients_2864() {
     let rel = |p: &str, cov: &str, form: &str, names: &[(&str, f64)], fixed: bool| {
@@ -1564,6 +1566,8 @@ fn seed_inits_writes_covariate_model_coefficients_2864() {
         rel("CL", "AGE", "power", &[("THETA_CL_AGE", 0.7)], false),
         rel("KA", "AGE", "power", &[("THETA_KA_AGE", f64::NAN)], false),
         rel("V", "AGE", "linear", &[("THETA_V_AGE", 0.01)], false),
+        rel("KA", "SEX", "categorical", &[("A", 10.000000000000002), ("B", 1.0 / 29.0)], false),
+        rel("V", "SEX", "categorical", &[("C", 4.999999999999999), ("D", 0.3)], false),
     ];
     let untouched = [
         "KA ~ WT power(center = 70, fix = 0.3)",
@@ -1574,7 +1578,9 @@ fn seed_inits_writes_covariate_model_coefficients_2864() {
     let src = format!(
         "{}\n[covariate_model]\n  CL ~ WT power(center = 70)\n  \
          V ~ WT power(center = 70) => THETA_V_WT(0.5, 0.01, 5.0)\n  {}\n  \
-         CL ~ SEX categorical(ref = 0)\n  {}\n",
+         CL ~ SEX categorical(ref = 0)\n  {}\n  \
+         KA ~ SEX categorical(ref = 0) => A(1.0, 0.01, 10.0), B(0.0, -0.02, 0.034482758620689655)\n  \
+         V ~ SEX categorical(ref = 0) => C(6.0, 5.0, 10.0), D(0.1, -1.0, 5.0)\n",
         BASE.replace(
             "  WT continuous",
             "  WT continuous\n  AGE continuous\n  SEX categorical(levels = [0, 1, 2])"
@@ -1595,6 +1601,9 @@ fn seed_inits_writes_covariate_model_coefficients_2864() {
             untouched[1],
             untouched[2],
             untouched[3],
+            "KA ~ SEX categorical(ref = 0) => A(10.0, 0.01, 10.0), \
+             B(0.034482758620689655, -0.02, 0.034482758620689655)",
+            "V ~ SEX categorical(ref = 0) => C(5.0, 5.0, 10.0), D(0.3, -1.0, 5.0)",
         ]
     );
     let m = crate::parser::model_parser::parse_full_model(&text.render()).unwrap().model;
@@ -1606,6 +1615,7 @@ fn seed_inits_writes_covariate_model_coefficients_2864() {
     assert_eq!(at("THETA_CL_WT"), (1.0 / 29.0, -100.0, 1e6));
     assert_eq!(at("THETA_V_WT"), (0.91, 0.01, 5.0));
     assert_eq!(at("THETA_CL_SEX_2"), (0.2, -1.0, 5.0));
+    assert_eq!(at("B"), (1.0 / 29.0, -0.02, 1.0 / 29.0));
 }
 
 #[test]
