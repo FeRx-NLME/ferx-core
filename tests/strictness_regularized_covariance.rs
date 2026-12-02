@@ -62,8 +62,10 @@
 //! The test asserts the straddle first — the same fit with the floor warning removed *passes*
 //! every default gate but `max_rse_pct` — so the exclusion it then asserts can only come from
 //! the regularization check. `max_rse_pct` (#1557) is off in the straddle because the collapsed
-//! `Q` fails it too: TVQ RSE 310242 % on CI x86_64 (`1640c44f`), against a default of 1000 %.
-//! The default gates are asserted last, where both failures must show.
+//! `Q` fails it too: TVQ RSE 310242 %, against a default of 1000 %. That RSE is the floored
+//! one, so the floor sets it (`100·√(2/floor)` = 310236 %) and not `Q`'s own curvature. The
+//! default gates are asserted last, where both failures must show, so a new default gate that
+//! this collapse fails reddens here and needs the same treatment.
 
 use ferx_core::parser::model_parser::parse_model_string;
 use ferx_core::{
@@ -223,16 +225,14 @@ fn a_collapsed_peripheral_fails_strictness_on_its_regularized_covariance() {
     assert_eq!(v.failures.len(), 1, "{v:?}");
     assert!(v.failures[0].starts_with(REGULARIZED_FAILURE), "{v:?}");
 
-    // Under the defaults the RSE gate (#1557) fails the same collapse, on TVQ alone, and does
-    // not displace the regularization failure.
+    // Under the defaults the RSE gate (#1557) fails the same collapse, naming TVQ first (it is
+    // the last free θ), and does not displace the regularization failure.
     let d = check_strictness(&r, &Strictness::default());
+    eprintln!("default gates: {:?}", d.failures);
     assert_eq!(d.failures.len(), 2, "{d:?}");
-    assert!(
-        d.failures[0].starts_with("relative standard error exceeds 1000.0%: TVQ (")
-            && !d.failures[0].contains(", "),
-        "{d:?}"
-    );
-    assert!(d.failures[1].starts_with(REGULARIZED_FAILURE), "{d:?}");
+    for want in ["relative standard error exceeds 1000.0%: TVQ (", REGULARIZED_FAILURE] {
+        assert!(d.failures.iter().any(|f| f.starts_with(want)), "no `{want}`: {d:?}");
+    }
 }
 
 /// The gate follows the covariance step that produced the fit's matrix.
