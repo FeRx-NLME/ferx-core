@@ -106,7 +106,7 @@ fn run_amd_command(args: &[String]) -> Result<i32, String> {
     eprintln!(
         "Data:       {} subjects, {} observations",
         base.prepared.population.subjects.len(),
-        base.prepared.population.n_obs()
+        base.prepared.population.n_scored_records()
     );
     eprintln!("Space:      {}", config.mfl.render());
     eprintln!("Strategy:   {}, retries {}", options.strategy.label(), options.retries.label());

@@ -356,7 +356,7 @@ pub(crate) fn omega_section(result: &FitResult) -> Section {
             .unwrap_or_else(|| format!("omega_{}_{}", i + 1, i + 1));
         let mut e = Entry::new(name.clone());
         e.push("variance", Value::Num(var));
-        if let Some((k, v)) = spread_field(eta_type(result, &name), var) {
+        if let Some((k, v)) = spread_field(eta_type(&result.eta_param_info, &name), var) {
             e.push(k, v);
         }
         e.push_se(SeState::of(result, ParameterKind::Omega, i, fixed, se));
@@ -392,8 +392,9 @@ pub(crate) fn omega_section(result: &FitResult) -> Section {
 }
 
 /// The `sigma:` section. σ is stored as an SD, so `estimate` is the SD and `variance` its
-/// square for both component types; `cv_pct` (`σ·100`) only for a proportional one, where
-/// it is the coefficient of variation directly — an additive σ is in observation units.
+/// square for both component types; `cv_pct` wherever `sigma_cv_pct` gives one (`σ·100`
+/// for a proportional σ, the exact log-normal CV% for an SD on the log scale), none for a
+/// σ in observation units.
 pub(crate) fn sigma_section(result: &FitResult) -> Section {
     let mut section = Section::new("sigma");
     section.comment = Some(format!(
@@ -424,8 +425,8 @@ pub(crate) fn sigma_section(result: &FitResult) -> Section {
                 .to_string(),
             ),
         );
-        if matches!(sigma_type, Some(SigmaType::Proportional)) {
-            e.push("cv_pct", Value::Pct(s * 100.0));
+        if let Some(cv) = sigma_cv_pct(sigma_type, sigma_log_scale_at(result, i), s) {
+            e.push("cv_pct", Value::Cv(cv));
         }
         e.push_se(SeState::of(result, ParameterKind::Sigma, i, fixed, se));
         section.entries.push(e);
@@ -566,13 +567,20 @@ pub(crate) fn mixture_overrides_section(result: &FitResult) -> Option<Section> {
             ParameterKind::Omega => {
                 e.push("kind", Value::Token("omega".into()));
                 e.push("variance", Value::Num(row.value));
-                if let Some((k, v)) = spread_field(eta_type(result, base), row.value) {
+                if let Some((k, v)) =
+                    spread_field(eta_type(&result.eta_param_info, base), row.value)
+                {
                     e.push(k, v);
                 }
             }
             _ => {
                 e.push("kind", Value::Token("sigma".into()));
                 e.push("estimate", Value::Num(row.value));
+                let (t, log_scale) =
+                    (result.sigma_types.get(p.index).copied(), sigma_log_scale_at(result, p.index));
+                if let Some(cv) = sigma_cv_pct(t, log_scale, row.value) {
+                    e.push("cv_pct", Value::Cv(cv));
+                }
             }
         }
         e.push_se(match row.se {

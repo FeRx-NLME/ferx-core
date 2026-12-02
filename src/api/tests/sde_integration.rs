@@ -390,6 +390,21 @@ mod sde_unsupported_dosing_warnings {
         );
     }
 
+    /// `W_SDE_RESET` names a reset the EKF ignores. One on the subject's first record (every
+    /// first dose written `EVID=4`) re-seeds the state the filter starts from, so ignoring it
+    /// changes nothing and it does not warn (#3094); one after the first dose still does.
+    #[test]
+    fn a_first_record_reset_under_diffusion_does_not_warn() {
+        let with_resets = |reset_times: Vec<f64>| {
+            let mut pop = make_sde_population();
+            pop.subjects[0].reset_times = reset_times;
+            codes(SDE_MODEL_SRC, &pop).contains(&"W_SDE_RESET".to_string())
+        };
+        assert!(with_resets(vec![2.0]), "a reset after the dose must warn");
+        assert!(!with_resets(vec![0.0]), "a first-record reset is a no-op");
+        assert!(!with_resets(vec![]));
+    }
+
     /// The message has to name the workaround, not just the gap — a warning that says
     /// only "not supported" leaves the user with a silently wrong objective and no move.
     #[test]

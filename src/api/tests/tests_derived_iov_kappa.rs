@@ -1042,3 +1042,44 @@ fn additive_init_scale_selected_labels_endpoint_not_cmt() {
         d.message
     );
 }
+
+/// #3271: an observation with no occasion label reports κ = 0, as `predict_iov` predicts
+/// it, even when a dose row's `OCC = 0` gives the subject an occasion-0 group with κ = ln 2.
+/// Regression: the per-observation κ read occasion 0's (CL = 20, not 10).
+#[test]
+fn unlabelled_observation_reports_kappa_zero_beside_an_occasion_zero_dose() {
+    let derived_exprs = vec![DerivedExprSpec {
+        name: "CL_OUT".into(),
+        kind: DerivedKind::PerRow {
+            eval: Box::new(|ctx: &DerivedContext| {
+                ctx.indiv_params.get("CL").copied().unwrap_or(f64::NAN)
+            }),
+        },
+        uses_compartments: false,
+    }];
+    let model = minimal_iov_model(derived_exprs);
+    let mut subject = two_occasion_subject();
+    subject.occasions.clear();
+    subject.doses = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    subject.dose_occasions = vec![0];
+    let layout = crate::stats::stacked_layout::StackedLayout::of(&model, &subject);
+    assert_eq!(layout.group_of(0), Some(0), "the dose row makes occasion 0 a group");
+    let population = Population {
+        subjects: vec![subject],
+        covariate_names: Vec::new(),
+        dv_column: "DV".into(),
+        input_columns: Vec::new(),
+        exclusions: None,
+        warnings: Vec::new(),
+    };
+    let kappas: Vec<Vec<DVector<f64>>> = vec![vec![DVector::from_vec(vec![2.0_f64.ln()])]];
+    let mut subjects_results = vec![sr_iov(4)];
+
+    compute_extra_output_columns(&model, &population, &[], &kappas, &mut subjects_results, None);
+
+    let cl = &subjects_results[0].extra_columns[0].1;
+    assert_eq!(cl.len(), 4);
+    for (j, &v) in cl.iter().enumerate() {
+        assert!((v - 10.0).abs() < 1e-9, "CL_OUT[{j}]: unlabelled row is κ = 0 → 10, got {v}");
+    }
+}

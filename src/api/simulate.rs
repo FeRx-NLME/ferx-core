@@ -446,31 +446,37 @@ pub(crate) fn check_theta_length(model: &CompiledModel, theta: &[f64]) -> Result
 /// Ω and Ω_IOV carry `(rows, cols)`, not one dimension (#1833): a 1×2 block has the
 /// model's row count, and a row-count check admitted it into a Cholesky that panicked.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum ParamBlock {
+pub(crate) enum ParamBlock<'a> {
     /// Ω's `(rows, cols)`.
     Omega((usize, usize)),
     /// σ's length.
     Sigma(usize),
     /// Ω_IOV's `(rows, cols)`, `None` when absent.
     OmegaIov(Option<(usize, usize)>),
+    /// The `block_sigma` correlations, whose `sigma_i` / `sigma_j` index σ (#1838).
+    /// Pass it after [`ParamBlock::Sigma`], so a short σ is reported as such.
+    Correlations(&'a [crate::types::ResidualCorrelation]),
 }
 
-impl ParamBlock {
-    /// Ω, σ and Ω_IOV of a parameter set. An `OmegaMatrix`'s fields are `pub`, so a
-    /// struct-literal one can be non-square too: read the matrix, not `dim()`.
-    pub(crate) fn all_of(params: &ModelParameters) -> [ParamBlock; 3] {
+impl<'a> ParamBlock<'a> {
+    /// Ω, σ, Ω_IOV and the residual correlations of a parameter set. An
+    /// `OmegaMatrix`'s fields are `pub`, so a struct-literal one can be non-square
+    /// too: read the matrix, not `dim()`.
+    pub(crate) fn all_of(params: &'a ModelParameters) -> [ParamBlock<'a>; 4] {
         let shape = |m: &crate::types::OmegaMatrix| m.matrix.shape();
         [
             ParamBlock::Omega(shape(&params.omega)),
             ParamBlock::Sigma(params.sigma.values.len()),
             ParamBlock::OmegaIov(params.omega_iov.as_ref().map(shape)),
+            ParamBlock::Correlations(&params.residual_correlations),
         ]
     }
 }
 
-/// Refuse an Ω, σ or Ω_IOV whose dimension is not the model's (#1764), or an Ω /
-/// Ω_IOV that is not square (#1833), as `E_PARAM_SHAPE` — the sibling of
-/// [`check_theta_length`].
+/// Refuse an Ω, σ or Ω_IOV whose dimension is not the model's (#1764), an Ω /
+/// Ω_IOV that is not square (#1833), or a residual correlation whose σ index is past
+/// the model's σ or whose ρ is not a finite value in `[−1, 1]` (#1838), as
+/// `E_PARAM_SHAPE` — the sibling of [`check_theta_length`].
 ///
 /// One gate per boundary where a block enters, never one per entry point (#1833). A
 /// caller handing over `ModelParameters` gates them here through [`ParamBlock::all_of`];
@@ -484,8 +490,8 @@ impl ParamBlock {
 /// solve (`Gemv: dimensions mismatch`), a short σ panicked indexing the residual
 /// variance, a long σ or an Ω_IOV on a model without κ ran to `Ok` with the block
 /// silently ignored, and a fit with no Ω_IOV was run post hoc on the model's initial
-/// one. `predict` and the survival predictors read none of the three (η = 0), so they
-/// do not call this; `compute_npde_npd` leaves out an absent Ω_IOV, which it documents
+/// one. `predict` reads none of Ω, σ and Ω_IOV (η = 0), so it passes only the residual
+/// correlations (#1838); the survival predictors call none of this; `compute_npde_npd` leaves out an absent Ω_IOV, which it documents
 /// as κ = 0.
 pub(crate) fn check_param_shape(
     model: &CompiledModel, supplied: &[ParamBlock],
@@ -525,8 +531,9 @@ pub(crate) fn check_param_shape(
             ParamBlock::OmegaIov(got) => {
                 match (got.map(|(r, _)| r), want.omega_iov.as_ref().map(|m| m.dim())) {
                     (Some(g), Some(w)) if g != w => format!(
-                        "the supplied omega_iov is {g}×{g} but this model has {w} kappa; {}",
-                        by_position("random effects")
+                        "the supplied omega_iov is {g}×{g} but this model has {w} kappa; {}{}",
+                        by_position("random effects"),
+                        dropped_note(model),
                     ),
                     (None, Some(w)) => format!(
                         "the supplied parameters carry no omega_iov but this model has {w} kappa; \
@@ -538,6 +545,23 @@ pub(crate) fn check_param_shape(
                     ),
                     _ => continue,
                 }
+            }
+            ParamBlock::Correlations(pairs) => {
+                // Past σ's end, `variance_at_scaled` read `NaN` and simulate / NPDE
+                // returned `Ok` with every DV / score `NaN` (#1838).
+                let n = want.sigma.values.len();
+                let Some(c) = pairs
+                    .iter()
+                    .find(|c| c.sigma_i >= n || c.sigma_j >= n || !(-1.0..=1.0).contains(&c.rho))
+                else {
+                    continue;
+                };
+                format!(
+                    "the supplied residual correlation (sigma {}, sigma {}, rho = {}) is not \
+                     valid for this model's {n} sigma values; each index must be below {n} \
+                     and rho a finite value in [-1, 1]",
+                    c.sigma_i, c.sigma_j, c.rho
+                )
             }
             _ => continue,
         };
@@ -559,9 +583,7 @@ pub(crate) fn check_param_shape(
 /// path. `simulate()` runs no `check_model_data`, so without these a modeled-`RATE` dose
 /// (#324), an unroutable dose compartment (#375), an unsupported transit / IG closed form, a
 /// twin-less flip-flop typical value, a time-varying covariate on a hazard (#741 — it would
-/// be silently frozen), an individual parameter that reads `TIME` and reaches an
-/// ODE-accumulated hazard (#1853 — the same freeze on the `TIME` axis, and
-/// `draw_ode_tte_latent` root-finds that frozen snapshot for its event times), a
+/// be silently frozen), a
 /// depot-reading analytic readout on a subject superposition cannot reconstruct (#650 / #375 /
 /// #1488) or a malformed built-in absorption input rate (#588) reaches the emitter and
 /// produces wrong rows or a panic deep in the prediction loop.
@@ -617,16 +639,15 @@ impl<'a> DrawIndependentChecked<'a> {
         first_error(&check_absorption_closed_form_support_diags(model, population))?;
         #[cfg(feature = "survival")]
         first_error(&check_survival_tv_covariates(model, population))?;
-        // Same freeze on the `TIME` axis — `draw_ode_tte_latent` root-finds the same frozen
-        // snapshot for its event times (#1853; as fit() does).
-        #[cfg(feature = "survival")]
-        first_error(&check_survival_time_dependent_pk_diags(model))?;
         // A Form C readout of the oral depot amount on a subject whose doses superposition
         // cannot reconstruct — an EVID=3/4 reset (#650) or a dose outside the default
         // compartment (#375). Without it a release build returns rows from a phantom depot
         // and a debug build panics in `pk::analytical_state_at_times` (#1488; as fit() and
         // predict_diag() do).
         first_error(&check_analytic_readout_support(model, population))?;
+        // An observed CMT with no `y[CMT=N]` / per-CMT scaling entry would simulate NaN
+        // rows (#3225); refuse it as `E_PER_CMT_SCALING`, as fit() does.
+        first_error(&check_per_cmt_scaling(model, population))?;
         first_error(&check_absorption_dosing(model, population))?;
         Ok(Self { model, population })
     }
@@ -1883,7 +1904,7 @@ fn append_drawn_parameters(
         let layout = crate::stats::stacked_layout::StackedLayout::of(model, subject);
         let n_obs = subject.obs_times.len();
         let values_at = |j: usize| -> Vec<f64> {
-            let occ = subject.occasions.get(j).copied().unwrap_or(0);
+            let occ = crate::pk::obs_row_occasion(subject, j).unwrap_or(u32::MAX);
             model.indiv_param_values(
                 theta,
                 &d.eta_at(model, &layout, occ),

@@ -3038,6 +3038,46 @@ mod survival_smoke {
         }
     }
 
+    /// #3155: a within-subject column nothing reads (`VISIT`, the record's index in its
+    /// subject) no longer blocks a joint PK-TTE fit with `E_ENDPOINT_TV_COVARIATE`, and it
+    /// cannot change the likelihood: the OFV at `maxiter = 0` is bit-identical to the plain
+    /// dataset's. On `f00221bf8` the `VISIT` fit was refused.
+    #[test]
+    fn pktte_joint_unread_time_varying_column_fits_bit_identically() {
+        use ferx_core::api::read_population_for;
+        use std::io::Write as _;
+        let model = parse_model_string(include_str!("../examples/pktte_joint.ferx"))
+            .expect("pktte_joint.ferx must parse");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/data/pktte_joint.csv");
+        let csv = std::fs::read_to_string(path).expect("read pktte_joint.csv");
+        let mut lines = csv.lines();
+        let mut visit = format!("{},VISIT\n", lines.next().expect("header"));
+        let (mut id, mut k) = (String::new(), 0);
+        for line in lines.filter(|l| !l.is_empty()) {
+            let this = line.split(',').next().unwrap().to_string();
+            k = if this == id { k + 1 } else { 1 };
+            id = this;
+            visit += &format!("{line},{k}\n");
+        }
+        let mut tmp = tempfile::Builder::new().suffix(".csv").tempfile().unwrap();
+        tmp.write_all(visit.as_bytes()).unwrap();
+        tmp.flush().unwrap();
+        let opts = FitOptions { outer_maxiter: 0, ..FitOptions::default() };
+        let ofv = |p: &str| {
+            let (pop, _) = read_population_for(&model, &None, p, None, None, None, &[])
+                .expect("pktte_joint data must load");
+            let tv = pop.subjects[0].time_varying_covariate_names();
+            let r = fit(&model, &pop, &model.default_params, &opts).expect("fit must not refuse");
+            (tv, r.ofv)
+        };
+        let (plain_tv, plain) = ofv(path);
+        let (visit_tv, with_visit) = ofv(tmp.path().to_str().unwrap());
+        assert!(plain_tv.is_empty(), "{plain_tv:?}");
+        assert_eq!(visit_tv, ["VISIT"], "the extra column must be time-varying");
+        assert!(plain.is_finite(), "{plain}");
+        assert_eq!(plain.to_bits(), with_visit.to_bits(), "{plain} vs {with_visit}");
+    }
+
     // ── Phase 1 follow-up: Weibull / Gompertz fit smoke tests ─────────────────
 
     /// Simulated Weibull TTE data (30 subjects, seed=42).
