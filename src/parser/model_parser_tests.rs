@@ -37052,6 +37052,37 @@ fn a_zero_fix_kappa_goes_unless_no_kappa_would_be_left() {
     assert!(dropped_note(&levels).is_some_and(|n| n.contains("kappa KAPPA_Z ~ 0 FIX is held")));
 }
 
+/// A multi-line `block_kappa (...) = [` ... `] FIX` goes whole, read as one logical line as
+/// `parse_parameters` reads it (#3201 review r4). `alone` has no other fixed declaration: a
+/// per-physical-line fast gate never sees its `FIX` and keeps it. `with_omega` adds a fixed ω:
+/// removing only the opening line leaves `0, 0, 0` and `] FIX` behind and the parse fails.
+#[test]
+fn a_multi_line_zero_fix_block_kappa_goes_whole() {
+    let src = |extra: &str| {
+        zero_eta_src(
+            &format!(
+                "{extra}  kappa KAPPA_CL ~ 0.01\n  block_kappa (KAPPA_B1, KAPPA_B2) = [\n    0,\n    \
+                 0, 0\n  ] FIX\n"
+            ),
+            "TVCL * exp(ETA_CL + KAPPA_CL + KAPPA_B1 + KAPPA_B2)",
+            "TVV * exp(ETA_V)",
+            "",
+        )
+    };
+    let alone = parse_model_string(&src("")).expect("parses");
+    assert_eq!(alone.kappa_names, ["KAPPA_CL"], "the block is seen behind its own `[`");
+    assert!(
+        dropped_note(&alone)
+            .is_some_and(|n| n.contains("kappa KAPPA_B1, KAPPA_B2 ~ 0 FIX are held")),
+        "{:?}",
+        dropped_note(&alone)
+    );
+    let with_omega = parse_model_string(&src("  omega ETA_Z ~ 0.0 FIX\n"))
+        .expect("no stray `0, 0` line is left behind");
+    assert_eq!(with_omega.eta_names, ["ETA_CL", "ETA_V"]);
+    assert_eq!(with_omega.kappa_names, ["KAPPA_CL"]);
+}
+
 /// An endpoint block's metadata is not an η whatever it spells: a placeholder named
 /// `exponential` goes, its hazard term with it, and `family = exponential` is left as written
 /// (#3201 review). Mutation: rewrite the whole line and the family reads `0`, so the parse fails.

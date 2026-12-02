@@ -18799,6 +18799,9 @@ fn apply_zero_fix_etas(
         return Vec::new();
     }
     let Some(lines) = extracted.unnamed.get("parameters") else { return Vec::new() };
+    // One logical line per declaration, as `parse_parameters` reads them: a multi-line
+    // `block_kappa (...) = [` ... `] FIX` is matched and removed whole.
+    let lines = join_bracketed_lines(lines);
     // The common model has no fixed omega or kappa: no second parse, no regex.
     let fixed_variance = |l: &String| {
         let l = l.to_ascii_lowercase();
@@ -18808,7 +18811,7 @@ fn apply_zero_fix_etas(
         return Vec::new();
     }
     let Ok((_, omegas, blocks, _, _, _, kappas, _, _, _, priors)) =
-        parse_parameters(lines, level_bindings)
+        parse_parameters(&lines, level_bindings)
     else {
         return Vec::new();
     };
@@ -18878,9 +18881,8 @@ fn apply_zero_fix_etas(
     }
     let alt = dropped.iter().map(|n| regex::escape(n)).collect::<Vec<_>>().join("|");
     let any_name = Regex::new(&format!(r"\b({alt})\b")).unwrap();
-    if let Some(ls) = extracted.unnamed.get_mut("parameters") {
-        ls.retain(|l| !(decl.is_match(l) && any_name.is_match(l)));
-    }
+    let kept = lines.into_iter().filter(|l| !(decl.is_match(l) && any_name.is_match(l))).collect();
+    extracted.unnamed.insert("parameters".to_string(), kept);
     // A whole additive term goes: `x + NAME` and `x - NAME` before a closing `)`, `,`, `+`, `-`
     // or the line's end (never `x + NAME * y`), and `NAME +` as the first term of a sum. What
     // is left of the name (`NAME * y`, `exp(-NAME)`) reads as 0.
