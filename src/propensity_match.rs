@@ -249,6 +249,29 @@ pub fn match_draws_to_fitted(
     }
 }
 
+/// One replicate's matched η per subject: draws a pool of `fitted.len()` etas
+/// `η = eta_factor · z`, `z ~ N(0, I)` (`eta_factor.ncols()` normals per draw, in
+/// pool order), assigns them with [`match_draws_to_fitted`], and returns the pool
+/// draw each subject was assigned, in subject order. The one draw-and-assign step
+/// shared by the matched `simulate_with_options` and the matched NPDE reference
+/// (#3388), so both pair a subject with the same η from the same RNG state.
+pub(crate) fn draw_matched_etas<R: rand::Rng>(
+    rng: &mut R, eta_factor: &DMatrix<f64>, fitted: &[DVector<f64>], omega_inv: &DMatrix<f64>,
+    method: MatchMethod,
+) -> Vec<DVector<f64>> {
+    use rand_distr::Distribution;
+    // `Normal(0, 1)`, not `StandardNormal`: the draw `simulate_with_options` always made.
+    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    let pool: Vec<DVector<f64>> = (0..fitted.len())
+        .map(|_| {
+            let z: Vec<f64> = (0..eta_factor.ncols()).map(|_| normal.sample(rng)).collect();
+            eta_factor * DVector::from_column_slice(&z)
+        })
+        .collect();
+    let assign = match_draws_to_fitted(&pool, fitted, omega_inv, method);
+    assign.into_iter().map(|j| pool[j].clone()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

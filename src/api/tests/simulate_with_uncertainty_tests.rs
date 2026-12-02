@@ -2559,6 +2559,7 @@ fn compute_npde_npd_shapes_finite_and_reproducible() {
         nsim,
         Some(7),
         None,
+        None,
     )
     .expect("npde");
     let b = crate::stats::npde::compute_npde_npd(
@@ -2567,6 +2568,7 @@ fn compute_npde_npd_shapes_finite_and_reproducible() {
         &model.default_params,
         nsim,
         Some(7),
+        None,
         None,
     )
     .expect("npde");
@@ -3472,6 +3474,7 @@ fn npde_flip_flop_run(model: &CompiledModel, var: f64, nsim: usize, seed: u64) -
         &params,
         nsim,
         Some(seed),
+        None,
         None,
     )
     .expect("an in-domain point estimate scores");

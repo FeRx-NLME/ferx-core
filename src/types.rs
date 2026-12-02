@@ -10584,6 +10584,12 @@ pub struct FitOptions {
     pub npde_nsim: usize,
     /// RNG seed for the NPDE/NPD simulation; `None` uses a fixed default.
     pub npde_seed: Option<u64>,
+    /// Propensity-score matching of the NPDE/NPD reference distribution's η to the
+    /// subjects' posthoc η (`[fit_options] npde_match = optimal | nearest | rank`,
+    /// #3388), as `SimulateOptions::match_method` does for the VPC. `None` (default)
+    /// draws each subject's η independently. Applies to the Gaussian NPDE/NPD/EPRED/PWRES,
+    /// not the time-to-event NPDE.
+    pub npde_match: Option<crate::propensity_match::MatchMethod>,
     /// Maximum Steihaug CG iterations (trust-region only). `None` (default):
     /// `ceil(sqrt(n_params)).clamp(5, n_params)`; `Some(50)` recovers the old fixed budget.
     pub steihaug_max_iters: Option<usize>,
@@ -10813,6 +10819,7 @@ impl Default for FitOptions {
             bloq_method: None,
             npde_nsim: 0,
             npde_seed: None,
+            npde_match: None,
             steihaug_max_iters: None,
             mu_referencing: true,
             threads: None,
@@ -11868,6 +11875,7 @@ pub fn framework_keys() -> &'static [&'static str] {
         "bloq",
         "npde_nsim",
         "npde_seed",
+        "npde_match",
         "mu_referencing",
         "threads",
         "n_starts",

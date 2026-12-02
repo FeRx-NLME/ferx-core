@@ -872,71 +872,7 @@ pub(crate) fn simulate_with_options_tallied(
         }
     };
 
-    // Matching pairs each subject with a drawn η by its posthoc η, and on a `[mixture]`
-    // model both belong to a class: the posthoc pass below estimates every subject under
-    // class 1, and the pool is drawn from one Ω (#2163).
-    if model.mixture.is_some() {
-        return Err(crate::entry_refusals::propensity_input(
-            "propensity-score matching is not supported on a [mixture] model: each \
-             subject's posthoc eta would be estimated under class 1 rather than its own \
-             class. Simulate without `match_method`; each subject then draws its class from \
-             the mixing probabilities",
-        ));
-    }
-    if population.subjects.is_empty() {
-        return Err(crate::entry_refusals::propensity_input(
-            "propensity-score matching requires a non-empty observed population",
-        ));
-    }
-    if let Some(s) = population.subjects.iter().find(|s| s.observations.is_empty()) {
-        return Err(crate::entry_refusals::propensity_input(format!(
-            "propensity-score matching requires observations for every subject \
-             (to compute posthoc etas); subject '{}' has none",
-            s.id
-        )));
-    }
-    // A `DV = .` design template read by `read_population_for_simulation` (#957)
-    // has rows but NaN observations, so the emptiness check above no longer
-    // catches it. Its posthoc EBE would be optimized against a NaN objective —
-    // either tripping the non-finite-eta guard below with a misleading "did not
-    // converge", or (if the inner optimizer hands back its finite starting eta)
-    // matching every subject on all-zero etas and returning an arbitrary
-    // assignment. Reject it here with the real cause.
-    if let Some(s) =
-        population.subjects.iter().find(|s| s.observations.iter().any(|v| !v.is_finite()))
-    {
-        return Err(crate::entry_refusals::propensity_input(format!(
-            "propensity-score matching requires finite observations for every subject \
-             (to compute posthoc etas); subject '{}' has non-finite DV values. A `DV = .` \
-             design template carries NaN placeholders — match against the observed dataset \
-             instead",
-            s.id
-        )));
-    }
-
-    // Fitted (posthoc) BSV etas depend only on the observed data + params, so
-    // compute them once and reuse across replicates. The inner-loop budget here
-    // is a self-contained MAP pass (this entry point takes no FitOptions); the
-    // tolerances only need to localize each EBE well enough to match on, not to
-    // reproduce a specific fit's inner settings.
-    let (eta_hats, _h, _stats, _kappas) = crate::estimation::inner_optimizer::run_inner_loop_warm(
-        model, population, params, 100, 1e-6, None, None, 1, 0,
-    );
-
-    // A divergent EBE can come back non-finite (`find_ebe` only gates its
-    // `converged` flag on a finite nll, not the returned eta). A NaN/Inf eta
-    // would poison the Mahalanobis cost matrix and make the optimal-assignment
-    // solver spin forever (NaN compares false against every candidate), so fail
-    // loudly here instead.
-    if let Some((i, _)) =
-        eta_hats.iter().enumerate().find(|(_, e)| e.iter().any(|x| !x.is_finite()))
-    {
-        return Err(EngineError::uncoded(format!(
-            "propensity-score matching: the posthoc eta for subject '{}' is \
-             non-finite (its EBE did not converge); cannot match",
-            population.subjects[i].id
-        )));
-    }
+    let eta_hats = propensity_fitted_etas(model, population, params, "Simulate")?;
 
     let omega_inv = &params.omega.inv;
     let mut warnings = Vec::new();
@@ -980,6 +916,84 @@ pub(crate) fn simulate_with_options_tallied(
         super::SolverStatsPhase::Simulate,
     ));
     Ok(SimulationOutput { results, warnings, parameters: table })
+}
+
+/// The fitted (posthoc) η propensity-score matching pairs each subject's design with
+/// (#396): one MAP pass over the observed `population` at `params`, shared by
+/// `simulate_with_options` and the matched NPDE reference (`compute_npde_npd`, #3388).
+///
+/// Refused with `E_PROPENSITY_INPUT` on a `[mixture]` model, an empty population, a
+/// subject with no observations or a non-finite `DV`; an EBE that comes back non-finite
+/// is an uncoded `Err`. `retry` opens the mixture refusal's remedy (`"Simulate"`).
+pub(crate) fn propensity_fitted_etas(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, retry: &str,
+) -> Result<Vec<DVector<f64>>, EngineError> {
+    // Matching pairs each subject with a drawn η by its posthoc η, and on a `[mixture]`
+    // model both belong to a class: the posthoc pass below estimates every subject under
+    // class 1, and the pool is drawn from one Ω (#2163).
+    if model.mixture.is_some() {
+        return Err(crate::entry_refusals::propensity_input(format!(
+            "propensity-score matching is not supported on a [mixture] model: each \
+             subject's posthoc eta would be estimated under class 1 rather than its own \
+             class. {retry} without `match_method`; each subject then draws its class from \
+             the mixing probabilities"
+        )));
+    }
+    if population.subjects.is_empty() {
+        return Err(crate::entry_refusals::propensity_input(
+            "propensity-score matching requires a non-empty observed population",
+        ));
+    }
+    if let Some(s) = population.subjects.iter().find(|s| s.observations.is_empty()) {
+        return Err(crate::entry_refusals::propensity_input(format!(
+            "propensity-score matching requires observations for every subject \
+             (to compute posthoc etas); subject '{}' has none",
+            s.id
+        )));
+    }
+    // A `DV = .` design template read by `read_population_for_simulation` (#957)
+    // has rows but NaN observations, so the emptiness check above no longer
+    // catches it. Its posthoc EBE would be optimized against a NaN objective —
+    // either tripping the non-finite-eta guard below with a misleading "did not
+    // converge", or (if the inner optimizer hands back its finite starting eta)
+    // matching every subject on all-zero etas and returning an arbitrary
+    // assignment. Reject it here with the real cause.
+    if let Some(s) =
+        population.subjects.iter().find(|s| s.observations.iter().any(|v| !v.is_finite()))
+    {
+        return Err(crate::entry_refusals::propensity_input(format!(
+            "propensity-score matching requires finite observations for every subject \
+             (to compute posthoc etas); subject '{}' has non-finite DV values. A `DV = .` \
+             design template carries NaN placeholders — match against the observed dataset \
+             instead",
+            s.id
+        )));
+    }
+
+    // Fitted (posthoc) BSV etas depend only on the observed data + params, so
+    // compute them once and reuse across replicates. The inner-loop budget here
+    // is a self-contained MAP pass (neither caller takes FitOptions); the
+    // tolerances only need to localize each EBE well enough to match on, not to
+    // reproduce a specific fit's inner settings.
+    let (eta_hats, _h, _stats, _kappas) = crate::estimation::inner_optimizer::run_inner_loop_warm(
+        model, population, params, 100, 1e-6, None, None, 1, 0,
+    );
+
+    // A divergent EBE can come back non-finite (`find_ebe` only gates its
+    // `converged` flag on a finite nll, not the returned eta). A NaN/Inf eta
+    // would poison the Mahalanobis cost matrix and make the optimal-assignment
+    // solver spin forever (NaN compares false against every candidate), so fail
+    // loudly here instead.
+    if let Some((i, _)) =
+        eta_hats.iter().enumerate().find(|(_, e)| e.iter().any(|x| !x.is_finite()))
+    {
+        return Err(EngineError::uncoded(format!(
+            "propensity-score matching: the posthoc eta for subject '{}' is \
+             non-finite (its EBE did not converge); cannot match",
+            population.subjects[i].id
+        )));
+    }
+    Ok(eta_hats)
 }
 
 #[cfg(feature = "survival")]
@@ -1720,18 +1734,11 @@ fn simulate_inner_with_draw<R: rand::Rng>(
                 let SimClasses::Single { eta_factor, .. } = &classes else {
                     unreachable!("propensity matching is refused on a [mixture] model")
                 };
-                let n = population.subjects.len();
-                let pool: Vec<DVector<f64>> = (0..n)
-                    .map(|_| {
-                        let z: Vec<f64> = (0..n_eta).map(|_| rng.sample(normal)).collect();
-                        &**eta_factor * DVector::from_column_slice(&z)
-                    })
-                    .collect();
-                let assign = crate::propensity_match::match_draws_to_fitted(
-                    &pool, fitted, omega_inv, method,
+                let etas = crate::propensity_match::draw_matched_etas(
+                    rng, eta_factor, fitted, omega_inv, method,
                 );
                 for (i, subject) in population.subjects.iter().enumerate() {
-                    let mut eta_slice: Vec<f64> = pool[assign[i]].iter().copied().collect();
+                    let mut eta_slice: Vec<f64> = etas[i].iter().copied().collect();
                     eta_slice.resize(n_eta + model.n_kappa, 0.0);
                     // #1823: on a twin-less transit / IG closed form this η can sit past
                     // the tilting abscissa, where the closed form clamps the whole profile

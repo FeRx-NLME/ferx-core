@@ -411,6 +411,7 @@ How the dataset is interpreted, and what diagnostics are produced alongside the 
 | `bloq_method` | `drop`, `m3` | `drop` | How to handle rows with `CENS=1` (below LLOQ) or `CENS=-1` (above ULOQ). `m3` enables Beal's M3 likelihood (see [BLOQ example](../examples/bloq.qmd)). |
 | `npde_nsim` | integer ≥ 0 | `0` | Number of Monte-Carlo replicates per subject used to compute the simulation-based [NPDE/NPD diagnostics](#simulation-based-diagnostics-npde-npd) after the fit. `0` (default) disables the computation — no `NPDE`/`NPD` columns are emitted. The same simulation also yields the [`EPRED` and `PWRES`/`EWRES`](#population-weighted-residuals-epred-pwres-ewres) columns. A typical value is `1000`. Cost scales linearly with the count. A single-event time-to-event record is scored too, with its own draws ([Time-to-event records](#npde-tte-records)); on a drug-driven hazard that is one event-time solve per subject per replicate. |
 | `npde_seed` | integer | — | RNG seed for the NPDE/NPD simulation, for reproducible diagnostics. Unset falls back to a fixed default. Only used when `npde_nsim > 0`. |
+| `npde_match` | `optimal`, `nearest`, `rank`, `none` | `none` | Propensity-score matching of the NPDE/NPD reference distribution's η to each subject's posthoc η, for adaptively dosed data (see [Matched reference](#npde-matched-reference)). Only used when `npde_nsim > 0`. |
 | `iov_column` | string | — | Name of the occasion column in the dataset (e.g. `OCC`). Supplies occasions when the model uses `kappa` or `block_kappa` declarations. The column must contain integer occasion indices. Case-insensitive. Supported with `foce`, `focei`, `saem`, `imp` and `impmap`. See [IOV documentation](iov.qmd). |
 | `iov_occasion` | `column`, `dose`, `time(t₁, …)` | `column` | Derive the IOV occasion partition from the model instead of a data column. `dose`: each administration starts a new occasion. `time(24, 48)`: time-window breakpoints. When set to `dose`/`time(...)`, this overrides `iov_column` (with a warning). See [Declaring occasions in the model](iov.qmd#declaring-occasions-in-the-model). |
 | `inits_from_nca` | `true`, `false`, `nca`, `nca_sweep`, `nca_ebe` | `false` | Derive NCA-based starting values from the data before the optimizer loop. `true` (alias for `nca_sweep`) and `false`/`off` toggle the default strategy; the three named values pick a strategy explicitly (see [NCA-based starting values](#nca-based-starting-values)). Fixed thetas are never overwritten; covariate-effect thetas (no mu-referencing link) keep the model default. Most useful with `method = trust_region` or `method = gn` / `method = gn_hybrid`, where bad starting values can cause early stalling. The same estimation is available without running a fit via the CLI flag `--inits-from-nca[=METHOD]` and (in ferx-r) the `ferx_inits_from_nca()` function. |
@@ -585,6 +586,48 @@ within-subject correlation) matches to three figures (0.91 vs 0.91); the small
 NPDE-variance gap is Monte-Carlo noise between two independent simulation draws.
 Both engines give NPDE ≈ N(0, 1) and a mean-zero NPD, as expected under this
 well-specified model.
+
+### Matched reference for adaptive dosing {#npde-matched-reference}
+
+When doses were adapted to each patient's own PK (TDM, for example a larger dose for a
+high-clearance patient), the design carries information about η. The standard reference
+pairs each subject's design with an independently drawn η, so the scores trend against
+the design: high-dose subjects score low and low-dose subjects high, on a correctly
+specified model. `npde_match` restores the design↔η association the way
+[`SimulateOptions::match_method`](../api/simulation.qmd) does for a VPC (#396, #3388):
+for each replicate, ferx draws one η per subject from N(0, Ω) and assigns the draws to
+subjects by Mahalanobis distance under Ω to their posthoc η.
+
+```ini
+[fit_options]
+npde_nsim  = 1000
+npde_match = optimal   # or nearest, rank
+```
+
+- `optimal` minimises the total matched distance (recommended), `nearest` matches greedily
+  in subject order, and `rank` pairs by the rank of the Mahalanobis norm. Because `rank`
+  uses only the norm, it cannot see the sign of a single η.
+- The posthoc η come from a single MAP pass at the fitted parameters, the same pass the
+  matched simulation runs. Only η is matched. An occasion κ is still drawn independently
+  per occasion, as are the residual errors. A FREM model is matched on its whole η
+  vector, covariate η included, as in the matched simulation.
+- Refused with `E_PROPENSITY_INPUT` on a `[mixture]` model, an empty population, a subject
+  with no observations or a non-finite `DV`.
+- Matching applies to the Gaussian NPDE/NPD/EPRED/PWRES columns. Time-to-event records are
+  scored against the unmatched reference.
+- `optimal` matching costs O(n³) per replicate for n subjects, so on large populations it
+  can take longer than the simulation. `nearest` and `rank` cost O(n²).
+
+On a one-compartment fixture with a dose of `100 · CL_i / TVCL` (60 subjects, 200
+replicates, six seeds), the correlation of NPD with log dose is −0.87 to −0.91 unmatched,
+−0.38 to +0.26 with `optimal` and −0.36 to −0.08 with `nearest`. The matched pooled NPDE
+keeps a variance near 1 (0.81 to 1.13 with `optimal`), but its mean moves with how far the
+sample's posthoc η sit from the N(0, Ω) quantiles (−0.33 to +0.59). Read a matched NPDE
+for its trends against the design, TIME and PRED, not its overall mean. NONMEM has no
+matched NPDE. The test oracles are the unmatched reference (one subject, where the
+assignment is the identity) and the matched simulation, which draws the same η per
+subject and replicate from the same stream (`src/stats/npde_match_tests.rs`).
+`stats::npde::compute_npde_npd` takes the same choice as its `match_method` argument.
 
 ### Limitations
 
