@@ -1605,7 +1605,10 @@ fn record_analytic<T: VmNum>(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], th: &ThetaLeaves<'_, T>,
     et: &[T],
 ) -> Option<Vec<T>> {
-    if !closed_form_serves(model, subject) || closed_form_reshapes_f_window(model, subject) {
+    if !closed_form_serves(model, subject)
+        || closed_form_reshapes_f_window(model, subject)
+        || closed_form_init_reseeds_per_row(model, subject)
+    {
         return None;
     }
     let prog = crate::sens::provider::analytic_param_program(model)?;
@@ -1710,6 +1713,17 @@ fn record_ode_iov<T: VmNum>(
 /// walk, whose dose resolution carries the stretched window as a moving boundary.
 fn closed_form_reshapes_f_window(model: &CompiledModel, subject: &Subject) -> bool {
     model.has_bioavailability() && subject.has_rate_defined_infusion()
+}
+
+/// An analytic `init(...)` re-seeded at a reset row whose `$PK` inputs can differ from the
+/// `t = 0` ones: the row carries its own covariates, or the model reads `TIME`. Production
+/// evaluates the re-seed's amount and decay at that row (#3304), which the static
+/// superposition's one snapshot cannot, so these subjects take the closed-form event walk.
+fn closed_form_init_reseeds_per_row(model: &CompiledModel, subject: &Subject) -> bool {
+    !model.analytical_init.is_empty()
+        && subject.has_resets()
+        && (!subject.reset_covariates.is_empty()
+            || crate::parser::model_parser::compiled_model_uses_time_builtin(model))
 }
 
 /// What either closed-form recorder needs from the model and subject, beyond its own
@@ -1913,20 +1927,15 @@ fn record_analytic_events<T: VmNum>(
         &at_pk_only,
         &slot_dual,
     )?;
-    // Analytic `init(...)` impulses before scaling: the amount at the subject-static `t = 0`
-    // parameters (BSV η only under IOV, as `predict_iov`); the decay at those parameters,
-    // or under IOV at each observation's own occasion parameters.
+    // Analytic `init(...)` impulses before scaling: the amount at each origin's own record
+    // (the first record's `t = 0` snapshot or the reset row's, #3304), BSV η only under IOV
+    // (κ = 0, as `predict_iov`); the decay at that snapshot, or under IOV at each
+    // observation's own occasion parameters.
     if !model.analytical_init.is_empty() {
-        let n_slots =
-            (model.pk_param_fn)(theta, &eta[..n_eta], &subject.covariates, 0.0).values.len();
-        let pk0 = (model.pk_param_fn)(theta, &eta[..n_eta], &subject.covariates, 0.0);
-        let mut e0: Vec<T> = et[..n_eta].to_vec();
-        e0.extend(std::iter::repeat_n(T::from_f64(0.0), if iov { model.n_kappa } else { 0 }));
-        let amount: Vec<T> = taped_params(model, prog, n_slots, th, &e0, &subject.covariates)
-            .iter()
-            .zip(&pk0.values)
-            .map(|(d, &v)| d.unwrap_or(T::from_f64(v)))
-            .collect();
+        let amount = |row: Option<usize>| {
+            let (cov, time) = pv::init_origin_inputs(subject, row);
+            Some(at(u32::MAX, cov, time).1)
+        };
         let decay: Option<Vec<Vec<T>>> =
             iov.then(|| obs.iter().map(|&s| snaps[s].1.clone()).collect());
         pv::add_closed_form_init_g(
@@ -2103,7 +2112,8 @@ fn record_cells<T: VmNum>(
         // infusion, the `t = 0` static superposition otherwise.
         (false, false)
             if crate::sens::provider::subject_routes_to_event_walk(model, subject)
-                || closed_form_reshapes_f_window(model, subject) =>
+                || closed_form_reshapes_f_window(model, subject)
+                || closed_form_init_reseeds_per_row(model, subject) =>
         {
             record_analytic_events(model, subject, None, theta, eta, th, et)
         }
