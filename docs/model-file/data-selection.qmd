@@ -265,16 +265,16 @@ uncovered compartment that a clause deletes, with a non-zero exit code.
   time-varying covariate whose value differs on the rows being excluded.
 - A column name that is not present in the dataset always evaluates to false
   (never fires): an `ignore` condition on it excludes nothing, and an `accept`
-  condition on it excludes every record. This is surfaced as a
-  `W_FILTER_COLUMN_ABSENT` warning naming
-  the missing column(s), so a typo (e.g. `ignore = Coment`) no longer silently
-  has no effect. Under `accept` such a condition removes **every** row, so the
-  fit is refused with `E_NO_SCORED_OBSERVATIONS`; the refusal lists the reader's
-  warnings after it (`Warning: W_FILTER_COLUMN_ABSENT: …`), so the error names
-  the column too
-  ([#3209](https://github.com/FeRx-NLME/ferx-core/issues/3209)). (Covariate columns referenced by a condition are read even when
-  a `[covariates]` block does not declare them, so filtering on an undeclared
-  covariate works as expected.)
+  condition on it excludes **every** record. This is surfaced as a
+  `W_FILTER_COLUMN_ABSENT` warning naming the missing column(s) per key, so a
+  typo (e.g. `ignore = Coment`) no longer silently has no effect. When an
+  `accept` condition empties the data this way, the fit is refused with
+  `E_NO_SCORED_OBSERVATIONS`; the refusal lists the reader's warnings after it
+  (`Warning: W_FILTER_COLUMN_ABSENT: …`), so the error names the column too
+  ([#3209](https://github.com/FeRx-NLME/ferx-core/issues/3209)). (Covariate
+  columns referenced by a condition are read even when a `[covariates]` block
+  does not declare them, so filtering on an undeclared covariate works as
+  expected.)
 - A non-numeric value against a **standard** numeric column (the columns in the
   table above, e.g. `DV == 0.O01` with a letter O, or `EVID == abc`) is rejected
   at parse time. Such a comparison could never match, so it is treated as a typo
