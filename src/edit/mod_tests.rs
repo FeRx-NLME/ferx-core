@@ -1627,6 +1627,42 @@ fn seed_inits_fills_a_multi_line_block_omega() {
     assert!(!text.render().contains("0.006"), "{}", text.render());
 }
 
+#[test]
+fn a_rewritten_line_keeps_its_end_of_line_comment() {
+    // #3229: `set_span` kept a line's indentation but dropped its trailing
+    // comment, so every rewrite (here, `SeedInits` over `[parameters]`)
+    // silently deleted the author's annotation. Both markers, with the
+    // author's spacing before them.
+    let src = BASE
+        .replace("theta TVCL(0.2, 0.001, 10.0)", "theta TVCL(0.2, 0.001, 10.0)   # clearance")
+        .replace("omega ETA_V  ~ 0.04", "omega ETA_V  ~ 0.04 // volume IIV");
+    let fit = fit_with(&["TVCL"], &[0.35], &["ETA_V"], &[0.11], &[], &[]);
+    let mut text = ModelText::parse(&src).unwrap();
+    apply(&mut text, ModelEdit::SeedInits(&fit));
+    let out = text.render();
+    assert!(out.contains("  theta TVCL(0.35, 0.001, 10.0)   # clearance\n"), "{out}");
+    assert!(out.contains("  omega ETA_V  ~ 0.11 // volume IIV\n"), "{out}");
+
+    // A `[covariate_model]` line through the same primitive, and a CRLF file:
+    // the comment goes before the terminator, not after it.
+    let src = "[parameters]\r\n  theta TVCL(1, 0, 10)\r\n[covariate_model]\r\n  CL ~ WT \
+               power(center = 70)  # allometry\r\n";
+    let mut text = ModelText::parse(src).unwrap();
+    let (span, _) = text.logical_lines("covariate_model").remove(0);
+    let stale = text.set_span(&span, "CL ~ WT power(center = 70) => B_WT(0.75)");
+    assert!(stale.is_empty());
+    assert!(
+        text.render().ends_with("  CL ~ WT power(center = 70) => B_WT(0.75)  # allometry\r\n"),
+        "{:?}",
+        text.render()
+    );
+    // A marker inside a quoted value is content, not a comment to carry.
+    let src = "[data]\n  path = \"s3://bucket/a.csv\"\n";
+    let mut text = ModelText::parse(src).unwrap();
+    text.set_code(1, "path = \"b.csv\"");
+    assert_eq!(text.render(), "[data]\n  path = \"b.csv\"\n");
+}
+
 // ── Number formatting ──────────────────────────────────────────────────────
 
 #[test]
