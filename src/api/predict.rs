@@ -186,6 +186,9 @@ pub(crate) fn predict_diag_undrained(
     #[cfg(feature = "survival")]
     first_error(&check_survival_tv_covariates(model, population))?;
     first_error(&check_analytic_readout_support(model, population))?;
+    // An observed CMT with no `y[CMT=N]` / per-CMT scaling entry reads back as NaN (#3225);
+    // refuse it as `E_PER_CMT_SCALING`, as fit() does.
+    first_error(&check_per_cmt_scaling(model, population))?;
     first_error(&check_absorption_dosing(model, population))?;
     // CTMM (#759) has no prediction path: its records live in `obs_records`, which the
     // Gaussian loop below never visits, so a CTMM-only model would silently return an

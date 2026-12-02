@@ -359,8 +359,13 @@ fn reader_warning_code(w: &str) -> &str {
 /// or the per-CMT `y[CMT=N]` readout, of an `[odes]`, analytical or compartment-free model
 /// (#1457). Wraps `pk::validate_per_cmt_scaling` (which the parser can't run — it doesn't see
 /// the data), preserving its message verbatim; the diagnostic's block is the one the message
-/// opens with, so the two cannot disagree.
-fn check_per_cmt_scaling(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
+/// opens with, so the two cannot disagree. Run by `fit()` and `ferx check` (through
+/// [`check_model_data_rule`]) and inline by `predict` / `predict_diag` and every `simulate*`
+/// that runs the draw-independent checks, where a missing readout key would otherwise read
+/// back as NaN with no diagnostic (#3225).
+pub(crate) fn check_per_cmt_scaling(
+    model: &CompiledModel, population: &Population,
+) -> Vec<Diagnostic> {
     match pk::validate_per_cmt_scaling(model, &population.subjects) {
         Ok(()) => Vec::new(),
         Err(msg) => {

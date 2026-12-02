@@ -644,6 +644,9 @@ impl<'a> DrawIndependentChecked<'a> {
         // and a debug build panics in `pk::analytical_state_at_times` (#1488; as fit() and
         // predict_diag() do).
         first_error(&check_analytic_readout_support(model, population))?;
+        // An observed CMT with no `y[CMT=N]` / per-CMT scaling entry would simulate NaN
+        // rows (#3225); refuse it as `E_PER_CMT_SCALING`, as fit() does.
+        first_error(&check_per_cmt_scaling(model, population))?;
         first_error(&check_absorption_dosing(model, population))?;
         Ok(Self { model, population })
     }
