@@ -60,7 +60,9 @@ The `[data_selection]` block accepts two optional directives:
 
 Only one of `ignore` / `accept` may be specified per model.
 
-The filter expression can reference any column in the dataset (`DV`, `TIME`, `OCC`, `CMT`, covariates, …). Dose rows (`EVID = 1`) are never dropped regardless of the filter, preserving dose history for all subjects.
+The filter expression can reference any column in the dataset (`DV`, `TIME`, `OCC`, `CMT`, covariates, …). Dose rows (`EVID = 1`) are filtered like any other row: a dose row that matches an `ignore` rule, or fails an `accept` rule, is dropped and counted as an excluded dose in the exclusion summary. A subject left with observations but no dose gets a warning that its predictions will be undefined.
+
+The example's `ignore = DV < 1.0` keeps the doses only because their `DV` is missing (`.`), and a comparison on a missing cell never matches. If your dose rows carry `DV = 0`, guard the rule with `ignore = EVID == 0 && DV < 1.0`; see [Missing and unreadable cells](../model-file/data-selection.qmd#missing-and-unreadable-cells).
 
 ## Running the fit
 
@@ -83,7 +85,7 @@ The console summary reports how many observations were excluded:
 Data: 32 subjects, 192 observations (12 excluded by data_selection)
 ```
 
-Excluded rows do not contribute to the OFV, EBE optimisation, or sdtab output. Dose rows are always retained.
+Excluded rows do not contribute to the OFV, EBE optimisation, or sdtab output. An excluded dose row is removed from the subject's dose history, so later predictions no longer include it.
 
 ## Tips
 
