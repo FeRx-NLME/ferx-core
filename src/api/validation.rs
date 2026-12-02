@@ -3980,13 +3980,22 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                 ),
             };
             let name = method.label().to_ascii_lowercase();
+            // A model whose ηs were all `0 FIX` placeholders lost them at parse (#3381): say so.
+            let placeholders = crate::types::dropped_zero_eta_note(model)
+                .map(|note| {
+                    format!(
+                        " Its random effects were all `0 FIX` placeholders, removed from the \
+                         model ({note}); declare an estimated omega to use method = {name}."
+                    )
+                })
+                .unwrap_or_default();
             diags.push(
                 Diagnostic::error(
                     code,
                     format!(
                         "method = {name} requires at least one random effect \
                          (n_eta = 0). {why} Use method = foce, focei, or laplace \
-                         for a fixed-effects-only (naive-pooled) model."
+                         for a fixed-effects-only (naive-pooled) model.{placeholders}"
                     ),
                 )
                 .with_block("fit_options"),

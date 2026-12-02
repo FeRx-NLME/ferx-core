@@ -594,9 +594,15 @@ What follows from the removal:
 A placeholder **stays** when anything but those four blocks reads it: `iiv_on_ruv = NAME`, a
 `[mixture]` per-class override, an endpoint block (`[binary_model]`, `[event_model]`, …),
 `frem_predictions`, or a second line of `[parameters]` that mentions it; a zero-`FIX` `kappa` is
-not an `omega` and stays too. None is removed when that would leave the model with no η, since
-`saem`, `imp`, `impmap` and `bayes` refuse a model without one. A placeholder that stays behaves
-as below.
+not an `omega` and stays too.
+
+When **every** η is a placeholder, all of them go, and the model is a fixed-effects model (no η,
+as if written without them, #3381), unless the file's own `method` chain names `saem`, `imp`,
+`impmap` or `bayes`, which refuse a model with no random effect: then none goes. The note then
+says no random effect is left. A model that also declares a `kappa`, or a `[mixture]`, keeps its
+placeholders. A method set at call time (`settings = list(method = "saem")` in R) on such a model
+is refused (`E_SAEM_NO_RANDOM_EFFECTS` / `E_METHOD_NO_RANDOM_EFFECTS`), naming the placeholders:
+declare an estimated omega for it. A placeholder that stays behaves as below.
 
 In a **simulation** (`simulate`, VPC, `simulate_adaptive`, the NPDE reference distribution) a zero
 `omega` or `kappa` that stays draws exactly `ETA_CL = 0` for every subject, as NONMEM's

@@ -18735,8 +18735,10 @@ const ZERO_ETA_EXPRESSION_BLOCKS: [&str; 4] =
 ///
 /// A placeholder goes only if its declaration is its single mention in `[parameters]` and its
 /// other mentions all sit in [`ZERO_ETA_EXPRESSION_BLOCKS`]; a block goes whole or not at all.
-/// A `kappa NAME ~ 0 FIX` is not an `omega` and stays. Nothing goes when it would leave no η
-/// (SAEM, IMP, IMPMAP and Bayes refuse a model with none). Returns the one
+/// A `kappa NAME ~ 0 FIX` is not an `omega` and stays. Every η goes, leaving none, only when
+/// [`may_drop_every_eta`] holds: SAEM, IMP, IMPMAP and Bayes refuse a model with no η, so a file
+/// whose own method chain names one keeps its placeholders (#3381). A method set at call time is
+/// checked by that refusal, which then names the placeholders. Returns the one
 /// `W_ZERO_FIX_ETA_DROPPED` note, or nothing.
 fn apply_zero_fix_etas(
     extracted: &mut ExtractedBlocks, level_bindings: &LevelBindings,
@@ -18782,7 +18784,8 @@ fn apply_zero_fix_etas(
         );
     let dropped: Vec<String> = groups.filter(|g| g.iter().all(goes)).flatten().collect();
     let declared = omegas.len() + blocks.iter().map(|b| b.names.len()).sum::<usize>();
-    if dropped.is_empty() || dropped.len() >= declared {
+    let every = dropped.len() >= declared;
+    if dropped.is_empty() || every && !may_drop_every_eta(extracted) {
         return Vec::new();
     }
     let alt = dropped.iter().map(|n| regex::escape(n)).collect::<Vec<_>>().join("|");
@@ -18809,13 +18812,34 @@ fn apply_zero_fix_etas(
             *l = any_name.replace_all(&text, "0").into_owned();
         }
     }
+    let none_left = if every {
+        " The model has no random effect left, so it is fitted as a fixed-effects model; \
+         SAEM, IMP, IMPMAP and Bayes refuse it (#3381)."
+    } else {
+        ""
+    };
     vec![format!(
         "{ZERO_FIX_ETA_TOKEN}: omega {} ~ 0 FIX {} held at 0 and removed from the model, as \
          NONMEM holds `$OMEGA 0 FIX`: no row in Ω, the EBEs or the shrinkage tables, and a \
-         supplied Ω or per-subject η sized for the declared shape is refused (#3150).",
+         supplied Ω or per-subject η sized for the declared shape is refused (#3150).{none_left}",
         dropped.join(", "),
         if dropped.len() == 1 { "is" } else { "are" },
     )]
+}
+
+/// Whether [`apply_zero_fix_etas`] may take out every η of the model: its own `[fit_options]`
+/// method chain has no method that requires a random effect (the file's default, `focei`, has
+/// none), and it declares no `kappa` and no `[mixture]`, whose shape without an η this pass does
+/// not decide. A block that does not parse keeps the placeholders; its error is reported later.
+fn may_drop_every_eta(extracted: &ExtractedBlocks) -> bool {
+    let fit = match extracted.unnamed.get("fit_options") {
+        Some(lines) => parse_fit_options(lines).ok(),
+        None => Some(FitOptions::default()),
+    };
+    let kappa = Regex::new(r"(?i)^\s*(kappa|block_kappa)\b").unwrap();
+    fit.is_some_and(|o| !o.method_chain().iter().any(|m| m.requires_random_effects()))
+        && !extracted.unnamed.get("parameters").into_iter().flatten().any(|l| kappa.is_match(l))
+        && !extracted.unnamed.contains_key("mixture")
 }
 
 fn parse_parameters(

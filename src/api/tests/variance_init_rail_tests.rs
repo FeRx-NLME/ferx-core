@@ -124,14 +124,18 @@ fn free_zero_omega_is_rejected_naming_the_eta_and_fix() {
 /// `packed <= lower` is **true** here — dropping the mask check would reject the
 /// one spelling the diagnostic tells users to write.
 ///
-/// The model's only η is the placeholder, so the parser keeps it (#3150 removes a `0 FIX` η only
-/// when another η remains); it is the η-free-model guard that gives this test its coordinate.
+/// The model's only η is the placeholder, which the parser removes since #3381, so it is kept
+/// here ([`KeepZeroFixEtas`](crate::parser::model_parser::KeepZeroFixEtas)) to give this test its
+/// coordinate.
 /// Beside a live η the placeholder is gone and never meets the rail: see
 /// `a_fixed_zero_beside_a_live_eta_is_removed_so_it_never_meets_the_rail`.
 #[test]
 fn fixed_zero_omega_is_accepted_even_though_it_sits_on_its_pinned_bound() {
     use crate::estimation::parameterization::{compute_bounds, pack_params};
-    let model = model_with_parameters(&params_with_omega("omega ETA_CL ~ 0.0 FIX"));
+    let model = {
+        let _keep = crate::parser::model_parser::KeepZeroFixEtas::on();
+        model_with_parameters(&params_with_omega("omega ETA_CL ~ 0.0 FIX"))
+    };
     let p = &model.default_params;
 
     // The trap this test exists for, asserted rather than described: the FIX-ed

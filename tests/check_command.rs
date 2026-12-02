@@ -1073,8 +1073,8 @@ fn overridden_zero_variance_fails_fit_even_though_the_file_is_fine() {
 /// below). The Ω half pinned here is still silent: #2865 left the internal
 /// rails at `maxiter = 0` as they were.
 ///
-/// The model's only η is the placeholder, so #3150 keeps it (a `0 FIX` η is removed only when
-/// another η remains); beside a live η it is gone and has no rail to report.
+/// `FIX` has no rail either way: the `0.0 FIX` η is a placeholder, which the parser removes
+/// (#3150 beside a live η, #3381 as the model's only one), so there is no variance left to clamp.
 ///
 /// This goes through `fit()` rather than composing `pack_params` /
 /// `clamp_to_bounds` by hand: composing them would assert that
@@ -1105,20 +1105,13 @@ fn an_eval_only_fit_reports_the_rail_not_the_declared_zero() {
     );
 
     // `FIX` is the remedy the diagnostic recommends, so it must not have this
-    // problem: pinning makes `lower == packed`, so the clamp is a no-op.
+    // problem: the placeholder is removed, so there is no variance to clamp.
     let fixed_path = temp_model("rail_eval_only_fix", &rail_model_src("omega ETA_CL ~ 0.0 FIX"));
     let fixed = parse_full_model_file(&fixed_path).unwrap().model;
+    assert_eq!(fixed.n_eta, 0, "the `0.0 FIX` placeholder is removed (#3381)");
     let fixed_eval = fit(&fixed, &pop, &fixed.default_params, &eval_only).expect("`0.0 FIX` eval");
-    let fixed_at = fixed_eval.omega[(0, 0)];
-    // Not bit-exact: the pin is on the *packed* coordinate, so the value still
-    // round-trips variance → chol → ln → exp → chol², costing ~2 ULP. The point
-    // is that it stays at `1e-8` rather than moving 614× to the rail, so the
-    // bound is relative and tight enough to exclude `exp(-12)` by ~9 orders.
-    assert!(
-        (fixed_at - declared).abs() < declared * 1e-12,
-        "a FIX-ed zero is pinned at its packed start, so it is evaluated as \
-         declared: {fixed_at} vs {declared}"
-    );
+    assert_eq!(fixed_eval.omega.nrows(), 0, "no Ω row, so nothing to move to the rail");
+    assert!(fixed_eval.ofv.is_finite(), "{}", fixed_eval.ofv);
 
     let _ = std::fs::remove_file(&model_path);
     let _ = std::fs::remove_file(&fixed_path);
