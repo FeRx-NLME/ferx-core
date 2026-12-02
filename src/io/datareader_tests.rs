@@ -788,6 +788,32 @@ fn a_subject_with_endpoint_rows_left_is_warned_about_what_the_filter_took() {
 }
 
 #[test]
+fn a_subject_left_with_one_markov_record_is_warned_it_contributes_nothing() {
+    // #3207: the dose survives, every concentration is flagged, and `n` discrete-state rows
+    // on CMT 3 survive. A Markov chain scores transitions, so one record scores nothing and
+    // is warned; two score one transition and are not. The same single record on a binary
+    // endpoint (CMT 3 not Markov) scores, so it is not warned either.
+    let warned = |n: usize, markov: bool| {
+        let routing = ObsRouting {
+            discrete: [3].into_iter().collect(),
+            markov: if markov { [3].into_iter().collect() } else { HashSet::new() },
+            ..Default::default()
+        };
+        let states: String = (0..n).map(|k| format!("1,{},{},0,0,.,3,0\n", k + 1, k % 2)).collect();
+        let csv = format!(
+            "ID,TIME,DV,EVID,MDV,AMT,CMT,FLAG\n1,0,.,1,1,100,1,0\n1,1,5.0,0,0,.,1,1\n{states}"
+        );
+        let pop = read_ignoring_flag(&csv, &routing);
+        let s = &pop.subjects[0];
+        assert_eq!((s.doses.len(), s.observations.len(), s.obs_records.len()), (1, 0, n));
+        pop.warnings.iter().filter(|w| w.contains("subject 1: all observation records")).count()
+    };
+    assert_eq!(warned(1, true), 1, "one Markov record scores nothing");
+    assert_eq!(warned(2, true), 0, "two Markov records score a transition");
+    assert_eq!(warned(1, false), 0, "one binary record scores");
+}
+
+#[test]
 fn test_no_filter_keeps_subject_with_only_other_events() {
     // Regression: without a [data_selection] filter, a subject made up solely
     // of EVID=2 (other-event) rows has empty doses+observations but must

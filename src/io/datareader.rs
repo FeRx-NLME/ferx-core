@@ -1,8 +1,8 @@
 use crate::cold_sort::ColdSort;
 use crate::io::filter_expr::{FilterClause, RowContext};
 use crate::types::{
-    CovariateDecl, CovariateRow, CovariateTable, DoseEvent, ExclusionSummary, Population, RateMode,
-    Subject,
+    CovariateDecl, CovariateRow, CovariateTable, DoseEvent, ExclusionSummary, ObsRecord,
+    Population, RateMode, Subject,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -418,6 +418,9 @@ pub(crate) struct ObsRouting {
     /// CMTs whose integer-DV rows become `ObsRecord::DiscreteState`
     /// (binary / ordinal / Markov state index).
     pub discrete: HashSet<usize>,
+    /// The CMTs of `discrete` that are Markov (DTMM / CTMM) endpoints, whose likelihood
+    /// scores transitions, so a chain needs two records to score anything (#3207).
+    pub markov: HashSet<usize>,
     /// CMTs whose non-negative-integer-DV rows become `ObsRecord::Count`
     /// (Poisson / negative-binomial).
     pub count: HashSet<usize>,
@@ -476,6 +479,13 @@ impl ObsRouting {
     /// endpoints (#2877).
     pub(crate) fn with_count(mut self, count: HashSet<usize>) -> Self {
         self.count = count;
+        self
+    }
+
+    /// Mark `markov` CMTs (a subset of `discrete`) as Markov endpoints (builder form;
+    /// see [`ObsRouting::markov`]).
+    pub(crate) fn with_markov(mut self, markov: HashSet<usize>) -> Self {
+        self.markov = markov;
         self
     }
 
@@ -764,6 +774,19 @@ fn exact_case_extras(
 /// `auto_extras`: on auto-detect, columns the model reads that detection would
 /// skip (role / `iov_column`, #1936), matched exactly. `exact_extras`: listed
 /// names that must match a header by exact case (see [`exact_case_extras`]).
+/// Whether the likelihood scores any of `subject`'s rows: a Gaussian observation, a
+/// non-Markov endpoint record, or a Markov chain (CMT in `markov`) of two records or more.
+/// A chain scores transitions, so one record scores nothing (`markov/dtmm.rs`,
+/// `markov/endpoint.rs`), unlike `Subject::n_scored_rows`, which counts it (#3207).
+fn scores_a_row(subject: &Subject, markov: &HashSet<usize>) -> bool {
+    let on =
+        |r: &ObsRecord, c: usize| matches!(r, ObsRecord::DiscreteState { cmt, .. } if *cmt == c);
+    let records = &subject.obs_records;
+    !subject.observations.is_empty()
+        || records.iter().any(|r| !markov.iter().any(|&c| on(r, c)))
+        || markov.iter().any(|&c| records.iter().filter(|r| on(r, c)).count() >= 2)
+}
+
 /// `routing`: per-CMT endpoint routing, validated for disjointness up front.
 fn read_nonmem_csv_impl(
     input: CsvInput<'_>, covariate_columns: Option<&[&str]>, auto_extras: &[String],
@@ -1091,7 +1114,8 @@ fn read_nonmem_csv_impl(
         // `population_warnings` (not printed) per the warning convention —
         // they surface via `FitResult.warnings`.
         let has_doses = !subject.doses.is_empty();
-        // Scored rows: Gaussian observations and endpoint records (binary, TTE, count, state).
+        // Rows: Gaussian observations and endpoint records (binary, TTE, count, state). Whether
+        // any of them is scored (a lone Markov record is not) is `scores_a_row`'s question.
         let has_obs = subject.n_scored_rows() > 0;
         let excluded_doses = subj_excl.n_dose_excluded > 0;
         let excluded_obs = subj_excl.n_obs_excluded > 0;
@@ -1102,7 +1126,7 @@ fn read_nonmem_csv_impl(
                  observations remain — predictions will be undefined."
             ));
         }
-        if excluded_obs && !has_obs && has_doses {
+        if excluded_obs && !scores_a_row(&subject, &routing.markov) && has_doses {
             population_warnings.push(format!(
                 "subject {id}: all observation records were excluded by [data_selection] but \
                  dose records remain — subject contributes nothing to the likelihood."
