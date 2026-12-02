@@ -3602,13 +3602,14 @@ fn find_ebe_solve(
         // subject sits where `η_ka` and `η_V` move together (`ka ↔ CL/V`), and a cold
         // BFGS from η = 0 and every axis seed descend into the same shallower basin.
         // The screen scores `policy.screen` quasi-random points from `N(0, 4Ω)`, keyed
-        // by the subject's ID, and descends from spread-out starts among the lowest. A descent
+        // by the subject's ID, and descends from spread-out starts among the lowest until
+        // three descents end apart or `SCREEN_MAX_DESCENTS` have run (#3178). A descent
         // replaces the incumbent only when it is lower by more than the same `1e-9` the
         // axis scan uses AND lies more than `SCREEN_MIN_OMEGA_DIST` from it in the Ω⁻¹
         // metric: a descent that reconverges to the incumbent's basin, whatever its
         // objective, never moves the EBE. So a unimodal subject is bit-identical to
-        // `inner_screen = 0`, at the price of `N` objective evaluations and `K` descents
-        // per cold solve.
+        // `inner_screen = 0`, at the price of `N` objective evaluations and up to
+        // `SCREEN_MAX_DESCENTS` descents per cold solve.
         if policy.screen > 0 {
             let shared = screen_share.and_then(|c| c.borrow_mut().take());
             let descents: Vec<ScreenDescent> = match shared {
@@ -7634,9 +7635,15 @@ const INNER_FTOL_GNORM_PLATEAU: f64 = 1e-3;
 /// covariate's own variance, so its Mahalanobis distance stays O(1) and it never trips this.
 const RUNAWAY_EBE_MAHA_PER_ETA: f64 = 100.0;
 
-/// Most starts the #2013 screen descends from (see [`screen_starts`]).
+/// Distinct end points after which the #2013 screen stops descending (see [`screen_walk`]).
 const SCREEN_TOP_K: usize = 3;
-/// The lowest-objective screen points [`screen_starts`] picks its spread-out starts from.
+/// Most descents the #2013 screen runs per solve (see [`screen_walk`]). On the #2863 fit
+/// (`inner_restarts = 20`) every `inner_screen` from 100 to 16000 reaches the lower mode
+/// from a cap of 6 (macOS arm64; 3, 4 and 5 each miss at some size); 8 leaves two descents
+/// of headroom. `examples/schnider.ferx` keeps a byte-identical sdtab at every cap, its
+/// single-thread wall time 0.78 s at 3 and 0.85 s at 8 (#3178).
+const SCREEN_MAX_DESCENTS: usize = 8;
+/// The lowest-objective screen points [`screen_walk`] picks its spread-out starts from.
 const SCREEN_POOL: usize = 32;
 /// Scale of the #2013 screen's proposal: `N(0, (2)²·Ω)`, twice the prior SD per axis.
 const SCREEN_SD_MULT: f64 = 2.0;
@@ -7644,8 +7651,8 @@ const SCREEN_SD_MULT: f64 = 2.0;
 /// as a different mode.
 const SCREEN_MIN_OMEGA_DIST: f64 = 0.5;
 
-/// The #2013 screen's descents: one inner minimisation from each of [`screen_starts`]'
-/// points, in order. Reads neither the solve's incumbent nor its metric, so the two cold
+/// The #2013 screen's descents: [`screen_walk`] over [`screen_pool`], each descent one inner
+/// minimisation. Reads neither the solve's incumbent nor its metric, so the two cold
 /// solves of `find_ebe_impl` share them (`find_ebe_solve`'s `screen_share`).
 #[allow(clippy::too_many_arguments)]
 fn screen_descents(
@@ -7654,40 +7661,72 @@ fn screen_descents(
     tol: f64, precond: Option<&[f64]>, stop_precond: Option<&[f64]>,
     stall_at: &dyn Fn(&[f64]) -> bool,
 ) -> Vec<ScreenDescent> {
-    screen_starts(obj, omega, n_eta, n, subject_id)
-        .into_iter()
-        .map(|mut cand| {
-            // No kink escape on this probe (#3159 review): one of many Sobol-screen points,
-            // not the search's own mode.
-            let ok = inner_minimize_with_grad(
-                obj,
-                agrad,
-                &mut cand,
-                n_eta,
-                max_iter,
-                tol,
-                precond,
-                None,
-                stop_precond,
-                stall_at,
-                false,
-                false,
-            );
-            cand.iter().all(|v| v.is_finite()).then(|| {
-                let v = obj(&cand);
-                (cand, ok, v)
-            })
+    screen_walk(screen_pool(obj, omega, n_eta, n, subject_id), omega, |mut cand| {
+        // No kink escape on this probe (#3159 review): one of many Sobol-screen points,
+        // not the search's own mode.
+        let ok = inner_minimize_with_grad(
+            obj,
+            agrad,
+            &mut cand,
+            n_eta,
+            max_iter,
+            tol,
+            precond,
+            None,
+            stop_precond,
+            stall_at,
+            false,
+            false,
+        );
+        cand.iter().all(|v| v.is_finite()).then(|| {
+            let v = obj(&cand);
+            (cand, ok, v)
         })
-        .collect()
+    })
 }
 
-/// Starts the #2013 screen keeps: up to [`SCREEN_TOP_K`] of the [`SCREEN_POOL`] lowest of
-/// `n` Sobol points from `N(0, (SCREEN_SD_MULT)²·Ω)`, by `obj`, lowest first, each more than
-/// [`SCREEN_MIN_OMEGA_DIST`] from those before it in the Ω⁻¹ metric. A point whose
-/// objective is not finite is dropped. The stream is keyed by [`screen_seed`] of the subject's ID, so it
-/// depends neither on the worker thread nor on the subject's position in the data. Empty
-/// when there is nothing to draw, or more random effects than the Sobol table carries.
-fn screen_starts(
+/// The #2013 screen's walk over `pool` (lowest first): it descends from each point more than
+/// [`SCREEN_MIN_OMEGA_DIST`] from every start before it, in the Ω⁻¹ metric, and stops once
+/// [`SCREEN_TOP_K`] descents have ended that far apart from one another, or after
+/// [`SCREEN_MAX_DESCENTS`]. One mode's basin can be far wider than the start spacing, so a
+/// larger screen, whose lowest points crowd that basin, would otherwise spend every descent
+/// re-finding the one mode and miss a second that a smaller screen reached (#2863, #3178).
+/// Deduplicating by end points needs no basin radius; the price is that a unimodal subject
+/// runs every start the cap allows. A descent that is not finite counts toward the cap
+/// only. Returns every descent, in order.
+fn screen_walk(
+    pool: Vec<Vec<f64>>, omega: &crate::types::OmegaMatrix,
+    mut descend: impl FnMut(Vec<f64>) -> ScreenDescent,
+) -> Vec<ScreenDescent> {
+    let far = |a: &[f64], b: &[f64]| omega_distance(a, b, omega) > SCREEN_MIN_OMEGA_DIST;
+    let mut starts: Vec<Vec<f64>> = Vec::new();
+    let mut ends: Vec<Vec<f64>> = Vec::new();
+    let mut out: Vec<ScreenDescent> = Vec::new();
+    for e in pool {
+        if ends.len() == SCREEN_TOP_K || out.len() == SCREEN_MAX_DESCENTS {
+            break;
+        }
+        if !starts.iter().all(|s| far(s, &e)) {
+            continue;
+        }
+        starts.push(e.clone());
+        let d = descend(e);
+        if let Some((end, _, _)) = &d {
+            if ends.iter().all(|x| far(x, end)) {
+                ends.push(end.clone());
+            }
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// The [`SCREEN_POOL`] lowest of `n` Sobol points from `N(0, (SCREEN_SD_MULT)²·Ω)`, by
+/// `obj`, lowest first; ties keep Sobol order. A point whose objective is not finite is
+/// dropped. The stream is keyed by [`screen_seed`] of the subject's ID, so it depends
+/// neither on the worker thread nor on the subject's position in the data. Empty when
+/// there is nothing to draw, or more random effects than the Sobol table carries.
+fn screen_pool(
     obj: &dyn Fn(&[f64]) -> f64, omega: &crate::types::OmegaMatrix, n_eta: usize, n: usize,
     subject_id: &str,
 ) -> Vec<Vec<f64>> {
@@ -7718,17 +7757,7 @@ fn screen_starts(
             best.truncate(SCREEN_POOL);
         }
     });
-    // The starts, lowest first, each farther than `SCREEN_MIN_OMEGA_DIST` from those kept
-    // before it: a larger screen holds more points near one mode, and the plain lowest
-    // `SCREEN_TOP_K` would all descend into it (#2863).
-    let mut starts: Vec<Vec<f64>> = Vec::with_capacity(SCREEN_TOP_K);
-    for (_, e) in best {
-        let far = |s: &Vec<f64>| omega_distance(s, &e, omega) > SCREEN_MIN_OMEGA_DIST;
-        if starts.len() < SCREEN_TOP_K && starts.iter().all(far) {
-            starts.push(e);
-        }
-    }
-    starts
+    best.into_iter().map(|(_, e)| e).collect()
 }
 
 /// 64-bit FNV-1a of a subject ID: the #2013 screen's Sobol scramble seed. A fixed
