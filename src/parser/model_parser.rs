@@ -18736,10 +18736,11 @@ const ZERO_ETA_EXPRESSION_BLOCKS: [&str; 4] =
 /// A placeholder goes only if its declaration is its single mention in `[parameters]` and its
 /// other mentions all sit in [`ZERO_ETA_EXPRESSION_BLOCKS`]; a block goes whole or not at all.
 /// A `kappa NAME ~ 0 FIX` is not an `omega` and stays. Every η goes, leaving none, only when
-/// [`may_drop_every_eta`] holds: SAEM, IMP, IMPMAP and Bayes refuse a model with no η, so a file
-/// whose own method chain names one keeps its placeholders (#3381). A method set at call time is
-/// checked by that refusal, which then names the placeholders. Returns the one
-/// `W_ZERO_FIX_ETA_DROPPED` note, or nothing.
+/// [`may_drop_every_eta`] holds: the file's method chain is FOCE, FOCEI or Laplace, which fit a
+/// model with no η as it is (#3381). SAEM, IMP, IMPMAP and Bayes refuse such a model, and the
+/// Gauss-Newton methods and VI are not reliable on one, so under those the placeholders stay. A
+/// method set at call time meets the no-random-effects refusal, which then names the
+/// placeholders. Returns the one `W_ZERO_FIX_ETA_DROPPED` note, or nothing.
 fn apply_zero_fix_etas(
     extracted: &mut ExtractedBlocks, level_bindings: &LevelBindings,
 ) -> Vec<String> {
@@ -18813,8 +18814,8 @@ fn apply_zero_fix_etas(
         }
     }
     let none_left = if every {
-        " The model has no random effect left, so it is fitted as a fixed-effects model; \
-         SAEM, IMP, IMPMAP and Bayes refuse it (#3381)."
+        " The model has no random effect left: it is fitted as a fixed-effects model, and a \
+         method that needs one is refused (#3381)."
     } else {
         ""
     };
@@ -18827,17 +18828,18 @@ fn apply_zero_fix_etas(
     )]
 }
 
-/// Whether [`apply_zero_fix_etas`] may take out every η of the model: its own `[fit_options]`
-/// method chain has no method that requires a random effect (the file's default, `focei`, has
-/// none), and it declares no `kappa` and no `[mixture]`, whose shape without an η this pass does
-/// not decide. A block that does not parse keeps the placeholders; its error is reported later.
+/// Whether [`apply_zero_fix_etas`] may take out every η of the model: every stage of its own
+/// `[fit_options]` method chain is FOCE, FOCEI or Laplace (the default is `focei`), and it
+/// declares no `kappa` and no `[mixture]`, whose shape without an η this pass does not decide. A
+/// block that does not parse keeps the placeholders; its error is reported later.
 fn may_drop_every_eta(extracted: &ExtractedBlocks) -> bool {
     let fit = match extracted.unnamed.get("fit_options") {
         Some(lines) => parse_fit_options(lines).ok(),
         None => Some(FitOptions::default()),
     };
     let kappa = Regex::new(r"(?i)^\s*(kappa|block_kappa)\b").unwrap();
-    fit.is_some_and(|o| !o.method_chain().iter().any(|m| m.requires_random_effects()))
+    use EstimationMethod::{Foce, FoceI, Laplace};
+    fit.is_some_and(|o| o.method_chain().iter().all(|m| matches!(m, Foce | FoceI | Laplace)))
         && !extracted.unnamed.get("parameters").into_iter().flatten().any(|l| kappa.is_match(l))
         && !extracted.unnamed.contains_key("mixture")
 }

@@ -36917,8 +36917,9 @@ fn zero_fix_placeholders_are_dropped_and_leave_the_model_written_without_them() 
 
 /// Everything that keeps a placeholder, one item at a time: an `iiv_on_ruv` that names it, a
 /// `[mixture]` per-class override, a zero block with one name read elsewhere (a block goes
-/// whole or not at all), and a model whose every η is a placeholder under a method chain that
-/// needs a random effect (SAEM / IMP / IMPMAP / Bayes refuse an η-free model, so none goes). Each is asserted both ways: the placeholder is
+/// whole or not at all), and a model whose every η is a placeholder under a method chain that is
+/// not all FOCE, FOCEI or Laplace (SAEM / IMP / IMPMAP / Bayes refuse an η-free model, and GN and
+/// VI are not reliable on one, so none goes). Each is asserted both ways: the placeholder is
 /// still declared and the note is absent. Mutation: drop the `declared_once` condition and the
 /// mixture case drops its η; drop the `may_drop_every_eta` condition and the all-zero model loses
 /// every η under SAEM too.
@@ -36985,12 +36986,13 @@ fn a_placeholder_that_anything_else_reads_keeps_its_declaration() {
             .replace("TVCL1 * exp(ETA_CL)", "TVCL1 * exp(ETA_CL + ETA_Z1)"),
         &["ETA_Z1"],
     );
-    // No η would remain, and the file's method chain needs one (#3381), or it declares a `kappa`.
+    // No η would remain, and the file's method chain is not all FOCE, FOCEI or Laplace (#3381), or
+    // the model declares a `kappa`.
     let all_zero = "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(12.0, 1.0, 500.0)\n  \
         omega ETA_Z1 ~ 0.0 FIX\n  omega ETA_Z2 ~ 0.0 FIX\n  sigma PROP ~ 0.1 (sd)\n\
         [individual_parameters]\n  CL = TVCL * exp(ETA_Z1)\n  V = TVV * exp(ETA_Z2)\n\
         [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP)\n";
-    for method in ["saem", "imp", "impmap", "bayes", "[focei, saem]"] {
+    for method in ["saem", "imp", "impmap", "bayes", "gn", "vi", "[focei, saem]"] {
         let src = format!("{all_zero}[fit_options]\n  method = {method}\n");
         kept(&format!("no η would remain under {method}"), src, &["ETA_Z1", "ETA_Z2"]);
     }

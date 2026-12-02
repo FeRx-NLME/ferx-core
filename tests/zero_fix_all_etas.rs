@@ -2,8 +2,9 @@
 //! ignores `$OMEGA 0 FIX`, when its own method chain has no method that requires a random effect.
 //! It is then the model written without them, and fits as `examples/one_cpt_iv_pooled.ferx` does.
 //!
-//! **Tier 2** (every PR): three evaluations and three fits of a 10-subject one-compartment model,
-//! and four refusals before any stage runs.
+//! **Tier 2** (every PR): six evaluations and six fits (three methods, each with and without the
+//! placeholders) of a 10-subject one-compartment model, and four refusals before any stage runs;
+//! about 0.1 s in all.
 
 use ferx_core::*;
 use std::path::Path;

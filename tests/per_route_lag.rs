@@ -741,7 +741,8 @@ fn per_route_lag_fixtures_fix_their_zero_variance_omega() {
         let params = &model.default_params;
         // A model whose only omegas are `~ 0.0 FIX` loses them (#3381), which keeps them off
         // the rail too: the note that names them is what makes the guard non-vacuous then.
-        let removed = model.parse_warnings.iter().any(|w| w.starts_with("W_ZERO_FIX_ETA_DROPPED"));
+        let removed = model.n_eta == 0
+            && model.parse_warnings.iter().any(|w| w.starts_with("W_ZERO_FIX_ETA_DROPPED"));
         assert!(
             removed || !params.omega_fixed.is_empty(),
             "{name} declares no omega, so this guard would be vacuous"
