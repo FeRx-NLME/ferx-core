@@ -2167,7 +2167,8 @@ fn sdtab_rows(
             times.push(subj.readout_time(j));
             dvs.push(subj.observations[j]);
             cens_col.push(sr.cens.get(j).copied().unwrap_or(0) as f64);
-            occ_col.push(subj.occasions.get(j).copied().unwrap_or(0) as f64);
+            // An unlabelled observation reads κ = 0, not occasion 0's (#3271): missing.
+            occ_col.push(crate::pk::obs_row_occasion(subj, j).map_or(f64::NAN, f64::from));
             cmt_col.push(subj.obs_cmts.get(j).copied().unwrap_or(1) as f64);
             preds.push(sr.pred[j]);
             ipreds.push(sr.ipred[j]);
@@ -5436,6 +5437,27 @@ mod tests {
             "expected original subject IDs, got {:?}",
             id_col
         );
+    }
+
+    /// An observation past the end of `occasions` reads κ = 0 (#3271), so its `OCC` is
+    /// missing, not occasion 0's label (#3279). The labelled rows keep theirs, 0 included.
+    #[test]
+    fn sdtab_occ_is_missing_for_an_unlabelled_observation() {
+        let result = minimal_sdtab_result(vec![sdtab_subject_result("1", 3)]);
+        let mut subject = sdtab_subject("1", 3, vec![1, 1, 1]);
+        subject.occasions = vec![0, 1];
+        let population = Population {
+            subjects: vec![subject],
+            covariate_names: vec![],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+        };
+        let cols = sdtab(&result, &population);
+        let occ = &cols.iter().find(|(name, _)| name == "OCC").expect("OCC column").1;
+        assert_eq!(occ[..2], [0.0, 1.0]);
+        assert!(occ[2].is_nan(), "OCC = {occ:?}");
     }
 
     // ── Step 2: sdtab CMT column appears only for multi-endpoint datasets ─────
