@@ -3443,6 +3443,7 @@ pub struct ferx_core::types::CovariateRow
 pub ferx_core::types::CovariateRow::evid: u32
 pub ferx_core::types::CovariateRow::id: alloc::string::String
 pub ferx_core::types::CovariateRow::time: f64
+pub ferx_core::types::CovariateRow::used: bool
 pub ferx_core::types::CovariateRow::values: alloc::vec::Vec<f64>
 pub struct ferx_core::types::CovariateSummary
 pub ferx_core::types::CovariateSummary::levels: alloc::vec::Vec<f64>
@@ -5277,6 +5278,7 @@ pub struct ferx_core::CovariateRow
 pub ferx_core::CovariateRow::evid: u32
 pub ferx_core::CovariateRow::id: alloc::string::String
 pub ferx_core::CovariateRow::time: f64
+pub ferx_core::CovariateRow::used: bool
 pub ferx_core::CovariateRow::values: alloc::vec::Vec<f64>
 pub struct ferx_core::CovariateSummary
 pub ferx_core::CovariateSummary::levels: alloc::vec::Vec<f64>

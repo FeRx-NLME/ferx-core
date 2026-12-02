@@ -32,7 +32,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
-pub const FORMAT_VERSION: &str = "2";
+pub const FORMAT_VERSION: &str = "3";
 
 // Serde helpers for non-finite floats (non-finite -> JSON `null`, `null` ->
 // `NaN`) live in the shared `crate::io::serde_nan` module; fields reference them
@@ -955,7 +955,7 @@ const TTE_HEADER: [&str; TTE_HEADER_LEN] = {
 };
 
 const COVTAB_ENTRY: &str = "covtab.csv";
-const COVTAB_BASE_COLUMNS: [&str; 3] = ["ID", "TIME", "EVID"];
+const COVTAB_BASE_COLUMNS: [&str; 4] = ["ID", "TIME", "EVID", "USED"];
 const TRACE_ENTRY: &str = "trace.csv";
 const EXTRAS_ENTRY: &str = "interface_extras.json";
 const DATA_ENTRY: &str = "data.csv";
@@ -2221,7 +2221,7 @@ fn tte_residual_mut<'a>(t: &'a mut crate::types::TteObsDiagnostic, name: &str) -
     }
 }
 
-/// `covtab.csv`: `ID, TIME, EVID, <covariates...>`, one row per input record. Exact doubles
+/// `covtab.csv`: `ID, TIME, EVID, USED, <covariates...>`, one row per input record. Exact doubles
 /// like every bundle CSV, where the `-covtab.csv` output beside a run rounds for reading.
 fn write_covtab_csv<W: Write>(w: &mut W, t: &CovariateTable) -> Result<(), FitrxError> {
     let mut header = COVTAB_BASE_COLUMNS.join(",");
@@ -2236,6 +2236,7 @@ fn write_covtab_csv<W: Write>(w: &mut W, t: &CovariateTable) -> Result<(), Fitrx
         line.push_str(&fmt_f64(row.time));
         line.push(',');
         line.push_str(&row.evid.to_string());
+        line.push_str(if row.used { ",1" } else { ",0" });
         for &v in &row.values {
             line.push(',');
             line.push_str(&fmt_f64(v));
@@ -3129,8 +3130,13 @@ fn parse_covtab_csv(
         let evid = fields[2]
             .parse::<u32>()
             .map_err(|_| corrupt(format!("row {}: bad EVID {:?}", i + 1, fields[2])))?;
+        let used = match fields[3].as_str() {
+            "1" => true,
+            "0" => false,
+            f => return Err(corrupt(format!("row {}: bad USED {f:?}", i + 1))),
+        };
         let values = fields[n_base..].iter().map(num).collect::<Result<_, _>>()?;
-        rows.push(CovariateRow { id: std::mem::take(&mut fields[0]), time, evid, values });
+        rows.push(CovariateRow { id: std::mem::take(&mut fields[0]), time, evid, values, used });
     }
     Ok(CovariateTable { names, kinds, rows })
 }
@@ -4140,6 +4146,7 @@ mod tests {
                 time: 0.0,
                 evid: 0,
                 values: vec![f64::NAN],
+                used: true,
             }],
         });
 
@@ -4178,6 +4185,7 @@ mod tests {
                 time: 0.0,
                 evid: 0,
                 values: vec![f64::NAN, 41.0],
+                used: true,
             }],
         });
         let dir = tempfile::tempdir().unwrap();
@@ -4197,6 +4205,17 @@ mod tests {
         assert!(row.values[0].is_nan(), "{:?}", row.values);
         assert_eq!(row.values[1], 41.0);
         assert_eq!(back.theta, fit.theta);
+
+        // #3369: another schema version is refused with its own message, not read.
+        let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        v["schema_version"] = 1.into();
+        let err = FitResult::from_json_str(&v.to_string()).unwrap_err().to_string();
+        assert!(err.contains("unsupported fit JSON schema_version 1; expected 2"), "{err}");
+
+        // A versionless file is refused too, not read as the current schema.
+        v.as_object_mut().unwrap().remove("schema_version");
+        let err = FitResult::from_json_str(&v.to_string()).unwrap_err().to_string();
+        assert!(err.contains("fit JSON has no schema_version; expected 2"), "{err}");
     }
 
     #[test]
@@ -4970,7 +4989,7 @@ mod tests {
             h.index = k;
             all.held_at_bound.push(h);
         }
-        let text = serde_json::to_string(&all).unwrap();
+        let text = all.to_json_value().to_string();
         assert_eq!(FitResult::from_json_str(&text).unwrap().held_at_bound, all.held_at_bound);
     }
 
@@ -6362,7 +6381,7 @@ mod tests {
         let p = dummy_population(&["S1", "S2"], 3);
         save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
         let loaded = load_fit(&path).unwrap();
-        assert_eq!(loaded.manifest.format_version, "2");
+        assert_eq!(loaded.manifest.format_version, "3");
         assert_eq!(loaded.manifest.ferx_version, "0.1.0");
         assert!(loaded.manifest.entries.contains(&"fit.json".to_string()));
     }
@@ -7257,7 +7276,7 @@ mod tests {
         });
         let err = load_fit(&v1).map(|_| ()).unwrap_err();
         assert!(matches!(&err, FitrxError::UnsupportedVersion(v) if v == "1"), "got {err:?}");
-        assert_eq!(err.to_string(), "unsupported .fitrx format_version \"1\"; expected \"2\"");
+        assert_eq!(err.to_string(), "unsupported .fitrx format_version \"1\"; expected \"3\"");
     }
 
     /// #2867: the per-start rows of a multi-start fit survive a save and load unchanged —
@@ -8178,12 +8197,14 @@ mod tests {
                     time: 0.0,
                     evid: 1,
                     values: vec![0.1 + 0.2, f64::NAN, 1.0],
+                    used: true,
                 },
                 CovariateRow {
                     id: "S2".into(),
                     time: f64::NAN,
                     evid: 0,
                     values: vec![1e-7, 40.0, 0.0],
+                    used: false,
                 },
             ],
         }
@@ -8214,8 +8235,10 @@ mod tests {
         assert_eq!(got.rows[0].values[0], 0.1 + 0.2);
         assert!(got.rows[0].values[1].is_nan());
         assert_eq!(got.rows[0].values[2], 1.0);
+        assert!(got.rows[0].used);
         assert!(got.rows[1].time.is_nan());
         assert_eq!(got.rows[1].evid, 0);
+        assert!(!got.rows[1].used, "#3369: a removed record stays marked");
         assert_eq!(got.rows[1].values, vec![1e-7, 40.0, 0.0]);
     }
 
@@ -8268,6 +8291,15 @@ mod tests {
         assert!(extra.contains("no column for covariate_types entry \"CRCL\""), "{extra}");
         let unknown = load_with(&types(|t| t["SEX"] = "ordinal".into()));
         assert!(unknown.contains("unknown covariate type \"ordinal\""), "{unknown}");
+        // #3369: `USED` is a 0/1 flag, never read leniently.
+        let bad_used = load_with(&|name, body| {
+            Some(if name == "covtab.csv" {
+                String::from_utf8(body).unwrap().replacen(",1,1,", ",1,yes,", 1).into_bytes()
+            } else {
+                body
+            })
+        });
+        assert!(bad_used.contains("row 1: bad USED \"yes\""), "{bad_used}");
     }
 
     /// #2695: a table a reader would refuse is not written.

@@ -157,15 +157,16 @@ programmatically as `FitResult::covariate_table`.
 | `ID` | Subject identifier |
 | `TIME` | Record time |
 | `EVID` | Event ID of the source row (0=obs, 1=dose, 2=other, 3=reset, 4=reset+dose) |
+| `USED` | `1` if the record reached the fit, `0` if [`[data_selection]`](model-file/data-selection.qmd) removed it (or dropped its whole subject) |
 | *declared covariates* | One column per covariate in the `[covariates]` block, in declaration order |
 
 ### Example — covtab
 
 ```csv
-ID,TIME,EVID,WT,CRCL
-1,0.000000,1,70.600000,73.700000
-1,0.500000,0,70.600000,73.700000
-1,1.000000,0,70.600000,73.700000
+ID,TIME,EVID,USED,WT,CRCL
+1,0.000000,1,1,70.600000,73.700000
+1,0.500000,0,1,70.600000,73.700000
+1,1.000000,0,1,70.600000,73.700000
 ```
 
 ## Fit JSON (`{model}-fit.json`) {#fit-json-modelfitjson}
@@ -192,7 +193,11 @@ per-subject records (`eta`, `ipred`, residuals, …), warnings, and provenance
 **Schema guarantees** (so consumers can pin against it):
 
 - A top-level `schema_version` integer. It is bumped only on a *breaking* change
-  (renamed/removed field, changed nesting); additive fields do not bump it.
+  (renamed/removed field, changed nesting, a new required field); additive
+  optional fields do not bump it. A reader refuses any other version: there is
+  no migration, so an older fit JSON has to be refitted. Version 2
+  ([#3369](https://github.com/FeRx-NLME/ferx-core/issues/3369)) added the
+  required `used` flag to each `covariate_table` row.
 - Matrices (`omega`, `covariance_matrix`, …) serialize as
   `{ "rows": r, "cols": c, "data": [..] }` with `data` in **row-major** order.
   Vectors (a subject's `eta`, …) serialize as flat JSON arrays.
@@ -205,7 +210,7 @@ per-subject records (`eta`, `ipred`, residuals, …), warnings, and provenance
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "converged": true,
   "method": "FoceI",
   "ofv": -280.36,

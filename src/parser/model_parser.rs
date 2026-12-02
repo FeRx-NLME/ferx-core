@@ -8235,6 +8235,15 @@ fn push_covariate_decl(
     if name.is_empty() {
         return Err("[covariates]: empty covariate name".to_string());
     }
+    // The covariate table writes its own `USED` column (#3369); a covariate of that
+    // name would give the covtab two.
+    if name.eq_ignore_ascii_case("used") {
+        return Err(format!(
+            "[covariates]: '{name}' is reserved — the covariate table writes a `USED` column \
+             marking the records the fit used. Rename the column, e.g. with a rename in the \
+             [data] block."
+        ));
+    }
     // Names are case-sensitive (matching the data reader's covariate lookup).
     if !seen.insert(name.to_string()) {
         return Err(format!("[covariates]: covariate '{}' is declared more than once", name));

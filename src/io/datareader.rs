@@ -188,6 +188,9 @@ pub(crate) struct SubjectExclusion {
     pub n_other_excluded: usize,
     /// Sources that matched at least one row ("ignore: DV < 0.001", etc.).
     pub fired: Vec<String>,
+    /// Positions (in the subject's `rows`) of the records the filter removed, so the
+    /// covariate table can mark them (#3369).
+    pub rows: Vec<usize>,
 }
 
 /// The clause the `W_CMT_DEFAULTED` summary uses when a `[data_selection]` rule
@@ -986,7 +989,8 @@ fn read_nonmem_csv_impl(
                     }
                 }
             }
-            table_rows.push(CovariateRow { id: id.clone(), time, evid, values });
+            // `used` is cleared below for records the selection filter removes.
+            table_rows.push(CovariateRow { id: id.clone(), time, evid, values, used: true });
         }
 
         if id != current_id {
@@ -1021,7 +1025,12 @@ fn read_nonmem_csv_impl(
     // the loop rather than pushed into the summary's `Vec` per subject.
     let mut excl_obs_cmts_all: std::collections::BTreeSet<usize> =
         std::collections::BTreeSet::new();
+    // Position in `table_rows` of each subject's first record: `rows_by_id` groups
+    // consecutive records in file order, the order the table was built in.
+    let mut table_offset: usize = 0;
     for (id, rows) in &rows_by_id {
+        let first_row = table_offset;
+        table_offset += rows.len();
         let (
             subject,
             occ_failures,
@@ -1106,7 +1115,16 @@ fn read_nonmem_csv_impl(
         // reasons (only EVID=2/3) are kept as before.
         let had_exclusions =
             subj_excl.n_obs_excluded + subj_excl.n_dose_excluded + subj_excl.n_other_excluded > 0;
-        if had_exclusions && subject.doses.is_empty() && !has_obs {
+        let subject_dropped = had_exclusions && subject.doses.is_empty() && !has_obs;
+        if build_table {
+            let table = &mut table_rows[first_row..table_offset];
+            if subject_dropped {
+                table.iter_mut().for_each(|r| r.used = false);
+            } else {
+                subj_excl.rows.iter().for_each(|&i| table[i].used = false);
+            }
+        }
+        if subject_dropped {
             // Subject entirely excluded by the filter — do not add to the list.
             excl_summary.excluded_subject_ids.push(id.clone());
             continue;
@@ -2212,6 +2230,7 @@ fn parse_subject(
     let mut excl_n_dose: usize = 0;
     let mut excl_n_other: usize = 0;
     let mut excl_fired: Vec<String> = Vec::new();
+    let mut excl_rows: Vec<usize> = Vec::new();
     let mut parse_warnings: Vec<String> = Vec::new();
     let mut addl_missing_ii_warned = false;
     // One `W_CENS_UNEXPECTED` per subject for each sign, since the two signs are
@@ -2529,6 +2548,7 @@ fn parse_subject(
                 } else {
                     excl_n_other += 1;
                 }
+                excl_rows.push(row_seq);
                 continue; // skip this row
             }
         }
@@ -3392,6 +3412,7 @@ fn parse_subject(
             n_dose_excluded: excl_n_dose,
             n_other_excluded: excl_n_other,
             fired: excl_fired,
+            rows: excl_rows,
         },
         parse_warnings,
         amt_ignored_rows,

@@ -5254,3 +5254,54 @@ fn an_off_row_and_a_reset_keep_their_file_order() {
     let reset_first = toggled("1,0,.,1,100,1,1\n1,4,.,3,.,1,1\n1,4,.,2,.,-2,1\n1,6,10,0,.,1,0\n");
     assert_eq!(reset_first.pk_only_times[0], reset_first.reset_times[0]);
 }
+
+/// #3369: the covariate table marks each record the fit did not use — one an
+/// `ignore` clause removed, every record of an `ignore_subjects` subject, and every
+/// record of a subject the filter emptied of doses and observations, the EVID=2
+/// record the filter kept included — and only those. Subject 4 follows the
+/// removed subjects, so a wrong row offset reddens its marks.
+#[test]
+fn the_covariate_table_marks_records_the_fit_did_not_use() {
+    let f = write_csv(
+        "ID,TIME,DV,EVID,MDV,AMT,CMT,WT,STUDY\n\
+         1,0,.,1,1,100,1,70,1\n\
+         1,1,5.0,0,0,.,1,70,1\n\
+         1,2,4.0,0,0,.,1,70,2\n\
+         2,0,.,1,1,100,1,80,1\n\
+         2,1,6.0,0,0,.,1,80,1\n\
+         3,0,.,1,1,100,1,90,2\n\
+         3,1,7.0,0,0,.,1,90,2\n\
+         3,2,.,2,1,.,1,90,1\n\
+         4,0,.,1,1,100,1,60,1\n\
+         4,1,8.0,0,0,.,1,60,2\n\
+         4,2,9.0,0,0,.,1,60,1\n",
+    );
+    let decls = vec![decl("WT", CovariateKind::Continuous)];
+    let filter = SelectionFilter::from_opts(&["STUDY == 2".to_string()], &[], &["2".to_string()])
+        .unwrap_or_else(|e| panic!("filter: {e}"));
+    let (pop, table) =
+        read_nonmem_csv_with_covariates_filtered(f.path(), &decls, &[], None, &filter)
+            .unwrap_or_else(|e| panic!("{e}"));
+    let ids: Vec<&str> = pop.subjects.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["1", "4"], "premise: subjects 2 and 3 are dropped");
+    let used: Vec<bool> = table.rows.iter().map(|r| r.used).collect();
+    assert_eq!(
+        used,
+        [true, true, false, false, false, false, false, false, true, false, true],
+        "rows: {:?}",
+        table.rows
+    );
+}
+
+/// #3369: with no `[data_selection]`, every record is used.
+#[test]
+fn the_covariate_table_marks_every_record_used_without_a_filter() {
+    let f = write_csv(
+        "ID,TIME,DV,EVID,AMT,WT\n\
+         1,0,.,1,100,70\n\
+         1,1,5.0,0,.,70\n",
+    );
+    let decls = vec![decl("WT", CovariateKind::Continuous)];
+    let (_pop, table) = read_nonmem_csv_with_covariates(f.path(), &decls, &[], None).unwrap();
+    assert!(table.rows.iter().all(|r| r.used), "{:?}", table.rows);
+}

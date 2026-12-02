@@ -276,7 +276,10 @@ uncovered compartment that a clause deletes, with a non-zero exit code.
   a covariate/label column (the `IGNORE(C.EQ.C)` case).
 - The covariate table echo (`*-covtab.csv`, written only when a `[covariates]`
   block is declared) is a faithful echo of the **raw input file** and therefore
-  still lists records that `[data_selection]` excluded from the fit. The fit
+  still lists records that `[data_selection]` excluded from the fit. Its `USED`
+  column says which: `1` for a record the fit used, `0` for one an `ignore`,
+  `accept` or `ignore_subjects` rule removed, and for every record of a subject
+  the filter left with no doses or observations (that subject is dropped). The fit
   itself, the residual table (`*-sdtab.csv`), and all `[output]` columns are
   computed from the filtered data, so they only contain retained records.
 

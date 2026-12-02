@@ -2538,23 +2538,25 @@ fn restored_sdtab_refusal(
     })
 }
 
-/// Write the covariate table (`[covariates]`) as CSV: `ID, TIME, EVID, <declared
-/// covariates...>`, one row per input record, `NaN` as empty cells, IDs escaped
-/// by the `csv` writer.
+/// Write the covariate table (`[covariates]`) as CSV: `ID, TIME, EVID, USED,
+/// <declared covariates...>`, one row per input record, `NaN` as empty cells, IDs
+/// escaped by the `csv` writer. `USED` is 1 for a record the fit used, 0 for one
+/// `[data_selection]` removed (#3369).
 pub fn write_covtab_csv(table: &crate::types::CovariateTable, path: &str) -> Result<(), String> {
     let mut wtr = csv::WriterBuilder::new()
         .from_path(path)
         .map_err(|e| format!("Failed to create {}: {}", path, e))?;
 
-    let mut header: Vec<String> = vec!["ID".into(), "TIME".into(), "EVID".into()];
+    let mut header: Vec<String> = vec!["ID".into(), "TIME".into(), "EVID".into(), "USED".into()];
     header.extend(table.names.iter().cloned());
     wtr.write_record(&header).map_err(|e| e.to_string())?;
 
     for row in &table.rows {
-        let mut rec: Vec<String> = Vec::with_capacity(3 + row.values.len());
+        let mut rec: Vec<String> = Vec::with_capacity(4 + row.values.len());
         rec.push(row.id.clone());
         rec.push(fmt_num(row.time));
         rec.push(row.evid.to_string());
+        rec.push(u8::from(row.used).to_string());
         rec.extend(row.values.iter().map(|&v| fmt_num(v)));
         wtr.write_record(&rec).map_err(|e| e.to_string())?;
     }
@@ -6408,12 +6410,14 @@ mod tests {
                     time: 0.0,
                     evid: 1,
                     values: vec![70.0, 1.0],
+                    used: true,
                 },
                 CovariateRow {
                     id: "B".to_string(),
                     time: 1.5,
                     evid: 0,
                     values: vec![f64::NAN, 0.0], // missing WT → blank cell
+                    used: false,                 // removed by [data_selection]
                 },
             ],
         };
@@ -6424,15 +6428,15 @@ mod tests {
         let csv = std::fs::read_to_string(&path).expect("covtab read");
 
         let lines: Vec<&str> = csv.lines().collect();
-        assert_eq!(lines[0], "ID,TIME,EVID,WT,SEX");
+        assert_eq!(lines[0], "ID,TIME,EVID,USED,WT,SEX");
         // ID with a comma is quoted, not split across columns.
         assert!(
-            lines[1].starts_with("\"A,1\",0.000000,1,70.000000,1.000000"),
+            lines[1].starts_with("\"A,1\",0.000000,1,1,70.000000,1.000000"),
             "row 1 escaping wrong: {}",
             lines[1]
         );
         // Missing WT serializes to an empty cell.
-        assert_eq!(lines[2], "B,1.500000,0,,0.000000");
+        assert_eq!(lines[2], "B,1.500000,0,0,,0.000000");
     }
 
     // ── parameter_table: theta / omega / sigma rows ──────────────────────────
