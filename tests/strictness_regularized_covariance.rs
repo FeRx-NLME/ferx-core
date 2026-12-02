@@ -60,8 +60,10 @@
 //! platform its noise next lands wrong.
 //!
 //! The test asserts the straddle first — the same fit with the floor warning removed *passes*
-//! `Strictness::default()` outright — so the exclusion it then asserts can only come from the
-//! regularization check.
+//! every default gate but `max_rse_pct` — so the exclusion it then asserts can only come from
+//! the regularization check. `max_rse_pct` (#1557) is off in the straddle because the collapsed
+//! `Q` fails it too: TVQ RSE 310242 % on CI x86_64 (`1640c44f`), against a default of 1000 %.
+//! The default gates are asserted last, where both failures must show.
 
 use ferx_core::parser::model_parser::parse_model_string;
 use ferx_core::{
@@ -198,9 +200,10 @@ fn a_collapsed_peripheral_fails_strictness_on_its_regularized_covariance() {
     );
 
     // The straddle, both sides from the one fit. Without the floor warning — the matrix as the
-    // numeric gates see it — the fit passes `Strictness::default()` outright: every gate,
-    // not just the two thresholds, so nothing but the regularization check can fail it.
-    let s = Strictness::default();
+    // numeric gates see it — the fit passes every default gate but the RSE one (off here, see
+    // the module docs), not just the two thresholds, so nothing but the regularization check
+    // can fail it.
+    let s = Strictness { max_rse_pct: None, ..Strictness::default() };
     let cn = r.cov_condition_number.expect("condition number");
     let max_r = max_abs_correlation(&r).expect("correlation");
     eprintln!(
@@ -219,6 +222,17 @@ fn a_collapsed_peripheral_fails_strictness_on_its_regularized_covariance() {
     assert!(!v.passed, "a collapsed peripheral passed strictness: {v:?}");
     assert_eq!(v.failures.len(), 1, "{v:?}");
     assert!(v.failures[0].starts_with(REGULARIZED_FAILURE), "{v:?}");
+
+    // Under the defaults the RSE gate (#1557) fails the same collapse, on TVQ alone, and does
+    // not displace the regularization failure.
+    let d = check_strictness(&r, &Strictness::default());
+    assert_eq!(d.failures.len(), 2, "{d:?}");
+    assert!(
+        d.failures[0].starts_with("relative standard error exceeds 1000.0%: TVQ (")
+            && !d.failures[0].contains(", "),
+        "{d:?}"
+    );
+    assert!(d.failures[1].starts_with(REGULARIZED_FAILURE), "{d:?}");
 }
 
 /// The gate follows the covariance step that produced the fit's matrix.
