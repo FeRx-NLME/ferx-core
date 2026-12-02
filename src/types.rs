@@ -9584,15 +9584,22 @@ impl FitResult {
     /// `NaN` (an `Option<f64>` reads it as `None`). A plain
     /// `serde_json::from_str::<FitResult>` refuses such a file — any fit whose
     /// diagnostics came out undefined, e.g. `dw_statistic` when no subject has
-    /// two IWRES values. A `schema_version` other than [`Self::JSON_SCHEMA_VERSION`] is
+    /// two IWRES values. A missing `schema_version`, or one other than [`Self::JSON_SCHEMA_VERSION`], is
     /// refused (there is no migration: refit); the `status` key is ignored (the status is
     /// recomputed from the fields by [`Self::status`]).
     pub fn from_json_str(text: &str) -> Result<FitResult, serde_json::Error> {
         let value: serde_json::Value = serde_json::from_str(text)?;
-        if let Some(v) = value.get("schema_version") {
-            if *v != Self::JSON_SCHEMA_VERSION {
+        match value.get("schema_version") {
+            Some(v) if *v == Self::JSON_SCHEMA_VERSION => {}
+            Some(v) => {
                 return Err(serde::de::Error::custom(format!(
                     "unsupported fit JSON schema_version {v}; expected {} (refit to read it)",
+                    Self::JSON_SCHEMA_VERSION
+                )));
+            }
+            None => {
+                return Err(serde::de::Error::custom(format!(
+                    "fit JSON has no schema_version; expected {} (refit to read it)",
                     Self::JSON_SCHEMA_VERSION
                 )));
             }

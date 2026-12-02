@@ -4211,6 +4211,11 @@ mod tests {
         v["schema_version"] = 1.into();
         let err = FitResult::from_json_str(&v.to_string()).unwrap_err().to_string();
         assert!(err.contains("unsupported fit JSON schema_version 1; expected 2"), "{err}");
+
+        // A versionless file is refused too, not read as the current schema.
+        v.as_object_mut().unwrap().remove("schema_version");
+        let err = FitResult::from_json_str(&v.to_string()).unwrap_err().to_string();
+        assert!(err.contains("fit JSON has no schema_version; expected 2"), "{err}");
     }
 
     #[test]
@@ -4984,7 +4989,7 @@ mod tests {
             h.index = k;
             all.held_at_bound.push(h);
         }
-        let text = serde_json::to_string(&all).unwrap();
+        let text = all.to_json_value().to_string();
         assert_eq!(FitResult::from_json_str(&text).unwrap().held_at_bound, all.held_at_bound);
     }
 
