@@ -183,12 +183,8 @@ fn each_match_method_reaches_the_assignment() {
         let etas = matched_etas(&m, &pop, &m.default_params, 3, base, mm).expect("matched");
         assert_eq!(etas.len(), 3);
         for (k, got) in etas.iter().enumerate() {
-            let mut rng = rand::rngs::StdRng::seed_from_u64(crate::rng::stream_seed(
-                base,
-                &[MATCH_POOL_STREAM, k as u64],
-            ));
             let want = crate::propensity_match::draw_matched_etas(
-                &mut rng,
+                &mut crate::propensity_match::pool_rng(base, k),
                 &factor,
                 &fitted,
                 &m.default_params.omega.inv,
@@ -199,29 +195,46 @@ fn each_match_method_reaches_the_assignment() {
     }
 }
 
-/// The matched reference pairs subject i with the η the matched `simulate_with_options`
-/// pairs it with, given the same stream: the simulation's first replicate seeded with
-/// replicate 0's pool seed draws exactly replicate 0's η per subject. Both go through
-/// `propensity_fitted_etas` and `draw_matched_etas`; this pins that neither entry point
-/// grows its own posthoc pass or draw order.
+/// One public seed, one assignment: the matched `simulate_with_options` and the matched
+/// NPDE reference at the same seed pair every subject with the same η in every replicate
+/// (codex review of #3388: before, the simulation drew its pools from its serial RNG, so
+/// they agreed only when the simulation was handed the NPDE's internal pool seed, and only
+/// in replicate 0). Both go through `propensity_fitted_etas`, `pool_rng` and
+/// `draw_matched_etas`; drawing either side's pool from another stream fails this.
 #[test]
 fn matched_reference_draws_the_matched_simulation_eta() {
     let pop = population(12, true, 5);
     let m = model();
-    let base = effective_seed(Some(21));
-    let etas = matched_etas(&m, &pop, &m.default_params, 1, base, MatchMethod::Optimal).unwrap();
+    let (seed, nsim) = (21, 4);
+    let etas = matched_etas(
+        &m,
+        &pop,
+        &m.default_params,
+        nsim,
+        effective_seed(Some(seed)),
+        MatchMethod::Optimal,
+    )
+    .unwrap();
     let opts = crate::api::SimulateOptions {
-        seed: Some(crate::rng::stream_seed(base, &[MATCH_POOL_STREAM, 0])),
+        seed: Some(seed),
         match_method: Some(MatchMethod::Optimal),
         ..Default::default()
     };
-    let sim = crate::api::simulate_with_options_diag(&m, &pop, &m.default_params, 1, &opts)
+    let sim = crate::api::simulate_with_options_diag(&m, &pop, &m.default_params, nsim, &opts)
         .expect("simulate");
-    assert_eq!(sim.parameters.rows.len(), pop.subjects.len());
-    for (i, row) in sim.parameters.rows.iter().enumerate() {
-        assert_eq!(row.id, pop.subjects[i].id);
-        assert_eq!(row.eta, etas[0][i].as_slice().to_vec(), "subject {}", row.id);
+    assert_eq!(sim.parameters.rows.len(), nsim * pop.subjects.len());
+    for row in &sim.parameters.rows {
+        let i = pop.subjects.iter().position(|s| s.id == row.id).expect("subject");
+        assert_eq!(
+            row.eta,
+            etas[row.sim - 1][i].as_slice().to_vec(),
+            "sim {} subject {}",
+            row.sim,
+            row.id
+        );
     }
+    // The replicates differ, or a stream keyed without the replicate would pass too.
+    assert_ne!(etas[0], etas[1]);
 }
 
 /// Seed, `nsim` and method each determine the matched reference: a rerun is bit-equal,

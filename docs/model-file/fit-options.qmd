@@ -625,8 +625,9 @@ keeps a variance near 1 (0.81 to 1.13 with `optimal`), but its mean moves with h
 sample's posthoc η sit from the N(0, Ω) quantiles (−0.33 to +0.59). Read a matched NPDE
 for its trends against the design, TIME and PRED, not its overall mean. NONMEM has no
 matched NPDE. The test oracles are the unmatched reference (one subject, where the
-assignment is the identity) and the matched simulation, which draws the same η per
-subject and replicate from the same stream (`src/stats/npde_match_tests.rs`).
+assignment is the identity) and the matched simulation: `simulate_with_options` with
+`match_method` and `seed` equal to `npde_seed` (42 when unset) gives every subject the same η
+in every replicate as the matched NPDE reference (`src/stats/npde_match_tests.rs`).
 `stats::npde::compute_npde_npd` takes the same choice as its `match_method` argument.
 A matched fit records the method as `model: npde_match:` in `{model}-fit.yaml` (and in
 `.fitrx`), beside `npde_seed`, so the matched scores can be regenerated from the saved

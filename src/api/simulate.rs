@@ -1734,8 +1734,15 @@ fn simulate_inner_with_draw<R: rand::Rng>(
                 let SimClasses::Single { eta_factor, .. } = &classes else {
                     unreachable!("propensity matching is refused on a [mixture] model")
                 };
+                // The pool comes from the replicate's own stream, keyed off the run seed,
+                // not `rng`: the matched NPDE reference draws it the same way, so one seed
+                // gives both the same η per subject and replicate (#3388).
                 let etas = crate::propensity_match::draw_matched_etas(
-                    rng, eta_factor, fitted, omega_inv, method,
+                    &mut crate::propensity_match::pool_rng(class_root, sim_idx),
+                    eta_factor,
+                    fitted,
+                    omega_inv,
+                    method,
                 );
                 for (i, subject) in population.subjects.iter().enumerate() {
                     let mut eta_slice: Vec<f64> = etas[i].iter().copied().collect();

@@ -238,6 +238,10 @@ let sims = simulate_with_options(
 // → 200 replicates; build the pmVPC from `sims` as usual.
 ```
 
+Each replicate's pool of η is drawn from a stream of its own, keyed by `seed` and the
+replicate number, so the matched NPDE reference at `npde_seed = 42` pairs every subject with
+the same η in each replicate as this simulation does (#3388).
+
 ## `predict()`
 
 Population predictions without random effects (eta = 0). No simulation noise is added.

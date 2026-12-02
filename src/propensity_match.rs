@@ -277,12 +277,29 @@ pub fn match_draws_to_fitted(
     }
 }
 
+/// The RNG stream replicate `replicate` (0-based) draws its matched pool from, keyed off
+/// the run's seed `root`: `stream_seed(root, &[MATCH_POOL_STREAM, replicate])`. Shared by
+/// the matched `simulate_with_options` (root = `SimulateOptions::seed`) and the matched
+/// NPDE reference (root = the effective `npde_seed`), so one public seed pairs every
+/// subject with the same η in every replicate on both (#3388). Two words, apart from a
+/// subject's one-word `[i]` NPDE stream.
+pub(crate) fn pool_rng(root: u64, replicate: usize) -> rand::rngs::StdRng {
+    use rand::SeedableRng;
+    rand::rngs::StdRng::seed_from_u64(crate::rng::stream_seed(
+        root,
+        &[MATCH_POOL_STREAM, replicate as u64],
+    ))
+}
+
+/// Tags the matched pools' RNG streams in [`pool_rng`].
+const MATCH_POOL_STREAM: u64 = u64::MAX;
+
 /// One replicate's matched η per subject: draws a pool of `fitted.len()` etas
 /// `η = eta_factor · z`, `z ~ N(0, I)` (`eta_factor.ncols()` normals per draw, in
 /// pool order), assigns them with [`match_draws_to_fitted`], and returns the pool
 /// draw each subject was assigned, in subject order. The one draw-and-assign step
 /// shared by the matched `simulate_with_options` and the matched NPDE reference
-/// (#3388), so both pair a subject with the same η from the same RNG state.
+/// (#3388), each replicate on its [`pool_rng`] stream.
 pub(crate) fn draw_matched_etas<R: rand::Rng>(
     rng: &mut R, eta_factor: &DMatrix<f64>, fitted: &[DVector<f64>], omega_inv: &DMatrix<f64>,
     method: MatchMethod,

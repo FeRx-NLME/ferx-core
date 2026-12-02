@@ -454,9 +454,10 @@ pub fn compute_npde_npd_diag(
 /// and subject `i`: the subjects' posthoc η from one MAP pass
 /// (`crate::api::propensity_fitted_etas`, the pass `simulate_with_options` matches
 /// on), then per replicate a pool drawn and assigned by
-/// `crate::propensity_match::draw_matched_etas`. Replicate `k`'s pool comes from its own
-/// stream, `stream_seed(base_seed, &[MATCH_POOL_STREAM, k])`, apart from the subjects'
-/// `[i]` streams, so the replicates are assigned in parallel and reproducibly.
+/// `crate::propensity_match::draw_matched_etas`. Replicate `k`'s pool comes from
+/// `crate::propensity_match::pool_rng(base_seed, k)`, apart from the subjects' `[i]`
+/// streams, so the replicates are assigned in parallel and reproducibly, and the matched
+/// `simulate_with_options` at the same seed draws the same η per subject and replicate.
 fn matched_etas(
     model: &CompiledModel, population: &Population, params: &ModelParameters, nsim: usize,
     base_seed: u64, method: MatchMethod,
@@ -469,12 +470,8 @@ fn matched_etas(
     };
     Ok(crate::pool::install_on_engine_pool(|| {
         crate::par::map(nsim, |k| {
-            let mut rng = rand::rngs::StdRng::seed_from_u64(crate::rng::stream_seed(
-                base_seed,
-                &[MATCH_POOL_STREAM, k as u64],
-            ));
             crate::propensity_match::draw_matched_etas(
-                &mut rng,
+                &mut crate::propensity_match::pool_rng(base_seed, k),
                 &eta_factor,
                 &fitted,
                 &params.omega.inv,
@@ -483,10 +480,6 @@ fn matched_etas(
         })
     }))
 }
-
-/// Tags the matched pools' RNG streams (`[MATCH_POOL_STREAM, k]`), two words where a
-/// subject's stream is one (`[i]`).
-const MATCH_POOL_STREAM: u64 = u64::MAX;
 
 /// Per-observation empirical-CDF normal scores, without decorrelation. Rows
 /// censored *for this fit* (`CENS != 0` under `bloq_method = m3` only, see
