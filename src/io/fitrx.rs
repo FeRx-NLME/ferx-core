@@ -955,7 +955,7 @@ const TTE_HEADER: [&str; TTE_HEADER_LEN] = {
 };
 
 const COVTAB_ENTRY: &str = "covtab.csv";
-const COVTAB_BASE_COLUMNS: [&str; 3] = ["ID", "TIME", "EVID"];
+const COVTAB_BASE_COLUMNS: [&str; 4] = ["ID", "TIME", "EVID", "USED"];
 const TRACE_ENTRY: &str = "trace.csv";
 const EXTRAS_ENTRY: &str = "interface_extras.json";
 const DATA_ENTRY: &str = "data.csv";
@@ -2221,7 +2221,7 @@ fn tte_residual_mut<'a>(t: &'a mut crate::types::TteObsDiagnostic, name: &str) -
     }
 }
 
-/// `covtab.csv`: `ID, TIME, EVID, <covariates...>`, one row per input record. Exact doubles
+/// `covtab.csv`: `ID, TIME, EVID, USED, <covariates...>`, one row per input record. Exact doubles
 /// like every bundle CSV, where the `-covtab.csv` output beside a run rounds for reading.
 fn write_covtab_csv<W: Write>(w: &mut W, t: &CovariateTable) -> Result<(), FitrxError> {
     let mut header = COVTAB_BASE_COLUMNS.join(",");
@@ -2236,6 +2236,7 @@ fn write_covtab_csv<W: Write>(w: &mut W, t: &CovariateTable) -> Result<(), Fitrx
         line.push_str(&fmt_f64(row.time));
         line.push(',');
         line.push_str(&row.evid.to_string());
+        line.push_str(if row.used { ",1" } else { ",0" });
         for &v in &row.values {
             line.push(',');
             line.push_str(&fmt_f64(v));
@@ -3129,8 +3130,13 @@ fn parse_covtab_csv(
         let evid = fields[2]
             .parse::<u32>()
             .map_err(|_| corrupt(format!("row {}: bad EVID {:?}", i + 1, fields[2])))?;
+        let used = match fields[3].as_str() {
+            "1" => true,
+            "0" => false,
+            f => return Err(corrupt(format!("row {}: bad USED {f:?}", i + 1))),
+        };
         let values = fields[n_base..].iter().map(num).collect::<Result<_, _>>()?;
-        rows.push(CovariateRow { id: std::mem::take(&mut fields[0]), time, evid, values });
+        rows.push(CovariateRow { id: std::mem::take(&mut fields[0]), time, evid, values, used });
     }
     Ok(CovariateTable { names, kinds, rows })
 }
@@ -4140,6 +4146,7 @@ mod tests {
                 time: 0.0,
                 evid: 0,
                 values: vec![f64::NAN],
+                used: true,
             }],
         });
 
@@ -4178,6 +4185,7 @@ mod tests {
                 time: 0.0,
                 evid: 0,
                 values: vec![f64::NAN, 41.0],
+                used: true,
             }],
         });
         let dir = tempfile::tempdir().unwrap();
@@ -8178,12 +8186,14 @@ mod tests {
                     time: 0.0,
                     evid: 1,
                     values: vec![0.1 + 0.2, f64::NAN, 1.0],
+                    used: true,
                 },
                 CovariateRow {
                     id: "S2".into(),
                     time: f64::NAN,
                     evid: 0,
                     values: vec![1e-7, 40.0, 0.0],
+                    used: false,
                 },
             ],
         }
@@ -8214,8 +8224,10 @@ mod tests {
         assert_eq!(got.rows[0].values[0], 0.1 + 0.2);
         assert!(got.rows[0].values[1].is_nan());
         assert_eq!(got.rows[0].values[2], 1.0);
+        assert!(got.rows[0].used);
         assert!(got.rows[1].time.is_nan());
         assert_eq!(got.rows[1].evid, 0);
+        assert!(!got.rows[1].used, "#3369: a removed record stays marked");
         assert_eq!(got.rows[1].values, vec![1e-7, 40.0, 0.0]);
     }
 
@@ -8268,6 +8280,15 @@ mod tests {
         assert!(extra.contains("no column for covariate_types entry \"CRCL\""), "{extra}");
         let unknown = load_with(&types(|t| t["SEX"] = "ordinal".into()));
         assert!(unknown.contains("unknown covariate type \"ordinal\""), "{unknown}");
+        // #3369: `USED` is a 0/1 flag, never read leniently.
+        let bad_used = load_with(&|name, body| {
+            Some(if name == "covtab.csv" {
+                String::from_utf8(body).unwrap().replacen(",1,1,", ",1,yes,", 1).into_bytes()
+            } else {
+                body
+            })
+        });
+        assert!(bad_used.contains("row 1: bad USED \"yes\""), "{bad_used}");
     }
 
     /// #2695: a table a reader would refuse is not written.

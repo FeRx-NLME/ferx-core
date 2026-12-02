@@ -164,7 +164,9 @@ When a `[covariates]` block is present and the fit is launched from a data file,
 the result carries a covariate table (`FitResult.covariate_table`) echoing the
 declared columns:
 
-- Columns: `ID`, `TIME`, `EVID`, then one column per declared covariate.
+- Columns: `ID`, `TIME`, `EVID`, `USED`, then one column per declared covariate.
+  `USED` is `1` for a record the fit used and `0` for one
+  [`[data_selection]`](data-selection.qmd) removed.
 - **One row per input dataset record** — including dose and other-event rows.
   (This differs from the `sdtab` diagnostic table, which has observation rows
   only.)

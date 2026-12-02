@@ -2507,11 +2507,16 @@ pub struct CovariateRow {
     /// Covariate values, parallel to [`CovariateTable::names`]. A missing value
     /// (blank / `.` / `NA` in the source) is encoded as `f64::NAN`.
     pub values: Vec<f64>,
+    /// Whether the record reached the fit: `false` when `[data_selection]`
+    /// (`ignore`, `accept`, `ignore_subjects`) removed it, or removed every dose
+    /// and observation of its subject, which drops the whole subject (#3369).
+    pub used: bool,
 }
 
 /// Echo of the declared covariate columns from the input dataset, one row per
 /// input record (including dose / EVID rows — unlike the observation-only
-/// sdtab). Produced at data-read time when a `[covariates]` block is present,
+/// sdtab), including records `[data_selection]` removed, which carry
+/// [`CovariateRow::used`] `= false`. Produced at data-read time when a `[covariates]` block is present,
 /// and attached to [`FitResult::covariate_table`]. Missing values are
 /// `f64::NAN`. Restricted to declared columns to bound memory.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq)]
