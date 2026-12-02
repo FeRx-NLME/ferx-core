@@ -71,7 +71,8 @@ $$
               + \underbrace{\text{impulse}_c(A_0, t)}_{\text{initial amount}}
 $$
 
-ferx evaluates $A_0$ once per subject and adds the closed-form impulse response
+ferx evaluates $A_0$ at the record that lays it down (the first record, or a reset
+row; see [Limitations](#limitations)) and adds the closed-form impulse response
 at each observation time, **before** any `[scaling]` divisor or log-transform —
 so a scaling factor applies to the dose + init total, matching the ODE path.
 
@@ -98,6 +99,8 @@ Anchored against NONMEM 7.6.0 (ADVAN13) in `nonmem_anchor/trough_tie.ctl`.
 
 ## Limitations
 
+### What the block and its expression accept
+
 - **Analytical models only.** For an ODE model (`ode(...)` in
   `[structural_model]`), declare `init(state) = <expr>` inside the `[odes]`
   block instead; `[initial_conditions]` errors on ODE models with a message
@@ -105,21 +108,26 @@ Anchored against NONMEM 7.6.0 (ADVAN13) in `nonmem_anchor/trough_tie.ctl`.
 - **Central or depot only.** A peripheral-compartment initial amount needs the
   cross-compartment impulse response, which the analytical closed forms do not
   expose. Use an ODE model for that.
-- **No `TIME` in the init expression.** The baseline amount is evaluated once
-  per subject at the time origin, so `TIME` would read exactly `0` and the
-  reference could only flatten the expression — `init(central) = TIME + 50` was
-  bit-identical to `init(central) = 50`. The parser rejects it (issue #994).
+- **No `TIME` in the init expression.** The baseline amount is evaluated at the
+  record that lays it down (the first record, at the time origin, or a reset row),
+  so `TIME` would read that record's fixed time and the reference could only
+  flatten the expression — `init(central) = TIME + 50` was bit-identical to
+  `init(central) = 50`. The parser rejects it (issue #994). An individual parameter
+  the expression reads may itself read `TIME`; it is evaluated at that record's time.
   Note that `T` / `TAFD` / `TAD` / `MACHEPS` are **not** built-ins on this
   surface: outside `[odes]` they are ordinary covariates, so they are accepted
   here and become required data columns, exactly as in `[scaling]`. See
   [What an `init(...)` expression may reference](ode-models.qmd#init-scope) for
   the two surfaces side by side.
-- **No `KAPPA_*` (IOV) in the init expression.** The baseline amount is a single
-  t = 0 quantity evaluated with the between-subject η only, so a per-occasion
+- **No `KAPPA_*` (IOV) in the init expression.** The baseline amount is
+  evaluated with the between-subject η only, so a per-occasion
   kappa reference would silently see `kappa = 0`. The parser rejects it (the same
   guard as a Form C ODE readout, issue #107); reference the occasion-dependent
   structural parameter (e.g. `CL`) instead. The baseline's *decay* over time does
-  use each observation's occasion-specific PK parameters on the IOV path.
+  use each observation's occasion κ on the IOV path, at the covariates and `TIME` of the
+  record that laid the baseline down.
+### Resets and steady state
+
 - **System resets re-deposit the baseline.**
   A reset record (NONMEM `EVID = 3/4`) discards every compartment amount, including the
   residual baseline, and then lays the baseline down again, as NONMEM re-applies `A_0`:
@@ -135,15 +143,24 @@ Anchored against NONMEM 7.6.0 (ADVAN13) in `nonmem_anchor/trough_tie.ctl`.
     occasion question in isolation (J).
   - On an **analytical** model with `[initial_conditions]` the same amount is laid down
     again at the reset and decays from there (#3140), so an `EVID = 4` first dose predicts
-    what its `EVID = 1` spelling does. The amount is the subject's one `t = 0` evaluation (see
-    above), not a re-evaluation at the reset row, so a baseline that reads a covariate, or
-    an individual parameter that reads `TIME`, and steps at the reset restarts at its first
-    value; use an `[odes]` model for that case.
-    Anchored against NONMEM 7.6.0 (ADVAN1) in `nonmem_anchor/param_time_reset_seed.ctl`.
+    what its `EVID = 1` spelling does. As on an `[odes]` model, the re-seed reads the
+    **reset row's own data items** (#3304), for both halves of it: the amount, so a baseline
+    that reads a covariate (`init(central) = BASE * V` with `V ~ WT`) restarts on the reset
+    row's value, and its decay, so a covariate read only by the elimination (`CL ~ WT`) moves
+    how fast the re-seeded baseline falls. An individual parameter that reads `TIME` is
+    evaluated at the reset row's written time. Two reset rows at one time (the first record's
+    included): the later row's values, as NONMEM's `$PK` at the later record wins. Under IOV
+    the amount uses the between-subject η only, and the decay each observation's occasion κ,
+    always at the lay-down row's covariates and `TIME`, never the observation's. Anchored against NONMEM 7.6.0 (ADVAN1) in
+    `nonmem_anchor/param_time_reset_seed.ctl` (a re-seed reading `TIME`) and
+    `nonmem_anchor/reset_init_cf_cov.ctl` (a weight read by the amount and the clearance,
+    stepping at an `EVID = 4` reset: `|ΔOFV|` 3.5e-10, against 215 before #3304).
 - **Steady-state doses warn.** A steady-state dose (`SS = 1`) already
   pre-equilibrates an infinite dose history, so superposing an init baseline
   double-counts the starting amount. The combination raises
   `W_STEADY_STATE_INIT` rather than being silently combined.
+### Derived states and gradients
+
 - **Compartment states / `[derived]` are not init-aware.** Predictions (PRED /
   IPRED) include the baseline, but the analytical compartment-state
   reconstruction does not seed it, so `[derived]` expressions referencing
@@ -157,7 +174,7 @@ Anchored against NONMEM 7.6.0 (ADVAN13) in `nonmem_anchor/trough_tie.ctl`.
   on the time-varying-covariate walk, and the baseline **under IOV** (kappa) on
   both the closed-form and ODE engines. For an IOV baseline the amount `A₀` is
   driven by the between-subject (BSV) parameters while the decay kernel follows
-  each occasion's clearance, matching the `predict_iov` prediction. On ODE
+  each occasion's κ, matching the `predict_iov` prediction. On ODE
   `[odes]` models the same applies when the baseline is combined with a finite
   infusion, an estimated lagtime, a built-in input-rate forcing, steady-state
   dosing, a modeled-duration/rate dose, or an EVID 3/4 reset (production re-applies
