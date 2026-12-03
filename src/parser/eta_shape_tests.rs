@@ -1194,7 +1194,8 @@ fn a_bounded_density_eta_under_a_second_transform_is_refused() {
 /// An ETA with both a `density` and an `[eta_shape]` transform (or an inline one) is
 /// refused, naming both (#2669 review, finding 3): the pair would fit `boxcox(exp(z), λ)`,
 /// which neither line describes, and the report would show only the density.
-/// Dies under: the pair accepted, in either spelling.
+/// Dies under: the pair accepted, in either spelling, or with the density ETA inside a
+/// wider shaped operand (only a bare operand checked).
 #[test]
 fn a_density_eta_with_a_shape_transform_is_refused() {
     let omegas = "  omega ETA_CL ~ 0.09 density t(NU)\n  omega ETA_V ~ 0.04";
@@ -1204,6 +1205,9 @@ fn a_density_eta_with_a_shape_transform_is_refused() {
             "[eta_shape]\n  ETA_CL ~ boxcox(L)\n",
         ),
         ("  CL = TVCL * exp(boxcox(ETA_CL, L))\n  V = TVV * exp(ETA_V)", ""),
+        // A density ETA inside a wider shaped operand (#2669 review r2, row 3).
+        ("  CL = TVCL * exp(boxcox(ETA_CL + 0.1, L))\n  V = TVV * exp(ETA_V)", ""),
+        ("  CL = TVCL * exp(boxcox(0.5 * ETA_CL, L))\n  V = TVV * exp(ETA_V)", ""),
     ] {
         let e = densed(omegas, indiv, extra).expect_err(indiv);
         assert!(e.contains("`ETA_CL` follows `density t`") && e.contains("boxcox"), "{indiv}: {e}");
@@ -1211,28 +1215,74 @@ fn a_density_eta_with_a_shape_transform_is_refused() {
 }
 
 /// The examples on the random-effect distributions page parse as written (#2669 review,
-/// finding 10: the intro example read an undeclared `TVV`), with a structural model and
-/// an error model added.
+/// finding 10: the intro example read an undeclared `TVV`). Read from the page itself
+/// (review r2, row 10: a hand-copied string could drift from it). Each fenced block with a
+/// `[parameters]` section is completed only with what it leaves out (a σ, a `V` / `KA`
+/// it does not assign, the structural and error models); a one-line `block_omega` example
+/// replaces the intro's `omega` lines for the ETAs it names.
+/// Dies under: any page example that no longer parses or reads an undeclared name (which
+/// would parse as a covariate), or the page losing its examples.
 #[test]
 fn the_distribution_page_examples_parse() {
-    let tail = "\n[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\n\
-                [error_model]\n  DV ~ proportional(EPS)\n";
-    let intro = "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
-                 theta TVF(0.6, 0.01, 0.99)\n  theta NU(10.0, 2.5, 100.0)\n  \
-                 omega ETA_CL ~ 0.09 density gamma\n  omega ETA_F  ~ 0.02 density beta(TVF)\n  \
-                 omega ETA_V  ~ 0.06 density t(NU)\n  theta TVKA(1.0, 0.01, 10.0)\n  sigma EPS ~ 0.01\n\n\
-                 [individual_parameters]\n  CL = TVCL * ETA_CL\n  F  = ETA_F\n  \
-                 V  = TVV * exp(ETA_V)\n  KA = TVKA\n";
-    parse_model_string(&format!("{intro}{tail}")).unwrap_or_else(|e| panic!("intro: {e}"));
-    let mixture = "[parameters]\n  theta TVCL1(2.0, 0.1, 100.0)\n  theta TVCL2(8.0, 0.1, 100.0)\n  \
-                   theta MIXL(0.4, -5.0, 5.0)\n  omega ETA_CL ~ 0.09 density gamma\n  \
-                   theta TVV(30.0, 1.0, 500.0)\n  theta TVKA(1.0, 0.01, 10.0)\n  sigma EPS ~ 0.01\n\n\
-                   [individual_parameters]\n  CL = if (MIXNUM == 1) TVCL1 * ETA_CL else TVCL2 * ETA_CL\n  \
-                   V = TVV\n  KA = TVKA\n\n\
-                   [mixture]\n  nsub = 2\n  logit(1) = MIXL\n  omega(2) ETA_CL ~ 0.04\n";
-    let m =
-        parse_model_string(&format!("{mixture}{tail}")).unwrap_or_else(|e| panic!("mixture: {e}"));
-    assert_eq!(m.eta_densities.len(), 1);
+    let page = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/docs/model-file/random-effect-distributions.qmd"
+    ))
+    .expect("the page reads");
+    let blocks: Vec<&str> = page.split("```").skip(1).step_by(2).collect();
+    let complete = |block: &str| -> String {
+        let assigns = |p: &str| {
+            block.lines().any(|l| l.trim_start().starts_with(&format!("{p} ")) && l.contains('='))
+        };
+        let mut extra_theta = String::from("  sigma EPS ~ 0.01\n");
+        let mut extra_indiv = String::new();
+        for (p, init) in [("V", "30.0"), ("KA", "1.0")] {
+            if !assigns(p) {
+                extra_theta.push_str(&format!("  theta PAGE_{p}({init}, 0.01, 1000.0)\n"));
+                extra_indiv.push_str(&format!("  {p} = PAGE_{p}\n"));
+            }
+        }
+        let text = block.replacen("[parameters]\n", &format!("[parameters]\n{extra_theta}"), 1);
+        let text = text.replacen(
+            "[individual_parameters]\n",
+            &format!("[individual_parameters]\n{extra_indiv}"),
+            1,
+        );
+        format!(
+            "{text}\n[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\n\
+             [error_model]\n  DV ~ proportional(EPS)\n"
+        )
+    };
+    let models: Vec<&str> = blocks.iter().copied().filter(|b| b.contains("[parameters]")).collect();
+    assert!(models.len() >= 2, "the page's model examples: {}", models.len());
+    for b in &models {
+        let m = parse_model_string(&complete(b)).unwrap_or_else(|e| panic!("{b}\n{e}"));
+        assert!(!m.eta_densities.is_empty(), "{b}: no density parsed");
+        // An undeclared name parses as a covariate, so "parses" alone missed the original
+        // undeclared `TVV`: the page's examples read no data column.
+        assert!(m.referenced_covariates.is_empty(), "{b}: reads {:?}", m.referenced_covariates);
+    }
+    let intro = models[0];
+    let mut n_lines = 0;
+    for line in
+        blocks.iter().flat_map(|b| b.lines()).filter(|l| l.trim_start().starts_with("block_omega"))
+    {
+        let named = line[line.find('(').unwrap() + 1..line.find(')').unwrap()]
+            .split(',')
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        let mut kept: Vec<&str> = intro
+            .lines()
+            .filter(|l| !named.iter().any(|n| l.trim_start().starts_with(&format!("omega {n} "))))
+            .collect();
+        let at = kept.iter().position(|l| l.trim() == "[parameters]").unwrap() + 1;
+        kept.insert(at, line);
+        let text = kept.join("\n");
+        let m = parse_model_string(&complete(&text)).unwrap_or_else(|e| panic!("{line}\n{e}"));
+        assert!(m.referenced_covariates.is_empty(), "{line}: reads {:?}", m.referenced_covariates);
+        n_lines += 1;
+    }
+    assert!(n_lines >= 1, "the page's copula example");
 }
 
 /// A shaped ETA summed with a κ inside `exp` (the IOV path the docs give) is no κ
@@ -1283,4 +1333,49 @@ fn a_bare_bsv_eta_beside_another_bsv_eta_stays_the_reference() {
         .unwrap();
         assert!(m.mu_refs.contains_key("ETA_V"), "{v}: {:?}", m.mu_refs);
     }
+}
+
+/// `tdist` is the `[eta_shape]` transform's name, not a density kind (#2669 review r2,
+/// row 6): `density tdist` is refused with the density spelling (`t`) named, and the
+/// density's own `t` / `studentt` spellings parse.
+/// Dies under: `tdist` added to `StudentT`'s aliases, or the refusal losing the hint.
+#[test]
+fn density_tdist_is_refused_and_names_t() {
+    let indiv = "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)";
+    for ok in ["t(NU)", "studentt(NU)"] {
+        densed(&format!("  omega ETA_CL ~ 0.09 density {ok}\n  omega ETA_V ~ 0.04"), indiv, "")
+            .unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    let e = densed("  omega ETA_CL ~ 0.09 density tdist(NU)\n  omega ETA_V ~ 0.04", indiv, "")
+        .expect_err("density tdist");
+    assert!(e.contains("tdist"), "{e}");
+}
+
+/// A `[mixture]` ω override on an ETA of a multi-ETA density group (copula, block t) is
+/// refused (#2669 review r2, row 9). SAEM's density step handles an override only on a
+/// one-ETA group (`saem.rs`, `d.etas == [j]`): on a block it would drop that class from the
+/// whole group's base step and update the override nowhere. The refusal is the general
+/// "block base Ω" one, which this pins for density blocks.
+/// Dies under: overrides allowed on a non-diagonal base Ω.
+#[test]
+fn a_mixture_override_on_a_density_block_eta_is_refused() {
+    let mix = "[mixture]\n  nsub = 2\n  logit(1) = 0.0\n  omega(2) ETA_CL ~ 0.04\n";
+    let indiv = "  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)";
+    for (omegas, indiv) in [
+        (
+            "  block_omega (ETA_CL, ETA_V) = [0.09, 0.01, 0.04] \
+             density copula(ETA_CL = gamma, ETA_V = normal)",
+            indiv,
+        ),
+        (
+            "  block_omega (ETA_CL, ETA_V) = [0.09, 0.01, 0.04] density lognormal_mean",
+            "  CL = TVCL * ETA_CL\n  V = TVV * ETA_V",
+        ),
+    ] {
+        let e = densed(omegas, indiv, mix).expect_err(omegas);
+        assert!(e.contains("diagonal base omega"), "{omegas}: {e}");
+    }
+    // The one-ETA case SAEM handles stays allowed.
+    densed("  omega ETA_CL ~ 0.09 density gamma\n  omega ETA_V ~ 0.04", indiv, mix)
+        .expect("a one-ETA density group takes an override");
 }

@@ -591,8 +591,8 @@ fn effect_quantiles_are_the_closed_forms() {
 /// methods whose reported objective reads the prior's curvature: FOCE, FOCEI, the GN pair,
 /// Laplace, VI's `vi_final_ofv = laplace` and SAEM's `saem_ofv = focei`. IMP, SAEM's own
 /// objectives, Bayes and VI's default run every kind. The refusal names the ETA.
-/// Dies under: any kind dropped from `has_kink_or_edge`, or a method added to or dropped
-/// from the gate.
+/// Dies under: any kind dropped from, added to or swapped in `has_kink_or_edge`, or a
+/// method added to or dropped from the gate.
 #[test]
 fn every_kink_kind_is_refused_exactly_where_curvature_is_read() {
     use crate::types::{EstimationMethod as M, FitOptions, SaemOfv, ViFinalOfv};
@@ -621,7 +621,7 @@ fn every_kink_kind_is_refused_exactly_where_curvature_is_read() {
     let o =
         FitOptions { method: M::Vi, vi_final_ofv: ViFinalOfv::Laplace, ..FitOptions::default() };
     opts_for.push(("vi_final_ofv = laplace".into(), o, true));
-    let mut n_kink = 0;
+    let mut kinks = Vec::new();
     for kind in DensityKind::ALL {
         if matches!(kind, DensityKind::Normal | DensityKind::Copula) {
             continue;
@@ -644,7 +644,9 @@ fn every_kink_kind_is_refused_exactly_where_curvature_is_read() {
         let model = crate::parser::model_parser::parse_model_string(&src)
             .unwrap_or_else(|e| panic!("{}: {e}", kind.name()));
         let kink = kind.has_kink_or_edge();
-        n_kink += usize::from(kink);
+        if kink {
+            kinks.push(kind);
+        }
         assert_eq!(
             kink_kind(&model).map(|(k, e)| (k, e)),
             kink.then(|| (kind, "ETA_CL".to_string())),
@@ -659,8 +661,14 @@ fn every_kink_kind_is_refused_exactly_where_curvature_is_read() {
             }
         }
     }
-    // The seven kinds the review lists.
-    assert_eq!(n_kink, 7);
+    // The seven kinds the review lists, by name (#2669 review r2, row 12): a count alone let
+    // a swap through (Laplace for Logistic kept seven and stayed green).
+    use DensityKind::*;
+    let want = [Laplace, SymTriangular, Uniform, Arcsine, LogUniform, Pareto, GeneralizedPareto];
+    kinks.sort_by_key(|k| k.name());
+    let mut want = want.to_vec();
+    want.sort_by_key(|k| k.name());
+    assert_eq!(kinks, want);
 }
 
 /// Measurement (#2669 review, finding 11): the cost of `correction_jets` (value, gradient

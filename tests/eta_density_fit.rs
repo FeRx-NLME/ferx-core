@@ -571,7 +571,8 @@ fn vi_density_mstep_leaves_other_slots_bit_exact() {
 /// The covariance step runs on a density model (#2669 review, finding 14): FOCEI on the
 /// gamma CL + t(ν) V model returns a finite, positive SE for the density ω's and for the
 /// shape θ ν, which enters the prior only. Every other density test runs with the step off.
-/// Dies under: the step declining density subjects, or a shape θ left out of its matrix.
+/// Dies under: the step declining density subjects, a shape θ left out of its matrix, or a
+/// sentinel-sized SE.
 #[test]
 fn the_covariance_step_gives_density_parameters_an_se() {
     let (model, pop) = model_and_data();
@@ -583,11 +584,81 @@ fn the_covariance_step_gives_density_parameters_an_se() {
     let r = ferx_core::fit(&model, &pop, &model.default_params, &o).unwrap();
     let se_theta = r.se_theta.as_ref().expect("θ SEs");
     let nu = r.theta_names.iter().position(|n| n == "NU").unwrap();
-    assert!(se_theta[nu].is_finite() && se_theta[nu] > 0.0, "SE(ν) = {}", se_theta[nu]);
+    // Measured (macOS): SE(ν) = 1178 with ν at its upper bound 100 (warfarin is close to
+    // Gaussian, so ν runs to the bound and its SE is wide), SE(ω) = 0.0129 and 0.0047 at
+    // ω = 0.0289 and 0.0094. The upper bounds are ~10× those (#2669 review r2, row 14): a
+    // sentinel-sized SE (1e10, f64::MAX) fails them.
+    assert!(
+        se_theta[nu].is_finite() && se_theta[nu] > 0.0 && se_theta[nu] < 1.2e4,
+        "SE(ν) = {}",
+        se_theta[nu]
+    );
     assert!(r.se_omega.is_some(), "ω SEs");
     for i in 0..2 {
         let se =
             ferx_core::types::omega_se_at(&r.se_omega, r.omega.nrows(), i, i).unwrap_or(f64::NAN);
-        assert!(se.is_finite() && se > 0.0, "SE(ω_{i}) = {se}");
+        assert!(se.is_finite() && se > 0.0 && se < 0.15, "SE(ω_{i}) = {se}");
+    }
+}
+
+/// A density model stays on the exact adjoint engine (the compiled per-subject plans,
+/// #2939): FOCEI, FOCE and Laplace fits, with the covariance step, on a closed form and on a
+/// nonlinear `[odes]` twin (so the ODE adjoint runs, not the matrix exponential), report the
+/// exact inner and outer gradient routes and no finite-difference fallback: no
+/// `W_PLAN_FD_FALLBACK` (a plan that failed at run time) and no outer FD decline.
+/// Dies under: any density term the plan recorder cannot record (a value read, an unknown
+/// `JetFn`), which sends the subject to FD and raises one of the two warnings.
+#[test]
+fn density_fits_stay_on_the_exact_adjoint() {
+    let ode = DENSITY_WARFARIN.replace(
+        "[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)",
+        "[structural_model]\n  ode(obs_cmt=central, states=[depot, central])\n\n\
+         [odes]\n  d/dt(depot)   = -KA * depot\n  \
+         d/dt(central) =  KA * depot / V - (CL/V) * central / (1 + central / 1000)",
+    );
+    assert_ne!(ode, DENSITY_WARFARIN, "fixture: the ODE twin was built");
+    for (label, src) in [("closed form", DENSITY_WARFARIN), ("ode", ode.as_str())] {
+        let parsed = parse_full_model(src).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let (pop, _) = read_population_for(
+            &parsed.model,
+            &parsed.covariate_decls,
+            "data/warfarin.csv",
+            None,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        let m = &parsed.model;
+        for (method, interaction, n_agq) in [
+            (EstimationMethod::FoceI, true, 1),
+            (EstimationMethod::Foce, false, 1),
+            (EstimationMethod::Laplace, true, 1),
+        ] {
+            let o = FitOptions {
+                n_agq,
+                run_covariance_step: method == EstimationMethod::FoceI,
+                ..short(method, interaction)
+            };
+            let r = ferx_core::fit(m, &pop, &m.default_params, &o)
+                .unwrap_or_else(|e| panic!("{label} {method:?}: {e}"));
+            assert_eq!(r.uses_ode_solver, label == "ode", "{label}: fixture route");
+            let fd: Vec<&String> = r
+                .warnings
+                .iter()
+                .filter(|w| {
+                    w.starts_with("W_PLAN_FD_FALLBACK")
+                        || w.contains("could not be given the exact analytic outer gradient")
+                })
+                .collect();
+            assert!(fd.is_empty(), "{label} {method:?}: {fd:?}");
+            for g in [&r.gradient_method_inner, &r.gradient_method_outer] {
+                assert!(!g.to_ascii_lowercase().contains("fd"), "{label} {method:?}: {g}");
+            }
+            eprintln!(
+                "{label} {method:?}: inner {}, outer {}, ofv {}",
+                r.gradient_method_inner, r.gradient_method_outer, r.ofv
+            );
+        }
     }
 }

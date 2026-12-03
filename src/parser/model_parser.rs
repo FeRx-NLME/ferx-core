@@ -8587,7 +8587,17 @@ fn check_density_reads<'a>(
                     }
                 }
                 Expression::BinOp(l, BinOp::Shape(shape, _), _) => {
-                    if let Expression::Eta(k) = **l {
+                    // Any density ETA in the shaped operand, not only a bare one
+                    // (`boxcox(ETA_CL + KAPPA_CL, λ)`, #2669 review r2, row 3).
+                    let mut shaped = None;
+                    visit_expr_nodes(l, &mut |x: &Expression| {
+                        if let Expression::Eta(k) = x {
+                            if shaped.is_none() && kinds.contains_key(k) {
+                                shaped = Some(*k);
+                            }
+                        }
+                    });
+                    if let Some(k) = shaped {
                         if let Some(kind) = kinds.get(&k) {
                             err = Some(format!(
                                 "`{}` follows `density {}` on its [parameters] line and is also \

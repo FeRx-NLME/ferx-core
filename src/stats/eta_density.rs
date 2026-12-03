@@ -319,7 +319,8 @@ impl DensityKind {
     /// log-uniform's and Pareto's edges, the GPD's upper edge for ω < 1). The
     /// FOCE-family curvature reads the prior's Hessian at the EBE, which is undefined at
     /// a kink and blind to an edge, so those methods refuse such a kind (#1721 review);
-    /// IMP, SAEM, Bayes and VI score it exactly.
+    /// IMP, SAEM (under its own objectives), Bayes and VI (unless `vi_final_ofv =
+    /// laplace`) score it exactly.
     pub(crate) fn has_kink_or_edge(self) -> bool {
         use DensityKind::*;
         matches!(
