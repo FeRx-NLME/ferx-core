@@ -792,6 +792,36 @@ fn a_fit_keeps_only_failed_solves_of_the_reference_draws() {
     assert!(fit_time_warnings(vec![]).is_empty());
 }
 
+/// The public fit-time entry point (#2969): a scorable input gives the same scores as
+/// `compute_tte_npde`; a refused one gives no scores and exactly the fit's
+/// `W_NPDE_TTE_SKIPPED` line quoting the refusal, never an error.
+///
+/// Dies on: the skipped sentence reworded or the reason dropped; `Err` turned into
+/// `Some(empty)`; the `Ok` scores replaced or the warnings not filtered.
+#[test]
+fn for_fit_wraps_scores_and_says_a_refusal_as_the_fit_does() {
+    let m = model(EXP_FIXED);
+    let p = pop(vec![event(3.0), censor(5.0)]);
+    let (got, warnings) = compute_tte_npde_for_fit(&m, &p, &m.default_params, 200, Some(7), None);
+    let got = got.expect("scored");
+    let want = scores(&m, &p, 200, 7);
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().flatten().zip(want.iter().flatten()) {
+        assert_eq!(g.npde.to_bits(), w.npde.to_bits());
+    }
+    assert!(warnings.iter().all(|w| !w.starts_with("W_TTE_DEGENERATE_HAZARD")), "{warnings:?}");
+
+    let (got, warnings) = compute_tte_npde_for_fit(&m, &p, &m.default_params, 0, Some(7), None);
+    assert!(got.is_none());
+    assert_eq!(
+        warnings,
+        vec!["W_NPDE_TTE_SKIPPED: the time-to-event records were not scored, so the NPDE / \
+              NPD cells of their rows are blank. Every other row is scored as usual. Reason: \
+              compute_tte_npde: `nsim` must be at least 1."
+            .to_string()]
+    );
+}
+
 /// Every scored time at 0 (review r1 #9): no event lies strictly before time 0, so the
 /// scores are exact without a simulation. An event sits at the lower clamp; a censored
 /// time is its own uniform on (0, 1). Before, this input was refused with a message

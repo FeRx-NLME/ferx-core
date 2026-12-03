@@ -950,7 +950,9 @@ stored cells.
 Not scored: a repeated-events endpoint, competing risks, left truncation, an
 interval-censored record, more than one record per subject on the endpoint. At fit time
 the cells stay blank and the fit carries one `W_NPDE_TTE_SKIPPED` warning quoting the
-reason; `compute_tte_npde` returns `E_NPDE_TTE_INPUT`.
+reason; `compute_tte_npde` returns `E_NPDE_TTE_INPUT`. A post-hoc caller that wants the
+fit's behaviour, warnings included, calls `stats::npde::compute_tte_npde_for_fit`: the
+scores or `None`, and the warnings as the fit words them.
 
 #### Validation of the npde {#tte-npde-validation}
 

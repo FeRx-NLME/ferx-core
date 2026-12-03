@@ -151,16 +151,6 @@ pub(crate) fn derived_cmt_time_varying_warnings(
     out
 }
 
-/// `W_NPDE_TTE_SKIPPED`: why a fit with `npde_nsim > 0` left its time-to-event rows
-/// without a score (#1889), quoting the reason `compute_tte_npde` or the simulator gave.
-#[cfg(feature = "survival")]
-fn tte_npde_skipped_warning(why: &EngineError) -> String {
-    format!(
-        "W_NPDE_TTE_SKIPPED: the time-to-event records were not scored, so the NPDE / NPD \
-         cells of their rows are blank. Every other row is scored as usual. Reason: {why}"
-    )
-}
-
 #[cfg(test)]
 #[path = "tests/phase_release_tests.rs"]
 mod phase_release_tests;
@@ -3056,28 +3046,24 @@ fn fit_inner(
     // before the score existed.
     #[cfg(feature = "survival")]
     if options.npde_nsim > 0 && !model.tte_cmts().is_empty() {
-        match crate::stats::npde::compute_tte_npde(
+        let (scores, npde_warnings) = crate::stats::npde::compute_tte_npde_for_fit(
             model,
             population,
             &result.params,
             options.npde_nsim,
             options.npde_seed,
             None,
-        ) {
-            Ok((per_subj, npde_warnings)) => {
-                // One score per record, in `tte_rows` order; a subject with no TTE
-                // record has neither. Zipped by subject, never flattened.
-                for (sr, scores) in subjects.iter_mut().zip(per_subj) {
-                    for (row, score) in sr.tte_rows.iter_mut().zip(scores) {
-                        row.npde = score.npde;
-                    }
+        );
+        if let Some(per_subj) = scores {
+            // One score per record, in `tte_rows` order; a subject with no TTE record
+            // has neither. Zipped by subject, never flattened.
+            for (sr, scores) in subjects.iter_mut().zip(per_subj) {
+                for (row, score) in sr.tte_rows.iter_mut().zip(scores) {
+                    row.npde = score.npde;
                 }
-                // A failed event-time solve among the reference draws is worth a line;
-                // a replicate that simply never has an event is not.
-                result.warnings.extend(crate::stats::npde::fit_time_warnings(npde_warnings));
             }
-            Err(why) => result.warnings.push(tte_npde_skipped_warning(&why)),
         }
+        result.warnings.extend(npde_warnings);
     }
 
     let n_obs = population.n_scored_records();
