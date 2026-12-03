@@ -4034,6 +4034,38 @@ mod tests {
     /// θ–η shift move; without it TVCL was the worst parameter, above THETA_F's 1.555.
     const SHIFT_TVCL_RHAT_MAX: f64 = 1.2;
 
+    /// Bayes on an IOV model whose κ follows a density (#1716): the κ density group's
+    /// Ω_IOV block moves by its own Metropolis step (`mh_group_omega_prior`) under the
+    /// chosen `bayes_omega_prior`, and the warmup adapts that step every 50 sweeps. The
+    /// posterior of the κ variance is finite and positive, and the shape θ ν stays in its
+    /// bounds.
+    /// Dies under: the κ density block skipped (its variance never leaves the initial value),
+    /// or a non-finite draw from the block move.
+    #[test]
+    fn run_bayes_moves_a_kappa_density_block() {
+        let prep = crate::prepare_run(
+            "examples/warfarin_iov_eta_density.ferx",
+            Some("data/warfarin_iov.csv"),
+        )
+        .expect("prepare");
+        let (model, pop) = (&prep.parsed.model, &prep.population);
+        assert!(!model.kappa_densities.is_empty(), "fixture: a κ density");
+        let mut opts = FitOptions::default();
+        opts.bayes_warmup = 100;
+        opts.bayes_iters = 60;
+        opts.bayes_chains = 1;
+        opts.bayes_seed = Some(1716);
+        let res = run_bayes(model, pop, &prep.init_params, &opts).expect("bayes runs");
+        let b = res.bayes.as_ref().expect("BayesResult present");
+        let k = b.summaries.iter().find(|s| s.name == "OMEGA_IOV(1,1)").unwrap_or_else(|| {
+            panic!("no κ summary: {:?}", b.summaries.iter().map(|s| &s.name).collect::<Vec<_>>())
+        });
+        eprintln!("κ variance posterior mean {} (init 0.01), sd {}", k.mean, k.sd);
+        assert!(k.mean.is_finite() && k.mean > 0.0 && k.sd > 0.0, "{k:?}");
+        let nu = b.summaries.iter().find(|s| s.name == "NU").expect("ν");
+        assert!(nu.q025 >= 2.5 - 1e-12 && nu.q975.is_finite(), "{nu:?}");
+    }
+
     #[test]
     fn run_bayes_random_walk_theta_respects_its_bounds() {
         use std::path::Path;

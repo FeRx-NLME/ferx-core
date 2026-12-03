@@ -1448,6 +1448,13 @@ pub(crate) fn redraw_latents(
     for d in densities {
         let a = d.etas[0];
         let shapes: Vec<f64> = d.shape_thetas.iter().map(|&k| theta[k]).collect();
+        // A truncation (univariate) is drawn by its own inverse CDF before any kind's
+        // special case: the t scale mixture and the log-normal's Gaussian draw below know
+        // nothing of the bounds, and took a truncated t / log-normal as untruncated.
+        if let Some(t) = d.trunc {
+            eta[a] = sample_truncated(d, t, omega[(a, a)], &shapes, rng);
+            continue;
+        }
         if d.kind == DensityKind::LogNormal {
             // Median 1: ln η ~ N(0, Ω), the Gaussian draw itself.
             let n = d.etas.len();
@@ -1509,10 +1516,6 @@ pub(crate) fn redraw_latents(
             continue;
         }
         let w = omega[(a, a)];
-        if let Some(t) = d.trunc {
-            eta[a] = sample_truncated(d, t, w, &shapes, rng);
-            continue;
-        }
         let draw = kinds::sample_eta(d.kind, w, &shapes, rng);
         eta[a] = d.kind.map().invert(draw);
     }

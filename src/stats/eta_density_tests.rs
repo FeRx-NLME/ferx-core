@@ -945,3 +945,190 @@ fn the_separable_copula_jets_are_the_generic_ones() {
     eprintln!("separable vs generic copula jets: worst {worst:.2e}");
     assert!(worst < 1e-10, "worst {worst:.2e}");
 }
+
+/// Kolmogorov–Smirnov `√n·D` of sorted draws `xs` against the CDF `f`.
+fn ks_stat(xs: &mut [f64], f: impl Fn(f64) -> f64) -> f64 {
+    xs.sort_by(f64::total_cmp);
+    let n = xs.len() as f64;
+    let d = xs.iter().enumerate().fold(0.0f64, |d, (i, &x)| {
+        let p = f(x);
+        d.max((p - i as f64 / n).abs()).max(((i + 1) as f64 / n - p).abs())
+    });
+    d * n.sqrt()
+}
+
+/// Simulation of a **truncated** density (`sample_truncated`, #1716): draws through
+/// `redraw_latents` and the effect map follow the truncated CDF
+/// `(F(x) − F(lo)) / (F(hi) − F(lo))`, for both bounds, a lower bound only and an upper
+/// bound only, and never leave the bounds. Fixed seed; `√n·D < 1.95` is the 0.1 % KS level.
+/// Dies under: a bracket that does not widen (an open side's tail clipped), the inverse
+/// map of another side, the target taken on the untruncated CDF, or a kind's special-cased
+/// draw (t, log-normal) run before the truncation (found by this test: a truncated t was
+/// drawn untruncated).
+#[test]
+fn truncated_draws_follow_the_truncated_cdf() {
+    use rand::SeedableRng;
+    let n = 4000;
+    for (clause, lo, hi) in [
+        ("truncated(gamma, 0.6, 1.8)", Some(0.6), Some(1.8)),
+        ("truncated(t(NU), -0.2, inf)", Some(-0.2), None),
+        ("truncated(logistic, -inf, 0.1)", None, Some(0.1)),
+        // The kinds with a special-cased draw (the t scale mixture, the log-normal's
+        // Gaussian draw), which once ran before the truncation and ignored it.
+        ("truncated(t(NU), -0.2, 0.4)", Some(-0.2), Some(0.4)),
+        ("truncated(lognormal, 0.7, 1.6)", Some(0.7), Some(1.6)),
+    ] {
+        let positive = clause.contains("gamma") || clause.contains("lognormal");
+        let read = if positive { "TVCL * ETA_CL" } else { "TVCL * exp(ETA_CL)" };
+        let m = crate::parser::model_parser::parse_model_string(&format!(
+            "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  \
+             theta NU(6.0, 3.0, 100.0)\n  omega ETA_CL ~ 0.09 density {clause}\n  \
+             omega ETA_V ~ 0.04\n  sigma EPS ~ 0.01\n\n\
+             [individual_parameters]\n  CL = {read}\n  V = TVV * exp(ETA_V)\n\n\
+             [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+             [error_model]\n  DV ~ proportional(EPS)\n"
+        ))
+        .unwrap_or_else(|e| panic!("{clause}: {e}"));
+        let d = &m.eta_densities[0];
+        let dist = m
+            .eta_param_info
+            .iter()
+            .find_map(|i| i.distribution.clone().filter(|_| i.eta_name == "ETA_CL"))
+            .expect("distribution");
+        let p = &m.default_params;
+        let shapes: Vec<f64> = d.shape_thetas.iter().map(|&k| p.theta[k]).collect();
+        let w = p.omega.matrix[(0, 0)];
+        let cdf = |x: f64| kinds::eta_cdf::<f64>(d.kind, x, w, &shapes).unwrap();
+        let (f_lo, f_hi) = (lo.map_or(0.0, cdf), hi.map_or(1.0, cdf));
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1716);
+        let mut xs: Vec<f64> = (0..n)
+            .map(|_| {
+                let mut eta = vec![0.0, 0.0];
+                redraw_latents(&m.eta_densities, &p.omega.matrix, &p.theta, &mut eta, &mut rng);
+                let x = effect_of_latent(&dist, eta[0]);
+                assert!(x.is_finite(), "{clause}: {x}");
+                assert!(lo.is_none_or(|l| x >= l) && hi.is_none_or(|h| x <= h), "{clause}: {x}");
+                x
+            })
+            .collect();
+        let ks = ks_stat(&mut xs, |x| (cdf(x) - f_lo) / (f_hi - f_lo));
+        eprintln!("{clause}: √n·D = {ks:.3}");
+        assert!(ks < 1.95, "{clause}: √n·D = {ks}");
+    }
+}
+
+/// Simulation of a Gaussian **copula** (`margin_quantile`, #1716): each margin's draws
+/// follow its own kind's CDF (gamma on (0, ∞), t on ℝ), and the two are correlated with
+/// the sign of Ω's off-diagonal.
+/// Dies under: a margin's quantile taken in another kind, or `u` read off the unscaled η.
+#[test]
+fn copula_draws_follow_their_margins() {
+    use rand::SeedableRng;
+    let m = crate::parser::model_parser::parse_model_string(
+        "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  \
+         theta NU(6.0, 3.0, 100.0)\n  \
+         block_omega (ETA_CL, ETA_V) = [0.09, 0.03, 0.04] density copula(ETA_CL = gamma, ETA_V = t(NU))\n  \
+         sigma EPS ~ 0.01\n\n\
+         [individual_parameters]\n  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)\n\n\
+         [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+         [error_model]\n  DV ~ proportional(EPS)\n",
+    )
+    .unwrap();
+    let p = &m.default_params;
+    let om = &p.omega.matrix;
+    let l = om.clone().cholesky().unwrap().l();
+    let nu = p.theta[2];
+    let mut rng = rand::rngs::StdRng::seed_from_u64(2669);
+    let n = 4000;
+    let mut draws = Vec::with_capacity(n);
+    for _ in 0..n {
+        let z = DVector::from_fn(2, |_, _| {
+            rand_distr::Distribution::sample(&rand_distr::StandardNormal, &mut rng)
+        });
+        let mut eta: Vec<f64> = (&l * z).iter().copied().collect();
+        redraw_latents(&m.eta_densities, om, &p.theta, &mut eta, &mut rng);
+        draws.push((eta[0].exp(), eta[1]));
+    }
+    let mut cl: Vec<f64> = draws.iter().map(|d| d.0).collect();
+    let mut v: Vec<f64> = draws.iter().map(|d| d.1).collect();
+    let ks_cl = ks_stat(&mut cl, |x| {
+        kinds::eta_cdf::<f64>(DensityKind::Gamma, x, om[(0, 0)], &[]).unwrap()
+    });
+    let ks_v = ks_stat(&mut v, |x| {
+        kinds::eta_cdf::<f64>(DensityKind::StudentT, x, om[(1, 1)], &[nu]).unwrap()
+    });
+    let mean = |f: &dyn Fn(&(f64, f64)) -> f64| draws.iter().map(f).sum::<f64>() / n as f64;
+    let (m0, m1) = (mean(&|d| d.0), mean(&|d| d.1));
+    let cov = mean(&|d| (d.0 - m0) * (d.1 - m1));
+    eprintln!("copula: √n·D gamma {ks_cl:.3}, t {ks_v:.3}, cov {cov:.4}");
+    assert!(ks_cl < 1.95 && ks_v < 1.95, "{ks_cl} {ks_v}");
+    assert!(cov > 0.0, "positive Ω off-diagonal, positive dependence: {cov}");
+}
+
+/// FOCE without interaction on an IOV model with a BSV and a κ density (#1716) scores
+/// every subject in the conditional form (`likelihood.rs`, the IOV dispatcher's density
+/// arm) and returns a finite objective that the same fit with interaction does not share.
+/// Dies under: the IOV density arm routed to Sheiner–Beal (a Gaussian marginal that does
+/// not carry the density), which makes FOCE and FOCEI read the same prior term.
+#[test]
+fn foce_without_interaction_scores_an_iov_density_model() {
+    let prep =
+        crate::prepare_run("examples/warfarin_iov_eta_density.ferx", Some("data/warfarin_iov.csv"))
+            .expect("prepare");
+    let (m, pop) = (&prep.parsed.model, &prep.population);
+    let ofv = |interaction: bool| {
+        let o = crate::types::FitOptions {
+            method: if interaction {
+                crate::types::EstimationMethod::FoceI
+            } else {
+                crate::types::EstimationMethod::Foce
+            },
+            interaction,
+            outer_maxiter: 2,
+            run_covariance_step: false,
+            ..crate::types::FitOptions::default()
+        };
+        crate::fit(m, pop, &prep.init_params, &o).expect("fits").ofv
+    };
+    let (foce, focei) = (ofv(false), ofv(true));
+    eprintln!("IOV density: FOCE {foce}, FOCEI {focei}");
+    assert!(foce.is_finite() && focei.is_finite());
+    assert_ne!(foce, focei);
+}
+
+/// IMP and VI on an IOV model with a κ density (#1716): each runs its density M-step on
+/// the κ group too (the occasion segments of the draws, against Ω_IOV), so the κ variance
+/// leaves its initial value and stays finite and positive.
+/// Dies under: the κ segments left out of the density M-step (Ω_IOV would stay at 0.01).
+#[test]
+fn imp_and_vi_move_a_kappa_density_block() {
+    use crate::types::{EstimationMethod as M, FitOptions};
+    let prep =
+        crate::prepare_run("examples/warfarin_iov_eta_density.ferx", Some("data/warfarin_iov.csv"))
+            .expect("prepare");
+    let (m, pop) = (&prep.parsed.model, &prep.population);
+    let init = prep.init_params.omega_iov.as_ref().expect("IOV").matrix[(0, 0)];
+    for (label, o) in [
+        (
+            "imp",
+            FitOptions {
+                method: M::Imp,
+                imp_iterations: 2,
+                imp_samples: 40,
+                ..FitOptions::default()
+            },
+        ),
+        (
+            "vi",
+            FitOptions { method: M::Vi, vi_iters: 15, vi_mc_samples: 2, ..FitOptions::default() },
+        ),
+    ] {
+        let o = FitOptions { run_covariance_step: false, ..o };
+        let t0 = std::time::Instant::now();
+        let r =
+            crate::fit(m, pop, &prep.init_params, &o).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let k = r.omega_iov.as_ref().expect("Ω_IOV")[(0, 0)];
+        eprintln!("{label}: κ variance {init} → {k} ({:.1} s)", t0.elapsed().as_secs_f64());
+        assert!(k.is_finite() && k > 0.0 && k != init, "{label}: {k}");
+    }
+}

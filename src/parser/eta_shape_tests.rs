@@ -1379,3 +1379,183 @@ fn a_mixture_override_on_a_density_block_eta_is_refused() {
     densed("  omega ETA_CL ~ 0.09 density gamma\n  omega ETA_V ~ 0.04", indiv, mix)
         .expect("a one-ETA density group takes an override");
 }
+
+/// The omega-line clause reader's input space (#1716): what `find_dist_clause` accepts,
+/// what it reads as a name, and each refusal with its message.
+/// Dies under: the name-slot rule dropped (an ETA named `density` read as a clause), a
+/// `prior(…)` tail refused, or a malformed clause accepted.
+#[test]
+fn the_dist_clause_reader_covers_its_input_space() {
+    // `density` in the name slot is a name, not a clause.
+    assert_eq!(find_dist_clause("omega density ~ 0.1").unwrap(), None);
+    assert_eq!(find_dist_clause("omega ETA_CL ~ 0.1").unwrap(), None);
+    // A bare kind, alone or before a `prior(…)` tail; a kind with shapes, likewise.
+    for (line, kind, args) in [
+        ("omega ETA_CL ~ 0.09 density gamma", "gamma", vec![]),
+        ("omega ETA_CL ~ 0.09 density Gamma prior(lognormal, 0, 1)", "gamma", vec![]),
+        ("omega ETA_CL ~ 0.09 density t(NU)", "t", vec!["NU".to_string()]),
+        ("omega ETA_CL ~ 0.09 density t(NU) prior(lognormal, 0, 1)", "t", vec!["NU".to_string()]),
+        ("omega ETA_CL ~ 0.09 density t()", "t", vec![]),
+    ] {
+        let (_, _, c) = find_dist_clause(line).unwrap().unwrap_or_else(|| panic!("{line}"));
+        assert_eq!((c.kind.as_str(), c.args), (kind, args), "{line}");
+        assert!(!c.transform);
+    }
+    for (line, msg) in [
+        ("omega ETA_CL ~ 0.09 density", "cannot read the `density` clause"),
+        ("omega ETA_CL ~ 0.09 density gamma junk", "cannot read the `density` clause"),
+        ("omega ETA_CL ~ 0.09 density g-amma", "cannot read the `density` clause"),
+        ("omega ETA_CL ~ 0.09 density t(NU", "cannot read the `density` clause"),
+        ("omega ETA_CL ~ 0.09 density t(NU) extra", "must end the declaration"),
+        ("omega ETA_CL ~ 0.09 density t(1.5)", "takes θ names"),
+        ("omega ETA_CL ~ 0.09 density t(NU, )", "takes θ names"),
+    ] {
+        let e = find_dist_clause(line).expect_err(line);
+        assert!(e.contains(msg), "{line}: {e}");
+    }
+}
+
+/// `truncated(KIND[(SHAPES)], LO, HI)`: its parts, and each malformed form refused.
+/// Dies under: a wrong arity, an unclosed shape list, or a nested `truncated` accepted.
+#[test]
+fn parse_truncated_covers_its_input_space() {
+    let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        parse_truncated(&a(&["gamma", "0.2", "5"]), "l").unwrap(),
+        ("gamma".into(), None, "0.2".into(), "5".into())
+    );
+    assert_eq!(
+        parse_truncated(&a(&["t()", "-1", "inf"]), "l").unwrap(),
+        ("t".into(), Some(vec![]), "-1".into(), "inf".into())
+    );
+    assert_eq!(
+        parse_truncated(&a(&["t(NU, X)", "-1", "inf"]), "l").unwrap().1,
+        Some(a(&["NU", "X"]))
+    );
+    for bad in [
+        a(&["gamma", "0.2"]),
+        a(&["t(NU", "-1", "inf"]),
+        a(&["truncated", "0", "1"]),
+        a(&["", "0", "1"]),
+    ] {
+        let e = parse_truncated(&bad, "the line").expect_err(&format!("{bad:?}"));
+        assert!(e.contains("`truncated` takes a distribution and two bounds"), "{e}");
+    }
+}
+
+/// `declared_random_effects` reads the names of `omega` / `kappa` / `block_*` lines, and
+/// nothing else.
+#[test]
+fn declared_random_effects_reads_only_random_effect_lines() {
+    assert_eq!(
+        declared_random_effects("block_kappa (K1, K2) = [0.1, 0, 0.1]"),
+        Some((true, vec!["K1".into(), "K2".into()], true))
+    );
+    assert_eq!(declared_random_effects("kappa K1 ~ 0.1"), Some((false, vec!["K1".into()], true)));
+    assert_eq!(declared_random_effects("omegaX ETA ~ 0.1"), None);
+    assert_eq!(declared_random_effects("sigma EPS ~ 0.1"), None);
+    assert_eq!(declared_random_effects("block_omega ETA_CL"), None);
+}
+
+/// The omega-line pre-pass: a clause off a random-effect line, an unreadable copula
+/// margin, and every auto-declared shape θ that would collide with a declared one.
+/// Dies under: any of the collisions accepted (two `theta` lines of one name), or a
+/// `KIND()` margin / truncation left without its θ.
+#[test]
+fn omega_dist_clauses_refuse_misplaced_clauses_and_name_collisions() {
+    let run = |lines: &[&str]| {
+        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        apply_omega_dist_clauses(&mut v).map(|_| v)
+    };
+    let e = run(&["  sigma EPS ~ 0.1 density gamma"]).unwrap_err();
+    assert!(e.contains("belongs on an `omega`"), "{e}");
+    let block = "  block_omega (ETA_CL, ETA_V) = [0.09, 0.01, 0.04]";
+    let e = run(&[&format!("{block} density copula(ETA_CL = gamma(, ETA_V = t())")]);
+    assert!(e.is_err(), "{e:?}");
+    // A `t()` margin and a `truncated(t(), …)` declare `NU_<ETA>`; with it taken, refused.
+    let v = run(&[&format!("{block} density copula(ETA_CL = gamma, ETA_V = t())")]).unwrap();
+    assert!(v.iter().any(|l| l.contains("ETA_V = t(NU_ETA_V)")), "{v:?}");
+    assert!(v.iter().any(|l| l.trim_start().starts_with("theta NU_ETA_V(")), "{v:?}");
+    let e = run(&[
+        "  theta NU_ETA_V(10, 3, 100)",
+        &format!("{block} density copula(ETA_CL = gamma, ETA_V = t())"),
+    ])
+    .unwrap_err();
+    assert!(e.contains("the copula margin `t()` would declare θ `NU_ETA_V`"), "{e}");
+    let v = run(&["  omega ETA_CL ~ 0.09 density truncated(t(), -1, inf)"]).unwrap();
+    assert!(v.iter().any(|l| l.contains("truncated(t(NU_ETA_CL), -1, inf)")), "{v:?}");
+    assert!(v.iter().any(|l| l.trim_start().starts_with("theta NU_ETA_CL(")), "{v:?}");
+    let e = run(&[
+        "  theta NU_ETA_CL(10, 3, 100)",
+        "  omega ETA_CL ~ 0.09 density truncated(t(), -1, inf)",
+    ])
+    .unwrap_err();
+    assert!(e.contains("`density truncated(t(), …)` would declare θ `NU_ETA_CL`"), "{e}");
+    // A truncation of a shapeless kind, or with its shapes named, is left as written.
+    let v = run(&["  omega ETA_CL ~ 0.09 density truncated(gamma, 0.2, 5)"]).unwrap();
+    assert_eq!(v.len(), 1, "{v:?}");
+}
+
+/// The omega-line density resolver's refusals (#1716), each with its message: a truncation
+/// on a block, an unknown kind, a copula or fixed-spread margin, a margin's shape count, a
+/// kind's shape count, and every malformed truncation bound. (A bare `density t` is not
+/// refused: like `t()`, it declares `NU_<ETA>`.)
+/// Dies under: any of these accepted, which would fit a density other than the one written.
+#[test]
+fn density_declarations_refuse_each_malformed_form() {
+    let indiv = "  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)";
+    let block = "  block_omega (ETA_CL, ETA_V) = [0.09, 0.01, 0.04]";
+    let one =
+        |clause: &str| format!("  omega ETA_CL ~ 0.09 density {clause}\n  omega ETA_V ~ 0.04");
+    for (omegas, msg) in [
+        (format!("{block} density truncated(gamma, 0.2, 5)"), "`truncated` is univariate"),
+        (one("notakind"), "notakind"),
+        (format!("{block} density copula(ETA_CL = copula, ETA_V = normal)"), "is a copula"),
+        (
+            format!("{block} density copula(ETA_CL = exponential, ETA_V = normal)"),
+            "fixed-spread, so its omega must be FIX",
+        ),
+        (
+            format!("{block} density copula(ETA_CL = t(NU, MU), ETA_V = normal)"),
+            "takes 1 shape θ (got 2)",
+        ),
+        (one("t(NU, MU)"), "one shape θ (NU), or `()` to declare it"),
+        (one("nig(NU)"), "2 shape θs (ZETA, RHO), or `()` to declare them"),
+        (one("truncated(gamma, inf, 5)"), "is on the wrong side"),
+        (one("truncated(gamma, 0.2, -inf)"), "is on the wrong side"),
+        (one("truncated(gamma, BOGUS, 5)"), "neither a number, `inf` nor a declared θ"),
+        (one("truncated(gamma, TVCL, 5)"), "must be a FIXed θ"),
+        (one("truncated(gamma, 5, 0.2)"), "lower bound below its upper one"),
+    ] {
+        let e = densed(&omegas, indiv, "").expect_err(&omegas);
+        assert!(e.contains(msg), "{omegas}\n→ {e}");
+    }
+    // A FIXed θ bound is accepted.
+    densed(&format!("  theta LO(0.2) FIX\n{}", one("truncated(gamma, LO, 5)")), indiv, "")
+        .expect("a FIXed θ bound");
+}
+
+/// A density ETA read under `^` and inside an `if` condition built of `&&` / `||` / `!`
+/// is mapped there too (`rewrite_eta_leaves` walks every node), so the model parses with
+/// its one density group and refuses nothing.
+/// Dies under: the walk skipping a power's operands or a compound condition (the latent
+/// would be read raw there).
+#[test]
+fn density_reads_in_powers_and_compound_conditions_are_mapped() {
+    let m = densed(
+        "  omega ETA_CL ~ 0.09 density gamma\n  omega ETA_V ~ 0.04",
+        "  CL = if (ETA_CL > 0.5 && !(ETA_CL > 3) || ETA_CL < 0.1) TVCL * ETA_CL^1.5 else TVCL\n  \
+         V = TVV * exp(ETA_V)",
+        "",
+    )
+    .expect("parses");
+    assert_eq!(m.eta_densities.len(), 1);
+    let th = &m.default_params.theta;
+    let at = |z: f64| {
+        let p = (m.pk_param_fn)(th, &[z, 0.0], &std::collections::HashMap::new(), 0.0);
+        format!("{p:?}")
+    };
+    // z = ln 2: ETA_CL = 2, inside (0.5, 3]: CL = TVCL·2^1.5. z = ln 4: ETA_CL = 4: CL = TVCL.
+    assert_ne!(at(2f64.ln()), at(4f64.ln()));
+    assert_ne!(at(2f64.ln()), at(1.5f64.ln()), "the power reads the effect");
+}
