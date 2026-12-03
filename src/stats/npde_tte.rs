@@ -201,23 +201,32 @@ pub(crate) fn scored_records(
 /// The simulator's warnings over every batch, one string per warning code: the first
 /// message of the code, and how many the reference draws raised when more than one.
 /// A per-subject simulation warning (`W_TTE_DEGENERATE_HAZARD`, `W_TTE_SOLVE_FAILED`)
-/// would otherwise repeat once per batch.
+/// would otherwise repeat once per batch. A warning with no code (see `warning_code`)
+/// passes through unfolded, in place: its prose is not a key (#2934).
 pub(crate) fn fold_warnings(all: Vec<String>, nsim: usize) -> Vec<String> {
-    let mut order: Vec<String> = Vec::new();
+    // `Ok(code)` holds a code's place in the output, `Err(w)` an uncoded warning.
+    let mut order: Vec<Result<String, String>> = Vec::new();
     let mut first: HashMap<String, (String, usize)> = HashMap::new();
     for w in all {
-        let code = w.split(':').next().unwrap_or_default().to_string();
+        let Some(code) = warning_code(&w).map(str::to_string) else {
+            order.push(Err(w));
+            continue;
+        };
         match first.get_mut(&code) {
             Some(entry) => entry.1 += 1,
             None => {
-                order.push(code.clone());
+                order.push(Ok(code.clone()));
                 first.insert(code, (w, 1));
             }
         }
     }
     order
         .into_iter()
-        .map(|code| {
+        .map(|slot| {
+            let code = match slot {
+                Ok(code) => code,
+                Err(uncoded) => return uncoded,
+            };
             let (w, n) = first.remove(&code).expect("every code in `order` was inserted");
             if n == 1 {
                 w
@@ -229,6 +238,17 @@ pub(crate) fn fold_warnings(all: Vec<String>, nsim: usize) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// The code a warning opens with: `W_` or `E_`, then one or more of `[A-Z0-9_]`, up
+/// to the first `:`. `None` for any other message, so prose before a colon is never
+/// taken for a code.
+pub(crate) fn warning_code(w: &str) -> Option<&str> {
+    let (head, _) = w.split_once(':')?;
+    let tail = head.strip_prefix("W_").or_else(|| head.strip_prefix("E_"))?;
+    let coded = !tail.is_empty()
+        && tail.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    coded.then_some(head)
 }
 
 /// Whether a simulated replicate `(time, observed)` had its event strictly before `y`.

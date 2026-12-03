@@ -453,6 +453,44 @@ fn simulator_warnings_fold_to_one_per_code() {
     assert!(fold_warnings(vec![], 10).is_empty());
 }
 
+/// An uncoded warning passes through the fold unfolded and in place; only a real
+/// `W_`/`E_` code is a key (#2934).
+///
+/// Dies on: keying on the text before the first colon again (the two `Note:` warnings
+/// merge, and the colon-free pair merges under its whole text); dropping the `E_`
+/// arm, the `[A-Z0-9_]` check, or the empty-tail check of `warning_code`.
+#[test]
+fn uncoded_warnings_pass_through_the_fold() {
+    let folded = fold_warnings(
+        vec![
+            "Note: subject 1 drew no event".into(),
+            "E_X1: first".into(),
+            "Note: subject 2 drew no event".into(),
+            "no colon here".into(),
+            "E_X1: second".into(),
+            "no colon here".into(),
+        ],
+        50,
+    );
+    assert_eq!(
+        folded,
+        vec![
+            "Note: subject 1 drew no event".to_string(),
+            "E_X1: first [2 `E_X1` warnings were raised over the 50 npde reference \
+             replicates; the first is shown.]"
+                .to_string(),
+            "Note: subject 2 drew no event".to_string(),
+            "no colon here".to_string(),
+            "no colon here".to_string(),
+        ]
+    );
+    assert_eq!(warning_code("W_TTE_SOLVE_FAILED: x"), Some("W_TTE_SOLVE_FAILED"));
+    assert_eq!(warning_code("E_M3: x"), Some("E_M3"));
+    for uncoded in ["W_: x", "W_Lower: x", "X_A: x", "W_A x", "W_A has: a colon"] {
+        assert_eq!(warning_code(uncoded), None, "{uncoded}");
+    }
+}
+
 /// Bounds of T5, set from the realised worst errors it prints (macOS arm64, R 4.6.1,
 /// npde 3.5): `|pd − (1 − pd_R)|` and `|F̂(c) − (1 − ploq_R)|` are both 5.6e-17, one
 /// rounding of `1 − x`; `|npde + npde_R|` is 2.1e-9, the gap between `normal_inv_cdf`
