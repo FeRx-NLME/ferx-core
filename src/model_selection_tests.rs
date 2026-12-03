@@ -15,6 +15,7 @@ use nalgebra::DMatrix;
 fn pheno_like() -> FitResult {
     let mut r = minimal_fit_result();
     r.ofv = 586.27605628188053;
+    r.ofv_data = r.ofv;
     r.n_subjects = 59;
     r.n_obs = 155;
     r.n_parameters = 6;
@@ -60,6 +61,7 @@ fn bic_variants_match_hand_computed_penalties() {
     // κ 1, σ 2 with iiv_on_ruv → σ joins the random class.
     let mut r = minimal_fit_result();
     r.ofv = 100.0;
+    r.ofv_data = r.ofv;
     r.n_subjects = 20;
     r.n_parameters = 9;
     r.bic_inputs = BicInputs {
@@ -88,8 +90,42 @@ fn bic_variants_match_hand_computed_penalties() {
 fn bic_fixed_reproduces_fit_result_bic_bit_for_bit() {
     // The same expression `fit()` evaluates, so `Fixed` is not merely close.
     let mut r = pheno_like();
-    r.bic = Some(r.ofv + r.n_parameters as f64 * (r.bic_inputs.n_obs as f64).ln());
+    r.bic = Some(r.ofv_data + r.n_parameters as f64 * (r.bic_inputs.n_obs as f64).ln());
     assert_eq!(bic(&r, BicType::Fixed).to_bits(), r.bic.unwrap().to_bits());
+}
+
+/// #3399: on a priored fit every variant adds its penalty to the data half of the
+/// objective, as `fit()` does for `FitResult::bic`, not to the penalized total.
+/// Mutation: `result.ofv` in `bic()`.
+#[test]
+fn bic_variants_leave_out_the_prior_penalty() {
+    let mut r = pheno_like();
+    r.ofv = 110.0;
+    r.ofv_data = 100.0;
+    r.ofv_prior = 10.0;
+    let ls = 59f64.ln();
+    let lo = 155f64.ln();
+    for (kind, want) in [
+        (BicType::Mixed, 100.0 + 5.0 * ls + lo),
+        (BicType::Iiv, 100.0 + 2.0 * ls),
+        (BicType::Random, 100.0 + 6.0 * ls),
+        (BicType::Fixed, 100.0 + 6.0 * lo),
+    ] {
+        let got = bic(&r, kind);
+        assert!((got - want).abs() < 1e-12, "{kind:?}: {got} vs {want}");
+    }
+}
+
+/// #3399: an infinite prior penalty leaves the BIC at its data value, as it leaves
+/// `FitResult::bic`. Mutations: `result.ofv` (infinite) and `ofv - ofv_prior` (NaN).
+#[test]
+fn bic_of_a_fit_with_an_infinite_prior_penalty_is_its_data_value() {
+    let mut r = pheno_like();
+    let data_only = bic(&r, BicType::Fixed);
+    assert!(data_only.is_finite());
+    r.ofv_prior = f64::INFINITY;
+    r.ofv = f64::INFINITY;
+    assert_eq!(bic(&r, BicType::Fixed), data_only);
 }
 
 #[test]
@@ -119,6 +155,7 @@ fn bic_mixed_needs_only_the_logs_its_classes_use() {
     // record count went unrecorded): ln(n_obs) is never taken.
     let mut r = minimal_fit_result();
     r.ofv = 50.0;
+    r.ofv_data = r.ofv;
     r.n_subjects = 10;
     r.n_parameters = 2;
     r.bic_inputs = BicInputs {
@@ -142,6 +179,7 @@ fn bic_mixed_needs_only_the_logs_its_classes_use() {
 fn bic_of_a_fit_with_no_free_parameter_is_the_ofv_under_every_convention() {
     let mut r = minimal_fit_result();
     r.ofv = 42.0;
+    r.ofv_data = r.ofv;
     r.n_parameters = 0;
     r.bic_inputs = BicInputs::default(); // n_obs = 0
     r.n_subjects = 0;
