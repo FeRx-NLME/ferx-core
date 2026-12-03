@@ -328,3 +328,28 @@ fn uncertainty_rows_carry_each_draws_parameters() {
     let rows = simulate_with_uncertainty(&m, &pop, &fit, &opts).expect("simulation runs");
     assert_eq!(rows.len(), out.results.len());
 }
+
+/// #3271: a hand-built IOV subject whose observations carry no occasion label reports CL at
+/// κ = 0, as `predict_iov` simulates it, even though its `OCC = 0` dose row makes occasion 0
+/// a group with a drawn κ. Regression: the table read occasion 0's κ for the row.
+#[test]
+fn an_unlabelled_observation_reports_its_parameters_at_kappa_zero() {
+    let src = source("TVCL * exp(ETA_CL + KAPPA_CL)", "[fit_options]\n  iov_column = OCC\n")
+        .replace("  sigma PROP", "  kappa KAPPA_CL ~ 0.25\n  sigma PROP");
+    let m = parse_model_string(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    assert_eq!(m.n_kappa, 1);
+    // Hand-built labels: the reader labels every row or none.
+    let mut pop = population(1, &TIMES, |_, _| 70.0);
+    assert!(pop.subjects[0].occasions.is_empty());
+    pop.subjects[0].dose_occasions = vec![0];
+    let out = simulate_with_options_diag(&m, &pop, &m.default_params, 2, &opts(3271))
+        .expect("simulation runs");
+    let table = &out.parameters;
+    let cl = column(table, &table.individual_names, "CL");
+    for p in &table.rows {
+        // The straddle: occasion 0's κ is drawn non-zero, so reading it would move CL.
+        assert!(p.kappas.len() == 1 && p.kappas[0].iter().all(|k| *k != 0.0), "{p:?}");
+        let tv = m.default_params.theta[0] * p.eta[0].exp();
+        assert_eq!(p.individual[cl], tv, "CL is at κ = 0: {p:?}");
+    }
+}

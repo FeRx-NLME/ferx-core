@@ -536,7 +536,7 @@ fn compute_npde_npd_assigns_blocks_on_a_caller_population() {
     }
     assert!(pop.subjects.iter().all(|s| s.obs_rgroup.is_empty()), "precondition");
     let run = |p: &Population| {
-        crate::stats::npde::compute_npde_npd(&m, p, &m.default_params, 200, Some(7), None)
+        crate::stats::npde::compute_npde_npd(&m, p, &m.default_params, 200, Some(7), None, None)
             .expect("runs")
     };
     let given = run(&pop);

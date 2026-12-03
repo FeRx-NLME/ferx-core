@@ -247,6 +247,28 @@ fn dual_walk_reads_a_trough_before_its_co_timed_record() {
     assert_closed_form("dual", &label(&m, &pop, values));
 }
 
+/// #3142: the closed-form twin (`pk one_cpt_iv` + `[initial_conditions]`) lays the baseline
+/// down at the subject's first record, as NONMEM does, on `predict()` and on the dual walk
+/// `fit()` differentiates. IDs 8 / 9 start at `TIME 10`: before the fix both engines started
+/// the baseline at `t = 0`, so ID 8 read `14·e^{-1}` = 5.150 at 10 (NONMEM 14).
+#[test]
+fn closed_form_init_is_laid_down_at_the_first_record_3142() {
+    let m = parse_full_model_file(Path::new("nonmem_anchor/init_seed_tie_analytic_fit.ferx"))
+        .expect("model")
+        .model;
+    assert!(m.ode_spec.is_none() && !m.analytical_init.is_empty(), "a closed-form init model");
+    let pop = read_nonmem_csv(Path::new("nonmem_anchor/trough_tie.csv"), None, None).expect("data");
+    assert_closed_form("closed-form predict", &via_predict(&m, &pop));
+    let eta = vec![0.0; m.n_eta];
+    let mut values = Vec::new();
+    for s in &pop.subjects {
+        let obs = subject_eta_grad(&m, s, &m.default_params.theta, &eta)
+            .unwrap_or_else(|| panic!("ID {}: routed to FD, the dual walk is not exercised", s.id));
+        values.extend(obs.iter().map(|o| (s.id.clone(), o.f)));
+    }
+    assert_closed_form("closed-form dual", &label(&m, &pop, values));
+}
+
 /// The state pass behind the sdtab compartment columns and `[derived]`, read from the
 /// states (`central / V`), not from its `ipred`.
 #[test]

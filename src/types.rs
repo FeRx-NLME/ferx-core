@@ -1415,6 +1415,15 @@ impl Subject {
     /// comes first in the file still counts. A subject with endpoint records counts as having
     /// one whenever it has a reset. A leading row skipped for its missing `DV`
     /// (`W_MISSING_DV`) is read as an `MDV=1` record (#2368), so a reset after it is effective.
+    ///
+    /// Read by what a no-op reset should not change: the inner multi-start's scan, the
+    /// analytical `[derived]` states and `W_DERIVED_CMT_RESET_ANALYTICAL`, and `W_SDE_RESET`
+    /// (#3094). Engine routing stays on [`Self::has_resets`]: which engine computes a
+    /// prediction, its gradient and its cached schedule are chosen by one predicate in
+    /// `pk`, `sens/provider`, `absorption_walk`, `modified_release` and `cacheable_schedule`,
+    /// and moving one alone would split a subject's value and gradient across engines
+    /// (the results agree to rounding either way, #2081). The entry refusals of a reset on
+    /// an absorption closed form or a depot readout stay with that routing.
     pub(crate) fn has_effective_resets(&self) -> bool {
         if !self.has_resets() {
             return false;
@@ -1979,8 +1988,18 @@ pub struct Population {
 }
 
 impl Population {
+    /// Gaussian observations only. A binary, count, Markov or time-to-event record
+    /// is not one; [`Self::n_scored_records`] counts those too.
     pub fn n_obs(&self) -> usize {
         self.subjects.iter().map(|s| s.observations.len()).sum()
+    }
+
+    /// Every record the fit scores: Gaussian observations plus non-Gaussian records
+    /// (time-to-event, discrete-state, count), summed over
+    /// `Subject::n_scored_rows`. The `n` of the BIC, `FitResult::n_obs` and the
+    /// "N observations" log lines, so an endpoint-only fit no longer reports 0 (#3232).
+    pub fn n_scored_records(&self) -> usize {
+        self.subjects.iter().map(Subject::n_scored_rows).sum()
     }
 
     /// Drop per-event covariate snapshots that don't carry any
@@ -2488,11 +2507,16 @@ pub struct CovariateRow {
     /// Covariate values, parallel to [`CovariateTable::names`]. A missing value
     /// (blank / `.` / `NA` in the source) is encoded as `f64::NAN`.
     pub values: Vec<f64>,
+    /// Whether the record reached the fit: `false` when `[data_selection]`
+    /// (`ignore`, `accept`, `ignore_subjects`) removed it, or removed every dose
+    /// and observation of its subject, which drops the whole subject (#3369).
+    pub used: bool,
 }
 
 /// Echo of the declared covariate columns from the input dataset, one row per
 /// input record (including dose / EVID rows — unlike the observation-only
-/// sdtab). Produced at data-read time when a `[covariates]` block is present,
+/// sdtab), including records `[data_selection]` removed, which carry
+/// [`CovariateRow::used`] `= false`. Produced at data-read time when a `[covariates]` block is present,
 /// and attached to [`FitResult::covariate_table`]. Missing values are
 /// `f64::NAN`. Restricted to declared columns to bound memory.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq)]
@@ -4182,28 +4206,15 @@ pub enum ScalingSpec {
 }
 
 impl ScalingSpec {
-    /// Materialise the per-observation scale factors for one subject.
+    /// Materialise the scale factors of observations on `obs_cmts`, all at one
+    /// `(covariates, pk)` snapshot.
     ///
-    /// Returns a `Vec<f64>` of length `obs_cmts.len()`. The vector is the
-    /// canonical source of truth used by both the FD path
-    /// (`pk::apply_scaling`) and the AD path (threaded as a `Const` slice
-    /// into the four AD entry points). Keeping a single materialiser
-    /// avoids drift between the two — every change to the scaling
-    /// semantics is felt by both paths automatically.
-    ///
-    /// All variants are subject-static: the closure (`ExpressionScale`)
-    /// is evaluated at most once per subject. AD therefore treats the
-    /// scale as a constant w.r.t. eta. For a genuinely eta-independent
-    /// scale (`WT/70`, `TVV/1000` — covariates/thetas only) this materialised
-    /// value is the whole story. For a scale that depends on eta (e.g.
-    /// `obs_scale = V` with `V = TVV*exp(ETA_V)`, or `1000/V`) this frozen
-    /// materialisation drops `d obs_scale / d eta`, which is why the live
-    /// FOCE/FOCEI gradient does NOT take the η/θ derivative from it: since #486
-    /// the inner and outer gradients apply the exact quotient rule analytically
-    /// (`provider::apply_expression_scale[_inner]`), with FD kept only for
-    /// LTBS / TV-cov / IOV combinations. See `docs/model-file/scaling.qmd`.
-    /// (The retired-AD-era classifier `inner_optimizer::analytical_ad_unsupported`
-    /// / `ScalingSpec::breaks_ad_inner_gradient` is vestigial and routes nothing.)
+    /// Returns a `Vec<f64>` of length `obs_cmts.len()`, each entry
+    /// `scale_for_cmt`. Production does not divide by one snapshot for a whole
+    /// subject: `pk::obs_scale_divisors` evaluates each observation at its own record's
+    /// covariates and `TIME`, as NONMEM's `S2 = V` reads `V` on the current record (#3248),
+    /// and the adjoint plan divides by the same per-observation scale on the tape. See
+    /// `docs/model-file/scaling.qmd`.
     ///
     /// Invalid scale values (0, negative, NaN, inf — e.g. from a covariate
     /// that's missing, or from a `1/(TVV-x)` near a singularity) propagate
@@ -4214,51 +4225,38 @@ impl ScalingSpec {
         &self, theta: &[f64], eta: &[f64], covariates: &HashMap<String, f64>, pk: &PkParams,
         obs_cmts: &[usize],
     ) -> Vec<f64> {
-        let n = obs_cmts.len();
-        match self {
-            Self::None => vec![1.0; n],
-            Self::ScalarScale(k) => {
-                let v = if *k > 0.0 && k.is_finite() { *k } else { f64::NAN };
-                vec![v; n]
-            }
-            Self::ExpressionScale { scale_fn, .. } => {
-                let s = scale_fn(theta, eta, covariates, pk);
-                let v = if s > 0.0 && s.is_finite() { s } else { f64::NAN };
-                vec![v; n]
-            }
-            Self::PerCmt(map) => obs_cmts
-                .iter()
-                .map(|cmt| match map.get(cmt) {
-                    Some(inner) => {
-                        let s = match inner {
-                            Self::None => 1.0,
-                            Self::ScalarScale(k) => *k,
-                            Self::ExpressionScale { scale_fn, .. } => {
-                                scale_fn(theta, eta, covariates, pk)
-                            }
-                            Self::PerCmt(_) => {
-                                // Nested PerCmt is rejected at parse time;
-                                // a hand-constructed CompiledModel that
-                                // bypasses validation lands here. Return
-                                // NaN (loud failure → NaN OFV) rather than
-                                // 1.0, which would silently produce a
-                                // mis-scaled fit in release builds where
-                                // the debug_assert is stripped. (Caught by
-                                // Copilot review on PR #85.)
-                                debug_assert!(false, "nested PerCmt rejected at parse time");
-                                f64::NAN
-                            }
-                        };
-                        if s > 0.0 && s.is_finite() {
-                            s
-                        } else {
-                            f64::NAN
-                        }
-                    }
-                    // Validation in `fit()` catches this; defensive NaN.
-                    None => f64::NAN,
-                })
-                .collect(),
+        obs_cmts.iter().map(|&cmt| self.scale_for_cmt(theta, eta, covariates, pk, cmt)).collect()
+    }
+
+    /// The divisor of one observation on compartment `cmt`, at the `(covariates, pk)` snapshot
+    /// the caller evaluated for it: the single implementation behind
+    /// [`Self::build_obs_scale_array`] and `pk::obs_scale_divisors` (#3248). Invalid values
+    /// come back `NaN`, as documented there.
+    pub(crate) fn scale_for_cmt(
+        &self, theta: &[f64], eta: &[f64], covariates: &HashMap<String, f64>, pk: &PkParams,
+        cmt: usize,
+    ) -> f64 {
+        let s = match self {
+            Self::None => return 1.0,
+            Self::ScalarScale(k) => *k,
+            Self::ExpressionScale { scale_fn, .. } => scale_fn(theta, eta, covariates, pk),
+            Self::PerCmt(map) => match map.get(&cmt) {
+                // Nested PerCmt is rejected at parse time; a hand-constructed CompiledModel
+                // that bypasses validation lands here and gets NaN (loud failure → NaN OFV)
+                // rather than 1.0, which would silently mis-scale a release-build fit (PR #85).
+                Some(Self::PerCmt(_)) => {
+                    debug_assert!(false, "nested PerCmt rejected at parse time");
+                    f64::NAN
+                }
+                Some(inner) => return inner.scale_for_cmt(theta, eta, covariates, pk, cmt),
+                // Validation in `fit()` catches this; defensive NaN.
+                None => f64::NAN,
+            },
+        };
+        if s > 0.0 && s.is_finite() {
+            s
+        } else {
+            f64::NAN
         }
     }
 
@@ -4762,9 +4760,10 @@ pub enum EndpointLikelihood {
     /// `s ∈ {0..S−1}` is observed via [`ObsRecord::DiscreteState`] at irregular
     /// times, and the per-subject data term is `−Σ_m log P(Δt_m)[s_m, s_{m+1}]`
     /// with the transition-probability matrix `P(Δt) = expm(Q·Δt)` (§3.4/§8.7 of
-    /// `plans/tte-survival-markov.md`). **Time-homogeneous** (Phase 5): the
-    /// generator `Q(θ,η,cov)` is built once per subject from a baseline covariate
-    /// snapshot; a drug-driven `Q(t)` is Phase 6. Gated behind `markov`
+    /// `plans/tte-survival-markov.md`). A time-homogeneous generator `Q(θ,η,cov)`
+    /// is built once per subject from a baseline covariate snapshot; a drug-driven
+    /// one (non-empty `generator_states`) is evaluated at the ODE states along
+    /// each gap. Neither reads the record time. Gated behind `markov`
     /// (which implies `survival`).
     #[cfg(feature = "markov")]
     Ctmm {
@@ -5389,6 +5388,17 @@ pub struct CompiledModel {
     /// assignment, `Custom` otherwise (or when its uses disagree). Never
     /// `LogitProbability`. Forwarded into `FitResult`.
     pub kappa_param_types: Vec<EtaParamType>,
+    /// The sign each random effect enters its scale with (#3262), by slot: the
+    /// BSV ETAs (`eta_names`), then the kappas (`kappa_names`). `Some(1)` for
+    /// `exp(η)` or `TV + η`, `Some(-1)` for `exp(-η)`, `TV / exp(η)` or `TV - η`,
+    /// `None` when its uses disagree (`+η` in one parameter or `if` branch, `-η`
+    /// in another). Read **by use**, on the variables the scale walk takes as
+    /// the ETA's parameters (one a consuming block reads, or one nothing reads),
+    /// as the ETA's type is (`MTT = TV * exp(η)` read only as `KTR = 4 / MTT` is
+    /// `−`). Meaningful only beside a `LogNormal` or `Additive` type. The sign of
+    /// the η-free factor (`-TV * exp(η)`) is measured at fit time instead, on the
+    /// data. `omega_param_corr` and `omega_iov_param_corr` read both.
+    pub random_effect_signs: Vec<Option<i8>>,
     /// Per-theta transformation: `theta_transform[i]` describes whether theta i
     /// is used on the natural (Identity), log, or logit scale. Length == n_theta.
     pub theta_transform: Vec<ThetaTransform>,
@@ -5846,6 +5856,23 @@ impl CompiledModel {
     pub fn is_algebraic(&self) -> bool {
         self.ode_spec.is_none()
             && self.analytic_readout.as_ref().is_some_and(|ar| ar.state_names.is_empty())
+    }
+
+    /// False when the model declares no structural model at all (#3342): no
+    /// `[structural_model]` block, as in an endpoint-only binary, count, CTMM, DTMM or
+    /// TTE/RTTE model. Its [`pk_model`](Self::pk_model) is then a placeholder that must
+    /// never be dispatched on or reported. True for analytical PK, ODE and
+    /// compartment-free ([`is_algebraic`](Self::is_algebraic)) models, and for any
+    /// TTE/RTTE model that declares a structural model, whether or not its hazard reads it.
+    ///
+    /// **Derived, not stored**: the parser accepts a missing `[structural_model]` only
+    /// together with a missing `[error_model]`, which leaves an empty per-CMT
+    /// [`error_spec`](Self::error_spec), and every model with a structural model has a
+    /// non-empty one.
+    pub fn has_structural_model(&self) -> bool {
+        self.ode_spec.is_some()
+            || self.is_algebraic()
+            || !matches!(&self.error_spec, ErrorSpec::PerCmt(m) if m.is_empty())
     }
 
     /// The model that should actually serve `subject`'s predictions / sensitivities.
@@ -7034,7 +7061,9 @@ pub struct SubjectResult {
     /// for those marginals (not `bayes`, a mixture, or SAEM/IMP readouts of another objective).
     pub ofv_contribution: f64,
     pub cens: Vec<i8>,
-    /// Number of observations for this subject (MDV=0 rows).
+    /// Number of Gaussian observations for this subject (MDV=0 rows). Unlike
+    /// [`FitResult::n_obs`], a binary, count, Markov or time-to-event record is not counted,
+    /// so these do not sum to it for a fit with such records (#3232).
     pub n_obs: usize,
     /// Posterior class-membership probabilities `PMIX_ik` for a `[mixture]` model
     /// (length = number of classes `K`); `None` for non-mixture fits. Formed from
@@ -7691,7 +7720,8 @@ pub enum WarningCode {
     HighCorrelation,
     /// Dataset-quality issue (missing DV, ADDL/II, non-positive DV, …).
     DataQuality,
-    /// Omega structure caveat (mixed lognormal / additive block).
+    /// Omega structure caveat (a block pairing ETAs with no closed-form
+    /// parameter-scale correlation, reported at the eta level).
     OmegaStructure,
     /// A gradient / sampler fallback was taken (e.g. HMC → Metropolis-Hastings).
     GradientFallback,
@@ -7761,6 +7791,14 @@ pub enum WarningCode {
     /// host has no native code for it (`W_ODE_RHS_NOT_NATIVE`), #2681. The results are
     /// unchanged; the fit is slower.
     OdeRhsRoute,
+    /// The near-singular-Ω probe (#3366): the fit converged with an estimated Ω
+    /// correlation at `|ρ| ≥ 0.99`, so ferx refit once from its own θ̂/σ̂ with the initial
+    /// Ω. `W_LOWER_OPTIMUM_FOUND` (Critical): the refit reached an OFV (penalized objective
+    /// under a covariate-NN penalty) more than 0.5 lower, so the reported estimates — left
+    /// unchanged — are a local optimum; the refit's estimates are in the message and, as
+    /// JSON, in the entry's `details.refit`. `W_LOWER_OPTIMUM_NOT_FOUND` (Info): the refit
+    /// did not land that much lower, or failed.
+    LowerOptimumProbe,
     /// Unrecognised message — fallback bucket.
     General,
 }
@@ -7809,6 +7847,7 @@ impl WarningCode {
             WarningCode::UncertaintyDrawsSkipped => "uncertainty_draws_skipped",
             WarningCode::DegenerateClearanceOrVolume => "degenerate_clearance_or_volume",
             WarningCode::OdeRhsRoute => "ode_rhs_route",
+            WarningCode::LowerOptimumProbe => "lower_optimum_probe",
             WarningCode::General => "general",
         }
     }
@@ -7994,6 +8033,16 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // consumer branching on `convergence` would read the opposite of what
         // happened.
         (WarningSeverity::Warning, WarningCode::StalledAtInit)
+    } else if lower.starts_with("w_lower_optimum_found") {
+        // #3366: a refit from the final θ̂/σ̂ with the initial Ω found a lower OFV. A token
+        // arm ahead of the prose ones: the message names omega, a correlation and "local
+        // optimum", which prose arms could claim. Critical, so the fit's status reads
+        // `converged_with_issues`; `converged` itself is not touched.
+        (WarningSeverity::Critical, WarningCode::LowerOptimumProbe)
+    } else if lower.starts_with("w_lower_optimum_not_found") {
+        // #3366: the same probe ran and found nothing lower (or its refit failed, whose
+        // interpolated error text is why this is a token arm ahead of the prose ones).
+        (WarningSeverity::Info, WarningCode::LowerOptimumProbe)
     } else if lower.contains("w_ebe_start_dependent") {
         // #833: the inner loop has more than one mode at the final estimates. Matched
         // on its `W_` token and placed with the other token arms: the message quotes
@@ -8336,7 +8385,16 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         || lower.contains("lagtime evaluates")
     {
         (WarningSeverity::Warning, WarningCode::DataQuality)
-    } else if lower.contains("mixed lognormal") || lower.contains("mixed log-normal") {
+    } else if lower.contains("not both log-normal")
+        // An ETA with no single sign (#3262).
+        || lower.contains("enters with both signs")
+        || lower.contains("enter with both signs")
+        // A log-normal parameter whose η-free factor changes sign (#3274 r1 finding 4).
+        || lower.contains("no single parameter sign")
+        // The pre-#3249 wording, still in warnings saved by earlier fits.
+        || lower.contains("mixed lognormal")
+        || lower.contains("mixed log-normal")
+    {
         (WarningSeverity::Warning, WarningCode::OmegaStructure)
     } else if lower.contains("hmc is unavailable") {
         // "falls back to" intentionally removed: no emitted message uses that exact
@@ -8677,6 +8735,8 @@ pub struct FitResult {
     /// default.
     pub sigma_init_as_sd: Vec<bool>,
     pub subjects: Vec<SubjectResult>,
+    /// Every record the fit scored, Gaussian and non-Gaussian alike
+    /// ([`Population::n_scored_records`]): the `n` of the BIC (#3232).
     pub n_obs: usize,
     pub n_subjects: usize,
     pub n_parameters: usize,
@@ -8699,11 +8759,18 @@ pub struct FitResult {
     pub sir_ess: Option<f64>,
     /// Resampled packed parameter vectors retained from the SIR step, available
     /// when `FitOptions.sir_keep_samples = true`. Each `Vec<f64>` is a draw in
-    /// the packed parameter space — same layout as `pack_params`:
-    /// `[log-theta, Cholesky-omega, log-sigma]`, with the IOV Cholesky block
-    /// appended when the model has kappa declarations.
+    /// the packed parameter space — same layout as `pack_params`; column `k` is
+    /// described by `sir_resamples_columns[k]`.
     /// Consumed by `simulate_with_uncertainty()` with `UncertaintyMethod::Sir`.
     pub sir_resamples_packed: Option<Vec<Vec<f64>>>,
+    /// One descriptor per column of `sir_resamples_packed` — name, block and
+    /// packing kind, in pack order (#1863) — so a reader can back-transform each
+    /// column with [`PackingKind::unpack`](crate::estimation::parameterization::PackingKind::unpack)
+    /// instead of rebuilding the packing rule from the model file. Set whenever
+    /// `sir_resamples_packed` is by a SIR run; `None` in `.fitrx` bundles written
+    /// before #1863.
+    #[serde(default)]
+    pub sir_resamples_columns: Option<Vec<crate::estimation::parameterization::PackedColumn>>,
     /// Importance-sampling marginal log-likelihood result. `Some` when an
     /// `Imp` stage ran in the method chain (`method = [..., imp]`). The
     /// `−2 log L_IS` value is lower-bias than the FOCE/Laplace `ofv` for
@@ -8973,8 +9040,19 @@ pub struct FitResult {
     /// Per-theta transformation (Identity / Log / Logit), parallel to `theta`.
     /// Tells the R layer whether a theta must be back-transformed before display.
     pub theta_transform: Vec<ThetaTransform>,
+    /// Declared lower bound of each θ, parallel to `theta` (`-inf` when
+    /// unbounded). Empty when unknown (a hand-built result or older JSON).
+    /// Decides whether an additive ETA's OMEGA row may show a CV% (#3236).
+    #[serde(default)]
+    pub theta_lower: Vec<f64>,
     /// Per-sigma type (Proportional / Additive), parallel to `sigma`.
     pub sigma_types: Vec<SigmaType>,
+    /// Per-sigma: `true` for an SD on the log scale under log-transform-both-sides
+    /// (an additive σ, a `log_combined` PROP), parallel to `sigma`. Its CV% is
+    /// `√(exp(σ²) − 1)·100`, not `σ·100` (#3236). Empty when unknown (a hand-built
+    /// result or older JSON), read as natural scale.
+    #[serde(default)]
+    pub sigma_log_scale: Vec<bool>,
     /// Eigenvalues of the correlation matrix of free (non-fixed) parameters,
     /// sorted descending. `None` when the covariance step was not run, failed,
     /// or fewer than two free parameters exist.
@@ -8990,13 +9068,27 @@ pub struct FitResult {
     /// have the matrix's dimension.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cov_fixed: Vec<bool>,
-    /// Whether each BSV eta is lognormally parameterised (`true`) or
-    /// additive/unknown (`false`). Parallel to `eta_names` / omega diagonal.
+    /// Whether each BSV eta has a single-θ log mu-reference (`TVCL * exp(ETA)`,
+    /// `true`). Parallel to `eta_names` / omega diagonal. This is not the
+    /// ETA's type: a log-normal ETA with a covariate-scaled or log-θ typical
+    /// value, in a conditional, or sharing its `exp` with another random
+    /// effect is `false` here (#3256); the OMEGA rows' type is
+    /// [`EtaParamInfo::param_type`].
     pub eta_log_transformed: Vec<bool>,
-    /// Parameter-level correlation matrix for BSV omega.  Entry `[i,j]` uses
-    /// the lognormal formula `(exp(ω_ij)−1)/√((exp(ω_ii)−1)(exp(ω_jj)−1))`
-    /// when both etas are lognormal, otherwise falls back to
-    /// `ω_ij/√(ω_ii·ω_jj)`.  `None` when omega is diagonal (no off-diagonals).
+    /// Parameter-level correlation matrix for BSV omega, chosen from each
+    /// ETA's type (#3256): the correlation of the `exp(±η)` (or `±η`) factors,
+    /// with `c_ij = s_i·s_j·ω_ij` and `s` each ETA's sign
+    /// ([`CompiledModel::random_effect_signs`], #3262), for log-normal ×
+    /// log-normal `(exp(c_ij)−1)/√((exp(ω_ii)−1)(exp(ω_jj)−1))`, log-normal(i)
+    /// × additive(j) `c_ij/√(ω_jj(exp(ω_ii)−1))` and additive × additive
+    /// `c_ij/√(ω_ii·ω_jj)`, each times `a_i·a_j`, the signs of the log-normal
+    /// members' parameter values on the data (`a = 1` for an additive one).
+    /// Eta-level `ω_ij/√(ω_ii·ω_jj)`, with a warning, for any other pair, an
+    /// ETA that enters with both signs, or a log-normal ETA with no single
+    /// parameter sign on the data (across its parameters, subjects, records and
+    /// mixture classes, or with a parameter that is not evaluated).
+    /// `None` when omega is diagonal (no
+    /// off-diagonals).
     #[serde(with = "crate::serde_nalgebra::option_dmatrix")]
     pub omega_param_corr: Option<DMatrix<f64>>,
     /// Parameter-level correlation matrix for IOV block kappa, analogous to
@@ -9146,10 +9238,10 @@ pub struct FitResult {
     pub eval_budget_spent: bool,
     /// Whether no stage of the run estimated: it scored the given values by request
     /// (#2799). That is `maxiter = 0` on an estimator that reads it as NONMEM's
-    /// `MAXEVAL=0` (FOCE, FOCEI, Laplace/AGQ, pure Gauss–Newton, profiled and mixture fits),
-    /// or a standalone `imp_eval_only` / `agq_eval_only` chain. Not `maxiter = 0` alone:
-    /// SAEM, IMP, IMPMAP, Bayes, VI and the Gauss–Newton hybrid's polish search
-    /// regardless of it. Read by [`Self::status`].
+    /// `MAXEVAL=0` (FOCE, FOCEI, Laplace/AGQ, Gauss–Newton and the Gauss–Newton hybrid,
+    /// profiled and mixture fits), or a standalone `imp_eval_only` / `agq_eval_only` chain.
+    /// Not `maxiter = 0` alone: SAEM, IMP, IMPMAP, Bayes and VI search regardless of it.
+    /// Read by [`Self::status`].
     #[serde(default)]
     pub evaluation_only: bool,
     // ── Run settings (for runlog / reproducibility) ──────────────────────────
@@ -9226,10 +9318,15 @@ pub struct FitResult {
     /// reproducible from this field alone. `None` when NPDE did not run
     /// (`npde_nsim = 0`).
     pub npde_seed: Option<u64>,
+    /// The propensity-score match method the NPDE/NPD reference ran under
+    /// (`[fit_options] npde_match`, #3388). `None` when NPDE did not run or ran
+    /// unmatched, so with [`FitResult::npde_seed`] the scores are reproducible from the
+    /// result alone.
+    pub npde_match: Option<crate::propensity_match::MatchMethod>,
     /// LOQ censoring handling method: "drop" (treat CENS rows as ordinary) or
     /// "m3" (M3 likelihood for censored observations).
     pub bloq_method: String,
-    /// Maximum number of outer optimizer iterations allowed.
+    /// The [`FitOptions::outer_maxiter`] the fit ran with.
     pub outer_maxiter: usize,
     /// Gradient-norm convergence tolerance for the outer optimizer.
     pub outer_gtol: f64,
@@ -9472,7 +9569,10 @@ impl FitResult {
     /// Bump on any breaking change to the JSON shape (renamed/removed fields,
     /// changed nesting). Additive fields do not require a bump. Agent/tool
     /// consumers pin on this via the top-level `schema_version` key.
-    pub const JSON_SCHEMA_VERSION: u32 = 1;
+    /// [`Self::from_json_str`] refuses any other version.
+    ///
+    /// 2 (#3369): `covariate_table` rows gained the required `used` flag.
+    pub const JSON_SCHEMA_VERSION: u32 = 2;
 
     /// Serialize this fit to a complete, agent-friendly `serde_json::Value`,
     /// with a top-level `schema_version` key injected alongside every field.
@@ -9508,10 +9608,26 @@ impl FitResult {
     /// `NaN` (an `Option<f64>` reads it as `None`). A plain
     /// `serde_json::from_str::<FitResult>` refuses such a file — any fit whose
     /// diagnostics came out undefined, e.g. `dw_statistic` when no subject has
-    /// two IWRES values. The `schema_version` and `status` keys are ignored (the status is
+    /// two IWRES values. A missing `schema_version`, or one other than [`Self::JSON_SCHEMA_VERSION`], is
+    /// refused (there is no migration: refit); the `status` key is ignored (the status is
     /// recomputed from the fields by [`Self::status`]).
     pub fn from_json_str(text: &str) -> Result<FitResult, serde_json::Error> {
         let value: serde_json::Value = serde_json::from_str(text)?;
+        match value.get("schema_version") {
+            Some(v) if *v == Self::JSON_SCHEMA_VERSION => {}
+            Some(v) => {
+                return Err(serde::de::Error::custom(format!(
+                    "unsupported fit JSON schema_version {v}; expected {} (refit to read it)",
+                    Self::JSON_SCHEMA_VERSION
+                )));
+            }
+            None => {
+                return Err(serde::de::Error::custom(format!(
+                    "fit JSON has no schema_version; expected {} (refit to read it)",
+                    Self::JSON_SCHEMA_VERSION
+                )));
+            }
+        }
         serde::Deserialize::deserialize(crate::io::serde_nan::NullAsNan(value))
     }
 }
@@ -9637,6 +9753,11 @@ pub struct FitOptions {
     /// produces the reported fit (covariance, diagnostics, OFV). Leave empty
     /// to run a single stage using `method`.
     pub methods: Vec<EstimationMethod>,
+    /// The outer optimizer's budget (`maxiter`). On the NLopt optimizers it caps objective
+    /// evaluations: `outer_maxiter × (n + 1)`, plus `40 × (n + 1)` for BOBYQA, where `n` is the
+    /// packed parameter count (FIXed ones and every Ω-block entry included; a fit with a
+    /// `profile`d block counts only its free set). On `trust_region`, Gauss–Newton and the
+    /// built-in `Optimizer::Bfgs` / `Lbfgs` it caps iterations (#1430). `0` is evaluation-only.
     pub outer_maxiter: usize,
     pub outer_gtol: f64,
     /// Relative **step** tolerance for the derivative-free outer optimizer
@@ -10473,6 +10594,12 @@ pub struct FitOptions {
     pub npde_nsim: usize,
     /// RNG seed for the NPDE/NPD simulation; `None` uses a fixed default.
     pub npde_seed: Option<u64>,
+    /// Propensity-score matching of the NPDE/NPD reference distribution's η to the
+    /// subjects' posthoc η (`[fit_options] npde_match = optimal | nearest | rank`,
+    /// #3388), as `SimulateOptions::match_method` does for the VPC. `None` (default)
+    /// draws each subject's η independently. Applies to the Gaussian NPDE/NPD/EPRED/PWRES,
+    /// not the time-to-event NPDE.
+    pub npde_match: Option<crate::propensity_match::MatchMethod>,
     /// Maximum Steihaug CG iterations (trust-region only). `None` (default):
     /// `ceil(sqrt(n_params)).clamp(5, n_params)`; `Some(50)` recovers the old fixed budget.
     pub steihaug_max_iters: Option<usize>,
@@ -10702,6 +10829,7 @@ impl Default for FitOptions {
             bloq_method: None,
             npde_nsim: 0,
             npde_seed: None,
+            npde_match: None,
             steihaug_max_iters: None,
             mu_referencing: true,
             threads: None,
@@ -11170,7 +11298,8 @@ pub enum HessianAnchor {
 
 impl EstimationMethod {
     /// Whether this estimator reads `outer_maxiter = 0` as NONMEM `MAXEVAL=0` (FOCE, FOCEI,
-    /// Laplace, pure Gauss–Newton). The one list behind [`FitOptions::evaluation_only_run`]
+    /// Laplace, Gauss–Newton and the GN hybrid, whose FOCEI polish is skipped at
+    /// `maxiter = 0`, #3261). The one list behind [`FitOptions::evaluation_only_run`]
     /// and `api::validation::outer_search_runs` (#2865). An allow-list: a new estimator
     /// counts as searching until added.
     pub(crate) fn evaluates_at_maxiter_zero(self) -> bool {
@@ -11179,6 +11308,7 @@ impl EstimationMethod {
             EstimationMethod::Foce
                 | EstimationMethod::FoceI
                 | EstimationMethod::FoceGn
+                | EstimationMethod::FoceGnHybrid
                 | EstimationMethod::Laplace
         )
     }
@@ -11755,6 +11885,7 @@ pub fn framework_keys() -> &'static [&'static str] {
         "bloq",
         "npde_nsim",
         "npde_seed",
+        "npde_match",
         "mu_referencing",
         "threads",
         "n_starts",

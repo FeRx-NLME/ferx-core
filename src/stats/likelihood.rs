@@ -30,6 +30,15 @@ pub(crate) fn m3_logcdf(limit: f64, f: f64, sd: f64, cens: i8) -> f64 {
 ///   - `(y_j - f_j)² / V_j + log(V_j)` for quantified observations, or
 ///   - `-2·log Φ((LLOQ_j - f_j)/√V_j)` for M3 left-censored rows (CENS=1), or
 ///   - `-2·log Φ((f_j - ULOQ_j)/√V_j)` for M3 right-censored rows (CENS=-1).
+///
+/// # No validation
+///
+/// This and the other public `individual_nll*` entries are hot-path kernels: they check
+/// neither the model nor the data. A model `fit()` would refuse (a survival hazard that
+/// reads a time-varying covariate, #741, or a `TIME`-dependent disposition under a
+/// drug-driven CTMM generator, #1918) is scored here silently. Run
+/// [`crate::api::check_model_data`] once, and stop on its first error, before calling these
+/// (#1926).
 pub fn individual_nll(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], omega: &OmegaMatrix,
     sigma_values: &[f64],
@@ -41,7 +50,7 @@ pub fn individual_nll(
 }
 
 /// [`individual_nll`] with a caller-owned scratch buffer (SAEM MH hot path: one
-/// buffer reused across all proposed `eta`s).
+/// buffer reused across all proposed `eta`s). Validates nothing; see [`individual_nll`].
 pub fn individual_nll_into(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], omega: &OmegaMatrix,
     sigma_values: &[f64], scratch: &mut pk::EventPkParams,
@@ -621,7 +630,8 @@ pub(crate) fn iov_refuses_frem(model: &CompiledModel, subject: &Subject) -> bool
 /// Hot-path variant taking a pre-built [`pk::event_driven::EventSchedule`] (built once
 /// per `find_ebe` call). `residual_correlations` carries the **live** `block_sigma`
 /// off-diagonals as `sigma_values` carries live σ (#847): FOCE/FOCEI pass the current
-/// ρ; estimators holding ρ fixed pass `&model.residual_correlations`.
+/// ρ; estimators holding ρ fixed pass `&model.residual_correlations`. Validates nothing;
+/// see [`individual_nll`].
 pub fn individual_nll_into_with_schedule(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], omega: &OmegaMatrix,
     sigma_values: &[f64], residual_correlations: &[ResidualCorrelation],
@@ -3594,6 +3604,17 @@ pub fn iov_occasion_groups(subject: &Subject) -> Vec<(u32, Vec<usize>)> {
     groups
 }
 
+/// Whether `subject` has a record of a kind [`iov_occasion_groups`] reads: a Gaussian
+/// observation, a dose, a pk-only row or a reset. Read from those kinds' *times*, so it
+/// holds for an unlabelled subject too (whose `*_occasions` are empty). A new
+/// occasion-carrying record kind added there must be added here.
+pub(crate) fn has_iov_group_record(subject: &Subject) -> bool {
+    !subject.obs_times.is_empty()
+        || !subject.doses.is_empty()
+        || !subject.pk_only_times.is_empty()
+        || !subject.reset_times.is_empty()
+}
+
 /// Whether any scored observation can read each [`iov_occasion_groups`] entry's κ
 /// (#1911). A group owning an observation is informed. Otherwise, with
 /// `carries_state = false` (`$PRED`-style) it never is; else it is informed when some
@@ -3694,6 +3715,7 @@ pub(crate) fn build_block_diag_omega(
 /// Predictions come from [`pk::predict_iov`], which carries amounts continuously
 /// across occasions, so an earlier dose decays with the later occasion's clearance as
 /// in NONMEM (#104). The FD Jacobian and `foce_subject_nll_iov` use the same prediction.
+/// Validates nothing; see [`individual_nll`].
 pub fn individual_nll_iov(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], kappas: &[Vec<f64>],
     omega: &OmegaMatrix, omega_iov: Option<&OmegaMatrix>, sigma_values: &[f64],
@@ -4663,7 +4685,8 @@ mod tests {
     }
 
     /// #1153 review r1 #1: `iov_group_informed_for` lets a reset inform its group only on an
-    /// ODE model with an `init(...)`. A closed-form model's reset reads no parameters and an
+    /// ODE model with an `init(...)`. A closed-form model's reset reads no κ (its
+    /// `[initial_conditions]` re-seed is the BSV-only `t = 0` amount, #3140) and an
     /// init-free ODE model's reset zeros the state, so κ of a reset-only occasion moves no
     /// prediction there and must stay out of the κ shrinkage.
     #[test]

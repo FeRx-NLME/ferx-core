@@ -1033,6 +1033,7 @@ mod tests {
         bare.sir_ci_kappa = None;
         bare.sir_ess = None;
         bare.sir_resamples_packed = None;
+        bare.sir_resamples_columns = None;
         bare.sir_seed = None;
         bare
     }

@@ -239,6 +239,39 @@ fn monitor_signal_reads_the_scaled_readout() {
     }
 }
 
+/// #3248: with a time-varying covariate on `V`, the monitor's `obs_scale = V` divisor is the
+/// one an observation row on the decision's record divides by, not the baseline's. `V ∝ WT`,
+/// WT 70 → 90 from the observation at t = 4, and a decision at t = 4. The degenerate oracle
+/// (no NONMEM spelling of feedback dosing, #391): a holding controller's rows equal
+/// `simulate()`'s, its signal equals the Form C twin `y = central / V` (which has always read
+/// the record's V), and the signal at t = 4 equals the trajectory row at t = 4.
+///
+/// Regression: put the monitor divisor back on `(&subject.covariates, 0.0)` and the signal
+/// at t = 4 reads V(70): 90/70 of the row it should equal, while the rows stay green.
+#[test]
+fn monitor_signal_reads_the_records_divisor_under_a_time_varying_v() {
+    let v = "TVV * WT / 70";
+    let pop = population([1; 4], true);
+    for mode in [ObserveMode::Ipred, ObserveMode::Dv] {
+        let label = format!("{mode:?} monitor");
+        let m = model("  obs_scale = V", v, ADD);
+        let a = run_hold(&m, &pop, mode);
+        let reference = simulate_with_seed(&m, &pop, &m.default_params, 1, 7).expect("sim");
+        let want: Vec<f64> = reference.iter().map(|r| r.ipred).collect();
+        let w = worst_rel(&ipreds(&a), &want, &label);
+        assert!(w <= TOL, "{label}: adaptive ipred vs simulate() {w:e}");
+        let c = run_hold(&model("  y = central / V", v, ADD), &pop, mode);
+        let w = worst_rel(&signals(&a), &signals(&c), &label);
+        assert!(w <= TOL, "{label}: Form A signal vs Form C twin {w:e}");
+        if mode == ObserveMode::Ipred {
+            // Non-degenerate: the row at t = 4 reads WT = 90, so the baseline V is 70/90 of it.
+            let row = ipreds(&a)[1];
+            let s = signals(&a)[0];
+            assert!((s - row).abs() <= TOL * row, "{label}: signal {s} at t=4 != row {row}");
+        }
+    }
+}
+
 /// An `observe` expression names its own signal and is not divided again: under
 /// `obs_scale = V`, `observe = central / V` is the concentration, not concentration / V.
 /// This is the other side of the monitor gate above — the divisor applies to the

@@ -63,11 +63,14 @@ name from quietly reading as zero and collapsing the formula.
 | `pnorm()` (normal CDF Φ) | `P = pnorm(TVL + ETA_P)` |
 | `min(a, b)`, `max(a, b)` | `max(TVCL * WT / 70, 0.1)` |
 | `clamp(x, lo, hi)` | `clamp(ACR20, 0.01, 0.99)` |
+| `boxcox(η, λ)`, `tdist(η, ν)`, `johndraper(η, λ)` | `TVCL * exp(boxcox(ETA_CL, LAMBDA))` — see [Random-effect shapes](eta-shape.qmd) |
 | `present(x)` (condition only) | `if (present(WT)) (WT/70)^0.75 else 1.0` |
 | Parentheses | `TVCL * (WT/70)^0.75` |
 | Comparisons (in `if` conditions) | `WT > 70`, `SEX == 1`, `AGE != 0` |
 | Logical (in `if` conditions) | `&&` (and), `\|\|` (or), `!` (not) |
 | Inline conditional | `if (SEX == 1) TVCL * 1.5 else TVCL` |
+
+### Arguments of `min`, `max` and `clamp`
 
 `min` / `max` take **exactly two** arguments and desugar to the inline
 conditional (`max(a, b)` → `if (a >= b) a else b`), so they differentiate and
@@ -85,13 +88,17 @@ arity is a parse error, and literal bounds the wrong way round
 every `x`; bounds that are not both literals are not checked
 ([#1092](https://github.com/FeRx-NLME/ferx-core/issues/1092)).
 
+### Unknown functions
+
 The table above is the **complete** list. Calling anything else is a parse error
 naming the call and listing what is available:
 
 ```
 unknown function `sinh`. Supported: exp, log, ln, sqrt, abs, floor, ceil, round,
 logit, inv_logit, expit, tanh, softplus, sin, cos, pnorm, min(a, b), max(a, b),
-clamp(x, lo, hi), present(x) (conditions only)
+clamp(x, lo, hi),
+boxcox(eta, lambda), tdist(eta, nu), johndraper(eta, lambda),
+present(x) (conditions only)
 ```
 
 Before ferx 0.5 an unrecognised name was silently the **identity**, so
@@ -479,14 +486,12 @@ the same `TIME` event clock drives ODE right-hand sides
 (`tests/time_origin.rs::ode_time_builtin_*`) and `[derived]` columns
 (`tests/derived_output.rs::derived_time_builtin_echoes_per_observation_time`).
 
-One exception, refused rather than approximated: a parameter that reads `TIME` and is
-integrated by an **ODE-accumulated (drug-driven) hazard** — the `[odes]` RHS or an
-`init(...)` seed of a joint PK-TTE model. The hazard pass takes a single `$PK` snapshot at
-`TIME = 0`, so that parameter would be frozen there while the predictions above read it at
-every record. `fit()` rejects the model naming the parameter
-([#1853](https://github.com/FeRx-NLME/ferx-core/issues/1853)); see
+The same event clock drives the hazard pass of an **ODE-accumulated (drug-driven) hazard**:
+a parameter that reads `TIME` and is integrated by the `[odes]` RHS or an `init(...)` seed of a
+joint PK-TTE model is read at every record there too
+([#1920](https://github.com/FeRx-NLME/ferx-core/issues/1920)); see
 [TTE models](../estimation/tte.qmd#time-dependent-disposition). A `TIME`-reading dose
-quantity (`MTT`, `ALAG1`, …) is read at its own dose record and is unaffected.
+quantity (`MTT`, `ALAG1`, …) is read at its own dose record.
 
 #### Analytic gradient & SE check against NONMEM (#486)
 
@@ -523,7 +528,7 @@ switch and 1-cpt oral), `iov_time_builtin_provider_matches_fd_of_predict_iov`
 `ode_time_builtin_provider_matches_fd_of_production` (non-IOV ODE), and
 `ode_iov_time_builtin_provider_matches_fd_of_predict_iov` (ODE IOV) — including in
 combination with an η-dependent `ExpressionScale` obs_scale (the event-driven walk
-now applies the subject-static scale quotient post-walk). A direct
+now applies the scale quotient post-walk, per observation since #3248). A direct
 `pk(...=TIME)` structural mapping is served analytically too: the parser desugars
 the mapped slot into a hidden individual parameter (`__ferx_pktime_*`), so it is
 exactly the explicit `[individual_parameters]` form and rides the same per-event
@@ -586,12 +591,20 @@ What follows from the removal:
 - **Seeded stochastic methods** (`saem`, `imp`, `impmap`, `bayes`, `vi`) and simulation draw a
   different stream, since it follows the η count.
 
-A placeholder **stays** when anything but those four blocks reads it: `iiv_on_ruv = NAME`, a
-`[mixture]` per-class override, an endpoint block (`[binary_model]`, `[event_model]`, …),
-`frem_predictions`, or a second line of `[parameters]` that mentions it; a zero-`FIX` `kappa` is
-not an `omega` and stays too. None is removed when that would leave the model with no η, since
-`saem`, `imp`, `impmap` and `bayes` refuse a model without one. A placeholder that stays behaves
-as below.
+A zero-`FIX` `kappa` (or an all-zero `FIX` `block_kappa`) goes the same way (#3201): NONMEM holds
+a zero-`FIX` IOV block at 0 too, and a κ is carried once per occasion, so it costs more than an η.
+An η read by an endpoint block (`[binary_model]`, `[event_model]`, `[count_model]`,
+`[markov_model]`, unnamed or named) is removed too: those blocks read it as a plain value. Only
+their expressions are rewritten; a key's metadata (`family = exponential`, `states = [...]`) is
+left as written, whatever word it spells.
+
+A placeholder **stays** when anything else reads it: `iiv_on_ruv = NAME`, a `[mixture]` per-class
+override, `frem_predictions`, `[eta_shape]`, a second line of `[parameters]` that mentions it, or
+a `prior(...)` on its own line (refused, as a prior on any fixed parameter is).
+No η is removed when that would leave the model with no η, since `saem`, `imp`, `impmap` and
+`bayes` refuse a model without one, and no κ when that would leave the model with no κ. (A nested
+`level` whose only κ goes is left with none, which is allowed.) A placeholder that stays behaves as
+below.
 
 In a **simulation** (`simulate`, VPC, `simulate_adaptive`, the NPDE reference distribution) a zero
 `omega` or `kappa` that stays draws exactly `ETA_CL = 0` for every subject, as NONMEM's
@@ -880,8 +893,10 @@ against a true 30.1 / 36.2 / 44.8 at `λ = −1 / +0.5 / +1`). Do not start or f
 `LAMBDA` at exactly 0: the transform is then `0 / 0`, which ferx evaluates as
 0, so `ETAT` carries no variability at all rather than tending to `ETA_V`.
 Start it slightly away from zero, e.g. 0.01 — the initial λ Pharmpy's
-`transform_etas_boxcox` declares (bounds −3 to 3). A built-in
-`boxcox()` that handles `λ = 0` and reports the spread is planned (#1716).
+`transform_etas_boxcox` declares (bounds −3 to 3) — or use the built-in
+`boxcox(ETA_V, LAMBDA)`, which is exact through `λ = 0` (see
+[Random-effect shapes](eta-shape.qmd), #1716). It is labelled custom too, until
+a shape-aware spread is reported.
 
 ### An ETA that enters its scale twice
 
@@ -933,14 +948,23 @@ the CLI and `format_summary()` never print them:
 | Option | Adds |
 |---|---|
 | `type_tag` | `[log-normal]`, `[additive]`, `[logit]` or `[custom]` after the name |
-| `typical_value_spread` | inside the note, for an ETA linked to a θ (`TVV + ETA_V`, `inv_logit(TH + ETA)`): an additive ETA's `CV% = … at TVV = …` (its SD over the θ), and a logit ETA's `+/-1 SD = [lo, hi]` on the probability scale |
+| `typical_value_spread` | inside the note, for an ETA linked to a θ (`TVV + ETA_V`, `inv_logit(TH + ETA)`): an additive ETA's `CV% = … at TVV = …` (its SD over the θ, for a positive θ declared non-negative only), and a logit ETA's `+/-1 SD = [lo, hi]` on the probability scale |
 | `init_as_sd` | `[initial specified as SD]` after an ETA declared `omega NAME ~ X (sd)` |
+
+A CV% is a relative spread, so it is shown only for a θ that is a positive
+quantity: an estimate above 0 whose lower bound is 0 or more, as in
+`theta TVCL(5, 0.01, 100)`. A θ whose lower bound lets it go negative, such as
+`theta TVE0(0, -50, 50)` in `E0 = TVE0 + ETA_E0`, is a location (an intercept or
+an offset); its CV% would grow without limit as the estimate nears 0, so its row
+shows the SD alone. This is the same rule the optimizer uses to decide which θs
+are sign-constrained. When the bounds are unknown (a result built by hand, or
+a `.fitrx` saved before the bound was recorded), an estimate above 0 alone decides.
 
 The ±1 SD range is centred on the θ on the logit scale: the θ itself, or
 `logit(θ)` when the θ's transform is `LogitProbability` (it is a probability).
 The spread goes wherever the note goes, so a failed covariance step drops it
-too. The view's `eta_linked_thetas` carries each ETA's θ name, estimate and
-transform, resolved by name like the types. An ETA whose uses link different θs
+too. The view's `eta_linked_thetas` carries each ETA's θ name, estimate,
+transform and lower bound, resolved by name like the types. An ETA whose uses link different θs
 has none.
 
 ## Covariate Detection
