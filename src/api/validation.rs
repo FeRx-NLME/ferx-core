@@ -294,7 +294,7 @@ pub(crate) fn model_source_diagnostic(e: crate::io::model_source::ModelSourceErr
     match e {
         ModelSourceError::Read(m) => Diagnostic::error("E_MODEL_READ", m),
         ModelSourceError::Hash(m) => crate::entry_refusals::fit_input_changed_diag(m),
-        ModelSourceError::Parse(m) => parse_error_to_diagnostic(&m),
+        ModelSourceError::Parse { raw, .. } => parse_error_to_diagnostic(&raw),
     }
 }
 
@@ -1066,6 +1066,20 @@ pub(crate) fn reader_warning_suppressed(
         return !cmt_defaulting_is_ambiguous(model, options);
     }
     model.is_algebraic() && warning.starts_with("W_NO_DOSES")
+}
+
+/// The data reader's warnings on `population` that `fit()` reports: those
+/// [`reader_warning_suppressed`] does not withhold. A fit's `warnings` carry them, and
+/// so does a refused fit's error (#3209).
+pub(crate) fn reported_reader_warnings(
+    model: &CompiledModel, options: &FitOptions, population: &Population,
+) -> Vec<String> {
+    population
+        .warnings
+        .iter()
+        .filter(|w| !reader_warning_suppressed(model, options, w))
+        .cloned()
+        .collect()
 }
 
 /// Whether this model reads a row's `CMT` for anything, so that a `CMT` the reader
@@ -8209,12 +8223,8 @@ pub fn validate_model_file_with(
                 // Through the shared filter, or the two would disagree on exactly the
                 // warnings `fit()` suppresses — which is the agreement this block exists
                 // to keep.
-                for w in population
-                    .warnings
-                    .iter()
-                    .filter(|w| !reader_warning_suppressed(&parsed.model, &parsed.fit_options, w))
-                {
-                    diags.push(Diagnostic::warning(reader_warning_code(w), w.clone()));
+                for w in reported_reader_warnings(&parsed.model, &parsed.fit_options, &population) {
+                    diags.push(Diagnostic::warning(reader_warning_code(&w), w.clone()));
                 }
                 let binding = bind_for_check(&mut parsed, &model_text, &mut population);
                 if let Err(d) = binding {

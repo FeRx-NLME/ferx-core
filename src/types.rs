@@ -9318,10 +9318,15 @@ pub struct FitResult {
     /// reproducible from this field alone. `None` when NPDE did not run
     /// (`npde_nsim = 0`).
     pub npde_seed: Option<u64>,
+    /// The propensity-score match method the NPDE/NPD reference ran under
+    /// (`[fit_options] npde_match`, #3388). `None` when NPDE did not run or ran
+    /// unmatched, so with [`FitResult::npde_seed`] the scores are reproducible from the
+    /// result alone.
+    pub npde_match: Option<crate::propensity_match::MatchMethod>,
     /// LOQ censoring handling method: "drop" (treat CENS rows as ordinary) or
     /// "m3" (M3 likelihood for censored observations).
     pub bloq_method: String,
-    /// Maximum number of outer optimizer iterations allowed.
+    /// The [`FitOptions::outer_maxiter`] the fit ran with.
     pub outer_maxiter: usize,
     /// Gradient-norm convergence tolerance for the outer optimizer.
     pub outer_gtol: f64,
@@ -9748,6 +9753,11 @@ pub struct FitOptions {
     /// produces the reported fit (covariance, diagnostics, OFV). Leave empty
     /// to run a single stage using `method`.
     pub methods: Vec<EstimationMethod>,
+    /// The outer optimizer's budget (`maxiter`). On the NLopt optimizers it caps objective
+    /// evaluations: `outer_maxiter × (n + 1)`, plus `40 × (n + 1)` for BOBYQA, where `n` is the
+    /// packed parameter count (FIXed ones and every Ω-block entry included; a fit with a
+    /// `profile`d block counts only its free set). On `trust_region`, Gauss–Newton and the
+    /// built-in `Optimizer::Bfgs` / `Lbfgs` it caps iterations (#1430). `0` is evaluation-only.
     pub outer_maxiter: usize,
     pub outer_gtol: f64,
     /// Relative **step** tolerance for the derivative-free outer optimizer
@@ -10584,6 +10594,12 @@ pub struct FitOptions {
     pub npde_nsim: usize,
     /// RNG seed for the NPDE/NPD simulation; `None` uses a fixed default.
     pub npde_seed: Option<u64>,
+    /// Propensity-score matching of the NPDE/NPD reference distribution's η to the
+    /// subjects' posthoc η (`[fit_options] npde_match = optimal | nearest | rank`,
+    /// #3388), as `SimulateOptions::match_method` does for the VPC. `None` (default)
+    /// draws each subject's η independently. Applies to the Gaussian NPDE/NPD/EPRED/PWRES,
+    /// not the time-to-event NPDE.
+    pub npde_match: Option<crate::propensity_match::MatchMethod>,
     /// Maximum Steihaug CG iterations (trust-region only). `None` (default):
     /// `ceil(sqrt(n_params)).clamp(5, n_params)`; `Some(50)` recovers the old fixed budget.
     pub steihaug_max_iters: Option<usize>,
@@ -10813,6 +10829,7 @@ impl Default for FitOptions {
             bloq_method: None,
             npde_nsim: 0,
             npde_seed: None,
+            npde_match: None,
             steihaug_max_iters: None,
             mu_referencing: true,
             threads: None,
@@ -11868,6 +11885,7 @@ pub fn framework_keys() -> &'static [&'static str] {
         "bloq",
         "npde_nsim",
         "npde_seed",
+        "npde_match",
         "mu_referencing",
         "threads",
         "n_starts",

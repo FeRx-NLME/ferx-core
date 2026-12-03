@@ -3048,6 +3048,10 @@ pub fn write_estimates_yaml(result: &FitResult, path: &str) -> Result<(), String
     if let Some(seed) = result.npde_seed {
         writeln!(f, "  npde_seed: {seed}").map_err(|e| e.to_string())?;
     }
+    // …and its propensity-score match method, only when the reference was matched (#3388).
+    if let Some(m) = result.npde_match {
+        writeln!(f, "  npde_match: {}", m.label()).map_err(|e| e.to_string())?;
+    }
 
     writeln!(f, "\nobjective_function:").map_err(|e| e.to_string())?;
     writeln!(f, "  ofv: {:.6}", result.ofv).map_err(|e| e.to_string())?;
@@ -3993,6 +3997,7 @@ mod tests {
             scoring_settings: None,
             imp_seed: None,
             npde_seed: None,
+            npde_match: None,
             bloq_method: "drop".to_string(),
             outer_maxiter: 0,
             outer_gtol: 0.0,
@@ -5378,6 +5383,7 @@ mod tests {
             scoring_settings: None,
             imp_seed: None,
             npde_seed: None,
+            npde_match: None,
             bloq_method: "drop".to_string(),
             outer_maxiter: 0,
             outer_gtol: 0.0,
@@ -7529,6 +7535,24 @@ mod tests {
             !std::fs::read_to_string(&path).unwrap().contains("npde_seed"),
             "npde_seed line should be absent when NPDE did not run"
         );
+    }
+
+    /// #3388: the match method is recorded beside the seed, only when the reference was
+    /// matched, each method under its own spelling.
+    #[test]
+    fn write_yaml_emits_npde_match_only_when_matched() {
+        let mut r = make_sigma_only_result(ErrorModel::Proportional, vec![0.1]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fit.yaml");
+        for m in crate::MatchMethod::ALL {
+            r.npde_match = Some(m);
+            write_estimates_yaml(&r, path.to_str().unwrap()).expect("yaml write");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(&format!("  npde_match: {}\n", m.label())), "{m:?}");
+        }
+        r.npde_match = None;
+        write_estimates_yaml(&r, path.to_str().unwrap()).expect("yaml write");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("npde_match"));
     }
 
     /// A weighted kappa (#1031) prints the weight and, when the dataset gave

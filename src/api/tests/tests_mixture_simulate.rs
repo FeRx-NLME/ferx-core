@@ -187,7 +187,7 @@ fn a_fit_carried_class_zero_is_recovered_from_the_class_declaration() {
         tuples(&simulate_with_seed(m, &pop, p, 3, 2163).unwrap())
     };
     let npde = |m: &CompiledModel, p: &ModelParameters| {
-        let r = crate::stats::npde::compute_npde_npd(m, &pop, p, 50, Some(7), None).unwrap();
+        let r = crate::stats::npde::compute_npde_npd(m, &pop, p, 50, Some(7), None, None).unwrap();
         r.iter()
             .map(|s| s.npd.iter().chain(&s.npde).map(|x| x.to_bits()).collect::<Vec<_>>())
             .collect::<Vec<_>>()
@@ -390,6 +390,29 @@ fn pick_mixture_class_selects_by_cumulative_probability() {
     assert_eq!(pick(&[f64::NEG_INFINITY, a, a], 0.9), 2);
 }
 
+/// The matched NPDE reference (#3388) is refused on a `[mixture]` model as the matched
+/// simulation is, by code and by its own remedy; the class twin is matched.
+#[test]
+fn matched_npde_is_refused_on_a_mixture_model() {
+    let pop = population(3);
+    let run = |m: &CompiledModel| {
+        crate::stats::npde::compute_npde_npd(
+            m,
+            &pop,
+            &m.default_params,
+            10,
+            Some(1),
+            None,
+            Some(crate::propensity_match::MatchMethod::Optimal),
+        )
+    };
+    let err = run(&mixture_model(0.0)).expect_err("refused");
+    assert_eq!(err.diagnostic().map(|d| d.code.as_str()), Some("E_PROPENSITY_INPUT"));
+    assert!(err.to_string().contains("Score the NPDE without `match_method`"), "{err}");
+    assert!(!err.to_string().contains("Simulate without"), "{err}");
+    assert!(run(&class_twin(1, 0.0)).is_ok(), "the twin is matched");
+}
+
 /// Propensity matching estimates every subject's posthoc η under class 1, so it is refused
 /// on a `[mixture]` model, by code and full text; the class twin is matched as before.
 #[test]
@@ -520,7 +543,7 @@ fn adaptive_runs_each_subject_under_its_class() {
 }
 
 fn npde_bits(model: &CompiledModel, pop: &Population) -> Vec<Vec<u64>> {
-    crate::stats::npde::compute_npde_npd(model, pop, &model.default_params, 50, Some(7), None)
+    crate::stats::npde::compute_npde_npd(model, pop, &model.default_params, 50, Some(7), None, None)
         .unwrap()
         .iter()
         .map(|s| s.npd.iter().chain(&s.npde).map(|x| x.to_bits()).collect())
@@ -562,6 +585,7 @@ fn the_npde_reference_draws_each_replicates_class() {
         &model.default_params,
         1000,
         Some(7),
+        None,
         None,
     )
     .unwrap();
@@ -653,14 +677,16 @@ fn mixture_params_of_another_shape_are_refused_on_every_path() {
         );
         check(
             "compute_npde_npd",
-            crate::stats::npde::compute_npde_npd(&model, &pop, params, 20, Some(1), None)
+            crate::stats::npde::compute_npde_npd(&model, &pop, params, 20, Some(1), None, None)
                 .expect_err("refused"),
             want,
         );
     }
     // The control: the parser's parameters pass every path.
     assert!(simulate_with_seed(&model, &pop, &ok, 1, 1).is_ok());
-    assert!(crate::stats::npde::compute_npde_npd(&model, &pop, &ok, 20, Some(1), None).is_ok());
+    assert!(
+        crate::stats::npde::compute_npde_npd(&model, &pop, &ok, 20, Some(1), None, None).is_ok()
+    );
 }
 
 /// A residual magnitude may read `MIXNUM` (#2163 review): the NPDE reference and

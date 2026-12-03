@@ -395,6 +395,7 @@ pub(crate) fn empty_fit_result() -> FitResult {
         scoring_settings: None,
         imp_seed: None,
         npde_seed: None,
+        npde_match: None,
         bloq_method: String::new(),
         outer_maxiter: 0,
         outer_gtol: 0.0,

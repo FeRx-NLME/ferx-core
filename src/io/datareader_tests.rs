@@ -627,8 +627,53 @@ fn filter_referencing_absent_column_warns() {
         "absent filter column must warn, got {:?}",
         pop.warnings
     );
+    // An `ignore`-only typo says nothing about `accept`, which excludes nothing here (#1492).
+    assert!(!pop.warnings.iter().any(|w| w.contains("`accept`")), "{:?}", pop.warnings);
     // No rows excluded (the clause never fires): both records survive.
     assert_eq!(pop.subjects[0].observations, vec![5.0]);
+}
+
+/// #1492: what a condition on an absent column costs depends on its key, and the warning says
+/// which: an `ignore` excludes nothing, an `accept` every record. It used to say "no rows are
+/// excluded" for both, over a read that had excluded all of them. Mutation: swap the two
+/// sentences -> both asserts on the text fail.
+#[test]
+fn an_absent_column_warning_says_what_each_key_excludes() {
+    let f = write_csv("ID,TIME,DV,EVID,AMT\n1,0,.,1,100\n1,1,5.0,0,.\n");
+    let filter = SelectionFilter::from_opts(
+        &["COMENT == X".into(), "BETA == 1".into()],
+        &["STUDY == 7".into()],
+        &[],
+    )
+    .unwrap();
+    let pop = read_nonmem_csv_filtered(f.path(), None, None, &filter).unwrap();
+    assert!(pop.subjects.is_empty(), "the accept clause excludes every record");
+    let w = pop.warnings.iter().find(|w| w.contains("W_FILTER_COLUMN_ABSENT")).expect("warns");
+    // The column list keeps its place after the colon, in first-appearance order (`beta`
+    // after `coment`, not sorted).
+    assert!(w.contains("not found in the data: coment, beta, study. The `ignore`"), "{w}");
+    assert!(
+        w.contains("`ignore` conditions on coment, beta never match, so they exclude nothing"),
+        "{w}"
+    );
+    assert!(
+        w.contains("`accept` conditions on study never match, so they exclude every record"),
+        "{w}"
+    );
+}
+
+/// #1492: a column absent under both keys is listed once and named in both sentences.
+/// Mutation: drop the de-dup when merging the two keys' lists -> `study, study`.
+#[test]
+fn an_absent_column_under_both_keys_is_listed_once() {
+    let f = write_csv("ID,TIME,DV,EVID,AMT\n1,0,.,1,100\n1,1,5.0,0,.\n");
+    let filter =
+        SelectionFilter::from_opts(&["STUDY == 1".into()], &["STUDY == 7".into()], &[]).unwrap();
+    let pop = read_nonmem_csv_filtered(f.path(), None, None, &filter).unwrap();
+    let w = pop.warnings.iter().find(|w| w.contains("W_FILTER_COLUMN_ABSENT")).expect("warns");
+    assert!(w.contains("not found in the data: study. The `ignore`"), "{w}");
+    assert!(w.contains("`ignore` conditions on study never match"), "{w}");
+    assert!(w.contains("`accept` conditions on study never match"), "{w}");
 }
 
 #[test]
@@ -785,6 +830,32 @@ fn a_subject_with_endpoint_rows_left_is_warned_about_what_the_filter_took() {
     let warned = |frag: &str| pop.warnings.iter().filter(|w| w.contains(frag)).count();
     assert_eq!(warned("contributes nothing"), 0, "{:?}", pop.warnings);
     assert_eq!(warned("subject 2: all dose records were excluded"), 1, "{:?}", pop.warnings);
+}
+
+#[test]
+fn a_subject_left_with_one_markov_record_is_warned_it_contributes_nothing() {
+    // #3207: the dose survives, every concentration is flagged, and `n` discrete-state rows
+    // on CMT 3 survive. A Markov chain scores transitions, so one record scores nothing and
+    // is warned; two score one transition and are not. The same single record on a binary
+    // endpoint (CMT 3 not Markov) scores, so it is not warned either.
+    let warned = |n: usize, markov: bool| {
+        let routing = ObsRouting {
+            discrete: [3].into_iter().collect(),
+            markov: if markov { [3].into_iter().collect() } else { HashSet::new() },
+            ..Default::default()
+        };
+        let states: String = (0..n).map(|k| format!("1,{},{},0,0,.,3,0\n", k + 1, k % 2)).collect();
+        let csv = format!(
+            "ID,TIME,DV,EVID,MDV,AMT,CMT,FLAG\n1,0,.,1,1,100,1,0\n1,1,5.0,0,0,.,1,1\n{states}"
+        );
+        let pop = read_ignoring_flag(&csv, &routing);
+        let s = &pop.subjects[0];
+        assert_eq!((s.doses.len(), s.observations.len(), s.obs_records.len()), (1, 0, n));
+        pop.warnings.iter().filter(|w| w.contains("subject 1: all observation records")).count()
+    };
+    assert_eq!(warned(1, true), 1, "one Markov record scores nothing");
+    assert_eq!(warned(2, true), 0, "two Markov records score a transition");
+    assert_eq!(warned(1, false), 0, "one binary record scores");
 }
 
 #[test]

@@ -946,7 +946,14 @@ pub fn fit(
     model: &CompiledModel, population: &Population, init_params: &ModelParameters,
     options: &FitOptions,
 ) -> Result<FitResult, EngineError> {
-    let mut result = fit_unstamped(model, population, init_params, options)?;
+    // A refused or failed fit has no `FitResult` to carry the reader's warnings, so
+    // the error carries them: an entry refusal can be caused by what they report, e.g.
+    // `W_FILTER_COLUMN_ABSENT` on an `accept` that emptied the population (#3209).
+    let mut result = fit_unstamped(model, population, init_params, options).map_err(|e| {
+        e.with_warnings(crate::api::validation::reported_reader_warnings(
+            model, options, population,
+        ))
+    })?;
     crate::parser::model_parser::rhs_regcode::kernel_jit::report();
     // Under a derived `iov_occasion` rule the fit overwrites the occasion labels, so
     // the ones the population carries are not part of what it was given (#1685
@@ -2034,13 +2041,8 @@ fn fit_inner(
     //
     // Through the shared filter, so `ferx check` suppresses exactly what `fit()`
     // does — see `reader_warning_suppressed`.
-    accumulated_warnings.extend(
-        population
-            .warnings
-            .iter()
-            .filter(|w| !crate::api::validation::reader_warning_suppressed(model, options, w))
-            .cloned(),
-    );
+    accumulated_warnings
+        .extend(crate::api::validation::reported_reader_warnings(model, options, population));
 
     // Inner-gradient FD-fallback notice for the gradient-driven methods: if some
     // (but not all) subjects fall outside the analytic (adjoint) scope, surface
@@ -3030,6 +3032,7 @@ fn fit_inner(
             // `population` already carries the labels a derived `iov_occasion` rule gives
             // (`fitted_population`), so there is no rule to apply here (#1980).
             None,
+            options.npde_match,
         )?;
         // The reference distribution's flip-flop count (#1928) has no other channel: the
         // η = 0 refusal and the #785 EBE warning never see the reference draws. Only that
@@ -3960,6 +3963,7 @@ fn fit_inner(
         } else {
             None
         },
+        npde_match: options.npde_match.filter(|_| options.npde_nsim > 0),
         bloq_method: model.bloq_in_force().label().to_string(),
         outer_maxiter: options.outer_maxiter,
         outer_gtol: options.outer_gtol,

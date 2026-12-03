@@ -532,7 +532,7 @@ fn assert_npde_at_top_clamp(consumer: &str, m: &CompiledModel) {
         pred[&("1".to_string(), t.to_bits())] * (1.0 + 2e-5)
     });
     let scores =
-        crate::stats::npde::compute_npde_npd(m, &pop, &m.default_params, 400, Some(3), None)
+        crate::stats::npde::compute_npde_npd(m, &pop, &m.default_params, 400, Some(3), None, None)
             .expect("compute_npde_npd runs");
     for (i, s) in scores.iter().enumerate() {
         for &npd in &s.npd {

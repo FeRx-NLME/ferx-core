@@ -1730,6 +1730,13 @@ pub(crate) fn obs_routing_for(model: &CompiledModel, missing_dv: MissingDvPolicy
         .collect();
     #[cfg(not(feature = "markov"))]
     let design_states: HashMap<usize, usize> = HashMap::new();
+    // Markov CMTs score transitions, not records (#3207): the reader's "contributes nothing"
+    // warning needs to know which discrete CMTs they are.
+    #[cfg(feature = "markov")]
+    let markov_cmts: std::collections::HashSet<usize> =
+        model.ctmm_cmts().into_iter().chain(model.dtmm_cmts()).collect();
+    #[cfg(not(feature = "markov"))]
+    let markov_cmts: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
     // Nested levels (#1082): a blank level cell is missing, not the previous record's label.
     let no_carry_forward: std::collections::HashSet<String> = model
@@ -1747,6 +1754,7 @@ pub(crate) fn obs_routing_for(model: &CompiledModel, missing_dv: MissingDvPolicy
         .with_count(count_cmts)
         .with_missing_dv(missing_dv)
         .with_design_states(design_states)
+        .with_markov(markov_cmts)
         .with_no_carry_forward(no_carry_forward)
         // `W_COVARIATE_MISSING` only for a column a relation reads (#2599).
         .with_warn_missing_covariates(columns_read_by_relations(model))

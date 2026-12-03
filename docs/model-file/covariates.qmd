@@ -152,10 +152,10 @@ the compartment restarts at `1400`, not `700`. The same holds for the row's `OCC
 `iov_column`: a reset that opens a new occasion re-seeds under that occasion's κ. Anchored
 against NONMEM 7.6.0 in `nonmem_anchor/reset_init_snapshot_{A,B,C,D,E,F,G,H,J}.ctl`.
 
-One gap remains: an **analytical** (closed-form) model using `[initial_conditions]`
-re-deposits its baseline at a reset (#3140) but evaluates it once per subject, at `t = 0`,
-so the `1400` above stays `700` there. Use an `[odes]` model if the baseline reads a
-covariate, or an individual parameter that reads `TIME`, that steps at a reset.
+An **analytical** (closed-form) model using `[initial_conditions]` follows the same rule
+(#3304): the baseline it lays down again at a reset (#3140) is evaluated at the reset row,
+both its amount (the `1400` above) and its decay (a `CL ~ WT` that steps at the reset).
+Anchored in `nonmem_anchor/reset_init_cf_cov.ctl`.
 :::
 
 ## Covariate table

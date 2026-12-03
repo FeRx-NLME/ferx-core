@@ -4297,6 +4297,26 @@ fn test_apply_fit_option_npde() {
     assert_eq!(opts.npde_seed, None);
 }
 
+/// #3388: `npde_match` names each method, case-insensitively, and `none` turns it off.
+#[test]
+fn test_apply_fit_option_npde_match() {
+    use crate::propensity_match::MatchMethod;
+    let mut opts = FitOptions::default();
+    assert_eq!(opts.npde_match, None, "unmatched by default");
+    for (v, want) in [
+        ("optimal", MatchMethod::Optimal),
+        ("Nearest", MatchMethod::Nearest),
+        ("RANK", MatchMethod::Rank),
+    ] {
+        assert_eq!(apply_fit_option(&mut opts, "npde_match", v), Ok(true));
+        assert_eq!(opts.npde_match, Some(want), "{v}");
+    }
+    assert_eq!(apply_fit_option(&mut opts, "npde_match", "none"), Ok(true));
+    assert_eq!(opts.npde_match, None);
+    let err = apply_fit_option(&mut opts, "npde_match", "greedy").unwrap_err();
+    assert!(err.contains("unknown value `greedy`"), "{err}");
+}
+
 #[test]
 fn test_apply_fit_option_threads_variants() {
     let mut opts = FitOptions::default();
@@ -36939,18 +36959,6 @@ fn a_placeholder_that_anything_else_reads_keeps_its_declaration() {
         assert!(dropped_note(&m).is_none(), "{name}: {:?}", dropped_note(&m));
     };
     kept("iiv_on_ruv", zero_eta_src(z1, sum, "TVV", "  iiv_on_ruv = ETA_Z1\n"), &["ETA_Z1"]);
-    // A named endpoint block that reads it.
-    #[cfg(feature = "survival")]
-    kept(
-        "named endpoint block",
-        zero_eta_src(
-            z1,
-            sum,
-            "TVV",
-            "[event_model cause_a]\n  cmt = 2\n  family = exponential\n  scale = 0.05 * exp(ETA_Z1)\n",
-        ),
-        &["ETA_Z1"],
-    );
     // A zero block: one name read by `iiv_on_ruv` keeps the whole block.
     let block = "  block_omega (ETA_Z1, ETA_Z2) = [0, 0, 0] FIX\n";
     kept(
@@ -37012,9 +37020,9 @@ fn a_placeholder_that_anything_else_reads_keeps_its_declaration() {
     }
 }
 
-/// A zero `FIX` block goes whole, and a zero `FIX` κ is not an `omega`, so it stays.
+/// A zero `FIX` block goes whole.
 #[test]
-fn a_zero_fix_block_goes_whole_and_a_zero_fix_kappa_stays() {
+fn a_zero_fix_block_goes_whole() {
     let block = parse_model_string(&zero_eta_src(
         "  block_omega (ETA_Z1, ETA_Z2) = [0, 0, 0] FIX\n",
         "TVCL * exp(ETA_CL + ETA_Z1)",
@@ -37024,17 +37032,112 @@ fn a_zero_fix_block_goes_whole_and_a_zero_fix_kappa_stays() {
     .expect("parses");
     assert_eq!(block.eta_names, ["ETA_CL", "ETA_V"]);
     assert!(dropped_note(&block).is_some_and(|n| n.contains("ETA_Z1, ETA_Z2")));
+}
 
-    let kappa = parse_model_string(&zero_eta_src(
-        "  omega ETA_Z1 ~ 0.0 FIX\n  kappa KAPPA_CL ~ 0.0 FIX\n",
-        "TVCL * exp(ETA_CL + ETA_Z1 + KAPPA_CL)",
-        "TVV",
-        "",
+/// An η read by a named endpoint block goes (#3201): the block is rewritten with the others, so
+/// the model parses with the placeholder gone. Mutation: rewrite only the unnamed blocks and the
+/// parse fails on the undeclared `ETA_Z1`; take the endpoint blocks out of
+/// `ZERO_ETA_EXPRESSION_BLOCKS` and `ETA_Z1` stays.
+#[cfg(feature = "survival")]
+#[test]
+fn a_placeholder_read_by_a_named_endpoint_block_goes() {
+    let m = parse_model_string(&zero_eta_src(
+        "  omega ETA_Z1 ~ 0.0 FIX\n",
+        "TVCL * exp(ETA_CL)",
+        "TVV * exp(ETA_V)",
+        "[event_model cause_a]\n  cmt = 2\n  family = exponential\n  \
+         scale = 0.05 * exp(ETA_CL + ETA_Z1)\n",
     ))
     .expect("parses");
-    assert_eq!(kappa.eta_names, ["ETA_CL", "ETA_V"]);
-    assert_eq!(kappa.kappa_names, ["KAPPA_CL"], "a κ placeholder is left as declared");
-    assert!(dropped_note(&kappa).is_some_and(|n| n.contains("omega ETA_Z1 ~ 0 FIX is held")));
+    assert_eq!(m.eta_names, ["ETA_CL", "ETA_V"]);
+    assert!(dropped_note(&m).is_some_and(|n| n.contains("omega ETA_Z1 ~ 0 FIX is held")));
+}
+
+/// A zero `FIX` κ goes as a zero `FIX` η does (#3201), a zero `FIX` `block_kappa` whole, and one
+/// note names both kinds. No κ goes when none would be left, so the only κ of a model stays,
+/// while the only κ of one `at LEVEL` level goes when another level keeps one (#3201 review).
+/// Mutation: drop the guard and the sole κ goes; leave κ out of the groups and `KAPPA_Z` stays.
+#[test]
+fn a_zero_fix_kappa_goes_unless_no_kappa_would_be_left() {
+    let src = |decl: &str, cl: &str| zero_eta_src(decl, cl, "TVV * exp(ETA_V)", "");
+    let both = parse_model_string(&src(
+        "  omega ETA_Z1 ~ 0.0 FIX\n  kappa KAPPA_CL ~ 0.01\n  kappa KAPPA_Z ~ 0.0 FIX\n  \
+         block_kappa (KAPPA_B1, KAPPA_B2) = [0, 0, 0] FIX\n",
+        "TVCL * exp(ETA_CL + ETA_Z1 + KAPPA_CL + KAPPA_Z + KAPPA_B1 + KAPPA_B2)",
+    ))
+    .expect("parses");
+    assert_eq!(both.eta_names, ["ETA_CL", "ETA_V"]);
+    assert_eq!(both.kappa_names, ["KAPPA_CL"]);
+    let note = dropped_note(&both).expect("named");
+    assert!(
+        note.contains(
+            "omega ETA_Z1 ~ 0 FIX and kappa KAPPA_Z, KAPPA_B1, KAPPA_B2 ~ 0 FIX are held"
+        ),
+        "{note}"
+    );
+    // The only κ stays.
+    let sole =
+        parse_model_string(&src("  kappa KAPPA_Z ~ 0.0 FIX\n", "TVCL * exp(ETA_CL + KAPPA_Z)"))
+            .expect("parses");
+    assert_eq!(sole.kappa_names, ["KAPPA_Z"], "a model with no κ left");
+    assert!(dropped_note(&sole).is_none());
+    let levels = parse_model_string(&src(
+        "  level OCC by OCC in ID\n  level DAY by DAY in OCC\n  kappa KAPPA_CL ~ 0.01 at OCC\n  \
+         kappa KAPPA_Z ~ 0.0 FIX at DAY\n",
+        "TVCL * exp(ETA_CL + KAPPA_CL + KAPPA_Z)",
+    ))
+    .expect("a level left with no κ parses");
+    assert_eq!(levels.kappa_names, ["KAPPA_CL"], "DAY's only κ goes");
+    assert!(dropped_note(&levels).is_some_and(|n| n.contains("kappa KAPPA_Z ~ 0 FIX is held")));
+}
+
+/// A multi-line `block_kappa (...) = [` ... `] FIX` goes whole, read as one logical line as
+/// `parse_parameters` reads it (#3201 review r4). `alone` has no other fixed declaration: a
+/// per-physical-line fast gate never sees its `FIX` and keeps it. `with_omega` adds a fixed ω:
+/// removing only the opening line leaves `0, 0, 0` and `] FIX` behind and the parse fails.
+#[test]
+fn a_multi_line_zero_fix_block_kappa_goes_whole() {
+    let src = |extra: &str| {
+        zero_eta_src(
+            &format!(
+                "{extra}  kappa KAPPA_CL ~ 0.01\n  block_kappa (KAPPA_B1, KAPPA_B2) = [\n    0,\n    \
+                 0, 0\n  ] FIX\n"
+            ),
+            "TVCL * exp(ETA_CL + KAPPA_CL + KAPPA_B1 + KAPPA_B2)",
+            "TVV * exp(ETA_V)",
+            "",
+        )
+    };
+    let alone = parse_model_string(&src("")).expect("parses");
+    assert_eq!(alone.kappa_names, ["KAPPA_CL"], "the block is seen behind its own `[`");
+    assert!(
+        dropped_note(&alone)
+            .is_some_and(|n| n.contains("kappa KAPPA_B1, KAPPA_B2 ~ 0 FIX are held")),
+        "{:?}",
+        dropped_note(&alone)
+    );
+    let with_omega = parse_model_string(&src("  omega ETA_Z ~ 0.0 FIX\n"))
+        .expect("no stray `0, 0` line is left behind");
+    assert_eq!(with_omega.eta_names, ["ETA_CL", "ETA_V"]);
+    assert_eq!(with_omega.kappa_names, ["KAPPA_CL"]);
+}
+
+/// An endpoint block's metadata is not an η whatever it spells: a placeholder named
+/// `exponential` goes, its hazard term with it, and `family = exponential` is left as written
+/// (#3201 review). Mutation: rewrite the whole line and the family reads `0`, so the parse fails.
+#[cfg(feature = "survival")]
+#[test]
+fn an_endpoint_blocks_metadata_is_not_rewritten() {
+    let m = parse_model_string(&zero_eta_src(
+        "  omega exponential ~ 0 FIX\n",
+        "TVCL * exp(ETA_CL)",
+        "TVV * exp(ETA_V)",
+        "[event_model]\n  cmt = 2\n  family = exponential\n  \
+         scale = 0.05 * exp(ETA_CL + exponential)\n",
+    ))
+    .expect("the family survives the rewrite");
+    assert_eq!(m.eta_names, ["ETA_CL", "ETA_V"]);
+    assert!(dropped_note(&m).is_some_and(|n| n.contains("omega exponential ~ 0 FIX is held")));
 }
 
 /// The kink flag that turns the inner stall escape on by default (#3210). A branch counts when

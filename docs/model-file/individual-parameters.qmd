@@ -591,16 +591,24 @@ What follows from the removal:
 - **Seeded stochastic methods** (`saem`, `imp`, `impmap`, `bayes`, `vi`) and simulation draw a
   different stream, since it follows the η count.
 
-A placeholder **stays** when anything but those four blocks reads it: `iiv_on_ruv = NAME`, a
-`[mixture]` per-class override, an endpoint block (`[binary_model]`, `[event_model]`, …),
-`frem_predictions`, or a second line of `[parameters]` that mentions it; a zero-`FIX` `kappa` is
-not an `omega` and stays too.
+A zero-`FIX` `kappa` (or an all-zero `FIX` `block_kappa`) goes the same way (#3201): NONMEM holds
+a zero-`FIX` IOV block at 0 too, and a κ is carried once per occasion, so it costs more than an η.
+An η read by an endpoint block (`[binary_model]`, `[event_model]`, `[count_model]`,
+`[markov_model]`, unnamed or named) is removed too: those blocks read it as a plain value. Only
+their expressions are rewritten; a key's metadata (`family = exponential`, `states = [...]`) is
+left as written, whatever word it spells.
+
+A placeholder **stays** when anything else reads it: `iiv_on_ruv = NAME`, a `[mixture]` per-class
+override, `frem_predictions`, `[eta_shape]`, a second line of `[parameters]` that mentions it, or
+a `prior(...)` on its own line (refused, as a prior on any fixed parameter is).
+No κ is removed when that would leave the model with no κ. (A nested `level` whose only κ goes is
+left with none, which is allowed.)
 
 When **every** η is a placeholder, all of them go when the file's own `method` chain is `foce`,
 `focei` or `laplace` (the default is `focei`): the model is then a fixed-effects model, as if
 written without them (#3381), and the note says no random effect is left. Under any other method
 none goes: `saem`, `imp`, `impmap` and `bayes` refuse a model with no random effect, and `gn`,
-`gn_hybrid` and `vi` are not reliable on one. A model that also declares a `kappa`, or a `[mixture]`, keeps its
+`gn_hybrid` and `vi` are not reliable on one. A model that also declares a `kappa`, or a `[mixture]`, keeps its η
 placeholders. A method set at call time (`settings = list(method = "saem")` in R) on a model that
 lost them is refused (`E_SAEM_NO_RANDOM_EFFECTS` / `E_METHOD_NO_RANDOM_EFFECTS`), naming the
 placeholders, where before it ran with them at `1e-8`: declare an estimated omega for it. A placeholder that stays behaves as below.
