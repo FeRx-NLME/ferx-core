@@ -225,6 +225,8 @@ struct Rec {
     alts: Arc<Vec<Arc<Template>>>,
     /// Plan it without keeping a template ([`recorded`]: its family's structure keeps changing).
     transient: bool,
+    /// The direction masks of the code recorded so far, as far as [`Rec::masks`] last read them.
+    mask_walk: MaskWalk,
 }
 
 /// A recording's extent at one point ([`Rec::snapshot`]).
@@ -334,7 +336,7 @@ impl Rec {
     /// template trace — a replay takes its next decision from where it stood.
     fn restore(&mut self, s: Snapshot) {
         let n = s.n_regs;
-        self.code.truncate(s.code);
+        self.cut(s.code);
         self.n_regs = n;
         self.pool.truncate(s.pool);
         self.loops.truncate(s.loops);
@@ -348,6 +350,25 @@ impl Rec {
         self.cse.retain(|_, d| *d < n);
         self.lits.retain(|d| *d < n);
         self.vals.truncate(n as usize);
+    }
+    /// Drop the instructions from `at` on, and the masks walked over them; returns them.
+    fn cut(&mut self, at: usize) -> Vec<Flat> {
+        if at < self.mask_walk.code {
+            self.mask_walk = MaskWalk::default();
+        }
+        self.code.split_off(at)
+    }
+    /// Each register's live directions over the code recorded so far ([`direction_masks`],
+    /// not dense), walking only what was recorded since the last call.
+    fn masks(&mut self) -> std::rc::Rc<Vec<DirMask>> {
+        self.mask_walk.extend(&self.code, self.n_regs as usize, &self.eta_regs, false);
+        #[cfg(test)]
+        assert_eq!(
+            *self.mask_walk.m,
+            direction_masks(&self.code, self.n_regs as usize, &self.eta_regs, false),
+            "the extended masks are the whole recording's"
+        );
+        self.mask_walk.m.clone()
     }
     /// Register `r`'s recorded value.
     #[inline]
@@ -4628,46 +4649,69 @@ impl std::ops::BitAnd<&DirMask> for &DirMask {
 fn direction_masks(
     code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)], dense: bool,
 ) -> Vec<DirMask> {
-    let mut m = vec![DirMask::NONE; n_regs];
-    for &(r, k) in eta_regs {
-        m[r as usize] = DirMask::eta(k);
-    }
-    // A loop call's outputs depend on every input of the call (its `LoopArg`s, which start
-    // afresh at each call's first).
-    let (mut loop_acc, mut in_args) = (DirMask::NONE, false);
-    for f in code {
-        if let Flat::LoopArg { a } = *f {
-            if !in_args {
-                loop_acc = DirMask::NONE;
-                in_args = true;
-            }
-            loop_acc |= &m[a as usize];
-            continue;
+    let mut w = MaskWalk::default();
+    w.extend(code, n_regs, eta_regs, dense);
+    std::rc::Rc::unwrap_or_clone(w.m)
+}
+
+/// [`direction_masks`] of a prefix of a recording, extended as the recording grows (#3356):
+/// the masks, how far into `code` and `eta_regs` they were computed, and the loop-argument state
+/// at that point. An ODE segment reads the open recording's masks ([`Rec::masks`]); walking it
+/// whole per segment was quadratic in a time-varying subject's records.
+#[derive(Clone, Default)]
+struct MaskWalk {
+    /// Shared with the segment reading them, so that reading costs no copy.
+    m: std::rc::Rc<Vec<DirMask>>,
+    code: usize,
+    etas: usize,
+    loop_acc: DirMask,
+    in_args: bool,
+}
+
+impl MaskWalk {
+    /// Walk `code` and `eta_regs` past where the walk stood.
+    fn extend(&mut self, code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)], dense: bool) {
+        let m = std::rc::Rc::make_mut(&mut self.m);
+        m.resize(n_regs, DirMask::NONE);
+        for &(r, k) in &eta_regs[self.etas..] {
+            m[r as usize] = DirMask::eta(k);
         }
-        in_args = false;
-        let Some(d) = def(f) else { continue };
-        let v = match *f {
-            Flat::LoopOut { .. } => loop_acc.clone(),
-            Flat::LoadState { .. } => m[d as usize].clone(),
-            Flat::LoadParam { .. } => {
-                if dense {
-                    DirMask::ALL
-                } else {
-                    DirMask::FREE
+        // A loop call's outputs depend on every input of the call (its `LoopArg`s, which start
+        // afresh at each call's first).
+        for f in &code[self.code..] {
+            if let Flat::LoopArg { a } = *f {
+                if !self.in_args {
+                    self.loop_acc = DirMask::NONE;
+                    self.in_args = true;
                 }
+                self.loop_acc |= &m[a as usize];
+                continue;
             }
-            Flat::LoadSeed { .. } | Flat::LoadK { .. } => DirMask::NONE,
-            Flat::Cmp { .. }
-            | Flat::And { .. }
-            | Flat::Or { .. }
-            | Flat::Not { .. }
-            | Flat::Present { .. }
-            | Flat::HostOut { .. } => DirMask::NONE,
-            _ => uses(f).iter().flatten().fold(DirMask::NONE, |acc, &u| acc | &m[u as usize]),
-        };
-        m[d as usize] = v;
+            self.in_args = false;
+            let Some(d) = def(f) else { continue };
+            let v = match *f {
+                Flat::LoopOut { .. } => self.loop_acc.clone(),
+                Flat::LoadState { .. } => m[d as usize].clone(),
+                Flat::LoadParam { .. } => {
+                    if dense {
+                        DirMask::ALL
+                    } else {
+                        DirMask::FREE
+                    }
+                }
+                Flat::LoadSeed { .. } | Flat::LoadK { .. } => DirMask::NONE,
+                Flat::Cmp { .. }
+                | Flat::And { .. }
+                | Flat::Or { .. }
+                | Flat::Not { .. }
+                | Flat::Present { .. }
+                | Flat::HostOut { .. } => DirMask::NONE,
+                _ => uses(f).iter().flatten().fold(DirMask::NONE, |acc, &u| acc | &m[u as usize]),
+            };
+            m[d as usize] = v;
+        }
+        (self.code, self.etas) = (code.len(), eta_regs.len());
     }
-    m
 }
 
 /// A planned program (#2786): a recording's structure — everything [`Recording::plan`] reads
