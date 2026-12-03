@@ -6,7 +6,7 @@
 use ferx_core::parser::model_parser::parse_model_string;
 use ferx_core::read_nonmem_csv;
 use ferx_core::types::{DoseEvent, Population};
-use ferx_core::{fit, FitOptions};
+use ferx_core::{fit, FitOptions, FitResult};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -1511,19 +1511,7 @@ fn out_of_range_compartment_index_returns_nan() {
 // returning wrong superposition values instead of NaN.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Regression: analytical model + EVID=3 reset + `integral(compartments[0])`.
-///
-/// Before the fix the grid-integral path called `analytical_state_at_times`
-/// on the reset subject, which does plain superposition and returns ≈41 mg·h
-/// for the post-reset window [12, 24] — identical to the pre-fdbbc95 ODE bug.
-///
-/// After the fix, the analytical branch returns empty states for reset subjects,
-/// so the integral evaluates to NaN (< 2 grid-points inside the session window).
-///
-/// Also verifies that `W_DERIVED_CMT_RESET_ANALYTICAL` is emitted.
-#[test]
-fn analytical_integral_over_compartment_with_evid3_reset_returns_nan() {
-    const MODEL: &str = "
+const RESET_DERIVED_MODEL: &str = "
 [parameters]
   theta CL(2.0, 0.01, 50.0)
   theta V(10.0, 0.1, 500.0)
@@ -1550,30 +1538,43 @@ fn analytical_integral_over_compartment_with_evid3_reset_returns_nan() {
   maxiter  = 2
   gradient = fd
 ";
-    let model = parse_model_string(MODEL).expect("model must parse");
-    // Reuse the same EVID=3 population as the ODE regression test
-    let pop = {
-        let obs_times = vec![1.0, 4.0, 8.0, 12.0, 16.0, 20.0, 24.0];
-        let n = obs_times.len();
-        Population {
-            covariate_names: vec![],
-            dv_column: "DV".into(),
-            input_columns: vec![],
-            exclusions: None,
-            warnings: vec![],
-            subjects: vec![{
-                let mut s = common::subject(
-                    "1",
-                    vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
-                    obs_times,
-                    vec![8.2, 4.5, 2.0, 0.9, 0.05, 0.05, 0.05],
-                    vec![1; n],
-                );
-                s.reset_times = vec![12.0];
-                s
-            }],
-        }
-    };
+
+/// One `one_cpt_iv` subject dosed at `t = 0`, with EVID=3 resets at `reset_times`.
+fn reset_derived_population(reset_times: Vec<f64>) -> Population {
+    let obs_times = vec![1.0, 4.0, 8.0, 12.0, 16.0, 20.0, 24.0];
+    let n = obs_times.len();
+    let mut s = common::subject(
+        "1",
+        vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        obs_times,
+        vec![8.2, 4.5, 2.0, 0.9, 0.05, 0.05, 0.05],
+        vec![1; n],
+    );
+    s.reset_times = reset_times;
+    Population {
+        covariate_names: vec![],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+        subjects: vec![s],
+    }
+}
+
+/// Regression: analytical model + EVID=3 reset + `integral(compartments[0])`.
+///
+/// Before the fix the grid-integral path called `analytical_state_at_times`
+/// on the reset subject, which does plain superposition and returns ≈41 mg·h
+/// for the post-reset window [12, 24] — identical to the pre-fdbbc95 ODE bug.
+///
+/// After the fix, the analytical branch returns empty states for reset subjects,
+/// so the integral evaluates to NaN (< 2 grid-points inside the session window).
+///
+/// Also verifies that `W_DERIVED_CMT_RESET_ANALYTICAL` is emitted.
+#[test]
+fn analytical_integral_over_compartment_with_evid3_reset_returns_nan() {
+    let model = parse_model_string(RESET_DERIVED_MODEL).expect("model must parse");
+    let pop = reset_derived_population(vec![12.0]);
     let mut opts = FitOptions::default();
     opts.verbose = false;
 
@@ -1627,6 +1628,42 @@ fn analytical_integral_over_compartment_with_evid3_reset_returns_nan() {
                  this returned ≈41 mg·h (reset ignored in analytical superposition)",
                 sr.id
             );
+        }
+    }
+}
+
+/// #3094: a reset on the subject's first record (the common NONMEM layout, every first dose
+/// written `EVID=4`) re-seeds the state the solve starts from, so it applies nothing:
+/// superposition serves the states, the `[derived]` compartment columns are finite and equal
+/// the same subject's with no reset, and `W_DERIVED_CMT_RESET_ANALYTICAL` is absent. The
+/// reset at `t = 12` above is the straddle: it still blanks the columns and warns.
+#[test]
+fn analytical_derived_compartments_ignore_a_first_record_reset() {
+    let model = parse_model_string(RESET_DERIVED_MODEL).expect("model must parse");
+    let mut opts = FitOptions::default();
+    opts.verbose = false;
+    let run = |reset_times: Vec<f64>| {
+        fit(&model, &reset_derived_population(reset_times), &model.default_params, &opts)
+            .expect("fit must not error")
+    };
+    let (first, none) = (run(vec![0.0]), run(vec![]));
+    assert!(
+        !first.warnings.iter().any(|w| w.contains("W_DERIVED_CMT_RESET_ANALYTICAL")),
+        "a first-record reset warned: {:?}",
+        first.warnings
+    );
+    for name in ["AUC_pre", "AUC_post", "C_cmt0"] {
+        let col = |r: &FitResult| -> Vec<f64> {
+            let sr = &r.subjects[0];
+            sr.extra_columns.iter().find(|(n, _)| n == name).expect("column").1.clone()
+        };
+        let (got, want) = (col(&first), col(&none));
+        assert_eq!(got.len(), want.len(), "{name}");
+        for (j, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            assert!(g.is_finite() && w.is_finite(), "{name}[{j}]: {g} vs {w}");
+            // The reset still routes IPRED through the event walk, so the fits agree to
+            // rounding, not bits.
+            assert!((g - w).abs() <= 1e-6 * w.abs().max(1.0), "{name}[{j}]: {g} vs {w}");
         }
     }
 }
@@ -2374,4 +2411,72 @@ fn derived_integral_on_a_model_time_ode_rhs_is_finite() {
             sr.id
         );
     }
+}
+
+/// #1580: a closed-form transit subject its ODE twin serves (an infusion) has no states in
+/// the closed form's `[depot, central]` layout. Its `[derived]` compartment reads, per-obs
+/// and on the integral grid, are NaN with `W_DERIVED_CMT_TWIN_ANALYTICAL` — not the twin's
+/// central amount under the name `depot` — while a closed-form subject keeps finite ones.
+#[test]
+fn twin_served_transit_subject_reads_nan_compartments() {
+    const MODEL: &str = "
+[parameters]
+  theta TVCL(5.0, 0.1, 100.0)
+  theta TVV(50.0, 5.0, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP ~ 0.15 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+  NTR = 3.0
+  MTT = 1.0
+
+[structural_model]
+  pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)
+
+[error_model]
+  DV ~ proportional(PROP)
+
+[derived]
+  DEP = depot
+  AUC = integral(central, from=0, to=8, step=0.1)
+
+[fit_options]
+  method     = focei
+  maxiter    = 0
+  covariance = false
+";
+    let parsed =
+        ferx_core::parser::model_parser::parse_full_model(MODEL).expect("model must parse");
+    let model = parsed.model;
+    let times = vec![0.5, 1.0, 2.0, 4.0, 8.0];
+    let dv = vec![0.3, 1.1, 1.6, 1.3, 0.7];
+    let pop = Population {
+        covariate_names: vec![],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+        subjects: [(0.0, "bolus"), (200.0, "infusion")]
+            .map(|(rate, id)| {
+                let dose = DoseEvent::new(0.0, 100.0, 1, rate, false, 0.0);
+                common::subject(id, vec![dose], times.clone(), dv.clone(), vec![2; 5])
+            })
+            .into(),
+    };
+    let mut opts = parsed.fit_options;
+    opts.verbose = false;
+    let result = fit(&model, &pop, &model.default_params, &opts).expect("fit must not error");
+    let col = |i: usize, name: &str| {
+        let sr = &result.subjects[i];
+        sr.extra_columns.iter().find(|(n, _)| n == name).expect("column").1.clone()
+    };
+    assert!(col(0, "DEP").iter().chain(&col(0, "AUC")).all(|x| x.is_finite()));
+    assert!(col(1, "DEP").iter().chain(&col(1, "AUC")).all(|x| x.is_nan()));
+    assert!(
+        result.warnings.iter().any(|w| w.starts_with("W_DERIVED_CMT_TWIN_ANALYTICAL")),
+        "{:?}",
+        result.warnings
+    );
 }

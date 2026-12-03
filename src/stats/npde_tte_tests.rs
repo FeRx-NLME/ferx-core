@@ -620,7 +620,7 @@ fn ode_hazard_and_joint_subjects() {
     rows[5] = None;
     let p = joint_population(&m, &rows);
     let gaussian = |p: &Population| {
-        super::super::npde::compute_npde_npd(&m, p, &m.default_params, 200, Some(4), None)
+        super::super::npde::compute_npde_npd(&m, p, &m.default_params, 200, Some(4), None, None)
             .unwrap()
             .into_iter()
             .map(|s| (s.npd, s.npde))

@@ -1224,7 +1224,6 @@ fn test_ebe_result_converged_flag() {
         converged: true,
         used_fallback: false,
         nm_polished: false,
-        grad_norm: 0.0,
         nll: 1.5,
         kappas: Vec::new(),
         hard_reject: false,
@@ -1233,7 +1232,6 @@ fn test_ebe_result_converged_flag() {
     };
     assert!(r.converged);
     assert!(!r.used_fallback);
-    assert_eq!(r.grad_norm, 0.0);
 }
 
 #[test]
@@ -1443,7 +1441,7 @@ fn hessian_seed_declines_under_the_fd_inner_gradient_hatch() {
             InnerSolvePolicy { seed, ebe_variance: EbeVariance::Conditional, ..Default::default() },
             h.map(|h| PredictedFrom { mode: &warm, seed: Some(h) }),
         );
-        (r.eta, r.h_matrix, r.grad_norm, r.nll)
+        (r.eta, r.h_matrix, r.nll)
     };
     let solve = |model: &CompiledModel, seed: InnerHessianSeed| solve_from(model, seed, None);
     let analytic_off = solve(&model, InnerHessianSeed::None);
@@ -1502,7 +1500,7 @@ fn hessian_seed_applies_only_to_genuinely_warm_started_solves() {
             None,
             InnerSolvePolicy { seed, ebe_variance: EbeVariance::Conditional, ..Default::default() },
         );
-        (r.eta, r.h_matrix, r.grad_norm, r.nll)
+        (r.eta, r.h_matrix, r.nll)
     };
     let cold_unseeded = solve(None, InnerHessianSeed::None);
     for kind in [InnerHessianSeed::GaussNewton, InnerHessianSeed::Exact] {
@@ -1531,14 +1529,14 @@ fn hessian_seed_applies_only_to_genuinely_warm_started_solves() {
         .expect("premise: the seed is in scope on this fixture");
         assert_ne!(
             (&forced.eta, forced.nll),
-            (&cold_unseeded.0, cold_unseeded.3),
+            (&cold_unseeded.0, cold_unseeded.2),
             "premise: the {kind:?}-seeded cold solve must differ in its last bits"
         );
         assert!(
-            (forced.nll - cold_unseeded.3).abs() < 1e-9,
+            (forced.nll - cold_unseeded.2).abs() < 1e-9,
             "premise: both metrics reach the same mode ({} vs {})",
             forced.nll,
-            cold_unseeded.3
+            cold_unseeded.2
         );
         assert_eq!(
             solve(None, kind),
@@ -1706,7 +1704,6 @@ fn test_inner_loop_stats_min_obs_filter() {
             converged: false, // unconverged
             used_fallback: false,
             nm_polished: false,
-            grad_norm: 0.0,
             nll: 1.0,
             kappas: Vec::new(),
             hard_reject: false,
@@ -1722,7 +1719,6 @@ fn test_inner_loop_stats_min_obs_filter() {
             converged: false, // also unconverged
             used_fallback: true,
             nm_polished: false,
-            grad_norm: 0.0,
             nll: 2.0,
             kappas: Vec::new(),
             hard_reject: false,
@@ -1759,7 +1755,6 @@ fn test_inner_loop_stats_counts_hard_reject_regardless_of_obs() {
         converged: false,
         used_fallback: false,
         nm_polished: false,
-        grad_norm: 0.0,
         nll: 1.0,
         kappas: Vec::new(),
         hard_reject,
@@ -5932,6 +5927,7 @@ fn inner_drivers_stop_on_repeated_exact_non_moves() {
                 None,
                 &never_stall,
                 false,
+                false,
             )
         } else {
             lbfgs_run(
@@ -5945,6 +5941,7 @@ fn inner_drivers_stop_on_repeated_exact_non_moves() {
                 Some(&metric),
                 None,
                 &never_stall,
+                false,
                 false,
             )
         };
@@ -5997,9 +5994,23 @@ fn inner_drivers_do_not_call_a_moving_gradient_stuck() {
                     None,
                     &never_stall,
                     false,
+                    false,
                 )
             } else {
-                lbfgs_run(&obj, None, &grad, &mut x, 2, 60, 1e-10, None, None, &never_stall, false)
+                lbfgs_run(
+                    &obj,
+                    None,
+                    &grad,
+                    &mut x,
+                    2,
+                    60,
+                    1e-10,
+                    None,
+                    None,
+                    &never_stall,
+                    false,
+                    false,
+                )
             };
             let name = if dense { "dense BFGS" } else { "L-BFGS" };
             assert_ne!(exit, InnerExit::Stuck, "{name}: a gradient that {case} is moving");
@@ -6035,9 +6046,10 @@ fn inner_drivers_do_not_call_a_moving_iterate_stuck() {
                 None,
                 &never_stall,
                 false,
+                false,
             )
         } else {
-            lbfgs_run(&obj, None, &grad, &mut x, 2, 60, 1e-20, m, None, &never_stall, false)
+            lbfgs_run(&obj, None, &grad, &mut x, 2, 60, 1e-20, m, None, &never_stall, false, false)
         };
         let name = if dense { "dense BFGS" } else { "L-BFGS" };
         assert_ne!(exit, InnerExit::Stuck, "{name}: the iterate moved to {x:?}");
@@ -6072,9 +6084,10 @@ fn inner_drivers_do_not_call_a_cumulative_drift_stuck() {
                 None,
                 &never_stall,
                 false,
+                false,
             )
         } else {
-            lbfgs_run(&obj, None, &grad, &mut x, 2, 30, 1e-20, m, None, &never_stall, false)
+            lbfgs_run(&obj, None, &grad, &mut x, 2, 30, 1e-20, m, None, &never_stall, false, false)
         };
         let name = if dense { "dense BFGS" } else { "L-BFGS" };
         assert_ne!(exit, InnerExit::Stuck, "{name}: the iterate drifted to {x:?}");
@@ -6346,7 +6359,6 @@ fn an_unusable_predicted_start_or_end_takes_the_mode() {
             converged: false,
             used_fallback: true,
             nm_polished: false,
-            grad_norm: 1.0,
             nll: at_start,
             kappas: Vec::new(),
             hard_reject: false,
@@ -6515,42 +6527,24 @@ fn a_carried_exact_seed_replaces_the_fresh_one_and_reaches_the_same_mode() {
     assert!(worst < 1e-10, "carried vs fresh seed reach different modes ({worst:.3e})");
 }
 
-/// The full-TMDD fixture of #2845 / #2868 (public: model and data inlined there), subject 13
-/// alone, at `TVKON = 1.342` and pinned `rodas4` at the default tolerances.
+/// The full-TMDD fixture of #2845 / #2868, read from the files `tests/ode_auto_tmdd_one_way.rs`
+/// pins (one copy, #3169): subject 13 alone, at `TVKON = 1.342` and pinned `rodas4` at the
+/// default tolerances.
 fn tmdd_2868_fixture() -> (CompiledModel, Subject, ModelParameters) {
-    let mut model = crate::parser::model_parser::parse_model_string(
-        "[parameters]\n  theta TVCL(0.3, 0.001, 10.0)\n  theta TVV(3.0, 0.1, 100.0)\n  \
-         theta TVKON(1.342, 0.01, 50.0)\n  theta TVKOFF(0.1, 0.001, 10.0)\n  \
-         theta TVKINT(0.05, 0.001, 5.0)\n  theta TVKSYN(0.5, 0.001, 50.0)\n  \
-         theta TVKDEG(0.05, 0.001, 5.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.04\n  \
-         sigma PROP_ERR ~ 0.04 (sd)\n\
-         [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)\n  \
-         KON = TVKON\n  KOFF = TVKOFF\n  KINT = TVKINT\n  KSYN = TVKSYN\n  KDEG = TVKDEG\n  \
-         KEL = CL / V\n\
-         [structural_model]\n  ode(obs_cmt=drug, states=[drug, target, complex])\n\
-         [odes]\n  init(target) = KSYN / KDEG\n  \
-         d/dt(drug) = -KEL * drug - (KON / V) * drug * target + KOFF * complex\n  \
-         d/dt(target) = KSYN - KDEG * target - (KON / V) * drug * target + KOFF * complex\n  \
-         d/dt(complex) = (KON / V) * drug * target - (KOFF + KINT) * complex\n\
-         [scaling]\n  y = drug / V\n\
-         [error_model]\n  DV ~ proportional(PROP_ERR)\n",
-    )
+    let mut model = crate::parser::model_parser::parse_model_string(include_str!(
+        "../../tests/fixtures/tmdd_auto_2845/model.ferx"
+    ))
     .expect("TMDD parses");
     model.ode_spec.as_mut().expect("an ODE model").solver_opts.method =
         crate::ode::OdeMethod::Rodas4;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let csv = dir.path().join("tmdd13.csv");
-    std::fs::write(
-        &csv,
-        "ID,TIME,DV,EVID,AMT,CMT,RATE,MDV\n13,0,.,1,500,1,0,1\n13,0.1,160.221,0,.,1,0,0\n\
-         13,0.5,161.833,0,.,1,0,0\n13,1,144.889,0,.,1,0,0\n13,2,129.135,0,.,1,0,0\n\
-         13,4,91.0425,0,.,1,0,0\n13,8,46.391,0,.,1,0,0\n13,24,2.69504,0,.,1,0,0\n\
-         13,48,0.05433,0,.,1,0,0\n13,96,0.002801,0,.,1,0,0\n",
-    )
-    .expect("write csv");
+    let csv = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/tmdd_auto_2845/data.csv");
     let pop = crate::read_nonmem_csv(&csv, None, None).expect("TMDD data loads");
-    let params = model.default_params.clone();
-    (model, pop.subjects[0].clone(), params)
+    let subject = pop.subjects.into_iter().find(|s| s.id == "13").expect("subject 13");
+    let mut params = model.default_params.clone();
+    let k = model.theta_names.iter().position(|n| n == "TVKON").expect("TVKON");
+    params.theta[k] = 1.342;
+    (model, subject, params)
 }
 
 /// #2868: the FD inner gradient on an integrating objective must find the mode the analytic
@@ -7127,7 +7121,6 @@ mod guard_stop {
             converged,
             used_fallback: false,
             nm_polished: false,
-            grad_norm: 0.0,
             nll: 0.0,
             kappas: Vec::new(),
             hard_reject,
@@ -7242,9 +7235,8 @@ fn gradient_timing_follows_each_fits_reading_of_the_variable() {
     assert!(t.start().is_none());
 }
 
-/// The mode's predictions are handed back bit for bit from the one walk kept per solve, also
-/// where the search's last walk was another point (a probe beside the mode), and a solve of an
-/// ODE model holds one entry however many points it visited. Mutation: drop the kept walk's
+/// The mode's predictions are handed back bit for bit from the walks kept per solve, also
+/// where the search's last walk was another point (a trial beside the mode). Mutation: drop the kept walk's
 /// read-back at the end of the solve -> `ipreds` is `None` for the solves counted below.
 #[test]
 fn the_kept_walk_returns_the_modes_predictions_bit_for_bit() {
@@ -7293,6 +7285,35 @@ fn the_kept_walk_returns_the_modes_predictions_bit_for_bit() {
     eprintln!("{n_some} solves returned ipreds, {restored} from the kept walk");
     assert_eq!(n_some, 8, "every ODE solve hands its predictions back");
     assert!(restored > 0, "fixture: a solve whose last walk was another point");
+}
+
+/// The mode is kept whether it ties a point walked before it or one walked after it (#3042):
+/// the tie the test above meets on macOS arm64 only, forced here on every platform. Mutations:
+/// keep only the first of a tie (`<`) -> the first case fails; only the latest (`<=`) -> the
+/// second fails; `held` reads slot 0 only -> the `held` assert fails; drop the guard on
+/// non-finite and sentinel values -> the last three fail.
+#[test]
+fn kept_walks_hold_the_mode_on_either_side_of_a_tie() {
+    use crate::stats::likelihood::SUBJECT_SENTINEL_NLL as S;
+    let take = |walks: &[([f64; 1], f64)], mode: f64| {
+        let mut kept = KeptWalks::default();
+        for (e, v) in walks {
+            kept.offer(e, *v, &[e[0] * 10.0]);
+        }
+        kept.take_at(&[mode], 1)
+    };
+    let (a, m, b) = (([1.0], 2.0), ([2.0], 2.0), ([3.0], 2.0));
+    assert_eq!(take(&[a, m], 2.0), Some(vec![20.0]), "the mode ties an earlier point");
+    assert_eq!(take(&[m, b], 2.0), Some(vec![20.0]), "a later trial ties the mode");
+    assert_eq!(take(&[m, ([5.0], f64::NAN)], 2.0), Some(vec![20.0]), "NaN is never kept");
+    assert_eq!(take(&[([5.0], f64::NAN), m], 2.0), Some(vec![20.0]), "NaN does not block");
+    let inf = ([6.0], f64::NEG_INFINITY);
+    assert_eq!(take(&[inf, m], 2.0), Some(vec![20.0]), "-inf is never kept");
+    assert_eq!(take(&[([5.0], S), ([6.0], S)], 6.0), None, "the sentinel is never kept");
+    let mut kept = KeptWalks::default();
+    kept.offer(&[2.0], 2.0, &[20.0]);
+    kept.offer(&[3.0], 2.0, &[30.0]);
+    assert_eq!(kept.held(&[3.0]), Some(2.0), "`held` reads the tie slot");
 }
 
 /// A subject with no observations (doses only) has a prior-only inner problem and no data term

@@ -3,6 +3,7 @@
 //! refinement against that factorization) and its steady-state call (the implicit function
 //! theorem), each to second order in η.
 use super::*;
+use crate::sens::num::vm::VmArith;
 use crate::sens::num::PkNum;
 
 /// The second-order layout over 2 η: value, `∂_0`, `∂_1`, `∂²_00`, `∂²_10`, `∂²_11`.
@@ -1217,6 +1218,27 @@ fn sqrt_at_zero_is_flat_in_a_compiled_plan() {
     let (v, g, h) = derivs_of(&[0.25], 1, true, &|t| Some(vec![t[0].sqrt()])).unwrap();
     assert_eq!(v[0], 0.5);
     assert!((g[0][0] - 1.0).abs() < 1e-12 && (h[0][0] + 2.0).abs() < 1e-12);
+}
+
+/// The bytecode VM's `sqrt` (`PkNum::sqrt_vm`) records one total node, not branches (#3002):
+/// recorded at a positive argument and run at zero or below, the plan's checks hold and it reads
+/// the VM's flat `+0`. As branches they were guards, and inside an ODE loop body a failed guard
+/// declines the segment: a QSS TMDD's `sqrt` in `[odes]` sent 23 of 36 subjects to FD.
+#[test]
+fn a_recorded_vm_sqrt_holds_at_a_non_positive_argument() {
+    for (at, v, d, h) in [
+        (0.36, 0.6, 1.0 / 1.2, -0.25 / 0.36f64.powf(1.5)),
+        (0.0, 0.0, 0.0, 0.0),
+        (-0.25, 0.0, 0.0, 0.0),
+    ] {
+        let out = run2(|e| vec![e[0].sqrt_vm()], [0.25, 0.0], [at, 0.0]);
+        close(out[0][0], v, "value");
+        close(out[0][1], d, "d/du");
+        close(out[0][3], h, "d2/du2");
+        if at <= 0.0 {
+            assert_eq!((out[0][1], out[0][3]), (0.0, 0.0), "flat at {at}");
+        }
+    }
 }
 
 /// A plan resolves each `(layout, direction)` once, in a slot read without a lock: the same
@@ -2741,4 +2763,39 @@ fn a_tighter_ode_scope_leaves_its_pools_workers_empty() {
     assert!(again.contains(&before), "fixture: the cached pool is the one leased again");
     assert_eq!(after, vec![0, 0], "the scope's workers were left empty");
     drop(guard);
+}
+
+/// The exact Jacobian of a power at a zero base (`kernel_jit::jacobian`, what a Rosenbrock
+/// step's start body records) is the forward duals' slope there, finite to second order: `0`
+/// below 1 — not `0.56·0^(−0.44) = inf`, which left `W` singular at every step size, so a Hill
+/// term on a concentration that starts at zero never took a stiff step (#3158) — and `1` for
+/// `x¹`, which is `x` (#3158 review). Recorded on either side of the zero base and run on
+/// either side. Dies when the `Flat::Pow` tangent drops its zero-base selection (the `inf`) or
+/// its `e = 1` arm (`x¹`'s `J` reads `0`).
+#[test]
+fn a_recorded_jacobian_of_a_power_at_a_zero_base_is_the_duals_slope() {
+    for n in [0.56, 1.0] {
+        let jac_of = |e: &[Tr]| -> Vec<Tr> {
+            let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+                du[0] = PkNum::pow(u[0], Tr::k(n)) * p[0]
+            };
+            let (mut f, mut j, mut ft) = ([Tr::k(0.0)], [Tr::k(0.0)], [Tr::k(0.0)]);
+            jacobian(&rhs, &e[..1], &e[1..], Tr::k(0.0), &mut f, &mut j, &mut ft);
+            vec![j[0]]
+        };
+        for (record_at, at) in [(0.5, 0.0), (0.0, 0.0), (0.0, 0.5)] {
+            let out = run2(jac_of, [record_at, 3.0], [at, 3.0]);
+            let what = format!("n = {n}, recorded at {record_at}, run at {at}");
+            assert!(out[0].iter().all(|x| x.is_finite()), "{what}: {:?}", out[0]);
+            let slope = if n == 1.0 {
+                1.0
+            } else if at == 0.0 {
+                0.0
+            } else {
+                n * f64::powf(at, n - 1.0)
+            };
+            close(out[0][0], slope * 3.0, &format!("J, {what}"));
+            close(out[0][2], slope, &format!("dJ/dp, {what}"));
+        }
+    }
 }

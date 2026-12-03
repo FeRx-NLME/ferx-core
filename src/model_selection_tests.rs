@@ -855,6 +855,7 @@ fn verdict_lists_every_failed_gate_in_field_order() {
     r.covariance_status = CovarianceStatus::Failed;
     r.covariance_matrix = Some(cov_with_corr(0.99));
     r.cov_condition_number = Some(5e4);
+    r.se_theta = Some(vec![0.01, 100.0, 0.005]); // V: 5000 %
     r.warnings_structured.push(boundary_warning(true));
     r.theta_init = r.theta.clone();
     r.omega_init = r.omega.clone();
@@ -866,7 +867,7 @@ fn verdict_lists_every_failed_gate_in_field_order() {
         v.failures.iter().map(|f| f.split_whitespace().next().unwrap()).collect();
     assert_eq!(
         heads,
-        ["did", "covariance", "condition", "parameter", "estimate", "stalled"],
+        ["did", "covariance", "condition", "parameter", "relative", "estimate", "stalled"],
         "{v:?}"
     );
     assert!(v.skipped.is_empty());
@@ -880,6 +881,7 @@ fn strictness_serde_fills_missing_keys_from_default() {
     assert!(s.require_converged);
     assert_eq!(s.max_condition_number, Some(1000.0));
     assert_eq!(s.max_correlation, Some(0.95));
+    assert_eq!(s.max_rse_pct, Some(1000.0));
     let none: Strictness = serde_json::from_str("{}").unwrap();
     assert_eq!(none, Strictness::default());
 }
@@ -916,8 +918,8 @@ fn regularized_warning() -> WarningEntry {
 /// The failure reason, pinned whole: every clause of it is a claim a search report prints.
 const REGULARIZED_FAILURE: &str = "covariance matrix regularized: the Hessian had a direction \
      of negative or near-zero curvature that the covariance step's eigenvalue floor replaced, \
-     so the condition number and correlations read from it describe the floored matrix, not \
-     the fit (see the `covariance_regularized` warning)";
+     so the condition number, correlations and standard errors read from it describe the \
+     floored matrix, not the fit (see the `covariance_regularized` warning)";
 
 /// #1512: a collapsed peripheral compartment (V2 → 0, Q free) leaves one flat Hessian
 /// direction, the eigenvalue floor replaces it, and the matrix the condition-number and
@@ -938,9 +940,11 @@ fn a_regularized_covariance_fails_the_matrix_reading_gates() {
     let mut r = clean_fit();
     let cond_only = Strictness { max_condition_number: Some(1000.0), ..Strictness::none() };
     let corr_only = Strictness { max_correlation: Some(0.95), ..Strictness::none() };
-    // The premise: without the warning, both numeric gates pass this matrix.
+    let rse_only = Strictness { max_rse_pct: Some(1000.0), ..Strictness::none() };
+    // The premise: without the warning, every numeric gate passes this matrix.
     assert!(check_strictness(&r, &cond_only).passed);
     assert!(check_strictness(&r, &corr_only).passed);
+    assert!(check_strictness(&r, &rse_only).passed);
     assert!(check_strictness(&r, &Strictness::default()).passed);
 
     // A different covariance-step note is not a floored Hessian — including the non-finite
@@ -956,19 +960,88 @@ fn a_regularized_covariance_fails_the_matrix_reading_gates() {
     assert!(check_strictness(&r, &Strictness::default()).passed, "other_category / offdiag_note");
 
     r.warnings_structured.push(regularized_warning());
-    for (label, s) in
-        [("cond_only", &cond_only), ("corr_only", &corr_only), ("default", &Strictness::default())]
-    {
+    for (label, s) in [
+        ("cond_only", &cond_only),
+        ("corr_only", &corr_only),
+        ("rse_only", &rse_only),
+        ("default", &Strictness::default()),
+    ] {
         let v = check_strictness(&r, s);
         assert!(!v.passed, "{label} enabled: {v:?}");
         assert_eq!(v.failures.len(), 1, "{label}: {v:?}");
         assert_eq!(v.failures[0], REGULARIZED_FAILURE, "{label}");
     }
 
-    // Neither matrix-reading gate enabled: nothing reads the floored matrix.
-    let others_on =
-        Strictness { max_condition_number: None, max_correlation: None, ..Strictness::default() };
+    // No covariance-reading gate enabled: nothing reads the floored matrix.
+    let others_on = Strictness {
+        max_condition_number: None,
+        max_correlation: None,
+        max_rse_pct: None,
+        ..Strictness::default()
+    };
     assert!(check_strictness(&r, &others_on).passed);
+}
+
+/// #1557: a collapsed peripheral whose covariance step did **not** floor leaves a
+/// well-conditioned matrix (measured on warfarin's one-peripheral candidate: condition
+/// number 12.5, max |r| 0.84) and RSEs of 64 087 % (TVQ) and 27 005 % (TVV2); before the RSE
+/// gate, `Strictness::default()` passed it with `failures = []`.
+///
+/// The fixture keeps `clean_fit`'s condition number (5.0) and zero correlations, so only the
+/// RSE gate can fail it. Straddle: V's RSE at exactly 1000 % passes (the bound is strict), at
+/// the measured 27 005 % fails, under the default. Mutations: dropping the gate or the
+/// default reddens the `collapsed` arm; `>=` for `>` reddens the `at_bound` arm; reading a
+/// fixed θ or a θ at zero (`theta_rses_above`'s skips) reddens those arms; failing instead of
+/// skipping when there are no SEs reddens the `no_se` arm.
+#[test]
+fn max_rse_pct_fails_an_unfloored_collapse_the_matrix_gates_pass() {
+    let base = clean_fit();
+    // clean_fit: V = 2.0, se 0.02 → RSE 1 %.
+    assert_eq!(base.theta_names[1], "V");
+    assert_eq!(base.theta[1], 2.0);
+    let with_v_se = |se: f64| {
+        let mut r = clean_fit();
+        r.se_theta.as_mut().unwrap()[1] = se;
+        r
+    };
+    let rse_only = Strictness { max_rse_pct: Some(1000.0), ..Strictness::none() };
+    let matrix_gates = Strictness { max_rse_pct: None, ..Strictness::default() };
+    assert_eq!(Strictness::default().max_rse_pct, Some(1000.0));
+
+    // 100·20/2 = 1000 % exactly.
+    let at_bound = with_v_se(20.0);
+    assert!(check_strictness(&at_bound, &Strictness::default()).passed, "at_bound");
+
+    // 27 005 %.
+    let collapsed = with_v_se(540.1);
+    // The premise: the matrix-reading gates pass it, as they did on the measured fit.
+    assert!(check_strictness(&collapsed, &matrix_gates).passed, "premise");
+    for (label, s) in [("rse_only", &rse_only), ("default", &Strictness::default())] {
+        let v = check_strictness(&collapsed, s);
+        assert!(!v.passed, "collapsed / {label}: {v:?}");
+        assert_eq!(
+            v.failures,
+            vec!["relative standard error exceeds 1000.0%: V (27005.0%)".to_string()],
+            "{label}"
+        );
+        assert!(v.skipped.is_empty(), "{label}: {v:?}");
+    }
+
+    // Free θ only, and only a θ with an RSE.
+    let mut fixed = collapsed.clone();
+    fixed.theta_fixed[1] = true;
+    assert!(check_strictness(&fixed, &rse_only).passed, "fixed");
+    let mut at_zero = collapsed.clone();
+    at_zero.theta[1] = 0.0;
+    assert!(check_strictness(&at_zero, &rse_only).passed, "at_zero");
+
+    // No SEs: nothing to read — skipped, not failed or silently passed.
+    let mut no_se = collapsed;
+    no_se.se_theta = None;
+    let v = check_strictness(&no_se, &rse_only);
+    assert!(v.passed, "no_se: {v:?}");
+    assert_eq!(v.skipped.len(), 1, "no_se: {v:?}");
+    assert!(v.skipped[0].starts_with("relative standard error:"), "{v:?}");
 }
 
 /// #2973: a fit with no information criterion (`FitResult::bic` is `None`) has no BIC of any

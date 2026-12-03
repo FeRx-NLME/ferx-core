@@ -372,7 +372,7 @@ fn add_covariate_relation(text: &mut ModelText, rel: &Relation) -> Result<(), St
 }
 
 fn drop_covariate_relation(text: &mut ModelText, param: &str, cov: &str) -> Result<(), String> {
-    let Some(span) = find_relation_decl(text, param, cov) else {
+    let Some((span, _)) = find_relation_decl(text, param, cov) else {
         return Err(format!(
             "ferx-core::edit: [covariate_model] declares no `{param} ~ {cov}` relation to drop"
         ));
@@ -389,7 +389,7 @@ fn drop_covariate_relation(text: &mut ModelText, param: &str, cov: &str) -> Resu
 /// Reads only as far as the pair — the form and the `=> …` clause are the
 /// parser's business, and a relation this cannot address is one the parser
 /// would reject anyway.
-fn find_relation_decl(text: &ModelText, param: &str, cov: &str) -> Option<Range<usize>> {
+fn find_relation_decl(text: &ModelText, param: &str, cov: &str) -> Option<(Range<usize>, String)> {
     find_decl(text, "covariate_model", |code| {
         let body = code.split("=>").next().unwrap_or(code);
         let Some((p, rest)) = body.split_once('~') else {
@@ -397,7 +397,6 @@ fn find_relation_decl(text: &ModelText, param: &str, cov: &str) -> Option<Range<
         };
         p.trim() == param && rest.trim().split_whitespace().next() == Some(cov)
     })
-    .map(|(span, _)| span)
 }
 
 // ── η surgery ───────────────────────────────────────────────────────────────
@@ -656,7 +655,16 @@ fn drop_random_effect(
     // removed.
     let mut skip: Vec<usize> = decl_span.clone().collect();
     skip.extend(stale.iter().copied());
+    // An `[eta_shape]` line shaping it (#1716) is no reader: it goes with the declaration.
+    let shape_lines: Vec<usize> = text
+        .logical_lines("eta_shape")
+        .into_iter()
+        .filter(|(_, code)| code.split('~').next().is_some_and(|l| l.trim() == name))
+        .flat_map(|(span, _)| span)
+        .collect();
+    skip.extend(shape_lines.iter().copied());
     if !text.identifiers_excluding(&skip).contains(&name) {
+        stale.extend(shape_lines);
         if in_block {
             let names = block_names(&kind.block_re().captures(&decl_code).expect("a block")[2]);
             let keep: Vec<usize> = (0..names.len()).filter(|k| names[*k] != name).collect();
@@ -1374,6 +1382,18 @@ pub(crate) fn read_error_spec(text: &ModelText) -> Result<Option<ErrorSpecText>,
 fn seed_inits(text: &mut ModelText, fit: &FitResult) -> Result<(), String> {
     let theta: HashMap<&str, f64> =
         fit.theta_names.iter().map(|s| s.as_str()).zip(fit.theta.iter().copied()).collect();
+    // An auto-declared shape θ (`ETA_CL ~ boxcox()` → `LAMBDA_ETA_CL`, #1716) has no
+    // `theta` line to rewrite: name it on the `[eta_shape]` line and declare it with its
+    // fitted value, so the edited model starts where the fit ended rather than at λ = 0.01.
+    for (span, code) in text.logical_lines("eta_shape") {
+        let init_of = |n: &str| theta.get(n).copied().filter(|v| v.is_finite()).map(num);
+        let Some((line, decl)) = crate::parser::eta_shape::pin_auto_theta(&code, init_of) else {
+            continue;
+        };
+        let stale = text.set_span(&span, &line);
+        text.delete_lines(stale);
+        text.append_to_block("parameters", &decl);
+    }
     let eta_index: HashMap<&str, usize> =
         fit.eta_names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
     let sigma: HashMap<&str, f64> =
@@ -1467,8 +1487,64 @@ fn seed_inits(text: &mut ModelText, fit: &FitResult) -> Result<(), String> {
             );
         }
     }
+    // A `[covariate_model]` coefficient has no `[parameters]` line unless the modeller wrote
+    // one (#2864). Each fitted one goes into its relation's `=>` clause as `NAME(estimate)`,
+    // which keeps the form's default bounds; a part that states its bounds keeps them.
+    let declared: HashSet<String> = text
+        .logical_lines("parameters")
+        .iter()
+        .filter_map(|(_, c)| THETA_RE.captures(c).map(|m| m[2].to_string()))
+        .collect();
+    for rel in &fit.covariate_relations {
+        if rel.thetas.is_empty()
+            || rel
+                .thetas
+                .iter()
+                .any(|t| t.fixed || !t.estimate.is_finite() || declared.contains(&t.name))
+        {
+            continue;
+        }
+        let Some((span, code)) = find_relation_decl(text, &rel.parameter, &rel.covariate) else {
+            continue;
+        };
+        let (body, clause) = code.split_once("=>").unwrap_or((&code, ""));
+        // A line of another form generates other θ, so it is left as written.
+        let form = body.split_once('~').and_then(|(_, r)| r.split_whitespace().nth(1));
+        if !form.is_some_and(|f| f.split('(').next().unwrap().eq_ignore_ascii_case(&rel.form)) {
+            continue;
+        }
+        let stated: HashMap<String, String> =
+            crate::parser::model_parser::split_top_level_args(clause)
+                .iter()
+                .filter_map(|p| p.trim().strip_suffix(')')?.split_once('('))
+                .map(|(n, a)| (n.trim().to_string(), a.to_string()))
+                .collect();
+        // `{:?}` round-trips exactly: a 15-digit init on a default bound computed at full
+        // precision (`1/(centre - min)`) could land outside it. A log-packed θ on a stated
+        // bound carries the `exp(ln(bound))` noise `{:?}` keeps, so it is clamped back.
+        let parts: Vec<String> = rel
+            .thetas
+            .iter()
+            .map(|t| match stated.get(&t.name).and_then(|a| a.split_once(',')) {
+                Some((_, bounds)) => {
+                    let est = clamp_into_stated(t.estimate, bounds);
+                    format!("{}({est:?}, {})", t.name, bounds.trim())
+                }
+                None => format!("{}({:?})", t.name, t.estimate),
+            })
+            .collect();
+        stale.extend(text.set_span(&span, &format!("{} => {}", body.trim_end(), parts.join(", "))));
+    }
     text.delete_lines(stale);
     Ok(())
+}
+
+/// `estimate` inside a `=>` part's stated `lower, upper`.
+fn clamp_into_stated(estimate: f64, bounds: &str) -> f64 {
+    match bounds.split_once(',').map(|(l, u)| (l.trim().parse::<f64>(), u.trim().parse::<f64>())) {
+        Some((Ok(lower), Ok(upper))) => estimate.max(lower).min(upper),
+        _ => estimate,
+    }
 }
 
 // ── [fit_options] ───────────────────────────────────────────────────────────

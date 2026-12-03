@@ -21,7 +21,7 @@ SIR uses the maximum likelihood estimates and their covariance matrix as a propo
 2. **Importance weighting**: For each sample, compute the objective function value (OFV) and calculate an importance weight based on the ratio of the true likelihood to the proposal density
 3. **Resample**: Draw m vectors (with replacement) proportional to the importance weights
 
-The resampled vectors approximate the true parameter uncertainty distribution. Confidence intervals are derived from their empirical percentiles.
+The resampled vectors approximate the true parameter uncertainty distribution. Confidence intervals are derived from their empirical percentiles; [How the intervals are computed](#how-the-intervals-are-computed) gives the exact rule.
 
 A probability-scale theta (`inv_logit(logit(THETA) + ETA)`) is proposed on the logit scale rather than on its packed $\log\theta$ scale, whose proposal has no ceiling at 1. The covariance is carried over by the delta method, and each importance weight includes the Jacobian $|dx / d\operatorname{logit}\theta|$ of its packed coordinate $x$: $1 - \theta$ for the usual $x = \log\theta$, $\theta(1 - \theta)$ when a negative lower bound packs it as $x = \theta$. Only the proposal changes; the target is still the likelihood over the packed parameter box, now without the region $\theta \ge 1$ where `logit` is clamped ([#1548](https://github.com/FeRx-NLME/ferx-core/issues/1548)).
 
@@ -46,7 +46,7 @@ Add `sir = true` to the `[fit_options]` block. The covariance step must also be 
 | `sir_samples` | `1000` | Number of proposal samples (M). Higher values give more reliable weights but take longer |
 | `sir_resamples` | `250` | Number of resampled vectors (m). Must be less than `sir_samples` |
 | `sir_seed` | `12345` | RNG seed for reproducibility |
-| `sir_keep_samples` | `false` | Retain the resampled parameter vectors on `FitResult.sir_resamples_packed`. Required for `simulate_with_uncertainty()` with `UncertaintyMethod::Sir`. Adds `n_resamples × n_packed × 8` bytes to the result |
+| `sir_keep_samples` | `false` | Retain the resampled parameter vectors on `FitResult.sir_resamples_packed`, with one name, block and packing per column on `FitResult.sir_resamples_columns` (see [Column descriptors](parameterization.qmd#column-descriptors)). Required for `simulate_with_uncertainty()` with `UncertaintyMethod::Sir`. Adds `n_resamples × n_packed × 8` bytes to the result |
 | `sir_df` | `5.0` | Degrees of freedom ν for the Student-t proposal. Heavier tails (small ν) improve ESS for parameters near boundaries such as omega variances. `normal` (or `mvn`) selects a multivariate-normal proposal (ν = ∞, #1819). Dosne (2017) recommends ν=5. |
 | `sir_scale` | `packed` | The scale the target is flat on: `packed` (log-sd for variances) or `natural` (variances, the PsN convention). See [Choosing the target scale](#choosing-the-target-scale) |
 
@@ -56,6 +56,22 @@ SIR adds the following to the estimation output:
 
 - **95% CI** for each theta, omega, and sigma parameter, and for each IOV kappa variance (2.5th and 97.5th percentiles; omega and kappa: the diagonal variances). The fit YAML's `sir:` block is laid out in [Output Files](../output.qmd#sir-intervals-sir)
 - **Effective sample size (ESS)**: a diagnostic indicating how well the proposal distribution matches the true uncertainty. ESS close to M indicates a good match; ESS much less than m suggests the proposal is a poor fit
+
+### How the intervals are computed
+
+Every `sir_ci_*` bound is a percentile of the $m$ resampled vectors (`sir_resamples`), as follows ([#1864](https://github.com/FeRx-NLME/ferx-core/issues/1864)):
+
+1. **Which draws.** The $m$ resampled vectors, each counted once. The importance weights were already used by the resampling, so the vectors are not weighted again. A draw picked twice counts twice.
+2. **Which scale.** The natural, reported scale. Each packed vector is unpacked with `unpack_params(row, &params)`, the same back-transform the fit uses. θ is read as reported, Ω and κ as their diagonal **variances**, and σ as `ModelParameters::sigma` holds it.
+3. **Which percentile.** The 2.5th and 97.5th percentiles under Hyndman–Fan type 7, the default of R's `quantile()`, numpy's `quantile` and Julia's `Statistics.quantile`. With the $n$ values sorted ascending as $x_{(1)} \le \dots \le x_{(n)}$, $h = (n - 1)p + 1$ and $g = h - \lfloor h \rfloor$:
+
+$$
+Q(p) = (1 - g)\,x_{(\lfloor h \rfloor)} + g\,x_{(\lfloor h \rfloor + 1)}
+$$
+
+With the vectors retained (`sir_keep_samples = true`), a consumer reproduces the intervals from `FitResult.sir_resamples_packed`, or the `.fitrx` bundle's resamples, and can compute them at other levels the same way. In R, for a column `x` of unpacked natural-scale values, `quantile(x, c(0.025, 0.975))` (type 7 is the default) matches `sir_ci_*` to rounding.
+
+Before #1864 the bounds were nearest-rank values, `x[floor(0.025 n)]` and `x[ceil(0.975 n)]` (0-based). That rule is asymmetric: at $n = 200$ it took the 6th smallest and the 4th largest draw, so the interval sat one rank high and held 192 of the 200 draws, not 195. No standard quantile definition reproduces it.
 
 ## Diagnostics
 
@@ -81,10 +97,10 @@ FOCE fit (`method = foce`, no interaction), proposal = ML covariance matrix, def
 
 | Param | Estimate | SIR 95% CI |
 |---|---|---|
-| TVCL | 0.133 | [0.121, 0.146] |
-| TVV | 7.73 | [7.16, 8.20] |
-| TVKA | 0.725 | [0.517, 0.996] |
-| PROP_ERR | 0.0107 | [0.0093, 0.0134] |
+| TVCL | 0.133 | [0.121, 0.145] |
+| TVV | 7.73 | [7.16, 8.19] |
+| TVKA | 0.725 | [0.518, 0.995] |
+| PROP_ERR | 0.0107 | [0.0093, 0.0132] |
 
 Measured on Linux aarch64 (#1710). Earlier versions of this table (ESS 310 / 587 / 1097)
 were taken while a model-file `method = foce` still weighted SIR's draws with the
@@ -93,6 +109,8 @@ the same seed, those weights gave ESS 238 at 1000 draws here, and 4.9 of 1000 on
 
 Re-measured after #1722 (FOCE EBEs with the residual variance held at $f(\eta{=}0)$; macOS arm64): ESS 497 / 833 / 1730 and the 2000-sample θ CIs to the printed digits; the PROP_ERR upper limit reads 0.0136. Warfarin's σ ≈ 1% puts the two EBE conventions close, so the benchmark barely moves. The FOCE fit + covariance + SIR (2000 draws) runs in ~0.3 s
 (macOS arm64, release); the covariance step is now the FD stencil, ~0.1 s before #1722.
+
+The CIs above were re-measured after #1864 switched the percentile rule to type 7 (macOS arm64, ESS 832.6). The old nearest-rank rule took each upper bound about one rank high and each lower bound a fraction of a rank low; at 2000/250 that read TVCL 0.146, TVV 8.20, TVKA [0.517, 0.996] and PROP_ERR 0.0134 (Linux) / 0.0136 (macOS).
 
 ### Rank-deficient and non-identified proposals
 

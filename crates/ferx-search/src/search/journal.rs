@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! The candidate journal — what makes an interrupted search resumable (#1178).
 //!
 //! A model-space search is hours of `fit()` calls, and a search that has to
@@ -261,8 +262,9 @@ fn store_fit(dir: &Path, hash: &str, fit: &FitResult) -> Result<(), String> {
     std::fs::create_dir_all(fits_dir(dir))
         .map_err(|e| format!("cannot create `{}`: {e}", fits_dir(dir).display()))?;
     let temp = part_path(&final_path);
-    let text = serde_json::to_string(fit)
-        .map_err(|e| format!("cannot serialize the fit of `{hash}`: {e}"))?;
+    // `to_json_value`, the writer `from_json_str` pairs with: it stamps `schema_version`,
+    // so a fit cached under an older schema is a miss (a refit), not a misread.
+    let text = fit.to_json_value().to_string();
     std::fs::write(&temp, text).map_err(|e| format!("cannot write `{}`: {e}", temp.display()))?;
     std::fs::rename(&temp, &final_path).map_err(|e| {
         let _ = std::fs::remove_file(&temp);

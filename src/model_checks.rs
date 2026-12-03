@@ -1089,6 +1089,67 @@ pub(crate) fn check_covariate_levels(
     diags
 }
 
+/// How an `E_ENDPOINT_TV_COVARIATE` message names the time-varying input `name`: a data covariate
+/// by its column, a θ level block's synthesized index column (#2562) by the block (`__level_*` is
+/// engine plumbing).
+#[cfg(feature = "survival")]
+pub(crate) fn tv_reference(name: &str) -> String {
+    match tv_level_block(name) {
+        Some(block) => format!("θ level block `{block}`, whose level changes between records"),
+        None => format!("covariate `{name}`"),
+    }
+}
+
+/// The remedy sentence for [`tv_reference`]'s input, ending in `otherwise`.
+#[cfg(feature = "survival")]
+pub(crate) fn tv_remedy(name: &str, otherwise: &str) -> String {
+    match tv_level_block(name) {
+        Some(block) => tv_level_remedy(block, otherwise),
+        None => format!("Hold `{name}` constant within the subject, or {otherwise}."),
+    }
+}
+
+/// The re-key remedy sentence for level block `block`, ending in `otherwise`.
+#[cfg(feature = "survival")]
+fn tv_level_remedy(block: &str, otherwise: &str) -> String {
+    format!("Key {}, or {otherwise}.", tv_rekey(block))
+}
+
+/// The θ level block whose synthesized index column `name` is, if it is one: the one test
+/// every `E_ENDPOINT_TV_COVARIATE` text branches on (#2592).
+#[cfg(feature = "survival")]
+fn tv_level_block(name: &str) -> Option<&str> {
+    name.strip_prefix(crate::parser::model_parser::LEVEL_INDEX_PREFIX)
+}
+
+/// The object of the re-key remedy, after "key": the one wording every level arm uses.
+#[cfg(feature = "survival")]
+fn tv_rekey(block: &str) -> String {
+    format!("`{block}` on columns that are constant within the subject")
+}
+
+/// [`tv_remedy`] for a θ level block's index; `covariate`, verbatim, for a data covariate
+/// (whose remedy sentence differs per arm, #2592).
+#[cfg(feature = "survival")]
+fn tv_remedy_or(name: &str, otherwise: &str, covariate: &str) -> String {
+    match tv_level_block(name) {
+        Some(block) => tv_level_remedy(block, otherwise),
+        None => covariate.to_string(),
+    }
+}
+
+/// [`tv_reference`] as the subject of "is time-varying": a level block's relative clause
+/// is closed by a comma (#2592).
+#[cfg(feature = "survival")]
+fn tv_subject(name: &str) -> String {
+    let reference = tv_reference(name);
+    if tv_level_block(name).is_some() {
+        reference + ","
+    } else {
+        reference
+    }
+}
+
 /// Reject a model / dataset where a **survival hazard references a time-varying covariate**,
 /// currently silently frozen at its baseline value (#741).
 ///
@@ -1101,43 +1162,22 @@ pub(crate) fn check_covariate_levels(
 ///   * an **analytic** hazard rejects only when a covariate its *own* closed-form parameters
 ///     reference (`hazard_covariates`) is time-varying (a covariate used solely by a shared PK
 ///     model, e.g. a frailty-only joint fit, is fine);
-///   * an **ODE-accumulated** hazard rejects on *any* time-varying covariate, since the whole
-///     PK-parameter vector is frozen at `t=0`.
+///   * an **ODE-accumulated** hazard rejects a time-varying covariate only when it reaches an
+///     individual parameter the frozen `[odes]` solve feeds into the cumulative-hazard state
+///     (#3155): a column nothing in that slice reads cannot change the hazard, so the `t=0`
+///     snapshot is exact for it.
 ///
 /// Returns an empty list when none applies, else one `E_ENDPOINT_TV_COVARIATE` error whose block
-/// is the endpoint's (`binary_model`, `markov_model` or `event_model`). `fit()` and every predict
-/// / simulate entry point surface it as an `Err` (#898); `ferx check` through
+/// is the endpoint's (`binary_model`, `count_model`, `markov_model` or `event_model`). `fit()`
+/// and every predict / simulate entry point surface it as an `Err` (#898); `ferx check` through
 /// [`check_model_data_rule`] (#1774).
-///
-/// How an `E_ENDPOINT_TV_COVARIATE` message names the time-varying input `name`: a data covariate
-/// by its column, a θ level block's synthesized index column (#2562) by the block (`__level_*` is
-/// engine plumbing).
-#[cfg(feature = "survival")]
-pub(crate) fn tv_reference(name: &str) -> String {
-    match name.strip_prefix(crate::parser::model_parser::LEVEL_INDEX_PREFIX) {
-        Some(block) => format!("θ level block `{block}`, whose level changes between records"),
-        None => format!("covariate `{name}`"),
-    }
-}
-
-/// The remedy sentence for [`tv_reference`]'s input, ending in `otherwise`.
-#[cfg(feature = "survival")]
-pub(crate) fn tv_remedy(name: &str, otherwise: &str) -> String {
-    match name.strip_prefix(crate::parser::model_parser::LEVEL_INDEX_PREFIX) {
-        Some(block) => format!(
-            "Key `{block}` on columns that are constant within the subject, or {otherwise}."
-        ),
-        None => format!("Hold `{name}` constant within the subject, or {otherwise}."),
-    }
-}
-
 #[cfg(feature = "survival")]
 pub(crate) fn check_survival_tv_covariates(
     model: &CompiledModel, population: &Population,
 ) -> Vec<Diagnostic> {
     use crate::types::{EndpointLikelihood, HazardSpec};
-    // One code for the four texts: the cause is the same (a time-varying covariate read
-    // by a closure that takes no time), and only the endpoint's block differs.
+    // One code for every text: the cause is the same (a time-varying covariate read by a
+    // closure that takes no time), and only the endpoint's block differs.
     let refuse = |block: &str, message: String| {
         vec![Diagnostic::error("E_ENDPOINT_TV_COVARIATE", message).with_block(block)]
     };
@@ -1237,8 +1277,8 @@ pub(crate) fn check_survival_tv_covariates(
                 }
                 continue;
             }
-            // CTMM (#759): the generator is built once per subject from the baseline
-            // covariate snapshot (time-homogeneous — a drug-driven Q(t) is Phase 6), so a
+            // CTMM (#759): the intensities read the subject's baseline covariate snapshot,
+            // whether the generator is time-homogeneous or drug-driven (#1854), so a
             // time-varying covariate on a transition intensity would be silently frozen.
             #[cfg(feature = "markov")]
             if let EndpointLikelihood::Ctmm { generator_covariates, generator_states, .. } =
@@ -1250,15 +1290,19 @@ pub(crate) fn check_survival_tv_covariates(
                     return refuse(
                         "markov_model",
                         format!(
-                        "[markov_model] on CMT={cmt}: a transition intensity references {}, \
+                            "[markov_model] on CMT={cmt}: a transition intensity references {}, \
                          which is time-varying for subject `{}`. Time-varying covariates \
-                         on the generator are not yet supported — the generator is evaluated at the \
-                         baseline covariate value (time-homogeneous CTMM), so the fit would \
-                         silently use the wrong intensity (#741). A drug-driven Q(t) is Phase 6; \
-                         use a time-constant (baseline) covariate for now.",
-                        tv_reference(name),
-                        subject.id
-                    ),
+                         on the transition intensities are not yet supported — they are \
+                         evaluated at the baseline covariate value, so the fit would \
+                         silently use the wrong intensity (#741). {}",
+                            tv_reference(name),
+                            subject.id,
+                            tv_remedy_or(
+                                name,
+                                "keep the block out of the intensities",
+                                "Use a time-constant (baseline) covariate for now.",
+                            ),
+                        ),
                     );
                 }
                 // A drug-driven generator also reads the `[odes]` solve, which runs under
@@ -1266,7 +1310,8 @@ pub(crate) fn check_survival_tv_covariates(
                 // it integrates (CL, V, …) is frozen too, although no intensity names it
                 // (#1854). Time-homogeneous generators never solve the ODE.
                 if !generator_states.is_empty() {
-                    match ctmm_tv_covariate_on_disposition(model, generator_states, &tv) {
+                    let states: Vec<usize> = generator_states.iter().map(|&(_, i)| i).collect();
+                    match tv_covariate_reaching_states(model, &states, &tv) {
                         Ok(None) => {}
                         Ok(Some((name, param, site))) => {
                             return refuse(
@@ -1275,33 +1320,35 @@ pub(crate) fn check_survival_tv_covariates(
                                     "[markov_model] on CMT={cmt}: the drug-driven \
                                  (time-inhomogeneous) CTMM generator reads model states solved \
                                  with the individual parameters at their baseline covariate \
-                                 values, but `{param}` reads covariate `{name}`, which is \
-                                 time-varying for subject `{}`, and {site} it. Time-varying \
-                                 covariates on the disposition a state-driven transition \
-                                 intensity reads are not yet supported (#1854): the Gaussian \
-                                 predictions evaluate `[individual_parameters]` at every record \
-                                 while the CTMM pass keeps the baseline value. Hold `{name}` \
-                                 constant within each subject for now.",
-                                    subject.id
+                                 values, but `{param}` reads {}, which is time-varying for \
+                                 subject `{}`, and {site} it. Time-varying covariates on the \
+                                 disposition a state-driven transition intensity reads are not \
+                                 yet supported (#1854): the Gaussian predictions evaluate \
+                                 `[individual_parameters]` at every record while the CTMM pass \
+                                 keeps the baseline value. {}",
+                                    tv_reference(&name),
+                                    subject.id,
+                                    tv_remedy_or(
+                                        &name,
+                                        "keep the block out of the disposition",
+                                        &format!(
+                                            "Hold `{name}` constant within each subject for now."
+                                        ),
+                                    ),
                                 ),
                             );
                         }
                         Err(()) => {
-                            let name = &tv[0];
                             return refuse(
                                 "markov_model",
-                                format!(
-                                "[markov_model] on CMT={cmt}: covariate `{name}` is time-varying \
-                                 for subject `{}`, and this model's drug-driven \
-                                 (time-inhomogeneous) CTMM generator reads an [odes] solve run \
-                                 at the baseline covariate values, but it has no compiled \
-                                 `[odes]` / `[individual_parameters]` program, so whether the \
-                                 covariate reaches that solve cannot be determined (#1854). \
-                                 Build the model through `parse_model_string` / \
-                                 `parse_model_file`, or hold the covariate constant within each \
-                                 subject.",
-                                subject.id
-                            ),
+                                tv_unanalysable(
+                                    &format!("[markov_model] on CMT={cmt}"),
+                                    "drug-driven (time-inhomogeneous) CTMM generator reads an \
+                                     [odes] solve run",
+                                    "#1854",
+                                    &tv[0],
+                                    &subject.id,
+                                ),
                             );
                         }
                     }
@@ -1319,32 +1366,65 @@ pub(crate) fn check_survival_tv_covariates(
                         return refuse(
                             "event_model",
                             format!(
-                            "[event_model] on CMT={cmt}: the survival hazard references covariate \
-                             `{name}`, which is time-varying for subject `{}`. Time-varying \
+                            "[event_model] on CMT={cmt}: the survival hazard references {}, \
+                             which is time-varying for subject `{}`. Time-varying \
                              covariates on a hazard are not yet supported — the analytic hazard is \
                              evaluated at the baseline covariate value, so the fit would silently \
-                             use the wrong hazard (#741). Use a time-constant (baseline) covariate \
-                             on the hazard for now.",
-                            subject.id
+                             use the wrong hazard (#741). {}",
+                            tv_reference(name),
+                            subject.id,
+                            tv_remedy_or(
+                                name,
+                                "keep the block out of the hazard's parameters",
+                                "Use a time-constant (baseline) covariate on the hazard for now.",
+                            ),
                         ),
                         );
                     }
                 }
-                HazardSpec::OdeAccumulated { .. } => {
-                    // Any time-varying covariate is frozen by the survival ODE solve's t=0
-                    // PK-parameter snapshot; name the first one deterministically (`tv` is sorted).
-                    let name = &tv[0];
-                    return refuse(
-                        "event_model",
-                        format!(
-                        "[event_model] on CMT={cmt}: the ODE-accumulated (joint PK-TTE) hazard is \
-                         integrated with covariates frozen at their t=0 baseline, but covariate \
-                         `{name}` is time-varying for subject `{}`. Time-varying covariates on a \
-                         drug-driven hazard are not yet supported (#741). Hold the covariate \
-                         constant within each subject for now.",
-                        subject.id
-                    ),
-                    );
+                HazardSpec::OdeAccumulated { chz_state } => {
+                    // The survival ODE solve freezes the individual parameters at the
+                    // baseline covariates; only a covariate reaching one the accumulator
+                    // depends on is frozen into the hazard (#3155).
+                    match tv_covariate_reaching_states(model, &[*chz_state], &tv) {
+                        Ok(None) => {}
+                        Ok(Some((name, param, site))) => {
+                            return refuse(
+                                "event_model",
+                                format!(
+                                    "[event_model] on CMT={cmt}: the ODE-accumulated (joint \
+                                     PK-TTE) hazard is integrated with the individual parameters \
+                                     at their baseline covariate values, but `{param}` reads {}, \
+                                     which is time-varying for subject `{}`, and {site} it. \
+                                     Time-varying covariates on the disposition a drug-driven \
+                                     hazard reads are not yet supported (#741): the Gaussian \
+                                     predictions evaluate `[individual_parameters]` at every \
+                                     record while the hazard pass keeps the baseline value. {}",
+                                    tv_reference(&name),
+                                    subject.id,
+                                    tv_remedy_or(
+                                        &name,
+                                        "keep the block out of the hazard's parameters",
+                                        &format!(
+                                            "Hold `{name}` constant within each subject for now."
+                                        ),
+                                    ),
+                                ),
+                            );
+                        }
+                        Err(()) => {
+                            return refuse(
+                                "event_model",
+                                tv_unanalysable(
+                                    &format!("[event_model] on CMT={cmt}"),
+                                    "ODE-accumulated (joint PK-TTE) hazard is integrated",
+                                    "#3155",
+                                    &tv[0],
+                                    &subject.id,
+                                ),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1353,21 +1433,17 @@ pub(crate) fn check_survival_tv_covariates(
 }
 
 /// Reject a model whose **time-inhomogeneous (drug-driven) CTMM generator** reads a
-/// `TIME`-dependent disposition: the #1853 freeze on the `[markov_model]` endpoint (#1918).
+/// `TIME`-dependent disposition (#1918).
 ///
-/// `markov::endpoint`'s inhomogeneous scorer solves the `[odes]` system under one `$PK` snapshot,
-/// `(model.pk_param_fn)(…, 0.0)`, and samples the states the intensities read. Dose-record
-/// quantities are read per dose record (#1575), so what stays frozen is the integrated disposition
-/// and `init()`. The intensity expressions themselves cannot read `TIME` (the parser refuses that).
+/// Until #1920 `markov::endpoint`'s inhomogeneous scorer solved the `[odes]` system under one
+/// `$PK` snapshot at `TIME = 0`: measured on a 1-cpt IV model, `CL = TVCL·(1 + KT·TIME)`, both
+/// intensities scaled by `central/V`, the CTMM `−log L` was **bit-identical** at `KT = 0` and
+/// `KT = 0.05` (3.3747459385), against 3.3778309 for the per-record convention. The state pass now
+/// reads `$PK` per record, as the ODE hazard's does (`survival::EndpointStatePk`), but no
+/// reference has been compared against it on this endpoint yet, so the refusal stays. The
+/// intensity expressions themselves cannot read `TIME` (the parser refuses that).
 ///
-/// Measured on a 1-cpt IV model, `CL = TVCL·(1 + KT·TIME)`, `V = 10`, a 100 mg bolus and both
-/// intensities scaled by `central/V`: the CTMM `−log L` is **bit-identical** at `KT = 0` and
-/// `KT = 0.05` (3.3747459385), matching the frozen-`CL` closed form (3.3747459877) to the scorer's
-/// sub-grid error, against 3.3778309 for the per-record convention; `central(20)` is 13.53 frozen
-/// against 3.68 per record.
-///
-/// The predicate is [`check_survival_time_dependent_pk`]'s, per parameter and per endpoint: the
-/// dependency slice is the union of
+/// The predicate is per parameter and per endpoint: the dependency slice is the union of
 /// [`crate::parser::model_parser::OdeRhsProgram::chz_dependency_slice`] over every state the
 /// generator reads. A time-**homogeneous** CTMM reads no ODE state and returns `None`. Fails closed
 /// like the hazard check.
@@ -1391,9 +1467,9 @@ pub(crate) fn check_ctmm_time_dependent_pk(model: &CompiledModel) -> Option<Stri
     let unanalysable = |what: &str, how: &str| -> Option<String> {
         Some(format!(
             "[markov_model] on CMT={first_cmt}: this model carries a drug-driven \
-             (time-inhomogeneous) CTMM generator, whose [odes] solve runs under the individual \
-             parameters frozen at their TIME=0 values, but it has no {what}, so whether that \
-             freeze applies cannot be determined (#1918). Every model parsed from a `.ferx` \
+             (time-inhomogeneous) CTMM generator, which does not yet support a TIME-dependent \
+             disposition, but it has no {what}, so whether one reaches the generator cannot be \
+             determined (#1918). Every model parsed from a `.ferx` \
              file carries one; a `CompiledModel` assembled or edited by hand may not. Build it \
              through `parse_model_string` / `parse_model_file`{how}."
         ))
@@ -1415,27 +1491,26 @@ pub(crate) fn check_ctmm_time_dependent_pk(model: &CompiledModel) -> Option<Stri
         return None;
     }
     for (cmt, states) in ctmms {
-        let slice = ctmm_generator_slice(rhs, &states);
+        let slice = states_dependency_slice(rhs, &states);
         if let Some((name, site)) = first_param_reaching_slice(model, rhs, &reads_time, &slice) {
             return Some(format!(
                 "[markov_model] on CMT={cmt}: the drug-driven (time-inhomogeneous) CTMM \
-                 generator reads model states solved with the individual parameters frozen at \
-                 their TIME=0 values, but `{name}` reads the `TIME` built-in and {site} it. A \
-                 TIME-dependent disposition on a state-driven transition intensity is not yet \
-                 supported (#1918): the Gaussian predictions evaluate `[individual_parameters]` \
-                 at every record while the CTMM pass keeps the TIME=0 value. Hold `{name}` \
-                 constant in TIME for now."
+                 generator reads model states, and `{name}` reads the `TIME` built-in and {site} \
+                 it. A TIME-dependent disposition on a state-driven transition intensity is not \
+                 yet supported (#1918): no reference has validated that pass under one. Hold \
+                 `{name}` constant in TIME for now."
             ));
         }
     }
     None
 }
 
-/// What a drug-driven CTMM generator's ODE states depend on: the union of
-/// [`crate::parser::model_parser::OdeRhsProgram::chz_dependency_slice`] over every state
-/// it reads. Shared by the `TIME` (#1918) and covariate (#1854) freezes.
-#[cfg(feature = "markov")]
-pub(crate) fn ctmm_generator_slice(
+/// What a set of ODE states depends on: the union of
+/// [`crate::parser::model_parser::OdeRhsProgram::chz_dependency_slice`] over `states` (a
+/// drug-driven CTMM generator's states, or one cumulative-hazard state). Shared by the CTMM
+/// `TIME` freeze (#1918) and the covariate freezes (#1854, #3155).
+#[cfg(feature = "survival")]
+pub(crate) fn states_dependency_slice(
     rhs: &crate::parser::model_parser::OdeRhsProgram, states: &[usize],
 ) -> Vec<bool> {
     let mut slice: Vec<bool> = Vec::new();
@@ -1455,7 +1530,7 @@ pub(crate) fn ctmm_generator_slice(
 /// `[odes]` solve reads somewhere `slice` depends on, with where it reads it. A parameter
 /// the compiled block does not carry, or one that reaches only a dose-record quantity
 /// (#1575), is skipped — neither is frozen by the snapshot.
-#[cfg(feature = "markov")]
+#[cfg(feature = "survival")]
 pub(crate) fn first_param_reaching_slice<'m>(
     model: &'m CompiledModel, rhs: &crate::parser::model_parser::OdeRhsProgram, mask: &[bool],
     slice: &[bool],
@@ -1477,23 +1552,24 @@ pub(crate) fn first_param_reaching_slice<'m>(
     None
 }
 
-/// The covariate half of the CTMM arm of [`check_survival_tv_covariates`] (#1854): on a drug-driven
-/// generator, the first time-varying covariate (sorted) that reaches an individual parameter the
-/// frozen `[odes]` solve feeds into the generator's states, as `(covariate, parameter, site)`.
+/// The covariate half of the drug-driven arms of [`check_survival_tv_covariates`] (CTMM #1854,
+/// ODE-accumulated hazard #3155): the first time-varying covariate (sorted) that reaches an
+/// individual parameter the frozen `[odes]` solve feeds into `states`, as
+/// `(covariate, parameter, site)`.
 ///
-/// The inhomogeneous scorer integrates under one `$PK` snapshot at the **baseline** covariates, so a
-/// time-varying covariate on `CL` or `V` (not named by any intensity, so invisible to
-/// `generator_covariates`) was read at baseline while the Gaussian walk read it per record.
-/// Dose-record quantities (`KA`, `F`, `ALAG`, …, #1575) and covariates on parameters the generator's
-/// states never see are not refused. `Err(())` when the compiled programs are missing (fails closed).
-#[cfg(feature = "markov")]
-pub(crate) fn ctmm_tv_covariate_on_disposition<'m>(
-    model: &'m CompiledModel, generator_states: &[(String, usize)], tv: &[String],
+/// Both passes integrate under one `$PK` snapshot at the **baseline** covariates, so a time-varying
+/// covariate on `CL` or `V` (named by no intensity or hazard expression) is read at baseline while
+/// the Gaussian walk reads it per record. Dose-record quantities (`KA`, `F`, `ALAG`, …, #1575) and
+/// covariates on parameters the states never see are not refused. The `[odes]` RHS and `init()`
+/// cannot read a covariate directly (the parser refuses it), so the parameters are the only route.
+/// `Err(())` when the compiled programs are missing (fails closed).
+#[cfg(feature = "survival")]
+pub(crate) fn tv_covariate_reaching_states<'m>(
+    model: &'m CompiledModel, states: &[usize], tv: &[String],
 ) -> Result<Option<(String, &'m str, &'static str)>, ()> {
     let rhs = model.ode_spec.as_ref().and_then(|o| o.rhs_program.as_ref()).ok_or(())?;
     let program = model.indiv_param_partials.indiv_param_program.as_ref().ok_or(())?;
-    let states: Vec<usize> = generator_states.iter().map(|&(_, idx)| idx).collect();
-    let slice = ctmm_generator_slice(rhs, &states);
+    let slice = states_dependency_slice(rhs, states);
     for cov in tv {
         let mask = program.params_reading_covariates(&[cov.as_str()]);
         if let Some((param, site)) = first_param_reaching_slice(model, rhs, &mask, &slice) {
@@ -1503,11 +1579,29 @@ pub(crate) fn ctmm_tv_covariate_on_disposition<'m>(
     Ok(None)
 }
 
+/// The fail-closed text of [`tv_covariate_reaching_states`]'s callers: `name` varies for the
+/// subject, and the model has no compiled program to say whether it reaches the solve the
+/// endpoint (`what`, e.g. "… CTMM generator reads an [odes] solve run") integrates.
+#[cfg(feature = "survival")]
+fn tv_unanalysable(header: &str, what: &str, issue: &str, name: &str, subject: &str) -> String {
+    // The remedy is the second of two alternatives, so it is not `tv_remedy`'s sentence.
+    let (whether, remedy) = match tv_level_block(name) {
+        Some(block) => ("the block", format!("key {}", tv_rekey(block))),
+        None => ("the covariate", "hold the covariate constant within each subject".to_string()),
+    };
+    format!(
+        "{header}: {} is time-varying for subject `{subject}`, and this model's {what} at the \
+         baseline covariate values, but it has no compiled `[odes]` / `[individual_parameters]` \
+         program, so whether {whether} reaches that solve cannot be determined ({issue}). Build \
+         the model through `parse_model_string` / `parse_model_file`, or {remedy}.",
+        tv_subject(name),
+    )
+}
+
 /// [`check_ctmm_time_dependent_pk`] as a diagnostic: `E_ENDPOINT_TIME_DEPENDENT_PK` on block
-/// `markov_model` (#1918). Kept apart from [`check_survival_time_dependent_pk_diags`] because
-/// the two freezes are read by different entry points: the CTMM likelihood is scored by
-/// `fit()` and re-scored by the post-fit `run_covariance()` / `run_sir()`, so those three and
-/// `ferx check` call this. `predict()` drops CTMM rows when
+/// `markov_model` (#1918). The CTMM likelihood is scored by `fit()` and re-scored by the
+/// post-fit `run_covariance()` / `run_sir()`, so those three, `check_model_data` (for callers
+/// of the public NLL kernels, #1926) and `ferx check` call this. `predict()` drops CTMM rows when
 /// continuous observations exist and its per-record walk never runs the frozen solve, and
 /// `simulate()` refuses every CTMM with `E_CTMM_UNSUPPORTED` — a refusal this must not
 /// pre-empt.
@@ -1636,6 +1730,13 @@ pub(crate) fn obs_routing_for(model: &CompiledModel, missing_dv: MissingDvPolicy
         .collect();
     #[cfg(not(feature = "markov"))]
     let design_states: HashMap<usize, usize> = HashMap::new();
+    // Markov CMTs score transitions, not records (#3207): the reader's "contributes nothing"
+    // warning needs to know which discrete CMTs they are.
+    #[cfg(feature = "markov")]
+    let markov_cmts: std::collections::HashSet<usize> =
+        model.ctmm_cmts().into_iter().chain(model.dtmm_cmts()).collect();
+    #[cfg(not(feature = "markov"))]
+    let markov_cmts: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
     // Nested levels (#1082): a blank level cell is missing, not the previous record's label.
     let no_carry_forward: std::collections::HashSet<String> = model
@@ -1653,6 +1754,7 @@ pub(crate) fn obs_routing_for(model: &CompiledModel, missing_dv: MissingDvPolicy
         .with_count(count_cmts)
         .with_missing_dv(missing_dv)
         .with_design_states(design_states)
+        .with_markov(markov_cmts)
         .with_no_carry_forward(no_carry_forward)
         // `W_COVARIATE_MISSING` only for a column a relation reads (#2599).
         .with_warn_missing_covariates(columns_read_by_relations(model))

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Orchestration tests for [`Runner`] (#1178).
 //!
 //! Every test here drives [`Runner::run_with_fitter`] rather than `run`, so the
@@ -204,7 +205,7 @@ fn a_reused_or_resumed_saem_objective_fit_stops_the_run() {
             fit.aic = None;
             fit.bic = None;
             fit.saem_objective = saem_objective_fit(fit.ofv).saem_objective;
-            std::fs::write(&path, serde_json::to_string(&fit).expect("ser")).expect("write");
+            std::fs::write(&path, fit.to_json_value().to_string()).expect("write");
         }
         seeded
     };
@@ -676,11 +677,8 @@ fn a_resumed_row_is_rejudged_from_its_cached_fit_not_from_its_journalled_verdict
     let bb_hash = &first.results[1].hash;
     let mut unconverged = converged_fit(102.0);
     unconverged.converged = false;
-    std::fs::write(
-        journal::fit_path(dir.path(), bb_hash),
-        serde_json::to_string(&unconverged).expect("serialize"),
-    )
-    .expect("write fit");
+    std::fs::write(journal::fit_path(dir.path(), bb_hash), unconverged.to_json_value().to_string())
+        .expect("write fit");
     // …and `ccc` has no cached fit to re-judge.
     std::fs::remove_file(journal::fit_path(dir.path(), &first.results[2].hash)).expect("rm");
 

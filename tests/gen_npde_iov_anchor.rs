@@ -100,6 +100,7 @@ fn generate_npde_iov_anchor() {
         NSIM,
         Some(NPDE_SEED),
         None,
+        None,
     )
     .expect("npde");
 
