@@ -646,6 +646,10 @@ struct SigmaWire {
     /// when unknown (a bundle written before #3236).
     #[serde(default)]
     log_scale: Vec<bool>,
+    /// Per-sigma: scaled per observation (`FitResult.sigma_magnitude`), or empty
+    /// when unknown (a bundle written before #3251).
+    #[serde(default)]
+    magnitude: Vec<bool>,
     /// Per-sigma SD-init flag (see `FitResult.sigma_init_as_sd`).
     init_as_sd: Vec<bool>,
     /// `block_sigma` correlations (#1100). Omitted for the common diagonal-sigma case.
@@ -1694,6 +1698,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
             fixed: r.sigma_fixed.clone(),
             types: r.sigma_types.iter().map(|t| sigma_type_to_str(*t).into()).collect(),
             log_scale: r.sigma_log_scale.clone(),
+            magnitude: r.sigma_magnitude.clone(),
             init_as_sd: r.sigma_init_as_sd.clone(),
             residual_correlations: r.residual_correlations.clone(),
             residual_correlation_fixed: r.residual_correlation_fixed.clone(),
@@ -3468,12 +3473,14 @@ fn validate_parallel_lengths(w: &FitWire) -> Result<(), FitrxError> {
             n_sigma
         ));
     }
-    if !w.sigma.log_scale.is_empty() && w.sigma.log_scale.len() != n_sigma {
-        return bail(format!(
-            "sigma.log_scale ({}) does not match sigma.estimates ({})",
-            w.sigma.log_scale.len(),
-            n_sigma
-        ));
+    for (field, flags) in [("log_scale", &w.sigma.log_scale), ("magnitude", &w.sigma.magnitude)] {
+        if !flags.is_empty() && flags.len() != n_sigma {
+            return bail(format!(
+                "sigma.{field} ({}) does not match sigma.estimates ({})",
+                flags.len(),
+                n_sigma
+            ));
+        }
     }
     if w.sigma.init_as_sd.len() != n_sigma {
         return bail(format!(
@@ -3865,6 +3872,7 @@ fn wire_to_fit_result(
         theta_lower: w.theta.lower.into_iter().map(|lo| lo.unwrap_or(f64::NEG_INFINITY)).collect(),
         sigma_types,
         sigma_log_scale: w.sigma.log_scale,
+        sigma_magnitude: w.sigma.magnitude,
         cov_eigenvalues: w.cov_eigenvalues,
         cov_condition_number: w.cov_condition_number,
         cov_fixed: w.cov_fixed,
@@ -5675,11 +5683,13 @@ mod tests {
         let mut r = minimal_fit_result();
         r.theta_lower = vec![0.01, f64::NEG_INFINITY, -50.0];
         r.sigma_log_scale = vec![true];
+        r.sigma_magnitude = vec![true];
         let p = dummy_population(&["S1", "S2"], 3);
         save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
         let loaded = load_fit(&path).unwrap();
         assert_eq!(loaded.fit.theta_lower, r.theta_lower);
         assert_eq!(loaded.fit.sigma_log_scale, vec![true]);
+        assert_eq!(loaded.fit.sigma_magnitude, vec![true]);
 
         let load_edited = |edit: &dyn Fn(&mut serde_json::Value)| {
             let mut value = serde_json::to_value(build_fit_wire(&r)).unwrap();
@@ -5690,16 +5700,20 @@ mod tests {
         let old = load_edited(&|v| {
             v["theta"].as_object_mut().unwrap().remove("lower");
             v["sigma"].as_object_mut().unwrap().remove("log_scale");
+            v["sigma"].as_object_mut().unwrap().remove("magnitude");
         })
         .unwrap();
         assert_eq!(old.theta_lower, Vec::<f64>::new());
         assert_eq!(old.sigma_log_scale, Vec::<bool>::new());
-        match load_edited(&|v| v["sigma"]["log_scale"] = serde_json::json!([true, false])) {
-            Err(FitrxError::Corrupt(msg)) => assert!(
-                msg.contains("sigma.log_scale (2) does not match sigma.estimates (1)"),
-                "{msg}"
-            ),
-            other => panic!("expected Corrupt, got {:?}", other.map(|_| ())),
+        assert_eq!(old.sigma_magnitude, Vec::<bool>::new());
+        for field in ["log_scale", "magnitude"] {
+            match load_edited(&|v| v["sigma"][field] = serde_json::json!([true, false])) {
+                Err(FitrxError::Corrupt(msg)) => assert!(
+                    msg.contains(&format!("sigma.{field} (2) does not match sigma.estimates (1)")),
+                    "{msg}"
+                ),
+                other => panic!("expected Corrupt, got {:?}", other.map(|_| ())),
+            }
         }
         match load_edited(&|v| v["theta"]["lower"] = serde_json::json!([0.01])) {
             Err(FitrxError::Corrupt(msg)) => {

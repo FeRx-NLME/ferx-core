@@ -11919,6 +11919,9 @@ fn cmt_line_magnitude_follows_the_rows_endpoint() {
     assert_eq!(rows[0], vec![1.0, 1.5], "CMT=1, EARLY=1");
     assert_eq!(rows[1], vec![1.0, 1.0], "CMT=1, EARLY=0");
     assert_eq!(rows[2], vec![1.0, 1.0], "CMT=2 is bare");
+    // #3251: the endpoint's factor marks its σ scaled (no CV%), the bare one not.
+    let m = model.ruv_magnitude.as_ref().unwrap();
+    assert_eq!((m.scales_slot(0), m.scales_slot(1)), (false, true));
 }
 
 #[test]
