@@ -25,25 +25,13 @@ are MIT: they call Pharmpy as a program and contain none of its code.
 
 The search tools follow the behaviour of
 [Pharmpy](https://github.com/pharmpy/pharmpy) (LGPL-3.0-or-later), and parts of
-them were written with its source as a reference. An audit found no copied
-Pharmpy code, so the crate is ferx's own work, licensed to match. The crate's
+them were written with its source as a reference. The crate's
 `NOTICE` records this. The LGPL version 3 is a set of additional permissions on
 top of the GNU GPL version 3, so the crate ships both texts.
 
 `ferx-core` and `ferx-tools` never depend on `ferx-search`, so their source
-stays MIT. You can use them, and embed them in your own software, under MIT
-alone.
+stays MIT.
 
-### Earlier releases stay MIT
-
-The change is not retroactive. The model-search code was MIT-licensed while it
-lived in `ferx-tools`, and every release of it up to and including
-`ferx-tools` 0.4.0 remains MIT. `crates/ferx-search/LICENSE-MIT` reproduces that
-license. The LGPL applies from 0.5.0, the first release of `ferx-search`.
-
-Those earlier `ferx-tools` releases are not yanked from crates.io. Yanking would
-not withdraw the MIT grant on code already published, and it would break builds
-pinned to them.
 
 ## The ferx binary
 
@@ -62,27 +50,3 @@ is stale.
 
 The R package (ferx-r) links `ferx-search` the same way and documents its own
 notices.
-
-## Rebuilding ferx with a modified ferx-search
-
-The LGPL lets you replace the LGPL part of a binary with your own modified
-version. Because Rust links statically, you do that by rebuilding from source.
-The complete source of every released version is public:
-
-- the git tag `vX.Y.Z` of
-  [FeRx-NLME/ferx-core](https://github.com/FeRx-NLME/ferx-core), where `X.Y.Z`
-  is the version `ferx --licenses` prints, and
-- each crate on crates.io at that version.
-
-To rebuild:
-
-```bash
-git clone https://github.com/FeRx-NLME/ferx-core
-cd ferx-core
-git checkout vX.Y.Z
-# edit crates/ferx-search/...
-cargo build --release --locked -p ferx-cli
-```
-
-The new binary is `target/release/ferx`. `--locked` keeps every other
-dependency at the version the release used.

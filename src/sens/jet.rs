@@ -191,6 +191,9 @@ impl<const N: usize, B: PkNum> crate::sens::num::RecHooks for DualT<N, B> {
     fn note_declined() {
         B::note_declined();
     }
+    fn note_point_decline(why: &str) {
+        B::note_point_decline(why);
+    }
     fn floor_c(self) -> Self {
         DualT { v: self.v.floor_c(), g: [B::from_f64(0.0); N] }
     }
@@ -336,6 +339,12 @@ impl<const N: usize, B: PkNum> PkNum for DualT<N, B> {
         // derivative) is kept, so this differentiates the function the gradient records.
         if e.is_constant() {
             let n = e.v;
+            // `x¹` is `x`, whose slope at zero is `1` (#3158).
+            if n.br_cmp_c(crate::sens::num::BranchCmp::Eq, 1.0)
+                && self.v.br_cmp_c(crate::sens::num::BranchCmp::Eq, 0.0)
+            {
+                return self;
+            }
             if self.v.br_cmp_c(crate::sens::num::BranchCmp::Eq, 0.0) {
                 // `0ⁿ` as `f64::powf` has it, decided on the exponent through the branch API.
                 use crate::sens::num::BranchCmp::{Eq, Gt, Lt};

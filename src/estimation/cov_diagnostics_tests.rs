@@ -1123,6 +1123,7 @@ fn non_stationary_facts(s_unavailable: Option<&str>) -> NonStationaryFacts<'_> {
         min_eigenvalue: -0.0951,
         max_eigenvalue: 12.5,
         s_unavailable,
+        s_causes: &[],
         quadrature_nodes: None,
         n_subjects: 6,
         n_free: 24,
@@ -1635,26 +1636,36 @@ fn the_sir_sentence_reads_whether_sir_is_armed_and_which_marginal_weights_it() {
 }
 
 #[test]
-fn the_rank_sentence_replaces_the_rank_deficient_hedge_only_below_full_rank() {
-    // #2536 review r1 §6: with fewer subjects than free parameters the exact rank is stated,
-    // so the fallback's hedge collapses to "S is singular"; at equality the hedge stays, and
-    // any other reason is printed as given.
-    let at = |n_subjects, reason| {
+fn the_s_causes_follow_the_failure_and_precede_the_design_rank() {
+    // #3093: the fallback names the parameters `covariance_method = s` names, after the
+    // failure and before the design's rank (the order `s_singular_msg` gives them); with no
+    // cause, the reason stands alone. The rank sentence appears only below full rank (#2536).
+    let causes = ["The score for TVCL is zero in every subject.".to_string()];
+    let at = |n_subjects, s_causes| {
         format_non_stationary_warning(&NonStationaryFacts {
             n_subjects,
             n_free: 24,
-            ..non_stationary_facts(Some(reason))
+            s_causes,
+            ..non_stationary_facts(Some("S is singular"))
         })
     };
-    let below = at(6, S_RANK_DEFICIENT_REASON);
+    let below = at(6, &causes);
     assert!(
-        below.contains("unavailable (S is singular). SE estimates not available. With 6"),
+        below.contains(
+            "unavailable (S is singular). SE estimates not available. The score for TVCL is zero \
+             in every subject. With 6 subjects and 24 free parameters S has rank at most 6,"
+        ),
         "{below}"
     );
-    let equal = at(24, S_RANK_DEFICIENT_REASON);
-    assert!(equal.contains(&format!("unavailable ({S_RANK_DEFICIENT_REASON}).")), "{equal}");
-    let other = at(6, "non-finite score");
-    assert!(other.contains("unavailable (non-finite score)."), "{other}");
+    let equal = at(24, &causes);
+    assert!(
+        equal.contains(
+            "SE estimates not available. The score for TVCL is zero in every subject. SAEM does"
+        ) && !equal.contains("rank at most"),
+        "{equal}"
+    );
+    let none = at(24, &[]);
+    assert!(none.contains("unavailable (S is singular). SE estimates not available. SAEM does"));
 }
 
 // ── #2541: stationarity from the gradient, not from R's positive-definiteness ───────────────

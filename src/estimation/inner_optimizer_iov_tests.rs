@@ -5694,6 +5694,55 @@ fn iov_solved_zero_start_runs_no_multistart() {
     }
 }
 
+/// #3177: the claim behind #3022's gate. For a subject none of whose η and κ a prediction
+/// reads, the cold solve's scan (`restarts > 0`) and a solved zero joint start (no scan)
+/// return the same EBE and `−2LL`: the scan cannot move an inert subject, so skipping it
+/// loses nothing. Mutations: `is_warm_start(eta_init, init_is_mode)` back at the multi-start
+/// gate -> the second count reads 1; the scan's swap guard (`cand_nll + 1e-9 < nll && …`)
+/// replaced by `cand_nll.is_finite()` -> a seed moves κ to 1.0 and the EBE equality fails.
+#[test]
+fn iov_inert_subject_keeps_its_ebe_and_ofv_under_a_solved_zero_start() {
+    let mut model = make_iov_model();
+    // Declared and unused: CL and V read θ alone.
+    model.pk_param_fn = Box::new(|theta: &[f64], _: &[f64], _: &HashMap<String, f64>, _t: f64| {
+        let mut p = PkParams::default();
+        p.values[0] = theta[0];
+        p.values[1] = theta[1];
+        p
+    });
+    // A reset scans every coordinate (`scan_all`); without it an inert subject's coordinates
+    // are sharp and barrier-free, no seed runs, and the scan could not move anything.
+    let subject = Subject { reset_times: vec![3.5], ..make_iov_subject() };
+    let started = || EBE_MULTISTARTS_STARTED.with(|n| n.get());
+    let seeds = || IOV_AXIS_SEEDS_RUN.with(|n| n.get());
+    let (before, seeds_before) = (started(), seeds());
+    let cold = cold_iov_solve(&model, &subject, 4, 1e-6, None);
+    assert_eq!(started() - before, 1, "the cold solve scans");
+    assert!(seeds() > seeds_before, "and its scan runs seeds");
+    let zero = vec![0.0; cold.eta.len() + cold.kappas.iter().map(|k| k.len()).sum::<usize>()];
+    let before = started();
+    let solved = find_ebe_for_stage_with_prev(
+        &model,
+        &subject,
+        &model.default_params,
+        500,
+        1e-6,
+        Some(&zero),
+        None,
+        4,
+        &crate::types::FitOptions::default(),
+        PrevEtas::Solved,
+    );
+    assert_eq!(started() - before, 0, "a solved zero start does not");
+    let flat = |r: &EbeResult| -> Vec<f64> {
+        r.eta.iter().chain(r.kappas.iter().flat_map(|k| k.iter())).copied().collect()
+    };
+    assert_eq!(flat(&cold), flat(&solved), "EBE");
+    assert!(flat(&cold).iter().all(|&v| v == 0.0), "inert: the mode is 0, {:?}", flat(&cold));
+    assert!(cold.nll.is_finite());
+    assert_eq!(cold.nll.to_bits(), solved.nll.to_bits(), "{} vs {}", cold.nll, solved.nll);
+}
+
 /// #2900: the same start is seeded with the Gauss–Newton metric as a solved zero joint start
 /// and left unseeded as the cold placeholder or a solved η̂ alone, as the non-IOV solve does.
 /// Mutation: `is_warm_start(eta_init, init_is_mode)` back at the seed gate -> the first row
@@ -5777,6 +5826,42 @@ fn iov_multistart_scans_every_coordinate_of_a_reset_subject_only() {
     let before = IOV_AXIS_SEEDS_RUN.with(|n| n.get());
     cold_iov_solve(&model, &subject, 1, 1e-6, None);
     assert_eq!(IOV_AXIS_SEEDS_RUN.with(|n| n.get()) - before, 2 * 4);
+}
+
+/// #3094: an `EVID=4` on the subject's first record, the common NONMEM spelling of a first
+/// dose, re-seeds the state the solve starts from and so is a no-op: the subject multi-starts
+/// as its `EVID=1` spelling does, not on the scan-every-coordinate arm. Subject 2 is
+/// unimodal, so the seed count is what tells the arms apart (`2·4` on the reset arm, above);
+/// the reset sends the predictions down the event walk, so the EBEs agree to rounding.
+#[test]
+fn iov_first_record_reset_multistarts_like_its_evid1_spelling() {
+    let src = std::fs::read_to_string("nonmem_anchor/iov_kappa_two_mode_noreset.csv").unwrap();
+    let evid4 = src.replacen("\n2,0.0,.,1,100.0,1,1\n", "\n2,0.0,.,4,100.0,1,1\n", 1);
+    assert_ne!(evid4, src, "test premise: subject 2's first dose was rewritten");
+    let dir = tempfile::tempdir().unwrap();
+    let solve = |csv: &str| {
+        let path = dir.path().join("data.csv");
+        std::fs::write(&path, csv).unwrap();
+        let (model, _) = two_mode_fixture(TWO_MODE_NO_RESET, "2");
+        let pop = crate::io::datareader::read_nonmem_csv(&path, None, Some("OCC")).unwrap();
+        let subject = pop.subjects.into_iter().find(|s| s.id == "2").unwrap();
+        let before = IOV_AXIS_SEEDS_RUN.with(|n| n.get());
+        let r = cold_iov_solve(&model, &subject, 1, 1e-6, None);
+        (subject, r, IOV_AXIS_SEEDS_RUN.with(|n| n.get()) - before)
+    };
+    let (plain, plain_r, plain_seeds) = solve(&src);
+    let (first, first_r, first_seeds) = solve(&evid4);
+    assert!(!plain.has_resets(), "the EVID=1 spelling carries no reset");
+    assert!(first.has_resets() && !first.has_effective_resets(), "{:?}", first.reset_times);
+    assert!(plain_seeds < 2 * 4, "premise: the EVID=1 spelling scans only flagged coordinates");
+    assert_eq!(first_seeds, plain_seeds, "the first-record reset took the scan-all arm");
+    let flat = |r: &EbeResult| -> Vec<f64> {
+        r.eta.iter().chain(r.kappas.iter().flat_map(|k| k.iter())).copied().collect()
+    };
+    for (a, b) in flat(&first_r).iter().zip(flat(&plain_r)) {
+        assert!((a - b).abs() < 1e-6, "{:?} vs {:?}", flat(&first_r), flat(&plain_r));
+    }
+    assert!((first_r.nll - plain_r.nll).abs() < 1e-8, "{} vs {}", first_r.nll, plain_r.nll);
 }
 
 /// A seed sits about the prior's centre, which for the BSV block of the search vector is
@@ -6378,4 +6463,44 @@ fn iov_inner_gradient_under_densities_matches_fd() {
     eprintln!("IOV inner gradient under densities vs FD: worst {worst:.2e}");
     // Measured 3.0e-8 (the central difference's truncation at h = 1e-6); 30× headroom.
     assert!(worst < 1e-6, "worst {worst:.2e}");
+}
+
+/// #3233: doses at occasions 1 and 2, no observations. `subject.occasions` (observation
+/// occasions) is empty, but every κ̂ consumer sizes by the occasion groups (2).
+pub(crate) fn make_dose_only_iov_subject() -> Subject {
+    Subject {
+        id: "dose_only".into(),
+        doses: vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(120.0, 100.0, 1, 0.0, false, 0.0),
+        ],
+        dose_occasions: vec![1, 2],
+        ..Default::default()
+    }
+}
+
+/// #3233: a dose-only IOV subject takes the IOV route and returns one κ̂ per occasion
+/// group. Before, it took the η-only search, came back with `kappas = []`, and
+/// `stacked_mode` declined it to FD for the outer gradient and the R-matrix.
+#[test]
+fn dose_only_iov_subject_returns_one_kappa_per_occasion_group() {
+    let model = make_iov_model();
+    let subject = make_dose_only_iov_subject();
+    assert!(subject.occasions.is_empty(), "fixture: no observation occasions");
+    assert_eq!(crate::stats::stacked_layout::group_count(&subject), 2, "fixture");
+    let params = model.default_params.clone();
+    let r = find_ebe(&model, &subject, &params, 200, 1e-8, None, None, 0);
+    assert_eq!(r.kappas.len(), 2, "one κ̂ per occasion group");
+    assert!(r.converged, "prior-only subject: the start is the mode");
+    // No data: the mode is the prior's, exactly zero.
+    assert_eq!(r.eta.as_slice(), &[0.0]);
+    for k in &r.kappas {
+        assert_eq!(k.as_slice(), &[0.0]);
+    }
+    let mode =
+        crate::estimation::covariance::stacked_mode(&model, &subject, &r.eta, Some(&r.kappas))
+            .expect("κ̂ matches the occasion groups");
+    assert_eq!(mode.len(), stacked_width(model.n_eta, model.n_kappa, 2));
+    // The Hessian seed stays off the IOV subject (#3233, `inner_seed_declined`).
+    assert!(inner_seed_declined(&model, &subject));
 }

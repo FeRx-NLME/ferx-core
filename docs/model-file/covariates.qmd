@@ -121,10 +121,10 @@ differences. Covariate changes carried by EVID=2 records between observations ar
 supported, as are combinations with EVID 3/4 resets, **steady-state dosing**, a
 **constant `obs_scale` divisor**, and **inter-occasion variability (IOV)** (the
 covariate and κ both switch the individual parameters across occasions, including
-subject-static expression `obs_scale` divisors since #590). A non-IOV **ODE** model
+expression `obs_scale` divisors since #590, evaluated per observation since #3248). A non-IOV **ODE** model
 with time-varying covariates now also stays analytic when combined with an
 **expression-based output scaling** (`obs_scale = <expr>`, applied as a
-subject-static post-walk quotient), an **`EVID=2` covariate-only breakpoint**, or
+post-walk quotient at each observation's own record, #3248), an **`EVID=2` covariate-only breakpoint**, or
 **`init(...)` initial conditions** (seeded at the subject's first-record covariate
 snapshot, all since #486) — including when `init(...)` is combined with an
 **EVID 3/4 reset**. Time-varying covariates with **dose lagtime** on the
@@ -152,10 +152,10 @@ the compartment restarts at `1400`, not `700`. The same holds for the row's `OCC
 `iov_column`: a reset that opens a new occasion re-seeds under that occasion's κ. Anchored
 against NONMEM 7.6.0 in `nonmem_anchor/reset_init_snapshot_{A,B,C,D,E,F,G,H,J}.ctl`.
 
-One gap remains (#1135): an **analytical** (closed-form) model using
-`[initial_conditions]` drops its baseline at the first reset and never re-deposits it,
-where NONMEM re-applies `A_0`. Use an `[odes]` model if you need a baseline that
-survives a reset.
+An **analytical** (closed-form) model using `[initial_conditions]` follows the same rule
+(#3304): the baseline it lays down again at a reset (#3140) is evaluated at the reset row,
+both its amount (the `1400` above) and its decay (a `CL ~ WT` that steps at the reset).
+Anchored in `nonmem_anchor/reset_init_cf_cov.ctl`.
 :::
 
 ## Covariate table
@@ -164,7 +164,9 @@ When a `[covariates]` block is present and the fit is launched from a data file,
 the result carries a covariate table (`FitResult.covariate_table`) echoing the
 declared columns:
 
-- Columns: `ID`, `TIME`, `EVID`, then one column per declared covariate.
+- Columns: `ID`, `TIME`, `EVID`, `USED`, then one column per declared covariate.
+  `USED` is `1` for a record the fit used and `0` for one
+  [`[data_selection]`](data-selection.qmd) removed.
 - **One row per input dataset record** — including dose and other-event rows.
   (This differs from the `sdtab` diagnostic table, which has observation rows
   only.)

@@ -942,7 +942,37 @@ pub(crate) fn gamma_pq_g<T: PkNum>(a: T, x: T, upper: bool) -> T {
     if x.br_cmp_c(BranchCmp::Le, 0.0) {
         return if upper { one } else { T::from_f64(0.0) };
     }
-    match (x.br_cmp(BranchCmp::Lt, a + one), upper) {
+    let series = x.br_cmp(BranchCmp::Lt, a + one);
+    // The prefactor `exp(a·ln x − x − lnΓ(a))` underflows to exactly `+0`: for `a > 0`,
+    // `lnΓ(a) ≥ −0.1215` (its minimum, near `a = 1.4616`), so the exponent is below
+    // `−747 + 0.1215`, past `exp`'s underflow at `−745.13`. The series or the fraction it
+    // multiplies is then never read: the side's limit is the body's value bit for bit, and
+    // its jets equal it up to the sign of zero (#3234). `P = 0, Q = 1` on the series side
+    // (`x → 0`), `P = 1, Q = 0` on the fraction's (`x → ∞`).
+    if a.br_cmp_c(BranchCmp::Gt, 0.0) && (a * x.ln() - x).br_cmp_c(BranchCmp::Lt, -747.0) {
+        #[cfg(test)]
+        GAMMA_UNDERFLOW_RETURNS.with(|c| c.set(c.get() + 1));
+        #[cfg(test)]
+        if GAMMA_UNDERFLOW_ARM_OFF.get() {
+            return gamma_pq_body(a, x, series, upper);
+        }
+        return if series == upper { one } else { T::from_f64(0.0) };
+    }
+    gamma_pq_body(a, x, series, upper)
+}
+
+// Test hooks of `gamma_pq_g`'s underflow arm, per thread: how often it returned, and a
+// switch that evaluates the body instead (the arm's bit-identity oracle).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GAMMA_UNDERFLOW_RETURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static GAMMA_UNDERFLOW_ARM_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`gamma_pq_g`] past its `x ≤ 0` and underflow arms: the series (`series`) or the fraction.
+fn gamma_pq_body<T: PkNum>(a: T, x: T, series: bool, upper: bool) -> T {
+    let one = T::from_f64(1.0);
+    match (series, upper) {
         (true, false) => gamma_p_series(a, x),
         (true, true) => one - gamma_p_series(a, x),
         (false, false) => one - gamma_q_cf(a, x),
@@ -1352,6 +1382,97 @@ mod tests {
 
     use super::*;
     use approx::assert_relative_eq;
+
+    /// `x` with `a·ln x − x = t`: on the fraction's side (`x > a + 1`) by Newton from `-t`, on
+    /// the series side (`x → 0`) by the fixed point `x = exp((t + x)/a)`.
+    fn x_at_exponent(a: f64, t: f64, large: bool) -> f64 {
+        let mut x = if large { -t } else { (t / a).exp() };
+        for _ in 0..60 {
+            x = if large { x - (a * x.ln() - x - t) / (a / x - 1.0) } else { ((t + x) / a).exp() };
+        }
+        x
+    }
+
+    /// Jet coefficients equal: `==` (so `±0` match) or the same bits (so a `NaN` matches itself).
+    fn jets_eq(x: &[f64], y: &[f64]) -> bool {
+        x.len() == y.len() && x.iter().zip(y).all(|(a, b)| a == b || a.to_bits() == b.to_bits())
+    }
+
+    /// `gamma_pq_g` with its underflow arm switched off: the series or the fraction itself.
+    fn without_arm<T: PkNum>(f: impl FnOnce() -> T) -> T {
+        GAMMA_UNDERFLOW_ARM_OFF.set(true);
+        let v = f();
+        GAMMA_UNDERFLOW_ARM_OFF.set(false);
+        v
+    }
+
+    /// #3234 step 5: where the prefactor `exp(a·ln x − x − lnΓ(a))` underflows, the arm returns
+    /// the side's limit, and that is the body's value bit for bit, with jets `==` (±0 equal),
+    /// under `f64`, `Dual2` and `Taylor`, on both sides of the bound and on both of the
+    /// series/fraction sides. The `−742` points are where the series' `P` is still a nonzero
+    /// subnormal, so a bound loosened past them (`−740`) answers `0` there and reddens.
+    /// (`a = 0.5` has no such point: `0.5·ln x ≥ −372.2` for every positive `f64`; the series
+    /// points use `a = 1` and `a = 1.4616`, `lnΓ`'s minimum.)
+    #[test]
+    fn gamma_underflow_arm_is_the_body_bit_for_bit() {
+        use crate::sens::dual2::Dual2;
+        use crate::sens::taylor::Taylor;
+        let mut cases = Vec::new();
+        for a in [0.5, 1.0, 4.11, 30.0] {
+            for t in [-746.0, -748.0] {
+                cases.push((a, x_at_exponent(a, t, true), t < -747.0));
+            }
+        }
+        for a in [4.11, 30.0] {
+            for t in [-746.0, -748.0] {
+                cases.push((a, x_at_exponent(a, t, false), t < -747.0));
+            }
+        }
+        let mut subnormal = 0;
+        for a in [1.0, 1.4616] {
+            let x = x_at_exponent(a, -742.0, false);
+            let p = gamma_pq_g(a, x, false);
+            assert!(p > 0.0 && p < f64::MIN_POSITIVE, "a = {a}: P = {p:e} is not a subnormal");
+            subnormal += 1;
+            cases.push((a, x, false));
+        }
+        assert_eq!(subnormal, 2);
+        // `a < 0`: below the bound, but the `lnΓ ≥ −0.1215` premise fails, and the body's value
+        // (measured `NaN`) is not the limit, so the arm must not fire (its `a > 0` gate).
+        let (a_neg, x_neg) = (-100.5, x_at_exponent(-100.5, -748.0, true));
+        let q_neg = without_arm(|| gamma_pq_g(a_neg, x_neg, true));
+        assert_ne!(q_neg.to_bits(), 0.0f64.to_bits(), "a < 0: the body's Q is the limit");
+        cases.push((a_neg, x_neg, true));
+        for &(a, x, below) in &cases {
+            let u = a * x.ln() - x;
+            assert!(x.is_finite() && x > 0.0, "a = {a}: x = {x}");
+            assert_eq!(u < -747.0, below, "a = {a}, x = {x:e}: a·ln x − x = {u}");
+            let fires = below && a > 0.0;
+            for upper in [false, true] {
+                GAMMA_UNDERFLOW_RETURNS.set(0);
+                let v = gamma_pq_g(a, x, upper);
+                assert_eq!(GAMMA_UNDERFLOW_RETURNS.get() > 0, fires, "a = {a}, u = {u}: arm");
+                let body = without_arm(|| gamma_pq_g(a, x, upper));
+                assert_eq!(v.to_bits(), body.to_bits(), "f64 a = {a}, u = {u}, upper = {upper}");
+
+                let d = |x| gamma_pq_g(Dual2::<2>::var(a, 0), Dual2::<2>::var(x, 1), upper);
+                let (dv, db) = (d(x), without_arm(|| d(x)));
+                assert_eq!(dv.value.to_bits(), db.value.to_bits(), "Dual2 a = {a}, u = {u}");
+                let flat = |d: &Dual2<2>| [d.grad.to_vec(), d.hess.concat()].concat();
+                assert!(jets_eq(&flat(&dv), &flat(&db)), "Dual2 jets a = {a}, u = {u}");
+
+                let ty = |x| gamma_pq_g(Taylor::<1, 3, 4>::seed(a, 0), Taylor::constant(x), upper);
+                let (tv, tb) = (ty(x), without_arm(|| ty(x)));
+                assert_eq!(tv.c[0].to_bits(), tb.c[0].to_bits(), "Taylor a = {a}, u = {u}");
+                assert!(
+                    jets_eq(&tv.c, &tb.c),
+                    "Taylor jets a = {a}, u = {u}: {:?} vs {:?}",
+                    tv.c,
+                    tb.c
+                );
+            }
+        }
+    }
 
     #[test]
     fn erf_zero() {

@@ -651,11 +651,6 @@ fn per_route_lag_fit_recovers_lag() {
     init.theta[3] = 3.01;
     let fitted = fit(&model, &pop, &init, &FitOptions::default()).expect("fit converges");
     assert!(fitted.converged, "per-route-lag fit should converge");
-    assert!(
-        (fitted.theta[3] - 2.0).abs() < 0.1,
-        "recovered per-route lag {} should be near 2.0",
-        fitted.theta[3]
-    );
     // Assert the *cause*, not only its downstream boolean. `converged` alone cannot tell
     // "omega is identifiable" apart from "the #1205 demotion rule stopped firing" — a change
     // to `RunawayGuardHit::is_runaway` would flip the boolean back to true with ETA_CL still
@@ -664,10 +659,10 @@ fn per_route_lag_fit_recovers_lag() {
     // Key on the per-hit `verdict`, NOT on the category: `ParameterAtRunawayGuard` carries
     // both verdicts, and one *collapse* here is expected and correct. The data are noise-free,
     // so the residual SD has nothing to estimate and PROP_ERR walks to its `-8` floor — which
-    // #1205 deliberately leaves as a `Warning` that does not demote `converged`. Whether it
-    // gets all the way there is platform-dependent (macOS stops around 0.0153, Linux CI
-    // reaches 3e-4), so asserting no guard hit at all is both wrong and flaky. `runaway` is
-    // the verdict that means an estimate is held at a rail, and it is the one #1227 is about.
+    // #1205 deliberately leaves as a `Warning` that does not demote `converged` (both platforms
+    // reach it: σ = 3.3546e-4, #1671), so asserting no guard hit at all would be wrong.
+    // `runaway` is the verdict that means an estimate is held at a rail, and it is the one
+    // #1227 is about.
     let runaways: Vec<&str> = fitted
         .warnings_structured
         .iter()
@@ -691,19 +686,26 @@ fn per_route_lag_fit_recovers_lag() {
         runaways.is_empty(),
         "no estimate should be held at an internal rail; got: {runaways:?}"
     );
-    // Pin the disposition too, not just the lag (#1227). What is measured, twice, on the same
-    // noise-free data: with omega free the fit ends at the +6 rail and TVCL / TVV / TVKA come
-    // back −48% / −13% / −29% off truth; with omega FIX'd it converges and the worst of the
-    // three is TVKA at 1.5% (TVCL 0.09%, TVV 0.59%). The 5% band is set from those two
-    // measurements — ~3x above what the sound fit produces, ~1/9 of the smallest error the
-    // degenerate one produced — not from a view about what a good tolerance looks like.
-    for (i, truth, name) in [(0usize, 5.0, "TVCL"), (1, 50.0, "TVV"), (2, 1.0, "TVKA")] {
+    // Pin the disposition too, not just the lag (#1227): with omega free the fit ended at the
+    // +6 rail with TVCL / TVV / TVKA −48% / −13% / −29% off truth.
+    //
+    // The band is measured on both platforms at 0464e1ae (#1671), `--profile ci-test`,
+    // `RAYON_NUM_THREADS=1`. Native macOS arm64 and Linux aarch64 (glibc 2.41,
+    // `tools/linux-test.sh`) reach the same point to ~1e-15 relative: OFV −914.144717298597,
+    // relative errors TVCL 1.12e-7, TVV 1.20e-7, TVKA 8.8e-9, TVLAG 5.5e-11 (153 / 147 evals).
+    // 1e-5 is ~80x the worst of these. The old 5% band dated from the 58-row fixture, which
+    // ended `converged: true` 268.6 OFV above the optimum on macOS with TVKA 5.2% off (#1671);
+    // a 5% band would let that false convergence back in at under 5%.
+    for (i, truth, name) in
+        [(0usize, 5.0, "TVCL"), (1, 50.0, "TVV"), (2, 1.0, "TVKA"), (3, 2.0, "TVLAG")]
+    {
         let rel = (fitted.theta[i] - truth).abs() / truth;
         assert!(
-            rel < 0.05,
-            "{name} = {} is {:.1}% off truth {truth}; the noise-free optimum recovers it",
+            rel < 1e-5,
+            "{name} = {} is {rel:.2e} relative off truth {truth} (OFV {}); the noise-free \
+             optimum recovers it to ~1e-7 on macOS and Linux",
             fitted.theta[i],
-            rel * 100.0
+            fitted.ofv
         );
     }
 }

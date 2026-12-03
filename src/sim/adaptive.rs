@@ -122,6 +122,10 @@ impl MonitorSpec {
     }
 }
 
+/// A monitor's `[scaling]` divisor: `(η, covariate row, written TIME) → divisor` (#3248).
+pub(crate) type MonitorScale<'a> =
+    dyn Fn(&[f64], &std::collections::HashMap<String, f64>, f64) -> f64 + 'a;
+
 /// A monitor paired with its optional compiled `observe` expression, so the two cannot
 /// desync. `observe == None` reads the model's `cmt` readout; `Some(f)` is the
 /// `[adaptive_dosing]` block's compiled signal expression (#391 S2).
@@ -129,18 +133,22 @@ pub(crate) struct AdaptiveMonitor<'a> {
     pub spec: &'a MonitorSpec,
     pub observe: Option<&'a crate::ode::OdeOutputFn>,
     /// The `[scaling]` Form A/B divisor of this monitor's readout as a function of the η
-    /// in force (#2129). `None` when nothing divides it: no `[scaling]`, a Form C readout,
-    /// or an `observe` expression.
-    pub obs_scale: Option<&'a dyn Fn(&[f64]) -> f64>,
+    /// in force (#2129) and the covariate row and written `TIME` it is read at (#3248), as
+    /// an observation row on the same record divides by. `None` when nothing divides it:
+    /// no `[scaling]`, a Form C readout, or an `observe` expression.
+    pub obs_scale: Option<&'a MonitorScale<'a>>,
 }
 
 impl AdaptiveMonitor<'_> {
-    /// `raw` — the readout at `spec.cmt` — in observation units under `eta`; the
-    /// identity when [`Self::obs_scale`] is `None`. An invalid divisor reads `NaN`,
-    /// which the driver refuses as a non-finite signal.
-    pub(crate) fn scale_readout(&self, raw: f64, eta: &[f64]) -> f64 {
+    /// `raw` — the readout at `spec.cmt` — in observation units under `eta`, at the
+    /// covariate row `cov` and written `TIME` `t` it is read at; the identity when
+    /// [`Self::obs_scale`] is `None`. An invalid divisor reads `NaN`, which the driver
+    /// refuses as a non-finite signal.
+    pub(crate) fn scale_readout(
+        &self, raw: f64, eta: &[f64], cov: &std::collections::HashMap<String, f64>, t: f64,
+    ) -> f64 {
         match self.obs_scale {
-            Some(scale) => crate::pk::divide_by_obs_scale(raw, scale(eta)),
+            Some(scale) => crate::pk::divide_by_obs_scale(raw, scale(eta, cov, t)),
             None => raw,
         }
     }

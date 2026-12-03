@@ -429,10 +429,11 @@ fn a_dtmm_chains_first_record_reads_no_level() {
 /// A CTMM generator is built once per subject from the baseline, so its records define
 /// no levels (#2562), and a block whose index changes within a subject (here between two
 /// Gaussian observations) is refused by `E_ENDPOINT_TV_COVARIATE`, naming the block
-/// rather than its synthesized `__level_` column. The control: an index constant within
-/// the subject passes.
+/// rather than its synthesized `__level_` column, with the re-key remedy rather than the
+/// covariate one (#2592). The control: an index constant within the subject passes.
 ///
-/// Mutation: name the input as a covariate and the message names `__level_PLACEBO`.
+/// Mutations: name the input as a covariate and the message names `__level_PLACEBO`; give
+/// the covariate remedy and the text dies.
 #[cfg(feature = "markov")]
 #[test]
 fn a_ctmm_generator_reading_a_changing_level_is_refused_naming_the_block() {
@@ -441,14 +442,16 @@ fn a_ctmm_generator_reading_a_changing_level_is_refused_naming_the_block() {
 [parameters]
   theta LQ01(-0.7, -6.0, 3.0)
   theta LQ10(-1.2, -6.0, 3.0)
+  theta B(0.1, -5.0, 5.0)
   theta PLACEBO[STUDY, TIME](0.0)
 [covariates]
   STUDY categorical
+  X     continuous
 [markov_model]
   type   = ctmm
   cmt    = 5
   states = [awake=0, asleep=1]
-  transition awake  -> asleep = exp(LQ01 + PLACEBO)
+  transition awake  -> asleep = exp(LQ01 + PLACEBO + B * X)
   transition asleep -> awake  = exp(LQ10)
 ",
     )
@@ -458,42 +461,381 @@ fn a_ctmm_generator_reading_a_changing_level_is_refused_naming_the_block() {
         model.theta_blocks().level_blocks()[0].record_cmts.is_empty(),
         "a CTMM's records define no levels"
     );
-    let col = level_index_column("PLACEBO");
-    let population = |second: f64| {
-        let mut s = Subject {
-            id: "1".into(),
-            obs_times: vec![0.0, 1.0],
-            observations: vec![0.0; 2],
-            obs_cmts: vec![1; 2],
-            cens: vec![0; 2],
-            ..Default::default()
-        };
-        s.covariates.insert(col.clone(), 1.0);
-        s.obs_covariates =
-            vec![HashMap::from([(col.clone(), 1.0)]), HashMap::from([(col.clone(), second)])];
-        Population {
-            subjects: vec![s],
-            covariate_names: Vec::new(),
-            dv_column: "DV".into(),
-            input_columns: Vec::new(),
-            exclusions: None,
-            warnings: Vec::new(),
-        }
-    };
-    let refused = crate::api::check_survival_tv_covariates(&model, &population(2.0));
-    assert_eq!(refused.len(), 1, "{refused:?}");
+    let (level, covariate) = both_sides(&model, true);
+    assert!(covariate.ends_with("(#741). Use a time-constant (baseline) covariate for now."));
     assert_eq!(
-        refused[0].message,
+        level,
         "[markov_model] on CMT=5: a transition intensity references θ level block `PLACEBO`, \
          whose level changes between records, which is time-varying for subject `1`. \
-         Time-varying covariates on the generator are not yet supported — the generator is \
-         evaluated at the baseline covariate value (time-homogeneous CTMM), so the fit would \
-         silently use the wrong intensity (#741). A drug-driven Q(t) is Phase 6; use a \
-         time-constant (baseline) covariate for now."
+         Time-varying covariates on the transition intensities are not yet supported — they \
+         are evaluated at the baseline covariate value, so the fit would silently use the \
+         wrong intensity (#741). Key `PLACEBO` on columns that are constant within the \
+         subject, or keep the block out of the intensities."
     );
+}
+
+/// Subject `1` with two Gaussian observations whose `PLACEBO` level index is `1` and then
+/// `second`: built in memory, so it reaches `check_survival_tv_covariates` without the
+/// binder.
+fn changing_level(second: f64) -> Population {
+    let col = level_index_column("PLACEBO");
+    let mut s = Subject {
+        id: "1".into(),
+        obs_times: vec![0.0, 1.0],
+        observations: vec![0.0; 2],
+        obs_cmts: vec![1; 2],
+        cens: vec![0; 2],
+        ..Default::default()
+    };
+    s.covariates.insert(col.clone(), 1.0);
+    s.obs_covariates = vec![HashMap::from([(col.clone(), 1.0)]), HashMap::from([(col, second)])];
+    Population {
+        subjects: vec![s],
+        covariate_names: Vec::new(),
+        dv_column: "DV".into(),
+        input_columns: Vec::new(),
+        exclusions: None,
+        warnings: Vec::new(),
+    }
+}
+
+/// The one `E_ENDPOINT_TV_COVARIATE` message `model` gets on [`changing_level`], checked
+/// to name the block and never its synthesized `__level_PLACEBO` column (#2592). The
+/// control: an index constant within the subject passes.
+fn changing_level_refusal(model: &crate::types::CompiledModel) -> String {
     assert!(
-        crate::api::check_survival_tv_covariates(&model, &population(1.0)).is_empty(),
+        crate::api::check_survival_tv_covariates(model, &changing_level(1.0)).is_empty(),
         "an index constant within the subject passes"
+    );
+    let refused = crate::api::check_survival_tv_covariates(model, &changing_level(2.0));
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let msg = refused[0].message.clone();
+    assert!(!msg.contains("__level_") && msg.contains("`PLACEBO`"), "{msg}");
+    msg
+}
+
+/// Both sides of an arm's level-or-covariate gate, for a model whose arm reads the data
+/// covariate `X` as well as `PLACEBO` (#2592): the [`changing_level_refusal`] text, and
+/// the text when `X` changes instead, which must name `X` with no re-key remedy.
+///
+/// With `by_reader` (an arm that names the input it reads, not the first one that varies),
+/// the level text must not change when an unread `AGE` also varies. `AGE` sorts before
+/// `__level_PLACEBO`, so a remedy taken from the first varying input, not from the
+/// reported one, gives `AGE`'s covariate advice.
+fn both_sides(model: &crate::types::CompiledModel, by_reader: bool) -> (String, String) {
+    let level = changing_level_refusal(model);
+    if by_reader {
+        let beside =
+            crate::api::check_survival_tv_covariates(model, &vary(changing_level(2.0), "AGE"));
+        assert_eq!(beside.len(), 1, "{beside:?}");
+        assert_eq!(beside[0].message, level, "an unread AGE must not change the text");
+    }
+    let refused = crate::api::check_survival_tv_covariates(model, &vary(changing_level(1.0), "X"));
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let covariate = refused[0].message.clone();
+    assert!(
+        covariate.contains("covariate `X`")
+            && !covariate.contains("θ level block")
+            && !covariate.contains("Key `"),
+        "{covariate}"
+    );
+    (level, covariate)
+}
+
+/// #2592: an analytic hazard reading a block whose level changes within the subject is
+/// refused naming the block, with the re-key remedy, not "a time-constant (baseline)
+/// covariate". The covariate text is pinned in
+/// `analytic_hazard_time_varying_covariate_is_rejected`.
+///
+/// Mutation: name the input as a covariate and the text dies.
+#[test]
+fn an_analytic_hazard_reading_a_changing_level_is_refused_naming_the_block() {
+    let model = parse_full_model(
+        r"
+[parameters]
+  theta LAM(0.1, 0.001, 10.0)
+  theta B(0.1, -5.0, 5.0)
+  theta PLACEBO[STUDY, TIME](0.0)
+[covariates]
+  STUDY categorical
+  X     continuous
+[event_model]
+  cmt    = 2
+  family = exponential
+  scale  = LAM * exp(PLACEBO + B * X)
+",
+    )
+    .unwrap()
+    .model;
+    let (level, covariate) = both_sides(&model, true);
+    assert!(covariate
+        .ends_with("(#741). Use a time-constant (baseline) covariate on the hazard for now."));
+    assert_eq!(
+        level,
+        "[event_model] on CMT=2: the survival hazard references θ level block `PLACEBO`, whose \
+         level changes between records, which is time-varying for subject `1`. Time-varying \
+         covariates on a hazard are not yet supported — the analytic hazard is evaluated at \
+         the baseline covariate value, so the fit would silently use the wrong hazard (#741). \
+         Key `PLACEBO` on columns that are constant within the subject, or keep the block out \
+         of the hazard's parameters."
+    );
+}
+
+/// A joint PK-TTE model whose `CL` reads `PLACEBO`, a block keyed on `TIME`, under an
+/// ODE-accumulated hazard.
+const ODE_HAZARD_LEVEL: &str = r"
+[parameters]
+  theta TVCL(1.0, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 500.0)
+  theta TVH0(0.01, 1e-5, 10.0)
+  theta PLACEBO[STUDY, TIME](0.0)
+  sigma PROP ~ 0.02 (sd)
+[covariates]
+  STUDY categorical
+[individual_parameters]
+  CL = TVCL * exp(PLACEBO)
+  V  = TVV
+  H0 = TVH0
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+[odes]
+  d/dt(central) = -(CL/V) * central
+[event_model]
+  cmt    = 2
+  hazard = H0 * exp(central / V)
+[error_model]
+  DV ~ proportional(PROP)
+";
+
+/// Give subject `1` of `pop` a data column `column` stepping from 70 to 80 between its two
+/// observations, so it is time-varying.
+fn vary(mut pop: Population, column: &str) -> Population {
+    let s = &mut pop.subjects[0];
+    s.covariates.insert(column.into(), 70.0);
+    for (snap, v) in s.obs_covariates.iter_mut().zip([70.0, 80.0]) {
+        snap.insert(column.into(), v);
+    }
+    pop
+}
+
+/// The ODE-accumulated arm names the input that reaches the hazard (#3155), not the first
+/// time-varying one in byte order: beside a changing level index (`__level_PLACEBO`, read by
+/// `CL`) an unread column is ignored whether it sorts before the index (`WT`) or after it
+/// (`wt`), and alone it is accepted (#2592 named whichever sorted first).
+///
+/// Mutation: name `tv[0]` and the `WT` cell names the covariate.
+#[test]
+fn an_ode_hazard_names_the_input_that_reaches_it_not_the_first_in_byte_order() {
+    let model = parse_full_model(ODE_HAZARD_LEVEL).unwrap().model;
+    let level = changing_level_refusal(&model);
+    for column in ["WT", "wt"] {
+        let refused =
+            crate::api::check_survival_tv_covariates(&model, &vary(changing_level(2.0), column));
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].message, level, "{column}");
+        let alone =
+            crate::api::check_survival_tv_covariates(&model, &vary(changing_level(1.0), column));
+        assert!(alone.is_empty(), "{column} reaches nothing: {alone:?}");
+    }
+}
+
+/// #2592: an ODE-accumulated hazard whose `CL` reads a block's level index (keyed on `TIME`)
+/// is refused naming the block, the parameter, and the re-key remedy (#3155). The covariate
+/// text is pinned in `ode_accumulated_hazard_refuses_only_a_covariate_reaching_the_hazard`.
+///
+/// Mutation: name the input as a covariate and the text dies.
+#[test]
+fn an_ode_hazard_under_a_changing_level_is_refused_naming_the_block() {
+    let model = parse_full_model(ODE_HAZARD_LEVEL).unwrap().model;
+    assert_eq!(
+        changing_level_refusal(&model),
+        "[event_model] on CMT=2: the ODE-accumulated (joint PK-TTE) hazard is integrated with \
+         the individual parameters at their baseline covariate values, but `CL` reads θ level \
+         block `PLACEBO`, whose level changes between records, which is time-varying for \
+         subject `1`, and the [odes] RHS reads it. Time-varying covariates on the disposition \
+         a drug-driven hazard reads are not yet supported (#741): the Gaussian predictions \
+         evaluate `[individual_parameters]` at every record while the hazard pass keeps the \
+         baseline value. Key `PLACEBO` on columns that are constant within the subject, or \
+         keep the block out of the hazard's parameters."
+    );
+}
+
+/// #2592 end to end through `ferx check` (`validate_model_file`): the CSV reader writes the
+/// records, the binder (`bind_theta_levels`, whose rank check runs first) writes each
+/// record's level index, and the time-varying check names the block. Two shapes measured
+/// in the #2592 plan (M1, M2): an analytic hazard reading `PLACEBO[PER]` with `PER` 1 → 2
+/// within each subject, and an ODE-accumulated hazard under `PLACEBO[TIME]`, where the
+/// index is the only time-varying input.
+///
+/// Mutation: leave the TTE arms on `covariate \`{name}\`` and both cells name
+/// `__level_PLACEBO`; drop the level index from the binder's snapshots and the refusal
+/// disappears.
+#[test]
+fn ferx_check_names_a_changing_level_block_on_a_hazard() {
+    use std::io::Write as _;
+    let pk = "[parameters]\n  theta TVCL(1.0, 0.01, 100.0)\n  theta TVV(10.0, 0.1, 500.0)\n";
+    let analytic = format!(
+        "{pk}  theta LAM(0.05, 0.001, 10.0)\n  theta PLACEBO[PER, contrast = sum_to_zero](0.0)\n  \
+         omega ETA_CL ~ 0.09\n  sigma PROP ~ 0.1 (sd)\n[covariates]\n  PER categorical\n\
+         [individual_parameters]\n  CL = TVCL * exp(ETA_CL + PLACEBO)\n  V  = TVV\n\
+         [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  \
+         DV ~ proportional(PROP)\n[event_model]\n  cmt    = 2\n  family = exponential\n  \
+         scale  = LAM * exp(PLACEBO)\n"
+    );
+    let ode = format!(
+        "{pk}  theta TVH0(0.01, 1e-5, 10.0)\n  theta PLACEBO[TIME, contrast = sum_to_zero](0.0)\n  \
+         omega ETA_CL ~ 0.09\n  sigma PROP ~ 0.1 (sd)\n[individual_parameters]\n  \
+         CL = TVCL * exp(ETA_CL + PLACEBO)\n  V  = TVV\n  H0 = TVH0\n[structural_model]\n  \
+         ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -(CL/V) * central\n\
+         [event_model]\n  cmt    = 2\n  hazard = H0 * exp(central / V)\n[error_model]\n  \
+         DV ~ proportional(PROP)\n"
+    );
+    // Six subjects: a dose, two observations in period 1, two in period 2, one TTE row.
+    // Without `per` the period column is left out, so the ODE cell's only time-varying
+    // input is the `[TIME]` block's index.
+    let data = |per: bool| {
+        let col = |p: u32| if per { format!(",{p}") } else { String::new() };
+        let mut csv = format!("ID,TIME,DV,EVID,AMT,CMT,MDV{}\n", if per { ",PER" } else { "" });
+        for i in 1..=6u32 {
+            let f = 1.0 - 0.005 * f64::from(i);
+            csv += &format!("{i},0,.,1,100,1,1{}\n", col(1));
+            for (t, p) in [(1.0, 1), (4.0, 1), (30.0, 2), (34.0, 2)] {
+                let dv = 10.0 * f * (-0.1f64 * t).exp();
+                csv += &format!("{i},{t},{dv:.4},0,.,1,0{}\n", col(p));
+            }
+            csv += &format!("{i},{},{},0,.,2,0{}\n", 40 + i, i % 2, col(2));
+        }
+        let mut f = tempfile::Builder::new().suffix(".csv").tempfile().unwrap();
+        f.write_all(csv.as_bytes()).unwrap();
+        f.flush().unwrap();
+        f
+    };
+    for (label, text, data, want) in [
+        (
+            "analytic",
+            analytic,
+            data(true),
+            "the survival hazard references θ level block `PLACEBO`, whose level changes \
+             between records, which is time-varying for subject `1`.",
+        ),
+        (
+            "ode",
+            ode,
+            data(false),
+            "but `CL` reads θ level block `PLACEBO`, whose level changes between records, \
+             which is time-varying for subject `1`,",
+        ),
+    ] {
+        let mut model = tempfile::Builder::new().suffix(".ferx").tempfile().unwrap();
+        model.write_all(text.as_bytes()).unwrap();
+        model.flush().unwrap();
+        let report = crate::api::validate_model_file(
+            model.path().to_str().unwrap(),
+            Some(data.path().to_str().unwrap()),
+        );
+        let found: Vec<&str> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "E_ENDPOINT_TV_COVARIATE")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(found.len(), 1, "{label}: {:?}", report.diagnostics);
+        assert!(
+            found[0].contains(want)
+                && found[0]
+                    .contains("Key `PLACEBO` on columns that are constant within the subject")
+                && !found[0].contains("__level_"),
+            "{label}: {}",
+            found[0]
+        );
+    }
+}
+
+/// A drug-driven CTMM whose `CL` reads `PLACEBO`, a block keyed on `TIME`, and `X`: the generator
+/// reads `central / V`, solved under the baseline snapshot (#1854).
+#[cfg(feature = "markov")]
+const DRUG_DRIVEN_CTMM_LEVEL: &str = r"
+[parameters]
+  theta TVCL(1.0, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 500.0)
+  theta LQ01(-0.7, -6.0, 3.0)
+  theta LQ10(-1.2, -6.0, 3.0)
+  theta SLOPE(0.4, -5.0, 5.0)
+  theta B(0.1, -5.0, 5.0)
+  theta PLACEBO[STUDY, TIME](0.0)
+  sigma PROP ~ 0.04 (sd)
+[covariates]
+  STUDY categorical
+  X     continuous
+[individual_parameters]
+  CL = TVCL * exp(PLACEBO + B * X)
+  V  = TVV
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+[odes]
+  d/dt(central) = -CL/V * central
+[error_model]
+  DV ~ proportional(PROP)
+[markov_model]
+  type   = ctmm
+  cmt    = 5
+  states = [s0=0, s1=1]
+  transition s0 -> s1 = exp(LQ01 + SLOPE * (central / V))
+  transition s1 -> s0 = exp(LQ10)
+";
+
+/// #2592: the #1854 disposition arm names the block in both its reference and its
+/// remedy (it printed `__level_PLACEBO` twice). The covariate text is pinned in
+/// `ctmm_drug_driven_tv_covariate_on_clearance_is_rejected`.
+///
+/// Mutations: name the input as a covariate, or give the covariate remedy, and the text
+/// dies.
+#[cfg(feature = "markov")]
+#[test]
+fn a_drug_driven_ctmm_disposition_reading_a_changing_level_is_refused_naming_the_block() {
+    let model = parse_full_model(DRUG_DRIVEN_CTMM_LEVEL).unwrap().model;
+    let (level, covariate) = both_sides(&model, true);
+    assert!(covariate.ends_with("Hold `X` constant within each subject for now."), "{covariate}");
+    assert_eq!(
+        level,
+        "[markov_model] on CMT=5: the drug-driven (time-inhomogeneous) CTMM generator reads \
+         model states solved with the individual parameters at their baseline covariate \
+         values, but `CL` reads θ level block `PLACEBO`, whose level changes between records, \
+         which is time-varying for subject `1`, and the [odes] RHS reads it. Time-varying \
+         covariates on the disposition a state-driven transition intensity reads are not yet \
+         supported (#1854): the Gaussian predictions evaluate `[individual_parameters]` at \
+         every record while the CTMM pass keeps the baseline value. Key `PLACEBO` on columns \
+         that are constant within the subject, or keep the block out of the disposition."
+    );
+}
+
+/// #2592: the disposition arm's fail-closed branch (no compiled `[odes]` program) names
+/// the block too, with re-keying as the alternative to a parsed model. The covariate text is
+/// pinned in `ctmm_drug_driven_tv_covariate_check_fails_closed_without_the_ode_program`.
+///
+/// Mutations: name `tv[0]` as a covariate, or give the covariate remedy, and the text
+/// dies.
+#[cfg(feature = "markov")]
+#[test]
+fn a_drug_driven_ctmm_without_its_ode_program_names_a_changing_level_block() {
+    let mut model = parse_full_model(DRUG_DRIVEN_CTMM_LEVEL).unwrap().model;
+    model.ode_spec.as_mut().expect("ODE model").rhs_program = None;
+    // This arm names the first varying input (`tv[0]`), so no unread column beside it.
+    let (level, covariate) = both_sides(&model, false);
+    assert!(
+        covariate.contains("so whether the covariate reaches that solve")
+            && covariate.ends_with(", or hold the covariate constant within each subject."),
+        "{covariate}"
+    );
+    assert_eq!(
+        level,
+        "[markov_model] on CMT=5: θ level block `PLACEBO`, whose level changes between \
+         records, is time-varying for subject `1`, and this model's drug-driven \
+         (time-inhomogeneous) CTMM generator reads an [odes] solve run at the baseline \
+         covariate values, but it has no compiled `[odes]` / `[individual_parameters]` \
+         program, so whether the block reaches that solve cannot be determined (#1854). Build \
+         the model through `parse_model_string` / `parse_model_file`, or key `PLACEBO` on \
+         columns that are constant within the subject."
     );
 }
 
