@@ -1010,6 +1010,7 @@ mod tests {
             theta_transform: vec![],
             theta_lower: Vec::new(),
             sigma_log_scale: Vec::new(),
+            sigma_magnitude: Vec::new(),
             sigma_types: vec![],
             cov_eigenvalues: None,
             cov_condition_number: None,

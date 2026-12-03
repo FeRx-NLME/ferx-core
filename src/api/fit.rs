@@ -3917,6 +3917,9 @@ fn fit_inner(
         sigma_log_scale: model
             .error_spec
             .sigma_log_scale(result.params.sigma.values.len(), model.log_transform),
+        sigma_magnitude: (0..result.params.sigma.values.len())
+            .map(|k| model.ruv_magnitude.as_ref().is_some_and(|m| m.scales_slot(k)))
+            .collect(),
         cov_eigenvalues,
         cov_condition_number,
         bic_inputs,

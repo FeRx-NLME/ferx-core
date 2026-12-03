@@ -1370,6 +1370,7 @@ pub struct ferx_core::io::output::SigmaRow<'a>
 pub ferx_core::io::output::SigmaRow::fixed: bool
 pub ferx_core::io::output::SigmaRow::init_as_sd: bool
 pub ferx_core::io::output::SigmaRow::log_scale: bool
+pub ferx_core::io::output::SigmaRow::magnitude: bool
 pub ferx_core::io::output::SigmaRow::name: &'a str
 pub ferx_core::io::output::SigmaRow::se: core::option::Option<f64>
 pub ferx_core::io::output::SigmaRow::sigma_type: core::option::Option<ferx_core::SigmaType>
@@ -3855,6 +3856,7 @@ pub ferx_core::types::FitResult::sigma_fixed: alloc::vec::Vec<bool>
 pub ferx_core::types::FitResult::sigma_init: alloc::vec::Vec<f64>
 pub ferx_core::types::FitResult::sigma_init_as_sd: alloc::vec::Vec<bool>
 pub ferx_core::types::FitResult::sigma_log_scale: alloc::vec::Vec<bool>
+pub ferx_core::types::FitResult::sigma_magnitude: alloc::vec::Vec<bool>
 pub ferx_core::types::FitResult::sigma_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_core::types::FitResult::sigma_types: alloc::vec::Vec<ferx_core::SigmaType>
 pub ferx_core::types::FitResult::sir_ci_kappa: core::option::Option<alloc::vec::Vec<(f64, f64)>>
@@ -5769,6 +5771,7 @@ pub ferx_core::FitResult::sigma_fixed: alloc::vec::Vec<bool>
 pub ferx_core::FitResult::sigma_init: alloc::vec::Vec<f64>
 pub ferx_core::FitResult::sigma_init_as_sd: alloc::vec::Vec<bool>
 pub ferx_core::FitResult::sigma_log_scale: alloc::vec::Vec<bool>
+pub ferx_core::FitResult::sigma_magnitude: alloc::vec::Vec<bool>
 pub ferx_core::FitResult::sigma_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_core::FitResult::sigma_types: alloc::vec::Vec<ferx_core::SigmaType>
 pub ferx_core::FitResult::sir_ci_kappa: core::option::Option<alloc::vec::Vec<(f64, f64)>>

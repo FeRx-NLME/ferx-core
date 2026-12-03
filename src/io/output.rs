@@ -483,22 +483,26 @@ fn format_omega_rows_held(
     out
 }
 
-/// The CV% of a residual-error component with SD `sigma`, or `None` when it is in
-/// `DV` units (an additive σ on the natural scale, a `log_combined` ADD): the exact
-/// log-normal [`cv_pct`]`(σ²)` for an SD on the log scale under log-transform-both-
-/// sides (`log_scale`), `σ·100` for a natural-scale proportional σ (exact:
-/// `SD(Y)/F = σ`). The one rule for every σ CV%: console, mixture overrides, YAML,
-/// and a wrapper's rows through [`format_sigma_row`] (#3236).
-fn sigma_cv_pct(t: Option<SigmaType>, log_scale: bool, sigma: f64) -> Option<f64> {
-    if log_scale {
-        return Some(cv_pct(sigma * sigma));
+/// The CV% of the residual-error component of `row`, or `None` when it is in `DV`
+/// units (an additive σ on the natural scale, a `log_combined` ADD) or scaled per
+/// observation (`magnitude`: its SD is σ·m_i, so σ alone gives the CV only where
+/// m_i = 1, #3251): the exact log-normal [`cv_pct`]`(σ²)` for an SD on the log scale
+/// under log-transform-both-sides (`log_scale`), `σ·100` for a natural-scale
+/// proportional σ (exact: `SD(Y)/F = σ`). The one rule for every σ CV%: console,
+/// mixture overrides, YAML, and a wrapper's rows through [`format_sigma_row`] (#3236).
+fn sigma_cv_pct(row: &SigmaRow) -> Option<f64> {
+    if row.magnitude {
+        return None;
     }
-    (t == Some(SigmaType::Proportional)).then_some(sigma * 100.0)
+    if row.log_scale {
+        return Some(cv_pct(row.value * row.value));
+    }
+    (row.sigma_type == Some(SigmaType::Proportional)).then_some(row.value * 100.0)
 }
 
-/// Whether σ `i` of `result` is an SD on the log scale; `false` when unrecorded.
-fn sigma_log_scale_at(result: &FitResult, i: usize) -> bool {
-    result.sigma_log_scale.get(i).copied().unwrap_or(false)
+/// Entry `i` of a per-sigma flag of a [`FitResult`]; `false` when unrecorded.
+fn sigma_flag_at(flags: &[bool], i: usize) -> bool {
+    flags.get(i).copied().unwrap_or(false)
 }
 
 /// One `--- SIGMA ---` row as [`format_sigma_row`] prints it: a base σ, or a
@@ -516,6 +520,9 @@ pub struct SigmaRow<'a> {
     /// `FitResult::sigma_log_scale`: an SD on the log scale under
     /// log-transform-both-sides, whose CV% is `√(exp(σ²) − 1)·100`.
     pub log_scale: bool,
+    /// `FitResult::sigma_magnitude`: scaled per observation by a `weight =`, a
+    /// magnitude expression or a `power(...)` exponent, so no CV% (#3251).
+    pub magnitude: bool,
     /// Fixed by the model: the label gets ` [FIX]`, the SE prints `---`.
     pub fixed: bool,
     /// The SE; `None` (none computed, or held at a bound) prints `N/A`.
@@ -556,7 +563,8 @@ impl Default for SigmaRowsOptions {
 /// One SIGMA row, newline included: `  NAME = σ  (note)  SE = …`. The note joins,
 /// in this order, an additive σ's `SD = …` ([`SigmaRowsOptions::additive_sd`]),
 /// `var = …` ([`SigmaRowsOptions::variance`]) and the CV% where one applies (a
-/// proportional σ, or an SD on the log scale); it is left out when empty.
+/// proportional σ, or an SD on the log scale, neither scaled per observation); it
+/// is left out when empty.
 ///
 /// With every option on (name width 16, or 20 for an override) this is ferx-r's SIGMA
 /// row, byte for byte, for every realistic σ. Two edges differ: a CV% of 1e6 or more
@@ -576,7 +584,7 @@ pub fn format_sigma_row(row: &SigmaRow, opts: SigmaRowsOptions) -> String {
     if opts.variance {
         note.push(format!("var = {:.6}", row.value * row.value));
     }
-    if let Some(cv) = sigma_cv_pct(row.sigma_type, row.log_scale, row.value) {
+    if let Some(cv) = sigma_cv_pct(row) {
         note.push(format!("CV% = {}", console_cv_pct(cv)));
     }
     let note = if note.is_empty() { String::new() } else { format!("  ({})", note.join(", ")) };
@@ -597,7 +605,8 @@ fn sigma_row_at<'a>(result: &FitResult, i: usize, name: &'a str, value: f64) -> 
         name,
         value,
         sigma_type: result.sigma_types.get(i).copied(),
-        log_scale: sigma_log_scale_at(result, i),
+        log_scale: sigma_flag_at(&result.sigma_log_scale, i),
+        magnitude: sigma_flag_at(&result.sigma_magnitude, i),
         fixed: false,
         se: None,
         init_as_sd: result.sigma_init_as_sd.get(i).copied().unwrap_or(false),
@@ -3963,6 +3972,7 @@ mod tests {
             theta_transform: Vec::new(),
             theta_lower: Vec::new(),
             sigma_log_scale: Vec::new(),
+            sigma_magnitude: Vec::new(),
             sigma_types,
             cov_eigenvalues: None,
             cov_condition_number: None,
@@ -5349,6 +5359,7 @@ mod tests {
             theta_transform: Vec::new(),
             theta_lower: Vec::new(),
             sigma_log_scale: Vec::new(),
+            sigma_magnitude: Vec::new(),
             sigma_types,
             cov_eigenvalues: None,
             cov_condition_number: None,
@@ -9483,6 +9494,7 @@ mod tests {
             value,
             sigma_type,
             log_scale: false,
+            magnitude: false,
             fixed,
             se,
             init_as_sd,

@@ -3813,6 +3813,17 @@ impl RuvMagnitude {
             || self.reads_prediction()
     }
 
+    /// Whether flat sigma slot `k` carries a per-observation multiplier or a power
+    /// exponent on any endpoint, so its SD is `σ` only where the magnitude is 1 (#3251).
+    pub(crate) fn scales_slot(&self, k: usize) -> bool {
+        let at = |m: &[Option<RuvMagFn>], p: &[Option<PredMagnitude>]| {
+            m.get(k).is_some_and(|s| s.is_some()) || p.get(k).is_some_and(|s| s.is_some())
+        };
+        at(&self.per_sigma, &self.per_sigma_pred)
+            || self.per_sigma_exponent.get(k).is_some_and(|s| s.is_some())
+            || self.per_endpoint.values().any(|e| at(&e.per_sigma, &e.per_sigma_pred))
+    }
+
     /// Whether some slot's magnitude reads the prediction `IPRED` (#3121), so the
     /// variance depends on `f` through the magnitude and rows carry a program tail.
     pub(crate) fn reads_prediction(&self) -> bool {
@@ -9053,6 +9064,12 @@ pub struct FitResult {
     /// result or older JSON), read as natural scale.
     #[serde(default)]
     pub sigma_log_scale: Vec<bool>,
+    /// Per-sigma: `true` when a `weight =`, a magnitude expression or a `power(...)`
+    /// exponent scales the σ per observation, parallel to `sigma`. Its SD is then σ
+    /// only where the magnitude is 1, so it prints no CV% (#3251). Empty when unknown
+    /// (a hand-built result or older JSON), read as unscaled.
+    #[serde(default)]
+    pub sigma_magnitude: Vec<bool>,
     /// Eigenvalues of the correlation matrix of free (non-fixed) parameters,
     /// sorted descending. `None` when the covariance step was not run, failed,
     /// or fewer than two free parameters exist.
