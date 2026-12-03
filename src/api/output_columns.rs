@@ -125,7 +125,7 @@ pub(crate) fn compute_extra_output_columns(
             c
         };
         let per_obs_eta_full: Vec<Vec<f64>> = (0..n_obs)
-            .map(|j| combined_for(subject.occasions.get(j).copied().unwrap_or(0)))
+            .map(|j| combined_for(crate::pk::obs_row_occasion(subject, j).unwrap_or(u32::MAX)))
             .collect();
 
         // Per-dose absorption lag, each evaluated with that dose's occasion kappa
@@ -617,9 +617,10 @@ pub(crate) fn compute_extra_output_columns(
                                 // being empty for baseline models. W_DERIVED_INIT_ANALYTICAL
                                 // in fit_inner tells the user why.
                                 vec![]
-                            } else if subject.has_resets() {
+                            } else if subject.has_effective_resets() {
                                 // Analytical model + EVID=3/4 reset: superposition is invalid
-                                // across reset boundaries. Return empty so every grid point
+                                // across reset boundaries (a first-record one is a no-op,
+                                // #3094). Return empty so every grid point
                                 // evaluates to NaN, consistent with per-obs compartment_states
                                 // being empty for such subjects. W_DERIVED_CMT_RESET_ANALYTICAL
                                 // in fit_inner tells the user why.

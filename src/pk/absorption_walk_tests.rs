@@ -553,6 +553,154 @@ fn walk_domain_is_decided_per_interval_and_open_dose_pair() {
     .is_none());
 }
 
+/// #3234 fix B: a recording of the walk at a point whose own values send it to the twin (the
+/// per-pair flip-flop check, `fastest_rate`'s `Q = 0` and confluent arms) fails as that
+/// **point's** (`FailScope::Point`: FD for this call only), never as the subject's. Each arm is
+/// named by the failure text, so deleting any one call reddens its own case. Controls: the same
+/// pair inside the domain is `Walk`; a bare finite `end(None)` and the structural reset arm stay
+/// `Subject`, which condemns. Mutation: `note_point_decline` a no-op for `Tr` → `Subject`.
+#[test]
+fn a_walk_recording_at_a_point_routed_to_the_twin_fails_as_that_point() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit::{begin, end, FailScope, Tr};
+    let disp = |cl: Tr, q: f64, v2: f64| PkDual {
+        cl,
+        v: Tr::from_f64(10.0),
+        q: Tr::from_f64(q),
+        v2: Tr::from_f64(v2),
+        ka: Tr::from_f64(0.0),
+        q3: Tr::from_f64(0.0),
+        v3: Tr::from_f64(0.0),
+        f: Tr::from_f64(1.0),
+    };
+    let dose = |arrival: f64, ktr: f64| AbsDose {
+        arrival: Tr::from_f64(arrival),
+        mass: Tr::from_f64(100.0),
+        a: Tr::from_f64(2.0),
+        b: Tr::from_f64(3.0 / ktr),
+    };
+    let mut subject = subject_from(
+        &[(0.0, 1, 70.0), (6.0, 2, 70.0)],
+        &[(3.0, 1, 70.0), (8.0, 2, 70.0), (12.0, 2, 70.0)],
+    );
+    // Records the domain of `model` with `ke` per occasion (occasion 2's an η, so its check is
+    // recorded) and
+    // the 2-cpt `(q, v2)`; the verdict and how `end(None)` (the walk's `None`) fails.
+    let record = |model: &CompiledModel, subject: &Subject, ke: [f64; 2], q: f64, v2: f64| {
+        begin();
+        let lo = disp(Tr::from_f64(ke[0] * 10.0), q, v2);
+        let hi = disp(Tr::eta(0, ke[1]) * Tr::from_f64(10.0), q, v2);
+        let doses = [dose(0.0, 0.3), dose(6.0, 3.0)];
+        let schedule =
+            EventSchedule::for_subject(subject, model.pk_model, &subject.doses, &[0.0; 2]);
+        let d = walk_domain(model.pk_model, &schedule, &doses, &[lo, hi], &[lo, hi, hi], &[]);
+        let (why, scope) = end(None).err().expect("a bare end(None) fails");
+        (d, why, scope)
+    };
+    let one = model_1cpt("transit");
+    let (d, why, scope) = record(&one, &subject, [0.1, 0.4], 0.0, 0.0);
+    assert_eq!(d, WalkDomain::Twin, "slow open dose × fast ke");
+    assert!(why.contains("flip-flop pair"), "{why}");
+    assert_eq!(scope, FailScope::Point, "a value-dependent twin verdict is the point's");
+    // The straddle's other side: inside the domain nothing is noted, and a bare `end(None)`
+    // (any other failure of the walk) still condemns the subject.
+    let (d, why, scope) = record(&one, &subject, [0.1, 0.2], 0.0, 0.0);
+    assert_eq!(d, WalkDomain::Walk);
+    assert_eq!((why.as_str(), scope), ("the recorder returned None", FailScope::Subject));
+
+    let two = model_2cpt("transit");
+    let (d, why, scope) = record(&two, &subject, [0.1, 0.02], 0.0, 60.0);
+    assert_eq!(d, WalkDomain::Twin, "a disconnected peripheral");
+    assert!(why.contains("Q = 0"), "{why}");
+    assert_eq!(scope, FailScope::Point);
+    // `k10 = k21 = 1` with `k12 = 1e-17`: `s² − 4d` rounds to 0, so `α = β`, on both
+    // occasions (occasion 2's `k10` a recorded value).
+    let (d, why, scope) = record(&two, &subject, [1.0, 1.0], 1e-16, 1e-16);
+    assert_eq!(d, WalkDomain::Twin, "confluent macro rates");
+    assert!(why.contains("confluent"), "{why}");
+    assert_eq!(scope, FailScope::Point);
+
+    // The structural reset arm sends the subject to the twin at every point: a walk recording
+    // there is a routing defect, and stays the subject's.
+    subject.reset_times = vec![7.0];
+    let (d, why, scope) = record(&one, &subject, [0.1, 0.2], 0.0, 0.0);
+    assert_eq!(d, WalkDomain::Twin, "a reset timeline");
+    assert_eq!((why.as_str(), scope), ("the recorder returned None", FailScope::Subject));
+}
+
+/// #3234 step 5 on the walk: a long regimen's old windows have incomplete gammas whose prefactor
+/// underflows, so the walk reaches `gamma_pq_g`'s underflow arm (counted), and the arm changes
+/// no prediction bit and no jet (`==`, ±0 equal) against the body evaluated without it. 2-cpt
+/// transit, 40 BID doses over two occasions with κ on `CL`, `n`, `MTT` and `F`, `WT` on `CL`
+/// changing at every dose. The jets are over a shared shift of every dose's `MTT` (lane 0) and
+/// every record's `CL` (lane 1). Mutation: delete the arm → the count is 0.
+#[test]
+fn the_walk_reaches_the_gamma_underflow_arm_and_it_changes_no_bit() {
+    use crate::sens::dual2::Dual2;
+    use crate::stats::special::{GAMMA_UNDERFLOW_ARM_OFF, GAMMA_UNDERFLOW_RETURNS};
+    let model = model_2cpt("transit");
+    let theta = model.default_params.theta.clone();
+    let occ = |k: usize| if k < 20 { 1 } else { 2 };
+    let doses: Vec<_> = (0..40).map(|k| (12.0 * k as f64, occ(k), 60.0 + k as f64)).collect();
+    let obs: Vec<_> = (0..40).map(|k| (12.0 * k as f64 + 3.0, occ(k), 60.0 + k as f64)).collect();
+    let subject = subject_from(&doses, &obs);
+    let kappas = vec![vec![0.10, 0.25, -0.30, 0.05], vec![-0.15, -0.20, 0.20, -0.10]];
+    let (dose, at_obs, only) = iov_event_params(&model, &subject, &theta, &[ETA_V], &kappas);
+    let x = f64_inputs(model.pk_model, &subject, &dose, &at_obs, &only);
+    type D = Dual2<2>;
+    let k = D::from_f64;
+    let lift = |p: &PkDual<f64>| PkDual {
+        cl: D::var(p.cl, 1),
+        v: k(p.v),
+        q: k(p.q),
+        v2: k(p.v2),
+        ka: k(p.ka),
+        q3: k(p.q3),
+        v3: k(p.v3),
+        f: k(p.f),
+    };
+    let d_doses: Vec<_> = x
+        .doses
+        .iter()
+        .map(|d| AbsDose { arrival: k(d.arrival), mass: k(d.mass), a: k(d.a), b: D::var(d.b, 0) })
+        .collect();
+    let (dd, od, pd): (Vec<_>, Vec<_>, Vec<_>) = (
+        x.dose_disp.iter().map(lift).collect(),
+        x.obs_disp.iter().map(lift).collect(),
+        x.only_disp.iter().map(lift).collect(),
+    );
+    let eval = || {
+        let f = absorption_walk_predictions(model.pk_model, &subject, &dose, &at_obs, &only, None)
+            .expect("the fixture sits inside the tilting domain");
+        let n = f.len();
+        let d = absorption_walk_g(model.pk_model, &x.schedule, &d_doses, &dd, &od, &pd, n, None)
+            .expect("the dual walk serves it too");
+        (f, d)
+    };
+    GAMMA_UNDERFLOW_RETURNS.set(0);
+    let (f_on, d_on) = eval();
+    let hits = GAMMA_UNDERFLOW_RETURNS.get();
+    GAMMA_UNDERFLOW_ARM_OFF.set(true);
+    let (f_off, d_off) = eval();
+    GAMMA_UNDERFLOW_ARM_OFF.set(false);
+    println!("#3234 walk: {hits} underflow returns over {} predictions", f_on.len());
+    assert!(hits > 0, "the walk never reached the underflow arm");
+    assert!(f_on.iter().all(|v| v.is_finite() && *v > 0.0), "{f_on:?}");
+    let same = |a: f64, b: f64| a == b || a.to_bits() == b.to_bits();
+    for (i, (a, b)) in f_on.iter().zip(&f_off).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "prediction {i}: {a:e} vs {b:e}");
+    }
+    for (i, (a, b)) in d_on.iter().zip(&d_off).enumerate() {
+        assert_eq!(a.value.to_bits(), b.value.to_bits(), "dual value {i}");
+        let (ja, jb) = (
+            [a.grad.to_vec(), a.hess.concat()].concat(),
+            [b.grad.to_vec(), b.hess.concat()].concat(),
+        );
+        assert!(ja.iter().all(|v| v.is_finite()), "jet {i}: {ja:?}");
+        assert!(ja.iter().zip(&jb).all(|(p, q)| same(*p, *q)), "jet {i}: {ja:?} vs {jb:?}");
+    }
+    assert!(d_on.iter().any(|d| d.grad[0] != 0.0 && d.grad[1] != 0.0), "the jets carry both lanes");
+}
+
 // ── Routing (T6) ──────────────────────────────────────────────────────────────────────
 
 /// Whitespace-split rows of a NONMEM output file.
@@ -810,6 +958,160 @@ fn route_is_decided_per_subject_at_its_parameters_on_both_sides_of_flip_flop() {
             "{name}: the twin"
         );
     }
+}
+
+// ── A time-varying covariate on V1 reaches the twin's `obs_scale` (#3248) ───────────────
+
+/// #3248: the ODE twin of a closed-form transit/IG model divides each observation by V1 at
+/// that record's covariates, as the walk reads its concentration. The twin's
+/// `obs_scale = V1` was evaluated once at the baseline, so with `V1 ∝ WT` and
+/// `WT = 52 + 3j` on observation `j` it read twin/walk = WT_j/52 (1.000 → 1.519).
+///
+/// Engines: the walk (`absorption_walk_predictions`, called directly) vs
+/// `compute_predictions_with_tv` on the twin, an ODE model. η ≠ 0 on both CL and V1; three
+/// doses 12 h apart observed to 48 h, so every observation after the first carries residual
+/// drug from a dose given at another WT. The covariate is written in
+/// `[individual_parameters]` (not a `[covariate_model]`, which #3243 is about).
+#[test]
+fn the_twin_divides_by_v1_at_each_records_covariates() {
+    let obs: Vec<(f64, u32, f64)> = [1.0, 3.0, 6.0, 11.0, 14.0, 23.0, 26.0, 30.0, 36.0, 48.0]
+        .iter()
+        .enumerate()
+        .map(|(j, &t)| (t, 1, 52.0 + 3.0 * j as f64))
+        .collect();
+    let mut subject = subject_from(&[(0.0, 1, 52.0), (12.0, 1, 55.0), (24.0, 1, 64.0)], &obs);
+    subject.covariates = wt(52.0);
+    subject.occasions.clear();
+    subject.dose_occasions.clear();
+    let eta = [0.15, -0.2];
+    for kernel in ["transit", "ig"] {
+        let (thetas, params, pk) = match kernel {
+            "transit" => (
+                "  theta TVA(3.0, 0.0, 30.0)\n  theta TVB(2.5, 0.05, 24.0)",
+                "  NTR = TVA\n  MTT = TVB",
+                "pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)",
+            ),
+            _ => (
+                "  theta TVA(2.5, 0.05, 24.0)\n  theta TVB(0.5, 0.01, 5.0)",
+                "  MAT = TVA\n  CV2 = TVB",
+                "pk two_cpt_ig(cl=CL, v1=V1, q=Q, v2=V2, mat=MAT, cv2=CV2)",
+            ),
+        };
+        let model = parse_model_string(&format!(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV1(30.0, 1.0, 500.0)\n  \
+             theta TVQ(3.0, 0.1, 100.0)\n  theta TVV2(60.0, 1.0, 1000.0)\n{thetas}\n  \
+             omega ETA_CL ~ 0.09\n  omega ETA_V1 ~ 0.09\n  sigma PROP_ERR ~ 0.1 (sd)\n\
+             [individual_parameters]\n  CL = TVCL * (WT/70)^0.75 * exp(ETA_CL)\n  \
+             V1 = TVV1 * (WT/70) * exp(ETA_V1)\n  Q = TVQ\n  V2 = TVV2\n{params}\n\
+             [structural_model]\n  {pk}\n[error_model]\n  DV ~ proportional(PROP_ERR)\n\
+             [fit_options]\n  ode_reltol = 1e-12\n  ode_abstol = 1e-14\n"
+        ))
+        .expect("the #3248 twin fixture parses");
+        let theta = model.default_params.theta.clone();
+        let mut ev = crate::pk::EventPkParams::default();
+        crate::pk::compute_event_pk_params_into(&model, &subject, &theta, &eta, &mut ev);
+        let walk = absorption_walk_predictions(
+            model.pk_model,
+            &subject,
+            &ev.dose,
+            &ev.obs,
+            &ev.pk_only,
+            None,
+        )
+        .unwrap_or_else(|| panic!("{kernel}: the fixture sits in the tilting domain"));
+        let tw = crate::pk::compute_predictions_with_tv(twin(&model), &subject, &theta, &eta);
+        let rel = worst_rel(&tw, &walk);
+        println!("#3248 {kernel}: twin vs walk {rel:.3e}");
+        // Realised: 4.6e-13 (transit), 5.2e-13 (ig), the twin's `ode_reltol = 1e-12`
+        // error; ~10x headroom.
+        assert!(rel < 5e-12, "{kernel}: twin vs walk {rel:.3e}");
+    }
+}
+
+/// #3248 NONMEM anchor (`nonmem_anchor/obs_scale_tv_wt.ctl`): a 2-cpt model with an n = 3
+/// transit chain and `V1 ∝ WT`, WT changing on every record (doubling over 96 h), observed as
+/// NONMEM's `S5 = V1` — compartment 5 scaled by V1 on the current record. ADVAN13 TOL=12, all
+/// θ FIX, zero Ω/Σ, so IPRED is the typical profile. Two ferx models read it:
+///
+/// - a plain `[odes]` model, the explicit chain with `[scaling] obs_scale = V1`, on the
+///   NONMEM-keyed data: the ODE event walk on all eight subjects;
+/// - the closed form `pk two_cpt_transit` on the ferx-keyed data, whose `FORM = 1` subjects
+///   (MTT × 20, flip-flop) the router sends to the ODE **twin** (`obs_scale = V1`) and whose
+///   `FORM = 0` subjects stay on the closed-form **walk**. The route is asserted per subject.
+///
+/// Before #3248 both `obs_scale` routes divided by the baseline V1, so they missed NONMEM by up
+/// to V1(96 h)/V1(0) − 1 = 1.0 relative, while the walk, which reads its concentration at the
+/// record's V1, matched.
+#[test]
+fn obs_scale_under_a_time_varying_v1_matches_nonmem_on_every_route() {
+    let common = "[parameters]\n  theta TVCL(4.0, FIX)\n  theta TVV1(30.0, FIX)\n  \
+                  theta TVQ(3.0, FIX)\n  theta TVV2(60.0, FIX)\n  theta TVMTT(2.0, FIX)\n  \
+                  omega ETA_CL ~ 0.09\n  sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n  \
+                  CL = TVCL * (WT/70)^0.75 * exp(ETA_CL)\n  V1 = TVV1 * (WT/70)\n  Q = TVQ\n  \
+                  V2 = TVV2\n  MTT = TVMTT * (1 + 19 * FORM)\n";
+    let tail = "[error_model]\n  DV ~ proportional(PROP_ERR)\n[fit_options]\n  \
+                ode_reltol = 1e-12\n  ode_abstol = 1e-14\n";
+    let ode = parse_model_string(&format!(
+        "{common}  KTR = 4 / MTT\n[structural_model]\n  \
+         ode(obs_cmt=central, states=[tr1, tr2, tr3, tr4, central, periph])\n[odes]\n  \
+         d/dt(tr1) = -KTR * tr1\n  d/dt(tr2) = KTR * tr1 - KTR * tr2\n  \
+         d/dt(tr3) = KTR * tr2 - KTR * tr3\n  d/dt(tr4) = KTR * tr3 - KTR * tr4\n  \
+         d/dt(central) = KTR * tr4 - (CL/V1 + Q/V1) * central + Q/V2 * periph\n  \
+         d/dt(periph) = Q/V1 * central - Q/V2 * periph\n[scaling]\n  obs_scale = V1\n{tail}"
+    ))
+    .expect("the ODE anchor model parses");
+    let closed = parse_model_string(&format!(
+        "{common}  NTR = 3\n[structural_model]\n  \
+         pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)\n{tail}"
+    ))
+    .expect("the closed-form anchor model parses");
+    let tw = twin(&closed);
+    let load = |f: &str| {
+        crate::read_nonmem_csv(std::path::Path::new(&format!("nonmem_anchor/{f}")), None, None)
+            .expect("the anchor data loads")
+    };
+    let (pop_ode, pop_closed) = (load("obs_scale_tv_wt.csv"), load("obs_scale_tv_wt_ferx.csv"));
+    // NONMEM's IPRED per subject, observation rows (MDV = 0) in record order.
+    let rows = nm_rows("nonmem_anchor/results/obs_scale_tv_wt.tab");
+    let header = rows.iter().find(|r| r.first().map(String::as_str) == Some("ID")).expect("header");
+    let at = |l: &str| header.iter().position(|h| h == l).expect(l);
+    let (id, ipred, mdv) = (at("ID"), at("IPRED"), at("MDV"));
+    let mut nm: HashMap<String, Vec<f64>> = HashMap::new();
+    for r in rows.iter().filter(|r| r.len() == header.len() && r[0] != "ID") {
+        let num = |i: usize| -> f64 { r[i].parse().expect("a float") };
+        if num(mdv) == 0.0 {
+            nm.entry(format!("{}", num(id) as i64)).or_default().push(num(ipred));
+        }
+    }
+    let theta = closed.default_params.theta.clone();
+    let eta = [0.0];
+    let mut worst = [0.0f64; 3]; // [ODE, walk, twin]
+    let mut on_twin = 0usize;
+    for (so, sc) in pop_ode.subjects.iter().zip(&pop_closed.subjects) {
+        assert!(so.has_tv_covariates() && sc.has_tv_covariates(), "subject {}", so.id);
+        let rel =
+            worst_rel(&crate::pk::compute_predictions_with_tv(&ode, so, &theta, &eta), &nm[&so.id]);
+        worst[0] = worst[0].max(rel); // nan-ok: worst_rel asserts every value finite
+        let slow = sc.covariates["FORM"] == 1.0;
+        let route = crate::pk::effective_model_for_eval(&closed, sc, &theta, &eta);
+        assert_eq!(std::ptr::eq(route, tw), slow, "subject {}: FORM = 1 iff twin", sc.id);
+        on_twin += usize::from(slow);
+        let got = crate::pk::compute_predictions_with_tv(&closed, sc, &theta, &eta);
+        let rel = worst_rel(&got, &nm[&sc.id]);
+        let w = &mut worst[1 + usize::from(slow)];
+        *w = w.max(rel); // nan-ok: worst_rel asserts every value finite
+    }
+    println!(
+        "#3248 anchor vs NONMEM: ODE {:.3e}, walk {:.3e}, twin {:.3e}",
+        worst[0], worst[1], worst[2]
+    );
+    assert_eq!((pop_closed.subjects.len(), on_twin), (8, 4), "subjects, of which on the twin");
+    // Realised (Linux x86_64 and macOS arm64 alike): ODE 4.2e-10, walk 8.6e-12, twin 4.2e-10 — the ODE routes' RK45
+    // at `ode_reltol = 1e-12` against ADVAN13 TOL=12; ~12x headroom. With the value path put
+    // back on the baseline snapshot: ODE and twin 1.0 relative off, the walk unchanged.
+    assert!(worst[0] < 5e-9, "ODE vs NONMEM {:.3e}", worst[0]);
+    assert!(worst[1] < 1e-10, "walk vs NONMEM {:.3e}", worst[1]);
+    assert!(worst[2] < 5e-9, "twin vs NONMEM {:.3e}", worst[2]);
 }
 
 // ── A NaN parameter (#2134) ─────────────────────────────────────────────────────────────
@@ -1169,9 +1471,9 @@ fn model_2cpt_covmodel(kernel: &str, relations: &str) -> CompiledModel {
 ///
 /// Engines: the closed side is the walk (`absorption_walk_predictions`, called directly);
 /// the other is `compute_predictions_with_tv` on the twin, an ODE model. η = 0, static
-/// covariates away from every centre (`WT = 52` vs 70, `SEX = 1` vs ref 0) — static, baseline
-/// included, because the twin's `obs_scale = V1` is a baseline snapshot (`apply_scaling`), so
-/// a time-varying covariate on V1 is a separate disagreement — and three doses
+/// covariates away from every centre (`WT = 52` vs 70, `SEX = 1` vs ref 0) — static, so this
+/// case is about the covariate model alone (a time-varying V1 is
+/// `the_twin_divides_by_v1_at_each_records_covariates`, #3248) — and three doses
 /// 12 h apart observed to 48 h, so every observation after the first dose carries residual
 /// drug. Each relation set is its own case — CL alone (seen in trough and AUC), V1 alone
 /// (seen only in the shape and the peak), and both plus a categorical on CL — so a double

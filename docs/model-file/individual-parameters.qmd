@@ -486,14 +486,12 @@ the same `TIME` event clock drives ODE right-hand sides
 (`tests/time_origin.rs::ode_time_builtin_*`) and `[derived]` columns
 (`tests/derived_output.rs::derived_time_builtin_echoes_per_observation_time`).
 
-One exception, refused rather than approximated: a parameter that reads `TIME` and is
-integrated by an **ODE-accumulated (drug-driven) hazard** — the `[odes]` RHS or an
-`init(...)` seed of a joint PK-TTE model. The hazard pass takes a single `$PK` snapshot at
-`TIME = 0`, so that parameter would be frozen there while the predictions above read it at
-every record. `fit()` rejects the model naming the parameter
-([#1853](https://github.com/FeRx-NLME/ferx-core/issues/1853)); see
+The same event clock drives the hazard pass of an **ODE-accumulated (drug-driven) hazard**:
+a parameter that reads `TIME` and is integrated by the `[odes]` RHS or an `init(...)` seed of a
+joint PK-TTE model is read at every record there too
+([#1920](https://github.com/FeRx-NLME/ferx-core/issues/1920)); see
 [TTE models](../estimation/tte.qmd#time-dependent-disposition). A `TIME`-reading dose
-quantity (`MTT`, `ALAG1`, …) is read at its own dose record and is unaffected.
+quantity (`MTT`, `ALAG1`, …) is read at its own dose record.
 
 #### Analytic gradient & SE check against NONMEM (#486)
 
@@ -530,7 +528,7 @@ switch and 1-cpt oral), `iov_time_builtin_provider_matches_fd_of_predict_iov`
 `ode_time_builtin_provider_matches_fd_of_production` (non-IOV ODE), and
 `ode_iov_time_builtin_provider_matches_fd_of_predict_iov` (ODE IOV) — including in
 combination with an η-dependent `ExpressionScale` obs_scale (the event-driven walk
-now applies the subject-static scale quotient post-walk). A direct
+now applies the scale quotient post-walk, per observation since #3248). A direct
 `pk(...=TIME)` structural mapping is served analytically too: the parser desugars
 the mapped slot into a hidden individual parameter (`__ferx_pktime_*`), so it is
 exactly the explicit `[individual_parameters]` form and rides the same per-event
@@ -593,12 +591,20 @@ What follows from the removal:
 - **Seeded stochastic methods** (`saem`, `imp`, `impmap`, `bayes`, `vi`) and simulation draw a
   different stream, since it follows the η count.
 
-A placeholder **stays** when anything but those four blocks reads it: `iiv_on_ruv = NAME`, a
-`[mixture]` per-class override, an endpoint block (`[binary_model]`, `[event_model]`, …),
-`frem_predictions`, or a second line of `[parameters]` that mentions it; a zero-`FIX` `kappa` is
-not an `omega` and stays too. None is removed when that would leave the model with no η, since
-`saem`, `imp`, `impmap` and `bayes` refuse a model without one. A placeholder that stays behaves
-as below.
+A zero-`FIX` `kappa` (or an all-zero `FIX` `block_kappa`) goes the same way (#3201): NONMEM holds
+a zero-`FIX` IOV block at 0 too, and a κ is carried once per occasion, so it costs more than an η.
+An η read by an endpoint block (`[binary_model]`, `[event_model]`, `[count_model]`,
+`[markov_model]`, unnamed or named) is removed too: those blocks read it as a plain value. Only
+their expressions are rewritten; a key's metadata (`family = exponential`, `states = [...]`) is
+left as written, whatever word it spells.
+
+A placeholder **stays** when anything else reads it: `iiv_on_ruv = NAME`, a `[mixture]` per-class
+override, `frem_predictions`, `[eta_shape]`, a second line of `[parameters]` that mentions it, or
+a `prior(...)` on its own line (refused, as a prior on any fixed parameter is).
+No η is removed when that would leave the model with no η, since `saem`, `imp`, `impmap` and
+`bayes` refuse a model without one, and no κ when that would leave the model with no κ. (A nested
+`level` whose only κ goes is left with none, which is allowed.) A placeholder that stays behaves as
+below.
 
 In a **simulation** (`simulate`, VPC, `simulate_adaptive`, the NPDE reference distribution) a zero
 `omega` or `kappa` that stays draws exactly `ETA_CL = 0` for every subject, as NONMEM's

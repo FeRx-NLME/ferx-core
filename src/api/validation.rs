@@ -294,7 +294,7 @@ pub(crate) fn model_source_diagnostic(e: crate::io::model_source::ModelSourceErr
     match e {
         ModelSourceError::Read(m) => Diagnostic::error("E_MODEL_READ", m),
         ModelSourceError::Hash(m) => crate::entry_refusals::fit_input_changed_diag(m),
-        ModelSourceError::Parse(m) => parse_error_to_diagnostic(&m),
+        ModelSourceError::Parse { raw, .. } => parse_error_to_diagnostic(&raw),
     }
 }
 
@@ -355,14 +355,24 @@ fn reader_warning_code(w: &str) -> &str {
     }
 }
 
-/// Per-CMT scaling needs every observed CMT to have an entry in the
-/// `ScalingSpec::PerCmt` / `OdeReadout::PerCmt` map. Wraps the existing
-/// `pk::validate_per_cmt_scaling` (which the parser can't run — it doesn't see
-/// the data), preserving its message verbatim.
-fn check_per_cmt_scaling(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
+/// Per-CMT scaling needs every observed CMT to have an entry in the `ScalingSpec::PerCmt` map
+/// or the per-CMT `y[CMT=N]` readout, of an `[odes]`, analytical or compartment-free model
+/// (#1457). Wraps `pk::validate_per_cmt_scaling` (which the parser can't run — it doesn't see
+/// the data), preserving its message verbatim; the diagnostic's block is the one the message
+/// opens with, so the two cannot disagree. Run by `fit()` and `ferx check` (through
+/// [`check_model_data_rule`]) and inline by `predict` / `predict_diag` and every `simulate*`
+/// that runs the draw-independent checks, where a missing readout key would otherwise read
+/// back as NaN with no diagnostic (#3225).
+pub(crate) fn check_per_cmt_scaling(
+    model: &CompiledModel, population: &Population,
+) -> Vec<Diagnostic> {
     match pk::validate_per_cmt_scaling(model, &population.subjects) {
         Ok(()) => Vec::new(),
-        Err(msg) => vec![Diagnostic::error("E_PER_CMT_SCALING", msg).with_block("scaling")],
+        Err(msg) => {
+            let block = msg.strip_prefix('[').and_then(|m| m.split_once(']')).map(|(b, _)| b);
+            let block = block.expect("validate_per_cmt_scaling opens with its block").to_string();
+            vec![Diagnostic::error("E_PER_CMT_SCALING", msg).with_block(&block)]
+        }
     }
 }
 
@@ -1058,6 +1068,20 @@ pub(crate) fn reader_warning_suppressed(
     model.is_algebraic() && warning.starts_with("W_NO_DOSES")
 }
 
+/// The data reader's warnings on `population` that `fit()` reports: those
+/// [`reader_warning_suppressed`] does not withhold. A fit's `warnings` carry them, and
+/// so does a refused fit's error (#3209).
+pub(crate) fn reported_reader_warnings(
+    model: &CompiledModel, options: &FitOptions, population: &Population,
+) -> Vec<String> {
+    population
+        .warnings
+        .iter()
+        .filter(|w| !reader_warning_suppressed(model, options, w))
+        .cloned()
+        .collect()
+}
+
 /// Whether this model reads a row's `CMT` for anything, so that a `CMT` the reader
 /// had to invent could change a number (#1009).
 ///
@@ -1371,6 +1395,11 @@ pub(crate) fn check_simulation_data(
 /// `fit()` so the first error is unchanged: covariates, endpoint routing (#1199,
 /// ahead of the per-CMT checks so it names the cause), scaling, error model,
 /// iov occasions.
+///
+/// It is also the validation a caller of the public low-level entries
+/// (`stats::likelihood::individual_nll*`) must run itself, once per model and dataset:
+/// those entries check nothing, and its frozen-snapshot refusals (#741, #1918) are
+/// the ones whose silent alternative is a wrong likelihood (#1926).
 pub fn check_model_data(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
     // Default (no model-side occasion rule): occasions, if any, come from the data.
     check_model_data_rule(model, population, &IovOccasionRule::Column)
@@ -1425,6 +1454,13 @@ pub(crate) fn check_model_data_rule_at(
     diags.extend(check_analytic_readout_support(model, population));
     #[cfg(feature = "survival")]
     diags.extend(check_survival_tv_covariates(model, population));
+    // A TIME-dependent disposition on a drug-driven CTMM generator (#1918). A function of
+    // the model alone, but listed here too so this public list is the one call that guards
+    // the public low-level entries (`stats::likelihood::individual_nll*`), which validate
+    // nothing (#1926). `ferx check` also reports it without `--data`, and drops this copy.
+    // An ODE-accumulated hazard reads `$PK` per record and is not refused (#1920).
+    #[cfg(feature = "markov")]
+    diags.extend(check_ctmm_time_dependent_pk_diags(model));
     // The same for the endpoint records `fit()` refuses inline: RTTE records out of order
     // or interval-censored, a binary state outside {0, 1}, CTMM states and times (#1788).
     #[cfg(feature = "survival")]
@@ -1505,9 +1541,7 @@ fn check_single_derived_occasion(
 /// #1405), so it says what the filter removed, not that it removed every *scored*
 /// observation.
 fn check_scored_observations(population: &Population) -> Vec<Diagnostic> {
-    let n_scored: usize =
-        population.subjects.iter().map(|s| s.observations.len() + s.obs_records.len()).sum();
-    if n_scored > 0 {
+    if population.n_scored_records() > 0 {
         return Vec::new();
     }
     let count = format!(
@@ -1932,6 +1966,12 @@ pub(crate) fn with_derived_occasions<'a>(
 /// κ for any subject). That one gate also covers a model with no κ: every caller refuses
 /// an Ω_IOV handed to one (`check_param_shape`).
 ///
+/// A subject with no record [`crate::stats::likelihood::iov_occasion_groups`] reads (only
+/// non-Gaussian `obs_records`: counts, discrete states, events) is not counted: those rows
+/// never carry an occasion label, and κ cannot reach them (the parser refuses κ in every
+/// endpoint predictor, through `[individual_parameters]` too), so the warning's "label the
+/// occasions" would be wrong for them (an undosed placebo arm with counts).
+///
 /// `effect` completes "so …" with what ran at κ = 0 and `remedy` is the closing
 /// sentence: only the caller knows where its rule comes from and whether its population
 /// has a data column to label.
@@ -1944,7 +1984,10 @@ pub(crate) fn no_occasion_warning(
     let n_unlabelled = population
         .subjects
         .iter()
-        .filter(|s| crate::stats::stacked_layout::group_count(s) == 0)
+        .filter(|s| {
+            crate::stats::stacked_layout::group_count(s) == 0
+                && crate::stats::likelihood::has_iov_group_record(s)
+        })
         .count();
     (n_unlabelled > 0).then(|| {
         format!(
@@ -3327,171 +3370,6 @@ pub(crate) fn check_agq_grid_iov(
 /// (#2052), each with its own advice.
 pub(crate) fn iov_single_occasion(message: impl Into<String>) -> Diagnostic {
     Diagnostic::error("E_IOV_SINGLE_OCCASION", message).with_block("fit_options")
-}
-
-/// Reject a model whose **ODE-accumulated hazard integrates a `TIME`-dependent disposition**,
-/// currently silently frozen at `TIME = 0` (#1853): the `TIME` axis of the freeze
-/// [`check_survival_tv_covariates`] refuses on the covariate axis (#741).
-///
-/// `survival::ode_cumhaz_hazard` (TTE objective and `predict_survival`) and
-/// `survival::draw_ode_tte_latent` (`simulate()` event times) take one `$PK` snapshot,
-/// `(model.pk_param_fn)(…, 0.0)`. Since #1575 every *dose-record* quantity is read at its own
-/// record, so what stays frozen is the disposition the `[odes]` RHS integrates (CL, V, …), the
-/// parameters the hazard expression reads, and `init()`.
-///
-/// A subject of such a model declines the #570 one-solve share (`model_uses_time_anywhere`) and
-/// takes its *Gaussian* predictions from the per-record event-driven
-/// walk (`$PK` at every record), so the two halves of one objective read two concentration
-/// curves. Measured on a 1-cpt IV model with `CL = TVCL·(1 + 0.05·TIME)`, `V = 10`, a 100 mg
-/// bolus and `hazard = H0·exp(BETA·C)` (`tests/survival_time_dependent_pk.rs`): at `t = 8` the
-/// Gaussian pass predicts `central = 33.790` (matching a closed form to 10 significant figures)
-/// while the hazard pass reads `44.933`; at `t = 20`, `3.065` against `13.534`. `H(20)` is 10.1 %
-/// high and the exact-event `−log L` is off by 0.046 per subject; the frozen hazard is
-/// *bit-identical* across `KT = 0` and `KT = 0.05`.
-///
-/// Until a per-record disposition reaches the hazard pass (#1920), refuse. **The granularity is per
-/// parameter and per endpoint**, so the refusal fires only where freezing *that* parameter can reach
-/// *that* accumulator, sparing a quantity read at each dose record (`MTT`, `ALAG1`, `F`,
-/// `D{n}`/`R{n}`, #1575) and a parameter the accumulator does not depend on (`CL` when
-/// `hazard = H0`, an `init()` of a state the hazard never sees).
-/// [`crate::parser::model_parser::OdeRhsProgram::chz_dependency_slice`] is where that lives;
-/// `tests/one_snapshot_dose_reads_survival.rs` is the #1575 fixture that must stay fittable.
-///
-/// **Both halves are structural, not value-based**, so a parameter whose `TIME` term cancels
-/// (`CL = TVCL + 0.0 * TIME`) is still refused; deciding that would mean constant-folding, and the
-/// remedy (delete the term) is right anyway. Both analyses are also flow-insensitive with respect
-/// to *kills* (#1931): a `TIME`-dependent definition a later unconditional assignment discards is
-/// still followed. That errs loud; a kill-aware pass could false-*accept* by mistaking a
-/// conditional write for a kill. Pinned by `the_time_mask_and_the_slice_ignore_a_killed_definition`.
-///
-/// Returns `None` for a model with no `OdeAccumulated` hazard or none of whose `TIME`-dependent
-/// individual parameters can reach one. `fit()` and every predict / simulate entry point surface it
-/// as an `Err`.
-///
-/// **Not wired into `predict_categorical`**: #741's check is there because the logit predictor
-/// itself is evaluated at a frozen snapshot, while this freeze is read only by `ode_cumhaz_hazard` and
-/// `draw_ode_tte_latent`, which that entry point never calls; a call there would refuse a
-/// categorical prediction whose own answer is unaffected.
-///
-/// **Not a complete guard on the low-level public surface**, as for #741:
-/// `stats::likelihood::individual_nll*` is `pub` and reaches the frozen snapshot directly; a
-/// model-level walk inside `individual_nll` would run millions of times. Widening the guard
-/// there is one decision for both checks (#1926).
-///
-/// **One gate, not two.** A `compiled_model_uses_time_builtin` fast exit in front of the loop would
-/// read as the load-bearing narrow-vs-wide choice but is not: swapping the narrow flag for the wide
-/// one left all seven unit tests green because `params_reading_time` already answers all-`false` for
-/// a model whose `TIME`-reading is only in the `[odes]` RHS (honoured by the integrator clock,
-/// #610).
-/// The mask is the gate; `.min()?` on the endpoint list is the cheap discriminator in front of it.
-#[cfg(feature = "survival")]
-pub(crate) fn check_survival_time_dependent_pk(model: &CompiledModel) -> Option<String> {
-    use crate::types::{EndpointLikelihood, HazardSpec};
-    // Every `OdeAccumulated` endpoint with its own accumulator slot, in CMT order: the
-    // message must name the endpoint whose hazard actually depends on the parameter, not
-    // merely the lowest-numbered one (round-1 review of PR #1924). Deterministic in both
-    // loops — CMT order outside, declaration order inside. No such endpoint is the cheap
-    // exit for every other model.
-    let mut ode_hazards: Vec<(usize, usize)> = model
-        .endpoints
-        .iter()
-        .filter_map(|(cmt, e)| match e {
-            EndpointLikelihood::Tte {
-                hazard: HazardSpec::OdeAccumulated { chz_state }, ..
-            } => Some((*cmt, *chz_state)),
-            _ => None,
-        })
-        .collect();
-    ode_hazards.sort_unstable();
-    let first_cmt = ode_hazards.first().map(|&(cmt, _)| cmt)?;
-    // **Fail closed from here.** Both analyses below need metadata the parser always attaches, and
-    // "cannot be analysed" must not read as "nothing is frozen": `CompiledModel::indiv_param_partials`
-    // and `OdeSpec`'s fields are `pub` and `IndivParamPartials::empty()` is public API, so a
-    // hand-assembled model can present a working `pk_param_fn` and `[odes]` RHS with the metadata
-    // stripped (a `.ferx` file cannot reach either arm).
-    //
-    // Metadata that is *present but stale* (a closure replaced while the parser's snapshot is kept) is
-    // the crate's standing invariant, not this check's: `sens/` evaluates the snapshots over `Dual2` as
-    // the exact derivative of those closures (the `*_g_dual_matches_fd` parity tests), and no check can
-    // compare a closure against a program.
-    let unanalysable = |what: &str, how: &str| -> Option<String> {
-        Some(format!(
-            "[event_model] on CMT={first_cmt}: this model carries an ODE-accumulated \
-             (joint PK-TTE) hazard, whose pass integrates the individual parameters \
-             frozen at their TIME=0 values, but it has no {what}, so whether that freeze \
-             applies cannot be determined (#1853). Every model parsed from a `.ferx` file \
-             carries one; a `CompiledModel` assembled or edited by hand may not. Build it \
-             through `parse_model_string` / `parse_model_file`{how}."
-        ))
-    };
-    let Some(rhs) = model.ode_spec.as_ref().and_then(|o| o.rhs_program.as_ref()) else {
-        return unanalysable(
-            "compiled `[odes]` program (`OdeSpec::rhs_program`)",
-            ", or drop the ODE-accumulated hazard",
-        );
-    };
-    let Some(program) = model.indiv_param_partials.indiv_param_program.as_ref() else {
-        return unanalysable(
-            "compiled `[individual_parameters]` program (`CompiledModel::indiv_param_partials`)",
-            " rather than replacing that field with `IndivParamPartials::empty()`",
-        );
-    };
-    let reads_time = program.params_reading_time();
-    // No `TIME`-dependent parameter ⇒ nothing is frozen, and no slice has to be built.
-    if !reads_time.iter().any(|&t| t) {
-        return None;
-    }
-    for (cmt, chz_state) in ode_hazards {
-        // What this accumulator's value depends on. Built per endpoint, because two
-        // hazards on one model can read different states.
-        let slice = rhs.chz_dependency_slice(chz_state);
-        for (i, name) in model.indiv_param_names.iter().enumerate() {
-            if !reads_time.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            // `indiv_param_names` can be longer than the `[odes]` block's own parameter
-            // list (a `pk(... = TIME)` desugaring's synthetic, a `[scaling]` Form C
-            // readout synthetic — both appended after `build_ode_spec` has run). The
-            // compiled block cannot read such a name, so it is not frozen by this
-            // snapshot; skipping it is the answer, not a bail-out.
-            if !rhs.has_indiv_param(i) {
-                continue;
-            }
-            let in_rhs = rhs.indiv_param_reaches_chz(i, &slice);
-            let in_init = rhs.init_reads_indiv_param_reaching_chz(i, &slice);
-            let site = match (in_rhs, in_init) {
-                (true, true) => "the [odes] RHS and an init(...) seed read",
-                (true, false) => "the [odes] RHS reads",
-                (false, true) => "an [odes] init(...) seed reads",
-                // The parameter cannot affect this accumulator — a dose-record quantity
-                // (#1575), or a part of the system the hazard does not depend on.
-                (false, false) => continue,
-            };
-            return Some(format!(
-                "[event_model] on CMT={cmt}: the ODE-accumulated (joint PK-TTE) hazard is \
-                 integrated with the individual parameters frozen at their TIME=0 values, but \
-                 `{name}` reads the `TIME` built-in and {site} it. A TIME-dependent \
-                 disposition on a drug-driven hazard is not yet supported (#1853): the Gaussian \
-                 predictions evaluate `[individual_parameters]` at every record while the hazard \
-                 pass keeps the TIME=0 value. Hold `{name}` constant in TIME for now."
-            ));
-        }
-    }
-    None
-}
-
-/// [`check_survival_time_dependent_pk`] as the diagnostic every entry point and `ferx check`
-/// report: `E_ENDPOINT_TIME_DEPENDENT_PK`, block `event_model` (#1774). One code for every
-/// text, the two fail-closed arms included: each says the hazard pass would read a
-/// TIME-dependent disposition at its TIME=0 snapshot, or cannot rule that out. A function of
-/// the model alone, so `ferx check` reports it without `--data`.
-#[cfg(feature = "survival")]
-pub(crate) fn check_survival_time_dependent_pk_diags(model: &CompiledModel) -> Vec<Diagnostic> {
-    check_survival_time_dependent_pk(model)
-        .map(|m| {
-            vec![Diagnostic::error("E_ENDPOINT_TIME_DEPENDENT_PK", m).with_block("event_model")]
-        })
-        .unwrap_or_default()
 }
 
 /// Reject an analytic Form C readout (`[scaling] y = <expr>`, #650) that reads the oral **depot**
@@ -5671,7 +5549,7 @@ fn residual_correlation_inert(model: &CompiledModel, population: &Population) ->
 ///
 /// `maxiter > 0` always searches. At `maxiter = 0` a stage searches unless its estimator reads that
 /// as `MAXEVAL=0` (`EstimationMethod::evaluates_at_maxiter_zero`, the engine's own list; a local
-/// list missed `vi` and `gn_hybrid`, which search at `maxiter = 0`, #2865). Not
+/// list missed `vi`, which searches at `maxiter = 0`, #2865). Not
 /// `!FitOptions::evaluation_only_run()`: that also counts a standalone `imp_eval_only` /
 /// `agq_eval_only` run as evaluation-only at any `maxiter`, which the start-side checks never exempted.
 fn outer_search_runs(options: &FitOptions) -> bool {
@@ -7180,9 +7058,10 @@ pub(crate) fn check_model_data_warnings_rule(
         }
     }
 
-    // EVID=3/4 resets are not honoured on the EKF/SDE path.
+    // EVID=3/4 resets are not honoured on the EKF/SDE path. Ignoring a first-record reset
+    // changes nothing, so it does not warn (#3094).
     if model.is_sde() {
-        let n_reset_sde = population.subjects.iter().filter(|s| s.has_resets()).count();
+        let n_reset_sde = population.subjects.iter().filter(|s| s.has_effective_resets()).count();
         if n_reset_sde > 0 {
             diags.push(Diagnostic::warning(
                 "W_SDE_RESET",
@@ -8235,12 +8114,8 @@ pub fn validate_model_file_with(
     #[cfg(feature = "nn")]
     diags.extend(check_nn_bare_output_start(&parsed.model, &parsed.model.default_params.theta));
 
-    // 2c'. A TIME-dependent disposition under an ODE-accumulated hazard (#1853): a
-    //    function of the model alone, so it needs no `--data`. `fit()` and every
-    //    predict / simulate entry point refuse it; `ferx check` reports it (#1774).
-    #[cfg(feature = "survival")]
-    diags.extend(check_survival_time_dependent_pk_diags(&parsed.model));
-    // The same freeze on a drug-driven CTMM generator (#1918); `fit()` refuses it too.
+    // 2c'. A TIME-dependent disposition on a drug-driven CTMM generator (#1918): a
+    //    function of the model alone, so it needs no `--data`; `fit()` refuses it too.
     #[cfg(feature = "markov")]
     diags.extend(check_ctmm_time_dependent_pk_diags(&parsed.model));
 
@@ -8337,22 +8212,24 @@ pub fn validate_model_file_with(
                 // Through the shared filter, or the two would disagree on exactly the
                 // warnings `fit()` suppresses — which is the agreement this block exists
                 // to keep.
-                for w in population
-                    .warnings
-                    .iter()
-                    .filter(|w| !reader_warning_suppressed(&parsed.model, &parsed.fit_options, w))
-                {
-                    diags.push(Diagnostic::warning(reader_warning_code(w), w.clone()));
+                for w in reported_reader_warnings(&parsed.model, &parsed.fit_options, &population) {
+                    diags.push(Diagnostic::warning(reader_warning_code(&w), w.clone()));
                 }
                 let binding = bind_for_check(&mut parsed, &model_text, &mut population);
                 if let Err(d) = binding {
                     diags.push(d);
                 } else {
-                    diags.extend(check_model_data_rule(
-                        &parsed.model,
-                        &population,
-                        &parsed.fit_options.iov_occasion,
-                    ));
+                    // Minus the model-only `TIME`-freeze refusal (#1926): section 2c'
+                    // above already reported them, with or without a dataset.
+                    diags.extend(
+                        check_model_data_rule(
+                            &parsed.model,
+                            &population,
+                            &parsed.fit_options.iov_occasion,
+                        )
+                        .into_iter()
+                        .filter(|d| d.code != "E_ENDPOINT_TIME_DEPENDENT_PK"),
+                    );
                     // The AGQ grid under IOV, whose size depends on the occasion count
                     // (#1788).
                     diags.extend(check_agq_grid_iov(

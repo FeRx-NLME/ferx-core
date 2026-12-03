@@ -257,7 +257,7 @@ fn a_v1_fitrx_is_refused_by_name_and_version() {
     let err = read_fit_estimates(&path).unwrap_err();
     assert!(err.contains("old.fitrx"), "{err}");
     assert!(err.contains("format_version \"1\""), "{err}");
-    assert!(err.contains("expected \"2\""), "{err}");
+    assert!(err.contains("expected \"3\""), "{err}");
 }
 
 #[test]

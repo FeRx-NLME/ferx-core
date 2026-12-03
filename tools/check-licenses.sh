@@ -13,7 +13,8 @@
 #   3. the license files in `cargo package --list` of each crate;
 #   4. the copies of a license text that live in two crates are identical (a
 #      crate cannot include a file outside its own directory);
-#   5. crates/ferx-cli/THIRD-PARTY-NOTICES.txt matches Cargo.lock.
+#   5. every copyright notice names the one holder (#3312);
+#   6. crates/ferx-cli/THIRD-PARTY-NOTICES.txt matches Cargo.lock.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -72,7 +73,14 @@ for f in crates/ferx-search/NOTICE crates/ferx-cli/src/licenses.rs; do
   grep -q "$pharmpy" "$f" || fail "$f lacks the Pharmpy attribution line"
 done
 
-# 5. Third-party notices.
+# 5. One copyright holder across the license files, `ferx --licenses` and the
+# docs site footer (#3312; ferx-r's LICENSE names the same holder).
+holder='the FeRx core developer team'
+for f in LICENSE crates/ferx-search/NOTICE crates/ferx-cli/src/licenses.rs docs/_quarto.yml; do
+  grep -q "$holder" "$f" || fail "$f does not name the copyright holder \`$holder\`"
+done
+
+# 6. Third-party notices.
 python3 tools/third-party-notices.py --check
 
 echo "check-licenses: OK"

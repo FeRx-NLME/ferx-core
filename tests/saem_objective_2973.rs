@@ -19,6 +19,10 @@ use ferx_core::{fit, parse_model_file, prepare_run, read_nonmem_csv, EstimationM
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// Σ `ofv_contribution` vs the objective they sum to (#3168). The realised gap on warfarin is
+/// exactly 0 (the objective is that same sum); `1e-9` leaves room for summation order only.
+const SUM_TOL: f64 = 1e-9;
+
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -155,6 +159,25 @@ fn default_saem_fit_reports_the_saem_objective_and_has_no_aic_bic() {
         (saem.ofv - focei.ofv).abs() > 1e-6 && (saem.ofv - imp.ofv).abs() > 1e-6,
         "the SAEM objective is neither the FOCE/Laplace nor the IS value"
     );
+
+    // The per-subject contributions are the post-hoc FOCE/Laplace scores (#3168): they sum
+    // to `foce_ofv`, which is `ofv` under `focei` and not under the SAEM or IS objective.
+    let sum = |f: &FitResult| {
+        let c: Vec<f64> = f.subjects.iter().map(|s| s.ofv_contribution).collect();
+        assert!(c.iter().all(|v| v.is_finite()), "{c:?}");
+        c.iter().sum::<f64>()
+    };
+    for (name, f, total) in [
+        ("saem", &saem, obj.foce_ofv),
+        ("imp", &imp, imp.saem_objective.as_ref().expect("imp").foce_ofv),
+        ("focei", &focei, focei.ofv),
+    ] {
+        let gap = (sum(f) - total).abs();
+        assert!(gap < SUM_TOL, "{name}: Σ ofv_contribution {} vs {total}, gap {gap:e}", sum(f));
+    }
+    for (name, f) in [("saem", &saem), ("imp", &imp)] {
+        assert!((sum(f) - f.ofv).abs() > 1e-3, "{name}: the contributions are not its ofv's terms");
+    }
 
     // No likelihood, no information criterion; the likelihood readouts keep theirs.
     let k = saem.n_parameters as f64;

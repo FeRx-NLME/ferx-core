@@ -92,6 +92,7 @@ pub fn fitted_params_from_result(
         ParamBlock::Omega(fit_result.omega.shape()),
         ParamBlock::Sigma(fit_result.sigma.len()),
         ParamBlock::OmegaIov(fit_result.omega_iov.as_ref().map(|m| m.shape())),
+        ParamBlock::Correlations(&fit_result.residual_correlations),
     ];
     crate::api::check_param_shape(model, &blocks)?;
     let template = &model.default_params;
@@ -366,7 +367,7 @@ pub(crate) fn regularised_cholesky(cov: &DMatrix<f64>) -> Result<DMatrix<f64>, S
 /// declared bound of `θ ≥ 1` (a `LogitProbability` θ declared with an upper
 /// bound above 1, or with none — the parser defaults it to `1e9`) to the logit
 /// scale would otherwise give `+inf`.
-const LOGIT_DRAW_LIMIT: f64 = 34.538776394910684;
+pub(crate) const LOGIT_DRAW_LIMIT: f64 = 34.538776394910684;
 
 /// A θ coordinate the uncertainty samplers draw on the **logit** scale (#1548).
 ///
@@ -954,6 +955,7 @@ mod tests {
             sir_ci_kappa: None,
             sir_ess: None,
             sir_resamples_packed: None,
+            sir_resamples_columns: None,
             importance_sampling: None,
             saem_objective: None,
             impmap_trace: None,
@@ -1042,6 +1044,7 @@ mod tests {
             scoring_settings: None,
             imp_seed: None,
             npde_seed: None,
+            npde_match: None,
             bloq_method: "drop".to_string(),
             outer_maxiter: 0,
             outer_gtol: 0.0,

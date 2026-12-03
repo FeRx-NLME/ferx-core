@@ -1,0 +1,38 @@
+# ferx twin of endpoint_lead_clock.ctl (#3095).
+#
+# `resp` starts at R0 = 20, off its equilibrium KIN/KOUT = 10 before any dose, so every
+# prediction reads the time the subject's integration clock starts. A count row (CMT 3) is
+# the question under test: NONMEM, which has no endpoint kinds, starts the system at it.
+
+[parameters]
+  theta KIN(1.0, 0.0, 1e15)
+  theta KOUT(0.1, 0.0, 1e15)
+  theta R0(20.0, 0.0, 1e15)
+  theta K(0.3, 0.0, 1e15)
+  theta LAM(2.0, 0.0, 1e15)
+  sigma ADD ~ 0.01
+[individual_parameters]
+  KINI  = KIN
+  KOUTI = KOUT
+  R0I   = R0
+  KE    = K
+[structural_model]
+  ode(obs_cmt=resp, states=[central, resp])
+[odes]
+  init(resp)     = R0I
+  d/dt(central)  = -KE * central
+  d/dt(resp)     = KINI - KOUTI * (1 + central / 10) * resp
+[scaling]
+  y = resp
+[error_model]
+  DV ~ additive(ADD)
+[count_model]
+  cmt        = 3
+  type       = poisson
+  log_lambda = log(LAM)
+[fit_options]
+  method = focei
+  maxiter = 0
+  covariance = false
+  ode_reltol = 1e-10
+  ode_abstol = 1e-12

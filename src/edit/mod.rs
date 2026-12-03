@@ -300,7 +300,7 @@ impl ModelText {
     }
 
     /// Replace a logical declaration with a single line, keeping the first
-    /// line's indentation and terminator.
+    /// line's indentation, end-of-line comment and terminator.
     ///
     /// Returns the continuation lines it leaves behind rather than deleting
     /// them: a delete shifts every later index, and the callers here are
@@ -317,11 +317,18 @@ impl ModelText {
         code_of(&self.lines[i])
     }
 
-    /// Replace line `i`, keeping its original indentation and terminator.
+    /// Replace line `i`, keeping its original indentation, its end-of-line
+    /// comment (with the spacing before it) and its terminator — the comment
+    /// is the author's, not part of the code being rewritten (#3229).
     pub(crate) fn set_code(&mut self, i: usize, code: &str) {
-        let indent = leading_ws(&self.lines[i]).to_string();
-        let term = terminator_of(&self.lines[i]).to_string();
-        self.lines[i] = format!("{indent}{code}{term}");
+        let line = &self.lines[i];
+        let indent = leading_ws(line);
+        let term = terminator_of(line);
+        let comment = match comment_start(line) {
+            Some(c) => &line[line[..c].trim_end().len().max(indent.len())..line.len() - term.len()],
+            None => "",
+        };
+        self.lines[i] = format!("{indent}{code}{comment}{term}");
     }
 
     /// Delete the given line indices.
@@ -450,6 +457,12 @@ fn split_keeping_terminators(src: &str) -> Vec<String> {
 /// towards keeping text: a hash that keeps too much costs a refit, one that
 /// keeps too little costs a wrong answer.
 pub(crate) fn code_of(line: &str) -> &str {
+    line[..comment_start(line).unwrap_or(line.len())].trim()
+}
+
+/// The byte offset of the comment marker that starts `line`'s comment, by the
+/// quote-aware rule [`code_of`] documents; `None` when the line has none.
+fn comment_start(line: &str) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut quote: Option<u8> = None;
     for (i, &b) in bytes.iter().enumerate() {
@@ -462,12 +475,12 @@ pub(crate) fn code_of(line: &str) -> &str {
             None if b == b'"' || b == b'\'' => quote = Some(b),
             // Both markers are ASCII, so `i` is always a char boundary.
             None if b == b'#' || (b == b'/' && bytes.get(i + 1) == Some(&b'/')) => {
-                return line[..i].trim();
+                return Some(i);
             }
             None => {}
         }
     }
-    line.trim()
+    None
 }
 
 /// The leading whitespace of a line, excluding its own terminator (a blank
