@@ -35,6 +35,8 @@ pub mod stats;
 pub mod suggest_start;
 #[cfg(feature = "survival")]
 pub mod survival;
+#[cfg(feature = "survival")]
+pub(crate) mod tte_records;
 pub mod types;
 
 // Deprecated in favour of `bind_from_fit` (#1619); kept for callers pinned to it.

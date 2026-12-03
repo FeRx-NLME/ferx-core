@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::parser::model_parser::parse_model_string;
-use crate::types::Subject;
+use crate::types::{EventType, ObsRecord, Subject};
 
 /// Exponential hazard, no random effect: `F(t) = 1 − exp(−0.1 t)` for every subject.
 const EXP_FIXED: &str = r"
