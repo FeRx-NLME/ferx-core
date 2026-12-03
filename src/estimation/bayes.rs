@@ -4075,14 +4075,18 @@ mod tests {
             .find(|w| w.starts_with("Bayes: max split-R-hat"))
             .expect("non-convergence warning");
         assert!(w.contains(&format!(" on {} — ", worst.name)), "{w}");
-        // Measured: the worst is THETA_F, the logit θ the conjugate move cannot take.
-        // Before #1716's θ–η shift move it was TVCL: a log mu-reference left to the
-        // random walk because ETA_F (logit) is not covered, pinned there at fixed η.
-        // The shift moves it now, so TVCL's R̂ sits far below THETA_F's.
-        assert_eq!(worst.name, "THETA_F", "{w}");
+        // Measured R̂: TVV 1.244, THETA_F 1.221, TVCL 1.060 (macOS and Linux CI alike).
+        // The worst is one of the two θs only the random walk moves: TVV, pinned in
+        // [46, 49] here, or THETA_F, a logit θ (#1554 walks it on the logit scale, which
+        // brought it level with TVV). Before #1716's θ–η shift move it was TVCL, a log
+        // mu-reference left to the walk because ETA_F (logit) is not covered; the shift
+        // moves it now, so it must not be the worst. Which of the two near-equal walkers
+        // leads is not pinned.
+        assert!(matches!(worst.name.as_str(), "TVV" | "THETA_F"), "{w}");
         assert!(w.contains("make it a log mu-referenced typical value"), "{w}");
         let tvcl = b.summaries.iter().find(|s| s.name == "TVCL").expect("TVCL");
-        eprintln!("R̂: THETA_F {:.3}, TVCL {:.3}", worst.rhat, tvcl.rhat);
+        let theta_f = b.summaries.iter().find(|s| s.name == "THETA_F").expect("THETA_F");
+        eprintln!("R̂: TVV {:.3}, THETA_F {:.3}, TVCL {:.3}", worst.rhat, theta_f.rhat, tvcl.rhat);
         assert!(
             tvcl.rhat.is_finite() && tvcl.rhat < SHIFT_TVCL_RHAT_MAX,
             "TVCL R̂ {}: the shift move no longer mixes it",
