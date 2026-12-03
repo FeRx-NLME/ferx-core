@@ -136,9 +136,8 @@ fn the_stall_escape_runs_on_an_analytic_gradient_with_a_kink_or_inner_kick() {
     }
 }
 
-/// `find_ebe_for_stage` (`find_ebe_for_stage_with_prev`; the EBE re-solves of the covariance
-/// stencil, the FOCE-family and AGQ score salvages, the profile and the non-quadrature mixture
-/// class solve) kicks when its stage says `inner_kick` (#3212).
+/// `find_ebe_for_stage` (`find_ebe_for_stage_with_prev`) kicks when its stage says `inner_kick`
+/// (#3212).
 /// The clipped fixture of `tests/inner_kink_nonsmooth.rs` without IOV, occasion 1 only, subject
 /// 20 at the fixture's initial estimates: the unkicked solve ends in a second mode and the kicked
 /// one reaches the minimum, `[-0.292328, 0.568448]` (`oracle.py clipped.csv occ1`), as in
