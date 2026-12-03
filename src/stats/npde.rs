@@ -75,9 +75,7 @@ use rand::SeedableRng;
 use rand_distr::{Distribution, Normal};
 
 #[cfg(feature = "survival")]
-pub(crate) use super::npde_tte::fit_time_warnings;
-#[cfg(feature = "survival")]
-pub use super::npde_tte::{compute_tte_npde, TteNpde};
+pub use super::npde_tte::{compute_tte_npde, compute_tte_npde_for_fit, TteNpde};
 
 /// Seed used when the caller leaves `npde_seed` unset, so the diagnostic is
 /// reproducible across invocations.

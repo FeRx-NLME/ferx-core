@@ -317,7 +317,7 @@ pub(crate) fn reference_counts(
 /// dropped: the simulator raises it for every subject with a replicate that never has an
 /// event, which is what a cure-fraction hazard (Gompertz `gamma < 0`) legitimately draws,
 /// and its text ("check the hazard parameters") would be a false alarm on a correct fit.
-pub(crate) fn fit_time_warnings(folded: Vec<String>) -> Vec<String> {
+fn fit_time_warnings(folded: Vec<String>) -> Vec<String> {
     const CODE: &str = "W_TTE_SOLVE_FAILED: ";
     folded
         .into_iter()
@@ -397,6 +397,36 @@ pub fn compute_tte_npde(
         })
         .collect();
     Ok((scores, fold_warnings(warnings, nsim)))
+}
+
+/// `W_NPDE_TTE_SKIPPED`: why a fit with `npde_nsim > 0` left its time-to-event rows
+/// without a score (#1889), quoting the reason [`compute_tte_npde`] or the simulator gave.
+fn tte_npde_skipped_warning(why: &EngineError) -> String {
+    format!(
+        "W_NPDE_TTE_SKIPPED: the time-to-event records were not scored, so the NPDE / NPD \
+         cells of their rows are blank. Every other row is scored as usual. Reason: {why}"
+    )
+}
+
+/// [`compute_tte_npde`] as a fit with `[fit_options] npde_nsim > 0` runs it (#1889,
+/// #2969): the scores, or `None` when the records cannot be scored, and the warnings
+/// the fit reports, in the fit's wording.
+///
+/// A refused input or a failed reference simulation is the warning
+/// `W_NPDE_TTE_SKIPPED`, never an error: the fit succeeded before the score existed.
+/// Of the reference draws' warnings only a failed event-time solve is kept, reworded
+/// for where it happened; a `W_TTE_DEGENERATE_HAZARD` is dropped, since the simulator
+/// raises it for every subject with a replicate that never has an event, which is what
+/// a cure-fraction hazard (Gompertz `gamma < 0`) legitimately draws. A post-hoc caller
+/// that wants a fit's warnings for its scores calls this rather than restating either rule.
+pub fn compute_tte_npde_for_fit(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, nsim: usize,
+    seed: Option<u64>, iov_occasion: Option<&IovOccasionRule>,
+) -> (Option<Vec<Vec<TteNpde>>>, Vec<String>) {
+    match compute_tte_npde(model, population, params, nsim, seed, iov_occasion) {
+        Ok((scores, warnings)) => (Some(scores), fit_time_warnings(warnings)),
+        Err(why) => (None, vec![tte_npde_skipped_warning(&why)]),
+    }
 }
 
 #[cfg(test)]
