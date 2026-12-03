@@ -1,0 +1,54 @@
+# Concentration-QTc white-paper model (Garnett et al. 2018, Eq. 1) on dQTcF, drug and
+# placebo periods together — the ferx twin of cqtc_eq1_{dofetilide,verapamil}.ctl (#3163).
+#
+#   dQTcF = (TVINT + ETA_INT) + TRTFX*TRT + (SLOPE + ETA_SLOPE)*CONC
+#           + TIMEFX(nominal time) + BLFX*BLC + eps
+#
+# Categorical TIME is written as indicator covariates: T2..T15 are 0/1 columns, one per
+# nominal post-dose time after the first (0.5 h is the reference level, absorbed in the
+# intercept), each with its own theta. Data: cqtc_eq1_dofetilide.csv or
+# cqtc_eq1_verapamil.csv (built by cqtc_prep.R from PhysioNet ECGRDVQ).
+#
+# The drug effect at concentration C is ddQTcF(C) = TRTFX + SLOPE*C: the intercept and
+# the time effects are common to drug and placebo and cancel.
+
+[parameters]
+  theta TVINT(-10.0, -100.0, 100.0)  # intercept (placebo, 0.5 h, mean baseline)
+  theta TRTFX(1.0, -100.0, 100.0)    # treatment-specific intercept
+  theta SLOPE(20.0, -1000.0, 1000.0) # concentration slope (ms per concentration unit)
+  theta BLFX(-0.3, -5.0, 5.0)         # effect of the centred period baseline
+  theta TM2(5.0, -100.0, 100.0)
+  theta TM3(5.0, -100.0, 100.0)
+  theta TM4(5.0, -100.0, 100.0)
+  theta TM5(5.0, -100.0, 100.0)
+  theta TM6(5.0, -100.0, 100.0)
+  theta TM7(5.0, -100.0, 100.0)
+  theta TM8(5.0, -100.0, 100.0)
+  theta TM9(5.0, -100.0, 100.0)
+  theta TM10(5.0, -100.0, 100.0)
+  theta TM11(5.0, -100.0, 100.0)
+  theta TM12(5.0, -100.0, 100.0)
+  theta TM13(5.0, -100.0, 100.0)
+  theta TM14(5.0, -100.0, 100.0)
+  theta TM15(5.0, -100.0, 100.0)
+
+  block_omega (ETA_INT, ETA_SLOPE) = [40.0, -1.0, 40.0]
+
+  sigma ADD ~ 60.0 (variance)
+
+[individual_parameters]
+  INT = TVINT + ETA_INT
+  SL  = SLOPE + ETA_SLOPE
+
+[structural_model]
+  # one theta per nominal time; the 0/1 columns select the record's own
+  TIMEFX = TM2*T2 + TM3*T3 + TM4*T4 + TM5*T5 + TM6*T6 + TM7*T7 + TM8*T8 + TM9*T9
+         + TM10*T10 + TM11*T11 + TM12*T12 + TM13*T13 + TM14*T14 + TM15*T15
+  y = INT + TRTFX*TRT + SL*CONC + TIMEFX + BLFX*BLC
+
+[error_model]
+  DV ~ additive(ADD)
+
+[fit_options]
+  method     = foce
+  covariance = true

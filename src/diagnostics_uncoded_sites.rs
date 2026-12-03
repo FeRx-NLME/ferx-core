@@ -33,9 +33,9 @@ const UNCODED_SITES: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "src/api/simulate.rs",
-        "simulate_with_options_tallied",
+        "propensity_fitted_etas",
         1,
-        "runtime: a subject's posthoc EBE is non-finite",
+        "runtime: a subject's posthoc EBE is non-finite (matched simulate and matched NPDE)",
     ),
     (
         "src/stats/nested_levels.rs",

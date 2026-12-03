@@ -121,12 +121,20 @@ fn check(label: &str, exact: &FitResult, forced: &FitResult, tol: [f64; 3]) {
     assert_eq!(crate::types::classify_warning(w[0]).category, WarningCode::GradientFallback);
 }
 
+/// FOCEI at five iterations, not three (#3167), as in `foce_falls_back_to_fd`: three stop
+/// mid-trajectory, which amplifies the gradients' difference into an OFV gap that depends on
+/// the host (|ΔOFV| 4.3e-6 on an AMD Zen 4 / glibc 2.44, 5.8e-4 recorded earlier, 3.8e-3 on a
+/// Xeon Platinum 8488C / glibc 2.28, all Linux x86_64). At five both fits have converged.
+fn focei_converged() -> FitOptions {
+    FitOptions { outer_maxiter: 5, ..opts(EstimationMethod::FoceI) }
+}
+
 #[test]
 fn focei_falls_back_to_fd_inner_outer_and_covariance() {
     let (m, p) = example("examples/warfarin.ferx", "data/warfarin.csv");
-    let (e, f) = pair(&m, &p, &opts(EstimationMethod::FoceI));
-    // Measured 5.8e-4 / 8.2e-5 / 1.2e-4 (Linux x86_64).
-    check("focei", &e, &f, [3e-3, 5e-4, 1e-3]);
+    let (e, f) = pair(&m, &p, &focei_converged());
+    // Measured 5.7e-10 / 3.2e-7 / 2.3e-7 (Linux x86_64, AMD Zen 4, glibc 2.44).
+    check("focei", &e, &f, [1e-7, 5e-5, 1e-3]);
 }
 
 #[test]
@@ -174,12 +182,14 @@ fn sir_falls_back_to_fd() {
         sir_samples: 200,
         sir_resamples: 50,
         sir_seed: Some(7),
-        ..opts(EstimationMethod::FoceI)
+        ..focei_converged()
     };
     let (e, f) = pair(&m, &p, &o);
-    check("sir", &e, &f, [3e-3, 5e-4, 1e-3]);
+    // Measured as `focei_falls_back_to_fd_inner_outer_and_covariance`.
+    check("sir", &e, &f, [1e-7, 5e-5, 1e-3]);
     let (a, b) = (e.sir_ess.expect("ess"), f.sir_ess.expect("ess"));
-    // Measured 41.983 vs 42.006: the log-Jacobian gradient and the proposal both held.
+    // Measured 78.375 vs 78.402 (Linux x86_64): the log-Jacobian gradient and the proposal
+    // both held.
     eprintln!("sir: ESS {a} vs {b}");
     assert!((a - b).abs() < 0.2, "ESS {a} vs {b}");
 }

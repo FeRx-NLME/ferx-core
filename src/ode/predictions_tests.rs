@@ -134,7 +134,8 @@ fn until_chz_threshold_bolus_crossing_matches_closed_form() {
     let pk = pk_one(10.0, 100.0);
     match ode_solve_until_chz_threshold(
         &ode,
-        &pk.values,
+        DispositionReads::Shared(&pk.values),
+        InitReads::Disposition,
         DoseReads::Shared(&pk.values),
         &subject,
         1,
@@ -161,7 +162,8 @@ fn until_chz_threshold_parity_with_dense_solve() {
     let threshold = 37.0;
     let t = match ode_solve_until_chz_threshold(
         &ode,
-        &pk.values,
+        DispositionReads::Shared(&pk.values),
+        InitReads::Disposition,
         DoseReads::Shared(&pk.values),
         &subject,
         1,
@@ -453,7 +455,8 @@ fn until_chz_threshold_censors_when_unreached() {
     assert_eq!(
         ode_solve_until_chz_threshold(
             &ode,
-            &pk.values,
+            DispositionReads::Shared(&pk.values),
+            InitReads::Disposition,
             DoseReads::Shared(&pk.values),
             &subject,
             1,
@@ -477,7 +480,8 @@ fn until_chz_threshold_infusion_parity_with_dense_solve() {
     let threshold = 50.0;
     let t = match ode_solve_until_chz_threshold(
         &ode,
-        &pk.values,
+        DispositionReads::Shared(&pk.values),
+        InitReads::Disposition,
         DoseReads::Shared(&pk.values),
         &subject,
         1,
@@ -516,7 +520,8 @@ fn until_chz_threshold_negative_hazard_fails() {
     let pk = pk_one(10.0, 100.0);
     match ode_solve_until_chz_threshold(
         &ode,
-        &pk.values,
+        DispositionReads::Shared(&pk.values),
+        InitReads::Disposition,
         DoseReads::Shared(&pk.values),
         &subject,
         1,
@@ -555,7 +560,8 @@ fn until_chz_threshold_names_a_diverged_state_by_its_odes_name() {
     let pk = pk_one(10.0, 100.0);
     match ode_solve_until_chz_threshold(
         &ode,
-        &pk.values,
+        DispositionReads::Shared(&pk.values),
+        InitReads::Disposition,
         DoseReads::Shared(&pk.values),
         &subject,
         1,
@@ -600,7 +606,8 @@ fn until_chz_threshold_names_another_cause_accumulator_by_its_cmt() {
     let pk = pk_one(10.0, 100.0);
     match ode_solve_until_chz_threshold(
         &ode,
-        &pk.values,
+        DispositionReads::Shared(&pk.values),
+        InitReads::Disposition,
         DoseReads::Shared(&pk.values),
         &subject,
         1,
@@ -5494,7 +5501,8 @@ fn simulated_event_time_is_consistent_with_the_guarded_hazard() {
 
     let outcome = ode_solve_until_chz_threshold(
         &make_spec(),
-        &pk.values,
+        DispositionReads::Shared(&pk.values),
+        InitReads::Disposition,
         DoseReads::Shared(&pk.values),
         &make_subject(vec![dose.clone()], vec![]),
         1,
@@ -9418,6 +9426,7 @@ fn route_lagged_zero_order_break_builders_agree() {
         &f_bio,
         &windows,
         24.0,
+        &[],
     );
 
     assert_eq!(
@@ -9556,6 +9565,7 @@ fn route_lagged_first_order_onset_reaches_both_dense_builders() {
         &f_bio,
         &windows,
         24.0,
+        &[],
     );
     for want in [LAG_CMT + LAG_ROUTE, 12.0 + LAG_CMT + LAG_ROUTE] {
         assert!(
@@ -11002,7 +11012,8 @@ mod break_collision_1186 {
             let scope = crate::ode::solver::SolverStatsScope::enter();
             let got = ode_solve_until_chz_threshold(
                 &ode,
-                &pkv,
+                DispositionReads::Shared(&pkv),
+                InitReads::Disposition,
                 DoseReads::Shared(&pkv),
                 &s,
                 1,
@@ -11029,7 +11040,8 @@ mod break_collision_1186 {
         let scope = crate::ode::solver::SolverStatsScope::enter();
         let got = ode_solve_until_chz_threshold(
             &ode,
-            &pk(7.9, 0.3),
+            DispositionReads::Shared(&pk(7.9, 0.3)),
+            InitReads::Disposition,
             DoseReads::Shared(&pk(7.9, 0.3)),
             &s,
             1,
@@ -11045,21 +11057,10 @@ mod break_collision_1186 {
             clean.abandoned_non_finite_timeline, 0,
             "a finite timeline is not an abandoned walk: {clean:?}"
         );
-        // No `attempted_steps > 0` here, and the reason is a property of *this* engine worth
-        // recording: the threshold search runs on `solver::solve_ode_until_threshold`, its own
-        // driver, which does not go through `integrate_resolved_g`'s `STATS_SINK` tee — so its
-        // step counters never reach the scope and read `0` on a solve that worked (measured).
-        // The proof that the control actually ran is therefore the outcome asserted above, not
-        // the counters. It also means that on this one engine the step counters cannot serve as
-        // the "abandoned vs nothing to integrate" discriminator the way they do everywhere
-        // else; the new counter is the only thing that separates them here.
-        assert_eq!(
-            clean.attempted_steps, 0,
-            "this engine's own driver does not tee into the stats sink, so its step counters \
-             stay zero even on a solve that worked. If this is now non-zero the tee has been \
-             widened and the comment above (and the control's proof of life) needs revisiting: \
-             {clean:?}"
-        );
+        // No step to count here: dose C puts 100 in the monitored state at t = 0, so the control
+        // crosses at its first break without integrating. The threshold search's step counters
+        // are pinned on a search that integrates, in `solver`'s tests (#1412).
+        assert_eq!(clean.attempted_steps, 0, "{clean:?}");
     }
 
     /// The control for the test above: the *same* engine on the *same* fixture with a
@@ -11074,8 +11075,16 @@ mod break_collision_1186 {
         ode.chz_state_slots = vec![1];
         let pkv = pk(7.9, 0.3);
         let s = make_subject(doses(8.2), vec![4.0, 8.0, 12.0]);
-        let got =
-            ode_solve_until_chz_threshold(&ode, &pkv, DoseReads::Shared(&pkv), &s, 1, 0.5, 24.0);
+        let got = ode_solve_until_chz_threshold(
+            &ode,
+            DispositionReads::Shared(&pkv),
+            InitReads::Disposition,
+            DoseReads::Shared(&pkv),
+            &s,
+            1,
+            0.5,
+            24.0,
+        );
         assert!(
             !matches!(got, ThresholdOutcome::SolveFailed(_)),
             "a finite timeline must not be reported as SolveFailed, got {got:?}"

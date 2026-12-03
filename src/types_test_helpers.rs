@@ -100,6 +100,7 @@ pub(crate) fn bare_model(default_params: ModelParameters) -> CompiledModel {
         prediction_has_kink: false,
         eta_param_info: Vec::new(),
         kappa_param_types: Vec::new(),
+        random_effect_signs: Vec::new(),
         theta_transform: Vec::new(),
         theta_eta_linked: Vec::new(),
         #[cfg(feature = "nn")]
@@ -309,6 +310,7 @@ pub(crate) fn empty_fit_result() -> FitResult {
         sir_ci_kappa: None,
         sir_ess: None,
         sir_resamples_packed: None,
+        sir_resamples_columns: None,
         importance_sampling: None,
         saem_objective: None,
         impmap_trace: None,
@@ -393,6 +395,7 @@ pub(crate) fn empty_fit_result() -> FitResult {
         scoring_settings: None,
         imp_seed: None,
         npde_seed: None,
+        npde_match: None,
         bloq_method: String::new(),
         outer_maxiter: 0,
         outer_gtol: 0.0,

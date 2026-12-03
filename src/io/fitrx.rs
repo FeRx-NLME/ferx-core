@@ -32,7 +32,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
-pub const FORMAT_VERSION: &str = "2";
+pub const FORMAT_VERSION: &str = "3";
 
 // Serde helpers for non-finite floats (non-finite -> JSON `null`, `null` ->
 // `NaN`) live in the shared `crate::io::serde_nan` module; fields reference them
@@ -87,7 +87,8 @@ pub struct LoadedFit {
 struct RecordedRows {
     time: Vec<f64>,
     dv: Vec<f64>,
-    occ: Vec<u32>,
+    /// `None` is an unlabelled observation, which reads κ = 0 (#3271).
+    occ: Vec<Option<u32>>,
 }
 
 /// Where `predictions.csv` gets the columns [`FitResult`] does not hold.
@@ -122,12 +123,12 @@ impl ObservedRows<'_> {
         }
     }
 
-    fn occ(&self, subject: usize, j: usize) -> u32 {
-        let occasions = match self {
-            Self::Population(p) => &p.subjects[subject].occasions,
-            Self::Recorded(rows) => &rows[subject].occ,
-        };
-        occasions.get(j).copied().unwrap_or(0)
+    /// The observation's occasion label; `None` (an empty cell) when it has none.
+    fn occ(&self, subject: usize, j: usize) -> Option<u32> {
+        match self {
+            Self::Population(p) => crate::pk::obs_row_occasion(&p.subjects[subject], j),
+            Self::Recorded(rows) => rows[subject].occ.get(j).copied().flatten(),
+        }
     }
 }
 
@@ -350,6 +351,9 @@ struct FitWire {
     imp_seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     npde_seed: Option<u64>,
+    /// Its `[fit_options] npde_match` spelling (#3388); absent when unmatched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    npde_match: Option<crate::propensity_match::MatchMethod>,
     bloq_method: String,
     outer_maxiter: usize,
     outer_gtol: f64,
@@ -667,6 +671,10 @@ struct SirWire {
     /// Retained packed-parameter draws when `sir_keep_samples = true` was set.
     /// `None` otherwise; consumed by `simulate_with_uncertainty()`.
     resamples_packed: Option<Vec<Vec<f64>>>,
+    /// One descriptor per column of `resamples_packed` (#1863). Absent in bundles
+    /// written before #1863, and whenever no draws were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resamples_columns: Option<Vec<crate::estimation::parameterization::PackedColumn>>,
     /// The settings the draws were scored under (#1758).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<SirSettingsWire>,
@@ -722,6 +730,25 @@ struct ScoringSettingsWire {
     nn_l2_lambda: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nn_smooth_lambda: Option<f64>,
+}
+
+/// `sir.resamples_columns` describes `sir.resamples_packed` (#1863): with both
+/// present, every draw has one value per described column. A descriptor that does
+/// not line up would label columns with the wrong name and back-transform, which
+/// is the misreading it exists to prevent, so the bundle is `Corrupt`.
+fn check_resample_columns(
+    draws: Option<&[Vec<f64>]>,
+    columns: Option<&[crate::estimation::parameterization::PackedColumn]>,
+) -> Result<(), FitrxError> {
+    let (Some(draws), Some(columns)) = (draws, columns) else { return Ok(()) };
+    match draws.iter().position(|d| d.len() != columns.len()) {
+        Some(k) => Err(FitrxError::Corrupt(format!(
+            "sir.resamples_packed[{k}] has {} values but sir.resamples_columns describes {}",
+            draws[k].len(),
+            columns.len()
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// An enum's serde token: its `[fit_options]` spelling.
@@ -931,7 +958,7 @@ const TTE_HEADER: [&str; TTE_HEADER_LEN] = {
 };
 
 const COVTAB_ENTRY: &str = "covtab.csv";
-const COVTAB_BASE_COLUMNS: [&str; 3] = ["ID", "TIME", "EVID"];
+const COVTAB_BASE_COLUMNS: [&str; 4] = ["ID", "TIME", "EVID", "USED"];
 const TRACE_ENTRY: &str = "trace.csv";
 const EXTRAS_ENTRY: &str = "interface_extras.json";
 const DATA_ENTRY: &str = "data.csv";
@@ -1693,6 +1720,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
                 ci_kappa: r.sir_ci_kappa.clone(),
                 ess: r.sir_ess,
                 resamples_packed: r.sir_resamples_packed.clone(),
+                resamples_columns: r.sir_resamples_columns.clone(),
                 settings: r.sir_settings.as_ref().map(SirSettingsWire::from),
             })
         } else {
@@ -1777,6 +1805,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
         scoring_settings: r.scoring_settings.as_ref().map(ScoringSettingsWire::from),
         imp_seed: r.imp_seed,
         npde_seed: r.npde_seed,
+        npde_match: r.npde_match,
         bloq_method: r.bloq_method.clone(),
         outer_maxiter: r.outer_maxiter,
         outer_gtol: r.outer_gtol,
@@ -2104,7 +2133,9 @@ fn write_predictions_csv<W: Write>(
             }
             if any_occ {
                 row.push(',');
-                row.push_str(&rows.occ(si, j).to_string());
+                if let Some(occ) = rows.occ(si, j) {
+                    row.push_str(&occ.to_string());
+                }
             }
             writeln!(w, "{}", row)?;
         }
@@ -2194,7 +2225,7 @@ fn tte_residual_mut<'a>(t: &'a mut crate::types::TteObsDiagnostic, name: &str) -
     }
 }
 
-/// `covtab.csv`: `ID, TIME, EVID, <covariates...>`, one row per input record. Exact doubles
+/// `covtab.csv`: `ID, TIME, EVID, USED, <covariates...>`, one row per input record. Exact doubles
 /// like every bundle CSV, where the `-covtab.csv` output beside a run rounds for reading.
 fn write_covtab_csv<W: Write>(w: &mut W, t: &CovariateTable) -> Result<(), FitrxError> {
     let mut header = COVTAB_BASE_COLUMNS.join(",");
@@ -2209,6 +2240,7 @@ fn write_covtab_csv<W: Write>(w: &mut W, t: &CovariateTable) -> Result<(), Fitrx
         line.push_str(&fmt_f64(row.time));
         line.push(',');
         line.push_str(&row.evid.to_string());
+        line.push_str(if row.used { ",1" } else { ",0" });
         for &v in &row.values {
             line.push(',');
             line.push_str(&fmt_f64(v));
@@ -2431,7 +2463,7 @@ fn parse_recorded_rows(preds_csv: &str, subjects: &[SubjectResult]) -> Vec<Recor
                     recorded.dv.push(number(&fields, i));
                 }
                 if let Some(i) = occ_i {
-                    recorded.occ.push(fields.get(i).and_then(|c| c.parse().ok()).unwrap_or(0));
+                    recorded.occ.push(fields.get(i).and_then(|c| c.parse().ok()));
                 }
             }
             recorded
@@ -3102,8 +3134,13 @@ fn parse_covtab_csv(
         let evid = fields[2]
             .parse::<u32>()
             .map_err(|_| corrupt(format!("row {}: bad EVID {:?}", i + 1, fields[2])))?;
+        let used = match fields[3].as_str() {
+            "1" => true,
+            "0" => false,
+            f => return Err(corrupt(format!("row {}: bad USED {f:?}", i + 1))),
+        };
         let values = fields[n_base..].iter().map(num).collect::<Result<_, _>>()?;
-        rows.push(CovariateRow { id: std::mem::take(&mut fields[0]), time, evid, values });
+        rows.push(CovariateRow { id: std::mem::take(&mut fields[0]), time, evid, values, used });
     }
     Ok(CovariateTable { names, kinds, rows })
 }
@@ -3662,18 +3699,23 @@ fn wire_to_fit_result(
         sir_ci_kappa,
         sir_ess,
         sir_resamples_packed,
+        sir_resamples_columns,
         sir_settings,
     ) = match w.sir {
-        Some(s) => (
-            s.ci_theta,
-            s.ci_omega,
-            s.ci_sigma,
-            s.ci_kappa,
-            s.ess,
-            s.resamples_packed,
-            s.settings.map(SirSettingsWire::into_settings).transpose()?,
-        ),
-        None => (None, None, None, None, None, None, None),
+        Some(s) => {
+            check_resample_columns(s.resamples_packed.as_deref(), s.resamples_columns.as_deref())?;
+            (
+                s.ci_theta,
+                s.ci_omega,
+                s.ci_sigma,
+                s.ci_kappa,
+                s.ess,
+                s.resamples_packed,
+                s.resamples_columns,
+                s.settings.map(SirSettingsWire::into_settings).transpose()?,
+            )
+        }
+        None => (None, None, None, None, None, None, None, None),
     };
     let scoring_settings =
         w.scoring_settings.map(|s| s.into_settings("scoring_settings")).transpose()?;
@@ -3757,6 +3799,7 @@ fn wire_to_fit_result(
         sir_ci_kappa,
         sir_ess,
         sir_resamples_packed,
+        sir_resamples_columns,
         importance_sampling,
         saem_objective: w.saem_objective,
         impmap_trace: w.impmap_trace,
@@ -3857,6 +3900,7 @@ fn wire_to_fit_result(
         scoring_settings,
         imp_seed: w.imp_seed,
         npde_seed: w.npde_seed,
+        npde_match: w.npde_match,
         bloq_method: w.bloq_method,
         outer_maxiter: w.outer_maxiter,
         outer_gtol: w.outer_gtol,
@@ -4107,6 +4151,7 @@ mod tests {
                 time: 0.0,
                 evid: 0,
                 values: vec![f64::NAN],
+                used: true,
             }],
         });
 
@@ -4145,6 +4190,7 @@ mod tests {
                 time: 0.0,
                 evid: 0,
                 values: vec![f64::NAN, 41.0],
+                used: true,
             }],
         });
         let dir = tempfile::tempdir().unwrap();
@@ -4164,6 +4210,17 @@ mod tests {
         assert!(row.values[0].is_nan(), "{:?}", row.values);
         assert_eq!(row.values[1], 41.0);
         assert_eq!(back.theta, fit.theta);
+
+        // #3369: another schema version is refused with its own message, not read.
+        let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        v["schema_version"] = 1.into();
+        let err = FitResult::from_json_str(&v.to_string()).unwrap_err().to_string();
+        assert!(err.contains("unsupported fit JSON schema_version 1; expected 2"), "{err}");
+
+        // A versionless file is refused too, not read as the current schema.
+        v.as_object_mut().unwrap().remove("schema_version");
+        let err = FitResult::from_json_str(&v.to_string()).unwrap_err().to_string();
+        assert!(err.contains("fit JSON has no schema_version; expected 2"), "{err}");
     }
 
     #[test]
@@ -4632,6 +4689,28 @@ mod tests {
         assert_eq!(load_fit(&none).unwrap().fit.npde_seed, None);
     }
 
+    /// #3388: the NPDE match method round-trips, each method and `None`; an unknown
+    /// token is refused rather than read as unmatched.
+    #[test]
+    fn roundtrip_preserves_npde_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dummy_population(&["S1", "S2"], 3);
+        let path = dir.path().join("match.fitrx");
+        for m in [
+            None,
+            Some(crate::MatchMethod::Optimal),
+            Some(crate::MatchMethod::Nearest),
+            Some(crate::MatchMethod::Rank),
+        ] {
+            let mut r = minimal_fit_result();
+            r.npde_match = m;
+            save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+            assert_eq!(load_fit(&path).unwrap().fit.npde_match, m);
+        }
+        let token: Result<crate::MatchMethod, _> = serde_json::from_str("\"greedy\"");
+        assert!(token.is_err());
+    }
+
     /// The tally behind the BIC variants and the optimizer's init-escape
     /// verdict (#1177) round-trip. `minimal_fit_result` carries the *default*
     /// tally, which is indistinguishable from a dropped field, so this uses a
@@ -4937,7 +5016,7 @@ mod tests {
             h.index = k;
             all.held_at_bound.push(h);
         }
-        let text = serde_json::to_string(&all).unwrap();
+        let text = all.to_json_value().to_string();
         assert_eq!(FitResult::from_json_str(&text).unwrap().held_at_bound, all.held_at_bound);
     }
 
@@ -5173,6 +5252,79 @@ mod tests {
         save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
         let loaded = load_fit(&path).unwrap();
         assert_eq!(loaded.fit.sir_ci_kappa, r.sir_ci_kappa);
+    }
+
+    /// A SIR fit with two kept draws over three packed columns and their
+    /// descriptors (#1863), one per packing kind a θ / Ω / ρ column can take.
+    fn sir_fit_with_columns() -> FitResult {
+        use crate::estimation::parameterization::{PackedBlock, PackedColumn, PackingKind};
+        let col = |name: &str, block, packing| PackedColumn { name: name.into(), block, packing };
+        let mut r = minimal_fit_result();
+        r.sir_ess = Some(50.0);
+        r.sir_resamples_packed = Some(vec![vec![0.1, -0.2, 0.3], vec![0.4, -0.5, 0.6]]);
+        r.sir_resamples_columns = Some(vec![
+            col("ADD_CL", PackedBlock::Theta, PackingKind::Identity),
+            col("ETA_V~ETA_CL", PackedBlock::Omega, PackingKind::CholOffdiag),
+            col("P1~P2", PackedBlock::SigmaOffdiag, PackingKind::FisherZ),
+        ]);
+        r
+    }
+
+    /// #1863: `sir.resamples_columns` survives the bundle next to the draws, and
+    /// travels in the `parameterization.qmd` vocabulary a non-Rust reader (ferx-r,
+    /// a GUI reading the zip) keys on. Mutations: drop the field from either side
+    /// of the wire (the equality dies), or drop a `rename_all` (a token changes).
+    #[test]
+    fn roundtrip_keeps_sir_resamples_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sir_columns.fitrx");
+        let r = sir_fit_with_columns();
+        let wire = serde_json::to_value(build_fit_wire(&r)).unwrap();
+        assert_eq!(
+            wire["sir"]["resamples_columns"],
+            serde_json::json!([
+                {"name": "ADD_CL", "block": "theta", "packing": "identity"},
+                {"name": "ETA_V~ETA_CL", "block": "omega", "packing": "chol_offdiag"},
+                {"name": "P1~P2", "block": "sigma_offdiag", "packing": "fisher_z"},
+            ])
+        );
+        let p = dummy_population(&["S1", "S2"], 3);
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        let loaded = load_fit(&path).unwrap();
+        assert_eq!(loaded.fit.sir_resamples_columns, r.sir_resamples_columns);
+        assert_eq!(loaded.fit.sir_resamples_packed, r.sir_resamples_packed);
+    }
+
+    /// #1863: a bundle written before the descriptor existed still loads, its
+    /// draws intact and `sir_resamples_columns = None`; a descriptor whose length
+    /// disagrees with a draw is `Corrupt`, naming both keys. Mutation: delete
+    /// `check_resample_columns`'s call (the second half loads), or make it reject
+    /// a missing descriptor (the first half fails).
+    #[test]
+    fn sir_resamples_columns_absent_loads_and_misaligned_is_corrupt() {
+        let r = sir_fit_with_columns();
+        let load = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = serde_json::to_value(build_fit_wire(&r)).unwrap();
+            edit(&mut value);
+            let wire: FitWire = serde_json::from_value(value).unwrap();
+            wire_to_fit_result(wire, r.subjects.clone(), Vec::new())
+        };
+        let old = load(&|v| {
+            v["sir"].as_object_mut().unwrap().remove("resamples_columns");
+        })
+        .unwrap_or_else(|e| panic!("a pre-#1863 bundle must load: {e:?}"));
+        assert_eq!(old.sir_resamples_columns, None);
+        assert_eq!(old.sir_resamples_packed, r.sir_resamples_packed);
+
+        match load(&|v| {
+            v["sir"]["resamples_packed"][1].as_array_mut().unwrap().pop();
+        }) {
+            Err(FitrxError::Corrupt(msg)) => {
+                assert!(msg.contains("sir.resamples_packed[1] has 2 values"), "{msg}");
+                assert!(msg.contains("sir.resamples_columns describes 3"), "{msg}");
+            }
+            other => panic!("expected Corrupt, got {:?}", other.map(|_| ())),
+        }
     }
 
     /// A SIR record with every field, and every enum, off its default — so a
@@ -6256,7 +6408,7 @@ mod tests {
         let p = dummy_population(&["S1", "S2"], 3);
         save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
         let loaded = load_fit(&path).unwrap();
-        assert_eq!(loaded.manifest.format_version, "2");
+        assert_eq!(loaded.manifest.format_version, "3");
         assert_eq!(loaded.manifest.ferx_version, "0.1.0");
         assert!(loaded.manifest.entries.contains(&"fit.json".to_string()));
     }
@@ -7151,7 +7303,7 @@ mod tests {
         });
         let err = load_fit(&v1).map(|_| ()).unwrap_err();
         assert!(matches!(&err, FitrxError::UnsupportedVersion(v) if v == "1"), "got {err:?}");
-        assert_eq!(err.to_string(), "unsupported .fitrx format_version \"1\"; expected \"2\"");
+        assert_eq!(err.to_string(), "unsupported .fitrx format_version \"1\"; expected \"3\"");
     }
 
     /// #2867: the per-start rows of a multi-start fit survive a save and load unchanged —
@@ -8072,12 +8224,14 @@ mod tests {
                     time: 0.0,
                     evid: 1,
                     values: vec![0.1 + 0.2, f64::NAN, 1.0],
+                    used: true,
                 },
                 CovariateRow {
                     id: "S2".into(),
                     time: f64::NAN,
                     evid: 0,
                     values: vec![1e-7, 40.0, 0.0],
+                    used: false,
                 },
             ],
         }
@@ -8108,8 +8262,10 @@ mod tests {
         assert_eq!(got.rows[0].values[0], 0.1 + 0.2);
         assert!(got.rows[0].values[1].is_nan());
         assert_eq!(got.rows[0].values[2], 1.0);
+        assert!(got.rows[0].used);
         assert!(got.rows[1].time.is_nan());
         assert_eq!(got.rows[1].evid, 0);
+        assert!(!got.rows[1].used, "#3369: a removed record stays marked");
         assert_eq!(got.rows[1].values, vec![1e-7, 40.0, 0.0]);
     }
 
@@ -8162,6 +8318,15 @@ mod tests {
         assert!(extra.contains("no column for covariate_types entry \"CRCL\""), "{extra}");
         let unknown = load_with(&types(|t| t["SEX"] = "ordinal".into()));
         assert!(unknown.contains("unknown covariate type \"ordinal\""), "{unknown}");
+        // #3369: `USED` is a 0/1 flag, never read leniently.
+        let bad_used = load_with(&|name, body| {
+            Some(if name == "covtab.csv" {
+                String::from_utf8(body).unwrap().replacen(",1,1,", ",1,yes,", 1).into_bytes()
+            } else {
+                body
+            })
+        });
+        assert!(bad_used.contains("row 1: bad USED \"yes\""), "{bad_used}");
     }
 
     /// #2695: a table a reader would refuse is not written.
@@ -8939,6 +9104,30 @@ mod tests {
         let preds = std::str::from_utf8(&b["predictions.csv"]).unwrap();
         assert!(preds.contains(",OCC") && preds.contains("24.125"), "{preds}");
         assert_eq!(a, b);
+    }
+
+    /// An unlabelled observation reads κ = 0 (#3271): `predictions.csv` leaves its `OCC`
+    /// empty rather than writing occasion 0 (#3279), and a re-save from the bundle alone
+    /// reads the empty cell back as unlabelled, so the two bundles agree.
+    #[test]
+    fn an_unlabelled_observation_has_an_empty_occ_cell() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut r, mut p) = fixture_2696();
+        r.model_text = Some("src\n".into());
+        for s in &mut p.subjects {
+            s.occasions = vec![0, 2];
+        }
+        let first = save_fit_to_bytes(&r, &p, "src\n", SaveFitOptions::default()).unwrap();
+        let entries = entries_2696(&first);
+        let preds = std::str::from_utf8(&entries["predictions.csv"]).unwrap();
+        let occ: Vec<&str> = preds.lines().skip(1).map(|l| l.rsplit(',').next().unwrap()).collect();
+        // The fixture's S2 holds two observations, both labelled.
+        assert_eq!(occ, ["0", "2", "", "0", "2"], "{preds}");
+
+        let loaded = load_fit_from_bytes_without_population(&first).unwrap();
+        let path = dir.path().join("second.fitrx");
+        save_fit_from_bundle(&loaded.fit, &first, &path, SaveFitOptions::default()).unwrap();
+        assert_eq!(entries, entries_2696(&std::fs::read(&path).unwrap()));
     }
 
     /// With no `model_text` the bundle's `model.ferx` is the text written.

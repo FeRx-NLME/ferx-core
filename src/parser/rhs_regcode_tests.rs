@@ -1315,3 +1315,82 @@ fn sqrt_derivatives_match_finite_differences() {
     }
     assert!(worst < 1e-12, "reverse vs forward tangents {worst:e}");
 }
+
+/// Powers whose base is exactly zero: below 1 (a Hill term on a concentration that starts at
+/// zero), through a parameter, and exactly 1.
+const ZERO_BASE_POW_ODES: &str = "  d/dt(x1) = x1^0.56
+  d/dt(x2) = x2^C
+  d/dt(x3) = x3^1";
+
+/// The native tangent Jacobian (`OdeRhsProgram::native_jacobian`, a Rosenbrock step's `J`) at a
+/// zero base is the jet fallback's, bit for bit: the forward duals' slope there, `1` for `x¹`
+/// (which is `x`) and `0` for every other exponent, finite. Taken
+/// literally, `0.56·0^(−0.44)` is `inf`, and a zero tangent times it is `NaN`; that left `W`
+/// singular at every step size, so `rodas5p`, `rosenbrock23` and `rodas4` could not take one
+/// step from an oral dose on a Hill coefficient below 1 (#3158). At a positive base the two
+/// still agree, the control. Dies when `powf_base_slope` drops its zero-base selection in
+/// `rhs_ir::tangent` (the `NaN`), or drops its `y ≠ 1` conjunct (`x3^1`'s slope reads `0`).
+#[test]
+fn the_native_jacobian_of_a_power_at_a_zero_base_is_the_jets() {
+    let prog = program(ZERO_BASE_POW_ODES);
+    let n_params = crate::types::MAX_PK_PARAMS + 2;
+    let p: Vec<f64> = (0..n_params).map(|i| 0.4 + i as f64 / 5.0).collect();
+    let native = prog.program_jacobian(false).expect("powers compile natively");
+    for x in [0.0, 0.7] {
+        let u = [x, x, x];
+        let (mut a, mut at) = (vec![9.0; 9], vec![9.0; 3]);
+        let (mut b, mut bt) = (vec![9.0; 9], vec![9.0; 3]);
+        assert!(native.eval(&u, &p, 1.0, &mut a, &mut at));
+        crate::ode::predictions::jet_jacobian(&prog, &u, &p, 1.0, false, &mut b, &mut bt);
+        assert!(a.iter().all(|v| v.is_finite()), "x = {x}: {a:?}");
+        assert!(bits_eq(&a, &b) && bits_eq(&at, &bt), "x = {x}: native {a:?} vs jet {b:?}");
+        if x == 0.0 {
+            // `x¹ = x` keeps its slope; the others are flat at the zero base.
+            let want = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+            assert!(bits_eq(&a, &want), "zero-base slopes: {a:?}");
+        } else {
+            assert!(a[0] > 0.0 && a[4] > 0.0 && a[8] == 1.0, "live slopes: {a:?}");
+        }
+    }
+}
+
+/// The reverse pass at a zero base takes the same zero slope as the forward tangent
+/// (`powf_base_slope`), so its adjoint is finite (before #3158 it was `g·inf`), and `x¹`'s is
+/// the seed itself. Dies when `rhs_ir::reverse` drops the zero-base selection.
+#[test]
+fn the_reverse_pass_of_a_power_at_a_zero_base_is_finite() {
+    use super::ir;
+    let prog = program(ZERO_BASE_POW_ODES);
+    let reg = prog.reg.as_ref().expect("powers compile");
+    let fwd = ir::forward(&reg.code, reg.n_regs, ir::Layout::F64);
+    let rev = ir::reverse(&fwd);
+    let n_params = crate::types::MAX_PK_PARAMS + 2;
+    let mut u = vec![0.0; 3];
+    let mut p: Vec<f64> = (0..n_params).map(|i| 0.4 + i as f64 / 5.0).collect();
+    let (mut s, mut du) = (vec![1.0, 0.0, 0.0, f64::EPSILON], vec![0.0; 3]);
+    let (mut ub, mut pb, mut sb) = (vec![0.0; 3], vec![0.0; n_params], vec![0.0; 4]);
+    let mut db = vec![1.0; 3];
+    ir::interpret(&rev, &mut [&mut u, &mut p, &mut s, &mut du, &mut ub, &mut pb, &mut sb, &mut db]);
+    assert!(bits_eq(&ub, &[0.0, 0.0, 1.0]), "zero-base adjoints: {ub:?}");
+    assert!(pb.iter().all(|v| v.is_finite()), "{pb:?}");
+}
+
+/// Every dual route takes the zero-base slope `powf_base_slope` takes: `1` for `x¹` (it is `x`,
+/// #3158 review), `0` for an exponent below 1 (whose true slope is infinite) and above 1, with
+/// the value `powf`'s. Mutation that reddens it: any of `DualT::pow`, `Dual2::powd` or
+/// `Taylor::pow` back to a constant at `x¹`.
+#[test]
+fn every_dual_takes_the_zero_base_power_slope() {
+    use crate::sens::jet::DualT;
+    use crate::sens::taylor::Taylor;
+    for (n, slope) in [(0.56, 0.0), (1.0, 1.0), (1.6, 0.0)] {
+        let d2 = PkNum::pow(<Dual2<1> as PkNum>::var(0.0, 0), <Dual2<1> as PkNum>::from_f64(n));
+        assert_eq!((d2.value, d2.grad[0]), (0.0, slope), "Dual2, n = {n}");
+        let dt = PkNum::pow(<DualT<1, f64> as PkNum>::var(0.0, 0), DualT::<1, f64>::from_f64(n));
+        assert_eq!((dt.v, dt.g[0]), (0.0, slope), "DualT, n = {n}");
+        type S = Taylor<1, 3, 4>;
+        let ty = PkNum::pow(<S as PkNum>::var(0.0, 0), <S as PkNum>::from_f64(n));
+        assert_eq!((ty.c[0], ty.c[1]), (0.0, slope), "Taylor, n = {n}");
+        assert!(ty.c[2..].iter().all(|&c| c == 0.0), "Taylor, n = {n}: {:?}", ty.c);
+    }
+}

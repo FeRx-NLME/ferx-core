@@ -48,8 +48,8 @@ A CSV file with per-observation diagnostics, one row per observation per subject
 | `NPDE`, `NPD` | Simulation-based normalized prediction (distribution) errors; only with `npde_nsim > 0` |
 | `EPRED` | Monte-Carlo expected prediction `E_sim[y]` from the NPDE simulation; only with `npde_nsim > 0` |
 | `EWRES`, `PWRES` | Monte-Carlo population-weighted residual `Σ_sim^(-1/2)(y − EPRED)`, one value under its NONMEM and its Monolix name; only with `npde_nsim > 0` |
-| `EBE_OFV` | Each subject's contribution to the total OFV; they sum to it for `foce`, `focei`, `laplace` and AGQ, and for other objectives it is the post-hoc FOCE/FOCEI score ([warnings](warnings.qmd#contributions-from-another-objective)) |
-| `N_OBS` | Number of observations for the subject |
+| `EBE_OFV` | Each subject's contribution to the total OFV; they sum to it for `foce`, `focei`, `laplace` and AGQ, and for other objectives it is the post-hoc FOCE/FOCEI score ([warnings](warnings.qmd#contributions-from-another-objective)). A SAEM fit's contributions sum to `saem_objective.foce_ofv`, which is its `ofv` only under `saem_ofv = focei` |
+| `N_OBS` | Number of Gaussian observations for the subject (blank on a discrete-record row). Binary, count, Markov and time-to-event records are not counted, so for such a fit these do not sum to the fit's `n_obs`, which counts every scored record |
 | `TAFD` | Time after first dose |
 | `TAD` | Time after most recent dose (SS-aware) |
 | *`[derived]` names* | One column per expression in the `[derived]` block |
@@ -157,15 +157,16 @@ programmatically as `FitResult::covariate_table`.
 | `ID` | Subject identifier |
 | `TIME` | Record time |
 | `EVID` | Event ID of the source row (0=obs, 1=dose, 2=other, 3=reset, 4=reset+dose) |
+| `USED` | `1` if the record reached the fit, `0` if [`[data_selection]`](model-file/data-selection.qmd) removed it (or dropped its whole subject) |
 | *declared covariates* | One column per covariate in the `[covariates]` block, in declaration order |
 
 ### Example — covtab
 
 ```csv
-ID,TIME,EVID,WT,CRCL
-1,0.000000,1,70.600000,73.700000
-1,0.500000,0,70.600000,73.700000
-1,1.000000,0,70.600000,73.700000
+ID,TIME,EVID,USED,WT,CRCL
+1,0.000000,1,1,70.600000,73.700000
+1,0.500000,0,1,70.600000,73.700000
+1,1.000000,0,1,70.600000,73.700000
 ```
 
 ## Fit JSON (`{model}-fit.json`) {#fit-json-modelfitjson}
@@ -192,7 +193,11 @@ per-subject records (`eta`, `ipred`, residuals, …), warnings, and provenance
 **Schema guarantees** (so consumers can pin against it):
 
 - A top-level `schema_version` integer. It is bumped only on a *breaking* change
-  (renamed/removed field, changed nesting); additive fields do not bump it.
+  (renamed/removed field, changed nesting, a new required field); additive
+  optional fields do not bump it. A reader refuses any other version: there is
+  no migration, so an older fit JSON has to be refitted. Version 2
+  ([#3369](https://github.com/FeRx-NLME/ferx-core/issues/3369)) added the
+  required `used` flag to each `covariate_table` row.
 - Matrices (`omega`, `covariance_matrix`, …) serialize as
   `{ "rows": r, "cols": c, "data": [..] }` with `data` in **row-major** order.
   Vectors (a subject's `eta`, …) serialize as flat JSON arrays.
@@ -205,7 +210,7 @@ per-subject records (`eta`, `ipred`, residuals, …), warnings, and provenance
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "converged": true,
   "method": "FoceI",
   "ofv": -280.36,

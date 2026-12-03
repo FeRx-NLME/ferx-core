@@ -1190,6 +1190,7 @@ fn warning_code_tokens_are_stable() {
         (UncertaintyDrawsSkipped, "uncertainty_draws_skipped"),
         (DegenerateClearanceOrVolume, "degenerate_clearance_or_volume"),
         (OdeRhsRoute, "ode_rhs_route"),
+        (LowerOptimumProbe, "lower_optimum_probe"),
         (EbeNotStationary, "ebe_not_stationary"),
     ];
     // The list is hand-maintained, and had silently fallen four variants behind
@@ -1242,12 +1243,13 @@ fn warning_code_tokens_are_stable() {
             UncertaintyDrawsSkipped => 37,
             DegenerateClearanceOrVolume => 38,
             OdeRhsRoute => 39,
-            EbeNotStationary => 40,
+            LowerOptimumProbe => 40,
+            EbeNotStationary => 41,
         }
     }
     assert_eq!(
         expected.len(),
-        41,
+        42,
         "every arm of `_every_variant_is_listed_above` needs a row in `expected`"
     );
     for (i, (code, _)) in expected.iter().enumerate() {
@@ -1453,6 +1455,26 @@ fn classify_warning_roundtrips_every_engine_message() {
         (
             "omega_param_corr: ETA_V × ETA_CL are not both log-normal \
              (ETA_V is log_normal, ETA_CL is custom); falling back to eta-level correlation",
+            Warning,
+            "omega_structure",
+        ),
+        (
+            "omega_param_corr: ETA_V × ETA_CL: ETA_V enters with both signs (+η and −η); \
+             falling back to eta-level correlation",
+            Warning,
+            "omega_structure",
+        ),
+        (
+            "omega_iov_param_corr: K_V × K_CL: K_V and K_CL enter with both signs \
+             (+η and −η); falling back to eta-level correlation",
+            Warning,
+            "omega_structure",
+        ),
+        (
+            "omega_param_corr: ETA_V × ETA_CL: ETA_V has no single parameter sign on the data \
+             (the factor besides exp(η) differs in sign between parameters, subjects, records \
+             or mixture classes, or a parameter is not evaluated); falling back to eta-level \
+             correlation",
             Warning,
             "omega_structure",
         ),

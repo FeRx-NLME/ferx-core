@@ -385,3 +385,38 @@ fn workflow_is_scheduled_dispatchable_and_off_the_pr_path() {
     );
     assert!(wf.contains("tools/check-external-links.py"), "workflow must run the script");
 }
+
+/// A fragment-free `blob/main/` or `tree/main/` link into this repo is checked against the
+/// checkout, never fetched (#3296: GitHub answered 503 to 7 of ~35 such links whose files
+/// all exist). `--timeout 0.01` with no reachable server means a fetch would fail, so the
+/// two present links pass only through the checkout. Each pass has a failing twin that
+/// differs in one property: the file is missing, the kind is wrong (`blob` on a
+/// directory, `tree` on a file), or the path leaves the repo.
+#[test]
+fn own_repo_blob_and_tree_links_are_checked_against_the_checkout() {
+    let docs = scratch("own-file");
+    let gh = "https://github.com/FeRx-NLME/ferx-core";
+    let urls = format!(
+        "{gh}/blob/main/examples/warfarin.ferx {gh}/tree/main/examples \
+         {gh}/blob/main/examples/no_such_model.ferx {gh}/blob/main/examples \
+         {gh}/tree/main/examples/warfarin.ferx {gh}/blob/main/../outside.txt"
+    );
+    let out = run(&docs, &["--url", &urls, "--timeout", "0.01", "--retries", "0"]);
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{t}");
+    for ok in ["blob/main/examples/warfarin.ferx -- blob", "tree/main/examples -- tree"] {
+        assert!(t.contains(&format!("ok   {gh}/{ok} present in the checkout")), "{ok}\n{t}");
+    }
+    for (fail, why) in [
+        (
+            "blob/main/examples/no_such_model.ferx",
+            "no such file in the checkout: examples/no_such_model.ferx",
+        ),
+        ("blob/main/examples", "no such file in the checkout: examples"),
+        ("tree/main/examples/warfarin.ferx", "no such directory in the checkout"),
+        ("blob/main/../outside.txt", "path leaves the repository"),
+    ] {
+        assert!(t.contains(&format!("FAIL {gh}/{fail} -- {why}")), "{fail}\n{t}");
+    }
+    assert!(t.contains("6 URLs checked, 4 failed."), "{t}");
+}

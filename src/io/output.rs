@@ -2167,7 +2167,8 @@ fn sdtab_rows(
             times.push(subj.readout_time(j));
             dvs.push(subj.observations[j]);
             cens_col.push(sr.cens.get(j).copied().unwrap_or(0) as f64);
-            occ_col.push(subj.occasions.get(j).copied().unwrap_or(0) as f64);
+            // An unlabelled observation reads κ = 0, not occasion 0's (#3271): missing.
+            occ_col.push(crate::pk::obs_row_occasion(subj, j).map_or(f64::NAN, f64::from));
             cmt_col.push(subj.obs_cmts.get(j).copied().unwrap_or(1) as f64);
             preds.push(sr.pred[j]);
             ipreds.push(sr.ipred[j]);
@@ -2537,23 +2538,25 @@ fn restored_sdtab_refusal(
     })
 }
 
-/// Write the covariate table (`[covariates]`) as CSV: `ID, TIME, EVID, <declared
-/// covariates...>`, one row per input record, `NaN` as empty cells, IDs escaped
-/// by the `csv` writer.
+/// Write the covariate table (`[covariates]`) as CSV: `ID, TIME, EVID, USED,
+/// <declared covariates...>`, one row per input record, `NaN` as empty cells, IDs
+/// escaped by the `csv` writer. `USED` is 1 for a record the fit used, 0 for one
+/// `[data_selection]` removed (#3369).
 pub fn write_covtab_csv(table: &crate::types::CovariateTable, path: &str) -> Result<(), String> {
     let mut wtr = csv::WriterBuilder::new()
         .from_path(path)
         .map_err(|e| format!("Failed to create {}: {}", path, e))?;
 
-    let mut header: Vec<String> = vec!["ID".into(), "TIME".into(), "EVID".into()];
+    let mut header: Vec<String> = vec!["ID".into(), "TIME".into(), "EVID".into(), "USED".into()];
     header.extend(table.names.iter().cloned());
     wtr.write_record(&header).map_err(|e| e.to_string())?;
 
     for row in &table.rows {
-        let mut rec: Vec<String> = Vec::with_capacity(3 + row.values.len());
+        let mut rec: Vec<String> = Vec::with_capacity(4 + row.values.len());
         rec.push(row.id.clone());
         rec.push(fmt_num(row.time));
         rec.push(row.evid.to_string());
+        rec.push(u8::from(row.used).to_string());
         rec.extend(row.values.iter().map(|&v| fmt_num(v)));
         wtr.write_record(&rec).map_err(|e| e.to_string())?;
     }
@@ -3044,6 +3047,10 @@ pub fn write_estimates_yaml(result: &FitResult, path: &str) -> Result<(), String
     // ran), so the sdtab NPDE/NPD columns can be regenerated exactly.
     if let Some(seed) = result.npde_seed {
         writeln!(f, "  npde_seed: {seed}").map_err(|e| e.to_string())?;
+    }
+    // …and its propensity-score match method, only when the reference was matched (#3388).
+    if let Some(m) = result.npde_match {
+        writeln!(f, "  npde_match: {}", m.label()).map_err(|e| e.to_string())?;
     }
 
     writeln!(f, "\nobjective_function:").map_err(|e| e.to_string())?;
@@ -3901,6 +3908,7 @@ mod tests {
             sir_ci_kappa: None,
             sir_ess: None,
             sir_resamples_packed: None,
+            sir_resamples_columns: None,
             importance_sampling: None,
             saem_objective: None,
             impmap_trace: None,
@@ -3989,6 +3997,7 @@ mod tests {
             scoring_settings: None,
             imp_seed: None,
             npde_seed: None,
+            npde_match: None,
             bloq_method: "drop".to_string(),
             outer_maxiter: 0,
             outer_gtol: 0.0,
@@ -5285,6 +5294,7 @@ mod tests {
             sir_ci_kappa: None,
             sir_ess: None,
             sir_resamples_packed: None,
+            sir_resamples_columns: None,
             importance_sampling: None,
             saem_objective: None,
             impmap_trace: None,
@@ -5373,6 +5383,7 @@ mod tests {
             scoring_settings: None,
             imp_seed: None,
             npde_seed: None,
+            npde_match: None,
             bloq_method: "drop".to_string(),
             outer_maxiter: 0,
             outer_gtol: 0.0,
@@ -5434,6 +5445,27 @@ mod tests {
             "expected original subject IDs, got {:?}",
             id_col
         );
+    }
+
+    /// An observation past the end of `occasions` reads κ = 0 (#3271), so its `OCC` is
+    /// missing, not occasion 0's label (#3279). The labelled rows keep theirs, 0 included.
+    #[test]
+    fn sdtab_occ_is_missing_for_an_unlabelled_observation() {
+        let result = minimal_sdtab_result(vec![sdtab_subject_result("1", 3)]);
+        let mut subject = sdtab_subject("1", 3, vec![1, 1, 1]);
+        subject.occasions = vec![0, 1];
+        let population = Population {
+            subjects: vec![subject],
+            covariate_names: vec![],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+        };
+        let cols = sdtab(&result, &population);
+        let occ = &cols.iter().find(|(name, _)| name == "OCC").expect("OCC column").1;
+        assert_eq!(occ[..2], [0.0, 1.0]);
+        assert!(occ[2].is_nan(), "OCC = {occ:?}");
     }
 
     // ── Step 2: sdtab CMT column appears only for multi-endpoint datasets ─────
@@ -6384,12 +6416,14 @@ mod tests {
                     time: 0.0,
                     evid: 1,
                     values: vec![70.0, 1.0],
+                    used: true,
                 },
                 CovariateRow {
                     id: "B".to_string(),
                     time: 1.5,
                     evid: 0,
                     values: vec![f64::NAN, 0.0], // missing WT → blank cell
+                    used: false,                 // removed by [data_selection]
                 },
             ],
         };
@@ -6400,15 +6434,15 @@ mod tests {
         let csv = std::fs::read_to_string(&path).expect("covtab read");
 
         let lines: Vec<&str> = csv.lines().collect();
-        assert_eq!(lines[0], "ID,TIME,EVID,WT,SEX");
+        assert_eq!(lines[0], "ID,TIME,EVID,USED,WT,SEX");
         // ID with a comma is quoted, not split across columns.
         assert!(
-            lines[1].starts_with("\"A,1\",0.000000,1,70.000000,1.000000"),
+            lines[1].starts_with("\"A,1\",0.000000,1,1,70.000000,1.000000"),
             "row 1 escaping wrong: {}",
             lines[1]
         );
         // Missing WT serializes to an empty cell.
-        assert_eq!(lines[2], "B,1.500000,0,,0.000000");
+        assert_eq!(lines[2], "B,1.500000,0,0,,0.000000");
     }
 
     // ── parameter_table: theta / omega / sigma rows ──────────────────────────
@@ -7501,6 +7535,24 @@ mod tests {
             !std::fs::read_to_string(&path).unwrap().contains("npde_seed"),
             "npde_seed line should be absent when NPDE did not run"
         );
+    }
+
+    /// #3388: the match method is recorded beside the seed, only when the reference was
+    /// matched, each method under its own spelling.
+    #[test]
+    fn write_yaml_emits_npde_match_only_when_matched() {
+        let mut r = make_sigma_only_result(ErrorModel::Proportional, vec![0.1]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fit.yaml");
+        for m in crate::MatchMethod::ALL {
+            r.npde_match = Some(m);
+            write_estimates_yaml(&r, path.to_str().unwrap()).expect("yaml write");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(&format!("  npde_match: {}\n", m.label())), "{m:?}");
+        }
+        r.npde_match = None;
+        write_estimates_yaml(&r, path.to_str().unwrap()).expect("yaml write");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("npde_match"));
     }
 
     /// A weighted kappa (#1031) prints the weight and, when the dataset gave

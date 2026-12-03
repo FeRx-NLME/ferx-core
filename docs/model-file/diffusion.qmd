@@ -59,11 +59,19 @@ interpreting a `[diffusion]` fit.
 [diffusion]
   STATE_NAME ~ initial_value
   STATE_NAME ~ initial_value FIX
+  STATE_NAME ~ initial_value (lower, upper)
+  STATE_NAME ~ initial_value (lower, upper) FIX
 ```
 
 - `STATE_NAME` must be one of the state names listed in `[structural_model]`.
 - The value after `~` is the **initial estimate of the variance** σ²_w (≥ 0).
+- `(lower, upper)` bounds the estimate, as a `theta`'s bounds do. Without it the
+  bounds are `[0, ∞)`. A small positive lower bound (`central ~ 0.1 (1e-6, 100)`)
+  keeps the optimizer away from a zero variance, where the EKF's covariance
+  propagation is near-singular. The bounds must satisfy `0 ≤ lower < upper`, and
+  the initial value must lie between them.
 - `FIX` pins the parameter at its initial value (not estimated).
+- Anything else on the line is a parse error.
 - Each declared state gets a population parameter named `DIFF_<STATE>` (e.g.,
   `DIFF_CENTRAL`).  These appear in `theta_names` of the fit result alongside
   the regular structural parameters.
@@ -207,6 +215,7 @@ the ODE alone explains the data; a large value suggests model misspecification.
 | `block_sigma` with `[diffusion]` (FOCE/FOCEI, AGQ/Laplace) | Supported; the Kalman `R` carries the correlation. The gradient, inner gradient and covariance step use **finite differences** for this combination, so `optimizer = auto` resolves as it does without an exact gradient — BOBYQA, unless the model has more than 64 free parameters ([#3127](https://github.com/FeRx-NLME/ferx-core/issues/3127)) |
 | State name not in `states = [...]` | Parse-time error |
 | Negative initial value | Parse-time error |
+| Negative lower bound, `lower >= upper`, or initial value outside `(lower, upper)` | Parse-time error |
 
 ## Model-time builtins in the RHS
 
@@ -235,7 +244,7 @@ equivalence:
 
 | Dataset feature | Code | What the SDE path does instead |
 |---|---|---|
-| `EVID=3`/`4` system reset | `W_SDE_RESET` | the reset is ignored; compartment amounts carry through |
+| `EVID=3`/`4` system reset after a subject's first record | `W_SDE_RESET` | the reset is ignored; compartment amounts carry through |
 | `lagtime` / `ALAGn` | `W_SDE_LAGTIME` | every dose is applied at its record time |
 
 One more gap raises no warning: **where the filter starts**. The ODE path starts each

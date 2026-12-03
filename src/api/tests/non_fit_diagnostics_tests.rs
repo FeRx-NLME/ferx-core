@@ -1466,10 +1466,11 @@ pub(super) const DIVERGED_CLAUSE_SENTENCES: [&str; 8] = [
 ];
 
 /// The solver advice that is false for a segment whose state went non-finite.
-pub(super) const ADVICE_A_DIVERGENCE_MUST_NOT_GET: [&str; 5] = [
+pub(super) const ADVICE_A_DIVERGENCE_MUST_NOT_GET: [&str; 6] = [
     "consider a different ode_method",
     "rodas5p",
-    "the stiffness probe was right",
+    "the stiff method it picked could not integrate",
+    "which auto fell back to",
     "freeze-padded with the last state",
     "stability-limited",
 ];

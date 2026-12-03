@@ -312,7 +312,7 @@ pub fn run_model_with_overrides(
     eprintln!(
         "Data:  {} subjects, {} observations from {}",
         population.subjects.len(),
-        population.n_obs(),
+        population.n_scored_records(),
         data_path
     );
 
@@ -955,15 +955,13 @@ pub fn run_model_simulate_with_overrides(
         }
     }
 
-    // `n_obs()` counts only Gaussian observations; add the simulated TTE event
-    // rows so a TTE-only `--simulate` run doesn't misleadingly report "0
-    // observations" (#522 review).
-    #[cfg(feature = "survival")]
-    let n_records =
-        population.n_obs() + population.subjects.iter().map(|s| s.obs_records.len()).sum::<usize>();
-    #[cfg(not(feature = "survival"))]
-    let n_records = population.n_obs();
-    eprintln!("Loaded {} subjects, {} observations", population.subjects.len(), n_records);
+    // Every record, not only the Gaussian ones, so a TTE-only `--simulate` run doesn't
+    // misleadingly report "0 observations" (#522 review, #3232).
+    eprintln!(
+        "Loaded {} subjects, {} observations",
+        population.subjects.len(),
+        population.n_scored_records()
+    );
 
     let init_params = build_init_params(&parsed);
     // Same `--threads` precedence as the data path (#1416).

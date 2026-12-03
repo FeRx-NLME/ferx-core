@@ -166,6 +166,7 @@ website:
           - examples/sde.qmd
           - examples/frem.qmd
           - examples/multistart.qmd
+          - examples/concentration-qtc.qmd
       - text: "Rust API"
         href: api/index.qmd
         contents:
@@ -190,7 +191,7 @@ website:
   page-footer:
     background: light
     border: true
-    left: "© 2026 FeRx-NLME · MIT and LGPL-3.0 licensed"
+    left: "© 2026 the FeRx core developer team · MIT and LGPL-3.0 licensed"
     right: "Fe · 26 · Rx · 2026"
 
 format:

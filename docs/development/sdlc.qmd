@@ -652,8 +652,13 @@ one job by default: Docker Desktop's default 8 GB VM runs out of memory at two
 jobs on the full slow sweep (`--jobs N` once you have raised Docker's memory).
 Before cargo starts, the container prints a
 `ferx-platform: Linux/<arch> <libc> <rustc>` marker, which tooling uses to tell a
-Linux log from a macOS one. Build caches live in the Docker volumes
-`ferx-linux-target` and `ferx-linux-registry` (`--amd64` uses its own pair);
+Linux log from a macOS one. The first run builds a local image (`rust:1` plus
+cmake), and every run installs the toolchain `rust-toolchain.toml` names, so the
+container follows CI's stable and rebuilds once per stable release. Build caches
+live in Docker volumes: the registry and toolchain are shared, and each worktree
+gets its own `ferx-linux-target-<hash>` volume (about 25 GB once built), so one
+tree's run never links against another's artifacts. A run into an empty target
+volume first checks the Docker VM's free space (`--amd64` uses its own volumes);
 `tools/linux-test.sh --help` shows how to remove them.
 
 To get the x86_64 CI digits of a test that *passes* — whose `eprintln!` output

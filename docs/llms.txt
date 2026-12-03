@@ -50,6 +50,7 @@ Notes for language models and coding agents:
 ## Examples and tools
 
 - [Examples](https://ferx-nlme.org/ferx-core/examples/index.html): worked models with data
+- [Concentration-QTc](https://ferx-nlme.org/ferx-core/examples/concentration-qtc.html): a compartment-free (`$PRED`-style) model with categorical TIME and a delta-method CI, anchored against NONMEM and nlme
 - [Tools](https://ferx-nlme.org/ferx-core/tools/index.html): bootstrap, covariate search, model search and other multi-fit tools
 
 ## R package

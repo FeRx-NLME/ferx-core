@@ -228,7 +228,8 @@ pub(crate) fn absorption_flip_flop_at(
 /// order (#2104). `nan` is `false` where the parameters are degenerate per
 /// [`crate::sens::propagate::cl_or_v_degenerate`] (served 0), `true` where one is `NaN`
 /// (served `NaN` once a dose has arrived, 0 before). Empty for a model the rule does not
-/// govern ([`crate::sens::propagate::cl_v_rule_governs`]).
+/// govern ([`crate::sens::propagate::cl_v_rule_governs`]), and for one whose `pk_model` is
+/// a placeholder ([`CompiledModel::has_structural_model`], #3342).
 ///
 /// Each record is evaluated as the prediction evaluates it (own covariates, `TIME`, and
 /// IOV occasion κ). `kappas` is ignored when `model.n_kappa == 0`.
@@ -238,6 +239,7 @@ pub(crate) fn invalid_cl_v_records<K: AsRef<[f64]>>(
     if !crate::sens::propagate::cl_v_rule_governs(model.pk_model)
         || model.ode_spec.is_some()
         || model.is_algebraic()
+        || !model.has_structural_model()
     {
         return Vec::new();
     }
@@ -422,7 +424,7 @@ fn fill_iov_record_params(
     inherit_parent_dose_attrs(model, subject, dose);
     obs.reserve_exact(subject.obs_times.len());
     for j in 0..subject.obs_times.len() {
-        let occ = subject.occasions.get(j).copied().unwrap_or(0);
+        let occ = obs_row_occasion(subject, j).unwrap_or(u32::MAX);
         push(obs, occ, subject.obs_cov(j), subject.param_time_obs(j));
     }
     pk_only.reserve_exact(subject.pk_only_times.len());
@@ -497,7 +499,7 @@ fn fill_iov_record_table(
         table[dose_ix[k] as usize].values[slot] = v;
     }
     for j in 0..subject.obs_times.len() {
-        let occ = subject.occasions.get(j).copied().unwrap_or(0);
+        let occ = obs_row_occasion(subject, j).unwrap_or(u32::MAX);
         push(table, &mut held, obs_ix, occ, subject.obs_cov(j), subject.param_time_obs(j));
     }
     for m in 0..subject.pk_only_times.len() {
@@ -693,8 +695,8 @@ pub fn apply_analytic_readout(
 }
 
 /// Layer analytical initial-compartment amounts onto `preds` (#521): for a linear
-/// disposition, `A₀` in compartment `c` at t=0 is the impulse response of an F-bypassed
-/// bolus. `A₀` is evaluated once per subject. Called **before** `[scaling]` and the
+/// disposition, `A₀` in compartment `c` at the subject's first record is the impulse
+/// response of an F-bypassed bolus. Called **before** `[scaling]` and the
 /// log-transform, matching the ODE path. No-op for ODE models and without
 /// `[initial_conditions]`. `preds` is parallel to `subject.obs_times`.
 pub fn add_analytical_init(
@@ -703,40 +705,66 @@ pub fn add_analytical_init(
     if model.analytical_init.is_empty() || model.ode_spec.is_some() {
         return;
     }
-    // Non-IOV path: one subject-static PK snapshot drives both the baseline
-    // amount and its decay kernel. The baseline is seeded at the record start
-    // (t=0), so the `TIME` built-in resolves there.
-    let pk = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
-    add_analytical_init_with(model, subject, theta, eta, &pk, None, preds);
+    add_analytical_init_with(model, subject, theta, eta, None, preds);
 }
 
-/// Core of [`add_analytical_init`]. `amount_pk` evaluates `A₀` (BSV snapshot);
-/// `obs_decay_pk`, when `Some`, supplies per-observation params for the decay kernel (IOV,
-/// #521 review), else `amount_pk` drives it. An EVID=3/4 reset zeros the baseline, so it
-/// contributes only to observations strictly before the first reset (internal clock).
+/// Core of [`add_analytical_init`]. The amount is laid down at the subject's first record,
+/// as NONMEM applies `A_0` and `[odes] init(...)` seeds there (#573, #3142,
+/// `nonmem_anchor/trough_tie.ctl`), not at `t = 0`. An EVID=3/4 reset wipes the residue and
+/// lays the amount down again, as NONMEM re-applies `A_0` there (#3140,
+/// `nonmem_anchor/param_time_reset_seed.ctl`) and `[odes] init(...)` re-seeds (#1133).
+///
+/// Each lay-down reads its own record's `$PK` inputs (`sens::provider::init_origin_inputs`):
+/// the first record's, or the reset row's snapshot and written time (#3304,
+/// `nonmem_anchor/reset_init_cf_cov.ctl`). Those inputs drive both `A₀` and its decay
+/// kernel. `eta` is the BSV η the amount reads. Under IOV, `iov = (occ_of, combined_for)`:
+/// observation `j` decays under its occasion `occ_of(j)`'s combined `[η, κ]` (#521 review),
+/// read at the same lay-down inputs — an observation's own covariates or `TIME` never
+/// replace them.
 fn add_analytical_init_with(
-    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], amount_pk: &PkParams,
-    obs_decay_pk: Option<&[PkParams]>, preds: &mut [f64],
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+    iov: Option<(&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>)>, preds: &mut [f64],
 ) {
-    let first_reset = subject.reset_times.iter().copied().fold(f64::INFINITY, f64::min);
-    for init in &model.analytical_init {
-        let a0 = (init.amount_fn)(theta, eta, &subject.covariates, amount_pk);
-        if a0 == 0.0 || !a0.is_finite() {
+    use crate::sens::provider::{init_origin, init_origin_inputs};
+    let t_first = crate::ode::predictions::subject_integration_start(subject);
+    // Each origin's snapshot and amounts (one per init), once: index 0 the first record,
+    // `1 + r` reset row `r`.
+    let mut snaps: Vec<Option<(PkParams, Vec<f64>)>> = vec![None; subject.reset_times.len() + 1];
+    // Under IOV, each (origin, occasion)'s decay parameters, once.
+    let mut decays: std::collections::HashMap<(usize, u32), PkParams> =
+        std::collections::HashMap::new();
+    for (i, &t) in subject.obs_times.iter().enumerate() {
+        let (origin, row) = init_origin(subject, t_first, t);
+        if t < origin {
             continue;
         }
-        for (i, &t) in subject.obs_times.iter().enumerate() {
-            // The initial amount is laid down at the subject's time origin
-            // (t=0); a pre-origin observation sees none of it, and a reset
-            // wipes it for every observation at/after the reset time.
-            if t < 0.0 || t >= first_reset {
+        let k = row.map_or(0, |r| r + 1);
+        let (cov, time) = init_origin_inputs(subject, t_first, row);
+        let (pk, a0s) = snaps[k].get_or_insert_with(|| {
+            let pk = (model.pk_param_fn)(theta, eta, cov, time);
+            let a0s = model.analytical_init.iter().map(|x| (x.amount_fn)(theta, eta, cov, &pk));
+            (pk, a0s.collect())
+        });
+        let decay_pk: &PkParams = match iov {
+            Some((occ_of, combined_for)) => {
+                decays.entry((k, occ_of(i))).or_insert_with_key(|&(_, occ)| {
+                    pk_params_at_time(model, theta, &combined_for(occ), cov, time)
+                })
+            }
+            None => pk,
+        };
+        for (init, &a0) in model.analytical_init.iter().zip(a0s.iter()) {
+            if a0 == 0.0 || !a0.is_finite() {
                 continue;
             }
-            let decay_pk = match obs_decay_pk {
-                Some(ps) => ps.get(i).unwrap_or(amount_pk),
-                None => amount_pk,
-            };
             if let Some(pred) = preds.get_mut(i) {
-                *pred += analytical_init_concentration(model.pk_model, init.cmt, a0, t, decay_pk);
+                *pred += analytical_init_concentration(
+                    model.pk_model,
+                    init.cmt,
+                    a0,
+                    t - origin,
+                    decay_pk,
+                );
             }
         }
     }
@@ -809,9 +837,13 @@ pub(crate) fn analytical_init_concentration_g<T: crate::sens::num::PkNum>(
     }
 }
 
-/// Validate that every observed CMT has an entry in the model's `ScalingSpec::PerCmt` map
-/// (or nested `OdeReadout::PerCmt`). Called once at the top of `fit()`; the error names
-/// every missing CMT. `Ok(())` for non-PerCmt scaling.
+/// Validate that every observed CMT has an entry in the model's `ScalingSpec::PerCmt` map, or
+/// in its per-CMT `y[CMT=N]` readout: an `[odes]` model's `OdeReadout::PerCmt`, or the
+/// `AnalyticReadout` of an analytical or compartment-free model (#1457). Called once at the top
+/// of `fit()`; the error names every missing CMT and opens with the block the entries are
+/// written in (`[structural_model]` on a compartment-free model, `[scaling]` otherwise), which
+/// `api::validation`'s `E_PER_CMT_SCALING` reads back as its block.
+/// `Ok(())` for non-PerCmt scaling.
 pub fn validate_per_cmt_scaling(model: &CompiledModel, subjects: &[Subject]) -> Result<(), String> {
     use std::collections::BTreeSet;
 
@@ -836,14 +868,19 @@ pub fn validate_per_cmt_scaling(model: &CompiledModel, subjects: &[Subject]) -> 
         }
     }
 
-    // Check OdeReadout::PerCmt coverage (Form C per-CMT).
-    if let Some(ref ode) = model.ode_spec {
-        if let crate::ode::OdeReadout::PerCmt(map) = &ode.readout {
+    // Check OdeReadout::PerCmt coverage (Form C per-CMT): an `[odes]` model's, and an analytical
+    // or compartment-free model's (`AnalyticReadout`, #1457), whose entries a compartment-free
+    // model writes in `[structural_model]` (#1827).
+    let readouts = (model.ode_spec.iter().map(|o| &o.readout))
+        .chain(model.analytic_readout.iter().map(|a| &a.readout));
+    for readout in readouts {
+        if let crate::ode::OdeReadout::PerCmt(map) = readout {
             let missing: Vec<usize> =
                 observed_cmts.iter().copied().filter(|c| !map.contains_key(c)).collect();
             if !missing.is_empty() {
+                let block = if model.is_algebraic() { "[structural_model]" } else { "[scaling]" };
                 return Err(format!(
-                    "[scaling]: per-CMT `y[CMT=N]` Form C is missing entries for observed CMTs {:?}. \
+                    "{block}: the per-CMT `y[CMT=N]` readout is missing entries for observed CMTs {:?}. \
                      Every observed CMT must have a `y[CMT=N]` entry.",
                     missing
                 ));
@@ -941,6 +978,18 @@ pub(crate) fn pk_only_row_occasion(subject: &Subject, m: usize) -> Option<u32> {
     subject.pk_only_occasions.get(m).copied()
 }
 
+/// The occasion label for observation `j`'s `$PK` on the IOV path, or `None` (κ = 0) when
+/// the subject stores no observation labels, as for an unlabelled dose or pk-only row (#3271).
+/// Read by the structural parameters (`fill_iov_record_params`, `fill_iov_record_table`), the
+/// adjoint recorder's records (`record_pk_inputs`) and the reported parameter columns.
+/// `predict_iov`'s `[scaling]` and readout passes reach κ = 0 separately, through
+/// `subject.occasions.is_empty()`.
+/// NONMEM has no spelling of this row (every record carries `OCC`); the data reader labels
+/// every observation or none, so only a hand-built subject reaches `None` with groups present.
+pub(crate) fn obs_row_occasion(subject: &Subject, j: usize) -> Option<u32> {
+    subject.occasions.get(j).copied()
+}
+
 /// The occasion label for dose `d`'s `$PK` on the IOV path (#2065), read by
 /// [`predict_iov`] and both `sens/` walks: the dose's own label, or `None` (κ = 0) when
 /// `dose_occasions` is short (#1153).
@@ -1030,15 +1079,14 @@ fn reset_pk_inputs(subject: &Subject) -> impl Iterator<Item = PkInputs<'_>> {
 
 /// Every dose, observation and PK-only record of `subject`, in that order, as
 /// `(occasion label, covariate snapshot, parameter time)` — the records the closed-form
-/// recorder evaluates `$PK` over. An unlabelled dose/PK-only row is `u32::MAX`, an
-/// unlabelled observation 0.
+/// recorder evaluates `$PK` over. An unlabelled row of any kind is `u32::MAX` (κ = 0).
 pub(crate) fn record_pk_inputs(
     subject: &Subject,
 ) -> Vec<(u32, &std::collections::HashMap<String, f64>, f64)> {
     let dose_occ =
         (0..subject.doses.len()).map(|k| dose_row_occasion(subject, k).unwrap_or(u32::MAX));
     let obs_occ =
-        (0..subject.obs_times.len()).map(|j| subject.occasions.get(j).copied().unwrap_or(0));
+        (0..subject.obs_times.len()).map(|j| obs_row_occasion(subject, j).unwrap_or(u32::MAX));
     let pk_only_occ = (0..subject.pk_only_times.len())
         .map(|m| pk_only_row_occasion(subject, m).unwrap_or(u32::MAX));
     dose_occ
@@ -1742,20 +1790,12 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
     };
 
     // Analytical initial amounts (#521), before scaling: `eta_bsv` drives the baseline
-    // amount, the per-occasion `obs_params` drive its decay (#521 review).
+    // amount, each observation's occasion κ its decay (#521 review), both at the lay-down
+    // record's inputs (#3304).
     if !model.analytical_init.is_empty() && model.ode_spec.is_none() {
-        // Baseline amount is seeded at the record start (internal t=0 under the
-        // subject-relative time origin), so the `TIME` built-in resolves there.
-        let amount_pk = (model.pk_param_fn)(theta, eta_bsv, &subject.covariates, 0.0);
-        add_analytical_init_with(
-            model,
-            subject,
-            theta,
-            eta_bsv,
-            &amount_pk,
-            Some(obs_params.as_slice()),
-            &mut preds,
-        );
+        let occ_of = |j: usize| obs_row_occasion(subject, j).unwrap_or(u32::MAX);
+        let iov: (&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>) = (&occ_of, &combined_for);
+        add_analytical_init_with(model, subject, theta, eta_bsv, Some(iov), &mut preds);
     }
 
     // `[scaling]` applied **per occasion** so a κ-dependent scale uses that occasion's κ.
@@ -2113,7 +2153,7 @@ pub fn analytical_state_at_times(
     pk_model: PkModel, subject: &Subject, pk_params: &PkParams, times: &[f64],
 ) -> Vec<Vec<f64>> {
     debug_assert!(
-        subject.reset_times.is_empty(),
+        !subject.has_effective_resets(),
         "analytical_state_at_times called on a subject with EVID=3/4 resets — \
          superposition is invalid across reset boundaries; the caller should \
          return empty states for analytical+reset subjects instead"
@@ -2249,10 +2289,11 @@ pub fn compute_predictions_with_states(
             // [initial_conditions] baseline (#521): superposition states don't seed it, so
             // return NaN rather than disagree with ipred (W_DERIVED_INIT_ANALYTICAL).
             vec![]
-        } else if subject.has_resets() {
+        } else if subject.has_effective_resets() {
             // Superposition is invalid across resets; return outer-empty vec so
             // compartments[i] → NaN via the .unwrap_or(&[]) fallback. Consistent
             // with the IOV convention. W_DERIVED_CMT_RESET_ANALYTICAL explains why.
+            // A first-record reset is a no-op, so superposition serves it (#3094).
             vec![]
         } else if subject.has_tv_covariates() || uses_time {
             // Superposition would use baseline pk_params while ipred honours per-event

@@ -618,56 +618,45 @@ fn vary(mut pop: Population, column: &str) -> Population {
     pop
 }
 
-/// The ODE-accumulated arm names the first time-varying input in byte order (the names
-/// come out of a `BTreeSet`), so beside a changing level index (`__level_PLACEBO`) an
-/// uppercase column is named as a covariate, with the covariate text, and a lowercase one
-/// sorts after the index, which is named as the block, with the re-key remedy (#2592).
+/// The ODE-accumulated arm names the input that reaches the hazard (#3155), not the first
+/// time-varying one in byte order: beside a changing level index (`__level_PLACEBO`, read by
+/// `CL`) an unread column is ignored whether it sorts before the index (`WT`) or after it
+/// (`wt`), and alone it is accepted (#2592 named whichever sorted first).
 ///
-/// Mutation: name every input as a block, or every one as a covariate, and one side dies.
+/// Mutation: name `tv[0]` and the `WT` cell names the covariate.
 #[test]
-fn an_ode_hazard_names_the_first_changing_input_in_byte_order() {
+fn an_ode_hazard_names_the_input_that_reaches_it_not_the_first_in_byte_order() {
     let model = parse_full_model(ODE_HAZARD_LEVEL).unwrap().model;
-    let msg = |column: &str| {
-        let pop = vary(changing_level(2.0), column);
-        let refused = crate::api::check_survival_tv_covariates(&model, &pop);
+    let level = changing_level_refusal(&model);
+    for column in ["WT", "wt"] {
+        let refused =
+            crate::api::check_survival_tv_covariates(&model, &vary(changing_level(2.0), column));
         assert_eq!(refused.len(), 1, "{refused:?}");
-        refused[0].message.clone()
-    };
-    let upper = msg("WT");
-    assert!(
-        upper.contains(
-            "but covariate `WT` is time-varying for subject `1`. Time-varying covariates on a \
-             drug-driven hazard are not yet supported (#741). Hold the covariate constant \
-             within each subject for now."
-        ) && !upper.contains("level"),
-        "{upper}"
-    );
-    let lower = msg("wt");
-    assert!(
-        lower.contains(
-            "but θ level block `PLACEBO`, whose level changes between records, is time-varying"
-        ) && lower.contains("Key `PLACEBO` on columns that are constant within the subject")
-            && !lower.contains("`wt`")
-            && !lower.contains("__level_"),
-        "{lower}"
-    );
+        assert_eq!(refused[0].message, level, "{column}");
+        let alone =
+            crate::api::check_survival_tv_covariates(&model, &vary(changing_level(1.0), column));
+        assert!(alone.is_empty(), "{column} reaches nothing: {alone:?}");
+    }
 }
 
-/// #2592: an ODE-accumulated hazard whose only time-varying input is a block's level
-/// index (keyed on `TIME`) is refused naming the block. The covariate text is pinned in
-/// `ode_accumulated_hazard_rejects_any_time_varying_covariate`.
+/// #2592: an ODE-accumulated hazard whose `CL` reads a block's level index (keyed on `TIME`)
+/// is refused naming the block, the parameter, and the re-key remedy (#3155). The covariate
+/// text is pinned in `ode_accumulated_hazard_refuses_only_a_covariate_reaching_the_hazard`.
 ///
-/// Mutation: name `tv[0]` as a covariate and the text dies.
+/// Mutation: name the input as a covariate and the text dies.
 #[test]
 fn an_ode_hazard_under_a_changing_level_is_refused_naming_the_block() {
     let model = parse_full_model(ODE_HAZARD_LEVEL).unwrap().model;
     assert_eq!(
         changing_level_refusal(&model),
         "[event_model] on CMT=2: the ODE-accumulated (joint PK-TTE) hazard is integrated with \
-         covariates frozen at their t=0 baseline, but θ level block `PLACEBO`, whose level \
-         changes between records, is time-varying for subject `1`. Time-varying covariates on \
-         a drug-driven hazard are not yet supported (#741). Key `PLACEBO` on columns that are \
-         constant within the subject, or remove the block from the model."
+         the individual parameters at their baseline covariate values, but `CL` reads θ level \
+         block `PLACEBO`, whose level changes between records, which is time-varying for \
+         subject `1`, and the [odes] RHS reads it. Time-varying covariates on the disposition \
+         a drug-driven hazard reads are not yet supported (#741): the Gaussian predictions \
+         evaluate `[individual_parameters]` at every record while the hazard pass keeps the \
+         baseline value. Key `PLACEBO` on columns that are constant within the subject, or \
+         keep the block out of the hazard's parameters."
     );
 }
 
@@ -733,8 +722,8 @@ fn ferx_check_names_a_changing_level_block_on_a_hazard() {
             "ode",
             ode,
             data(false),
-            "but θ level block `PLACEBO`, whose level changes between records, is time-varying \
-             for subject `1`.",
+            "but `CL` reads θ level block `PLACEBO`, whose level changes between records, \
+             which is time-varying for subject `1`,",
         ),
     ] {
         let mut model = tempfile::Builder::new().suffix(".ferx").tempfile().unwrap();
