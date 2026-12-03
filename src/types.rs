@@ -9042,7 +9042,7 @@ pub struct FitResult {
     pub theta_transform: Vec<ThetaTransform>,
     /// Declared lower bound of each θ, parallel to `theta` (`-inf` when
     /// unbounded). Empty when unknown (a hand-built result or older JSON).
-    /// Decides whether an additive ETA's OMEGA row may show a CV% (#3236).
+    /// Saved in `.fitrx` bundles (#3236).
     #[serde(default)]
     pub theta_lower: Vec<f64>,
     /// Per-sigma type (Proportional / Additive), parallel to `sigma`.

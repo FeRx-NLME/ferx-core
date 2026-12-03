@@ -1325,7 +1325,6 @@ pub enum ferx_core::io::output::OffDiagCorrSource
 pub ferx_core::io::output::OffDiagCorrSource::Fallback
 pub ferx_core::io::output::OffDiagCorrSource::ParamCorr
 pub struct ferx_core::io::output::EtaLinkedTheta
-pub ferx_core::io::output::EtaLinkedTheta::lower: core::option::Option<f64>
 pub ferx_core::io::output::EtaLinkedTheta::name: alloc::string::String
 pub ferx_core::io::output::EtaLinkedTheta::transform: core::option::Option<ferx_core::ThetaTransform>
 pub ferx_core::io::output::EtaLinkedTheta::value: f64
