@@ -4034,6 +4034,69 @@ pub struct EtaParamInfo {
     pub linked_theta: Option<String>,
     /// Name of the individual parameter this ETA appears in (e.g. `"CL"`).
     pub individual_param_name: String,
+    /// A non-Gaussian distribution of the ETA (#1716): a `density` on its omega line or a
+    /// shape `transform` / `[eta_shape]` on it. `None` for a Gaussian ETA, and for a fit
+    /// saved before #1716.
+    #[serde(default)]
+    pub distribution: Option<EtaDistribution>,
+}
+
+/// Which summary of an individual parameter's distribution a θ is (#2669): what its row
+/// in the parameter table says, e.g. `TVCL` is the **median** of CL under
+/// `CL = TVCL * exp(ETA_CL)` and the **mean** under `density gamma`'s `CL = TVCL * ETA_CL`.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+pub struct TypicalValue {
+    /// The θ's name.
+    pub theta: String,
+    /// The individual parameter it is the typical value of (`CL`).
+    pub parameter: String,
+    /// Which summary of that parameter's between-subject distribution it is.
+    pub statistic: TypicalStatistic,
+}
+
+/// See [`TypicalValue`].
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TypicalStatistic {
+    /// The population mean (an additive Gaussian ETA; a mean-1 positive density).
+    Mean,
+    /// The population median (`TV·exp(η)` with a symmetric η; a logit-normal fraction).
+    Median,
+    /// `exp(E[ln P])`: `TV·exp(η)` with an asymmetric, mean-0 η (`gumbel`, `gev`, `nig`).
+    GeometricMean,
+}
+
+impl TypicalStatistic {
+    /// The word printed on a θ row.
+    pub fn label(self) -> &'static str {
+        match self {
+            TypicalStatistic::Mean => "mean",
+            TypicalStatistic::Median => "median",
+            TypicalStatistic::GeometricMean => "geometric mean",
+        }
+    }
+}
+
+/// How a non-Gaussian ETA is distributed (#1716), for reporting.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+pub struct EtaDistribution {
+    /// `"density"`: the ETA follows the kind (the estimators hold its latent);
+    /// `"transform"`: η ~ N(0, ω) and the model reads `h(η)`.
+    pub form: String,
+    /// The kind's model-file name (`gamma`, `t`, `boxcox`, …); a copula ETA's own margin.
+    pub kind: String,
+    /// The θ names of its shapes (ν, μ, λ, …), in the kind's argument order.
+    pub shape_thetas: Vec<String>,
+    /// `Some((lo, hi))` for `truncated(…)`, `None` (infinite) on an open side. A bound that
+    /// is a θ holds its value at the model's initial estimates here; its name is in
+    /// [`Self::truncation_thetas`], and every reported effect reads the fitted value
+    /// (`stats::eta_density::resolve_distribution`, #2669).
+    #[serde(default)]
+    pub truncation: Option<(Option<f64>, Option<f64>)>,
+    /// The θ names of a truncation's θ-valued bounds, `(lo, hi)`; `None` on a side that is
+    /// a number or open, and for no truncation.
+    #[serde(default)]
+    pub truncation_thetas: (Option<String>, Option<String>),
 }
 
 /// PK parameter function: maps `(theta, eta, covariates, time)` -> PkParams.
@@ -5096,6 +5159,15 @@ pub struct CompiledModel {
     /// θ is `FIX`ed at 0 (the parser drops the line, as it drops a `FIX` zero
     /// `block_sigma` off-diagonal).
     pub residual_serial: Option<ResidualSerial>,
+    /// Non-Gaussian random-effect densities (#1716): each group is one Ω block whose ETAs
+    /// follow a `density KIND(…)` (`gamma`, `t(ν)`, `copula(…)`, …) instead of `N(0, Ω)`. Empty for a
+    /// Gaussian model. Every prior consumer adds
+    /// `crate::stats::eta_density::correction_g` to its Gaussian term.
+    pub eta_densities: Vec<crate::stats::eta_density::EtaDensity>,
+    /// Non-Gaussian IOV densities (#1716): each group is one Ω_IOV block whose κs follow a
+    /// `density` (κ positions `0..n_kappa`); every occasion's κ follows it. Empty for
+    /// Gaussian IOV.
+    pub kappa_densities: Vec<crate::stats::eta_density::EtaDensity>,
     pub pk_param_fn: PkParamFn,
     pub n_theta: usize,
     /// Number of between-subject variability (BSV) ETAs.
@@ -5388,6 +5460,10 @@ pub struct CompiledModel {
     /// assignment, `Custom` otherwise (or when its uses disagree). Never
     /// `LogitProbability`. Forwarded into `FitResult`.
     pub kappa_param_types: Vec<EtaParamType>,
+    /// What each IOV kappa follows when it carries a `density` (#1716), parallel to
+    /// `kappa_names`; `None` for a Gaussian κ, empty for a model with none. Forwarded into
+    /// `FitResult` for the KAPPA rows' notes.
+    pub kappa_distributions: Vec<Option<EtaDistribution>>,
     /// The sign each random effect enters its scale with (#3262), by slot: the
     /// BSV ETAs (`eta_names`), then the kappas (`kappa_names`). `Some(1)` for
     /// `exp(η)` or `TV + η`, `Some(-1)` for `exp(-η)`, `TV / exp(η)` or `TV - η`,
@@ -6710,6 +6786,12 @@ impl CompiledModel {
         self.kappa_weights.iter().any(|w| w.is_some())
     }
 
+    /// Whether any random effect follows a non-Gaussian `density` (#1716): a BSV ETA or
+    /// an IOV κ.
+    pub(crate) fn has_densities(&self) -> bool {
+        !self.eta_densities.is_empty() || !self.kappa_densities.is_empty()
+    }
+
     /// Whether the model declares more than one variability level below `ID` (#1082).
     #[inline]
     pub(crate) fn has_nested_levels(&self) -> bool {
@@ -7955,6 +8037,16 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // a prose match, so it is tested before any of them rather than just before the one
         // that happened to collide.
         (WarningSeverity::Warning, WarningCode::AbsorptionTwinDeclined)
+    } else if lower.starts_with("w_density_no_covariance") {
+        // #2669: the covariance step was skipped by design under a kink or edge density.
+        // A token arm ahead of the prose ones, whose "covariance step" arms read failure.
+        (WarningSeverity::Warning, WarningCode::CovarianceStep)
+    } else if lower.starts_with("w_density_foce_conditional")
+        || lower.starts_with("w_density_no_objective")
+    {
+        // #2669: what a density fit's objective is. Token arm ahead of the prose ones, whose
+        // "FOCE" and "objective" wording would claim them.
+        (WarningSeverity::Warning, WarningCode::OptimizerConfig)
     } else if lower.starts_with("w_tte_solve_failed") {
         // #2087: a simulated subject's ODE-accumulated event-time solve failed and the
         // subject was censored. Ahead of every prose arm for the reason the arm above gives:
@@ -8783,6 +8875,22 @@ pub struct FitResult {
     /// `saem_ofv = focei`.
     #[serde(default)]
     pub saem_objective: Option<SaemObjective>,
+    /// `ofv` (and so AIC/BIC) is the importance-sampling marginal `−2 log L`
+    /// ([`Self::importance_sampling`]) rather than the final Laplace pass of an IMP / IMPMAP
+    /// fit (#2669): a `density` kind with a kink or an edge has no valid Laplace objective.
+    #[serde(default)]
+    pub ofv_is_importance_sampling: bool,
+    /// Per θ that is an individual parameter's typical value, which summary of it the θ is
+    /// (#2669): printed on its row and written to the YAML as `typical_value_of`. Empty for
+    /// a θ that is no single parameter's typical value, and for a fit saved before it.
+    #[serde(default)]
+    pub typical_values: Vec<TypicalValue>,
+    /// Per BSV ETA with a reported distribution, the 95% interval of each of its effect's
+    /// 5th, 50th and 95th percentiles (`[[lo, hi]; 3]`), by simulation from the covariance
+    /// step's matrix (#2669): 500 asymptotic draws of the parameters, the exact
+    /// percentiles at each. Empty without a covariance matrix; `None` for a Gaussian ETA.
+    #[serde(default)]
+    pub eta_effect_quantile_ci: Vec<Option<[[f64; 2]; 3]>>,
     /// Per-iteration IMPMAP parameter trace, analogous to NONMEM `.ext` file
     /// output. `Some` when the final estimating stage was IMPMAP.
     pub impmap_trace: Option<ImpmapTrace>,
@@ -9029,6 +9137,11 @@ pub struct FitResult {
     /// SD (additive, logit) for the KAPPA rows. Empty on a hand-built result;
     /// consumers then fall back to the log-normal CV%.
     pub kappa_param_types: Vec<EtaParamType>,
+    /// What each IOV kappa follows when it carries a `density` (#1716), parallel to
+    /// `kappa_names` (`CompiledModel::kappa_distributions`): the KAPPA rows' distribution
+    /// notes. Empty on a result from before it.
+    #[serde(default)]
+    pub kappa_distributions: Vec<Option<EtaDistribution>>,
     /// The data-derived bindings the fitted model was compiled from (#1621):
     /// each θ level block's observed levels and contrast, and the covariate
     /// statistics behind symbolic `[covariate_model]` centres. Rebuilding the
@@ -10231,6 +10344,10 @@ pub struct FitOptions {
     /// the reported posterior. HMC step size / leapfrog count adapt during this
     /// phase. Default 1000.
     pub bayes_warmup: usize,
+    /// The prior on each Ω block under `method = bayes` (#1716). The inverse Wishart is the
+    /// conjugate default; Wishart and LKJ (on the correlation, with the same
+    /// inverse-gamma margins on the variances) move every block by Metropolis instead.
+    pub bayes_omega_prior: OmegaPrior,
     /// Number of post-warmup sampling sweeps retained per chain (before
     /// thinning). Default 1000.
     pub bayes_iters: usize,
@@ -10768,6 +10885,7 @@ impl Default for FitOptions {
             saem_imh_defensive: 0.05,
             saem_imh_min_obs_per_eta: 2.0,
             bayes_warmup: 1000,
+            bayes_omega_prior: OmegaPrior::InverseWishart,
             bayes_iters: 1000,
             bayes_chains: 4,
             bayes_thin: 1,
@@ -11367,8 +11485,7 @@ pub enum ViOmegaUpdate {
     Adam,
 }
 
-/// How the residual error `σ` is updated each iteration.
-/// How `σ` is updated. Adam-stepping σ is unreliable: on warfarin at `vi_lr = 0.02` it
+/// How `σ` is updated each iteration. Adam-stepping σ is unreliable: on warfarin at `vi_lr = 0.02` it
 /// lands 34% above the ML value even from the FOCEI point, 11.4 ELBO units short, while
 /// the gradient matches central differences to 1e-6. Hence the closed form, as for `Ω`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -11420,8 +11537,21 @@ pub struct SaemObjective {
     pub foce_ofv: f64,
 }
 
-/// Which marginal likelihood, if any, to evaluate at the converged VI estimate.
-/// Which marginal likelihood to evaluate at the converged VI estimate (the ELBO is a
+/// The prior on an Ω block under `method = bayes` (#1716; Pumas's `InverseWishart`,
+/// `Wishart`, `LKJ` / `LKJCholesky`). Each is centred on the declared Ω: the inverse
+/// Wishart and the Wishart have ν = n + 2 and the declared Ω as scale (Wishart: as mean).
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub enum OmegaPrior {
+    /// Conjugate inverse Wishart (the default).
+    #[default]
+    InverseWishart,
+    /// Wishart, mean the declared Ω.
+    Wishart,
+    /// LKJ(η) on the correlation, inverse-gamma on each variance.
+    Lkj { eta: f64 },
+}
+
+/// Which marginal likelihood, if any, to evaluate at the converged VI estimate (the ELBO is a
 /// bound, never written to `FitResult::ofv`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ViFinalOfv {
@@ -12114,6 +12244,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "bayes_chains",
             "bayes_thin",
             "bayes_seed",
+            "bayes_omega_prior",
         ],
         EstimationMethod::Vi => &[
             // Only for `vi_final_ofv = laplace` EBE reconvergence.

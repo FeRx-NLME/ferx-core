@@ -1120,6 +1120,16 @@ fn emit_subject_rows<R: rand::Rng>(
         kappas = kappa_draw
             .expect("simulate_inner_with_draw builds a KappaDraw per subject of a kappa model")
             .draw(&kappa_factor, normal, rng);
+        // #1716: each occasion's κ under the model's κ density groups.
+        for kap in kappas.iter_mut() {
+            crate::stats::eta_density::redraw_latents(
+                &model.kappa_densities,
+                &omega_iov.matrix,
+                &params.theta,
+                kap,
+                rng,
+            );
+        }
         pk::predict_iov(model, subject, &params.theta, &eta_slice[..model.n_eta], &kappas)
     } else {
         pk::compute_predictions_with_tv(model, subject, &params.theta, eta_slice)
@@ -1744,6 +1754,16 @@ fn simulate_inner_with_draw<R: rand::Rng>(
                     fitted,
                     omega_inv,
                     method,
+                    |eta, rng| {
+                        // #1716: a density group draws its own latent.
+                        crate::stats::eta_density::redraw_latents(
+                            &model.eta_densities,
+                            &params.omega.matrix,
+                            &params.theta,
+                            eta,
+                            rng,
+                        )
+                    },
                 );
                 for (i, subject) in population.subjects.iter().enumerate() {
                     let mut eta_slice: Vec<f64> = etas[i].iter().copied().collect();
@@ -1792,6 +1812,14 @@ fn simulate_inner_with_draw<R: rand::Rng>(
                     let z_vec = DVector::from_column_slice(&z);
                     let eta = class.eta_factor * z_vec;
                     let mut eta_slice: Vec<f64> = eta.iter().copied().collect();
+                    // #1716: a density group draws its own latent.
+                    crate::stats::eta_density::redraw_latents(
+                        &model.eta_densities,
+                        &class.params.omega.matrix,
+                        &class.params.theta,
+                        &mut eta_slice,
+                        rng,
+                    );
                     eta_slice.resize(n_eta + model.n_kappa, 0.0);
                     flip_flop.observe(model, subject, &params.theta, &eta_slice);
                     let predicted = emit_subject_rows(

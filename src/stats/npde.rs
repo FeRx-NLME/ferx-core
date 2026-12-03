@@ -476,6 +476,15 @@ fn matched_etas(
                 &fitted,
                 &params.omega.inv,
                 method,
+                |eta, rng| {
+                    crate::stats::eta_density::redraw_latents(
+                        &model.eta_densities,
+                        &params.omega.matrix,
+                        &params.theta,
+                        eta,
+                        rng,
+                    )
+                },
             )
         })
     }))
