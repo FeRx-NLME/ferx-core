@@ -205,12 +205,13 @@ pub fn fit_from_files(
     // The settings the data are read with, recorded on the fit (#1685): the model
     // file's `[data]` renames, `[covariates]` and `[data_selection]`, with the
     // caller's selection clauses merged in. The file's `[fit_options]` are ignored
-    // here by design — its `iov_column` included, so none is read — but its
-    // `[data_selection]` is not.
+    // here by design, its `iov_column` included: the occasion column read is the
+    // caller's `opts.iov_column` (#832), or none. Its `[data_selection]` is not
+    // ignored.
     let mut reader_settings = ReaderSettings::from_parsed(&parsed).with_call_selection(&opts);
     reader_settings.fallback_columns =
         covariate_columns.map(|c| c.iter().map(|s| s.to_string()).collect::<Vec<String>>());
-    reader_settings.iov_column = None;
+    reader_settings.iov_column = opts.iov_column.clone();
     // The options handed to `fit()` have to carry the merged clauses too, or
     // `CmtConsumer::DataSelectionFilter` is asked about an empty list and withholds
     // `W_CMT_DEFAULTED` on a fit that really was filtered on a compartment the reader
