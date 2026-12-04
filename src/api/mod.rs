@@ -180,8 +180,8 @@ fn note_draw_independent_run() {
 pub(crate) use simulate::obs_row_time;
 pub(crate) use simulate::{check_param_shape, ParamBlock};
 pub use simulate::{
-    simulate, simulate_with_options, simulate_with_options_diag, simulate_with_seed,
-    simulate_with_uncertainty, simulate_with_uncertainty_diag, SimulateOptions,
+    simulate, simulate_at_etas_diag, simulate_with_options, simulate_with_options_diag,
+    simulate_with_seed, simulate_with_uncertainty, simulate_with_uncertainty_diag, SimulateOptions,
     SimulateUncertaintyOptions, SimulatedParameters, SimulatedSubjectParameters, SimulationOutput,
     SimulationResult,
 };

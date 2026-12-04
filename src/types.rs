@@ -8853,6 +8853,16 @@ pub struct FitResult {
     /// per group of its own level.
     #[serde(with = "crate::serde_nalgebra::vec_vec_dvector")]
     pub ebe_kappas: Vec<Vec<DVector<f64>>>,
+    /// The occasion label each κ̂ belongs to, parallel to [`Self::ebe_kappas`]:
+    /// `ebe_kappa_occasions[i][k]` is the label (the occasion column's value, or the label
+    /// `iov_occasion` derived) of `ebe_kappas[i][k]` (#3424). The order is the fitted
+    /// subject's occasion groups: occasions with observations in first-seen order, then
+    /// dose-only, pk-only and reset occasions. A subject whose κ̂ is empty has no labels.
+    ///
+    /// Empty when `n_kappa == 0`, and for a fit read from a `.fitrx` written before the
+    /// labels were bundled. Under nested levels (#1082) a label names an occasion cell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ebe_kappa_occasions: Vec<Vec<u32>>,
     /// The level each kappa lives at, parallel to `kappa_names`, for a model with
     /// nested levels (#1082): `kappa K_ST … at STUDY` gives `"STUDY"`. Empty for every
     /// other model, including a single `level` (today's IOV), so their output is

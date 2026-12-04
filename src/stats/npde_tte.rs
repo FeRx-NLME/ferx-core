@@ -248,6 +248,7 @@ pub(crate) fn reference_counts(
             &opts,
             false,
             Some(&mut tally),
+            None,
         )?;
         degenerate.absorb(tally, done);
         for row in &out.results {

@@ -915,6 +915,11 @@ struct IovWire {
     /// outermost first. Empty, and absent from the JSON, for every other model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     levels: Vec<LevelWire>,
+    /// The occasion label of each κ̂ in `ebes_kappa.csv`, per subject, parallel to its
+    /// rows (#3424): that file's `OCC` is the κ̂'s position, not its label. Absent from a
+    /// bundle written before #3424, which then reads as no labels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ebe_kappa_occasions: Vec<Vec<u32>>,
 }
 
 /// One level's entry in [`IovWire::levels`]: the shape of its `ebes_kappa_<LEVEL>.csv`.
@@ -1757,6 +1762,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
                     kappa_names: l.kappa_names.clone(),
                 })
                 .collect(),
+            ebe_kappa_occasions: r.ebe_kappa_occasions.clone(),
         }),
         bayes: r.bayes.clone(),
         importance_sampling: r.importance_sampling.clone(),
@@ -3620,10 +3626,32 @@ fn validate_parallel_lengths(w: &FitWire) -> Result<(), FitrxError> {
     Ok(())
 }
 
+/// The bundled κ̂ labels (#3424) have the shape of the κ̂ they label: one list per subject,
+/// one label per κ̂. No labels at all is a bundle written before them.
+fn check_kappa_occasions(
+    labels: &[Vec<u32>], ebe_kappas: &[Vec<DVector<f64>>],
+) -> Result<(), FitrxError> {
+    if labels.is_empty() {
+        return Ok(());
+    }
+    let have: Vec<usize> = labels.iter().map(Vec::len).collect();
+    let want: Vec<usize> = ebe_kappas.iter().map(Vec::len).collect();
+    if have != want {
+        return Err(FitrxError::Corrupt(format!(
+            "iov.ebe_kappa_occasions has {have:?} labels per subject, but ebes_kappa.csv has \
+             {want:?} kappa rows"
+        )));
+    }
+    Ok(())
+}
+
 fn wire_to_fit_result(
     mut w: FitWire, subjects: Vec<SubjectResult>, ebe_kappas: Vec<Vec<DVector<f64>>>,
 ) -> Result<FitResult, FitrxError> {
     validate_parallel_lengths(&w)?;
+    let ebe_kappa_occasions =
+        w.iov.as_mut().map(|iov| std::mem::take(&mut iov.ebe_kappa_occasions)).unwrap_or_default();
+    check_kappa_occasions(&ebe_kappa_occasions, &ebe_kappas)?;
     let vi = w.vi.take().map(|v| v.into_result(&subjects)).transpose()?;
     let method = method_from_str(&w.method)?;
     let method_chain: Vec<EstimationMethod> =
@@ -3822,6 +3850,7 @@ fn wire_to_fit_result(
         shrinkage_kappa,
         shrinkage_kappa_by_occ,
         ebe_kappas,
+        ebe_kappa_occasions,
         kappa_levels,
         // Filled by `load_fit` from the `ebes_kappa_<LEVEL>.csv` entries.
         ebe_kappas_by_level: Vec::new(),
@@ -5093,6 +5122,52 @@ mod tests {
         assert_eq!(loaded.fit.ebe_kappas[0].len(), 2);
         assert!((loaded.fit.ebe_kappas[0][0][0] - 0.01).abs() < 1e-9);
         assert_eq!(loaded.fit.ebe_kappas[1].len(), 1);
+    }
+
+    /// #3424 T8: the κ̂ labels round-trip, out of numeric order (label ≠ position); a
+    /// bundle without them (written before #3424, or by a fit without them) reads as none.
+    #[test]
+    fn kappa_occasion_labels_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = minimal_fit_result();
+        r.omega_iov = Some(DMatrix::from_row_slice(1, 1, &[0.05]));
+        r.kappa_names = vec!["kappa_CL".into()];
+        r.kappa_fixed = vec![false];
+        r.kappa_init_as_sd = vec![false; 1];
+        r.kappa_param_types = vec![EtaParamType::LogNormal; 1];
+        r.shrinkage_kappa = vec![0.1];
+        r.ebe_kappas = vec![
+            vec![DVector::from_vec(vec![0.01]), DVector::from_vec(vec![0.02])],
+            vec![DVector::from_vec(vec![-0.01])],
+        ];
+        let p = dummy_population(&["S1", "S2"], 3);
+        r.ebe_kappa_occasions = vec![vec![3, 1], vec![7]];
+        let path = dir.path().join("labels.fitrx");
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        assert_eq!(load_fit(&path).unwrap().fit.ebe_kappa_occasions, vec![vec![3, 1], vec![7]]);
+
+        r.ebe_kappa_occasions = Vec::new();
+        let old = dir.path().join("old.fitrx");
+        save_fit(&r, &p, "src\n", &old, SaveFitOptions::default()).unwrap();
+        let loaded = load_fit(&old).unwrap();
+        assert!(loaded.fit.ebe_kappa_occasions.is_empty());
+        assert_eq!(loaded.fit.ebe_kappas.len(), 2, "the κ̂ still load without labels");
+    }
+
+    /// #3424 T8: labels whose shape is not the κ̂'s are a corrupt bundle, not a silent
+    /// mislabel; no labels at all is accepted.
+    #[test]
+    fn kappa_occasion_labels_must_match_the_kappa_shape() {
+        let k = |n: usize| vec![DVector::from_vec(vec![0.0]); n];
+        let kappas = vec![k(2), k(1)];
+        assert!(check_kappa_occasions(&[], &kappas).is_ok());
+        assert!(check_kappa_occasions(&[vec![1, 2], vec![1]], &kappas).is_ok());
+        for bad in [vec![vec![1], vec![1]], vec![vec![1, 2]], vec![vec![1, 2], vec![1], vec![]]] {
+            match check_kappa_occasions(&bad, &kappas) {
+                Err(FitrxError::Corrupt(m)) => assert!(m.contains("ebe_kappa_occasions"), "{m}"),
+                other => panic!("{bad:?}: expected Corrupt, got {other:?}"),
+            }
+        }
     }
 
     /// Doubles no six-decimal text can hold: a sum with no short decimal, a value smaller

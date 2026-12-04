@@ -717,6 +717,7 @@ pub(super) fn synthetic_fit(template: &ModelParameters) -> FitResult {
         shrinkage_kappa: vec![],
         shrinkage_kappa_by_occ: vec![],
         ebe_kappas: vec![],
+        ebe_kappa_occasions: Vec::new(),
         kappa_levels: Vec::new(),
         ebe_kappas_by_level: Vec::new(),
         saem_mu_ref_m_step_evals_saved: None,
