@@ -1146,6 +1146,11 @@ const fn graded(i: u8, j: u8) -> usize {
 /// nested dual over a recording type cannot read the value and fails the recording.
 pub(crate) fn transit_series_g<T: PkNum>(a: T, y: T) -> T {
     use crate::sens::num::NonRecRead;
+    if T::RECORDS_BRANCHES {
+        // A nested dual over the recording type: no value to read, so the recording fails
+        // (finite differences for this subject) instead of baking one in.
+        return T::from_f64(a.value_read_refused());
+    }
     let (a0, y0) = (a.plain(), y.plain());
     let ord = T::JET_ORDER.min(3);
     let p = transit_series_partials(a0, y0, ord);

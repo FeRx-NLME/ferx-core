@@ -1578,7 +1578,7 @@ fn two_cpt_transit_flip_flop_closed_form_matches_ode() {
         );
     }
     assert!(
-        pa.iter().map(|p| p.pred).fold(0.0_f64, f64::max) > 0.1,
+        pa.iter().all(|p| p.pred.is_finite()) && pa.iter().any(|p| p.pred > 0.1),
         "2-cpt flip-flop predictions must be non-zero (the closed form used to clamp to 0)"
     );
 }
@@ -1788,11 +1788,12 @@ V1 = TVF\n\n\
     );
 }
 
-/// #735 collision guard: the declined-twin flip-flop `f=V1` model reaches the *clean* twin-less
-/// flip-flop rejection (`predict()` returns an `Err` naming the "flip-flop regime"), NOT the
-/// internal "same PK slot" build panic it hit before the guard.
+/// #735 collision guard: the declined-twin flip-flop `f=V1` model predicts, NOT the internal
+/// "same PK slot" build panic it hit before the guard. It used to reach the twin-less flip-flop
+/// refusal; since #3258 the closed form serves flip-flop, so `predict()` returns its profile:
+/// `F = 0.7` times the same model without `f`.
 #[test]
-fn transit_flipflop_f_param_named_disposition_slot_predict_errs_cleanly() {
+fn transit_flipflop_f_param_named_disposition_slot_predicts_in_closed_form() {
     let src = "\
 [parameters]\n  theta TVCL(2.0, 0.001, 50.0)\n  theta TVV(4.0, 0.1, 500.0)\n  \
 theta TVNTR(3.0, 0.0, 20.0)\n  theta TVMTT(20.0, 0.05, 200.0)\n  theta TVF(0.7, 0.01, 1.0)\n  \
@@ -1803,9 +1804,12 @@ V1 = TVF\n\n\
 [error_model]\n  DV ~ proportional(PROP)\n";
     let model = parse_full_model(src).expect("parses").model;
     let pop = population(vec![bolus(0.0, 100.0)], vec![1.0, 4.0, 12.0]);
-    let err =
-        predict(&model, &pop, &model.default_params).expect_err("predict() must refuse this input");
-    assert!(err.to_string().contains("flip-flop regime"), "unexpected Err: {err}");
+    let got = predict(&model, &pop, &model.default_params).expect("predict() serves it");
+    let no_f = parse_full_model(&src.replace(", f=V1)", ")")).expect("parses").model;
+    let want = predict(&no_f, &pop, &no_f.default_params).expect("predict() serves it");
+    for (g, w) in got.iter().zip(&want) {
+        assert!(w.pred > 0.0 && (g.pred - 0.7 * w.pred).abs() <= 1e-12 * w.pred, "{g:?} vs {w:?}");
+    }
 }
 
 /// #735 shadow guard, **stray reserved-name** case (exercises the `f` arm's decline branch): an
