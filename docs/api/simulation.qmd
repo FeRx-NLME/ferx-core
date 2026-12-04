@@ -242,6 +242,55 @@ Each replicate's pool of η is drawn from a stream of its own, keyed by `seed` a
 replicate number, so the matched NPDE reference at `npde_seed = 42` pairs every subject with
 the same η in each replicate as this simulation does (#3388).
 
+## Simulating the fitted subjects at their EBEs {#simulate-at-etas}
+
+`simulate_at_etas_diag()` simulates each subject at its own random effects instead of a
+draw from Ω: the fitted individual under the fitted data, or under a new design (a new
+regimen, a dense time grid).
+
+```rust
+pub fn simulate_at_etas_diag(
+    model: &CompiledModel,
+    population: &Population,
+    params: &ModelParameters,
+    etas: &SuppliedEtas,
+    n_sim: usize,
+    opts: &SimulateOptions,
+) -> Result<SimulationOutput, EngineError>
+```
+
+```rust
+let params = fitted_params_from_result(&fit, &model)?;
+let etas = SuppliedEtas::from_fit(&fit, &model)?; // η̂, and κ̂ by occasion label
+let opts = SimulateOptions {
+    seed: Some(1),
+    iov_occasion: fit.iov_occasion.clone(), // the fit's own occasion rule
+    ..Default::default()
+};
+let out = simulate_at_etas_diag(&model, &population, &params, &etas, 1, &opts)?;
+```
+
+- **IPRED is the individual prediction.** `SimulationResult::ipred` carries no residual
+  error; `DV` adds it. Simulated on the fitted data, each subject's `ipred` at its
+  observation times equals the fit's sdtab `IPRED`, bit for bit.
+- **κ is keyed by occasion label, never by position.** An occasion whose label carries a
+  κ̂ is simulated at it. An occasion the fit did not see (a new label) draws its κ from
+  Ω_IOV, as `simulate()` draws every κ: a new occasion of the same patient. The drawn κ
+  shows in `SimulationOutput::parameters` ([Drawn parameters](#drawn-parameters)).
+  `SuppliedEtas::with_kappas` supplies κ from your own table (`ID, OCC, κ…`); with no κ
+  at all, every occasion draws.
+- **η̂ is treated as exact.** That is optimistic for a subject with few observations
+  (high shrinkage).
+- **Same seed, different stream.** A supplied subject draws no η normals, so its
+  residual draws are not those of `simulate_with_options()` at the same seed.
+
+Refused with `E_SUPPLIED_ETAS`: `match_method` (it reassigns *drawn* η); a `[mixture]`
+model; η or κ names that are not the model's; a population subject without an η row, or,
+when κ are supplied, without κ (a fit leaves none for a subject whose inner solve failed);
+κ̂ from a `.fitrx` written before their occasion labels were bundled (#3424; refit, or use
+`with_kappas`); supplied κ on a model with nested levels. An adaptive run given the same
+`SuppliedEtas` reads only the η and still draws κ.
+
 ## `predict()`
 
 Population predictions without random effects (eta = 0). No simulation noise is added.

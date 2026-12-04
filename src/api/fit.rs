@@ -1688,6 +1688,30 @@ fn saem_reported_objective(
 /// One fit of `population`, the records the estimators score (`scored_population`, #2778).
 /// `all_records` is the same population with every record, for the data warnings and the
 /// `[derived]` outputs, whose grids run past the last observation.
+/// The occasion label of each κ̂ in `kappas` (#3424), parallel to it: each fitted
+/// subject's `iov_occasion_groups` labels, the order every estimator sizes its κ̂ by. A
+/// subject with no κ̂ (its inner solve failed) gets none; a model without κ gives no labels.
+fn kappa_occasion_labels(
+    model: &CompiledModel, population: &Population, kappas: &[Vec<DVector<f64>>],
+) -> Vec<Vec<u32>> {
+    if model.n_kappa == 0 {
+        return Vec::new();
+    }
+    population
+        .subjects
+        .iter()
+        .zip(kappas)
+        .map(|(s, k)| {
+            if k.is_empty() {
+                return Vec::new();
+            }
+            let labels = crate::stats::likelihood::iov_group_labels(s);
+            debug_assert_eq!(labels.len(), k.len(), "κ̂ are sized by iov_occasion_groups");
+            labels
+        })
+        .collect()
+}
+
 fn fit_inner(
     model: &CompiledModel, population: &Population, all_records: &Population,
     init_params: &ModelParameters, options: &FitOptions,
@@ -3850,6 +3874,7 @@ fn fit_inner(
         shrinkage_kappa,
         shrinkage_kappa_by_occ,
         ebe_kappas: result.kappas.clone(),
+        ebe_kappa_occasions: kappa_occasion_labels(model, population, &result.kappas),
         kappa_levels: nested_kappa.as_ref().map_or_else(Vec::new, |f| f.kappa_levels.clone()),
         ebe_kappas_by_level: nested_kappa.map_or_else(Vec::new, |f| f.by_level),
         saem_mu_ref_m_step_evals_saved: result.saem_mu_ref_m_step_evals_saved,

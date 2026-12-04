@@ -535,3 +535,140 @@ fn unmatched_list_is_capped_at_ten() {
          draw theirs from Ω"
     );
 }
+
+// ── #3424 T7: supplied κ (`with_kappas`, `from_fit`) and the by-label resolver ──────────
+
+fn kappa_names() -> Vec<String> {
+    vec!["KAPPA_CL".to_string()]
+}
+
+/// `with_kappas` refuses each malformed table, by its full text. Regressions: delete any
+/// one check → its row is accepted.
+#[test]
+fn with_kappas_refusals_carry_their_code_and_text() {
+    let base = || etas(&[("1", 0.0)]);
+    let code = "E_SUPPLIED_ETAS".to_string();
+    let cases: [(Vec<&str>, Vec<u32>, Vec<Vec<f64>>, &str); 5] = [
+        (
+            vec!["1", "1"],
+            vec![1],
+            vec![vec![0.1], vec![0.2]],
+            "2 subject ID(s), 1 occasion(s) and 2 row(s) of κ; give one of each per row",
+        ),
+        (
+            vec!["1"],
+            vec![1],
+            vec![vec![0.1], vec![0.2]],
+            "1 subject ID(s), 1 occasion(s) and 2 row(s) of κ; give one of each per row",
+        ),
+        (
+            vec!["1"],
+            vec![2],
+            vec![vec![0.1, 0.2]],
+            "subject '1' occasion 2 has 2 κ but 1 are named; a row gives every κ",
+        ),
+        (
+            vec!["1"],
+            vec![2],
+            vec![vec![f64::INFINITY]],
+            "subject '1' occasion 2 has a non-finite KAPPA_CL = inf",
+        ),
+        (
+            vec!["1", "1"],
+            vec![3, 3],
+            vec![vec![0.1], vec![0.2]],
+            "subject '1' occasion 3 appears more than once",
+        ),
+    ];
+    for (ids, occ, rows, text) in cases {
+        let ids = ids.into_iter().map(String::from).collect();
+        assert_eq!(
+            refusal(base().with_kappas(ids, occ, kappa_names(), rows)),
+            (code.clone(), text.to_string())
+        );
+    }
+    // Nearest accepted: the same occasion for two subjects, two occasions for one.
+    let ok = base().with_kappas(
+        vec!["1".into(), "2".into(), "1".into()],
+        vec![3, 3, 4],
+        kappa_names(),
+        vec![vec![0.1], vec![0.2], vec![0.3]],
+    );
+    assert!(ok.is_ok(), "{ok:?}");
+}
+
+/// A subject of `ODE_IOV_ETA_UNREAD` whose observed occasions are 5 then 3, with a
+/// dose-only occasion 8: its groups are [5, 3, 8].
+fn three_occasion_subject(id: &str) -> Subject {
+    let mut s = subject(id);
+    s.occasions = vec![5, 5, 3, 3];
+    s.dose_occasions = vec![8, 3];
+    s
+}
+
+/// The resolver keys κ by label, never by position: rows given out of group order land
+/// on their labels, and a label without a row draws (`None`). Regression: index the
+/// supplied rows by position → the first group (label 5) takes label 3's κ.
+#[test]
+fn supplied_kappa_is_matched_to_each_group_by_label() {
+    let model = parse_model_string(ODE_IOV_ETA_UNREAD).expect("parse");
+    let mut pop = population(&["1"]);
+    pop.subjects[0] = three_occasion_subject("1");
+    let e = SuppliedEtas::from_table(vec!["1".into()], vec!["ETA_V".into()], vec![vec![0.0]])
+        .unwrap()
+        .with_kappas(
+            vec!["1".into(), "1".into()],
+            vec![3, 5],
+            kappa_names(),
+            vec![vec![0.3], vec![0.5]],
+        )
+        .unwrap();
+    let resolved = super::adaptive_inputs::resolve_for_simulate(&model, &pop, &e).unwrap();
+    assert_eq!(resolved[0].kappas, Some(vec![Some(vec![0.5]), Some(vec![0.3]), None]));
+    // No κ supplied: every group draws.
+    let eta_only =
+        SuppliedEtas::from_table(vec!["1".into()], vec!["ETA_V".into()], vec![vec![0.0]]);
+    let resolved = super::adaptive_inputs::resolve_for_simulate(&model, &pop, &eta_only.unwrap());
+    assert_eq!(resolved.unwrap()[0].kappas, None);
+}
+
+/// `from_fit` on an IOV fit carries each κ̂ under its label: the same as the table form.
+/// Regressions: drop the κ̂ from `from_fit` → no κ; zip the κ̂ with positions instead of
+/// `ebe_kappa_occasions` → other labels.
+#[test]
+fn from_fit_carries_each_kappa_hat_under_its_label() {
+    let model = parse_model_string(ODE_IOV_ETA_UNREAD).expect("parse");
+    let mut fit = crate::types::test_helpers::minimal_fit_result();
+    fit.eta_names = vec!["ETA_V".into()];
+    for (s, eta) in fit.subjects.iter_mut().zip([0.1, -0.2]) {
+        s.eta = nalgebra::DVector::from_vec(vec![eta]);
+    }
+    fit.kappa_names = kappa_names();
+    let k = |v: f64| nalgebra::DVector::from_vec(vec![v]);
+    fit.ebe_kappas = vec![vec![k(0.5), k(0.3), k(0.8)], vec![k(-0.4)]];
+    fit.ebe_kappa_occasions = vec![vec![5, 3, 8], vec![2]];
+    let want = SuppliedEtas::from_table(
+        vec!["S1".into(), "S2".into()],
+        vec!["ETA_V".into()],
+        vec![vec![0.1], vec![-0.2]],
+    )
+    .unwrap()
+    .with_kappas(
+        vec!["S1".into(), "S1".into(), "S1".into(), "S2".into()],
+        vec![5, 3, 8, 2],
+        kappa_names(),
+        vec![vec![0.5], vec![0.3], vec![0.8], vec![-0.4]],
+    )
+    .unwrap();
+    assert_eq!(SuppliedEtas::from_fit(&fit, &model).unwrap(), want);
+    // A model without κ: the η alone, as before #3424.
+    fit.kappa_names.clear();
+    fit.ebe_kappas = vec![Vec::new(), Vec::new()];
+    fit.ebe_kappa_occasions.clear();
+    let eta_only = SuppliedEtas::from_table(
+        vec!["S1".into(), "S2".into()],
+        vec!["ETA_V".into()],
+        vec![vec![0.1], vec![-0.2]],
+    );
+    assert_eq!(SuppliedEtas::from_fit(&fit, &model).unwrap(), eta_only.unwrap());
+}

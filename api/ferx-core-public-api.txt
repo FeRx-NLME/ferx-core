@@ -327,6 +327,7 @@ pub fn ferx_core::SuppliedEtas::from_table(ids: alloc::vec::Vec<alloc::string::S
 pub fn ferx_core::SuppliedEtas::get(&self, id: &str) -> core::option::Option<&[f64]>
 pub fn ferx_core::SuppliedEtas::ids(&self) -> &[alloc::string::String]
 pub fn ferx_core::SuppliedEtas::names(&self) -> &[alloc::string::String]
+pub fn ferx_core::SuppliedEtas::with_kappas(self, ids: alloc::vec::Vec<alloc::string::String>, occasions: alloc::vec::Vec<u32>, names: alloc::vec::Vec<alloc::string::String>, rows: alloc::vec::Vec<alloc::vec::Vec<f64>>) -> core::result::Result<Self, ferx_core::diagnostics::EngineError>
 #[non_exhaustive] pub struct ferx_core::api::SurvivalPredictionOutput
 pub ferx_core::api::SurvivalPredictionOutput::results: alloc::vec::Vec<ferx_core::SurvivalPredictionResult>
 pub ferx_core::api::SurvivalPredictionOutput::warnings: alloc::vec::Vec<alloc::string::String>
@@ -450,6 +451,7 @@ pub fn ferx_core::api::simulate_adaptive<F, C>(model: &ferx_core::CompiledModel,
 pub fn ferx_core::api::simulate_adaptive_from_spec(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, spec: &ferx_core::sim::adaptive::AdaptiveDosingSpec, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::api::simulate_adaptive_from_spec_with_inputs(model: &ferx_core::CompiledModel, population: &ferx_core::Population, inputs: &ferx_core::AdaptiveInputs<'_>, n_sim: usize, spec: &ferx_core::sim::adaptive::AdaptiveDosingSpec, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::api::simulate_adaptive_with_inputs<F, C>(model: &ferx_core::CompiledModel, population: &ferx_core::Population, inputs: &ferx_core::AdaptiveInputs<'_>, n_sim: usize, make_controller: F, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_core::diagnostics::EngineError> where F: core::ops::function::Fn() -> C, C: core::ops::function::FnMut(&ferx_core::sim::adaptive::ControllerCtx<'_>) -> alloc::vec::Vec<ferx_core::sim::adaptive::DoseAction>
+pub fn ferx_core::api::simulate_at_etas_diag(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, etas: &ferx_core::SuppliedEtas, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<ferx_core::SimulationOutput, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::api::simulate_with_options(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<alloc::vec::Vec<ferx_core::SimulationResult>, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::api::simulate_with_options_diag(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<ferx_core::SimulationOutput, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::api::simulate_with_seed(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, seed: u64) -> core::result::Result<alloc::vec::Vec<ferx_core::SimulationResult>, ferx_core::diagnostics::EngineError>
@@ -3751,6 +3753,7 @@ pub ferx_core::types::FitResult::data_hash: core::option::Option<alloc::string::
 pub ferx_core::types::FitResult::data_path: core::option::Option<alloc::string::String>
 pub ferx_core::types::FitResult::dw_statistic: f64
 pub ferx_core::types::FitResult::ebe_convergence_warnings: u32
+pub ferx_core::types::FitResult::ebe_kappa_occasions: alloc::vec::Vec<alloc::vec::Vec<u32>>
 pub ferx_core::types::FitResult::ebe_kappas: alloc::vec::Vec<alloc::vec::Vec<nalgebra::base::alias::DVector<f64>>>
 pub ferx_core::types::FitResult::ebe_kappas_by_level: alloc::vec::Vec<ferx_core::LevelKappaEbes>
 pub ferx_core::types::FitResult::environment: ferx_core::environment::EnvironmentInfo
@@ -5666,6 +5669,7 @@ pub ferx_core::FitResult::data_hash: core::option::Option<alloc::string::String>
 pub ferx_core::FitResult::data_path: core::option::Option<alloc::string::String>
 pub ferx_core::FitResult::dw_statistic: f64
 pub ferx_core::FitResult::ebe_convergence_warnings: u32
+pub ferx_core::FitResult::ebe_kappa_occasions: alloc::vec::Vec<alloc::vec::Vec<u32>>
 pub ferx_core::FitResult::ebe_kappas: alloc::vec::Vec<alloc::vec::Vec<nalgebra::base::alias::DVector<f64>>>
 pub ferx_core::FitResult::ebe_kappas_by_level: alloc::vec::Vec<ferx_core::LevelKappaEbes>
 pub ferx_core::FitResult::environment: ferx_core::environment::EnvironmentInfo
@@ -6354,6 +6358,7 @@ pub fn ferx_core::SuppliedEtas::from_table(ids: alloc::vec::Vec<alloc::string::S
 pub fn ferx_core::SuppliedEtas::get(&self, id: &str) -> core::option::Option<&[f64]>
 pub fn ferx_core::SuppliedEtas::ids(&self) -> &[alloc::string::String]
 pub fn ferx_core::SuppliedEtas::names(&self) -> &[alloc::string::String]
+pub fn ferx_core::SuppliedEtas::with_kappas(self, ids: alloc::vec::Vec<alloc::string::String>, occasions: alloc::vec::Vec<u32>, names: alloc::vec::Vec<alloc::string::String>, rows: alloc::vec::Vec<alloc::vec::Vec<f64>>) -> core::result::Result<Self, ferx_core::diagnostics::EngineError>
 #[non_exhaustive] pub struct ferx_core::SurvivalPredictionOutput
 pub ferx_core::SurvivalPredictionOutput::results: alloc::vec::Vec<ferx_core::SurvivalPredictionResult>
 pub ferx_core::SurvivalPredictionOutput::warnings: alloc::vec::Vec<alloc::string::String>
@@ -6545,6 +6550,7 @@ pub fn ferx_core::simulate_adaptive<F, C>(model: &ferx_core::CompiledModel, popu
 pub fn ferx_core::simulate_adaptive_from_spec(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, spec: &ferx_core::sim::adaptive::AdaptiveDosingSpec, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::simulate_adaptive_from_spec_with_inputs(model: &ferx_core::CompiledModel, population: &ferx_core::Population, inputs: &ferx_core::AdaptiveInputs<'_>, n_sim: usize, spec: &ferx_core::sim::adaptive::AdaptiveDosingSpec, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::simulate_adaptive_with_inputs<F, C>(model: &ferx_core::CompiledModel, population: &ferx_core::Population, inputs: &ferx_core::AdaptiveInputs<'_>, n_sim: usize, make_controller: F, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_core::diagnostics::EngineError> where F: core::ops::function::Fn() -> C, C: core::ops::function::FnMut(&ferx_core::sim::adaptive::ControllerCtx<'_>) -> alloc::vec::Vec<ferx_core::sim::adaptive::DoseAction>
+pub fn ferx_core::simulate_at_etas_diag(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, etas: &ferx_core::SuppliedEtas, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<ferx_core::SimulationOutput, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::simulate_with_options(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<alloc::vec::Vec<ferx_core::SimulationResult>, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::simulate_with_options_diag(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<ferx_core::SimulationOutput, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::simulate_with_seed(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, seed: u64) -> core::result::Result<alloc::vec::Vec<ferx_core::SimulationResult>, ferx_core::diagnostics::EngineError>

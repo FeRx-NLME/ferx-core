@@ -24,12 +24,40 @@ use std::collections::HashMap;
 /// A row gives every η of the model, in the model's order. There is no partial row:
 /// under a block Ω the missing η would need a draw conditional on the given ones,
 /// and a marginal draw would be silently wrong.
+///
+/// It may also carry each subject's inter-occasion effects (κ), keyed by occasion label
+/// ([`SuppliedEtas::with_kappas`], or [`SuppliedEtas::from_fit`] on an IOV fit). Only
+/// [`simulate_at_etas_diag`](crate::simulate_at_etas_diag) reads them; an adaptive run
+/// draws κ.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SuppliedEtas {
     ids: Vec<String>,
     names: Vec<String>,
     rows: Vec<Vec<f64>>,
     index: HashMap<String, usize>,
+    kappas: Option<SuppliedKappas>,
+}
+
+/// The κ a [`SuppliedEtas`] carries (#3424).
+#[derive(Debug, Clone, PartialEq)]
+enum SuppliedKappas {
+    /// From a fit whose κ̂ carry no occasion labels (a `.fitrx` written before #3424):
+    /// which occasion each κ̂ belongs to is unknown, so a simulation refuses them.
+    Unlabelled,
+    /// Each subject's κ per occasion label, the κ named `names`. A subject with an empty
+    /// list (a fit's subject whose inner solve failed) has none.
+    Labelled { names: Vec<String>, by_id: HashMap<String, Vec<(u32, Vec<f64>)>> },
+}
+
+/// One population subject's supplied random effects for `simulate_at_etas_diag` (#3424).
+#[derive(Debug, Clone)]
+pub(crate) struct SuppliedSubject {
+    /// Every η of the model, in the model's order.
+    pub(crate) eta: Vec<f64>,
+    /// The κ of each of the subject's occasion groups (`iov_group_labels` order): the
+    /// supplied κ of that label, or `None` to draw it. `None` overall: no κ supplied, so
+    /// every group draws.
+    pub(crate) kappas: Option<Vec<Option<Vec<f64>>>>,
 }
 
 /// What an adaptive run does with a simulated subject whose ID the
@@ -244,6 +272,9 @@ pub(crate) enum SuppliedEtasEntry {
     /// subject's η, so an unmatched subject is always refused.
     #[cfg(feature = "survival")]
     PredictSurvival,
+    /// `simulate_at_etas_diag` (#3424): it has no policy for an unmatched subject, so one
+    /// is always refused.
+    Simulate,
 }
 
 /// Each population subject's supplied η, in population order (`None`: not supplied,
@@ -271,6 +302,13 @@ pub(crate) fn resolve_supplied_etas(
                 "supplied η are not supported on a [mixture] model: each subject's η was \
                  estimated under its own mixture class, and `predict_survival_at_etas_diag` \
                  has no class to evaluate it under"
+                    .to_string()
+            }
+            SuppliedEtasEntry::Simulate => {
+                "supplied η are not supported on a [mixture] model: each subject's η was \
+                 estimated under its own mixture class, and `simulate_at_etas_diag` draws each \
+                 subject's class from the mixing probabilities, so the η could be simulated \
+                 under another class"
                     .to_string()
             }
         }));
@@ -313,9 +351,90 @@ pub(crate) fn resolve_supplied_etas(
                 missing.len(),
                 list_ids(&missing)
             ),
+            SuppliedEtasEntry::Simulate => format!(
+                "{} subject(s) in the population have no supplied η: {}. Supply their η, or \
+                 drop them from the population",
+                missing.len(),
+                list_ids(&missing)
+            ),
         }));
     }
     Ok(resolved)
+}
+
+/// Each population subject's supplied η and κ for `simulate_at_etas_diag` (#3424), in
+/// population order. Every subject needs an η row ([`resolve_supplied_etas`]). Supplied κ
+/// are matched to each subject's occasion groups **by label**: a group whose label carries
+/// a κ is simulated at it, any other group draws its κ, as a new occasion of the same
+/// patient. Refuses supplied κ on a nested-level model, κ names that are not the model's,
+/// a fit's κ̂ without labels, and a subject with no κ at all.
+///
+/// `population` is the one simulated, its occasions already derived
+/// (`with_derived_occasions`), so the labels matched are the ones the κ draw groups by.
+pub(crate) fn resolve_for_simulate(
+    model: &CompiledModel, population: &Population, etas: &SuppliedEtas,
+) -> Result<Vec<SuppliedSubject>, EngineError> {
+    let resolved = resolve_supplied_etas(model, population, etas, SuppliedEtasEntry::Simulate)?;
+    let by_id = match &etas.kappas {
+        None => None,
+        Some(_) if model.has_nested_levels() => {
+            return Err(refusal(
+                "supplied κ are not supported on a model with nested levels yet: each level \
+                 cell is keyed by several labels, not one occasion label. Supply the η alone, \
+                 so every κ is drawn"
+                    .to_string(),
+            ));
+        }
+        Some(SuppliedKappas::Unlabelled) => {
+            return Err(refusal(
+                "the fit's κ̂ carry no occasion labels (a .fitrx written before they were \
+                 bundled), so which occasion each belongs to is unknown. Refit, or supply κ \
+                 with `SuppliedEtas::with_kappas`"
+                    .to_string(),
+            ));
+        }
+        Some(SuppliedKappas::Labelled { names, by_id }) => {
+            if *names != model.kappa_names {
+                return Err(refusal(format!(
+                    "the supplied κ are named [{}] but the model's are [{}]; supply every κ of \
+                     the model, in the model's order",
+                    names.join(", "),
+                    model.kappa_names.join(", ")
+                )));
+            }
+            let missing: Vec<&str> = population
+                .subjects
+                .iter()
+                .filter(|s| by_id.get(&s.id).is_none_or(Vec::is_empty))
+                .map(|s| s.id.as_str())
+                .collect();
+            if !missing.is_empty() {
+                return Err(refusal(format!(
+                    "{} subject(s) in the population have no supplied κ: {}. A fit leaves none \
+                     for a subject whose inner solve failed. Refit, supply their κ, or drop \
+                     them from the population",
+                    missing.len(),
+                    list_ids(&missing)
+                )));
+            }
+            Some(by_id)
+        }
+    };
+    Ok(population
+        .subjects
+        .iter()
+        .zip(resolved)
+        .map(|(s, eta)| SuppliedSubject {
+            eta: eta.expect("resolve_supplied_etas refuses an unmatched subject for Simulate"),
+            kappas: by_id.map(|by_id| {
+                let given = &by_id[&s.id];
+                crate::stats::likelihood::iov_group_labels(s)
+                    .into_iter()
+                    .map(|occ| given.iter().find(|(o, _)| *o == occ).map(|(_, k)| k.clone()))
+                    .collect()
+            }),
+        })
+        .collect())
 }
 
 impl SuppliedEtas {
@@ -356,7 +475,59 @@ impl SuppliedEtas {
                 return Err(refusal(format!("subject ID '{id}' appears more than once")));
             }
         }
-        Ok(Self { ids, names, rows, index })
+        Ok(Self { ids, names, rows, index, kappas: None })
+    }
+
+    /// Each subject's κ per occasion, one row per `(id, occasion label)` (#3424): `rows[r]`
+    /// is subject `ids[r]`'s κ at occasion `occasions[r]`, in the order of `names`, which
+    /// must be the model's κ names in the model's order (checked when the run starts).
+    /// The label is the occasion column's value, or the label `iov_occasion` derives.
+    /// Replaces any κ already carried.
+    ///
+    /// [`simulate_at_etas_diag`](crate::simulate_at_etas_diag) simulates each occasion
+    /// with a row at that κ and draws the κ of any other occasion. Every simulated subject
+    /// needs at least one row.
+    ///
+    /// # Errors
+    ///
+    /// `E_SUPPLIED_ETAS` when `ids`, `occasions` and `rows` differ in length, a row's
+    /// length is not the number of `names`, an `(id, occasion)` repeats, or a value is not
+    /// finite.
+    pub fn with_kappas(
+        mut self, ids: Vec<String>, occasions: Vec<u32>, names: Vec<String>, rows: Vec<Vec<f64>>,
+    ) -> Result<Self, EngineError> {
+        if ids.len() != occasions.len() || ids.len() != rows.len() {
+            return Err(refusal(format!(
+                "{} subject ID(s), {} occasion(s) and {} row(s) of κ; give one of each per row",
+                ids.len(),
+                occasions.len(),
+                rows.len()
+            )));
+        }
+        let mut by_id: HashMap<String, Vec<(u32, Vec<f64>)>> = HashMap::new();
+        for ((id, occ), row) in ids.into_iter().zip(occasions).zip(rows) {
+            if row.len() != names.len() {
+                return Err(refusal(format!(
+                    "subject '{id}' occasion {occ} has {} κ but {} are named; a row gives every κ",
+                    row.len(),
+                    names.len()
+                )));
+            }
+            if let Some(k) = row.iter().position(|v| !v.is_finite()) {
+                return Err(refusal(format!(
+                    "subject '{id}' occasion {occ} has a non-finite {} = {}",
+                    names[k], row[k]
+                )));
+            }
+            if by_id.get(&id).is_some_and(|g| g.iter().any(|(o, _)| *o == occ)) {
+                return Err(refusal(format!(
+                    "subject '{id}' occasion {occ} appears more than once"
+                )));
+            }
+            by_id.entry(id).or_default().push((occ, row));
+        }
+        self.kappas = Some(SuppliedKappas::Labelled { names, by_id });
+        Ok(self)
     }
 
     /// A fit's empirical Bayes estimates (`fit.subjects[i].eta`), one row per fitted
@@ -364,6 +535,10 @@ impl SuppliedEtas {
     ///
     /// The η are the fit's point estimates: a supplied η̂ is treated as exact, which
     /// is optimistic for a subject with few observations (high shrinkage).
+    ///
+    /// On an IOV fit it also carries each subject's κ̂, keyed by the occasion label
+    /// [`FitResult::ebe_kappa_occasions`] gives it (#3424). A fit without those labels (a
+    /// `.fitrx` written before them) carries κ̂ that `simulate_at_etas_diag` refuses.
     ///
     /// # Errors
     ///
@@ -378,11 +553,33 @@ impl SuppliedEtas {
                 model.eta_names.join(", ")
             )));
         }
-        Self::from_table(
+        let mut etas = Self::from_table(
             fit.subjects.iter().map(|s| s.id.clone()).collect(),
             fit.eta_names.clone(),
             fit.subjects.iter().map(|s| s.eta.iter().copied().collect()).collect(),
-        )
+        )?;
+        if !fit.kappa_names.is_empty() {
+            etas.kappas = Some(if fit.ebe_kappa_occasions.is_empty() {
+                SuppliedKappas::Unlabelled
+            } else {
+                let by_id = fit
+                    .subjects
+                    .iter()
+                    .zip(&fit.ebe_kappas)
+                    .zip(&fit.ebe_kappa_occasions)
+                    .map(|((s, kappas), labels)| {
+                        let given = labels
+                            .iter()
+                            .zip(kappas)
+                            .map(|(&occ, k)| (occ, k.iter().copied().collect()))
+                            .collect();
+                        (s.id.clone(), given)
+                    })
+                    .collect();
+                SuppliedKappas::Labelled { names: fit.kappa_names.clone(), by_id }
+            });
+        }
+        Ok(etas)
     }
 
     /// The subject IDs, in the order given.
