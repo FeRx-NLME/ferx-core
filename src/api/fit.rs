@@ -3118,7 +3118,7 @@ fn fit_inner(
     // A non-finite value (a VI fit with no objective, a record-free BIC) is `None` too: one
     // way to say "no information criterion", and a `.fitrx` round trip that is lossless.
     let aic = ic_ofv.map(|o| o + 2.0 * n_params as f64).filter(|v| v.is_finite());
-    // BIC = OFV + k·ln(n), n every scored record (Gaussian and non-Gaussian), so an
+    // BIC = ofv_data + k·ln(n), n every scored record (Gaussian and non-Gaussian), so an
     // endpoint-only fit's BIC is finite.
     let bic = ic_ofv
         .filter(|_| n_obs > 0)
