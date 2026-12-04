@@ -168,14 +168,15 @@ impl<T: PkNum> TiltedAbsorption<T> for TransitAbsorption<T> {
         let ktr = self.ktr();
         // Enforce the domain at the point of violation: above the abscissa the base
         // KTR/(KTR−k) goes negative and `.pow` of a non-integer exponent is NaN,
-        // which would otherwise propagate silently into the likelihood. The analytic
-        // dispatch guards `ke < KTR` upstream (routing to the ODE path otherwise), so
-        // this never fires on a valid call — it catches a guard regression in tests.
+        // which would otherwise propagate silently into the likelihood. The product
+        // arm is taken only below `KTR·(1 − δ)` (`series_arm`; the series serves the
+        // rest, #3258), so this never fires on a valid call — it catches a regression
+        // of that gate in tests.
         // A debug check on values: skipped on a dependent recorded value (nothing to check
         // there that a guard would not over-constrain).
         debug_assert!(
             k.nonrec_val().zip(ktr.nonrec_val()).is_none_or(|(a, b)| a < b),
-            "transit MGF diverges for k ≥ KTR; caller must guard ke < KTR"
+            "transit MGF diverges for k ≥ KTR; only the series arm may serve k near or past KTR"
         );
         (ktr / (ktr - k)).pow(self.n + T::from_f64(1.0))
     }

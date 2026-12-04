@@ -1152,6 +1152,8 @@ pub(crate) fn transit_series_g<T: PkNum>(a: T, y: T) -> T {
         return T::from_f64(a.value_read_refused());
     }
     let (a0, y0) = (a.plain(), y.plain());
+    // The partials go to third order; a jet type of a higher order would get zero jets past it.
+    debug_assert!(T::JET_ORDER <= 3, "transit_series lifts partials to third order only");
     let ord = T::JET_ORDER.min(3);
     let p = transit_series_partials(a0, y0, ord);
     let c = |i: u8, j: u8| T::from_f64(p[graded(i, j)]);
@@ -2913,7 +2915,7 @@ mod tests {
         assert!(transit_series_partial(0.0, 1.0, 0, 0).is_nan(), "a ≤ 0 is outside the domain");
     }
 
-    /// G6 (#3258): from `y = 40 + a` up the series is the large-`y` expansion, never the Poisson
+    /// G6 (#3258): from `y = 50 + a` up the series is the large-`y` expansion, never the Poisson
     /// sum, whose `O(√y)` terms made one Laplace evaluation slower than the ODE twin it replaced
     /// (thousands of terms per call at the `y ~ 1e4` an inner screen's extreme η reaches). Below
     /// the seam the Poisson sum serves. The two agree at the seam (both sides of it are in the
