@@ -176,7 +176,11 @@ fn unknown_block_also_fails_the_parser_directly() {
         Err(e) => e,
         Ok(_) => panic!("unknown block must fail the parse"),
     };
-    assert!(err.starts_with("Unknown block `[scalings]`"), "{err}");
+    // The direct parse names the file it cannot parse, as `ModelSource` does
+    // (#3227), with the parser's own message after it.
+    let want =
+        format!("error parsing the model file {}: Unknown block `[scalings]`", model.display());
+    assert!(err.starts_with(&want), "{err}");
     assert!(err.contains("did you mean `[scaling]`"), "{err}");
     let _ = std::fs::remove_file(&model);
 }
