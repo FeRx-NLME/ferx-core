@@ -1648,14 +1648,10 @@ fn saem_reported_objective(
             let mut o = opts.clone();
             o.method = EstimationMethod::Laplace;
             o.methods = Vec::new();
-            // A SAEM fit's quadrature readout keeps the SAEM stage's flag: `interaction` is a
-            // `method = laplace` key (#3156), not this readout's.
-            o.interaction = crate::types::interaction_for(
-                EstimationMethod::Laplace,
-                opts.interaction,
-                opts.interaction,
-            );
-            o.laplace_interaction = o.interaction;
+            // The conditional quadrature whatever SAEM's flag: `interaction = false` is a
+            // `method = laplace` key (#3156), not this readout's, so a non-interaction SAEM fit
+            // keeps its conditional EBEs and integrand.
+            o.laplace_interaction = true;
             o.n_agq = n_nodes;
             o.inner_tol = o.inner_tol.min(1e-8);
             let warm =
@@ -2174,6 +2170,8 @@ fn fit_inner(
     // top-level options do not carry (#2994 review r2). `None` while no stage the check can
     // re-score owns it.
     let mut objective_stage_opts: Option<FitOptions> = None;
+    // A chained `agq_eval_only` owner's modes `(η̂, κ̂)`, its contributions' (#3156).
+    let mut objective_modes = None;
     // A VI stage's result must survive later stages of a chain: `method = [vi, imp]`
     // is the *recommended* way to finish a VI fit, and reading `vi` off only the
     // final stage would silently discard it exactly when it was used correctly.
@@ -2437,8 +2435,13 @@ fn fit_inner(
             objective_stage_opts = Some(stage_opts.clone());
             match result.as_mut() {
                 // Chained: keep the estimator's parameters and replace only the OFV, so the
-                // reported objective is the quadrature marginal at the point it reached.
-                Some(prev) => prev.ofv = ofv,
+                // reported objective is the quadrature marginal at the point it reached. Its
+                // contributions are scored at the readout's own modes, which a non-interaction
+                // Laplace moves off the estimator's EBEs (#3156).
+                Some(prev) => {
+                    prev.ofv = ofv;
+                    objective_modes = Some((eta_hats, kappas));
+                }
                 // Standalone: there is nothing to preserve, so this becomes the canonical
                 // result at the (unchanged) initial parameters.
                 None => {
@@ -2746,6 +2749,7 @@ fn fit_inner(
         // so it becomes the owner of the published `ofv` (#1303).
         objective_stage = Some(method);
         objective_stage_opts = Some(stage_opts.clone());
+        objective_modes = None;
         result = Some(stage_result);
 
         // SAEM's reported objective (#2973): by default NONMEM's SAEM objective (SAEMOBJ),
@@ -2947,7 +2951,8 @@ fn fit_inner(
     // would have reported zero of everything. The `bool` is what the `.then()` used to decide.
     let ode_model = integrates_odes(model);
     // A quadrature objective's own `(n_agq, anchor)`, so each subject's contribution is its
-    // term (#3149). Not a mixture's: its class-marginal is not split by subject.
+    // term (#3149), at its own modes. Not a mixture's: its class-marginal is not split by
+    // subject.
     let agq_term = objective_stage_opts
         .as_ref()
         .filter(|_| mixest_classes.is_none())
@@ -2964,7 +2969,12 @@ fn fit_inner(
             &result.kappas,
             options.interaction,
             mixest_classes.as_deref(),
-            agq_term,
+            agq_term.map(|(n, anchor)| {
+                let (e, k) = objective_modes
+                    .as_ref()
+                    .map_or((&result.eta_hats, &result.kappas), |m| (&m.0, &m.1));
+                (n, anchor, &e[..], &k[..])
+            }),
             ode_model,
         )
     });

@@ -107,3 +107,16 @@ fn a_fit_without_interaction_converges() {
     assert!(fit.converged, "{:?}", fit.warnings);
     assert!(fit.ofv < start - 1.0, "{} vs the start's {start}", fit.ofv);
 }
+
+/// A non-interaction `agq_eval_only` readout after `gn` (#3156 review): the GN stage keeps its
+/// own (interaction) flag, and the contributions are the readout's terms at its own modes, so
+/// they sum to its OFV. Before, the key reached GN and the terms were taken at GN's EBEs.
+#[test]
+fn a_readout_without_interaction_leaves_gn_alone_and_sums_to_its_ofv() {
+    let src = model(PROP.0, PROP.1, false, 0)
+        .replace("method = laplace", "method = [gn, laplace]\n  agq_eval_only = true");
+    let fit = run("chain", &src);
+    assert!(fit.interaction, "the GN stage's flag");
+    let sum: f64 = fit.subjects.iter().map(|s| s.ofv_contribution).sum();
+    assert!((sum - fit.ofv).abs() < 1e-8, "contributions {sum} vs OFV {}", fit.ofv);
+}

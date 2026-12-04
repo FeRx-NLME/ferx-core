@@ -3713,6 +3713,26 @@ fn interaction_for_truth_table() {
     }
 }
 
+/// #3156 review: the Laplace `interaction` key, before or after `method`, sets only the Laplace
+/// flag (not the one a `gn` stage inherits), and the public anchor reads it.
+#[test]
+fn the_laplace_interaction_key_reaches_only_the_laplace_flag() {
+    use crate::parser::model_parser::{apply_fit_option, apply_method_option};
+    let key = |o: &mut FitOptions| apply_fit_option(o, "interaction", "false").unwrap();
+    for key_first in [true, false] {
+        let mut o = FitOptions::default();
+        if key_first {
+            key(&mut o);
+        }
+        apply_method_option(&mut o, "[gn, laplace]").unwrap();
+        if !key_first {
+            key(&mut o);
+        }
+        assert!(o.interaction && !o.laplace_interaction, "key first: {key_first}");
+        assert_eq!(o.hessian_anchor(), HessianAnchor::ExactFrozen);
+    }
+}
+
 /// #1899: the slot lookup must not answer an unbound individual parameter for
 /// `PK_IDX_CL`, in either declaration order.
 ///

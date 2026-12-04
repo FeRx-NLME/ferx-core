@@ -41,12 +41,11 @@ use std::path::{Path, PathBuf};
 const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "src/api/fit.rs",
-        11,
+        8,
         "the stage loop resolves `stage_opts.interaction` through `interaction_for`; the \
          `post_opts` shadow resolves it for the post-fit block, so every later \
-         `options.interaction` there is the resolved flag; the `saem_ofv = agq` readout \
-         passes its flag to `interaction_for(Laplace, ..)` as both the inherited and the \
-         Laplace flag, and sets `laplace_interaction` from the result (#2973, #3156)",
+         `options.interaction` there is the resolved flag (the `saem_ofv = agq` readout sets \
+         only `laplace_interaction`, #2973, #3156)",
     ),
     (
         "src/api/postfit.rs",
@@ -127,16 +126,15 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "src/parser/model_parser.rs",
-        3,
-        "both `method =` arms and the `interaction` key (#3156) resolve the parsed flag \
-         through `interaction_for`",
+        4,
+        "both `method =` arms resolve the parsed flag through `interaction_for`, passing it \
+         as the Laplace flag too, so a Laplace `interaction` key cannot reach it (#3156)",
     ),
     (
         "src/types.rs",
-        2,
+        1,
         "`FitOptions::non_interaction_stage` applies the same inherit rule to the GN stages \
-         of the chain, whose flag `interaction_for` passes through; `hessian_anchor` reads a \
-         stage's resolved flag (a Laplace stage's `interaction` key, #3156)",
+         of the chain, whose flag `interaction_for` passes through",
     ),
 ];
 

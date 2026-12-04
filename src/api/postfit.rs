@@ -875,8 +875,8 @@ pub(crate) fn cov_diagnostics(cov: Option<&DMatrix<f64>>) -> (Option<Vec<f64>>, 
 /// OFV) for every subject the fit assigned to another class. For the same reason
 /// the subject's Ω and Σ are its class's (`mixture::class_params`), not the base.
 ///
-/// `agq` is the published objective's `(n_agq, anchor)` when it is a quadrature one: the
-/// OFV contribution is then that objective's term ([`ContributionSource`]).
+/// `agq` is the published objective's `(n_agq, anchor, η̂, κ̂)` when it is a quadrature one: the
+/// OFV contribution is then that objective's term at its own modes ([`ContributionSource`]).
 ///
 /// # Parallel over subjects, and why the stats come back as a value (#1329)
 ///
@@ -902,7 +902,8 @@ pub(crate) fn compute_subject_results(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
     eta_hats: &[DVector<f64>], h_matrices: &[DMatrix<f64>],
     kappas_per_subject: &[Vec<DVector<f64>>], interaction: bool, mixest: Option<&[usize]>,
-    agq: Option<(usize, crate::types::HessianAnchor)>, collect_solver_stats: bool,
+    agq: Option<(usize, crate::types::HessianAnchor, &[DVector<f64>], &[Vec<DVector<f64>>])>,
+    collect_solver_stats: bool,
 ) -> (Vec<SubjectResult>, crate::ode::solver::OdeSolverStats) {
     let per_subject: Vec<(SubjectResult, crate::ode::solver::OdeSolverStats)> =
         crate::par::map(population.subjects.len(), |i| {
@@ -1099,13 +1100,13 @@ pub(crate) fn compute_subject_results(
 
             // OFV contribution: the quadrature objective's own term when it has one (#3149),
             // so the contributions sum to its OFV; else the FOCE/FOCEI marginal.
-            let ofv_i = if let Some((n_agq, anchor)) = agq {
+            let ofv_i = if let Some((n_agq, anchor, etas, ks)) = agq {
                 crate::estimation::agq::agq_subject_term(
                     model,
                     subject,
                     params,
-                    eta.as_slice(),
-                    kappas,
+                    etas[i].as_slice(),
+                    ks.get(i).map_or(&[], Vec::as_slice),
                     n_agq,
                     anchor,
                 )

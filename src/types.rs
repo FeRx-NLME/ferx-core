@@ -11563,7 +11563,7 @@ impl FitOptions {
     pub fn hessian_anchor(&self) -> HessianAnchor {
         match self.method {
             EstimationMethod::FoceI => HessianAnchor::GaussNewton,
-            EstimationMethod::Laplace if !self.interaction => HessianAnchor::ExactFrozen,
+            EstimationMethod::Laplace if !self.laplace_interaction => HessianAnchor::ExactFrozen,
             _ => HessianAnchor::Exact,
         }
     }

@@ -967,9 +967,12 @@ impl EbeVariance {
         }
     }
 
-    /// [`Self::for_stage`] for a stage's resolved options.
+    /// [`Self::for_stage`] for a stage's resolved options. A `laplace` stage reads its own key,
+    /// as [`crate::types::FitOptions::hessian_anchor`] does (#3156).
     pub(crate) fn for_options(options: &crate::types::FitOptions, model: &CompiledModel) -> Self {
-        Self::for_stage(options.method, options.interaction, options.n_agq, model)
+        let laplace = options.method == crate::types::EstimationMethod::Laplace;
+        let interaction = if laplace { options.laplace_interaction } else { options.interaction };
+        Self::for_stage(options.method, interaction, options.n_agq, model)
     }
 }
 
