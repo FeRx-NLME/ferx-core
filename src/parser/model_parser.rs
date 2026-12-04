@@ -4035,10 +4035,13 @@ pub fn parse_model_file(path: &Path) -> Result<CompiledModel, String> {
 }
 
 /// Parse a full model file including simulation spec, initial values, and fit options.
+///
+/// The read and its failures are [`crate::ModelSource::read`]'s,
+/// so the file is named on this path too (#3227): an unreadable file fails with
+/// `cannot read the model file {path}: {e}.`, one that does not parse with
+/// `error parsing the model file {path}: {e}`.
 pub fn parse_full_model_file(path: &Path) -> Result<ParsedModel, String> {
-    let content =
-        std::fs::read_to_string(path).map_err(|e| format!("Failed to read model file: {}", e))?;
-    parse_full_model_source(&content, path)
+    crate::io::model_source::ModelSource::read(path).map(|src| src.parsed)
 }
 
 /// [`parse_full_model_file`] on text already read from `path`: relative paths
