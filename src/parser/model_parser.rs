@@ -4780,8 +4780,8 @@ pub fn parse_full_model_with(
         .map_err(|e| retarget_scaling_diag(is_algebraic, e))?,
         None => Vec::new(),
     };
-    // #486 — the `__ferx_ro_` (Form-C readout) and `__ferx_pktime_` (direct `pk(...=TIME)`
-    // mapping) prefixes are reserved for synthetic individual parameters. Reject a
+    // #486 — the `__ferx_ro_` (Form-C readout), `__ferx_pktime_` (direct `pk(...=TIME)`
+    // mapping) and `__ferx_rlag_` (route lag, #2873) prefixes are reserved for synthetic individual parameters. Reject a
     // user/generated parameter that carries either rather than silently misclassifying it
     // as internal (it would vanish from EBE/sdtab output and be rejected as an unknown
     // output column by `is_synthetic_readout_param`). This runs before either desugaring
@@ -4795,6 +4795,8 @@ pub fn parse_full_model_with(
     {
         let (prefix, reserved_for) = if bad.starts_with(PKTIME_SYNTH_PREFIX) {
             (PKTIME_SYNTH_PREFIX, "internal `pk(...=TIME)` mapping parameters")
+        } else if bad.starts_with(ROUTE_LAG_SYNTH_PREFIX) {
+            (ROUTE_LAG_SYNTH_PREFIX, "internal route-lag parameters")
         } else {
             (READOUT_SYNTH_PREFIX, "internal Form-C readout parameters")
         };
@@ -4819,6 +4821,14 @@ pub fn parse_full_model_with(
             append_readout_synth_param(s, &mut indiv_var_names, &mut indiv_stmts);
         }
     }
+    // #2873: a route lag whose variable its own `d/dt` line also reads elsewhere gets a
+    // dedicated slot, so an `ADDL`-implied dose copies only the lag from its parent row.
+    let odes_block = match blocks.get("odes") {
+        Some(lines) if is_ode => {
+            Some(desugar_shared_route_lags(lines, &mut indiv_var_names, &mut indiv_stmts))
+        }
+        other => other.cloned(),
+    };
 
     // The error rule (#322 Phase 0b): an ODE-only absorption input-rate function
     // (`transit`/`igd`/`weibull`) has no closed form, so it cannot ride on an
@@ -4860,7 +4870,7 @@ pub fn parse_full_model_with(
         // cumulative-hazard accumulator without mutating the shared block map.
         #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
         let mut ode_lines: Vec<String> =
-            blocks.get("odes").ok_or("ODE model requires [odes] block")?.clone();
+            odes_block.clone().ok_or("ODE model requires [odes] block")?;
         // State slots of the hazard accumulators appended just below — empty for
         // every model without an `[event_model]`, and in a build without the
         // `survival` feature. `build_ode_spec` needs them by slot (#1166).
@@ -15652,6 +15662,85 @@ fn split_args_on_commas(s: &str) -> Vec<&str> {
     }
     parts.push(&s[last..]);
     parts
+}
+
+/// Reserved prefix for the individual parameter that gives a route lag its own slot
+/// (`__ferx_rlag_<X> = X`, #2873). See [`desugar_shared_route_lags`].
+pub(crate) const ROUTE_LAG_SYNTH_PREFIX: &str = "__ferx_rlag_";
+
+/// Give a route lag `fn(..., lag=X)` a dedicated slot when its `d/dt` line also reads `X`
+/// elsewhere (another argument, a fraction prefix, the RHS). An `ADDL`-implied dose copies
+/// the route lag's slot from its parent row (#2367, `pk::parent_dose_attr_copies`); a slot
+/// shared with, say, `ka=X` would carry the parent's `ka` too, where NONMEM reads `KA` at
+/// the governing record. Appends `__ferx_rlag_X = X` to the individual parameters and
+/// rewrites the `lag=` argument to it. Lines are otherwise returned untouched; a model
+/// without the free slot keeps the shared one (the pre-#2873 behaviour), as
+/// [`ode_free_slot_count`] decides for the readout synthetics.
+fn desugar_shared_route_lags(
+    lines: &[String], indiv_var_names: &mut Vec<String>, indiv_stmts: &mut Vec<Statement>,
+) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| {
+            let mut out = line.clone();
+            // Right to left, so the spans found on `line` stay valid in `out`.
+            for (lo, hi, var) in shared_route_lag_spans(line).into_iter().rev() {
+                let synth = format!("{ROUTE_LAG_SYNTH_PREFIX}{var}");
+                if !indiv_var_names.contains(&synth) {
+                    if ode_free_slot_count(indiv_var_names) == 0 {
+                        continue;
+                    }
+                    indiv_var_names.push(synth.clone());
+                    indiv_stmts.push(Statement::Assign(synth.clone(), Expression::Variable(var)));
+                }
+                out.replace_range(lo..hi, &synth);
+            }
+            out
+        })
+        .collect()
+}
+
+/// `(start, end, X)` of the value of every `lag=X` argument of an input-rate call on `line`
+/// whose `X` the line reads again outside that argument, left to right.
+fn shared_route_lag_spans(line: &str) -> Vec<(usize, usize, String)> {
+    let mut spans = Vec::new();
+    for &(fname, _, _) in INPUT_RATE_FNS {
+        let mut from = 0;
+        while let Some(rel) = find_word_call(&line[from..], fname) {
+            let open = from + rel + fname.len();
+            let Some((inner, end)) = balanced_parens(line, open) else { break };
+            let mut at = open + 1;
+            for part in split_args_on_commas(&inner) {
+                if let Some((name, val)) = part.split_once('=') {
+                    let var = val.trim();
+                    if name.trim() == "lag" && word_reads(line, var) > 1 {
+                        let lo = at + name.len() + 1 + (val.len() - val.trim_start().len());
+                        spans.push((lo, lo + var.len(), var.to_string()));
+                    }
+                }
+                at += part.len() + 1;
+            }
+            from = end;
+        }
+    }
+    spans.sort_by_key(|s| s.0);
+    spans
+}
+
+/// How many times `line` reads the identifier `var`: whole-word occurrences, less those
+/// naming an argument (`var=`, not `var==`).
+fn word_reads(line: &str, var: &str) -> usize {
+    let b = line.as_bytes();
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    line.match_indices(var)
+        .filter(|&(i, _)| {
+            let j = i + var.len();
+            let rest = line[j..].trim_start();
+            (i == 0 || !is_ident(b[i - 1]))
+                && b.get(j).is_none_or(|&c| !is_ident(c))
+                && !(rest.starts_with('=') && !rest.starts_with("=="))
+        })
+        .count()
 }
 
 /// Built-in absorption input-rate functions recognised in `[odes]` RHS lines
@@ -26856,7 +26945,9 @@ pub(crate) const PKTIME_SYNTH_PREFIX: &str = "__ferx_pktime_";
 /// ([`PKTIME_SYNTH_PREFIX`]). User-facing per-subject output skips these so the synthetic
 /// parameters never surface as sdtab / fit-output columns.
 pub(crate) fn is_synthetic_readout_param(name: &str) -> bool {
-    name.starts_with(READOUT_SYNTH_PREFIX) || name.starts_with(PKTIME_SYNTH_PREFIX)
+    name.starts_with(READOUT_SYNTH_PREFIX)
+        || name.starts_with(PKTIME_SYNTH_PREFIX)
+        || name.starts_with(ROUTE_LAG_SYNTH_PREFIX)
 }
 
 /// A θ/η reference desugared out of a Form-C readout into a synthetic individual
