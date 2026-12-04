@@ -10868,7 +10868,7 @@ fn the_iov_objective_scores_plan_values_and_falls_back_to_native() {
     let runs = kj_fwd::value_runs();
     let via_plan = score();
     assert!(kj_fwd::value_runs() > runs, "the plan served the value pass");
-    kj_fwd::begin();
+    let _rec = kj_fwd::begin();
     let native = score();
     let _ = kj_fwd::end(None);
     assert!(via_plan.is_finite());
@@ -12512,7 +12512,7 @@ fn foce_past_the_woodbury_gate_records_a_program_linear_in_the_rows() {
             k.set(k.get() + 1);
             kj::Tr::theta(k.get() - 1, x)
         };
-        kj::begin();
+        let _rec = kj::begin();
         let v = |x: &[f64]| x.iter().map(|&x| lift(x)).collect::<Vec<_>>();
         let (fl, el, f0l) = (v(&f), v(&eta), v(&f0));
         let gl: Vec<Vec<kj::Tr>> = g.iter().map(|r| v(r)).collect();

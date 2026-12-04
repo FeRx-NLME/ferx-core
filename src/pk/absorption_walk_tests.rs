@@ -586,7 +586,7 @@ fn a_walk_recording_at_a_point_routed_to_the_twin_fails_as_that_point() {
     // recorded) and
     // the 2-cpt `(q, v2)`; the verdict and how `end(None)` (the walk's `None`) fails.
     let record = |model: &CompiledModel, subject: &Subject, ke: [f64; 2], q: f64, v2: f64| {
-        begin();
+        let _rec = begin();
         let lo = disp(Tr::from_f64(ke[0] * 10.0), q, v2);
         let hi = disp(Tr::eta(0, ke[1]) * Tr::from_f64(10.0), q, v2);
         let doses = [dose(0.0, 0.3), dose(6.0, 3.0)];

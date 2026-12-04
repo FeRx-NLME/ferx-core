@@ -169,6 +169,9 @@ pub(super) type FxBuild = std::hash::BuildHasherDefault<Fx>;
 
 #[derive(Default)]
 struct Rec {
+    /// The next ODE segment's span (`RecHooks::span_hint`): each end's register, value, and
+    /// whether it depends on the inputs.
+    span: Option<(u32, f64, bool, u32, f64, bool)>,
     code: Vec<Flat>,
     n_regs: u32,
     cse: HashMap<Key, u32, FxBuild>,
@@ -382,11 +385,14 @@ impl Rec {
 }
 
 thread_local! {
-    static REC: RefCell<Option<Rec>> = const { RefCell::new(None) };
-    /// The next ODE segment's span (`RecHooks::span_hint`): each end's register, value, and
-    /// whether it depends on the inputs.
-    static SPAN: std::cell::Cell<Option<(u32, f64, bool, u32, f64, bool)>> =
-        const { std::cell::Cell::new(None) };
+    /// This thread's open recordings, innermost last: only the last records. A stack, not one
+    /// slot, so a recording opened inside another on the same thread — a job rayon steals while
+    /// the worker waits in a `join` mid-recording, strictly LIFO — cannot replace the outer one
+    /// and leave it ending with the inner one's code or with none (#3116). No production path
+    /// nests today (nothing between [`begin`] and [`end`] calls rayon); the stack keeps that
+    /// from silently mattering if one ever does. A recording a panic unwinds past is closed by
+    /// its [`Open`] guard.
+    static REC: RefCell<Vec<Rec>> = const { RefCell::new(Vec::new()) };
     /// The last recording's emptied hash-consing maps ([`begin`] takes them).
     #[allow(clippy::type_complexity)]
     static SPARE: std::cell::Cell<(
@@ -396,7 +402,12 @@ thread_local! {
 }
 
 fn rec<R>(f: impl FnOnce(&mut Rec) -> R) -> R {
-    REC.with(|r| f(r.borrow_mut().as_mut().expect("a kernel_jit recording is open")))
+    REC.with(|r| f(r.borrow_mut().last_mut().expect("a kernel_jit recording is open")))
+}
+
+/// `f` on this thread's innermost open recording, if one is open.
+fn rec_if_open(f: impl FnOnce(&mut Rec)) {
+    REC.with(|r| r.borrow_mut().last_mut().map(f));
 }
 
 /// Whose failure a failed recording is: the point's alone (a record-time run that failed at
@@ -584,11 +595,9 @@ impl Tr {
     }
     /// A recorded value; with `FERX_KJIT_DEBUG`, its value is kept for [`replay_check`].
     fn mk(v: f64, r: u32, dep: bool) -> Self {
-        REC.with(|x| {
-            if let Some(x) = x.borrow_mut().as_mut() {
-                x.store(r, v);
-                x.nonfinite |= dep && !v.is_finite();
-            }
+        rec_if_open(|x| {
+            x.store(r, v);
+            x.nonfinite |= dep && !v.is_finite();
         });
         Tr { v, r, dep }
     }
@@ -1060,11 +1069,7 @@ impl RecHooks for Tr {
     /// A chunk boundary: sharing (hash-consing) restarts, so a chunk's text depends only
     /// on its own event, never on which values an earlier event happened to compute.
     fn chunk_mark() {
-        REC.with(|r| {
-            if let Some(r) = r.borrow_mut().as_mut() {
-                r.marks.push(r.code.len());
-            }
-        });
+        rec_if_open(|r| r.marks.push(r.code.len()));
     }
     fn ode_segment(
         rhs: &dyn Fn(&[Self], &[Self], Self, &mut [Self]), u0: &[Self], t_span: (f64, f64),
@@ -1075,16 +1080,19 @@ impl RecHooks for Tr {
         Some(ode_loop::record_segment(rhs, u0, t_span, params, saveat, interp_at, opts, auto))
     }
     fn span_hint(t0: Self, t1: Self) {
-        SPAN.with(|s| s.set(Some((t0.r, t0.v, t0.dep, t1.r, t1.v, t1.dep))));
+        rec_if_open(|r| r.span = Some((t0.r, t0.v, t0.dep, t1.r, t1.v, t1.dep)));
     }
     fn take_span() -> Option<(Self, Self)> {
-        SPAN.with(|s| s.take()).map(|(r0, v0, d0, r1, v1, d1)| {
+        let mut span = None;
+        rec_if_open(|r| span = r.span.take());
+        span.map(|(r0, v0, d0, r1, v1, d1)| {
             (Tr { v: v0, r: r0, dep: d0 }, Tr { v: v1, r: r1, dep: d1 })
         })
     }
     fn span_value(self) -> f64 {
-        let named = SPAN.with(|s| {
-            s.get().is_some_and(|(r0, v0, _, r1, v1, _)| {
+        let mut named = false;
+        rec_if_open(|r| {
+            named = r.span.is_some_and(|(r0, v0, _, r1, v1, _)| {
                 (r0, v0) == (self.r, self.v) || (r1, v1) == (self.r, self.v)
             })
         });
@@ -1226,7 +1234,7 @@ impl crate::sens::num::vm::VmArith for Tr {
 
 /// Whether this thread is recording ([`begin`] … [`end`]).
 pub(crate) fn recording_open() -> bool {
-    REC.with(|r| r.borrow().is_some())
+    REC.with(|r| !r.borrow().is_empty())
 }
 
 /// Exact derivatives of a small function of its inputs alone, recorded on the spot (no cache:
@@ -1251,7 +1259,7 @@ fn derivs_of(
     x: &[f64], n_out: usize, second: bool, f: &dyn Fn(&[Tr]) -> Option<Vec<Tr>>,
 ) -> Result<(Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>), String> {
     let n = x.len();
-    begin();
+    let _rec = begin();
     let y = f(&x.iter().enumerate().map(|(j, &v)| Tr::theta(j, v)).collect::<Vec<_>>());
     let y = y.filter(|y| y.len() == n_out).map(|y| y.iter().map(|v| v.reg()).collect());
     let plan = end(y)
@@ -1322,11 +1330,29 @@ fn derivs_of(
     }
 }
 
-/// Open a recording on this thread.
-pub(crate) fn begin() {
+/// Open a recording on this thread, inside any already open ([`REC`]): it records until its
+/// [`end`], then the enclosing one resumes as it was. Hold the returned guard until then: if a
+/// panic unwinds past it first, it closes the recording (and any opened above it), so an
+/// abandoned recording never stays on the thread to take the enclosing one's code.
+pub(crate) fn begin() -> Open {
     let (cse, guarded) = SPARE.take();
-    REC.with(|r| *r.borrow_mut() = Some(Rec { cse, guarded, ..Rec::default() }));
-    SPAN.with(|s| s.set(None));
+    REC.with(|r| {
+        let mut r = r.borrow_mut();
+        r.push(Rec { cse, guarded, ..Rec::default() });
+        Open(r.len() - 1)
+    })
+}
+
+/// A recording [`begin`] opened: its depth in [`REC`]. Dropped after its [`end`] it does
+/// nothing; dropped before, it closes the recording.
+#[must_use = "the recording is closed as soon as this guard drops"]
+pub(crate) struct Open(usize);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        // `try_with`: a thread's guards may drop while its locals are destroyed.
+        let _ = REC.try_with(|r| r.borrow_mut().truncate(self.0));
+    }
 }
 
 /// A finished recording: the program and the guard's register.
@@ -1371,7 +1397,7 @@ pub(crate) struct Tie {
 /// subject would fail the same way).
 pub(crate) fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
     STATS.records.fetch_add(1, Relaxed);
-    let mut r = REC.with(|r| r.borrow_mut().take()).expect("a kernel_jit recording is open");
+    let mut r = REC.with(|r| r.borrow_mut().pop()).expect("a kernel_jit recording is open");
     // The next recording reuses the maps' tables: no growing and rehashing them again.
     r.cse.clear();
     r.guarded.clear();
@@ -1474,7 +1500,7 @@ pub(crate) fn recorded(
     // infusion duration crossing its observations) would keep a template per structure it
     // meets, and replay against each of them first: recorded afresh, it keeps none.
     let transient = || {
-        begin();
+        let _rec = begin();
         rec(|r| r.transient = true);
         end(f())
     };
@@ -1482,7 +1508,7 @@ pub(crate) fn recorded(
         return transient();
     }
     if let Some(alts) = known.map(|k| k.alts).filter(|a| !a.is_empty()) {
-        begin();
+        let _rec = begin();
         rec(|r| {
             r.family = Some(family.clone());
             r.replay = Some(alts[0].clone());
@@ -1503,7 +1529,7 @@ pub(crate) fn recorded(
             Err(_) => {}
         }
     }
-    begin();
+    let _rec = begin();
     rec(|r| r.family = Some(family.clone()));
     end(f())
 }
