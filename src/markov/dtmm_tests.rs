@@ -629,6 +629,65 @@ fn laplace_fold_takes_the_exact_curvature_at_a_boundary_mode() {
     );
 }
 
+/// #2511: the #2473 boundary closed forms, now held by the exact curvature the Laplace fold
+/// reads (`non_gaussian_eta_jets2`, #2786) instead of a guarded stencil. Two states,
+/// records 0→1, 1→0, 0→1, linear probabilities:
+///
+/// * one η, `P01 = A + η` at `P01 = 1 − 1e-9` and at `1`: `NLL = −2·log P01 − log B`,
+///   `∂²/∂η² = 2 / P01²`;
+/// * two η, `P01 = A + η₁ + η₂`, `P10 = B + η₂` at `P01 = 1 − 1e-9`:
+///   `H = 2/P01²·[[1,1],[1,1]] + diag(0, 1/P10²)`.
+///
+/// Each mode is valid while a step of `1e-6` up in `η₁` leaves `[0, 1]` (asserted), so a
+/// central stencil there reads the sentinel; the guarded fallback this replaced matched
+/// these to 5e-6 (diagonal) and 2e-5 (off-diagonal). Mutation: the `1/P²` term of the log's
+/// second derivative dropped, or the cross term `∂P·∂Pᵀ` taken diagonal, misses every entry.
+#[test]
+fn boundary_modes_take_the_closed_form_hessian_to_rounding() {
+    let two = |p01: &str, p10: &str, omegas: &str| {
+        parse_model_string(&format!(
+            "[parameters]\n  theta A(0.5, -10.0, 10.0)\n  theta B(0.3, -10.0, 10.0)\n{omegas}\n\
+             [markov_model]\n  type   = dtmm\n  cmt    = 5\n  states = [0, 1]\n  \
+             transition 0 -> 1 = {p01}\n  transition 1 -> 0 = {p10}\n"
+        ))
+        .expect("parse")
+    };
+    let s = subject(&[(0.0, 0), (1.0, 1), (2.0, 0), (3.0, 1)]);
+    let theta = [0.5_f64, 0.3];
+    let check = |model: &CompiledModel, eta: &[f64], want: &[Vec<f64>]| {
+        let f = |e: &[f64]| dtmm_subject_nll(model, &s, &theta, e);
+        assert!(f(eta) < 1e3, "the mode itself is valid: {}", f(eta));
+        let mut up = eta.to_vec();
+        up[0] += 1e-6;
+        assert!(f(&up) >= 1e20, "a stencil step leaves [0, 1], or the boundary is untested");
+        let (_, _, h) = crate::survival::non_gaussian_eta_jets2(model, &s, &theta, eta)
+            .expect("the plan serves a valid boundary mode");
+        let mut worst = 0.0_f64;
+        for (j, row) in want.iter().enumerate() {
+            for (k, &w) in row.iter().enumerate() {
+                let err = (h[(j, k)] - w).abs() / w;
+                assert!(err.is_finite(), "H[{j},{k}] = {} vs {w}", h[(j, k)]);
+                worst = worst.max(err);
+            }
+        }
+        eprintln!("boundary Hessian at {eta:?}: worst rel {worst:.3e}");
+        // measured 2.2e-16 worst (macOS arm64): rounding only, no stencil error
+        assert!(worst < 1e-14, "got {h}, exact {want:?}");
+    };
+
+    let one = two("A + ETA", "B", "  omega ETA ~ 0.1");
+    for gap in [1e-9_f64, 0.0] {
+        let p01 = 1.0 - gap;
+        check(&one, &[0.5 - gap], &[vec![2.0 / (p01 * p01)]]);
+    }
+
+    let pair = two("A + ETA1 + ETA2", "B + ETA2", "  omega ETA1 ~ 0.1\n  omega ETA2 ~ 0.1");
+    let edge = [0.25 - 1e-9, 0.25];
+    let (p01, p10) = (0.5 + edge[0] + edge[1], 0.3 + edge[1]);
+    let a = 2.0 / (p01 * p01);
+    check(&pair, &edge, &[vec![a, a], vec![a, a + 1.0 / (p10 * p10)]]);
+}
+
 fn mode_is_valid(model: &CompiledModel, s: &Subject, a: f64) -> bool {
     dtmm_subject_nll(model, s, &[a, 0.3], &[0.0]) < 1e3
 }
