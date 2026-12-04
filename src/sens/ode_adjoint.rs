@@ -3485,6 +3485,7 @@ pub(crate) fn ode_states_at_g<T: VmNum>(
                 &modeled_slot,
                 &ode.effective_solver_opts(),
                 disposition,
+                &[],
             )
         };
         let states = if per_record {

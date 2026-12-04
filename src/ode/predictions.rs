@@ -8090,6 +8090,9 @@ fn merge_soft_times(a: &[f64], b: &[f64]) -> (Vec<f64>, Vec<usize>, Vec<usize>) 
 /// added to the wrapped RHS for any segment they fully span. The
 /// infusion-end break carries no NONMEM record, so it doesn't update the
 /// "current PK" used to integrate subsequent segments.
+///
+/// It stops at every record. A fit runs through an `EVID=2` row whose `$PK` inputs equal
+/// the next record's (#2764, `pk::pk_only_run_through`), which needs the model.
 pub fn ode_predictions_event_driven(
     ode: &OdeSpec, subject: &Subject, theta: &[f64], eta: &[f64], pk_at_dose: &[PkParams],
     pk_at_obs: &[PkParams], pk_at_pk_only: &[PkParams], pk_at_reset: &[PkParams],
@@ -8103,17 +8106,21 @@ pub fn ode_predictions_event_driven(
         pk_at_obs,
         pk_at_pk_only,
         pk_at_reset,
+        &[],
         None,
     )
 }
 
 /// [`ode_predictions_event_driven`], also writing the full state at each observation into
 /// `obs_states` when it is given (one row per observation, left as found if none is read).
+///
+/// `run_through[m]`: integrate through `EVID=2` row `m` instead of stopping there (#2764;
+/// `pk::pk_only_run_through`, also read by the dual walk). Empty stops at every record.
 #[allow(clippy::too_many_arguments)]
-fn event_driven_walk(
+pub(crate) fn event_driven_walk(
     ode: &OdeSpec, subject: &Subject, theta: &[f64], eta: &[f64], pk_at_dose: &[PkParams],
     pk_at_obs: &[PkParams], pk_at_pk_only: &[PkParams], pk_at_reset: &[PkParams],
-    mut obs_states: Option<&mut [Vec<f64>]>,
+    run_through: &[bool], mut obs_states: Option<&mut [Vec<f64>]>,
 ) -> Vec<f64> {
     assert_eq!(pk_at_dose.len(), subject.doses.len());
     assert_eq!(pk_at_obs.len(), subject.obs_times.len());
@@ -8328,8 +8335,12 @@ fn event_driven_walk(
     for (j, &t) in subject.obs_times.iter().enumerate() {
         timeline.push((t, Kind::Obs, j));
     }
+    // A row run through (#2764) is no break: the segment ending at it is governed by the
+    // next record, whose inputs it shares.
     for (m, &t) in subject.pk_only_times.iter().enumerate() {
-        timeline.push((t, Kind::PkOnly, m));
+        if !run_through.get(m).copied().unwrap_or(false) {
+            timeline.push((t, Kind::PkOnly, m));
+        }
     }
     timeline
         .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| kind_order(a.1).cmp(&kind_order(b.1))));
@@ -9111,6 +9122,26 @@ pub fn ode_predictions_event_driven_with_states(
     ode: &OdeSpec, subject: &Subject, theta: &[f64], eta: &[f64], pk_at_dose: &[PkParams],
     pk_at_obs: &[PkParams], pk_at_pk_only: &[PkParams], pk_at_reset: &[PkParams],
 ) -> (Vec<f64>, Vec<Vec<f64>>) {
+    event_driven_with_states(
+        ode,
+        subject,
+        theta,
+        eta,
+        pk_at_dose,
+        pk_at_obs,
+        pk_at_pk_only,
+        pk_at_reset,
+        &[],
+    )
+}
+
+/// [`ode_predictions_event_driven_with_states`] with `event_driven_walk`'s `run_through`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn event_driven_with_states(
+    ode: &OdeSpec, subject: &Subject, theta: &[f64], eta: &[f64], pk_at_dose: &[PkParams],
+    pk_at_obs: &[PkParams], pk_at_pk_only: &[PkParams], pk_at_reset: &[PkParams],
+    run_through: &[bool],
+) -> (Vec<f64>, Vec<Vec<f64>>) {
     // The dense walk below has no compartment on/off record (#2732), so such a subject
     // reads its states off the walk that produced `ipreds`. They are exact: each row is the
     // state under that observation's own record.
@@ -9125,6 +9156,7 @@ pub fn ode_predictions_event_driven_with_states(
             pk_at_obs,
             pk_at_pk_only,
             pk_at_reset,
+            run_through,
             Some(&mut states),
         );
         return (ipreds, states);
@@ -9134,7 +9166,7 @@ pub fn ode_predictions_event_driven_with_states(
     // extract states. The event-driven function is already complex enough
     // that duplicating it would be error-prone; a second pass is acceptable
     // because this is post-fit only.
-    let ipreds = ode_predictions_event_driven(
+    let ipreds = event_driven_walk(
         ode,
         subject,
         theta,
@@ -9143,6 +9175,8 @@ pub fn ode_predictions_event_driven_with_states(
         pk_at_obs,
         pk_at_pk_only,
         pk_at_reset,
+        run_through,
+        None,
     );
 
     // Second pass: extract the full ODE state at each obs time via the dense walk
