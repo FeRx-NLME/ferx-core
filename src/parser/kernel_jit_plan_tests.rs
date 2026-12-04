@@ -2840,3 +2840,36 @@ fn extended_masks_match_a_fresh_walk() {
     assert_eq!(rec(|r| r.masks())[d.reg() as usize], DirMask::eta(1));
     let _ = end(None);
 }
+
+/// A recording opened over one still open panics instead of replacing it under debug
+/// assertions (#3116); without them (the release-semantics job) it replaces it, so a recording
+/// a caught panic left open cannot fail every later one. A closed recording leaves the thread
+/// free to record again. Each case on its own thread, so the recording the panic leaves open
+/// reaches no other test. Mutation: drop the `debug_assert!` in `begin` -> the nested `begin`
+/// returns under debug assertions and the first case fails.
+#[test]
+fn a_recording_cannot_open_over_an_open_one() {
+    let nested = std::thread::spawn(|| {
+        begin();
+        begin();
+        end(Some(vec![Tr::eta(0, 0.5).reg()])).is_ok()
+    })
+    .join();
+    if cfg!(debug_assertions) {
+        let msg = nested.expect_err("a nested begin must panic");
+        let msg = msg.downcast_ref::<&str>().copied().unwrap_or_default();
+        assert!(msg.contains("already open"), "{msg}");
+    } else {
+        assert!(nested.expect("release replaces the open recording"), "the inner one records");
+    }
+    std::thread::spawn(|| {
+        for _ in 0..2 {
+            begin();
+            let y = Tr::eta(0, 0.5).exp();
+            end(Some(vec![y.reg()])).expect("records");
+        }
+        assert!(!recording_open());
+    })
+    .join()
+    .expect("sequential recordings on one thread");
+}

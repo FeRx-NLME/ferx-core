@@ -1323,9 +1323,19 @@ fn derivs_of(
 }
 
 /// Open a recording on this thread.
+///
+/// Recordings never nest: a second `begin` on a thread whose recording is still open would
+/// silently replace it, and the outer one would then end with the inner one's code, or with
+/// none (#3116: a job rayon steals while the recording worker waits in a nested `join`). Debug
+/// builds refuse it; release keeps replacing, so a recording a caught panic left open cannot
+/// fail every later one on the thread.
 pub(crate) fn begin() {
     let (cse, guarded) = SPARE.take();
-    REC.with(|r| *r.borrow_mut() = Some(Rec { cse, guarded, ..Rec::default() }));
+    REC.with(|r| {
+        let mut r = r.borrow_mut();
+        debug_assert!(r.is_none(), "a kernel_jit recording is already open on this thread");
+        *r = Some(Rec { cse, guarded, ..Rec::default() });
+    });
     SPAN.with(|s| s.set(None));
 }
 
