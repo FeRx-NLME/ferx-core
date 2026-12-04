@@ -4970,6 +4970,140 @@ fn block_sigma_iov_exact_inner_gradient_matches_fd_of_the_live_rho_objective() {
     }
 }
 
+/// #3282 review: an IOV subject with correlated residual rows is outside `analytic_iov_inner`,
+/// yet its search takes the kernel's exact gradient (asserted: no FD step), so the
+/// gradient-verified ODE step applies to it too. The fit's warm solve, started at the mode
+/// before a small move of `TVCL`, must reach the mode a start 1e-3 off reaches.
+#[test]
+fn a_correlated_residual_iov_warm_solve_completes_a_small_move_of_its_mode() {
+    let m = crate::parser::model_parser::parse_model_string(BLOCK_SIGMA_IOV).unwrap();
+    let s = block_sigma_iov_subject(&m, true);
+    let p = live_rho_params(&m);
+    assert!(iov_inner_residual_correlation(&m, &s), "the premise: outside analytic_iov_inner");
+    assert!(inner_stall_enabled(&m, &s), "the premise: an ODE objective");
+    let stage = FitOptions {
+        method: crate::types::EstimationMethod::FoceI,
+        interaction: true,
+        ..FitOptions::default()
+    };
+    let policy = InnerSolvePolicy::for_stage(&stage, &m).with_prev_etas(PrevEtas::Solved);
+    let stacked = |r: &EbeResult| {
+        let mut v: Vec<f64> = r.eta.iter().copied().collect();
+        for k in &r.kappas {
+            v.extend(k.iter());
+        }
+        v
+    };
+    let solve = |p: &ModelParameters, start: &[f64]| {
+        stacked(&find_ebe_cached(&m, &s, p, 500, 1e-12, Some(start), None, 0, None, policy))
+    };
+    let base = solve(&p, &[0.0; 5]);
+    let mut moved = p.clone();
+    moved.theta[0] *= 1.0 + 1e-4;
+    IOV_AGRAD_ROUTE.with(|c| c.set((0, 0)));
+    let warm = solve(&moved, &base);
+    let (analytic, fd) = IOV_AGRAD_ROUTE.with(|c| c.get());
+    assert!(analytic >= 2 && fd == 0, "the premise: {analytic} exact / {fd} FD gradients");
+    let off: Vec<f64> = base.iter().map(|v| v + 1e-3).collect();
+    let reference = solve(&moved, &off);
+    let gap = |a: &[f64], b: &[f64]| {
+        assert!(a.iter().chain(b).all(|v| v.is_finite()), "{a:?} {b:?}");
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max) // nan-ok: asserted finite
+    };
+    let (shift, short) = (gap(&reference, &base), gap(&reference, &warm));
+    eprintln!(
+        "#3282 correlated IOV: the mode moved {shift:.3e}, the warm solve is {short:.3e} short"
+    );
+    // Measured 7.6e-16 (macOS arm64) after a move of 8.7e-5; 3.0e-12 with the step keyed on
+    // `analytic_iov_inner` (false here) instead of the gradients' provenance.
+    assert!(short < 1e-13, "{short:.3e} short of the mode");
+}
+
+/// #3282 review: the gradient-verified ODE step reads the provenance of the gradients a solve
+/// actually took, not a scope prediction. On the correlated fixture, a warm solve after a small
+/// move of `TVCL`:
+///
+/// | route | gradients | steps the gradient is asked to verify |
+/// |---|---|---|
+/// | IOV (outside `analytic_iov_inner`) | the kernel's, exact | some |
+/// | η-only, the model without κ | exact | some |
+/// | either, `gradient = fd` | finite differences | none |
+/// | η-only subject of the κ model (inside `analytic_inner_grad_supported`) | finite differences | none |
+///
+/// Mutations: drop the `fd_taken` count from a route's `fd` closure -> its `gradient = fd`
+/// solve asks; key the non-IOV solve on `use_analytic` -> the last row asks; key the IOV
+/// solve on `analytic_iov_inner` -> the first row does not. (An FD gradient asked rarely
+/// halves, so counting verified steps instead would miss the first mutation.)
+#[test]
+fn only_exact_gradients_verify_an_ode_step() {
+    let no_kappa = |m: &str| {
+        m.replace("  kappa KAPPA_CL ~ 0.04\n", "")
+            .replace(" + KAPPA_CL", "")
+            .replace("  iov_column = OCC\n", "")
+    };
+    let strip_occasions = |mut s: Subject| {
+        s.occasions.clear();
+        s.dose_occasions.clear();
+        s
+    };
+    let stage = FitOptions {
+        method: crate::types::EstimationMethod::FoceI,
+        interaction: true,
+        ..FitOptions::default()
+    };
+    // (label, model source, the subject is IOV-routed, FD forced, verified steps expected)
+    let cases = [
+        ("IOV", BLOCK_SIGMA_IOV.to_string(), true, false, true),
+        ("IOV, gradient = fd", BLOCK_SIGMA_IOV.to_string(), true, true, false),
+        ("η-only, no κ", no_kappa(BLOCK_SIGMA_IOV), false, false, true),
+        ("η-only, no κ, gradient = fd", no_kappa(BLOCK_SIGMA_IOV), false, true, false),
+        ("η-only subject of the κ model", BLOCK_SIGMA_IOV.to_string(), false, false, false),
+    ];
+    for (label, src, iov, forced, expect) in cases {
+        let mut m = crate::parser::model_parser::parse_model_string(&src).unwrap();
+        if forced {
+            m.gradient_method = GradientMethod::Fd;
+        }
+        let s = block_sigma_iov_subject(&m, true);
+        let s = if iov { s } else { strip_occasions(s) };
+        assert_eq!(iov_route(&m, &s), iov, "{label}: the premise, the route");
+        assert!(inner_stall_enabled(&m, &s), "{label}: the premise, an ODE objective");
+        let mut p = m.default_params.clone();
+        p.residual_correlations[0].rho = -0.3;
+        let policy = InnerSolvePolicy::for_stage(&stage, &m).with_prev_etas(PrevEtas::Solved);
+        let solve = |p: &ModelParameters, start: &[f64]| {
+            let r = find_ebe_cached(&m, &s, p, 500, 1e-13, Some(start), None, 0, None, policy);
+            let mut v: Vec<f64> = r.eta.iter().copied().collect();
+            for k in &r.kappas {
+                v.extend(k.iter());
+            }
+            v
+        };
+        let base = solve(&p, &vec![0.0; if iov { 5 } else { 2 }]);
+        let mut moved = p.clone();
+        moved.theta[0] *= 1.0 + 1e-4;
+        ODE_GRADIENT_VERIFICATIONS.with(|c| c.set(0));
+        IOV_AGRAD_ROUTE.with(|c| c.set((0, 0)));
+        INNER_AGRAD_ROUTE.with(|c| c.set((0, 0, 0)));
+        let _ = solve(&moved, &base);
+        let verified = ODE_GRADIENT_VERIFICATIONS.with(|c| c.get());
+        let fd = if iov {
+            IOV_AGRAD_ROUTE.with(|c| c.get().1)
+        } else {
+            INNER_AGRAD_ROUTE.with(|c| c.get().2)
+        };
+        eprintln!("#3282 {label}: {fd} FD gradients, {verified} gradient verifications");
+        assert_eq!(fd == 0, expect, "{label}: the premise, the gradients' provenance");
+        assert_eq!(verified > 0, expect, "{label}: {verified} gradient verifications");
+    }
+    let m = crate::parser::model_parser::parse_model_string(BLOCK_SIGMA_IOV).unwrap();
+    let s = strip_occasions(block_sigma_iov_subject(&m, true));
+    assert!(
+        analytic_inner_grad_supported(&m, &s),
+        "the premise of the last row: inside the analytic scope"
+    );
+}
+
 /// #979: every subject of a `block_sigma` + IOV model searches its EBE on the kernel's
 /// exact gradient — paired rows (dense `R`) and a total-only twin (no coupled rows) alike,
 /// since the per-row IOV gradient reads the declared ρ — with no FD step, and the EBE is a

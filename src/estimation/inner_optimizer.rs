@@ -1616,6 +1616,10 @@ thread_local! {
     /// [`InnerExit::Stuck`] exits of the inner searches on this thread, for the tests'
     /// fixture premises.
     pub(crate) static STUCK_EXITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Steps an ODE objective's search asked the gradient to verify
+    /// ([`exact_step_verified_by_gradient`], #3282).
+    pub(crate) static ODE_GRADIENT_VERIFICATIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     /// Nelder–Mead recoveries on this thread: `argmin_inner_fallback` and
     /// `FallbackCertifier::nelder_mead_recover` calls.
     pub(crate) static NM_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3140,7 +3144,11 @@ fn find_ebe_solve(
     let fused_first_gradient = RefCell::new(None::<Vec<f64>>);
     // Central differences, both FD arms below (#2868).
     let integrating_step = model_integrating_fd_step(model);
+    // Finite-difference gradients this solve has taken: the provenance the gradient-verified
+    // ODE step reads ([`GradExact`], #3282 review).
+    let fd_taken = std::cell::Cell::new(0usize);
     let fd = |e: &[f64]| {
+        fd_taken.set(fd_taken.get() + 1);
         #[cfg(test)]
         INNER_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1, c.get().2 + 1)));
         ebe_gradient_fd(&obj, e, None, n_eta, integrating_step.filter(|_| stall_at(e)))
@@ -3413,7 +3421,7 @@ fn find_ebe_solve(
             stop_precond,
             &stall_at,
             short_line_search,
-            use_analytic,
+            &|| fd_taken.get() == 0,
             // Not on every model (#3159 land): on by default it fired 390 times in a smooth
             // transit fit, and the EBEs it moved broke BOBYQA's convergence.
             kink::kink_escape_allowed(model, use_analytic, policy.kick),
@@ -4334,7 +4342,12 @@ fn find_ebe_iov_seeded(
     };
     // Central differences, every FD arm below: stepped from η, not ψ (#2868).
     let integrating_step = model_integrating_fd_step(model);
+    // Finite-difference gradients this solve has taken: the provenance the gradient-verified
+    // ODE step reads ([`GradExact`], #3282 review). Not `analytic_iov_inner`: a subject outside
+    // it (a correlated residual) still takes the kernel's exact gradient below.
+    let fd_taken = std::cell::Cell::new(0usize);
     let fd = |p: &[f64]| {
+        fd_taken.set(fd_taken.get() + 1);
         #[cfg(test)]
         IOV_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1 + 1)));
         ebe_gradient_fd(&obj, p, Some(&mu), n_flat, integrating_step.filter(|_| stall_at(p)))
@@ -4562,7 +4575,7 @@ fn find_ebe_iov_seeded(
         None,
         &stall_at,
         false,
-        analytic_iov_inner,
+        &|| fd_taken.get() == 0,
         kink::kink_escape_allowed(model, analytic_iov_inner, kick),
     );
     // On BFGS failure, recover exactly as the non-IOV `find_ebe` does (cold seed = prior
@@ -6810,7 +6823,7 @@ fn inner_minimize_with_grad(
         stop_precond,
         stall_at,
         short_line_search,
-        false,
+        &|| false,
         allow_kink_escape,
     )
 }
@@ -6829,7 +6842,7 @@ fn inner_minimize_with_prime(
     obj: &dyn Fn(&[f64]) -> f64, prime: Option<&PrimeFn<'_>>, grad: &dyn Fn(&[f64]) -> Vec<f64>,
     x: &mut [f64], n: usize, max_iter: usize, tol: f64, precond: Option<&[f64]>,
     hessian_seed: Option<&DMatrix<f64>>, stop_precond: Option<&[f64]>,
-    stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool, exact_grad: bool,
+    stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool, exact_grad: &GradExact<'_>,
     allow_kink_escape: bool,
 ) -> InnerExit {
     if matches!(inner_optimizer_mode(), crate::types::InnerOptimizer::NelderMead) {
@@ -6911,7 +6924,7 @@ fn lbfgs_core(
         stop_precond,
         stall_at,
         short_line_search,
-        false,
+        &|| false,
         false,
     )
     .converged()
@@ -6923,7 +6936,7 @@ fn lbfgs_run(
     obj: &dyn Fn(&[f64]) -> f64, prime: Option<&PrimeFn<'_>>, grad: &dyn Fn(&[f64]) -> Vec<f64>,
     x: &mut [f64], n: usize, max_iter: usize, tol: f64, precond: Option<&[f64]>,
     stop_precond: Option<&[f64]>, stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool,
-    exact_grad: bool, allow_kink_escape: bool,
+    exact_grad: &GradExact<'_>, allow_kink_escape: bool,
 ) -> InnerExit {
     let mut s_hist: Vec<Vec<f64>> = Vec::new();
     let mut y_hist: Vec<Vec<f64>> = Vec::new();
@@ -7226,7 +7239,7 @@ fn dense_bfgs_core(
         stop_precond,
         stall_at,
         short_line_search,
-        false,
+        &|| false,
         false,
     )
     .converged()
@@ -7238,7 +7251,7 @@ fn dense_bfgs_run(
     obj: &dyn Fn(&[f64]) -> f64, prime: Option<&PrimeFn<'_>>, grad: &dyn Fn(&[f64]) -> Vec<f64>,
     x: &mut [f64], n: usize, max_iter: usize, tol: f64, precond: Option<&[f64]>,
     hessian_seed: Option<&DMatrix<f64>>, stop_precond: Option<&[f64]>,
-    stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool, exact_grad: bool,
+    stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool, exact_grad: &GradExact<'_>,
     allow_kink_escape: bool,
 ) -> InnerExit {
     let seed_inv = seed_h_inv(n, hessian_seed);
@@ -8023,18 +8036,38 @@ fn step_below_resolution(d: &[f64], g: &[f64], f: f64) -> bool {
 fn exact_step_verified_by_gradient(
     obj: &dyn Fn(&[f64]) -> f64, prime: Option<&PrimeFn<'_>>, grad: &dyn Fn(&[f64]) -> Vec<f64>,
     x: &[f64], d: &[f64], f: f64, g: &[f64], stop_precond: Option<&[f64]>, enable_stall: bool,
-    exact_grad: bool,
+    exact_grad: &GradExact<'_>,
 ) -> Option<Verdict> {
-    if !verifies_by_gradient(enable_stall, exact_grad) || !step_below_resolution(d, g, f) {
+    if !verifies_by_gradient(enable_stall, exact_grad()) || !step_below_resolution(d, g, f) {
         return None;
     }
-    Some(gradient_verified_step(obj, prime, grad, x, d, f, g, stop_precond))
+    #[cfg(test)]
+    if enable_stall {
+        ODE_GRADIENT_VERIFICATIONS.with(|c| c.set(c.get() + 1));
+    }
+    match gradient_verified_step(obj, prime, grad, x, d, f, g, stop_precond) {
+        // The candidate's gradient came from finite differences: not a verification on an ODE
+        // objective, whose FD gradient carries the solver's noise.
+        Verdict::Verified(_, g_cand) if !verifies_by_gradient(enable_stall, exact_grad()) => {
+            Some(Verdict::Rejected(Some(g_cand)))
+        }
+        verdict => Some(verdict),
+    }
 }
+
+/// Whether every inner gradient the solve has taken so far is exact — none from finite
+/// differences — read at each step before and after the candidate's gradient
+/// ([`exact_step_verified_by_gradient`]). The provenance of the evaluations themselves, not a
+/// scope prediction: a subject in the analytic scope can still fall back to FD at a declined
+/// point, and one outside it (an IOV subject with correlated residual rows) can still be served
+/// by the kernel's exact gradient (#3282 review). A solve that has taken one FD gradient stays
+/// out of the ODE arm.
+type GradExact<'a> = dyn Fn() -> bool + 'a;
 
 /// Whether a sub-resolution step is verified by the gradient before the line search
 /// ([`exact_step_verified_by_gradient`]): on an exact objective (`!enable_stall`), whatever the
-/// gradient (#2270), and on an ODE objective when the inner gradient is exact (`exact_grad`,
-/// the caller's analytic-scope verdict), #3282.
+/// gradient (#2270), and on an ODE objective when every inner gradient so far was exact
+/// ([`GradExact`]), #3282.
 ///
 /// Why the ODE arm (#3282): next to the mode the gain a good step can make falls below the
 /// objective's resolution there too, so the Armijo test reads rounding, while an exact gradient
@@ -8069,7 +8102,7 @@ fn verifies_by_gradient(enable_stall: bool, exact_grad: bool) -> bool {
 fn choose_step(
     obj: &dyn Fn(&[f64]) -> f64, prime: Option<&PrimeFn<'_>>, grad: &dyn Fn(&[f64]) -> Vec<f64>,
     x: &[f64], d: &[f64], g: &[f64], f_cur: f64, stop_precond: Option<&[f64]>, enable_stall: bool,
-    exact_grad: bool, gnorm_improving: bool, line_search_point: &mut [f64],
+    exact_grad: &GradExact<'_>, gnorm_improving: bool, line_search_point: &mut [f64],
     short_line_search: bool,
 ) -> StepChoice {
     let verdict = exact_step_verified_by_gradient(
