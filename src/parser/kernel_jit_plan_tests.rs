@@ -2840,3 +2840,51 @@ fn extended_masks_match_a_fresh_walk() {
     assert_eq!(rec(|r| r.masks())[d.reg() as usize], DirMask::eta(1));
     let _ = end(None);
 }
+
+/// `exp(A·24)` of the #3003 repro's generator in η: a parent into two metabolites and its own
+/// urine sink, each metabolite into its sink at one shared rate (6 states, Padé throughout).
+fn k_parent_metabolites(e: &[Tr]) -> Vec<Tr> {
+    let k = |c: f64| Tr::from_f64(c);
+    let (ka, kb, kr, ku) = (k(0.3) * e[0].exp(), k(0.5) * e[1].exp(), k(0.2), k(0.4));
+    let n = 6;
+    let mut a = vec![k(0.0); n * n];
+    // States: parent, m1, m2, u1, u0, u2; `a[r·n + c]` the rate from `c` into `r`.
+    a[0] = -(ka + kb + kr);
+    a[n] = ka;
+    a[n + 1] = -ku;
+    a[2 * n] = kb;
+    a[2 * n + 2] = -ku;
+    a[3 * n + 1] = ku;
+    a[4 * n] = kr;
+    a[5 * n + 2] = ku;
+    let a: Vec<Tr> = a.into_iter().map(|x| x * k(24.0)).collect();
+    let mut x = crate::ode::linear::Expm::<Tr>::new(n);
+    let slot = x.exp(&a).expect("exponentiates");
+    x.get(slot).to_vec()
+}
+
+/// The compiled plan of a sparse Padé runs a fraction of the dense kernels' multiply-adds, and
+/// builds its lane tables once per layout (#3003, which those two regressions made 3–10×
+/// slower per iteration). Counted, not timed. Measured on this fixture: forward and reverse
+/// together run 6,692 multiply-adds where the dense kernels ran 28,062 (23.8%; the bound is
+/// 50%). Swapping the dense loops back in runs all 28,062, and rebuilding the tables per call
+/// builds 478 on the second run.
+#[test]
+fn a_sparse_pade_plan_skips_the_dense_terms_and_reuses_its_tables() {
+    use super::matrix::{MAT_TERMS, TABLE_BUILDS};
+    let eta = [0.1, -0.2];
+    let run = || {
+        MAT_TERMS.with(|c| c.set((0, 0)));
+        let builds = TABLE_BUILDS.with(|c| c.get());
+        run2(k_parent_metabolites, eta, eta);
+        rev_grads(k_parent_metabolites, eta, eta);
+        (MAT_TERMS.with(|c| c.get()), TABLE_BUILDS.with(|c| c.get()) - builds)
+    };
+    let _ = run();
+    let ((terms, dense), builds) = run();
+    let ratio = terms as f64 / dense as f64;
+    eprintln!("sparse Padé: {terms} of {dense} dense multiply-adds ({:.1}%)", 100.0 * ratio);
+    assert!(dense > 0, "the products ran as matrix calls");
+    assert!(ratio < 0.5, "{terms} of {dense} dense multiply-adds ({:.1}%)", 100.0 * ratio);
+    assert_eq!(builds, 0, "a second run reuses the thread's lane tables");
+}

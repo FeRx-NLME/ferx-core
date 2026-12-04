@@ -95,6 +95,25 @@ fn at(n: usize, l: usize, i: usize, j: usize, p: usize) -> usize {
     (i * n + j) * l + p
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The multiply-adds this thread's products and their reverses ran, and the ones the dense
+    /// kernels they replaced ran for the same calls (#3003: a non-wall-clock check that the
+    /// supports' skips stay in force).
+    pub(super) static MAT_TERMS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// The lane tables this thread built ([`tables`] builds each layout's once).
+    pub(super) static TABLE_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count `run` multiply-adds against `dense` ([`MAT_TERMS`]).
+#[cfg(test)]
+fn count_terms(run: u64, dense: u64) {
+    MAT_TERMS.with(|c| {
+        let (r, d) = c.get();
+        c.set((r + run, d + dense));
+    });
+}
+
 /// The lane tables of one layout, built once per thread: rebuilt on every call they cost more
 /// than a small product (#3003).
 struct Tables {
@@ -116,6 +135,8 @@ fn tables(layout: Layout) -> std::rc::Rc<Tables> {
         if let Some((_, x)) = t.iter().find(|(l, _)| *l == layout) {
             return x.clone();
         }
+        #[cfg(test)]
+        TABLE_BUILDS.with(|c| c.set(c.get() + 1));
         let x = std::rc::Rc::new(Tables { kap: kappa(layout), base: kappa_base(layout) });
         t.push((layout, x.clone()));
         x
@@ -247,9 +268,16 @@ fn mul_lanes(
                 }
                 // `k·aik` is `aik` itself at `k = 1`, so one form serves every entry.
                 let s = k * aik;
+                // The dense kernel ran the whole row here.
+                #[cfg(test)]
+                count_terms(0, n as u64);
                 // A non-finite factor meets every entry of its row (`∞·0` is a `NaN` term).
                 let row = if s.is_finite() { sb.row(m) } else { u64::MAX };
-                each(n, row, |j| c[at(n, l, i, j, ll)] += s * b[at(n, l, m, j, q)]);
+                each(n, row, |j| {
+                    #[cfg(test)]
+                    count_terms(1, 0);
+                    c[at(n, l, i, j, ll)] += s * b[at(n, l, m, j, q)];
+                });
             };
             // An all-zero `A` entry is a term only on a non-finite row of `B`.
             each(n, sa.row(i) | sb.nonfinite, &mut term);
@@ -405,11 +433,22 @@ fn mul_rev(
                 if c == 0.0 {
                     continue;
                 }
+                // The dense kernel ran the whole column and row here.
+                #[cfg(test)]
+                count_terms(0, 2 * n as u64);
                 // A non-finite `κ·C̄` meets every entry (`∞·0` is a `NaN` term).
                 let (col, row) =
                     if c.is_finite() { (sb.col(j), sa.row(i)) } else { (u64::MAX, u64::MAX) };
-                each(n, col, |m| abar[at(n, l, i, m, p)] += c * b[at(n, l, m, j, q)]);
-                each(n, row, |m| bbar[at(n, l, m, j, q)] += c * a[at(n, l, i, m, p)]);
+                each(n, col, |m| {
+                    #[cfg(test)]
+                    count_terms(1, 0);
+                    abar[at(n, l, i, m, p)] += c * b[at(n, l, m, j, q)];
+                });
+                each(n, row, |m| {
+                    #[cfg(test)]
+                    count_terms(1, 0);
+                    bbar[at(n, l, m, j, q)] += c * a[at(n, l, i, m, p)];
+                });
             }
         }
     }
