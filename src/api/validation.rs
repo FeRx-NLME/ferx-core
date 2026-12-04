@@ -3437,20 +3437,23 @@ pub(crate) fn check_analytic_readout_support(
     Vec::new()
 }
 
-/// Whether `model` is an inverse-Gaussian **closed form carrying no ODE twin**: the one
+/// Whether `model` is a transit / inverse-Gaussian **closed form carrying no ODE twin**: the one
 /// family whose flip-flop regime has nothing to reroute to, so the only one that can silently return
 /// an identically-zero **dose-driven contribution** (a baseline, readout or log transform layered on
-/// afterwards survives the clamp; see [`SimulatedFlipFlopTally`]).
+/// afterwards survives the clamp; see [`SimulatedFlipFlopTally`]). Since #3258 only IG has such a
+/// regime: the gates below find no transit subject in it, because
+/// [`crate::pk::absorption_flip_flop_at`] is `false` for transit.
 ///
 /// A twin-*carrying* model is rerouted per evaluation by [`crate::pk::effective_model_for_eval`] (only
-/// *warned* about, #776); a non-absorption model has no flip-flop regime, and neither has transit,
-/// whose closed form serves every rate (#3258). One predicate for the three
+/// *warned* about, #776); a non-absorption model has no flip-flop regime. One predicate for the three
 /// gates that share it (the η = 0 refusal [`check_absorption_flip_flop_no_twin`], the fit-end EBE
 /// warning [`crate::api::postfit::absorption_flip_flop_ebe_warning`], #785, and the simulated-η tally
 /// [`SimulatedFlipFlopTally`], #1823), so a new family is added to all three.
 pub(crate) fn twinless_absorption_closed_form(model: &CompiledModel) -> bool {
-    matches!(model.pk_model, PkModel::OneCptIg | PkModel::TwoCptIg)
-        && model.absorption_ode_equivalent.is_none()
+    matches!(
+        model.pk_model,
+        PkModel::OneCptTransit | PkModel::TwoCptTransit | PkModel::OneCptIg | PkModel::TwoCptIg
+    ) && model.absorption_ode_equivalent.is_none()
 }
 
 /// The tilting abscissa and the ODE rewrite's forcing function for `model`'s absorption
