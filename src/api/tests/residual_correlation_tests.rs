@@ -573,8 +573,16 @@ fn intercept_model(e0: &str, error: &str, kind: &str) -> CompiledModel {
 
 /// Errors and warnings of the #2928 gate on `pop`.
 fn eta_gate(m: &CompiledModel, pop: &Population) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
-    let errs = check_model_data(m, pop);
-    let warns = check_model_data_warnings(m, pop, &m.default_params);
+    eta_gate_at(m, pop, &m.default_params)
+}
+
+/// [`eta_gate`] at `params`, whose FIX flags the gate reads.
+fn eta_gate_at(
+    m: &CompiledModel, pop: &Population, params: &crate::types::ModelParameters,
+) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+    let rule = crate::types::IovOccasionRule::Column;
+    let errs = super::check_model_data_rule_at(m, pop, &rule, params);
+    let warns = check_model_data_warnings(m, pop, params);
     let pick = |d: Vec<Diagnostic>, code: &str| d.into_iter().filter(|d| d.code == code).collect();
     (pick(errs, CONFOUNDED_ETA), pick(warns, PARTLY_CONFOUNDED_ETA))
 }
@@ -649,4 +657,38 @@ fn cs_over_some_whole_subjects_warns_with_the_count() {
     let split: &[&[(f64, f64)]] = &[&[(1.0, 0.0), (1.0, 1.0), (2.0, 2.0), (2.0, 3.0)]];
     let (errs, warns) = eta_gate(&m, &population(split));
     assert!(errs.is_empty() && warns.is_empty(), "every subject split: {errs:#?} {warns:#?}");
+}
+
+/// #2928 review: with ρ, σ or the eta's ω held (a `FIX` in the file or a caller's flags),
+/// the diagonal `σ² + ω²` and the off-diagonal `ρσ² + ω²` identify the other two, so
+/// neither the refusal nor the partial warning is raised. The unheld baseline refuses, so
+/// each row straddles the gate.
+/// Dies under: any one of the three FIX tests in `subject_partition_match` dropped.
+#[test]
+fn a_held_rho_sigma_or_omega_lifts_the_eta_gate() {
+    let m = intercept_model("TVE0 + ETA_E0", "additive(ADD_ERR)", "cs");
+    let whole: &[&[(f64, f64)]] =
+        &[&[(1.0, 0.0), (1.0, 1.0), (1.0, 2.0)], &[(2.0, 0.0), (2.0, 1.0), (2.0, 2.0)]];
+    let partial: &[&[(f64, f64)]] =
+        &[&[(1.0, 0.0), (1.0, 1.0), (1.0, 2.0)], &[(2.0, 0.0), (2.0, 1.0), (3.0, 2.0)]];
+    let (whole, partial) = (population(whole), population(partial));
+    assert_eq!(eta_gate(&m, &whole).0.len(), 1, "the unheld baseline refuses");
+    assert_eq!(eta_gate(&m, &partial).1.len(), 1, "and warns on a partial match");
+    let rho = m.theta_names.iter().position(|n| n == "RHO").expect("RHO");
+    let held: [(&str, Box<dyn Fn(&mut crate::types::ModelParameters)>); 3] = [
+        ("RHO", Box::new(move |p| p.theta_fixed[rho] = true)),
+        ("ADD_ERR", Box::new(|p| p.sigma_fixed[0] = true)),
+        ("ETA_E0", Box::new(|p| p.omega_fixed[0] = true)),
+    ];
+    for (label, hold) in held {
+        let mut p = m.default_params.clone();
+        hold(&mut p);
+        for (pop, what) in [(&whole, "whole"), (&partial, "partial")] {
+            let (errs, warns) = eta_gate_at(&m, pop, &p);
+            assert!(
+                errs.is_empty() && warns.is_empty(),
+                "{label} held, {what}: {errs:#?} {warns:#?}"
+            );
+        }
+    }
 }

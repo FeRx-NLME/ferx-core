@@ -1436,7 +1436,7 @@ pub(crate) fn check_model_data_rule_at(
     diags.extend(check_residual_magnitude(model, population));
     diags.extend(check_residual_correlation(model, population, params));
     diags.extend(residual_correlation_confounded(model, population, iov_rule));
-    diags.extend(residual_correlation_confounded_eta(model, population));
+    diags.extend(residual_correlation_confounded_eta(model, population, params));
     // Errors only; the within-occasion-variation *warning* is a separate walk,
     // surfaced by `check_model_data_warnings` so `fit()` reports it too (this
     // list is consumed error-first by `first_error`).
@@ -5287,17 +5287,17 @@ impl PartitionMatch {
 /// `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA` (#2928): gate B one level up. A `cs` line whose
 /// blocks are whole subjects in every subject (`by ID`, or any column with one value per
 /// subject), next to a subject-level random effect that moves the prediction by a constant
-/// multiple of itself (`ResidualSerial::additive_etas`) under an additive
+/// multiple of itself (`CompiledModel::etas_additive_in_y`) under an additive
 /// error. The random effect adds `c²ω²` to every pair of a subject's rows and `cs` adds
 /// `ρσ²`, so only their sum is identified: measured on `dw_sequential_algebraic/rich.csv`,
 /// the objective is −132.318001 with and without the line while σ and ω² both move.
 /// A multiplicative or state-borne η is not refused: its covariance varies with the
 /// prediction, row by row, and is not compound symmetry.
 fn residual_correlation_confounded_eta(
-    model: &CompiledModel, population: &Population,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
 ) -> Vec<Diagnostic> {
     let (Some(line), Some(hit)) =
-        (residual_correlation_line(model), subject_partition_match(model, population))
+        (residual_correlation_line(model), subject_partition_match(model, population, params))
     else {
         return Vec::new();
     };
@@ -5327,10 +5327,10 @@ fn residual_correlation_confounded_eta(
 /// some subjects have one occasion): those carry the covariance twice, the rest separate ρ
 /// from the eta variance, so the model fits.
 fn residual_correlation_partly_confounded_eta(
-    model: &CompiledModel, population: &Population,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
 ) -> Vec<Diagnostic> {
     let (Some(line), Some(m)) =
-        (residual_correlation_line(model), subject_partition_match(model, population))
+        (residual_correlation_line(model), subject_partition_match(model, population, params))
     else {
         return Vec::new();
     };
@@ -5360,26 +5360,38 @@ fn residual_correlation_partly_confounded_eta(
 /// eta is additive in `y`, and the error is homoscedastic within a subject — additive, not
 /// log-transformed, with no magnitude expression or `weight =` — since only then is the
 /// eta's covariance the same compound symmetry `cs` adds.
+///
+/// Only the eta whose variance `params` estimates count, and only while ρ and σ are both
+/// estimated too: with any one of the three held, the diagonal `σ² + ω²` and the
+/// off-diagonal `ρσ² + ω²` identify the other two.
 fn subject_partition_match(
-    model: &CompiledModel, population: &Population,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
 ) -> Option<PartitionMatch> {
     let serial = model.residual_serial.as_ref()?;
     let homoscedastic = model.error_model == crate::types::ErrorModel::Additive
         && !model.log_transform
         && model.ruv_magnitude.is_none();
+    let fixed = |flags: &[bool], i: usize| flags.get(i).copied().unwrap_or(false);
+    let etas: Vec<String> = model
+        .etas_additive_in_y
+        .iter()
+        .filter(|e| {
+            let k = model.eta_names.iter().position(|n| n == *e);
+            k.is_some_and(|k| !fixed(&params.omega_fixed, k))
+        })
+        .cloned()
+        .collect();
     if serial.kind != crate::types::ResidualSerialKind::Cs
-        || serial.additive_etas.is_empty()
+        || etas.is_empty()
         || !homoscedastic
+        || fixed(&params.theta_fixed, serial.rho_theta)
+        || fixed(&params.sigma_fixed, 0)
     {
         return None;
     }
-    Some(partition_match(
-        model,
-        population,
-        "the subject".to_string(),
-        serial.additive_etas.clone(),
-        &|s: &Subject| vec![0; s.obs_times.len()],
-    ))
+    Some(partition_match(model, population, "the subject".to_string(), etas, &|s: &Subject| {
+        vec![0; s.obs_times.len()]
+    }))
 }
 
 /// The one partition count both halves of gate B read (#1082 PR5, decision
@@ -6885,7 +6897,7 @@ pub(crate) fn check_model_data_warnings_rule(
     diags.extend(output_mixnum_is_class(model, population));
     diags.extend(residual_correlation_inert(model, population));
     diags.extend(residual_correlation_partly_confounded(model, population, iov_rule));
-    diags.extend(residual_correlation_partly_confounded_eta(model, population));
+    diags.extend(residual_correlation_partly_confounded_eta(model, population, init_params));
 
     // A compartment-free model (#811) has nothing for a dose to land in, so every
     // dose record the reader parsed is silently dropped from the prediction —

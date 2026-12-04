@@ -285,8 +285,10 @@ it.
   `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA`. "Additive" is read off the
   model: every route from the η to `y` passes through `+` and `-` only, and none
   through a state, an `if` condition or a conditional assignment. A log-normal η,
-  a proportional, combined, weighted or log-transformed error, and `ar1`/`car1`
-  are not refused: there the two covariances differ row by row.
+  a proportional, combined, weighted or log-transformed error, an η that moves
+  two `y[CMT=…]` readouts by different amounts, and `ar1`/`car1` are not refused:
+  there the two covariances differ row by row. Nor is a model that holds ρ, σ or
+  the η's ω (`FIX`): the other two are then identified.
 - **`ar1`** is for serial dependence: the correlation decays with the number of
   visits between two rows. On the naproxen data it fits 6 OFV points better than
   `cs` for the same one parameter.

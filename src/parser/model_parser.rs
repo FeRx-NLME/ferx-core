@@ -5242,7 +5242,7 @@ pub fn parse_full_model_with(
     // #3210: turns the inner stall escape on by default.
     let prediction_has_kink = prediction_has_kink(&indiv_stmts, &readout, &states);
     // #2928: read by the `cs`-over-whole-subjects confounding gate.
-    let additive_etas = match &correlation_decl {
+    let etas_additive_in_y = match &correlation_decl {
         Some(_) => etas_additive_in_y(
             &indiv_stmts,
             &states.readout(&readout, blocks.contains_key("scaling")),
@@ -5539,7 +5539,6 @@ pub fn parse_full_model_with(
     let residual_serial = match &correlation_decl {
         Some(decl) => {
             resolve_correlation(decl, &parsed_error_model, !block_sigmas.is_empty(), &thetas)?
-                .map(|serial| crate::types::ResidualSerial { additive_etas, ..serial })
         }
         None => None,
     };
@@ -5963,6 +5962,7 @@ pub fn parse_full_model_with(
     let model = CompiledModel {
         plan_id: Default::default(),
         residual_serial: residual_serial.clone(),
+        etas_additive_in_y,
         priors: declared_priors,
         // `[priors] from_fit` is read further down, once `extract_blocks` output
         // is in scope, and assigned onto `model` there.
@@ -21462,12 +21462,7 @@ fn resolve_correlation(
     if spec.fixed && spec.init == 0.0 {
         return Ok(None);
     }
-    Ok(Some(crate::types::ResidualSerial {
-        kind: decl.kind,
-        rho_theta,
-        by: decl.by.clone(),
-        additive_etas: Vec::new(),
-    }))
+    Ok(Some(crate::types::ResidualSerial { kind: decl.kind, rho_theta, by: decl.by.clone() }))
 }
 
 fn parse_error_model(
@@ -25439,13 +25434,13 @@ fn level_block_eta_coupling(
     EtaCoupling { eta: eta_name.to_string(), kappa: false, share: None, funnels, reach }
 }
 
-/// The subject-level random effects that move `y` by exactly `c·η`, `c` a nonzero integer
-/// constant (#2928): every route from `η` to each `y` readout passes only through `+` and `-`
+/// The subject-level random effects that move every `y` readout by the same `c·η`, `c` a
+/// nonzero integer constant (#2928): every route from `η` to each readout passes only through `+` and `-`
 /// (`E0 = TVE0 + ETA_E0`, `y = E0 + SL * TIME`). Such an `η` adds `c²ω²` to every pair of a
 /// subject's rows, which is the covariance a compound-symmetry `correlation` over the whole
 /// subject estimates under an additive error, so the two are not identified together. Read by
 /// `fit()`'s `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA` gate through
-/// `ResidualSerial::additive_etas`.
+/// `CompiledModel::etas_additive_in_y`.
 ///
 /// `readout` is every `y` readout with the states in place ([`StateInputs::readout`]).
 /// Sufficient, not necessary: an `η` that reaches a state, sits in an `if` condition, a
@@ -25514,11 +25509,13 @@ fn etas_additive_in_y(
                     || states.feeds.iter().any(|f| {
                         coef(&Expression::Variable(f.clone()), &reach_out, &assigns, k) != Some(0)
                     }));
-            let coefs: Vec<Option<i32>> =
-                readout.iter().map(|e| coef(e, &reach_out, &assigns, k)).collect();
+            // One coefficient shared by every readout: per-CMT readouts that the η
+            // shifts by different amounts (or not at all) give a covariance that differs
+            // between endpoints, which `cs` over the whole subject does not.
+            let first = readout.first().and_then(|e| coef(e, &reach_out, &assigns, k));
             !reaches_state
-                && coefs.iter().all(Option::is_some)
-                && coefs.iter().any(|c| c.is_some_and(|c| c != 0))
+                && first.is_some_and(|c| c != 0)
+                && readout.iter().all(|e| coef(e, &reach_out, &assigns, k) == first)
         })
         .map(|(_, name)| name.clone())
         .collect()

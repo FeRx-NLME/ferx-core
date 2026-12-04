@@ -39,12 +39,7 @@ fn a_correlation_line_compiles_to_its_structure() {
         .expect("parses");
         assert_eq!(
             m.residual_serial,
-            Some(ResidualSerial {
-                kind: want,
-                rho_theta: 2,
-                by: vec!["ARM".into()],
-                additive_etas: vec![],
-            })
+            Some(ResidualSerial { kind: want, rho_theta: 2, by: vec!["ARM".into()] })
         );
         // `by` columns are required data columns, and ρ counts as used.
         assert!(m.referenced_covariates.contains(&"ARM".to_string()));
@@ -325,7 +320,7 @@ fn iiv_on_ruv_after_an_if_else_with_independent_sigmas_parses() {
     }
 }
 
-/// `ResidualSerial::additive_etas` of a compartment-free model whose `[individual_parameters]`
+/// `CompiledModel::etas_additive_in_y` of a compartment-free model whose `[individual_parameters]`
 /// body is `indiv` and whose `y` readout is `y` (#2928).
 fn additive_etas(indiv: &str, y: &str) -> Vec<String> {
     let src = format!(
@@ -335,7 +330,7 @@ fn additive_etas(indiv: &str, y: &str) -> Vec<String> {
          y = {y}\n[error_model]\n  DV ~ additive(ADD_ERR)\n  correlation cs(RHO) by ID\n"
     );
     let m = parse_model_string(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
-    m.residual_serial.expect("the line is kept").additive_etas
+    m.etas_additive_in_y
 }
 
 /// #2928: which random effects move `y` by a constant multiple of themselves. Each row
@@ -397,6 +392,37 @@ fn an_eta_through_a_state_is_not_additive() {
     {
         let src = format!("{}{scaling}", text(RHO, "", error));
         let m = parse_model_string(&src).unwrap_or_else(|e| panic!("{label}: {e}\n{src}"));
-        assert_eq!(m.residual_serial.unwrap().additive_etas, Vec::<String>::new(), "{label}");
+        assert_eq!(m.etas_additive_in_y, Vec::<String>::new(), "{label}");
+    }
+}
+
+/// #2928 review: per-CMT readouts must share one nonzero coefficient. An η added to the
+/// CMT-1 readout only correlates CMT-1 rows, while `cs` over the subject correlates every
+/// pair, so the two are told apart; so are two different coefficients.
+/// Dies under: the classifier accepting any nonzero readout coefficient (the `[1, 0]` and
+/// `[1, -1]` rows), or requiring a nonzero one on the first readout only.
+#[test]
+fn per_cmt_readouts_need_one_common_coefficient() {
+    let odes = |y1: &str, y2: &str| {
+        format!(
+            "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  theta TVV(50.0, 5.0, 500.0)\n  \
+             theta RHO(0.3, 0.0, 0.95)\n  omega ETA_CL ~ 0.09\n  omega ETA_E0 ~ 1.0\n  \
+             sigma ADD_ERR ~ 1.0 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+             V = TVV\n[structural_model]\n  ode(states=[central, effect])\n[odes]\n  \
+             d/dt(central) = -CL/V * central\n  d/dt(effect) = central/V - effect\n\
+             [scaling]\n  y[CMT=1] = {y1}\n  y[CMT=2] = {y2}\n[error_model]\n  \
+             DV ~ additive(ADD_ERR)\n  correlation cs(RHO) by ID\n"
+        )
+    };
+    let cases: &[(&str, &str, &str, &[&str])] = &[
+        ("both", "central / V + ETA_E0", "effect + ETA_E0", &["ETA_E0"]),
+        ("CMT 1 only", "central / V + ETA_E0", "effect", &[]),
+        ("CMT 2 only", "central / V", "effect + ETA_E0", &[]),
+        ("opposite signs", "central / V + ETA_E0", "effect - ETA_E0", &[]),
+    ];
+    for (label, y1, y2, want) in cases {
+        let src = odes(y1, y2);
+        let m = parse_model_string(&src).unwrap_or_else(|e| panic!("{label}: {e}\n{src}"));
+        assert_eq!(m.etas_additive_in_y, *want, "{label}");
     }
 }
