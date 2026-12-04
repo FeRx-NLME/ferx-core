@@ -981,9 +981,9 @@ pub(crate) fn pk_only_row_occasion(subject: &Subject, m: usize) -> Option<u32> {
 /// The occasion label for observation `j`'s `$PK` on the IOV path, or `None` (κ = 0) when
 /// the subject stores no observation labels, as for an unlabelled dose or pk-only row (#3271).
 /// Read by the structural parameters (`fill_iov_record_params`, `fill_iov_record_table`), the
-/// adjoint recorder's records (`record_pk_inputs`) and the reported parameter columns.
-/// `predict_iov`'s `[scaling]` and readout passes reach κ = 0 separately, through
-/// `subject.occasions.is_empty()`.
+/// adjoint recorder's records (`record_pk_inputs`), the reported parameter columns and
+/// `predict_iov`'s per-occasion `[scaling]` and readout passes (#3278); a subject with no
+/// labels at all takes those passes' `subject.occasions.is_empty()` κ = 0 branch.
 /// NONMEM has no spelling of this row (every record carries `OCC`); the data reader labels
 /// every observation or none, so only a hand-built subject reaches `None` with groups present.
 pub(crate) fn obs_row_occasion(subject: &Subject, j: usize) -> Option<u32> {
@@ -1859,6 +1859,15 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
         add_analytical_init_with(model, subject, theta, eta_bsv, Some(iov), &mut preds);
     }
 
+    // The occasion groups of the per-occasion `[scaling]` and readout passes below: the
+    // layout's, then the observations past the end of `occasions`, which
+    // [`obs_row_occasion`] leaves unlabelled (κ = 0, `u32::MAX`) as the structure does
+    // (#3278). The tail is empty unless a hand-built subject labels only some observations.
+    let unlabelled: Vec<usize> = (subject.occasions.len()..preds.len()).collect();
+    let obs_groups = || {
+        let tail = (!unlabelled.is_empty()).then_some((u32::MAX, unlabelled.as_slice()));
+        layout.groups().iter().map(|(occ, obs)| (*occ, obs.as_slice())).chain(tail)
+    };
     // `[scaling]` applied **per occasion** so a κ-dependent scale uses that occasion's κ.
     if !matches!(model.scaling, ScalingSpec::None) {
         // Guard on `subject.occasions`, NOT `occ_groups`: dose-only occasions are groups
@@ -1876,12 +1885,12 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
             // Dividing in place makes "exactly one group" load-bearing: a twice-owned
             // observation would be divided twice.
             debug_assert_eq!(
-                layout.groups().iter().map(|(_, o)| o.len()).sum::<usize>(),
+                obs_groups().map(|(_, o)| o.len()).sum::<usize>(),
                 preds.len(),
                 "every observation is owned by exactly one occasion group"
             );
-            for (occ_id, obs_indices) in layout.groups() {
-                let combined = combined_for(*occ_id);
+            for (occ_id, obs_indices) in obs_groups() {
+                let combined = combined_for(occ_id);
                 let scales = obs_scale_divisors(
                     model,
                     subject,
@@ -1903,11 +1912,11 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
         // Guarded on `subject.occasions` for the scaling pass's reason; unlabelled
         // subjects fall through to the shared κ = 0 call below.
         let raw = preds.clone();
-        for (occ_id, obs_indices) in layout.groups() {
+        for (occ_id, obs_indices) in obs_groups() {
             if obs_indices.is_empty() {
                 continue;
             }
-            let combined = combined_for(*occ_id);
+            let combined = combined_for(occ_id);
             let mut occ_preds = raw.clone();
             apply_analytic_readout(model, subject, theta, &combined, &mut occ_preds);
             for &j in obs_indices {
