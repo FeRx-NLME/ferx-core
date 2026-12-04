@@ -3421,7 +3421,7 @@ fn find_ebe_solve(
             stop_precond,
             &stall_at,
             short_line_search,
-            &|| fd_taken.get() == 0,
+            &|| !kink::kink_suspected(model, policy.kick) && fd_taken.get() == 0,
             // Not on every model (#3159 land): on by default it fired 390 times in a smooth
             // transit fit, and the EBEs it moved broke BOBYQA's convergence.
             kink::kink_escape_allowed(model, use_analytic, policy.kick),
@@ -4575,7 +4575,7 @@ fn find_ebe_iov_seeded(
         None,
         &stall_at,
         false,
-        &|| fd_taken.get() == 0,
+        &|| !kink::kink_suspected(model, kick) && fd_taken.get() == 0,
         kink::kink_escape_allowed(model, analytic_iov_inner, kick),
     );
     // On BFGS failure, recover exactly as the non-IOV `find_ebe` does (cold seed = prior
@@ -6861,12 +6861,6 @@ fn inner_minimize_with_prime(
         x.copy_from_slice(&end);
         return exit;
     }
-    // No gradient-verified ODE steps where the kink escape is armed (#3282, CI): the escape
-    // runs from the stall stop, which those steps carry the solve past, and across a kink a
-    // gradient that halves is not a step toward the minimum. Measured on Linux on the clipped
-    // readout of `tests/inner_kink_nonsmooth.rs`: with the steps on there, its one-iteration
-    // kicked fit ended at −4831.005 instead of −4835.241, above the unkicked one.
-    let smooth_exact_grad = || !allow_kink_escape && exact_grad();
     let exit = if inner_use_lbfgs(n) {
         lbfgs_run(
             obj,
@@ -6880,7 +6874,7 @@ fn inner_minimize_with_prime(
             stop_precond,
             stall_at,
             short_line_search,
-            &smooth_exact_grad,
+            exact_grad,
             allow_kink_escape,
         )
     } else {
@@ -6897,7 +6891,7 @@ fn inner_minimize_with_prime(
             stop_precond,
             stall_at,
             short_line_search,
-            &smooth_exact_grad,
+            exact_grad,
             allow_kink_escape,
         )
     };
@@ -8067,7 +8061,9 @@ fn exact_step_verified_by_gradient(
 /// scope prediction: a subject in the analytic scope can still fall back to FD at a declined
 /// point, and one outside it (an IOV subject with correlated residual rows) can still be served
 /// by the kernel's exact gradient (#3282 review). A solve that has taken one FD gradient stays
-/// out of the ODE arm.
+/// out of the ODE arm. Both callers also answer `false` on an objective that may be kinked
+/// (`kink::kink_suspected`), whatever the gradient: there a gradient that halves is not
+/// progress, and the kink escape runs from the stall stop the verified steps would pass.
 type GradExact<'a> = dyn Fn() -> bool + 'a;
 
 /// Whether a sub-resolution step is verified by the gradient before the line search

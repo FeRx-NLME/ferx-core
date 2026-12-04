@@ -5030,12 +5030,13 @@ fn a_correlated_residual_iov_warm_solve_completes_a_small_move_of_its_mode() {
 /// | either, `gradient = fd` | finite differences | none |
 /// | η-only subject of the κ model (inside `analytic_inner_grad_supported`) | finite differences | none |
 /// | η-only, the model without κ, `inner_kick` (the kink escape armed) | exact | none |
+/// | IOV, `inner_kick` (exact, but no escape: outside `analytic_iov_inner`) | exact | none |
 ///
 /// Mutations: drop the `fd_taken` count from a route's `fd` closure -> its `gradient = fd`
 /// solve asks; key the non-IOV solve on `use_analytic` -> the κ model's η-only row asks; key
-/// the IOV solve on `analytic_iov_inner` -> the first row does not; drop `!allow_kink_escape`
-/// from `inner_minimize_with_prime`'s gate -> the `inner_kick` row asks. (An FD gradient asked
-/// rarely halves, so counting verified steps instead would miss the first mutation.)
+/// the IOV solve on `analytic_iov_inner` -> the first row does not; drop `kink_suspected` from
+/// either caller's gate -> that route's `inner_kick` row asks. (An FD gradient asked rarely
+/// halves, so counting verified steps instead would miss the first mutation.)
 #[test]
 fn only_exact_gradients_verify_an_ode_step() {
     let no_kappa = |m: &str| {
@@ -5062,6 +5063,7 @@ fn only_exact_gradients_verify_an_ode_step() {
         ("η-only, no κ, gradient = fd", no_kappa(BLOCK_SIGMA_IOV), false, true, false, false),
         ("η-only subject of the κ model", BLOCK_SIGMA_IOV.to_string(), false, false, false, false),
         ("η-only, no κ, inner_kick", no_kappa(BLOCK_SIGMA_IOV), false, false, true, false),
+        ("IOV, inner_kick", BLOCK_SIGMA_IOV.to_string(), true, false, true, false),
     ];
     for (label, src, iov, forced, kick, expect) in cases {
         let mut m = crate::parser::model_parser::parse_model_string(&src).unwrap();
