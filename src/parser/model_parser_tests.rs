@@ -36146,7 +36146,7 @@ fn a_theta_dependent_gather_index_selects_its_level_in_the_recording() {
         })],
     };
     let run = |bc: &Bytecode, th1: f64| {
-        kj::begin();
+        let _rec = kj::begin();
         let th = [kj::Tr::theta(0, 5.0), kj::Tr::theta(1, th1)];
         let y = eval_bytecode_g(bc, &th, &[], &[2.0], &[], &[], &mut Vec::new());
         (y.recorded(), kj::end(Some(vec![y.reg()])))

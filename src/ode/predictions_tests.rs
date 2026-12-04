@@ -15066,7 +15066,7 @@ fn the_recorded_rhs_jacobian_matches_the_f64_one() {
     for (u, t) in [([5.0, 3.0, 0.5], 1.7), ([0.4, 80.0, 2.0], 9.0)] {
         let (mut want_j, mut want_ft) = (vec![0.0; n * n], vec![0.0; n]);
         assert!(jac(&u, &p, t, &mut want_j, &mut want_ft));
-        kj::begin();
+        let _rec = kj::begin();
         let ut: Vec<kj::Tr> = u.iter().enumerate().map(|(j, &x)| kj::Tr::theta(j, x)).collect();
         let pt: Vec<kj::Tr> = p.iter().map(|&x| kj::Tr::from_f64(x)).collect();
         let rhs = |u: &[kj::Tr], p: &[kj::Tr], t: kj::Tr, du: &mut [kj::Tr]| {
@@ -16580,7 +16580,7 @@ fn the_window_end_side_of_a_stage_is_a_guard_of_the_plan() {
     };
     // The plan recorded at `window` (θ slot 0): the forcing's value at stage `t`.
     let record = |window: f64| {
-        kj::begin();
+        let _rec = kj::begin();
         let w = kj::Tr::theta(0, window);
         let c = |v: f64| <kj::Tr as PkNum>::from_f64(v);
         let params: Vec<kj::Tr> =

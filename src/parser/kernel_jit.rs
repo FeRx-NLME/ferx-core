@@ -386,13 +386,12 @@ impl Rec {
 
 thread_local! {
     /// This thread's open recordings, innermost last: only the last records. A stack, not one
-    /// slot, because recordings on one thread nest whenever rayon runs a stolen job on a worker
-    /// that waits in a nested `join` mid-recording, and that nesting is strictly LIFO — the
-    /// stolen job ends its recording before the outer one resumes. One slot let the inner
-    /// `begin` replace the outer recording, which then ended with the inner one's code or with
-    /// none (#3116). A recording a panic unwound past stays below the later ones, which still
-    /// record correctly above it; [`recording_open`] then answers `true` on that thread, which
-    /// only routes its value passes to the native path and skips counters.
+    /// slot, so a recording opened inside another on the same thread — a job rayon steals while
+    /// the worker waits in a `join` mid-recording, strictly LIFO — cannot replace the outer one
+    /// and leave it ending with the inner one's code or with none (#3116). No production path
+    /// nests today (nothing between [`begin`] and [`end`] calls rayon); the stack keeps that
+    /// from silently mattering if one ever does. A recording a panic unwinds past is closed by
+    /// its [`Open`] guard.
     static REC: RefCell<Vec<Rec>> = const { RefCell::new(Vec::new()) };
     /// The last recording's emptied hash-consing maps ([`begin`] takes them).
     #[allow(clippy::type_complexity)]
@@ -1260,7 +1259,7 @@ fn derivs_of(
     x: &[f64], n_out: usize, second: bool, f: &dyn Fn(&[Tr]) -> Option<Vec<Tr>>,
 ) -> Result<(Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>), String> {
     let n = x.len();
-    begin();
+    let _rec = begin();
     let y = f(&x.iter().enumerate().map(|(j, &v)| Tr::theta(j, v)).collect::<Vec<_>>());
     let y = y.filter(|y| y.len() == n_out).map(|y| y.iter().map(|v| v.reg()).collect());
     let plan = end(y)
@@ -1332,10 +1331,28 @@ fn derivs_of(
 }
 
 /// Open a recording on this thread, inside any already open ([`REC`]): it records until its
-/// [`end`], then the enclosing one resumes as it was.
-pub(crate) fn begin() {
+/// [`end`], then the enclosing one resumes as it was. Hold the returned guard until then: if a
+/// panic unwinds past it first, it closes the recording (and any opened above it), so an
+/// abandoned recording never stays on the thread to take the enclosing one's code.
+pub(crate) fn begin() -> Open {
     let (cse, guarded) = SPARE.take();
-    REC.with(|r| r.borrow_mut().push(Rec { cse, guarded, ..Rec::default() }));
+    REC.with(|r| {
+        let mut r = r.borrow_mut();
+        r.push(Rec { cse, guarded, ..Rec::default() });
+        Open(r.len() - 1)
+    })
+}
+
+/// A recording [`begin`] opened: its depth in [`REC`]. Dropped after its [`end`] it does
+/// nothing; dropped before, it closes the recording.
+#[must_use = "the recording is closed as soon as this guard drops"]
+pub(crate) struct Open(usize);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        // `try_with`: a thread's guards may drop while its locals are destroyed.
+        let _ = REC.try_with(|r| r.borrow_mut().truncate(self.0));
+    }
 }
 
 /// A finished recording: the program and the guard's register.
@@ -1483,7 +1500,7 @@ pub(crate) fn recorded(
     // infusion duration crossing its observations) would keep a template per structure it
     // meets, and replay against each of them first: recorded afresh, it keeps none.
     let transient = || {
-        begin();
+        let _rec = begin();
         rec(|r| r.transient = true);
         end(f())
     };
@@ -1491,7 +1508,7 @@ pub(crate) fn recorded(
         return transient();
     }
     if let Some(alts) = known.map(|k| k.alts).filter(|a| !a.is_empty()) {
-        begin();
+        let _rec = begin();
         rec(|r| {
             r.family = Some(family.clone());
             r.replay = Some(alts[0].clone());
@@ -1512,7 +1529,7 @@ pub(crate) fn recorded(
             Err(_) => {}
         }
     }
-    begin();
+    let _rec = begin();
     rec(|r| r.family = Some(family.clone()));
     end(f())
 }
