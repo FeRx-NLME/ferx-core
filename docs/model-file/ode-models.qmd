@@ -511,9 +511,9 @@ fewer. A block keeps the interpreter if it uses a statement-level `if (cond) { .
 other than the states, the individual parameters, its own intermediate variables, literals and
 the time variables. `sqrt` compiles (as `sqrt(max(x, 0))`, the interpreter's guard, with a
 zero derivative where the argument is not positive), so a
-quasi-steady-state root such as `2 * KSS * CT / (sqrt(B * B + 4 * KSS * CT) - B)` no longer
-needs to be written with `^ 0.5` to get native code (write it in that form rather than
-`0.5 * (B + sqrt(...))`, see [below](#stable-quadratic-root)).
+quasi-steady-state root no longer needs to be written with `^ 0.5` to get native code. Which
+form of that root to write, so that it does not lose precision, is described
+[below](#stable-quadratic-root).
 
 Whole fits (FOCEI with the covariance step, one thread) with forward native code alone
 ("before") and with the direct stepper calls, the compiled reverse pass and the PK-space
@@ -884,13 +884,13 @@ stiffness, not accuracy, is what is capping the step size.
 A quasi-steady-state or binding model usually takes its free concentration as the positive root
 of a quadratic, `0.5 * (B + sqrt(B * B + 4 * KSS * CT))`, with `B = CT - RT - KSS`. When the
 target far exceeds the drug (`B` large and negative), this form subtracts two nearly equal
-numbers: with `B ≈ −4e7` and a root of `0.02`, the value carries a relative rounding error of
-about `1e-8`, up to `2e-5` as `CT` approaches zero. The prediction hardly notices. The analytic
-gradient does: an explicit stepper (`rk45`, and `auto` while it stays explicit) amplifies that
-noise in the fast binding mode into the η-derivatives. On the model of
-[#2846](https://github.com/FeRx-NLME/ferx-core/issues/2846) the reported OFV was 1119 where the
-right value is 429.89, and full fits ended with three parameters at their lower bounds. Write
-the same root as
+numbers. On the model of [#2846](https://github.com/FeRx-NLME/ferx-core/issues/2846)
+(`B ≈ −4e7`, a root near `0.02`) the computed root is off by up to about `3e-8` relative, and by
+up to `2e-5` as `CT` approaches zero. The prediction hardly notices. The analytic gradient does:
+an explicit stepper (`rk45`, and `auto` while it stays explicit) amplifies that noise in the fast
+binding mode into the η-derivatives. At that model's true parameter values (`maxiter = 0`) the
+OFV was 1119 where `vern7` and `rodas5p` give 429.89, and a fit from those values ended with
+three parameters at their lower bounds. Write the same root as
 
 ```
 CF = 2 * KSS * CT / (sqrt(B * B + 4 * KSS * CT) - B)    # B < 0: target in excess
@@ -900,8 +900,13 @@ CF = 0.5 * (B + sqrt(B * B + 4 * KSS * CT))             # B ≥ 0: drug in exces
 The two lines are the same function, and each is accurate on its own side of `B = 0`: where one
 cancels, the other does not. Use the first when the target is in excess over the whole dosing
 range, the usual case for a quasi-steady-state model. On the #2846 model it gives the right OFV
-under pinned `rk45` with the analytic gradient, and a full fit reaches the optimum in about 30 s,
-where `vern7` on the original form took about 290 s.
+under pinned `rk45` with the analytic gradient, and a fit from the true values reaches the same
+optimum as `vern7` (OFV 423.67) in about 30 s on two threads, where `vern7` on the original form
+took about 290 s. That is one model and one start; a fit from a poor start can still stop at a
+local minimum. When `B` changes sign over the dosing range, neither line is accurate on both
+sides; an inline `if (B < 0) ... else ...` joins them, but a branch on a state in `[odes]`
+currently sends every subject to finite-difference derivatives
+([#3350](https://github.com/FeRx-NLME/ferx-core/issues/3350)).
 
 ### Letting ferx pick the stepper (`ode_method = auto`) {#letting-ferx-pick-the-stepper-ode_method--auto}
 
