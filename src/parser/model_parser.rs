@@ -4035,10 +4035,13 @@ pub fn parse_model_file(path: &Path) -> Result<CompiledModel, String> {
 }
 
 /// Parse a full model file including simulation spec, initial values, and fit options.
+///
+/// The read and its failures are [`crate::ModelSource::read`]'s,
+/// so the file is named on this path too (#3227): an unreadable file fails with
+/// `cannot read the model file {path}: {e}.`, one that does not parse with
+/// `error parsing the model file {path}: {e}`.
 pub fn parse_full_model_file(path: &Path) -> Result<ParsedModel, String> {
-    let content =
-        std::fs::read_to_string(path).map_err(|e| format!("Failed to read model file: {}", e))?;
-    parse_full_model_source(&content, path)
+    crate::io::model_source::ModelSource::read(path).map(|src| src.parsed)
 }
 
 /// [`parse_full_model_file`] on text already read from `path`: relative paths
@@ -4241,7 +4244,8 @@ pub fn parse_full_model_with(
     // everything below — including the absorption twin reconstructed on the next
     // line, which re-emits these very blocks — sees a plain classical model. A
     // twin built from un-desugared text would silently carry no covariate effect.
-    let covariate_model = apply_covariate_model_block(&mut extracted, bindings)?;
+    let covariate_model =
+        apply_covariate_model_block(&mut extracted, bindings, &mut deprecated_block_warnings)?;
     // `[eta_shape]` desugaring (#1716), after `[covariate_model]` so the lines it
     // generated are rewritten too, and before the absorption twin re-emits the
     // blocks: everything below sees inline `boxcox(ETA, SHAPE)` calls.
@@ -8331,7 +8335,7 @@ fn apply_eta_shape_block(
 /// microseconds; the alternative — re-deriving η/κ names by scanning the block
 /// text — would duplicate knowledge that already has exactly one owner.
 fn apply_covariate_model_block(
-    extracted: &mut ExtractedBlocks, bindings: &ParseBindings,
+    extracted: &mut ExtractedBlocks, bindings: &ParseBindings, warnings: &mut Vec<String>,
 ) -> Result<Option<crate::types::CovariateModelSpec>, String> {
     let Some(block_lines) = extracted.unnamed.get("covariate_model").cloned() else {
         return Ok(None);
@@ -8369,6 +8373,7 @@ fn apply_covariate_model_block(
         &mut parameters,
         &mut individual_parameters,
         &ctx,
+        warnings,
     )?;
 
     extracted.unnamed.insert("parameters".to_string(), parameters);

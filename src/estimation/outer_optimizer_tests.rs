@@ -4704,6 +4704,34 @@ fn plateau_but_inconsistent_cold_restart_is_not_converged() {
     assert!(!failure_is_converged_plateau(50, 40, Some(83.26), 121.36, true));
 }
 
+/// #2194: a stop the plateau check rejects on consistency says so, with both OFVs and the
+/// inner-loop advice, and files under `convergence` (not `ebe_start_dependent`). The pair
+/// straddles the consistency tolerance (`1e-3·(1 + 280.567) = 0.2816`): the issue's 0.4218
+/// gap is reported, a 0.2 gap is not; so is a cold solve below best-seen and a run with no
+/// best-seen objective. Dies if the helper ignores `cold_solve_is_consistent`, or if the
+/// message drops the convergence phrase or names the start-dependence token.
+#[test]
+fn a_plateau_rejected_on_consistency_says_why() {
+    let best = -280.567_495;
+    assert!(!failure_is_converged_plateau(149, 99, Some(best), -280.145_717, true));
+    let w = cold_consistency_rejection_warning(Some(best), -280.145_717).expect("rejected");
+    for part in
+        ["-280.1457", "-280.5675", "0.4218", "0.2816", "`inner_maxiter`", "`inner_restarts`"]
+    {
+        assert!(w.contains(part), "{part:?} missing: {w}");
+    }
+    let entry = crate::types::classify_warning(&w);
+    assert_eq!(
+        (entry.severity, entry.category),
+        (crate::types::WarningSeverity::Critical, crate::types::WarningCode::Convergence),
+        "{w}"
+    );
+    assert!(failure_is_converged_plateau(149, 99, Some(best), best + 0.2, true));
+    assert_eq!(cold_consistency_rejection_warning(Some(best), best + 0.2), None);
+    assert_eq!(cold_consistency_rejection_warning(Some(best), best - 1.0), None);
+    assert_eq!(cold_consistency_rejection_warning(None, best), None);
+}
+
 #[test]
 fn plateau_with_better_cold_restart_is_converged() {
     // A cold restart that ties or *improves* on best-seen passes the plateau check —

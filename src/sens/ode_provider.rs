@@ -910,6 +910,8 @@ pub(crate) fn integrate_tvcov_readout<T: crate::sens::num::vm::VmNum>(
         .as_ref()
         .expect("ode_analytical_supported (via ode_tvcov_supported) guarantees rhs_program");
     let opts = ode.effective_solver_opts();
+    // Before the lowering below, so the index is the one production's walk reads.
+    let run_through = crate::pk::pk_only_run_through(model, subject);
     // An `SS=1` zero-order dose is walked as the duration-modeled infusion it is lowered to
     // (#2786), as production's `resolve_subject_doses` does: its window end rides the `dur`
     // slot's jet through the modeled-dose machinery below.
@@ -982,6 +984,7 @@ pub(crate) fn integrate_tvcov_readout<T: crate::sens::num::vm::VmNum>(
         &dose_modeled_slot,
         &opts,
         None,
+        &run_through,
     );
 
     // Each observation reads against its own per-event covariate snapshot `pk_at_obs[j]`.
@@ -2606,6 +2609,10 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
     dose_modeled_slot: &[Option<(crate::types::RateMode, usize)>],
     opts: &crate::ode::solver::OdeSolverOptions,
     disposition: Option<&[T]>,
+    // The `EVID=2` rows integrated through rather than stopped at (#2764): production's
+    // `event_driven_walk` takes the same set (`pk::pk_only_run_through`), so both walks cut
+    // the same segments. Empty stops at every record.
+    run_through: &[bool],
 ) -> Vec<Vec<T>> {
     let n_obs = obs_times.len();
     let mut states: Vec<Vec<T>> = vec![vec![T::from_f64(0.0); n_states]; n_obs];
@@ -3088,7 +3095,9 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
         tl.push((tf(t), K_OBS, j));
     }
     for (m, &t) in subject.pk_only_times.iter().enumerate() {
-        tl.push((tf(t), K_PKONLY, m));
+        if !run_through.get(m).copied().unwrap_or(false) {
+            tl.push((tf(t), K_PKONLY, m));
+        }
     }
     // #486: break at each zero-order window end `w_end` (idx = the `zero_windows` index) so
     // every segment is fully inside or outside every window — the invariant the per-segment

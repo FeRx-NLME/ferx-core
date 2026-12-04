@@ -37615,3 +37615,29 @@ fn a_covariate_named_used_is_reserved() {
     let ok = block("USED_DOSE continuous").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(ok[0].name, "USED_DOSE");
 }
+
+// ─── #3227: `parse_full_model_file` names the file it cannot read or parse ──
+
+/// Both failures name the file, as `ModelSource::read` does, and a parse failure
+/// keeps the parser's own message after the path.
+///
+/// Mutation — return `parse_full_model_source`'s error unwrapped: the parse
+/// assertion; read with `read_to_string` and the old `Failed to read model file`:
+/// the read assertion.
+#[test]
+fn parse_full_model_file_names_the_file_it_cannot_read_or_parse() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("absent.ferx");
+    let err = parse_full_model_file(&missing).err().expect("a missing file fails");
+    let want = format!("cannot read the model file {}: ", missing.display());
+    assert!(err.starts_with(&want), "{err}");
+    assert!(!err.contains("error parsing"), "{err}");
+
+    let broken = dir.path().join("broken.ferx");
+    std::fs::write(&broken, "[scalings]\n  V = 1.0\n").unwrap();
+    let err = parse_full_model_file(&broken).err().expect("an unknown block fails");
+    let want =
+        format!("error parsing the model file {}: Unknown block `[scalings]`", broken.display());
+    assert!(err.starts_with(&want), "{err}");
+    assert!(!err.contains("cannot read"), "{err}");
+}

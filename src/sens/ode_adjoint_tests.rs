@@ -1419,6 +1419,120 @@ fn ode_time_varying_covariate_on_the_event_walk_matches_reconverged_fd() {
     assert!(worst < 4e-6, "worst relative difference {worst:.2e}");
 }
 
+/// `ODE_TVCOV` with clearance drifting in `TIME`, which keeps the segments off the exact
+/// linear path and on the adaptive stepper, whose step sequence a restart changes (#2764).
+fn diary_model(reltol: f64, abstol: f64) -> CompiledModel {
+    let src = ODE_TVCOV.replace("- (CL/V) * central", "- (CL/V) * central / (1.0 + 0.02 * TIME)");
+    assert_ne!(src, ODE_TVCOV);
+    with_tol(parse_model_string(&src).unwrap(), reltol, abstol)
+}
+
+/// [`diary_model`] under a dose diary (#2764): an `EVID=2` row every half hour, `WT` changing
+/// only after t = 6 and t = 16, each record carrying the `WT` in force over the interval
+/// ending at it. With `keep_all` false only the two rows where `WT` changes are kept.
+fn diary_subject(model: &CompiledModel, keep_all: bool) -> Subject {
+    let wt_at = |t: f64| {
+        HashMap::from([(
+            "WT".to_string(),
+            if t <= 6.0 {
+                70.0
+            } else if t <= 16.0 {
+                82.0
+            } else {
+                75.0
+            },
+        )])
+    };
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let times = [1.0, 2.0, 4.0, 8.0, 13.0, 14.0, 18.0, 24.0];
+    let mut s = subject_shell(doses.clone(), &times);
+    s.covariates.insert("WT".into(), 70.0);
+    s.obs_covariates = times.iter().map(|&t| wt_at(t)).collect();
+    s.dose_covariates = doses.iter().map(|d| wt_at(d.time)).collect();
+    s.pk_only_times =
+        (1..48).map(|i| 0.5 * i as f64).filter(|&t| keep_all || t == 6.0 || t == 16.0).collect();
+    s.pk_only_raw_times = s.pk_only_times.clone();
+    s.pk_only_covariates = s.pk_only_times.iter().map(|&t| wt_at(t)).collect();
+    let preds = crate::pk::compute_predictions_with_tv(
+        model,
+        &s,
+        &model.default_params.theta,
+        &[0.1, -0.05],
+    );
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.15 * (1.3 * j as f64).sin())).collect();
+    s
+}
+
+/// #2764: the value walk and the dual walk both run through an `EVID=2` row whose inputs
+/// equal the next record's, so a dataset carrying such rows predicts bit for bit as one
+/// without them, and the dual's value stays production's.
+///
+/// Regressions caught: either walk stopping at the redundant rows again (the full and
+/// thinned subjects then step differently: the liveness check below shows they move at this
+/// loose tolerance), the walks merging different sets (the dual's value leaves
+/// production's), or a row where `WT` changes being run through (the full subject then
+/// differs from the thinned one, which keeps those rows).
+#[test]
+fn redundant_evid2_rows_are_run_through_by_both_ode_walks() {
+    let model = diary_model(1e-4, 1e-6);
+    let (full, thinned) = (diary_subject(&model, true), diary_subject(&model, false));
+    let through = crate::pk::pk_only_run_through(&model, &full);
+    let kept: Vec<f64> =
+        full.pk_only_times.iter().zip(&through).filter(|&(_, &r)| !r).map(|(&t, _)| t).collect();
+    assert_eq!(kept, thinned.pk_only_times, "only the rows where WT changes stop the walk");
+    assert!(in_scope(&model, &full), "the fixture must reach the event walk");
+
+    let theta = &model.default_params.theta;
+    let eta = [0.1, -0.05];
+    let prod = |s: &Subject| crate::pk::compute_predictions_with_tv(&model, s, theta, &eta);
+    let (p_full, p_thin) = (prod(&full), prod(&thinned));
+    assert!(p_full.iter().all(|p| p.is_finite() && *p > 1e-3), "{p_full:?}");
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&p_full), bits(&p_thin), "value walk: full vs thinned");
+
+    // Liveness: stopping at every record, as the walk did before #2764, moves the values.
+    let mut ev = crate::pk::EventPkParams::with_capacity_for(&full);
+    crate::pk::compute_event_pk_params_into(&model, &full, theta, &eta, &mut ev);
+    let ode = model.ode_spec.as_ref().unwrap();
+    let restart = crate::ode::ode_predictions_event_driven(
+        ode,
+        &full,
+        theta,
+        &eta,
+        &ev.dose,
+        &ev.obs,
+        &ev.pk_only,
+        &ev.reset,
+    );
+    let moved = restart.iter().zip(&p_full).map(|(a, b)| (a - b).abs() / b).fold(0.0, f64::max); // nan-ok: every entry asserted finite above
+    eprintln!("restarting at every record moves the values by {moved:.2e}");
+    // Measured 9.3e-6 (macOS arm64); the bound sits two decades under it.
+    assert!(moved > 1e-7, "the fixture cannot tell restarting from running through");
+
+    let rows = |s: &Subject| exact_obs_grads(&model, s, theta, &eta).expect("in recorder scope");
+    let (r_full, r_thin) = (rows(&full), rows(&thinned));
+    for (j, (a, b)) in r_full.iter().zip(&r_thin).enumerate() {
+        assert_eq!(a.f.to_bits(), p_full[j].to_bits(), "dual value vs production, row {j}");
+        assert_eq!(a.f.to_bits(), b.f.to_bits(), "dual value: full vs thinned, row {j}");
+        assert_eq!(bits(&a.df_deta), bits(&b.df_deta), "dual ∂f/∂η: full vs thinned, row {j}");
+    }
+}
+
+#[test]
+fn ode_dose_diary_on_the_event_walk_matches_reconverged_fd() {
+    let model = diary_model(1e-8, 1e-10);
+    let s = diary_subject(&model, true);
+    assert!(crate::pk::pk_only_run_through(&model, &s).iter().any(|&r| r));
+    let worst = parity(&model, &s);
+    eprintln!("dose diary: worst relative difference {worst:.2e}");
+    // Measured 9.2e-9 vs reconverged FD (macOS arm64); about 5× headroom.
+    assert!(worst < 5e-8, "worst relative difference {worst:.2e}");
+}
+
 /// An estimated lag and a clearance that both read `X`, on the ODE and closed-form walks;
 /// under `iov` the lag also carries a κ.
 fn addl_lag_src(ode: bool, iov: bool) -> String {

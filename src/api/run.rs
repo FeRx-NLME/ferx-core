@@ -1014,7 +1014,7 @@ pub fn run_model_simulate_with_overrides(
 pub(crate) fn read_model_source(
     model_path: &str,
 ) -> Result<crate::io::model_source::ModelSource, EngineError> {
-    crate::io::model_source::ModelSource::load(Path::new(model_path), None, "", "")
+    crate::io::model_source::ModelSource::load(Path::new(model_path), None, "")
         .map_err(crate::api::model_source_refusal)
 }
 
