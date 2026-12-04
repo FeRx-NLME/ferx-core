@@ -2950,3 +2950,29 @@ fn a_sparse_pade_plan_skips_the_dense_terms_and_reuses_its_tables() {
     assert!(ratio < 0.5, "{terms} of {dense} dense multiply-adds ({:.1}%)", 100.0 * ratio);
     assert_eq!(builds, 0, "a second run reuses the thread's lane tables");
 }
+
+/// #3431 r1 finding 2: a transit series and an interpreter division recorded over the same two
+/// registers are two nodes, and each plan output carries its own value and gradient lanes: the
+/// series the partials of `stats::special::transit_series_partial` (`a = 4 + η₀`, `y = η₁`),
+/// the division `a/y`. Dies when the series takes `T_GAMMA + 2` (`T_VMDIV`) again: the second
+/// output is hash-consed onto the first.
+#[test]
+fn a_transit_series_and_a_division_over_the_same_registers_are_two_nodes() {
+    use crate::stats::special::transit_series_partial;
+    let at = [0.3, 0.5];
+    let out = run2(
+        |e| {
+            let a = e[0] + Tr::k(4.0);
+            vec![a.transit_series(e[1]), Tr::vm_div(a, e[1])]
+        },
+        at,
+        at,
+    );
+    let (a, y) = (4.0 + at[0], at[1]);
+    for (c, (i, j)) in [(0, 0), (1, 0), (0, 1)].into_iter().enumerate() {
+        close(out[0][c], transit_series_partial(a, y, i, j), &format!("series lane {c}"));
+    }
+    close(out[1][0], a / y, "division value");
+    close(out[1][1], 1.0 / y, "division ∂/∂η₀");
+    close(out[1][2], -a / (y * y), "division ∂/∂η₁");
+}

@@ -580,6 +580,10 @@ const T_CEIL: u8 = 33;
 const T_ROUND: u8 = 34;
 const T_SQRT_VM: u8 = 35;
 const T_GATE: u8 = 32;
+/// The transit flip-flop series ([`crate::stats::special::Bivariate::TransitSeries`]). Not
+/// `T_GAMMA + 2`: that is `T_VMDIV`, and a series and a division over the same two registers
+/// would hash-cons to one node (#3431 review).
+const T_TRANSIT_SERIES: u8 = 36;
 /// A comparison: this plus its `ir::Cc`.
 const T_CMP: u8 = 40;
 
@@ -691,7 +695,10 @@ impl Tr {
             return Self::k(v);
         }
         let (a, b) = (self.r as u32, x.r as u32);
-        let tag = T_GAMMA + kind.index();
+        let tag = match kind {
+            crate::stats::special::Bivariate::TransitSeries => T_TRANSIT_SERIES,
+            _ => T_GAMMA + kind.index(),
+        };
         let r = node(Some((tag, self.r, x.r, ((i as u64) << 8) | j as u64)), |d| Flat::GammaPq {
             d,
             a,
