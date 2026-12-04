@@ -37641,3 +37641,95 @@ fn parse_full_model_file_names_the_file_it_cannot_read_or_parse() {
     assert!(err.starts_with(&want), "{err}");
     assert!(!err.contains("cannot read"), "{err}");
 }
+
+/// #3306: a hazard written in `[event_model]` as `TVLAMBDA * exp(ETA_LAMBDA)` is a
+/// log mu-reference, exactly as the same line in `[individual_parameters]`, so SAEM
+/// gives TVLAMBDA its closed-form shift instead of the η-frozen numerical M-step (and
+/// stops warning that TVLAMBDA is not mu-referenced). Dies under: the
+/// `detect_endpoint_mu_refs` call removed.
+#[cfg(feature = "survival")]
+#[test]
+fn event_model_hazard_is_mu_referenced_on_the_rtte_anchor() {
+    let path =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/reference/rtte_exponential/rtte_exp.ferx");
+    let m = parse_model_string(&std::fs::read_to_string(path).unwrap()).expect("parses");
+    let r = m.mu_refs.get("ETA_LAMBDA").expect("ETA_LAMBDA is mu-referenced");
+    assert_eq!(r.theta_name, "TVLAMBDA");
+    assert_eq!(r.transform, crate::types::MuTransform::Log);
+    // What SAEM reads: the pair is eligible for the closed-form shift.
+    let split = crate::estimation::saem::classify_mu_ref_pairs(&m, &m.default_params.theta_lower);
+    assert_eq!(split.eligible, vec![(0, 0)]);
+}
+
+/// #3306: an endpoint mu-reference is kept only when its θ and its η reach the
+/// likelihood through that one expression, since SAEM's shift moves θ and re-centres
+/// η together. One variant per gate, each against the same control, so each gate's
+/// removal reddens its own row: θ read in `[individual_parameters]`, η read there,
+/// θ on a second endpoint line, η on a second endpoint line.
+#[cfg(feature = "survival")]
+#[test]
+fn event_model_mu_ref_requires_theta_and_eta_read_only_there() {
+    let model_with = |indiv_extra: &str, scale: &str, loghr: &str| {
+        format!(
+            "
+[parameters]
+  theta TVCL(1.0, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 500.0)
+  theta TVKA(1.0, 0.01, 50.0)
+  theta TVLAMBDA(0.1, 0.001, 10.0)
+  theta TVB(0.1, -10.0, 10.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_LAMBDA ~ 0.09
+  sigma PROP_ERR ~ 0.05 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+  KA = TVKA
+{indiv_extra}
+
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+
+[event_model]
+  cmt    = 3
+  family = exponential
+  scale  = {scale}
+  loghr  = {loghr}
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"
+        )
+    };
+    let model = |indiv_extra: &str, loghr: &str| {
+        model_with(indiv_extra, "TVLAMBDA * exp(ETA_LAMBDA)", loghr)
+    };
+    let lambda_ref = |src: &str| {
+        parse_model_string(src)
+            .unwrap_or_else(|e| panic!("parses: {e}"))
+            .mu_refs
+            .get("ETA_LAMBDA")
+            .map(|r| r.theta_name.clone())
+    };
+    // Control: the extra lines read neither TVLAMBDA nor ETA_LAMBDA.
+    assert_eq!(lambda_ref(&model("  X = TVB", "TVB * CL")).as_deref(), Some("TVLAMBDA"));
+    for (case, indiv_extra, loghr) in [
+        ("theta in [individual_parameters]", "  X = TVLAMBDA", "TVB * CL"),
+        ("eta in [individual_parameters]", "  X = TVB * exp(ETA_LAMBDA)", "TVB * CL"),
+        ("theta on a second endpoint line", "  X = TVB", "TVB * TVLAMBDA"),
+        ("eta on a second endpoint line", "  X = TVB", "TVB * ETA_LAMBDA"),
+    ] {
+        // The η-in-`[individual_parameters]` row keeps that block's own anchor (TVB).
+        let got = lambda_ref(&model(indiv_extra, loghr));
+        assert_ne!(got.as_deref(), Some("TVLAMBDA"), "{case}");
+    }
+    // A second read inside the same expression: the shift no longer cancels.
+    for (case, scale) in [
+        ("eta twice", "TVLAMBDA * exp(ETA_LAMBDA) * exp(ETA_LAMBDA)"),
+        ("theta twice", "TVLAMBDA * exp(ETA_LAMBDA) * sqrt(TVLAMBDA)"),
+    ] {
+        let got = lambda_ref(&model_with("  X = TVB", scale, "TVB * CL"));
+        assert_eq!(got, None, "{case}");
+    }
+}
