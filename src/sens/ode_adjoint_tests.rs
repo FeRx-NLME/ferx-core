@@ -13645,8 +13645,9 @@ fn a_polished_gradient_across_the_switch_matches_reconverged_fd_at_its_mode() {
     let polished = out.eta_polished.expect("η̂ is off the mode: the pass polishes");
     assert!(walks(&eta_hat) && !walks(&polished), "the straddle: {polished:?}");
     ORACLE_EBE_START.with(|c| *c.borrow_mut() = Some(polished));
-    // Step 3e-3, not the shared 1e-3: started at its previous mode, the IOV inner search does
-    // not complete a move of about 7e-6. Along `log σ_ADD` (x[17]) the mode moves 7.07e-6 per
+    // Step 3e-3, not the shared 1e-3: started at its previous mode, the oracle's IOV inner
+    // search (unseeded; the fit's seeded one completes it since #3282) does not complete a move
+    // of about 7e-6. Along `log σ_ADD` (x[17]) the mode moves 7.07e-6 per
     // 1e-3, and at h = 1e-3 each re-solve stops about 1.1e-7 (in η) short of the mode a start
     // 1e-3 off it reaches, at inner tolerance 1e-12 and 1e-15 alike. FOCEI's objective is not
     // stationary in η, so the shortfall enters it at first order: this Richardson FD read
@@ -13660,6 +13661,88 @@ fn a_polished_gradient_across_the_switch_matches_reconverged_fd_at_its_mode() {
     // Measured worst over the 19 packed coordinates (ci-test profile): 1.48e-8 macOS arm64,
     // 1.34e-8 Linux aarch64. About 10x headroom.
     assert!(worst < 1.5e-7, "{worst:.2e}");
+}
+
+/// #3282: started at its previous mode, the fit's warm IOV re-solve (the stage's seeded
+/// policy, an ODE objective, the analytic inner gradient) completes a small move of the mode.
+/// At [`walk_twin_switch_fixture`]'s twin-side mode with `ω_MTT = 3`, tight tolerances, `log
+/// σ_ADD` (x[17]) moved by 1e-4 moves the mode by 7.2e-7. The reference is the same solve
+/// started 1e-3 off in every coordinate, which reaches ‖∇‖ ≈ 3e-13. Engine: the plan (twin
+/// route, asserted, so `enable_stall` is on). Mutation: `verifies_by_gradient` back to
+/// `!enable_stall` -> the line search accepts `f_new == f` at α ≈ 2e-6, the stall stop fires at
+/// ‖∇‖ 5.7e-7, and the warm solve stops 1.4e-8 short (macOS arm64; 4.7e-10 at a step of 1e-3).
+#[test]
+fn a_warm_ode_resolve_completes_a_small_move_of_its_mode() {
+    use crate::estimation::inner_optimizer::{
+        find_ebe_cached, InnerSolvePolicy, PrevEtas, LAST_INITIAL_HESSIAN,
+    };
+    let (model, subject, eta_hat) = walk_twin_switch_fixture(3.0, TIGHT_FIT_OPTIONS);
+    let mut params = model.default_params.clone();
+    params.theta = SWITCH_THETA.to_vec();
+    let x = pack_params(&params);
+    let pt = PackedPoint::new(&params, &x).expect("packed point");
+    let mut out = ModeOut::default();
+    let _ = subject_adjoint_gradient_and_mode_at(
+        &model,
+        &subject,
+        &pt,
+        &eta_hat,
+        Objective::Focei,
+        &mut out,
+    );
+    let polished = out.eta_polished.expect("η̂ is off the mode: the pass polishes");
+    let base = ebe_from(&model, &subject, &params, 1e-12, true, Some(&polished));
+    let twin = |p: &ModelParameters, e: &[f64]| {
+        let eff = crate::pk::effective_model_for_eval_iov(&model, &subject, &p.theta, e);
+        !std::ptr::eq(eff, &model)
+    };
+    assert!(twin(&params, base.as_slice()), "the premise: the mode routes to the ODE twin");
+    let stage = crate::types::FitOptions {
+        method: crate::types::EstimationMethod::FoceI,
+        interaction: true,
+        ..crate::types::FitOptions::default()
+    };
+    let policy = InnerSolvePolicy::for_stage(&stage, &model).with_prev_etas(PrevEtas::Solved);
+    let stacked = |r: &crate::estimation::inner_optimizer::EbeResult| {
+        let mut v: Vec<f64> = r.eta.iter().copied().collect();
+        for k in &r.kappas {
+            v.extend(k.iter());
+        }
+        nalgebra::DVector::from_vec(v)
+    };
+    // Moves the mode by 7.2e-7.
+    let mut xp = x.clone();
+    xp[17] += 1e-4;
+    let p = crate::estimation::parameterization::unpack_params(&xp, &params);
+    LAST_INITIAL_HESSIAN.with(|c| *c.borrow_mut() = None);
+    let warm = find_ebe_cached(
+        &model,
+        &subject,
+        &p,
+        500,
+        1e-12,
+        Some(base.as_slice()),
+        None,
+        0,
+        None,
+        policy,
+    );
+    assert!(
+        LAST_INITIAL_HESSIAN.with(|c| c.borrow().is_some()),
+        "the premise, the fit's seeded warm solve"
+    );
+    let warm = stacked(&warm);
+    let off: Vec<f64> = base.iter().map(|v| v + 1e-3).collect();
+    let reference = ebe_from(&model, &subject, &p, 1e-12, true, Some(&off));
+    assert!(twin(&p, reference.as_slice()), "the reference stays on the twin");
+    let moved = (&reference - &base).amax();
+    let short = (&reference - &warm).amax();
+    assert!(short.is_finite() && moved.is_finite(), "{short} {moved}");
+    eprintln!("#3282: the mode moved {moved:.3e}, the warm solve is {short:.3e} short");
+    assert!(moved > 5e-7, "the premise, the mode moves ({moved:.3e})");
+    // Measured 1.8e-14 (8.9e-15 at a step of 1e-3), macOS arm64, `test` profile: about 55x
+    // headroom, and 1.4e4x below the mutation's 1.4e-8.
+    assert!(short < 1e-12, "{short:.3e} short of the mode");
 }
 
 /// #3233: an IOV subject with doses at two occasions and count rows but no PK rows gets the
