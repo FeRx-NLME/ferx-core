@@ -2708,14 +2708,14 @@ pub(crate) fn check_absorption_closed_form_support_diags(
 }
 
 /// [`check_absorption_flip_flop_no_twin`] as the diagnostic `ferx check` reports
-/// (`E_TRANSIT_FLIP_FLOP` / `E_IG_FLIP_FLOP`); see
+/// (`E_IG_FLIP_FLOP`); see
 /// [`check_absorption_closed_form_support_diags`].
 pub(crate) fn check_absorption_flip_flop_no_twin_diags(
     model: &CompiledModel, population: &Population, theta: &[f64],
 ) -> Vec<Diagnostic> {
     check_absorption_flip_flop_no_twin(model, population, theta)
         .map(|e| {
-            let code = absorption_family_code(model, "E_IG_FLIP_FLOP", "E_TRANSIT_FLIP_FLOP");
+            let code = "E_IG_FLIP_FLOP"; // the one family with a flip-flop regime (#3258)
             vec![Diagnostic::error(code, e)]
         })
         .unwrap_or_default()
@@ -3437,53 +3437,51 @@ pub(crate) fn check_analytic_readout_support(
     Vec::new()
 }
 
-/// Whether `model` is a transit / inverse-Gaussian **closed form carrying no ODE twin**: the one
+/// Whether `model` is an inverse-Gaussian **closed form carrying no ODE twin**: the one
 /// family whose flip-flop regime has nothing to reroute to, so the only one that can silently return
 /// an identically-zero **dose-driven contribution** (a baseline, readout or log transform layered on
 /// afterwards survives the clamp; see [`SimulatedFlipFlopTally`]).
 ///
 /// A twin-*carrying* model is rerouted per evaluation by [`crate::pk::effective_model_for_eval`] (only
-/// *warned* about, #776); a non-absorption model has no flip-flop regime. One predicate for the three
+/// *warned* about, #776); a non-absorption model has no flip-flop regime, and neither has transit,
+/// whose closed form serves every rate (#3258). One predicate for the three
 /// gates that share it (the η = 0 refusal [`check_absorption_flip_flop_no_twin`], the fit-end EBE
 /// warning [`crate::api::postfit::absorption_flip_flop_ebe_warning`], #785, and the simulated-η tally
 /// [`SimulatedFlipFlopTally`], #1823), so a new family is added to all three.
 pub(crate) fn twinless_absorption_closed_form(model: &CompiledModel) -> bool {
-    matches!(
-        model.pk_model,
-        PkModel::OneCptTransit | PkModel::TwoCptTransit | PkModel::OneCptIg | PkModel::TwoCptIg
-    ) && model.absorption_ode_equivalent.is_none()
+    matches!(model.pk_model, PkModel::OneCptIg | PkModel::TwoCptIg)
+        && model.absorption_ode_equivalent.is_none()
 }
 
 /// The tilting abscissa and the ODE rewrite's forcing function for `model`'s absorption
 /// family — the two strings every flip-flop message interpolates, in one place so a
 /// re-worded domain cannot reach one message and not another.
-fn absorption_flip_flop_wording(model: &CompiledModel) -> (&'static str, &'static str) {
-    match model.pk_model {
-        PkModel::OneCptIg | PkModel::TwoCptIg => ("1/(2·MAT·CV²)", "igd()"),
-        _ => ("transit rate KTR = (n+1)/mtt", "transit()"),
-    }
+fn absorption_flip_flop_wording() -> (&'static str, &'static str) {
+    ("1/(2·MAT·CV²)", "igd()")
 }
 
 /// The clause naming the 2-cpt confluent-eigenvalue edge (`α = β`), empty for a
 /// 1-cpt model, which has a single disposition exponential and so no such edge.
 fn absorption_confluent_clause(model: &CompiledModel) -> &'static str {
-    if matches!(model.pk_model, PkModel::TwoCptTransit | PkModel::TwoCptIg) {
+    if matches!(model.pk_model, PkModel::TwoCptIg) {
         ", or with coincident disposition eigenvalues"
     } else {
         ""
     }
 }
 
-/// Reject a transit closed form with **no ODE twin** whose η = 0 typical parameters fall **outside
-/// the closed form's convergence domain**: the flip-flop regime (`ke ≥ KTR` 1-cpt / `α ≥ KTR` 2-cpt)
-/// or the 2-cpt confluent-eigenvalue edge (`α = β`), where it returns an identically-zero profile
+/// Reject an inverse-Gaussian closed form with **no ODE twin** whose η = 0 typical parameters fall
+/// **outside the closed form's convergence domain**: the flip-flop regime (disposition rate
+/// `≥ 1/(2·MAT·CV²)`) or the 2-cpt confluent-eigenvalue edge (`α = β`), where it returns an
+/// identically-zero profile
 /// that degenerates the objective (a proportional error model collapses `(σ·pred)²` to 0). A
 /// twin-*carrying* model is auto-rerouted by [`crate::pk::effective_model_for_eval`]; a twin-less form
 /// (one carrying a `lagtime`, bioavailability `f`, or a user `[odes]` / `[scaling]` /
 /// `[initial_conditions]` block) has nothing to reroute to. The boundary is parameter-dependent, so it
 /// is evaluated at the typical (η = 0) parameters via [`crate::pk::absorption_flip_flop_at`] rather
 /// than by [`check_absorption_closed_form_support`]'s structural checks, matching the informational
-/// `W_TRANSIT_FLIP_FLOP` for the twin-carrying case. Returns the first offending subject's message,
+/// `W_IG_FLIP_FLOP` for the twin-carrying case. Transit has no such regime (#3258). Returns the
+/// first offending subject's message,
 /// or `None`. `fit()` / `ferx check` and every predict / simulate entry point surface it (#898).
 pub(crate) fn check_absorption_flip_flop_no_twin(
     model: &CompiledModel, population: &Population, theta: &[f64],
@@ -3492,14 +3490,8 @@ pub(crate) fn check_absorption_flip_flop_no_twin(
     if !twinless_absorption_closed_form(model) {
         return None;
     }
-    // Model-family-specific domain / ODE-forcing wording (the tilting abscissa and the
-    // `[odes]` forcing differ between transit and IG).
-    let (domain, ode_fn, params) = match model.pk_model {
-        PkModel::OneCptTransit | PkModel::TwoCptTransit => {
-            ("transit rate KTR = (n+1)/mtt", "transit()", "MTT / CL")
-        }
-        _ => ("1/(2·MAT·CV²)", "igd()", "MAT / CV² / CL"),
-    };
+    let (domain, ode_fn) = absorption_flip_flop_wording();
+    let params = "MAT / CV² / CL";
     // The twin-less cause, and (for a #1008 decline) the twin parser's own reason — the
     // desugar's by-name declines and a rejected twin build both land on `is_none()` here.
     let cause = if crate::types::absorption_twin_decline_reason(model).is_some() {
@@ -3542,7 +3534,7 @@ pub(crate) fn check_absorption_flip_flop_no_twin(
 pub(crate) fn uncertainty_draws_skipped_warning(
     model: &CompiledModel, skipped: &[usize], n: usize,
 ) -> String {
-    let (domain, ode_fn) = absorption_flip_flop_wording(model);
+    let (domain, ode_fn) = absorption_flip_flop_wording();
     let confluent = absorption_confluent_clause(model);
     let list = skipped.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", ");
     format!(
@@ -3722,7 +3714,7 @@ impl SimulatedFlipFlopTally {
         if self.crossed == 0 {
             return None;
         }
-        let (domain, ode_fn) = absorption_flip_flop_wording(model);
+        let (domain, ode_fn) = absorption_flip_flop_wording();
         let confluent = absorption_confluent_clause(model);
         Some(format!(
             "W_SIMULATED_FLIP_FLOP: {k} of {n} {who} dosed before one of \
@@ -3748,11 +3740,9 @@ impl SimulatedFlipFlopTally {
 
 /// The refusal `simulate_with_uncertainty_diag` returns when **every** one of its `n > 0`
 /// draws was skipped (#1485): an empty `Ok` would read as a run that produced nothing to
-/// report. Carries the family's flip-flop code and the first draw's own reason.
-pub(crate) fn all_uncertainty_draws_skipped_diags(
-    model: &CompiledModel, n: usize, first_reason: &str,
-) -> Vec<Diagnostic> {
-    let code = absorption_family_code(model, "E_IG_FLIP_FLOP", "E_TRANSIT_FLIP_FLOP");
+/// report. Carries the IG flip-flop code (transit has none, #3258) and the first draw's own reason.
+pub(crate) fn all_uncertainty_draws_skipped_diags(n: usize, first_reason: &str) -> Vec<Diagnostic> {
+    let code = "E_IG_FLIP_FLOP";
     vec![Diagnostic::error(
         code,
         format!(
@@ -7092,9 +7082,9 @@ pub(crate) fn check_model_data_warnings_rule(
     }
 
     // Analytic absorption flip-flop diagnostic (#634 review finding 3; IG #790). The
-    // transit / IG closed forms converge only when the disposition rate is below the
-    // tilting abscissa — `KTR = (n+1)/mtt` (transit) / `1/(2·MAT·CV²)` (IG), with the
-    // *fast* macro-rate `α` for 2-cpt and `ke = CL/V` for 1-cpt. Outside that domain the
+    // IG closed form converges only when the disposition rate is below the tilting
+    // abscissa `1/(2·MAT·CV²)`, with the *fast* macro-rate `α` for 2-cpt and `ke = CL/V`
+    // for 1-cpt (transit serves every rate, #3258). Outside that domain the
     // closed form returns an identically-zero profile — parameter-dependent, so
     // `check_absorption_closed_form_support` can't reject it up front, and with a
     // proportional error model an all-zero IPRED silently degenerates the likelihood with
@@ -7107,12 +7097,9 @@ pub(crate) fn check_model_data_warnings_rule(
     // error instead (`check_absorption_flip_flop_no_twin`), rejected at
     // fit / predict / simulate / `ferx check`.
     let zero_eta = vec![0.0_f64; model.n_eta + model.n_kappa];
-    if matches!(
-        model.pk_model,
-        PkModel::OneCptTransit | PkModel::TwoCptTransit | PkModel::OneCptIg | PkModel::TwoCptIg
-    ) && model.absorption_ode_equivalent.is_some()
+    if matches!(model.pk_model, PkModel::OneCptIg | PkModel::TwoCptIg)
+        && model.absorption_ode_equivalent.is_some()
     {
-        let is_transit = matches!(model.pk_model, PkModel::OneCptTransit | PkModel::TwoCptTransit);
         for subject in &population.subjects {
             // Reuse the exact runtime reroute decision (validity + domain + confluent), so
             // this heads-up fires precisely when a flip-flop reroute happens.
@@ -7124,28 +7111,18 @@ pub(crate) fn check_model_data_warnings_rule(
             // The fast disposition rate (2-cpt macro-rate `α`, else `ke`) and the tilting
             // abscissa, for the informational message.
             let disp_rate = match model.pk_model {
-                PkModel::TwoCptTransit | PkModel::TwoCptIg => {
+                PkModel::TwoCptIg => {
                     crate::sens::two_cpt::macro_rates_g::<f64>(cl, v1, pk.q(), pk.v2()).0
                 }
                 _ => cl / v1,
             };
-            let (abscissa, abscissa_label, code, ode_fn, params) = if is_transit {
-                (
-                    (pk.n_transit() + 1.0) / pk.mtt(),
-                    "transit rate KTR = (n+1)/mtt",
-                    "W_TRANSIT_FLIP_FLOP",
-                    "transit",
-                    "MTT / CL",
-                )
-            } else {
-                (
-                    1.0 / (2.0 * pk.mat() * pk.cv2()),
-                    "IG abscissa 1/(2·MAT·CV²)",
-                    "W_IG_FLIP_FLOP",
-                    "igd",
-                    "MAT / CV² / CL",
-                )
-            };
+            let (abscissa, abscissa_label, code, ode_fn, params) = (
+                1.0 / (2.0 * pk.mat() * pk.cv2()),
+                "IG abscissa 1/(2·MAT·CV²)",
+                "W_IG_FLIP_FLOP",
+                "igd",
+                "MAT / CV² / CL",
+            );
             // `absorption_flip_flop_at` also returns true on the 2-cpt confluent-eigenvalue
             // corner (`|α−β|<1e-12`), where `disp_rate = α < abscissa`. That corner is
             // physically unreachable for positive params, but skip the flip-flop-worded

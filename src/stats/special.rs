@@ -1201,7 +1201,10 @@ fn transit_series_partials(a: f64, y: f64, ord: usize) -> [f64; 10] {
     let d = if !(a > 0.0 && a.is_finite() && y.is_finite()) {
         [f64::NAN; 10]
     } else if y >= 0.0 {
-        transit_series_poisson(a, y, ord)
+        (y >= TRANSIT_ASYMPTOTIC_Y + a)
+            .then(|| transit_series_asymptotic(a, y, ord))
+            .flatten()
+            .unwrap_or_else(|| transit_series_poisson(a, y, ord))
     } else {
         transit_series_kummer(a, -y, ord)
     };
@@ -1227,6 +1230,8 @@ const SERIES_EPS: f64 = 1e-17;
 /// from the Poisson mode with the weights carried multiplicatively, so the count is `O(√y)`
 /// and `e^{−y}` never underflows on its own.
 fn transit_series_poisson(a: f64, y: f64, ord: usize) -> [f64; 10] {
+    #[cfg(test)]
+    TRANSIT_POISSON_SUMS.with(|c| c.set(c.get() + 1));
     let mut acc = [0.0; 10];
     let mode = y.floor();
     let ln_w_mode = if mode == 0.0 { -y } else { -y + mode * y.ln() - ln_gamma(mode + 1.0) };
@@ -1277,6 +1282,63 @@ fn transit_series_poisson(a: f64, y: f64, ord: usize) -> [f64; 10] {
         }
     }
     acc
+}
+
+// Test hook: how often the Poisson sum ran, per thread (the large-`y` expansion's routing test).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TRANSIT_POISSON_SUMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `y − a` from which [`transit_series_partials`] takes the large-`y` expansion: its neglected
+/// term is `Γ(a)·e^{−y}·y^{1−a}` relative to `S`, and the smallest term of the `a`-derivative series
+/// (which diverge, unlike the value's for integer `a`) is `~e^{−y}·y^{3/2}`: both below 1e-18 there
+/// (at `y = 41` the latter is 1e-15, above the 1e-17 stop, so the expansion declines). The
+/// Poisson sum it replaces needs `O(√y)` terms (thousands at the `y ~ 1e4` an inner screen's
+/// extreme η reaches).
+const TRANSIT_ASYMPTOTIC_Y: f64 = 50.0;
+
+/// [`transit_series_partials`] for large `y`: the asymptotic expansion
+/// `S ~ Σₛ a·(1−a)ₛ·y^{−s−1}` (Kummer's `M(1, a+1, −y)`, DLMF 13.7.2, whose second, `e^{−y}`
+/// series is below `e^{−50}` relative from `y ≥ 50 + a`). For integer `a` the value's series
+/// terminates. Each coefficient `a·(1−a)ₛ` is carried as a Taylor polynomial in `a` to third
+/// order — the product's zero factor at integer `a` has nonzero `a`-derivatives, which a
+/// logarithmic derivative would lose — and `y^{−s−1}` is differentiated exactly. `None` when
+/// the terms are not negligible within 400 (a diverging tail; the caller sums the Poisson form).
+fn transit_series_asymptotic(a: f64, y: f64, ord: usize) -> Option<[f64; 10]> {
+    const FACT: [f64; 4] = [1.0, 1.0, 2.0, 6.0];
+    let mut acc = [0.0; 10];
+    // `a·(1−a)ₛ` as `Σₖ p[k]·δaᵏ`, starting from `a = a₀ + δa`.
+    let mut p = [a, 1.0, 0.0, 0.0];
+    // `y^{−s−1}`.
+    let mut ypow = 1.0 / y;
+    for s in 0..400_usize {
+        let sf = s as f64;
+        // `(−1)ᵐ (s+1)…(s+m) · y^{−s−1−m}`, grown with `m`.
+        let (mut dy, mut worst) = (ypow, 0.0_f64);
+        for m in 0..=ord {
+            if m > 0 {
+                dy *= -(sf + m as f64) / y;
+            }
+            for i in 0..=ord - m {
+                let term = FACT[i] * p[i] * dy;
+                acc[graded(i as u8, m as u8)] += term;
+                // Against the value-order sum of the same `y`-order: a partial in `a` can be
+                // zero (at integer `a`) where its terms are not.
+                worst = worst.max(term.abs() / acc[graded(0, m as u8)].abs()); // nan-ok: positive sum
+            }
+        }
+        if worst < SERIES_EPS {
+            return Some(acc);
+        }
+        let u = 1.0 - a + sf;
+        for k in (1..4).rev() {
+            p[k] = p[k] * u - p[k - 1];
+        }
+        p[0] *= u;
+        ypow /= y;
+    }
+    None
 }
 
 /// [`transit_series_partials`] for `y = −z < 0`: the Kummer series
@@ -2814,7 +2876,9 @@ mod tests {
             [(1, 0), (0, 1), (2, 0), (1, 1), (0, 2), (3, 0), (2, 1), (1, 2), (0, 3)];
         let mut worst = 0.0_f64;
         for &a in &[1.0 + 1e-10, 1.0, 4.3, 5.0, 21.0] {
-            for &y in &[-5.0, -0.5, -1e-6, 0.0, 1e-6, 0.3, 5.0, 83.0, 1270.0] {
+            for &y in
+                &[-5.0, -0.5, -1e-6, 0.0, 1e-6, 0.3, 5.0, 51.0, 54.3, 55.0, 71.0, 83.0, 1270.0, 1e4]
+            {
                 let s = transit_series_partial(a, y, 0, 0);
                 assert!(s > 0.0 && s.is_finite(), "S({a}, {y}) = {s}");
                 let (ha, hy) = (1e-4 * a, 1e-4 * (1.0 + f64::abs(y)));
@@ -2842,6 +2906,35 @@ mod tests {
         eprintln!("transit_series partials vs FD: worst scaled gap {worst:.2e}");
         assert!(transit_series_partial(2.0, 1.0, 4, 0).is_nan());
         assert!(transit_series_partial(0.0, 1.0, 0, 0).is_nan(), "a ≤ 0 is outside the domain");
+    }
+
+    /// G6 (#3258): from `y = 40 + a` up the series is the large-`y` expansion, never the Poisson
+    /// sum, whose `O(√y)` terms made one Laplace evaluation slower than the ODE twin it replaced
+    /// (thousands of terms per call at the `y ~ 1e4` an inner screen's extreme η reaches). Below
+    /// the seam the Poisson sum serves. The two agree at the seam (both sides of it are in the
+    /// FD test's grid). Dies when the expansion is dropped or never converges.
+    #[test]
+    fn large_y_takes_the_expansion_not_the_poisson_sum() {
+        for &a in &[1.0, 1.0 + 1e-10, 4.3, 5.0, 21.0] {
+            for (y, expansion) in [(49.9 + a, false), (50.0 + a, true), (1e4, true), (1e9, true)] {
+                let before = TRANSIT_POISSON_SUMS.with(|c| c.get());
+                // A distinct order each time, so the per-point cache cannot answer.
+                let s = transit_series_partial(a, y, 1, 2);
+                let sums = TRANSIT_POISSON_SUMS.with(|c| c.get()) - before;
+                assert!(s.is_finite(), "a {a} y {y}: {s}");
+                assert_eq!(sums == 0, expansion, "a {a} y {y}: {sums} Poisson sums");
+            }
+        }
+        // Against the Poisson sum just past the seam, all ten partials.
+        for &a in &[1.0, 4.3, 5.0, 21.0] {
+            let y = 50.0 + a + 1.0;
+            let asym = transit_series_asymptotic(a, y, 3).expect("converges past the seam");
+            let pois = transit_series_poisson(a, y, 3);
+            for k in 0..10 {
+                let e = (asym[k] - pois[k]).abs() / (pois[k].abs() + 1e-15 * pois[0]);
+                assert!(e < 1e-11, "a {a} partial {k}: {} vs {} ({e:.1e})", asym[k], pois[k]);
+            }
+        }
     }
 
     /// [`transit_series_partials_are_the_finite_differences_of_the_order_below`]'s bound:

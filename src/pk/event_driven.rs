@@ -1237,8 +1237,8 @@ fn propagate_with_bounds(
             // Transit's and IG's convolution memory is not a finite state vector, so they
             // never use this walk: a static subject takes the closed-form superposition, an
             // IOV / time-varying-covariate subject the absorption walk
-            // (`pk::absorption_walk`, #1560), and a `TIME` / SS / infusion / flip-flop subject
-            // the ODE twin (#719).
+            // (`pk::absorption_walk`, #1560), and a `TIME` / SS / infusion / IG flip-flop
+            // subject the ODE twin (#719).
             PkModel::OneCptTransit
             | PkModel::TwoCptTransit
             | PkModel::OneCptIg

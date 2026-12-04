@@ -1736,10 +1736,11 @@ fn inner_stall_enabled(model: &CompiledModel, subject: &Subject) -> bool {
 /// [`inner_stall_enabled`] extended with the **parameter-dependent** flip-flop reroute
 /// (#1519).
 ///
-/// `effective_for` sees only the subject-static reroutes. A transit / IG closed form is *also*
+/// `effective_for` sees only the subject-static reroutes. An IG closed form is *also*
 /// rerouted to its ODE twin whenever the individual parameters leave the exponential-tilting
-/// domain (`ke ≥ KTR` for transit, `ke ≥ 1/(2·MAT·CV²)` for IG) — the flip-flop regime, decided
-/// per `(θ, η)` by [`crate::pk::effective_model_for_eval`]. That reroute is the one the outer
+/// domain (`ke ≥ 1/(2·MAT·CV²)`) — the flip-flop regime, decided per `(θ, η)` by
+/// [`crate::pk::effective_model_for_eval`]. (Transit was too, `ke ≥ KTR`, until #3258 served
+/// every rate in closed form; the measurements below are of that transit reroute.) That reroute is the one the outer
 /// loop walks into: the fit starts in-domain and closed form, then `θ` drifts across the
 /// abscissa and every likelihood evaluation for the subject becomes an RK45 solve.
 ///

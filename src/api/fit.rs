@@ -142,7 +142,7 @@ pub(crate) fn derived_cmt_time_varying_warnings(
         out.push(
             "W_DERIVED_CMT_TWIN_ANALYTICAL: closed-form transit/IG model with subjects its \
              ODE equivalent serves (for example a steady-state or infusion dose, a \
-             TIME-reading parameter, or the flip-flop regime) — compartment states are \
+             TIME-reading parameter, or an inverse-Gaussian flip-flop) — compartment states are \
              not available for those subjects; [derived] expressions that reference \
              compartments[i] evaluate to NaN for them."
                 .to_string(),
@@ -1117,11 +1117,11 @@ fn fit_unstamped(
     // before any prediction reaches the superposition dispatch's `unreachable!` arms.
     // `E_TRANSIT_UNSUPPORTED` / `E_IG_UNSUPPORTED`, as `ferx check` and `predict` (#1772).
     first_error(&check_absorption_closed_form_support_diags(model, population))?;
-    // Reject a twin-less transit closed form that starts in the flip-flop regime (#776):
+    // Reject a twin-less IG closed form that starts in the flip-flop regime (#776):
     // it returns an identically-zero profile that silently degenerates the objective and,
     // unlike a twin-carrying model, has no ODE twin to reroute to. Parameter-dependent, so
     // evaluated at η = 0 typical values here rather than in `check_absorption_closed_form_support`.
-    // `E_TRANSIT_FLIP_FLOP` / `E_IG_FLIP_FLOP` (#1772).
+    // `E_IG_FLIP_FLOP` (#1772; transit has no flip-flop regime, #3258).
     first_error(&check_absorption_flip_flop_no_twin_diags(model, population, &init_params.theta))?;
     // Reject a depot-referencing analytic Form C readout on reset subjects (#650):
     // the depot amount can't be superposed across an EVID=3/4 reset, so predicting

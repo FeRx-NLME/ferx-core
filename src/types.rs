@@ -5500,8 +5500,8 @@ pub struct CompiledModel {
     /// absorption window, so a mid-profile `TIME` switch or time-varying covariates route to
     /// this exact ODE (`transit()` / `igd()`) equivalent instead (a full boxed sub-model, built
     /// eagerly at parse time so it reuses the whole ODE prediction/sensitivity path unchanged).
-    /// It is also the target of the parameter-dependent flip-flop reroute (`ke` outside the
-    /// tilting convergence domain).
+    /// For IG it is also the target of the parameter-dependent flip-flop reroute (`ke` outside
+    /// the tilting convergence domain); transit's closed form serves every rate (#3258).
     ///
     /// `None` means the model has **no ODE fallback**, for any of three reasons: it is not a
     /// closed-form absorption model at all; it is one the desugar declines by name (a
@@ -5842,7 +5842,7 @@ impl CompiledModel {
 
     /// The spec this model integrates on: its own, or for a closed form its absorption twin's
     /// (a model has one or the other). `None` for a model that never integrates. The twin
-    /// counts even when no current subject reaches it, since the flip-flop reroute is decided
+    /// counts even when no current subject reaches it, since IG's flip-flop reroute is decided
     /// per `(θ, η)` and can reach it at a perturbed point only (#520 review).
     pub(crate) fn integrator_spec(&self) -> Option<&crate::ode::predictions::OdeSpec> {
         self.ode_spec.as_ref().or_else(|| {

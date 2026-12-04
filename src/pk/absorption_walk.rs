@@ -29,10 +29,11 @@
 //!
 //! ## Domain — the one owner of "walk or twin"
 //!
-//! The tilting factorisation needs every disposition rate below the MGF abscissa of every
+//! IG's tilting factorisation needs every disposition rate below the MGF abscissa of every
 //! dose still being evaluated: under fixed-at-dose absorption the condition is per
-//! **(interval, open dose) pair** (`ke < KTR_d`, or `α < KTR_d`; IG `< 1/(2·MAT_d·CV²_d)`),
-//! plus distinct 2-cpt eigenvalues and `Q > 0`. [`walk_domain`] is the only place that
+//! **(interval, open dose) pair** (`ke`, or `α`, `< 1/(2·MAT_d·CV²_d)`). Transit has no such
+//! condition: its windowed term serves every rate (#3258). Both need distinct 2-cpt
+//! eigenvalues and `Q > 0`. [`walk_domain`] is the only place that
 //! decides it: the walk calls it before propagating, and every router calls it on the same
 //! `f64` values before choosing between the walk and the twin, so the prediction and the
 //! gradient cannot take different routes for one subject.
@@ -256,7 +257,15 @@ pub(crate) fn walk_domain<T: PkNum>(
                     None
                 }
             };
-            if let Some(r) = rate {
+            // Transit serves every finite rate in closed form (#3258); an infinite one
+            // (`CL = ∞`) is non-physical, the static form's `0` penalty. Only IG has a
+            // flip-flop pair.
+            if let Some(r) = rate.filter(|_| matches!(kernel, Kernel::Transit)) {
+                if !r.br_abs_lt(f64::INFINITY) {
+                    verdict = WalkDomain::Invalid;
+                }
+            }
+            if let Some(r) = rate.filter(|_| matches!(kernel, Kernel::Ig)) {
                 for d in open {
                     if let Some(abs) = abscissa(kernel, d.a, d.b) {
                         if !r.br_cmp(Lt, abs) {

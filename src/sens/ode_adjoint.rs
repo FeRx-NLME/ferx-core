@@ -174,8 +174,8 @@ pub(crate) fn subject_adjoint_packed_gradient(
 pub(super) struct Scoped<'m> {
     pub model: &'m CompiledModel,
     /// The engine production evaluates FOCE's typical-value variance `R⁰ = f(η = 0)` on: the
-    /// model resolved at `η = 0`, which a closed-form absorption model near its flip-flop switch
-    /// may route differently from `model` (resolved at `η̂`).
+    /// model resolved at `η = 0`, which an IG closed-form absorption model near its flip-flop
+    /// switch may route differently from `model` (resolved at `η̂`).
     pub pop_model: &'m CompiledModel,
     pub params: &'m ModelParameters,
     pub width: usize,
@@ -2782,7 +2782,7 @@ fn resolve<'m, 'l>(
 }
 
 /// The engine the predictor evaluates `subject` on at `(theta, eta)` (`eta` stacked under
-/// IOV): a closed-form absorption model may route to its ODE twin near its flip-flop switch.
+/// IOV): an IG closed-form absorption model may route to its ODE twin near its flip-flop switch.
 /// [`resolve`] and every polish attempt of [`adjoint_gradient`] ask it at their own point, so
 /// a derivative is recorded on the engine its point routes to (#3234).
 fn engine_at<'m>(

@@ -3627,13 +3627,13 @@ pub(crate) fn stalled_at_init_warning(
     Some((msg, entry))
 }
 
-/// Build the human message + native structured entry for a **twin-less** transit /
-/// IG absorption closed form whose *fitted* per-subject EBE crosses into the
-/// flip-flop regime, or `None`.
+/// Build the human message + native structured entry for a **twin-less** IG absorption
+/// closed form whose *fitted* per-subject EBE crosses into the flip-flop regime, or `None`
+/// (transit's closed form serves every rate, #3258).
 ///
 /// The up-front [`check_absorption_flip_flop_no_twin`] reject only samples η = 0
 /// typical values. The flip-flop boundary is parameter-dependent, so a subject
-/// whose empirical-Bayes CL/V (or MTT/N, MAT/CV²) drives `ke` past the tilting
+/// whose empirical-Bayes CL/V (or MAT/CV²) drives `ke` past the tilting
 /// abscissa passes that check but still hits the closed form's clamp — an
 /// identically-zero profile that silently degenerates *that subject's* likelihood
 /// contribution (#785). A twin-*carrying* model reroutes such subjects to the ODE
@@ -3641,17 +3641,17 @@ pub(crate) fn stalled_at_init_warning(
 /// `f` / user-`[odes]` form declined the desugar).
 ///
 /// Runs at fit end, once the EBEs are known, and *warns* rather than erroring — the
-/// fit already completed — pointing at the ODE `transit()`/`igd()` forcing form,
+/// fit already completed — pointing at the ODE `igd()` forcing form,
 /// which reroutes per-eval at the actual η.
 pub(crate) fn absorption_flip_flop_ebe_warning(
     model: &CompiledModel, population: &Population, theta: &[f64], eta_hats: &[DVector<f64>],
 ) -> Option<(String, WarningEntry)> {
-    // Only a twin-less transit/IG closed form can degenerate this way: a twin-carrying
+    // Only a twin-less IG closed form can degenerate this way: a twin-carrying
     // model reroutes per-eval, a non-absorption model has no flip-flop regime.
     if !crate::api::twinless_absorption_closed_form(model) {
         return None;
     }
-    // Twin-less transit/IG closed forms reject IOV up front, so `eta_hats` carry exactly
+    // Twin-less IG closed forms reject IOV up front, so `eta_hats` carry exactly
     // the `n_eta` BSV etas (`n_kappa == 0`). Guard the length so an unexpected shape
     // skips the subject rather than panicking inside `pk_params_at_time`.
     let expected = model.n_eta + model.n_kappa;
@@ -3668,12 +3668,7 @@ pub(crate) fn absorption_flip_flop_ebe_warning(
     if crossers.is_empty() {
         return None;
     }
-    let is_transit = matches!(model.pk_model, PkModel::OneCptTransit | PkModel::TwoCptTransit);
-    let (abscissa_label, ode_fn, params) = if is_transit {
-        ("transit rate KTR = (n+1)/mtt", "transit()", "MTT / CL")
-    } else {
-        ("IG abscissa 1/(2·MAT·CV²)", "igd()", "MAT / CV² / CL")
-    };
+    let (abscissa_label, ode_fn, params) = ("IG abscissa 1/(2·MAT·CV²)", "igd()", "MAT / CV² / CL");
     let id_list = crossers.join(", ");
     let msg = format!(
         "{} subject(s) [{}] enter the analytic absorption closed form's clamp region — the \
