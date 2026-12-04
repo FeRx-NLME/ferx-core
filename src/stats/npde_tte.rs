@@ -39,9 +39,10 @@ use crate::diagnostics::EngineError;
 use crate::sim::adaptive::combine_seed;
 use crate::stats::special::normal_inv_cdf;
 use crate::survival::DegenerateHazardTally;
+use crate::tte_records::{no_tte_endpoint, single_event_records, Entry};
 use crate::types::{
-    CompiledModel, EndpointLikelihood, EventType, IovOccasionRule, ModelParameters, ObsRecord,
-    Population, SimOutcome, TteRecurrence,
+    CompiledModel, EndpointLikelihood, IovOccasionRule, ModelParameters, Population, SimOutcome,
+    TteRecurrence,
 };
 use rand::{RngExt, SeedableRng};
 use std::collections::HashMap;
@@ -93,18 +94,14 @@ fn batch_seed(seed: u64, batch: usize) -> u64 {
 }
 
 fn refuse(message: String) -> EngineError {
-    crate::entry_refusals::npde_tte_input(message)
+    Entry::Npde.refuse(message)
 }
 
 /// The model's one single-event TTE endpoint.
 fn scored_cmt(model: &CompiledModel) -> Result<usize, EngineError> {
     let tte = model.tte_cmts();
     let cmt = match tte.as_slice() {
-        [] => {
-            return Err(refuse(
-                "compute_tte_npde: the model declares no TTE endpoint ([event_model]).".to_string(),
-            ))
-        }
+        [] => return Err(no_tte_endpoint(Entry::Npde)),
         [only] => *only,
         several => {
             let list = several.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
@@ -134,68 +131,13 @@ pub(crate) type Scored = Option<(f64, f64, bool)>;
 pub(crate) fn scored_records(
     population: &Population, cmt: usize,
 ) -> Result<Vec<Scored>, EngineError> {
-    let mut seen: HashMap<&str, ()> = HashMap::new();
-    let mut out = Vec::with_capacity(population.subjects.len());
-    for s in &population.subjects {
-        if seen.insert(s.id.as_str(), ()).is_some() {
-            return Err(refuse(format!(
-                "compute_tte_npde: subject id {} appears more than once in the population. \
-                 Simulated draws are matched to subjects by id.",
-                s.id
-            )));
-        }
-        let mut on_cmt = Vec::new();
-        for r in &s.obs_records {
-            let ObsRecord::Event { time, event_type, entry_time, cmt: rc } = r else {
-                continue;
-            };
-            if *rc != cmt {
-                continue;
-            }
-            if !(time.is_finite() && *time >= 0.0) {
-                return Err(refuse(format!(
-                    "compute_tte_npde: subject {} has time {time} on cmt {cmt}, which is not a \
-                     finite, non-negative number.",
-                    s.id
-                )));
-            }
-            if *entry_time > 0.0 {
-                return Err(refuse(format!(
-                    "compute_tte_npde: subject {} has entry time {entry_time} on cmt {cmt}: left \
-                     truncation (delayed entry) is not supported yet.",
-                    s.id
-                )));
-            }
-            let censored = match event_type {
-                EventType::Exact => false,
-                EventType::RightCensored => true,
-                EventType::IntervalCensored { .. } => {
-                    return Err(refuse(format!(
-                        "compute_tte_npde: subject {} has an interval-censored record on cmt \
-                         {cmt}; npde needs an exact or a right-censored time.",
-                        s.id
-                    )))
-                }
-            };
-            on_cmt.push((*time, s.param_time_at(*time), censored));
-        }
-        match on_cmt.as_slice() {
-            [] => out.push(None),
-            [one] => out.push(Some(*one)),
-            more => {
-                return Err(refuse(format!(
-                    "compute_tte_npde: subject {} has {} records on cmt {cmt}. A single-event \
-                     endpoint takes one per subject.",
-                    s.id,
-                    more.len()
-                )))
-            }
-        }
-    }
-    if out.iter().all(Option::is_none) {
-        return Err(refuse(format!("compute_tte_npde: no subject has a record on cmt {cmt}.")));
-    }
-    Ok(out)
+    let records = single_event_records(Entry::Npde, population, cmt)?;
+    Ok(population
+        .subjects
+        .iter()
+        .zip(records)
+        .map(|(s, r)| r.map(|(time, event)| (time, s.param_time_at(time), !event)))
+        .collect())
 }
 
 /// The simulator's warnings over every batch, one string per warning code: the first
