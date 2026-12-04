@@ -6861,6 +6861,12 @@ fn inner_minimize_with_prime(
         x.copy_from_slice(&end);
         return exit;
     }
+    // No gradient-verified ODE steps where the kink escape is armed (#3282, CI): the escape
+    // runs from the stall stop, which those steps carry the solve past, and across a kink a
+    // gradient that halves is not a step toward the minimum. Measured on Linux on the clipped
+    // readout of `tests/inner_kink_nonsmooth.rs`: with the steps on there, its one-iteration
+    // kicked fit ended at −4831.005 instead of −4835.241, above the unkicked one.
+    let smooth_exact_grad = || !allow_kink_escape && exact_grad();
     let exit = if inner_use_lbfgs(n) {
         lbfgs_run(
             obj,
@@ -6874,7 +6880,7 @@ fn inner_minimize_with_prime(
             stop_precond,
             stall_at,
             short_line_search,
-            exact_grad,
+            &smooth_exact_grad,
             allow_kink_escape,
         )
     } else {
@@ -6891,7 +6897,7 @@ fn inner_minimize_with_prime(
             stop_precond,
             stall_at,
             short_line_search,
-            exact_grad,
+            &smooth_exact_grad,
             allow_kink_escape,
         )
     };

@@ -5029,11 +5029,13 @@ fn a_correlated_residual_iov_warm_solve_completes_a_small_move_of_its_mode() {
 /// | η-only, the model without κ | exact | some |
 /// | either, `gradient = fd` | finite differences | none |
 /// | η-only subject of the κ model (inside `analytic_inner_grad_supported`) | finite differences | none |
+/// | η-only, the model without κ, `inner_kick` (the kink escape armed) | exact | none |
 ///
 /// Mutations: drop the `fd_taken` count from a route's `fd` closure -> its `gradient = fd`
-/// solve asks; key the non-IOV solve on `use_analytic` -> the last row asks; key the IOV
-/// solve on `analytic_iov_inner` -> the first row does not. (An FD gradient asked rarely
-/// halves, so counting verified steps instead would miss the first mutation.)
+/// solve asks; key the non-IOV solve on `use_analytic` -> the κ model's η-only row asks; key
+/// the IOV solve on `analytic_iov_inner` -> the first row does not; drop `!allow_kink_escape`
+/// from `inner_minimize_with_prime`'s gate -> the `inner_kick` row asks. (An FD gradient asked
+/// rarely halves, so counting verified steps instead would miss the first mutation.)
 #[test]
 fn only_exact_gradients_verify_an_ode_step() {
     let no_kappa = |m: &str| {
@@ -5051,15 +5053,17 @@ fn only_exact_gradients_verify_an_ode_step() {
         interaction: true,
         ..FitOptions::default()
     };
-    // (label, model source, the subject is IOV-routed, FD forced, verified steps expected)
+    // (label, model source, the subject is IOV-routed, FD forced, inner_kick, verifications
+    // expected)
     let cases = [
-        ("IOV", BLOCK_SIGMA_IOV.to_string(), true, false, true),
-        ("IOV, gradient = fd", BLOCK_SIGMA_IOV.to_string(), true, true, false),
-        ("η-only, no κ", no_kappa(BLOCK_SIGMA_IOV), false, false, true),
-        ("η-only, no κ, gradient = fd", no_kappa(BLOCK_SIGMA_IOV), false, true, false),
-        ("η-only subject of the κ model", BLOCK_SIGMA_IOV.to_string(), false, false, false),
+        ("IOV", BLOCK_SIGMA_IOV.to_string(), true, false, false, true),
+        ("IOV, gradient = fd", BLOCK_SIGMA_IOV.to_string(), true, true, false, false),
+        ("η-only, no κ", no_kappa(BLOCK_SIGMA_IOV), false, false, false, true),
+        ("η-only, no κ, gradient = fd", no_kappa(BLOCK_SIGMA_IOV), false, true, false, false),
+        ("η-only subject of the κ model", BLOCK_SIGMA_IOV.to_string(), false, false, false, false),
+        ("η-only, no κ, inner_kick", no_kappa(BLOCK_SIGMA_IOV), false, false, true, false),
     ];
-    for (label, src, iov, forced, expect) in cases {
+    for (label, src, iov, forced, kick, expect) in cases {
         let mut m = crate::parser::model_parser::parse_model_string(&src).unwrap();
         if forced {
             m.gradient_method = GradientMethod::Fd;
@@ -5070,7 +5074,10 @@ fn only_exact_gradients_verify_an_ode_step() {
         assert!(inner_stall_enabled(&m, &s), "{label}: the premise, an ODE objective");
         let mut p = m.default_params.clone();
         p.residual_correlations[0].rho = -0.3;
-        let policy = InnerSolvePolicy::for_stage(&stage, &m).with_prev_etas(PrevEtas::Solved);
+        let policy = InnerSolvePolicy {
+            kick,
+            ..InnerSolvePolicy::for_stage(&stage, &m).with_prev_etas(PrevEtas::Solved)
+        };
         let solve = |p: &ModelParameters, start: &[f64]| {
             let r = find_ebe_cached(&m, &s, p, 500, 1e-13, Some(start), None, 0, None, policy);
             let mut v: Vec<f64> = r.eta.iter().copied().collect();
@@ -5093,7 +5100,7 @@ fn only_exact_gradients_verify_an_ode_step() {
             INNER_AGRAD_ROUTE.with(|c| c.get().2)
         };
         eprintln!("#3282 {label}: {fd} FD gradients, {verified} gradient verifications");
-        assert_eq!(fd == 0, expect, "{label}: the premise, the gradients' provenance");
+        assert_eq!(fd == 0, expect || kick, "{label}: the premise, the gradients' provenance");
         assert_eq!(verified > 0, expect, "{label}: {verified} gradient verifications");
     }
     let m = crate::parser::model_parser::parse_model_string(BLOCK_SIGMA_IOV).unwrap();
