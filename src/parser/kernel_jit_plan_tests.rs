@@ -2799,3 +2799,44 @@ fn a_recorded_jacobian_of_a_power_at_a_zero_base_is_the_duals_slope() {
         }
     }
 }
+
+/// #3356: the open recording's direction masks, extended at each read ([`Rec::masks`]), are a
+/// fresh walk of the whole recording — after more code, with a loop call's arguments split
+/// across two reads, after a body's cut, and after a rollback that the next code regrows past.
+#[test]
+fn extended_masks_match_a_fresh_walk() {
+    begin();
+    let fresh = || rec(|r| direction_masks(&r.code, r.n_regs as usize, &r.eta_regs, false));
+    let check = |what: &str| assert_eq!(*rec(|r| r.masks()), fresh(), "{what}");
+    let (e0, e1) = (Tr::eta(0, 1.5), Tr::eta(1, 2.5));
+    let a = e0 * e0;
+    check("the first read");
+    let b = a + e1;
+    check("more code");
+    // A loop call whose output depends on both arguments, read between them: the walk carries
+    // the call's accumulated inputs across the read.
+    rec(|r| r.code.push(Flat::LoopArg { a: a.reg() }));
+    check("between a call's arguments");
+    rec(|r| r.code.push(Flat::LoopArg { a: e1.reg() }));
+    rec(|r| r.code.push(Flat::Loop { id: 0 }));
+    let out = node(None, |d| Flat::LoopOut { d, k: 0 });
+    check("the call's output");
+    let both = DirMask::eta(0) | &DirMask::eta(1);
+    assert_eq!(rec(|r| r.masks())[out as usize], both);
+    // A body: read inside it, then cut out of the recording.
+    let start = rec(|r| r.code.len());
+    let _ = b * e1;
+    check("inside a body");
+    rec(|r| r.cut(start));
+    // A rollback past what the last read walked: the same number of instructions recorded
+    // again, on η 1 where the rolled-back one was on η 0 (a stale walk keeps η 0).
+    let before = rec(|r| r.snapshot());
+    let c = a * a;
+    assert_eq!(rec(|r| r.masks())[c.reg() as usize], DirMask::eta(0));
+    rec(|r| r.restore(before));
+    let d = e1 * e1;
+    assert_eq!(c.reg(), d.reg(), "the rollback reuses the register");
+    check("after a rollback");
+    assert_eq!(rec(|r| r.masks())[d.reg() as usize], DirMask::eta(1));
+    let _ = end(None);
+}
