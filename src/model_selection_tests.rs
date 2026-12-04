@@ -174,12 +174,14 @@ fn bic_mixed_needs_only_the_logs_its_classes_use() {
 /// A fit with no free parameter has penalty 0 under every convention, whatever
 /// `n_subjects` / `n_obs` say — so `Fixed` stays `FitResult::bic` on an old
 /// all-FIX bundle that recorded neither count, rather than NaN while the other
-/// three return `ofv`.
+/// three return `ofv_data`. A prior penalty (`ofv` 52) stays out of it, as it does
+/// with free parameters (#3399).
 #[test]
-fn bic_of_a_fit_with_no_free_parameter_is_the_ofv_under_every_convention() {
+fn bic_of_a_fit_with_no_free_parameter_is_the_data_ofv_under_every_convention() {
     let mut r = minimal_fit_result();
-    r.ofv = 42.0;
-    r.ofv_data = r.ofv;
+    r.ofv = 52.0;
+    r.ofv_data = 42.0;
+    r.ofv_prior = 10.0;
     r.n_parameters = 0;
     r.bic_inputs = BicInputs::default(); // n_obs = 0
     r.n_subjects = 0;
