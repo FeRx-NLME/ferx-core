@@ -149,7 +149,6 @@ fn read_model_file(
     let src = crate::io::model_source::ModelSource::load(
         Path::new(path),
         fit.model_hash.as_deref(),
-        "",
         &because,
     )
     .map_err(crate::api::model_source_refusal)?;

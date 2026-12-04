@@ -8011,7 +8011,7 @@ pub fn validate_model_file_with(
     //    carrying just that diagnostic, under the file stem (the declared name is
     //    not recoverable without a parse). A file that cannot be read is
     //    `E_MODEL_READ` with no block; one that does not parse gets the parse's code.
-    let (mut parsed, model_text) = match ModelSource::load(Path::new(model_path), None, "", "") {
+    let (mut parsed, model_text) = match ModelSource::load(Path::new(model_path), None, "") {
         Ok(src) => (src.parsed, src.text),
         Err(e) => {
             let stem = Path::new(model_path)
