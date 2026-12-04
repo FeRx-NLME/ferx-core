@@ -834,7 +834,7 @@ fn a_shared_route_lag_variable_gets_its_own_synthetic_parameter() {
     .to_vec();
     let mut names: Vec<String> = ["KA", "TLAG", "FR", "LAG", "LAG2"].map(String::from).to_vec();
     let mut stmts = Vec::new();
-    let out = desugar_shared_route_lags(&lines, &mut names, &mut stmts);
+    let out = desugar_shared_route_lags(&lines, &mut names, &mut stmts).unwrap();
     assert_eq!(out[0], "d/dt(depot) = first_order(ka=TLAG, lag=__ferx_rlag_TLAG) - KA*depot");
     assert_eq!(out[1], "d/dt(gut) = FR*first_order(ka=KA, lag = __ferx_rlag_FR) - KA*gut");
     // `LAG` appears once (its own `lag=`); `LAG2` is read on another line only.
@@ -865,6 +865,33 @@ fn a_shared_route_lag_variable_gets_its_own_synthetic_parameter() {
     assert_eq!(f.arg_slots, vec![slot_of("TLAG")]);
     assert_eq!(f.lag_slot, Some(slot_of("__ferx_rlag_TLAG")));
     assert_ne!(f.lag_slot, Some(f.arg_slots[0]));
+}
+
+/// #2873: a shared route lag with no free slot left is refused, not compiled onto the
+/// shared slot; one free slot is enough, and a lag read only as `lag=` needs none.
+#[test]
+fn a_shared_route_lag_without_a_free_slot_is_refused() {
+    let line = vec!["d/dt(central) = first_order(ka=TLAG, lag=TLAG) - K*central".to_string()];
+    let fill = |free: usize| {
+        let mut names = vec!["TLAG".to_string()];
+        while ode_free_slot_count(&names) > free {
+            names.push(format!("P{}", names.len()));
+        }
+        assert_eq!(ode_free_slot_count(&names), free);
+        names
+    };
+    let mut names = fill(0);
+    let err = desugar_shared_route_lags(&line, &mut names, &mut Vec::new()).unwrap_err();
+    assert!(err.contains("`lag=TLAG` needs a PK slot") && err.contains("#2873"), "{err}");
+    let mut names = fill(1);
+    let out = desugar_shared_route_lags(&line, &mut names, &mut Vec::new()).unwrap();
+    assert!(out[0].contains("lag=__ferx_rlag_TLAG"), "{}", out[0]);
+    let unshared = vec!["d/dt(central) = first_order(ka=KA, lag=TLAG) - K*central".to_string()];
+    let mut names = fill(0);
+    assert_eq!(
+        desugar_shared_route_lags(&unshared, &mut names, &mut Vec::new()).unwrap(),
+        unshared
+    );
 }
 
 #[test]

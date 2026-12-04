@@ -4810,6 +4810,16 @@ pub fn parse_full_model_with(
     // took no slot) must not start failing the fixed PK-slot layout now. If
     // the synthetics would overflow, keep the readout on the FD fallback (its prior
     // behaviour) instead of erroring, and note it.
+    // #2873: a route lag whose variable its own `d/dt` line also reads elsewhere gets a
+    // dedicated slot, so an `ADDL`-implied dose copies only the lag from its parent row.
+    // It takes its slot before the readout synthetics below, which fall back to FD when
+    // none is left; a shared lag without a slot would be a wrong answer, so it is refused.
+    let odes_block = match blocks.get("odes") {
+        Some(lines) if is_ode => {
+            Some(desugar_shared_route_lags(lines, &mut indiv_var_names, &mut indiv_stmts)?)
+        }
+        other => other.cloned(),
+    };
     if uses_ode_param_layout {
         if !readout_synth_params.is_empty() {
             let free = ode_free_slot_count(&indiv_var_names);
@@ -4821,14 +4831,6 @@ pub fn parse_full_model_with(
             append_readout_synth_param(s, &mut indiv_var_names, &mut indiv_stmts);
         }
     }
-    // #2873: a route lag whose variable its own `d/dt` line also reads elsewhere gets a
-    // dedicated slot, so an `ADDL`-implied dose copies only the lag from its parent row.
-    let odes_block = match blocks.get("odes") {
-        Some(lines) if is_ode => {
-            Some(desugar_shared_route_lags(lines, &mut indiv_var_names, &mut indiv_stmts))
-        }
-        other => other.cloned(),
-    };
 
     // The error rule (#322 Phase 0b): an ODE-only absorption input-rate function
     // (`transit`/`igd`/`weibull`) has no closed form, so it cannot ride on an
@@ -15673,12 +15675,12 @@ pub(crate) const ROUTE_LAG_SYNTH_PREFIX: &str = "__ferx_rlag_";
 /// the route lag's slot from its parent row (#2367, `pk::parent_dose_attr_copies`); a slot
 /// shared with, say, `ka=X` would carry the parent's `ka` too, where NONMEM reads `KA` at
 /// the governing record. Appends `__ferx_rlag_X = X` to the individual parameters and
-/// rewrites the `lag=` argument to it. Lines are otherwise returned untouched; a model
-/// without the free slot keeps the shared one (the pre-#2873 behaviour), as
-/// [`ode_free_slot_count`] decides for the readout synthetics.
+/// rewrites the `lag=` argument to it. Lines are otherwise returned untouched. A model
+/// whose slot layout has no room for the copy is refused: sharing the slot would silently
+/// give an implied dose its parent's value for the other reads.
 fn desugar_shared_route_lags(
     lines: &[String], indiv_var_names: &mut Vec<String>, indiv_stmts: &mut Vec<Statement>,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     lines
         .iter()
         .map(|line| {
@@ -15687,15 +15689,24 @@ fn desugar_shared_route_lags(
             for (lo, hi, var) in shared_route_lag_spans(line).into_iter().rev() {
                 let synth = format!("{ROUTE_LAG_SYNTH_PREFIX}{var}");
                 if !indiv_var_names.contains(&synth) {
-                    if ode_free_slot_count(indiv_var_names) == 0 {
-                        continue;
+                    // An already-overflowing layout is reported by `ode_param_slots`.
+                    if ode_free_slot_count(indiv_var_names) == 0
+                        && ode_param_slots(indiv_var_names).is_ok()
+                    {
+                        return Err(format!(
+                            "[odes]: `lag={var}` needs a PK slot of its own, because `{}` \
+                             also reads `{var}` and an `ADDL`-implied dose takes only the lag \
+                             from its parent row, but the {MAX_PK_PARAMS}-slot layout is full. \
+                             Remove one individual parameter to make room (#2873).",
+                            line.trim()
+                        ));
                     }
                     indiv_var_names.push(synth.clone());
                     indiv_stmts.push(Statement::Assign(synth.clone(), Expression::Variable(var)));
                 }
                 out.replace_range(lo..hi, &synth);
             }
-            out
+            Ok(out)
         })
         .collect()
 }
