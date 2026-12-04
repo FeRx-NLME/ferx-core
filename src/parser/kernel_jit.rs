@@ -5116,6 +5116,39 @@ thread_local! {
     static POOL: RefCell<Vec<Vec<f64>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Append the lanes of `slots` (`l` each in `buf`) to `dst`, in order: a run of consecutive
+/// slots as one copy. A copy per slot cost a matrix call about as much as its arithmetic
+/// (#3003); a call's arguments and results mostly sit in one or two runs.
+fn gather_slots(buf: &[f64], slots: &[u32], l: usize, dst: &mut Vec<f64>) {
+    dst.reserve(slots.len() * l);
+    let mut k = 0;
+    while k < slots.len() {
+        let (s, e) = (slots[k] as usize, run_end(slots, k));
+        dst.extend_from_slice(&buf[s * l..(s + e - k) * l]);
+        k = e;
+    }
+}
+
+/// Write `src` (the lanes of `slots`, `l` each, in order) to the slots in `buf`: a run of
+/// consecutive slots as one copy ([`gather_slots`]'s inverse).
+fn scatter_slots(src: &[f64], slots: &[u32], l: usize, buf: &mut [f64]) {
+    let mut k = 0;
+    while k < slots.len() {
+        let (s, e) = (slots[k] as usize, run_end(slots, k));
+        buf[s * l..(s + e - k) * l].copy_from_slice(&src[k * l..e * l]);
+        k = e;
+    }
+}
+
+/// The end of the run of consecutive slots starting at `slots[k]`.
+fn run_end(slots: &[u32], k: usize) -> usize {
+    let mut e = k + 1;
+    while e < slots.len() && slots[e] as usize == slots[k] as usize + (e - k) {
+        e += 1;
+    }
+    e
+}
+
 /// A zeroed buffer of `n` lanes, from this thread's pool when it has one.
 pub(crate) fn take(n: usize) -> Vec<f64> {
     let mut v = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
@@ -5492,11 +5525,9 @@ impl Plan {
                 ) => {
                     #[cfg(test)]
                     CALLS_RUN.with(|n| n.set(n.get() + 1));
-                    let inputs: Vec<f64> = args
-                        .iter()
-                        .flat_map(|&a| buf[a as usize * l..(a as usize + 1) * l].iter().copied())
-                        .collect();
-                    let mut out = vec![0.0; outs.len() * l];
+                    let mut inputs = Buf::new(0);
+                    gather_slots(buf, args, l, &mut inputs.0);
+                    let mut out = Buf::new(outs.len() * l);
                     let mut flog = None;
                     let want = logs.is_some();
                     let ok = match k {
@@ -5515,20 +5546,13 @@ impl Plan {
                     if let Some(lg) = logs.as_deref_mut() {
                         lg.push(CallLog::Fixed(flog));
                     }
-                    for (j, &o) in outs.iter().enumerate() {
-                        buf[o as usize * l..(o as usize + 1) * l]
-                            .copy_from_slice(&out[j * l..(j + 1) * l]);
-                    }
+                    scatter_slots(&out, outs, l, buf);
                 }
                 (Call::Loop { spec: CallKind::Ode(spec), args, outs }, Kern::Loop(lk)) => {
                     #[cfg(test)]
                     CALLS_RUN.with(|n| n.set(n.get() + 1));
                     let mut inputs = take(0);
-                    inputs.extend(
-                        args.iter().flat_map(|&a| {
-                            buf[a as usize * l..(a as usize + 1) * l].iter().copied()
-                        }),
-                    );
+                    gather_slots(buf, args, l, &mut inputs);
                     let mut out = take(outs.len() * l);
                     let want = logs.is_some();
                     let mut log =
@@ -5550,10 +5574,7 @@ impl Plan {
                     if let Some(lg) = logs.as_deref_mut() {
                         lg.push(CallLog::Ode(log));
                     }
-                    for (j, &o) in outs.iter().enumerate() {
-                        buf[o as usize * l..(o as usize + 1) * l]
-                            .copy_from_slice(&out[j * l..(j + 1) * l]);
-                    }
+                    scatter_slots(&out, outs, l, buf);
                     give(out);
                 }
                 _ => return None,
@@ -6349,15 +6370,10 @@ impl Plan {
                     ) if li > 0 => {
                         li -= 1;
                         let mut inputs = take(0);
-                        inputs.extend(args.iter().flat_map(|&a| {
-                            buf[a as usize * l..(a as usize + 1) * l].iter().copied()
-                        }));
+                        gather_slots(&buf, args, l, &mut inputs);
                         let mut out_adj = take(0);
                         for sd in 0..seeds {
-                            let blk = &adj[sd * need..(sd + 1) * need];
-                            out_adj.extend(outs.iter().flat_map(|&o| {
-                                blk[o as usize * l..(o as usize + 1) * l].iter().copied()
-                            }));
+                            gather_slots(&adj[sd * need..(sd + 1) * need], outs, l, &mut out_adj);
                         }
                         let mut in_adj = take(seeds * args.len() * l);
                         let ok = match (spec, k, &f.logs[li]) {
