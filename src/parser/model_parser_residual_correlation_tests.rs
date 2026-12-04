@@ -39,7 +39,12 @@ fn a_correlation_line_compiles_to_its_structure() {
         .expect("parses");
         assert_eq!(
             m.residual_serial,
-            Some(ResidualSerial { kind: want, rho_theta: 2, by: vec!["ARM".into()] })
+            Some(ResidualSerial {
+                kind: want,
+                rho_theta: 2,
+                by: vec!["ARM".into()],
+                additive_etas: vec![],
+            })
         );
         // `by` columns are required data columns, and ρ counts as used.
         assert!(m.referenced_covariates.contains(&"ARM".to_string()));
@@ -317,5 +322,81 @@ fn iiv_on_ruv_after_an_if_else_with_independent_sigmas_parses() {
         };
         assert!(m.residual_correlations.is_empty());
         assert!(m.referenced_covariates.contains(&"DVID".to_string()));
+    }
+}
+
+/// `ResidualSerial::additive_etas` of a compartment-free model whose `[individual_parameters]`
+/// body is `indiv` and whose `y` readout is `y` (#2928).
+fn additive_etas(indiv: &str, y: &str) -> Vec<String> {
+    let src = format!(
+        "[parameters]\n  theta TVE0(10.0, 0.1, 100.0)\n  theta TVSL(0.5, -10.0, 10.0)\n  \
+         theta RHO(0.3, 0.0, 0.95)\n  omega ETA_E0 ~ 1.0\n  omega ETA_SL ~ 0.1\n  \
+         sigma ADD_ERR ~ 0.5 (sd)\n[individual_parameters]\n{indiv}\n[structural_model]\n  \
+         y = {y}\n[error_model]\n  DV ~ additive(ADD_ERR)\n  correlation cs(RHO) by ID\n"
+    );
+    let m = parse_model_string(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    m.residual_serial.expect("the line is kept").additive_etas
+}
+
+/// #2928: which random effects move `y` by a constant multiple of themselves. Each row
+/// pins one arm of `etas_additive_in_y`'s `coef`; the negatives are the arms that must
+/// decline (a product, `exp`, a conditional assignment, an η-dependent `if`).
+/// Dies under: `coef`'s `Add`/`Sub` arm returning `None` (every positive row), its
+/// operator arm returning `Some(0)` for a read operand (the `*` rows), the conditional
+/// assignment arm inlining the first definition (`if` row).
+#[test]
+fn an_eta_is_additive_in_y_when_only_plus_and_minus_reach_it() {
+    let sl = "  SL = TVSL * exp(ETA_SL)";
+    let e0 = "  E0 = TVE0 + ETA_E0";
+    let cases: &[(&str, String, &str, &[&str])] = &[
+        ("the issue's model", format!("{e0}\n{sl}"), "E0 + SL * TIME", &["ETA_E0"]),
+        ("subtracted", format!("{e0}\n{sl}"), "SL * TIME - E0", &["ETA_E0"]),
+        (
+            "through an intermediate",
+            format!("  B = ETA_E0 + TVE0\n  E0 = B - 1\n{sl}"),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        ("read in y directly", format!("  E0 = TVE0\n{sl}"), "E0 + ETA_E0 + SL * TIME", &["ETA_E0"]),
+        (
+            "an inline if with the same η in both arms",
+            format!("{e0}\n{sl}"),
+            "if (TIME > 1) E0 + SL * TIME else E0",
+            &["ETA_E0"],
+        ),
+        ("log-normal", format!("  E0 = TVE0 * exp(ETA_E0)\n{sl}"), "E0 + SL * TIME", &[]),
+        ("scaled in y", format!("{e0}\n{sl}"), "2 * E0 + SL * TIME", &[]),
+        ("multiplying in y", format!("{e0}\n{sl}"), "E0 * (1 + SL * TIME)", &[]),
+        ("cancelled", format!("{e0}\n{sl}"), "E0 - E0 + TVE0 + SL * TIME", &[]),
+        (
+            "a conditional assignment",
+            format!("  if (TIME > 1) {{\n    E0 = TVE0 + ETA_E0\n  }} else {{\n    E0 = TVE0\n  }}\n{sl}"),
+            "E0 + SL * TIME",
+            &[],
+        ),
+        (
+            "η in an inline if's condition",
+            format!("{e0}\n{sl}"),
+            "if (ETA_E0 > 0) E0 + SL * TIME else E0",
+            &[],
+        ),
+    ];
+    for (label, indiv, y, want) in cases {
+        assert_eq!(additive_etas(indiv, y), *want, "{label}: {indiv} / y = {y}");
+    }
+}
+
+/// #2928: a random effect that also reaches `y` through a state is never additive, even
+/// where the readout adds it, and one that reaches `y` only through a state is not either.
+/// Dies under: `etas_additive_in_y` ignoring `states.feeds` (the first row).
+#[test]
+fn an_eta_through_a_state_is_not_additive() {
+    let error = "  DV ~ additive(PROP_ERR)\n  correlation cs(RHO) by ID";
+    for (label, scaling) in
+        [("added in y, and on CL", "[scaling]\n  y = central / V + ETA_CL\n"), ("on CL only", "")]
+    {
+        let src = format!("{}{scaling}", text(RHO, "", error));
+        let m = parse_model_string(&src).unwrap_or_else(|e| panic!("{label}: {e}\n{src}"));
+        assert_eq!(m.residual_serial.unwrap().additive_etas, Vec::<String>::new(), "{label}");
     }
 }

@@ -452,6 +452,7 @@ fn serial_model(by: &[&str]) -> crate::types::CompiledModel {
         kind: ResidualSerialKind::Cs,
         rho_theta: 0,
         by: by.iter().map(|s| s.to_string()).collect(),
+        additive_etas: Vec::new(),
     });
     model
 }

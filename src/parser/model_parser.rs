@@ -5241,6 +5241,16 @@ pub fn parse_full_model_with(
     );
     // #3210: turns the inner stall escape on by default.
     let prediction_has_kink = prediction_has_kink(&indiv_stmts, &readout, &states);
+    // #2928: read by the `cs`-over-whole-subjects confounding gate.
+    let additive_etas = match &correlation_decl {
+        Some(_) => etas_additive_in_y(
+            &indiv_stmts,
+            &states.readout(&readout, blocks.contains_key("scaling")),
+            &states,
+            &eta_names_bsv,
+        ),
+        None => Vec::new(),
+    };
     if !level_block_decls.is_empty() || vector_theta_decls.iter().any(|d| d.profiled) {
         let mut readout_with_states = states.readout(&readout, blocks.contains_key("scaling"));
         // #2562: a `[binary_model]` predictor is a prediction too. It reads no state,
@@ -5529,6 +5539,7 @@ pub fn parse_full_model_with(
     let residual_serial = match &correlation_decl {
         Some(decl) => {
             resolve_correlation(decl, &parsed_error_model, !block_sigmas.is_empty(), &thetas)?
+                .map(|serial| crate::types::ResidualSerial { additive_etas, ..serial })
         }
         None => None,
     };
@@ -21451,7 +21462,12 @@ fn resolve_correlation(
     if spec.fixed && spec.init == 0.0 {
         return Ok(None);
     }
-    Ok(Some(crate::types::ResidualSerial { kind: decl.kind, rho_theta, by: decl.by.clone() }))
+    Ok(Some(crate::types::ResidualSerial {
+        kind: decl.kind,
+        rho_theta,
+        by: decl.by.clone(),
+        additive_etas: Vec::new(),
+    }))
 }
 
 fn parse_error_model(
@@ -25421,6 +25437,91 @@ fn level_block_eta_coupling(
         }
     }
     EtaCoupling { eta: eta_name.to_string(), kappa: false, share: None, funnels, reach }
+}
+
+/// The subject-level random effects that move `y` by exactly `c·η`, `c` a nonzero integer
+/// constant (#2928): every route from `η` to each `y` readout passes only through `+` and `-`
+/// (`E0 = TVE0 + ETA_E0`, `y = E0 + SL * TIME`). Such an `η` adds `c²ω²` to every pair of a
+/// subject's rows, which is the covariance a compound-symmetry `correlation` over the whole
+/// subject estimates under an additive error, so the two are not identified together. Read by
+/// `fit()`'s `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA` gate through
+/// `ResidualSerial::additive_etas`.
+///
+/// `readout` is every `y` readout with the states in place ([`StateInputs::readout`]).
+/// Sufficient, not necessary: an `η` that reaches a state, sits in an `if` condition, a
+/// conditional assignment or a name assigned along several paths, or meets any other operator
+/// (a product with a constant included) is not listed.
+fn etas_additive_in_y(
+    stmts: &[Statement], readout: &[Expression], states: &StateInputs, eta_names: &[String],
+) -> Vec<String> {
+    /// `∂e/∂η` when it is a constant integer: `Some(0)` for an `e` that does not read `η`.
+    fn coef(
+        e: &Expression, reach: &Reach<'_>, assigns: &[CouplingAssign<'_>], k: usize,
+    ) -> Option<i32> {
+        let free = |xs: &[&Expression]| xs.iter().all(|x| coef(x, reach, assigns, k) == Some(0));
+        match e {
+            Expression::Eta(i) => Some(i32::from(*i == k)),
+            Expression::Variable(v) => match reach.get(v.as_str()).map_or(&[][..], Vec::as_slice) {
+                [] => Some(0),
+                [d] if assigns[*d].conds.is_empty() => {
+                    coef(assigns[*d].rhs, &assigns[*d].reach_in, assigns, k)
+                }
+                defs => {
+                    // Several reaching definitions, or one under an `if`: fine only when none
+                    // of them, nor the conditions guarding them, reads η.
+                    let reads = defs.iter().any(|&d| {
+                        let a = &assigns[d];
+                        coef(a.rhs, &a.reach_in, assigns, k) != Some(0)
+                            || a.conds.iter().any(|(c, r)| !cond_free(c, r, assigns, k))
+                    });
+                    (!reads).then_some(0)
+                }
+            },
+            Expression::BinOp(l, BinOp::Add, r) => {
+                Some(coef(l, reach, assigns, k)? + coef(r, reach, assigns, k)?)
+            }
+            Expression::BinOp(l, BinOp::Sub, r) => {
+                Some(coef(l, reach, assigns, k)? - coef(r, reach, assigns, k)?)
+            }
+            Expression::BinOp(l, _, r) | Expression::Power(l, r) => free(&[l, r]).then_some(0),
+            Expression::UnaryFn(_, a) => free(&[a]).then_some(0),
+            Expression::ThetaGather { idx, .. } => free(&[idx]).then_some(0),
+            Expression::Conditional(c, t, f) => {
+                let (t, f) = (coef(t, reach, assigns, k)?, coef(f, reach, assigns, k)?);
+                (cond_free(c, reach, assigns, k) && t == f).then_some(t)
+            }
+            _ => Some(0),
+        }
+    }
+    fn cond_free(
+        c: &Condition, reach: &Reach<'_>, assigns: &[CouplingAssign<'_>], k: usize,
+    ) -> bool {
+        let mut free = true;
+        visit_condition_nodes(c, &mut |n| {
+            if matches!(n, Expression::Eta(_) | Expression::Variable(_)) {
+                free &= coef(n, reach, assigns, k) == Some(0);
+            }
+        });
+        free
+    }
+    let (assigns, reach_out) = coupling_defs(stmts);
+    eta_names
+        .iter()
+        .enumerate()
+        .filter(|&(k, name)| {
+            let reaches_state = !states.stateless
+                && (states.tokens.contains(name)
+                    || states.feeds.iter().any(|f| {
+                        coef(&Expression::Variable(f.clone()), &reach_out, &assigns, k) != Some(0)
+                    }));
+            let coefs: Vec<Option<i32>> =
+                readout.iter().map(|e| coef(e, &reach_out, &assigns, k)).collect();
+            !reaches_state
+                && coefs.iter().all(Option::is_some)
+                && coefs.iter().any(|c| c.is_some_and(|c| c != 0))
+        })
+        .map(|(_, name)| name.clone())
+        .collect()
 }
 
 /// A taint source: the expression node it is, and whether a state line names it.

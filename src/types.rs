@@ -2927,6 +2927,13 @@ pub struct ResidualSerial {
     pub rho_theta: usize,
     /// The data columns whose combined value, within `ID`, names a block.
     pub by: Vec<String>,
+    /// The subject-level random effects that move the prediction by exactly a constant
+    /// multiple of themselves, every route to `y` passing through `+`/`-` only
+    /// (`E0 = TVE0 + ETA_E0`, `y = E0 + SL * TIME`), set by the parser (#2928). Next to an
+    /// additive error, `cs` blocks that are whole subjects carry the same covariance as
+    /// such a random effect, and the fit refuses the pair
+    /// (`E_RESIDUAL_CORRELATION_CONFOUNDED_ETA`).
+    pub(crate) additive_etas: Vec<String>,
 }
 
 /// Spread of a user-declared parameter prior (#254).
