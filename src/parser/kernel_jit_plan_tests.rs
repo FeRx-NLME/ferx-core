@@ -2576,7 +2576,9 @@ fn a_phase_boundary_releases_only_the_running_fits_plans_and_keeps_its_bad_marks
 /// A phase boundary frees every pool worker's thread-local buffers, not only the calling
 /// thread's (#3077): each keeps the largest a pass ever needed. Mutations: release only the
 /// calling thread (drop the `rayon::broadcast`) -> the other worker still holds its buffers;
-/// leave one pool out of `ode_loop::release_thread_buffers` (`IDX`) -> its table stays.
+/// leave one pool out of `ode_loop::release_thread_buffers` (`IDX`) -> its table stays; leave
+/// `matrix::release_thread_tables` out -> each worker keeps its matrix calls' lane tables
+/// (#3003).
 #[test]
 fn a_phase_boundary_frees_every_workers_pooled_buffers() {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("a pool");
@@ -2586,6 +2588,7 @@ fn a_phase_boundary_frees_every_workers_pooled_buffers() {
         POOL.with(|p| p.borrow().len())
             + LAST.with(|l| usize::from(l.borrow().is_some()))
             + super::ode_loop::pooled_buffers()
+            + super::matrix::cached_tables()
     };
     let counts = pool.install(|| {
         let guard = register(&m, &subs);
@@ -2598,6 +2601,7 @@ fn a_phase_boundary_frees_every_workers_pooled_buffers() {
             super::in_fit(fit, || assert!(matches!(lookup(&key), Lookup::Found(_))));
             super::ode_loop::Log::default().give();
             super::ode_loop::pool_an_offset_table();
+            super::matrix::cache_tables(Layout { n: 3, m: 0, th: false, wide: false, tan: 0 });
         });
         let before = rayon::broadcast(|_| pooled());
         release_fit_plans();
@@ -2605,7 +2609,7 @@ fn a_phase_boundary_frees_every_workers_pooled_buffers() {
         drop(guard);
         (before, after)
     });
-    assert!(counts.0.iter().all(|&n| n >= 4), "fixture: each worker holds some: {:?}", counts.0);
+    assert!(counts.0.iter().all(|&n| n >= 5), "fixture: each worker holds some: {:?}", counts.0);
     assert_eq!(counts.1, vec![0, 0], "each worker's are freed");
     drop(m);
 }
@@ -2736,6 +2740,7 @@ fn a_tighter_ode_scope_leaves_its_pools_workers_empty() {
         POOL.with(|p| p.borrow().len())
             + LAST.with(|l| usize::from(l.borrow().is_some()))
             + super::ode_loop::pooled_buffers()
+            + super::matrix::cached_tables()
     };
     let guard = register(&m, &subs);
     let fit = guard.fit;
@@ -2748,6 +2753,7 @@ fn a_tighter_ode_scope_leaves_its_pools_workers_empty() {
             super::in_fit(fit, || assert!(matches!(lookup(&key), Lookup::Found(_))));
             super::ode_loop::Log::default().give();
             super::ode_loop::pool_an_offset_table();
+            super::matrix::cache_tables(Layout { n: 3, m: 0, th: false, wide: false, tan: 0 });
         });
         let filled = rayon::broadcast(|_| pooled());
         (filled, std::thread::current().id())

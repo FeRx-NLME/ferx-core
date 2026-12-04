@@ -3053,6 +3053,7 @@ pub(crate) fn release_thread_caches() {
     let _ = LAST.try_with(|l| l.try_borrow_mut().map(|mut l| *l = None));
     let _ = HOT.try_with(|h| h.try_borrow_mut().map(|mut h| *h = HotTable::default()));
     ode_loop::release_thread_buffers();
+    matrix::release_thread_tables();
 }
 
 /// Forget the plans and bad marks of the model `id`, as its [`crate::types::PlanId`] drops.

@@ -143,6 +143,25 @@ fn tables(layout: Layout) -> std::rc::Rc<Tables> {
     })
 }
 
+/// Free this thread's lane tables (`kernel_jit::release_thread_caches`, #3077): one per layout
+/// the thread ever served, so a long-lived worker would otherwise keep every derivative width
+/// of every fit. A call running right now keeps its own (`Rc`); the next builds anew.
+pub(super) fn release_thread_tables() {
+    let _ = TABLES.try_with(|t| t.try_borrow_mut().map(|mut t| *t = Vec::new()));
+}
+
+/// How many lane tables this thread holds (test seam).
+#[cfg(test)]
+pub(super) fn cached_tables() -> usize {
+    TABLES.with(|t| t.borrow().len())
+}
+
+/// Build this thread's lane tables of `layout` (test seam).
+#[cfg(test)]
+pub(super) fn cache_tables(layout: Layout) {
+    let _ = tables(layout);
+}
+
 /// The entries of a lane-stacked `n×n` matrix that are nonzero in some lane, row by row and
 /// column by column (an entry zero in every lane is left out of both).
 ///
