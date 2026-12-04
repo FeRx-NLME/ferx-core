@@ -25444,8 +25444,8 @@ fn level_block_eta_coupling(
 /// `CompiledModel::etas_additive_in_y`.
 ///
 /// `readout` is every `y` readout with the states in place ([`StateInputs::readout`]).
-/// Sufficient, not necessary: an `η` that reaches a state, sits in an `if` condition, a
-/// conditional assignment or a name assigned along several paths, or meets any other operator
+/// Sufficient, not necessary: an `η` that reaches a state, sits in an `if` condition, takes
+/// different coefficients on the branches of a conditional assignment, or meets any other operator
 /// (a product with a θ or a covariate included) is not listed.
 fn etas_additive_in_y(
     stmts: &[Statement], readout: &[Expression], states: &StateInputs, eta_names: &[String],
@@ -25475,22 +25475,25 @@ fn etas_additive_in_y(
         let free = |xs: &[&Expression]| xs.iter().all(|x| coef(x, reach, assigns, k) == Some(0.0));
         match e {
             Expression::Eta(i) => Some(if *i == k { 1.0 } else { 0.0 }),
-            Expression::Variable(v) => match reach.get(v.as_str()).map_or(&[][..], Vec::as_slice) {
-                [] => Some(0.0),
-                [d] if assigns[*d].conds.is_empty() => {
-                    coef(assigns[*d].rhs, &assigns[*d].reach_in, assigns, k)
+            // Every definition that can reach the read, each under conditions that do not
+            // read η, with one coefficient: whichever branch a row takes, η moves it alike
+            // (`if (TIME > 1) { E0 = TV_LATE + ETA_E0 } else { E0 = TV_EARLY + ETA_E0 }`).
+            // No definition reaching is an η-free name (a θ, a covariate, a state).
+            Expression::Variable(v) => {
+                let mut shared = None;
+                for &d in reach.get(v.as_str()).map_or(&[][..], Vec::as_slice) {
+                    let a = &assigns[d];
+                    if !a.conds.iter().all(|(c, r)| cond_free(c, r, assigns, k)) {
+                        return None;
+                    }
+                    let x = coef(a.rhs, &a.reach_in, assigns, k)?;
+                    if shared.is_some_and(|c| c != x) {
+                        return None;
+                    }
+                    shared = Some(x);
                 }
-                defs => {
-                    // Several reaching definitions, or one under an `if`: fine only when none
-                    // of them, nor the conditions guarding them, reads η.
-                    let reads = defs.iter().any(|&d| {
-                        let a = &assigns[d];
-                        coef(a.rhs, &a.reach_in, assigns, k) != Some(0.0)
-                            || a.conds.iter().any(|(c, r)| !cond_free(c, r, assigns, k))
-                    });
-                    (!reads).then_some(0.0)
-                }
-            },
+                Some(shared.unwrap_or(0.0))
+            }
             Expression::BinOp(l, BinOp::Add, r) => {
                 Some(coef(l, reach, assigns, k)? + coef(r, reach, assigns, k)?)
             }

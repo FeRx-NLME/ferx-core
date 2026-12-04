@@ -339,7 +339,9 @@ fn additive_etas(indiv: &str, y: &str) -> Vec<String> {
 /// Dies under: `coef`'s `Add`/`Sub` arm returning `None` (every positive row), either
 /// literal-scaling arm declining or ignoring the literal (the literal rows; `cancelled by
 /// literals` needs the factor), its operator arm returning `Some(0.0)` for a read operand
-/// (the θ rows), the conditional assignment arm inlining the first definition (`if` row).
+/// (the θ rows), the variable arm taking the first reaching definition's coefficient (the
+/// one-branch and two-coefficient `if` rows) or skipping the conditions (the η-condition row),
+/// or declining every conditional definition (the two "alike" rows).
 #[test]
 fn an_eta_is_additive_in_y_when_only_plus_and_minus_reach_it() {
     let sl = "  SL = TVSL * exp(ETA_SL)";
@@ -370,8 +372,41 @@ fn an_eta_is_additive_in_y_when_only_plus_and_minus_reach_it() {
         ("multiplying in y", format!("{e0}\n{sl}"), "E0 * (1 + SL * TIME)", &[]),
         ("cancelled", format!("{e0}\n{sl}"), "E0 - E0 + TVE0 + SL * TIME", &[]),
         (
-            "a conditional assignment",
+            "a conditional assignment, η on one branch",
             format!("  if (TIME > 1) {{\n    E0 = TVE0 + ETA_E0\n  }} else {{\n    E0 = TVE0\n  }}\n{sl}"),
+            "E0 + SL * TIME",
+            &[],
+        ),
+        (
+            "a conditional assignment, η alike on both branches",
+            format!(
+                "  if (TIME > 1) {{\n    E0 = TVE0 * 2 + ETA_E0\n  }} else {{\n    \
+                 E0 = TVE0 + ETA_E0\n  }}\n{sl}"
+            ),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        (
+            "a conditional assignment, two coefficients",
+            format!(
+                "  if (TIME > 1) {{\n    E0 = TVE0 + 2 * ETA_E0\n  }} else {{\n    \
+                 E0 = TVE0 + ETA_E0\n  }}\n{sl}"
+            ),
+            "E0 + SL * TIME",
+            &[],
+        ),
+        (
+            "a reassignment in an if without else, η alike",
+            format!("{e0}\n  if (TIME > 1) {{\n    E0 = TVE0 * 2 + ETA_E0\n  }}\n{sl}"),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        (
+            "η alike on both branches of an η condition",
+            format!(
+                "  if (ETA_E0 > 0) {{\n    E0 = TVE0 * 2 + ETA_E0\n  }} else {{\n    \
+                 E0 = TVE0 + ETA_E0\n  }}\n{sl}"
+            ),
             "E0 + SL * TIME",
             &[],
         ),
