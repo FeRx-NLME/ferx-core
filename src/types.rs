@@ -5107,6 +5107,15 @@ pub struct CompiledModel {
     /// θ is `FIX`ed at 0 (the parser drops the line, as it drops a `FIX` zero
     /// `block_sigma` off-diagonal).
     pub residual_serial: Option<ResidualSerial>,
+    /// The subject-level random effects that move every `y` readout by the same
+    /// `c·η`, `c` a nonzero population constant: every route from the η to each readout
+    /// passes through `+`, `-`, and `*` or `/` by a factor of numbers and θ only (`E0 = TVE0 + ETA_E0`,
+    /// `y = E0 + SL * TIME`). Set by
+    /// the parser for a model with a `correlation` line, empty otherwise (#2928). Next to
+    /// an additive error, `cs` blocks that are whole subjects carry the covariance such a
+    /// random effect gives, and the fit refuses the pair
+    /// (`E_RESIDUAL_CORRELATION_CONFOUNDED_ETA`).
+    pub etas_additive_in_y: Vec<String>,
     pub pk_param_fn: PkParamFn,
     pub n_theta: usize,
     /// Number of between-subject variability (BSV) ETAs.

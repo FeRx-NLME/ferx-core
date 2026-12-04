@@ -552,3 +552,155 @@ fn compute_npde_npd_assigns_blocks_on_a_caller_population() {
         .collect();
     assert_eq!(values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want);
 }
+
+// ── cs over whole subjects next to an additive eta (#2928) ─────────────────────
+
+const CONFOUNDED_ETA: &str = "E_RESIDUAL_CORRELATION_CONFOUNDED_ETA";
+const PARTLY_CONFOUNDED_ETA: &str = "W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA";
+
+/// The compartment-free intercept-and-slope model of #2928 with `E0 = {e0}`, the error
+/// `DV ~ {error}` and `correlation {kind}(RHO) by ARM`.
+fn intercept_model(e0: &str, error: &str, kind: &str) -> CompiledModel {
+    let src = intercept_src(e0, error, kind);
+    parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
+}
+
+/// The source [`intercept_model`] parses.
+fn intercept_src(e0: &str, error: &str, kind: &str) -> String {
+    format!(
+        "[parameters]\n  theta TVE0(10.0, 0.1, 100.0)\n  theta TVSL(0.5, -10.0, 10.0)\n  \
+         theta RHO(0.3, 0.0, 0.95)\n  omega ETA_E0 ~ 1.0\n  sigma ADD_ERR ~ 0.5 (sd)\n\
+         [individual_parameters]\n  E0 = {e0}\n  SL = TVSL\n[structural_model]\n  \
+         y = E0 + SL * TIME\n[error_model]\n  DV ~ {error}\n  correlation {kind}(RHO) by ARM\n\
+         [fit_options]\n  method = focei\n"
+    )
+}
+
+/// Errors and warnings of the #2928 gate on `pop`.
+fn eta_gate(m: &CompiledModel, pop: &Population) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+    eta_gate_at(m, pop, &m.default_params)
+}
+
+/// [`eta_gate`] at `params`, whose FIX flags the gate reads.
+fn eta_gate_at(
+    m: &CompiledModel, pop: &Population, params: &crate::types::ModelParameters,
+) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+    let rule = crate::types::IovOccasionRule::Column;
+    let errs = super::check_model_data_rule_at(m, pop, &rule, params);
+    let warns = check_model_data_warnings(m, pop, params);
+    let pick = |d: Vec<Diagnostic>, code: &str| d.into_iter().filter(|d| d.code == code).collect();
+    (pick(errs, CONFOUNDED_ETA), pick(warns, PARTLY_CONFOUNDED_ETA))
+}
+
+/// #2928: `cs` blocks that are whole subjects (`ARM` constant in each), next to an η that
+/// shifts every row of a subject alike under an additive error, are refused; each
+/// condition of the gate, flipped alone, lets the model through: `ar1` decays with the lag,
+/// a log-normal η and a proportional error give a covariance that varies with the
+/// prediction, a `weight =` one that varies with the row, and `iiv_on_ruv` scales `cs`'s
+/// share subject by subject while leaving ω² alone. Every sentence of the message is asserted.
+/// Dies under: `subject_partition_match`'s `Cs` test, each quarter of its homoscedastic test,
+/// or the `additive_etas` emptiness test dropped; the refusal raised for a partial match.
+#[test]
+fn cs_over_whole_subjects_next_to_an_additive_eta_is_refused() {
+    let whole: &[&[(f64, f64)]] =
+        &[&[(1.0, 0.0), (1.0, 1.0), (1.0, 2.0)], &[(2.0, 0.0), (2.0, 1.0), (2.0, 2.0)]];
+    let pop = population(whole);
+    let m = intercept_model("TVE0 + ETA_E0", "additive(ADD_ERR)", "cs");
+    let (errs, warns) = eta_gate(&m, &pop);
+    assert_eq!(errs.len(), 1, "{errs:#?}");
+    assert!(warns.is_empty(), "the refusal replaces the warning: {warns:#?}");
+    assert_eq!(errs[0].block.as_deref(), Some("error_model"));
+    let msg = &errs[0].message;
+    for sentence in [
+        "`correlation cs(RHO) by ARM` correlates every row of a subject with every other \
+         (in every subject the blocks are the whole subject)",
+        "random effect ETA_E0 shifts the prediction of all of a subject's rows by the same \
+         amount",
+        "so ρ and the variance of ETA_E0 are not identified together",
+        "Use `ar1` or `car1`, whose correlation decays with the lag, group the line by a \
+         column that splits subjects, or drop the random effect.",
+    ] {
+        assert!(msg.contains(sentence), "missing {sentence:?} in {msg}");
+    }
+    for (label, m) in [
+        ("ar1", intercept_model("TVE0 + ETA_E0", "additive(ADD_ERR)", "ar1")),
+        ("log-normal", intercept_model("TVE0 * exp(ETA_E0)", "additive(ADD_ERR)", "cs")),
+        ("proportional", intercept_model("TVE0 + ETA_E0", "proportional(ADD_ERR)", "cs")),
+        ("log-transformed", intercept_model("TVE0 + ETA_E0", "log_additive(ADD_ERR)", "cs")),
+        ("weighted", intercept_model("TVE0 + ETA_E0", "additive(ADD_ERR) weight = 1 + TIME", "cs")),
+        ("iiv_on_ruv", {
+            let src =
+                intercept_src("TVE0 + ETA_E0", "additive(ADD_ERR)\n  iiv_on_ruv = ETA_RUV", "cs")
+                    .replace("  sigma ADD_ERR", "  omega ETA_RUV ~ 0.1\n  sigma ADD_ERR");
+            parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
+        }),
+    ] {
+        let (errs, warns) = eta_gate(&m, &pop);
+        assert!(errs.is_empty() && warns.is_empty(), "{label}: {errs:#?} {warns:#?}");
+    }
+}
+
+/// #2928: blocks that are the whole subject in some subjects but split the others warn
+/// with the count, and do not refuse: the split subjects separate ρ from ω². A
+/// one-observation subject is in neither count.
+/// Dies under: the warning's `matched == 0` test dropped (the all-split row), or the
+/// refusal and the warning trading places.
+#[test]
+fn cs_over_some_whole_subjects_warns_with_the_count() {
+    let m = intercept_model("TVE0 + ETA_E0", "additive(ADD_ERR)", "cs");
+    let partial: &[&[(f64, f64)]] = &[
+        &[(1.0, 0.0), (1.0, 1.0), (1.0, 2.0)],
+        &[(2.0, 0.0), (2.0, 1.0), (3.0, 2.0), (3.0, 3.0)],
+        &[(4.0, 0.0), (5.0, 1.0), (5.0, 2.0)],
+        &[(6.0, 0.0)],
+    ];
+    let (errs, warns) = eta_gate(&m, &population(partial));
+    assert!(errs.is_empty(), "{errs:#?}");
+    assert_eq!(warns.len(), 1, "{warns:#?}");
+    let msg = &warns[0].message;
+    for sentence in [
+        "`correlation cs(RHO) by ARM`: in 1 of 3 subjects the block is the whole subject",
+        "random effect ETA_E0 shifts the prediction",
+        "separated only by the other 2; expect wide standard errors on both.",
+        "If the blocks should split every subject, check the `by` column.",
+    ] {
+        assert!(msg.contains(sentence), "missing {sentence:?} in {msg}");
+    }
+    let split: &[&[(f64, f64)]] = &[&[(1.0, 0.0), (1.0, 1.0), (2.0, 2.0), (2.0, 3.0)]];
+    let (errs, warns) = eta_gate(&m, &population(split));
+    assert!(errs.is_empty() && warns.is_empty(), "every subject split: {errs:#?} {warns:#?}");
+}
+
+/// #2928 review: with ρ, σ or the eta's ω held (a `FIX` in the file or a caller's flags),
+/// the diagonal `σ² + ω²` and the off-diagonal `ρσ² + ω²` identify the other two, so
+/// neither the refusal nor the partial warning is raised. The unheld baseline refuses, so
+/// each row straddles the gate.
+/// Dies under: any one of the three FIX tests in `subject_partition_match` dropped.
+#[test]
+fn a_held_rho_sigma_or_omega_lifts_the_eta_gate() {
+    let m = intercept_model("TVE0 + ETA_E0", "additive(ADD_ERR)", "cs");
+    let whole: &[&[(f64, f64)]] =
+        &[&[(1.0, 0.0), (1.0, 1.0), (1.0, 2.0)], &[(2.0, 0.0), (2.0, 1.0), (2.0, 2.0)]];
+    let partial: &[&[(f64, f64)]] =
+        &[&[(1.0, 0.0), (1.0, 1.0), (1.0, 2.0)], &[(2.0, 0.0), (2.0, 1.0), (3.0, 2.0)]];
+    let (whole, partial) = (population(whole), population(partial));
+    assert_eq!(eta_gate(&m, &whole).0.len(), 1, "the unheld baseline refuses");
+    assert_eq!(eta_gate(&m, &partial).1.len(), 1, "and warns on a partial match");
+    let rho = m.theta_names.iter().position(|n| n == "RHO").expect("RHO");
+    let held: [(&str, Box<dyn Fn(&mut crate::types::ModelParameters)>); 3] = [
+        ("RHO", Box::new(move |p| p.theta_fixed[rho] = true)),
+        ("ADD_ERR", Box::new(|p| p.sigma_fixed[0] = true)),
+        ("ETA_E0", Box::new(|p| p.omega_fixed[0] = true)),
+    ];
+    for (label, hold) in held {
+        let mut p = m.default_params.clone();
+        hold(&mut p);
+        for (pop, what) in [(&whole, "whole"), (&partial, "partial")] {
+            let (errs, warns) = eta_gate_at(&m, pop, &p);
+            assert!(
+                errs.is_empty() && warns.is_empty(),
+                "{label} held, {what}: {errs:#?} {warns:#?}"
+            );
+        }
+    }
+}

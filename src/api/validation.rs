@@ -1436,6 +1436,7 @@ pub(crate) fn check_model_data_rule_at(
     diags.extend(check_residual_magnitude(model, population));
     diags.extend(check_residual_correlation(model, population, params));
     diags.extend(residual_correlation_confounded(model, population, iov_rule));
+    diags.extend(residual_correlation_confounded_eta(model, population, params));
     // Errors only; the within-occasion-variation *warning* is a separate walk,
     // surfaced by `check_model_data_warnings` so `fit()` reports it too (this
     // list is consumed error-first by `first_error`).
@@ -5247,12 +5248,14 @@ fn residual_correlation_partly_confounded(
         .collect()
 }
 
-/// One kappa-carrying grouping, and in how many subjects a `cs` line's blocks are exactly
-/// its groups.
+/// One grouping that carries a shared random effect, and in how many subjects a `cs`
+/// line's blocks are exactly its groups.
 struct PartitionMatch {
-    /// "the level `ARM`", or "the occasion grouping" on a one-level model.
+    /// "the level `ARM`", or "the occasion grouping" on a one-level model; "the subject"
+    /// for the subject-level twin (#2928).
     grouping: String,
-    kappas: Vec<String>,
+    /// The kappas at the grouping, or the additive etas of the subject.
+    effects: Vec<String>,
     /// Subjects whose blocks partition the rows as the groups do, with a class of two or
     /// more rows.
     matched: usize,
@@ -5269,9 +5272,129 @@ impl PartitionMatch {
 
     /// "kappa K is drawn" / "kappas K, K2 are drawn".
     fn kappas_drawn(&self) -> String {
-        let (word, verb) = if self.kappas.len() > 1 { ("kappas", "are") } else { ("kappa", "is") };
-        format!("{word} {} {verb} drawn", self.kappas.join(", "))
+        let (word, verb) = if self.effects.len() > 1 { ("kappas", "are") } else { ("kappa", "is") };
+        format!("{word} {} {verb} drawn", self.effects.join(", "))
     }
+
+    /// "random effect ETA_E0 shifts" / "random effects ETA_A, ETA_B shift".
+    fn etas_shift(&self) -> String {
+        let (word, verb) =
+            if self.effects.len() > 1 { ("effects", "shift") } else { ("effect", "shifts") };
+        format!("random {word} {} {verb}", self.effects.join(", "))
+    }
+}
+
+/// `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA` (#2928): gate B one level up. A `cs` line whose
+/// blocks are whole subjects in every subject (`by ID`, or any column with one value per
+/// subject), next to a subject-level random effect that moves the prediction by a constant
+/// multiple of itself (`CompiledModel::etas_additive_in_y`) under an additive
+/// error. The random effect adds `c²ω²` to every pair of a subject's rows and `cs` adds
+/// `ρσ²`, so only their sum is identified: measured on `dw_sequential_algebraic/rich.csv`,
+/// the objective is −132.318001 with and without the line while σ and ω² both move.
+/// A multiplicative or state-borne η is not refused: its covariance varies with the
+/// prediction, row by row, and is not compound symmetry.
+fn residual_correlation_confounded_eta(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+) -> Vec<Diagnostic> {
+    let (Some(line), Some(hit)) =
+        (residual_correlation_line(model), subject_partition_match(model, population, params))
+    else {
+        return Vec::new();
+    };
+    if !hit.everywhere() {
+        return Vec::new();
+    }
+    vec![Diagnostic::error(
+        "E_RESIDUAL_CORRELATION_CONFOUNDED_ETA",
+        format!(
+            "`{line}` correlates every row of a subject with every other (in every subject \
+             the blocks are the whole subject), and {etas_shift} the prediction of all of a \
+             subject's rows by the same amount. Under an additive error both give each pair \
+             of a subject's rows the same covariance, so ρ and the variance of {etas} are \
+             not identified together: the objective cannot tell them apart. Use `ar1` or \
+             `car1`, whose correlation decays with the lag, group the line by a column that \
+             splits subjects, or drop the random effect.",
+            etas_shift = hit.etas_shift(),
+            etas = hit.effects.join(", "),
+        ),
+    )
+    .with_block("error_model")]
+}
+
+/// `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA` (#2928): the warning half of
+/// [`residual_correlation_confounded_eta`], as `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_KAPPA`
+/// is of gate B. The blocks are whole subjects in some subjects but not all (`by OCC` where
+/// some subjects have one occasion): those carry the covariance twice, the rest separate ρ
+/// from the eta variance, so the model fits.
+fn residual_correlation_partly_confounded_eta(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+) -> Vec<Diagnostic> {
+    let (Some(line), Some(m)) =
+        (residual_correlation_line(model), subject_partition_match(model, population, params))
+    else {
+        return Vec::new();
+    };
+    if m.matched == 0 || m.everywhere() {
+        return Vec::new();
+    }
+    vec![Diagnostic::warning(
+        "W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA",
+        &format!(
+            "`{line}`: in {matched} of {observed} subjects the block is the whole subject, and \
+             {etas_shift} the prediction of all of a subject's rows by the same amount. In \
+             those subjects `cs` and the random effect are the same covariance under an \
+             additive error, so ρ and the variance of {etas} are separated only by the other \
+             {rest}; expect wide standard errors on both. If the blocks should split every \
+             subject, check the `by` column.",
+            matched = m.matched,
+            observed = m.observed,
+            etas_shift = m.etas_shift(),
+            etas = m.effects.join(", "),
+            rest = m.observed - m.matched,
+        ),
+    )]
+}
+
+/// The subject-level partition count both halves of the #2928 gate read: in how many
+/// subjects a `cs` line's blocks are the whole subject. `None` unless the line is `cs`, some
+/// eta is additive in `y`, and the error is homoscedastic within a subject — additive, not
+/// log-transformed, with no magnitude expression or `weight =` — and shared by all subjects,
+/// with no `iiv_on_ruv` (which scales `cs`'s `ρσ²` by `exp(2η_ruv)` subject by subject and
+/// leaves `ω²` alone), since only then is the eta's covariance the same compound symmetry
+/// `cs` adds.
+///
+/// Only the eta whose variance `params` estimates count, and only while ρ and σ are both
+/// estimated too: with any one of the three held, the diagonal `σ² + ω²` and the
+/// off-diagonal `ρσ² + ω²` identify the other two.
+fn subject_partition_match(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+) -> Option<PartitionMatch> {
+    let serial = model.residual_serial.as_ref()?;
+    let homoscedastic = model.error_model == crate::types::ErrorModel::Additive
+        && !model.log_transform
+        && model.ruv_magnitude.is_none()
+        && model.residual_error_eta.is_none();
+    let fixed = |flags: &[bool], i: usize| flags.get(i).copied().unwrap_or(false);
+    let etas: Vec<String> = model
+        .etas_additive_in_y
+        .iter()
+        .filter(|e| {
+            let k = model.eta_names.iter().position(|n| n == *e);
+            k.is_some_and(|k| !fixed(&params.omega_fixed, k))
+        })
+        .cloned()
+        .collect();
+    if serial.kind != crate::types::ResidualSerialKind::Cs
+        || etas.is_empty()
+        || !homoscedastic
+        || fixed(&params.theta_fixed, serial.rho_theta)
+        || fixed(&params.sigma_fixed, 0)
+    {
+        return None;
+    }
+    Some(partition_match(model, population, "the subject".to_string(), etas, &|s: &Subject| {
+        vec![0; s.obs_times.len()]
+    }))
 }
 
 /// The one partition count both halves of gate B read (#1082 PR5, decision
@@ -5292,63 +5415,6 @@ fn kappa_partition_matches(
     if serial.kind != crate::types::ResidualSerialKind::Cs || model.n_kappa == 0 {
         return Vec::new();
     }
-    // Each row's class, renumbered from 0 in first-row order; `None` is a class of its own.
-    let canonical = |labels: Vec<Option<u64>>| -> Vec<usize> {
-        let mut seen: Vec<u64> = Vec::new();
-        let mut fresh = labels.len();
-        labels
-            .into_iter()
-            .map(|l| match l {
-                None => {
-                    fresh += 1;
-                    fresh
-                }
-                Some(v) => match seen.iter().position(|s| *s == v) {
-                    Some(i) => i,
-                    None => {
-                        seen.push(v);
-                        seen.len() - 1
-                    }
-                },
-            })
-            .collect()
-    };
-    let blocks = |s: &Subject| {
-        canonical(
-            crate::stats::residual_error::residual_groups(model, s)
-                .into_iter()
-                .map(|g| (g != 0).then_some(u64::from(g)))
-                .collect(),
-        )
-    };
-    let count = |pop: &Population,
-                 grouping: String,
-                 kappas: Vec<String>,
-                 groups: &dyn Fn(&Subject) -> Vec<usize>| {
-        // Per subject: `Some(true)` when the two partitions agree on a class of two or more
-        // rows (an off-diagonal both would add), `Some(false)` when they differ, and `None`
-        // when they agree only trivially — every row its own class (a one-observation
-        // subject, say). `cs` adds no covariance there, so such a subject identifies nothing
-        // either way and is in neither count.
-        let verdicts: Vec<bool> = pop
-            .subjects
-            .iter()
-            .filter_map(|s| {
-                let (g, b) = (groups(s), blocks(s));
-                if g != b {
-                    return Some(false);
-                }
-                let shared_pair = g.iter().enumerate().any(|(j, c)| g[j + 1..].contains(c));
-                shared_pair.then_some(true)
-            })
-            .collect();
-        PartitionMatch {
-            grouping,
-            kappas,
-            matched: verdicts.iter().filter(|&&m| m).count(),
-            observed: verdicts.len(),
-        }
-    };
     let mut out = Vec::new();
     if let Some(levels) = model.nested_levels() {
         for (l, level) in levels.levels.iter().enumerate() {
@@ -5371,9 +5437,15 @@ fn kappa_partition_matches(
                         class[j] = Some(g as u64);
                     }
                 }
-                canonical(class)
+                canonical_classes(class)
             };
-            out.push(count(population, format!("the level `{}`", level.name), kappas, &groups));
+            out.push(partition_match(
+                model,
+                population,
+                format!("the level `{}`", level.name),
+                kappas,
+                &groups,
+            ));
         }
     } else {
         // The occasions the fit will integrate over: a derived rule labels them only when
@@ -5388,11 +5460,12 @@ fn kappa_partition_matches(
             &derived
         };
         let groups = |s: &Subject| {
-            canonical(
+            canonical_classes(
                 (0..s.obs_times.len()).map(|j| s.occasions.get(j).map(|&o| u64::from(o))).collect(),
             )
         };
-        out.push(count(
+        out.push(partition_match(
+            model,
             pop,
             "the occasion grouping".to_string(),
             model.kappa_names.clone(),
@@ -5400,6 +5473,68 @@ fn kappa_partition_matches(
         ));
     }
     out
+}
+
+/// Each row's class, renumbered from 0 in first-row order; `None` is a class of its own.
+fn canonical_classes(labels: Vec<Option<u64>>) -> Vec<usize> {
+    let mut seen: Vec<u64> = Vec::new();
+    let mut fresh = labels.len();
+    labels
+        .into_iter()
+        .map(|l| match l {
+            None => {
+                fresh += 1;
+                fresh
+            }
+            Some(v) => match seen.iter().position(|s| *s == v) {
+                Some(i) => i,
+                None => {
+                    seen.push(v);
+                    seen.len() - 1
+                }
+            },
+        })
+        .collect()
+}
+
+/// In how many subjects of `pop` the `correlation` line's blocks group the observation rows
+/// exactly as `groups` does (a row in no block is a class of its own), for gate B and its
+/// subject-level twin (#2928).
+fn partition_match(
+    model: &CompiledModel, pop: &Population, grouping: String, effects: Vec<String>,
+    groups: &dyn Fn(&Subject) -> Vec<usize>,
+) -> PartitionMatch {
+    let blocks = |s: &Subject| {
+        canonical_classes(
+            crate::stats::residual_error::residual_groups(model, s)
+                .into_iter()
+                .map(|g| (g != 0).then_some(u64::from(g)))
+                .collect(),
+        )
+    };
+    // Per subject: `Some(true)` when the two partitions agree on a class of two or more
+    // rows (an off-diagonal both would add), `Some(false)` when they differ, and `None`
+    // when they agree only trivially — every row its own class (a one-observation
+    // subject, say). `cs` adds no covariance there, so such a subject identifies nothing
+    // either way and is in neither count.
+    let verdicts: Vec<bool> = pop
+        .subjects
+        .iter()
+        .filter_map(|s| {
+            let (g, b) = (groups(s), blocks(s));
+            if g != b {
+                return Some(false);
+            }
+            let shared_pair = g.iter().enumerate().any(|(j, c)| g[j + 1..].contains(c));
+            shared_pair.then_some(true)
+        })
+        .collect();
+    PartitionMatch {
+        grouping,
+        effects,
+        matched: verdicts.iter().filter(|&&m| m).count(),
+        observed: verdicts.len(),
+    }
 }
 
 /// What `residual_correlation_range` checks ρ's range on.
@@ -6765,6 +6900,7 @@ pub(crate) fn check_model_data_warnings_rule(
     diags.extend(output_mixnum_is_class(model, population));
     diags.extend(residual_correlation_inert(model, population));
     diags.extend(residual_correlation_partly_confounded(model, population, iov_rule));
+    diags.extend(residual_correlation_partly_confounded_eta(model, population, init_params));
 
     // A compartment-free model (#811) has nothing for a dose to land in, so every
     // dose record the reader parsed is silently dropped from the prediction —

@@ -273,6 +273,24 @@ it.
   multiplicative kappa too, whose time course only nearly separates it from
   `cs`. Use `cs` when you want the correlation, and negative values, without
   declaring a random effect; with a kappa at the grouping, use `ar1` or `car1`.
+- **`cs` over whole subjects and an additive subject η are the same covariance**
+  too. When every block is a whole subject (`by ID`, or any column with one value
+  per subject) and an η moves the prediction by a constant multiple of itself
+  (`E0 = TVE0 + ETA_E0`, `y = E0 + SL * TIME`) under an additive error, the η adds
+  `ω²` to every pair of a subject's rows, as `cs` adds `ρσ²`: only the sum is
+  identified. On `tests/data/dw_sequential_algebraic/rich.csv` the objective was
+  −132.318001 with and without the line, while σ and ω² both moved. Such a fit is
+  refused with `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA`, and blocks that are whole
+  subjects in only some subjects warn with
+  `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA`. "Additive" is read off the
+  model: every route from the η to `y` passes through `+`, `-`, and `*` or `/` by
+  a factor of numbers and θ only (`2 * ETA_E0` and `SCALE * ETA_E0` count), and none through a state, an `if`
+  condition, or `if` branches that move it by different amounts. A log-normal η, a proportional,
+  combined, weighted or log-transformed error, `iiv_on_ruv` (which rescales `cs`
+  subject by subject and not the η), an η that moves
+  two `y[CMT=…]` readouts by different amounts, and `ar1`/`car1` are not refused:
+  there the two covariances differ row by row. Nor is a model that holds ρ, σ or
+  the η's ω (`FIX`): the other two are then identified.
 - **`ar1`** is for serial dependence: the correlation decays with the number of
   visits between two rows. On the naproxen data it fits 6 OFV points better than
   `cs` for the same one parameter.
@@ -358,7 +376,9 @@ second warning reports both values and names the line `by ID`:
 Under `cs` both warnings name `ar1(RHO) by ID`, not `cs(RHO) by ID`: compound
 symmetry over a whole subject is the covariance a subject-level random effect
 already gives, so next to one it adds nothing (measured on the same data without a
-kappa: `cs(RHO) by ID` converges to the objective of the model without a line).
+kappa: `cs(RHO) by ID` converged to the objective of the model without a line, and
+is now refused with `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA`; see
+[Choosing a structure](#choosing-a-structure)).
 
 The check needs at least 62 such pairs. Over `n` independent pairs the statistic
 has a standard deviation of about `2/√n`, so with fewer pairs a value below 1.5 is
