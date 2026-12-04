@@ -467,12 +467,12 @@ fn two_cpt_transit_flip_flop_matches_the_decimal_closed_form() {
 /// 2.1e-15 (macOS arm64). 2e-14 leaves 10× headroom.
 const DECIMAL_PRED_TOL: f64 = 2e-14;
 
-/// Flip-flop routing on the **gradient** path, fit to convergence (slow): fitting
-/// the closed-form shorthand on flip-flop data must reach the same optimum as
-/// fitting the hand-written ODE twin. The inner (η) and outer (θ) sensitivity
-/// dispatchers route through the same reroute (`effective_model_for_eval`), so both
-/// loops evaluate the ODE twin, and at the optimum the two objectives coincide.
-/// Old behaviour: the shorthand's all-zero flip-flop predictions collapse a
+/// Flip-flop on the **gradient** path, fit to convergence (slow): fitting the closed-form
+/// shorthand on flip-flop data must reach the same optimum as fitting the hand-written ODE.
+/// Since #3258 the shorthand's inner (η) and outer (θ) loops evaluate the closed form itself
+/// (they used to be rerouted to the ODE twin), so the two objectives are one function up to the
+/// ODE's integration error: the hand ODE is evaluated at tight tolerance for that comparison.
+/// Old behaviour, before the reroute: the shorthand's all-zero flip-flop predictions collapse a
 /// proportional objective, so it never tracks the ODE fit.
 ///
 /// #2339: until the log-packing floor escape, **both** L-BFGS fits put TVNTR (declared
@@ -517,6 +517,13 @@ fn transit_flip_flop_fit_matches_ode_twin() {
     );
     let sh = parse_full_model(&shorthand).expect("parses").model;
     let hd = parse_full_model(&hand_ode).expect("parses").model;
+    // The same hand ODE integrated tightly: the reference the closed form's objective is
+    // compared with (at default tolerance the ODE's own error is the 6.9e-3 OFV gap, #3431 r1).
+    let hd_tight = parse_full_model(&format!(
+        "{hand_ode}\n[fit_options]\n  ode_reltol = 1e-10\n  ode_abstol = 1e-12\n"
+    ))
+    .expect("parses")
+    .model;
 
     // Simulate flip-flop observations from the ODE twin (truth), a small panel.
     let obs_t = vec![2.0, 6.0, 12.0, 24.0, 48.0, 96.0];
@@ -551,9 +558,11 @@ fn transit_flip_flop_fit_matches_ode_twin() {
     assert!(ra.converged, "shorthand fit: {:?}", ra.warnings);
     assert!(ra.theta[2] > 0.1, "TVNTR on the floor: {}", ra.theta[2]);
 
-    // One objective: the hand ODE evaluated at the shorthand's optimum. Realised gap 0 to the
-    // printed 1e-6 (Linux aarch64); a reroute that stopped evaluating the ODE twin moves it
-    // by the flip-flop collapse, O(100) OFV.
+    // One objective: the tightly integrated hand ODE evaluated at the shorthand's optimum.
+    // Realised gap 2.1e-8 (macOS arm64), so the bound 2e-7; at default ODE tolerance it was
+    // 6.9e-3 (Linux, slow-tests run 47404264446), the
+    // integration error the closed form removed. A closed form that left the flip-flop domain
+    // (the old clamp) moves it by the collapse, O(100) OFV.
     let mut at = hd.default_params.clone();
     at.theta = ra.theta.clone();
     at.omega = ferx_core::types::OmegaMatrix::from_matrix(
@@ -563,13 +572,16 @@ fn transit_flip_flop_fit_matches_ode_twin() {
     );
     at.sigma.values = ra.sigma.clone();
     let eval = FitOptions { outer_maxiter: 0, ..opts.clone() };
-    let e = fit(&hd, &pop, &at, &eval).expect("ODE eval ok");
+    let tight = fit(&hd_tight, &pop, &at, &eval).expect("tight ODE eval ok");
+    eprintln!("tight hand ODE at the shorthand's optimum: {} vs {}", tight.ofv, ra.ofv);
     assert!(
-        e.ofv.is_finite() && (e.ofv - ra.ofv).abs() < 1e-4,
-        "hand ODE at the shorthand's optimum {} vs shorthand {}",
-        e.ofv,
+        tight.ofv.is_finite() && (tight.ofv - ra.ofv).abs() < 2e-7,
+        "tight hand ODE at the shorthand's optimum {} vs shorthand {}",
+        tight.ofv,
         ra.ofv
     );
+    // The default-tolerance hand ODE at that point: the start of the #2461 check below.
+    let e = fit(&hd, &pop, &at, &eval).expect("ODE eval ok");
 
     // #2461: the hand ODE's L-BFGS fit *started at* that optimum. Its first evaluation is
     // rejected by the EBE guard (one of four subjects' inner loops falls back to
@@ -597,9 +609,12 @@ fn transit_flip_flop_fit_matches_ode_twin() {
     );
 
     // The hand ODE fitted on its own, by BOBYQA (see above for why not L-BFGS): the same
-    // optimum. Realised rel 1.5e-3 (−228.192 vs −228.540).
+    // optimum. Before #3258, at default ODE tolerance on both sides: rel 1.5e-3 (−228.192 vs
+    // −228.540). Since #3258 the shorthand is exact, so the ODE is integrated tightly here too:
+    // at default tolerance its fit landed 5.5e-3 off (macOS arm64), the ODE's own error. Realised
+    // rel 4.3e-9 (macOS arm64); the band 1e-7 leaves room for the optimizers' stopping points.
     let ro = fit(
-        &hd,
+        &hd_tight,
         &pop,
         &hd.default_params,
         &FitOptions { optimizer: ferx_core::types::Optimizer::Bobyqa, ..opts.clone() },
@@ -613,8 +628,9 @@ fn transit_flip_flop_fit_matches_ode_twin() {
         ro.ofv
     );
     let rel = (ra.ofv - ro.ofv).abs() / ro.ofv.abs().max(1.0);
+    eprintln!("shorthand vs tight hand ODE BOBYQA: rel {rel:.2e}");
     assert!(
-        rel < 5e-3,
+        rel < 1e-7,
         "flip-flop shorthand converged OFV {:.4} vs ODE {:.4} (rel {:.2e})",
         ra.ofv,
         ro.ofv,
