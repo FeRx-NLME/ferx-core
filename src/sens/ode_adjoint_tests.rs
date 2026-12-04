@@ -13833,6 +13833,101 @@ fn ode_iov_recorder_declines_an_unlabelled_observation_subject() {
     assert!(adj.is_some(), "the labelled subject must be served");
 }
 
+// ---- a partially labelled IOV subject reads κ = 0 on its unlabelled tail (#3278) ---------
+
+/// [`tv_v_scale_src`] (`obs_scale = V·WT/700`, κ on `V`), or with `readout` its Form C readout
+/// `central / V + 0.1·central / V²` in place of the scale: both read `KAPPA_V`.
+fn partial_label_src(ode: bool, readout: bool) -> String {
+    let src = tv_v_scale_src(ode, true);
+    if readout {
+        src.replace("obs_scale = V * WT / 700", "y = central / V + 0.1 * central / (V * V)")
+    } else {
+        src
+    }
+}
+
+/// [`unlabelled_obs_subject`] with only its first three observations labelled, `[1, 1, 1]`.
+fn partially_labelled_subject(model: &CompiledModel) -> Subject {
+    let mut s = unlabelled_obs_subject(model);
+    s.occasions = vec![1, 1, 1];
+    s
+}
+
+/// #3278: the six observations past the end of `occasions` get κ = 0 in their `[scaling]`
+/// divisor and Form C readout as in their structure: the prediction equals the same subject's
+/// with the tail labelled by a fresh occasion whose κ is zero. The scale on both engines; the
+/// readout on the closed form (an ODE model's readout is not `analytic_readout`).
+///
+/// Regression: `predict_iov`'s scale and readout loops over `layout.groups()` alone left the
+/// tail undivided and unread (and tripped the group-coverage `debug_assert_eq!`).
+#[test]
+fn partially_labelled_iov_tail_reads_kappa_zero_in_scale_and_readout() {
+    for (ode, readout) in [(false, false), (true, false), (false, true)] {
+        let model = parse_model_string(&partial_label_src(ode, readout)).unwrap();
+        assert_eq!(model.analytic_readout.is_some(), readout, "fixture: readout");
+        assert_eq!(
+            !matches!(model.scaling, crate::types::ScalingSpec::None),
+            !readout,
+            "fixture: scale"
+        );
+        let s = partially_labelled_subject(&model);
+        assert_eq!((s.occasions.len(), s.obs_times.len()), (3, 9), "fixture: partial labels");
+        let theta = &model.default_params.theta;
+        let eta = [0.1, -0.05];
+        let kappas = unlabelled_obs_kappas();
+        let got = crate::pk::predict_iov(&model, &s, theta, &eta, &kappas);
+        // The tail labelled 9, a fresh occasion with κ = 0; every other group keeps its κ.
+        let mut labelled = s.clone();
+        labelled.occasions = vec![1, 1, 1, 9, 9, 9, 9, 9, 9];
+        let own = crate::stats::stacked_layout::StackedLayout::of(&model, &s);
+        let lay = crate::stats::stacked_layout::StackedLayout::of(&model, &labelled);
+        let k_of = |occ: u32| match own.group_of(occ) {
+            Some(g) => kappas[g].clone(),
+            None => vec![0.0, 0.0],
+        };
+        let mut k_lab = vec![Vec::new(); lay.groups().len()];
+        for (occ, _) in lay.groups() {
+            k_lab[lay.group_of(*occ).unwrap()] = k_of(*occ);
+        }
+        assert_eq!(k_lab.len(), 4, "groups 1, 9, 0, 2");
+        let want = crate::pk::predict_iov(&model, &labelled, theta, &eta, &k_lab);
+        // The straddle: the tail under occasion 1's κ differs, so a wrong κ is visible.
+        let mut occ1 = s.clone();
+        occ1.occasions = vec![1; 9];
+        let wrong = crate::pk::predict_iov(&model, &occ1, theta, &eta, &kappas);
+        assert!(
+            wrong[3..].iter().zip(&want[3..]).all(|(a, b)| (a - b).abs() > 1e-3 * b.abs()),
+            "ode={ode} readout={readout}: the tail must read its κ"
+        );
+        assert_eq!(got.len(), want.len());
+        for (j, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                g.is_finite() && (g - w).abs() <= 1e-12 * w.abs(),
+                "ode={ode} readout={readout} j={j}: {g} vs {w}"
+            );
+        }
+    }
+}
+
+/// #3278: the closed-form plan of the partially labelled subject (`record_analytic_events`,
+/// which divides and reads out every observation at its own record's κ) agrees with the
+/// reconverged FD of the value path, for the scale and the readout.
+///
+/// Regression: the value path skipping the tail's divisor and readout (see
+/// [`partially_labelled_iov_tail_reads_kappa_zero_in_scale_and_readout`]) disagreed with the plan.
+#[test]
+fn partially_labelled_iov_subject_matches_reconverged_fd_on_the_closed_form() {
+    for readout in [false, true] {
+        let model = parse_model_string(&partial_label_src(false, readout)).unwrap();
+        let s = partially_labelled_subject(&model);
+        let worst = fd_oracle(&model, &s, true);
+        println!("#3278 closed form, readout={readout}: adjoint vs reconverged FD {worst:.2e}");
+        // Measured 3.5e-12 (scale) and 4.9e-12 (readout) on macOS arm64, the Richardson floor
+        // as for #3271's cell; ~10x headroom. Dropping the tail gave 1.07 and 2.8e-2.
+        assert!(worst < 6e-11, "readout={readout}: {worst:.2e}");
+    }
+}
+
 /// A Hill term below 1 on a state that is exactly zero when the oral dose lands (#3158).
 const HILL_ZERO_BASE: &str = r#"
 [parameters]
