@@ -108,9 +108,12 @@ pub(crate) fn governing_records(subject: &Subject, rs: &[Readout]) -> Option<Vec
 
 /// `gov` (`dosing::governing_record_indices` over a walk's events), except that an event whose
 /// next record-or-reset is a reset takes the last record before it: the stretch a reset ends
-/// belongs to the session before it (#3423), not to the next session's first record. The walk
-/// discards that stretch at the reset, so no observation changes; a dense readout in it is
-/// observable. The sensitivity engines keep `gov`, which differs only on discarded stretches.
+/// belongs to the session before it (#3423), not to the next session's first record. Only the
+/// readout branches take it: every walk itself keeps `gov` (the walk discards that stretch at
+/// the reset, so no observation can see it, and its arithmetic stays the same with or without
+/// readouts). Known residual: after a non-record event in that stretch (an infusion end, a
+/// lagged arrival), a readout branches off walk state that `gov` advanced under the next
+/// session's record.
 pub(crate) fn session_governing(
     gov: &[Option<usize>], is_record: impl Fn(usize) -> bool, is_reset: impl Fn(usize) -> bool,
 ) -> Vec<Option<usize>> {

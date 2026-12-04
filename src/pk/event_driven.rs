@@ -911,14 +911,20 @@ fn event_driven_predictions_with_schedule_impl<P: PkAt + ?Sized>(
     // terminates. Resolved by the shared [`crate::dosing::governing_record_indices`]
     // rule, the same one the other three engines call, so the resolution cannot
     // drift between them.
-    // A stretch a reset ends keeps its own session's record (`session_governing`, #3423).
-    let governing_record = super::readouts::session_governing(
-        &crate::dosing::governing_record_indices(schedule.events.len(), |i| {
-            is_record(schedule.events[i].kind)
-        }),
-        |i| is_record(schedule.events[i].kind),
-        |i| schedule.events[i].kind == EventKind::Reset,
-    );
+    let governing_record = crate::dosing::governing_record_indices(schedule.events.len(), |i| {
+        is_record(schedule.events[i].kind)
+    });
+    // A readout in a stretch a reset ends keeps its own session's record (#3423); the walk
+    // keeps `governing_record`, so its arithmetic is the same with or without readouts.
+    let readout_record = if readouts.is_empty() {
+        Vec::new()
+    } else {
+        super::readouts::session_governing(
+            &governing_record,
+            |i| is_record(schedule.events[i].kind),
+            |i| schedule.events[i].kind == EventKind::Reset,
+        )
+    };
     // Borrowed, never copied: `PkParams` is `[f64; MAX_PK_PARAMS]` — 1 KB — and this
     // walk resolves one per event. Returning it by value put a 1 KB `memcpy` on every
     // event, and with `pk_for` and the `Dose` arm's snapshot doing the same the copies
@@ -954,7 +960,7 @@ fn event_driven_predictions_with_schedule_impl<P: PkAt + ?Sized>(
         if !readouts.is_empty() && ev.time > cur_t {
             // Entering `(cur_t, ev.time]`: the `After` reads at `cur_t` off the walk state,
             // then a branch through this interval under the record governing it.
-            if let (Some(pk), Some(q)) = (last_pk, governing_record[i]) {
+            if let (Some(pk), Some(q)) = (last_pk, readout_record[i]) {
                 for k in cursor.take_through(cur_t, true) {
                     readout_out[k] = crate::sens::propagate::observe_central_g(
                         &state,

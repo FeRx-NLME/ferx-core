@@ -8397,13 +8397,19 @@ pub(crate) fn event_driven_walk(
     // a 4.2 % error on the predictions after an infusion end that falls between
     // two records under a changing covariate, and 14.9 OFV on a lagged second
     // dose whose arrival crosses one.
-    //
-    // A stretch a reset ends keeps its own session's record (`session_governing`, #3423).
-    let governing_record = crate::pk::readouts::session_governing(
-        &crate::dosing::governing_record_indices(timeline.len(), |i| is_record(timeline[i].1)),
-        |i| is_record(timeline[i].1),
-        |i| matches!(timeline[i].1, Kind::Reset),
-    );
+    let governing_record =
+        crate::dosing::governing_record_indices(timeline.len(), |i| is_record(timeline[i].1));
+    // A readout in a stretch a reset ends keeps its own session's record (#3423); the walk
+    // keeps `governing_record`, so its arithmetic is the same with or without readouts.
+    let readout_record = if readouts.is_empty() {
+        Vec::new()
+    } else {
+        crate::pk::readouts::session_governing(
+            &governing_record,
+            |i| is_record(timeline[i].1),
+            |i| matches!(timeline[i].1, Kind::Reset),
+        )
+    };
     let record_pk_at = |q: usize| -> PkParams {
         let (_, kind, idx) = timeline[q];
         match kind {
@@ -8607,7 +8613,7 @@ pub(crate) fn event_driven_walk(
                 readout_out[k] = read_at(&u, &last_pk, last_cov, readouts[k].time);
             }
             let due = cursor.take_through(t_event, false);
-            let (pk_r, cov_r) = match governing_record[i] {
+            let (pk_r, cov_r) = match readout_record[i] {
                 Some(q) => (record_pk_at(q), record_cov_at(q)),
                 None => (last_pk, last_cov),
             };
