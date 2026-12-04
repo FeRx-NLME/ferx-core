@@ -70,7 +70,7 @@
 //! | `W_NEGATIVE_LAGTIME`      | `predict()` / `simulate()` only: a lag time is negative at the typical values, and is served — the non-fit severity of `E_NEGATIVE_LAGTIME` (#1189) |
 //! | `E_DERIVED_NAME_CONFLICT` | `[derived]` name clashes with a built-in sdtab column, theta, eta, or indiv-param name |
 //! | `W_DERIVED_COVARIATE_SHADOW` | `[derived]` name shadows a covariate (allowed but may be confusing) |
-//! | `W_DERIVED_STEP_IGNORED`  | `step=` given for a DV-based integral (ignored; DV integrals use observation times) |
+//! | `W_DERIVED_STEP_IGNORED`  | `step=` given for a DV-based integral or `max`/`min`/`tmax` (ignored; DV is read at the observation times) |
 //! | `W_COV_ANALYTIC_SALVAGE` | the covariance step assembled the exact analytic R-matrix for the in-scope subjects and finite-differenced the information terms of the subjects outside its scope, rather than dropping the whole population onto the objective stencil (#1514) |
 //! | `W_COV_QUADRATURE_OBJECTIVE` | a `saem` / `imp` / `impmap` estimate on a model with a non-Gaussian endpoint had its covariance R and S matrices taken on the 7-node adaptive Gauss–Hermite marginal (`method = laplace, n_agq = 7`) rather than the FOCEI objective, whose minimum can sit far from that estimate (#1781) |
 //! | `W_COV_QUADRATURE_DECLINED` | the same fit where the quadrature marginal could not be used — a mixture, inter-occasion variability, or more than three random effects — so its standard errors are the FOCEI objective's curvature at a point that objective need not minimise (#1781) |

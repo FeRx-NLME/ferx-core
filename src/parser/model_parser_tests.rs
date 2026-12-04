@@ -37714,3 +37714,35 @@ fn parse_dense_aggregate_and_obs_keywords() {
         kind_of(good).unwrap_or_else(|e| panic!("{good}: {e}"));
     }
 }
+
+/// #3426 r1 B2: a grid point has no `DV`, so `step=` on an aggregate whose value or filter
+/// reads `DV` is dropped with `W_DERIVED_STEP_IGNORED` (it gave `-inf` / the last grid time),
+/// and kept, silently, when neither does.
+#[test]
+fn parse_dense_aggregate_reading_dv_ignores_step() {
+    for (line, reads_dv) in [
+        ("A = max(DV, step=0.5)", true),
+        ("A = tmax(DV, window=12, step=0.5)", true),
+        ("A = max(IPRED, DV > 0, step=0.5)", true),
+        ("A = max(IPRED, TIME > 0, step=0.5)", false),
+        ("A = max(DV)", false),
+    ] {
+        let p = parse_full_model(&minimal_model_with_derived(line))
+            .unwrap_or_else(|e| panic!("{line}: {e}"));
+        let warned: Vec<&String> = p
+            .model
+            .parse_warnings
+            .iter()
+            .filter(|w| w.contains("W_DERIVED_STEP_IGNORED"))
+            .collect();
+        let s = &p.model.derived_exprs[0];
+        let DerivedKind::Aggregate { step, .. } = &s.kind else { panic!("{line}: aggregate") };
+        let had_step = line.contains("step=");
+        assert_eq!(step.is_some(), had_step && !reads_dv, "{line}");
+        assert_eq!(warned.len(), usize::from(had_step && reads_dv), "{line}: {warned:?}");
+        if let Some(w) = warned.first() {
+            assert!(w.contains("`A`") && w.contains("reads `DV`"), "{line}: {w}");
+        }
+        assert_eq!(s.dense_prediction, had_step && !reads_dv, "{line}");
+    }
+}

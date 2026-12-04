@@ -59,7 +59,7 @@ Standard arithmetic (`+`, `-`, `*`, `/`), comparison (`<`, `>`, `<=`, `>=`, `==`
 | `max(expr, step=dt)` / `min` / `tmax` | As above, over a model grid of step `dt` hours joined with the observation times |
 | `max(expr, window=P)` / `from=t0, to=t1` | One value per window `[t0, t1)` (with `step=`: plus the level just before `t1`) |
 | `integral(expr, from=t0, to=t1)` | AUC from `t0` to `t1`; obs times for DV, the model on a 501-point grid for IPRED |
-| `integral(expr, from=t0, to=t1, step=dt)` | As above with grid step `dt` hours (IPRED only; `step=` is ignored for DV) |
+| `integral(expr, from=t0, to=t1, step=dt)` | As above with grid step `dt` hours (IPRED only; `step=` is ignored for DV, as on `max`/`min`/`tmax`) |
 | `integral(expr, from=t0, to=t1, obs = true)` | Trapezoid over the observation times only (cannot be combined with `step=`) |
 | `integral(expr, cond, from=t0, to=t1)` | As above, only time points where `cond` is true contribute |
 | `integral(expr, window=P)` | Periodic AUC: one value per dosing window of length `P` hours |
@@ -99,7 +99,7 @@ The filter uses the same expression language. If no observation passes the filte
 
 #### On the model grid (`step=`, `window=`)
 
-By default `max`, `min` and `tmax` read the observation rows, so on a sparse design they report the highest *sampled* prediction, not the model's peak (5–12 % low on a two-samples-per-interval q12h design, #3423). With `step=dt` they read the model's individual prediction on a grid of spacing `dt` hours, joined with the observation times, from the subject's first dose or observation to its last observation:
+By default `max`, `min` and `tmax` read the observation rows, so on a sparse design they report the highest *sampled* prediction, not the model's peak (5–12 % low on a two-samples-per-interval q12h design, #3423). With `step=dt` they read the model's individual prediction on a grid of spacing `dt` hours, joined with the observation times, from the first dose or observation to the last observation of each `EVID=3`/`4` session: one value per session, where the row form is one value per subject:
 
 ```
 Cmax = max(IPRED, step=0.01)    # the model's peak, to half a step in time
@@ -113,14 +113,16 @@ Cmax_tau = max(IPRED, window=12, step=0.1)
 Cmin_tau = min(IPRED, window=12, step=0.1)   # the trough before each next dose
 ```
 
-A grid point is evaluated without becoming a data record: the prediction there is propagated from the previous record under the parameters of the record that ends its interval, as NONMEM does between records. `IPRED` at an observation time is that observation's `IPRED`, and adding grid columns changes no sdtab `IPRED`, `PRED`, `CWRES` or OFV. Covariates, individual parameters and `ETA`/`KAPPA` at a grid point are those of the same governing record. Compartment states are not read on an aggregate's grid (they are `NaN` there).
+A grid point is evaluated without becoming a data record: the prediction there is propagated from the previous record under the parameters of the record that ends its interval, as NONMEM does between records. `IPRED` at an observation time is that observation's `IPRED`, and adding grid columns changes no sdtab `IPRED`, `PRED`, `CWRES` or OFV. Covariates, individual parameters and `ETA`/`KAPPA` at a grid point are those of the same governing record. Compartment states are not read on an aggregate's grid (they are `NaN` there). An aggregate whose value or filter reads `DV` stays on the observation rows, since a grid point has no `DV`: `step=` is ignored with `W_DERIVED_STEP_IGNORED`.
+
+Across an `EVID=3`/`4` reset each session is read on its own. A window clamped at a reset reads the level just before it, and the stretch from a session's last record to the reset runs under that record, not the next session's first.
 
 ### Integral (`Integral`)
 
 `integral(expr, from=t0, to=t1)` computes the trapezoidal area under `expr` over `[t0, t1]`.
 
 - When `expr` references `DV`, the observed values at the matching observation times are used; `step=` is ignored there (warning `W_DERIVED_STEP_IGNORED`).
-- Otherwise the integrand is evaluated on a uniform grid: 501 points across the window, or spacing `dt` with `step=dt`. `IPRED` and `PRED` at a grid point are the model's, read as described under [On the model grid](#on-the-model-grid-step-window). On a sparse q12h design the 501-point default is within 1e-5 of the closed-form AUC.
+- Otherwise the integrand is evaluated on a uniform grid: 501 points across the window, or spacing `dt` with `step=dt`. The last point is the level just before `t1`, so a dose or reset at `t1` is not in the area. `IPRED` and `PRED` at a grid point are the model's, read as described under [On the model grid](#on-the-model-grid-step-window). On a sparse q12h design the 501-point default is within 1e-5 of the closed-form AUC.
 - `obs = true` integrates over the observation times in the window instead: the trapezoid of the sdtab values, which is what a non-compartmental AUC from the samples would give.
 
 ```

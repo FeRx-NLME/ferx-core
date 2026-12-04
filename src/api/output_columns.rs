@@ -472,8 +472,11 @@ pub(crate) fn compute_extra_output_columns(
                     .collect(),
 
                 DerivedKind::Aggregate { func, value, filter, step, window } => {
-                    // The aggregate of `(time on the user's clock, value)` points.
+                    // The aggregate of `(time on the user's clock, value)` points, skipping
+                    // `NaN` values; `NaN` when no point has one (a fold would give `±inf`).
                     let reduce = |pts: &[(f64, f64)]| -> f64 {
+                        let pts: Vec<(f64, f64)> =
+                            pts.iter().copied().filter(|(_, v)| !v.is_nan()).collect();
                         if pts.is_empty() {
                             return f64::NAN;
                         }
@@ -749,13 +752,24 @@ pub(crate) fn compute_extra_output_columns(
                             _ => 501,
                         };
                         let dt = (to - from) / (n_steps - 1) as f64;
-                        let grid_times: Vec<f64> =
-                            (0..n_steps).map(|k| from + k as f64 * dt).collect();
+                        // The last point is `to` exactly: one ULP past a reset would read the
+                        // next session.
+                        let grid_times: Vec<f64> = (0..n_steps)
+                            .map(|k| if k + 1 == n_steps { to } else { from + k as f64 * dt })
+                            .collect();
                         // The model's IPRED/PRED at each grid point and its governing record's
-                        // context (#3423) — not the nearest observation's.
+                        // context (#3423) — not the nearest observation's. The right edge is
+                        // the left limit: a dose or a reset at `to` belongs to what follows.
                         let readouts: Vec<crate::pk::readouts::Readout> = grid_times
                             .iter()
-                            .map(|&t| crate::pk::readouts::Readout::after(t))
+                            .enumerate()
+                            .map(|(k, &t)| {
+                                if k + 1 == n_steps {
+                                    crate::pk::readouts::Readout::before(t)
+                                } else {
+                                    crate::pk::readouts::Readout::after(t)
+                                }
+                            })
                             .collect();
                         let dg = dense_at(&readouts);
 

@@ -3,7 +3,8 @@
 //! A readout reads the prediction at a time that is **not** a data record, without altering
 //! the walk: it branches off a copy of the state at the previous event and is propagated with
 //! the parameters of the record governing that interval (the next record, the end-of-interval
-//! convention of `dosing::governing_record_indices`). The walk's own state, and so every
+//! convention of `dosing::governing_record_indices`, except before a reset: `session_governing`).
+//! The walk's own state, and so every
 //! observation's prediction, is untouched. Adding the readout as a data row instead would make
 //! it a record and change the parameter path the fit used (13 % on a `TIME`-dependent `CL`,
 //! 0.74 % on a time-varying covariate, measured in the #3423 plan).
@@ -88,18 +89,51 @@ impl<'a> ReadoutCursor<'a> {
 /// The data record governing each readout: the record whose parameters the walk propagates the
 /// readout's interval with, and whose covariates and occasion its `[scaling]` and `[derived]`
 /// context read. `Before`: the first record at or after the time; `After`: the last record at
-/// the time when there is one, else the next; past the last record, the last.
+/// the time when there is one, else the next; past the last record, the last. In a stretch an
+/// `EVID=3/4` reset ends before the next record, the last record before it
+/// (`GoverningRecords::pre_reset`, the same rule as `session_governing` in the walks).
 /// `None` for a subject with no record.
 pub(crate) fn governing_records(subject: &Subject, rs: &[Readout]) -> Option<Vec<FirstRecord>> {
     let recs = GoverningRecords::new(subject, |rec| rec)?;
     Some(
         rs.iter()
-            .map(|r| match r.side {
-                ReadSide::Before => *recs.at(r.time),
-                ReadSide::After => *recs.at_after(r.time),
+            .map(|r| {
+                let after = r.side == ReadSide::After;
+                let next = if after { recs.at_after(r.time) } else { recs.at(r.time) };
+                *recs.pre_reset(r.time, after, &subject.reset_times).unwrap_or(next)
             })
             .collect(),
     )
+}
+
+/// `gov` (`dosing::governing_record_indices` over a walk's events), except that an event whose
+/// next record-or-reset is a reset takes the last record before it: the stretch a reset ends
+/// belongs to the session before it (#3423), not to the next session's first record. The walk
+/// discards that stretch at the reset, so no observation changes; a dense readout in it is
+/// observable. The sensitivity engines keep `gov`, which differs only on discarded stretches.
+pub(crate) fn session_governing(
+    gov: &[Option<usize>], is_record: impl Fn(usize) -> bool, is_reset: impl Fn(usize) -> bool,
+) -> Vec<Option<usize>> {
+    let mut ends_at_reset = vec![false; gov.len()];
+    let mut flag = false;
+    for i in (0..gov.len()).rev() {
+        if is_record(i) {
+            flag = false;
+        } else if is_reset(i) {
+            flag = true;
+        }
+        ends_at_reset[i] = flag;
+    }
+    let mut last = None;
+    (0..gov.len())
+        .map(|i| {
+            let g = if ends_at_reset[i] { last.or(gov[i]) } else { gov[i] };
+            if is_record(i) {
+                last = Some(i);
+            }
+            g
+        })
+        .collect()
 }
 
 /// Why a subject gets no dense readouts (#3423): its engine has none. The `[derived]` column is

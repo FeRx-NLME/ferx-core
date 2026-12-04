@@ -8204,20 +8204,33 @@ fn parse_derived_block(
                     let value_expr = parse_derived_expr(value_tokens, ctx, &mut reads)?;
                     let value_uses = expr_refs_compartments(&value_expr, ctx.ode_state_names);
                     let mut reads_pred = expr_refs_prediction(&value_expr);
+                    let mut reads_dv = expr_refs_dv(&value_expr);
                     let (filter, filter_uses) = if let Some(ft) = filter_tokens {
                         let cond = parse_derived_cond(ft, ctx, &mut reads)?;
                         let uses = cond_refs_compartments(&cond, ctx.ode_state_names);
                         reads_pred |= cond_refs_prediction(&cond);
+                        reads_dv |= cond_refs_dv(&cond);
                         (Some(build_derived_filter_fn(cond)), uses)
                     } else {
                         (None, false)
                     };
-                    dense_prediction = reads_pred && kw.step.is_some();
+                    // `DV` exists only at the observations, so a grid point has none: the
+                    // aggregate stays on the rows, as a DV-based integral does.
+                    let step = if reads_dv && kw.step.is_some() {
+                        parse_warnings.push(format!(
+                            "[derived] `{name}`: `step=` is ignored because `{fname_lc}(…)` reads \
+                             `DV`, which exists only at the observations (W_DERIVED_STEP_IGNORED)"
+                        ));
+                        None
+                    } else {
+                        kw.step
+                    };
+                    dense_prediction = reads_pred && step.is_some();
                     let kind = DerivedKind::Aggregate {
                         func: agg_fn,
                         value: build_derived_eval_fn(value_expr),
                         filter,
-                        step: kw.step,
+                        step,
                         window: kw.window,
                     };
                     (kind, value_uses || filter_uses)

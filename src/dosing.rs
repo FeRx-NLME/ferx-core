@@ -280,6 +280,17 @@ impl<S> GoverningRecords<S> {
             self.at(t)
         }
     }
+
+    /// For a read at `t` (`after`: past every record at `t`) in a stretch that one of `resets`
+    /// ends before the next record: the last record before it, so the stretch stays in its own
+    /// session (#3423). `None` elsewhere. A walk discards that stretch at the reset; a dense
+    /// readout in it does not, and the next record belongs to the next session.
+    pub(crate) fn pre_reset(&self, t: f64, after: bool, resets: &[f64]) -> Option<&S> {
+        let i = self.times.partition_point(|&r| if after { r <= t } else { r < t });
+        let next_record = self.times.get(i).copied().unwrap_or(f64::INFINITY);
+        let ends = resets.iter().any(|&z| (if after { z > t } else { z >= t }) && z <= next_record);
+        ends.then(|| i.checked_sub(1)).flatten().map(|i| &self.snaps[i])
+    }
 }
 
 /// Dosing cycles simulated when pre-equilibrating an SS=1 dose. For t₁/₂/II < 2 the

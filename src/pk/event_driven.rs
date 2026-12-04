@@ -911,9 +911,14 @@ fn event_driven_predictions_with_schedule_impl<P: PkAt + ?Sized>(
     // terminates. Resolved by the shared [`crate::dosing::governing_record_indices`]
     // rule, the same one the other three engines call, so the resolution cannot
     // drift between them.
-    let governing_record = crate::dosing::governing_record_indices(schedule.events.len(), |i| {
-        is_record(schedule.events[i].kind)
-    });
+    // A stretch a reset ends keeps its own session's record (`session_governing`, #3423).
+    let governing_record = super::readouts::session_governing(
+        &crate::dosing::governing_record_indices(schedule.events.len(), |i| {
+            is_record(schedule.events[i].kind)
+        }),
+        |i| is_record(schedule.events[i].kind),
+        |i| schedule.events[i].kind == EventKind::Reset,
+    );
     // Borrowed, never copied: `PkParams` is `[f64; MAX_PK_PARAMS]` — 1 KB — and this
     // walk resolves one per event. Returning it by value put a 1 KB `memcpy` on every
     // event, and with `pk_for` and the `Dose` arm's snapshot doing the same the copies
@@ -1195,8 +1200,6 @@ fn event_driven_predictions_with_schedule_impl<P: PkAt + ?Sized>(
     preds
 }
 
-/// Borrows the event's snapshot (1 KB — see the note at `record_pk_at`).
-#[inline]
 /// Read `readouts` (sorted, all in `(from, next event]`) off a copy of `state` at `from`,
 /// stepping the copy through them in order under `pk`, the record governing the interval
 /// (#3423). Sub-interval bounds come from `compute_propagation_bounds`, so an infusion edge
@@ -1234,6 +1237,8 @@ fn read_branch(
     }
 }
 
+/// Borrows the event's snapshot (1 KB — see the note at `record_pk_at`).
+#[inline]
 fn pk_for<'a, P: PkAt + ?Sized>(
     ev: Event, pk_at_dose: &'a P, pk_at_obs: &'a P, pk_at_pk_only: &'a P,
 ) -> &'a PkParams {

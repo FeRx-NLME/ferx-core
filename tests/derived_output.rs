@@ -708,7 +708,7 @@ mod dense {
     /// interval. DVs from the probe's simulation (`~/ferx-probes/3423/sparse.csv`).
     pub(super) const OBS_TIMES: [f64; 11] =
         [1.5, 11.5, 14.0, 23.5, 25.0, 30.0, 37.0, 47.5, 49.0, 55.0, 59.5];
-    const DVS: [[f64; 11]; 6] = [
+    pub(super) const DVS: [[f64; 11]; 6] = [
         [
             2.45282, 1.05968, 3.72919, 1.35173, 3.04368, 2.94691, 3.63339, 1.69377, 3.28944,
             2.64036, 1.59929,
@@ -1175,5 +1175,136 @@ fn dense_window_edges_take_the_trough_before_and_the_peak_after_an_iv_bolus() {
                 cmin[row]
             );
         }
+    }
+}
+
+/// T13 (#3426 r1 B1): across an `EVID=4` reset, session 1's window `[0, 10]` ends at the reset.
+/// Its right edge is the level just before the reset (read after it, the integral took the next
+/// dose's C0: +0.59 %), and the stretch from its last record (t = 8) to the reset runs under
+/// that record's `WT = 70`, not the next session's `WT = 100`. Subject 2's reset at 1.85 pins
+/// the grid's last point to the reset exactly. Per engine: closed-form walk and ODE walk
+/// (amount state, so `IPRED` is the amount).
+#[test]
+fn dense_window_ending_at_a_reset_stays_in_its_session() {
+    let model = |structural: &str, odes: &str, tol: &str| {
+        format!(
+            "[parameters]
+  theta TVCL(1.2, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL) * (WT / 70)
+  V = TVV
+
+[structural_model]
+  {structural}
+{odes}
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[derived]
+  AUC1 = integral(IPRED, from=0, to=10, step=0.1)
+  CMIN1 = min(IPRED, from=0, to=10, step=0.1)
+  WTMAX1 = max(WT, from=0, to=10, step=1)
+
+[output]
+  CL V
+
+[fit_options]
+  method = foce
+  maxiter = 0
+  covariance = false
+{tol}"
+        )
+    };
+    let analytic = model("pk one_cpt_iv(cl=CL, v=V)", "", "");
+    let ode = model(
+        "ode(obs_cmt=central, states=[central])",
+        "\n[odes]\n  d/dt(central) = -CL/V * central\n",
+        "  ode_reltol = 1e-11\n  ode_abstol = 1e-13\n",
+    );
+    // Subject 2 resets at 1.85, where the unpinned last grid point `19 · (1.85 / 19)` is
+    // 1.8500000000000003: one ULP past the reset, in the next session.
+    let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,WT\n");
+    for (id, t, dv, evid, amt, mdv, wt) in [
+        (1, "0", ".", 1, "100", 1, 70),
+        (1, "1", "9.0", 0, ".", 0, 70),
+        (1, "4", "6.0", 0, ".", 0, 70),
+        (1, "8", "3.5", 0, ".", 0, 70),
+        (1, "10", ".", 4, "100", 1, 100),
+        (1, "11", "8.0", 0, ".", 0, 100),
+        (1, "14", "4.0", 0, ".", 0, 100),
+        (1, "18", "1.5", 0, ".", 0, 100),
+        (2, "0", ".", 1, "100", 1, 70),
+        (2, "0.5", "9.0", 0, ".", 0, 70),
+        (2, "1", "8.0", 0, ".", 0, 70),
+        (2, "1.5", "7.5", 0, ".", 0, 70),
+        (2, "1.85", ".", 4, "100", 1, 100),
+        (2, "2.5", "8.0", 0, ".", 0, 100),
+        (2, "3", "7.0", 0, ".", 0, 100),
+    ] {
+        csv.push_str(&format!("{id},{t},{dv},{evid},{amt},1,0,{mdv},{wt}\n"));
+    }
+    for (tag, src, conc_scale) in [("t13a", &analytic, true), ("t13o", &ode, false)] {
+        let res = dense::fit_on(tag, src, &csv, None);
+        for (sr, z) in res.subjects.iter().zip([10.0_f64, 1.85]) {
+            let (cl1, v) = (dense::col(sr, "CL")[0], dense::col(sr, "V")[0]);
+            assert!(dense::col(sr, "CL")[3] > 1.4 * cl1, "{tag}: the sessions must differ in CL");
+            let c0 = if conc_scale { 100.0 / v } else { 100.0 };
+            let conc = |t: f64| c0 * (-cl1 / v * t).exp();
+            // The column's own trapezoid over `[0, z]` (step 0.1), the last point the session-1
+            // level at the reset.
+            let n = (z / 0.1).ceil() as usize;
+            let dt = z / n as f64;
+            let x = |k: usize| if k == n { z } else { k as f64 * dt };
+            let auc: f64 =
+                (0..n).map(|k| 0.5 * (x(k + 1) - x(k)) * (conc(x(k)) + conc(x(k + 1)))).sum();
+            let trough = conc(z);
+            for row in 0..3 {
+                let a = dense::col(sr, "AUC1")[row];
+                let m = dense::col(sr, "CMIN1")[row];
+                let w = dense::col(sr, "WTMAX1")[row];
+                let (ga, gm) = (((a - auc) / auc).abs(), ((m - trough) / trough).abs());
+                assert!(ga.is_finite() && gm.is_finite(), "{tag}: {a} vs {auc}, {m} vs {trough}");
+                eprintln!("T13 {tag} row {row}: |rel| AUC1 {ga:e}, CMIN1 {gm:e}");
+                assert!(ga < 1e-9, "{tag} AUC1 {a} vs {auc}");
+                assert!(gm < 1e-9, "{tag} CMIN1 {m} vs {trough}");
+                assert_eq!(w, 70.0, "{tag}: WT before the reset is session 1's");
+            }
+        }
+    }
+}
+
+/// T14 (#3426 r1 B2): `max(DV, step=)` is the row maximum of `DV` (it was `-inf`, and `tmax`
+/// the last grid time), and an aggregate whose every point is `NaN` (compartment states are not
+/// read on an aggregate's grid) is `NaN`, not the `-inf` / `+inf` of an empty fold.
+#[test]
+fn dense_aggregate_on_dv_stays_on_the_rows_and_all_nan_is_nan() {
+    let model = dense::oral_model(
+        "TVCL * exp(ETA_CL)",
+        false,
+        "  DVMAX = max(DV, step=0.5)\n  DVTMAX = tmax(DV, step=0.5)\n  \
+         CMTMAX = max(compartments[1], step=0.5)\n  CMTMIN = min(compartments[1], step=0.5)",
+    );
+    let res = dense::fit_on("t14", &model, &dense::sparse_csv(None), None);
+    assert!(
+        res.warnings.iter().any(|w| w.contains("W_DERIVED_STEP_IGNORED") && w.contains("`DVMAX`")),
+        "{:?}",
+        res.warnings
+    );
+    for (si, sr) in res.subjects.iter().enumerate() {
+        let dvs = dense::DVS[si];
+        assert!(dvs.iter().all(|x| x.is_finite()));
+        let (k, &want) = dvs
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .expect("the fixture has observations");
+        assert_eq!(dense::col(sr, "DVMAX")[0], want, "subject {si}");
+        assert_eq!(dense::col(sr, "DVTMAX")[0], dense::OBS_TIMES[k], "subject {si}");
+        assert!(dense::col(sr, "CMTMAX").iter().all(|x| x.is_nan()), "subject {si}");
+        assert!(dense::col(sr, "CMTMIN").iter().all(|x| x.is_nan()), "subject {si}");
     }
 }
