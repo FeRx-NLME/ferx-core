@@ -1890,23 +1890,33 @@ pub struct ferx_core::pk::analytical_absorption::IgAbsorption<T: ferx_core::sens
 pub ferx_core::pk::analytical_absorption::IgAbsorption::lambda: T
 pub ferx_core::pk::analytical_absorption::IgAbsorption::mat: T
 impl<T: ferx_core::sens::num::PkNum> ferx_core::pk::analytical_absorption::TiltedAbsorption<T> for ferx_core::pk::analytical_absorption::IgAbsorption<T>
+pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::convolved_weighted(&self, t: T, k: T, w: T) -> T
 pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::mgf(&self, k: T) -> T
 pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::tilted_cdf(&self, t: T, k: T) -> T
+pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::windowed(&self, t0: T, t1: T, k: T) -> T
 pub struct ferx_core::pk::analytical_absorption::TransitAbsorption<T: ferx_core::sens::num::PkNum>
 pub ferx_core::pk::analytical_absorption::TransitAbsorption::mtt: T
 pub ferx_core::pk::analytical_absorption::TransitAbsorption::n: T
 impl<T: ferx_core::sens::num::PkNum> ferx_core::pk::analytical_absorption::TiltedAbsorption<T> for ferx_core::pk::analytical_absorption::TransitAbsorption<T>
+pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::convolved_weighted(&self, t: T, k: T, w: T) -> T
 pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::mgf(&self, k: T) -> T
 pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::tilted_cdf(&self, t: T, k: T) -> T
+pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::windowed(&self, t0: T, t1: T, k: T) -> T
 pub trait ferx_core::pk::analytical_absorption::TiltedAbsorption<T: ferx_core::sens::num::PkNum>
+pub fn ferx_core::pk::analytical_absorption::TiltedAbsorption::convolved_weighted(&self, t: T, k: T, w: T) -> T
 pub fn ferx_core::pk::analytical_absorption::TiltedAbsorption::mgf(&self, k: T) -> T
 pub fn ferx_core::pk::analytical_absorption::TiltedAbsorption::tilted_cdf(&self, t: T, k: T) -> T
+pub fn ferx_core::pk::analytical_absorption::TiltedAbsorption::windowed(&self, t0: T, t1: T, k: T) -> T
 impl<T: ferx_core::sens::num::PkNum> ferx_core::pk::analytical_absorption::TiltedAbsorption<T> for ferx_core::pk::analytical_absorption::IgAbsorption<T>
+pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::convolved_weighted(&self, t: T, k: T, w: T) -> T
 pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::mgf(&self, k: T) -> T
 pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::tilted_cdf(&self, t: T, k: T) -> T
+pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::windowed(&self, t0: T, t1: T, k: T) -> T
 impl<T: ferx_core::sens::num::PkNum> ferx_core::pk::analytical_absorption::TiltedAbsorption<T> for ferx_core::pk::analytical_absorption::TransitAbsorption<T>
+pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::convolved_weighted(&self, t: T, k: T, w: T) -> T
 pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::mgf(&self, k: T) -> T
 pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::tilted_cdf(&self, t: T, k: T) -> T
+pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::windowed(&self, t0: T, t1: T, k: T) -> T
 pub fn ferx_core::pk::analytical_absorption::convolve_1cpt<T: ferx_core::sens::num::PkNum, A: ferx_core::pk::analytical_absorption::TiltedAbsorption<T>>(abs: &A, t: T, ke: T, f_dose_over_v: T) -> T
 pub fn ferx_core::pk::analytical_absorption::convolve_2cpt<T: ferx_core::sens::num::PkNum, A: ferx_core::pk::analytical_absorption::TiltedAbsorption<T>>(abs: &A, t: T, alpha: T, beta: T, k21: T, f_dose_over_v1: T) -> T
 pub mod ferx_core::pk::event_driven
@@ -2142,6 +2152,7 @@ pub fn ferx_core::sens::dual2::Dual2<N>::same_bits_untaped(&self, other: &Self) 
 pub fn ferx_core::sens::dual2::Dual2<N>::select_if(cc: ferx_core::sens::num::BranchCmp, x: Self, y: Self, a: Self, b: Self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::sin(self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::sqrt(self) -> Self
+pub fn ferx_core::sens::dual2::Dual2<N>::transit_series(self, y: Self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::value_only(self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::var(x: f64, dim: usize) -> Self
 pub mod ferx_core::sens::num
@@ -2216,6 +2227,7 @@ pub fn ferx_core::sens::num::PkNum::same_bits_untaped(&self, _other: &Self) -> c
 pub fn ferx_core::sens::num::PkNum::select_if(cc: ferx_core::sens::num::BranchCmp, x: Self, y: Self, a: Self, b: Self) -> Self
 pub fn ferx_core::sens::num::PkNum::sin(self) -> Self
 pub fn ferx_core::sens::num::PkNum::sqrt(self) -> Self
+pub fn ferx_core::sens::num::PkNum::transit_series(self, y: Self) -> Self
 pub fn ferx_core::sens::num::PkNum::value_only(self) -> Self
 pub fn ferx_core::sens::num::PkNum::var(x: f64, dim: usize) -> Self
 impl ferx_core::sens::num::PkNum for f64
@@ -2257,6 +2269,7 @@ pub fn f64::same_bits_untaped(&self, other: &Self) -> core::option::Option<bool>
 pub fn f64::select_if(cc: ferx_core::sens::num::BranchCmp, x: Self, y: Self, a: Self, b: Self) -> Self
 pub fn f64::sin(self) -> Self
 pub fn f64::sqrt(self) -> Self
+pub fn f64::transit_series(self, y: Self) -> Self
 pub fn f64::value_only(self) -> Self
 pub fn f64::var(x: f64, _dim: usize) -> Self
 impl<const N: usize> ferx_core::sens::num::PkNum for ferx_core::sens::dual2::Dual2<N>
@@ -2298,6 +2311,7 @@ pub fn ferx_core::sens::dual2::Dual2<N>::same_bits_untaped(&self, other: &Self) 
 pub fn ferx_core::sens::dual2::Dual2<N>::select_if(cc: ferx_core::sens::num::BranchCmp, x: Self, y: Self, a: Self, b: Self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::sin(self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::sqrt(self) -> Self
+pub fn ferx_core::sens::dual2::Dual2<N>::transit_series(self, y: Self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::value_only(self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::var(x: f64, dim: usize) -> Self
 pub mod ferx_core::sens::ode_provider

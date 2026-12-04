@@ -77,7 +77,7 @@ pub trait TiltedAbsorption<T: PkNum> {
         tilting_product(self, t, k, w)
     }
 
-    /// `∫_{t0}^{t1} f(u) e^{−k(t1−u)} du`, the windowed term of [`windowed_tilted_term`]. The
+    /// `∫_{t0}^{t1} f(u) e^{−k(t1−u)} du`, the windowed term of `windowed_tilted_term`. The
     /// default is `(M(k)·e^{−k t1})·(G(t1; k) − G(t0; k))`, valid below the MGF's abscissa.
     fn windowed(&self, t0: T, t1: T, k: T) -> T {
         tilting_window(self, t0, t1, k)
