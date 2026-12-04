@@ -19,6 +19,7 @@
 //! Every compartment of the six walk-supported models is infusable; `CMT=0` (no default
 //! compartment for a zero-order input) and indices past the state vector are rejected.
 
+use crate::pk::readouts::{Readout, ReadoutCursor};
 use crate::pk::topology::Channel;
 use crate::types::{DoseEvent, PkModel, PkParams, Subject};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -740,6 +741,33 @@ pub fn event_driven_predictions(
     )
 }
 
+/// [`event_driven_predictions`] plus dense `readouts` (#3423): `(observation predictions,
+/// readout values)`. The observation predictions are bit-identical to
+/// [`event_driven_predictions`]'s; a readout is `NaN` where the walk returns before reading it
+/// (no observation, a non-finite event time).
+pub(crate) fn event_driven_predictions_with_readouts(
+    pk_model: PkModel, subject: &Subject, pk_at_dose: &[PkParams], pk_at_obs: &[PkParams],
+    pk_at_pk_only: &[PkParams], readouts: &[Readout],
+) -> (Vec<f64>, Vec<f64>) {
+    assert!(subject.all_doses_fixed(), "modeled-RATE dose reached the readout walk unresolved");
+    let dose_lagtimes: Vec<f64> = pk_at_dose.iter().map(|p| p.lagtime()).collect();
+    let eff_doses: Vec<DoseEvent> = bioavailable_doses(subject, pk_at_dose);
+    let schedule = EventSchedule::for_subject(subject, pk_model, &eff_doses, &dose_lagtimes);
+    let mut out = vec![f64::NAN; readouts.len()];
+    let preds = event_driven_predictions_with_schedule_impl(
+        pk_model,
+        subject,
+        &schedule,
+        &eff_doses,
+        pk_at_dose,
+        pk_at_obs,
+        pk_at_pk_only,
+        readouts,
+        &mut out,
+    );
+    (preds, out)
+}
+
 /// Same as [`event_driven_predictions`] but takes a pre-built
 /// [`EventSchedule`]. Hot loops should build the schedule once per
 /// subject (e.g., once per `find_ebe` call) and pass it here on every
@@ -800,6 +828,8 @@ fn event_driven_predictions_run<P: PkAt + ?Sized>(
         pk_at_dose,
         pk_at_obs,
         pk_at_pk_only,
+        &[],
+        &mut [],
     );
     if let Some(t0) = t0 {
         PROFILE_PRED_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -824,7 +854,13 @@ fn event_driven_predictions_with_schedule_impl<P: PkAt + ?Sized>(
     pk_at_dose: &P,
     pk_at_obs: &P,
     pk_at_pk_only: &P,
+    // Dense readouts (#3423), sorted (`readouts::readouts_sorted`): each value is written to
+    // the same index of `readout_out`, which the caller prefills with `NaN`. They branch off a
+    // copy of the walk state, so `preds` is the same with or without them.
+    readouts: &[Readout],
+    readout_out: &mut [f64],
 ) -> Vec<f64> {
+    debug_assert_eq!(readouts.len(), readout_out.len());
     assert_eq!(pk_at_dose.count(), subject.doses.len());
     assert_eq!(pk_at_obs.count(), subject.obs_times.len());
     assert_eq!(pk_at_pk_only.count(), subject.pk_only_times.len());
@@ -878,6 +914,17 @@ fn event_driven_predictions_with_schedule_impl<P: PkAt + ?Sized>(
     let governing_record = crate::dosing::governing_record_indices(schedule.events.len(), |i| {
         is_record(schedule.events[i].kind)
     });
+    // A readout in a stretch a reset ends keeps its own session's record (#3423); the walk
+    // keeps `governing_record`, so its arithmetic is the same with or without readouts.
+    let readout_record = if readouts.is_empty() {
+        Vec::new()
+    } else {
+        super::readouts::session_governing(
+            &governing_record,
+            |i| is_record(schedule.events[i].kind),
+            |i| schedule.events[i].kind == EventKind::Reset,
+        )
+    };
     // Borrowed, never copied: `PkParams` is `[f64; MAX_PK_PARAMS]` — 1 KB — and this
     // walk resolves one per event. Returning it by value put a 1 KB `memcpy` on every
     // event, and with `pk_for` and the `Dose` arm's snapshot doing the same the copies
@@ -891,7 +938,56 @@ fn event_driven_predictions_with_schedule_impl<P: PkAt + ?Sized>(
         }
     };
 
+    // Dense readouts (#3423). Those due before the first event read the empty initial state.
+    let mut cursor = ReadoutCursor::new(readouts);
+    let mut eigen_readout = crate::sens::propagate::EigenCacheG::default();
+    // The snapshot an `After` readout at `cur_t` reads with: the last event's there (an
+    // observation, sorting last, reads its own).
+    let mut last_pk: Option<&PkParams> = governing_record[0].map(&record_pk_at);
+    if let Some(pk) = last_pk {
+        for k in cursor.take_through(cur_t, false) {
+            readout_out[k] = crate::sens::propagate::observe_central_g(
+                &state,
+                central_slot,
+                pk.cl(),
+                pk.v(),
+                dosed,
+            );
+        }
+    }
+
     for (i, ev) in schedule.events.iter().enumerate() {
+        if !readouts.is_empty() && ev.time > cur_t {
+            // Entering `(cur_t, ev.time]`: the `After` reads at `cur_t` off the walk state,
+            // then a branch through this interval under the record governing it.
+            if let (Some(pk), Some(q)) = (last_pk, readout_record[i]) {
+                for k in cursor.take_through(cur_t, true) {
+                    readout_out[k] = crate::sens::propagate::observe_central_g(
+                        &state,
+                        central_slot,
+                        pk.cl(),
+                        pk.v(),
+                        dosed,
+                    );
+                }
+                let due = cursor.take_through(ev.time, false);
+                read_branch(
+                    &state,
+                    cur_t,
+                    &readouts[due.clone()],
+                    &mut readout_out[due],
+                    record_pk_at(q),
+                    pk_model,
+                    central_slot,
+                    dosed,
+                    eff_doses,
+                    &schedule.dose_lagtimes,
+                    reset_floor,
+                    &mut eigen_readout,
+                    &dose_index,
+                );
+            }
+        }
         // EVID=3 / EVID=4 reset: zero every compartment. Any drug carried
         // by the interval ending here would just be discarded, so skip the
         // propagation entirely and only advance the clock. A reset carries
@@ -1060,6 +1156,37 @@ fn event_driven_predictions_with_schedule_impl<P: PkAt + ?Sized>(
             }
             EventKind::Reset => unreachable!("Reset handled before pk_for above"),
         }
+        last_pk = Some(pk_now);
+    }
+
+    // Readouts at or past the last event: the `After` reads there, then a branch under the
+    // last record (`governing_record_indices`' forward fill).
+    if let Some(pk) = last_pk {
+        for k in cursor.take_through(cur_t, true) {
+            readout_out[k] = crate::sens::propagate::observe_central_g(
+                &state,
+                central_slot,
+                pk.cl(),
+                pk.v(),
+                dosed,
+            );
+        }
+        let due = cursor.rest();
+        read_branch(
+            &state,
+            cur_t,
+            &readouts[due.clone()],
+            &mut readout_out[due],
+            pk,
+            pk_model,
+            central_slot,
+            dosed,
+            eff_doses,
+            &schedule.dose_lagtimes,
+            reset_floor,
+            &mut eigen_readout,
+            &dose_index,
+        );
     }
 
     // (Issue #15's post-hoc pre-arrival overlay lived here until #1121. The walk
@@ -1077,6 +1204,43 @@ fn event_driven_predictions_with_schedule_impl<P: PkAt + ?Sized>(
     // `ss_state_at_phase_g`).)
 
     preds
+}
+
+/// Read `readouts` (sorted, all in `(from, next event]`) off a copy of `state` at `from`,
+/// stepping the copy through them in order under `pk`, the record governing the interval
+/// (#3423). Sub-interval bounds come from `compute_propagation_bounds`, so an infusion edge
+/// inside the interval splits the step as it splits the walk's.
+#[allow(clippy::too_many_arguments)]
+fn read_branch(
+    state: &[f64], from: f64, readouts: &[Readout], out: &mut [f64], pk: &PkParams,
+    pk_model: PkModel, central_slot: usize, dosed: bool, eff_doses: &[DoseEvent],
+    dose_lagtimes: &[f64], reset_floor: f64, eigen: &mut crate::sens::propagate::EigenCacheG,
+    dose_index: &crate::dosing::DoseIndex,
+) {
+    if readouts.is_empty() {
+        return;
+    }
+    let mut copy = state.to_vec();
+    let mut at = from;
+    for (r, slot) in readouts.iter().zip(out.iter_mut()) {
+        if r.time > at {
+            propagate_with_bounds(
+                &mut copy,
+                &compute_propagation_bounds(at, r.time, dose_index),
+                pk,
+                pk_model,
+                eff_doses,
+                dose_lagtimes,
+                reset_floor,
+                eigen,
+                None,
+                dose_index,
+            );
+            at = r.time;
+        }
+        *slot =
+            crate::sens::propagate::observe_central_g(&copy, central_slot, pk.cl(), pk.v(), dosed);
+    }
 }
 
 /// Borrows the event's snapshot (1 KB — see the note at `record_pk_at`).
@@ -4192,6 +4356,112 @@ mod tests {
         assert!(
             preds.iter().all(|p| p.is_finite() && *p > 0.0),
             "a finite lagtime must still solve normally, got {preds:?}"
+        );
+    }
+    // ── Dense readouts (#3423) ────────────────────────────────────────────
+
+    /// The snapshot of the readout fixture's records with clearance `cl`: `V` moves with `CL`,
+    /// so a read under the wrong record differs in the readout's `V` too, not only in the
+    /// propagation.
+    fn readout_pk(cl: f64) -> PkParams {
+        pk_one_oral(cl, 30.0 + 4.0 * cl, 1.2)
+    }
+
+    /// 1-cpt oral, q12h × 3, `CL` (and `V`) changing at the t=12 dose record (5 → 7) and at an
+    /// EVID=2 row at t=18 (7 → 9). Returns the subject and each record kind's snapshots.
+    fn readout_fixture() -> (Subject, Vec<PkParams>, Vec<PkParams>, Vec<PkParams>) {
+        let doses = (0..3).map(|k| DoseEvent::new(12.0 * k as f64, 100.0, 1, 0.0, false, 0.0));
+        let mut subj = make_subject(doses.collect(), vec![1.5, 11.5, 14.0, 23.5, 25.0, 30.0]);
+        subj.pk_only_times = vec![18.0];
+        let p = readout_pk;
+        let pk_dose = vec![p(5.0), p(7.0), p(9.0)];
+        let pk_obs = vec![p(5.0), p(5.0), p(7.0), p(9.0), p(9.0), p(9.0)];
+        (subj, pk_dose, pk_obs, vec![p(9.0)])
+    }
+
+    /// The readout oracle outside the branch: the same walk with an observation record added
+    /// at `t` carrying `pk` — a record with the governing snapshot changes nothing
+    /// (`ed_extra_record_with_the_governing_covariate_changes_nothing`), so its value is the
+    /// model's at `t`.
+    fn walk_with_obs_at(
+        subj: &Subject, pk_dose: &[PkParams], pk_obs: &[PkParams], pk_only: &[PkParams], t: f64,
+        pk: PkParams,
+    ) -> f64 {
+        let mut s = subj.clone();
+        s.obs_times.push(t);
+        s.observations.push(0.0);
+        s.obs_cmts.push(1);
+        s.cens.push(0);
+        let mut obs = pk_obs.to_vec();
+        obs.push(pk);
+        *event_driven_predictions(PkModel::OneCptOral, &s, pk_dose, &obs, pk_only).last().unwrap()
+    }
+
+    #[test]
+    fn readouts_leave_the_walk_alone_and_read_the_governing_record() {
+        use crate::pk::readouts::Readout;
+        let (subj, pk_dose, pk_obs, pk_only) = readout_fixture();
+        let readouts: Vec<Readout> = (0..=320).map(|k| Readout::after(k as f64 / 10.0)).collect();
+        let plain =
+            event_driven_predictions(PkModel::OneCptOral, &subj, &pk_dose, &pk_obs, &pk_only);
+        let (preds, dense) = event_driven_predictions_with_readouts(
+            PkModel::OneCptOral,
+            &subj,
+            &pk_dose,
+            &pk_obs,
+            &pk_only,
+            &readouts,
+        );
+        // (a) The branch is a copy: the observations are bit-identical with readouts.
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&preds), bits(&plain));
+        assert!(dense.iter().all(|x| x.is_finite()), "{dense:?}");
+        // (b) A readout at an observation time is that observation's prediction, bit for bit.
+        for (j, &t) in subj.obs_times.iter().enumerate() {
+            let k = readouts.iter().position(|r| r.time == t).unwrap();
+            assert_eq!(dense[k].to_bits(), plain[j].to_bits(), "t = {t}");
+        }
+        // (c) Between records the readout runs on the record governing that interval: the
+        // t=14 observation's CL = 7 over (12, 14], the EVID=2 row's CL = 9 over (14, 18] (the
+        // previous record's 7 would be a different value), and the last record's past t=30.
+        let p = readout_pk;
+        for (t, cl) in [(13.0, 7.0), (16.0, 9.0), (17.9, 9.0), (31.0, 9.0), (5.0, 5.0)] {
+            let k = readouts.iter().position(|r| r.time == t).unwrap();
+            let oracle = walk_with_obs_at(&subj, &pk_dose, &pk_obs, &pk_only, t, p(cl));
+            let rel = (dense[k] - oracle).abs() / oracle;
+            // Measured worst 1.2e-15 (the oracle splits the closed-form step once more).
+            assert!(rel < 1e-14, "t = {t}: {} vs {oracle} (rel {rel:e})", dense[k]);
+            // And the fixture is live: the previous record's CL gives another value.
+            let wrong = walk_with_obs_at(&subj, &pk_dose, &pk_obs, &pk_only, t, p(cl - 2.0));
+            assert!((wrong - oracle).abs() / oracle > 1e-4, "t = {t}: fixture inert");
+        }
+    }
+
+    #[test]
+    fn readout_side_at_an_iv_bolus_is_the_trough_before_and_the_peak_after() {
+        use crate::pk::readouts::Readout;
+        // 1-cpt IV bolus 100 at 0 and 12, CL = 5, V = 50: at t = 12 the left limit is the first
+        // dose's trough and the right limit adds the second dose's C0. An oral depot has no
+        // central jump, so only an IV fixture separates the two sides.
+        let (cl, v) = (5.0, 50.0);
+        let doses = vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+        ];
+        let subj = make_subject(doses, vec![6.0, 18.0]);
+        let pk = vec![pk_one(cl, v); 2];
+        let rs = [Readout::before(12.0), Readout::after(12.0), Readout::before(24.0)];
+        let (_, dense) =
+            event_driven_predictions_with_readouts(PkModel::OneCptIv, &subj, &pk, &pk, &[], &rs);
+        let k = cl / v;
+        let trough = 100.0 / v * (-k * 12.0).exp();
+        assert_relative_eq!(dense[0], trough, max_relative = 1e-14);
+        assert_relative_eq!(dense[1], trough + 100.0 / v, max_relative = 1e-14);
+        // Past the last record, under its snapshot.
+        assert_relative_eq!(
+            dense[2],
+            (trough + 100.0 / v) * (-k * 12.0).exp(),
+            max_relative = 1e-14
         );
     }
 }

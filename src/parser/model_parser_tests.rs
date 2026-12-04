@@ -37641,3 +37641,108 @@ fn parse_full_model_file_names_the_file_it_cannot_read_or_parse() {
     assert!(err.starts_with(&want), "{err}");
     assert!(!err.contains("cannot read"), "{err}");
 }
+
+/// T11 (#3423): the aggregates take `step=` and a window, `integral()` takes `obs = true`;
+/// each refusal has a passing twin, so a refusal stuck on either side reddens.
+#[test]
+fn parse_dense_aggregate_and_obs_keywords() {
+    let kind_of = |line: &str| {
+        let src = minimal_model_with_derived(line);
+        parse_full_model(&src).map(|p| {
+            let s = p.model.derived_exprs.into_iter().next().unwrap();
+            (s.kind, s.dense_prediction)
+        })
+    };
+    // `step=` + `window=` on max: a dense windowed aggregate reading IPRED.
+    match kind_of("CMAX = max(IPRED, step=0.1, window=12)").unwrap() {
+        (
+            DerivedKind::Aggregate {
+                step: Some(s),
+                window: Some(IntegralWindow::Periodic { period, .. }),
+                ..
+            },
+            true,
+        ) => assert_eq!((s, period), (0.1, 12.0)),
+        _ => panic!("expected a dense windowed aggregate"),
+    }
+    // A row filter still parses ahead of the keywords; without `step=` nothing is dense.
+    match kind_of("CMIN = min(IPRED, TIME > 2, window=12)").unwrap() {
+        (DerivedKind::Aggregate { step: None, window: Some(_), filter: Some(_), .. }, false) => {}
+        _ => panic!("expected a filtered, windowed row aggregate"),
+    }
+    // A bare `max(IPRED)` is unchanged: rows, no window, not dense.
+    assert!(matches!(
+        kind_of("CMAX = max(IPRED)").unwrap(),
+        (DerivedKind::Aggregate { step: None, window: None, .. }, false)
+    ));
+    // `obs = true` puts an IPRED integral on the observation times (not dense); on DV it is
+    // what DV already does.
+    for (line, dense) in [
+        ("A = integral(IPRED, window=12, obs=true)", false),
+        ("A = integral(IPRED, window=12, obs=false)", true),
+        ("A = integral(DV, window=12, obs=true)", false),
+    ] {
+        match kind_of(line).unwrap() {
+            (DerivedKind::Integral { step, .. }, d) => {
+                assert_eq!(d, dense, "{line}");
+                assert_eq!(matches!(step, IntegralStep::ObsTimes), !dense, "{line}");
+            }
+            _ => panic!("{line}: expected an integral"),
+        }
+    }
+    // Refusals, each beside the form that passes.
+    for (bad, needle) in [
+        ("A = max(IPRED, step=0)", "`step=` must be positive"),
+        ("A = min(IPRED, step=-1)", "`step=` must be positive"),
+        (
+            "A = integral(IPRED, window=12, obs=true, step=0.1)",
+            "`obs = true` and `step=` cannot be combined",
+        ),
+        ("A = max(IPRED, window=12, from=0)", "cannot specify both `window=` and `from=`/`to=`"),
+        ("A = max(IPRED, from=0)", "missing required argument `to=`"),
+        ("A = max(IPRED, obs=true)", "max(): keyword arg `obs=` must be followed by a numeric"),
+        ("A = integral(IPRED, window=12, obs=yes)", "`obs=` takes `true` or `false`"),
+    ] {
+        let err = kind_of(bad).err().unwrap_or_else(|| panic!("{bad} must be refused"));
+        assert!(err.contains(needle), "{bad}: {err}");
+    }
+    for good in [
+        "A = max(IPRED, step=0.5)",
+        "A = max(IPRED, from=0, to=12)",
+        "A = integral(IPRED, window=12, step=0.1)",
+    ] {
+        kind_of(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+    }
+}
+
+/// #3426 r1 B2: a grid point has no `DV`, so `step=` on an aggregate whose value or filter
+/// reads `DV` is dropped with `W_DERIVED_STEP_IGNORED` (it gave `-inf` / the last grid time),
+/// and kept, silently, when neither does.
+#[test]
+fn parse_dense_aggregate_reading_dv_ignores_step() {
+    for (line, reads_dv) in [
+        ("A = max(DV, step=0.5)", true),
+        ("A = tmax(DV, window=12, step=0.5)", true),
+        ("A = max(IPRED, DV > 0, step=0.5)", true),
+        ("A = max(IPRED, TIME > 0, step=0.5)", false),
+        ("A = max(DV)", false),
+    ] {
+        let p = parse_full_model(&minimal_model_with_derived(line))
+            .unwrap_or_else(|e| panic!("{line}: {e}"));
+        let warned: Vec<&String> = p
+            .model
+            .parse_warnings
+            .iter()
+            .filter(|w| w.contains("W_DERIVED_STEP_IGNORED"))
+            .collect();
+        let s = &p.model.derived_exprs[0];
+        let DerivedKind::Aggregate { step, .. } = &s.kind else { panic!("{line}: aggregate") };
+        let had_step = line.contains("step=");
+        assert_eq!(step.is_some(), had_step && !reads_dv, "{line}");
+        assert_eq!(warned.len(), usize::from(had_step && reads_dv), "{line}: {warned:?}");
+        if let Some(w) = warned.first() {
+            assert!(w.contains("`A`") && w.contains("reads `DV`"), "{line}: {w}");
+        }
+        assert_eq!(s.dense_prediction, had_step && !reads_dv, "{line}");
+    }
+}

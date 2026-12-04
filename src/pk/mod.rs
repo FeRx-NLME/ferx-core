@@ -5,6 +5,7 @@ pub mod event_driven;
 pub(crate) mod modified_release;
 pub mod ode_template;
 pub mod one_compartment;
+pub(crate) mod readouts;
 pub(crate) mod sharing_scope;
 pub mod three_compartment;
 pub(crate) mod topology;
@@ -390,6 +391,21 @@ fn iov_occasion_eta<'a, K: AsRef<[f64]>>(
         }
         c
     }
+}
+
+/// The EVID=3/4 rows' parameters of an IOV subject: the reset row's own covariates (#1133)
+/// under its own `OCC` ([`reset_row_occasion`], #1153), BSV only for an unlabelled row. Only
+/// the ODE engine re-seeds `init(...)` from them.
+fn fill_iov_reset_params(
+    model: &CompiledModel, subject: &Subject, theta: &[f64],
+    combined_for: &dyn Fn(u32) -> Vec<f64>, out: &mut Vec<PkParams>,
+) {
+    out.reserve_exact(subject.reset_times.len());
+    out.extend((0..subject.reset_times.len()).map(|r| {
+        let t = subject.param_time_at(subject.reset_times[r]);
+        let combined = combined_for(reset_row_occasion(subject, r).unwrap_or(u32::MAX));
+        pk_params_at_time(model, theta, &combined, subject.reset_cov(r), t)
+    }));
 }
 
 /// The per-record parameters of an IOV subject (pk-only rows under their own occasion,
@@ -1740,15 +1756,7 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
     } else if let Some(ref ode) = model.ode_spec {
         // EVID=3/4 rows: the reset row's own covariates (#1133) under its own `OCC`
         // ([`reset_row_occasion`], #1153). Only the ODE engine re-seeds `init(...)`.
-        reset_params.reserve_exact(subject.reset_times.len());
-        reset_params.extend((0..subject.reset_times.len()).map(|r| {
-            let t = subject.param_time_at(subject.reset_times[r]);
-            let combined = match reset_row_occasion(subject, r) {
-                Some(occ) => combined_for(occ),
-                None => bsv_only_combined.clone(),
-            };
-            pk_params_at_time(model, theta, &combined, subject.reset_cov(r), t)
-        }));
+        fill_iov_reset_params(model, subject, theta, &combined_for, reset_params);
         crate::ode::predictions::event_driven_walk(
             ode,
             subject,
@@ -1760,6 +1768,8 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
             reset_params.as_slice(),
             &pk_only_run_through(model, subject),
             None,
+            &[],
+            &mut [],
         )
     } else if walk {
         match absorption_walk::absorption_walk_predictions(
@@ -2645,6 +2655,8 @@ pub(crate) fn compute_predictions_with_tv_recycle_with_schedule(
                 &scratch.reset,
                 &pk_only_run_through(model, subject),
                 None,
+                &[],
+                &mut [],
             )
         } else if let Some(mr) = modified_release::mr_predictions(model, subject, theta, eta) {
             // Closed-form modified-release fast path (#860) for a static multi-route model

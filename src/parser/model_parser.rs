@@ -7804,10 +7804,119 @@ fn cond_refs_compartments(cond: &Condition, ode_state_names: &[String]) -> bool 
     }
 }
 
+/// The keyword arguments `integral()` and the `max`/`min`/`tmax` aggregates share (#3423):
+/// a window (`from=`/`to=`, or `window=` with `anchor=`), a model-grid `step=`, and — for
+/// `integral()` only (`allow_obs`) — `obs = true`.
+struct WindowStepArgs {
+    window: Option<IntegralWindow>,
+    /// `from=` given without `to=`: the missing-argument error names `to=`.
+    from_only: bool,
+    step: Option<f64>,
+    obs: bool,
+}
+
+fn parse_window_step_args(
+    fname: &str, args: &[&[Token]], allow_obs: bool,
+) -> Result<WindowStepArgs, String> {
+    let mut from_val: Option<f64> = None;
+    let mut to_val: Option<f64> = None;
+    let mut window_val: Option<f64> = None;
+    let mut anchor_val: f64 = 0.0;
+    let mut step_val: Option<f64> = None;
+    let mut obs = false;
+    for arg in args {
+        if let [Token::Ident(k), Token::Eq, Token::Ident(b)] = arg {
+            if allow_obs && k.eq_ignore_ascii_case("obs") {
+                obs = match b.to_lowercase().as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(format!(
+                            "[derived] {fname}(): `obs=` takes `true` or `false`, got `{b}`"
+                        ))
+                    }
+                };
+                continue;
+            }
+        }
+        let (k, v) =
+            parse_keyword_float_arg(arg).map_err(|e| format!("[derived] {fname}(): {e}"))?;
+        match k.to_lowercase().as_str() {
+            "from" => from_val = Some(v),
+            "to" => to_val = Some(v),
+            "window" => {
+                if v <= 0.0 {
+                    return Err(format!(
+                        "[derived] {fname}(): `window=` must be positive, got {v}"
+                    ));
+                }
+                window_val = Some(v);
+            }
+            "anchor" => anchor_val = v,
+            "step" => {
+                if v <= 0.0 {
+                    return Err(format!("[derived] {fname}(): `step=` must be positive, got {v}"));
+                }
+                step_val = Some(v);
+            }
+            other => {
+                return Err(format!("[derived] {fname}(): unknown keyword argument `{other}`"))
+            }
+        }
+    }
+    let window = if let Some(w) = window_val {
+        if from_val.is_some() || to_val.is_some() {
+            return Err(format!(
+                "[derived] {fname}(): cannot specify both `window=` and `from=`/`to=`"
+            ));
+        }
+        Some(IntegralWindow::Periodic { period: w, anchor: anchor_val })
+    } else {
+        match (from_val, to_val) {
+            (Some(f), Some(t)) => Some(IntegralWindow::Explicit { from: f, to: t }),
+            (None, None) => None,
+            (Some(_), None) => {
+                return Ok(WindowStepArgs { window: None, from_only: true, step: step_val, obs })
+            }
+            (None, Some(_)) => {
+                return Err(format!("[derived] {fname}(): missing required argument `from=`"))
+            }
+        }
+    };
+    Ok(WindowStepArgs { window, from_only: false, step: step_val, obs })
+}
+
+/// Returns true if the expression subtree reads the model prediction (`IPRED` or `PRED`).
+fn expr_refs_prediction(expr: &Expression) -> bool {
+    let is_pred = |n: &str| n.eq_ignore_ascii_case("IPRED") || n.eq_ignore_ascii_case("PRED");
+    match expr {
+        Expression::Variable(name) => is_pred(name),
+        Expression::BinOp(l, _, r) => expr_refs_prediction(l) || expr_refs_prediction(r),
+        Expression::UnaryFn(_, arg) => expr_refs_prediction(arg),
+        Expression::ThetaGather { idx, .. } => expr_refs_prediction(idx),
+        Expression::Power(b, e) => expr_refs_prediction(b) || expr_refs_prediction(e),
+        Expression::Conditional(c, t, e) => {
+            cond_refs_prediction(c) || expr_refs_prediction(t) || expr_refs_prediction(e)
+        }
+        _ => false,
+    }
+}
+
+fn cond_refs_prediction(cond: &Condition) -> bool {
+    match cond {
+        Condition::Compare(l, _, r) => expr_refs_prediction(l) || expr_refs_prediction(r),
+        Condition::And(l, r) | Condition::Or(l, r) => {
+            cond_refs_prediction(l) || cond_refs_prediction(r)
+        }
+        Condition::Not(c) => cond_refs_prediction(c),
+        Condition::Present(e) => expr_refs_prediction(e),
+    }
+}
+
 /// Parse the interior args of `integral(...)` into a `DerivedKind::Integral`.
 fn parse_integral_kind(
     args: &[&[Token]], ctx: ParseCtx<'_>, parse_warnings: &mut Vec<String>, reads: &mut Vec<String>,
-) -> Result<DerivedKind, String> {
+) -> Result<(DerivedKind, bool), String> {
     if args.is_empty() {
         return Err(
             "[derived] integral() requires at least one argument (the integrand expression)".into(),
@@ -7816,16 +7925,12 @@ fn parse_integral_kind(
 
     let integrand_expr = parse_derived_expr(args[0], ctx, reads)?;
     let data_based = expr_refs_dv(&integrand_expr);
+    let mut reads_pred = expr_refs_prediction(&integrand_expr);
     // Also checked against condition below — must be `mut` so we can OR in
     // the condition's compartment references before the struct is built.
     let mut uses_compartments = expr_refs_compartments(&integrand_expr, ctx.ode_state_names);
 
     let mut condition: Option<DerivedFilterFn> = None;
-    let mut from_val: Option<f64> = None;
-    let mut to_val: Option<f64> = None;
-    let mut window_val: Option<f64> = None;
-    let mut anchor_val: f64 = 0.0;
-    let mut step_val: Option<f64> = None;
 
     let mut i = 1;
     // Second positional arg is a condition if it contains comparison operators.
@@ -7840,53 +7945,31 @@ fn parse_integral_kind(
         if cond_refs_compartments(&cond, ctx.ode_state_names) {
             uses_compartments = true;
         }
+        reads_pred |= cond_refs_prediction(&cond);
         condition = Some(build_derived_filter_fn(cond));
         i += 1;
     }
 
     // Remaining args are keyword args.
-    while i < args.len() {
-        let (k, v) =
-            parse_keyword_float_arg(args[i]).map_err(|e| format!("[derived] integral(): {e}"))?;
-        match k.to_lowercase().as_str() {
-            "from" => from_val = Some(v),
-            "to" => to_val = Some(v),
-            "window" => {
-                if v <= 0.0 {
-                    return Err(format!(
-                        "[derived] integral(): `window=` must be positive, got {v}"
-                    ));
-                }
-                window_val = Some(v);
-            }
-            "anchor" => anchor_val = v,
-            "step" => {
-                if v <= 0.0 {
-                    return Err(format!("[derived] integral(): `step=` must be positive, got {v}"));
-                }
-                step_val = Some(v);
-            }
-            other => {
-                return Err(format!("[derived] integral(): unknown keyword argument `{other}`"))
-            }
+    let kw = parse_window_step_args("integral", &args[i..], true)?;
+    let step_val = kw.step;
+    let int_window = match kw.window {
+        Some(w) => w,
+        None if kw.from_only => {
+            return Err("[derived] integral(): missing required argument `to=`".into())
         }
-        i += 1;
+        None => return Err("[derived] integral(): missing required argument `from=`".into()),
+    };
+    if kw.obs && step_val.is_some() {
+        return Err("[derived] integral(): `obs = true` and `step=` cannot be combined — \
+                    `obs = true` integrates over the observation times, `step=` over a model \
+                    grid"
+            .into());
     }
 
-    let int_window = if let Some(w) = window_val {
-        if from_val.is_some() || to_val.is_some() {
-            return Err(
-                "[derived] integral(): cannot specify both `window=` and `from=`/`to=`".into()
-            );
-        }
-        IntegralWindow::Periodic { period: w, anchor: anchor_val }
-    } else {
-        let f = from_val.ok_or("[derived] integral(): missing required argument `from=`")?;
-        let t = to_val.ok_or("[derived] integral(): missing required argument `to=`")?;
-        IntegralWindow::Explicit { from: f, to: t }
-    };
-
-    let int_step = if data_based {
+    let int_step = if kw.obs {
+        IntegralStep::ObsTimes
+    } else if data_based {
         if step_val.is_some() {
             parse_warnings.push(
                 "[derived] integral(): `step=` is ignored for DV-based integrands \
@@ -7901,14 +7984,15 @@ fn parse_integral_kind(
         IntegralStep::Auto
     };
 
-    Ok(DerivedKind::Integral {
+    let kind = DerivedKind::Integral {
         integrand: build_derived_eval_fn(integrand_expr),
         condition,
         data_based,
         uses_compartments,
         window: int_window,
         step: int_step,
-    })
+    };
+    Ok((kind, reads_pred))
 }
 
 /// Parse a `[derived]` block into a sequence of `DerivedExprSpec`s.
@@ -8012,6 +8096,7 @@ fn parse_derived_block(
         // Propagated into `DerivedExprSpec::uses_compartments` so that the
         // post-fit warning logic can gate on "compartments actually requested"
         // rather than "any [derived] block exists".
+        let mut dense_prediction = false;
         let (kind, spec_uses_compartments) = if let Token::Ident(func_name) = &tokens[0] {
             let fname_lc = func_name.to_lowercase();
             if matches!(fname_lc.as_str(), "max" | "min" | "tmax" | "integral")
@@ -8042,13 +8127,20 @@ fn parse_derived_block(
                 let args = split_top_level_commas(interior);
 
                 if fname_lc == "integral" {
-                    let kind = parse_integral_kind(&args, ctx, parse_warnings, &mut reads)?;
+                    let (kind, reads_pred) =
+                        parse_integral_kind(&args, ctx, parse_warnings, &mut reads)?;
                     let uses =
                         matches!(kind, DerivedKind::Integral { uses_compartments: true, .. });
+                    dense_prediction = reads_pred
+                        && !matches!(
+                            kind,
+                            DerivedKind::Integral { step: IntegralStep::ObsTimes, .. }
+                        );
                     (kind, uses)
                 } else if matches!(fname_lc.as_str(), "max" | "min")
                     && args.len() == 2
                     && !tokens_contain_comparison(args[1])
+                    && !is_keyword_arg_tokens(args[1])
                 {
                     // Two-argument numeric `min(a, b)` / `max(a, b)` (#1030) shares a
                     // spelling with the aggregate's `min(<value>, <row filter>)`.
@@ -8079,6 +8171,16 @@ fn parse_derived_block(
                     // (#1092). The `parse_atom` path already says this; say it here
                     // too, since a statement-top-level `min`/`max` in `[derived]`
                     // never reaches that path.
+                    // Keyword arguments (`step=`, `window=`, …, #3423) follow the value and
+                    // the optional row filter.
+                    let n_pos = args.iter().take_while(|a| !is_keyword_arg_tokens(a)).count();
+                    let kw = parse_window_step_args(&fname_lc, &args[n_pos..], false)?;
+                    if kw.from_only {
+                        return Err(format!(
+                            "[derived] {fname_lc}(): missing required argument `to=`"
+                        ));
+                    }
+                    let args = &args[..n_pos];
                     if args.len() > 2 {
                         let hint = if fname_lc == "tmax" {
                             ""
@@ -8101,17 +8203,35 @@ fn parse_derived_block(
                     let filter_tokens = if args.len() >= 2 { Some(args[1]) } else { None };
                     let value_expr = parse_derived_expr(value_tokens, ctx, &mut reads)?;
                     let value_uses = expr_refs_compartments(&value_expr, ctx.ode_state_names);
+                    let mut reads_pred = expr_refs_prediction(&value_expr);
+                    let mut reads_dv = expr_refs_dv(&value_expr);
                     let (filter, filter_uses) = if let Some(ft) = filter_tokens {
                         let cond = parse_derived_cond(ft, ctx, &mut reads)?;
                         let uses = cond_refs_compartments(&cond, ctx.ode_state_names);
+                        reads_pred |= cond_refs_prediction(&cond);
+                        reads_dv |= cond_refs_dv(&cond);
                         (Some(build_derived_filter_fn(cond)), uses)
                     } else {
                         (None, false)
                     };
+                    // `DV` exists only at the observations, so a grid point has none: the
+                    // aggregate stays on the rows, as a DV-based integral does.
+                    let step = if reads_dv && kw.step.is_some() {
+                        parse_warnings.push(format!(
+                            "[derived] `{name}`: `step=` is ignored because `{fname_lc}(…)` reads \
+                             `DV`, which exists only at the observations (W_DERIVED_STEP_IGNORED)"
+                        ));
+                        None
+                    } else {
+                        kw.step
+                    };
+                    dense_prediction = reads_pred && step.is_some();
                     let kind = DerivedKind::Aggregate {
                         func: agg_fn,
                         value: build_derived_eval_fn(value_expr),
                         filter,
+                        step,
+                        window: kw.window,
                     };
                     (kind, value_uses || filter_uses)
                 }
@@ -8140,7 +8260,12 @@ fn parse_derived_block(
             }
         }
         defined_derived.push(name.clone());
-        specs.push(DerivedExprSpec { name, kind, uses_compartments: spec_uses_compartments });
+        specs.push(DerivedExprSpec {
+            name,
+            kind,
+            uses_compartments: spec_uses_compartments,
+            dense_prediction,
+        });
     }
 
     Ok((specs, block_reads))
