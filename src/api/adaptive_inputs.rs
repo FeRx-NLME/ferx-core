@@ -11,7 +11,7 @@
 
 use crate::diagnostics::EngineError;
 use crate::estimation::uncertainty_samples::UncertaintyMethod;
-use crate::types::{CompiledModel, FitResult, ModelParameters, Population};
+use crate::types::{CompiledModel, FitResult, IovOccasionRule, ModelParameters, Population};
 use std::collections::HashMap;
 
 /// Each known subject's between-subject random effects (η), keyed by subject ID.
@@ -41,12 +41,19 @@ pub struct SuppliedEtas {
 /// The κ a [`SuppliedEtas`] carries (#3424).
 #[derive(Debug, Clone, PartialEq)]
 enum SuppliedKappas {
-    /// From a fit whose κ̂ carry no occasion labels (a `.fitrx` written before #3424):
-    /// which occasion each κ̂ belongs to is unknown, so a simulation refuses them.
+    /// From a fit that carries no occasion labels for its κ̂ (e.g. a `.fitrx` written
+    /// before #3424): which occasion each κ̂ belongs to is unknown, so a simulation
+    /// refuses them.
     Unlabelled,
     /// Each subject's κ per occasion label, the κ named `names`. A subject with an empty
-    /// list (a fit's subject whose inner solve failed) has none.
-    Labelled { names: Vec<String>, by_id: HashMap<String, Vec<(u32, Vec<f64>)>> },
+    /// list (a fit's subject whose inner solve failed) has none. `rule` is the occasion
+    /// rule a fit derived the labels under (`FitResult::iov_occasion`), which the run must
+    /// derive them under too; `None` for a table (`with_kappas`) or a fit that records none.
+    Labelled {
+        names: Vec<String>,
+        by_id: HashMap<String, Vec<(u32, Vec<f64>)>>,
+        rule: Option<IovOccasionRule>,
+    },
 }
 
 /// One population subject's supplied random effects for `simulate_at_etas_diag` (#3424).
@@ -367,12 +374,15 @@ pub(crate) fn resolve_supplied_etas(
 /// are matched to each subject's occasion groups **by label**: a group whose label carries
 /// a κ is simulated at it, any other group draws its κ, as a new occasion of the same
 /// patient. Refuses supplied κ on a nested-level model, κ names that are not the model's,
-/// a fit's κ̂ without labels, and a subject with no κ at all.
+/// a fit's κ̂ without labels, a fit's κ̂ whose occasion rule is not the run's, and a subject
+/// with no κ at all.
 ///
 /// `population` is the one simulated, its occasions already derived
-/// (`with_derived_occasions`), so the labels matched are the ones the κ draw groups by.
+/// (`with_derived_occasions`) under `rule` (the run's `SimulateOptions::iov_occasion`), so
+/// the labels matched are the ones the κ draw groups by.
 pub(crate) fn resolve_for_simulate(
     model: &CompiledModel, population: &Population, etas: &SuppliedEtas,
+    rule: Option<&IovOccasionRule>,
 ) -> Result<Vec<SuppliedSubject>, EngineError> {
     let resolved = resolve_supplied_etas(model, population, etas, SuppliedEtasEntry::Simulate)?;
     let by_id = match &etas.kappas {
@@ -387,13 +397,26 @@ pub(crate) fn resolve_for_simulate(
         }
         Some(SuppliedKappas::Unlabelled) => {
             return Err(refusal(
-                "the fit's κ̂ carry no occasion labels (a .fitrx written before they were \
-                 bundled), so which occasion each belongs to is unknown. Refit, or supply κ \
-                 with `SuppliedEtas::with_kappas`"
+                "the fit carries no occasion labels for its κ̂ (e.g. a .fitrx written before \
+                 #3424), so which occasion each belongs to is unknown. Refit, or supply κ with \
+                 `SuppliedEtas::with_kappas`"
                     .to_string(),
             ));
         }
-        Some(SuppliedKappas::Labelled { names, by_id }) => {
+        Some(SuppliedKappas::Labelled { names, by_id, rule: fit_rule }) => {
+            // `None` keeps the column's labels, as `Column` does (`with_derived_occasions`).
+            let run_rule = rule.cloned().unwrap_or_default();
+            if let Some(fit_rule) = fit_rule.as_ref().filter(|r| **r != run_rule) {
+                let dsl = crate::estimation::fit_inputs::rule_dsl;
+                return Err(refusal(format!(
+                    "the fit's κ̂ are keyed by the occasion labels it derived under \
+                     `iov_occasion = {}`, but this run derives them under `iov_occasion = {}`, \
+                     so a κ̂ would land on another occasion. Pass the fit's rule \
+                     (`FitResult::iov_occasion`) as `SimulateOptions::iov_occasion`",
+                    dsl(fit_rule),
+                    dsl(&run_rule)
+                )));
+            }
             if *names != model.kappa_names {
                 return Err(refusal(format!(
                     "the supplied κ are named [{}] but the model's are [{}]; supply every κ of \
@@ -526,7 +549,7 @@ impl SuppliedEtas {
             }
             by_id.entry(id).or_default().push((occ, row));
         }
-        self.kappas = Some(SuppliedKappas::Labelled { names, by_id });
+        self.kappas = Some(SuppliedKappas::Labelled { names, by_id, rule: None });
         Ok(self)
     }
 
@@ -576,7 +599,11 @@ impl SuppliedEtas {
                         (s.id.clone(), given)
                     })
                     .collect();
-                SuppliedKappas::Labelled { names: fit.kappa_names.clone(), by_id }
+                SuppliedKappas::Labelled {
+                    names: fit.kappa_names.clone(),
+                    by_id,
+                    rule: fit.iov_occasion.clone(),
+                }
             });
         }
         Ok(etas)

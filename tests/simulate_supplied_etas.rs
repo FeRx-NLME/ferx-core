@@ -21,7 +21,7 @@ use ferx_core::{
     SimulateOptions, SimulationOutput, SimulationResult, SuppliedEtas,
 };
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The `tvcov_convergence.rs` model: WT steps twice per subject in `tvcov_oral_wt.csv`.
 const TV: &str = r#"
@@ -130,9 +130,8 @@ fn tv_ode() -> String {
 /// `data/warfarin_iov.csv` (`ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,OCC`) with each data row
 /// passed through `edit`, which may change its fields or drop it (`false`), and `extra`
 /// rows added in time order within their subject (after the rows already at that time).
-/// Written to a file of its own per `tag`, so tests running in parallel threads never
-/// share one.
-fn iov_csv(tag: &str, edit: impl Fn(&mut Vec<String>) -> bool, extra: &[&str]) -> PathBuf {
+/// Written to a temporary file of its own, removed when the returned handle drops.
+fn iov_csv(edit: impl Fn(&mut Vec<String>) -> bool, extra: &[&str]) -> tempfile::NamedTempFile {
     let src = std::fs::read_to_string("data/warfarin_iov.csv").unwrap();
     let mut lines = src.lines();
     let header = lines.next().unwrap().to_string();
@@ -146,13 +145,13 @@ fn iov_csv(tag: &str, edit: impl Fn(&mut Vec<String>) -> bool, extra: &[&str]) -
     let key = |f: &Vec<String>| (f[0].parse::<u32>().unwrap(), f[1].parse::<f64>().unwrap());
     rows.sort_by(|a, b| key(a).partial_cmp(&key(b)).unwrap());
     let body: Vec<String> = rows.iter().map(|f| f.join(",")).collect();
-    let path = std::env::temp_dir().join(format!("ferx3424-{tag}-{}.csv", std::process::id()));
-    std::fs::write(&path, format!("{header}\n{}\n", body.join("\n"))).unwrap();
-    path
+    let file = tempfile::Builder::new().suffix(".csv").tempfile().unwrap();
+    std::fs::write(file.path(), format!("{header}\n{}\n", body.join("\n"))).unwrap();
+    file
 }
 
-fn read_iov(path: &Path) -> Population {
-    read_nonmem_csv(path, None, Some("OCC")).unwrap()
+fn read_iov(path: impl AsRef<Path>) -> Population {
+    read_nonmem_csv(path.as_ref(), None, Some("OCC")).unwrap()
 }
 
 fn fitted(model: &CompiledModel, pop: &Population) -> FitResult {
@@ -242,7 +241,7 @@ fn t2_kappa_is_keyed_by_label_not_position() {
     let i = index_of(&fit, "1");
     let kappas = &fit.ebe_kappas[i];
     assert_ne!(kappas[0][0].to_bits(), kappas[1][0].to_bits(), "κ̂ of occasions 1 and 2 differ");
-    let design = read_iov(&iov_csv("t2", |f| !(f[0] == "1" && f[8] == "1"), &[]));
+    let design = read_iov(iov_csv(|f| !(f[0] == "1" && f[8] == "1"), &[]));
     let out = at_ebes(&model, &design, &fit, 1, 1).unwrap();
     let s1 = design.subjects.iter().find(|s| s.id == "1").unwrap();
     let theta = fitted_params_from_result(&fit, &model).unwrap().theta;
@@ -263,7 +262,7 @@ fn t2_kappa_is_keyed_by_label_not_position() {
 /// observation occasions only (ferx-r's rule): κ̂ of label 7 is then lost and drawn.
 #[test]
 fn t3_a_dose_only_occasion_is_labelled_last() {
-    let pop = read_iov(&iov_csv("t3", |_| true, &["1,60,.,1,100.0,1,0,1,7"]));
+    let pop = read_iov(iov_csv(|_| true, &["1,60,.,1,100.0,1,0,1,7"]));
     let (model, _) = iov_case();
     let fit = fitted(&model, &pop);
     let i = index_of(&fit, "1");
@@ -302,7 +301,7 @@ fn t5_a_new_occasion_draws_its_kappa() {
         "1,244,.,0,.,1,0,0,9",
         "1,264,.,0,.,1,0,0,9",
     ];
-    let design = read_iov(&iov_csv("t5", |_| true, &extra));
+    let design = read_iov(iov_csv(|_| true, &extra));
     let kappa_hat = &fit.ebe_kappas[index_of(&fit, "1")];
     let mut new_kappa = Vec::new();
     for seed in [1, 2] {
@@ -318,15 +317,12 @@ fn t5_a_new_occasion_draws_its_kappa() {
     assert_ne!(new_kappa[0], new_kappa[1], "label 9's κ is a draw, so it moves with the seed");
 }
 
-/// T6. `iov_occasion = dose`: the labels are derived, so κ̂ must be matched on the derived
-/// population. Dies when the supplied random effects are resolved before
-/// `with_derived_occasions`.
-#[test]
-fn t6_derived_occasions_match_their_kappa() {
+/// warfarin_iov fitted under `iov_occasion = dose`, its data read with the `OCC` column
+/// as a plain column: the per-dose labels the fit derives are 0-based, `[0, 1]`.
+fn per_dose_fit() -> (CompiledModel, Population, FitResult) {
     let src = std::fs::read_to_string("examples/warfarin_iov.ferx").unwrap();
     let src = src.replace("iov_column = OCC", "iov_occasion = dose");
     let parsed = parse_full_model(&src).unwrap();
-    let model = &parsed.model;
     let pop = read_nonmem_csv(Path::new("data/warfarin_iov.csv"), None, None).unwrap();
     let opts = FitOptions {
         outer_maxiter: 2,
@@ -334,15 +330,51 @@ fn t6_derived_occasions_match_their_kappa() {
         verbose: false,
         ..parsed.fit_options.clone()
     };
-    let fit = fit(model, &pop, &model.default_params, &opts).expect("quick fit");
+    let model = parsed.model;
+    let fit = fit(&model, &pop, &model.default_params, &opts).expect("quick fit");
     assert_eq!(
         fit.ebe_kappa_occasions,
         vec![vec![0u32, 1]; pop.subjects.len()],
         "per-dose labels are 0-based"
     );
-    let out = at_ebes(model, &reversed(&pop), &fit, 1, 1).unwrap();
+    (model, pop, fit)
+}
+
+/// T6. `iov_occasion = dose`: the labels are derived, so κ̂ must be matched on the derived
+/// population. Dies when the supplied random effects are resolved before
+/// `with_derived_occasions`.
+#[test]
+fn t6_derived_occasions_match_their_kappa() {
+    let (model, pop, fit) = per_dose_fit();
+    let out = at_ebes(&model, &reversed(&pop), &fit, 1, 1).unwrap();
     assert_every_subject_matches(&fit, &out);
 }
+
+/// The worst `|r − σ·z|` over every row, relative to `max(σ, |r|)`, where
+/// `r = (DV − IPRED)/IPRED` (proportional error) and `z` is the seed's normal stream from
+/// its first draw: how far the run's residuals are from "no draw but the residual".
+fn residual_stream_gap(out: &SimulationOutput, seed: u64) -> f64 {
+    use rand::{RngExt, SeedableRng};
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    let z: Vec<f64> = out.results.iter().map(|_| rng.sample(normal)).collect();
+    let ratio: Vec<f64> =
+        out.results.iter().map(|r| (r.outcome.continuous_value() - r.ipred) / r.ipred).collect();
+    let sigma = ratio[0] / z[0];
+    assert!(sigma.is_finite() && sigma > 0.0, "σ = {sigma}");
+    let mut worst = 0.0_f64;
+    for (k, (r, zk)) in ratio.iter().zip(&z).enumerate() {
+        let gap = (r - sigma * zk).abs() / sigma.max(r.abs());
+        assert!(gap.is_finite(), "row {k}: {r} vs σ·z {}", sigma * zk);
+        worst = worst.max(gap); // nan-ok: finite asserted above
+    }
+    worst
+}
+
+/// Bound on [`residual_stream_gap`] for a run that draws nothing but the residual. Measured
+/// worst (macOS arm64): 1.2e-14 on T9 (TV), 7.5e-16 on T9b (IOV); the bound leaves ~80x
+/// headroom. A run one normal out of step lands near 1.
+const RESIDUAL_BOUND: f64 = 1e-12;
 
 /// T9. The RNG contract: a supplied subject draws no η normals, so a seeded run repeats
 /// itself, its replicates share IPRED, and its residuals are the seed's normal stream from
@@ -350,7 +382,6 @@ fn t6_derived_occasions_match_their_kappa() {
 /// then start two normals per subject late.
 #[test]
 fn t9_supplied_eta_draws_no_eta_normals() {
-    use rand::{RngExt, SeedableRng};
     let model = parse_full_model(TV).unwrap().model;
     let (_, pop) = tv_case();
     let fit = fitted(&model, &pop);
@@ -366,19 +397,44 @@ fn t9_supplied_eta_draws_no_eta_normals() {
             assert_ne!(x.outcome.continuous_value(), y.outcome.continuous_value(), "DV redrawn");
         }
     }
-    // Proportional error: (DV − IPRED)/IPRED = σ·z, z the k-th normal of the seed's stream.
-    let mut rng = rand::rngs::StdRng::seed_from_u64(7);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
-    let z: Vec<f64> = a.results.iter().map(|_| rng.sample(normal)).collect();
-    let ratio: Vec<f64> =
-        a.results.iter().map(|r| (r.outcome.continuous_value() - r.ipred) / r.ipred).collect();
-    let sigma = ratio[0] / z[0];
-    assert!(sigma.is_finite() && sigma > 0.0, "σ = {sigma}");
-    for (k, (r, zk)) in ratio.iter().zip(&z).enumerate() {
-        assert!(r.is_finite(), "row {k}");
-        let tol = 1e-9 * sigma.max(r.abs());
-        assert!((r - sigma * zk).abs() <= tol, "row {k}: {r} vs σ·z {}", sigma * zk);
-    }
+    let gap = residual_stream_gap(&a, 7);
+    eprintln!("T9 tv residual gap = {gap:e}");
+    assert!(gap <= RESIDUAL_BOUND, "residuals are not the seed's stream: {gap:e}");
+}
+
+/// T9b, the κ half of the RNG contract (review r1 #2): on warfarin_iov every occasion has a
+/// supplied κ̂, so no κ normal is drawn either and the residuals are the seed's stream from
+/// the first draw. Dies when `draw_given` draws (and discards) a normal per supplied group.
+#[test]
+fn t9b_supplied_kappa_draws_no_kappa_normals() {
+    let (model, pop) = iov_case();
+    let fit = fitted(&model, &pop);
+    let out = at_ebes(&model, &pop, &fit, 2, 11).unwrap();
+    let gap = residual_stream_gap(&out, 11);
+    eprintln!("T9b iov residual gap = {gap:e}");
+    assert!(gap <= RESIDUAL_BOUND, "residuals are not the seed's stream: {gap:e}");
+}
+
+/// R10 (review r1 #1). κ̂ from a fit under `iov_occasion = dose`, simulated without the
+/// fit's rule: the run would key κ̂ by the column's labels (1, 2) instead of the per-dose
+/// ones (0, 1) — measured 220/220 rows off the sdtab, worst relative error 1.146, with no
+/// warning. Refused, naming both rules; passing the fit's rule is accepted (T6).
+#[test]
+fn r10_a_kappa_hat_needs_the_fits_occasion_rule() {
+    let (model, _, fit) = per_dose_fit();
+    let params = fitted_params_from_result(&fit, &model).unwrap();
+    let etas = SuppliedEtas::from_fit(&fit, &model).unwrap();
+    // The `OCC` column read as occasion labels, so a run without the rule keeps them.
+    let pop = read_iov(Path::new("data/warfarin_iov.csv"));
+    let o = SimulateOptions { seed: Some(1), ..Default::default() };
+    let msg = refusal(simulate_at_etas_diag(&model, &pop, &params, &etas, 1, &o));
+    assert!(
+        msg.contains("`iov_occasion = dose`") && msg.contains("`iov_occasion = column`"),
+        "{msg}"
+    );
+    assert!(msg.contains("`FitResult::iov_occasion`"), "{msg}");
+    let out = simulate_at_etas_diag(&model, &pop, &params, &etas, 1, &opts_for(&fit, 1)).unwrap();
+    assert_every_subject_matches(&fit, &out);
 }
 
 // ── Refusals (E_SUPPLIED_ETAS), each with its nearest accepted input ──────────────────
@@ -530,7 +586,7 @@ fn r6_unlabelled_kappa_hat_is_refused() {
     at_ebes(&model, &pop, &fit, 1, 1).expect("labelled κ̂ simulate");
     fit.ebe_kappa_occasions.clear();
     let msg = refusal(at_ebes(&model, &pop, &fit, 1, 1));
-    assert!(msg.contains("carry no occasion labels") && msg.contains("with_kappas"), "{msg}");
+    assert!(msg.contains("carries no occasion labels") && msg.contains("with_kappas"), "{msg}");
 }
 
 /// R7. Supplied κ on a model with nested levels: not yet; η alone simulates.

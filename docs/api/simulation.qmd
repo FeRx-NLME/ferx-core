@@ -287,8 +287,10 @@ let out = simulate_at_etas_diag(&model, &population, &params, &etas, 1, &opts)?;
 Refused with `E_SUPPLIED_ETAS`: `match_method` (it reassigns *drawn* η); a `[mixture]`
 model; η or κ names that are not the model's; a population subject without an η row, or,
 when κ are supplied, without κ (a fit leaves none for a subject whose inner solve failed);
-κ̂ from a `.fitrx` written before their occasion labels were bundled (#3424; refit, or use
-`with_kappas`); supplied κ on a model with nested levels. An adaptive run given the same
+κ̂ from a fit that carries no occasion labels for them (e.g. a `.fitrx` written before
+#3424; refit, or use `with_kappas`); a fit's κ̂ with `opts.iov_occasion` not the fit's rule
+(`FitResult::iov_occasion`, unset meaning `column`), which would key them by other labels;
+supplied κ on a model with nested levels. An adaptive run given the same
 `SuppliedEtas` reads only the η and still draws κ.
 
 ## `predict()`

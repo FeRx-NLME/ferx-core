@@ -759,7 +759,9 @@ pub(super) fn simulate_with_options_impl(
 /// `E_SUPPLIED_ETAS` for `opts.match_method` (matching reassigns drawn η, so it is an
 /// alternative to supplied η), a `[mixture]` model, η or κ names that are not the
 /// model's, a population subject without an η row or (when κ are supplied) without κ, a
-/// fit's κ̂ without occasion labels, and supplied κ on a model with nested levels.
+/// fit's κ̂ without occasion labels or with `opts.iov_occasion` not the fit's
+/// [`FitResult::iov_occasion`] (`None` counts as `Column`), and supplied κ on a model with
+/// nested levels.
 /// Otherwise as [`simulate_with_options_diag`].
 pub fn simulate_at_etas_diag(
     model: &CompiledModel, population: &Population, params: &ModelParameters, etas: &SuppliedEtas,
@@ -808,7 +810,10 @@ pub(crate) fn simulate_with_options_tallied(
     // Supplied random effects (#3424) are matched on the derived labels, so a κ̂ keyed by
     // a label `iov_occasion` derived finds its occasion.
     let supplied = supplied
-        .map(|etas| super::adaptive_inputs::resolve_for_simulate(model, population, etas))
+        .map(|etas| {
+            let rule = opts.iov_occasion.as_ref();
+            super::adaptive_inputs::resolve_for_simulate(model, population, etas, rule)
+        })
         .transpose()?;
     let iov_warning = no_occasion_warning(
         params.omega_iov.is_some(),

@@ -1685,9 +1685,6 @@ fn saem_reported_objective(
     }
 }
 
-/// One fit of `population`, the records the estimators score (`scored_population`, #2778).
-/// `all_records` is the same population with every record, for the data warnings and the
-/// `[derived]` outputs, whose grids run past the last observation.
 /// The occasion label of each κ̂ in `kappas` (#3424), parallel to it: each fitted
 /// subject's `iov_occasion_groups` labels, the order every estimator sizes its κ̂ by. A
 /// subject with no κ̂ (its inner solve failed) gets none; a model without κ gives no labels.
@@ -1712,6 +1709,9 @@ fn kappa_occasion_labels(
         .collect()
 }
 
+/// One fit of `population`, the records the estimators score (`scored_population`, #2778).
+/// `all_records` is the same population with every record, for the data warnings and the
+/// `[derived]` outputs, whose grids run past the last observation.
 fn fit_inner(
     model: &CompiledModel, population: &Population, all_records: &Population,
     init_params: &ModelParameters, options: &FitOptions,
