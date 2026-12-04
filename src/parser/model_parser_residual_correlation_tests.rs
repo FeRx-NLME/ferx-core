@@ -337,9 +337,9 @@ fn additive_etas(indiv: &str, y: &str) -> Vec<String> {
 /// pins one arm of `etas_additive_in_y`'s `coef`; the negatives are the arms that must
 /// decline (a product, `exp`, a conditional assignment, an η-dependent `if`).
 /// Dies under: `coef`'s `Add`/`Sub` arm returning `None` (every positive row), either
-/// literal-scaling arm declining or ignoring the literal (the literal rows; `cancelled by
-/// literals` needs the factor), its operator arm returning `Some(0.0)` for a read operand
-/// (the θ rows), the variable arm taking the first reaching definition's coefficient (the
+/// scaling arm declining or ignoring the factor (the literal and θ rows; the `cancelled by`
+/// rows need the factor), `value` accepting `TIME` or another η as a population constant
+/// (the `scaled by TIME` / `another η` rows), the variable arm taking the first reaching definition's coefficient (the
 /// one-branch and two-coefficient `if` rows) or skipping the conditions (the η-condition row),
 /// or declining every conditional definition (the two "alike" rows).
 #[test]
@@ -366,8 +366,23 @@ fn an_eta_is_additive_in_y_when_only_plus_and_minus_reach_it() {
         ("scaled by a literal in y", format!("{e0}\n{sl}"), "2 * E0 + SL * TIME", &["ETA_E0"]),
         ("a literal multiple", format!("  E0 = TVE0 + 2 * ETA_E0\n{sl}"), "E0 + SL * TIME", &["ETA_E0"]),
         ("divided by a literal", format!("{e0}\n{sl}"), "E0 / 4 + SL * TIME", &["ETA_E0"]),
-        ("scaled by a θ", format!("{e0}\n{sl}"), "TVSL * E0 + SL * TIME", &[]),
-        ("divided by a θ", format!("{e0}\n{sl}"), "E0 / TVSL + SL * TIME", &[]),
+        ("scaled by a θ", format!("{e0}\n{sl}"), "TVSL * E0 + SL * TIME", &["ETA_E0"]),
+        (
+            "a θ-scaled η (review round 4)",
+            format!("  E0 = TVE0 + TVSL * ETA_E0\n{sl}"),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        (
+            "a factor of θ through a variable",
+            format!("  SC = exp(TVSL) / 2\n  E0 = TVE0 + SC * ETA_E0\n{sl}"),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        ("cancelled by θ", format!("{e0}\n{sl}"), "TVSL * E0 - E0 * TVSL + TVE0 + SL * TIME", &[]),
+        ("scaled by TIME", format!("{e0}\n{sl}"), "TIME * E0 + SL * TIME", &[]),
+        ("scaled by another η", format!("{e0}\n{sl}"), "ETA_SL * E0 + SL * TIME", &[]),
+        ("divided by a θ", format!("{e0}\n{sl}"), "E0 / TVSL + SL * TIME", &["ETA_E0"]),
         ("cancelled by literals", format!("{e0}\n{sl}"), "E0 - 2 * E0 / 2 + TVE0 + SL * TIME", &[]),
         ("multiplying in y", format!("{e0}\n{sl}"), "E0 * (1 + SL * TIME)", &[]),
         ("cancelled", format!("{e0}\n{sl}"), "E0 - E0 + TVE0 + SL * TIME", &[]),
@@ -467,6 +482,13 @@ fn per_cmt_readouts_need_one_common_coefficient() {
             &["ETA_E0"],
         ),
         ("two literal coefficients", "central / V + 2 * ETA_E0", "effect + ETA_E0", &[]),
+        (
+            "one θ coefficient spelt two ways",
+            "central / V + TVV * ETA_E0",
+            "effect + ETA_E0 * TVV",
+            &["ETA_E0"],
+        ),
+        ("a θ coefficient and a literal one", "central / V + TVV * ETA_E0", "effect + ETA_E0", &[]),
     ];
     for (label, y1, y2, want) in cases {
         let src = odes(y1, y2);

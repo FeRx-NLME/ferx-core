@@ -284,7 +284,7 @@ it.
   subjects in only some subjects warn with
   `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA`. "Additive" is read off the
   model: every route from the η to `y` passes through `+`, `-`, and `*` or `/` by
-  a literal number only (`2 * ETA_E0` counts), and none through a state, an `if`
+  a factor of numbers and θ only (`2 * ETA_E0` and `SCALE * ETA_E0` count), and none through a state, an `if`
   condition, or `if` branches that move it by different amounts. A log-normal η, a proportional,
   combined, weighted or log-transformed error, `iiv_on_ruv` (which rescales `cs`
   subject by subject and not the η), an η that moves

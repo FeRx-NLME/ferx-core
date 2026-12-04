@@ -25435,90 +25435,144 @@ fn level_block_eta_coupling(
 }
 
 /// The subject-level random effects that move every `y` readout by the same `c·η`, `c` a
-/// nonzero constant (#2928): every route from `η` to each readout passes only through `+`,
-/// `-`, and `*` or `/` by a literal number (`E0 = TVE0 + ETA_E0`, `y = E0 + SL * TIME`;
-/// `y = 2 * E0 + …` too). Such an `η` adds `c²ω²` to every pair of a
-/// subject's rows, which is the covariance a compound-symmetry `correlation` over the whole
-/// subject estimates under an additive error, so the two are not identified together. Read by
-/// `fit()`'s `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA` gate through
-/// `CompiledModel::etas_additive_in_y`.
+/// nonzero population constant (#2928): every route from `η` to each readout passes only
+/// through `+`, `-`, and `*` or `/` by a factor built from literal numbers and θ
+/// (`E0 = TVE0 + ETA_E0`, `y = E0 + SL * TIME`; `2 * ETA_E0` and `SCALE * ETA_E0` too). Such
+/// an `η` adds `c²ω²` to every pair of a subject's rows, which is the covariance a
+/// compound-symmetry `correlation` over the whole subject estimates under an additive error,
+/// so the two are not identified together. Read by `fit()`'s
+/// `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA` gate through `CompiledModel::etas_additive_in_y`.
+///
+/// `c` is a function of θ, so two spellings are compared as functions: by their values at
+/// [`COEF_POINTS`] generic θ vectors, as polynomial identity tests do. Two rational functions
+/// of θ that agree at a generic point agree everywhere unless the point is a root of their
+/// difference, which a fixed irrational-looking point is not for any model written by hand.
 ///
 /// `readout` is every `y` readout with the states in place ([`StateInputs::readout`]).
 /// Sufficient, not necessary: an `η` that reaches a state, sits in an `if` condition, takes
-/// different coefficients on the branches of a conditional assignment, or meets any other operator
-/// (a product with a θ or a covariate included) is not listed.
+/// different coefficients on the branches of a conditional assignment, or meets any other
+/// operator (a product with a covariate, `TIME` or another random effect included) is not
+/// listed.
 fn etas_additive_in_y(
     stmts: &[Statement], readout: &[Expression], states: &StateInputs, eta_names: &[String],
 ) -> Vec<String> {
-    /// The value of `e` when it is built from literal numbers by `+`, `-`, `*` and `/` alone.
-    fn literal(e: &Expression) -> Option<f64> {
-        match e {
-            Expression::Literal(c) => Some(*c),
-            Expression::BinOp(l, op, r) => {
-                let (l, r) = (literal(l)?, literal(r)?);
-                match op {
-                    BinOp::Add => Some(l + r),
-                    BinOp::Sub => Some(l - r),
-                    BinOp::Mul => Some(l * r),
-                    BinOp::Div => Some(l / r),
-                    _ => None,
-                }
-            }
+    /// A row-invariant quantity, as its values at the [`COEF_POINTS`] generic θ vectors.
+    type Vals = [f64; COEF_POINTS];
+    const ZERO: Vals = [0.0; COEF_POINTS];
+    fn map2(a: Vals, b: Vals, f: impl Fn(f64, f64) -> f64) -> Vals {
+        std::array::from_fn(|j| f(a[j], b[j]))
+    }
+    fn is_zero(a: &Vals) -> bool {
+        a.iter().all(|x| x.abs() <= 1e-9)
+    }
+    fn close(a: &Vals, b: &Vals) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0))
+    }
+    /// The one definition a read of `v` resolves to, when it is unconditional.
+    fn sole_def<'a, 'b>(
+        v: &str, reach: &Reach<'_>, assigns: &'b [CouplingAssign<'a>],
+    ) -> Option<&'b CouplingAssign<'a>> {
+        match reach.get(v).map_or(&[][..], Vec::as_slice) {
+            [d] if assigns[*d].conds.is_empty() => Some(&assigns[*d]),
             _ => None,
         }
-        .filter(|c| c.is_finite())
     }
-    /// `∂e/∂η` when it is a constant: `Some(0.0)` for an `e` that does not read `η`.
+    /// The values of `e` when it is built from literal numbers and θ alone (through
+    /// variables with one unconditional definition), so the same in every row of every
+    /// subject; `None` otherwise.
+    fn value(e: &Expression, reach: &Reach<'_>, assigns: &[CouplingAssign<'_>]) -> Option<Vals> {
+        let v = match e {
+            Expression::Literal(c) => [*c; COEF_POINTS],
+            Expression::Theta(i) => std::array::from_fn(|j| coef_point_theta(*i, j)),
+            Expression::Variable(v) => {
+                let a = sole_def(v, reach, assigns)?;
+                value(a.rhs, &a.reach_in, assigns)?
+            }
+            Expression::BinOp(l, op, r) => {
+                let (l, r) = (value(l, reach, assigns)?, value(r, reach, assigns)?);
+                match op {
+                    BinOp::Add => map2(l, r, |x, y| x + y),
+                    BinOp::Sub => map2(l, r, |x, y| x - y),
+                    BinOp::Mul => map2(l, r, |x, y| x * y),
+                    BinOp::Div => map2(l, r, |x, y| x / y),
+                    _ => return None,
+                }
+            }
+            Expression::Power(b, x) => {
+                map2(value(b, reach, assigns)?, value(x, reach, assigns)?, f64::powf)
+            }
+            Expression::UnaryFn(f, a) => {
+                let a = value(a, reach, assigns)?;
+                match f.as_str() {
+                    "exp" => a.map(f64::exp),
+                    "log" => a.map(f64::ln),
+                    "sqrt" => a.map(f64::sqrt),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        v.iter().all(|x| x.is_finite()).then_some(v)
+    }
+    /// `∂e/∂η` when it is a population constant: zero for an `e` that does not read `η`.
     fn coef(
         e: &Expression, reach: &Reach<'_>, assigns: &[CouplingAssign<'_>], k: usize,
-    ) -> Option<f64> {
-        let free = |xs: &[&Expression]| xs.iter().all(|x| coef(x, reach, assigns, k) == Some(0.0));
+    ) -> Option<Vals> {
+        let c = |x: &Expression| coef(x, reach, assigns, k);
+        let val = |x: &Expression| value(x, reach, assigns);
+        let free = |xs: &[&Expression]| xs.iter().all(|x| c(x).is_some_and(|v| is_zero(&v)));
         match e {
-            Expression::Eta(i) => Some(if *i == k { 1.0 } else { 0.0 }),
+            Expression::Eta(i) => Some(if *i == k { [1.0; COEF_POINTS] } else { ZERO }),
             // Every definition that can reach the read, each under conditions that do not
             // read η, with one coefficient: whichever branch a row takes, η moves it alike
             // (`if (TIME > 1) { E0 = TV_LATE + ETA_E0 } else { E0 = TV_EARLY + ETA_E0 }`).
             // No definition reaching is an η-free name (a θ, a covariate, a state).
             Expression::Variable(v) => {
-                let mut shared = None;
+                let mut shared: Option<Vals> = None;
                 for &d in reach.get(v.as_str()).map_or(&[][..], Vec::as_slice) {
                     let a = &assigns[d];
                     if !a.conds.iter().all(|(c, r)| cond_free(c, r, assigns, k)) {
                         return None;
                     }
                     let x = coef(a.rhs, &a.reach_in, assigns, k)?;
-                    if shared.is_some_and(|c| c != x) {
+                    if shared.is_some_and(|s| !close(&s, &x)) {
                         return None;
                     }
                     shared = Some(x);
                 }
-                Some(shared.unwrap_or(0.0))
+                Some(shared.unwrap_or(ZERO))
             }
-            Expression::BinOp(l, BinOp::Add, r) => {
-                Some(coef(l, reach, assigns, k)? + coef(r, reach, assigns, k)?)
+            Expression::BinOp(l, BinOp::Add, r) => Some(map2(c(l)?, c(r)?, |x, y| x + y)),
+            Expression::BinOp(l, BinOp::Sub, r) => Some(map2(c(l)?, c(r)?, |x, y| x - y)),
+            // A population-constant factor or divisor scales the coefficient.
+            Expression::BinOp(l, BinOp::Mul, r) => {
+                let (cl, cr) = (c(l)?, c(r)?);
+                match (is_zero(&cl), is_zero(&cr)) {
+                    (true, true) => Some(ZERO),
+                    (true, false) => Some(map2(val(l)?, cr, |x, y| x * y)),
+                    (false, true) => Some(map2(cl, val(r)?, |x, y| x * y)),
+                    (false, false) => None,
+                }
             }
-            Expression::BinOp(l, BinOp::Sub, r) => {
-                Some(coef(l, reach, assigns, k)? - coef(r, reach, assigns, k)?)
+            Expression::BinOp(l, BinOp::Div, r) => {
+                let (cl, cr) = (c(l)?, c(r)?);
+                match (is_zero(&cl), is_zero(&cr)) {
+                    (true, true) => Some(ZERO),
+                    (false, true) => {
+                        let d = val(r)?;
+                        (!is_zero(&d)).then(|| map2(cl, d, |x, y| x / y))
+                    }
+                    _ => None,
+                }
             }
-            // A literal factor or divisor scales the coefficient.
-            Expression::BinOp(l, BinOp::Mul, r) if literal(l).is_some() => {
-                Some(literal(l)? * coef(r, reach, assigns, k)?)
+            Expression::BinOp(l, _, r) | Expression::Power(l, r) => free(&[l, r]).then_some(ZERO),
+            Expression::UnaryFn(_, a) => free(&[a]).then_some(ZERO),
+            Expression::ThetaGather { idx, .. } => free(&[idx]).then_some(ZERO),
+            Expression::Conditional(cond, t, f) => {
+                let (t, f) = (c(t)?, c(f)?);
+                (cond_free(cond, reach, assigns, k) && close(&t, &f)).then_some(t)
             }
-            Expression::BinOp(l, BinOp::Mul | BinOp::Div, r)
-                if literal(r).is_some_and(|c| c != 0.0) =>
-            {
-                let c = literal(r)?;
-                let x = coef(l, reach, assigns, k)?;
-                Some(if matches!(e, Expression::BinOp(_, BinOp::Mul, _)) { x * c } else { x / c })
-            }
-            Expression::BinOp(l, _, r) | Expression::Power(l, r) => free(&[l, r]).then_some(0.0),
-            Expression::UnaryFn(_, a) => free(&[a]).then_some(0.0),
-            Expression::ThetaGather { idx, .. } => free(&[idx]).then_some(0.0),
-            Expression::Conditional(c, t, f) => {
-                let (t, f) = (coef(t, reach, assigns, k)?, coef(f, reach, assigns, k)?);
-                (cond_free(c, reach, assigns, k) && t == f).then_some(t)
-            }
-            _ => Some(0.0),
+            _ => Some(ZERO),
         }
     }
     fn cond_free(
@@ -25527,7 +25581,7 @@ fn etas_additive_in_y(
         let mut free = true;
         visit_condition_nodes(c, &mut |n| {
             if matches!(n, Expression::Eta(_) | Expression::Variable(_)) {
-                free &= coef(n, reach, assigns, k) == Some(0.0);
+                free &= coef(n, reach, assigns, k).is_some_and(|v| is_zero(&v));
             }
         });
         free
@@ -25540,18 +25594,33 @@ fn etas_additive_in_y(
             let reaches_state = !states.stateless
                 && (states.tokens.contains(name)
                     || states.feeds.iter().any(|f| {
-                        coef(&Expression::Variable(f.clone()), &reach_out, &assigns, k) != Some(0.0)
+                        let c = coef(&Expression::Variable(f.clone()), &reach_out, &assigns, k);
+                        !c.is_some_and(|v| is_zero(&v))
                     }));
             // One coefficient shared by every readout: per-CMT readouts that the η
             // shifts by different amounts (or not at all) give a covariance that differs
             // between endpoints, which `cs` over the whole subject does not.
-            let first = readout.first().and_then(|e| coef(e, &reach_out, &assigns, k));
-            !reaches_state
-                && first.is_some_and(|c| c != 0.0)
-                && readout.iter().all(|e| coef(e, &reach_out, &assigns, k) == first)
+            let coefs: Option<Vec<Vals>> =
+                readout.iter().map(|e| coef(e, &reach_out, &assigns, k)).collect();
+            let shared = coefs.as_deref().and_then(|cs| {
+                let first = cs.first()?;
+                cs.iter().all(|c| close(c, first)).then_some(*first)
+            });
+            !reaches_state && shared.is_some_and(|c| !is_zero(&c))
         })
         .map(|(_, name)| name.clone())
         .collect()
+}
+
+/// How many generic θ vectors [`etas_additive_in_y`] compares coefficients at.
+const COEF_POINTS: usize = 2;
+
+/// θ `i` at generic point `j` of [`etas_additive_in_y`]: positive (so `log` and `sqrt` are
+/// defined) and unrelated across indices and points, so no hand-written cancellation is
+/// mistaken for an identity.
+fn coef_point_theta(i: usize, j: usize) -> f64 {
+    let (i, j) = (i as f64, j as f64);
+    1.0 + 0.3719 * (i + 1.0) * (j + 1.0).sqrt() + 0.01731 * i * i + 0.1123 * j
 }
 
 /// A taint source: the expression node it is, and whether a state line names it.

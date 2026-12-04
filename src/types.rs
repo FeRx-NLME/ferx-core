@@ -5108,8 +5108,8 @@ pub struct CompiledModel {
     /// `block_sigma` off-diagonal).
     pub residual_serial: Option<ResidualSerial>,
     /// The subject-level random effects that move every `y` readout by the same
-    /// `c·η`, `c` a nonzero constant: every route from the η to each readout passes
-    /// through `+`, `-`, and `*` or `/` by a literal number only (`E0 = TVE0 + ETA_E0`,
+    /// `c·η`, `c` a nonzero population constant: every route from the η to each readout
+    /// passes through `+`, `-`, and `*` or `/` by a factor of numbers and θ only (`E0 = TVE0 + ETA_E0`,
     /// `y = E0 + SL * TIME`). Set by
     /// the parser for a model with a `correlation` line, empty otherwise (#2928). Next to
     /// an additive error, `cs` blocks that are whole subjects carry the covariance such a
