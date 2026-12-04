@@ -538,8 +538,9 @@ fn detect_mu_refs_with_owners(
 ///
 /// `endpoint_stmts` are the synthetic assignments the endpoint parsers emit, one per
 /// parameter expression. A pair is kept only when its θ and its η each reach the
-/// likelihood through that one expression: neither is read by `[individual_parameters]`,
-/// and each name is spelled on exactly one line of all the [`OUTSIDE_READER_BLOCKS`].
+/// likelihood through that one expression: each occurs once in it, neither is read by
+/// `[individual_parameters]`, and each name is spelled on exactly one line of all the
+/// [`OUTSIDE_READER_BLOCKS`].
 /// The closed-form shift re-centres η and moves θ together, which leaves the
 /// likelihood unchanged only if nothing else reads either of them.
 fn detect_endpoint_mu_refs(
@@ -576,7 +577,24 @@ fn detect_endpoint_mu_refs(
         let Some(theta_idx) = theta_names.iter().position(|n| *n == mu_ref.theta_name) else {
             continue;
         };
-        if indiv_thetas.contains(&theta_idx)
+        // Once each inside the expression too: the classifier matches a product
+        // with a factor anywhere in it, so `TVL * exp(ETA) * exp(ETA)` or
+        // `TVL * exp(ETA) * sqrt(TVL)` would otherwise pass, and for those the
+        // shift does not leave the likelihood unchanged.
+        let (mut theta_reads, mut eta_reads) = (0, 0);
+        visit_expr_nodes(expr, &mut |e| match e {
+            Expression::Theta(i) if *i == theta_idx => theta_reads += 1,
+            Expression::ThetaGather { spec, .. }
+                if spec.theta_indices().any(|t| t == theta_idx) =>
+            {
+                theta_reads += 1
+            }
+            Expression::Eta(i) if *i == eta_idx => eta_reads += 1,
+            _ => {}
+        });
+        if theta_reads != 1
+            || eta_reads != 1
+            || indiv_thetas.contains(&theta_idx)
             || indiv_etas.contains(&eta_idx)
             || !on_one_line(&mu_ref.theta_name)
             || !on_one_line(&eta_names[eta_idx])

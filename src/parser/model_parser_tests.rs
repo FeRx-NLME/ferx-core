@@ -37669,7 +37669,7 @@ fn event_model_hazard_is_mu_referenced_on_the_rtte_anchor() {
 #[cfg(feature = "survival")]
 #[test]
 fn event_model_mu_ref_requires_theta_and_eta_read_only_there() {
-    let model = |indiv_extra: &str, loghr: &str| {
+    let model_with = |indiv_extra: &str, scale: &str, loghr: &str| {
         format!(
             "
 [parameters]
@@ -37694,13 +37694,16 @@ fn event_model_mu_ref_requires_theta_and_eta_read_only_there() {
 [event_model]
   cmt    = 3
   family = exponential
-  scale  = TVLAMBDA * exp(ETA_LAMBDA)
+  scale  = {scale}
   loghr  = {loghr}
 
 [error_model]
   DV ~ proportional(PROP_ERR)
 "
         )
+    };
+    let model = |indiv_extra: &str, loghr: &str| {
+        model_with(indiv_extra, "TVLAMBDA * exp(ETA_LAMBDA)", loghr)
     };
     let lambda_ref = |src: &str| {
         parse_model_string(src)
@@ -37720,5 +37723,13 @@ fn event_model_mu_ref_requires_theta_and_eta_read_only_there() {
         // The η-in-`[individual_parameters]` row keeps that block's own anchor (TVB).
         let got = lambda_ref(&model(indiv_extra, loghr));
         assert_ne!(got.as_deref(), Some("TVLAMBDA"), "{case}");
+    }
+    // A second read inside the same expression: the shift no longer cancels.
+    for (case, scale) in [
+        ("eta twice", "TVLAMBDA * exp(ETA_LAMBDA) * exp(ETA_LAMBDA)"),
+        ("theta twice", "TVLAMBDA * exp(ETA_LAMBDA) * sqrt(TVLAMBDA)"),
+    ] {
+        let got = lambda_ref(&model_with("  X = TVB", scale, "TVB * CL"));
+        assert_eq!(got, None, "{case}");
     }
 }
