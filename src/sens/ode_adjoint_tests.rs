@@ -3534,6 +3534,83 @@ pub(super) fn iov_parity(model: &CompiledModel, s: &Subject, interaction: bool) 
     fd_oracle(model, s, interaction)
 }
 
+/// A 2-cpt transit model whose fast macro-rate is past `KTR` (`α ≈ 0.37` against
+/// `KTR = 4/MTT ≈ 0.18` at [`moved_params`]) while `β ≈ 0.03` is below it: each rate on its own
+/// arm of the closed form. With `iov`, κ on `CL` and `MTT` per occasion (the absorption walk).
+fn transit_flip_flop_src(iov: bool) -> String {
+    let (k_decl, k_cl, k_mtt, opts) = if iov {
+        (
+            "  kappa KAPPA_CL ~ 0.04\n  kappa KAPPA_MTT ~ 0.04\n",
+            " + KAPPA_CL",
+            " + KAPPA_MTT",
+            "[fit_options]\n  iov_column = OCC\n",
+        )
+    } else {
+        ("", "", "", "")
+    };
+    format!(
+        "[parameters]\n  theta TVCL(5.0, 0.1, 100.0)\n  theta TVV1(50.0, 1.0, 1000.0)\n  \
+         theta TVQ(10.0, 0.1, 200.0)\n  theta TVV2(100.0, 1.0, 2000.0)\n  \
+         theta TVMTT(20.0, 0.5, 200.0)\n  theta TVN(3.0, 0.5, 20.0)\n  \
+         omega ETA_CL ~ 0.09\n  omega ETA_MTT ~ 0.04\n{k_decl}  sigma PROP_ERR ~ 0.1 (sd)\n\
+         [individual_parameters]\n  CL = TVCL * exp(ETA_CL{k_cl})\n  V1 = TVV1\n  Q = TVQ\n  \
+         V2 = TVV2\n  MTT = TVMTT * exp(ETA_MTT{k_mtt})\n  NTR = TVN\n\
+         [structural_model]\n  pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)\n\
+         [error_model]\n  DV ~ proportional(PROP_ERR)\n{opts}"
+    )
+}
+
+/// T5 (#3258, #3431 r1 finding 3): the plan's exact FOCEI outer gradient of a 2-cpt transit
+/// subject in flip-flop, against the reconverged-FD oracle: multi-dose (three doses 12 h apart,
+/// residual drug at every later dose), statically and on the absorption walk (IOV on `CL` and
+/// `MTT`). The recording carries the transit series primitive (`Bivariate::TransitSeries`) for
+/// `α`; the straddle `α ≥ KTR > β` is asserted at the oracle's own EBE, and the router keeps the
+/// closed form there (the walk for the IOV cell), not the ODE twin. `fd_oracle` takes the
+/// gradient from `subject_adjoint_packed_gradient`, which declines rather than falling back to
+/// FD, so a served gradient is the plan's. Dies when the primitive's partials are replaced by 0.
+#[test]
+fn transit_flip_flop_outer_gradient_matches_reconverged_fd() {
+    let cases = vec![false, true];
+    let mut failed = Vec::new();
+    for iov in oracle_cells(cases, &[0, 1]) {
+        let model = parse_model_string(&transit_flip_flop_src(iov)).unwrap();
+        let s = if iov {
+            iov_subject(&model)
+        } else {
+            let doses = (0..3).map(|j| DoseEvent::new(12.0 * j as f64, 100.0, 1, 0.0, false, 0.0));
+            subject(
+                &model,
+                doses.collect(),
+                &[1.0, 4.0, 10.0, 13.0, 16.0, 22.0, 25.0, 28.0, 34.0],
+                &[0.1, -0.05],
+            )
+        };
+        let params = moved_params(&model);
+        let eta = ebe_for(&model, &s, &params, 1e-12, true);
+        let pk = (model.pk_param_fn)(&params.theta, &eta.as_slice()[..2], &s.covariates, 0.0);
+        let (alpha, beta, _) =
+            crate::sens::two_cpt::macro_rates_g::<f64>(pk.cl(), pk.v(), pk.q(), pk.v2());
+        let ktr = (pk.n_transit() + 1.0) / pk.mtt();
+        assert!(alpha >= ktr && beta < ktr, "iov {iov}: α {alpha} KTR {ktr} β {beta}");
+        let route = if iov {
+            crate::pk::effective_model_for_eval_iov(&model, &s, &params.theta, eta.as_slice())
+        } else {
+            crate::pk::effective_model_for_eval(&model, &s, &params.theta, eta.as_slice())
+        };
+        assert!(std::ptr::eq(route, &model), "iov {iov}: the closed form serves the EBE");
+        let worst = fd_oracle(&model, &s, true);
+        println!("#3258 T5 iov = {iov}: adjoint vs reconverged FD {worst:.2e}");
+        if !(worst < TRANSIT_FLIP_FLOP_FD_TOL) {
+            failed.push(format!("iov = {iov}: {worst:.2e}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// [`transit_flip_flop_outer_gradient_matches_reconverged_fd`]'s bound: measured worst 3.1e-9
+/// static, 3.1e-10 on the walk (macOS arm64), the Richardson FD floor; ~10x headroom.
+const TRANSIT_FLIP_FLOP_FD_TOL: f64 = 3e-8;
+
 #[test]
 fn iov_focei_adjoint_matches_reconverged_fd() {
     let model = tight(parse_model_string(ODE_IOV).unwrap());
