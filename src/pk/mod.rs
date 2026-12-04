@@ -1164,6 +1164,65 @@ pub(crate) fn first_record_with_same_pk_inputs<'a>(
     Some(first)
 }
 
+/// For each `EVID=2` row of `subject`, whether the event-driven ODE walks integrate through
+/// it instead of stopping there (#2764); empty when none does.
+///
+/// A row is run through when its `$PK` inputs are bit-identical to those of the record
+/// that governs the interval after it (the next dose, `EVID=2` or observation record in
+/// walk order). Both intervals then run on the same parameters as the same function of θ
+/// and η, so merging them changes only the integrator's step sequence, in value and dual
+/// alike. The inputs are compared, not the computed parameters, which can coincide at one
+/// θ and differ in their θ-dependence. Never run through: a compartment on/off row (it
+/// changes the state), a row at the subject's first record time (it starts the clock,
+/// #1809), a row followed by a reset or by no record, a row before an
+/// `ADDL`-implied dose (whose snapshot takes slots from its parent row), and any row of a
+/// model that shares nothing ([`first_record_with_same_pk_inputs`]) or has IOV (an
+/// `EVID=2` row reads κ = 0, its next record its occasion's κ).
+///
+/// Restarting at such a row bought accuracy the tolerance did not ask for, at about 5×
+/// the cost on a one-row-per-day dose diary, and made the result depend on whether the
+/// dataset carried the redundant rows.
+pub(crate) fn pk_only_run_through(model: &CompiledModel, subject: &Subject) -> Vec<bool> {
+    let n_pk_only = subject.pk_only_times.len();
+    if n_pk_only == 0 || model.n_kappa > 0 {
+        return Vec::new();
+    }
+    let records = record_pk_inputs(subject);
+    let Some(first) = sharing_scope::first_record_with_same_pk_inputs(
+        model,
+        subject,
+        sharing_scope::ShareSite::Recorder,
+        records.iter().map(|&(_, cov, _)| (None, cov)),
+    ) else {
+        return Vec::new();
+    };
+    // The walks' order: by time, then a dose record before an `EVID=2` row before an
+    // observation (resets first of all), then row order. `None` marks a reset.
+    let (n_dose, n_obs) = (subject.doses.len(), subject.obs_times.len());
+    let mut order: Vec<(f64, u8, Option<usize>)> = Vec::with_capacity(records.len() + 1);
+    order.extend(subject.reset_times.iter().map(|&t| (t, 0, None)));
+    order.extend(subject.doses.iter().enumerate().map(|(k, d)| (d.time, 1, Some(k))));
+    order.extend((0..n_pk_only).map(|m| (subject.pk_only_times[m], 2, Some(n_dose + n_obs + m))));
+    order.extend((0..n_obs).map(|j| (subject.obs_times[j], 3, Some(n_dose + j))));
+    order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    // The walks start the clock at their first entry (#1809), so a row there stays.
+    let start = order.first().map_or(f64::NEG_INFINITY, |o| o.0);
+    let mut through = vec![false; n_pk_only];
+    for w in order.windows(2) {
+        let ((t, 2, Some(i)), (_, _, Some(r))) = (w[0], w[1]) else {
+            continue;
+        };
+        if t == start {
+            continue;
+        }
+        let m = i - n_dose - n_obs;
+        through[m] = first[i] == first[r]
+            && !subject.cmt_toggles.iter().any(|c| c.pk_only == m)
+            && subject.doses.get(r).is_none_or(|d| d.implied.is_none());
+    }
+    through
+}
+
 /// Fill each of the empty `outs` with one `$PK` snapshot per entry of `records[l]`.
 /// Records with the same inputs share one evaluation
 /// ([`first_record_with_same_pk_inputs`]); the rest are bit-identical copies. `records`
@@ -1690,7 +1749,7 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
             };
             pk_params_at_time(model, theta, &combined, subject.reset_cov(r), t)
         }));
-        crate::ode::ode_predictions_event_driven(
+        crate::ode::predictions::event_driven_walk(
             ode,
             subject,
             theta,
@@ -1699,6 +1758,8 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
             obs_params.as_slice(),
             pk_only_params.as_slice(),
             reset_params.as_slice(),
+            &pk_only_run_through(model, subject),
+            None,
         )
     } else if walk {
         match absorption_walk::absorption_walk_predictions(
@@ -2259,7 +2320,7 @@ pub fn compute_predictions_with_states(
             if subject.has_tv_covariates() || subject.has_state_events() || uses_time {
                 let mut scratch = EventPkParams::with_capacity_for(subject);
                 compute_event_pk_params_into(model, subject, theta, eta, &mut scratch);
-                crate::ode::ode_predictions_event_driven_with_states(
+                crate::ode::predictions::event_driven_with_states(
                     ode,
                     subject,
                     theta,
@@ -2268,6 +2329,7 @@ pub fn compute_predictions_with_states(
                     &scratch.obs,
                     &scratch.pk_only,
                     &scratch.reset,
+                    &pk_only_run_through(model, subject),
                 )
             } else {
                 // Single-pass: one ODE integration yields both ipred and states.
@@ -2563,7 +2625,7 @@ pub(crate) fn compute_predictions_with_tv_recycle_with_schedule(
         // `ode_predictions` loop has no reset event.
         if has_tv || subject.has_state_events() || uses_time {
             compute_event_pk_params_into(model, subject, theta, eta, scratch);
-            crate::ode::ode_predictions_event_driven(
+            crate::ode::predictions::event_driven_walk(
                 ode,
                 subject,
                 theta,
@@ -2572,6 +2634,8 @@ pub(crate) fn compute_predictions_with_tv_recycle_with_schedule(
                 &scratch.obs,
                 &scratch.pk_only,
                 &scratch.reset,
+                &pk_only_run_through(model, subject),
+                None,
             )
         } else if let Some(mr) = modified_release::mr_predictions(model, subject, theta, eta) {
             // Closed-form modified-release fast path (#860) for a static multi-route model
@@ -2768,6 +2832,65 @@ mod tests {
             first_record_with_same_pk_inputs(&model, records.iter().copied()),
             Some(vec![0, 0, 0, 3, 0, 5, 5, 7, 8, 9, 9, 11, 12, 12, 0, 3, 3])
         );
+    }
+
+    /// #2764: which `EVID=2` rows the ODE walks run through. Each row names the case it
+    /// pins; every `false` is a row whose inputs match its next record's, except the two
+    /// that differ (row 5) or have no next record (row 6), so dropping any one exclusion
+    /// flips exactly its row.
+    #[test]
+    fn an_evid2_row_is_run_through_only_when_the_next_record_reads_the_same_inputs() {
+        let model =
+            crate::parser::model_parser::parse_model_string(crate::test_models::ONE_CPT_IV_21)
+                .expect("parses");
+        let wt = |w: f64| covs(&[("WT", w), ("AGE", 40.0)]);
+        let mut s = Subject {
+            doses: vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(10.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            ],
+            dose_covariates: vec![wt(70.0), wt(95.0), wt(95.0)],
+            obs_times: vec![2.0, 7.0],
+            obs_covariates: vec![wt(70.0), wt(95.0)],
+            //               0    1    2    3    4    5    6     7
+            pk_only_times: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 11.0, 13.0],
+            pk_only_covariates: [70.0, 70.0, 80.0, 80.0, 80.0, 90.0, 95.0, 95.0].map(wt).to_vec(),
+            reset_times: vec![5.5],
+            ..Default::default()
+        };
+        // 3: a compartment on/off row changes the state.
+        s.cmt_toggles.push(crate::types::CmtToggle { pk_only: 3, state: 0, on: true });
+        // 6: the next record is an `ADDL`-implied dose.
+        s.doses[2].implied =
+            Some(crate::types::ImpliedDose { parent: 1, param_time: 10.0, gov_time: 10.0 });
+        // 0: next is row 1. 1: next is the co-timed observation, which sorts after it.
+        // 2: next is row 3. 4: a reset comes first. 5: the observation reads WT 95.
+        // 6: next is the implied dose. 7: no record follows.
+        assert_eq!(
+            pk_only_run_through(&model, &s),
+            [true, true, true, false, false, false, false, false]
+        );
+        // A row at the first record's time starts the clock and stays, even when the
+        // next record reads the same inputs.
+        let mut early = s.clone();
+        early.pk_only_times.insert(0, 0.0);
+        early.pk_only_covariates.insert(0, wt(70.0));
+        early.cmt_toggles[0].pk_only += 1;
+        early.doses[0].time = 0.5;
+        assert!(!pk_only_run_through(&model, &early)[0]);
+        early.doses[0].time = 0.0;
+        // The dose record at 0 sorts first, so the row is still at the start time.
+        assert!(!pk_only_run_through(&model, &early)[0]);
+        // The implied dose's exclusion is what holds row 6.
+        s.doses[2].implied = None;
+        assert!(pk_only_run_through(&model, &s)[6]);
+
+        // A model that shares nothing, or has IOV, runs through nothing.
+        let mut iov = model;
+        iov.n_kappa = 1;
+        assert!(pk_only_run_through(&iov, &s).is_empty());
+        assert!(pk_only_run_through(&cl_from_cr_model(), &s).is_empty());
     }
 
     /// The straddle: one program with and without its `TIME` read, on records whose
