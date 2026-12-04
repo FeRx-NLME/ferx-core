@@ -5358,8 +5358,10 @@ fn residual_correlation_partly_confounded_eta(
 /// The subject-level partition count both halves of the #2928 gate read: in how many
 /// subjects a `cs` line's blocks are the whole subject. `None` unless the line is `cs`, some
 /// eta is additive in `y`, and the error is homoscedastic within a subject — additive, not
-/// log-transformed, with no magnitude expression or `weight =` — since only then is the
-/// eta's covariance the same compound symmetry `cs` adds.
+/// log-transformed, with no magnitude expression or `weight =` — and shared by all subjects,
+/// with no `iiv_on_ruv` (which scales `cs`'s `ρσ²` by `exp(2η_ruv)` subject by subject and
+/// leaves `ω²` alone), since only then is the eta's covariance the same compound symmetry
+/// `cs` adds.
 ///
 /// Only the eta whose variance `params` estimates count, and only while ρ and σ are both
 /// estimated too: with any one of the three held, the diagonal `σ² + ω²` and the
@@ -5370,7 +5372,8 @@ fn subject_partition_match(
     let serial = model.residual_serial.as_ref()?;
     let homoscedastic = model.error_model == crate::types::ErrorModel::Additive
         && !model.log_transform
-        && model.ruv_magnitude.is_none();
+        && model.ruv_magnitude.is_none()
+        && model.residual_error_eta.is_none();
     let fixed = |flags: &[bool], i: usize| flags.get(i).copied().unwrap_or(false);
     let etas: Vec<String> = model
         .etas_additive_in_y

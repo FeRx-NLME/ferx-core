@@ -561,14 +561,19 @@ const PARTLY_CONFOUNDED_ETA: &str = "W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ET
 /// The compartment-free intercept-and-slope model of #2928 with `E0 = {e0}`, the error
 /// `DV ~ {error}` and `correlation {kind}(RHO) by ARM`.
 fn intercept_model(e0: &str, error: &str, kind: &str) -> CompiledModel {
-    let src = format!(
+    let src = intercept_src(e0, error, kind);
+    parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
+}
+
+/// The source [`intercept_model`] parses.
+fn intercept_src(e0: &str, error: &str, kind: &str) -> String {
+    format!(
         "[parameters]\n  theta TVE0(10.0, 0.1, 100.0)\n  theta TVSL(0.5, -10.0, 10.0)\n  \
          theta RHO(0.3, 0.0, 0.95)\n  omega ETA_E0 ~ 1.0\n  sigma ADD_ERR ~ 0.5 (sd)\n\
          [individual_parameters]\n  E0 = {e0}\n  SL = TVSL\n[structural_model]\n  \
          y = E0 + SL * TIME\n[error_model]\n  DV ~ {error}\n  correlation {kind}(RHO) by ARM\n\
          [fit_options]\n  method = focei\n"
-    );
-    parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
+    )
 }
 
 /// Errors and warnings of the #2928 gate on `pop`.
@@ -591,8 +596,9 @@ fn eta_gate_at(
 /// shifts every row of a subject alike under an additive error, are refused; each
 /// condition of the gate, flipped alone, lets the model through: `ar1` decays with the lag,
 /// a log-normal η and a proportional error give a covariance that varies with the
-/// prediction, a `weight =` one that varies with the row. Every sentence of the message is asserted.
-/// Dies under: `subject_partition_match`'s `Cs` test, each third of its homoscedastic test,
+/// prediction, a `weight =` one that varies with the row, and `iiv_on_ruv` scales `cs`'s
+/// share subject by subject while leaving ω² alone. Every sentence of the message is asserted.
+/// Dies under: `subject_partition_match`'s `Cs` test, each quarter of its homoscedastic test,
 /// or the `additive_etas` emptiness test dropped; the refusal raised for a partial match.
 #[test]
 fn cs_over_whole_subjects_next_to_an_additive_eta_is_refused() {
@@ -622,6 +628,12 @@ fn cs_over_whole_subjects_next_to_an_additive_eta_is_refused() {
         ("proportional", intercept_model("TVE0 + ETA_E0", "proportional(ADD_ERR)", "cs")),
         ("log-transformed", intercept_model("TVE0 + ETA_E0", "log_additive(ADD_ERR)", "cs")),
         ("weighted", intercept_model("TVE0 + ETA_E0", "additive(ADD_ERR) weight = 1 + TIME", "cs")),
+        ("iiv_on_ruv", {
+            let src =
+                intercept_src("TVE0 + ETA_E0", "additive(ADD_ERR)\n  iiv_on_ruv = ETA_RUV", "cs")
+                    .replace("  sigma ADD_ERR", "  omega ETA_RUV ~ 0.1\n  sigma ADD_ERR");
+            parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
+        }),
     ] {
         let (errs, warns) = eta_gate(&m, &pop);
         assert!(errs.is_empty() && warns.is_empty(), "{label}: {errs:#?} {warns:#?}");

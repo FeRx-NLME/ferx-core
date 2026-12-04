@@ -283,9 +283,11 @@ it.
   refused with `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA`, and blocks that are whole
   subjects in only some subjects warn with
   `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA`. "Additive" is read off the
-  model: every route from the η to `y` passes through `+` and `-` only, and none
-  through a state, an `if` condition or a conditional assignment. A log-normal η,
-  a proportional, combined, weighted or log-transformed error, an η that moves
+  model: every route from the η to `y` passes through `+`, `-`, and `*` or `/` by
+  a literal number only (`2 * ETA_E0` counts), and none through a state, an `if`
+  condition or a conditional assignment. A log-normal η, a proportional,
+  combined, weighted or log-transformed error, `iiv_on_ruv` (which rescales `cs`
+  subject by subject and not the η), an η that moves
   two `y[CMT=…]` readouts by different amounts, and `ar1`/`car1` are not refused:
   there the two covariances differ row by row. Nor is a model that holds ρ, σ or
   the η's ω (`FIX`): the other two are then identified.
