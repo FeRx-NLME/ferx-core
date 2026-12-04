@@ -2361,10 +2361,15 @@ fn flip_flop_transit_src(cl: f64, v: f64, mtt: f64, n: f64) -> String {
 /// (abscissa `1/(2·MAT·CV²)`): since #3258 transit has no flip-flop reroute, so the switch
 /// these tests pin is IG's.
 fn flip_flop_ig_model(cl: f64, v: f64, mat: f64, cv2: f64) -> CompiledModel {
+    flip_flop_ig_model_with(cl, v, mat, cv2, "")
+}
+
+/// [`flip_flop_ig_model`] with `extra` appended to its `[fit_options]`.
+fn flip_flop_ig_model_with(cl: f64, v: f64, mat: f64, cv2: f64, extra: &str) -> CompiledModel {
     let src = flip_flop_transit_src(cl, v, mat, cv2).replace(
         "pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)",
         "pk one_cpt_ig(cl=CL, v=V, mat=MTT, cv2=NTR)",
-    );
+    ) + extra;
     crate::parser::model_parser::parse_model_string(&src).expect("1-cpt IG model parses")
 }
 
@@ -2468,14 +2473,18 @@ fn inner_stall_enabled_at_straddles_the_flip_flop_abscissa() {
 /// -- which does not merely cost time, it *moves* the returned eta_hat to a worse point.
 ///
 /// #1519 measured it on a transit subject; since #3258 transit flip-flop is a closed form, so the
-/// fixture is the IG crossing fixture solved from a start already past the abscissa
-/// (`η_CL = 0.4`), where the objective is the twin's RK45 solve from iteration 0. Measured,
-/// `inner_tol = 1e-6`:
+/// fixture is the IG crossing fixture (`TVCL = 4.5`) solved from a start already past the
+/// abscissa (`η_CL = 0.4`), where the objective is the twin's RK45 solve from iteration 0. IG's
+/// `igd()` twin is non-stiff, so at default tolerance its noise never blocks `gnorm < tol` and the
+/// gate cannot be seen; the twin here runs at `ode_reltol = 1e-2`, which restores the noise
+/// floor the stall stop exists for. Measured, `inner_tol = 1e-6`:
 ///
 /// | | `used_fallback` | gradient L2 norm at the returned eta_hat |
 /// |---|---|---|
-/// | with the flip-flop-aware gate | MEASURE_FB | **MEASURE_G** |
-/// | gate reverted to `effective_for` | MEASURE_FB_MUT | **MEASURE_G_MUT** |
+/// | with the flip-flop-aware gate | `false` | **8.1e-3** |
+/// | gate blind to the reroute (`EvalRoute::at` keyed on `effective_for`) | `true` | **9.3e-2** |
+///
+/// so the norm bound is `2e-2`: 2.5x over the realised value, 4.6x under the mutation's.
 ///
 /// `used_fallback` is asserted because it names the mechanism; the norm because a future
 /// recovery that happened not to set that flag would still have to land somewhere sane.
@@ -2485,7 +2494,14 @@ fn inner_stall_enabled_at_straddles_the_flip_flop_abscissa() {
 /// too: an exact closed-form objective must still stop on `gnorm < tol`, not on a plateau.
 #[test]
 fn a_flip_flop_subject_stops_instead_of_falling_back_to_nelder_mead() {
-    let (flipped, subject) = ig_crossing_fixture(4.0);
+    let (_, subject) = ig_crossing_fixture(4.5);
+    let flipped = flip_flop_ig_model_with(
+        4.5,
+        110.0,
+        24.0,
+        0.5,
+        "  ode_reltol = 1e-2\n  ode_abstol = 1e-4\n",
+    );
     let gnorm_at = |m: &CompiledModel, p: &crate::types::ModelParameters, eta: &[f64]| -> f64 {
         let g = analytic_eta_nll_gradient(m, &subject, &p.theta, eta, &p.omega, &p.sigma.values)
             .expect("the analytic eta-gradient is in scope for a 1-cpt IG subject");
@@ -2515,7 +2531,7 @@ fn a_flip_flop_subject_stops_instead_of_falling_back_to_nelder_mead() {
     assert!(res.converged, "the stall stop must report a terminated solve");
     let flipped_gnorm = gnorm_at(&flipped, &flipped_params, res.eta.as_slice());
     assert!(
-        flipped_gnorm < 1.0,
+        flipped_gnorm < 2e-2,
         "the stall stop must return the BFGS descent point, not a Nelder-Mead excursion \
          (norm = {flipped_gnorm:e})"
     );
@@ -2540,7 +2556,10 @@ fn a_flip_flop_subject_stops_instead_of_falling_back_to_nelder_mead() {
 /// The crossing case, found in review of PR #1521: a solve that **starts in domain and
 /// enters the flip-flop regime partway through the search**. Since #3258 it is the IG crossing
 /// fixture ([`ig_crossing_fixture`]); the table below is #1521's transit measurement, and the
-/// IG one is MEASURE_X.
+/// IG one: returned `η_CL` 0.5446694 / 0.5600088, `used_fallback` `false` / `false` with the
+/// latched gate; with the gate blind to the reroute the `TVCL = 4` solve falls back (`true`),
+/// which is the kill. Against the forced-stall-on reference: 4.7e-5 (`TVCL = 4`, the two
+/// solves' different plateau stops) and 1.1e-9; the bound below is `1e-4`.
 ///
 /// The first cut of this fix read the reroute once, at the solve's start point, so a
 /// subject whose `eta` walks across the abscissa mid-search kept the exact `gnorm < tol`
@@ -2566,9 +2585,9 @@ fn a_flip_flop_subject_stops_instead_of_falling_back_to_nelder_mead() {
 /// model and theta, warm-started at `eta = [0.40, 0]` — already past the abscissa, asserted
 /// below — so its start-point gate is on from iteration 0 whatever the latch does.
 ///
-/// Realised max-abs agreement against that reference: **3.708e-7** (`TVCL = 4.0`) and
-/// **2.660e-6** (`TVCL = 4.5`). The bound is `1e-5`: 3.8x headroom over the worse of the
-/// two. The residual is the two solves' different start points, not the stall policy.
+/// Realised max-abs agreement against that reference (#1521, transit): **3.708e-7** and
+/// **2.660e-6**; on the IG fixture (#3258): 4.7e-5 and 1.1e-9, so the bound is `1e-4` (2x).
+/// The residual is the two solves' different start points, not the stall policy.
 #[test]
 fn a_solve_that_crosses_the_flip_flop_abscissa_mid_search_still_stalls() {
     // Already past the abscissa at every `TVCL` below, so the reference solve has the stall
@@ -2624,7 +2643,7 @@ fn a_solve_that_crosses_the_flip_flop_abscissa_mid_search_still_stalls() {
         });
         eprintln!("#3258 crossing TVCL = {tvcl}: {worst:e} from the forced-stall-on reference");
         assert!(
-            worst < 1e-5,
+            worst < 1e-4,
             "TVCL = {tvcl}: the crossing solve landed {worst:e} from the forced-stall-on \
              reference"
         );
