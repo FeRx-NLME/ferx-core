@@ -54,7 +54,22 @@ pub(super) const KICK_MAX_ITER: usize = 12;
 /// ([`CompiledModel::prediction_has_kink`]) or `inner_kick` (`kick`) asks for it everywhere. The
 /// one gate both primary solves (`find_ebe_solve`, `find_ebe_iov_seeded`) read.
 pub(super) fn kink_escape_allowed(model: &CompiledModel, analytic: bool, kick: bool) -> bool {
-    analytic && (kick || model.prediction_has_kink)
+    analytic && kink_suspected(model, kick)
+}
+
+/// Whether the inner objective may be kinked, so that a gradient that halves is not evidence of
+/// progress toward the minimum: a flagged kink on the prediction path, or `inner_kick` asking
+/// for every model to be treated as one. Read on its own by the gradient-verified ODE step
+/// (#3282), whatever the gradient route: an IOV subject with correlated residual rows takes the
+/// kernel's exact gradient outside the analytic route [`kink_escape_allowed`] reads, so it
+/// gets no escape but must not take verified steps across a kink either.
+///
+/// Why off where the escape runs (#3282, CI): the escape runs from the stall stop, which
+/// verified steps carry the solve past. Measured on Linux on the clipped readout of
+/// `tests/inner_kink_nonsmooth.rs`: with the steps on there, its one-iteration kicked fit
+/// ended at −4831.005 instead of −4835.241, above the unkicked one.
+pub(super) fn kink_suspected(model: &CompiledModel, kick: bool) -> bool {
+    kick || model.prediction_has_kink
 }
 
 /// The minimum-norm point of the convex hull of `gs` (Frank–Wolfe with an exact line search).

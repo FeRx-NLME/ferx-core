@@ -789,9 +789,13 @@ fn legacy_step(
     obj: &dyn Fn(&[f64]) -> f64, grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &[f64], d: &[f64],
     g: &[f64], n: usize, f0: f64,
 ) -> (f64, f64, Option<Vec<f64>>) {
-    match exact_step_verified_by_gradient(obj, None, grad, x, d, f0, g, None, false) {
-        Verdict::Verified(fc, gc) => (1.0, fc, Some(gc)),
-        Verdict::Rejected(g_full) => {
+    match exact_step_verified_by_gradient(obj, None, grad, x, d, f0, g, None, false, &|| false) {
+        Some(Verdict::Verified(fc, gc)) => (1.0, fc, Some(gc)),
+        verdict => {
+            let g_full = match verdict {
+                Some(Verdict::Rejected(g_full)) => g_full,
+                _ => None,
+            };
             let (alpha, f) = legacy_line_search(obj, x, d, g, n, f0);
             (alpha, f, if alpha == 1.0 { g_full } else { None })
         }
@@ -4572,33 +4576,49 @@ fn a_step_onto_an_ode_objective_has_its_pair_judged_as_ode() {
 /// | ODE at its noise floor (not improving) | 0 | noise-floor verified step, its gradient reused |
 /// | ODE, gradient still improving | 0 | ordinary line search, shorter step, nothing reused |
 /// | ODE at its noise floor | ¾ of the start's | converged at the floor |
+/// | ODE, exact gradient, still improving | 0 | gradient-verified step, its gradient reused |
+/// | ODE, exact gradient, at its noise floor | ¾ of the start's | converged at the floor, one gradient |
+/// | ODE, exact gradient here, FD at the end point | 0 | ordinary line search, shorter step |
 /// | exact, ascent direction | — | failed |
+///
+/// The exact-gradient ODE rows are #3282's: without them the improving row's shorter step is
+/// the one the warm re-solve took, and the floor row asks the gradient twice at one point.
 #[test]
 fn choose_step_takes_each_arm() {
     let lambda = 256.0;
     let x0 = 2f64.powi(-23);
     let g0 = [lambda * x0];
     let f0 = 10.0 + 0.5 * lambda * x0 * x0;
-    let grad = |x: &[f64]| vec![lambda * x[0]];
-    let run = |end: f64, d: f64, stall: bool, improving: bool| {
-        let obj = move |x: &[f64]| {
-            10.0 + 0.5 * lambda * x[0] * x[0] + if x[0] == end { 5e-11 } else { 0.0 }
+    let grads = std::cell::Cell::new(0usize);
+    let grad = |x: &[f64]| {
+        grads.set(grads.get() + 1);
+        vec![lambda * x[0]]
+    };
+    let run_with =
+        |end: f64, d: f64, stall: bool, exact_grad: &dyn Fn() -> bool, improving: bool| {
+            let obj = move |x: &[f64]| {
+                10.0 + 0.5 * lambda * x[0] * x[0] + if x[0] == end { 5e-11 } else { 0.0 }
+            };
+            let mut buf = [0.0];
+            grads.set(0);
+            choose_step(
+                &obj,
+                None,
+                &grad,
+                &[x0],
+                &[d],
+                &g0,
+                f0,
+                None,
+                stall,
+                exact_grad,
+                improving,
+                &mut buf,
+                false,
+            )
         };
-        let mut buf = [0.0];
-        choose_step(
-            &obj,
-            None,
-            &grad,
-            &[x0],
-            &[d],
-            &g0,
-            f0,
-            None,
-            stall,
-            improving,
-            &mut buf,
-            false,
-        )
+    let run = |end: f64, d: f64, stall: bool, improving: bool| {
+        run_with(end, d, stall, &|| false, improving)
     };
     let newton = -x0;
     match run(0.0, newton, false, false) {
@@ -4631,6 +4651,31 @@ fn choose_step_takes_each_arm() {
         matches!(run(0.75 * x0, short, true, false), StepChoice::ConvergedAtFloor),
         "ODE floor, ∇ not halved: converged at the floor"
     );
+    assert_eq!(grads.get(), 1, "ODE floor: the full step's gradient, once");
+    match run_with(0.0, newton, true, &|| true, true) {
+        StepChoice::Step { alpha, g_new, .. } => {
+            assert_eq!(alpha, 1.0, "ODE, exact gradient, improving: the verified full step");
+            assert_eq!(
+                g_new,
+                Some(vec![0.0]),
+                "ODE, exact gradient, improving: the end point's gradient is handed back"
+            );
+        }
+        _ => panic!("ODE, exact gradient, improving: the verified step must be taken"),
+    }
+    assert!(
+        matches!(run_with(0.75 * x0, short, true, &|| true, false), StepChoice::ConvergedAtFloor),
+        "ODE floor, exact gradient, ∇ not halved: converged at the floor"
+    );
+    assert_eq!(grads.get(), 1, "ODE floor, exact gradient: the full step's gradient, once");
+    // Provenance (#3282 review): exact at the start, finite differences at the end point (the
+    // first gradient this call takes). Not a verification: the line search's shorter step.
+    match run_with(0.0, newton, true, &|| grads.get() == 0, true) {
+        StepChoice::Step { alpha, .. } => {
+            assert!(alpha < 1.0, "ODE, FD at the end point: not verified, α = {alpha}");
+        }
+        _ => panic!("ODE, FD at the end point: the line search must take a step"),
+    }
     assert!(
         matches!(run(0.0, x0, false, false), StepChoice::Failed),
         "an ascent direction: failed"
@@ -5927,6 +5972,7 @@ fn inner_drivers_stop_on_repeated_exact_non_moves() {
                 None,
                 &never_stall,
                 false,
+                &|| false,
                 false,
             )
         } else {
@@ -5942,6 +5988,7 @@ fn inner_drivers_stop_on_repeated_exact_non_moves() {
                 None,
                 &never_stall,
                 false,
+                &|| false,
                 false,
             )
         };
@@ -5994,6 +6041,7 @@ fn inner_drivers_do_not_call_a_moving_gradient_stuck() {
                     None,
                     &never_stall,
                     false,
+                    &|| false,
                     false,
                 )
             } else {
@@ -6009,6 +6057,7 @@ fn inner_drivers_do_not_call_a_moving_gradient_stuck() {
                     None,
                     &never_stall,
                     false,
+                    &|| false,
                     false,
                 )
             };
@@ -6046,10 +6095,25 @@ fn inner_drivers_do_not_call_a_moving_iterate_stuck() {
                 None,
                 &never_stall,
                 false,
+                &|| false,
                 false,
             )
         } else {
-            lbfgs_run(&obj, None, &grad, &mut x, 2, 60, 1e-20, m, None, &never_stall, false, false)
+            lbfgs_run(
+                &obj,
+                None,
+                &grad,
+                &mut x,
+                2,
+                60,
+                1e-20,
+                m,
+                None,
+                &never_stall,
+                false,
+                &|| false,
+                false,
+            )
         };
         let name = if dense { "dense BFGS" } else { "L-BFGS" };
         assert_ne!(exit, InnerExit::Stuck, "{name}: the iterate moved to {x:?}");
@@ -6084,10 +6148,25 @@ fn inner_drivers_do_not_call_a_cumulative_drift_stuck() {
                 None,
                 &never_stall,
                 false,
+                &|| false,
                 false,
             )
         } else {
-            lbfgs_run(&obj, None, &grad, &mut x, 2, 30, 1e-20, m, None, &never_stall, false, false)
+            lbfgs_run(
+                &obj,
+                None,
+                &grad,
+                &mut x,
+                2,
+                30,
+                1e-20,
+                m,
+                None,
+                &never_stall,
+                false,
+                &|| false,
+                false,
+            )
         };
         let name = if dense { "dense BFGS" } else { "L-BFGS" };
         assert_ne!(exit, InnerExit::Stuck, "{name}: the iterate drifted to {x:?}");
