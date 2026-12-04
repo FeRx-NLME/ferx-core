@@ -2854,7 +2854,9 @@ pub enum ferx_core::types::DerivedKind
 pub ferx_core::types::DerivedKind::Aggregate
 pub ferx_core::types::DerivedKind::Aggregate::filter: core::option::Option<ferx_core::DerivedFilterFn>
 pub ferx_core::types::DerivedKind::Aggregate::func: ferx_core::AggFunction
+pub ferx_core::types::DerivedKind::Aggregate::step: core::option::Option<f64>
 pub ferx_core::types::DerivedKind::Aggregate::value: ferx_core::DerivedEvalFn
+pub ferx_core::types::DerivedKind::Aggregate::window: core::option::Option<ferx_core::IntegralWindow>
 pub ferx_core::types::DerivedKind::Integral
 pub ferx_core::types::DerivedKind::Integral::condition: core::option::Option<ferx_core::DerivedFilterFn>
 pub ferx_core::types::DerivedKind::Integral::data_based: bool
@@ -3494,6 +3496,7 @@ pub ferx_core::types::DerivedContext::tafd: f64
 pub ferx_core::types::DerivedContext::theta: &'a [f64]
 pub ferx_core::types::DerivedContext::time: f64
 pub struct ferx_core::types::DerivedExprSpec
+pub ferx_core::types::DerivedExprSpec::dense_prediction: bool
 pub ferx_core::types::DerivedExprSpec::kind: ferx_core::DerivedKind
 pub ferx_core::types::DerivedExprSpec::name: alloc::string::String
 pub ferx_core::types::DerivedExprSpec::uses_compartments: bool
@@ -4451,7 +4454,9 @@ pub enum ferx_core::DerivedKind
 pub ferx_core::DerivedKind::Aggregate
 pub ferx_core::DerivedKind::Aggregate::filter: core::option::Option<ferx_core::DerivedFilterFn>
 pub ferx_core::DerivedKind::Aggregate::func: ferx_core::AggFunction
+pub ferx_core::DerivedKind::Aggregate::step: core::option::Option<f64>
 pub ferx_core::DerivedKind::Aggregate::value: ferx_core::DerivedEvalFn
+pub ferx_core::DerivedKind::Aggregate::window: core::option::Option<ferx_core::IntegralWindow>
 pub ferx_core::DerivedKind::Integral
 pub ferx_core::DerivedKind::Integral::condition: core::option::Option<ferx_core::DerivedFilterFn>
 pub ferx_core::DerivedKind::Integral::data_based: bool
@@ -5355,6 +5360,7 @@ pub ferx_core::DerivedContext::tafd: f64
 pub ferx_core::DerivedContext::theta: &'a [f64]
 pub ferx_core::DerivedContext::time: f64
 pub struct ferx_core::DerivedExprSpec
+pub ferx_core::DerivedExprSpec::dense_prediction: bool
 pub ferx_core::DerivedExprSpec::kind: ferx_core::DerivedKind
 pub ferx_core::DerivedExprSpec::name: alloc::string::String
 pub ferx_core::DerivedExprSpec::uses_compartments: bool

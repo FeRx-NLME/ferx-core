@@ -112,6 +112,7 @@ fn derived_per_row_time_is_raw_clock() {
         name: "T".into(),
         kind: DerivedKind::PerRow { eval: Box::new(|ctx: &DerivedContext| ctx.time) },
         uses_compartments: false,
+        dense_prediction: false,
     }];
     let model = minimal_model(derived_exprs);
     let subject = two_session_subject();
@@ -152,8 +153,11 @@ fn derived_aggregate_tmax_returns_raw_time() {
             func: AggFunction::Tmax,
             value: Box::new(|ctx: &DerivedContext| ctx.ipred),
             filter: None,
+            step: None,
+            window: None,
         },
         uses_compartments: false,
+        dense_prediction: false,
     }];
     let model = minimal_model(derived_exprs);
     let subject = two_session_subject();
@@ -198,6 +202,7 @@ fn derived_integral_obs_per_session_explicit_window() {
             step: IntegralStep::ObsTimes,
         },
         uses_compartments: false,
+        dense_prediction: false,
     }];
     let model = minimal_model(derived_exprs);
     let subject = two_session_subject();
@@ -246,6 +251,7 @@ fn derived_integral_periodic_uses_raw_clock() {
             step: IntegralStep::ObsTimes,
         },
         uses_compartments: false,
+        dense_prediction: false,
     }];
     let model = minimal_model(derived_exprs);
     let subject = two_session_subject();
@@ -284,6 +290,7 @@ fn derived_integral_single_session_unchanged() {
             step: IntegralStep::ObsTimes,
         },
         uses_compartments: false,
+        dense_prediction: false,
     }];
     let model = minimal_model(derived_exprs);
     let subject = Subject {

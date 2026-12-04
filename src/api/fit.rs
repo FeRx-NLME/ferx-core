@@ -3135,6 +3135,9 @@ fn fit_inner(
     // `rebuild_warnings_structured` prefers these over re-classifying the string.
     let mut native_warnings: Vec<WarningEntry> = Vec::new();
 
+    // A `[derived]` IPRED/PRED read on a dense model grid (#3423) for a subject whose
+    // prediction engine has no readouts: NaN, said once.
+    warnings.extend(crate::pk::readouts::dense_unsupported_warning(model, &all_records.subjects));
     // Warn when [derived] expressions that reference compartments[i] will
     // silently evaluate to NaN due to unsupported model/subject configurations.
     // Gate on `uses_compartments` so that a `[derived]` block with only IPRED/DV

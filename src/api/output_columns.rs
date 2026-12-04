@@ -78,6 +78,89 @@ pub(crate) fn trapezoid(points: &[(f64, f64)]) -> f64 {
     auc
 }
 
+/// One dense readout's `[derived]` context: its governing record's covariates, full
+/// `[η | κ]` and individual parameters (#3423).
+struct GridRecord<'s> {
+    cov: &'s HashMap<String, f64>,
+    eta: Vec<f64>,
+    indiv: HashMap<String, f64>,
+}
+
+/// The model's IPRED and PRED at `readouts`, and each readout's governing-record context
+/// (`recs[at[k]]`) (#3423). The predictions come from `pk::readouts::individual_predictions_at`
+/// — IPRED at the subject's `η̂` and κ̂, PRED at `η = κ = 0`, as the sdtab's — and are `NaN`
+/// where that engine has no readouts, or when `with_predictions` is false (the expression
+/// reads neither).
+struct DenseGrid<'s> {
+    /// The expression reads a prediction this subject's engine cannot give between records:
+    /// the column is `NaN` (a `max` must not fold the `NaN`s away to `-inf`).
+    unsupported: bool,
+    ipred: Vec<f64>,
+    pred: Vec<f64>,
+    at: Vec<usize>,
+    recs: Vec<GridRecord<'s>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dense_grid<'s>(
+    model: &CompiledModel, subject: &'s Subject, theta: &[f64], eta_hat: &[f64],
+    kappas: &[DVector<f64>], combined_for: &dyn Fn(u32) -> Vec<f64>, mix_class: Option<usize>,
+    readouts: &[crate::pk::readouts::Readout], with_predictions: bool,
+) -> DenseGrid<'s> {
+    use crate::pk::readouts::{governing_records, individual_predictions_at, record_inputs};
+    let nan = || vec![f64::NAN; readouts.len()];
+    let unsupported =
+        with_predictions && crate::pk::readouts::dense_support(model, subject).is_err();
+    let (ipred, pred) = if with_predictions && !unsupported {
+        let rows: Vec<&[f64]> = kappas.iter().map(|k| k.as_slice()).collect();
+        let zero = vec![0.0_f64; model.n_eta + model.n_kappa];
+        let no_kappa: &[&[f64]] = &[];
+        (
+            individual_predictions_at(model, subject, theta, eta_hat, &rows, readouts)
+                .unwrap_or_else(|_| nan()),
+            individual_predictions_at(model, subject, theta, &zero, no_kappa, readouts)
+                .unwrap_or_else(|_| nan()),
+        )
+    } else {
+        (nan(), nan())
+    };
+    let mut recs: Vec<GridRecord<'s>> = Vec::new();
+    let mut at = Vec::with_capacity(readouts.len());
+    let mut last = None;
+    for rec in governing_records(subject, readouts).unwrap_or_default() {
+        if last != Some(rec) {
+            let (cov, occ, t) = record_inputs(subject, rec);
+            let eta = combined_for(occ);
+            let indiv = model.indiv_param_value_map(theta, &eta, cov, t, mix_class);
+            recs.push(GridRecord { cov, eta, indiv });
+            last = Some(rec);
+        }
+        at.push(recs.len() - 1);
+    }
+    DenseGrid { unsupported, ipred, pred, at, recs }
+}
+
+/// Readouts for a dense aggregate (#3423) over `[lo, hi]` of session `s`: the grid
+/// `lo + k·step`, joined with the session's observation times. A right-open window `[lo, hi)`
+/// adds the left limit at `hi` (`Before`): the trough before a dose at the window's edge is
+/// this window's, the next dose's peak the next window's.
+fn aggregate_readouts(
+    lo: f64, hi: f64, step: f64, right_open: bool, obs_times: impl Iterator<Item = f64>,
+) -> Vec<crate::pk::readouts::Readout> {
+    use crate::pk::readouts::Readout;
+    let inside = |t: f64| t >= lo && if right_open { t < hi } else { t <= hi };
+    let n = ((hi - lo) / step + 1e-9).floor() as usize;
+    let mut rs: Vec<Readout> =
+        (0..=n).map(|k| lo + k as f64 * step).filter(|&t| inside(t)).map(Readout::after).collect();
+    rs.extend(obs_times.filter(|&t| inside(t)).map(Readout::after));
+    if right_open {
+        rs.push(Readout::before(hi));
+    }
+    rs.sort_by(|a, b| a.time.total_cmp(&b.time).then(a.side.cmp(&b.side)));
+    rs.dedup();
+    rs
+}
+
 /// Compute all [derived] and [output] columns post-fit, storing results in
 /// each SubjectResult's `extra_columns` field.
 /// `mixest` (#985) is the fitted per-subject mixture class (0-based); `None` for
@@ -259,6 +342,28 @@ pub(crate) fn compute_extra_output_columns(
             }
         }
 
+        // Translate a raw-clock [from_raw, to_raw] window into the shifted
+        // internal clock for session `s`, clamped so the grid never escapes
+        // the session's boundaries.  Returns None when the window lies
+        // entirely outside the session (grid should yield NaN).
+        //
+        // Clamping is only a no-op for the common crossover case where the
+        // EVID=4 reset occurs at raw TIME=0 (so from_raw+shift == reset).
+        // For resets at raw TIME>0 the lower clamp prevents the grid from
+        // starting before the session, and the upper clamp prevents it from
+        // crossing into the next session.
+        let session_grid_window = |s: usize, from_raw: f64, to_raw: f64| -> Option<(f64, f64)> {
+            let reset_start = if s == 0 { f64::NEG_INFINITY } else { subject.reset_times[s - 1] };
+            let reset_end = subject.reset_times.get(s).copied().unwrap_or(f64::INFINITY);
+            let from_sh = (from_raw + session_shift[s]).max(reset_start);
+            let to_sh = (to_raw + session_shift[s]).min(reset_end);
+            if from_sh < to_sh {
+                Some((from_sh, to_sh))
+            } else {
+                None
+            }
+        };
+
         // [output] columns: covariates + indiv params not already in derived
         for col_name in output_echo_columns(model) {
             let mut col_vals = Vec::with_capacity(n_obs);
@@ -303,6 +408,45 @@ pub(crate) fn compute_extra_output_columns(
         let mut prev_derived_vecs: HashMap<String, Vec<f64>> = HashMap::new();
 
         for spec in &model.derived_exprs {
+            // Session-restricted LOCF of the earlier `[derived]` columns at grid time `t`.
+            let grid_prev_at = |t: f64, s: usize| -> HashMap<String, f64> {
+                prev_derived_vecs
+                    .iter()
+                    .map(|(name, vals)| {
+                        let val = session_obs[s]
+                            .iter()
+                            .map(|&j| (subject.obs_times[j], vals[j]))
+                            .filter(|&(obs_t, _)| obs_t <= t + 1e-12)
+                            .last()
+                            .map(|(_, v)| v)
+                            .or_else(|| session_obs[s].first().map(|&j| vals[j]))
+                            .unwrap_or(f64::NAN);
+                        (name.clone(), val)
+                    })
+                    .collect()
+            };
+            // TAFD and TAD at grid time `t`, by the per-observation columns' rules.
+            let grid_tafd_tad = |t: f64| -> (f64, f64) {
+                let fd = subject.occasion_first_dose_time(t);
+                let tafd = if fd.is_finite() { t - fd } else { f64::NAN };
+                // Same per-dose-lag TAD as the per-observation column (shared `tad_at_time`),
+                // so a `[derived]` grid value over TAD agrees with the `sdtab` TAD column
+                // under IOV/TV-cov lag.
+                (tafd, tad_at_time(subject, t, &dose_lagtimes))
+            };
+            let dense_at = |rs: &[crate::pk::readouts::Readout]| {
+                dense_grid(
+                    model,
+                    subject,
+                    theta,
+                    eta_hat,
+                    subj_kappas,
+                    &combined_for,
+                    mix_class,
+                    rs,
+                    spec.dense_prediction,
+                )
+            };
             let col_vals: Vec<f64> = match &spec.kind {
                 DerivedKind::PerRow { eval } => (0..n_obs)
                     .map(|j| {
@@ -327,9 +471,32 @@ pub(crate) fn compute_extra_output_columns(
                     })
                     .collect(),
 
-                DerivedKind::Aggregate { func, value, filter } => {
-                    let mut qualifying: Vec<(usize, f64)> = Vec::new();
-                    for j in 0..n_obs {
+                DerivedKind::Aggregate { func, value, filter, step, window } => {
+                    // The aggregate of `(time on the user's clock, value)` points.
+                    let reduce = |pts: &[(f64, f64)]| -> f64 {
+                        if pts.is_empty() {
+                            return f64::NAN;
+                        }
+                        match func {
+                            AggFunction::Max => {
+                                pts.iter().map(|(_, v)| *v).fold(f64::NEG_INFINITY, f64::max)
+                            }
+                            AggFunction::Min => {
+                                pts.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min)
+                            }
+                            // Time of maximum value, on the dataset TIME clock so the sdtab
+                            // column reflects the user's clock.
+                            AggFunction::Tmax => pts
+                                .iter()
+                                .max_by(|(_, a), (_, b)| {
+                                    a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .map(|(t, _)| *t)
+                                .unwrap_or(f64::NAN),
+                        }
+                    };
+                    // Observation row `j`, when it passes the filter.
+                    let obs_point = |j: usize| -> Option<(f64, f64)> {
                         let row_prev: HashMap<String, f64> =
                             prev_derived_vecs.iter().map(|(k, v)| (k.clone(), v[j])).collect();
                         let ctx = DerivedContext {
@@ -348,34 +515,129 @@ pub(crate) fn compute_extra_output_columns(
                             compartment_names: model_cmt_names,
                         };
                         let include = filter.as_ref().map_or(true, |f| f(&ctx));
-                        if include {
-                            qualifying.push((j, value(&ctx)));
+                        include.then(|| (raw_time_of(j), value(&ctx)))
+                    };
+                    // The dense aggregate (#3423) over session `s`'s readouts `rs`.
+                    let dense_value = |rs: &[crate::pk::readouts::Readout], s: usize| -> f64 {
+                        let dg = dense_at(rs);
+                        if dg.unsupported {
+                            return f64::NAN;
                         }
-                    }
-                    let scalar = if qualifying.is_empty() {
-                        f64::NAN
-                    } else {
-                        match func {
-                            AggFunction::Max => {
-                                qualifying.iter().map(|(_, v)| *v).fold(f64::NEG_INFINITY, f64::max)
-                            }
-                            AggFunction::Min => {
-                                qualifying.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min)
-                            }
-                            AggFunction::Tmax => {
-                                // Time of maximum value; raw_time_of returns dataset
-                                // TIME so the sdtab column reflects the user's clock.
-                                qualifying
+                        let pts: Vec<(f64, f64)> = rs
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(k, r)| {
+                                let rec = &dg.recs[dg.at[k]];
+                                let (tafd, tad) = grid_tafd_tad(r.time);
+                                let prev = grid_prev_at(r.time, s);
+                                let t_raw = r.time - session_shift[s];
+                                let ctx = DerivedContext {
+                                    theta,
+                                    eta: &rec.eta,
+                                    indiv_params: &rec.indiv,
+                                    covariates: rec.cov,
+                                    ipred: dg.ipred[k],
+                                    pred: dg.pred[k],
+                                    dv: f64::NAN,
+                                    time: t_raw,
+                                    tafd,
+                                    tad,
+                                    prev_derived: &prev,
+                                    // Dense compartment states are a follow-up (#3423 §6).
+                                    compartments: &[],
+                                    compartment_names: model_cmt_names,
+                                };
+                                let include = filter.as_ref().map_or(true, |f| f(&ctx));
+                                include.then(|| (t_raw, value(&ctx)))
+                            })
+                            .collect();
+                        reduce(&pts)
+                    };
+                    let session_obs_times =
+                        |s: usize| session_obs[s].iter().map(|&j| subject.obs_times[j]);
+                    // The aggregate over the window `[from_raw, to_raw)` of session `s`.
+                    let window_value = |s: usize, from_raw: f64, to_raw: f64| -> f64 {
+                        match step {
+                            Some(st) => match session_grid_window(s, from_raw, to_raw) {
+                                Some((fs, ts)) => dense_value(
+                                    &aggregate_readouts(fs, ts, *st, true, session_obs_times(s)),
+                                    s,
+                                ),
+                                None => f64::NAN,
+                            },
+                            None => {
+                                let pts: Vec<(f64, f64)> = session_obs[s]
                                     .iter()
-                                    .max_by(|(_, a), (_, b)| {
-                                        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                                    .filter(|&&j| {
+                                        let t = raw_time_of(j);
+                                        t >= from_raw - 1e-12 && t < to_raw - 1e-12
                                     })
-                                    .map(|(j, _)| raw_time_of(*j))
-                                    .unwrap_or(f64::NAN)
+                                    .filter_map(|&j| obs_point(j))
+                                    .collect();
+                                reduce(&pts)
                             }
                         }
                     };
-                    vec![scalar; n_obs]
+                    match (window, step) {
+                        (None, None) => {
+                            let pts: Vec<(f64, f64)> = (0..n_obs).filter_map(obs_point).collect();
+                            vec![reduce(&pts); n_obs]
+                        }
+                        (None, Some(st)) => {
+                            // Over each session's span: its first dose or observation to its
+                            // last observation.
+                            let mut result = vec![f64::NAN; n_obs];
+                            for (s, js) in session_obs.iter().enumerate() {
+                                let (Some(&first), Some(&last)) = (js.first(), js.last()) else {
+                                    continue;
+                                };
+                                let start = if s == 0 {
+                                    f64::NEG_INFINITY
+                                } else {
+                                    subject.reset_times[s - 1]
+                                };
+                                let hi = subject.obs_times[last];
+                                let lo = subject
+                                    .doses
+                                    .iter()
+                                    .map(|d| d.time)
+                                    .filter(|&t| t >= start && t <= hi)
+                                    .fold(subject.obs_times[first], f64::min);
+                                let val = dense_value(
+                                    &aggregate_readouts(lo, hi, *st, false, session_obs_times(s)),
+                                    s,
+                                );
+                                for &j in js {
+                                    result[j] = val;
+                                }
+                            }
+                            result
+                        }
+                        (Some(IntegralWindow::Explicit { from, to }), _) => {
+                            let mut result = vec![f64::NAN; n_obs];
+                            for (s, js) in session_obs.iter().enumerate() {
+                                let val = window_value(s, *from, *to);
+                                for &j in js {
+                                    result[j] = val;
+                                }
+                            }
+                            result
+                        }
+                        (Some(IntegralWindow::Periodic { period, anchor }), _) => {
+                            // One value per window; rows sharing a window share the evaluation.
+                            let mut memo: HashMap<(usize, u64), f64> = HashMap::new();
+                            (0..n_obs)
+                                .map(|j| {
+                                    let n_periods = ((raw_time_of(j) - anchor) / period).floor();
+                                    let from_raw = anchor + n_periods * period;
+                                    let s = obs_session[j];
+                                    *memo.entry((s, from_raw.to_bits())).or_insert_with(|| {
+                                        window_value(s, from_raw, from_raw + period)
+                                    })
+                                })
+                                .collect()
+                        }
+                    }
                 }
 
                 DerivedKind::Integral {
@@ -468,16 +730,6 @@ pub(crate) fn compute_extra_output_columns(
                             })
                             .collect()
                     };
-                    let session_grid_indiv: Vec<HashMap<String, f64>> = if use_obs {
-                        vec![]
-                    } else {
-                        session_obs
-                            .iter()
-                            .map(|g| {
-                                g.first().map(|&j| per_obs_indiv[j].clone()).unwrap_or_default()
-                            })
-                            .collect()
-                    };
 
                     // Fine-grid trapezoidal integral for session `session_idx`.
                     // `from` / `to` must be in the shifted internal clock (raw + shift,
@@ -488,7 +740,6 @@ pub(crate) fn compute_extra_output_columns(
                     // expressions referencing TIME see the internal clock, not raw TIME.
                     let eval_integral_grid = |from: f64, to: f64, session_idx: usize| -> f64 {
                         let grid_cov = session_grid_cov[session_idx];
-                        let indiv_s = &session_grid_indiv[session_idx];
                         let grid_eta_full = session_grid_eta_full[session_idx];
                         let n_steps = match step {
                             IntegralStep::Fixed(s) => {
@@ -500,6 +751,13 @@ pub(crate) fn compute_extra_output_columns(
                         let dt = (to - from) / (n_steps - 1) as f64;
                         let grid_times: Vec<f64> =
                             (0..n_steps).map(|k| from + k as f64 * dt).collect();
+                        // The model's IPRED/PRED at each grid point and its governing record's
+                        // context (#3423) — not the nearest observation's.
+                        let readouts: Vec<crate::pk::readouts::Readout> = grid_times
+                            .iter()
+                            .map(|&t| crate::pk::readouts::Readout::after(t))
+                            .collect();
+                        let dg = dense_at(&readouts);
 
                         // Pre-compute per-grid-point compartment states when the integrand
                         // references compartments[i] or named state variables. For ODE models
@@ -671,48 +929,9 @@ pub(crate) fn compute_extra_output_columns(
                             .iter()
                             .enumerate()
                             .filter_map(|(k, &t)| {
-                                let tafd_k = {
-                                    let fd = subject.occasion_first_dose_time(t);
-                                    if fd.is_finite() {
-                                        t - fd
-                                    } else {
-                                        f64::NAN
-                                    }
-                                };
-                                // Same per-dose-lag TAD as the per-observation column
-                                // (shared `tad_at_time`), so a `[derived]` integral over
-                                // TAD agrees with the `sdtab` TAD column under IOV/TV-cov
-                                // lag — not the old session-representative scalar lag.
-                                let tad_k = tad_at_time(subject, t, &dose_lagtimes);
-                                // Nearest IPRED from this session's observations only.
-                                let nearest_ipred = session_obs[session_idx]
-                                    .iter()
-                                    .map(|&j| (subject.obs_times[j], sr.ipred[j]))
-                                    .min_by(|&(ta, _), &(tb, _)| {
-                                        (ta - t)
-                                            .abs()
-                                            .partial_cmp(&(tb - t).abs())
-                                            .unwrap_or(std::cmp::Ordering::Equal)
-                                    })
-                                    .map(|(_, ip)| ip)
-                                    .unwrap_or(f64::NAN);
-                                // Session-restricted LOCF for prev_derived.
-                                let grid_prev_t: HashMap<String, f64> = prev_derived_vecs
-                                    .iter()
-                                    .map(|(name, vals)| {
-                                        let val = session_obs[session_idx]
-                                            .iter()
-                                            .map(|&j| (subject.obs_times[j], vals[j]))
-                                            .filter(|&(obs_t, _)| obs_t <= t + 1e-12)
-                                            .last()
-                                            .map(|(_, v)| v)
-                                            .or_else(|| {
-                                                session_obs[session_idx].first().map(|&j| vals[j])
-                                            })
-                                            .unwrap_or(f64::NAN);
-                                        (name.clone(), val)
-                                    })
-                                    .collect();
+                                let (tafd_k, tad_k) = grid_tafd_tad(t);
+                                let grid_prev_t = grid_prev_at(t, session_idx);
+                                let rec = &dg.recs[dg.at[k]];
                                 let grid_cmts: &[f64] = if *uses_compartments {
                                     grid_cmt_states.get(k).map(|v| v.as_slice()).unwrap_or(&[])
                                 } else {
@@ -720,11 +939,11 @@ pub(crate) fn compute_extra_output_columns(
                                 };
                                 let ctx = DerivedContext {
                                     theta,
-                                    eta: grid_eta_full,
-                                    indiv_params: indiv_s,
-                                    covariates: grid_cov,
-                                    ipred: nearest_ipred,
-                                    pred: nearest_ipred,
+                                    eta: &rec.eta,
+                                    indiv_params: &rec.indiv,
+                                    covariates: rec.cov,
+                                    ipred: dg.ipred[k],
+                                    pred: dg.pred[k],
                                     dv: f64::NAN,
                                     time: t,
                                     tafd: tafd_k,
@@ -741,31 +960,6 @@ pub(crate) fn compute_extra_output_columns(
                             .collect();
                         trapezoid(&pts)
                     };
-
-                    // Translate a raw-clock [from_raw, to_raw] window into the shifted
-                    // internal clock for session `s`, clamped so the grid never escapes
-                    // the session's boundaries.  Returns None when the window lies
-                    // entirely outside the session (grid should yield NaN).
-                    //
-                    // Clamping is only a no-op for the common crossover case where the
-                    // EVID=4 reset occurs at raw TIME=0 (so from_raw+shift == reset).
-                    // For resets at raw TIME>0 the lower clamp prevents the grid from
-                    // starting before the session, and the upper clamp prevents it from
-                    // crossing into the next session.
-                    let session_grid_window =
-                        |s: usize, from_raw: f64, to_raw: f64| -> Option<(f64, f64)> {
-                            let reset_start =
-                                if s == 0 { f64::NEG_INFINITY } else { subject.reset_times[s - 1] };
-                            let reset_end =
-                                subject.reset_times.get(s).copied().unwrap_or(f64::INFINITY);
-                            let from_sh = (from_raw + session_shift[s]).max(reset_start);
-                            let to_sh = (to_raw + session_shift[s]).min(reset_end);
-                            if from_sh < to_sh {
-                                Some((from_sh, to_sh))
-                            } else {
-                                None
-                            }
-                        };
 
                     match window {
                         IntegralWindow::Explicit { from, to } => {
@@ -798,6 +992,9 @@ pub(crate) fn compute_extra_output_columns(
                             // raw-clock period containing obs j.  Session restriction
                             // prevents Session 1 and Session 2 observations at the same
                             // raw TIME from contaminating each other's AUC.
+                            // Rows sharing a window share its evaluation (a grid window walks
+                            // the subject once, #3423).
+                            let mut memo: HashMap<(usize, u64), f64> = HashMap::new();
                             (0..n_obs)
                                 .map(|j| {
                                     let t_raw = raw_time_of(j);
@@ -805,14 +1002,16 @@ pub(crate) fn compute_extra_output_columns(
                                     let from_raw = anchor + n_periods * period;
                                     let to_raw = from_raw + period;
                                     let s = obs_session[j];
-                                    if use_obs {
-                                        eval_integral_obs_for(&session_obs[s], from_raw, to_raw)
-                                    } else {
-                                        match session_grid_window(s, from_raw, to_raw) {
-                                            Some((fs, ts)) => eval_integral_grid(fs, ts, s),
-                                            None => f64::NAN,
+                                    *memo.entry((s, from_raw.to_bits())).or_insert_with(|| {
+                                        if use_obs {
+                                            eval_integral_obs_for(&session_obs[s], from_raw, to_raw)
+                                        } else {
+                                            match session_grid_window(s, from_raw, to_raw) {
+                                                Some((fs, ts)) => eval_integral_grid(fs, ts, s),
+                                                None => f64::NAN,
+                                            }
                                         }
-                                    }
+                                    })
                                 })
                                 .collect()
                         }

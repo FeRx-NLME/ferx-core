@@ -225,13 +225,11 @@ pub(crate) fn first_record(subject: &Subject, n_doses: usize) -> Option<FirstRec
 /// not listed: as in the event walk, the segment ending at one is overwritten by its re-seed,
 /// which reads the reset row directly. Generic over the snapshot so the `f64` pass and the dual
 /// walk resolve governance by this one rule.
-#[cfg(feature = "survival")]
 pub(crate) struct GoverningRecords<S> {
     times: Vec<f64>,
     snaps: Vec<S>,
 }
 
-#[cfg(feature = "survival")]
 impl<S> GoverningRecords<S> {
     /// The subject's records, `snapshot` taking each one's. `None` for a subject with none.
     pub(crate) fn new(
@@ -258,6 +256,7 @@ impl<S> GoverningRecords<S> {
     }
 
     /// The record times, ascending.
+    #[cfg(feature = "survival")]
     pub(crate) fn times(&self) -> &[f64] {
         &self.times
     }
@@ -267,6 +266,19 @@ impl<S> GoverningRecords<S> {
     pub(crate) fn at(&self, t: f64) -> &S {
         let i = self.times.partition_point(|&r| r < t).min(self.snaps.len() - 1);
         &self.snaps[i]
+    }
+
+    /// The snapshot a read just **after** every record at `t` sees: the last record at `t`
+    /// when there is one (an observation there reads its own row), else [`Self::at`]. A dense
+    /// readout on its `After` side (#3423) takes this, so its value at an observation time is
+    /// that observation's.
+    pub(crate) fn at_after(&self, t: f64) -> &S {
+        let i = self.times.partition_point(|&r| r <= t);
+        if i > 0 && self.times[i - 1] == t {
+            &self.snaps[i - 1]
+        } else {
+            self.at(t)
+        }
     }
 }
 

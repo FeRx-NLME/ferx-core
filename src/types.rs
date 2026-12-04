@@ -7181,14 +7181,26 @@ pub struct DerivedExprSpec {
     /// named ODE state variable.  Used to gate `W_DERIVED_CMT_*` warnings so
     /// they fire only when compartment states are actually requested.
     pub uses_compartments: bool,
+    /// True when the expression reads `IPRED` or `PRED` on a dense model grid (an `integral`
+    /// that is not on the observation times, or an aggregate with `step=`, #3423). Gates
+    /// `W_DERIVED_DENSE_UNSUPPORTED` so it fires only where such a read is requested.
+    pub dense_prediction: bool,
 }
 
 pub enum DerivedKind {
     /// Evaluated independently at each observation row.
     PerRow { eval: DerivedEvalFn },
-    /// Reduction over observation rows (max/min/tmax), optionally filtered.
-    /// The scalar is repeated for all rows of the subject.
-    Aggregate { func: AggFunction, value: DerivedEvalFn, filter: Option<DerivedFilterFn> },
+    /// Reduction (max/min/tmax), optionally filtered: over the observation rows, or with
+    /// `step` over a model grid of that step joined with the observation times (#3423).
+    /// Without `window` the scalar is repeated for all rows of the subject; with it each row
+    /// gets its window's value, a window being `[from, to)` plus the left limit at `to`.
+    Aggregate {
+        func: AggFunction,
+        value: DerivedEvalFn,
+        filter: Option<DerivedFilterFn>,
+        step: Option<f64>,
+        window: Option<IntegralWindow>,
+    },
     /// Numeric integration over a time window.
     Integral {
         integrand: DerivedEvalFn,
