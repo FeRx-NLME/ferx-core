@@ -325,8 +325,8 @@ fn iiv_on_ruv_after_an_if_else_with_independent_sigmas_parses() {
 fn additive_etas(indiv: &str, y: &str) -> Vec<String> {
     let src = format!(
         "[parameters]\n  theta TVE0(10.0, 0.1, 100.0)\n  theta TVSL(0.5, -10.0, 10.0)\n  \
-         theta RHO(0.3, 0.0, 0.95)\n  omega ETA_E0 ~ 1.0\n  omega ETA_SL ~ 0.1\n  \
-         sigma ADD_ERR ~ 0.5 (sd)\n[individual_parameters]\n{indiv}\n[structural_model]\n  \
+         theta RHO(0.3, 0.0, 0.95)\n  theta NEG(-1.0, -2.0, -0.5)\n  \
+         omega ETA_E0 ~ 1.0\n  omega ETA_SL ~ 0.1\n  sigma ADD_ERR ~ 0.5 (sd)\n[individual_parameters]\n{indiv}\n[structural_model]\n  \
          y = {y}\n[error_model]\n  DV ~ additive(ADD_ERR)\n  correlation cs(RHO) by ID\n"
     );
     let m = parse_model_string(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
@@ -341,7 +341,10 @@ fn additive_etas(indiv: &str, y: &str) -> Vec<String> {
 /// rows need the factor), `value` accepting `TIME` or another η as a population constant
 /// (the `scaled by TIME` / `another η` rows), the variable arm taking the first reaching definition's coefficient (the
 /// one-branch and two-coefficient `if` rows) or skipping the conditions (the η-condition row),
-/// or declining every conditional definition (the two "alike" rows).
+/// or declining every conditional definition (the two "alike" rows). Review round 5: `PopConst`
+/// comparing by value at one θ (the `S` / `sqrt(S * S)` row), dropping the call's name from an
+/// atom (the `exp` / `sqrt` row), not expanding a whole-number power (the three-ways row), or
+/// calling a coefficient nonzero that is zero at the θ initial values (the positive-`S` row).
 #[test]
 fn an_eta_is_additive_in_y_when_only_plus_and_minus_reach_it() {
     let sl = "  SL = TVSL * exp(ETA_SL)";
@@ -376,6 +379,46 @@ fn an_eta_is_additive_in_y_when_only_plus_and_minus_reach_it() {
         (
             "a factor of θ through a variable",
             format!("  SC = exp(TVSL) / 2\n  E0 = TVE0 + SC * ETA_E0\n{sl}"),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        (
+            "`S` and `sqrt(S * S)` on two branches, opposite for a negative `S` (review round 5)",
+            format!(
+                "  if (TIME > 1) {{\n    E0 = TVE0 + NEG * ETA_E0\n  }} else {{\n    \
+                 E0 = TVE0 + sqrt(NEG * NEG) * ETA_E0\n  }}\n{sl}"
+            ),
+            "E0 + SL * TIME",
+            &[],
+        ),
+        (
+            "`sqrt(S * S) - S`, nonzero for a negative `S` (review round 5)",
+            format!("  E0 = TVE0 + (sqrt(NEG * NEG) - NEG) * ETA_E0\n{sl}"),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        (
+            "`sqrt(S * S) - S`, zero for a positive `S`",
+            format!("  E0 = TVE0 + (sqrt(TVE0 * TVE0) - TVE0) * ETA_E0\n{sl}"),
+            "E0 + SL * TIME",
+            &[],
+        ),
+        (
+            "`exp(θ)` and `sqrt(θ)` on two branches",
+            format!(
+                "  if (TIME > 1) {{\n    E0 = TVE0 + exp(TVSL) * ETA_E0\n  }} else {{\n    \
+                 E0 = TVE0 + sqrt(TVSL) * ETA_E0\n  }}\n{sl}"
+            ),
+            "E0 + SL * TIME",
+            &[],
+        ),
+        (
+            "one θ coefficient spelt three ways on branches",
+            format!(
+                "  if (TIME > 1) {{\n    E0 = TVE0 + TVSL ^ 2 * ETA_E0 / (TVE0 + TVSL)\n  \
+                 }} else if (TIME > 2) {{\n    E0 = TVE0 + ETA_E0 * TVSL * TVSL / (TVSL + TVE0)\n  \
+                 }} else {{\n    E0 = TVE0 + TVSL * (1 / (TVE0 + TVSL)) * ETA_E0 * TVSL\n  }}\n{sl}"
+            ),
             "E0 + SL * TIME",
             &["ETA_E0"],
         ),

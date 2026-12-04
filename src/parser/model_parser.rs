@@ -5248,6 +5248,7 @@ pub fn parse_full_model_with(
             &states.readout(&readout, blocks.contains_key("scaling")),
             &states,
             &eta_names_bsv,
+            &thetas.iter().map(|t| t.init).collect::<Vec<_>>(),
         ),
         None => Vec::new(),
     };
@@ -25443,10 +25444,10 @@ fn level_block_eta_coupling(
 /// so the two are not identified together. Read by `fit()`'s
 /// `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA` gate through `CompiledModel::etas_additive_in_y`.
 ///
-/// `c` is a function of θ, so two spellings are compared as functions: by their values at
-/// [`COEF_POINTS`] generic θ vectors, as polynomial identity tests do. Two rational functions
-/// of θ that agree at a generic point agree everywhere unless the point is a root of their
-/// difference, which a fixed irrational-looking point is not for any model written by hand.
+/// `c` is a function of θ, so two spellings are compared in closed form ([`PopConst`]):
+/// equal only when they expand to the same terms, so `TVV * ETA` matches `ETA * TVV` but `S`
+/// never matches `sqrt(S * S)`, which is `-S` for a negative `S`. `c` counts as nonzero when
+/// its terms do not cancel and it is nonzero at the θ initial values `theta_init`.
 ///
 /// `readout` is every `y` readout with the states in place ([`StateInputs::readout`]).
 /// Sufficient, not necessary: an `η` that reaches a state, sits in an `if` condition, takes
@@ -25455,18 +25456,12 @@ fn level_block_eta_coupling(
 /// listed.
 fn etas_additive_in_y(
     stmts: &[Statement], readout: &[Expression], states: &StateInputs, eta_names: &[String],
+    theta_init: &[f64],
 ) -> Vec<String> {
-    /// A row-invariant quantity, as its values at the [`COEF_POINTS`] generic θ vectors.
-    type Vals = [f64; COEF_POINTS];
-    const ZERO: Vals = [0.0; COEF_POINTS];
-    fn map2(a: Vals, b: Vals, f: impl Fn(f64, f64) -> f64) -> Vals {
-        std::array::from_fn(|j| f(a[j], b[j]))
-    }
-    fn is_zero(a: &Vals) -> bool {
-        a.iter().all(|x| x.abs() <= 1e-9)
-    }
-    fn close(a: &Vals, b: &Vals) -> bool {
-        a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0))
+    struct Ctx<'s, 'a> {
+        assigns: &'s [CouplingAssign<'a>],
+        theta_init: &'s [f64],
+        k: usize,
     }
     /// The one definition a read of `v` resolves to, when it is unconditional.
     fn sole_def<'a, 'b>(
@@ -25477,111 +25472,103 @@ fn etas_additive_in_y(
             _ => None,
         }
     }
-    /// The values of `e` when it is built from literal numbers and θ alone (through
+    /// `e` in closed form when it is built from literal numbers and θ alone (through
     /// variables with one unconditional definition), so the same in every row of every
     /// subject; `None` otherwise.
-    fn value(e: &Expression, reach: &Reach<'_>, assigns: &[CouplingAssign<'_>]) -> Option<Vals> {
-        let v = match e {
-            Expression::Literal(c) => [*c; COEF_POINTS],
-            Expression::Theta(i) => std::array::from_fn(|j| coef_point_theta(*i, j)),
+    fn value(e: &Expression, reach: &Reach<'_>, cx: &Ctx<'_, '_>) -> Option<PopConst> {
+        match e {
+            Expression::Literal(c) => PopConst::number(*c),
+            Expression::Theta(i) => PopConst::theta(*i, *cx.theta_init.get(*i)?),
             Expression::Variable(v) => {
-                let a = sole_def(v, reach, assigns)?;
-                value(a.rhs, &a.reach_in, assigns)?
+                let a = sole_def(v, reach, cx.assigns)?;
+                value(a.rhs, &a.reach_in, cx)
             }
             Expression::BinOp(l, op, r) => {
-                let (l, r) = (value(l, reach, assigns)?, value(r, reach, assigns)?);
+                let (l, r) = (value(l, reach, cx)?, value(r, reach, cx)?);
                 match op {
-                    BinOp::Add => map2(l, r, |x, y| x + y),
-                    BinOp::Sub => map2(l, r, |x, y| x - y),
-                    BinOp::Mul => map2(l, r, |x, y| x * y),
-                    BinOp::Div => map2(l, r, |x, y| x / y),
-                    _ => return None,
+                    BinOp::Add => l.add(&r, 1.0),
+                    BinOp::Sub => l.add(&r, -1.0),
+                    BinOp::Mul => l.mul(&r),
+                    BinOp::Div => l.div(&r),
+                    _ => None,
                 }
             }
-            Expression::Power(b, x) => {
-                map2(value(b, reach, assigns)?, value(x, reach, assigns)?, f64::powf)
-            }
+            Expression::Power(b, x) => value(b, reach, cx)?.pow(&value(x, reach, cx)?),
             Expression::UnaryFn(f, a) => {
-                let a = value(a, reach, assigns)?;
-                match f.as_str() {
-                    "exp" => a.map(f64::exp),
-                    "log" => a.map(f64::ln),
-                    "sqrt" => a.map(f64::sqrt),
+                let g: fn(f64) -> f64 = match f.as_str() {
+                    "exp" => f64::exp,
+                    "log" => f64::ln,
+                    "sqrt" => f64::sqrt,
                     _ => return None,
-                }
+                };
+                value(a, reach, cx)?.call(f, g)
             }
-            _ => return None,
-        };
-        v.iter().all(|x| x.is_finite()).then_some(v)
+            _ => None,
+        }
     }
     /// `∂e/∂η` when it is a population constant: zero for an `e` that does not read `η`.
-    fn coef(
-        e: &Expression, reach: &Reach<'_>, assigns: &[CouplingAssign<'_>], k: usize,
-    ) -> Option<Vals> {
-        let c = |x: &Expression| coef(x, reach, assigns, k);
-        let val = |x: &Expression| value(x, reach, assigns);
-        let free = |xs: &[&Expression]| xs.iter().all(|x| c(x).is_some_and(|v| is_zero(&v)));
+    fn coef(e: &Expression, reach: &Reach<'_>, cx: &Ctx<'_, '_>) -> Option<PopConst> {
+        let c = |x: &Expression| coef(x, reach, cx);
+        let val = |x: &Expression| value(x, reach, cx);
+        let free = |xs: &[&Expression]| xs.iter().all(|x| c(x).is_some_and(|v| v.is_zero()));
         match e {
-            Expression::Eta(i) => Some(if *i == k { [1.0; COEF_POINTS] } else { ZERO }),
+            Expression::Eta(i) => PopConst::number(if *i == cx.k { 1.0 } else { 0.0 }),
             // Every definition that can reach the read, each under conditions that do not
             // read η, with one coefficient: whichever branch a row takes, η moves it alike
             // (`if (TIME > 1) { E0 = TV_LATE + ETA_E0 } else { E0 = TV_EARLY + ETA_E0 }`).
             // No definition reaching is an η-free name (a θ, a covariate, a state).
             Expression::Variable(v) => {
-                let mut shared: Option<Vals> = None;
+                let mut shared: Option<PopConst> = None;
                 for &d in reach.get(v.as_str()).map_or(&[][..], Vec::as_slice) {
-                    let a = &assigns[d];
-                    if !a.conds.iter().all(|(c, r)| cond_free(c, r, assigns, k)) {
+                    let a = &cx.assigns[d];
+                    if !a.conds.iter().all(|(c, r)| cond_free(c, r, cx)) {
                         return None;
                     }
-                    let x = coef(a.rhs, &a.reach_in, assigns, k)?;
-                    if shared.is_some_and(|s| !close(&s, &x)) {
+                    let x = coef(a.rhs, &a.reach_in, cx)?;
+                    if shared.as_ref().is_some_and(|s| !s.same(&x)) {
                         return None;
                     }
                     shared = Some(x);
                 }
-                Some(shared.unwrap_or(ZERO))
+                Some(shared.unwrap_or_else(PopConst::zero))
             }
-            Expression::BinOp(l, BinOp::Add, r) => Some(map2(c(l)?, c(r)?, |x, y| x + y)),
-            Expression::BinOp(l, BinOp::Sub, r) => Some(map2(c(l)?, c(r)?, |x, y| x - y)),
+            Expression::BinOp(l, BinOp::Add, r) => c(l)?.add(&c(r)?, 1.0),
+            Expression::BinOp(l, BinOp::Sub, r) => c(l)?.add(&c(r)?, -1.0),
             // A population-constant factor or divisor scales the coefficient.
             Expression::BinOp(l, BinOp::Mul, r) => {
                 let (cl, cr) = (c(l)?, c(r)?);
-                match (is_zero(&cl), is_zero(&cr)) {
-                    (true, true) => Some(ZERO),
-                    (true, false) => Some(map2(val(l)?, cr, |x, y| x * y)),
-                    (false, true) => Some(map2(cl, val(r)?, |x, y| x * y)),
+                match (cl.is_zero(), cr.is_zero()) {
+                    (true, true) => Some(cl),
+                    (true, false) => val(l)?.mul(&cr),
+                    (false, true) => cl.mul(&val(r)?),
                     (false, false) => None,
                 }
             }
             Expression::BinOp(l, BinOp::Div, r) => {
                 let (cl, cr) = (c(l)?, c(r)?);
-                match (is_zero(&cl), is_zero(&cr)) {
-                    (true, true) => Some(ZERO),
-                    (false, true) => {
-                        let d = val(r)?;
-                        (!is_zero(&d)).then(|| map2(cl, d, |x, y| x / y))
-                    }
+                match (cl.is_zero(), cr.is_zero()) {
+                    (true, true) => Some(cl),
+                    (false, true) => cl.div(&val(r)?),
                     _ => None,
                 }
             }
-            Expression::BinOp(l, _, r) | Expression::Power(l, r) => free(&[l, r]).then_some(ZERO),
-            Expression::UnaryFn(_, a) => free(&[a]).then_some(ZERO),
-            Expression::ThetaGather { idx, .. } => free(&[idx]).then_some(ZERO),
+            Expression::BinOp(l, _, r) | Expression::Power(l, r) => {
+                free(&[l, r]).then(PopConst::zero)
+            }
+            Expression::UnaryFn(_, a) => free(&[a]).then(PopConst::zero),
+            Expression::ThetaGather { idx, .. } => free(&[idx]).then(PopConst::zero),
             Expression::Conditional(cond, t, f) => {
                 let (t, f) = (c(t)?, c(f)?);
-                (cond_free(cond, reach, assigns, k) && close(&t, &f)).then_some(t)
+                (cond_free(cond, reach, cx) && t.same(&f)).then_some(t)
             }
-            _ => Some(ZERO),
+            _ => Some(PopConst::zero()),
         }
     }
-    fn cond_free(
-        c: &Condition, reach: &Reach<'_>, assigns: &[CouplingAssign<'_>], k: usize,
-    ) -> bool {
+    fn cond_free(c: &Condition, reach: &Reach<'_>, cx: &Ctx<'_, '_>) -> bool {
         let mut free = true;
         visit_condition_nodes(c, &mut |n| {
             if matches!(n, Expression::Eta(_) | Expression::Variable(_)) {
-                free &= coef(n, reach, assigns, k).is_some_and(|v| is_zero(&v));
+                free &= coef(n, reach, cx).is_some_and(|v| v.is_zero());
             }
         });
         free
@@ -25591,36 +25578,148 @@ fn etas_additive_in_y(
         .iter()
         .enumerate()
         .filter(|&(k, name)| {
+            let cx = Ctx { assigns: &assigns, theta_init, k };
             let reaches_state = !states.stateless
                 && (states.tokens.contains(name)
                     || states.feeds.iter().any(|f| {
-                        let c = coef(&Expression::Variable(f.clone()), &reach_out, &assigns, k);
-                        !c.is_some_and(|v| is_zero(&v))
+                        let c = coef(&Expression::Variable(f.clone()), &reach_out, &cx);
+                        !c.is_some_and(|v| v.is_zero())
                     }));
             // One coefficient shared by every readout: per-CMT readouts that the η
             // shifts by different amounts (or not at all) give a covariance that differs
             // between endpoints, which `cs` over the whole subject does not.
-            let coefs: Option<Vec<Vals>> =
-                readout.iter().map(|e| coef(e, &reach_out, &assigns, k)).collect();
+            let coefs: Option<Vec<PopConst>> =
+                readout.iter().map(|e| coef(e, &reach_out, &cx)).collect();
             let shared = coefs.as_deref().and_then(|cs| {
                 let first = cs.first()?;
-                cs.iter().all(|c| close(c, first)).then_some(*first)
+                cs.iter().all(|c| c.same(first)).then_some(first)
             });
-            !reaches_state && shared.is_some_and(|c| !is_zero(&c))
+            !reaches_state && shared.is_some_and(PopConst::is_nonzero)
         })
         .map(|(_, name)| name.clone())
         .collect()
 }
 
-/// How many generic θ vectors [`etas_additive_in_y`] compares coefficients at.
-const COEF_POINTS: usize = 2;
+/// A population constant of [`etas_additive_in_y`] in closed form: a sum of
+/// `number × ∏ atomᵖ` terms, `p` a nonzero integer, over the atoms `θᵢ` and the calls built
+/// from them that do not expand (`exp(θ₁)`, `sqrt(θ₁ * θ₁)`, `1 / (θ₁ + θ₂)`), each keyed by
+/// its own expanded argument. Two equal expansions are the same function of θ; two that
+/// differ may still agree (`exp(θ₁ + θ₂)` and `exp(θ₁) * exp(θ₂)`), which only declines.
+/// `at_init` is the value at the θ initial values.
+#[derive(Clone, Debug)]
+struct PopConst {
+    terms: std::collections::BTreeMap<Vec<(String, i32)>, f64>,
+    at_init: f64,
+}
 
-/// θ `i` at generic point `j` of [`etas_additive_in_y`]: positive (so `log` and `sqrt` are
-/// defined) and unrelated across indices and points, so no hand-written cancellation is
-/// mistaken for an identity.
-fn coef_point_theta(i: usize, j: usize) -> f64 {
-    let (i, j) = (i as f64, j as f64);
-    1.0 + 0.3719 * (i + 1.0) * (j + 1.0).sqrt() + 0.01731 * i * i + 0.1123 * j
+impl PopConst {
+    fn make(
+        terms: std::collections::BTreeMap<Vec<(String, i32)>, f64>, at_init: f64,
+    ) -> Option<Self> {
+        at_init.is_finite().then_some(PopConst { terms, at_init })
+    }
+    fn zero() -> Self {
+        PopConst { terms: Default::default(), at_init: 0.0 }
+    }
+    fn number(c: f64) -> Option<Self> {
+        let terms = if c == 0.0 { Default::default() } else { [(vec![], c)].into() };
+        Self::make(terms, c)
+    }
+    fn atom(key: String, at_init: f64) -> Option<Self> {
+        Self::make([(vec![(key, 1)], 1.0)].into(), at_init)
+    }
+    fn theta(i: usize, at_init: f64) -> Option<Self> {
+        Self::atom(format!("θ{i}"), at_init)
+    }
+    fn is_zero(&self) -> bool {
+        self.terms.is_empty()
+    }
+    fn is_nonzero(&self) -> bool {
+        !self.is_zero() && self.at_init != 0.0
+    }
+    /// The number this is, when it has no atom.
+    fn as_number(&self) -> Option<f64> {
+        match self.terms.iter().next() {
+            None => Some(0.0),
+            Some((m, c)) if m.is_empty() => Some(*c),
+            _ => None,
+        }
+    }
+    fn close(x: f64, y: f64) -> bool {
+        (x - y).abs() <= 1e-9 * x.abs().max(y.abs())
+    }
+    fn same(&self, o: &Self) -> bool {
+        self.terms.len() == o.terms.len()
+            && self.terms.iter().zip(&o.terms).all(|((m, c), (n, d))| m == n && Self::close(*c, *d))
+    }
+    /// A canonical spelling, the key of an atom built from this.
+    fn key(&self) -> String {
+        let term = |(m, c): (&Vec<(String, i32)>, &f64)| {
+            let atoms: Vec<String> = m.iter().map(|(a, p)| format!("{a}^{p}")).collect();
+            format!("{c:e}*{}", atoms.join("*"))
+        };
+        self.terms.iter().map(term).collect::<Vec<_>>().join(" + ")
+    }
+    /// `self + sign·o`; terms that cancel to rounding are dropped.
+    fn add(&self, o: &Self, sign: f64) -> Option<Self> {
+        let mut terms = self.terms.clone();
+        for (m, d) in &o.terms {
+            let c = terms.entry(m.clone()).or_insert(0.0);
+            let sum = *c + sign * d;
+            *c = if sum.abs() <= 1e-12 * c.abs().max(d.abs()) { 0.0 } else { sum };
+        }
+        terms.retain(|_, c| *c != 0.0);
+        Self::make(terms, self.at_init + sign * o.at_init)
+    }
+    fn mul(&self, o: &Self) -> Option<Self> {
+        let mut out = PopConst::zero();
+        for (m, c) in &self.terms {
+            for (n, d) in &o.terms {
+                let mut mono: std::collections::BTreeMap<String, i32> = m.iter().cloned().collect();
+                for (a, p) in n {
+                    *mono.entry(a.clone()).or_insert(0) += p;
+                }
+                let mono: Vec<(String, i32)> = mono.into_iter().filter(|(_, p)| *p != 0).collect();
+                out = out.add(&Self::make([(mono, c * d)].into(), 0.0)?, 1.0)?;
+            }
+        }
+        out.at_init = self.at_init * o.at_init;
+        Self::make(out.terms, out.at_init)
+    }
+    /// `1 / self`: a single term inverts in place, anything else becomes an atom.
+    fn recip(&self) -> Option<Self> {
+        match self.terms.iter().collect::<Vec<_>>()[..] {
+            [] => None,
+            [(m, c)] => {
+                let m = m.iter().map(|(a, p)| (a.clone(), -p)).collect();
+                Self::make([(m, 1.0 / c)].into(), 1.0 / self.at_init)
+            }
+            _ => Self::atom(format!("1/({})", self.key()), 1.0 / self.at_init),
+        }
+    }
+    fn div(&self, o: &Self) -> Option<Self> {
+        self.mul(&o.recip()?)
+    }
+    /// `self ^ x`: a whole-number power of up to 16 expands, anything else is an atom.
+    fn pow(&self, x: &Self) -> Option<Self> {
+        match x.as_number() {
+            Some(n) if n.fract() == 0.0 && n.abs() <= 16.0 => {
+                let base = if n < 0.0 { self.recip()? } else { self.clone() };
+                (0..n.abs() as u32).try_fold(PopConst::number(1.0)?, |acc, _| acc.mul(&base))
+            }
+            _ => Self::atom(
+                format!("pow({}; {})", self.key(), x.key()),
+                self.at_init.powf(x.at_init),
+            ),
+        }
+    }
+    /// `name(self)`, `f` its value: a number folds, anything else is an atom.
+    fn call(&self, name: &str, f: fn(f64) -> f64) -> Option<Self> {
+        match self.as_number() {
+            Some(c) => Self::number(f(c)),
+            None => Self::atom(format!("{name}({})", self.key()), f(self.at_init)),
+        }
+    }
 }
 
 /// A taint source: the expression node it is, and whether a state line names it.
