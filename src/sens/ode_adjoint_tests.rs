@@ -1594,6 +1594,35 @@ fn an_addl_implied_dose_route_lag_from_its_parent_matches_reconverged_fd() {
     }
 }
 
+#[test]
+fn an_addl_implied_dose_shared_route_lag_variable_matches_reconverged_fd() {
+    // #2873: the route reads its lag variable as `ka` too, so the lag rides a synthetic copy
+    // in its own slot. The implied dose takes the lag from its parent and `ka` from its
+    // governing record; the dual seeds must do the same as the predictor.
+    // Measured vs reconverged FD on macOS arm64: 3.5e-7. The bound is 5× that.
+    let label = "shared route lag";
+    let src = addl_route_lag_src(false)
+        .replace("first_order(ka=KA, lag=LAGR)", "first_order(ka=LAGR, lag=LAGR)");
+    assert!(src.contains("first_order(ka=LAGR, lag=LAGR)"), "{src}");
+    let model = with_tol(parse_model_string(&src).unwrap(), 1e-8, 1e-10);
+    let f = &model.ode_spec.as_ref().expect("ode model").input_rate[0];
+    let (ka, lag) = (f.arg_slots[0], f.lag_slot.expect("a lagged route"));
+    assert_ne!(ka, lag, "{label}: the lag has its own slot");
+    let s = addl_implied_lag_subject(&model, true);
+    let theta = &model.default_params.theta;
+    assert_implied_lag_is_the_parents(&model, &s, theta, lag, label);
+    // `ka` is the governing record's (X = 2), twice the parent's.
+    let mut dose = Vec::new();
+    crate::pk::compute_dose_pk_params_into(&model, &s, theta, &[0.0, 0.0], &mut dose);
+    assert_eq!(dose[1].values[ka], 2.0 * dose[0].values[ka], "{label}: ka at the governing record");
+    let params = moved_params(&model);
+    let (gf, gl) = objective_gaps(&model, &s, &params, &[0.1, -0.05]);
+    assert!(gf < 1e-10 && gl < 1e-10, "{label}: kernel vs production {gf:.2e}, {gl:.2e}");
+    let worst = parity(&model, &s);
+    eprintln!("addl implied lag ({label}) vs reconverged FD {worst:.2e}");
+    assert!(worst < 1.8e-6, "{label}: worst relative difference {worst:.2e}");
+}
+
 /// A closed-form model whose clearance reads `D` through `+ 0 * D`, which is `+0` for
 /// any finite `D` and leaves `CL` unchanged bit for bit, value and jets alike. `D` is
 /// still an input the sharing key sees, so a subject giving each record its own `D`

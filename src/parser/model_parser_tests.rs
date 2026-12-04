@@ -820,6 +820,80 @@ fn extract_first_order_with_per_route_lag() {
     assert_eq!(forcings[0].frac_slot, None);
 }
 
+/// #2873: a route lag whose variable the line reads again gets its own synthetic
+/// parameter; one it reads only as `lag=` keeps its slot.
+#[test]
+fn a_shared_route_lag_variable_gets_its_own_synthetic_parameter() {
+    let lines: Vec<String> = [
+        "d/dt(depot) = first_order(ka=TLAG, lag=TLAG) - KA*depot",
+        "d/dt(gut) = FR*first_order(ka=KA, lag = FR) - KA*gut",
+        "d/dt(central) = first_order(ka=KA, lag=LAG) + KA*depot - LAG2*central",
+        "d/dt(periph) = first_order(ka=KA, lag=LAG2) - TLAG*periph",
+    ]
+    .map(String::from)
+    .to_vec();
+    let mut names: Vec<String> = ["KA", "TLAG", "FR", "LAG", "LAG2"].map(String::from).to_vec();
+    let mut stmts = Vec::new();
+    let out = desugar_shared_route_lags(&lines, &mut names, &mut stmts).unwrap();
+    assert_eq!(out[0], "d/dt(depot) = first_order(ka=TLAG, lag=__ferx_rlag_TLAG) - KA*depot");
+    assert_eq!(out[1], "d/dt(gut) = FR*first_order(ka=KA, lag = __ferx_rlag_FR) - KA*gut");
+    // `LAG` appears once (its own `lag=`); `LAG2` is read on another line only.
+    assert_eq!(out[2..], lines[2..]);
+    assert_eq!(names[5..], ["__ferx_rlag_TLAG", "__ferx_rlag_FR"]);
+    assert!(matches!(
+        &stmts[..],
+        [Statement::Assign(a, Expression::Variable(x)), Statement::Assign(b, Expression::Variable(y))]
+            if a == "__ferx_rlag_TLAG" && x == "TLAG" && b == "__ferx_rlag_FR" && y == "FR"
+    ));
+    assert!(names[5..].iter().all(|n| is_synthetic_readout_param(n)));
+
+    // The parsed model routes the lag to the synthetic's slot, distinct from `ka`'s.
+    let model = parse_model_string(
+        "[parameters]\n  theta TVKA(1.0, 0.01, 10.0)\n  theta TVCL(1.0, 0.01, 10.0)\n  \
+         omega ETA_CL ~ 0.1\n  sigma PROP ~ 0.1 (sd)\n[individual_parameters]\n  \
+         TLAG = TVKA\n  CL = TVCL * exp(ETA_CL)\n  V = 10\n\
+         [structural_model]\n  ode(obs_cmt=central, states=[central])\n[odes]\n  \
+         d/dt(central) = first_order(ka=TLAG, lag=TLAG) - (CL/V) * central\n\
+         [error_model]\n  DV ~ proportional(PROP)\n",
+    )
+    .unwrap();
+    let f = &model.ode_spec.as_ref().unwrap().input_rate[0];
+    let slot_of = |name: &str| {
+        let i = model.indiv_param_names.iter().position(|n| n == name).unwrap();
+        model.pk_indices[i]
+    };
+    assert_eq!(f.arg_slots, vec![slot_of("TLAG")]);
+    assert_eq!(f.lag_slot, Some(slot_of("__ferx_rlag_TLAG")));
+    assert_ne!(f.lag_slot, Some(f.arg_slots[0]));
+}
+
+/// #2873: a shared route lag with no free slot left is refused, not compiled onto the
+/// shared slot; one free slot is enough, and a lag read only as `lag=` needs none.
+#[test]
+fn a_shared_route_lag_without_a_free_slot_is_refused() {
+    let line = vec!["d/dt(central) = first_order(ka=TLAG, lag=TLAG) - K*central".to_string()];
+    let fill = |free: usize| {
+        let mut names = vec!["TLAG".to_string()];
+        while ode_free_slot_count(&names) > free {
+            names.push(format!("P{}", names.len()));
+        }
+        assert_eq!(ode_free_slot_count(&names), free);
+        names
+    };
+    let mut names = fill(0);
+    let err = desugar_shared_route_lags(&line, &mut names, &mut Vec::new()).unwrap_err();
+    assert!(err.contains("`lag=TLAG` needs a PK slot") && err.contains("#2873"), "{err}");
+    let mut names = fill(1);
+    let out = desugar_shared_route_lags(&line, &mut names, &mut Vec::new()).unwrap();
+    assert!(out[0].contains("lag=__ferx_rlag_TLAG"), "{}", out[0]);
+    let unshared = vec!["d/dt(central) = first_order(ka=KA, lag=TLAG) - K*central".to_string()];
+    let mut names = fill(0);
+    assert_eq!(
+        desugar_shared_route_lags(&unshared, &mut names, &mut Vec::new()).unwrap(),
+        unshared
+    );
+}
+
 #[test]
 fn extract_parallel_distinct_per_route_lags() {
     // Each parallel route may carry its OWN lag: FR1*first_order(ka=KA1, lag=L1)
