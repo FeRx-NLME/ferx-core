@@ -6373,6 +6373,12 @@ pub fn parse_full_model_with(
         register_referenced_covariates(&mut model.referenced_covariates, level_columns);
     }
 
+    // A `seqmap_group = COLUMN` grouping reads that column off every observation, so
+    // the reader must load it although no model expression references it.
+    if let SeqMapGroup::Column(ref col) = fit_options.seqmap_group {
+        register_referenced_covariates(&mut model.referenced_covariates, [col.clone()]);
+    }
+
     // Build FremConfig from fit options when frem_predictions is present.
     // Format: "THETA_NAME/ETA_NAME:FREMTYPE, ..."
     // Example: "TV_WT/ETA_WT_FREM:100, TV_AGE/ETA_AGE_FREM:200"
@@ -11833,6 +11839,8 @@ pub fn parse_method_token(token: &str) -> Result<EstimationMethod, String> {
         // differentiated wholesale, it uses the same hand-written `Dual2`
         // sensitivities FOCE does.
         Ok(EstimationMethod::Vi)
+    } else if val == "seqmap" {
+        Ok(EstimationMethod::SeqMap)
     } else {
         Err(format!("unknown estimation method: `{}`", token.trim()))
     }
@@ -12156,6 +12164,103 @@ fn parse_fit_options(lines: &[String]) -> Result<FitOptions, String> {
         }
     }
     Ok(opts)
+}
+
+/// Parse `seqmap_group = obs | dose | <column>` into a [`SeqMapGroup`]. `obs` and
+/// `dose` are keywords (case-insensitive); anything else names a dataset column,
+/// kept as written.
+fn parse_seqmap_group(value: &str) -> Result<SeqMapGroup, String> {
+    let v = value.trim().trim_matches(|c| c == '"' || c == '\'');
+    match v.to_ascii_lowercase().as_str() {
+        "" => Err("fit option `seqmap_group`: expected `obs`, `dose` or a column name".into()),
+        "obs" => Ok(SeqMapGroup::Obs),
+        "dose" => Ok(SeqMapGroup::Dose),
+        _ => Ok(SeqMapGroup::Column(v.to_string())),
+    }
+}
+
+/// Parse `seqmap_estimate = all | <group>[, <group>…]`, the groups being `theta`, `omega`
+/// and `sigma` (optionally in brackets). At least one group must be named.
+fn parse_seqmap_estimate(value: &str) -> Result<crate::types::SeqMapEstimate, String> {
+    let v = value
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let err = |what: &str| {
+        format!(
+            "fit option `seqmap_estimate`: {what}; expected `all` or a list of `theta`, \
+             `omega`, `sigma` (e.g. `omega, sigma`), got `{}`",
+            value.trim()
+        )
+    };
+    if v.trim().eq_ignore_ascii_case("all") {
+        return Ok(crate::types::SeqMapEstimate::ALL);
+    }
+    let mut out = crate::types::SeqMapEstimate { theta: false, omega: false, sigma: false };
+    for item in v.split(',').map(str::trim) {
+        match item.to_ascii_lowercase().as_str() {
+            "theta" => out.theta = true,
+            "omega" => out.omega = true,
+            "sigma" => out.sigma = true,
+            "" => return Err(err("an empty group")),
+            other => return Err(err(&format!("unknown group `{other}`"))),
+        }
+    }
+    Ok(out)
+}
+
+/// Parse `seqmap_variance = observation | forecast | midpoint | average | transform` into a
+/// [`SeqMapVariance`] (case-insensitive).
+fn parse_seqmap_variance(value: &str) -> Result<SeqMapVariance, String> {
+    let v = value.trim().trim_matches(|c| c == '"' || c == '\'');
+    match v.to_ascii_lowercase().as_str() {
+        "observation" => Ok(SeqMapVariance::Observation),
+        "forecast" => Ok(SeqMapVariance::Forecast),
+        "midpoint" => Ok(SeqMapVariance::Midpoint),
+        "average" => Ok(SeqMapVariance::Average),
+        "transform" => Ok(SeqMapVariance::Transform),
+        _ => Err(format!(
+            "fit option `seqmap_variance`: expected `observation`, `forecast`, `midpoint`, \
+             `average` or `transform`, got `{v}`"
+        )),
+    }
+}
+
+/// Parse `seqmap_assay_error = combined(PROP, ADD) | proportional(PROP) | additive(ADD) |
+/// none` into a fixed scoring error. `PROP` is a fraction of the concentration and `ADD`
+/// is in `DV` units, both standard deviations — the argument order of the error model's
+/// own `combined(PROP, ADD)`.
+fn parse_seqmap_assay_error(value: &str) -> Result<Option<crate::types::SeqMapAssayError>, String> {
+    let v = value.trim().trim_matches(|c| c == '"' || c == '\'');
+    let usage = "fit option `seqmap_assay_error`: expected `combined(PROP, ADD)`, \
+                 `proportional(PROP)`, `additive(ADD)` or `none` — standard deviations, PROP \
+                 a fraction (0.05 = 5%) and ADD in DV units";
+    if v.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    let (kind, args) = v
+        .strip_suffix(')')
+        .and_then(|s| s.split_once('('))
+        .ok_or_else(|| format!("{usage}, got `{v}`"))?;
+    let args: Vec<f64> = args
+        .split(',')
+        .map(|a| a.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| format!("{usage}, got `{v}`"))?;
+    let (prop, add) = match (kind.trim().to_ascii_lowercase().as_str(), args.as_slice()) {
+        ("combined", &[p, a]) => (p, a),
+        ("proportional", &[p]) => (p, 0.0),
+        ("additive", &[a]) => (0.0, a),
+        _ => return Err(format!("{usage}, got `{v}`")),
+    };
+    if !(prop.is_finite() && add.is_finite() && prop >= 0.0 && add >= 0.0) || prop + add == 0.0 {
+        return Err(format!(
+            "fit option `seqmap_assay_error`: the standard deviations must be finite, \
+             non-negative and not both zero, got `{v}`"
+        ));
+    }
+    Ok(Some(crate::types::SeqMapAssayError { prop, add }))
 }
 
 /// Apply a single `key = value` pair to `FitOptions`. Returns `Ok(true)` if recognized and
@@ -12738,6 +12843,19 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         // nothing; `deprecated_keys` carries the warning it draws on every method.
         #[allow(deprecated)]
         "gn_lambda" => opts.gn_lambda = parse_f64("gn_lambda")?,
+        "seqmap_group" => opts.seqmap_group = parse_seqmap_group(value)?,
+        "seqmap_censor_covariates" => {
+            opts.seqmap_censor_covariates = parse_bool("seqmap_censor_covariates")?
+        }
+        "seqmap_variance" => opts.seqmap_variance = parse_seqmap_variance(value)?,
+        "seqmap_assay_error" => opts.seqmap_assay_error = parse_seqmap_assay_error(value)?,
+        "seqmap_likelihood_weight" => {
+            opts.seqmap_likelihood_weight = parse_unit_interval("seqmap_likelihood_weight")?
+        }
+        "seqmap_predictive_variance" => {
+            opts.seqmap_predictive_variance = parse_bool("seqmap_predictive_variance")?
+        }
+        "seqmap_estimate" => opts.seqmap_estimate = parse_seqmap_estimate(value)?,
         // Covariate-NN (DCM) regularization strengths. Non-negative; 0 = off
         // (strict no-op — existing fits stay byte-identical). Settable from the
         // `.ferx` [fit_options] block and from `ferx_fit(settings = list(...))`

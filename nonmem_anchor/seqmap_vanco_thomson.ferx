@@ -1,0 +1,41 @@
+# Thomson et al. (2009) adult vancomycin model, as in the PKPDsim `pkvancothomson`
+# package (v0.2.22) and its NONMEM translation `pk_vanco_thomson.mod`, evaluated with
+# SEQMAP at the published estimates (`maxiter = 0`).
+#
+# Anchor for the sequential forecasts: every forecast SEQMAP scores is a MAP fit on
+# the subject's earlier samples, which is what PsN `proseval` computes with NONMEM
+# (`$EST MAXEVAL=0 POSTHOC` on truncated data). The reference is mipdeval's
+# `inst/extdata/vanco_thomson.csv`. See nonmem_anchor/README.md.
+#
+# CRCL is in L/h in the data; × 16.66667 converts it to mL/min. η enter before the
+# covariate effects, as PKPDsim individualises a parameter before `pk_code` reads it.
+
+[parameters]
+  theta TVCL(2.99, 0.01, 100.0)
+  theta TVV(0.675, 0.01, 10.0)
+  theta TH_CRCL(0.0154, FIX)
+  theta TVQ(2.28, 0.01, 100.0)
+  theta TVV2(0.732, 0.01, 10.0)
+
+  block_omega (ETA_CL, ETA_V) = [0.0729, 0.01, 0.0225]
+  omega ETA_Q  ~ 0.2401
+  omega ETA_V2 ~ 1.69
+
+  sigma PROP_ERR ~ 0.15 (sd)
+  sigma ADD_ERR  ~ 1.6 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL) * (1 + TH_CRCL * (CRCL * 16.66667 - 66)) + CL_HEMO
+  V1 = TVV * exp(ETA_V) * WT
+  Q  = TVQ * exp(ETA_Q)
+  V2 = TVV2 * exp(ETA_V2) * WT
+
+[structural_model]
+  pk two_cpt_iv(cl=CL, v1=V1, q=Q, v2=V2)
+
+[error_model]
+  DV ~ combined(PROP_ERR, ADD_ERR)
+
+[fit_options]
+  method  = seqmap
+  maxiter = 0

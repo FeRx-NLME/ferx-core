@@ -34,6 +34,7 @@ pub(crate) mod saem_imh;
 pub(crate) mod saem_mixture;
 pub(crate) mod saem_objective;
 pub mod sens_outer_gradient;
+pub(crate) mod seqmap;
 pub mod sir;
 pub mod trace;
 pub mod trust_region;

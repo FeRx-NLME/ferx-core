@@ -1326,7 +1326,7 @@ fn the_s_fallback_needs_a_clip_a_non_minimising_estimator_and_an_r_based_request
     assert!(!r_falls_back_to_s(M::FoceI, 1, C::Hessian), "FOCEI minimised it");
     assert!(!r_falls_back_to_s(M::Laplace, 1, C::Sandwich), "Laplace minimised it");
     assert!(!r_falls_back_to_s(M::Saem, 1, C::CrossProduct), "S was asked for");
-    for m in [M::Saem, M::Imp, M::Impmap, M::Vi, M::Bayes] {
+    for m in [M::Saem, M::Imp, M::Impmap, M::Vi, M::Bayes, M::SeqMap] {
         assert!(!estimate_minimises_cov_objective(m), "{m:?}");
     }
     for m in [M::Foce, M::FoceI, M::FoceGn, M::FoceGnHybrid, M::Laplace] {
