@@ -175,6 +175,8 @@ struct Rec {
     code: Vec<Flat>,
     n_regs: u32,
     cse: HashMap<Key, u32, FxBuild>,
+    /// The keys put in `cse`, in order: a body drops its own without a scan of the map.
+    cse_log: Vec<Key>,
     /// Why the recording failed, and whose failure it is ([`FailScope`]).
     failed: Option<(String, FailScope)>,
     /// Whether any register that depends on an input recorded a value that was not finite: the
@@ -202,7 +204,7 @@ struct Rec {
     /// While [`affine_parts`] records its call on state variables: which registers depend on
     /// them. A fold that would guard such a value would make the right-hand side look
     /// non-affine ([`Tr::zero_fold`]).
-    on_u: Option<Vec<bool>>,
+    on_u: Option<std::collections::HashSet<u32, FxBuild>>,
     /// Inside [`affine_parts`]: a literal-zero factor folds ([`Tr::zero_fold`]). Nowhere else:
     /// a loop body runs on trial states that overshoot to `inf`, where its finiteness guard
     /// would fail a body that is correct.
@@ -239,6 +241,7 @@ struct Snapshot {
     pool: usize,
     loops: usize,
     marks: usize,
+    cse_log: usize,
     guard: Option<u32>,
     guarded: std::collections::HashSet<(u32, bool), FxBuild>,
     declined: usize,
@@ -262,10 +265,9 @@ impl Rec {
         let Some(f) = self.code.last() else {
             return;
         };
-        o.resize(self.n_regs as usize, false);
         if let Some(d) = def(f) {
-            if uses(f).into_iter().flatten().any(|v| o[v as usize]) {
-                o[d as usize] = true;
+            if uses(f).into_iter().flatten().any(|v| o.contains(&v)) {
+                o.insert(d);
             }
         }
     }
@@ -316,6 +318,7 @@ impl Rec {
                 self.trace.push((k, d, true));
             }
         }
+        self.cse_log.push(k);
         self.cse.insert(k, d);
     }
     /// What [`Self::restore`] needs to undo everything recorded after this point.
@@ -326,6 +329,7 @@ impl Rec {
             pool: self.pool.len(),
             loops: self.loops.len(),
             marks: self.marks.len(),
+            cse_log: self.cse_log.len(),
             guard: self.guard,
             guarded: self.guarded.clone(),
             declined: self.declined,
@@ -344,6 +348,7 @@ impl Rec {
         self.pool.truncate(s.pool);
         self.loops.truncate(s.loops);
         self.marks.truncate(s.marks);
+        self.cse_log.truncate(s.cse_log);
         self.guard = s.guard;
         self.guarded = s.guarded;
         self.declined = s.declined;
@@ -353,6 +358,15 @@ impl Rec {
         self.cse.retain(|_, d| *d < n);
         self.lits.retain(|d| *d < n);
         self.vals.truncate(n as usize);
+    }
+    /// Forget the hash-consing of the registers from `reg` on that `cse_log` logged from `log` on:
+    /// a body's registers exist only inside it, so nothing outside may share them.
+    fn drop_cse_since(&mut self, log: usize, reg: u32) {
+        for k in self.cse_log.split_off(log.min(self.cse_log.len())) {
+            if self.cse.get(&k).is_some_and(|&d| d >= reg) {
+                self.cse.remove(&k);
+            }
+        }
     }
     /// Drop the instructions from `at` on, and the masks walked over them; returns them.
     fn cut(&mut self, at: usize) -> Vec<Flat> {
@@ -629,6 +643,7 @@ impl Tr {
                         r.pool.push(c);
                         r.code.push(Flat::LoadSeed { d, k: idx });
                         r.lits.insert(d);
+                        r.cse_log.push(key);
                         r.cse.insert(key, d);
                         d
                     }
@@ -661,7 +676,7 @@ impl Tr {
             return None;
         }
         // Not a value on the state variables of the affine check: its guard would read them.
-        if rec(|r| r.on_u.as_ref().is_some_and(|o| o.get(x.r as usize) == Some(&true))) {
+        if rec(|r| r.on_u.as_ref().is_some_and(|o| o.contains(&x.r))) {
             return None;
         }
         x.br_abs_lt(f64::INFINITY).then(|| Self::k(z.v * x.v))
@@ -1662,13 +1677,8 @@ fn affine_parts_folding(
     let before = rec(|r| r.snapshot());
     let u: Vec<Tr> =
         (0..n).map(|_| Tr::mk(0.0, node(None, |d| Flat::LoadK { d, c: 0.0 }), true)).collect();
-    rec(|r| {
-        let mut o = vec![false; r.n_regs as usize];
-        for x in &u {
-            o[x.r as usize] = true;
-        }
-        r.on_u = Some(o);
-    });
+    let on_u0: std::collections::HashSet<u32, FxBuild> = u.iter().map(|x| x.r).collect();
+    rec(|r| r.on_u = Some(on_u0.clone()));
     let mut f = vec![Tr::k(0.0); n];
     rhs(&u, params, Tr::k(t), &mut f);
     rec(|r| r.on_u = None);
@@ -1680,19 +1690,17 @@ fn affine_parts_folding(
         }
     }
     // Affine: no column, and no guard, reads the variables.
-    let (code, guard, n_regs) = rec(|r| (r.code.clone(), r.guard, r.n_regs as usize));
-    let mut on_u = vec![false; n_regs];
-    for x in &u {
-        on_u[x.r as usize] = true;
-    }
-    for g in &code[start..] {
+    let (code, guard) = rec(|r| (r.code[start..].to_vec(), r.guard));
+    let mut on_u = on_u0;
+    for g in &code {
         if let Some(d) = def(g) {
-            if uses(g).into_iter().flatten().any(|v| on_u[v as usize]) {
-                on_u[d as usize] = true;
+            if uses(g).into_iter().flatten().any(|v| on_u.contains(&v)) {
+                on_u.insert(d);
             }
         }
     }
-    if a.iter().any(|x| x.dep && on_u[x.r as usize]) || guard.is_some_and(|g| on_u[g as usize]) {
+    let on = |r: u32| on_u.contains(&r);
+    if a.iter().any(|x| x.dep && on(x.r)) || guard.is_some_and(on) {
         // Not affine in the state: the exact linear path does not apply, which is a decision
         // about the path, not a failure of the recording. Everything the speculative call on
         // the variables recorded goes (its guards read the variables' placeholder values), and
