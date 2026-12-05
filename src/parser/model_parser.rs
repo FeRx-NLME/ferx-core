@@ -16044,6 +16044,66 @@ fn extract_input_rate_terms(
     Ok((cleaned, forcings))
 }
 
+/// Rewrites every `B + sqrt(B*B + C)` in `[odes]` (`sqrt` or `^0.5`, `B*B` or `B^2`, either
+/// operand order) as `P + (P*P + C) / (sqrt(B*B + C) - N)`, with `P = max(B, 0)` and
+/// `N = min(B, 0)` written through `abs` so the plan records no branch. The two are equal,
+/// but the original cancels for `B < 0`: a binding quadratic's free concentration with
+/// `B ≈ −4e7` keeps ~eps·|B| of absolute noise, which an explicit stepper's analytic
+/// η-tangents amplify into a wrong OFV (#2846). Not applied outside `[odes]`, where an `abs` on
+/// a state would mark the model kinked (`prediction_has_kink`).
+fn stable_quadratic_roots(stmts: &mut [Statement]) {
+    fn square_of(e: &Expression) -> Option<&Expression> {
+        match e {
+            Expression::BinOp(a, BinOp::Mul, b) if format!("{a:?}") == format!("{b:?}") => Some(a),
+            Expression::Power(a, p) if matches!(**p, Expression::Literal(v) if v == 2.0) => Some(a),
+            _ => None,
+        }
+    }
+    fn radicand(e: &Expression) -> Option<&Expression> {
+        match e {
+            Expression::UnaryFn(f, a) if f == "sqrt" => Some(a),
+            Expression::Power(a, p) if matches!(**p, Expression::Literal(v) if v == 0.5) => Some(a),
+            _ => None,
+        }
+    }
+    // `C` of `b + s` with `s = sqrt(b*b + C)`.
+    fn root_c(b: &Expression, s: &Expression) -> Option<Expression> {
+        let Expression::BinOp(x, BinOp::Add, y) = radicand(s)? else { return None };
+        let key = format!("{b:?}");
+        [(x, y), (y, x)]
+            .into_iter()
+            .find_map(|(sq, c)| (format!("{:?}", square_of(sq)?) == key).then(|| (**c).clone()))
+    }
+    let bin = |l, op, r| Expression::BinOp(Box::new(l), op, Box::new(r));
+    let mut rewrite = |e: &mut Expression| {
+        let Expression::BinOp(l, BinOp::Add, r) = e else { return };
+        let Some((b, s, c)) = [(&**l, &**r), (&**r, &**l)]
+            .into_iter()
+            .find_map(|(b, s)| root_c(b, s).map(|c| (b.clone(), s.clone(), c)))
+        else {
+            return;
+        };
+        let abs = Expression::UnaryFn("abs".into(), Box::new(b.clone()));
+        let half = |x| bin(Expression::Literal(0.5), BinOp::Mul, x);
+        let p = half(bin(b.clone(), BinOp::Add, abs.clone()));
+        let n = half(bin(b, BinOp::Sub, abs));
+        let num = bin(bin(p.clone(), BinOp::Mul, p.clone()), BinOp::Add, c);
+        *e = bin(p, BinOp::Add, bin(num, BinOp::Div, bin(s, BinOp::Sub, n)));
+    };
+    for s in stmts {
+        match s {
+            Statement::Assign(_, e) | Statement::DiffEq(_, e) => {
+                visit_expr_nodes_mut(e, &mut rewrite)
+            }
+            Statement::If { branches, else_body } => {
+                branches.iter_mut().for_each(|(_, b)| stable_quadratic_roots(b));
+                else_body.iter_mut().for_each(|b| stable_quadratic_roots(b));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Compile the `[odes]` block into an [`crate::ode::OdeSpec`].
 ///
 /// `chz_state_slots` carries the state slots of the **injected** joint-PK-TTE
@@ -16330,6 +16390,7 @@ fn build_ode_spec_with(
     }
     let ode_ctx = ParseCtx::ode(&ode_defined);
     let mut stmts = parse_block_statements(&block_text, ode_ctx, StatementMode::Ode)?;
+    stable_quadratic_roots(&mut stmts);
     if let Some(leaves) = switches {
         ode_switch::instrument(&mut stmts, leaves);
     }

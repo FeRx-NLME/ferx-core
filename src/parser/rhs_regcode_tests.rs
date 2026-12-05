@@ -1270,7 +1270,9 @@ fn sqrt_derivatives_match_finite_differences() {
             f(&z)
         };
         for o in 0..3 {
-            assert_eq!(x2[o].value.to_bits(), y[o].to_bits(), "value, Dual2");
+            // 1 ulp: `x3`'s root compiles with a division (#2846), which `Dual2` takes as
+            // `a · (1/b)`.
+            assert!((x2[o].value - y[o]).abs() <= f64::EPSILON * y[o].abs(), "value, Dual2");
             for i in 0..6 {
                 let fd = (step(&[(i, h)])[o] - step(&[(i, -h)])[o]) / (2.0 * h);
                 for got in [x2[o].grad[i]] {
