@@ -1109,10 +1109,11 @@ fn a_reused_native_jacobian_equals_a_fresh_one_bit_for_bit() {
 }
 
 /// The QSS-TMDD shape that motivated compiling `sqrt` (#2844), plus a bare `sqrt` of a state
-/// so the guard's inputs reach it directly.
+/// so the guard's inputs reach it directly. `x3` is split in halves so that the #2846 root
+/// rewrite leaves it as written: these tests are about `sqrt`, not that rewrite.
 const SQRT_ODES: &str = "  d/dt(x1) = sqrt(x1)
   d/dt(x2) = sqrt(x2 - A) * B
-  d/dt(x3) = 0.5 * ((x3 - x2 - C) + sqrt((x3 - x2 - C) * (x3 - x2 - C) + 4 * C * x3))";
+  d/dt(x3) = 0.5 * (x3 - x2 - C) + 0.5 * sqrt((x3 - x2 - C) * (x3 - x2 - C) + 4 * C * x3)";
 
 /// `sqrt` at its guard, on every route: the `f64` lane VM, the generic interpreter on the
 /// duals, the register code and the native code, bit for bit — at a negative argument, `0`,
@@ -1270,10 +1271,7 @@ fn sqrt_derivatives_match_finite_differences() {
             f(&z)
         };
         for o in 0..3 {
-            // 1 ulp on `x3`: its root compiles with a division (#2846), which `Dual2` takes
-            // as `a · (1/b)`.
-            let ulp = if o == 2 { f64::EPSILON * y[o].abs() } else { 0.0 };
-            assert!((x2[o].value - y[o]).abs() <= ulp, "value, Dual2");
+            assert_eq!(x2[o].value.to_bits(), y[o].to_bits(), "value, Dual2");
             for i in 0..6 {
                 let fd = (step(&[(i, h)])[o] - step(&[(i, -h)])[o]) / (2.0 * h);
                 for got in [x2[o].grad[i]] {
