@@ -353,7 +353,7 @@ struct WalkInputs<'a, T: PkNum> {
 }
 
 /// [`absorption_walk_g`] plus dense `readouts` (#3423), written to the same index of
-/// `readout_out` (prefilled by the caller). A readout branches off a copy of the state at the
+/// `readout_out` (prefilled with `NaN` by the caller). A readout branches off a copy of the state at the
 /// start of its interval and is stepped under the record governing that interval, the rule
 /// of `pk::readouts`; the walk's own state, and so every observation, is untouched.
 fn walk_with_readouts<T: PkNum>(
@@ -372,9 +372,9 @@ fn walk_with_readouts<T: PkNum>(
     if (n_obs == 0 && readouts.is_empty()) || schedule.events.is_empty() {
         return Some(preds);
     }
-    // A non-finite event time makes the subject non-finite (#1189), as on every engine.
+    // A non-finite event time makes the subject non-finite (#1189), as on every engine; the
+    // readouts keep the caller's `NaN` prefill.
     if schedule.non_finite_event_time {
-        readout_out.fill(T::from_f64(f64::NAN));
         return Some(vec![T::from_f64(f64::NAN); n_obs]);
     }
     let gov = governing(schedule, pk_at_dose, pk_at_obs, pk_at_pk_only);
@@ -448,16 +448,8 @@ fn walk_with_readouts<T: PkNum>(
             EventKind::Dose => arrived[ev.orig_idx] = true,
             EventKind::Obs => {
                 let p = pk_now.expect("an observation is a record");
-                // A `NaN` volume is kept, as in `central_concentration_g` (#2039, #2134).
-                let per_volume = |amount: T, vol: T| {
-                    if vol.br_cmp_c(Gt, 0.0) || vol.br_is_nan() {
-                        amount / vol
-                    } else {
-                        zero
-                    }
-                };
                 let conc = per_volume(state[0], p.v);
-                preds[ev.orig_idx] = observed_conc(state[0], p.v);
+                preds[ev.orig_idx] = floor_at_zero(conc);
                 if let Some(s) = states.as_deref_mut() {
                     // The analytical state convention (`single_dose_states`): the kernel
                     // `depot` as an amount, central and peripheral as concentrations.
@@ -476,8 +468,7 @@ fn walk_with_readouts<T: PkNum>(
                         vec![depot, conc]
                     };
                     // Floored like `analytical_state_at_times` (a `NaN` is kept).
-                    s[ev.orig_idx] =
-                        row.into_iter().map(|x| T::select_if(Lt, x, zero, zero, x)).collect();
+                    s[ev.orig_idx] = row.into_iter().map(floor_at_zero).collect();
                 }
             }
             EventKind::DoseRecord | EventKind::PkOnly => {}
@@ -505,10 +496,23 @@ fn walk_with_readouts<T: PkNum>(
 /// The central concentration an observation reads: `amount / V`, floored at `0`, with a
 /// `NaN` volume or amount kept (#2039, #2134).
 fn observed_conc<T: PkNum>(amount: T, vol: T) -> T {
+    floor_at_zero(per_volume(amount, vol))
+}
+
+/// `amount / vol`, `0` for a non-positive volume; a `NaN` volume is kept, as in
+/// `central_concentration_g` (#2039, #2134).
+fn per_volume<T: PkNum>(amount: T, vol: T) -> T {
+    if vol.br_cmp_c(Gt, 0.0) || vol.br_is_nan() {
+        amount / vol
+    } else {
+        T::from_f64(0.0)
+    }
+}
+
+/// `x` floored at `0`. `x < 0` is false for `NaN`, which is kept rather than floored.
+fn floor_at_zero<T: PkNum>(x: T) -> T {
     let zero = T::from_f64(0.0);
-    let conc = if vol.br_cmp_c(Gt, 0.0) || vol.br_is_nan() { amount / vol } else { zero };
-    // `conc < 0` is false for `NaN`, which is kept rather than floored to 0.
-    T::select_if(Lt, conc, zero, zero, conc)
+    T::select_if(Lt, x, zero, zero, x)
 }
 
 /// One interval step of the walk: the disposition decay plus every arrived dose's window.

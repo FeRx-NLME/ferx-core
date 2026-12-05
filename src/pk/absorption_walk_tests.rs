@@ -1244,6 +1244,49 @@ fn nan_cases() -> Vec<(CompiledModel, Subject, usize)> {
     ]
 }
 
+/// The dense readouts (#3423) carry the walk's own verdicts. At each observation time an
+/// `After` readout is that observation's prediction bit for bit (0, finite or `NaN`). Just
+/// before it, with no dose arriving in between, a readout is `NaN` exactly when that
+/// observation is. Past the last event a readout is `NaN` exactly when any observation is
+/// (no fixture here has an onset acting only after its last observation).
+fn assert_readouts_mirror_the_walk(
+    label: &str, model: &CompiledModel, subject: &Subject, at_dose: &[PkParams],
+    at_obs: &[PkParams], preds: &[f64],
+) {
+    use crate::pk::readouts::Readout;
+    const GAP: f64 = 0.01;
+    let end = subject.obs_times.last().unwrap() + 5.0;
+    let mut rs = vec![Readout::after(end)];
+    for &t in &subject.obs_times {
+        rs.push(Readout::after(t - GAP));
+        rs.push(Readout::after(t));
+    }
+    rs.sort_by(|a, b| a.time.total_cmp(&b.time));
+    let dense = absorption_walk_readouts(model.pk_model, subject, at_dose, at_obs, &[], &rs)
+        .unwrap_or_else(|| panic!("{label}: the walk serves the readouts"));
+    let same = |a: f64, b: f64| (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits();
+    for (j, &t) in subject.obs_times.iter().enumerate() {
+        let arrives_between = subject.doses.iter().zip(at_dose).any(|(d, p)| {
+            let a = d.time + p.lagtime();
+            a > t - GAP && a <= t
+        });
+        assert!(!arrives_between, "{label}: premise — no arrival in ({}, {t}]", t - GAP);
+        let at = rs.iter().position(|r| r.time == t).unwrap();
+        assert!(same(dense[at], preds[j]), "{label}: t = {t}: {} vs {}", dense[at], preds[j]);
+        let before = rs.iter().position(|r| r.time == t - GAP).unwrap();
+        assert_eq!(
+            dense[before].is_nan(),
+            preds[j].is_nan(),
+            "{label}: t = {}: {} next to {}",
+            t - GAP,
+            dense[before],
+            preds[j]
+        );
+    }
+    let tail = *dense.last().unwrap();
+    assert_eq!(tail.is_nan(), preds.iter().any(|p| p.is_nan()), "{label}: tail {tail}");
+}
+
 /// #2134: a `NaN` `CL`, `V` or `V2` from one observation record on, or a `NaN` kernel
 /// parameter on one dose record, is served `NaN` from the record it reaches on, and every
 /// record before it keeps the walk's ordinary value — bit for bit, states included. The
@@ -1280,6 +1323,7 @@ fn a_nan_parameter_from_one_record_on_is_served_as_nan_by_the_walk() {
             Some(&mut clean_states),
         )
         .expect("inside the domain");
+        assert_readouts_mirror_the_walk(&name, &model, &subject, &dose, &obs, &clean);
         assert!(
             subject.doses[1].time + pk.lagtime() < subject.obs_times[bad_from]
                 && subject.doses[1].time + pk.lagtime() > subject.obs_times[bad_from - 1],
@@ -1312,6 +1356,8 @@ fn a_nan_parameter_from_one_record_on_is_served_as_nan_by_the_walk() {
                 Some(&mut states),
             )
             .unwrap_or_else(|| panic!("{name} {label}: the walk serves a NaN, not the twin"));
+            let l = format!("{name} {label}");
+            assert_readouts_mirror_the_walk(&l, &model, &subject, &at_dose, &at_obs, &preds);
             for j in 0..preds.len() {
                 if j < bad_from {
                     assert!(
@@ -1333,6 +1379,31 @@ fn a_nan_parameter_from_one_record_on_is_served_as_nan_by_the_walk() {
                 }
             }
         }
+    }
+}
+
+/// A `NaN` lagtime on one dose record makes an event time non-finite: the walk serves every
+/// observation `NaN` (#1189), and every dense readout (#3423) is `NaN` too, including those
+/// before that dose.
+#[test]
+fn a_nan_lagtime_makes_every_readout_nan() {
+    use crate::pk::readouts::Readout;
+    for (model, subject, _) in nan_cases() {
+        let name = format!("{:?}", model.pk_model);
+        let theta = model.default_params.theta.clone();
+        let pk =
+            (model.pk_param_fn)(&theta, &[ETA_V, 0.0, 0.0, 0.0, 0.0], &subject.covariates, 0.0);
+        let mut at_dose = vec![pk; subject.doses.len()];
+        at_dose[1].values[crate::types::PK_IDX_LAGTIME] = f64::NAN;
+        let at_obs = vec![pk; subject.obs_times.len()];
+        let preds =
+            absorption_walk_predictions(model.pk_model, &subject, &at_dose, &at_obs, &[], None)
+                .unwrap_or_else(|| panic!("{name}: the walk serves this subject"));
+        assert!(preds.iter().all(|p| p.is_nan()), "{name}: {preds:?}");
+        let rs: Vec<Readout> = (0..=40).map(|k| Readout::after(k as f64 * 0.75)).collect();
+        let dense = absorption_walk_readouts(model.pk_model, &subject, &at_dose, &at_obs, &[], &rs)
+            .unwrap_or_else(|| panic!("{name}: the walk serves the readouts"));
+        assert!(dense.iter().all(|v| v.is_nan()), "{name}: {dense:?}");
     }
 }
 
@@ -1502,6 +1573,8 @@ fn a_nan_wins_over_a_finite_non_physical_parameter_in_the_walk() {
             let preds =
                 absorption_walk_predictions(model.pk_model, &subject, &at_dose, &at_obs, &[], None)
                     .unwrap_or_else(|| panic!("{name} {label}: the walk serves this subject"));
+            let l = format!("{name} {label}");
+            assert_readouts_mirror_the_walk(&l, &model, &subject, &at_dose, &at_obs, &preds);
             for (j, p) in preds.iter().enumerate() {
                 if j >= bad_from {
                     assert!(p.is_nan(), "{name} {label}: record {j} must be NaN, not {p}");
