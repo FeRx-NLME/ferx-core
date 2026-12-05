@@ -156,7 +156,8 @@ pub(crate) enum DenseUnsupported {
     ClosedFormAbsorption,
     /// An analytic `y = <expr>` output, `[initial_conditions]` on a closed form, or `[frem]`.
     OutputTransform,
-    /// Observations on more than one compartment: which one a readout reads is ambiguous.
+    /// Observations on more than one compartment, and a column that names none with
+    /// `cmt = N` (#3443): which one a readout reads is ambiguous.
     SeveralObservedCompartments,
 }
 
@@ -173,11 +174,12 @@ impl DenseUnsupported {
     }
 }
 
-/// Whether [`individual_predictions_at`] serves `subject`: the one predicate it and the
-/// `W_DERIVED_DENSE_UNSUPPORTED` warning ask.
+/// Whether [`individual_predictions_at`] serves `subject` for a column naming compartment `cmt`
+/// (`cmt = N`, #3443), and the 1-based CMT its readouts read: `cmt`, else the subject's one
+/// observed compartment. The one predicate it and the `W_DERIVED_DENSE_UNSUPPORTED` warning ask.
 pub(crate) fn dense_support(
-    model: &CompiledModel, subject: &Subject,
-) -> Result<(), DenseUnsupported> {
+    model: &CompiledModel, subject: &Subject, cmt: Option<usize>,
+) -> Result<usize, DenseUnsupported> {
     let analytic = model.ode_spec.is_none();
     if model.is_algebraic() || (analytic && !super::subject_feeds_analytical_pk(model, subject)) {
         return Err(DenseUnsupported::NoCompartments);
@@ -187,60 +189,82 @@ pub(crate) fn dense_support(
     {
         return Err(DenseUnsupported::OutputTransform);
     }
-    let cmt = subject.obs_cmts.first().copied().unwrap_or(0);
-    if subject.obs_cmts.iter().any(|&c| c != cmt) {
+    if let Some(n) = cmt {
+        return Ok(n);
+    }
+    let first = subject.obs_cmts.first().copied().unwrap_or(0);
+    if subject.obs_cmts.iter().any(|&c| c != first) {
         return Err(DenseUnsupported::SeveralObservedCompartments);
     }
-    Ok(())
+    Ok(first)
 }
 
 /// `W_DERIVED_DENSE_UNSUPPORTED` (#3423): the `[derived]` columns reading `IPRED`/`PRED` on a
-/// dense model grid, and per engine the number of subjects [`dense_support`] refuses, whose
-/// values in those columns are `NaN`. `None` when no column asks or every subject is served.
+/// dense model grid, and per column and engine the number of subjects [`dense_support`] refuses
+/// for that column's `cmt` (#3443), whose values in it are `NaN`. Columns refused alike share a
+/// sentence. `None` when no column asks or every subject is served.
 pub(crate) fn dense_unsupported_warning(
     model: &CompiledModel, subjects: &[Subject],
 ) -> Option<String> {
     use crate::types::{AggFunction, DerivedKind};
-    let columns: Vec<String> = model
-        .derived_exprs
-        .iter()
-        .filter(|s| s.dense_prediction)
-        .map(|s| {
-            let f = match &s.kind {
-                DerivedKind::Aggregate { func: AggFunction::Max, .. } => "max",
-                DerivedKind::Aggregate { func: AggFunction::Min, .. } => "min",
-                DerivedKind::Aggregate { func: AggFunction::Tmax, .. } => "tmax",
-                DerivedKind::Integral { .. } => "integral",
-                DerivedKind::PerRow { .. } => "expression",
-            };
-            format!("`{}` ({f})", s.name)
-        })
-        .collect();
-    if columns.is_empty() {
-        return None;
-    }
-    let mut refused: Vec<(DenseUnsupported, usize)> = Vec::new();
-    for e in subjects.iter().filter_map(|s| dense_support(model, s).err()) {
-        match refused.iter_mut().find(|(r, _)| *r == e) {
-            Some((_, n)) => *n += 1,
-            None => refused.push((e, 1)),
+    // (refusals per engine, columns refused that way), in column order.
+    let mut groups: Vec<(Vec<(DenseUnsupported, usize)>, Vec<String>)> = Vec::new();
+    for spec in model.derived_exprs.iter().filter(|s| s.dense_prediction) {
+        let (f, cmt) = match &spec.kind {
+            DerivedKind::Aggregate { func: AggFunction::Max, cmt, .. } => ("max", *cmt),
+            DerivedKind::Aggregate { func: AggFunction::Min, cmt, .. } => ("min", *cmt),
+            DerivedKind::Aggregate { func: AggFunction::Tmax, cmt, .. } => ("tmax", *cmt),
+            DerivedKind::Integral { cmt, .. } => ("integral", *cmt),
+            DerivedKind::PerRow { .. } => ("expression", None),
+        };
+        let mut refused: Vec<(DenseUnsupported, usize)> = Vec::new();
+        for e in subjects.iter().filter_map(|s| dense_support(model, s, cmt).err()) {
+            match refused.iter_mut().find(|(r, _)| *r == e) {
+                Some((_, n)) => *n += 1,
+                None => refused.push((e, 1)),
+            }
+        }
+        if refused.is_empty() {
+            continue;
+        }
+        let column = format!("`{}` ({f})", spec.name);
+        match groups.iter_mut().find(|(r, _)| *r == refused) {
+            Some((_, cols)) => cols.push(column),
+            None => groups.push((refused, vec![column])),
         }
     }
-    if refused.is_empty() {
+    if groups.is_empty() {
         return None;
     }
-    let engines: Vec<String> = refused
+    let sentences: Vec<String> = groups
         .iter()
-        .map(|(e, n)| format!("{n} subject{} ({})", if *n == 1 { "" } else { "s" }, e.engine()))
+        .map(|(refused, columns)| {
+            let engines: Vec<String> = refused
+                .iter()
+                .map(|(e, n)| {
+                    format!("{n} subject{} ({})", if *n == 1 { "" } else { "s" }, e.engine())
+                })
+                .collect();
+            format!(
+                "[derived] {} read{} IPRED/PRED on a dense model grid, which the prediction \
+                 engine of {} cannot evaluate between records; the value is NaN for those \
+                 subjects.",
+                columns.join(", "),
+                if columns.len() == 1 { "s" } else { "" },
+                engines.join(", "),
+            )
+        })
         .collect();
-    Some(format!(
-        "W_DERIVED_DENSE_UNSUPPORTED: [derived] {} read{} IPRED/PRED on a dense model grid, \
-         which the prediction engine of {} cannot evaluate between records; the value is NaN \
-         for those subjects.",
-        columns.join(", "),
-        if columns.len() == 1 { "s" } else { "" },
-        engines.join(", "),
-    ))
+    let several = groups
+        .iter()
+        .any(|(r, _)| r.iter().any(|(e, _)| *e == DenseUnsupported::SeveralObservedCompartments));
+    let hint = if several {
+        " Name the compartment such a column reads with `cmt = N`, e.g. \
+         `max(IPRED, step=0.1, cmt=2)`; it also restricts the observation rows to CMT N."
+    } else {
+        ""
+    };
+    Some(format!("W_DERIVED_DENSE_UNSUPPORTED: {}{hint}", sentences.join(" ")))
 }
 
 /// The individual prediction at each of `readouts` (sorted), on the observation scale the
@@ -254,10 +278,9 @@ pub(crate) fn dense_unsupported_warning(
 /// rounding, and one engine serves every subject.
 pub(crate) fn individual_predictions_at<K: AsRef<[f64]>>(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], kappas: &[K],
-    readouts: &[Readout],
+    cmt: Option<usize>, readouts: &[Readout],
 ) -> Result<Vec<f64>, DenseUnsupported> {
-    dense_support(model, subject)?;
-    let cmt = subject.obs_cmts.first().copied().unwrap_or(0);
+    let read_cmt = dense_support(model, subject, cmt)?;
     let mut out = vec![f64::NAN; readouts.len()];
     if readouts.is_empty() {
         return Ok(out);
@@ -304,6 +327,7 @@ pub(crate) fn individual_predictions_at<K: AsRef<[f64]>>(
             &p.reset,
             &super::pk_only_run_through(model, subject),
             None,
+            read_cmt,
             readouts,
             &mut out,
         );
@@ -321,7 +345,7 @@ pub(crate) fn individual_predictions_at<K: AsRef<[f64]>>(
             model.effective_for(subject)
         };
         if route.ode_spec.is_some() {
-            return individual_predictions_at(route, subject, theta, eta, kappas, readouts);
+            return individual_predictions_at(route, subject, theta, eta, kappas, cmt, readouts);
         }
         let walked = super::absorption_walk::walk_structural(model, subject)
             .then(|| {
@@ -349,6 +373,7 @@ pub(crate) fn individual_predictions_at<K: AsRef<[f64]>>(
                     theta,
                     eta,
                     kappas,
+                    cmt,
                     readouts,
                 );
             }
@@ -380,7 +405,7 @@ pub(crate) fn individual_predictions_at<K: AsRef<[f64]>>(
                 &combined_for(occ),
                 cov,
                 subject.param_time_at(r.time),
-                cmt,
+                read_cmt,
             );
             *v = super::divide_by_obs_scale(*v, scale);
         }
@@ -495,6 +520,7 @@ mod tests {
                 &p.reset,
                 &run_through,
                 None,
+                0,
                 rs,
                 out,
             )
@@ -569,8 +595,8 @@ mod tests {
         let theta = model.default_params.theta.clone();
         let kappas = [vec![-0.3], vec![0.4]];
         let rs = [Readout::after(23.8)];
-        let got =
-            individual_predictions_at(&model, &subj, &theta, &[0.0], &kappas, &rs).unwrap()[0];
+        let got = individual_predictions_at(&model, &subj, &theta, &[0.0], &kappas, None, &rs)
+            .unwrap()[0];
         // The oracle: `predict_iov` with a sample added at 23.8 labelled occasion `o`.
         let at = |o: f64| {
             let csv = oral_csv("OCC", &|t| if t == 23.8 { o } else { occ(t) }, &[23.8]);
@@ -635,7 +661,8 @@ mod tests {
         let eta = [0.1];
         let rs: Vec<Readout> = (0..=340).map(|k| Readout::after(k as f64 / 10.0)).collect();
         let none: [Vec<f64>; 0] = [];
-        let dense = individual_predictions_at(&model, &subj, &theta, &eta, &none, &rs).unwrap();
+        let dense =
+            individual_predictions_at(&model, &subj, &theta, &eta, &none, None, &rs).unwrap();
         let plain = crate::pk::compute_predictions_with_tv(&model, &subj, &theta, &eta);
         let mut worst = 0.0_f64;
         for (j, &t) in subj.obs_times.iter().enumerate() {
@@ -672,7 +699,8 @@ mod tests {
         let theta = model.default_params.theta.clone();
         let kappas = [vec![-0.3], vec![0.4]];
         let rs = [Readout::after(23.8), Readout::after(31.5)];
-        let got = individual_predictions_at(&model, &subj, &theta, &[0.0], &kappas, &rs).unwrap();
+        let got =
+            individual_predictions_at(&model, &subj, &theta, &[0.0], &kappas, None, &rs).unwrap();
         let at = |t: f64, o: f64| {
             let csv = oral_csv("OCC", &|x| if x == t { o } else { occ(x) }, &[t]);
             let s = subject_from(&format!("tr2o{t}{o}"), &csv, Some("OCC"));
@@ -712,7 +740,8 @@ mod tests {
         let kappas: Vec<Vec<f64>> =
             (0..24).map(|i| vec![0.3 * ((i % 5) as f64 - 2.0) / 2.0]).collect();
         let rs: Vec<Readout> = subj.obs_times.iter().map(|&t| Readout::after(t)).collect();
-        let dense = individual_predictions_at(&model, &subj, &theta, &[0.1], &kappas, &rs).unwrap();
+        let dense =
+            individual_predictions_at(&model, &subj, &theta, &[0.1], &kappas, None, &rs).unwrap();
         let ipred = crate::pk::predict_iov(&model, &subj, &theta, &[0.1], &kappas);
         let mut worst = 0.0_f64;
         for ((&t, d), p) in subj.obs_times.iter().zip(&dense).zip(&ipred) {
@@ -738,7 +767,8 @@ mod tests {
         let theta = model.default_params.theta.clone();
         let kappas = [vec![-0.3], vec![0.4]];
         let rs: Vec<Readout> = subj.obs_times.iter().map(|&t| Readout::after(t)).collect();
-        let got = individual_predictions_at(&model, &subj, &theta, &[0.0], &kappas, &rs).unwrap();
+        let got =
+            individual_predictions_at(&model, &subj, &theta, &[0.0], &kappas, None, &rs).unwrap();
         let ipred = crate::pk::predict_iov(&model, &subj, &theta, &[0.0], &kappas);
         let mut worst = 0.0_f64;
         for ((&t, g), p) in subj.obs_times.iter().zip(&got).zip(&ipred) {
@@ -765,7 +795,8 @@ mod tests {
         let theta = model.default_params.theta.clone();
         let rs: Vec<Readout> = (0..=115).map(|k| Readout::after(k as f64 / 10.0)).collect();
         let none: [Vec<f64>; 0] = [];
-        let dense = individual_predictions_at(&model, &subj, &theta, &[0.0], &none, &rs).unwrap();
+        let dense =
+            individual_predictions_at(&model, &subj, &theta, &[0.0], &none, None, &rs).unwrap();
         let plain = crate::pk::compute_predictions_with_tv(&model, &subj, &theta, &[0.0]);
         let mut worst = 0.0_f64;
         for (j, &t) in subj.obs_times.iter().enumerate() {
@@ -802,5 +833,222 @@ mod tests {
         assert_eq!(c.take_through(2.0, false), 3..5);
         assert_eq!(c.take_through(2.0, true), 5..5);
         assert_eq!(c.rest(), 5..6);
+    }
+
+    /// Doses into CMT 1 at 0, 12, 24; samples alternating between CMT 1 (parent) and CMT 2
+    /// (metabolite), so each compartment has its own sample times.
+    fn two_cmt_csv() -> String {
+        let mut s = String::from("ID,TIME,DV,EVID,AMT,CMT,MDV\n");
+        let obs = [(1.5, 1), (3.0, 2), (11.5, 2), (14.0, 1), (17.0, 2), (23.5, 1), (25.0, 2)];
+        let mut rows: Vec<(f64, u8, String)> =
+            [0.0, 12.0, 24.0].iter().map(|&t| (t, 0, format!("1,{t},.,1,100,1,1"))).collect();
+        rows.extend(obs.iter().map(|&(t, c)| (t, 1, format!("1,{t},1,0,.,{c},0"))));
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_, _, r) in rows {
+            s.push_str(&r);
+            s.push('\n');
+        }
+        s
+    }
+
+    /// 3a (#3443): on a parent + metabolite ODE (`y[CMT=1]`, `y[CMT=2]`), a column naming
+    /// `cmt = N` reads compartment N's readout: at each CMT-N sample, the sample's own sdtab
+    /// `IPRED`, bit for bit. Naming none refuses the subject.
+    #[test]
+    fn ode_readouts_read_the_named_compartment() {
+        let model = parse_model_string(
+            "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  theta TVCLM(1.0, 0.01, 100.0)
+  theta TVVM(10.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+  CLM = TVCLM
+  VM = TVVM
+[structural_model]
+  ode(states=[parent, metab])
+[odes]
+  d/dt(parent) = -CL / V * parent
+  d/dt(metab)  = CL / V * parent - CLM / VM * metab
+[scaling]
+  y[CMT=1] = parent / V
+  y[CMT=2] = metab / VM
+[error_model]
+  DV ~ proportional(PROP_ERR)
+",
+        )
+        .unwrap();
+        let subj = subject_from("cmt3a", &two_cmt_csv(), None);
+        let (theta, eta) = (model.default_params.theta.clone(), [0.1]);
+        let none: [Vec<f64>; 0] = [];
+        let rs: Vec<Readout> = subj.obs_times.iter().map(|&t| Readout::after(t)).collect();
+        let plain = crate::pk::compute_predictions_with_tv(&model, &subj, &theta, &eta);
+        let read = |c| individual_predictions_at(&model, &subj, &theta, &eta, &none, c, &rs);
+        let (on1, on2) = (read(Some(1)).unwrap(), read(Some(2)).unwrap());
+        for (j, &c) in subj.obs_cmts.iter().enumerate() {
+            let (own, other) = if c == 1 { (on1[j], on2[j]) } else { (on2[j], on1[j]) };
+            assert_eq!(own.to_bits(), plain[j].to_bits(), "t = {}, CMT {c}", subj.obs_times[j]);
+            // The other compartment's readout is a different number: the fixture is live.
+            assert!((other - own).abs() > 1e-3 * own.abs(), "t = {}: {other} vs {own}", rs[j].time);
+        }
+        assert_eq!(read(None), Err(DenseUnsupported::SeveralObservedCompartments));
+    }
+
+    /// 3c (#3443): closed-form transit reads the same walk on every compartment (only a
+    /// per-compartment output or `[scaling]` tells them apart, and the closed form has none), so
+    /// a subject observed on two compartments is served once the column names one; naming none
+    /// refuses it.
+    #[test]
+    fn transit_readouts_on_two_observed_compartments_need_cmt() {
+        let model = transit_model(None);
+        let subj = subject_from("cmt3c", &two_cmt_csv(), None);
+        assert!(super::super::absorption_walk::walk_structural(&model, &subj));
+        let theta = model.default_params.theta.clone();
+        let none: [Vec<f64>; 0] = [];
+        let rs: Vec<Readout> = subj.obs_times.iter().map(|&t| Readout::after(t)).collect();
+        let plain = crate::pk::compute_predictions_with_tv(&model, &subj, &theta, &[0.1]);
+        let read = |c| individual_predictions_at(&model, &subj, &theta, &[0.1], &none, c, &rs);
+        for c in [1, 2] {
+            let got = read(Some(c)).unwrap();
+            for (j, (g, p)) in got.iter().zip(&plain).enumerate() {
+                assert!(p.is_finite() && *p > 1e-3, "t = {}", rs[j].time);
+                assert!(((g - p) / p).abs() < 1e-12, "cmt {c}, t = {}: {g} vs {p}", rs[j].time);
+            }
+        }
+        assert_eq!(read(None), Err(DenseUnsupported::SeveralObservedCompartments));
+    }
+
+    /// The warning's input space (#3443): one row per (subject's observed compartments, the
+    /// column's `cmt`). Only a subject on several compartments with a column naming none, and
+    /// an engine with no readouts, warn; the `cmt = N` hint only in the first case.
+    #[test]
+    fn dense_unsupported_warning_input_space() {
+        let ode = |derived: &str| {
+            parse_model_string(&format!(
+                "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+[structural_model]
+  ode(states=[parent, metab])
+[odes]
+  d/dt(parent) = -CL / V * parent
+  d/dt(metab)  = CL / V * parent - metab
+[scaling]
+  y[CMT=1] = parent / V
+  y[CMT=2] = metab / V
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[derived]
+{derived}
+"
+            ))
+            .unwrap()
+        };
+        let one = subject_from("w1", &oral_csv("X", &|_| 0.0, &[]), None);
+        let several = subject_from("w2", &two_cmt_csv(), None);
+        assert_eq!(one.obs_cmts.iter().max(), Some(&1));
+        assert!(several.obs_cmts.contains(&1) && several.obs_cmts.contains(&2));
+        for (derived, subjects, warns) in [
+            ("  A = max(IPRED, step=0.1)", vec![one.clone()], false),
+            ("  A = max(IPRED, step=0.1, cmt=1)", vec![one.clone()], false),
+            ("  A = max(IPRED, step=0.1, cmt=2)", vec![one.clone()], false),
+            ("  A = max(IPRED, step=0.1, cmt=2)", vec![several.clone()], false),
+            ("  A = max(IPRED, step=0.1)", vec![several.clone(), one.clone()], true),
+        ] {
+            let w = dense_unsupported_warning(&ode(derived), &subjects);
+            assert_eq!(w.is_some(), warns, "{derived} on {} subject(s): {w:?}", subjects.len());
+        }
+        // Several compartments, one column naming none and one naming CMT 2: only the first is
+        // refused, for the one subject on several compartments.
+        let w = dense_unsupported_warning(
+            &ode("  A = max(IPRED, step=0.1)\n  B = integral(IPRED, from=0, to=24, cmt=2)"),
+            &[several.clone(), one.clone()],
+        )
+        .unwrap();
+        for needle in [
+            "W_DERIVED_DENSE_UNSUPPORTED: [derived] `A` (max) reads IPRED/PRED",
+            "1 subject (several observed compartments)",
+            "the value is NaN for those subjects.",
+            "Name the compartment such a column reads with `cmt = N`",
+            "restricts the observation rows to CMT N.",
+        ] {
+            assert!(w.contains(needle), "missing {needle:?}: {w}");
+        }
+        for absent in ["`B`", "initial amounts", "FREM", "compartment-free"] {
+            assert!(!w.contains(absent), "must not say {absent:?}: {w}");
+        }
+        // A compartment-free model: its own engine, and no `cmt` hint.
+        let algebraic = parse_model_string(
+            "[parameters]
+  theta E0(1.0, 0.01, 100.0)
+  omega ETA_E0 ~ 0.09
+  sigma ADD ~ 0.1 (sd)
+[individual_parameters]
+  E = E0 * exp(ETA_E0)
+[structural_model]
+  y = E * TIME
+[error_model]
+  DV ~ additive(ADD)
+[derived]
+  A = max(IPRED, step=0.1)
+",
+        )
+        .unwrap();
+        let w = dense_unsupported_warning(&algebraic, &[several]).unwrap();
+        assert!(w.contains("1 subject (compartment-free (algebraic) prediction)"), "{w}");
+        assert!(!w.contains("cmt"), "{w}");
+    }
+
+    /// #3443: under per-compartment `[scaling]` a `cmt = N` readout takes CMT N's divisor, so
+    /// at each CMT-N sample it is that sample's sdtab `IPRED` (the closed form has one
+    /// concentration; only the divisor tells the compartments apart).
+    #[test]
+    fn readouts_take_the_named_compartments_scale() {
+        let model = parse_model_string(
+            "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  theta TVKA(1.0, 0.01, 50.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+  KA = TVKA
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+[scaling]
+  obs_scale[CMT=1] = 1
+  obs_scale[CMT=2] = 4
+[error_model]
+  DV ~ proportional(PROP_ERR)
+",
+        )
+        .unwrap();
+        assert!(matches!(model.scaling, crate::types::ScalingSpec::PerCmt(_)));
+        let subj = subject_from("cmtsc", &two_cmt_csv(), None);
+        let (theta, eta) = (model.default_params.theta.clone(), [0.1]);
+        let none: [Vec<f64>; 0] = [];
+        let rs: Vec<Readout> = subj.obs_times.iter().map(|&t| Readout::after(t)).collect();
+        let plain = crate::pk::compute_predictions_with_tv(&model, &subj, &theta, &eta);
+        let read = |c| individual_predictions_at(&model, &subj, &theta, &eta, &none, Some(c), &rs);
+        let (on1, on2) = (read(1).unwrap(), read(2).unwrap());
+        for (j, &c) in subj.obs_cmts.iter().enumerate() {
+            let own = if c == 1 { on1[j] } else { on2[j] };
+            assert!(plain[j].is_finite() && plain[j] > 1e-3, "t = {}", rs[j].time);
+            let gap = ((own - plain[j]) / plain[j]).abs();
+            // Measured ≤ 1.8e-16 (one rounding of the division).
+            assert!(gap < 1e-14, "t = {}, CMT {c}: {own} vs {}", rs[j].time, plain[j]);
+            assert!(((on1[j] / on2[j]) - 4.0).abs() < 1e-12, "t = {}", rs[j].time);
+        }
     }
 }

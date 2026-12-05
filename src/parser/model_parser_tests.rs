@@ -37715,6 +37715,78 @@ fn parse_dense_aggregate_and_obs_keywords() {
     }
 }
 
+/// 3d (#3443): `cmt = N` on the aggregates and `integral()` is a positive integer naming a
+/// compartment the model reads: one of its compartments, or a `y[CMT=N]` entry under a
+/// per-compartment output. On a `DV` aggregate it only selects rows. Each refusal has a passing
+/// twin.
+#[test]
+fn parse_derived_cmt_keyword() {
+    let cmt_of = |src: &str| {
+        parse_full_model(src).map(|p| match &p.model.derived_exprs[0].kind {
+            DerivedKind::Aggregate { cmt, .. } | DerivedKind::Integral { cmt, .. } => *cmt,
+            DerivedKind::PerRow { .. } => panic!("expected an aggregate or integral"),
+        })
+    };
+    let iv = |line: &str| cmt_of(&minimal_model_with_derived(line));
+    assert_eq!(iv("A = max(IPRED, step=0.1, cmt=1)"), Ok(Some(1)));
+    assert_eq!(iv("A = integral(IPRED, from=0, to=12, cmt=1)"), Ok(Some(1)));
+    assert_eq!(iv("A = max(IPRED, step=0.1)"), Ok(None));
+    // A DV aggregate takes it as a row selection (no grid; no warning about it).
+    let p = parse_full_model(&minimal_model_with_derived("A = max(DV, cmt=1)")).unwrap();
+    assert!(matches!(p.model.derived_exprs[0].kind, DerivedKind::Aggregate { cmt: Some(1), .. }));
+    assert!(
+        !p.model.parse_warnings.iter().any(|w| w.contains("cmt")),
+        "{:?}",
+        p.model.parse_warnings
+    );
+    for (bad, needle) in [
+        ("A = max(IPRED, step=0.1, cmt=0)", "max(): `cmt=` takes a compartment number"),
+        ("A = tmax(IPRED, step=0.1, cmt=1.5)", "tmax(): `cmt=` takes a compartment number"),
+        ("A = integral(IPRED, from=0, to=12, cmt=-2)", "got -2"),
+        // `one_cpt_iv` has one compartment.
+        (
+            "A = min(IPRED, step=0.1, cmt=2)",
+            "`A`: `cmt = 2` names no compartment this model reads; it can read CMT 1",
+        ),
+    ] {
+        let err = iv(bad).err().unwrap_or_else(|| panic!("{bad} must be refused"));
+        assert!(err.contains(needle), "{bad}: {err}");
+    }
+    // A per-compartment output: the `y[CMT=N]` keys, not the state count, are the choices.
+    let per_cmt = |n: usize| {
+        format!(
+            "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+[structural_model]
+  ode(states=[parent, metab, sink])
+[odes]
+  d/dt(parent) = -CL / V * parent
+  d/dt(metab)  = CL / V * parent - metab
+  d/dt(sink)   = metab
+[scaling]
+  y[CMT=1] = parent / V
+  y[CMT=3] = metab / V
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[derived]
+  M = max(IPRED, step=0.1, cmt={n})
+"
+        )
+    };
+    assert_eq!(cmt_of(&per_cmt(3)), Ok(Some(3)));
+    let err = cmt_of(&per_cmt(2)).unwrap_err();
+    assert!(
+        err.contains("`cmt = 2` names no compartment this model reads; it can read CMT 1, 3"),
+        "{err}"
+    );
+}
+
 /// #3426 r1 B2: a grid point has no `DV`, so `step=` on an aggregate whose value or filter
 /// reads `DV` is dropped with `W_DERIVED_STEP_IGNORED` (it gave `-inf` / the last grid time),
 /// and kept, silently, when neither does.

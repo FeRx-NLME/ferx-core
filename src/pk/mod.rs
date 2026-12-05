@@ -1747,6 +1747,7 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
             reset_params.as_slice(),
             &pk_only_run_through(model, subject),
             None,
+            0,
             &[],
             &mut [],
         )
@@ -2634,6 +2635,7 @@ pub(crate) fn compute_predictions_with_tv_recycle_with_schedule(
                 &scratch.reset,
                 &pk_only_run_through(model, subject),
                 None,
+                0,
                 &[],
                 &mut [],
             )

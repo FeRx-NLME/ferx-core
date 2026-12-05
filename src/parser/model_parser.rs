@@ -6890,6 +6890,7 @@ pub fn parse_full_model_with(
             &mut derived_warnings,
         )?;
         model.derived_exprs = derived_exprs;
+        check_derived_cmts(&model)?;
         model.indiv_param_partials.derived_reads = derived_reads;
         model.parse_warnings.extend(derived_warnings);
     }
@@ -7805,14 +7806,15 @@ fn cond_refs_compartments(cond: &Condition, ode_state_names: &[String]) -> bool 
 }
 
 /// The keyword arguments `integral()` and the `max`/`min`/`tmax` aggregates share (#3423):
-/// a window (`from=`/`to=`, or `window=` with `anchor=`), a model-grid `step=`, and — for
-/// `integral()` only (`allow_obs`) — `obs = true`.
+/// a window (`from=`/`to=`, or `window=` with `anchor=`), a model-grid `step=`, the compartment
+/// `cmt = N` (#3443), and — for `integral()` only (`allow_obs`) — `obs = true`.
 struct WindowStepArgs {
     window: Option<IntegralWindow>,
     /// `from=` given without `to=`: the missing-argument error names `to=`.
     from_only: bool,
     step: Option<f64>,
     obs: bool,
+    cmt: Option<usize>,
 }
 
 fn parse_window_step_args(
@@ -7824,6 +7826,7 @@ fn parse_window_step_args(
     let mut anchor_val: f64 = 0.0;
     let mut step_val: Option<f64> = None;
     let mut obs = false;
+    let mut cmt: Option<usize> = None;
     for arg in args {
         if let [Token::Ident(k), Token::Eq, Token::Ident(b)] = arg {
             if allow_obs && k.eq_ignore_ascii_case("obs") {
@@ -7859,6 +7862,15 @@ fn parse_window_step_args(
                 }
                 step_val = Some(v);
             }
+            "cmt" => {
+                if v < 1.0 || v.fract() != 0.0 || v > u32::MAX as f64 {
+                    return Err(format!(
+                        "[derived] {fname}(): `cmt=` takes a compartment number (a positive \
+                         integer, as in the data's CMT column), got {v}"
+                    ));
+                }
+                cmt = Some(v as usize);
+            }
             other => {
                 return Err(format!("[derived] {fname}(): unknown keyword argument `{other}`"))
             }
@@ -7876,14 +7888,73 @@ fn parse_window_step_args(
             (Some(f), Some(t)) => Some(IntegralWindow::Explicit { from: f, to: t }),
             (None, None) => None,
             (Some(_), None) => {
-                return Ok(WindowStepArgs { window: None, from_only: true, step: step_val, obs })
+                return Ok(WindowStepArgs {
+                    window: None,
+                    from_only: true,
+                    step: step_val,
+                    obs,
+                    cmt,
+                })
             }
             (None, Some(_)) => {
                 return Err(format!("[derived] {fname}(): missing required argument `from=`"))
             }
         }
     };
-    Ok(WindowStepArgs { window, from_only: false, step: step_val, obs })
+    Ok(WindowStepArgs { window, from_only: false, step: step_val, obs, cmt })
+}
+
+/// The compartments a `[derived]` `cmt = N` (#3443) may name: the `y[CMT=N]` entries of a
+/// per-compartment readout, else the model's compartments (`1..=n`); and, under per-compartment
+/// `[scaling]`, only those with a scale. `None` for a compartment-free model, where `cmt=` only
+/// selects rows.
+fn derived_cmt_choices(model: &CompiledModel) -> Option<Vec<usize>> {
+    if model.is_algebraic() {
+        return None;
+    }
+    let readout = match &model.ode_spec {
+        Some(ode) => Some(&ode.readout),
+        None => model.analytic_readout.as_ref().map(|r| &r.readout),
+    };
+    let mut choices: Vec<usize> = match readout {
+        Some(crate::ode::OdeReadout::PerCmt(map)) => map.keys().copied().collect(),
+        _ => {
+            let n = match &model.ode_spec {
+                Some(ode) => ode.state_names.len(),
+                None => model.analytical_compartment_names().len(),
+            };
+            (1..=n).collect()
+        }
+    };
+    if let ScalingSpec::PerCmt(map) = &model.scaling {
+        choices.retain(|c| map.contains_key(c));
+    }
+    choices.sort_unstable();
+    Some(choices)
+}
+
+/// Every `[derived]` `cmt = N` (#3443) names a compartment of the model ([`derived_cmt_choices`]).
+fn check_derived_cmts(model: &CompiledModel) -> Result<(), String> {
+    let Some(choices) = derived_cmt_choices(model) else {
+        return Ok(());
+    };
+    for spec in &model.derived_exprs {
+        let (DerivedKind::Aggregate { cmt: Some(n), .. }
+        | DerivedKind::Integral { cmt: Some(n), .. }) = &spec.kind
+        else {
+            continue;
+        };
+        if !choices.contains(n) {
+            let list: Vec<String> = choices.iter().map(|c| c.to_string()).collect();
+            return Err(format!(
+                "[derived] `{}`: `cmt = {n}` names no compartment this model reads; it can read \
+                 CMT {}",
+                spec.name,
+                list.join(", ")
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Returns true if the expression subtree reads the model prediction (`IPRED` or `PRED`).
@@ -7991,6 +8062,7 @@ fn parse_integral_kind(
         uses_compartments,
         window: int_window,
         step: int_step,
+        cmt: kw.cmt,
     };
     Ok((kind, reads_pred))
 }
@@ -8232,6 +8304,7 @@ fn parse_derived_block(
                         filter,
                         step,
                         window: kw.window,
+                        cmt: kw.cmt,
                     };
                     (kind, value_uses || filter_uses)
                 }
