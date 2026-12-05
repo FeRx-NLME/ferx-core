@@ -146,9 +146,13 @@ pub(crate) enum DenseUnsupported {
     /// A compartment-free model (#811), or a subject with no Gaussian observation.
     NoCompartments,
     /// Closed-form transit / inverse-Gaussian absorption that its walk declines, on a model
-    /// with no ODE twin. Such a subject is rejected up front
-    /// (`check_absorption_closed_form_support`, `check_absorption_flip_flop_no_twin`), so
-    /// [`individual_predictions_at`] returns it only defensively and [`dense_support`] never.
+    /// with no ODE twin. The up-front checks (`check_absorption_closed_form_support`,
+    /// `check_absorption_flip_flop_no_twin`) catch this at the typical values only, so
+    /// [`individual_predictions_at`] returns it for a subject that is flip-flop at its own
+    /// η̂ but not at η = 0; the fit already flags that subject
+    /// (`absorption_flip_flop_ebe_warning`: its `IPRED` is the clamped 0). [`dense_support`]
+    /// is parameter-free and never returns it, so such a subject's `NaN` grid read is not
+    /// counted in `W_DERIVED_DENSE_UNSUPPORTED`.
     ClosedFormAbsorption,
     /// An analytic `y = <expr>` output, `[initial_conditions]` on a closed form, or `[frem]`.
     OutputTransform,
@@ -304,6 +308,21 @@ pub(crate) fn individual_predictions_at<K: AsRef<[f64]>>(
             &mut out,
         );
     } else if super::absorption_walk::is_absorption_closed_form(model.pk_model) {
+        // The engine the sdtab `IPRED` takes for this subject at these parameters
+        // (`effective_model_for_eval`, and `effective_model_for_eval_iov`'s split under IOV),
+        // so a dense readout and the `IPRED` at the same time come from one engine: a
+        // subject outside the walk's gradient scope (#1560) reads the twin here too, and a
+        // dense `max` cannot sit below the sampled one by the twin's tolerance.
+        let route = if kappas.is_empty() {
+            super::effective_model_for_eval(model, subject, theta, eta)
+        } else if super::absorption_walk::walk_eligible(model, subject) {
+            model
+        } else {
+            model.effective_for(subject)
+        };
+        if route.ode_spec.is_some() {
+            return individual_predictions_at(route, subject, theta, eta, kappas, readouts);
+        }
         let walked = super::absorption_walk::walk_structural(model, subject)
             .then(|| {
                 super::absorption_walk::absorption_walk_readouts(
@@ -318,8 +337,8 @@ pub(crate) fn individual_predictions_at<K: AsRef<[f64]>>(
             .flatten();
         match walked {
             Some(v) => out = v,
-            // The walk declines (a periodic SS dose, an infusion, a reset, a `TIME` read, or
-            // an IG flip-flop pair): the twin serves, as it serves the sdtab (#719).
+            // The walk declines a pair outside its tilting domain (`walk_domain`, e.g. an IG
+            // flip-flop pair): the twin serves, as `absorption_walk_or_twin` sends the sdtab.
             None => {
                 let Some(twin) = &model.absorption_ode_equivalent else {
                     return Err(DenseUnsupported::ClosedFormAbsorption);
@@ -566,14 +585,19 @@ mod tests {
         assert!((wrong - oracle).abs() / oracle > 1e-3, "fixture inert: {wrong} vs {oracle}");
     }
 
-    /// A 2-cpt closed-form transit model, with κ on `CL` when `kappa`.
-    fn transit_model(kappa: bool) -> CompiledModel {
-        let (k, iov) = if kappa {
-            ("  kappa KAPPA_CL ~ 0.04\n", "[fit_options]\n  iov_column = OCC\n")
+    /// A 2-cpt closed-form transit model, with one κ on the parameter `kappa_on` names
+    /// (`"CL"` or `"V1"`).
+    fn transit_model(kappa_on: Option<&str>) -> CompiledModel {
+        let (k, iov) = if kappa_on.is_some() {
+            ("  kappa KAPPA ~ 0.04\n", "[fit_options]\n  iov_column = OCC\n")
         } else {
             ("", "")
         };
-        let cl = if kappa { "TVCL * exp(ETA_CL + KAPPA_CL)" } else { "TVCL * exp(ETA_CL)" };
+        let cl = match kappa_on {
+            Some("CL") => "TVCL * exp(ETA_CL + KAPPA)",
+            _ => "TVCL * exp(ETA_CL)",
+        };
+        let v1 = if kappa_on == Some("V1") { "TVV1 * exp(KAPPA)" } else { "TVV1" };
         parse_model_string(&format!(
             "[parameters]
   theta TVCL(2.0, 0.01, 100.0)
@@ -585,7 +609,7 @@ mod tests {
 {k}  sigma PROP_ERR ~ 0.1 (sd)
 [individual_parameters]
   CL = {cl}
-  V1 = TVV1
+  V1 = {v1}
   Q = TVQ
   V2 = TVV2
   MTT = TVMTT
@@ -604,7 +628,7 @@ mod tests {
     /// formula), and at an observation the observation's own prediction.
     #[test]
     fn transit_walk_readouts_match_the_static_closed_form() {
-        let model = transit_model(false);
+        let model = transit_model(None);
         let subj = subject_from("tr1", &oral_csv("X", &|_| 0.0, &[]), None);
         assert!(super::super::absorption_walk::walk_structural(&model, &subj));
         let theta = model.default_params.theta.clone();
@@ -642,7 +666,7 @@ mod tests {
     /// t = 24 dose opens occasion 2), as on the other walks.
     #[test]
     fn transit_iov_readout_takes_the_governing_records_occasion() {
-        let model = transit_model(true);
+        let model = transit_model(Some("CL"));
         let occ = |t: f64| if t < 24.0 { 1.0 } else { 2.0 };
         let subj = subject_from("tr2", &oral_csv("OCC", &occ, &[]), Some("OCC"));
         let theta = model.default_params.theta.clone();
@@ -668,11 +692,71 @@ mod tests {
         }
     }
 
+    /// A subject the walk could read but whose `IPRED` comes from the twin (24 occasions: a
+    /// stacked IOV width past the walk's gradient scope, `walk_eligible`) reads its readouts
+    /// from the twin too. At the observation times the twin takes no extra stop, so the two
+    /// agree to rounding rather than to the twin's tolerance against the walk.
+    #[test]
+    fn transit_readouts_take_the_ipred_engine_outside_the_walk_scope() {
+        let model = transit_model(Some("CL"));
+        let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,MDV,OCC\n");
+        for i in 0..24 {
+            let (t, o) = (12.0 * i as f64, i + 1);
+            csv += &format!("1,{t},.,1,100,1,1,{o}\n1,{},1,0,.,1,0,{o}\n", t + 2.0);
+            csv += &format!("1,{},1,0,.,1,0,{o}\n", t + 8.0);
+        }
+        let subj = subject_from("tr5", &csv, Some("OCC"));
+        assert!(super::super::absorption_walk::walk_structural(&model, &subj));
+        assert!(!super::super::absorption_walk::walk_eligible(&model, &subj));
+        let theta = model.default_params.theta.clone();
+        let kappas: Vec<Vec<f64>> =
+            (0..24).map(|i| vec![0.3 * ((i % 5) as f64 - 2.0) / 2.0]).collect();
+        let rs: Vec<Readout> = subj.obs_times.iter().map(|&t| Readout::after(t)).collect();
+        let dense = individual_predictions_at(&model, &subj, &theta, &[0.1], &kappas, &rs).unwrap();
+        let ipred = crate::pk::predict_iov(&model, &subj, &theta, &[0.1], &kappas);
+        let mut worst = 0.0_f64;
+        for ((&t, d), p) in subj.obs_times.iter().zip(&dense).zip(&ipred) {
+            let err = (d - p).abs() / p;
+            assert!(err.is_finite(), "t = {t}: {d} vs {p}");
+            worst = worst.max(err);
+        }
+        eprintln!("transit readouts vs twin IPRED outside the walk scope: worst rel {worst:e}");
+        // Measured 0 (bit-equal). Reading this subject by the walk instead gives the walk's
+        // exact value, off the twin's IPRED by its tolerance.
+        assert!(worst < 1e-12, "{worst:e}");
+    }
+
+    /// An `After` readout at a record time reads that record's `V`, as the observation there
+    /// does, not the `V` of the next record governing the interval after it. κ on `V1`, and
+    /// the 23.5 h observation (occasion 1) is followed by the 24 h dose (occasion 2).
+    #[test]
+    fn transit_after_readout_at_a_record_reads_that_records_volume() {
+        let model = transit_model(Some("V1"));
+        let occ = |t: f64| if t < 24.0 { 1.0 } else { 2.0 };
+        let subj = subject_from("tr4", &oral_csv("OCC", &occ, &[]), Some("OCC"));
+        assert!(super::super::absorption_walk::walk_eligible(&model, &subj));
+        let theta = model.default_params.theta.clone();
+        let kappas = [vec![-0.3], vec![0.4]];
+        let rs: Vec<Readout> = subj.obs_times.iter().map(|&t| Readout::after(t)).collect();
+        let got = individual_predictions_at(&model, &subj, &theta, &[0.0], &kappas, &rs).unwrap();
+        let ipred = crate::pk::predict_iov(&model, &subj, &theta, &[0.0], &kappas);
+        let mut worst = 0.0_f64;
+        for ((&t, g), p) in subj.obs_times.iter().zip(&got).zip(&ipred) {
+            let err = (g - p).abs() / p;
+            assert!(err.is_finite(), "t = {t}: {g} vs {p}");
+            worst = worst.max(err);
+        }
+        eprintln!("transit After readouts vs IPRED, κ on V1: worst rel {worst:e}");
+        // Measured 0 (bit-equal). Reading the next record's V instead is off by e^0.7 at
+        // 23.5 h.
+        assert!(worst < 1e-12, "{worst:e}");
+    }
+
     /// A transit subject the walk does not cover (an SS dose) reads its ODE twin, as its
     /// sdtab does (#719): the readout at an observation equals that observation.
     #[test]
     fn transit_ss_subject_reads_the_twin() {
-        let model = transit_model(false);
+        let model = transit_model(None);
         let csv = "ID,TIME,DV,EVID,AMT,CMT,MDV,SS,II\n\
                    1,0,.,1,100,1,1,1,12\n1,1.5,1,0,.,1,0,0,0\n1,6,1,0,.,1,0,0,0\n\
                    1,11.5,1,0,.,1,0,0,0\n";
