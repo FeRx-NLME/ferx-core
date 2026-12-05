@@ -1066,6 +1066,7 @@ fn dense_columns_leave_every_fit_number_bit_identical() {
 
 /// T10 (#3423): an engine with no readouts gets NaN and one warning naming the column, the
 /// engine and the subject count; never the IOV or covariate wording of the `CMT` siblings.
+/// Closed-form transit has readouts (its walk): finite, and no warning.
 #[test]
 fn dense_read_on_an_unsupported_engine_is_nan_with_one_warning() {
     let transit = "[parameters]
@@ -1097,10 +1098,23 @@ fn dense_read_on_an_unsupported_engine_is_nan_with_one_warning() {
   covariance = false
 ";
     let res = dense::fit_on("t10", transit, &dense::sparse_csv(None), None);
+    assert!(!res.warnings.iter().any(|w| w.contains("W_DERIVED_DENSE_UNSUPPORTED")));
+    for sr in &res.subjects {
+        assert!(dense::col(sr, "CMAX").iter().all(|x| x.is_finite()));
+    }
+    let init = transit
+        .replace("  theta TVMTT(2.0, 0.01, 50.0)\n", "  theta TVKA(1.0, 0.01, 50.0)\n")
+        .replace("  MTT = TVMTT\n  NTR = 3\n", "  KA = TVKA\n")
+        .replace(
+            "pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)\n",
+            "pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\n[initial_conditions]\n  init(central) = 0.5 * V\n",
+        );
+    assert!(init.contains("[initial_conditions]") && !init.contains("MTT"), "{init}");
+    let res = dense::fit_on("t10i", &init, &dense::sparse_csv(None), None);
     let w: Vec<&String> =
         res.warnings.iter().filter(|w| w.contains("W_DERIVED_DENSE_UNSUPPORTED")).collect();
     assert_eq!(w.len(), 1, "{:?}", res.warnings);
-    for needle in ["`CMAX` (max)", "6 subjects", "transit/IG", "NaN"] {
+    for needle in ["`CMAX` (max)", "6 subjects", "initial amounts", "NaN"] {
         assert!(w[0].contains(needle), "missing {needle:?}: {}", w[0]);
     }
     for absent in ["CMAX_ROWS", "IOV", "kappa", "covariate"] {
