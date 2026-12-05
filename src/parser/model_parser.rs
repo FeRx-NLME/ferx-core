@@ -19028,10 +19028,12 @@ fn expression_start(ty: &str, line: &str) -> usize {
 ///
 /// A placeholder goes only if its declaration is its single mention in `[parameters]` and its
 /// other mentions all sit in [`ZERO_ETA_EXPRESSION_BLOCKS`], and it carries no `prior(...)`; a
-/// block goes whole or not at all.
-/// No η goes when it would leave no η (SAEM, IMP, IMPMAP and Bayes refuse a model with none),
-/// and no κ when it would leave no κ.
-/// Returns the one `W_ZERO_FIX_ETA_DROPPED` note, or nothing.
+/// block goes whole or not at all. No κ goes when it would leave no κ. Every η goes, leaving
+/// none, only when [`may_drop_every_eta`] holds: the file's method chain is FOCE, FOCEI or
+/// Laplace, which fit a model with no η as it is (#3381). SAEM, IMP, IMPMAP and Bayes refuse such
+/// a model, and the Gauss-Newton methods and VI are not reliable on one, so under those the
+/// placeholders stay. A method set at call time meets the no-random-effects refusal, which then
+/// names the placeholders. Returns the one `W_ZERO_FIX_ETA_DROPPED` note, or nothing.
 fn apply_zero_fix_etas(
     extracted: &mut ExtractedBlocks, level_bindings: &LevelBindings,
 ) -> Vec<String> {
@@ -19095,7 +19097,9 @@ fn apply_zero_fix_etas(
         .filter(|g| g.iter().all(goes))
         .flatten()
         .collect();
-    if etas.len() >= omegas.len() + blocks.iter().map(|b| b.names.len()).sum::<usize>() {
+    let all = etas.len() >= omegas.len() + blocks.iter().map(|b| b.names.len()).sum::<usize>();
+    let every = all && may_drop_every_eta(extracted);
+    if all && !every {
         etas.clear();
     }
     let mut kappa_names: Vec<String> = kappas
@@ -19149,6 +19153,12 @@ fn apply_zero_fix_etas(
         let named = extracted.named.get_mut(ty).into_iter().flat_map(|m| m.values_mut());
         named.flatten().for_each(|l| rewrite(ty, l));
     }
+    let none_left = if every {
+        " The model has no random effect left: it is fitted as a fixed-effects model, and a \
+         method that needs one is refused (#3381)."
+    } else {
+        ""
+    };
     let kind = |word: &str, names: &[String]| {
         (!names.is_empty()).then(|| format!("{word} {} ~ 0 FIX", names.join(", ")))
     };
@@ -19157,10 +19167,26 @@ fn apply_zero_fix_etas(
     vec![format!(
         "{ZERO_FIX_ETA_TOKEN}: {} {} held at 0 and removed from the model, as NONMEM holds \
          `$OMEGA 0 FIX`: no row in Ω, Ω_IOV, the EBEs or the shrinkage tables, and a supplied \
-         Ω, omega_iov or per-subject η sized for the declared shape is refused (#3150).",
+         Ω, omega_iov or per-subject η sized for the declared shape is refused (#3150).{none_left}",
         what.join(" and "),
         if dropped.len() == 1 { "is" } else { "are" },
     )]
+}
+
+/// Whether [`apply_zero_fix_etas`] may take out every η of the model: every stage of its own
+/// `[fit_options]` method chain is FOCE, FOCEI or Laplace (the default is `focei`), and it
+/// declares no `kappa` and no `[mixture]`, whose shape without an η this pass does not decide. A
+/// block that does not parse keeps the placeholders; its error is reported later.
+fn may_drop_every_eta(extracted: &ExtractedBlocks) -> bool {
+    let fit = match extracted.unnamed.get("fit_options") {
+        Some(lines) => parse_fit_options(lines).ok(),
+        None => Some(FitOptions::default()),
+    };
+    let kappa = Regex::new(r"(?i)^\s*(kappa|block_kappa)\b").unwrap();
+    use EstimationMethod::{Foce, FoceI, Laplace};
+    fit.is_some_and(|o| o.method_chain().iter().all(|m| matches!(m, Foce | FoceI | Laplace)))
+        && !extracted.unnamed.get("parameters").into_iter().flatten().any(|l| kappa.is_match(l))
+        && !extracted.unnamed.contains_key("mixture")
 }
 
 fn parse_parameters(
