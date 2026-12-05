@@ -109,11 +109,24 @@ pub(super) struct StallEscape {
     pub(super) g: Vec<f64>,
 }
 
+/// What [`stall_escape`] made of a stall.
+pub(super) enum Stall {
+    /// A small gradient, a Clarke-stationary point, or one with no lower point along the hull's
+    /// descent direction: certified as before.
+    Clean,
+    /// A lower point along the hull's descent direction.
+    Escape(StallEscape),
+    /// Non-finite gradient samples or objective values stopped the check: certified, and flagged
+    /// in `W_EBE_NOT_STATIONARY` (#3205).
+    Uncleared,
+}
+
 /// The search stalled at `x` (objective `f0`), stepping from a point whose raw gradient was
-/// `g_prev`. `None` when the gradient at `x` is below [`STALL_GNORM`], when `x` is stationary in
-/// Clarke's sense (it is certified as before) or no lower point was found (likewise); otherwise
-/// a lower point reached along the descent direction of the gradients sampled `±SAMPLE_RADIUS`
-/// along each axis. The caller restarts its metric from it.
+/// `g_prev`. [`Stall::Clean`] when the gradient at `x` is below [`STALL_GNORM`], `x` is
+/// stationary in Clarke's sense, or no lower point was found; [`Stall::Uncleared`] when a
+/// non-finite sample or objective stopped the check; otherwise a lower point reached along the
+/// descent direction of the gradients sampled `±SAMPLE_RADIUS` along each axis, from which the
+/// caller restarts its metric.
 ///
 /// `‖g_prev‖ < STALL_GNORM` declines without a gradient evaluation, so a stall on a smooth
 /// objective stays free; the gate itself is the stalled point's own raw ‖∇f(x)‖, the quantity
@@ -121,14 +134,14 @@ pub(super) struct StallEscape {
 pub(super) fn stall_escape(
     obj: &dyn Fn(&[f64]) -> f64, grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &[f64], f0: f64,
     g_prev: &[f64],
-) -> Option<StallEscape> {
+) -> Stall {
     let l2 = |v: &[f64]| v.iter().map(|c| c * c).sum::<f64>().sqrt();
     if !(l2(g_prev) >= STALL_GNORM) {
-        return None;
+        return Stall::Clean;
     }
     let g0 = grad(x);
     if !(l2(&g0) >= STALL_GNORM) {
-        return None;
+        return Stall::Clean;
     }
     let n = x.len();
     let mut gs = vec![g0];
@@ -140,20 +153,21 @@ pub(super) fn stall_escape(
         }
     }
     if gs.iter().flatten().any(|v| !v.is_finite()) {
-        return None;
+        return Stall::Uncleared;
     }
     let hull = min_norm_hull(&gs);
     let norm = l2(&hull);
     if norm < HULL_STATIONARY {
-        return None;
+        return Stall::Clean;
     }
     let lower = |f: f64| f < f0 - 1e-9 * (1.0 + f0.abs());
     let at = |t: f64| -> Vec<f64> { (0..n).map(|k| x[k] - t * hull[k]).collect() };
-    let (mut best_t, mut best_f) = (0.0, f0);
+    let (mut best_t, mut best_f, mut blocked) = (0.0, f0, false);
     let mut t = SAMPLE_RADIUS / norm;
     for _ in 0..MAX_DOUBLINGS {
         let f = obj(&at(t));
         if !f.is_finite() {
+            blocked = true;
             break;
         }
         if lower(f) && f < best_f {
@@ -163,11 +177,14 @@ pub(super) fn stall_escape(
         }
         t *= 2.0;
     }
-    (best_t > 0.0).then(|| {
-        let p = at(best_t);
-        let g = grad(&p);
-        StallEscape { x: p, f: best_f, g }
-    })
+    if best_t == 0.0 {
+        // No lower point along the descent direction: at the objective's resolution, a minimum,
+        // unless a non-finite value stopped the walk.
+        return if blocked { Stall::Uncleared } else { Stall::Clean };
+    }
+    let p = at(best_t);
+    let g = grad(&p);
+    Stall::Escape(StallEscape { x: p, f: best_f, g })
 }
 
 /// Restarts from a kick of each informative coordinate of the incumbent `x` (objective `nll`)

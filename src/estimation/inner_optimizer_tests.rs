@@ -1233,6 +1233,7 @@ fn test_ebe_result_converged_flag() {
         hard_reject: false,
         screen_moved: false,
         twin_moved: false,
+        kink_stall: false,
     };
     assert!(r.converged);
     assert!(!r.used_fallback);
@@ -1713,6 +1714,7 @@ fn test_inner_loop_stats_min_obs_filter() {
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
         },
         EbeResult {
             eta: nalgebra::DVector::zeros(1),
@@ -1728,6 +1730,7 @@ fn test_inner_loop_stats_min_obs_filter() {
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
         },
     ];
     // Simulate filter: first subject has 1 obs (below min_obs=2), second has 3 obs.
@@ -1764,6 +1767,7 @@ fn test_inner_loop_stats_counts_hard_reject_regardless_of_obs() {
         hard_reject,
         screen_moved: false,
         twin_moved: false,
+        kink_stall: false,
     };
     // One hard-rejected subject with a single observation, one normal subject.
     let results = [make(true), make(false)];
@@ -6443,6 +6447,7 @@ fn an_unusable_predicted_start_or_end_takes_the_mode() {
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
         };
         // Unconverged and rescued by Nelder–Mead is not an outright failure (on an ODE model
         // that is the gradient-noise floor at a genuine mode); only the objective decides.
@@ -7205,6 +7210,7 @@ mod guard_stop {
             hard_reject,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
             ipreds: None,
         }
     }
