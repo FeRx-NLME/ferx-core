@@ -2213,7 +2213,7 @@ pub fn simulate_with_uncertainty(
 /// collected over every draw. `postfit::non_fit_diagnostics` documents what that bundle
 /// includes and leaves out.
 ///
-/// Refuses, with the `E_TRANSIT_FLIP_FLOP` / `E_IG_FLIP_FLOP` code `simulate()` uses, when the
+/// Refuses, with the `E_IG_FLIP_FLOP` code `simulate()` uses, when the
 /// fit's point estimate is itself in that flip-flop regime, or when every one of `n > 0` draws
 /// is skipped.
 ///
@@ -2421,7 +2421,7 @@ pub(super) fn simulate_uncertainty_draws(
     sim_warnings.extend(degenerate.warnings_by_draw());
     if let Some(reason) = first_reason {
         if skipped.len() == draws.len() {
-            first_error(&all_uncertainty_draws_skipped_diags(model, draws.len(), &reason))?;
+            first_error(&all_uncertainty_draws_skipped_diags(draws.len(), &reason))?;
         }
         sim_warnings.push(uncertainty_draws_skipped_warning(model, &skipped, draws.len()));
     }

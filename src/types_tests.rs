@@ -1006,16 +1006,18 @@ fn classify_warning_flip_flop_beats_optimizer_health() {
     // also contains "degenerating", which the generic optimizer-health branch keys
     // on ("degenerate"), so the flip-flop branch must precede it to type these
     // `flip_flop`. These are representative proxies of the real emitters
-    // (src/api.rs ~2596 and ~6613); the drift-proof end-to-end check on the actual
-    // emitted string lives in `flip_flop_ebe_warning_fires_for_twinless_transit_crosser`.
+    // (`W_IG_FLIP_FLOP` in `api/validation.rs` and `absorption_flip_flop_ebe_warning` in
+    // `api/postfit.rs`; transit has none since #3258); the drift-proof end-to-end check on the
+    // actual emitted string lives in
+    // `flip_flop_ebe_warning_fires_for_a_twinless_crosser_and_never_for_transit`.
     for msg in [
-        "one_cpt_transit disposition rate (0.5000) ≥ transit rate KTR = (n+1)/mtt \
+        "one_cpt_ig disposition rate (0.5000) ≥ IG abscissa 1/(2·MAT·CV²) \
              (0.2000) at typical values (subject 3): the flip-flop regime, outside the \
              analytic absorption closed form's convergence domain. ferx automatically \
-             evaluates the equivalent ODE transit model for such parameters.",
-        "one_cpt_transit subject(s) [3] enter the analytic absorption closed form's \
-             clamp region — the flip-flop regime (disposition rate ≥ transit rate KTR = \
-             (n+1)/mtt), or (for a 2-cpt model) coincident disposition eigenvalues — at \
+             evaluates the equivalent ODE igd model for such parameters.",
+        "one_cpt_ig subject(s) [3] enter the analytic absorption closed form's \
+             clamp region — the flip-flop regime (disposition rate ≥ IG abscissa \
+             1/(2·MAT·CV²)), or (for a 2-cpt model) coincident disposition eigenvalues — at \
              their fitted empirical-Bayes estimates, silently degenerating those \
              subjects' likelihood contributions.",
     ] {

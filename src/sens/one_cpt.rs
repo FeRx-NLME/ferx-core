@@ -82,12 +82,10 @@ pub fn one_cpt_transit_g<T: PkNum>(amt: f64, t: T, cl: T, v: T, n: T, mtt: T, f_
 
 /// As [`one_cpt_transit_g`] but with a generic amount `amt` (issue #524 init path).
 ///
-/// Domain: the exponential-tilting closed form converges only for `ke = CL/V` below
-/// the transit rate `KTR = (n+1)/mtt` (the absorption-rate-limited regime). Outside
-/// it — invalid params, or flip-flop `ke ≥ KTR` — this returns `0.0`, matching the
-/// sibling closed forms' invalid-parameter convention (penalising the optimiser back
-/// into the valid region rather than letting `convolve_1cpt` emit a NaN; `mgf`'s own
-/// `debug_assert` then never fires on this guarded path).
+/// Domain: every valid parameter set, flip-flop `ke ≥ KTR = (n+1)/mtt` included
+/// (`convolve_1cpt` takes the series form there, #3258). Invalid params return `0.0`,
+/// matching the sibling closed forms' invalid-parameter convention (penalising the
+/// optimiser back into the valid region).
 ///
 /// A `NaN` `ke` or `KTR` (a `NaN` `CL`, `V`, `n` or `MTT`) is served as `NaN`, as the
 /// superposition, event-driven and ODE engines serve it (#2134), so the objective is
@@ -117,10 +115,10 @@ pub fn one_cpt_transit_amt_g<T: PkNum>(amt: T, t: T, cl: T, v: T, n: T, mtt: T, 
     if ke.br_is_nan() || ktr.br_is_nan() {
         return nan_jet(ke + ktr);
     }
-    // Proceed only when `ke < KTR` is *definitely* true. Written `!(ke < ktr)` rather
-    // than `ke >= ktr` so nothing but a finite in-domain pair reaches `mgf`'s
-    // `debug_assert` (#386).
-    if !(ke.br_cmp(crate::sens::num::BranchCmp::Lt, ktr)) {
+    // Every finite `ke` is in the closed form's domain: past `KTR·(1 − δ)` it takes the
+    // series form (flip-flop included, #3258). An infinite one (`CL = ∞`) is non-physical:
+    // the penalty `0`, as the flip-flop clamp used to give it.
+    if !ke.br_abs_lt(f64::INFINITY) {
         return T::from_f64(0.0);
     }
     let abs = TransitAbsorption { n, mtt };
@@ -583,9 +581,9 @@ mod tests {
         }
     }
 
-    /// Out-of-domain / invalid params return `0.0` (the sibling closed forms'
-    /// invalid-parameter convention): bad `n`/`mtt`, and the flip-flop
-    /// `ke = CL/V ≥ KTR = (n+1)/mtt`.
+    /// Invalid params return `0.0` (the sibling closed forms' invalid-parameter convention):
+    /// bad `n`/`mtt`. The flip-flop `ke = CL/V ≥ KTR = (n+1)/mtt` is served, not clamped
+    /// (#3258): dies when the `!(ke < KTR) → 0` clamp is restored.
     #[test]
     fn one_cpt_transit_amt_guards_return_zero() {
         let z = 0.0_f64;
@@ -593,15 +591,17 @@ mod tests {
         assert_eq!(one_cpt_transit_g::<f64>(100.0, 1.0, 1.0, 10.0, -0.5, 1.5, 1.0), z);
         // mtt = 0 → invalid-param guard
         assert_eq!(one_cpt_transit_g::<f64>(100.0, 1.0, 1.0, 10.0, 3.0, 0.0, 1.0), z);
-        // ke = CL/V = 3.0 ≥ KTR = (3+1)/1.5 ≈ 2.67 → flip-flop guard
-        assert_eq!(one_cpt_transit_g::<f64>(100.0, 1.0, 30.0, 10.0, 3.0, 1.5, 1.0), z);
+        // ke = CL/V = 3.0 ≥ KTR = (3+1)/1.5 ≈ 2.67: flip-flop, served.
+        let ff = one_cpt_transit_g::<f64>(100.0, 1.0, 30.0, 10.0, 3.0, 1.5, 1.0);
+        assert!(ff > 0.0 && ff.is_finite(), "flip-flop is served: {ff}");
     }
 
     /// #2134: a `NaN` `CL`, `V` or kernel parameter is served as `NaN` by the static
     /// transit and IG closed forms, on `f64` and on `Dual2`, where both used to return 0
     /// through the flip-flop guard. `CL = V = ∞` (`ke = ∞/∞`, the transient #386 guarded
     /// against) is served the same `NaN` and does not reach `mgf`'s `debug_assert`. A
-    /// finite flip-flop still reads 0, so the straddle is in this test.
+    /// finite flip-flop still reads 0 for IG (transit serves it, #3258), so the straddle is in
+    /// this test.
     ///
     /// Mutations (run): restore `return T::from_f64(0.0)` for the `NaN` arm in either
     /// closed form → that kernel's rows die; return a bare `T::from_f64(f64::NAN)` (zero
@@ -622,7 +622,9 @@ mod tests {
             ("ig", &ig, 2.0, 0.5),
         ] {
             assert!(f(cl, v, a, b) > 0.0, "{kernel}: the valid control");
-            assert_eq!(f(30.0, 10.0, a, b), 0.0, "{kernel}: a finite flip-flop reads 0");
+            // A finite flip-flop: IG clamps it to 0, transit serves it (#3258).
+            let ff = f(30.0, 10.0, a, b);
+            assert_eq!(ff == 0.0, kernel == "ig", "{kernel}: a finite flip-flop reads {ff}");
             for (label, p) in [
                 ("CL", (nan, v, a, b)),
                 ("V", (cl, nan, a, b)),

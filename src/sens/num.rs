@@ -459,6 +459,14 @@ pub trait PkNum:
     fn gamma_pq(self, x: Self, upper: bool) -> Self {
         crate::stats::special::gamma_pq_g(self, x, upper)
     }
+    /// The transit flip-flop series `S(self, y) = ₁F₁(1; self + 1; −y)`, for `self > 0` and
+    /// any finite `y`: the factor that carries the transit closed form past the absorption
+    /// rate (#3258). A recording type (#2786) records it as one primitive rather than its
+    /// value-dependent summation.
+    #[inline]
+    fn transit_series(self, y: Self) -> Self {
+        crate::stats::special::transit_series_g(self, y)
+    }
     /// Whether every **derivative** component is finite — the gradient, and the Hessian
     /// block when the type carries one. Says nothing about `val`, which a
     /// caller checks separately.

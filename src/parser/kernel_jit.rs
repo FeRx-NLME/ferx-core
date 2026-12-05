@@ -594,6 +594,10 @@ const T_CEIL: u8 = 33;
 const T_ROUND: u8 = 34;
 const T_SQRT_VM: u8 = 35;
 const T_GATE: u8 = 32;
+/// The transit flip-flop series ([`crate::stats::special::Bivariate::TransitSeries`]). Not
+/// `T_GAMMA + 2`: that is `T_VMDIV`, and a series and a division over the same two registers
+/// would hash-cons to one node (#3431 review).
+const T_TRANSIT_SERIES: u8 = 36;
 /// A comparison: this plus its `ir::Cc`.
 const T_CMP: u8 = 40;
 
@@ -699,19 +703,22 @@ impl Tr {
         let a = self.r;
         node_v((tag, a, 0, 0), v, |d| Flat::Unary { d, op, a })
     }
-    /// `∂^(i+j) P(self, x) / ∂selfⁱ ∂xʲ` (of `Q` when `upper`).
-    fn gamma_part(self, x: Self, upper: bool, i: u8, j: u8) -> Self {
-        let v = crate::stats::special::gamma_pq_partial(self.v, x.v, upper, i, j);
+    /// `∂^(i+j) P(self, x) / ∂selfⁱ ∂xʲ` (the function `kind`).
+    fn gamma_part(self, x: Self, kind: crate::stats::special::Bivariate, i: u8, j: u8) -> Self {
+        let v = kind.partial(self.v, x.v, i, j);
         if !self.dep && !x.dep {
             return Self::k(v);
         }
         let (a, b) = (self.r as u32, x.r as u32);
-        let tag = T_GAMMA + upper as u8;
+        let tag = match kind {
+            crate::stats::special::Bivariate::TransitSeries => T_TRANSIT_SERIES,
+            _ => T_GAMMA + kind.index(),
+        };
         let r = node(Some((tag, self.r, x.r, ((i as u64) << 8) | j as u64)), |d| Flat::GammaPq {
             d,
             a,
             x: b,
-            upper,
+            kind,
             i,
             j,
         });
@@ -985,7 +992,11 @@ impl PkNum for Tr {
     }
     /// One primitive, not the iteration: its count of steps depends on the values.
     fn gamma_pq(self, x: Self, upper: bool) -> Self {
-        self.gamma_part(x, upper, 0, 0)
+        self.gamma_part(x, crate::stats::special::Bivariate::gamma(upper), 0, 0)
+    }
+    /// One primitive, not the summation: its count of terms depends on the values (#3258).
+    fn transit_series(self, y: Self) -> Self {
+        self.gamma_part(y, crate::stats::special::Bivariate::TransitSeries, 0, 0)
     }
     fn host(f: crate::sens::num::HostFn, args: &[Self]) -> Vec<Self> {
         Self::host_call(f, args)
@@ -1832,8 +1843,8 @@ fn tangent(g: &Flat, h: &impl Fn(u32) -> Tr, tan: &HashMap<u32, Tr, FxBuild>) ->
             });
             add(base, expo)
         }
-        Flat::GammaPq { a, x, upper, i, j, .. } => {
-            let p = |di: u8, dj: u8| h(a).gamma_part(h(x), upper, i + di, j + dj);
+        Flat::GammaPq { a, x, kind, i, j, .. } => {
+            let p = |di: u8, dj: u8| h(a).gamma_part(h(x), kind, i + di, j + dj);
             add(t(a).map(|y| p(1, 0) * y), t(x).map(|y| p(0, 1) * y))
         }
         Flat::Unary { d, op, a } => {
@@ -1964,9 +1975,7 @@ impl Recording {
                     }
                 }
                 Flat::Gate { b, .. } => v(b),
-                Flat::GammaPq { a, x, upper, i, j, .. } => {
-                    crate::stats::special::gamma_pq_partial(v(a), v(x), upper, i, j)
-                }
+                Flat::GammaPq { a, x, kind, i, j, .. } => kind.partial(v(a), v(x), i, j),
                 Flat::Unary { a, op, .. } => match op {
                     Unary::Exp => v(a).exp(),
                     Unary::Ln => (if v(a) >= 1e-30 { v(a) } else { 1e-30 }).ln(),
@@ -2124,8 +2133,8 @@ fn fold_with(src: &Func, known: impl Fn(u8, u32) -> Option<f64>) -> Func {
             Inst::HostArg(a) => push(&mut out, &mut konst, Inst::HostArg(m(a))),
             Inst::Host(_) | Inst::HostOut(_) => push(&mut out, &mut konst, i),
             Inst::StopGrad(a) => push(&mut out, &mut konst, Inst::StopGrad(m(a))),
-            Inst::Gamma { upper, i, j, a, x } => {
-                push(&mut out, &mut konst, Inst::Gamma { upper, i, j, a: m(a), x: m(x) })
+            Inst::Gamma { kind, i, j, a, x } => {
+                push(&mut out, &mut konst, Inst::Gamma { kind, i, j, a: m(a), x: m(x) })
             }
             Inst::Cmp(cc, a, b) => push(&mut out, &mut konst, Inst::Cmp(cc, m(a), m(b))),
             Inst::And(a, b) => push(&mut out, &mut konst, Inst::And(m(a), m(b))),
@@ -4183,7 +4192,7 @@ impl Interp {
                 Inst::Call1(ir::Shim1::Sqrt, a) => r(a).sqrt(),
                 Inst::Call1(s, a) => (s.f())(r(a)),
                 Inst::Powf(a, b) => r(a).powf(r(b)),
-                Inst::Gamma { upper, i, j, a, x: y } => (ir::gamma_shim(upper, i, j))(r(a), r(y)),
+                Inst::Gamma { kind, i, j, a, x: y } => (ir::gamma_shim(kind, i, j))(r(a), r(y)),
                 Inst::Cmp(cc, a, b) => f64::from(u8::from(cc.holds(r(a), r(b)))),
                 Inst::And(a, b) => f64::from(u8::from(r(a) != 0.0 && r(b) != 0.0)),
                 Inst::Or(a, b) => f64::from(u8::from(r(a) != 0.0 || r(b) != 0.0)),
