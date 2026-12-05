@@ -700,7 +700,12 @@ pub fn add_analytical_init(
     if model.analytical_init.is_empty() || model.ode_spec.is_some() {
         return;
     }
-    add_analytical_init_with(model, subject, theta, eta, None, preds);
+    add_analytical_init_with(model, subject, theta, eta, None, obs_points(subject), preds);
+}
+
+/// The observations as init points (`add_analytical_init_with`): each at its time, `After`.
+fn obs_points(subject: &Subject) -> impl Iterator<Item = (f64, readouts::ReadSide)> + '_ {
+    subject.obs_times.iter().map(|&t| (t, readouts::ReadSide::After))
 }
 
 /// Core of [`add_analytical_init`]. The amount is laid down at the subject's first record,
@@ -713,14 +718,19 @@ pub fn add_analytical_init(
 /// the first record's, or the reset row's snapshot and written time (#3304,
 /// `nonmem_anchor/reset_init_cf_cov.ctl`). Those inputs drive both `A₀` and its decay
 /// kernel. `eta` is the BSV η the amount reads. Under IOV, `iov = (occ_of, combined_for)`:
-/// observation `j` decays under its occasion `occ_of(j)`'s combined `[η, κ]` (#521 review),
-/// read at the same lay-down inputs — an observation's own covariates or `TIME` never
+/// point `j` decays under its occasion `occ_of(j)`'s combined `[η, κ]` (#521 review),
+/// read at the same lay-down inputs — a point's own covariates or `TIME` never
 /// replace them.
-fn add_analytical_init_with(
+///
+/// `points` are the `(time, side)` the impulse is read at, parallel to `preds`: the
+/// observations (`obs_points`, all `After`), or the dense readouts (#3441), whose `Before`
+/// side at a reset reads the old lay-down (`init_origin_side`).
+pub(crate) fn add_analytical_init_with(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
-    iov: Option<(&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>)>, preds: &mut [f64],
+    iov: Option<(&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>)>,
+    points: impl Iterator<Item = (f64, readouts::ReadSide)>, preds: &mut [f64],
 ) {
-    use crate::sens::provider::{init_origin, init_origin_inputs};
+    use crate::sens::provider::{init_origin_inputs, init_origin_side};
     let t_first = crate::ode::predictions::subject_integration_start(subject);
     // Each origin's snapshot and amounts (one per init), once: index 0 the first record,
     // `1 + r` reset row `r`.
@@ -728,9 +738,9 @@ fn add_analytical_init_with(
     // Under IOV, each (origin, occasion)'s decay parameters, once.
     let mut decays: std::collections::HashMap<(usize, u32), PkParams> =
         std::collections::HashMap::new();
-    for (i, &t) in subject.obs_times.iter().enumerate() {
-        let (origin, row) = init_origin(subject, t_first, t);
-        if t < origin {
+    for (i, (t, side)) in points.enumerate() {
+        let (origin, row) = init_origin_side(subject, t_first, t, side);
+        if t < origin || (t == origin && side == readouts::ReadSide::Before) {
             continue;
         }
         let k = row.map_or(0, |r| r + 1);
@@ -1845,7 +1855,15 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
     if !model.analytical_init.is_empty() && model.ode_spec.is_none() {
         let occ_of = |j: usize| obs_row_occasion(subject, j).unwrap_or(u32::MAX);
         let iov: (&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>) = (&occ_of, &combined_for);
-        add_analytical_init_with(model, subject, theta, eta_bsv, Some(iov), &mut preds);
+        add_analytical_init_with(
+            model,
+            subject,
+            theta,
+            eta_bsv,
+            Some(iov),
+            obs_points(subject),
+            &mut preds,
+        );
     }
 
     // The occasion groups of the per-occasion `[scaling]` and readout passes below: the
