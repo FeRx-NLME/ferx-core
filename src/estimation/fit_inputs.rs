@@ -795,10 +795,14 @@ fn mismatch_refusal(d: &PopulationDifference, source: PopulationSource) -> Engin
 pub(crate) fn scoring_options(
     method: crate::types::EstimationMethod, inherited_interaction: bool, options: &FitOptions,
 ) -> FitOptions {
+    // A fit stores its resolved flag, so a Laplace fit's is its `interaction` key (#3156).
+    let interaction =
+        crate::types::interaction_for(method, inherited_interaction, inherited_interaction);
     FitOptions {
         method,
         methods: Vec::new(),
-        interaction: crate::types::interaction_for(method, inherited_interaction),
+        interaction,
+        laplace_interaction: interaction,
         ..options.clone()
     }
 }

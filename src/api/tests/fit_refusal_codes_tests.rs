@@ -385,6 +385,42 @@ fn iiv_on_ruv_refusals_are_coded() {
     assert!(!clean.iter().any(|c| c.starts_with("E_IIV_ON_RUV")), "{clean:?}");
 }
 
+// ── Laplace without interaction ──────────────────────────────────────────────
+
+/// #3156: `interaction = false` on `method = laplace` is refused where its frozen-`R⁰`
+/// objective is not wired (M3, a mixture, IOV), and only with a prediction-dependent variance:
+/// the same model under interaction, or with an additive error, is not refused. `fit()` gives
+/// the same code.
+#[test]
+fn laplace_without_interaction_refuses_what_it_does_not_serve() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let read = |p: &str| std::fs::read_to_string(format!("{root}/{p}")).unwrap();
+    let off =
+        |src: String, method: &str| src.replace(method, "method = laplace\n  interaction = false");
+    let code = "E_LAPLACE_INTERACTION_SCOPE".to_string();
+    let bloq = off(read("examples/warfarin_bloq.ferx"), "method       = focei");
+    let iov = off(read("examples/warfarin_iov.ferx"), "method     = foce");
+    let mixture = off(read("nonmem_anchor/mixture_laplace.ferx"), "method = laplace");
+    for (label, src) in [("m3", &bloq), ("iov", &iov), ("mixture", &mixture)] {
+        assert!(check_codes(src).contains(&code), "{label}");
+        let on = src.replace("interaction = false", "interaction = true");
+        assert!(!check_codes(&on).contains(&code), "{label} with interaction");
+    }
+    let additive = bloq.replace("DV ~ proportional(PROP_ERR)", "DV ~ additive(PROP_ERR)");
+    assert!(!check_codes(&additive).contains(&code), "an additive variance is not frozen");
+
+    let model = parse_model_string(&bloq).expect("parse");
+    let options = FitOptions {
+        method: EstimationMethod::Laplace,
+        laplace_interaction: false,
+        bloq_method: Some(crate::types::BloqMethod::M3),
+        ..FitOptions::default()
+    };
+    let refusal = fit_refusal(&model, &gaussian_population(), &model.default_params, &options);
+    assert_eq!(refusal.code(), Some(code.as_str()), "{refusal}");
+    assert_eq!(refusal.block(), Some("fit_options"), "{refusal}");
+}
+
 // ── AGQ grid under IOV, single occasion ─────────────────────────────────────
 
 fn iov_model() -> CompiledModel {

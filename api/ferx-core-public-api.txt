@@ -3012,6 +3012,7 @@ impl ferx_core::HeldReason
 pub fn ferx_core::HeldReason::as_str(self) -> &'static str
 pub enum ferx_core::types::HessianAnchor
 pub ferx_core::types::HessianAnchor::Exact
+pub ferx_core::types::HessianAnchor::ExactFrozen
 pub ferx_core::types::HessianAnchor::GaussNewton
 pub enum ferx_core::types::InfusionDef
 pub ferx_core::types::InfusionDef::DurationDefined
@@ -3635,6 +3636,7 @@ pub ferx_core::types::FitOptions::iov_column: core::option::Option<alloc::string
 pub ferx_core::types::FitOptions::iov_occasion: ferx_core::IovOccasionRule
 pub ferx_core::types::FitOptions::iscale_max: f64
 pub ferx_core::types::FitOptions::iscale_min: f64
+pub ferx_core::types::FitOptions::laplace_interaction: bool
 pub ferx_core::types::FitOptions::lbfgs_memory: usize
 pub ferx_core::types::FitOptions::max_unconverged_frac: f64
 pub ferx_core::types::FitOptions::method: ferx_core::EstimationMethod
@@ -4631,6 +4633,7 @@ impl ferx_core::HeldReason
 pub fn ferx_core::HeldReason::as_str(self) -> &'static str
 pub enum ferx_core::HessianAnchor
 pub ferx_core::HessianAnchor::Exact
+pub ferx_core::HessianAnchor::ExactFrozen
 pub ferx_core::HessianAnchor::GaussNewton
 pub enum ferx_core::InfusionDef
 pub ferx_core::InfusionDef::DurationDefined
@@ -5554,6 +5557,7 @@ pub ferx_core::FitOptions::iov_column: core::option::Option<alloc::string::Strin
 pub ferx_core::FitOptions::iov_occasion: ferx_core::IovOccasionRule
 pub ferx_core::FitOptions::iscale_max: f64
 pub ferx_core::FitOptions::iscale_min: f64
+pub ferx_core::FitOptions::laplace_interaction: bool
 pub ferx_core::FitOptions::lbfgs_memory: usize
 pub ferx_core::FitOptions::max_unconverged_frac: f64
 pub ferx_core::FitOptions::method: ferx_core::EstimationMethod

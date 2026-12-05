@@ -41,11 +41,11 @@ use std::path::{Path, PathBuf};
 const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "src/api/fit.rs",
-        9,
+        8,
         "the stage loop resolves `stage_opts.interaction` through `interaction_for`; the \
          `post_opts` shadow resolves it for the post-fit block, so every later \
-         `options.interaction` there is the resolved flag; the `saem_ofv = agq` readout \
-         passes its flag to `interaction_for(Laplace, ..)` (#2973)",
+         `options.interaction` there is the resolved flag (the `saem_ofv = agq` readout sets \
+         only `laplace_interaction`, #2973, #3156)",
     ),
     (
         "src/api/postfit.rs",
@@ -126,8 +126,9 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "src/parser/model_parser.rs",
-        2,
-        "both `method =` arms resolve the parsed flag through `interaction_for`",
+        4,
+        "both `method =` arms resolve the parsed flag through `interaction_for`, passing it \
+         as the Laplace flag too, so a Laplace `interaction` key cannot reach it (#3156)",
     ),
     (
         "src/types.rs",

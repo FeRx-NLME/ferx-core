@@ -3506,16 +3506,26 @@ mod frozen_ebe_variance {
                     "{method:?} + interaction"
                 );
             }
-            // Quadrature (Laplace at any node count, FOCEI with n_agq > 1) scores its own
-            // marginal at the conditional mode, interaction flag or not.
-            for (method, n_agq) in [(Laplace, 1), (Laplace, 3), (FoceI, 3)] {
-                for interaction in [false, true] {
+            // Laplace at any node count holds `R⁰` without interaction (NONMEM `LAPLACE`
+            // without `INTERACTION`, #3156) and not with it; FOCEI with n_agq > 1 scores its
+            // own marginal at the conditional mode, interaction flag or not.
+            for n_agq in [1, 3] {
+                for (interaction, want) in
+                    [(false, EbeVariance::Population), (true, EbeVariance::Conditional)]
+                {
                     assert_eq!(
-                        EbeVariance::for_stage(method, interaction, n_agq, m),
-                        EbeVariance::Conditional,
-                        "{method:?} n_agq {n_agq} interaction {interaction}"
+                        EbeVariance::for_stage(Laplace, interaction, n_agq, m),
+                        want,
+                        "Laplace n_agq {n_agq} interaction {interaction}"
                     );
                 }
+            }
+            for interaction in [false, true] {
+                assert_eq!(
+                    EbeVariance::for_stage(FoceI, interaction, 3, m),
+                    EbeVariance::Conditional,
+                    "FoceI n_agq 3 interaction {interaction}"
+                );
             }
         }
         for method in all {

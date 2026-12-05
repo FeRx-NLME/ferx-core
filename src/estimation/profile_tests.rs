@@ -3057,7 +3057,8 @@ fn log_packed_conversions_are_unchanged_by_reading_their_inputs_once() {
     let mode =
         crate::estimation::covariance::stacked_mode(c.model, subject, &s.eta, Some(&s.kappas))
             .unwrap();
-    let g = subject_adjoint_gradient_at(c.model, subject, &pt, &mode, c.objective()).unwrap();
+    let g =
+        subject_adjoint_gradient_at(c.model, subject, &pt, &mode, c.objective().unwrap()).unwrap();
 
     // Gradient: the former per-pair unpack.
     let want: Vec<f64> = layout.reads[reader]
@@ -3093,8 +3094,15 @@ fn log_packed_conversions_are_unchanged_by_reading_their_inputs_once() {
         layout.reads[reader].iter().flat_map(|r| r.moves.iter().map(|&(j, _)| j)).collect();
     touched.sort_unstable();
     touched.dedup();
-    let mut h = subject_adjoint_cov_block_at(c.model, subject, &pt, &mode, c.objective(), &touched)
-        .unwrap();
+    let mut h = subject_adjoint_cov_block_at(
+        c.model,
+        subject,
+        &pt,
+        &mode,
+        c.objective().unwrap(),
+        &touched,
+    )
+    .unwrap();
     let gt: Vec<f64> = touched.iter().map(|&j| g[j]).collect();
     ProfileCtx::theta_scale(&pt, &touched, 0, &gt, &mut h);
     let m = DMatrix::from_fn(touched.len(), layout.reads[reader].len(), |t, a| {
