@@ -637,6 +637,44 @@ pub(crate) fn divide_by_obs_scale(pred: f64, scale: f64) -> f64 {
 pub fn apply_analytic_readout(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], preds: &mut [f64],
 ) {
+    if model.analytic_readout.is_none() {
+        return;
+    }
+    let points: Vec<ReadoutPoint> = (0..preds.len())
+        .map(|i| ReadoutPoint {
+            depot_time: subject.obs_times[i],
+            cov: subject.obs_cov(i),
+            param_time: subject.param_time_obs(i),
+            // `readout_time` is the raw data-file clock (the `$ERROR` convention).
+            readout_time: subject.readout_time(i),
+            obs_cmt: subject.obs_cmts.get(i).copied().unwrap_or(0),
+        })
+        .collect();
+    analytic_readout_at(model, subject, theta, eta, &points, preds);
+}
+
+/// Where one Form C readout is evaluated: an observation ([`apply_analytic_readout`]) or a
+/// dense grid readout (`readouts::individual_predictions_at`), which reads as an added sample.
+pub(crate) struct ReadoutPoint<'a> {
+    /// Engine time the depot amount is reconstructed at.
+    pub(crate) depot_time: f64,
+    /// Covariates the readout and its individual parameters read.
+    pub(crate) cov: &'a std::collections::HashMap<String, f64>,
+    /// `TIME` the individual parameters read.
+    pub(crate) param_time: f64,
+    /// `TIME` the readout expression reads.
+    pub(crate) readout_time: f64,
+    /// `CMT` the readout expression reads (`y[CMT=N]`, #1457).
+    pub(crate) obs_cmt: usize,
+}
+
+/// The core of [`apply_analytic_readout`], over a point list: replaces each `preds[i]`
+/// (the central concentration at `points[i]`) with the readout there. No-op unless
+/// `model.analytic_readout` is set.
+pub(crate) fn analytic_readout_at(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], points: &[ReadoutPoint],
+    preds: &mut [f64],
+) {
     let Some(ar) = &model.analytic_readout else {
         return;
     };
@@ -646,7 +684,7 @@ pub fn apply_analytic_readout(
     let central_slot = n_states.checked_sub(1);
     let need_depot = n_states > 1 && ar.state_names[0] == "depot";
 
-    // Re-evaluate the readout's individual parameters per observation whenever a
+    // Re-evaluate the readout's individual parameters per point whenever a
     // covariate (or the `TIME` builtin) can move them between rows; otherwise a
     // single subject-static snapshot suffices.
     let per_obs = subject.has_tv_covariates()
@@ -656,17 +694,17 @@ pub fn apply_analytic_readout(
     // Depot amounts via superposition state reconstruction (slot 0). Reset subjects with
     // a depot-referencing readout are rejected up front (`reject_depot_readout_with_resets`).
     let depot_amts: Option<Vec<f64>> = if need_depot {
-        let states =
-            analytical_state_at_times(model.pk_model, subject, &static_pk, &subject.obs_times);
+        let times: Vec<f64> = points.iter().map(|p| p.depot_time).collect();
+        let states = analytical_state_at_times(model.pk_model, subject, &static_pk, &times);
         Some(states.iter().map(|s| s.first().copied().unwrap_or(0.0)).collect())
     } else {
         None
     };
     let mut state = vec![0.0_f64; n_states];
-    for (i, pred) in preds.iter_mut().enumerate() {
+    for (i, (pred, pt)) in preds.iter_mut().zip(points).enumerate() {
         let obs_pk;
         let pk_i: &PkParams = if per_obs {
-            obs_pk = (model.pk_param_fn)(theta, eta, subject.obs_cov(i), subject.param_time_obs(i));
+            obs_pk = (model.pk_param_fn)(theta, eta, pt.cov, pt.param_time);
             &obs_pk
         } else {
             &static_pk
@@ -678,14 +716,11 @@ pub fn apply_analytic_readout(
             state[c] = *pred * pk_i.v();
         }
         if let Some(d) = &depot_amts {
-            state[0] = d.get(i).copied().unwrap_or(0.0);
+            state[0] = d[i];
         }
-        let cov = subject.obs_cov(i);
-        let obs_cmt = subject.obs_cmts.get(i).copied().unwrap_or(0);
-        // `OdeReadout::eval` enters this observation's time as the `TIME` guard (#1028).
-        // `readout_time` is the raw data-file clock (the `$ERROR` convention).
-        let t = subject.readout_time(i);
-        *pred = ar.readout.eval(&state, &pk_i.values, theta, eta, cov, obs_cmt, t);
+        // `OdeReadout::eval` enters this point's time as the `TIME` guard (#1028).
+        *pred =
+            ar.readout.eval(&state, &pk_i.values, theta, eta, pt.cov, pt.obs_cmt, pt.readout_time);
     }
 }
 
