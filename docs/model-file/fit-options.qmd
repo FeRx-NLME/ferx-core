@@ -548,7 +548,7 @@ population has no labels and its reference is built at κ = 0 (#1980).
 `compute_npde_npd_diag` reports a subject left without a label as
 `W_IOV_NO_OCCASIONS`.
 
-On a transit or inverse-Gaussian absorption closed form with no ODE twin, a reference
+On an inverse-Gaussian absorption closed form with no ODE twin, a reference
 replicate whose sampled η puts it in the flip-flop regime (disposition rate ≥ the
 tilting abscissa) has its whole dose-driven concentration clamped to zero, so it
 enters the reference as an undosed profile and shifts every NPDE / NPD scored against

@@ -468,6 +468,16 @@ fn transit_twin_ss_forcing_is_analytic_under_iov() {
 /// (`n_kappa > 0`, #719). Used to assert the inner loop treats it as ODE+IOV.
 const TRANSIT_IOV_MODEL: &str = "[parameters]\n  theta TVCL(0.2,0.001,10.0)\n  theta TVV(10.0,0.1,500.0)\n  theta TVMTT(1.0,0.01,50.0)\n  theta TVN(3.0,0.5,20.0)\n  omega ETA_V ~ 0.04\n  kappa KAPPA_CL ~ 0.01\n  sigma PROP_ERR ~ 0.2 (sd)\n[individual_parameters]\n  CL = TVCL * exp(KAPPA_CL)\n  V = TVV * exp(ETA_V)\n  MTT = TVMTT\n  NTR = TVN\n[structural_model]\n  pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)\n[error_model]\n  DV ~ proportional(PROP_ERR)\n[fit_options]\n  method = focei\n  iov_column = OCC\n";
 
+/// [`TRANSIT_IOV_MODEL`] as inverse-Gaussian absorption (`MAT = 1`, `CV² = 3`: abscissa
+/// `1/(2·1·3) = 0.167`), whose flip-flop pair still sends the subject to the twin (#3258).
+fn ig_iov_model() -> CompiledModel {
+    crate::parser::model_parser::parse_model_string(&TRANSIT_IOV_MODEL.replace(
+        "pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)",
+        "pk one_cpt_ig(cl=CL, v=V, mat=MTT, cv2=NTR)",
+    ))
+    .expect("parse IG IOV")
+}
+
 fn make_iov_model() -> CompiledModel {
     let omega = OmegaMatrix::from_diagonal(&[0.09], vec!["ETA_CL".into()]);
     let omega_iov = OmegaMatrix::from_diagonal(&[0.04], vec!["KAPPA_CL".into()]);
@@ -1050,13 +1060,14 @@ fn inner_stall_enabled_at_iov_tracks_the_effective_model() {
         &[0.0; 4]
     ));
 
-    // Closed-form transit + IOV. Stacked layout [η_V, κ_occ1, κ_occ2].
-    let transit_iov = parse_model_string(TRANSIT_IOV_MODEL).expect("parse transit IOV");
+    // Closed-form IG + IOV (#3258: transit's walk serves every pair; it is the negative,
+    // last). Stacked layout [η_V, κ_occ1, κ_occ2].
+    let transit_iov = ig_iov_model();
     let theta = transit_iov.default_params.theta.clone();
-    assert!(transit_iov.ode_spec.is_none(), "transit primary is analytic");
-    // κ = 0: ke = 0.2/10 = 0.02 against KTR = (3+1)/1 = 4 — in domain on both occasions.
+    assert!(transit_iov.ode_spec.is_none(), "IG primary is analytic");
+    // κ = 0: ke = 0.2/10 = 0.02 against 1/(2·1·3) = 0.167 — in domain on both occasions.
     let in_domain = [0.0, 0.0, 0.0];
-    // κ_occ2 = 6: CL = 0.2·e⁶ = 80.7, ke = 8.07 ≥ KTR = 4 — the second dose's pair flips.
+    // κ_occ2 = 6: CL = 0.2·e⁶ = 80.7, ke = 8.07 ≥ 0.167 — the second dose's pair flips.
     let flipped = [0.0, 0.0, 6.0];
 
     // The straddle, on the routing the gate is built from.
@@ -1085,7 +1096,13 @@ fn inner_stall_enabled_at_iov_tracks_the_effective_model() {
     );
     assert!(
         inner_stall_enabled_at_iov(&transit_iov, &subject, &theta, &flipped),
-        "#814: a twin-served transit+IOV subject integrates with RK45 and needs the stall stop"
+        "#814: a twin-served IG+IOV subject integrates with RK45 and needs the stall stop"
+    );
+    // The same κ on transit: the walk serves the flip-flop pair, exactly (#3258).
+    let transit = parse_model_string(TRANSIT_IOV_MODEL).expect("parse transit IOV");
+    assert!(
+        !inner_stall_enabled_at_iov(&transit, &subject, &theta, &flipped),
+        "#3258: a transit+IOV flip-flop pair is walk-served and must keep `gnorm < tol`"
     );
 }
 
@@ -2719,25 +2736,24 @@ fn a_walk_served_iov_subject_stops_on_the_gradient_not_the_stall() {
     );
 }
 
-/// #2868 on a closed form with an ODE twin, IOV side: a transit + IOV subject earns the
-/// integrating step only at an iterate the twin serves. The model-level gate is open for
+/// #2868 on a closed form with an ODE twin, IOV side: an IG + IOV subject (transit's walk serves
+/// every pair since #3258) earns the integrating step only at an iterate the twin serves. The model-level gate is open for
 /// both solves (asserted), so the difference between them is the per-iterate filter's: a
 /// cold start the absorption walk serves keeps the roundoff step on every call, and a start at
 /// `κ_occ2 = 6`, where the second dose's pair is in flip-flop, takes `1e-3` on its first.
 /// Dropping the filter reddens the cold solve, and a filter that never opens the warm one.
 #[test]
-fn a_transit_iov_fd_search_takes_the_integrating_step_only_where_the_twin_serves() {
-    use crate::parser::model_parser::parse_model_string;
-    let mut model = parse_model_string(TRANSIT_IOV_MODEL).expect("parse transit IOV");
+fn an_ig_iov_fd_search_takes_the_integrating_step_only_where_the_twin_serves() {
+    let mut model = ig_iov_model();
     model.gradient_method = GradientMethod::Fd;
     let subject = transit_iov_walk_subject();
     let params = model.default_params.clone();
     assert_eq!(
         model_integrating_fd_step(&model),
         Some(1e-3),
-        "the transit model counts its ODE twin as its integrator"
+        "the IG model counts its ODE twin as its integrator"
     );
-    // Stacked layout [η_V, κ_occ1, κ_occ2]; at κ_occ2 = 6, ke = 0.2·e⁶/10 = 8.07 ≥ KTR = 4.
+    // Stacked layout [η_V, κ_occ1, κ_occ2]; at κ_occ2 = 6, ke = 0.2·e⁶/10 = 8.07 ≥ 0.167.
     let flipped = [0.0, 0.0, 6.0];
     assert!(
         std::ptr::eq(

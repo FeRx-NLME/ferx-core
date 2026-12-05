@@ -281,6 +281,45 @@ fn walk_1cpt_matches_quadrature_and_twin_across_a_live_boundary() {
     }
 }
 
+/// T6 (#3258): the 1-cpt transit walk serves (interval, open dose) pairs in the flip-flop
+/// regime and matches the ODE twin at `ode_reltol = 1e-12`. κ per occasion: `CL` × `[1, e^1.5,
+/// 1]` (`ke ≈ 0.11, 0.49, 0.11`) and `MTT` × `[e^2, 1, e^2.5]` (dose `KTR ≈ 0.10, 0.75, 0.06`),
+/// so dose 1 is past its `KTR` under all three occasions (barely — inside the seam band — under
+/// occasions 1 and 3, deeply under occasion 2), dose 2 is below its own under occasion 2 and past
+/// it under occasion 3, and dose 3 is past its own. A sample `1e-3` h after the one opening
+/// occasion 2 makes the shortest window (amendment row 3). Each kind of pair is asserted present.
+/// Dies when the per-pair abscissa test is restored for transit (the walk declines) or the
+/// windowed series arm is wrong.
+#[test]
+fn walk_1cpt_serves_flip_flop_pairs_and_matches_the_twin() {
+    let mut obs = OBS_1.to_vec();
+    obs.insert(OCC2_OBS + 1, (5.001, 2, 72.0));
+    let subject = subject_from(&DOSES_1, &obs);
+    let model = model_1cpt("transit");
+    assert!(walk_eligible(&model, &subject));
+    let kappas: Vec<Vec<f64>> =
+        [(0.0, 2.0), (1.5, 0.0), (0.0, 2.5)].iter().map(|&(c, b)| vec![c, 0.0, b, 0.0]).collect();
+    let r = run(&model, &subject, &kappas);
+    // The pairs: `ke` of the interval opened by each occasion's first observation against
+    // the `KTR` of each dose given by then.
+    let ke = |p: &PkParams| p.cl() / p.v();
+    let ktr = |p: &PkParams| (p.n_transit() + 1.0) / p.mtt();
+    let occ_ke = [ke(&r.obs[0]), ke(&r.obs[OCC2_OBS]), ke(&r.obs[OCC2_OBS + 6])];
+    let dose_ktr: Vec<f64> = r.dose.iter().map(ktr).collect();
+    let band = 1.0 - crate::pk::analytical_absorption::TRANSIT_SEAM_DELTA;
+    assert!(occ_ke[0] >= dose_ktr[0] && occ_ke[0] < dose_ktr[0] * 1.2, "dose 1, occ 1: mild");
+    assert!(occ_ke[1] > 4.0 * dose_ktr[0], "dose 1, occ 2: deep flip-flop");
+    assert!(occ_ke[1] < dose_ktr[1] * band, "dose 2, occ 2: below the band");
+    assert!(occ_ke[2] > dose_ktr[2], "dose 3, occ 3: flip-flop");
+    let vs_twin = worst_rel(&r.walk, &r.twin);
+    println!("#3258 1-cpt walk in flip-flop vs twin (1e-12): {vs_twin:.3e}");
+    assert!(vs_twin < WALK_FLIP_FLOP_VS_TWIN_TOL, "walk vs twin {vs_twin:.3e}");
+}
+
+/// [`walk_1cpt_serves_flip_flop_pairs_and_matches_the_twin`]'s bound: measured worst 2.9e-13
+/// (macOS arm64), the twin's own error at `1e-12`. 3e-12 leaves 10× headroom.
+const WALK_FLIP_FLOP_VS_TWIN_TOL: f64 = 3e-12;
+
 // ── 2-cpt fixture: #1569's tests/data/absorption_fixed_at_dose_quadrature.py ─────────────
 
 const DOSES_2: [(f64, u32, f64); 4] =
@@ -472,18 +511,20 @@ fn walk_reduces_to_the_static_superposition_including_states() {
 
 /// The domain is decided per **(interval, open dose) pair** (#1560 plan amendment 1): under
 /// fixed-at-dose absorption, an interval's `ke` must sit below the MGF abscissa of every
-/// dose that has arrived by its start, each at that dose's own `KTR`. One subject, three
-/// configurations that differ in a single number each:
+/// dose that has arrived by its start, each at that dose's own abscissa. This is IG's rule
+/// since #3258 (transit serves every pair; the fixture as transit walks, asserted last), so
+/// the fixture is IG, abscissa `1/(2·MAT·CV²)`. One subject, three configurations that differ
+/// in a single number each:
 ///
-/// * a slow dose 1 (`KTR₁ = 0.3`) is still open when occasion 2 raises `ke` to `0.4` →
-///   **twin**, although occasion 2's own dose (`KTR₂ = 3`) alone would pass — the pair, not
+/// * a slow dose 1 (abscissa `0.3`) is still open when occasion 2 raises `ke` to `0.4` →
+///   **twin**, although occasion 2's own dose (abscissa `3`) alone would pass — the pair, not
 ///   the interval, decides;
 /// * the same with occasion 2's `ke` lowered to `0.2` → **walk** (the straddle);
 /// * the same fast `ke = 0.4`, but occasion 2 now ends before dose 1 arrives → **walk**:
 ///   a dose that has not arrived is not in any pair yet.
 #[test]
 fn walk_domain_is_decided_per_interval_and_open_dose_pair() {
-    let model = model_1cpt("transit");
+    let model = model_1cpt("ig");
     let disp = |ke: f64| PkDual {
         cl: ke * 10.0,
         v: 10.0,
@@ -494,7 +535,8 @@ fn walk_domain_is_decided_per_interval_and_open_dose_pair() {
         v3: 0.0,
         f: 1.0,
     };
-    let dose = |arrival: f64, ktr: f64| AbsDose { arrival, mass: 100.0, a: 2.0, b: 3.0 / ktr };
+    // An IG dose of abscissa `1/(2·MAT·CV²) = absc`, with `MAT = 2`.
+    let dose = |arrival: f64, absc: f64| AbsDose { arrival, mass: 100.0, a: 2.0, b: 0.25 / absc };
     // Dose 1 at t = 0 (slow), dose 2 at t = 6 (fast). Obs at 3 (occasion 1) and 8, 12
     // (occasion 2, the fast-`ke` records).
     let subject = subject_from(
@@ -534,7 +576,7 @@ fn walk_domain_is_decided_per_interval_and_open_dose_pair() {
         WalkDomain::Twin,
         "a dose arriving at the final interval's start × fast ke"
     );
-    assert_eq!(final_interval(0.2), WalkDomain::Walk, "the straddle: ke below the late dose's KTR");
+    assert_eq!(final_interval(0.2), WalkDomain::Walk, "the straddle: ke below the late dose's");
     // And the walk itself honours the verdict: `None` sends the subject to the twin.
     let schedule =
         EventSchedule::for_subject(&subject, model.pk_model, &subject.doses, &[0.0, 0.0]);
@@ -551,10 +593,30 @@ fn walk_domain_is_decided_per_interval_and_open_dose_pair() {
         None
     )
     .is_none());
+    // The negative (#3258): the same slow transit dose (`KTR₁ = 0.3`) under the fast `ke = 0.4`
+    // walks, and the walk serves it.
+    let transit = model_1cpt("transit");
+    let tdoses = [
+        AbsDose { arrival: 0.0, mass: 100.0, a: 2.0, b: 3.0 / 0.3 },
+        AbsDose { arrival: 6.0, mass: 100.0, a: 2.0, b: 3.0 / 3.0 },
+    ];
+    let schedule =
+        EventSchedule::for_subject(&subject, transit.pk_model, &subject.doses, &[0.0, 0.0]);
+    let at_dose = [disp(0.1), disp(0.4)];
+    assert_eq!(
+        walk_domain(transit.pk_model, &schedule, &tdoses, &at_dose, &at_obs, &[]),
+        WalkDomain::Walk,
+        "transit: slow open dose × fast ke walks"
+    );
+    let served =
+        absorption_walk_g(transit.pk_model, &schedule, &tdoses, &at_dose, &at_obs, &[], 3, None)
+            .expect("the walk serves the transit flip-flop pair");
+    assert!(served.iter().all(|c| c.is_finite() && *c > 0.0), "{served:?}");
 }
 
 /// #3234 fix B: a recording of the walk at a point whose own values send it to the twin (the
-/// per-pair flip-flop check, `fastest_rate`'s `Q = 0` and confluent arms) fails as that
+/// per-pair flip-flop check — IG's since #3258 — and `fastest_rate`'s `Q = 0` and confluent
+/// arms) fails as that
 /// **point's** (`FailScope::Point`: FD for this call only), never as the subject's. Each arm is
 /// named by the failure text, so deleting any one call reddens its own case. Controls: the same
 /// pair inside the domain is `Walk`; a bare finite `end(None)` and the structural reset arm stay
@@ -572,11 +634,13 @@ fn a_walk_recording_at_a_point_routed_to_the_twin_fails_as_that_point() {
         v3: Tr::from_f64(0.0),
         f: Tr::from_f64(1.0),
     };
-    let dose = |arrival: f64, ktr: f64| AbsDose {
+    // A dose of abscissa `absc` under either kernel: transit `KTR = 3/MTT`, IG
+    // `1/(2·MAT·CV²)` with `MAT = 2`.
+    let dose = |kernel_ig: bool, arrival: f64, absc: f64| AbsDose {
         arrival: Tr::from_f64(arrival),
         mass: Tr::from_f64(100.0),
         a: Tr::from_f64(2.0),
-        b: Tr::from_f64(3.0 / ktr),
+        b: Tr::from_f64(if kernel_ig { 0.25 / absc } else { 3.0 / absc }),
     };
     let mut subject = subject_from(
         &[(0.0, 1, 70.0), (6.0, 2, 70.0)],
@@ -589,18 +653,23 @@ fn a_walk_recording_at_a_point_routed_to_the_twin_fails_as_that_point() {
         let _rec = begin();
         let lo = disp(Tr::from_f64(ke[0] * 10.0), q, v2);
         let hi = disp(Tr::eta(0, ke[1]) * Tr::from_f64(10.0), q, v2);
-        let doses = [dose(0.0, 0.3), dose(6.0, 3.0)];
+        let ig = matches!(model.pk_model, PkModel::OneCptIg | PkModel::TwoCptIg);
+        let doses = [dose(ig, 0.0, 0.3), dose(ig, 6.0, 3.0)];
         let schedule =
             EventSchedule::for_subject(subject, model.pk_model, &subject.doses, &[0.0; 2]);
         let d = walk_domain(model.pk_model, &schedule, &doses, &[lo, hi], &[lo, hi, hi], &[]);
         let (why, scope) = end(None).err().expect("a bare end(None) fails");
         (d, why, scope)
     };
-    let one = model_1cpt("transit");
+    let one = model_1cpt("ig");
     let (d, why, scope) = record(&one, &subject, [0.1, 0.4], 0.0, 0.0);
     assert_eq!(d, WalkDomain::Twin, "slow open dose × fast ke");
     assert!(why.contains("flip-flop pair"), "{why}");
     assert_eq!(scope, FailScope::Point, "a value-dependent twin verdict is the point's");
+    // The same pair as transit is served: no decline, `Walk` (#3258).
+    let (d, why, _) = record(&model_1cpt("transit"), &subject, [0.1, 0.4], 0.0, 0.0);
+    assert_eq!(d, WalkDomain::Walk, "transit walks the flip-flop pair");
+    assert!(!why.contains("flip-flop"), "{why}");
     // The straddle's other side: inside the domain nothing is noted, and a bare `end(None)`
     // (any other failure of the walk) still condemns the subject.
     let (d, why, scope) = record(&one, &subject, [0.1, 0.2], 0.0, 0.0);
@@ -866,36 +935,59 @@ const TRANSIT_IOV_CL: &str = r#"
   iov_column = OCC
 "#;
 
-/// T6 (#1560): the route is decided per subject **at its parameters**, on both sides of the
-/// flip-flop gate, and every consumer takes the same one.
+/// The inverse-Gaussian counterpart of [`TRANSIT_IOV_CL`]: the same disposition, `MAT = 4` and
+/// `CV² = 2/12`, so its abscissa `1/(2·MAT·CV²) = 0.75` is transit's `KTR`.
+fn ig_iov_cl() -> String {
+    TRANSIT_IOV_CL.replace("  MTT = TVMTT\n", "  MTT = TVMTT\n  CV2 = NTR / 12\n").replace(
+        "pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)",
+        "pk one_cpt_ig(cl=CL, v=V, mat=MTT, cv2=CV2)",
+    )
+}
+
+/// T6 (#1560) and T4 (#3258): the route is decided per subject **at its parameters**, on both
+/// sides of the flip-flop rate, and every consumer takes the same one.
 ///
-/// Occasion 2 opens at `t = 5` while dose 1 (`KTR = 0.75`) is still absorbing. `κ_CL(occ 2)`
-/// sets that occasion's `ke`: at `ln(0.9/0.12)` it is `0.9 ≥ KTR` → the **twin**; at
-/// `ln(0.5/0.12)` it is `0.5 < KTR` → the **walk**. Occasion 1's `ke` is `0.12` in both, so a
-/// router that looked only at `t = 0` / η (the pre-#1560 `absorption_flip_flop_at`) or ignored
-/// κ would call both "walk". For each side, three consumers must agree: the router
-/// (`effective_model_for_eval_iov`), the value path (`predict_iov`, bit-identical to the
-/// chosen engine) and the adjoint's recording (walk counter). The non-IOV route is then pushed
-/// across the same boundary by a covariate instead: `WT` on `CL` to the third power.
-/// Finally the structural exclusions — SS, infusion — never reach the walk.
+/// Occasion 2 opens at `t = 5` while dose 1 (abscissa `0.75`: transit's `KTR`, IG's
+/// `1/(2·MAT·CV²)`) is still absorbing. `κ_CL(occ 2)` sets that occasion's `ke`: at
+/// `ln(0.9/0.12)` it is `0.9`, past the abscissa; at `ln(0.5/0.12)` it is `0.5`, below it.
+/// Occasion 1's `ke` is `0.12` in both. **Transit** takes the **walk** on both sides: its
+/// windowed term serves every rate (#3258). **IG** takes the **twin** past its abscissa and the
+/// walk below it — the discriminator and its negative, so restoring the per-pair abscissa test
+/// for transit reddens only the transit row, and dropping it for IG only the IG row. For each
+/// side, three consumers must agree: the router (`effective_model_for_eval_iov`), the value path
+/// (`predict_iov`, bit-identical to the chosen engine) and the adjoint's recording (walk
+/// counter). The non-IOV route is then pushed across the same rate by a covariate instead:
+/// `WT` on `CL` to the third power. Finally the structural exclusions — SS, infusion — never
+/// reach the walk.
 #[test]
 fn route_is_decided_per_subject_at_its_parameters_on_both_sides_of_flip_flop() {
-    let model = parse_model_string(TRANSIT_IOV_CL).expect("parse");
+    for (family, src, has_abscissa) in
+        [("transit", TRANSIT_IOV_CL.to_string(), false), ("ig", ig_iov_cl(), true)]
+    {
+        route_on_both_sides_of_the_abscissa(family, &src, has_abscissa);
+    }
+}
+
+/// [`route_is_decided_per_subject_at_its_parameters_on_both_sides_of_flip_flop`] for one model:
+/// past the abscissa it takes the twin exactly when `has_abscissa`.
+fn route_on_both_sides_of_the_abscissa(family: &str, src: &str, has_abscissa: bool) {
+    let model = parse_model_string(src).expect("parse");
     let tw = twin(&model);
     let theta = model.default_params.theta.clone();
     let subject = subject_from(
         &[(0.0, 1, 70.0), (6.0, 2, 70.0)],
         &[(1.0, 1, 70.0), (3.0, 1, 70.0), (5.0, 2, 70.0), (7.0, 2, 70.0), (9.0, 2, 70.0)],
     );
-    assert!(walk_eligible(&model, &subject));
-    for (ke2, want_walk) in [(0.9, false), (0.5, true)] {
+    assert!(walk_eligible(&model, &subject), "{family}");
+    for (ke2, below) in [(0.9, false), (0.5, true)] {
+        let want_walk = below || !has_abscissa;
         let kappas = vec![vec![0.0], vec![(ke2 / 0.12_f64).ln()]];
         let stacked = [ETA_V, kappas[0][0], kappas[1][0]];
         let route = crate::pk::effective_model_for_eval_iov(&model, &subject, &theta, &stacked);
         assert_eq!(
             std::ptr::eq(route, &model),
             want_walk,
-            "ke₂ = {ke2}: router says {}",
+            "{family} ke₂ = {ke2}: router says {}",
             if std::ptr::eq(route, &model) { "walk" } else { "twin" }
         );
         let got = crate::pk::predict_iov(&model, &subject, &theta, &[ETA_V], &kappas);
@@ -907,18 +999,22 @@ fn route_is_decided_per_subject_at_its_parameters_on_both_sides_of_flip_flop() {
             crate::pk::predict_iov(tw, &subject, &theta, &[ETA_V], &kappas)
         };
         for (a, b) in got.iter().zip(&engine) {
-            assert!(a.is_finite() && a.to_bits() == b.to_bits(), "ke₂ = {ke2}: {a} vs {b}");
+            assert!(
+                a.is_finite() && a.to_bits() == b.to_bits(),
+                "{family} ke₂ = {ke2}: {a} vs {b}"
+            );
         }
         use crate::pk::absorption_walk::ABSORPTION_SENS_WALK_RUNS;
         ABSORPTION_SENS_WALK_RUNS.with(|c| c.set(0));
         crate::sens::ode_provider::adjoint::exact_eta_jacobian(&model, &subject, &theta, &stacked)
             .expect("the adjoint's recording is analytic on either route");
         let runs = ABSORPTION_SENS_WALK_RUNS.with(|c| c.get());
-        assert_eq!(runs > 0, want_walk, "ke₂ = {ke2}: sens walk ran {runs} times");
+        assert_eq!(runs > 0, want_walk, "{family} ke₂ = {ke2}: sens walk ran {runs} times");
     }
 
-    // Non-IOV: the same boundary crossed by WT (CL ∝ WT³), κ = 0.
-    for (wt2, want_walk) in [(137.0, false), (112.0, true)] {
+    // Non-IOV: the same rate crossed by WT (CL ∝ WT³), κ = 0.
+    for (wt2, below) in [(137.0, false), (112.0, true)] {
+        let want_walk = below || !has_abscissa;
         let mut tv = subject_from(
             &[(0.0, 1, 70.0), (6.0, 2, wt2)],
             &[(1.0, 1, 70.0), (3.0, 1, 70.0), (5.0, 2, wt2), (7.0, 2, wt2), (9.0, 2, wt2)],
@@ -928,7 +1024,7 @@ fn route_is_decided_per_subject_at_its_parameters_on_both_sides_of_flip_flop() {
         let eta = [ETA_V, 0.0];
         // ke = 0.12·(WT/70)³: 0.90 at 137 kg, 0.52 at 112 kg, against KTR = 0.75.
         let route = crate::pk::effective_model_for_eval(&model, &tv, &theta, &eta);
-        assert_eq!(std::ptr::eq(route, &model), want_walk, "WT₂ = {wt2}");
+        assert_eq!(std::ptr::eq(route, &model), want_walk, "{family} WT₂ = {wt2}");
         let got = crate::pk::compute_predictions_with_tv(&model, &tv, &theta, &eta);
         let want = if want_walk {
             let mut ev = crate::pk::EventPkParams::default();
@@ -939,7 +1035,7 @@ fn route_is_decided_per_subject_at_its_parameters_on_both_sides_of_flip_flop() {
             crate::pk::compute_predictions_with_tv(tw, &tv, &theta, &eta)
         };
         for (a, b) in got.iter().zip(&want) {
-            assert!(a.is_finite() && a.to_bits() == b.to_bits(), "WT₂ = {wt2}");
+            assert!(a.is_finite() && a.to_bits() == b.to_bits(), "{family} WT₂ = {wt2}");
         }
     }
 
@@ -1035,9 +1131,11 @@ fn the_twin_divides_by_v1_at_each_records_covariates() {
 ///
 /// - a plain `[odes]` model, the explicit chain with `[scaling] obs_scale = V1`, on the
 ///   NONMEM-keyed data: the ODE event walk on all eight subjects;
-/// - the closed form `pk two_cpt_transit` on the ferx-keyed data, whose `FORM = 1` subjects
-///   (MTT × 20, flip-flop) the router sends to the ODE **twin** (`obs_scale = V1`) and whose
-///   `FORM = 0` subjects stay on the closed-form **walk**. The route is asserted per subject.
+/// - the closed form `pk two_cpt_transit` on the ferx-keyed data, all of whose subjects the
+///   closed-form **walk** serves: the `FORM = 1` subjects (MTT × 20, flip-flop) too, since
+///   #3258 (they used to go to the ODE twin). The route is asserted per subject;
+/// - the ODE **twin** itself (`obs_scale = V1`) on the `FORM = 1` subjects, the leg that keeps
+///   #3248's fix anchored (plan amendment G5).
 ///
 /// Before #3248 both `obs_scale` routes divided by the baseline V1, so they missed NONMEM by up
 /// to V1(96 h)/V1(0) − 1 = 1.0 relative, while the walk, which reads its concentration at the
@@ -1085,8 +1183,8 @@ fn obs_scale_under_a_time_varying_v1_matches_nonmem_on_every_route() {
     }
     let theta = closed.default_params.theta.clone();
     let eta = [0.0];
-    let mut worst = [0.0f64; 3]; // [ODE, walk, twin]
-    let mut on_twin = 0usize;
+    let mut worst = [0.0f64; 4]; // [ODE, walk FORM 0, walk FORM 1 (flip-flop), twin FORM 1]
+    let mut flip_flop = 0usize;
     for (so, sc) in pop_ode.subjects.iter().zip(&pop_closed.subjects) {
         assert!(so.has_tv_covariates() && sc.has_tv_covariates(), "subject {}", so.id);
         let rel =
@@ -1094,24 +1192,35 @@ fn obs_scale_under_a_time_varying_v1_matches_nonmem_on_every_route() {
         worst[0] = worst[0].max(rel); // nan-ok: worst_rel asserts every value finite
         let slow = sc.covariates["FORM"] == 1.0;
         let route = crate::pk::effective_model_for_eval(&closed, sc, &theta, &eta);
-        assert_eq!(std::ptr::eq(route, tw), slow, "subject {}: FORM = 1 iff twin", sc.id);
-        on_twin += usize::from(slow);
+        assert!(std::ptr::eq(route, &closed), "subject {}: the walk serves it", sc.id);
+        flip_flop += usize::from(slow);
         let got = crate::pk::compute_predictions_with_tv(&closed, sc, &theta, &eta);
         let rel = worst_rel(&got, &nm[&sc.id]);
         let w = &mut worst[1 + usize::from(slow)];
         *w = w.max(rel); // nan-ok: worst_rel asserts every value finite
+        if slow {
+            let rel = worst_rel(
+                &crate::pk::compute_predictions_with_tv(tw, sc, &theta, &eta),
+                &nm[&sc.id],
+            );
+            worst[3] = worst[3].max(rel); // nan-ok: worst_rel asserts every value finite
+        }
     }
     println!(
-        "#3248 anchor vs NONMEM: ODE {:.3e}, walk {:.3e}, twin {:.3e}",
-        worst[0], worst[1], worst[2]
+        "#3248 anchor vs NONMEM: ODE {:.3e}, walk {:.3e}, walk flip-flop {:.3e}, twin {:.3e}",
+        worst[0], worst[1], worst[2], worst[3]
     );
-    assert_eq!((pop_closed.subjects.len(), on_twin), (8, 4), "subjects, of which on the twin");
-    // Realised (Linux x86_64 and macOS arm64 alike): ODE 4.2e-10, walk 8.6e-12, twin 4.2e-10 — the ODE routes' RK45
-    // at `ode_reltol = 1e-12` against ADVAN13 TOL=12; ~12x headroom. With the value path put
-    // back on the baseline snapshot: ODE and twin 1.0 relative off, the walk unchanged.
+    assert_eq!((pop_closed.subjects.len(), flip_flop), (8, 4), "subjects, of which flip-flop");
+    // Realised (Linux x86_64 and macOS arm64 alike, before #3258): ODE 4.2e-10, walk 8.6e-12,
+    // twin 4.2e-10 — the ODE routes' RK45 at `ode_reltol = 1e-12` against ADVAN13 TOL=12; ~12x
+    // headroom. The walk on the flip-flop subjects (#3258): 4.2e-10 (macOS arm64), equal to the
+    // twin there: NONMEM's own error on those subjects, not the walk's. With the
+    // value path put back on the baseline snapshot: ODE and twin 1.0 relative off, the walk
+    // unchanged.
     assert!(worst[0] < 5e-9, "ODE vs NONMEM {:.3e}", worst[0]);
     assert!(worst[1] < 1e-10, "walk vs NONMEM {:.3e}", worst[1]);
-    assert!(worst[2] < 5e-9, "twin vs NONMEM {:.3e}", worst[2]);
+    assert!(worst[2] < 5e-9, "walk (flip-flop) vs NONMEM {:.3e}", worst[2]);
+    assert!(worst[3] < 5e-9, "twin vs NONMEM {:.3e}", worst[3]);
 }
 
 // ── A NaN parameter (#2134) ─────────────────────────────────────────────────────────────
@@ -1568,9 +1677,9 @@ fn the_twin_applies_a_covariate_model_relation_once() {
 /// covariate effects on CL (WT, SEX), V1 (WT) and MTT (FORM) all come from a
 /// `[covariate_model]`, against NONMEM's typical profile (ADVAN13 TOL=12, explicit n = 3
 /// Erlang chain, all θ FIX, zero Ω/Σ). `FORM = 1` (MTT × 20, KTR = 0.1) puts four of the eight
-/// subjects in flip-flop, so the production route sends them to the ODE **twin**; the other four
-/// stay on the closed-form **walk**. The route is asserted per subject, so each engine is
-/// anchored on its own four subjects.
+/// subjects in flip-flop. Since #3258 the production route serves all eight on the closed-form
+/// **walk** (the route is asserted per subject); the ODE **twin** is evaluated on the four
+/// flip-flop subjects directly, the leg that keeps #3243's fix anchored (plan amendment G5).
 ///
 /// The covariate θ are declared in `[parameters]` under the names the relations auto-generate,
 /// so the desugar defers to them — the path on which the pre-#3243 twin multiplied every factor
@@ -1639,22 +1748,33 @@ fn covariate_model_on_both_routes_matches_nonmem() {
     }
     let theta = model.default_params.theta.clone();
     let eta = [0.0];
-    let mut worst = [0.0f64; 2]; // [walk, twin]
-    let mut on_twin = 0usize;
+    let mut worst = [0.0f64; 3]; // [walk FORM 0, walk FORM 1 (flip-flop), twin FORM 1]
+    let mut flip_flop = 0usize;
     for s in &pop.subjects {
         let slow = s.covariates["FORM"] == 1.0;
         let route = crate::pk::effective_model_for_eval(&model, s, &theta, &eta);
-        assert_eq!(std::ptr::eq(route, tw), slow, "subject {}: FORM = 1 iff twin", s.id);
-        on_twin += usize::from(slow);
+        assert!(std::ptr::eq(route, &model), "subject {}: the walk serves it", s.id);
+        flip_flop += usize::from(slow);
         let got = crate::pk::compute_predictions_with_tv(&model, s, &theta, &eta);
         let rel = worst_rel(&got, &nm[&s.id]);
         let w = &mut worst[usize::from(slow)];
         *w = w.max(rel); // nan-ok: worst_rel asserts every value finite
+        if slow {
+            let rel =
+                worst_rel(&crate::pk::compute_predictions_with_tv(tw, s, &theta, &eta), &nm[&s.id]);
+            worst[2] = worst[2].max(rel); // nan-ok: worst_rel asserts every value finite
+        }
     }
-    println!("#3243 anchor: walk vs NONMEM {:.3e}, twin vs NONMEM {:.3e}", worst[0], worst[1]);
-    assert_eq!((pop.subjects.len(), on_twin), (8, 4), "subjects, of which on the twin");
+    println!(
+        "#3243 anchor vs NONMEM: walk {:.3e}, walk flip-flop {:.3e}, twin {:.3e}",
+        worst[0], worst[1], worst[2]
+    );
+    assert_eq!((pop.subjects.len(), flip_flop), (8, 4), "subjects, of which flip-flop");
     // Realised at c92fa891d + fix (macOS arm64): walk 6.7e-12, twin 4.3e-10 — the twin's
-    // RK45 at `ode_reltol = 1e-12` against ADVAN13 TOL=12. ~15x / ~12x headroom.
+    // RK45 at `ode_reltol = 1e-12` against ADVAN13 TOL=12. ~15x / ~12x headroom. The walk on
+    // the flip-flop subjects (#3258): 4.3e-10 (macOS arm64), equal to the twin there — NONMEM's
+    // own error on those subjects, so it takes the twin's bound.
     assert!(worst[0] < 1e-10, "walk vs NONMEM {:.3e}", worst[0]);
-    assert!(worst[1] < 5e-9, "twin vs NONMEM {:.3e}", worst[1]);
+    assert!(worst[1] < 5e-9, "walk (flip-flop) vs NONMEM {:.3e}", worst[1]);
+    assert!(worst[2] < 5e-9, "twin vs NONMEM {:.3e}", worst[2]);
 }

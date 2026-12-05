@@ -215,16 +215,22 @@ pub(super) mod host {
 }
 
 /// The native function of an [`Inst::Gamma`].
-pub(super) fn gamma_shim(upper: bool, i: u8, j: u8) -> extern "C" fn(f64, f64) -> f64 {
-    extern "C" fn sh<const U: bool, const I: u8, const J: u8>(a: f64, x: f64) -> f64 {
-        crate::stats::special::gamma_pq_partial(a, x, U, I, J)
+pub(super) fn gamma_shim(
+    kind: crate::stats::special::Bivariate, i: u8, j: u8,
+) -> extern "C" fn(f64, f64) -> f64 {
+    extern "C" fn sh<const K: u8, const I: u8, const J: u8>(a: f64, x: f64) -> f64 {
+        crate::stats::special::Bivariate::from_index(K).partial(a, x, I, J)
     }
     macro_rules! table {
         ($($i:literal $j:literal),*) => {
-            match (upper, i, j) {
-                $((false, $i, $j) => sh::<false, $i, $j>, (true, $i, $j) => sh::<true, $i, $j>,)*
-                // Past third order: `NaN` (`gamma_pq_partial`).
-                _ => sh::<false, 4, 0>,
+            match (kind.index(), i, j) {
+                $(
+                    (0, $i, $j) => sh::<0, $i, $j>,
+                    (1, $i, $j) => sh::<1, $i, $j>,
+                    (2, $i, $j) => sh::<2, $i, $j>,
+                )*
+                // Past third order: `NaN` (`Bivariate::partial`).
+                _ => sh::<0, 4, 0>,
             }
         };
     }
@@ -293,10 +299,10 @@ pub(super) enum Inst {
     Call1(Shim1, V),
     /// `powf(a, e)`.
     Powf(V, V),
-    /// `∂^(i+j) P(a, x) / ∂aⁱ ∂xʲ` (of `Q` when `upper`): the incomplete gamma primitive and
+    /// `∂^(i+j) P(a, x) / ∂aⁱ ∂xʲ` (the function `kind`): the incomplete gamma primitive and
     /// its local derivatives (`stats::special::gamma_pq_partial`).
     Gamma {
-        upper: bool,
+        kind: crate::stats::special::Bivariate,
         i: u8,
         j: u8,
         a: V,
@@ -872,9 +878,11 @@ impl<'a> Lower<'a> {
         }
         out
     }
-    fn gamma_pq(&mut self, a: &[V], x: &[V], upper: bool, i: u8, j: u8) -> Lanes {
+    fn gamma_pq(
+        &mut self, a: &[V], x: &[V], kind: crate::stats::special::Bivariate, i: u8, j: u8,
+    ) -> Lanes {
         let (av, xv) = (a[0], x[0]);
-        self.binary_prim(a, x, |di, dj| Inst::Gamma { upper, i: i + di, j: j + dj, a: av, x: xv })
+        self.binary_prim(a, x, |di, dj| Inst::Gamma { kind, i: i + di, j: j + dj, a: av, x: xv })
     }
     /// A unary primitive whose `k`-th derivative is `Call1(shim(k), x)`.
     fn unary_chain(&mut self, a: &[V], shim: impl Fn(u8) -> Shim1) -> Lanes {
@@ -1048,8 +1056,8 @@ pub(super) fn emit(al: &mut Lower<'_>, f: &Flat, args: [u8; 4]) {
             let l = al.pow(&al.reg(a), &al.reg(e));
             al.set(d, l);
         }
-        Flat::GammaPq { d, a, x, upper, i, j } => {
-            let l = al.gamma_pq(&al.reg(a), &al.reg(x), upper, i, j);
+        Flat::GammaPq { d, a, x, kind, i, j } => {
+            let l = al.gamma_pq(&al.reg(a), &al.reg(x), kind, i, j);
             al.set(d, l);
         }
         Flat::Unary { d, op, a } => {
@@ -1252,7 +1260,7 @@ pub(super) fn dedup_calls(f: &Func, prefix: usize) -> (Func, usize) {
             Inst::Ceil(x) => Inst::Ceil(m(x)),
             Inst::Call1(s, x) => Inst::Call1(s, m(x)),
             Inst::Powf(x, y) => Inst::Powf(m(x), m(y)),
-            Inst::Gamma { upper, i, j, a, x } => Inst::Gamma { upper, i, j, a: m(a), x: m(x) },
+            Inst::Gamma { kind, i, j, a, x } => Inst::Gamma { kind, i, j, a: m(a), x: m(x) },
             Inst::Cmp(c, x, y) => Inst::Cmp(c, m(x), m(y)),
             Inst::And(x, y) => Inst::And(m(x), m(y)),
             Inst::Or(x, y) => Inst::Or(m(x), m(y)),
@@ -1310,7 +1318,7 @@ pub(super) fn reverse(fwd: &Func) -> Func {
             Inst::Ceil(x) => Inst::Ceil(r(x)),
             Inst::Call1(s, x) => Inst::Call1(s, r(x)),
             Inst::Powf(x, y) => Inst::Powf(r(x), r(y)),
-            Inst::Gamma { upper, i, j, a, x } => Inst::Gamma { upper, i, j, a: r(a), x: r(x) },
+            Inst::Gamma { kind, i, j, a, x } => Inst::Gamma { kind, i, j, a: r(a), x: r(x) },
             Inst::Cmp(c, x, y) => Inst::Cmp(c, r(x), r(y)),
             Inst::And(x, y) => Inst::And(r(x), r(y)),
             Inst::Or(x, y) => Inst::Or(r(x), r(y)),
@@ -1475,8 +1483,8 @@ pub(super) fn reverse(fwd: &Func) -> Func {
                 let dy = b.push(Inst::Select(pos, dy, z));
                 acc(&mut b, &mut adj, live, y, dy, false);
             }
-            Inst::Gamma { upper, i, j, a: x, x: y } => {
-                let p = |i, j| Inst::Gamma { upper, i, j, a: fw(x), x: fw(y) };
+            Inst::Gamma { kind, i, j, a: x, x: y } => {
+                let p = |i, j| Inst::Gamma { kind, i, j, a: fw(x), x: fw(y) };
                 let pa = b.push(p(i + 1, j));
                 let dx = b.push(Inst::Mul(g, pa));
                 acc(&mut b, &mut adj, live, x, dx, false);
@@ -1573,8 +1581,8 @@ pub(super) fn tangent(f: &Func, k: usize, prefix: usize) -> (Func, usize) {
             Inst::Ceil(x) => Some(Inst::Ceil(fw(x))),
             Inst::Call1(s, x) => Some(Inst::Call1(s, fw(x))),
             Inst::Powf(x, y) => Some(Inst::Powf(fw(x), fw(y))),
-            Inst::Gamma { upper, i, j, a, x } => {
-                Some(Inst::Gamma { upper, i, j, a: fw(a), x: fw(x) })
+            Inst::Gamma { kind, i, j, a, x } => {
+                Some(Inst::Gamma { kind, i, j, a: fw(a), x: fw(x) })
             }
             Inst::Cmp(c, x, y) => Some(Inst::Cmp(c, fw(x), fw(y))),
             Inst::And(x, y) => Some(Inst::And(fw(x), fw(y))),
@@ -1678,8 +1686,8 @@ pub(super) fn tangent(f: &Func, k: usize, prefix: usize) -> (Func, usize) {
                 let dy = b.push(Inst::Select(pos, rl, z));
                 lin(&mut b, k, &[(t(x), Some(dx), false), (t(y), Some(dy), false)])
             }
-            Inst::Gamma { upper, i: gi, j: gj, a: x, x: y } if t(x).is_some() || t(y).is_some() => {
-                let p = |i, j| Inst::Gamma { upper, i, j, a: fw(x), x: fw(y) };
+            Inst::Gamma { kind, i: gi, j: gj, a: x, x: y } if t(x).is_some() || t(y).is_some() => {
+                let p = |i, j| Inst::Gamma { kind, i, j, a: fw(x), x: fw(y) };
                 let pa = b.push(p(gi + 1, gj));
                 let px = b.push(p(gi, gj + 1));
                 lin(&mut b, k, &[(t(x), Some(pa), false), (t(y), Some(px), false)])
@@ -1754,7 +1762,7 @@ fn remap(inst: Inst, m: impl Fn(V) -> V) -> Inst {
         Inst::Ceil(x) => Inst::Ceil(m(x)),
         Inst::Call1(s, x) => Inst::Call1(s, m(x)),
         Inst::Powf(x, y) => Inst::Powf(m(x), m(y)),
-        Inst::Gamma { upper, i, j, a, x } => Inst::Gamma { upper, i, j, a: m(a), x: m(x) },
+        Inst::Gamma { kind, i, j, a, x } => Inst::Gamma { kind, i, j, a: m(a), x: m(x) },
         Inst::Cmp(c, x, y) => Inst::Cmp(c, m(x), m(y)),
         Inst::And(x, y) => Inst::And(m(x), m(y)),
         Inst::Or(x, y) => Inst::Or(m(x), m(y)),
@@ -1988,9 +1996,7 @@ pub(super) fn interpret(f: &Func, args: &mut [&mut [f64]]) {
                 a,
             ) => (s.f())(r(a)),
             Inst::Powf(a, b) => r(a).powf(r(b)),
-            Inst::Gamma { upper, i, j, a, x } => {
-                crate::stats::special::gamma_pq_partial(r(a), r(x), upper, i, j)
-            }
+            Inst::Gamma { kind, i, j, a, x } => kind.partial(r(a), r(x), i, j),
             Inst::Cmp(cc, a, b) => {
                 c[i] = cc.holds(r(a), r(b));
                 0.0
@@ -2094,8 +2100,8 @@ pub(super) fn interpret_tangent(f: &Func, args: &[&[f64]], dargs: &mut [Vec<f64>
                 ((s.f())(r(a)), (Shim1::Jet(f, k.saturating_add(1)).f())(r(a)) * d(a))
             }
             Inst::Call1(Shim1::Nan, _) => (f64::NAN, f64::NAN),
-            Inst::Gamma { upper, i, j, a, x } => {
-                let f = |i, j| crate::stats::special::gamma_pq_partial(r(a), r(x), upper, i, j);
+            Inst::Gamma { kind, i, j, a, x } => {
+                let f = |i, j| kind.partial(r(a), r(x), i, j);
                 (f(i, j), f(i + 1, j) * d(a) + f(i, j + 1) * d(x))
             }
             Inst::Powf(a, b) => {

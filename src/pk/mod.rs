@@ -163,12 +163,12 @@ fn pk_params_at_time(
     (model.pk_param_fn)(theta, eta, covariates, time)
 }
 
-/// Whether a closed-form absorption model (transit or inverse-Gaussian) is in the
-/// **flip-flop** regime at this subject's individual parameters, where the `*_amt_g`
-/// closed form would clamp to `0`: domain `ke < KTR = (n+1)/mtt` (transit) /
-/// `ke < 1/(2·MAT·CV²)` (IG) for 1-cpt, the analogous `α < …` for 2-cpt.
+/// Whether an inverse-Gaussian closed-form absorption model is in the **flip-flop**
+/// regime at this subject's individual parameters, where the `*_amt_g` closed form would
+/// clamp to `0`: domain `ke < 1/(2·MAT·CV²)` for 1-cpt, the analogous `α < …` for 2-cpt.
+/// Always `false` for transit, whose closed form serves every rate (#3258).
 ///
-/// Mirrors those exact guards (2-cpt via `*_2cpt_domain_ok`, which also covers the
+/// Mirrors those exact guards (2-cpt via `ig_2cpt_domain_ok`, which also covers the
 /// confluent `α = β` clamp) so prediction and sensitivities route identically. `false`
 /// for other models, for invalid parameters (the `0` is a deliberate optimiser
 /// penalty) and for `NaN` ones (served as `NaN`, #2134).
@@ -181,26 +181,6 @@ pub(crate) fn absorption_flip_flop_at(
         return false;
     }
     match model.pk_model {
-        PkModel::OneCptTransit => {
-            let (n, mtt) = (pk.n_transit(), pk.mtt());
-            if !(mtt > 0.0 && n >= 0.0) {
-                return false;
-            }
-            // 1-cpt clamps inline (`one_cpt_transit_amt_g`) at `!(ke < KTR)`; mirror
-            // that single-exponential guard directly (no confluent-eigenvalue case).
-            let ktr = (n + 1.0) / mtt;
-            !(cl / v1 < ktr)
-        }
-        PkModel::TwoCptTransit => {
-            let (n, mtt) = (pk.n_transit(), pk.mtt());
-            if !(mtt > 0.0 && n >= 0.0 && pk.q() >= 0.0 && pk.v2() > 0.0) {
-                return false;
-            }
-            // Defer to the closed form's own guard: `None` (it clamps to `0`) covers both
-            // flip-flop and confluent `α = β`. Params are valid here, so `None` means "clamps".
-            crate::sens::two_cpt::transit_2cpt_domain_ok::<f64>(cl, v1, pk.q(), pk.v2(), n, mtt)
-                .is_none()
-        }
         PkModel::OneCptIg => {
             let (mat, cv2) = (pk.mat(), pk.cv2());
             if !(mat > 0.0 && cv2 > 0.0) {
@@ -215,8 +195,7 @@ pub(crate) fn absorption_flip_flop_at(
             if !(mat > 0.0 && cv2 > 0.0 && pk.q() >= 0.0 && pk.v2() > 0.0) {
                 return false;
             }
-            // Defer to the IG closed form's own domain guard (flip-flop + confluent),
-            // mirroring the transit arm.
+            // Defer to the IG closed form's own domain guard (flip-flop + confluent).
             crate::sens::two_cpt::ig_2cpt_domain_ok::<f64>(cl, v1, pk.q(), pk.v2(), mat, cv2)
                 .is_none()
         }

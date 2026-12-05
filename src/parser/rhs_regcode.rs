@@ -237,7 +237,15 @@ macro_rules! key_bits_self {
         }
     })*};
 }
-key_bits_self!(u8, u32, bool, Cc, Unary, crate::sens::num::HostFn);
+key_bits_self!(
+    u8,
+    u32,
+    bool,
+    Cc,
+    Unary,
+    crate::sens::num::HostFn,
+    crate::stats::special::Bivariate
+);
 impl KeyBits for f64 {
     type Bits = u64;
     #[inline]
@@ -367,13 +375,13 @@ flat_enum! {
         d: Reg,
         k: u32,
     },
-    /// `∂^(i+j) P(a, x) / ∂aⁱ ∂xʲ` (of `Q` when `upper`); `i = j = 0` is [`PkNum::gamma_pq`]
+    /// `∂^(i+j) P(a, x) / ∂aⁱ ∂xʲ` (the function `kind`); `i = j = 0` is [`PkNum::gamma_pq`]
     /// as one primitive. Only a kernel recording emits it (#2786).
     GammaPq {
         d: Reg,
         a: Reg,
         x: Reg,
-        upper: bool,
+        kind: crate::stats::special::Bivariate,
         i: u8,
         j: u8,
     },
@@ -1111,9 +1119,9 @@ impl RhsRegProgram {
                 Flat::MulK { d, a, c } => bin!(d, a, |x: &mut T| x.mul_scalar_in(c)),
                 Flat::DivK { d, a, c } => bin!(d, a, |x: &mut T| apply_scalar_in(x, Op::Div, c)),
                 Flat::Pow { d, a, e } => r[d as usize] = r[a as usize].pow(r[e as usize]),
-                Flat::GammaPq { d, a, x, upper, i, j } => {
+                Flat::GammaPq { d, a, x, kind, i, j } => {
                     debug_assert!(i == 0 && j == 0, "a partial is never interpreted");
-                    r[d as usize] = r[a as usize].gamma_pq(r[x as usize], upper)
+                    r[d as usize] = kind.value(r[a as usize], r[x as usize])
                 }
                 Flat::Unary { d, op, a } => r[d as usize] = apply_unary(op.op(), r[a as usize]),
                 Flat::Deriv { state, a } => {

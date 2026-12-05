@@ -14663,7 +14663,7 @@ fn absorption_ode_equivalent_source(extracted: &ExtractedBlocks) -> Option<Strin
     // its role (`f=LAGTIME`: the `LAGTIME` param name-routes to the lagtime slot the closed form
     // never used it for, so the twin would apply it as both F and lag). Declining keeps the model
     // closed-form (matching the closed form, which never applied that param as the shadowed
-    // F/lag) and, if it is also flip-flop, rejected up front — rather than the twin silently
+    // F/lag) and, if it is also an IG flip-flop, rejected up front — rather than the twin silently
     // applying an extra F/lagtime the closed form did not.
     //
     // The same pass records the twin's individual-parameter names for the collision guard below.
@@ -14707,7 +14707,7 @@ fn absorption_ode_equivalent_source(extracted: &ExtractedBlocks) -> Option<Strin
     // real (filtered) parameter set, so it catches every real collision — at worst it declines an
     // *unused* colliding name the real twin would not hit, which is harmless (the model stays
     // closed-form). If it fails, decline the twin so the model stays closed-form — and, if
-    // flip-flop, is rejected up front with a clean error rather than panicking at eval time.
+    // an IG flip-flop, is rejected up front with a clean error rather than panicking at eval time.
     twin_param_names.extend(alias_names.iter().map(|s| s.to_string()));
     // A parameter assigned in several `if`/`else` branches appears once in the twin's real
     // parameter list (`unconditionally_assigned_vars` de-duplicates), so counting each raw LHS
