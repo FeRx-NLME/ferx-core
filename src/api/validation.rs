@@ -1423,6 +1423,12 @@ pub(crate) fn check_model_data_rule_at(
     model: &CompiledModel, population: &Population, iov_rule: &IovOccasionRule,
     params: &ModelParameters,
 ) -> Vec<Diagnostic> {
+    // With no subject every check below reports a symptom of it (an unread covariate column,
+    // an unbound level block, an endpoint with no records): the empty population is refused
+    // first, naming the filter (#3190).
+    if population.subjects.is_empty() {
+        return check_scored_observations(population);
+    }
     let mut diags = check_finite_observations(population);
     diags.extend(check_covariate_model_bound(model));
     diags.extend(check_covariate_levels(model, population));
@@ -1471,6 +1477,7 @@ pub(crate) fn check_model_data_rule_at(
     diags.extend(check_ctmm_records(model, population));
     // Last, so every more specific data code — `E_NONFINITE_DV`, `E_ENDPOINT_NO_RECORDS`,
     // `E_ENDPOINT_UNROUTED` — still wins `first_error` in `fit()` with its old text (#1491).
+    // Except with no subject at all, refused above.
     diags.extend(check_scored_observations(population));
     // After every other data check: `fit()` refused this after all of them, on the
     // population its derived rule had labelled (#757). Shared since #1788, so `ferx check
