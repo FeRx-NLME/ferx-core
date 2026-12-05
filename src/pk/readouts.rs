@@ -145,7 +145,10 @@ pub(crate) fn session_governing(
 pub(crate) enum DenseUnsupported {
     /// A compartment-free model (#811), or a subject with no Gaussian observation.
     NoCompartments,
-    /// Closed-form transit / inverse-Gaussian absorption (served by its own walk or its ODE twin).
+    /// Closed-form transit / inverse-Gaussian absorption that its walk declines, on a model
+    /// with no ODE twin. Such a subject is rejected up front
+    /// (`check_absorption_closed_form_support`, `check_absorption_flip_flop_no_twin`), so
+    /// [`individual_predictions_at`] returns it only defensively and [`dense_support`] never.
     ClosedFormAbsorption,
     /// An analytic `y = <expr>` output, `[initial_conditions]` on a closed form, or `[frem]`.
     OutputTransform,
@@ -174,9 +177,6 @@ pub(crate) fn dense_support(
     let analytic = model.ode_spec.is_none();
     if model.is_algebraic() || (analytic && !super::subject_feeds_analytical_pk(model, subject)) {
         return Err(DenseUnsupported::NoCompartments);
-    }
-    if analytic && !super::event_driven::supports_event_driven(model.pk_model) {
-        return Err(DenseUnsupported::ClosedFormAbsorption);
     }
     if (analytic && (model.analytic_readout.is_some() || !model.analytical_init.is_empty()))
         || model.frem_config.is_some()
@@ -303,6 +303,37 @@ pub(crate) fn individual_predictions_at<K: AsRef<[f64]>>(
             readouts,
             &mut out,
         );
+    } else if super::absorption_walk::is_absorption_closed_form(model.pk_model) {
+        let walked = super::absorption_walk::walk_structural(model, subject)
+            .then(|| {
+                super::absorption_walk::absorption_walk_readouts(
+                    model.pk_model,
+                    subject,
+                    &p.dose,
+                    &p.obs,
+                    &p.pk_only,
+                    readouts,
+                )
+            })
+            .flatten();
+        match walked {
+            Some(v) => out = v,
+            // The walk declines (a periodic SS dose, an infusion, a reset, a `TIME` read, or
+            // an IG flip-flop pair): the twin serves, as it serves the sdtab (#719).
+            None => {
+                let Some(twin) = &model.absorption_ode_equivalent else {
+                    return Err(DenseUnsupported::ClosedFormAbsorption);
+                };
+                return individual_predictions_at(
+                    twin.built(),
+                    subject,
+                    theta,
+                    eta,
+                    kappas,
+                    readouts,
+                );
+            }
+        }
     } else {
         let resolved =
             crate::dosing::resolve_subject_doses_with(subject, model.active_dose_attr_map(), |k| {
@@ -533,6 +564,138 @@ mod tests {
         // Measured 0 (bit-equal), against 2.3e-2 for occasion 1's κ.
         assert!(gap < 1e-15, "{got} vs {oracle}");
         assert!((wrong - oracle).abs() / oracle > 1e-3, "fixture inert: {wrong} vs {oracle}");
+    }
+
+    /// A 2-cpt closed-form transit model, with κ on `CL` when `kappa`.
+    fn transit_model(kappa: bool) -> CompiledModel {
+        let (k, iov) = if kappa {
+            ("  kappa KAPPA_CL ~ 0.04\n", "[fit_options]\n  iov_column = OCC\n")
+        } else {
+            ("", "")
+        };
+        let cl = if kappa { "TVCL * exp(ETA_CL + KAPPA_CL)" } else { "TVCL * exp(ETA_CL)" };
+        parse_model_string(&format!(
+            "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV1(20.0, 0.1, 500.0)
+  theta TVQ(4.0, 0.01, 100.0)
+  theta TVV2(40.0, 0.1, 500.0)
+  theta TVMTT(1.5, 0.01, 50.0)
+  omega ETA_CL ~ 0.09
+{k}  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = {cl}
+  V1 = TVV1
+  Q = TVQ
+  V2 = TVV2
+  MTT = TVMTT
+  NTR = 4
+[structural_model]
+  pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+{iov}"
+        ))
+        .unwrap()
+    }
+
+    /// The closed-form transit walk's readouts (closed-form transit had none before): between
+    /// records they equal the static superposition at an added sample (an independent
+    /// formula), and at an observation the observation's own prediction.
+    #[test]
+    fn transit_walk_readouts_match_the_static_closed_form() {
+        let model = transit_model(false);
+        let subj = subject_from("tr1", &oral_csv("X", &|_| 0.0, &[]), None);
+        assert!(super::super::absorption_walk::walk_structural(&model, &subj));
+        let theta = model.default_params.theta.clone();
+        let eta = [0.1];
+        let rs: Vec<Readout> = (0..=340).map(|k| Readout::after(k as f64 / 10.0)).collect();
+        let none: [Vec<f64>; 0] = [];
+        let dense = individual_predictions_at(&model, &subj, &theta, &eta, &none, &rs).unwrap();
+        let plain = crate::pk::compute_predictions_with_tv(&model, &subj, &theta, &eta);
+        let mut worst = 0.0_f64;
+        for (j, &t) in subj.obs_times.iter().enumerate() {
+            let k = rs.iter().position(|r| r.time == t).unwrap();
+            let err = (dense[k] - plain[j]).abs() / plain[j];
+            assert!(err.is_finite(), "t = {t}");
+            worst = worst.max(err);
+        }
+        // Between records (and past the last one, t = 32): an added sample on the static
+        // superposition, which shares no arithmetic with the walk.
+        for t in [0.7, 5.3, 12.6, 18.0, 24.4, 32.0] {
+            let s = subject_from(&format!("tr1o{t}"), &oral_csv("X", &|_| 0.0, &[t]), None);
+            let j = s.obs_times.iter().position(|&x| x == t).unwrap();
+            let oracle = crate::pk::compute_predictions_with_tv(&model, &s, &theta, &eta)[j];
+            let k = rs.iter().position(|r| r.time == t).unwrap();
+            assert!(oracle > 1e-3, "t = {t}: {oracle}");
+            let err = (dense[k] - oracle).abs() / oracle;
+            assert!(err.is_finite(), "t = {t}");
+            worst = worst.max(err);
+        }
+        eprintln!("transit walk readouts vs static closed form: worst rel {worst:e}");
+        // Measured 2.0e-15.
+        assert!(worst < 1e-12, "{worst:e}");
+        assert_eq!(dense[0], 0.0, "before the first dose's absorption");
+    }
+
+    /// Under IOV a transit readout takes the κ of its governing record's occasion (the
+    /// t = 24 dose opens occasion 2), as on the other walks.
+    #[test]
+    fn transit_iov_readout_takes_the_governing_records_occasion() {
+        let model = transit_model(true);
+        let occ = |t: f64| if t < 24.0 { 1.0 } else { 2.0 };
+        let subj = subject_from("tr2", &oral_csv("OCC", &occ, &[]), Some("OCC"));
+        let theta = model.default_params.theta.clone();
+        let kappas = [vec![-0.3], vec![0.4]];
+        let rs = [Readout::after(23.8), Readout::after(31.5)];
+        let got = individual_predictions_at(&model, &subj, &theta, &[0.0], &kappas, &rs).unwrap();
+        let at = |t: f64, o: f64| {
+            let csv = oral_csv("OCC", &|x| if x == t { o } else { occ(x) }, &[t]);
+            let s = subject_from(&format!("tr2o{t}{o}"), &csv, Some("OCC"));
+            let j = s.obs_times.iter().position(|&x| x == t).unwrap();
+            crate::pk::predict_iov(&model, &s, &theta, &[0.0], &kappas)[j]
+        };
+        for (r, &g) in rs.iter().zip(&got) {
+            let (oracle, wrong) = (at(r.time, 2.0), at(r.time, 1.0));
+            let gap = (g - oracle).abs() / oracle;
+            eprintln!("transit IOV readout t = {}: {gap:e}", r.time);
+            // Measured 0 at both times.
+            assert!(gap < 1e-12, "t = {}: {g} vs {oracle}", r.time);
+            if r.time < 24.0 {
+                // Live only before the last record: past it occasion 2 governs either way.
+                assert!((wrong - oracle).abs() / oracle > 1e-3, "inert: {wrong} vs {oracle}");
+            }
+        }
+    }
+
+    /// A transit subject the walk does not cover (an SS dose) reads its ODE twin, as its
+    /// sdtab does (#719): the readout at an observation equals that observation.
+    #[test]
+    fn transit_ss_subject_reads_the_twin() {
+        let model = transit_model(false);
+        let csv = "ID,TIME,DV,EVID,AMT,CMT,MDV,SS,II\n\
+                   1,0,.,1,100,1,1,1,12\n1,1.5,1,0,.,1,0,0,0\n1,6,1,0,.,1,0,0,0\n\
+                   1,11.5,1,0,.,1,0,0,0\n";
+        let subj = subject_from("tr3", csv, None);
+        assert!(!super::super::absorption_walk::walk_structural(&model, &subj));
+        let theta = model.default_params.theta.clone();
+        let rs: Vec<Readout> = (0..=115).map(|k| Readout::after(k as f64 / 10.0)).collect();
+        let none: [Vec<f64>; 0] = [];
+        let dense = individual_predictions_at(&model, &subj, &theta, &[0.0], &none, &rs).unwrap();
+        let plain = crate::pk::compute_predictions_with_tv(&model, &subj, &theta, &[0.0]);
+        let mut worst = 0.0_f64;
+        for (j, &t) in subj.obs_times.iter().enumerate() {
+            let k = rs.iter().position(|r| (r.time - t).abs() < 1e-12).unwrap();
+            let err = (dense[k] - plain[j]).abs() / plain[j];
+            assert!(err.is_finite(), "t = {t}");
+            worst = worst.max(err);
+        }
+        eprintln!("transit SS twin readouts vs sdtab: worst rel {worst:e}");
+        // Measured 7.7e-6: the twin at its default tolerances, the readouts' extra stops moving
+        // its steps. The walk, which ignores SS, would read 0 before the first dose (below).
+        assert!(worst < 3e-5, "{worst:e}");
+        // At steady state the level before the first dose is the trough, not 0.
+        assert!(dense[0] > 0.1, "{}", dense[0]);
     }
 
     #[test]
