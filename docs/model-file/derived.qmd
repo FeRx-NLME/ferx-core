@@ -65,6 +65,7 @@ Standard arithmetic (`+`, `-`, `*`, `/`), comparison (`<`, `>`, `<=`, `>=`, `==`
 | `integral(expr, window=P)` | Periodic AUC: one value per dosing window of length `P` hours |
 | `integral(expr, window=P, anchor=A)` | Periodic AUC with windows starting at `A` (default 0) |
 | `integral(expr, cond, window=P, step=dt)` | Periodic AUC, filtered by `cond`, with grid step `dt` |
+| `max(expr, step=dt, cmt=N)` / `min` / `tmax` / `integral` | Only the rows observed on CMT `N`; the grid reads compartment `N` ([several observed compartments](#several-observed-compartments-cmt-n)) |
 
 The constant `MACHEPS` (machine epsilon, ≈ 2.22 × 10⁻¹⁶) is also available.
 
@@ -135,9 +136,34 @@ TAM_TAU = integral(1.0, IPRED > MEC, window=24, anchor=0, step=0.1)  # time abov
 
 > **Changed (#3423):** a grid `IPRED` integral used the *nearest observation's* `IPRED` at each grid point, which put a sparse design's AUC up to 17 % off the model's whatever `step=` was. Values of such columns change; use `obs = true` for an observation-based integral.
 
-> **Engines without grid readouts.** A compartment-free (algebraic) model, a closed-form `y = <expr>` output, `[initial_conditions]` on a closed form, `[frem]`, and a subject observed on more than one compartment cannot be read between records. A grid `IPRED`/`PRED` read is `NaN` for those subjects, with one `W_DERIVED_DENSE_UNSUPPORTED` warning naming the columns, the engine and the subject count.
+> **Engines without grid readouts.** A compartment-free (algebraic) model, a closed-form `y = <expr>` output, `[initial_conditions]` on a closed form, and `[frem]` cannot be read between records, nor can a subject observed on more than one compartment by a column that names none with `cmt = N`. A grid `IPRED`/`PRED` read is `NaN` for those subjects, with one `W_DERIVED_DENSE_UNSUPPORTED` warning naming the columns, the engine and the subject count.
 >
 > Closed-form transit / inverse-Gaussian absorption is read exactly by its own walk; a subject that walk does not cover (an `SS=1` dose, an infusion, a reset, a `TIME`-reading parameter, an IG flip-flop pair) is read by the model's ODE twin, as its `IPRED` is.
+
+### Several observed compartments (`cmt = N`)
+
+A subject observed on more than one compartment (a parent and its metabolite, a PK and a PD endpoint) gives a grid point no compartment to read: a grid point has no data row, so no `CMT`. Name it with `cmt = N` on `max`, `min`, `tmax` or `integral` (#3443):
+
+```
+[scaling]
+  y[CMT=1] = parent / V
+  y[CMT=2] = metab / VM
+
+[derived]
+  CMAX_P = max(IPRED, step=0.05, cmt=1)    # parent peak, on the model grid
+  CMAX_M = max(IPRED, step=0.05, cmt=2)    # metabolite peak
+  AUC_M  = integral(IPRED, from=0, to=24, cmt=2)
+  CMAX_M_OBS = max(IPRED, cmt=2)           # highest sampled metabolite IPRED
+```
+
+`cmt = N` does two things:
+
+- grid points read what an observation on CMT `N` reads: its `y[CMT=N]` output and its `[scaling]` entry;
+- only observation rows on CMT `N` contribute, with or without `step=`. Without `cmt=`, `max(IPRED)` mixes parent and metabolite rows. On a `DV` aggregate it only selects rows.
+
+`N` is a positive integer naming a compartment the model reads: a `y[CMT=N]` key under a per-compartment output, otherwise one of its compartments (and, under per-compartment `[scaling]`, one with a scale). Anything else is a parse error. A column that reads the grid with no `cmt=` is `NaN` for a subject observed on several compartments, with `W_DERIVED_DENSE_UNSUPPORTED` saying how to name one. A subject observed on one compartment needs no `cmt=`; naming another compartment reads that one.
+
+A row filter on `CMT` is no substitute: a grid point has no data row, so no `CMT` for it to test.
 
 ## Naming rules
 
