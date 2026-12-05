@@ -2950,3 +2950,21 @@ fn a_sparse_pade_plan_skips_the_dense_terms_and_reuses_its_tables() {
     assert!(ratio < 0.5, "{terms} of {dense} dense multiply-adds ({:.1}%)", 100.0 * ratio);
     assert_eq!(builds, 0, "a second run reuses the thread's lane tables");
 }
+
+/// #3438: a sub-recording (Padé's repeated squaring, a steady state's map) holds registers,
+/// literals and loop calls of its own. It carried the whole open recording's, and its plan
+/// walked them, at every ODE segment: quadratic in a subject's records.
+#[test]
+fn a_sub_recording_holds_only_its_own_registers() {
+    let _rec = begin();
+    let mut x = Tr::eta(0, 0.5);
+    for _ in 0..1000 {
+        x = x + Tr::eta(0, 0.5);
+    }
+    let mut caps = Vec::new();
+    let sub = fixed::record_sub(1, &[2.0], &mut caps, &|v| Some(vec![v[0] * x])).expect("records");
+    assert_eq!(caps, [x.reg()], "the outer value it reads is its one capture");
+    assert_eq!((sub.n_regs, sub.vals.len(), sub.pool.len()), (2, 2, 0), "its variable and product");
+    assert_eq!(sub.vals[0], 2.0);
+    let _ = end(None);
+}
