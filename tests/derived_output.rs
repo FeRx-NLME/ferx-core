@@ -1027,7 +1027,8 @@ fn dense_integral_carries_each_occasions_kappa() {
 
 /// T9 (#3423): dense `[derived]` columns change no fit number — sdtab IPRED, PRED, CWRES and
 /// the OFV are bit-identical with and without them, on the static, TV/TIME and IOV fixtures,
-/// and with closed-form `[initial_conditions]` static and under IOV (#3441).
+/// and with closed-form `[initial_conditions]` static and under IOV (#3441), and with a Form C
+/// output reading the depot amount and `TIME` (#3442).
 #[test]
 fn dense_columns_leave_every_fit_number_bit_identical() {
     let derived =
@@ -1036,31 +1037,25 @@ fn dense_columns_leave_every_fit_number_bit_identical() {
     let wt = |_: usize, t: f64| if t < 24.0 { 70.0 } else { 100.0 };
     let occ = |_: usize, t: f64| if t < 24.0 { 1.0 } else { 2.0 };
     type Extra<'a> = Option<(&'a str, &'a dyn Fn(usize, f64) -> f64)>;
-    let cases: [(&str, bool, Extra, Option<&str>, bool); 5] = [
-        ("TVCL * exp(ETA_CL)", false, None, None, false),
-        (
-            "TVCL * exp(ETA_CL) * (WT / 70) * (1 + 0.02 * TIME)",
-            false,
-            Some(("WT", &wt)),
-            None,
-            false,
-        ),
-        ("TVCL * exp(ETA_CL + KAPPA_CL)", true, Some(("OCC", &occ)), Some("OCC"), false),
-        ("TVCL * exp(ETA_CL)", false, None, None, true),
-        ("TVCL * exp(ETA_CL + KAPPA_CL)", true, Some(("OCC", &occ)), Some("OCC"), true),
+    // The block each case adds ahead of `[error_model]`.
+    let init = "[initial_conditions]\n  init(central) = 0.5 * V\n";
+    let form_c = "[scaling]\n  y = central / V + 0.01 * depot + 0.5 * TIME / (TIME + 4)\n";
+    let cases: [(&str, bool, Extra, Option<&str>, &str); 6] = [
+        ("TVCL * exp(ETA_CL)", false, None, None, ""),
+        ("TVCL * exp(ETA_CL) * (WT / 70) * (1 + 0.02 * TIME)", false, Some(("WT", &wt)), None, ""),
+        ("TVCL * exp(ETA_CL + KAPPA_CL)", true, Some(("OCC", &occ)), Some("OCC"), ""),
+        ("TVCL * exp(ETA_CL)", false, None, None, init),
+        ("TVCL * exp(ETA_CL + KAPPA_CL)", true, Some(("OCC", &occ)), Some("OCC"), init),
+        ("TVCL * exp(ETA_CL)", false, None, None, form_c),
     ];
-    for (i, (cl, kappa, extra, iov, init)) in cases.into_iter().enumerate() {
+    for (i, (cl, kappa, extra, iov, block)) in cases.into_iter().enumerate() {
         let csv = dense::sparse_csv(extra);
         let model = |d: &str| {
             let m = dense::oral_model(cl, kappa, d);
-            if init {
-                let ic = "[initial_conditions]\n  init(central) = 0.5 * V\n\n[error_model]";
-                m.replace("[error_model]", ic)
-            } else {
-                m
-            }
+            m.replace("[error_model]", &format!("{block}\n[error_model]"))
         };
-        assert_eq!(model("").contains("init(central)"), init, "case {i}");
+        assert_eq!(model("").contains("init(central)"), block == init, "case {i}");
+        assert_eq!(model("").contains("[scaling]"), block == form_c, "case {i}");
         let with = dense::fit_on(&format!("t9w{i}"), &model(derived), &csv, iov);
         let without = dense::fit_on(&format!("t9o{i}"), &model(""), &csv, iov);
         assert_eq!(with.ofv.to_bits(), without.ofv.to_bits(), "case {i}: OFV");
@@ -1081,7 +1076,7 @@ fn dense_columns_leave_every_fit_number_bit_identical() {
     }
 }
 
-/// T10 (#3423): an engine with no readouts (here a closed-form `y = <expr>` output) gets NaN and
+/// T10 (#3423): an engine with no readouts (here observations on two compartments) gets NaN and
 /// one warning naming the column, the engine and the subject count; never the IOV or covariate
 /// wording of the `CMT` siblings. Closed-form transit has readouts (its walk): finite, and no
 /// warning.
@@ -1120,19 +1115,39 @@ fn dense_read_on_an_unsupported_engine_is_nan_with_one_warning() {
     for sr in &res.subjects {
         assert!(dense::col(sr, "CMAX").iter().all(|x| x.is_finite()));
     }
-    let form_c = transit
+    // Several observed compartments (#3443 lifts it): a per-CMT Form C output (#1457) on
+    // samples alternating between CMT 1 and 2.
+    let two_cmt = transit
         .replace("  theta TVMTT(2.0, 0.01, 50.0)\n", "  theta TVKA(1.0, 0.01, 50.0)\n")
         .replace("  MTT = TVMTT\n  NTR = 3\n", "  KA = TVKA\n")
         .replace(
             "pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)\n",
-            "pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\n[scaling]\n  y = central / V\n",
+            "pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\n[scaling]\n  y[CMT=1] = central / V\n  \
+             y[CMT=2] = 2 * central / V\n",
         );
-    assert!(form_c.contains("y = central / V") && !form_c.contains("MTT"), "{form_c}");
-    let res = dense::fit_on("t10y", &form_c, &dense::sparse_csv(None), None);
+    assert!(two_cmt.contains("y[CMT=2]") && !two_cmt.contains("MTT"), "{two_cmt}");
+    let mut odd = false;
+    let csv: String = dense::sparse_csv(None)
+        .lines()
+        .map(|l| {
+            // An observation row (`EVID = 0`): every other one moves to CMT 2.
+            let f: Vec<&str> = l.split(',').collect();
+            if f.get(3) == Some(&"0") {
+                odd = !odd;
+                if odd {
+                    let dv: f64 = f[2].parse().unwrap();
+                    return format!("{},{},{},0,.,2,0,0\n", f[0], f[1], 2.0 * dv);
+                }
+            }
+            format!("{l}\n")
+        })
+        .collect();
+    assert!(csv.contains(",0,.,2,0,0\n") && csv.contains(",0,.,1,0,0\n"), "{csv}");
+    let res = dense::fit_on("t10c", &two_cmt, &csv, None);
     let w: Vec<&String> =
         res.warnings.iter().filter(|w| w.contains("W_DERIVED_DENSE_UNSUPPORTED")).collect();
     assert_eq!(w.len(), 1, "{:?}", res.warnings);
-    for needle in ["`CMAX` (max)", "6 subjects", "output expression", "NaN"] {
+    for needle in ["`CMAX` (max)", "6 subjects", "several observed compartments", "NaN"] {
         assert!(w[0].contains(needle), "missing {needle:?}: {}", w[0]);
     }
     for absent in ["CMAX_ROWS", "IOV", "kappa", "covariate"] {
