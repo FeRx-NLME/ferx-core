@@ -308,6 +308,58 @@ fn the_in_scope_fixture_is_served() {
     assert!(in_scope(&base, &s));
 }
 
+/// A clamp on a state in `[odes]` (`max(eff, 0)`, or the same as an `if`) is served, and its
+/// gradient matches the reconverged FD: its recording kept a register of an earlier body in the
+/// compiled program's scratch, which the next body read, so every subject's plan failed to build
+/// and the fit ran on finite differences (#3350). Mutation: drop the `stack.clear()` for
+/// recording types in `OdeRhsProgram::eval_rhs_g` -> `W_PLAN_FD_FALLBACK`.
+#[test]
+fn a_clamp_on_a_state_is_served() {
+    use crate::types::{FitOptions, Population};
+    let src = "[parameters]\n  theta TH_KOUT(0.05, 0, 10)\n  theta TH_BSL(10, 0, 100)\n  \
+        theta TH_IMAX(0.8, 0, 1)\n  theta TH_IC50(5, 0, 1000)\n  theta TH_KEO(0.1, 0, 10)\n  \
+        omega ETA_BSL ~ 0.04\n  sigma SIG ~ 0.5 (sd)\n[individual_parameters]\n  KA = 0.05\n  \
+        CLI = 0.05\n  V2I = 8\n  QI = 0.1\n  V3I = 10\n  KOUT = TH_KOUT\n  \
+        BSL = TH_BSL * exp(ETA_BSL)\n  KIN = KOUT * BSL\n  IMAX = TH_IMAX\n  IC50 = TH_IC50\n  \
+        KEO = TH_KEO\n[structural_model]\n  ode(states=[depot, central, per, pd, eff])\n[odes]\n  \
+        CE = {CE}\n  EFFI = IMAX * CE / (IC50 + CE)\n  d/dt(depot) = -KA * depot\n  \
+        d/dt(central) = KA * depot - (CLI + QI) * central / V2I + QI * per / V3I\n  \
+        d/dt(per) = QI * central / V2I - QI * per / V3I\n  \
+        d/dt(pd) = KIN * (1 - EFFI) - KOUT * pd\n  d/dt(eff) = KEO * (central / V2I) - KEO * eff\n  \
+        init(pd) = BSL\n[scaling]\n  y = pd\n[error_model]\n  DV ~ additive(SIG)\n";
+    for ce in ["max(eff, 0)", "if (eff > 0) eff else 0"] {
+        let model = parse_model_string(&src.replace("{CE}", ce)).unwrap();
+        let doses: Vec<_> =
+            (0..3).map(|k| DoseEvent::new(168.0 * k as f64, 300.0, 1, 0.0, false, 0.0)).collect();
+        let subjects = (1..=3)
+            .map(|i| {
+                let times = [33.0, 99.0, 170.0, 250.0, 340.0];
+                let mut s = subject(&model, doses.clone(), &times, &[0.1]);
+                s.id = i.to_string();
+                s
+            })
+            .collect();
+        let pop = Population {
+            subjects,
+            covariate_names: Vec::new(),
+            dv_column: "DV".to_string(),
+            input_columns: Vec::new(),
+            exclusions: None,
+            warnings: Vec::new(),
+        };
+        let opts =
+            FitOptions { outer_maxiter: 2, run_covariance_step: false, ..FitOptions::default() };
+        let r = crate::api::fit(&model, &pop, &model.default_params, &opts).expect("fit");
+        let bad: Vec<_> = r.warnings.iter().filter(|w| w.contains("W_PLAN_FD_FALLBACK")).collect();
+        assert!(bad.is_empty(), "{ce}: {bad:?}");
+        let tight_model = tight(model);
+        let one = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+        let worst = parity(&tight_model, &subject(&tight_model, one, &TIMES, &[0.1]));
+        // Measured 1.2e-9 for both spellings (Linux x86_64); about 8× headroom.
+        assert!(worst < 1e-8, "{ce}: worst relative difference {worst:.2e}");
+    }
+}
+
 /// Reconverged FOCEI subject objective `Fᵢ(x)`, with the EBE re-solved at every `x`. This
 /// external oracle shares no derivative code with either gradient.
 fn reconverged_f(model: &CompiledModel, s: &Subject, template: &ModelParameters, x: &[f64]) -> f64 {
