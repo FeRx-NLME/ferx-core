@@ -7,6 +7,7 @@ use crate::ode::solver::{
     OdeSolverStats,
 };
 use crate::pk::absorption::{InputRateForcing, PreparedInputRate};
+use crate::pk::readouts::{Readout, ReadoutCursor};
 use crate::sens::num::NonRecRead;
 use crate::sim::adaptive::{
     assay_standard_normal, AdaptiveMonitor, AdaptiveRun, AssayNoise, ControllerCtx,
@@ -8090,6 +8091,9 @@ fn merge_soft_times(a: &[f64], b: &[f64]) -> (Vec<f64>, Vec<usize>, Vec<usize>) 
 /// added to the wrapped RHS for any segment they fully span. The
 /// infusion-end break carries no NONMEM record, so it doesn't update the
 /// "current PK" used to integrate subsequent segments.
+///
+/// It stops at every record. A fit runs through an `EVID=2` row whose `$PK` inputs equal
+/// the next record's (#2764, `pk::pk_only_run_through`), which needs the model.
 pub fn ode_predictions_event_driven(
     ode: &OdeSpec, subject: &Subject, theta: &[f64], eta: &[f64], pk_at_dose: &[PkParams],
     pk_at_obs: &[PkParams], pk_at_pk_only: &[PkParams], pk_at_reset: &[PkParams],
@@ -8103,18 +8107,26 @@ pub fn ode_predictions_event_driven(
         pk_at_obs,
         pk_at_pk_only,
         pk_at_reset,
+        &[],
         None,
+        &[],
+        &mut [],
     )
 }
 
 /// [`ode_predictions_event_driven`], also writing the full state at each observation into
 /// `obs_states` when it is given (one row per observation, left as found if none is read).
+///
+/// `run_through[m]`: integrate through `EVID=2` row `m` instead of stopping there (#2764;
+/// `pk::pk_only_run_through`, also read by the dual walk). Empty stops at every record.
 #[allow(clippy::too_many_arguments)]
-fn event_driven_walk(
+pub(crate) fn event_driven_walk(
     ode: &OdeSpec, subject: &Subject, theta: &[f64], eta: &[f64], pk_at_dose: &[PkParams],
     pk_at_obs: &[PkParams], pk_at_pk_only: &[PkParams], pk_at_reset: &[PkParams],
-    mut obs_states: Option<&mut [Vec<f64>]>,
+    run_through: &[bool], mut obs_states: Option<&mut [Vec<f64>]>, readouts: &[Readout],
+    readout_out: &mut [f64],
 ) -> Vec<f64> {
+    debug_assert_eq!(readouts.len(), readout_out.len());
     assert_eq!(pk_at_dose.len(), subject.doses.len());
     assert_eq!(pk_at_obs.len(), subject.obs_times.len());
     assert_eq!(pk_at_pk_only.len(), subject.pk_only_times.len());
@@ -8328,8 +8340,12 @@ fn event_driven_walk(
     for (j, &t) in subject.obs_times.iter().enumerate() {
         timeline.push((t, Kind::Obs, j));
     }
+    // A row run through (#2764) is no break: the segment ending at it is governed by the
+    // next record, whose inputs it shares.
     for (m, &t) in subject.pk_only_times.iter().enumerate() {
-        timeline.push((t, Kind::PkOnly, m));
+        if !run_through.get(m).copied().unwrap_or(false) {
+            timeline.push((t, Kind::PkOnly, m));
+        }
     }
     timeline
         .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| kind_order(a.1).cmp(&kind_order(b.1))));
@@ -8383,6 +8399,17 @@ fn event_driven_walk(
     // dose whose arrival crosses one.
     let governing_record =
         crate::dosing::governing_record_indices(timeline.len(), |i| is_record(timeline[i].1));
+    // A readout in a stretch a reset ends keeps its own session's record (#3423); the walk
+    // keeps `governing_record`, so its arithmetic is the same with or without readouts.
+    let readout_record = if readouts.is_empty() {
+        Vec::new()
+    } else {
+        crate::pk::readouts::session_governing(
+            &governing_record,
+            |i| is_record(timeline[i].1),
+            |i| matches!(timeline[i].1, Kind::Reset),
+        )
+    };
     let record_pk_at = |q: usize| -> PkParams {
         let (_, kind, idx) = timeline[q];
         match kind {
@@ -8413,6 +8440,150 @@ fn event_driven_walk(
     let mut off_states: Vec<usize> = Vec::new();
     let mut auto_state = OdeAutoSwitchState::default();
 
+    // One segment's solve, from `u0` at `seg.0` to `t_end <= seg.1`, saving at `saveat`
+    // (ascending, last = `t_end`), each point on the physical scale. The segment `seg` fixes
+    // which infusions and zero-order windows are on (no edge falls inside it), so a dense
+    // readout branch (#3423) that stops short of the segment end integrates under exactly the
+    // walk's RHS, forcing and `TAD` anchor.
+    #[allow(clippy::too_many_arguments)]
+    let solve_segment = |u0: &[f64],
+                         seg: (f64, f64),
+                         t_end: f64,
+                         pk_now: &PkParams,
+                         saveat: &[f64],
+                         reset_floor: f64,
+                         off_states: &[usize],
+                         auto_state: &mut OdeAutoSwitchState|
+     -> Vec<crate::ode::solver::SolPoint> {
+        let (cur_t, t_event) = seg;
+        let last_dose_eff_ed = tad_anchor_for(&subject.doses, &dose_lagtimes, cur_t);
+        let mut ext_params_ed = [f64::NAN; crate::types::MAX_PK_PARAMS + 2];
+        ext_params_ed[..crate::types::MAX_PK_PARAMS]
+            .copy_from_slice(&pk_now.values[..crate::types::MAX_PK_PARAMS]);
+        ext_params_ed[crate::types::MAX_PK_PARAMS] = first_dose_time_ed;
+        ext_params_ed[crate::types::MAX_PK_PARAMS + 1] = last_dose_eff_ed;
+
+        // Wrap the user RHS so any infusion fully spanning
+        // [cur_t, t_event] contributes `+rate` to its compartment.
+        let active = active_infusions(
+            &ode.input_rate,
+            &subject.doses,
+            cur_t,
+            t_event,
+            &dose_lagtimes,
+            &dose_f_bio,
+            reset_floor,
+            ode.n_states,
+        );
+        // Zero-order absorption windows covering [cur_t, t_event] (#504),
+        // reset-aware via the same `reset_floor` (a window opened pre-reset
+        // is off). Constant `F·amt/dur`, injected like a spanning infusion.
+        // `zo_windows` is precomputed once from the per-dose `pk_at_dose`
+        // snapshots (below), the same source as the timeline's cutoff break —
+        // so the window edge and the containment boundary can't drift apart,
+        // and the constant rate is fixed at dose time (mass-exact under
+        // time-varying covariates).
+        let zero_order =
+            active_zero_order_inputs(&zo_windows, &subject.doses, cur_t, t_event, reset_floor);
+        let autonomous = segment_autonomous(ode, &prepared, true);
+        let force = forcing_adder(
+            ode,
+            &subject.doses,
+            &dose_lagtimes,
+            &dose_f_bio,
+            reset_floor,
+            cur_t,
+            &prepared,
+            InfusionInput::Spanning(active),
+            &zero_order,
+        )
+        .holding(off_states)
+        .cumulative();
+        let wrapped_rhs = forced(ode, &force);
+        let jac = forced_jac(ode, &force, autonomous);
+        let direct = direct_step(ode, &force);
+        let _fd_columns = register_jac(&wrapped_rhs, &jac, &direct);
+        let (mut sol, _) = solve_ode_dense_with_auto_state(
+            &wrapped_rhs,
+            u0,
+            (cur_t, t_end),
+            &ext_params_ed,
+            saveat,
+            &[],
+            &opts,
+            None,
+            auto_state,
+        );
+        for p in &mut sol {
+            force.to_physical(p.t, &mut p.u);
+        }
+        sol
+    };
+
+    // Dense readouts (#3423): read off a branch of `u`, never `u` itself past an event, so the
+    // observation predictions are the same with or without them. A readout reads the
+    // observable as an observation on the subject's (single) observed compartment would, under
+    // the governing record's snapshot and covariates and its own `TIME`.
+    let record_cov_at = |q: usize| -> &HashMap<String, f64> {
+        let (_, kind, idx) = timeline[q];
+        match kind {
+            Kind::DoseRecord => subject.dose_cov(idx),
+            Kind::PkOnly => subject.pk_only_cov(idx),
+            Kind::Reset => subject.reset_cov(idx),
+            _ => subject.obs_cov(idx),
+        }
+    };
+    let readout_cmt = subject.obs_cmts.first().copied().unwrap_or(0);
+    let read_at = |u: &[f64], pk: &PkParams, cov: &HashMap<String, f64>, t: f64| -> f64 {
+        let v = read_observable(
+            ode,
+            u,
+            &pk.values,
+            theta,
+            eta,
+            cov,
+            readout_cmt,
+            subject.param_time_at(t),
+        );
+        if v < 0.0 && ode.readout.clamps_negative() {
+            0.0
+        } else {
+            v
+        }
+    };
+    // The readouts `due` (all inside `seg`, past `u`'s time `seg.0`): one solve of a copy of
+    // `u` through their distinct times, on a copy of the stiffness detector.
+    #[allow(clippy::too_many_arguments)]
+    let branch = |u: &[f64],
+                  seg: (f64, f64),
+                  pk: &PkParams,
+                  cov: &HashMap<String, f64>,
+                  reset_floor: f64,
+                  off_states: &[usize],
+                  mut auto: OdeAutoSwitchState,
+                  due: &[Readout],
+                  out: &mut [f64]| {
+        let mut ts: Vec<f64> = due.iter().map(|r| r.time).collect();
+        ts.dedup();
+        let Some(&t_end) = ts.last() else { return };
+        let sol = solve_segment(u, seg, t_end, pk, &ts, reset_floor, off_states, &mut auto);
+        for (r, slot) in due.iter().zip(out.iter_mut()) {
+            if let Some(p) = sol.iter().find(|p| p.t == r.time) {
+                *slot = read_at(&p.u, pk, cov, r.time);
+            }
+        }
+    };
+    let mut cursor = ReadoutCursor::new(readouts);
+    let mut last_cov: &HashMap<String, f64> = match first_record(subject, subject.doses.len()) {
+        Some(FirstRecord::Dose(k)) => subject.dose_cov(k),
+        Some(FirstRecord::PkOnly(m)) => subject.pk_only_cov(m),
+        Some(FirstRecord::Obs(j)) => subject.obs_cov(j),
+        None => &subject.covariates,
+    };
+    for k in cursor.take_through(timeline[0].0, false) {
+        readout_out[k] = read_at(&u, &last_pk, last_cov, readouts[k].time);
+    }
+
     for (i, &(t_event, kind, idx)) in timeline.iter().enumerate() {
         // PK params for the segment [cur_t, t_event] are evaluated AT the record
         // that TERMINATES the interval (NONMEM end-of-interval / current-record
@@ -8435,6 +8606,29 @@ fn event_driven_walk(
             _ => governing_record[i].map_or(last_pk, &record_pk_at),
         };
 
+        if t_event > cur_t && !readouts.is_empty() {
+            // Entering `(cur_t, t_event]`: the `After` reads at `cur_t` off `u`, then a branch
+            // through this segment under the record governing it.
+            for k in cursor.take_through(cur_t, true) {
+                readout_out[k] = read_at(&u, &last_pk, last_cov, readouts[k].time);
+            }
+            let due = cursor.take_through(t_event, false);
+            let (pk_r, cov_r) = match readout_record[i] {
+                Some(q) => (record_pk_at(q), record_cov_at(q)),
+                None => (last_pk, last_cov),
+            };
+            branch(
+                &u,
+                (cur_t, t_event),
+                &pk_r,
+                cov_r,
+                reset_floor,
+                &off_states,
+                auto_state,
+                &readouts[due.clone()],
+                &mut readout_out[due],
+            );
+        }
         if t_event > cur_t {
             // Build extended params for this segment: slots 0..MAX_PK_PARAMS
             // are pk_now.values; slots MAX_PK_PARAMS and MAX_PK_PARAMS+1 carry
@@ -8464,68 +8658,18 @@ fn event_driven_walk(
             //     that window diverged by 4.2e-4 at *every* later time, the error injected
             //     once and then carried multiplicatively. A prediction must not move
             //     because someone took an extra sample.
-            let last_dose_eff_ed = tad_anchor_for(&subject.doses, &dose_lagtimes, cur_t);
-            let mut ext_params_ed = [f64::NAN; crate::types::MAX_PK_PARAMS + 2];
-            ext_params_ed[..crate::types::MAX_PK_PARAMS]
-                .copy_from_slice(&pk_now.values[..crate::types::MAX_PK_PARAMS]);
-            ext_params_ed[crate::types::MAX_PK_PARAMS] = first_dose_time_ed;
-            ext_params_ed[crate::types::MAX_PK_PARAMS + 1] = last_dose_eff_ed;
-
-            // Wrap the user RHS so any infusion fully spanning
-            // [cur_t, t_event] contributes `+rate` to its compartment.
-            let active = active_infusions(
-                &ode.input_rate,
-                &subject.doses,
-                cur_t,
-                t_event,
-                &dose_lagtimes,
-                &dose_f_bio,
-                reset_floor,
-                ode.n_states,
-            );
-            // Zero-order absorption windows covering [cur_t, t_event] (#504),
-            // reset-aware via the same `reset_floor` (a window opened pre-reset
-            // is off). Constant `F·amt/dur`, injected like a spanning infusion.
-            // `zo_windows` is precomputed once from the per-dose `pk_at_dose`
-            // snapshots (below), the same source as the timeline's cutoff break —
-            // so the window edge and the containment boundary can't drift apart,
-            // and the constant rate is fixed at dose time (mass-exact under
-            // time-varying covariates).
-            let zero_order =
-                active_zero_order_inputs(&zo_windows, &subject.doses, cur_t, t_event, reset_floor);
-            let autonomous = segment_autonomous(ode, &prepared, true);
-            let force = forcing_adder(
-                ode,
-                &subject.doses,
-                &dose_lagtimes,
-                &dose_f_bio,
-                reset_floor,
-                cur_t,
-                &prepared,
-                InfusionInput::Spanning(active),
-                &zero_order,
-            )
-            .holding(&off_states)
-            .cumulative();
-            let wrapped_rhs = forced(ode, &force);
-            let jac = forced_jac(ode, &force, autonomous);
-            let direct = direct_step(ode, &force);
-            let _fd_columns = register_jac(&wrapped_rhs, &jac, &direct);
-            let saveat = vec![t_event];
-            let (sol, _) = solve_ode_dense_with_auto_state(
-                &wrapped_rhs,
+            let sol = solve_segment(
                 &u,
                 (cur_t, t_event),
-                &ext_params_ed,
-                &saveat,
-                &[],
-                &opts,
-                None,
+                t_event,
+                &pk_now,
+                &[t_event],
+                reset_floor,
+                &off_states,
                 &mut auto_state,
             );
             if let Some(last) = sol.last() {
                 u.copy_from_slice(&last.u);
-                force.to_physical(last.t, &mut u);
             }
             cur_t = t_event;
         }
@@ -8536,6 +8680,7 @@ fn event_driven_walk(
                 // snapshot becomes current. No state change — that happens at the
                 // lagged arrival below (#1073).
                 last_pk = pk_now;
+                last_cov = record_cov_at(i);
                 // …with one exception: a *steady-state* dose carrying a lagtime
                 // loads its compartments HERE, at the record, not at the arrival
                 // (#1121). NONMEM runs `$PK` at the dose row, fills the
@@ -8634,12 +8779,14 @@ fn event_driven_walk(
                     states[idx].clone_from(&u);
                 }
                 last_pk = pk_now;
+                last_cov = record_cov_at(i);
             }
             Kind::PkOnly => {
                 // EVID=2: $PK ran at this record and, unless it is a compartment
                 // on/off row, the state is unchanged. The new pk is consumed by the
                 // next segment's integration via the loop-top `pk_now` lookup.
                 last_pk = pk_now;
+                last_cov = record_cov_at(i);
                 for toggle in subject.cmt_toggles.iter().filter(|c| c.pk_only == idx) {
                     apply_cmt_toggle(toggle, &mut u, &mut off_states, 0.0);
                 }
@@ -8676,6 +8823,26 @@ fn event_driven_walk(
                 off_states.clear();
             }
         }
+    }
+
+    // Readouts at or past the last event: the `After` reads there, then a branch under the
+    // last record (`governing_record_indices`' forward fill).
+    for k in cursor.take_through(cur_t, true) {
+        readout_out[k] = read_at(&u, &last_pk, last_cov, readouts[k].time);
+    }
+    let due = cursor.rest();
+    if let Some(t_last) = readouts[due.clone()].last().map(|r| r.time) {
+        branch(
+            &u,
+            (cur_t, t_last),
+            &last_pk,
+            last_cov,
+            reset_floor,
+            &off_states,
+            auto_state,
+            &readouts[due.clone()],
+            &mut readout_out[due],
+        );
     }
 
     predictions
@@ -9111,6 +9278,26 @@ pub fn ode_predictions_event_driven_with_states(
     ode: &OdeSpec, subject: &Subject, theta: &[f64], eta: &[f64], pk_at_dose: &[PkParams],
     pk_at_obs: &[PkParams], pk_at_pk_only: &[PkParams], pk_at_reset: &[PkParams],
 ) -> (Vec<f64>, Vec<Vec<f64>>) {
+    event_driven_with_states(
+        ode,
+        subject,
+        theta,
+        eta,
+        pk_at_dose,
+        pk_at_obs,
+        pk_at_pk_only,
+        pk_at_reset,
+        &[],
+    )
+}
+
+/// [`ode_predictions_event_driven_with_states`] with `event_driven_walk`'s `run_through`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn event_driven_with_states(
+    ode: &OdeSpec, subject: &Subject, theta: &[f64], eta: &[f64], pk_at_dose: &[PkParams],
+    pk_at_obs: &[PkParams], pk_at_pk_only: &[PkParams], pk_at_reset: &[PkParams],
+    run_through: &[bool],
+) -> (Vec<f64>, Vec<Vec<f64>>) {
     // The dense walk below has no compartment on/off record (#2732), so such a subject
     // reads its states off the walk that produced `ipreds`. They are exact: each row is the
     // state under that observation's own record.
@@ -9125,7 +9312,10 @@ pub fn ode_predictions_event_driven_with_states(
             pk_at_obs,
             pk_at_pk_only,
             pk_at_reset,
+            run_through,
             Some(&mut states),
+            &[],
+            &mut [],
         );
         return (ipreds, states);
     }
@@ -9134,7 +9324,7 @@ pub fn ode_predictions_event_driven_with_states(
     // extract states. The event-driven function is already complex enough
     // that duplicating it would be error-prone; a second pass is acceptable
     // because this is post-fit only.
-    let ipreds = ode_predictions_event_driven(
+    let ipreds = event_driven_walk(
         ode,
         subject,
         theta,
@@ -9143,6 +9333,10 @@ pub fn ode_predictions_event_driven_with_states(
         pk_at_obs,
         pk_at_pk_only,
         pk_at_reset,
+        run_through,
+        None,
+        &[],
+        &mut [],
     );
 
     // Second pass: extract the full ODE state at each obs time via the dense walk

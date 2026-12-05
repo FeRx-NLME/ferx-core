@@ -3813,6 +3813,17 @@ impl RuvMagnitude {
             || self.reads_prediction()
     }
 
+    /// Whether flat sigma slot `k` carries a per-observation multiplier or a power
+    /// exponent on any endpoint, so its SD is `σ` only where the magnitude is 1 (#3251).
+    pub(crate) fn scales_slot(&self, k: usize) -> bool {
+        let at = |m: &[Option<RuvMagFn>], p: &[Option<PredMagnitude>]| {
+            m.get(k).is_some_and(|s| s.is_some()) || p.get(k).is_some_and(|s| s.is_some())
+        };
+        at(&self.per_sigma, &self.per_sigma_pred)
+            || self.per_sigma_exponent.get(k).is_some_and(|s| s.is_some())
+            || self.per_endpoint.values().any(|e| at(&e.per_sigma, &e.per_sigma_pred))
+    }
+
     /// Whether some slot's magnitude reads the prediction `IPRED` (#3121), so the
     /// variance depends on `f` through the magnitude and rows carry a program tail.
     pub(crate) fn reads_prediction(&self) -> bool {
@@ -5489,8 +5500,8 @@ pub struct CompiledModel {
     /// absorption window, so a mid-profile `TIME` switch or time-varying covariates route to
     /// this exact ODE (`transit()` / `igd()`) equivalent instead (a full boxed sub-model, built
     /// eagerly at parse time so it reuses the whole ODE prediction/sensitivity path unchanged).
-    /// It is also the target of the parameter-dependent flip-flop reroute (`ke` outside the
-    /// tilting convergence domain).
+    /// For IG it is also the target of the parameter-dependent flip-flop reroute (`ke` outside
+    /// the tilting convergence domain); transit's closed form serves every rate (#3258).
     ///
     /// `None` means the model has **no ODE fallback**, for any of three reasons: it is not a
     /// closed-form absorption model at all; it is one the desugar declines by name (a
@@ -5831,7 +5842,7 @@ impl CompiledModel {
 
     /// The spec this model integrates on: its own, or for a closed form its absorption twin's
     /// (a model has one or the other). `None` for a model that never integrates. The twin
-    /// counts even when no current subject reaches it, since the flip-flop reroute is decided
+    /// counts even when no current subject reaches it, since IG's flip-flop reroute is decided
     /// per `(θ, η)` and can reach it at a perturbed point only (#520 review).
     pub(crate) fn integrator_spec(&self) -> Option<&crate::ode::predictions::OdeSpec> {
         self.ode_spec.as_ref().or_else(|| {
@@ -7170,14 +7181,26 @@ pub struct DerivedExprSpec {
     /// named ODE state variable.  Used to gate `W_DERIVED_CMT_*` warnings so
     /// they fire only when compartment states are actually requested.
     pub uses_compartments: bool,
+    /// True when the expression reads `IPRED` or `PRED` on a dense model grid (an `integral`
+    /// that is not on the observation times, or an aggregate with `step=`, #3423). Gates
+    /// `W_DERIVED_DENSE_UNSUPPORTED` so it fires only where such a read is requested.
+    pub dense_prediction: bool,
 }
 
 pub enum DerivedKind {
     /// Evaluated independently at each observation row.
     PerRow { eval: DerivedEvalFn },
-    /// Reduction over observation rows (max/min/tmax), optionally filtered.
-    /// The scalar is repeated for all rows of the subject.
-    Aggregate { func: AggFunction, value: DerivedEvalFn, filter: Option<DerivedFilterFn> },
+    /// Reduction (max/min/tmax), optionally filtered: over the observation rows, or with
+    /// `step` over a model grid of that step joined with the observation times (#3423).
+    /// Without `window` the scalar is repeated for all rows of the subject; with it each row
+    /// gets its window's value, a window being `[from, to)` plus the left limit at `to`.
+    Aggregate {
+        func: AggFunction,
+        value: DerivedEvalFn,
+        filter: Option<DerivedFilterFn>,
+        step: Option<f64>,
+        window: Option<IntegralWindow>,
+    },
     /// Numeric integration over a time window.
     Integral {
         integrand: DerivedEvalFn,
@@ -8842,6 +8865,16 @@ pub struct FitResult {
     /// per group of its own level.
     #[serde(with = "crate::serde_nalgebra::vec_vec_dvector")]
     pub ebe_kappas: Vec<Vec<DVector<f64>>>,
+    /// The occasion label each κ̂ belongs to, parallel to [`Self::ebe_kappas`]:
+    /// `ebe_kappa_occasions[i][k]` is the label (the occasion column's value, or the label
+    /// `iov_occasion` derived) of `ebe_kappas[i][k]` (#3424). The order is the fitted
+    /// subject's occasion groups: occasions with observations in first-seen order, then
+    /// dose-only, pk-only and reset occasions. A subject whose κ̂ is empty has no labels.
+    ///
+    /// Empty when `n_kappa == 0`, and for a fit read from a `.fitrx` written before the
+    /// labels were bundled. Under nested levels (#1082) a label names an occasion cell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ebe_kappa_occasions: Vec<Vec<u32>>,
     /// The level each kappa lives at, parallel to `kappa_names`, for a model with
     /// nested levels (#1082): `kappa K_ST … at STUDY` gives `"STUDY"`. Empty for every
     /// other model, including a single `level` (today's IOV), so their output is
@@ -9042,7 +9075,7 @@ pub struct FitResult {
     pub theta_transform: Vec<ThetaTransform>,
     /// Declared lower bound of each θ, parallel to `theta` (`-inf` when
     /// unbounded). Empty when unknown (a hand-built result or older JSON).
-    /// Decides whether an additive ETA's OMEGA row may show a CV% (#3236).
+    /// Saved in `.fitrx` bundles (#3236).
     #[serde(default)]
     pub theta_lower: Vec<f64>,
     /// Per-sigma type (Proportional / Additive), parallel to `sigma`.
@@ -9053,6 +9086,12 @@ pub struct FitResult {
     /// result or older JSON), read as natural scale.
     #[serde(default)]
     pub sigma_log_scale: Vec<bool>,
+    /// Per-sigma: `true` when a `weight =`, a magnitude expression or a `power(...)`
+    /// exponent scales the σ per observation, parallel to `sigma`. Its SD is then σ
+    /// only where the magnitude is 1, so it prints no CV% (#3251). Empty when unknown
+    /// (a hand-built result or older JSON), read as unscaled.
+    #[serde(default)]
+    pub sigma_magnitude: Vec<bool>,
     /// Eigenvalues of the correlation matrix of free (non-fixed) parameters,
     /// sorted descending. `None` when the covariance step was not run, failed,
     /// or fewer than two free parameters exist.

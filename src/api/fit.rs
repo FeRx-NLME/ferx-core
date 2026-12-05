@@ -142,23 +142,13 @@ pub(crate) fn derived_cmt_time_varying_warnings(
         out.push(
             "W_DERIVED_CMT_TWIN_ANALYTICAL: closed-form transit/IG model with subjects its \
              ODE equivalent serves (for example a steady-state or infusion dose, a \
-             TIME-reading parameter, or the flip-flop regime) — compartment states are \
+             TIME-reading parameter, or an inverse-Gaussian flip-flop) — compartment states are \
              not available for those subjects; [derived] expressions that reference \
              compartments[i] evaluate to NaN for them."
                 .to_string(),
         );
     }
     out
-}
-
-/// `W_NPDE_TTE_SKIPPED`: why a fit with `npde_nsim > 0` left its time-to-event rows
-/// without a score (#1889), quoting the reason `compute_tte_npde` or the simulator gave.
-#[cfg(feature = "survival")]
-fn tte_npde_skipped_warning(why: &EngineError) -> String {
-    format!(
-        "W_NPDE_TTE_SKIPPED: the time-to-event records were not scored, so the NPDE / NPD \
-         cells of their rows are blank. Every other row is scored as usual. Reason: {why}"
-    )
 }
 
 #[cfg(test)]
@@ -215,12 +205,13 @@ pub fn fit_from_files(
     // The settings the data are read with, recorded on the fit (#1685): the model
     // file's `[data]` renames, `[covariates]` and `[data_selection]`, with the
     // caller's selection clauses merged in. The file's `[fit_options]` are ignored
-    // here by design — its `iov_column` included, so none is read — but its
-    // `[data_selection]` is not.
+    // here by design, its `iov_column` included: the occasion column read is the
+    // caller's `opts.iov_column` (#832), or none. Its `[data_selection]` is not
+    // ignored.
     let mut reader_settings = ReaderSettings::from_parsed(&parsed).with_call_selection(&opts);
     reader_settings.fallback_columns =
         covariate_columns.map(|c| c.iter().map(|s| s.to_string()).collect::<Vec<String>>());
-    reader_settings.iov_column = None;
+    reader_settings.iov_column = opts.iov_column.clone();
     // The options handed to `fit()` have to carry the merged clauses too, or
     // `CmtConsumer::DataSelectionFilter` is asked about an empty list and withholds
     // `W_CMT_DEFAULTED` on a fit that really was filtered on a compartment the reader
@@ -1127,11 +1118,11 @@ fn fit_unstamped(
     // before any prediction reaches the superposition dispatch's `unreachable!` arms.
     // `E_TRANSIT_UNSUPPORTED` / `E_IG_UNSUPPORTED`, as `ferx check` and `predict` (#1772).
     first_error(&check_absorption_closed_form_support_diags(model, population))?;
-    // Reject a twin-less transit closed form that starts in the flip-flop regime (#776):
+    // Reject a twin-less IG closed form that starts in the flip-flop regime (#776):
     // it returns an identically-zero profile that silently degenerates the objective and,
     // unlike a twin-carrying model, has no ODE twin to reroute to. Parameter-dependent, so
     // evaluated at η = 0 typical values here rather than in `check_absorption_closed_form_support`.
-    // `E_TRANSIT_FLIP_FLOP` / `E_IG_FLIP_FLOP` (#1772).
+    // `E_IG_FLIP_FLOP` (#1772; transit has no flip-flop regime, #3258).
     first_error(&check_absorption_flip_flop_no_twin_diags(model, population, &init_params.theta))?;
     // Reject a depot-referencing analytic Form C readout on reset subjects (#650):
     // the depot amount can't be superposed across an EVID=3/4 reset, so predicting
@@ -1693,6 +1684,30 @@ fn saem_reported_objective(
             Ok((ofv, obj, None))
         }
     }
+}
+
+/// The occasion label of each κ̂ in `kappas` (#3424), parallel to it: each fitted
+/// subject's `iov_occasion_groups` labels, the order every estimator sizes its κ̂ by. A
+/// subject with no κ̂ (its inner solve failed) gets none; a model without κ gives no labels.
+fn kappa_occasion_labels(
+    model: &CompiledModel, population: &Population, kappas: &[Vec<DVector<f64>>],
+) -> Vec<Vec<u32>> {
+    if model.n_kappa == 0 {
+        return Vec::new();
+    }
+    population
+        .subjects
+        .iter()
+        .zip(kappas)
+        .map(|(s, k)| {
+            if k.is_empty() {
+                return Vec::new();
+            }
+            let labels = crate::stats::likelihood::iov_group_labels(s);
+            debug_assert_eq!(labels.len(), k.len(), "κ̂ are sized by iov_occasion_groups");
+            labels
+        })
+        .collect()
 }
 
 /// One fit of `population`, the records the estimators score (`scored_population`, #2778).
@@ -3056,28 +3071,24 @@ fn fit_inner(
     // before the score existed.
     #[cfg(feature = "survival")]
     if options.npde_nsim > 0 && !model.tte_cmts().is_empty() {
-        match crate::stats::npde::compute_tte_npde(
+        let (scores, npde_warnings) = crate::stats::npde::compute_tte_npde_for_fit(
             model,
             population,
             &result.params,
             options.npde_nsim,
             options.npde_seed,
             None,
-        ) {
-            Ok((per_subj, npde_warnings)) => {
-                // One score per record, in `tte_rows` order; a subject with no TTE
-                // record has neither. Zipped by subject, never flattened.
-                for (sr, scores) in subjects.iter_mut().zip(per_subj) {
-                    for (row, score) in sr.tte_rows.iter_mut().zip(scores) {
-                        row.npde = score.npde;
-                    }
+        );
+        if let Some(per_subj) = scores {
+            // One score per record, in `tte_rows` order; a subject with no TTE record
+            // has neither. Zipped by subject, never flattened.
+            for (sr, scores) in subjects.iter_mut().zip(per_subj) {
+                for (row, score) in sr.tte_rows.iter_mut().zip(scores) {
+                    row.npde = score.npde;
                 }
-                // A failed event-time solve among the reference draws is worth a line;
-                // a replicate that simply never has an event is not.
-                result.warnings.extend(crate::stats::npde::fit_time_warnings(npde_warnings));
             }
-            Err(why) => result.warnings.push(tte_npde_skipped_warning(&why)),
         }
+        result.warnings.extend(npde_warnings);
     }
 
     let n_obs = population.n_scored_records();
@@ -3118,7 +3129,7 @@ fn fit_inner(
     // A non-finite value (a VI fit with no objective, a record-free BIC) is `None` too: one
     // way to say "no information criterion", and a `.fitrx` round trip that is lossless.
     let aic = ic_ofv.map(|o| o + 2.0 * n_params as f64).filter(|v| v.is_finite());
-    // BIC = OFV + k·ln(n), n every scored record (Gaussian and non-Gaussian), so an
+    // BIC = ofv_data + k·ln(n), n every scored record (Gaussian and non-Gaussian), so an
     // endpoint-only fit's BIC is finite.
     let bic = ic_ofv
         .filter(|_| n_obs > 0)
@@ -3149,6 +3160,9 @@ fn fit_inner(
     // `rebuild_warnings_structured` prefers these over re-classifying the string.
     let mut native_warnings: Vec<WarningEntry> = Vec::new();
 
+    // A `[derived]` IPRED/PRED read on a dense model grid (#3423) for a subject whose
+    // prediction engine has no readouts: NaN, said once.
+    warnings.extend(crate::pk::readouts::dense_unsupported_warning(model, &all_records.subjects));
     // Warn when [derived] expressions that reference compartments[i] will
     // silently evaluate to NaN due to unsupported model/subject configurations.
     // Gate on `uses_compartments` so that a `[derived]` block with only IPRED/DV
@@ -3864,6 +3878,7 @@ fn fit_inner(
         shrinkage_kappa,
         shrinkage_kappa_by_occ,
         ebe_kappas: result.kappas.clone(),
+        ebe_kappa_occasions: kappa_occasion_labels(model, population, &result.kappas),
         kappa_levels: nested_kappa.as_ref().map_or_else(Vec::new, |f| f.kappa_levels.clone()),
         ebe_kappas_by_level: nested_kappa.map_or_else(Vec::new, |f| f.by_level),
         saem_mu_ref_m_step_evals_saved: result.saem_mu_ref_m_step_evals_saved,
@@ -3917,6 +3932,9 @@ fn fit_inner(
         sigma_log_scale: model
             .error_spec
             .sigma_log_scale(result.params.sigma.values.len(), model.log_transform),
+        sigma_magnitude: (0..result.params.sigma.values.len())
+            .map(|k| model.ruv_magnitude.as_ref().is_some_and(|m| m.scales_slot(k)))
+            .collect(),
         cov_eigenvalues,
         cov_condition_number,
         bic_inputs,

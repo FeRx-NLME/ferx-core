@@ -820,6 +820,80 @@ fn extract_first_order_with_per_route_lag() {
     assert_eq!(forcings[0].frac_slot, None);
 }
 
+/// #2873: a route lag whose variable the line reads again gets its own synthetic
+/// parameter; one it reads only as `lag=` keeps its slot.
+#[test]
+fn a_shared_route_lag_variable_gets_its_own_synthetic_parameter() {
+    let lines: Vec<String> = [
+        "d/dt(depot) = first_order(ka=TLAG, lag=TLAG) - KA*depot",
+        "d/dt(gut) = FR*first_order(ka=KA, lag = FR) - KA*gut",
+        "d/dt(central) = first_order(ka=KA, lag=LAG) + KA*depot - LAG2*central",
+        "d/dt(periph) = first_order(ka=KA, lag=LAG2) - TLAG*periph",
+    ]
+    .map(String::from)
+    .to_vec();
+    let mut names: Vec<String> = ["KA", "TLAG", "FR", "LAG", "LAG2"].map(String::from).to_vec();
+    let mut stmts = Vec::new();
+    let out = desugar_shared_route_lags(&lines, &mut names, &mut stmts).unwrap();
+    assert_eq!(out[0], "d/dt(depot) = first_order(ka=TLAG, lag=__ferx_rlag_TLAG) - KA*depot");
+    assert_eq!(out[1], "d/dt(gut) = FR*first_order(ka=KA, lag = __ferx_rlag_FR) - KA*gut");
+    // `LAG` appears once (its own `lag=`); `LAG2` is read on another line only.
+    assert_eq!(out[2..], lines[2..]);
+    assert_eq!(names[5..], ["__ferx_rlag_TLAG", "__ferx_rlag_FR"]);
+    assert!(matches!(
+        &stmts[..],
+        [Statement::Assign(a, Expression::Variable(x)), Statement::Assign(b, Expression::Variable(y))]
+            if a == "__ferx_rlag_TLAG" && x == "TLAG" && b == "__ferx_rlag_FR" && y == "FR"
+    ));
+    assert!(names[5..].iter().all(|n| is_synthetic_readout_param(n)));
+
+    // The parsed model routes the lag to the synthetic's slot, distinct from `ka`'s.
+    let model = parse_model_string(
+        "[parameters]\n  theta TVKA(1.0, 0.01, 10.0)\n  theta TVCL(1.0, 0.01, 10.0)\n  \
+         omega ETA_CL ~ 0.1\n  sigma PROP ~ 0.1 (sd)\n[individual_parameters]\n  \
+         TLAG = TVKA\n  CL = TVCL * exp(ETA_CL)\n  V = 10\n\
+         [structural_model]\n  ode(obs_cmt=central, states=[central])\n[odes]\n  \
+         d/dt(central) = first_order(ka=TLAG, lag=TLAG) - (CL/V) * central\n\
+         [error_model]\n  DV ~ proportional(PROP)\n",
+    )
+    .unwrap();
+    let f = &model.ode_spec.as_ref().unwrap().input_rate[0];
+    let slot_of = |name: &str| {
+        let i = model.indiv_param_names.iter().position(|n| n == name).unwrap();
+        model.pk_indices[i]
+    };
+    assert_eq!(f.arg_slots, vec![slot_of("TLAG")]);
+    assert_eq!(f.lag_slot, Some(slot_of("__ferx_rlag_TLAG")));
+    assert_ne!(f.lag_slot, Some(f.arg_slots[0]));
+}
+
+/// #2873: a shared route lag with no free slot left is refused, not compiled onto the
+/// shared slot; one free slot is enough, and a lag read only as `lag=` needs none.
+#[test]
+fn a_shared_route_lag_without_a_free_slot_is_refused() {
+    let line = vec!["d/dt(central) = first_order(ka=TLAG, lag=TLAG) - K*central".to_string()];
+    let fill = |free: usize| {
+        let mut names = vec!["TLAG".to_string()];
+        while ode_free_slot_count(&names) > free {
+            names.push(format!("P{}", names.len()));
+        }
+        assert_eq!(ode_free_slot_count(&names), free);
+        names
+    };
+    let mut names = fill(0);
+    let err = desugar_shared_route_lags(&line, &mut names, &mut Vec::new()).unwrap_err();
+    assert!(err.contains("`lag=TLAG` needs a PK slot") && err.contains("#2873"), "{err}");
+    let mut names = fill(1);
+    let out = desugar_shared_route_lags(&line, &mut names, &mut Vec::new()).unwrap();
+    assert!(out[0].contains("lag=__ferx_rlag_TLAG"), "{}", out[0]);
+    let unshared = vec!["d/dt(central) = first_order(ka=KA, lag=TLAG) - K*central".to_string()];
+    let mut names = fill(0);
+    assert_eq!(
+        desugar_shared_route_lags(&unshared, &mut names, &mut Vec::new()).unwrap(),
+        unshared
+    );
+}
+
 #[test]
 fn extract_parallel_distinct_per_route_lags() {
     // Each parallel route may carry its OWN lag: FR1*first_order(ka=KA1, lag=L1)
@@ -11919,6 +11993,9 @@ fn cmt_line_magnitude_follows_the_rows_endpoint() {
     assert_eq!(rows[0], vec![1.0, 1.5], "CMT=1, EARLY=1");
     assert_eq!(rows[1], vec![1.0, 1.0], "CMT=1, EARLY=0");
     assert_eq!(rows[2], vec![1.0, 1.0], "CMT=2 is bare");
+    // #3251: the endpoint's factor marks its σ scaled (no CV%), the bare one not.
+    let m = model.ruv_magnitude.as_ref().unwrap();
+    assert_eq!((m.scales_slot(0), m.scales_slot(1)), (false, true));
 }
 
 #[test]
@@ -36069,7 +36146,7 @@ fn a_theta_dependent_gather_index_selects_its_level_in_the_recording() {
         })],
     };
     let run = |bc: &Bytecode, th1: f64| {
-        kj::begin();
+        let _rec = kj::begin();
         let th = [kj::Tr::theta(0, 5.0), kj::Tr::theta(1, th1)];
         let y = eval_bytecode_g(bc, &th, &[], &[2.0], &[], &[], &mut Vec::new());
         (y.recorded(), kj::end(Some(vec![y.reg()])))
@@ -37556,4 +37633,135 @@ fn a_covariate_named_used_is_reserved() {
     }
     let ok = block("USED_DOSE continuous").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(ok[0].name, "USED_DOSE");
+}
+
+// ─── #3227: `parse_full_model_file` names the file it cannot read or parse ──
+
+/// Both failures name the file, as `ModelSource::read` does, and a parse failure
+/// keeps the parser's own message after the path.
+///
+/// Mutation — return `parse_full_model_source`'s error unwrapped: the parse
+/// assertion; read with `read_to_string` and the old `Failed to read model file`:
+/// the read assertion.
+#[test]
+fn parse_full_model_file_names_the_file_it_cannot_read_or_parse() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("absent.ferx");
+    let err = parse_full_model_file(&missing).err().expect("a missing file fails");
+    let want = format!("cannot read the model file {}: ", missing.display());
+    assert!(err.starts_with(&want), "{err}");
+    assert!(!err.contains("error parsing"), "{err}");
+
+    let broken = dir.path().join("broken.ferx");
+    std::fs::write(&broken, "[scalings]\n  V = 1.0\n").unwrap();
+    let err = parse_full_model_file(&broken).err().expect("an unknown block fails");
+    let want =
+        format!("error parsing the model file {}: Unknown block `[scalings]`", broken.display());
+    assert!(err.starts_with(&want), "{err}");
+    assert!(!err.contains("cannot read"), "{err}");
+}
+
+/// T11 (#3423): the aggregates take `step=` and a window, `integral()` takes `obs = true`;
+/// each refusal has a passing twin, so a refusal stuck on either side reddens.
+#[test]
+fn parse_dense_aggregate_and_obs_keywords() {
+    let kind_of = |line: &str| {
+        let src = minimal_model_with_derived(line);
+        parse_full_model(&src).map(|p| {
+            let s = p.model.derived_exprs.into_iter().next().unwrap();
+            (s.kind, s.dense_prediction)
+        })
+    };
+    // `step=` + `window=` on max: a dense windowed aggregate reading IPRED.
+    match kind_of("CMAX = max(IPRED, step=0.1, window=12)").unwrap() {
+        (
+            DerivedKind::Aggregate {
+                step: Some(s),
+                window: Some(IntegralWindow::Periodic { period, .. }),
+                ..
+            },
+            true,
+        ) => assert_eq!((s, period), (0.1, 12.0)),
+        _ => panic!("expected a dense windowed aggregate"),
+    }
+    // A row filter still parses ahead of the keywords; without `step=` nothing is dense.
+    match kind_of("CMIN = min(IPRED, TIME > 2, window=12)").unwrap() {
+        (DerivedKind::Aggregate { step: None, window: Some(_), filter: Some(_), .. }, false) => {}
+        _ => panic!("expected a filtered, windowed row aggregate"),
+    }
+    // A bare `max(IPRED)` is unchanged: rows, no window, not dense.
+    assert!(matches!(
+        kind_of("CMAX = max(IPRED)").unwrap(),
+        (DerivedKind::Aggregate { step: None, window: None, .. }, false)
+    ));
+    // `obs = true` puts an IPRED integral on the observation times (not dense); on DV it is
+    // what DV already does.
+    for (line, dense) in [
+        ("A = integral(IPRED, window=12, obs=true)", false),
+        ("A = integral(IPRED, window=12, obs=false)", true),
+        ("A = integral(DV, window=12, obs=true)", false),
+    ] {
+        match kind_of(line).unwrap() {
+            (DerivedKind::Integral { step, .. }, d) => {
+                assert_eq!(d, dense, "{line}");
+                assert_eq!(matches!(step, IntegralStep::ObsTimes), !dense, "{line}");
+            }
+            _ => panic!("{line}: expected an integral"),
+        }
+    }
+    // Refusals, each beside the form that passes.
+    for (bad, needle) in [
+        ("A = max(IPRED, step=0)", "`step=` must be positive"),
+        ("A = min(IPRED, step=-1)", "`step=` must be positive"),
+        (
+            "A = integral(IPRED, window=12, obs=true, step=0.1)",
+            "`obs = true` and `step=` cannot be combined",
+        ),
+        ("A = max(IPRED, window=12, from=0)", "cannot specify both `window=` and `from=`/`to=`"),
+        ("A = max(IPRED, from=0)", "missing required argument `to=`"),
+        ("A = max(IPRED, obs=true)", "max(): keyword arg `obs=` must be followed by a numeric"),
+        ("A = integral(IPRED, window=12, obs=yes)", "`obs=` takes `true` or `false`"),
+    ] {
+        let err = kind_of(bad).err().unwrap_or_else(|| panic!("{bad} must be refused"));
+        assert!(err.contains(needle), "{bad}: {err}");
+    }
+    for good in [
+        "A = max(IPRED, step=0.5)",
+        "A = max(IPRED, from=0, to=12)",
+        "A = integral(IPRED, window=12, step=0.1)",
+    ] {
+        kind_of(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+    }
+}
+
+/// #3426 r1 B2: a grid point has no `DV`, so `step=` on an aggregate whose value or filter
+/// reads `DV` is dropped with `W_DERIVED_STEP_IGNORED` (it gave `-inf` / the last grid time),
+/// and kept, silently, when neither does.
+#[test]
+fn parse_dense_aggregate_reading_dv_ignores_step() {
+    for (line, reads_dv) in [
+        ("A = max(DV, step=0.5)", true),
+        ("A = tmax(DV, window=12, step=0.5)", true),
+        ("A = max(IPRED, DV > 0, step=0.5)", true),
+        ("A = max(IPRED, TIME > 0, step=0.5)", false),
+        ("A = max(DV)", false),
+    ] {
+        let p = parse_full_model(&minimal_model_with_derived(line))
+            .unwrap_or_else(|e| panic!("{line}: {e}"));
+        let warned: Vec<&String> = p
+            .model
+            .parse_warnings
+            .iter()
+            .filter(|w| w.contains("W_DERIVED_STEP_IGNORED"))
+            .collect();
+        let s = &p.model.derived_exprs[0];
+        let DerivedKind::Aggregate { step, .. } = &s.kind else { panic!("{line}: aggregate") };
+        let had_step = line.contains("step=");
+        assert_eq!(step.is_some(), had_step && !reads_dv, "{line}");
+        assert_eq!(warned.len(), usize::from(had_step && reads_dv), "{line}: {warned:?}");
+        if let Some(w) = warned.first() {
+            assert!(w.contains("`A`") && w.contains("reads `DV`"), "{line}: {w}");
+        }
+        assert_eq!(s.dense_prediction, had_step && !reads_dv, "{line}");
+    }
 }

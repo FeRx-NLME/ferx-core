@@ -80,6 +80,7 @@ website:
           - model-file/error-model.qmd
           - model-file/residual-correlation.qmd
           - model-file/mbma.qmd
+          - model-file/kpd.qmd
           - model-file/bloq.qmd
           - model-file/ode-models.qmd
           - model-file/absorption.qmd

@@ -211,7 +211,7 @@ fn ode_bodies(
     n_s: usize, n_eta: usize, method: crate::ode::solver::OdeMethod,
 ) -> Vec<(String, Arc<ChunkProgram>)> {
     let f = ode_case(n_s, n_eta, method);
-    begin();
+    let _rec = begin();
     let et: Vec<Tr> = (0..n_eta).map(|k| Tr::eta(k, 0.05 * k as f64 - 0.1)).collect();
     let y = f(&et);
     let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");

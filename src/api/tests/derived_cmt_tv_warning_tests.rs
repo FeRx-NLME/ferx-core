@@ -322,7 +322,7 @@ fn twin_served_time_subject_gets_only_the_twin_warning() {
         vec![
             "W_DERIVED_CMT_TWIN_ANALYTICAL: closed-form transit/IG model with subjects its ODE \
              equivalent serves (for example a steady-state or infusion dose, a TIME-reading \
-             parameter, or the flip-flop regime) — compartment states are not available for \
+             parameter, or an inverse-Gaussian flip-flop) — compartment states are not available for \
              those subjects; [derived] expressions that reference compartments[i] evaluate to \
              NaN for them."
         ]

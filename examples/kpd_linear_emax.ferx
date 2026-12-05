@@ -1,0 +1,57 @@
+# Linear K-PD model with a direct Emax response (Jacqmin et al. 2007), issue #2970.
+#
+# A K-PD model describes response-time data without drug concentrations. The dose
+# goes into a virtual compartment with unit volume and first-order elimination
+# KDE; the elimination rate KDE * A (the "apparent rate in", in dose units per
+# hour) drives the response, with EDK50 the rate giving half the maximal effect:
+#
+#   dA/dt = -KDE * A
+#   E     = E0 + EMAX * (KDE * A) / (EDK50 + KDE * A)
+#
+# That is a one-compartment IV model with V fixed to 1, so the closed form does the
+# kinetics and a Form C readout on `central` (the amount A) gives the response.
+# Under linear elimination EDK50 = CL * EC50, and EDK50 / KDE = A50 = V * EC50, so
+# `y = E0 + EMAX * central / (A50 + central)` is the same model (see
+# docs/model-file/kpd.qmd).
+#
+# Run:
+#   cargo run --release -p ferx-cli -- examples/kpd_linear_emax.ferx \
+#       --data data/kpd_linear_emax.csv
+#
+# The data are NONMEM's own simulation (three dose groups, two doses 12 h apart,
+# no concentrations). This file is the ferx twin of the NONMEM anchor
+# nonmem_anchor/kpd_linear.ctl (ADVAN1 with V fixed to 1); the initial estimates
+# below are that control stream's, deliberately off the simulation truth
+# (KDE 0.1, E0 50, EMAX 40, EDK50 2). tests/kpd_nonmem_anchor.rs compares the two.
+
+[parameters]
+  theta TVKDE(0.05, 0.001, 10)      # elimination rate constant of the virtual compartment (1/h)
+  theta TVE0(40, 1, 500)            # baseline response
+  theta TVEMAX(30, 0.1, 500)        # maximal increase over baseline
+  theta TVEDK50(4, 0.01, 100)       # rate in (mg/h) giving half the maximal effect
+
+  omega ETA_KDE   ~ 0.05
+  omega ETA_E0    ~ 0.05
+  omega ETA_EDK50 ~ 0.05
+
+  sigma ADD ~ 9 (variance)          # additive residual error
+
+[individual_parameters]
+  KDE   = TVKDE * exp(ETA_KDE)
+  E0    = TVE0 * exp(ETA_E0)
+  EMAX  = TVEMAX
+  EDK50 = TVEDK50 * exp(ETA_EDK50)
+  V1    = 1                         # the virtual compartment has no volume to estimate
+
+[structural_model]
+  pk one_cpt_iv(cl=KDE, v=V1)
+
+[scaling]
+  # `central` is the virtual amount A; KDE * A is the rate that drives the effect.
+  y = E0 + EMAX * KDE * central / (EDK50 + KDE * central)
+
+[error_model]
+  DV ~ additive(ADD)
+
+[fit_options]
+  method = focei

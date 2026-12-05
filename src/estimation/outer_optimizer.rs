@@ -4018,6 +4018,29 @@ fn cold_solve_is_consistent(best_seen_ofv: Option<f64>, final_ofv: f64) -> bool 
         .is_none_or(|best| final_ofv <= best + PLATEAU_CONSISTENCY_REL_TOL * (1.0 + best.abs()))
 }
 
+/// The reason a stop the plateau check rejected on **consistency** (#2194): the cold
+/// re-solve at the best point scores materially worse than the best-seen objective
+/// ([`cold_solve_is_consistent`]), so the flat objective the optimizer stopped on may be a
+/// warm-start artefact. `None` when the cold re-solve is consistent — a rejection on the
+/// trace shape or on displacement has its own warnings. Pushed before the generic "Outer
+/// optimization did not converge" line, which alone gave the user no reason. It does not
+/// name the start-dependence warning's `W_` token: `classify_warning` would file it there,
+/// and this one is a convergence verdict ("not reported as converged").
+fn cold_consistency_rejection_warning(best_seen_ofv: Option<f64>, cold_ofv: f64) -> Option<String> {
+    let best = best_seen_ofv.filter(|_| !cold_solve_is_consistent(best_seen_ofv, cold_ofv))?;
+    let tol = PLATEAU_CONSISTENCY_REL_TOL * (1.0 + best.abs());
+    Some(format!(
+        "Outer optimization stopped on a flat objective but is not reported as converged: \
+         re-solving the empirical Bayes estimates cold at the best point scores {cold_ofv:.4}, \
+         {gap:.4} OFV units worse than the best-seen {best:.4} (tolerance {tol:.4}), so the \
+         plateau may be an artefact of warm-started EBEs rather than an optimum. Either the \
+         individual objective has more than one mode there, or the inner loop cannot reach \
+         it from a cold start within `inner_maxiter`; raise `inner_maxiter`, or \
+         `inner_restarts` for a suspected second mode, and refit.",
+        gap = cold_ofv - best,
+    ))
+}
+
 /// Per-subject outer gradients `∂nllᵢ/∂x` (packed) at `x` of the objective the fit
 /// minimises (FOCE, FOCEI, quadrature, or a mixture's log-sum-exp), from the optimizer's
 /// exact entry points, for [`bhhh_newton_decrement`] (#1934). `None` when any subject has
@@ -8284,6 +8307,10 @@ fn optimize_nlopt_attempt_probed(
     if stationarity_check_pending {
         if stop_accepted(left_init) {
             converged = true;
+        }
+        // #2194: say why, next to the generic "did not converge" line below.
+        if !converged {
+            warnings.extend(cold_consistency_rejection_warning(best_seen_ofv, consistency_ofv));
         }
         if options.verbose {
             let flat_tail = feasible_evals.saturating_sub(last_sig_feasible_eval);

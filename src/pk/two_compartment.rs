@@ -104,9 +104,9 @@ fn two_cpt_absorption_peripheral<A: TiltedAbsorption<f64>>(
 /// disposition-independent, so this reuses the 1-cpt transit depot verbatim (#634
 /// review finding 6) rather than duplicating the gamma algebra. Used for `[derived]`
 /// compartment amounts. Returns 0 for invalid params or infusion doses (rejected at
-/// parse) — and, so `[derived]` mass stays balanced, also in the confluent /
-/// flip-flop `α ≥ KTR` regime where the central and peripheral closed forms both
-/// collapse to 0 (#634 review finding 4).
+/// parse) — and, so `[derived]` mass stays balanced, also on the (rounding-only) confluent
+/// `α = β` edge where the central and peripheral closed forms both
+/// collapse to 0 (#634 review finding 4). Flip-flop `α ≥ KTR` is served by all three (#3258).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn two_cpt_transit_depot(
     dose: &DoseEvent, tau: f64, cl: f64, v1: f64, q: f64, v2: f64, n: f64, mtt: f64, f_bio: f64,
@@ -121,7 +121,7 @@ pub(crate) fn two_cpt_transit_depot(
 /// peripheral IV-bolus impulse response ([`convolve_2cpt_peripheral`]). Used for
 /// `[derived]` peripheral amounts; the likelihood reads only central
 /// ([`two_cpt_transit_f`]). Returns 0 for invalid params, infusion doses, the
-/// confluent `α = β` edge, or flip-flop `α ≥ KTR` (mirrors the central guards).
+/// confluent `α = β` edge (mirrors the central guards); flip-flop is served (#3258).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn two_cpt_transit_peripheral(
     dose: &DoseEvent, tau: f64, cl: f64, v1: f64, q: f64, v2: f64, n: f64, mtt: f64, f_bio: f64,
@@ -361,9 +361,10 @@ mod tests {
             two_cpt_transit_depot(&infusion_dose(100.0, 50.0), 2.0, cl, v1, q, v2, n, mtt, 1.0),
             0.0
         );
-        // Flip-flop α≥KTR (large mtt ⇒ tiny KTR): depot zeroes to match the central /
-        // peripheral collapse, keeping [derived] mass balanced (#634 finding 4).
-        assert_eq!(two_cpt_transit_depot(&d, 2.0, cl, v1, q, v2, 0.0, 50.0, 1.0), 0.0);
+        // Flip-flop α≥KTR (large mtt ⇒ tiny KTR) is served (#3258): at n = 0 the depot is
+        // first-order, `100·e^{−t/50}`. Its mass balance is T6c below.
+        let depot = two_cpt_transit_depot(&d, 2.0, cl, v1, q, v2, 0.0, 50.0, 1.0);
+        assert!((depot - 100.0 * (-2.0_f64 / 50.0).exp()).abs() < 1e-12, "{depot}");
         // Peripheral guards: invalid params, infusion, and flip-flop α≥KTR ⇒ 0.
         assert_eq!(two_cpt_transit_peripheral(&d, -1.0, cl, v1, q, v2, n, mtt, 1.0), 0.0);
         assert_eq!(two_cpt_transit_peripheral(&d, 2.0, 0.0, v1, q, v2, n, mtt, 1.0), 0.0);
@@ -382,9 +383,49 @@ mod tests {
             ),
             0.0
         );
-        // Flip-flop (large mtt ⇒ tiny KTR ⇒ α≥KTR).
-        assert_eq!(two_cpt_transit_peripheral(&d, 2.0, cl, v1, q, v2, 0.0, 50.0, 1.0), 0.0);
     }
+
+    /// T6c (#3258): the `[derived]` depot, central and peripheral amounts of a 2-cpt transit
+    /// subject in flip-flop (`α ≈ 0.10 ≥ KTR`, with `n = 4` and MTT 50 or 200) keep mass
+    /// balance: the total `depot + central + peripheral` loses mass only by elimination, so its
+    /// central difference in `t` equals `−CL/V1 · central` (no integral of the elimination
+    /// needed). Checked through the absorption and the washout. Dies when either `[derived]`
+    /// helper clamps flip-flop to 0, or uses a different arm than the central amount.
+    #[test]
+    fn two_cpt_transit_flip_flop_derived_amounts_keep_mass_balance() {
+        let (cl, v1, q, v2, n) = (0.13, 8.0, 0.5, 4.0, 4.0);
+        let d = bolus_dose(100.0);
+        let mut worst = 0.0_f64;
+        for mtt in [50.0, 200.0] {
+            let (alpha, _, _) = macro_rates(cl, v1, q, v2);
+            assert!(alpha >= (n + 1.0) / mtt, "MTT {mtt}: flip-flop (α {alpha})");
+            let central = |t: f64| {
+                crate::sens::two_cpt::two_cpt_transit_amt_g::<f64>(
+                    100.0, t, cl, v1, q, v2, n, mtt, 1.0,
+                ) * v1
+            };
+            let total = |t: f64| {
+                two_cpt_transit_depot(&d, t, cl, v1, q, v2, n, mtt, 1.0)
+                    + central(t)
+                    + two_cpt_transit_peripheral(&d, t, cl, v1, q, v2, n, mtt, 1.0) * v2
+            };
+            for t in [5.0, 30.0, 100.0, 300.0, 800.0] {
+                let h = 1e-3 * t;
+                let lost = (total(t + h) - total(t - h)) / (2.0 * h);
+                let eliminated = -cl / v1 * central(t);
+                assert!(central(t) > 0.0, "MTT {mtt} t {t}: central {}", central(t));
+                let e = (lost - eliminated).abs() / eliminated.abs();
+                assert!(e.is_finite(), "MTT {mtt} t {t}: {lost} vs {eliminated}");
+                worst = worst.max(e); // nan-ok: asserted finite above
+            }
+        }
+        assert!(worst <= MASS_BALANCE_TOL, "worst relative imbalance {worst:.2e}");
+    }
+
+    /// [`two_cpt_transit_flip_flop_derived_amounts_keep_mass_balance`]'s bound: measured worst
+    /// 1.2e-5 (macOS arm64), the central difference's own error at `h = 1e-3·t`. 5e-5 leaves
+    /// 4× headroom; a clamped or mismatched `[derived]` amount is off by order one.
+    const MASS_BALANCE_TOL: f64 = 5e-5;
 
     // Typical 2-cpt PK parameters
     const CL: f64 = 10.0;

@@ -692,3 +692,619 @@ fn derived_grid_integral_over_compartments_is_nan_for_a_rerouted_subject() {
         }
     }
 }
+
+// ── Dense model grid (#3423) ─────────────────────────────────────────────────
+//
+// Every oracle here is computed outside ferx: `OralWalk` propagates a 1-cpt oral model in
+// closed form between records, each interval under the record that ends it (NONMEM's
+// end-of-interval convention), and integrates it by composite Simpson.
+
+mod dense {
+    use super::*;
+    use ferx_core::io::datareader::read_nonmem_csv;
+    use ferx_core::types::{FitResult, SubjectResult};
+
+    /// The sparse q12h design of the #3423 plan's M1 probe: 100 mg at 0–48 h, two samples per
+    /// interval. DVs from the probe's simulation (`~/ferx-probes/3423/sparse.csv`).
+    pub(super) const OBS_TIMES: [f64; 11] =
+        [1.5, 11.5, 14.0, 23.5, 25.0, 30.0, 37.0, 47.5, 49.0, 55.0, 59.5];
+    pub(super) const DVS: [[f64; 11]; 6] = [
+        [
+            2.45282, 1.05968, 3.72919, 1.35173, 3.04368, 2.94691, 3.63339, 1.69377, 3.28944,
+            2.64036, 1.59929,
+        ],
+        [
+            4.36647, 2.50458, 5.74426, 4.17448, 6.41116, 6.46105, 6.61025, 4.72843, 7.91468,
+            6.63151, 4.84615,
+        ],
+        [
+            3.6268, 2.336, 6.2331, 3.30295, 5.94512, 5.81334, 5.6061, 3.84177, 6.12716, 6.71708,
+            4.05705,
+        ],
+        [
+            2.567, 1.60106, 4.17702, 1.99233, 3.57712, 3.37641, 4.72819, 2.30194, 3.68326, 2.83669,
+            1.99453,
+        ],
+        [
+            3.16032, 1.4433, 5.22638, 1.60995, 3.81855, 3.15274, 4.82392, 1.49242, 4.44397,
+            2.76876, 1.75596,
+        ],
+        [
+            4.28271, 2.08594, 5.54056, 2.31253, 6.06179, 3.28845, 5.98454, 2.73222, 5.36031,
+            4.30718, 2.56279,
+        ],
+    ];
+
+    /// The probe's 1-cpt oral model with `[derived]` lines `derived` (empty: no block) and an
+    /// `[individual_parameters]` `CL` line `cl`.
+    pub(super) fn oral_model(cl: &str, kappa: bool, derived: &str) -> String {
+        let derived =
+            if derived.is_empty() { String::new() } else { format!("[derived]\n{derived}\n") };
+        let kappa_line = if kappa { "  kappa KAPPA_CL ~ 0.04\n" } else { "" };
+        let iov_line = if kappa { "  iov_column = OCC\n" } else { "" };
+        format!(
+            "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  theta TVKA(1.0, 0.01, 50.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V  ~ 0.04
+  omega ETA_KA ~ 0.09
+{kappa_line}  sigma PROP_ERR ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = {cl}
+  V  = TVV  * exp(ETA_V)
+  KA = TVKA * exp(ETA_KA)
+
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+{derived}
+[output]
+  CL V KA
+
+[fit_options]
+  method = foce
+  maxiter = 0
+{iov_line}  covariance = false
+"
+        )
+    }
+
+    /// The sparse design as CSV, with an extra column `extra(id, t)` when given.
+    pub(super) fn sparse_csv(extra: Option<(&str, &dyn Fn(usize, f64) -> f64)>) -> String {
+        let head = extra.map_or(String::new(), |(n, _)| format!(",{n}"));
+        let mut s = format!("ID,TIME,DV,EVID,AMT,CMT,RATE,MDV{head}\n");
+        for (i, dvs) in DVS.iter().enumerate() {
+            let id = i + 1;
+            let col = |t: f64| extra.map_or(String::new(), |(_, f)| format!(",{}", f(id, t)));
+            let mut rows: Vec<(f64, String)> = (0..5)
+                .map(|k| {
+                    let t = 12.0 * k as f64;
+                    (t, format!("{id},{t},.,1,100,1,0,1{}", col(t)))
+                })
+                .collect();
+            rows.extend(
+                OBS_TIMES
+                    .iter()
+                    .zip(dvs)
+                    .map(|(&t, dv)| (t, format!("{id},{t},{dv},0,.,1,0,0{}", col(t)))),
+            );
+            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (_, r) in rows {
+                s.push_str(&r);
+                s.push('\n');
+            }
+        }
+        s
+    }
+
+    /// Fit `model` (maxiter = 0) on `csv`, written to a file named for the calling test.
+    pub(super) fn fit_on(tag: &str, model: &str, csv: &str, iov: Option<&str>) -> FitResult {
+        let path = std::env::temp_dir().join(format!("ferx_3423_{tag}_{}.csv", std::process::id()));
+        std::fs::write(&path, csv).unwrap();
+        let pop = read_nonmem_csv(&path, None, iov).expect("fixture data reads");
+        std::fs::remove_file(&path).ok();
+        let parsed = parse_full_model(model).expect("fixture model parses");
+        fit(&parsed.model, &pop, &parsed.model.default_params, &parsed.fit_options)
+            .expect("maxiter = 0 fit runs")
+    }
+
+    pub(super) fn col<'a>(sr: &'a SubjectResult, name: &str) -> &'a [f64] {
+        &sr.extra_columns.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name}")).1
+    }
+
+    /// One record of the oracle walk: time, dose amount (0 for an observation), and the
+    /// `(CL, V, KA)` its `$PK` gives.
+    #[derive(Clone, Copy)]
+    pub(super) struct Rec {
+        pub t: f64,
+        pub amt: f64,
+        pub p: (f64, f64, f64),
+    }
+
+    /// Closed-form 1-cpt oral, each interval `(r_{i-1}, r_i]` under record `r_i`'s parameters,
+    /// past the last record under the last's. `recs` sorted by time, doses ahead of
+    /// observations at one time.
+    pub(super) struct OralWalk(pub Vec<Rec>);
+
+    fn step(ad: f64, ac: f64, dt: f64, (cl, v, ka): (f64, f64, f64)) -> (f64, f64) {
+        let k = cl / v;
+        let (ek, eka) = ((-k * dt).exp(), (-ka * dt).exp());
+        (ad * eka, ac * ek + ad * ka / (ka - k) * (ek - eka))
+    }
+
+    impl OralWalk {
+        /// Concentration at `t`; at a record time, after its dose (`before`: ahead of it).
+        pub(super) fn conc(&self, t: f64, before: bool) -> f64 {
+            let (mut ad, mut ac, mut cur) = (0.0, 0.0, self.0[0].t);
+            if t < cur {
+                return 0.0;
+            }
+            for r in &self.0 {
+                if r.t > t || (before && r.t == t && r.amt > 0.0) {
+                    let (_, c) = step(ad, ac, t - cur, r.p);
+                    return c / r.p.1;
+                }
+                (ad, ac) = step(ad, ac, r.t - cur, r.p);
+                ad += r.amt;
+                cur = r.t;
+            }
+            let p = self.0.last().unwrap().p;
+            step(ad, ac, t - cur, p).1 / p.1
+        }
+
+        /// `∫_a^b conc` by composite Simpson on `n` (even) panels.
+        pub(super) fn auc(&self, a: f64, b: f64, n: usize) -> f64 {
+            let h = (b - a) / n as f64;
+            let mut s = self.conc(a, false) + self.conc(b, true);
+            for i in 1..n {
+                s += self.conc(a + i as f64 * h, false) * if i % 2 == 1 { 4.0 } else { 2.0 };
+            }
+            s * h / 3.0
+        }
+    }
+
+    /// The oracle walk of sparse subject `si` with `p(t)` the record's parameters at `t`.
+    pub(super) fn sparse_walk(p: &dyn Fn(f64) -> (f64, f64, f64)) -> OralWalk {
+        let mut recs: Vec<Rec> =
+            (0..5).map(|k| 12.0 * k as f64).map(|t| Rec { t, amt: 100.0, p: p(t) }).collect();
+        recs.extend(OBS_TIMES.iter().map(|&t| Rec { t, amt: 0.0, p: p(t) }));
+        recs.sort_by(|a, b| a.t.total_cmp(&b.t).then(b.amt.total_cmp(&a.amt)));
+        OralWalk(recs)
+    }
+
+    /// Worst relative gap of a periodic `window=12` AUC column against the oracle, over every
+    /// observation row of every subject.
+    pub(super) fn worst_window_auc_gap(
+        res: &FitResult, column: &str, walk_of: &dyn Fn(usize, &SubjectResult) -> OralWalk,
+    ) -> f64 {
+        let mut worst = 0.0_f64;
+        for (si, sr) in res.subjects.iter().enumerate() {
+            let walk = walk_of(si, sr);
+            for (&t, &got) in OBS_TIMES.iter().zip(col(sr, column)) {
+                assert!(got.is_finite(), "{column} at {t}: {got}");
+                let a = (t / 12.0).floor() * 12.0;
+                let want = walk.auc(a, a + 12.0, 24_000);
+                let gap = ((got - want) / want).abs();
+                assert!(gap.is_finite(), "{column} at {t}: {got} vs {want}");
+                worst = worst.max(gap);
+            }
+        }
+        worst
+    }
+
+    /// The per-subject `(CL, V, KA)` of a model without time-varying parameters.
+    pub(super) fn static_params(sr: &SubjectResult) -> (f64, f64, f64) {
+        (col(sr, "CL")[0], col(sr, "V")[0], col(sr, "KA")[0])
+    }
+}
+
+/// T4 + T6 (#3423): `integral(IPRED)` on the default grid is the model's AUC, not the
+/// nearest observation's (16.6 % off on this design before); `obs = true` is the trapezoid of
+/// the sdtab IPRED at the observations, bit for bit.
+#[test]
+fn dense_integral_is_the_model_auc_and_obs_true_is_the_observation_trapezoid() {
+    let model = dense::oral_model(
+        "TVCL * exp(ETA_CL)",
+        false,
+        "  AUC_AUTO = integral(IPRED, window=12)\n  AUC_OBS = integral(IPRED, window=12, obs = true)",
+    );
+    let res = dense::fit_on("t4", &model, &dense::sparse_csv(None), None);
+    let worst = dense::worst_window_auc_gap(&res, "AUC_AUTO", &|_, sr| {
+        let p = dense::static_params(sr);
+        dense::sparse_walk(&|_| p)
+    });
+    eprintln!("T4 worst |rel| AUC_AUTO vs closed form: {worst:e}");
+    // Measured 9.4e-6 (the 501-point trapezoid); nearest-observation IPRED was 0.166.
+    assert!(worst < 3e-5, "AUC_AUTO worst |rel| {worst:e}");
+
+    for sr in &res.subjects {
+        for (&t, &got) in dense::OBS_TIMES.iter().zip(dense::col(sr, "AUC_OBS")) {
+            let a = (t / 12.0).floor() * 12.0;
+            let pts: Vec<(f64, f64)> = dense::OBS_TIMES
+                .iter()
+                .zip(&sr.ipred)
+                .filter(|(&x, _)| x >= a && x <= a + 12.0)
+                .map(|(&x, &y)| (x, y))
+                .collect();
+            let mut want = 0.0;
+            for w in pts.windows(2) {
+                want += (w[1].0 - w[0].0) * (w[0].1 + w[1].1) * 0.5;
+            }
+            assert_eq!(got.to_bits(), want.to_bits(), "AUC_OBS at {t}: {got} vs {want}");
+        }
+    }
+}
+
+/// T5 (#3423): `max`/`tmax(IPRED, step=)` read the model on a grid, not the sampled rows
+/// (−5 % to −12 % on this design); `max(IPRED)` without a keyword stays the row maximum.
+#[test]
+fn dense_max_and_tmax_follow_the_model_and_the_row_form_is_unchanged() {
+    let model = dense::oral_model(
+        "TVCL * exp(ETA_CL)",
+        false,
+        "  CMAX = max(IPRED, step=0.01)\n  TMAX = tmax(IPRED, step=0.01)\n  CMAX_ROWS = max(IPRED)",
+    );
+    let res = dense::fit_on("t5", &model, &dense::sparse_csv(None), None);
+    let (mut worst_c, mut worst_t) = (0.0_f64, 0.0_f64);
+    for sr in &res.subjects {
+        let p = dense::static_params(sr);
+        let walk = dense::sparse_walk(&|_| p);
+        let (cmax, tmax) = (0..=595_000)
+            .map(|i| i as f64 * 1e-4)
+            .map(|t| (walk.conc(t, false), t))
+            .fold((f64::NEG_INFINITY, f64::NAN), |a, b| if b.0 > a.0 { b } else { a });
+        let (got_c, got_t) = (dense::col(sr, "CMAX")[0], dense::col(sr, "TMAX")[0]);
+        assert!(got_c.is_finite() && got_t.is_finite());
+        let (gap_c, gap_t) = (((got_c - cmax) / cmax).abs(), (got_t - tmax).abs());
+        assert!(gap_c.is_finite() && gap_t.is_finite(), "{got_c}@{got_t} vs {cmax}@{tmax}");
+        worst_c = worst_c.max(gap_c);
+        worst_t = worst_t.max(gap_t);
+        assert!(sr.ipred.iter().all(|x| x.is_finite()));
+        let rows = sr.ipred.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert_eq!(dense::col(sr, "CMAX_ROWS")[0].to_bits(), rows.to_bits());
+        assert!(rows < 0.97 * cmax, "the fixture must sample below the peak: {rows} vs {cmax}");
+    }
+    eprintln!("T5 worst |rel| CMAX {worst_c:e}, worst |Δ| TMAX {worst_t:e}");
+    // Measured 1.1e-6 / 4.2e-3 h: a step of 0.01 h brackets the peak to half a step.
+    assert!(worst_c < 4e-6, "CMAX worst |rel| {worst_c:e}");
+    assert!(worst_t <= 0.0051, "TMAX worst |Δ| {worst_t:e}");
+}
+
+/// T7 (#3423): under a time-varying covariate and a `TIME`-reading `CL`, a grid readout runs
+/// on the record that governs its interval. A grid point given its own row's parameters
+/// (a data row at the grid time) is 0.74 % / 13 % off.
+#[test]
+fn dense_integral_reads_the_governing_record_under_tv_covariates_and_time() {
+    let model = dense::oral_model(
+        "TVCL * exp(ETA_CL) * (WT / 70) * (1 + 0.02 * TIME)",
+        false,
+        "  AUC = integral(IPRED, window=12)",
+    );
+    let wt = |_: usize, t: f64| if t < 24.0 { 70.0 } else { 100.0 };
+    let res = dense::fit_on("t7", &model, &dense::sparse_csv(Some(("WT", &wt))), None);
+    let worst = dense::worst_window_auc_gap(&res, "AUC", &|_, sr| {
+        // `CL` at each observation row gives `CL_i = c·(WT/70)·(1 + 0.02·t)`: recover `c`.
+        let c = dense::col(sr, "CL")[0] / (1.0 + 0.02 * dense::OBS_TIMES[0]);
+        let (_, v, ka) = dense::static_params(sr);
+        dense::sparse_walk(&|t| (c * wt(0, t) / 70.0 * (1.0 + 0.02 * t), v, ka))
+    });
+    eprintln!("T7 worst |rel| AUC vs governing-record closed form: {worst:e}");
+    // Measured 1.2e-5, the grid's own trapezoid error.
+    assert!(worst < 4e-5, "AUC worst |rel| {worst:e}");
+}
+
+/// T8 (#3423): under IOV each grid readout carries the κ of its governing record's occasion
+/// (a dose in occasion 2 governs the gap after occasion 1's last sample), not the session's
+/// first-observation κ.
+#[test]
+fn dense_integral_carries_each_occasions_kappa() {
+    let model = dense::oral_model(
+        "TVCL * exp(ETA_CL + KAPPA_CL)",
+        true,
+        "  AUC = integral(IPRED, window=12)",
+    );
+    let occ = |_: usize, t: f64| if t < 24.0 { 1.0 } else { 2.0 };
+    let res = dense::fit_on("t8", &model, &dense::sparse_csv(Some(("OCC", &occ))), Some("OCC"));
+    let kappa_moves = std::cell::Cell::new(false);
+    let worst = dense::worst_window_auc_gap(&res, "AUC", &|_, sr| {
+        let cl = dense::col(sr, "CL");
+        let (cl1, cl2) = (cl[0], cl[cl.len() - 1]);
+        kappa_moves.set(kappa_moves.get() || ((cl1 - cl2) / cl1).abs() > 1e-3);
+        let (_, v, ka) = dense::static_params(sr);
+        dense::sparse_walk(&|t| (if t < 24.0 { cl1 } else { cl2 }, v, ka))
+    });
+    assert!(kappa_moves.get(), "the fixture needs occasions with different κ̂");
+    eprintln!("T8 worst |rel| AUC vs per-occasion closed form: {worst:e}");
+    // Measured 9.4e-6.
+    assert!(worst < 3e-5, "AUC worst |rel| {worst:e}");
+}
+
+/// T9 (#3423): dense `[derived]` columns change no fit number — sdtab IPRED, PRED, CWRES and
+/// the OFV are bit-identical with and without them, on the static, TV/TIME and IOV fixtures.
+#[test]
+fn dense_columns_leave_every_fit_number_bit_identical() {
+    let derived =
+        "  AUC = integral(IPRED, window=12)\n  CMAX = max(IPRED, step=0.05, window=12)\n  \
+                   AUCP = integral(PRED, from=0, to=60)";
+    let wt = |_: usize, t: f64| if t < 24.0 { 70.0 } else { 100.0 };
+    let occ = |_: usize, t: f64| if t < 24.0 { 1.0 } else { 2.0 };
+    type Extra<'a> = Option<(&'a str, &'a dyn Fn(usize, f64) -> f64)>;
+    let cases: [(&str, bool, Extra, Option<&str>); 3] = [
+        ("TVCL * exp(ETA_CL)", false, None, None),
+        ("TVCL * exp(ETA_CL) * (WT / 70) * (1 + 0.02 * TIME)", false, Some(("WT", &wt)), None),
+        ("TVCL * exp(ETA_CL + KAPPA_CL)", true, Some(("OCC", &occ)), Some("OCC")),
+    ];
+    for (i, (cl, kappa, extra, iov)) in cases.into_iter().enumerate() {
+        let csv = dense::sparse_csv(extra);
+        let with =
+            dense::fit_on(&format!("t9w{i}"), &dense::oral_model(cl, kappa, derived), &csv, iov);
+        let without =
+            dense::fit_on(&format!("t9o{i}"), &dense::oral_model(cl, kappa, ""), &csv, iov);
+        assert_eq!(with.ofv.to_bits(), without.ofv.to_bits(), "case {i}: OFV");
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (a, b) in with.subjects.iter().zip(&without.subjects) {
+            assert_eq!(bits(&a.ipred), bits(&b.ipred), "case {i}: IPRED");
+            assert_eq!(bits(&a.pred), bits(&b.pred), "case {i}: PRED");
+            assert_eq!(bits(&a.cwres), bits(&b.cwres), "case {i}: CWRES");
+            for name in ["AUC", "CMAX", "AUCP"] {
+                assert!(dense::col(a, name).iter().all(|x| x.is_finite()), "case {i}: {name}");
+            }
+        }
+        assert!(
+            !with.warnings.iter().any(|w| w.contains("W_DERIVED_DENSE_UNSUPPORTED")),
+            "case {i}: a supported model warns nothing: {:?}",
+            with.warnings
+        );
+    }
+}
+
+/// T10 (#3423): an engine with no readouts gets NaN and one warning naming the column, the
+/// engine and the subject count; never the IOV or covariate wording of the `CMT` siblings.
+#[test]
+fn dense_read_on_an_unsupported_engine_is_nan_with_one_warning() {
+    let transit = "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  theta TVMTT(2.0, 0.01, 50.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV
+  MTT = TVMTT
+  NTR = 3
+
+[structural_model]
+  pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[derived]
+  CMAX = max(IPRED, step=0.1)
+  CMAX_ROWS = max(IPRED)
+
+[fit_options]
+  method = foce
+  maxiter = 0
+  covariance = false
+";
+    let res = dense::fit_on("t10", transit, &dense::sparse_csv(None), None);
+    let w: Vec<&String> =
+        res.warnings.iter().filter(|w| w.contains("W_DERIVED_DENSE_UNSUPPORTED")).collect();
+    assert_eq!(w.len(), 1, "{:?}", res.warnings);
+    for needle in ["`CMAX` (max)", "6 subjects", "transit/IG", "NaN"] {
+        assert!(w[0].contains(needle), "missing {needle:?}: {}", w[0]);
+    }
+    for absent in ["CMAX_ROWS", "IOV", "kappa", "covariate"] {
+        assert!(!w[0].contains(absent), "must not say {absent:?}: {}", w[0]);
+    }
+    for sr in &res.subjects {
+        assert!(dense::col(sr, "CMAX").iter().all(|x| x.is_nan()));
+        assert!(dense::col(sr, "CMAX_ROWS").iter().all(|x| x.is_finite()));
+    }
+}
+
+/// T12 (#3423): a window is `[from, to)` plus the left limit at `to`. On IV boluses the peak
+/// of a window is its own dose's C0 (a closed right edge read after the next dose would take
+/// that dose's), and the trough is the level just before the next dose (dropping the left limit
+/// misses it by one grid step's decay).
+#[test]
+fn dense_window_edges_take_the_trough_before_and_the_peak_after_an_iv_bolus() {
+    let model = "[parameters]
+  theta TVCL(5.0, 0.01, 100.0)
+  theta TVV(50.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[derived]
+  CMAX = max(IPRED, window=12, step=0.1)
+  CMIN = min(IPRED, window=12, step=0.1)
+
+[output]
+  CL V
+
+[fit_options]
+  method = foce
+  maxiter = 0
+  covariance = false
+";
+    let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,RATE,MDV\n");
+    for k in 0..6 {
+        let t0 = 12.0 * k as f64;
+        csv.push_str(&format!("1,{t0},.,1,100,1,0,1\n"));
+        for (dt, dv) in [(1.0, 1.5), (6.0, 1.0), (11.0, 0.6)] {
+            csv.push_str(&format!("1,{},{dv},0,.,1,0,0\n", t0 + dt));
+        }
+    }
+    let res = dense::fit_on("t12", model, &csv, None);
+    let sr = &res.subjects[0];
+    let k = dense::col(sr, "CL")[0] / dense::col(sr, "V")[0];
+    let v = dense::col(sr, "V")[0];
+    let (cmax, cmin) = (dense::col(sr, "CMAX"), dense::col(sr, "CMIN"));
+    for w in 0..6 {
+        // Peak: this window's dose on the train of the earlier ones. Trough: one interval on.
+        let peak: f64 = (0..=w).map(|j| 100.0 / v * (-k * 12.0 * (w - j) as f64).exp()).sum();
+        let trough = peak * (-k * 12.0).exp();
+        for row in 3 * w..3 * w + 3 {
+            assert!(
+                (cmax[row] - peak).abs() / peak < 1e-12,
+                "window {w}: CMAX {} vs {peak}",
+                cmax[row]
+            );
+            assert!(
+                (cmin[row] - trough).abs() / trough < 1e-12,
+                "window {w}: CMIN {} vs {trough}",
+                cmin[row]
+            );
+        }
+    }
+}
+
+/// T13 (#3426 r1 B1): across an `EVID=4` reset, session 1's window `[0, 10]` ends at the reset.
+/// Its right edge is the level just before the reset (read after it, the integral took the next
+/// dose's C0: +0.59 %), and the stretch from its last record (t = 8) to the reset runs under
+/// that record's `WT = 70`, not the next session's `WT = 100`. Subject 2's reset at 1.85 pins
+/// the grid's last point to the reset exactly. Per engine: closed-form walk and ODE walk
+/// (amount state, so `IPRED` is the amount).
+#[test]
+fn dense_window_ending_at_a_reset_stays_in_its_session() {
+    let model = |structural: &str, odes: &str, tol: &str| {
+        format!(
+            "[parameters]
+  theta TVCL(1.2, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL) * (WT / 70)
+  V = TVV
+
+[structural_model]
+  {structural}
+{odes}
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[derived]
+  AUC1 = integral(IPRED, from=0, to=10, step=0.1)
+  CMIN1 = min(IPRED, from=0, to=10, step=0.1)
+  WTMAX1 = max(WT, from=0, to=10, step=1)
+
+[output]
+  CL V
+
+[fit_options]
+  method = foce
+  maxiter = 0
+  covariance = false
+{tol}"
+        )
+    };
+    let analytic = model("pk one_cpt_iv(cl=CL, v=V)", "", "");
+    let ode = model(
+        "ode(obs_cmt=central, states=[central])",
+        "\n[odes]\n  d/dt(central) = -CL/V * central\n",
+        "  ode_reltol = 1e-11\n  ode_abstol = 1e-13\n",
+    );
+    // Subject 2 resets at 1.85, where the unpinned last grid point `19 · (1.85 / 19)` is
+    // 1.8500000000000003: one ULP past the reset, in the next session.
+    let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,WT\n");
+    for (id, t, dv, evid, amt, mdv, wt) in [
+        (1, "0", ".", 1, "100", 1, 70),
+        (1, "1", "9.0", 0, ".", 0, 70),
+        (1, "4", "6.0", 0, ".", 0, 70),
+        (1, "8", "3.5", 0, ".", 0, 70),
+        (1, "10", ".", 4, "100", 1, 100),
+        (1, "11", "8.0", 0, ".", 0, 100),
+        (1, "14", "4.0", 0, ".", 0, 100),
+        (1, "18", "1.5", 0, ".", 0, 100),
+        (2, "0", ".", 1, "100", 1, 70),
+        (2, "0.5", "9.0", 0, ".", 0, 70),
+        (2, "1", "8.0", 0, ".", 0, 70),
+        (2, "1.5", "7.5", 0, ".", 0, 70),
+        (2, "1.85", ".", 4, "100", 1, 100),
+        (2, "2.5", "8.0", 0, ".", 0, 100),
+        (2, "3", "7.0", 0, ".", 0, 100),
+    ] {
+        csv.push_str(&format!("{id},{t},{dv},{evid},{amt},1,0,{mdv},{wt}\n"));
+    }
+    for (tag, src, conc_scale) in [("t13a", &analytic, true), ("t13o", &ode, false)] {
+        let res = dense::fit_on(tag, src, &csv, None);
+        for (sr, z) in res.subjects.iter().zip([10.0_f64, 1.85]) {
+            let (cl1, v) = (dense::col(sr, "CL")[0], dense::col(sr, "V")[0]);
+            assert!(dense::col(sr, "CL")[3] > 1.4 * cl1, "{tag}: the sessions must differ in CL");
+            let c0 = if conc_scale { 100.0 / v } else { 100.0 };
+            let conc = |t: f64| c0 * (-cl1 / v * t).exp();
+            // The column's own trapezoid over `[0, z]` (step 0.1), the last point the session-1
+            // level at the reset.
+            let n = (z / 0.1).ceil() as usize;
+            let dt = z / n as f64;
+            let x = |k: usize| if k == n { z } else { k as f64 * dt };
+            let auc: f64 =
+                (0..n).map(|k| 0.5 * (x(k + 1) - x(k)) * (conc(x(k)) + conc(x(k + 1)))).sum();
+            let trough = conc(z);
+            for row in 0..3 {
+                let a = dense::col(sr, "AUC1")[row];
+                let m = dense::col(sr, "CMIN1")[row];
+                let w = dense::col(sr, "WTMAX1")[row];
+                let (ga, gm) = (((a - auc) / auc).abs(), ((m - trough) / trough).abs());
+                assert!(ga.is_finite() && gm.is_finite(), "{tag}: {a} vs {auc}, {m} vs {trough}");
+                eprintln!("T13 {tag} row {row}: |rel| AUC1 {ga:e}, CMIN1 {gm:e}");
+                assert!(ga < 1e-9, "{tag} AUC1 {a} vs {auc}");
+                assert!(gm < 1e-9, "{tag} CMIN1 {m} vs {trough}");
+                assert_eq!(w, 70.0, "{tag}: WT before the reset is session 1's");
+            }
+        }
+    }
+}
+
+/// T14 (#3426 r1 B2): `max(DV, step=)` is the row maximum of `DV` (it was `-inf`, and `tmax`
+/// the last grid time), and an aggregate whose every point is `NaN` (compartment states are not
+/// read on an aggregate's grid) is `NaN`, not the `-inf` / `+inf` of an empty fold.
+#[test]
+fn dense_aggregate_on_dv_stays_on_the_rows_and_all_nan_is_nan() {
+    let model = dense::oral_model(
+        "TVCL * exp(ETA_CL)",
+        false,
+        "  DVMAX = max(DV, step=0.5)\n  DVTMAX = tmax(DV, step=0.5)\n  \
+         CMTMAX = max(compartments[1], step=0.5)\n  CMTMIN = min(compartments[1], step=0.5)",
+    );
+    let res = dense::fit_on("t14", &model, &dense::sparse_csv(None), None);
+    assert!(
+        res.warnings.iter().any(|w| w.contains("W_DERIVED_STEP_IGNORED") && w.contains("`DVMAX`")),
+        "{:?}",
+        res.warnings
+    );
+    for (si, sr) in res.subjects.iter().enumerate() {
+        let dvs = dense::DVS[si];
+        assert!(dvs.iter().all(|x| x.is_finite()));
+        let (k, &want) = dvs
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .expect("the fixture has observations");
+        assert_eq!(dense::col(sr, "DVMAX")[0], want, "subject {si}");
+        assert_eq!(dense::col(sr, "DVTMAX")[0], dense::OBS_TIMES[k], "subject {si}");
+        assert!(dense::col(sr, "CMTMAX").iter().all(|x| x.is_nan()), "subject {si}");
+        assert!(dense::col(sr, "CMTMIN").iter().all(|x| x.is_nan()), "subject {si}");
+    }
+}

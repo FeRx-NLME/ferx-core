@@ -5,6 +5,7 @@ pub mod event_driven;
 pub(crate) mod modified_release;
 pub mod ode_template;
 pub mod one_compartment;
+pub(crate) mod readouts;
 pub(crate) mod sharing_scope;
 pub mod three_compartment;
 pub(crate) mod topology;
@@ -162,12 +163,12 @@ fn pk_params_at_time(
     (model.pk_param_fn)(theta, eta, covariates, time)
 }
 
-/// Whether a closed-form absorption model (transit or inverse-Gaussian) is in the
-/// **flip-flop** regime at this subject's individual parameters, where the `*_amt_g`
-/// closed form would clamp to `0`: domain `ke < KTR = (n+1)/mtt` (transit) /
-/// `ke < 1/(2·MAT·CV²)` (IG) for 1-cpt, the analogous `α < …` for 2-cpt.
+/// Whether an inverse-Gaussian closed-form absorption model is in the **flip-flop**
+/// regime at this subject's individual parameters, where the `*_amt_g` closed form would
+/// clamp to `0`: domain `ke < 1/(2·MAT·CV²)` for 1-cpt, the analogous `α < …` for 2-cpt.
+/// Always `false` for transit, whose closed form serves every rate (#3258).
 ///
-/// Mirrors those exact guards (2-cpt via `*_2cpt_domain_ok`, which also covers the
+/// Mirrors those exact guards (2-cpt via `ig_2cpt_domain_ok`, which also covers the
 /// confluent `α = β` clamp) so prediction and sensitivities route identically. `false`
 /// for other models, for invalid parameters (the `0` is a deliberate optimiser
 /// penalty) and for `NaN` ones (served as `NaN`, #2134).
@@ -180,26 +181,6 @@ pub(crate) fn absorption_flip_flop_at(
         return false;
     }
     match model.pk_model {
-        PkModel::OneCptTransit => {
-            let (n, mtt) = (pk.n_transit(), pk.mtt());
-            if !(mtt > 0.0 && n >= 0.0) {
-                return false;
-            }
-            // 1-cpt clamps inline (`one_cpt_transit_amt_g`) at `!(ke < KTR)`; mirror
-            // that single-exponential guard directly (no confluent-eigenvalue case).
-            let ktr = (n + 1.0) / mtt;
-            !(cl / v1 < ktr)
-        }
-        PkModel::TwoCptTransit => {
-            let (n, mtt) = (pk.n_transit(), pk.mtt());
-            if !(mtt > 0.0 && n >= 0.0 && pk.q() >= 0.0 && pk.v2() > 0.0) {
-                return false;
-            }
-            // Defer to the closed form's own guard: `None` (it clamps to `0`) covers both
-            // flip-flop and confluent `α = β`. Params are valid here, so `None` means "clamps".
-            crate::sens::two_cpt::transit_2cpt_domain_ok::<f64>(cl, v1, pk.q(), pk.v2(), n, mtt)
-                .is_none()
-        }
         PkModel::OneCptIg => {
             let (mat, cv2) = (pk.mat(), pk.cv2());
             if !(mat > 0.0 && cv2 > 0.0) {
@@ -214,8 +195,7 @@ pub(crate) fn absorption_flip_flop_at(
             if !(mat > 0.0 && cv2 > 0.0 && pk.q() >= 0.0 && pk.v2() > 0.0) {
                 return false;
             }
-            // Defer to the IG closed form's own domain guard (flip-flop + confluent),
-            // mirroring the transit arm.
+            // Defer to the IG closed form's own domain guard (flip-flop + confluent).
             crate::sens::two_cpt::ig_2cpt_domain_ok::<f64>(cl, v1, pk.q(), pk.v2(), mat, cv2)
                 .is_none()
         }
@@ -390,6 +370,21 @@ fn iov_occasion_eta<'a, K: AsRef<[f64]>>(
         }
         c
     }
+}
+
+/// The EVID=3/4 rows' parameters of an IOV subject: the reset row's own covariates (#1133)
+/// under its own `OCC` ([`reset_row_occasion`], #1153), BSV only for an unlabelled row. Only
+/// the ODE engine re-seeds `init(...)` from them.
+fn fill_iov_reset_params(
+    model: &CompiledModel, subject: &Subject, theta: &[f64],
+    combined_for: &dyn Fn(u32) -> Vec<f64>, out: &mut Vec<PkParams>,
+) {
+    out.reserve_exact(subject.reset_times.len());
+    out.extend((0..subject.reset_times.len()).map(|r| {
+        let t = subject.param_time_at(subject.reset_times[r]);
+        let combined = combined_for(reset_row_occasion(subject, r).unwrap_or(u32::MAX));
+        pk_params_at_time(model, theta, &combined, subject.reset_cov(r), t)
+    }));
 }
 
 /// The per-record parameters of an IOV subject (pk-only rows under their own occasion,
@@ -981,9 +976,9 @@ pub(crate) fn pk_only_row_occasion(subject: &Subject, m: usize) -> Option<u32> {
 /// The occasion label for observation `j`'s `$PK` on the IOV path, or `None` (κ = 0) when
 /// the subject stores no observation labels, as for an unlabelled dose or pk-only row (#3271).
 /// Read by the structural parameters (`fill_iov_record_params`, `fill_iov_record_table`), the
-/// adjoint recorder's records (`record_pk_inputs`) and the reported parameter columns.
-/// `predict_iov`'s `[scaling]` and readout passes reach κ = 0 separately, through
-/// `subject.occasions.is_empty()`.
+/// adjoint recorder's records (`record_pk_inputs`), the reported parameter columns and
+/// `predict_iov`'s per-occasion `[scaling]` and readout passes (#3278); a subject with no
+/// labels at all takes those passes' `subject.occasions.is_empty()` κ = 0 branch.
 /// NONMEM has no spelling of this row (every record carries `OCC`); the data reader labels
 /// every observation or none, so only a hand-built subject reaches `None` with groups present.
 pub(crate) fn obs_row_occasion(subject: &Subject, j: usize) -> Option<u32> {
@@ -1162,6 +1157,65 @@ pub(crate) fn first_record_with_same_pk_inputs<'a>(
         first[i] = run;
     }
     Some(first)
+}
+
+/// For each `EVID=2` row of `subject`, whether the event-driven ODE walks integrate through
+/// it instead of stopping there (#2764); empty when none does.
+///
+/// A row is run through when its `$PK` inputs are bit-identical to those of the record
+/// that governs the interval after it (the next dose, `EVID=2` or observation record in
+/// walk order). Both intervals then run on the same parameters as the same function of θ
+/// and η, so merging them changes only the integrator's step sequence, in value and dual
+/// alike. The inputs are compared, not the computed parameters, which can coincide at one
+/// θ and differ in their θ-dependence. Never run through: a compartment on/off row (it
+/// changes the state), a row at the subject's first record time (it starts the clock,
+/// #1809), a row followed by a reset or by no record, a row before an
+/// `ADDL`-implied dose (whose snapshot takes slots from its parent row), and any row of a
+/// model that shares nothing ([`first_record_with_same_pk_inputs`]) or has IOV (an
+/// `EVID=2` row reads κ = 0, its next record its occasion's κ).
+///
+/// Restarting at such a row bought accuracy the tolerance did not ask for, at about 5×
+/// the cost on a one-row-per-day dose diary, and made the result depend on whether the
+/// dataset carried the redundant rows.
+pub(crate) fn pk_only_run_through(model: &CompiledModel, subject: &Subject) -> Vec<bool> {
+    let n_pk_only = subject.pk_only_times.len();
+    if n_pk_only == 0 || model.n_kappa > 0 {
+        return Vec::new();
+    }
+    let records = record_pk_inputs(subject);
+    let Some(first) = sharing_scope::first_record_with_same_pk_inputs(
+        model,
+        subject,
+        sharing_scope::ShareSite::Recorder,
+        records.iter().map(|&(_, cov, _)| (None, cov)),
+    ) else {
+        return Vec::new();
+    };
+    // The walks' order: by time, then a dose record before an `EVID=2` row before an
+    // observation (resets first of all), then row order. `None` marks a reset.
+    let (n_dose, n_obs) = (subject.doses.len(), subject.obs_times.len());
+    let mut order: Vec<(f64, u8, Option<usize>)> = Vec::with_capacity(records.len() + 1);
+    order.extend(subject.reset_times.iter().map(|&t| (t, 0, None)));
+    order.extend(subject.doses.iter().enumerate().map(|(k, d)| (d.time, 1, Some(k))));
+    order.extend((0..n_pk_only).map(|m| (subject.pk_only_times[m], 2, Some(n_dose + n_obs + m))));
+    order.extend((0..n_obs).map(|j| (subject.obs_times[j], 3, Some(n_dose + j))));
+    order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    // The walks start the clock at their first entry (#1809), so a row there stays.
+    let start = order.first().map_or(f64::NEG_INFINITY, |o| o.0);
+    let mut through = vec![false; n_pk_only];
+    for w in order.windows(2) {
+        let ((t, 2, Some(i)), (_, _, Some(r))) = (w[0], w[1]) else {
+            continue;
+        };
+        if t == start {
+            continue;
+        }
+        let m = i - n_dose - n_obs;
+        through[m] = first[i] == first[r]
+            && !subject.cmt_toggles.iter().any(|c| c.pk_only == m)
+            && subject.doses.get(r).is_none_or(|d| d.implied.is_none());
+    }
+    through
 }
 
 /// Fill each of the empty `outs` with one `$PK` snapshot per entry of `records[l]`.
@@ -1681,16 +1735,8 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
     } else if let Some(ref ode) = model.ode_spec {
         // EVID=3/4 rows: the reset row's own covariates (#1133) under its own `OCC`
         // ([`reset_row_occasion`], #1153). Only the ODE engine re-seeds `init(...)`.
-        reset_params.reserve_exact(subject.reset_times.len());
-        reset_params.extend((0..subject.reset_times.len()).map(|r| {
-            let t = subject.param_time_at(subject.reset_times[r]);
-            let combined = match reset_row_occasion(subject, r) {
-                Some(occ) => combined_for(occ),
-                None => bsv_only_combined.clone(),
-            };
-            pk_params_at_time(model, theta, &combined, subject.reset_cov(r), t)
-        }));
-        crate::ode::ode_predictions_event_driven(
+        fill_iov_reset_params(model, subject, theta, &combined_for, reset_params);
+        crate::ode::predictions::event_driven_walk(
             ode,
             subject,
             theta,
@@ -1699,6 +1745,10 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
             obs_params.as_slice(),
             pk_only_params.as_slice(),
             reset_params.as_slice(),
+            &pk_only_run_through(model, subject),
+            None,
+            &[],
+            &mut [],
         )
     } else if walk {
         match absorption_walk::absorption_walk_predictions(
@@ -1798,6 +1848,15 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
         add_analytical_init_with(model, subject, theta, eta_bsv, Some(iov), &mut preds);
     }
 
+    // The occasion groups of the per-occasion `[scaling]` and readout passes below: the
+    // layout's, then the observations past the end of `occasions`, which
+    // [`obs_row_occasion`] leaves unlabelled (κ = 0, `u32::MAX`) as the structure does
+    // (#3278). The tail is empty unless a hand-built subject labels only some observations.
+    let unlabelled: Vec<usize> = (subject.occasions.len()..preds.len()).collect();
+    let obs_groups = || {
+        let tail = (!unlabelled.is_empty()).then_some((u32::MAX, unlabelled.as_slice()));
+        layout.groups().iter().map(|(occ, obs)| (*occ, obs.as_slice())).chain(tail)
+    };
     // `[scaling]` applied **per occasion** so a κ-dependent scale uses that occasion's κ.
     if !matches!(model.scaling, ScalingSpec::None) {
         // Guard on `subject.occasions`, NOT `occ_groups`: dose-only occasions are groups
@@ -1815,12 +1874,12 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
             // Dividing in place makes "exactly one group" load-bearing: a twice-owned
             // observation would be divided twice.
             debug_assert_eq!(
-                layout.groups().iter().map(|(_, o)| o.len()).sum::<usize>(),
+                obs_groups().map(|(_, o)| o.len()).sum::<usize>(),
                 preds.len(),
                 "every observation is owned by exactly one occasion group"
             );
-            for (occ_id, obs_indices) in layout.groups() {
-                let combined = combined_for(*occ_id);
+            for (occ_id, obs_indices) in obs_groups() {
+                let combined = combined_for(occ_id);
                 let scales = obs_scale_divisors(
                     model,
                     subject,
@@ -1842,11 +1901,11 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
         // Guarded on `subject.occasions` for the scaling pass's reason; unlabelled
         // subjects fall through to the shared κ = 0 call below.
         let raw = preds.clone();
-        for (occ_id, obs_indices) in layout.groups() {
+        for (occ_id, obs_indices) in obs_groups() {
             if obs_indices.is_empty() {
                 continue;
             }
-            let combined = combined_for(*occ_id);
+            let combined = combined_for(occ_id);
             let mut occ_preds = raw.clone();
             apply_analytic_readout(model, subject, theta, &combined, &mut occ_preds);
             for &j in obs_indices {
@@ -2259,7 +2318,7 @@ pub fn compute_predictions_with_states(
             if subject.has_tv_covariates() || subject.has_state_events() || uses_time {
                 let mut scratch = EventPkParams::with_capacity_for(subject);
                 compute_event_pk_params_into(model, subject, theta, eta, &mut scratch);
-                crate::ode::ode_predictions_event_driven_with_states(
+                crate::ode::predictions::event_driven_with_states(
                     ode,
                     subject,
                     theta,
@@ -2268,6 +2327,7 @@ pub fn compute_predictions_with_states(
                     &scratch.obs,
                     &scratch.pk_only,
                     &scratch.reset,
+                    &pk_only_run_through(model, subject),
                 )
             } else {
                 // Single-pass: one ODE integration yields both ipred and states.
@@ -2563,7 +2623,7 @@ pub(crate) fn compute_predictions_with_tv_recycle_with_schedule(
         // `ode_predictions` loop has no reset event.
         if has_tv || subject.has_state_events() || uses_time {
             compute_event_pk_params_into(model, subject, theta, eta, scratch);
-            crate::ode::ode_predictions_event_driven(
+            crate::ode::predictions::event_driven_walk(
                 ode,
                 subject,
                 theta,
@@ -2572,6 +2632,10 @@ pub(crate) fn compute_predictions_with_tv_recycle_with_schedule(
                 &scratch.obs,
                 &scratch.pk_only,
                 &scratch.reset,
+                &pk_only_run_through(model, subject),
+                None,
+                &[],
+                &mut [],
             )
         } else if let Some(mr) = modified_release::mr_predictions(model, subject, theta, eta) {
             // Closed-form modified-release fast path (#860) for a static multi-route model
@@ -2768,6 +2832,65 @@ mod tests {
             first_record_with_same_pk_inputs(&model, records.iter().copied()),
             Some(vec![0, 0, 0, 3, 0, 5, 5, 7, 8, 9, 9, 11, 12, 12, 0, 3, 3])
         );
+    }
+
+    /// #2764: which `EVID=2` rows the ODE walks run through. Each row names the case it
+    /// pins; every `false` is a row whose inputs match its next record's, except the two
+    /// that differ (row 5) or have no next record (row 6), so dropping any one exclusion
+    /// flips exactly its row.
+    #[test]
+    fn an_evid2_row_is_run_through_only_when_the_next_record_reads_the_same_inputs() {
+        let model =
+            crate::parser::model_parser::parse_model_string(crate::test_models::ONE_CPT_IV_21)
+                .expect("parses");
+        let wt = |w: f64| covs(&[("WT", w), ("AGE", 40.0)]);
+        let mut s = Subject {
+            doses: vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(10.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            ],
+            dose_covariates: vec![wt(70.0), wt(95.0), wt(95.0)],
+            obs_times: vec![2.0, 7.0],
+            obs_covariates: vec![wt(70.0), wt(95.0)],
+            //               0    1    2    3    4    5    6     7
+            pk_only_times: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 11.0, 13.0],
+            pk_only_covariates: [70.0, 70.0, 80.0, 80.0, 80.0, 90.0, 95.0, 95.0].map(wt).to_vec(),
+            reset_times: vec![5.5],
+            ..Default::default()
+        };
+        // 3: a compartment on/off row changes the state.
+        s.cmt_toggles.push(crate::types::CmtToggle { pk_only: 3, state: 0, on: true });
+        // 6: the next record is an `ADDL`-implied dose.
+        s.doses[2].implied =
+            Some(crate::types::ImpliedDose { parent: 1, param_time: 10.0, gov_time: 10.0 });
+        // 0: next is row 1. 1: next is the co-timed observation, which sorts after it.
+        // 2: next is row 3. 4: a reset comes first. 5: the observation reads WT 95.
+        // 6: next is the implied dose. 7: no record follows.
+        assert_eq!(
+            pk_only_run_through(&model, &s),
+            [true, true, true, false, false, false, false, false]
+        );
+        // A row at the first record's time starts the clock and stays, even when the
+        // next record reads the same inputs.
+        let mut early = s.clone();
+        early.pk_only_times.insert(0, 0.0);
+        early.pk_only_covariates.insert(0, wt(70.0));
+        early.cmt_toggles[0].pk_only += 1;
+        early.doses[0].time = 0.5;
+        assert!(!pk_only_run_through(&model, &early)[0]);
+        early.doses[0].time = 0.0;
+        // The dose record at 0 sorts first, so the row is still at the start time.
+        assert!(!pk_only_run_through(&model, &early)[0]);
+        // The implied dose's exclusion is what holds row 6.
+        s.doses[2].implied = None;
+        assert!(pk_only_run_through(&model, &s)[6]);
+
+        // A model that shares nothing, or has IOV, runs through nothing.
+        let mut iov = model;
+        iov.n_kappa = 1;
+        assert!(pk_only_run_through(&iov, &s).is_empty());
+        assert!(pk_only_run_through(&cl_from_cr_model(), &s).is_empty());
     }
 
     /// The straddle: one program with and without its `TIME` read, on records whose

@@ -54,6 +54,7 @@ pub(crate) fn converged_fit(ofv: f64) -> FitResult {
     let mut result = fixture_fit();
     result.converged = true;
     result.ofv = ofv;
+    result.ofv_data = ofv;
     result.aic = Some(ofv + 2.0);
     result.bic = Some(ofv + 5.0);
     result

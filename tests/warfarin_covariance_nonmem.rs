@@ -1,5 +1,5 @@
-//! NONMEM 7.5.1 `$COVARIANCE MATRIX=R` cross-check for the FOCE/FOCEI covariance
-//! step — issues #209 / #196 / #129 / #224.
+//! NONMEM `$COVARIANCE MATRIX=R` cross-check for the FOCE/FOCEI covariance
+//! step — issues #209 / #196 / #129 / #224 / #2201.
 //!
 //! Guards the covariance-step rewrite that:
 //!   1. reconverges the inner EBE loop at every FD perturbation point (NONMEM's
@@ -25,24 +25,36 @@
 //!
 //! ## NONMEM reference
 //!
-//! NONMEM 7.5.1 on `data/warfarin.csv` (10 subjects, 1-cpt oral, proportional
-//! error), `$COVARIANCE MATRIX=R`. The proportional error is coded as
-//! `W = THETA(4)*IPRED; Y = IPRED + W*EPS(1)` with `$SIGMA 1 FIX`, so THETA(4) is
-//! the proportional SD and its SE is on the SD scale — directly comparable to
-//! ferx's `sigma PROP_ERR ~ … (sd)`. SEs are the `.ext` row at
-//! `ITERATION = -1000000001`. FOCEI uses `$EST METHOD=1 INTER`, FOCE drops `INTER`.
+//! NONMEM 7.6.0 on `data/warfarin.csv` (10 subjects, 1-cpt oral, proportional
+//! error) and `data/warfarin_iov.csv` (IOV on CL, 2 occasions), `$COVARIANCE
+//! MATRIX=R SIGL=12` (#2201; see `docs/estimation/foce.qmd#nonmem-cov-precision`).
+//! Each reference is `nonmem_anchor/wf_{focei,foce,iov}_cov_r12.ctl`: NONMEM's own MLE
+//! (`wf_*_est.ctl`) printed to six significant figures, evaluated with `MAXEVAL=0`.
+//! The SEs are read from `nonmem_anchor/results/wf_*_cov_r12.ext`, row
+//! `ITERATION = -1000000001`. The proportional error is `Y = IPRED·(1 + θ₄·ε)` with
+//! `$SIGMA 1 FIX`, so θ₄'s SE is on the SD scale, like ferx's `sigma PROP_ERR ~ … (sd)`.
 //!
-//! These tests are `#[ignore]`d outside the `slow-tests` feature (they run a fit
-//! to convergence). The band on the structural (theta) and residual-error (sigma)
-//! SEs is 20% relative: tight enough to catch the factor-of-2 (29%) and the
-//! indefinite-Hessian blow-up (orders of magnitude), loose enough to tolerate the
-//! AD-vs-FD-Jacobian build difference and the FD-step truncation.
+//! These tests are `#[ignore]`d outside the `slow-tests` feature (they run a fit to
+//! convergence). ferx converges to NONMEM's OBJ on all three (FOCEI −286.0042195,
+//! FOCE −280.3595066, IOV 308.8304648, each within 1e-6), so the SEs are compared at
+//! the same optimum. Measured worst relative gaps (macOS arm64 and Linux aarch64, identical; each is
+//! SE(TVKA)) and the band each gets, ~1.6–1.8× headroom:
 //!
-//! The omega-block band is 20% for both methods. ferx's FOCE estimates already
-//! matched NONMEM FOCE (`METHOD=1`, no INTER): OFV −280.17 vs −280.36, θ within
-//! ~1%. The only defect was the FOCE omega SEs sitting ~31% below NONMEM — a
-//! covariance double-count of Ω (see above), not an objective gap. After the
-//! issue #243 fix the FOCE omega SEs match NONMEM to ~3%, same as FOCEI.
+//! | fit   | worst gap | band   |
+//! |-------|-----------|--------|
+//! | FOCEI | 1.21e-3   | 2e-3   |
+//! | FOCE  | 4.36e-3   | 7e-3   |
+//! | IOV   | 8.48e-3   | 1.5e-2 |
+//!
+//! The gaps are NONMEM's: its `SIGL=12` finite-difference R moves SE(TVKA) away from its
+//! own default-precision R (1.48665e-1 → 1.48819e-1 FOCEI, 1.24465e-1 → 1.25022e-1 FOCE,
+//! 9.35364e-2 → 9.24597e-2 IOV), which ferx's analytic R matches to ≤ 3.1e-3, and
+//! ferx's own reconverged-FD R agrees with its analytic R to ≤ 2e-4. A tighter
+//! `$ESTIMATION SIGL=12` leaves NONMEM's numbers unchanged. Every other SE is within
+//! 4.1e-3. The bands were 20% (40% on κ) against NONMEM 7.5.1 at default precision,
+//! where ferx and NONMEM's IOV fits sat at different optima (OFV 307.9 vs 308.8).
+
+mod common;
 
 use ferx_core::parser::model_parser::parse_model_string;
 use ferx_core::types::omega_se_at;
@@ -81,42 +93,32 @@ struct SeRef {
     tol: f64,
 }
 
-const TIGHT: f64 = 0.20; // theta + residual-error: NONMEM-anchored
-const OMEGA_FOCEI: f64 = 0.20; // FOCEI omega matches NONMEM tightly
-const OMEGA_FOCE: f64 = 0.20; // FOCE omega matches NONMEM after #243 cov fix
+const NAMES: [&str; 7] = ["TVCL", "TVV", "TVKA", "PROP_ERR", "omega_CL", "omega_V", "omega_KA"];
 
-/// NONMEM 7.5.1 `$COVARIANCE MATRIX=R` SEs (.ext, ITER=-1000000001), in the
-/// order [TVCL, TVV, TVKA, PROP_SD, ωCL, ωV, ωKA].
-fn nonmem_refs(focei: bool) -> [SeRef; 7] {
-    let omega_tol = if focei { OMEGA_FOCEI } else { OMEGA_FOCE };
-    if focei {
-        // FOCEI: $EST METHOD=1 INTER.
-        [
-            SeRef { name: "TVCL", nm: 7.09746e-3, tol: TIGHT },
-            SeRef { name: "TVV", nm: 2.40053e-1, tol: TIGHT },
-            SeRef { name: "TVKA", nm: 1.48649e-1, tol: TIGHT },
-            SeRef { name: "PROP_ERR", nm: 8.35411e-4, tol: TIGHT },
-            SeRef { name: "omega_CL", nm: 1.27933e-2, tol: omega_tol },
-            SeRef { name: "omega_V", nm: 4.30540e-3, tol: omega_tol },
-            SeRef { name: "omega_KA", nm: 1.50376e-1, tol: omega_tol },
-        ]
-    } else {
-        // FOCE: $EST METHOD=1 (no INTER).
-        [
-            SeRef { name: "TVCL", nm: 6.62683e-3, tol: TIGHT },
-            SeRef { name: "TVV", nm: 2.34041e-1, tol: TIGHT },
-            SeRef { name: "TVKA", nm: 1.24489e-1, tol: TIGHT },
-            SeRef { name: "PROP_ERR", nm: 9.41384e-4, tol: TIGHT },
-            SeRef { name: "omega_CL", nm: 1.27958e-2, tol: omega_tol },
-            SeRef { name: "omega_V", nm: 4.29747e-3, tol: omega_tol },
-            SeRef { name: "omega_KA", nm: 1.60641e-1, tol: omega_tol },
-        ]
+/// Assert each ferx SE is within `tol` (relative) of NONMEM's `$COV MATRIX=R SIGL=12` SE in
+/// `nonmem_anchor/results/<stem>.ext`, printing every gap.
+fn assert_within(label: &str, names: &[&str], ferx: &[f64], stem: &str, iov: bool, tol: f64) {
+    let nm = common::warfarin_nonmem_ses(stem, iov);
+    let mut worst = 0.0f64;
+    for ((n, &f), &w) in names.iter().zip(ferx).zip(&nm) {
+        let rel = (f - w).abs() / w;
+        assert!(f.is_finite() && rel.is_finite(), "{label} SE({n}) = {f} vs NONMEM {w}");
+        eprintln!("{label} SE({n}): ferx {f:.6e} NONMEM {w:.6e} rel {rel:.3e}");
+        worst = worst.max(rel);
+        assert!(
+            rel < tol,
+            "{label} SE({n}) = {f:.6e} vs NONMEM {w:.6e}: rel {rel:.3e} ≥ {tol:.0e}"
+        );
     }
+    eprintln!("{label}: worst rel {worst:.3e}");
 }
 
-/// Fit warfarin with the requested conditional method and assert every
-/// covariance SE matches the NONMEM `MATRIX=R` reference within 20%.
-fn assert_covariance_se_matches_nonmem(method: EstimationMethod, interaction: bool) {
+/// Fit warfarin with the requested conditional method and assert every covariance SE
+/// matches NONMEM 7.6.0 `$COV MATRIX=R SIGL=12` at NONMEM's MLE (`wf_{stem}_cov_r12`)
+/// within `tol`.
+fn assert_covariance_se_matches_nonmem(
+    method: EstimationMethod, interaction: bool, stem: &str, tol: f64,
+) {
     let model = parse_model_string(MODEL_SRC).expect("warfarin model parses");
     assert!(
         model.residual_correlations.is_empty(),
@@ -133,6 +135,7 @@ fn assert_covariance_se_matches_nonmem(method: EstimationMethod, interaction: bo
     opts.verbose = false;
 
     let result = fit(&model, &pop, &model.default_params, &opts).expect("warfarin fit runs");
+    eprintln!("{stem}: ferx OFV {:.8}", result.ofv);
 
     // The covariance step must succeed (the indefinite fixed-EBE Hessian used to
     // fail or clip here).
@@ -141,22 +144,9 @@ fn assert_covariance_se_matches_nonmem(method: EstimationMethod, interaction: bo
     let se_omega = result.se_omega.as_ref().expect("omega SEs present");
     let se_sigma = result.se_sigma.as_ref().expect("sigma SEs present");
 
-    let refs = nonmem_refs(interaction);
-    // ferx SEs in the same order as `refs`.
     let ferx =
         [se_theta[0], se_theta[1], se_theta[2], se_sigma[0], se_omega[0], se_omega[1], se_omega[2]];
-
-    for (r, &ferx_se) in refs.iter().zip(ferx.iter()) {
-        let rel = (ferx_se - r.nm).abs() / r.nm;
-        assert!(
-            ferx_se.is_finite() && rel < r.tol,
-            "SE({}) = {ferx_se:.6} vs NONMEM {:.6} — relative diff {:.1}% exceeds {:.0}% band",
-            r.name,
-            r.nm,
-            rel * 100.0,
-            r.tol * 100.0
-        );
-    }
+    assert_within(stem, &NAMES, &ferx, &format!("{stem}_cov_r12"), false, tol);
 }
 
 #[test]
@@ -171,12 +161,12 @@ fn assert_covariance_se_matches_nonmem(method: EstimationMethod, interaction: bo
     ignore = "slow + NONMEM-anchored covariance SE cross-check (#209/#196/#129/#960): opt in with --features slow-tests"
 )]
 fn covariance_se_matches_nonmem() {
-    assert_covariance_se_matches_nonmem(EstimationMethod::FoceI, true);
+    assert_covariance_se_matches_nonmem(EstimationMethod::FoceI, true, "wf_focei", 2e-3);
 }
 
 /// FOCE (non-interaction) covariance: regression guard for issue #243 — the
-/// FOCE omega SEs now match NONMEM to ~3% after removing the Ω double-count in
-/// the covariance step (the unit test `test_covariance_gradient_foce_matches_fd_ofv_fixed`
+/// FOCE omega SEs sat ~31% below NONMEM until the Ω double-count was removed from
+/// the covariance step; they now match to ≤ 2e-4 (the unit test `test_covariance_gradient_foce_matches_fd_ofv_fixed`
 /// checks the gradient in isolation).
 #[test]
 #[cfg_attr(
@@ -184,10 +174,14 @@ fn covariance_se_matches_nonmem() {
     ignore = "slow + NONMEM-anchored covariance SE cross-check (#209/#196/#129): opt in with --features slow-tests"
 )]
 fn covariance_se_matches_nonmem_foce() {
-    assert_covariance_se_matches_nonmem(EstimationMethod::Foce, false);
+    assert_covariance_se_matches_nonmem(EstimationMethod::Foce, false, "wf_foce", 7e-3);
 }
 
 // ── Block + diagonal omega covariance (structural-zero exclusion) ────────────
+
+/// The block-omega anchor's band, still against NONMEM 7.5.1 at default `$COV` precision
+/// (#2201 re-ran only the diagonal FOCEI/FOCE and IOV references at `SIGL=12`).
+const BLOCK_TOL: f64 = 0.20;
 
 /// Warfarin with a 2×2 BLOCK omega on (CL,V) plus a separate diagonal omega on
 /// KA. The cross-block elements ω(KA,CL) and ω(KA,V) are structural zeros
@@ -280,12 +274,12 @@ fn covariance_se_matches_nonmem_foce_block_omega() {
     // NONMEM 7.5.1 FOCE (METHOD=1, no INTER), $OMEGA BLOCK(2) on (CL,V) + diag KA,
     // $COVARIANCE MATRIX=R; SEs from the .ext row at ITERATION = -1000000001.
     let refs = [
-        SeRef { name: "TVCL", nm: 6.68028e-3, tol: TIGHT },
-        SeRef { name: "TVV", nm: 2.35936e-1, tol: TIGHT },
-        SeRef { name: "TVKA", nm: 1.24451e-1, tol: TIGHT },
-        SeRef { name: "PROP_ERR", nm: 9.46602e-4, tol: TIGHT },
-        SeRef { name: "omega_CL", nm: 1.27995e-2, tol: OMEGA_FOCE },
-        SeRef { name: "omega_V", nm: 4.29739e-3, tol: OMEGA_FOCE },
+        SeRef { name: "TVCL", nm: 6.68028e-3, tol: BLOCK_TOL },
+        SeRef { name: "TVV", nm: 2.35936e-1, tol: BLOCK_TOL },
+        SeRef { name: "TVKA", nm: 1.24451e-1, tol: BLOCK_TOL },
+        SeRef { name: "PROP_ERR", nm: 9.46602e-4, tol: BLOCK_TOL },
+        SeRef { name: "omega_CL", nm: 1.27995e-2, tol: BLOCK_TOL },
+        SeRef { name: "omega_V", nm: 4.29739e-3, tol: BLOCK_TOL },
         SeRef {
             name: "omega_KA",
             nm: 1.60542e-1,
@@ -297,7 +291,7 @@ fn covariance_se_matches_nonmem_foce_block_omega() {
             // zeros held, ferx reports 0.160862 against NONMEM's 1.60542e-1:
             // a 0.2% difference, so this component takes the same band as the
             // rest.
-            tol: OMEGA_FOCE,
+            tol: BLOCK_TOL,
         },
     ];
     let ferx = [
@@ -369,27 +363,11 @@ const IOV_MODEL_SRC: &str = r"
   iov_column = OCC
 ";
 
-/// FOCEI covariance with IOV — the only end-to-end guard for the `is_iov` branch
-/// of `compute_covariance`, which (lacking a fixed-EBE analytical κ gradient)
-/// builds the Hessian from second differences of the reconverged objective
-/// rather than the central-gradient stencil used for the non-IOV path.
+/// FOCEI covariance with IOV: an end-to-end guard for the IOV covariance step,
+/// κ SE included.
 ///
-/// NONMEM 7.5.1 FOCEI (`$EST METHOD=1 INTER`) `$COVARIANCE MATRIX=R` on
-/// `data/warfarin_iov.csv` (10 subjects, 2 occasions), from `warfarin_iov.ctl`
-/// with `MATRIX=R` added. SEs are the `.ext` row at `ITERATION = -1000000001`.
-///
-/// NONMEM reports OMEGA/SIGMA SEs on the variance scale; ferx's ω SEs are also
-/// variance-scale (compared directly), but its PROP_ERR SE is SD-scale, so the
-/// NONMEM `$SIGMA` variance SE is delta-method converted: with σ² = 0.0353876
-/// and SE(σ²) = 0.00381432, SE(σ) = SE(σ²)/(2·σ) = 0.00381432/(2·0.188116) =
-/// 1.0138e-2.
-///
-/// theta + residual-error + ω all match NONMEM within ~8% (20% band). The **κ**
-/// (IOV) SE is held to a 40% band: with only two occasions the IOV variance is
-/// weakly identified, so ferx (OFV 307.9) and NONMEM (308.8) settle at different
-/// κ optima — the κ *estimate* differs ~27%, and its SE tracks that. This guards
-/// that the IOV covariance step runs, succeeds, and lands in the NONMEM
-/// neighbourhood; it is not a tight κ-SE anchor.
+/// Reference: `wf_iov_cov_r12` (see the module docs); ω and κ SEs are on the variance
+/// scale in both engines.
 #[test]
 #[cfg_attr(
     not(feature = "slow-tests"),
@@ -408,6 +386,7 @@ fn covariance_se_matches_nonmem_iov() {
     opts.verbose = false;
 
     let result = fit(&model, &pop, &model.default_params, &opts).expect("warfarin IOV fit runs");
+    eprintln!("wf_iov: ferx OFV {:.8}", result.ofv);
 
     assert!(result.covariance_matrix.is_some(), "IOV covariance step must produce a matrix");
     // This well-identified IOV fit has a PD Hessian, so the real covariance must
@@ -423,18 +402,6 @@ fn covariance_se_matches_nonmem_iov() {
     let se_sigma = result.se_sigma.as_ref().expect("sigma SEs present");
     let se_kappa = result.se_kappa.as_ref().expect("kappa SEs present");
 
-    // NONMEM 7.5.1 FOCEI $COVARIANCE MATRIX=R SEs (.ext, ITER=-1000000001);
-    // PROP_ERR converted from the variance-scale $SIGMA SE (see fn docs).
-    let refs = [
-        SeRef { name: "TVCL", nm: 1.33623e-2, tol: TIGHT },
-        SeRef { name: "TVV", nm: 3.41267e-1, tol: TIGHT },
-        SeRef { name: "TVKA", nm: 9.32221e-2, tol: TIGHT },
-        SeRef { name: "PROP_ERR", nm: 1.0138e-2, tol: TIGHT },
-        SeRef { name: "omega_CL", nm: 2.80628e-2, tol: TIGHT },
-        SeRef { name: "omega_V", nm: 6.44076e-3, tol: TIGHT },
-        SeRef { name: "omega_KA", nm: 2.79920e-2, tol: TIGHT },
-        SeRef { name: "kappa_CL", nm: 1.76108e-2, tol: 0.40 },
-    ];
     let ferx = [
         se_theta[0],
         se_theta[1],
@@ -445,16 +412,6 @@ fn covariance_se_matches_nonmem_iov() {
         se_omega[2],
         se_kappa[0],
     ];
-
-    for (r, &ferx_se) in refs.iter().zip(ferx.iter()) {
-        let rel = (ferx_se - r.nm).abs() / r.nm;
-        assert!(
-            ferx_se.is_finite() && rel < r.tol,
-            "SE({}) = {ferx_se:.6} vs NONMEM {:.6} — relative diff {:.1}% exceeds {:.0}% band",
-            r.name,
-            r.nm,
-            rel * 100.0,
-            r.tol * 100.0
-        );
-    }
+    let names = [NAMES.as_slice(), &["kappa_CL"]].concat();
+    assert_within("wf_iov", &names, &ferx, "wf_iov_cov_r12", true, 1.5e-2);
 }

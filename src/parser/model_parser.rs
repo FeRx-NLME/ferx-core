@@ -4035,10 +4035,13 @@ pub fn parse_model_file(path: &Path) -> Result<CompiledModel, String> {
 }
 
 /// Parse a full model file including simulation spec, initial values, and fit options.
+///
+/// The read and its failures are [`crate::ModelSource::read`]'s,
+/// so the file is named on this path too (#3227): an unreadable file fails with
+/// `cannot read the model file {path}: {e}.`, one that does not parse with
+/// `error parsing the model file {path}: {e}`.
 pub fn parse_full_model_file(path: &Path) -> Result<ParsedModel, String> {
-    let content =
-        std::fs::read_to_string(path).map_err(|e| format!("Failed to read model file: {}", e))?;
-    parse_full_model_source(&content, path)
+    crate::io::model_source::ModelSource::read(path).map(|src| src.parsed)
 }
 
 /// [`parse_full_model_file`] on text already read from `path`: relative paths
@@ -4241,7 +4244,8 @@ pub fn parse_full_model_with(
     // everything below — including the absorption twin reconstructed on the next
     // line, which re-emits these very blocks — sees a plain classical model. A
     // twin built from un-desugared text would silently carry no covariate effect.
-    let covariate_model = apply_covariate_model_block(&mut extracted, bindings)?;
+    let covariate_model =
+        apply_covariate_model_block(&mut extracted, bindings, &mut deprecated_block_warnings)?;
     // `[eta_shape]` desugaring (#1716), after `[covariate_model]` so the lines it
     // generated are rewritten too, and before the absorption twin re-emits the
     // blocks: everything below sees inline `boxcox(ETA, SHAPE)` calls.
@@ -4780,8 +4784,8 @@ pub fn parse_full_model_with(
         .map_err(|e| retarget_scaling_diag(is_algebraic, e))?,
         None => Vec::new(),
     };
-    // #486 — the `__ferx_ro_` (Form-C readout) and `__ferx_pktime_` (direct `pk(...=TIME)`
-    // mapping) prefixes are reserved for synthetic individual parameters. Reject a
+    // #486 — the `__ferx_ro_` (Form-C readout), `__ferx_pktime_` (direct `pk(...=TIME)`
+    // mapping) and `__ferx_rlag_` (route lag, #2873) prefixes are reserved for synthetic individual parameters. Reject a
     // user/generated parameter that carries either rather than silently misclassifying it
     // as internal (it would vanish from EBE/sdtab output and be rejected as an unknown
     // output column by `is_synthetic_readout_param`). This runs before either desugaring
@@ -4795,6 +4799,8 @@ pub fn parse_full_model_with(
     {
         let (prefix, reserved_for) = if bad.starts_with(PKTIME_SYNTH_PREFIX) {
             (PKTIME_SYNTH_PREFIX, "internal `pk(...=TIME)` mapping parameters")
+        } else if bad.starts_with(ROUTE_LAG_SYNTH_PREFIX) {
+            (ROUTE_LAG_SYNTH_PREFIX, "internal route-lag parameters")
         } else {
             (READOUT_SYNTH_PREFIX, "internal Form-C readout parameters")
         };
@@ -4808,6 +4814,16 @@ pub fn parse_full_model_with(
     // took no slot) must not start failing the fixed PK-slot layout now. If
     // the synthetics would overflow, keep the readout on the FD fallback (its prior
     // behaviour) instead of erroring, and note it.
+    // #2873: a route lag whose variable its own `d/dt` line also reads elsewhere gets a
+    // dedicated slot, so an `ADDL`-implied dose copies only the lag from its parent row.
+    // It takes its slot before the readout synthetics below, which fall back to FD when
+    // none is left; a shared lag without a slot would be a wrong answer, so it is refused.
+    let odes_block = match blocks.get("odes") {
+        Some(lines) if is_ode => {
+            Some(desugar_shared_route_lags(lines, &mut indiv_var_names, &mut indiv_stmts)?)
+        }
+        other => other.cloned(),
+    };
     if uses_ode_param_layout {
         if !readout_synth_params.is_empty() {
             let free = ode_free_slot_count(&indiv_var_names);
@@ -4860,7 +4876,7 @@ pub fn parse_full_model_with(
         // cumulative-hazard accumulator without mutating the shared block map.
         #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
         let mut ode_lines: Vec<String> =
-            blocks.get("odes").ok_or("ODE model requires [odes] block")?.clone();
+            odes_block.clone().ok_or("ODE model requires [odes] block")?;
         // State slots of the hazard accumulators appended just below — empty for
         // every model without an `[event_model]`, and in a build without the
         // `survival` feature. `build_ode_spec` needs them by slot (#1166).
@@ -7788,10 +7804,119 @@ fn cond_refs_compartments(cond: &Condition, ode_state_names: &[String]) -> bool 
     }
 }
 
+/// The keyword arguments `integral()` and the `max`/`min`/`tmax` aggregates share (#3423):
+/// a window (`from=`/`to=`, or `window=` with `anchor=`), a model-grid `step=`, and — for
+/// `integral()` only (`allow_obs`) — `obs = true`.
+struct WindowStepArgs {
+    window: Option<IntegralWindow>,
+    /// `from=` given without `to=`: the missing-argument error names `to=`.
+    from_only: bool,
+    step: Option<f64>,
+    obs: bool,
+}
+
+fn parse_window_step_args(
+    fname: &str, args: &[&[Token]], allow_obs: bool,
+) -> Result<WindowStepArgs, String> {
+    let mut from_val: Option<f64> = None;
+    let mut to_val: Option<f64> = None;
+    let mut window_val: Option<f64> = None;
+    let mut anchor_val: f64 = 0.0;
+    let mut step_val: Option<f64> = None;
+    let mut obs = false;
+    for arg in args {
+        if let [Token::Ident(k), Token::Eq, Token::Ident(b)] = arg {
+            if allow_obs && k.eq_ignore_ascii_case("obs") {
+                obs = match b.to_lowercase().as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(format!(
+                            "[derived] {fname}(): `obs=` takes `true` or `false`, got `{b}`"
+                        ))
+                    }
+                };
+                continue;
+            }
+        }
+        let (k, v) =
+            parse_keyword_float_arg(arg).map_err(|e| format!("[derived] {fname}(): {e}"))?;
+        match k.to_lowercase().as_str() {
+            "from" => from_val = Some(v),
+            "to" => to_val = Some(v),
+            "window" => {
+                if v <= 0.0 {
+                    return Err(format!(
+                        "[derived] {fname}(): `window=` must be positive, got {v}"
+                    ));
+                }
+                window_val = Some(v);
+            }
+            "anchor" => anchor_val = v,
+            "step" => {
+                if v <= 0.0 {
+                    return Err(format!("[derived] {fname}(): `step=` must be positive, got {v}"));
+                }
+                step_val = Some(v);
+            }
+            other => {
+                return Err(format!("[derived] {fname}(): unknown keyword argument `{other}`"))
+            }
+        }
+    }
+    let window = if let Some(w) = window_val {
+        if from_val.is_some() || to_val.is_some() {
+            return Err(format!(
+                "[derived] {fname}(): cannot specify both `window=` and `from=`/`to=`"
+            ));
+        }
+        Some(IntegralWindow::Periodic { period: w, anchor: anchor_val })
+    } else {
+        match (from_val, to_val) {
+            (Some(f), Some(t)) => Some(IntegralWindow::Explicit { from: f, to: t }),
+            (None, None) => None,
+            (Some(_), None) => {
+                return Ok(WindowStepArgs { window: None, from_only: true, step: step_val, obs })
+            }
+            (None, Some(_)) => {
+                return Err(format!("[derived] {fname}(): missing required argument `from=`"))
+            }
+        }
+    };
+    Ok(WindowStepArgs { window, from_only: false, step: step_val, obs })
+}
+
+/// Returns true if the expression subtree reads the model prediction (`IPRED` or `PRED`).
+fn expr_refs_prediction(expr: &Expression) -> bool {
+    let is_pred = |n: &str| n.eq_ignore_ascii_case("IPRED") || n.eq_ignore_ascii_case("PRED");
+    match expr {
+        Expression::Variable(name) => is_pred(name),
+        Expression::BinOp(l, _, r) => expr_refs_prediction(l) || expr_refs_prediction(r),
+        Expression::UnaryFn(_, arg) => expr_refs_prediction(arg),
+        Expression::ThetaGather { idx, .. } => expr_refs_prediction(idx),
+        Expression::Power(b, e) => expr_refs_prediction(b) || expr_refs_prediction(e),
+        Expression::Conditional(c, t, e) => {
+            cond_refs_prediction(c) || expr_refs_prediction(t) || expr_refs_prediction(e)
+        }
+        _ => false,
+    }
+}
+
+fn cond_refs_prediction(cond: &Condition) -> bool {
+    match cond {
+        Condition::Compare(l, _, r) => expr_refs_prediction(l) || expr_refs_prediction(r),
+        Condition::And(l, r) | Condition::Or(l, r) => {
+            cond_refs_prediction(l) || cond_refs_prediction(r)
+        }
+        Condition::Not(c) => cond_refs_prediction(c),
+        Condition::Present(e) => expr_refs_prediction(e),
+    }
+}
+
 /// Parse the interior args of `integral(...)` into a `DerivedKind::Integral`.
 fn parse_integral_kind(
     args: &[&[Token]], ctx: ParseCtx<'_>, parse_warnings: &mut Vec<String>, reads: &mut Vec<String>,
-) -> Result<DerivedKind, String> {
+) -> Result<(DerivedKind, bool), String> {
     if args.is_empty() {
         return Err(
             "[derived] integral() requires at least one argument (the integrand expression)".into(),
@@ -7800,16 +7925,12 @@ fn parse_integral_kind(
 
     let integrand_expr = parse_derived_expr(args[0], ctx, reads)?;
     let data_based = expr_refs_dv(&integrand_expr);
+    let mut reads_pred = expr_refs_prediction(&integrand_expr);
     // Also checked against condition below — must be `mut` so we can OR in
     // the condition's compartment references before the struct is built.
     let mut uses_compartments = expr_refs_compartments(&integrand_expr, ctx.ode_state_names);
 
     let mut condition: Option<DerivedFilterFn> = None;
-    let mut from_val: Option<f64> = None;
-    let mut to_val: Option<f64> = None;
-    let mut window_val: Option<f64> = None;
-    let mut anchor_val: f64 = 0.0;
-    let mut step_val: Option<f64> = None;
 
     let mut i = 1;
     // Second positional arg is a condition if it contains comparison operators.
@@ -7824,53 +7945,31 @@ fn parse_integral_kind(
         if cond_refs_compartments(&cond, ctx.ode_state_names) {
             uses_compartments = true;
         }
+        reads_pred |= cond_refs_prediction(&cond);
         condition = Some(build_derived_filter_fn(cond));
         i += 1;
     }
 
     // Remaining args are keyword args.
-    while i < args.len() {
-        let (k, v) =
-            parse_keyword_float_arg(args[i]).map_err(|e| format!("[derived] integral(): {e}"))?;
-        match k.to_lowercase().as_str() {
-            "from" => from_val = Some(v),
-            "to" => to_val = Some(v),
-            "window" => {
-                if v <= 0.0 {
-                    return Err(format!(
-                        "[derived] integral(): `window=` must be positive, got {v}"
-                    ));
-                }
-                window_val = Some(v);
-            }
-            "anchor" => anchor_val = v,
-            "step" => {
-                if v <= 0.0 {
-                    return Err(format!("[derived] integral(): `step=` must be positive, got {v}"));
-                }
-                step_val = Some(v);
-            }
-            other => {
-                return Err(format!("[derived] integral(): unknown keyword argument `{other}`"))
-            }
+    let kw = parse_window_step_args("integral", &args[i..], true)?;
+    let step_val = kw.step;
+    let int_window = match kw.window {
+        Some(w) => w,
+        None if kw.from_only => {
+            return Err("[derived] integral(): missing required argument `to=`".into())
         }
-        i += 1;
+        None => return Err("[derived] integral(): missing required argument `from=`".into()),
+    };
+    if kw.obs && step_val.is_some() {
+        return Err("[derived] integral(): `obs = true` and `step=` cannot be combined — \
+                    `obs = true` integrates over the observation times, `step=` over a model \
+                    grid"
+            .into());
     }
 
-    let int_window = if let Some(w) = window_val {
-        if from_val.is_some() || to_val.is_some() {
-            return Err(
-                "[derived] integral(): cannot specify both `window=` and `from=`/`to=`".into()
-            );
-        }
-        IntegralWindow::Periodic { period: w, anchor: anchor_val }
-    } else {
-        let f = from_val.ok_or("[derived] integral(): missing required argument `from=`")?;
-        let t = to_val.ok_or("[derived] integral(): missing required argument `to=`")?;
-        IntegralWindow::Explicit { from: f, to: t }
-    };
-
-    let int_step = if data_based {
+    let int_step = if kw.obs {
+        IntegralStep::ObsTimes
+    } else if data_based {
         if step_val.is_some() {
             parse_warnings.push(
                 "[derived] integral(): `step=` is ignored for DV-based integrands \
@@ -7885,14 +7984,15 @@ fn parse_integral_kind(
         IntegralStep::Auto
     };
 
-    Ok(DerivedKind::Integral {
+    let kind = DerivedKind::Integral {
         integrand: build_derived_eval_fn(integrand_expr),
         condition,
         data_based,
         uses_compartments,
         window: int_window,
         step: int_step,
-    })
+    };
+    Ok((kind, reads_pred))
 }
 
 /// Parse a `[derived]` block into a sequence of `DerivedExprSpec`s.
@@ -7996,6 +8096,7 @@ fn parse_derived_block(
         // Propagated into `DerivedExprSpec::uses_compartments` so that the
         // post-fit warning logic can gate on "compartments actually requested"
         // rather than "any [derived] block exists".
+        let mut dense_prediction = false;
         let (kind, spec_uses_compartments) = if let Token::Ident(func_name) = &tokens[0] {
             let fname_lc = func_name.to_lowercase();
             if matches!(fname_lc.as_str(), "max" | "min" | "tmax" | "integral")
@@ -8026,13 +8127,20 @@ fn parse_derived_block(
                 let args = split_top_level_commas(interior);
 
                 if fname_lc == "integral" {
-                    let kind = parse_integral_kind(&args, ctx, parse_warnings, &mut reads)?;
+                    let (kind, reads_pred) =
+                        parse_integral_kind(&args, ctx, parse_warnings, &mut reads)?;
                     let uses =
                         matches!(kind, DerivedKind::Integral { uses_compartments: true, .. });
+                    dense_prediction = reads_pred
+                        && !matches!(
+                            kind,
+                            DerivedKind::Integral { step: IntegralStep::ObsTimes, .. }
+                        );
                     (kind, uses)
                 } else if matches!(fname_lc.as_str(), "max" | "min")
                     && args.len() == 2
                     && !tokens_contain_comparison(args[1])
+                    && !is_keyword_arg_tokens(args[1])
                 {
                     // Two-argument numeric `min(a, b)` / `max(a, b)` (#1030) shares a
                     // spelling with the aggregate's `min(<value>, <row filter>)`.
@@ -8063,6 +8171,16 @@ fn parse_derived_block(
                     // (#1092). The `parse_atom` path already says this; say it here
                     // too, since a statement-top-level `min`/`max` in `[derived]`
                     // never reaches that path.
+                    // Keyword arguments (`step=`, `window=`, …, #3423) follow the value and
+                    // the optional row filter.
+                    let n_pos = args.iter().take_while(|a| !is_keyword_arg_tokens(a)).count();
+                    let kw = parse_window_step_args(&fname_lc, &args[n_pos..], false)?;
+                    if kw.from_only {
+                        return Err(format!(
+                            "[derived] {fname_lc}(): missing required argument `to=`"
+                        ));
+                    }
+                    let args = &args[..n_pos];
                     if args.len() > 2 {
                         let hint = if fname_lc == "tmax" {
                             ""
@@ -8085,17 +8203,35 @@ fn parse_derived_block(
                     let filter_tokens = if args.len() >= 2 { Some(args[1]) } else { None };
                     let value_expr = parse_derived_expr(value_tokens, ctx, &mut reads)?;
                     let value_uses = expr_refs_compartments(&value_expr, ctx.ode_state_names);
+                    let mut reads_pred = expr_refs_prediction(&value_expr);
+                    let mut reads_dv = expr_refs_dv(&value_expr);
                     let (filter, filter_uses) = if let Some(ft) = filter_tokens {
                         let cond = parse_derived_cond(ft, ctx, &mut reads)?;
                         let uses = cond_refs_compartments(&cond, ctx.ode_state_names);
+                        reads_pred |= cond_refs_prediction(&cond);
+                        reads_dv |= cond_refs_dv(&cond);
                         (Some(build_derived_filter_fn(cond)), uses)
                     } else {
                         (None, false)
                     };
+                    // `DV` exists only at the observations, so a grid point has none: the
+                    // aggregate stays on the rows, as a DV-based integral does.
+                    let step = if reads_dv && kw.step.is_some() {
+                        parse_warnings.push(format!(
+                            "[derived] `{name}`: `step=` is ignored because `{fname_lc}(…)` reads \
+                             `DV`, which exists only at the observations (W_DERIVED_STEP_IGNORED)"
+                        ));
+                        None
+                    } else {
+                        kw.step
+                    };
+                    dense_prediction = reads_pred && step.is_some();
                     let kind = DerivedKind::Aggregate {
                         func: agg_fn,
                         value: build_derived_eval_fn(value_expr),
                         filter,
+                        step,
+                        window: kw.window,
                     };
                     (kind, value_uses || filter_uses)
                 }
@@ -8124,7 +8260,12 @@ fn parse_derived_block(
             }
         }
         defined_derived.push(name.clone());
-        specs.push(DerivedExprSpec { name, kind, uses_compartments: spec_uses_compartments });
+        specs.push(DerivedExprSpec {
+            name,
+            kind,
+            uses_compartments: spec_uses_compartments,
+            dense_prediction,
+        });
     }
 
     Ok((specs, block_reads))
@@ -8319,7 +8460,7 @@ fn apply_eta_shape_block(
 /// microseconds; the alternative — re-deriving η/κ names by scanning the block
 /// text — would duplicate knowledge that already has exactly one owner.
 fn apply_covariate_model_block(
-    extracted: &mut ExtractedBlocks, bindings: &ParseBindings,
+    extracted: &mut ExtractedBlocks, bindings: &ParseBindings, warnings: &mut Vec<String>,
 ) -> Result<Option<crate::types::CovariateModelSpec>, String> {
     let Some(block_lines) = extracted.unnamed.get("covariate_model").cloned() else {
         return Ok(None);
@@ -8357,6 +8498,7 @@ fn apply_covariate_model_block(
         &mut parameters,
         &mut individual_parameters,
         &ctx,
+        warnings,
     )?;
 
     extracted.unnamed.insert("parameters".to_string(), parameters);
@@ -14521,7 +14663,7 @@ fn absorption_ode_equivalent_source(extracted: &ExtractedBlocks) -> Option<Strin
     // its role (`f=LAGTIME`: the `LAGTIME` param name-routes to the lagtime slot the closed form
     // never used it for, so the twin would apply it as both F and lag). Declining keeps the model
     // closed-form (matching the closed form, which never applied that param as the shadowed
-    // F/lag) and, if it is also flip-flop, rejected up front — rather than the twin silently
+    // F/lag) and, if it is also an IG flip-flop, rejected up front — rather than the twin silently
     // applying an extra F/lagtime the closed form did not.
     //
     // The same pass records the twin's individual-parameter names for the collision guard below.
@@ -14565,7 +14707,7 @@ fn absorption_ode_equivalent_source(extracted: &ExtractedBlocks) -> Option<Strin
     // real (filtered) parameter set, so it catches every real collision — at worst it declines an
     // *unused* colliding name the real twin would not hit, which is harmless (the model stays
     // closed-form). If it fails, decline the twin so the model stays closed-form — and, if
-    // flip-flop, is rejected up front with a clean error rather than panicking at eval time.
+    // an IG flip-flop, is rejected up front with a clean error rather than panicking at eval time.
     twin_param_names.extend(alias_names.iter().map(|s| s.to_string()));
     // A parameter assigned in several `if`/`else` branches appears once in the twin's real
     // parameter list (`unconditionally_assigned_vars` de-duplicates), so counting each raw LHS
@@ -15652,6 +15794,94 @@ fn split_args_on_commas(s: &str) -> Vec<&str> {
     }
     parts.push(&s[last..]);
     parts
+}
+
+/// Reserved prefix for the individual parameter that gives a route lag its own slot
+/// (`__ferx_rlag_<X> = X`, #2873). See [`desugar_shared_route_lags`].
+pub(crate) const ROUTE_LAG_SYNTH_PREFIX: &str = "__ferx_rlag_";
+
+/// Give a route lag `fn(..., lag=X)` a dedicated slot when its `d/dt` line also reads `X`
+/// elsewhere (another argument, a fraction prefix, the RHS). An `ADDL`-implied dose copies
+/// the route lag's slot from its parent row (#2367, `pk::parent_dose_attr_copies`); a slot
+/// shared with, say, `ka=X` would carry the parent's `ka` too, where NONMEM reads `KA` at
+/// the governing record. Appends `__ferx_rlag_X = X` to the individual parameters and
+/// rewrites the `lag=` argument to it. Lines are otherwise returned untouched. A model
+/// whose slot layout has no room for the copy is refused: sharing the slot would silently
+/// give an implied dose its parent's value for the other reads.
+fn desugar_shared_route_lags(
+    lines: &[String], indiv_var_names: &mut Vec<String>, indiv_stmts: &mut Vec<Statement>,
+) -> Result<Vec<String>, String> {
+    lines
+        .iter()
+        .map(|line| {
+            let mut out = line.clone();
+            // Right to left, so the spans found on `line` stay valid in `out`.
+            for (lo, hi, var) in shared_route_lag_spans(line).into_iter().rev() {
+                let synth = format!("{ROUTE_LAG_SYNTH_PREFIX}{var}");
+                if !indiv_var_names.contains(&synth) {
+                    // An already-overflowing layout is reported by `ode_param_slots`.
+                    if ode_free_slot_count(indiv_var_names) == 0
+                        && ode_param_slots(indiv_var_names).is_ok()
+                    {
+                        return Err(format!(
+                            "[odes]: `lag={var}` needs a PK slot of its own, because `{}` \
+                             also reads `{var}` and an `ADDL`-implied dose takes only the lag \
+                             from its parent row, but the {MAX_PK_PARAMS}-slot layout is full. \
+                             Remove one individual parameter to make room (#2873).",
+                            line.trim()
+                        ));
+                    }
+                    indiv_var_names.push(synth.clone());
+                    indiv_stmts.push(Statement::Assign(synth.clone(), Expression::Variable(var)));
+                }
+                out.replace_range(lo..hi, &synth);
+            }
+            Ok(out)
+        })
+        .collect()
+}
+
+/// `(start, end, X)` of the value of every `lag=X` argument of an input-rate call on `line`
+/// whose `X` the line reads again outside that argument, left to right.
+fn shared_route_lag_spans(line: &str) -> Vec<(usize, usize, String)> {
+    let mut spans = Vec::new();
+    for &(fname, _, _) in INPUT_RATE_FNS {
+        let mut from = 0;
+        while let Some(rel) = find_word_call(&line[from..], fname) {
+            let open = from + rel + fname.len();
+            let Some((inner, end)) = balanced_parens(line, open) else { break };
+            let mut at = open + 1;
+            for part in split_args_on_commas(&inner) {
+                if let Some((name, val)) = part.split_once('=') {
+                    let var = val.trim();
+                    if name.trim() == "lag" && word_reads(line, var) > 1 {
+                        let lo = at + name.len() + 1 + (val.len() - val.trim_start().len());
+                        spans.push((lo, lo + var.len(), var.to_string()));
+                    }
+                }
+                at += part.len() + 1;
+            }
+            from = end;
+        }
+    }
+    spans.sort_by_key(|s| s.0);
+    spans
+}
+
+/// How many times `line` reads the identifier `var`: whole-word occurrences, less those
+/// naming an argument (`var=`, not `var==`).
+fn word_reads(line: &str, var: &str) -> usize {
+    let b = line.as_bytes();
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    line.match_indices(var)
+        .filter(|&(i, _)| {
+            let j = i + var.len();
+            let rest = line[j..].trim_start();
+            (i == 0 || !is_ident(b[i - 1]))
+                && b.get(j).is_none_or(|&c| !is_ident(c))
+                && !(rest.starts_with('=') && !rest.starts_with("=="))
+        })
+        .count()
 }
 
 /// Built-in absorption input-rate functions recognised in `[odes]` RHS lines
@@ -26882,7 +27112,9 @@ pub(crate) const PKTIME_SYNTH_PREFIX: &str = "__ferx_pktime_";
 /// ([`PKTIME_SYNTH_PREFIX`]). User-facing per-subject output skips these so the synthetic
 /// parameters never surface as sdtab / fit-output columns.
 pub(crate) fn is_synthetic_readout_param(name: &str) -> bool {
-    name.starts_with(READOUT_SYNTH_PREFIX) || name.starts_with(PKTIME_SYNTH_PREFIX)
+    name.starts_with(READOUT_SYNTH_PREFIX)
+        || name.starts_with(PKTIME_SYNTH_PREFIX)
+        || name.starts_with(ROUTE_LAG_SYNTH_PREFIX)
 }
 
 /// A θ/η reference desugared out of a Form-C readout into a synthetic individual

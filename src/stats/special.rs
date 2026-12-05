@@ -1071,6 +1071,325 @@ pub(crate) fn gamma_pq_partial_taylor(a: f64, x: f64, upper: bool, i: u8, j: u8)
     }
 }
 
+/// The two-argument special functions a recording type (#2786) records as one primitive each,
+/// with their local derivatives from [`Self::partial`]: what a recorded `GammaPq` instruction
+/// evaluates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Bivariate {
+    /// The regularized lower incomplete gamma `P(a, x)` ([`regularized_gamma_p`]).
+    GammaP = 0,
+    /// Its complement `Q(a, x)` ([`regularized_gamma_q`]).
+    GammaQ = 1,
+    /// The transit flip-flop series `S(a, y)` ([`PkNum::transit_series`], #3258).
+    TransitSeries = 2,
+}
+
+impl Bivariate {
+    /// `P` or `Q`.
+    pub(crate) fn gamma(upper: bool) -> Self {
+        if upper {
+            Self::GammaQ
+        } else {
+            Self::GammaP
+        }
+    }
+    /// The variant of [`Self::index`] (`GammaP` past the last).
+    pub(crate) const fn from_index(k: u8) -> Self {
+        match k {
+            1 => Self::GammaQ,
+            2 => Self::TransitSeries,
+            _ => Self::GammaP,
+        }
+    }
+    /// The variant's discriminant.
+    pub(crate) const fn index(self) -> u8 {
+        self as u8
+    }
+    /// The function at `(a, x)` on any number type (the body a recording type replaces).
+    pub(crate) fn value<T: PkNum>(self, a: T, x: T) -> T {
+        match self {
+            Self::GammaP => a.gamma_pq(x, false),
+            Self::GammaQ => a.gamma_pq(x, true),
+            Self::TransitSeries => a.transit_series(x),
+        }
+    }
+    /// `∂^(i+j) f / ∂aⁱ ∂xʲ` at `(a, x)` for `i + j ≤ 3`, `NaN` above.
+    pub(crate) fn partial(self, a: f64, x: f64, i: u8, j: u8) -> f64 {
+        match self {
+            Self::GammaP => gamma_pq_partial(a, x, false, i, j),
+            Self::GammaQ => gamma_pq_partial(a, x, true, i, j),
+            Self::TransitSeries => transit_series_partial(a, x, i, j),
+        }
+    }
+}
+
+/// Index of `∂^(i+j)/∂aⁱ∂yʲ` in a graded partials array `[1, a, y, a², ay, y², a³, a²y, ay², y³]`.
+const fn graded(i: u8, j: u8) -> usize {
+    let o = (i + j) as usize;
+    o * (o + 1) / 2 + j as usize
+}
+
+/// The transit flip-flop series (#3258)
+///
+/// ```text
+///   S(a, y) = ₁F₁(1; a+1; −y) = Σⱼ Poisson(j; y) · a/(a+j),
+/// ```
+///
+/// with which the unit-dose convolution of a `Gamma(a, KTR)` absorption density with a
+/// disposition exponential `e^{−kt}` is `s^a e^{−s} / Γ(a+1) · S(a, (k − KTR)t)`, `s = KTR·t`,
+/// for **every** `k` (`pk::analytical_absorption`). Defined for `a > 0` and every finite `y`.
+///
+/// On any number type but a recording one this lifts the `f64` partials of
+/// [`transit_series_partial`] onto the type by a Taylor polynomial in `(a − a₀, y − y₀)` of the
+/// type's jet order: its value is `S(a₀, y₀)` and its jets are the partials, exactly. A
+/// recording type records one primitive instead (the loop's length depends on the values). A
+/// nested dual over a recording type cannot read the value and fails the recording.
+pub(crate) fn transit_series_g<T: PkNum>(a: T, y: T) -> T {
+    use crate::sens::num::NonRecRead;
+    if T::RECORDS_BRANCHES {
+        // A nested dual over the recording type: no value to read, so the recording fails
+        // (finite differences for this subject) instead of baking one in.
+        return T::from_f64(a.value_read_refused());
+    }
+    let (a0, y0) = (a.plain(), y.plain());
+    // The partials go to third order; a jet type of a higher order would get zero jets past it.
+    debug_assert!(T::JET_ORDER <= 3, "transit_series lifts partials to third order only");
+    let ord = T::JET_ORDER.min(3);
+    let p = transit_series_partials(a0, y0, ord);
+    let c = |i: u8, j: u8| T::from_f64(p[graded(i, j)]);
+    let mut f = c(0, 0);
+    if ord == 0 {
+        return f;
+    }
+    // The increments' values are exactly zero, so the polynomial's value is `S(a₀, y₀)` and its
+    // jets through order `ord` are the partials.
+    let da = a - T::from_f64(a0);
+    let dy = y - T::from_f64(y0);
+    f = f + c(1, 0) * da + c(0, 1) * dy;
+    if ord >= 2 {
+        let two = T::from_f64(2.0);
+        f = f + T::from_f64(0.5)
+            * (c(2, 0) * da * da + two * c(1, 1) * da * dy + c(0, 2) * dy * dy);
+    }
+    if ord >= 3 {
+        let three = T::from_f64(3.0);
+        f = f + T::from_f64(1.0 / 6.0)
+            * (c(3, 0) * da * da * da
+                + three * c(2, 1) * da * da * dy
+                + three * c(1, 2) * da * dy * dy
+                + c(0, 3) * dy * dy * dy);
+    }
+    f
+}
+
+/// `∂^(i+j) S / ∂aⁱ ∂yʲ` of [`transit_series_g`] at `(a, y)` for `i + j ≤ 3`, `NaN` above: the
+/// recorded primitive's local derivatives.
+pub(crate) fn transit_series_partial(a: f64, y: f64, i: u8, j: u8) -> f64 {
+    if i + j > 3 {
+        return f64::NAN;
+    }
+    transit_series_partials(a, y, (i + j) as usize)[graded(i, j)]
+}
+
+/// The graded partials of `S` through order `ord`, `[S, Sₐ, S_y, Sₐₐ, Sₐ_y, S_yy, …]` (zero past
+/// `ord`). The last point's are kept per thread: a recorded program asks for several partials
+/// at one point in a row.
+fn transit_series_partials(a: f64, y: f64, ord: usize) -> [f64; 10] {
+    use std::cell::Cell;
+    thread_local! {
+        /// `(a, y)` bits, the order built plus one (`0`: none) and the partials.
+        static LAST: Cell<(u64, u64, usize, [f64; 10])> = const { Cell::new((0, 0, 0, [0.0; 10])) };
+    }
+    let (ka, ky) = (a.to_bits(), y.to_bits());
+    let (la, ly, lord, d) = LAST.get();
+    if la == ka && ly == ky && lord > ord {
+        return d;
+    }
+    let d = if !(a > 0.0 && a.is_finite() && y.is_finite()) {
+        [f64::NAN; 10]
+    } else if y >= 0.0 {
+        (y >= TRANSIT_ASYMPTOTIC_Y + a)
+            .then(|| transit_series_asymptotic(a, y, ord))
+            .flatten()
+            .unwrap_or_else(|| transit_series_poisson(a, y, ord))
+    } else {
+        transit_series_kummer(a, -y, ord)
+    };
+    LAST.set((ka, ky, ord + 1, d));
+    d
+}
+
+/// `[1, L₁, L₁² + L₂, L₁³ + 3L₁L₂ + L₃]`: the `a`-derivatives of `g = e^{ln g}` divided by `g`,
+/// from the derivatives `L₁, L₂, L₃` of `ln g`.
+fn log_derivative_polys(l1: f64, l2: f64, l3: f64) -> [f64; 4] {
+    [1.0, l1, l1 * l1 + l2, l1 * l1 * l1 + 3.0 * l1 * l2 + l3]
+}
+
+/// Relative size below which a term no longer changes a sum: the series stop when every
+/// derivative order's term is below this times its sum.
+const SERIES_EPS: f64 = 1e-17;
+
+/// [`transit_series_partials`] for `y ≥ 0`: the Poisson form. A `y`-derivative is a forward
+/// difference in `j` (`∂_y Σ wⱼ cⱼ = Σ wⱼ (cⱼ₊₁ − cⱼ)`, `wⱼ = Poisson(j; y)`), and the `m`-th
+/// difference of `cⱼ = a/(a+j)` is `(−1)ᵐ m! a / ∏ᵢ₌₀ᵐ (a+j+i)`: one sign for every `j`, so no
+/// sum cancels (the recursion in `S(a+1, y)` loses up to 1e-9 at `y = 1270`, plan amendment
+/// row 2). The `a`-derivatives of each term come from those of its logarithm. Summed outward
+/// from the Poisson mode with the weights carried multiplicatively, so the count is `O(√y)`
+/// and `e^{−y}` never underflows on its own.
+fn transit_series_poisson(a: f64, y: f64, ord: usize) -> [f64; 10] {
+    #[cfg(test)]
+    TRANSIT_POISSON_SUMS.with(|c| c.set(c.get() + 1));
+    let mut acc = [0.0; 10];
+    let mode = y.floor();
+    let ln_w_mode = if mode == 0.0 { -y } else { -y + mode * y.ln() - ln_gamma(mode + 1.0) };
+    let w_mode = ln_w_mode.exp();
+    // Adds term `j` with weight `w`; returns its largest size relative to its order's sum.
+    let mut add = |j: f64, w: f64| -> f64 {
+        let mut worst: f64 = 0.0;
+        // `∏ (a+j+i)` and the power sums of `1/(a+j+i)` over `i = 0..=m`, grown with `m`.
+        let (mut prod, mut h1, mut h2, mut h3) = (1.0, 0.0, 0.0, 0.0);
+        let mut fact = 1.0;
+        for m in 0..=ord {
+            let r = 1.0 / (a + j + m as f64);
+            prod /= a + j + m as f64;
+            h1 += r;
+            h2 += r * r;
+            h3 += r * r * r;
+            if m > 0 {
+                fact *= -(m as f64);
+            }
+            let g = fact * a * prod;
+            let (ra, ra2) = (1.0 / a, 1.0 / (a * a));
+            let polys = log_derivative_polys(ra - h1, h2 - ra2, 2.0 * ra2 * ra - 2.0 * h3);
+            for (p, poly) in polys.iter().enumerate().take(ord - m + 1) {
+                acc[graded(p as u8, m as u8)] += w * g * poly;
+            }
+            let rel = (w * g).abs() / acc[graded(0, m as u8)].abs();
+            worst = worst.max(rel); // nan-ok: `acc` holds a positive weight times `g ≠ 0`
+        }
+        worst
+    };
+    add(mode, w_mode);
+    // Upward from the mode, past `y + 3` and until no order changes.
+    let (mut j, mut w) = (mode, w_mode);
+    for _ in 0..1_000_000 {
+        w *= y / (j + 1.0);
+        j += 1.0;
+        if add(j, w) < SERIES_EPS && j > y + 3.0 {
+            break;
+        }
+    }
+    // Downward to `j = 0`, or until no order changes below `y − 3`.
+    let (mut j, mut w) = (mode, w_mode);
+    while j > 0.0 {
+        w *= j / y;
+        j -= 1.0;
+        if add(j, w) < SERIES_EPS && j < y - 3.0 {
+            break;
+        }
+    }
+    acc
+}
+
+// Test hook: how often the Poisson sum ran, per thread (the large-`y` expansion's routing test).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TRANSIT_POISSON_SUMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `y − a` from which [`transit_series_partials`] takes the large-`y` expansion: its neglected
+/// term is `Γ(a)·e^{−y}·y^{1−a}` relative to `S`, and the smallest term of the `a`-derivative series
+/// (which diverge, unlike the value's for integer `a`) is `~e^{−y}·y^{3/2}`: both below 1e-18 there
+/// (at `y = 41` the latter is 1e-15, above the 1e-17 stop, so the expansion declines). The
+/// Poisson sum it replaces needs `O(√y)` terms (thousands at the `y ~ 1e4` an inner screen's
+/// extreme η reaches).
+const TRANSIT_ASYMPTOTIC_Y: f64 = 50.0;
+
+/// [`transit_series_partials`] for large `y`: the asymptotic expansion
+/// `S ~ Σₛ a·(1−a)ₛ·y^{−s−1}` (Kummer's `M(1, a+1, −y)`, DLMF 13.7.2, whose second, `e^{−y}`
+/// series is below `e^{−50}` relative from `y ≥ 50 + a`). For integer `a` the value's series
+/// terminates. Each coefficient `a·(1−a)ₛ` is carried as a Taylor polynomial in `a` to third
+/// order — the product's zero factor at integer `a` has nonzero `a`-derivatives, which a
+/// logarithmic derivative would lose — and `y^{−s−1}` is differentiated exactly. `None` when
+/// the terms are not negligible within 400 (a diverging tail; the caller sums the Poisson form).
+fn transit_series_asymptotic(a: f64, y: f64, ord: usize) -> Option<[f64; 10]> {
+    const FACT: [f64; 4] = [1.0, 1.0, 2.0, 6.0];
+    let mut acc = [0.0; 10];
+    // `a·(1−a)ₛ` as `Σₖ p[k]·δaᵏ`, starting from `a = a₀ + δa`.
+    let mut p = [a, 1.0, 0.0, 0.0];
+    // `y^{−s−1}`.
+    let mut ypow = 1.0 / y;
+    for s in 0..400_usize {
+        let sf = s as f64;
+        // `(−1)ᵐ (s+1)…(s+m) · y^{−s−1−m}`, grown with `m`.
+        let (mut dy, mut worst) = (ypow, 0.0_f64);
+        for m in 0..=ord {
+            if m > 0 {
+                dy *= -(sf + m as f64) / y;
+            }
+            for i in 0..=ord - m {
+                let term = FACT[i] * p[i] * dy;
+                acc[graded(i as u8, m as u8)] += term;
+                // Against the value-order sum of the same `y`-order: a partial in `a` can be
+                // zero (at integer `a`) where its terms are not.
+                worst = worst.max(term.abs() / acc[graded(0, m as u8)].abs()); // nan-ok: positive sum
+            }
+        }
+        if worst < SERIES_EPS {
+            return Some(acc);
+        }
+        let u = 1.0 - a + sf;
+        for k in (1..4).rev() {
+            p[k] = p[k] * u - p[k - 1];
+        }
+        p[0] *= u;
+        ypow /= y;
+    }
+    None
+}
+
+/// [`transit_series_partials`] for `y = −z < 0`: the Kummer series
+/// `S = ₁F₁(1; a+1; z) = Σₙ Tₙ zⁿ`, `Tₙ = 1/∏ᵢ₌₁ⁿ (a+i)`, whose every term is positive (the
+/// Poisson form alternates there). `∂_y = −∂_z`, and `∂_zᵐ S = Σ_{n≥m} Tₙ · n!/(n−m)! · z^{n−m}`;
+/// the `a`-derivatives of `Tₙ` come from its logarithm, `−Σ ln(a+i)`. Reached only inside the
+/// seam band below `KTR` (`pk::analytical_absorption`), where `z ≤ δ·KTR·t`.
+fn transit_series_kummer(a: f64, z: f64, ord: usize) -> [f64; 10] {
+    let mut acc = [0.0; 10];
+    // `q[m] = Tₙ z^{n−m}` once `n ≥ m`.
+    let mut q = [0.0; 4];
+    let (mut t, mut h1, mut h2, mut h3) = (1.0, 0.0, 0.0, 0.0);
+    for n in 0..1_000_000_usize {
+        let nf = n as f64;
+        if n > 0 {
+            let r = 1.0 / (a + nf);
+            t *= r;
+            h1 += r;
+            h2 += r * r;
+            h3 += r * r * r;
+        }
+        let polys = log_derivative_polys(-h1, h2, -2.0 * h3);
+        let mut worst: f64 = 0.0;
+        // `n!/(n−m)!`, grown with `m`.
+        let mut falling = 1.0;
+        for m in 0..=ord.min(n) {
+            if m > 0 {
+                falling *= nf - (m - 1) as f64;
+            }
+            q[m] = if n == m { t } else { q[m] * z / (a + nf) };
+            let sign = if m % 2 == 0 { 1.0 } else { -1.0 };
+            let term = sign * q[m] * falling;
+            for (p, poly) in polys.iter().enumerate().take(ord - m + 1) {
+                acc[graded(p as u8, m as u8)] += term * poly;
+            }
+            worst = worst.max(term.abs() / acc[graded(0, m as u8)].abs()); // nan-ok: a positive sum
+        }
+        if n >= ord && nf > z + 3.0 && worst < SERIES_EPS {
+            break;
+        }
+    }
+    acc
+}
+
 /// Largest ν for which [`chi_squared_inv_cdf`] is validated (see its docs).
 pub(crate) const CHI_SQ_INV_MAX_NU: f64 = 1000.0;
 
@@ -2552,4 +2871,81 @@ mod tests {
         assert_eq!(gamma_pq_partial(2.0, -1.0, false, 1, 1), 0.0);
         assert_eq!(gamma_pq_partial(2.0, 1.0, false, 4, 0).is_nan(), true);
     }
+
+    /// T3 (#3258): every partial of the transit series through order 3 is the central finite
+    /// difference of the partial one order below, on both series forms (`y < 0` Kummer,
+    /// `y ≥ 0` Poisson, and across `y = 0` where they meet), at `n` on its floor
+    /// (`a = 1 + 1e-10`) and at `y` up to 1270. Dies on a wrong sign in a `y`-difference, a
+    /// wrong `a`-derivative of a term's logarithm, or a lost term of either form.
+    #[test]
+    fn transit_series_partials_are_the_finite_differences_of_the_order_below() {
+        const ALL: [(u8, u8); 9] =
+            [(1, 0), (0, 1), (2, 0), (1, 1), (0, 2), (3, 0), (2, 1), (1, 2), (0, 3)];
+        let mut worst = 0.0_f64;
+        for &a in &[1.0 + 1e-10, 1.0, 4.3, 5.0, 21.0] {
+            for &y in
+                &[-5.0, -0.5, -1e-6, 0.0, 1e-6, 0.3, 5.0, 51.0, 54.3, 55.0, 71.0, 83.0, 1270.0, 1e4]
+            {
+                let s = transit_series_partial(a, y, 0, 0);
+                assert!(s > 0.0 && s.is_finite(), "S({a}, {y}) = {s}");
+                let (ha, hy) = (1e-4 * a, 1e-4 * (1.0 + f64::abs(y)));
+                for (i, j) in ALL {
+                    let got = transit_series_partial(a, y, i, j);
+                    let fd = if i > 0 {
+                        let f = |a: f64| transit_series_partial(a, y, i - 1, j);
+                        (f(a + ha) - f(a - ha)) / (2.0 * ha)
+                    } else {
+                        let f = |y: f64| transit_series_partial(a, y, i, j - 1);
+                        (f(y + hy) - f(y - hy)) / (2.0 * hy)
+                    };
+                    assert!(got.is_finite() && fd.is_finite(), "a={a} y={y} ({i},{j})");
+                    // Relative to the partial, with a floor at the size a lower-order partial's
+                    // rounding gives the difference (`ε·S/h`).
+                    let e = (got - fd).abs() / (got.abs() + 1e-11 * s / ha.min(hy));
+                    worst = worst.max(e); // nan-ok: both asserted finite above
+                    assert!(
+                        e <= TRANSIT_SERIES_FD_TOL,
+                        "a={a} y={y} ({i},{j}): {got:e} vs FD {fd:e} (scaled {e:.2e})"
+                    );
+                }
+            }
+        }
+        eprintln!("transit_series partials vs FD: worst scaled gap {worst:.2e}");
+        assert!(transit_series_partial(2.0, 1.0, 4, 0).is_nan());
+        assert!(transit_series_partial(0.0, 1.0, 0, 0).is_nan(), "a ≤ 0 is outside the domain");
+    }
+
+    /// G6 (#3258): from `y = 50 + a` up the series is the large-`y` expansion, never the Poisson
+    /// sum, whose `O(√y)` terms made one Laplace evaluation slower than the ODE twin it replaced
+    /// (thousands of terms per call at the `y ~ 1e4` an inner screen's extreme η reaches). Below
+    /// the seam the Poisson sum serves. The two agree at the seam (both sides of it are in the
+    /// FD test's grid). Dies when the expansion is dropped or never converges.
+    #[test]
+    fn large_y_takes_the_expansion_not_the_poisson_sum() {
+        for &a in &[1.0, 1.0 + 1e-10, 4.3, 5.0, 21.0] {
+            for (y, expansion) in [(49.9 + a, false), (50.0 + a, true), (1e4, true), (1e9, true)] {
+                let before = TRANSIT_POISSON_SUMS.with(|c| c.get());
+                // A distinct order each time, so the per-point cache cannot answer.
+                let s = transit_series_partial(a, y, 1, 2);
+                let sums = TRANSIT_POISSON_SUMS.with(|c| c.get()) - before;
+                assert!(s.is_finite(), "a {a} y {y}: {s}");
+                assert_eq!(sums == 0, expansion, "a {a} y {y}: {sums} Poisson sums");
+            }
+        }
+        // Against the Poisson sum just past the seam, all ten partials.
+        for &a in &[1.0, 4.3, 5.0, 21.0] {
+            let y = 50.0 + a + 1.0;
+            let asym = transit_series_asymptotic(a, y, 3).expect("converges past the seam");
+            let pois = transit_series_poisson(a, y, 3);
+            for k in 0..10 {
+                let e = (asym[k] - pois[k]).abs() / (pois[k].abs() + 1e-15 * pois[0]);
+                assert!(e < 1e-11, "a {a} partial {k}: {} vs {} ({e:.1e})", asym[k], pois[k]);
+            }
+        }
+    }
+
+    /// [`transit_series_partials_are_the_finite_differences_of_the_order_below`]'s bound:
+    /// measured worst 5.6e-6 (macOS arm64), the central difference's own error at
+    /// `h = 1e-4`. 2e-5 leaves ~4× headroom; the defects it guards are off by order one.
+    const TRANSIT_SERIES_FD_TOL: f64 = 2e-5;
 }

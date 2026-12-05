@@ -13,7 +13,7 @@ fn l2() -> Layout {
 
 /// Record `f` over 2 η, build its plan, run it at `l2` at `eta`: each output's 6 lanes.
 fn run2(f: impl Fn(&[Tr]) -> Vec<Tr>, record_at: [f64; 2], eta: [f64; 2]) -> Vec<[f64; 6]> {
-    begin();
+    let _rec = begin();
     let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, record_at[k])).collect();
     let y = f(&et);
     let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
@@ -234,7 +234,7 @@ fn a_recorded_matrix_exponential_squares_as_often_as_the_values_ask() {
 /// η-gradient each reverse returns, which must be the forward's first-order lanes (a call's
 /// sub-plans reverse inside the outer reverse — re-entrant).
 fn rev_grads(f: impl Fn(&[Tr]) -> Vec<Tr>, record_at: [f64; 2], eta: [f64; 2]) -> Vec<[f64; 2]> {
-    begin();
+    let _rec = begin();
     let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, record_at[k])).collect();
     let y = f(&et);
     let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
@@ -329,7 +329,7 @@ fn every_call_kind_reverses_exactly_from_second_order_lanes() {
     // `∂²` lane of the pair `(k, m)`, `k ≥ m`: payload order 00, 10, 11.
     let h = |k: usize, m: usize| 3 + k * (k + 1) / 2 + m;
     for (name, f) in CASES {
-        begin();
+        let _rec = begin();
         let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.3, 0.2][k])).collect();
         let y = f(&et);
         let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
@@ -464,7 +464,7 @@ fn a_recording_over_70_eta_plans_and_has_its_first_order_gradient() {
     let l1 = Layout { n: N as u16, m: 0, th: false, wide: false, tan: 0 };
     let eta: Vec<f64> = (0..N).map(|k| 0.1 + 0.01 * k as f64).collect();
     let c: Vec<f64> = (0..N).map(|k| 1.0 + 0.1 * k as f64).collect();
-    begin();
+    let _rec = begin();
     let et: Vec<Tr> = (0..N).map(|k| Tr::eta(k, eta[k])).collect();
     let mut sum = Tr::k(0.0);
     let mut prod = Tr::k(1.0);
@@ -508,7 +508,7 @@ fn dir_mask_ops_match_the_single_word_algebra_and_spill_past_it() {
 
 /// A plan over 2 η (`η₀²`), for the variant-list tests.
 fn square_plan() -> Entry {
-    begin();
+    let _rec = begin();
     let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, 1.0)).collect();
     let rec = end(Some(vec![(et[0] * et[0]).reg()])).expect("records");
     Arc::new(rec.plan(l2(), 2, 0).expect("plans"))
@@ -518,7 +518,7 @@ fn square_plan() -> Entry {
 /// decided in the first, and the point on the other side of it runs that chunk alone.
 #[test]
 fn a_failed_guard_stops_the_forward_at_its_chunk() {
-    begin();
+    let _rec = begin();
     let e: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [2.0, 1.0][k])).collect();
     let a = e[0] * e[0];
     assert!(a.br_cmp_c(crate::sens::num::BranchCmp::Gt, 1.0));
@@ -718,7 +718,7 @@ fn an_interpolated_sample_reverses_like_the_forward_tangent() {
     let l = l1.lanes();
     for method in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P] {
         let f = case_ode_interp(method);
-        begin();
+        let _rec = begin();
         let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
         let y = f(&et);
         let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
@@ -1246,7 +1246,7 @@ fn a_recorded_vm_sqrt_holds_at_a_non_positive_argument() {
 /// call (so the tail of a plan's layouts never goes missing).
 #[test]
 fn resolved_kernels_are_shared_per_key_and_serve_past_the_slots() {
-    begin();
+    let _rec = begin();
     let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, 0.3)).collect();
     let y = vec![et[0] * et[1] + et[0]];
     let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
@@ -1633,35 +1633,35 @@ fn a_failure_at_an_overflowed_point_is_repelled_and_a_finite_one_keeps_its_scope
     let overflow = || Tr::eta(0, 800.0).exp();
     let fine = || Tr::eta(0, 1.0).exp();
     // A bailing predictor.
-    begin();
+    let _rec = begin();
     let x = overflow();
     assert!(!x.recorded().is_finite());
     assert_eq!(end(None).err().expect("fails").1, FailScope::Repelled);
-    begin();
+    let _rec = begin();
     let _ = fine();
     assert_eq!(end(None).err().expect("fails").1, FailScope::Subject);
     // A record-time run that failed.
-    begin();
+    let _rec = begin();
     let _ = overflow();
     fail_here("run");
     assert_eq!(end(Some(vec![])).err().expect("fails").1, FailScope::Repelled);
-    begin();
+    let _rec = begin();
     let _ = fine();
     fail_here("run");
     assert_eq!(end(Some(vec![])).err().expect("fails").1, FailScope::Point);
     // The model's own failure is not the point's, overflowed or not.
-    begin();
+    let _rec = begin();
     let _ = overflow();
     fail("unsupported".into());
     assert_eq!(end(Some(vec![])).err().expect("fails").1, FailScope::Model);
     // A recording that succeeds says whether its values were all finite: the guard NaN of
     // `inf - inf` is one even where every output is finite.
-    begin();
+    let _rec = begin();
     let (big, one) = (overflow(), fine());
     let nan = big - big;
     let rec = end(Some(vec![one.reg(), nan.reg()])).expect("records");
     assert!(!rec.finite());
-    begin();
+    let _rec = begin();
     let one = fine();
     let rec = end(Some(vec![one.reg()])).expect("records");
     assert!(rec.finite());
@@ -1791,7 +1791,7 @@ fn an_unstable_family_releases_its_templates() {
 /// `code` but not `n_regs` -> the registers differ.
 #[test]
 fn restoring_a_recording_undoes_everything_recorded_since() {
-    begin();
+    let _rec = begin();
     let x = Tr::eta(0, 0.7);
     let y = x * Tr::k(2.5);
     let snap = rec(|r| r.snapshot());
@@ -1836,7 +1836,7 @@ fn restoring_a_recording_undoes_everything_recorded_since() {
 /// skip the restore -> the guard on the placeholder state stays and `guard` is `Some`.
 #[test]
 fn a_right_hand_side_not_affine_in_the_state_declines_without_a_trace() {
-    begin();
+    let _rec = begin();
     // `f = −u²` with a branch on the state: not affine, and the branch would guard the variable.
     let rhs = |u: &[Tr], _p: &[Tr], _t: Tr, f: &mut [Tr]| {
         Tr::guard_cmp(u[0], ir::Cc::Gt, Tr::k(0.5));
@@ -1849,7 +1849,7 @@ fn a_right_hand_side_not_affine_in_the_state_declines_without_a_trace() {
     let ok = end(Some(vec![])).expect("the recording ends Ok");
     assert!(ok.guard.is_none());
     // The control side: an affine right-hand side is served.
-    begin();
+    let _rec = begin();
     let aff = |u: &[Tr], _p: &[Tr], _t: Tr, f: &mut [Tr]| f[0] = -(Tr::k(0.3) * u[0]);
     let (mut a, mut b) = (vec![Tr::k(0.0)], vec![Tr::k(0.0)]);
     assert!(affine_parts(&aff, &[], 0.0, &mut a, &mut b));
@@ -1888,7 +1888,7 @@ fn a_non_affine_system_on_the_linear_method_is_integrated_by_the_plan() {
         .u[0]
     }
     let at = [0.3, 0.2];
-    begin();
+    let _rec = begin();
     let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, at[k])).collect();
     let y = solve(et[0], et[1]);
     let rec = end(Some(vec![y.reg()])).expect("records: the path is declined, not failed");
@@ -1928,7 +1928,7 @@ fn a_non_affine_system_on_the_linear_method_is_integrated_by_the_plan() {
 fn the_tangent_of_tetragamma_is_pentagamma() {
     use crate::stats::special::{pentagamma, tetragamma};
     let record_at = 1.7;
-    begin();
+    let _rec = begin();
     let u0 = Tr::eta(0, record_at);
     let rhs = |u: &[Tr], _p: &[Tr], _t: Tr, f: &mut [Tr]| f[0] = u[0].tetragamma();
     let (mut f, mut jac, mut ft) = (vec![Tr::k(0.0)], vec![Tr::k(0.0)], vec![Tr::k(0.0)]);
@@ -1974,7 +1974,7 @@ fn only_a_recording_with_a_segment_rule_or_a_plain_type_reaches_the_ode_driver()
 #[test]
 fn a_steady_state_call_the_recording_cannot_take_fails_the_recording() {
     use crate::sens::num::RecHooks;
-    begin();
+    let _rec = begin();
     let declines: &dyn Fn(&[Tr]) -> Option<Vec<Tr>> = &|_| None;
     let out = <Tr as RecHooks>::ss_fixed_point(1, &[], &[0.0], &[declines], Box::new(|_| None));
     assert!(matches!(out, Some(None)), "the call is not taken");
@@ -2069,7 +2069,7 @@ fn every_call_kind_sweeps_forward_over_reverse_as_a_reverse_per_direction() {
     let lt = Layout { tan: K as u8, ..l1 };
     let (lb, l) = (l1.lanes(), lt.lanes());
     for (name, f) in CASES {
-        begin();
+        let _rec = begin();
         let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.3, 0.2][k])).collect();
         let y = f(&et);
         let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
@@ -2322,18 +2322,18 @@ fn an_overflowing_matrix_or_repeat_call_is_repelled_and_its_controls_keep_their_
     use crate::sens::num::RecHooks;
     let square = |v: &[Tr]| <Tr as RecHooks>::mat_mul(v, v, 1).flatten().expect("records");
     let repeat = |x: f64, count: f64| {
-        begin();
+        let _rec = begin();
         let (x0, n) = (Tr::eta(0, x), Tr::eta(1, count));
         let out = <Tr as RecHooks>::repeat(&[x0], n, &square);
         assert_eq!(matches!(out, Some(Some(_))), x.abs() < 1e50 && count <= 64.0);
         end(Some(vec![]))
     };
     // The product: finite records, an overflow is repelled.
-    begin();
+    let _rec = begin();
     let x = Tr::eta(0, 2.0);
     assert!(<Tr as RecHooks>::mat_mul(&[x], &[x], 1).flatten().is_some());
     assert!(end(Some(vec![])).is_ok(), "a finite product records");
-    begin();
+    let _rec = begin();
     let x = Tr::eta(0, 1e200);
     assert!(<Tr as RecHooks>::mat_mul(&[x], &[x], 1).flatten().is_none());
     assert_eq!(end(Some(vec![])).err().expect("fails").1, FailScope::Repelled);
@@ -2350,11 +2350,11 @@ fn an_overflowing_matrix_or_repeat_call_is_repelled_and_its_controls_keep_their_
         let q = v[0] - Tr::k(1.0);
         <Tr as RecHooks>::mat_solve(&[q], &[q * q], 1).flatten().expect("records")
     };
-    begin();
+    let _rec = begin();
     let out = <Tr as RecHooks>::repeat(&[Tr::eta(0, 3.0)], Tr::eta(1, 3.0), &solve_body);
     assert!(matches!(out, Some(None)), "the third iterate is singular");
     assert_eq!(end(Some(vec![])).err().expect("fails").1, FailScope::Point);
-    begin();
+    let _rec = begin();
     let out = <Tr as RecHooks>::repeat(&[Tr::eta(0, 3.0)], Tr::eta(1, 2.0), &solve_body);
     assert!(matches!(out, Some(Some(_))), "two iterates are regular");
     assert!(end(Some(vec![])).is_ok());
@@ -2368,7 +2368,7 @@ fn an_overflowing_matrix_or_repeat_call_is_repelled_and_its_controls_keep_their_
 /// kernel (or program) named in the message keeps its slack.
 #[test]
 fn a_plans_kernels_keep_only_what_runs_them() {
-    begin();
+    let _rec = begin();
     let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, 0.3)).collect();
     let y = (et[0] * et[1]).exp() + et[0] * et[0];
     let rec = end(Some(vec![y.reg()])).expect("records");
@@ -2409,7 +2409,7 @@ fn a_plans_kernels_keep_only_what_runs_them() {
 /// forms — reports the guard as its result, and holds no run log or buffer afterwards.
 #[test]
 fn an_unkept_forward_writes_what_the_kept_one_does() {
-    begin();
+    let _rec = begin();
     let th: Vec<Tr> = (0..2).map(|j| Tr::theta(j, [2.0, 1.5][j])).collect();
     let a = th[0] * th[0];
     assert!(a.br_cmp_c(crate::sens::num::BranchCmp::Gt, 1.0));
@@ -2456,7 +2456,7 @@ fn blocked_cholesky_records_linear_in_the_rows() {
     use crate::sens::focei_kernel::{chol, chol_blocks, chol_solve, chol_solve_blocks};
     use crate::stats::residual_error::RBlocks;
     let count = |n: usize, blocked: bool| -> usize {
-        begin();
+        let _rec = begin();
         let x = Tr::eta(0, 0.3);
         let group: Vec<usize> = (0..n).map(|j| j / 2).collect();
         let a: Vec<Vec<Tr>> = (0..n)
@@ -2576,7 +2576,9 @@ fn a_phase_boundary_releases_only_the_running_fits_plans_and_keeps_its_bad_marks
 /// A phase boundary frees every pool worker's thread-local buffers, not only the calling
 /// thread's (#3077): each keeps the largest a pass ever needed. Mutations: release only the
 /// calling thread (drop the `rayon::broadcast`) -> the other worker still holds its buffers;
-/// leave one pool out of `ode_loop::release_thread_buffers` (`IDX`) -> its table stays.
+/// leave one pool out of `ode_loop::release_thread_buffers` (`IDX`) -> its table stays; leave
+/// `matrix::release_thread_tables` out -> each worker keeps its matrix calls' lane tables
+/// (#3003).
 #[test]
 fn a_phase_boundary_frees_every_workers_pooled_buffers() {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("a pool");
@@ -2586,6 +2588,7 @@ fn a_phase_boundary_frees_every_workers_pooled_buffers() {
         POOL.with(|p| p.borrow().len())
             + LAST.with(|l| usize::from(l.borrow().is_some()))
             + super::ode_loop::pooled_buffers()
+            + super::matrix::cached_tables()
     };
     let counts = pool.install(|| {
         let guard = register(&m, &subs);
@@ -2598,6 +2601,7 @@ fn a_phase_boundary_frees_every_workers_pooled_buffers() {
             super::in_fit(fit, || assert!(matches!(lookup(&key), Lookup::Found(_))));
             super::ode_loop::Log::default().give();
             super::ode_loop::pool_an_offset_table();
+            super::matrix::cache_tables(Layout { n: 3, m: 0, th: false, wide: false, tan: 0 });
         });
         let before = rayon::broadcast(|_| pooled());
         release_fit_plans();
@@ -2605,7 +2609,7 @@ fn a_phase_boundary_frees_every_workers_pooled_buffers() {
         drop(guard);
         (before, after)
     });
-    assert!(counts.0.iter().all(|&n| n >= 4), "fixture: each worker holds some: {:?}", counts.0);
+    assert!(counts.0.iter().all(|&n| n >= 5), "fixture: each worker holds some: {:?}", counts.0);
     assert_eq!(counts.1, vec![0, 0], "each worker's are freed");
     drop(m);
 }
@@ -2678,7 +2682,7 @@ fn a_checkpointed_ode_log_reverses_bit_for_bit_like_the_full_log() {
     use ode_loop::{REPLAYED, REPLAY_FROM_FULL};
     for method in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P] {
         let f = case_ode_interp(method);
-        begin();
+        let _rec = begin();
         let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
         let y = f(&et);
         let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
@@ -2736,6 +2740,7 @@ fn a_tighter_ode_scope_leaves_its_pools_workers_empty() {
         POOL.with(|p| p.borrow().len())
             + LAST.with(|l| usize::from(l.borrow().is_some()))
             + super::ode_loop::pooled_buffers()
+            + super::matrix::cached_tables()
     };
     let guard = register(&m, &subs);
     let fit = guard.fit;
@@ -2748,6 +2753,7 @@ fn a_tighter_ode_scope_leaves_its_pools_workers_empty() {
             super::in_fit(fit, || assert!(matches!(lookup(&key), Lookup::Found(_))));
             super::ode_loop::Log::default().give();
             super::ode_loop::pool_an_offset_table();
+            super::matrix::cache_tables(Layout { n: 3, m: 0, th: false, wide: false, tan: 0 });
         });
         let filled = rayon::broadcast(|_| pooled());
         (filled, std::thread::current().id())
@@ -2798,4 +2804,175 @@ fn a_recorded_jacobian_of_a_power_at_a_zero_base_is_the_duals_slope() {
             close(out[0][2], slope, &format!("dJ/dp, {what}"));
         }
     }
+}
+
+/// #3356: the open recording's direction masks, extended at each read ([`Rec::masks`]), are a
+/// fresh walk of the whole recording — after more code, with a loop call's arguments split
+/// across two reads, after a body's cut, and after a rollback that the next code regrows past.
+#[test]
+fn extended_masks_match_a_fresh_walk() {
+    let _rec = begin();
+    let fresh = || rec(|r| direction_masks(&r.code, r.n_regs as usize, &r.eta_regs, false));
+    let check = |what: &str| assert_eq!(*rec(|r| r.masks()), fresh(), "{what}");
+    let (e0, e1) = (Tr::eta(0, 1.5), Tr::eta(1, 2.5));
+    let a = e0 * e0;
+    check("the first read");
+    let b = a + e1;
+    check("more code");
+    // A loop call whose output depends on both arguments, read between them: the walk carries
+    // the call's accumulated inputs across the read.
+    rec(|r| r.code.push(Flat::LoopArg { a: a.reg() }));
+    check("between a call's arguments");
+    rec(|r| r.code.push(Flat::LoopArg { a: e1.reg() }));
+    rec(|r| r.code.push(Flat::Loop { id: 0 }));
+    let out = node(None, |d| Flat::LoopOut { d, k: 0 });
+    check("the call's output");
+    let both = DirMask::eta(0) | &DirMask::eta(1);
+    assert_eq!(rec(|r| r.masks())[out as usize], both);
+    // A body: read inside it, then cut out of the recording.
+    let start = rec(|r| r.code.len());
+    let _ = b * e1;
+    check("inside a body");
+    rec(|r| r.cut(start));
+    // A rollback past what the last read walked: the same number of instructions recorded
+    // again, on η 1 where the rolled-back one was on η 0 (a stale walk keeps η 0).
+    let before = rec(|r| r.snapshot());
+    let c = a * a;
+    assert_eq!(rec(|r| r.masks())[c.reg() as usize], DirMask::eta(0));
+    rec(|r| r.restore(before));
+    let d = e1 * e1;
+    assert_eq!(c.reg(), d.reg(), "the rollback reuses the register");
+    check("after a rollback");
+    assert_eq!(rec(|r| r.masks())[d.reg() as usize], DirMask::eta(1));
+    let _ = end(None);
+}
+
+/// A recording opened on a thread whose recording is still open — a job rayon steals while
+/// the recording worker waits in a nested `join` — records on its own, and the outer one then
+/// resumes as it was (#3116): its program, outputs and pending span hint are the ones the same
+/// recording makes with nothing nested inside it. That holds both when the nested job ends its
+/// recording and when it panics mid-recording (rayon catches a job's panic and re-raises it in
+/// the job's owner, not here), the case that let the outer recording write into the
+/// abandoned one: the `rhs_ir` lowering crash on a register never written.
+///
+/// Mutations: `begin` replacing the open recording (one slot, as before) -> the balanced case's
+/// outer `end` takes nothing and panics, and the panicking case's outer ends with the inner's
+/// code; `Open::drop` doing nothing -> the panicking case's outer ends with the inner's code
+/// and the thread is left recording.
+#[test]
+fn a_nested_recording_leaves_the_open_one_intact() {
+    // The outer recording, with `inner` run between its two halves.
+    let outer = |inner: &dyn Fn()| {
+        let _rec = begin();
+        let e = Tr::eta(0, 0.5);
+        let a = e.exp();
+        Tr::span_hint(a, e);
+        inner();
+        let span = Tr::take_span().map(|(t0, t1)| (t0.reg(), t1.reg()));
+        let y = a * e + Tr::from_f64(2.0);
+        (end(Some(vec![y.reg()])).expect("the outer records"), span, (a.reg(), e.reg()))
+    };
+    let (alone, span_alone, regs) = outer(&|| {});
+    assert_eq!(span_alone, Some(regs), "the span hint is taken back");
+    let ended = || {
+        let _rec = begin();
+        let x = Tr::eta(0, 1.5).ln() * Tr::from_f64(3.0);
+        let inner = end(Some(vec![x.reg()])).expect("the inner records");
+        assert_eq!(inner.outs.len(), 1);
+    };
+    let panicked = || {
+        let caught = std::panic::catch_unwind(|| {
+            let _rec = begin();
+            let x = Tr::eta(0, 1.5).ln() * Tr::from_f64(3.0);
+            Tr::span_hint(x, x);
+            panic!("a nested job fails mid-recording");
+        });
+        assert!(caught.is_err());
+    };
+    for (case, inner) in [("ended", &ended as &dyn Fn()), ("panicked", &panicked)] {
+        let (nested, span_nested, _) = outer(&|| {
+            inner();
+            assert!(recording_open(), "{case}: the outer recording is still open");
+        });
+        assert!(!recording_open(), "{case}: nothing is left recording");
+        assert_eq!(span_nested, span_alone, "{case}: the outer span hint survives");
+        assert_eq!((nested.n_regs, &nested.outs), (alone.n_regs, &alone.outs), "{case}");
+        assert_eq!(nested.code.len(), alone.code.len(), "{case}");
+        let same = nested.code.iter().zip(&alone.code).all(|(a, b)| a.same(b));
+        assert!(same, "{case}: the outer program");
+    }
+}
+
+/// `exp(A·24)` of the #3003 repro's generator in η: a parent into two metabolites and its own
+/// urine sink, each metabolite into its sink at one shared rate (6 states, Padé throughout).
+fn k_parent_metabolites(e: &[Tr]) -> Vec<Tr> {
+    let k = |c: f64| Tr::from_f64(c);
+    let (ka, kb, kr, ku) = (k(0.3) * e[0].exp(), k(0.5) * e[1].exp(), k(0.2), k(0.4));
+    let n = 6;
+    let mut a = vec![k(0.0); n * n];
+    // States: parent, m1, m2, u1, u0, u2; `a[r·n + c]` the rate from `c` into `r`.
+    a[0] = -(ka + kb + kr);
+    a[n] = ka;
+    a[n + 1] = -ku;
+    a[2 * n] = kb;
+    a[2 * n + 2] = -ku;
+    a[3 * n + 1] = ku;
+    a[4 * n] = kr;
+    a[5 * n + 2] = ku;
+    let a: Vec<Tr> = a.into_iter().map(|x| x * k(24.0)).collect();
+    let mut x = crate::ode::linear::Expm::<Tr>::new(n);
+    let slot = x.exp(&a).expect("exponentiates");
+    x.get(slot).to_vec()
+}
+
+/// The compiled plan of a sparse Padé runs a fraction of the dense kernels' multiply-adds, and
+/// builds its lane tables once per layout (#3003, which those two regressions made 3–10×
+/// slower per iteration). Counted, not timed. Measured on this fixture: forward and reverse
+/// together run 6,692 multiply-adds where the dense kernels ran 28,062 (23.8%; the bound is
+/// 50%). Swapping the dense loops back in runs all 28,062, and rebuilding the tables per call
+/// builds 478 on the second run.
+#[test]
+fn a_sparse_pade_plan_skips_the_dense_terms_and_reuses_its_tables() {
+    use super::matrix::{MAT_TERMS, TABLE_BUILDS};
+    let eta = [0.1, -0.2];
+    let run = || {
+        MAT_TERMS.with(|c| c.set((0, 0)));
+        let builds = TABLE_BUILDS.with(|c| c.get());
+        run2(k_parent_metabolites, eta, eta);
+        rev_grads(k_parent_metabolites, eta, eta);
+        (MAT_TERMS.with(|c| c.get()), TABLE_BUILDS.with(|c| c.get()) - builds)
+    };
+    let _ = run();
+    let ((terms, dense), builds) = run();
+    let ratio = terms as f64 / dense as f64;
+    eprintln!("sparse Padé: {terms} of {dense} dense multiply-adds ({:.1}%)", 100.0 * ratio);
+    assert!(dense > 0, "the products ran as matrix calls");
+    assert!(ratio < 0.5, "{terms} of {dense} dense multiply-adds ({:.1}%)", 100.0 * ratio);
+    assert_eq!(builds, 0, "a second run reuses the thread's lane tables");
+}
+
+/// #3431 r1 finding 2: a transit series and an interpreter division recorded over the same two
+/// registers are two nodes, and each plan output carries its own value and gradient lanes: the
+/// series the partials of `stats::special::transit_series_partial` (`a = 4 + η₀`, `y = η₁`),
+/// the division `a/y`. Dies when the series takes `T_GAMMA + 2` (`T_VMDIV`) again: the second
+/// output is hash-consed onto the first.
+#[test]
+fn a_transit_series_and_a_division_over_the_same_registers_are_two_nodes() {
+    use crate::stats::special::transit_series_partial;
+    let at = [0.3, 0.5];
+    let out = run2(
+        |e| {
+            let a = e[0] + Tr::k(4.0);
+            vec![a.transit_series(e[1]), Tr::vm_div(a, e[1])]
+        },
+        at,
+        at,
+    );
+    let (a, y) = (4.0 + at[0], at[1]);
+    for (c, (i, j)) in [(0, 0), (1, 0), (0, 1)].into_iter().enumerate() {
+        close(out[0][c], transit_series_partial(a, y, i, j), &format!("series lane {c}"));
+    }
+    close(out[1][0], a / y, "division value");
+    close(out[1][1], 1.0 / y, "division ∂/∂η₀");
+    close(out[1][2], -a / (y * y), "division ∂/∂η₁");
 }

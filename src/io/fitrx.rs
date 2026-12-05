@@ -646,6 +646,10 @@ struct SigmaWire {
     /// when unknown (a bundle written before #3236).
     #[serde(default)]
     log_scale: Vec<bool>,
+    /// Per-sigma: scaled per observation (`FitResult.sigma_magnitude`), or empty
+    /// when unknown (a bundle written before #3251).
+    #[serde(default)]
+    magnitude: Vec<bool>,
     /// Per-sigma SD-init flag (see `FitResult.sigma_init_as_sd`).
     init_as_sd: Vec<bool>,
     /// `block_sigma` correlations (#1100). Omitted for the common diagonal-sigma case.
@@ -911,6 +915,11 @@ struct IovWire {
     /// outermost first. Empty, and absent from the JSON, for every other model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     levels: Vec<LevelWire>,
+    /// The occasion label of each κ̂ in `ebes_kappa.csv`, per subject, parallel to its
+    /// rows (#3424): that file's `OCC` is the κ̂'s position, not its label. Absent from a
+    /// bundle written before #3424, which then reads as no labels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ebe_kappa_occasions: Vec<Vec<u32>>,
 }
 
 /// One level's entry in [`IovWire::levels`]: the shape of its `ebes_kappa_<LEVEL>.csv`.
@@ -1694,6 +1703,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
             fixed: r.sigma_fixed.clone(),
             types: r.sigma_types.iter().map(|t| sigma_type_to_str(*t).into()).collect(),
             log_scale: r.sigma_log_scale.clone(),
+            magnitude: r.sigma_magnitude.clone(),
             init_as_sd: r.sigma_init_as_sd.clone(),
             residual_correlations: r.residual_correlations.clone(),
             residual_correlation_fixed: r.residual_correlation_fixed.clone(),
@@ -1752,6 +1762,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
                     kappa_names: l.kappa_names.clone(),
                 })
                 .collect(),
+            ebe_kappa_occasions: r.ebe_kappa_occasions.clone(),
         }),
         bayes: r.bayes.clone(),
         importance_sampling: r.importance_sampling.clone(),
@@ -3468,12 +3479,14 @@ fn validate_parallel_lengths(w: &FitWire) -> Result<(), FitrxError> {
             n_sigma
         ));
     }
-    if !w.sigma.log_scale.is_empty() && w.sigma.log_scale.len() != n_sigma {
-        return bail(format!(
-            "sigma.log_scale ({}) does not match sigma.estimates ({})",
-            w.sigma.log_scale.len(),
-            n_sigma
-        ));
+    for (field, flags) in [("log_scale", &w.sigma.log_scale), ("magnitude", &w.sigma.magnitude)] {
+        if !flags.is_empty() && flags.len() != n_sigma {
+            return bail(format!(
+                "sigma.{field} ({}) does not match sigma.estimates ({})",
+                flags.len(),
+                n_sigma
+            ));
+        }
     }
     if w.sigma.init_as_sd.len() != n_sigma {
         return bail(format!(
@@ -3613,10 +3626,32 @@ fn validate_parallel_lengths(w: &FitWire) -> Result<(), FitrxError> {
     Ok(())
 }
 
+/// The bundled κ̂ labels (#3424) have the shape of the κ̂ they label: one list per subject,
+/// one label per κ̂. No labels at all is a bundle written before them.
+fn check_kappa_occasions(
+    labels: &[Vec<u32>], ebe_kappas: &[Vec<DVector<f64>>],
+) -> Result<(), FitrxError> {
+    if labels.is_empty() {
+        return Ok(());
+    }
+    let have: Vec<usize> = labels.iter().map(Vec::len).collect();
+    let want: Vec<usize> = ebe_kappas.iter().map(Vec::len).collect();
+    if have != want {
+        return Err(FitrxError::Corrupt(format!(
+            "iov.ebe_kappa_occasions has {have:?} labels per subject, but ebes_kappa.csv has \
+             {want:?} kappa rows"
+        )));
+    }
+    Ok(())
+}
+
 fn wire_to_fit_result(
     mut w: FitWire, subjects: Vec<SubjectResult>, ebe_kappas: Vec<Vec<DVector<f64>>>,
 ) -> Result<FitResult, FitrxError> {
     validate_parallel_lengths(&w)?;
+    let ebe_kappa_occasions =
+        w.iov.as_mut().map(|iov| std::mem::take(&mut iov.ebe_kappa_occasions)).unwrap_or_default();
+    check_kappa_occasions(&ebe_kappa_occasions, &ebe_kappas)?;
     let vi = w.vi.take().map(|v| v.into_result(&subjects)).transpose()?;
     let method = method_from_str(&w.method)?;
     let method_chain: Vec<EstimationMethod> =
@@ -3815,6 +3850,7 @@ fn wire_to_fit_result(
         shrinkage_kappa,
         shrinkage_kappa_by_occ,
         ebe_kappas,
+        ebe_kappa_occasions,
         kappa_levels,
         // Filled by `load_fit` from the `ebes_kappa_<LEVEL>.csv` entries.
         ebe_kappas_by_level: Vec::new(),
@@ -3865,6 +3901,7 @@ fn wire_to_fit_result(
         theta_lower: w.theta.lower.into_iter().map(|lo| lo.unwrap_or(f64::NEG_INFINITY)).collect(),
         sigma_types,
         sigma_log_scale: w.sigma.log_scale,
+        sigma_magnitude: w.sigma.magnitude,
         cov_eigenvalues: w.cov_eigenvalues,
         cov_condition_number: w.cov_condition_number,
         cov_fixed: w.cov_fixed,
@@ -5087,6 +5124,52 @@ mod tests {
         assert_eq!(loaded.fit.ebe_kappas[1].len(), 1);
     }
 
+    /// #3424 T8: the κ̂ labels round-trip, out of numeric order (label ≠ position); a
+    /// bundle without them (written before #3424, or by a fit without them) reads as none.
+    #[test]
+    fn kappa_occasion_labels_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = minimal_fit_result();
+        r.omega_iov = Some(DMatrix::from_row_slice(1, 1, &[0.05]));
+        r.kappa_names = vec!["kappa_CL".into()];
+        r.kappa_fixed = vec![false];
+        r.kappa_init_as_sd = vec![false; 1];
+        r.kappa_param_types = vec![EtaParamType::LogNormal; 1];
+        r.shrinkage_kappa = vec![0.1];
+        r.ebe_kappas = vec![
+            vec![DVector::from_vec(vec![0.01]), DVector::from_vec(vec![0.02])],
+            vec![DVector::from_vec(vec![-0.01])],
+        ];
+        let p = dummy_population(&["S1", "S2"], 3);
+        r.ebe_kappa_occasions = vec![vec![3, 1], vec![7]];
+        let path = dir.path().join("labels.fitrx");
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        assert_eq!(load_fit(&path).unwrap().fit.ebe_kappa_occasions, vec![vec![3, 1], vec![7]]);
+
+        r.ebe_kappa_occasions = Vec::new();
+        let old = dir.path().join("old.fitrx");
+        save_fit(&r, &p, "src\n", &old, SaveFitOptions::default()).unwrap();
+        let loaded = load_fit(&old).unwrap();
+        assert!(loaded.fit.ebe_kappa_occasions.is_empty());
+        assert_eq!(loaded.fit.ebe_kappas.len(), 2, "the κ̂ still load without labels");
+    }
+
+    /// #3424 T8: labels whose shape is not the κ̂'s are a corrupt bundle, not a silent
+    /// mislabel; no labels at all is accepted.
+    #[test]
+    fn kappa_occasion_labels_must_match_the_kappa_shape() {
+        let k = |n: usize| vec![DVector::from_vec(vec![0.0]); n];
+        let kappas = vec![k(2), k(1)];
+        assert!(check_kappa_occasions(&[], &kappas).is_ok());
+        assert!(check_kappa_occasions(&[vec![1, 2], vec![1]], &kappas).is_ok());
+        for bad in [vec![vec![1], vec![1]], vec![vec![1, 2]], vec![vec![1, 2], vec![1], vec![]]] {
+            match check_kappa_occasions(&bad, &kappas) {
+                Err(FitrxError::Corrupt(m)) => assert!(m.contains("ebe_kappa_occasions"), "{m}"),
+                other => panic!("{bad:?}: expected Corrupt, got {other:?}"),
+            }
+        }
+    }
+
     /// Doubles no six-decimal text can hold: a sum with no short decimal, a value smaller
     /// than the last place, one with eleven significant digits, π, and one far above one.
     const AWKWARD: [f64; 5] = [0.1 + 0.2, 3e-7, -1.234_567_891_23e-5, std::f64::consts::PI, 1e20];
@@ -5675,11 +5758,13 @@ mod tests {
         let mut r = minimal_fit_result();
         r.theta_lower = vec![0.01, f64::NEG_INFINITY, -50.0];
         r.sigma_log_scale = vec![true];
+        r.sigma_magnitude = vec![true];
         let p = dummy_population(&["S1", "S2"], 3);
         save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
         let loaded = load_fit(&path).unwrap();
         assert_eq!(loaded.fit.theta_lower, r.theta_lower);
         assert_eq!(loaded.fit.sigma_log_scale, vec![true]);
+        assert_eq!(loaded.fit.sigma_magnitude, vec![true]);
 
         let load_edited = |edit: &dyn Fn(&mut serde_json::Value)| {
             let mut value = serde_json::to_value(build_fit_wire(&r)).unwrap();
@@ -5690,16 +5775,20 @@ mod tests {
         let old = load_edited(&|v| {
             v["theta"].as_object_mut().unwrap().remove("lower");
             v["sigma"].as_object_mut().unwrap().remove("log_scale");
+            v["sigma"].as_object_mut().unwrap().remove("magnitude");
         })
         .unwrap();
         assert_eq!(old.theta_lower, Vec::<f64>::new());
         assert_eq!(old.sigma_log_scale, Vec::<bool>::new());
-        match load_edited(&|v| v["sigma"]["log_scale"] = serde_json::json!([true, false])) {
-            Err(FitrxError::Corrupt(msg)) => assert!(
-                msg.contains("sigma.log_scale (2) does not match sigma.estimates (1)"),
-                "{msg}"
-            ),
-            other => panic!("expected Corrupt, got {:?}", other.map(|_| ())),
+        assert_eq!(old.sigma_magnitude, Vec::<bool>::new());
+        for field in ["log_scale", "magnitude"] {
+            match load_edited(&|v| v["sigma"][field] = serde_json::json!([true, false])) {
+                Err(FitrxError::Corrupt(msg)) => assert!(
+                    msg.contains(&format!("sigma.{field} (2) does not match sigma.estimates (1)")),
+                    "{msg}"
+                ),
+                other => panic!("expected Corrupt, got {:?}", other.map(|_| ())),
+            }
         }
         match load_edited(&|v| v["theta"]["lower"] = serde_json::json!([0.01])) {
             Err(FitrxError::Corrupt(msg)) => {

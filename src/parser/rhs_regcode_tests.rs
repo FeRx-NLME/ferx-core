@@ -1205,7 +1205,7 @@ fn a_recorded_ode_sqrt_holds_at_a_non_positive_argument() {
     use super::kernel_jit::{begin, end, Tr};
     use crate::sens::num::vm::Layout;
     let prog = program("  d/dt(x1) = sqrt(x1)\n  d/dt(x2) = 0\n  d/dt(x3) = 0");
-    begin();
+    let _rec = begin();
     let c = |v| <Tr as PkNum>::from_f64(v);
     let mut vars = bind(
         &prog,

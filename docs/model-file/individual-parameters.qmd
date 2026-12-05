@@ -955,23 +955,20 @@ the CLI and `format_summary()` never print them:
 | Option | Adds |
 |---|---|
 | `type_tag` | `[log-normal]`, `[additive]`, `[logit]` or `[custom]` after the name |
-| `typical_value_spread` | inside the note, for an ETA linked to a θ (`TVV + ETA_V`, `inv_logit(TH + ETA)`): an additive ETA's `CV% = … at TVV = …` (its SD over the θ, for a positive θ declared non-negative only), and a logit ETA's `+/-1 SD = [lo, hi]` on the probability scale |
+| `typical_value_spread` | inside the note, for an ETA linked to a θ (`TVV + ETA_V`, `inv_logit(TH + ETA)`): an additive ETA's `+/-1 SD = [lo, hi] at TVV = …` (the θ minus and plus the SD), and a logit ETA's `+/-1 SD = [lo, hi]` on the probability scale |
 | `init_as_sd` | `[initial specified as SD]` after an ETA declared `omega NAME ~ X (sd)` |
 
-A CV% is a relative spread, so it is shown only for a θ that is a positive
-quantity: an estimate above 0 whose lower bound is 0 or more, as in
-`theta TVCL(5, 0.01, 100)`. A θ whose lower bound lets it go negative, such as
-`theta TVE0(0, -50, 50)` in `E0 = TVE0 + ETA_E0`, is a location (an intercept or
-an offset); its CV% would grow without limit as the estimate nears 0, so its row
-shows the SD alone. This is the same rule the optimizer uses to decide which θs
-are sign-constrained. When the bounds are unknown (a result built by hand, or
-a `.fitrx` saved before the bound was recorded), an estimate above 0 alone decides.
+An additive ETA's spread is the range `[θ − SD, θ + SD]`, not a CV%
+(#3250). `SD/θ·100` grows without limit as the estimate nears 0, which a θ
+held at a lower bound of 0 does, and changes sign for a θ that may go negative,
+such as `theta TVE0(0, -50, 50)` in `E0 = TVE0 + ETA_E0` (an intercept or an
+offset). The range is finite and exact for every θ.
 
-The ±1 SD range is centred on the θ on the logit scale: the θ itself, or
+A logit ETA's ±1 SD range is centred on the θ on the logit scale: the θ itself, or
 `logit(θ)` when the θ's transform is `LogitProbability` (it is a probability).
 The spread goes wherever the note goes, so a failed covariance step drops it
-too. The view's `eta_linked_thetas` carries each ETA's θ name, estimate,
-transform and lower bound, resolved by name like the types. An ETA whose uses link different θs
+too. The view's `eta_linked_thetas` carries each ETA's θ name, estimate and
+transform, resolved by name like the types. An ETA whose uses link different θs
 has none.
 
 ## Covariate Detection

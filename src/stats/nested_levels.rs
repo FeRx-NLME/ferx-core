@@ -180,17 +180,36 @@ impl KappaDraw {
         let omega_iov_chol: &DMatrix<f64> = &factor.0;
         match self {
             Self::Nested(layout) => layout.draw(omega_iov_chol, normal, rng),
-            Self::OneLevel { n_groups, n_kappa } => (0..*n_groups)
-                .map(|_| {
-                    let z: Vec<f64> = (0..*n_kappa).map(|_| rng.sample(normal)).collect();
-                    (omega_iov_chol * nalgebra::DVector::from_column_slice(&z))
-                        .iter()
-                        .copied()
-                        .collect()
-                })
-                .collect(),
+            Self::OneLevel { n_groups, n_kappa } => {
+                (0..*n_groups).map(|_| draw_one(omega_iov_chol, *n_kappa, normal, rng)).collect()
+            }
         }
     }
+
+    /// [`Self::draw`], except that a group with a `given` κ (#3424) takes it and draws no
+    /// normals; the others draw in group order. `given` has one entry per group. One level
+    /// only: `resolve_for_simulate` refuses supplied κ on a nested model.
+    pub(crate) fn draw_given<R: rand::Rng>(
+        &self, given: &[Option<Vec<f64>>], factor: &KappaFactor<'_>,
+        normal: rand_distr::Normal<f64>, rng: &mut R,
+    ) -> Vec<Vec<f64>> {
+        let Self::OneLevel { n_groups, n_kappa } = self else {
+            unreachable!("supplied κ are refused on a model with nested levels")
+        };
+        debug_assert_eq!(given.len(), *n_groups, "one supplied entry per occasion group");
+        given
+            .iter()
+            .map(|g| g.clone().unwrap_or_else(|| draw_one(&factor.0, *n_kappa, normal, rng)))
+            .collect()
+    }
+}
+
+/// One κ vector drawn from the factor `omega_iov_chol`: `n_kappa` standard normals.
+fn draw_one<R: rand::Rng>(
+    omega_iov_chol: &DMatrix<f64>, n_kappa: usize, normal: rand_distr::Normal<f64>, rng: &mut R,
+) -> Vec<f64> {
+    let z: Vec<f64> = (0..n_kappa).map(|_| rng.sample(normal)).collect();
+    (omega_iov_chol * nalgebra::DVector::from_column_slice(&z)).iter().copied().collect()
 }
 
 /// `E_PARAM_SHAPE` for an Ω_IOV that correlates two kappas at different levels of a

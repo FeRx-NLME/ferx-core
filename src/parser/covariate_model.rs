@@ -178,10 +178,10 @@ pub(crate) struct CovariateModelContext<'a> {
 /// `center = median` can never silently fit as if the covariate were absent.
 pub(crate) fn apply_covariate_model(
     block_lines: &[String], parameters: &mut Vec<String>, individual_parameters: &mut [String],
-    ctx: &CovariateModelContext<'_>,
+    ctx: &CovariateModelContext<'_>, warnings: &mut Vec<String>,
 ) -> Result<CovariateModelSpec, String> {
     let indiv_names = top_level_assignments(individual_parameters);
-    let relations = parse_relations(block_lines, ctx, &indiv_names)?;
+    let relations = parse_relations(block_lines, ctx, &indiv_names, warnings)?;
 
     let mut generated_thetas = Vec::new();
     for rel in &relations {
@@ -254,6 +254,7 @@ struct ParameterEffects {
 /// centering statistic and default θ bounds where the data allows.
 fn parse_relations(
     lines: &[String], ctx: &CovariateModelContext<'_>, indiv_names: &[String],
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<CovariateRelation>, String> {
     let mut out: Vec<CovariateRelation> = Vec::new();
     let mut seen_theta: HashSet<String> = HashSet::new();
@@ -262,7 +263,7 @@ fn parse_relations(
         if line.is_empty() {
             continue;
         }
-        let rel = parse_relation_line(line, ctx, indiv_names)?;
+        let rel = parse_relation_line(line, ctx, indiv_names, warnings)?;
         if out.iter().any(|r| r.parameter == rel.parameter && r.covariate == rel.covariate) {
             return Err(format!(
                 "[covariate_model]: relation `{} ~ {}` is declared more than once — one line \
@@ -290,7 +291,7 @@ fn parse_relations(
 
 /// `PARAM ~ COV form(kwargs) [*|+] [=> THETA(init, lower, upper)[, ...]]`
 fn parse_relation_line(
-    line: &str, ctx: &CovariateModelContext<'_>, indiv_names: &[String],
+    line: &str, ctx: &CovariateModelContext<'_>, indiv_names: &[String], warnings: &mut Vec<String>,
 ) -> Result<CovariateRelation, String> {
     let (body, theta_clause) = match line.split_once("=>") {
         Some((b, t)) => (b.trim(), Some(t.trim())),
@@ -367,7 +368,7 @@ fn parse_relation_line(
         Some(clause) => Some(parse_theta_clause(clause, ctx)?),
         None => None,
     };
-    rel.thetas = build_thetas(&rel, decl, summary, explicit.as_deref())?;
+    rel.thetas = build_thetas(&rel, decl, summary, explicit.as_deref(), warnings)?;
     Ok(rel)
 }
 
@@ -601,8 +602,28 @@ fn parse_theta_clause(
             .ok_or_else(|| {
                 format!("[covariate_model]: expected `=> NAME(init[, lower, upper])`, got `{part}`")
             })?;
-        let nums: Vec<f64> = args
+        // `level = v` (any position) ties a categorical part to its level by value, which is
+        // how `SeedInits` writes one (#3228): on data whose levels differ, a mismatch is then
+        // refused by name rather than attached to whatever level sits at that position.
+        let (level_args, num_args): (Vec<&str>, Vec<&str>) = args
             .split(',')
+            .partition(|t| t.split_once('=').is_some_and(|(k, _)| k.trim() == "level"));
+        let level = match level_args[..] {
+            [] => None,
+            [t] => {
+                let v = t.split_once('=').unwrap().1.trim();
+                Some(v.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| {
+                    format!("[covariate_model]: level `{v}` is not a number in `{part}`")
+                })?)
+            }
+            _ => {
+                return Err(format!(
+                    "[covariate_model]: `level` is given more than once in `{part}`"
+                ))
+            }
+        };
+        let nums: Vec<f64> = num_args
+            .into_iter()
             .map(|t| {
                 // `NaN` is refused: it marks the bounds `NAME(init)` leaves to the form.
                 t.trim().parse::<f64>().ok().filter(|v| !v.is_nan()).ok_or_else(|| {
@@ -633,7 +654,7 @@ fn parse_theta_clause(
             lower,
             upper,
             fixed: false,
-            level: None,
+            level,
         });
     }
     if out.is_empty() {
@@ -651,7 +672,7 @@ fn parse_theta_clause(
 /// declare no θ and are never unresolved.
 fn build_thetas(
     rel: &CovariateRelation, decl: &CovariateDecl, summary: Option<&CovariateSummary>,
-    explicit: Option<&[CovariateTheta]>,
+    explicit: Option<&[CovariateTheta]>, warnings: &mut Vec<String>,
 ) -> Result<Vec<CovariateTheta>, String> {
     // `levels = auto` is the opt-in to data-derived levels: with no population
     // bound yet the θ count is simply not known, which is an unresolved
@@ -697,6 +718,19 @@ fn build_thetas(
         return Ok(Vec::new());
     }
     if let Some(explicit) = explicit {
+        if let Some(t) = explicit.iter().find(|t| t.level.is_some()) {
+            if !rel.form.is_categorical() {
+                return Err(format!(
+                    "[covariate_model]: `{}(..., level = ...)`: only a categorical relation's \
+                     `=>` part names a level",
+                    t.name
+                ));
+            }
+            if rel.resolved_center.is_none() {
+                return Ok(Vec::new());
+            }
+            check_named_levels(rel, explicit, &non_reference_levels(rel, decl, summary)?)?;
+        }
         if explicit.len() != expected {
             return Err(format!(
                 "[covariate_model]: `{} ~ {} {}` generates {expected} θ but the `=>` clause \
@@ -712,16 +746,34 @@ fn build_thetas(
         // known (a centre or range still to bind), the relation is unresolved, as with no
         // clause at all.
         if out.iter().any(|t| t.lower.is_nan()) {
-            let defaults = build_thetas(rel, decl, summary, None)?;
+            let defaults = build_thetas(rel, decl, summary, None, warnings)?;
             if defaults.is_empty() {
                 return Ok(Vec::new());
             }
             for (t, d) in out.iter_mut().zip(&defaults).filter(|(t, _)| t.lower.is_nan()) {
                 (t.lower, t.upper) = (d.lower, d.upper);
+                // The bounds come from this data, the init from wherever the clause was
+                // written (a fit on other data, #3228): it is only a start, so bring it in.
+                let init = t.init.max(t.lower).min(t.upper);
+                if init != t.init && rel.fix.is_none() {
+                    warnings.push(format!(
+                        "[covariate_model]: the init {} of `{}` in `{} ~ {} {}` lies outside \
+                         the bounds [{}, {}] the form takes from this data, so it starts at {}",
+                        t.init,
+                        t.name,
+                        rel.parameter,
+                        rel.covariate,
+                        rel.form.label(),
+                        t.lower,
+                        t.upper,
+                        init
+                    ));
+                }
+                t.init = init;
             }
         }
         apply_fix(&mut out, rel);
-        if rel.form.is_categorical() {
+        if rel.form.is_categorical() && out.iter().all(|t| t.level.is_none()) {
             for (theta, level) in out.iter_mut().zip(non_reference_levels(rel, decl, summary)?) {
                 theta.level = Some(level);
             }
@@ -916,6 +968,45 @@ fn non_reference_levels(
         ));
     }
     Ok(levels.into_iter().filter(|l| *l != reference).collect())
+}
+
+/// A `=>` clause whose parts name their levels (`level = v`) names each non-reference
+/// level exactly once, and only those (#3228). The levels and the reference can come from
+/// the data, so a clause seeded from a fit on other data is refused here, by level.
+fn check_named_levels(
+    rel: &CovariateRelation, explicit: &[CovariateTheta], levels: &[f64],
+) -> Result<(), String> {
+    let head =
+        format!("[covariate_model]: `{} ~ {} {}`", rel.parameter, rel.covariate, rel.form.label());
+    let tail = format!(
+        "its non-reference levels here are [{}]. A clause written for other data (a seeded \
+         fit) does not carry over: drop the `=>` clause to take the form's defaults",
+        join_levels(levels)
+    );
+    for (i, t) in explicit.iter().enumerate() {
+        let Some(level) = t.level else {
+            return Err(format!(
+                "{head}: `{}` names no level, but other parts of the `=>` clause do — name one \
+                 on every part or on none",
+                t.name
+            ));
+        };
+        if !levels.contains(&level) {
+            return Err(format!(
+                "{head}: `{}` names level {level}, which is not one; {tail}",
+                t.name
+            ));
+        }
+        if explicit[..i].iter().any(|u| u.level == Some(level)) {
+            return Err(format!(
+                "{head}: level {level} is named more than once in the `=>` clause"
+            ));
+        }
+    }
+    if let Some(missing) = levels.iter().find(|l| !explicit.iter().any(|t| t.level == Some(**l))) {
+        return Err(format!("{head}: the `=>` clause names no θ for level {missing}; {tail}"));
+    }
+    Ok(())
 }
 
 /// `fix = v` pins every θ of the relation at `v`, declared `FIX`.

@@ -299,10 +299,8 @@ nan-fold 1 tests/theta_level_blocks.rs::in_fit_sir_resamples_a_negative_bounded_
 nan-fold 1 tests/theta_level_blocks.rs::mbma_placebo_level_uncertainty_joins_the_fits_own
 nan-fold 1 tests/theta_level_blocks.rs::mbma_placebo_with_mdv_rows
 nan-fold 3 tests/tied_obs_split_nonmem_anchor.rs::a_reader_split_tie_matches_nonmem
-nan-fold 1 tests/transit_analytic_equivalence.rs::transit_flip_flop_routes_to_ode_twin
 nan-fold 1 tests/transit_analytic_equivalence.rs::transit_flipflop_lag_f_autoroutes_and_matches_twin
 nan-fold 1 tests/transit_analytic_equivalence.rs::transit_flipflop_noncanonical_lag_f_alias_matches_canonical
-nan-fold 1 tests/transit_analytic_equivalence.rs::two_cpt_transit_flip_flop_routes_to_ode_twin
 nan-fold 2 tests/transit_iov_nonmem_anchor.rs::transit_iov_objective_matches_nonmem
 nan-fold 1 tests/trough_tie.rs::assert_closed_form
 nan-fold 1 tests/trough_tie.rs::nonmem_reads_every_cell_as_the_closed_form

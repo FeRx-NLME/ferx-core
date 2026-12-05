@@ -703,7 +703,8 @@ fn iov_analytical_supported_core(model: &CompiledModel, require_theta_axis: bool
     }
     // The four closed-form absorption models ride the same stacked-κ walk through
     // `absorption_walk::closed_form_sens_walk_g` (#1560) — but only with an ODE twin, which
-    // is what serves a subject whose (interval, open dose) pairs leave the tilting domain.
+    // is what serves an IG subject whose (interval, open dose) pairs leave the tilting domain
+    // (and a `Q = 0` or confluent 2-cpt one).
     // A twin-less transit/IG model with IOV is rejected at validation anyway.
     let absorption = crate::pk::absorption_walk::is_absorption_closed_form(model.pk_model)
         && model.absorption_ode_equivalent.is_some();

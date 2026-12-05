@@ -66,7 +66,7 @@ use super::{SimulateOptions, SimulationResult};
 use crate::diagnostics::EngineError;
 use crate::stats::km::{kaplan_meier, mean_cumulative, vpc_band, vpc_band_mcf, KmCurve, McfCurve};
 use crate::types::{CompiledModel, ModelParameters, ObsRecord, Population, SimOutcome};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const WHO: Entry = Entry::Rtte;
 
@@ -277,9 +277,9 @@ fn observed_streams(
 ) -> Result<(Vec<Stream>, Vec<Option<f64>>, Vec<String>), EngineError> {
     let mut picked: Vec<(String, Vec<f64>, f64, bool)> = Vec::new();
     let mut per_subject: Vec<Option<f64>> = Vec::new();
-    let mut seen: HashMap<&str, ()> = HashMap::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for s in &population.subjects {
-        if seen.insert(s.id.as_str(), ()).is_some() {
+        if !seen.insert(s.id.as_str()) {
             return Err(duplicate_id(WHO, &s.id));
         }
         let mut events = Vec::new();
