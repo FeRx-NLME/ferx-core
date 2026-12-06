@@ -113,7 +113,15 @@ fn derived_columns_match_the_per_call_map_in_subject_order() {
         false,
     );
     let run = |subjects: &mut [SubjectResult]| {
-        compute_extra_output_columns(&model, &population, &params.theta, &kappas, subjects, None)
+        compute_extra_output_columns(
+            &model,
+            &population,
+            &population,
+            &params.theta,
+            &kappas,
+            subjects,
+            None,
+        )
     };
 
     let mut reference = base.clone();
@@ -152,4 +160,63 @@ fn derived_columns_match_the_per_call_map_in_subject_order() {
         filter_live |= f != u;
     }
     assert!(filter_live, "the `TIME < 24` filter must change CMAXF for some subject");
+}
+
+/// Each subject's `[derived]` columns are evaluated under its own fitted mixture class
+/// when subjects run in parallel (#3458). Classes alternate across six subjects, so a
+/// class guard entered once on the calling thread (M13), which the workers never see,
+/// or set from one subject for all, gives some subject the wrong `MIXNUM` and `CL`.
+#[test]
+fn derived_columns_read_each_subjects_own_mixture_class_in_parallel() {
+    use std::io::Write;
+    // `ONE_CPT_IV_12`: class 1 clears at TVCL1 = 1, class 2 at TVCL2 = 3.
+    let src = crate::test_models::ONE_CPT_IV_12.to_string()
+        + "\n[derived]\n  MX = MIXNUM\n  CLD = CL\n  CM = max(IPRED * MIXNUM, step = 0.5)\n";
+    let model = crate::parser::model_parser::parse_model_string(&src).unwrap();
+    let mut csv = String::from("ID,TIME,DV,AMT,EVID,CMT\n");
+    for id in 1..=6 {
+        csv.push_str(&format!("{id},0,0,100,1,1\n"));
+        for t in [0.5, 1.0, 2.0, 4.0] {
+            csv.push_str(&format!("{id},{t},1.0,0,0,1\n"));
+        }
+    }
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    f.write_all(csv.as_bytes()).unwrap();
+    let population = crate::read_nonmem_csv(f.path(), None, None).unwrap();
+    let params = &model.default_params;
+    let n = population.subjects.len();
+    let mixest: [usize; 6] = [0, 1, 1, 0, 1, 0];
+    let eta_hats = vec![DVector::zeros(1); n];
+    let h_matrices = vec![DMatrix::zeros(4, 1); n];
+    let kappas: Vec<Vec<DVector<f64>>> = vec![vec![]; n];
+    let (mut subjects, _) = compute_subject_results(
+        &model,
+        &population,
+        params,
+        &eta_hats,
+        &h_matrices,
+        &kappas,
+        true,
+        Some(&mixest),
+        None,
+        false,
+    );
+    compute_extra_output_columns(
+        &model,
+        &population,
+        &population,
+        &params.theta,
+        &kappas,
+        &mut subjects,
+        Some(&mixest),
+    );
+    for (si, sr) in subjects.iter().enumerate() {
+        let class = (mixest[si] + 1) as f64;
+        let cl = if mixest[si] == 0 { 1.0 } else { 3.0 };
+        assert!(column(sr, "MX").iter().all(|&v| v == class), "subject {si}: MIXNUM {class}");
+        assert!(column(sr, "CLD").iter().all(|&v| v == cl), "subject {si}: CL {cl}");
+        // The dense grid starts at the dose, where C = 100 / 10: max = 10 * class.
+        let got = column(sr, "CM")[0];
+        assert!((got - 10.0 * class).abs() < 1e-9, "subject {si}: CM {got} vs {}", 10.0 * class);
+    }
 }
