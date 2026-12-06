@@ -1239,6 +1239,97 @@ fn derived_cmt_restricts_rows_to_that_compartment() {
     }
 }
 
+/// #3457: a grid point of a `cmt = N` column reads `CMT` as `N`, on the dense aggregate and on
+/// the grid integral alike, for `N` = 1 and 2 (two values, so a constant cannot pass). A
+/// `CMT == N` filter keeps every grid point (bit-identical to no filter; before the fix it
+/// dropped them all, giving NaN), and a value reading `CMT` scales the column by `N` exactly
+/// (scaling by 1 or 2 is exact in binary). A grid column with no `cmt=` keeps `CMT` NaN, so its
+/// `CMT == 1` filter drops every point.
+#[test]
+fn dense_grid_point_reads_cmt_from_the_columns_cmt_n() {
+    let derived: String = [1, 2]
+        .iter()
+        .map(|n| {
+            format!(
+                "  MAX{n} = max(IPRED, step=0.1, cmt={n})\n  \
+                 MAX{n}F = max(IPRED, CMT == {n}, step=0.1, cmt={n})\n  \
+                 MAX{n}V = max(IPRED * CMT, step=0.1, cmt={n})\n  \
+                 AUC{n} = integral(IPRED, from=0, to=24, cmt={n})\n  \
+                 AUC{n}F = integral(IPRED, CMT == {n}, from=0, to=24, cmt={n})\n  \
+                 AUC{n}V = integral(IPRED * CMT, from=0, to=24, cmt={n})\n"
+            )
+        })
+        .collect();
+    let model = dense::metabolite_model(&derived);
+    let res = dense::fit_on("t3457", &model, &dense::two_cmt_csv(), None);
+    assert!(
+        !res.warnings.iter().any(|w| {
+            w.contains("W_DERIVED_DENSE_UNSUPPORTED") || w.contains("W_DERIVED_GRID_CMT_NAN")
+        }),
+        "{:?}",
+        res.warnings
+    );
+    for sr in &res.subjects {
+        for n in [1u32, 2] {
+            for kind in ["MAX", "AUC"] {
+                let (base, filtered, valued) =
+                    (format!("{kind}{n}"), format!("{kind}{n}F"), format!("{kind}{n}V"));
+                let b = dense::col(sr, &base)[0];
+                assert!(b.is_finite() && b > 0.0, "{base} = {b}");
+                assert_eq!(dense::col(sr, &filtered)[0].to_bits(), b.to_bits(), "{filtered}");
+                let scaled = f64::from(n) * b;
+                assert_eq!(dense::col(sr, &valued)[0].to_bits(), scaled.to_bits(), "{valued}");
+            }
+        }
+    }
+    // No `cmt=` (single-compartment subjects, so the grid is supported): `CMT` stays NaN.
+    let model = dense::oral_model(
+        "TVCL * exp(ETA_CL)",
+        false,
+        "  MAX = max(IPRED, step=0.1)\n  MAXF = max(IPRED, CMT == 1, step=0.1)\n  \
+         AUC = integral(IPRED, from=0, to=24)\n  AUCF = integral(IPRED, CMT == 1, from=0, to=24)",
+    );
+    let res = dense::fit_on("t3457n", &model, &dense::sparse_csv(None), None);
+    // ...and the fit says so, once per column that reads it (PR #3461 review row 4).
+    let warned: Vec<&String> =
+        res.warnings.iter().filter(|w| w.contains("W_DERIVED_GRID_CMT_NAN")).collect();
+    assert_eq!(warned.len(), 2, "{:?}", res.warnings);
+    assert!(warned[0].contains("`MAXF`") && warned[1].contains("`AUCF`"), "{warned:?}");
+    for sr in &res.subjects {
+        assert!(dense::col(sr, "MAX")[0].is_finite());
+        assert!(dense::col(sr, "AUC")[0].is_finite());
+        assert!(dense::col(sr, "MAXF").iter().all(|x| x.is_nan()));
+        assert!(dense::col(sr, "AUCF").iter().all(|x| x.is_nan()));
+    }
+}
+
+/// #3461 review: a grid point of a `cmt = N` column carries an earlier `[derived]` column
+/// forward from the last row on CMT `N` only. `ISM` is 1 on the metabolite rows and 0 on the
+/// parent rows, which alternate (`two_cmt_csv`), so before the fix a grid point after a parent
+/// sample (or before the first metabolite one) saw `ISM == 0` and the filter dropped it. Now the
+/// filtered aggregate and integral equal the unfiltered ones bit for bit.
+#[test]
+fn dense_grid_locf_reads_only_rows_on_the_columns_cmt() {
+    let model = dense::metabolite_model(
+        "  ISM = if (CMT == 2) 1 else 0\n  \
+         MAX2 = max(IPRED, step=0.1, cmt=2)\n  \
+         MAX2F = max(IPRED, ISM == 1, step=0.1, cmt=2)\n  \
+         AUC2 = integral(IPRED, from=0, to=24, cmt=2)\n  \
+         AUC2F = integral(IPRED, ISM == 1, from=0, to=24, cmt=2)",
+    );
+    let res = dense::fit_on("t3461", &model, &dense::two_cmt_csv(), None);
+    for sr in &res.subjects {
+        // The fixture straddles: `ISM` takes both values across the rows.
+        let ism = dense::col(sr, "ISM");
+        assert!(ism.contains(&0.0) && ism.contains(&1.0), "{ism:?}");
+        for (base, filtered) in [("MAX2", "MAX2F"), ("AUC2", "AUC2F")] {
+            let b = dense::col(sr, base)[0];
+            assert!(b.is_finite() && b > 0.0, "{base} = {b}");
+            assert_eq!(dense::col(sr, filtered)[0].to_bits(), b.to_bits(), "{filtered}");
+        }
+    }
+}
+
 /// T12 (#3423): a window is `[from, to)` plus the left limit at `to`. On IV boluses the peak
 /// of a window is its own dose's C0 (a closed right edge read after the next dose would take
 /// that dose's), and the trough is the level just before the next dose (dropping the left limit

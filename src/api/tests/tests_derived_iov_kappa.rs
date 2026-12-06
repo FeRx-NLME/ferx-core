@@ -149,7 +149,15 @@ fn derived_and_indiv_use_per_occasion_kappa() {
         vec![vec![DVector::from_vec(vec![ln2]), DVector::from_vec(vec![ln3])]];
     let mut subjects_results = vec![sr_iov(4)];
 
-    compute_extra_output_columns(&model, &population, &[], &kappas, &mut subjects_results, None);
+    compute_extra_output_columns(
+        &model,
+        &population,
+        &population,
+        &[],
+        &kappas,
+        &mut subjects_results,
+        None,
+    );
 
     let cols = &subjects_results[0].extra_columns;
     let cl = &cols.iter().find(|(n, _)| n == "CL_OUT").unwrap().1;
@@ -200,7 +208,15 @@ fn missing_kappa_falls_back_to_zero() {
     let kappas: Vec<Vec<DVector<f64>>> = vec![vec![]];
     let mut subjects_results = vec![sr_iov(4)];
 
-    compute_extra_output_columns(&model, &population, &[], &kappas, &mut subjects_results, None);
+    compute_extra_output_columns(
+        &model,
+        &population,
+        &population,
+        &[],
+        &kappas,
+        &mut subjects_results,
+        None,
+    );
 
     let cl = &subjects_results[0].extra_columns[0].1;
     for (j, &v) in cl.iter().enumerate() {
@@ -267,7 +283,15 @@ fn tad_uses_per_dose_occasion_lag() {
         vec![vec![DVector::from_vec(vec![0.0]), DVector::from_vec(vec![0.5])]];
     let mut subjects_results = vec![sr_iov(2)];
 
-    compute_extra_output_columns(&model, &population, &[], &kappas, &mut subjects_results, None);
+    compute_extra_output_columns(
+        &model,
+        &population,
+        &population,
+        &[],
+        &kappas,
+        &mut subjects_results,
+        None,
+    );
 
     let tad = &subjects_results[0].per_obs_tad;
     assert!(
@@ -345,7 +369,15 @@ fn tad_uses_per_compartment_alag_on_ode_models() {
     let kappas: Vec<Vec<DVector<f64>>> = Vec::new(); // no IOV
     let mut subjects_results = vec![sr_iov(1)];
 
-    compute_extra_output_columns(&model, &population, &theta, &kappas, &mut subjects_results, None);
+    compute_extra_output_columns(
+        &model,
+        &population,
+        &population,
+        &theta,
+        &kappas,
+        &mut subjects_results,
+        None,
+    );
 
     let tad = &subjects_results[0].per_obs_tad;
     // 3 − (dose@0 + ALAG2=2) = 1.0; the pre-fix bare-lag path gives 3.0.
@@ -929,7 +961,15 @@ fn tad_lag_uses_dose_covariate_not_obs() {
     let kappas: Vec<Vec<DVector<f64>>> = vec![vec![DVector::from_vec(vec![0.0])]];
     let mut subjects_results = vec![sr_iov(1)];
 
-    compute_extra_output_columns(&model, &population, &[], &kappas, &mut subjects_results, None);
+    compute_extra_output_columns(
+        &model,
+        &population,
+        &population,
+        &[],
+        &kappas,
+        &mut subjects_results,
+        None,
+    );
 
     let tad = &subjects_results[0].per_obs_tad;
     assert!(
@@ -1079,7 +1119,15 @@ fn unlabelled_observation_reports_kappa_zero_beside_an_occasion_zero_dose() {
     let kappas: Vec<Vec<DVector<f64>>> = vec![vec![DVector::from_vec(vec![2.0_f64.ln()])]];
     let mut subjects_results = vec![sr_iov(4)];
 
-    compute_extra_output_columns(&model, &population, &[], &kappas, &mut subjects_results, None);
+    compute_extra_output_columns(
+        &model,
+        &population,
+        &population,
+        &[],
+        &kappas,
+        &mut subjects_results,
+        None,
+    );
 
     let cl = &subjects_results[0].extra_columns[0].1;
     assert_eq!(cl.len(), 4);

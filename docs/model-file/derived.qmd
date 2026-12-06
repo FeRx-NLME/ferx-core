@@ -32,14 +32,14 @@ where `name` becomes a new sdtab column and `expression` is evaluated for every 
 | Individual-parameter names (`CL`, `V`, …) | EBE-derived value for the subject — **every** name in `[individual_parameters]`, including an intermediate the `[structural_model]` line does not bind (`TVCL = THCL * 3`) and a modeled-dose `D{n}` / `R{n}`. Each is re-evaluated per row with that row's η, covariates and `TIME` |
 | Theta names (`TVCL`, `TVV`, …) | Final population estimate |
 | Eta names (`ETA_CL`, …) | Subject EBE |
-| Covariate names (`WT`, `AGE`, …) | Subject covariate |
+| Covariate names (`WT`, `AGE`, …) | The row's value. A time-varying column is read per row, also when only `[derived]` or `[output]` reads it; at a grid point, the governing record's value (#3456) |
 | `IPRED` | Individual prediction at the row's time point |
 | `PRED` | Population prediction (eta = 0) at the row's time point |
 | `DV` | Observed value |
 | `TAFD` | Time after first dose |
 | `TAD` | Time after most recent dose (SS-aware) |
 | `TIME` | Nominal time |
-| `CMT` | The row's compartment, as in the sdtab `CMT` column (#3445). `NaN` at a [model-grid](#on-the-model-grid-step-window) point, which has no row |
+| `CMT` | The row's compartment, as in the sdtab `CMT` column (#3445). At a [model-grid](#on-the-model-grid-step-window) point, which has no row: the column's [`cmt = N`](#several-observed-compartments-cmt-n) (#3457), else `NaN` |
 | `compartments[i]` | Amount/concentration in ODE compartment `i` (0-based) or equivalent analytical state |
 | *state name* (ODE) | Named ODE state variable directly, e.g. `Ce`, `depot`, `A_central` |
 
@@ -180,7 +180,7 @@ After a lone `SS=1` dose with no `ADDL`, the sdtab `TAD` keeps cycling through t
 
 ### Several observed compartments (`cmt = N`)
 
-A subject observed on more than one compartment (a parent and its metabolite, a PK and a PD endpoint) gives a grid point no compartment to read: a grid point has no data row, so no `CMT`. Name it with `cmt = N` on `max`, `min`, `tmax`, `integral` or `at` (#3443):
+A subject observed on more than one compartment (a parent and its metabolite, a PK and a PD endpoint) gives a grid point no compartment to read: a grid point has no data row, so no `CMT` of its own. Name it with `cmt = N` on `max`, `min`, `tmax`, `integral` or `at` (#3443):
 
 ```
 [scaling]
@@ -196,12 +196,12 @@ A subject observed on more than one compartment (a parent and its metabolite, a 
 
 `cmt = N` does two things:
 
-- grid points read what an observation on CMT `N` reads: its `y[CMT=N]` output and its `[scaling]` entry;
+- grid points read what an observation on CMT `N` reads: its `y[CMT=N]` output and its `[scaling]` entry, and `CMT` reads `N` in the column's filter and value (#3457). An earlier `[derived]` column read there takes its value at the last row on CMT `N` (the first such row before it);
 - only observation rows on CMT `N` contribute, with or without `step=`. Without `cmt=`, `max(IPRED)` mixes parent and metabolite rows. On a `DV` aggregate it only selects rows.
 
 `N` is a positive integer naming a compartment the model reads: a `y[CMT=N]` key under a per-compartment output, otherwise an `obs_scale[CMT=N]` key under per-compartment `[scaling]` (which may exceed the compartment count, since a single output reads every CMT alike), otherwise one of its compartments. Under per-compartment `[scaling]` it must have a scale. Anything else is a parse error. A column that reads the grid with no `cmt=` is `NaN` for a subject observed on several compartments, with `W_DERIVED_DENSE_UNSUPPORTED` saying how to name one. A subject observed on one compartment needs no `cmt=`; naming another compartment reads that one.
 
-A row filter on `CMT` is no substitute: a grid point has no data row, so no `CMT` for it to test.
+A row filter on `CMT` is no substitute: without `cmt = N`, a grid point's `CMT` is `NaN`, so `CMT == 2` drops every grid point. A grid column that reads `CMT` without `cmt = N` warns `W_DERIVED_GRID_CMT_NAN`.
 
 ## Naming rules
 
@@ -351,8 +351,9 @@ and the compartment state is inaccessible by name — use `compartments[i]` inst
   honour each observation's occasion kappa, so `[derived]` expressions and
   `[output]` columns built from them are occasion-correct; only compartment-state
   access is unavailable.
-- **Analytical models with time-varying covariates, or individual parameters that
-  read `TIME`**: `compartments[i]` evaluates
+- **Analytical models with a time-varying covariate that an individual parameter reads,
+  or individual parameters that read `TIME`** (a column read only by `[derived]` does
+  not count): `compartments[i]` evaluates
   to `NaN` for affected subjects — states would require time-varying PK params that
   the superposition path does not support
   (`W_DERIVED_CMT_TV_ANALYTICAL` warning is emitted).
@@ -361,8 +362,8 @@ and the compartment state is inaccessible by name — use `compartments[i]` inst
   ODE equivalent serves, for example one with a steady-state or infusion dose (#1580). That
   integration's states are not in the closed form's `[depot, central, …]` layout
   (`W_DERIVED_CMT_TWIN_ANALYTICAL` warning is emitted).
-- **ODE models with time-varying covariates, or individual parameters that read
-  `TIME`** (e.g. `CL = TVCL * (1 + k * TIME)`, #1855): `compartments[i]` is approximate —
+- **ODE models with a time-varying covariate that an individual parameter reads, or
+  individual parameters that read `TIME`** (e.g. `CL = TVCL * (1 + k * TIME)`, #1855): `compartments[i]` is approximate —
   states integrate under the first observation's disposition parameters (`CL`, `V`,
   …) while `IPRED` uses the correct per-event PK (`W_DERIVED_CMT_TV_ODE` warning is
   emitted). An `init(state) = expr` seed is *not* part of that approximation: it is

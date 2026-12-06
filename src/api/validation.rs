@@ -7830,6 +7830,8 @@ fn parse_warning_to_code(w: &str) -> &'static str {
         "W_DERIVED_COVARIATE_SHADOW"
     } else if w.contains("W_DERIVED_STEP_IGNORED") {
         "W_DERIVED_STEP_IGNORED"
+    } else if w.contains("W_DERIVED_GRID_CMT_NAN") {
+        "W_DERIVED_GRID_CMT_NAN"
     } else if w.contains("W_ABSORPTION_TWIN_DECLINED") {
         "W_ABSORPTION_TWIN_DECLINED"
     } else if w.starts_with(crate::types::ZERO_FIX_ETA_TOKEN) {

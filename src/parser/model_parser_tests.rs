@@ -37953,6 +37953,50 @@ fn parse_dense_aggregate_reading_dv_ignores_step() {
     }
 }
 
+/// #3457 (PR #3461 review row 4): a column read on the model grid without `cmt = N` sees
+/// `CMT` as `NaN` at every grid point, so reading `CMT` in its value or filter warns
+/// `W_DERIVED_GRID_CMT_NAN`. The warning is not raised where `CMT` is real: on the rows (no
+/// `step=`, `obs = true`, a `DV` read that drops `step=`), or under `cmt = N`. It is also not
+/// raised when the column does not read `CMT`.
+#[test]
+fn parse_grid_column_reading_cmt_without_cmt_n_warns() {
+    for (line, warns) in [
+        ("A = max(IPRED, CMT == 1, step=0.5)", true),
+        ("A = tmax(IPRED * CMT, window=12, step=0.5)", true),
+        ("A = min(IPRED, cmt == 1, step=0.5)", true),
+        ("A = integral(IPRED, CMT == 1, from=0, to=24)", true),
+        ("A = integral(IPRED * CMT, from=0, to=24, step=0.5)", true),
+        ("A = max(IPRED, CMT == 1, step=0.5, cmt=1)", false),
+        ("A = integral(IPRED, CMT == 1, from=0, to=24, cmt=1)", false),
+        ("A = max(IPRED, CMT == 1)", false),
+        ("A = integral(IPRED, CMT == 1, from=0, to=24, obs = true)", false),
+        ("A = max(DV, CMT == 1, step=0.5)", false),
+        ("A = max(IPRED, TIME > 0, step=0.5)", false),
+        ("A = integral(IPRED, from=0, to=24)", false),
+    ] {
+        let p = parse_full_model(&minimal_model_with_derived(line))
+            .unwrap_or_else(|e| panic!("{line}: {e}"));
+        let warned: Vec<&String> = p
+            .model
+            .parse_warnings
+            .iter()
+            .filter(|w| w.contains("W_DERIVED_GRID_CMT_NAN"))
+            .collect();
+        assert_eq!(warned.len(), usize::from(warns), "{line}: {warned:?}");
+        if let Some(w) = warned.first() {
+            for needle in [
+                "`A`",
+                "reads `CMT`",
+                "`NaN` at every point",
+                "no data row",
+                "Name the compartment with `cmt = N`",
+            ] {
+                assert!(w.contains(needle), "{line}: missing {needle:?}: {w}");
+            }
+        }
+    }
+}
+
 /// `CMT` is a per-row `[derived]` built-in (#3445). Before, nothing bound it, so the
 /// lookup missed and read 0: `if (CMT == 2) IPRED else 0` gave 0 on a CMT=2 row.
 /// Mutation: drop the `CMT` insert in `build_derived_vars` → the `cmt = 2` row is 0.

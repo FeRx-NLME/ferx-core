@@ -100,12 +100,15 @@ struct DenseGrid<'s> {
     pred: Vec<f64>,
     at: Vec<usize>,
     recs: Vec<GridRecord<'s>>,
+    /// The column's `cmt = N`, the CMT a grid point reads (#3457).
+    cmt: Option<usize>,
 }
 
 /// The `[derived]` context of dense readout `k` of `dg` (#3423): its governing record's
 /// covariates, `[η | κ]` and individual parameters, the model's IPRED/PRED there, `time` on the
-/// user's clock and the grid's `TAFD`/`TAD`. A readout has no row, so no `DV` and no CMT
-/// (#3445); dense compartment states are a follow-up (#3423 §6).
+/// user's clock and the grid's `TAFD`/`TAD`. A readout has no row, so no `DV`; its CMT is the
+/// column's `cmt = N` (#3457), else `NaN` (#3445). Dense compartment states are a follow-up
+/// (#3423 §6).
 fn grid_context<'a>(
     theta: &'a [f64], dg: &'a DenseGrid<'_>, k: usize, time: f64, (tafd, tad): (f64, f64),
     prev_derived: &'a HashMap<String, f64>, compartment_names: &'a [String],
@@ -122,7 +125,7 @@ fn grid_context<'a>(
         time,
         tafd,
         tad,
-        cmt: f64::NAN,
+        cmt: dg.cmt.map_or(f64::NAN, |n| n as f64),
         prev_derived,
         compartments: &[],
         compartment_names,
@@ -139,9 +142,10 @@ fn snap_onto(target: f64, events: &[f64]) -> f64 {
 
 #[allow(clippy::too_many_arguments)]
 fn dense_grid<'s>(
-    model: &CompiledModel, subject: &'s Subject, theta: &[f64], eta_hat: &[f64],
-    kappas: &[DVector<f64>], combined_for: &dyn Fn(u32) -> Vec<f64>, mix_class: Option<usize>,
-    cmt: Option<usize>, readouts: &[crate::pk::readouts::Readout], with_predictions: bool,
+    model: &CompiledModel, subject: &Subject, vsubject: &'s Subject, theta: &[f64],
+    eta_hat: &[f64], kappas: &[DVector<f64>], combined_for: &dyn Fn(u32) -> Vec<f64>,
+    mix_class: Option<usize>, cmt: Option<usize>, readouts: &[crate::pk::readouts::Readout],
+    with_predictions: bool,
 ) -> DenseGrid<'s> {
     use crate::pk::readouts::{governing_records, individual_predictions_at, record_inputs};
     let nan = || vec![f64::NAN; readouts.len()];
@@ -165,7 +169,11 @@ fn dense_grid<'s>(
     let mut last = None;
     for rec in governing_records(subject, readouts).unwrap_or_default() {
         if last != Some(rec) {
-            let (cov, occ, t) = record_inputs(subject, rec);
+            // Covariate values from the population as read; the occasion label (a derived
+            // `iov_occasion` rule writes it into the route population) and the clock from
+            // the route subject (#3456).
+            let (_, occ, t) = record_inputs(subject, rec);
+            let (cov, _, _) = record_inputs(vsubject, rec);
             let eta = combined_for(occ);
             let indiv = model.indiv_param_value_map(theta, &eta, cov, t, mix_class);
             recs.push(GridRecord { cov, eta, indiv });
@@ -173,7 +181,7 @@ fn dense_grid<'s>(
         }
         at.push(recs.len() - 1);
     }
-    DenseGrid { unsupported, ipred, pred, at, recs }
+    DenseGrid { unsupported, ipred, pred, at, recs, cmt }
 }
 
 /// Readouts for a dense aggregate (#3423) over `[lo, hi]` of session `s`: the grid
@@ -199,22 +207,40 @@ fn aggregate_readouts(
 
 /// Compute all [derived] and [output] columns post-fit, storing results in
 /// each SubjectResult's `extra_columns` field.
+/// `population` is the route population (pruned by `fitted_population`): it decides
+/// each subject's engine, predictions, compartment states and occasion labels.
+/// `values` holds the same subjects and records as read, before the prune: every
+/// covariate value `[derived]` or `[output]` reads comes from it, so the prune decides
+/// only the route, never a value (#3456). Callers that never prune pass the same
+/// population twice.
 /// `mixest` (#985) is the fitted per-subject mixture class (0-based); `None` for
 /// non-mixture fits. `[derived]` / `[output]` expressions and `pk_param_fn` can
 /// branch on `MIXNUM`, so each subject's columns are evaluated under its own class
 /// guard rather than the class-1 default.
 pub(crate) fn compute_extra_output_columns(
-    model: &CompiledModel, population: &Population, theta: &[f64],
+    model: &CompiledModel, population: &Population, values: &Population, theta: &[f64],
     kappas_per_subject: &[Vec<DVector<f64>>], subjects: &mut [SubjectResult],
     mixest: Option<&[usize]>,
 ) {
     use crate::types::{AggFunction, DerivedContext, DerivedKind, IntegralStep, IntegralWindow};
 
+    debug_assert_eq!(
+        values.subjects.len(),
+        population.subjects.len(),
+        "`values` must hold the same subjects as `population` (#3456)"
+    );
     for (si, sr) in subjects.iter_mut().enumerate() {
         // `MIXNUM` is 1-based; `mixest` is the 0-based fitted class.
         let mix_class: Option<usize> = mixest.and_then(|m| m.get(si)).map(|&c| c + 1);
         let _mix_guard = mix_class.map(crate::parser::model_parser::MixtureClassGuard::enter);
         let subject = &population.subjects[si];
+        let vsubject = &values.subjects[si];
+        debug_assert!(
+            vsubject.obs_times.len() == subject.obs_times.len()
+                && vsubject.doses.len() == subject.doses.len()
+                && vsubject.pk_only_times.len() == subject.pk_only_times.len(),
+            "`values` must hold the same records as `population` (#3456)"
+        );
         let eta_hat = sr.eta.as_slice();
         let n_obs = sr.ipred.len();
 
@@ -305,7 +331,7 @@ pub(crate) fn compute_extra_output_columns(
         let mut per_obs_tad: Vec<f64> = Vec::with_capacity(n_obs);
 
         for (j, eta_full) in per_obs_eta_full.iter().enumerate() {
-            let cov_j = subject.obs_cov(j);
+            let cov_j = vsubject.obs_cov(j);
             // Evaluate at this observation's time so the sdtab individual-parameter
             // columns honour the `TIME` built-in per row, matching IPRED (#610): the
             // TIME as written, the clock the prediction's parameters read (#1969).
@@ -441,18 +467,30 @@ pub(crate) fn compute_extra_output_columns(
         let mut prev_derived_vecs: HashMap<String, Vec<f64>> = HashMap::new();
 
         for spec in &model.derived_exprs {
-            // Session-restricted LOCF of the earlier `[derived]` columns at grid time `t`.
+            // `cmt = N` (#3443): the compartment grid points read, and the only CMT whose
+            // observation rows count.
+            let col_cmt = match &spec.kind {
+                DerivedKind::Aggregate { cmt, .. }
+                | DerivedKind::Integral { cmt, .. }
+                | DerivedKind::At { cmt, .. } => *cmt,
+                DerivedKind::PerRow { .. } => None,
+            };
+            let row_on_cmt = |j: usize| col_cmt.map_or(true, |n| subject.obs_cmts[j] == n);
+            // Session-restricted LOCF of the earlier `[derived]` columns at grid time `t`,
+            // over the rows on the column's CMT only: a grid point reads `CMT` as `N`, so it
+            // must not carry a value forward from a row on another CMT (#3461 review).
             let grid_prev_at = |t: f64, s: usize| -> HashMap<String, f64> {
                 prev_derived_vecs
                     .iter()
                     .map(|(name, vals)| {
-                        let val = session_obs[s]
-                            .iter()
-                            .map(|&j| (subject.obs_times[j], vals[j]))
+                        let rows = session_obs[s].iter().copied().filter(|&j| row_on_cmt(j));
+                        let first = rows.clone().next();
+                        let val = rows
+                            .map(|j| (subject.obs_times[j], vals[j]))
                             .filter(|&(obs_t, _)| obs_t <= t + 1e-12)
                             .last()
                             .map(|(_, v)| v)
-                            .or_else(|| session_obs[s].first().map(|&j| vals[j]))
+                            .or_else(|| first.map(|j| vals[j]))
                             .unwrap_or(f64::NAN);
                         (name.clone(), val)
                     })
@@ -467,19 +505,11 @@ pub(crate) fn compute_extra_output_columns(
                 // under IOV/TV-cov lag.
                 (tafd, tad_at_time(subject, t, &dose_lagtimes))
             };
-            // `cmt = N` (#3443): the compartment grid points read, and the only CMT whose
-            // observation rows count.
-            let col_cmt = match &spec.kind {
-                DerivedKind::Aggregate { cmt, .. }
-                | DerivedKind::Integral { cmt, .. }
-                | DerivedKind::At { cmt, .. } => *cmt,
-                DerivedKind::PerRow { .. } => None,
-            };
-            let row_on_cmt = |j: usize| col_cmt.map_or(true, |n| subject.obs_cmts[j] == n);
             let dense_at = |rs: &[crate::pk::readouts::Readout]| {
                 dense_grid(
                     model,
                     subject,
+                    vsubject,
                     theta,
                     eta_hat,
                     subj_kappas,
@@ -1077,8 +1107,9 @@ pub(crate) fn compute_extra_output_columns(
                                     time: t,
                                     tafd: tafd_k,
                                     tad: tad_k,
-                                    // A grid point has no row, so no CMT (#3445).
-                                    cmt: f64::NAN,
+                                    // A grid point has no row: its CMT is the column's
+                                    // `cmt = N` (#3457), else NaN (#3445).
+                                    cmt: col_cmt.map_or(f64::NAN, |n| n as f64),
                                     prev_derived: &grid_prev_t,
                                     compartments: grid_cmts,
                                     compartment_names: model_cmt_names,
