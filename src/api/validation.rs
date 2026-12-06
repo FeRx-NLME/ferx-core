@@ -3177,6 +3177,39 @@ pub(crate) fn check_ltbs_model(model: &CompiledModel) -> Vec<Diagnostic> {
     diags
 }
 
+/// `interaction = false` on `method = laplace` (#3156) where the frozen-`R⁰` objective is not
+/// wired yet: `E_LAPLACE_INTERACTION_SCOPE` (block `fit_options`). NONMEM's `LAPLACE` without
+/// `INTERACTION` keeps an M3 row's likelihood at the conditional prediction, which the frozen
+/// likelihood does not do; a mixture's class objective and an IOV subject's stacked integrand
+/// do not take the frozen variance. A variance that does not read the prediction is the
+/// interaction objective, so it is never refused.
+pub(crate) fn check_laplace_interaction(
+    model: &CompiledModel, options: &FitOptions,
+) -> Vec<Diagnostic> {
+    let laplace = options.method_chain().contains(&crate::types::EstimationMethod::Laplace);
+    if !laplace || options.laplace_interaction || !model.has_f_dependent_variance() {
+        return Vec::new();
+    }
+    let bloq = options.bloq_method.unwrap_or_else(|| model.bloq_in_force());
+    let why = if bloq == crate::types::BloqMethod::M3 {
+        "M3 censoring (`bloq_method = m3`)"
+    } else if model.mixture.is_some() {
+        "a [mixture] model"
+    } else if model.n_kappa > 0 {
+        "a model with between-occasion variability (kappa)"
+    } else {
+        return Vec::new();
+    };
+    vec![Diagnostic::error(
+        "E_LAPLACE_INTERACTION_SCOPE",
+        format!(
+            "[fit_options] interaction = false on method = laplace is not supported yet with \
+             {why}; drop `interaction = false` to fit with interaction"
+        ),
+    )
+    .with_block("fit_options")]
+}
+
 /// IIV on residual error (`iiv_on_ruv`, #409) the fit cannot represent (#1788):
 ///
 /// - `E_IIV_ON_RUV_SHARED_ETA` (block `error_model`): the residual-error η is also used in
@@ -3948,6 +3981,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
     // its; listed here so `ferx check` reports what `fit()` refuses (#1788).
     diags.extend(check_ltbs_model(model));
     diags.extend(check_iiv_on_ruv(model, options));
+    diags.extend(check_laplace_interaction(model, options));
 
     // A fixed-effects-only model (`n_eta = 0`, #989 / #1007) has no latent variable, so every
     // estimator whose objective *is* an integral over η degenerates. SAEM's E-step is empty: it runs,

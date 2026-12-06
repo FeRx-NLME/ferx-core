@@ -261,7 +261,14 @@ pub(crate) fn method_label(options: &crate::types::FitOptions) -> &'static str {
     match options.agq_nodes() {
         Some(1) => "laplace",
         Some(_) => "agq",
-        None if crate::types::interaction_for(options.method, options.interaction) => "focei",
+        None if crate::types::interaction_for(
+            options.method,
+            options.interaction,
+            options.laplace_interaction,
+        ) =>
+        {
+            "focei"
+        }
         None => "foce",
     }
 }

@@ -12097,9 +12097,11 @@ pub fn apply_method_option(opts: &mut FitOptions, value: &str) -> Result<(), Str
         // thiotepa model of #1415 — and every SAEM-vs-FOCEI comparison
         // built on that number compared two different objectives. A
         // `foce` / `focei` *stage* still sets its own flag per stage in
-        // `api::fit` (FOCEI on, FOCE off).
-        opts.interaction = crate::types::interaction_for(*chain.last().unwrap(), opts.interaction);
-        opts.method = *chain.last().unwrap();
+        // `api::fit` (FOCEI on, FOCE off). A `laplace` stage reads its own key there
+        // (`laplace_interaction`), which must not reach the flag other stages inherit (#3156).
+        let last = *chain.last().unwrap();
+        opts.interaction = crate::types::interaction_for(last, opts.interaction, opts.interaction);
+        opts.method = last;
         opts.methods = chain;
     } else {
         let m = parse_method_token(raw)?;
@@ -12108,7 +12110,7 @@ pub fn apply_method_option(opts: &mut FitOptions, value: &str) -> Result<(), Str
         // `foce` clears the flag as `focei` sets it (#1710): left at the `true`
         // default, a file `method = foce` scored its SIR weights and CWRES under
         // the FOCEI marginal while estimating under the FOCE one.
-        opts.interaction = crate::types::interaction_for(m, opts.interaction);
+        opts.interaction = crate::types::interaction_for(m, opts.interaction, opts.interaction);
     }
     opts.user_set_keys.push("method".to_string());
     Ok(())
@@ -12772,6 +12774,10 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
             }
             opts.n_agq = v;
         }
+        // `method = laplace` only (#3156): `false` is NONMEM `LAPLACE` without `INTERACTION`.
+        // Only the Laplace stage reads it (`interaction_for`), so a `gn` stage before it keeps
+        // its own flag and the key's order in the block is moot.
+        "interaction" => opts.laplace_interaction = parse_bool("interaction")?,
         "imp_samples" => {
             let v = parse_usize("imp_samples")?;
             if v < 2 {

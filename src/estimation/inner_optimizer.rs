@@ -940,9 +940,9 @@ impl EbeVariance {
     /// **single** decision every FOCE-path caller reads, so the EBE search and the
     /// marginal it feeds cannot disagree about it.
     ///
-    /// `Population` exactly when the marginal these EBEs feed is the Sheiner–Beal one —
-    /// interaction off and no quadrature — and the error model's variance depends on the
-    /// prediction. Keyed on the **marginal**, not on the estimator: the `interaction`
+    /// `Population` exactly when the marginal these EBEs feed holds `R⁰` — the Sheiner–Beal
+    /// one (interaction off, no quadrature) or a non-interaction `laplace` stage's (any node
+    /// count, #3156) — and the error model's variance depends on the prediction. Keyed on the **marginal**, not on the estimator: the `interaction`
     /// flag is what `foce_subject_nll` reads, so `method = foce` with a caller-supplied
     /// `interaction = true` scores (and must solve EBEs for) the FOCEI marginal, while a
     /// non-interaction SAEM, IMP, Bayes or VI fit reports its OFV, covariance and SIR
@@ -950,22 +950,29 @@ impl EbeVariance {
     /// estimators' own E-steps sample the conditional posterior and never come here).
     /// Additive error is `Conditional`: its variance is constant in `f`, so the two
     /// conventions are the same objective and the conditional path stays bit-identical.
+    ///
+    /// The `laplace` stage's marginal is the Laplace one of the same frozen objective
+    /// ([`crate::types::HessianAnchor::ExactFrozen`]).
     pub(crate) fn for_stage(
         method: crate::types::EstimationMethod, interaction: bool, n_agq: usize,
         model: &CompiledModel,
     ) -> Self {
-        let sheiner_beal =
-            !interaction && crate::types::FitOptions::agq_nodes_for(method, n_agq).is_none();
-        if sheiner_beal && model.has_f_dependent_variance() {
+        let frozen = !interaction
+            && (method == crate::types::EstimationMethod::Laplace
+                || crate::types::FitOptions::agq_nodes_for(method, n_agq).is_none());
+        if frozen && model.has_f_dependent_variance() {
             Self::Population
         } else {
             Self::Conditional
         }
     }
 
-    /// [`Self::for_stage`] for a stage's resolved options.
+    /// [`Self::for_stage`] for a stage's resolved options. A `laplace` stage reads its own key,
+    /// as [`crate::types::FitOptions::hessian_anchor`] does (#3156).
     pub(crate) fn for_options(options: &crate::types::FitOptions, model: &CompiledModel) -> Self {
-        Self::for_stage(options.method, options.interaction, options.n_agq, model)
+        let laplace = options.method == crate::types::EstimationMethod::Laplace;
+        let interaction = if laplace { options.laplace_interaction } else { options.interaction };
+        Self::for_stage(options.method, interaction, options.n_agq, model)
     }
 }
 

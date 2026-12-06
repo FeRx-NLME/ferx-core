@@ -1165,6 +1165,8 @@ fn fit_unstamped(
     // Monte-Carlo method at every stage. `E_IIV_ON_RUV_SHARED_ETA` /
     // `E_IIV_ON_RUV_METHOD` (#1788).
     first_error(&crate::api::validation::check_iiv_on_ruv(model, options))?;
+    // `interaction = false` on `method = laplace` where it is not wired yet (#3156).
+    first_error(&crate::api::validation::check_laplace_interaction(model, options))?;
     // Data-dependent fatal checks (covariates present, per-CMT scaling and
     // per-CMT error-model coverage). These can't run in the parser — it doesn't
     // see the data. `ferx check` runs the same `check_model_data` to report
@@ -1667,8 +1669,10 @@ fn saem_reported_objective(
             let mut o = opts.clone();
             o.method = EstimationMethod::Laplace;
             o.methods = Vec::new();
-            o.interaction =
-                crate::types::interaction_for(EstimationMethod::Laplace, opts.interaction);
+            // The conditional quadrature whatever SAEM's flag: `interaction = false` is a
+            // `method = laplace` key (#3156), not this readout's, so a non-interaction SAEM fit
+            // keeps its conditional EBEs and integrand.
+            o.laplace_interaction = true;
             o.n_agq = n_nodes;
             o.inner_tol = o.inner_tol.min(1e-8);
             let warm =
@@ -2210,6 +2214,8 @@ fn fit_inner(
     // top-level options do not carry (#2994 review r2). `None` while no stage the check can
     // re-score owns it.
     let mut objective_stage_opts: Option<FitOptions> = None;
+    // A chained `agq_eval_only` owner's modes `(η̂, κ̂)`, its contributions' (#3156).
+    let mut objective_modes = None;
     // A VI stage's result must survive later stages of a chain: `method = [vi, imp]`
     // is the *recommended* way to finish a VI fit, and reading `vi` off only the
     // final stage would silently discard it exactly when it was used correctly.
@@ -2389,7 +2395,8 @@ fn fit_inner(
         stage_opts.method = method;
         stage_opts.methods = Vec::new();
         // Per-stage interaction flag: FOCEI=on, FOCE=off, others inherit from user options.
-        stage_opts.interaction = crate::types::interaction_for(method, options.interaction);
+        stage_opts.interaction =
+            crate::types::interaction_for(method, options.interaction, options.laplace_interaction);
         // AGQ resolves `auto` to L-BFGS, because it *has* a gradient: the analytic
         // posterior-weighted score over the quadrature nodes (`estimation::agq`), with the
         // reconverged-FD gradient as the always-correct fallback.
@@ -2472,8 +2479,13 @@ fn fit_inner(
             objective_stage_opts = Some(stage_opts.clone());
             match result.as_mut() {
                 // Chained: keep the estimator's parameters and replace only the OFV, so the
-                // reported objective is the quadrature marginal at the point it reached.
-                Some(prev) => prev.ofv = ofv,
+                // reported objective is the quadrature marginal at the point it reached. Its
+                // contributions are scored at the readout's own modes, which a non-interaction
+                // Laplace moves off the estimator's EBEs (#3156).
+                Some(prev) => {
+                    prev.ofv = ofv;
+                    objective_modes = Some((eta_hats, kappas));
+                }
                 // Standalone: there is nothing to preserve, so this becomes the canonical
                 // result at the (unchanged) initial parameters.
                 None => {
@@ -2781,6 +2793,7 @@ fn fit_inner(
         // so it becomes the owner of the published `ofv` (#1303).
         objective_stage = Some(method);
         objective_stage_opts = Some(stage_opts.clone());
+        objective_modes = None;
         result = Some(stage_result);
 
         // SAEM's reported objective (#2973): by default NONMEM's SAEM objective (SAEMOBJ),
@@ -2961,7 +2974,11 @@ fn fit_inner(
     // SIR ESS of 4.9 / 1000 where the fitted marginal gives 396. Shadowed, so no reader below
     // can reach the unresolved flag.
     let post_opts = FitOptions {
-        interaction: crate::types::interaction_for(final_method, options.interaction),
+        interaction: crate::types::interaction_for(
+            final_method,
+            options.interaction,
+            options.laplace_interaction,
+        ),
         ..options.clone()
     };
     let options = &post_opts;
@@ -2978,7 +2995,8 @@ fn fit_inner(
     // would have reported zero of everything. The `bool` is what the `.then()` used to decide.
     let ode_model = integrates_odes(model);
     // A quadrature objective's own `(n_agq, anchor)`, so each subject's contribution is its
-    // term (#3149). Not a mixture's: its class-marginal is not split by subject.
+    // term (#3149), at its own modes. Not a mixture's: its class-marginal is not split by
+    // subject.
     let agq_term = objective_stage_opts
         .as_ref()
         .filter(|_| mixest_classes.is_none())
@@ -2995,7 +3013,12 @@ fn fit_inner(
             &result.kappas,
             options.interaction,
             mixest_classes.as_deref(),
-            agq_term,
+            agq_term.map(|(n, anchor)| {
+                let (e, k) = objective_modes
+                    .as_ref()
+                    .map_or((&result.eta_hats, &result.kappas), |m| (&m.0, &m.1));
+                (n, anchor, &e[..], &k[..])
+            }),
             ode_model,
         )
     });
