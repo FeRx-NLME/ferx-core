@@ -1239,6 +1239,53 @@ fn derived_cmt_restricts_rows_to_that_compartment() {
     }
 }
 
+/// #3457: a grid point of a `cmt = N` column reads `CMT` as `N`, on the dense aggregate and on
+/// the grid integral alike. A `CMT == 2` filter keeps every grid point (bit-identical to no
+/// filter; before the fix it dropped them all, giving NaN), and a value reading `CMT` doubles
+/// the column exactly (scaling by 2 is exact in binary). A grid column with no `cmt=` keeps
+/// `CMT` NaN, so its `CMT == 1` filter drops every point.
+#[test]
+fn dense_grid_point_reads_cmt_from_the_columns_cmt_n() {
+    let model = dense::metabolite_model(
+        "  MAX2 = max(IPRED, step=0.1, cmt=2)
+           MAX2F = max(IPRED, CMT == 2, step=0.1, cmt=2)
+           MAX2V = max(IPRED * CMT, step=0.1, cmt=2)
+           AUC2 = integral(IPRED, from=0, to=24, cmt=2)
+           AUC2F = integral(IPRED, CMT == 2, from=0, to=24, cmt=2)
+           AUC2V = integral(IPRED * CMT, from=0, to=24, cmt=2)",
+    );
+    let res = dense::fit_on("t3457", &model, &dense::two_cmt_csv(), None);
+    assert!(
+        !res.warnings.iter().any(|w| w.contains("W_DERIVED_DENSE_UNSUPPORTED")),
+        "{:?}",
+        res.warnings
+    );
+    for sr in &res.subjects {
+        for (base, filtered, valued) in [("MAX2", "MAX2F", "MAX2V"), ("AUC2", "AUC2F", "AUC2V")] {
+            let b = dense::col(sr, base)[0];
+            assert!(b.is_finite() && b > 0.0, "{base} = {b}");
+            assert_eq!(dense::col(sr, filtered)[0].to_bits(), b.to_bits(), "{filtered}");
+            assert_eq!(dense::col(sr, valued)[0].to_bits(), (2.0 * b).to_bits(), "{valued}");
+        }
+    }
+    // No `cmt=` (single-compartment subjects, so the grid is supported): `CMT` stays NaN.
+    let model = dense::oral_model(
+        "TVCL * exp(ETA_CL)",
+        false,
+        "  MAX = max(IPRED, step=0.1)
+  MAXF = max(IPRED, CMT == 1, step=0.1)
+           AUC = integral(IPRED, from=0, to=24)
+  AUCF = integral(IPRED, CMT == 1, from=0, to=24)",
+    );
+    let res = dense::fit_on("t3457n", &model, &dense::sparse_csv(None), None);
+    for sr in &res.subjects {
+        assert!(dense::col(sr, "MAX")[0].is_finite());
+        assert!(dense::col(sr, "AUC")[0].is_finite());
+        assert!(dense::col(sr, "MAXF").iter().all(|x| x.is_nan()));
+        assert!(dense::col(sr, "AUCF").iter().all(|x| x.is_nan()));
+    }
+}
+
 /// T12 (#3423): a window is `[from, to)` plus the left limit at `to`. On IV boluses the peak
 /// of a window is its own dose's C0 (a closed right edge read after the next dose would take
 /// that dose's), and the trough is the level just before the next dose (dropping the left limit

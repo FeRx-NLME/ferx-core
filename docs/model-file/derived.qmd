@@ -38,7 +38,7 @@ where `name` becomes a new sdtab column and `expression` is evaluated for every 
 | `TAFD` | Time after first dose |
 | `TAD` | Time after most recent dose (SS-aware) |
 | `TIME` | Nominal time |
-| `CMT` | The row's compartment, as in the sdtab `CMT` column (#3445). `NaN` at a [model-grid](#on-the-model-grid-step-window) point, which has no row |
+| `CMT` | The row's compartment, as in the sdtab `CMT` column (#3445). At a [model-grid](#on-the-model-grid-step-window) point, which has no row: the column's [`cmt = N`](#several-observed-compartments-cmt-n) (#3457), else `NaN` |
 | `compartments[i]` | Amount/concentration in ODE compartment `i` (0-based) or equivalent analytical state |
 | *state name* (ODE) | Named ODE state variable directly, e.g. `Ce`, `depot`, `A_central` |
 
@@ -156,7 +156,7 @@ TAM_TAU = integral(1.0, IPRED > MEC, window=24, anchor=0, step=0.1)  # time abov
 
 ### Several observed compartments (`cmt = N`)
 
-A subject observed on more than one compartment (a parent and its metabolite, a PK and a PD endpoint) gives a grid point no compartment to read: a grid point has no data row, so no `CMT`. Name it with `cmt = N` on `max`, `min`, `tmax` or `integral` (#3443):
+A subject observed on more than one compartment (a parent and its metabolite, a PK and a PD endpoint) gives a grid point no compartment to read: a grid point has no data row, so no `CMT` of its own. Name it with `cmt = N` on `max`, `min`, `tmax` or `integral` (#3443):
 
 ```
 [scaling]
@@ -172,12 +172,12 @@ A subject observed on more than one compartment (a parent and its metabolite, a 
 
 `cmt = N` does two things:
 
-- grid points read what an observation on CMT `N` reads: its `y[CMT=N]` output and its `[scaling]` entry;
+- grid points read what an observation on CMT `N` reads: its `y[CMT=N]` output and its `[scaling]` entry, and `CMT` reads `N` in the column's filter and value (#3457);
 - only observation rows on CMT `N` contribute, with or without `step=`. Without `cmt=`, `max(IPRED)` mixes parent and metabolite rows. On a `DV` aggregate it only selects rows.
 
 `N` is a positive integer naming a compartment the model reads: a `y[CMT=N]` key under a per-compartment output, otherwise an `obs_scale[CMT=N]` key under per-compartment `[scaling]` (which may exceed the compartment count, since a single output reads every CMT alike), otherwise one of its compartments. Under per-compartment `[scaling]` it must have a scale. Anything else is a parse error. A column that reads the grid with no `cmt=` is `NaN` for a subject observed on several compartments, with `W_DERIVED_DENSE_UNSUPPORTED` saying how to name one. A subject observed on one compartment needs no `cmt=`; naming another compartment reads that one.
 
-A row filter on `CMT` is no substitute: a grid point has no data row, so no `CMT` for it to test.
+A row filter on `CMT` is no substitute: without `cmt = N`, a grid point's `CMT` is `NaN`, so `CMT == 2` drops every grid point.
 
 ## Naming rules
 

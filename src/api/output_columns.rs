@@ -556,8 +556,9 @@ pub(crate) fn compute_extra_output_columns(
                                     time: t_raw,
                                     tafd,
                                     tad,
-                                    // A grid point has no row, so no CMT (#3445).
-                                    cmt: f64::NAN,
+                                    // A grid point has no row: its CMT is the column's
+                                    // `cmt = N` (#3457), else NaN (#3445).
+                                    cmt: col_cmt.map_or(f64::NAN, |n| n as f64),
                                     prev_derived: &prev,
                                     // Dense compartment states are a follow-up (#3423 §6).
                                     compartments: &[],
@@ -977,8 +978,9 @@ pub(crate) fn compute_extra_output_columns(
                                     time: t,
                                     tafd: tafd_k,
                                     tad: tad_k,
-                                    // A grid point has no row, so no CMT (#3445).
-                                    cmt: f64::NAN,
+                                    // A grid point has no row: its CMT is the column's
+                                    // `cmt = N` (#3457), else NaN (#3445).
+                                    cmt: col_cmt.map_or(f64::NAN, |n| n as f64),
                                     prev_derived: &grid_prev_t,
                                     compartments: grid_cmts,
                                     compartment_names: model_cmt_names,
