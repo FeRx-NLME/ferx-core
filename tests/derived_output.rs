@@ -1296,6 +1296,33 @@ fn dense_grid_point_reads_cmt_from_the_columns_cmt_n() {
     }
 }
 
+/// #3461 review: a grid point of a `cmt = N` column carries an earlier `[derived]` column
+/// forward from the last row on CMT `N` only. `ISM` is 1 on the metabolite rows and 0 on the
+/// parent rows, which alternate (`two_cmt_csv`), so before the fix a grid point after a parent
+/// sample (or before the first metabolite one) saw `ISM == 0` and the filter dropped it. Now the
+/// filtered aggregate and integral equal the unfiltered ones bit for bit.
+#[test]
+fn dense_grid_locf_reads_only_rows_on_the_columns_cmt() {
+    let model = dense::metabolite_model(
+        "  ISM = if (CMT == 2) 1 else 0\n  \
+         MAX2 = max(IPRED, step=0.1, cmt=2)\n  \
+         MAX2F = max(IPRED, ISM == 1, step=0.1, cmt=2)\n  \
+         AUC2 = integral(IPRED, from=0, to=24, cmt=2)\n  \
+         AUC2F = integral(IPRED, ISM == 1, from=0, to=24, cmt=2)",
+    );
+    let res = dense::fit_on("t3461", &model, &dense::two_cmt_csv(), None);
+    for sr in &res.subjects {
+        // The fixture straddles: `ISM` takes both values across the rows.
+        let ism = dense::col(sr, "ISM");
+        assert!(ism.contains(&0.0) && ism.contains(&1.0), "{ism:?}");
+        for (base, filtered) in [("MAX2", "MAX2F"), ("AUC2", "AUC2F")] {
+            let b = dense::col(sr, base)[0];
+            assert!(b.is_finite() && b > 0.0, "{base} = {b}");
+            assert_eq!(dense::col(sr, filtered)[0].to_bits(), b.to_bits(), "{filtered}");
+        }
+    }
+}
+
 /// T12 (#3423): a window is `[from, to)` plus the left limit at `to`. On IV boluses the peak
 /// of a window is its own dose's C0 (a closed right edge read after the next dose would take
 /// that dose's), and the trough is the level just before the next dose (dropping the left limit

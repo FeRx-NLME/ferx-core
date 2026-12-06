@@ -406,18 +406,28 @@ pub(crate) fn compute_extra_output_columns(
         let mut prev_derived_vecs: HashMap<String, Vec<f64>> = HashMap::new();
 
         for spec in &model.derived_exprs {
-            // Session-restricted LOCF of the earlier `[derived]` columns at grid time `t`.
+            // `cmt = N` (#3443): the compartment grid points read, and the only CMT whose
+            // observation rows count.
+            let col_cmt = match &spec.kind {
+                DerivedKind::Aggregate { cmt, .. } | DerivedKind::Integral { cmt, .. } => *cmt,
+                DerivedKind::PerRow { .. } => None,
+            };
+            let row_on_cmt = |j: usize| col_cmt.map_or(true, |n| subject.obs_cmts[j] == n);
+            // Session-restricted LOCF of the earlier `[derived]` columns at grid time `t`,
+            // over the rows on the column's CMT only: a grid point reads `CMT` as `N`, so it
+            // must not carry a value forward from a row on another CMT (#3461 review).
             let grid_prev_at = |t: f64, s: usize| -> HashMap<String, f64> {
                 prev_derived_vecs
                     .iter()
                     .map(|(name, vals)| {
-                        let val = session_obs[s]
-                            .iter()
-                            .map(|&j| (subject.obs_times[j], vals[j]))
+                        let rows = session_obs[s].iter().copied().filter(|&j| row_on_cmt(j));
+                        let first = rows.clone().next();
+                        let val = rows
+                            .map(|j| (subject.obs_times[j], vals[j]))
                             .filter(|&(obs_t, _)| obs_t <= t + 1e-12)
                             .last()
                             .map(|(_, v)| v)
-                            .or_else(|| session_obs[s].first().map(|&j| vals[j]))
+                            .or_else(|| first.map(|j| vals[j]))
                             .unwrap_or(f64::NAN);
                         (name.clone(), val)
                     })
@@ -432,13 +442,6 @@ pub(crate) fn compute_extra_output_columns(
                 // under IOV/TV-cov lag.
                 (tafd, tad_at_time(subject, t, &dose_lagtimes))
             };
-            // `cmt = N` (#3443): the compartment grid points read, and the only CMT whose
-            // observation rows count.
-            let col_cmt = match &spec.kind {
-                DerivedKind::Aggregate { cmt, .. } | DerivedKind::Integral { cmt, .. } => *cmt,
-                DerivedKind::PerRow { .. } => None,
-            };
-            let row_on_cmt = |j: usize| col_cmt.map_or(true, |n| subject.obs_cmts[j] == n);
             let dense_at = |rs: &[crate::pk::readouts::Readout]| {
                 dense_grid(
                     model,
