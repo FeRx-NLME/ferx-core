@@ -936,6 +936,66 @@ mod tests {
         assert!(worst < 1e-14, "{worst:e}: {got:?} vs {want:?}");
     }
 
+    /// 2g (#3442, review 3447 #2): a closed-form transit model takes the walk, then the Form C
+    /// pass: readouts at the observations are the sdtab `IPRED`, and between records an added
+    /// sample (`V` constant, so the added record leaves the walk's parameters alone).
+    #[test]
+    fn form_c_readouts_on_the_transit_walk() {
+        let model = parse_model_string(
+            "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  theta TVMTT(1.5, 0.01, 50.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+  MTT = TVMTT
+  NTR = 3
+[structural_model]
+  pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)
+[scaling]
+  y = central / V + 0.5 * TIME / (TIME + 4)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+",
+        )
+        .unwrap();
+        let wt = |_: f64| 70.0;
+        let subj = subject_from("fc2g", &oral_csv("WT", &wt, &[]), None);
+        assert!(super::super::absorption_walk::walk_structural(&model, &subj));
+        let theta = model.default_params.theta.clone();
+        let ipred = crate::pk::compute_predictions_with_tv(&model, &subj, &theta, &[0.0]);
+        let ts = [0.7, 13.0, 26.0];
+        let mut rs: Vec<Readout> = subj.obs_times.iter().map(|&t| Readout::after(t)).collect();
+        rs.extend(ts.iter().map(|&t| Readout::after(t)));
+        rs.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let none: [Vec<f64>; 0] = [];
+        let got = individual_predictions_at(&model, &subj, &theta, &[0.0], &none, &rs).unwrap();
+        let mut worst = 0.0_f64;
+        for (j, &t) in subj.obs_times.iter().enumerate() {
+            let k = rs.iter().position(|r| r.time == t).unwrap();
+            let gap = (got[k] - ipred[j]).abs() / ipred[j];
+            assert!(gap.is_finite(), "t = {t}: {} vs {}", got[k], ipred[j]);
+            worst = worst.max(gap);
+        }
+        for &t in &ts {
+            let oracle = added_sample(&model, &format!("fc2g{t}"), &oral_csv("WT", &wt, &[t]), t);
+            let k = rs.iter().position(|r| r.time == t).unwrap();
+            let gap = (got[k] - oracle).abs() / oracle;
+            assert!(gap.is_finite(), "t = {t}: {} vs {oracle}", got[k]);
+            worst = worst.max(gap);
+        }
+        eprintln!("2g transit Form C readouts vs IPRED / added sample, worst: {worst:e}");
+        // Measured 1.8e-16.
+        assert!(worst < 1e-13, "{worst:e}");
+        // Live: the `TIME` term moves the 0.7 h readout by > 1e-2 against the bare concentration.
+        let k = rs.iter().position(|r| r.time == 0.7).unwrap();
+        let tterm = 0.5 * 0.7 / 4.7;
+        assert!(tterm / got[k] > 1e-2, "fixture inert: {}", got[k]);
+    }
+
     /// A 2-cpt closed-form transit model, with one κ on the parameter `kappa_on` names
     /// (`"CL"` or `"V1"`).
     fn transit_model(kappa_on: Option<&str>) -> CompiledModel {
