@@ -1318,6 +1318,9 @@ fn ic_unavailable_line(result: &FitResult) -> &'static str {
             "AIC/BIC: n/a \u{2014} the SAEM objective is not a likelihood; set saem_ofv = imp \
              (or agq/focei) for information criteria"
         }
+        _ if result.method == EstimationMethod::SeqMap => {
+            "AIC/BIC: n/a \u{2014} the SEQMAP objective is a forecast score, not a likelihood"
+        }
         _ => "AIC/BIC: n/a \u{2014} the fit reports no likelihood",
     }
 }
@@ -2674,6 +2677,59 @@ pub fn write_conddist_outputs(result: &FitResult, model_name: &str) -> Vec<Strin
     messages
 }
 
+/// Write `{model_name}-seqmap.csv` for a SEQMAP fit (`FitResult::seqmap`); a no-op
+/// returning no message for every other fit. Returns the status lines to print.
+pub fn write_seqmap_outputs(result: &FitResult, model_name: &str) -> Vec<String> {
+    let Some(sm) = result.seqmap.as_ref() else {
+        return Vec::new();
+    };
+    let path = format!("{}-seqmap.csv", model_name);
+    vec![match write_seqmap_csv(sm, &result.eta_names, &path) {
+        Ok(()) => format!("Sequential forecasts written to {}", path),
+        Err(e) => format!("Warning: failed to write seqmap table: {}", e),
+    }]
+}
+
+/// One row per observation: `ID, TIME, DV, GROUP, FORECAST_IPRED, OFV_TERM`, then the
+/// `η̂_<k` of the row's group (one column per `eta_names` entry, named as declared).
+/// `GROUP = 1` is the a-priori forecast, whose ETAs are zero.
+pub(crate) fn write_seqmap_csv(
+    sm: &crate::types::SeqMapResult, eta_names: &[String], path: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut header = vec![
+        "ID".to_string(),
+        "TIME".into(),
+        "DV".into(),
+        "GROUP".into(),
+        "FORECAST_IPRED".into(),
+        "OFV_TERM".into(),
+    ];
+    header.extend(eta_names.iter().cloned());
+    writeln!(f, "{}", header.join(","))?;
+    for s in &sm.subjects {
+        for j in 0..s.obs_time.len() {
+            let g = s.group[j];
+            let mut row = vec![
+                s.id.clone(),
+                fmt_num(s.obs_time[j]),
+                fmt_num(s.dv[j]),
+                g.to_string(),
+                fmt_num(s.forecast_ipred[j]),
+                fmt_num(s.ofv_term[j]),
+            ];
+            let eta = g.checked_sub(1).and_then(|k| s.group_etas.get(k));
+            row.extend(
+                (0..eta_names.len())
+                    .map(|e| fmt_num(eta.and_then(|v| v.get(e)).copied().unwrap_or(f64::NAN))),
+            );
+            writeln!(f, "{}", row.join(","))?;
+        }
+    }
+    f.flush()
+}
+
 /// Format a numeric cell for CSV output: NaN → empty (missing), else 6 dp.
 ///
 /// Shared with `io::fitrx` (via its `fmt_f64` wrapper) so bundle CSVs and sdtab
@@ -3915,6 +3971,7 @@ mod tests {
             impmap_trace: None,
             bayes: None,
             vi: None,
+            seqmap: None,
             omega_iov: None,
             kappa_names: Vec::new(),
             kappa_fixed: Vec::new(),
@@ -5303,6 +5360,7 @@ mod tests {
             impmap_trace: None,
             bayes: None,
             vi: None,
+            seqmap: None,
             omega_iov: None,
             kappa_names: Vec::new(),
             kappa_fixed: Vec::new(),
@@ -6813,6 +6871,45 @@ mod tests {
         assert!(md.contains("| CL | 2.0000 (10.0%)"), "{md}");
         assert!(md.contains("**OMEGA**"), "{md}");
         assert!(md.contains("**SIGMA**"), "{md}");
+    }
+
+    /// A SEQMAP fit has no information criterion (`aic`/`bic` are `None`): the console says
+    /// why in SEQMAP's own words, the YAML writes `null` and the comparison table `n/a`, while
+    /// the same fit with values prints both — so a writer that always or never skips them, or
+    /// a message that names the wrong estimator, reddens this.
+    #[test]
+    fn a_seqmap_fit_prints_no_information_criteria() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let with = crate::types::test_helpers::minimal_fit_result();
+        let mut without = with.clone();
+        without.method = EstimationMethod::SeqMap;
+        without.aic = None;
+        without.bic = None;
+        let yaml = |r: &FitResult, name: &str| {
+            let path = dir.path().join(name);
+            write_estimates_yaml(r, path.to_str().unwrap()).expect("yaml write");
+            std::fs::read_to_string(&path).expect("yaml read")
+        };
+
+        let (sum_with, sum_without) = (format_summary(&with), format_summary(&without));
+        assert!(sum_with.contains("AIC:  110.0000") && sum_with.contains("BIC:  115.0000"));
+        assert!(!sum_with.contains("SEQMAP"), "{sum_with}");
+        assert!(
+            sum_without.contains("AIC/BIC: n/a \u{2014} the SEQMAP objective is a forecast score")
+                && !sum_without.contains("AIC:  ")
+                && !sum_without.contains("no likelihood"),
+            "{sum_without}"
+        );
+        let (y_with, y_without) = (yaml(&with, "with.yaml"), yaml(&without, "without.yaml"));
+        assert!(y_with.contains("  aic: 110.") && y_with.contains("  bic: 115."), "{y_with}");
+        assert!(
+            y_without.contains("  aic: null") && y_without.contains("  bic: null"),
+            "{y_without}"
+        );
+        assert!(!y_without.contains("NaN"), "{y_without}");
+        let md = format_comparison(&[("a".into(), &with), ("b".into(), &without)]);
+        assert!(md.contains("| AIC | 110.0000 | n/a |"), "{md}");
+        assert!(md.contains("| BIC | 115.0000 | n/a |"), "{md}");
     }
 
     #[test]

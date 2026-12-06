@@ -3438,6 +3438,7 @@ fn every_method_advertises_the_whole_covariance_key_group() {
         EstimationMethod::Bayes,
         EstimationMethod::Laplace,
         EstimationMethod::Vi,
+        EstimationMethod::SeqMap,
     ] {
         for k in covariance_keys() {
             let advertised = framework_keys().contains(k) || method_specific_keys(m).contains(k);
@@ -3702,6 +3703,10 @@ fn interaction_for_truth_table() {
     for inherited in [true, false] {
         assert!(interaction_for(FoceI, inherited), "FoceI, inherited {inherited}");
         assert!(!interaction_for(Foce, inherited), "Foce, inherited {inherited}");
+        assert!(
+            interaction_for(SeqMap, inherited),
+            "SeqMap (the bedside MAP weights by R(η)), inherited {inherited}"
+        );
         // Every other variant of the enum, so no pass-through method can be hard-wired.
         for m in [FoceGn, FoceGnHybrid, Saem, Imp, Impmap, Bayes, Laplace, Vi] {
             assert_eq!(
@@ -4042,7 +4047,7 @@ fn requires_random_effects_is_exactly_saem_imp_impmap_bayes() {
     for m in [Saem, Imp, Impmap, Bayes] {
         assert!(m.requires_random_effects(), "{m:?} must be a member");
     }
-    for m in [Foce, FoceI, FoceGn, FoceGnHybrid, Laplace, Vi] {
+    for m in [Foce, FoceI, FoceGn, FoceGnHybrid, Laplace, Vi, SeqMap] {
         assert!(!m.requires_random_effects(), "{m:?} must not be a member");
     }
 }

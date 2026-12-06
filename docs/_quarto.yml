@@ -113,6 +113,7 @@ website:
           - estimation/impmap.qmd
           - estimation/bayes.qmd
           - estimation/vi.qmd
+          - estimation/seqmap.qmd
           - estimation/parameterization.qmd
           - estimation/optimizers.qmd
           - estimation/tte.qmd
