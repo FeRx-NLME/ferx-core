@@ -155,10 +155,14 @@ fn d2_unread_column_is_declared_in_covariates() {
 #[test]
 fn e1_role_rename_tells_the_new_name() {
     for read in ["CONC", "conc"] {
-        let m = refusal_with("DV = CONC", &format!("X = {read}"));
-        assert!(m.starts_with(&format!("[derived] `X` reads `{read}`")), "{m}");
-        assert!(m.contains("which `[data]` renames to `DV`") && m.ends_with("write `DV`."), "{m}");
-        assert!(!m.contains("[covariates]") && !m.contains(UNKNOWN), "{m}");
+        // The whole text: every clause pinned (#3454 review row 2).
+        assert_eq!(
+            refusal_with("DV = CONC", &format!("X = {read}")),
+            format!(
+                "[derived] `X` reads `{read}`, which `[data]` renames to `DV`: the column is \
+                 read as `DV` only, so write `DV`."
+            )
+        );
     }
     let diags =
         check_derived_names(&model_with("DV = CONC", "X = CONC"), &population([Some(70.0); 2]));
@@ -181,6 +185,20 @@ fn e2_rename_of_another_role() {
 fn e3_non_role_rename() {
     let m = refusal_with("WT = weight", "X = weight");
     assert!(m.contains("which `[data]` renames to `WT`") && m.ends_with("write `WT`."), "{m}");
+}
+
+/// A name that is still a header of the data is that column, not a rename's old header
+/// (#3454 review row 1): `AMT = amt` maps a lower-case file header onto the role, and a
+/// swap leaves an `XCOV` column (from `B`) though `XCOV` itself is renamed to `A`. Both
+/// get the class-d advice for the column that exists. Mutation: test the renames before
+/// `input_columns`.
+#[test]
+fn e4_a_surviving_header_is_not_a_rename() {
+    for (data, read) in [("AMT = amt", "AMT"), ("A = XCOV\n  XCOV = B", "XCOV")] {
+        let m = refusal_with(data, &format!("X = {read}"));
+        assert!(m.contains(&format!("{DECLARE} `{read}` in `[covariates]`")), "{data}: {m}");
+        assert!(!m.contains("renames"), "{data}: {m}");
+    }
 }
 
 /// The `iov_column` keeps the `[covariates]` advice: declaring it reads it (#3452,
