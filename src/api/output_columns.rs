@@ -186,6 +186,11 @@ pub(crate) fn compute_extra_output_columns(
 ) {
     use crate::types::{AggFunction, DerivedContext, DerivedKind, IntegralStep, IntegralWindow};
 
+    debug_assert_eq!(
+        values.subjects.len(),
+        population.subjects.len(),
+        "`values` must hold the same subjects as `population` (#3456)"
+    );
     for (si, sr) in subjects.iter_mut().enumerate() {
         // `MIXNUM` is 1-based; `mixest` is the 0-based fitted class.
         let mix_class: Option<usize> = mixest.and_then(|m| m.get(si)).map(|&c| c + 1);
@@ -193,10 +198,10 @@ pub(crate) fn compute_extra_output_columns(
         let subject = &population.subjects[si];
         let vsubject = &values.subjects[si];
         debug_assert!(
-            values.subjects.len() == population.subjects.len()
-                && vsubject.obs_times.len() == subject.obs_times.len()
-                && vsubject.doses.len() == subject.doses.len(),
-            "`values` must hold the same subjects and records as `population` (#3456)"
+            vsubject.obs_times.len() == subject.obs_times.len()
+                && vsubject.doses.len() == subject.doses.len()
+                && vsubject.pk_only_times.len() == subject.pk_only_times.len(),
+            "`values` must hold the same records as `population` (#3456)"
         );
         let eta_hat = sr.eta.as_slice();
         let n_obs = sr.ipred.len();

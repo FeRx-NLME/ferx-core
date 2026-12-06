@@ -108,13 +108,19 @@ fn column(r: &FitResult, name: &str) -> Vec<f64> {
         .collect()
 }
 
-/// OFV and every IPRED, plus every column both fits emit, bit-identical between `r` and
-/// its `twin`.
+/// The individual-parameter echo both a fit and its twin carry, so the twin has sdtab
+/// columns to compare (#3460 review: without it the column loop below compared nothing).
+const OUT_CLV: &str = "[output]\n  CL\n  V\n";
+
+/// OFV and every IPRED, plus every column the twin emits (`CL`, `V`), bit-identical
+/// between `r` and its `twin`.
 fn assert_bits_equal_twin(r: &FitResult, twin: &FitResult) {
     assert_eq!(r.ofv.to_bits(), twin.ofv.to_bits(), "OFV {} vs twin {}", r.ofv, twin.ofv);
     for (s, t) in r.subjects.iter().zip(&twin.subjects) {
         let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&s.ipred), bits(&t.ipred), "IPRED bits, subject {}", s.id);
+        let names: Vec<&str> = t.extra_columns.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"CL") && names.contains(&"V"), "twin columns {names:?}");
         for (name, tv) in &t.extra_columns {
             let (_, sv) = s.extra_columns.iter().find(|(n, _)| n == name).unwrap();
             assert_eq!(bits(sv), bits(tv), "column `{name}` bits, subject {}", s.id);
@@ -135,9 +141,11 @@ fn analytical_derived_and_output_read_each_rows_value_with_twin_bits() {
   AC = integral(compartments[1], from=0, to=100, step=0.5)
 [output]
   WT
+  CL
+  V
 ";
     let r = fit_text("t3", &format!("{HEAD}{ANALYTICAL}{opts}{blocks}"), &data);
-    let twin = fit_text("t3twin", &format!("{HEAD}{ANALYTICAL}{opts}"), &data);
+    let twin = fit_text("t3twin", &format!("{HEAD}{ANALYTICAL}{opts}{OUT_CLV}"), &data);
     std::fs::remove_file(&data).ok();
 
     assert_eq!(column(&r, "XW"), WT_ROWS, "[derived] XW");
@@ -190,7 +198,8 @@ fn analytical_derived_and_output_read_each_rows_value_with_twin_bits() {
 #[test]
 fn ode_derived_reads_each_rows_value_with_twin_bits() {
     let data = temp("t4", "csv", DATA_WT);
-    let opts = "[fit_options]\n  method = foce\n  maxiter = 1\n  covariance = false\n";
+    let opts =
+        format!("[fit_options]\n  method = foce\n  maxiter = 1\n  covariance = false\n{OUT_CLV}");
     let r = fit_text("t4", &format!("{HEAD}{ODE}{opts}[derived]\n  XW = WT\n"), &data);
     let twin = fit_text("t4twin", &format!("{HEAD}{ODE}{opts}"), &data);
     std::fs::remove_file(&data).ok();
@@ -222,8 +231,10 @@ fn iov_column_read_by_derived_reads_each_rows_occasion() {
     let head = HEAD
         .replace("  sigma", "  kappa KAPPA_CL ~ 0.01\n  sigma")
         .replace("exp(ETA_CL)", "exp(ETA_CL + KAPPA_CL)");
-    let opts = "[fit_options]\n  method = foce\n  iov_column = OCC\n  maxiter = 0\n  \
-                covariance = false\n[covariates]\n  OCC categorical\n";
+    let opts = format!(
+        "[fit_options]\n  method = foce\n  iov_column = OCC\n  maxiter = 0\n  \
+         covariance = false\n[covariates]\n  OCC categorical\n{OUT_CLV}"
+    );
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/warfarin_iov.csv");
     let r = fit_text("t6", &format!("{head}{ANALYTICAL}{opts}[derived]\n  XO = OCC\n"), &data);
     let twin = fit_text("t6twin", &format!("{head}{ANALYTICAL}{opts}"), &data);

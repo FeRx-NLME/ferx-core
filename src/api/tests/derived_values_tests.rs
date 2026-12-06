@@ -53,10 +53,11 @@ const CSV: &str = "ID,TIME,DV,EVID,AMT,CMT,MDV,WT
 1,25,6,0,.,1,0,80
 ";
 
-/// The population as read (`values`) and its pruned copy (`route`).
-fn read_and_pruned(model: &CompiledModel) -> (Population, Population) {
-    let path =
-        std::env::temp_dir().join(format!("ferx_derived_values_3456_{}.csv", std::process::id()));
+/// The population as read (`values`) and its pruned copy (`route`). `tag` names the temp
+/// file: the tests run on parallel threads of one process (#3460 review).
+fn read_and_pruned(model: &CompiledModel, tag: &str) -> (Population, Population) {
+    let path = std::env::temp_dir()
+        .join(format!("ferx_derived_values_3456_{tag}_{}.csv", std::process::id()));
     std::fs::write(&path, CSV).unwrap();
     let values = crate::io::datareader::read_nonmem_csv(&path, None, None).unwrap();
     std::fs::remove_file(&path).ok();
@@ -125,7 +126,7 @@ fn model() -> CompiledModel {
 #[test]
 fn row_reads_take_each_rows_value_from_the_unpruned_population() {
     let model = model();
-    let (values, route) = read_and_pruned(&model);
+    let (values, route) = read_and_pruned(&model, "row");
     let k = [DVector::from_vec(vec![0.0])];
     assert_eq!(column(&model, &route, &values, &k, "XW"), vec![70.0, 80.0], "[derived] XW");
     assert_eq!(column(&model, &route, &values, &k, "WT"), vec![70.0, 80.0], "[output] WT");
@@ -137,7 +138,7 @@ fn row_reads_take_each_rows_value_from_the_unpruned_population() {
 #[test]
 fn grid_reads_take_each_records_value_from_the_unpruned_population() {
     let model = model();
-    let (values, route) = read_and_pruned(&model);
+    let (values, route) = read_and_pruned(&model, "grid");
     let k = [DVector::from_vec(vec![0.0])];
     assert_eq!(column(&model, &route, &values, &k, "MXW"), vec![80.0, 80.0]);
 }
@@ -150,7 +151,7 @@ fn grid_reads_take_each_records_value_from_the_unpruned_population() {
 #[test]
 fn grid_occasion_comes_from_the_route_population() {
     let model = model();
-    let (mut values, mut route) = read_and_pruned(&model);
+    let (mut values, mut route) = read_and_pruned(&model, "occ");
     for (pop, second) in [(&mut values, 1), (&mut route, 2)] {
         let s = &mut pop.subjects[0];
         s.occasions = vec![1, second];
