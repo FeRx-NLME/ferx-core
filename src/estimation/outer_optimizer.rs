@@ -1028,6 +1028,7 @@ fn evaluate_at_initial_params(
     // #2013: the IDs of the subjects whose EBE the Sobol screen moved, as on the
     // estimating path's final re-solve. Feeds the warning only.
     let mut screen_moved_ids: Vec<String> = Vec::new();
+    let mut kink_stall_ids: Vec<String> = Vec::new();
     let (eta_hats, h_matrices, kappas, ofv, mixture_posteriors) = if is_mixture {
         let m = crate::estimation::mixture::mixture_ofv(model, population, &params, options, None);
         // Carry PMIX/MIXEST like the converged path so an eval-only mixture run
@@ -1051,8 +1052,10 @@ fn evaluate_at_initial_params(
             h_mats: h_matrices,
             kappas,
             screen_moved_ids: moved_ids,
+            kink_stall_ids: stalled,
         } = final_inner_solve(model, population, &params, &mu_k, None, options);
         screen_moved_ids = moved_ids;
+        kink_stall_ids = stalled;
         let ofv = 2.0
             * pop_nll_opts(model, population, &params, &eta_hats, &h_matrices, &kappas, options);
         (eta_hats, h_matrices, kappas, ofv, None)
@@ -1063,8 +1066,10 @@ fn evaluate_at_initial_params(
         eprintln!("outer_maxiter = 0: evaluation only, no optimization performed.");
     }
 
-    let mut warnings: Vec<String> =
-        ebe_screen_moved_warning(&screen_moved_ids).into_iter().collect();
+    let mut warnings: Vec<String> = ebe_screen_moved_warning(&screen_moved_ids)
+        .into_iter()
+        .chain(ebe_not_stationary_warning(&kink_stall_ids))
+        .collect();
     // Mixture (#983 Phase 6): the covariance step now builds its FD Hessian on the
     // K-fold mixture OFV (`compute_covariance` branches on `template.mixture`), so
     // it runs for mixtures exactly like the single-population path.
@@ -3036,6 +3041,24 @@ pub(crate) fn ebe_screen_moved_warning(ids: &[String]) -> Option<String> {
     ))
 }
 
+/// The user-facing message for subjects whose EBE the inner search's objective-stall stop
+/// certified at a raw ‖∇f‖ ≥ `STALL_GNORM` that no stall escape checked (#3205): none ran (an FD
+/// gradient, the escapes spent) or its samples were not finite. Filed under `ebe_not_stationary`.
+pub(crate) fn ebe_not_stationary_warning(ids: &[String]) -> Option<String> {
+    (!ids.is_empty()).then(|| {
+        format!(
+            "W_EBE_NOT_STATIONARY: at the final parameters, the empirical Bayes estimates of {} \
+             were accepted where the inner search stalled at a gradient norm of 1 or more, and \
+             the point was not checked for a minimum. On a non-smooth individual objective (a \
+             clipped prediction) this is a kink the search could not cross; their EBEs, \
+             objective contributions and the diagnostics built on them may be off. The kink \
+             escape runs only on an analytic gradient, and on a model with no detected kink only \
+             with `inner_kick = true`.",
+            counted_subjects(ids)
+        )
+    })
+}
+
 /// How far, in absolute OFV, a cold re-solve may land *below* best-seen before the run
 /// counts as optimized under trapped EBEs (#1565). Absolute because one subject's mode
 /// switch is worth the same at OFV 790 as at 65,000. Untrapped subjects agree to ~1e-4
@@ -3450,6 +3473,8 @@ pub(crate) struct FinalInnerSolve {
     pub(crate) h_mats: Vec<DMatrix<f64>>,
     pub(crate) kappas: Vec<Vec<DVector<f64>>>,
     pub(crate) screen_moved_ids: Vec<String>,
+    /// The subjects whose EBE a stall certified unverified (`EbeResult::kink_stall`, #3205).
+    pub(crate) kink_stall_ids: Vec<String>,
 }
 
 /// The final EBE re-solve at an outer path's estimates, cold when `seed` is `None` — shared
@@ -3499,16 +3524,14 @@ fn inner_solve_polled(
             PrevEtas::Placeholder
         }),
         cancel,
-        |_, ebe| ebe.screen_moved || ebe.twin_moved,
+        |_, ebe| (ebe.screen_moved || ebe.twin_moved, ebe.kink_stall),
     );
-    let screen_moved_ids = population
-        .subjects
-        .iter()
-        .zip(&moved)
-        .filter(|&(_, &m)| m)
-        .map(|(subject, _)| subject.id.clone())
-        .collect();
-    FinalInnerSolve { etas, h_mats, kappas, screen_moved_ids }
+    let ids = |pick: fn(&(bool, bool)) -> bool| -> Vec<String> {
+        let subjects = population.subjects.iter().zip(&moved);
+        subjects.filter(|(_, m)| pick(m)).map(|(subject, _)| subject.id.clone()).collect()
+    };
+    let (screen_moved_ids, kink_stall_ids) = (ids(|m| m.0), ids(|m| m.1));
+    FinalInnerSolve { etas, h_mats, kappas, screen_moved_ids, kink_stall_ids }
 }
 
 /// The final EBE check for an outer path that holds its optimizer's EBEs but no best-seen
@@ -3533,7 +3556,8 @@ pub(crate) fn final_ebe_check(
     }
     let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
     let cold_solve = final_inner_solve(model, population, params, &mu_k, None, options);
-    let mut screen_moved_ids = cold_solve.screen_moved_ids;
+    let (mut screen_moved_ids, mut kink_stall_ids) =
+        (cold_solve.screen_moved_ids, cold_solve.kink_stall_ids);
     let cold = score_final_ebes(
         model,
         population,
@@ -3579,6 +3603,7 @@ pub(crate) fn final_ebe_check(
             cold_missed,
         );
         pick.retain_cold_reported(&mut screen_moved_ids);
+        pick.retain_cold_reported(&mut kink_stall_ids);
         (pick.reported, pick.cold_lost_ids)
     } else {
         let ids = subjects_cold_lost_to(
@@ -3593,6 +3618,9 @@ pub(crate) fn final_ebe_check(
     };
     warnings.extend(ebe_start_dependence_warning(cold_ofv, reported.3, &cold_lost_ids));
     warnings.extend(ebe_screen_moved_warning(&screen_moved_ids));
+    // A subject whose reported EBE is not the cold solve's is not the stall's to name.
+    kink_stall_ids.retain(|id| !cold_lost_ids.contains(id));
+    warnings.extend(ebe_not_stationary_warning(&kink_stall_ids));
     (reported, warnings)
 }
 
@@ -8039,6 +8067,8 @@ fn optimize_nlopt_attempt_probed(
     // #2013: the IDs of the subjects whose EBE the cold solve's Sobol screen moved off the
     // mode the cold descent found. Feeds the warning only.
     let mut screen_moved_ids: Vec<String> = Vec::new();
+    // #3205: the subjects whose cold EBE a stall certified unverified. Feeds the warning only.
+    let mut kink_stall_ids: Vec<String> = Vec::new();
     // #2646: the subjects whose reported EBEs score materially below their cold ones.
     // Feeds the warning only.
     let mut cold_lost_ids: Vec<String> = Vec::new();
@@ -8090,6 +8120,7 @@ fn optimize_nlopt_attempt_probed(
             };
             // Only the cold solve can screen: the seeded re-solve below is warm.
             screen_moved_ids = cold_solve.screen_moved_ids;
+            kink_stall_ids = cold_solve.kink_stall_ids;
             let (cold_ehs, cold_hms, cold_kappas, cold) = score_final_ebes(
                 model,
                 population,
@@ -8193,6 +8224,7 @@ fn optimize_nlopt_attempt_probed(
                         cold_missed_the_incumbent,
                     );
                     pick.retain_cold_reported(&mut screen_moved_ids);
+                    pick.retain_cold_reported(&mut kink_stall_ids);
                     cold_lost_ids = pick.cold_lost_ids;
                     pick.reported
                 }
@@ -8396,6 +8428,7 @@ fn optimize_nlopt_attempt_probed(
     if let Some(w) = ebe_screen_moved_warning(&screen_moved_ids) {
         warnings.push(w);
     }
+    warnings.extend(ebe_not_stationary_warning(&kink_stall_ids));
     if latch_overrode_veto.load(Ordering::Relaxed) {
         warnings.push(veto_override_warning(*last_veto_gain.lock().unwrap()));
     }

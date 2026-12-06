@@ -1,7 +1,9 @@
 //! Tier 1 for the non-smooth individual objective (#3159), on a V-shaped valley with a closed
 //! form, where the end-to-end fixture (`tests/inner_kink_nonsmooth.rs`) has none.
 
-use super::kink::{kick_restarts, kink_escape_allowed, min_norm_hull, stall_escape, STALL_GNORM};
+use super::kink::{
+    kick_restarts, kink_escape_allowed, min_norm_hull, stall_escape, Stall, STALL_GNORM,
+};
 
 /// `f = 10|x| + ½(y − 3)²`: a kink along `x = 0` whose floor falls toward `y = 3`. The gradient
 /// on the floor is `(±10, y − 3)`, across the valley, and every gradient step crosses the kink.
@@ -33,23 +35,30 @@ fn the_min_norm_point_of_a_hull_is_found() {
 fn a_stall_on_a_valley_floor_escapes_along_it_and_a_kink_minimum_is_certified() {
     let x = [1e-9, 5.0];
     let g = valley_grad(&x);
-    let e = stall_escape(&valley, &valley_grad, &x, valley(&x), &g).expect("a descent exists");
+    let e = match stall_escape(&valley, &valley_grad, &x, valley(&x), &g) {
+        Stall::Escape(e) => e,
+        _ => panic!("a descent exists"),
+    };
     assert!(e.f < valley(&x) - 1e-3 && e.x[1] < 5.0 - 1e-3, "{:?} {}", e.x, e.f);
     assert_eq!(e.g, valley_grad(&e.x));
 
     let min = [1e-9, 3.0];
-    assert!(stall_escape(&valley, &valley_grad, &min, valley(&min), &g).is_none());
+    assert!(matches!(stall_escape(&valley, &valley_grad, &min, valley(&min), &g), Stall::Clean));
     let small = [STALL_GNORM * 0.5, 0.0];
-    assert!(stall_escape(&valley, &valley_grad, &x, valley(&x), &small).is_none());
+    assert!(matches!(stall_escape(&valley, &valley_grad, &x, valley(&x), &small), Stall::Clean));
     let flat = |p: &[f64]| valley(p) * 0.01;
     let flat_grad = |p: &[f64]| valley_grad(p).iter().map(|v| v * 0.01).collect();
-    assert!(stall_escape(&flat, &flat_grad, &x, flat(&x), &g).is_none(), "stale pre-step norm");
-    let nan = |_: &[f64]| vec![f64::NAN, 0.0];
-    assert!(stall_escape(&valley, &nan, &x, valley(&x), &g).is_none());
+    assert!(
+        matches!(stall_escape(&flat, &flat_grad, &x, flat(&x), &g), Stall::Clean),
+        "stale norm"
+    );
+    let nan = |p: &[f64]| if p == x { valley_grad(p) } else { vec![f64::NAN, 0.0] };
+    // #3205: a stall the samples or the walk cannot clear is flagged, not certified clean.
+    assert!(matches!(stall_escape(&valley, &nan, &x, valley(&x), &g), Stall::Uncleared));
     // NaN on a band just below `x`, lower beyond it: the walk stops at the band.
     let blows_up =
         |p: &[f64]| if (4.999..5.0 - 1e-6).contains(&p[1]) { f64::NAN } else { valley(p) };
-    assert!(stall_escape(&blows_up, &valley_grad, &x, valley(&x), &g).is_none());
+    assert!(matches!(stall_escape(&blows_up, &valley_grad, &x, valley(&x), &g), Stall::Uncleared));
 }
 
 /// An identity `probe` (no descent) and `finish` (so the walk's own kicked point is what is
