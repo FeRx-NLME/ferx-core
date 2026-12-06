@@ -131,8 +131,8 @@ fn dense_grid_with_initial_amounts_matches_nonmem_across_a_reset() {
          side moves AUC[24,36) by ≥ {side:e}; PRED window AUC {pauc_gap:e}, min {pmin_gap:e}, \
          wrong side ≥ {pside:e}"
     );
-    // Measured on macOS arm64: η 1.6e-8, AUC 3.4e-9, CMIN 3.5e-9 (the two EBE searches' own
-    // convergence); the wrong side moves the [24, 36) AUC by ≥ 3.3e-3. Bounds about 10× the gaps.
+    // Measured on Linux aarch64 (`tools/linux-test.sh`) and macOS arm64 alike: η 1.6e-8, AUC
+    // 3.4e-9, CMIN 3.5e-9 (the two EBE searches' own convergence); the wrong side moves the [24, 36) AUC by ≥ 3.3e-3. Bounds about 10× the gaps.
     assert!(eta_gap < 2e-7, "POSTHOC η gap {eta_gap:e}");
     assert!(auc_gap < 4e-8, "window AUC gap {auc_gap:e}");
     assert!(min_gap < 4e-8, "CMIN gap {min_gap:e}");
