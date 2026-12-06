@@ -154,8 +154,8 @@ pub(crate) enum DenseUnsupported {
     /// is parameter-free and never returns it, so such a subject's `NaN` grid read is not
     /// counted in `W_DERIVED_DENSE_UNSUPPORTED`.
     ClosedFormAbsorption,
-    /// An analytic `y = <expr>` output, `[initial_conditions]` on a closed form, or `[frem]`.
-    OutputTransform,
+    /// `[frem]`: its `FREMTYPE > 0` observations are covariate rows (`theta + eta`), no readout.
+    Frem,
     /// Observations on more than one compartment: which one a readout reads is ambiguous.
     SeveralObservedCompartments,
 }
@@ -165,9 +165,7 @@ impl DenseUnsupported {
         match self {
             DenseUnsupported::NoCompartments => "compartment-free (algebraic) prediction",
             DenseUnsupported::ClosedFormAbsorption => "closed-form transit/IG absorption",
-            DenseUnsupported::OutputTransform => {
-                "closed-form output expression, initial amounts or FREM"
-            }
+            DenseUnsupported::Frem => "FREM",
             DenseUnsupported::SeveralObservedCompartments => "several observed compartments",
         }
     }
@@ -182,10 +180,8 @@ pub(crate) fn dense_support(
     if model.is_algebraic() || (analytic && !super::subject_feeds_analytical_pk(model, subject)) {
         return Err(DenseUnsupported::NoCompartments);
     }
-    if (analytic && (model.analytic_readout.is_some() || !model.analytical_init.is_empty()))
-        || model.frem_config.is_some()
-    {
-        return Err(DenseUnsupported::OutputTransform);
+    if model.frem_config.is_some() {
+        return Err(DenseUnsupported::Frem);
     }
     let cmt = subject.obs_cmts.first().copied().unwrap_or(0);
     if subject.obs_cmts.iter().any(|&c| c != cmt) {
@@ -369,9 +365,34 @@ pub(crate) fn individual_predictions_at<K: AsRef<[f64]>>(
         .1;
     }
 
+    let recs = governing_records(subject, readouts).unwrap_or_default();
+    let occ_of = |i: usize| recs.get(i).map_or(u32::MAX, |rec| record_inputs(subject, *rec).1);
+
+    // Closed-form `init(...)` amounts (#3441), the pass observations take
+    // (`pk::add_analytical_init`, `pk::predict_iov`), before `[scaling]`: each readout decays
+    // under its governing record's occasion.
+    if model.ode_spec.is_none() && !model.analytical_init.is_empty() {
+        let iov: Option<(&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>)> =
+            (!kappas.is_empty()).then_some((&occ_of, &*combined_for));
+        let points = readouts.iter().map(|r| (r.time, r.side));
+        super::add_analytical_init_with(model, subject, theta, eta, iov, points, &mut out);
+    }
+
+    // The Form C output (#3442) after `init(...)`, which it reads as part of the central amount.
+    if model.ode_spec.is_none() {
+        analytic_readout_on_grid(
+            model,
+            subject,
+            theta,
+            &combined_for,
+            kappas.is_empty(),
+            readouts,
+            &recs,
+            &mut out,
+        );
+    }
     // `[scaling]` per readout, at its governing record's covariates and occasion.
     if !matches!(model.scaling, crate::types::ScalingSpec::None) {
-        let recs = governing_records(subject, readouts).unwrap_or_default();
         for ((r, rec), v) in readouts.iter().zip(&recs).zip(out.iter_mut()) {
             let (cov, occ, _) = record_inputs(subject, *rec);
             let scale = super::obs_scale_at(
@@ -387,6 +408,60 @@ pub(crate) fn individual_predictions_at<K: AsRef<[f64]>>(
     }
     super::apply_log_transform(model, &mut out);
     Ok(out)
+}
+
+/// The analytic Form C output (`y = <expr>`, #650) at each readout, which reads as an added
+/// sample there (`pk::analytic_readout_at`, the observations' own pass): the governing record's
+/// covariates, occasion κ and `CMT`, and the readout's own `TIME`. No-op without a readout.
+///
+/// `TIME` is `param_time_at(readout time)`, the ODE readout convention; an observation reads
+/// `readout_time(j)`. The two differ only under stacked reset occasions (#1028), where a
+/// depot-referencing readout is rejected up front (`reject_depot_readout_with_resets`).
+/// Under IOV the pass runs once per occasion with its `[η, κ]`, as `pk::predict_iov` runs the
+/// observations' one, so the depot amount reads that occasion's parameters too.
+#[allow(clippy::too_many_arguments)]
+fn analytic_readout_on_grid(
+    model: &CompiledModel, subject: &Subject, theta: &[f64],
+    combined_for: &dyn Fn(u32) -> Vec<f64>, no_iov: bool, readouts: &[Readout],
+    recs: &[FirstRecord], out: &mut [f64],
+) {
+    if model.analytic_readout.is_none() {
+        return;
+    }
+    let cmt = subject.obs_cmts.first().copied().unwrap_or(0);
+    let mut occs = Vec::with_capacity(readouts.len());
+    let points: Vec<super::ReadoutPoint> = readouts
+        .iter()
+        .zip(recs)
+        .map(|(r, &rec)| {
+            let (cov, occ, rec_time) = record_inputs(subject, rec);
+            occs.push(if no_iov { u32::MAX } else { occ });
+            super::ReadoutPoint {
+                // The left limit leaves out a dose at this very time, which
+                // `analytical_state_at_times` counts in at `t`.
+                depot_time: if r.side == ReadSide::Before { r.time.next_down() } else { r.time },
+                cov,
+                // The walk carried the governing record's parameters (its `V` turns the
+                // concentration back into the amount); the output's `TIME` is the readout's.
+                param_time: rec_time,
+                readout_time: subject.param_time_at(r.time),
+                obs_cmt: cmt,
+            }
+        })
+        .collect();
+    let mut groups = occs.clone();
+    groups.sort_unstable();
+    groups.dedup();
+    let raw = out.to_vec();
+    for occ in groups {
+        let mut v = raw.clone();
+        super::analytic_readout_at(model, subject, theta, &combined_for(occ), &points, &mut v);
+        for ((o, &w), &g) in out.iter_mut().zip(&v).zip(&occs) {
+            if g == occ {
+                *o = w;
+            }
+        }
+    }
 }
 
 /// A record's `$PK` inputs: covariate snapshot, occasion label (`u32::MAX` unlabelled, κ = 0)
@@ -583,6 +658,342 @@ mod tests {
         // Measured 0 (bit-equal), against 2.3e-2 for occasion 1's κ.
         assert!(gap < 1e-15, "{got} vs {oracle}");
         assert!((wrong - oracle).abs() / oracle > 1e-3, "fixture inert: {wrong} vs {oracle}");
+    }
+
+    /// A closed-form oral model with the Form C output `y` (#650), the block `ic` (empty or an
+    /// `[initial_conditions]` block) and, when `kappa`, a κ on `CL` (`OCC` the occasion column).
+    fn form_c_model(y: &str, ic: &str, kappa: bool) -> CompiledModel {
+        let (k, cl, iov) = if kappa {
+            ("  kappa KAPPA_CL ~ 0.04\n", "TVCL * exp(ETA_CL + KAPPA_CL)", "  iov_column = OCC\n")
+        } else {
+            ("", "TVCL * exp(ETA_CL)", "")
+        };
+        parse_model_string(&format!(
+            "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  theta TVKA(1.0, 0.01, 50.0)
+  omega ETA_CL ~ 0.09
+{k}  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = {cl}
+  V  = TVV
+  KA = TVKA
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+[scaling]
+  y = {y}
+{ic}[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+{iov}"
+        ))
+        .unwrap()
+    }
+
+    /// The Form C output of 2a/2b: it reads the depot amount and the readout's `TIME`.
+    const Y_DEPOT_TIME: &str = "central / V + 0.01 * depot + 0.5 * TIME / (TIME + 4)";
+
+    /// The prediction at an observation added at `t` to `csv`'s subject.
+    fn added_sample(model: &CompiledModel, tag: &str, csv: &str, t: f64) -> f64 {
+        let s = subject_from(tag, csv, None);
+        let j = s.obs_times.iter().position(|&x| x == t).unwrap();
+        let theta = &model.default_params.theta;
+        crate::pk::compute_predictions_with_tv(model, &s, theta, &[0.0])[j]
+    }
+
+    /// 2a (#3442): a Form C output reading the depot and `TIME`, multi-dose: the readouts at the
+    /// observation times are the sdtab `IPRED` there, bit for bit.
+    #[test]
+    fn form_c_readouts_at_observations_are_the_ipred() {
+        let model = form_c_model(Y_DEPOT_TIME, "", false);
+        let subj = subject_from("fc2a", &oral_csv("WT", &|_| 70.0, &[]), None);
+        let theta = model.default_params.theta.clone();
+        let ipred = crate::pk::compute_predictions_with_tv(&model, &subj, &theta, &[0.0]);
+        let rs: Vec<Readout> = subj.obs_times.iter().map(|&t| Readout::after(t)).collect();
+        let got =
+            individual_predictions_at::<Vec<f64>>(&model, &subj, &theta, &[0.0], &[], &rs).unwrap();
+        // The walk equals the static fast path the sdtab takes to rounding (`individual_predictions_at`).
+        let mut worst = 0.0_f64;
+        for (g, i) in got.iter().zip(&ipred) {
+            let gap = (g - i).abs() / i.abs();
+            assert!(gap.is_finite(), "{g} vs {i}");
+            worst = worst.max(gap);
+        }
+        eprintln!("2a Form C readout vs IPRED, worst: {worst:e}");
+        // Measured 2.1e-16 (1 ULP).
+        assert!(worst < 1e-15, "{worst:e}: {got:?} vs {ipred:?}");
+        // Live: the output differs from the plain concentration it replaces.
+        let plain = form_c_model("central / V", "", false);
+        let conc = crate::pk::compute_predictions_with_tv(&plain, &subj, &theta, &[0.0]);
+        assert!(ipred.iter().zip(&conc).all(|(a, b)| (a - b).abs() > 1e-2), "{ipred:?} {conc:?}");
+    }
+
+    /// 2b (#3442): a readout between records equals an added sample there (depot amount and
+    /// `TIME` at the readout); the `Before` side at a dose time is the left limit, without that
+    /// dose's depot amount.
+    #[test]
+    fn form_c_readouts_between_records_are_an_added_sample() {
+        let model = form_c_model(Y_DEPOT_TIME, "", false);
+        let wt = |_: f64| 70.0;
+        let subj = subject_from("fc2b", &oral_csv("WT", &wt, &[]), None);
+        let theta = model.default_params.theta.clone();
+        let ts = [0.7, 12.4, 13.0, 26.0, 40.0];
+        let mut rs: Vec<Readout> = ts.iter().map(|&t| Readout::after(t)).collect();
+        rs.push(Readout::before(12.0));
+        rs.push(Readout::after(12.0 - 1e-9));
+        rs.sort_by(|a, b| (a.time, a.side).partial_cmp(&(b.time, b.side)).unwrap());
+        let got =
+            individual_predictions_at::<Vec<f64>>(&model, &subj, &theta, &[0.0], &[], &rs).unwrap();
+        let mut worst = 0.0_f64;
+        for &t in &ts {
+            let oracle = added_sample(&model, &format!("fc2b{t}"), &oral_csv("WT", &wt, &[t]), t);
+            let k = rs.iter().position(|r| r.time == t).unwrap();
+            let gap = (got[k] - oracle).abs() / oracle;
+            assert!(gap.is_finite(), "t = {t}: {} vs {oracle}", got[k]);
+            worst = worst.max(gap);
+        }
+        eprintln!("2b Form C readout vs added sample, worst: {worst:e}");
+        // Measured 2.2e-16 (1 ULP).
+        assert!(worst < 1e-15, "{worst:e}");
+        // The `Before` read at the 12 h dose is the limit from the left (rel. gap 1e-9 apart),
+        // not the post-dose depot (≈ +1.0 on y here).
+        let before = got[rs.iter().position(|r| *r == Readout::before(12.0)).unwrap()];
+        let left = got[rs.iter().position(|r| r.time == 12.0 - 1e-9).unwrap()];
+        assert!((before - left).abs() / left < 1e-7, "{before} vs {left}");
+        // Live: the depot term moves the 0.7 h readout by > 1e-3.
+        let no_depot = form_c_model("central / V + 0.5 * TIME / (TIME + 4)", "", false);
+        let without = individual_predictions_at::<Vec<f64>>(
+            &no_depot,
+            &subj,
+            &theta,
+            &[0.0],
+            &[],
+            &[Readout::after(0.7)],
+        )
+        .unwrap()[0];
+        assert!((got[0] - without).abs() / got[0] > 1e-3, "fixture inert: {without} vs {}", got[0]);
+    }
+
+    /// 2c (#3442): with `init(...)` (#3441) and a Form C output nonlinear in `central` that reads
+    /// `TIME`, a readout between records equals an added sample: the init amount enters the
+    /// central amount the output reads (init, then Form C), and `TIME` is the readout's.
+    #[test]
+    fn form_c_readout_reads_init_then_the_output_at_its_own_time() {
+        let ic = "[initial_conditions]\n  init(central) = 0.5 * V\n";
+        let y = "(central / V) / (1 + central / (5 * V)) + 0.5 * TIME / (TIME + 4)";
+        let model = form_c_model(y, ic, false);
+        let wt = |_: f64| 70.0;
+        let subj = subject_from("fc2c", &oral_csv("WT", &wt, &[]), None);
+        let theta = model.default_params.theta.clone();
+        let ts = [0.7, 13.0, 26.0];
+        let rs: Vec<Readout> = ts.iter().map(|&t| Readout::after(t)).collect();
+        let got =
+            individual_predictions_at::<Vec<f64>>(&model, &subj, &theta, &[0.0], &[], &rs).unwrap();
+        let mut worst = 0.0_f64;
+        for (&t, g) in ts.iter().zip(&got) {
+            let oracle = added_sample(&model, &format!("fc2c{t}"), &oral_csv("WT", &wt, &[t]), t);
+            let gap = (g - oracle).abs() / oracle;
+            assert!(gap.is_finite(), "t = {t}: {g} vs {oracle}");
+            worst = worst.max(gap);
+        }
+        eprintln!("2c init + Form C readout vs added sample, worst: {worst:e}");
+        // Measured 2.9e-16 (1 ULP).
+        assert!(worst < 1e-15, "{worst:e}");
+        // Live: the init amount moves the 0.7 h readout by > 1e-3.
+        let no_init = form_c_model(y, "", false);
+        let without = individual_predictions_at::<Vec<f64>>(
+            &no_init,
+            &subj,
+            &theta,
+            &[0.0],
+            &[],
+            &[Readout::after(0.7)],
+        )
+        .unwrap()[0];
+        assert!((got[0] - without).abs() / got[0] > 1e-3, "fixture inert: {without} vs {}", got[0]);
+    }
+
+    /// 2d (#3442): under IOV a Form C output reading a κ-bearing parameter takes the κ of the
+    /// readout's governing record's occasion — at 23.8, the t = 24 dose's (occasion 2).
+    #[test]
+    fn form_c_iov_readout_takes_the_governing_records_occasion() {
+        let model = form_c_model("central / V + 0.1 * CL", "", true);
+        let occ = |t: f64| if t < 24.0 { 1.0 } else { 2.0 };
+        let subj = subject_from("fc2d", &oral_csv("OCC", &occ, &[]), Some("OCC"));
+        let theta = model.default_params.theta.clone();
+        let kappas = [vec![-0.3], vec![0.4]];
+        let got = individual_predictions_at(
+            &model,
+            &subj,
+            &theta,
+            &[0.0],
+            &kappas,
+            &[Readout::after(23.8)],
+        )
+        .unwrap()[0];
+        let at = |o: f64| {
+            let csv = oral_csv("OCC", &|t| if t == 23.8 { o } else { occ(t) }, &[23.8]);
+            let s = subject_from(&format!("fc2d{o}"), &csv, Some("OCC"));
+            let j = s.obs_times.iter().position(|&t| t == 23.8).unwrap();
+            crate::pk::predict_iov(&model, &s, &theta, &[0.0], &kappas)[j]
+        };
+        let (oracle, wrong) = (at(2.0), at(1.0));
+        let gap = (got - oracle).abs() / oracle;
+        eprintln!("2d IOV Form C readout vs oracle: {gap:e}");
+        // Measured 0 (bit-equal).
+        assert!(gap < 1e-14, "{got} vs {oracle}");
+        assert!((wrong - oracle).abs() / oracle > 1e-3, "fixture inert: {wrong} vs {oracle}");
+    }
+
+    /// 2e (#3442): a per-row covariate inside `y` (the fluconazole free/total shape): a readout
+    /// at 13.5 reads the governing t = 14 sample's `FREE = 1`, not the first record's 0.
+    #[test]
+    fn form_c_readout_reads_the_governing_records_covariate() {
+        let model = form_c_model("if (FREE == 0) 2 * central / V else central / V", "", false);
+        let free = |t: f64| if t < 14.0 { 0.0 } else { 1.0 };
+        let subj = subject_from("fc2e", &oral_csv("FREE", &free, &[]), None);
+        let theta = model.default_params.theta.clone();
+        let got = individual_predictions_at::<Vec<f64>>(
+            &model,
+            &subj,
+            &theta,
+            &[0.0],
+            &[],
+            &[Readout::after(13.5)],
+        )
+        .unwrap()[0];
+        let at = |f: f64| {
+            let csv = oral_csv("FREE", &|t| if t == 13.5 { f } else { free(t) }, &[13.5]);
+            added_sample(&model, &format!("fc2e{f}"), &csv, 13.5)
+        };
+        let (oracle, wrong) = (at(1.0), at(0.0));
+        let gap = (got - oracle).abs() / oracle;
+        eprintln!("2e covariate Form C readout vs oracle: {gap:e}");
+        // Measured 0 (bit-equal), against a factor 2 for the first record's covariate.
+        assert!(gap < 1e-14, "{got} vs {oracle}");
+        assert!((wrong - oracle).abs() / oracle > 1e-3, "fixture inert: {wrong} vs {oracle}");
+    }
+
+    /// 2f (#3442, review 3447 #1): with a `TIME`-reading `V`, a Form C readout between records
+    /// reads the central amount the walk carries, `C × V` of the governing record's parameters,
+    /// and the output's own `TIME` at the readout. Oracle: the ODE twin's readouts, whose walk
+    /// never reconstructs the amount. (An added sample is not an oracle here: the added record
+    /// changes the walk itself.)
+    #[test]
+    fn form_c_readout_reads_the_governing_records_parameters() {
+        let model = |structure: &str| {
+            parse_model_string(&format!(
+                "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  theta TVKA(1.0, 0.01, 50.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV * (1 + 0.05 * TIME)
+  KA = TVKA
+[structural_model]
+{structure}
+[scaling]
+  y = central / 20 + 0.5 * TIME / (TIME + 4)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+  ode_reltol = 1e-12
+  ode_abstol = 1e-14
+"
+            ))
+            .unwrap()
+        };
+        let closed = model("  pk one_cpt_oral(cl=CL, v=V, ka=KA)");
+        let ode = model(
+            "  ode(states=[depot, central])
+[odes]
+  d/dt(depot)   = -KA * depot
+  d/dt(central) = KA * depot - CL / V * central",
+        );
+        assert!(closed.ode_spec.is_none() && ode.ode_spec.is_some());
+        let subj = subject_from("fc2f", &oral_csv("WT", &|_| 70.0, &[]), None);
+        let theta = closed.default_params.theta.clone();
+        let mut rs: Vec<Readout> =
+            [1.5, 5.0, 13.0, 20.0, 26.0].iter().map(|&t| Readout::after(t)).collect();
+        rs.push(Readout::before(12.0));
+        rs.sort_by(|a, b| (a.time, a.side).partial_cmp(&(b.time, b.side)).unwrap());
+        let none: [Vec<f64>; 0] = [];
+        let got = individual_predictions_at(&closed, &subj, &theta, &[0.0], &none, &rs).unwrap();
+        let want = individual_predictions_at(&ode, &subj, &theta, &[0.0], &none, &rs).unwrap();
+        let mut worst = 0.0_f64;
+        for (g, w) in got.iter().zip(&want) {
+            let gap = (g - w).abs() / w.abs();
+            assert!(gap.is_finite(), "{g} vs {w}");
+            worst = worst.max(gap);
+        }
+        eprintln!("2f TIME-reading V: closed-form readouts vs ODE twin, worst: {worst:e}");
+        // Measured 4.4e-16, against 1.9e-1 when the parameters were read at the readout's
+        // `TIME` (the ODE twin agrees to rounding: both walks carry the record's parameters).
+        assert!(worst < 1e-14, "{worst:e}: {got:?} vs {want:?}");
+    }
+
+    /// 2g (#3442, review 3447 #2): a closed-form transit model takes the walk, then the Form C
+    /// pass: readouts at the observations are the sdtab `IPRED`, and between records an added
+    /// sample (`V` constant, so the added record leaves the walk's parameters alone).
+    #[test]
+    fn form_c_readouts_on_the_transit_walk() {
+        let model = parse_model_string(
+            "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  theta TVMTT(1.5, 0.01, 50.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+  MTT = TVMTT
+  NTR = 3
+[structural_model]
+  pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)
+[scaling]
+  y = central / V + 0.5 * TIME / (TIME + 4)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+",
+        )
+        .unwrap();
+        let wt = |_: f64| 70.0;
+        let subj = subject_from("fc2g", &oral_csv("WT", &wt, &[]), None);
+        assert!(super::super::absorption_walk::walk_structural(&model, &subj));
+        let theta = model.default_params.theta.clone();
+        let ipred = crate::pk::compute_predictions_with_tv(&model, &subj, &theta, &[0.0]);
+        let ts = [0.7, 13.0, 26.0];
+        let mut rs: Vec<Readout> = subj.obs_times.iter().map(|&t| Readout::after(t)).collect();
+        rs.extend(ts.iter().map(|&t| Readout::after(t)));
+        rs.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let none: [Vec<f64>; 0] = [];
+        let got = individual_predictions_at(&model, &subj, &theta, &[0.0], &none, &rs).unwrap();
+        let mut worst = 0.0_f64;
+        for (j, &t) in subj.obs_times.iter().enumerate() {
+            let k = rs.iter().position(|r| r.time == t).unwrap();
+            let gap = (got[k] - ipred[j]).abs() / ipred[j];
+            assert!(gap.is_finite(), "t = {t}: {} vs {}", got[k], ipred[j]);
+            worst = worst.max(gap);
+        }
+        for &t in &ts {
+            let oracle = added_sample(&model, &format!("fc2g{t}"), &oral_csv("WT", &wt, &[t]), t);
+            let k = rs.iter().position(|r| r.time == t).unwrap();
+            let gap = (got[k] - oracle).abs() / oracle;
+            assert!(gap.is_finite(), "t = {t}: {} vs {oracle}", got[k]);
+            worst = worst.max(gap);
+        }
+        eprintln!("2g transit Form C readouts vs IPRED / added sample, worst: {worst:e}");
+        // Measured 1.8e-16.
+        assert!(worst < 1e-13, "{worst:e}");
+        // Live: the `TIME` term moves the 0.7 h readout by > 1e-2 against the bare concentration.
+        let k = rs.iter().position(|r| r.time == 0.7).unwrap();
+        let tterm = 0.5 * 0.7 / 4.7;
+        assert!(tterm / got[k] > 1e-2, "fixture inert: {}", got[k]);
     }
 
     /// A 2-cpt closed-form transit model, with one κ on the parameter `kappa_on` names
@@ -802,5 +1213,188 @@ mod tests {
         assert_eq!(c.take_through(2.0, false), 3..5);
         assert_eq!(c.take_through(2.0, true), 5..5);
         assert_eq!(c.rest(), 5..6);
+    }
+    /// The absorption and output of `init_model`: `KA` (or its transit / IG twin) through a
+    /// 1-cpt closed form, optionally `[scaling]`.
+    const ORAL: &str = "  KA = TVKA\n[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n";
+
+    /// A 1-cpt model over `structure` (`ORAL` or a twin), with `init(central) = 0.5 * V` when
+    /// `init` and a κ on `CL` when `iov` (#3441). `k = CL/V = 0.1` at the typical values.
+    fn init_model(init: bool, iov: bool, structure: &str) -> CompiledModel {
+        let (k, cl, fo) = if iov {
+            ("  kappa KAPPA_CL ~ 0.04\n", "TVCL * exp(ETA_CL + KAPPA_CL)", "  iov_column = OCC\n")
+        } else {
+            ("", "TVCL * exp(ETA_CL)", "")
+        };
+        let ic = if init { "[initial_conditions]\n  init(central) = 0.5 * V\n" } else { "" };
+        parse_model_string(&format!(
+            "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  theta TVKA(1.0, 0.01, 50.0)
+  omega ETA_CL ~ 0.09
+{k}  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = {cl}
+  V  = TVV
+{structure}{ic}[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+{fo}"
+        ))
+        .unwrap()
+    }
+
+    /// A pre-dose sample at t = 0 (the first record, where `init` is laid down), oral doses at
+    /// 2, 14 and 26 (`EVID = evid26` at 26), samples after, plus `extra` samples; `OCC` is
+    /// 1 before t = 14, 2 from it (`occ_at(t)` overrides a sample's label).
+    fn init_csv(evid26: u8, extra: &[f64], occ_at: &dyn Fn(f64) -> f64) -> String {
+        let mut rows: Vec<(f64, u8, String)> = [(2.0, 1), (14.0, 1), (26.0, evid26)]
+            .iter()
+            .map(|&(t, e)| (t, 0, format!("1,{t},.,{e},100,1,1,{}", occ_at(t))))
+            .collect();
+        for &t in [0.0, 1.0, 3.5, 13.5, 16.0, 25.5, 27.0, 32.0].iter().chain(extra) {
+            rows.push((t, 1, format!("1,{t},1,0,.,1,0,{}", occ_at(t))));
+        }
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut s = String::from("ID,TIME,DV,EVID,AMT,CMT,MDV,OCC\n");
+        for (_, _, r) in rows {
+            s.push_str(&r);
+            s.push('\n');
+        }
+        s
+    }
+
+    fn occ_by_time(t: f64) -> f64 {
+        if t < 14.0 {
+            1.0
+        } else {
+            2.0
+        }
+    }
+
+    /// 1a + 1b (#3441): on a closed form with `[initial_conditions]`, a readout at an
+    /// observation time is that observation's sdtab `IPRED`, and one between records is the
+    /// `IPRED` of a sample added there. The `init` amount is live: before the first dose
+    /// (t = 1) it is the whole prediction. Run on oral, on oral under `obs_scale` (the amount
+    /// is added before the divisor), and on the transit and IG closed forms.
+    #[test]
+    fn init_readouts_match_observations_and_added_samples() {
+        let scaled = format!("{ORAL}[scaling]\n  obs_scale = 0.001\n");
+        let transit = "  NTR = 3\n  MTT = 1 / TVKA\n[structural_model]\n  \
+                       pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)\n";
+        let ig = "  MAT = 1 / TVKA\n  CV2 = 0.5\n[structural_model]\n  \
+                  pk one_cpt_ig(cl=CL, v=V, mat=MAT, cv2=CV2)\n";
+        for (name, structure, scale) in [
+            ("oral", ORAL, 1.0),
+            ("scaled", &scaled, 0.001),
+            ("transit", transit, 1.0),
+            ("ig", ig, 1.0),
+        ] {
+            let model = init_model(true, false, structure);
+            let subj = subject_from("i1a", &init_csv(1, &[], &occ_by_time), None);
+            let (theta, eta) = (model.default_params.theta.clone(), [0.1]);
+            let none: [Vec<f64>; 0] = [];
+            let rs: Vec<Readout> = (0..=340).map(|k| Readout::after(k as f64 / 10.0)).collect();
+            let dense = individual_predictions_at(&model, &subj, &theta, &eta, &none, &rs).unwrap();
+            let plain = crate::pk::compute_predictions_with_tv(&model, &subj, &theta, &eta);
+            let mut worst = 0.0_f64;
+            for (j, &t) in subj.obs_times.iter().enumerate() {
+                let k = rs.iter().position(|r| r.time == t).unwrap();
+                let err = (dense[k] - plain[j]).abs() / plain[j];
+                assert!(err.is_finite(), "{name} t = {t}: {} vs {}", dense[k], plain[j]);
+                worst = worst.max(err);
+            }
+            // 1b: between records and past the last one.
+            for t in [0.7, 5.3, 12.6, 18.0, 25.9, 33.0] {
+                let s = subject_from(&format!("i1b{t}"), &init_csv(1, &[t], &occ_by_time), None);
+                let j = s.obs_times.iter().position(|&x| x == t).unwrap();
+                let oracle = crate::pk::compute_predictions_with_tv(&model, &s, &theta, &eta)[j];
+                let k = rs.iter().position(|r| r.time == t).unwrap();
+                let err = (dense[k] - oracle).abs() / oracle;
+                assert!(err.is_finite(), "{name} t = {t}: {} vs {oracle}", dense[k]);
+                worst = worst.max(err);
+            }
+            eprintln!("{name}: init readouts vs sdtab IPRED / added sample: worst rel {worst:e}");
+            // Measured 2.0e-15 to 2.5e-15 over the four (the static fast path's rounding
+            // against the event walk's).
+            assert!(worst < 1e-13, "{name}: {worst:e}");
+            // Before the first dose only the amount is there: 0.5 · exp(−k t) / scale,
+            // k = 2·e^0.1/20.
+            let k = 2.0 * 0.1_f64.exp() / 20.0;
+            let t1 = rs.iter().position(|r| r.time == 1.0).unwrap();
+            let want = 0.5 * (-k).exp() / scale;
+            assert!((dense[t1] - want).abs() < 1e-14 * want, "{name}: {} vs {want}", dense[t1]);
+        }
+    }
+
+    /// 1c (#3441): under IOV the `init` amount decays under the κ of the readout's governing
+    /// record's occasion. At t = 13.8 that is the t = 14 dose, occasion 2.
+    #[test]
+    fn init_iov_readout_decays_under_the_governing_records_occasion() {
+        let model = init_model(true, true, ORAL);
+        let subj = subject_from("i1c", &init_csv(1, &[], &occ_by_time), Some("OCC"));
+        let theta = model.default_params.theta.clone();
+        let kappas = [vec![-0.3], vec![0.4]];
+        let rs = [Readout::after(1.0), Readout::after(13.8)];
+        let got = individual_predictions_at(&model, &subj, &theta, &[0.0], &kappas, &rs).unwrap();
+        // The oracle: `predict_iov` with a sample added at `t` labelled occasion `o`.
+        let at = |t: f64, o: f64| {
+            let label = |x: f64| if x == t { o } else { occ_by_time(x) };
+            let s = subject_from(&format!("i1c{t}o{o}"), &init_csv(1, &[t], &label), Some("OCC"));
+            let j = s.obs_times.iter().position(|&x| x == t).unwrap();
+            crate::pk::predict_iov(&model, &s, &theta, &[0.0], &kappas)[j]
+        };
+        let mut worst = 0.0_f64;
+        for (r, g) in rs.iter().zip(&got) {
+            let (oracle, wrong) = (
+                at(r.time, occ_by_time(r.time + 0.2)),
+                at(r.time, 3.0 - occ_by_time(r.time + 0.2)),
+            );
+            let gap = (g - oracle).abs() / oracle;
+            assert!(gap.is_finite(), "t = {}: {g} vs {oracle}", r.time);
+            worst = worst.max(gap);
+            assert!((wrong - oracle).abs() / oracle > 1e-3, "fixture inert at {}: {wrong}", r.time);
+        }
+        eprintln!("init IOV readouts vs predict_iov at an added sample: worst rel {worst:e}");
+        // Measured 0 (bit-equal): one engine, one init pass.
+        assert!(worst < 1e-15, "{worst:e}");
+    }
+
+    /// 1d (#3441): an `EVID=4` dose at 26 re-lays the amount. `Before(26)` (a window's right
+    /// edge) still sees the amount laid at the first record, decayed over 26 h; `After(26)` the
+    /// new one at elapsed 0; `Before(0)`, at the first record, nothing. The model without
+    /// `[initial_conditions]` runs the same walk, so the difference is the amount alone.
+    #[test]
+    fn init_readout_before_a_reset_keeps_the_old_lay_down() {
+        let subj = subject_from("i1d", &init_csv(4, &[], &occ_by_time), None);
+        let (with, without) = (init_model(true, false, ORAL), init_model(false, false, ORAL));
+        let theta = with.default_params.theta.clone();
+        let none: [Vec<f64>; 0] = [];
+        let rs = [
+            Readout::before(0.0),
+            Readout::after(0.0),
+            Readout::before(26.0),
+            Readout::after(26.0),
+            Readout::after(27.0),
+        ];
+        let a = individual_predictions_at(&with, &subj, &theta, &[0.0], &none, &rs).unwrap();
+        let b = individual_predictions_at(&without, &subj, &theta, &[0.0], &none, &rs).unwrap();
+        let k = 0.1_f64;
+        let want = [0.0, 0.5, 0.5 * (-k * 26.0).exp(), 0.5, 0.5 * (-k).exp()];
+        let mut worst = 0.0_f64;
+        for (i, w) in want.iter().enumerate() {
+            let d = a[i] - b[i];
+            let err = (d - w).abs();
+            assert!(err.is_finite(), "{:?}: {} − {}", rs[i], a[i], b[i]);
+            worst = worst.max(err);
+        }
+        eprintln!("init readouts at a reset vs closed form: worst abs {worst:e}");
+        // Measured 1.1e-16.
+        assert!(worst < 1e-14, "{worst:e}: {a:?} − {b:?}");
+        // The side matters: the amount `Before(26)` reads differs from the `After(26)` one by
+        // the decay over 26 h (without the provider's rule `Before(26)` would read the new
+        // lay-down at its origin, which the caller skips: 0).
+        assert!((a[3] - b[3]) - (a[2] - b[2]) > 0.4, "{a:?} − {b:?}");
     }
 }

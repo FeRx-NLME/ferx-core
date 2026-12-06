@@ -6875,12 +6875,8 @@ pub fn parse_full_model_with(
         // For analytical models, use analytical_compartment_names() so that
         // named references like `central`, `depot`, `peripheral` in [derived]
         // also set uses_compartments=true and trigger W_DERIVED_CMT_* warnings.
-        let ode_state_names: Vec<String> = model
-            .ode_spec
-            .as_ref()
-            .map(|s| s.state_names.clone())
-            .unwrap_or_else(|| model.analytical_compartment_names().to_vec());
-        let (derived_exprs, derived_reads) = parse_derived_block(
+        let ode_state_names: Vec<String> = model.derived_state_names().to_vec();
+        let (derived_exprs, derived_reads, derived_data_names) = parse_derived_block(
             derived_lines,
             &model.theta_names.clone(),
             &model.eta_names.clone(),
@@ -6891,6 +6887,7 @@ pub fn parse_full_model_with(
         )?;
         model.derived_exprs = derived_exprs;
         model.indiv_param_partials.derived_reads = derived_reads;
+        model.indiv_param_partials.derived_data_names = derived_data_names;
         model.parse_warnings.extend(derived_warnings);
     }
 
@@ -7499,6 +7496,13 @@ const DERIVED_BUILTIN_NAMES: &[&str] = &[
     "MIXNUM", "MIXEST",
 ];
 
+/// The built-in variables a `[derived]` expression reads, each bound in
+/// `build_derived_vars` under this (UPPER) spelling and its lower-case one. Names
+/// that resolve to `Variable` (not Theta/Eta) at parse time; looked up in the vars
+/// map at closure-call time.
+pub(crate) const DERIVED_BUILTIN_VARS: &[&str] =
+    &["IPRED", "PRED", "DV", "TIME", "TAFD", "TAD", "CMT", "MACHEPS"];
+
 /// Split a token slice at top-level commas (depth 0 inside parentheses).
 fn split_top_level_commas(tokens: &[Token]) -> Vec<&[Token]> {
     let mut result = Vec::new();
@@ -7657,7 +7661,7 @@ fn build_derived_filter_fn(cond: Condition) -> DerivedFilterFn {
 /// regardless of the dataset header's case. (A header such as `WT` has an
 /// uppercase form identical to itself, so the lowercase alias is what makes a
 /// lowercase `wt` reference resolve.)
-/// Built-in time variables (TIME, TAFD, TAD, IPRED, PRED, DV) are inserted in
+/// Built-in variables (TIME, TAFD, TAD, CMT, IPRED, PRED, DV) are inserted in
 /// both uppercase and lowercase for the same reason.
 /// Whether a `[derived]` read of `read` resolves to the value stored under `key`
 /// (a data column, individual parameter, compartment or earlier `[derived]`
@@ -7735,6 +7739,7 @@ fn build_derived_vars(ctx: &DerivedContext<'_>) -> HashMap<String, f64> {
         ("TIME", ctx.time),
         ("TAFD", ctx.tafd),
         ("TAD", ctx.tad),
+        ("CMT", ctx.cmt),
         ("MACHEPS", f64::EPSILON),
     ] {
         vars.insert(name.to_string(), val);
@@ -8006,15 +8011,13 @@ fn parse_integral_kind(
 fn parse_derived_block(
     lines: &[String], theta_names: &[String], eta_names: &[String], indiv_param_names: &[String],
     covariate_names: &[String], ode_state_names: &[String], parse_warnings: &mut Vec<String>,
-) -> Result<(Vec<DerivedExprSpec>, Vec<String>), String> {
+) -> Result<DerivedBlock, String> {
     let mut specs: Vec<DerivedExprSpec> = Vec::new();
     // Every name the block reads from the data (#2599): see `derived_reads`.
     let mut block_reads: Vec<String> = Vec::new();
+    // `(column, name)` only the data can resolve (#3445): see `derived_data_names`.
+    let mut data_names: Vec<(String, String)> = Vec::new();
     let mut defined_derived: Vec<String> = Vec::new();
-
-    // Names that resolve to Variable (not Theta/Eta) at parse time; these are
-    // looked up in the vars HashMap at closure-call time.
-    const BUILTIN_SPECIALS: &[&str] = &["IPRED", "PRED", "DV", "TIME", "TAFD", "TAD", "MACHEPS"];
 
     for raw_line in lines {
         let line =
@@ -8064,7 +8067,7 @@ fn parse_derived_block(
         // indiv params, covariates, and context fields (IPRED, DV, etc.) are all
         // resolved via the vars HashMap at closure-call time.
         let mut defined_vars: Vec<String> = indiv_param_names.to_vec();
-        defined_vars.extend(BUILTIN_SPECIALS.iter().map(|s| s.to_string()));
+        defined_vars.extend(DERIVED_BUILTIN_VARS.iter().map(|s| s.to_string()));
         defined_vars.extend(covariate_names.iter().cloned());
         defined_vars.extend(defined_derived.iter().cloned());
 
@@ -8248,10 +8251,24 @@ fn parse_derived_block(
             (DerivedKind::PerRow { eval: build_derived_eval_fn(expr) }, uses)
         };
 
+        // Resolved without the data: matched with the spellings `build_derived_vars`
+        // stores (verbatim, UPPER, lower for a name; UPPER and lower for a built-in),
+        // not case-insensitively, since `Ipred` would read 0 (#3445).
+        for r in &reads {
+            let resolved = indiv_param_names
+                .iter()
+                .chain(ode_state_names)
+                .chain(&defined_derived)
+                .any(|k| derived_read_resolves(k, r))
+                || DERIVED_BUILTIN_VARS.iter().any(|b| r == b || *r == b.to_lowercase());
+            if !resolved {
+                data_names.push((name.clone(), r.clone()));
+            }
+        }
         // A built-in or an earlier derived column shadows a covariate of the same
         // name in `build_derived_vars`, so it is not a read of the data.
         reads.retain(|r| {
-            !BUILTIN_SPECIALS.iter().any(|b| b.eq_ignore_ascii_case(r))
+            !DERIVED_BUILTIN_VARS.iter().any(|b| b.eq_ignore_ascii_case(r))
                 && !defined_derived.iter().any(|d| derived_read_resolves(d, r))
         });
         for r in reads {
@@ -8268,8 +8285,13 @@ fn parse_derived_block(
         });
     }
 
-    Ok((specs, block_reads))
+    Ok((specs, block_reads, data_names))
 }
+
+/// What [`parse_derived_block`] returns: the specs, the names read from the data
+/// (`derived_reads`, #2599) and the `(column, name)` pairs only the data can
+/// resolve (`derived_data_names`, #3445).
+type DerivedBlock = (Vec<DerivedExprSpec>, Vec<String>, Vec<(String, String)>);
 
 /// Parse an `[output]` block: whitespace-separated column names.
 fn parse_output_block(lines: &[String]) -> Vec<String> {
@@ -34153,6 +34175,11 @@ pub struct IndivParamPartials {
     /// all public, so recording it does not break a downstream struct literal.
     /// Empty without a `[derived]` block, and for hand-built fixtures.
     pub(crate) derived_reads: Vec<String>,
+    /// `(derived column, name)` for every `[derived]` read only the data can resolve:
+    /// not an individual parameter, compartment, built-in or earlier `[derived]`
+    /// column (#3445). `check_derived_names` refuses each one no subject carries,
+    /// which would otherwise read 0. Empty without a `[derived]` block.
+    pub(crate) derived_data_names: Vec<(String, String)>,
     /// The individual parameters whose value depends on a draw — an η or κ, or `MIXNUM`,
     /// through any intermediate or `if` condition (#944) — sorted. `None` for a hand-built
     /// fixture that never went through the parser, which every consumer treats as "every
@@ -34185,6 +34212,7 @@ impl IndivParamPartials {
             mu_fold: MuFoldSpec::default(),
             slot_parameters: Vec::new(),
             derived_reads: Vec::new(),
+            derived_data_names: Vec::new(),
             random_indiv_params: None,
         }
     }
@@ -34258,6 +34286,7 @@ fn build_indiv_param_partials(
         mu_fold: MuFoldSpec::default(),
         slot_parameters: Vec::new(),
         derived_reads: Vec::new(),
+        derived_data_names: Vec::new(),
         random_indiv_params: None,
     }
 }

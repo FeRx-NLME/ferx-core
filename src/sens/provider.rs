@@ -269,10 +269,22 @@ pub(crate) fn reset_floor_at(subject: &Subject, t_obs: f64) -> f64 {
 ///
 /// [`subject_integration_start`]: crate::ode::predictions::subject_integration_start
 pub(crate) fn init_origin(subject: &Subject, t_first: f64, t_obs: f64) -> (f64, Option<usize>) {
+    init_origin_side(subject, t_first, t_obs, crate::pk::readouts::ReadSide::After)
+}
+
+/// [`init_origin`] for a dense readout at `t` on `side` (#3441). `After` is the observation
+/// rule. `Before` is the left limit: a reset at `t` itself has not happened yet, so the origin
+/// is the latest reset strictly before `t` (a periodic window's right edge on an `EVID=4` dose
+/// keeps the old lay-down). The caller adds nothing when a `Before` readout sits on the origin
+/// (the first record, before which nothing is laid down).
+pub(crate) fn init_origin_side(
+    subject: &Subject, t_first: f64, t: f64, side: crate::pk::readouts::ReadSide,
+) -> (f64, Option<usize>) {
+    let after = side == crate::pk::readouts::ReadSide::After;
     let mut origin = (t_first, None);
-    for (r, &t) in subject.reset_times.iter().enumerate() {
-        if t >= origin.0 && t <= t_obs {
-            origin = (t, Some(r));
+    for (r, &tr) in subject.reset_times.iter().enumerate() {
+        if tr >= origin.0 && (tr < t || (after && tr == t)) {
+            origin = (tr, Some(r));
         }
     }
     origin

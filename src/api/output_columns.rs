@@ -298,11 +298,8 @@ pub(crate) fn compute_extra_output_columns(
         // Compartment states and names for [derived] expressions.
         // Empty slices are used for observations where states are not available
         // (IOV subjects, analytical TV-covariate subjects — see W_DERIVED_CMT_* warnings).
-        let model_cmt_names: &[String] = model
-            .ode_spec
-            .as_ref()
-            .map(|s| s.state_names.as_slice())
-            .unwrap_or_else(|| model.analytical_compartment_names());
+        // The same names the parser and `check_derived_names` resolve against (#3445).
+        let model_cmt_names: &[String] = model.derived_state_names();
         let per_obs_cmts: Vec<&[f64]> = (0..n_obs)
             .map(|j| sr.compartment_states.get(j).map(|v| v.as_slice()).unwrap_or(&[]))
             .collect();
@@ -463,6 +460,7 @@ pub(crate) fn compute_extra_output_columns(
                             time: raw_time_of(j),
                             tafd: per_obs_tafd[j],
                             tad: per_obs_tad[j],
+                            cmt: subject.obs_cmt(j) as f64,
                             prev_derived: &row_prev,
                             compartments: per_obs_cmts[j],
                             compartment_names: model_cmt_names,
@@ -513,6 +511,7 @@ pub(crate) fn compute_extra_output_columns(
                             time: raw_time_of(j),
                             tafd: per_obs_tafd[j],
                             tad: per_obs_tad[j],
+                            cmt: subject.obs_cmt(j) as f64,
                             prev_derived: &row_prev,
                             compartments: per_obs_cmts[j],
                             compartment_names: model_cmt_names,
@@ -545,6 +544,8 @@ pub(crate) fn compute_extra_output_columns(
                                     time: t_raw,
                                     tafd,
                                     tad,
+                                    // A grid point has no row, so no CMT (#3445).
+                                    cmt: f64::NAN,
                                     prev_derived: &prev,
                                     // Dense compartment states are a follow-up (#3423 §6).
                                     compartments: &[],
@@ -684,6 +685,7 @@ pub(crate) fn compute_extra_output_columns(
                                     time: t_raw,
                                     tafd: per_obs_tafd[j],
                                     tad: per_obs_tad[j],
+                                    cmt: subject.obs_cmt(j) as f64,
                                     prev_derived: &row_prev,
                                     compartments: per_obs_cmts[j],
                                     compartment_names: model_cmt_names,
@@ -962,6 +964,8 @@ pub(crate) fn compute_extra_output_columns(
                                     time: t,
                                     tafd: tafd_k,
                                     tad: tad_k,
+                                    // A grid point has no row, so no CMT (#3445).
+                                    cmt: f64::NAN,
                                     prev_derived: &grid_prev_t,
                                     compartments: grid_cmts,
                                     compartment_names: model_cmt_names,
