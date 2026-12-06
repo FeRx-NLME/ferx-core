@@ -20096,8 +20096,7 @@ fn derived_resolves_covariate_case_insensitively() {
     // Regression: a covariate carried in the dataset under an uppercase
     // header (`WT`) referenced as lowercase `wt` in a [derived] expression
     // must resolve to the covariate value, not silently evaluate to 0.
-    // build_derived_vars must insert a lowercase alias because
-    // `eval_expression` looks the name up verbatim.
+    // derived_lookup must match the header's lowercase spelling.
     let src = minimal_model_with_derived("WT_DERIVED = wt * 2");
     let parsed = parse_full_model(&src).expect("parse ok");
     let (theta, eta, indiv, _cov, prev) = make_derived_ctx_simple();
@@ -37896,7 +37895,7 @@ fn parse_grid_column_reading_cmt_without_cmt_n_warns() {
 
 /// `CMT` is a per-row `[derived]` built-in (#3445). Before, nothing bound it, so the
 /// lookup missed and read 0: `if (CMT == 2) IPRED else 0` gave 0 on a CMT=2 row.
-/// Mutation: drop the `CMT` insert in `build_derived_vars` → the `cmt = 2` row is 0.
+/// Mutation: drop the `CMT` built-in in `derived_lookup` → the `cmt = 2` row is 0.
 #[test]
 fn derived_cmt_is_the_rows_cmt() {
     let parsed = parse_full_model(&minimal_model_with_derived("R2 = if (CMT == 2) IPRED else 0"))

@@ -42,6 +42,8 @@ const MODEL: &str = r"
   CMINO = min(IPRED, TAD > 2)
   AUC = integral(IPRED, window = 12, anchor = 0, step = 0.05)
   AUCK = integral(KEW * IPRED, from = 0, to = 48)
+  kel = CL / V
+  KEL2 = KEL * 2
 ";
 
 const WTS: [f64; 6] = [55.0, 62.5, 70.0, 78.0, 86.5, 95.0];
@@ -80,9 +82,10 @@ fn column<'a>(sr: &'a SubjectResult, name: &str) -> &'a [f64] {
 /// 1-worker pool with the closures switched to the map; the production side runs from
 /// this plain test thread, so the engine-pool wrapper is on the tested path.
 ///
-/// Mutations, each reddening this test: M1–M5 of the lookup (see
-/// `derived_lookup_matches_the_per_call_map`); M11 results written back in reverse
-/// subject order; M12 `per_obs_tad` left unassigned.
+/// Mutations, each reddening this test: M1–M3 of the lookup (see
+/// `derived_lookup_matches_the_per_call_map`; this fixture has no stateless subject
+/// for M4 and no column shadowing a covariate for M5, which T1 covers); M11 results
+/// written back in reverse subject order; M12 `per_obs_tad` left unassigned.
 #[test]
 fn derived_columns_match_the_per_call_map_in_subject_order() {
     let model = crate::parser::model_parser::parse_model_string(MODEL).unwrap();
@@ -139,6 +142,10 @@ fn derived_columns_match_the_per_call_map_in_subject_order() {
         for (kew, ke) in column(p, "KEW").iter().zip(column(p, "KE")) {
             assert!(ke.is_finite() && *ke > 0.0, "subject {si}: KE {ke}");
             assert_eq!(kew.to_bits(), (ke * WTS[si]).to_bits(), "subject {si}: KEW = KE * WT");
+        }
+        // `KEL` reads the earlier column `kel` through its UPPER spelling.
+        for (kel2, ke) in column(p, "KEL2").iter().zip(column(p, "KE")) {
+            assert_eq!(kel2.to_bits(), (ke * 2.0).to_bits(), "subject {si}: KEL2 = 2 KE");
         }
         let (f, u) = (column(p, "CMAXF")[0], column(p, "CMAXU")[0]);
         assert!(f.is_finite() && u.is_finite(), "subject {si}: CMAXF {f}, CMAXU {u}");
