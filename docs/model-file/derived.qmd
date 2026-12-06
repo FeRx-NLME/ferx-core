@@ -38,8 +38,17 @@ where `name` becomes a new sdtab column and `expression` is evaluated for every 
 | `TAFD` | Time after first dose |
 | `TAD` | Time after most recent dose (SS-aware) |
 | `TIME` | Nominal time |
+| `CMT` | The row's compartment, as in the sdtab `CMT` column (#3445). `NaN` at a [model-grid](#on-the-model-grid-step-window) point, which has no row |
 | `compartments[i]` | Amount/concentration in ODE compartment `i` (0-based) or equivalent analytical state |
 | *state name* (ODE) | Named ODE state variable directly, e.g. `Ce`, `depot`, `A_central` |
+
+A name matches as written, in all upper case or in all lower case (`WT` reads a
+`WT` or `wt` column, `Wt` reads neither). A name that resolves to none of the above
+is refused before the run, by `fit()`, `simulate()` and `ferx check`, with
+`E_DERIVED_UNKNOWN_NAME` naming the column and the name (#3445): an unknown or
+misspelt name, a wrong-case one, a record column of the data (`AMT`, `EVID`, …), or a
+data column a `[covariates]` block leaves undeclared (declare it there). Before, such
+a name read as 0.
 
 ## Operators and functions
 

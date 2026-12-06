@@ -3498,6 +3498,7 @@ pub ferx_core::types::CovariateThetaEstimate::level: core::option::Option<f64>
 pub ferx_core::types::CovariateThetaEstimate::name: alloc::string::String
 pub ferx_core::types::CovariateThetaEstimate::se: core::option::Option<f64>
 pub struct ferx_core::types::DerivedContext<'a>
+pub ferx_core::types::DerivedContext::cmt: f64
 pub ferx_core::types::DerivedContext::compartment_names: &'a [alloc::string::String]
 pub ferx_core::types::DerivedContext::compartments: &'a [f64]
 pub ferx_core::types::DerivedContext::covariates: &'a std::collections::hash::map::HashMap<alloc::string::String, f64>
@@ -5363,6 +5364,7 @@ pub ferx_core::DecisionLogEntry::sim: usize
 pub ferx_core::DecisionLogEntry::subject: alloc::string::String
 pub ferx_core::DecisionLogEntry::time: f64
 pub struct ferx_core::DerivedContext<'a>
+pub ferx_core::DerivedContext::cmt: f64
 pub ferx_core::DerivedContext::compartment_names: &'a [alloc::string::String]
 pub ferx_core::DerivedContext::compartments: &'a [f64]
 pub ferx_core::DerivedContext::covariates: &'a std::collections::hash::map::HashMap<alloc::string::String, f64>

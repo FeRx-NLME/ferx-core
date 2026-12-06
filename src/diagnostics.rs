@@ -69,6 +69,7 @@
 //! | `W_NN_UNSCALED_INPUT` | a `[covariate_nn]` input whose data, after the block's `center`/`scale`, reach past `3/a` (`6/a` for a sigmoid), `a = √(6/(fan_in+fan_out))` the first layer's Glorot scale — where that input alone saturates a hidden unit at its initial weights. Saturating hidden activations only (#2549) |
 //! | `W_NEGATIVE_LAGTIME`      | `predict()` / `simulate()` only: a lag time is negative at the typical values, and is served — the non-fit severity of `E_NEGATIVE_LAGTIME` (#1189) |
 //! | `E_DERIVED_NAME_CONFLICT` | `[derived]` name clashes with a built-in sdtab column, theta, eta, or indiv-param name |
+//! | `E_DERIVED_UNKNOWN_NAME` | a `[derived]` expression reads a name that resolves to nothing: not an individual parameter, compartment, built-in, earlier `[derived]` column or covariate some subject carries (an unknown, misspelt or wrong-case name, a record column, a column `[covariates]` leaves undeclared; #3445). Block `derived`. Raised by `fit()`, `simulate()` and `ferx check` |
 //! | `W_DERIVED_COVARIATE_SHADOW` | `[derived]` name shadows a covariate (allowed but may be confusing) |
 //! | `W_DERIVED_STEP_IGNORED`  | `step=` given for a DV-based integral or `max`/`min`/`tmax` (ignored; DV is read at the observation times) |
 //! | `W_COV_ANALYTIC_SALVAGE` | the covariance step assembled the exact analytic R-matrix for the in-scope subjects and finite-differenced the information terms of the subjects outside its scope, rather than dropping the whole population onto the objective stencil (#1514) |

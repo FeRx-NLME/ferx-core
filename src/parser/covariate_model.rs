@@ -1501,8 +1501,9 @@ fn form_list() -> String {
     FORM_SPELLINGS.join(", ")
 }
 
-/// Levenshtein distance, for the did-you-mean above only.
-fn levenshtein(a: &str, b: &str) -> usize {
+/// Levenshtein distance, for the did-you-mean above and the `[derived]` one
+/// (`check_derived_names`, #3445).
+pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
     let b_chars: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
     let mut current = vec![0usize; b_chars.len() + 1];
