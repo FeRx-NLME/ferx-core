@@ -6893,9 +6893,6 @@ impl CompiledModel {
         v * ruv_scale
     }
 
-    /// Canonical compartment names for analytical models, used in `[derived]` expressions.
-    /// For ODE models use `ode_spec.state_names` instead.
-    /// Returns a `'static` slice so it can be used in `DerivedContext` without lifetime issues.
     /// The compartment names a `[derived]` expression reads: the ODE state names,
     /// else [`analytical_compartment_names`](Self::analytical_compartment_names).
     pub(crate) fn derived_state_names(&self) -> &[String] {
@@ -6905,6 +6902,9 @@ impl CompiledModel {
             .unwrap_or_else(|| self.analytical_compartment_names())
     }
 
+    /// Canonical compartment names for analytical models, used in `[derived]` expressions.
+    /// For ODE models use `ode_spec.state_names` instead.
+    /// Returns a `'static` slice so it can be used in `DerivedContext` without lifetime issues.
     pub fn analytical_compartment_names(&self) -> &'static [String] {
         debug_assert!(
             self.ode_spec.is_none(),
