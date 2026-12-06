@@ -182,6 +182,8 @@ fn derived_unknown_name(
         .chain(model.indiv_param_names.iter().map(String::as_str))
         .chain(model.derived_state_names().iter().map(String::as_str))
         .chain(DERIVED_BUILTIN_VARS.iter().copied())
+        // Only a column defined before this one resolves, so only those are advice.
+        .chain(model.derived_exprs.iter().map(|s| s.name.as_str()).take_while(|n| *n != column))
         .collect();
     let head = format!("[derived] `{column}` reads `{name}`");
     let (message, suggestion) = if let Some(k) =

@@ -90,12 +90,23 @@ fn b_near_miss_suggests_the_name() {
 
 #[test]
 fn c_wrong_case_says_how_names_match() {
-    for (read, want) in [("Wt", "WT"), ("Ipred", "IPRED")] {
+    // One per candidate source: covariate, built-in, individual parameter, compartment.
+    for (read, want) in [("Wt", "WT"), ("Ipred", "IPRED"), ("Cl", "CL"), ("Central", "central")] {
         let m = refusal(&format!("X = {read}"));
         assert!(m.contains(WRONG_CASE), "{m}");
         assert!(m.ends_with(&format!("Did you mean `{want}`?")), "{m}");
         assert!(!m.contains(UNKNOWN), "{m}");
     }
+}
+
+/// An earlier `[derived]` column is a candidate; a later one is not, since it does not
+/// resolve there (#3450 review row 1).
+#[test]
+fn c_wrong_case_of_an_earlier_column_only() {
+    let m = refusal("KE = CL / V\n  X = Ke");
+    assert!(m.contains(WRONG_CASE) && m.ends_with("Did you mean `KE`?"), "{m}");
+    let m = refusal("X = Ke\n  KE = CL / V");
+    assert!(m.contains(UNKNOWN) && !m.contains("Did you mean"), "{m}");
 }
 
 #[test]
