@@ -1089,12 +1089,12 @@ fn dense_integral_carries_each_occasions_kappa() {
 /// T9 (#3423): dense `[derived]` columns change no fit number — sdtab IPRED, PRED, CWRES and
 /// the OFV are bit-identical with and without them, on the static, TV/TIME and IOV fixtures,
 /// and with closed-form `[initial_conditions]` static and under IOV (#3441), and with a Form C
-/// output reading the depot amount and `TIME` (#3442).
+/// output reading the depot amount and `TIME` (#3442). An `at()` column (A7) is among them.
 #[test]
 fn dense_columns_leave_every_fit_number_bit_identical() {
     let derived =
         "  AUC = integral(IPRED, window=12)\n  CMAX = max(IPRED, step=0.05, window=12)\n  \
-                   AUCP = integral(PRED, from=0, to=60)";
+                   AUCP = integral(PRED, from=0, to=60)\n  CTR = at(IPRED, tad=12)";
     let wt = |_: usize, t: f64| if t < 24.0 { 70.0 } else { 100.0 };
     let occ = |_: usize, t: f64| if t < 24.0 { 1.0 } else { 2.0 };
     type Extra<'a> = Option<(&'a str, &'a dyn Fn(usize, f64) -> f64)>;
@@ -1125,7 +1125,7 @@ fn dense_columns_leave_every_fit_number_bit_identical() {
             assert_eq!(bits(&a.ipred), bits(&b.ipred), "case {i}: IPRED");
             assert_eq!(bits(&a.pred), bits(&b.pred), "case {i}: PRED");
             assert_eq!(bits(&a.cwres), bits(&b.cwres), "case {i}: CWRES");
-            for name in ["AUC", "CMAX", "AUCP"] {
+            for name in ["AUC", "CMAX", "AUCP", "CTR"] {
                 assert!(dense::col(a, name).iter().all(|x| x.is_finite()), "case {i}: {name}");
             }
         }
@@ -1402,6 +1402,341 @@ fn dense_window_ending_at_a_reset_stays_in_its_session() {
             }
         }
     }
+}
+
+/// The IV-bolus model of T12 with `[derived]` lines `derived` and the extra
+/// `[individual_parameters]` / `pk` arguments `extra` (#3423 `at()`).
+fn at_iv_model(derived: &str, lag: Option<f64>) -> String {
+    let (lag_param, lag_arg) = match lag {
+        Some(l) => (format!("\n  ALAG = {l}"), ", lagtime=ALAG"),
+        None => (String::new(), ""),
+    };
+    format!(
+        "[parameters]
+  theta TVCL(5.0, 0.01, 100.0)
+  theta TVV(50.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV{lag_param}
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V{lag_arg})
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[derived]
+{derived}
+
+[output]
+  CL V
+
+[fit_options]
+  method = foce
+  maxiter = 0
+  covariance = false
+"
+    )
+}
+
+/// Concentration of an IV bolus train (`amt / v` each, arrivals `arrivals`) at `t`, elimination
+/// rate `k`; at an arrival, ahead of it when `before` (the left limit).
+fn bolus_train(arrivals: &[f64], c0: f64, k: f64, t: f64, before: bool) -> f64 {
+    arrivals
+        .iter()
+        .filter(|&&a| a < t || (a == t && !before))
+        .map(|&a| c0 * (-k * (t - a)).exp())
+        .sum()
+}
+
+/// A1 + A2c + A3 (#3423): `at()` reads the left limit. On T12's IV boluses q12h, `at(IPRED,
+/// tad = 12)` is the trough before the next dose (read after it, the next peak), `time = 24` the
+/// trough before the dose at 24, `tad = 18` crosses the next dose, and `tad = 11.9999` is not
+/// snapped onto the dose at 12. `at(IPRED, time = 13)` at a sample with no dose is that row's
+/// `IPRED`. Subject 2 has one `SS=1, II=12` dose and no `ADDL`: its prediction decays, while its
+/// sdtab `TAD` keeps wrapping into the period, and `at(…, tad =)` inherits that wrap.
+#[test]
+fn at_reads_the_left_limit_after_the_referent_dose() {
+    let model = at_iv_model(
+        "  CTR = at(IPRED, tad = 12)\n  C30 = at(IPRED, time = 30)\n  C24 = at(IPRED, time = 24)\n  \
+         C18 = at(IPRED, tad = 18)\n  CNEAR = at(IPRED, tad = 11.9999)\n  C13 = at(IPRED, time = 13)",
+        None,
+    );
+    let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,SS,II\n");
+    for k in 0..6 {
+        let t0 = 12.0 * k as f64;
+        csv.push_str(&format!("1,{t0},.,1,100,1,0,1,0,0\n"));
+        for (dt, dv) in [(1.0, 1.5), (6.0, 1.0), (11.0, 0.6)] {
+            csv.push_str(&format!("1,{},{dv},0,.,1,0,0,0,0\n", t0 + dt));
+        }
+    }
+    csv.push_str("2,0,.,1,100,1,0,1,1,12\n2,30,0.5,0,.,1,0,0,0,0\n2,40,0.3,0,.,1,0,0,0,0\n");
+    let res = dense::fit_on("at_a1", &model, &csv, None);
+    assert!(
+        !res.warnings.iter().any(|w| w.contains("W_DERIVED_DENSE_UNSUPPORTED")),
+        "a supported model warns nothing: {:?}",
+        res.warnings
+    );
+    let mut worst = 0.0_f64;
+    let mut check = |what: String, got: f64, want: f64| {
+        let gap = ((got - want) / want).abs();
+        assert!(gap.is_finite(), "{what}: {got} vs {want}");
+        worst = worst.max(gap);
+        assert!(gap < 1e-12, "{what}: {got} vs {want} (|rel| {gap:e})");
+    };
+
+    let sr = &res.subjects[0];
+    let v = dense::col(sr, "V")[0];
+    let k = dense::col(sr, "CL")[0] / v;
+    let doses: Vec<f64> = (0..6).map(|j| 12.0 * j as f64).collect();
+    let conc = |t: f64, before: bool| bolus_train(&doses, 100.0 / v, k, t, before);
+    // The fixture must tell the sides apart: a dose at 24 and at each referent + 12.
+    assert!(conc(24.0, false) > 1.5 * conc(24.0, true));
+    let obs: Vec<f64> =
+        (0..6).flat_map(|j| [1.0, 6.0, 11.0].map(|dt| 12.0 * j as f64 + dt)).collect();
+    for (row, &t) in obs.iter().enumerate() {
+        let referent = (t / 12.0).floor() * 12.0;
+        check(format!("CTR row {row}"), dense::col(sr, "CTR")[row], conc(referent + 12.0, true));
+        check(format!("C18 row {row}"), dense::col(sr, "C18")[row], conc(referent + 18.0, true));
+        check(
+            format!("CNEAR row {row}"),
+            dense::col(sr, "CNEAR")[row],
+            conc(referent + 11.9999, true),
+        );
+        check(format!("C30 row {row}"), dense::col(sr, "C30")[row], conc(30.0, true));
+        check(format!("C24 row {row}"), dense::col(sr, "C24")[row], conc(24.0, true));
+    }
+    // A3: no dose at 13, so the left limit is what the sample there reads.
+    let c13 = dense::col(sr, "C13");
+    assert_eq!(obs[3], 13.0);
+    eprintln!("A3 C13 {} vs sdtab IPRED {}", c13[0], sr.ipred[3]);
+    assert!(c13.iter().all(|c| c.to_bits() == sr.ipred[3].to_bits()), "{c13:?} vs {}", sr.ipred[3]);
+
+    // Subject 2: steady state at 0, then no further dose.
+    let sr = &res.subjects[1];
+    let v = dense::col(sr, "V")[0];
+    let k = dense::col(sr, "CL")[0] / v;
+    let css0 = 100.0 / v / (1.0 - (-k * 12.0).exp());
+    let ss = |t: f64| css0 * (-k * t).exp();
+    // ferx's prediction decays after a lone SS dose (asserted before the `at` columns).
+    check("SS IPRED at 30".into(), sr.ipred[0], ss(30.0));
+    check("SS IPRED at 40".into(), sr.ipred[1], ss(40.0));
+    // TAD wraps: 30 → 6 (referent 24), 40 → 4 (referent 36).
+    assert_eq!(sr.per_obs_tad, vec![6.0, 4.0]);
+    check("SS CTR at 30".into(), dense::col(sr, "CTR")[0], ss(36.0));
+    check("SS CTR at 40".into(), dense::col(sr, "CTR")[1], ss(48.0));
+    check("SS C24".into(), dense::col(sr, "C24")[0], ss(24.0));
+    eprintln!("A1 worst |rel| vs closed form: {worst:e}");
+}
+
+/// A2 + A2b (#3423): a target `referent + X` that should land on the next dose's arrival misses
+/// it by one ULP, and a left-limit readout one ULP past an IV bolus reads that bolus's peak. The
+/// target snaps onto the arrival. A2: a lag of 0.37 h, q12h (`(24 + 0.37) + 12 > 36 + 0.37`).
+/// A2b: no lag, `ADDL` doses `k · 7.3` (the expansion `0 + k as f64 * ii`), where the referent
+/// `18 · 7.3` plus 7.3 lands past `19 · 7.3`. Rows whose target lands exactly are unaffected.
+#[test]
+fn at_tad_snaps_onto_the_next_arrival_under_a_lag_and_addl() {
+    // A2: the straddle itself, as the row's `t − TAD` computes it.
+    let lag = 0.37;
+    let straddles = |t: f64, arrival: f64, ii: f64, next: f64| (t - (t - arrival)) + ii > next;
+    assert!(straddles(30.0, 24.0 + lag, 12.0, 36.0 + lag));
+    let model = at_iv_model("  CTR = at(IPRED, tad = 12)", Some(lag));
+    let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,RATE,MDV\n");
+    for (t, dv, evid) in [
+        (0.0, ".", 1),
+        (6.0, "1.5", 0),
+        (12.0, ".", 1),
+        (24.0, ".", 1),
+        (30.0, "1.2", 0),
+        (36.0, ".", 1),
+        (42.0, "1.3", 0),
+    ] {
+        let (amt, mdv) = if evid == 1 { ("100", 1) } else { (".", 0) };
+        csv.push_str(&format!("1,{t},{dv},{evid},{amt},1,0,{mdv}\n"));
+    }
+    let res = dense::fit_on("at_a2", &model, &csv, None);
+    let sr = &res.subjects[0];
+    let v = dense::col(sr, "V")[0];
+    let k = dense::col(sr, "CL")[0] / v;
+    let arrivals: Vec<f64> = [0.0, 12.0, 24.0, 36.0].iter().map(|d| d + lag).collect();
+    let ctr = dense::col(sr, "CTR");
+    // The trough before the next arrival, read at that arrival itself (`36.0 + 0.37`): the
+    // oracle's `referent + 12` would be the same ULP late.
+    for (row, (t, next)) in [(6.0, 12.0), (30.0, 36.0), (42.0, 48.0)].into_iter().enumerate() {
+        let want = bolus_train(&arrivals, 100.0 / v, k, next + lag, true);
+        let gap = ((ctr[row] - want) / want).abs();
+        eprintln!("A2 row at {t}: CTR {} vs trough {want} (|rel| {gap:e})", ctr[row]);
+        assert!(gap < 1e-12, "A2 row at {t}: CTR {} vs trough {want}", ctr[row]);
+    }
+    // Without the snap the row at 30 reads the 36.37 peak, a dose's 100 / V above the trough.
+    assert!(100.0 / v > 0.5 * ctr[1], "fixture inert: peak and trough must differ");
+
+    // A2b: the straddle, computed exactly as the reader expands ADDL.
+    let ii = 7.3;
+    let addl = |k: u32| 0.0 + (k as f64) * ii;
+    assert!(straddles(135.0, addl(18), ii, addl(19)));
+    let model = at_iv_model("  CTR = at(IPRED, tad = 7.3)", None);
+    let csv = "ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,II,ADDL\n1,0,.,1,100,1,0,1,7.3,25\n\
+               1,3,1.5,0,.,1,0,0,0,0\n1,135,1.2,0,.,1,0,0,0,0\n";
+    let res = dense::fit_on("at_a2b", &model, csv, None);
+    let sr = &res.subjects[0];
+    let v = dense::col(sr, "V")[0];
+    let k = dense::col(sr, "CL")[0] / v;
+    let doses: Vec<f64> = (0..=25).map(addl).collect();
+    let ctr = dense::col(sr, "CTR");
+    for (row, (t, next)) in [(3.0, addl(1)), (135.0, addl(19))].into_iter().enumerate() {
+        let want = bolus_train(&doses, 100.0 / v, k, next, true);
+        let gap = ((ctr[row] - want) / want).abs();
+        eprintln!("A2b row at {t}: CTR {} vs trough {want} (|rel| {gap:e})", ctr[row]);
+        assert!(gap < 1e-12, "A2b row at {t}: CTR {} vs trough {want}", ctr[row]);
+    }
+}
+
+/// A4 (#3423): across an `EVID=4` reset that restarts the clock (session 2's `TIME` runs from 0
+/// again; the reader shifts it past session 1), `time = T` reads each session at its own `TIME =
+/// T`, `NaN` where T lies past the session's reset or at a session's first instant (its left
+/// limit is the session before's), and a `tad` target past the reset is `NaN`. Per engine:
+/// closed-form walk and ODE walk (amount state, so `IPRED` is the amount).
+#[test]
+fn at_time_is_per_session_on_the_raw_clock() {
+    let model = |structural: &str, odes: &str, tol: &str| {
+        format!(
+            "[parameters]
+  theta TVCL(1.2, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL) * (WT / 70)
+  V = TVV
+
+[structural_model]
+  {structural}
+{odes}
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[derived]
+  C3 = at(IPRED, time = 3)
+  C12 = at(IPRED, time = 12)
+  C0 = at(IPRED, time = 0)
+  CT = at(IPRED, tad = 10)
+
+[output]
+  CL V
+
+[fit_options]
+  method = foce
+  maxiter = 0
+  covariance = false
+{tol}"
+        )
+    };
+    let analytic = model("pk one_cpt_iv(cl=CL, v=V)", "", "");
+    let ode = model(
+        "ode(obs_cmt=central, states=[central])",
+        "\n[odes]\n  d/dt(central) = -CL/V * central\n",
+        "  ode_reltol = 1e-11\n  ode_abstol = 1e-13\n",
+    );
+    let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,WT\n");
+    for (t, dv, evid, amt, mdv, wt) in [
+        ("0", ".", 1, "100", 1, 70),
+        ("1", "9.0", 0, ".", 0, 70),
+        ("4", "6.0", 0, ".", 0, 70),
+        ("8", "3.5", 0, ".", 0, 70),
+        ("0", ".", 4, "100", 1, 100),
+        ("1", "8.0", 0, ".", 0, 100),
+        ("4", "4.0", 0, ".", 0, 100),
+        ("8", "1.5", 0, ".", 0, 100),
+    ] {
+        csv.push_str(&format!("1,{t},{dv},{evid},{amt},1,0,{mdv},{wt}\n"));
+    }
+    for (tag, src, conc_scale) in [("at_a4a", &analytic, true), ("at_a4o", &ode, false)] {
+        let res = dense::fit_on(tag, src, &csv, None);
+        let sr = &res.subjects[0];
+        let v = dense::col(sr, "V")[0];
+        let (cl1, cl2) = (dense::col(sr, "CL")[0], dense::col(sr, "CL")[3]);
+        assert!(cl2 > 1.4 * cl1, "{tag}: the sessions must differ in CL");
+        let c0 = if conc_scale { 100.0 / v } else { 100.0 };
+        // Session `s`'s level at its own `TIME = t`.
+        let conc = |cl: f64, t: f64| c0 * (-cl / v * t).exp();
+        let mut worst = 0.0_f64;
+        for row in 0..6 {
+            let cl = if row < 3 { cl1 } else { cl2 };
+            let (c3, c12, z, ct) = (
+                dense::col(sr, "C3")[row],
+                dense::col(sr, "C12")[row],
+                dense::col(sr, "C0")[row],
+                dense::col(sr, "CT")[row],
+            );
+            let gap = ((c3 - conc(cl, 3.0)) / conc(cl, 3.0)).abs();
+            assert!(gap.is_finite(), "{tag} row {row}: C3 {c3}");
+            worst = worst.max(gap);
+            assert!(gap < 1e-9, "{tag} row {row}: C3 {c3} vs {}", conc(cl, 3.0));
+            if row < 3 {
+                // Session 1 ends at the reset (internal 9): 12 and 0 + 10 are past it. At 0 the
+                // left limit is the level before the first dose.
+                assert!(c12.is_nan() && ct.is_nan(), "{tag} row {row}: {c12}, {ct}");
+                assert_eq!(z, 0.0, "{tag} row {row}: C0");
+            } else {
+                let (g12, gt) = (
+                    ((c12 - conc(cl, 12.0)) / conc(cl, 12.0)).abs(),
+                    ((ct - conc(cl, 10.0)) / conc(cl, 10.0)).abs(),
+                );
+                assert!(g12.is_finite() && gt.is_finite(), "{tag} row {row}: {c12}, {ct}");
+                worst = worst.max(g12).max(gt);
+                assert!(g12 < 1e-9 && gt < 1e-9, "{tag} row {row}: C12 {c12}, CT {ct}");
+                assert!(z.is_nan(), "{tag} row {row}: C0 at the reset instant is {z}");
+            }
+        }
+        eprintln!("A4 {tag} worst |rel| vs closed form: {worst:e}");
+    }
+}
+
+/// A6 (#3423): `at()` on an engine with no readouts (a compartment-free model) is `NaN`, with the
+/// one `W_DERIVED_DENSE_UNSUPPORTED` naming the column as `(at)`; `at()` of a value that reads
+/// no prediction is served there, and warns nothing.
+#[test]
+fn at_on_a_compartment_free_model_is_nan_with_the_dense_warning() {
+    let model = "[parameters]
+  theta E0(1.0, 0.01, 100.0)
+  omega ETA_E0 ~ 0.09
+  sigma ADD ~ 0.1 (sd)
+
+[individual_parameters]
+  E = E0 * exp(ETA_E0)
+
+[structural_model]
+  y = E * TIME
+
+[error_model]
+  DV ~ additive(ADD)
+
+[derived]
+  X = at(IPRED, time = 5)
+  Y = at(E, time = 5)
+
+[fit_options]
+  method = foce
+  maxiter = 0
+  covariance = false
+";
+    let csv = "ID,TIME,DV,EVID,AMT,CMT,RATE,MDV\n1,1,1.1,0,.,1,0,0\n1,3,2.9,0,.,1,0,0\n";
+    let res = dense::fit_on("at_a6", model, csv, None);
+    let w: Vec<&String> =
+        res.warnings.iter().filter(|w| w.contains("W_DERIVED_DENSE_UNSUPPORTED")).collect();
+    assert_eq!(w.len(), 1, "{:?}", res.warnings);
+    assert!(w[0].contains("`X` (at)"), "{}", w[0]);
+    assert!(w[0].contains("compartment-free"), "{}", w[0]);
+    assert!(!w[0].contains("`Y`"), "{}", w[0]);
+    let sr = &res.subjects[0];
+    assert!(dense::col(sr, "X").iter().all(|x| x.is_nan()));
+    let e = sr.ipred[0] / 1.0;
+    assert!(dense::col(sr, "Y").iter().all(|&y| y.to_bits() == e.to_bits()), "Y vs E = {e}");
 }
 
 /// T14 (#3426 r1 B2): `max(DV, step=)` is the row maximum of `DV` (it was `-inf`, and `tmax`

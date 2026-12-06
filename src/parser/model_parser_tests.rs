@@ -19163,10 +19163,103 @@ fn parse_derived_aggregate_rejects_trailing_tokens() {
         Err(e) => e,
     };
     assert!(
-        err.contains("unexpected token(s) after"),
+        err.contains(
+            "`max(…)` is an aggregate over the subject's rows and must be the whole \
+                      right-hand side"
+        ),
         "expected the trailing-token error, got: {}",
         err
     );
+}
+
+/// A8 (#3423): `at(expr, time = T)` / `at(expr, tad = X)` parses to [`DerivedKind::At`] with its
+/// target and `cmt`, and every malformed call is refused with a message naming its own cause.
+#[test]
+fn parse_derived_at_forms() {
+    use crate::types::AtTarget;
+    let at_of = |line: &str| {
+        parse_full_model(&minimal_model_with_derived(line)).map(|p| {
+            let spec = &p.model.derived_exprs[0];
+            match &spec.kind {
+                DerivedKind::At { target, cmt, .. } => (*target, *cmt, spec.dense_prediction),
+                _ => panic!("`{line}`: expected at()"),
+            }
+        })
+    };
+    assert_eq!(at_of("X = at(IPRED, tad=12)"), Ok((AtTarget::Tad(12.0), None, true)));
+    assert_eq!(at_of("X = at(IPRED, time=24)"), Ok((AtTarget::Time(24.0), None, true)));
+    assert_eq!(at_of("X = at(IPRED / 2, TAD = 12)"), Ok((AtTarget::Tad(12.0), None, true)));
+    assert_eq!(at_of("X = at(IPRED, tad=0)"), Ok((AtTarget::Tad(0.0), None, true)));
+    assert_eq!(at_of("X = at(IPRED, time=-1)"), Ok((AtTarget::Time(-1.0), None, true)));
+    assert_eq!(at_of("X = at(IPRED, tad=12, cmt=1)"), Ok((AtTarget::Tad(12.0), Some(1), true)));
+    // No prediction read: no dense-grid warning gate.
+    assert_eq!(at_of("X = at(CL, time=3)"), Ok((AtTarget::Time(3.0), None, false)));
+    for (bad, needle, absent) in [
+        ("X = at(IPRED)", "needs exactly one of `time=` / `tad=`", "unknown"),
+        ("X = at(IPRED, cmt=1)", "needs exactly one of `time=` / `tad=`", "unknown"),
+        ("X = at(IPRED, tad=12, time=3)", "needs exactly one of `time=` / `tad=`", "unknown"),
+        ("X = at(IPRED, tad=-1)", "`tad=` must be zero or positive, got -1", "number"),
+        ("X = at(IPRED, tad=nan)", "`tad=` takes a number, got `nan`", "positive"),
+        ("X = at(IPRED, time=1e999)", "`time=` must be finite, got inf", "positive"),
+        ("X = at(IPRED, CL, tad=12)", "takes one expression; the rest are keyword", "unknown"),
+        ("X = at(tad=12)", "takes an expression first", "exactly one"),
+        ("X = at(IPRED, step=0.1, tad=12)", "unknown keyword argument `step` for `at()`", "DV"),
+        ("X = at(IPRED, window=12, tad=12)", "unknown keyword argument `window`", "DV"),
+        ("X = at(IPRED, tad=12, cmt=0)", "`cmt=` takes a compartment number", "exactly one"),
+        ("X = at(DV, tad=12)", "`DV` exists only at the observations", "step"),
+        // `one_cpt_iv` has one compartment (`check_derived_cmts`).
+        ("X = at(IPRED, tad=12, cmt=2)", "`cmt = 2` names no compartment", "exactly one"),
+        ("X = at(IPRED, tad=12) * 2", "must be the whole right-hand side", "unexpected token"),
+    ] {
+        let err = at_of(bad).err().unwrap_or_else(|| panic!("`{bad}` must be refused"));
+        assert!(err.contains(needle), "`{bad}`: {err}");
+        assert!(!err.contains(absent), "`{bad}` must not say {absent:?}: {err}");
+    }
+}
+
+/// A9 (#3423): an aggregate or `at()` anywhere but the whole right-hand side fails with the one
+/// sentence the trailing case uses, not a missing parenthesis or an unknown function; the
+/// numeric `max(a, b)` / `min(a, b)` still nests.
+#[test]
+fn parse_derived_nested_aggregate_must_be_the_whole_rhs() {
+    let err_of = |line: &str| {
+        parse_full_model(&minimal_model_with_derived(line))
+            .err()
+            .unwrap_or_else(|| panic!("`{line}` must be refused"))
+    };
+    let trailing = err_of("X = max(IPRED, step=0.1) * 2");
+    for (line, f) in [
+        ("X = 2 * max(IPRED, window=12, step=0.1)", "max"),
+        ("X = 2 * min(IPRED, window=12, step=0.1)", "min"),
+        ("X = 2 * max(IPRED)", "max"),
+        ("X = 1 + max(IPRED, DV > 0)", "max"),
+        ("X = 2 * tmax(IPRED, step=0.1)", "tmax"),
+        ("X = 2 * integral(IPRED, window=12)", "integral"),
+        ("X = 2 * at(IPRED, tad=12)", "at"),
+        ("X = max(2 * max(IPRED, step=0.1), 1)", "max"),
+    ] {
+        let err = err_of(line);
+        assert!(
+            err.contains(&format!(
+                "`{f}(…)` is an aggregate over the subject's rows and must be \
+                                   the whole right-hand side"
+            )),
+            "`{line}`: {err}"
+        );
+        assert!(err.contains("`X = 2 * CMAX`"), "`{line}`: {err}");
+        for absent in ["Missing closing parenthesis", "exactly two arguments", "unknown function"] {
+            assert!(!err.contains(absent), "`{line}` must not say {absent:?}: {err}");
+        }
+        // The nested and the trailing case share one message function.
+        if f == "max" {
+            assert_eq!(err.replace("`X`", ""), trailing.replace("`X`", ""), "`{line}`");
+        }
+    }
+    for ok in ["X = 2 * max(IPRED, 0.5)", "X = 2 * min(CL, 3)", "X = 1 + max(min(CL, 3), V)"] {
+        let p = parse_full_model(&minimal_model_with_derived(ok))
+            .unwrap_or_else(|e| panic!("`{ok}` must parse: {e}"));
+        assert!(matches!(p.model.derived_exprs[0].kind, DerivedKind::PerRow { .. }), "`{ok}`");
+    }
 }
 
 #[test]
@@ -37732,8 +37825,10 @@ fn parse_dense_aggregate_and_obs_keywords() {
 fn parse_derived_cmt_keyword() {
     let cmt_of = |src: &str| {
         parse_full_model(src).map(|p| match &p.model.derived_exprs[0].kind {
-            DerivedKind::Aggregate { cmt, .. } | DerivedKind::Integral { cmt, .. } => *cmt,
-            DerivedKind::PerRow { .. } => panic!("expected an aggregate or integral"),
+            DerivedKind::Aggregate { cmt, .. }
+            | DerivedKind::Integral { cmt, .. }
+            | DerivedKind::At { cmt, .. } => *cmt,
+            DerivedKind::PerRow { .. } => panic!("expected an aggregate, integral or at()"),
         })
     };
     let iv = |line: &str| cmt_of(&minimal_model_with_derived(line));

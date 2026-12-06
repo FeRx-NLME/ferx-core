@@ -211,6 +211,7 @@ pub(crate) fn dense_unsupported_warning(
             DerivedKind::Aggregate { func: AggFunction::Min, cmt, .. } => ("min", *cmt),
             DerivedKind::Aggregate { func: AggFunction::Tmax, cmt, .. } => ("tmax", *cmt),
             DerivedKind::Integral { cmt, .. } => ("integral", *cmt),
+            DerivedKind::At { cmt, .. } => ("at", *cmt),
             DerivedKind::PerRow { .. } => ("expression", None),
         };
         let mut refused: Vec<(DenseUnsupported, usize)> = Vec::new();

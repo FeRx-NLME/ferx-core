@@ -7207,7 +7207,7 @@ pub struct DerivedExprSpec {
     /// they fire only when compartment states are actually requested.
     pub uses_compartments: bool,
     /// True when the expression reads `IPRED` or `PRED` on a dense model grid (an `integral`
-    /// that is not on the observation times, or an aggregate with `step=`, #3423). Gates
+    /// that is not on the observation times, an aggregate with `step=`, or `at()`, #3423). Gates
     /// `W_DERIVED_DENSE_UNSUPPORTED` so it fires only where such a read is requested.
     pub dense_prediction: bool,
 }
@@ -7246,6 +7246,25 @@ pub enum DerivedKind {
         /// `cmt = N` (#3443), as on [`DerivedKind::Aggregate`].
         cmt: Option<usize>,
     },
+    /// `at(expr, time = T)` / `at(expr, tad = X)` (#3423): `value` at one dense readout, the
+    /// left limit (the level before any dose at that instant). `time = T` gives one value per
+    /// `EVID=3/4` session on the user's clock; `tad = X` one per row, read `X` after the dose
+    /// that row's `TAD` is measured from.
+    At {
+        value: DerivedEvalFn,
+        target: AtTarget,
+        /// `cmt = N` (#3443), as on [`DerivedKind::Aggregate`].
+        cmt: Option<usize>,
+    },
+}
+
+/// Where [`DerivedKind::At`] reads (#3423).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AtTarget {
+    /// `time = T`: at `TIME = T` on the user's clock, in each session.
+    Time(f64),
+    /// `tad = X`: `X` after the dose the row's `TAD` is measured from.
+    Tad(f64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

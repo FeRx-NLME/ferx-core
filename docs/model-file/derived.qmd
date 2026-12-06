@@ -22,6 +22,7 @@ where `name` becomes a new sdtab column and `expression` is evaluated for every 
   AUC  = integral(IPRED, from=0, to=24)   # AUC 0-24 from predicted curve
   Cmax = max(IPRED)                   # subject-level maximum prediction
   Tmax = tmax(IPRED)                  # time of maximum
+  Ctr  = at(IPRED, tad=12)            # trough 12 h after each row's dose
 ```
 
 ## Available variables
@@ -76,6 +77,10 @@ Standard arithmetic (`+`, `-`, `*`, `/`), comparison (`<`, `>`, `<=`, `>=`, `==`
 | `integral(expr, window=P, anchor=A)` | Periodic AUC with windows starting at `A` (default 0) |
 | `integral(expr, cond, window=P, step=dt)` | Periodic AUC, filtered by `cond`, with grid step `dt` |
 | `max(expr, step=dt, cmt=N)` / `min` / `tmax` / `integral` | Only the rows observed on CMT `N`; the grid reads compartment `N` ([several observed compartments](#several-observed-compartments-cmt-n)) |
+| `at(expr, time=T)` | `expr` at `TIME = T`, just before any dose there: one value per session ([value at a time](#value-at-a-time-at)) |
+| `at(expr, tad=X)` | `expr` `X` hours after the dose the row's `TAD` is measured from, just before any dose there |
+
+An aggregate (`max`/`min`/`tmax` in their one-argument or keyword form, `integral`) or `at()` must be the whole right-hand side of its line. To combine it, compute it in its own column and reference that column (`CMAX = max(IPRED, step=0.1)`, then `X = 2 * CMAX`). The numeric `max(a, b)` / `min(a, b)` may appear anywhere.
 
 The constant `MACHEPS` (machine epsilon, ≈ 2.22 × 10⁻¹⁶) is also available.
 
@@ -146,7 +151,7 @@ TAM_TAU = integral(1.0, IPRED > MEC, window=24, anchor=0, step=0.1)  # time abov
 
 > **Changed (#3423):** a grid `IPRED` integral used the *nearest observation's* `IPRED` at each grid point, which put a sparse design's AUC up to 17 % off the model's whatever `step=` was. Values of such columns change; use `obs = true` for an observation-based integral.
 
-> **Engines without grid readouts.** A compartment-free (algebraic) model and `[frem]` cannot be read between records, nor can a subject observed on more than one compartment by a column that names none with `cmt = N`. A grid `IPRED`/`PRED` read is `NaN` for those subjects, with one `W_DERIVED_DENSE_UNSUPPORTED` warning naming the columns, the engine and the subject count.
+> **Engines without grid readouts.** These rules hold for `at()` too. A compartment-free (algebraic) model and `[frem]` cannot be read between records, nor can a subject observed on more than one compartment by a column that names none with `cmt = N`. A grid `IPRED`/`PRED` read is `NaN` for those subjects, with one `W_DERIVED_DENSE_UNSUPPORTED` warning naming the columns, the engine and the subject count.
 >
 > Closed-form transit / inverse-Gaussian absorption is read exactly by its own walk; a subject that walk does not cover (an `SS=1` dose, an infusion, a reset, a `TIME`-reading parameter, an IG flip-flop pair) is read by the model's ODE twin, as its `IPRED` is.
 >
@@ -154,9 +159,28 @@ TAM_TAU = integral(1.0, IPRED > MEC, window=24, anchor=0, step=0.1)  # time abov
 >
 > A closed-form `y = <expr>` output ([Form C](scaling.qmd#form-c-explicit-output-expression), #3442) is read at a grid point with the depot amount and `TIME` at that point, and the individual parameters, covariates, occasion and `CMT` of the record governing it (the parameters the prediction there was propagated under). At a dose time the left limit (an `integral` window's last point) leaves that dose out of the depot.
 
+### Value at a time (`at`)
+
+`at(expr, time=T)` and `at(expr, tad=X)` evaluate `expr` at one time point read from the model, as a grid point is (#3423):
+
+```
+C24   = at(IPRED, time=24)       # the level at TIME = 24, before a dose there
+Ctr   = at(IPRED, tad=12)        # 12 h after each row's dose: the q12h trough
+Ttr   = at(IPRED / MIC, tad=12)  # any expression of the grid variables
+```
+
+- **`time = T`** reads `TIME = T` on the data's clock. Across an `EVID=3`/`4` reset each session is read at its own `TIME = T` (a session whose `TIME` restarts at 0 is read at its own 0 + T), and every row of the session gets that value. It is `NaN` where `T` lies past the session's reset.
+- **`tad = X`** gives each row its own value, read `X` hours after the dose the row's sdtab `TAD` is measured from (lag- and SS-aware). It is `NaN` before the first dose (where `TAD` is `NaN`) and where the target passes the session's reset. `X` larger than the dosing interval reads past the next dose.
+
+`at()` always reads the **left limit**: at a dose time, the level just before that dose. So `at(IPRED, tad=12)` on a q12h regimen is the trough, `at(IPRED, time=24)` with a dose at 24 is the trough before it, and `tad=0` is the level just before the row's dose, not the post-dose peak (use `max(IPRED, window=…, step=…)` for that). An observation row at a dose time reads *after* the dose, so `at(IPRED, time=t)` there differs from that row's `IPRED` by the dose; away from a dose they agree.
+
+A target that lands within 10⁻¹² h of a dose arrival or a reset is read at that time. Floating-point sums such as `24.37 + 12` or an `ADDL` dose's `t0 + k·II` otherwise miss the next arrival by one rounding step, and would read that dose's peak.
+
+After a lone `SS=1` dose with no `ADDL`, the sdtab `TAD` keeps cycling through the interval while the prediction decays, so `at(…, tad=X)` reads `X` after a virtual dose that was not given. A session's first instant after a reset (`time=0` on a restarted clock, or `tad=0` on its first dose) is `NaN`: its left limit is the previous session's. `at()` takes no `step=` or `window=`, and its expression cannot read `DV`, which exists only at the observations. `cmt = N` names the compartment it reads, as for the aggregates.
+
 ### Several observed compartments (`cmt = N`)
 
-A subject observed on more than one compartment (a parent and its metabolite, a PK and a PD endpoint) gives a grid point no compartment to read: a grid point has no data row, so no `CMT`. Name it with `cmt = N` on `max`, `min`, `tmax` or `integral` (#3443):
+A subject observed on more than one compartment (a parent and its metabolite, a PK and a PD endpoint) gives a grid point no compartment to read: a grid point has no data row, so no `CMT`. Name it with `cmt = N` on `max`, `min`, `tmax`, `integral` or `at` (#3443):
 
 ```
 [scaling]
