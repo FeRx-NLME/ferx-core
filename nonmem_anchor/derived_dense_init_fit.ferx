@@ -29,6 +29,8 @@
 [derived]
   AUC  = integral(IPRED, window=12, step=0.5)
   CMIN = min(IPRED, window=12, step=0.5)
+  PAUC = integral(PRED, window=12, step=0.5)
+  PMIN = min(PRED, window=12, step=0.5)
 
 [fit_options]
   method = focei
