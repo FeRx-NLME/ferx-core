@@ -980,6 +980,20 @@ fn an_implied_dose_does_not_stop_a_trough_before_an_explicit_dose() {
     }
 }
 
+/// #2369 in a period whose `TIME` restarts: the moved implied dose still reads its written
+/// `TIME` exactly, from its own `reset_period_times` row.
+#[test]
+fn a_moved_implied_dose_keeps_its_written_time_in_a_restarted_period() {
+    let csv = "ID,TIME,DV,EVID,AMT,ADDL,II\n1,0,.,4,100,0,0\n1,8,2.0,0,.,0,0\n\
+               1,0,.,4,100,1,12\n1,12,5.0,0,.,0,0\n1,12,.,1,100,0,0\n";
+    let f = write_csv(csv);
+    let subj = &read_nonmem_csv(f.path(), None, None).unwrap().subjects[0];
+    let implied = subj.doses.iter().find(|d| d.implied.is_some()).unwrap();
+    assert_eq!(implied.time, subj.doses.last().unwrap().time.next_down());
+    assert_eq!(subj.obs_times[1], implied.time);
+    assert_eq!(subj.param_time_at(implied.time), 12.0);
+}
+
 #[test]
 fn test_trough_after_a_co_timed_reset_moves_with_it() {
     // #2728: EVID=3, obs, dose at one TIME. NONMEM scores the observation on the reset

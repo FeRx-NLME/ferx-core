@@ -3375,11 +3375,18 @@ fn parse_subject(
             }
         }
     }
+    // A moved implied dose keeps its written `TIME` through its own `reset_period_times` row.
     for (d, _) in sorted_doses.iter_mut().zip(&sorted_implied).filter(|(_, &i)| i) {
         if moved_ties.contains(&d.time) {
+            if !reset_period_times.is_empty() {
+                let written = crate::types::period_written_time(&reset_period_times, d.time);
+                reset_period_times.push((d.time.next_down(), written));
+            }
             d.time = d.time.next_down();
         }
     }
+    reset_period_times.cold_sort_by(&|a, b| a.0.total_cmp(&b.0));
+    reset_period_times.dedup();
     // Both the reset's new engine time and the tie's need a `reset_period_times` row,
     // else a dose at the tie would be read one ULP late.
     for t in moved_reset_ties {
