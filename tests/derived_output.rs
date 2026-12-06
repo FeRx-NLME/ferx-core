@@ -1356,6 +1356,41 @@ fn dense_aggregate_on_dv_stays_on_the_rows_and_all_nan_is_nan() {
     }
 }
 
+// ── The documented example: docs/examples/derived-output.qmd ─────────────────
+
+/// The page's run, `fit_from_files("examples/warfarin_derived.ferx", "data/warfarin.csv")`,
+/// fits and fills every documented derived and output column with finite values.
+/// The example used to read a `WT` column that `data/warfarin.csv` does not carry,
+/// so the documented run was refused before the fit (`E_OUTPUT_UNKNOWN_COLUMN`).
+/// Two outer iterations: the columns, not the estimates, are under test.
+#[test]
+fn warfarin_derived_example_runs_on_its_documented_data() {
+    let mut opts = FitOptions::default();
+    opts.verbose = false;
+    opts.outer_maxiter = 2;
+    opts.run_covariance_step = false;
+    let fit = ferx_core::fit_from_files(
+        "examples/warfarin_derived.ferx",
+        Some("data/warfarin.csv"),
+        None,
+        Some(opts),
+    )
+    .expect("the documented run fits");
+    let names =
+        ["KE", "T_HALF", "CMAX", "TMAX", "CTROUGH", "AUC_0_120", "AUC_DV_120", "CL", "V", "KA"];
+    for sr in &fit.subjects {
+        for name in names {
+            let (_, col) = sr
+                .extra_columns
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap_or_else(|| panic!("subject {}: no column `{name}`", sr.id));
+            assert!(!col.is_empty(), "subject {}: `{name}` is empty", sr.id);
+            assert!(col.iter().all(|v| v.is_finite()), "subject {}: `{name}` = {col:?}", sr.id);
+        }
+    }
+}
+
 // ── #3445: CMT per row, and an unknown name refused ──────────────────────────
 
 /// The issue's parent + metabolite: `y[CMT=1] = parent/V`, `y[CMT=2] = metab/VM`.
@@ -1430,6 +1465,42 @@ fn derived_cmt_selects_the_metabolite_rows() {
             assert_eq!(r2[j], want, "subject {}, row {j}, CMT {cmt}", sr.id);
         }
     }
+}
+
+/// The page quotes the example file as "the contents of" it, so the quoted block
+/// must be the file, byte for byte (it had drifted to a different model).
+#[test]
+fn derived_output_page_quotes_the_example_file() {
+    // Built from components, not one docs-rooted literal: `slow_test_path_filter` harvests
+    // every repo-relative path literal under `tests/` as an input of the heavy fit suite,
+    // and would demand `docs/**` in slow-tests.yml's push filter (as in `golden_fit_set.rs`).
+    let page_path = std::path::Path::new("docs").join("examples").join("derived-output.qmd");
+    let page = std::fs::read_to_string(page_path).unwrap();
+    let file = std::fs::read_to_string("examples/warfarin_derived.ferx").unwrap();
+    let after = &page[page.find("## Model file").expect("section")..];
+    let start = after.find("```\n").expect("code block") + 4;
+    let end = start + after[start..].find("\n```\n").expect("block end");
+    assert_eq!(&after[start..end], file.trim_end_matches('\n'));
+    // The page's Rust call is the one `warfarin_derived_example_runs_on_its_documented_data`
+    // runs, bar the options (#3451 review row 1: it had two arguments, not four).
+    let call = "ferx_core::fit_from_files(\n    \"examples/warfarin_derived.ferx\",\n    Some(\"data/warfarin.csv\"),\n    None,";
+    assert!(page.contains(call), "page Rust call drifted from fit_from_files' signature");
+}
+
+/// `examples/warfarin_derived_pkpd.ferx` echoed a `WT` column in `[output]` that no
+/// data file next to it carries, so the model was refused (`E_OUTPUT_UNKNOWN_COLUMN`)
+/// on `data/warfarin.csv`, the warfarin data the repository ships.
+#[test]
+fn warfarin_derived_pkpd_example_passes_the_checks_on_warfarin_data() {
+    let src = std::fs::read_to_string("examples/warfarin_derived_pkpd.ferx").unwrap();
+    let model = parse_full_model(&src).expect("parses").model;
+    let pop = ferx_core::read_nonmem_csv(std::path::Path::new("data/warfarin.csv"), None, None)
+        .expect("reads");
+    let errors: Vec<_> = check_model_data(&model, &pop)
+        .into_iter()
+        .filter(|d| d.severity == ferx_core::Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 /// A name that resolves to nothing refuses the fit, naming the column and the name

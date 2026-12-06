@@ -65,4 +65,4 @@
   AUC_TAU = integral(IPRED, window=24, anchor=0, step=0.1)
 
 [output]
-  WT
+  CL V KA
