@@ -1596,3 +1596,29 @@ fn derived_unknown_name_refuses_the_fit() {
     assert_eq!(e.code(), Some("E_DERIVED_UNKNOWN_NAME"), "{e}");
     assert!(e.to_string().contains("`F2` reads `FOO`"), "{e}");
 }
+
+/// A hand-written `__cmt_300` passed `ferx check` and read 0.0 on every row, while
+/// `compartments[300]` is refused (#3462, measured at `d5feef17c` on this example and
+/// data). Now the checks the fit and `ferx check` run refuse it; `__cmt_1`, which
+/// `compartments[1]` lowers to, still passes. Mutation: put `starts_with("__cmt_")`
+/// back in `note_derived_reads` → no error.
+#[test]
+fn hand_written_cmt_name_is_refused_on_warfarin_data() {
+    let pop = ferx_core::read_nonmem_csv(std::path::Path::new("data/warfarin.csv"), None, None)
+        .expect("reads");
+    let example = std::fs::read_to_string("examples/warfarin_derived.ferx").unwrap();
+    let errors = |line: &str| {
+        let src = example.replace("[derived]\n", &format!("[derived]\n  {line}\n"));
+        let model = parse_full_model(&src).expect("parses").model;
+        check_model_data(&model, &pop)
+            .into_iter()
+            .filter(|d| d.severity == ferx_core::Severity::Error)
+            .collect::<Vec<_>>()
+    };
+    let refused = errors("X = __cmt_300");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].code, "E_DERIVED_UNKNOWN_NAME");
+    assert_eq!(refused[0].block.as_deref(), Some("derived"));
+    assert!(refused[0].message.contains("whose index 300 exceeds the maximum (255)"));
+    assert!(errors("X = __cmt_1").is_empty());
+}

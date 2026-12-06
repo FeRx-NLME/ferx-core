@@ -7489,6 +7489,19 @@ pub fn parse_full_model_with(
 /// they cannot drift apart.
 pub(crate) const MAX_CMT_INDEX: usize = 255;
 
+/// The index `i` of a `[derived]` name that is exactly what `compartments[i]` lowers
+/// to (`__cmt_{i}`, `i ≤ MAX_CMT_INDEX`): the keys `build_derived_vars` seeds. Any
+/// other name, `__cmt_03`, `__cmt_300` or `__cmt_x` typed by hand included, is `None`
+/// and so an ordinary read, refused when nothing resolves it (#3462). The round trip
+/// is the canonical-digits check: it rejects a leading zero (and the `+` that
+/// `usize::from_str` accepts); an empty or non-digit suffix and an overflow fail
+/// `parse`.
+pub(crate) fn derived_cmt_index(read: &str) -> Option<usize> {
+    let digits = read.strip_prefix("__cmt_")?;
+    let i: usize = digits.parse().ok()?;
+    (i <= MAX_CMT_INDEX && i.to_string() == digits).then_some(i)
+}
+
 /// Built-in sdtab column names that [derived] names must not clash with.
 const DERIVED_BUILTIN_NAMES: &[&str] = &[
     "ID", "TIME", "DV", "PRED", "IPRED", "CWRES", "IWRES", "NPDE", "NPD", "EPRED", "PWRES",
@@ -7616,11 +7629,12 @@ fn parse_derived_cond(
 /// looked up in `build_derived_vars`' map at evaluation time, where a covariate
 /// overrides an individual parameter or compartment of the same name, so it is a
 /// read of the data column it names whenever one exists (#2599). `compartments[i]`
-/// (`__cmt_i`) never names a column; the built-ins and prior derived columns, which
-/// shadow a covariate, are dropped by the caller.
+/// (`__cmt_i`, see `derived_cmt_index`) never names a column; a hand-written
+/// `__cmt_` name it would not emit is a read like any other (#3462). The built-ins
+/// and prior derived columns, which shadow a covariate, are dropped by the caller.
 fn note_derived_reads(e: &Expression, reads: &mut Vec<String>) {
     if let Expression::Variable(name) | Expression::Covariate(name) = e {
-        if !name.starts_with("__cmt_") && !reads.contains(name) {
+        if derived_cmt_index(name).is_none() && !reads.contains(name) {
             reads.push(name.clone());
         }
     }

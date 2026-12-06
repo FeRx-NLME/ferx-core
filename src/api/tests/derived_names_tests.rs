@@ -14,7 +14,10 @@
 //! | d2. unread column | `XCOV` | declare it in `[covariates]`; never "renames" |
 //! | e. `[data]` rename | `CONC` (`DV = CONC`), `DOSE`, `weight` | renamed to …: write the new name |
 //! | f. `iov_column` | `OCC` | declare it in `[covariates]` (#3452: that reads it) |
-//! | negatives | carried `WT`; `WT` on one subject only; no subjects | no refusal |
+//! | g1. hand-written compartment read | `__cmt_03`, `__cmt_00`, `__CMT_1` | write `compartments[i]` (#3462) |
+//! | g2. past the bound | `__cmt_300`, `__cmt_0300`, 23 digits | index exceeds 255; never `compartments[300]` |
+//! | g3. no index | `__cmt_`, `__cmt_x`, `__cmt_1x` | not a compartment read; no specific index |
+//! | negatives | carried `WT`; `WT` on one subject only; no subjects; `__cmt_1`; carried `__cmt_03` | no refusal |
 
 use super::*;
 use crate::parser::model_parser::parse_model_string;
@@ -230,6 +233,12 @@ fn a_name_some_subject_carries_is_not_refused() {
         subj.obs_covariates = vec![[("WT".to_string(), 70.0)].into(); 2];
     }
     assert!(check_derived_names(&model("X = WT"), &snapshots).is_empty(), "snapshot carries it");
+    // A canonical compartment read is never refused, nor is a carried column whose
+    // name happens to be in the `__cmt_` spelling: it resolves to the column (#3462).
+    assert!(check_derived_names(&model("X = __cmt_1"), &population([None, None])).is_empty());
+    let mut odd = population([None, None]);
+    odd.subjects[0].covariates.insert("__cmt_03".to_string(), 1.0);
+    assert!(check_derived_names(&model("X = __cmt_03"), &odd).is_empty(), "carried column");
     let unknown = model("X = FOO");
     let mut empty = population([None, None]);
     empty.subjects.clear();
@@ -245,5 +254,82 @@ fn fit_and_simulate_checks_refuse_an_unknown_name() {
         [("fit", check_model_data(&m, &pop)), ("simulate", check_simulation_data(&m, &pop))]
     {
         assert!(diags.iter().any(|d| d.code == "E_DERIVED_UNKNOWN_NAME"), "{entry}: {diags:?}");
+    }
+}
+
+const HAND_WRITTEN: &str = "a compartment read written by hand";
+const NO_INDEX: &str = "which is not a compartment read";
+
+/// The other classes' texts, none of which a `__cmt_` read may carry: it is not an
+/// unknown name, a near miss, a wrong-case spelling or a column to declare.
+fn assert_only_cmt_class(m: &str) {
+    for other in [UNKNOWN, WRONG_CASE, DECLARE, "Did you mean", "renames", "record column"] {
+        assert!(!m.contains(other), "{other}: {m}");
+    }
+}
+
+/// #3462: a hand-written `__cmt_<i>` that `compartments[i]` would not emit, with an index
+/// it accepts: write `compartments[i]`. A leading zero is dropped (`00` is index 0); a
+/// wrong-case prefix gets the same text, never the wrong-case class, which would advise
+/// writing `__cmt_1`. Mutations: delete the branch (generic text); match the prefix
+/// case-sensitively (`__CMT_1` generic); skip the leading-zero strip
+/// (`compartments[03]`).
+#[test]
+fn g1_hand_written_compartment_read_names_compartments_i() {
+    assert_eq!(
+        refusal("X = __cmt_03"),
+        "[derived] `X` reads `__cmt_03`, a compartment read written by hand: write \
+         `compartments[3]`."
+    );
+    for (read, want) in [("__cmt_00", "compartments[0]"), ("__CMT_1", "compartments[1]")] {
+        let m = refusal(&format!("X = {read}"));
+        assert!(m.contains(HAND_WRITTEN) && m.ends_with(&format!("write `{want}`.")), "{m}");
+        assert!(!m.contains("exceeds") && !m.contains(NO_INDEX), "{m}");
+        assert_only_cmt_class(&m);
+    }
+    let diags = check_derived_names(&model("X = __cmt_03"), &population([Some(70.0); 2]));
+    assert_eq!(diags[0].suggestion.as_deref(), Some("write `compartments[3]`"));
+}
+
+/// Past `MAX_CMT_INDEX`: the bound, never `compartments[300]` as a spelling to write
+/// (it is refused at parse). The index is the digits with leading zeros dropped, and
+/// an index too large for `usize` reaches the text intact. Mutation: flip the bound
+/// (g1 text).
+#[test]
+fn g2_index_past_the_bound_names_the_range() {
+    assert_eq!(
+        refusal("X = __cmt_300"),
+        "[derived] `X` reads `__cmt_300`, a compartment read written by hand whose index 300 \
+         exceeds the maximum (255): use `compartments[0]` through `compartments[255]`."
+    );
+    let huge = "99999999999999999999999";
+    for (read, index) in
+        [("__cmt_256", "256"), ("__cmt_0300", "300"), (&format!("__cmt_{huge}"), huge)]
+    {
+        let m = refusal(&format!("X = {read}"));
+        assert!(m.contains(&format!("whose index {index} exceeds the maximum (255)")), "{m}");
+        assert!(!m.contains(&format!("`compartments[{index}]`")), "{m}");
+        assert!(!m.contains("write `compartments"), "{m}");
+        assert_only_cmt_class(&m);
+    }
+}
+
+/// No index at all: the text names no specific compartment (`__cmt_1x` is not index
+/// 1). Mutations: drop the all-digits test (`__cmt_1x` reaches the index arm); drop
+/// the empty test (`__cmt_` reaches it and reads index 0).
+#[test]
+fn g3_no_index_names_no_compartment() {
+    for read in ["__cmt_", "__cmt_x", "__cmt_1x"] {
+        let m = refusal(&format!("X = {read}"));
+        assert_eq!(
+            m,
+            format!(
+                "[derived] `X` reads `{read}`, which is not a compartment read: the `__cmt_` \
+                 prefix names one by its index, and `{read}` carries none. Read a compartment \
+                 as `compartments[i]`, with `i` a literal integer from 0 to 255."
+            )
+        );
+        assert!(!m.contains(HAND_WRITTEN), "{m}");
+        assert_only_cmt_class(&m);
     }
 }
