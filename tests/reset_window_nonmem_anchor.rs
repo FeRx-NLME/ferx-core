@@ -205,9 +205,11 @@ fn via_adaptive(model: &CompiledModel) -> Vec<(String, f64, f64)> {
     res.trajectories.into_iter().map(|r| (r.id, r.time, r.ipred)).collect()
 }
 
-// Measured at the fix (err = |ferx − NONMEM| / (1 + |NONMEM|)): see each test's comment.
-// The smallest defect guarded is ID 12/14's 3.1e-2 on the `$DES` arm (old reader).
-const ODE_BOUND: f64 = 1e-8;
+// Measured at the fix on macOS arm64 (err = |ferx − NONMEM| / (1 + |NONMEM|)): ODE predict
+// 2.28e-12, ODE dual 2.30e-12, adaptive 2.30e-12 (43× under `ODE_BOUND`); analytic value and
+// dual 1.03e-13 (10× under `ANALYTIC_BOUND`, NONMEM's own `ADVAN2` floor here). The old
+// reader put the `$DES` arm off by 1.37e-1 at worst and 3.1e-2 at least (IDs 12 / 14).
+const ODE_BOUND: f64 = 1e-10;
 const ANALYTIC_BOUND: f64 = 1e-12;
 
 /// The table itself straddles what the old reader keyed on. IDs 1 and 2 differ only in
@@ -225,15 +227,16 @@ fn the_nonmem_table_reads_the_running_dose_as_cut() {
     for (a, b, t0) in [("1", "2", 18.0), ("12", "13", 10.0)] {
         let (x, y) = (from(a, t0), from(b, t0));
         assert!(!x.is_empty() && x.len() == y.len(), "IDs {a}/{b}");
-        let gap = x.iter().zip(&y).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max);
         assert!(x.iter().chain(&y).all(|v| v.is_finite()), "IDs {a}/{b} finite");
+        let gap = x.iter().zip(&y).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max);
         assert!(gap < 1e-12, "IDs {a}/{b} must agree from the reset at {t0} on (gap {gap:e})");
     }
     let (cut, live) = (from("1", 19.0), from("3", 19.0));
     assert!(cut.iter().zip(&live).all(|(c, l)| l - c > 2.0), "ID 3 keeps the train: {live:?}");
 }
 
-// Measured: worst 1.5e-15 (ID 16 included: `TIME` reads the written clock, #1969).
+// ID 16 included: `TIME` in `[individual_parameters]` reads the written clock (#1969), and
+// this term matched NONMEM before #1609 too.
 #[test]
 fn analytic_time_term_matches_nonmem() {
     assert_matches(
@@ -245,14 +248,12 @@ fn analytic_time_term_matches_nonmem() {
     );
 }
 
-// Measured: worst 1.5e-15.
 #[test]
 fn analytic_dual_matches_nonmem() {
     assert_matches("analytic dual", TABLE_TIME, &via_dual(&time_analytic()), ANALYTIC_BOUND, &[]);
 }
 
-// Measured: worst 1.5e-15. The old reader: ID 1 1.1e-1, 4 1.4e-1, 5 7.4e-2, 12/14 3.1e-2,
-// 15 9.5e-2.
+// The old reader: ID 1 1.1e-1, 4 1.4e-1, 5 7.4e-2, 12 / 14 3.1e-2, 15 9.5e-2.
 #[test]
 fn ode_t_in_odes_matches_nonmem() {
     assert_matches("ODE t", TABLE_DES, &via_predict(&des()), ODE_BOUND, RESTART);
@@ -269,7 +270,8 @@ fn adaptive_driver_t_in_odes_matches_nonmem() {
 }
 
 /// FOCEI at `MAXEVAL=0`: the inner optimizer finds each η̂ and the objective is scored on
-/// the geometry the reader built.
+/// the geometry the reader built. Measured: Δ 2.7e-9 (365× under `OFV_BOUND`); the old
+/// reader gave −335.6016, 42 units off.
 #[test]
 fn focei_objective_matches_nonmem() {
     let pars = PARAMS
@@ -280,9 +282,10 @@ fn focei_objective_matches_nonmem() {
     let options = FitOptions { outer_maxiter: 0, ..parsed.fit_options.clone() };
     let result = fit(&parsed.model, &pop, &parsed.model.default_params, &options).expect("fit");
     assert!(result.ofv.is_finite(), "OFV {}", result.ofv);
+    println!("#1609 FOCEI warnings: {:?}", result.warnings);
     let delta = (result.ofv - NM_OFV_FOCEI).abs();
     println!("#1609 FOCEI OFV: ferx {:.8} vs NONMEM {NM_OFV_FOCEI:.8} (Δ {delta:.3e})", result.ofv);
     assert!(delta < OFV_BOUND, "OFV {} vs NONMEM {NM_OFV_FOCEI} (Δ {delta:.3e})", result.ofv);
 }
 
-const OFV_BOUND: f64 = 1e-3;
+const OFV_BOUND: f64 = 1e-6;
