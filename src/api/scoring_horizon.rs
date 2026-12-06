@@ -71,10 +71,14 @@ fn last_scored_time(subject: &Subject) -> Option<f64> {
 /// observation it acts on it. One listed after it sits a ULP later, moved there by the
 /// reader, so it goes, and the observation never read it.
 ///
-/// A non-Gaussian record ahead of every other record is not on the engines' record timeline
-/// (#2368: after one, it is). The parameters of the interval holding it come from the record
-/// that closes the interval, the first record after it, so a subject with such records keeps
-/// that one too: needed for a leading one, harmless for the rest.
+/// A subject with observations also keeps the first record after the horizon. Before #3095 a
+/// non-Gaussian record ahead of every other record was off the engines' record timeline
+/// (#2368), so the parameters of the interval holding it came from the record that closed the
+/// interval, the first one after it, and that record had to stay. Since #3095 every endpoint
+/// row of a subject with a record of another kind is on the timeline, and a subject of
+/// endpoint rows only keeps none of them as records, so no score reads that record any more.
+/// It still stays because it lies past every scored record and so cannot change a score;
+/// dropping it would change the view's records and is left to its own change.
 fn cutoff(subject: &Subject) -> Option<f64> {
     let horizon = last_scored_time(subject)?;
     if subject.obs_records.is_empty() {
