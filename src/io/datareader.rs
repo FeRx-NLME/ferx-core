@@ -245,6 +245,14 @@ pub fn read_nonmem_csv(
 /// Like [`read_nonmem_csv`] (model-blind: no endpoint routing, see there) but with
 /// a `[data]` canonical-role → header remapping (#730). `column_map` entries are `(canonical_role, actual_header)`;
 /// an empty slice is the no-remap identity used by the public wrapper.
+/// The record columns (matched case-insensitively): read into dose and observation
+/// records, never into the covariate map, unless the model references one (#1936).
+/// `[derived]` names one of them when refusing a read of it (#3445).
+pub(crate) const RECORD_COLUMNS: &[&str] = &[
+    "id", "time", "dv", "evid", "amt", "cmt", "rate", "mdv", "ii", "ss", "cens", "addl", "tentry",
+    "fremtype", "l2",
+];
+
 pub(crate) fn read_nonmem_csv_mapped(
     path: &Path, covariate_columns: Option<&[&str]>, iov_column: Option<&str>,
     column_map: &[(String, String)],
@@ -899,12 +907,8 @@ fn read_nonmem_csv_impl(
         return Err(format!("iov_column '{}' not found in dataset headers", iov_column.unwrap()));
     }
 
-    const STANDARD_COLS: &[&str] = &[
-        "id", "time", "dv", "evid", "amt", "cmt", "rate", "mdv", "ii", "ss", "cens", "addl",
-        "tentry", "fremtype", "l2",
-    ];
     let is_standard = |h: &str| {
-        STANDARD_COLS.iter().any(|s| h.eq_ignore_ascii_case(s))
+        RECORD_COLUMNS.iter().any(|s| h.eq_ignore_ascii_case(s))
             || iov_column.map_or(false, |iov| h.eq_ignore_ascii_case(iov))
     };
 

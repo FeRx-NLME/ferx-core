@@ -137,6 +137,105 @@ pub(crate) fn check_covariates(model: &CompiledModel, population: &Population) -
     diags
 }
 
+/// Refuse every `[derived]` read no subject can resolve (#3445): a name that is not
+/// an individual parameter, compartment, built-in or earlier `[derived]` column
+/// (the parser's `derived_data_names`) and that no subject carries as a covariate,
+/// under any spelling `[derived]` resolves. Evaluation reads such a name as 0, so
+/// `if (FOO == 2) …` gave a plausible wrong value with no warning. A name some
+/// subject carries is not refused: one missing from other subjects is the
+/// `W_COVARIATE_MISSING` case. An empty population evaluates nothing.
+pub(crate) fn check_derived_names(
+    model: &CompiledModel, population: &Population,
+) -> Vec<Diagnostic> {
+    if population.subjects.is_empty() {
+        return Vec::new();
+    }
+    let keys: std::collections::BTreeSet<&str> = population
+        .subjects
+        .iter()
+        .flat_map(|s| std::iter::once(&s.covariates).chain(s.record_maps()))
+        .flat_map(|m| m.keys().map(String::as_str))
+        .collect();
+    model
+        .derived_data_names()
+        .iter()
+        .filter(|(_, name)| {
+            !keys.iter().any(|k| crate::parser::model_parser::derived_read_resolves(k, name))
+        })
+        .map(|(column, name)| derived_unknown_name(model, population, &keys, column, name))
+        .collect()
+}
+
+/// The `E_DERIVED_UNKNOWN_NAME` of `check_derived_names` for `column` reading `name`.
+/// Four input classes, decided in this order: a wrong-case spelling of a name that
+/// exists (it resolves only verbatim, all upper or all lower case); a header of the
+/// data the reader did not keep as a covariate, a record column or another one; a
+/// near miss (edit distance ≤ 2); none of these.
+fn derived_unknown_name(
+    model: &CompiledModel, population: &Population, keys: &std::collections::BTreeSet<&str>,
+    column: &str, name: &str,
+) -> Diagnostic {
+    use crate::parser::model_parser::DERIVED_BUILTIN_VARS;
+    let candidates: Vec<&str> = keys
+        .iter()
+        .copied()
+        .chain(model.indiv_param_names.iter().map(String::as_str))
+        .chain(model.derived_state_names().iter().map(String::as_str))
+        .chain(DERIVED_BUILTIN_VARS.iter().copied())
+        .collect();
+    let head = format!("[derived] `{column}` reads `{name}`");
+    let (message, suggestion) = if let Some(k) =
+        candidates.iter().find(|k| k.eq_ignore_ascii_case(name))
+    {
+        (
+            format!(
+                "{head}, which resolves to nothing: a name matches only as written, in all \
+                 upper case or in all lower case. Did you mean `{k}`?"
+            ),
+            format!("write `{k}`"),
+        )
+    } else if let Some(h) = population.input_columns.iter().find(|h| h.eq_ignore_ascii_case(name)) {
+        if crate::io::datareader::RECORD_COLUMNS.iter().any(|r| r.eq_ignore_ascii_case(h)) {
+            (
+                format!(
+                    "{head}, a record column of the data: the reader keeps `{h}` in the dose \
+                     and observation records, not as a covariate, so `[derived]` cannot read it."
+                ),
+                format!("remove `{name}` from `{column}`"),
+            )
+        } else {
+            (
+                format!(
+                    "{head}, a column of the data that was not read as a covariate: declare \
+                     `{h}` in `[covariates]` (or, reading the data without the model, add it \
+                     to `covariate_columns`)."
+                ),
+                format!("declare `{h}` in `[covariates]`"),
+            )
+        }
+    } else {
+        let lower = name.to_lowercase();
+        let near = candidates
+            .iter()
+            .map(|k| (crate::parser::covariate_model::levenshtein(&lower, &k.to_lowercase()), k))
+            .filter(|&(d, _)| d <= 2 && d < name.len())
+            .min_by_key(|&(d, _)| d);
+        let hint = near.map_or(String::new(), |(_, k)| format!(" Did you mean `{k}`?"));
+        (
+            format!(
+                "{head}, which is not an individual parameter, compartment, built-in, earlier \
+                 `[derived]` column or data column, so every row would read 0.{hint}"
+            ),
+            near.map_or(format!("define `{name}` or remove it from `{column}`"), |(_, k)| {
+                format!("write `{k}`")
+            }),
+        )
+    };
+    Diagnostic::error("E_DERIVED_UNKNOWN_NAME", message)
+        .with_block("derived")
+        .with_suggestion(suggestion)
+}
+
 /// `E_MISSING_COVARIATE` for columns the data has but the population's reader did
 /// not read as covariates (#1936). Never says "not found in data" (it was found),
 /// and never names `[covariates]`: the caller read the data without the model, so
@@ -1377,6 +1476,7 @@ pub(crate) fn check_simulation_data(
     diags.extend(check_covariate_levels(model, population));
     diags.extend(check_level_index_columns(model, population, LevelDataEntry::Run));
     diags.extend(check_covariates(model, population));
+    diags.extend(check_derived_names(model, population));
     // Unrouted half only: a design template has no event rows by construction. An
     // unrouted template would otherwise simulate *no* events (the TTE draw is keyed
     // on `obs_records`) and emit a concentration for every event-CMT design row.
@@ -1428,6 +1528,7 @@ pub(crate) fn check_model_data_rule_at(
     diags.extend(check_covariate_levels(model, population));
     diags.extend(check_level_index_columns(model, population, LevelDataEntry::Fit));
     diags.extend(check_covariates(model, population));
+    diags.extend(check_derived_names(model, population));
     // Before the per-CMT checks: an unrouted endpoint CMT would otherwise surface as
     // `E_PER_CMT_ERROR_MODEL` ("CMT 3 has no error model") and name the wrong cause.
     diags.extend(check_endpoint_routing(model, population, true));

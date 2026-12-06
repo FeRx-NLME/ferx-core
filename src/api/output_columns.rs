@@ -463,6 +463,7 @@ pub(crate) fn compute_extra_output_columns(
                             time: raw_time_of(j),
                             tafd: per_obs_tafd[j],
                             tad: per_obs_tad[j],
+                            cmt: subject.obs_cmt(j) as f64,
                             prev_derived: &row_prev,
                             compartments: per_obs_cmts[j],
                             compartment_names: model_cmt_names,
@@ -513,6 +514,7 @@ pub(crate) fn compute_extra_output_columns(
                             time: raw_time_of(j),
                             tafd: per_obs_tafd[j],
                             tad: per_obs_tad[j],
+                            cmt: subject.obs_cmt(j) as f64,
                             prev_derived: &row_prev,
                             compartments: per_obs_cmts[j],
                             compartment_names: model_cmt_names,
@@ -545,6 +547,8 @@ pub(crate) fn compute_extra_output_columns(
                                     time: t_raw,
                                     tafd,
                                     tad,
+                                    // A grid point has no row, so no CMT (#3445).
+                                    cmt: f64::NAN,
                                     prev_derived: &prev,
                                     // Dense compartment states are a follow-up (#3423 §6).
                                     compartments: &[],
@@ -684,6 +688,7 @@ pub(crate) fn compute_extra_output_columns(
                                     time: t_raw,
                                     tafd: per_obs_tafd[j],
                                     tad: per_obs_tad[j],
+                                    cmt: subject.obs_cmt(j) as f64,
                                     prev_derived: &row_prev,
                                     compartments: per_obs_cmts[j],
                                     compartment_names: model_cmt_names,
@@ -962,6 +967,8 @@ pub(crate) fn compute_extra_output_columns(
                                     time: t,
                                     tafd: tafd_k,
                                     tad: tad_k,
+                                    // A grid point has no row, so no CMT (#3445).
+                                    cmt: f64::NAN,
                                     prev_derived: &grid_prev_t,
                                     compartments: grid_cmts,
                                     compartment_names: model_cmt_names,
