@@ -7225,6 +7225,10 @@ pub enum DerivedKind {
         filter: Option<DerivedFilterFn>,
         step: Option<f64>,
         window: Option<IntegralWindow>,
+        /// `cmt = N` (#3443): the 1-based compartment the column reads. Grid points read
+        /// compartment `N`, and only observation rows on CMT `N` contribute. `None`: every
+        /// row, and the grid reads the subject's one observed compartment.
+        cmt: Option<usize>,
     },
     /// Numeric integration over a time window.
     Integral {
@@ -7239,6 +7243,8 @@ pub enum DerivedKind {
         uses_compartments: bool,
         window: IntegralWindow,
         step: IntegralStep,
+        /// `cmt = N` (#3443), as on [`DerivedKind::Aggregate`].
+        cmt: Option<usize>,
     },
 }
 

@@ -803,6 +803,67 @@ mod dense {
         s
     }
 
+    /// The sparse design with its samples alternating between CMT 1 and CMT 2 (#3443): the
+    /// sample at `OBS_TIMES[k]` is on CMT `1 + k % 2`.
+    pub(super) fn two_cmt_csv() -> String {
+        let mut out = String::new();
+        for line in sparse_csv(None).lines() {
+            let mut f: Vec<&str> = line.split(',').collect();
+            let cmt;
+            if f[3] == "0" {
+                let t: f64 = f[1].parse().unwrap();
+                cmt = (1 + OBS_TIMES.iter().position(|&o| o == t).unwrap() % 2).to_string();
+                f[5] = &cmt;
+            }
+            out.push_str(&f.join(","));
+            out.push('\n');
+        }
+        out
+    }
+
+    /// A parent + metabolite ODE (doses into the parent, `y[CMT=1]` parent, `y[CMT=2]`
+    /// metabolite) with `[derived]` lines `derived`.
+    pub(super) fn metabolite_model(derived: &str) -> String {
+        format!(
+            "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  theta TVCLM(1.0, 0.01, 100.0)
+  theta TVVM(10.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+  CLM = TVCLM
+  VM = TVVM
+
+[structural_model]
+  ode(states=[parent, metab])
+
+[odes]
+  d/dt(parent) = -CL / V * parent
+  d/dt(metab)  = CL / V * parent - CLM / VM * metab
+
+[scaling]
+  y[CMT=1] = parent / V
+  y[CMT=2] = metab / VM
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[derived]
+{derived}
+
+[fit_options]
+  method = foce
+  maxiter = 0
+  covariance = false
+"
+        )
+    }
+
     /// Fit `model` (maxiter = 0) on `csv`, written to a file named for the calling test.
     pub(super) fn fit_on(tag: &str, model: &str, csv: &str, iov: Option<&str>) -> FitResult {
         let path = std::env::temp_dir().join(format!("ferx_3423_{tag}_{}.csv", std::process::id()));
@@ -1076,10 +1137,11 @@ fn dense_columns_leave_every_fit_number_bit_identical() {
     }
 }
 
-/// T10 (#3423): an engine with no readouts (here observations on two compartments) gets NaN and
-/// one warning naming the column, the engine and the subject count; never the IOV or covariate
-/// wording of the `CMT` siblings. Closed-form transit has readouts (its walk): finite, and no
-/// warning.
+/// T10 (#3423): an engine with no readouts gets NaN and one warning naming the column, the
+/// engine and the subject count; never the IOV or covariate wording of the `CMT` siblings.
+/// Closed-form transit has readouts (its walk): finite, and no warning. The refused case is a
+/// subject observed on several compartments and a column naming none (#3443); the column
+/// naming one beside it is served.
 #[test]
 fn dense_read_on_an_unsupported_engine_is_nan_with_one_warning() {
     let transit = "[parameters]
@@ -1115,47 +1177,65 @@ fn dense_read_on_an_unsupported_engine_is_nan_with_one_warning() {
     for sr in &res.subjects {
         assert!(dense::col(sr, "CMAX").iter().all(|x| x.is_finite()));
     }
-    // Several observed compartments (#3443 lifts it): a per-CMT Form C output (#1457) on
-    // samples alternating between CMT 1 and 2.
-    let two_cmt = transit
-        .replace("  theta TVMTT(2.0, 0.01, 50.0)\n", "  theta TVKA(1.0, 0.01, 50.0)\n")
-        .replace("  MTT = TVMTT\n  NTR = 3\n", "  KA = TVKA\n")
-        .replace(
-            "pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)\n",
-            "pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\n[scaling]\n  y[CMT=1] = central / V\n  \
-             y[CMT=2] = 2 * central / V\n",
-        );
-    assert!(two_cmt.contains("y[CMT=2]") && !two_cmt.contains("MTT"), "{two_cmt}");
-    let mut odd = false;
-    let csv: String = dense::sparse_csv(None)
-        .lines()
-        .map(|l| {
-            // An observation row (`EVID = 0`): every other one moves to CMT 2.
-            let f: Vec<&str> = l.split(',').collect();
-            if f.get(3) == Some(&"0") {
-                odd = !odd;
-                if odd {
-                    let dv: f64 = f[2].parse().unwrap();
-                    return format!("{},{},{},0,.,2,0,0\n", f[0], f[1], 2.0 * dv);
-                }
-            }
-            format!("{l}\n")
-        })
-        .collect();
-    assert!(csv.contains(",0,.,2,0,0\n") && csv.contains(",0,.,1,0,0\n"), "{csv}");
-    let res = dense::fit_on("t10c", &two_cmt, &csv, None);
+    let model = dense::metabolite_model(
+        "  CMAX = max(IPRED, step=0.1)\n  CMAX2 = max(IPRED, step=0.1, cmt=2)\n  \
+         CMAX_ROWS = max(IPRED)",
+    );
+    let res = dense::fit_on("t10m", &model, &dense::two_cmt_csv(), None);
     let w: Vec<&String> =
         res.warnings.iter().filter(|w| w.contains("W_DERIVED_DENSE_UNSUPPORTED")).collect();
     assert_eq!(w.len(), 1, "{:?}", res.warnings);
-    for needle in ["`CMAX` (max)", "6 subjects", "several observed compartments", "NaN"] {
+    for needle in
+        ["`CMAX` (max)", "6 subjects", "several observed compartments", "`cmt = N`", "NaN"]
+    {
         assert!(w[0].contains(needle), "missing {needle:?}: {}", w[0]);
     }
-    for absent in ["CMAX_ROWS", "IOV", "kappa", "covariate"] {
+    for absent in ["CMAX2", "CMAX_ROWS", "initial amounts", "FREM", "IOV", "kappa", "covariate"] {
         assert!(!w[0].contains(absent), "must not say {absent:?}: {}", w[0]);
     }
     for sr in &res.subjects {
         assert!(dense::col(sr, "CMAX").iter().all(|x| x.is_nan()));
+        assert!(dense::col(sr, "CMAX2").iter().all(|x| x.is_finite()));
         assert!(dense::col(sr, "CMAX_ROWS").iter().all(|x| x.is_finite()));
+    }
+}
+
+/// 3e (#3443): `cmt = N` restricts an aggregate's observation rows to CMT N, with or without
+/// `step=`: `max(IPRED, cmt=2)` is the largest metabolite `IPRED`, not the parent's, and an
+/// `obs = true` integral with `cmt=2` runs over the metabolite samples only. The dense metabolite
+/// peak sits at or above the sampled one.
+#[test]
+fn derived_cmt_restricts_rows_to_that_compartment() {
+    let model = dense::metabolite_model(
+        "  ROWS = max(IPRED)\n  ROWS1 = max(IPRED, cmt=1)\n  ROWS2 = max(IPRED, cmt=2)\n  \
+         DENSE2 = max(IPRED, step=0.05, cmt=2)\n  AUC2 = integral(IPRED, from=0, to=60, obs=true, cmt=2)",
+    );
+    let res = dense::fit_on("t3e", &model, &dense::two_cmt_csv(), None);
+    for sr in &res.subjects {
+        assert!(sr.ipred.iter().all(|x| x.is_finite()));
+        // Sample `j` is on CMT `1 + j % 2` (`two_cmt_csv`).
+        let on = |c: usize| -> Vec<(f64, f64)> {
+            (0..sr.ipred.len())
+                .filter(|j| 1 + j % 2 == c)
+                .map(|j| (dense::OBS_TIMES[j], sr.ipred[j]))
+                .collect()
+        };
+        let max_of = |pts: &[(f64, f64)]| {
+            assert!(pts.iter().all(|p| p.1.is_finite()));
+            pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max) // nan-ok: every value asserted finite above
+        };
+        let (m1, m2) = (max_of(&on(1)), max_of(&on(2)));
+        assert!((m1 - m2).abs() > 1e-3 * m1, "fixture inert: CMT 1 {m1} vs CMT 2 {m2}");
+        assert_eq!(dense::col(sr, "ROWS1")[0].to_bits(), m1.to_bits());
+        assert_eq!(dense::col(sr, "ROWS2")[0].to_bits(), m2.to_bits());
+        assert_eq!(dense::col(sr, "ROWS")[0].to_bits(), m1.max(m2).to_bits());
+        let dense2 = dense::col(sr, "DENSE2")[0];
+        assert!(dense2.is_finite() && dense2 >= m2, "{dense2} vs rows {m2}");
+        let mut pts = on(2);
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let auc: f64 = pts.windows(2).map(|w| (w[1].0 - w[0].0) * (w[0].1 + w[1].1) / 2.0).sum();
+        // The same trapezoid over the same points: bit-equal.
+        assert_eq!(dense::col(sr, "AUC2")[0].to_bits(), auc.to_bits());
     }
 }
 
