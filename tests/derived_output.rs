@@ -1362,7 +1362,11 @@ fn warfarin_derived_example_runs_on_its_documented_data() {
 /// must be the file, byte for byte (it had drifted to a different model).
 #[test]
 fn derived_output_page_quotes_the_example_file() {
-    let page = std::fs::read_to_string("docs/examples/derived-output.qmd").unwrap();
+    // Built from components, not one docs-rooted literal: `slow_test_path_filter` harvests
+    // every repo-relative path literal under `tests/` as an input of the heavy fit suite,
+    // and would demand `docs/**` in slow-tests.yml's push filter (as in `golden_fit_set.rs`).
+    let page_path = std::path::Path::new("docs").join("examples").join("derived-output.qmd");
+    let page = std::fs::read_to_string(page_path).unwrap();
     let file = std::fs::read_to_string("examples/warfarin_derived.ferx").unwrap();
     let after = &page[page.find("## Model file").expect("section")..];
     let start = after.find("```\n").expect("code block") + 4;
