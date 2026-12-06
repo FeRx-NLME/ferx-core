@@ -844,7 +844,8 @@ fn the_escalation_note_does_not_offer_rk45_as_a_safe_pin() {
             assert!(!note.contains("ode_method = rk45"), "{note}");
             assert_eq!(note.contains("OFV"), phase == SolverStatsPhase::PostfitPredictions);
             for clause in [
-                "To skip the probe, name a stiff method (ode_method = rodas5p or rodas4)",
+                "To skip the probe, name the stiff method (ode_method = rodas4, the one auto \
+                 escalated to)",
                 ", which then runs every segment",
                 "can be wrong on a model that is not stiff",
                 "Pin rk45 only if those segments are not stiff",
@@ -856,6 +857,26 @@ fn the_escalation_note_does_not_offer_rk45_as_a_safe_pin() {
             }
             assert_eq!(entry.message, note, "the typed entry carries the same text");
         }
+    }
+}
+
+/// #3206: the note names the stiff method `auto` escalated to, read from `stiff_method_for` at
+/// the fit's `ode_reltol` (rodas4 at 1e-6, rodas5p at 1e-10), not a fixed pair.
+#[test]
+fn the_escalation_note_names_the_stiff_method_auto_used() {
+    let stats = crate::ode::OdeSolverStats {
+        attempted_steps: 400,
+        accepted_steps: 400,
+        auto_stiff_segments: 3,
+        ..Default::default()
+    };
+    for reltol in [1e-6, 1e-10] {
+        let o = FitOptions { ode_reltol: reltol, ..FitOptions::default() };
+        let (note, _) = ode_solver_diagnostics_warning(&stats, &o, SolverStatsPhase::Predict)
+            .expect("an info note");
+        let solver = crate::ode::OdeSolverOptions { reltol, ..Default::default() };
+        let stiff = crate::ode::stiffness::stiff_method_for(&solver).as_str();
+        assert!(note.contains(&format!("(ode_method = {stiff}, the one")), "{reltol}: {note}");
     }
 }
 
@@ -885,17 +906,21 @@ fn the_reported_ode_method_is_the_models_own_not_the_fitoptions_default() {
         w.contains("ode_method = rk45"),
         "the message must name the method the model runs at: {w}"
     );
+    // #3206: and the tolerance it runs at, which picks the stiff method `auto` escalates to.
+    let mut m = m;
+    m.ode_spec.as_mut().unwrap().solver_opts.reltol = 1e-10;
+    assert_eq!(solver_reporting_options(&m).ode_reltol, 1e-10);
 }
 
 /// `solver_reporting_options` carries exactly the `FitOptions` fields
 /// `ode_solver_diagnostics_warning` reads — asserted against the source, not assumed.
 ///
-/// Regression this catches: a third `options.<field>` read added to the warning builder. That
+/// Regression this catches: a fourth `options.<field>` read added to the warning builder. That
 /// field would then be served from `FitOptions::default()` on every non-fit entry point —
 /// silently, since the message would still be well-formed. This fails instead, naming the
 /// field.
 #[test]
-fn the_solver_warning_reads_only_the_two_options_this_view_carries() {
+fn the_solver_warning_reads_only_the_options_this_view_carries() {
     let src = include_str!("../postfit.rs");
     let start =
         src.find("pub(crate) fn ode_solver_diagnostics_warning(").expect("the function must exist");
@@ -921,7 +946,7 @@ fn the_solver_warning_reads_only_the_two_options_this_view_carries() {
     read.dedup();
     assert_eq!(
         read,
-        vec!["ode_method", "ode_stiff_abort_after"],
+        vec!["ode_method", "ode_reltol", "ode_stiff_abort_after"],
         "`solver_reporting_options` synthesizes a FitOptions carrying exactly these fields; \
          a field read here and not carried there is served from FitOptions::default() on \
          every non-fit entry point"

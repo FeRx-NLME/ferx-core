@@ -3566,9 +3566,14 @@ fn fit_inner(
     // escalations, and escalations the guard discarded — none of which any production path
     // reported before. Emitted typed at source, at `Info` severity when the only thing to
     // report is that `auto` escalated and it worked.
+    // #3206: the `ode_reltol` the fit integrated at (a model file's pin, unless the caller set
+    // one), which names the stiff method `auto` escalated to. Resolved from the options rather
+    // than the thread's armed override, so it does not depend on where that guard is dropped.
+    let reltol = (options.ode_solver_override().reltol)
+        .unwrap_or(super::postfit::solver_reporting_options(model).ode_reltol);
     if let Some((msg, entry)) = ode_solver_diagnostics_warning(
         &ode_solver_stats,
-        options,
+        &FitOptions { ode_reltol: reltol, ..options.clone() },
         SolverStatsPhase::PostfitPredictions,
     ) {
         warnings.push(msg);

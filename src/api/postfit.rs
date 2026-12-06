@@ -3960,9 +3960,10 @@ pub(crate) fn integrates_odes(model: &CompiledModel) -> bool {
 /// `FitOptions::default()`'s. Naming the defaults would tell a user running
 /// `ode_method = rodas5p` from their model file that `ode_method = auto` had misbehaved.
 ///
-/// Only two fields are read back out — `ode_method` and `ode_stiff_abort_after` — and that is
-/// asserted, not assumed: `the_solver_warning_reads_only_the_two_options_this_view_carries`
-/// scans the function's source, so a third `options.` read fails the test rather than silently
+/// Only three fields are read back out — `ode_method`, `ode_stiff_abort_after` and `ode_reltol`
+/// (which stiff method `auto` escalates to, #3206) — and that is asserted, not assumed:
+/// `the_solver_warning_reads_only_the_options_this_view_carries` scans the function's source,
+/// so a fourth `options.` read fails the test rather than silently
 /// reporting a default through this view.
 ///
 /// A closed-form model with an [`AbsorptionOdeEquivalent`](crate::types::AbsorptionOdeEquivalent)
@@ -3977,6 +3978,7 @@ pub(crate) fn solver_reporting_options(model: &CompiledModel) -> FitOptions {
     FitOptions {
         ode_method: solver.method,
         ode_stiff_abort_after: solver.stiff_abort_after,
+        ode_reltol: solver.reltol,
         ..Default::default()
     }
 }
@@ -4393,12 +4395,19 @@ pub(crate) fn ode_solver_diagnostics_warning(
              {explicit}, no escalation was rejected, and no step clamped at the minimum step \
              size.{switched_info_clause} {provenance} Informational. The escalated \
              segments are the ones the stiffness probe judged stiff, a verdict that can be wrong \
-             on a model that is not stiff. To skip the probe, name a stiff method (ode_method = \
-             rodas5p or rodas4), which then runs every segment. Pin {explicit} only if those \
-             segments are not stiff: on a stiff system it can exhaust its step budget, \
-             freeze-pad them and return {wrong}, which W_ODE_SOLVER_DIAGNOSTICS reports. \
+             on a model that is not stiff. To skip the probe, name the stiff method \
+             (ode_method = {stiff}, the one auto escalated to), which then runs every segment. \
+             Pin {explicit} only if those segments are not stiff: on a stiff system it can \
+             exhaust its step budget, freeze-pad them and return {wrong}, which \
+             W_ODE_SOLVER_DIAGNOSTICS reports. \
              Compare the results against a stiff method before keeping it.",
             explicit = crate::ode::OdeMethod::EXPLICIT_FALLBACK.as_str(),
+            // #3206: the method `auto` escalates to, not a fixed pair.
+            stiff = crate::ode::stiffness::stiff_method_for(&crate::ode::OdeSolverOptions {
+                reltol: options.ode_reltol,
+                ..Default::default()
+            })
+            .as_str(),
             wrong = phase.wrong_result(),
             at = phase.at_label(),
             provenance = phase.provenance(),
