@@ -7793,7 +7793,8 @@ fn cond_refs_dv(cond: &Condition) -> bool {
 fn expr_refs_compartments(expr: &Expression, ode_state_names: &[String]) -> bool {
     match expr {
         Expression::Variable(s) => {
-            s.starts_with("__cmt_") || ode_state_names.iter().any(|n| n.eq_ignore_ascii_case(s))
+            derived_cmt_index(s).is_some()
+                || ode_state_names.iter().any(|n| n.eq_ignore_ascii_case(s))
         }
         Expression::BinOp(l, _, r) => {
             expr_refs_compartments(l, ode_state_names) || expr_refs_compartments(r, ode_state_names)

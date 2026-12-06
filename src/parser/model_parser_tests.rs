@@ -37975,3 +37975,25 @@ fn canonical_cmt_reads_keep_their_reads_list() {
     assert_eq!(parsed.model.derived_reads(), &["WT".to_string()]);
     assert_eq!(parsed.model.derived_data_names(), &[("X".to_string(), "WT".to_string())]);
 }
+
+/// A `__cmt_` name is a compartment read for `uses_compartments` exactly when
+/// `derived_cmt_index` says so, the predicate `note_derived_reads` uses (#3464 review
+/// row 4): a carried column `__cmt_03` is a data read, not a state read, so it neither
+/// routes the column onto the state grid nor gates the `W_DERIVED_CMT_*` warnings. Read
+/// through a value, a row filter and an integrand. Mutation: revert
+/// `expr_refs_compartments` to `starts_with("__cmt_")` (the `false` rows go `true`).
+#[test]
+fn uses_compartments_agrees_with_derived_cmt_index() {
+    let src = minimal_model_with_derived(
+        "  A = __cmt_1\n  B = __cmt_03 + __cmt_300 + __cmt_x\n  C = max(IPRED, __cmt_00 > 0)\n  \
+         D = max(IPRED, __cmt_0 > 0)\n  E = integral(__cmt_03, from=0, to=24)\n  \
+         F = integral(__cmt_1, from=0, to=24)",
+    );
+    let parsed = parse_full_model(&src).expect("parse ok");
+    let uses: Vec<(&str, bool)> =
+        parsed.model.derived_exprs.iter().map(|s| (s.name.as_str(), s.uses_compartments)).collect();
+    assert_eq!(
+        uses,
+        [("A", true), ("B", false), ("C", false), ("D", true), ("E", false), ("F", true)]
+    );
+}
