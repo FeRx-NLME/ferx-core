@@ -319,3 +319,223 @@ fn iiv_on_ruv_after_an_if_else_with_independent_sigmas_parses() {
         assert!(m.referenced_covariates.contains(&"DVID".to_string()));
     }
 }
+
+/// `CompiledModel::etas_additive_in_y` of a compartment-free model whose `[individual_parameters]`
+/// body is `indiv` and whose `y` readout is `y` (#2928).
+fn additive_etas(indiv: &str, y: &str) -> Vec<String> {
+    let src = format!(
+        "[parameters]\n  theta TVE0(10.0, 0.1, 100.0)\n  theta TVSL(0.5, -10.0, 10.0)\n  \
+         theta RHO(0.3, 0.0, 0.95)\n  theta NEG(-1.0, -2.0, -0.5)\n  \
+         omega ETA_E0 ~ 1.0\n  omega ETA_SL ~ 0.1\n  sigma ADD_ERR ~ 0.5 (sd)\n[individual_parameters]\n{indiv}\n[structural_model]\n  \
+         y = {y}\n[error_model]\n  DV ~ additive(ADD_ERR)\n  correlation cs(RHO) by ID\n"
+    );
+    let m = parse_model_string(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    m.etas_additive_in_y
+}
+
+/// #2928: which random effects move `y` by a constant multiple of themselves. Each row
+/// pins one arm of `etas_additive_in_y`'s `coef`; the negatives are the arms that must
+/// decline (a product, `exp`, a conditional assignment, an η-dependent `if`).
+/// Dies under: `coef`'s `Add`/`Sub` arm returning `None` (every positive row), either
+/// scaling arm declining or ignoring the factor (the literal and θ rows; the `cancelled by`
+/// rows need the factor), `value` accepting `TIME` or another η as a population constant
+/// (the `scaled by TIME` / `another η` rows), the variable arm taking the first reaching definition's coefficient (the
+/// one-branch and two-coefficient `if` rows) or skipping the conditions (the η-condition row),
+/// or declining every conditional definition (the two "alike" rows). Review round 5: `PopConst`
+/// comparing by value at one θ (the `S` / `sqrt(S * S)` row), dropping the call's name from an
+/// atom (the `exp` / `sqrt` row), not expanding a whole-number power (the three-ways row), or
+/// calling a coefficient nonzero that is zero at the θ initial values (the positive-`S` row).
+#[test]
+fn an_eta_is_additive_in_y_when_only_plus_and_minus_reach_it() {
+    let sl = "  SL = TVSL * exp(ETA_SL)";
+    let e0 = "  E0 = TVE0 + ETA_E0";
+    let cases: &[(&str, String, &str, &[&str])] = &[
+        ("the issue's model", format!("{e0}\n{sl}"), "E0 + SL * TIME", &["ETA_E0"]),
+        ("subtracted", format!("{e0}\n{sl}"), "SL * TIME - E0", &["ETA_E0"]),
+        (
+            "through an intermediate",
+            format!("  B = ETA_E0 + TVE0\n  E0 = B - 1\n{sl}"),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        ("read in y directly", format!("  E0 = TVE0\n{sl}"), "E0 + ETA_E0 + SL * TIME", &["ETA_E0"]),
+        (
+            "an inline if with the same η in both arms",
+            format!("{e0}\n{sl}"),
+            "if (TIME > 1) E0 + SL * TIME else E0",
+            &["ETA_E0"],
+        ),
+        ("log-normal", format!("  E0 = TVE0 * exp(ETA_E0)\n{sl}"), "E0 + SL * TIME", &[]),
+        ("scaled by a literal in y", format!("{e0}\n{sl}"), "2 * E0 + SL * TIME", &["ETA_E0"]),
+        ("a literal multiple", format!("  E0 = TVE0 + 2 * ETA_E0\n{sl}"), "E0 + SL * TIME", &["ETA_E0"]),
+        ("divided by a literal", format!("{e0}\n{sl}"), "E0 / 4 + SL * TIME", &["ETA_E0"]),
+        ("scaled by a θ", format!("{e0}\n{sl}"), "TVSL * E0 + SL * TIME", &["ETA_E0"]),
+        (
+            "a θ-scaled η (review round 4)",
+            format!("  E0 = TVE0 + TVSL * ETA_E0\n{sl}"),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        (
+            "a factor of θ through a variable",
+            format!("  SC = exp(TVSL) / 2\n  E0 = TVE0 + SC * ETA_E0\n{sl}"),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        (
+            "`S` and `sqrt(S * S)` on two branches, opposite for a negative `S` (review round 5)",
+            format!(
+                "  if (TIME > 1) {{\n    E0 = TVE0 + NEG * ETA_E0\n  }} else {{\n    \
+                 E0 = TVE0 + sqrt(NEG * NEG) * ETA_E0\n  }}\n{sl}"
+            ),
+            "E0 + SL * TIME",
+            &[],
+        ),
+        (
+            "`sqrt(S * S) - S`, nonzero for a negative `S` (review round 5)",
+            format!("  E0 = TVE0 + (sqrt(NEG * NEG) - NEG) * ETA_E0\n{sl}"),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        (
+            "`sqrt(S * S) - S`, zero for a positive `S`",
+            format!("  E0 = TVE0 + (sqrt(TVE0 * TVE0) - TVE0) * ETA_E0\n{sl}"),
+            "E0 + SL * TIME",
+            &[],
+        ),
+        (
+            "`exp(θ)` and `sqrt(θ)` on two branches",
+            format!(
+                "  if (TIME > 1) {{\n    E0 = TVE0 + exp(TVSL) * ETA_E0\n  }} else {{\n    \
+                 E0 = TVE0 + sqrt(TVSL) * ETA_E0\n  }}\n{sl}"
+            ),
+            "E0 + SL * TIME",
+            &[],
+        ),
+        (
+            "one θ coefficient spelt three ways on branches",
+            format!(
+                "  if (TIME > 1) {{\n    E0 = TVE0 + TVSL ^ 2 * ETA_E0 / (TVE0 + TVSL)\n  \
+                 }} else if (TIME > 2) {{\n    E0 = TVE0 + ETA_E0 * TVSL * TVSL / (TVSL + TVE0)\n  \
+                 }} else {{\n    E0 = TVE0 + TVSL * (1 / (TVE0 + TVSL)) * ETA_E0 * TVSL\n  }}\n{sl}"
+            ),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        ("cancelled by θ", format!("{e0}\n{sl}"), "TVSL * E0 - E0 * TVSL + TVE0 + SL * TIME", &[]),
+        ("scaled by TIME", format!("{e0}\n{sl}"), "TIME * E0 + SL * TIME", &[]),
+        ("scaled by another η", format!("{e0}\n{sl}"), "ETA_SL * E0 + SL * TIME", &[]),
+        ("divided by a θ", format!("{e0}\n{sl}"), "E0 / TVSL + SL * TIME", &["ETA_E0"]),
+        ("cancelled by literals", format!("{e0}\n{sl}"), "E0 - 2 * E0 / 2 + TVE0 + SL * TIME", &[]),
+        ("multiplying in y", format!("{e0}\n{sl}"), "E0 * (1 + SL * TIME)", &[]),
+        ("cancelled", format!("{e0}\n{sl}"), "E0 - E0 + TVE0 + SL * TIME", &[]),
+        (
+            "a conditional assignment, η on one branch",
+            format!("  if (TIME > 1) {{\n    E0 = TVE0 + ETA_E0\n  }} else {{\n    E0 = TVE0\n  }}\n{sl}"),
+            "E0 + SL * TIME",
+            &[],
+        ),
+        (
+            "a conditional assignment, η alike on both branches",
+            format!(
+                "  if (TIME > 1) {{\n    E0 = TVE0 * 2 + ETA_E0\n  }} else {{\n    \
+                 E0 = TVE0 + ETA_E0\n  }}\n{sl}"
+            ),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        (
+            "a conditional assignment, two coefficients",
+            format!(
+                "  if (TIME > 1) {{\n    E0 = TVE0 + 2 * ETA_E0\n  }} else {{\n    \
+                 E0 = TVE0 + ETA_E0\n  }}\n{sl}"
+            ),
+            "E0 + SL * TIME",
+            &[],
+        ),
+        (
+            "a reassignment in an if without else, η alike",
+            format!("{e0}\n  if (TIME > 1) {{\n    E0 = TVE0 * 2 + ETA_E0\n  }}\n{sl}"),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        (
+            "η alike on both branches of an η condition",
+            format!(
+                "  if (ETA_E0 > 0) {{\n    E0 = TVE0 * 2 + ETA_E0\n  }} else {{\n    \
+                 E0 = TVE0 + ETA_E0\n  }}\n{sl}"
+            ),
+            "E0 + SL * TIME",
+            &[],
+        ),
+        (
+            "η in an inline if's condition",
+            format!("{e0}\n{sl}"),
+            "if (ETA_E0 > 0) E0 + SL * TIME else E0",
+            &[],
+        ),
+    ];
+    for (label, indiv, y, want) in cases {
+        assert_eq!(additive_etas(indiv, y), *want, "{label}: {indiv} / y = {y}");
+    }
+}
+
+/// #2928: a random effect that also reaches `y` through a state is never additive, even
+/// where the readout adds it, and one that reaches `y` only through a state is not either.
+/// Dies under: `etas_additive_in_y` ignoring `states.feeds` (the first row).
+#[test]
+fn an_eta_through_a_state_is_not_additive() {
+    let error = "  DV ~ additive(PROP_ERR)\n  correlation cs(RHO) by ID";
+    for (label, scaling) in
+        [("added in y, and on CL", "[scaling]\n  y = central / V + ETA_CL\n"), ("on CL only", "")]
+    {
+        let src = format!("{}{scaling}", text(RHO, "", error));
+        let m = parse_model_string(&src).unwrap_or_else(|e| panic!("{label}: {e}\n{src}"));
+        assert_eq!(m.etas_additive_in_y, Vec::<String>::new(), "{label}");
+    }
+}
+
+/// #2928 review: per-CMT readouts must share one nonzero coefficient. An η added to the
+/// CMT-1 readout only correlates CMT-1 rows, while `cs` over the subject correlates every
+/// pair, so the two are told apart; so are two different coefficients.
+/// Dies under: the classifier accepting any nonzero readout coefficient (the `[1, 0]` and
+/// `[1, -1]` rows), or requiring a nonzero one on the first readout only.
+#[test]
+fn per_cmt_readouts_need_one_common_coefficient() {
+    let odes = |y1: &str, y2: &str| {
+        format!(
+            "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  theta TVV(50.0, 5.0, 500.0)\n  \
+             theta RHO(0.3, 0.0, 0.95)\n  omega ETA_CL ~ 0.09\n  omega ETA_E0 ~ 1.0\n  \
+             sigma ADD_ERR ~ 1.0 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+             V = TVV\n[structural_model]\n  ode(states=[central, effect])\n[odes]\n  \
+             d/dt(central) = -CL/V * central\n  d/dt(effect) = central/V - effect\n\
+             [scaling]\n  y[CMT=1] = {y1}\n  y[CMT=2] = {y2}\n[error_model]\n  \
+             DV ~ additive(ADD_ERR)\n  correlation cs(RHO) by ID\n"
+        )
+    };
+    let cases: &[(&str, &str, &str, &[&str])] = &[
+        ("both", "central / V + ETA_E0", "effect + ETA_E0", &["ETA_E0"]),
+        ("CMT 1 only", "central / V + ETA_E0", "effect", &[]),
+        ("CMT 2 only", "central / V", "effect + ETA_E0", &[]),
+        ("opposite signs", "central / V + ETA_E0", "effect - ETA_E0", &[]),
+        (
+            "one coefficient spelt two ways",
+            "central / V + 2 * ETA_E0",
+            "effect + ETA_E0 + ETA_E0",
+            &["ETA_E0"],
+        ),
+        ("two literal coefficients", "central / V + 2 * ETA_E0", "effect + ETA_E0", &[]),
+        (
+            "one θ coefficient spelt two ways",
+            "central / V + TVV * ETA_E0",
+            "effect + ETA_E0 * TVV",
+            &["ETA_E0"],
+        ),
+        ("a θ coefficient and a literal one", "central / V + TVV * ETA_E0", "effect + ETA_E0", &[]),
+    ];
+    for (label, y1, y2, want) in cases {
+        let src = odes(y1, y2);
+        let m = parse_model_string(&src).unwrap_or_else(|e| panic!("{label}: {e}\n{src}"));
+        assert_eq!(m.etas_additive_in_y, *want, "{label}");
+    }
+}

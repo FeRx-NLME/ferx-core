@@ -3333,6 +3333,7 @@ pub ferx_core::types::CompiledModel::error_spec: ferx_core::ErrorSpec
 pub ferx_core::types::CompiledModel::eta_map: alloc::vec::Vec<i32>
 pub ferx_core::types::CompiledModel::eta_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_core::types::CompiledModel::eta_param_info: alloc::vec::Vec<ferx_core::EtaParamInfo>
+pub ferx_core::types::CompiledModel::etas_additive_in_y: alloc::vec::Vec<alloc::string::String>
 pub ferx_core::types::CompiledModel::frem_config: core::option::Option<ferx_core::FremConfig>
 pub ferx_core::types::CompiledModel::gradient_method: ferx_core::GradientMethod
 pub ferx_core::types::CompiledModel::has_conditional_eta_params: bool
@@ -5171,6 +5172,7 @@ pub ferx_core::CompiledModel::error_spec: ferx_core::ErrorSpec
 pub ferx_core::CompiledModel::eta_map: alloc::vec::Vec<i32>
 pub ferx_core::CompiledModel::eta_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_core::CompiledModel::eta_param_info: alloc::vec::Vec<ferx_core::EtaParamInfo>
+pub ferx_core::CompiledModel::etas_additive_in_y: alloc::vec::Vec<alloc::string::String>
 pub ferx_core::CompiledModel::frem_config: core::option::Option<ferx_core::FremConfig>
 pub ferx_core::CompiledModel::gradient_method: ferx_core::GradientMethod
 pub ferx_core::CompiledModel::has_conditional_eta_params: bool

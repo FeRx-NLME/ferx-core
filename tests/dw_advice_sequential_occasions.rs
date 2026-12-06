@@ -549,25 +549,32 @@ fn the_advised_line_converges_and_resolves_the_warning() {
     // `cs` over a whole subject is the covariance the subject's additive eta already
     // gives. Measured by the reviewer (macOS arm64): `cs(RHO) by OCC` −206.449257 with
     // the cross-block warning (1.28 over 72 pairs, 1.70 pooled); `cs(RHO) by ID`
-    // −132.318001, the objective of the model without a line.
+    // −132.318001, the objective of the model without a line. Since #2928 `fit()`
+    // refuses `cs by ID` here (`E_RESIDUAL_CORRELATION_CONFOUNDED_ETA`).
     let (_, no_line) = run(&model(g, ""), RICH, 200);
     let (_, cs_occ) = run(&model(g, "correlation cs(RHO) by OCC"), RICH, 200);
-    let (_, cs_id) = run(&model(g, "correlation cs(RHO) by ID"), RICH, 200);
     eprintln!(
-        "converged, rich, no kappa: no line {:.6}; cs by OCC {:.6} DW {:.6} {:?}; cs by ID {:.6}",
+        "converged, rich, no kappa: no line {:.6}; cs by OCC {:.6} DW {:.6} {:?}",
         no_line.ofv,
         cs_occ.ofv,
         cs_occ.dw_statistic,
         dw_warnings(&cs_occ),
-        cs_id.ofv
     );
-    assert!(
-        (cs_id.ofv - no_line.ofv).abs() < 1e-3,
-        "`cs by ID` adds nothing next to an additive eta: {} vs {}",
-        cs_id.ofv,
-        no_line.ofv
-    );
-    assert!(cs_occ.ofv < cs_id.ofv - 30.0, "{} vs {}", cs_occ.ofv, cs_id.ofv);
+    assert!(cs_occ.ofv < no_line.ofv - 30.0, "{} vs {}", cs_occ.ofv, no_line.ofv);
+    let cs_id = parse_full_model(&model(g, "correlation cs(RHO) by ID")).expect("parses");
+    let (pop, _) = read_population_for(
+        &cs_id.model,
+        &cs_id.covariate_decls,
+        RICH,
+        None,
+        cs_id.fit_options.iov_column.as_deref(),
+        None,
+        &cs_id.column_map,
+    )
+    .expect("data loads");
+    let err = fit(&cs_id.model, &pop, &cs_id.model.default_params, &cs_id.fit_options)
+        .expect_err("`cs by ID` next to the additive eta is refused");
+    assert_eq!(err.code(), Some("E_RESIDUAL_CORRELATION_CONFOUNDED_ETA"), "{err}");
     let msg = the_dw_warning(&cs_occ, "converged, rich, no kappa, cs by OCC");
     assert!(
         msg.contains("between consecutive blocks of `correlation cs(RHO) by OCC`")
