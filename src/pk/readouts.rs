@@ -520,7 +520,7 @@ mod tests {
                 &p.reset,
                 &run_through,
                 None,
-                0,
+                subj.obs_cmts[0],
                 rs,
                 out,
             )
@@ -912,13 +912,19 @@ mod tests {
         let rs: Vec<Readout> = subj.obs_times.iter().map(|&t| Readout::after(t)).collect();
         let plain = crate::pk::compute_predictions_with_tv(&model, &subj, &theta, &[0.1]);
         let read = |c| individual_predictions_at(&model, &subj, &theta, &[0.1], &none, c, &rs);
+        let mut worst = 0.0_f64;
         for c in [1, 2] {
             let got = read(Some(c)).unwrap();
             for (j, (g, p)) in got.iter().zip(&plain).enumerate() {
                 assert!(p.is_finite() && *p > 1e-3, "t = {}", rs[j].time);
-                assert!(((g - p) / p).abs() < 1e-12, "cmt {c}, t = {}: {g} vs {p}", rs[j].time);
+                let gap = ((g - p) / p).abs();
+                assert!(gap.is_finite(), "cmt {c}, t = {}: {g} vs {p}", rs[j].time);
+                worst = worst.max(gap);
             }
         }
+        eprintln!("3c worst relative gap {worst:e}");
+        // Measured 3.2e-16 (macOS arm64; rounding, not bit-equal): bound at ~30×.
+        assert!(worst < 1e-14, "{worst:e}");
         assert_eq!(read(None), Err(DenseUnsupported::SeveralObservedCompartments));
     }
 
@@ -986,6 +992,14 @@ mod tests {
         for absent in ["`B`", "initial amounts", "FREM", "compartment-free"] {
             assert!(!w.contains(absent), "must not say {absent:?}: {w}");
         }
+        // r1 #2: two columns refused alike share one sentence.
+        let w = dense_unsupported_warning(
+            &ode("  A = max(IPRED, step=0.1)\n  B = min(IPRED, step=0.1)"),
+            &[several.clone(), one.clone()],
+        )
+        .unwrap();
+        assert!(w.contains("[derived] `A` (max), `B` (min) read IPRED/PRED"), "{w}");
+        assert_eq!(w.matches("[derived]").count(), 1, "{w}");
         // A compartment-free model: its own engine, and no `cmt` hint.
         let algebraic = parse_model_string(
             "[parameters]
