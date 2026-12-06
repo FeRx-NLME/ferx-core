@@ -2128,6 +2128,7 @@ fn drawn_derived_columns(
     super::compute_extra_output_columns(
         model,
         &simulated,
+        &simulated,
         theta,
         &kappas,
         &mut subjects,

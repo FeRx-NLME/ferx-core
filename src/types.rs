@@ -2025,6 +2025,11 @@ impl Population {
     /// `has_tv_covariates()`-based dispatcher routes those subjects
     /// through the fast path automatically.
     ///
+    /// The prune decides only the route, never a value: `fit()`'s `[derived]` and
+    /// `[output]` pass reads covariate values from the population as read, before
+    /// this prune, so a time-varying column read only there keeps its per-row
+    /// values (#3456).
+    ///
     /// Returns the number of subjects whose snapshots were cleared
     /// (for diagnostic / warning purposes).
     pub fn prune_irrelevant_tv_covariates(&mut self, referenced: &[String]) -> usize {

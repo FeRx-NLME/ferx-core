@@ -563,6 +563,10 @@ mod tests_derived_session_clock;
 #[path = "tests/tests_derived_iov_kappa.rs"]
 mod tests_derived_iov_kappa;
 
+#[cfg(test)]
+#[path = "tests/derived_values_tests.rs"]
+mod derived_values_tests;
+
 // ── Tests: adaptive (state-reactive) dosing — simulate_adaptive (#391 S1.4b) ──
 #[cfg(test)]
 #[path = "tests/adaptive_sim_tests.rs"]

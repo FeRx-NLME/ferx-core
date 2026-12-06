@@ -969,6 +969,11 @@ pub fn fit(
 /// without kappa, the rule overriding `iov_column` (`had_column`), and DV ≤ 0
 /// under LTBS. The single-occasion refusal and the occasion-count warning stay
 /// in `fit()`.
+///
+/// The pruned population decides each subject's route (engine, predictions,
+/// compartment states). `[derived]` and `[output]` read covariate values from the
+/// population handed in here, before the prune (`fit_inner`'s `values`), so the
+/// prune never changes an output value (#3456).
 pub(crate) fn fitted_population<'a>(
     model: &CompiledModel, rule: &IovOccasionRule, had_column: bool,
     population: std::borrow::Cow<'a, Population>, warnings: &mut Vec<String>,
@@ -1245,13 +1250,13 @@ fn fit_unstamped(
             penalized: nn_reg.is_active(),
         };
         let run = || {
-            fit_inner(model, scored_ref, pop_ref, init_params, options).map(|result| {
+            fit_inner(model, scored_ref, pop_ref, population, init_params, options).map(|result| {
                 let probe = super::lower_optimum_probe::lower_optimum_warning(
                     &result,
                     init_params,
                     options,
                     &ranking,
-                    |start, opts| fit_inner(model, scored_ref, pop_ref, start, opts),
+                    |start, opts| fit_inner(model, scored_ref, pop_ref, population, start, opts),
                 );
                 (result, probe)
             })
@@ -1308,7 +1313,7 @@ fn fit_unstamped(
                 opts_k_storage = per_start_options(options, k);
                 &opts_k_storage
             };
-            (k, fit_inner(model, scored_ref, pop_ref, &init_k, opts_ref))
+            (k, fit_inner(model, scored_ref, pop_ref, population, &init_k, opts_ref))
         })
     };
 
@@ -1712,9 +1717,11 @@ fn kappa_occasion_labels(
 
 /// One fit of `population`, the records the estimators score (`scored_population`, #2778).
 /// `all_records` is the same population with every record, for the data warnings and the
-/// `[derived]` outputs, whose grids run past the last observation.
+/// `[derived]` outputs, whose grids run past the last observation. `values` is
+/// `all_records` before `fitted_population` pruned it: the covariate values the
+/// `[derived]` and `[output]` columns read (#3456).
 fn fit_inner(
-    model: &CompiledModel, population: &Population, all_records: &Population,
+    model: &CompiledModel, population: &Population, all_records: &Population, values: &Population,
     init_params: &ModelParameters, options: &FitOptions,
 ) -> Result<FitResult, EngineError> {
     // `SS=1` doses into a `zero_order()` compartment are lowered to the infusions they are
@@ -3027,6 +3034,7 @@ fn fit_inner(
         compute_extra_output_columns(
             model,
             all_records,
+            values,
             &result.params.theta,
             &result.kappas,
             &mut subjects,
