@@ -121,7 +121,7 @@ fn dense_grid_ipred_matches_nonmem_between_records() {
 
 /// #3442: the same grid with a Form C output (`nonmem_anchor/derived_dense_formc.ctl`, on the
 /// same data), whose `$ERROR` reads the depot amount `A(1)`, the row's `TIME` and its `WT`. Each
-/// grid readout reads as an added sample: the depot and `TIME` at the readout, `WT` of the
+/// grid readout reads the depot and `TIME` at the readout, and `WT` of the
 /// governing record (an `EVID=2` row carries the next record's, NOCB).
 #[test]
 fn dense_grid_form_c_output_matches_nonmem_between_records() {

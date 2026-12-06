@@ -141,7 +141,7 @@ TAM_TAU = integral(1.0, IPRED > MEC, window=24, anchor=0, step=0.1)  # time abov
 >
 > On a closed form, `[initial_conditions]` amounts are added to each grid point as to an observation there: laid down at the first record and again at each `EVID=3/4` reset, and decayed under the occasion of the record governing the point. A point at a reset time read from the left (the right edge of a `window=`) still sees the amount laid down before the reset.
 >
-> A closed-form `y = <expr>` output ([Form C](scaling.qmd#form-c-explicit-output-expression), #3442) is read at a grid point as if a sample were added there: the depot amount and `TIME` at that point, the covariates, occasion and `CMT` of the record governing it. At a dose time the left limit (an `integral` window's last point) leaves that dose out of the depot.
+> A closed-form `y = <expr>` output ([Form C](scaling.qmd#form-c-explicit-output-expression), #3442) is read at a grid point with the depot amount and `TIME` at that point, and the individual parameters, covariates, occasion and `CMT` of the record governing it (the parameters the prediction there was propagated under). At a dose time the left limit (an `integral` window's last point) leaves that dose out of the depot.
 
 ## Naming rules
 

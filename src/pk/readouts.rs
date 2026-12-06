@@ -434,16 +434,17 @@ fn analytic_readout_on_grid(
         .iter()
         .zip(recs)
         .map(|(r, &rec)| {
-            let (cov, occ, _) = record_inputs(subject, rec);
+            let (cov, occ, rec_time) = record_inputs(subject, rec);
             occs.push(if no_iov { u32::MAX } else { occ });
-            let time = subject.param_time_at(r.time);
             super::ReadoutPoint {
                 // The left limit leaves out a dose at this very time, which
                 // `analytical_state_at_times` counts in at `t`.
                 depot_time: if r.side == ReadSide::Before { r.time.next_down() } else { r.time },
                 cov,
-                param_time: time,
-                readout_time: time,
+                // The walk carried the governing record's parameters (its `V` turns the
+                // concentration back into the amount); the output's `TIME` is the readout's.
+                param_time: rec_time,
+                readout_time: subject.param_time_at(r.time),
                 obs_cmt: cmt,
             }
         })
@@ -720,7 +721,7 @@ mod tests {
             worst = worst.max(gap);
         }
         eprintln!("2a Form C readout vs IPRED, worst: {worst:e}");
-        // Measured 2.4e-16 (1 ULP).
+        // Measured 2.1e-16 (1 ULP).
         assert!(worst < 1e-15, "{worst:e}: {got:?} vs {ipred:?}");
         // Live: the output differs from the plain concentration it replaces.
         let plain = form_c_model("central / V", "", false);
@@ -872,6 +873,67 @@ mod tests {
         // Measured 0 (bit-equal), against a factor 2 for the first record's covariate.
         assert!(gap < 1e-14, "{got} vs {oracle}");
         assert!((wrong - oracle).abs() / oracle > 1e-3, "fixture inert: {wrong} vs {oracle}");
+    }
+
+    /// 2f (#3442, review 3447 #1): with a `TIME`-reading `V`, a Form C readout between records
+    /// reads the central amount the walk carries, `C × V` of the governing record's parameters,
+    /// and the output's own `TIME` at the readout. Oracle: the ODE twin's readouts, whose walk
+    /// never reconstructs the amount. (An added sample is not an oracle here: the added record
+    /// changes the walk itself.)
+    #[test]
+    fn form_c_readout_reads_the_governing_records_parameters() {
+        let model = |structure: &str| {
+            parse_model_string(&format!(
+                "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  theta TVKA(1.0, 0.01, 50.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV * (1 + 0.05 * TIME)
+  KA = TVKA
+[structural_model]
+{structure}
+[scaling]
+  y = central / 20 + 0.5 * TIME / (TIME + 4)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+  ode_reltol = 1e-12
+  ode_abstol = 1e-14
+"
+            ))
+            .unwrap()
+        };
+        let closed = model("  pk one_cpt_oral(cl=CL, v=V, ka=KA)");
+        let ode = model(
+            "  ode(states=[depot, central])
+[odes]
+  d/dt(depot)   = -KA * depot
+  d/dt(central) = KA * depot - CL / V * central",
+        );
+        assert!(closed.ode_spec.is_none() && ode.ode_spec.is_some());
+        let subj = subject_from("fc2f", &oral_csv("WT", &|_| 70.0, &[]), None);
+        let theta = closed.default_params.theta.clone();
+        let mut rs: Vec<Readout> =
+            [1.5, 5.0, 13.0, 20.0, 26.0].iter().map(|&t| Readout::after(t)).collect();
+        rs.push(Readout::before(12.0));
+        rs.sort_by(|a, b| (a.time, a.side).partial_cmp(&(b.time, b.side)).unwrap());
+        let none: [Vec<f64>; 0] = [];
+        let got = individual_predictions_at(&closed, &subj, &theta, &[0.0], &none, &rs).unwrap();
+        let want = individual_predictions_at(&ode, &subj, &theta, &[0.0], &none, &rs).unwrap();
+        let mut worst = 0.0_f64;
+        for (g, w) in got.iter().zip(&want) {
+            let gap = (g - w).abs() / w.abs();
+            assert!(gap.is_finite(), "{g} vs {w}");
+            worst = worst.max(gap);
+        }
+        eprintln!("2f TIME-reading V: closed-form readouts vs ODE twin, worst: {worst:e}");
+        // Measured 4.4e-16, against 1.9e-1 when the parameters were read at the readout's
+        // `TIME` (the ODE twin agrees to rounding: both walks carry the record's parameters).
+        assert!(worst < 1e-14, "{worst:e}: {got:?} vs {want:?}");
     }
 
     /// A 2-cpt closed-form transit model, with one κ on the parameter `kappa_on` names
