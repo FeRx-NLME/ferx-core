@@ -2170,7 +2170,7 @@ fn sdtab_rows(
             cens_col.push(sr.cens.get(j).copied().unwrap_or(0) as f64);
             // An unlabelled observation reads κ = 0, not occasion 0's (#3271): missing.
             occ_col.push(crate::pk::obs_row_occasion(subj, j).map_or(f64::NAN, f64::from));
-            cmt_col.push(subj.obs_cmts.get(j).copied().unwrap_or(1) as f64);
+            cmt_col.push(subj.obs_cmt(j) as f64);
             preds.push(sr.pred[j]);
             ipreds.push(sr.ipred[j]);
             cwres_vec.push(sr.cwres[j]);

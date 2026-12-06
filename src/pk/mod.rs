@@ -637,6 +637,44 @@ pub(crate) fn divide_by_obs_scale(pred: f64, scale: f64) -> f64 {
 pub fn apply_analytic_readout(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], preds: &mut [f64],
 ) {
+    if model.analytic_readout.is_none() {
+        return;
+    }
+    let points: Vec<ReadoutPoint> = (0..preds.len())
+        .map(|i| ReadoutPoint {
+            depot_time: subject.obs_times[i],
+            cov: subject.obs_cov(i),
+            param_time: subject.param_time_obs(i),
+            // `readout_time` is the raw data-file clock (the `$ERROR` convention).
+            readout_time: subject.readout_time(i),
+            obs_cmt: subject.obs_cmts.get(i).copied().unwrap_or(0),
+        })
+        .collect();
+    analytic_readout_at(model, subject, theta, eta, &points, preds);
+}
+
+/// Where one Form C readout is evaluated: an observation ([`apply_analytic_readout`]) or a
+/// dense grid readout (`readouts::individual_predictions_at`), which reads as an added sample.
+pub(crate) struct ReadoutPoint<'a> {
+    /// Engine time the depot amount is reconstructed at.
+    pub(crate) depot_time: f64,
+    /// Covariates the readout and its individual parameters read.
+    pub(crate) cov: &'a std::collections::HashMap<String, f64>,
+    /// `TIME` the individual parameters read.
+    pub(crate) param_time: f64,
+    /// `TIME` the readout expression reads.
+    pub(crate) readout_time: f64,
+    /// `CMT` the readout expression reads (`y[CMT=N]`, #1457).
+    pub(crate) obs_cmt: usize,
+}
+
+/// The core of [`apply_analytic_readout`], over a point list: replaces each `preds[i]`
+/// (the central concentration at `points[i]`) with the readout there. No-op unless
+/// `model.analytic_readout` is set.
+pub(crate) fn analytic_readout_at(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], points: &[ReadoutPoint],
+    preds: &mut [f64],
+) {
     let Some(ar) = &model.analytic_readout else {
         return;
     };
@@ -646,7 +684,7 @@ pub fn apply_analytic_readout(
     let central_slot = n_states.checked_sub(1);
     let need_depot = n_states > 1 && ar.state_names[0] == "depot";
 
-    // Re-evaluate the readout's individual parameters per observation whenever a
+    // Re-evaluate the readout's individual parameters per point whenever a
     // covariate (or the `TIME` builtin) can move them between rows; otherwise a
     // single subject-static snapshot suffices.
     let per_obs = subject.has_tv_covariates()
@@ -656,17 +694,17 @@ pub fn apply_analytic_readout(
     // Depot amounts via superposition state reconstruction (slot 0). Reset subjects with
     // a depot-referencing readout are rejected up front (`reject_depot_readout_with_resets`).
     let depot_amts: Option<Vec<f64>> = if need_depot {
-        let states =
-            analytical_state_at_times(model.pk_model, subject, &static_pk, &subject.obs_times);
+        let times: Vec<f64> = points.iter().map(|p| p.depot_time).collect();
+        let states = analytical_state_at_times(model.pk_model, subject, &static_pk, &times);
         Some(states.iter().map(|s| s.first().copied().unwrap_or(0.0)).collect())
     } else {
         None
     };
     let mut state = vec![0.0_f64; n_states];
-    for (i, pred) in preds.iter_mut().enumerate() {
+    for (i, (pred, pt)) in preds.iter_mut().zip(points).enumerate() {
         let obs_pk;
         let pk_i: &PkParams = if per_obs {
-            obs_pk = (model.pk_param_fn)(theta, eta, subject.obs_cov(i), subject.param_time_obs(i));
+            obs_pk = (model.pk_param_fn)(theta, eta, pt.cov, pt.param_time);
             &obs_pk
         } else {
             &static_pk
@@ -678,14 +716,11 @@ pub fn apply_analytic_readout(
             state[c] = *pred * pk_i.v();
         }
         if let Some(d) = &depot_amts {
-            state[0] = d.get(i).copied().unwrap_or(0.0);
+            state[0] = d[i];
         }
-        let cov = subject.obs_cov(i);
-        let obs_cmt = subject.obs_cmts.get(i).copied().unwrap_or(0);
-        // `OdeReadout::eval` enters this observation's time as the `TIME` guard (#1028).
-        // `readout_time` is the raw data-file clock (the `$ERROR` convention).
-        let t = subject.readout_time(i);
-        *pred = ar.readout.eval(&state, &pk_i.values, theta, eta, cov, obs_cmt, t);
+        // `OdeReadout::eval` enters this point's time as the `TIME` guard (#1028).
+        *pred =
+            ar.readout.eval(&state, &pk_i.values, theta, eta, pt.cov, pt.obs_cmt, pt.readout_time);
     }
 }
 
@@ -700,7 +735,12 @@ pub fn add_analytical_init(
     if model.analytical_init.is_empty() || model.ode_spec.is_some() {
         return;
     }
-    add_analytical_init_with(model, subject, theta, eta, None, preds);
+    add_analytical_init_with(model, subject, theta, eta, None, obs_points(subject), preds);
+}
+
+/// The observations as init points (`add_analytical_init_with`): each at its time, `After`.
+fn obs_points(subject: &Subject) -> impl Iterator<Item = (f64, readouts::ReadSide)> + '_ {
+    subject.obs_times.iter().map(|&t| (t, readouts::ReadSide::After))
 }
 
 /// Core of [`add_analytical_init`]. The amount is laid down at the subject's first record,
@@ -713,14 +753,19 @@ pub fn add_analytical_init(
 /// the first record's, or the reset row's snapshot and written time (#3304,
 /// `nonmem_anchor/reset_init_cf_cov.ctl`). Those inputs drive both `A₀` and its decay
 /// kernel. `eta` is the BSV η the amount reads. Under IOV, `iov = (occ_of, combined_for)`:
-/// observation `j` decays under its occasion `occ_of(j)`'s combined `[η, κ]` (#521 review),
-/// read at the same lay-down inputs — an observation's own covariates or `TIME` never
+/// point `j` decays under its occasion `occ_of(j)`'s combined `[η, κ]` (#521 review),
+/// read at the same lay-down inputs — a point's own covariates or `TIME` never
 /// replace them.
-fn add_analytical_init_with(
+///
+/// `points` are the `(time, side)` the impulse is read at, parallel to `preds`: the
+/// observations (`obs_points`, all `After`), or the dense readouts (#3441), whose `Before`
+/// side at a reset reads the old lay-down (`init_origin_side`).
+pub(crate) fn add_analytical_init_with(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
-    iov: Option<(&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>)>, preds: &mut [f64],
+    iov: Option<(&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>)>,
+    points: impl Iterator<Item = (f64, readouts::ReadSide)>, preds: &mut [f64],
 ) {
-    use crate::sens::provider::{init_origin, init_origin_inputs};
+    use crate::sens::provider::{init_origin_inputs, init_origin_side};
     let t_first = crate::ode::predictions::subject_integration_start(subject);
     // Each origin's snapshot and amounts (one per init), once: index 0 the first record,
     // `1 + r` reset row `r`.
@@ -728,9 +773,9 @@ fn add_analytical_init_with(
     // Under IOV, each (origin, occasion)'s decay parameters, once.
     let mut decays: std::collections::HashMap<(usize, u32), PkParams> =
         std::collections::HashMap::new();
-    for (i, &t) in subject.obs_times.iter().enumerate() {
-        let (origin, row) = init_origin(subject, t_first, t);
-        if t < origin {
+    for (i, (t, side)) in points.enumerate() {
+        let (origin, row) = init_origin_side(subject, t_first, t, side);
+        if t < origin || (t == origin && side == readouts::ReadSide::Before) {
             continue;
         }
         let k = row.map_or(0, |r| r + 1);
@@ -1846,7 +1891,15 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
     if !model.analytical_init.is_empty() && model.ode_spec.is_none() {
         let occ_of = |j: usize| obs_row_occasion(subject, j).unwrap_or(u32::MAX);
         let iov: (&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>) = (&occ_of, &combined_for);
-        add_analytical_init_with(model, subject, theta, eta_bsv, Some(iov), &mut preds);
+        add_analytical_init_with(
+            model,
+            subject,
+            theta,
+            eta_bsv,
+            Some(iov),
+            obs_points(subject),
+            &mut preds,
+        );
     }
 
     // The occasion groups of the per-occasion `[scaling]` and readout passes below: the

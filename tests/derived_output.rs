@@ -1087,7 +1087,9 @@ fn dense_integral_carries_each_occasions_kappa() {
 }
 
 /// T9 (#3423): dense `[derived]` columns change no fit number — sdtab IPRED, PRED, CWRES and
-/// the OFV are bit-identical with and without them, on the static, TV/TIME and IOV fixtures.
+/// the OFV are bit-identical with and without them, on the static, TV/TIME and IOV fixtures,
+/// and with closed-form `[initial_conditions]` static and under IOV (#3441), and with a Form C
+/// output reading the depot amount and `TIME` (#3442).
 #[test]
 fn dense_columns_leave_every_fit_number_bit_identical() {
     let derived =
@@ -1096,17 +1098,27 @@ fn dense_columns_leave_every_fit_number_bit_identical() {
     let wt = |_: usize, t: f64| if t < 24.0 { 70.0 } else { 100.0 };
     let occ = |_: usize, t: f64| if t < 24.0 { 1.0 } else { 2.0 };
     type Extra<'a> = Option<(&'a str, &'a dyn Fn(usize, f64) -> f64)>;
-    let cases: [(&str, bool, Extra, Option<&str>); 3] = [
-        ("TVCL * exp(ETA_CL)", false, None, None),
-        ("TVCL * exp(ETA_CL) * (WT / 70) * (1 + 0.02 * TIME)", false, Some(("WT", &wt)), None),
-        ("TVCL * exp(ETA_CL + KAPPA_CL)", true, Some(("OCC", &occ)), Some("OCC")),
+    // The block each case adds ahead of `[error_model]`.
+    let init = "[initial_conditions]\n  init(central) = 0.5 * V\n";
+    let form_c = "[scaling]\n  y = central / V + 0.01 * depot + 0.5 * TIME / (TIME + 4)\n";
+    let cases: [(&str, bool, Extra, Option<&str>, &str); 6] = [
+        ("TVCL * exp(ETA_CL)", false, None, None, ""),
+        ("TVCL * exp(ETA_CL) * (WT / 70) * (1 + 0.02 * TIME)", false, Some(("WT", &wt)), None, ""),
+        ("TVCL * exp(ETA_CL + KAPPA_CL)", true, Some(("OCC", &occ)), Some("OCC"), ""),
+        ("TVCL * exp(ETA_CL)", false, None, None, init),
+        ("TVCL * exp(ETA_CL + KAPPA_CL)", true, Some(("OCC", &occ)), Some("OCC"), init),
+        ("TVCL * exp(ETA_CL)", false, None, None, form_c),
     ];
-    for (i, (cl, kappa, extra, iov)) in cases.into_iter().enumerate() {
+    for (i, (cl, kappa, extra, iov, block)) in cases.into_iter().enumerate() {
         let csv = dense::sparse_csv(extra);
-        let with =
-            dense::fit_on(&format!("t9w{i}"), &dense::oral_model(cl, kappa, derived), &csv, iov);
-        let without =
-            dense::fit_on(&format!("t9o{i}"), &dense::oral_model(cl, kappa, ""), &csv, iov);
+        let model = |d: &str| {
+            let m = dense::oral_model(cl, kappa, d);
+            m.replace("[error_model]", &format!("{block}\n[error_model]"))
+        };
+        assert_eq!(model("").contains("init(central)"), block == init, "case {i}");
+        assert_eq!(model("").contains("[scaling]"), block == form_c, "case {i}");
+        let with = dense::fit_on(&format!("t9w{i}"), &model(derived), &csv, iov);
+        let without = dense::fit_on(&format!("t9o{i}"), &model(""), &csv, iov);
         assert_eq!(with.ofv.to_bits(), without.ofv.to_bits(), "case {i}: OFV");
         let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         for (a, b) in with.subjects.iter().zip(&without.subjects) {
@@ -1422,4 +1434,94 @@ fn dense_aggregate_on_dv_stays_on_the_rows_and_all_nan_is_nan() {
         assert!(dense::col(sr, "CMTMAX").iter().all(|x| x.is_nan()), "subject {si}");
         assert!(dense::col(sr, "CMTMIN").iter().all(|x| x.is_nan()), "subject {si}");
     }
+}
+
+// ── #3445: CMT per row, and an unknown name refused ──────────────────────────
+
+/// The issue's parent + metabolite: `y[CMT=1] = parent/V`, `y[CMT=2] = metab/VM`.
+fn parent_metabolite(derived: &str) -> String {
+    format!(
+        "
+[parameters]
+  theta TVCL(5.0, 0.1, 50.0)
+  theta TVV(50.0, 5.0, 500.0)
+  theta TVCLM(2.0, 0.05, 20.0)
+  theta TVVM(30.0, 5.0, 300.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.10 (sd)
+[individual_parameters]
+  CL  = TVCL * exp(ETA_CL)
+  V   = TVV
+  CLM = TVCLM
+  VM  = TVVM
+[structural_model]
+  ode(states=[parent, metab])
+[odes]
+  d/dt(parent) = -CL/V * parent
+  d/dt(metab)  =  CL/V * parent - CLM/VM * metab
+[scaling]
+  y[CMT=1] = parent / V
+  y[CMT=2] = metab  / VM
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[derived]
+  {derived}
+[fit_options]
+  method = foce
+  maxiter = 0
+  covariance = false
+"
+    )
+}
+
+/// Three subjects, one dose, observations on both compartments at 1, 4 and 12 h.
+fn parent_metabolite_population(tag: &str) -> Population {
+    let mut s = String::from("ID,TIME,DV,EVID,AMT,CMT,MDV\n");
+    for id in 1..=3 {
+        s.push_str(&format!("{id},0,.,1,100,1,1\n"));
+        for t in [1.0, 4.0, 12.0] {
+            s.push_str(&format!("{id},{t},{},0,.,1,0\n", 1.0 + id as f64 * 0.1));
+            s.push_str(&format!("{id},{t},{},0,.,2,0\n", 0.5 + id as f64 * 0.1));
+        }
+    }
+    let path = std::env::temp_dir().join(format!("ferx_3445_{tag}_{}.csv", std::process::id()));
+    std::fs::write(&path, s).unwrap();
+    let pop = ferx_core::io::datareader::read_nonmem_csv(&path, None, None).expect("reads");
+    std::fs::remove_file(&path).ok();
+    pop
+}
+
+/// `if (CMT == 2) IPRED else 0` is `IPRED` on the metabolite rows and 0 on the parent
+/// rows (#3445). Measured at `93b7cf44f` before the fix: 0 on every row. Mutation: drop
+/// the `CMT` bind in `build_derived_vars` → the CMT=2 rows are 0.
+#[test]
+fn derived_cmt_selects_the_metabolite_rows() {
+    let parsed =
+        parse_full_model(&parent_metabolite("R2 = if (CMT == 2) IPRED else 0")).expect("parses");
+    let pop = parent_metabolite_population("cmt");
+    let r = fit(&parsed.model, &pop, &parsed.model.default_params, &parsed.fit_options)
+        .expect("maxiter = 0 fit runs");
+    for (sr, subj) in r.subjects.iter().zip(&pop.subjects) {
+        let r2 = &sr.extra_columns.iter().find(|(n, _)| n == "R2").expect("R2").1;
+        assert!(subj.obs_cmts.contains(&1) && subj.obs_cmts.contains(&2), "both sides present");
+        for (j, &cmt) in subj.obs_cmts.iter().enumerate() {
+            let want = if cmt == 2 { sr.ipred[j] } else { 0.0 };
+            assert!(want.is_finite() && (cmt == 1 || want > 0.0), "IPRED {want} at CMT {cmt}");
+            assert_eq!(r2[j], want, "subject {}, row {j}, CMT {cmt}", sr.id);
+        }
+    }
+}
+
+/// A name that resolves to nothing refuses the fit, naming the column and the name
+/// (#3445); before, `max(IPRED, FOO == 2)` was `NaN` with no warning. Mutation: drop
+/// the `check_derived_names` call in `check_model_data_rule_at` → `Ok`.
+#[test]
+fn derived_unknown_name_refuses_the_fit() {
+    let parsed = parse_full_model(&parent_metabolite("F2 = max(IPRED, FOO == 2)")).expect("parses");
+    let pop = parent_metabolite_population("foo");
+    let Err(e) = fit(&parsed.model, &pop, &parsed.model.default_params, &parsed.fit_options) else {
+        panic!("an unknown [derived] name must refuse the fit");
+    };
+    assert_eq!(e.code(), Some("E_DERIVED_UNKNOWN_NAME"), "{e}");
+    assert!(e.to_string().contains("`F2` reads `FOO`"), "{e}");
 }

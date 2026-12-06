@@ -1556,6 +1556,13 @@ impl Subject {
             .chain(&self.endpoint_covariates)
     }
 
+    /// The CMT of observation `j`, `1` (the reader's default) for a subject built
+    /// without `obs_cmts`. The one source of the sdtab `CMT` column and the
+    /// `[derived]` `CMT` built-in (#3445), so the two cannot disagree.
+    pub(crate) fn obs_cmt(&self, j: usize) -> usize {
+        self.obs_cmts.get(j).copied().unwrap_or(1)
+    }
+
     /// Covariate snapshot at observation index `j`. Falls back to the
     /// subject-static `covariates` map when per-event snapshots aren't present.
     pub fn obs_cov(&self, j: usize) -> &HashMap<String, f64> {
@@ -6755,6 +6762,12 @@ impl CompiledModel {
         &self.indiv_param_partials.derived_reads
     }
 
+    /// `(derived column, name)` for each `[derived]` read only the data can resolve
+    /// (#3445): the names `check_derived_names` looks up in the population.
+    pub(crate) fn derived_data_names(&self) -> &[(String, String)] {
+        &self.indiv_param_partials.derived_data_names
+    }
+
     /// Whether some residual magnitude reads the prediction `IPRED` (#3121).
     #[inline]
     pub(crate) fn ruv_reads_prediction(&self) -> bool {
@@ -6878,6 +6891,15 @@ impl CompiledModel {
             None => self.error_spec.variance_at_with_correlations(key, f_pred, sigma, correlations),
         };
         v * ruv_scale
+    }
+
+    /// The compartment names a `[derived]` expression reads: the ODE state names,
+    /// else [`analytical_compartment_names`](Self::analytical_compartment_names).
+    pub(crate) fn derived_state_names(&self) -> &[String] {
+        self.ode_spec
+            .as_ref()
+            .map(|s| s.state_names.as_slice())
+            .unwrap_or_else(|| self.analytical_compartment_names())
     }
 
     /// Canonical compartment names for analytical models, used in `[derived]` expressions.
@@ -7159,6 +7181,9 @@ pub struct DerivedContext<'a> {
     pub time: f64,
     pub tafd: f64,
     pub tad: f64,
+    /// The row's CMT, read as the `CMT` built-in (#3445); `NaN` at a dense grid
+    /// point, which has no row.
+    pub cmt: f64,
     pub prev_derived: &'a HashMap<String, f64>,
     /// Raw compartment state at this observation time. For ODE models this is
     /// the solver state `u[i]`; for SDE models these are deterministic ODE states

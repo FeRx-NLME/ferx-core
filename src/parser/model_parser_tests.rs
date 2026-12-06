@@ -19027,6 +19027,7 @@ fn parse_derived_per_row() {
             time: 1.0,
             tafd: 1.0,
             tad: 1.0,
+            cmt: 1.0,
             prev_derived: &prev_derived,
             compartments: &[],
             compartment_names: &[],
@@ -19062,6 +19063,7 @@ fn parse_derived_two_arg_max_at_statement_top_level() {
             time: 1.0,
             tafd: 1.0,
             tad: 1.0,
+            cmt: 1.0,
             prev_derived: &prev_derived,
             compartments: &[],
             compartment_names: &[],
@@ -19099,6 +19101,7 @@ fn parse_derived_clamp_is_unambiguous() {
             time: 1.0,
             tafd: 1.0,
             tad: 1.0,
+            cmt: 1.0,
             prev_derived: &prev_derived,
             compartments: &[],
             compartment_names: &[],
@@ -19188,6 +19191,7 @@ fn parse_derived_sequential_reference() {
             time: 1.0,
             tafd: 1.0,
             tad: 1.0,
+            cmt: 1.0,
             prev_derived: &prev_derived,
             compartments: &[],
             compartment_names: &[],
@@ -19209,6 +19213,7 @@ fn parse_derived_sequential_reference() {
             time: 1.0,
             tafd: 1.0,
             tad: 1.0,
+            cmt: 1.0,
             prev_derived: &prev_derived,
             compartments: &[],
             compartment_names: &[],
@@ -19379,6 +19384,7 @@ fn mod_operator_euclidean() {
                 time: 0.0,
                 tafd: 0.0,
                 tad: 0.0,
+                cmt: 1.0,
                 prev_derived: &prev,
                 compartments: &[],
                 compartment_names: &[],
@@ -19411,6 +19417,7 @@ fn floor_ceil_round_functions() {
                 time: 0.0,
                 tafd: 0.0,
                 tad: 0.0,
+                cmt: 1.0,
                 prev_derived: &prev,
                 compartments: &[],
                 compartment_names: &[],
@@ -19443,6 +19450,7 @@ fn macheps_available_in_derived() {
             time: 1.0,
             tafd: 1.0,
             tad: 0.0, // zero
+            cmt: 1.0,
             prev_derived: &prev,
             compartments: &[],
             compartment_names: &[],
@@ -20108,6 +20116,7 @@ fn derived_resolves_covariate_case_insensitively() {
             time: 0.0,
             tafd: 0.0,
             tad: 0.0,
+            cmt: 1.0,
             prev_derived: &prev,
             compartments: &[],
             compartment_names: &[],
@@ -37839,4 +37848,58 @@ fn parse_dense_aggregate_reading_dv_ignores_step() {
         }
         assert_eq!(s.dense_prediction, had_step && !reads_dv, "{line}");
     }
+}
+
+/// `CMT` is a per-row `[derived]` built-in (#3445). Before, nothing bound it, so the
+/// lookup missed and read 0: `if (CMT == 2) IPRED else 0` gave 0 on a CMT=2 row.
+/// Mutation: drop the `CMT` insert in `build_derived_vars` → the `cmt = 2` row is 0.
+#[test]
+fn derived_cmt_is_the_rows_cmt() {
+    let parsed = parse_full_model(&minimal_model_with_derived("R2 = if (CMT == 2) IPRED else 0"))
+        .expect("parse ok");
+    let DerivedKind::PerRow { eval } = &parsed.model.derived_exprs[0].kind else {
+        panic!("expected PerRow");
+    };
+    let (theta, eta, indiv_params, covariates, prev_derived) = make_derived_ctx_simple();
+    let at = |cmt: f64| {
+        eval(&DerivedContext {
+            theta: &theta,
+            eta: &eta,
+            indiv_params: &indiv_params,
+            covariates: &covariates,
+            ipred: 3.5,
+            pred: 0.0,
+            dv: 0.0,
+            time: 1.0,
+            tafd: 1.0,
+            tad: 1.0,
+            cmt,
+            prev_derived: &prev_derived,
+            compartments: &[],
+            compartment_names: &[],
+        })
+    };
+    assert_eq!(at(2.0), 3.5, "a CMT=2 row reads IPRED");
+    assert_eq!(at(1.0), 0.0, "a CMT=1 row reads the else branch");
+}
+
+/// `derived_data_names` (#3445): the `(column, name)` reads only the data can resolve.
+/// An individual parameter (`CL`, any of its three spellings), a compartment
+/// (`central`), a built-in in UPPER or lower case (`IPRED`, `ipred`, `CMT`) and an
+/// earlier `[derived]` column (`KE`) resolve without the data; a covariate (`WT`), an
+/// unknown name (`FOO`) and a wrong-case built-in (`Ipred`, which reads 0) do not.
+/// Mutations: matching built-ins case-insensitively drops `Ipred`; dropping `CMT` from
+/// `DERIVED_BUILTIN_VARS` adds `CMT`.
+#[test]
+fn derived_data_names_are_the_reads_only_the_data_resolves() {
+    let src = minimal_model_with_derived(
+        "KE = CL / v + cl\n  A = central + IPRED + ipred + CMT + KE + ke\n  \
+         F2 = max(IPRED, FOO == 2)\n  LI = Ipred\n  W = WT",
+    );
+    let parsed = parse_full_model(&src).expect("parse ok");
+    let pairs = |c: &str, n: &str| (c.to_string(), n.to_string());
+    assert_eq!(
+        parsed.model.derived_data_names(),
+        &[pairs("F2", "FOO"), pairs("LI", "Ipred"), pairs("W", "WT")],
+    );
 }
