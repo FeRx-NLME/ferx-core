@@ -7905,9 +7905,10 @@ fn parse_window_step_args(
 }
 
 /// The compartments a `[derived]` `cmt = N` (#3443) may name: the `y[CMT=N]` entries of a
-/// per-compartment readout, else the model's compartments (`1..=n`); and, under per-compartment
-/// `[scaling]`, only those with a scale. `None` for a compartment-free model, where `cmt=` only
-/// selects rows.
+/// per-compartment readout, else the keys of per-compartment `[scaling]`, else the model's
+/// compartments (`1..=n`); under per-compartment `[scaling]`, only those with a scale. Per-CMT
+/// `[error_model]` keys do not change `IPRED`, so they are not consulted. `None` for a
+/// compartment-free model, where `cmt=` only selects rows.
 fn derived_cmt_choices(model: &CompiledModel) -> Option<Vec<usize>> {
     if model.is_algebraic() {
         return None;
@@ -7916,8 +7917,11 @@ fn derived_cmt_choices(model: &CompiledModel) -> Option<Vec<usize>> {
         Some(ode) => Some(&ode.readout),
         None => model.analytic_readout.as_ref().map(|r| &r.readout),
     };
-    let mut choices: Vec<usize> = match readout {
-        Some(crate::ode::OdeReadout::PerCmt(map)) => map.keys().copied().collect(),
+    // Outside a per-CMT readout CMT is a label (one state slot, or one closed-form
+    // concentration), so per-CMT `[scaling]` keys may exceed the compartment count.
+    let mut choices: Vec<usize> = match (readout, &model.scaling) {
+        (Some(crate::ode::OdeReadout::PerCmt(map)), _) => map.keys().copied().collect(),
+        (_, ScalingSpec::PerCmt(map)) => map.keys().copied().collect(),
         _ => {
             let n = match &model.ode_spec {
                 Some(ode) => ode.state_names.len(),

@@ -37785,6 +37785,28 @@ fn parse_derived_cmt_keyword() {
         err.contains("`cmt = 2` names no compartment this model reads; it can read CMT 1, 3"),
         "{err}"
     );
+    // r1 #1/#3: per-CMT `[scaling]` on a one-compartment closed form. CMT is a label there, so
+    // its keys (above the compartment count) are the choices, and only keys with a scale.
+    let scaled = |n: usize| {
+        let mut s = analytical_model_with_scaling(Some(
+            "  obs_scale[CMT=1] = 1000\n  obs_scale[CMT=3] = 1\n",
+        ));
+        s.push_str(&format!("\n[derived]\n  M = max(IPRED, step=0.1, cmt={n})\n"));
+        s
+    };
+    assert_eq!(cmt_of(&scaled(3)), Ok(Some(3)));
+    let err = cmt_of(&scaled(2)).unwrap_err();
+    assert!(
+        err.contains("`cmt = 2` names no compartment this model reads; it can read CMT 1, 3"),
+        "{err}"
+    );
+    // A per-CMT readout under per-CMT `[scaling]`: only the readout keys with a scale.
+    let both = per_cmt(3).replace("  y[CMT=3]", "  obs_scale[CMT=1] = 1\n  y[CMT=3]");
+    let err = cmt_of(&both).unwrap_err();
+    assert!(
+        err.contains("`cmt = 3` names no compartment this model reads; it can read CMT 1"),
+        "{err}"
+    );
 }
 
 /// #3426 r1 B2: a grid point has no `DV`, so `step=` on an aggregate whose value or filter
