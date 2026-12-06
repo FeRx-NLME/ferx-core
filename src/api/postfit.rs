@@ -1520,9 +1520,8 @@ pub(crate) fn compute_kappa_shrinkage_by_occ(
 ///
 /// Uses the uncentered second moment with `n` divisor (NONMEM 7.6.0's `ETASHRINKSD`;
 /// 7.5.1 centres on the sample mean, #2622), reflecting the population assumption that
-/// `E[eta_k] = 0`. This
-/// differs from the centered, unbiased sample variance (n-1 divisor) — for small
-/// `n` the unbiased form inflates SD by sqrt(n/(n-1)) and routinely produces
+/// `E[eta_k] = 0`. This differs from the centered, unbiased sample variance (n-1 divisor) —
+/// for small `n` the unbiased form inflates SD by sqrt(n/(n-1)) and routinely produces
 /// spurious negative shrinkage even on well-fit models.
 pub(crate) fn compute_eta_shrinkage(subjects: &[SubjectResult], omega: &DMatrix<f64>) -> Vec<f64> {
     let n_eta = omega.nrows();
@@ -1546,7 +1545,7 @@ pub(crate) fn compute_eta_shrinkage(subjects: &[SubjectResult], omega: &DMatrix<
 /// EPS shrinkage: `1 - sqrt(mean(IWRES^2))` across all valid (non-NaN) residuals.
 ///
 /// IWRES has model-imposed mean 0 and variance 1, so the uncentered second
-/// moment with `n` divisor is the natural estimator (matches NONMEM).
+/// moment with `n` divisor is the natural estimator.
 pub(crate) fn compute_eps_shrinkage(subjects: &[SubjectResult]) -> f64 {
     let vals: Vec<f64> =
         subjects.iter().flat_map(|s| s.iwres.iter().copied()).filter(|v| v.is_finite()).collect();

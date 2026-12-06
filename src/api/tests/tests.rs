@@ -520,8 +520,8 @@ fn test_eta_shrinkage_uses_n_not_n_minus_1_divisor() {
 
 /// #2622: ETA shrinkage is NONMEM 7.6.0's `ETASHRINKSD` (the uncentred RMS) at that run's own
 /// EBEs and Ω, on a committed run whose ETABAR is far from zero (ETABAR/SD −2.5 on ETA1, −4.1
-/// on ETA3). Measured ≤ 1.9e-4 points; the centred form NONMEM 7.5.1 prints is 61.8, 0.78 and
-/// 74.9 points away.
+/// on ETA3), its per-occasion κ columns (ETA4, ETA5) included. Measured ≤ 3.8e-4 points; the
+/// centred form NONMEM 7.5.1 prints is 61.8, 0.78, 74.9, 18.2 and 4.4 points away.
 #[test]
 fn eta_shrinkage_is_nonmem_7_6_etashrinksd() {
     let read = |ext: &str| {
@@ -534,14 +534,14 @@ fn eta_shrinkage_is_nonmem_7_6_etashrinksd() {
     let (phi, ext) = (read("phi"), read("ext"));
     let head: Vec<&str> = ext.lines().nth(1).unwrap().split_whitespace().collect();
     let last = rows(&ext).into_iter().find(|r| r[0] == -1e9).expect("final estimates");
-    let omega = DMatrix::from_diagonal(&DVector::from_fn(3, |i, _| {
+    let omega = DMatrix::from_diagonal(&DVector::from_fn(5, |i, _| {
         last[head.iter().position(|h| *h == format!("OMEGA({0},{0})", i + 1)).unwrap()]
     }));
     let subjects: Vec<_> =
-        rows(&phi).iter().map(|r| make_subject(r[2..5].to_vec(), vec![])).collect();
+        rows(&phi).iter().map(|r| make_subject(r[2..7].to_vec(), vec![])).collect();
     let sh = compute_eta_shrinkage(&subjects, &omega);
     // `etashrinksd` (%) of the committed `foce_ebe_freeze_iov.nm.json`.
-    for (k, nm) in [2.1101, 7.295, 1.7368].into_iter().enumerate() {
+    for (k, nm) in [2.1101, 7.295, 1.7368, 19.327, 37.816].into_iter().enumerate() {
         let got = 100.0 * sh[k];
         assert!(got.is_finite() && (got - nm).abs() < 1e-3, "ETA{}: {got} vs {nm}", k + 1);
     }
