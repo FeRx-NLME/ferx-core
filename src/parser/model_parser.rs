@@ -8329,6 +8329,23 @@ fn parse_derived_block(
             (DerivedKind::PerRow { eval: build_derived_eval_fn(expr) }, uses)
         };
 
+        // A grid point has no row, so a grid column without `cmt = N` reads `CMT` as
+        // `NaN` at every point (#3457): a filter on it drops them all.
+        let on_grid_without_cmt = match &kind {
+            DerivedKind::Aggregate { step: Some(_), cmt: None, .. } => true,
+            DerivedKind::Integral { step, cmt: None, .. } => {
+                !matches!(step, IntegralStep::ObsTimes)
+            }
+            _ => false,
+        };
+        if on_grid_without_cmt && reads.iter().any(|r| r == "CMT" || r == "cmt") {
+            parse_warnings.push(format!(
+                "[derived] `{name}`: reads `CMT`, which is `NaN` at every point of its model \
+                 grid, since a grid point has no data row. Name the compartment with \
+                 `cmt = N` (W_DERIVED_GRID_CMT_NAN)"
+            ));
+        }
+
         // Resolved without the data: matched with the spellings `build_derived_vars`
         // stores (verbatim, UPPER, lower for a name; UPPER and lower for a built-in),
         // not case-insensitively, since `Ipred` would read 0 (#3445).

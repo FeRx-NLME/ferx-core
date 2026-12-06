@@ -1263,7 +1263,9 @@ fn dense_grid_point_reads_cmt_from_the_columns_cmt_n() {
     let model = dense::metabolite_model(&derived);
     let res = dense::fit_on("t3457", &model, &dense::two_cmt_csv(), None);
     assert!(
-        !res.warnings.iter().any(|w| w.contains("W_DERIVED_DENSE_UNSUPPORTED")),
+        !res.warnings.iter().any(|w| {
+            w.contains("W_DERIVED_DENSE_UNSUPPORTED") || w.contains("W_DERIVED_GRID_CMT_NAN")
+        }),
         "{:?}",
         res.warnings
     );
@@ -1288,6 +1290,11 @@ fn dense_grid_point_reads_cmt_from_the_columns_cmt_n() {
          AUC = integral(IPRED, from=0, to=24)\n  AUCF = integral(IPRED, CMT == 1, from=0, to=24)",
     );
     let res = dense::fit_on("t3457n", &model, &dense::sparse_csv(None), None);
+    // ...and the fit says so, once per column that reads it (PR #3461 review row 4).
+    let warned: Vec<&String> =
+        res.warnings.iter().filter(|w| w.contains("W_DERIVED_GRID_CMT_NAN")).collect();
+    assert_eq!(warned.len(), 2, "{:?}", res.warnings);
+    assert!(warned[0].contains("`MAXF`") && warned[1].contains("`AUCF`"), "{warned:?}");
     for sr in &res.subjects {
         assert!(dense::col(sr, "MAX")[0].is_finite());
         assert!(dense::col(sr, "AUC")[0].is_finite());

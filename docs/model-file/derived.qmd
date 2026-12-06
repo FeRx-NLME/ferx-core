@@ -177,7 +177,7 @@ A subject observed on more than one compartment (a parent and its metabolite, a 
 
 `N` is a positive integer naming a compartment the model reads: a `y[CMT=N]` key under a per-compartment output, otherwise an `obs_scale[CMT=N]` key under per-compartment `[scaling]` (which may exceed the compartment count, since a single output reads every CMT alike), otherwise one of its compartments. Under per-compartment `[scaling]` it must have a scale. Anything else is a parse error. A column that reads the grid with no `cmt=` is `NaN` for a subject observed on several compartments, with `W_DERIVED_DENSE_UNSUPPORTED` saying how to name one. A subject observed on one compartment needs no `cmt=`; naming another compartment reads that one.
 
-A row filter on `CMT` is no substitute: without `cmt = N`, a grid point's `CMT` is `NaN`, so `CMT == 2` drops every grid point.
+A row filter on `CMT` is no substitute: without `cmt = N`, a grid point's `CMT` is `NaN`, so `CMT == 2` drops every grid point. A grid column that reads `CMT` without `cmt = N` warns `W_DERIVED_GRID_CMT_NAN`.
 
 ## Naming rules
 
