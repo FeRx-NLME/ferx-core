@@ -86,8 +86,9 @@ struct GridRecord<'s> {
     indiv: HashMap<String, f64>,
 }
 
-/// The model's IPRED and PRED at `readouts`, and each readout's governing-record context
-/// (`recs[at[k]]`) (#3423). The predictions come from `pk::readouts::individual_predictions_at`
+/// The model's IPRED and PRED at `readouts` on compartment `cmt` (the column's `cmt = N`,
+/// #3443), and each readout's governing-record context (`recs[at[k]]`) (#3423). The
+/// predictions come from `pk::readouts::individual_predictions_at`
 /// — IPRED at the subject's `η̂` and κ̂, PRED at `η = κ = 0`, as the sdtab's — and are `NaN`
 /// where that engine has no readouts, or when `with_predictions` is false (the expression
 /// reads neither).
@@ -105,20 +106,20 @@ struct DenseGrid<'s> {
 fn dense_grid<'s>(
     model: &CompiledModel, subject: &'s Subject, theta: &[f64], eta_hat: &[f64],
     kappas: &[DVector<f64>], combined_for: &dyn Fn(u32) -> Vec<f64>, mix_class: Option<usize>,
-    readouts: &[crate::pk::readouts::Readout], with_predictions: bool,
+    cmt: Option<usize>, readouts: &[crate::pk::readouts::Readout], with_predictions: bool,
 ) -> DenseGrid<'s> {
     use crate::pk::readouts::{governing_records, individual_predictions_at, record_inputs};
     let nan = || vec![f64::NAN; readouts.len()];
     let unsupported =
-        with_predictions && crate::pk::readouts::dense_support(model, subject).is_err();
+        with_predictions && crate::pk::readouts::dense_support(model, subject, cmt).is_err();
     let (ipred, pred) = if with_predictions && !unsupported {
         let rows: Vec<&[f64]> = kappas.iter().map(|k| k.as_slice()).collect();
         let zero = vec![0.0_f64; model.n_eta + model.n_kappa];
         let no_kappa: &[&[f64]] = &[];
         (
-            individual_predictions_at(model, subject, theta, eta_hat, &rows, readouts)
+            individual_predictions_at(model, subject, theta, eta_hat, &rows, cmt, readouts)
                 .unwrap_or_else(|_| nan()),
-            individual_predictions_at(model, subject, theta, &zero, no_kappa, readouts)
+            individual_predictions_at(model, subject, theta, &zero, no_kappa, cmt, readouts)
                 .unwrap_or_else(|_| nan()),
         )
     } else {
@@ -431,6 +432,13 @@ pub(crate) fn compute_extra_output_columns(
                 // under IOV/TV-cov lag.
                 (tafd, tad_at_time(subject, t, &dose_lagtimes))
             };
+            // `cmt = N` (#3443): the compartment grid points read, and the only CMT whose
+            // observation rows count.
+            let col_cmt = match &spec.kind {
+                DerivedKind::Aggregate { cmt, .. } | DerivedKind::Integral { cmt, .. } => *cmt,
+                DerivedKind::PerRow { .. } => None,
+            };
+            let row_on_cmt = |j: usize| col_cmt.map_or(true, |n| subject.obs_cmts[j] == n);
             let dense_at = |rs: &[crate::pk::readouts::Readout]| {
                 dense_grid(
                     model,
@@ -440,6 +448,7 @@ pub(crate) fn compute_extra_output_columns(
                     subj_kappas,
                     &combined_for,
                     mix_class,
+                    col_cmt,
                     rs,
                     spec.dense_prediction,
                 )
@@ -469,7 +478,7 @@ pub(crate) fn compute_extra_output_columns(
                     })
                     .collect(),
 
-                DerivedKind::Aggregate { func, value, filter, step, window } => {
+                DerivedKind::Aggregate { func, value, filter, step, window, .. } => {
                     // The aggregate of `(time on the user's clock, value)` points, skipping
                     // `NaN` values; `NaN` when no point has one (a fold would give `±inf`).
                     let reduce = |pts: &[(f64, f64)]| -> f64 {
@@ -496,8 +505,11 @@ pub(crate) fn compute_extra_output_columns(
                                 .unwrap_or(f64::NAN),
                         }
                     };
-                    // Observation row `j`, when it passes the filter.
+                    // Observation row `j`, when it is on the column's CMT and passes the filter.
                     let obs_point = |j: usize| -> Option<(f64, f64)> {
+                        if !row_on_cmt(j) {
+                            return None;
+                        }
                         let row_prev: HashMap<String, f64> =
                             prev_derived_vecs.iter().map(|(k, v)| (k.clone(), v[j])).collect();
                         let ctx = DerivedContext {
@@ -651,9 +663,10 @@ pub(crate) fn compute_extra_output_columns(
                     uses_compartments,
                     window,
                     step,
+                    ..
                 } => {
                     // Trapezoidal integral over [from, to] in raw-clock coordinates,
-                    // restricted to the observation indices in `j_indices`.
+                    // restricted to the observation indices in `j_indices` on the column's CMT (#3443).
                     //
                     // Raw time is used for the window filter, the trapezoid x-axis, and
                     // ctx.time so user expressions see the dataset TIME column value.
@@ -667,7 +680,7 @@ pub(crate) fn compute_extra_output_columns(
                             .iter()
                             .filter_map(|&j| {
                                 let t_raw = raw_time_of(j);
-                                if t_raw < from - 1e-12 || t_raw > to + 1e-12 {
+                                if !row_on_cmt(j) || t_raw < from - 1e-12 || t_raw > to + 1e-12 {
                                     return None;
                                 }
                                 let row_prev: HashMap<String, f64> = prev_derived_vecs

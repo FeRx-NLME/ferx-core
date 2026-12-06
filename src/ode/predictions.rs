@@ -8109,6 +8109,7 @@ pub fn ode_predictions_event_driven(
         pk_at_reset,
         &[],
         None,
+        0,
         &[],
         &mut [],
     )
@@ -8123,8 +8124,8 @@ pub fn ode_predictions_event_driven(
 pub(crate) fn event_driven_walk(
     ode: &OdeSpec, subject: &Subject, theta: &[f64], eta: &[f64], pk_at_dose: &[PkParams],
     pk_at_obs: &[PkParams], pk_at_pk_only: &[PkParams], pk_at_reset: &[PkParams],
-    run_through: &[bool], mut obs_states: Option<&mut [Vec<f64>]>, readouts: &[Readout],
-    readout_out: &mut [f64],
+    run_through: &[bool], mut obs_states: Option<&mut [Vec<f64>]>, readout_cmt: usize,
+    readouts: &[Readout], readout_out: &mut [f64],
 ) -> Vec<f64> {
     debug_assert_eq!(readouts.len(), readout_out.len());
     assert_eq!(pk_at_dose.len(), subject.doses.len());
@@ -8522,8 +8523,8 @@ pub(crate) fn event_driven_walk(
 
     // Dense readouts (#3423): read off a branch of `u`, never `u` itself past an event, so the
     // observation predictions are the same with or without them. A readout reads the
-    // observable as an observation on the subject's (single) observed compartment would, under
-    // the governing record's snapshot and covariates and its own `TIME`.
+    // observable as an observation on CMT `readout_cmt` (1-based, `pk::readouts::dense_support`)
+    // would, under the governing record's snapshot and covariates and its own `TIME`.
     let record_cov_at = |q: usize| -> &HashMap<String, f64> {
         let (_, kind, idx) = timeline[q];
         match kind {
@@ -8533,7 +8534,6 @@ pub(crate) fn event_driven_walk(
             _ => subject.obs_cov(idx),
         }
     };
-    let readout_cmt = subject.obs_cmts.first().copied().unwrap_or(0);
     let read_at = |u: &[f64], pk: &PkParams, cov: &HashMap<String, f64>, t: f64| -> f64 {
         let v = read_observable(
             ode,
@@ -9314,6 +9314,7 @@ pub(crate) fn event_driven_with_states(
             pk_at_reset,
             run_through,
             Some(&mut states),
+            0,
             &[],
             &mut [],
         );
@@ -9335,6 +9336,7 @@ pub(crate) fn event_driven_with_states(
         pk_at_reset,
         run_through,
         None,
+        0,
         &[],
         &mut [],
     );
