@@ -7461,6 +7461,7 @@ pub fn parse_full_model_with(
         levels: bindings.levels.clone(),
         covariate_stats: bindings.covariate_stats.clone(),
     };
+    model.indiv_param_partials.data_renames = data_column_map.clone();
 
     Ok(ParsedModel {
         model,
@@ -34180,6 +34181,11 @@ pub struct IndivParamPartials {
     /// column (#3445). `check_derived_names` refuses each one no subject carries,
     /// which would otherwise read 0. Empty without a `[derived]` block.
     pub(crate) derived_data_names: Vec<(String, String)>,
+    /// The `[data]` block's renames, `(new name, header)` (#3452). The reader keeps a
+    /// renamed column under its new name only, so `check_derived_names` tells a
+    /// `[derived]` read of the old header to write the new one. Empty without a
+    /// `[data]` block, and for hand-built fixtures.
+    pub(crate) data_renames: Vec<(String, String)>,
     /// The individual parameters whose value depends on a draw — an η or κ, or `MIXNUM`,
     /// through any intermediate or `if` condition (#944) — sorted. `None` for a hand-built
     /// fixture that never went through the parser, which every consumer treats as "every
@@ -34213,6 +34219,7 @@ impl IndivParamPartials {
             slot_parameters: Vec::new(),
             derived_reads: Vec::new(),
             derived_data_names: Vec::new(),
+            data_renames: Vec::new(),
             random_indiv_params: None,
         }
     }
@@ -34287,6 +34294,7 @@ fn build_indiv_param_partials(
         slot_parameters: Vec::new(),
         derived_reads: Vec::new(),
         derived_data_names: Vec::new(),
+        data_renames: Vec::new(),
         random_indiv_params: None,
     }
 }
