@@ -1369,3 +1369,19 @@ fn derived_output_page_quotes_the_example_file() {
     let end = start + after[start..].find("\n```\n").expect("block end");
     assert_eq!(&after[start..end], file.trim_end_matches('\n'));
 }
+
+/// `examples/warfarin_derived_pkpd.ferx` echoed a `WT` column in `[output]` that no
+/// data file next to it carries, so the model was refused (`E_OUTPUT_UNKNOWN_COLUMN`)
+/// on `data/warfarin.csv`, the warfarin data the repository ships.
+#[test]
+fn warfarin_derived_pkpd_example_passes_the_checks_on_warfarin_data() {
+    let src = std::fs::read_to_string("examples/warfarin_derived_pkpd.ferx").unwrap();
+    let model = parse_full_model(&src).expect("parses").model;
+    let pop = ferx_core::read_nonmem_csv(std::path::Path::new("data/warfarin.csv"), None, None)
+        .expect("reads");
+    let errors: Vec<_> = check_model_data(&model, &pop)
+        .into_iter()
+        .filter(|d| d.severity == ferx_core::Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
