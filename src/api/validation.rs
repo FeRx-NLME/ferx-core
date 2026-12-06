@@ -169,10 +169,10 @@ pub(crate) fn check_derived_names(
 /// The `E_DERIVED_UNKNOWN_NAME` of `check_derived_names` for `column` reading `name`.
 /// Five input classes, decided in this order: a wrong-case spelling of a name that
 /// exists (it resolves only verbatim, all upper or all lower case); a header of the data
-/// the reader did not keep as a covariate, which declaring it makes readable, a record
-/// column or the `iov_column` included (#3452); a header the `[data]` block renames
-/// away, read under its new name only (#3452); a near miss (edit distance ≤ 2); none
-/// of these.
+/// the reader did not keep as a covariate, a record column (no remedy, #3454 review) or
+/// another one, the `iov_column` included (declare it, #3452); a header the `[data]`
+/// block renames away, read under its new name only (#3452); a near miss (edit
+/// distance ≤ 2); none of these.
 fn derived_unknown_name(
     model: &CompiledModel, population: &Population, keys: &std::collections::BTreeSet<&str>,
     column: &str, name: &str,
@@ -199,15 +199,29 @@ fn derived_unknown_name(
             format!("write `{k}`"),
         )
     } else if let Some(h) = population.input_columns.iter().find(|h| h.eq_ignore_ascii_case(name)) {
-        // A record column or the `iov_column` too: declaring one makes it a covariate.
-        (
-            format!(
-                "{head}, a column of the data that was not read as a covariate: declare \
-                 `{h}` in `[covariates]` (or, reading the data without the model, add it \
-                 to `covariate_columns`)."
-            ),
-            format!("declare `{h}` in `[covariates]`"),
-        )
+        if crate::io::datareader::RECORD_COLUMNS.iter().any(|r| r.eq_ignore_ascii_case(h)) {
+            // No remedy (#3454 review): declaring a record column does read it, but a
+            // dose-only one (`AMT`, blank on observation rows) then reads the subject's
+            // first dose on every row, a plausible wrong value. What such a read should
+            // mean is an open question, so the message states only the reader's rule.
+            (
+                format!(
+                    "{head}, a record column of the data: the reader keeps `{h}` in the dose \
+                     and observation records, not as a covariate."
+                ),
+                format!("remove `{name}` from `{column}`"),
+            )
+        } else {
+            // The `iov_column` too: declaring it reads it, row by row (#3452).
+            (
+                format!(
+                    "{head}, a column of the data that was not read as a covariate: declare \
+                     `{h}` in `[covariates]` (or, reading the data without the model, add it \
+                     to `covariate_columns`)."
+                ),
+                format!("declare `{h}` in `[covariates]`"),
+            )
+        }
     } else if let Some((new, header)) = model
         .indiv_param_partials
         .data_renames

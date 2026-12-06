@@ -10,7 +10,7 @@
 //! | a. unknown | `FOO` | not a parameter, …, data column; no suggestion |
 //! | b. near miss | `WTT` | (a) + did you mean `WT` |
 //! | c. wrong case | `Wt`, `Ipred` | matches only as written / UPPER / lower + did you mean |
-//! | d1. record column | `AMT` | declare it in `[covariates]` (#3452: that reads it) |
+//! | d1. record column | `AMT` | the reader's rule, no remedy (#3454 review); never `[covariates]` |
 //! | d2. unread column | `XCOV` | declare it in `[covariates]`; never "renames" |
 //! | e. `[data]` rename | `CONC` (`DV = CONC`), `DOSE`, `weight` | renamed to …: write the new name |
 //! | f. `iov_column` | `OCC` | declare it in `[covariates]` (#3452: that reads it) |
@@ -128,15 +128,20 @@ fn c_wrong_case_of_an_earlier_column_only() {
     assert!(m.contains(UNKNOWN) && !m.contains("Did you mean"), "{m}");
 }
 
-/// Declaring a record column reads it (#3452, measured: `[covariates] AMT continuous`
-/// gave `X = 100` on all 220 observation rows of `warfarin_iov.csv`, whose doses are
-/// all 100), so it gets the `[covariates]` advice, where #3445 said
-/// `[derived]` could not read it. Mutation: restore the record-column branch.
+/// A record column states the reader's rule and gives no remedy (#3454 review). Both
+/// remedies on offer are wrong. #3445's "`[derived]` cannot read it" is false, since
+/// `[covariates] AMT continuous` reads it. But declaring it is no remedy either:
+/// `AMT` is blank on observation rows, so with doses of 100 then 200 (subject 1 of
+/// `warfarin_iov.csv`, the t = 120 dose set to 200) `X = AMT` read 100 on every
+/// observation row, after the 200 dose too. Mutations: drop the record-column branch
+/// (the declare text); put "cannot read it" back.
 #[test]
-fn d1_record_column_is_declared_in_covariates() {
-    let m = refusal("X = AMT");
-    assert!(m.contains(&format!("{DECLARE} `AMT` in `[covariates]`")), "{m}");
-    assert!(!m.contains("cannot read") && !m.contains("renames") && !m.contains(UNKNOWN), "{m}");
+fn d1_record_column_states_the_rule_without_a_remedy() {
+    assert_eq!(
+        refusal("X = AMT"),
+        "[derived] `X` reads `AMT`, a record column of the data: the reader keeps `AMT` in \
+         the dose and observation records, not as a covariate."
+    );
 }
 
 #[test]
@@ -171,8 +176,8 @@ fn e1_role_rename_tells_the_new_name() {
 }
 
 /// Another role, one that is not a `[derived]` built-in (`TAFD` is one, so it never
-/// reaches the check): the message names that rename's new name, not `DV`. `AMT` then
-/// needs declaring, which the next check says (class d1).
+/// reaches the check): the message names that rename's new name, not `DV`. A read of
+/// `AMT` then gets the class-d1 text.
 #[test]
 fn e2_rename_of_another_role() {
     let m = refusal_with("AMT = DOSE", "X = DOSE");
@@ -189,16 +194,16 @@ fn e3_non_role_rename() {
 
 /// A name that is still a header of the data is that column, not a rename's old header
 /// (#3454 review row 1): `AMT = amt` maps a lower-case file header onto the role, and a
-/// swap leaves an `XCOV` column (from `B`) though `XCOV` itself is renamed to `A`. Both
-/// get the class-d advice for the column that exists. Mutation: test the renames before
-/// `input_columns`.
+/// swap leaves an `XCOV` column (from `B`) though `XCOV` itself is renamed to `A`. Each
+/// gets the class-d text for the column that exists (d1 for `AMT`, d2 for `XCOV`).
+/// Mutation: test the renames before `input_columns`.
 #[test]
 fn e4_a_surviving_header_is_not_a_rename() {
-    for (data, read) in [("AMT = amt", "AMT"), ("A = XCOV\n  XCOV = B", "XCOV")] {
-        let m = refusal_with(data, &format!("X = {read}"));
-        assert!(m.contains(&format!("{DECLARE} `{read}` in `[covariates]`")), "{data}: {m}");
-        assert!(!m.contains("renames"), "{data}: {m}");
-    }
+    let m = refusal_with("AMT = amt", "X = AMT");
+    assert!(m.contains("a record column of the data") && !m.contains("renames"), "{m}");
+    let m = refusal_with("A = XCOV\n  XCOV = B", "X = XCOV");
+    assert!(m.contains(&format!("{DECLARE} `XCOV` in `[covariates]`")), "{m}");
+    assert!(!m.contains("renames"), "{m}");
 }
 
 /// The `iov_column` keeps the `[covariates]` advice: declaring it reads it (#3452,

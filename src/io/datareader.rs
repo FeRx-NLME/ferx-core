@@ -244,7 +244,8 @@ pub fn read_nonmem_csv(
 
 /// The record columns (matched case-insensitively): read into dose and observation
 /// records, never into the covariate map, unless the model references one (#1936).
-const RECORD_COLUMNS: &[&str] = &[
+/// `[derived]` names one of them when refusing a read of it (#3445).
+pub(crate) const RECORD_COLUMNS: &[&str] = &[
     "id", "time", "dv", "evid", "amt", "cmt", "rate", "mdv", "ii", "ss", "cens", "addl", "tentry",
     "fremtype", "l2",
 ];
