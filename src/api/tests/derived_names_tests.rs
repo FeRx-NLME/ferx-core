@@ -128,13 +128,15 @@ fn c_wrong_case_of_an_earlier_column_only() {
     assert!(m.contains(UNKNOWN) && !m.contains("Did you mean"), "{m}");
 }
 
-/// A record column states the reader's rule and gives no remedy (#3454 review). Both
-/// remedies on offer are wrong. #3445's "`[derived]` cannot read it" is false, since
-/// `[covariates] AMT continuous` reads it. But declaring it is no remedy either:
-/// `AMT` is blank on observation rows, so with doses of 100 then 200 (subject 1 of
-/// `warfarin_iov.csv`, the t = 120 dose set to 200) `X = AMT` read 100 on every
-/// observation row, after the 200 dose too. Mutations: drop the record-column branch
-/// (the declare text); put "cannot read it" back.
+/// A record column states the reader's rule and gives no remedy (#3454 review). #3445's
+/// "`[derived]` cannot read it" is false, since `[covariates] AMT continuous` reads it.
+/// When this test was written, declaring it read each subject's first dose on every
+/// observation row. The cause was `prune_irrelevant_tv_covariates` clearing the per-row
+/// snapshots of a column no individual parameter reads, not blank `AMT` cells. Since
+/// #3456 a declared `AMT` reads the last dose carried forward, as NONMEM's
+/// `IF (AMT.GT.0) LDOSE = AMT` does (`tests/derived_reads_unpruned_values.rs`). The
+/// message text is #3455's to change. Mutations: drop the record-column branch (the
+/// declare text); put "cannot read it" back.
 #[test]
 fn d1_record_column_states_the_rule_without_a_remedy() {
     assert_eq!(

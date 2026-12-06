@@ -31,7 +31,7 @@ where `name` becomes a new sdtab column and `expression` is evaluated for every 
 | Individual-parameter names (`CL`, `V`, …) | EBE-derived value for the subject — **every** name in `[individual_parameters]`, including an intermediate the `[structural_model]` line does not bind (`TVCL = THCL * 3`) and a modeled-dose `D{n}` / `R{n}`. Each is re-evaluated per row with that row's η, covariates and `TIME` |
 | Theta names (`TVCL`, `TVV`, …) | Final population estimate |
 | Eta names (`ETA_CL`, …) | Subject EBE |
-| Covariate names (`WT`, `AGE`, …) | Subject covariate |
+| Covariate names (`WT`, `AGE`, …) | The row's value. A time-varying column is read per row, also when only `[derived]` or `[output]` reads it; at a grid point, the governing record's value (#3456) |
 | `IPRED` | Individual prediction at the row's time point |
 | `PRED` | Population prediction (eta = 0) at the row's time point |
 | `DV` | Observed value |
@@ -327,8 +327,9 @@ and the compartment state is inaccessible by name — use `compartments[i]` inst
   honour each observation's occasion kappa, so `[derived]` expressions and
   `[output]` columns built from them are occasion-correct; only compartment-state
   access is unavailable.
-- **Analytical models with time-varying covariates, or individual parameters that
-  read `TIME`**: `compartments[i]` evaluates
+- **Analytical models with a time-varying covariate that an individual parameter reads,
+  or individual parameters that read `TIME`** (a column read only by `[derived]` does
+  not count): `compartments[i]` evaluates
   to `NaN` for affected subjects — states would require time-varying PK params that
   the superposition path does not support
   (`W_DERIVED_CMT_TV_ANALYTICAL` warning is emitted).
@@ -337,8 +338,8 @@ and the compartment state is inaccessible by name — use `compartments[i]` inst
   ODE equivalent serves, for example one with a steady-state or infusion dose (#1580). That
   integration's states are not in the closed form's `[depot, central, …]` layout
   (`W_DERIVED_CMT_TWIN_ANALYTICAL` warning is emitted).
-- **ODE models with time-varying covariates, or individual parameters that read
-  `TIME`** (e.g. `CL = TVCL * (1 + k * TIME)`, #1855): `compartments[i]` is approximate —
+- **ODE models with a time-varying covariate that an individual parameter reads, or
+  individual parameters that read `TIME`** (e.g. `CL = TVCL * (1 + k * TIME)`, #1855): `compartments[i]` is approximate —
   states integrate under the first observation's disposition parameters (`CL`, `V`,
   …) while `IPRED` uses the correct per-event PK (`W_DERIVED_CMT_TV_ODE` warning is
   emitted). An `init(state) = expr` seed is *not* part of that approximation: it is
