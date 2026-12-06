@@ -135,11 +135,13 @@ TAM_TAU = integral(1.0, IPRED > MEC, window=24, anchor=0, step=0.1)  # time abov
 
 > **Changed (#3423):** a grid `IPRED` integral used the *nearest observation's* `IPRED` at each grid point, which put a sparse design's AUC up to 17 % off the model's whatever `step=` was. Values of such columns change; use `obs = true` for an observation-based integral.
 
-> **Engines without grid readouts.** A compartment-free (algebraic) model, a closed-form `y = <expr>` output, `[frem]`, and a subject observed on more than one compartment cannot be read between records. A grid `IPRED`/`PRED` read is `NaN` for those subjects, with one `W_DERIVED_DENSE_UNSUPPORTED` warning naming the columns, the engine and the subject count.
+> **Engines without grid readouts.** A compartment-free (algebraic) model, `[frem]`, and a subject observed on more than one compartment cannot be read between records. A grid `IPRED`/`PRED` read is `NaN` for those subjects, with one `W_DERIVED_DENSE_UNSUPPORTED` warning naming the columns, the engine and the subject count.
 >
 > Closed-form transit / inverse-Gaussian absorption is read exactly by its own walk; a subject that walk does not cover (an `SS=1` dose, an infusion, a reset, a `TIME`-reading parameter, an IG flip-flop pair) is read by the model's ODE twin, as its `IPRED` is.
 >
 > On a closed form, `[initial_conditions]` amounts are added to each grid point as to an observation there: laid down at the first record and again at each `EVID=3/4` reset, and decayed under the occasion of the record governing the point. A point at a reset time read from the left (the right edge of a `window=`) still sees the amount laid down before the reset.
+>
+> A closed-form `y = <expr>` output ([Form C](scaling.qmd#form-c-explicit-output-expression), #3442) is read at a grid point with the depot amount and `TIME` at that point, and the individual parameters, covariates, occasion and `CMT` of the record governing it (the parameters the prediction there was propagated under). At a dose time the left limit (an `integral` window's last point) leaves that dose out of the depot.
 
 ## Naming rules
 
