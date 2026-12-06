@@ -161,11 +161,13 @@ Anchored against NONMEM 7.6.0 (ADVAN13) in `nonmem_anchor/trough_tie.ctl`.
   `W_STEADY_STATE_INIT` rather than being silently combined.
 ### Derived states and gradients
 
-- **Compartment states / `[derived]` are not init-aware.** Predictions (PRED /
-  IPRED) include the baseline, but the analytical compartment-state
-  reconstruction does not seed it, so `[derived]` expressions referencing
-  `compartments[i]` evaluate to `NaN` for baseline models (`W_DERIVED_INIT_ANALYTICAL`).
-  Use an ODE model if compartment amounts are required.
+- **Compartment states are not init-aware.** Predictions (PRED / IPRED)
+  include the baseline, and so do `[derived]` reads of `IPRED` / `PRED`,
+  dense grid readouts included ([integral](derived.qmd#integral-integral)).
+  The analytical compartment-state reconstruction does not seed it, so
+  `[derived]` expressions referencing `compartments[i]` evaluate to `NaN` for
+  baseline models (`W_DERIVED_INIT_ANALYTICAL`). Use an ODE model if
+  compartment amounts are required.
 - **Exact analytic gradients, including under IOV and time-varying covariates.**
   An `[initial_conditions]` baseline uses exact analytic FOCE/FOCEI gradients
   under `gradient = auto` (issue #524): the sensitivity kernels

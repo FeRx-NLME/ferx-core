@@ -811,9 +811,13 @@ mod tests {
         assert_eq!(c.take_through(2.0, true), 5..5);
         assert_eq!(c.rest(), 5..6);
     }
-    /// A 1-cpt oral model, with `init(central) = 0.5 * V` when `init` and a κ on `CL` when
-    /// `iov` (#3441). `k = CL/V = 0.1` at the typical values.
-    fn init_model(init: bool, iov: bool) -> CompiledModel {
+    /// The absorption and output of `init_model`: `KA` (or its transit / IG twin) through a
+    /// 1-cpt closed form, optionally `[scaling]`.
+    const ORAL: &str = "  KA = TVKA\n[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n";
+
+    /// A 1-cpt model over `structure` (`ORAL` or a twin), with `init(central) = 0.5 * V` when
+    /// `init` and a κ on `CL` when `iov` (#3441). `k = CL/V = 0.1` at the typical values.
+    fn init_model(init: bool, iov: bool, structure: &str) -> CompiledModel {
         let (k, cl, fo) = if iov {
             ("  kappa KAPPA_CL ~ 0.04\n", "TVCL * exp(ETA_CL + KAPPA_CL)", "  iov_column = OCC\n")
         } else {
@@ -830,10 +834,7 @@ mod tests {
 [individual_parameters]
   CL = {cl}
   V  = TVV
-  KA = TVKA
-[structural_model]
-  pk one_cpt_oral(cl=CL, v=V, ka=KA)
-{ic}[error_model]
+{structure}{ic}[error_model]
   DV ~ proportional(PROP_ERR)
 [fit_options]
 {fo}"
@@ -872,47 +873,63 @@ mod tests {
     /// 1a + 1b (#3441): on a closed form with `[initial_conditions]`, a readout at an
     /// observation time is that observation's sdtab `IPRED`, and one between records is the
     /// `IPRED` of a sample added there. The `init` amount is live: before the first dose
-    /// (t = 1) it is the whole prediction.
+    /// (t = 1) it is the whole prediction. Run on oral, on oral under `obs_scale` (the amount
+    /// is added before the divisor), and on the transit and IG closed forms.
     #[test]
     fn init_readouts_match_observations_and_added_samples() {
-        let model = init_model(true, false);
-        let subj = subject_from("i1a", &init_csv(1, &[], &occ_by_time), None);
-        let (theta, eta) = (model.default_params.theta.clone(), [0.1]);
-        let none: [Vec<f64>; 0] = [];
-        let rs: Vec<Readout> = (0..=340).map(|k| Readout::after(k as f64 / 10.0)).collect();
-        let dense = individual_predictions_at(&model, &subj, &theta, &eta, &none, &rs).unwrap();
-        let plain = crate::pk::compute_predictions_with_tv(&model, &subj, &theta, &eta);
-        let mut worst = 0.0_f64;
-        for (j, &t) in subj.obs_times.iter().enumerate() {
-            let k = rs.iter().position(|r| r.time == t).unwrap();
-            let err = (dense[k] - plain[j]).abs() / plain[j];
-            assert!(err.is_finite(), "t = {t}: {} vs {}", dense[k], plain[j]);
-            worst = worst.max(err);
+        let scaled = format!("{ORAL}[scaling]\n  obs_scale = 0.001\n");
+        let transit = "  NTR = 3\n  MTT = 1 / TVKA\n[structural_model]\n  \
+                       pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)\n";
+        let ig = "  MAT = 1 / TVKA\n  CV2 = 0.5\n[structural_model]\n  \
+                  pk one_cpt_ig(cl=CL, v=V, mat=MAT, cv2=CV2)\n";
+        for (name, structure, scale) in [
+            ("oral", ORAL, 1.0),
+            ("scaled", &scaled, 0.001),
+            ("transit", transit, 1.0),
+            ("ig", ig, 1.0),
+        ] {
+            let model = init_model(true, false, structure);
+            let subj = subject_from("i1a", &init_csv(1, &[], &occ_by_time), None);
+            let (theta, eta) = (model.default_params.theta.clone(), [0.1]);
+            let none: [Vec<f64>; 0] = [];
+            let rs: Vec<Readout> = (0..=340).map(|k| Readout::after(k as f64 / 10.0)).collect();
+            let dense = individual_predictions_at(&model, &subj, &theta, &eta, &none, &rs).unwrap();
+            let plain = crate::pk::compute_predictions_with_tv(&model, &subj, &theta, &eta);
+            let mut worst = 0.0_f64;
+            for (j, &t) in subj.obs_times.iter().enumerate() {
+                let k = rs.iter().position(|r| r.time == t).unwrap();
+                let err = (dense[k] - plain[j]).abs() / plain[j];
+                assert!(err.is_finite(), "{name} t = {t}: {} vs {}", dense[k], plain[j]);
+                worst = worst.max(err);
+            }
+            // 1b: between records and past the last one.
+            for t in [0.7, 5.3, 12.6, 18.0, 25.9, 33.0] {
+                let s = subject_from(&format!("i1b{t}"), &init_csv(1, &[t], &occ_by_time), None);
+                let j = s.obs_times.iter().position(|&x| x == t).unwrap();
+                let oracle = crate::pk::compute_predictions_with_tv(&model, &s, &theta, &eta)[j];
+                let k = rs.iter().position(|r| r.time == t).unwrap();
+                let err = (dense[k] - oracle).abs() / oracle;
+                assert!(err.is_finite(), "{name} t = {t}: {} vs {oracle}", dense[k]);
+                worst = worst.max(err);
+            }
+            eprintln!("{name}: init readouts vs sdtab IPRED / added sample: worst rel {worst:e}");
+            // Measured 2.0e-15 to 2.5e-15 over the four (the static fast path's rounding
+            // against the event walk's).
+            assert!(worst < 1e-13, "{name}: {worst:e}");
+            // Before the first dose only the amount is there: 0.5 · exp(−k t) / scale,
+            // k = 2·e^0.1/20.
+            let k = 2.0 * 0.1_f64.exp() / 20.0;
+            let t1 = rs.iter().position(|r| r.time == 1.0).unwrap();
+            let want = 0.5 * (-k).exp() / scale;
+            assert!((dense[t1] - want).abs() < 1e-14 * want, "{name}: {} vs {want}", dense[t1]);
         }
-        // 1b: between records and past the last one.
-        for t in [0.7, 5.3, 12.6, 18.0, 25.9, 33.0] {
-            let s = subject_from(&format!("i1b{t}"), &init_csv(1, &[t], &occ_by_time), None);
-            let j = s.obs_times.iter().position(|&x| x == t).unwrap();
-            let oracle = crate::pk::compute_predictions_with_tv(&model, &s, &theta, &eta)[j];
-            let k = rs.iter().position(|r| r.time == t).unwrap();
-            let err = (dense[k] - oracle).abs() / oracle;
-            assert!(err.is_finite(), "t = {t}: {} vs {oracle}", dense[k]);
-            worst = worst.max(err);
-        }
-        eprintln!("init readouts vs sdtab IPRED / added sample: worst rel {worst:e}");
-        // Measured 2.3e-15 (the static fast path's rounding against the event walk's).
-        assert!(worst < 1e-13, "{worst:e}");
-        // Before the first dose only the amount is there: 0.5 · exp(−k t), k = 2·e^0.1/20.
-        let k = 2.0 * 0.1_f64.exp() / 20.0;
-        let t1 = rs.iter().position(|r| r.time == 1.0).unwrap();
-        assert!((dense[t1] - 0.5 * (-k).exp()).abs() < 1e-14, "{}", dense[t1]);
     }
 
     /// 1c (#3441): under IOV the `init` amount decays under the κ of the readout's governing
     /// record's occasion. At t = 13.8 that is the t = 14 dose, occasion 2.
     #[test]
     fn init_iov_readout_decays_under_the_governing_records_occasion() {
-        let model = init_model(true, true);
+        let model = init_model(true, true, ORAL);
         let subj = subject_from("i1c", &init_csv(1, &[], &occ_by_time), Some("OCC"));
         let theta = model.default_params.theta.clone();
         let kappas = [vec![-0.3], vec![0.4]];
@@ -948,7 +965,7 @@ mod tests {
     #[test]
     fn init_readout_before_a_reset_keeps_the_old_lay_down() {
         let subj = subject_from("i1d", &init_csv(4, &[], &occ_by_time), None);
-        let (with, without) = (init_model(true, false), init_model(false, false));
+        let (with, without) = (init_model(true, false, ORAL), init_model(false, false, ORAL));
         let theta = with.default_params.theta.clone();
         let none: [Vec<f64>; 0] = [];
         let rs = [
@@ -972,7 +989,9 @@ mod tests {
         eprintln!("init readouts at a reset vs closed form: worst abs {worst:e}");
         // Measured 1.1e-16.
         assert!(worst < 1e-14, "{worst:e}: {a:?} − {b:?}");
-        // The side matters: without the rule `Before(26)` would carry the new 0.5.
-        assert!(0.5 - want[2] > 0.4);
+        // The side matters: the amount `Before(26)` reads differs from the `After(26)` one by
+        // the decay over 26 h (without the provider's rule `Before(26)` would read the new
+        // lay-down at its origin, which the caller skips: 0).
+        assert!((a[3] - b[3]) - (a[2] - b[2]) > 0.4, "{a:?} − {b:?}");
     }
 }
