@@ -1368,6 +1368,10 @@ fn derived_output_page_quotes_the_example_file() {
     let start = after.find("```\n").expect("code block") + 4;
     let end = start + after[start..].find("\n```\n").expect("block end");
     assert_eq!(&after[start..end], file.trim_end_matches('\n'));
+    // The page's Rust call is the one `warfarin_derived_example_runs_on_its_documented_data`
+    // runs, bar the options (#3451 review row 1: it had two arguments, not four).
+    let call = "ferx_core::fit_from_files(\n    \"examples/warfarin_derived.ferx\",\n    Some(\"data/warfarin.csv\"),\n    None,";
+    assert!(page.contains(call), "page Rust call drifted from fit_from_files' signature");
 }
 
 /// `examples/warfarin_derived_pkpd.ferx` echoed a `WT` column in `[output]` that no
