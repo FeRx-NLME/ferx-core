@@ -7640,12 +7640,25 @@ fn note_derived_reads(e: &Expression, reads: &mut Vec<String>) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only (#3458): on this thread, `[derived]` closures evaluate through the
+    /// pre-#3458 per-call map (`tests::reference_derived_vars`), the oracle the
+    /// end-to-end bit-identity test compares the production path against.
+    pub(crate) static DERIVED_REFERENCE_MAP: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// Build a DerivedEvalFn closure from a parsed Expression.
 /// At evaluation time the closure assembles a `vars` map from the DerivedContext
 /// fields and calls the AST-walking `eval_expression`.
 fn build_derived_eval_fn(expr: Expression) -> DerivedEvalFn {
     let expr = std::sync::Arc::new(expr);
     Box::new(move |ctx: &DerivedContext<'_>| {
+        #[cfg(test)]
+        if DERIVED_REFERENCE_MAP.with(std::cell::Cell::get) {
+            return tests::reference_derived_eval(&expr, ctx);
+        }
         let vars = build_derived_vars(ctx);
         // A bare `TIME` parses to `Expression::Time`, resolved from the model-time
         // thread-local; set it to this row's event time so `[derived]` columns
@@ -7661,6 +7674,10 @@ fn build_derived_eval_fn(expr: Expression) -> DerivedEvalFn {
 fn build_derived_filter_fn(cond: Condition) -> DerivedFilterFn {
     let cond = std::sync::Arc::new(cond);
     Box::new(move |ctx: &DerivedContext<'_>| {
+        #[cfg(test)]
+        if DERIVED_REFERENCE_MAP.with(std::cell::Cell::get) {
+            return tests::reference_derived_filter(&cond, ctx);
+        }
         let vars = build_derived_vars(ctx);
         // Match `build_derived_eval_fn`: a `TIME`-keyed filter sees this row's
         // event time, not the 0.0 default (#610).
