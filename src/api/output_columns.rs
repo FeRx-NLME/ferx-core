@@ -298,11 +298,8 @@ pub(crate) fn compute_extra_output_columns(
         // Compartment states and names for [derived] expressions.
         // Empty slices are used for observations where states are not available
         // (IOV subjects, analytical TV-covariate subjects — see W_DERIVED_CMT_* warnings).
-        let model_cmt_names: &[String] = model
-            .ode_spec
-            .as_ref()
-            .map(|s| s.state_names.as_slice())
-            .unwrap_or_else(|| model.analytical_compartment_names());
+        // The same names the parser and `check_derived_names` resolve against (#3445).
+        let model_cmt_names: &[String] = model.derived_state_names();
         let per_obs_cmts: Vec<&[f64]> = (0..n_obs)
             .map(|j| sr.compartment_states.get(j).map(|v| v.as_slice()).unwrap_or(&[]))
             .collect();
