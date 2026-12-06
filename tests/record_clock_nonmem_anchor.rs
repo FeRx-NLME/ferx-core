@@ -57,6 +57,12 @@
 //!   NONMEM reads those rows as `MDV=1` records. Both twins match the `.tab` exactly (macOS
 //!   arm64). With those rows not records, a closed form is up to 2.03 off. NONMEM 7.5.1,
 //!   `.tab` at 17 significant figures.
+//! * `addl_trough` (#2369): an observation listed before an explicit dose at an implied
+//!   dose's time sees the implied dose and not the explicit one. The `addl_tie` model, five
+//!   cases (see the `.ctl`): that layout, its mirror, observations on both sides of the
+//!   explicit dose, the layout in a period whose `TIME` restarts, and X changing at the tie.
+//!   Before the fix ferx gave the observation both doses: 10.0 off at ID 1 `TIME 12`.
+//!   NONMEM 7.5.1, `.tab` at 17 significant figures.
 //!
 //! Tier 2: one `predict()` per anchor.
 
@@ -194,6 +200,13 @@ fn an_addl_implied_dose_runs_under_the_record_that_ends_its_interval_matches_non
     worst_pred_error("addl_tie", "addl_tie_ode", "addl_tie", pk_only);
 }
 
+#[test]
+fn an_implied_dose_at_a_trough_before_an_explicit_dose_matches_nonmem() {
+    // #2369: the observation listed before the explicit dose at 12 sees the implied dose only.
+    worst_pred_error("addl_trough", "addl_trough", "addl_trough", &[]);
+    worst_pred_error("addl_trough", "addl_trough_ode", "addl_trough", &[]);
+}
+
 #[cfg(feature = "survival")]
 #[test]
 fn an_endpoint_or_missing_dv_row_governs_an_addl_implied_dose_matches_nonmem() {
@@ -279,7 +292,7 @@ fn pred_tol(anchor: &str, twin: &str) -> f64 {
     match anchor {
         "evid2_clock" | "tied_evid2" | "tied_evid2_advan1" => PRED_TOL,
         "addl_tie" | "addl_f" | "addl_lag" | "addl_ftime" | "addl_lagt" | "addl_dx" | "addl_dt"
-        | "addl_endpoint" => PRED_TOL_17,
+        | "addl_endpoint" | "addl_trough" => PRED_TOL_17,
         other => panic!("{other}: no PRED bound; name its `.tab` precision in `pred_tol`"),
     }
 }

@@ -315,9 +315,13 @@ state for both orderings.
 Two cases are not yet covered
 ([#2568](https://github.com/FeRx-NLME/ferx-core/issues/2568)). A time-to-event,
 CTMM or other non-Gaussian record listed before a co-timed dose still sees that
-dose. In a tie that holds a dose both before and after an observation (including
-an `ADDL`-implied dose landing at the tie), the observation sees both doses,
-whereas NONMEM's sees only the first.
+dose. In a tie that holds an explicit dose both before and after an observation,
+the observation sees both doses, whereas NONMEM's sees only the first.
+
+An `ADDL`-implied dose landing at a tie is not a record, and it comes before every
+record at its time: an observation there sees it, and still does not see an
+explicit dose listed after the observation
+([#2369](https://github.com/FeRx-NLME/ferx-core/issues/2369)).
 
 ### NONMEM comparison
 

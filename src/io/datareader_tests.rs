@@ -961,6 +961,39 @@ fn test_dose_before_same_time_obs_stays_post_dose() {
     assert_eq!(subj.obs_times, vec![14.0]);
 }
 
+/// #2369: an `ADDL`-implied dose is no record, so an observation listed before an explicit
+/// dose at the implied dose's time is still a trough. The implied dose, which comes before
+/// every record at its time, moves with it. Listed after the explicit dose, nothing moves.
+#[test]
+fn an_implied_dose_does_not_stop_a_trough_before_an_explicit_dose() {
+    for (rows, obs_12, implied_12) in [
+        ("1,12,5.0,0,.,0,0\n1,12,.,1,100,0,0\n", 12.0_f64.next_down(), 12.0_f64.next_down()),
+        ("1,12,.,1,100,0,0\n1,12,5.0,0,.,0,0\n", 12.0, 12.0),
+    ] {
+        let csv = format!("ID,TIME,DV,EVID,AMT,ADDL,II\n1,0,.,1,100,1,12\n{rows}");
+        let f = write_csv(&csv);
+        let subj = &read_nonmem_csv(f.path(), None, None).unwrap().subjects[0];
+        assert_eq!(subj.obs_times, vec![obs_12]);
+        let times: Vec<(f64, bool)> =
+            subj.doses.iter().map(|d| (d.time, d.implied.is_some())).collect();
+        assert_eq!(times, vec![(0.0, false), (implied_12, true), (12.0, false)]);
+    }
+}
+
+/// #2369 in a period whose `TIME` restarts: the moved implied dose still reads its written
+/// `TIME` exactly, from its own `reset_period_times` row.
+#[test]
+fn a_moved_implied_dose_keeps_its_written_time_in_a_restarted_period() {
+    let csv = "ID,TIME,DV,EVID,AMT,ADDL,II\n1,0,.,4,100,0,0\n1,8,2.0,0,.,0,0\n\
+               1,0,.,4,100,1,12\n1,12,5.0,0,.,0,0\n1,12,.,1,100,0,0\n";
+    let f = write_csv(csv);
+    let subj = &read_nonmem_csv(f.path(), None, None).unwrap().subjects[0];
+    let implied = subj.doses.iter().find(|d| d.implied.is_some()).unwrap();
+    assert_eq!(implied.time, subj.doses.last().unwrap().time.next_down());
+    assert_eq!(subj.obs_times[1], implied.time);
+    assert_eq!(subj.param_time_at(implied.time), 12.0);
+}
+
 #[test]
 fn test_trough_after_a_co_timed_reset_moves_with_it() {
     // #2728: EVID=3, obs, dose at one TIME. NONMEM scores the observation on the reset
