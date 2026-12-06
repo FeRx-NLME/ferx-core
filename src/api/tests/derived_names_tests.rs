@@ -273,7 +273,7 @@ fn assert_only_cmt_class(m: &str) {
 /// wrong-case prefix gets the same text, never the wrong-case class, which would advise
 /// writing `__cmt_1`. Mutations: delete the branch (generic text); match the prefix
 /// case-sensitively (`__CMT_1` generic); skip the leading-zero strip
-/// (`compartments[03]`).
+/// (`compartments[03]`); `<= MAX` to `< MAX` (`__cmt_0255` reads "exceeds").
 #[test]
 fn g1_hand_written_compartment_read_names_compartments_i() {
     assert_eq!(
@@ -281,7 +281,11 @@ fn g1_hand_written_compartment_read_names_compartments_i() {
         "[derived] `X` reads `__cmt_03`, a compartment read written by hand: write \
          `compartments[3]`."
     );
-    for (read, want) in [("__cmt_00", "compartments[0]"), ("__CMT_1", "compartments[1]")] {
+    for (read, want) in [
+        ("__cmt_00", "compartments[0]"),
+        ("__CMT_1", "compartments[1]"),
+        ("__cmt_0255", "compartments[255]"),
+    ] {
         let m = refusal(&format!("X = {read}"));
         assert!(m.contains(HAND_WRITTEN) && m.ends_with(&format!("write `{want}`.")), "{m}");
         assert!(!m.contains("exceeds") && !m.contains(NO_INDEX), "{m}");
@@ -312,6 +316,8 @@ fn g2_index_past_the_bound_names_the_range() {
         assert!(!m.contains("write `compartments"), "{m}");
         assert_only_cmt_class(&m);
     }
+    let diags = check_derived_names(&model("X = __cmt_300"), &population([Some(70.0); 2]));
+    assert_eq!(diags[0].suggestion.as_deref(), Some("use an index from 0 to 255"));
 }
 
 /// No index at all: the text names no specific compartment (`__cmt_1x` is not index
@@ -332,4 +338,6 @@ fn g3_no_index_names_no_compartment() {
         assert!(!m.contains(HAND_WRITTEN), "{m}");
         assert_only_cmt_class(&m);
     }
+    let diags = check_derived_names(&model("X = __cmt_x"), &population([Some(70.0); 2]));
+    assert_eq!(diags[0].suggestion.as_deref(), Some("write `compartments[i]`"));
 }
