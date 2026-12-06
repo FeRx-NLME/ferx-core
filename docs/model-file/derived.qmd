@@ -46,9 +46,10 @@ A name matches as written, in all upper case or in all lower case (`WT` reads a
 `WT` or `wt` column, `Wt` reads neither). A name that resolves to none of the above
 is refused before the run, by `fit()`, `simulate()` and `ferx check`, with
 `E_DERIVED_UNKNOWN_NAME` naming the column and the name (#3445): an unknown or
-misspelt name, a wrong-case one, a record column of the data (`AMT`, `EVID`, …), or a
-data column a `[covariates]` block leaves undeclared (declare it there). Before, such
-a name read as 0.
+misspelt name, a wrong-case one, a header the [`[data]`](data.qmd) block renames
+(read only as its new name, so write that; #3452), or a data column that is not read
+as a covariate (declare it in `[covariates]`), a record column such as `AMT` or the
+`iov_column` included. Before, such a name read as 0.
 
 ## Operators and functions
 

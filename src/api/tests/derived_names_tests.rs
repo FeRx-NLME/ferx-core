@@ -10,8 +10,10 @@
 //! | a. unknown | `FOO` | not a parameter, …, data column; no suggestion |
 //! | b. near miss | `WTT` | (a) + did you mean `WT` |
 //! | c. wrong case | `Wt`, `Ipred` | matches only as written / UPPER / lower + did you mean |
-//! | d1. record column | `AMT` | record column; never `[covariates]` |
-//! | d2. unread column | `XCOV` | declare it in `[covariates]`; never record column |
+//! | d1. record column | `AMT` | declare it in `[covariates]` (#3452: that reads it) |
+//! | d2. unread column | `XCOV` | declare it in `[covariates]`; never "renames" |
+//! | e. `[data]` rename | `CONC` (`DV = CONC`), `DOSE`, `weight` | renamed to …: write the new name |
+//! | f. `iov_column` | `OCC` | declare it in `[covariates]` (#3452: that reads it) |
 //! | negatives | carried `WT`; `WT` on one subject only; no subjects | no refusal |
 
 use super::*;
@@ -19,8 +21,14 @@ use crate::parser::model_parser::parse_model_string;
 use crate::types::{DoseEvent, Population, Subject};
 
 fn model(derived: &str) -> CompiledModel {
+    model_with("", derived)
+}
+
+/// `model` with a `[data]` block whose body is `data` (its renames), when not empty.
+fn model_with(data: &str, derived: &str) -> CompiledModel {
+    let data = if data.is_empty() { String::new() } else { format!("[data]\n  {data}\n") };
     parse_model_string(&format!(
-        "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(40.0, 1.0, 500.0)\n  \
+        "{data}[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(40.0, 1.0, 500.0)\n  \
          omega ETA_CL ~ 0.09\n  sigma PROP ~ 0.02\n[individual_parameters]\n  \
          CL = TVCL * exp(ETA_CL)\n  V  = TVV\n[structural_model]\n  \
          pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP)\n\
@@ -45,14 +53,17 @@ fn subject(id: &str, wt: Option<f64>) -> Subject {
     s
 }
 
-/// Two subjects carrying `WT`, read from a file whose header also has `AMT` and an
-/// unread `XCOV`.
+/// Two subjects carrying `WT`, read from a file whose header also has `AMT`, an unread
+/// `XCOV` and an `OCC` occasion column. The headers are the ones the reader writes,
+/// after any `[data]` rename (`DV`, never `CONC`).
 fn population(wt: [Option<f64>; 2]) -> Population {
     Population {
         subjects: vec![subject("1", wt[0]), subject("2", wt[1])],
         covariate_names: vec!["WT".to_string()],
         dv_column: "DV".to_string(),
-        input_columns: ["ID", "TIME", "DV", "AMT", "CMT", "WT", "XCOV"].map(String::from).to_vec(),
+        input_columns: ["ID", "TIME", "DV", "AMT", "CMT", "WT", "XCOV", "OCC"]
+            .map(String::from)
+            .to_vec(),
         exclusions: None,
         warnings: Vec::new(),
     }
@@ -60,7 +71,13 @@ fn population(wt: [Option<f64>; 2]) -> Population {
 
 /// The one refusal of `derived` on the carried population; its message.
 fn refusal(derived: &str) -> String {
-    let diags = check_derived_names(&model(derived), &population([Some(70.0), Some(80.0)]));
+    refusal_with("", derived)
+}
+
+/// `refusal` of a model with the `[data]` body `data`.
+fn refusal_with(data: &str, derived: &str) -> String {
+    let diags =
+        check_derived_names(&model_with(data, derived), &population([Some(70.0), Some(80.0)]));
     assert_eq!(diags.len(), 1, "{derived}: {diags:?}");
     assert_eq!(diags[0].code, "E_DERIVED_UNKNOWN_NAME");
     assert_eq!(diags[0].block.as_deref(), Some("derived"));
@@ -68,6 +85,7 @@ fn refusal(derived: &str) -> String {
 }
 
 const UNKNOWN: &str = "which is not an individual parameter, compartment, built-in";
+const DECLARE: &str = "a column of the data that was not read as a covariate: declare";
 const WRONG_CASE: &str = "a name matches only as written, in all upper case or in all lower case";
 
 #[test]
@@ -76,6 +94,7 @@ fn a_unknown_name_names_the_column_and_the_name() {
     assert!(m.starts_with("[derived] `F2` reads `FOO`"), "{m}");
     assert!(m.contains(UNKNOWN) && m.contains("every row would read 0"), "{m}");
     assert!(!m.contains("Did you mean") && !m.contains("column of the data"), "{m}");
+    assert!(!m.contains("renames"), "{m}");
     // A one-letter name is one edit from every one-letter name (`V`): no suggestion.
     let m = refusal("X = Q");
     assert!(m.contains(UNKNOWN) && !m.contains("Did you mean"), "{m}");
@@ -109,18 +128,70 @@ fn c_wrong_case_of_an_earlier_column_only() {
     assert!(m.contains(UNKNOWN) && !m.contains("Did you mean"), "{m}");
 }
 
+/// Declaring a record column reads it (#3452, measured: `[covariates] AMT continuous`
+/// gave `X = 100` on all 220 observation rows of `warfarin_iov.csv`, whose doses are
+/// all 100), so it gets the `[covariates]` advice, where #3445 said
+/// `[derived]` could not read it. Mutation: restore the record-column branch.
 #[test]
-fn d1_record_column_is_not_readable() {
+fn d1_record_column_is_declared_in_covariates() {
     let m = refusal("X = AMT");
-    assert!(m.contains("a record column of the data") && m.contains("`AMT`"), "{m}");
-    assert!(!m.contains("[covariates]") && !m.contains(UNKNOWN), "{m}");
+    assert!(m.contains(&format!("{DECLARE} `AMT` in `[covariates]`")), "{m}");
+    assert!(!m.contains("cannot read") && !m.contains("renames") && !m.contains(UNKNOWN), "{m}");
 }
 
 #[test]
 fn d2_unread_column_is_declared_in_covariates() {
     let m = refusal("X = XCOV");
-    assert!(m.contains("not read as a covariate: declare `XCOV` in `[covariates]`"), "{m}");
-    assert!(!m.contains("record column") && !m.contains(UNKNOWN), "{m}");
+    assert!(m.contains(&format!("{DECLARE} `XCOV` in `[covariates]`")), "{m}");
+    assert!(!m.contains("renames") && !m.contains(UNKNOWN), "{m}");
+}
+
+/// A header `[data]` renames is read under its new name only, so declaring the old
+/// one finds nothing (#3452, measured: `E_MISSING_COVARIATE`). Before, `CONC` under
+/// `DV = CONC` got "not … data column", which is false. Both spellings: the reader
+/// matches a rename's header case-insensitively. Mutations: drop the parser's
+/// `data_renames` assignment, drop the branch, match the header with `==`, or swap
+/// the pair in the message.
+#[test]
+fn e1_role_rename_tells_the_new_name() {
+    for read in ["CONC", "conc"] {
+        let m = refusal_with("DV = CONC", &format!("X = {read}"));
+        assert!(m.starts_with(&format!("[derived] `X` reads `{read}`")), "{m}");
+        assert!(m.contains("which `[data]` renames to `DV`") && m.ends_with("write `DV`."), "{m}");
+        assert!(!m.contains("[covariates]") && !m.contains(UNKNOWN), "{m}");
+    }
+    let diags =
+        check_derived_names(&model_with("DV = CONC", "X = CONC"), &population([Some(70.0); 2]));
+    let want = "write `DV` (`[data]` renames `CONC` to it)";
+    assert_eq!(diags[0].suggestion.as_deref(), Some(want), "{diags:?}");
+}
+
+/// Another role, one that is not a `[derived]` built-in (`TAFD` is one, so it never
+/// reaches the check): the message names that rename's new name, not `DV`. `AMT` then
+/// needs declaring, which the next check says (class d1).
+#[test]
+fn e2_rename_of_another_role() {
+    let m = refusal_with("AMT = DOSE", "X = DOSE");
+    assert!(m.contains("which `[data]` renames to `AMT`") && !m.contains("`DV`"), "{m}");
+}
+
+/// `[data]` renames any column, not only a role (`docs/model-file/data.qmd`): the same
+/// class. Mutation: restrict the branch to renames onto a record column.
+#[test]
+fn e3_non_role_rename() {
+    let m = refusal_with("WT = weight", "X = weight");
+    assert!(m.contains("which `[data]` renames to `WT`") && m.ends_with("write `WT`."), "{m}");
+}
+
+/// The `iov_column` keeps the `[covariates]` advice: declaring it reads it (#3452,
+/// measured: `[covariates] OCC categorical` with `iov_column = OCC` passes `ferx check`).
+/// No IOV-specific code exists to mutate; this pins the measured behaviour against the
+/// record-column text #3452 first proposed for it.
+#[test]
+fn f_iov_column_is_declared_in_covariates() {
+    let m = refusal("X = OCC");
+    assert!(m.contains(&format!("{DECLARE} `OCC` in `[covariates]`")), "{m}");
+    assert!(!m.contains("cannot read") && !m.contains("renames"), "{m}");
 }
 
 #[test]

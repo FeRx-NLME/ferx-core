@@ -167,10 +167,12 @@ pub(crate) fn check_derived_names(
 }
 
 /// The `E_DERIVED_UNKNOWN_NAME` of `check_derived_names` for `column` reading `name`.
-/// Four input classes, decided in this order: a wrong-case spelling of a name that
-/// exists (it resolves only verbatim, all upper or all lower case); a header of the
-/// data the reader did not keep as a covariate, a record column or another one; a
-/// near miss (edit distance ≤ 2); none of these.
+/// Five input classes, decided in this order: a wrong-case spelling of a name that
+/// exists (it resolves only verbatim, all upper or all lower case); a header the
+/// `[data]` block renames, read under its new name only (#3452); a header of the data
+/// the reader did not keep as a covariate, which declaring it makes readable, a record
+/// column or the `iov_column` included (#3452); a near miss (edit distance ≤ 2); none
+/// of these.
 fn derived_unknown_name(
     model: &CompiledModel, population: &Population, keys: &std::collections::BTreeSet<&str>,
     column: &str, name: &str,
@@ -196,25 +198,31 @@ fn derived_unknown_name(
             ),
             format!("write `{k}`"),
         )
+    } else if let Some((new, header)) = model
+        .indiv_param_partials
+        .data_renames
+        .iter()
+        .find(|(_, header)| header.eq_ignore_ascii_case(name))
+    {
+        // The reader matches a rename's header case-insensitively and keeps the
+        // column under its new name only, so declaring the old header finds nothing.
+        (
+            format!(
+                "{head}, which `[data]` renames to `{new}`: the column is read as `{new}` \
+                 only, so write `{new}`."
+            ),
+            format!("write `{new}` (`[data]` renames `{header}` to it)"),
+        )
     } else if let Some(h) = population.input_columns.iter().find(|h| h.eq_ignore_ascii_case(name)) {
-        if crate::io::datareader::RECORD_COLUMNS.iter().any(|r| r.eq_ignore_ascii_case(h)) {
-            (
-                format!(
-                    "{head}, a record column of the data: the reader keeps `{h}` in the dose \
-                     and observation records, not as a covariate, so `[derived]` cannot read it."
-                ),
-                format!("remove `{name}` from `{column}`"),
-            )
-        } else {
-            (
-                format!(
-                    "{head}, a column of the data that was not read as a covariate: declare \
-                     `{h}` in `[covariates]` (or, reading the data without the model, add it \
-                     to `covariate_columns`)."
-                ),
-                format!("declare `{h}` in `[covariates]`"),
-            )
-        }
+        // A record column or the `iov_column` too: declaring one makes it a covariate.
+        (
+            format!(
+                "{head}, a column of the data that was not read as a covariate: declare \
+                 `{h}` in `[covariates]` (or, reading the data without the model, add it \
+                 to `covariate_columns`)."
+            ),
+            format!("declare `{h}` in `[covariates]`"),
+        )
     } else {
         let lower = name.to_lowercase();
         let near = candidates
