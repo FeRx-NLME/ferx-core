@@ -3348,13 +3348,18 @@ fn parse_subject(
     // first record, and moved alone the observation would read the pre-reset state
     // (#2728 fixture: OFV 1007 vs NONMEM 38.8). The reset keeps its written `TIME`
     // for `$PK` (`reset_period_times`).
+    //
+    // An `ADDL`-implied dose is no record (#2369): it never makes an observation a
+    // non-trough, since its `sorted_dose_rec` is its parent's row. It comes before
+    // every record at its time, so it moves with the trough and stays seen.
     let mut moved_reset_ties: Vec<f64> = Vec::new();
+    let mut moved_ties: Vec<f64> = Vec::new();
     for j in 0..obs_times.len() {
         let t = obs_times[j];
         let mut later = false;
         let mut earlier = false;
         for d in 0..sorted_doses.len() {
-            if sorted_doses[d].time == t {
+            if sorted_doses[d].time == t && !sorted_implied[d] {
                 if sorted_dose_rec[d] > obs_rec[j] {
                     later = true;
                 } else if sorted_dose_rec[d] < obs_rec[j] {
@@ -3364,9 +3369,15 @@ fn parse_subject(
         }
         if later && !earlier {
             obs_times[j] = t.next_down();
+            moved_ties.push(t);
             if reset_times.contains(&t) && !moved_reset_ties.contains(&t) {
                 moved_reset_ties.push(t);
             }
+        }
+    }
+    for (d, _) in sorted_doses.iter_mut().zip(&sorted_implied).filter(|(_, &i)| i) {
+        if moved_ties.contains(&d.time) {
+            d.time = d.time.next_down();
         }
     }
     // Both the reset's new engine time and the tie's need a `reset_period_times` row,
