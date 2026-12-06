@@ -1240,20 +1240,27 @@ fn derived_cmt_restricts_rows_to_that_compartment() {
 }
 
 /// #3457: a grid point of a `cmt = N` column reads `CMT` as `N`, on the dense aggregate and on
-/// the grid integral alike. A `CMT == 2` filter keeps every grid point (bit-identical to no
-/// filter; before the fix it dropped them all, giving NaN), and a value reading `CMT` doubles
-/// the column exactly (scaling by 2 is exact in binary). A grid column with no `cmt=` keeps
-/// `CMT` NaN, so its `CMT == 1` filter drops every point.
+/// the grid integral alike, for `N` = 1 and 2 (two values, so a constant cannot pass). A
+/// `CMT == N` filter keeps every grid point (bit-identical to no filter; before the fix it
+/// dropped them all, giving NaN), and a value reading `CMT` scales the column by `N` exactly
+/// (scaling by 1 or 2 is exact in binary). A grid column with no `cmt=` keeps `CMT` NaN, so its
+/// `CMT == 1` filter drops every point.
 #[test]
 fn dense_grid_point_reads_cmt_from_the_columns_cmt_n() {
-    let model = dense::metabolite_model(
-        "  MAX2 = max(IPRED, step=0.1, cmt=2)
-           MAX2F = max(IPRED, CMT == 2, step=0.1, cmt=2)
-           MAX2V = max(IPRED * CMT, step=0.1, cmt=2)
-           AUC2 = integral(IPRED, from=0, to=24, cmt=2)
-           AUC2F = integral(IPRED, CMT == 2, from=0, to=24, cmt=2)
-           AUC2V = integral(IPRED * CMT, from=0, to=24, cmt=2)",
-    );
+    let derived: String = [1, 2]
+        .iter()
+        .map(|n| {
+            format!(
+                "  MAX{n} = max(IPRED, step=0.1, cmt={n})\n  \
+                 MAX{n}F = max(IPRED, CMT == {n}, step=0.1, cmt={n})\n  \
+                 MAX{n}V = max(IPRED * CMT, step=0.1, cmt={n})\n  \
+                 AUC{n} = integral(IPRED, from=0, to=24, cmt={n})\n  \
+                 AUC{n}F = integral(IPRED, CMT == {n}, from=0, to=24, cmt={n})\n  \
+                 AUC{n}V = integral(IPRED * CMT, from=0, to=24, cmt={n})\n"
+            )
+        })
+        .collect();
+    let model = dense::metabolite_model(&derived);
     let res = dense::fit_on("t3457", &model, &dense::two_cmt_csv(), None);
     assert!(
         !res.warnings.iter().any(|w| w.contains("W_DERIVED_DENSE_UNSUPPORTED")),
@@ -1261,21 +1268,24 @@ fn dense_grid_point_reads_cmt_from_the_columns_cmt_n() {
         res.warnings
     );
     for sr in &res.subjects {
-        for (base, filtered, valued) in [("MAX2", "MAX2F", "MAX2V"), ("AUC2", "AUC2F", "AUC2V")] {
-            let b = dense::col(sr, base)[0];
-            assert!(b.is_finite() && b > 0.0, "{base} = {b}");
-            assert_eq!(dense::col(sr, filtered)[0].to_bits(), b.to_bits(), "{filtered}");
-            assert_eq!(dense::col(sr, valued)[0].to_bits(), (2.0 * b).to_bits(), "{valued}");
+        for n in [1u32, 2] {
+            for kind in ["MAX", "AUC"] {
+                let (base, filtered, valued) =
+                    (format!("{kind}{n}"), format!("{kind}{n}F"), format!("{kind}{n}V"));
+                let b = dense::col(sr, &base)[0];
+                assert!(b.is_finite() && b > 0.0, "{base} = {b}");
+                assert_eq!(dense::col(sr, &filtered)[0].to_bits(), b.to_bits(), "{filtered}");
+                let scaled = f64::from(n) * b;
+                assert_eq!(dense::col(sr, &valued)[0].to_bits(), scaled.to_bits(), "{valued}");
+            }
         }
     }
     // No `cmt=` (single-compartment subjects, so the grid is supported): `CMT` stays NaN.
     let model = dense::oral_model(
         "TVCL * exp(ETA_CL)",
         false,
-        "  MAX = max(IPRED, step=0.1)
-  MAXF = max(IPRED, CMT == 1, step=0.1)
-           AUC = integral(IPRED, from=0, to=24)
-  AUCF = integral(IPRED, CMT == 1, from=0, to=24)",
+        "  MAX = max(IPRED, step=0.1)\n  MAXF = max(IPRED, CMT == 1, step=0.1)\n  \
+         AUC = integral(IPRED, from=0, to=24)\n  AUCF = integral(IPRED, CMT == 1, from=0, to=24)",
     );
     let res = dense::fit_on("t3457n", &model, &dense::sparse_csv(None), None);
     for sr in &res.subjects {
