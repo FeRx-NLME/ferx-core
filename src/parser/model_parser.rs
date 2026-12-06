@@ -8035,8 +8035,8 @@ fn matching_token_paren(tokens: &[Token], open: usize) -> Option<usize> {
 }
 
 /// The first aggregate or `at()` call ([`DERIVED_WHOLE_RHS_FUNCTIONS`]) anywhere in a
-/// `[derived]` right-hand side but its first token, skipping the numeric `min(a, b)` /
-/// `max(a, b)` ([`is_numeric_min_max`]). Such a call is nested in a larger expression, which
+/// `[derived]` right-hand side but its first token, skipping a `min`/`max` call without the
+/// aggregate's shape (the numeric function, #1030). Such a call is nested in a larger expression, which
 /// the shared expression parser would misreport (#3423).
 fn nested_whole_rhs_function(tokens: &[Token]) -> Option<String> {
     (1..tokens.len()).find_map(|i| {
@@ -8048,8 +8048,16 @@ fn nested_whole_rhs_function(tokens: &[Token]) -> Option<String> {
             return None;
         }
         if matches!(f.as_str(), "max" | "min") {
+            // Only the aggregate's shape is flagged: one argument, or a row filter or keyword
+            // after the first. Any other argument count is the numeric function's, and the
+            // shared parser's "exactly two arguments" is the right message for it.
             let close = matching_token_paren(tokens, i + 1)?;
-            if is_numeric_min_max(&split_top_level_commas(&tokens[i + 2..close])) {
+            let args = split_top_level_commas(&tokens[i + 2..close]);
+            let aggregate = args.len() == 1
+                || args[1..]
+                    .iter()
+                    .any(|a| tokens_contain_comparison(a) || is_keyword_arg_tokens(a));
+            if !aggregate {
                 return None;
             }
         }

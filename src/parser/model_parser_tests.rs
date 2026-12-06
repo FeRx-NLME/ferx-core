@@ -19255,6 +19255,14 @@ fn parse_derived_nested_aggregate_must_be_the_whole_rhs() {
             assert_eq!(err.replace("`X`", ""), trailing.replace("`X`", ""), "`{line}`");
         }
     }
+    // A nested numeric call with the wrong argument count keeps the shared parser's message
+    // (#3463 review row 4):
+    // three plain arguments are not the aggregate's shape.
+    for line in ["X = 2 * max(CL, V, 3)", "X = 2 * min(CL, V, 3)"] {
+        let err = err_of(line);
+        assert!(err.contains("takes 2 arguments, but a third `,` was found"), "`{line}`: {err}");
+        assert!(!err.contains("is an aggregate over the subject's rows"), "`{line}`: {err}");
+    }
     for ok in ["X = 2 * max(IPRED, 0.5)", "X = 2 * min(CL, 3)", "X = 1 + max(min(CL, 3), V)"] {
         let p = parse_full_model(&minimal_model_with_derived(ok))
             .unwrap_or_else(|e| panic!("`{ok}` must parse: {e}"));
