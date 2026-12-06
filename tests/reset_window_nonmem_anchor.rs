@@ -144,8 +144,8 @@ fn assert_matches(label: &str, table: &str, got: &[(String, f64, f64)], bound: f
             skipped.insert(id.clone());
             continue;
         }
-        assert!(g.is_finite() && w.is_finite(), "{label}: ID {id} t={t} non-finite ({g}, {w})");
         let err = (g - w).abs() / (1.0 + w.abs());
+        assert!(err.is_finite(), "{label}: ID {id} t={t} non-finite ({g}, {w})");
         if !(err < bound) {
             bad.push(format!("ID {id} t={t}: ferx {g} vs NONMEM {w} (err {err:.3e})"));
         }
@@ -227,8 +227,9 @@ fn the_nonmem_table_reads_the_running_dose_as_cut() {
     for (a, b, t0) in [("1", "2", 18.0), ("12", "13", 10.0)] {
         let (x, y) = (from(a, t0), from(b, t0));
         assert!(!x.is_empty() && x.len() == y.len(), "IDs {a}/{b}");
-        assert!(x.iter().chain(&y).all(|v| v.is_finite()), "IDs {a}/{b} finite");
-        let gap = x.iter().zip(&y).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max);
+        let gaps: Vec<f64> = x.iter().zip(&y).map(|(p, q)| (p - q).abs()).collect();
+        assert!(gaps.iter().all(|e| e.is_finite()), "IDs {a}/{b} finite: {x:?} {y:?}");
+        let gap = gaps.iter().copied().fold(0.0, f64::max);
         assert!(gap < 1e-12, "IDs {a}/{b} must agree from the reset at {t0} on (gap {gap:e})");
     }
     let (cut, live) = (from("1", 19.0), from("3", 19.0));
