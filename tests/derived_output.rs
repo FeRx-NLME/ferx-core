@@ -1578,7 +1578,9 @@ fn at_tad_snaps_onto_the_next_arrival_under_a_lag_and_addl() {
     let ii = 7.3;
     let addl = |k: u32| 0.0 + (k as f64) * ii;
     assert!(straddles(135.0, addl(18), ii, addl(19)));
-    let model = at_iv_model("  CTR = at(IPRED, tad = 7.3)", None);
+    // A2d: a typed `time = 94.9` sits an ULP past the dose `13 · 7.3`, so it snaps too.
+    assert!(addl(13) < 94.9 && 94.9 - addl(13) < 1e-12);
+    let model = at_iv_model("  CTR = at(IPRED, tad = 7.3)\n  C949 = at(IPRED, time = 94.9)", None);
     let csv = "ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,II,ADDL\n1,0,.,1,100,1,0,1,7.3,25\n\
                1,3,1.5,0,.,1,0,0,0,0\n1,135,1.2,0,.,1,0,0,0,0\n";
     let res = dense::fit_on("at_a2b", &model, csv, None);
@@ -1592,6 +1594,13 @@ fn at_tad_snaps_onto_the_next_arrival_under_a_lag_and_addl() {
         let gap = ((ctr[row] - want) / want).abs();
         eprintln!("A2b row at {t}: CTR {} vs trough {want} (|rel| {gap:e})", ctr[row]);
         assert!(gap < 1e-12, "A2b row at {t}: CTR {} vs trough {want}", ctr[row]);
+    }
+    // A2d: the trough before dose 13, read at its arrival; unsnapped, its peak.
+    let want = bolus_train(&doses, 100.0 / v, k, addl(13), true);
+    for (row, c) in dense::col(sr, "C949").iter().enumerate() {
+        let gap = ((c - want) / want).abs();
+        eprintln!("A2d row {row}: C949 {c} vs trough {want} (|rel| {gap:e})");
+        assert!(gap < 1e-12, "A2d row {row}: C949 {c} vs trough {want}");
     }
 }
 
@@ -1625,6 +1634,8 @@ fn at_time_is_per_session_on_the_raw_clock() {
   C12 = at(IPRED, time = 12)
   C0 = at(IPRED, time = 0)
   CT = at(IPRED, tad = 10)
+  TT = at(TIME, tad = 10)
+  TD = at(TAD, tad = 10)
 
 [output]
   CL V
@@ -1691,6 +1702,11 @@ fn at_time_is_per_session_on_the_raw_clock() {
                 worst = worst.max(g12).max(gt);
                 assert!(g12 < 1e-9 && gt < 1e-9, "{tag} row {row}: C12 {c12}, CT {ct}");
                 assert!(z.is_nan(), "{tag} row {row}: C0 at the reset instant is {z}");
+                // The context inside `at()`: `TIME` on the raw (session) clock, not the
+                // reader's shifted one, and `TAD` of the readout point.
+                let (tt, td) = (dense::col(sr, "TT")[row], dense::col(sr, "TD")[row]);
+                assert!((tt - 10.0).abs() < 1e-12, "{tag} row {row}: TT {tt}");
+                assert!((td - 10.0).abs() < 1e-12, "{tag} row {row}: TD {td}");
             }
         }
         eprintln!("A4 {tag} worst |rel| vs closed form: {worst:e}");

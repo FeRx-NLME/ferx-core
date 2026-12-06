@@ -129,10 +129,10 @@ fn grid_context<'a>(
     }
 }
 
-/// The time `at(…, tad = X)` reads (#3423): `referent + x`, snapped onto a dose arrival or a
-/// reset within [`crate::dosing::TAD_EPS`]. A referent plus a dosing interval misses the next
-/// arrival by an ULP (an `ADDL` dose is `t0 + k·II`, a lagged one `t + lag`), and a left-limit
-/// readout one ULP past a bolus reads its peak.
+/// The time an `at()` target reads (#3423), snapped onto a dose arrival or a reset within
+/// [`crate::dosing::TAD_EPS`]. A referent plus a dosing interval, or a typed `time = T`, can
+/// miss an arrival by an ULP (an `ADDL` dose is `t0 + k·II`, a lagged one `t + lag`), and a
+/// left-limit readout one ULP past a bolus reads its peak.
 fn snap_onto(target: f64, events: &[f64]) -> f64 {
     events.iter().copied().find(|e| (target - e).abs() <= crate::dosing::TAD_EPS).unwrap_or(target)
 }
@@ -692,36 +692,30 @@ pub(crate) fn compute_extra_output_columns(
                         let end = subject.reset_times.get(s).copied().unwrap_or(f64::INFINITY);
                         t > start && t <= end
                     };
+                    // A jump happens only at a dose's arrival or a reset. Both targets snap
+                    // onto one: an `ADDL` arrival `t0 + k·II` can sit an ULP below the typed
+                    // `time = T`, and `T + session_shift` can miss a shifted dose the same way.
+                    let events: Vec<f64> = subject
+                        .doses
+                        .iter()
+                        .enumerate()
+                        .map(|(d, dose)| dose.time + dose_lagtimes.get(d).copied().unwrap_or(0.0))
+                        .chain(subject.reset_times.iter().copied())
+                        .collect();
                     // Each row's readout `(time, session)` on the internal clock, if any.
-                    let row_target: Vec<Option<(f64, usize)>> = match *target {
-                        crate::types::AtTarget::Time(t_raw) => (0..n_obs)
-                            .map(|j| {
-                                let s = obs_session[j];
-                                let t = t_raw + session_shift[s];
-                                in_session(s, t).then_some((t, s))
-                            })
-                            .collect(),
-                        crate::types::AtTarget::Tad(x) => {
-                            // A jump happens only at a dose's arrival or a reset.
-                            let events: Vec<f64> = subject
-                                .doses
-                                .iter()
-                                .enumerate()
-                                .map(|(d, dose)| {
-                                    dose.time + dose_lagtimes.get(d).copied().unwrap_or(0.0)
-                                })
-                                .chain(subject.reset_times.iter().copied())
-                                .collect();
-                            (0..n_obs)
-                                .map(|j| {
-                                    let s = obs_session[j];
-                                    let referent = subject.obs_times[j] - per_obs_tad[j];
-                                    let t = snap_onto(referent + x, &events);
-                                    (t.is_finite() && in_session(s, t)).then_some((t, s))
-                                })
-                                .collect()
-                        }
-                    };
+                    let row_target: Vec<Option<(f64, usize)>> = (0..n_obs)
+                        .map(|j| {
+                            let s = obs_session[j];
+                            let t = match *target {
+                                crate::types::AtTarget::Time(t_raw) => t_raw + session_shift[s],
+                                crate::types::AtTarget::Tad(x) => {
+                                    subject.obs_times[j] - per_obs_tad[j] + x
+                                }
+                            };
+                            let t = snap_onto(t, &events);
+                            in_session(s, t).then_some((t, s))
+                        })
+                        .collect();
                     let mut points: Vec<(f64, usize)> =
                         row_target.iter().flatten().copied().collect();
                     points.sort_by(|a, b| a.0.total_cmp(&b.0));
