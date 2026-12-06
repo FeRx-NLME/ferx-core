@@ -1518,8 +1518,9 @@ pub(crate) fn compute_kappa_shrinkage_by_occ(
 
 /// ETA shrinkage: `1 - sqrt(mean(eta_hat_k^2)) / sqrt(omega_kk)` for each random effect k.
 ///
-/// Uses the uncentered second moment with `n` divisor (NONMEM / PsN / Monolix
-/// convention), reflecting the population assumption that `E[eta_k] = 0`. This
+/// Uses the uncentered second moment with `n` divisor (NONMEM 7.6.0's `ETASHRINKSD`;
+/// 7.5.1 centres on the sample mean, #2622), reflecting the population assumption that
+/// `E[eta_k] = 0`. This
 /// differs from the centered, unbiased sample variance (n-1 divisor) — for small
 /// `n` the unbiased form inflates SD by sqrt(n/(n-1)) and routinely produces
 /// spurious negative shrinkage even on well-fit models.
