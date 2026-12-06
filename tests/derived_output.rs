@@ -1322,3 +1322,50 @@ fn dense_aggregate_on_dv_stays_on_the_rows_and_all_nan_is_nan() {
         assert!(dense::col(sr, "CMTMIN").iter().all(|x| x.is_nan()), "subject {si}");
     }
 }
+
+// ── The documented example: docs/examples/derived-output.qmd ─────────────────
+
+/// The page's run, `fit_from_files("examples/warfarin_derived.ferx", "data/warfarin.csv")`,
+/// fits and fills every documented derived and output column with finite values.
+/// The example used to read a `WT` column that `data/warfarin.csv` does not carry,
+/// so the documented run was refused before the fit (`E_OUTPUT_UNKNOWN_COLUMN`).
+/// Two outer iterations: the columns, not the estimates, are under test.
+#[test]
+fn warfarin_derived_example_runs_on_its_documented_data() {
+    let mut opts = FitOptions::default();
+    opts.verbose = false;
+    opts.outer_maxiter = 2;
+    opts.run_covariance_step = false;
+    let fit = ferx_core::fit_from_files(
+        "examples/warfarin_derived.ferx",
+        Some("data/warfarin.csv"),
+        None,
+        Some(opts),
+    )
+    .expect("the documented run fits");
+    let names =
+        ["KE", "T_HALF", "CMAX", "TMAX", "CTROUGH", "AUC_0_120", "AUC_DV_120", "CL", "V", "KA"];
+    for sr in &fit.subjects {
+        for name in names {
+            let (_, col) = sr
+                .extra_columns
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap_or_else(|| panic!("subject {}: no column `{name}`", sr.id));
+            assert!(!col.is_empty(), "subject {}: `{name}` is empty", sr.id);
+            assert!(col.iter().all(|v| v.is_finite()), "subject {}: `{name}` = {col:?}", sr.id);
+        }
+    }
+}
+
+/// The page quotes the example file as "the contents of" it, so the quoted block
+/// must be the file, byte for byte (it had drifted to a different model).
+#[test]
+fn derived_output_page_quotes_the_example_file() {
+    let page = std::fs::read_to_string("docs/examples/derived-output.qmd").unwrap();
+    let file = std::fs::read_to_string("examples/warfarin_derived.ferx").unwrap();
+    let after = &page[page.find("## Model file").expect("section")..];
+    let start = after.find("```\n").expect("code block") + 4;
+    let end = start + after[start..].find("\n```\n").expect("block end");
+    assert_eq!(&after[start..end], file.trim_end_matches('\n'));
+}
