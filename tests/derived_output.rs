@@ -1970,7 +1970,7 @@ fn parent_metabolite_population(tag: &str) -> Population {
 
 /// `if (CMT == 2) IPRED else 0` is `IPRED` on the metabolite rows and 0 on the parent
 /// rows (#3445). Measured at `93b7cf44f` before the fix: 0 on every row. Mutation: drop
-/// the `CMT` bind in `build_derived_vars` → the CMT=2 rows are 0.
+/// the `CMT` built-in in `derived_lookup` → the CMT=2 rows are 0.
 #[test]
 fn derived_cmt_selects_the_metabolite_rows() {
     let parsed =
@@ -2071,8 +2071,8 @@ fn hand_written_cmt_name_is_refused_on_warfarin_data() {
 /// `bc56235d3`). Now `Y` equals, bit for bit, the twin whose extra column is `WT`
 /// (both `[8.151561010526606, 2.9338959005525638]` on macOS, FOCE). `C` reads the extra column by its own spelling: 999 in
 /// both twins, so the column reaches `[derived]` and the twin is not vacuous.
-/// Mutation: seed the `__cmt_` keys before the `insert_ci` loops in
-/// `build_derived_vars` → `Y` is `[999, 999]`.
+/// Mutation: move the `derived_cmt_index` check in `derived_lookup` back after the named
+/// sources → `Y` is `[999, 999]`.
 #[test]
 fn compartments_read_ignores_a_data_column_spelt_cmt() {
     let run = |col: &str| {

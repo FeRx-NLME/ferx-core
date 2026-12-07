@@ -210,10 +210,17 @@ pub(crate) const ERR_COV_MISSING_COLUMNS: &str =
 /// Leading text of the "declared covariate value is not numeric" error.
 pub(crate) const ERR_COV_NON_NUMERIC: &str = "[covariates]: non-numeric value";
 
-/// Wall-clock gap between reset-delimited occasion segments when a subject's TIME
-/// restarts. The reset zeros every compartment, so the magnitude is numerically
-/// irrelevant; it only keeps the occasions from colliding on the sorted timeline.
+/// Wall-clock gap between reset-delimited occasion segments when an EVID=3/4 reset's
+/// TIME is at or before an earlier record's (a restart, or a tie). The reset zeros every
+/// compartment, so the magnitude is numerically irrelevant; it only keeps the occasions
+/// from colliding on the sorted timeline.
 const RESET_SEGMENT_GAP: f64 = 1.0;
+
+/// Keep the elements of `v` whose entry in the parallel `keep` is true.
+fn retain_by<T>(v: &mut Vec<T>, keep: &[bool]) {
+    let mut k = keep.iter();
+    v.retain(|_| *k.next().expect("`keep` is parallel to `v`"));
+}
 
 /// True when a CSV cell represents a missing value (blank / `.` / `NA` / `NaN`).
 /// NONMEM convention uses `.` for missing.
@@ -2402,15 +2409,20 @@ fn parse_subject(
     // Compartment on/off rows (#2732), in file order.
     let mut cmt_toggles: Vec<crate::types::CmtToggle> = Vec::new();
 
-    // Reset-delimited occasion segmentation. An EVID=3/4 reset whose TIME restarts
-    // at/below the running timeline begins a fresh occasion; sorting by absolute
-    // time would interleave such occasions and double the dose. Each restarting
-    // segment is shifted past the previous one onto one monotonic timeline. The
-    // reset zeros every compartment, so predictions equal integrating each occasion
-    // separately while keeping one set of random effects (NONMEM's EVID=4).
-    // `time_offset` is the running shift; `max_eff_time` the latest shifted time.
+    // Reset-delimited occasion segmentation. An EVID=3/4 reset whose TIME is at or
+    // before the latest earlier record (a restarting clock, or a tie with a record)
+    // begins a fresh occasion; sorting by absolute time would interleave such
+    // occasions and double the dose. Each such segment is shifted past the previous
+    // one, its running infusions and `ADDL` doses included, onto one monotonic
+    // timeline. A reset inside a running infusion or `ADDL` train, after every earlier
+    // record, stays at its written time, as in NONMEM (#1609). The reset zeros every
+    // compartment, so predictions equal integrating each occasion separately while
+    // keeping one set of random effects (NONMEM's EVID=4). `time_offset` is the
+    // running shift; `max_eff_time` the latest shifted time, dose ends included.
     let mut time_offset = 0.0f64;
     let mut max_eff_time = f64::NEG_INFINITY;
+    // The latest shifted *record* time (no dose ends): whether a reset moves (#1609).
+    let mut max_rec_time = f64::NEG_INFINITY;
     // `(engine time, TIME as written)` of every dose and reset row once `time_offset`
     // is non-zero: `Subject::reset_period_times` (#1969).
     let mut reset_period_times: Vec<(f64, f64)> = Vec::new();
@@ -2637,13 +2649,35 @@ fn parse_subject(
         // uses the shifted monotonic `time`.
         let raw_time = time;
 
-        // Occasion segmentation (see `time_offset`): a reset at or before the
-        // running timeline starts a new segment shifted past the latest event.
-        if (evid == 3 || evid == 4) && time + time_offset <= max_eff_time {
+        // Occasion segmentation (see `time_offset`): a reset at or before the latest
+        // earlier record starts a new segment, shifted past the latest event.
+        if (evid == 3 || evid == 4) && time + time_offset <= max_rec_time {
             time_offset = max_eff_time + RESET_SEGMENT_GAP - time;
         }
         let time = time + time_offset;
         if time > max_eff_time {
+            max_eff_time = time;
+        }
+        if time > max_rec_time {
+            max_rec_time = time;
+        }
+        // A reset cancels the `ADDL` doses still due at or after it, as NONMEM does (#1609);
+        // the engines already cut a running infusion at it (`evid_reset_live`). Every
+        // earlier record lies before an unmoved reset, and everything lies before a moved
+        // one, so only implied doses can be dropped here. With them goes their train's end,
+        // which would otherwise inflate a later restart's offset.
+        if evid == 3 || evid == 4 {
+            let keep: Vec<bool> = doses.iter().map(|d: &DoseEvent| d.time < time).collect();
+            retain_by(&mut doses, &keep);
+            retain_by(&mut dose_rec, &keep);
+            retain_by(&mut dose_implied, &keep);
+            if occ_col.is_some() {
+                retain_by(&mut dose_occasions, &keep);
+            }
+            if any_tv {
+                retain_by(&mut dose_covariates, &keep);
+            }
+            reset_period_times.retain(|&(t, _)| t < time);
             max_eff_time = time;
         }
 
@@ -2764,7 +2798,8 @@ fn parse_subject(
             }
             // Advance the occasion watermark past this dose's *end* (start +
             // duration), so the next restarting occasion does not land inside its
-            // dosing window. Uses unlagged times: ALAG is unknown at parse time.
+            // dosing window. It sets how far a moved reset shifts, not whether it moves
+            // (`max_rec_time`, #1609). Uses unlagged times: ALAG is unknown at parse time.
             let dose_end = {
                 let d = doses.last().unwrap();
                 d.time + d.duration
@@ -2812,7 +2847,8 @@ fn parse_subject(
                         }
                         // Fold each expanded dose's end into the watermark so the next
                         // restarting occasion is shifted past the whole ADDL train
-                        // (#195): boluses aren't gated by reset_floor.
+                        // (#195): boluses aren't gated by reset_floor. A reset that does
+                        // not move drops the train's later doses instead (#1609).
                         let addl_end = {
                             let d = doses.last().unwrap();
                             d.time + d.duration
