@@ -4300,3 +4300,117 @@ fn fit_json_without_ofv_data_is_refused() {
     let err = FitResult::from_json_str(&v.to_string()).unwrap_err().to_string();
     assert!(err.contains("missing field `ofv_data`"), "{err}");
 }
+
+/// #3422 fixture: plain bolus records at `times`.
+fn tad_plain_doses(times: &[f64]) -> Vec<DoseEvent> {
+    times.iter().map(|&t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)).collect()
+}
+
+/// #3422 T1/T1b: the sdtab fallback decides a same-`TIME` tie by record order, which
+/// the reader carries in the engine clock (#614/#1810). A sample listed before its dose
+/// reads `120f64.next_down()` and must take the dose at `0` (`TAD = 120⁻`); the same
+/// sample listed after its dose reads `120.0` and takes the dose at `120` (`TAD = 0`).
+/// The two rows straddle the tie.
+///
+/// Mutations: restore the `+ 1e-12` record-side slack and the `120⁻` row reads
+/// `120⁻ − 120 = −1.42e-14`; make the comparison strict (`<`) and the `120` row reads `120`.
+#[test]
+fn the_sdtab_tad_fallback_follows_record_order_at_a_same_time_tie() {
+    let s = Subject {
+        id: "1".into(),
+        doses: tad_plain_doses(&[0.0, 120.0]),
+        obs_times: vec![12.0, 120f64.next_down(), 124.0, 120.0],
+        ..Default::default()
+    };
+    let got: Vec<u64> = (0..4).map(|j| s.time_after_dose_at_or_before(j).to_bits()).collect();
+    let want: Vec<u64> =
+        [12.0, 120f64.next_down(), 4.0, 0.0].iter().map(|v: &f64| v.to_bits()).collect();
+    assert_eq!(got, want, "rows 12, 120⁻ (sample first), 124, 120 (dose first)");
+}
+
+/// #3422 T2: an `SS=1 II=12` dose listed after a co-timed sample is not applied before
+/// it, so the sample reads the time since the plain dose at `0`.
+///
+/// Mutation: keep the slack on the `SS` arm only and the row reads
+/// `rem_euclid(−1.42e-14, 12) = 11.999999999999986`.
+#[test]
+fn the_sdtab_tad_fallback_skips_an_ss_dose_listed_after_the_sample() {
+    let s = Subject {
+        id: "4".into(),
+        doses: vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(120.0, 100.0, 1, 0.0, true, 12.0),
+        ],
+        obs_times: vec![120f64.next_down()],
+        ..Default::default()
+    };
+    assert_eq!(s.time_after_dose_at_or_before(0).to_bits(), 120f64.next_down().to_bits());
+}
+
+/// #3422 T3: a sample listed before the first dose is before every dose, so the
+/// fallback reads `NaN` (the sdtab's "not dosed yet"), never a negative value.
+///
+/// Mutation: restore the slack and the row reads `0⁻ − 0 = −5e-324`.
+#[test]
+fn the_sdtab_tad_fallback_is_nan_for_a_sample_listed_before_the_first_dose() {
+    let s = Subject {
+        id: "3".into(),
+        doses: tad_plain_doses(&[0.0]),
+        obs_times: vec![0f64.next_down()],
+        ..Default::default()
+    };
+    assert!(s.time_after_dose_at_or_before(0).is_nan());
+}
+
+/// #3422 T4: an `ADDL` implied dose whose computed time lands above the written sample
+/// (`0 + 3·0.1 = 0.30000000000000004 > 0.3`, the reader's arithmetic) is applied after
+/// it by every engine, so `TAD` is measured from the dose before it, `0.3 − 0.2`
+/// (`2·0.1` is exact). No reader nudge is involved.
+///
+/// Mutation: restore the slack and the row reads `0.3 − 0.30000000000000004 = −5.5e-17`.
+#[test]
+fn the_sdtab_tad_fallback_reads_an_addl_residual_above_the_sample_as_the_previous_dose() {
+    let times: Vec<f64> = (0..10).map(|k| 0.0 + (k as f64) * 0.1).collect();
+    assert!(times[3] > 0.3, "the fixture must put the implied dose after the sample");
+    let s = Subject {
+        id: "5".into(),
+        doses: tad_plain_doses(&times),
+        obs_times: vec![0.3],
+        ..Default::default()
+    };
+    assert_eq!(s.time_after_dose_at_or_before(0).to_bits(), (0.3f64 - 0.2).to_bits());
+}
+
+/// #3422 T5, a control that passes before and after the fix: Pharmpy's `TAD`
+/// (`time_after_dose`, read by the `[error_model]` built-in and `ruvsearch`) keeps its
+/// own tie arms. A sample listed before the first dose still takes Pharmpy's first-dose
+/// exception (about `0`), not group 0 (`120⁻ − 100 ≈ 20`); and on the T1 subject Pharmpy
+/// reads `[12, 120⁻, 4]`.
+///
+/// The run-in row is asserted to a band, not a value: it reads `−1.42e-14` today, a
+/// separate defect in the Pharmpy arm that this fix leaves alone.
+///
+/// Mutation: route the first-dose fallback in `time_after_dose_at` through the
+/// record-order arm and the run-in row reads `≈ 20`.
+#[test]
+fn pharmpy_tad_keeps_its_tie_arms_on_nudged_rows() {
+    let run_in = Subject {
+        id: "r".into(),
+        doses: tad_plain_doses(&[120.0]),
+        obs_times: vec![100.0, 120f64.next_down()],
+        ..Default::default()
+    };
+    let v = run_in.time_after_dose(1);
+    assert!(v.is_finite() && v.abs() < 1e-13, "first-dose exception, got {v}");
+
+    let s = Subject {
+        id: "1".into(),
+        doses: tad_plain_doses(&[0.0, 120.0]),
+        obs_times: vec![12.0, 120f64.next_down(), 124.0],
+        ..Default::default()
+    };
+    let got: Vec<u64> = (0..3).map(|j| s.time_after_dose(j).to_bits()).collect();
+    let want: Vec<u64> =
+        [12.0, 120f64.next_down(), 4.0].iter().map(|v: &f64| v.to_bits()).collect();
+    assert_eq!(got, want);
+}

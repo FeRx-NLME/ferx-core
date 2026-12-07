@@ -1386,6 +1386,22 @@ pub(crate) fn same_instant(obs_times: &[f64], j: usize, k: usize) -> bool {
     a == b || a.next_down() == b || b.next_down() == a
 }
 
+/// Which doses at or near an observation's time the data-`TAD` kernel counts
+/// (`Subject::data_tad_at`).
+#[derive(Clone, Copy)]
+enum DataTadTie {
+    /// The sdtab column: a dose counts iff `time ≤ obs_t`, exactly. The engine
+    /// clock already carries record order (#614/#1810), so this is the history the
+    /// row's `PRED` comes from (#3422).
+    RecordOrder,
+    /// Pharmpy's first-dose exception: every dose at or before `obs_t`, within
+    /// `1e-12`.
+    PharmpyAtOrBefore,
+    /// Pharmpy's `get_doseid`: a non-`SS` dose at the observation's time is skipped
+    /// (`time < obs_t − 1e-12`); an `SS` dose there counts (`time ≤ obs_t + 1e-12`).
+    PharmpyStrict,
+}
+
 impl Subject {
     pub fn has_censored_observation(&self) -> bool {
         self.cens.iter().any(|&c| c != 0)
@@ -1770,13 +1786,13 @@ impl Subject {
     /// for a finite `obs_t`: with no dose at or before it, the time since the
     /// earliest record ahead of the first dose, `obs_t` itself counted.
     pub(crate) fn time_after_dose_at(&self, obs_t: f64) -> f64 {
-        let strict = self.data_tad_at(obs_t, false);
+        let strict = self.data_tad_at(obs_t, DataTadTie::PharmpyStrict);
         if strict.is_finite() {
             return strict;
         }
         // Pharmpy's first-dose exception: nothing precedes the dose, so an
         // observation at its time keeps it (`TAD = 0`).
-        let at_or_before = self.data_tad_at(obs_t, true);
+        let at_or_before = self.data_tad_at(obs_t, DataTadTie::PharmpyAtOrBefore);
         if at_or_before.is_finite() {
             return at_or_before;
         }
@@ -1812,28 +1828,29 @@ impl Subject {
     /// `api/output_columns.rs`. Steady-state aware, no lag time, `NaN` before
     /// the first dose. See [`Self::time_after_dose`] for why the `TAD`
     /// built-in reads the same-time trough differently.
+    ///
+    /// The tie is decided on the engine clock with an exact `≤`: the reader
+    /// already puts a sample listed before its co-timed dose one ULP earlier
+    /// (#614/#1810), so this reads the previous dose there, the same history the
+    /// row's `PRED` comes from (#3422). Never negative.
     pub(crate) fn time_after_dose_at_or_before(&self, j: usize) -> f64 {
         match self.obs_times.get(j) {
-            Some(&obs_t) => self.data_tad_at(obs_t, true),
+            Some(&obs_t) => self.data_tad_at(obs_t, DataTadTie::RecordOrder),
             None => f64::NAN,
         }
     }
 
-    /// The one data-TAD kernel behind both conventions. `same_time_counts`
-    /// decides whether a non-`SS` dose at exactly the observation's time is
-    /// the most recent dose (`true`, NONMEM record order) or is skipped so the
-    /// observation reads from the dose before it (`false`, Pharmpy's
-    /// `get_doseid`). An `SS` dose at the observation's time counts under both.
-    fn data_tad_at(&self, obs_t: f64, same_time_counts: bool) -> f64 {
+    /// The one data-TAD kernel behind both conventions. `tie` decides which
+    /// doses at or near the observation's time count; see [`DataTadTie`].
+    fn data_tad_at(&self, obs_t: f64, tie: DataTadTie) -> f64 {
         let last_eff = self
             .doses
             .iter()
-            .filter(|d| {
-                if same_time_counts || d.ss {
-                    d.time <= obs_t + 1e-12
-                } else {
-                    d.time < obs_t - 1e-12
-                }
+            .filter(|d| match tie {
+                DataTadTie::RecordOrder => d.time <= obs_t,
+                DataTadTie::PharmpyAtOrBefore => d.time <= obs_t + 1e-12,
+                DataTadTie::PharmpyStrict if d.ss => d.time <= obs_t + 1e-12,
+                DataTadTie::PharmpyStrict => d.time < obs_t - 1e-12,
             })
             .map(|d| {
                 if d.ss && d.ii > 0.0 {
