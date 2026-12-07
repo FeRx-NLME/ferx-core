@@ -56,7 +56,8 @@ use serde::Deserialize;
 /// One allele index per axis.
 pub type Genome = Vec<usize>;
 
-/// The GA's knobs — pyDarwin's option names where the option exists there.
+/// The GA's knobs — ferx's options, named after their pyDarwin counterparts
+/// where one exists (see `docs/tools/global-search.qmd` for the mapping).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GaOptions {

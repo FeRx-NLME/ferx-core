@@ -53,7 +53,7 @@ seed            = 12345
 [rank]
 type = "penalized"                    # the default here; bic / aic / ofv work too
 
-[rank.penalties]                      # optional: overlay pyDarwin's defaults
+[rank.penalties]                      # optional: overlay ferx's penalty defaults
 theta = 10
 convergence = 100
 
@@ -224,7 +224,9 @@ statement than any one of them), a candidate with no fit gets `crash`. A
 model the search can never select therefore steers it without winning it,
 and the `fitness` column of the table is the criterion plus these charges.
 Set `gate = 0` to rank an ineligible fit on its criterion alone, or relax
-`[strictness]` so that a failure the gate would exclude is only charged.
+`[strictness]` to make a fit eligible; it is then scored by the selected
+criterion, which may or may not charge for the relaxed check (there is no
+penalty for RSE, for example).
 
 ## When a global search beats stepwise, and when it does not
 

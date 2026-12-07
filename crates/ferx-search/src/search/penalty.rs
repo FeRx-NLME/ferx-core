@@ -31,8 +31,7 @@
 //! | per non-influential gene | 0.00001 |
 //! | crash value (no fit at all) | 99 999 999 |
 //!
-//! and one that is ferx's, because ferx has a strictness *gate* where
-//! pyDarwin has only penalties:
+//! and one that is ferx's own, for its strictness *gate*:
 //!
 //! | penalty | default |
 //! |---|---|
@@ -44,8 +43,8 @@
 //! no fit, or that the gate refused it, applies them itself — see
 //! `globalsearch`.
 //!
-//! Provenance: only the default numbers above come from pyDarwin (its
-//! published documentation); the scoring code is independent. Each charge
+//! Provenance: only the default numbers in the first table come from
+//! pyDarwin (its published documentation); the scoring code is independent. Each charge
 //! here has its own condition (see [`Penalties::terms`]): a failed
 //! covariance step adds the covariance charge and does not by itself add
 //! the correlation or condition-number charge, which read their own
