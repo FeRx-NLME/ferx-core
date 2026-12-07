@@ -74,7 +74,11 @@ Why SAEM used to sit low (#3306, #3433; macOS arm64, seeds 1–20):
   per iteration close part of it (`n_mh_steps = 60`, 5000 iterations: 0.1627), so the
   remainder is an E-step effect, not the step size. It is about one seed-SE, so whether
   a 20-seed mean lands within 1 SE depends on the seed set (seeds 21–40 at the default:
-  mean 0.1550, SE 0.0041); the regression test uses a 2-SE band.
+  mean 0.1550, SE 0.0041); the regression test uses a 2-SE band. Two parts: exploration
+  ends at mean 0.1535 (ω² still climbing at an EM rate near 1), and started at the MLE
+  with Ω held through exploration the default settles at 0.1625 (`n_convergence = 3000`,
+  10 seeds, SE 0.0010), a fixed-point offset of about 0.002. A parameter-expanded SAEM
+  (Lavielle & Meza 2007) is the candidate accelerator for the drift.
 
 The FOCEI and SAEM rows were measured on macOS arm64 at the #3433 commit; the FOCEI row
 also at `3e3c1be7d` on Linux aarch64, which agreed to every printed digit. Rerun them

@@ -1627,6 +1627,14 @@ fn rtte_saem_omega2_over_seeds(alpha: f64) -> (f64, f64) {
 /// iterations: 0.1627), so it is an E-step effect. A 1-SE band is then met or missed by the
 /// seed set: alpha 0.55 gives 0.1612 (0.9 SE) on seeds 1–20 but 0.1546 (2.9 SE) on seeds
 /// 21–40. The 2-SE band still separates the old step from the new one.
+///
+/// Where the remainder comes from: exploration ends at a 20-seed mean of 0.1535 (the
+/// Ω step is capped there and the EM rate is near 1, so ω² is still climbing). Started
+/// at the MLE with Ω held through exploration, alpha 0.6 at `n_convergence = 3000`
+/// settles at 0.1625 (10 seeds, SE 0.0010). So about 0.002 is a fixed-point offset of
+/// the E-step, and the rest is drift that a step schedule cannot hurry. Closing it needs
+/// an accelerator such as parameter-expanded SAEM (Lavielle & Meza 2007), a separate
+/// change.
 #[test]
 fn rtte_saem_seed_mean_omega_matches_glmm_mle() {
     const GLMM_OMEGA2: f64 = 0.16455;

@@ -1396,21 +1396,27 @@ importance-sampled readout reports.
 
 A complete ferx SAEM fit (default settings, the committed `*_fit.ferx` models) against NONMEM's
 own printed SAEMOBJ. Both sides are one Monte-Carlo run with its own estimates, so the
-difference is the two runs' spread, not a convention gap:
+difference is the two runs' spread, not a convention gap. The ferx column was measured on
+macOS arm64 at the #3433 change (default `saem_step_exponent = 0.6`):
 
 | anchor | NONMEM `SAEMOBJ` | ferx | (ferx − NONMEM) / (N·n_η) |
 |---|---:|---:|---:|
-| `covmuref_additive_saem` | −1855.592 | −1856.433 | −0.007 |
-| `covmuref_power_saem` | −1887.202 | −1887.145 | +0.000 |
-| `covmuref_shared_saem` | −2210.147 | −2208.459 | +0.011 |
-| `covmuref_anchor_a_saem` | −2210.552 | −2216.564 | −0.040 |
-| `covmuref_anchor_b_saem` | −2210.896 | −2216.564 | −0.038 |
-| `logit_fraction_saem` (ODE) | −4603.996 | −4604.612 | −0.003 |
-| `saem_additive_mu` | 151.755 | 151.604 | −0.025 |
+| `covmuref_additive_saem` | −1855.592 | −1855.966 | −0.003 |
+| `covmuref_power_saem` | −1887.202 | −1886.087 | +0.009 |
+| `covmuref_shared_saem` | −2210.147 | −2177.281 | +0.219 |
+| `covmuref_anchor_a_saem` | −2210.552 | −2178.885 | +0.211 |
+| `covmuref_anchor_b_saem` | −2210.896 | −2178.885 | +0.213 |
+| `logit_fraction_saem` (ODE) | −4603.996 | −4602.172 | +0.010 |
+| `saem_additive_mu` | 151.755 | 151.733 | −0.004 |
 
-The worst is 0.040 per subject per random effect, a fifth of the 0.31 by which the posterior
-expectation differs, and `src/estimation/saem_objective_tests.rs` asserts 0.04 on the three
-fastest anchors.
+On the four single-group anchors the worst is 0.010 per subject per random effect, a thirtieth
+of the 0.31 by which the posterior expectation differs, and
+`src/estimation/saem_objective_tests.rs` asserts 0.04 on the three fastest. The three
+anchors on the shared-covariate dataset (5 ETAs, 30 subjects) do **not** agree: ferx sits
+about 0.21 per subject per random effect above NONMEM. That predates #3433. Under the
+classical 1/k step, `main` at `fcd857914` gives −2168.500 (shared) and −2174.753 (anchors a
+and b), 0.25–0.28 above NONMEM, whereas earlier versions of this table had them within
+0.04. That regression is not yet explained.
 
 #### Where it is reported, and explicit stages {#saem-ofv-where}
 
