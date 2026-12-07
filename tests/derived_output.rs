@@ -338,7 +338,7 @@ fn fit_produces_finite_derived_and_output_columns() {
 /// `WT`'s lower-case spelling, so `validate_output_columns` accepts it and the post-fit
 /// echo in `compute_extra_output_columns` reads `WT`.
 #[test]
-fn output_covariate_case_insensitive_echo() {
+fn output_covariate_lower_case_echo() {
     const MODEL: &str = "
 [parameters]
   theta CL(1.0, 0.01, 50.0)
