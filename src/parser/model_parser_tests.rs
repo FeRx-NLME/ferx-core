@@ -19232,6 +19232,9 @@ fn parse_derived_nested_aggregate_must_be_the_whole_rhs() {
         ("X = 2 * max(IPRED, window=12, step=0.1)", "max"),
         ("X = 2 * min(IPRED, window=12, step=0.1)", "min"),
         ("X = 2 * max(IPRED)", "max"),
+        // An empty call is refused, not a panic (#3463 review round 2).
+        ("X = 2 * max()", "max"),
+        ("X = 2 * min()", "min"),
         ("X = 1 + max(IPRED, DV > 0)", "max"),
         ("X = 2 * tmax(IPRED, step=0.1)", "tmax"),
         ("X = 2 * integral(IPRED, window=12)", "integral"),

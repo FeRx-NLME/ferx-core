@@ -8048,12 +8048,13 @@ fn nested_whole_rhs_function(tokens: &[Token]) -> Option<String> {
             return None;
         }
         if matches!(f.as_str(), "max" | "min") {
-            // Only the aggregate's shape is flagged: one argument, or a row filter or keyword
-            // after the first. Any other argument count is the numeric function's, and the
+            // Only the aggregate's shape is flagged: at most one argument (`max()` included, so
+            // `args[1..]` is never reached on an empty list), or a row filter or keyword after
+            // the first. Any other argument count is the numeric function's, and the
             // shared parser's "exactly two arguments" is the right message for it.
             let close = matching_token_paren(tokens, i + 1)?;
             let args = split_top_level_commas(&tokens[i + 2..close]);
-            let aggregate = args.len() == 1
+            let aggregate = args.len() <= 1
                 || args[1..]
                     .iter()
                     .any(|a| tokens_contain_comparison(a) || is_keyword_arg_tokens(a));
