@@ -4072,7 +4072,7 @@ fn retain_records_keeps_the_record_snapshots_aligned() {
 
 /// #2741 T12: `time_after_dose(j)` is a thin wrapper over the time-keyed
 /// `time_after_dose_at`, bit for bit, on every fixture of
-/// `subject_time_after_dose_is_the_data_tad` (Pharmpy same-time grouping, group 0,
+/// `subject_time_after_dose_is_the_data_tad` (dose-group same-time rule, group 0,
 /// SS with and without a preceding dose). Regression: a `j` wrapper that diverges
 /// from `*_at` (the assay reads `*_at`, every estimator reads the wrapper).
 #[test]
@@ -4134,7 +4134,7 @@ fn time_after_dose_at_a_decision_before_every_record_is_zero() {
     };
     assert_eq!(s.time_after_dose_at(0.0), 0.0, "decision before every record");
     assert_eq!(s.time_after_dose_at(5.0), 4.0, "decision after the first record");
-    assert_eq!(s.time_after_dose_at(8.0), 0.0, "at the first dose: that dose's");
+    assert_eq!(s.time_after_dose_at(8.0), 7.0, "at the first dose: group 0 (#3422)");
 }
 
 /// #2799: the multi-start notes `fit()` appends to the returned run classify `(Info,
@@ -4381,36 +4381,50 @@ fn the_sdtab_tad_fallback_reads_an_addl_residual_above_the_sample_as_the_previou
     assert_eq!(s.time_after_dose_at_or_before(0).to_bits(), (0.3f64 - 0.2).to_bits());
 }
 
-/// #3422 T5, a control that passes before and after the fix: Pharmpy's `TAD`
-/// (`time_after_dose`, read by the `[error_model]` built-in and `ruvsearch`) keeps its
-/// own tie arms. A sample listed before the first dose still takes Pharmpy's first-dose
-/// exception (about `0`), not group 0 (`120⁻ − 100 ≈ 20`); and on the T1 subject Pharmpy
-/// reads `[12, 120⁻, 4]`.
+/// #3422 T5: the dose-group `TAD` (`time_after_dose`, read by the `[error_model]`
+/// built-in and `ruvsearch`) on rows the reader nudged one ULP below a co-timed dose
+/// (`120⁻`), by hand from the convention:
 ///
-/// The run-in row is asserted to a band, not a value: it reads `−1.42e-14` today, a
-/// separate defect in the Pharmpy arm that this fix leaves alone.
+/// - a non-`SS` tie belongs to the previous dose: the T1 subject reads `[12, 120⁻, 4]`,
+///   the same before and after the fix (control);
+/// - at the first dose that is group `0`: with a run-in record at `100` the row reads
+///   `120⁻ − 100`, alone it reads `0`;
+/// - an `SS` dose counts only when listed first: listed after the sample, the sample
+///   reads the previous dose (`120⁻ − 0`) or, with none, group `0` (`0`); listed before
+///   it, `0`.
 ///
-/// Mutation: route the first-dose fallback in `time_after_dose_at` through the
-/// record-order arm and the run-in row reads `≈ 20`.
+/// Before the fix the run-in row read `−1.42e-14` (a first-dose arm with `1e-12` slack)
+/// and the `SS`-after rows read `12 − 1.42e-14` (the same slack on the `SS` arm).
+/// Mutations: restore either slack and its rows redden.
 #[test]
-fn pharmpy_tad_keeps_its_tie_arms_on_nudged_rows() {
-    let run_in = Subject {
-        id: "r".into(),
-        doses: tad_plain_doses(&[120.0]),
-        obs_times: vec![100.0, 120f64.next_down()],
-        ..Default::default()
+fn dose_group_tad_follows_record_order_on_nudged_rows() {
+    let at = 120f64.next_down();
+    let bits = |s: &Subject, n: usize| -> Vec<u64> {
+        (0..n).map(|j| s.time_after_dose(j).to_bits()).collect()
     };
-    let v = run_in.time_after_dose(1);
-    assert!(v.is_finite() && v.abs() < 1e-13, "first-dose exception, got {v}");
-
-    let s = Subject {
+    let want = |v: &[f64]| -> Vec<u64> { v.iter().map(|x| x.to_bits()).collect() };
+    let ss = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, true, 12.0);
+    let subject = |doses: Vec<DoseEvent>, obs_times: Vec<f64>| Subject {
         id: "1".into(),
-        doses: tad_plain_doses(&[0.0, 120.0]),
-        obs_times: vec![12.0, 120f64.next_down(), 124.0],
+        doses,
+        obs_times,
         ..Default::default()
     };
-    let got: Vec<u64> = (0..3).map(|j| s.time_after_dose(j).to_bits()).collect();
-    let want: Vec<u64> =
-        [12.0, 120f64.next_down(), 4.0].iter().map(|v: &f64| v.to_bits()).collect();
-    assert_eq!(got, want);
+
+    let t1 = subject(tad_plain_doses(&[0.0, 120.0]), vec![12.0, at, 124.0]);
+    assert_eq!(bits(&t1, 3), want(&[12.0, at, 4.0]), "non-SS tie: previous dose");
+
+    let run_in = subject(tad_plain_doses(&[120.0]), vec![100.0, at, 124.0]);
+    assert_eq!(bits(&run_in, 3), want(&[0.0, at - 100.0, 4.0]), "first dose: group 0");
+    let alone = subject(tad_plain_doses(&[120.0]), vec![at, 124.0]);
+    assert_eq!(bits(&alone, 2), want(&[0.0, 4.0]), "first dose, no run-in: group 0");
+
+    let mut ss_after = tad_plain_doses(&[0.0]);
+    ss_after.push(ss(120.0));
+    let ss_after = subject(ss_after, vec![at, 124.0]);
+    assert_eq!(bits(&ss_after, 2), want(&[at, 4.0]), "SS listed after: previous dose");
+    let ss_first_after = subject(vec![ss(120.0)], vec![at, 124.0]);
+    assert_eq!(bits(&ss_first_after, 2), want(&[0.0, 4.0]), "SS listed after: group 0");
+    let ss_before = subject(vec![ss(120.0)], vec![120.0, 124.0]);
+    assert_eq!(bits(&ss_before, 2), want(&[0.0, 4.0]), "SS listed before: that dose");
 }

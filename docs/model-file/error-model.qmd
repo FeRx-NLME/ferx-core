@@ -343,12 +343,12 @@ A bare sigma name keeps the legacy behaviour exactly ($m_k \equiv 1$).
   η-dependent individual parameter, on `PRED` or on `DV`. `TAD` — the data-derived time
   after dose, steady-state aware, no lag time (#1182) — is available beside
   `TIME`; `TAFD` is not. `TAD` groups a dose and an observation at the same
-  `TIME` as Pharmpy's `add_time_after_dose` does: the observation belongs to
-  the *previous* dose, so a trough drawn at the dosing time reads `TAD = II`,
-  not `0` (an observation at an `SS` dose's time, or at the first dose, stays
-  with that dose). An observation **before the first dose** is Pharmpy's dose
-  group `0` and reads its offset from the subject's first pre-dose record —
-  `0` for a lone baseline sample, never a missing value. The sdtab `TAD`
+  `TIME` by dose group, as [`ruvsearch`](../tools/ruvsearch.qmd) does: the
+  observation belongs to the *previous* dose (`TAD = II`, not `0`), or to
+  group `0` at the first dose. At an `SS` dose, record order decides: listed
+  after it reads `0`. An observation **before the first dose** is dose group
+  `0`: its offset from the first pre-dose record, `0` for a lone baseline,
+  never missing. The sdtab `TAD`
   column keeps NONMEM's record-order convention: `0` on the dosing-time row,
   empty before the first dose. Because `TAD` here is engine-computed, a
   dataset column of that name cannot reach the error model while every other

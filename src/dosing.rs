@@ -1343,8 +1343,8 @@ pub(crate) const TAD_EPS: f64 = 1e-12;
 ///
 /// **[`crate::types::Subject::data_tad`] is deliberately not folded in** (#1182/#1273). It
 /// answers a different question — what the *dataset* says `TAD` is, before any model, with no
-/// lagtime at all and a `same_time_counts` switch between NONMEM's record order and Pharmpy's
-/// `get_doseid` grouping. Being lag-free, the pre-arrival window this function exists for is
+/// lagtime at all and a tie switch between NONMEM's record order and the dose-group
+/// convention. Being lag-free, the pre-arrival window this function exists for is
 /// empty there (record and arrival coincide), so it needs nothing from here; and this function
 /// has no tie-convention parameter, so it could not serve there without growing one. Two
 /// kernels, two questions — recorded rather than left to look like an oversight.
@@ -2384,7 +2384,7 @@ mod tad_referent_tests {
         assert_eq!(
             subject.time_after_dose(3),
             24.0,
-            "…and Pharmpy's `get_doseid` convention deliberately does NOT. If this stops \
+            "…and the dose-group convention deliberately does NOT. If this stops \
              differing, the fixture no longer sits on the boundary and the assertion above \
              has stopped meaning anything"
         );

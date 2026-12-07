@@ -6672,9 +6672,11 @@ pub(crate) fn ode_predictions_adaptive_impl(
                             // `TIME` and the time after dose on `shadow`, the causal record
                             // (base regimen + the controller doses realized before this
                             // reading). Where no dose precedes the reading and the first is
-                            // decided here, the frozen replay — which holds that dose — reads
-                            // `TAD = 0`; the reading cannot see a dose not yet decided, so it
-                            // reads the time since the first record (the #1151 peek).
+                            // decided here, the reading cannot see a dose not yet decided, so
+                            // it reads the time since the first record (the #1151 peek). The
+                            // frozen replay, which holds that dose, reads the same for a
+                            // non-`SS` dose (dose group `0`, #3422); for an `SS` one record
+                            // order decides (`TAD = 0` when the dose is listed first).
                             let row = crate::sim::adaptive::AssayRow {
                                 cmt: m.cmt,
                                 ipred: latent,
