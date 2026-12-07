@@ -1619,7 +1619,7 @@ fn parent_metabolite_population(tag: &str) -> Population {
 
 /// `if (CMT == 2) IPRED else 0` is `IPRED` on the metabolite rows and 0 on the parent
 /// rows (#3445). Measured at `93b7cf44f` before the fix: 0 on every row. Mutation: drop
-/// the `CMT` bind in `build_derived_vars` → the CMT=2 rows are 0.
+/// the `CMT` built-in in `derived_lookup` → the CMT=2 rows are 0.
 #[test]
 fn derived_cmt_selects_the_metabolite_rows() {
     let parsed =
