@@ -19,6 +19,7 @@
 //! | `simulate_on_a_mixture_model_refuses_a_repeated_id` | delete the `[mixture]`-gated check in `DrawIndependentChecked::run` |
 //! | `simulate_without_a_mixture_accepts_a_repeated_id` | the `[mixture]` gate dropped |
 //! | `simulate_at_etas_refuses_a_repeated_id` | delete the check in `resolve_supplied_etas` |
+//! | `supplied_etas_on_a_mixture_model_are_refused_for_the_mixture_first` | that check moved above the `[mixture]` refusal |
 //!
 //! Each refusal's text is pinned whole: its first and last sentences are shared, so
 //! deleting either reddens every refusal test; the middle sentence is the entry's own, so
@@ -188,4 +189,26 @@ fn simulate_at_etas_refuses_a_repeated_id() {
         simulate_at_etas_diag(&m, &pop, &m.default_params, &etas, 1, &opts),
         "Supplied η are matched to subjects by id, so both subjects would take the same row.",
     );
+}
+
+/// On a `[mixture]` model supplied η are refused for the mixture, whatever the ids: that
+/// refusal comes first, so the user is not sent to fix ids for a run that still cannot go.
+/// Mutation: move the repeated-id check above the `[mixture]` refusal in
+/// `resolve_supplied_etas`.
+#[test]
+fn supplied_etas_on_a_mixture_model_are_refused_for_the_mixture_first() {
+    let m = iv_model(true);
+    let pop = population(&[1, 2, 1]);
+    let etas = SuppliedEtas::from_table(
+        vec!["1".into(), "2".into()],
+        m.eta_names.clone(),
+        vec![vec![0.1], vec![-0.1]],
+    )
+    .expect("table");
+    let opts = SimulateOptions { seed: Some(7), ..Default::default() };
+    let Err(e) = simulate_at_etas_diag(&m, &pop, &m.default_params, &etas, 1, &opts) else {
+        panic!("supplied η on a [mixture] model must be refused");
+    };
+    assert_eq!(e.code(), Some("E_SUPPLIED_ETAS"), "{e}");
+    assert!(e.to_string().contains("not supported on a [mixture] model"), "{e}");
 }

@@ -1995,8 +1995,8 @@ pub struct Population {
 }
 
 impl Population {
-    /// The first subject id that names more than one subject, with the 1-based positions
-    /// of its first two subjects in population order (#3469). The data reader starts a new
+    /// The id whose second subject comes first in population order, with the 1-based
+    /// positions of its first two subjects (#3469): `1, 2, 3, 2, 1` gives id 2 at 2 and 4. The data reader starts a new
     /// subject wherever `ID` changes, as NONMEM does, so rows of one ID separated by
     /// another ID's rows are two subjects with one id.
     pub(crate) fn repeated_id(&self) -> Option<(&str, usize, usize)> {
