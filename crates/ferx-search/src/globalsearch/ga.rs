@@ -10,9 +10,17 @@
 //!
 //! # The algorithm
 //!
-//! pyDarwin's GA (DEAP underneath), integer-coded rather than bit-coded —
-//! one gene per axis holding an allele index, which is the same search
-//! space without the bit strings that encode nothing between two alleles.
+//! The textbook GA operators pyDarwin also uses, integer-coded rather than
+//! bit-coded — one gene per axis holding an allele index, which is the same
+//! search space without the bit strings that encode nothing between two
+//! alleles.
+//!
+//! Provenance: an independent implementation from the GA literature
+//! (Goldberg & Richardson 1987 for fitness sharing) and pyDarwin's
+//! published documentation (ideas and option names only). No pyDarwin
+//! (GPL-3.0) or DEAP code is translated here. A 2026-12 audit against
+//! pyDarwin's source found the operators implemented differently throughout
+//! (sharing formula and distance, niche selection, downhill loop, elitism).
 //!
 //! 1. An initial population of distinct random genomes.
 //! 2. Each generation: evaluate, keep the `elites` best, then fill the
@@ -32,7 +40,8 @@
 //! one basin: for selection only, an individual's fitness is raised by
 //! `niche_penalty` times its crowding, Goldberg–Richardson's
 //! `Σ 1 − (d/r)^α` over the other individuals within `niche_radius`. Ranking
-//! and the report use the raw fitness.
+//! and the report use the raw fitness. (pyDarwin's sharing term is a
+//! different one, exponential in the crowding on Euclidean distance.)
 //!
 //! Every fitness the oracle returns is cached by genome inside the oracle
 //! (that is the caller's contract), so a genome the GA proposes twice costs

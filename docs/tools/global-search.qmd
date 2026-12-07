@@ -1,14 +1,16 @@
 ---
 pagetitle: "Global model search"
-description-meta: "pyDarwin in ferx — a genetic algorithm or exhaustive enumeration over one grid of structural and covariate choices, ranked on pyDarwin's penalized fitness, sharing the runner and the fit cache with the stepwise search tools."
+description-meta: "A pyDarwin-style global model search — a genetic algorithm or exhaustive enumeration over one grid of structural and covariate choices, ranked on pyDarwin's penalized fitness, sharing the runner and the fit cache with the stepwise search tools."
 ---
 
 # Global model search
 
 > **Maturity: alpha** — see [Feature Maturity](../maturity.qmd) for what this means.
 
-`ferx globalsearch` is what ferx takes from
-[pyDarwin](https://github.com/certara/pyDarwin): a **global** search over
+`ferx globalsearch` is a pyDarwin-style search, modelled on the ideas of
+[pyDarwin](https://github.com/certara/pyDarwin) (Certara); it is an
+independent implementation, not affiliated with or endorsed by Certara.
+It is a **global** search over
 the model space — a genetic algorithm (GA) or exhaustive enumeration —
 ranked on pyDarwin's **penalized fitness**. Where
 [modelsearch](modelsearch.qmd) walks the structural axis and
@@ -127,9 +129,10 @@ truncates.
 
 ### The genetic algorithm
 
-pyDarwin's GA, integer-coded (one gene per axis holding an allele index)
-rather than bit-coded, which is the same search space without the bit
-strings that encode nothing between two alleles:
+The same operators as pyDarwin's GA, independently implemented and
+integer-coded (one gene per axis holding an allele index) rather than
+bit-coded, which is the same search space without the bit strings that
+encode nothing between two alleles:
 
 1. An initial population of `population_size` distinct random genomes.
 2. Each generation: evaluate, carry the `elites` best unchanged, then fill
@@ -148,9 +151,16 @@ strings that encode nothing between two alleles:
 selection only, an individual's fitness is raised by `niche_penalty` times
 its crowding — Goldberg–Richardson's `Σ 1 − (d/r)^α` over the other
 individuals within `niche_radius`, with `α = sharing_alpha`. Ranking and the
-report use the raw fitness.
+report use the raw fitness. This is the textbook linear form on Hamming
+distance; pyDarwin's own sharing term is different (exponential in the
+crowding, on Euclidean distance), so the same `niche_penalty` does not
+mean the same thing in the two tools.
 
-| `[globalsearch.ga]` key | default | pyDarwin's name |
+The defaults below are ferx's own; several differ from pyDarwin's. The last
+column names the closest pyDarwin option, for readers porting a pyDarwin
+options file.
+
+| `[globalsearch.ga]` key | default | closest pyDarwin option |
 |---|---|---|
 | `population_size` | 20 | `population_size` |
 | `generations` | 10 | `num_generations` |
@@ -299,12 +309,17 @@ the input is the final model and the notes say so.
 
 ## Compared with pyDarwin
 
-The penalized fitness reproduces pyDarwin's documented schedule
-term-for-term (the unit tests pin each charge on a hand-computed fixture),
-and the GA is the same construction — tournament selection, one-point
-crossover, mutation, elitism, fitness sharing, a periodic and final
-downhill search — over integer genes instead of bit strings. Three things
-are deliberately not taken:
+ferx's global search is an independent implementation: it shares
+pyDarwin's ideas, option names and default penalty numbers, not its code.
+The penalized fitness uses the same default charges as pyDarwin's
+documented schedule (the unit tests pin each charge on a hand-computed
+fixture). One coupling differs: when the covariance step fails, pyDarwin
+also charges the correlation and condition-number penalties, while ferx
+charges only the covariance penalty. The GA uses the same operators —
+tournament selection, one-point crossover, mutation, elitism, fitness
+sharing, a periodic and final downhill search — over integer genes instead
+of bit strings, with the differences noted [above](#the-genetic-algorithm).
+Three things are deliberately not taken:
 
 - **The template + tokens file pair.** It exists to compensate for not
   having a structured model object. ferx has a parser and an

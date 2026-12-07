@@ -17,7 +17,7 @@
 //! is a [`Criterion`](super::Criterion) like `bic`, usable by the stepwise
 //! tools as well as by the global search the issue asked for.
 //!
-//! The defaults are pyDarwin's, verbatim:
+//! The defaults are the same numbers as pyDarwin's documented defaults:
 //!
 //! | penalty | default |
 //! |---|---|
@@ -43,6 +43,12 @@
 //! a gene changed nothing in the rendered model, that a candidate produced
 //! no fit, or that the gate refused it, applies them itself — see
 //! `globalsearch`.
+//!
+//! Provenance: only the default numbers above come from pyDarwin (its
+//! published documentation); the scoring code is independent. One
+//! deliberate difference: when the covariance step fails, pyDarwin also
+//! charges the correlation and condition-number penalties, while
+//! [`Penalties::score`] charges only the covariance one.
 
 use ferx_core::{max_abs_correlation, CovarianceStatus, FitResult};
 use serde::{Deserialize, Serialize};
