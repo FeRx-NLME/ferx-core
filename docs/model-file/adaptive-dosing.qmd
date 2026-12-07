@@ -443,7 +443,7 @@ How supplied η are used:
 | Matching | By subject ID. A supplied subject that is not in the simulated population is ignored. |
 | A simulated subject with no supplied η | Refused (`E_SUPPLIED_ETAS`), listing the IDs. With `.with_unmatched(UnmatchedSubjects::Draw)` its η is drawn from Ω instead, so known and virtual patients can share one run. |
 | A row | Every η of the model, named and ordered as the model's. There is no partial row: under a block Ω the missing η would need a draw conditional on the given ones. |
-| Replicates | A supplied η is the same in every replicate. κ and the controller's assay (a `Dv` monitor) are still drawn. Adaptive trajectories carry no residual error, so without IOV or an assay the replicates of a supplied subject are identical. |
+| Replicates | A supplied η is the same in every replicate. κ and the controller's assay (a `Dv` monitor) are still drawn, even when the `SuppliedEtas` carry κ̂ (`from_fit` on an IOV fit): only [`simulate_at_etas_diag()`](../api/simulation.qmd#simulate-at-etas) reads them. Adaptive trajectories carry no residual error, so without IOV or an assay the replicates of a supplied subject are identical. |
 | The η stream | A supplied subject still uses up its draw, so every other subject gets the η the same seed gives without supplied η. |
 | The metrics | `AdaptiveSubjectMetrics::eta_supplied` is `true` for a supplied subject. |
 | A `[mixture]` model | Refused. A mixture fit estimates each subject's η under its own class, and an adaptive run draws each subject's class from the mixing probabilities ([#2163](https://github.com/FeRx-NLME/ferx-core/issues/2163)), so the η could be simulated under another class. |
@@ -1234,6 +1234,11 @@ static engine are different code, agreement proves the driver applied every dose
 identically to the static engine. A divergence is a typed error that taints the
 result — never a silent wrong number.
 
+Before any subject runs, a population in which one subject id names two subjects
+is refused with `E_DUPLICATE_SUBJECT_ID` (#3469). The data reader starts a new
+subject wherever `ID` changes, so IDs `1, 2, 1` are three subjects, and a run draws
+each subject's assay noise, κ and mixture class, and matches supplied η, by id.
+
 The replay reproduces the reactive driver's *segment structure* — the driver
 restarts the integrator at every decision time (holds included), so the replay
 feeds those same decision times back in as no-op breaks. It builds the rest of
@@ -1426,17 +1431,20 @@ holds every dose the controller would set reproduces the run without it.
 
 ### Decision times after a moved reset
 
-Decision times are on the engine clock. The data reader moves a reset written at or before
-the end of a running infusion or `ADDL` train, or at the `TIME` of the record before it, to
-just past that point, and every later row moves with it (#1609). A decision time names the
+Decision times are on the engine clock. The data reader moves a reset written at the
+`TIME` of the record before it to just past the latest event (that record, a still
+running infusion's end, or the last dose of a still running `ADDL` train), and every later
+row moves with it. A decision time names the
 moved clock, so a decision written after such a reset can run before it, and the reset then
-removes the dose that decision issued.
+removes the dose that decision issued. A reset written inside a running infusion or `ADDL`
+train, after every earlier record, stays where it is written: it cuts the infusion and
+cancels the `ADDL` doses still due, as in NONMEM (#1609).
 
-When that happens, the run's `warnings` carry `W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET`
-(#2559). It names the subject, the decision times, the reset's written and engine times,
-and the shift to add to the decision times between that reset and the next one. An
-infusion of 600 at rate 20 from 0 with `EVID=3` at 18 runs to 30, so the reset runs at 31,
-and a decision written at 24 is flagged with a shift of 13.
+When a decision runs before a moved reset, the run's `warnings` carry
+`W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET` (#2559). It names the subject, the decision times,
+the reset's written and engine times, and the shift to add to the decision times between
+that reset and the next one. An observation at 18 followed by `EVID=3` at 18 moves the
+reset to 19, and a decision written at 18.5 is flagged with a shift of 1.
 
 A reset whose `TIME` goes back (a restarting period) is not checked, and neither is any
 reset after it. A written decision time is ambiguous there, since that `TIME` exists in

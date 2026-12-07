@@ -2486,7 +2486,7 @@ mod tests {
     /// The loop call one ODE segment records: `states` decaying states, sampled at the span's
     /// end and at `soft`.
     fn segment(states: usize, rate: f64, span: f64, soft: &[f64]) -> Arc<LoopSpec> {
-        begin();
+        let _rec = begin();
         let eta = Tr::eta(0, 0.1);
         let k = |c: f64| Tr::from_f64(c);
         let p = [k(rate) * eta.exp()];
@@ -2524,7 +2524,7 @@ mod tests {
     #[test]
     fn a_segment_whose_bodies_fail_is_not_traced_step_by_step() {
         let calls = std::cell::Cell::new(0usize);
-        begin();
+        let _rec = begin();
         let eta = Tr::eta(0, 0.1);
         let p = [Tr::from_f64(20.0) * eta.exp()];
         let u0 = [Tr::from_f64(1.0) + Tr::from_f64(0.2) * eta];

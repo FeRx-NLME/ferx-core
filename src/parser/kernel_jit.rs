@@ -169,6 +169,9 @@ pub(super) type FxBuild = std::hash::BuildHasherDefault<Fx>;
 
 #[derive(Default)]
 struct Rec {
+    /// The next ODE segment's span (`RecHooks::span_hint`): each end's register, value, and
+    /// whether it depends on the inputs.
+    span: Option<(u32, f64, bool, u32, f64, bool)>,
     code: Vec<Flat>,
     n_regs: u32,
     cse: HashMap<Key, u32, FxBuild>,
@@ -382,11 +385,14 @@ impl Rec {
 }
 
 thread_local! {
-    static REC: RefCell<Option<Rec>> = const { RefCell::new(None) };
-    /// The next ODE segment's span (`RecHooks::span_hint`): each end's register, value, and
-    /// whether it depends on the inputs.
-    static SPAN: std::cell::Cell<Option<(u32, f64, bool, u32, f64, bool)>> =
-        const { std::cell::Cell::new(None) };
+    /// This thread's open recordings, innermost last: only the last records. A stack, not one
+    /// slot, so a recording opened inside another on the same thread — a job rayon steals while
+    /// the worker waits in a `join` mid-recording, strictly LIFO — cannot replace the outer one
+    /// and leave it ending with the inner one's code or with none (#3116). No production path
+    /// nests today (nothing between [`begin`] and [`end`] calls rayon); the stack keeps that
+    /// from silently mattering if one ever does. A recording a panic unwinds past is closed by
+    /// its [`Open`] guard.
+    static REC: RefCell<Vec<Rec>> = const { RefCell::new(Vec::new()) };
     /// The last recording's emptied hash-consing maps ([`begin`] takes them).
     #[allow(clippy::type_complexity)]
     static SPARE: std::cell::Cell<(
@@ -396,7 +402,12 @@ thread_local! {
 }
 
 fn rec<R>(f: impl FnOnce(&mut Rec) -> R) -> R {
-    REC.with(|r| f(r.borrow_mut().as_mut().expect("a kernel_jit recording is open")))
+    REC.with(|r| f(r.borrow_mut().last_mut().expect("a kernel_jit recording is open")))
+}
+
+/// `f` on this thread's innermost open recording, if one is open.
+fn rec_if_open(f: impl FnOnce(&mut Rec)) {
+    REC.with(|r| r.borrow_mut().last_mut().map(f));
 }
 
 /// Whose failure a failed recording is: the point's alone (a record-time run that failed at
@@ -569,6 +580,10 @@ const T_CEIL: u8 = 33;
 const T_ROUND: u8 = 34;
 const T_SQRT_VM: u8 = 35;
 const T_GATE: u8 = 32;
+/// The transit flip-flop series ([`crate::stats::special::Bivariate::TransitSeries`]). Not
+/// `T_GAMMA + 2`: that is `T_VMDIV`, and a series and a division over the same two registers
+/// would hash-cons to one node (#3431 review).
+const T_TRANSIT_SERIES: u8 = 36;
 /// A comparison: this plus its `ir::Cc`.
 const T_CMP: u8 = 40;
 
@@ -584,11 +599,9 @@ impl Tr {
     }
     /// A recorded value; with `FERX_KJIT_DEBUG`, its value is kept for [`replay_check`].
     fn mk(v: f64, r: u32, dep: bool) -> Self {
-        REC.with(|x| {
-            if let Some(x) = x.borrow_mut().as_mut() {
-                x.store(r, v);
-                x.nonfinite |= dep && !v.is_finite();
-            }
+        rec_if_open(|x| {
+            x.store(r, v);
+            x.nonfinite |= dep && !v.is_finite();
         });
         Tr { v, r, dep }
     }
@@ -675,19 +688,22 @@ impl Tr {
         let a = self.r;
         node_v((tag, a, 0, 0), v, |d| Flat::Unary { d, op, a })
     }
-    /// `∂^(i+j) P(self, x) / ∂selfⁱ ∂xʲ` (of `Q` when `upper`).
-    fn gamma_part(self, x: Self, upper: bool, i: u8, j: u8) -> Self {
-        let v = crate::stats::special::gamma_pq_partial(self.v, x.v, upper, i, j);
+    /// `∂^(i+j) P(self, x) / ∂selfⁱ ∂xʲ` (the function `kind`).
+    fn gamma_part(self, x: Self, kind: crate::stats::special::Bivariate, i: u8, j: u8) -> Self {
+        let v = kind.partial(self.v, x.v, i, j);
         if !self.dep && !x.dep {
             return Self::k(v);
         }
         let (a, b) = (self.r as u32, x.r as u32);
-        let tag = T_GAMMA + upper as u8;
+        let tag = match kind {
+            crate::stats::special::Bivariate::TransitSeries => T_TRANSIT_SERIES,
+            _ => T_GAMMA + kind.index(),
+        };
         let r = node(Some((tag, self.r, x.r, ((i as u64) << 8) | j as u64)), |d| Flat::GammaPq {
             d,
             a,
             x: b,
-            upper,
+            kind,
             i,
             j,
         });
@@ -961,7 +977,11 @@ impl PkNum for Tr {
     }
     /// One primitive, not the iteration: its count of steps depends on the values.
     fn gamma_pq(self, x: Self, upper: bool) -> Self {
-        self.gamma_part(x, upper, 0, 0)
+        self.gamma_part(x, crate::stats::special::Bivariate::gamma(upper), 0, 0)
+    }
+    /// One primitive, not the summation: its count of terms depends on the values (#3258).
+    fn transit_series(self, y: Self) -> Self {
+        self.gamma_part(y, crate::stats::special::Bivariate::TransitSeries, 0, 0)
     }
     fn host(f: crate::sens::num::HostFn, args: &[Self]) -> Vec<Self> {
         Self::host_call(f, args)
@@ -1060,11 +1080,7 @@ impl RecHooks for Tr {
     /// A chunk boundary: sharing (hash-consing) restarts, so a chunk's text depends only
     /// on its own event, never on which values an earlier event happened to compute.
     fn chunk_mark() {
-        REC.with(|r| {
-            if let Some(r) = r.borrow_mut().as_mut() {
-                r.marks.push(r.code.len());
-            }
-        });
+        rec_if_open(|r| r.marks.push(r.code.len()));
     }
     fn ode_segment(
         rhs: &dyn Fn(&[Self], &[Self], Self, &mut [Self]), u0: &[Self], t_span: (f64, f64),
@@ -1075,16 +1091,19 @@ impl RecHooks for Tr {
         Some(ode_loop::record_segment(rhs, u0, t_span, params, saveat, interp_at, opts, auto))
     }
     fn span_hint(t0: Self, t1: Self) {
-        SPAN.with(|s| s.set(Some((t0.r, t0.v, t0.dep, t1.r, t1.v, t1.dep))));
+        rec_if_open(|r| r.span = Some((t0.r, t0.v, t0.dep, t1.r, t1.v, t1.dep)));
     }
     fn take_span() -> Option<(Self, Self)> {
-        SPAN.with(|s| s.take()).map(|(r0, v0, d0, r1, v1, d1)| {
+        let mut span = None;
+        rec_if_open(|r| span = r.span.take());
+        span.map(|(r0, v0, d0, r1, v1, d1)| {
             (Tr { v: v0, r: r0, dep: d0 }, Tr { v: v1, r: r1, dep: d1 })
         })
     }
     fn span_value(self) -> f64 {
-        let named = SPAN.with(|s| {
-            s.get().is_some_and(|(r0, v0, _, r1, v1, _)| {
+        let mut named = false;
+        rec_if_open(|r| {
+            named = r.span.is_some_and(|(r0, v0, _, r1, v1, _)| {
                 (r0, v0) == (self.r, self.v) || (r1, v1) == (self.r, self.v)
             })
         });
@@ -1226,7 +1245,7 @@ impl crate::sens::num::vm::VmArith for Tr {
 
 /// Whether this thread is recording ([`begin`] … [`end`]).
 pub(crate) fn recording_open() -> bool {
-    REC.with(|r| r.borrow().is_some())
+    REC.with(|r| !r.borrow().is_empty())
 }
 
 /// Exact derivatives of a small function of its inputs alone, recorded on the spot (no cache:
@@ -1251,7 +1270,7 @@ fn derivs_of(
     x: &[f64], n_out: usize, second: bool, f: &dyn Fn(&[Tr]) -> Option<Vec<Tr>>,
 ) -> Result<(Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>), String> {
     let n = x.len();
-    begin();
+    let _rec = begin();
     let y = f(&x.iter().enumerate().map(|(j, &v)| Tr::theta(j, v)).collect::<Vec<_>>());
     let y = y.filter(|y| y.len() == n_out).map(|y| y.iter().map(|v| v.reg()).collect());
     let plan = end(y)
@@ -1322,11 +1341,29 @@ fn derivs_of(
     }
 }
 
-/// Open a recording on this thread.
-pub(crate) fn begin() {
+/// Open a recording on this thread, inside any already open ([`REC`]): it records until its
+/// [`end`], then the enclosing one resumes as it was. Hold the returned guard until then: if a
+/// panic unwinds past it first, it closes the recording (and any opened above it), so an
+/// abandoned recording never stays on the thread to take the enclosing one's code.
+pub(crate) fn begin() -> Open {
     let (cse, guarded) = SPARE.take();
-    REC.with(|r| *r.borrow_mut() = Some(Rec { cse, guarded, ..Rec::default() }));
-    SPAN.with(|s| s.set(None));
+    REC.with(|r| {
+        let mut r = r.borrow_mut();
+        r.push(Rec { cse, guarded, ..Rec::default() });
+        Open(r.len() - 1)
+    })
+}
+
+/// A recording [`begin`] opened: its depth in [`REC`]. Dropped after its [`end`] it does
+/// nothing; dropped before, it closes the recording.
+#[must_use = "the recording is closed as soon as this guard drops"]
+pub(crate) struct Open(usize);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        // `try_with`: a thread's guards may drop while its locals are destroyed.
+        let _ = REC.try_with(|r| r.borrow_mut().truncate(self.0));
+    }
 }
 
 /// A finished recording: the program and the guard's register.
@@ -1371,7 +1408,7 @@ pub(crate) struct Tie {
 /// subject would fail the same way).
 pub(crate) fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
     STATS.records.fetch_add(1, Relaxed);
-    let mut r = REC.with(|r| r.borrow_mut().take()).expect("a kernel_jit recording is open");
+    let mut r = REC.with(|r| r.borrow_mut().pop()).expect("a kernel_jit recording is open");
     // The next recording reuses the maps' tables: no growing and rehashing them again.
     r.cse.clear();
     r.guarded.clear();
@@ -1474,7 +1511,7 @@ pub(crate) fn recorded(
     // infusion duration crossing its observations) would keep a template per structure it
     // meets, and replay against each of them first: recorded afresh, it keeps none.
     let transient = || {
-        begin();
+        let _rec = begin();
         rec(|r| r.transient = true);
         end(f())
     };
@@ -1482,7 +1519,7 @@ pub(crate) fn recorded(
         return transient();
     }
     if let Some(alts) = known.map(|k| k.alts).filter(|a| !a.is_empty()) {
-        begin();
+        let _rec = begin();
         rec(|r| {
             r.family = Some(family.clone());
             r.replay = Some(alts[0].clone());
@@ -1503,7 +1540,7 @@ pub(crate) fn recorded(
             Err(_) => {}
         }
     }
-    begin();
+    let _rec = begin();
     rec(|r| r.family = Some(family.clone()));
     end(f())
 }
@@ -1798,8 +1835,8 @@ fn tangent(g: &Flat, h: &impl Fn(u32) -> Tr, tan: &HashMap<u32, Tr, FxBuild>) ->
             });
             add(base, expo)
         }
-        Flat::GammaPq { a, x, upper, i, j, .. } => {
-            let p = |di: u8, dj: u8| h(a).gamma_part(h(x), upper, i + di, j + dj);
+        Flat::GammaPq { a, x, kind, i, j, .. } => {
+            let p = |di: u8, dj: u8| h(a).gamma_part(h(x), kind, i + di, j + dj);
             add(t(a).map(|y| p(1, 0) * y), t(x).map(|y| p(0, 1) * y))
         }
         Flat::Unary { d, op, a } => {
@@ -1930,9 +1967,7 @@ impl Recording {
                     }
                 }
                 Flat::Gate { b, .. } => v(b),
-                Flat::GammaPq { a, x, upper, i, j, .. } => {
-                    crate::stats::special::gamma_pq_partial(v(a), v(x), upper, i, j)
-                }
+                Flat::GammaPq { a, x, kind, i, j, .. } => kind.partial(v(a), v(x), i, j),
                 Flat::Unary { a, op, .. } => match op {
                     Unary::Exp => v(a).exp(),
                     Unary::Ln => (if v(a) >= 1e-30 { v(a) } else { 1e-30 }).ln(),
@@ -2090,8 +2125,8 @@ fn fold_with(src: &Func, known: impl Fn(u8, u32) -> Option<f64>) -> Func {
             Inst::HostArg(a) => push(&mut out, &mut konst, Inst::HostArg(m(a))),
             Inst::Host(_) | Inst::HostOut(_) => push(&mut out, &mut konst, i),
             Inst::StopGrad(a) => push(&mut out, &mut konst, Inst::StopGrad(m(a))),
-            Inst::Gamma { upper, i, j, a, x } => {
-                push(&mut out, &mut konst, Inst::Gamma { upper, i, j, a: m(a), x: m(x) })
+            Inst::Gamma { kind, i, j, a, x } => {
+                push(&mut out, &mut konst, Inst::Gamma { kind, i, j, a: m(a), x: m(x) })
             }
             Inst::Cmp(cc, a, b) => push(&mut out, &mut konst, Inst::Cmp(cc, m(a), m(b))),
             Inst::And(a, b) => push(&mut out, &mut konst, Inst::And(m(a), m(b))),
@@ -4149,7 +4184,7 @@ impl Interp {
                 Inst::Call1(ir::Shim1::Sqrt, a) => r(a).sqrt(),
                 Inst::Call1(s, a) => (s.f())(r(a)),
                 Inst::Powf(a, b) => r(a).powf(r(b)),
-                Inst::Gamma { upper, i, j, a, x: y } => (ir::gamma_shim(upper, i, j))(r(a), r(y)),
+                Inst::Gamma { kind, i, j, a, x: y } => (ir::gamma_shim(kind, i, j))(r(a), r(y)),
                 Inst::Cmp(cc, a, b) => f64::from(u8::from(cc.holds(r(a), r(b)))),
                 Inst::And(a, b) => f64::from(u8::from(r(a) != 0.0 && r(b) != 0.0)),
                 Inst::Or(a, b) => f64::from(u8::from(r(a) != 0.0 || r(b) != 0.0)),

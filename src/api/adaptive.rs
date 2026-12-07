@@ -69,8 +69,15 @@ pub(crate) fn check_adaptive_model_data(
 /// compartments at each reset and turns off infusions opened before it, and the
 /// frozen-replay verifier is reset-aware, so the reset is honored and checked (#716).
 pub(crate) fn reject_unsupported_adaptive(
-    model: &CompiledModel, _population: &Population,
+    model: &CompiledModel, population: &Population,
 ) -> Result<(), EngineError> {
+    // Two subjects with one id would draw identical assay noise, κ and mixture class, and
+    // share one row of supplied η (#3469).
+    crate::entry_refusals::repeated_subject_id(
+        population,
+        "An adaptive run keys each subject's random draws (assay noise, κ, mixture class) by \
+         subject id, so the two subjects would draw the same values.",
+    )?;
     if model.is_sde() {
         return Err(crate::entry_refusals::adaptive_unsupported(
             Some("diffusion"),
@@ -861,22 +868,23 @@ fn check_start_interval(decision_times: &[f64], interval: f64) -> Result<(), Str
 const MOVED_RESET_WARNING_CAP: usize = 10;
 
 /// `W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET` (#2559): a decision point that the reader's
-/// move of an EVID=3/4 reset (#1609) put on the other side of that reset.
+/// move of an EVID=3/4 reset put on the other side of that reset.
 ///
-/// `read_nonmem_csv` moves a reset written at or before the running watermark — the latest
-/// record, infusion end or `ADDL` dose so far — to just past it, with every later row. The
-/// driver reads `decision_times` on that engine clock, so a decision written after the
-/// reset can run before the moved reset, which then wipes the dose it issued. A point is
-/// flagged against reset `r` when it is after `r` on the written clock and before it on
-/// the engine clock. "After" includes the reset's own instant, because the driver applies
-/// a reset before the decision hook at the same break.
+/// `read_nonmem_csv` moves a reset written at or before the latest earlier record to just
+/// past the latest event so far (that record, or a still running infusion's end or `ADDL`
+/// dose), with every later row. A reset inside a running infusion or `ADDL` train, after
+/// every record, is not moved (#1609). The driver reads `decision_times` on the engine
+/// clock, so a decision written after a moved reset can run before it, and the reset then
+/// wipes the dose it issued. A point is flagged against reset `r` when it is after `r` on
+/// the written clock and before it on the engine clock. "After" includes the reset's own
+/// instant, because the driver applies a reset before the decision hook at the same break.
 ///
 /// Only an **in-order** reset is checked: its written `TIME` is not before any earlier
-/// record. An `ADDL`-implied dose and an infusion end are not records — they are what
-/// moves an in-order reset. A reset whose `TIME` goes back (a restarting period) is
-/// skipped, and so is every reset after it: a written decision time is ambiguous there,
-/// since that `TIME` exists in both periods, and the user has to write every later
-/// decision on the engine clock anyway.
+/// record. In order, it is moved only when it ties with an earlier record. An
+/// `ADDL`-implied dose and an infusion end are not records: they set how far a tie moves.
+/// A reset whose `TIME` goes back (a restarting period) is skipped, and so is every reset
+/// after it: a written decision time is ambiguous there, since that `TIME` exists in both
+/// periods, and the user has to write every later decision on the engine clock anyway.
 ///
 /// Reads the written times the reader kept (`reset_period_times` and the raw-time
 /// vectors). An in-memory subject has none, so its two clocks agree and it never warns.

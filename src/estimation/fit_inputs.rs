@@ -632,7 +632,7 @@ fn unrecorded_rule_refusal(fit: &FitResult, file_rule: Option<&IovOccasionRule>)
 }
 
 /// A rule in the DSL's spelling: `dose`, `time(24, 48)`.
-fn rule_dsl(rule: &IovOccasionRule) -> String {
+pub(crate) fn rule_dsl(rule: &IovOccasionRule) -> String {
     match rule {
         IovOccasionRule::Column => "column".to_string(),
         IovOccasionRule::PerDose => "dose".to_string(),

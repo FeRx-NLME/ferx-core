@@ -19027,6 +19027,7 @@ fn parse_derived_per_row() {
             time: 1.0,
             tafd: 1.0,
             tad: 1.0,
+            cmt: 1.0,
             prev_derived: &prev_derived,
             compartments: &[],
             compartment_names: &[],
@@ -19062,6 +19063,7 @@ fn parse_derived_two_arg_max_at_statement_top_level() {
             time: 1.0,
             tafd: 1.0,
             tad: 1.0,
+            cmt: 1.0,
             prev_derived: &prev_derived,
             compartments: &[],
             compartment_names: &[],
@@ -19099,6 +19101,7 @@ fn parse_derived_clamp_is_unambiguous() {
             time: 1.0,
             tafd: 1.0,
             tad: 1.0,
+            cmt: 1.0,
             prev_derived: &prev_derived,
             compartments: &[],
             compartment_names: &[],
@@ -19160,10 +19163,114 @@ fn parse_derived_aggregate_rejects_trailing_tokens() {
         Err(e) => e,
     };
     assert!(
-        err.contains("unexpected token(s) after"),
+        err.contains(
+            "`max(…)` is an aggregate over the subject's rows and must be the whole \
+                      right-hand side"
+        ),
         "expected the trailing-token error, got: {}",
         err
     );
+}
+
+/// A8 (#3423): `at(expr, time = T)` / `at(expr, tad = X)` parses to [`DerivedKind::At`] with its
+/// target and `cmt`, and every malformed call is refused with a message naming its own cause.
+#[test]
+fn parse_derived_at_forms() {
+    use crate::types::AtTarget;
+    let at_of = |line: &str| {
+        parse_full_model(&minimal_model_with_derived(line)).map(|p| {
+            let spec = &p.model.derived_exprs[0];
+            match &spec.kind {
+                DerivedKind::At { target, cmt, .. } => (*target, *cmt, spec.dense_prediction),
+                _ => panic!("`{line}`: expected at()"),
+            }
+        })
+    };
+    assert_eq!(at_of("X = at(IPRED, tad=12)"), Ok((AtTarget::Tad(12.0), None, true)));
+    assert_eq!(at_of("X = at(IPRED, time=24)"), Ok((AtTarget::Time(24.0), None, true)));
+    assert_eq!(at_of("X = at(IPRED / 2, TAD = 12)"), Ok((AtTarget::Tad(12.0), None, true)));
+    assert_eq!(at_of("X = at(IPRED, tad=0)"), Ok((AtTarget::Tad(0.0), None, true)));
+    assert_eq!(at_of("X = at(IPRED, time=-1)"), Ok((AtTarget::Time(-1.0), None, true)));
+    assert_eq!(at_of("X = at(IPRED, tad=12, cmt=1)"), Ok((AtTarget::Tad(12.0), Some(1), true)));
+    // No prediction read: no dense-grid warning gate.
+    assert_eq!(at_of("X = at(CL, time=3)"), Ok((AtTarget::Time(3.0), None, false)));
+    for (bad, needle, absent) in [
+        ("X = at(IPRED)", "needs exactly one of `time=` / `tad=`", "unknown"),
+        ("X = at(IPRED, cmt=1)", "needs exactly one of `time=` / `tad=`", "unknown"),
+        ("X = at(IPRED, tad=12, time=3)", "needs exactly one of `time=` / `tad=`", "unknown"),
+        ("X = at(IPRED, tad=-1)", "`tad=` must be zero or positive, got -1", "number"),
+        ("X = at(IPRED, tad=nan)", "`tad=` takes a number, got `nan`", "positive"),
+        ("X = at(IPRED, time=1e999)", "`time=` must be finite, got inf", "positive"),
+        ("X = at(IPRED, CL, tad=12)", "takes one expression; the rest are keyword", "unknown"),
+        ("X = at(tad=12)", "takes an expression first", "exactly one"),
+        ("X = at(IPRED, step=0.1, tad=12)", "unknown keyword argument `step` for `at()`", "DV"),
+        ("X = at(IPRED, window=12, tad=12)", "unknown keyword argument `window`", "DV"),
+        ("X = at(IPRED, tad=12, cmt=0)", "`cmt=` takes a compartment number", "exactly one"),
+        ("X = at(DV, tad=12)", "`DV` exists only at the observations", "step"),
+        // `one_cpt_iv` has one compartment (`check_derived_cmts`).
+        ("X = at(IPRED, tad=12, cmt=2)", "`cmt = 2` names no compartment", "exactly one"),
+        ("X = at(IPRED, tad=12) * 2", "must be the whole right-hand side", "unexpected token"),
+    ] {
+        let err = at_of(bad).err().unwrap_or_else(|| panic!("`{bad}` must be refused"));
+        assert!(err.contains(needle), "`{bad}`: {err}");
+        assert!(!err.contains(absent), "`{bad}` must not say {absent:?}: {err}");
+    }
+}
+
+/// A9 (#3423): an aggregate or `at()` anywhere but the whole right-hand side fails with the one
+/// sentence the trailing case uses, not a missing parenthesis or an unknown function; the
+/// numeric `max(a, b)` / `min(a, b)` still nests.
+#[test]
+fn parse_derived_nested_aggregate_must_be_the_whole_rhs() {
+    let err_of = |line: &str| {
+        parse_full_model(&minimal_model_with_derived(line))
+            .err()
+            .unwrap_or_else(|| panic!("`{line}` must be refused"))
+    };
+    let trailing = err_of("X = max(IPRED, step=0.1) * 2");
+    for (line, f) in [
+        ("X = 2 * max(IPRED, window=12, step=0.1)", "max"),
+        ("X = 2 * min(IPRED, window=12, step=0.1)", "min"),
+        ("X = 2 * max(IPRED)", "max"),
+        // An empty call is refused, not a panic (#3463 review round 2).
+        ("X = 2 * max()", "max"),
+        ("X = 2 * min()", "min"),
+        ("X = 1 + max(IPRED, DV > 0)", "max"),
+        ("X = 2 * tmax(IPRED, step=0.1)", "tmax"),
+        ("X = 2 * integral(IPRED, window=12)", "integral"),
+        ("X = 2 * at(IPRED, tad=12)", "at"),
+        ("X = max(2 * max(IPRED, step=0.1), 1)", "max"),
+    ] {
+        let err = err_of(line);
+        assert!(
+            err.contains(&format!(
+                "`{f}(…)` is an aggregate over the subject's rows and must be \
+                                   the whole right-hand side"
+            )),
+            "`{line}`: {err}"
+        );
+        assert!(err.contains("`X = 2 * CMAX`"), "`{line}`: {err}");
+        for absent in ["Missing closing parenthesis", "exactly two arguments", "unknown function"] {
+            assert!(!err.contains(absent), "`{line}` must not say {absent:?}: {err}");
+        }
+        // The nested and the trailing case share one message function.
+        if f == "max" {
+            assert_eq!(err.replace("`X`", ""), trailing.replace("`X`", ""), "`{line}`");
+        }
+    }
+    // A nested numeric call with the wrong argument count keeps the shared parser's message
+    // (#3463 review row 4):
+    // three plain arguments are not the aggregate's shape.
+    for line in ["X = 2 * max(CL, V, 3)", "X = 2 * min(CL, V, 3)"] {
+        let err = err_of(line);
+        assert!(err.contains("takes 2 arguments, but a third `,` was found"), "`{line}`: {err}");
+        assert!(!err.contains("is an aggregate over the subject's rows"), "`{line}`: {err}");
+    }
+    for ok in ["X = 2 * max(IPRED, 0.5)", "X = 2 * min(CL, 3)", "X = 1 + max(min(CL, 3), V)"] {
+        let p = parse_full_model(&minimal_model_with_derived(ok))
+            .unwrap_or_else(|e| panic!("`{ok}` must parse: {e}"));
+        assert!(matches!(p.model.derived_exprs[0].kind, DerivedKind::PerRow { .. }), "`{ok}`");
+    }
 }
 
 #[test]
@@ -19188,6 +19295,7 @@ fn parse_derived_sequential_reference() {
             time: 1.0,
             tafd: 1.0,
             tad: 1.0,
+            cmt: 1.0,
             prev_derived: &prev_derived,
             compartments: &[],
             compartment_names: &[],
@@ -19209,6 +19317,7 @@ fn parse_derived_sequential_reference() {
             time: 1.0,
             tafd: 1.0,
             tad: 1.0,
+            cmt: 1.0,
             prev_derived: &prev_derived,
             compartments: &[],
             compartment_names: &[],
@@ -19379,6 +19488,7 @@ fn mod_operator_euclidean() {
                 time: 0.0,
                 tafd: 0.0,
                 tad: 0.0,
+                cmt: 1.0,
                 prev_derived: &prev,
                 compartments: &[],
                 compartment_names: &[],
@@ -19411,6 +19521,7 @@ fn floor_ceil_round_functions() {
                 time: 0.0,
                 tafd: 0.0,
                 tad: 0.0,
+                cmt: 1.0,
                 prev_derived: &prev,
                 compartments: &[],
                 compartment_names: &[],
@@ -19443,6 +19554,7 @@ fn macheps_available_in_derived() {
             time: 1.0,
             tafd: 1.0,
             tad: 0.0, // zero
+            cmt: 1.0,
             prev_derived: &prev,
             compartments: &[],
             compartment_names: &[],
@@ -20088,8 +20200,7 @@ fn derived_resolves_covariate_case_insensitively() {
     // Regression: a covariate carried in the dataset under an uppercase
     // header (`WT`) referenced as lowercase `wt` in a [derived] expression
     // must resolve to the covariate value, not silently evaluate to 0.
-    // build_derived_vars must insert a lowercase alias because
-    // `eval_expression` looks the name up verbatim.
+    // derived_lookup must match the header's lowercase spelling.
     let src = minimal_model_with_derived("WT_DERIVED = wt * 2");
     let parsed = parse_full_model(&src).expect("parse ok");
     let (theta, eta, indiv, _cov, prev) = make_derived_ctx_simple();
@@ -20108,6 +20219,7 @@ fn derived_resolves_covariate_case_insensitively() {
             time: 0.0,
             tafd: 0.0,
             tad: 0.0,
+            cmt: 1.0,
             prev_derived: &prev,
             compartments: &[],
             compartment_names: &[],
@@ -36146,7 +36258,7 @@ fn a_theta_dependent_gather_index_selects_its_level_in_the_recording() {
         })],
     };
     let run = |bc: &Bytecode, th1: f64| {
-        kj::begin();
+        let _rec = kj::begin();
         let th = [kj::Tr::theta(0, 5.0), kj::Tr::theta(1, th1)];
         let y = eval_bytecode_g(bc, &th, &[], &[2.0], &[], &[], &mut Vec::new());
         (y.recorded(), kj::end(Some(vec![y.reg()])))
@@ -37640,6 +37752,842 @@ fn parse_full_model_file_names_the_file_it_cannot_read_or_parse() {
         format!("error parsing the model file {}: Unknown block `[scalings]`", broken.display());
     assert!(err.starts_with(&want), "{err}");
     assert!(!err.contains("cannot read"), "{err}");
+}
+
+/// T11 (#3423): the aggregates take `step=` and a window, `integral()` takes `obs = true`;
+/// each refusal has a passing twin, so a refusal stuck on either side reddens.
+#[test]
+fn parse_dense_aggregate_and_obs_keywords() {
+    let kind_of = |line: &str| {
+        let src = minimal_model_with_derived(line);
+        parse_full_model(&src).map(|p| {
+            let s = p.model.derived_exprs.into_iter().next().unwrap();
+            (s.kind, s.dense_prediction)
+        })
+    };
+    // `step=` + `window=` on max: a dense windowed aggregate reading IPRED.
+    match kind_of("CMAX = max(IPRED, step=0.1, window=12)").unwrap() {
+        (
+            DerivedKind::Aggregate {
+                step: Some(s),
+                window: Some(IntegralWindow::Periodic { period, .. }),
+                ..
+            },
+            true,
+        ) => assert_eq!((s, period), (0.1, 12.0)),
+        _ => panic!("expected a dense windowed aggregate"),
+    }
+    // A row filter still parses ahead of the keywords; without `step=` nothing is dense.
+    match kind_of("CMIN = min(IPRED, TIME > 2, window=12)").unwrap() {
+        (DerivedKind::Aggregate { step: None, window: Some(_), filter: Some(_), .. }, false) => {}
+        _ => panic!("expected a filtered, windowed row aggregate"),
+    }
+    // A bare `max(IPRED)` is unchanged: rows, no window, not dense.
+    assert!(matches!(
+        kind_of("CMAX = max(IPRED)").unwrap(),
+        (DerivedKind::Aggregate { step: None, window: None, .. }, false)
+    ));
+    // `obs = true` puts an IPRED integral on the observation times (not dense); on DV it is
+    // what DV already does.
+    for (line, dense) in [
+        ("A = integral(IPRED, window=12, obs=true)", false),
+        ("A = integral(IPRED, window=12, obs=false)", true),
+        ("A = integral(DV, window=12, obs=true)", false),
+    ] {
+        match kind_of(line).unwrap() {
+            (DerivedKind::Integral { step, .. }, d) => {
+                assert_eq!(d, dense, "{line}");
+                assert_eq!(matches!(step, IntegralStep::ObsTimes), !dense, "{line}");
+            }
+            _ => panic!("{line}: expected an integral"),
+        }
+    }
+    // Refusals, each beside the form that passes.
+    for (bad, needle) in [
+        ("A = max(IPRED, step=0)", "`step=` must be positive"),
+        ("A = min(IPRED, step=-1)", "`step=` must be positive"),
+        (
+            "A = integral(IPRED, window=12, obs=true, step=0.1)",
+            "`obs = true` and `step=` cannot be combined",
+        ),
+        ("A = max(IPRED, window=12, from=0)", "cannot specify both `window=` and `from=`/`to=`"),
+        ("A = max(IPRED, from=0)", "missing required argument `to=`"),
+        ("A = max(IPRED, obs=true)", "max(): keyword arg `obs=` must be followed by a numeric"),
+        ("A = integral(IPRED, window=12, obs=yes)", "`obs=` takes `true` or `false`"),
+    ] {
+        let err = kind_of(bad).err().unwrap_or_else(|| panic!("{bad} must be refused"));
+        assert!(err.contains(needle), "{bad}: {err}");
+    }
+    for good in [
+        "A = max(IPRED, step=0.5)",
+        "A = max(IPRED, from=0, to=12)",
+        "A = integral(IPRED, window=12, step=0.1)",
+    ] {
+        kind_of(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+    }
+}
+
+/// 3d (#3443): `cmt = N` on the aggregates and `integral()` is a positive integer naming a
+/// compartment the model reads: one of its compartments, or a `y[CMT=N]` entry under a
+/// per-compartment output. On a `DV` aggregate it only selects rows. Each refusal has a passing
+/// twin.
+#[test]
+fn parse_derived_cmt_keyword() {
+    let cmt_of = |src: &str| {
+        parse_full_model(src).map(|p| match &p.model.derived_exprs[0].kind {
+            DerivedKind::Aggregate { cmt, .. }
+            | DerivedKind::Integral { cmt, .. }
+            | DerivedKind::At { cmt, .. } => *cmt,
+            DerivedKind::PerRow { .. } => panic!("expected an aggregate, integral or at()"),
+        })
+    };
+    let iv = |line: &str| cmt_of(&minimal_model_with_derived(line));
+    assert_eq!(iv("A = max(IPRED, step=0.1, cmt=1)"), Ok(Some(1)));
+    assert_eq!(iv("A = integral(IPRED, from=0, to=12, cmt=1)"), Ok(Some(1)));
+    assert_eq!(iv("A = max(IPRED, step=0.1)"), Ok(None));
+    // A DV aggregate takes it as a row selection (no grid; no warning about it).
+    let p = parse_full_model(&minimal_model_with_derived("A = max(DV, cmt=1)")).unwrap();
+    assert!(matches!(p.model.derived_exprs[0].kind, DerivedKind::Aggregate { cmt: Some(1), .. }));
+    assert!(
+        !p.model.parse_warnings.iter().any(|w| w.contains("cmt")),
+        "{:?}",
+        p.model.parse_warnings
+    );
+    for (bad, needle) in [
+        ("A = max(IPRED, step=0.1, cmt=0)", "max(): `cmt=` takes a compartment number"),
+        ("A = tmax(IPRED, step=0.1, cmt=1.5)", "tmax(): `cmt=` takes a compartment number"),
+        ("A = integral(IPRED, from=0, to=12, cmt=-2)", "got -2"),
+        // `one_cpt_iv` has one compartment.
+        (
+            "A = min(IPRED, step=0.1, cmt=2)",
+            "`A`: `cmt = 2` names no compartment this model reads; it can read CMT 1",
+        ),
+    ] {
+        let err = iv(bad).err().unwrap_or_else(|| panic!("{bad} must be refused"));
+        assert!(err.contains(needle), "{bad}: {err}");
+    }
+    // A per-compartment output: the `y[CMT=N]` keys, not the state count, are the choices.
+    let per_cmt = |n: usize| {
+        format!(
+            "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+[structural_model]
+  ode(states=[parent, metab, sink])
+[odes]
+  d/dt(parent) = -CL / V * parent
+  d/dt(metab)  = CL / V * parent - metab
+  d/dt(sink)   = metab
+[scaling]
+  y[CMT=1] = parent / V
+  y[CMT=3] = metab / V
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[derived]
+  M = max(IPRED, step=0.1, cmt={n})
+"
+        )
+    };
+    assert_eq!(cmt_of(&per_cmt(3)), Ok(Some(3)));
+    let err = cmt_of(&per_cmt(2)).unwrap_err();
+    assert!(
+        err.contains("`cmt = 2` names no compartment this model reads; it can read CMT 1, 3"),
+        "{err}"
+    );
+    // r1 #1/#3: per-CMT `[scaling]` on a one-compartment closed form. CMT is a label there, so
+    // its keys (above the compartment count) are the choices, and only keys with a scale.
+    let scaled = |n: usize| {
+        let mut s = analytical_model_with_scaling(Some(
+            "  obs_scale[CMT=1] = 1000\n  obs_scale[CMT=3] = 1\n",
+        ));
+        s.push_str(&format!("\n[derived]\n  M = max(IPRED, step=0.1, cmt={n})\n"));
+        s
+    };
+    assert_eq!(cmt_of(&scaled(3)), Ok(Some(3)));
+    let err = cmt_of(&scaled(2)).unwrap_err();
+    assert!(
+        err.contains("`cmt = 2` names no compartment this model reads; it can read CMT 1, 3"),
+        "{err}"
+    );
+    // A per-CMT readout under per-CMT `[scaling]`: only the readout keys with a scale.
+    let both = per_cmt(3).replace("  y[CMT=3]", "  obs_scale[CMT=1] = 1\n  y[CMT=3]");
+    let err = cmt_of(&both).unwrap_err();
+    assert!(
+        err.contains("`cmt = 3` names no compartment this model reads; it can read CMT 1"),
+        "{err}"
+    );
+}
+
+/// #3426 r1 B2: a grid point has no `DV`, so `step=` on an aggregate whose value or filter
+/// reads `DV` is dropped with `W_DERIVED_STEP_IGNORED` (it gave `-inf` / the last grid time),
+/// and kept, silently, when neither does.
+#[test]
+fn parse_dense_aggregate_reading_dv_ignores_step() {
+    for (line, reads_dv) in [
+        ("A = max(DV, step=0.5)", true),
+        ("A = tmax(DV, window=12, step=0.5)", true),
+        ("A = max(IPRED, DV > 0, step=0.5)", true),
+        ("A = max(IPRED, TIME > 0, step=0.5)", false),
+        ("A = max(DV)", false),
+    ] {
+        let p = parse_full_model(&minimal_model_with_derived(line))
+            .unwrap_or_else(|e| panic!("{line}: {e}"));
+        let warned: Vec<&String> = p
+            .model
+            .parse_warnings
+            .iter()
+            .filter(|w| w.contains("W_DERIVED_STEP_IGNORED"))
+            .collect();
+        let s = &p.model.derived_exprs[0];
+        let DerivedKind::Aggregate { step, .. } = &s.kind else { panic!("{line}: aggregate") };
+        let had_step = line.contains("step=");
+        assert_eq!(step.is_some(), had_step && !reads_dv, "{line}");
+        assert_eq!(warned.len(), usize::from(had_step && reads_dv), "{line}: {warned:?}");
+        if let Some(w) = warned.first() {
+            assert!(w.contains("`A`") && w.contains("reads `DV`"), "{line}: {w}");
+        }
+        assert_eq!(s.dense_prediction, had_step && !reads_dv, "{line}");
+    }
+}
+
+/// #3457 (PR #3461 review row 4): a column read on the model grid without `cmt = N` sees
+/// `CMT` as `NaN` at every grid point, so reading `CMT` in its value or filter warns
+/// `W_DERIVED_GRID_CMT_NAN`. The warning is not raised where `CMT` is real: on the rows (no
+/// `step=`, `obs = true`, a `DV` read that drops `step=`), or under `cmt = N`. It is also not
+/// raised when the column does not read `CMT`.
+#[test]
+fn parse_grid_column_reading_cmt_without_cmt_n_warns() {
+    for (line, warns) in [
+        ("A = max(IPRED, CMT == 1, step=0.5)", true),
+        ("A = tmax(IPRED * CMT, window=12, step=0.5)", true),
+        ("A = min(IPRED, cmt == 1, step=0.5)", true),
+        ("A = integral(IPRED, CMT == 1, from=0, to=24)", true),
+        ("A = integral(IPRED * CMT, from=0, to=24, step=0.5)", true),
+        ("A = max(IPRED, CMT == 1, step=0.5, cmt=1)", false),
+        ("A = integral(IPRED, CMT == 1, from=0, to=24, cmt=1)", false),
+        ("A = max(IPRED, CMT == 1)", false),
+        ("A = integral(IPRED, CMT == 1, from=0, to=24, obs = true)", false),
+        ("A = max(DV, CMT == 1, step=0.5)", false),
+        ("A = max(IPRED, TIME > 0, step=0.5)", false),
+        ("A = integral(IPRED, from=0, to=24)", false),
+    ] {
+        let p = parse_full_model(&minimal_model_with_derived(line))
+            .unwrap_or_else(|e| panic!("{line}: {e}"));
+        let warned: Vec<&String> = p
+            .model
+            .parse_warnings
+            .iter()
+            .filter(|w| w.contains("W_DERIVED_GRID_CMT_NAN"))
+            .collect();
+        assert_eq!(warned.len(), usize::from(warns), "{line}: {warned:?}");
+        if let Some(w) = warned.first() {
+            for needle in [
+                "`A`",
+                "reads `CMT`",
+                "`NaN` at every point",
+                "no data row",
+                "Name the compartment with `cmt = N`",
+            ] {
+                assert!(w.contains(needle), "{line}: missing {needle:?}: {w}");
+            }
+        }
+    }
+}
+
+/// `CMT` is a per-row `[derived]` built-in (#3445). Before, nothing bound it, so the
+/// lookup missed and read 0: `if (CMT == 2) IPRED else 0` gave 0 on a CMT=2 row.
+/// Mutation: drop the `CMT` built-in in `derived_lookup` → the `cmt = 2` row is 0.
+#[test]
+fn derived_cmt_is_the_rows_cmt() {
+    let parsed = parse_full_model(&minimal_model_with_derived("R2 = if (CMT == 2) IPRED else 0"))
+        .expect("parse ok");
+    let DerivedKind::PerRow { eval } = &parsed.model.derived_exprs[0].kind else {
+        panic!("expected PerRow");
+    };
+    let (theta, eta, indiv_params, covariates, prev_derived) = make_derived_ctx_simple();
+    let at = |cmt: f64| {
+        eval(&DerivedContext {
+            theta: &theta,
+            eta: &eta,
+            indiv_params: &indiv_params,
+            covariates: &covariates,
+            ipred: 3.5,
+            pred: 0.0,
+            dv: 0.0,
+            time: 1.0,
+            tafd: 1.0,
+            tad: 1.0,
+            cmt,
+            prev_derived: &prev_derived,
+            compartments: &[],
+            compartment_names: &[],
+        })
+    };
+    assert_eq!(at(2.0), 3.5, "a CMT=2 row reads IPRED");
+    assert_eq!(at(1.0), 0.0, "a CMT=1 row reads the else branch");
+}
+
+/// `derived_data_names` (#3445): the `(column, name)` reads only the data can resolve.
+/// An individual parameter (`CL`, any of its three spellings), a compartment
+/// (`central`), a built-in in UPPER or lower case (`IPRED`, `ipred`, `CMT`) and an
+/// earlier `[derived]` column (`KE`) resolve without the data; a covariate (`WT`), an
+/// unknown name (`FOO`) and a wrong-case built-in (`Ipred`, which reads 0) do not.
+/// Mutations: matching built-ins case-insensitively drops `Ipred`; dropping `CMT` from
+/// `DERIVED_BUILTIN_VARS` adds `CMT`.
+#[test]
+fn derived_data_names_are_the_reads_only_the_data_resolves() {
+    let src = minimal_model_with_derived(
+        "KE = CL / v + cl\n  A = central + IPRED + ipred + CMT + KE + ke\n  \
+         F2 = max(IPRED, FOO == 2)\n  LI = Ipred\n  W = WT",
+    );
+    let parsed = parse_full_model(&src).expect("parse ok");
+    let pairs = |c: &str, n: &str| (c.to_string(), n.to_string());
+    assert_eq!(
+        parsed.model.derived_data_names(),
+        &[pairs("F2", "FOO"), pairs("LI", "Ipred"), pairs("W", "WT")],
+    );
+}
+
+/// #3462: a `__cmt_` name is a compartment read only when it is exactly what
+/// `compartments[i]` lowers to. Mutations: drop the round trip (`__cmt_03`, `__cmt_00`
+/// accepted), drop the `MAX_CMT_INDEX` bound (`__cmt_256`, `__cmt_300` accepted).
+#[test]
+fn derived_cmt_index_accepts_only_what_compartments_emits() {
+    for (read, want) in [("__cmt_0", Some(0)), ("__cmt_1", Some(1)), ("__cmt_255", Some(255))] {
+        assert_eq!(derived_cmt_index(read), want, "{read}");
+    }
+    for read in [
+        "__cmt_03",
+        "__cmt_00",
+        "__cmt_+3",
+        "__cmt_256",
+        "__cmt_300",
+        "__cmt_0300",
+        "__cmt_99999999999999999999999",
+        "__cmt_",
+        "__cmt_x",
+        "__cmt_1x",
+        "__CMT_1",
+        "cmt_1",
+    ] {
+        assert_eq!(derived_cmt_index(read), None, "{read}");
+    }
+}
+
+/// Every `compartments[i]` the parser accepts lowers to a name `derived_cmt_index`
+/// accepts, so none of them becomes a data read (#3462). Mutation: change the
+/// lowering's `format!` (e.g. zero-pad it), and indices past 9 are read from the data.
+#[test]
+fn every_compartments_index_lowers_to_a_derived_cmt_index() {
+    let lines: Vec<String> =
+        (0..=MAX_CMT_INDEX).map(|i| format!("  C{i} = compartments[{i}]")).collect();
+    let parsed = parse_full_model(&minimal_model_with_derived(&lines.join("\n"))).expect("parse");
+    assert!(parsed.model.derived_reads().is_empty(), "{:?}", parsed.model.derived_reads());
+    assert!(parsed.model.derived_data_names().is_empty());
+}
+
+/// #3462: a hand-written `__cmt_` name `compartments[i]` would not emit is a data read,
+/// in an expression and in a condition, so #3445 refuses it; a canonical one is not.
+/// Mutation: put `starts_with("__cmt_")` back in `note_derived_reads`.
+#[test]
+fn derived_data_names_hold_the_non_canonical_cmt_names() {
+    let src = minimal_model_with_derived(
+        "  X = __cmt_03 + __cmt_300 + __cmt_ + __cmt_x + __cmt_1 + compartments[2]\n  \
+         Y = max(IPRED, __cmt_00 > 0)",
+    );
+    let parsed = parse_full_model(&src).expect("parse ok");
+    let pairs = |c: &str, n: &str| (c.to_string(), n.to_string());
+    assert_eq!(
+        parsed.model.derived_data_names(),
+        &[
+            pairs("X", "__cmt_03"),
+            pairs("X", "__cmt_300"),
+            pairs("X", "__cmt_"),
+            pairs("X", "__cmt_x"),
+            pairs("Y", "__cmt_00"),
+        ],
+    );
+}
+
+/// What still parses reads what it read before #3462: canonical compartment reads,
+/// bare or subscripted, add no data read beside the covariate.
+#[test]
+fn canonical_cmt_reads_keep_their_reads_list() {
+    let parsed =
+        parse_full_model(&minimal_model_with_derived("  X = __cmt_1 + compartments[0] + WT"))
+            .expect("parse ok");
+    assert_eq!(parsed.model.derived_reads(), &["WT".to_string()]);
+    assert_eq!(parsed.model.derived_data_names(), &[("X".to_string(), "WT".to_string())]);
+}
+
+/// A `__cmt_` name is a compartment read for `uses_compartments` exactly when
+/// `derived_cmt_index` says so, the predicate `note_derived_reads` uses (#3464 review
+/// row 4): a carried column `__cmt_03` is a data read, not a state read, so it neither
+/// routes the column onto the state grid nor gates the `W_DERIVED_CMT_*` warnings. Read
+/// through a value, a row filter and an integrand. Mutation: revert
+/// `expr_refs_compartments` to `starts_with("__cmt_")` (the `false` rows go `true`).
+#[test]
+fn uses_compartments_agrees_with_derived_cmt_index() {
+    let src = minimal_model_with_derived(
+        "  A = __cmt_1\n  B = __cmt_03 + __cmt_300 + __cmt_x\n  C = max(IPRED, __cmt_00 > 0)\n  \
+         D = max(IPRED, __cmt_0 > 0)\n  E = integral(__cmt_03, from=0, to=24)\n  \
+         F = integral(__cmt_1, from=0, to=24)",
+    );
+    let parsed = parse_full_model(&src).expect("parse ok");
+    let uses: Vec<(&str, bool)> =
+        parsed.model.derived_exprs.iter().map(|s| (s.name.as_str(), s.uses_compartments)).collect();
+    assert_eq!(
+        uses,
+        [("A", true), ("B", false), ("C", false), ("D", true), ("E", false), ("F", true)]
+    );
+}
+
+/// #3465: a `[derived]` name in the `__cmt_` prefix (any case) is refused, because
+/// every read of `__cmt_<i>` is a compartment read: the column could never be read
+/// back by name. Every row gets the new arm's full text, never another arm's; a name
+/// with the prefix not leading parses. Mutations: delete the arm (every refused row);
+/// `==` in `cmt_prefix_suffix` (`__CMT_1`, `__Cmt_x`); `derived_cmt_index` in place of
+/// the prefix (`__cmt_01`, `__cmt_300`, `__cmt_x`, `__cmt_`); `contains` in place of
+/// the prefix (`A__cmt_1`).
+#[test]
+fn derived_name_in_the_cmt_prefix_is_refused() {
+    for name in ["__cmt_1", "__cmt_01", "__cmt_300", "__cmt_x", "__cmt_", "__CMT_1", "__Cmt_x"] {
+        let src = minimal_model_with_derived(&format!("  {name} = CL * 100"));
+        let Err(msg) = parse_full_model(&src) else { panic!("{name}: parsed") };
+        assert!(
+            msg.contains(&format!(
+                "[derived] name `{name}` uses the `__cmt_` prefix (matched in any case), which \
+                 is reserved for compartment reads: `compartments[i]` is read as `__cmt_<i>`. \
+                 Rename the column. (E_DERIVED_NAME_CONFLICT)"
+            )),
+            "{name}: {msg}"
+        );
+        for other in [
+            "built-in sdtab column",
+            "theta",
+            "individual-parameter",
+            "compartments[1]",
+            "exceeds",
+            "written by hand",
+            "matches only as written",
+        ] {
+            assert!(!msg.contains(other), "{name}: `{other}` in {msg}");
+        }
+    }
+    for name in ["A__cmt_1", "_cmt_1", "cmt_1"] {
+        let src = minimal_model_with_derived(&format!("  {name} = CL * 100"));
+        let parsed = parse_full_model(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(parsed.model.derived_exprs[0].name, name);
+    }
+}
+
+/// #3465: `compartments[i]` (and the bare canonical `__cmt_<i>`, the same node) reads
+/// compartment `i`'s state whatever else is spelt `__cmt_<i>`: a covariate in any case,
+/// an individual parameter, an earlier `[derived]` column, a compartment name (the last
+/// three built by hand: the parser refuses them). Before, each named source shadowed
+/// the state with 100. Discriminator, every case: the source is still there under its
+/// other spelling (`__CMT_1` reads 100; `__CMT_0` reads the index-1 state). Mutations
+/// in `derived_lookup`: the `derived_cmt_index` check back after the named sources
+/// (every case); between `prev_derived` and the covariates (the `prev_derived` case
+/// only); drop one named source (that case only).
+#[test]
+fn compartments_read_is_never_shadowed_by_a_cmt_spelt_name() {
+    let src = minimal_model_with_derived(
+        "  Y = compartments[1]\n  B = __cmt_1\n  Z = compartments[0]\n  U = __CMT_1\n  \
+         N = __CMT_0",
+    );
+    let parsed = parse_full_model(&src).expect("parse ok");
+    let eval_of = |i: usize| match &parsed.model.derived_exprs[i].kind {
+        DerivedKind::PerRow { eval } => eval,
+        _ => panic!("expected PerRow"),
+    };
+    type Map = std::collections::HashMap<String, f64>;
+    let (theta, eta, base_ip, _, _) = make_derived_ctx_simple();
+    let map = |k: &str| Map::from([(k.to_string(), 100.0)]);
+    let empty = Map::new();
+    let plain_names: Vec<String> = vec!["central".into(), "periph".into()];
+    let shadow_names: Vec<String> = vec!["central".into(), "__CMT_0".into()];
+    let mut ip_shadow = base_ip.clone();
+    ip_shadow.insert("__cmt_1".to_string(), 100.0);
+    let (cov_lo, cov_up, cov_mixed, prev) =
+        (map("__cmt_1"), map("__CMT_1"), map("__Cmt_1"), map("__cmt_1"));
+    // (case, indiv params, covariates, prev_derived, compartment names)
+    let cases: [(&str, &Map, &Map, &Map, &Vec<String>); 6] = [
+        ("covariate __cmt_1", &base_ip, &cov_lo, &empty, &plain_names),
+        ("covariate __CMT_1", &base_ip, &cov_up, &empty, &plain_names),
+        ("covariate __Cmt_1", &base_ip, &cov_mixed, &empty, &plain_names),
+        ("indiv param __cmt_1", &ip_shadow, &empty, &empty, &plain_names),
+        ("prev_derived __cmt_1", &base_ip, &empty, &prev, &plain_names),
+        ("compartment name __CMT_0", &base_ip, &empty, &empty, &shadow_names),
+    ];
+    for (case, ip, cov, prev, names) in cases {
+        let ctx = DerivedContext {
+            theta: &theta,
+            eta: &eta,
+            indiv_params: ip,
+            covariates: cov,
+            ipred: 0.0,
+            pred: 0.0,
+            dv: 0.0,
+            time: 1.0,
+            tafd: 1.0,
+            tad: 1.0,
+            cmt: 1.0,
+            prev_derived: prev,
+            compartments: &[5.0, 7.0],
+            compartment_names: names,
+        };
+        assert_eq!(eval_of(0)(&ctx).to_bits(), 7.0f64.to_bits(), "{case}: compartments[1]");
+        assert_eq!(eval_of(1)(&ctx).to_bits(), 7.0f64.to_bits(), "{case}: bare __cmt_1");
+        assert_eq!(eval_of(2)(&ctx).to_bits(), 5.0f64.to_bits(), "{case}: compartments[0]");
+        // The source is still there under its other spelling (#3473 review row 2).
+        if case == "compartment name __CMT_0" {
+            assert_eq!(eval_of(4)(&ctx), 7.0, "{case}: `__CMT_0` reads the index-1 state");
+        } else {
+            assert_eq!(eval_of(3)(&ctx), 100.0, "{case}: `__CMT_1` still reads the source");
+        }
+    }
+}
+
+/// #3465 (#3473 review row 1): a `[derived]` read of `__cmt_<i>` is always compartment
+/// `i`, so an ODE state, individual parameter, theta or eta in the `__cmt_` prefix (any
+/// case) is refused where it is defined: it would mean one thing there and another in
+/// `[derived]`. Each refusal has its own opening and noun, never the `[derived]` arm's
+/// code; a name with the prefix not leading parses. Mutations: delete the state check
+/// (state rows); delete the parameter check (parameter rows); drop `theta_names` /
+/// `eta_names` from its chain (that row); `contains` in `cmt_prefix_suffix` (negatives).
+#[test]
+fn state_and_parameter_names_in_the_cmt_prefix_are_refused() {
+    let ode = |state: &str, extra: &str| {
+        format!(
+            "
+[parameters]
+  theta TVCL(5.0, 0.0, 1e15)
+  theta TVV(50.0, 0.0, 1e15)
+{extra}  omega ETA_CL ~ 0.09
+  sigma PROP ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  ode(states=[{state}])
+
+[odes]
+  d/dt({state}) = -(CL/V) * {state}
+
+[scaling]
+  y = {state} / V
+
+[error_model]
+  DV ~ proportional(PROP)
+"
+        )
+    };
+    let text = |what: &str, name: &str, noun: &str| {
+        format!(
+            "{what} `{name}` uses the `__cmt_` prefix (matched in any case), which is reserved \
+             for compartment reads: `compartments[i]` is read as `__cmt_<i>`. Rename the {noun}."
+        )
+    };
+    let refused = |src: String, want: String| {
+        let Err(msg) = parse_full_model(&src) else { panic!("parsed: {want}") };
+        assert!(msg.contains(&want), "want {want}\n got {msg}");
+        for other in ["E_DERIVED_NAME_CONFLICT", "column", "#486"] {
+            assert!(!msg.contains(other), "`{other}` in {msg}");
+        }
+    };
+    for state in ["__cmt_0", "__CMT_5", "__Cmt_x"] {
+        refused(ode(state, ""), text("ODE state", state, "state"));
+    }
+    for (name, line) in [("__cmt_1", "  __cmt_1 = CL * 100"), ("__CMT_x", "  __CMT_x = CL")] {
+        let src = minimal_model_with_derived("  Y = IPRED")
+            .replace("[structural_model]", &format!("{line}\n\n[structural_model]"));
+        refused(src, text("parameter name", name, "parameter"));
+    }
+    refused(
+        ode("central", "  theta __Cmt_1(1.0, 0.0, 10.0)\n"),
+        text("parameter name", "__Cmt_1", "parameter"),
+    );
+    refused(
+        ode("central", "  omega __cmt_2 ~ 0.04\n"),
+        text("parameter name", "__cmt_2", "parameter"),
+    );
+    // The prefix not leading: every site parses.
+    parse_full_model(&ode("A__cmt_0", "  theta A__cmt_1(1.0, 0.0, 10.0)\n")).expect("state, theta");
+    let src = minimal_model_with_derived("  Y = IPRED")
+        .replace("[structural_model]", "  cmt_1 = CL\n\n[structural_model]");
+    parse_full_model(&src).expect("parameter");
+}
+
+// ── #3458: `[derived]` name lookup, the per-call map as the oracle ──────────
+
+/// The `[derived]` variable map as `build_derived_vars` built it per evaluation at
+/// `d5feef17c`, copied verbatim (only the name changed). It is the oracle for the
+/// map-free lookup that replaced it (#3458): every read must give the same bits.
+/// It seeds `__cmt_<i>` first, so it agrees with `derived_lookup` only where no source
+/// is spelt `__cmt_<i>`: #3465 moved `compartments[i]` ahead of the named sources, and
+/// `compartments_read_is_never_shadowed_by_a_cmt_spelt_name` pins that difference.
+pub(super) fn reference_derived_vars(ctx: &DerivedContext<'_>) -> HashMap<String, f64> {
+    let mut vars: HashMap<String, f64> = HashMap::new();
+
+    for i in 0..=MAX_CMT_INDEX {
+        vars.insert(format!("__cmt_{i}"), f64::NAN);
+    }
+    for (i, &v) in ctx.compartments.iter().enumerate() {
+        vars.insert(format!("__cmt_{i}"), v); // overwrite sentinel with actual
+    }
+
+    let mut insert_ci = |k: &str, v: f64| {
+        vars.insert(k.to_string(), v);
+        let up = k.to_uppercase();
+        if up != k {
+            vars.insert(up, v);
+        }
+        let lo = k.to_lowercase();
+        if lo != k {
+            vars.insert(lo, v);
+        }
+    };
+
+    for name in ctx.compartment_names.iter() {
+        insert_ci(name, f64::NAN);
+    }
+    for (name, &v) in ctx.compartment_names.iter().zip(ctx.compartments.iter()) {
+        insert_ci(name, v); // overwrite sentinel with actual value
+    }
+
+    for (k, &v) in ctx.indiv_params.iter() {
+        insert_ci(k, v);
+    }
+    for (k, &v) in ctx.covariates.iter() {
+        insert_ci(k, v);
+    }
+    for (k, &v) in ctx.prev_derived.iter() {
+        insert_ci(k, v);
+    }
+    for &(name, val) in &[
+        ("IPRED", ctx.ipred),
+        ("PRED", ctx.pred),
+        ("DV", ctx.dv),
+        ("TIME", ctx.time),
+        ("TAFD", ctx.tafd),
+        ("TAD", ctx.tad),
+        ("CMT", ctx.cmt),
+        ("MACHEPS", f64::EPSILON),
+    ] {
+        vars.insert(name.to_string(), val);
+        vars.insert(name.to_lowercase(), val);
+    }
+    vars
+}
+
+/// A `[derived]` expression evaluated the pre-#3458 way: the reference map and the
+/// `HashMap` evaluator, under the row's model time.
+pub(super) fn reference_derived_eval(expr: &Expression, ctx: &DerivedContext<'_>) -> f64 {
+    let vars = reference_derived_vars(ctx);
+    let _time_guard = ModelTimeGuard::enter(ctx.time);
+    eval_expression(expr, ctx.theta, ctx.eta, &HashMap::new(), &vars, &[])
+}
+
+/// [`reference_derived_eval`] for a `[derived]` filter.
+pub(super) fn reference_derived_filter(cond: &Condition, ctx: &DerivedContext<'_>) -> bool {
+    let vars = reference_derived_vars(ctx);
+    let _time_guard = ModelTimeGuard::enter(ctx.time);
+    eval_condition(cond, ctx.theta, ctx.eta, &HashMap::new(), &vars, &[])
+}
+
+/// Every `[derived]` read the T1 grid evaluates on every context (#3458).
+const DERIVED_LOOKUP_READS: &[&str] = &[
+    "WT",
+    "wt",
+    "Wt",
+    "Crcl",
+    "CRCL",
+    "crcl",
+    "cRCL",
+    "ke",
+    "KE",
+    "V",
+    "v",
+    "KE2",
+    "ke2",
+    "IPRED",
+    "ipred",
+    "Ipred",
+    "TIME",
+    "time",
+    "TAD",
+    "tafd",
+    "CMT",
+    "cmt",
+    "MACHEPS",
+    "macheps",
+    "Macheps",
+    "depot",
+    "DEPOT",
+    "central",
+    "Central",
+    "__cmt_0",
+    "__cmt_1",
+    "__cmt_5",
+    "__cmt_255",
+    "__cmt_256",
+    "__cmt_03",
+    "__cmt_",
+    "__cmt_300",
+    "__cmt_99999999999999999999999",
+    "X",
+    "x",
+    "A",
+    "a",
+    "Ä",
+    "ä",
+    "absent",
+];
+
+/// `read` through the production `[derived]` closures and through the reference map,
+/// asserted bit-identical (both `NaN` counts as equal); the filter `read > c` is
+/// asserted equal at thresholds straddling the value. Returns the reference value.
+fn derived_lookup_matches_reference(ctx: &DerivedContext<'_>, read: &str, cell: &str) -> f64 {
+    let expr = Expression::Variable(read.to_string());
+    let new = build_derived_eval_fn(expr.clone())(ctx);
+    let reference = reference_derived_eval(&expr, ctx);
+    assert!(
+        new.to_bits() == reference.to_bits() || (new.is_nan() && reference.is_nan()),
+        "{cell}: `{read}` reads {new} (bits {:#x}), the reference map {reference} (bits {:#x})",
+        new.to_bits(),
+        reference.to_bits()
+    );
+    let thresholds: &[f64] =
+        if reference.is_finite() { &[reference - 0.5, reference + 0.5] } else { &[0.0] };
+    for &c in thresholds {
+        let cond = Condition::Compare(expr.clone(), CmpOp::Gt, Expression::Literal(c));
+        let new = build_derived_filter_fn(cond.clone())(ctx);
+        assert_eq!(new, reference_derived_filter(&cond, ctx), "{cell}: filter `{read} > {c}`");
+    }
+    reference
+}
+
+fn hmap(pairs: &[(&str, f64)]) -> HashMap<String, f64> {
+    pairs.iter().map(|&(k, v)| (k.to_string(), v)).collect()
+}
+
+/// A `DerivedContext` with distinct built-in values, over the given sources.
+fn derived_lookup_ctx<'a>(
+    indiv: &'a HashMap<String, f64>, cov: &'a HashMap<String, f64>, prev: &'a HashMap<String, f64>,
+    compartments: &'a [f64], names: &'a [String],
+) -> DerivedContext<'a> {
+    DerivedContext {
+        theta: &[],
+        eta: &[],
+        indiv_params: indiv,
+        covariates: cov,
+        ipred: 4.25,
+        pred: 3.0,
+        dv: 5.5,
+        time: 12.0,
+        tafd: 11.0,
+        tad: 2.0,
+        cmt: 1.0,
+        prev_derived: prev,
+        compartments,
+        compartment_names: names,
+    }
+}
+
+/// A `[derived]` read gives the same bits as the per-call map it replaced (#3458), on
+/// every source, every spelling and every precedence collision, through both the
+/// expression and the filter closure.
+///
+/// Mutations of the lookup, each reddening this test: M1/M2 drop the lowercase /
+/// uppercase arm of the ASCII fast path (`wt`, `CRCL`); M3 `__cmt_5` reads 0 instead of
+/// `NaN` (the hand value); M4 a compartment name with no state reads 0 (`depot` on
+/// the empty-state context); M5 covariates ahead of earlier `[derived]` columns (cell
+/// b); M6 built-ins matched case-insensitively (cell d, `Ipred`); M7 the last named
+/// compartment wins even without a state (cell f); M10 a non-ASCII key compared
+/// byte-wise (cell g); M14 the first matching key of one source instead of the last
+/// (cell h). `__cmt_<i>` goes through `derived_cmt_index`, shared with the refusal of
+/// hand-written `__cmt_` names (#3462); its mutants are that function's tests', and
+/// `__cmt_03`, `__cmt_256` and `__cmt_` here read nothing on both sides.
+///
+/// The one read where the map and the lookup differ is refused before a fit runs:
+/// `__cmt_<i>` past `MAX_CMT_INDEX` on a context with more states than that (the map
+/// seeded every state; `compartments[i]` cannot emit it, #3462), so it is not compared.
+#[test]
+fn derived_lookup_matches_the_per_call_map() {
+    let indiv = hmap(&[("ke", 0.1), ("V", 10.0)]);
+    let cov = hmap(&[("WT", 70.0), ("Crcl", 90.0)]);
+    let prev = hmap(&[("KE2", 3.0)]);
+    let names: Vec<String> = vec!["depot".into(), "central".into()];
+    let two = [1.5, 2.5];
+    let many: Vec<f64> = (0..300).map(|i| 100.0 + i as f64).collect();
+    let none: &[String] = &[];
+
+    let mut contexts: Vec<(&str, DerivedContext<'_>)> = vec![
+        ("2 states", derived_lookup_ctx(&indiv, &cov, &prev, &two, &names)),
+        ("no states", derived_lookup_ctx(&indiv, &cov, &prev, &[], &names)),
+        ("300 states", derived_lookup_ctx(&indiv, &cov, &prev, &many, none)),
+    ];
+
+    // Hand values, independent of both engines.
+    let ctx = &contexts[0].1;
+    assert!(derived_lookup_matches_reference(ctx, "__cmt_5", "hand").is_nan());
+    assert_eq!(derived_lookup_matches_reference(ctx, "wt", "hand"), 70.0);
+    assert_eq!(derived_lookup_matches_reference(ctx, "CRCL", "hand"), 90.0);
+    assert_eq!(derived_lookup_matches_reference(ctx, "absent", "hand"), 0.0);
+    assert_eq!(derived_lookup_matches_reference(ctx, "__cmt_256", "hand"), 0.0);
+    assert!(derived_lookup_matches_reference(&contexts[1].1, "depot", "hand").is_nan());
+    assert_eq!(derived_lookup_matches_reference(&contexts[2].1, "__cmt_255", "hand"), 355.0);
+
+    // Collision cells: (a) covariate over individual parameter; (b) earlier
+    // `[derived]` column over covariate; (c) built-in over covariate; (d) a covariate
+    // `Ipred` (built-ins bind only `IPRED`/`ipred`); (e) individual parameter over
+    // compartment name; (f) names `A`, `a` over one state; (g) a non-ASCII key.
+    let x_indiv = hmap(&[("X", 1.0), ("central", 7.0)]);
+    let x_cov = hmap(&[("X", 2.0), ("IPRED", 9.0), ("Ipred", 8.0), ("Ä", 6.0)]);
+    let x_prev = hmap(&[("x", 3.0)]);
+    let empty = HashMap::new();
+    let a_names: Vec<String> = vec!["A".into(), "a".into()];
+    let one = [1.0];
+    let a_cov = hmap(&[("X", 2.0)]);
+    contexts.push(("a", derived_lookup_ctx(&x_indiv, &a_cov, &empty, &two, &names)));
+    contexts.push(("b,c,d,e,g", derived_lookup_ctx(&x_indiv, &x_cov, &x_prev, &two, &names)));
+    contexts.push(("f", derived_lookup_ctx(&empty, &empty, &empty, &one, &a_names)));
+    assert_eq!(derived_lookup_matches_reference(&contexts[4].1, "X", "b"), 3.0);
+    assert_eq!(derived_lookup_matches_reference(&contexts[4].1, "Ipred", "d"), 8.0);
+    assert_eq!(derived_lookup_matches_reference(&contexts[5].1, "a", "f"), 1.0);
+
+    for (cell, ctx) in &contexts {
+        for read in DERIVED_LOOKUP_READS {
+            let refused_past_max = ctx.compartments.len() > MAX_CMT_INDEX + 1
+                && read.starts_with("__cmt_")
+                && derived_cmt_index(read).is_none();
+            if !refused_past_max {
+                derived_lookup_matches_reference(ctx, read, cell);
+            }
+        }
+    }
+
+    // (h) Two keys of ONE source that both resolve a read: the winner is the map's
+    // iteration order, which a fresh `HashMap` reseeds. Same map, same order, so the
+    // production lookup must agree with the reference on every one of 64 maps, and
+    // the maps must cover both winners (else a first-match lookup could pass).
+    let mut winners = std::collections::BTreeSet::new();
+    for _ in 0..64 {
+        let cov = hmap(&[("WT", 1.0), ("wt", 2.0)]);
+        let ctx = derived_lookup_ctx(&empty, &cov, &empty, &[], none);
+        for read in ["WT", "wt"] {
+            winners.insert(derived_lookup_matches_reference(&ctx, read, "h").to_bits());
+        }
+    }
+    assert_eq!(winners.len(), 2, "64 fresh maps must give both collision winners");
 }
 
 /// #3306: a hazard written in `[event_model]` as `TVLAMBDA * exp(ETA_LAMBDA)` is a

@@ -5,6 +5,7 @@ pub mod event_driven;
 pub(crate) mod modified_release;
 pub mod ode_template;
 pub mod one_compartment;
+pub(crate) mod readouts;
 pub(crate) mod sharing_scope;
 pub mod three_compartment;
 pub(crate) mod topology;
@@ -162,12 +163,12 @@ fn pk_params_at_time(
     (model.pk_param_fn)(theta, eta, covariates, time)
 }
 
-/// Whether a closed-form absorption model (transit or inverse-Gaussian) is in the
-/// **flip-flop** regime at this subject's individual parameters, where the `*_amt_g`
-/// closed form would clamp to `0`: domain `ke < KTR = (n+1)/mtt` (transit) /
-/// `ke < 1/(2·MAT·CV²)` (IG) for 1-cpt, the analogous `α < …` for 2-cpt.
+/// Whether an inverse-Gaussian closed-form absorption model is in the **flip-flop**
+/// regime at this subject's individual parameters, where the `*_amt_g` closed form would
+/// clamp to `0`: domain `ke < 1/(2·MAT·CV²)` for 1-cpt, the analogous `α < …` for 2-cpt.
+/// Always `false` for transit, whose closed form serves every rate (#3258).
 ///
-/// Mirrors those exact guards (2-cpt via `*_2cpt_domain_ok`, which also covers the
+/// Mirrors those exact guards (2-cpt via `ig_2cpt_domain_ok`, which also covers the
 /// confluent `α = β` clamp) so prediction and sensitivities route identically. `false`
 /// for other models, for invalid parameters (the `0` is a deliberate optimiser
 /// penalty) and for `NaN` ones (served as `NaN`, #2134).
@@ -180,26 +181,6 @@ pub(crate) fn absorption_flip_flop_at(
         return false;
     }
     match model.pk_model {
-        PkModel::OneCptTransit => {
-            let (n, mtt) = (pk.n_transit(), pk.mtt());
-            if !(mtt > 0.0 && n >= 0.0) {
-                return false;
-            }
-            // 1-cpt clamps inline (`one_cpt_transit_amt_g`) at `!(ke < KTR)`; mirror
-            // that single-exponential guard directly (no confluent-eigenvalue case).
-            let ktr = (n + 1.0) / mtt;
-            !(cl / v1 < ktr)
-        }
-        PkModel::TwoCptTransit => {
-            let (n, mtt) = (pk.n_transit(), pk.mtt());
-            if !(mtt > 0.0 && n >= 0.0 && pk.q() >= 0.0 && pk.v2() > 0.0) {
-                return false;
-            }
-            // Defer to the closed form's own guard: `None` (it clamps to `0`) covers both
-            // flip-flop and confluent `α = β`. Params are valid here, so `None` means "clamps".
-            crate::sens::two_cpt::transit_2cpt_domain_ok::<f64>(cl, v1, pk.q(), pk.v2(), n, mtt)
-                .is_none()
-        }
         PkModel::OneCptIg => {
             let (mat, cv2) = (pk.mat(), pk.cv2());
             if !(mat > 0.0 && cv2 > 0.0) {
@@ -214,8 +195,7 @@ pub(crate) fn absorption_flip_flop_at(
             if !(mat > 0.0 && cv2 > 0.0 && pk.q() >= 0.0 && pk.v2() > 0.0) {
                 return false;
             }
-            // Defer to the IG closed form's own domain guard (flip-flop + confluent),
-            // mirroring the transit arm.
+            // Defer to the IG closed form's own domain guard (flip-flop + confluent).
             crate::sens::two_cpt::ig_2cpt_domain_ok::<f64>(cl, v1, pk.q(), pk.v2(), mat, cv2)
                 .is_none()
         }
@@ -390,6 +370,21 @@ fn iov_occasion_eta<'a, K: AsRef<[f64]>>(
         }
         c
     }
+}
+
+/// The EVID=3/4 rows' parameters of an IOV subject: the reset row's own covariates (#1133)
+/// under its own `OCC` ([`reset_row_occasion`], #1153), BSV only for an unlabelled row. Only
+/// the ODE engine re-seeds `init(...)` from them.
+fn fill_iov_reset_params(
+    model: &CompiledModel, subject: &Subject, theta: &[f64],
+    combined_for: &dyn Fn(u32) -> Vec<f64>, out: &mut Vec<PkParams>,
+) {
+    out.reserve_exact(subject.reset_times.len());
+    out.extend((0..subject.reset_times.len()).map(|r| {
+        let t = subject.param_time_at(subject.reset_times[r]);
+        let combined = combined_for(reset_row_occasion(subject, r).unwrap_or(u32::MAX));
+        pk_params_at_time(model, theta, &combined, subject.reset_cov(r), t)
+    }));
 }
 
 /// The per-record parameters of an IOV subject (pk-only rows under their own occasion,
@@ -642,6 +637,44 @@ pub(crate) fn divide_by_obs_scale(pred: f64, scale: f64) -> f64 {
 pub fn apply_analytic_readout(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], preds: &mut [f64],
 ) {
+    if model.analytic_readout.is_none() {
+        return;
+    }
+    let points: Vec<ReadoutPoint> = (0..preds.len())
+        .map(|i| ReadoutPoint {
+            depot_time: subject.obs_times[i],
+            cov: subject.obs_cov(i),
+            param_time: subject.param_time_obs(i),
+            // `readout_time` is the raw data-file clock (the `$ERROR` convention).
+            readout_time: subject.readout_time(i),
+            obs_cmt: subject.obs_cmts.get(i).copied().unwrap_or(0),
+        })
+        .collect();
+    analytic_readout_at(model, subject, theta, eta, &points, preds);
+}
+
+/// Where one Form C readout is evaluated: an observation ([`apply_analytic_readout`]) or a
+/// dense grid readout (`readouts::individual_predictions_at`), which reads as an added sample.
+pub(crate) struct ReadoutPoint<'a> {
+    /// Engine time the depot amount is reconstructed at.
+    pub(crate) depot_time: f64,
+    /// Covariates the readout and its individual parameters read.
+    pub(crate) cov: &'a std::collections::HashMap<String, f64>,
+    /// `TIME` the individual parameters read.
+    pub(crate) param_time: f64,
+    /// `TIME` the readout expression reads.
+    pub(crate) readout_time: f64,
+    /// `CMT` the readout expression reads (`y[CMT=N]`, #1457).
+    pub(crate) obs_cmt: usize,
+}
+
+/// The core of [`apply_analytic_readout`], over a point list: replaces each `preds[i]`
+/// (the central concentration at `points[i]`) with the readout there. No-op unless
+/// `model.analytic_readout` is set.
+pub(crate) fn analytic_readout_at(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], points: &[ReadoutPoint],
+    preds: &mut [f64],
+) {
     let Some(ar) = &model.analytic_readout else {
         return;
     };
@@ -651,7 +684,7 @@ pub fn apply_analytic_readout(
     let central_slot = n_states.checked_sub(1);
     let need_depot = n_states > 1 && ar.state_names[0] == "depot";
 
-    // Re-evaluate the readout's individual parameters per observation whenever a
+    // Re-evaluate the readout's individual parameters per point whenever a
     // covariate (or the `TIME` builtin) can move them between rows; otherwise a
     // single subject-static snapshot suffices.
     let per_obs = subject.has_tv_covariates()
@@ -661,17 +694,17 @@ pub fn apply_analytic_readout(
     // Depot amounts via superposition state reconstruction (slot 0). Reset subjects with
     // a depot-referencing readout are rejected up front (`reject_depot_readout_with_resets`).
     let depot_amts: Option<Vec<f64>> = if need_depot {
-        let states =
-            analytical_state_at_times(model.pk_model, subject, &static_pk, &subject.obs_times);
+        let times: Vec<f64> = points.iter().map(|p| p.depot_time).collect();
+        let states = analytical_state_at_times(model.pk_model, subject, &static_pk, &times);
         Some(states.iter().map(|s| s.first().copied().unwrap_or(0.0)).collect())
     } else {
         None
     };
     let mut state = vec![0.0_f64; n_states];
-    for (i, pred) in preds.iter_mut().enumerate() {
+    for (i, (pred, pt)) in preds.iter_mut().zip(points).enumerate() {
         let obs_pk;
         let pk_i: &PkParams = if per_obs {
-            obs_pk = (model.pk_param_fn)(theta, eta, subject.obs_cov(i), subject.param_time_obs(i));
+            obs_pk = (model.pk_param_fn)(theta, eta, pt.cov, pt.param_time);
             &obs_pk
         } else {
             &static_pk
@@ -683,14 +716,11 @@ pub fn apply_analytic_readout(
             state[c] = *pred * pk_i.v();
         }
         if let Some(d) = &depot_amts {
-            state[0] = d.get(i).copied().unwrap_or(0.0);
+            state[0] = d[i];
         }
-        let cov = subject.obs_cov(i);
-        let obs_cmt = subject.obs_cmts.get(i).copied().unwrap_or(0);
-        // `OdeReadout::eval` enters this observation's time as the `TIME` guard (#1028).
-        // `readout_time` is the raw data-file clock (the `$ERROR` convention).
-        let t = subject.readout_time(i);
-        *pred = ar.readout.eval(&state, &pk_i.values, theta, eta, cov, obs_cmt, t);
+        // `OdeReadout::eval` enters this point's time as the `TIME` guard (#1028).
+        *pred =
+            ar.readout.eval(&state, &pk_i.values, theta, eta, pt.cov, pt.obs_cmt, pt.readout_time);
     }
 }
 
@@ -705,7 +735,12 @@ pub fn add_analytical_init(
     if model.analytical_init.is_empty() || model.ode_spec.is_some() {
         return;
     }
-    add_analytical_init_with(model, subject, theta, eta, None, preds);
+    add_analytical_init_with(model, subject, theta, eta, None, obs_points(subject), preds);
+}
+
+/// The observations as init points (`add_analytical_init_with`): each at its time, `After`.
+fn obs_points(subject: &Subject) -> impl Iterator<Item = (f64, readouts::ReadSide)> + '_ {
+    subject.obs_times.iter().map(|&t| (t, readouts::ReadSide::After))
 }
 
 /// Core of [`add_analytical_init`]. The amount is laid down at the subject's first record,
@@ -718,14 +753,19 @@ pub fn add_analytical_init(
 /// the first record's, or the reset row's snapshot and written time (#3304,
 /// `nonmem_anchor/reset_init_cf_cov.ctl`). Those inputs drive both `A₀` and its decay
 /// kernel. `eta` is the BSV η the amount reads. Under IOV, `iov = (occ_of, combined_for)`:
-/// observation `j` decays under its occasion `occ_of(j)`'s combined `[η, κ]` (#521 review),
-/// read at the same lay-down inputs — an observation's own covariates or `TIME` never
+/// point `j` decays under its occasion `occ_of(j)`'s combined `[η, κ]` (#521 review),
+/// read at the same lay-down inputs — a point's own covariates or `TIME` never
 /// replace them.
-fn add_analytical_init_with(
+///
+/// `points` are the `(time, side)` the impulse is read at, parallel to `preds`: the
+/// observations (`obs_points`, all `After`), or the dense readouts (#3441), whose `Before`
+/// side at a reset reads the old lay-down (`init_origin_side`).
+pub(crate) fn add_analytical_init_with(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
-    iov: Option<(&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>)>, preds: &mut [f64],
+    iov: Option<(&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>)>,
+    points: impl Iterator<Item = (f64, readouts::ReadSide)>, preds: &mut [f64],
 ) {
-    use crate::sens::provider::{init_origin, init_origin_inputs};
+    use crate::sens::provider::{init_origin_inputs, init_origin_side};
     let t_first = crate::ode::predictions::subject_integration_start(subject);
     // Each origin's snapshot and amounts (one per init), once: index 0 the first record,
     // `1 + r` reset row `r`.
@@ -733,9 +773,9 @@ fn add_analytical_init_with(
     // Under IOV, each (origin, occasion)'s decay parameters, once.
     let mut decays: std::collections::HashMap<(usize, u32), PkParams> =
         std::collections::HashMap::new();
-    for (i, &t) in subject.obs_times.iter().enumerate() {
-        let (origin, row) = init_origin(subject, t_first, t);
-        if t < origin {
+    for (i, (t, side)) in points.enumerate() {
+        let (origin, row) = init_origin_side(subject, t_first, t, side);
+        if t < origin || (t == origin && side == readouts::ReadSide::Before) {
             continue;
         }
         let k = row.map_or(0, |r| r + 1);
@@ -981,9 +1021,9 @@ pub(crate) fn pk_only_row_occasion(subject: &Subject, m: usize) -> Option<u32> {
 /// The occasion label for observation `j`'s `$PK` on the IOV path, or `None` (κ = 0) when
 /// the subject stores no observation labels, as for an unlabelled dose or pk-only row (#3271).
 /// Read by the structural parameters (`fill_iov_record_params`, `fill_iov_record_table`), the
-/// adjoint recorder's records (`record_pk_inputs`) and the reported parameter columns.
-/// `predict_iov`'s `[scaling]` and readout passes reach κ = 0 separately, through
-/// `subject.occasions.is_empty()`.
+/// adjoint recorder's records (`record_pk_inputs`), the reported parameter columns and
+/// `predict_iov`'s per-occasion `[scaling]` and readout passes (#3278); a subject with no
+/// labels at all takes those passes' `subject.occasions.is_empty()` κ = 0 branch.
 /// NONMEM has no spelling of this row (every record carries `OCC`); the data reader labels
 /// every observation or none, so only a hand-built subject reaches `None` with groups present.
 pub(crate) fn obs_row_occasion(subject: &Subject, j: usize) -> Option<u32> {
@@ -1740,15 +1780,7 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
     } else if let Some(ref ode) = model.ode_spec {
         // EVID=3/4 rows: the reset row's own covariates (#1133) under its own `OCC`
         // ([`reset_row_occasion`], #1153). Only the ODE engine re-seeds `init(...)`.
-        reset_params.reserve_exact(subject.reset_times.len());
-        reset_params.extend((0..subject.reset_times.len()).map(|r| {
-            let t = subject.param_time_at(subject.reset_times[r]);
-            let combined = match reset_row_occasion(subject, r) {
-                Some(occ) => combined_for(occ),
-                None => bsv_only_combined.clone(),
-            };
-            pk_params_at_time(model, theta, &combined, subject.reset_cov(r), t)
-        }));
+        fill_iov_reset_params(model, subject, theta, &combined_for, reset_params);
         crate::ode::predictions::event_driven_walk(
             ode,
             subject,
@@ -1760,6 +1792,9 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
             reset_params.as_slice(),
             &pk_only_run_through(model, subject),
             None,
+            0,
+            &[],
+            &mut [],
         )
     } else if walk {
         match absorption_walk::absorption_walk_predictions(
@@ -1856,9 +1891,26 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
     if !model.analytical_init.is_empty() && model.ode_spec.is_none() {
         let occ_of = |j: usize| obs_row_occasion(subject, j).unwrap_or(u32::MAX);
         let iov: (&dyn Fn(usize) -> u32, &dyn Fn(u32) -> Vec<f64>) = (&occ_of, &combined_for);
-        add_analytical_init_with(model, subject, theta, eta_bsv, Some(iov), &mut preds);
+        add_analytical_init_with(
+            model,
+            subject,
+            theta,
+            eta_bsv,
+            Some(iov),
+            obs_points(subject),
+            &mut preds,
+        );
     }
 
+    // The occasion groups of the per-occasion `[scaling]` and readout passes below: the
+    // layout's, then the observations past the end of `occasions`, which
+    // [`obs_row_occasion`] leaves unlabelled (κ = 0, `u32::MAX`) as the structure does
+    // (#3278). The tail is empty unless a hand-built subject labels only some observations.
+    let unlabelled: Vec<usize> = (subject.occasions.len()..preds.len()).collect();
+    let obs_groups = || {
+        let tail = (!unlabelled.is_empty()).then_some((u32::MAX, unlabelled.as_slice()));
+        layout.groups().iter().map(|(occ, obs)| (*occ, obs.as_slice())).chain(tail)
+    };
     // `[scaling]` applied **per occasion** so a κ-dependent scale uses that occasion's κ.
     if !matches!(model.scaling, ScalingSpec::None) {
         // Guard on `subject.occasions`, NOT `occ_groups`: dose-only occasions are groups
@@ -1876,12 +1928,12 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
             // Dividing in place makes "exactly one group" load-bearing: a twice-owned
             // observation would be divided twice.
             debug_assert_eq!(
-                layout.groups().iter().map(|(_, o)| o.len()).sum::<usize>(),
+                obs_groups().map(|(_, o)| o.len()).sum::<usize>(),
                 preds.len(),
                 "every observation is owned by exactly one occasion group"
             );
-            for (occ_id, obs_indices) in layout.groups() {
-                let combined = combined_for(*occ_id);
+            for (occ_id, obs_indices) in obs_groups() {
+                let combined = combined_for(occ_id);
                 let scales = obs_scale_divisors(
                     model,
                     subject,
@@ -1903,11 +1955,11 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
         // Guarded on `subject.occasions` for the scaling pass's reason; unlabelled
         // subjects fall through to the shared κ = 0 call below.
         let raw = preds.clone();
-        for (occ_id, obs_indices) in layout.groups() {
+        for (occ_id, obs_indices) in obs_groups() {
             if obs_indices.is_empty() {
                 continue;
             }
-            let combined = combined_for(*occ_id);
+            let combined = combined_for(occ_id);
             let mut occ_preds = raw.clone();
             apply_analytic_readout(model, subject, theta, &combined, &mut occ_preds);
             for &j in obs_indices {
@@ -2636,6 +2688,9 @@ pub(crate) fn compute_predictions_with_tv_recycle_with_schedule(
                 &scratch.reset,
                 &pk_only_run_through(model, subject),
                 None,
+                0,
+                &[],
+                &mut [],
             )
         } else if let Some(mr) = modified_release::mr_predictions(model, subject, theta, eta) {
             // Closed-form modified-release fast path (#860) for a static multi-route model

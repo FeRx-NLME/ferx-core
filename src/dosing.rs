@@ -225,13 +225,11 @@ pub(crate) fn first_record(subject: &Subject, n_doses: usize) -> Option<FirstRec
 /// not listed: as in the event walk, the segment ending at one is overwritten by its re-seed,
 /// which reads the reset row directly. Generic over the snapshot so the `f64` pass and the dual
 /// walk resolve governance by this one rule.
-#[cfg(feature = "survival")]
 pub(crate) struct GoverningRecords<S> {
     times: Vec<f64>,
     snaps: Vec<S>,
 }
 
-#[cfg(feature = "survival")]
 impl<S> GoverningRecords<S> {
     /// The subject's records, `snapshot` taking each one's. `None` for a subject with none.
     pub(crate) fn new(
@@ -258,6 +256,7 @@ impl<S> GoverningRecords<S> {
     }
 
     /// The record times, ascending.
+    #[cfg(feature = "survival")]
     pub(crate) fn times(&self) -> &[f64] {
         &self.times
     }
@@ -267,6 +266,30 @@ impl<S> GoverningRecords<S> {
     pub(crate) fn at(&self, t: f64) -> &S {
         let i = self.times.partition_point(|&r| r < t).min(self.snaps.len() - 1);
         &self.snaps[i]
+    }
+
+    /// The snapshot a read just **after** every record at `t` sees: the last record at `t`
+    /// when there is one (an observation there reads its own row), else [`Self::at`]. A dense
+    /// readout on its `After` side (#3423) takes this, so its value at an observation time is
+    /// that observation's.
+    pub(crate) fn at_after(&self, t: f64) -> &S {
+        let i = self.times.partition_point(|&r| r <= t);
+        if i > 0 && self.times[i - 1] == t {
+            &self.snaps[i - 1]
+        } else {
+            self.at(t)
+        }
+    }
+
+    /// For a read at `t` (`after`: past every record at `t`) in a stretch that one of `resets`
+    /// ends before the next record: the last record before it, so the stretch stays in its own
+    /// session (#3423). `None` elsewhere. A walk discards that stretch at the reset; a dense
+    /// readout in it does not, and the next record belongs to the next session.
+    pub(crate) fn pre_reset(&self, t: f64, after: bool, resets: &[f64]) -> Option<&S> {
+        let i = self.times.partition_point(|&r| if after { r <= t } else { r < t });
+        let next_record = self.times.get(i).copied().unwrap_or(f64::INFINITY);
+        let ends = resets.iter().any(|&z| (if after { z > t } else { z >= t }) && z <= next_record);
+        ends.then(|| i.checked_sub(1)).flatten().map(|i| &self.snaps[i])
     }
 }
 
@@ -1298,7 +1321,8 @@ pub(crate) fn ss_arrival_is_trough_g<G: crate::sens::num::PkNum>(dose: &DoseEven
 /// TAD folds already used before they were collapsed onto this function; it is deliberately
 /// *not* [`crate::ode::predictions::EVENT_MATCH_TOL`], which answers a different question
 /// (does this break time *name* this event) on a much looser scale.
-const TAD_EPS: f64 = 1e-12;
+/// Also the snap of a `[derived]` `at(…, tad = X)` target onto a dose arrival (#3423).
+pub(crate) const TAD_EPS: f64 = 1e-12;
 
 /// **The** rule for what `TAD` at time `t` is measured from, for one dose — `None` when
 /// this dose has no referent at `t` yet.

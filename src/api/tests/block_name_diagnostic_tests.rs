@@ -220,6 +220,10 @@ fn parse_warning_codes_cover_their_arms_and_fall_through() {
         parse_warning_to_code("[derived] `AUC`: step= ignored (W_DERIVED_STEP_IGNORED)"),
         "W_DERIVED_STEP_IGNORED"
     );
+    assert_eq!(
+        parse_warning_to_code("[derived] `A`: reads `CMT` … (W_DERIVED_GRID_CMT_NAN)"),
+        "W_DERIVED_GRID_CMT_NAN"
+    );
     assert_eq!(parse_warning_to_code("some unrelated parse-time note"), "W_PARSE");
 }
 

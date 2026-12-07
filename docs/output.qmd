@@ -479,9 +479,9 @@ which the fit JSON and the `.fitrx` bundle carry as `starts`.
   qualify it, always present (`[]` when there are none). See [Fit
   status](#fit-status) (#2799).
 - **ofv**: Objective Function Value (-2 log-likelihood)
-- **aic**: Akaike Information Criterion (OFV + 2p); `null` when the reported objective is not a
+- **aic**: Akaike Information Criterion (`ofv_data` + 2p); `null` when the reported objective is not a
   likelihood (a SAEM fit under the default `saem_ofv = saem`, #2973)
-- **bic**: Bayesian Information Criterion (OFV + p * ln(n), with n the number of
+- **bic**: Bayesian Information Criterion (`ofv_data` + p * ln(n), with n the number of
   observations). The Delattre-style variants a model search ranks on (`mixed`,
   `iiv`, `random`) are computed from the same result by `ferx_core::bic()` — see
   [Ranking candidates](api/fitting.qmd#ranking-candidates-bic-variants-and-strictness).

@@ -327,6 +327,7 @@ pub fn ferx_core::SuppliedEtas::from_table(ids: alloc::vec::Vec<alloc::string::S
 pub fn ferx_core::SuppliedEtas::get(&self, id: &str) -> core::option::Option<&[f64]>
 pub fn ferx_core::SuppliedEtas::ids(&self) -> &[alloc::string::String]
 pub fn ferx_core::SuppliedEtas::names(&self) -> &[alloc::string::String]
+pub fn ferx_core::SuppliedEtas::with_kappas(self, ids: alloc::vec::Vec<alloc::string::String>, occasions: alloc::vec::Vec<u32>, names: alloc::vec::Vec<alloc::string::String>, rows: alloc::vec::Vec<alloc::vec::Vec<f64>>) -> core::result::Result<Self, ferx_core::diagnostics::EngineError>
 #[non_exhaustive] pub struct ferx_core::api::SurvivalPredictionOutput
 pub ferx_core::api::SurvivalPredictionOutput::results: alloc::vec::Vec<ferx_core::SurvivalPredictionResult>
 pub ferx_core::api::SurvivalPredictionOutput::warnings: alloc::vec::Vec<alloc::string::String>
@@ -450,6 +451,7 @@ pub fn ferx_core::api::simulate_adaptive<F, C>(model: &ferx_core::CompiledModel,
 pub fn ferx_core::api::simulate_adaptive_from_spec(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, spec: &ferx_core::sim::adaptive::AdaptiveDosingSpec, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::api::simulate_adaptive_from_spec_with_inputs(model: &ferx_core::CompiledModel, population: &ferx_core::Population, inputs: &ferx_core::AdaptiveInputs<'_>, n_sim: usize, spec: &ferx_core::sim::adaptive::AdaptiveDosingSpec, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::api::simulate_adaptive_with_inputs<F, C>(model: &ferx_core::CompiledModel, population: &ferx_core::Population, inputs: &ferx_core::AdaptiveInputs<'_>, n_sim: usize, make_controller: F, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_core::diagnostics::EngineError> where F: core::ops::function::Fn() -> C, C: core::ops::function::FnMut(&ferx_core::sim::adaptive::ControllerCtx<'_>) -> alloc::vec::Vec<ferx_core::sim::adaptive::DoseAction>
+pub fn ferx_core::api::simulate_at_etas_diag(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, etas: &ferx_core::SuppliedEtas, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<ferx_core::SimulationOutput, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::api::simulate_with_options(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<alloc::vec::Vec<ferx_core::SimulationResult>, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::api::simulate_with_options_diag(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<ferx_core::SimulationOutput, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::api::simulate_with_seed(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, seed: u64) -> core::result::Result<alloc::vec::Vec<ferx_core::SimulationResult>, ferx_core::diagnostics::EngineError>
@@ -1890,23 +1892,33 @@ pub struct ferx_core::pk::analytical_absorption::IgAbsorption<T: ferx_core::sens
 pub ferx_core::pk::analytical_absorption::IgAbsorption::lambda: T
 pub ferx_core::pk::analytical_absorption::IgAbsorption::mat: T
 impl<T: ferx_core::sens::num::PkNum> ferx_core::pk::analytical_absorption::TiltedAbsorption<T> for ferx_core::pk::analytical_absorption::IgAbsorption<T>
+pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::convolved_weighted(&self, t: T, k: T, w: T) -> T
 pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::mgf(&self, k: T) -> T
 pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::tilted_cdf(&self, t: T, k: T) -> T
+pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::windowed(&self, t0: T, t1: T, k: T) -> T
 pub struct ferx_core::pk::analytical_absorption::TransitAbsorption<T: ferx_core::sens::num::PkNum>
 pub ferx_core::pk::analytical_absorption::TransitAbsorption::mtt: T
 pub ferx_core::pk::analytical_absorption::TransitAbsorption::n: T
 impl<T: ferx_core::sens::num::PkNum> ferx_core::pk::analytical_absorption::TiltedAbsorption<T> for ferx_core::pk::analytical_absorption::TransitAbsorption<T>
+pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::convolved_weighted(&self, t: T, k: T, w: T) -> T
 pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::mgf(&self, k: T) -> T
 pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::tilted_cdf(&self, t: T, k: T) -> T
+pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::windowed(&self, t0: T, t1: T, k: T) -> T
 pub trait ferx_core::pk::analytical_absorption::TiltedAbsorption<T: ferx_core::sens::num::PkNum>
+pub fn ferx_core::pk::analytical_absorption::TiltedAbsorption::convolved_weighted(&self, t: T, k: T, w: T) -> T
 pub fn ferx_core::pk::analytical_absorption::TiltedAbsorption::mgf(&self, k: T) -> T
 pub fn ferx_core::pk::analytical_absorption::TiltedAbsorption::tilted_cdf(&self, t: T, k: T) -> T
+pub fn ferx_core::pk::analytical_absorption::TiltedAbsorption::windowed(&self, t0: T, t1: T, k: T) -> T
 impl<T: ferx_core::sens::num::PkNum> ferx_core::pk::analytical_absorption::TiltedAbsorption<T> for ferx_core::pk::analytical_absorption::IgAbsorption<T>
+pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::convolved_weighted(&self, t: T, k: T, w: T) -> T
 pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::mgf(&self, k: T) -> T
 pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::tilted_cdf(&self, t: T, k: T) -> T
+pub fn ferx_core::pk::analytical_absorption::IgAbsorption<T>::windowed(&self, t0: T, t1: T, k: T) -> T
 impl<T: ferx_core::sens::num::PkNum> ferx_core::pk::analytical_absorption::TiltedAbsorption<T> for ferx_core::pk::analytical_absorption::TransitAbsorption<T>
+pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::convolved_weighted(&self, t: T, k: T, w: T) -> T
 pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::mgf(&self, k: T) -> T
 pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::tilted_cdf(&self, t: T, k: T) -> T
+pub fn ferx_core::pk::analytical_absorption::TransitAbsorption<T>::windowed(&self, t0: T, t1: T, k: T) -> T
 pub fn ferx_core::pk::analytical_absorption::convolve_1cpt<T: ferx_core::sens::num::PkNum, A: ferx_core::pk::analytical_absorption::TiltedAbsorption<T>>(abs: &A, t: T, ke: T, f_dose_over_v: T) -> T
 pub fn ferx_core::pk::analytical_absorption::convolve_2cpt<T: ferx_core::sens::num::PkNum, A: ferx_core::pk::analytical_absorption::TiltedAbsorption<T>>(abs: &A, t: T, alpha: T, beta: T, k21: T, f_dose_over_v1: T) -> T
 pub mod ferx_core::pk::event_driven
@@ -2142,6 +2154,7 @@ pub fn ferx_core::sens::dual2::Dual2<N>::same_bits_untaped(&self, other: &Self) 
 pub fn ferx_core::sens::dual2::Dual2<N>::select_if(cc: ferx_core::sens::num::BranchCmp, x: Self, y: Self, a: Self, b: Self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::sin(self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::sqrt(self) -> Self
+pub fn ferx_core::sens::dual2::Dual2<N>::transit_series(self, y: Self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::value_only(self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::var(x: f64, dim: usize) -> Self
 pub mod ferx_core::sens::num
@@ -2216,6 +2229,7 @@ pub fn ferx_core::sens::num::PkNum::same_bits_untaped(&self, _other: &Self) -> c
 pub fn ferx_core::sens::num::PkNum::select_if(cc: ferx_core::sens::num::BranchCmp, x: Self, y: Self, a: Self, b: Self) -> Self
 pub fn ferx_core::sens::num::PkNum::sin(self) -> Self
 pub fn ferx_core::sens::num::PkNum::sqrt(self) -> Self
+pub fn ferx_core::sens::num::PkNum::transit_series(self, y: Self) -> Self
 pub fn ferx_core::sens::num::PkNum::value_only(self) -> Self
 pub fn ferx_core::sens::num::PkNum::var(x: f64, dim: usize) -> Self
 impl ferx_core::sens::num::PkNum for f64
@@ -2257,6 +2271,7 @@ pub fn f64::same_bits_untaped(&self, other: &Self) -> core::option::Option<bool>
 pub fn f64::select_if(cc: ferx_core::sens::num::BranchCmp, x: Self, y: Self, a: Self, b: Self) -> Self
 pub fn f64::sin(self) -> Self
 pub fn f64::sqrt(self) -> Self
+pub fn f64::transit_series(self, y: Self) -> Self
 pub fn f64::value_only(self) -> Self
 pub fn f64::var(x: f64, _dim: usize) -> Self
 impl<const N: usize> ferx_core::sens::num::PkNum for ferx_core::sens::dual2::Dual2<N>
@@ -2298,6 +2313,7 @@ pub fn ferx_core::sens::dual2::Dual2<N>::same_bits_untaped(&self, other: &Self) 
 pub fn ferx_core::sens::dual2::Dual2<N>::select_if(cc: ferx_core::sens::num::BranchCmp, x: Self, y: Self, a: Self, b: Self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::sin(self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::sqrt(self) -> Self
+pub fn ferx_core::sens::dual2::Dual2<N>::transit_series(self, y: Self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::value_only(self) -> Self
 pub fn ferx_core::sens::dual2::Dual2<N>::var(x: f64, dim: usize) -> Self
 pub mod ferx_core::sens::ode_provider
@@ -2782,6 +2798,9 @@ pub enum ferx_core::types::AggFunction
 pub ferx_core::types::AggFunction::Max
 pub ferx_core::types::AggFunction::Min
 pub ferx_core::types::AggFunction::Tmax
+pub enum ferx_core::types::AtTarget
+pub ferx_core::types::AtTarget::Tad(f64)
+pub ferx_core::types::AtTarget::Time(f64)
 pub enum ferx_core::types::BloqMethod
 pub ferx_core::types::BloqMethod::Drop
 pub ferx_core::types::BloqMethod::M3
@@ -2852,10 +2871,18 @@ pub fn ferx_core::CovariateStat::label(&self) -> alloc::string::String
 pub fn ferx_core::CovariateStat::literal(&self) -> core::option::Option<f64>
 pub enum ferx_core::types::DerivedKind
 pub ferx_core::types::DerivedKind::Aggregate
+pub ferx_core::types::DerivedKind::Aggregate::cmt: core::option::Option<usize>
 pub ferx_core::types::DerivedKind::Aggregate::filter: core::option::Option<ferx_core::DerivedFilterFn>
 pub ferx_core::types::DerivedKind::Aggregate::func: ferx_core::AggFunction
+pub ferx_core::types::DerivedKind::Aggregate::step: core::option::Option<f64>
 pub ferx_core::types::DerivedKind::Aggregate::value: ferx_core::DerivedEvalFn
+pub ferx_core::types::DerivedKind::Aggregate::window: core::option::Option<ferx_core::IntegralWindow>
+pub ferx_core::types::DerivedKind::At
+pub ferx_core::types::DerivedKind::At::cmt: core::option::Option<usize>
+pub ferx_core::types::DerivedKind::At::target: ferx_core::AtTarget
+pub ferx_core::types::DerivedKind::At::value: ferx_core::DerivedEvalFn
 pub ferx_core::types::DerivedKind::Integral
+pub ferx_core::types::DerivedKind::Integral::cmt: core::option::Option<usize>
 pub ferx_core::types::DerivedKind::Integral::condition: core::option::Option<ferx_core::DerivedFilterFn>
 pub ferx_core::types::DerivedKind::Integral::data_based: bool
 pub ferx_core::types::DerivedKind::Integral::integrand: ferx_core::DerivedEvalFn
@@ -3480,6 +3507,7 @@ pub ferx_core::types::CovariateThetaEstimate::level: core::option::Option<f64>
 pub ferx_core::types::CovariateThetaEstimate::name: alloc::string::String
 pub ferx_core::types::CovariateThetaEstimate::se: core::option::Option<f64>
 pub struct ferx_core::types::DerivedContext<'a>
+pub ferx_core::types::DerivedContext::cmt: f64
 pub ferx_core::types::DerivedContext::compartment_names: &'a [alloc::string::String]
 pub ferx_core::types::DerivedContext::compartments: &'a [f64]
 pub ferx_core::types::DerivedContext::covariates: &'a std::collections::hash::map::HashMap<alloc::string::String, f64>
@@ -3494,6 +3522,7 @@ pub ferx_core::types::DerivedContext::tafd: f64
 pub ferx_core::types::DerivedContext::theta: &'a [f64]
 pub ferx_core::types::DerivedContext::time: f64
 pub struct ferx_core::types::DerivedExprSpec
+pub ferx_core::types::DerivedExprSpec::dense_prediction: bool
 pub ferx_core::types::DerivedExprSpec::kind: ferx_core::DerivedKind
 pub ferx_core::types::DerivedExprSpec::name: alloc::string::String
 pub ferx_core::types::DerivedExprSpec::uses_compartments: bool
@@ -3751,6 +3780,7 @@ pub ferx_core::types::FitResult::data_hash: core::option::Option<alloc::string::
 pub ferx_core::types::FitResult::data_path: core::option::Option<alloc::string::String>
 pub ferx_core::types::FitResult::dw_statistic: f64
 pub ferx_core::types::FitResult::ebe_convergence_warnings: u32
+pub ferx_core::types::FitResult::ebe_kappa_occasions: alloc::vec::Vec<alloc::vec::Vec<u32>>
 pub ferx_core::types::FitResult::ebe_kappas: alloc::vec::Vec<alloc::vec::Vec<nalgebra::base::alias::DVector<f64>>>
 pub ferx_core::types::FitResult::ebe_kappas_by_level: alloc::vec::Vec<ferx_core::LevelKappaEbes>
 pub ferx_core::types::FitResult::environment: ferx_core::environment::EnvironmentInfo
@@ -4358,6 +4388,9 @@ pub enum ferx_core::AggFunction
 pub ferx_core::AggFunction::Max
 pub ferx_core::AggFunction::Min
 pub ferx_core::AggFunction::Tmax
+pub enum ferx_core::AtTarget
+pub ferx_core::AtTarget::Tad(f64)
+pub ferx_core::AtTarget::Time(f64)
 pub enum ferx_core::BicType
 pub ferx_core::BicType::Fixed
 pub ferx_core::BicType::Iiv
@@ -4449,10 +4482,18 @@ pub fn ferx_core::sim::adaptive::DecisionOutcome::label(&self) -> &'static str
 pub fn ferx_core::sim::adaptive::DecisionOutcome::n_dosed(&self) -> usize
 pub enum ferx_core::DerivedKind
 pub ferx_core::DerivedKind::Aggregate
+pub ferx_core::DerivedKind::Aggregate::cmt: core::option::Option<usize>
 pub ferx_core::DerivedKind::Aggregate::filter: core::option::Option<ferx_core::DerivedFilterFn>
 pub ferx_core::DerivedKind::Aggregate::func: ferx_core::AggFunction
+pub ferx_core::DerivedKind::Aggregate::step: core::option::Option<f64>
 pub ferx_core::DerivedKind::Aggregate::value: ferx_core::DerivedEvalFn
+pub ferx_core::DerivedKind::Aggregate::window: core::option::Option<ferx_core::IntegralWindow>
+pub ferx_core::DerivedKind::At
+pub ferx_core::DerivedKind::At::cmt: core::option::Option<usize>
+pub ferx_core::DerivedKind::At::target: ferx_core::AtTarget
+pub ferx_core::DerivedKind::At::value: ferx_core::DerivedEvalFn
 pub ferx_core::DerivedKind::Integral
+pub ferx_core::DerivedKind::Integral::cmt: core::option::Option<usize>
 pub ferx_core::DerivedKind::Integral::condition: core::option::Option<ferx_core::DerivedFilterFn>
 pub ferx_core::DerivedKind::Integral::data_based: bool
 pub ferx_core::DerivedKind::Integral::integrand: ferx_core::DerivedEvalFn
@@ -5341,6 +5382,7 @@ pub ferx_core::DecisionLogEntry::sim: usize
 pub ferx_core::DecisionLogEntry::subject: alloc::string::String
 pub ferx_core::DecisionLogEntry::time: f64
 pub struct ferx_core::DerivedContext<'a>
+pub ferx_core::DerivedContext::cmt: f64
 pub ferx_core::DerivedContext::compartment_names: &'a [alloc::string::String]
 pub ferx_core::DerivedContext::compartments: &'a [f64]
 pub ferx_core::DerivedContext::covariates: &'a std::collections::hash::map::HashMap<alloc::string::String, f64>
@@ -5355,6 +5397,7 @@ pub ferx_core::DerivedContext::tafd: f64
 pub ferx_core::DerivedContext::theta: &'a [f64]
 pub ferx_core::DerivedContext::time: f64
 pub struct ferx_core::DerivedExprSpec
+pub ferx_core::DerivedExprSpec::dense_prediction: bool
 pub ferx_core::DerivedExprSpec::kind: ferx_core::DerivedKind
 pub ferx_core::DerivedExprSpec::name: alloc::string::String
 pub ferx_core::DerivedExprSpec::uses_compartments: bool
@@ -5666,6 +5709,7 @@ pub ferx_core::FitResult::data_hash: core::option::Option<alloc::string::String>
 pub ferx_core::FitResult::data_path: core::option::Option<alloc::string::String>
 pub ferx_core::FitResult::dw_statistic: f64
 pub ferx_core::FitResult::ebe_convergence_warnings: u32
+pub ferx_core::FitResult::ebe_kappa_occasions: alloc::vec::Vec<alloc::vec::Vec<u32>>
 pub ferx_core::FitResult::ebe_kappas: alloc::vec::Vec<alloc::vec::Vec<nalgebra::base::alias::DVector<f64>>>
 pub ferx_core::FitResult::ebe_kappas_by_level: alloc::vec::Vec<ferx_core::LevelKappaEbes>
 pub ferx_core::FitResult::environment: ferx_core::environment::EnvironmentInfo
@@ -6354,6 +6398,7 @@ pub fn ferx_core::SuppliedEtas::from_table(ids: alloc::vec::Vec<alloc::string::S
 pub fn ferx_core::SuppliedEtas::get(&self, id: &str) -> core::option::Option<&[f64]>
 pub fn ferx_core::SuppliedEtas::ids(&self) -> &[alloc::string::String]
 pub fn ferx_core::SuppliedEtas::names(&self) -> &[alloc::string::String]
+pub fn ferx_core::SuppliedEtas::with_kappas(self, ids: alloc::vec::Vec<alloc::string::String>, occasions: alloc::vec::Vec<u32>, names: alloc::vec::Vec<alloc::string::String>, rows: alloc::vec::Vec<alloc::vec::Vec<f64>>) -> core::result::Result<Self, ferx_core::diagnostics::EngineError>
 #[non_exhaustive] pub struct ferx_core::SurvivalPredictionOutput
 pub ferx_core::SurvivalPredictionOutput::results: alloc::vec::Vec<ferx_core::SurvivalPredictionResult>
 pub ferx_core::SurvivalPredictionOutput::warnings: alloc::vec::Vec<alloc::string::String>
@@ -6545,6 +6590,7 @@ pub fn ferx_core::simulate_adaptive<F, C>(model: &ferx_core::CompiledModel, popu
 pub fn ferx_core::simulate_adaptive_from_spec(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, spec: &ferx_core::sim::adaptive::AdaptiveDosingSpec, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::simulate_adaptive_from_spec_with_inputs(model: &ferx_core::CompiledModel, population: &ferx_core::Population, inputs: &ferx_core::AdaptiveInputs<'_>, n_sim: usize, spec: &ferx_core::sim::adaptive::AdaptiveDosingSpec, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::simulate_adaptive_with_inputs<F, C>(model: &ferx_core::CompiledModel, population: &ferx_core::Population, inputs: &ferx_core::AdaptiveInputs<'_>, n_sim: usize, make_controller: F, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_core::diagnostics::EngineError> where F: core::ops::function::Fn() -> C, C: core::ops::function::FnMut(&ferx_core::sim::adaptive::ControllerCtx<'_>) -> alloc::vec::Vec<ferx_core::sim::adaptive::DoseAction>
+pub fn ferx_core::simulate_at_etas_diag(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, etas: &ferx_core::SuppliedEtas, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<ferx_core::SimulationOutput, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::simulate_with_options(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<alloc::vec::Vec<ferx_core::SimulationResult>, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::simulate_with_options_diag(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<ferx_core::SimulationOutput, ferx_core::diagnostics::EngineError>
 pub fn ferx_core::simulate_with_seed(model: &ferx_core::CompiledModel, population: &ferx_core::Population, params: &ferx_core::ModelParameters, n_sim: usize, seed: u64) -> core::result::Result<alloc::vec::Vec<ferx_core::SimulationResult>, ferx_core::diagnostics::EngineError>

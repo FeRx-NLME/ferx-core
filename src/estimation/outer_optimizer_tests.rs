@@ -6916,19 +6916,23 @@ pub(crate) mod outer_fd_fallback {
     /// the clean components reach 9.0e2. `reporting_fd_gradient` runs the same probes, so
     /// both stencils are bounded.
     ///
-    /// Which cap straddles the guard on exactly one side of some coordinate depends on the
-    /// platform's libm and on the M3 objective's last digits: 10 did on Linux aarch64 and
-    /// macOS until #2482 made `log Φ` accurate, after which 8 and 9 do on Linux x86_64
-    /// (one-sided k = 3, 5) and 10 guards nothing. So the test locates its straddle among
-    /// 8–10 rather than hard-coding one, and still fails if none straddles.
+    /// The straddle needs a coordinate whose two probes leave different numbers of subjects
+    /// unconverged, with `max_unconverged_frac` between them. Which cap gives that depends on
+    /// the platform's libm, the M3 objective's last digits and the inner search's stop rules,
+    /// and the default fraction 0.1 rarely falls between the two counts: a cap of 8–10 at the
+    /// default did until #3282, whose gradient-verified ODE steps made the two probes of every
+    /// coordinate converge alike at every cap from 3 to 12 but one. So the test looks for a cap
+    /// (3–12) whose probes differ in their counts on some coordinate, puts the fraction halfway
+    /// between, and still fails if no cap leaves such a coordinate.
     #[test]
     fn a_guarded_reconverged_probe_is_not_differenced_as_a_value() {
+        const N_SUBJ: usize = 10;
         let mut found = false;
-        for cap in [9usize, 8, 10] {
+        for cap in 3usize..=12 {
             let (model, pop, base) = load_iov_fixture(
                 include_str!("../../examples/warfarin_iov_ode_bloq.ferx"),
                 "data/warfarin_iov_bloq.csv",
-                cap,
+                N_SUBJ,
             );
             let d = FitOptions::default();
             let opts = FitOptions {
@@ -6942,11 +6946,40 @@ pub(crate) mod outer_fd_fallback {
             let x = pack_params(params);
             let bounds = compute_bounds(params);
             let fixed = packed_fixed_mask(params);
+            let probe = |k: usize, step: f64| {
+                let mut xw = x.clone();
+                xw[k] = (x[k] + step).clamp(bounds.lower[k], bounds.upper[k]);
+                xw
+            };
             let (one_sided, worst) = crate::pool::with_fit_scope(&opts, || {
                 let mu = compute_mu_k(&model, &params.theta, opts.mu_referencing);
                 let (ehs, _, _, kappas) =
                     run_inner_loop_warm(&model, &pop, params, 500, 1e-8, None, Some(&mu), 0, 0);
                 let warm = joint_warm_starts(&ehs, &kappas);
+                let tol = stencil_inner_tol(opts.inner_tol);
+                // The fraction halfway between the first coordinate's two unconverged counts
+                // that differ: a guard on the side with more of them only.
+                let split = (0..x.len()).filter(|&k| !fixed[k]).find_map(|k| {
+                    let h = 1e-4 * (1.0 + x[k].abs());
+                    let [a, b] = [h, -h].map(|step| {
+                        reconverged_probe_ofv(
+                            &probe(k, step),
+                            params,
+                            &model,
+                            &pop,
+                            &warm,
+                            &opts,
+                            tol,
+                        )
+                        .1
+                        .n_unconverged
+                    });
+                    (a != b).then(|| (a.min(b) as f64 + 0.5) / N_SUBJ as f64)
+                });
+                let Some(frac) = split else {
+                    return (Vec::new(), [0.0; 2]);
+                };
+                let opts = FitOptions { max_unconverged_frac: frac, ..opts.clone() };
                 // The straddle: a coordinate with exactly **one** guarded side. A coordinate
                 // guarded on both sides takes the both-missing arm, where the old wall gave
                 // `1e20 − 1e20 = 0` too, so it cannot see the mutation (review r1 #2). A
@@ -6959,11 +6992,15 @@ pub(crate) mod outer_fd_fallback {
                     let guarded = [h, -h]
                         .iter()
                         .filter(|&&step| {
-                            let mut xw = x.clone();
-                            xw[k] = (x[k] + step).clamp(bounds.lower[k], bounds.upper[k]);
-                            let tol = stencil_inner_tol(opts.inner_tol);
-                            let (f, _) =
-                                reconverged_probe_ofv(&xw, params, &model, &pop, &warm, &opts, tol);
+                            let (f, _) = reconverged_probe_ofv(
+                                &probe(k, step),
+                                params,
+                                &model,
+                                &pop,
+                                &warm,
+                                &opts,
+                                tol,
+                            );
                             !(f.is_finite() && f < 1e19)
                         })
                         .count();
@@ -7002,8 +7039,9 @@ pub(crate) mod outer_fd_fallback {
             }
             found = true;
             // Both worst components: 9.035e2 at cap 10 on Linux aarch64 and macOS, 45.4 at cap 9
-            // on Linux x86_64. The bound is 11× the larger and 19 orders below the 3.1e23 a
-            // differenced `1e20` produces at cap 9 (the mutation, measured).
+            // on Linux x86_64 (before #3282, at the default fraction); 9.035e2 at cap 5 on macOS
+            // since. The bound is 11× the larger and 19 orders below the 3.1e23 a differenced
+            // `1e20` produces at cap 9 (1.9e23 at cap 5; the mutation, measured).
             eprintln!(
                 "MEASURE #2378 cap {cap}: one-sided coordinates {one_sided:?}, worst |g| {worst:?}"
             );
@@ -7012,7 +7050,7 @@ pub(crate) mod outer_fd_fallback {
             }
             break;
         }
-        assert!(found, "fixture: no cap in 8–10 leaves a coordinate with exactly one guarded side");
+        assert!(found, "fixture: no cap in 3–12 leaves a coordinate with exactly one guarded side");
     }
 
     /// #2378: a missing probe (NaN) takes the one-sided difference against the centre, on

@@ -102,6 +102,7 @@ fn the_tad_column_shifts_an_implied_dose_by_its_parents_lag() {
     crate::api::compute_extra_output_columns(
         &model,
         &pop,
+        &pop,
         &model.default_params.theta,
         &[],
         &mut results,

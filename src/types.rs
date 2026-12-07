@@ -1556,6 +1556,13 @@ impl Subject {
             .chain(&self.endpoint_covariates)
     }
 
+    /// The CMT of observation `j`, `1` (the reader's default) for a subject built
+    /// without `obs_cmts`. The one source of the sdtab `CMT` column and the
+    /// `[derived]` `CMT` built-in (#3445), so the two cannot disagree.
+    pub(crate) fn obs_cmt(&self, j: usize) -> usize {
+        self.obs_cmts.get(j).copied().unwrap_or(1)
+    }
+
     /// Covariate snapshot at observation index `j`. Falls back to the
     /// subject-static `covariates` map when per-event snapshots aren't present.
     pub fn obs_cov(&self, j: usize) -> &HashMap<String, f64> {
@@ -1988,6 +1995,21 @@ pub struct Population {
 }
 
 impl Population {
+    /// The id whose second subject comes first in population order, with the 1-based
+    /// positions of its first two subjects (#3469): `1, 2, 3, 2, 1` gives id 2 at 2 and 4. The data reader starts a new
+    /// subject wherever `ID` changes, as NONMEM does, so rows of one ID separated by
+    /// another ID's rows are two subjects with one id.
+    pub(crate) fn repeated_id(&self) -> Option<(&str, usize, usize)> {
+        let mut first: HashMap<&str, usize> = HashMap::with_capacity(self.subjects.len());
+        for (i, s) in self.subjects.iter().enumerate() {
+            if let Some(&j) = first.get(s.id.as_str()) {
+                return Some((&s.id, j + 1, i + 1));
+            }
+            first.insert(&s.id, i);
+        }
+        None
+    }
+
     /// Gaussian observations only. A binary, count, Markov or time-to-event record
     /// is not one; [`Self::n_scored_records`] counts those too.
     pub fn n_obs(&self) -> usize {
@@ -2017,6 +2039,11 @@ impl Population {
     /// covariates are all time-constant, so the existing
     /// `has_tv_covariates()`-based dispatcher routes those subjects
     /// through the fast path automatically.
+    ///
+    /// The prune decides only the route, never a value: `fit()`'s `[derived]` and
+    /// `[output]` pass reads covariate values from the population as read, before
+    /// this prune, so a time-varying column read only there keeps its per-row
+    /// values (#3456).
     ///
     /// Returns the number of subjects whose snapshots were cleared
     /// (for diagnostic / warning purposes).
@@ -5500,8 +5527,8 @@ pub struct CompiledModel {
     /// absorption window, so a mid-profile `TIME` switch or time-varying covariates route to
     /// this exact ODE (`transit()` / `igd()`) equivalent instead (a full boxed sub-model, built
     /// eagerly at parse time so it reuses the whole ODE prediction/sensitivity path unchanged).
-    /// It is also the target of the parameter-dependent flip-flop reroute (`ke` outside the
-    /// tilting convergence domain).
+    /// For IG it is also the target of the parameter-dependent flip-flop reroute (`ke` outside
+    /// the tilting convergence domain); transit's closed form serves every rate (#3258).
     ///
     /// `None` means the model has **no ODE fallback**, for any of three reasons: it is not a
     /// closed-form absorption model at all; it is one the desugar declines by name (a
@@ -5842,7 +5869,7 @@ impl CompiledModel {
 
     /// The spec this model integrates on: its own, or for a closed form its absorption twin's
     /// (a model has one or the other). `None` for a model that never integrates. The twin
-    /// counts even when no current subject reaches it, since the flip-flop reroute is decided
+    /// counts even when no current subject reaches it, since IG's flip-flop reroute is decided
     /// per `(θ, η)` and can reach it at a perturbed point only (#520 review).
     pub(crate) fn integrator_spec(&self) -> Option<&crate::ode::predictions::OdeSpec> {
         self.ode_spec.as_ref().or_else(|| {
@@ -6755,6 +6782,12 @@ impl CompiledModel {
         &self.indiv_param_partials.derived_reads
     }
 
+    /// `(derived column, name)` for each `[derived]` read only the data can resolve
+    /// (#3445): the names `check_derived_names` looks up in the population.
+    pub(crate) fn derived_data_names(&self) -> &[(String, String)] {
+        &self.indiv_param_partials.derived_data_names
+    }
+
     /// Whether some residual magnitude reads the prediction `IPRED` (#3121).
     #[inline]
     pub(crate) fn ruv_reads_prediction(&self) -> bool {
@@ -6878,6 +6911,15 @@ impl CompiledModel {
             None => self.error_spec.variance_at_with_correlations(key, f_pred, sigma, correlations),
         };
         v * ruv_scale
+    }
+
+    /// The compartment names a `[derived]` expression reads: the ODE state names,
+    /// else [`analytical_compartment_names`](Self::analytical_compartment_names).
+    pub(crate) fn derived_state_names(&self) -> &[String] {
+        self.ode_spec
+            .as_ref()
+            .map(|s| s.state_names.as_slice())
+            .unwrap_or_else(|| self.analytical_compartment_names())
     }
 
     /// Canonical compartment names for analytical models, used in `[derived]` expressions.
@@ -7159,6 +7201,9 @@ pub struct DerivedContext<'a> {
     pub time: f64,
     pub tafd: f64,
     pub tad: f64,
+    /// The row's CMT, read as the `CMT` built-in (#3445). A dense grid point has
+    /// no row: there it is the column's `cmt = N`, else `NaN` (#3457).
+    pub cmt: f64,
     pub prev_derived: &'a HashMap<String, f64>,
     /// Raw compartment state at this observation time. For ODE models this is
     /// the solver state `u[i]`; for SDE models these are deterministic ODE states
@@ -7181,14 +7226,30 @@ pub struct DerivedExprSpec {
     /// named ODE state variable.  Used to gate `W_DERIVED_CMT_*` warnings so
     /// they fire only when compartment states are actually requested.
     pub uses_compartments: bool,
+    /// True when the expression reads `IPRED` or `PRED` on a dense model grid (an `integral`
+    /// that is not on the observation times, an aggregate with `step=`, or `at()`, #3423). Gates
+    /// `W_DERIVED_DENSE_UNSUPPORTED` so it fires only where such a read is requested.
+    pub dense_prediction: bool,
 }
 
 pub enum DerivedKind {
     /// Evaluated independently at each observation row.
     PerRow { eval: DerivedEvalFn },
-    /// Reduction over observation rows (max/min/tmax), optionally filtered.
-    /// The scalar is repeated for all rows of the subject.
-    Aggregate { func: AggFunction, value: DerivedEvalFn, filter: Option<DerivedFilterFn> },
+    /// Reduction (max/min/tmax), optionally filtered: over the observation rows, or with
+    /// `step` over a model grid of that step joined with the observation times (#3423).
+    /// Without `window` the scalar is repeated for all rows of the subject; with it each row
+    /// gets its window's value, a window being `[from, to)` plus the left limit at `to`.
+    Aggregate {
+        func: AggFunction,
+        value: DerivedEvalFn,
+        filter: Option<DerivedFilterFn>,
+        step: Option<f64>,
+        window: Option<IntegralWindow>,
+        /// `cmt = N` (#3443): the 1-based compartment the column reads. Grid points read
+        /// compartment `N`, and only observation rows on CMT `N` contribute. `None`: every
+        /// row, and the grid reads the subject's one observed compartment.
+        cmt: Option<usize>,
+    },
     /// Numeric integration over a time window.
     Integral {
         integrand: DerivedEvalFn,
@@ -7202,7 +7263,28 @@ pub enum DerivedKind {
         uses_compartments: bool,
         window: IntegralWindow,
         step: IntegralStep,
+        /// `cmt = N` (#3443), as on [`DerivedKind::Aggregate`].
+        cmt: Option<usize>,
     },
+    /// `at(expr, time = T)` / `at(expr, tad = X)` (#3423): `value` at one dense readout, the
+    /// left limit (the level before any dose at that instant). `time = T` gives one value per
+    /// `EVID=3/4` session on the user's clock; `tad = X` one per row, read `X` after the dose
+    /// that row's `TAD` is measured from.
+    At {
+        value: DerivedEvalFn,
+        target: AtTarget,
+        /// `cmt = N` (#3443), as on [`DerivedKind::Aggregate`].
+        cmt: Option<usize>,
+    },
+}
+
+/// Where [`DerivedKind::At`] reads (#3423).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AtTarget {
+    /// `time = T`: at `TIME = T` on the user's clock, in each session.
+    Time(f64),
+    /// `tad = X`: `X` after the dose the row's `TAD` is measured from.
+    Tad(f64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8853,6 +8935,16 @@ pub struct FitResult {
     /// per group of its own level.
     #[serde(with = "crate::serde_nalgebra::vec_vec_dvector")]
     pub ebe_kappas: Vec<Vec<DVector<f64>>>,
+    /// The occasion label each κ̂ belongs to, parallel to [`Self::ebe_kappas`]:
+    /// `ebe_kappa_occasions[i][k]` is the label (the occasion column's value, or the label
+    /// `iov_occasion` derived) of `ebe_kappas[i][k]` (#3424). The order is the fitted
+    /// subject's occasion groups: occasions with observations in first-seen order, then
+    /// dose-only, pk-only and reset occasions. A subject whose κ̂ is empty has no labels.
+    ///
+    /// Empty when `n_kappa == 0`, and for a fit read from a `.fitrx` written before the
+    /// labels were bundled. Under nested levels (#1082) a label names an occasion cell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ebe_kappa_occasions: Vec<Vec<u32>>,
     /// The level each kappa lives at, parallel to `kappa_names`, for a model with
     /// nested levels (#1082): `kappa K_ST … at STUDY` gives `"STUDY"`. Empty for every
     /// other model, including a single `level` (today's IOV), so their output is

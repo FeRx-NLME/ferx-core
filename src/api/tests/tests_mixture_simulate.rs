@@ -774,9 +774,10 @@ fn a_residual_magnitude_reading_mixnum_is_checked_under_every_class() {
 }
 
 /// The twin-less closed-form flip-flop refusal is checked under every class (#2163
-/// review). A twin-less transit model (`[scaling]` declines the ODE twin) whose class 1
-/// has `ke = 0.5/4 = 0.125 < KTR = 4/20 = 0.2` but whose certain class 2 clears `mult`×
-/// faster: at `mult = 4`, `ke = 0.5 ≥ KTR`, so every class-2 subject's dose-driven profile
+/// review). A twin-less IG model (`[scaling]` declines the ODE twin; `CV² = 1/(2(n+1))` puts its
+/// abscissa at what was transit's `KTR`, transit having no flip-flop regime since #3258) whose
+/// class 1 has `ke = 0.5/4 = 0.125 < 1/(2·20·0.125) = 0.2` but whose certain class 2 clears
+/// `mult`× faster: at `mult = 4`, `ke = 0.5 ≥ 0.2`, so every class-2 subject's dose-driven profile
 /// would clamp to zero. Checked at class 1 alone it passed, and `simulate_with_seed`
 /// returned those zero profiles with `Ok`. Now it is refused, naming class 2, and the same
 /// predicate makes `simulate_with_uncertainty` skip such a draw. `mult = 1.2`
@@ -792,18 +793,18 @@ fn the_flip_flop_refusal_is_checked_under_every_class() {
              sigma PROP ~ 0.01 (sd)\n[mixture]\n  nsub = 2\n  logit(1) = MIXL\n\
              [individual_parameters]\n  \
              CL = if (MIXNUM == 1) TVCL * exp(ETA_CL) else {mult} * TVCL * exp(ETA_CL)\n  \
-             V = TVV\n  NTR = TVNTR\n  MTT = TVMTT\n\
-             [structural_model]\n  pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)\n\
+             V = TVV\n  CV2 = 1 / (2 * (TVNTR + 1))\n  MTT = TVMTT\n\
+             [structural_model]\n  pk one_cpt_ig(cl=CL, v=V, mat=MTT, cv2=CV2)\n\
              [scaling]\n  obs_scale = 1\n[error_model]\n  DV ~ proportional(PROP)\n"
         ))
     };
     let crossing = model("4");
     let err =
         simulate_with_seed(&crossing, &pop, &crossing.default_params, 1, 1).expect_err("refused");
-    assert_eq!(err.diagnostic().map(|d| d.code.as_str()), Some("E_TRANSIT_FLIP_FLOP"));
+    assert_eq!(err.diagnostic().map(|d| d.code.as_str()), Some("E_IG_FLIP_FLOP"));
     assert!(
         err.to_string().starts_with(
-            "one_cpt_transit starts outside the analytic absorption closed form's convergence \
+            "one_cpt_ig starts outside the analytic absorption closed form's convergence \
              domain at typical values (subject 1 under mixture class 2) — the flip-flop regime"
         ),
         "{err}"

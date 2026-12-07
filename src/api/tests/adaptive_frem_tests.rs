@@ -419,12 +419,12 @@ fn drawn_head(n: usize, of: usize, rows: bool) -> String {
 
 const SIMULATE_REMEDY: &str = "To keep each subject's PK with its own covariates, set \
      `SimulateOptions::match_method`, which reassigns the drawn etas by matching them to each \
-     subject's posthoc eta (approximately), or simulate the fitted subjects from the FREM \
-     fit's EBEs with `simulate_adaptive_with_inputs` and `SuppliedEtas`.";
+     subject's posthoc eta (approximately), or simulate the fitted subjects at the FREM \
+     fit's EBEs with `simulate_at_etas_diag` and `SuppliedEtas::from_fit`.";
 const UNCERTAINTY_REMEDY: &str = "`simulate_with_uncertainty` has no matching option: to keep \
      each subject's PK with its own covariates, use `simulate_with_options` with \
-     `SimulateOptions::match_method`, or `simulate_adaptive_with_inputs` with the FREM fit's \
-     EBEs as `SuppliedEtas`.";
+     `SimulateOptions::match_method`, or `simulate_at_etas_diag` with the FREM fit's EBEs as \
+     `SuppliedEtas::from_fit`.";
 const ADAPTIVE_REMEDY: &str = "A controller reading `ControllerCtx::covariates` doses these \
      subjects on covariate values their PK does not follow. Supply the FREM fit's EBEs as \
      `SuppliedEtas` (`AdaptiveInputs::with_etas`), which are conditioned on each subject's \
@@ -516,6 +516,28 @@ fn simulate_with_options_diag_reports_a_drawn_frem_eta() {
         "propensity matching is the named remedy: {:?}",
         matched.warnings
     );
+}
+
+/// #3424 T10: `simulate_at_etas_diag` draws no η, so the warning's premise is false and it
+/// stays silent; the same population through `simulate_with_options_diag` still warns.
+///
+/// Regression: emit the warning on the supplied-η run too → the first assertion fails.
+#[test]
+fn simulate_at_etas_diag_reports_no_drawn_frem_eta() {
+    let m = model("  obs_scale = V", false, [1; 6]);
+    let pop = population([1; 6]);
+    let opts = SimulateOptions { seed: Some(7), ..Default::default() };
+    let etas = SuppliedEtas::from_table(
+        pop.subjects.iter().map(|s| s.id.clone()).collect(),
+        m.eta_names.clone(),
+        vec![vec![0.0; m.eta_names.len()]; pop.subjects.len()],
+    )
+    .unwrap();
+    let supplied = simulate_at_etas_diag(&m, &pop, &m.default_params, &etas, 1, &opts)
+        .expect("simulate at supplied η");
+    assert!(drawn_warnings(&supplied.warnings).is_empty(), "{:?}", supplied.warnings);
+    let drawn = simulate_with_options_diag(&m, &pop, &m.default_params, 1, &opts).unwrap();
+    assert_eq!(drawn_warnings(&drawn.warnings).len(), 1, "{:?}", drawn.warnings);
 }
 
 /// `simulate_with_uncertainty_diag` always draws η, so it always warns on a FREM model,

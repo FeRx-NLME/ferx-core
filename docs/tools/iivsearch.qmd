@@ -57,7 +57,7 @@ cache_dir = "warfarin-iivsearch"
 | `correlation_algorithm` | Pharmpy's derivation | `top_down_exhaustive` over the blocks after any algorithm but `simultaneous_stepwise`, which has no second stage; `skip` stops after the η |
 | `as_fullblock` | `false` | Pharmpy's flag: a bottom-up candidate blocks every η it carries |
 | `block_retries` | `2` | extra starts, on top of `[run] retries + 1`, per η beyond two in a candidate's largest block — a 3-block gets two more, a 4-block four |
-| `[rank] type` | `bic` | the BIC(iiv) — `OFV + n_ω·ln(n_subjects)`, Pharmpy's `bic_iiv`; `bic_mixed` for the mixed BIC, or any other [rank type](search.qmd#ranking-strictness-and-run-settings) |
+| `[rank] type` | `bic` | the BIC(iiv) — `ofv_data + n_ω·ln(n_subjects)`, Pharmpy's `bic_iiv`; `bic_mixed` for the mixed BIC, or any other [rank type](search.qmd#ranking-strictness-and-run-settings) |
 | `[rank] cutoff` | none | the improvement over its parent a candidate must show to replace it |
 
 Pharmpy's default space is `IIV?(@IIV,EXP); COVARIANCE?(IIV,@IIV)` — every
@@ -169,7 +169,7 @@ Each step ranks its candidates **and its parent** on `[rank] type` among
 the models that pass the `[strictness]` gate — Pharmpy's `rank_models` with
 the parent as reference. The parent wins a tie; with a `cutoff` a candidate
 must beat the parent by at least that much. The default criterion is the
-**BIC(iiv)**, `OFV + n_ω·ln(n_subjects)`: the observation-count BIC
+**BIC(iiv)**, `ofv_data + n_ω·ln(n_subjects)`: the observation-count BIC
 systematically mis-ranks variability structures (#1177), which is why this
 tool reads `type = "bic"` as Pharmpy does, as `bic_iiv`. At the end the
 selected model is compared with the **input** the same way, and the input
