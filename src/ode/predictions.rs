@@ -2123,6 +2123,68 @@ fn ss_periodic_forcing_shifted<T: crate::sens::num::PkNum>(
     local
 }
 
+/// The bioavailable mass still inside the built-in absorption kernels at each of `times`
+/// (#3179): the `[derived]` `depot` of a closed-form transit/IG subject its ODE twin serves.
+/// It reads the doses [`add_prepared_input_rate_forcing`] delivers, with the same lags, `F`,
+/// pathway fraction and `SS=1` reset: a bolus leaves `m·S(tad)`, an `SS=1` dose its pulse
+/// train's `m·Σ_j S(tad_j)` (the cycles of [`ss_periodic_forcing_shifted`], stopped by the same
+/// rule), an infusion of window `w` leaves `(m/w)·∫ S` over the window
+/// ([`PreparedInputRate::survival_integral`]). A dose arriving at `t` counts in full, the
+/// analytical `depot`'s dose-before-observation convention. The dense snapshot only: the
+/// subject's kernels read `pk_params_flat`, as on [`ode_predictions_with_states`]' path.
+pub(crate) fn input_rate_undelivered(
+    ode: &OdeSpec, pk_params_flat: &[f64], subject: &Subject, times: &[f64],
+) -> Vec<f64> {
+    let resolved = resolve_subject_doses(subject, &ode.dose_attr_map, pk_params_flat);
+    let doses = &resolved.doses;
+    let prepared = prepare_input_rates(ode, pk_params_flat);
+    let (dose_lagtimes, dose_f_bio) = subject_dose_attrs(&resolved, ode, pk_params_flat);
+    let share =
+        |prep: &PreparedInputRate, age: f64| if age < 0.0 { 0.0 } else { prep.survival(age) };
+    times
+        .iter()
+        .map(|&t| {
+            let gate = ResetGate::at_segment(doses, f64::NEG_INFINITY, t);
+            let mut total = 0.0;
+            for (fi, forcing) in ode.input_rate.iter().enumerate() {
+                for (k, d) in doses.iter().enumerate() {
+                    if d.cmt_idx() != forcing.cmt || !gate.live(doses, k) || !gate.record_reached(d)
+                    {
+                        continue;
+                    }
+                    let rate = prepared.get(fi, k);
+                    let prep = &rate.prep;
+                    let lag = dose_lagtimes[k] + rate.route_lag;
+                    let tad = t - (d.time + lag);
+                    let left = if d.ss && d.ii > 0.0 {
+                        let shift = (lag - d.ii).max(0.0);
+                        let mut sum = 0.0;
+                        for j in 0..SS_EQUILIBRATION_CYCLES {
+                            let term = share(prep, tad_cycle(tad, d.ii, shift, j));
+                            sum += term;
+                            if j >= 1 && sum > 0.0 && term <= SS_TAIL_REL_FLOOR * sum {
+                                break;
+                            }
+                        }
+                        sum
+                    } else if d.is_infusion() {
+                        let window = match d.infusion_def {
+                            crate::types::InfusionDef::RateDefined => dose_f_bio[k] * d.duration,
+                            crate::types::InfusionDef::DurationDefined => d.duration,
+                        };
+                        (prep.survival_integral(tad) - prep.survival_integral(tad - window))
+                            / window
+                    } else {
+                        share(prep, tad)
+                    };
+                    total += rate.frac * dose_f_bio[k] * d.amt * left;
+                }
+            }
+            total
+        })
+        .collect()
+}
+
 /// The `SS=1` reset (#1576) of one integration segment, built once per segment and read
 /// by [`add_prepared_input_rate_forcing`] on every RHS evaluation.
 ///

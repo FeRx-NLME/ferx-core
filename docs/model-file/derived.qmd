@@ -376,10 +376,15 @@ and the compartment state is inaccessible by name — use `compartments[i]` inst
   the superposition path does not support
   (`W_DERIVED_CMT_TV_ANALYTICAL` warning is emitted).
 - **Closed-form transit and inverse-Gaussian models** (`one_cpt_transit`, `two_cpt_transit`,
-  `one_cpt_ig`, `two_cpt_ig`): `compartments[i]` evaluates to `NaN` for a subject the model's
-  ODE equivalent serves, for example one with a steady-state or infusion dose (#1580). That
-  integration's states are not in the closed form's `[depot, central, …]` layout
-  (`W_DERIVED_CMT_TWIN_ANALYTICAL` warning is emitted).
+  `one_cpt_ig`, `two_cpt_ig`): a subject the model's ODE equivalent serves — for example one
+  with a steady-state or infusion dose, or inverse-Gaussian parameters in the flip-flop
+  regime — gets that integration's states in the closed form's `[depot, central, …]` layout
+  (#3179): `depot` is the bioavailable amount not yet absorbed, `central` and `peripheral`
+  are concentrations, as for a subject the closed form serves itself. Where the ODE
+  equivalent serves the subject along a changing timeline (a `TIME`-reading individual
+  parameter, time-varying covariates, or a reset or compartment on/off record),
+  `compartments[i]` evaluates to `NaN` instead (#1580; `W_DERIVED_CMT_TWIN_ANALYTICAL`
+  warning is emitted).
 - **ODE models with a time-varying covariate that an individual parameter reads, or
   individual parameters that read `TIME`** (e.g. `CL = TVCL * (1 + k * TIME)`, #1855): `compartments[i]` is approximate —
   states integrate under the first observation's disposition parameters (`CL`, `V`,

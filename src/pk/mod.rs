@@ -2341,7 +2341,42 @@ pub fn analytical_state_at_times(
         .collect()
 }
 
-/// Superposition of compartment states at each `subject.obs_times`
+/// Whether the ODE `model` serves `subject` in one dense pass from a single parameter
+/// snapshot — no time-varying covariate, reset, compartment on/off row or `TIME` read —
+/// rather than the event-driven walk. For a closed-form transit/IG model's twin this is when
+/// its states map into the closed form's layout ([`twin_states_in_closed_form_layout`],
+/// #3179); outside it they stay `NaN` with `W_DERIVED_CMT_TWIN_ANALYTICAL` (#1580).
+pub(crate) fn twin_states_mappable(model: &CompiledModel, subject: &Subject) -> bool {
+    !(subject.has_tv_covariates() || subject.has_state_events() || model_uses_time_anywhere(model))
+}
+
+/// The ODE twin's states `[central(, periph)]` (amounts) at `times`, rows of `twin_states`, in
+/// the closed-form `primary`'s `[depot, central(, peripheral)]` layout and convention (#3179):
+/// central and peripheral as concentrations (`/V`, `/V2`), `depot` the bioavailable mass still
+/// in the absorption kernel ([`crate::ode::predictions::input_rate_undelivered`], at the twin's
+/// own `twin_pk` snapshot). Floored at `0` like [`analytical_state_at_times`]; an empty row (no
+/// state there) stays empty.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn twin_states_in_closed_form_layout(
+    primary: &CompiledModel, twin_pk: &[f64], twin_ode: &crate::ode::OdeSpec, subject: &Subject,
+    theta: &[f64], eta: &[f64], covariates: &std::collections::HashMap<String, f64>, times: &[f64],
+    twin_states: Vec<Vec<f64>>,
+) -> Vec<Vec<f64>> {
+    let p = (primary.pk_param_fn)(theta, eta, covariates, 0.0);
+    let depot = crate::ode::predictions::input_rate_undelivered(twin_ode, twin_pk, subject, times);
+    let floor = |x: f64| if x < 0.0 { 0.0 } else { x };
+    twin_states
+        .into_iter()
+        .zip(depot)
+        .map(|(row, dep)| match row[..] {
+            [c] => vec![floor(dep), floor(c / p.v())],
+            [c, per] => vec![floor(dep), floor(c / p.v()), floor(per / p.v2())],
+            _ => vec![],
+        })
+        .collect()
+}
+
+/// Superposition of compartment states at each `subject.obs_times`/// Superposition of compartment states at each `subject.obs_times`
 /// ([`analytical_state_at_times`]).
 pub fn predict_all_states(
     pk_model: PkModel, subject: &Subject, pk_params: &PkParams,
@@ -2357,10 +2392,11 @@ pub fn compute_predictions_with_states(
     model: &crate::types::CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> (Vec<f64>, Vec<Vec<f64>>) {
     // A transit/IG subject the closed form can't serve routes to its ODE twin, for IPRED as
-    // in `compute_predictions_with_tv` (#486). The twin's states (`[central(, periph)]`
-    // amounts) are not the closed form's `[depot, central(, peripheral)]` concentrations
-    // `[derived]` names them by, so such a subject reports none (#1580,
-    // `W_DERIVED_CMT_TWIN_ANALYTICAL`).
+    // in `compute_predictions_with_tv` (#486). The twin's `[central(, periph)]` amounts are
+    // mapped into the closed form's `[depot, central(, peripheral)]` layout `[derived]` names
+    // them by (#3179) where `twin_states_mappable`; elsewhere such a subject reports none
+    // (#1580, `W_DERIVED_CMT_TWIN_ANALYTICAL`).
+    let primary = model;
     let closed_form = model.ode_spec.is_none();
     let model = effective_model_for_eval(model, subject, theta, eta);
     let uses_time = model_uses_time_anywhere(model);
@@ -2368,29 +2404,44 @@ pub fn compute_predictions_with_states(
         // ODE path: TV-covariate and reset subjects use the event-driven pass; its states
         // are approximate where `ode_cmt_states_approximate` (`W_DERIVED_CMT_TV_ODE`, #1855).
         let pk = pk_params_at_time(model, theta, eta, &subject.covariates, 0.0);
-        let (mut ipred, states) =
-            if subject.has_tv_covariates() || subject.has_state_events() || uses_time {
-                let mut scratch = EventPkParams::with_capacity_for(subject);
-                compute_event_pk_params_into(model, subject, theta, eta, &mut scratch);
-                crate::ode::predictions::event_driven_with_states(
-                    ode,
-                    subject,
-                    theta,
-                    eta,
-                    &scratch.dose,
-                    &scratch.obs,
-                    &scratch.pk_only,
-                    &scratch.reset,
-                    &pk_only_run_through(model, subject),
-                )
-            } else {
-                // Single-pass: one ODE integration yields both ipred and states.
-                crate::ode::ode_predictions_with_states(ode, &pk.values, theta, eta, subject)
-            };
+        let single_pass = twin_states_mappable(model, subject);
+        let (mut ipred, states) = if !single_pass {
+            let mut scratch = EventPkParams::with_capacity_for(subject);
+            compute_event_pk_params_into(model, subject, theta, eta, &mut scratch);
+            crate::ode::predictions::event_driven_with_states(
+                ode,
+                subject,
+                theta,
+                eta,
+                &scratch.dose,
+                &scratch.obs,
+                &scratch.pk_only,
+                &scratch.reset,
+                &pk_only_run_through(model, subject),
+            )
+        } else {
+            // Single-pass: one ODE integration yields both ipred and states.
+            crate::ode::ode_predictions_with_states(ode, &pk.values, theta, eta, subject)
+        };
         // The sink's tail ([scaling], LTBS, FREM override), as in
         // compute_predictions_with_tv_into_with_schedule (#2259).
         to_observation_scale(model, subject, theta, eta, &mut ipred);
-        (ipred, if closed_form { vec![] } else { states })
+        let states = match (closed_form, single_pass) {
+            (false, _) => states,
+            (true, true) => twin_states_in_closed_form_layout(
+                primary,
+                &pk.values,
+                ode,
+                subject,
+                theta,
+                eta,
+                &subject.covariates,
+                &subject.obs_times,
+                states,
+            ),
+            (true, false) => vec![],
+        };
+        (ipred, states)
     } else {
         // Analytical path: ipred via compute_predictions_with_tv (handles SS, resets,
         // TV covariates); states via predict_all_states (superposition only — valid

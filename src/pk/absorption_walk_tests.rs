@@ -448,7 +448,7 @@ fn walk_2cpt_matches_quadrature_and_twin() {
 /// / `convolve_2cpt` / `convolve_2cpt_peripheral` and the `*_depot` amounts, evaluated once
 /// from each arrival with no windows and no carried state. This pins the walk's **states**
 /// — the kernel `depot`, and the 2-cpt peripheral that the IPRED references only see
-/// through `k21` — which no other reference here can: a closed-form subject the twin serves
+/// through `k21` — which no other reference here can: a TV-covariate subject the twin serves
 /// gets no states at all (warned `W_DERIVED_CMT_TWIN_ANALYTICAL`, #1580), so the twin is not
 /// an oracle for them.
 #[test]

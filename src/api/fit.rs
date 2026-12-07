@@ -63,8 +63,9 @@ fn build_neural_network_infos(model: &CompiledModel) -> Vec<NeuralNetworkInfo> {
 ///
 /// Each subject is classified on the engine that serves it at the fitted `(θ, η̂)`
 /// ([`pk::effective_model_for_eval`], the same call `compute_predictions_with_states`
-/// makes). A closed-form transit/IG subject rerouted to its ODE twin has no states in the
-/// closed form's layout and gets `W_DERIVED_CMT_TWIN_ANALYTICAL` instead (#1580). IOV
+/// makes). A closed-form transit/IG subject rerouted to its ODE twin gets the twin's states
+/// mapped into the closed form's layout where [`pk::twin_states_mappable`] (#3179), and
+/// otherwise none, with `W_DERIVED_CMT_TWIN_ANALYTICAL` instead (#1580). IOV
 /// subjects (non-empty κ) are skipped: their states are empty for a different reason,
 /// `W_DERIVED_CMT_IOV_UNSUPPORTED`.
 ///
@@ -74,7 +75,8 @@ fn build_neural_network_infos(model: &CompiledModel) -> Vec<NeuralNetworkInfo> {
 /// | analytical | either or both | empty → NaN | `_TV_ANALYTICAL` |
 /// | ODE | neither (a reset, or an `[odes]` RHS reading time, keeps one snapshot) | exact | — |
 /// | ODE | either or both | disposition frozen at the first observation | `_TV_ODE` |
-/// | ODE twin of a closed-form transit/IG | any | empty → NaN | `_TWIN_ANALYTICAL` |
+/// | ODE twin of a closed-form transit/IG | neither, and no reset or on/off row | twin, mapped | — |
+/// | ODE twin of a closed-form transit/IG | otherwise | empty → NaN | `_TWIN_ANALYTICAL` |
 ///
 /// The analytical row's `TIME` column asks [`pk::model_uses_time_anywhere`], the
 /// predicate its state routing asks; the ODE row's asks
@@ -96,7 +98,7 @@ pub(crate) fn derived_cmt_time_varying_warnings(
         let eta = eta_hats.get(i).map_or(&[][..], |e| e.as_slice());
         let m = pk::effective_model_for_eval(model, subject, theta, eta);
         if model.ode_spec.is_none() && m.ode_spec.is_some() {
-            twin = true;
+            twin |= !pk::twin_states_mappable(m, subject);
             continue;
         }
         let (slot, tv_cov, time) = if m.ode_spec.is_some() {
@@ -141,10 +143,10 @@ pub(crate) fn derived_cmt_time_varying_warnings(
     if twin {
         out.push(
             "W_DERIVED_CMT_TWIN_ANALYTICAL: closed-form transit/IG model with subjects its \
-             ODE equivalent serves (for example a steady-state or infusion dose, a \
-             TIME-reading parameter, or an inverse-Gaussian flip-flop) — compartment states are \
-             not available for those subjects; [derived] expressions that reference \
-             compartments[i] evaluate to NaN for them."
+             ODE equivalent serves along a changing timeline (a TIME-reading parameter, \
+             time-varying covariates, or a reset or compartment on/off record) — compartment \
+             states are not available for those subjects; [derived] expressions that \
+             reference compartments[i] evaluate to NaN for them."
                 .to_string(),
         );
     }

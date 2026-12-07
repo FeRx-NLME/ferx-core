@@ -925,6 +925,14 @@ pub(crate) fn compute_extra_output_columns(
                         // we re-run the solver at grid points (exact); for analytical models
                         // we evaluate the superposition formula at each grid point.
                         let grid_cmt_states: Vec<Vec<f64>> = if *uses_compartments {
+                            // The engine serving this subject: the model itself, or the ODE
+                            // twin of a closed-form transit/IG model (#1580).
+                            let served = crate::pk::effective_model_for_eval(
+                                model,
+                                subject,
+                                theta,
+                                grid_eta_full,
+                            );
                             if model.n_kappa > 0 {
                                 // IOV subjects: a single fixed PK snapshot (one occasion's
                                 // kappa) cannot represent a dose history spanning multiple
@@ -969,8 +977,8 @@ pub(crate) fn compute_extra_output_columns(
                                 // `ode_predictions_event_driven_with_states`, which
                                 // still computes states via `ode_dense_solve_states`),
                                 // and empty states only for a twin-served closed-form
-                                // subject (#1580), whose twin states have the wrong
-                                // layout. Widening here would make a `[derived]`
+                                // subject outside `twin_states_mappable` (#1580, #3179).
+                                // Widening here would make a `[derived]`
                                 // integral NaN while the adjacent per-obs
                                 // `compartments[i]` column stayed finite.
                                 vec![]
@@ -980,20 +988,14 @@ pub(crate) fn compute_extra_output_columns(
                                 // window (#2732). NaN, like every case here with no valid
                                 // answer.
                                 vec![]
-                            } else if model.ode_spec.is_none()
-                                && crate::pk::effective_model_for_eval(
-                                    model,
-                                    subject,
-                                    theta,
-                                    grid_eta_full,
-                                )
-                                .ode_spec
-                                .is_some()
-                            {
-                                // A closed-form transit/IG subject its ODE twin serves: no
-                                // states in the closed form's layout, as per-obs (#1580).
-                                vec![]
-                            } else if let Some(ref ode) = model.ode_spec {
+                            } else if let Some(ode) = served.ode_spec.as_ref().filter(|_| {
+                                // A closed-form transit/IG subject its ODE twin serves takes the
+                                // twin's dense solve, mapped into the closed form's layout, as
+                                // per-obs (#3179) — or none where that mapping does not apply,
+                                // also as per-obs (#1580).
+                                model.ode_spec.is_some()
+                                    || crate::pk::twin_states_mappable(served, subject)
+                            }) {
                                 // Time-independent params: the disposition is one snapshot
                                 // (t=0) across the grid; the ODE solver supplies its own clock.
                                 // Every dose-record quantity — absorption kernel, pathway
@@ -1002,22 +1004,43 @@ pub(crate) fn compute_extra_output_columns(
                                 // (#1575), as IPRED and the per-obs states read it: a
                                 // time-varying covariate on one of them is not frozen at
                                 // `grid_cov`.
-                                let pk_j = (model.pk_param_fn)(theta, grid_eta_full, grid_cov, 0.0);
+                                let pk_j =
+                                    (served.pk_param_fn)(theta, grid_eta_full, grid_cov, 0.0);
                                 let mut pk_at_dose = Vec::new();
                                 crate::pk::compute_dose_pk_params_into(
-                                    model,
+                                    served,
                                     subject,
                                     theta,
                                     grid_eta_full,
                                     &mut pk_at_dose,
                                 );
-                                crate::ode::predictions::ode_dense_solve_states_reading(
-                                    ode,
-                                    &pk_j.values,
-                                    crate::ode::predictions::DoseReads::PerDose(&pk_at_dose),
-                                    subject,
-                                    &grid_times,
-                                )
+                                let states =
+                                    crate::ode::predictions::ode_dense_solve_states_reading(
+                                        ode,
+                                        &pk_j.values,
+                                        crate::ode::predictions::DoseReads::PerDose(&pk_at_dose),
+                                        subject,
+                                        &grid_times,
+                                    );
+                                if model.ode_spec.is_some() {
+                                    states
+                                } else {
+                                    crate::pk::twin_states_in_closed_form_layout(
+                                        model,
+                                        &pk_j.values,
+                                        ode,
+                                        subject,
+                                        theta,
+                                        grid_eta_full,
+                                        grid_cov,
+                                        &grid_times,
+                                        states,
+                                    )
+                                }
+                            } else if served.ode_spec.is_some() {
+                                // A twin-served subject outside `twin_states_mappable`: no
+                                // states in the closed form's layout, as per-obs (#1580).
+                                vec![]
                             } else if model.is_algebraic() {
                                 // A compartment-free model (#811) has no compartments to
                                 // report on the grid, and its `pk_model` is a placeholder the
