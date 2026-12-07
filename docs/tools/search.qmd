@@ -273,7 +273,7 @@ lower-is-better:
 | `aic` | `FitResult::aic` |
 | `bic` / `bic_mixed` | the mixed BIC — Pharmpy's default and the one its structural and IIV searches rank on |
 | `bic_iiv`, `bic_random`, `bic_fixed` | the other three `calculate_bic` conventions (#1177) |
-| `penalized` | pyDarwin's penalized fitness (#1185): OFV + 10 per estimated θ / Ω / σ element + 100 per failure (non-convergence, no covariance step, \|r\| > 0.95, condition number > 1000), `[rank.penalties]` overlaying any charge — see [Global model search](global-search.qmd#penalized-fitness). The default for `globalsearch`; usable by every tool |
+| `penalized` | pyDarwin-style penalized fitness (#1185): OFV + 10 per estimated θ / Ω / σ element + 100 per failure (non-convergence, no covariance step, \|r\| > 0.95, condition number > 1000), `[rank.penalties]` overlaying any charge — see [Global model search](global-search.qmd#penalized-fitness). The default for `globalsearch`; usable by every tool |
 
 A candidate whose fit reports a SAEM objective — a SAEM fit under the default `saem_ofv = saem`,
 whose objective is not a likelihood and has no AIC/BIC — stops the run with an error naming

@@ -165,10 +165,10 @@ accordingly.
 ferx globalsearch warfarin.ferxsearch --directory warfarin-globalsearch --threads 8
 ```
 
-pyDarwin in ferx: a genetic algorithm (or, with `algorithm = "exhaustive"`,
+A pyDarwin-style genetic algorithm (or, with `algorithm = "exhaustive"`,
 every point) over **one grid** whose axes are the structural categories and
-the `COVARIATE?` pairs of a [`.ferxsearch` file](tools/search.qmd), ranked on
-pyDarwin's **penalized fitness** (`[rank] type = "penalized"`: OFV + 10 per
+the `COVARIATE?` pairs of a [`.ferxsearch` file](tools/search.qmd), ranked on a
+pyDarwin-style **penalized fitness** (`[rank] type = "penalized"`: OFV + 10 per
 estimated parameter + 100 per failure, `[rank.penalties]` overlaying any
 charge). A `[globalsearch]` section picks the algorithm and, under
 `[globalsearch.ga]`, the population size, generations, seed and the
