@@ -676,6 +676,13 @@ mod adaptive_uncertainty_tests;
 #[path = "tests/adaptive_snapshot_verify_tests.rs"]
 mod adaptive_snapshot_verify_tests;
 
+// #947 (S6) C2': each controller dose's `F`, re-derived from primitives and bit-compared
+// with the ledger's `f_applied`, so an `F` the driver took from the wrong PK snapshot
+// fails the run itself rather than only hand-written assertions.
+#[cfg(test)]
+#[path = "tests/adaptive_dose_f_verify_tests.rs"]
+mod adaptive_dose_f_verify_tests;
+
 // #1764: Ω / σ / Ω_IOV shape against the model, and θ length on `fit()`'s initial parameters.
 #[cfg(test)]
 #[path = "tests/param_shape_gate_tests.rs"]

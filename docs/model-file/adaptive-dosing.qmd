@@ -1239,6 +1239,8 @@ is refused with `E_DUPLICATE_SUBJECT_ID` (#3469). The data reader starts a new
 subject wherever `ID` changes, so IDs `1, 2, 1` are three subjects, and a run draws
 each subject's assay noise, κ and mixture class, and matches supplied η, by id.
 
+### The frozen-schedule replay
+
 The replay reproduces the reactive driver's *segment structure* — the driver
 restarts the integrator at every decision time (holds included), so the replay
 feeds those same decision times back in as no-op breaks. It builds the rest of
@@ -1253,10 +1255,16 @@ dose-bookkeeping mismatch that was its own artifact. One builder, so the two sid
 of the oracle cannot segment the timeline differently. Both engines then walk
 the same segments through the same integrator, so the comparison sits at the
 solver's true round-off floor (a small multiple of its error control) rather than
-a wide held-decision slack. A real bookkeeping bug — a dropped dose, wrong
-compartment, double-applied bioavailability — moves a prediction by orders of
-magnitude more, so the tight check still catches it without ever false-positiving
-on a legitimate run.
+a wide held-decision slack. A real bookkeeping bug — a dropped dose, a wrong
+compartment, a dose's bioavailability applied twice or differently from what the
+ledger records — moves a prediction by orders of magnitude more, so the tight
+check still catches it without ever false-positiving on a legitimate run.
+
+The replay reads each controller dose's bioavailability `F` from the ledger, so it
+cannot see an `F` that is wrong but recorded the same way it was applied. The check
+in [Each dose's bioavailability](#each-doses-bioavailability) covers that.
+
+### Re-derived snapshots
 
 On the time-varying-covariate and IOV paths the driver and the replay share
 precomputed per-event / per-occasion PK snapshots, so replay agreement alone would
@@ -1269,6 +1277,25 @@ by both sides and slipping through unnoticed (#748). Which record a decision rea
 ([What a decision reads](#what-a-decision-reads)) is checked the same way: the
 verifier works it out again from the subject's data rows with code of its own, and
 fails the run if the driver read a different row (#1599).
+
+### Each dose's bioavailability
+
+The verifier re-derives every controller dose's `F` from the PK its decision reads
+and compares it, to the bit, with the ledger's `f_applied` (#947). The PK a
+decision reads is:
+
+- with IOV, the decision's own PK: its window's κ, the covariate row in force, and
+  the decision's `TIME`;
+- with time-varying covariates or a `TIME`-dependent PK and no IOV, the PK of the
+  data record in force, at that record's `TIME` (or the t=0 baseline before the
+  first record);
+- otherwise, the t=0 baseline.
+
+The two `TIME` rules differ between records for a model whose PK reads `TIME`
+(#3482); the check follows each. It runs in the subject's `[mixture]` class and
+with any supplied η. It also checks that each decision's ledger rows number the
+doses its log entry reports. A mismatch fails the run and names the subject, the
+decision, the compartment and both values of `F`.
 
 ## Validation
 
