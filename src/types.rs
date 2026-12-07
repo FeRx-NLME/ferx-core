@@ -1995,6 +1995,21 @@ pub struct Population {
 }
 
 impl Population {
+    /// The first subject id that names more than one subject, with the 1-based positions
+    /// of its first two subjects in population order (#3469). The data reader starts a new
+    /// subject wherever `ID` changes, as NONMEM does, so rows of one ID separated by
+    /// another ID's rows are two subjects with one id.
+    pub(crate) fn repeated_id(&self) -> Option<(&str, usize, usize)> {
+        let mut first: HashMap<&str, usize> = HashMap::with_capacity(self.subjects.len());
+        for (i, s) in self.subjects.iter().enumerate() {
+            if let Some(&j) = first.get(s.id.as_str()) {
+                return Some((&s.id, j + 1, i + 1));
+            }
+            first.insert(&s.id, i);
+        }
+        None
+    }
+
     /// Gaussian observations only. A binary, count, Markov or time-to-event record
     /// is not one; [`Self::n_scored_records`] counts those too.
     pub fn n_obs(&self) -> usize {

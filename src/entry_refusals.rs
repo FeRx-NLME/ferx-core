@@ -213,6 +213,30 @@ pub(crate) fn supplied_etas(message: impl Into<String>) -> EngineError {
     coded("E_SUPPLIED_ETAS", None, message.into())
 }
 
+/// `E_DUPLICATE_SUBJECT_ID`: a population in which one subject id names two subjects
+/// ([`Population::repeated_id`](crate::types::Population::repeated_id)), refused where the
+/// run uses the id string as a key (#3469): an adaptive run (its assay noise, κ and
+/// mixture class are drawn per id), `simulate*` on a `[mixture]` model (the class is drawn
+/// per id), and supplied η (matched to subjects by id). `why` is the entry's sentence on
+/// what it keys by id. `fit()` and `simulate*` on any other model key nothing on the id,
+/// so they accept such a population.
+pub(crate) fn repeated_subject_id(
+    population: &crate::types::Population, why: &str,
+) -> Result<(), EngineError> {
+    match population.repeated_id() {
+        None => Ok(()),
+        Some((id, first, second)) => Err(coded(
+            "E_DUPLICATE_SUBJECT_ID",
+            None,
+            format!(
+                "subject id {id} is used by subjects {first} and {second} of the population \
+                 (the data reader starts a new subject wherever ID changes). {why} Give each \
+                 subject a unique ID."
+            ),
+        )),
+    }
+}
+
 /// `E_ADAPTIVE_CONTROLLER_ACTION`: a controller returned an action the driver refuses —
 /// a dose with a non-finite or negative amount, a rate that is not positive and finite,
 /// compartment 0 or one past the model's states, a compartment fed by an input-rate
