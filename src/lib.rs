@@ -4,6 +4,7 @@ pub mod cancel;
 #[cfg(feature = "survival")]
 pub mod categorical;
 pub(crate) mod cold_sort;
+pub(crate) mod columns;
 pub(crate) mod covariate_stats;
 pub mod diagnostics;
 pub(crate) mod dosing;

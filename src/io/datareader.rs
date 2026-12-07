@@ -467,7 +467,7 @@ pub(crate) struct CovariateReads {
     pub exact: HashSet<String>,
     /// `[derived]` reads and the `[output]` echo, matched as both resolve a name: a
     /// column `K` is read by `K`, its all-uppercase or its all-lowercase spelling,
-    /// nothing else (`derived_read_resolves`; the echo since #3476).
+    /// nothing else (`column_read_resolves`; the echo since #3476).
     pub derived: HashSet<String>,
 }
 
@@ -475,10 +475,7 @@ impl CovariateReads {
     /// Whether a consumer reads the dataset column `name`.
     fn reads(&self, name: &str) -> bool {
         self.exact.contains(name)
-            || self
-                .derived
-                .iter()
-                .any(|r| crate::parser::model_parser::derived_read_resolves(name, r))
+            || self.derived.iter().any(|r| crate::columns::column_read_resolves(name, r))
     }
 }
 

@@ -159,9 +159,7 @@ pub(crate) fn check_derived_names(
     let mut diags: Vec<Diagnostic> = model
         .derived_data_names()
         .iter()
-        .filter(|(_, name)| {
-            !keys.iter().any(|k| crate::parser::model_parser::derived_read_resolves(k, name))
-        })
+        .filter(|(_, name)| !keys.iter().any(|k| crate::columns::column_read_resolves(k, name)))
         .map(|(column, name)| derived_unknown_name(model, population, &keys, column, name))
         .collect();
     diags.extend(derived_ambiguous_names(model, population));
@@ -176,15 +174,15 @@ pub(crate) fn check_derived_names(
 /// another are each unique. One diagnostic per distinct set of names, naming the
 /// first subject that carries it.
 fn derived_ambiguous_names(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
-    use crate::parser::model_parser::{derived_ambiguous_message, derived_match, DerivedMatch};
+    use crate::columns::{ambiguous_column_message, column_match, ColumnMatch};
     let mut diags = Vec::new();
     for name in model.derived_reads() {
         let mut sets: Vec<(Vec<&str>, &str)> = Vec::new();
         for (map, id) in population.subjects.iter().flat_map(|s| {
             std::iter::once(&s.covariates).chain(s.record_maps()).map(move |m| (m, s.id.as_str()))
         }) {
-            if let DerivedMatch::Ambiguous(names) =
-                derived_match(map.keys().map(|k| (k.as_str(), ())), name)
+            if let ColumnMatch::Ambiguous(names) =
+                column_match(map.keys().map(|k| (k.as_str(), ())), name)
             {
                 if !sets.iter().any(|(n, _)| *n == names) {
                     sets.push((names, id));
@@ -196,7 +194,7 @@ fn derived_ambiguous_names(model: &CompiledModel, population: &Population) -> Ve
             diags.push(
                 Diagnostic::error(
                     "E_DERIVED_AMBIGUOUS_NAME",
-                    format!("{}.", derived_ambiguous_message(&head, "data columns", &names)),
+                    format!("{}.", ambiguous_column_message(&head, "data columns", &names)),
                 )
                 .with_block("derived")
                 .with_suggestion(format!(
@@ -8598,7 +8596,7 @@ pub(crate) fn output_mixnum_is_class(
 /// Validate `model.output_columns` against known quantities, emitting
 /// `W_OUTPUT_DUPLICATE`, `E_OUTPUT_UNKNOWN_COLUMN` and `E_OUTPUT_AMBIGUOUS_COLUMN`
 /// diagnostics. A covariate or individual-parameter name matches by
-/// `derived_read_resolves` (#3476), the rule the echo reads it by; a `[derived]`
+/// `column_read_resolves` (#3476), the rule the echo reads it by; a `[derived]`
 /// name in any case.
 pub fn validate_output_columns(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
@@ -8643,7 +8641,7 @@ pub fn validate_output_columns(model: &CompiledModel, population: &Population) -
         // An echo of a covariate or individual parameter, matched as `[derived]` reads
         // are (#3476). Synthetic readout parameters (`__ferx_ro_*`, #486) are internal —
         // not user-requestable.
-        let resolves = |n: &&String| crate::parser::model_parser::derived_read_resolves(n, col);
+        let resolves = |n: &&String| crate::columns::column_read_resolves(n, col);
         let known = cov_names.iter().any(|c| resolves(&c)) || indiv_names.iter().any(resolves);
         if known {
             diags.extend(output_ambiguous_column(population, &indiv_names, col));
@@ -8681,27 +8679,27 @@ pub fn validate_output_columns(model: &CompiledModel, population: &Population) -
 fn output_ambiguous_column(
     population: &Population, indiv_names: &[&String], col: &str,
 ) -> Vec<Diagnostic> {
-    use crate::parser::model_parser::{derived_ambiguous_message, derived_match, DerivedMatch};
+    use crate::columns::{ambiguous_column_message, column_match, ColumnMatch};
     let mut sets: Vec<(Vec<&str>, &str)> = Vec::new();
     // The echo reads an individual parameter only on a map that has no match.
     let mut indiv_reached = false;
     for (map, id) in population.subjects.iter().flat_map(|s| {
         std::iter::once(&s.covariates).chain(s.record_maps()).map(move |m| (m, s.id.as_str()))
     }) {
-        match derived_match(map.keys().map(|k| (k.as_str(), ())), col) {
-            DerivedMatch::Ambiguous(names) => {
+        match column_match(map.keys().map(|k| (k.as_str(), ())), col) {
+            ColumnMatch::Ambiguous(names) => {
                 if !sets.iter().any(|(n, _)| *n == names) {
                     sets.push((names, id));
                 }
             }
-            DerivedMatch::None => indiv_reached = true,
-            DerivedMatch::One(()) => {}
+            ColumnMatch::None => indiv_reached = true,
+            ColumnMatch::One(()) => {}
         }
     }
     let ambiguous = |head: String, noun: &str, names: &[&str]| {
         Diagnostic::error(
             "E_OUTPUT_AMBIGUOUS_COLUMN",
-            format!("{}.", derived_ambiguous_message(&head, noun, names)),
+            format!("{}.", ambiguous_column_message(&head, noun, names)),
         )
         .with_block("output")
         .with_suggestion(format!("write one of {} as it is spelt", crate::levels::and_list(names)))
@@ -8721,8 +8719,8 @@ fn output_ambiguous_column(
     if !indiv_reached {
         return Vec::new();
     }
-    match derived_match(indiv_names.iter().map(|n| (n.as_str(), ())), col) {
-        DerivedMatch::Ambiguous(names) => {
+    match column_match(indiv_names.iter().map(|n| (n.as_str(), ())), col) {
+        ColumnMatch::Ambiguous(names) => {
             vec![ambiguous(format!("[output] column `{col}`"), "individual parameters", &names)]
         }
         _ => Vec::new(),

@@ -1,4 +1,4 @@
-//! Tier-1 tests for #3476: the `[output]` echo resolves a name by `derived_match`, never
+//! Tier-1 tests for #3476: the `[output]` echo resolves a name by `column_match`, never
 //! by a `HashMap`'s iteration order. Before, it took the first `eq_ignore_ascii_case`
 //! hit, so data columns `WT` and `wt` gave each row a random one of the two.
 

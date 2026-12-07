@@ -1,4 +1,5 @@
 use crate::cold_sort::ColdSort;
+use crate::columns::{ambiguous_column_message, column_match, column_read_resolves, ColumnMatch};
 use crate::parser::covariate_model::CovariateStatBindings;
 use crate::sens::num::NonRecRead;
 use crate::sim::adaptive::{
@@ -7813,26 +7814,6 @@ fn build_derived_filter_fn(cond: Condition) -> DerivedFilterFn {
     })
 }
 
-/// Whether a `[derived]` read of `read` resolves to the value stored under `key`
-/// (a data column, individual parameter, compartment or earlier `[derived]`
-/// column): the read must equal the key verbatim, uppercased or lowercased. So
-/// `Wt` reads neither `wT` nor `WT` — only those three spellings of the key
-/// resolve (#2599). The one rule for evaluation (`derived_lookup`) and the parse-
-/// and read-time checks alike.
-pub(crate) fn derived_read_resolves(key: &str, read: &str) -> bool {
-    if !key.is_ascii() {
-        // `str::to_lowercase` has context rules (a final sigma) with no byte-wise
-        // equivalent, so a non-ASCII key keeps the allocating comparison.
-        return read == key || read == key.to_uppercase() || read == key.to_lowercase();
-    }
-    // An ASCII key's case maps are byte-wise, so compare without allocating (#3458).
-    let (r, k) = (read.as_bytes(), key.as_bytes());
-    r.len() == k.len()
-        && (r == k
-            || r.iter().zip(k).all(|(a, b)| *a == b.to_ascii_uppercase())
-            || r.iter().zip(k).all(|(a, b)| *a == b.to_ascii_lowercase()))
-}
-
 /// Name resolution for `[derived]` expressions and filters: every name reads
 /// straight from the context through `derived_lookup`; an unknown name reads 0.0.
 struct DerivedEnv<'c, 'a>(&'c DerivedContext<'a>);
@@ -7852,72 +7833,14 @@ impl EvalEnv for DerivedEnv<'_, '_> {
     }
 }
 
-/// Which key of one source a `[derived]` read names (#3474).
-pub(crate) enum DerivedMatch<'k, V> {
-    /// No key resolves the read.
-    None,
-    /// The key spelt exactly as the read, else the single key the read is the
-    /// upper- or lower-case spelling of.
-    One(V),
-    /// Two or more keys resolve the read and none is spelt as written: their
-    /// names, sorted.
-    Ambiguous(Vec<&'k str>),
-}
-
-/// The one implementation of the `[derived]` name rule within a source (#3474): a
-/// read names the key spelt exactly as written; otherwise the **one** key it
-/// resolves (`derived_read_resolves`: the read is that key's all-upper or all-lower
-/// spelling, so `WT` resolves `Wt`, `Wt` only `Wt`); two or
-/// more such keys are ambiguous. Never the iteration order of a `HashMap`, which
-/// gave `WT` and `wt` a per-row random winner. `derived_lookup` passes values;
-/// the parse- and read-time refusals pass the keys themselves.
-pub(crate) fn derived_match<'k, V>(
-    entries: impl IntoIterator<Item = (&'k str, V)>, read: &str,
-) -> DerivedMatch<'k, V> {
-    let mut first: Option<(&'k str, V)> = None;
-    let mut others: Vec<&'k str> = Vec::new();
-    for (k, v) in entries {
-        if k == read {
-            return DerivedMatch::One(v);
-        }
-        if derived_read_resolves(k, read) {
-            if first.is_none() {
-                first = Some((k, v));
-            } else {
-                others.push(k);
-            }
-        }
-    }
-    match first {
-        None => DerivedMatch::None,
-        Some((_, v)) if others.is_empty() => DerivedMatch::One(v),
-        Some((k, _)) => {
-            others.push(k);
-            others.sort_unstable();
-            DerivedMatch::Ambiguous(others)
-        }
-    }
-}
-
-/// The message of `E_DERIVED_AMBIGUOUS_NAME` (#3474): `head` (which read), the
-/// source's plural `noun`, and the sorted `names` the read matches by case alone.
-pub(crate) fn derived_ambiguous_message(head: &str, noun: &str, names: &[&str]) -> String {
-    format!(
-        "{head}, which matches the {noun} {} but none of them as written: a name reads the \
-         key spelt exactly as written, otherwise the single key it is the all-upper- or \
-         all-lower-case spelling of. Write one of them as it is spelt",
-        crate::levels::and_list(names)
-    )
-}
-
-/// `derived_match` over a context map: `Some(v)` for a match, `Some(NaN)` for an
+/// `column_match` over a context map: `Some(v)` for a match, `Some(NaN)` for an
 /// ambiguous read, which stops the search rather than falling through to the next
 /// source; `None` when no key resolves.
 fn derived_source_value(source: &HashMap<String, f64>, read: &str) -> Option<f64> {
-    match derived_match(source.iter().map(|(k, &v)| (k.as_str(), v)), read) {
-        DerivedMatch::None => None,
-        DerivedMatch::One(v) => Some(v),
-        DerivedMatch::Ambiguous(_) => Some(f64::NAN),
+    match column_match(source.iter().map(|(k, &v)| (k.as_str(), v)), read) {
+        ColumnMatch::None => None,
+        ColumnMatch::One(v) => Some(v),
+        ColumnMatch::Ambiguous(_) => Some(f64::NAN),
     }
 }
 
@@ -7929,10 +7852,10 @@ fn derived_source_value(source: &HashMap<String, f64>, read: &str) -> Option<f64
 /// parameters and compartment names. `__cmt_<i>` comes before every named source
 /// because a data column spelt `__CMT_0` would otherwise replace the state (#3465).
 /// Within a source, a name reads the key spelt exactly as written, else the single
-/// key it is the upper- or lower-case spelling of (`derived_match`); an ambiguous
+/// key it is the upper- or lower-case spelling of (`column_match`); an ambiguous
 /// read gives `NaN` and goes
 /// no further, though validation refuses one before any evaluation (#3474).
-/// Compartment names match by `derived_read_resolves`. A compartment name or index
+/// Compartment names match by `column_read_resolves`. A compartment name or index
 /// with no state at this point (IOV, analytical TV-covariate and reset subjects, a grid point
 /// that carries no states, or an index past the model's states) reads `NaN`, never
 /// 0.0, which would look like an empty compartment. `compartments[i]` above
@@ -7970,7 +7893,7 @@ fn derived_lookup(ctx: &DerivedContext<'_>, read: &str) -> Option<f64> {
     // The last name with a state gives the value; a name with none gives NaN.
     let mut compartment = None;
     for (j, name) in ctx.compartment_names.iter().enumerate() {
-        if derived_read_resolves(name, read) {
+        if column_read_resolves(name, read) {
             match ctx.compartments.get(j) {
                 Some(&v) => compartment = Some(v),
                 None => compartment = compartment.or(Some(f64::NAN)),
@@ -8745,11 +8668,11 @@ fn parse_derived_block(
                 (indiv_param_names, "individual parameters"),
             ];
             for (keys, noun) in sources.into_iter().filter(|_| !builtin) {
-                if let DerivedMatch::Ambiguous(names) =
-                    derived_match(keys.iter().map(|k| (k.as_str(), ())), r)
+                if let ColumnMatch::Ambiguous(names) =
+                    column_match(keys.iter().map(|k| (k.as_str(), ())), r)
                 {
                     let head = format!("[derived] `{name}` reads `{r}`");
-                    let msg = derived_ambiguous_message(&head, noun, &names);
+                    let msg = ambiguous_column_message(&head, noun, &names);
                     return Err(format!("{msg} (E_DERIVED_AMBIGUOUS_NAME)"));
                 }
             }
@@ -8757,7 +8680,7 @@ fn parse_derived_block(
                 .iter()
                 .chain(ode_state_names)
                 .chain(&defined_derived)
-                .any(|k| derived_read_resolves(k, r))
+                .any(|k| column_read_resolves(k, r))
                 || builtin;
             if !resolved {
                 data_names.push((name.clone(), r.clone()));
@@ -8767,7 +8690,7 @@ fn parse_derived_block(
         // name in `derived_lookup`, so it is not a read of the data.
         reads.retain(|r| {
             !DERIVED_BUILTIN_VARS.iter().any(|b| b.eq_ignore_ascii_case(r))
-                && !defined_derived.iter().any(|d| derived_read_resolves(d, r))
+                && !defined_derived.iter().any(|d| column_read_resolves(d, r))
         });
         for r in reads {
             if !block_reads.contains(&r) {
