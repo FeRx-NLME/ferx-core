@@ -37733,3 +37733,56 @@ fn event_model_mu_ref_requires_theta_and_eta_read_only_there() {
         assert_eq!(got, None, "{case}");
     }
 }
+
+/// #3306 review: an ODE-accumulated `hazard = ...` (joint PK-TTE) compiles as an
+/// `[odes]` line, so it cannot read θ/η itself (refused, and so no endpoint scan is
+/// needed); routed through `[individual_parameters]` it is mu-referenced there.
+#[cfg(feature = "survival")]
+#[test]
+fn ode_hazard_mu_ref_comes_from_individual_parameters() {
+    let model = |indiv_h: &str, hazard: &str| {
+        format!(
+            "
+[parameters]
+  theta TVCL(1.0, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 500.0)
+  theta TVKA(1.0, 0.01, 50.0)
+  theta TVH(0.01, 1e-5, 10.0)
+  theta TVBETA(0.5, -10.0, 10.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_H ~ 0.09
+  sigma PROP_ERR ~ 0.05 (sd)
+
+[individual_parameters]
+  CL   = TVCL * exp(ETA_CL)
+  V    = TVV
+  KA   = TVKA
+  BETA = TVBETA
+{indiv_h}
+
+[structural_model]
+  ode(obs_cmt=central, states=[depot, central])
+
+[odes]
+  d/dt(depot)   = -KA * depot
+  d/dt(central) =  KA * depot - (CL/V) * central
+
+[event_model]
+  cmt    = 3
+  hazard = {hazard}
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"
+        )
+    };
+    let routed =
+        parse_model_string(&model("  H0   = TVH * exp(ETA_H)", "H0 * exp(BETA * (central / V))"))
+            .unwrap_or_else(|e| panic!("parses: {e}"));
+    let r = routed.mu_refs.get("ETA_H").expect("ETA_H mu-referenced");
+    assert_eq!((r.theta_name.as_str(), r.transform), ("TVH", MuTransform::Log));
+    let err = parse_model_string(&model("", "TVH * exp(ETA_H) * exp(BETA * (central / V))"))
+        .err()
+        .expect("direct θ/η in an ODE hazard is refused");
+    assert!(err.contains("ETA_H") && err.contains("TVH"), "{err}");
+}

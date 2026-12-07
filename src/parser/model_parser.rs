@@ -537,7 +537,9 @@ fn detect_mu_refs_with_owners(
 /// parameter, and without this its θ took only SAEM's η-frozen numerical M-step.
 ///
 /// `endpoint_stmts` are the synthetic assignments the endpoint parsers emit, one per
-/// parameter expression. A pair is kept only when its θ and its η each reach the
+/// parameter expression. An ODE-accumulated `hazard = ...` emits none: it compiles as
+/// an `[odes]` line, which cannot read θ or η, so its pairs come from
+/// `[individual_parameters]` like any other ODE input. A pair is kept only when its θ and its η each reach the
 /// likelihood through that one expression: each occurs once in it, neither is read by
 /// `[individual_parameters]`, and each name is spelled on exactly one line of all the
 /// [`OUTSIDE_READER_BLOCKS`].
