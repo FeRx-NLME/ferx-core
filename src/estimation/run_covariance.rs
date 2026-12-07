@@ -135,6 +135,7 @@ pub fn run_covariance(
     fit: &FitResult, model: Option<&CompiledModel>, population: Option<&Population>,
     options: &FitOptions,
 ) -> Result<FitResult, crate::diagnostics::EngineError> {
+    crate::estimation::seqmap::refuse_posthoc_on_seqmap(fit, "run_covariance")?;
     // #426: the scoring settings the fit's objective ran under, wherever the caller left the
     // default. Resolved first, so the scope below carries the resolved inner and ODE settings
     // to every reconvergence, and the step differentiates the objective the fit minimised.

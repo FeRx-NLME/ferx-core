@@ -1404,6 +1404,7 @@ pub fn ferx_core::io::output::write_covtab_csv(table: &ferx_core::CovariateTable
 pub fn ferx_core::io::output::write_estimates_yaml(result: &ferx_core::FitResult, path: &str) -> core::result::Result<(), alloc::string::String>
 pub fn ferx_core::io::output::write_result_json(result: &ferx_core::FitResult, path: &str) -> core::result::Result<(), alloc::string::String>
 pub fn ferx_core::io::output::write_sdtab_csv(result: &ferx_core::FitResult, population: &ferx_core::Population, path: &str) -> core::result::Result<(), alloc::string::String>
+pub fn ferx_core::io::output::write_seqmap_outputs(result: &ferx_core::FitResult, model_name: &str) -> alloc::vec::Vec<alloc::string::String>
 pub mod ferx_core::markov
 pub mod ferx_core::markov::endpoint
 pub fn ferx_core::markov::endpoint::ctmm_subject_eta_grad(model: &ferx_core::CompiledModel, subject: &ferx_core::Subject, theta: &[f64], eta: &[f64]) -> core::option::Option<(f64, alloc::vec::Vec<f64>)>
@@ -2984,6 +2985,7 @@ pub ferx_core::types::EstimationMethod::Imp
 pub ferx_core::types::EstimationMethod::Impmap
 pub ferx_core::types::EstimationMethod::Laplace
 pub ferx_core::types::EstimationMethod::Saem
+pub ferx_core::types::EstimationMethod::SeqMap
 pub ferx_core::types::EstimationMethod::Vi
 impl ferx_core::EstimationMethod
 pub fn ferx_core::EstimationMethod::label(self) -> &'static str
@@ -3180,6 +3182,16 @@ pub fn ferx_core::ScalingSpec::build_obs_scale_array(&self, theta: &[f64], eta: 
 pub fn ferx_core::ScalingSpec::needs_pk_eval(&self) -> bool
 impl core::fmt::Debug for ferx_core::ScalingSpec
 pub fn ferx_core::ScalingSpec::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum ferx_core::types::SeqMapGroup
+pub ferx_core::types::SeqMapGroup::Column(alloc::string::String)
+pub ferx_core::types::SeqMapGroup::Dose
+pub ferx_core::types::SeqMapGroup::Obs
+pub enum ferx_core::types::SeqMapVariance
+pub ferx_core::types::SeqMapVariance::Average
+pub ferx_core::types::SeqMapVariance::Forecast
+pub ferx_core::types::SeqMapVariance::Midpoint
+pub ferx_core::types::SeqMapVariance::Observation
+pub ferx_core::types::SeqMapVariance::Transform
 pub enum ferx_core::types::SigmaType
 pub ferx_core::types::SigmaType::Additive
 pub ferx_core::types::SigmaType::Proportional
@@ -3715,6 +3727,13 @@ pub ferx_core::types::FitOptions::saem_scale_adaptation: ferx_core::ScaleAdaptat
 pub ferx_core::types::FitOptions::saem_scale_deadband: core::option::Option<(f64, f64)>
 pub ferx_core::types::FitOptions::saem_seed: core::option::Option<u64>
 pub ferx_core::types::FitOptions::scale_params: bool
+pub ferx_core::types::FitOptions::seqmap_assay_error: core::option::Option<ferx_core::SeqMapAssayError>
+pub ferx_core::types::FitOptions::seqmap_censor_covariates: bool
+pub ferx_core::types::FitOptions::seqmap_estimate: ferx_core::SeqMapEstimate
+pub ferx_core::types::FitOptions::seqmap_group: ferx_core::SeqMapGroup
+pub ferx_core::types::FitOptions::seqmap_likelihood_weight: f64
+pub ferx_core::types::FitOptions::seqmap_predictive_variance: bool
+pub ferx_core::types::FitOptions::seqmap_variance: ferx_core::SeqMapVariance
 pub ferx_core::types::FitOptions::sir: bool
 pub ferx_core::types::FitOptions::sir_df: f64
 pub ferx_core::types::FitOptions::sir_keep_samples: bool
@@ -3875,6 +3894,7 @@ pub ferx_core::types::FitResult::se_omega: core::option::Option<alloc::vec::Vec<
 pub ferx_core::types::FitResult::se_residual_correlations: core::option::Option<alloc::vec::Vec<f64>>
 pub ferx_core::types::FitResult::se_sigma: core::option::Option<alloc::vec::Vec<f64>>
 pub ferx_core::types::FitResult::se_theta: core::option::Option<alloc::vec::Vec<f64>>
+pub ferx_core::types::FitResult::seqmap: core::option::Option<ferx_core::SeqMapResult>
 pub ferx_core::types::FitResult::shrinkage_eps: f64
 pub ferx_core::types::FitResult::shrinkage_eta: alloc::vec::Vec<f64>
 pub ferx_core::types::FitResult::shrinkage_kappa: alloc::vec::Vec<f64>
@@ -4151,6 +4171,38 @@ pub ferx_core::types::SaemObjective::kind: ferx_core::SaemOfv
 pub ferx_core::types::SaemObjective::mc_standard_error: core::option::Option<f64>
 pub ferx_core::types::SaemObjective::n_nodes: core::option::Option<usize>
 pub ferx_core::types::SaemObjective::n_samples: core::option::Option<usize>
+pub struct ferx_core::types::SeqMapAssayError
+pub ferx_core::types::SeqMapAssayError::add: f64
+pub ferx_core::types::SeqMapAssayError::prop: f64
+impl ferx_core::SeqMapAssayError
+pub fn ferx_core::SeqMapAssayError::variance(&self, x: f64) -> f64
+pub struct ferx_core::types::SeqMapEstimate
+pub ferx_core::types::SeqMapEstimate::omega: bool
+pub ferx_core::types::SeqMapEstimate::sigma: bool
+pub ferx_core::types::SeqMapEstimate::theta: bool
+impl ferx_core::SeqMapEstimate
+pub const ferx_core::SeqMapEstimate::ALL: Self
+impl core::default::Default for ferx_core::SeqMapEstimate
+pub fn ferx_core::SeqMapEstimate::default() -> Self
+#[non_exhaustive] pub struct ferx_core::types::SeqMapResult
+pub ferx_core::types::SeqMapResult::assay_error: core::option::Option<ferx_core::SeqMapAssayError>
+pub ferx_core::types::SeqMapResult::censor_covariates: bool
+pub ferx_core::types::SeqMapResult::estimate: ferx_core::SeqMapEstimate
+pub ferx_core::types::SeqMapResult::group_rule: ferx_core::SeqMapGroup
+pub ferx_core::types::SeqMapResult::likelihood_weight: f64
+pub ferx_core::types::SeqMapResult::neg2ll: core::option::Option<f64>
+pub ferx_core::types::SeqMapResult::predictive_variance: bool
+pub ferx_core::types::SeqMapResult::score: f64
+pub ferx_core::types::SeqMapResult::subjects: alloc::vec::Vec<ferx_core::SeqMapSubject>
+pub ferx_core::types::SeqMapResult::variance_at: ferx_core::SeqMapVariance
+#[non_exhaustive] pub struct ferx_core::types::SeqMapSubject
+pub ferx_core::types::SeqMapSubject::dv: alloc::vec::Vec<f64>
+pub ferx_core::types::SeqMapSubject::forecast_ipred: alloc::vec::Vec<f64>
+pub ferx_core::types::SeqMapSubject::group: alloc::vec::Vec<usize>
+pub ferx_core::types::SeqMapSubject::group_etas: alloc::vec::Vec<alloc::vec::Vec<f64>>
+pub ferx_core::types::SeqMapSubject::id: alloc::string::String
+pub ferx_core::types::SeqMapSubject::obs_time: alloc::vec::Vec<f64>
+pub ferx_core::types::SeqMapSubject::ofv_term: alloc::vec::Vec<f64>
 pub struct ferx_core::types::SigmaVector
 pub ferx_core::types::SigmaVector::names: alloc::vec::Vec<alloc::string::String>
 pub ferx_core::types::SigmaVector::values: alloc::vec::Vec<f64>
@@ -4613,6 +4665,7 @@ pub ferx_core::EstimationMethod::Imp
 pub ferx_core::EstimationMethod::Impmap
 pub ferx_core::EstimationMethod::Laplace
 pub ferx_core::EstimationMethod::Saem
+pub ferx_core::EstimationMethod::SeqMap
 pub ferx_core::EstimationMethod::Vi
 impl ferx_core::EstimationMethod
 pub fn ferx_core::EstimationMethod::label(self) -> &'static str
@@ -4829,6 +4882,16 @@ pub fn ferx_core::ScalingSpec::build_obs_scale_array(&self, theta: &[f64], eta: 
 pub fn ferx_core::ScalingSpec::needs_pk_eval(&self) -> bool
 impl core::fmt::Debug for ferx_core::ScalingSpec
 pub fn ferx_core::ScalingSpec::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum ferx_core::SeqMapGroup
+pub ferx_core::SeqMapGroup::Column(alloc::string::String)
+pub ferx_core::SeqMapGroup::Dose
+pub ferx_core::SeqMapGroup::Obs
+pub enum ferx_core::SeqMapVariance
+pub ferx_core::SeqMapVariance::Average
+pub ferx_core::SeqMapVariance::Forecast
+pub ferx_core::SeqMapVariance::Midpoint
+pub ferx_core::SeqMapVariance::Observation
+pub ferx_core::SeqMapVariance::Transform
 pub enum ferx_core::Severity
 pub ferx_core::Severity::Error
 pub ferx_core::Severity::Info
@@ -5642,6 +5705,13 @@ pub ferx_core::FitOptions::saem_scale_adaptation: ferx_core::ScaleAdaptation
 pub ferx_core::FitOptions::saem_scale_deadband: core::option::Option<(f64, f64)>
 pub ferx_core::FitOptions::saem_seed: core::option::Option<u64>
 pub ferx_core::FitOptions::scale_params: bool
+pub ferx_core::FitOptions::seqmap_assay_error: core::option::Option<ferx_core::SeqMapAssayError>
+pub ferx_core::FitOptions::seqmap_censor_covariates: bool
+pub ferx_core::FitOptions::seqmap_estimate: ferx_core::SeqMapEstimate
+pub ferx_core::FitOptions::seqmap_group: ferx_core::SeqMapGroup
+pub ferx_core::FitOptions::seqmap_likelihood_weight: f64
+pub ferx_core::FitOptions::seqmap_predictive_variance: bool
+pub ferx_core::FitOptions::seqmap_variance: ferx_core::SeqMapVariance
 pub ferx_core::FitOptions::sir: bool
 pub ferx_core::FitOptions::sir_df: f64
 pub ferx_core::FitOptions::sir_keep_samples: bool
@@ -5802,6 +5872,7 @@ pub ferx_core::FitResult::se_omega: core::option::Option<alloc::vec::Vec<f64>>
 pub ferx_core::FitResult::se_residual_correlations: core::option::Option<alloc::vec::Vec<f64>>
 pub ferx_core::FitResult::se_sigma: core::option::Option<alloc::vec::Vec<f64>>
 pub ferx_core::FitResult::se_theta: core::option::Option<alloc::vec::Vec<f64>>
+pub ferx_core::FitResult::seqmap: core::option::Option<ferx_core::SeqMapResult>
 pub ferx_core::FitResult::shrinkage_eps: f64
 pub ferx_core::FitResult::shrinkage_eta: alloc::vec::Vec<f64>
 pub ferx_core::FitResult::shrinkage_kappa: alloc::vec::Vec<f64>
@@ -6236,6 +6307,38 @@ impl ferx_core::ScoringSettings
 pub fn ferx_core::ScoringSettings::from_options(options: &ferx_core::FitOptions) -> Self
 impl core::default::Default for ferx_core::ScoringSettings
 pub fn ferx_core::ScoringSettings::default() -> Self
+pub struct ferx_core::SeqMapAssayError
+pub ferx_core::SeqMapAssayError::add: f64
+pub ferx_core::SeqMapAssayError::prop: f64
+impl ferx_core::SeqMapAssayError
+pub fn ferx_core::SeqMapAssayError::variance(&self, x: f64) -> f64
+pub struct ferx_core::SeqMapEstimate
+pub ferx_core::SeqMapEstimate::omega: bool
+pub ferx_core::SeqMapEstimate::sigma: bool
+pub ferx_core::SeqMapEstimate::theta: bool
+impl ferx_core::SeqMapEstimate
+pub const ferx_core::SeqMapEstimate::ALL: Self
+impl core::default::Default for ferx_core::SeqMapEstimate
+pub fn ferx_core::SeqMapEstimate::default() -> Self
+#[non_exhaustive] pub struct ferx_core::SeqMapResult
+pub ferx_core::SeqMapResult::assay_error: core::option::Option<ferx_core::SeqMapAssayError>
+pub ferx_core::SeqMapResult::censor_covariates: bool
+pub ferx_core::SeqMapResult::estimate: ferx_core::SeqMapEstimate
+pub ferx_core::SeqMapResult::group_rule: ferx_core::SeqMapGroup
+pub ferx_core::SeqMapResult::likelihood_weight: f64
+pub ferx_core::SeqMapResult::neg2ll: core::option::Option<f64>
+pub ferx_core::SeqMapResult::predictive_variance: bool
+pub ferx_core::SeqMapResult::score: f64
+pub ferx_core::SeqMapResult::subjects: alloc::vec::Vec<ferx_core::SeqMapSubject>
+pub ferx_core::SeqMapResult::variance_at: ferx_core::SeqMapVariance
+#[non_exhaustive] pub struct ferx_core::SeqMapSubject
+pub ferx_core::SeqMapSubject::dv: alloc::vec::Vec<f64>
+pub ferx_core::SeqMapSubject::forecast_ipred: alloc::vec::Vec<f64>
+pub ferx_core::SeqMapSubject::group: alloc::vec::Vec<usize>
+pub ferx_core::SeqMapSubject::group_etas: alloc::vec::Vec<alloc::vec::Vec<f64>>
+pub ferx_core::SeqMapSubject::id: alloc::string::String
+pub ferx_core::SeqMapSubject::obs_time: alloc::vec::Vec<f64>
+pub ferx_core::SeqMapSubject::ofv_term: alloc::vec::Vec<f64>
 pub struct ferx_core::SigmaVector
 pub ferx_core::SigmaVector::names: alloc::vec::Vec<alloc::string::String>
 pub ferx_core::SigmaVector::values: alloc::vec::Vec<f64>

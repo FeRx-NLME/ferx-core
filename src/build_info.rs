@@ -155,6 +155,9 @@ pub fn gradient_method_outer(
                 GradientMethodKind::FiniteDifferences
             }
         }
+        // SEQMAP runs BOBYQA on its own objective: no analytic route exists for the
+        // sequential-forecast score, and BOBYQA builds its own quadratic model.
+        EstimationMethod::SeqMap => GradientMethodKind::FiniteDifferences,
         // Gauss-Newton takes each subject's θ block from the exact fixed-η contractions
         // (`fixed_eta_theta_contractions`) and its ω/σ block in closed form, on the same scope
         // and the same `gradient = fd` override as the FOCE family.

@@ -899,7 +899,8 @@ pub(crate) fn estimate_minimises_cov_objective(method: EstimationMethod) -> bool
         | EstimationMethod::Imp
         | EstimationMethod::Impmap
         | EstimationMethod::Vi
-        | EstimationMethod::Bayes => false,
+        | EstimationMethod::Bayes
+        | EstimationMethod::SeqMap => false,
     }
 }
 

@@ -1081,6 +1081,7 @@ str_enum_map!(EstimationMethod, "method", method_to_str(EstimationMethod), metho
     // `agq` was removed (#251); it was unreleased, so no persisted bundle carries it.
     Laplace => "laplace",
     Vi => "vi",
+    SeqMap => "seqmap",
 });
 
 str_enum_map!(ErrorModel, "error_model", error_model_to_str(ErrorModel), error_model_from_str, {
@@ -3898,6 +3899,9 @@ fn wire_to_fit_result(
         impmap_trace: w.impmap_trace,
         bayes: w.bayes,
         vi,
+        // .fitrx v1: the SEQMAP forecast table is not serialised — re-evaluate with
+        // `method = seqmap` and `maxiter = 0` at the restored estimates.
+        seqmap: None,
         omega_iov,
         kappa_names,
         kappa_fixed,
@@ -5146,7 +5150,7 @@ mod tests {
         // `bayes`). Exhaustive over the enum so the compiler-style coverage is
         // enforced at test time.
         use crate::types::EstimationMethod::*;
-        for m in [Foce, FoceI, FoceGn, FoceGnHybrid, Saem, Imp, Impmap, Bayes] {
+        for m in [Foce, FoceI, FoceGn, FoceGnHybrid, Saem, Imp, Impmap, Bayes, SeqMap] {
             let s = method_to_str(m);
             assert_eq!(
                 method_from_str(s).expect("method_from_str must accept method_to_str output"),

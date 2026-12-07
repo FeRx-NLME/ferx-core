@@ -961,6 +961,7 @@ mod tests {
             impmap_trace: None,
             bayes: None,
             vi: None,
+            seqmap: None,
             omega_iov: None,
             kappa_names: vec![],
             kappa_fixed: vec![],

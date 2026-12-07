@@ -316,6 +316,7 @@ pub(crate) fn empty_fit_result() -> FitResult {
         impmap_trace: None,
         bayes: None,
         vi: None,
+        seqmap: None,
         omega_iov: None,
         kappa_names: Vec::new(),
         kappa_fixed: Vec::new(),
