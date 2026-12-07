@@ -41,10 +41,13 @@ where `name` becomes a new sdtab column and `expression` is evaluated for every 
 | `TIME` | Nominal time |
 | `CMT` | The row's compartment, as in the sdtab `CMT` column (#3445). At a [model-grid](#on-the-model-grid-step-window) point, which has no row: the column's [`cmt = N`](#several-observed-compartments-cmt-n) (#3457), else `NaN` |
 | `compartments[i]` | Amount/concentration in ODE compartment `i` (0-based) or equivalent analytical state |
-| *state name* (ODE) | Named ODE state variable directly, e.g. `Ce`, `depot`, `A_central` |
+| *state name* (ODE) | Named ODE state variable directly, e.g. `Ce`, `depot`, `A_central` (a state named `__cmt_<i>` is not: that spelling is always compartment `i`) |
 
 A name matches as written, in all upper case or in all lower case (`WT` reads a
-`WT` or `wt` column, `Wt` reads neither). A name that resolves to none of the above
+`WT` or `wt` column, `Wt` reads neither). One exception: `__cmt_<i>` is always
+compartment `i` (it is what `compartments[i]` is read as), even when a column, state or
+individual parameter has that name; such a source is read only under its other
+spellings, e.g. `__CMT_1` (#3465). A name that resolves to none of the above
 is refused before the run, by `fit()`, `simulate()` and `ferx check`, with
 `E_DERIVED_UNKNOWN_NAME` naming the column and the name (#3445): an unknown or
 misspelt name, a wrong-case one, a record column of the data (`AMT`, `EVID`, …), a
