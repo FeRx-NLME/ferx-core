@@ -805,6 +805,95 @@ fn the_eta_gate_reads_the_models_own_predictions() {
     }
 }
 
+/// #2928 review round 9: the gate reads the caller's parameters, the values and FIX flags
+/// `fit()` validates against, not the file's. An eta scaled by `SCALE` on one side of a TIME
+/// branch and by 2 on the other is additive exactly when `SCALE` is held at 2, and
+/// `weight = 1 + ZERO * TIME` is one number exactly when `ZERO` is held at 0; held at
+/// another value, or free (from those same starting values), neither is.
+/// Dies under: `theta_points` moving a FIXed θ (the two held-at rows refuse nothing), or
+/// reading the file's FIX flags or values instead of `params` (the caller rows).
+#[test]
+fn the_eta_gate_reads_the_callers_held_thetas() {
+    let whole: &[&[(f64, f64)]] =
+        &[&[(1.0, 0.0), (1.0, 1.0), (1.0, 2.0)], &[(2.0, 0.0), (2.0, 1.0), (2.0, 2.0)]];
+    let pop = population(whole);
+    let with = |e0: &str, error: &str, theta: &str| {
+        let src = intercept_src(e0, error, "cs")
+            .replace("  sigma ADD_ERR", &format!("  theta {theta}\n  sigma ADD_ERR"));
+        parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
+    };
+    let branches = "if (TIME > 1) TVE0 + SCALE * ETA_E0 else TVE0 + 2 * ETA_E0";
+    let cases = [
+        (
+            "branches, SCALE free",
+            with(branches, "additive(ADD_ERR)", "SCALE(2.0, 0.1, 10.0)"),
+            "SCALE",
+            None,
+            0,
+        ),
+        (
+            "branches, caller holds SCALE at 2",
+            with(branches, "additive(ADD_ERR)", "SCALE(2.0, 0.1, 10.0)"),
+            "SCALE",
+            Some(2.0),
+            1,
+        ),
+        (
+            "branches, caller holds SCALE at 3",
+            with(branches, "additive(ADD_ERR)", "SCALE(2.0, 0.1, 10.0)"),
+            "SCALE",
+            Some(3.0),
+            0,
+        ),
+        (
+            "branches, SCALE FIX at 2 in the file",
+            with(branches, "additive(ADD_ERR)", "SCALE(2.0, FIX)"),
+            "SCALE",
+            None,
+            1,
+        ),
+        (
+            "weight, ZERO free from 0",
+            with(
+                "TVE0 + ETA_E0",
+                "additive(ADD_ERR) weight = 1 + ZERO * TIME",
+                "ZERO(0.0, -1.0, 1.0)",
+            ),
+            "ZERO",
+            None,
+            0,
+        ),
+        (
+            "weight, caller holds ZERO at 0",
+            with(
+                "TVE0 + ETA_E0",
+                "additive(ADD_ERR) weight = 1 + ZERO * TIME",
+                "ZERO(0.5, -1.0, 1.0)",
+            ),
+            "ZERO",
+            Some(0.0),
+            1,
+        ),
+        (
+            "weight, ZERO FIX at 0 in the file",
+            with("TVE0 + ETA_E0", "additive(ADD_ERR) weight = 1 + ZERO * TIME", "ZERO(0.0, FIX)"),
+            "ZERO",
+            None,
+            1,
+        ),
+    ];
+    for (label, m, name, held, want) in cases {
+        let mut p = m.default_params.clone();
+        if let Some(v) = held {
+            let k = m.theta_names.iter().position(|n| n == name).expect(name);
+            p.theta[k] = v;
+            p.theta_fixed[k] = true;
+        }
+        let (errs, _) = eta_gate_at(&m, &pop, &p);
+        assert_eq!(errs.len(), want, "{label}: {errs:#?}");
+    }
+}
+
 /// #2928 review round 6: a binary endpoint reads `ETA_E0` without ρ or σ, so it can identify
 /// ω on its own; the eta gate stays quiet (`E_RESIDUAL_CORRELATION_SCOPE` refuses the model,
 /// for its own reason). `[binary_model]` needs the `survival` feature.
