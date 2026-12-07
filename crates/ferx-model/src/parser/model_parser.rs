@@ -2658,7 +2658,7 @@ pub fn detect_logit_pattern<'a, V: RhsView<'a>>(v: V) -> Option<(usize, usize, b
 /// `CL = TYPICAL_PK.CL * exp(ETA_CL)` makes the shared and CL-head weights random-class and
 /// leaves an unrelated head's weights fixed-class.
 ///
-/// The statement-level analogue of Pharmpy's `_categorize_parameters`: each top-level
+/// The class follows Delattre et al. (2014), read at statement level: each top-level
 /// assignment is expanded through the intermediate assignments it references, and a theta in
 /// *any* eta-bearing expansion is random even if it also appears in an eta-free one. An
 /// `if`/`else` contributes its condition's thetas to every parameter assigned inside it.
@@ -4821,6 +4821,15 @@ pub fn parse_full_model_with(
              reserves for {reserved_for} (#486). Rename it."
         ));
     }
+    // #3465: a `[derived]` read of `__cmt_<i>` is always compartment `i`.
+    if let Some(msg) = all_assigned
+        .iter()
+        .chain(theta_names.iter())
+        .chain(eta_names.iter())
+        .find_map(|n| cmt_prefix_refusal("parameter name", n, "parameter"))
+    {
+        return Err(msg);
+    }
     // #486 slot headroom: each synthetic readout param consumes a PK slot. A model
     // that previously parsed via the FD fallback (where a direct θ/η in the readout
     // took no slot) must not start failing the fixed PK-slot layout now. If
@@ -4884,6 +4893,12 @@ pub fn parse_full_model_with(
     let (pk_model, mut pk_param_map, mut ode_spec, diffusion_decls) = if is_ode {
         #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
         let (mut state_names, obs_cmt_name) = parse_ode_structural(struct_lines)?;
+        // #3465: a `[derived]` read of `__cmt_<i>` is always compartment `i`.
+        if let Some(msg) =
+            state_names.iter().find_map(|s| cmt_prefix_refusal("ODE state", s, "state"))
+        {
+            return Err(msg);
+        }
         // Owned copy of the [odes] derivative lines so joint PK-TTE can append a
         // cumulative-hazard accumulator without mutating the shared block map.
         #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
@@ -7513,6 +7528,26 @@ pub fn derived_cmt_index(read: &str) -> Option<usize> {
     (i <= MAX_CMT_INDEX && i.to_string() == digits).then_some(i)
 }
 
+/// The text after a leading `__cmt_` matched in any ASCII case, `None` when `name`
+/// does not start with it: the prefix a `[derived]` name may not use (#3465) and the
+/// spelling `derived_cmt_refusal` explains when a read of it is not canonical (#3462).
+pub fn cmt_prefix_suffix(name: &str) -> Option<&str> {
+    name.get(6..).filter(|_| name[..6].eq_ignore_ascii_case("__cmt_"))
+}
+
+/// The refusal of a user name in the `__cmt_` prefix (`cmt_prefix_suffix`), `None` for
+/// any other name: `what` is the opening (`[derived] name`, `[odes] state`, `parameter
+/// name`), `noun` what to rename. A `[derived]` read of `__cmt_<i>` is always
+/// compartment `i` (#3465), so a column, state or parameter of that name would mean
+/// one thing where it is defined and another in `[derived]`.
+fn cmt_prefix_refusal(what: &str, name: &str, noun: &str) -> Option<String> {
+    cmt_prefix_suffix(name)?;
+    Some(format!(
+        "{what} `{name}` uses the `__cmt_` prefix (matched in any case), which is reserved \
+         for compartment reads: `compartments[i]` is read as `__cmt_<i>`. Rename the {noun}."
+    ))
+}
+
 /// Built-in sdtab column names that `[derived]` names must not clash with.
 pub const DERIVED_BUILTIN_NAMES: &[&str] = &[
     "ID", "TIME", "DV", "PRED", "IPRED", "CWRES", "IWRES", "NPDE", "NPD", "EPRED", "PWRES",
@@ -7638,9 +7673,10 @@ pub fn parse_derived_cond(
 
 /// Record a name node of a `[derived]` expression in `reads`. Every such name is
 /// looked up by `derived_lookup` at evaluation time, where a covariate
-/// overrides an individual parameter or compartment of the same name, so it is a
-/// read of the data column it names whenever one exists (#2599). `compartments[i]`
-/// (`__cmt_i`, see `derived_cmt_index`) never names a column; a hand-written
+/// overrides an individual parameter or compartment name of the same name, so it is
+/// a read of the data column it names whenever one exists (#2599). `compartments[i]`
+/// (`__cmt_i`, see `derived_cmt_index`) never names a column: it reads the state
+/// even beside a column of that name (#3465); a hand-written
 /// `__cmt_` name it would not emit is a read like any other (#3462). The built-ins
 /// and prior derived columns, which shadow a covariate, are dropped by the caller.
 pub fn note_derived_reads(e: &Expression, reads: &mut Vec<String>) {
@@ -7741,27 +7777,88 @@ impl EvalEnv for DerivedEnv<'_, '_> {
     }
 }
 
-/// The value of the **last** key of `source`, in its iteration order, that `read`
-/// resolves. Two keys of one map can both resolve a read (`WT` and `wt`); the last
-/// one in iteration order is the one the per-call map this replaced kept (#3458),
-/// so neither a first match nor `source.get(read)` may stand in for this scan.
-fn derived_last_match(source: &HashMap<String, f64>, read: &str) -> Option<f64> {
-    let mut hit = None;
-    for (k, &v) in source {
+/// Which key of one source a `[derived]` read names (#3474).
+pub enum DerivedMatch<'k, V> {
+    /// No key resolves the read.
+    None,
+    /// The key spelt exactly as the read, else the single key the read is the
+    /// upper- or lower-case spelling of.
+    One(V),
+    /// Two or more keys resolve the read and none is spelt as written: their
+    /// names, sorted.
+    Ambiguous(Vec<&'k str>),
+}
+
+/// The one implementation of the `[derived]` name rule within a source (#3474): a
+/// read names the key spelt exactly as written; otherwise the **one** key it
+/// resolves (`derived_read_resolves`: the read is that key's all-upper or all-lower
+/// spelling, so `WT` resolves `Wt`, `Wt` only `Wt`); two or
+/// more such keys are ambiguous. Never the iteration order of a `HashMap`, which
+/// gave `WT` and `wt` a per-row random winner. `derived_lookup` passes values;
+/// the parse- and read-time refusals pass the keys themselves.
+pub fn derived_match<'k, V>(
+    entries: impl IntoIterator<Item = (&'k str, V)>, read: &str,
+) -> DerivedMatch<'k, V> {
+    let mut first: Option<(&'k str, V)> = None;
+    let mut others: Vec<&'k str> = Vec::new();
+    for (k, v) in entries {
+        if k == read {
+            return DerivedMatch::One(v);
+        }
         if derived_read_resolves(k, read) {
-            hit = Some(v);
+            if first.is_none() {
+                first = Some((k, v));
+            } else {
+                others.push(k);
+            }
         }
     }
-    hit
+    match first {
+        None => DerivedMatch::None,
+        Some((_, v)) if others.is_empty() => DerivedMatch::One(v),
+        Some((k, _)) => {
+            others.push(k);
+            others.sort_unstable();
+            DerivedMatch::Ambiguous(others)
+        }
+    }
+}
+
+/// The message of `E_DERIVED_AMBIGUOUS_NAME` (#3474): `head` (which read), the
+/// source's plural `noun`, and the sorted `names` the read matches by case alone.
+pub fn derived_ambiguous_message(head: &str, noun: &str, names: &[&str]) -> String {
+    format!(
+        "{head}, which matches the {noun} {} but none of them as written: a name reads the \
+         key spelt exactly as written, otherwise the single key it is the all-upper- or \
+         all-lower-case spelling of. Write one of them as it is spelt",
+        crate::levels::and_list(names)
+    )
+}
+
+/// `derived_match` over a context map: `Some(v)` for a match, `Some(NaN)` for an
+/// ambiguous read, which stops the search rather than falling through to the next
+/// source; `None` when no key resolves.
+fn derived_source_value(source: &HashMap<String, f64>, read: &str) -> Option<f64> {
+    match derived_match(source.iter().map(|(k, &v)| (k.as_str(), v)), read) {
+        DerivedMatch::None => None,
+        DerivedMatch::One(v) => Some(v),
+        DerivedMatch::Ambiguous(_) => Some(f64::NAN),
+    }
 }
 
 /// The value a `[derived]` read resolves to in `ctx`, or `None` for an unknown name.
 ///
 /// Sources, highest precedence first: the built-ins (`DERIVED_BUILTIN_VARS`, in
-/// UPPER or lower case only), earlier `[derived]` columns, covariates, individual
-/// parameters, compartment names, then `compartments[i]` (parsed to `__cmt_<i>`).
-/// Names match by `derived_read_resolves`. A compartment name or index with no
-/// state at this point (IOV, analytical TV-covariate and reset subjects, a grid point
+/// UPPER or lower case only), `compartments[i]` (parsed to `__cmt_<i>`, see
+/// `derived_cmt_index`), then earlier `[derived]` columns, covariates, individual
+/// parameters and compartment names. `__cmt_<i>` comes before every named source
+/// because a data column spelt `__CMT_0` would otherwise replace the state (#3465).
+/// Within a source, a name reads the key spelt exactly as written, else the single
+/// key it is the upper- or lower-case spelling of (`derived_match`); an ambiguous
+/// read gives `NaN` and goes
+/// no further, though validation refuses one before any evaluation (#3474).
+/// Compartment names match by `derived_read_resolves`. A compartment name or index
+/// with no state at this point (IOV, analytical TV-covariate and reset subjects, a grid point
 /// that carries no states, or an index past the model's states) reads `NaN`, never
 /// 0.0, which would look like an empty compartment. `compartments[i]` above
 /// `MAX_CMT_INDEX` is refused at parse time.
@@ -7783,9 +7880,15 @@ fn derived_lookup(ctx: &DerivedContext<'_>, read: &str) -> Option<f64> {
             return Some(val);
         }
     }
-    let named = derived_last_match(ctx.prev_derived, read)
-        .or_else(|| derived_last_match(ctx.covariates, read))
-        .or_else(|| derived_last_match(ctx.indiv_params, read));
+    // `__cmt_<i>` exactly as `compartments[i]` emits it, ahead of every named source
+    // (#3465); any other `__cmt_` spelling is refused before a fit runs (#3462) and
+    // falls through to the named sources.
+    if let Some(i) = derived_cmt_index(read) {
+        return Some(ctx.compartments.get(i).copied().unwrap_or(f64::NAN));
+    }
+    let named = derived_source_value(ctx.prev_derived, read)
+        .or_else(|| derived_source_value(ctx.covariates, read))
+        .or_else(|| derived_source_value(ctx.indiv_params, read));
     if named.is_some() {
         return named;
     }
@@ -7799,13 +7902,7 @@ fn derived_lookup(ctx: &DerivedContext<'_>, read: &str) -> Option<f64> {
             }
         }
     }
-    if compartment.is_some() {
-        return compartment;
-    }
-    // `__cmt_<i>` exactly as `compartments[i]` emits it; any other `__cmt_` spelling is
-    // refused before a fit runs (#3462) and resolves to nothing here.
-    let i = derived_cmt_index(read)?;
-    Some(ctx.compartments.get(i).copied().unwrap_or(f64::NAN))
+    compartment
 }
 
 /// Returns true if the expression subtree references the `DV` variable.
@@ -8334,6 +8431,11 @@ pub fn parse_derived_block(
         }
 
         // ── Name conflict checks ──────────────────────────────────────────────
+        // First: every read of `__cmt_<i>` is a compartment read (#3462, #3465), so
+        // a column in that prefix could never be read back by name.
+        if let Some(msg) = cmt_prefix_refusal("[derived] name", &name, "column") {
+            return Err(format!("{msg} (E_DERIVED_NAME_CONFLICT)"));
+        }
         if DERIVED_BUILTIN_NAMES.iter().any(|b| b.eq_ignore_ascii_case(&name))
             || eta_names.iter().any(|e| e.eq_ignore_ascii_case(&name))
         {
@@ -8557,12 +8659,31 @@ pub fn parse_derived_block(
         // accepts (verbatim, UPPER, lower for a name; UPPER and lower for a built-in),
         // not case-insensitively, since `Ipred` would read 0 (#3445).
         for r in &reads {
+            let builtin = DERIVED_BUILTIN_VARS.iter().any(|b| r == b || *r == b.to_lowercase());
+            // Two names of one source that a read reaches only by case are refused
+            // (#3474). Covariates, between these two sources in `derived_lookup`, are
+            // checked against the data (`check_derived_names`). No read reaches both
+            // sources: a `[derived]` name equal to an individual parameter up to case
+            // is `E_DERIVED_NAME_CONFLICT` above, so their order cannot matter here.
+            let sources = [
+                (defined_derived.as_slice(), "earlier [derived] columns"),
+                (indiv_param_names, "individual parameters"),
+            ];
+            for (keys, noun) in sources.into_iter().filter(|_| !builtin) {
+                if let DerivedMatch::Ambiguous(names) =
+                    derived_match(keys.iter().map(|k| (k.as_str(), ())), r)
+                {
+                    let head = format!("[derived] `{name}` reads `{r}`");
+                    let msg = derived_ambiguous_message(&head, noun, &names);
+                    return Err(format!("{msg} (E_DERIVED_AMBIGUOUS_NAME)"));
+                }
+            }
             let resolved = indiv_param_names
                 .iter()
                 .chain(ode_state_names)
                 .chain(&defined_derived)
                 .any(|k| derived_read_resolves(k, r))
-                || DERIVED_BUILTIN_VARS.iter().any(|b| r == b || *r == b.to_lowercase());
+                || builtin;
             if !resolved {
                 data_names.push((name.clone(), r.clone()));
             }

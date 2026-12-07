@@ -6876,8 +6876,6 @@ pub fn ode_predictions_adaptive_impl(
                                     .clone()
                                     .unwrap_or_else(|| "bolus".to_string()),
                                 observed_signals: observed.clone(),
-                                pre_state: None,
-                                post_state: None,
                                 f_applied: f,
                             });
                             n_dosed += 1;
@@ -6931,8 +6929,6 @@ pub fn ode_predictions_adaptive_impl(
                                     .clone()
                                     .unwrap_or_else(|| "infuse".to_string()),
                                 observed_signals: observed.clone(),
-                                pre_state: None,
-                                post_state: None,
                                 f_applied: f,
                             });
                             n_dosed += 1;

@@ -5,6 +5,9 @@ use super::*;
 /// The `[derived]` variable map as `build_derived_vars` built it per evaluation at
 /// `d5feef17c`, copied verbatim (only the name changed). It is the oracle for the
 /// map-free lookup that replaced it (#3458): every read must give the same bits.
+/// It seeds `__cmt_<i>` first, so it agrees with `derived_lookup` only where no source
+/// is spelt `__cmt_<i>`: #3465 moved `compartments[i]` ahead of the named sources, and
+/// `compartments_read_is_never_shadowed_by_a_cmt_spelt_name` pins that difference.
 pub(super) fn reference_derived_vars(ctx: &DerivedContext<'_>) -> HashMap<String, f64> {
     let mut vars: HashMap<String, f64> = HashMap::new();
 
@@ -187,8 +190,9 @@ fn derived_lookup_ctx<'a>(
 /// the empty-state context); M5 covariates ahead of earlier `[derived]` columns (cell
 /// b); M6 built-ins matched case-insensitively (cell d, `Ipred`); M7 the last named
 /// compartment wins even without a state (cell f); M10 a non-ASCII key compared
-/// byte-wise (cell g); M14 the first matching key of one source instead of the last
-/// (cell h). `__cmt_<i>` goes through `derived_cmt_index`, shared with the refusal of
+/// byte-wise (cell g). Two keys of one source that both resolve a read (`WT`,
+/// `wt`) are where the lookup leaves the map on purpose (#3474):
+/// `derived_lookup_exact_spelling_wins_on_every_iteration_order`. `__cmt_<i>` goes through `derived_cmt_index`, shared with the refusal of
 /// hand-written `__cmt_` names (#3462); its mutants are that function's tests', and
 /// `__cmt_03`, `__cmt_256` and `__cmt_` here read nothing on both sides.
 ///
@@ -249,18 +253,62 @@ fn derived_lookup_matches_the_per_call_map() {
             }
         }
     }
+}
 
-    // (h) Two keys of ONE source that both resolve a read: the winner is the map's
-    // iteration order, which a fresh `HashMap` reseeds. Same map, same order, so the
-    // production lookup must agree with the reference on every one of 64 maps, and
-    // the maps must cover both winners (else a first-match lookup could pass).
-    let mut winners = std::collections::BTreeSet::new();
-    for _ in 0..64 {
-        let cov = hmap(&[("WT", 1.0), ("wt", 2.0)]);
-        let ctx = derived_lookup_ctx(&empty, &cov, &empty, &[], none);
-        for read in ["WT", "wt"] {
-            winners.insert(derived_lookup_matches_reference(&ctx, read, "h").to_bits());
+/// Two keys of ONE source that both resolve a read (#3474): `WT` reads `WT`, `wt`
+/// reads `wt`, on every iteration order of a fresh `HashMap`, in each of the three
+/// map sources; a single case-fold match still resolves; two case-fold matches with
+/// no exact spelling read `NaN` and never fall through to the next source.
+///
+/// Straddle: the reference map (#3458's oracle, `reference_derived_vars`) keeps
+/// whichever key its iteration order inserts last, so across the 64 maps it must
+/// give both winners: the maps cover both orders. Mutations, each reddening this
+/// test: M1 the last resolving key wins (the reference's two winners); M2 no
+/// exact-spelling arm (`WT` reads `NaN`); M3 an ambiguous read falls through
+/// (reads the individual parameter, 5); M4 an ambiguous read takes its first match
+/// (not `NaN`); M5 no single-fold arm (`{wt}` read as `WT` gives 0).
+#[test]
+fn derived_lookup_exact_spelling_wins_on_every_iteration_order() {
+    let empty = HashMap::new();
+    let none: &[String] = &[];
+    let read = |ctx: &DerivedContext<'_>, name: &str| {
+        build_derived_eval_fn(Expression::Variable(name.to_string()))(ctx)
+    };
+    for source in ["prev_derived", "covariates", "indiv_params"] {
+        let mut reference_winners = std::collections::BTreeSet::new();
+        for _ in 0..64 {
+            let pair = hmap(&[("WT", 1.0), ("wt", 2.0)]);
+            let (indiv, cov, prev) = match source {
+                "prev_derived" => (&empty, &empty, &pair),
+                "covariates" => (&empty, &pair, &empty),
+                _ => (&pair, &empty, &empty),
+            };
+            let ctx = derived_lookup_ctx(indiv, cov, prev, &[], none);
+            let expr = Expression::Variable("WT".to_string());
+            reference_winners.insert(reference_derived_eval(&expr, &ctx).to_bits());
+            assert_eq!(read(&ctx, "WT"), 1.0, "{source}: `WT` reads `WT`");
+            assert_eq!(read(&ctx, "wt"), 2.0, "{source}: `wt` reads `wt`");
+
+            let single = hmap(&[("wt", 2.0)]);
+            let (indiv, cov, prev) = match source {
+                "prev_derived" => (&empty, &empty, &single),
+                "covariates" => (&empty, &single, &empty),
+                _ => (&single, &empty, &empty),
+            };
+            let ctx = derived_lookup_ctx(indiv, cov, prev, &[], none);
+            assert_eq!(read(&ctx, "WT"), 2.0, "{source}: the one case-fold match resolves");
         }
+        assert_eq!(
+            reference_winners.len(),
+            2,
+            "{source}: 64 fresh maps must give the reference map both winners"
+        );
     }
-    assert_eq!(winners.len(), 2, "64 fresh maps must give both collision winners");
+    let indiv = hmap(&[("WT", 5.0)]);
+    for _ in 0..64 {
+        let cov = hmap(&[("Wt", 1.0), ("wT", 2.0)]);
+        let ctx = derived_lookup_ctx(&indiv, &cov, &empty, &[], none);
+        let v = read(&ctx, "WT");
+        assert!(v.is_nan(), "an ambiguous covariate read gives NaN, never 5 or a key: {v}");
+    }
 }

@@ -158,14 +158,57 @@ pub(crate) fn check_derived_names(
         .flat_map(|s| std::iter::once(&s.covariates).chain(s.record_maps()))
         .flat_map(|m| m.keys().map(String::as_str))
         .collect();
-    model
+    let mut diags: Vec<Diagnostic> = model
         .derived_data_names()
         .iter()
         .filter(|(_, name)| {
             !keys.iter().any(|k| crate::parser::model_parser::derived_read_resolves(k, name))
         })
         .map(|(column, name)| derived_unknown_name(model, population, &keys, column, name))
-        .collect()
+        .collect();
+    diags.extend(derived_ambiguous_names(model, population));
+    diags
+}
+
+/// `E_DERIVED_AMBIGUOUS_NAME` for each `[derived]` read that two or more columns of
+/// one subject map resolve, none spelt as the read (#3474): evaluation would read
+/// `NaN` there. Every read that reaches the data (`derived_reads`, not
+/// `derived_data_names`: a covariate shadows an individual parameter), checked per
+/// map, as `derived_lookup` sees one map per row: `Wt` on one subject and `wT` on
+/// another are each unique. One diagnostic per distinct set of names, naming the
+/// first subject that carries it.
+fn derived_ambiguous_names(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
+    use crate::parser::model_parser::{derived_ambiguous_message, derived_match, DerivedMatch};
+    let mut diags = Vec::new();
+    for name in model.derived_reads() {
+        let mut sets: Vec<(Vec<&str>, &str)> = Vec::new();
+        for (map, id) in population.subjects.iter().flat_map(|s| {
+            std::iter::once(&s.covariates).chain(s.record_maps()).map(move |m| (m, s.id.as_str()))
+        }) {
+            if let DerivedMatch::Ambiguous(names) =
+                derived_match(map.keys().map(|k| (k.as_str(), ())), name)
+            {
+                if !sets.iter().any(|(n, _)| *n == names) {
+                    sets.push((names, id));
+                }
+            }
+        }
+        for (names, id) in sets {
+            let head = format!("[derived] reads `{name}` at subject `{id}`");
+            diags.push(
+                Diagnostic::error(
+                    "E_DERIVED_AMBIGUOUS_NAME",
+                    format!("{}.", derived_ambiguous_message(&head, "data columns", &names)),
+                )
+                .with_block("derived")
+                .with_suggestion(format!(
+                    "write one of {} as it is spelt",
+                    crate::levels::and_list(&names)
+                )),
+            );
+        }
+    }
+    diags
 }
 
 /// The message and suggestion of a `[derived]` read spelt `__cmt_…` (prefix in any case)
@@ -176,7 +219,7 @@ pub(crate) fn check_derived_names(
 /// intact; no digits (`__cmt_`, `__cmt_x`), which name no index.
 fn derived_cmt_refusal(head: &str, name: &str) -> Option<(String, String)> {
     use crate::parser::model_parser::MAX_CMT_INDEX as MAX;
-    let suffix = name.get(6..).filter(|_| name[..6].eq_ignore_ascii_case("__cmt_"))?;
+    let suffix = crate::parser::model_parser::cmt_prefix_suffix(name)?;
     if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
         return Some((
             format!(

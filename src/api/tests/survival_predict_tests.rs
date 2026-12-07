@@ -886,3 +886,29 @@ fn named_event_model_blocks_parse_in_the_same_order_on_every_compile() {
         }
     }
 }
+
+/// #3469: supplied η are matched to subjects by id, so two subjects with one id (IDs
+/// `1, 2, 1`: the reader starts a new subject wherever ID changes) would both take id 1's
+/// row. Refused in `resolve_supplied_etas`, the one site every supplied-η entry shares;
+/// `predict_survival_diag` keys nothing on the id and accepts the same population.
+///
+/// Mutation: delete the check in `resolve_supplied_etas`.
+#[test]
+fn individual_curves_refuse_a_repeated_id() {
+    let m = pure_tte(2, "");
+    let csv = "ID,TIME,DV,EVID,AMT,CMT,MDV\n1,7,1,0,0,2,0\n2,30,0,0,0,2,0\n1,12,1,0,0,2,0\n";
+    let p = read(&m, csv);
+    let ids: Vec<&str> = p.subjects.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["1", "2", "1"]);
+    let etas = supplied(&["ETA_SCALE"], &[("1", &[0.6]), ("2", &[0.0])]);
+    let err = predict_survival_at_etas_diag(&m, &p, &m.default_params, &etas, &GRID)
+        .expect_err("a repeated id must be refused");
+    assert_eq!(err.code(), Some("E_DUPLICATE_SUBJECT_ID"), "{err}");
+    assert_eq!(
+        err.to_string(),
+        "subject id 1 is used by subjects 1 and 3 of the population (the data reader starts a \
+         new subject wherever ID changes). Supplied η are matched to subjects by id, so both \
+         subjects would take the same row. Give each subject a unique ID."
+    );
+    predict_survival_diag(&m, &p, &m.default_params, &GRID).expect("no η, no id key: accepted");
+}

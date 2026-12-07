@@ -4306,3 +4306,21 @@ fn a_reset_is_effective_only_after_a_record() {
     // ... but only with a reset: endpoint records alone are not one.
     assert!(!Subject { reset_times: Vec::new(), ..endpoint }.has_effective_resets());
 }
+
+/// #3420: a fit JSON without `ofv_data` is refused, not read as `0.0` — on which
+/// `model_selection::bic` would return its penalty alone. The key is present in
+/// what `to_json_value` writes, so the round trip still loads it. Mutation: put
+/// `#[serde(default)]` back on the field.
+#[test]
+fn fit_json_without_ofv_data_is_refused() {
+    let mut r = crate::types::test_helpers::empty_fit_result();
+    r.ofv = 110.0;
+    r.ofv_data = 100.0;
+    r.ofv_prior = 10.0;
+    let mut v = r.to_json_value();
+    let back = FitResult::from_json_str(&v.to_string()).expect("round trip");
+    assert_eq!(back.ofv_data, 100.0);
+    assert!(v.as_object_mut().unwrap().remove("ofv_data").is_some(), "premise: written");
+    let err = FitResult::from_json_str(&v.to_string()).unwrap_err().to_string();
+    assert!(err.contains("missing field `ofv_data`"), "{err}");
+}

@@ -1638,8 +1638,6 @@ pub ferx_model::sim::adaptive::DoseLedgerEntry::dose_idx: usize
 pub ferx_model::sim::adaptive::DoseLedgerEntry::draw: usize
 pub ferx_model::sim::adaptive::DoseLedgerEntry::f_applied: f64
 pub ferx_model::sim::adaptive::DoseLedgerEntry::observed_signals: alloc::vec::Vec<ferx_model::sim::adaptive::ObservedSignal>
-pub ferx_model::sim::adaptive::DoseLedgerEntry::post_state: core::option::Option<alloc::vec::Vec<f64>>
-pub ferx_model::sim::adaptive::DoseLedgerEntry::pre_state: core::option::Option<alloc::vec::Vec<f64>>
 pub ferx_model::sim::adaptive::DoseLedgerEntry::rate: f64
 pub ferx_model::sim::adaptive::DoseLedgerEntry::rep: usize
 pub ferx_model::sim::adaptive::DoseLedgerEntry::rule_fired: alloc::string::String

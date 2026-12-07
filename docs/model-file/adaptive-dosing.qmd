@@ -1234,6 +1234,11 @@ static engine are different code, agreement proves the driver applied every dose
 identically to the static engine. A divergence is a typed error that taints the
 result — never a silent wrong number.
 
+Before any subject runs, a population in which one subject id names two subjects
+is refused with `E_DUPLICATE_SUBJECT_ID` (#3469). The data reader starts a new
+subject wherever `ID` changes, so IDs `1, 2, 1` are three subjects, and a run draws
+each subject's assay noise, κ and mixture class, and matches supplied η, by id.
+
 The replay reproduces the reactive driver's *segment structure* — the driver
 restarts the integrator at every decision time (holds included), so the replay
 feeds those same decision times back in as no-op breaks. It builds the rest of

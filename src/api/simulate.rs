@@ -634,6 +634,16 @@ impl<'a> DrawIndependentChecked<'a> {
     /// reads the model's own default θ, the same for every draw.
     fn run(model: &'a CompiledModel, population: &'a Population) -> Result<Self, EngineError> {
         super::note_draw_independent_run();
+        // A `[mixture]` class is drawn per subject id (`mixture_class_uniform`), so two
+        // subjects with one id would draw the same class (#3469). Without `[mixture]` η
+        // and ε come from the sequential stream, which keys nothing on the id.
+        if model.mixture.is_some() {
+            crate::entry_refusals::repeated_subject_id(
+                population,
+                "On a [mixture] model each subject's mixture class is drawn per subject id, so \
+                 the two subjects would draw the same class.",
+            )?;
+        }
         // Nested levels (#1082 PR4): the κ draw groups records by their level labels, so a
         // record with none is refused, as `fit()` refuses it.
         first_error(&super::validation::check_level_labels(model, population))?;

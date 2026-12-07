@@ -29,9 +29,11 @@
 //!   interrupted run's journal is never the only copy of its own recovery data.
 //!
 //! The fits themselves live beside the journal as `fits/<hash>.json`. They are
-//! a *cache*: a missing or unreadable one costs the reused candidate its
-//! `FitResult`, never its journalled criterion and verdict, so a corrupt fit
-//! file degrades a resume instead of failing it.
+//! a *cache*: a missing or unreadable one costs a resume that candidate's
+//! refit (#3421), never the run, so a corrupt fit file degrades a resume
+//! instead of failing it. The row's journalled criterion is not read back in
+//! its place, since an older build may have scored it under another
+//! definition.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};

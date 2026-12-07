@@ -17,6 +17,7 @@
 //! | g1. hand-written compartment read | `__cmt_03`, `__cmt_00`, `__CMT_1` | write `compartments[i]` (#3462) |
 //! | g2. past the bound | `__cmt_300`, `__cmt_0300`, 23 digits | index exceeds 255; never `compartments[300]` |
 //! | g3. no index | `__cmt_`, `__cmt_x`, `__cmt_1x` | not a compartment read; no specific index |
+//! | h. ambiguous (#3474, `E_DERIVED_AMBIGUOUS_NAME`) | `WT` over `Wt`, `wT` in one map | matches the data columns … but none as written; never wrong case |
 //! | negatives | carried `WT`; `WT` on one subject only; no subjects; `__cmt_1`; carried `__cmt_03` | no refusal |
 
 use super::*;
@@ -342,4 +343,102 @@ fn g3_no_index_names_no_compartment() {
     }
     let diags = check_derived_names(&model("X = __cmt_x"), &population([Some(70.0); 2]));
     assert_eq!(diags[0].suggestion.as_deref(), Some("write `compartments[i]`"));
+}
+
+/// A population of one subject per entry of `maps`: its covariates, and its two
+/// observation-row maps when `rows` (the subject-level map then empty).
+fn case_population(maps: &[&[(&str, f64)]], rows: bool) -> Population {
+    let subjects = maps
+        .iter()
+        .enumerate()
+        .map(|(i, pairs)| {
+            let mut s = subject(&(i + 1).to_string(), None);
+            let map: std::collections::HashMap<String, f64> =
+                pairs.iter().map(|&(k, v)| (k.to_string(), v)).collect();
+            if rows {
+                s.obs_covariates = vec![map.clone(), map];
+            } else {
+                s.covariates = map;
+            }
+            s
+        })
+        .collect();
+    Population { subjects, ..population([None, None]) }
+}
+
+const AMBIGUOUS: &str = "but none of them as written: a name reads the key spelt exactly as \
+                         written, otherwise the single key it is the all-upper- or \
+                         all-lower-case spelling of. Write one of them as it is spelt.";
+
+/// The one refusal of `derived` on `pop`, which must be `E_DERIVED_AMBIGUOUS_NAME`
+/// at subject `id` with the given sorted `names`, and none of the other classes' text.
+fn ambiguous_refusal(derived: &str, pop: &Population, read: &str, id: &str, names: &str) {
+    let diags = check_derived_names(&model(derived), pop);
+    assert_eq!(diags.len(), 1, "{derived}: {diags:?}");
+    let d = &diags[0];
+    assert_eq!(
+        (d.code.as_str(), d.block.as_deref()),
+        ("E_DERIVED_AMBIGUOUS_NAME", Some("derived"))
+    );
+    assert_eq!(
+        d.message,
+        format!(
+            "[derived] reads `{read}` at subject `{id}`, which matches the data columns \
+             {names} {AMBIGUOUS}"
+        )
+    );
+    assert_eq!(
+        d.suggestion.as_deref(),
+        Some(format!("write one of {names} as it is spelt").as_str())
+    );
+    for other in [
+        UNKNOWN,
+        WRONG_CASE,
+        "resolves to nothing",
+        "Did you mean",
+        "individual parameters",
+        "[derived] columns",
+    ] {
+        assert!(!d.message.contains(other), "{other:?}: {}", d.message);
+    }
+}
+
+/// Class h (#3474): a read that two columns of one subject map resolve only by case.
+/// Mutations, each reddening this test: drop the check (A1); check the union of the
+/// population's keys, not each map (N2 refused); covariates only, no `record_maps`
+/// (A1r); `derived_data_names` instead of `derived_reads` (A1s, which an individual
+/// parameter `CL` resolves at parse); names unsorted (A1 and A4 text, over 32 fresh maps);
+/// the subject named is the first carrying the names, not the population's first (`2`).
+#[test]
+fn h_ambiguous_read_is_refused_per_subject_map() {
+    for _ in 0..32 {
+        let pair: &[(&str, f64)] = &[("Wt", 1.0), ("wT", 2.0)];
+        ambiguous_refusal("X = WT", &case_population(&[pair], false), "WT", "1", "`Wt` and `wT`");
+        ambiguous_refusal("X = WT", &case_population(&[pair], true), "WT", "1", "`Wt` and `wT`");
+        let three: &[(&str, f64)] = &[("Wt", 1.0), ("wT", 2.0), ("wt", 3.0)];
+        let names = "`Wt`, `wT` and `wt`";
+        ambiguous_refusal("X = WT", &case_population(&[three], false), "WT", "1", names);
+    }
+    // The subject that carries the names: the second of three, only once.
+    let one: &[(&str, f64)] = &[("Wt", 1.0)];
+    let pop = case_population(&[one, &[("Wt", 1.0), ("wT", 2.0)], one], false);
+    ambiguous_refusal("X = WT", &pop, "WT", "2", "`Wt` and `wT`");
+    // A1s: the covariate source comes before the individual parameter `CL`.
+    let cl: &[(&str, f64)] = &[("Cl", 1.0), ("cL", 2.0)];
+    ambiguous_refusal("X = CL", &case_population(&[cl], false), "CL", "1", "`Cl` and `cL`");
+
+    // Negatives: N1 an exact spelling each; N2 one spelling per subject; N3 the read
+    // spelt as one key; N5 no read of either.
+    let both: &[(&str, f64)] = &[("WT", 70.0), ("wt", 80.0)];
+    let pair: &[(&str, f64)] = &[("Wt", 1.0), ("wT", 2.0)];
+    let cases: [(&str, Population); 4] = [
+        ("X = WT\n  Y = wt", case_population(&[both], false)),
+        ("X = WT", case_population(&[&[("Wt", 1.0)], &[("wT", 2.0)]], false)),
+        ("X = Wt\n  Y = wT", case_population(&[pair], true)),
+        ("X = CL", case_population(&[pair], false)),
+    ];
+    for (derived, pop) in &cases {
+        let diags = check_derived_names(&model(derived), pop);
+        assert!(diags.is_empty(), "{derived}: {diags:?}");
+    }
 }

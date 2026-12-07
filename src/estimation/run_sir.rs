@@ -44,22 +44,6 @@ fn replace_sir_warnings(warnings: &mut Vec<String>, sir_warnings: &[String]) {
     warnings.extend(sir_warnings.iter().map(|w| format!("SIR: {w}")));
 }
 
-/// The **data** −2 log L of a completed fit — what `sir::run_sir_core` takes as
-/// its `ofv_hat` (#254).
-///
-/// `FitResult::ofv` is the *penalized* total once a `prior(...)` is declared, so
-/// handing it to `run_sir_core` — which adds the penalty itself — counts the
-/// penalty twice. Today that cancels, because `dofv` only ever enters normalized
-/// log-weights, but the contract is what the next reader will rely on.
-///
-/// `ofv - ofv_prior` rather than the `ofv_data` field, because both are
-/// `#[serde(default)]`: a `FitResult` deserialized from a pre-#254 YAML carries
-/// `ofv_data = 0.0`, whereas `ofv_prior = 0.0` is the truth there. One spelling
-/// is therefore correct for an old fit and a new one alike.
-fn data_ofv(fit: &FitResult) -> f64 {
-    fit.ofv - fit.ofv_prior
-}
-
 /// Run SIR against an existing fit. Returns a new `FitResult` that is a clone
 /// of `fit` with the `sir_*` fields populated. This run's diagnostics — the
 /// proposal conditioning (#1021) and the low-ESS warning (#1723) — **replace**
@@ -303,7 +287,9 @@ fn run_sir_scoped(
         &params,
         &warm,
         cov,
-        data_ofv(fit),
+        // The data OFV (#254): `run_sir_core` adds the prior penalty itself, so the
+        // penalized `fit.ofv` would count it twice.
+        fit.ofv_data,
         options,
     )?;
 
@@ -856,38 +842,6 @@ mod tests {
             "expected 'no model supplied' error, got: {}",
             err
         );
-    }
-
-    /// `run_sir_core` adds the prior penalty to the `ofv_hat` it is handed
-    /// (#254), so what `run_sir` passes has to be the **data** OFV.
-    ///
-    /// Both spellings that look right are wrong on one of these two inputs, and
-    /// each is a distinct mutation: returning `fit.ofv` (the bug this replaced)
-    /// reddens the priored case only, and returning `fit.ofv_data` reddens the
-    /// legacy case only — `ofv_data` is `#[serde(default)]`, so a `FitResult`
-    /// deserialized from a pre-#254 YAML carries `0.0` there.
-    #[test]
-    fn data_ofv_strips_the_prior_penalty_and_survives_a_legacy_fit() {
-        // A priored fit: ofv is the penalized total, ofv_data the data half.
-        let mut fit = FitResult {
-            ofv: 110.0,
-            ofv_prior: 10.0,
-            ofv_data: 100.0,
-            ..crate::types::test_helpers::empty_fit_result()
-        };
-        assert_eq!(data_ofv(&fit), 100.0);
-        assert_ne!(
-            data_ofv(&fit),
-            fit.ofv,
-            "passing the penalized total would double-count the penalty"
-        );
-
-        // A pre-#254 fit read back from YAML: neither new field was serialized,
-        // so both default to 0.0 and the whole objective is the data half.
-        fit.ofv = 100.0;
-        fit.ofv_prior = 0.0;
-        fit.ofv_data = 0.0;
-        assert_eq!(data_ofv(&fit), 100.0);
     }
 
     // ── #1758: run_sir repeats the fit's own SIR ───────────────────────────

@@ -2112,6 +2112,21 @@ pub struct Population {
 }
 
 impl Population {
+    /// The id whose second subject comes first in population order, with the 1-based
+    /// positions of its first two subjects (#3469): `1, 2, 3, 2, 1` gives id 2 at 2 and 4. The data reader starts a new
+    /// subject wherever `ID` changes, as NONMEM does, so rows of one ID separated by
+    /// another ID's rows are two subjects with one id.
+    pub(crate) fn repeated_id(&self) -> Option<(&str, usize, usize)> {
+        let mut first: HashMap<&str, usize> = HashMap::with_capacity(self.subjects.len());
+        for (i, s) in self.subjects.iter().enumerate() {
+            if let Some(&j) = first.get(s.id.as_str()) {
+                return Some((&s.id, j + 1, i + 1));
+            }
+            first.insert(&s.id, i);
+        }
+        None
+    }
+
     /// Gaussian observations only. A binary, count, Markov or time-to-event record
     /// is not one; [`Self::n_scored_records`] counts those too.
     pub fn n_obs(&self) -> usize {
@@ -5545,9 +5560,9 @@ pub struct CompiledModel {
     /// Per-theta Delattre class for the mixed BIC (#1177): `true` when theta i
     /// enters — directly or through intermediate `[individual_parameters]`
     /// assignments — an individual parameter that carries an ETA or KAPPA, so it
-    /// is penalised on `ln(n_subjects)` rather than `ln(n_obs)`. Mirrors
-    /// `pharmpy.modeling.calculate_bic`'s `_categorize_parameters`. Length ==
-    /// n_theta; `[covariate_model]` thetas are classified after desugaring.
+    /// is penalised on `ln(n_subjects)` rather than `ln(n_obs)` (Delattre et al.
+    /// 2014; compatible with Pharmpy's `calculate_bic`). Length == n_theta;
+    /// `[covariate_model]` thetas are classified after desugaring.
     pub theta_eta_linked: Vec<bool>,
     /// Parsed `[covariate_nn NAME]` blocks (one entry per block in the model
     /// file). Empty when the `nn` feature is off or no block is present.
@@ -8837,7 +8852,10 @@ pub struct FitResult {
     ///
     /// This is what [`Self::aic`] and [`Self::bic`] are computed from, and what
     /// should be compared against an unpriored fit of the same model.
-    #[serde(default)]
+    ///
+    /// Required on read (#3420): defaulting a missing key to `0.0` would make
+    /// `crate::model_selection::bic` return its penalty alone. Every ferx writer
+    /// emits it, and no reader accepts a file that predates it.
     pub ofv_data: f64,
     /// The prior half of [`Self::ofv`]: `Σ ((x̂ − m)/s)²` over the priored
     /// coordinates (#254). Exactly `0.0` when no prior is declared.

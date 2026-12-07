@@ -45,10 +45,11 @@ impl ShapeKind {
         Self::ALL.into_iter().find(|k| k.name() == name)
     }
 
-    /// `(init, lower, upper)` of an auto-declared shape θ. Box-Cox and t-dist
-    /// are Pharmpy's (`_create_new_thetas` in `modeling/parameter_variability.py`:
-    /// λ `(0.01, −3, 3)`, ν `(80, 3, 100)`). John-Draper starts at its identity
-    /// λ = 1, so a fit starts at the unshaped model; Pharmpy starts it at 0.01.
+    /// `(init, lower, upper)` of an auto-declared shape θ. Box-Cox λ
+    /// `(0.01, −3, 3)` and t-dist ν `(80, 3, 100)` match Pharmpy's defaults:
+    /// λ just off 0 (where Box-Cox is log-like), ν large (near-normal). John-Draper
+    /// starts at its identity λ = 1, so a fit starts at the unshaped model;
+    /// Pharmpy starts it at 0.01.
     pub(crate) fn default_theta(self) -> (f64, f64, f64) {
         match self {
             ShapeKind::BoxCox => (0.01, -3.0, 3.0),

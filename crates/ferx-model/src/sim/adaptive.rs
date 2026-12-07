@@ -258,11 +258,6 @@ pub struct DoseLedgerEntry {
     /// The signals at this decision, per analyte: the value the controller saw, its
     /// latent readout (which the controller did not see, #946) and the mode.
     pub observed_signals: Vec<ObservedSignal>,
-    /// State immediately before / after the dose discontinuity, for the mass-balance
-    /// checks (S6). `None` when snapshots are not retained.
-    pub pre_state: Option<Vec<f64>>,
-    /// See [`DoseLedgerEntry::pre_state`].
-    pub post_state: Option<Vec<f64>>,
     /// Bioavailable fraction applied to this dose.
     pub f_applied: f64,
 }
@@ -2537,38 +2532,6 @@ pub mod tests {
     }
 
     #[test]
-    fn ledger_entry_and_observed_signal_round_trip() {
-        let obs = ObservedSignal {
-            name: "CONC".to_string(),
-            value: 12.5,
-            latent: 11.0,
-            mode: ObserveMode::Dv,
-        };
-        let entry = DoseLedgerEntry {
-            subject: "1".to_string(),
-            draw: 0,
-            sim: 0,
-            rep: 1,
-            dose_idx: 2,
-            time: 48.0,
-            amt: 75.0,
-            cmt: 1,
-            rate: 0.0,
-            decision_idx: 2,
-            rule_fired: "bolus".to_string(),
-            observed_signals: vec![obs.clone()],
-            pre_state: Some(vec![0.5, 0.1]),
-            post_state: Some(vec![75.5, 0.1]),
-            f_applied: 1.0,
-        };
-        assert_eq!(entry.clone(), entry);
-        assert_eq!(entry.observed_signals[0], obs);
-        let pre = entry.pre_state.as_ref().unwrap();
-        let post = entry.post_state.as_ref().unwrap();
-        assert_eq!(post[0] - pre[0], 75.0);
-    }
-
-    #[test]
     fn decision_log_entry_round_trips_and_outcomes_are_distinct() {
         let obs = ObservedSignal {
             name: "A".to_string(),
@@ -2782,8 +2745,6 @@ pub mod tests {
             decision_idx: 0,
             rule_fired: "bolus".to_string(),
             observed_signals: Vec::new(),
-            pre_state: None,
-            post_state: None,
             f_applied: 1.0,
         }
     }

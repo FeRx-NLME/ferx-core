@@ -230,6 +230,19 @@ impl SubjectInternal for Subject {
 }
 impl sealed::Sealed for Subject {}
 
+#[cfg(feature = "test-support")]
+pub trait PopulationInternal: sealed::Sealed + Sized {
+    fn repeated_id(&self) -> Option<(&str, usize, usize)>;
+}
+#[cfg(feature = "test-support")]
+impl PopulationInternal for Population {
+    fn repeated_id(&self) -> Option<(&str, usize, usize)> {
+        Population::repeated_id(self)
+    }
+}
+#[cfg(feature = "test-support")]
+impl sealed::Sealed for Population {}
+
 pub trait OmegaMatrixInternal: sealed::Sealed + Sized {
     fn with_block_declared(self, block_declared: Vec<bool>) -> Self;
     fn structural_zeros(&self) -> Vec<bool>;
