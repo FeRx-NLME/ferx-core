@@ -2651,7 +2651,7 @@ fn detect_logit_pattern<'a, V: RhsView<'a>>(v: V) -> Option<(usize, usize, bool)
 /// `CL = TYPICAL_PK.CL * exp(ETA_CL)` makes the shared and CL-head weights random-class and
 /// leaves an unrelated head's weights fixed-class.
 ///
-/// The statement-level analogue of Pharmpy's `_categorize_parameters`: each top-level
+/// The class follows Delattre et al. (2014), read at statement level: each top-level
 /// assignment is expanded through the intermediate assignments it references, and a theta in
 /// *any* eta-bearing expansion is random even if it also appears in an eta-free one. An
 /// `if`/`else` contributes its condition's thetas to every parameter assigned inside it.

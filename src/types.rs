@@ -5443,9 +5443,9 @@ pub struct CompiledModel {
     /// Per-theta Delattre class for the mixed BIC (#1177): `true` when theta i
     /// enters — directly or through intermediate `[individual_parameters]`
     /// assignments — an individual parameter that carries an ETA or KAPPA, so it
-    /// is penalised on `ln(n_subjects)` rather than `ln(n_obs)`. Mirrors
-    /// `pharmpy.modeling.calculate_bic`'s `_categorize_parameters`. Length ==
-    /// n_theta; `[covariate_model]` thetas are classified after desugaring.
+    /// is penalised on `ln(n_subjects)` rather than `ln(n_obs)` (Delattre et al.
+    /// 2014; compatible with Pharmpy's `calculate_bic`). Length == n_theta;
+    /// `[covariate_model]` thetas are classified after desugaring.
     pub theta_eta_linked: Vec<bool>,
     /// Parsed `[covariate_nn NAME]` blocks (one entry per block in the model
     /// file). Empty when the `nn` feature is off or no block is present.
