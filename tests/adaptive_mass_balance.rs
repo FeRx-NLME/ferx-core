@@ -27,7 +27,7 @@ const STEPPERS: [&str; 6] = ["linear", "rk45", "vern7", "rosenbrock23", "rodas4"
 // Measured worst relative error over every checked row of all 36 stepper × case runs:
 // 4.762e-13 (stop/linear) on Linux aarch64, and the same on macOS arm64; every RK and
 // Rosenbrock run ≤ 1.6e-14. 1e-11 is 21× the worst. The smallest error a landing mutation
-// produced is 3.0e-1 (F applied twice at a bolus landing, F = 0.7). One band for every
+// produced is 1.5e-1 (overlap case, controller infusion window end not inserted as a break). One band for every
 // stepper is the #947 Q2 decision: the defects it guards are O(1e-1), so a tighter
 // per-stepper band would buy no detection.
 const MASS_BAND: f64 = 1e-11;
