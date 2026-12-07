@@ -10274,6 +10274,14 @@ pub struct FitOptions {
     /// the γ=1 M-step would otherwise install as Ω, starving the proposal.
     /// Clamped to `saem_n_exploration` at use. `0` disables the burn-in.
     pub saem_omega_burnin: usize,
+    /// Parameter-expanded SAEM (PX-SAEM; Lavielle & Meza 2007), `[fit_options]
+    /// saem_px`. After each Ω sufficient-statistic update, every eligible η
+    /// (mu-referenced, diagonal, not FIX) is rescaled by the factor that best
+    /// explains the data at the current draws, and Ω's statistic with it. This
+    /// moves the scale of η at the rate the data dictate rather than at EM's
+    /// `1 − r`, which is what makes Ω slow under high missing information. Default
+    /// `false`; see `docs/estimation/saem.qmd` (#3495).
+    pub saem_px: bool,
     pub saem_seed: Option<u64>,
     /// Run a post-fit conditional-distribution pass after SAEM converges.
     ///
@@ -10878,6 +10886,7 @@ impl Default for FitOptions {
             mstep_optimizer: MstepOptimizer::default(),
             saem_mstep_draws: 1,
             saem_omega_burnin: 20,
+            saem_px: false,
             saem_seed: None,
             saem_conddist: false,
             saem_conddist_nsamp: 200,
@@ -12169,6 +12178,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "saem_imh_defensive",
             "saem_imh_min_obs_per_eta",
             "omega_burnin",
+            "saem_px",
             "conddist",
             "saem_conddist",
             "conddist_nsamp",
