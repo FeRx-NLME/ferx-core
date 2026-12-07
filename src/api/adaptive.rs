@@ -8,7 +8,6 @@ use crate::sim::adaptive::{
 };
 use nalgebra::DVector;
 use rand::RngExt;
-use rand_distr::Normal;
 use std::collections::HashMap;
 
 /// Reject an adaptive-dosing simulation on a covariate-selected error model (#658).
@@ -351,9 +350,9 @@ where
 ///
 /// With [`AdaptiveInputs::with_etas`], each subject the [`SuppliedEtas`] carry is
 /// simulated at its own η in every replicate, instead of a draw from Ω; κ and a `Dv`
-/// monitor's assay are drawn as before. A supplied subject still consumes its
-/// draw from the η stream, so every other subject's drawn η is the one the same seed
-/// gives without supplied η.
+/// monitor's assay are drawn as before. Each subject's η is drawn on a stream keyed by
+/// its ID (#947), so every other subject's drawn η is the one the same seed gives
+/// without supplied η.
 ///
 /// # Errors
 ///
@@ -1067,20 +1066,12 @@ where
     // Data-only, so once per run, not per replicate (#2559).
     let moved_reset_warnings = decisions_before_moved_reset_warnings(population, decision_times);
 
-    use rand::SeedableRng;
-
-    let mut rng: rand::rngs::StdRng = match opts.seed {
-        Some(s) => rand::rngs::StdRng::seed_from_u64(s),
-        None => rand::make_rng(),
-    };
-    let normal = Normal::new(0.0, 1.0).unwrap();
     let n_eta = model.n_eta;
 
-    // Root seed for the controller-assay substreams (DV-mode monitors, S1.5).
-    // Resolved independently of the η `rng` above so that enabling a `Dv` monitor
-    // never shifts the η draws (the all-`Ipred` path stays byte-identical). With no
-    // run seed it is drawn from a fresh entropy source, matching the η stream's own
-    // nondeterminism.
+    // Root seed of every substream of the run: η (#947), κ, the controller assay
+    // (DV-mode monitors, S1.5), the mixture class and the parameter draws. Each is
+    // salted apart, so enabling a `Dv` monitor never shifts the η draws. With no run
+    // seed it is drawn from a fresh entropy source.
     let assay_root: u64 = match opts.seed {
         Some(s) => s,
         None => {
@@ -1090,7 +1081,7 @@ where
     };
 
     // Parameter uncertainty (#946): the draws, on a stream of their own rooted at the
-    // same root, so the η `rng` above never sees them and draw 1 uses the normals the same
+    // same root, so the η stream never sees them and draw 1 uses the normals the same
     // seed gives without uncertainty. Without uncertainty the one "draw" is `params`.
     let drawn_params = inputs.resolve_draws(model, assay_root)?;
     let uncertain = drawn_params.is_some();
@@ -1216,8 +1207,8 @@ where
         })
         .collect();
 
-    // The draw loop is outermost (#946), and the η `rng` runs on across it: each draw
-    // simulates new virtual patients. Draw 1 uses the standard normals of the run without
+    // The draw loop is outermost (#946): each draw simulates new virtual patients, through
+    // the draw in η's substream key. Draw 1 uses the standard normals of the run without
     // uncertainty, under its own Ω, so a draw at the point estimate reproduces that run.
     for (draw_idx, &draw_params) in draw_params.iter().enumerate() {
         let draw = draw_idx + 1;
@@ -1244,13 +1235,21 @@ where
                 // **baseline** window — the parameters before the first decision, and
                 // the reactive driver's fixed eta on a non-IOV run.
                 //
-                // A supplied subject (#1594) still draws its `n_eta` normals and drops
-                // them: one stream serves every subject, so skipping the draw would shift
-                // every later subject's η off the values the same seed gives without it.
-                let z: Vec<f64> = (0..n_eta).map(|_| rng.sample(normal)).collect();
+                // η is drawn on a substream keyed by (subject id, sim, draw) (#947), so a
+                // subject's η is the same whichever subjects run beside it and in whatever
+                // order; a supplied subject (#1594) draws nothing. Never keyed by the assay
+                // rep: η stays fixed across `n_reps`.
                 let mut eta_slice: Vec<f64> = match supplied {
                     Some(eta) => eta.clone(),
-                    None => (eta_factor * DVector::from_column_slice(&z)).iter().copied().collect(),
+                    None => {
+                        let z = crate::sim::adaptive::subject_eta_standard_normals(
+                            assay_root,
+                            &subject.id,
+                            crate::sim::adaptive::replicate_key(sim, draw, 1),
+                            n_eta,
+                        );
+                        (eta_factor * DVector::from_vec(z)).iter().copied().collect()
+                    }
                 };
                 eta_slice.resize(n_eta + model.n_kappa, 0.0);
 

@@ -444,7 +444,8 @@ An observed compartment is missing a scaling or error-model entry, a declared pe
 | `W_DERIVED_COVARIATE_SHADOW` | warning | A `[derived]` name shadows a covariate (allowed but may be confusing). |
 | `W_DERIVED_STEP_IGNORED` | warning | `step=` given for a DV-based integral or `max`/`min`/`tmax` (ignored; DV is read at the observation times). |
 | `W_DERIVED_GRID_CMT_NAN` | warning | A `[derived]` column read on the model grid (`max`/`min`/`tmax` with `step=`, a grid `integral`) reads `CMT` without `cmt = N`. A grid point has no row, so `CMT` is `NaN` there (#3457). |
-| `E_OUTPUT_UNKNOWN_COLUMN` | error | A name in `[output]` is not recognised as a covariate, individual parameter, or derived expression. |
+| `E_OUTPUT_UNKNOWN_COLUMN` | error | A name in `[output]` is not recognised as a covariate, individual parameter, or derived expression, or matches one only in case (`Wt` against a `WT` column; #3476). |
+| `E_OUTPUT_AMBIGUOUS_COLUMN` | error | A name in `[output]` matches two or more columns of one subject's data, or two individual parameters, only by case, none spelt as written (`Wt` and `wT`, read as `WT`). Write one of them as it is spelt (#3476). |
 | `W_OUTPUT_DUPLICATE` | warning | A name in `[output]` is already written to sdtab automatically (e.g. `TAFD`, `TAD`, an eta name). |
 | `W_OUTPUT_MIXNUM_IS_CLASS` | warning | `[output] MIXNUM` on a `[mixture]` model whose data carry a column of that name. The sdtab column is the mixture class — the simulated class where there is one, else the fitted `MIXEST` — as NONMEM's `$TABLE MIXNUM` is, not the data column; rename the column to table it ([#2784](https://github.com/FeRx-NLME/ferx-core/issues/2784)). |
 

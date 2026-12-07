@@ -465,12 +465,9 @@ pub(crate) struct CovariateReads {
     /// Matched exactly: a model covariate is case-sensitive, so reading `WT` says
     /// nothing about an unread `wt` column beside it.
     pub exact: HashSet<String>,
-    /// Matched ignoring ASCII case: the `[output]` echo, which looks a name up
-    /// case-insensitively.
-    pub any_case: HashSet<String>,
-    /// `[derived]` reads, matched as its variable map resolves them: a column `K`
-    /// is read by `K`, its all-uppercase or its all-lowercase spelling, nothing
-    /// else (`derived_read_resolves`).
+    /// `[derived]` reads and the `[output]` echo, matched as both resolve a name: a
+    /// column `K` is read by `K`, its all-uppercase or its all-lowercase spelling,
+    /// nothing else (`derived_read_resolves`; the echo since #3476).
     pub derived: HashSet<String>,
 }
 
@@ -478,7 +475,6 @@ impl CovariateReads {
     /// Whether a consumer reads the dataset column `name`.
     fn reads(&self, name: &str) -> bool {
         self.exact.contains(name)
-            || self.any_case.iter().any(|c| c.eq_ignore_ascii_case(name))
             || self
                 .derived
                 .iter()

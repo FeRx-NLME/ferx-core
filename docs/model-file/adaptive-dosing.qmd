@@ -444,7 +444,7 @@ How supplied η are used:
 | A simulated subject with no supplied η | Refused (`E_SUPPLIED_ETAS`), listing the IDs. With `.with_unmatched(UnmatchedSubjects::Draw)` its η is drawn from Ω instead, so known and virtual patients can share one run. |
 | A row | Every η of the model, named and ordered as the model's. There is no partial row: under a block Ω the missing η would need a draw conditional on the given ones. |
 | Replicates | A supplied η is the same in every replicate. κ and the controller's assay (a `Dv` monitor) are still drawn, even when the `SuppliedEtas` carry κ̂ (`from_fit` on an IOV fit): only [`simulate_at_etas_diag()`](../api/simulation.qmd#simulate-at-etas) reads them. Adaptive trajectories carry no residual error, so without IOV or an assay the replicates of a supplied subject are identical. |
-| The η stream | A supplied subject still uses up its draw, so every other subject gets the η the same seed gives without supplied η. |
+| The η stream | Each subject's η is drawn on a stream of its own, keyed by its ID, so every other subject gets the η the same seed gives without supplied η. |
 | The metrics | `AdaptiveSubjectMetrics::eta_supplied` is `true` for a supplied subject. |
 | A `[mixture]` model | Refused. A mixture fit estimates each subject's η under its own class, and an adaptive run draws each subject's class from the mixing probabilities ([#2163](https://github.com/FeRx-NLME/ferx-core/issues/2163)), so the η could be simulated under another class. |
 
@@ -908,7 +908,7 @@ held-at-bound parameters stay at their estimates.
 | Stream | Across draws |
 |---|---|
 | Parameter draws | A stream of their own, rooted at the run seed. Asking for more draws leaves the earlier ones, and every row simulated under them, unchanged. |
-| η | The one η stream continues from draw to draw, so each draw simulates new virtual patients. Draw 1 uses the standard normals the same seed gives without uncertainty, scaled by draw 1's Ω. |
+| η | Each subject's η stream is keyed by the draw, so each draw simulates new virtual patients. Draw 1 uses the standard normals the same seed gives without uncertainty, scaled by draw 1's Ω. |
 | κ, `Dv` assay | Keyed by subject, draw, sim and assay replicate (`rep`, see [Assay replicates](#assay-replicates)). Draw 1, rep 1 keeps the keys of a run without uncertainty. |
 | Mixture class | Keyed by subject, draw and sim (never an assay replicate), under the draw's mixing probabilities. |
 
@@ -1163,7 +1163,7 @@ grows. The parameter layer is what the controller cannot see.
 
 The two runs share their random numbers when they have the same seed, parameters and
 decision grid. That holds whatever the controllers do. η is drawn once per
-`(draw, sim, subject)`, in population order, before the controller runs. κ and the assay
+`(draw, sim, subject)`, keyed by the subject's ID, before the controller runs. κ and the assay
 noise are keyed by the decision's grid index, so a `Stop`, a hold, an interval change or
 an extra dose shifts no other draw. The run records these inputs in
 `AdaptiveSimulationResult::manifest` (`seed`, `point_parameters`, `decision_times`).
@@ -1178,7 +1178,7 @@ first difference:
 | Different parameters, draw count, or a draw's values | Other η scales, other draws |
 | Different decision grid | κ occasions and assay draws are keyed by grid index |
 | Different `n_sim` or `n_reps` | The runs cannot be matched one to one |
-| Different subject count or order | η is drawn in population order |
+| Different subject count or order | Subjects are paired by position |
 | A supplied η in one arm only | One arm's η is not drawn |
 
 The model, the covariates, the base regimen in the data and the supplied η values
@@ -1276,8 +1276,11 @@ NONMEM has **no native feedback dosing**, so there is no equivalent NONMEM run t
 anchor against — the standard NONMEM comparison does not apply to this feature
 family. It is validated instead by:
 
-- a **degenerate oracle** — a controller that re-emits a fixed regimen reproduces
-  a plain simulation of that regimen, bit-for-bit;
+- a **degenerate oracle** — at supplied η (`with_etas`), a controller that re-emits a
+  fixed regimen reproduces a plain simulation of that regimen (`simulate_at_etas_diag`),
+  bit-for-bit. A drawn η is not shared with `simulate()`: the adaptive run keys each
+  subject's η by its ID, so a subject's η does not depend on which subjects run beside
+  it or in what order;
 - the **frozen-schedule replay** verifier above (an exact internal bookkeeping
   anchor);
 - the **three-witnesses** check — a declarative `[adaptive_dosing]` block and a

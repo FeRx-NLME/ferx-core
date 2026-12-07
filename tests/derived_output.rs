@@ -332,12 +332,13 @@ fn fit_produces_finite_derived_and_output_columns() {
     }
 }
 
-/// Regression: an [output] covariate referenced with a different case than the
-/// dataset header must echo the covariate value, not NaN. `validate_output_columns`
-/// accepts the name case-insensitively (`wt` matches header `WT`), so the post-fit
-/// echo in `compute_extra_output_columns` must resolve it case-insensitively too.
+/// Regression: an [output] covariate written in all lower case against an upper-case
+/// dataset header must echo the covariate value, not NaN. A name resolves its key as
+/// written, in all upper case or in all lower case (`derived_match`, #3476): `wt` is
+/// `WT`'s lower-case spelling, so `validate_output_columns` accepts it and the post-fit
+/// echo in `compute_extra_output_columns` reads `WT`.
 #[test]
-fn output_covariate_case_insensitive_echo() {
+fn output_covariate_lower_case_echo() {
     const MODEL: &str = "
 [parameters]
   theta CL(1.0, 0.01, 50.0)
@@ -2095,4 +2096,118 @@ fn compartments_read_ignores_a_data_column_spelt_cmt() {
     assert!(control.iter().all(|v| v.is_finite() && *v != 999.0), "{control:?}");
     let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     assert_eq!(bits(&twin), bits(&control), "twin {twin:?} vs control {control:?}");
+}
+
+// ── #3476: case-colliding [output] names ─────────────────────────────────────
+
+/// One-compartment oral (analytical: an ODE model refuses individual parameters that
+/// differ only in case at parse) with individual parameters `CL` and `cl = 2·TVCL`
+/// (0.4), and `[output]` names `output`.
+fn case_collision_model(output: &str) -> ferx_core::types::CompiledModel {
+    parse_model_string(&format!(
+        "[parameters]\n  theta TVCL(0.2, 0.01, 10)\n  theta TVV(10, 1, 100)\n  \
+         theta TVKA(1, 0.1, 10)\n  omega ETA_CL ~ 0.09\n  sigma PROP ~ 0.01\n\
+         [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  cl = 2 * TVCL\n  V = TVV\n  \
+         KA = TVKA\n[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\
+         [error_model]\n  DV ~ proportional(PROP)\n[output]\n  {output}\n"
+    ))
+    .expect("model parses")
+}
+
+/// 16 subjects, each with data columns `WT` = 70 and `wt` = 80. Each subject's map is
+/// its own `HashMap`, so its iteration order is drawn afresh: the old first-hit echo
+/// gave all 16 the same column with probability 2⁻¹⁵.
+fn case_collision_population() -> Population {
+    let subjects = (1..=16)
+        .map(|i| {
+            let mut s = common::subject(
+                &i.to_string(),
+                vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+                vec![1.0, 4.0, 12.0],
+                vec![5.0, 3.0, 1.5],
+                vec![2; 3],
+            );
+            s.covariates = HashMap::from([("WT".to_string(), 70.0), ("wt".to_string(), 80.0)]);
+            s
+        })
+        .collect();
+    Population {
+        covariate_names: vec!["WT".to_string(), "wt".to_string()],
+        dv_column: "DV".to_string(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+        subjects,
+    }
+}
+
+/// #3476: data columns `WT` and `wt`, individual parameters `CL` and `cl`: each
+/// `[output]` name echoes the key spelt as written, on every row of every subject.
+#[test]
+fn case_colliding_output_names_echo_their_own_spelling() {
+    let model = case_collision_model("WT wt CL cl");
+    let pop = case_collision_population();
+    let mut opts = FitOptions::default();
+    opts.verbose = false;
+    opts.outer_maxiter = 0;
+    let result = fit(&model, &pop, &model.default_params, &opts).expect("fit runs");
+    assert_eq!(result.subjects.len(), 16);
+    let col = |sr: &ferx_core::types::SubjectResult, name: &str| -> Vec<f64> {
+        sr.extra_columns
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("column `{name}` missing for subject {}", sr.id))
+            .1
+            .clone()
+    };
+    for sr in &result.subjects {
+        assert!(col(sr, "WT").iter().all(|&v| v == 70.0), "{}: WT {:?}", sr.id, col(sr, "WT"));
+        assert!(col(sr, "wt").iter().all(|&v| v == 80.0), "{}: wt {:?}", sr.id, col(sr, "wt"));
+        let (big, small) = (col(sr, "CL"), col(sr, "cl"));
+        assert_eq!(small.len(), 3);
+        assert!(small.iter().all(|&v| (v - 0.4).abs() < 1e-12), "{}: cl {small:?}", sr.id);
+        assert!(big.iter().all(|v| v.is_finite()), "{}: CL {big:?}", sr.id);
+        assert!(big.iter().zip(&small).all(|(a, b)| a != b), "{}: CL {big:?} cl {small:?}", sr.id);
+    }
+}
+
+/// #3476: the second production echo, the simulated parameter table
+/// (`drawn_derived_columns`), reads `WT` and `wt` by their own spelling too.
+#[test]
+fn simulated_parameters_echo_their_own_spelling() {
+    let model = case_collision_model("WT wt cl");
+    let pop = case_collision_population();
+    let out = ferx_core::api::simulate_with_options_diag(
+        &model,
+        &pop,
+        &model.default_params,
+        1,
+        &ferx_core::SimulateOptions::default(),
+    )
+    .expect("simulate runs");
+    let names = &out.parameters.derived_names;
+    let at = |name: &str| names.iter().position(|n| n == name).expect(name);
+    assert_eq!(out.parameters.rows.len(), 16);
+    for row in &out.parameters.rows {
+        assert_eq!(row.derived[at("WT")], 70.0, "{}: {:?}", row.id, row.derived);
+        assert_eq!(row.derived[at("wt")], 80.0, "{}: {:?}", row.id, row.derived);
+        assert!((row.derived[at("cl")] - 0.4).abs() < 1e-12, "{}: {:?}", row.id, row.derived);
+    }
+}
+
+/// #3476: simulate refuses an `[output]` name that is not a column, parameter or
+/// derived expression; before, it wrote a `NaN` column with no warning.
+#[test]
+fn simulate_refuses_an_unknown_output_name() {
+    let model = case_collision_model("NOPE");
+    let err = ferx_core::api::simulate_with_options_diag(
+        &model,
+        &case_collision_population(),
+        &model.default_params,
+        1,
+        &ferx_core::SimulateOptions::default(),
+    )
+    .expect_err("an unknown [output] name is refused");
+    assert_eq!(err.code(), Some("E_OUTPUT_UNKNOWN_COLUMN"), "{err}");
+    assert!(err.to_string().contains("`NOPE`"), "{err}");
 }

@@ -118,8 +118,8 @@ fn ipred(res: &AdaptiveSimulationResult, id: &str, sim: usize) -> Vec<u64> {
     v
 }
 
-/// B2: a supplied subject still consumes its draw from the η stream. Subjects 1 and
-/// 3 must get the η an all-drawn run with the same seed gives them, in both
+/// B2: each η is keyed by its subject id (#947), so a supplied subject 2 moves no
+/// other subject's η. Subjects 1 and 3 must get the η an all-drawn run with the same seed gives them, in both
 /// replicates, while subject 2 (supplied) must not.
 #[test]
 fn supplied_subject_keeps_the_eta_stream_of_the_others() {

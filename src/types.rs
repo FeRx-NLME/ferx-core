@@ -1386,6 +1386,22 @@ pub(crate) fn same_instant(obs_times: &[f64], j: usize, k: usize) -> bool {
     a == b || a.next_down() == b || b.next_down() == a
 }
 
+/// Which doses at or near an observation's time the data-`TAD` kernel counts
+/// (`Subject::data_tad_at`).
+#[derive(Clone, Copy)]
+enum DataTadTie {
+    /// The sdtab column: a dose counts iff `time ≤ obs_t`, exactly. The engine
+    /// clock already carries record order (#614/#1810), so this is the history the
+    /// row's `PRED` comes from (#3422).
+    RecordOrder,
+    /// The dose-group convention of [`Subject::time_after_dose`]: a non-`SS` dose at
+    /// the observation's time is skipped (`time < obs_t − 1e-12`), whichever side of
+    /// it the sample is listed; an `SS` dose there counts unless the reader moved the
+    /// sample one ULP below it (a sample listed before every co-timed dose), the
+    /// [`Self::RecordOrder`] rule (#3422).
+    DoseGroup,
+}
+
 impl Subject {
     pub fn has_censored_observation(&self) -> bool {
         self.cens.iter().any(|&c| c != 0)
@@ -1729,21 +1745,21 @@ impl Subject {
 
     /// Time after dose at observation `j`, from the data alone — no lag time,
     /// steady-state aware (a `SS` dose with an interval contributes the most
-    /// recent implied dose time) — with **Pharmpy's grouping of a dose and an
-    /// observation at the same time** (`get_doseid`, which
-    /// `add_time_after_dose` builds on): an observation at exactly the time of
+    /// recent implied dose time) — with the **dose-group convention for a dose
+    /// and an observation at the same time**: an observation at exactly the time of
     /// a non-`SS` dose belongs to the *previous* dose, whichever side of the
     /// dose record it sits on, so a trough drawn at the dosing time reads
-    /// `TAD = II` rather than `0`; an observation at the time of an `SS` dose
-    /// stays with that dose (`TAD = 0`), as does one at the time of the first
-    /// dose, which has no previous dose to belong to. This is what the `TAD`
-    /// built-in of an `[error_model]` magnitude expression reads and what
-    /// `ruvsearch` cuts its time-varying candidates on (#1182).
+    /// `TAD = II` rather than `0`; at the first dose that is dose group `0`
+    /// below. An observation at the time of an `SS` dose follows record order:
+    /// listed after the dose it stays with it (`TAD = 0`), listed before it
+    /// belongs to the previous dose (#3422). This is what the `TAD` built-in of
+    /// an `[error_model]` magnitude expression reads and what `ruvsearch` cuts
+    /// its time-varying candidates on (#1182); `ferx-search`'s tests compare it
+    /// with the reference implementation that tool follows.
     ///
-    /// An observation **before the first dose** is Pharmpy's dose group `0`:
-    /// `add_time_after_dose` cumsums the time differences within each
-    /// `(ID, DOSEID)` group, so a pre-dose record reads its offset from the
-    /// subject's *first* pre-dose record — `0` for a single baseline sample,
+    /// An observation **before the first dose** is dose group `0`: the time
+    /// accumulates within each dose group, so a pre-dose record reads its offset
+    /// from the subject's *first* pre-dose record — `0` for a single baseline sample,
     /// never `NaN`. (A subject with no dose at all is one such group, so its
     /// every observation reads time since the first record.) The pre-dose
     /// anchor is the earliest observation, `EVID=2` or reset record ahead of
@@ -1770,20 +1786,14 @@ impl Subject {
     /// for a finite `obs_t`: with no dose at or before it, the time since the
     /// earliest record ahead of the first dose, `obs_t` itself counted.
     pub(crate) fn time_after_dose_at(&self, obs_t: f64) -> f64 {
-        let strict = self.data_tad_at(obs_t, false);
-        if strict.is_finite() {
-            return strict;
-        }
-        // Pharmpy's first-dose exception: nothing precedes the dose, so an
-        // observation at its time keeps it (`TAD = 0`).
-        let at_or_before = self.data_tad_at(obs_t, true);
-        if at_or_before.is_finite() {
-            return at_or_before;
+        let tad = self.data_tad_at(obs_t, DataTadTie::DoseGroup);
+        if tad.is_finite() {
+            return tad;
         }
         self.pre_dose_tad_at(obs_t)
     }
 
-    /// Pharmpy's dose group `0` at engine time `obs_t`: the time since the
+    /// Dose group `0` at engine time `obs_t`: the time since the
     /// subject's first record ahead of the first dose. See
     /// [`Self::time_after_dose`].
     ///
@@ -1812,28 +1822,28 @@ impl Subject {
     /// `api/output_columns.rs`. Steady-state aware, no lag time, `NaN` before
     /// the first dose. See [`Self::time_after_dose`] for why the `TAD`
     /// built-in reads the same-time trough differently.
+    ///
+    /// The tie is decided on the engine clock with an exact `≤`: the reader
+    /// already puts a sample listed before its co-timed dose one ULP earlier
+    /// (#614/#1810), so this reads the previous dose there, the same history the
+    /// row's `PRED` comes from (#3422). Never negative.
     pub(crate) fn time_after_dose_at_or_before(&self, j: usize) -> f64 {
         match self.obs_times.get(j) {
-            Some(&obs_t) => self.data_tad_at(obs_t, true),
+            Some(&obs_t) => self.data_tad_at(obs_t, DataTadTie::RecordOrder),
             None => f64::NAN,
         }
     }
 
-    /// The one data-TAD kernel behind both conventions. `same_time_counts`
-    /// decides whether a non-`SS` dose at exactly the observation's time is
-    /// the most recent dose (`true`, NONMEM record order) or is skipped so the
-    /// observation reads from the dose before it (`false`, Pharmpy's
-    /// `get_doseid`). An `SS` dose at the observation's time counts under both.
-    fn data_tad_at(&self, obs_t: f64, same_time_counts: bool) -> f64 {
+    /// The one data-TAD kernel behind both conventions. `tie` decides which
+    /// doses at or near the observation's time count; see [`DataTadTie`].
+    fn data_tad_at(&self, obs_t: f64, tie: DataTadTie) -> f64 {
         let last_eff = self
             .doses
             .iter()
-            .filter(|d| {
-                if same_time_counts || d.ss {
-                    d.time <= obs_t + 1e-12
-                } else {
-                    d.time < obs_t - 1e-12
-                }
+            .filter(|d| match tie {
+                DataTadTie::RecordOrder => d.time <= obs_t,
+                DataTadTie::DoseGroup if d.ss => d.time <= obs_t,
+                DataTadTie::DoseGroup => d.time < obs_t - 1e-12,
             })
             .map(|d| {
                 if d.ss && d.ii > 0.0 {
@@ -3650,7 +3660,7 @@ impl ErrorSpec {
 /// constant across the inner EBE loop for a fixed θ. The covariate map must
 /// supply any model covariates the expression names; `TIME` is provided by the
 /// parser's event-time built-in and `TAD` — the data-file time after dose with
-/// Pharmpy's same-time grouping, [`Subject::time_after_dose`] (#1182) — is
+/// the dose-group convention, [`Subject::time_after_dose`] (#1182) — is
 /// the fourth argument.
 ///
 /// The same signature serves a `power(...)` exponent program
@@ -8735,7 +8745,10 @@ pub struct FitResult {
     ///
     /// This is what [`Self::aic`] and [`Self::bic`] are computed from, and what
     /// should be compared against an unpriored fit of the same model.
-    #[serde(default)]
+    ///
+    /// Required on read (#3420): defaulting a missing key to `0.0` would make
+    /// [`crate::model_selection::bic`] return its penalty alone. Every ferx writer
+    /// emits it, and no reader accepts a file that predates it.
     pub ofv_data: f64,
     /// The prior half of [`Self::ofv`]: `Σ ((x̂ − m)/s)²` over the priored
     /// coordinates (#254). Exactly `0.0` when no prior is declared.
