@@ -8735,7 +8735,10 @@ pub struct FitResult {
     ///
     /// This is what [`Self::aic`] and [`Self::bic`] are computed from, and what
     /// should be compared against an unpriored fit of the same model.
-    #[serde(default)]
+    ///
+    /// Required on read (#3420): defaulting a missing key to `0.0` would make
+    /// [`crate::model_selection::bic`] return its penalty alone. Every ferx writer
+    /// emits it, and no reader accepts a file that predates it.
     pub ofv_data: f64,
     /// The prior half of [`Self::ofv`]: `Σ ((x̂ − m)/s)²` over the priored
     /// coordinates (#254). Exactly `0.0` when no prior is declared.
