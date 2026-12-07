@@ -1587,6 +1587,9 @@ pub(crate) fn check_simulation_data(
     diags.extend(check_level_index_columns(model, population, LevelDataEntry::Run));
     diags.extend(check_covariates(model, population));
     diags.extend(check_derived_names(model, population));
+    // An unknown or ambiguous `[output]` name, refused as `fit()` refuses it (#3476);
+    // the callers read errors only, so `W_OUTPUT_DUPLICATE` is dropped here.
+    diags.extend(validate_output_columns(model, population));
     // Unrouted half only: a design template has no event rows by construction. An
     // unrouted template would otherwise simulate *no* events (the TTE draw is keyed
     // on `obs_records`) and emit a concentration for every event-CMT design row.
@@ -8593,11 +8596,19 @@ pub(crate) fn output_mixnum_is_class(
 }
 
 /// Validate `model.output_columns` against known quantities, emitting
-/// `W_OUTPUT_DUPLICATE` and `E_OUTPUT_UNKNOWN_COLUMN` diagnostics.
+/// `W_OUTPUT_DUPLICATE`, `E_OUTPUT_UNKNOWN_COLUMN` and `E_OUTPUT_AMBIGUOUS_COLUMN`
+/// diagnostics. A covariate or individual-parameter name matches by
+/// `derived_read_resolves` (#3476), the rule the echo reads it by; a `[derived]`
+/// name in any case.
 pub fn validate_output_columns(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let derived_names: Vec<&str> = model.derived_exprs.iter().map(|s| s.name.as_str()).collect();
     let cov_names = &population.covariate_names;
+    let indiv_names: Vec<&String> = model
+        .indiv_param_names
+        .iter()
+        .filter(|p| !crate::parser::model_parser::is_synthetic_readout_param(p))
+        .collect();
 
     for col in &model.output_columns {
         // Already in mandatory minimum, or an ETA (reported via ebe_etas, not sdtab)?
@@ -8625,37 +8636,131 @@ pub fn validate_output_columns(model: &CompiledModel, population: &Population) -
         if super::output_columns::is_mixture_class_column(model, col) {
             continue;
         }
-        // Valid if it's a covariate, indiv param, or derived name. Synthetic
-        // readout parameters (`__ferx_ro_*`, #486) are internal — not user-requestable.
-        let known = cov_names.iter().any(|c| c.eq_ignore_ascii_case(col))
-            || model.indiv_param_names.iter().any(|p| {
-                !crate::parser::model_parser::is_synthetic_readout_param(p)
-                    && p.eq_ignore_ascii_case(col)
-            })
-            || derived_names.iter().any(|d| d.eq_ignore_ascii_case(col));
-        if !known {
-            let mut candidates: Vec<&str> = cov_names.iter().map(|s| s.as_str()).collect();
-            candidates.extend(
-                model
-                    .indiv_param_names
-                    .iter()
-                    .filter(|p| !crate::parser::model_parser::is_synthetic_readout_param(p))
-                    .map(|s| s.as_str()),
-            );
-            candidates.extend(derived_names.iter().copied());
-            candidates.extend(OUTPUT_MANDATORY.iter().copied());
-            if model.mixture.is_some() {
-                candidates.push(super::output_columns::MIXNUM_COLUMN);
-            }
-            diags.push(Diagnostic::error(
-                "E_OUTPUT_UNKNOWN_COLUMN",
-                format!(
-                    "[output] column `{col}` is not recognised as a covariate, individual \
-                     parameter, or derived expression. Known: {}",
-                    candidates.join(", ")
-                ),
-            ));
+        // A `[derived]` column of that name (any case) is written in place of the echo.
+        if derived_names.iter().any(|d| d.eq_ignore_ascii_case(col)) {
+            continue;
         }
+        // An echo of a covariate or individual parameter, matched as `[derived]` reads
+        // are (#3476). Synthetic readout parameters (`__ferx_ro_*`, #486) are internal —
+        // not user-requestable.
+        let resolves = |n: &&String| crate::parser::model_parser::derived_read_resolves(n, col);
+        let known = cov_names.iter().any(|c| resolves(&c)) || indiv_names.iter().any(resolves);
+        if known {
+            diags.extend(output_ambiguous_column(population, &indiv_names, col));
+            continue;
+        }
+        if let Some(d) = output_wrong_case_column(cov_names, &indiv_names, col) {
+            diags.push(d);
+            continue;
+        }
+        let mut candidates: Vec<&str> = cov_names.iter().map(|s| s.as_str()).collect();
+        candidates.extend(indiv_names.iter().map(|s| s.as_str()));
+        candidates.extend(derived_names.iter().copied());
+        candidates.extend(OUTPUT_MANDATORY.iter().copied());
+        if model.mixture.is_some() {
+            candidates.push(super::output_columns::MIXNUM_COLUMN);
+        }
+        diags.push(Diagnostic::error(
+            "E_OUTPUT_UNKNOWN_COLUMN",
+            format!(
+                "[output] column `{col}` is not recognised as a covariate, individual \
+                 parameter, or derived expression. Known: {}",
+                candidates.join(", ")
+            ),
+        ));
     }
     diags
+}
+
+/// `E_OUTPUT_AMBIGUOUS_COLUMN` (#3476) for the echo `col` where two or more names of
+/// one source resolve it and none is spelt as written: the echo would read `NaN`
+/// there. The data are checked per subject map, as the echo reads one map per row
+/// (`Wt` on one subject and `wT` on another are each unique), one diagnostic per
+/// distinct set of names; then the individual parameters, but only when no map was
+/// ambiguous, since an ambiguous covariate never falls through to them.
+fn output_ambiguous_column(
+    population: &Population, indiv_names: &[&String], col: &str,
+) -> Vec<Diagnostic> {
+    use crate::parser::model_parser::{derived_ambiguous_message, derived_match, DerivedMatch};
+    let mut sets: Vec<(Vec<&str>, &str)> = Vec::new();
+    for (map, id) in population.subjects.iter().flat_map(|s| {
+        std::iter::once(&s.covariates).chain(s.record_maps()).map(move |m| (m, s.id.as_str()))
+    }) {
+        if let DerivedMatch::Ambiguous(names) =
+            derived_match(map.keys().map(|k| (k.as_str(), ())), col)
+        {
+            if !sets.iter().any(|(n, _)| *n == names) {
+                sets.push((names, id));
+            }
+        }
+    }
+    let ambiguous = |head: String, noun: &str, names: &[&str]| {
+        Diagnostic::error(
+            "E_OUTPUT_AMBIGUOUS_COLUMN",
+            format!("{}.", derived_ambiguous_message(&head, noun, names)),
+        )
+        .with_block("output")
+        .with_suggestion(format!("write one of {} as it is spelt", crate::levels::and_list(names)))
+    };
+    if !sets.is_empty() {
+        return sets
+            .into_iter()
+            .map(|(names, id)| {
+                ambiguous(
+                    format!("[output] column `{col}` at subject `{id}`"),
+                    "data columns",
+                    &names,
+                )
+            })
+            .collect();
+    }
+    match derived_match(indiv_names.iter().map(|n| (n.as_str(), ())), col) {
+        DerivedMatch::Ambiguous(names) => {
+            vec![ambiguous(format!("[output] column `{col}`"), "individual parameters", &names)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `E_OUTPUT_UNKNOWN_COLUMN` for an `[output]` name that matches covariates or
+/// individual parameters only in case (#3476), naming each; `None` when none does.
+fn output_wrong_case_column(
+    cov_names: &[String], indiv_names: &[&String], col: &str,
+) -> Option<Diagnostic> {
+    let same = |n: &&str| n.eq_ignore_ascii_case(col);
+    let covs: Vec<&str> = cov_names.iter().map(String::as_str).filter(same).collect();
+    let params: Vec<&str> = indiv_names.iter().map(|s| s.as_str()).filter(same).collect();
+    let phrase = |one: &str, many: &str, names: &[&str]| match names.len() {
+        0 => None,
+        1 => Some(format!("{one} {}", crate::levels::and_list(names))),
+        _ => Some(format!("{many} {}", crate::levels::and_list(names))),
+    };
+    let what: Vec<String> = [
+        phrase("data column", "data columns", &covs),
+        phrase("individual parameter", "individual parameters", &params),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if what.is_empty() {
+        return None;
+    }
+    let remedy = match (covs.len() + params.len(), covs.first().or(params.first())) {
+        (1, Some(name)) => format!("write `{name}`"),
+        _ => "write one of them as it is spelt".to_string(),
+    };
+    Some(
+        Diagnostic::error(
+            "E_OUTPUT_UNKNOWN_COLUMN",
+            format!(
+                "[output] column `{col}` matches the {} only in case: a name reads a column \
+                 as written, in all upper case or in all lower case. {}{}.",
+                what.join(" and the "),
+                remedy[..1].to_uppercase(),
+                &remedy[1..]
+            ),
+        )
+        .with_block("output")
+        .with_suggestion(remedy),
+    )
 }

@@ -508,6 +508,11 @@ mod derived_names_tests;
 #[path = "tests/covariate_missing_scope_tests.rs"]
 mod covariate_missing_scope_tests;
 
+// #3476: an `[output]` name matches as the echo reads it; simulate checks it too.
+#[cfg(test)]
+#[path = "tests/output_columns_check_tests.rs"]
+mod output_columns_check_tests;
+
 // #1614: every `simulate*` entry refuses a θ vector whose length is not the model's.
 #[cfg(test)]
 #[path = "tests/theta_length_gate_tests.rs"]
