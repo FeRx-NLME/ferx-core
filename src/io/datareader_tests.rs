@@ -1427,14 +1427,15 @@ fn an_implied_dose_records_its_governing_records_engine_time() {
             "{label}: gov_time is the record's time after the move"
         );
     }
-    // A reset written inside a train is moved past the train's end on the engine clock (the
-    // occasion shift), so the train's last dose (36), the only one it can govern, records the
-    // reset's engine time — not its written 20, which `param_time` keeps.
-    let s = addl_subject("1,0,.,1,1,100,3,12,1\n1,20,.,3,1,.,.,.,7\n");
-    assert_eq!(s.doses[3].time, 36.0);
-    let i = s.doses[3].implied.expect("implied");
-    assert_eq!(i.param_time, 20.0);
-    assert!(s.reset_times[0] > 36.0, "the shift moved the reset: {:?}", s.reset_times);
+    // A reset that restarts TIME is moved past the train's end on the engine clock (the
+    // occasion shift), so the train's last dose (12), the only one it can govern, records the
+    // reset's engine time — not its written 0, which `param_time` keeps. (A reset written
+    // inside a train after every record stays put and cancels the doses still due, #1609.)
+    let s = addl_subject("1,0,.,1,1,100,1,12,1\n1,5,5,0,0,.,.,.,1\n1,0,.,3,1,.,.,.,7\n");
+    assert_eq!(s.doses[1].time, 12.0);
+    let i = s.doses[1].implied.expect("implied");
+    assert_eq!(i.param_time, 0.0);
+    assert_eq!(s.reset_times, vec![13.0], "the shift moved the reset past the train");
     assert_eq!(i.gov_time.to_bits(), s.reset_times[0].to_bits());
 }
 
@@ -1887,8 +1888,8 @@ fn test_addl_train_advances_occasion_watermark() {
     // is at t=5. A following EVID=4 occasion restarts at TIME=0. The
     // occasion shift must place the new reset past the *whole* ADDL train,
     // not just past the last observation — otherwise the later ADDL boluses
-    // (which a reset does not cancel) would land after the reset and
-    // contaminate occasion 2.
+    // would land after the shifted reset and contaminate occasion 2. (A reset
+    // the reader leaves in place cancels them instead, #1609.)
     let csv = "ID,TIME,DV,EVID,AMT,II,ADDL\n\
                    1,0,.,1,100,10,3\n\
                    1,5,5.0,0,.,.,.\n\
@@ -1915,6 +1916,170 @@ fn test_addl_train_advances_occasion_watermark() {
         "only occasion 2's own dose may sit at/after its reset; doses={:?}",
         subj.doses.iter().map(|d| d.time).collect::<Vec<_>>()
     );
+}
+
+/// The `nonmem_anchor/reset_window.csv` columns (#1609), one subject per call.
+fn reset_window_subject(rows: &str) -> Subject {
+    let csv = format!("ID,TIME,DV,EVID,AMT,CMT,MDV,II,ADDL,RATE\n{rows}");
+    let f = write_csv(&csv);
+    read_nonmem_csv(f.path(), None, None).unwrap().subjects.remove(0)
+}
+
+fn dose_times(s: &Subject) -> Vec<f64> {
+    s.doses.iter().map(|d| d.time).collect()
+}
+
+/// An infusion into the depot running at 9–13 (rate 25), and its control ending at 9.5
+/// (rate 200), with an in-order EVID=3 at 10 and a bolus at 16 (anchor IDs 12 / 13).
+fn infusion_at_reset(rate: u32) -> Subject {
+    reset_window_subject(&format!(
+        "1,0,0,1,100,1,1,0,0,0\n1,2,1,0,0,2,0,0,0,0\n1,9,0,1,100,1,1,0,0,{rate}\n\
+         1,9.5,1,0,0,2,0,0,0,0\n1,10,0,3,0,1,1,0,0,0\n1,11,1,0,0,2,0,0,0,0\n\
+         1,16,0,1,100,1,1,0,0,0\n1,17,1,0,0,2,0,0,0,0\n"
+    ))
+}
+
+#[test]
+fn test_a_reset_inside_a_running_infusion_stays_at_its_written_time() {
+    // #1609: the reset's TIME follows every earlier record, so it stays at 10, whether the
+    // infusion is still running (rate 25, ends 13) or not (rate 200, ends 9.5). Until #1609
+    // the first was moved to 14 (the infusion end + `RESET_SEGMENT_GAP`), and every later row
+    // with it. The engines cut the running infusion at the reset (`evid_reset_live`).
+    for rate in [25, 200] {
+        let s = infusion_at_reset(rate);
+        assert_eq!(s.reset_times, vec![10.0], "rate {rate}");
+        assert_eq!(s.obs_times, vec![2.0, 9.5, 11.0, 17.0], "rate {rate}");
+        assert_eq!(
+            s.obs_times, s.obs_raw_times,
+            "rate {rate}: the engine clock is the written one"
+        );
+        assert_eq!(dose_times(&s), vec![0.0, 9.0, 16.0], "rate {rate}");
+        assert!(s.reset_period_times.is_empty(), "rate {rate}: nothing is shifted");
+    }
+}
+
+/// A 100 q12h train from 0 with `addl` extra doses, a reset row at 18 and a bolus at 24
+/// (anchor IDs 1 / 2 / 4).
+fn train_at_reset(addl: u32, reset: &str) -> Subject {
+    reset_window_subject(&format!(
+        "1,0,0,1,100,1,1,12,{addl},0\n1,17,1,0,0,2,0,0,0,0\n{reset}\n\
+         1,19,1,0,0,2,0,0,0,0\n1,24,0,1,100,1,1,0,0,0\n1,26,1,0,0,2,0,0,0,0\n"
+    ))
+}
+
+#[test]
+fn test_a_reset_inside_an_addl_train_cancels_the_doses_still_due() {
+    // #1609: a reset at 18 inside a train 0/12/24/36 stays at 18 and cancels the implied
+    // doses at 24 and 36, as NONMEM does. What remains equals the control whose train ended
+    // at 12. Until #1609 the reset was moved to 37, past the train. Keeping the reset in
+    // place without the prune would leave 24 and 36 live after it.
+    for (addl, evid4) in [(3, false), (1, false), (3, true)] {
+        let reset = if evid4 { "1,18,0,4,50,1,1,0,0,0" } else { "1,18,0,3,0,1,1,0,0,0" };
+        let s = train_at_reset(addl, reset);
+        let label = format!("ADDL={addl} EVID={}", if evid4 { 4 } else { 3 });
+        assert_eq!(s.reset_times, vec![18.0], "{label}");
+        assert_eq!(s.obs_times, s.obs_raw_times, "{label}");
+        let want = if evid4 { vec![0.0, 12.0, 18.0, 24.0] } else { vec![0.0, 12.0, 24.0] };
+        assert_eq!(dose_times(&s), want, "{label}");
+        let amts: Vec<f64> = s.doses.iter().map(|d| d.amt).collect();
+        let want = if evid4 { vec![100.0, 100.0, 50.0, 100.0] } else { vec![100.0; 3] };
+        assert_eq!(amts, want, "{label}: the bolus at 24 is the record's, not the train's");
+    }
+}
+
+#[test]
+fn test_a_reset_inside_a_running_dose_keeps_the_sdtab_tad_on_the_written_clock() {
+    // #1609: the sdtab `TAD` (`time_after_dose_at_or_before`) after a reset inside a running
+    // infusion or `ADDL` train equals its control's, where the dose ended before the reset.
+    // While the reader moved the reset, the infusion subject read 6 at 11 (its control 2),
+    // and the train subject 2 at 19 (the cancelled dose at engine 36; its control 7).
+    let tad = |s: &Subject| -> Vec<f64> {
+        (0..s.obs_times.len()).map(|j| s.time_after_dose_at_or_before(j)).collect()
+    };
+    for rate in [25, 200] {
+        assert_eq!(tad(&infusion_at_reset(rate)), vec![2.0, 0.5, 2.0, 1.0], "rate {rate}");
+    }
+    for addl in [3, 1] {
+        let s = train_at_reset(addl, "1,18,0,3,0,1,1,0,0,0");
+        assert_eq!(tad(&s), vec![5.0, 7.0, 2.0], "ADDL={addl}");
+    }
+}
+
+#[test]
+fn test_a_reset_on_an_implied_dose_cancels_it() {
+    // #1609: a reset row at 24, after the train's parent, lands on the implied dose at 24.
+    // NONMEM cancels it (anchor ID 5); the bolus at 30.5 is the record's own.
+    let s = reset_window_subject(
+        "1,0,0,1,100,1,1,12,3,0\n1,17,1,0,0,2,0,0,0,0\n1,24,0,3,0,1,1,0,0,0\n\
+         1,26,1,0,0,2,0,0,0,0\n1,30.5,0,1,100,1,1,0,0,0\n1,36.5,1,0,0,2,0,0,0,0\n",
+    );
+    assert_eq!(s.reset_times, vec![24.0]);
+    assert_eq!(dose_times(&s), vec![0.0, 12.0, 30.5]);
+}
+
+#[test]
+fn test_a_reset_prunes_each_cancelled_doses_covariates_and_occasion_with_it() {
+    // #1609: a q12h train from 0 at X = 1, OCC = 1, then a record dose at 13 at X = 5,
+    // OCC = 2, then an in-order EVID=3 at 18. The reset cancels the implied doses at 24 / 36,
+    // which were pushed *before* the record dose at 13. Their `dose_covariates` and
+    // `dose_occasions` snapshots must go with them, or the snapshots fall out of step with
+    // the doses (measured: dropping either prune changes the dose at 12 or 13). The implied
+    // dose at 12 takes its governing record's (the dose at 13) X = 5 / OCC = 2.
+    let csv = "ID,TIME,DV,EVID,AMT,CMT,MDV,II,ADDL,X,OCC\n\
+               1,0,0,1,100,1,1,12,3,1,1\n1,6,1,0,0,2,0,0,0,1,1\n\
+               1,13,0,1,100,1,1,0,0,5,2\n1,15,1,0,0,2,0,0,0,5,2\n\
+               1,18,0,3,0,1,1,0,0,5,2\n1,20,1,0,0,2,0,0,0,5,2\n";
+    let f = write_csv(csv);
+    let s = read_nonmem_csv(f.path(), None, Some("OCC")).unwrap().subjects.remove(0);
+    assert_eq!(s.reset_times, vec![18.0]);
+    let got: Vec<(f64, f64, u32)> = (0..s.doses.len())
+        .map(|k| (s.doses[k].time, s.dose_covariates[k]["X"], s.dose_occasions[k]))
+        .collect();
+    assert_eq!(got, vec![(0.0, 1.0, 1), (12.0, 5.0, 2), (13.0, 5.0, 2)]);
+    assert_eq!(s.dose_covariates.len(), s.doses.len());
+    assert_eq!(s.dose_occasions.len(), s.doses.len());
+}
+
+#[test]
+fn test_a_reset_after_a_restart_prunes_the_period_clock_and_the_watermark() {
+    // #1609 with a restarting period: period 2 restarts TIME at 0 (EVID=4, moved by 7 as
+    // before #1609) and runs a q12h train. An in-order EVID=3 at written 18 (engine 25)
+    // stays and cancels the doses at written 24 / 36 (engine 31 / 43): their
+    // `reset_period_times` rows go with them. A later EVID=3 co-timed with the observation
+    // at written 22 is a tie and moves past the latest event, 29 (engine), to 30. Were the
+    // pruned train's end kept in the watermark, it would move past 43 instead.
+    let s = reset_window_subject(
+        "1,0,0,1,100,1,1,0,0,0\n1,2,1,0,0,2,0,0,0,0\n1,6,1,0,0,2,0,0,0,0\n\
+         1,0,0,4,100,1,1,12,3,0\n1,2,1,0,0,2,0,0,0,0\n1,14,1,0,0,2,0,0,0,0\n\
+         1,18,0,3,0,1,1,0,0,0\n1,20,0,1,100,1,1,0,0,0\n1,22,1,0,0,2,0,0,0,0\n\
+         1,22,0,3,0,1,1,0,0,0\n1,23,1,0,0,2,0,0,0,0\n",
+    );
+    assert_eq!(s.reset_times, vec![7.0, 25.0, 30.0]);
+    assert_eq!(dose_times(&s), vec![0.0, 7.0, 19.0, 27.0]);
+    for pruned in [31.0, 43.0] {
+        assert!(
+            s.reset_period_times.iter().all(|&(e, _)| e != pruned),
+            "a pruned dose's row at engine {pruned} survives: {:?}",
+            s.reset_period_times
+        );
+    }
+    // The observation at written 23 sits at engine 31 (offset 8 after the tie), where the
+    // pruned dose at written 24 was: it reads its own written time.
+    assert_eq!(s.obs_times.last(), Some(&31.0));
+    assert_eq!(crate::types::period_written_time(&s.reset_period_times, 31.0), 23.0);
+}
+
+#[test]
+fn test_a_reset_co_timed_with_a_dose_row_still_moves() {
+    // #1609 narrows the move to a reset at or before the latest earlier record. A dose row
+    // then an EVID=3 row at the same TIME is such a tie, and still moves by
+    // `RESET_SEGMENT_GAP`, so the record rule cancels the dose listed before it.
+    let s = reset_window_subject(
+        "1,0,0,1,100,1,1,0,0,0\n1,2,1,0,0,2,0,0,0,0\n1,30,0,1,100,1,1,0,0,0\n\
+         1,30,0,3,0,1,1,0,0,0\n1,32,1,0,0,2,0,0,0,0\n",
+    );
+    assert_eq!(s.reset_times, vec![31.0]);
+    assert_eq!(dose_times(&s), vec![0.0, 30.0]);
 }
 
 #[test]

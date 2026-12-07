@@ -1426,17 +1426,20 @@ holds every dose the controller would set reproduces the run without it.
 
 ### Decision times after a moved reset
 
-Decision times are on the engine clock. The data reader moves a reset written at or before
-the end of a running infusion or `ADDL` train, or at the `TIME` of the record before it, to
-just past that point, and every later row moves with it (#1609). A decision time names the
+Decision times are on the engine clock. The data reader moves a reset written at the
+`TIME` of the record before it to just past the latest event (that record, a still
+running infusion's end, or the last dose of a still running `ADDL` train), and every later
+row moves with it. A decision time names the
 moved clock, so a decision written after such a reset can run before it, and the reset then
-removes the dose that decision issued.
+removes the dose that decision issued. A reset written inside a running infusion or `ADDL`
+train, after every earlier record, stays where it is written: it cuts the infusion and
+cancels the `ADDL` doses still due, as in NONMEM (#1609).
 
-When that happens, the run's `warnings` carry `W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET`
-(#2559). It names the subject, the decision times, the reset's written and engine times,
-and the shift to add to the decision times between that reset and the next one. An
-infusion of 600 at rate 20 from 0 with `EVID=3` at 18 runs to 30, so the reset runs at 31,
-and a decision written at 24 is flagged with a shift of 13.
+When a decision runs before a moved reset, the run's `warnings` carry
+`W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET` (#2559). It names the subject, the decision times,
+the reset's written and engine times, and the shift to add to the decision times between
+that reset and the next one. An observation at 18 followed by `EVID=3` at 18 moves the
+reset to 19, and a decision written at 18.5 is flagged with a shift of 1.
 
 A reset whose `TIME` goes back (a restarting period) is not checked, and neither is any
 reset after it. A written decision time is ambiguous there, since that `TIME` exists in
