@@ -1335,7 +1335,8 @@ pub(crate) const TAD_EPS: f64 = 1e-12;
 ///
 /// Every **lag-aware** `TAD` fold is this function under a `max`: the dense predictor's
 /// [`crate::ode::predictions::tad_anchor_for`] (which the EKF and the event-driven walk also
-/// use) and the sdtab column's `api::output_columns::tad_at_time`, via [`tad_at`]. Before
+/// use) and the sdtab column's `api::output_columns::tad_at_time`, via [`tad_at`] (which
+/// applies the same rule without the [`TAD_EPS`] record-side slack, #3422). Before
 /// #1126 those were hand-written copies that disagreed on
 /// `(t_dose = 120, ALAG = 3, II = 12, t = 121)`, returning `-2.0`, `NaN` and `+1.0`. The
 /// referent is a property of a dose, not of an engine, so it is stated once.

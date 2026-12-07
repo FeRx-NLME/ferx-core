@@ -185,7 +185,7 @@ Ttr   = at(IPRED / MIC, tad=12)  # any expression of the grid variables
 ```
 
 - **`time = T`** reads `TIME = T` on the data's clock. Across an `EVID=3`/`4` reset each session is read at its own `TIME = T` (a session whose `TIME` restarts at 0 is read at its own 0 + T), and every row of the session gets that value. It is `NaN` where `T` lies past the session's reset.
-- **`tad = X`** gives each row its own value, read `X` hours after the dose the row's sdtab `TAD` is measured from (lag- and SS-aware). It is `NaN` before the first dose (where `TAD` is `NaN`) and where the target passes the session's reset. `X` larger than the dosing interval reads past the next dose.
+- **`tad = X`** gives each row its own value, read `X` hours after the dose the row's sdtab `TAD` is measured from (lag- and SS-aware; for a sample listed before a dose at its own `TIME`, the previous dose). It is `NaN` before the first dose (where `TAD` is `NaN`) and where the target passes the session's reset. `X` larger than the dosing interval reads past the next dose.
 
 `at()` always reads the **left limit**: at a dose time, the level just before that dose. So `at(IPRED, tad=12)` on a q12h regimen is the trough, `at(IPRED, time=24)` with a dose at 24 is the trough before it, and `tad=0` is the level just before the row's dose, not the post-dose peak (use `max(IPRED, window=…, step=…)` for that). An observation row at a dose time reads *after* the dose, so `at(IPRED, time=t)` there differs from that row's `IPRED` by the dose; away from a dose they agree.
 

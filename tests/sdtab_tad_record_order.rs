@@ -190,7 +190,8 @@ fn the_lagged_tad_column_waits_for_a_seeded_ss_record() {
 /// (b) The grid trough `min(PRED, window=120, step=0.5)` does not depend on record order:
 /// on the first window (`[0, 120)`, the `12 h` rows) subjects 1, 2, 4, 6 and 7 agree.
 /// `PRED`, not `IPRED`, because `IPRED` differs per subject through the EBE. The second
-/// window is not asserted (it is the open question F4 on #3422).
+/// window is not asserted here: its level at `240⁻` equals the first trough on this data
+/// (both intervals are 120 h), so it cannot tell the windows apart.
 #[test]
 fn the_row_idiom_needs_the_dose_first_and_the_grid_trough_does_not() {
     let rows = run(&format!(
@@ -208,4 +209,20 @@ fn the_row_idiom_needs_the_dose_first_and_the_grid_trough_does_not() {
         let g = rel(at(&rows, id, 0, "CMIN_GRID"), first);
         assert!(g < 1e-14, "subject {id}: CMIN_GRID rel {g:e} from the control");
     }
+}
+
+/// `at(expr, tad = X)` (#3423) reads `X` after the dose the row's `TAD` is measured from, so
+/// a trough listed before its dose reads `X` after the **previous** dose: subject 1's tie row
+/// reads `PRED` at `0 + 12`, its own `12 h` row; subject 2's (dose first) reads it at
+/// `120 + 12`. The two differ (`3.011942` vs `3.011961`), so the pair straddles the tie.
+///
+/// Mutation: pass `TAD_EPS` from `dosing::tad_at` and subject 1's tie row reads at `132`.
+#[test]
+fn at_tad_reads_from_the_dose_the_row_tad_is_measured_from() {
+    let rows = run(&format!("{PARAMS_IV}\n[derived]\n  CT12 = at(PRED, tad=12)\n{FIT}"));
+    let (own, at_132) = (at(&rows, 1, 0, "PRED"), at(&rows, 2, 1, "CT12"));
+    // Measured equal to the bit (no dose at 12, so the left limit is the row's value).
+    assert_eq!(at(&rows, 1, 1, "CT12").to_bits(), own.to_bits(), "subject 1 tie row");
+    // Realised 6.1e-6.
+    assert!(rel(own, at_132) > 1e-6, "the fixture must tell 12 and 132 apart");
 }
