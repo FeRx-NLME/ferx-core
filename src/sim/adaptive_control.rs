@@ -739,10 +739,40 @@ mod tests {
         let consecutive = run(&s, &[5.0, 5.0]);
         assert_eq!(consecutive[1], bolus(125.0, 1));
         // Breaches separated by a non-matching decision never reach confirm = 2.
-        let broken = run(&s, &[5.0, 50.0, 5.0]);
+        let broken = run(&s, &[5.0, 50.0, 5.0, 5.0]);
         assert_eq!(broken[0], bolus(100.0, 1)); // streak 1 → re-issue
         assert_eq!(broken[1], bolus(100.0, 1)); // no match → streak cleared
         assert_eq!(broken[2], bolus(100.0, 1)); // streak 1 again, not 2
+        assert_eq!(broken[3], bolus(125.0, 1)); // streak 2 → fires: it restarted at 1, not 0
+    }
+
+    /// A match on a different rule restarts the `confirm` streak (#947).
+    /// Mutant (g), the guard `self.last_rule == Some(idx)` replaced by `true`
+    /// in `decide`, carries rule A's streak into rule B, so B fires at
+    /// decision 2 (75) and this test reddens.
+    #[test]
+    fn switching_rules_restarts_the_confirm_streak() {
+        let s = spec(
+            100.0,
+            AdaptiveRoute::Bolus { cmt: 1 },
+            (0.0, 1000.0),
+            2,
+            None,
+            vec![
+                rule(Comparison::Lt, 10.0, AdaptiveAction::Increase(DoseStep::Percent(25.0))),
+                rule(Comparison::Gt, 90.0, AdaptiveAction::Decrease(DoseStep::Percent(25.0))),
+            ],
+        );
+        // Straddle: two consecutive matches of rule B fire it, so the second
+        // rule can act and only the switch below stops it.
+        let consecutive = run(&s, &[95.0, 95.0]);
+        assert_eq!(consecutive[1], bolus(75.0, 1));
+        // A, B, A: each decision matches a different rule than the one before,
+        // so every streak restarts at 1 and nothing reaches confirm = 2.
+        let switching = run(&s, &[5.0, 95.0, 5.0]);
+        assert_eq!(switching[0], bolus(100.0, 1)); // A, streak 1
+        assert_eq!(switching[1], bolus(100.0, 1)); // B, streak 1
+        assert_eq!(switching[2], bolus(100.0, 1)); // A, streak 1
     }
 
     #[test]
