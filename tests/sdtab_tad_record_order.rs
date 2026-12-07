@@ -183,8 +183,9 @@ fn the_lagged_tad_column_waits_for_a_seeded_ss_record() {
 /// (a) The row idiom `min(PRED, TAD < 1e-10)` finds a sample at the dose time only when the
 /// dose record comes first: subject 2 reads its post-dose row; subject 1 (trough listed
 /// before the dose) and subject 5 (`ADDL` residual above the sample) have no such row and
-/// read `NaN`. Mutation: revert either reporting kernel and subject 1 reads its trough
-/// through `TAD = −1.42e-14`, subject 5 its pre-dose row through `−5.5e-17`.
+/// read `NaN`. Mutation: pass `TAD_EPS` from `dosing::tad_at` (the `[derived]` row `TAD`)
+/// and subject 1 reads its trough through `TAD = −1.42e-14`, subject 5 its pre-dose row
+/// through `−5.5e-17`.
 ///
 /// (b) The grid trough `min(PRED, window=120, step=0.5)` does not depend on record order:
 /// on the first window (`[0, 120)`, the `12 h` rows) subjects 1, 2, 4, 6 and 7 agree.
