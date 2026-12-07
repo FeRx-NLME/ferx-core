@@ -2000,14 +2000,27 @@ pub(crate) fn verify_adaptive_snapshots(
 /// [`verify_adaptive_snapshots`] re-derived for the dose's decision `g`, so such a run
 /// fails instead.
 ///
-/// It also checks that each decision's ledger rows number its outcome's `n_dosed()`: a
-/// dose integrated without a ledger row, or a row without a dose, would otherwise leave
-/// the ledger and the decision log disagreeing silently.
+/// It also checks that each decision's ledger rows number its decision-log entry's
+/// `n_dosed()`, so the ledger the replay reads and the decision log cannot disagree. It
+/// does not see the doses the driver integrates; the replay compares those.
 pub(crate) fn verify_dose_f(
     ode: &crate::ode::OdeSpec, read_pk: &[PkParams], run: &crate::sim::adaptive::AdaptiveRun,
 ) -> Result<(), String> {
+    // One pass over the ledger (#3486 review r1 row 2): rows per decision index.
+    let mut rows = vec![0usize; read_pk.len()];
+    for e in &run.ledger {
+        let Some(n) = rows.get_mut(e.decision_idx) else {
+            return Err(format!(
+                "the dose at t={} names decision {}, but the run has {} decision time(s) (#947).",
+                e.time,
+                e.decision_idx,
+                read_pk.len()
+            ));
+        };
+        *n += 1;
+    }
     for d in &run.decisions {
-        let rows = run.ledger.iter().filter(|e| e.decision_idx == d.decision_idx).count();
+        let rows = rows.get(d.decision_idx).copied().unwrap_or(0);
         if rows != d.outcome.n_dosed() {
             return Err(format!(
                 "decision {} at t={} logged {} dose(s) but the dose ledger holds {rows} row(s) \
@@ -2023,9 +2036,8 @@ pub(crate) fn verify_dose_f(
         if !f64_bits_eq(want, e.f_applied) {
             return Err(format!(
                 "decision {} at t={}: the dose into compartment {} applied F = {}, but the PK \
-                 this decision reads gives F = {want}. The driver took F from another PK \
-                 snapshot, and the frozen replay reuses the applied F, so only this check sees \
-                 it (#947).",
+                 this decision reads gives F = {want}. The applied F came from another PK \
+                 snapshot, and the frozen replay reuses it, so only this check sees it (#947).",
                 e.decision_idx, e.time, e.cmt, e.f_applied
             ));
         }

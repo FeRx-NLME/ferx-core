@@ -131,6 +131,45 @@ fn time_dependent_f_off_iov_reads_the_record_time_without_a_false_positive() {
     assert_ne!(f_at(&res, "1", 12.0), 1.0 + 0.01 * 12.0, "the straddle: TIME 0 vs 12");
 }
 
+/// The record's `TIME` as written, not its engine time, on every record kind a decision
+/// can read (#1969; #3486 review r1 row 1). An EVID=4 reset at engine 48 restarts `TIME`
+/// at 0, so the engine and written clocks part after it:
+///
+/// - the decision at 50 reads the reset row (written `TIME` 0),
+/// - the one at 60 reads the base dose at engine 54 (written 6),
+/// - the one at 72 sits on the observation at engine 72 (written 24).
+///
+/// The scan reading engine time on any of the three kinds false-positives here.
+#[test]
+fn time_dependent_f_reads_the_written_time_of_a_reset_dose_or_obs_record() {
+    let model = parse_model_string(&f_model("1.0 + 0.01 * TIME", None)).expect("parse");
+    let mut s =
+        subj("1", vec![0.0, 24.0, 72.0], vec![DoseEvent::new(54.0, 1.0, 1, 0.0, false, 0.0)]);
+    s.obs_raw_times = vec![0.0, 24.0, 24.0];
+    s.reset_times = vec![48.0];
+    s.reset_period_times = vec![(48.0, 0.0)];
+    let opts = AdaptiveSimulateOptions {
+        seed: Some(1),
+        decision_times: vec![0.0, 24.0, 50.0, 60.0, 72.0],
+        ..Default::default()
+    };
+    let res = simulate_adaptive(
+        &model,
+        &population(vec![s]),
+        &model.default_params,
+        1,
+        fixed_bolus,
+        &opts,
+    )
+    .unwrap_or_else(|e| panic!("the run must pass every verifier, C2' included: {e}"));
+    let f = |time: f64| 1.0 + 0.01 * time;
+    for (t, written, engine) in [(50.0, 0.0, 48.0), (60.0, 6.0, 54.0), (72.0, 24.0, 72.0)] {
+        assert_eq!(f_at(&res, "1", t), f(written), "decision at {t}");
+        // The straddle: the record's engine time gives another F.
+        assert_ne!(f(written), f(engine), "decision at {t}");
+    }
+}
+
 /// No false positive on a `[mixture]` model whose `F` depends on the class (#947 audit 3
 /// row 8). The check runs inside the subject's class scope, where `MIXNUM` is the class
 /// drawn; run outside it, a class-2 subject's F is re-derived under the wrong class.
@@ -182,6 +221,10 @@ fn class_dependent_f_on_a_mixture_without_a_false_positive() {
 
 /// No false positive with a supplied η (#1594): the check reads `eta_slice`, which is the
 /// supplied η, and `F` reads it.
+///
+/// A smoke test, not a mutation-backed guard (#3486 review r1 row 6): `eta_slice` is the
+/// only η at the call site, so no edit to the check's η alone can redden it today. It
+/// guards a future split of the η the driver and the check read.
 #[test]
 fn supplied_eta_on_f_without_a_false_positive() {
     let model = parse_model_string(&f_model("CRCL / 200.0 * exp(ETA_CL)", None)).expect("parse");
@@ -234,8 +277,26 @@ fn verify_dose_f_names_the_decision_the_compartment_and_both_f() {
     assert_eq!(
         err,
         "decision 3 at t=36: the dose into compartment 1 applied F = 0.5, but the PK this \
-         decision reads gives F = 1. The driver took F from another PK snapshot, and the \
-         frozen replay reuses the applied F, so only this check sees it (#947)."
+         decision reads gives F = 1. The applied F came from another PK snapshot, and the \
+         frozen replay reuses it, so only this check sees it (#947)."
+    );
+
+    // A ledger row written twice (#3486 review r1 row 3): the count's other direction.
+    let mut ledger = res.ledger.clone();
+    ledger.push(ledger[2].clone());
+    let err = verify_dose_f(ode, &read_pk, &adaptive_run(ledger)).expect_err("a twin row fails");
+    assert_eq!(
+        err,
+        "decision 2 at t=24 logged 1 dose(s) but the dose ledger holds 2 row(s) for it (#947)."
+    );
+
+    // A row naming a decision past the schedule is the run's error, not a panic (row 7).
+    let mut ledger = res.ledger.clone();
+    ledger[3].decision_idx = 4;
+    let err = verify_dose_f(ode, &read_pk, &adaptive_run(ledger)).expect_err("out of range");
+    assert_eq!(
+        err,
+        "the dose at t=36 names decision 4, but the run has 4 decision time(s) (#947)."
     );
 
     // A dose integrated without its ledger row.
