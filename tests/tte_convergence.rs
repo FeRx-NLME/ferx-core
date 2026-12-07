@@ -1554,7 +1554,8 @@ fn rtte_convergence_fixed_matches_mle() {
 /// omega^2 ≈ 0.1645, OFV ≈ 1748.49 (see `tests/reference/rtte_exponential/expected.md`).
 /// FOCEI is deterministic, so the bands are tight. The frailty omega^2 is well-identified
 /// here because the data is event-rich; the Karlsson Laplace bias is a low-event-rate
-/// effect, so FOCEI, SAEM, NONMEM and the GLMM all coincide on this design.
+/// effect, so FOCEI, NONMEM and the GLMM coincide on this design. SAEM does not pin to
+/// them: its omega^2 scatters by about ±0.04 across seeds with a low mean (#3306).
 #[test]
 fn rtte_convergence_mixed_matches_nonmem() {
     let model = parse_model_string(RTTE_FIT_MIXED).expect("mixed RTTE model must parse");
