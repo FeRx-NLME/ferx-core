@@ -438,7 +438,9 @@ pub struct CandidateResult {
     /// `None` in three cases, told apart by the other fields: the fit failed
     /// (`error` is set), the candidate duplicated one that *was* fitted
     /// (`duplicate_of` is set), or the outcome was read back from a journal
-    /// whose cached fit is absent or unreadable (`reused`).
+    /// whose cached fit is absent or unreadable (`reused`). The runner itself
+    /// refits a journalled candidate whose cached fit is gone (#3421), so the
+    /// last case reaches a tool only from a fitter that builds results itself.
     pub fit: Option<FitResult>,
     /// The objective function value, mirroring [`FitResult::ofv`] whenever
     /// [`fit`](Self::fit) is present.
