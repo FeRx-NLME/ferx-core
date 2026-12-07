@@ -7502,6 +7502,13 @@ pub(crate) fn derived_cmt_index(read: &str) -> Option<usize> {
     (i <= MAX_CMT_INDEX && i.to_string() == digits).then_some(i)
 }
 
+/// The text after a leading `__cmt_` matched in any ASCII case, `None` when `name`
+/// does not start with it: the prefix a `[derived]` name may not use (#3465) and the
+/// spelling `derived_cmt_refusal` explains when a read of it is not canonical (#3462).
+pub(crate) fn cmt_prefix_suffix(name: &str) -> Option<&str> {
+    name.get(6..).filter(|_| name[..6].eq_ignore_ascii_case("__cmt_"))
+}
+
 /// Built-in sdtab column names that [derived] names must not clash with.
 const DERIVED_BUILTIN_NAMES: &[&str] = &[
     "ID", "TIME", "DV", "PRED", "IPRED", "CWRES", "IWRES", "NPDE", "NPD", "EPRED", "PWRES",
@@ -7627,9 +7634,10 @@ fn parse_derived_cond(
 
 /// Record a name node of a `[derived]` expression in `reads`. Every such name is
 /// looked up in `build_derived_vars`' map at evaluation time, where a covariate
-/// overrides an individual parameter or compartment of the same name, so it is a
-/// read of the data column it names whenever one exists (#2599). `compartments[i]`
-/// (`__cmt_i`, see `derived_cmt_index`) never names a column; a hand-written
+/// overrides an individual parameter or compartment name of the same name, so it is
+/// a read of the data column it names whenever one exists (#2599). `compartments[i]`
+/// (`__cmt_i`, see `derived_cmt_index`) never names a column: it reads the state
+/// even beside a column of that name (#3465); a hand-written
 /// `__cmt_` name it would not emit is a read like any other (#3462). The built-ins
 /// and prior derived columns, which shadow a covariate, are dropped by the caller.
 fn note_derived_reads(e: &Expression, reads: &mut Vec<String>) {
@@ -7691,7 +7699,48 @@ pub(crate) fn derived_read_resolves(key: &str, read: &str) -> bool {
 fn build_derived_vars(ctx: &DerivedContext<'_>) -> HashMap<String, f64> {
     let mut vars: HashMap<String, f64> = HashMap::new();
 
-    // Index-based compartment keys.
+    // Insert each name with original case AND uppercase + lowercase aliases so
+    // that case mismatches (e.g. `wt` vs. header `WT`, or `WT` vs. header `wt`)
+    // resolve correctly. `eval_expression` looks names up verbatim, so every
+    // case the user might type must be present as a key.
+    let mut insert_ci = |k: &str, v: f64| {
+        vars.insert(k.to_string(), v);
+        let up = k.to_uppercase();
+        if up != k {
+            vars.insert(up, v);
+        }
+        let lo = k.to_lowercase();
+        if lo != k {
+            vars.insert(lo, v);
+        }
+    };
+
+    // Named compartment access — lowest priority among `insert_ci` inserts.
+    // Pre-insert NaN so unavailable states surface as NaN in [derived];
+    // individual params, covariates, and built-ins below overwrite any clash,
+    // and the index keys seeded below overwrite every `insert_ci` key (#3465).
+    for name in ctx.compartment_names.iter() {
+        insert_ci(name, f64::NAN);
+    }
+    for (name, &v) in ctx.compartment_names.iter().zip(ctx.compartments.iter()) {
+        insert_ci(name, v); // overwrite sentinel with actual value
+    }
+
+    for (k, &v) in ctx.indiv_params.iter() {
+        insert_ci(k, v);
+    }
+    for (k, &v) in ctx.covariates.iter() {
+        insert_ci(k, v);
+    }
+    for (k, &v) in ctx.prev_derived.iter() {
+        insert_ci(k, v);
+    }
+    // Index-based compartment keys, seeded AFTER every `insert_ci` source (#3465):
+    // `insert_ci` stores each key verbatim, uppercased and lowercased, so a column,
+    // individual parameter, compartment name or `[derived]` column spelt `__cmt_<i>`
+    // in any case would otherwise overwrite compartment `i`'s state. A read of
+    // `__cmt_<i>` (`compartments[i]`, or the bare canonical name; see
+    // `derived_cmt_index`) is always the state. The built-ins below cannot collide.
     // Pre-seed indices 0..=MAX_CMT_INDEX with NaN so that:
     //   a) valid indices with empty compartment_states (IOV, analytical TV-covariate,
     //      analytical reset subjects) evaluate to NaN rather than 0.0, and
@@ -7712,41 +7761,6 @@ fn build_derived_vars(ctx: &DerivedContext<'_>) -> HashMap<String, f64> {
         vars.insert(format!("__cmt_{i}"), v); // overwrite sentinel with actual
     }
 
-    // Insert each name with original case AND uppercase + lowercase aliases so
-    // that case mismatches (e.g. `wt` vs. header `WT`, or `WT` vs. header `wt`)
-    // resolve correctly. `eval_expression` looks names up verbatim, so every
-    // case the user might type must be present as a key.
-    let mut insert_ci = |k: &str, v: f64| {
-        vars.insert(k.to_string(), v);
-        let up = k.to_uppercase();
-        if up != k {
-            vars.insert(up, v);
-        }
-        let lo = k.to_lowercase();
-        if lo != k {
-            vars.insert(lo, v);
-        }
-    };
-
-    // Named compartment access — lowest priority among `insert_ci` inserts.
-    // Pre-insert NaN so unavailable states surface as NaN in [derived];
-    // individual params, covariates, and built-ins below overwrite any clash.
-    for name in ctx.compartment_names.iter() {
-        insert_ci(name, f64::NAN);
-    }
-    for (name, &v) in ctx.compartment_names.iter().zip(ctx.compartments.iter()) {
-        insert_ci(name, v); // overwrite sentinel with actual value
-    }
-
-    for (k, &v) in ctx.indiv_params.iter() {
-        insert_ci(k, v);
-    }
-    for (k, &v) in ctx.covariates.iter() {
-        insert_ci(k, v);
-    }
-    for (k, &v) in ctx.prev_derived.iter() {
-        insert_ci(k, v);
-    }
     // Built-in names: uppercase (canonical) + lowercase alias.
     for &(name, val) in &[
         ("IPRED", ctx.ipred),
@@ -8290,6 +8304,15 @@ fn parse_derived_block(
         }
 
         // ── Name conflict checks ──────────────────────────────────────────────
+        // First: every read of `__cmt_<i>` is a compartment read (#3462, #3465), so
+        // a column in that prefix could never be read back by name.
+        if cmt_prefix_suffix(&name).is_some() {
+            return Err(format!(
+                "[derived] name `{name}` uses the `__cmt_` prefix (matched in any case), which \
+                 is reserved for compartment reads: `compartments[i]` is read as `__cmt_<i>`. \
+                 Rename the column. (E_DERIVED_NAME_CONFLICT)"
+            ));
+        }
         if DERIVED_BUILTIN_NAMES.iter().any(|b| b.eq_ignore_ascii_case(&name))
             || eta_names.iter().any(|e| e.eq_ignore_ascii_case(&name))
         {

@@ -2064,3 +2064,40 @@ fn hand_written_cmt_name_is_refused_on_warfarin_data() {
     assert!(refused[0].message.contains("whose index 300 exceeds the maximum (255)"));
     assert!(errors("X = __cmt_1").is_empty());
 }
+
+/// `[derived] Y = compartments[0]` read 999 on every row when the data carried an
+/// undeclared column `__CMT_0 = 999`: the reader keeps it as a covariate, and its
+/// lower-case alias overwrote the compartment state (#3465, measured `[999, 999]` at
+/// `bc56235d3`). Now `Y` equals, bit for bit, the twin whose extra column is `WT`
+/// (both `[8.143548263162684, 2.9166347612347034]` on macOS: one decay rate fits
+/// both rows, so the control reads the state).
+/// Mutation: seed the `__cmt_` keys before the `insert_ci` loops in
+/// `build_derived_vars` → `Y` is `[999, 999]`.
+#[test]
+fn compartments_read_ignores_a_data_column_spelt_cmt() {
+    let model = base_with_extra("[derived]\n  Y = compartments[0]");
+    let parsed = parse_full_model(&model).expect("parses");
+    let y = |col: &str| {
+        let csv = format!(
+            "ID,TIME,AMT,DV,EVID,MDV,{col}\n1,0,100,0,1,1,999\n1,2,0,7,0,0,999\n\
+             1,12,0,3,0,0,999\n"
+        );
+        let path = std::env::temp_dir().join(format!("ferx_3465_{col}_{}.csv", std::process::id()));
+        std::fs::write(&path, csv).unwrap();
+        let pop = ferx_core::read_nonmem_csv(&path, None, None).expect("reads");
+        std::fs::remove_file(&path).ok();
+        assert!(pop.covariate_names.iter().any(|c| c == col), "{col} kept as a covariate");
+        let mut opts = parsed.fit_options.clone();
+        opts.outer_maxiter = 0;
+        opts.verbose = false;
+        opts.run_covariance_step = false;
+        let r = fit(&parsed.model, &pop, &parsed.model.default_params, &opts).expect("fit runs");
+        let sr = &r.subjects[0];
+        sr.extra_columns.iter().find(|(n, _)| n == "Y").expect("Y column").1.clone()
+    };
+    let (control, twin) = (y("WT"), y("__CMT_0"));
+    assert_eq!(control.len(), 2);
+    assert!(control.iter().all(|v| v.is_finite() && *v != 999.0), "{control:?}");
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&twin), bits(&control), "twin {twin:?} vs control {control:?}");
+}

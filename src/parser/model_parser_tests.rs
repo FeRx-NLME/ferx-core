@@ -38147,3 +38147,106 @@ fn uses_compartments_agrees_with_derived_cmt_index() {
         [("A", true), ("B", false), ("C", false), ("D", true), ("E", false), ("F", true)]
     );
 }
+
+/// #3465: a `[derived]` name in the `__cmt_` prefix (any case) is refused, because
+/// every read of `__cmt_<i>` is a compartment read: the column could never be read
+/// back by name. Every row gets the new arm's full text, never another arm's; a name
+/// with the prefix not leading parses. Mutations: delete the arm (every refused row);
+/// `==` in `cmt_prefix_suffix` (`__CMT_1`, `__Cmt_x`); `derived_cmt_index` in place of
+/// the prefix (`__cmt_01`, `__cmt_300`, `__cmt_x`, `__cmt_`); `contains` in place of
+/// the prefix (`A__cmt_1`).
+#[test]
+fn derived_name_in_the_cmt_prefix_is_refused() {
+    for name in ["__cmt_1", "__cmt_01", "__cmt_300", "__cmt_x", "__cmt_", "__CMT_1", "__Cmt_x"] {
+        let src = minimal_model_with_derived(&format!("  {name} = CL * 100"));
+        let Err(msg) = parse_full_model(&src) else { panic!("{name}: parsed") };
+        assert!(
+            msg.contains(&format!(
+                "[derived] name `{name}` uses the `__cmt_` prefix (matched in any case), which \
+                 is reserved for compartment reads: `compartments[i]` is read as `__cmt_<i>`. \
+                 Rename the column. (E_DERIVED_NAME_CONFLICT)"
+            )),
+            "{name}: {msg}"
+        );
+        for other in [
+            "built-in sdtab column",
+            "theta",
+            "individual-parameter",
+            "compartments[1]",
+            "exceeds",
+            "written by hand",
+            "matches only as written",
+        ] {
+            assert!(!msg.contains(other), "{name}: `{other}` in {msg}");
+        }
+    }
+    for name in ["A__cmt_1", "_cmt_1", "cmt_1"] {
+        let src = minimal_model_with_derived(&format!("  {name} = CL * 100"));
+        let parsed = parse_full_model(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(parsed.model.derived_exprs[0].name, name);
+    }
+}
+
+/// #3465: `compartments[i]` (and the bare canonical `__cmt_<i>`, the same node) reads
+/// compartment `i`'s state whatever else is spelt `__cmt_<i>`: a covariate in any case,
+/// an individual parameter, an earlier `[derived]` column (built by hand: the parser
+/// refuses it) and a compartment name. Before, each `insert_ci` source overwrote the
+/// seeded state with 100. Discriminator: the source is still there under its other
+/// alias, `__CMT_1` reads the covariate's 100. Mutations: seed the index keys before
+/// the `insert_ci` loops (every case); seed them between the covariates and
+/// `prev_derived` (the `prev_derived` case only); drop the uppercase alias (the
+/// discriminator).
+#[test]
+fn compartments_read_is_never_shadowed_by_a_cmt_spelt_name() {
+    let src = minimal_model_with_derived(
+        "  Y = compartments[1]\n  B = __cmt_1\n  Z = compartments[0]\n  U = __CMT_1",
+    );
+    let parsed = parse_full_model(&src).expect("parse ok");
+    let eval_of = |i: usize| match &parsed.model.derived_exprs[i].kind {
+        DerivedKind::PerRow { eval } => eval,
+        _ => panic!("expected PerRow"),
+    };
+    type Map = std::collections::HashMap<String, f64>;
+    let (theta, eta, base_ip, _, _) = make_derived_ctx_simple();
+    let map = |k: &str| Map::from([(k.to_string(), 100.0)]);
+    let empty = Map::new();
+    let plain_names: Vec<String> = vec!["central".into(), "periph".into()];
+    let shadow_names: Vec<String> = vec!["central".into(), "__CMT_0".into()];
+    let mut ip_shadow = base_ip.clone();
+    ip_shadow.insert("__cmt_1".to_string(), 100.0);
+    let (cov_lo, cov_up, cov_mixed, prev) =
+        (map("__cmt_1"), map("__CMT_1"), map("__Cmt_1"), map("__cmt_1"));
+    // (case, indiv params, covariates, prev_derived, compartment names)
+    let cases: [(&str, &Map, &Map, &Map, &Vec<String>); 6] = [
+        ("covariate __cmt_1", &base_ip, &cov_lo, &empty, &plain_names),
+        ("covariate __CMT_1", &base_ip, &cov_up, &empty, &plain_names),
+        ("covariate __Cmt_1", &base_ip, &cov_mixed, &empty, &plain_names),
+        ("indiv param __cmt_1", &ip_shadow, &empty, &empty, &plain_names),
+        ("prev_derived __cmt_1", &base_ip, &empty, &prev, &plain_names),
+        ("compartment name __CMT_0", &base_ip, &empty, &empty, &shadow_names),
+    ];
+    for (case, ip, cov, prev, names) in cases {
+        let ctx = DerivedContext {
+            theta: &theta,
+            eta: &eta,
+            indiv_params: ip,
+            covariates: cov,
+            ipred: 0.0,
+            pred: 0.0,
+            dv: 0.0,
+            time: 1.0,
+            tafd: 1.0,
+            tad: 1.0,
+            cmt: 1.0,
+            prev_derived: prev,
+            compartments: &[5.0, 7.0],
+            compartment_names: names,
+        };
+        assert_eq!(eval_of(0)(&ctx).to_bits(), 7.0f64.to_bits(), "{case}: compartments[1]");
+        assert_eq!(eval_of(1)(&ctx).to_bits(), 7.0f64.to_bits(), "{case}: bare __cmt_1");
+        assert_eq!(eval_of(2)(&ctx).to_bits(), 5.0f64.to_bits(), "{case}: compartments[0]");
+        if case == "covariate __cmt_1" {
+            assert_eq!(eval_of(3)(&ctx), 100.0, "{case}: `__CMT_1` still reads the covariate");
+        }
+    }
+}
