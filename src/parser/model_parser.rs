@@ -7489,7 +7489,7 @@ pub fn parse_full_model_with(
 pub(crate) const MAX_CMT_INDEX: usize = 255;
 
 /// The index `i` of a `[derived]` name that is exactly what `compartments[i]` lowers
-/// to (`__cmt_{i}`, `i ≤ MAX_CMT_INDEX`): the keys `build_derived_vars` seeds. Any
+/// to (`__cmt_{i}`, `i ≤ MAX_CMT_INDEX`): the reads `derived_lookup` resolves. Any
 /// other name, `__cmt_03`, `__cmt_300` or `__cmt_x` typed by hand included, is `None`
 /// and so an ordinary read, refused when nothing resolves it (#3462). The round trip
 /// is the canonical-digits check: it rejects a leading zero (and the `+` that
@@ -7790,18 +7790,10 @@ fn derived_lookup(ctx: &DerivedContext<'_>, read: &str) -> Option<f64> {
     if compartment.is_some() {
         return compartment;
     }
-    // `__cmt_<i>` with `i` written canonically (a name is an identifier, so it has no
-    // sign for `parse` to accept). A hand-typed `__cmt_03`, or `__cmt_300` past the
-    // model's states, passes the parser and reads 0.0 (#3462); keep it so here.
-    let digits = read.strip_prefix("__cmt_")?;
-    if digits.len() > 1 && digits.starts_with('0') {
-        return None;
-    }
-    let i: usize = digits.parse().ok()?;
-    match ctx.compartments.get(i) {
-        Some(&v) => Some(v),
-        None => (i <= MAX_CMT_INDEX).then_some(f64::NAN),
-    }
+    // `__cmt_<i>` exactly as `compartments[i]` emits it; any other `__cmt_` spelling is
+    // refused before a fit runs (#3462) and resolves to nothing here.
+    let i = derived_cmt_index(read)?;
+    Some(ctx.compartments.get(i).copied().unwrap_or(f64::NAN))
 }
 
 /// Returns true if the expression subtree references the `DV` variable.

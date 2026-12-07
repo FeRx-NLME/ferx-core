@@ -38151,7 +38151,6 @@ const DERIVED_LOOKUP_READS: &[&str] = &[
     "__cmt_5",
     "__cmt_255",
     "__cmt_256",
-    "__cmt_280",
     "__cmt_03",
     "__cmt_",
     "__cmt_300",
@@ -38224,11 +38223,15 @@ fn derived_lookup_ctx<'a>(
 /// `NaN` (the hand value); M4 a compartment name with no state reads 0 (`depot` on
 /// the empty-state context); M5 covariates ahead of earlier `[derived]` columns (cell
 /// b); M6 built-ins matched case-insensitively (cell d, `Ipred`); M7 the last named
-/// compartment wins even without a state (cell f); M8 no canonical-digits check
-/// (`__cmt_03`); M9a no `≤ MAX_CMT_INDEX` bound (`__cmt_256`, 2 states); M9b no
-/// `< compartments.len()` arm (`__cmt_280`, 300 states); M10 a non-ASCII key compared
+/// compartment wins even without a state (cell f); M10 a non-ASCII key compared
 /// byte-wise (cell g); M14 the first matching key of one source instead of the last
-/// (cell h).
+/// (cell h). `__cmt_<i>` goes through `derived_cmt_index`, shared with the refusal of
+/// hand-written `__cmt_` names (#3462); its mutants are that function's tests', and
+/// `__cmt_03`, `__cmt_256` and `__cmt_` here read nothing on both sides.
+///
+/// The one read where the map and the lookup differ is refused before a fit runs:
+/// `__cmt_<i>` past `MAX_CMT_INDEX` on a context with more states than that (the map
+/// seeded every state; `compartments[i]` cannot emit it, #3462), so it is not compared.
 #[test]
 fn derived_lookup_matches_the_per_call_map() {
     let indiv = hmap(&[("ke", 0.1), ("V", 10.0)]);
@@ -38253,7 +38256,7 @@ fn derived_lookup_matches_the_per_call_map() {
     assert_eq!(derived_lookup_matches_reference(ctx, "absent", "hand"), 0.0);
     assert_eq!(derived_lookup_matches_reference(ctx, "__cmt_256", "hand"), 0.0);
     assert!(derived_lookup_matches_reference(&contexts[1].1, "depot", "hand").is_nan());
-    assert_eq!(derived_lookup_matches_reference(&contexts[2].1, "__cmt_280", "hand"), 380.0);
+    assert_eq!(derived_lookup_matches_reference(&contexts[2].1, "__cmt_255", "hand"), 355.0);
 
     // Collision cells: (a) covariate over individual parameter; (b) earlier
     // `[derived]` column over covariate; (c) built-in over covariate; (d) a covariate
@@ -38275,7 +38278,12 @@ fn derived_lookup_matches_the_per_call_map() {
 
     for (cell, ctx) in &contexts {
         for read in DERIVED_LOOKUP_READS {
-            derived_lookup_matches_reference(ctx, read, cell);
+            let refused_past_max = ctx.compartments.len() > MAX_CMT_INDEX + 1
+                && read.starts_with("__cmt_")
+                && derived_cmt_index(read).is_none();
+            if !refused_past_max {
+                derived_lookup_matches_reference(ctx, read, cell);
+            }
         }
     }
 
