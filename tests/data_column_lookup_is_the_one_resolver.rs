@@ -37,12 +37,6 @@ use std::path::{Path, PathBuf};
 /// path literal under `tests/` as a repo-relative input.
 const ALLOWED: &[(&str, usize, &str)] = &[
     (
-        "src/api/output_columns.rs",
-        2,
-        "the `[output]` echo of #3476, the same defect: removed by its fix, after which \
-         this entry goes (whichever of the two PRs lands second drops it)",
-    ),
-    (
         "src/frem/mod.rs",
         3,
         "theta names of a prior fit (`FremFitInit::theta`, a `Vec`): deterministic, but the \
