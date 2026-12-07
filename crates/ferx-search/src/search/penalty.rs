@@ -45,10 +45,12 @@
 //! `globalsearch`.
 //!
 //! Provenance: only the default numbers above come from pyDarwin (its
-//! published documentation); the scoring code is independent. One
-//! deliberate difference: when the covariance step fails, pyDarwin also
-//! charges the correlation and condition-number penalties, while
-//! [`Penalties::score`] charges only the covariance one.
+//! published documentation); the scoring code is independent. Each charge
+//! here has its own condition (see [`Penalties::terms`]): a failed
+//! covariance step adds the covariance charge and does not by itself add
+//! the correlation or condition-number charge, which read their own
+//! diagnostic when the fit reports it. pyDarwin (checked against 3.2.0)
+//! combines these charges differently.
 
 use ferx_core::{max_abs_correlation, CovarianceStatus, FitResult};
 use serde::{Deserialize, Serialize};

@@ -1,6 +1,6 @@
 ---
 pagetitle: "Global model search"
-description-meta: "A pyDarwin-style global model search — a genetic algorithm or exhaustive enumeration over one grid of structural and covariate choices, ranked on pyDarwin's penalized fitness, sharing the runner and the fit cache with the stepwise search tools."
+description-meta: "A pyDarwin-style global model search — a genetic algorithm or exhaustive enumeration over one grid of structural and covariate choices, ranked on a pyDarwin-style penalized fitness, sharing the runner and the fit cache with the stepwise search tools."
 ---
 
 # Global model search
@@ -12,7 +12,7 @@ description-meta: "A pyDarwin-style global model search — a genetic algorithm 
 independent implementation, not affiliated with or endorsed by Certara.
 It is a **global** search over
 the model space — a genetic algorithm (GA) or exhaustive enumeration —
-ranked on pyDarwin's **penalized fitness**. Where
+ranked on a pyDarwin-style **penalized fitness**. Where
 [modelsearch](modelsearch.qmd) walks the structural axis and
 [covsearch](covsearch.qmd) the covariate axis, each one step at a time from
 the last winner, this tool lays both out as **one grid** and searches it
@@ -152,9 +152,9 @@ selection only, an individual's fitness is raised by `niche_penalty` times
 its crowding — Goldberg–Richardson's `Σ 1 − (d/r)^α` over the other
 individuals within `niche_radius`, with `α = sharing_alpha`. Ranking and the
 report use the raw fitness. This is the textbook linear form on Hamming
-distance; pyDarwin's own sharing term is different (exponential in the
-crowding, on Euclidean distance), so the same `niche_penalty` does not
-mean the same thing in the two tools.
+distance. pyDarwin (checked against 3.2.0) uses a different sharing
+function, so the same `niche_penalty` does not mean the same thing in the
+two tools.
 
 The defaults below are ferx's own; several differ from pyDarwin's. The last
 column names the closest pyDarwin option, for readers porting a pyDarwin
@@ -185,7 +185,7 @@ genome and by canonical model hash.
 
 ## Penalized fitness
 
-`[rank] type = "penalized"` is pyDarwin's ranking, now a criterion every
+`[rank] type = "penalized"` is a pyDarwin-style ranking, a criterion every
 search tool can use: the OFV plus a charge for every estimated parameter
 and for every way the fit went wrong. The inputs are the ones the
 [strictness gate](search.qmd#ranking-strictness-and-run-settings) already
@@ -313,9 +313,12 @@ ferx's global search is an independent implementation: it shares
 pyDarwin's ideas, option names and default penalty numbers, not its code.
 The penalized fitness uses the same default charges as pyDarwin's
 documented schedule (the unit tests pin each charge on a hand-computed
-fixture). One coupling differs: when the covariance step fails, pyDarwin
-also charges the correlation and condition-number penalties, while ferx
-charges only the covariance penalty. The GA uses the same operators —
+fixture), but ferx applies each charge on its own condition: a failed
+covariance step adds the covariance charge, and does not by itself add the
+correlation or condition-number charge, which read their own diagnostic
+when the fit reports it. pyDarwin (checked against
+3.2.0) combines these charges differently, so the same fit need not score
+the same in both tools. The GA uses the same operators —
 tournament selection, one-point crossover, mutation, elitism, fitness
 sharing, a periodic and final downhill search — over integer genes instead
 of bit strings, with the differences noted [above](#the-genetic-algorithm).

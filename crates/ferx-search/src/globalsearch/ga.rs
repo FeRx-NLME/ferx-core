@@ -18,8 +18,8 @@
 //! Provenance: an independent implementation from the GA literature
 //! (Goldberg & Richardson 1987 for fitness sharing) and pyDarwin's
 //! published documentation (ideas and option names only). No pyDarwin
-//! (GPL-3.0) or DEAP code is translated here. A 2026-12 audit against
-//! pyDarwin's source found the operators implemented differently throughout
+//! (GPL-3.0) or DEAP code is translated here. An audit against pyDarwin
+//! 3.2.0 (PR #3492) found the operators implemented differently throughout
 //! (sharing formula and distance, niche selection, downhill loop, elitism).
 //!
 //! 1. An initial population of distinct random genomes.
@@ -40,8 +40,8 @@
 //! one basin: for selection only, an individual's fitness is raised by
 //! `niche_penalty` times its crowding, Goldberg–Richardson's
 //! `Σ 1 − (d/r)^α` over the other individuals within `niche_radius`. Ranking
-//! and the report use the raw fitness. (pyDarwin's sharing term is a
-//! different one, exponential in the crowding on Euclidean distance.)
+//! and the report use the raw fitness. (pyDarwin 3.2.0 uses a different
+//! sharing function.)
 //!
 //! Every fitness the oracle returns is cached by genome inside the oracle
 //! (that is the caller's contract), so a genome the GA proposes twice costs

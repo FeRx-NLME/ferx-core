@@ -18,7 +18,7 @@
 //! Every candidate goes through the shared runner (`StepFitter`) — the
 //! same dedup by canonical hash, the same journal, the same strictness gate,
 //! the same per-candidate cost tiers for `[odes]` structures — and is ranked
-//! on `[rank] type`, which for this tool defaults to pyDarwin's
+//! on `[rank] type`, which for this tool defaults to the pyDarwin-style
 //! [`penalized`](crate::search::Penalties) fitness. Beyond the criterion the
 //! search charges three things the criterion cannot see: a gene that changed
 //! nothing in the rendered model (a covariate on a parameter the structural
