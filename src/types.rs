@@ -10229,7 +10229,8 @@ pub struct FitOptions {
     /// drift).
     ///
     /// Below `1.0` the M-step result is blended in as `θ ← θ + γ_θ·(θ* − θ)`
-    /// during exploration and averaged at `γ = 1/(k−k1)` in convergence,
+    /// during exploration and averaged at the convergence-phase step
+    /// `γ = (k−k1)^-α` (see [`FitOptions::saem_step_exponent`]) after that,
     /// instead of assigned. That cap divides the number of EM steps the
     /// exploration phase amounts to, and was measured (#1415) to hold every
     /// theta with no ETA near its initial estimate rather than estimate it;

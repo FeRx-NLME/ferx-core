@@ -1617,9 +1617,16 @@ fn rtte_saem_omega2_over_seeds(alpha: f64) -> (f64, f64) {
 /// the exploration phase's end state only like `k^-(1−r)` at an EM rate `r` near 1 — and
 /// this pair asserts both sides: the default step passes, `alpha = 1` fails.
 ///
-/// Measured on macOS arm64: default (alpha 0.6) mean 0.1603, SE 0.0039 (1.1 SE from the
-/// MLE); alpha = 1 mean 0.1521, SE 0.0050 (2.5 SE). The single-seed draw scatters by
-/// ±0.04, so only a mean over seeds is an anchor.
+/// Measured on macOS arm64, seeds 1–20: default (alpha 0.6) mean 0.1603, SE 0.0039 (1.1 SE
+/// from the MLE); alpha = 1 mean 0.1521, SE 0.0050 (2.5 SE). The single-seed draw scatters
+/// by ±0.04, so only a mean over seeds is an anchor.
+///
+/// Why 2 SE and not 1: the step size leaves a residual offset of about one seed-SE that no
+/// schedule removes. Long chains settle at 0.1604 (alpha 0.6, `n_convergence = 2000`, 10
+/// seeds, SE 0.0011), and more MH steps per iteration shrink it (`n_mh_steps = 60`, 5000
+/// iterations: 0.1627), so it is an E-step effect. A 1-SE band is then met or missed by the
+/// seed set: alpha 0.55 gives 0.1612 (0.9 SE) on seeds 1–20 but 0.1546 (2.9 SE) on seeds
+/// 21–40. The 2-SE band still separates the old step from the new one.
 #[test]
 fn rtte_saem_seed_mean_omega_matches_glmm_mle() {
     const GLMM_OMEGA2: f64 = 0.16455;

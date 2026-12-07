@@ -72,7 +72,9 @@ Why SAEM used to sit low (#3306, #3433; macOS arm64, seeds 1–20):
 - **What remains.** Long chains settle near 0.160 (`n_convergence = 2000`, 10 seeds: mean
   0.1604, sd 0.0036), with the FOCE/Laplace OFV within 0.01 of 1748.493. More MH steps
   per iteration close part of it (`n_mh_steps = 60`, 5000 iterations: 0.1627), so the
-  remainder is an E-step effect, not the step size.
+  remainder is an E-step effect, not the step size. It is about one seed-SE, so whether
+  a 20-seed mean lands within 1 SE depends on the seed set (seeds 21–40 at the default:
+  mean 0.1550, SE 0.0041); the regression test uses a 2-SE band.
 
 The FOCEI and SAEM rows were measured on macOS arm64 at the #3433 commit; the FOCEI row
 also at `3e3c1be7d` on Linux aarch64, which agreed to every printed digit. Rerun them

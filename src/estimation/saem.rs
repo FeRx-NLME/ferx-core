@@ -419,7 +419,8 @@ const SAEM_RUV_OMEGA_LN_GROWTH: f64 = 3.0;
 /// (1.0 in exploration), but Ω is averaged at no more than this rate so a single
 /// un-equilibrated MCMC draw cannot overwrite a correlated Ω and trigger the
 /// rank-1 collapse feedback. In the convergence phase the cap is lifted and Ω
-/// uses the full decaying γ = 1/(k−k1), the same Robbins-Monro schedule as θ.
+/// uses the full decaying γ = (k−k1)^-α (`saem_step_exponent`), the same
+/// Robbins-Monro schedule as θ.
 const OMEGA_SA_MAX_STEP: f64 = 0.1;
 
 /// Maximum per-iteration stochastic-approximation step for the **residual σ**
@@ -449,14 +450,15 @@ const OMEGA_SA_MAX_STEP: f64 = 0.1;
 /// * Exploration (`γ = 1`) would otherwise be pure assignment, and σ feeds
 ///   straight back into the next E-step's posterior — the same feedback the Ω
 ///   cap exists to break, here on the residual side.
-/// * The first convergence iteration (`γ = 1/(k−k1) = 1` at `k = k1+1`) would
+/// * The first convergence iteration (`γ = (k−k1)^-α = 1` at `k = k1+1`) would
 ///   otherwise overwrite the whole exploration average with a single draw. Ω
 ///   accepts that hand-off deliberately, because `(1/N)Σηηᵀ` over N subjects is
 ///   a well-determined statistic; the σ maximiser of a minority component is
-///   not, so σ does not get the same treatment. The cap only binds for the first
-///   five convergence iterations — beyond `k − k1 = 5`, `1/(k−k1) < 0.2` and the
-///   full decaying Robbins-Monro schedule takes over unchanged, which is what
-///   the SA estimate needs to settle.
+///   not, so σ does not get the same treatment. The cap only binds while
+///   `(k−k1)^-α > 0.2` — the first 14 convergence iterations at the default
+///   `α = 0.6`, the first 4 at `α = 1` — after which the full decaying
+///   Robbins-Monro schedule takes over unchanged, which is what the SA estimate
+///   needs to settle.
 ///
 /// **The value is measured, not inherited from [`OMEGA_SA_MAX_STEP`].** A cap is
 /// a trade: it is what makes the estimate an average, and it is also what makes
@@ -692,11 +694,11 @@ fn damps_numerical_mstep(
 /// * Exploration → capped at the `mstep_damping` value, the θ-side counterpart
 ///   of the [`OMEGA_SA_MAX_STEP`] cap on Ω. The default [`MSTEP_SA_MAX_STEP`]
 ///   is `1.0`, i.e. no cap (#1415).
-/// * Convergence → the full decaying `γ = 1/(k−k1)`, same schedule as Ω.
+/// * Convergence → the full decaying `γ = (k−k1)^-α`, same schedule as Ω.
 ///
 /// **`cap >= 1.0` is a sentinel, not a cap value.** It disables the damping in
 /// *both* phases, so the option is deliberately discontinuous at 1.0: `0.999`
-/// still buys the full convergence schedule `γ = 1/(k−k1)`, and `1.0` buys none
+/// still buys the full convergence schedule `γ = (k−k1)^-α`, and `1.0` buys none
 /// of it. There is no way to spell "cap exploration a little, leave convergence
 /// alone" — `cap` only ever governs exploration — and "off" has to restore the
 /// whole pre-#1011 trajectory to be worth having (lifting only the exploration
@@ -704,7 +706,7 @@ fn damps_numerical_mstep(
 /// unit test below pins that regression).
 ///
 /// **The first convergence iteration is undamped.** At `k = k1 + 1`,
-/// `γ = 1/(k−k1) = 1.0`, so the exploration-accumulated θ/σ is overwritten by
+/// `γ = (k−k1)^-α = 1.0`, so the exploration-accumulated θ/σ is overwritten by
 /// that iteration's maximiser — the same assignment the damping exists to avoid.
 /// That is intentional and mirrors `gamma_omega`'s schedule exactly: by the end
 /// of exploration the chain is equilibrated, which is the condition the
@@ -713,7 +715,7 @@ fn damps_numerical_mstep(
 fn mstep_sa_step(numerically_estimated_theta: bool, exploring: bool, gamma: f64, cap: f64) -> f64 {
     // `cap >= 1.0` is the documented "off" switch and must restore the pre-#1011
     // assignment in **both** phases. Returning `gamma` in convergence would still
-    // damp at `1/(k−k1)`, so "off" has to short-circuit here rather than rely on
+    // damp at `(k−k1)^-α`, so "off" has to short-circuit here rather than rely on
     // the `min` below.
     if !numerically_estimated_theta || cap >= 1.0 {
         return 1.0;
@@ -737,12 +739,14 @@ fn mstep_sa_step(numerically_estimated_theta: bool, exploring: bool, gamma: f64,
 ///   **exploration** has `γ_σ = γ_θ = cap`, unchanged from before #1445.
 /// * `mstep_damping > 0.2` (up to and including the "off" sentinel `1.0`):
 ///   exploration has `γ_θ = cap` but `γ_σ = 0.2`, so σ is the slower of the two.
-/// * **Convergence**, either way: `γ_θ = 1/(k−k1)` uncapped, `γ_σ` capped at
-///   0.2, so they differ for `k − k1 ∈ {1, 2, 3, 4}` (θ takes 1, ½, ⅓, ¼ while
-///   σ takes 0.2) and are equal from `k − k1 = 5` on, where `1/(k−k1) ≤ 0.2`.
+/// * **Convergence**, either way: `γ_θ = (k−k1)^-α` uncapped, `γ_σ` capped at
+///   0.2, so they differ while `(k−k1)^-α > 0.2` and are equal after. At the
+///   default `α = 0.6` that is `k − k1 ∈ {1, …, 14}` (θ takes 1, 0.66, 0.52, …,
+///   0.205 while σ takes 0.2), equal from `k − k1 = 15` on; at `α = 1` it is
+///   `k − k1 ∈ {1, 2, 3, 4}` (θ takes 1, ½, ⅓, ¼).
 ///
 /// So even the `iiv_on_ruv` shape is not bit-identical: it changes over exactly
-/// those four hand-off iterations.
+/// those hand-off iterations.
 ///
 /// **On [`mstep_sa_step`]'s "one γ for both components" argument.** That doc is
 /// right that `theta_sigma_mstep_light` returns a *joint* maximiser, and that
@@ -811,10 +815,10 @@ const SIGMA_CAP_RELEASE_MAX_LOG_SE: f64 = 0.1;
 /// `log_se` is [`sigma_log_se`]'s output; `None` (out of scope, not computed,
 /// or a singular block) keeps the cap on every component, which is the
 /// pre-#1464 schedule bit-for-bit. **Convergence is never released**: the
-/// hand-off cap — that `γ = 1/(k−k1) = 1` at `k = k1+1` must not overwrite
+/// hand-off cap — that `γ = (k−k1)^-α = 1` at `k = k1+1` must not overwrite
 /// the exploration average with one draw — is #1445's second half, and the
-/// #1464 measurement is of the first. It binds for four iterations either
-/// way.
+/// #1464 measurement is of the first. It binds while `(k−k1)^-α > 0.2` either
+/// way (14 iterations at the default `α = 0.6`, 4 at `α = 1`).
 fn sigma_mstep_sa_steps(
     gamma: f64, gamma_mstep: f64, exploring: bool, log_se: Option<&[f64]>, n_sigma: usize,
 ) -> Vec<f64> {
@@ -5486,7 +5490,7 @@ pub fn run_saem(
         // Ω learning rate during exploration averages those draws (Robbins-Monro)
         // and breaks the feedback, while θ keeps moving at full γ. In the
         // convergence phase the cap is lifted: Ω uses the full decaying
-        // γ = 1/(k−k1), the same schedule as θ, so the SA estimate settles
+        // γ = (k−k1)^-α, the same schedule as θ, so the SA estimate settles
         // correctly (the chain is equilibrated by then, so the single-draw
         // overwrite risk that motivated the cap no longer applies).
         // #1011: SA step for the numerical θ/σ M-step result, mirroring
