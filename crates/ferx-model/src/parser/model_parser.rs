@@ -3324,7 +3324,7 @@ impl<'a> ScaleWalk<'a> {
     ///
     /// Each sign is relative to the variable's own (#3262).
     fn root_scale(&self, def: usize, pending: Pending) -> Vec<SignedScale> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         ROOT_SCALE_CALLS.with(|c| c.set(c.get() + 1));
         if let Some(done) = &self.memo.borrow()[def][pending.slot()] {
             return done.clone();

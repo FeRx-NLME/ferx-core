@@ -878,13 +878,13 @@ fn subject_sentinel_guards_and_readers_agree() {
 #[test]
 fn no_bare_sentinel_literal_in_guard_files() {
     const POPULATION_OBJECTIVE_FILES: [&str; 7] = [
-        "estimation/outer_optimizer.rs",
-        "estimation/profile.rs",
-        "estimation/trust_region.rs",
-        "estimation/covariate_mu_ref.rs",
-        "estimation/saem_mixture.rs",
-        "estimation/impmap.rs",
-        "io/fitrx.rs",
+        "src/estimation/outer_optimizer.rs",
+        "src/estimation/profile.rs",
+        "src/estimation/trust_region.rs",
+        "src/estimation/covariate_mu_ref.rs",
+        "src/estimation/saem_mixture.rs",
+        "src/estimation/impmap.rs",
+        "src/io/fitrx.rs",
     ];
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for e in std::fs::read_dir(dir).expect("read src/") {
@@ -905,14 +905,17 @@ fn no_bare_sentinel_literal_in_guard_files() {
                 && !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
         })
     }
-    const DEFINITION: &str = "pub(crate) const SUBJECT_SENTINEL_NLL: f64 = 1e20;";
+    const DEFINITION: &str = "pub const SUBJECT_SENTINEL_NLL: f64 = 1e20;";
     // The 1-based lines of `src` whose production code holds the literal, and
     // whether `src` holds the definition.
     fn bare_lines(src: &str) -> (Vec<usize>, bool) {
         let (mut lines, mut saw_definition, mut in_test_mod) = (Vec::new(), false, false);
         for (i, line) in src.lines().enumerate() {
             // rustfmt puts a top-level item's opening and closing at column 0.
-            if line.starts_with("mod tests") || line.starts_with("pub(crate) mod tests") {
+            if line.starts_with("mod tests")
+                || line.starts_with("pub(crate) mod tests")
+                || line.starts_with("pub mod tests")
+            {
                 in_test_mod = true;
             }
             if in_test_mod {
@@ -952,14 +955,16 @@ fn no_bare_sentinel_literal_in_guard_files() {
     .join("\n");
     assert_eq!(bare_lines(&fixture), (vec![2, 9], false));
 
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    walk(&root, &mut files);
+    for src in ["src", "crates/ferx-model/src"] {
+        walk(&root.join(src), &mut files);
+    }
     files.sort();
     let mut hits = Vec::new();
     let mut saw_definition = false;
     for path in &files {
-        let rel = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
         let is_test_file = rel.ends_with("_tests.rs") || rel.contains("/tests/");
         if is_test_file || POPULATION_OBJECTIVE_FILES.contains(&rel.as_str()) {
             continue;
@@ -967,7 +972,7 @@ fn no_bare_sentinel_literal_in_guard_files() {
         let src = std::fs::read_to_string(path).expect("read source");
         let (lines, defines) = bare_lines(&src);
         saw_definition |= defines;
-        hits.extend(lines.into_iter().map(|n| format!("src/{rel}:{n}")));
+        hits.extend(lines.into_iter().map(|n| format!("{rel}:{n}")));
     }
     assert!(
         hits.is_empty(),

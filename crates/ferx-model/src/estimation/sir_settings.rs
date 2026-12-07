@@ -66,19 +66,30 @@ impl SirSettings {
     }
 }
 
-/// Compute 2.5th and 97.5th percentiles from a sample.
+/// The 95% interval SIR reports: the 2.5th and 97.5th percentiles of `values`
+/// under Hyndman–Fan type 7 (#1864), the default of R's `quantile()`, numpy's
+/// `quantile` and Julia's `Statistics.quantile`, so a consumer recomputes it
+/// from the resamples with any of them. `(NaN, NaN)` for an empty sample.
 pub fn percentile_ci(values: &[f64]) -> (f64, f64) {
     if values.is_empty() {
         return (f64::NAN, f64::NAN);
     }
     let mut sorted = values.to_vec();
     sorted.cold_sort_by(&|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = sorted.len();
-    let lo_idx = ((n as f64) * 0.025).floor() as usize;
-    let hi_idx = ((n as f64) * 0.975).ceil() as usize;
-    let lo = sorted[lo_idx.min(n - 1)];
-    let hi = sorted[hi_idx.min(n - 1)];
-    (lo, hi)
+    (quantile_type7(&sorted, 0.025), quantile_type7(&sorted, 0.975))
+}
+
+/// Hyndman–Fan type 7 quantile of an ascending, non-empty sample: with
+/// `h = (n − 1)·p`, `(1 − g)·x[⌊h⌋] + g·x[⌊h⌋ + 1]` (0-based, `g = h − ⌊h⌋`),
+/// R's own arithmetic, which skips the blend when `g = 0`.
+fn quantile_type7(sorted: &[f64], p: f64) -> f64 {
+    let h = (sorted.len() - 1) as f64 * p;
+    let lo = h.floor() as usize;
+    let g = h - lo as f64;
+    if g == 0.0 {
+        return sorted[lo];
+    }
+    (1.0 - g) * sorted[lo] + g * sorted[lo + 1]
 }
 
 /// The SIR seed when `sir_seed` is unset.
