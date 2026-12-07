@@ -719,6 +719,32 @@ mod tests {
         assert_eq!(out[3], bolus(156.25, 1)); // streak 2 → +25% again
     }
 
+    /// A decision where no rule matches breaks the `confirm` streak (#947).
+    /// Deleting both no-match resets in `decide` (`last_rule = None` and
+    /// `streak = 0`) reddens this test: decision 3 then fires (125). Deleting
+    /// either reset alone is an equivalent mutant: the other one still makes
+    /// the next match start a fresh streak at 1.
+    #[test]
+    fn non_matching_decision_breaks_the_confirm_streak() {
+        let s = spec(
+            100.0,
+            AdaptiveRoute::Bolus { cmt: 1 },
+            (0.0, 1000.0),
+            2,
+            None,
+            vec![rule(Comparison::Lt, 10.0, AdaptiveAction::Increase(DoseStep::Percent(25.0)))],
+        );
+        // Straddle: two consecutive breaches fire the rule, so the rule can act
+        // and only the break below stops it.
+        let consecutive = run(&s, &[5.0, 5.0]);
+        assert_eq!(consecutive[1], bolus(125.0, 1));
+        // Breaches separated by a non-matching decision never reach confirm = 2.
+        let broken = run(&s, &[5.0, 50.0, 5.0]);
+        assert_eq!(broken[0], bolus(100.0, 1)); // streak 1 → re-issue
+        assert_eq!(broken[1], bolus(100.0, 1)); // no match → streak cleared
+        assert_eq!(broken[2], bolus(100.0, 1)); // streak 1 again, not 2
+    }
+
     #[test]
     fn decrease_clamps_at_lower_bound() {
         let s = spec(
