@@ -19,14 +19,13 @@ parameter ([#1716](https://github.com/FeRx-NLME/ferx-core/issues/1716)).
 
 | Function | `h(η)` | Identity at | Default θ (init, bounds) |
 |---|---|---|---|
-| `boxcox(η, λ)` | `(exp(η)^λ − 1) / λ` | `λ = 0` | `0, (−2, 2)` |
-| `tdist(η, ν)` | `η·(1 + (η²+1)/(4ν) + (5η⁴+16η²+3)/(96ν²) + (3η⁶+19η⁴+17η²−15)/(384ν³))` | `ν → ∞` | `50, (2, 200)` |
-| `johndraper(η, λ)` | `sign(η)·((\|η\| + 1)^λ − 1) / λ` | `λ = 1` | `1, (−2, 2)` |
+| `boxcox(η, λ)` | `(exp(η)^λ − 1) / λ` | `λ = 0` | `0.01, (−3, 3)` |
+| `tdist(η, ν)` | `η·(1 + (η²+1)/(4ν) + (5η⁴+16η²+3)/(96ν²) + (3η⁶+19η⁴+17η²−15)/(384ν³))` | `ν → ∞` | `80, (3, 100)` |
+| `johndraper(η, λ)` | `sign(η)·((\|η\| + 1)^λ − 1) / λ` | `λ = 1` | `1, (−3, 3)` |
 
-Box-Cox and John-Draper start at their identity, so a fit starts at the
-unshaped model. `ν` has no finite identity: at 50 the t-distribution shape moves
-`η = 1` by 1%, and at the upper bound 200 by 0.25%. Below `ν = 2` a t-distribution
-has no finite variance. Declare the θ yourself for a different start or range.
+The Box-Cox and t-distribution defaults are Pharmpy's. John-Draper starts at
+its identity `λ = 1`, so a fit starts at the unshaped model; Pharmpy starts it
+at 0.01.
 
 Each is `0` at `η = 0`, so the population prediction is unchanged, and each is
 monotone in `η`. Box-Cox skews the distribution (`λ > 0` to the right of a
@@ -67,7 +66,7 @@ Each line names a declared ETA and a shape. With a θ (or any expression) inside
 the parentheses, every read of that ETA in `[individual_parameters]` becomes
 `boxcox(ETA_CL, LAMBDA)`. With **empty** parentheses the shape θ is declared for
 you at the defaults in the table above, named `LAMBDA_<ETA>` for `boxcox` and
-`johndraper` and `NU_<ETA>` for `tdist` — here `NU_ETA_V(50, 2, 200)`. The block
+`johndraper` and `NU_<ETA>` for `tdist` — here `NU_ETA_V(80, 3, 100)`. The block
 is rewritten into the inline form before anything else reads the model, so the
 two spellings give the same model, the same θ layout and the same fit.
 

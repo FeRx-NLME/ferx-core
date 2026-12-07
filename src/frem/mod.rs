@@ -1754,7 +1754,7 @@ mod tests {
             .expect("generated FREM model parses");
         assert!(frem.theta_names.iter().any(|n| n == "LAMBDA_ETA_CL"), "{:?}", frem.theta_names);
         // The shape is read: the same FREM model without the block gives another CL at
-        // ETA_CL = 0.5 with λ = 0.5 (the default λ = 0 is the identity).
+        // ETA_CL = 0.5 (Box-Cox at λ = 0.01 maps 0.5 to 0.50125).
         let unshaped_text = model_text.replace("[eta_shape]", "").replace("ETA_CL ~ boxcox()", "");
         let unshaped = crate::parser::model_parser::parse_model_string(&unshaped_text)
             .expect("the unshaped twin parses");
@@ -1766,11 +1766,7 @@ mod tests {
                 .iter()
                 .map(|n| {
                     let k = frem.theta_names.iter().position(|x| x == n).unwrap();
-                    if n == "LAMBDA_ETA_CL" {
-                        0.5
-                    } else {
-                        frem.default_params.theta[k]
-                    }
+                    frem.default_params.theta[k]
                 })
                 .collect();
             format!("{:?}", (m.pk_param_fn)(&th, &eta, &std::collections::HashMap::new(), 0.0))
@@ -1778,10 +1774,10 @@ mod tests {
         assert_ne!(at(&frem), at(&unshaped), "the FREM model reads ETA_CL unshaped");
 
         // #1721 review r3, row 1: under `fit_init` the auto-declared λ warm-starts from the
-        // fit like every other θ, instead of restarting at its default. Dies under: the
-        // `pin_auto_theta` pass dropped (λ back at 0). Review r4, row A: FREM hands the
+        // fit like every other θ, instead of restarting at its default 0.01. Dies under: the
+        // `pin_auto_theta` pass dropped (λ back at 0.01). Review r4, row A: FREM hands the
         // helper raw lines, so the commented line must pin too. Dies under: the comment not
-        // stripped in `pin_auto_theta` (the commented case falls back to 0).
+        // stripped in `pin_auto_theta` (the commented case falls back to 0.01).
         let fit_init = FremFitInit {
             theta: vec![("TVCL".into(), 0.3), ("LAMBDA_ETA_CL".into(), -0.42)],
             eta_names: vec![],
