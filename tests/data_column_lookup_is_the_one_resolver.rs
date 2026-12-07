@@ -1,0 +1,204 @@
+//! Guard for #3493 (after #3474 and #3476): a name that reads a data column goes
+//! through `crate::columns::column_match`, not a case-insensitive search of a keyed
+//! map.
+//!
+//! Three blocks raced the same way. `[derived]` (#3474), `[output]` (#3476) and
+//! `[data_selection]` (#3493) each looked a name up with
+//! `map.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))`, so with headers `BW` and
+//! `bw` the first hit in `HashMap` order won: a different column per subject, per
+//! run. Such a lookup compiles, runs and passes every fixture whose columns are
+//! spelt apart, which is why it is pinned here instead of left to review. The rule
+//! each fix put in its place: the key spelt as written, else the single key the
+//! name is the all-upper- or all-lower-case spelling of, else refuse.
+//!
+//! The guard is a ratchet over **files**: every file with a closure that
+//! destructures a pair and case-folds its first element
+//! (`|(k, _)| k.eq_ignore_ascii_case(…)`, also `|&(k, v)|` and `*k`) is listed in
+//! [`ALLOWED`] with its exact count and why that search is not a data-column read.
+//! A new one anywhere fails — in an unlisted file, or as one more in a listed one —
+//! and so does one that disappeared, so the list cannot go stale.
+//!
+//! Scope: production code under `src/` — `*_tests.rs` siblings, `tests/` folders,
+//! `test_helpers` files and the bodies of inline `#[cfg(test)] mod … { }` modules are
+//! skipped (the scope of `interaction_for_is_the_one_resolver.rs`). Known gaps: a
+//! case-insensitive lookup not written as a pair closure (`map.keys().find(|k| …)`, a
+//! `position` over a header list such as the reader's `col_idx_ci`) is invisible to
+//! it, and a granularity of one file lets a new search trade places with a deleted
+//! one. The guard stops the shape that raced from coming back; it does not prove
+//! the crate free of case folding.
+//!
+//! Not feature-gated: runs in the base `--features ci` job.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// `(repo-relative path, count, why these searches are not a data-column read)`.
+/// Written from the repo root, not `src/`: `slow_test_path_filter.rs` reads every
+/// path literal under `tests/` as a repo-relative input.
+const ALLOWED: &[(&str, usize, &str)] = &[
+    (
+        "src/api/output_columns.rs",
+        2,
+        "the `[output]` echo of #3476, the same defect: removed by its fix, after which \
+         this entry goes (whichever of the two PRs lands second drops it)",
+    ),
+    (
+        "src/frem/mod.rs",
+        3,
+        "theta names of a prior fit (`FremFitInit::theta`, a `Vec`): deterministic, but the \
+         first of two names that differ only in case wins, and the parser does not refuse \
+         such a pair. Not a data column; on the follow-up epic of #3493",
+    ),
+    (
+        "src/parser/model_parser.rs",
+        1,
+        "the `[data]` duplicate-target check: an existence test (`any`), not a read",
+    ),
+];
+
+fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("readable directory") {
+        let path = entry.expect("readable dir entry").path();
+        if path.is_dir() {
+            if path.file_name().and_then(|n| n.to_str()) != Some("tests") {
+                rust_sources(&path, out);
+            }
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.ends_with("_tests.rs") && !name.contains("test_helpers") {
+                out.push(path);
+            }
+        }
+    }
+}
+
+/// The production part of a source file: every line outside an inline
+/// `#[cfg(test)] mod name { … }` body, which is blanked (so line numbers still match the
+/// file). Same rules, and the same per-character brace-counting gap, as the copy in
+/// `interaction_for_is_the_one_resolver.rs`.
+fn production_part(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut prev_is_cfg_test = false;
+    let mut depth: i64 = 0;
+    for line in src.split_inclusive('\n') {
+        let t = line.trim();
+        let opens = prev_is_cfg_test && depth == 0 && t.contains("mod ") && t.ends_with('{');
+        if depth > 0 || opens {
+            depth += line.matches('{').count() as i64 - line.matches('}').count() as i64;
+            out.push('\n');
+            prev_is_cfg_test = false;
+            continue;
+        }
+        if !t.starts_with("#[path") {
+            prev_is_cfg_test = t == "#[cfg(test)]";
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Every pair closure that case-folds its first element, as `(line number, line)`.
+/// Scans the whole text, so a closure rustfmt split over lines is still found.
+/// Whole-line `//` comments are blanked first.
+fn pair_folds(src: &str) -> Vec<(usize, String)> {
+    let re = regex::Regex::new(
+        r"\|\s*&?\(\s*&?([A-Za-z_][A-Za-z0-9_]*)\s*,[^)|]*\)\s*\|\s*\{?\s*\*?([A-Za-z_][A-Za-z0-9_]*)\s*\.eq_ignore_ascii_case\(",
+    )
+    .expect("valid regex");
+    let code: String = src
+        .split_inclusive('\n')
+        .map(|line| if line.trim_start().starts_with("//") { "\n" } else { line })
+        .collect();
+    let lines: Vec<&str> = code.lines().collect();
+    re.captures_iter(&code)
+        .filter(|c| c[1] == c[2])
+        .map(|c| {
+            let at = c.get(0).expect("whole match").start();
+            let n = code[..at].matches('\n').count();
+            (n + 1, lines[n].trim().to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn the_classifier_sees_pair_folds_and_skips_the_rest() {
+    // The scanner's own fixture, so a scanner that stopped matching anything cannot pass
+    // the guard below by matching the allow-list's counts by accident.
+    let src = "fn a(m: &M, c: &str) { m.iter().find(|(k, _)| k.eq_ignore_ascii_case(c)); }\n\
+               fn b(m: &M, c: &str) { m.iter().any(|&(k, v)| *k.eq_ignore_ascii_case(c)); }\n\
+               fn c(m: &M, c: &str) { m.keys().find(|k| k.eq_ignore_ascii_case(c)); }\n\
+               fn d(m: &M, c: &str) { m.iter().find(|(k, v)| v.eq_ignore_ascii_case(c)); }\n\
+               // m.iter().find(|(k, _)| k.eq_ignore_ascii_case(c))\n\
+               #[cfg(test)]\nmod tests {\n  fn g(m: &M) { m.iter().find(|(k, _)| k.eq_ignore_ascii_case(\"x\")); }\n}\n\
+               fn e(m: &M, c: &str) {\n    m.iter()\n        .position(|(name, _)| {\n            name.eq_ignore_ascii_case(c)\n        });\n}\n";
+    let lines: Vec<usize> = pair_folds(&production_part(src)).into_iter().map(|(n, _)| n).collect();
+    // 1 and 2: the two closure spellings; 3 (`keys()`, no pair) and 4 (folds the
+    // second element) are out of shape; 5 is a comment; 8 is in a test module; 12: a
+    // rustfmt-split closure after the test module.
+    assert_eq!(lines, vec![1, 2, 12], "pair folds on lines 1, 2 and 12 only");
+}
+
+#[test]
+fn the_allow_list_names_each_file_once() {
+    let mut seen = std::collections::BTreeSet::new();
+    for (path, count, why) in ALLOWED {
+        assert!(seen.insert(*path), "{path} is listed twice");
+        assert!(*count > 0, "{path} is listed with no searches; delete the entry");
+        assert!(!why.trim().is_empty(), "{path} is listed without a reason");
+    }
+}
+
+#[test]
+fn case_folded_pair_searches_stay_on_the_allow_list() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut sources = Vec::new();
+    rust_sources(&root.join("src"), &mut sources);
+    assert!(sources.len() > 50, "found only {} sources under src/", sources.len());
+
+    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for path in &sources {
+        let src = std::fs::read_to_string(path).expect("source file is valid UTF-8");
+        let rel = path
+            .strip_prefix(&root)
+            .expect("source under the repo root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (n, line) in pair_folds(&production_part(&src)) {
+            found.entry(rel.clone()).or_default().push(format!("{rel}:{n}: {line}"));
+        }
+    }
+
+    let allowed: BTreeMap<&str, usize> = ALLOWED.iter().map(|(p, n, _)| (*p, *n)).collect();
+    let mut problems = Vec::new();
+    for (rel, hits) in &found {
+        match allowed.get(rel.as_str()) {
+            None => problems.push(format!(
+                "{rel} is not on the allow-list but case-folds a pair key {} time(s):\n  {}",
+                hits.len(),
+                hits.join("\n  ")
+            )),
+            Some(&n) if n != hits.len() => problems.push(format!(
+                "{rel} case-folds a pair key {} time(s), the allow-list says {n}:\n  {}",
+                hits.len(),
+                hits.join("\n  ")
+            )),
+            Some(_) => {}
+        }
+    }
+    for rel in allowed.keys() {
+        if !found.contains_key(*rel) {
+            problems.push(format!(
+                "{rel} is on the allow-list but no longer case-folds a pair key; delete its entry"
+            ));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "a case-insensitive search of a keyed map takes the first hit, so with keys `BW` \
+         and `bw` it reads whichever comes first — in a `HashMap`, a different one per run \
+         (#3474, #3476, #3493). Resolve a data-column read through \
+         `crate::columns::column_match`; if the search is not a data-column read, update \
+         its count in `ALLOWED` with the reason:\n{}",
+        problems.join("\n")
+    );
+}

@@ -5605,11 +5605,13 @@ fn an_ambiguous_filter_column_is_refused_naming_the_key_and_both_headers() {
 }
 
 /// T5: the `[covariates]` declaration does not decide which twin a filter reads.
-/// R4 shape: declared `bw`, `ignore = BW >= 30` reads `BW` (20, keeps all), where
-/// the case-insensitive dedup of the read set used to read `bw`. R5 shape:
-/// declared `BW`, `ignore = bw >= 30` reads `bw` (40, drops all). Mutations:
-/// resolve against the declared names instead of the headers; keep the
-/// case-insensitive read-set dedup.
+/// `BW = 20`, `bw = 40`, and each clause fires only on the column it names, so a
+/// read of the twin or of no column at all keeps every subject. R4 shape:
+/// declared `bw`, `ignore = BW < 30` reads `BW` and drops all, where the
+/// case-insensitive dedup of the read set used to read `bw`. R5 shape: declared
+/// `BW`, `ignore = bw >= 30` reads `bw` and drops all. Mutations: resolve against
+/// the declared names instead of the headers; keep the case-insensitive read-set
+/// dedup.
 #[test]
 fn the_covariates_declaration_does_not_choose_the_twin_a_filter_reads() {
     let f = case_twin_csv(16, "BW,bw", "20,40");
@@ -5631,12 +5633,13 @@ fn the_covariates_declaration_does_not_choose_the_twin_a_filter_reads() {
         .map(|(pop, _)| pop.subjects.len())
         .unwrap_or_else(|e| panic!("{declared} / {clause}: {e}"))
     };
-    assert_eq!(read("bw", "BW >= 30"), 16, "declared `bw`, filter `BW` reads `BW`");
+    assert_eq!(read("bw", "BW < 30"), 0, "declared `bw`, filter `BW` reads `BW`");
     assert_eq!(read("BW", "bw >= 30"), 0, "declared `BW`, filter `bw` reads `bw`");
     // The explicit-list path the same way (an empty list used to read `bw`).
-    let pop = read_nonmem_csv_filtered(f.path(), Some(&[]), None, &ignoring("BW >= 30")).unwrap();
-    assert_eq!(pop.subjects.len(), 16, "an empty list, filter `BW` reads `BW`");
-    assert!(pop.covariate_names.iter().any(|c| c == "BW"), "{:?}", pop.covariate_names);
+    let pop = read_nonmem_csv_filtered(f.path(), Some(&[]), None, &ignoring("BW < 30")).unwrap();
+    assert!(pop.subjects.is_empty(), "an empty list, filter `BW` reads `BW`");
+    let pop = read_nonmem_csv_filtered(f.path(), Some(&[]), None, &ignoring("TIME > 99")).unwrap();
+    assert!(pop.covariate_names.is_empty(), "control: the list adds nothing by itself");
 }
 
 /// T6: a mixed-case read matching no header is absent, and the warning names it
