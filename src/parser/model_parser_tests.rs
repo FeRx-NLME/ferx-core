@@ -38254,3 +38254,75 @@ fn compartments_read_is_never_shadowed_by_a_cmt_spelt_name() {
         }
     }
 }
+
+/// #3465 (#3473 review row 1): a `[derived]` read of `__cmt_<i>` is always compartment
+/// `i`, so an ODE state, individual parameter, theta or eta in the `__cmt_` prefix (any
+/// case) is refused where it is defined: it would mean one thing there and another in
+/// `[derived]`. Each refusal has its own opening and noun, never the `[derived]` arm's
+/// code; a name with the prefix not leading parses. Mutations: delete the state check
+/// (state rows); delete the parameter check (parameter rows); drop `theta_names` /
+/// `eta_names` from its chain (that row); `contains` in `cmt_prefix_suffix` (negatives).
+#[test]
+fn state_and_parameter_names_in_the_cmt_prefix_are_refused() {
+    let ode = |state: &str, extra: &str| {
+        format!(
+            "
+[parameters]
+  theta TVCL(5.0, 0.0, 1e15)
+  theta TVV(50.0, 0.0, 1e15)
+{extra}  omega ETA_CL ~ 0.09
+  sigma PROP ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  ode(states=[{state}])
+
+[odes]
+  d/dt({state}) = -(CL/V) * {state}
+
+[scaling]
+  y = {state} / V
+
+[error_model]
+  DV ~ proportional(PROP)
+"
+        )
+    };
+    let text = |what: &str, name: &str, noun: &str| {
+        format!(
+            "{what} `{name}` uses the `__cmt_` prefix (matched in any case), which is reserved \
+             for compartment reads: `compartments[i]` is read as `__cmt_<i>`. Rename the {noun}."
+        )
+    };
+    let refused = |src: String, want: String| {
+        let Err(msg) = parse_full_model(&src) else { panic!("parsed: {want}") };
+        assert!(msg.contains(&want), "want {want}\n got {msg}");
+        for other in ["E_DERIVED_NAME_CONFLICT", "column", "#486"] {
+            assert!(!msg.contains(other), "`{other}` in {msg}");
+        }
+    };
+    for state in ["__cmt_0", "__CMT_5", "__Cmt_x"] {
+        refused(ode(state, ""), text("ODE state", state, "state"));
+    }
+    for (name, line) in [("__cmt_1", "  __cmt_1 = CL * 100"), ("__CMT_x", "  __CMT_x = CL")] {
+        let src = minimal_model_with_derived("  Y = IPRED")
+            .replace("[structural_model]", &format!("{line}\n\n[structural_model]"));
+        refused(src, text("parameter name", name, "parameter"));
+    }
+    refused(
+        ode("central", "  theta __Cmt_1(1.0, 0.0, 10.0)\n"),
+        text("parameter name", "__Cmt_1", "parameter"),
+    );
+    refused(
+        ode("central", "  omega __cmt_2 ~ 0.04\n"),
+        text("parameter name", "__cmt_2", "parameter"),
+    );
+    // The prefix not leading: every site parses.
+    parse_full_model(&ode("A__cmt_0", "  theta A__cmt_1(1.0, 0.0, 10.0)\n")).expect("state, theta");
+    let src = minimal_model_with_derived("  Y = IPRED")
+        .replace("[structural_model]", "  cmt_1 = CL\n\n[structural_model]");
+    parse_full_model(&src).expect("parameter");
+}

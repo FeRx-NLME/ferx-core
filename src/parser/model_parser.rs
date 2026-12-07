@@ -4809,6 +4809,15 @@ pub fn parse_full_model_with(
              reserves for {reserved_for} (#486). Rename it."
         ));
     }
+    // #3465: a `[derived]` read of `__cmt_<i>` is always compartment `i`.
+    if let Some(msg) = all_assigned
+        .iter()
+        .chain(theta_names.iter())
+        .chain(eta_names.iter())
+        .find_map(|n| cmt_prefix_refusal("parameter name", n, "parameter"))
+    {
+        return Err(msg);
+    }
     // #486 slot headroom: each synthetic readout param consumes a PK slot. A model
     // that previously parsed via the FD fallback (where a direct θ/η in the readout
     // took no slot) must not start failing the fixed PK-slot layout now. If
@@ -4872,6 +4881,12 @@ pub fn parse_full_model_with(
     let (pk_model, mut pk_param_map, mut ode_spec, diffusion_decls) = if is_ode {
         #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
         let (mut state_names, obs_cmt_name) = parse_ode_structural(struct_lines)?;
+        // #3465: a `[derived]` read of `__cmt_<i>` is always compartment `i`.
+        if let Some(msg) =
+            state_names.iter().find_map(|s| cmt_prefix_refusal("ODE state", s, "state"))
+        {
+            return Err(msg);
+        }
         // Owned copy of the [odes] derivative lines so joint PK-TTE can append a
         // cumulative-hazard accumulator without mutating the shared block map.
         #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
@@ -7509,6 +7524,19 @@ pub(crate) fn cmt_prefix_suffix(name: &str) -> Option<&str> {
     name.get(6..).filter(|_| name[..6].eq_ignore_ascii_case("__cmt_"))
 }
 
+/// The refusal of a user name in the `__cmt_` prefix (`cmt_prefix_suffix`), `None` for
+/// any other name: `what` is the opening (`[derived] name`, `[odes] state`, `parameter
+/// name`), `noun` what to rename. A `[derived]` read of `__cmt_<i>` is always
+/// compartment `i` (#3465), so a column, state or parameter of that name would mean
+/// one thing where it is defined and another in `[derived]`.
+fn cmt_prefix_refusal(what: &str, name: &str, noun: &str) -> Option<String> {
+    cmt_prefix_suffix(name)?;
+    Some(format!(
+        "{what} `{name}` uses the `__cmt_` prefix (matched in any case), which is reserved \
+         for compartment reads: `compartments[i]` is read as `__cmt_<i>`. Rename the {noun}."
+    ))
+}
+
 /// Built-in sdtab column names that [derived] names must not clash with.
 const DERIVED_BUILTIN_NAMES: &[&str] = &[
     "ID", "TIME", "DV", "PRED", "IPRED", "CWRES", "IWRES", "NPDE", "NPD", "EPRED", "PWRES",
@@ -8306,12 +8334,8 @@ fn parse_derived_block(
         // ── Name conflict checks ──────────────────────────────────────────────
         // First: every read of `__cmt_<i>` is a compartment read (#3462, #3465), so
         // a column in that prefix could never be read back by name.
-        if cmt_prefix_suffix(&name).is_some() {
-            return Err(format!(
-                "[derived] name `{name}` uses the `__cmt_` prefix (matched in any case), which \
-                 is reserved for compartment reads: `compartments[i]` is read as `__cmt_<i>`. \
-                 Rename the column. (E_DERIVED_NAME_CONFLICT)"
-            ));
+        if let Some(msg) = cmt_prefix_refusal("[derived] name", &name, "column") {
+            return Err(format!("{msg} (E_DERIVED_NAME_CONFLICT)"));
         }
         if DERIVED_BUILTIN_NAMES.iter().any(|b| b.eq_ignore_ascii_case(&name))
             || eta_names.iter().any(|e| e.eq_ignore_ascii_case(&name))
