@@ -2694,9 +2694,10 @@ mod tests {
 
     /// A switch affine in the clock over data, of one sign over the span, records no jumps and
     /// no forced steps there: they are its right-hand side's and step's. One that crosses in the
-    /// span, or that a state or an η reaches, or that is not affine in the clock, or over a span
-    /// an η moves, records them although it has one sign at both ends. Dies when any of these is skipped (a jump that
-    /// could be needed is missing), and when the first one is recorded in full.
+    /// span, that a state or an η reaches, that is not affine in the clock, or whose span an η
+    /// moves, records them although it has one sign at both ends. Dies when any of these is
+    /// skipped (a jump that could be needed is missing), and when the first one is recorded in
+    /// full.
     #[test]
     fn a_clock_switch_of_one_sign_over_the_span_records_no_jumps_or_forced_steps() {
         let k = |c: f64| Tr::from_f64(c);
