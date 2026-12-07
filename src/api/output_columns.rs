@@ -210,7 +210,9 @@ pub(crate) fn compute_extra_output_columns(
         population.subjects.len(),
         "`values` must hold the same subjects as `population` (#3456)"
     );
-    for (si, sr) in subjects.iter_mut().enumerate() {
+    let per_subject = |si: usize| -> (Vec<f64>, Vec<(String, Vec<f64>)>) {
+        let sr = &subjects[si];
+        let mut cols: Vec<(String, Vec<f64>)> = Vec::new();
         // `MIXNUM` is 1-based; `mixest` is the 0-based fitted class.
         let mix_class: Option<usize> = mixest.and_then(|m| m.get(si)).map(|&c| c + 1);
         let _mix_guard = mix_class.map(crate::parser::model_parser::MixtureClassGuard::enter);
@@ -334,10 +336,6 @@ pub(crate) fn compute_extra_output_columns(
             per_obs_tad.push(tad_j);
         }
 
-        // Store per-obs TAD (with individual lagtime) so output.rs can use it
-        // for the mandatory TAD column without re-evaluating PK parameters.
-        sr.per_obs_tad = per_obs_tad.clone();
-
         // Compartment states and names for [derived] expressions.
         // Empty slices are used for observations where states are not available
         // (IOV subjects, analytical TV-covariate subjects — see W_DERIVED_CMT_* warnings).
@@ -426,7 +424,7 @@ pub(crate) fn compute_extra_output_columns(
                     .unwrap_or(f64::NAN);
                 col_vals.push(v);
             }
-            sr.extra_columns.push((col_name.clone(), col_vals));
+            cols.push((col_name.clone(), col_vals));
         }
 
         // `[output] MIXNUM` on a `[mixture]` model (#2784): the subject's class, a
@@ -437,7 +435,7 @@ pub(crate) fn compute_extra_output_columns(
         // simulated-class `MIXNUM` column beside it.
         if model.output_columns.iter().any(|c| is_mixture_class_column(model, c)) {
             let class = subject.simulated_mixnum.or(mix_class).map_or(f64::NAN, |k| k as f64);
-            sr.extra_columns.push((MIXNUM_COLUMN.to_string(), vec![class; n_obs]));
+            cols.push((MIXNUM_COLUMN.to_string(), vec![class; n_obs]));
         }
 
         // [derived] columns, evaluated in declaration order.
@@ -1165,7 +1163,19 @@ pub(crate) fn compute_extra_output_columns(
             // Store full per-row vector so subsequent derived columns can
             // look up the correct value at each observation row index j.
             prev_derived_vecs.insert(spec.name.clone(), col_vals.clone());
-            sr.extra_columns.push((spec.name.clone(), col_vals));
+            cols.push((spec.name.clone(), col_vals));
         }
+        // Per-obs TAD (with individual lagtime) goes back with the columns so output.rs
+        // can use it for the mandatory TAD column without re-evaluating PK parameters.
+        (per_obs_tad, cols)
+    };
+    // One subject per task (#3458): each reads only its own `SubjectResult` and the
+    // shared inputs, and the mixture class guard is entered inside the task, on the
+    // thread that evaluates. Results are written back in subject order.
+    let per_subject_cols =
+        crate::pool::install_on_engine_pool(|| crate::par::map(subjects.len(), per_subject));
+    for (sr, (per_obs_tad, cols)) in subjects.iter_mut().zip(per_subject_cols) {
+        sr.per_obs_tad = per_obs_tad;
+        sr.extra_columns.extend(cols);
     }
 }

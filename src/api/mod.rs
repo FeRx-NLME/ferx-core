@@ -534,6 +534,10 @@ mod multi_start_tests;
 #[path = "tests/tests_mixture_postfit.rs"]
 mod tests_mixture_postfit;
 
+#[cfg(test)]
+#[path = "tests/derived_lookup_parallel_tests.rs"]
+mod derived_lookup_parallel_tests;
+
 // #2163: each simulated subject runs under a class drawn from the mixing probabilities.
 #[cfg(test)]
 #[path = "tests/tests_mixture_simulate.rs"]

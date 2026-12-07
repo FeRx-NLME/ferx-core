@@ -7493,16 +7493,15 @@ pub fn parse_full_model_with(
 
 /// Maximum `compartments[N]` index accepted at parse time.
 ///
-/// `build_derived_vars` pre-seeds sentinel NaN entries for `__cmt_0` through
-/// `__cmt_{MAX_CMT_INDEX}` (i.e. `MAX_CMT_INDEX + 1` entries total).  Any
-/// index > MAX_CMT_INDEX is rejected at parse time so `eval_expression`'s
-/// `.unwrap_or(0.0)` fallback can never silently return 0.0 for an
-/// out-of-range access.  Both constants are derived from this single value so
+/// `derived_lookup` reads `__cmt_0` through `__cmt_{MAX_CMT_INDEX}` with no state
+/// as NaN.  Any index > MAX_CMT_INDEX is rejected at parse time so the lookup's
+/// 0.0 fallback for an unknown name can never silently stand in for an
+/// out-of-range access.  Both bounds are derived from this single value so
 /// they cannot drift apart.
 pub const MAX_CMT_INDEX: usize = 255;
 
 /// The index `i` of a `[derived]` name that is exactly what `compartments[i]` lowers
-/// to (`__cmt_{i}`, `i ≤ MAX_CMT_INDEX`): the keys `build_derived_vars` seeds. Any
+/// to (`__cmt_{i}`, `i ≤ MAX_CMT_INDEX`): the reads `derived_lookup` resolves. Any
 /// other name, `__cmt_03`, `__cmt_300` or `__cmt_x` typed by hand included, is `None`
 /// and so an ordinary read, refused when nothing resolves it (#3462). The round trip
 /// is the canonical-digits check: it rejects a leading zero (and the `+` that
@@ -7524,9 +7523,9 @@ pub const DERIVED_BUILTIN_NAMES: &[&str] = &[
 ];
 
 /// The built-in variables a `[derived]` expression reads, each bound in
-/// `build_derived_vars` under this (UPPER) spelling and its lower-case one. Names
-/// that resolve to `Variable` (not Theta/Eta) at parse time; looked up in the vars
-/// map at closure-call time.
+/// `derived_lookup` under this (UPPER) spelling and its lower-case one. Names
+/// that resolve to `Variable` (not Theta/Eta) at parse time; looked up at
+/// closure-call time.
 pub const DERIVED_BUILTIN_VARS: &[&str] =
     &["IPRED", "PRED", "DV", "TIME", "TAFD", "TAD", "CMT", "MACHEPS"];
 
@@ -7638,7 +7637,7 @@ pub fn parse_derived_cond(
 }
 
 /// Record a name node of a `[derived]` expression in `reads`. Every such name is
-/// looked up in `build_derived_vars`' map at evaluation time, where a covariate
+/// looked up by `derived_lookup` at evaluation time, where a covariate
 /// overrides an individual parameter or compartment of the same name, so it is a
 /// read of the data column it names whenever one exists (#2599). `compartments[i]`
 /// (`__cmt_i`, see `derived_cmt_index`) never names a column; a hand-written
@@ -7652,20 +7651,38 @@ pub fn note_derived_reads(e: &Expression, reads: &mut Vec<String>) {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Test-only (#3458): on this thread, `[derived]` closures evaluate through the
+    /// pre-#3458 per-call map (`tests::reference_derived_vars`), the oracle the
+    /// end-to-end bit-identity test compares the production path against.
+    pub static DERIVED_REFERENCE_MAP: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Test-only (#3458 review, finding 1): `[derived]` evaluations that took the reference
+/// path, so the bit-identity test can show its reference ran on the map. Only that test
+/// sets `DERIVED_REFERENCE_MAP`, so no other test moves the count.
+#[cfg(any(test, feature = "test-support"))]
+pub static DERIVED_REFERENCE_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Build a DerivedEvalFn closure from a parsed Expression.
-/// At evaluation time the closure assembles a `vars` map from the DerivedContext
-/// fields and calls the AST-walking `eval_expression`.
-pub fn build_derived_eval_fn(expr: Expression) -> DerivedEvalFn {
+/// At evaluation time the closure walks the AST, resolving each name straight from
+/// the DerivedContext through `derived_lookup` (no per-call map, #3458).
+fn build_derived_eval_fn(expr: Expression) -> DerivedEvalFn {
     let expr = std::sync::Arc::new(expr);
     Box::new(move |ctx: &DerivedContext<'_>| {
-        let vars = build_derived_vars(ctx);
+        #[cfg(any(test, feature = "test-support"))]
+        if DERIVED_REFERENCE_MAP.with(std::cell::Cell::get) {
+            DERIVED_REFERENCE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return tests::reference_derived_eval(&expr, ctx);
+        }
         // A bare `TIME` parses to `Expression::Time`, resolved from the model-time
         // thread-local; set it to this row's event time so `[derived]` columns
         // honour the `TIME` built-in instead of reading the 0.0 default (#610).
         let _time_guard = ModelTimeGuard::enter(ctx.time);
-        // Covariates become Variable nodes (fallback_covariate=false at parse time),
-        // so pass an empty covariates map and rely on vars for all name resolution.
-        eval_expression(&expr, ctx.theta, ctx.eta, &HashMap::new(), &vars, &[])
+        eval_expr(&expr, ctx.theta, ctx.eta, &DerivedEnv(ctx), &[])
     })
 }
 
@@ -7673,107 +7690,122 @@ pub fn build_derived_eval_fn(expr: Expression) -> DerivedEvalFn {
 pub fn build_derived_filter_fn(cond: Condition) -> DerivedFilterFn {
     let cond = std::sync::Arc::new(cond);
     Box::new(move |ctx: &DerivedContext<'_>| {
-        let vars = build_derived_vars(ctx);
+        #[cfg(any(test, feature = "test-support"))]
+        if DERIVED_REFERENCE_MAP.with(std::cell::Cell::get) {
+            DERIVED_REFERENCE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return tests::reference_derived_filter(&cond, ctx);
+        }
         // Match `build_derived_eval_fn`: a `TIME`-keyed filter sees this row's
         // event time, not the 0.0 default (#610).
         let _time_guard = ModelTimeGuard::enter(ctx.time);
-        eval_condition(&cond, ctx.theta, ctx.eta, &HashMap::new(), &vars, &[])
+        eval_cond(&cond, ctx.theta, ctx.eta, &DerivedEnv(ctx), &[])
     })
 }
 
-/// Build the variable map for derived-expression and derived-filter evaluation.
-///
-/// Keys for covariates, individual parameters, and prior derived columns are
-/// inserted with their original case **and** both an uppercase and a lowercase
-/// alias, so that an all-lowercase `wt` or all-uppercase `WT` expression resolves
-/// regardless of the dataset header's case. (A header such as `WT` has an
-/// uppercase form identical to itself, so the lowercase alias is what makes a
-/// lowercase `wt` reference resolve.)
-/// Built-in variables (TIME, TAFD, TAD, CMT, IPRED, PRED, DV) are inserted in
-/// both uppercase and lowercase for the same reason.
 /// Whether a `[derived]` read of `read` resolves to the value stored under `key`
 /// (a data column, individual parameter, compartment or earlier `[derived]`
-/// column): `build_derived_vars` stores each such key verbatim, uppercased and
-/// lowercased, and evaluation looks the read up verbatim. So `Wt` reads neither
-/// `wT` nor `WT` — only those three spellings of the key resolve (#2599).
+/// column): the read must equal the key verbatim, uppercased or lowercased. So
+/// `Wt` reads neither `wT` nor `WT` — only those three spellings of the key
+/// resolve (#2599). The one rule for evaluation (`derived_lookup`) and the parse-
+/// and read-time checks alike.
 pub fn derived_read_resolves(key: &str, read: &str) -> bool {
-    read == key || read == key.to_uppercase() || read == key.to_lowercase()
+    if !key.is_ascii() {
+        // `str::to_lowercase` has context rules (a final sigma) with no byte-wise
+        // equivalent, so a non-ASCII key keeps the allocating comparison.
+        return read == key || read == key.to_uppercase() || read == key.to_lowercase();
+    }
+    // An ASCII key's case maps are byte-wise, so compare without allocating (#3458).
+    let (r, k) = (read.as_bytes(), key.as_bytes());
+    r.len() == k.len()
+        && (r == k
+            || r.iter().zip(k).all(|(a, b)| *a == b.to_ascii_uppercase())
+            || r.iter().zip(k).all(|(a, b)| *a == b.to_ascii_lowercase()))
 }
 
-pub fn build_derived_vars(ctx: &DerivedContext<'_>) -> HashMap<String, f64> {
-    let mut vars: HashMap<String, f64> = HashMap::new();
+/// Name resolution for `[derived]` expressions and filters: every name reads
+/// straight from the context through `derived_lookup`; an unknown name reads 0.0.
+struct DerivedEnv<'c, 'a>(&'c DerivedContext<'a>);
 
-    // Index-based compartment keys.
-    // Pre-seed indices 0..=MAX_CMT_INDEX with NaN so that:
-    //   a) valid indices with empty compartment_states (IOV, analytical TV-covariate,
-    //      analytical reset subjects) evaluate to NaN rather than 0.0, and
-    //   b) out-of-range accesses (e.g. compartments[5] on a 1-cpt model) also
-    //      produce NaN — 0.0 would silently look like an empty compartment.
-    // Actual values then overwrite the NaN sentinels for valid indices.
-    // MAX_CMT_INDEX is chosen to cover all practical PK/PBPK models
-    // (largest published PBPK has ~30 compartments; 256 leaves generous headroom).
-    // Any access compartments[i] for i > MAX_CMT_INDEX is rejected at parse time;
-    // indices 0..=MAX_CMT_INDEX that are beyond the model's actual n_states return
-    // NaN via this sentinel. Without the sentinel the HashMap miss returns 0.0,
-    // which silently looks like an empty compartment.
-    // MAX_CMT_INDEX is defined at module scope; the sentinel covers 0..=MAX_CMT_INDEX.
-    for i in 0..=MAX_CMT_INDEX {
-        vars.insert(format!("__cmt_{i}"), f64::NAN);
-    }
-    for (i, &v) in ctx.compartments.iter().enumerate() {
-        vars.insert(format!("__cmt_{i}"), v); // overwrite sentinel with actual
-    }
-
-    // Insert each name with original case AND uppercase + lowercase aliases so
-    // that case mismatches (e.g. `wt` vs. header `WT`, or `WT` vs. header `wt`)
-    // resolve correctly. `eval_expression` looks names up verbatim, so every
-    // case the user might type must be present as a key.
-    let mut insert_ci = |k: &str, v: f64| {
-        vars.insert(k.to_string(), v);
-        let up = k.to_uppercase();
-        if up != k {
-            vars.insert(up, v);
+impl EvalEnv for DerivedEnv<'_, '_> {
+    #[inline]
+    fn resolve(&self, expr: &Expression) -> f64 {
+        match expr {
+            // Covariates parse to `Variable` here (`fallback_covariate = false`).
+            Expression::Variable(name) => derived_lookup(self.0, name).unwrap_or(0.0),
+            Expression::Covariate(_) => 0.0,
+            _ => {
+                debug_assert!(false, "indexed expression reached a [derived] closure");
+                0.0
+            }
         }
-        let lo = k.to_lowercase();
-        if lo != k {
-            vars.insert(lo, v);
+    }
+}
+
+/// The value of the **last** key of `source`, in its iteration order, that `read`
+/// resolves. Two keys of one map can both resolve a read (`WT` and `wt`); the last
+/// one in iteration order is the one the per-call map this replaced kept (#3458),
+/// so neither a first match nor `source.get(read)` may stand in for this scan.
+fn derived_last_match(source: &HashMap<String, f64>, read: &str) -> Option<f64> {
+    let mut hit = None;
+    for (k, &v) in source {
+        if derived_read_resolves(k, read) {
+            hit = Some(v);
         }
-    };
+    }
+    hit
+}
 
-    // Named compartment access — lowest priority among `insert_ci` inserts.
-    // Pre-insert NaN so unavailable states surface as NaN in [derived];
-    // individual params, covariates, and built-ins below overwrite any clash.
-    for name in ctx.compartment_names.iter() {
-        insert_ci(name, f64::NAN);
+/// The value a `[derived]` read resolves to in `ctx`, or `None` for an unknown name.
+///
+/// Sources, highest precedence first: the built-ins (`DERIVED_BUILTIN_VARS`, in
+/// UPPER or lower case only), earlier `[derived]` columns, covariates, individual
+/// parameters, compartment names, then `compartments[i]` (parsed to `__cmt_<i>`).
+/// Names match by `derived_read_resolves`. A compartment name or index with no
+/// state at this point (IOV, analytical TV-covariate and reset subjects, a grid point
+/// that carries no states, or an index past the model's states) reads `NaN`, never
+/// 0.0, which would look like an empty compartment. `compartments[i]` above
+/// `MAX_CMT_INDEX` is refused at parse time.
+fn derived_lookup(ctx: &DerivedContext<'_>, read: &str) -> Option<f64> {
+    // `MACHEPS` in any case, ahead of every source, as `MapEnv` resolves it.
+    if read.eq_ignore_ascii_case("MACHEPS") {
+        return Some(f64::EPSILON);
     }
-    for (name, &v) in ctx.compartment_names.iter().zip(ctx.compartments.iter()) {
-        insert_ci(name, v); // overwrite sentinel with actual value
-    }
-
-    for (k, &v) in ctx.indiv_params.iter() {
-        insert_ci(k, v);
-    }
-    for (k, &v) in ctx.covariates.iter() {
-        insert_ci(k, v);
-    }
-    for (k, &v) in ctx.prev_derived.iter() {
-        insert_ci(k, v);
-    }
-    // Built-in names: uppercase (canonical) + lowercase alias.
-    for &(name, val) in &[
-        ("IPRED", ctx.ipred),
-        ("PRED", ctx.pred),
-        ("DV", ctx.dv),
-        ("TIME", ctx.time),
-        ("TAFD", ctx.tafd),
-        ("TAD", ctx.tad),
-        ("CMT", ctx.cmt),
-        ("MACHEPS", f64::EPSILON),
+    for (upper, lower, val) in [
+        ("IPRED", "ipred", ctx.ipred),
+        ("PRED", "pred", ctx.pred),
+        ("DV", "dv", ctx.dv),
+        ("TIME", "time", ctx.time),
+        ("TAFD", "tafd", ctx.tafd),
+        ("TAD", "tad", ctx.tad),
+        ("CMT", "cmt", ctx.cmt),
     ] {
-        vars.insert(name.to_string(), val);
-        vars.insert(name.to_lowercase(), val);
+        if read == upper || read == lower {
+            return Some(val);
+        }
     }
-    vars
+    let named = derived_last_match(ctx.prev_derived, read)
+        .or_else(|| derived_last_match(ctx.covariates, read))
+        .or_else(|| derived_last_match(ctx.indiv_params, read));
+    if named.is_some() {
+        return named;
+    }
+    // The last name with a state gives the value; a name with none gives NaN.
+    let mut compartment = None;
+    for (j, name) in ctx.compartment_names.iter().enumerate() {
+        if derived_read_resolves(name, read) {
+            match ctx.compartments.get(j) {
+                Some(&v) => compartment = Some(v),
+                None => compartment = compartment.or(Some(f64::NAN)),
+            }
+        }
+    }
+    if compartment.is_some() {
+        return compartment;
+    }
+    // `__cmt_<i>` exactly as `compartments[i]` emits it; any other `__cmt_` spelling is
+    // refused before a fit runs (#3462) and resolves to nothing here.
+    let i = derived_cmt_index(read)?;
+    Some(ctx.compartments.get(i).copied().unwrap_or(f64::NAN))
 }
 
 /// Returns true if the expression subtree references the `DV` variable.
@@ -8521,8 +8553,8 @@ pub fn parse_derived_block(
             ));
         }
 
-        // Resolved without the data: matched with the spellings `build_derived_vars`
-        // stores (verbatim, UPPER, lower for a name; UPPER and lower for a built-in),
+        // Resolved without the data: matched with the spellings `derived_lookup`
+        // accepts (verbatim, UPPER, lower for a name; UPPER and lower for a built-in),
         // not case-insensitively, since `Ipred` would read 0 (#3445).
         for r in &reads {
             let resolved = indiv_param_names
@@ -8536,7 +8568,7 @@ pub fn parse_derived_block(
             }
         }
         // A built-in or an earlier derived column shadows a covariate of the same
-        // name in `build_derived_vars`, so it is not a read of the data.
+        // name in `derived_lookup`, so it is not a read of the data.
         reads.retain(|r| {
             !DERIVED_BUILTIN_VARS.iter().any(|b| b.eq_ignore_ascii_case(r))
                 && !defined_derived.iter().any(|d| derived_read_resolves(d, r))
@@ -35235,7 +35267,7 @@ pub fn parse_atom(
             }
 
             // compartments[N] — subscript access into DerivedContext::compartments.
-            // Emits Variable("__cmt_N") which build_derived_vars populates at eval time.
+            // Emits Variable("__cmt_N") which derived_lookup resolves at eval time.
             // Only literal non-negative integer indices are supported.
             if name.eq_ignore_ascii_case("compartments")
                 && pos + 1 < tokens.len()
@@ -35262,9 +35294,9 @@ pub fn parse_atom(
                     }
                 };
                 // MAX_CMT_INDEX is defined at module scope (same value that
-                // build_derived_vars uses to bound its sentinel loop).  Any index
-                // beyond it is not in the sentinel map and would silently return 0.0
-                // via eval_expression's .unwrap_or(0.0).  Reject at parse time.
+                // derived_lookup uses to bound its NaN sentinel).  Any index
+                // beyond it would silently read 0.0 through the lookup's
+                // unknown-name fallback.  Reject at parse time.
                 if n > MAX_CMT_INDEX {
                     return Err(format!(
                         "[derived] `compartments[{n}]`: index {n} exceeds the maximum \
@@ -35994,3 +36026,7 @@ mod theta_eta_linked_tests;
 #[cfg(test)]
 #[path = "model_parser_residual_correlation_tests.rs"]
 mod residual_correlation_tests;
+
+#[cfg(any(test, feature = "test-support"))]
+#[path = "derived_lookup_tests.rs"]
+mod tests;
