@@ -5672,3 +5672,32 @@ fn a_mixed_case_read_of_one_header_is_absent_and_named_as_written() {
         pop.warnings
     );
 }
+
+/// A record column a filter reads as a covariate (`FREMTYPE`, `TENTRY`, `L2`) is a
+/// resolution candidate too: on the declared path `fremtype == 0` against header
+/// `FREMTYPE` reads it and drops every record. Mutation: resolve over the headers
+/// outside `RECORD_COLUMNS` (then `fremtype` stays unresolved, is reported absent
+/// and never fires).
+#[test]
+fn a_filter_resolves_a_record_column_it_reads_as_a_covariate() {
+    let f = case_twin_csv(3, "FREMTYPE,WT", "0,70");
+    let decls = vec![CovariateDecl {
+        name: "WT".to_string(),
+        kind: CovariateKind::Continuous,
+        levels: None,
+    }];
+    let (pop, _) = read_nonmem_csv_with_covariates_filtered(
+        f.path(),
+        &decls,
+        &[],
+        None,
+        &ignoring("fremtype == 0"),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        !pop.warnings.iter().any(|w| w.contains("W_FILTER_COLUMN_ABSENT")),
+        "{:?}",
+        pop.warnings
+    );
+    assert!(pop.subjects.is_empty(), "`fremtype` reads `FREMTYPE` (0) on every record");
+}
