@@ -1761,12 +1761,12 @@ fn sa_step(k: usize, k1: usize, alpha: f64) -> f64 {
 }
 
 /// `alpha` if it is a usable [`FitOptions::saem_step_exponent`] (in
-/// `(0.5, 1]`), else the default `1.0`.
+/// `(0.5, 1]`), else the default.
 fn sanitize_step_exponent(alpha: f64) -> f64 {
     if alpha > 0.5 && alpha <= 1.0 {
         alpha
     } else {
-        1.0
+        FitOptions::default().saem_step_exponent
     }
 }
 
@@ -4594,9 +4594,9 @@ pub fn run_saem(
     let step_exponent = sanitize_step_exponent(options.saem_step_exponent);
     if step_exponent != options.saem_step_exponent {
         warnings.push(format!(
-            "SAEM: `saem_step_exponent` = {} is outside (0.5, 1] — using 1.0 (the classical \
-             1/k step) instead (#3433).",
-            options.saem_step_exponent
+            "SAEM: `saem_step_exponent` = {} is outside (0.5, 1] — using the default {} \
+             instead (#3433).",
+            options.saem_step_exponent, step_exponent
         ));
     }
     // Acceptance window in which the Robbins-Monro step is skipped entirely
@@ -7752,8 +7752,9 @@ mod tests {
         for ok in [0.5000001, 0.6, 0.75, 1.0] {
             assert_eq!(sanitize_step_exponent(ok), ok);
         }
+        let default = FitOptions::default().saem_step_exponent;
         for bad in [0.5, 0.0, -1.0, 1.0000001, 2.0, f64::NAN, f64::INFINITY] {
-            assert_eq!(sanitize_step_exponent(bad), 1.0, "{bad}");
+            assert_eq!(sanitize_step_exponent(bad), default, "{bad}");
         }
     }
 
@@ -7774,9 +7775,10 @@ mod tests {
     /// default and reported; an in-range one is used silently and moves the fit.
     #[test]
     fn saem_step_exponent_reaches_the_fit() {
-        let default = step_exponent_fit(1.0);
+        let default_alpha = FitOptions::default().saem_step_exponent;
+        let default = step_exponent_fit(default_alpha);
         let bad = step_exponent_fit(0.25);
-        let slow = step_exponent_fit(0.6);
+        let classic = step_exponent_fit(1.0);
         let has_warning = |r: &crate::types::FitResult| {
             r.warnings.iter().any(|w| w.contains("`saem_step_exponent` = "))
         };
@@ -7785,12 +7787,12 @@ mod tests {
             .iter()
             .find(|w| w.contains("`saem_step_exponent` = "))
             .unwrap_or_else(|| panic!("expected the clamp warning, got {:?}", bad.warnings));
-        assert!(hit.contains("0.25") && hit.contains("using 1.0"), "{hit}");
-        assert!(!has_warning(&default) && !has_warning(&slow));
+        assert!(hit.contains("0.25") && hit.contains(&format!("default {default_alpha}")), "{hit}");
+        assert!(!has_warning(&default) && !has_warning(&classic));
         // The clamped fit runs the default schedule: identical estimates.
         assert_eq!(bad.theta, default.theta);
-        assert!(default.theta.iter().chain(&slow.theta).all(|t| t.is_finite()));
-        assert_ne!(slow.theta, default.theta, "α = 0.6 must change the convergence-phase step");
+        assert!(default.theta.iter().chain(&classic.theta).all(|t| t.is_finite()));
+        assert_ne!(classic.theta, default.theta, "α = 1 must change the convergence-phase step");
     }
 
     /// The undamped assignment must be reproduced byte-for-byte at `γ >= 1.0`,

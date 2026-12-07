@@ -28,24 +28,25 @@ Default: 150 iterations.
 
 ### Phase 2: Convergence (iterations K1+1 to K1+K2)
 
-Step size $\gamma_k = 1/(k - K_1)$. The algorithm performs a decreasing-weight average, which guarantees almost-sure convergence to the MLE under regularity conditions.
+Step size $\gamma_k = (k - K_1)^{-\alpha}$, with $\alpha$ = `saem_step_exponent` (default 0.6; see [Step exponent](#step-exponent)). The algorithm performs a decreasing-weight average, which guarantees almost-sure convergence to the MLE under regularity conditions ($\sum \gamma_k = \infty$, $\sum \gamma_k^2 < \infty$, hence $\alpha \in (0.5, 1]$).
 
 Default: 250 iterations.
 
 #### Step exponent
 
-`saem_step_exponent = α` (default `1`, allowed range $(0.5, 1]$) sets the step to $\gamma_k = (k - K_1)^{-\alpha}$ (issue #3433). With a high fraction of missing information $r$ (a weakly identified variance, such as a frailty $\omega^2$ informed by a few events per subject), the default $1/(k-K_1)$ forgets the state the exploration phase ended in only like $(k-K_1)^{-(1-r)}$. That state's noise then stays in the final estimate however long the convergence phase runs. A smaller $\alpha$ forgets it faster, at the price of noisier iterates.
+`saem_step_exponent = α` (default `0.6`, allowed range $(0.5, 1]$) sets the convergence step to $\gamma_k = (k - K_1)^{-\alpha}$ (issue #3433). Before #3433 the step was the classical $1/(k-K_1)$, which `saem_step_exponent = 1` restores. With a high fraction of missing information $r$ (a weakly identified variance, such as a frailty $\omega^2$ informed by a few events per subject), $1/(k-K_1)$ forgets the state the exploration phase ended in only like $(k-K_1)^{-(1-r)}$. That state's noise then stays in the final estimate however long the convergence phase runs. A smaller $\alpha$ forgets it faster, at the price of noisier iterates.
 
-Measured on the `rtte_exponential` reference anchor (exact GLMM MLE $\omega^2 = 0.16455$), 400 exploration iterations, 20 seeds, macOS, with event-model mu-referencing (#3306) applied:
+Measured on the `rtte_exponential` reference anchor (exact GLMM MLE $\omega^2 = 0.16455$), 400 exploration iterations, 20 seeds, macOS arm64:
 
 | `n_convergence` | `saem_step_exponent` | $\omega^2$ mean | sd over seeds |
 |---|---|---|---|
-| 200 | 1 (default) | 0.1521 | 0.0222 |
-| 200 | 0.6 | 0.1603 | 0.0172 |
-| 1000 | 1 (default) | 0.1529 | 0.0201 |
+| 200 | 1 (pre-#3433) | 0.1521 | 0.0222 |
+| 200 | 0.6 (default) | 0.1603 | 0.0172 |
+| 1000 | 1 | 0.1529 | 0.0201 |
 | 1000 | 0.6 | 0.1593 | 0.0081 |
+| 2000 (10 seeds) | 0.6 | 0.1604 | 0.0036 |
 
-The exponent closes most of the gap, not all of it. Polyak–Ruppert averaging of the convergence-phase iterates on top of it, over the whole phase or only its second half, did not help here (mean 0.1583–0.1604 at 200 iterations), so ferx does not offer it. The default stays at 1 until the exponent has been benchmarked across the other SAEM anchors.
+At 200 iterations the default sits 1.1 seed-SE from the MLE, against 2.5 SE for $1/k$; `tests/tte_convergence.rs` pins that pair. Long chains settle about 0.004 below the MLE (0.05 of the parameter's own SE; the FOCE/Laplace OFV at those estimates is within 0.01 of the optimum), and more MH steps per iteration shrink that remainder (`n_mh_steps = 60`, 5000 iterations: 0.1627), so it belongs to the E-step rather than the step size. Polyak–Ruppert averaging of the convergence-phase iterates, over the whole phase or only its second half, did not help here (mean 0.1583–0.1604 at 200 iterations), so ferx does not offer it.
 
 ## Per-Iteration Steps
 
@@ -969,7 +970,7 @@ mu-references](#saem-mstep-covariate-mu-ref) apply, that remains the better fix.
 
 `mstep_damping` blends the numerical M-step result in as
 `θ ← θ + γ_θ·(θ* − θ)` during exploration, with `γ_θ` capped at the value
-you set, and averages it at `γ = 1/(k−k1)` in convergence. **It is off by
+you set, and averages it at the convergence-phase `γ` after that. **It is off by
 default** (`1.0`, plain assignment in both phases) for every model except one
 with `iiv_on_ruv`, which keeps the 0.03 cap — the reason is measured below:
 
@@ -1376,8 +1377,8 @@ the joint density of the data and the random effects, **no `2π` constants** (ne
 During burn-in the average runs over the chain states of the current iteration; in the
 accumulation phase over the draws **and the iterations**, which is the value NONMEM prints last.
 ferx keeps a running log-sum-exp of the joint density per subject over its convergence phase
-(one draw per iteration, scored under the parameters the iteration ends with; with the step
-$\gamma_k = 1/(k-K_1)$ the stochastic-approximation average is this plain mean), so the
+(one draw per iteration, scored under the parameters the iteration ends with; it is the plain
+mean whatever `saem_step_exponent` is), so the
 objective costs nothing beyond the NLL cache the E-step already refreshes.
 
 This was established on NONMEM 7.6.0 with a linear-Gaussian model where the posterior
@@ -2050,7 +2051,7 @@ waiting for a covariance matrix you won't use.
 $\gamma_k$ is the **stochastic-approximation step size**, not a model quantity — it is intrinsic to the SAEM algorithm and tells you which phase the run is in and how aggressively the estimates are still moving:
 
 - **Exploration** (`[explore]`, $k \le K_1$): $\gamma_k = 1$. Each iteration fully replaces the running sufficient statistics, so the chain roams freely toward the basin of the MLE.
-- **Convergence** (`[converge]`, $k > K_1$): $\gamma_k = 1/(k - K_1)$ decays toward zero. Updates shrink into a decreasing-weight average that damps the Monte-Carlo noise so the estimates settle. The printed value (e.g. `0.020`, `0.004`) is exactly this decaying weight applied to the Ω, θ, and σ updates each iteration.
+- **Convergence** (`[converge]`, $k > K_1$): $\gamma_k = (k - K_1)^{-\alpha}$ (`saem_step_exponent`, default 0.6) decays toward zero. Updates shrink into a decreasing-weight average that damps the Monte-Carlo noise so the estimates settle. The printed value (e.g. `0.020`, `0.004`) is exactly this decaying weight applied to the Ω, θ, and σ updates each iteration.
 
 ### Why `condNLL` and not `OFV`
 

@@ -42,34 +42,39 @@ realization, so ferx must match the GLMM, not the data-generating values (the fr
 | Poisson-LN GLMM (exact MLE) | 0.14062 | 0.16455 | — |
 | **NONMEM** LAPLACE (`nonmem.ctl`) | **0.140618** (SE 0.01274) | **0.164496** (SE 0.07283) | **1748.493** |
 | **ferx FOCEI** | **0.14062** (SE 0.01099) | **0.164552** (SE 0.07485) | **1748.493** |
-| **ferx SAEM** (seed 31) | 0.13977 (SE 0.01100) | 0.143366 (SE 0.07563) | 1748.628 |
-| ferx SAEM, seeds 1–20 (range; mean) | 0.1375–0.1452 | 0.1055–0.1943; mean 0.1521 | 1748.50–1749.25 |
+| **ferx SAEM** (seed 31) | 0.13894 (SE 0.01104) | 0.157302 (SE 0.07679) | 1748.549 |
+| ferx SAEM, seeds 1–20 (range; mean) | 0.1380–0.1443 | 0.1136–0.1893; mean 0.1603 | 1748.49–1749.04 |
 | data-generating | 0.15000 | 0.09000 | — |
 
 ferx FOCEI reproduces **NONMEM LAPLACE to 4–5 significant figures on every parameter and
 the OFV to the decimal** (1748.493), and both land on the exact Poisson-LN GLMM MLE. ferx
 SAEM is stochastic: with this chain length (400 + 200 iterations) its `omega^2` moves by
-about ±0.04 from seed to seed, so one seed's value is a draw, not an anchor. It also sits
-**low**: the seeds 1–20 mean is 0.1521 (sd 0.0222), 2.5 SE below the GLMM 0.16455, and
-only 4 of the 20 seeds land above it. The SAEM OFV column is the FOCE/Laplace diagnostic
-OFV at the estimates, not SAEMOBJ.
+about ±0.04 from seed to seed, so one seed's value is a draw, not an anchor. Its seeds 1–20
+mean is 0.1603 (sd 0.0172), 1.1 SE below the GLMM 0.16455, with 10 of the 20 seeds above
+it. `tests/tte_convergence.rs::rtte_saem_seed_mean_omega_matches_glmm_mle` pins that mean
+within 2 SE of the GLMM. The SAEM OFV column is the FOCE/Laplace diagnostic OFV at the
+estimates, not SAEMOBJ.
 
-What the low SAEM `omega^2` is, and is not (#3306, measured on macOS arm64, seeds 1–20):
+Why SAEM used to sit low (#3306, #3433; macOS arm64, seeds 1–20):
 
 - **Not the missing mu-reference.** Before #3306 the parser did not see the mu-reference
   in `scale = TVLAMBDA * exp(ETA_LAMBDA)`, so TVLAMBDA took only the numerical M-step and
-  every fit warned. With it detected the warning is gone, but the mean barely moves
+  every fit warned. With it detected the warning is gone, but the mean barely moved
   (0.1512 at `3e3c1be7d`, 0.1521 after).
-- **Not chain length.** `n_convergence = 1000` gives mean 0.1529, `3000` gives 0.1532, and
-  each seed stays where it was (seed 18: 0.106, 0.109, 0.111 at 200, 1000, 3000).
-- **The step-size schedule.** The convergence phase averages with γ = 1/k, which forgets
-  its starting point only like k^-(1−r) when the EM rate r is close to 1, as it is for a
-  frailty variance with 44% shrinkage. A slower γ = k^-0.6 with `n_convergence = 1000`
-  gives mean 0.1593, sd 0.0081; started at the MLE with Ω held through exploration, γ = 1/k
-  gives mean 0.1614, so the E-step itself is not biased. Polyak–Ruppert averaging is
-  tracked in #3433.
+- **Not chain length.** Under the old γ = 1/k convergence step, `n_convergence = 1000`
+  gives mean 0.1529, `3000` gives 0.1532, and each seed stays where it was (seed 18:
+  0.106, 0.109, 0.111 at 200, 1000, 3000).
+- **The step-size schedule.** γ = 1/k forgets the state exploration ended in only like
+  k^-(1−r) when the EM rate r is close to 1, as it is for a frailty variance with 44%
+  shrinkage. Since #3433 the default step is γ = k^-0.6 (`saem_step_exponent`), which moves
+  the mean from 0.1521 (sd 0.0222) to 0.1603 at 200 iterations and to 0.1593 (sd 0.0081)
+  at 1000. Polyak–Ruppert averaging of the iterates on top did not help (0.1583–0.1604).
+- **What remains.** Long chains settle near 0.160 (`n_convergence = 2000`, 10 seeds: mean
+  0.1604, sd 0.0036), with the FOCE/Laplace OFV within 0.01 of 1748.493. More MH steps
+  per iteration close part of it (`n_mh_steps = 60`, 5000 iterations: 0.1627), so the
+  remainder is an E-step effect, not the step size.
 
-The FOCEI and SAEM rows were measured on macOS arm64 at the #3306 commit; the FOCEI row
+The FOCEI and SAEM rows were measured on macOS arm64 at the #3433 commit; the FOCEI row
 also at `3e3c1be7d` on Linux aarch64, which agreed to every printed digit. Rerun them
 after any SAEM or FOCEI change.
 
@@ -79,8 +84,8 @@ after any SAEM or FOCEI change.
   RTTE under Laplace is a *low-event-rate* phenomenon (event rate < 43%). This dataset is
   event-rich (every subject has events, mean 3.05), so FOCEI ≈ NONMEM ≈ GLMM. The
   ferx `method = saem`/`imp` recommendation warning still fires (it is a standing caution),
-  but FOCEI is not biased here. A sparser design would separate them. SAEM's low `omega^2`
-  (above) is a separate effect, not the Karlsson bias.
+  but FOCEI is not biased here. A sparser design would separate them. SAEM's residual low
+  `omega^2` (above) is a separate effect, not the Karlsson bias.
 - **OFV convention.** ferx and NONMEM (LIKELIHOOD) report `−2·Σ log L` without the
   Gaussian `N·log(2π)` constant (there are no normally-distributed observations), so the
   OFVs are directly comparable — hence the exact 1748.493 match.

@@ -1622,6 +1622,9 @@ fn the_default_random_walk_fit_matches_main() {
         saem_n_exploration: 8,
         saem_n_convergence: 8,
         saem_seed: Some(11),
+        // The frozen values predate #3433's default step exponent; this pins the
+        // E-step, so it keeps the 1/k convergence step it was captured under.
+        saem_step_exponent: 1.0,
         run_covariance_step: false,
         ..Default::default()
     };
