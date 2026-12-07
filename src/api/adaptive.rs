@@ -868,102 +868,69 @@ fn check_start_interval(decision_times: &[f64], interval: f64) -> Result<(), Str
         .map_err(|msg| format!("start_interval {interval} {msg}"))
 }
 
-/// Lines of `W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET` kept before the rest are counted
-/// in one closing line (#2559).
-const MOVED_RESET_WARNING_CAP: usize = 10;
-
-/// `W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET` (#2559): a decision point that the reader's
-/// move of an EVID=3/4 reset put on the other side of that reset.
+/// The subject's decision times on the engine clock (#3470): a decision at or after an
+/// EVID=3/4 reset's written `TIME` and before the time the reset runs at moves onto the
+/// reset's engine time. The driver applies a reset before the decision hook at the same
+/// break, so such a decision runs after the reset, as an EVID=4 row's own dose does.
 ///
-/// `read_nonmem_csv` moves a reset written at or before the latest earlier record to just
-/// past the latest event so far (that record, or a still running infusion's end or `ADDL`
-/// dose), with every later row. A reset inside a running infusion or `ADDL` train, after
-/// every record, is not moved (#1609). The driver reads `decision_times` on the engine
-/// clock, so a decision written after a moved reset can run before it, and the reset then
-/// wipes the dose it issued. A point is flagged against reset `r` when it is after `r` on
-/// the written clock and before it on the engine clock. "After" includes the reset's own
-/// instant, because the driver applies a reset before the decision hook at the same break.
+/// `read_nonmem_csv` runs a reset tied with the latest earlier record `RESET_TIE_GAP`
+/// (1e-10 h) after it, and every later row with it. The driver reads `decision_times` on
+/// the engine clock, so without this a decision written at the reset's `TIME` would run
+/// before the reset, and the reset would wipe the dose it issued. A reset after every
+/// record stays at its written time (#1609), so `written == engine` maps nothing.
 ///
-/// Only an **in-order** reset is checked: its written `TIME` is not before any earlier
-/// record. In order, it is moved only when it ties with an earlier record. An
-/// `ADDL`-implied dose and an infusion end are not records: they set how far a tie moves.
-/// A reset whose `TIME` goes back (a restarting period) is skipped, and so is every reset
-/// after it: a written decision time is ambiguous there, since that `TIME` exists in both
-/// periods, and the user has to write every later decision on the engine clock anyway.
+/// Only an **in-order** reset is mapped: its written `TIME` is not before any earlier
+/// record. A reset whose `TIME` goes back (a restarting period) is skipped, and so is
+/// every reset after it: a written decision time is ambiguous there, since that `TIME`
+/// exists in both periods, and the user writes every later decision on the engine clock.
 ///
 /// Reads the written times the reader kept (`reset_period_times` and the raw-time
-/// vectors). An in-memory subject has none, so its two clocks agree and it never warns.
-fn decisions_before_moved_reset_warnings(
-    population: &Population, decision_times: &[f64],
-) -> Vec<String> {
+/// vectors). An in-memory subject has none, so its two clocks agree and nothing maps.
+/// The caller reports a mapped decision at the time written in `decision_times`.
+fn decisions_after_tied_resets<'a>(
+    s: &Subject, decision_times: &'a [f64],
+) -> std::borrow::Cow<'a, [f64]> {
     use crate::ode::predictions::EVENT_MATCH_TOL;
     let after = |t: f64, reset: f64| t >= reset - EVENT_MATCH_TOL;
-    // A written time is a decimal the user typed; the shift `engine − written` is not.
-    let show = |t: f64| {
-        let s = format!("{t:.6}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    };
-    let mut lines = Vec::new();
-    for s in &population.subjects {
-        for &engine in &s.reset_times {
-            // An unmoved reset needs no gate of its own: with `written == engine` no
-            // point is on two sides of it.
-            let written = s.param_time_at(engine);
-            let earlier_records = (0..s.obs_times.len())
-                .filter(|&j| s.obs_times[j] < engine)
-                .map(|j| s.readout_time(j))
-                .chain(
-                    (0..s.pk_only_times.len())
-                        .filter(|&m| s.pk_only_times[m] < engine)
-                        .map(|m| s.param_time_pk_only(m)),
-                )
-                .chain(
-                    s.doses
-                        .iter()
-                        .filter(|d| d.implied().is_none() && d.time < engine)
-                        .map(|d| s.param_time_at(d.time)),
-                )
-                .chain(s.reset_times.iter().filter(|&&t| t < engine).map(|&t| s.param_time_at(t)));
-            // A restart ends the check for this subject, not just for this reset: from here
-            // on decisions are written on the engine clock, so no later reset's written
-            // `TIME` is on the decision clock, in order or not (#2595 review r1, row 1).
-            // `reset_times` is ascending, so every later reset is skipped.
-            if earlier_records.into_iter().any(|w| written < w) {
-                break;
+    let mut mapped = std::borrow::Cow::Borrowed(decision_times);
+    for &engine in &s.reset_times {
+        let written = s.param_time_at(engine);
+        let earlier_records = (0..s.obs_times.len())
+            .filter(|&j| s.obs_times[j] < engine)
+            .map(|j| s.readout_time(j))
+            .chain(
+                (0..s.pk_only_times.len())
+                    .filter(|&m| s.pk_only_times[m] < engine)
+                    .map(|m| s.param_time_pk_only(m)),
+            )
+            .chain(
+                s.doses
+                    .iter()
+                    .filter(|d| d.implied().is_none() && d.time < engine)
+                    .map(|d| s.param_time_at(d.time)),
+            )
+            .chain(s.reset_times.iter().filter(|&&t| t < engine).map(|&t| s.param_time_at(t)));
+        // A restart ends the mapping for this subject, not just for this reset: from here
+        // on decisions are written on the engine clock, so no later reset's written `TIME`
+        // is on the decision clock, in order or not (#2595 review r1, row 1). `reset_times`
+        // is ascending, so every later reset is skipped.
+        if earlier_records.into_iter().any(|w| written < w) {
+            break;
+        }
+        let before_reset = |d: f64| after(d, written) && !after(d, engine);
+        if mapped.iter().any(|&d| before_reset(d)) {
+            for d in mapped.to_mut().iter_mut().filter(|d| before_reset(**d)) {
+                *d = engine;
             }
-            let flagged: Vec<String> = decision_times
-                .iter()
-                .filter(|&&d| after(d, written) && !after(d, engine))
-                .map(|&d| show(d))
-                .collect();
-            if flagged.is_empty() {
-                continue;
-            }
-            let shift = show(engine - written);
-            lines.push(format!(
-                "W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET: subject {id}: decision time(s) {list} \
-                 come after the reset written at TIME {w} but before it on the engine clock, \
-                 where it runs at {e}. The data reader moved this reset, and every row after \
-                 it, later by {shift} (#1609). `decision_times` and the `[adaptive_dosing]` \
-                 block's `at` are read on the engine clock, so a dose issued at these times \
-                 lands before the reset, and the reset removes it. To decide after the reset, \
-                 add {shift} to each decision time written between it and the next reset.",
-                id = s.id,
-                list = flagged.join(", "),
-                w = show(written),
-                e = show(engine),
-            ));
         }
     }
-    if lines.len() > MOVED_RESET_WARNING_CAP {
-        let more = lines.len() - MOVED_RESET_WARNING_CAP;
-        lines.truncate(MOVED_RESET_WARNING_CAP);
-        lines.push(format!(
-            "W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET: and {more} more reset(s) like these, \
-             not listed."
-        ));
-    }
-    lines
+    mapped
+}
+
+/// Report a dose or decision the driver ran at a mapped decision time at the time written
+/// in `decision_times` (#3470), so the ledger reads on the user's clock.
+fn written_decision_time(t: f64, mapped: &[f64], decision_times: &[f64]) -> f64 {
+    mapped.iter().position(|&m| m == t).map_or(t, |g| decision_times[g])
 }
 
 /// Shared per-(subject, replicate) orchestration behind [`simulate_adaptive`] and
@@ -1070,8 +1037,27 @@ where
     // ascending ⇒ no duplicates) so the two paths cannot drift.
     crate::sim::adaptive::validate_increasing_finite(decision_times, "`decision_times`")
         .map_err(crate::entry_refusals::adaptive_options)?;
-    // Data-only, so once per run, not per replicate (#2559).
-    let moved_reset_warnings = decisions_before_moved_reset_warnings(population, decision_times);
+    // Each subject's decision times on the engine clock (#3470). Data-only, so once per run,
+    // not per replicate. The input is strictly increasing and the mapping keeps the order,
+    // so two decisions are equal only when both fall between a reset's written `TIME` and
+    // the 1e-10 h later time it runs at.
+    let subject_decisions: Vec<std::borrow::Cow<'_, [f64]>> = population
+        .subjects
+        .iter()
+        .map(|s| decisions_after_tied_resets(s, decision_times))
+        .collect();
+    for (s, d) in population.subjects.iter().zip(&subject_decisions) {
+        if let Some(g) = d.windows(2).position(|w| w[1] == w[0]) {
+            return Err(crate::entry_refusals::adaptive_options(format!(
+                "subject '{}': decision times {} and {} both fall between a reset's TIME and \
+                 the time it runs at, 1e-10 h later, after the record it ties with (#3470), so \
+                 both would run at that time; keep one of them",
+                s.id,
+                decision_times[g],
+                decision_times[g + 1]
+            )));
+        }
+    }
 
     let n_eta = model.n_eta;
 
@@ -1193,7 +1179,8 @@ where
     let governed_subjects: Vec<std::borrow::Cow<'_, Subject>> = population
         .subjects
         .iter()
-        .map(|subject| {
+        .zip(&subject_decisions)
+        .map(|(subject, decision_times)| {
             if model.n_kappa > 0 || crate::pk::subject_needs_per_event_pk(model, subject) {
                 let index =
                     crate::ode::predictions::AdaptiveRecordIndex::new(subject, subject.doses.len());
@@ -1231,6 +1218,10 @@ where
                 population.subjects.iter().zip(&supplied_etas).zip(&governed_subjects).enumerate()
             {
                 let subject: &Subject = governed;
+                // This subject's decision times on the engine clock (#3470); everything the
+                // driver and its verifiers read below uses them.
+                let written_decisions = decision_times;
+                let decision_times: &[f64] = &subject_decisions[subject_idx];
                 // Held for the whole subject: the driver (and its window AUC) and the verifiers all
                 // read `MIXNUM`, and every use of `params` below is this class's.
                 // The class is a between-subject draw: keyed by `(draw, sim)`, never by an
@@ -1690,16 +1681,20 @@ where
 
                     // Stamp the replicate tags onto the ledger + decision rows — the
                     // single-subject driver emits draw/sim = 0.
+                    // A decision moved onto a tied reset's engine time is reported at the
+                    // time it was written (#3470).
                     for mut e in run.ledger {
                         e.draw = draw;
                         e.sim = sim;
                         e.rep = rep;
+                        e.time = written_decision_time(e.time, decision_times, written_decisions);
                         ledger.push(e);
                     }
                     for mut d in run.decisions {
                         d.draw = draw;
                         d.sim = sim;
                         d.rep = rep;
+                        d.time = written_decision_time(d.time, decision_times, written_decisions);
                         decisions.push(d);
                     }
                 }
@@ -1721,7 +1716,6 @@ where
         population.subjects.iter().zip(&supplied_etas).filter(|(_, e)| e.is_none()).map(|(s, _)| s),
         &frem_drawn_remedy(dose_covariates),
     ));
-    warnings.extend(moved_reset_warnings);
     warnings.extend(super::non_fit_diagnostics(
         model,
         population,

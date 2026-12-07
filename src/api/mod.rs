@@ -611,10 +611,10 @@ mod adaptive_auc_tv_tests;
 #[path = "tests/adaptive_obs_scale_tests.rs"]
 mod adaptive_obs_scale_tests;
 
-// #2559: a decision the reader's move of a reset put before that reset.
+// #3470: a decision at a tied reset's written TIME runs after that reset.
 #[cfg(test)]
-#[path = "tests/adaptive_moved_reset_tests.rs"]
-mod adaptive_moved_reset_tests;
+#[path = "tests/adaptive_tied_reset_tests.rs"]
+mod adaptive_tied_reset_tests;
 
 // #2756: a monitor's readout reads the TIME as written after a reset that restarts it.
 #[cfg(test)]

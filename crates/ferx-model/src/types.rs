@@ -1660,19 +1660,16 @@ impl Subject {
     /// containing `obs_time` has no dose at or after its reset — which includes
     /// the no-doses-at-all case and a pure-reset (EVID=3) occasion with no
     /// subsequent dose; callers treat a non-finite result as an undefined TAFD
-    /// (NaN).
+    /// (NaN). Both comparisons are exact: a reset tied with the record before it runs
+    /// 1e-10 h after that record (#3470), so any slack moves the record across it.
     pub fn occasion_first_dose_time(&self, obs_time: f64) -> f64 {
         let seg_start = self
             .reset_times
             .iter()
             .copied()
-            .filter(|&r| r <= obs_time + 1e-9)
+            .filter(|&r| r <= obs_time)
             .fold(f64::NEG_INFINITY, f64::max);
-        self.doses
-            .iter()
-            .map(|d| d.time)
-            .filter(|&t| t >= seg_start - 1e-9)
-            .fold(f64::INFINITY, f64::min)
+        self.doses.iter().map(|d| d.time).filter(|&t| t >= seg_start).fold(f64::INFINITY, f64::min)
     }
 
     /// Every per-record covariate snapshot of the subject — observation, dose, PK-only,
