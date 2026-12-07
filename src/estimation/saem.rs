@@ -1746,6 +1746,30 @@ struct SaemState {
     sigma_vals: Vec<f64>,
 }
 
+/// SA step `γ_k` at 1-based outer iteration `k`: `1` through the `k1`
+/// exploration iterations, then `(k − k1)^-α` (#3433). `α = 1` is spelled
+/// `1/(k − k1)` so the default schedule stays bit-identical to the one it
+/// replaced.
+fn sa_step(k: usize, k1: usize, alpha: f64) -> f64 {
+    if k <= k1 {
+        1.0
+    } else if alpha == 1.0 {
+        1.0 / (k - k1) as f64
+    } else {
+        ((k - k1) as f64).powf(-alpha)
+    }
+}
+
+/// `alpha` if it is a usable [`FitOptions::saem_step_exponent`] (in
+/// `(0.5, 1]`), else the default `1.0`.
+fn sanitize_step_exponent(alpha: f64) -> f64 {
+    if alpha > 0.5 && alpha <= 1.0 {
+        alpha
+    } else {
+        1.0
+    }
+}
+
 /// Simple Gaussian residual channel whose complete-data σ M-step has a scalar
 /// sufficient statistic. The eligibility gate below intentionally admits only
 /// the legacy `ErrorSpec::Single` forms: per-endpoint, selected, correlated,
@@ -4565,6 +4589,16 @@ pub fn run_saem(
     }
 
     let mut warnings = Vec::new();
+    // `FitOptions` is public, so an exponent set from Rust has not been through
+    // the parser's range check (#3433).
+    let step_exponent = sanitize_step_exponent(options.saem_step_exponent);
+    if step_exponent != options.saem_step_exponent {
+        warnings.push(format!(
+            "SAEM: `saem_step_exponent` = {} is outside (0.5, 1] — using 1.0 (the classical \
+             1/k step) instead (#3433).",
+            options.saem_step_exponent
+        ));
+    }
     // Acceptance window in which the Robbins-Monro step is skipped entirely
     // (#1449). Read once here so the two call sites below cannot drift, and
     // sanitised here because `FitOptions` is public and a band built in Rust
@@ -5442,7 +5476,7 @@ pub fn run_saem(
             }
             break;
         }
-        let gamma = if k <= k1 { 1.0 } else { 1.0 / (k - k1) as f64 };
+        let gamma = sa_step(k, k1, step_exponent);
         // Damped SA step for the Ω sufficient statistic during exploration only.
         // With the full γ=1 used for θ, an undamped Ω would be overwritten each
         // exploration iteration by a single (warm-started, not-yet-equilibrated)
@@ -7693,6 +7727,70 @@ mod tests {
             hit.contains("-0.5") && hit.contains(&format!("{MSTEP_SA_MAX_STEP}")),
             "warning must name the rejected value and the substitute: {hit}"
         );
+    }
+
+    /// `γ_k` is 1 through exploration; at the default `α = 1` it is exactly the
+    /// pre-#3433 `1/(k − k1)`, bit for bit, and a smaller `α` decays slower.
+    #[test]
+    fn sa_step_schedule() {
+        let k1 = 5;
+        for k in 1..=k1 {
+            assert_eq!(sa_step(k, k1, 1.0), 1.0);
+            assert_eq!(sa_step(k, k1, 0.6), 1.0);
+        }
+        for m in 1..=300usize {
+            assert_eq!(sa_step(k1 + m, k1, 1.0).to_bits(), (1.0 / m as f64).to_bits());
+            assert_eq!(sa_step(k1 + m, k1, 0.6), (m as f64).powf(-0.6));
+        }
+        assert_eq!(sa_step(k1 + 1, k1, 0.6), 1.0);
+        // 100^-0.6 ≈ 0.063 against 1/100.
+        assert!(sa_step(k1 + 100, k1, 0.6) > 6.0 * sa_step(k1 + 100, k1, 1.0));
+    }
+
+    #[test]
+    fn sanitize_step_exponent_keeps_only_half_open_range() {
+        for ok in [0.5000001, 0.6, 0.75, 1.0] {
+            assert_eq!(sanitize_step_exponent(ok), ok);
+        }
+        for bad in [0.5, 0.0, -1.0, 1.0000001, 2.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(sanitize_step_exponent(bad), 1.0, "{bad}");
+        }
+    }
+
+    fn step_exponent_fit(alpha: f64) -> crate::types::FitResult {
+        let model = noeta_model("TVV");
+        let pop = mix996_pop(3);
+        let mut opts = FitOptions::default();
+        opts.method = crate::types::EstimationMethod::Saem;
+        opts.saem_n_exploration = 4;
+        opts.saem_n_convergence = 6;
+        opts.saem_seed = Some(3433);
+        opts.run_covariance_step = false;
+        opts.saem_step_exponent = alpha;
+        crate::api::fit(&model, &pop, &model.default_params, &opts).expect("SAEM Ok")
+    }
+
+    /// A `saem_step_exponent` that never passed the parser is replaced by the
+    /// default and reported; an in-range one is used silently and moves the fit.
+    #[test]
+    fn saem_step_exponent_reaches_the_fit() {
+        let default = step_exponent_fit(1.0);
+        let bad = step_exponent_fit(0.25);
+        let slow = step_exponent_fit(0.6);
+        let has_warning = |r: &crate::types::FitResult| {
+            r.warnings.iter().any(|w| w.contains("`saem_step_exponent` = "))
+        };
+        let hit = bad
+            .warnings
+            .iter()
+            .find(|w| w.contains("`saem_step_exponent` = "))
+            .unwrap_or_else(|| panic!("expected the clamp warning, got {:?}", bad.warnings));
+        assert!(hit.contains("0.25") && hit.contains("using 1.0"), "{hit}");
+        assert!(!has_warning(&default) && !has_warning(&slow));
+        // The clamped fit runs the default schedule: identical estimates.
+        assert_eq!(bad.theta, default.theta);
+        assert!(default.theta.iter().chain(&slow.theta).all(|t| t.is_finite()));
+        assert_ne!(slow.theta, default.theta, "α = 0.6 must change the convergence-phase step");
     }
 
     /// The undamped assignment must be reproduced byte-for-byte at `γ >= 1.0`,

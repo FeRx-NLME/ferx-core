@@ -10123,6 +10123,15 @@ pub struct FitOptions {
     // SAEM-specific options
     pub saem_n_exploration: usize,
     pub saem_n_convergence: usize,
+    /// Exponent `α` of the convergence-phase SA step `γ_k = (k − K₁)^-α`
+    /// (#3433). `1.0`, the default, is the classical Robbins–Monro `1/(k − K₁)`.
+    ///
+    /// When the fraction of missing information `r` is high, `1/k` forgets the
+    /// state the exploration phase ended in only like `k^-(1−r)`, so that
+    /// state's noise stays in the estimate. A slower-decaying step
+    /// (`α ∈ (½, 1)`) forgets it faster, at the price of noisier iterates.
+    /// Must be in `(0.5, 1]`.
+    pub saem_step_exponent: f64,
     /// Number of block-kernel MH proposals per subject per SAEM outer
     /// iteration, or `0` — the default, written `n_mh_steps = auto` in a model
     /// file — to size it from the dataset.
@@ -10855,6 +10864,7 @@ impl Default for FitOptions {
             global_maxeval: 0,
             saem_n_exploration: 150,
             saem_n_convergence: 250,
+            saem_step_exponent: 1.0,
             // 0 = `auto` (`estimation::saem::auto_n_mh_steps`, #1459).
             saem_n_mh_steps: 0,
             saem_adapt_interval: 50,
@@ -12135,6 +12145,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "inner_optimizer",
             "n_exploration",
             "n_convergence",
+            "saem_step_exponent",
             "n_mh_steps",
             "n_leapfrog",
             "saem_n_leapfrog",

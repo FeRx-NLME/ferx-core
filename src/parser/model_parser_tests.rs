@@ -3607,6 +3607,22 @@ fn test_apply_fit_option_known_applies() {
     assert_eq!(opts.saem_omega_burnin, 30);
 }
 
+/// `saem_step_exponent` accepts (0.5, 1] and rejects the rest by name (#3433).
+#[test]
+fn test_apply_fit_option_saem_step_exponent() {
+    let mut opts = FitOptions::default();
+    assert_eq!(opts.saem_step_exponent, 1.0);
+    assert_eq!(apply_fit_option(&mut opts, "saem_step_exponent", "0.6"), Ok(true));
+    assert_eq!(opts.saem_step_exponent, 0.6);
+    assert_eq!(apply_fit_option(&mut opts, "saem_step_exponent", "1"), Ok(true));
+    assert_eq!(opts.saem_step_exponent, 1.0);
+    for bad in ["0.5", "0.3", "1.2", "-1"] {
+        let err = apply_fit_option(&mut opts, "saem_step_exponent", bad).unwrap_err();
+        assert!(err.contains("saem_step_exponent") && err.contains("(0.5, 1]"), "{err}");
+    }
+    assert_eq!(opts.saem_step_exponent, 1.0);
+}
+
 /// `n_mh_steps` takes a count or the word `auto` (#1459), which is the default
 /// and is stored as the `SAEM_N_MH_STEPS_AUTO` sentinel for
 /// `estimation::saem::resolve_n_mh_steps` to expand against the dataset.

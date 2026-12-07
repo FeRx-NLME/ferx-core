@@ -32,6 +32,21 @@ Step size $\gamma_k = 1/(k - K_1)$. The algorithm performs a decreasing-weight a
 
 Default: 250 iterations.
 
+#### Step exponent
+
+`saem_step_exponent = α` (default `1`, allowed range $(0.5, 1]$) sets the step to $\gamma_k = (k - K_1)^{-\alpha}$ (issue #3433). With a high fraction of missing information $r$ (a weakly identified variance, such as a frailty $\omega^2$ informed by a few events per subject), the default $1/(k-K_1)$ forgets the state the exploration phase ended in only like $(k-K_1)^{-(1-r)}$. That state's noise then stays in the final estimate however long the convergence phase runs. A smaller $\alpha$ forgets it faster, at the price of noisier iterates.
+
+Measured on the `rtte_exponential` reference anchor (exact GLMM MLE $\omega^2 = 0.16455$), 400 exploration iterations, 20 seeds, macOS, with event-model mu-referencing (#3306) applied:
+
+| `n_convergence` | `saem_step_exponent` | $\omega^2$ mean | sd over seeds |
+|---|---|---|---|
+| 200 | 1 (default) | 0.1521 | 0.0222 |
+| 200 | 0.6 | 0.1603 | 0.0172 |
+| 1000 | 1 (default) | 0.1529 | 0.0201 |
+| 1000 | 0.6 | 0.1593 | 0.0081 |
+
+The exponent closes most of the gap, not all of it. Polyak–Ruppert averaging of the convergence-phase iterates on top of it, over the whole phase or only its second half, did not help here (mean 0.1583–0.1604 at 200 iterations), so ferx does not offer it. The default stays at 1 until the exponent has been benchmarked across the other SAEM anchors.
+
 ## Per-Iteration Steps
 
 Each SAEM iteration consists of:
