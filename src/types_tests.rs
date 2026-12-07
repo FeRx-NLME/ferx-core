@@ -4282,3 +4282,115 @@ fn a_reset_is_effective_only_after_a_record() {
     // ... but only with a reset: endpoint records alone are not one.
     assert!(!Subject { reset_times: Vec::new(), ..endpoint }.has_effective_resets());
 }
+
+/// #3422: the sdtab `TAD` fallback reads record order off the engine clock exactly. The reader
+/// moves a sample listed before a same-time dose one ULP below it (#614/#1810), so at the
+/// trough row (`120⁻`) the dose at 120 has not been applied (the `PRED` there is the trough)
+/// and `TAD` is the time since the dose at 0: `120⁻ − 0`, deliberately 1 ULP short of 120 (the
+/// engine clock; no snap). Regression: the old `+1e-12` slack took the 120 dose back in and
+/// read `120⁻ − 120 = −1.42e-14`.
+#[test]
+fn sdtab_tad_a_sample_listed_before_a_same_time_dose_reads_the_previous_interval() {
+    let d = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0);
+    let trough = 120f64.next_down();
+    let s = Subject {
+        id: "1".into(),
+        doses: vec![d(0.0), d(120.0)],
+        obs_times: vec![12.0, trough, 124.0],
+        ..Default::default()
+    };
+    let got: Vec<u64> = (0..3).map(|j| s.time_after_dose_at_or_before(j).to_bits()).collect();
+    let want: Vec<u64> = [12.0, trough, 4.0].iter().map(|v: &f64| v.to_bits()).collect();
+    assert_eq!(got, want);
+}
+
+/// #3422 straddle with the test above: the same subject with the sample at exactly 120 (the
+/// dose record came first, so the reader left it un-nudged) reads `0`. Regression: a strict
+/// `<` on the record-order arm, which reads 120.
+#[test]
+fn sdtab_tad_a_sample_listed_after_a_same_time_dose_reads_zero() {
+    let d = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0);
+    let s = Subject {
+        id: "1".into(),
+        doses: vec![d(0.0), d(120.0)],
+        obs_times: vec![120.0],
+        ..Default::default()
+    };
+    assert_eq!(s.time_after_dose_at_or_before(0).to_bits(), 0f64.to_bits());
+}
+
+/// #3422: an `SS=1 II=12` dose at 120 listed after a sample at 120. The sample sits before the
+/// reset, so it reads the time since the plain dose at 0. Regression: slack kept on the `SS`
+/// arm, which wraps the negative elapsed time to `11.999999999999986`.
+#[test]
+fn sdtab_tad_a_sample_listed_before_a_same_time_ss_dose_reads_the_previous_interval() {
+    let s = Subject {
+        id: "1".into(),
+        doses: vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(120.0, 100.0, 1, 0.0, true, 12.0),
+        ],
+        obs_times: vec![120f64.next_down()],
+        ..Default::default()
+    };
+    assert_eq!(s.time_after_dose_at_or_before(0).to_bits(), 120f64.next_down().to_bits());
+}
+
+/// #3422: a sample listed before the **first** dose (nudged to `0⁻ = −5e-324`) has no dose
+/// before it: `NaN`, the sdtab's pre-dose value. Regression: slack, which reads `−5e-324`.
+#[test]
+fn sdtab_tad_a_sample_listed_before_the_first_dose_is_nan() {
+    let s = Subject {
+        id: "1".into(),
+        doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        obs_times: vec![0f64.next_down()],
+        ..Default::default()
+    };
+    let v = s.time_after_dose_at_or_before(0);
+    assert!(v.is_nan(), "{v:e}");
+}
+
+/// #3422: no reader nudge involved. `ADDL=9 II=0.1` from 0 puts the implied dose `k = 3` at
+/// `3·0.1 = 0.30000000000000004`, above a sample written `0.3`; the predictor applies 3 doses
+/// there, not 4, so `TAD` is `0.3 − 0.2` (with `2·0.1 = 0.2` exact). Regression: slack, which
+/// reads `0.3 − 0.30000000000000004 = −5.5e-17`.
+#[test]
+fn sdtab_tad_an_implied_dose_computed_just_after_the_sample_is_not_yet_given() {
+    let s = Subject {
+        id: "1".into(),
+        doses: (0..10).map(|k| DoseEvent::new(k as f64 * 0.1, 100.0, 1, 0.0, false, 0.0)).collect(),
+        obs_times: vec![0.3],
+        ..Default::default()
+    };
+    assert!(3.0 * 0.1 > 0.3, "the fixture must put the implied dose after the sample");
+    assert_eq!(s.time_after_dose_at_or_before(0).to_bits(), (0.3f64 - 0.2).to_bits());
+}
+
+/// #3422 control: the Pharmpy-convention `TAD` (the `[error_model]` built-in, `ruvsearch`)
+/// moves fits and keeps its own `1e-12` tie band. With a run-in record at 100 and the first dose
+/// at 120, a sample nudged to `120⁻` keeps Pharmpy's first-dose exception (≈ 0, not 20); and on
+/// the two-dose subject the trough row reads the interval before. Not an exact value at the
+/// run-in row: it is `−1.42e-14` today, a separate defect that must not be pinned here.
+/// Regression: routing `time_after_dose_at`'s fallback through the record-order arm (reads 20).
+#[test]
+fn pharmpy_tad_keeps_its_tie_band_under_the_record_order_fix() {
+    let d = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0);
+    let run_in = Subject {
+        id: "1".into(),
+        doses: vec![d(120.0)],
+        obs_times: vec![100.0, 120f64.next_down()],
+        ..Default::default()
+    };
+    let v = run_in.time_after_dose(1);
+    assert!(v.abs() < 1e-13, "{v:e}");
+    let two = Subject {
+        id: "2".into(),
+        doses: vec![d(0.0), d(120.0)],
+        obs_times: vec![12.0, 120f64.next_down(), 124.0],
+        ..Default::default()
+    };
+    let got: Vec<u64> = (0..3).map(|j| two.time_after_dose(j).to_bits()).collect();
+    let want: Vec<u64> =
+        [12.0, 120f64.next_down(), 4.0].iter().map(|v: &f64| v.to_bits()).collect();
+    assert_eq!(got, want);
+}

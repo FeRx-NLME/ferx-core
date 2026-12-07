@@ -37,7 +37,7 @@ where `name` becomes a new sdtab column and `expression` is evaluated for every 
 | `PRED` | Population prediction (eta = 0) at the row's time point |
 | `DV` | Observed value |
 | `TAFD` | Time after first dose |
-| `TAD` | Time after most recent dose (SS-aware) |
+| `TAD` | Time after most recent dose (SS-aware), as in the [sdtab](../output.qmd): a dose at the row's `TIME` counts only if its record comes first (#3422) |
 | `TIME` | Nominal time |
 | `CMT` | The row's compartment, as in the sdtab `CMT` column (#3445). At a [model-grid](#on-the-model-grid-step-window) point, which has no row: the column's [`cmt = N`](#several-observed-compartments-cmt-n) (#3457), else `NaN` |
 | `compartments[i]` | Amount/concentration in ODE compartment `i` (0-based) or equivalent analytical state |
@@ -119,6 +119,8 @@ CmaxD14      = max(IPRED, TAFD >= 312 && TAFD < 336)
 ```
 
 The filter uses the same expression language. If no observation passes the filter the result is `NaN`.
+
+`Ctrough = min(IPRED, TAD < 1e-10)` reads a sample at a dose time only when the **dose record comes first**, and then it reads the post-dose row (a trough only for oral or lagged dosing). A trough listed before its dose, the usual NONMEM layout, has `TAD` equal to the whole interval, and so does a sample an `ADDL` dose time computes a rounding error past (`3 × 0.1 > 0.3`); filter those with `TAD > II - tol`. The trough before each next dose, whatever the record order, is the grid form `min(IPRED, window=II, step=dt)` below.
 
 #### On the model grid (`step=`, `window=`)
 

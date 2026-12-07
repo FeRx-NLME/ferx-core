@@ -52,6 +52,7 @@
   T_HALF = 0.6931472 / KE
 
   Cmax   = max(IPRED)
+  # Rows at a dose time whose dose record comes first (#3422)
   Cmin   = min(IPRED, TAD < 1e-10)
 
   # AUC from the predicted curve (does not use the ODE accumulator)

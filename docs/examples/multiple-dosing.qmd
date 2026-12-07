@@ -73,7 +73,7 @@ This is the contents of [`examples/warfarin_addl.ferx`](https://github.com/FeRx-
   maxiter = 300
 ```
 
-After ADDL expansion, `TAD` automatically resets to 0 at each expanded dose time, so `min(IPRED, TAD < 1e-10)` correctly captures the trough at every dosing interval.
+After ADDL expansion `TAD` resets to 0 at each expanded dose time, so `min(IPRED, TAD < 1e-10)` reads the rows sampled at a dose time **after** that dose. It does not see a sample listed before its dose record (it reads the whole interval, like NONMEM's record order), nor one an implied dose time computes a rounding error past: `0 + 3 × 0.1` is `0.30000000000000004`, after a sample written `0.3`. For the trough before each next dose regardless of record order, see the grid form `min(IPRED, window=24, step=0.1)` in [Derived columns](../model-file/derived.qmd#on-the-model-grid-step-window).
 
 ## Time-varying covariates across an ADDL train
 
