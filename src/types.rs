@@ -1396,7 +1396,8 @@ enum DataTadTie {
     RecordOrder,
     /// The dose-group convention of [`Subject::time_after_dose`]: a non-`SS` dose at
     /// the observation's time is skipped (`time < obs_t − 1e-12`), whichever side of
-    /// it the sample is listed; an `SS` dose there counts only when listed first, the
+    /// it the sample is listed; an `SS` dose there counts unless the reader moved the
+    /// sample one ULP below it (a sample listed before every co-timed dose), the
     /// [`Self::RecordOrder`] rule (#3422).
     DoseGroup,
 }

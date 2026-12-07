@@ -120,7 +120,7 @@ A filter can be applied as the second argument inside the parentheses:
 
 ```
 CmaxAfter12 = max(IPRED, TIME > 12)
-Ctrough      = min(IPRED, TAD < 1e-10)
+CtroughQ12   = min(IPRED, TAD > 11.5)
 CmaxD14      = max(IPRED, TAFD >= 312 && TAFD < 336)
 ```
 

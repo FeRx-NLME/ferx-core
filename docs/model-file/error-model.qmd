@@ -349,8 +349,8 @@ A bare sigma name keeps the legacy behaviour exactly ($m_k \equiv 1$).
   after it reads `0`. An observation **before the first dose** is dose group
   `0`: its offset from the first pre-dose record, `0` for a lone baseline,
   never missing. The sdtab `TAD`
-  column keeps NONMEM's record-order convention: `0` on the dosing-time row,
-  empty before the first dose. Because `TAD` here is engine-computed, a
+  column keeps NONMEM's record-order convention: `0` on the dosing-time row
+  listed after its dose, empty before the first dose. Because `TAD` here is engine-computed, a
   dataset column of that name cannot reach the error model while every other
   block reads it; a model that declares a `TAD` covariate *and* reads `TAD` in
   an `[error_model]` expression is rejected at parse time.

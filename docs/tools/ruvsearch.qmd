@@ -76,7 +76,8 @@ previous dose, `TAD = II`, or to dose group `0` at the first dose; at an `SS`
 dose, record order decides) and of a pre-dose sample (dose group `0`: its offset
 from the first pre-dose record, `0` for a lone baseline, so it counts in the
 quantiles as it does in Pharmpy's). Anchored against Pharmpy 2.4.0's
-`add_time_after_dose` at every same-`TIME` tie (#3422). A dataset with no dose at all has no time
+`add_time_after_dose` on the one-dose, one-sample tie shapes in
+`crates/ferx-search/tests/pharmpy/tad_ties` (#3422). A dataset with no dose at all has no time
 after dose to cut, and `time_varying` is not tested.
 The time-varying multiplier applies to every σ of the form, as Pharmpy
 multiplies every ε. On a later parent the features compose: after `power` is

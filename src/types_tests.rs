@@ -4391,11 +4391,13 @@ fn the_sdtab_tad_fallback_reads_an_addl_residual_above_the_sample_as_the_previou
 ///   `120⁻ − 100`, alone it reads `0`;
 /// - an `SS` dose counts only when listed first: listed after the sample, the sample
 ///   reads the previous dose (`120⁻ − 0`) or, with none, group `0` (`0`); listed before
-///   it, `0`.
+///   it, `0`. That last case carries a run-in record at `100`, so "that dose" (`0`) and
+///   "group 0" (`20`) differ there.
 ///
 /// Before the fix the run-in row read `−1.42e-14` (a first-dose arm with `1e-12` slack)
 /// and the `SS`-after rows read `12 − 1.42e-14` (the same slack on the `SS` arm).
-/// Mutations: restore either slack and its rows redden.
+/// Mutations: restore either slack and its rows redden; a strict `<` on the `SS` arm
+/// reddens the `SS`-before row (review of #3477, finding 1).
 #[test]
 fn dose_group_tad_follows_record_order_on_nudged_rows() {
     let at = 120f64.next_down();
@@ -4425,6 +4427,6 @@ fn dose_group_tad_follows_record_order_on_nudged_rows() {
     assert_eq!(bits(&ss_after, 2), want(&[at, 4.0]), "SS listed after: previous dose");
     let ss_first_after = subject(vec![ss(120.0)], vec![at, 124.0]);
     assert_eq!(bits(&ss_first_after, 2), want(&[0.0, 4.0]), "SS listed after: group 0");
-    let ss_before = subject(vec![ss(120.0)], vec![120.0, 124.0]);
-    assert_eq!(bits(&ss_before, 2), want(&[0.0, 4.0]), "SS listed before: that dose");
+    let ss_before = subject(vec![ss(120.0)], vec![100.0, 120.0, 124.0]);
+    assert_eq!(bits(&ss_before, 3), want(&[0.0, 0.0, 4.0]), "SS listed before: that dose");
 }

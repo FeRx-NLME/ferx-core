@@ -6,7 +6,7 @@ dose and an observation share a `TIME`, in both record orders.
 
 | File | What |
 |---|---|
-| `data.csv` | Ours. 9 subjects, one tie each: non-`SS` and `SS` doses, first and later doses, with and without a run-in record, sample listed before and after the dose. |
+| `data.csv` | Ours. 10 subjects, one tie each: non-`SS` and `SS` doses, first and later doses, with and without a run-in record, sample listed before and after the dose. |
 | `regenerate.py` | Ours. Runs Pharmpy's `add_time_after_dose` on `data.csv`. |
 | `pharmpy_tad.csv` | Pharmpy's `TAD` for every observation row, keyed by `ID` and `DV`. |
 
