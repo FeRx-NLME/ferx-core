@@ -350,9 +350,9 @@ where
 ///
 /// With [`AdaptiveInputs::with_etas`], each subject the [`SuppliedEtas`] carry is
 /// simulated at its own η in every replicate, instead of a draw from Ω; κ and a `Dv`
-/// monitor's assay are drawn as before. A supplied subject still consumes its
-/// draw from the η stream, so every other subject's drawn η is the one the same seed
-/// gives without supplied η.
+/// monitor's assay are drawn as before. Each subject's η is drawn on a stream keyed by
+/// its ID (#947), so every other subject's drawn η is the one the same seed gives
+/// without supplied η.
 ///
 /// # Errors
 ///
