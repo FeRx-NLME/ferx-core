@@ -74,7 +74,7 @@ cache_dir = "warfarin-globalsearch"
 | `[globalsearch.ga]` | | the GA's knobs, [below](#the-genetic-algorithm) |
 | `[rank] type` | `penalized` | any of the [rank types](search.qmd#ranking-strictness-and-run-settings) |
 | `[rank] cutoff` | none | a candidate is selected only when its fitness beats the **input's** by at least this much; the input is the final model otherwise (and, when the input fails the gate, the cutoff cannot be applied and the notes say so) |
-| `[rank.penalties]` | pyDarwin's | the [penalty schedule](#penalized-fitness), under any rank type |
+| `[rank.penalties]` | ferx's schedule (pyDarwin's documented values, plus `gate`) | the [penalty schedule](#penalized-fitness), under any rank type |
 
 ## The grid
 
@@ -113,7 +113,7 @@ than silent gaps:
   removed, `KA ~ WT` on an `ABSORPTION(INST)` candidate — renders to the
   same model as `none`. The relation is not written, the runner fits that
   model once (the second genome is a duplicate of the first), and the gene
-  is charged pyDarwin's *non-influential* penalty so the simpler genotype
+  is charged the *non-influential* penalty (its default is pyDarwin's) so the simpler genotype
   wins the tie.
 
 Covariate-only grids work on any model with a `[covariates]` block; a
@@ -129,10 +129,10 @@ truncates.
 
 ### The genetic algorithm
 
-The same operators as pyDarwin's GA, independently implemented and
-integer-coded (one gene per axis holding an allele index) rather than
-bit-coded, which is the same search space without the bit strings that
-encode nothing between two alleles:
+A standard GA, of the same kind pyDarwin runs, integer-coded (one gene
+per axis holding an allele index) rather than bit-coded, which is the same
+search space without the bit strings that encode nothing between two
+alleles:
 
 1. An initial population of `population_size` distinct random genomes.
 2. Each generation: evaluate, carry the `elites` best unchanged, then fill
@@ -151,8 +151,8 @@ encode nothing between two alleles:
 selection only, an individual's fitness is raised by `niche_penalty` times
 its crowding — Goldberg–Richardson's `Σ 1 − (d/r)^α` over the other
 individuals within `niche_radius`, with `α = sharing_alpha`. Ranking and the
-report use the raw fitness. This is the textbook linear form on Hamming
-distance. pyDarwin (checked against 3.2.0) uses a different sharing
+report use the raw fitness. This is Goldberg–Richardson sharing on
+Hamming distance. pyDarwin (checked against 3.2.0) uses a different sharing
 function, so the same `niche_penalty` does not mean the same thing in the
 two tools.
 
@@ -213,8 +213,8 @@ the correlation and condition-number charges to have anything to read.
 
 ### The gate and the penalties
 
-pyDarwin has penalties only; ferx has a strictness *gate* as well, and the
-two are kept distinct on purpose. The gate decides **eligibility** — a
+ferx has a strictness *gate* beside the penalties, and the two are kept
+distinct on purpose. The gate decides **eligibility** — a
 candidate that fails it is never selected, whatever its fitness. The
 penalties decide **rank** among the eligible, and they also give an
 ineligible candidate a finite fitness so the GA can still learn from it: a
@@ -224,8 +224,7 @@ statement than any one of them), a candidate with no fit gets `crash`. A
 model the search can never select therefore steers it without winning it,
 and the `fitness` column of the table is the criterion plus these charges.
 Set `gate = 0` to rank an ineligible fit on its criterion alone, or relax
-`[strictness]` for pyDarwin's own posture where every failure is a charge
-and nothing is excluded.
+`[strictness]` so that a failure the gate would exclude is only charged.
 
 ## When a global search beats stepwise, and when it does not
 
@@ -318,10 +317,10 @@ covariance step adds the covariance charge, and does not by itself add the
 correlation or condition-number charge, which read their own diagnostic
 when the fit reports it. pyDarwin (checked against
 3.2.0) combines these charges differently, so the same fit need not score
-the same in both tools. The GA uses the same operators —
-tournament selection, one-point crossover, mutation, elitism, fitness
-sharing, a periodic and final downhill search — over integer genes instead
-of bit strings, with the differences noted [above](#the-genetic-algorithm).
+the same in both tools. The GA shares pyDarwin's ingredients —
+tournament selection, crossover, mutation, elitism, fitness sharing,
+downhill search — implemented as described
+[above](#the-genetic-algorithm), over integer genes instead of bit strings.
 Three things are deliberately not taken:
 
 - **The template + tokens file pair.** It exists to compensate for not

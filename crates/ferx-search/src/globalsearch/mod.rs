@@ -155,7 +155,7 @@ impl GlobalsearchOptions {
             iiv_strategy: section.iiv_strategy,
             max_models: section.max_models.unwrap_or(DEFAULT_MAX_MODELS),
             ga: section.ga,
-            // pyDarwin's ranking is the point of the tool, so the file's
+            // The pyDarwin-style ranking is the point of the tool, so the file's
             // silence means penalized here, where every other tool reads it
             // as a BIC.
             rank: config.rank.kind.unwrap_or(RankType::Penalized),
@@ -831,7 +831,8 @@ impl<'a> Evaluator<'a> {
                 effects.push(effect.clone());
             } else {
                 // The structural choice removed the parameter: the gene
-                // changes nothing, and pyDarwin charges it for that.
+                // changes nothing, and the `non_influential` charge (a
+                // pyDarwin default) is applied for it.
                 non_influential += 1;
                 features.set(pair.clone(), format!("{} (non-influential)", effect.form_label()));
             }

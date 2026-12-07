@@ -55,8 +55,9 @@
 use ferx_core::{max_abs_correlation, CovarianceStatus, FitResult};
 use serde::{Deserialize, Serialize};
 
-/// The penalty schedule. Every field has pyDarwin's default, so a
-/// `[rank.penalties]` table states only what it changes.
+/// The penalty schedule. Every field but `gate` (ferx's own) defaults to
+/// pyDarwin's documented value, so a `[rank.penalties]` table states only
+/// what it changes.
 ///
 /// `Copy`, because it travels inside [`Criterion`](super::Criterion), which
 /// the runner copies into every result and the manifest.

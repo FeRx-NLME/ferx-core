@@ -19,8 +19,9 @@
 //! (Goldberg & Richardson 1987 for fitness sharing) and pyDarwin's
 //! published documentation (ideas and option names only). No pyDarwin
 //! (GPL-3.0) or DEAP code is translated here. An audit against pyDarwin
-//! 3.2.0 (PR #3492) found the operators implemented differently throughout
-//! (sharing formula and distance, niche selection, downhill loop, elitism).
+//! 3.2.0 (PR #3492) found no translated code, and the sharing formula and
+//! distance, niche selection, downhill loop and elitism implemented
+//! differently.
 //!
 //! 1. An initial population of distinct random genomes.
 //! 2. Each generation: evaluate, keep the `elites` best, then fill the
