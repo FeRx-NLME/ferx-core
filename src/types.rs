@@ -3765,6 +3765,10 @@ pub struct RuvMagnitude {
     /// so the scan runs only when an expression can see the result. Set by
     /// the parser; `false` for every model built before this field existed.
     pub(crate) uses_tad: bool,
+    /// Whether every multiplier and exponent expression reads θ and numbers only (#2928):
+    /// no `TIME`, `TAD`, covariate or column-indexed θ, so the magnitude is one number on
+    /// every row at any θ, a prediction it reads ([`Self::reads_prediction`]) aside. `false` for a magnitude not built by the parser.
+    pub(crate) theta_only: bool,
     /// Per-endpoint magnitudes of a `CMT=N:` or `if/else` block (#2731), keyed as
     /// [`ErrorSpec::obs_key`] keys the row: the data `CMT` for `PerCmt`, the branch
     /// index for `Selected`. An endpoint with only bare sigmas has no entry, and its

@@ -5356,18 +5356,27 @@ fn residual_correlation_partly_confounded_eta(
 }
 
 /// Whether `model`'s residual magnitude (a magnitude expression or `weight =`) is one number
-/// on every observation of `population`, as the #2928 gate needs for `cs` and an additive eta
-/// to give the same covariance: none at all, or a θ-free one that reads no prediction (so the
-/// data fix it, whatever θ the fit visits) and is equal on every row (`weight = 1`,
-/// `additive(ADD_ERR * 2)`). A θ-dependent magnitude is declined, though one that reads only
-/// θ is constant too.
+/// on every observation of `population` at every θ the fit can visit, as the #2928 gate needs
+/// for `cs` and an additive eta to give the same covariance. It is when there is none, and
+/// otherwise only when it reads no prediction and either reads θ and numbers only
+/// (`weight = 1`, `additive(ADD_ERR * SCALE)`, `SCALE` held or not), or reads no θ and is
+/// equal on every row, since the data then fix it (a covariate that is one value throughout).
+/// A magnitude reading both θ and a row value is declined. A per-endpoint magnitude never
+/// reaches here: the parser refuses a `correlation` line next to a `CMT=N:` or `if … else`
+/// error model.
 fn residual_magnitude_is_constant(
     model: &CompiledModel, population: &Population, theta: &[f64],
 ) -> bool {
     let Some(mag) = &model.ruv_magnitude else {
         return true;
     };
-    if mag.theta_dependent || mag.reads_prediction() {
+    if mag.reads_prediction() {
+        return false;
+    }
+    if mag.theta_only {
+        return true;
+    }
+    if mag.theta_dependent {
         return false;
     }
     let mut rows =

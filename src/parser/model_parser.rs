@@ -22692,6 +22692,9 @@ fn build_ruv_magnitude(
     // dose scan behind it runs only for a model that can see the result
     // (`RuvMagnitude::uses_tad`).
     let mut uses_tad = false;
+    // Whether any expression reads something that can change from row to row
+    // (`RuvMagnitude::theta_only`).
+    let mut reads_rows = false;
     let (args, exponent): (&[String], Option<&String>) = match single_error_args {
         Some((_em, args, exponent)) => (args, exponent.as_ref()),
         None => (&[], None),
@@ -22795,6 +22798,19 @@ fn build_ruv_magnitude(
                 if matches!(e, Expression::Variable(name) if name.eq_ignore_ascii_case("TAD")) {
                     uses_tad = true;
                 }
+                reads_rows |= match e {
+                    // The scaled sigma is bound to 1, `MACHEPS` is a number.
+                    Expression::Variable(name) => {
+                        sigma_name != Some(name.as_str()) && !name.eq_ignore_ascii_case("MACHEPS")
+                    }
+                    Expression::Literal(_)
+                    | Expression::Theta(_)
+                    | Expression::BinOp(..)
+                    | Expression::UnaryFn(..)
+                    | Expression::Power(..)
+                    | Expression::Conditional(..) => false,
+                    _ => true,
+                };
             });
             collect_covariates(&expr, &mut used_covs);
             let deriv = compile_ruv_mag_deriv_program(&expr, sigma_name, theta_names.len());
@@ -22934,6 +22950,7 @@ fn build_ruv_magnitude(
         rm.per_sigma_exponent = per_sigma_exponent;
         rm.per_sigma_exponent_deriv = per_sigma_exponent_deriv;
         rm.uses_tad = uses_tad;
+        rm.theta_only = !reads_rows;
         rm.per_endpoint = per_endpoint;
         rm.per_sigma_pred = per_sigma_pred;
         Some(rm)

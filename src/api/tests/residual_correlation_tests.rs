@@ -705,12 +705,14 @@ fn a_held_rho_sigma_or_omega_lifts_the_eta_gate() {
     }
 }
 
-/// #2928 review round 7: a residual magnitude that is one number on every row, and an
+/// #2928 review rounds 7 and 8: a residual magnitude that is one number on every row (θ-free
+/// and constant over the data, or built from θ alone, held or free), and an
 /// `iiv_on_ruv` eta held at a zero variance, leave the error homoscedastic, so the model is
 /// refused like the plain one; the twins whose magnitude varies, or whose eta can move, are
 /// not. `weight = 1 + TVSL * TIME` at `TVSL = 0` is one number at these θ but not elsewhere.
 /// Dies under: `residual_magnitude_is_constant` returning false for any magnitude (the
-/// constant rows), comparing no rows (the TIME row), skipping its θ-dependence test (the
+/// constant rows) or ignoring `theta_only` (the two θ-multiple rows), `theta_only` blind to
+/// `TIME` in a condition (the `if (TIME > 1)` row), comparing no rows (the TIME row), skipping its θ-dependence test (the
 /// `TVSL = 0` row) or its prediction test (the `IPRED` row); `inert_ruv_eta` ignoring the
 /// variance (the held-0.1 row) or the FIX flag (the free-zero row).
 #[test]
@@ -724,6 +726,11 @@ fn a_constant_magnitude_or_a_held_zero_ruv_eta_keeps_the_eta_gate() {
         parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
     };
     let error = |e: &str| intercept_model("TVE0 + ETA_E0", e, "cs");
+    let scale = |decl: &str| {
+        let src = intercept_src("TVE0 + ETA_E0", "additive(ADD_ERR * SCALE)", "cs")
+            .replace("  sigma ADD_ERR", &format!("  theta SCALE({decl})\n  sigma ADD_ERR"));
+        parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
+    };
     let tvsl_zero = {
         let m = error("additive(ADD_ERR) weight = 1 + TVSL * TIME");
         let mut p = m.default_params.clone();
@@ -735,6 +742,14 @@ fn a_constant_magnitude_or_a_held_zero_ruv_eta_keeps_the_eta_gate() {
         ("weight = 1", error("additive(ADD_ERR) weight = 1"), None, 1),
         ("a constant multiple", error("additive(ADD_ERR * 2)"), None, 1),
         ("iiv_on_ruv held at 0", ruv("0 FIX"), None, 1),
+        ("a held θ multiple (review round 8)", scale("2.0, FIX"), None, 1),
+        ("a free θ multiple", scale("2.0, 0.1, 10.0"), None, 1),
+        (
+            "a θ chosen by TIME, equal at these θ",
+            error("additive(ADD_ERR) weight = if (TIME > 1) TVE0 else 10"),
+            None,
+            0,
+        ),
         ("weight = 1 + TIME", error("additive(ADD_ERR) weight = 1 + TIME"), None, 0),
         ("weight = 1 + TVSL * TIME at TVSL = 0", tvsl_zero.0, Some(tvsl_zero.1), 0),
         ("a multiple of IPRED", error("additive(ADD_ERR * (1 + IPRED))"), None, 0),

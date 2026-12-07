@@ -288,7 +288,8 @@ it.
   when `SCALE` starts at 0; a `FIX`ed θ counts as its value), and none through a state, an `if`
   condition, or `if` branches that move it by different amounts. A log-normal η, a proportional,
   combined, weighted or log-transformed error (a `weight =` or magnitude that is one
-  number on every row, such as `weight = 1`, still counts as additive), `iiv_on_ruv`
+  number on every row, such as `weight = 1` or `additive(ADD_ERR * SCALE)` with
+  `SCALE` a θ, still counts as additive), `iiv_on_ruv`
   (which rescales `cs` subject by subject and not the η, unless its η is held at a
   zero variance), an η that moves
   two `y[CMT=…]` readouts by different amounts, and `ar1`/`car1` are not refused:
