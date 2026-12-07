@@ -5,7 +5,9 @@
 ///
 /// Two-phase step-size schedule (Monolix convention):
 ///   Phase 1 (exploration, k ≤ K1):  γₖ = 1          — rapid basin convergence
-///   Phase 2 (convergence, k > K1):  γₖ = 1/(k−K1)   — almost-sure convergence to MLE
+///   Phase 2 (convergence, k > K1):  γₖ = (k−K1)^-α  — almost-sure convergence to MLE
+///                                   (α = `saem_step_exponent`, default 0.6; α = 1
+///                                   is the classical 1/(k−K1), #3433)
 use crate::estimation::covariate_mu_ref::GroupStepInput;
 use crate::estimation::fixed_eta_gradient::{
     obs_nll_subject_into_iov, obs_nll_subject_into_iov_memo, obs_nll_subject_score,
@@ -1752,8 +1754,8 @@ struct SaemState {
 
 /// SA step `γ_k` at 1-based outer iteration `k`: `1` through the `k1`
 /// exploration iterations, then `(k − k1)^-α` (#3433). `α = 1` is spelled
-/// `1/(k − k1)` so the default schedule stays bit-identical to the one it
-/// replaced.
+/// `1/(k − k1)` so `saem_step_exponent = 1` reproduces the pre-#3433 default
+/// schedule bit for bit.
 fn sa_step(k: usize, k1: usize, alpha: f64) -> f64 {
     if k <= k1 {
         1.0
@@ -7733,8 +7735,8 @@ mod tests {
         );
     }
 
-    /// `γ_k` is 1 through exploration; at the default `α = 1` it is exactly the
-    /// pre-#3433 `1/(k − k1)`, bit for bit, and a smaller `α` decays slower.
+    /// `γ_k` is 1 through exploration; at `α = 1` it is exactly the pre-#3433
+    /// `1/(k − k1)`, bit for bit, and a smaller `α` (the default 0.6) decays slower.
     #[test]
     fn sa_step_schedule() {
         let k1 = 5;

@@ -69,6 +69,13 @@ Why SAEM used to sit low (#3306, #3433; macOS arm64, seeds 1–20):
   shrinkage. Since #3433 the default step is γ = k^-0.6 (`saem_step_exponent`), which moves
   the mean from 0.1521 (sd 0.0222) to 0.1603 at 200 iterations and to 0.1593 (sd 0.0081)
   at 1000. Polyak–Ruppert averaging of the iterates on top did not help (0.1583–0.1604).
+- **History: the low mean is not the original behaviour, but the original was not right
+  either.** At `0caf62126` (#718, where this anchor was added; same model file and data,
+  macOS arm64, release CLI) seeds 1–20 give mean 0.1825 (sd 0.0204, SE 0.0046; range
+  0.146–0.215; 16 of 20 above the GLMM), TVLAMBDA mean 0.1438. That is 3.9 SE *above* the
+  MLE; that commit's single seed-31 row (0.1699) read as agreement. So between #718 and
+  `3e3c1be7d` the mean moved from 0.1825 to 0.1512, 3.4–3.9 SE on either side of the MLE.
+  The cause of that move has not been bisected.
 - **What remains.** Long chains settle near 0.160 (`n_convergence = 2000`, 10 seeds: mean
   0.1604, sd 0.0036), with the FOCE/Laplace OFV within 0.01 of 1748.493. More MH steps
   per iteration close part of it (`n_mh_steps = 60`, 5000 iterations: 0.1627), so the
@@ -78,7 +85,8 @@ Why SAEM used to sit low (#3306, #3433; macOS arm64, seeds 1–20):
   ends at mean 0.1535 (ω² still climbing at an EM rate near 1), and started at the MLE
   with Ω held through exploration the default settles at 0.1625 (`n_convergence = 3000`,
   10 seeds, SE 0.0010), a fixed-point offset of about 0.002. A parameter-expanded SAEM
-  (Lavielle & Meza 2007) is the candidate accelerator for the drift.
+  (Lavielle & Meza 2007) is the candidate accelerator for the drift (#3495); the offset
+  is #3496.
 
 The FOCEI and SAEM rows were measured on macOS arm64 at the #3433 commit; the FOCEI row
 also at `3e3c1be7d` on Linux aarch64, which agreed to every printed digit. Rerun them

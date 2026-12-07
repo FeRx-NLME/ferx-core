@@ -1634,7 +1634,8 @@ fn rtte_saem_omega2_over_seeds(alpha: f64) -> (f64, f64) {
 /// settles at 0.1625 (10 seeds, SE 0.0010). So about 0.002 is a fixed-point offset of
 /// the E-step, and the rest is drift that a step schedule cannot hurry. Closing it needs
 /// an accelerator such as parameter-expanded SAEM (Lavielle & Meza 2007), a separate
-/// change.
+/// change. Tighten this band to 1 SE once #3495 (PX-SAEM) and #3496 (the E-step
+/// offset) land; 2 SE is the maintainer's decision for #3433.
 #[test]
 fn rtte_saem_seed_mean_omega_matches_glmm_mle() {
     const GLMM_OMEGA2: f64 = 0.16455;
