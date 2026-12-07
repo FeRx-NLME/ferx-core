@@ -5248,7 +5248,7 @@ pub fn parse_full_model_with(
             &states.readout(&readout, blocks.contains_key("scaling")),
             &states,
             &eta_names_bsv,
-            &thetas.iter().map(|t| t.init).collect::<Vec<_>>(),
+            &thetas.iter().map(|t| (t.init, t.fixed)).collect::<Vec<_>>(),
         ),
         None => Vec::new(),
     };
@@ -25447,7 +25447,8 @@ fn level_block_eta_coupling(
 /// `c` is a function of θ, so two spellings are compared in closed form ([`PopConst`]):
 /// equal only when they expand to the same terms, so `TVV * ETA` matches `ETA * TVV` but `S`
 /// never matches `sqrt(S * S)`, which is `-S` for a negative `S`. `c` counts as nonzero when
-/// its terms do not cancel and it is nonzero at the θ initial values `theta_init`.
+/// its terms do not cancel ([`PopConst::is_nonzero`]); a FIXed θ is the number it is held at.
+/// `thetas` is each θ's initial value and FIX flag.
 ///
 /// `readout` is every `y` readout with the states in place ([`StateInputs::readout`]).
 /// Sufficient, not necessary: an `η` that reaches a state, sits in an `if` condition, takes
@@ -25456,11 +25457,11 @@ fn level_block_eta_coupling(
 /// listed.
 fn etas_additive_in_y(
     stmts: &[Statement], readout: &[Expression], states: &StateInputs, eta_names: &[String],
-    theta_init: &[f64],
+    thetas: &[(f64, bool)],
 ) -> Vec<String> {
     struct Ctx<'s, 'a> {
         assigns: &'s [CouplingAssign<'a>],
-        theta_init: &'s [f64],
+        thetas: &'s [(f64, bool)],
         k: usize,
     }
     /// The one definition a read of `v` resolves to, when it is unconditional.
@@ -25478,7 +25479,10 @@ fn etas_additive_in_y(
     fn value(e: &Expression, reach: &Reach<'_>, cx: &Ctx<'_, '_>) -> Option<PopConst> {
         match e {
             Expression::Literal(c) => PopConst::number(*c),
-            Expression::Theta(i) => PopConst::theta(*i, *cx.theta_init.get(*i)?),
+            Expression::Theta(i) => match *cx.thetas.get(*i)? {
+                (init, true) => PopConst::number(init),
+                (init, false) => PopConst::theta(*i, init),
+            },
             Expression::Variable(v) => {
                 let a = sole_def(v, reach, cx.assigns)?;
                 value(a.rhs, &a.reach_in, cx)
@@ -25578,7 +25582,7 @@ fn etas_additive_in_y(
         .iter()
         .enumerate()
         .filter(|&(k, name)| {
-            let cx = Ctx { assigns: &assigns, theta_init, k };
+            let cx = Ctx { assigns: &assigns, thetas, k };
             let reaches_state = !states.stateless
                 && (states.tokens.contains(name)
                     || states.feeds.iter().any(|f| {
@@ -25634,8 +25638,14 @@ impl PopConst {
     fn is_zero(&self) -> bool {
         self.terms.is_empty()
     }
+    /// Not zero as a function of the free θ. Terms that do not cancel over the θ alone are
+    /// a nonzero Laurent polynomial, which no open set of θ zeroes, whatever the starting
+    /// value (`S * ETA` with `S` starting at 0). The other atoms can cancel between
+    /// themselves (`sqrt(S * S) - S` is zero for a positive `S`), so such terms count only
+    /// when their value at the θ initial values is nonzero.
     fn is_nonzero(&self) -> bool {
-        !self.is_zero() && self.at_init != 0.0
+        let theta_only = self.terms.keys().flatten().all(|(a, _)| a.starts_with('θ'));
+        !self.is_zero() && (theta_only || self.at_init != 0.0)
     }
     /// The number this is, when it has no atom.
     fn as_number(&self) -> Option<f64> {

@@ -704,3 +704,24 @@ fn a_held_rho_sigma_or_omega_lifts_the_eta_gate() {
         }
     }
 }
+
+/// #2928 review round 6: a binary endpoint reads `ETA_E0` without ρ or σ, so it can identify
+/// ω on its own; the eta gate stays quiet (`E_RESIDUAL_CORRELATION_SCOPE` refuses the model,
+/// for its own reason). `[binary_model]` needs the `survival` feature.
+/// Dies under: `subject_partition_match`'s `has_non_gaussian` test dropped.
+#[cfg(feature = "survival")]
+#[test]
+fn a_non_gaussian_endpoint_lifts_the_eta_gate() {
+    let whole: &[&[(f64, f64)]] =
+        &[&[(1.0, 0.0), (1.0, 1.0), (1.0, 2.0)], &[(2.0, 0.0), (2.0, 1.0), (2.0, 2.0)]];
+    let pop = population(whole);
+    let src = intercept_src("TVE0 + ETA_E0", "additive(ADD_ERR)", "cs");
+    let base = parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model;
+    assert_eq!(eta_gate(&base, &pop).0.len(), 1, "the continuous-only twin refuses");
+    let src = src
+        .replace("[fit_options]", "[binary_model]\n  cmt   = 2\n  logit = E0 - 10\n[fit_options]");
+    let m = parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model;
+    assert!(m.has_non_gaussian(), "the twin carries a binary endpoint");
+    let (errs, warns) = eta_gate(&m, &pop);
+    assert!(errs.is_empty() && warns.is_empty(), "{errs:#?} {warns:#?}");
+}

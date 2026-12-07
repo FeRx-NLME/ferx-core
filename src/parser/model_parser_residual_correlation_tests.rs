@@ -326,7 +326,7 @@ fn additive_etas(indiv: &str, y: &str) -> Vec<String> {
     let src = format!(
         "[parameters]\n  theta TVE0(10.0, 0.1, 100.0)\n  theta TVSL(0.5, -10.0, 10.0)\n  \
          theta RHO(0.3, 0.0, 0.95)\n  theta NEG(-1.0, -2.0, -0.5)\n  \
-         omega ETA_E0 ~ 1.0\n  omega ETA_SL ~ 0.1\n  sigma ADD_ERR ~ 0.5 (sd)\n[individual_parameters]\n{indiv}\n[structural_model]\n  \
+         theta ZERO(0.0, -1.0, 1.0)\n  theta HELD(2.0, FIX)\n  omega ETA_E0 ~ 1.0\n  omega ETA_SL ~ 0.1\n  sigma ADD_ERR ~ 0.5 (sd)\n[individual_parameters]\n{indiv}\n[structural_model]\n  \
          y = {y}\n[error_model]\n  DV ~ additive(ADD_ERR)\n  correlation cs(RHO) by ID\n"
     );
     let m = parse_model_string(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
@@ -344,7 +344,9 @@ fn additive_etas(indiv: &str, y: &str) -> Vec<String> {
 /// or declining every conditional definition (the two "alike" rows). Review round 5: `PopConst`
 /// comparing by value at one θ (the `S` / `sqrt(S * S)` row), dropping the call's name from an
 /// atom (the `exp` / `sqrt` row), not expanding a whole-number power (the three-ways row), or
-/// calling a coefficient nonzero that is zero at the θ initial values (the positive-`S` row).
+/// calling a coefficient with a `sqrt` nonzero that is zero at the θ initial values (the
+/// positive-`S` row). Review round 6: `is_nonzero` reading the initial value of a θ-only
+/// coefficient (the starts-at-zero row), or a FIXed θ read as free (the two FIXed rows).
 #[test]
 fn an_eta_is_additive_in_y_when_only_plus_and_minus_reach_it() {
     let sl = "  SL = TVSL * exp(ETA_SL)";
@@ -403,6 +405,22 @@ fn an_eta_is_additive_in_y_when_only_plus_and_minus_reach_it() {
             "E0 + SL * TIME",
             &[],
         ),
+        (
+            "a θ coefficient that starts at zero (review round 6)",
+            format!("  E0 = TVE0 + ZERO * ETA_E0\n{sl}"),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        (
+            "a FIXed θ is the number it is held at",
+            format!(
+                "  if (TIME > 1) {{\n    E0 = TVE0 + HELD * ETA_E0\n  }} else {{\n    \
+                 E0 = TVE0 + 2 * ETA_E0\n  }}\n{sl}"
+            ),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        ("a FIXed θ that cancels", format!("  E0 = TVE0 + (HELD - 2) * ETA_E0\n{sl}"), "E0 + SL * TIME", &[]),
         (
             "`exp(θ)` and `sqrt(θ)` on two branches",
             format!(
@@ -538,4 +556,17 @@ fn per_cmt_readouts_need_one_common_coefficient() {
         let m = parse_model_string(&src).unwrap_or_else(|e| panic!("{label}: {e}\n{src}"));
         assert_eq!(m.etas_additive_in_y, *want, "{label}");
     }
+}
+
+/// #2928 review round 6: a correlation θ that the mean also reads would identify ρ apart from
+/// the line, but no such model reaches the gate: the parser refuses a correlation θ that any
+/// model expression reads.
+#[test]
+fn a_correlation_theta_read_by_the_mean_is_refused_at_parse() {
+    let src = "[parameters]\n  theta TVE0(10.0, 0.1, 100.0)\n  theta RHO(0.3, 0.0, 0.95)\n  \
+               omega ETA_E0 ~ 1.0\n  sigma ADD_ERR ~ 0.5 (sd)\n[individual_parameters]\n  \
+               E0 = TVE0 + ETA_E0\n[structural_model]\n  y = E0 + RHO * TIME\n[error_model]\n  \
+               DV ~ additive(ADD_ERR)\n  correlation cs(RHO) by ID\n";
+    let err = parse_model_string(src).expect_err("RHO in the mean");
+    assert!(err.contains("theta `RHO` is also used by a model expression"), "{err}");
 }

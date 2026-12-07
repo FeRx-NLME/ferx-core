@@ -5384,9 +5384,13 @@ fn subject_partition_match(
         })
         .cloned()
         .collect();
+    // A time-to-event, binary, count or Markov endpoint reads the random effects without
+    // ρ or σ, so it can identify their variance on its own (such a model is refused by
+    // `E_RESIDUAL_CORRELATION_SCOPE` anyway, for a reason of its own).
     if serial.kind != crate::types::ResidualSerialKind::Cs
         || etas.is_empty()
         || !homoscedastic
+        || model.has_non_gaussian()
         || fixed(&params.theta_fixed, serial.rho_theta)
         || fixed(&params.sigma_fixed, 0)
     {
