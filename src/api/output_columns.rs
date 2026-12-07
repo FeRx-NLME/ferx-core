@@ -943,6 +943,21 @@ pub(crate) fn compute_extra_output_columns(
                                 // consistent with per-obs compartment_states being empty
                                 // for IOV subjects. W_DERIVED_CMT_IOV_UNSUPPORTED explains why.
                                 vec![]
+                            } else if model.ode_spec.is_none() && served.ode_spec.is_some() {
+                                // A closed-form transit/IG subject its ODE twin serves: the
+                                // twin's states in the closed form's layout, on the engine the
+                                // per-obs states take — whatever reroutes it, `TIME`, a
+                                // time-varying covariate or an on/off row included (#3179).
+                                crate::pk::twin_states_on_grid(
+                                    model,
+                                    served,
+                                    subject,
+                                    theta,
+                                    grid_eta_full,
+                                    grid_cov,
+                                    &readouts,
+                                    &grid_times,
+                                )
                             } else if crate::parser::model_parser::compiled_model_uses_time_builtin(
                                 model,
                             ) {
@@ -975,9 +990,7 @@ pub(crate) fn compute_extra_output_columns(
                                 // for widening: its ODE branch returns populated states
                                 // for an `[odes]` model (`uses_time` routes to
                                 // `ode_predictions_event_driven_with_states`, which
-                                // still computes states via `ode_dense_solve_states`),
-                                // and empty states only for a twin-served closed-form
-                                // subject outside `twin_states_mappable` (#1580, #3179).
+                                // still computes states via `ode_dense_solve_states`).
                                 // Widening here would make a `[derived]`
                                 // integral NaN while the adjacent per-obs
                                 // `compartments[i]` column stayed finite.
@@ -988,14 +1001,7 @@ pub(crate) fn compute_extra_output_columns(
                                 // window (#2732). NaN, like every case here with no valid
                                 // answer.
                                 vec![]
-                            } else if let Some(ode) = served.ode_spec.as_ref().filter(|_| {
-                                // A closed-form transit/IG subject its ODE twin serves takes the
-                                // twin's dense solve, mapped into the closed form's layout, as
-                                // per-obs (#3179) — or none where that mapping does not apply,
-                                // also as per-obs (#1580).
-                                model.ode_spec.is_some()
-                                    || crate::pk::twin_states_mappable(served, subject)
-                            }) {
+                            } else if let Some(ref ode) = model.ode_spec {
                                 // Time-independent params: the disposition is one snapshot
                                 // (t=0) across the grid; the ODE solver supplies its own clock.
                                 // Every dose-record quantity — absorption kernel, pathway
@@ -1004,43 +1010,22 @@ pub(crate) fn compute_extra_output_columns(
                                 // (#1575), as IPRED and the per-obs states read it: a
                                 // time-varying covariate on one of them is not frozen at
                                 // `grid_cov`.
-                                let pk_j =
-                                    (served.pk_param_fn)(theta, grid_eta_full, grid_cov, 0.0);
+                                let pk_j = (model.pk_param_fn)(theta, grid_eta_full, grid_cov, 0.0);
                                 let mut pk_at_dose = Vec::new();
                                 crate::pk::compute_dose_pk_params_into(
-                                    served,
+                                    model,
                                     subject,
                                     theta,
                                     grid_eta_full,
                                     &mut pk_at_dose,
                                 );
-                                let states =
-                                    crate::ode::predictions::ode_dense_solve_states_reading(
-                                        ode,
-                                        &pk_j.values,
-                                        crate::ode::predictions::DoseReads::PerDose(&pk_at_dose),
-                                        subject,
-                                        &grid_times,
-                                    );
-                                if model.ode_spec.is_some() {
-                                    states
-                                } else {
-                                    crate::pk::twin_states_in_closed_form_layout(
-                                        model,
-                                        &pk_j.values,
-                                        ode,
-                                        subject,
-                                        theta,
-                                        grid_eta_full,
-                                        grid_cov,
-                                        &grid_times,
-                                        states,
-                                    )
-                                }
-                            } else if served.ode_spec.is_some() {
-                                // A twin-served subject outside `twin_states_mappable`: no
-                                // states in the closed form's layout, as per-obs (#1580).
-                                vec![]
+                                crate::ode::predictions::ode_dense_solve_states_reading(
+                                    ode,
+                                    &pk_j.values,
+                                    crate::ode::predictions::DoseReads::PerDose(&pk_at_dose),
+                                    subject,
+                                    &grid_times,
+                                )
                             } else if model.is_algebraic() {
                                 // A compartment-free model (#811) has no compartments to
                                 // report on the grid, and its `pk_model` is a placeholder the

@@ -2555,102 +2555,81 @@ fn twin_served_transit_states_match_the_closed_form() {
 }
 
 /// #3179: the `[derived]` grid integrals of a twin-served transit subject map the twin's
-/// dense states as the per-observation reads do: with an observation at every grid point,
-/// each grid trapezoid equals the trapezoid of the per-observation column (realised worst
-/// 5.7e-16 on macOS arm64, bound 1e-9: the two solves take the same steps), and no
-/// `W_DERIVED_CMT_TWIN_ANALYTICAL` is raised. Dropping the grid side's `/ V` or its `depot`
-/// misses by the volume, or by the whole depot AUC.
+/// states as the per-observation reads do — on one dense pass (an `SS=1` dose, an infusion)
+/// and on the twin's event-driven walk (a `CL` that reads `TIME`, which before #3179 read
+/// `NaN`). With an observation at every grid point, each grid trapezoid equals the trapezoid
+/// of the per-observation column; `CEN` is the sdtab `IPRED`; nothing is warned. Realised
+/// worst relative gap (macOS arm64) 5.7e-16 on the dense pass (the same steps) and 0 on the
+/// walk (a readout at a record time reads the walk's own state there); bound 1e-12. Dropping the grid side's `/ V` or its `depot` misses by the volume,
+/// or by the whole depot AUC.
 #[test]
 fn twin_served_transit_grid_integrals_agree_with_the_per_obs_reads() {
-    let parsed = ferx_core::parser::model_parser::parse_full_model(&transit_derived_model(false))
-        .expect("model must parse");
-    let model = parsed.model;
+    let plain = transit_derived_model(false);
+    let time =
+        plain.replace("CL = TVCL * exp(ETA_CL)", "CL = TVCL * exp(ETA_CL) * (1 + 0.05 * TIME)");
     let times: Vec<f64> = (0..=80).map(|k| k as f64 * 0.1).collect();
     let dv: Vec<f64> = times.iter().map(|t| 1.0 + 0.1 * t).collect();
     let n = times.len();
-    let subjects: Vec<_> = [
-        ("ss", DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0)),
-        ("infusion", DoseEvent::new(0.0, 100.0, 1, 50.0, false, 0.0)),
-    ]
-    .into_iter()
-    .map(|(id, dose)| common::subject(id, vec![dose], times.clone(), dv.clone(), vec![2; n]))
-    .collect();
-    let pop = Population {
-        covariate_names: vec![],
-        dv_column: "DV".into(),
-        input_columns: vec![],
-        exclusions: None,
-        warnings: vec![],
-        subjects,
-    };
-    let mut opts = parsed.fit_options;
-    opts.verbose = false;
-    let result = fit(&model, &pop, &model.default_params, &opts).expect("fit must not error");
-    assert!(
-        !result.warnings.iter().any(|w| w.starts_with("W_DERIVED_CMT_TWIN_ANALYTICAL")),
-        "{:?}",
-        result.warnings
-    );
-    let mut worst = 0.0_f64;
-    for sr in &result.subjects {
-        let col = |name: &str| {
-            sr.extra_columns.iter().find(|(c, _)| c == name).expect("column").1.clone()
+    let ss = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0);
+    let infusion = DoseEvent::new(0.0, 100.0, 1, 50.0, false, 0.0);
+    let mut worst = [0.0_f64; 2];
+    for (src, doses, slot) in [(&plain, vec![ss, infusion.clone()], 0), (&time, vec![infusion], 1)]
+    {
+        let parsed =
+            ferx_core::parser::model_parser::parse_full_model(src).expect("model must parse");
+        let model = parsed.model;
+        let subjects: Vec<_> = doses
+            .into_iter()
+            .enumerate()
+            .map(|(i, dose)| {
+                common::subject(&i.to_string(), vec![dose], times.clone(), dv.clone(), vec![2; n])
+            })
+            .collect();
+        for sub in &subjects {
+            assert!(model.effective_for(sub).ode_spec.is_some(), "the twin serves {}", sub.id);
+        }
+        let pop = Population {
+            covariate_names: vec![],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+            subjects,
         };
-        for (read, auc) in [("DEP", "AUC_DEP"), ("CEN", "AUC_CEN")] {
-            let r = col(read);
-            assert!(
-                r.iter().all(|x| x.is_finite()) && r.iter().any(|&x| x > 0.0),
-                "{}: {read}",
-                sr.id
-            );
-            let trapz: f64 = r.windows(2).map(|w| 0.05 * (w[0] + w[1])).sum();
-            let grid = col(auc)[0];
-            let rel = (grid - trapz).abs() / trapz;
-            assert!(rel.is_finite(), "non-finite gap {rel}");
-            worst = worst.max(rel);
-            assert!(
-                rel < 1e-9,
-                "{} {auc}: grid {grid} vs per-obs trapezoid {trapz} (rel {rel:e})",
-                sr.id
-            );
+        let mut opts = parsed.fit_options;
+        opts.verbose = false;
+        let result = fit(&model, &pop, &model.default_params, &opts).expect("fit must not error");
+        assert!(
+            !result.warnings.iter().any(|w| w.starts_with("W_DERIVED_CMT")),
+            "{:?}",
+            result.warnings
+        );
+        for sr in &result.subjects {
+            let col = |name: &str| {
+                sr.extra_columns.iter().find(|(c, _)| c == name).expect("column").1.clone()
+            };
+            for (c, ip) in col("CEN").iter().zip(&sr.ipred) {
+                assert!((c - ip).abs() <= 1e-12 * ip.abs(), "{}: CEN {c} vs IPRED {ip}", sr.id);
+            }
+            for (read, auc) in [("DEP", "AUC_DEP"), ("CEN", "AUC_CEN")] {
+                let r = col(read);
+                assert!(
+                    r.iter().all(|x| x.is_finite()) && r.iter().any(|&x| x > 0.0),
+                    "{}: {read}",
+                    sr.id
+                );
+                let trapz: f64 = r.windows(2).map(|w| 0.05 * (w[0] + w[1])).sum();
+                let grid = col(auc)[0];
+                let rel = (grid - trapz).abs() / trapz;
+                assert!(rel.is_finite(), "non-finite gap {rel}");
+                worst[slot] = worst[slot].max(rel);
+                assert!(
+                    rel < 1e-12,
+                    "{} {auc}: grid {grid} vs per-obs trapezoid {trapz} (rel {rel:e})",
+                    sr.id
+                );
+            }
         }
     }
-    eprintln!("worst grid vs per-obs relative gap {worst:e}");
-}
-
-/// #1580, what is left of it after #3179: a transit subject the ODE twin serves along a
-/// changing timeline (here a `CL` that reads `TIME`) has no states in the closed form's
-/// layout; its `[derived]` compartment reads, per-obs and on the integral grid, are NaN with
-/// `W_DERIVED_CMT_TWIN_ANALYTICAL`. The same infusion subject under a `CL` that does not read
-/// `TIME` is mapped (`twin_served_transit_grid_integrals_agree_with_the_per_obs_reads`).
-#[test]
-fn twin_served_transit_subject_reading_time_reads_nan_compartments() {
-    let src = transit_derived_model(false)
-        .replace("CL = TVCL * exp(ETA_CL)", "CL = TVCL * exp(ETA_CL) * (1 + 0.01 * TIME)");
-    let parsed = ferx_core::parser::model_parser::parse_full_model(&src).expect("model must parse");
-    let model = parsed.model;
-    let times = vec![0.5, 1.0, 2.0, 4.0, 8.0];
-    let dv = vec![0.3, 1.1, 1.6, 1.3, 0.7];
-    let dose = DoseEvent::new(0.0, 100.0, 1, 200.0, false, 0.0);
-    let pop = Population {
-        covariate_names: vec![],
-        dv_column: "DV".into(),
-        input_columns: vec![],
-        exclusions: None,
-        warnings: vec![],
-        subjects: vec![common::subject("time", vec![dose], times, dv, vec![2; 5])],
-    };
-    let mut opts = parsed.fit_options;
-    opts.verbose = false;
-    let result = fit(&model, &pop, &model.default_params, &opts).expect("fit must not error");
-    let sr = &result.subjects[0];
-    for name in ["DEP", "CEN", "AUC_DEP", "AUC_CEN"] {
-        let col = &sr.extra_columns.iter().find(|(n, _)| n == name).expect("column").1;
-        assert!(col.iter().all(|x| x.is_nan()), "{name}: {col:?}");
-    }
-    assert!(
-        result.warnings.iter().any(|w| w.starts_with("W_DERIVED_CMT_TWIN_ANALYTICAL")),
-        "{:?}",
-        result.warnings
-    );
+    eprintln!("worst grid vs per-obs relative gap [dense pass, walk]: {worst:?}");
 }

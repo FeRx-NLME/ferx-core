@@ -309,40 +309,22 @@ fn analytical_cells() {
     assert!(states.is_empty(), "TIME-reading analytical states must be empty");
 }
 
-const TWIN_MSG: &str = "W_DERIVED_CMT_TWIN_ANALYTICAL: closed-form transit/IG model with \
-     subjects its ODE equivalent serves along a changing timeline (a TIME-reading parameter, \
-     time-varying covariates, or a reset or compartment on/off record) — compartment states \
-     are not available for those subjects; [derived] expressions that reference \
-     compartments[i] evaluate to NaN for them.";
-
-/// A closed-form transit model whose `CL` reads `TIME` is served by its ODE twin through the
-/// event-driven walk, whose states are not mapped into the closed form's layout (#1580): the
-/// subject gets `_TWIN_ANALYTICAL` and not also `_TV_ODE`, which would say the same states
-/// are approximate. Without the `continue` after the twin is flagged, both fire.
+/// A closed-form transit subject its ODE twin serves gets the twin's exact states in the
+/// closed form's layout (#3179), whatever reroutes it, so it warns about nothing: not the
+/// removed `_TWIN_ANALYTICAL`, and not `_TV_ODE`, which would call the same states
+/// approximate. A `TIME`-reading `CL` (the event-driven walk) and an infusion (one dense
+/// pass) each straddle a route; both give a state row per observation.
 #[test]
-fn twin_served_time_subject_gets_only_the_twin_warning() {
-    let m = transit_model(CL_TIME);
-    assert!(m.ode_spec.is_none() && m.effective_for(&subject(NONE)).ode_spec.is_some());
-    assert_eq!(warnings_for(&m, &[NONE]), vec![TWIN_MSG]);
-}
-
-/// A twin-served subject on one parameter snapshot (here an infusion) gets the twin's states
-/// mapped into the closed form's layout (#3179), so it is not warned about; the same subject
-/// with a reset takes the event-driven walk and is. The pair straddles
-/// `twin_states_mappable`, which the per-obs states agree with on both sides.
-#[test]
-fn twin_served_snapshot_subject_is_silent_and_a_reset_one_is_not() {
-    let m = transit_model(CL_PLAIN);
-    let infused = |cell: Cell| {
-        let mut s = subject(cell);
+fn twin_served_subjects_warn_about_nothing() {
+    let infused = |mut s: Subject| {
         s.doses[0] = DoseEvent::new(0.0, 100.0, 1, 50.0, false, 0.0);
         s
     };
-    let theta = &m.default_params.theta;
-    for (cell, mapped) in [(NONE, true), (RESET, false)] {
-        let s = infused(cell);
-        assert!(m.effective_for(&s).ode_spec.is_some(), "the infusion routes to the twin");
+    for (cl, s) in [(CL_TIME, subject(NONE)), (CL_PLAIN, infused(subject(NONE)))] {
+        let m = transit_model(cl);
+        assert!(m.ode_spec.is_none() && m.effective_for(&s).ode_spec.is_some());
         let pop = Population { subjects: vec![s.clone()], ..population(&[]) };
+        let theta = &m.default_params.theta;
         let out = derived_cmt_time_varying_warnings(
             &m,
             &pop,
@@ -350,15 +332,10 @@ fn twin_served_snapshot_subject_is_silent_and_a_reset_one_is_not() {
             &[DVector::zeros(m.n_eta)],
             &[Vec::new()],
         );
+        assert!(out.is_empty(), "{out:?}");
         let (_, states) = crate::pk::compute_predictions_with_states(&m, &s, theta, &[0.0]);
-        if mapped {
-            assert!(out.is_empty(), "{out:?}");
-            assert_eq!(states.len(), s.obs_times.len());
-            assert!(states.iter().all(|r| r.len() == 2 && r.iter().all(|x| x.is_finite())));
-        } else {
-            assert_eq!(out, vec![TWIN_MSG]);
-            assert!(states.is_empty());
-        }
+        assert_eq!(states.len(), s.obs_times.len());
+        assert!(states.iter().all(|r| r.len() == 2 && r.iter().all(|x| x.is_finite())));
     }
 }
 
