@@ -45,16 +45,17 @@ impl ShapeKind {
         Self::ALL.into_iter().find(|k| k.name() == name)
     }
 
-    /// `(init, lower, upper)` of an auto-declared shape θ. Box-Cox λ
-    /// `(0.01, −3, 3)` and t-dist ν `(80, 3, 100)` match Pharmpy's defaults:
-    /// λ just off 0 (where Box-Cox is log-like), ν large (near-normal). John-Draper
-    /// starts at its identity λ = 1, so a fit starts at the unshaped model;
-    /// Pharmpy starts it at 0.01.
+    /// `(init, lower, upper)` of an auto-declared shape θ (#3483). A fit starts at
+    /// the unshaped model: λ at its identity (Box-Cox 0, exact through
+    /// `expm1_over`; John-Draper 1), in a `±2` box. ν has no finite identity, so it
+    /// starts at 50, where `shape_g` departs from η by 1.0% at `|η| = 1` (0.25% at
+    /// the upper bound 200, measured); the lower bound 2 is where a t variance
+    /// becomes infinite. A user who wants a wider range declares the θ.
     pub(crate) fn default_theta(self) -> (f64, f64, f64) {
         match self {
-            ShapeKind::BoxCox => (0.01, -3.0, 3.0),
-            ShapeKind::TDist => (80.0, 3.0, 100.0),
-            ShapeKind::JohnDraper => (1.0, -3.0, 3.0),
+            ShapeKind::BoxCox => (0.0, -2.0, 2.0),
+            ShapeKind::TDist => (50.0, 2.0, 200.0),
+            ShapeKind::JohnDraper => (1.0, -2.0, 2.0),
         }
     }
 

@@ -1384,7 +1384,7 @@ fn seed_inits(text: &mut ModelText, fit: &FitResult) -> Result<(), String> {
         fit.theta_names.iter().map(|s| s.as_str()).zip(fit.theta.iter().copied()).collect();
     // An auto-declared shape θ (`ETA_CL ~ boxcox()` → `LAMBDA_ETA_CL`, #1716) has no
     // `theta` line to rewrite: name it on the `[eta_shape]` line and declare it with its
-    // fitted value, so the edited model starts where the fit ended rather than at λ = 0.01.
+    // fitted value, so the edited model starts where the fit ended rather than at the default λ.
     for (span, code) in text.logical_lines("eta_shape") {
         let init_of = |n: &str| theta.get(n).copied().filter(|v| v.is_finite()).map(num);
         let Some((line, decl)) = crate::parser::eta_shape::pin_auto_theta(&code, init_of) else {

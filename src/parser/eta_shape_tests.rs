@@ -270,8 +270,8 @@ fn empty_parentheses_declare_the_shape_theta() {
             m.default_params.theta_upper[i],
         )
     };
-    assert_eq!(theta("LAMBDA_ETA_CL"), (0.01, -3.0, 3.0));
-    assert_eq!(theta("NU_ETA_V"), (80.0, 3.0, 100.0));
+    assert_eq!(theta("LAMBDA_ETA_CL"), (0.0, -2.0, 2.0));
+    assert_eq!(theta("NU_ETA_V"), (50.0, 2.0, 200.0));
     let jd = shaped(
         "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)",
         "[eta_shape]\n  ETA_V ~ johndraper()\n",
@@ -284,7 +284,7 @@ fn empty_parentheses_declare_the_shape_theta() {
             jd.default_params.theta_lower[i],
             jd.default_params.theta_upper[i]
         ),
-        (1.0, -3.0, 3.0)
+        (1.0, -2.0, 2.0)
     );
 }
 

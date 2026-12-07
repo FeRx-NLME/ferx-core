@@ -2699,7 +2699,7 @@ fn drop_iiv_takes_the_eta_shape_line_with_it() {
 
 /// `SeedInits` carries an auto-declared shape θ over: the `[eta_shape]` line names it and
 /// `[parameters]` declares it at the fitted value, so a warm start does not restart λ at
-/// 0.01. Dies under: the auto-declared θ skipped.
+/// its default. Dies under: the auto-declared θ skipped.
 #[test]
 fn seed_inits_carries_an_auto_declared_shape_theta() {
     let fit = fit_with(&["TVCL", "LAMBDA_ETA_CL"], &[0.3, -0.42], &["ETA_CL"], &[0.1], &[], &[]);
@@ -2707,7 +2707,7 @@ fn seed_inits_carries_an_auto_declared_shape_theta() {
     apply(&mut text, ModelEdit::SeedInits(&fit));
     assert!(text.block_lines("eta_shape").contains(&"ETA_CL ~ boxcox(LAMBDA_ETA_CL)".to_string()));
     assert!(
-        text.block_lines("parameters").contains(&"theta LAMBDA_ETA_CL(-0.42, -3, 3)".to_string()),
+        text.block_lines("parameters").contains(&"theta LAMBDA_ETA_CL(-0.42, -2, 2)".to_string()),
         "{:?}",
         text.block_lines("parameters")
     );
