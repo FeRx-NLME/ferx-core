@@ -7769,7 +7769,8 @@ impl EvalEnv for DerivedEnv<'_, '_> {
 pub(crate) enum DerivedMatch<'k, V> {
     /// No key resolves the read.
     None,
-    /// The key spelt exactly as the read, else its single upper/lower-case match.
+    /// The key spelt exactly as the read, else the single key the read is the
+    /// upper- or lower-case spelling of.
     One(V),
     /// Two or more keys resolve the read and none is spelt as written: their
     /// names, sorted.
@@ -7778,7 +7779,8 @@ pub(crate) enum DerivedMatch<'k, V> {
 
 /// The one implementation of the `[derived]` name rule within a source (#3474): a
 /// read names the key spelt exactly as written; otherwise the **one** key it
-/// resolves (`derived_read_resolves`, its all-upper or all-lower spelling); two or
+/// resolves (`derived_read_resolves`: the read is that key's all-upper or all-lower
+/// spelling, so `WT` resolves `Wt`, `Wt` only `Wt`); two or
 /// more such keys are ambiguous. Never the iteration order of a `HashMap`, which
 /// gave `WT` and `wt` a per-row random winner. `derived_lookup` passes values;
 /// the parse- and read-time refusals pass the keys themselves.
@@ -7815,8 +7817,8 @@ pub(crate) fn derived_match<'k, V>(
 pub(crate) fn derived_ambiguous_message(head: &str, noun: &str, names: &[&str]) -> String {
     format!(
         "{head}, which matches the {noun} {} but none of them as written: a name reads the \
-         key spelt exactly as written, otherwise its single all-upper- or all-lower-case \
-         match. Write one of them as it is spelt",
+         key spelt exactly as written, otherwise the single key it is the all-upper- or \
+         all-lower-case spelling of. Write one of them as it is spelt",
         crate::levels::and_list(names)
     )
 }
@@ -7839,8 +7841,9 @@ fn derived_source_value(source: &HashMap<String, f64>, read: &str) -> Option<f64
 /// `derived_cmt_index`), then earlier `[derived]` columns, covariates, individual
 /// parameters and compartment names. `__cmt_<i>` comes before every named source
 /// because a data column spelt `__CMT_0` would otherwise replace the state (#3465).
-/// Within a source, a name reads the key spelt exactly as written, else its single
-/// upper/lower-case match (`derived_match`); an ambiguous read gives `NaN` and goes
+/// Within a source, a name reads the key spelt exactly as written, else the single
+/// key it is the upper- or lower-case spelling of (`derived_match`); an ambiguous
+/// read gives `NaN` and goes
 /// no further, though validation refuses one before any evaluation (#3474).
 /// Compartment names match by `derived_read_resolves`. A compartment name or index
 /// with no state at this point (IOV, analytical TV-covariate and reset subjects, a grid point
@@ -8647,20 +8650,20 @@ fn parse_derived_block(
             let builtin = DERIVED_BUILTIN_VARS.iter().any(|b| r == b || *r == b.to_lowercase());
             // Two names of one source that a read reaches only by case are refused
             // (#3474). Covariates, between these two sources in `derived_lookup`, are
-            // checked against the data (`check_derived_names`).
+            // checked against the data (`check_derived_names`). No read reaches both
+            // sources: a `[derived]` name equal to an individual parameter up to case
+            // is `E_DERIVED_NAME_CONFLICT` above, so their order cannot matter here.
             let sources = [
                 (defined_derived.as_slice(), "earlier [derived] columns"),
                 (indiv_param_names, "individual parameters"),
             ];
             for (keys, noun) in sources.into_iter().filter(|_| !builtin) {
-                match derived_match(keys.iter().map(|k| (k.as_str(), ())), r) {
-                    DerivedMatch::None => continue,
-                    DerivedMatch::One(()) => break,
-                    DerivedMatch::Ambiguous(names) => {
-                        let head = format!("[derived] `{name}` reads `{r}`");
-                        let msg = derived_ambiguous_message(&head, noun, &names);
-                        return Err(format!("{msg} (E_DERIVED_AMBIGUOUS_NAME)"));
-                    }
+                if let DerivedMatch::Ambiguous(names) =
+                    derived_match(keys.iter().map(|k| (k.as_str(), ())), r)
+                {
+                    let head = format!("[derived] `{name}` reads `{r}`");
+                    let msg = derived_ambiguous_message(&head, noun, &names);
+                    return Err(format!("{msg} (E_DERIVED_AMBIGUOUS_NAME)"));
                 }
             }
             let resolved = indiv_param_names

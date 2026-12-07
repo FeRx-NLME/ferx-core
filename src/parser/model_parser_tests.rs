@@ -38651,7 +38651,8 @@ fn case_collision_model(extra: &str, derived: &str) -> String {
 /// `[derived]` columns, resolve only by case is refused at parse, naming that
 /// source and the two names, sorted; each name read as spelt parses (N4).
 /// Mutations: drop the individual-parameter source (A2 parses); drop the derived
-/// source (A3 parses); swap the two nouns (both texts).
+/// source (A3 parses); swap the two nouns (both texts); check a built-in read too
+/// (N6 refused).
 #[test]
 fn parse_refuses_ambiguous_indiv_and_derived_reads() {
     // A2
@@ -38659,7 +38660,7 @@ fn parse_refuses_ambiguous_indiv_and_derived_reads() {
     for clause in [
         "[derived] `X` reads `WT`",
         "matches the individual parameters `Wt` and `wT` but none of them as written",
-        "otherwise its single all-upper- or all-lower-case match",
+        "otherwise the single key it is the all-upper- or all-lower-case spelling of",
         "Write one of them as it is spelt (E_DERIVED_AMBIGUOUS_NAME)",
     ] {
         assert!(err.contains(clause), "A2 lacks {clause:?}: {err}");
@@ -38684,5 +38685,12 @@ fn parse_refuses_ambiguous_indiv_and_derived_reads() {
     );
     if let Err(e) = parse_full_model(&src) {
         panic!("N4 must parse: {e}");
+    }
+
+    // N6: a built-in comes first in `derived_lookup`, so `DV` reads the observation,
+    // never the individual parameters `Dv` and `dV`.
+    let src = case_collision_model("  Dv = 2 * V\n  dV = 3 * V", "  X = DV");
+    if let Err(e) = parse_full_model(&src) {
+        panic!("N6 must parse: {e}");
     }
 }

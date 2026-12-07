@@ -43,8 +43,9 @@ where `name` becomes a new sdtab column and `expression` is evaluated for every 
 | `compartments[i]` | Amount/concentration in ODE compartment `i` (0-based) or equivalent analytical state |
 | *state name* (ODE) | Named ODE state variable directly, e.g. `Ce`, `depot`, `A_central` |
 
-A name matches as written, in all upper case or in all lower case (`WT` reads a
-`WT` or `wt` column, `Wt` reads neither). When two names of one source both match,
+A name matches a key spelt as written, or a key it is the all-upper- or
+all-lower-case spelling of (`WT` reads a `WT`, `wt`, `Wt` or `wT` column; `Wt` reads
+only `Wt`). When two names of one source both match,
 the one spelt exactly as written wins: with data columns `WT` and `wt`, `WT` reads
 `WT` and `wt` reads `wt`. Two such matches and none spelt as written (columns `Wt`
 and `wT`, read as `WT`) are refused before the run with `E_DERIVED_AMBIGUOUS_NAME`,

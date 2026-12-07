@@ -367,12 +367,12 @@ fn case_population(maps: &[&[(&str, f64)]], rows: bool) -> Population {
 }
 
 const AMBIGUOUS: &str = "but none of them as written: a name reads the key spelt exactly as \
-                         written, otherwise its single all-upper- or all-lower-case match. \
-                         Write one of them as it is spelt.";
+                         written, otherwise the single key it is the all-upper- or \
+                         all-lower-case spelling of. Write one of them as it is spelt.";
 
 /// The one refusal of `derived` on `pop`, which must be `E_DERIVED_AMBIGUOUS_NAME`
-/// with the given sorted `names`, and none of the other classes' text.
-fn ambiguous_refusal(derived: &str, pop: &Population, read: &str, names: &str) {
+/// at subject `id` with the given sorted `names`, and none of the other classes' text.
+fn ambiguous_refusal(derived: &str, pop: &Population, read: &str, id: &str, names: &str) {
     let diags = check_derived_names(&model(derived), pop);
     assert_eq!(diags.len(), 1, "{derived}: {diags:?}");
     let d = &diags[0];
@@ -382,7 +382,10 @@ fn ambiguous_refusal(derived: &str, pop: &Population, read: &str, names: &str) {
     );
     assert_eq!(
         d.message,
-        format!("[derived] reads `{read}`, which matches the data columns {names} {AMBIGUOUS}")
+        format!(
+            "[derived] reads `{read}` at subject `{id}`, which matches the data columns \
+             {names} {AMBIGUOUS}"
+        )
     );
     assert_eq!(
         d.suggestion.as_deref(),
@@ -404,19 +407,25 @@ fn ambiguous_refusal(derived: &str, pop: &Population, read: &str, names: &str) {
 /// Mutations, each reddening this test: drop the check (A1); check the union of the
 /// population's keys, not each map (N2 refused); covariates only, no `record_maps`
 /// (A1r); `derived_data_names` instead of `derived_reads` (A1s, which an individual
-/// parameter `CL` resolves at parse); names unsorted (A1 and A4 text, over 32 fresh maps).
+/// parameter `CL` resolves at parse); names unsorted (A1 and A4 text, over 32 fresh maps);
+/// the subject named is the first carrying the names, not the population's first (`2`).
 #[test]
 fn h_ambiguous_read_is_refused_per_subject_map() {
     for _ in 0..32 {
         let pair: &[(&str, f64)] = &[("Wt", 1.0), ("wT", 2.0)];
-        ambiguous_refusal("X = WT", &case_population(&[pair], false), "WT", "`Wt` and `wT`");
-        ambiguous_refusal("X = WT", &case_population(&[pair], true), "WT", "`Wt` and `wT`");
+        ambiguous_refusal("X = WT", &case_population(&[pair], false), "WT", "1", "`Wt` and `wT`");
+        ambiguous_refusal("X = WT", &case_population(&[pair], true), "WT", "1", "`Wt` and `wT`");
         let three: &[(&str, f64)] = &[("Wt", 1.0), ("wT", 2.0), ("wt", 3.0)];
-        ambiguous_refusal("X = WT", &case_population(&[three], false), "WT", "`Wt`, `wT` and `wt`");
+        let names = "`Wt`, `wT` and `wt`";
+        ambiguous_refusal("X = WT", &case_population(&[three], false), "WT", "1", names);
     }
+    // The subject that carries the names: the second of three, only once.
+    let one: &[(&str, f64)] = &[("Wt", 1.0)];
+    let pop = case_population(&[one, &[("Wt", 1.0), ("wT", 2.0)], one], false);
+    ambiguous_refusal("X = WT", &pop, "WT", "2", "`Wt` and `wT`");
     // A1s: the covariate source comes before the individual parameter `CL`.
     let cl: &[(&str, f64)] = &[("Cl", 1.0), ("cL", 2.0)];
-    ambiguous_refusal("X = CL", &case_population(&[cl], false), "CL", "`Cl` and `cL`");
+    ambiguous_refusal("X = CL", &case_population(&[cl], false), "CL", "1", "`Cl` and `cL`");
 
     // Negatives: N1 an exact spelling each; N2 one spelling per subject; N3 the read
     // spelt as one key; N5 no read of either.

@@ -99,7 +99,9 @@ fn a_read_no_column_spells_is_refused_before_the_fit() {
     );
     let err = fit(&model, &data("Wt", "wT")).err().expect("refused");
     assert!(
-        err.contains("[derived] reads `WT`, which matches the data columns `Wt` and `wT`"),
+        err.contains(
+            "[derived] reads `WT` at subject `1`, which matches the data columns `Wt` and `wT`"
+        ),
         "{err}"
     );
 }

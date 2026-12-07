@@ -173,27 +173,26 @@ pub(crate) fn check_derived_names(
 /// `NaN` there. Every read that reaches the data (`derived_reads`, not
 /// `derived_data_names`: a covariate shadows an individual parameter), checked per
 /// map, as `derived_lookup` sees one map per row: `Wt` on one subject and `wT` on
-/// another are each unique. One diagnostic per distinct set of names.
+/// another are each unique. One diagnostic per distinct set of names, naming the
+/// first subject that carries it.
 fn derived_ambiguous_names(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
     use crate::parser::model_parser::{derived_ambiguous_message, derived_match, DerivedMatch};
     let mut diags = Vec::new();
     for name in model.derived_reads() {
-        let mut sets: Vec<Vec<&str>> = Vec::new();
-        for map in population
-            .subjects
-            .iter()
-            .flat_map(|s| std::iter::once(&s.covariates).chain(s.record_maps()))
-        {
+        let mut sets: Vec<(Vec<&str>, &str)> = Vec::new();
+        for (map, id) in population.subjects.iter().flat_map(|s| {
+            std::iter::once(&s.covariates).chain(s.record_maps()).map(move |m| (m, s.id.as_str()))
+        }) {
             if let DerivedMatch::Ambiguous(names) =
                 derived_match(map.keys().map(|k| (k.as_str(), ())), name)
             {
-                if !sets.contains(&names) {
-                    sets.push(names);
+                if !sets.iter().any(|(n, _)| *n == names) {
+                    sets.push((names, id));
                 }
             }
         }
-        for names in sets {
-            let head = format!("[derived] reads `{name}`");
+        for (names, id) in sets {
+            let head = format!("[derived] reads `{name}` at subject `{id}`");
             diags.push(
                 Diagnostic::error(
                     "E_DERIVED_AMBIGUOUS_NAME",
