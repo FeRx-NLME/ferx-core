@@ -1,5 +1,6 @@
 //! `CompiledModel::theta_eta_linked` — the per-theta Delattre class the mixed
-//! BIC penalises on (#1177). Mirrors Pharmpy's `_categorize_parameters`.
+//! BIC penalises on (#1177): a θ is random-class when it reaches an η-bearing
+//! individual parameter (Delattre et al. 2014).
 
 use crate::parser::model_parser::parse_model_string;
 
