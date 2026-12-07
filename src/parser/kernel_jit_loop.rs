@@ -19,7 +19,8 @@
 //! and side the **jump** at a crossing, `[u, t] → u⁺`: the state carried through the crossing to
 //! the other arm by flows of a value-zero duration whose derivatives are those of the crossing
 //! time, so every lane, of every order the layout carries, jumps exactly ([`jump_tr`]). The
-//! values do not move.
+//! values do not move. A switch affine in the clock over data that keeps its sign over a fixed
+//! span cannot be located there, so that segment records neither for it ([`unlocated`]).
 use super::*;
 use crate::ode::solver::{self as sol, OdeMethod, OdeSolverOptions, StepClock};
 use crate::ode::SolPointG;
@@ -27,6 +28,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 /// A recorded body: a chunk program over `[vars…, captures…]` → `[outputs…, guard]`.
+#[derive(Clone)]
 pub(crate) struct LoopBody {
     prog: Arc<ChunkProgram>,
     lits: Box<[f64]>,
@@ -85,6 +87,9 @@ pub(crate) struct LoopSpec {
     sw_g: Option<LoopBody>,
     /// Per switch `k` and side, at `2k + pos`, the jump `[u, t] → u⁺` ([`jump_tr`]).
     jumps: Vec<LoopBody>,
+    /// Per switch whether its jumps and forced steps are stand-ins, never run ([`unlocated`]):
+    /// a run that locates it fails.
+    skip: Vec<bool>,
     /// The bodies' index tables, built at the first layout resolved ([`LoopKernels::resolve`]).
     tables: OnceLock<Arc<LoopTables>>,
 }
@@ -312,6 +317,52 @@ fn record_body(
     )
 }
 
+/// Per output of `body`, whether it is affine in its variable `t`, over captures no θ, η or state
+/// reaches. A switch function that is, with one sign at both ends of a span, has it throughout:
+/// the driver does not locate it there, so its jumps and forced steps need not be recorded. It
+/// keeps that sign wherever the plan runs unless a capture's value moves where its mask does not
+/// see (through a comparison); a run that then locates it fails ([`LoopSpec::skip`]).
+fn unlocated(body: &LoopBody, t: usize) -> Vec<bool> {
+    // Per register: 0 data, 1 affine in `t`, 2 anything else.
+    let p = &body.prog;
+    let mut c = vec![2u8; p.n_regs];
+    let mut out = Vec::new();
+    for f in &p.code {
+        let at = |r: u32| c[r as usize];
+        let v = match *f {
+            Flat::LoadState { i, .. } => match i as usize {
+                i if i == t => 1,
+                i if i >= body.n_vars && p.spec[i].0 == DirMask::NONE => 0,
+                _ => 2,
+            },
+            Flat::Add { a, b, .. } | Flat::Sub { a, b, .. } | Flat::RSub { a, b, .. } => {
+                at(a).max(at(b))
+            }
+            Flat::Mul { a, b, .. } if at(a).min(at(b)) == 0 => at(a).max(at(b)),
+            Flat::Div { a, b, .. } | Flat::DivRaw { a, b, .. } if at(b) == 0 => at(a),
+            Flat::AddK { a, .. }
+            | Flat::SubK { a, .. }
+            | Flat::RSubK { a, .. }
+            | Flat::MulK { a, .. }
+            | Flat::DivK { a, .. } => at(a),
+            Flat::Deriv { a, .. } => {
+                out.push(at(a) < 2);
+                continue;
+            }
+            Flat::LoadK { .. } | Flat::LoadSeed { .. } => 0,
+            // Data in, data out; a host call's output reads its arguments elsewhere.
+            _ => {
+                let u = uses(f);
+                2 * u8::from(u[0].is_none() || u.iter().flatten().any(|&u| at(u) > 0))
+            }
+        };
+        if let Some(d) = def(f) {
+            c[d as usize] = v;
+        }
+    }
+    out
+}
+
 /// The saved and interpolated points of a segment whose recording has failed: the entry state at
 /// every time. The recording is discarded whatever it holds (`end` keeps the first reason), so
 /// this stands in for bodies nothing will run.
@@ -382,20 +433,43 @@ pub(super) fn record_segment(
     );
     let n_sw = sol::take_switches();
     // The switch functions and the jumps (#2649).
+    let mut skip = Vec::new();
     let (sw_g, jumps) = if n_sw == 0 {
         (None, Vec::new())
     } else {
         let state_lanes = |i: usize| if i < n { DirMask::ALL } else { DirMask::NONE };
-        let (g, _) = record_body(&vals, &mut caps, &masks, &dense, state_lanes, |v| {
+        let g_of = |v: &[Tr]| {
             let mut ue = v[..n].to_vec();
             ue.resize(n + n_sw, Tr::k(0.0));
             let mut du = vec![Tr::k(0.0); n + n_sw];
             rhs(&ue, params, v[n], &mut du);
             du.split_off(n)
+        };
+        let (g, g0) = record_body(&vals, &mut caps, &masks, &dense, state_lanes, g_of);
+        // A moving end could take a crossing into the span at another point.
+        skip = if span.is_none() { unlocated(&g, n) } else { Vec::new() };
+        skip.resize(n_sw, false);
+        if skip.contains(&true) {
+            // Its sign at the span's end: a switch that keeps it is not located in the span.
+            let mut at_end = vals.clone();
+            at_end[n] = tf;
+            let (_, g1) = record_body(&at_end, &mut Vec::new(), &masks, &dense, state_lanes, g_of);
+            for (k, s) in skip.iter_mut().enumerate() {
+                *s &= g0[k] * g1[k] > 0.0;
+            }
+        }
+        #[cfg(test)]
+        SWITCH_SEGMENTS.with(|c| {
+            let (s, k) = c.get();
+            let skipped = skip.iter().filter(|&&x| x).count();
+            c.set((s + skipped, k + n_sw - skipped));
         });
         let jumps = (0..2 * n_sw)
             .map(|m| {
                 let (k, pos) = (m / 2, m % 2 == 1);
+                if skip[k] {
+                    return rhs_body.clone();
+                }
                 record_body(&vals, &mut caps, &masks, &dense, state_lanes, |v| {
                     jump_tr(rhs, &v[..n], params, v[n], k, n_sw, pos)
                 })
@@ -452,7 +526,15 @@ pub(super) fn record_segment(
         };
         let (start, after) = body(&vec![0.0; c], true, None, &mut caps);
         let (step, stepped) = body(&after, false, None, &mut caps);
-        let forced = (0..2 * n_sw).map(|jm| body(&after, false, Some(jm), &mut caps).0).collect();
+        let forced = (0..2 * n_sw)
+            .map(|jm| {
+                if skip[jm / 2] {
+                    step.clone()
+                } else {
+                    body(&after, false, Some(jm), &mut caps).0
+                }
+            })
+            .collect();
         let (accept, _) = record_body(
             &stepped,
             &mut caps,
@@ -505,6 +587,7 @@ pub(super) fn record_segment(
         ov: sol::current_ode_override(),
         sw_g,
         jumps,
+        skip,
         tables: OnceLock::new(),
     });
     // The record-time values: a run at the value-only layout.
@@ -915,6 +998,10 @@ thread_local! {
     pub(crate) static REPLAY_FROM_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Bodies replayed so far on this thread.
     pub(crate) static REPLAYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Switches recorded so far on this thread, per segment: those whose jumps and forced
+    /// steps were skipped ([`unlocated`]), and the others.
+    pub(crate) static SWITCH_SEGMENTS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
 }
 
 thread_local! {
@@ -1507,6 +1594,9 @@ impl sol::LaneHook for Hook {
         self.0.spec.jumps.len() / 2
     }
     fn force(&self, arm: Option<(usize, bool)>) {
+        if arm.is_some_and(|(k, _)| self.0.spec.skip[k]) {
+            self.0.fail();
+        }
         self.0.st.borrow_mut().force = arm.map(|(k, pos)| 2 * k + usize::from(pos));
     }
     fn switch_g(&self, u: &[f64], t: f64, out: &mut [f64]) {
@@ -1538,7 +1628,7 @@ impl sol::LaneHook for Hook {
         let (n, l, sl) = (run.spec.n, run.l, run.sl);
         run.buf.borrow_mut()[sl.t * l] = t;
         let (kern, table) = (&run.kern.jumps[m], &run.kern.t.jumps[m]);
-        if !run.run(&run.spec.jumps[m], kern, table, m, 3, 0) {
+        if run.spec.skip[k] || !run.run(&run.spec.jumps[m], kern, table, m, 3, 0) {
             run.fail();
         }
         let src = sl.carried[0] * l;
@@ -2551,6 +2641,105 @@ mod tests {
         for s in &out {
             assert_eq!(s.u[0].v, u0[0].v, "the entry state stands in at t = {}", s.t);
         }
+    }
+
+    /// The loop call of `u' = −r·u` over `span`, `r` doubling where the moving switch `g` turns
+    /// positive (#2649), spelled as a switch program is (`u[1]` forces its arm, `du[1]` returns
+    /// `g`), with `p = [0.3·exp(η), 0.125]` (the second a literal: data), its end moved by η
+    /// when `lag`; and its record-time inputs.
+    fn switch_segment(
+        span: (f64, f64), lag: bool, g: impl Fn(&[Tr], &[Tr], Tr) -> Tr,
+    ) -> (Arc<LoopSpec>, Vec<f64>) {
+        use crate::sens::num::BranchCmp::Ge;
+        let _rec = begin();
+        let k = |c: f64| Tr::from_f64(c);
+        let p = [k(0.3) * Tr::eta(0, 0.1).exp(), k(0.125)];
+        let rhs = |u: &[Tr], p: &[Tr], t: Tr, du: &mut [Tr]| {
+            let s = match u.get(1) {
+                Some(&s) => s,
+                None => {
+                    sol::note_switches(1);
+                    k(0.0)
+                }
+            };
+            let g = g(u, p, t);
+            du[0] = -Tr::select_if(Ge, g + s, k(0.0), k(2.0) * p[0], p[0]) * u[0];
+            if let Some(d) = du.get_mut(1) {
+                *d = g;
+            }
+        };
+        let opts = OdeSolverOptions { reltol: 1e-6, ..Default::default() };
+        let mut auto = OdeAutoSwitchState::default();
+        if lag {
+            Tr::span_hint(k(span.0), k(span.1) + (p[0] - k(p[0].v)));
+        }
+        let (hard, _) =
+            Tr::ode_segment(&rhs, &[k(1.0)], span, &p, &[span.1], &[], &opts, &mut auto)
+                .expect("records as a loop call");
+        let rec = end(Some(hard.iter().map(|s| s.u[0].reg()).collect())).expect("records");
+        let Some(CallKind::Ode(spec)) = rec.loops.first() else { panic!("one loop call") };
+        let inputs = rec
+            .code
+            .iter()
+            .filter_map(|f| {
+                if let Flat::LoopArg { a } = *f {
+                    Some(rec.vals[a as usize])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (spec.clone(), inputs)
+    }
+
+    /// A switch affine in the clock over data, of one sign over the span, records no jumps and
+    /// no forced steps there: they are its right-hand side's and step's. One that crosses in the
+    /// span, or that a state or an η reaches, or that is not affine in the clock, or over a span
+    /// an η moves, records them although it has one sign at both ends. Dies when any of these is skipped (a jump that
+    /// could be needed is missing), and when the first one is recorded in full.
+    #[test]
+    fn a_clock_switch_of_one_sign_over_the_span_records_no_jumps_or_forced_steps() {
+        let k = |c: f64| Tr::from_f64(c);
+        let clock = |_: &[Tr], p: &[Tr], t: Tr| t - p[1] - k(5.03);
+        let (s, _) = switch_segment((0.0, 4.0), false, clock);
+        assert_eq!(s.skip, [true]);
+        assert!(s.jumps.iter().all(|j| Arc::ptr_eq(&j.prog, &s.rhs.prog)));
+        assert!(s
+            .methods
+            .iter()
+            .all(|m| m.forced.iter().all(|f| Arc::ptr_eq(&f.prog, &m.step.prog))));
+        for (why, span, g) in [
+            ("crosses", (4.5, 6.0), &clock as &dyn Fn(&[Tr], &[Tr], Tr) -> Tr),
+            ("a state", (0.0, 4.0), &|u: &[Tr], _: &[Tr], _| u[0] - k(0.1)),
+            ("an η", (0.0, 4.0), &|_: &[Tr], p: &[Tr], t| t - k(20.0) * p[0]),
+            ("not affine", (0.0, 4.0), &|_: &[Tr], p: &[Tr], t| (t - p[1]) * (t - p[1]) - k(30.0)),
+            ("a moving end", (0.0, 4.0), &clock),
+        ] {
+            let (s, _) = switch_segment(span, why == "a moving end", g);
+            assert_eq!(s.skip, [false], "{why}");
+            assert!(s.jumps.iter().all(|j| !Arc::ptr_eq(&j.prog, &s.rhs.prog)), "{why}");
+        }
+    }
+
+    /// A run that locates a switch whose jumps and forced steps were skipped fails rather than
+    /// run their stand-ins: here the data moves its crossing into the span. Dies when the run
+    /// goes on (the forced steps would integrate the unforced field and the jump would copy the
+    /// right-hand side into the state): with the checks in both `force` and `jump` gone, since
+    /// either alone fails the run.
+    #[test]
+    fn a_run_that_locates_a_skipped_switch_fails() {
+        let k = |c: f64| Tr::from_f64(c);
+        let (s, mut inputs) = switch_segment((0.0, 4.0), false, |_, p, t| t - p[1] - k(5.03));
+        assert_eq!(s.skip, [true]);
+        let kern = LoopKernels::resolve(&s, Layout::F64, Sweep::Forward).expect("resolves");
+        let run = |inputs: &[f64]| {
+            let mut out = vec![0.0; s.n_out()];
+            run_loop(&s, &kern, 1, inputs, &mut out, &mut OdeAutoSwitchState::default(), None)
+        };
+        assert!(run(&inputs), "the record-time inputs run");
+        let at = inputs.iter().position(|&v| v == 0.125).expect("the data is a capture");
+        inputs[at] = -3.0;
+        assert!(!run(&inputs), "the crossing moved into the span: the run must fail");
     }
 
     /// A call's slot tables follow from its shape alone, so every layout of a plan and every

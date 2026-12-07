@@ -36,7 +36,7 @@ mod matrix;
 #[path = "kernel_jit_loop.rs"]
 mod ode_loop;
 #[cfg(test)]
-pub(crate) use ode_loop::{REPLAYED, REPLAY_FROM_FULL};
+pub(crate) use ode_loop::{REPLAYED, REPLAY_FROM_FULL, SWITCH_SEGMENTS};
 #[cfg(test)]
 #[path = "kernel_jit_lanes.rs"]
 mod lanes;
