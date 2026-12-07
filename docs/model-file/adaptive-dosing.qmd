@@ -1427,8 +1427,9 @@ holds every dose the controller would set reproduces the run without it.
 ### Decision times after a moved reset
 
 Decision times are on the engine clock. The data reader moves a reset written at the
-`TIME` of the record before it to just past the latest event (that record, or a still
-running infusion's end), and every later row moves with it. A decision time names the
+`TIME` of the record before it to just past the latest event (that record, a still
+running infusion's end, or the last dose of a still running `ADDL` train), and every later
+row moves with it. A decision time names the
 moved clock, so a decision written after such a reset can run before it, and the reset then
 removes the dose that decision issued. A reset written inside a running infusion or `ADDL`
 train, after every earlier record, stays where it is written: it cuts the infusion and

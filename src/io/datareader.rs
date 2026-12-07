@@ -211,8 +211,9 @@ pub(crate) const ERR_COV_MISSING_COLUMNS: &str =
 pub(crate) const ERR_COV_NON_NUMERIC: &str = "[covariates]: non-numeric value";
 
 /// Wall-clock gap between reset-delimited occasion segments when an EVID=3/4 reset's
-/// TIME is at or before an earlier record's (a restart, or a tie). The reset zeros every compartment, so the magnitude is numerically
-/// irrelevant; it only keeps the occasions from colliding on the sorted timeline.
+/// TIME is at or before an earlier record's (a restart, or a tie). The reset zeros every
+/// compartment, so the magnitude is numerically irrelevant; it only keeps the occasions
+/// from colliding on the sorted timeline.
 const RESET_SEGMENT_GAP: f64 = 1.0;
 
 /// Keep the elements of `v` whose entry in the parallel `keep` is true.
