@@ -38191,15 +38191,16 @@ fn derived_name_in_the_cmt_prefix_is_refused() {
 /// compartment `i`'s state whatever else is spelt `__cmt_<i>`: a covariate in any case,
 /// an individual parameter, an earlier `[derived]` column (built by hand: the parser
 /// refuses it) and a compartment name. Before, each `insert_ci` source overwrote the
-/// seeded state with 100. Discriminator: the source is still there under its other
-/// alias, `__CMT_1` reads the covariate's 100. Mutations: seed the index keys before
-/// the `insert_ci` loops (every case); seed them between the covariates and
-/// `prev_derived` (the `prev_derived` case only); drop the uppercase alias (the
-/// discriminator).
+/// seeded state with 100. Discriminator, every case: the source is still there under
+/// its other spelling (`__CMT_1` reads 100; `__CMT_0` reads the index-1 state).
+/// Mutations: seed the index keys before the `insert_ci` loops (every case); seed them
+/// between the covariates and `prev_derived` (the `prev_derived` case only); drop the
+/// uppercase alias (every case); drop one source's `insert_ci` loop (that case only).
 #[test]
 fn compartments_read_is_never_shadowed_by_a_cmt_spelt_name() {
     let src = minimal_model_with_derived(
-        "  Y = compartments[1]\n  B = __cmt_1\n  Z = compartments[0]\n  U = __CMT_1",
+        "  Y = compartments[1]\n  B = __cmt_1\n  Z = compartments[0]\n  U = __CMT_1\n  \
+         N = __CMT_0",
     );
     let parsed = parse_full_model(&src).expect("parse ok");
     let eval_of = |i: usize| match &parsed.model.derived_exprs[i].kind {
@@ -38245,8 +38246,11 @@ fn compartments_read_is_never_shadowed_by_a_cmt_spelt_name() {
         assert_eq!(eval_of(0)(&ctx).to_bits(), 7.0f64.to_bits(), "{case}: compartments[1]");
         assert_eq!(eval_of(1)(&ctx).to_bits(), 7.0f64.to_bits(), "{case}: bare __cmt_1");
         assert_eq!(eval_of(2)(&ctx).to_bits(), 5.0f64.to_bits(), "{case}: compartments[0]");
-        if case == "covariate __cmt_1" {
-            assert_eq!(eval_of(3)(&ctx), 100.0, "{case}: `__CMT_1` still reads the covariate");
+        // The source is still there under its other spelling (#3473 review row 2).
+        if case == "compartment name __CMT_0" {
+            assert_eq!(eval_of(4)(&ctx), 7.0, "{case}: `__CMT_0` reads the index-1 state");
+        } else {
+            assert_eq!(eval_of(3)(&ctx), 100.0, "{case}: `__CMT_1` still reads the source");
         }
     }
 }
