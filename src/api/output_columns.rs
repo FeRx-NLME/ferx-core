@@ -205,6 +205,25 @@ fn aggregate_readouts(
     rs
 }
 
+/// The value an `[output]` echo column `name` reads at one row: the row's covariates
+/// first, then its individual parameters, each matched by `derived_match` (#3476), the
+/// rule `[derived]` reads use. The key spelt as written wins, else the single key
+/// `name` is the all-upper or all-lower spelling of; never a `HashMap`'s iteration
+/// order, which gave `WT` and `wt` a per-row random winner. An ambiguous source reads
+/// `NaN` and stops there (validation refuses that name before any run); no match in
+/// either source reads `NaN`.
+fn echo_value(cov: &HashMap<String, f64>, indiv: &HashMap<String, f64>, name: &str) -> f64 {
+    use crate::parser::model_parser::{derived_match, DerivedMatch};
+    for source in [cov, indiv] {
+        match derived_match(source.iter().map(|(k, &v)| (k.as_str(), v)), name) {
+            DerivedMatch::One(v) => return v,
+            DerivedMatch::Ambiguous(_) => return f64::NAN,
+            DerivedMatch::None => {}
+        }
+    }
+    f64::NAN
+}
+
 /// Compute all [derived] and [output] columns post-fit, storing results in
 /// each SubjectResult's `extra_columns` field.
 /// `population` is the route population (pruned by `fitted_population`): it decides
@@ -425,22 +444,7 @@ pub(crate) fn compute_extra_output_columns(
         for col_name in output_echo_columns(model) {
             let mut col_vals = Vec::with_capacity(n_obs);
             for j in 0..n_obs {
-                // Resolve covariates and individual parameters case-insensitively:
-                // validate_output_columns accepts the [output] name regardless of
-                // case, so the echo must match a header like `WT` against a
-                // declared `wt` rather than silently producing NaN.
-                let v = per_obs_cov[j]
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(col_name))
-                    .map(|(_, v)| v)
-                    .or_else(|| {
-                        per_obs_indiv[j]
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(col_name))
-                            .map(|(_, v)| v)
-                    })
-                    .copied()
-                    .unwrap_or(f64::NAN);
+                let v = echo_value(per_obs_cov[j], &per_obs_indiv[j], col_name);
                 col_vals.push(v);
             }
             cols.push((col_name.clone(), col_vals));
@@ -1198,3 +1202,7 @@ pub(crate) fn compute_extra_output_columns(
         sr.extra_columns.extend(cols);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/output_columns_echo_tests.rs"]
+mod tests;

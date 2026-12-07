@@ -85,7 +85,8 @@
 //! | `W_PROFILE_FD_GRADIENT` | a profiled fit on the analytic gradient route where the adjoint could not differentiate some subjects' terms over their profiled levels, in the fit's profile solves or in the covariance step's; those subjects' level gradients used reconverged central differences, re-solving their EBEs at every point. The levels are the same minimum, the solve slower (#2405) |
 //! | `W_ZERO_FIX_ETA_DROPPED` | an `omega NAME ~ 0 FIX` or `kappa NAME ~ 0 FIX` placeholder was held at 0 and removed from the model, as NONMEM holds `$OMEGA 0 FIX`; it has no row in Ω, Ω_IOV, the EBEs or the shrinkage tables (#3150, #3201) |
 //! | `W_ABSORPTION_TWIN_DECLINED` | an analytic transit / IG model's ODE twin could not be built; the model stays closed-form with no ODE fallback (#1008) |
-//! | `E_OUTPUT_UNKNOWN_COLUMN` | a name in `[output]` is not recognised as any known quantity |
+//! | `E_OUTPUT_UNKNOWN_COLUMN` | a name in `[output]` is not recognised as any known quantity, or matches a data column or individual parameter only in case (`Wt` against `WT`; #3476) |
+//! | `E_OUTPUT_AMBIGUOUS_COLUMN` | an `[output]` echo matches two or more names of one source only by case and none as written (data columns `Wt` and `wT` read as `WT`, per subject map; or individual parameters; #3476). Block `output`. Raised by `fit()`, `simulate()` and `ferx check` |
 //! | `W_OUTPUT_DUPLICATE`      | a name in `[output]` is already in the mandatory sdtab minimum |
 //! | `W_OUTPUT_MIXNUM_IS_CLASS` | `[output] MIXNUM` on a `[mixture]` model whose data carry a `MIXNUM` column: the sdtab column is the class (simulated, else the fitted `MIXEST`), not that data (#2784) |
 //! | `W_ADDL_MISSING_II`       | ADDL > 0 on a dose row but II is zero or missing; additional doses not expanded |
