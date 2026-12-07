@@ -1321,7 +1321,8 @@ pub(crate) fn ss_arrival_is_trough_g<G: crate::sens::num::PkNum>(dose: &DoseEven
 /// TAD folds already used before they were collapsed onto this function; it is deliberately
 /// *not* [`crate::ode::predictions::EVENT_MATCH_TOL`], which answers a different question
 /// (does this break time *name* this event) on a much looser scale.
-const TAD_EPS: f64 = 1e-12;
+/// Also the snap of a `[derived]` `at(…, tad = X)` target onto a dose arrival (#3423).
+pub(crate) const TAD_EPS: f64 = 1e-12;
 
 /// **The** rule for what `TAD` at time `t` is measured from, for one dose — `None` when
 /// this dose has no referent at `t` yet.

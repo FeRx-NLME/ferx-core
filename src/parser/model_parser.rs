@@ -7965,7 +7965,8 @@ fn check_derived_cmts(model: &CompiledModel) -> Result<(), String> {
     };
     for spec in &model.derived_exprs {
         let (DerivedKind::Aggregate { cmt: Some(n), .. }
-        | DerivedKind::Integral { cmt: Some(n), .. }) = &spec.kind
+        | DerivedKind::Integral { cmt: Some(n), .. }
+        | DerivedKind::At { cmt: Some(n), .. }) = &spec.kind
         else {
             continue;
         };
@@ -8007,6 +8008,164 @@ fn cond_refs_prediction(cond: &Condition) -> bool {
         Condition::Not(c) => cond_refs_prediction(c),
         Condition::Present(e) => expr_refs_prediction(e),
     }
+}
+
+/// The `[derived]` functions whose call is a whole column, never part of a larger expression
+/// (#3423): the aggregates `max`/`min`/`tmax`/`integral` and `at()`.
+const DERIVED_WHOLE_RHS_FUNCTIONS: &[&str] = &["max", "min", "tmax", "integral", "at"];
+
+/// `min(a, b)` / `max(a, b)` given these arguments is the numeric two-argument function (#1030),
+/// not the aggregate `min(<value>, <row filter>)`: two arguments, the second neither a
+/// comparison (a row filter) nor a keyword argument (`step=`, …).
+fn is_numeric_min_max(args: &[&[Token]]) -> bool {
+    args.len() == 2 && !tokens_contain_comparison(args[1]) && !is_keyword_arg_tokens(args[1])
+}
+
+/// The one message for a `[derived]` aggregate or `at()` that is not the whole right-hand side,
+/// whether something follows it or it sits inside a larger expression (#3423).
+fn derived_not_whole_rhs(name: &str, f: &str) -> String {
+    format!(
+        "[derived] `{name}`: `{f}(…)` is an aggregate over the subject's rows and must be the \
+         whole right-hand side; compute it in its own column and reference it (e.g. `CMAX = \
+         max(IPRED, step=0.1)`, then `X = 2 * CMAX`)."
+    )
+}
+
+/// The index of the `)` closing the `(` at `tokens[open]`.
+fn matching_token_paren(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, tok) in tokens.iter().enumerate().skip(open) {
+        match tok {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The first aggregate or `at()` call ([`DERIVED_WHOLE_RHS_FUNCTIONS`]) anywhere in a
+/// `[derived]` right-hand side but its first token, skipping a `min`/`max` call without the
+/// aggregate's shape (the numeric function, #1030). Such a call is nested in a larger expression, which
+/// the shared expression parser would misreport (#3423).
+fn nested_whole_rhs_function(tokens: &[Token]) -> Option<String> {
+    (1..tokens.len()).find_map(|i| {
+        let Token::Ident(f) = &tokens[i] else { return None };
+        let f = f.to_lowercase();
+        if !DERIVED_WHOLE_RHS_FUNCTIONS.contains(&f.as_str())
+            || tokens.get(i + 1) != Some(&Token::LParen)
+        {
+            return None;
+        }
+        if matches!(f.as_str(), "max" | "min") {
+            // Only the aggregate's shape is flagged: at most one argument (`max()` included, so
+            // `args[1..]` is never reached on an empty list), or a row filter or keyword after
+            // the first. Any other argument count is the numeric function's, and the
+            // shared parser's "exactly two arguments" is the right message for it.
+            let close = matching_token_paren(tokens, i + 1)?;
+            let args = split_top_level_commas(&tokens[i + 2..close]);
+            let aggregate = args.len() <= 1
+                || args[1..]
+                    .iter()
+                    .any(|a| tokens_contain_comparison(a) || is_keyword_arg_tokens(a));
+            if !aggregate {
+                return None;
+            }
+        }
+        Some(f)
+    })
+}
+
+/// A keyword value of `at()`: a number, optionally negated.
+fn at_keyword_value(name: &str, key: &str, value: &[Token]) -> Result<f64, String> {
+    let v = match value {
+        [Token::Number(v)] => *v,
+        [Token::Minus, Token::Number(v)] => -*v,
+        _ => {
+            let shown: Vec<String> = value
+                .iter()
+                .map(|t| match t {
+                    Token::Number(v) => v.to_string(),
+                    Token::Ident(s) => s.clone(),
+                    Token::Minus => "-".into(),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            return Err(format!(
+                "[derived] `{name}`: `at()`: `{key}=` takes a number, got `{}`",
+                shown.join(" ")
+            ));
+        }
+    };
+    if !v.is_finite() {
+        return Err(format!("[derived] `{name}`: `at()`: `{key}=` must be finite, got {v}"));
+    }
+    Ok(v)
+}
+
+/// Parse the interior args of `at(...)` (#3423): one expression, then exactly one of `time=` /
+/// `tad=`, and an optional `cmt=`. Returns the kind, whether the expression reads `IPRED` or
+/// `PRED`, and whether it reads a compartment state.
+fn parse_at_kind(
+    name: &str, args: &[&[Token]], ctx: ParseCtx<'_>, reads: &mut Vec<String>,
+) -> Result<(DerivedKind, bool, bool), String> {
+    let Some((value_tokens, keywords)) = args.split_first() else {
+        return Err(format!("[derived] `{name}`: `at()` needs an expression"));
+    };
+    if value_tokens.is_empty() || is_keyword_arg_tokens(value_tokens) {
+        return Err(format!(
+            "[derived] `{name}`: `at()` takes an expression first, as in `at(IPRED, tad = 12)`"
+        ));
+    }
+    let mut target: Option<AtTarget> = None;
+    let mut cmt: Option<usize> = None;
+    let mut both = false;
+    for kw in keywords {
+        let [Token::Ident(k), Token::Eq, value @ ..] = kw else {
+            return Err(format!(
+                "[derived] `{name}`: `at()` takes one expression; the rest are keyword \
+                 arguments (`time=`, `tad=`, `cmt=`)"
+            ));
+        };
+        let key = k.to_lowercase();
+        match key.as_str() {
+            "time" | "tad" => {
+                let v = at_keyword_value(name, &key, value)?;
+                if key == "tad" && v < 0.0 {
+                    return Err(format!(
+                        "[derived] `{name}`: `at()`: `tad=` must be zero or positive, got {v}"
+                    ));
+                }
+                both |= target.is_some();
+                target = Some(if key == "time" { AtTarget::Time(v) } else { AtTarget::Tad(v) });
+            }
+            // The aggregates' `cmt=` rule and message.
+            "cmt" => cmt = parse_window_step_args("at", &[kw], false)?.cmt,
+            other => {
+                return Err(format!(
+                    "[derived] `{name}`: unknown keyword argument `{other}` for `at()`; it takes \
+                     `time`, `tad` and `cmt`"
+                ))
+            }
+        }
+    }
+    let (Some(target), false) = (target, both) else {
+        return Err(format!("[derived] `{name}`: `at()` needs exactly one of `time=` / `tad=`"));
+    };
+    let expr = parse_derived_expr(value_tokens, ctx, reads)?;
+    if expr_refs_dv(&expr) {
+        return Err(format!(
+            "[derived] `{name}`: `DV` exists only at the observations, so `at()` cannot read it"
+        ));
+    }
+    let reads_pred = expr_refs_prediction(&expr);
+    let uses = expr_refs_compartments(&expr, ctx.ode_state_names);
+    Ok((DerivedKind::At { value: build_derived_eval_fn(expr), target, cmt }, reads_pred, uses))
 }
 
 /// Parse the interior args of `integral(...)` into a `DerivedKind::Integral`.
@@ -8192,28 +8351,17 @@ fn parse_derived_block(
         // post-fit warning logic can gate on "compartments actually requested"
         // rather than "any [derived] block exists".
         let mut dense_prediction = false;
+        // An aggregate or `at()` inside a larger expression would reach the shared expression
+        // parser, which knows none of them (#3423).
+        if let Some(f) = nested_whole_rhs_function(&tokens) {
+            return Err(derived_not_whole_rhs(&name, &f));
+        }
         let (kind, spec_uses_compartments) = if let Token::Ident(func_name) = &tokens[0] {
             let fname_lc = func_name.to_lowercase();
-            if matches!(fname_lc.as_str(), "max" | "min" | "tmax" | "integral")
+            if DERIVED_WHOLE_RHS_FUNCTIONS.contains(&fname_lc.as_str())
                 && tokens.get(1) == Some(&Token::LParen)
             {
-                // Find the matching closing paren at depth 0 (after the opening LParen at [1]).
-                let mut depth = 0usize;
-                let mut close_idx = None;
-                for (i, tok) in tokens[1..].iter().enumerate() {
-                    match tok {
-                        Token::LParen => depth += 1,
-                        Token::RParen => {
-                            depth -= 1;
-                            if depth == 0 {
-                                close_idx = Some(i + 1); // index in `tokens`
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let close_idx = close_idx.ok_or_else(|| {
+                let close_idx = matching_token_paren(&tokens, 1).ok_or_else(|| {
                     format!("[derived] `{name}`: `{fname_lc}(` missing closing `)`")
                 })?;
 
@@ -8221,7 +8369,14 @@ fn parse_derived_block(
                 let interior = &tokens[2..close_idx];
                 let args = split_top_level_commas(interior);
 
-                if fname_lc == "integral" {
+                if fname_lc == "at" {
+                    if close_idx + 1 != tokens.len() {
+                        return Err(derived_not_whole_rhs(&name, &fname_lc));
+                    }
+                    let (kind, reads_pred, uses) = parse_at_kind(&name, &args, ctx, &mut reads)?;
+                    dense_prediction = reads_pred;
+                    (kind, uses)
+                } else if fname_lc == "integral" {
                     let (kind, reads_pred) =
                         parse_integral_kind(&args, ctx, parse_warnings, &mut reads)?;
                     let uses =
@@ -8232,11 +8387,7 @@ fn parse_derived_block(
                             DerivedKind::Integral { step: IntegralStep::ObsTimes, .. }
                         );
                     (kind, uses)
-                } else if matches!(fname_lc.as_str(), "max" | "min")
-                    && args.len() == 2
-                    && !tokens_contain_comparison(args[1])
-                    && !is_keyword_arg_tokens(args[1])
-                {
+                } else if matches!(fname_lc.as_str(), "max" | "min") && is_numeric_min_max(&args) {
                     // Two-argument numeric `min(a, b)` / `max(a, b)` (#1030) shares a
                     // spelling with the aggregate's `min(<value>, <row filter>)`.
                     // Disambiguate the way the rest of the parser already does: a
@@ -8253,10 +8404,7 @@ fn parse_derived_block(
                     // silently dropped: `max(A1) * 2` computed `max(A1)`. No aggregate
                     // form continues into a larger expression, so say so.
                     if close_idx + 1 != tokens.len() {
-                        return Err(format!(
-                            "[derived] `{name}`: unexpected token(s) after `{fname_lc}(…)` — an \
-                             aggregate over rows cannot be combined into a larger expression."
-                        ));
+                        return Err(derived_not_whole_rhs(&name, &fname_lc));
                     }
                     // Only `args[0]` (the value) and `args[1]` (the row filter) are
                     // read below, so a third argument used to be dropped in silence —

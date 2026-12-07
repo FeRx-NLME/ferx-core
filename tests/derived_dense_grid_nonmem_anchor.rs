@@ -137,3 +137,53 @@ fn dense_grid_form_c_output_matches_nonmem_between_records() {
     // NONMEM's objective of the same evaluation (`results/derived_dense_formc.ext`).
     assert!((ofv - 52.230_509_554_418_88).abs() < 1e-5, "OFV {ofv}");
 }
+
+/// #3423 `at()`: `at(IPRED, time = 27.5)` and `at(IPRED, tad = 5.5)` against NONMEM's grid
+/// `IPRED` at those times (`EVID=2` rows of `results/derived_dense_grid.tab`). 27.5 lies in
+/// (25, 30], governed by the t = 30 sample (`WT` = 100); each sample's `tad = 5.5` target is
+/// its referent dose + 5.5, a 0.5 h grid point. The model is the anchor's, with the two columns
+/// added to its `[derived]` block.
+#[test]
+fn at_matches_nonmem_grid_ipred() {
+    let src = std::fs::read_to_string("nonmem_anchor/derived_dense_grid_fit.ferx").unwrap();
+    let src = src.replace(
+        "[derived]\n",
+        "[derived]\n  C275 = at(IPRED, time = 27.5)\n  CT55 = at(IPRED, tad = 5.5)\n",
+    );
+    assert!(src.contains("C275"));
+    let parsed = ferx_core::parser::model_parser::parse_full_model(&src).expect("model parses");
+    let pop = read_nonmem_csv(Path::new("nonmem_anchor/derived_dense_grid_ferx.csv"), None, None)
+        .expect("anchor data reads");
+    let res =
+        ferx_core::fit(&parsed.model, &pop, &parsed.model.default_params, &parsed.fit_options)
+            .expect("maxiter = 0 fit runs");
+    let nm = nonmem_table("derived_dense_grid");
+    let mut worst = 0.0_f64;
+    for (sr, (rows, _)) in res.subjects.iter().zip(&nm) {
+        // NONMEM's grid IPRED at `t`. Every target here is a time the oral level is continuous
+        // at, so the side of a co-timed dose does not matter.
+        let nm_at = |t: f64| {
+            let r = rows.iter().find(|r| r.1 == 2.0 && (r.0 - t).abs() < 1e-9);
+            r.unwrap_or_else(|| panic!("no NONMEM grid row at {t}")).2
+        };
+        let col = |name: &str| &sr.extra_columns.iter().find(|(n, _)| n == name).unwrap().1;
+        let subject = pop.subjects.iter().find(|s| s.id == sr.id).unwrap();
+        let mut pairs: Vec<(f64, f64)> = col("C275").iter().map(|&c| (c, nm_at(27.5))).collect();
+        for (j, &c) in col("CT55").iter().enumerate() {
+            let referent = subject.obs_times[j] - sr.per_obs_tad[j];
+            assert_eq!(referent % 12.0, 0.0, "the referent is a dose time");
+            pairs.push((c, nm_at(referent + 5.5)));
+        }
+        for (got, want) in pairs {
+            let gap = ((got - want) / want).abs();
+            assert!(gap.is_finite(), "{got} vs {want}");
+            worst = worst.max(gap);
+        }
+    }
+    eprintln!("at() ferx vs NONMEM grid IPRED: worst |rel| {worst:e}");
+    // Measured on macOS arm64: 7.0e-9; a readout branch propagated with the previous record's
+    // parameters (mutant) gave 0.167. The CMAX bound of
+    // `dense_grid_ipred_matches_nonmem_between_records`: both compare single grid readouts with
+    // NONMEM's grid `IPRED`.
+    assert!(worst < 5e-8, "at() gap {worst:e}");
+}

@@ -100,6 +100,44 @@ struct DenseGrid<'s> {
     pred: Vec<f64>,
     at: Vec<usize>,
     recs: Vec<GridRecord<'s>>,
+    /// The column's `cmt = N`, the CMT a grid point reads (#3457).
+    cmt: Option<usize>,
+}
+
+/// The `[derived]` context of dense readout `k` of `dg` (#3423): its governing record's
+/// covariates, `[η | κ]` and individual parameters, the model's IPRED/PRED there, `time` on the
+/// user's clock and the grid's `TAFD`/`TAD`. A readout has no row, so no `DV`; its CMT is the
+/// column's `cmt = N` (#3457), else `NaN` (#3445). Dense compartment states are a follow-up
+/// (#3423 §6).
+fn grid_context<'a>(
+    theta: &'a [f64], dg: &'a DenseGrid<'_>, k: usize, time: f64, (tafd, tad): (f64, f64),
+    prev_derived: &'a HashMap<String, f64>, compartment_names: &'a [String],
+) -> crate::types::DerivedContext<'a> {
+    let rec = &dg.recs[dg.at[k]];
+    crate::types::DerivedContext {
+        theta,
+        eta: &rec.eta,
+        indiv_params: &rec.indiv,
+        covariates: rec.cov,
+        ipred: dg.ipred[k],
+        pred: dg.pred[k],
+        dv: f64::NAN,
+        time,
+        tafd,
+        tad,
+        cmt: dg.cmt.map_or(f64::NAN, |n| n as f64),
+        prev_derived,
+        compartments: &[],
+        compartment_names,
+    }
+}
+
+/// The time an `at()` target reads (#3423), snapped onto a dose arrival or a reset within
+/// [`crate::dosing::TAD_EPS`]. A referent plus a dosing interval, or a typed `time = T`, can
+/// miss an arrival by an ULP (an `ADDL` dose is `t0 + k·II`, a lagged one `t + lag`), and a
+/// left-limit readout one ULP past a bolus reads its peak.
+fn snap_onto(target: f64, events: &[f64]) -> f64 {
+    events.iter().copied().find(|e| (target - e).abs() <= crate::dosing::TAD_EPS).unwrap_or(target)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -143,7 +181,7 @@ fn dense_grid<'s>(
         }
         at.push(recs.len() - 1);
     }
-    DenseGrid { unsupported, ipred, pred, at, recs }
+    DenseGrid { unsupported, ipred, pred, at, recs, cmt }
 }
 
 /// Readouts for a dense aggregate (#3423) over `[lo, hi]` of session `s`: the grid
@@ -432,7 +470,9 @@ pub(crate) fn compute_extra_output_columns(
             // `cmt = N` (#3443): the compartment grid points read, and the only CMT whose
             // observation rows count.
             let col_cmt = match &spec.kind {
-                DerivedKind::Aggregate { cmt, .. } | DerivedKind::Integral { cmt, .. } => *cmt,
+                DerivedKind::Aggregate { cmt, .. }
+                | DerivedKind::Integral { cmt, .. }
+                | DerivedKind::At { cmt, .. } => *cmt,
                 DerivedKind::PerRow { .. } => None,
             };
             let row_on_cmt = |j: usize| col_cmt.map_or(true, |n| subject.obs_cmts[j] == n);
@@ -568,29 +608,17 @@ pub(crate) fn compute_extra_output_columns(
                             .iter()
                             .enumerate()
                             .filter_map(|(k, r)| {
-                                let rec = &dg.recs[dg.at[k]];
-                                let (tafd, tad) = grid_tafd_tad(r.time);
                                 let prev = grid_prev_at(r.time, s);
                                 let t_raw = r.time - session_shift[s];
-                                let ctx = DerivedContext {
+                                let ctx = grid_context(
                                     theta,
-                                    eta: &rec.eta,
-                                    indiv_params: &rec.indiv,
-                                    covariates: rec.cov,
-                                    ipred: dg.ipred[k],
-                                    pred: dg.pred[k],
-                                    dv: f64::NAN,
-                                    time: t_raw,
-                                    tafd,
-                                    tad,
-                                    // A grid point has no row: its CMT is the column's
-                                    // `cmt = N` (#3457), else NaN (#3445).
-                                    cmt: col_cmt.map_or(f64::NAN, |n| n as f64),
-                                    prev_derived: &prev,
-                                    // Dense compartment states are a follow-up (#3423 §6).
-                                    compartments: &[],
-                                    compartment_names: model_cmt_names,
-                                };
+                                    &dg,
+                                    k,
+                                    t_raw,
+                                    grid_tafd_tad(r.time),
+                                    &prev,
+                                    model_cmt_names,
+                                );
                                 let include = filter.as_ref().map_or(true, |f| f(&ctx));
                                 include.then(|| (t_raw, value(&ctx)))
                             })
@@ -682,6 +710,80 @@ pub(crate) fn compute_extra_output_columns(
                                 .collect()
                         }
                     }
+                }
+
+                DerivedKind::At { value, target, .. } => {
+                    // Whether session `s` reads at `t` (internal clock): after its start and up
+                    // to its reset, whose left limit is still this session's. At a session's
+                    // first instant the left limit is the previous session's: `NaN`.
+                    let in_session = |s: usize, t: f64| {
+                        let start =
+                            if s == 0 { f64::NEG_INFINITY } else { subject.reset_times[s - 1] };
+                        let end = subject.reset_times.get(s).copied().unwrap_or(f64::INFINITY);
+                        t > start && t <= end
+                    };
+                    // A jump happens only at a dose's arrival or a reset. Both targets snap
+                    // onto one: an `ADDL` arrival `t0 + k·II` can sit an ULP below the typed
+                    // `time = T`, and `T + session_shift` can miss a shifted dose the same way.
+                    let events: Vec<f64> = subject
+                        .doses
+                        .iter()
+                        .enumerate()
+                        .map(|(d, dose)| dose.time + dose_lagtimes.get(d).copied().unwrap_or(0.0))
+                        .chain(subject.reset_times.iter().copied())
+                        .collect();
+                    // Each row's readout `(time, session)` on the internal clock, if any.
+                    let row_target: Vec<Option<(f64, usize)>> = (0..n_obs)
+                        .map(|j| {
+                            let s = obs_session[j];
+                            let t = match *target {
+                                crate::types::AtTarget::Time(t_raw) => t_raw + session_shift[s],
+                                crate::types::AtTarget::Tad(x) => {
+                                    subject.obs_times[j] - per_obs_tad[j] + x
+                                }
+                            };
+                            let t = snap_onto(t, &events);
+                            in_session(s, t).then_some((t, s))
+                        })
+                        .collect();
+                    let mut points: Vec<(f64, usize)> =
+                        row_target.iter().flatten().copied().collect();
+                    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    points.dedup_by(|a, b| a.0 == b.0);
+                    let readouts: Vec<crate::pk::readouts::Readout> = points
+                        .iter()
+                        .map(|&(t, _)| crate::pk::readouts::Readout::before(t))
+                        .collect();
+                    let dg = dense_at(&readouts);
+                    let values: Vec<f64> = points
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &(t, s))| {
+                            if dg.unsupported {
+                                return f64::NAN;
+                            }
+                            let prev = grid_prev_at(t, s);
+                            let ctx = grid_context(
+                                theta,
+                                &dg,
+                                k,
+                                t - session_shift[s],
+                                grid_tafd_tad(t),
+                                &prev,
+                                model_cmt_names,
+                            );
+                            value(&ctx)
+                        })
+                        .collect();
+                    row_target
+                        .iter()
+                        .map(|rt| {
+                            rt.map_or(f64::NAN, |(t, _)| {
+                                let k = points.partition_point(|p| p.0 < t);
+                                values[k]
+                            })
+                        })
+                        .collect()
                 }
 
                 DerivedKind::Integral {
