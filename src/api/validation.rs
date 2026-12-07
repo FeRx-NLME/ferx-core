@@ -1638,6 +1638,13 @@ pub(crate) fn check_model_data_rule_at(
 ) -> Vec<Diagnostic> {
     let mut diags = check_finite_observations(population);
     diags.extend(check_covariate_model_bound(model));
+    // No subject (a `[data_selection]` that removed every row, or an empty in-memory
+    // population): every data check below reports a symptom of that, e.g. a covariate
+    // "not read" because no subject carries it (#3190), so refuse with the count alone.
+    if population.subjects.is_empty() {
+        diags.extend(check_scored_observations(population));
+        return diags;
+    }
     diags.extend(check_covariate_levels(model, population));
     diags.extend(check_level_index_columns(model, population, LevelDataEntry::Fit));
     diags.extend(check_covariates(model, population));

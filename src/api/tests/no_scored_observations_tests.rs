@@ -76,12 +76,19 @@ const ONE_OBS: &str = "ID,TIME,DV,AMT,EVID,MDV,CMT\n1,0,.,100,1,1,1\n1,1,2.1,.,0
 
 /// A model file (with an optional `[data_selection]` body) and a dataset, in a temp dir.
 fn files(selection: Option<&str>, csv: &str) -> (tempfile::TempDir, String, String) {
+    files_for(MODEL, selection, csv)
+}
+
+/// [`files`] for another model text.
+fn files_for(
+    model_text: &str, selection: Option<&str>, csv: &str,
+) -> (tempfile::TempDir, String, String) {
     let dir = tempfile::tempdir().unwrap();
     let model = dir.path().join("m.ferx");
     let data = dir.path().join("d.csv");
     let text = match selection {
-        Some(s) => format!("{MODEL}\n[data_selection]\n  {s}\n"),
-        None => MODEL.to_string(),
+        Some(s) => format!("{model_text}\n[data_selection]\n  {s}\n"),
+        None => model_text.to_string(),
     };
     std::fs::write(&model, text).unwrap();
     std::fs::write(&data, csv).unwrap();
@@ -99,7 +106,12 @@ fn coded(report: &CheckReport) -> Vec<&Diagnostic> {
 /// refused with the same text, and the refusal carries the reader warnings check reports
 /// (#3209).
 fn refused(selection: Option<&str>, csv: &str) -> (String, EngineError) {
-    let (_dir, model, data) = files(selection, csv);
+    refused_for(MODEL, selection, csv)
+}
+
+/// [`refused`] for another model text.
+fn refused_for(model_text: &str, selection: Option<&str>, csv: &str) -> (String, EngineError) {
+    let (_dir, model, data) = files_for(model_text, selection, csv);
     let report = validate_model_file(&model, Some(&data));
     let hits = coded(&report);
     assert!(!report.valid, "check must fail: {:?}", report.diagnostics);
@@ -183,6 +195,35 @@ fn a_filter_that_empties_every_subject_is_refused_naming_the_filter() {
     assert!(r2.contains(S2), "R2 S2: {r2}");
     assert!(r2.contains("2 subject(s) entirely"), "R2 S2 subjects: {r2}");
     assert!(!r2.contains(S3), "R2: {r2}");
+}
+
+/// **#3190 — R2 on a model that reads a covariate.** With no subject left, no subject
+/// carries `WT`, so the covariate check used to run first and refuse with "in the data but
+/// were not read as covariates: WT", a symptom of the empty population. The zero-subject
+/// refusal must win `fit()`'s first error and be the only error `ferx check` reports.
+///
+/// Mutation: delete the empty-population early return in `check_model_data_rule_at` →
+/// `fit()` names `E_MISSING_COVARIATE` and this dies.
+#[test]
+fn a_filter_that_empties_every_subject_wins_over_a_covariate_read() {
+    let model = MODEL
+        .replace("V  = TVV", "V  = TVV * (WT / 70)")
+        .replace("[structural_model]", "[covariates]\n  WT continuous\n\n[structural_model]");
+    let csv = "ID,TIME,DV,AMT,EVID,MDV,CMT,WT\n\
+               1,0,.,100,1,1,1,70\n1,1,2.1,.,0,0,1,70\n1,4,1.9,.,0,0,1,70\n\
+               2,0,.,100,1,1,1,80\n2,1,2.4,.,0,0,1,80\n2,4,2.0,.,0,0,1,80\n";
+    // Control: without the filter the pair passes every check.
+    let (_dir, m, d) = files_for(&model, None, csv);
+    let report = validate_model_file(&m, Some(&d));
+    assert!(report.valid, "control: {:?}", report.diagnostics);
+
+    let (msg, _) = refused_for(&model, Some("ignore = TIME >= 0"), csv);
+    assert!(msg.contains("has 0 subject(s)") && msg.contains(S2), "S1 + S2: {msg}");
+    let (_dir, m, d) = files_for(&model, Some("ignore = TIME >= 0"), csv);
+    let report = validate_model_file(&m, Some(&d));
+    let errors: Vec<&str> =
+        report.diagnostics.iter().filter(|d| d.is_error()).map(|d| d.code.as_str()).collect();
+    assert_eq!(errors, [CODE], "the only error is the zero-subject one: {:?}", report.diagnostics);
 }
 
 /// **Z1 — R7: a filter that removed only dose rows is not blamed.** `ignore = TIME >= 0` on
