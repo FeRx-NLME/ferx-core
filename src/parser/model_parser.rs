@@ -25498,15 +25498,7 @@ fn etas_additive_in_y(
                 }
             }
             Expression::Power(b, x) => value(b, reach, cx)?.pow(&value(x, reach, cx)?),
-            Expression::UnaryFn(f, a) => {
-                let g: fn(f64) -> f64 = match f.as_str() {
-                    "exp" => f64::exp,
-                    "log" => f64::ln,
-                    "sqrt" => f64::sqrt,
-                    _ => return None,
-                };
-                value(a, reach, cx)?.call(f, g)
-            }
+            Expression::UnaryFn(f, a) => value(a, reach, cx)?.call(f),
             _ => None,
         }
     }
@@ -25723,11 +25715,18 @@ impl PopConst {
             ),
         }
     }
-    /// `name(self)`, `f` its value: a number folds, anything else is an atom.
-    fn call(&self, name: &str, f: fn(f64) -> f64) -> Option<Self> {
+    /// The call `name(self)`, valued as the model evaluates it: a number folds, anything
+    /// else is an atom, keyed by the spelling of its function shared by its aliases.
+    fn call(&self, name: &str) -> Option<Self> {
+        let f = |v| apply_unary_fn(name, v);
+        let key = match name {
+            "ln" => "log",
+            "expit" => "inv_logit",
+            _ => name,
+        };
         match self.as_number() {
             Some(c) => Self::number(f(c)),
-            None => Self::atom(format!("{name}({})", self.key()), f(self.at_init)),
+            None => Self::atom(format!("{key}({})", self.key()), f(self.at_init)),
         }
     }
 }
@@ -28310,6 +28309,33 @@ impl EvalEnv for SliceEnv<'_> {
     }
 }
 
+/// The value of the [`SUPPORTED_UNARY_FNS`] call `name(v)`, as [`eval_expr`] computes it.
+fn apply_unary_fn(name: &str, v: f64) -> f64 {
+    match name {
+        "exp" => v.exp(),
+        "log" | "ln" => v.max(1e-30).ln(),
+        "sqrt" => v.max(0.0).sqrt(),
+        "abs" => v.abs(),
+        "floor" => v.floor(),
+        "ceil" => v.ceil(),
+        "round" => v.round(),
+        // The network's own stable sigmoid, so an exported `sigmoid` head
+        // is the same code, not a twin of it (#1331).
+        "inv_logit" | "expit" => crate::nn::Activation::Sigmoid.apply(v),
+        "logit" => {
+            let clamped = v.clamp(1e-15, 1.0 - 1e-15);
+            (clamped / (1.0 - clamped)).ln()
+        }
+        "tanh" => crate::nn::Activation::Tanh.apply(v),
+        "softplus" => crate::nn::Activation::Softplus.apply(v),
+        "sin" => v.sin(),
+        "cos" => v.cos(),
+        "pnorm" => crate::stats::special::pnorm(v),
+        // Unreachable: `parse_atom` admits only `SUPPORTED_UNARY_FNS`.
+        _ => unreachable!("{UNARY_FN_ARM_MISSING} (eval_expr, `{name}`)"),
+    }
+}
+
 /// Generic expression evaluator. All arithmetic/unary/power/conditional/literal
 /// arms are shared; the environment variants delegate to `env.resolve`.
 fn eval_expr<E: EvalEnv>(
@@ -28356,30 +28382,7 @@ fn eval_expr<E: EvalEnv>(
             }
         }
         Expression::UnaryFn(name, arg) => {
-            let v = eval_expr(arg, theta, eta, env, nn_outputs);
-            match name.as_str() {
-                "exp" => v.exp(),
-                "log" | "ln" => v.max(1e-30).ln(),
-                "sqrt" => v.max(0.0).sqrt(),
-                "abs" => v.abs(),
-                "floor" => v.floor(),
-                "ceil" => v.ceil(),
-                "round" => v.round(),
-                // The network's own stable sigmoid, so an exported `sigmoid` head
-                // is the same code, not a twin of it (#1331).
-                "inv_logit" | "expit" => crate::nn::Activation::Sigmoid.apply(v),
-                "logit" => {
-                    let clamped = v.clamp(1e-15, 1.0 - 1e-15);
-                    (clamped / (1.0 - clamped)).ln()
-                }
-                "tanh" => crate::nn::Activation::Tanh.apply(v),
-                "softplus" => crate::nn::Activation::Softplus.apply(v),
-                "sin" => v.sin(),
-                "cos" => v.cos(),
-                "pnorm" => crate::stats::special::pnorm(v),
-                // Unreachable: `parse_atom` admits only `SUPPORTED_UNARY_FNS`.
-                _ => unreachable!("{UNARY_FN_ARM_MISSING} (eval_expr, `{name}`)"),
-            }
+            apply_unary_fn(name, eval_expr(arg, theta, eta, env, nn_outputs))
         }
         Expression::Power(base, exp) => {
             let b = eval_expr(base, theta, eta, env, nn_outputs);

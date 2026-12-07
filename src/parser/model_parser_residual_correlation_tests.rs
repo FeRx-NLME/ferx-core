@@ -347,6 +347,8 @@ fn additive_etas(indiv: &str, y: &str) -> Vec<String> {
 /// calling a coefficient with a `sqrt` nonzero that is zero at the θ initial values (the
 /// positive-`S` row). Review round 6: `is_nonzero` reading the initial value of a θ-only
 /// coefficient (the starts-at-zero row), or a FIXed θ read as free (the two FIXed rows).
+/// Review round 7: `value` declining a supported function (the `ln` and `abs` rows), or the
+/// atom key keeping the alias (the `ln` row).
 #[test]
 fn an_eta_is_additive_in_y_when_only_plus_and_minus_reach_it() {
     let sl = "  SL = TVSL * exp(ETA_SL)";
@@ -421,6 +423,25 @@ fn an_eta_is_additive_in_y_when_only_plus_and_minus_reach_it() {
             &["ETA_E0"],
         ),
         ("a FIXed θ that cancels", format!("  E0 = TVE0 + (HELD - 2) * ETA_E0\n{sl}"), "E0 + SL * TIME", &[]),
+        (
+            "`ln` is `log` (review round 7)",
+            format!(
+                "  if (TIME > 1) {{\n    E0 = TVE0 + ln(TVE0) * ETA_E0\n  }} else {{\n    \
+                 E0 = TVE0 + log(TVE0) * ETA_E0\n  }}\n{sl}"
+            ),
+            "E0 + SL * TIME",
+            &["ETA_E0"],
+        ),
+        ("an `abs` of a θ", format!("  E0 = TVE0 + abs(NEG) * ETA_E0\n{sl}"), "E0 + SL * TIME", &["ETA_E0"]),
+        (
+            "`abs(S)` and `S` on two branches, `S` free to change sign",
+            format!(
+                "  if (TIME > 1) {{\n    E0 = TVE0 + abs(TVSL) * ETA_E0\n  }} else {{\n    \
+                 E0 = TVE0 + TVSL * ETA_E0\n  }}\n{sl}"
+            ),
+            "E0 + SL * TIME",
+            &[],
+        ),
         (
             "`exp(θ)` and `sqrt(θ)` on two branches",
             format!(

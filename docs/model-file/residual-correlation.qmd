@@ -287,8 +287,10 @@ it.
   a factor of numbers and θ only (`2 * ETA_E0` and `SCALE * ETA_E0` count, even
   when `SCALE` starts at 0; a `FIX`ed θ counts as its value), and none through a state, an `if`
   condition, or `if` branches that move it by different amounts. A log-normal η, a proportional,
-  combined, weighted or log-transformed error, `iiv_on_ruv` (which rescales `cs`
-  subject by subject and not the η), an η that moves
+  combined, weighted or log-transformed error (a `weight =` or magnitude that is one
+  number on every row, such as `weight = 1`, still counts as additive), `iiv_on_ruv`
+  (which rescales `cs` subject by subject and not the η, unless its η is held at a
+  zero variance), an η that moves
   two `y[CMT=…]` readouts by different amounts, and `ar1`/`car1` are not refused:
   there the two covariances differ row by row. Nor is a model that holds ρ, σ or
   the η's ω (`FIX`): the other two are then identified.

@@ -5355,13 +5355,37 @@ fn residual_correlation_partly_confounded_eta(
     )]
 }
 
+/// Whether `model`'s residual magnitude (a magnitude expression or `weight =`) is one number
+/// on every observation of `population`, as the #2928 gate needs for `cs` and an additive eta
+/// to give the same covariance: none at all, or a θ-free one that reads no prediction (so the
+/// data fix it, whatever θ the fit visits) and is equal on every row (`weight = 1`,
+/// `additive(ADD_ERR * 2)`). A θ-dependent magnitude is declined, though one that reads only
+/// θ is constant too.
+fn residual_magnitude_is_constant(
+    model: &CompiledModel, population: &Population, theta: &[f64],
+) -> bool {
+    let Some(mag) = &model.ruv_magnitude else {
+        return true;
+    };
+    if mag.theta_dependent || mag.reads_prediction() {
+        return false;
+    }
+    let mut rows =
+        population.subjects.iter().filter_map(|s| model.ruv_obs_mult(s, theta)).flatten();
+    let Some(first) = rows.next() else {
+        return true;
+    };
+    rows.all(|r| r == first)
+}
+
 /// The subject-level partition count both halves of the #2928 gate read: in how many
 /// subjects a `cs` line's blocks are the whole subject. `None` unless the line is `cs`, some
 /// eta is additive in `y`, and the error is homoscedastic within a subject — additive, not
-/// log-transformed, with no magnitude expression or `weight =` — and shared by all subjects,
-/// with no `iiv_on_ruv` (which scales `cs`'s `ρσ²` by `exp(2η_ruv)` subject by subject and
-/// leaves `ω²` alone), since only then is the eta's covariance the same compound symmetry
-/// `cs` adds.
+/// log-transformed, with a magnitude or `weight =` that is one number on every row
+/// ([`residual_magnitude_is_constant`]) — and shared by all subjects, with no `iiv_on_ruv`
+/// whose eta can move (it scales `cs`'s `ρσ²` by `exp(2η_ruv)` subject by subject and leaves
+/// `ω²` alone; one held at a zero variance is `exp(0) = 1`), since only then is the eta's
+/// covariance the same compound symmetry `cs` adds.
 ///
 /// Only the eta whose variance `params` estimates count, and only while ρ and σ are both
 /// estimated too: with any one of the three held, the diagonal `σ² + ω²` and the
@@ -5370,11 +5394,15 @@ fn subject_partition_match(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
 ) -> Option<PartitionMatch> {
     let serial = model.residual_serial.as_ref()?;
+    let fixed = |flags: &[bool], i: usize| flags.get(i).copied().unwrap_or(false);
+    let inert_ruv_eta = |k: usize| {
+        fixed(&params.omega_fixed, k)
+            && params.omega.matrix.get((k, k)).is_some_and(|v| *v <= OMEGA_REGULARIZATION_FLOOR)
+    };
     let homoscedastic = model.error_model == crate::types::ErrorModel::Additive
         && !model.log_transform
-        && model.ruv_magnitude.is_none()
-        && model.residual_error_eta.is_none();
-    let fixed = |flags: &[bool], i: usize| flags.get(i).copied().unwrap_or(false);
+        && residual_magnitude_is_constant(model, population, &params.theta)
+        && model.residual_error_eta.is_none_or(inert_ruv_eta);
     let etas: Vec<String> = model
         .etas_additive_in_y
         .iter()
