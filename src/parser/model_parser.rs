@@ -7765,18 +7765,73 @@ impl EvalEnv for DerivedEnv<'_, '_> {
     }
 }
 
-/// The value of the **last** key of `source`, in its iteration order, that `read`
-/// resolves. Two keys of one map can both resolve a read (`WT` and `wt`); the last
-/// one in iteration order is the one the per-call map this replaced kept (#3458),
-/// so neither a first match nor `source.get(read)` may stand in for this scan.
-fn derived_last_match(source: &HashMap<String, f64>, read: &str) -> Option<f64> {
-    let mut hit = None;
-    for (k, &v) in source {
+/// Which key of one source a `[derived]` read names (#3474).
+pub(crate) enum DerivedMatch<'k, V> {
+    /// No key resolves the read.
+    None,
+    /// The key spelt exactly as the read, else the single key the read is the
+    /// upper- or lower-case spelling of.
+    One(V),
+    /// Two or more keys resolve the read and none is spelt as written: their
+    /// names, sorted.
+    Ambiguous(Vec<&'k str>),
+}
+
+/// The one implementation of the `[derived]` name rule within a source (#3474): a
+/// read names the key spelt exactly as written; otherwise the **one** key it
+/// resolves (`derived_read_resolves`: the read is that key's all-upper or all-lower
+/// spelling, so `WT` resolves `Wt`, `Wt` only `Wt`); two or
+/// more such keys are ambiguous. Never the iteration order of a `HashMap`, which
+/// gave `WT` and `wt` a per-row random winner. `derived_lookup` passes values;
+/// the parse- and read-time refusals pass the keys themselves.
+pub(crate) fn derived_match<'k, V>(
+    entries: impl IntoIterator<Item = (&'k str, V)>, read: &str,
+) -> DerivedMatch<'k, V> {
+    let mut first: Option<(&'k str, V)> = None;
+    let mut others: Vec<&'k str> = Vec::new();
+    for (k, v) in entries {
+        if k == read {
+            return DerivedMatch::One(v);
+        }
         if derived_read_resolves(k, read) {
-            hit = Some(v);
+            if first.is_none() {
+                first = Some((k, v));
+            } else {
+                others.push(k);
+            }
         }
     }
-    hit
+    match first {
+        None => DerivedMatch::None,
+        Some((_, v)) if others.is_empty() => DerivedMatch::One(v),
+        Some((k, _)) => {
+            others.push(k);
+            others.sort_unstable();
+            DerivedMatch::Ambiguous(others)
+        }
+    }
+}
+
+/// The message of `E_DERIVED_AMBIGUOUS_NAME` (#3474): `head` (which read), the
+/// source's plural `noun`, and the sorted `names` the read matches by case alone.
+pub(crate) fn derived_ambiguous_message(head: &str, noun: &str, names: &[&str]) -> String {
+    format!(
+        "{head}, which matches the {noun} {} but none of them as written: a name reads the \
+         key spelt exactly as written, otherwise the single key it is the all-upper- or \
+         all-lower-case spelling of. Write one of them as it is spelt",
+        crate::levels::and_list(names)
+    )
+}
+
+/// `derived_match` over a context map: `Some(v)` for a match, `Some(NaN)` for an
+/// ambiguous read, which stops the search rather than falling through to the next
+/// source; `None` when no key resolves.
+fn derived_source_value(source: &HashMap<String, f64>, read: &str) -> Option<f64> {
+    match derived_match(source.iter().map(|(k, &v)| (k.as_str(), v)), read) {
+        DerivedMatch::None => None,
+        DerivedMatch::One(v) => Some(v),
+        DerivedMatch::Ambiguous(_) => Some(f64::NAN),
+    }
 }
 
 /// The value a `[derived]` read resolves to in `ctx`, or `None` for an unknown name.
@@ -7786,8 +7841,12 @@ fn derived_last_match(source: &HashMap<String, f64>, read: &str) -> Option<f64> 
 /// `derived_cmt_index`), then earlier `[derived]` columns, covariates, individual
 /// parameters and compartment names. `__cmt_<i>` comes before every named source
 /// because a data column spelt `__CMT_0` would otherwise replace the state (#3465).
-/// Names match by `derived_read_resolves`. A compartment name or index with no
-/// state at this point (IOV, analytical TV-covariate and reset subjects, a grid point
+/// Within a source, a name reads the key spelt exactly as written, else the single
+/// key it is the upper- or lower-case spelling of (`derived_match`); an ambiguous
+/// read gives `NaN` and goes
+/// no further, though validation refuses one before any evaluation (#3474).
+/// Compartment names match by `derived_read_resolves`. A compartment name or index
+/// with no state at this point (IOV, analytical TV-covariate and reset subjects, a grid point
 /// that carries no states, or an index past the model's states) reads `NaN`, never
 /// 0.0, which would look like an empty compartment. `compartments[i]` above
 /// `MAX_CMT_INDEX` is refused at parse time.
@@ -7815,9 +7874,9 @@ fn derived_lookup(ctx: &DerivedContext<'_>, read: &str) -> Option<f64> {
     if let Some(i) = derived_cmt_index(read) {
         return Some(ctx.compartments.get(i).copied().unwrap_or(f64::NAN));
     }
-    let named = derived_last_match(ctx.prev_derived, read)
-        .or_else(|| derived_last_match(ctx.covariates, read))
-        .or_else(|| derived_last_match(ctx.indiv_params, read));
+    let named = derived_source_value(ctx.prev_derived, read)
+        .or_else(|| derived_source_value(ctx.covariates, read))
+        .or_else(|| derived_source_value(ctx.indiv_params, read));
     if named.is_some() {
         return named;
     }
@@ -8588,12 +8647,31 @@ fn parse_derived_block(
         // accepts (verbatim, UPPER, lower for a name; UPPER and lower for a built-in),
         // not case-insensitively, since `Ipred` would read 0 (#3445).
         for r in &reads {
+            let builtin = DERIVED_BUILTIN_VARS.iter().any(|b| r == b || *r == b.to_lowercase());
+            // Two names of one source that a read reaches only by case are refused
+            // (#3474). Covariates, between these two sources in `derived_lookup`, are
+            // checked against the data (`check_derived_names`). No read reaches both
+            // sources: a `[derived]` name equal to an individual parameter up to case
+            // is `E_DERIVED_NAME_CONFLICT` above, so their order cannot matter here.
+            let sources = [
+                (defined_derived.as_slice(), "earlier [derived] columns"),
+                (indiv_param_names, "individual parameters"),
+            ];
+            for (keys, noun) in sources.into_iter().filter(|_| !builtin) {
+                if let DerivedMatch::Ambiguous(names) =
+                    derived_match(keys.iter().map(|k| (k.as_str(), ())), r)
+                {
+                    let head = format!("[derived] `{name}` reads `{r}`");
+                    let msg = derived_ambiguous_message(&head, noun, &names);
+                    return Err(format!("{msg} (E_DERIVED_AMBIGUOUS_NAME)"));
+                }
+            }
             let resolved = indiv_param_names
                 .iter()
                 .chain(ode_state_names)
                 .chain(&defined_derived)
                 .any(|k| derived_read_resolves(k, r))
-                || DERIVED_BUILTIN_VARS.iter().any(|b| r == b || *r == b.to_lowercase());
+                || builtin;
             if !resolved {
                 data_names.push((name.clone(), r.clone()));
             }
