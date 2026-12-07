@@ -63,11 +63,14 @@ name from quietly reading as zero and collapsing the formula.
 | `pnorm()` (normal CDF Φ) | `P = pnorm(TVL + ETA_P)` |
 | `min(a, b)`, `max(a, b)` | `max(TVCL * WT / 70, 0.1)` |
 | `clamp(x, lo, hi)` | `clamp(ACR20, 0.01, 0.99)` |
+| `boxcox(η, λ)`, `tdist(η, ν)`, `johndraper(η, λ)` | `TVCL * exp(boxcox(ETA_CL, LAMBDA))` — see [Random-effect shapes](eta-shape.qmd) |
 | `present(x)` (condition only) | `if (present(WT)) (WT/70)^0.75 else 1.0` |
 | Parentheses | `TVCL * (WT/70)^0.75` |
 | Comparisons (in `if` conditions) | `WT > 70`, `SEX == 1`, `AGE != 0` |
 | Logical (in `if` conditions) | `&&` (and), `\|\|` (or), `!` (not) |
 | Inline conditional | `if (SEX == 1) TVCL * 1.5 else TVCL` |
+
+### Arguments of `min`, `max` and `clamp`
 
 `min` / `max` take **exactly two** arguments and desugar to the inline
 conditional (`max(a, b)` → `if (a >= b) a else b`), so they differentiate and
@@ -85,13 +88,17 @@ arity is a parse error, and literal bounds the wrong way round
 every `x`; bounds that are not both literals are not checked
 ([#1092](https://github.com/FeRx-NLME/ferx-core/issues/1092)).
 
+### Unknown functions
+
 The table above is the **complete** list. Calling anything else is a parse error
 naming the call and listing what is available:
 
 ```
 unknown function `sinh`. Supported: exp, log, ln, sqrt, abs, floor, ceil, round,
 logit, inv_logit, expit, tanh, softplus, sin, cos, pnorm, min(a, b), max(a, b),
-clamp(x, lo, hi), present(x) (conditions only)
+clamp(x, lo, hi),
+boxcox(eta, lambda), tdist(eta, nu), johndraper(eta, lambda),
+present(x) (conditions only)
 ```
 
 Before ferx 0.5 an unrecognised name was silently the **identity**, so
@@ -479,14 +486,12 @@ the same `TIME` event clock drives ODE right-hand sides
 (`tests/time_origin.rs::ode_time_builtin_*`) and `[derived]` columns
 (`tests/derived_output.rs::derived_time_builtin_echoes_per_observation_time`).
 
-One exception, refused rather than approximated: a parameter that reads `TIME` and is
-integrated by an **ODE-accumulated (drug-driven) hazard** — the `[odes]` RHS or an
-`init(...)` seed of a joint PK-TTE model. The hazard pass takes a single `$PK` snapshot at
-`TIME = 0`, so that parameter would be frozen there while the predictions above read it at
-every record. `fit()` rejects the model naming the parameter
-([#1853](https://github.com/FeRx-NLME/ferx-core/issues/1853)); see
+The same event clock drives the hazard pass of an **ODE-accumulated (drug-driven) hazard**:
+a parameter that reads `TIME` and is integrated by the `[odes]` RHS or an `init(...)` seed of a
+joint PK-TTE model is read at every record there too
+([#1920](https://github.com/FeRx-NLME/ferx-core/issues/1920)); see
 [TTE models](../estimation/tte.qmd#time-dependent-disposition). A `TIME`-reading dose
-quantity (`MTT`, `ALAG1`, …) is read at its own dose record and is unaffected.
+quantity (`MTT`, `ALAG1`, …) is read at its own dose record.
 
 #### Analytic gradient & SE check against NONMEM (#486)
 
@@ -523,7 +528,7 @@ switch and 1-cpt oral), `iov_time_builtin_provider_matches_fd_of_predict_iov`
 `ode_time_builtin_provider_matches_fd_of_production` (non-IOV ODE), and
 `ode_iov_time_builtin_provider_matches_fd_of_predict_iov` (ODE IOV) — including in
 combination with an η-dependent `ExpressionScale` obs_scale (the event-driven walk
-now applies the subject-static scale quotient post-walk). A direct
+now applies the scale quotient post-walk, per observation since #3248). A direct
 `pk(...=TIME)` structural mapping is served analytically too: the parser desugars
 the mapped slot into a hidden individual parameter (`__ferx_pktime_*`), so it is
 exactly the explicit `[individual_parameters]` form and rides the same per-event
@@ -555,10 +560,9 @@ The standard approach for PK parameters that must be positive:
   KA = TVKA * exp(ETA_KA)
 ```
 
-### Switching a random effect off: `omega ~ 0`
+### Switching a random effect off: `omega ~ 0 FIX`
 
-Declaring a variance of zero keeps the `ETA` in the model but removes its
-variability:
+Declaring a variance of zero, fixed, switches the random effect off:
 
 ```
 [parameters]
@@ -566,16 +570,49 @@ variability:
   omega ETA_V  ~ 0.09
 ```
 
-In a **simulation** (`simulate`, VPC, `simulate_adaptive`, the NPDE reference
-distribution) a zero `omega` or `kappa` draws exactly `ETA_CL = 0` for every
-subject, as NONMEM's `$SIMULATION` does with `$OMEGA 0 FIX`. The other random
-effects draw from exactly their declared variances (here 0.09). This also holds
-when you simulate from a fit, where the fitted Ω stores the `FIX`-ed zero as
-`1e-8`: the model's declaration identifies it. A variance you supply yourself
-for that `ETA` (anything above `2e-8`) is honoured, not replaced by the
-declared zero. Before #1605 the zero
-was drawn with a standard deviation of `1e-4`, and `1e-8` was added to every
-other variance.
+As in NONMEM, where `$OMEGA 0 FIX` holds an η at 0, ferx **removes such a placeholder η from the
+model** (#3150): `ETA_CL` reads as `0` in `[individual_parameters]`, `[odes]`, `[scaling]` and
+`[derived]`, and the model is the one written without it, so the fit and its objective are those
+of that model, bit for bit, and cost what it costs. (A term `+ ETA_CL`, `- ETA_CL` or `ETA_CL +`
+is deleted from its sum; in any other spelling, such as `ETA_CL * k`, the η reads as `0`, the same
+value, but mu-referencing is read from the text and can differ.) Before, the placeholder stayed a full
+dimension of every subject's inner problem at a variance of `1e-8`, which made a fit with six of
+them 2.5 times slower and moved the OFV by a few units in the sixth decimal. A `block_omega` whose
+entries are all `0` and `FIX` goes the same way. The model carries one
+`W_ZERO_FIX_ETA_DROPPED` note naming what was removed.
+
+What follows from the removal:
+
+- **No row for it** in Ω, in the EBEs, in the shrinkage tables or in an `sdtab` η column. Write the
+  η as a placeholder only when you want it out of the model.
+- **An input sized for the declared shape is refused.** A supplied Ω of the declared size
+  (`E_PARAM_SHAPE`), or per-subject η that name the removed η (`E_SUPPLIED_ETAS`), is refused, and
+  the refusal quotes the note that names it. Give Ω and η for the remaining random effects.
+- **Seeded stochastic methods** (`saem`, `imp`, `impmap`, `bayes`, `vi`) and simulation draw a
+  different stream, since it follows the η count.
+
+A zero-`FIX` `kappa` (or an all-zero `FIX` `block_kappa`) goes the same way (#3201): NONMEM holds
+a zero-`FIX` IOV block at 0 too, and a κ is carried once per occasion, so it costs more than an η.
+An η read by an endpoint block (`[binary_model]`, `[event_model]`, `[count_model]`,
+`[markov_model]`, unnamed or named) is removed too: those blocks read it as a plain value. Only
+their expressions are rewritten; a key's metadata (`family = exponential`, `states = [...]`) is
+left as written, whatever word it spells.
+
+A placeholder **stays** when anything else reads it: `iiv_on_ruv = NAME`, a `[mixture]` per-class
+override, `frem_predictions`, `[eta_shape]`, a second line of `[parameters]` that mentions it, or
+a `prior(...)` on its own line (refused, as a prior on any fixed parameter is).
+No η is removed when that would leave the model with no η, since `saem`, `imp`, `impmap` and
+`bayes` refuse a model without one, and no κ when that would leave the model with no κ. (A nested
+`level` whose only κ goes is left with none, which is allowed.) A placeholder that stays behaves as
+below.
+
+In a **simulation** (`simulate`, VPC, `simulate_adaptive`, the NPDE reference distribution) a zero
+`omega` or `kappa` that stays draws exactly `ETA_CL = 0` for every subject, as NONMEM's
+`$SIMULATION` does with `$OMEGA 0 FIX`. The other random effects draw from exactly their declared
+variances (here 0.09). This also holds when you simulate from a fit, where the fitted Ω stores the
+`FIX`-ed zero as `1e-8`: the model's declaration identifies it. A variance you supply yourself for
+that `ETA` (anything above `2e-8`) is honoured, not replaced by the declared zero. Before #1605 the
+zero was drawn with a standard deviation of `1e-4`, and `1e-8` was added to every other variance.
 
 A simulation-only run also reads a zero without `FIX` (`omega ETA_CL ~ 0.0`)
 as switched off. NONMEM rejects a bare `$OMEGA 0` (NM-TRAN error 76), and ferx
@@ -583,8 +620,9 @@ rejects it in a **fit**, because a free zero variance sits on the estimation
 rail (`E_OMEGA_INIT_AT_RAIL`, see the [parameters page](parameters.qmd)). Write
 `FIX` whenever the model will also be fitted.
 
-During a fit, a `FIX`-ed zero is held at `1e-8` internally so that Ω stays
-invertible. This is what the objective function sees, and it is unchanged.
+During a fit, a placeholder that stays is held at `1e-8` internally so that Ω stays invertible.
+That floor is on its own diagonal only: the other random effects keep exactly the variances you
+declared (before #3150 every diagonal of Ω carried the `1e-8`).
 
 ### Allometric scaling with covariates
 
@@ -855,8 +893,10 @@ against a true 30.1 / 36.2 / 44.8 at `λ = −1 / +0.5 / +1`). Do not start or f
 `LAMBDA` at exactly 0: the transform is then `0 / 0`, which ferx evaluates as
 0, so `ETAT` carries no variability at all rather than tending to `ETA_V`.
 Start it slightly away from zero, e.g. 0.01 — the initial λ Pharmpy's
-`transform_etas_boxcox` declares (bounds −3 to 3). A built-in
-`boxcox()` that handles `λ = 0` and reports the spread is planned (#1716).
+`transform_etas_boxcox` declares (bounds −3 to 3) — or use the built-in
+`boxcox(ETA_V, LAMBDA)`, which is exact through `λ = 0` (see
+[Random-effect shapes](eta-shape.qmd), #1716). It is labelled custom too, until
+a shape-aware spread is reported.
 
 ### An ETA that enters its scale twice
 
@@ -908,10 +948,16 @@ the CLI and `format_summary()` never print them:
 | Option | Adds |
 |---|---|
 | `type_tag` | `[log-normal]`, `[additive]`, `[logit]` or `[custom]` after the name |
-| `typical_value_spread` | inside the note, for an ETA linked to a θ (`TVV + ETA_V`, `inv_logit(TH + ETA)`): an additive ETA's `CV% = … at TVV = …` (its SD over the θ), and a logit ETA's `+/-1 SD = [lo, hi]` on the probability scale |
+| `typical_value_spread` | inside the note, for an ETA linked to a θ (`TVV + ETA_V`, `inv_logit(TH + ETA)`): an additive ETA's `+/-1 SD = [lo, hi] at TVV = …` (the θ minus and plus the SD), and a logit ETA's `+/-1 SD = [lo, hi]` on the probability scale |
 | `init_as_sd` | `[initial specified as SD]` after an ETA declared `omega NAME ~ X (sd)` |
 
-The ±1 SD range is centred on the θ on the logit scale: the θ itself, or
+An additive ETA's spread is the range `[θ − SD, θ + SD]`, not a CV%
+(#3250). `SD/θ·100` grows without limit as the estimate nears 0, which a θ
+held at a lower bound of 0 does, and changes sign for a θ that may go negative,
+such as `theta TVE0(0, -50, 50)` in `E0 = TVE0 + ETA_E0` (an intercept or an
+offset). The range is finite and exact for every θ.
+
+A logit ETA's ±1 SD range is centred on the θ on the logit scale: the θ itself, or
 `logit(θ)` when the θ's transform is `LogitProbability` (it is a probability).
 The spread goes wherever the note goes, so a failed covariance step drops it
 too. The view's `eta_linked_thetas` carries each ETA's θ name, estimate and
@@ -932,7 +978,7 @@ For example, in `CL = TVCL * (WT/70)^0.75 * exp(ETA_CL)`:
 A covariate factor like the one above can also be declared as data in
 [`[covariate_model]`](covariate-model.qmd) — `CL ~ WT power(center = 70)` —
 which desugars into exactly this expression, with the theta declaration, the
-PsN `scm` default bounds and a missing-value guard filled in. That form is worth
+default bounds and a missing-value guard filled in. That form is worth
 reaching for when a covariate search or an agent will be rewriting the model.
 
 ### Forgetting an omega declaration

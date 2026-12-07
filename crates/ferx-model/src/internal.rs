@@ -73,6 +73,7 @@ mod sealed {
 }
 
 pub trait EngineErrorInternal: sealed::Sealed + Sized {
+    fn with_warnings(self, warnings: Vec<String>) -> Self;
     fn from_diagnostic(d: Diagnostic) -> Self;
     fn from_diagnostic_keeping_text(d: Diagnostic, message: String) -> Self;
     fn with_suggestion_in_display(d: Diagnostic) -> Self;
@@ -80,6 +81,9 @@ pub trait EngineErrorInternal: sealed::Sealed + Sized {
     fn in_context(self, context: impl Into<String>) -> Self;
 }
 impl EngineErrorInternal for EngineError {
+    fn with_warnings(self, warnings: Vec<String>) -> Self {
+        Self::with_warnings(self, warnings)
+    }
     fn from_diagnostic(d: Diagnostic) -> Self {
         EngineError::from_diagnostic(d)
     }
@@ -147,6 +151,8 @@ impl DoseAttrMapInternal for DoseAttrMap {
 impl sealed::Sealed for DoseAttrMap {}
 
 pub trait SubjectInternal: sealed::Sealed + Sized {
+    fn has_effective_resets(&self) -> bool;
+    fn obs_cmt(&self, j: usize) -> usize;
     fn with_cmt_cutoffs(&self) -> std::borrow::Cow<'_, Subject>;
     fn controller_dose_off_at(&self, t: f64, cmt_idx: usize) -> f64;
     fn record_maps(&self) -> impl Iterator<Item = &HashMap<String, f64>>;
@@ -167,6 +173,12 @@ pub trait SubjectInternal: sealed::Sealed + Sized {
     fn time_after_dose_at_or_before(&self, j: usize) -> f64;
 }
 impl SubjectInternal for Subject {
+    fn has_effective_resets(&self) -> bool {
+        Self::has_effective_resets(self)
+    }
+    fn obs_cmt(&self, j: usize) -> usize {
+        Self::obs_cmt(self, j)
+    }
     fn with_cmt_cutoffs(&self) -> std::borrow::Cow<'_, Subject> {
         Subject::with_cmt_cutoffs(self)
     }
@@ -275,12 +287,16 @@ impl PkModelInternal for PkModel {
 impl sealed::Sealed for PkModel {}
 
 pub trait RuvMagnitudeInternal: sealed::Sealed + Sized {
+    fn scales_slot(&self, k: usize) -> bool;
     fn has_endpoint_magnitude(&self) -> bool;
     fn eval_key(
         &self, key: usize, theta: &[f64], covariates: &HashMap<String, f64>, time: f64, tad: f64,
     ) -> Vec<f64>;
 }
 impl RuvMagnitudeInternal for RuvMagnitude {
+    fn scales_slot(&self, k: usize) -> bool {
+        Self::scales_slot(self, k)
+    }
     fn has_endpoint_magnitude(&self) -> bool {
         RuvMagnitude::has_endpoint_magnitude(self)
     }
@@ -337,6 +353,10 @@ impl GradientMethodInternal for GradientMethod {
 impl sealed::Sealed for GradientMethod {}
 
 pub trait CompiledModelInternal: sealed::Sealed + Sized {
+    fn derived_data_names(&self) -> &[(String, String)];
+    fn derived_state_names(&self) -> &[String];
+    fn ruv_reads_prediction(&self) -> bool;
+    fn has_f_dependent_variance(&self) -> bool;
     fn has_covariate_nn(&self) -> bool;
     fn nn_weight_theta_ranges(&self) -> Vec<std::ops::Range<usize>>;
     fn bound_from_fit(&self) -> bool;
@@ -367,6 +387,18 @@ pub trait CompiledModelInternal: sealed::Sealed + Sized {
     fn bloq_in_force(&self) -> BloqMethod;
 }
 impl CompiledModelInternal for CompiledModel {
+    fn derived_data_names(&self) -> &[(String, String)] {
+        Self::derived_data_names(self)
+    }
+    fn derived_state_names(&self) -> &[String] {
+        Self::derived_state_names(self)
+    }
+    fn ruv_reads_prediction(&self) -> bool {
+        Self::ruv_reads_prediction(self)
+    }
+    fn has_f_dependent_variance(&self) -> bool {
+        Self::has_f_dependent_variance(self)
+    }
     fn has_covariate_nn(&self) -> bool {
         CompiledModel::has_covariate_nn(self)
     }
@@ -687,6 +719,8 @@ impl EndpointExprProgramInternal for EndpointExprProgram {
 impl sealed::Sealed for EndpointExprProgram {}
 
 pub trait IndivParamProgramInternal: sealed::Sealed + Sized {
+    #[cfg(any(test, feature = "test-support"))]
+    fn reads_time_builtin(&self) -> bool;
     fn n_eta_axis(&self) -> usize;
     fn pk_slots_ref(&self) -> &[usize];
     #[cfg(feature = "survival")]
@@ -703,6 +737,10 @@ pub trait IndivParamProgramInternal: sealed::Sealed + Sized {
     ) -> Vec<f64>;
 }
 impl IndivParamProgramInternal for IndivParamProgram {
+    #[cfg(any(test, feature = "test-support"))]
+    fn reads_time_builtin(&self) -> bool {
+        IndivParamProgram::reads_time_builtin(self)
+    }
     fn n_eta_axis(&self) -> usize {
         IndivParamProgram::n_eta_axis(self)
     }
@@ -773,10 +811,14 @@ impl RuvMagDerivProgramInternal for RuvMagDerivProgram {
 impl sealed::Sealed for RuvMagDerivProgram {}
 
 pub trait ErrorSpecInternal: sealed::Sealed + Sized {
+    fn sigma_log_scale(&self, n_sigma: usize, log_transform: bool) -> Vec<bool>;
     fn slot_reads_f(&self, cmt: usize, k: usize, n_sigma: usize) -> bool;
     fn variance_at_raw(&self, cmt: usize, f_pred: f64, sigma: &[f64]) -> f64;
 }
 impl ErrorSpecInternal for ErrorSpec {
+    fn sigma_log_scale(&self, n_sigma: usize, log_transform: bool) -> Vec<bool> {
+        Self::sigma_log_scale(self, n_sigma, log_transform)
+    }
     fn slot_reads_f(&self, cmt: usize, k: usize, n_sigma: usize) -> bool {
         ErrorSpec::slot_reads_f(self, cmt, k, n_sigma)
     }
@@ -1022,6 +1064,8 @@ impl DoseEventFields for DoseEvent {
 }
 
 pub trait IndivParamPartialsFields: sealed::Sealed + Sized {
+    fn data_renames(&self) -> &[(String, String)];
+    fn slot_parameters(&self) -> &[Vec<String>];
     fn d_d_eta(&self) -> &Vec<Vec<Expression>>;
     fn d_d_eta_mut(&mut self) -> &mut Vec<Vec<Expression>>;
     fn d_d_theta(&self) -> &Vec<Vec<Expression>>;
@@ -1050,6 +1094,12 @@ pub trait IndivParamPartialsFields: sealed::Sealed + Sized {
     fn values_mut(&mut self) -> &mut Vec<Expression>;
 }
 impl IndivParamPartialsFields for IndivParamPartials {
+    fn data_renames(&self) -> &[(String, String)] {
+        &self.data_renames
+    }
+    fn slot_parameters(&self) -> &[Vec<String>] {
+        &self.slot_parameters
+    }
     fn d_d_eta(&self) -> &Vec<Vec<Expression>> {
         &self.d_d_eta
     }

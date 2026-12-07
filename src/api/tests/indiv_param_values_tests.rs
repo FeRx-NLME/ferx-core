@@ -130,6 +130,7 @@ fn extra_columns_at_zero_eta(model: &CompiledModel) -> HashMap<String, f64> {
     compute_extra_output_columns(
         model,
         &population,
+        &population,
         &model.default_params.theta,
         &[],
         &mut results,
@@ -564,6 +565,7 @@ fn output_column_uses_the_subjects_own_mixture_class() {
         let mut results = vec![sr_for(model.n_eta)];
         compute_extra_output_columns(
             &model,
+            &population,
             &population,
             theta,
             &[],

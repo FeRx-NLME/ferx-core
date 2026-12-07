@@ -274,6 +274,9 @@ pub struct ScoringSettings {
     /// twin seed, so a post-hoc step re-scores it without one.
     #[serde(default)]
     pub inner_twin_seed: bool,
+    /// Whether the inner solve uses kick restarts (#3159).
+    #[serde(default)]
+    pub inner_kick: bool,
     /// `mu_referencing`: the EBE warm start from μ-referenced typical values.
     pub mu_referencing: bool,
     /// `n_agq`: quadrature nodes of the scored marginal.
@@ -327,6 +330,7 @@ impl ScoringSettings {
             inner_restarts: options.inner_restarts,
             inner_screen: options.inner_screen,
             inner_twin_seed: options.inner_twin_seed,
+            inner_kick: options.inner_kick,
             mu_referencing: options.mu_referencing,
             n_agq: options.n_agq,
             inner_optimizer: options.inner_optimizer,
@@ -376,6 +380,7 @@ impl ScoringSettings {
             inner_restarts,
             inner_screen,
             inner_twin_seed,
+            inner_kick,
             mu_referencing,
             n_agq,
             inner_optimizer,
@@ -398,6 +403,7 @@ impl ScoringSettings {
             inner_restarts,
             inner_screen,
             inner_twin_seed,
+            inner_kick,
             mu_referencing,
             n_agq,
             inner_optimizer,

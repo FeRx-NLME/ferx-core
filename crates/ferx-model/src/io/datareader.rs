@@ -1,8 +1,8 @@
 use crate::cold_sort::ColdSort;
 use crate::io::filter_expr::{FilterClause, RowContext};
 use crate::types::{
-    CovariateDecl, CovariateRow, CovariateTable, DoseEvent, ExclusionSummary, Population, RateMode,
-    Subject,
+    CovariateDecl, CovariateRow, CovariateTable, DoseEvent, ExclusionSummary, ObsRecord,
+    Population, RateMode, Subject,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -41,15 +41,7 @@ impl SelectionFilter {
     /// clause (standard NONMEM columns excluded), so the reader reads an undeclared
     /// filtered column instead of the clause silently never firing.
     pub fn referenced_covariate_columns(&self) -> Vec<String> {
-        let mut cols: Vec<String> = Vec::new();
-        for clause in self.ignore.iter().chain(self.accept.iter()) {
-            for c in clause.covariate_columns() {
-                if !cols.iter().any(|existing| existing == c) {
-                    cols.push(c.to_string());
-                }
-            }
-        }
-        cols
+        covariate_columns_of(self.ignore.iter().chain(self.accept.iter()))
     }
 
     /// True when any ignore/accept clause reads `col` (case-insensitive; standard
@@ -130,6 +122,17 @@ impl SelectionFilter {
     }
 }
 
+/// De-duplicated, lowercased covariate columns `clauses` reference, in first-appearance order.
+fn covariate_columns_of<'a>(clauses: impl Iterator<Item = &'a FilterClause>) -> Vec<String> {
+    let mut cols: Vec<String> = Vec::new();
+    for c in clauses.flat_map(FilterClause::covariate_columns) {
+        if !cols.iter().any(|existing| existing == c) {
+            cols.push(c.to_string());
+        }
+    }
+    cols
+}
+
 /// Which rule removed a record — the answer `SelectionFilter::first_excluding_rule`
 /// gives, carried as the rule itself rather than as its rendered message so a caller
 /// can ask what the rule *reads* as well as what it says (#1409).
@@ -188,6 +191,9 @@ pub struct SubjectExclusion {
     pub n_other_excluded: usize,
     /// Sources that matched at least one row ("ignore: DV < 0.001", etc.).
     pub fired: Vec<String>,
+    /// Positions (in the subject's `rows`) of the records the filter removed, so the
+    /// covariate table can mark them (#3369).
+    pub rows: Vec<usize>,
 }
 
 /// The clause the `W_CMT_DEFAULTED` summary uses when a `[data_selection]` rule
@@ -204,10 +210,17 @@ pub const ERR_COV_MISSING_COLUMNS: &str =
 /// Leading text of the "declared covariate value is not numeric" error.
 pub const ERR_COV_NON_NUMERIC: &str = "[covariates]: non-numeric value";
 
-/// Wall-clock gap between reset-delimited occasion segments when a subject's TIME
-/// restarts. The reset zeros every compartment, so the magnitude is numerically
-/// irrelevant; it only keeps the occasions from colliding on the sorted timeline.
+/// Wall-clock gap between reset-delimited occasion segments when an EVID=3/4 reset's
+/// TIME is at or before an earlier record's (a restart, or a tie). The reset zeros every
+/// compartment, so the magnitude is numerically irrelevant; it only keeps the occasions
+/// from colliding on the sorted timeline.
 const RESET_SEGMENT_GAP: f64 = 1.0;
+
+/// Keep the elements of `v` whose entry in the parallel `keep` is true.
+fn retain_by<T>(v: &mut Vec<T>, keep: &[bool]) {
+    let mut k = keep.iter();
+    v.retain(|_| *k.next().expect("`keep` is parallel to `v`"));
+}
 
 /// True when a CSV cell represents a missing value (blank / `.` / `NA` / `NaN`).
 /// NONMEM convention uses `.` for missing.
@@ -235,6 +248,14 @@ pub fn read_nonmem_csv(
 ) -> Result<Population, String> {
     read_nonmem_csv_mapped(path, covariate_columns, iov_column, &[])
 }
+
+/// The record columns (matched case-insensitively): read into dose and observation
+/// records, never into the covariate map, unless the model references one (#1936).
+/// `[derived]` names one of them when refusing a read of it (#3445).
+pub const RECORD_COLUMNS: &[&str] = &[
+    "id", "time", "dv", "evid", "amt", "cmt", "rate", "mdv", "ii", "ss", "cens", "addl", "tentry",
+    "fremtype", "l2",
+];
 
 /// Like [`read_nonmem_csv`] (model-blind: no endpoint routing, see there) but with
 /// a `[data]` canonical-role → header remapping (#730). `column_map` entries are `(canonical_role, actual_header)`;
@@ -403,7 +424,7 @@ pub enum MissingDvPolicy {
 }
 
 /// How each `EVID=0` row becomes an observation record: the non-Gaussian
-/// [`ObsRecord`](crate::types::ObsRecord) variant its CMT routes to, plus the
+/// [`ObsRecord`] variant its CMT routes to, plus the
 /// missing-DV policy. Empty sets ⇒ every row is Gaussian.
 ///
 /// The sets must be pairwise disjoint (§8.1: routing is by the CMT's declared
@@ -415,6 +436,9 @@ pub struct ObsRouting {
     /// CMTs whose integer-DV rows become `ObsRecord::DiscreteState`
     /// (binary / ordinal / Markov state index).
     pub discrete: HashSet<usize>,
+    /// The CMTs of `discrete` that are Markov (DTMM / CTMM) endpoints, whose likelihood
+    /// scores transitions, so a chain needs two records to score anything (#3207).
+    pub markov: HashSet<usize>,
     /// CMTs whose non-negative-integer-DV rows become `ObsRecord::Count`
     /// (Poisson / negative-binomial).
     pub count: HashSet<usize>,
@@ -473,6 +497,13 @@ impl ObsRouting {
     /// endpoints (#2877).
     pub fn with_count(mut self, count: HashSet<usize>) -> Self {
         self.count = count;
+        self
+    }
+
+    /// Mark `markov` CMTs (a subset of `discrete`) as Markov endpoints (builder form;
+    /// see [`ObsRouting::markov`]).
+    pub(crate) fn with_markov(mut self, markov: HashSet<usize>) -> Self {
+        self.markov = markov;
         self
     }
 
@@ -761,6 +792,19 @@ fn exact_case_extras(
 /// `auto_extras`: on auto-detect, columns the model reads that detection would
 /// skip (role / `iov_column`, #1936), matched exactly. `exact_extras`: listed
 /// names that must match a header by exact case (see [`exact_case_extras`]).
+/// Whether the likelihood scores any of `subject`'s rows: a Gaussian observation, a
+/// non-Markov endpoint record, or a Markov chain (CMT in `markov`) of two records or more.
+/// A chain scores transitions, so one record scores nothing (`markov/dtmm.rs`,
+/// `markov/endpoint.rs`), unlike `Subject::n_scored_rows`, which counts it (#3207).
+fn scores_a_row(subject: &Subject, markov: &HashSet<usize>) -> bool {
+    let on =
+        |r: &ObsRecord, c: usize| matches!(r, ObsRecord::DiscreteState { cmt, .. } if *cmt == c);
+    let records = &subject.obs_records;
+    !subject.observations.is_empty()
+        || records.iter().any(|r| !markov.iter().any(|&c| on(r, c)))
+        || markov.iter().any(|&c| records.iter().filter(|r| on(r, c)).count() >= 2)
+}
+
 /// `routing`: per-CMT endpoint routing, validated for disjointness up front.
 fn read_nonmem_csv_impl(
     input: CsvInput<'_>, covariate_columns: Option<&[&str]>, auto_extras: &[String],
@@ -870,12 +914,8 @@ fn read_nonmem_csv_impl(
         return Err(format!("iov_column '{}' not found in dataset headers", iov_column.unwrap()));
     }
 
-    const STANDARD_COLS: &[&str] = &[
-        "id", "time", "dv", "evid", "amt", "cmt", "rate", "mdv", "ii", "ss", "cens", "addl",
-        "tentry", "fremtype", "l2",
-    ];
     let is_standard = |h: &str| {
-        STANDARD_COLS.iter().any(|s| h.eq_ignore_ascii_case(s))
+        RECORD_COLUMNS.iter().any(|s| h.eq_ignore_ascii_case(s))
             || iov_column.map_or(false, |iov| h.eq_ignore_ascii_case(iov))
     };
 
@@ -904,16 +944,16 @@ fn read_nonmem_csv_impl(
         .collect();
 
     // A filter on a covariate column absent from the data can never fire (often a
-    // typo, e.g. `ignore = Coment`); collect those names and warn once below.
-    // ID is never a covariate.
-    let filter_absent_cols: Vec<String> = filter
-        .map(|f| {
-            f.referenced_covariate_columns()
-                .into_iter()
-                .filter(|c| c != "id" && col_idx_cs(c).is_none() && col_idx_ci(c).is_none())
-                .collect()
-        })
-        .unwrap_or_default();
+    // typo, e.g. `ignore = Coment`); collect those names and warn once below, per key:
+    // a clause that never fires excludes nothing under `ignore` and every record under
+    // `accept` (#1492).
+    let absent_in = |clauses: &[FilterClause]| -> Vec<String> {
+        let mut cols = covariate_columns_of(clauses.iter());
+        cols.retain(|c| col_idx_cs(c).is_none() && col_idx_ci(c).is_none());
+        cols
+    };
+    let (absent_ignore, absent_accept) =
+        filter.map_or_else(Default::default, |f| (absent_in(&f.ignore), absent_in(&f.accept)));
 
     // Optional covariate table over the *declared* covariates. Every declared
     // column must exist — otherwise it would silently vanish and evaluate to
@@ -986,7 +1026,8 @@ fn read_nonmem_csv_impl(
                     }
                 }
             }
-            table_rows.push(CovariateRow { id: id.clone(), time, evid, values });
+            // `used` is cleared below for records the selection filter removes.
+            table_rows.push(CovariateRow { id: id.clone(), time, evid, values, used: true });
         }
 
         if id != current_id {
@@ -1006,12 +1047,24 @@ fn read_nonmem_csv_impl(
     let mut total_amt_ignored: usize = 0;
     let mut subjects_with_amt_ignored: usize = 0;
     let mut population_warnings: Vec<String> = Vec::new();
-    if !filter_absent_cols.is_empty() {
+    let mut absent = absent_ignore.clone();
+    absent.extend(absent_accept.iter().filter(|c| !absent_ignore.contains(c)).cloned());
+    if !absent.is_empty() {
+        let mut effects = String::new();
+        for (cols, key, what) in
+            [(&absent_ignore, "ignore", "nothing"), (&absent_accept, "accept", "every record")]
+        {
+            if !cols.is_empty() {
+                let cols = cols.join(", ");
+                effects += &format!(
+                    " The `{key}` conditions on {cols} never match, so they exclude {what}."
+                );
+            }
+        }
         population_warnings.push(format!(
             "W_FILTER_COLUMN_ABSENT: data-selection filter references column(s) not found in the \
-             data: {}. These conditions never match, so no rows are excluded for them — check for \
-             a typo in the column name. Available columns: {}.",
-            filter_absent_cols.join(", "),
+             data: {}.{effects} Check for a typo in the column name. Available columns: {}.",
+            absent.join(", "),
             headers.join(", ")
         ));
     }
@@ -1021,7 +1074,12 @@ fn read_nonmem_csv_impl(
     // the loop rather than pushed into the summary's `Vec` per subject.
     let mut excl_obs_cmts_all: std::collections::BTreeSet<usize> =
         std::collections::BTreeSet::new();
+    // Position in `table_rows` of each subject's first record: `rows_by_id` groups
+    // consecutive records in file order, the order the table was built in.
+    let mut table_offset: usize = 0;
     for (id, rows) in &rows_by_id {
+        let first_row = table_offset;
+        table_offset += rows.len();
         let (
             subject,
             occ_failures,
@@ -1082,7 +1140,9 @@ fn read_nonmem_csv_impl(
         // `population_warnings` (not printed) per the warning convention —
         // they surface via `FitResult.warnings`.
         let has_doses = !subject.doses.is_empty();
-        let has_obs = !subject.observations.is_empty();
+        // Rows: Gaussian observations and endpoint records (binary, TTE, count, state). Whether
+        // any of them is scored (a lone Markov record is not) is `scores_a_row`'s question.
+        let has_obs = subject.n_scored_rows() > 0;
         let excluded_doses = subj_excl.n_dose_excluded > 0;
         let excluded_obs = subj_excl.n_obs_excluded > 0;
 
@@ -1092,7 +1152,7 @@ fn read_nonmem_csv_impl(
                  observations remain — predictions will be undefined."
             ));
         }
-        if excluded_obs && !has_obs && has_doses {
+        if excluded_obs && !scores_a_row(&subject, &routing.markov) && has_doses {
             population_warnings.push(format!(
                 "subject {id}: all observation records were excluded by [data_selection] but \
                  dose records remain — subject contributes nothing to the likelihood."
@@ -1100,11 +1160,21 @@ fn read_nonmem_csv_impl(
         }
 
         // Drop a subject as "excluded by data selection" only when the filter
-        // removed at least one of its records and left it empty; subjects empty
-        // for other reasons (only EVID=2/3) are kept as before.
+        // removed at least one of its records and left it empty (no doses, no
+        // observations, no endpoint records, #3148); subjects empty for other
+        // reasons (only EVID=2/3) are kept as before.
         let had_exclusions =
             subj_excl.n_obs_excluded + subj_excl.n_dose_excluded + subj_excl.n_other_excluded > 0;
-        if had_exclusions && subject.doses.is_empty() && subject.observations.is_empty() {
+        let subject_dropped = had_exclusions && subject.doses.is_empty() && !has_obs;
+        if build_table {
+            let table = &mut table_rows[first_row..table_offset];
+            if subject_dropped {
+                table.iter_mut().for_each(|r| r.used = false);
+            } else {
+                subj_excl.rows.iter().for_each(|&i| table[i].used = false);
+            }
+        }
+        if subject_dropped {
             // Subject entirely excluded by the filter — do not add to the list.
             excl_summary.excluded_subject_ids.push(id.clone());
             continue;
@@ -1149,11 +1219,9 @@ fn read_nonmem_csv_impl(
         population_warnings.push(match routing.missing_dv {
             MissingDvPolicy::Skip => format!(
                 "W_MISSING_DV: {} observation row(s) (EVID=0) had a missing DV (`.`/`NA`/blank) \
-                 but were not marked MDV=1; they were skipped (not scored as DV=0). Setting \
-                 MDV=1 on intentionally-missing observations silences this, but is not the same \
-                 as the skip: an MDV=1 row is kept as a record, so it starts the integration \
-                 clock and its covariates and occasion govern the interval ending at it, as in \
-                 NONMEM. Otherwise, check for data errors.",
+                 but were not marked MDV=1; they were skipped (not scored as DV=0) and read as \
+                 MDV=1 rows, which are kept as records. Setting MDV=1 on intentionally-missing \
+                 observations silences this. Otherwise, check for data errors.",
                 total_missing_dv
             ),
             MissingDvPolicy::KeepAsDesign => format!(
@@ -2128,6 +2196,29 @@ fn take_tte_pending(pending: &mut Vec<(usize, (f64, f64))>, cmt: usize) -> Optio
     Some(pending.remove(i).1)
 }
 
+/// The `TENTRY > TIME` warning for the TTE row it leaves unscored (rather than an invalid
+/// NLL). Emitted after the subject is read, since whether the row stays a record of the PK
+/// model turns on `has_record`: whether the subject has a record other than endpoint rows,
+/// the same test that keeps or drops its pk-only record (#2943 r2, #3095). A function, not
+/// an inline block, so the gated code holds no comment or brace-only line that the
+/// non-`survival` coverage build reads as missed (#293).
+#[cfg(feature = "survival")]
+fn tentry_after_event_warning(
+    id: &str, (entry, time, cmt): (f64, f64, usize), has_record: bool,
+) -> String {
+    let clause = if has_record {
+        "stays a record of the PK model, as in NONMEM"
+    } else {
+        "is not a record of the PK model either, since the subject has no record other than \
+         endpoint rows"
+    };
+    format!(
+        "Subject {id}: TENTRY={entry} > TIME={time} on CMT={cmt} — entry time after the \
+         event/censoring time yields a negative effective cumulative hazard; the row is not \
+         scored and {clause}"
+    )
+}
+
 fn parse_subject(
     id: &str,
     rows: &[Vec<String>],
@@ -2189,6 +2280,7 @@ fn parse_subject(
     let mut excl_n_dose: usize = 0;
     let mut excl_n_other: usize = 0;
     let mut excl_fired: Vec<String> = Vec::new();
+    let mut excl_rows: Vec<usize> = Vec::new();
     let mut parse_warnings: Vec<String> = Vec::new();
     let mut addl_missing_ii_warned = false;
     // One `W_CENS_UNEXPECTED` per subject for each sign, since the two signs are
@@ -2299,6 +2391,13 @@ fn parse_subject(
     let mut pk_only_times: Vec<f64> = Vec::new();
     let mut pk_only_covariates: Vec<HashMap<String, f64>> = Vec::new();
     let mut pk_only_occasions: Vec<u32> = Vec::new();
+    // How many of the pk-only records are endpoint rows (#3095): the post-pass after the
+    // row loop drops them when the subject has no other record.
+    let mut endpoint_pk_only: usize = 0;
+    // `(TENTRY, TIME, CMT)` of each TTE row left unscored for `TENTRY > TIME`, warned about
+    // once the post-pass knows whether the row stays a record.
+    #[cfg(feature = "survival")]
+    let mut tentry_after_event: Vec<(f64, f64, usize)> = Vec::new();
     // EVID=3 (reset) and EVID=4 (reset + dose) rows. Both zero every
     // compartment amount at `time`; EVID=4 additionally records a dose
     // (handled in the `evid == 1 || evid == 4` arm below).
@@ -2310,15 +2409,20 @@ fn parse_subject(
     // Compartment on/off rows (#2732), in file order.
     let mut cmt_toggles: Vec<crate::types::CmtToggle> = Vec::new();
 
-    // Reset-delimited occasion segmentation. An EVID=3/4 reset whose TIME restarts
-    // at/below the running timeline begins a fresh occasion; sorting by absolute
-    // time would interleave such occasions and double the dose. Each restarting
-    // segment is shifted past the previous one onto one monotonic timeline. The
-    // reset zeros every compartment, so predictions equal integrating each occasion
-    // separately while keeping one set of random effects (NONMEM's EVID=4).
-    // `time_offset` is the running shift; `max_eff_time` the latest shifted time.
+    // Reset-delimited occasion segmentation. An EVID=3/4 reset whose TIME is at or
+    // before the latest earlier record (a restarting clock, or a tie with a record)
+    // begins a fresh occasion; sorting by absolute time would interleave such
+    // occasions and double the dose. Each such segment is shifted past the previous
+    // one, its running infusions and `ADDL` doses included, onto one monotonic
+    // timeline. A reset inside a running infusion or `ADDL` train, after every earlier
+    // record, stays at its written time, as in NONMEM (#1609). The reset zeros every
+    // compartment, so predictions equal integrating each occasion separately while
+    // keeping one set of random effects (NONMEM's EVID=4). `time_offset` is the
+    // running shift; `max_eff_time` the latest shifted time, dose ends included.
     let mut time_offset = 0.0f64;
     let mut max_eff_time = f64::NEG_INFINITY;
+    // The latest shifted *record* time (no dose ends): whether a reset moves (#1609).
+    let mut max_rec_time = f64::NEG_INFINITY;
     // `(engine time, TIME as written)` of every dose and reset row once `time_offset`
     // is non-zero: `Subject::reset_period_times` (#1969).
     let mut reset_period_times: Vec<(f64, f64)> = Vec::new();
@@ -2499,6 +2603,7 @@ fn parse_subject(
                 } else {
                     excl_n_other += 1;
                 }
+                excl_rows.push(row_seq);
                 continue; // skip this row
             }
         }
@@ -2544,13 +2649,35 @@ fn parse_subject(
         // uses the shifted monotonic `time`.
         let raw_time = time;
 
-        // Occasion segmentation (see `time_offset`): a reset at or before the
-        // running timeline starts a new segment shifted past the latest event.
-        if (evid == 3 || evid == 4) && time + time_offset <= max_eff_time {
+        // Occasion segmentation (see `time_offset`): a reset at or before the latest
+        // earlier record starts a new segment, shifted past the latest event.
+        if (evid == 3 || evid == 4) && time + time_offset <= max_rec_time {
             time_offset = max_eff_time + RESET_SEGMENT_GAP - time;
         }
         let time = time + time_offset;
         if time > max_eff_time {
+            max_eff_time = time;
+        }
+        if time > max_rec_time {
+            max_rec_time = time;
+        }
+        // A reset cancels the `ADDL` doses still due at or after it, as NONMEM does (#1609);
+        // the engines already cut a running infusion at it (`evid_reset_live`). Every
+        // earlier record lies before an unmoved reset, and everything lies before a moved
+        // one, so only implied doses can be dropped here. With them goes their train's end,
+        // which would otherwise inflate a later restart's offset.
+        if evid == 3 || evid == 4 {
+            let keep: Vec<bool> = doses.iter().map(|d: &DoseEvent| d.time < time).collect();
+            retain_by(&mut doses, &keep);
+            retain_by(&mut dose_rec, &keep);
+            retain_by(&mut dose_implied, &keep);
+            if occ_col.is_some() {
+                retain_by(&mut dose_occasions, &keep);
+            }
+            if any_tv {
+                retain_by(&mut dose_covariates, &keep);
+            }
+            reset_period_times.retain(|&(t, _)| t < time);
             max_eff_time = time;
         }
 
@@ -2592,6 +2719,26 @@ fn parse_subject(
                 row_at(raw_time),
                 -(n as i64),
             ));
+        }
+
+        // Keep the row as a pk-only record (see the `EVID=2` arm below).
+        macro_rules! push_pk_only {
+            () => {{
+                pk_only_times.push(time);
+                note_filled_cells(&mut filled_cells, &filled_watch, row, raw_time);
+                pk_only_raw_times.push(raw_time);
+                pk_only_rec.push(row_seq);
+                if any_tv {
+                    pk_only_covariates.push(locf_state.clone());
+                }
+                // The row's own `OCC` (#1876): NONMEM runs `$PK` here under it, and the
+                // snapshot governs the interval ending at this row. Gated like
+                // `reset_occasions`. The #1810 pass below only moves a time in place, so the
+                // labels stay parallel to `pk_only_times`.
+                if occ_col.is_some() {
+                    pk_only_occasions.push(occ);
+                }
+            }};
         }
 
         if evid == 3 {
@@ -2651,7 +2798,8 @@ fn parse_subject(
             }
             // Advance the occasion watermark past this dose's *end* (start +
             // duration), so the next restarting occasion does not land inside its
-            // dosing window. Uses unlagged times: ALAG is unknown at parse time.
+            // dosing window. It sets how far a moved reset shifts, not whether it moves
+            // (`max_rec_time`, #1609). Uses unlagged times: ALAG is unknown at parse time.
             let dose_end = {
                 let d = doses.last().unwrap();
                 d.time + d.duration
@@ -2699,7 +2847,8 @@ fn parse_subject(
                         }
                         // Fold each expanded dose's end into the watermark so the next
                         // restarting occasion is shifted past the whole ADDL train
-                        // (#195): boluses aren't gated by reset_floor.
+                        // (#195): boluses aren't gated by reset_floor. A reset that does
+                        // not move drops the train's later doses instead (#1609).
                         let addl_end = {
                             let d = doses.last().unwrap();
                             d.time + d.duration
@@ -2734,10 +2883,24 @@ fn parse_subject(
             if let Some(cell) = unreadable_cell(row, Some(dv_col), &DV_CELL) {
                 return Err(unreadable_cell_error(id, &row_at(raw_time), &DV_CELL, cell, "DV"));
             }
+            // NONMEM has no endpoint kinds: an endpoint row, or one skipped for its missing DV
+            // as MDV=1, is a record whose `$PK` runs and whose snapshot governs the interval
+            // ending at it, as an `EVID=2` row's does (#2368). A subject with no record other
+            // than endpoint rows keeps none of them, so it still integrates from 0
+            // (`subject_integration_start`): the post-pass after this loop decides that from
+            // the whole subject, never from file position (#3095). A TTE row is never skipped
+            // for its DV (see above).
+            let tte = routing.tte.contains(&cmt);
+            if skip_missing_dv && !tte {
+                push_pk_only!();
+            } else if tte || routing.integer_kind(cmt).is_some() {
+                push_pk_only!();
+                endpoint_pk_only += 1;
+            }
 
             // Route a TTE / discrete-state / count CMT to `obs_records` (disjoint
             // sets, validated up front); only the TTE arm is `survival`-gated.
-            if routing.tte.contains(&cmt) {
+            if tte {
                 #[cfg(feature = "survival")]
                 {
                     use crate::types::{EventType, ObsRecord};
@@ -2757,12 +2920,7 @@ fn parse_subject(
                         .unwrap_or(0.0)
                         .max(0.0);
                     if raw_entry > time + 1e-12 {
-                        parse_warnings.push(format!(
-                            "Subject {id}: TENTRY={raw_entry} > TIME={time} on CMT={cmt} \
-                             — entry time after the event/censoring time yields a negative \
-                             effective cumulative hazard; row skipped"
-                        ));
-                        // Skip this malformed row rather than producing an invalid NLL.
+                        tentry_after_event.push((raw_entry, time, cmt));
                         continue;
                     }
                     let entry_time = raw_entry;
@@ -2955,7 +3113,7 @@ fn parse_subject(
 
             // Count the defaulted compartment **last** (#1009): reaching here means
             // the row became an observation (missing-DV and malformed TTE rows
-            // `continue`d above).
+            // `continue`d above, as unscored records).
             if let Some(cause) = &cmt_default_cause {
                 cmt_defaults.record_obs(cause);
             }
@@ -2984,19 +3142,30 @@ fn parse_subject(
                     });
                 }
             }
-            pk_only_times.push(time);
-            note_filled_cells(&mut filled_cells, &filled_watch, row, raw_time);
-            pk_only_raw_times.push(raw_time);
-            pk_only_rec.push(row_seq);
-            if any_tv {
-                pk_only_covariates.push(locf_state.clone());
-            }
-            // The row's own `OCC` (#1876), parallel to `pk_only_times`.
-            if occ_col.is_some() {
-                pk_only_occasions.push(occ);
-            }
+            push_pk_only!();
         }
     }
+
+    // ── A subject of endpoint rows only keeps none of them as records (#3095) ──
+    // Such a subject integrates from 0 as before; one with any other record (dose,
+    // observation, reset or unscored row) keeps every endpoint row, as NONMEM does. Only
+    // endpoint rows can be noted in `filled_cells` then, so it is cleared with them.
+    let has_record = !(doses.is_empty()
+        && obs_rec.is_empty()
+        && reset_rec.is_empty()
+        && endpoint_pk_only == pk_only_rec.len());
+    if !has_record {
+        pk_only_times.clear();
+        pk_only_raw_times.clear();
+        pk_only_rec.clear();
+        pk_only_covariates.clear();
+        pk_only_occasions.clear();
+        filled_cells.clear();
+    }
+    #[cfg(feature = "survival")]
+    parse_warnings.extend(
+        tentry_after_event.into_iter().map(|w| tentry_after_event_warning(id, w, has_record)),
+    );
 
     // Sort doses by time, keeping dose_occasions and dose_covariates in sync.
     let n_doses = doses.len();
@@ -3322,6 +3491,7 @@ fn parse_subject(
             n_dose_excluded: excl_n_dose,
             n_other_excluded: excl_n_other,
             fired: excl_fired,
+            rows: excl_rows,
         },
         parse_warnings,
         amt_ignored_rows,

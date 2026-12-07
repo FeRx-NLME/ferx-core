@@ -1523,7 +1523,7 @@ fn the_analytic_rsr_step_keeps_s_with_r_at_the_fit_tolerance() {
     let bounds = crate::estimation::parameterization::pack_with_bounds(p).bounds;
     let units = super::free_coordinate_units(p, &x, &free_idx, &default.nn_weight_theta_ranges());
     let compose = |m: &crate::types::CompiledModel, modes: &Modes| {
-        let s = super::assemble_score_cross_product(
+        let (s, _) = super::assemble_score_cross_product(
             &x,
             p,
             m,
@@ -2024,4 +2024,99 @@ fn the_analytic_r_matrix_skips_held_axes_and_keeps_the_free_block_bit_identical(
             );
         }
     }
+}
+
+/// #3233: an IOV subject with doses at two occasions and no observations keeps its exact
+/// covariance term. Before, `find_ebe` handed it `kappas = []` against two occasion groups,
+/// `stacked_mode` declined it, and the assembly was `Partial` (FD salvage). With no data
+/// its objective term is exactly zero (the population objective is bit-equal without it)
+/// and its R-term is zero up to roundoff.
+#[test]
+fn a_dose_only_iov_subject_is_assembled_analytically_and_adds_nothing() {
+    use super::{analytic_cov_assembly, AnalyticCovAssembly};
+    use crate::estimation::outer_optimizer::pop_nll;
+    use crate::types::{EstimationMethod, FitOptions, Population};
+    let (model, base) = iov_cov_fixture(2, false);
+    let observed: Vec<Subject> = (0..3)
+        .map(|k| {
+            let mut s = Subject { id: format!("obs{k}"), ..base.clone() };
+            for y in s.observations.iter_mut() {
+                *y *= 1.0 + 0.04 * k as f64;
+            }
+            s
+        })
+        .collect();
+    let dose_only = Subject {
+        id: "dose_only".into(),
+        doses: base.doses.clone(),
+        dose_occasions: base.dose_occasions.clone(),
+        ..Subject::default()
+    };
+    assert!(dose_only.occasions.is_empty() && dose_only.doses.len() == 2, "fixture");
+    assert_eq!(crate::stats::stacked_layout::group_count(&dose_only), 2, "fixture");
+    let pop = |subjects: Vec<Subject>| Population {
+        subjects,
+        covariate_names: Vec::new(),
+        dv_column: "DV".to_string(),
+        input_columns: Vec::new(),
+        exclusions: None,
+        warnings: Vec::new(),
+    };
+    let with =
+        pop(vec![observed[0].clone(), dose_only.clone(), observed[1].clone(), observed[2].clone()]);
+    let without = pop(observed);
+    let params = model.default_params.clone();
+    let x_hat = pack_params(&params);
+    let options = FitOptions {
+        method: EstimationMethod::FoceI,
+        interaction: true,
+        run_covariance_step: true,
+        analytic_cov_hessian: true,
+        ..FitOptions::default()
+    };
+    // Every mode from the production inner search: the regression is in its κ̂ count.
+    let modes = |p: &Population| {
+        let ebes: Vec<_> = p
+            .subjects
+            .iter()
+            .map(|s| find_ebe(&model, s, &params, 500, 1e-10, None, None, 0))
+            .collect();
+        (
+            ebes.iter().map(|e| e.eta.clone()).collect::<Vec<_>>(),
+            ebes.iter().map(|e| e.h_matrix.clone()).collect::<Vec<_>>(),
+            ebes.iter().map(|e| e.kappas.clone()).collect::<Vec<_>>(),
+        )
+    };
+    let assemble = |p: &Population| {
+        let (etas, _, kappas) = modes(p);
+        match analytic_cov_assembly(&model, p, &params, &x_hat, &etas, &kappas, &options) {
+            AnalyticCovAssembly::Full(r) => r,
+            AnalyticCovAssembly::Partial { declined, .. } => {
+                panic!("expected Full, declined {declined:?}")
+            }
+            AnalyticCovAssembly::Unavailable => panic!("expected Full, got Unavailable"),
+        }
+    };
+    let objective = |p: &Population| {
+        let (etas, hs, kappas) = modes(p);
+        pop_nll(&model, p, &params, &etas, &hs, &kappas, options.interaction)
+    };
+
+    // The subject's own term is exactly zero, so adding it cannot move a sum.
+    assert_eq!(objective(&pop(vec![dose_only.clone()])), 0.0, "dose-only subject's objective term");
+    let (ofv_with, ofv_without) = (objective(&with), objective(&without));
+    assert!(ofv_without.is_finite());
+    assert_eq!(ofv_with.to_bits(), ofv_without.to_bits(), "{ofv_with} vs {ofv_without}");
+
+    // The subject's R-term is zero up to roundoff, not exactly: measured 7.1e-16 and 1.0e-15
+    // on the diagonals of two variance axes (packed 4 and 7), where the prior's log-det
+    // curvature and its Laplace term cancel; every other entry is exactly 0. Bound 1e-14.
+    const ROUNDOFF: f64 = 1e-14;
+    let r_alone = assemble(&pop(vec![dose_only.clone()]));
+    assert!(r_alone.iter().all(|v| v.is_finite()));
+    assert!(r_alone.amax() <= ROUNDOFF, "dose-only R-term amax {:e}", r_alone.amax());
+    let (r_with, r_without) = (assemble(&with), assemble(&without));
+    assert!(r_without.iter().all(|v| v.is_finite()) && r_without.amax() > 1.0);
+    let worst = (&r_with - &r_without).amax();
+    assert!(worst <= ROUNDOFF, "R with vs without the subject: worst {worst:e}");
 }

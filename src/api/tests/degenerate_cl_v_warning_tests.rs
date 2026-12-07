@@ -419,3 +419,18 @@ fn an_evid4_row_is_one_record_and_a_cotimed_evid3_row_is_another() {
         serde_json::json!([0.0, 0.0, 1.0, 2.0, 3.0])
     );
 }
+
+/// Silent on an endpoint-only model (#3342, #3230 item 1): it has no structural model, so
+/// its `pk_model` is the `OneCptIv` placeholder with no CL/V binding, which reads as
+/// `CL = V = 0` on every record. Without the `has_structural_model` gate this warned.
+#[cfg(feature = "survival")]
+#[test]
+fn silent_on_a_model_with_no_structural_model() {
+    let model = parse(include_str!("../../../examples/binary_logistic.ferx"));
+    assert!(!model.has_structural_model());
+    assert!(crate::sens::propagate::cl_v_rule_governs(model.pk_model), "the placeholder");
+    let pop = population(vec![subject("S1", [40.0; 4])]);
+    let eta = vec![DVector::zeros(model.n_eta)];
+    let w = degenerate_cl_v_warning(&model, &pop, &model.default_params.theta, &eta, &[], None);
+    assert!(w.is_none(), "{:?}", w.map(|(m, _)| m));
+}

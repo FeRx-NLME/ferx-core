@@ -3,8 +3,8 @@ use crate::types::*;
 
 pub use crate::types::estimates_json::{compact_theta_blocks, THETA_BLOCK_COMPACT_MIN};
 pub use crate::types::estimates_json::{
-    cv_pct, eta_type, kappa_weight_facts, override_rows, param_corr_fallback, rse_pct, sd_from_var,
-    se_held, yaml_quote, OverrideSe,
+    cv_pct, kappa_weight_facts, override_rows, param_corr_fallback, rse_pct, sd_from_var, se_held,
+    yaml_quote, OverrideSe,
 };
 
 pub use crate::types::estimates_json::se_cell;
@@ -163,6 +163,15 @@ fn typical_cv_yaml_line(t: Option<EtaParamType>, var_at: f64) -> Option<String> 
         .map(|(k, v)| format!("    {k}: {}", v.yaml(false)))
 }
 
+/// The type of the ETA called `name`, looked up **by name** in `eta_param_info`
+/// (statement order, one entry per use): all agree → that type; disagreement →
+/// `Custom`; none → `None`.
+pub fn eta_type(info: &[EtaParamInfo], name: &str) -> Option<EtaParamType> {
+    let mut types = info.iter().filter(|i| i.eta_name == name).map(|i| i.param_type);
+    let first = types.next()?;
+    Some(if types.all(|t| t == first) { first } else { EtaParamType::Custom })
+}
+
 /// `"  (note)"` for a row, or `""` when there is nothing to say or the
 /// covariance step failed (`show_cv == false`).
 fn note_suffix(note: Option<String>, show_cv: bool) -> String {
@@ -235,7 +244,9 @@ impl<'a> OmegaRowsInput<'a> {
             eta_names: &r.eta_names,
             omega_fixed: &r.omega_fixed,
             se_omega: r.se_omega.as_deref(),
-            eta_param_types: (0..n_eta).map(|i| eta_type(r, eta_name(r, i))).collect(),
+            eta_param_types: (0..n_eta)
+                .map(|i| eta_type(&r.eta_param_info, eta_name(r, i)))
+                .collect(),
             omega_init_as_sd: &r.omega_init_as_sd,
             eta_linked_thetas: (0..n_eta).map(|i| eta_linked_theta(r, eta_name(r, i))).collect(),
             covariance_status: r.covariance_status.clone(),
@@ -272,8 +283,8 @@ pub struct OmegaRowsOptions {
     /// unknown type.
     pub type_tag: bool,
     /// Extend the note with the ETA's spread at its linked θ: additive
-    /// `CV% = SD/|θ|·100 at NAME = θ` (when `|θ| > 1e-12`), logit `+/-1 SD = [lo, hi]`
-    /// on the probability scale. Absent whenever the note is.
+    /// `+/-1 SD = [θ − SD, θ + SD] at NAME = θ` (#3250), logit
+    /// `+/-1 SD = [lo, hi]` on the probability scale. Absent whenever the note is.
     pub typical_value_spread: bool,
     /// `  [initial specified as SD]` after the SE of an ETA whose initial value
     /// was written `omega NAME ~ X (sd)`.
@@ -301,21 +312,29 @@ fn eta_type_tag(t: Option<EtaParamType>) -> &'static str {
 }
 
 /// The clause [`OmegaRowsOptions::typical_value_spread`] appends, or `None`:
-/// additive `, CV% = … at NAME = …` (nothing for `|θ| ≤ 1e-12`), logit
+/// additive `, +/-1 SD = [θ − SD, θ + SD] at NAME = θ`, logit
 /// `, +/-1 SD = [lo, hi]` around `logit(θ)` when θ is a probability, skipped when
 /// not finite.
+///
+/// The additive spread is a range, not `CV% = SD/θ·100`: that CV% grows without
+/// limit as θ nears 0 (a θ at a 0 lower bound, a location θ such as an intercept)
+/// and changes sign with θ, where the range stays finite and exact for every θ
+/// (#3236, #3250).
 fn typical_value_clause(
     t: Option<EtaParamType>, var: f64, theta: &EtaLinkedTheta,
 ) -> Option<String> {
     use crate::sens::num::PkNum;
     let sd = sd_from_var(var);
     match t {
-        Some(EtaParamType::Additive) if theta.value.abs() > 1e-12 => Some(format!(
-            ", CV% = {:.1} at {} = {:.4}",
-            sd / theta.value.abs() * 100.0,
-            theta.name,
-            theta.value
-        )),
+        Some(EtaParamType::Additive) => theta.value.is_finite().then(|| {
+            format!(
+                ", +/-1 SD = [{:.4}, {:.4}] at {} = {:.4}",
+                theta.value - sd,
+                theta.value + sd,
+                theta.name,
+                theta.value
+            )
+        }),
         Some(EtaParamType::Logit | EtaParamType::LogitProbability) => {
             let on_probability_scale = match theta.transform {
                 Some(tf) => tf == ThetaTransform::LogitProbability,
@@ -397,38 +416,157 @@ fn format_omega_rows_held(
     out
 }
 
-/// The `--- SIGMA Estimates ---` rows: `name = σ  (CV% = σ·100)  SE = …` for a
-/// proportional σ (SD scale), `name = σ  SE = …` for additive, `[FIX]` with
-/// `SE = ---` when fixed.
+/// The CV% of the residual-error component of `row`, or `None` when it is in `DV`
+/// units (an additive σ on the natural scale, a `log_combined` ADD) or scaled per
+/// observation (`magnitude`: its SD is σ·m_i, so σ alone gives the CV only where
+/// m_i = 1, #3251): the exact log-normal [`cv_pct`]`(σ²)` for an SD on the log scale
+/// under log-transform-both-sides (`log_scale`), `σ·100` for a natural-scale
+/// proportional σ (exact: `SD(Y)/F = σ`). The one rule for every σ CV%: console,
+/// mixture overrides, YAML, and a wrapper's rows through [`format_sigma_row`] (#3236).
+pub(crate) fn sigma_cv_pct(row: &SigmaRow) -> Option<f64> {
+    if row.magnitude {
+        return None;
+    }
+    if row.log_scale {
+        return Some(cv_pct(row.value * row.value));
+    }
+    (row.sigma_type == Some(SigmaType::Proportional)).then_some(row.value * 100.0)
+}
+
+/// Entry `i` of a per-sigma flag of a [`FitResult`]; `false` when unrecorded.
+fn sigma_flag_at(flags: &[bool], i: usize) -> bool {
+    flags.get(i).copied().unwrap_or(false)
+}
+
+/// One `--- SIGMA ---` row as [`format_sigma_row`] prints it: a base σ, or a
+/// `[mixture]` per-class σ override, read on its base's scale. The console builds it
+/// from a [`FitResult`]; a wrapper (ferx-r) builds it from its copy of the fit, so
+/// both print the row, and its CV%, the engine computes (#3236).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SigmaRow<'a> {
+    /// The label; ` [FIX]` is appended when `fixed`.
+    pub name: &'a str,
+    /// σ, on the SD scale (`FitResult::sigma`).
+    pub value: f64,
+    /// `FitResult::sigma_types`; `None` when unknown (no CV%, no type tag).
+    pub sigma_type: Option<SigmaType>,
+    /// `FitResult::sigma_log_scale`: an SD on the log scale under
+    /// log-transform-both-sides, whose CV% is `√(exp(σ²) − 1)·100`.
+    pub log_scale: bool,
+    /// `FitResult::sigma_magnitude`: scaled per observation by a `weight =`, a
+    /// magnitude expression or a `power(...)` exponent, so no CV% (#3251).
+    pub magnitude: bool,
+    /// Fixed by the model: the label gets ` [FIX]`, the SE prints `---`.
+    pub fixed: bool,
+    /// The SE; `None` (none computed, or held at a bound) prints `N/A`.
+    pub se: Option<f64>,
+    /// `FitResult::sigma_init_as_sd`, for [`SigmaRowsOptions::init_as_sd`].
+    pub init_as_sd: bool,
+}
+
+/// How [`format_sigma_row`] renders a row. `Default` is what the CLI and
+/// [`format_summary`] print; build with `..Default::default()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SigmaRowsOptions {
+    /// `[proportional]` / `[additive]` after the name, in a 14-wide column;
+    /// nothing for an unknown type.
+    pub type_tag: bool,
+    /// `var = σ²` in the note.
+    pub variance: bool,
+    /// `SD = σ` in the note of an additive σ.
+    pub additive_sd: bool,
+    /// `  [initial specified as SD]` after the SE of a σ declared `(sd)`.
+    pub init_as_sd: bool,
+    /// The width the name (with ` [FIX]`) is padded to: 20 on the console.
+    pub name_width: usize,
+}
+
+impl Default for SigmaRowsOptions {
+    fn default() -> Self {
+        Self {
+            type_tag: false,
+            variance: false,
+            additive_sd: false,
+            init_as_sd: false,
+            name_width: 20,
+        }
+    }
+}
+
+/// One SIGMA row, newline included: `  NAME = σ  (note)  SE = …`. The note joins,
+/// in this order, an additive σ's `SD = …` ([`SigmaRowsOptions::additive_sd`]),
+/// `var = …` ([`SigmaRowsOptions::variance`]) and the CV% where one applies (a
+/// proportional σ, or an SD on the log scale, neither scaled per observation); it
+/// is left out when empty.
+///
+/// With every option on (name width 16, or 20 for an override) this is ferx-r's SIGMA
+/// row, byte for byte, for every realistic σ. Two edges differ: a CV% of 1e6 or more
+/// prints in scientific notation (`1.34e6`, as every console CV% does), and a
+/// non-finite SE prints `N/A`.
+pub fn format_sigma_row(row: &SigmaRow, opts: SigmaRowsOptions) -> String {
+    let name = if row.fixed { fixed_label(row.name) } else { row.name.to_string() };
+    let tag = match (opts.type_tag, row.sigma_type) {
+        (true, Some(SigmaType::Proportional)) => format!(" {:<14}", "[proportional]"),
+        (true, Some(SigmaType::Additive)) => format!(" {:<14}", "[additive]"),
+        _ => String::new(),
+    };
+    let mut note = Vec::new();
+    if opts.additive_sd && row.sigma_type == Some(SigmaType::Additive) {
+        note.push(format!("SD = {:.4}", row.value));
+    }
+    if opts.variance {
+        note.push(format!("var = {:.6}", row.value * row.value));
+    }
+    if let Some(cv) = sigma_cv_pct(row) {
+        note.push(format!("CV% = {}", console_cv_pct(cv)));
+    }
+    let note = if note.is_empty() { String::new() } else { format!("  ({})", note.join(", ")) };
+    let se = if row.fixed { "---".to_string() } else { se_cell(row.se) };
+    let sd_mark =
+        if opts.init_as_sd && row.init_as_sd { "  [initial specified as SD]" } else { "" };
+    format!(
+        "  {name:<width$}{tag} = {:.6}{note}  SE = {se}{sd_mark}\n",
+        row.value,
+        width = opts.name_width
+    )
+}
+
+/// The [`SigmaRow`] of σ `i` of `result` labelled `name` at `value` (a base σ or an
+/// override of it), not fixed and without an SE: the caller sets those.
+pub(crate) fn sigma_row_at<'a>(
+    result: &FitResult, i: usize, name: &'a str, value: f64,
+) -> SigmaRow<'a> {
+    SigmaRow {
+        name,
+        value,
+        sigma_type: result.sigma_types.get(i).copied(),
+        log_scale: sigma_flag_at(&result.sigma_log_scale, i),
+        magnitude: sigma_flag_at(&result.sigma_magnitude, i),
+        fixed: false,
+        se: None,
+        init_as_sd: result.sigma_init_as_sd.get(i).copied().unwrap_or(false),
+    }
+}
+
+/// The `--- SIGMA Estimates ---` rows, one [`format_sigma_row`] per σ at the default
+/// options: `name = σ  (CV% = …)  SE = …` where [`sigma_cv_pct`] gives a CV% (a
+/// proportional σ, or an SD on the log scale), `name = σ  SE = …` otherwise, `[FIX]`
+/// with `SE = ---` when fixed.
 fn format_sigma_rows(result: &FitResult) -> String {
-    use std::fmt::Write;
     let mut out = String::new();
     for (i, &s) in result.sigma.iter().enumerate() {
         let name = result.sigma_names.get(i).map(|n| n.as_str()).unwrap_or("EPS");
-        let is_fixed = result.sigma_fixed.get(i).copied().unwrap_or(false);
-        let label = if is_fixed { fixed_label(name) } else { name.to_string() };
-        let se_str = if is_fixed {
-            "---".to_string()
-        } else {
-            se_cell(
-                result
-                    .se_sigma
-                    .as_ref()
-                    .and_then(|se| se.get(i).copied())
-                    .filter(|_| se_held(result, ParameterKind::Sigma, i).is_none()),
-            )
+        let se = result
+            .se_sigma
+            .as_ref()
+            .and_then(|se| se.get(i).copied())
+            .filter(|_| se_held(result, ParameterKind::Sigma, i).is_none());
+        let row = SigmaRow {
+            fixed: result.sigma_fixed.get(i).copied().unwrap_or(false),
+            se,
+            ..sigma_row_at(result, i, name, s)
         };
-        let _ = match result.sigma_types.get(i).copied() {
-            Some(SigmaType::Proportional) => writeln!(
-                out,
-                "  {:<20} = {:.6}  (CV% = {:.1})  SE = {}",
-                label,
-                s,
-                s * 100.0,
-                se_str,
-            ),
-            _ => writeln!(out, "  {:<20} = {:.6}  SE = {}", label, s, se_str),
-        };
+        out.push_str(&format_sigma_row(&row, SigmaRowsOptions::default()));
     }
     out
 }
@@ -449,21 +587,24 @@ fn format_mixture_override_rows(result: &FitResult) -> String {
         let se = row.se_text();
         let _ = match row.param.kind {
             ParameterKind::Omega => {
-                let t = eta_type(result, row.base_name(result));
+                let t = eta_type(&result.eta_param_info, row.base_name(result));
                 let note = note_suffix(variance_note(t, row.value, false), show_cv);
                 writeln!(out, "  {:<20} = {:.6}{}  SE = {}", label, row.value, note, se)
             }
-            _ => match result.sigma_types.get(row.param.index).copied() {
-                Some(SigmaType::Proportional) => writeln!(
-                    out,
-                    "  {:<20} = {:.6}  (CV% = {:.1})  SE = {}",
-                    label,
-                    row.value,
-                    row.value * 100.0,
-                    se
-                ),
-                _ => writeln!(out, "  {:<20} = {:.6}  SE = {}", label, row.value, se),
-            },
+            _ => {
+                let (fixed, se) = match row.se {
+                    OverrideSe::Held(_) => (false, None),
+                    OverrideSe::Fixed => (true, None),
+                    OverrideSe::Free(se) => (false, se),
+                };
+                let sigma = SigmaRow {
+                    fixed,
+                    se,
+                    ..sigma_row_at(result, row.param.index, name, row.value)
+                };
+                out.push_str(&format_sigma_row(&sigma, SigmaRowsOptions::default()));
+                Ok(())
+            }
         };
     }
     out
@@ -1752,8 +1893,20 @@ pub fn format_comparison(runs: &[(String, &FitResult)]) -> String {
     out
 }
 
-/// Generate SDTAB-like output as vectors of (header, values) pairs
+/// Generate SDTAB-like output as vectors of (header, values) pairs.
+///
+/// The `ID` column is a best-effort number: the subject's ID parsed as `f64`, or its
+/// 1-based position when the ID is not numeric. It is lossy for text IDs and for IDs
+/// such as `1` / `1.0` / `001`. [`write_sdtab_csv`] writes the ID text from the data
+/// instead (#3231).
 pub fn sdtab(result: &FitResult, population: &Population) -> Vec<(String, Vec<f64>)> {
+    sdtab_rows(result, population).0
+}
+
+/// [`sdtab`]'s columns, plus each row's 0-based index into `result.subjects`.
+fn sdtab_rows(
+    result: &FitResult, population: &Population,
+) -> (Vec<(String, Vec<f64>)>, Vec<usize>) {
     let n_total: usize = result.subjects.iter().map(|s| s.ipred.len()).sum();
 
     let any_cens = result.subjects.iter().any(|s| s.cens.iter().any(|&c| c != 0));
@@ -1770,6 +1923,7 @@ pub fn sdtab(result: &FitResult, population: &Population) -> Vec<(String, Vec<f6
         any_discrete || population.subjects.iter().any(|s| s.obs_cmts.iter().any(|&c| c != 1));
 
     let mut ids = Vec::with_capacity(n_total);
+    let mut row_subject = Vec::with_capacity(n_total);
     let mut times = Vec::with_capacity(n_total);
     let mut dvs = Vec::with_capacity(n_total);
     let mut cens_col = Vec::with_capacity(n_total);
@@ -1810,13 +1964,15 @@ pub fn sdtab(result: &FitResult, population: &Population) -> Vec<(String, Vec<f6
         let subj = &population.subjects[si];
         for j in 0..sr.ipred.len() {
             ids.push(sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0));
+            row_subject.push(si);
             // Raw data TIME (joins back to the input CSV and covtab); falls back to
             // `obs_times` for in-memory subjects.
             times.push(subj.readout_time(j));
             dvs.push(subj.observations[j]);
             cens_col.push(sr.cens.get(j).copied().unwrap_or(0) as f64);
-            occ_col.push(subj.occasions.get(j).copied().unwrap_or(0) as f64);
-            cmt_col.push(subj.obs_cmts.get(j).copied().unwrap_or(1) as f64);
+            // An unlabelled observation reads κ = 0, not occasion 0's (#3271): missing.
+            occ_col.push(crate::pk::obs_row_occasion(subj, j).map_or(f64::NAN, f64::from));
+            cmt_col.push(subj.obs_cmt(j) as f64);
             preds.push(sr.pred[j]);
             ipreds.push(sr.ipred[j]);
             cwres_vec.push(sr.cwres[j]);
@@ -1981,11 +2137,13 @@ pub fn sdtab(result: &FitResult, population: &Population) -> Vec<(String, Vec<f6
         }
     }
 
-    append_discrete_rows(&mut cols, result, population);
+    append_discrete_rows(&mut cols, &mut row_subject, result, population);
     #[cfg(feature = "survival")]
-    append_tte_rows(&mut cols, result, population);
+    append_tte_rows(&mut cols, &mut row_subject, result, population);
 
-    cols
+    // One entry per row: an over-long map would give later blocks stale subjects.
+    debug_assert_eq!(row_subject.len(), cols[0].1.len(), "sdtab row→subject map length");
+    (cols, row_subject)
 }
 
 /// Whether `[output]` asked for `MIXNUM` on a `[mixture]` model (#2784), written by
@@ -2008,7 +2166,8 @@ fn subject_mixnum(result: &FitResult, population: &Population, si: usize, reques
 /// so new columns stay correct by default. `CWRES` is blank (no Gaussian residual
 /// variance); `IWRES` carries the Pearson residual.
 fn append_discrete_rows(
-    cols: &mut [(String, Vec<f64>)], result: &FitResult, population: &Population,
+    cols: &mut [(String, Vec<f64>)], row_subject: &mut Vec<usize>, result: &FitResult,
+    population: &Population,
 ) {
     let n_discrete: usize = result.subjects.iter().map(|s| s.discrete_rows.len()).sum();
     if n_discrete == 0 {
@@ -2019,7 +2178,13 @@ fn append_discrete_rows(
         for (si, sr) in result.subjects.iter().enumerate() {
             for row in &sr.discrete_rows {
                 values.push(match name.as_str() {
-                    "ID" => sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0),
+                    // The ID column exists exactly once (`ID` is in `OUTPUT_MANDATORY`,
+                    // so `[output]` cannot echo it, and `DERIVED_BUILTIN_NAMES` refuses
+                    // a `[derived] ID`), so this records each row once.
+                    "ID" => {
+                        row_subject.push(si);
+                        sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0)
+                    }
                     "TIME" => row.time,
                     "DV" => row.dv,
                     "CMT" => row.cmt as f64,
@@ -2057,7 +2222,8 @@ pub const TTE_RESIDUAL_COLUMNS: [&str; 4] = ["COXSNELL", "MARTINGALE", "DEVIANCE
 /// is blank.
 #[cfg(feature = "survival")]
 fn append_tte_rows(
-    cols: &mut Vec<(String, Vec<f64>)>, result: &FitResult, population: &Population,
+    cols: &mut Vec<(String, Vec<f64>)>, row_subject: &mut Vec<usize>, result: &FitResult,
+    population: &Population,
 ) {
     let n_tte: usize = result.subjects.iter().map(|s| s.tte_rows.len()).sum();
     if n_tte == 0 {
@@ -2072,7 +2238,13 @@ fn append_tte_rows(
         for (si, sr) in result.subjects.iter().enumerate() {
             for row in &sr.tte_rows {
                 values.push(match name.as_str() {
-                    "ID" => sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0),
+                    // The ID column exists exactly once (`ID` is in `OUTPUT_MANDATORY`,
+                    // so `[output]` cannot echo it, and `DERIVED_BUILTIN_NAMES` refuses
+                    // a `[derived] ID`), so this records each row once.
+                    "ID" => {
+                        row_subject.push(si);
+                        sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0)
+                    }
                     "TIME" => row.time,
                     "DV" => row.dv,
                     "CMT" => row.cmt as f64,
@@ -2093,7 +2265,17 @@ fn append_tte_rows(
     }
 }
 
-/// Write SDTAB as a CSV file
+/// Escape a field for a comma-delimited output file.
+pub fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') {
+        let escaped = s.replace('"', "\"\"");
+        format!("\"{}\"", escaped)
+    } else {
+        s.to_string()
+    }
+}
+
+/// Write SDTAB as a CSV file.
 pub fn write_sdtab_csv(
     result: &FitResult, population: &Population, path: &str,
 ) -> Result<(), String> {
@@ -2113,7 +2295,7 @@ pub fn write_sdtab_csv(
         }
     }
 
-    let cols = sdtab(result, population);
+    let (cols, row_subject) = sdtab_rows(result, population);
     if cols.is_empty() {
         return Err("No data to write".to_string());
     }
@@ -2130,12 +2312,16 @@ pub fn write_sdtab_csv(
 
     // Any non-finite value is written as an empty cell. Broader than `fmt_num`
     // (which blanks only NaN), so switching to it would change derived columns.
+    // The ID cell is the subject's ID text, verbatim (#3231): the numeric column
+    // merges `1` / `1.0` / `001` and turns text IDs into positions.
     for row in 0..n_rows {
         let vals: Vec<String> = cols
             .iter()
-            .map(|(_, values)| {
+            .map(|(name, values)| {
                 let v = values[row];
-                if !v.is_finite() {
+                if name == "ID" {
+                    csv_escape(&result.subjects[row_subject[row]].id)
+                } else if !v.is_finite() {
                     String::new()
                 } else {
                     format!("{:.6}", v)
@@ -2165,23 +2351,25 @@ fn restored_sdtab_refusal(
     })
 }
 
-/// Write the covariate table (`[covariates]`) as CSV: `ID, TIME, EVID, <declared
-/// covariates...>`, one row per input record, `NaN` as empty cells, IDs escaped
-/// by the `csv` writer.
+/// Write the covariate table (`[covariates]`) as CSV: `ID, TIME, EVID, USED,
+/// <declared covariates...>`, one row per input record, `NaN` as empty cells, IDs
+/// escaped by the `csv` writer. `USED` is 1 for a record the fit used, 0 for one
+/// `[data_selection]` removed (#3369).
 pub fn write_covtab_csv(table: &crate::types::CovariateTable, path: &str) -> Result<(), String> {
     let mut wtr = csv::WriterBuilder::new()
         .from_path(path)
         .map_err(|e| format!("Failed to create {}: {}", path, e))?;
 
-    let mut header: Vec<String> = vec!["ID".into(), "TIME".into(), "EVID".into()];
+    let mut header: Vec<String> = vec!["ID".into(), "TIME".into(), "EVID".into(), "USED".into()];
     header.extend(table.names.iter().cloned());
     wtr.write_record(&header).map_err(|e| e.to_string())?;
 
     for row in &table.rows {
-        let mut rec: Vec<String> = Vec::with_capacity(3 + row.values.len());
+        let mut rec: Vec<String> = Vec::with_capacity(4 + row.values.len());
         rec.push(row.id.clone());
         rec.push(fmt_num(row.time));
         rec.push(row.evid.to_string());
+        rec.push(u8::from(row.used).to_string());
         rec.extend(row.values.iter().map(|&v| fmt_num(v)));
         wtr.write_record(&rec).map_err(|e| e.to_string())?;
     }
@@ -2660,6 +2848,10 @@ pub fn write_estimates_yaml(result: &FitResult, path: &str) -> Result<(), String
     // ran), so the sdtab NPDE/NPD columns can be regenerated exactly.
     if let Some(seed) = result.npde_seed {
         writeln!(f, "  npde_seed: {seed}").map_err(|e| e.to_string())?;
+    }
+    // …and its propensity-score match method, only when the reference was matched (#3388).
+    if let Some(m) = result.npde_match {
+        writeln!(f, "  npde_match: {}", m.label()).map_err(|e| e.to_string())?;
     }
 
     writeln!(f, "\nobjective_function:").map_err(|e| e.to_string())?;
@@ -3253,6 +3445,10 @@ pub fn write_estimates_yaml(result: &FitResult, path: &str) -> Result<(), String
     }
     writeln!(f, "  covariance_wall_time_secs: {:.6}", result.covariance_wall_time_secs)
         .map_err(|e| e.to_string())?;
+    writeln!(f, "  ofv_settlement_wall_time_secs: {:.6}", result.ofv_settlement_wall_time_secs)
+        .map_err(|e| e.to_string())?;
+    writeln!(f, "  subject_results_wall_time_secs: {:.6}", result.subject_results_wall_time_secs)
+        .map_err(|e| e.to_string())?;
     writeln!(f, "  wall_time_secs: {:.6}", result.wall_time_secs).map_err(|e| e.to_string())?;
     writeln!(f, "  n_threads_used: {}", result.n_threads_used).map_err(|e| e.to_string())?;
 
@@ -3485,6 +3681,8 @@ pub mod tests {
             method_chain: vec![EstimationMethod::Foce],
             method_wall_times_secs: vec![0.0],
             covariance_wall_time_secs: 0.0,
+            ofv_settlement_wall_time_secs: 0.0,
+            subject_results_wall_time_secs: 0.0,
             converged: true,
             ofv: 0.0,
             aic: Some(0.0),
@@ -3520,6 +3718,7 @@ pub mod tests {
             sir_ci_kappa: None,
             sir_ess: None,
             sir_resamples_packed: None,
+            sir_resamples_columns: None,
             importance_sampling: None,
             saem_objective: None,
             impmap_trace: None,
@@ -3535,6 +3734,7 @@ pub mod tests {
             shrinkage_kappa: Vec::new(),
             shrinkage_kappa_by_occ: Vec::new(),
             ebe_kappas: Vec::new(),
+            ebe_kappa_occasions: Vec::new(),
             kappa_levels: Vec::new(),
             ebe_kappas_by_level: Vec::new(),
             saem_mu_ref_m_step_evals_saved: None,
@@ -3572,6 +3772,9 @@ pub mod tests {
             kappa_param_types: Vec::new(),
             data_bindings: Default::default(),
             theta_transform: Vec::new(),
+            theta_lower: Vec::new(),
+            sigma_log_scale: Vec::new(),
+            sigma_magnitude: Vec::new(),
             sigma_types,
             cov_eigenvalues: None,
             cov_condition_number: None,
@@ -3606,6 +3809,7 @@ pub mod tests {
             scoring_settings: None,
             imp_seed: None,
             npde_seed: None,
+            npde_match: None,
             bloq_method: "drop".to_string(),
             outer_maxiter: 0,
             outer_gtol: 0.0,
@@ -4865,6 +5069,8 @@ pub mod tests {
             method_chain: vec![EstimationMethod::Foce],
             method_wall_times_secs: vec![0.0],
             covariance_wall_time_secs: 0.0,
+            ofv_settlement_wall_time_secs: 0.0,
+            subject_results_wall_time_secs: 0.0,
             converged: true,
             ofv: 0.0,
             aic: Some(0.0),
@@ -4900,6 +5106,7 @@ pub mod tests {
             sir_ci_kappa: None,
             sir_ess: None,
             sir_resamples_packed: None,
+            sir_resamples_columns: None,
             importance_sampling: None,
             saem_objective: None,
             impmap_trace: None,
@@ -4915,6 +5122,7 @@ pub mod tests {
             shrinkage_kappa: Vec::new(),
             shrinkage_kappa_by_occ: Vec::new(),
             ebe_kappas: Vec::new(),
+            ebe_kappa_occasions: Vec::new(),
             kappa_levels: Vec::new(),
             ebe_kappas_by_level: Vec::new(),
             saem_mu_ref_m_step_evals_saved: None,
@@ -4952,6 +5160,9 @@ pub mod tests {
             kappa_param_types: Vec::new(),
             data_bindings: Default::default(),
             theta_transform: Vec::new(),
+            theta_lower: Vec::new(),
+            sigma_log_scale: Vec::new(),
+            sigma_magnitude: Vec::new(),
             sigma_types,
             cov_eigenvalues: None,
             cov_condition_number: None,
@@ -4986,6 +5197,7 @@ pub mod tests {
             scoring_settings: None,
             imp_seed: None,
             npde_seed: None,
+            npde_match: None,
             bloq_method: "drop".to_string(),
             outer_maxiter: 0,
             outer_gtol: 0.0,
@@ -5047,6 +5259,27 @@ pub mod tests {
             "expected original subject IDs, got {:?}",
             id_col
         );
+    }
+
+    /// An observation past the end of `occasions` reads κ = 0 (#3271), so its `OCC` is
+    /// missing, not occasion 0's label (#3279). The labelled rows keep theirs, 0 included.
+    #[test]
+    fn sdtab_occ_is_missing_for_an_unlabelled_observation() {
+        let result = minimal_sdtab_result(vec![sdtab_subject_result("1", 3)]);
+        let mut subject = sdtab_subject("1", 3, vec![1, 1, 1]);
+        subject.occasions = vec![0, 1];
+        let population = Population {
+            subjects: vec![subject],
+            covariate_names: vec![],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+        };
+        let cols = sdtab(&result, &population);
+        let occ = &cols.iter().find(|(name, _)| name == "OCC").expect("OCC column").1;
+        assert_eq!(occ[..2], [0.0, 1.0]);
+        assert!(occ[2].is_nan(), "OCC = {occ:?}");
     }
 
     // ── Step 2: sdtab CMT column appears only for multi-endpoint datasets ─────
@@ -5730,11 +5963,9 @@ pub mod tests {
 
     // ── Fix 4: non-numeric subject IDs fall back to 1-based loop index ───────
 
-    /// When a subject ID cannot be parsed as f64 the sdtab ID column falls
-    /// back to the 1-based loop index rather than panicking or silently
-    /// emitting 0.  This test pins the fallback behavior; a separate warning
-    /// is issued by fit_inner() for callers that go through the estimation
-    /// path.
+    /// When a subject ID cannot be parsed as f64 the in-memory sdtab ID column
+    /// falls back to the 1-based loop index rather than panicking or silently
+    /// emitting 0. The written CSV carries the ID text instead (#3231).
     #[test]
     fn sdtab_id_column_falls_back_for_non_numeric_ids() {
         let result = minimal_sdtab_result(vec![
@@ -5766,6 +5997,148 @@ pub mod tests {
             vec![1.0, 2.0],
             "non-numeric IDs should fall back to 1-based index, got {:?}",
             id_col
+        );
+    }
+
+    // ── #3231: the written sdtab carries the subject's ID text ───────────────
+
+    /// A population whose subject `i` has `ids[i]` and `n_obs[i]` Gaussian rows.
+    fn id_text_population(ids: &[&str], n_obs: &[usize]) -> Population {
+        Population {
+            subjects: ids
+                .iter()
+                .zip(n_obs)
+                .map(|(id, &n)| sdtab_subject(id, n, vec![1; n]))
+                .collect(),
+            covariate_names: vec![],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+        }
+    }
+
+    /// The `ID` cells of `write_sdtab_csv`'s file, parsed back with the `csv` crate.
+    fn written_sdtab_ids(result: &FitResult, population: &Population) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sdtab.csv");
+        write_sdtab_csv(result, population, path.to_str().unwrap()).expect("write sdtab");
+        let mut reader = csv::Reader::from_path(&path).expect("open sdtab");
+        let n_cols = reader.headers().expect("header").len();
+        assert_eq!(&reader.headers().unwrap()[0], "ID");
+        reader
+            .records()
+            .map(|r| {
+                let r = r.expect("record");
+                assert_eq!(r.len(), n_cols, "a split row: {r:?}");
+                r[0].to_string()
+            })
+            .collect()
+    }
+
+    /// Each subject's ID text is written verbatim, so IDs the numeric column merges
+    /// (`1` / `1.0` / `001`), or turns into a position that collides with a real
+    /// subject (`S1` at position 4, next to `4`), stay distinct. Unequal obs counts
+    /// make row index ≠ subject index.
+    ///
+    /// Dies on: the `{:.6}` numeric ID writer; dropping `csv_escape` (`P,7` splits
+    /// the row); `result.subjects[row].id` without the row→subject map.
+    #[test]
+    fn written_sdtab_id_is_the_subject_id_text_verbatim() {
+        let ids = ["1", "1.0", "001", "S1", "4", "P,7"];
+        let n_obs = [2, 1, 3, 1, 2, 1];
+        let result = minimal_sdtab_result(
+            ids.iter().zip(n_obs).map(|(id, n)| sdtab_subject_result(id, n)).collect(),
+        );
+        let population = id_text_population(&ids, &n_obs);
+
+        let written = written_sdtab_ids(&result, &population);
+        let want: Vec<String> = ids
+            .iter()
+            .zip(n_obs)
+            .flat_map(|(id, n)| std::iter::repeat(id.to_string()).take(n))
+            .collect();
+        assert_eq!(written, want);
+        let distinct: std::collections::BTreeSet<&String> = written.iter().collect();
+        assert_eq!(distinct.len(), ids.len(), "the six IDs stay pairwise distinct");
+    }
+
+    /// Numeric IDs are written as the data spells them, not as `101.000000`; `NaN`
+    /// and `1e400` (which parse as non-finite numbers) are not blanked; an ID
+    /// reused in a non-contiguous block (two subjects, one text) keeps its text on
+    /// both and is not renumbered.
+    ///
+    /// Dies on: the `{:.6}` numeric ID writer.
+    #[test]
+    fn written_sdtab_numeric_ids_are_not_reformatted() {
+        let ids = ["101", "202", "NaN", "1e400", "101"];
+        let n_obs = [1, 1, 1, 1, 1];
+        let result = minimal_sdtab_result(
+            ids.iter().zip(n_obs).map(|(id, n)| sdtab_subject_result(id, n)).collect(),
+        );
+        let population = id_text_population(&ids, &n_obs);
+        assert_eq!(written_sdtab_ids(&result, &population), ids);
+    }
+
+    /// Discrete rows (appended after every Gaussian row) name the subject that owns
+    /// them, not the subject at the same row position.
+    ///
+    /// Dies on: the discrete append site not recording (or misrecording) its row's
+    /// subject.
+    #[test]
+    fn written_sdtab_discrete_rows_name_their_subject() {
+        let discrete = |time: f64| crate::types::DiscreteObsDiagnostic {
+            cmt: 2,
+            time,
+            dv: 1.0,
+            pred: 0.5,
+            ipred: 0.6,
+            iwres: 0.8,
+        };
+        let s0 = sdtab_subject_result("A", 1);
+        let mut s1 = sdtab_subject_result("B7", 2);
+        s1.discrete_rows.push(discrete(3.0));
+        s1.discrete_rows.push(discrete(4.0));
+        let mut s2 = sdtab_subject_result("C", 1);
+        s2.discrete_rows.push(discrete(5.0));
+        let result = minimal_sdtab_result(vec![s0, s1, s2]);
+        let population = id_text_population(&["A", "B7", "C"], &[1, 2, 1]);
+        assert_eq!(
+            written_sdtab_ids(&result, &population),
+            ["A", "B7", "B7", "C", "B7", "B7", "C"],
+            "4 Gaussian rows, then 3 discrete rows"
+        );
+    }
+
+    /// Time-to-event rows (the last block) name the subject that owns them, after a
+    /// discrete row, so the discrete → TTE hand-off is exercised.
+    ///
+    /// Dies on: the TTE append site not recording (or misrecording) its row's
+    /// subject; either append site recording once per column instead of once per
+    /// row (the row-map length assert in `sdtab_rows`, PR #3263 review S1).
+    #[cfg(feature = "survival")]
+    #[test]
+    fn written_sdtab_tte_rows_name_their_subject() {
+        let mut s0 = sdtab_subject_result("A", 2);
+        s0.discrete_rows.push(crate::types::DiscreteObsDiagnostic {
+            cmt: 2,
+            time: 3.0,
+            dv: 1.0,
+            pred: 0.5,
+            ipred: 0.6,
+            iwres: 0.8,
+        });
+        let mut s1 = sdtab_subject_result("B7", 1);
+        s1.tte_rows.push(tte_row(5.0, 1.0, 0.5));
+        s1.tte_rows.push(tte_row(9.0, 0.0, 0.75));
+        let mut s2 = sdtab_subject_result("C", 1);
+        s2.tte_rows.push(tte_row(7.0, 1.0, 0.25));
+        let result = minimal_sdtab_result(vec![s0, s1, s2]);
+        let population = id_text_population(&["A", "B7", "C"], &[2, 1, 1]);
+        assert_eq!(
+            written_sdtab_ids(&result, &population),
+            ["A", "A", "B7", "C", "A", "B7", "B7", "C"],
+            "4 Gaussian rows, 1 discrete row, then 3 TTE rows"
         );
     }
 
@@ -5837,8 +6210,8 @@ pub mod tests {
 
         let rows: Vec<&str> = lines.collect();
         assert_eq!(rows.len(), 2, "two observation rows expected");
-        // Numeric ID is preserved verbatim (parses to 7.0).
-        assert!(rows[0].starts_with("7.000000,"));
+        // The ID cell is the data's ID text, not `7.000000` (#3231).
+        assert!(rows[0].starts_with("7,"), "row={}", rows[0]);
         // BLOQ row: trailing CWRES/IWRES cells are blank (empty between commas).
         assert!(rows[1].contains(",,"), "NaN residuals should be blank cells, got: {}", rows[1]);
     }
@@ -5857,12 +6230,14 @@ pub mod tests {
                     time: 0.0,
                     evid: 1,
                     values: vec![70.0, 1.0],
+                    used: true,
                 },
                 CovariateRow {
                     id: "B".to_string(),
                     time: 1.5,
                     evid: 0,
                     values: vec![f64::NAN, 0.0], // missing WT → blank cell
+                    used: false,                 // removed by [data_selection]
                 },
             ],
         };
@@ -5873,15 +6248,15 @@ pub mod tests {
         let csv = std::fs::read_to_string(&path).expect("covtab read");
 
         let lines: Vec<&str> = csv.lines().collect();
-        assert_eq!(lines[0], "ID,TIME,EVID,WT,SEX");
+        assert_eq!(lines[0], "ID,TIME,EVID,USED,WT,SEX");
         // ID with a comma is quoted, not split across columns.
         assert!(
-            lines[1].starts_with("\"A,1\",0.000000,1,70.000000,1.000000"),
+            lines[1].starts_with("\"A,1\",0.000000,1,1,70.000000,1.000000"),
             "row 1 escaping wrong: {}",
             lines[1]
         );
         // Missing WT serializes to an empty cell.
-        assert_eq!(lines[2], "B,1.500000,0,,0.000000");
+        assert_eq!(lines[2], "B,1.500000,0,0,,0.000000");
     }
 
     // ── parameter_table: theta / omega / sigma rows ──────────────────────────
@@ -6974,6 +7349,24 @@ pub mod tests {
             !std::fs::read_to_string(&path).unwrap().contains("npde_seed"),
             "npde_seed line should be absent when NPDE did not run"
         );
+    }
+
+    /// #3388: the match method is recorded beside the seed, only when the reference was
+    /// matched, each method under its own spelling.
+    #[test]
+    fn write_yaml_emits_npde_match_only_when_matched() {
+        let mut r = make_sigma_only_result(ErrorModel::Proportional, vec![0.1]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fit.yaml");
+        for m in crate::propensity_match::MatchMethod::ALL {
+            r.npde_match = Some(m);
+            write_estimates_yaml(&r, path.to_str().unwrap()).expect("yaml write");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(&format!("  npde_match: {}\n", m.label())), "{m:?}");
+        }
+        r.npde_match = None;
+        write_estimates_yaml(&r, path.to_str().unwrap()).expect("yaml write");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("npde_match"));
     }
 
     /// A weighted kappa (#1031) prints the weight and, when the dataset gave
@@ -8072,9 +8465,9 @@ pub mod tests {
             linked_theta: None,
             individual_param_name: "Q".into(),
         });
-        assert_eq!(eta_type(&both, "eta_V"), Some(EtaParamType::Custom));
-        assert_eq!(eta_type(&both, "eta_CL"), Some(EtaParamType::LogNormal));
-        assert_eq!(eta_type(&both, "eta_KA"), None);
+        assert_eq!(eta_type(&both.eta_param_info, "eta_V"), Some(EtaParamType::Custom));
+        assert_eq!(eta_type(&both.eta_param_info, "eta_CL"), Some(EtaParamType::LogNormal));
+        assert_eq!(eta_type(&both.eta_param_info, "eta_KA"), None);
         assert!(line_with(&format_omega_rows(&both), "eta_V").contains("= 0.200000  SE ="));
     }
 
@@ -8661,7 +9054,7 @@ pub mod tests {
             "  eta_LN               [log-normal] = 0.200000  (CV% = 47.1)  SE = 0.001000  \
              [initial specified as SD]\n  \
              eta_ADD              [additive]   = 156.036966  \
-             (SD = 12.4915, CV% = 20.0 at TVV = 62.5000)  SE = 0.007000\n  \
+             (SD = 12.4915, +/-1 SD = [50.0085, 74.9915] at TVV = 62.5000)  SE = 0.007000\n  \
              eta_LGT              [logit]      = 0.500000  \
              (SD = 0.7071, logit scale, +/-1 SD = [0.424, 0.752])  SE = 0.012000\n  \
              eta_LP               [logit]      = 0.300000  \
@@ -8693,7 +9086,10 @@ pub mod tests {
         assert_eq!(
             only(OmegaRowsOptions { typical_value_spread: true, ..Default::default() }),
             default
-                .replace("(SD = 12.4915)", "(SD = 12.4915, CV% = 20.0 at TVV = 62.5000)")
+                .replace(
+                    "(SD = 12.4915)",
+                    "(SD = 12.4915, +/-1 SD = [50.0085, 74.9915] at TVV = 62.5000)"
+                )
                 .replace(
                     "(SD = 0.7071, logit scale)",
                     "(SD = 0.7071, logit scale, +/-1 SD = [0.424, 0.752])"
@@ -8715,8 +9111,10 @@ pub mod tests {
     }
 
     /// #1884 extras: the spread clause's edge cases on `typical_value_clause`
-    /// directly, and `eta_linked_theta`'s by-name rule. Additive: a θ of 0
-    /// adds nothing, a negative θ uses `|θ|`. Logit: the θ's transform decides
+    /// directly, and `eta_linked_theta`'s by-name rule. Additive (#3250): the
+    /// `+/-1 SD = [θ − SD, θ + SD]` range for every finite θ — positive, at 0,
+    /// tiny, negative — where the old `CV% = SD/θ·100` grew without limit as θ
+    /// neared 0; a non-finite θ adds nothing. Logit: the θ's transform decides
     /// the scale and wins over the ETA's type; an unknown transform falls back
     /// to the ETA's type, both ways (the pair straddles that gate); a
     /// probability-scale θ outside (0, 1) adds nothing. Log-normal and custom
@@ -8726,10 +9124,27 @@ pub mod tests {
         use EtaParamType::*;
         let th = |value, transform| EtaLinkedTheta { name: "TH".into(), value, transform };
         let id = Some(ThetaTransform::Identity);
-        assert_eq!(typical_value_clause(Some(Additive), 0.25, &th(0.0, id)), None);
+        let add = |value: f64| typical_value_clause(Some(Additive), 0.25, &th(value, id));
+        // SD = 0.5, so the range is [θ − 0.5, θ + 0.5].
+        let range = [
+            (5.0, ", +/-1 SD = [4.5000, 5.5000] at TH = 5.0000"),
+            (0.7, ", +/-1 SD = [0.2000, 1.2000] at TH = 0.7000"),
+            (-4.13, ", +/-1 SD = [-4.6300, -3.6300] at TH = -4.1300"),
+            // θ at a 0 lower bound, and a tiny θ with no known bound: the CV% was
+            // unbounded (5.00e13 at 1e-12); the range is not.
+            (0.0, ", +/-1 SD = [-0.5000, 0.5000] at TH = 0.0000"),
+            (1e-12, ", +/-1 SD = [-0.5000, 0.5000] at TH = 0.0000"),
+        ];
+        for (value, want) in range {
+            assert_eq!(add(value).as_deref(), Some(want), "θ = {value}");
+        }
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(add(value), None, "θ = {value}");
+        }
+        // A zero variance: a zero-width range, not a sentinel.
         assert_eq!(
-            typical_value_clause(Some(Additive), 0.25, &th(-2.0, id)).as_deref(),
-            Some(", CV% = 25.0 at TH = -2.0000")
+            typical_value_clause(Some(Additive), 0.0, &th(2.0, id)).as_deref(),
+            Some(", +/-1 SD = [2.0000, 2.0000] at TH = 2.0000")
         );
         let as_logit = Some(", +/-1 SD = [0.538, 0.777]");
         let as_prob = Some(", +/-1 SD = [0.574, 0.801]");
@@ -8766,7 +9181,7 @@ pub mod tests {
             Some(EtaLinkedTheta {
                 name: "TH_LP".into(),
                 value: 0.7,
-                transform: Some(ThetaTransform::LogitProbability)
+                transform: Some(ThetaTransform::LogitProbability),
             })
         );
         let info = |n: &str, th: &str| EtaParamInfo {
@@ -8833,6 +9248,95 @@ pub mod tests {
         r.sigma_fixed = vec![false, false, fix, false];
         r.se_sigma = se.map(|n| (1..=n).map(|k| k as f64 / 100.0).collect());
         r
+    }
+
+    /// #3236: `format_sigma_row` with every option on reproduces ferx-r's own
+    /// SIGMA rows, so the wrapper can print the engine's row (and its CV%) instead
+    /// of computing one. The first five strings are the output of ferx-r's
+    /// `.ferx_sigma_row()` at ferx-r `4d0c374`, run under Rscript: proportional,
+    /// fixed additive, unknown type, an `(sd)` init, a width-20 override. The
+    /// sixth is the LTBS row R gets wrong (no CV%): the engine adds the exact
+    /// log-normal one. Each option is straddled (off drops exactly its part), so
+    /// a stuck option reddens one row. Default options are pinned by
+    /// `sigma_rows_match_frozen_rows`.
+    #[test]
+    fn sigma_row_reproduces_ferx_r_layout() {
+        use SigmaType::*;
+        let r_opts = |name_width| SigmaRowsOptions {
+            type_tag: true,
+            variance: true,
+            additive_sd: true,
+            init_as_sd: true,
+            name_width,
+        };
+        let row = |name, value, sigma_type, fixed, se, init_as_sd| SigmaRow {
+            name,
+            value,
+            sigma_type,
+            log_scale: false,
+            magnitude: false,
+            fixed,
+            se,
+            init_as_sd,
+        };
+        let cases = [
+            (
+                row("EPS_PROP", 0.15, Some(Proportional), false, Some(0.01), false),
+                16,
+                "  EPS_PROP         [proportional] = 0.150000  (var = 0.022500, CV% = 15.0)  SE = 0.010000\n",
+            ),
+            (
+                row("EPS_ADD", 0.8, Some(Additive), true, None, false),
+                16,
+                "  EPS_ADD [FIX]    [additive]     = 0.800000  (SD = 0.8000, var = 0.640000)  SE = ---\n",
+            ),
+            (
+                row("EPS_X", 1.2, None, false, None, false),
+                16,
+                "  EPS_X            = 1.200000  (var = 1.440000)  SE = N/A\n",
+            ),
+            (
+                row("PROP_SD", 0.1, Some(Proportional), false, Some(0.02), true),
+                16,
+                "  PROP_SD          [proportional] = 0.100000  (var = 0.010000, CV% = 10.0)  SE = 0.020000  [initial specified as SD]\n",
+            ),
+            (
+                row("add (class 2)", 0.7, Some(Additive), false, Some(0.035), false),
+                20,
+                "  add (class 2)        [additive]     = 0.700000  (SD = 0.7000, var = 0.490000)  SE = 0.035000\n",
+            ),
+            (
+                SigmaRow { log_scale: true, ..row("S", 0.5, Some(Additive), false, None, false) },
+                16,
+                "  S                [additive]     = 0.500000  (SD = 0.5000, var = 0.250000, CV% = 53.3)  SE = N/A\n",
+            ),
+        ];
+        for (r, width, want) in &cases {
+            assert_eq!(format_sigma_row(r, r_opts(*width)), *want);
+        }
+        // Each option off removes exactly its own part.
+        let (prop, add, sd) = (&cases[0].0, &cases[1].0, &cases[3].0);
+        let off = |f: fn(&mut SigmaRowsOptions)| {
+            let mut o = r_opts(16);
+            f(&mut o);
+            o
+        };
+        assert_eq!(
+            format_sigma_row(prop, off(|o| o.type_tag = false)),
+            "  EPS_PROP         = 0.150000  (var = 0.022500, CV% = 15.0)  SE = 0.010000\n"
+        );
+        assert_eq!(
+            format_sigma_row(prop, off(|o| o.variance = false)),
+            "  EPS_PROP         [proportional] = 0.150000  (CV% = 15.0)  SE = 0.010000\n"
+        );
+        assert_eq!(
+            format_sigma_row(add, off(|o| o.additive_sd = false)),
+            "  EPS_ADD [FIX]    [additive]     = 0.800000  (var = 0.640000)  SE = ---\n"
+        );
+        assert_eq!(
+            format_sigma_row(sd, off(|o| o.init_as_sd = false)),
+            "  PROP_SD          [proportional] = 0.100000  (var = 0.010000, CV% = 10.0)  SE = 0.020000\n"
+        );
     }
 
     /// #1884 review finding 2: the SIGMA rows, frozen from what

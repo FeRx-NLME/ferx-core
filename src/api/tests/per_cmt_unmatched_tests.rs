@@ -493,12 +493,9 @@ fn readout_finding_block(model: &CompiledModel) -> (Option<String>, String) {
     (found[0].block.clone(), found[0].message.clone())
 }
 
-#[test]
-fn a_compartment_free_readout_finding_names_structural_model() {
-    // #1827: a compartment-free model writes `y[CMT=N]` in `[structural_model]`, and
-    // its equations reach the readout through the `[scaling]` pipeline. The finding
-    // named `[scaling]`, a block the file does not have.
-    let m = model_of(
+/// A compartment-free model declaring `y[CMT=1]` and `y[CMT=2]` in `[structural_model]`.
+fn compartment_free_readout_model() -> CompiledModel {
+    model_of(
         "[parameters]
   theta TVB(10.0, 0.1, 100.0)
   theta TVB2(5.0, 0.1, 100.0)
@@ -516,7 +513,15 @@ fn a_compartment_free_readout_finding_names_structural_model() {
 [error_model]
   DV ~ proportional(PROP)
 ",
-    );
+    )
+}
+
+#[test]
+fn a_compartment_free_readout_finding_names_structural_model() {
+    // #1827: a compartment-free model writes `y[CMT=N]` in `[structural_model]`, and
+    // its equations reach the readout through the `[scaling]` pipeline. The finding
+    // named `[scaling]`, a block the file does not have.
+    let m = compartment_free_readout_model();
     assert!(m.is_algebraic(), "fixture must be compartment-free");
     assert_only_live_channel(&m, CmtConsumer::PerCmtReadout);
 
@@ -542,6 +547,79 @@ fn a_compartmental_readout_finding_keeps_the_scaling_label() {
         msg.contains("`[scaling] y[CMT=N]` declares compartment(s) 2 "),
         "a real [scaling] block keeps its own name: {msg}"
     );
+}
+
+/// #1457, the `observed ⊆ declared` direction: an observed compartment with no `y[CMT=N]`
+/// entry is `E_PER_CMT_SCALING` on an analytical and a compartment-free model too, as on
+/// `[odes]`, named in the block the entries are written in. Before, only `ode_spec`'s readout
+/// was checked, so both validated clean and the fit ran to the divergence sentinel.
+/// Observations on the declared CMTs only are the control. Mutations: drop the `analytic_readout`
+/// leg -> no error on either model; flag every observed CMT -> the control is refused.
+#[test]
+fn an_observed_cmt_with_no_readout_entry_is_an_error_on_every_readout() {
+    let pop = population(OBS_CMT_1_2_3);
+    let analytic =
+        per_cmt_analytic_readout_model("  y[CMT=1] = CENTRAL / V\n  y[CMT=2] = CENTRAL / V");
+    for (m, block) in
+        [(analytic, "scaling"), (compartment_free_readout_model(), "structural_model")]
+    {
+        let errs = |pop: &Population| -> Vec<Diagnostic> {
+            crate::api::check_model_data(&m, pop)
+                .into_iter()
+                .filter(|d| d.code == "E_PER_CMT_SCALING")
+                .collect()
+        };
+        let got = errs(&pop);
+        assert_eq!(got.len(), 1, "{block}: {got:?}");
+        assert_eq!(got[0].block.as_deref(), Some(block), "{:?}", got[0]);
+        assert!(got[0].message.starts_with(&format!("[{block}]:")), "{}", got[0].message);
+        for phrase in ["missing entries for observed CMTs [3]", "must have a `y[CMT=N]` entry"] {
+            assert!(got[0].message.contains(phrase), "{phrase}: {}", got[0].message);
+        }
+        // The control: observations on the declared CMTs only are not refused.
+        assert!(errs(&population(OBS_BOTH_CMTS)).is_empty(), "{block}: covered CMTs refused");
+    }
+}
+
+/// #3225: `predict()` and `simulate()` refuse the #1457 case as `fit()` does. They ran
+/// `check_analytic_readout_support` but not `check_per_cmt_scaling`, so an observed CMT with
+/// no `y[CMT=N]` entry read back as NaN rows with no diagnostic (`read_observable`), on every
+/// engine. One fixture per readout leg (`[odes]`, analytic, compartment-free). Observations on
+/// the declared CMTs are the control, which must still predict and simulate finite values.
+/// Mutations: drop the call in `predict_diag_undrained` -> the predict assertion reddens; drop
+/// it in `DrawIndependentChecked::run` -> the simulate one does.
+#[test]
+fn predict_and_simulate_refuse_an_observed_cmt_with_no_readout_entry() {
+    let declared = "  y[CMT=1] = central / V\n  y[CMT=2] = central / V";
+    let models = [
+        (per_cmt_readout_model(declared), "scaling"),
+        (per_cmt_analytic_readout_model(declared), "scaling"),
+        (compartment_free_readout_model(), "structural_model"),
+    ];
+    let opts = SimulateOptions { seed: Some(7), ..Default::default() };
+    let uncovered = population(OBS_CMT_1_2_3);
+    let covered = population(OBS_BOTH_CMTS);
+    for (m, block) in &models {
+        let assert_refused = |entry: &str, err: crate::diagnostics::EngineError| {
+            assert_eq!(err.code(), Some("E_PER_CMT_SCALING"), "{entry} [{block}]: {err}");
+            assert_eq!(err.block(), Some(*block), "{entry}: {err}");
+            let msg = err.to_string();
+            assert!(msg.contains("missing entries for observed CMTs [3]"), "{entry}: {msg}");
+        };
+        let predicted = predict_diag(m, &uncovered, &m.default_params);
+        assert_refused("predict", predicted.expect_err("predict must refuse, not return NaN"));
+        let simulated = simulate_with_options_diag(m, &uncovered, &m.default_params, 1, &opts);
+        assert_refused("simulate", simulated.expect_err("simulate must refuse, not return NaN"));
+
+        // The control: covered CMTs predict and simulate finite values.
+        let rows = predict_diag(m, &covered, &m.default_params).expect("covered predict");
+        assert!(!rows.results.is_empty(), "[{block}] control predicted no rows");
+        assert!(rows.results.iter().all(|r| r.pred.is_finite()), "[{block}] non-finite pred");
+        let sim = simulate_with_options_diag(m, &covered, &m.default_params, 1, &opts)
+            .expect("covered simulate");
+        assert!(!sim.results.is_empty(), "[{block}] control simulated no rows");
+        assert!(sim.results.iter().all(|r| r.ipred.is_finite()), "[{block}] non-finite ipred");
+    }
 }
 
 // ---------------------------------------------------------------------------

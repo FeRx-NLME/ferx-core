@@ -331,7 +331,8 @@ impl<const P: usize, const ORD: usize, const L: usize> PkNum for Taylor<P, ORD, 
         if e.zero_jet() {
             let (a, n) = (self.c[0], e.c[0]);
             if a == 0.0 {
-                return Self::constant(a.powf(n));
+                // `x¹` is `x`, whose slope at zero is `1`; every other exponent is flat (#3158).
+                return if n == 1.0 { self } else { Self::constant(a.powf(n)) };
             }
             let mut d = [0.0; MAX_ORD + 1];
             let mut fall = 1.0;

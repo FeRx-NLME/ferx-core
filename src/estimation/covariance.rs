@@ -18,7 +18,6 @@ use crate::estimation::cov_diagnostics::{
     tests_minimum_stationarity, tests_stationarity_by_gradient, CovHessianSource,
     CovObjectiveRoute, CovRegularizationFacts, CovScopeDecline, NonStationaryFacts,
     NonStationaryGradientFacts, OdeToleranceFacts, NON_STATIONARY_NAMED_COORDS,
-    S_RANK_DEFICIENT_REASON,
 };
 use crate::estimation::inner_optimizer::find_ebe_for_stage;
 use crate::estimation::outer_optimizer::pop_nll_opts;
@@ -484,13 +483,123 @@ pub(crate) fn fd_r_objective_evals(n: usize) -> Option<usize> {
     n.checked_mul(n)?.checked_mul(2)
 }
 
-/// The step's reason when `S` is singular or rank-deficient under `covariance_method = s`.
-pub(crate) const S_SINGULAR_MSG: &str =
-    "Covariance step failed: the score cross-product matrix S is \
-     singular or rank-deficient (covariance_method = s); typically fewer subjects than free \
-     parameters, or collinear per-subject scores. Use covariance_method = r or rsr, which \
-     never invert S; both need R positive definite at the estimate, which after saem, imp, \
-     impmap or vi it may not be. SE estimates not available.";
+/// The display names of the packed coordinates `free_idx` of `template`; one the names do not
+/// cover is `coordinate <k>` (1-based).
+pub(crate) fn free_coordinate_names(template: &ModelParameters, free_idx: &[usize]) -> Vec<String> {
+    let names = crate::estimation::parameterization::coordinate_names(template);
+    free_idx
+        .iter()
+        .map(|&i| names.get(i).cloned().unwrap_or_else(|| format!("coordinate {}", i + 1)))
+        .collect()
+}
+
+/// The step's reason when [`invert_cross_product`] rejects `S` under `covariance_method = s`
+/// (#1780): the parameters [`s_parameter_causes`] names, then, with fewer subjects than free
+/// coordinates and some coordinate scored, the design's rank. `n_subjects` counts the subjects
+/// with a non-zero score row ([`score_cross_product_of`], #3092), not those listed: a subject
+/// that scores nothing adds no rank. Only a design with no zero score is advised `r`/`rsr`:
+/// otherwise the objective is flat along the same direction, so `R` is singular too.
+pub(crate) fn s_singular_msg(
+    s: &DMatrix<f64>, units: &[CoordUnits], names: &[String], n_subjects: usize,
+) -> String {
+    let n = s.nrows();
+    let (mut cause, n_zero) = s_parameter_causes(s, units, names, n_subjects);
+    if n_zero < n && n_subjects < n {
+        let subjects = if n_subjects == 1 { "subject" } else { "subjects" };
+        cause.push(format!(
+            "With {n_subjects} {subjects} and {n} free parameters S has rank at most {n_subjects}, \
+             so it is singular on this design at any estimate."
+        ));
+        if n_zero == 0 {
+            cause.push(
+                "Use covariance_method = r or rsr, which never invert S; both need R positive \
+                 definite at the estimate, which after saem, imp, impmap or vi it may not be."
+                    .to_string(),
+            );
+        }
+    }
+    format!(
+        "Covariance step failed: the score cross-product matrix S is singular \
+         (covariance_method = s). {} SE estimates not available.",
+        cause.join(" ")
+    )
+}
+
+/// The parameters a singular `S` is attributed to, as sentences, with the count of zero-score
+/// coordinates — one diagnosis for both routes that invert `S`: `covariance_method = s`
+/// ([`s_singular_msg`]) and the #1781 fallback from a non-positive-definite `R` (#3093).
+/// Judged on the matrix [`invert_cross_product`] judges (its unit-free scaling and floor): free
+/// coordinates whose score is zero in every subject; else, with at least as many subjects as
+/// free coordinates, the other coordinates loading on the eigenvectors the floor clips (at
+/// least 0.1 of each one's largest loading): one alone is a near-zero score, and `k` clipped
+/// eigenvalues need `k` of them fixed. Below that subject count `S` is singular by design and
+/// the caller states the rank. `names` are the free coordinates', in `s`'s order.
+pub(crate) fn s_parameter_causes(
+    s: &DMatrix<f64>, units: &[CoordUnits], names: &[String], n_subjects: usize,
+) -> (Vec<String>, usize) {
+    let n = s.nrows();
+    let list = |ix: &[usize]| ix.iter().map(|&i| names[i].as_str()).collect::<Vec<_>>().join(", ");
+    let c = unit_coordinate_scales(s, units).map_or_else(|| s.clone(), |d| unit_free(s, &d));
+    let dmax = (0..n).map(|i| c[(i, i)]).fold(0.0, f64::max);
+    let zero: Vec<usize> = (0..n).filter(|&i| !(c[(i, i)] > 1e-20 * dmax)).collect();
+    let mut cause = Vec::new();
+    if zero.len() == n {
+        cause.push(
+            "The per-subject score is zero for every free parameter, so no subject's likelihood \
+             depends on the estimated parameters as scored."
+                .to_string(),
+        );
+    } else if !zero.is_empty() {
+        let it = if zero.len() == 1 { "it" } else { "them" };
+        cause.push(format!(
+            "The score for {} is zero in every subject, so the data do not inform {it}; fix or \
+             remove {it}.",
+            list(&zero)
+        ));
+    }
+    if zero.len() < n && n_subjects >= n {
+        // On the scored coordinates only: a zero score's null direction is degenerate with a
+        // collinear one, so the eigensolver could mix the two and miscount `low`.
+        let nz: Vec<usize> = (0..n).filter(|i| !zero.contains(i)).collect();
+        let eig = SymmetricEigen::new(c.select_rows(&nz).select_columns(&nz));
+        let floor = psd_floor(eig.eigenvalues.max());
+        let low: Vec<usize> = (0..nz.len()).filter(|&k| eig.eigenvalues[k] < floor).collect();
+        let mut ix: Vec<usize> = Vec::new();
+        for &k in &low {
+            let w = eig.eigenvectors.column(k);
+            let top = w.amax();
+            ix.extend((0..nz.len()).filter(|&i| w[i].abs() >= 0.1 * top).map(|i| nz[i]));
+        }
+        ix.sort_unstable();
+        ix.dedup();
+        if ix.len() == 1 {
+            cause.push(format!(
+                "The score for {} is nearly zero in every subject relative to the others, so the \
+                 data barely inform it; fix or remove it.",
+                list(&ix)
+            ));
+        } else if !ix.is_empty() {
+            let k = low.len();
+            let which = if k == 1 { "one".to_string() } else { k.to_string() };
+            cause.push(format!(
+                "The per-subject scores of {} are collinear, so the data inform only a \
+                 combination of them; fix or remove {which} of them.",
+                list(&ix)
+            ));
+        }
+    }
+    (cause, zero.len())
+}
+
+/// The eigenvalue floor of [`invert_psd_with_floor`] for a spectrum whose largest is `max_eig`.
+fn psd_floor(max_eig: f64) -> f64 {
+    (max_eig * 1e-10).max(1e-12)
+}
+
+/// `m` with entry `(i, j)` divided by `d[i]·d[j]`: [`unit_coordinate_scales`]' unit-free matrix.
+fn unit_free(m: &DMatrix<f64>, d: &[f64]) -> DMatrix<f64> {
+    DMatrix::from_fn(m.nrows(), m.ncols(), |i, j| m[(i, j)] / (d[i] * d[j]))
+}
 
 /// The free-block matrix `m` (ordered as `free_idx`) embedded into the full `n × n` packed
 /// space, FIX rows and columns left at zero.
@@ -636,14 +745,15 @@ fn cov_progress(label: &'static str, total: usize, verbose: bool) -> impl Fn() +
     }
 }
 
+/// The score cross-product `S` over `free_idx` and the number of subjects that score
+/// ([`score_cross_product_of`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble_score_cross_product(
     x_hat: &[f64], template: &ModelParameters, model: &CompiledModel, population: &Population,
     eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], bounds: &PackedBounds,
     options: &FitOptions, free_idx: &[usize],
     schedules: Option<&crate::estimation::mixture::ScheduleCache>,
-) -> Result<DMatrix<f64>, String> {
-    let n_free = free_idx.len();
+) -> Result<(DMatrix<f64>, usize), String> {
     let n_subj = population.subjects.len();
     let quadrature_options = options.agq_nodes().map(|_| FitOptions {
         inner_tol: options.effective_cov_inner_tol(model.uses_closed_form_ltbs_inner()),
@@ -732,19 +842,33 @@ pub(crate) fn assemble_score_cross_product(
         Ok(gi)
     });
 
-    let mut s = DMatrix::zeros(n_free, n_free);
-    for gi in scores {
-        let gi = gi?;
-        let gi_free = DVector::from_iterator(n_free, free_idx.iter().map(|&k| gi[k]));
-        s.ger(1.0, &gi_free, &gi_free, 1.0); // s += gi_free * gi_freeᵀ (full outer product)
-    }
+    let rows = scores.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let (s, n_scoring) = score_cross_product_of(&rows, free_idx);
     if s.iter().any(|v| !v.is_finite()) {
         return Err(
             "Covariance step failed: non-finite score cross-product. SE estimates not available."
                 .into(),
         );
     }
-    Ok(s)
+    Ok((s, n_scoring))
+}
+
+/// `S = Σᵢ gᵢgᵢᵀ` over the coordinates `free_idx` of the per-subject scores `rows`, and the
+/// number of subjects whose free score is not identically zero (#3092): the rank `S` can
+/// reach, which [`s_singular_msg`] judges the design by. A subject with no scored record, or
+/// one repelled at the point, contributes a zero row and so no rank.
+fn score_cross_product_of(rows: &[Vec<f64>], free_idx: &[usize]) -> (DMatrix<f64>, usize) {
+    let n_free = free_idx.len();
+    let mut s = DMatrix::zeros(n_free, n_free);
+    let mut n_scoring = 0;
+    for gi in rows {
+        let gi_free = DVector::from_iterator(n_free, free_idx.iter().map(|&k| gi[k]));
+        if gi_free.iter().any(|&v| v != 0.0) {
+            n_scoring += 1;
+        }
+        s.ger(1.0, &gi_free, &gi_free, 1.0); // s += gi_free * gi_freeᵀ (full outer product)
+    }
+    (s, n_scoring)
 }
 
 /// One subject's single-population score `dnllᵢ/dx` — the row `assemble_score_cross_product`
@@ -926,7 +1050,7 @@ const COV_STENCIL_ODE_MAX_STEPS_FACTOR: usize = 10;
 ///
 /// Keyed on the twin's *existence*, not on [`OdeToleranceFacts::from_route`]'s per-subject
 /// walk: the flip-flop reroute ([`crate::pk::effective_model_for_eval`]) is decided per
-/// `(θ, η)`, so a transit / inverse-Gaussian subject can reach its twin at a perturbed stencil
+/// `(θ, η)`, so an inverse-Gaussian subject can reach its twin at a perturbed stencil
 /// point only, which no per-subject prediction sees (#520 review). Arming the override on a
 /// model whose subjects never integrate changes no number; it costs a pool lease.
 fn cov_ode_override(
@@ -1436,6 +1560,31 @@ pub(super) struct FdStencil {
     pub(super) diag_nan: HashSet<usize>,
     /// Free indices appearing in a non-finite cross-partial stencil.
     pub(super) offdiag_nan: HashSet<usize>,
+    /// The step the entries were taken at: coordinate `i` moved by
+    /// `fd_step(eps, x̂ᵢ, floor[i])`. Under the #2406 gate `floor` is each coordinate's kept
+    /// floor, not the one it started from.
+    eps: f64,
+    floor: Vec<f64>,
+}
+
+impl FdStencil {
+    /// Whether the Hessian read the objective at `x`: `x̂` itself, or a point moving at most
+    /// two coordinates, each by exactly its step `±fd_step(eps, x̂ᵢ, floor[i])`, as
+    /// `eval_fd_point` writes it. A point at a floor the gate grew past, or of a halving pass
+    /// the step probe threw away, is not one, so a caller can report only what the result
+    /// used (#3097).
+    pub(super) fn reads(&self, x_hat: &[f64], x: &[f64]) -> bool {
+        let mut moved = 0;
+        x_hat.len() == x.len()
+            && x_hat.iter().zip(x).enumerate().all(|(i, (&c, &v))| {
+                if v == c {
+                    return true;
+                }
+                moved += 1;
+                let h = fd_step(self.eps, c, self.floor[i]);
+                moved <= 2 && (v == c + h || v == c + -h)
+            })
+    }
 }
 
 /// Reconverged-OFV second-difference Hessian: 3-point diagonal, 4-point off-diagonal, over
@@ -1558,7 +1707,7 @@ pub(super) fn fd_ofv_stencil<F: Fn(&[f64]) -> f64 + Sync>(
             offdiag_nan.insert(j);
         }
     }
-    Some(FdStencil { hess, diag_nan, offdiag_nan })
+    Some(FdStencil { hess, diag_nan, offdiag_nan, eps, floor: floor.to_vec() })
 }
 
 /// The FD-of-OFV Hessian as the covariance step builds it: [`select_fd_step`] sizes the step,
@@ -1570,6 +1719,7 @@ pub(super) fn fd_ofv_stencil<F: Fn(&[f64]) -> f64 + Sync>(
 /// but the last is still thrown away, since its points are at a step the stencil does not use.
 ///
 /// Returns `None` when the step was cancelled, in the probe or the stencil.
+#[cfg(test)]
 pub(super) fn fd_ofv_hessian<F: Fn(&[f64]) -> f64 + Sync>(
     n: usize, x_hat: &[f64], free_idx: &[usize], floor: &[f64], initial_eps: f64, f0: f64, ofv: &F,
     options: &FitOptions,
@@ -2329,12 +2479,17 @@ fn covariance_step(
         let Some(s_free) = score_cross_product() else {
             return Some(CovarianceStepResult::Unusable(COV_CANCELLED_MSG.to_string()));
         };
-        let s_free = match s_free {
+        let (s_free, n_scoring) = match s_free {
             Ok(s) => s,
             Err(reason) => return Some(CovarianceStepResult::Unusable(reason)),
         };
         let Some(cov_free) = invert_cross_product(&s_free, &unit_coords) else {
-            return Some(CovarianceStepResult::Unusable(S_SINGULAR_MSG.to_string()));
+            return Some(CovarianceStepResult::Unusable(s_singular_msg(
+                &s_free,
+                &unit_coords,
+                &free_coordinate_names(template, &free_idx),
+                n_scoring,
+            )));
         };
         // #2797: `S⁻¹` conditional on the coordinates collapsed on the guard, once `S` itself
         // inverted cleanly — the verdict this estimator has instead of `R`'s.
@@ -2780,8 +2935,9 @@ fn covariance_step(
     // Only the #1781 route scores an estimate on another method's objective. Shared by both
     // non-stationary messages, the floored-R one and the #2541 gradient one.
     let quadrature_nodes = (fit_method != options.method).then(|| options.agq_nodes()).flatten();
-    // Only built on the fallback, where both failure arms below need it.
-    let non_stationary = |s_unavailable: Option<&str>| {
+    // Only built on the fallback, where both failure arms below need it. `n_subjects` is the
+    // design's count: the scoring subjects once `S` is assembled (#3092), else those listed.
+    let non_stationary = |s_unavailable: Option<&str>, s_causes: &[String], n_subjects: usize| {
         format_non_stationary_warning(&NonStationaryFacts {
             method: fit_method,
             objective: cov_objective_method(options),
@@ -2789,8 +2945,9 @@ fn covariance_step(
             min_eigenvalue: inv.min_eigenvalue,
             max_eigenvalue: inv.max_eigenvalue,
             s_unavailable,
+            s_causes,
             quadrature_nodes,
-            n_subjects: population.subjects.len(),
+            n_subjects,
             n_free: free_idx.len(),
             sir_interaction: options.interaction,
             sir_armed: sir_fallback_armed,
@@ -2832,11 +2989,11 @@ fn covariance_step(
                 }
             },
         };
-        let s_free = match s_free {
+        let (s_free, n_scoring) = match s_free {
             Ok(s) => s,
             Err(reason) if fallback_to_s => {
                 return Some(CovarianceStepResult::FailedNonPd {
-                    reason: non_stationary(Some(&reason)),
+                    reason: non_stationary(Some(&reason), &[], population.subjects.len()),
                     fallback_proposal: build_non_pd_fallback_proposal(
                         &hess_free_sym,
                         &free_idx,
@@ -2855,8 +3012,15 @@ fn covariance_step(
                     fallback_to_s,
                     "only `CrossProduct` fails to combine, and a requested `s` returned before `R`"
                 );
+                // #3093: the parameters `covariance_method = s` would name for this `S`.
+                let (causes, _) = s_parameter_causes(
+                    &s_free,
+                    &unit_coords,
+                    &free_coordinate_names(template, &free_idx),
+                    n_scoring,
+                );
                 return Some(CovarianceStepResult::FailedNonPd {
-                    reason: non_stationary(Some(S_RANK_DEFICIENT_REASON)),
+                    reason: non_stationary(Some("S is singular"), &causes, n_scoring),
                     fallback_proposal: build_non_pd_fallback_proposal(
                         &hess_free_sym,
                         &free_idx,
@@ -2919,7 +3083,7 @@ fn covariance_step(
     // matrix this step no longer returns — is skipped by the same `estimator` gate, and this
     // one says what happened instead.
     if fallback_to_s {
-        let msg = non_stationary(None);
+        let msg = non_stationary(None, &[], population.subjects.len());
         if options.verbose {
             eprintln!("  {}", msg);
         }
@@ -2943,35 +3107,43 @@ fn covariance_step(
     let minimum_test = tests_minimum_stationarity(fit_method, inv.n_clipped);
     let mut newton_decrement_read = None;
     let mut non_stationary_optimum = false;
-    if (tests_stationarity_by_gradient(fit_method, fallback_to_s) || minimum_test)
-        && !crate::cancel::is_cancelled(&options.cancel)
-    {
-        let (ehs, hms, kaps) = if is_mixture {
-            (eta_hats, h_matrices, kappas)
-        } else {
-            (&base_eta_hats[..], &base_h_matrices[..], &base_kappas[..])
-        };
-        if options.verbose {
-            // Before a possible `2·n_free` objective evaluations, as the post-fit reporting
-            // gradient announces its own (#2541 review r1 §6).
-            eprintln!(
+    let tests_stationarity = (tests_stationarity_by_gradient(fit_method, fallback_to_s)
+        || minimum_test)
+        && !crate::cancel::is_cancelled(&options.cancel);
+    // A cancel that lands *during* the gradient leaves its remaining probes missing, so their
+    // coordinates come back 0 (#2776): no reading is taken on that, as none is taken when the
+    // flag is already set above.
+    let stationarity_gradient = tests_stationarity
+        .then(|| {
+            let (ehs, hms, kaps) = if is_mixture {
+                (eta_hats, h_matrices, kappas)
+            } else {
+                (&base_eta_hats[..], &base_h_matrices[..], &base_kappas[..])
+            };
+            if options.verbose {
+                // Before a possible `2·n_free` objective evaluations, as the post-fit reporting
+                // gradient announces its own (#2541 review r1 §6).
+                eprintln!(
                 "  [covariance] gradient at the {} estimate, to test stationarity ({n_free} free \
                  coordinates; exact where the outer gradient is, else finite differences)",
                 fit_method.label()
             );
-        }
-        let g = crate::estimation::outer_optimizer::cov_objective_gradient(
-            x_hat,
-            template,
-            model,
-            population,
-            ehs,
-            hms,
-            kaps,
-            &bounds,
-            options,
-            nn_reg.as_ref(),
-        );
+            }
+            crate::estimation::outer_optimizer::cov_objective_gradient(
+                x_hat,
+                template,
+                model,
+                population,
+                ehs,
+                hms,
+                kaps,
+                &bounds,
+                options,
+                nn_reg.as_ref(),
+            )
+        })
+        .filter(|_| !crate::cancel::is_cancelled(&options.cancel));
+    if let Some(g) = stationarity_gradient {
         let g_free = DVector::from_iterator(n_free, free_idx.iter().map(|&i| g[i]));
         if minimum_test {
             let pick = |v: &[f64]| free_idx.iter().map(|&i| v[i]).collect::<Vec<_>>();
@@ -3346,7 +3518,7 @@ pub(crate) fn invert_psd_with_floor(sym: &DMatrix<f64>) -> Option<RegularizedInv
         return None;
     }
 
-    let floor = (max_eig * 1e-10).max(1e-12);
+    let floor = psd_floor(max_eig);
     let mut min_eig = f64::INFINITY;
     let mut n_clipped = 0;
     let mut inv_lambdas = DVector::zeros(n);
@@ -3476,13 +3648,7 @@ pub(crate) fn invert_psd_with_floor_unit_free(
     let Some(d) = unit_coordinate_scales(sym, units) else {
         return invert_psd_with_floor(sym);
     };
-    let mut c = sym.clone();
-    for i in 0..n {
-        for j in 0..n {
-            c[(i, j)] /= d[i] * d[j];
-        }
-    }
-    let mut inv = invert_psd_with_floor(&c)?;
+    let mut inv = invert_psd_with_floor(&unit_free(sym, &d))?;
     for i in 0..n {
         for j in 0..n {
             let s = d[i] * d[j];
@@ -6075,7 +6241,7 @@ mod tests {
         let super::PackedStart { bounds, fixed, .. } = super::pack_with_bounds(&p);
         let free_idx: Vec<usize> = (0..x.len()).filter(|&i| !fixed[i]).collect();
         assert_eq!(free_idx.len(), 1, "fixture: ω² alone is free");
-        let s = super::assemble_score_cross_product(
+        let (s, _) = super::assemble_score_cross_product(
             &x, &p, &model, &pop, &etas, &kappas, &bounds, &opts, &free_idx, None,
         )
         .expect("S");
@@ -6594,6 +6760,79 @@ mod tests {
         assert_ne!(at_grown.hess[(0, 1)], ungated.hess[(0, 1)], "fixture: the pair reads its step");
     }
 
+    /// #3097: the stalled fixture above settles coordinate 0 at floor ×100, so of the τ points
+    /// on its axis the step probe's at the starting floor and the gate's at ×10 are discarded
+    /// and the ×100 pair is kept. `reads` names exactly the kept ones — the centre, both axes at
+    /// their kept steps, the four pair points — and so does the τ/100 twin's log. Dies when
+    /// `reads` (or the stencil's `floor`) keeps the starting floor, or drops the step check.
+    #[test]
+    fn the_hessian_stencil_reads_only_the_kept_floors() {
+        use super::{fd_ofv_hessian_gated, fd_step};
+        use crate::estimation::fd_resolution::STEP_GROWTH;
+        use std::sync::Mutex;
+
+        let opts = crate::types::FitOptions::default();
+        let x_hat = [0.0077f64, 7.7];
+        let s = 1e-5;
+        let (loose, tight) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+        let stalled = |x: &[f64]| {
+            loose.lock().unwrap().push(x.to_vec());
+            gate_fixture(x) - (x[0] - x_hat[0]).powi(2).min(s * s)
+        };
+        let twin = |x: &[f64]| {
+            tight.lock().unwrap().push(x.to_vec());
+            Some(gate_fixture(x))
+        };
+        let (eps, floor) = (1e-2, [0.0077, 1.0]);
+        let f0 = gate_fixture(&x_hat);
+        let st =
+            fd_ofv_hessian_gated(2, &x_hat, &[0, 1], &floor, eps, f0, &stalled, Some(&twin), &opts)
+                .unwrap();
+
+        let step = |fl: f64| fd_step(eps, x_hat[0], fl);
+        let (h0, h1) = (step(floor[0] * STEP_GROWTH * STEP_GROWTH), fd_step(eps, x_hat[1], 1.0));
+        let at = |d0: f64, d1: f64| vec![x_hat[0] + d0, x_hat[1] + d1];
+        let mut kept = vec![x_hat.to_vec(), at(h0, 0.0), at(-h0, 0.0), at(0.0, h1), at(0.0, -h1)];
+        for (a, b) in [(1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), (-1.0, 1.0)] {
+            kept.push(at(a * h0, b * h1));
+        }
+        for x in &kept {
+            assert!(st.reads(&x_hat, x), "kept point {x:?} not read");
+        }
+        let discarded: Vec<Vec<f64>> = [floor[0], floor[0] * STEP_GROWTH]
+            .iter()
+            .flat_map(|&fl| [at(step(fl), 0.0), at(-step(fl), 0.0)])
+            .collect();
+        for x in &discarded {
+            assert!(!st.reads(&x_hat, x), "discarded point {x:?} read");
+        }
+        // A step the stencil never took.
+        assert!(!st.reads(&x_hat, &at(h0 * 0.5, 0.0)));
+
+        // Against the stencil's own evaluations: every logged point is one of the two sets.
+        let loose = loose.into_inner().unwrap();
+        for x in &loose {
+            assert!(kept.contains(x) || discarded.contains(x), "unexpected τ point {x:?}");
+            assert_eq!(st.reads(&x_hat, x), kept.contains(x), "{x:?}");
+        }
+        assert!(
+            discarded.iter().all(|x| loose.contains(x)),
+            "fixture: the discarded floors were evaluated"
+        );
+        // The premise `StencilFallbacks` pools pair subjects on (profile.rs): every point the
+        // stencil solves that moves two coordinates is read, the gate's growth included.
+        let pairs: Vec<_> = loose
+            .iter()
+            .filter(|x| x.iter().zip(&x_hat).filter(|(a, b)| a != b).count() == 2)
+            .collect();
+        assert_eq!(pairs.len(), 4, "fixture: the pair points were evaluated");
+        assert!(pairs.iter().all(|x| st.reads(&x_hat, x)), "{pairs:?}");
+        let tight = tight.into_inner().unwrap();
+        let tight_read = tight.iter().filter(|x| st.reads(&x_hat, x)).count();
+        assert_eq!(tight_read, 3, "the twin's centre and its kept pair: {tight:?}");
+        assert!(tight.len() > tight_read, "fixture: the twin ran at a discarded floor");
+    }
+
     /// #1935: `map_subjects` with `parallel = true` really re-solves subjects concurrently,
     /// and with `false` really does not — both sides of the flag in one test, so a branch
     /// stuck on either arm fails it. Combined with the production test that reads the log
@@ -6803,6 +7042,7 @@ mod tests {
                     &x, p, &model, &pop, &etas, &kappas, &bounds, &opts, &free, None,
                 )
                 .expect("the S matrix")
+                .0
             })
             .1
         });
@@ -6820,3 +7060,7 @@ mod tests {
         assert_starts_at_modes("S-matrix FD score", &rec, |_| true, &pop, &etas, &kappas);
     }
 }
+
+#[cfg(test)]
+#[path = "covariance_multidose_fd_tests.rs"]
+mod multidose_fd_tests;

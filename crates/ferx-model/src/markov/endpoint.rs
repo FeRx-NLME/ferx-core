@@ -6,8 +6,9 @@
 //!
 //! - **build the generator** `Q(θ, η, cov)` from the endpoint's
 //!   [`GeneratorFn`] (the `[markov_model] transition`
-//!   intensities, diagonal filled row-sum-zero), once per subject
-//!   (time-homogeneous — a drug-driven `Q(t)` is Phase 6);
+//!   intensities, diagonal filled row-sum-zero): once per subject for a
+//!   time-homogeneous generator; a drug-driven one is evaluated at the ODE
+//!   states along each gap (`ctmm_endpoint_nll_inhomogeneous`);
 //! - **collect the observations** — map each subject
 //!   [`ObsRecord::DiscreteState`] row on the endpoint's CMT to a
 //!   [`StateObs`], translating its raw DV code to the 0-based generator index via
@@ -314,17 +315,13 @@ pub fn ctmm_endpoint_nll_inhomogeneous(
         return SUBJECT_SENTINEL_NLL;
     };
 
-    // PK/PD disposition snapshot at (θ, η) — the ODE solve integrates under it, and
-    // `init()` reads it (baseline covariate snapshot). A time-varying covariate on the
-    // generator is rejected at fit setup, and so is one on a parameter this solve feeds
-    // into the generator's states (CL, V, …; #1854) — both in
-    // `api::check_survival_tv_covariates`. Every dose-record quantity — absorption kernel,
-    // pathway fraction, route lag, zero-order `dur`, compartment lag, `F`, `D{n}`/`R{n}`,
-    // the SS run-in — is read at its own dose record instead (#1575), always, as the
-    // ODE hazard reads it (`survival::ode_cumhaz_hazard`).
-    let pk = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
-    let mut pk_at_dose = Vec::new();
-    crate::pk::compute_dose_pk_params_into(model, subject, theta, eta, &mut pk_at_dose);
+    // The state pass reads `$PK` as the ODE hazard's does (`survival::EndpointStatePk`):
+    // every dose-record quantity at its dose record (#1575), the disposition and `init()`
+    // per record (#1920), so the dual walk this shares a solve with reads the same states. A
+    // time-varying covariate on the generator is rejected at fit setup, and so is one on a
+    // parameter this solve feeds into the generator's states (CL, V, …; #1854) — both in
+    // `api::check_survival_tv_covariates`.
+    let pk = crate::survival::EndpointStatePk::new(model, subject, theta, eta);
 
     // One sub-grid per gap: `n_sub + 1` uniform nodes spanning [t_m, t_{m+1}] (gap m
     // occupies a contiguous block, so gaps sharing a boundary time keep independent
@@ -338,13 +335,7 @@ pub fn ctmm_endpoint_nll_inhomogeneous(
             grid.push(t0 + (t1 - t0) * (i as f64) / (n_sub as f64));
         }
     }
-    let states = crate::ode::predictions::ode_dense_solve_states_reading(
-        ode,
-        &pk.values,
-        crate::ode::predictions::DoseReads::PerDose(&pk_at_dose),
-        subject,
-        &grid,
-    );
+    let states = pk.solve_states(ode, subject, &grid);
     debug_assert_eq!(states.len(), grid.len());
 
     let cov = &subject.covariates;

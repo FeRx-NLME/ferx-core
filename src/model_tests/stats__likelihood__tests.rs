@@ -1,3 +1,4 @@
+use crate::stats::likelihood::*;
 #[allow(unused_imports)]
 use ferx_model::internal::*;
 // --- the imports of the original parent module (relocated test, #3041) ---
@@ -9,8 +10,6 @@ use ferx_model::stats::special::log_normal_cdf;
 use ferx_model::types::*;
 use nalgebra::DMatrix;
 use nalgebra::DVector;
-
-use ferx_model::stats::likelihood::*;
 
 /// The IOV marginal scores non-Gaussian records: with κ on a parameter no record reads
 /// (κ̂ = 0) it equals the NONMEM-anchored non-IOV marginal, for TTE and binary, under
@@ -280,7 +279,7 @@ fn m3_logcdf_uses_upper_tail_for_negative_cens() {
     assert!((upper - log_normal_cdf(1.0)).abs() < 1e-12);
     assert!((lower - log_normal_cdf(1.0)).abs() < 1e-12);
 
-    // NONMEM 7.5.1 anchor in tests/nonmem/right_censored_m3.{ctl,csv,lst}:
+    // NONMEM 7.5.1 anchor in tests/nonmem/right_censored_m3.{ctl,csv,nm.json}:
     // two identical CENS=-1 rows with z=(12-10)/2=1 give OFV
     // 0.69101514210943182. ferx uses the A&S CDF approximation, so compare
     // within a numerical tolerance rather than bit-for-bit.
@@ -662,7 +661,8 @@ fn test_iov_group_informed_reads_reset_rows() {
 }
 
 /// #1153 review r1 #1: `iov_group_informed_for` lets a reset inform its group only on an
-/// ODE model with an `init(...)`. A closed-form model's reset reads no parameters and an
+/// ODE model with an `init(...)`. A closed-form model's reset reads no κ (its
+/// `[initial_conditions]` re-seed is the BSV-only `t = 0` amount, #3140) and an
 /// init-free ODE model's reset zeros the state, so κ of a reset-only occasion moves no
 /// prediction there and must stay out of the κ shrinkage.
 #[test]
@@ -905,14 +905,14 @@ fn no_bare_sentinel_literal_in_guard_files() {
                 && !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
         })
     }
-    const DEFINITION: &str = "pub const SUBJECT_SENTINEL_NLL: f64 = 1e20;";
+    const DEFINITION: &str = "pub(crate) const SUBJECT_SENTINEL_NLL: f64 = 1e20;";
     // The 1-based lines of `src` whose production code holds the literal, and
     // whether `src` holds the definition.
     fn bare_lines(src: &str) -> (Vec<usize>, bool) {
         let (mut lines, mut saw_definition, mut in_test_mod) = (Vec::new(), false, false);
         for (i, line) in src.lines().enumerate() {
             // rustfmt puts a top-level item's opening and closing at column 0.
-            if line.starts_with("mod tests") || line.starts_with("pub mod tests") {
+            if line.starts_with("mod tests") || line.starts_with("pub(crate) mod tests") {
                 in_test_mod = true;
             }
             if in_test_mod {
@@ -952,30 +952,22 @@ fn no_bare_sentinel_literal_in_guard_files() {
     .join("\n");
     assert_eq!(bare_lines(&fixture), (vec![2, 9], false));
 
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    // The allowlisted population objectives are all ferx-core's; the guard files (and the
-    // constant's definition) are mostly in ferx-model since #3041. Scan both crates.
-    let root = manifest.join("src");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    files.sort();
     let mut hits = Vec::new();
     let mut saw_definition = false;
-    for (prefix, dir) in
-        [("src", root.clone()), ("crates/ferx-model/src", manifest.join("crates/ferx-model/src"))]
-    {
-        let mut files = Vec::new();
-        walk(&dir, &mut files);
-        files.sort();
-        for path in &files {
-            let rel = path.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/");
-            let is_test_file = rel.ends_with("_tests.rs") || rel.contains("/tests/");
-            let allowlisted = prefix == "src" && POPULATION_OBJECTIVE_FILES.contains(&rel.as_str());
-            if is_test_file || allowlisted {
-                continue;
-            }
-            let src = std::fs::read_to_string(path).expect("read source");
-            let (lines, defines) = bare_lines(&src);
-            saw_definition |= defines;
-            hits.extend(lines.into_iter().map(|n| format!("{prefix}/{rel}:{n}")));
+    for path in &files {
+        let rel = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        let is_test_file = rel.ends_with("_tests.rs") || rel.contains("/tests/");
+        if is_test_file || POPULATION_OBJECTIVE_FILES.contains(&rel.as_str()) {
+            continue;
         }
+        let src = std::fs::read_to_string(path).expect("read source");
+        let (lines, defines) = bare_lines(&src);
+        saw_definition |= defines;
+        hits.extend(lines.into_iter().map(|n| format!("src/{rel}:{n}")));
     }
     assert!(
         hits.is_empty(),

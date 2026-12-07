@@ -53,6 +53,7 @@ pub fn ferx_model::diagnostics::EngineError::context(&self) -> core::option::Opt
 pub fn ferx_model::diagnostics::EngineError::diagnostic(&self) -> core::option::Option<&ferx_model::diagnostics::Diagnostic>
 pub fn ferx_model::diagnostics::EngineError::message(&self) -> &str
 pub fn ferx_model::diagnostics::EngineError::suggestion(&self) -> core::option::Option<&str>
+pub fn ferx_model::diagnostics::EngineError::warnings(&self) -> &[alloc::string::String]
 impl core::error::Error for ferx_model::diagnostics::EngineError
 impl core::fmt::Display for ferx_model::diagnostics::EngineError
 pub fn ferx_model::diagnostics::EngineError::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -246,14 +247,34 @@ pub fn ferx_model::environment::detect() -> ferx_model::environment::Environment
 pub const ferx_model::estimation::gauss_hermite::MAX_AGQ_NODES: usize
 pub fn ferx_model::estimation::gauss_hermite::analytic_score_supported(model: &ferx_model::types::CompiledModel) -> bool
 pub fn ferx_model::estimation::gauss_hermite::analytic_score_supported_model(model: &ferx_model::types::CompiledModel) -> bool
+pub enum ferx_model::estimation::parameterization::PackedBlock
+pub ferx_model::estimation::parameterization::PackedBlock::Kappa
+pub ferx_model::estimation::parameterization::PackedBlock::Mixture
+pub ferx_model::estimation::parameterization::PackedBlock::Omega
+pub ferx_model::estimation::parameterization::PackedBlock::Sigma
+pub ferx_model::estimation::parameterization::PackedBlock::SigmaOffdiag
+pub ferx_model::estimation::parameterization::PackedBlock::Theta
+pub enum ferx_model::estimation::parameterization::PackingKind
+pub ferx_model::estimation::parameterization::PackingKind::CholOffdiag
+pub ferx_model::estimation::parameterization::PackingKind::FisherZ
+pub ferx_model::estimation::parameterization::PackingKind::Identity
+pub ferx_model::estimation::parameterization::PackingKind::Log
+pub ferx_model::estimation::parameterization::PackingKind::LogCholDiag
+impl ferx_model::estimation::parameterization::PackingKind
+pub fn ferx_model::estimation::parameterization::PackingKind::unpack(self, x: f64) -> f64
 pub struct ferx_model::estimation::parameterization::PackedBounds
 pub ferx_model::estimation::parameterization::PackedBounds::lower: alloc::vec::Vec<f64>
 pub ferx_model::estimation::parameterization::PackedBounds::upper: alloc::vec::Vec<f64>
+pub struct ferx_model::estimation::parameterization::PackedColumn
+pub ferx_model::estimation::parameterization::PackedColumn::block: ferx_model::estimation::parameterization::PackedBlock
+pub ferx_model::estimation::parameterization::PackedColumn::name: alloc::string::String
+pub ferx_model::estimation::parameterization::PackedColumn::packing: ferx_model::estimation::parameterization::PackingKind
 pub fn ferx_model::estimation::parameterization::apply_scale(x: &[f64], scale: &[f64]) -> alloc::vec::Vec<f64>
 pub fn ferx_model::estimation::parameterization::clamp_to_bounds(x: &mut [f64], bounds: &ferx_model::estimation::parameterization::PackedBounds)
 pub fn ferx_model::estimation::parameterization::compute_bounds(template: &ferx_model::types::ModelParameters) -> ferx_model::estimation::parameterization::PackedBounds
 pub fn ferx_model::estimation::parameterization::compute_mu_k(model: &ferx_model::types::CompiledModel, theta: &[f64], enabled: bool) -> alloc::vec::Vec<f64>
 pub fn ferx_model::estimation::parameterization::compute_scale(x: &[f64]) -> alloc::vec::Vec<f64>
+pub fn ferx_model::estimation::parameterization::coordinate_columns(params: &ferx_model::types::ModelParameters) -> alloc::vec::Vec<ferx_model::estimation::parameterization::PackedColumn>
 pub fn ferx_model::estimation::parameterization::coordinate_names(params: &ferx_model::types::ModelParameters) -> alloc::vec::Vec<alloc::string::String>
 pub fn ferx_model::estimation::parameterization::coordinate_values(params: &ferx_model::types::ModelParameters) -> alloc::vec::Vec<f64>
 pub fn ferx_model::estimation::parameterization::coordinate_values_raw(theta: &[f64], omega_mat: &nalgebra::base::alias::DMatrix<f64>, omega_diagonal: bool, sigma: &[f64], iov: core::option::Option<(&nalgebra::base::alias::DMatrix<f64>, bool)>) -> alloc::vec::Vec<f64>
@@ -268,6 +289,7 @@ pub fn ferx_model::estimation::parameterization::unpack_params(v: &[f64], templa
 pub struct ferx_model::estimation::population_check::ScoringSettings
 pub ferx_model::estimation::population_check::ScoringSettings::ebe_warm_start: bool
 pub ferx_model::estimation::population_check::ScoringSettings::gradient_method: ferx_model::types::GradientMethod
+pub ferx_model::estimation::population_check::ScoringSettings::inner_kick: bool
 pub ferx_model::estimation::population_check::ScoringSettings::inner_maxiter: usize
 pub ferx_model::estimation::population_check::ScoringSettings::inner_optimizer: ferx_model::types::InnerOptimizer
 pub ferx_model::estimation::population_check::ScoringSettings::inner_restarts: usize
@@ -388,6 +410,23 @@ pub struct ferx_model::io::output::OmegaRowsOptions
 pub ferx_model::io::output::OmegaRowsOptions::init_as_sd: bool
 pub ferx_model::io::output::OmegaRowsOptions::type_tag: bool
 pub ferx_model::io::output::OmegaRowsOptions::typical_value_spread: bool
+pub struct ferx_model::io::output::SigmaRow<'a>
+pub ferx_model::io::output::SigmaRow::fixed: bool
+pub ferx_model::io::output::SigmaRow::init_as_sd: bool
+pub ferx_model::io::output::SigmaRow::log_scale: bool
+pub ferx_model::io::output::SigmaRow::magnitude: bool
+pub ferx_model::io::output::SigmaRow::name: &'a str
+pub ferx_model::io::output::SigmaRow::se: core::option::Option<f64>
+pub ferx_model::io::output::SigmaRow::sigma_type: core::option::Option<ferx_model::types::SigmaType>
+pub ferx_model::io::output::SigmaRow::value: f64
+pub struct ferx_model::io::output::SigmaRowsOptions
+pub ferx_model::io::output::SigmaRowsOptions::additive_sd: bool
+pub ferx_model::io::output::SigmaRowsOptions::init_as_sd: bool
+pub ferx_model::io::output::SigmaRowsOptions::name_width: usize
+pub ferx_model::io::output::SigmaRowsOptions::type_tag: bool
+pub ferx_model::io::output::SigmaRowsOptions::variance: bool
+impl core::default::Default for ferx_model::io::output::SigmaRowsOptions
+pub fn ferx_model::io::output::SigmaRowsOptions::default() -> Self
 pub const ferx_model::io::output::THETA_BLOCK_COMPACT_MIN: usize
 pub const ferx_model::io::output::TTE_RESIDUAL_COLUMNS: [&str; 4]
 pub fn ferx_model::io::output::block_summary(values: &[f64]) -> (f64, f64, f64)
@@ -395,6 +434,7 @@ pub fn ferx_model::io::output::compact_theta_blocks(names: &[alloc::string::Stri
 pub fn ferx_model::io::output::format_comparison(runs: &[(alloc::string::String, &ferx_model::types::FitResult)]) -> alloc::string::String
 pub fn ferx_model::io::output::format_kappa_rows_from(input: &ferx_model::io::output::KappaRowsInput<'_>, opts: ferx_model::io::output::KappaRowsOptions) -> alloc::string::String
 pub fn ferx_model::io::output::format_omega_rows_from(input: &ferx_model::io::output::OmegaRowsInput<'_>, opts: ferx_model::io::output::OmegaRowsOptions) -> alloc::string::String
+pub fn ferx_model::io::output::format_sigma_row(row: &ferx_model::io::output::SigmaRow<'_>, opts: ferx_model::io::output::SigmaRowsOptions) -> alloc::string::String
 pub fn ferx_model::io::output::format_summary(result: &ferx_model::types::FitResult) -> alloc::string::String
 pub fn ferx_model::io::output::offdiag_corrs<'a>(m: &nalgebra::base::alias::DMatrix<f64>, param_corr: core::option::Option<&nalgebra::base::alias::DMatrix<f64>>, names: &'a [alloc::string::String], default_name: &'a str) -> alloc::vec::Vec<ferx_model::io::output::OffDiagCorr<'a>>
 pub fn ferx_model::io::output::parameter_table(result: &ferx_model::types::FitResult) -> alloc::string::String
@@ -940,23 +980,33 @@ pub struct ferx_model::pk::analytical_absorption::IgAbsorption<T: ferx_model::se
 pub ferx_model::pk::analytical_absorption::IgAbsorption::lambda: T
 pub ferx_model::pk::analytical_absorption::IgAbsorption::mat: T
 impl<T: ferx_model::sens::num::PkNum> ferx_model::pk::analytical_absorption::TiltedAbsorption<T> for ferx_model::pk::analytical_absorption::IgAbsorption<T>
+pub fn ferx_model::pk::analytical_absorption::IgAbsorption<T>::convolved_weighted(&self, t: T, k: T, w: T) -> T
 pub fn ferx_model::pk::analytical_absorption::IgAbsorption<T>::mgf(&self, k: T) -> T
 pub fn ferx_model::pk::analytical_absorption::IgAbsorption<T>::tilted_cdf(&self, t: T, k: T) -> T
+pub fn ferx_model::pk::analytical_absorption::IgAbsorption<T>::windowed(&self, t0: T, t1: T, k: T) -> T
 pub struct ferx_model::pk::analytical_absorption::TransitAbsorption<T: ferx_model::sens::num::PkNum>
 pub ferx_model::pk::analytical_absorption::TransitAbsorption::mtt: T
 pub ferx_model::pk::analytical_absorption::TransitAbsorption::n: T
 impl<T: ferx_model::sens::num::PkNum> ferx_model::pk::analytical_absorption::TiltedAbsorption<T> for ferx_model::pk::analytical_absorption::TransitAbsorption<T>
+pub fn ferx_model::pk::analytical_absorption::TransitAbsorption<T>::convolved_weighted(&self, t: T, k: T, w: T) -> T
 pub fn ferx_model::pk::analytical_absorption::TransitAbsorption<T>::mgf(&self, k: T) -> T
 pub fn ferx_model::pk::analytical_absorption::TransitAbsorption<T>::tilted_cdf(&self, t: T, k: T) -> T
+pub fn ferx_model::pk::analytical_absorption::TransitAbsorption<T>::windowed(&self, t0: T, t1: T, k: T) -> T
 pub trait ferx_model::pk::analytical_absorption::TiltedAbsorption<T: ferx_model::sens::num::PkNum>
+pub fn ferx_model::pk::analytical_absorption::TiltedAbsorption::convolved_weighted(&self, t: T, k: T, w: T) -> T
 pub fn ferx_model::pk::analytical_absorption::TiltedAbsorption::mgf(&self, k: T) -> T
 pub fn ferx_model::pk::analytical_absorption::TiltedAbsorption::tilted_cdf(&self, t: T, k: T) -> T
+pub fn ferx_model::pk::analytical_absorption::TiltedAbsorption::windowed(&self, t0: T, t1: T, k: T) -> T
 impl<T: ferx_model::sens::num::PkNum> ferx_model::pk::analytical_absorption::TiltedAbsorption<T> for ferx_model::pk::analytical_absorption::IgAbsorption<T>
+pub fn ferx_model::pk::analytical_absorption::IgAbsorption<T>::convolved_weighted(&self, t: T, k: T, w: T) -> T
 pub fn ferx_model::pk::analytical_absorption::IgAbsorption<T>::mgf(&self, k: T) -> T
 pub fn ferx_model::pk::analytical_absorption::IgAbsorption<T>::tilted_cdf(&self, t: T, k: T) -> T
+pub fn ferx_model::pk::analytical_absorption::IgAbsorption<T>::windowed(&self, t0: T, t1: T, k: T) -> T
 impl<T: ferx_model::sens::num::PkNum> ferx_model::pk::analytical_absorption::TiltedAbsorption<T> for ferx_model::pk::analytical_absorption::TransitAbsorption<T>
+pub fn ferx_model::pk::analytical_absorption::TransitAbsorption<T>::convolved_weighted(&self, t: T, k: T, w: T) -> T
 pub fn ferx_model::pk::analytical_absorption::TransitAbsorption<T>::mgf(&self, k: T) -> T
 pub fn ferx_model::pk::analytical_absorption::TransitAbsorption<T>::tilted_cdf(&self, t: T, k: T) -> T
+pub fn ferx_model::pk::analytical_absorption::TransitAbsorption<T>::windowed(&self, t0: T, t1: T, k: T) -> T
 pub fn ferx_model::pk::analytical_absorption::convolve_1cpt<T: ferx_model::sens::num::PkNum, A: ferx_model::pk::analytical_absorption::TiltedAbsorption<T>>(abs: &A, t: T, ke: T, f_dose_over_v: T) -> T
 pub fn ferx_model::pk::analytical_absorption::convolve_2cpt<T: ferx_model::sens::num::PkNum, A: ferx_model::pk::analytical_absorption::TiltedAbsorption<T>>(abs: &A, t: T, alpha: T, beta: T, k21: T, f_dose_over_v1: T) -> T
 pub enum ferx_model::pk::event_driven::EventKind
@@ -1087,6 +1137,16 @@ pub fn ferx_model::pk::two_cpt_oral_ss(dose: &ferx_model::types::DoseEvent, t: f
 pub fn ferx_model::pk::two_cpt_predict(dose: &ferx_model::types::DoseEvent, t: f64, cl: f64, v1: f64, q: f64, v2: f64, ka: core::option::Option<f64>, f_bio: core::option::Option<f64>) -> f64
 pub fn ferx_model::pk::two_cpt_transit_f(dose: &ferx_model::types::DoseEvent, t: f64, cl: f64, v1: f64, q: f64, v2: f64, n: f64, mtt: f64, f_bio: f64) -> f64
 pub fn ferx_model::pk::validate_per_cmt_scaling(model: &ferx_model::types::CompiledModel, subjects: &[ferx_model::types::Subject]) -> core::result::Result<(), alloc::string::String>
+pub enum ferx_model::propensity_match::MatchMethod
+pub ferx_model::propensity_match::MatchMethod::Nearest
+pub ferx_model::propensity_match::MatchMethod::Optimal
+pub ferx_model::propensity_match::MatchMethod::Rank
+impl ferx_model::propensity_match::MatchMethod
+pub const ferx_model::propensity_match::MatchMethod::ALL: [ferx_model::propensity_match::MatchMethod; 3]
+pub fn ferx_model::propensity_match::MatchMethod::label(self) -> &'static str
+impl core::str::traits::FromStr for ferx_model::propensity_match::MatchMethod
+pub type ferx_model::propensity_match::MatchMethod::Err = alloc::string::String
+pub fn ferx_model::propensity_match::MatchMethod::from_str(s: &str) -> core::result::Result<Self, alloc::string::String>
 pub struct ferx_model::sens::dual2::Dual2<const N: usize>
 pub ferx_model::sens::dual2::Dual2::grad: [f64; N]
 pub ferx_model::sens::dual2::Dual2::hess: [[f64; N]; N]
@@ -1170,6 +1230,7 @@ pub fn ferx_model::sens::dual2::Dual2<N>::same_bits_untaped(&self, other: &Self)
 pub fn ferx_model::sens::dual2::Dual2<N>::select_if(cc: ferx_model::sens::num::BranchCmp, x: Self, y: Self, a: Self, b: Self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::sin(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::sqrt(self) -> Self
+pub fn ferx_model::sens::dual2::Dual2<N>::transit_series(self, y: Self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::value_only(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::var(x: f64, dim: usize) -> Self
 pub enum ferx_model::sens::num::BranchCmp
@@ -1243,6 +1304,7 @@ pub fn ferx_model::sens::num::PkNum::same_bits_untaped(&self, _other: &Self) -> 
 pub fn ferx_model::sens::num::PkNum::select_if(cc: ferx_model::sens::num::BranchCmp, x: Self, y: Self, a: Self, b: Self) -> Self
 pub fn ferx_model::sens::num::PkNum::sin(self) -> Self
 pub fn ferx_model::sens::num::PkNum::sqrt(self) -> Self
+pub fn ferx_model::sens::num::PkNum::transit_series(self, y: Self) -> Self
 pub fn ferx_model::sens::num::PkNum::value_only(self) -> Self
 pub fn ferx_model::sens::num::PkNum::var(x: f64, dim: usize) -> Self
 impl ferx_model::sens::num::PkNum for f64
@@ -1284,6 +1346,7 @@ pub fn f64::same_bits_untaped(&self, other: &Self) -> core::option::Option<bool>
 pub fn f64::select_if(cc: ferx_model::sens::num::BranchCmp, x: Self, y: Self, a: Self, b: Self) -> Self
 pub fn f64::sin(self) -> Self
 pub fn f64::sqrt(self) -> Self
+pub fn f64::transit_series(self, y: Self) -> Self
 pub fn f64::value_only(self) -> Self
 pub fn f64::var(x: f64, _dim: usize) -> Self
 impl<const N: usize> ferx_model::sens::num::PkNum for ferx_model::sens::dual2::Dual2<N>
@@ -1325,6 +1388,7 @@ pub fn ferx_model::sens::dual2::Dual2<N>::same_bits_untaped(&self, other: &Self)
 pub fn ferx_model::sens::dual2::Dual2<N>::select_if(cc: ferx_model::sens::num::BranchCmp, x: Self, y: Self, a: Self, b: Self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::sin(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::sqrt(self) -> Self
+pub fn ferx_model::sens::dual2::Dual2<N>::transit_series(self, y: Self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::value_only(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::var(x: f64, dim: usize) -> Self
 pub fn ferx_model::sens::one_cpt::one_cpt_conc_g<T: ferx_model::sens::num::PkNum>(dose: &ferx_model::types::DoseEvent, t: T, cl: T, v: T, ka: T, f_bio: T, oral: bool) -> T
@@ -1515,6 +1579,7 @@ pub ferx_model::sim::adaptive::AdaptiveDosingSpec::start_interval: core::option:
 pub ferx_model::sim::adaptive::AdaptiveDosingSpec::target_window: core::option::Option<(f64, f64)>
 pub ferx_model::sim::adaptive::AdaptiveDosingSpec::with_assay_error: bool
 impl ferx_model::sim::adaptive::AdaptiveDosingSpec
+pub fn ferx_model::sim::adaptive::AdaptiveDosingSpec::fixed_reference(&self) -> Self
 pub fn ferx_model::sim::adaptive::AdaptiveDosingSpec::validate(&self) -> core::result::Result<(), alloc::string::String>
 #[non_exhaustive] pub struct ferx_model::sim::adaptive::AdaptiveRule
 pub ferx_model::sim::adaptive::AdaptiveRule::action: ferx_model::sim::adaptive::AdaptiveAction
@@ -1538,6 +1603,7 @@ pub ferx_model::sim::adaptive::AdaptiveSubjectMetrics::n_holds: usize
 pub ferx_model::sim::adaptive::AdaptiveSubjectMetrics::n_increases: usize
 pub ferx_model::sim::adaptive::AdaptiveSubjectMetrics::n_not_due: usize
 pub ferx_model::sim::adaptive::AdaptiveSubjectMetrics::pct_readings_in_window: core::option::Option<f64>
+pub ferx_model::sim::adaptive::AdaptiveSubjectMetrics::rep: usize
 pub ferx_model::sim::adaptive::AdaptiveSubjectMetrics::signal_max: core::option::Option<f64>
 pub ferx_model::sim::adaptive::AdaptiveSubjectMetrics::signal_mean: core::option::Option<f64>
 pub ferx_model::sim::adaptive::AdaptiveSubjectMetrics::signal_min: core::option::Option<f64>
@@ -1560,10 +1626,11 @@ pub ferx_model::sim::adaptive::DecisionLogEntry::draw: usize
 pub ferx_model::sim::adaptive::DecisionLogEntry::interval: core::option::Option<f64>
 pub ferx_model::sim::adaptive::DecisionLogEntry::observed_signals: alloc::vec::Vec<ferx_model::sim::adaptive::ObservedSignal>
 pub ferx_model::sim::adaptive::DecisionLogEntry::outcome: ferx_model::sim::adaptive::DecisionOutcome
+pub ferx_model::sim::adaptive::DecisionLogEntry::rep: usize
 pub ferx_model::sim::adaptive::DecisionLogEntry::sim: usize
 pub ferx_model::sim::adaptive::DecisionLogEntry::subject: alloc::string::String
 pub ferx_model::sim::adaptive::DecisionLogEntry::time: f64
-pub struct ferx_model::sim::adaptive::DoseLedgerEntry
+#[non_exhaustive] pub struct ferx_model::sim::adaptive::DoseLedgerEntry
 pub ferx_model::sim::adaptive::DoseLedgerEntry::amt: f64
 pub ferx_model::sim::adaptive::DoseLedgerEntry::cmt: usize
 pub ferx_model::sim::adaptive::DoseLedgerEntry::decision_idx: usize
@@ -1574,6 +1641,7 @@ pub ferx_model::sim::adaptive::DoseLedgerEntry::observed_signals: alloc::vec::Ve
 pub ferx_model::sim::adaptive::DoseLedgerEntry::post_state: core::option::Option<alloc::vec::Vec<f64>>
 pub ferx_model::sim::adaptive::DoseLedgerEntry::pre_state: core::option::Option<alloc::vec::Vec<f64>>
 pub ferx_model::sim::adaptive::DoseLedgerEntry::rate: f64
+pub ferx_model::sim::adaptive::DoseLedgerEntry::rep: usize
 pub ferx_model::sim::adaptive::DoseLedgerEntry::rule_fired: alloc::string::String
 pub ferx_model::sim::adaptive::DoseLedgerEntry::sim: usize
 pub ferx_model::sim::adaptive::DoseLedgerEntry::subject: alloc::string::String
@@ -1782,6 +1850,9 @@ pub enum ferx_model::types::AggFunction
 pub ferx_model::types::AggFunction::Max
 pub ferx_model::types::AggFunction::Min
 pub ferx_model::types::AggFunction::Tmax
+pub enum ferx_model::types::AtTarget
+pub ferx_model::types::AtTarget::Tad(f64)
+pub ferx_model::types::AtTarget::Time(f64)
 pub enum ferx_model::types::BloqMethod
 pub ferx_model::types::BloqMethod::Drop
 pub ferx_model::types::BloqMethod::M3
@@ -1852,10 +1923,18 @@ pub fn ferx_model::types::CovariateStat::label(&self) -> alloc::string::String
 pub fn ferx_model::types::CovariateStat::literal(&self) -> core::option::Option<f64>
 pub enum ferx_model::types::DerivedKind
 pub ferx_model::types::DerivedKind::Aggregate
+pub ferx_model::types::DerivedKind::Aggregate::cmt: core::option::Option<usize>
 pub ferx_model::types::DerivedKind::Aggregate::filter: core::option::Option<ferx_model::types::DerivedFilterFn>
 pub ferx_model::types::DerivedKind::Aggregate::func: ferx_model::types::AggFunction
+pub ferx_model::types::DerivedKind::Aggregate::step: core::option::Option<f64>
 pub ferx_model::types::DerivedKind::Aggregate::value: ferx_model::types::DerivedEvalFn
+pub ferx_model::types::DerivedKind::Aggregate::window: core::option::Option<ferx_model::types::IntegralWindow>
+pub ferx_model::types::DerivedKind::At
+pub ferx_model::types::DerivedKind::At::cmt: core::option::Option<usize>
+pub ferx_model::types::DerivedKind::At::target: ferx_model::types::AtTarget
+pub ferx_model::types::DerivedKind::At::value: ferx_model::types::DerivedEvalFn
 pub ferx_model::types::DerivedKind::Integral
+pub ferx_model::types::DerivedKind::Integral::cmt: core::option::Option<usize>
 pub ferx_model::types::DerivedKind::Integral::condition: core::option::Option<ferx_model::types::DerivedFilterFn>
 pub ferx_model::types::DerivedKind::Integral::data_based: bool
 pub ferx_model::types::DerivedKind::Integral::integrand: ferx_model::types::DerivedEvalFn
@@ -2243,6 +2322,7 @@ pub ferx_model::types::WarningCode::ImportanceSampling
 pub ferx_model::types::WarningCode::InflatedRse
 pub ferx_model::types::WarningCode::InitNotRepresentable
 pub ferx_model::types::WarningCode::InitOutsideBounds
+pub ferx_model::types::WarningCode::LowerOptimumProbe
 pub ferx_model::types::WarningCode::MuReferencing
 pub ferx_model::types::WarningCode::MultiStart
 pub ferx_model::types::WarningCode::OdeRhsRoute
@@ -2345,8 +2425,10 @@ pub ferx_model::types::CompiledModel::pk_indices: alloc::vec::Vec<usize>
 pub ferx_model::types::CompiledModel::pk_model: ferx_model::types::PkModel
 pub ferx_model::types::CompiledModel::pk_param_fn: ferx_model::types::PkParamFn
 pub ferx_model::types::CompiledModel::plan_id: ferx_model::types::PlanId
+pub ferx_model::types::CompiledModel::prediction_has_kink: bool
 pub ferx_model::types::CompiledModel::prior_from_fit: core::option::Option<alloc::string::String>
 pub ferx_model::types::CompiledModel::priors: alloc::vec::Vec<ferx_model::types::ParameterPrior>
+pub ferx_model::types::CompiledModel::random_effect_signs: alloc::vec::Vec<core::option::Option<i8>>
 pub ferx_model::types::CompiledModel::referenced_covariates: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::CompiledModel::residual_correlations: alloc::vec::Vec<ferx_model::types::ResidualCorrelation>
 pub ferx_model::types::CompiledModel::residual_error_eta: core::option::Option<usize>
@@ -2381,6 +2463,7 @@ pub fn ferx_model::types::CompiledModel::has_non_gaussian(&self) -> bool
 pub fn ferx_model::types::CompiledModel::has_residual_error_for_cmt(&self, cmt: usize, sigma: &[f64]) -> bool
 pub fn ferx_model::types::CompiledModel::has_rtte(&self) -> bool
 pub fn ferx_model::types::CompiledModel::has_ruv_exponent(&self) -> bool
+pub fn ferx_model::types::CompiledModel::has_structural_model(&self) -> bool
 pub fn ferx_model::types::CompiledModel::has_theta_dependent_ruv_magnitude(&self) -> bool
 pub fn ferx_model::types::CompiledModel::has_tte(&self) -> bool
 pub fn ferx_model::types::CompiledModel::has_weighted_kappa(&self) -> bool
@@ -2451,6 +2534,7 @@ pub struct ferx_model::types::CovariateRow
 pub ferx_model::types::CovariateRow::evid: u32
 pub ferx_model::types::CovariateRow::id: alloc::string::String
 pub ferx_model::types::CovariateRow::time: f64
+pub ferx_model::types::CovariateRow::used: bool
 pub ferx_model::types::CovariateRow::values: alloc::vec::Vec<f64>
 pub struct ferx_model::types::CovariateSummary
 pub ferx_model::types::CovariateSummary::levels: alloc::vec::Vec<f64>
@@ -2479,6 +2563,7 @@ pub ferx_model::types::CovariateThetaEstimate::level: core::option::Option<f64>
 pub ferx_model::types::CovariateThetaEstimate::name: alloc::string::String
 pub ferx_model::types::CovariateThetaEstimate::se: core::option::Option<f64>
 pub struct ferx_model::types::DerivedContext<'a>
+pub ferx_model::types::DerivedContext::cmt: f64
 pub ferx_model::types::DerivedContext::compartment_names: &'a [alloc::string::String]
 pub ferx_model::types::DerivedContext::compartments: &'a [f64]
 pub ferx_model::types::DerivedContext::covariates: &'a std::collections::hash::map::HashMap<alloc::string::String, f64>
@@ -2493,6 +2578,7 @@ pub ferx_model::types::DerivedContext::tafd: f64
 pub ferx_model::types::DerivedContext::theta: &'a [f64]
 pub ferx_model::types::DerivedContext::time: f64
 pub struct ferx_model::types::DerivedExprSpec
+pub ferx_model::types::DerivedExprSpec::dense_prediction: bool
 pub ferx_model::types::DerivedExprSpec::kind: ferx_model::types::DerivedKind
 pub ferx_model::types::DerivedExprSpec::name: alloc::string::String
 pub ferx_model::types::DerivedExprSpec::uses_compartments: bool
@@ -2617,6 +2703,7 @@ pub ferx_model::types::FitOptions::impmap_seed: core::option::Option<u64>
 pub ferx_model::types::FitOptions::impmap_sobol: bool
 pub ferx_model::types::FitOptions::impmap_trace: bool
 pub ferx_model::types::FitOptions::inits_from_nca: core::option::Option<ferx_model::types::NcaInit>
+pub ferx_model::types::FitOptions::inner_kick: bool
 pub ferx_model::types::FitOptions::inner_maxiter: usize
 pub ferx_model::types::FitOptions::inner_optimizer: ferx_model::types::InnerOptimizer
 pub ferx_model::types::FitOptions::inner_restarts: usize
@@ -2640,12 +2727,14 @@ pub ferx_model::types::FitOptions::n_agq: usize
 pub ferx_model::types::FitOptions::n_starts: usize
 pub ferx_model::types::FitOptions::nn_l2_lambda: f64
 pub ferx_model::types::FitOptions::nn_smooth_lambda: f64
+pub ferx_model::types::FitOptions::npde_match: core::option::Option<ferx_model::propensity_match::MatchMethod>
 pub ferx_model::types::FitOptions::npde_nsim: usize
 pub ferx_model::types::FitOptions::npde_seed: core::option::Option<u64>
 pub ferx_model::types::FitOptions::ode_abstol: f64
 pub ferx_model::types::FitOptions::ode_auto_switch: bool
 pub ferx_model::types::FitOptions::ode_max_steps: usize
 pub ferx_model::types::FitOptions::ode_method: ferx_model::ode::OdeMethod
+pub ferx_model::types::FitOptions::ode_ofv_check: bool
 pub ferx_model::types::FitOptions::ode_reltol: f64
 pub ferx_model::types::FitOptions::ode_stiff_abort_after: core::option::Option<u32>
 pub ferx_model::types::FitOptions::optimizer: ferx_model::types::Optimizer
@@ -2747,6 +2836,7 @@ pub ferx_model::types::FitResult::data_hash: core::option::Option<alloc::string:
 pub ferx_model::types::FitResult::data_path: core::option::Option<alloc::string::String>
 pub ferx_model::types::FitResult::dw_statistic: f64
 pub ferx_model::types::FitResult::ebe_convergence_warnings: u32
+pub ferx_model::types::FitResult::ebe_kappa_occasions: alloc::vec::Vec<alloc::vec::Vec<u32>>
 pub ferx_model::types::FitResult::ebe_kappas: alloc::vec::Vec<alloc::vec::Vec<nalgebra::base::alias::DVector<f64>>>
 pub ferx_model::types::FitResult::ebe_kappas_by_level: alloc::vec::Vec<ferx_model::types::LevelKappaEbes>
 pub ferx_model::types::FitResult::environment: ferx_model::environment::EnvironmentInfo
@@ -2802,12 +2892,14 @@ pub ferx_model::types::FitResult::n_threads_used: usize
 pub ferx_model::types::FitResult::neural_networks: alloc::vec::Vec<ferx_model::types::NeuralNetworkInfo>
 pub ferx_model::types::FitResult::newton_decrement: core::option::Option<f64>
 pub ferx_model::types::FitResult::nlopt_missing_algorithms: alloc::vec::Vec<alloc::string::String>
+pub ferx_model::types::FitResult::npde_match: core::option::Option<ferx_model::propensity_match::MatchMethod>
 pub ferx_model::types::FitResult::npde_seed: core::option::Option<u64>
 pub ferx_model::types::FitResult::obs_time_range: core::option::Option<(f64, f64)>
 pub ferx_model::types::FitResult::ode_linear_exact: bool
 pub ferx_model::types::FitResult::ofv: f64
 pub ferx_model::types::FitResult::ofv_data: f64
 pub ferx_model::types::FitResult::ofv_prior: f64
+pub ferx_model::types::FitResult::ofv_settlement_wall_time_secs: f64
 pub ferx_model::types::FitResult::omega: nalgebra::base::alias::DMatrix<f64>
 pub ferx_model::types::FitResult::omega_fixed: alloc::vec::Vec<bool>
 pub ferx_model::types::FitResult::omega_init: nalgebra::base::alias::DMatrix<f64>
@@ -2849,6 +2941,8 @@ pub ferx_model::types::FitResult::sigma: alloc::vec::Vec<f64>
 pub ferx_model::types::FitResult::sigma_fixed: alloc::vec::Vec<bool>
 pub ferx_model::types::FitResult::sigma_init: alloc::vec::Vec<f64>
 pub ferx_model::types::FitResult::sigma_init_as_sd: alloc::vec::Vec<bool>
+pub ferx_model::types::FitResult::sigma_log_scale: alloc::vec::Vec<bool>
+pub ferx_model::types::FitResult::sigma_magnitude: alloc::vec::Vec<bool>
 pub ferx_model::types::FitResult::sigma_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::FitResult::sigma_types: alloc::vec::Vec<ferx_model::types::SigmaType>
 pub ferx_model::types::FitResult::sir_ci_kappa: core::option::Option<alloc::vec::Vec<(f64, f64)>>
@@ -2856,15 +2950,18 @@ pub ferx_model::types::FitResult::sir_ci_omega: core::option::Option<alloc::vec:
 pub ferx_model::types::FitResult::sir_ci_sigma: core::option::Option<alloc::vec::Vec<(f64, f64)>>
 pub ferx_model::types::FitResult::sir_ci_theta: core::option::Option<alloc::vec::Vec<(f64, f64)>>
 pub ferx_model::types::FitResult::sir_ess: core::option::Option<f64>
+pub ferx_model::types::FitResult::sir_resamples_columns: core::option::Option<alloc::vec::Vec<ferx_model::estimation::parameterization::PackedColumn>>
 pub ferx_model::types::FitResult::sir_resamples_packed: core::option::Option<alloc::vec::Vec<alloc::vec::Vec<f64>>>
 pub ferx_model::types::FitResult::sir_seed: core::option::Option<u64>
 pub ferx_model::types::FitResult::sir_settings: core::option::Option<ferx_model::estimation::sir_settings::SirSettings>
 pub ferx_model::types::FitResult::starts: alloc::vec::Vec<ferx_model::types::multi_start::StartRecord>
 pub ferx_model::types::FitResult::stationary_start: bool
+pub ferx_model::types::FitResult::subject_results_wall_time_secs: f64
 pub ferx_model::types::FitResult::subjects: alloc::vec::Vec<ferx_model::types::SubjectResult>
 pub ferx_model::types::FitResult::theta: alloc::vec::Vec<f64>
 pub ferx_model::types::FitResult::theta_fixed: alloc::vec::Vec<bool>
 pub ferx_model::types::FitResult::theta_init: alloc::vec::Vec<f64>
+pub ferx_model::types::FitResult::theta_lower: alloc::vec::Vec<f64>
 pub ferx_model::types::FitResult::theta_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::FitResult::theta_transform: alloc::vec::Vec<ferx_model::types::ThetaTransform>
 pub ferx_model::types::FitResult::total_ebe_fallbacks: u32
@@ -3061,6 +3158,7 @@ pub ferx_model::types::Population::subjects: alloc::vec::Vec<ferx_model::types::
 pub ferx_model::types::Population::warnings: alloc::vec::Vec<alloc::string::String>
 impl ferx_model::types::Population
 pub fn ferx_model::types::Population::n_obs(&self) -> usize
+pub fn ferx_model::types::Population::n_scored_records(&self) -> usize
 pub fn ferx_model::types::Population::prune_irrelevant_tv_covariates(&mut self, referenced: &[alloc::string::String]) -> usize
 #[non_exhaustive] pub struct ferx_model::types::PopulationFingerprint
 impl ferx_model::types::population_fingerprint::PopulationFingerprint

@@ -190,12 +190,12 @@ impl OdeToleranceFacts {
     /// an ODE twin, and [`CompiledModel::effective_for`] reroutes a subject onto it for a
     /// `TIME`-dependent structural parameter, a steady-state record or an infusion. (IOV and
     /// time-varying covariates alone no longer reach it: the exact absorption walk serves
-    /// those subjects since #1560, and they integrate only in the flip-flop regime below.) Keying on `ode_spec` alone suppressed the
+    /// those subjects since #1560, and they integrate only in IG's flip-flop regime below.) Keying on `ode_spec` alone suppressed the
     /// tolerance guidance on exactly those fits, whose FD covariance stencil reads the twin's
     /// integration noise like any other (#1508 review §4). `sync_ode_solver_opts` stamps the
     /// fit's tolerances onto the twin too, so the numbers reported are the ones in force.
     ///
-    /// **Known gap.** The *flip-flop* reroute ([`crate::pk::effective_model_for_eval`]) is
+    /// **Known gap.** IG's *flip-flop* reroute ([`crate::pk::effective_model_for_eval`]) is
     /// decided per `(θ, η)` at evaluation time, not per subject, so a model that only ever
     /// reaches its twin that way is still reported as closed-form here. That direction is
     /// silent-but-conservative: it withholds advice, it never states something false.
@@ -800,8 +800,11 @@ pub(crate) fn format_salvage_note(ids: &[&str], n_total: usize) -> Option<String
 ///
 /// Measured on the TMDD QSS fixture from its true parameters: the FD inner (EBE) gradient reads
 /// integration noise and stalls 49 OFV above the analytic route at the default tolerance,
-/// recovering to 24 OFV at `1e-6` / `1e-8` and fully at `1e-9`. So the advice has two halves and
-/// each is gated on being true:
+/// recovering to 24 OFV at `1e-6` / `1e-8` and fully at `1e-9`. Those figures predate the
+/// integrating step of the FD inner gradient (#2868), which on the full-TMDD fixture of #2845 took
+/// the same kind of stall from 2.0 OFV to 0.0059 at the default tolerance (75.9 to 0.012 before
+/// #2939); the QSS fixture has not been re-measured (#3066). So the advice has two halves and each
+/// is gated on being true:
 ///
 /// * tighten — only when the current tolerance is looser than the plateau, and the `1e-9`
 ///   escalation is named because `1e-6` recovers only part of the stall on that model;
@@ -1291,6 +1294,10 @@ pub(crate) struct NonStationaryFacts<'a> {
     pub max_eigenvalue: f64,
     /// `Some(reason)` when `S` could not be formed or inverted, so no covariance is returned.
     pub s_unavailable: Option<&'a str>,
+    /// The parameters a singular `S` is attributed to (`covariance::s_parameter_causes`),
+    /// printed after the failure so this route names what `covariance_method = s` names
+    /// (#3093). Empty when `S` was unavailable rather than singular, or no parameter is named.
+    pub s_causes: &'a [String],
     /// `Some(n)` when `R` is the #1781 `n`-node quadrature marginal's Hessian.
     pub quadrature_nodes: Option<usize>,
     /// Subjects in the population: `S` is a sum of one rank-one term per subject (#2536).
@@ -1305,13 +1312,6 @@ pub(crate) struct NonStationaryFacts<'a> {
     /// failure is followed by SIR intervals rather than by none.
     pub sir_armed: bool,
 }
-
-/// The reason the #1781 fallback gives when `S⁻¹` cannot be formed. With fewer subjects than
-/// free parameters the message states the exact rank instead (#2536 review r1 §6), so the
-/// hedge is replaced there; the constant is how the formatter recognises it.
-pub(crate) const S_RANK_DEFICIENT_REASON: &str =
-    "S is singular or rank-deficient: typically fewer subjects than free parameters, or \
-     collinear per-subject scores";
 
 /// How to get an `R`-based covariance for `method`'s fit: a chain whose last estimating stage
 /// minimises `objective`. IMP may only be a chain's final stage, so its route is the reverse
@@ -1405,12 +1405,7 @@ pub(crate) fn format_non_stationary_warning(f: &NonStationaryFacts) -> String {
             } else {
                 String::new()
             };
-            // The design sentence states the rank exactly, so the hedge is not repeated.
-            let reason = if by_design && reason == S_RANK_DEFICIENT_REASON {
-                "S is singular"
-            } else {
-                reason
-            };
+            let causes: String = f.s_causes.iter().map(|c| format!(" {c}")).collect();
             // The draws are weighted by FOCE(I), whose minimum this estimate need not be — the
             // reason SIR's intervals can sit off it (#2536: TVE0 43.85 outside [45.14, 51.24]).
             let sir_obj = if f.sir_interaction { "FOCEI" } else { "FOCE" };
@@ -1432,7 +1427,7 @@ pub(crate) fn format_non_stationary_warning(f: &NonStationaryFacts) -> String {
             format!(
                 "{NON_STATIONARY_TOKEN}: Covariance step failed: {head}, and the score \
                  cross-product S that would replace it is unavailable ({reason}). SE estimates \
-                 not available.{design} {why} {remedy} {sir}"
+                 not available.{causes}{design} {why} {remedy} {sir}"
             )
         }
     }

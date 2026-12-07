@@ -1118,15 +1118,26 @@ fn find_ebe_multistart(
 }
 
 /// The Cholesky factor of Ω_iov an IOV subject's `mceta` random starts draw κ
-/// from, or `None` for a subject that samples η alone (no IOV, no occasions, no
-/// restarts, or an Ω_iov that is not positive definite).
+/// from, or `None` for a subject that samples η alone (no IOV, no occasion group, no
+/// restarts, or an Ω_iov that is not positive definite). A dose-only
+/// occasion is a group (#3233).
 fn kappa_start_chol(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, mceta: usize,
 ) -> Option<DMatrix<f64>> {
-    if mceta == 0 || model.n_kappa == 0 || subject.occasions.is_empty() {
+    if mceta == 0 || !crate::stats::stacked_layout::iov_route(model, subject) {
         return None;
     }
     params.omega_iov.as_ref().and_then(|o| o.matrix.clone().cholesky()).map(|c| c.l())
+}
+
+/// Each subject's number of κ blocks: the occasion groups its stacked `[η, κ₁..κ_K]` is
+/// sampled over, 0 for one that samples η alone. Dose-only occasions count (#3233).
+fn kappa_blocks_per_subject(model: &CompiledModel, population: &Population) -> Vec<usize> {
+    population
+        .subjects
+        .iter()
+        .map(|s| crate::stats::stacked_layout::kappa_group_count(model, s))
+        .collect()
 }
 
 /// One `mceta` random start: η = L_Ω·z and, for an IOV subject, each of its
@@ -1725,22 +1736,10 @@ fn run_mcem(
     let mut theta_cur = init_params.theta.clone();
     let mut sigma_cur = init_params.sigma.values.clone();
     let mut omega_mat = init_params.omega.matrix.clone();
-    // IOV (#2301): Ω_iov, and each subject's number of κ blocks — the occasion
-    // groups its stacked `[η, κ₁..κ_K]` is sampled over. A subject with none
-    // (or a model without IOV) samples η alone, exactly as before.
+    // IOV (#2301): Ω_iov, and each subject's number of κ blocks.
     let n_kappa = model.n_kappa;
     let mut omega_iov_mat: Option<DMatrix<f64>> = omega_iov_init.map(|o| o.matrix.clone());
-    let n_occ_of: Vec<usize> = population
-        .subjects
-        .iter()
-        .map(|s| {
-            if n_kappa > 0 && !s.occasions.is_empty() {
-                crate::stats::stacked_layout::group_count(s)
-            } else {
-                0
-            }
-        })
-        .collect();
+    let n_occ_of = kappa_blocks_per_subject(model, population);
     let schedules = mcem_schedule_cache(model, population, &n_occ_of);
     // MAP warm starts, stacked `[η̂, κ̂₁..κ̂_K]` for an IOV subject so κ is
     // warm-started too. A chained stage's η-only warm start leaves κ at 0.
@@ -7706,6 +7705,40 @@ mod tests {
         .expect("parses")
         .model;
         assert!(kappa_start_chol(&eta_only, subject, &eta_only.default_params, 3).is_none());
+    }
+
+    /// #3233: a subject with doses at two occasions and no observations samples κ over
+    /// both occasion groups, as its IOV inner solve returns them. Sized by observation
+    /// occasions it got 0 blocks, and `check_kappa_blocks` refused the fit (2 κ̂ ≠ 0).
+    #[test]
+    fn a_dose_only_iov_subject_samples_one_kappa_block_per_occasion_group() {
+        let model = iov_model();
+        let mut pop = iov_pop();
+        let n_obs_occ = crate::stats::stacked_layout::group_count(&pop.subjects[0]);
+        pop.subjects.push(Subject {
+            id: "dose_only".into(),
+            doses: vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(120.0, 100.0, 1, 0.0, false, 0.0),
+            ],
+            dose_occasions: vec![1, 2],
+            ..Subject::default()
+        });
+        let dose_only = pop.subjects.last().unwrap();
+        assert!(dose_only.occasions.is_empty(), "fixture: no observation occasions");
+        let blocks = kappa_blocks_per_subject(&model, &pop);
+        assert_eq!(blocks[0], n_obs_occ, "an observed subject is unchanged");
+        assert_eq!(blocks.last(), Some(&2), "one block per occasion group");
+        let params = &model.default_params;
+        assert!(kappa_start_chol(&model, dose_only, params, 3).is_some(), "κ drawn too");
+        let eta_only = crate::parser::model_parser::parse_full_model(
+            &include_str!("../../examples/warfarin_iov.ferx")
+                .replace("  kappa KAPPA_CL ~ 0.01\n", "")
+                .replace(" + KAPPA_CL", ""),
+        )
+        .expect("parses")
+        .model;
+        assert!(kappa_blocks_per_subject(&eta_only, &pop).iter().all(|&k| k == 0), "no IOV");
     }
 
     /// With κ in the restarts, an IOV subject's multistart still returns a full

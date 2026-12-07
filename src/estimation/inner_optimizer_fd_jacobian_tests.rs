@@ -356,7 +356,7 @@ fn a_non_finite_tight_jacobian_is_redone_at_the_fits_tolerance() {
     let redone_before = FD_H_REDONE.with(|c| c.get());
 
     let mut calls = Vec::new();
-    let h = with_fd_jacobian_integration(&model, |step| {
+    let h = with_fd_jacobian_integration(&model, 1, 1, |step| {
         let reltol = spec.effective_solver_opts().reltol;
         calls.push((step, reltol));
         let v = if reltol < fit_reltol { f64::NAN } else { 1.0 };
@@ -370,7 +370,7 @@ fn a_non_finite_tight_jacobian_is_redone_at_the_fits_tolerance() {
     assert_eq!(FD_H_REDONE.with(|c| c.get()), redone_before + 1);
 
     let mut calls = 0;
-    with_fd_jacobian_integration(&model, |_| {
+    with_fd_jacobian_integration(&model, 1, 1, |_| {
         calls += 1;
         DMatrix::from_element(1, 1, 1.0)
     });
@@ -393,7 +393,7 @@ fn a_truncated_but_finite_tight_jacobian_is_redone() {
     let mut scratch = pk::EventPkParams::default();
 
     let mut tight_pass = None;
-    let h = with_fd_jacobian_integration(&model, |step| {
+    let h = with_fd_jacobian_integration(&model, s.obs_times.len(), 1, |step| {
         let tight = spec.effective_solver_opts().reltol < fit_reltol;
         let _cut = tight.then(|| {
             arm_ode_solver_override(OdeSolverOverride { max_steps: Some(3), ..Default::default() })
@@ -543,9 +543,8 @@ fn an_ebe_candidate_carries_its_own_h_status() {
     assert!(!solve(&iov(100_000)).fd_h_redone);
 }
 
-/// Under IOV the count runs on the IOV `H`, and a subject with no κ̂ is skipped.
-#[test]
-fn a_redone_final_h_is_counted_under_iov() {
+/// [`budget_starved_chain`] under IOV, on the FD inner route.
+fn budget_starved_chain_iov() -> CompiledModel {
     let mut model = chain_iov_model();
     let opts = &mut model.ode_spec.as_mut().unwrap().solver_opts;
     opts.reltol = 1e-1;
@@ -553,6 +552,13 @@ fn a_redone_final_h_is_counted_under_iov() {
     opts.max_steps = STARVED_MAX_STEPS;
     opts.method = OdeMethod::Rosenbrock23;
     model.gradient_method = GradientMethod::Fd;
+    model
+}
+
+/// Under IOV the count runs on the IOV `H`, and a subject with no κ̂ is skipped.
+#[test]
+fn a_redone_final_h_is_counted_under_iov() {
+    let model = budget_starved_chain_iov();
     let pop = chain_population(2);
     let params = model.default_params.clone();
     let etas: Vec<DVector<f64>> = (0..2).map(|i| DVector::from_column_slice(&eta_of(i))).collect();
@@ -759,3 +765,67 @@ fn a_mixture_counts_a_redone_h_in_a_contributing_non_winning_class() {
 /// Measured on this fixture: below 0.03 class 2's tight solves stop clamping, and at 0.3 class
 /// 1's start to.
 const MIXTURE_MIN_DT: f64 = 0.1;
+
+/// One subject dosed on both chemo cycles with observations at `obs` alone (none: dose-only).
+fn chain_subject_observed_at(obs: &[f64]) -> Population {
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    writeln!(f, "ID,TIME,DV,EVID,AMT,CMT,MDV").unwrap();
+    writeln!(f, "1,0,0,1,100,1,1").unwrap();
+    for t in obs {
+        writeln!(f, "1,{t},0,0,0,5,0").unwrap();
+    }
+    writeln!(f, "1,504,0,1,100,1,1").unwrap();
+    f.flush().unwrap();
+    let mut pop = crate::read_nonmem_csv(f.path(), None, None).expect("the chain data loads");
+    let s = &mut pop.subjects[0];
+    s.occasions = vec![1; s.obs_times.len()];
+    s.dose_occasions = vec![1, 2];
+    pop
+}
+
+/// #3245: a subject with no Gaussian rows has a `0 × n_eta` `H` and takes no FD pass, on
+/// either route. The models starve the Jacobian's tight pass. Without the guard, the non-IOV
+/// dose-only pass misses and the subject is counted as redone (measured `redone = 1`). The IOV
+/// one does not miss (`redone = 0`), so there only the build count sees the pass. One row is
+/// enough to take the pass again.
+#[test]
+fn a_subject_with_no_gaussian_rows_takes_no_fd_jacobian_pass() {
+    for model in [budget_starved_chain(), budget_starved_chain_iov()] {
+        let mut model = model;
+        model.gradient_method = GradientMethod::Fd;
+        let iov = model.n_kappa > 0;
+        let params = model.default_params.clone();
+        let eta = DVector::from_column_slice(&eta_of(0));
+        let kappas: Vec<Vec<DVector<f64>>> = if iov {
+            vec![kappas_of(0).iter().map(|k| DVector::from_column_slice(k)).collect()]
+        } else {
+            vec![]
+        };
+        let subject_kappas = kappas.first().map_or(&[][..], Vec::as_slice);
+        let h_and_builds = |pop: &Population| {
+            let before = FD_JACOBIAN_BUILDS.with(|c| c.get());
+            let s = &pop.subjects[0];
+            let h = ebe_h_matrix_of(&model, s, &params, eta.as_slice(), subject_kappas);
+            (h, FD_JACOBIAN_BUILDS.with(|c| c.get()) - before)
+        };
+        let etas = std::slice::from_ref(&eta);
+
+        let dose_only = chain_subject_observed_at(&[]);
+        assert!(dose_only.subjects[0].obs_times.is_empty(), "fixture: no rows");
+        assert_eq!(iov_route(&model, &dose_only.subjects[0]), iov, "fixture: the route");
+        let (h, builds) = h_and_builds(&dose_only);
+        // The FD path returns the same empty matrix, so this pins the guard's own shape only.
+        assert_eq!(h.shape(), (0, model.n_eta), "iov={iov}: the guard's H is 0 × n_eta");
+        assert_eq!(builds, 0, "iov={iov}: no FD pass over zero rows");
+        // Catches the deleted guard on the non-IOV route only (see the doc comment).
+        assert_eq!(fd_h_subjects_redone(&model, &dose_only, &params, etas, &kappas), 0);
+
+        // The negative: one row still takes the FD pass, and the starved budget redoes it.
+        let one_row = chain_subject_observed_at(&[72.0]);
+        assert_eq!(one_row.subjects[0].obs_times.len(), 1, "fixture: one row");
+        let (h, builds) = h_and_builds(&one_row);
+        assert_eq!(h.shape(), (1, model.n_eta), "iov={iov}");
+        assert_eq!(builds, 1, "iov={iov}: the row is differenced");
+        assert_eq!(fd_h_subjects_redone(&model, &one_row, &params, etas, &kappas), 1);
+    }
+}

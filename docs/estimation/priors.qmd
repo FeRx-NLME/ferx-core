@@ -52,9 +52,10 @@ Two consequences worth knowing before you read a result:
   for. Normalisation constants are dropped on both halves (ferx's −2 log L
   already omits $N\log 2\pi$), so a priored ferx OFV is not absolutely comparable
   to a priored NONMEM objective — compare a **ΔOFV against a null twin** instead.
-- **AIC and BIC are computed from `ofv_data`.** A penalized objective is not a
-  log-likelihood, and an information criterion built from one would silently
-  reward a tighter prior.
+- **AIC and BIC are computed from `ofv_data`**, including every
+  [BIC variant](../api/fitting.qmd#bic-variants-bic) a model search ranks on. A
+  penalized objective is not a log-likelihood, and an information criterion built
+  from one would silently reward a tighter prior.
 
 ## Which scale the prior lives on
 
@@ -365,7 +366,7 @@ scale and evaluating at the same fixed point, ferx's penalty reproduces NONMEM's
 The centred run — prior mean placed exactly on the parameter — reproducing the
 null is what establishes that NWPRI drops the prior's normalisation constant just
 as ferx does, so these are comparable absolutely and not only as a difference.
-Control streams and the measured `.lst` files live in `nonmem_anchor/`; the
+Control streams and the numbers measured (`.nm.json`) live in `nonmem_anchor/`; the
 comparison runs as a test (`the_prior_penalty_matches_nonmem_nwpri`).
 
 The **Ω** prior has no NWPRI counterpart to difference against, since NONMEM's is

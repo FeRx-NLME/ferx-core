@@ -198,12 +198,17 @@ When `loghr` is omitted it defaults to 0 (no effect).
 > hazard families take no time argument, and the joint PK-TTE ODE hazard integrates
 > with the PK parameters frozen at `t = 0`), silently fitting the wrong hazard.
 > `fit()` therefore rejects such a model up front (and `predict()` / `simulate()`
-> error), naming the covariate and the subject (#741). A time-varying covariate used
+> error), naming the covariate and the subject (#741). A θ level block whose level
+> changes within a subject is the same freeze: the refusal names the block and says to
+> key it on columns that are constant within the subject (#2592). A time-varying covariate used
 > only elsewhere — e.g. on the PK parameters of a joint model whose hazard does not
-> reference it — is unaffected.
-> The same freeze on the `TIME` axis — an individual parameter that reads `TIME` and is
-> integrated by a drug-driven hazard — is refused too; see
-> [A `TIME`-dependent disposition is refused](#time-dependent-disposition) (#1853).
+> reference it — is unaffected. For a drug-driven hazard "reference" includes the
+> disposition it integrates: a covariate on `V` reaches `central / V` and is refused, naming
+> `V`, while a column nothing reads, or one read only by a state the hazard never depends on,
+> is accepted (#3155).
+> The `TIME` axis is not refused: an individual parameter that reads `TIME` and is
+> integrated by a drug-driven hazard is read per record; see
+> [A `TIME`-dependent disposition is read per record](#time-dependent-disposition) (#1920).
 > On an **analytic** hazard the `TIME` axis is refused at parse: a `scale` / `shape` /
 > `alpha` / `gamma` / `loghr` that reads `TIME`, directly or through an individual parameter,
 > would be evaluated with no time argument and silently read 0 (#1919).
@@ -428,8 +433,13 @@ observation, an `EVID = 2` row or an `EVID = 0, MDV = 1` row. So a baseline haza
 accumulates from a covariate-marker row ahead of the first dose. Before
 [#1809](https://github.com/FeRx-NLME/ferx-core/issues/1809) the reader dropped the last
 two kinds of row (an `EVID = 2` row was kept only with time-varying covariates), and the
-clock started at the first dose or scored observation. One row is still not a record: an
-observation row whose `DV` is missing, which the reader skips under `W_MISSING_DV`.
+clock started at the first dose or scored observation. Since
+[#2368](https://github.com/FeRx-NLME/ferx-core/issues/2368) an event row, and an
+observation row the reader skips for its missing `DV` (`W_MISSING_DV`), are records too,
+and since [#3095](https://github.com/FeRx-NLME/ferx-core/issues/3095) an event, count or
+discrete-state row starts the clock wherever it falls in the file, as soon as the subject
+has any other record. Only a subject with nothing but such rows keeps none of them as
+records: it integrates from 0, where a NONMEM dataset carries a `TIME = 0` record.
 
 ### A time-dependent hazard keeps the single shared solve {#time-dependent-hazard}
 
@@ -478,65 +488,34 @@ relative at every event record, and the per-subject objective matches the `.phi`
 6.0e-8 absolute with **no** additive constant between the two conventions
 (`tests/pktte_tdep_nonmem_anchor.rs`).
 
-### A `TIME`-dependent disposition is refused {#time-dependent-disposition}
+### A `TIME`-dependent disposition is read per record {#time-dependent-disposition}
 
-The hazard pass integrates the augmented system under **one** `$PK` snapshot, taken at
-`TIME = 0`. Since
-[#1575](https://github.com/FeRx-NLME/ferx-core/issues/1575) every *dose-record* quantity
-— absorption kernel, pathway fraction, route lag, zero-order `dur`, compartment lag, `F`,
-`D{n}`/`R{n}`, the `SS=1` run-in — is read at its own dose record instead, so a
-`TIME`-reading `MTT` or `ALAG1` is exact and keeps fitting. What is still one snapshot is
-the **disposition**: the parameters the `[odes]` RHS integrates (CL, V, …), the parameters
-the `hazard =` expression itself reads, and `init(...)`.
+The hazard pass runs `$PK` at every record, as NONMEM does and as the Gaussian predictions
+do: the interval ending at a record integrates under that record's individual parameters,
+the TTE row itself and an `EVID=2` row included
+([#1920](https://github.com/FeRx-NLME/ferx-core/issues/1920)). So a disposition that reads
+`TIME` — `CL = TVCL · (1 + KT · TIME)` integrated by the `[odes]` RHS a drug-driven hazard
+depends on — reaches the hazard as it reaches the concentrations, and the PK and survival
+halves of the objective integrate the same curve. Every *dose-record* quantity (absorption
+kernel, pathway fraction, route lag, zero-order `dur`, compartment lag, `F`, `D{n}`/`R{n}`,
+the `SS=1` run-in) is read at its own dose record
+([#1575](https://github.com/FeRx-NLME/ferx-core/issues/1575)), `init(...)` at the subject's
+first record, and an EVID=3/4 reset re-seeds from its own row. The objective, its exact
+gradients, `predict_survival()` and `simulate()`'s event times all read the same per-record
+convention.
 
-The Gaussian half of the same objective does not freeze them — a model whose `$PK` reads
-`TIME` routes its predictions through the per-record event-driven walk, which evaluates
-`[individual_parameters]` at every record, as NONMEM's `$PK` does, while the hazard pass
-keeps the `TIME = 0` value. The two halves can therefore integrate different
-concentration curves. Measured on a 1-cpt IV model with
-`CL = TVCL · (1 + 0.05 · TIME)`, `V = 10`, a 100 mg bolus and `hazard = H0 · exp(BETA · C)`:
-at `t = 8` the Gaussian pass predicts `central = 33.79` while the hazard pass reads
-`44.93`; at `t = 20`, `3.07` against `13.53`. `H(20)` comes out 10.1 % high and the
-exact-event `−log L` is off by 0.046 per subject. Worse, the frozen hazard is *bit-identical*
-whether the `TIME` coefficient is `0` or `0.05` — the term has no influence at all on the
-survival half it was written for.
+On a 1-cpt IV model with `CL = TVCL · (1 + 0.05 · TIME)`, `V = 10`, a 100 mg bolus, records at
+1 and 8 and an exact event at 20, `hazard = H0 · exp(BETA · C)`: ferx's `H(20)` matches the
+per-record closed form (0.5773045875) to 7e-13 relative, where the single `TIME = 0` snapshot
+it used before (refused since
+[#1853](https://github.com/FeRx-NLME/ferx-core/issues/1853)) read 0.6356
+(`tests/survival_time_dependent_pk.rs`). Validated against NONMEM 7.5.1 on
+`nonmem_anchor/pktte_tdep_pk.ctl` (`$PK` reading `TIME`, a second dose, an `EVID=2` record and
+a subject with no Gaussian observation): `H(t)` to 1.4e-10 and `h(t)` to 4.2e-11 relative, and
+the per-subject objective to 2.0e-9, at every record (`tests/pktte_tdep_pk_nonmem_anchor.rs`).
 
-`fit()` therefore rejects such a model up front, and `predict()` / `predict_survival()` /
-`simulate()` return the same error, naming the parameter and whether the `[odes]` RHS or an
-`init(...)` seed reads it
-([#1853](https://github.com/FeRx-NLME/ferx-core/issues/1853)):
-
-```
-[event_model] on CMT=2: the ODE-accumulated (joint PK-TTE) hazard is integrated with the
-individual parameters frozen at their TIME=0 values, but `CL` reads the `TIME` built-in and
-the [odes] RHS reads it. ...
-```
-
-The refusal is narrow in three ways, so what it stops is a model whose two halves can
-disagree — narrow by *structure*, not by value (see the caveats below it):
-
-- a `TIME` read that stays inside the `[odes]` **RHS** — `d/dt(central) = … · (1 + K · TIME)`,
-  or a Weibull / Gompertz baseline hazard — is fine: the integrator resolves `TIME` at
-  every step, so nothing there is frozen;
-- a `TIME`-reading **dose-record** quantity is fine, as above;
-- a `TIME`-reading parameter the **hazard does not depend on** is fine. `hazard = H0` with
-  a time-dependent `CL` integrates a constant, so the accumulator is the same whatever
-  snapshot the hazard pass runs under; ferx cuts a dependency slice back from each
-  `d/dt(__chz_<cmt>)` row — data reads, the state dynamics behind them, the `init(...)` of
-  a state they reach, and the `if` conditions governing any of it — and refuses only what
-  lands in it. On a competing-risks model the error names the endpoint whose own hazard is
-  affected.
-
-Two cases are still refused that need not be, both because the test is structural rather
-than value-based. A `TIME`-dependent definition that a later line overwrites before
-anything reads it is followed anyway
-([#1931](https://github.com/FeRx-NLME/ferx-core/issues/1931)); and a `TIME` term that
-cancels — `CL = TVCL + 0.0 * TIME` — counts as a `TIME` read. In both the remedy is to
-delete the line or the term, which is what the model already means.
-
-Hold the *individual parameters a drug-driven hazard depends on* constant in `TIME` for
-now; a per-record disposition for the hazard pass is tracked in
-[#1920](https://github.com/FeRx-NLME/ferx-core/issues/1920).
+A subject whose records all share one snapshot — no time-varying covariate and a `$PK` that
+does not read `TIME` — keeps the single-snapshot solve, bit for bit.
 
 ### Simulating drug-driven event times
 
@@ -741,13 +720,17 @@ Poisson-lognormal GLMM on the counts is the exact MLE (`count_equivalence.R`).
 | ferx fixed-effects | 0.15250 | — | 1757.16 |
 | Poisson-LN GLMM (exact mixed MLE) | 0.14062 | 0.16455 | — |
 | **NONMEM** LAPLACE | 0.14062 | 0.16450 | 1748.49 |
-| **ferx** FOCEI | 0.14060 | 0.16448 | 1748.49 |
-| ferx SAEM (seed 31) | 0.14033 | 0.16993 | 1748.50 |
+| **ferx** FOCEI | 0.14062 | 0.16455 | 1748.49 |
+| ferx SAEM (seed 31) | 0.14141 | 0.12355 | 1748.87 |
+| ferx SAEM, seeds 1–20 (range; mean) | 0.133–0.155 | 0.108–0.185; mean 0.151 | 1748.50–1750.37 |
 
 ferx FOCEI reproduces NONMEM LAPLACE to 4–5 significant figures and the OFV to the
 decimal (1748.49), and both land on the exact Poisson-LN GLMM MLE. The frailty ω² is
-well-identified here because the design is event-rich, so FOCEI, SAEM, NONMEM and the
-GLMM coincide — the Karlsson Laplace bias is a *low-event-rate* effect. Full write-up
+well-identified here because the design is event-rich, so FOCEI shows no Laplace bias —
+the Karlsson bias is a *low-event-rate* effect. SAEM's ω² moves by about ±0.04 from seed
+to seed at this chain length, and it sits low: the seeds 1–20 mean is 0.151, against the
+GLMM's 0.1646, with only 3 of 20 seeds above it. The SAEM rows' OFV is the FOCE/Laplace
+diagnostic at the estimates, not the SAEM objective the fit reports as its OFV. Full write-up
 in `tests/reference/rtte_exponential/expected.md`.
 
 ### Simulating repeated events
@@ -967,7 +950,9 @@ stored cells.
 Not scored: a repeated-events endpoint, competing risks, left truncation, an
 interval-censored record, more than one record per subject on the endpoint. At fit time
 the cells stay blank and the fit carries one `W_NPDE_TTE_SKIPPED` warning quoting the
-reason; `compute_tte_npde` returns `E_NPDE_TTE_INPUT`.
+reason; `compute_tte_npde` returns `E_NPDE_TTE_INPUT`. A post-hoc caller that wants the
+fit's behaviour, warnings included, calls `stats::npde::compute_tte_npde_for_fit`: the
+scores or `None`, and the warnings as the fit words them.
 
 #### Validation of the npde {#tte-npde-validation}
 
@@ -1045,6 +1030,16 @@ than that, 20 for the default band.
 The automatic grid is 0, the stratum's observed times and 101 evenly spaced points up to the
 horizon `H`. `VpcGrid::Times` takes your own times. `VpcGrid::AllSteps` adds every step of
 every replicate curve, which gives exact step ribbons on a large grid.
+
+Late in follow-up a band point is built from the replicates still followed up there, not all
+of them: where most replicate curves have ended at 0, the band can still sit above 0.
+`n_used` gives the number at each grid time. When no grid time of a stratum has a band, the
+result's `warnings` carry `W_VPC_EMPTY_STRATUM` with the reason: fewer subjects than
+`min_at_risk` (`vpc_kmmc()`), every grid time past the last time of every replicate curve
+(a `VpcGrid::Times` grid placed too late), or too few replicate curves defined at any grid
+time. The `Auto` and `AllSteps` grids start at 0, where every replicate is defined, so
+`vpc_tte()` and `vpc_rtte()` raise it only for a `VpcGrid::Times` grid. An empty
+`VpcGrid::Times` grid is refused.
 
 ### Censoring in the replicates
 
@@ -1354,12 +1349,112 @@ in 90.5 %, 92 % and 91.5 % of datasets at H/4, 3H/8 and H/2, inside the 99 % bin
 covariate effect, with the overall rate matched, it lies outside in 82 % of datasets at H/4
 (81.5 % and 79 % later), while the Kaplan–Meier band of that model still covers 84 % at H/4.
 
+### Cumulative incidence (competing risks) {#km-vpc-cif}
+
+`vpc_cif()` checks a competing-risks model. Every TTE endpoint of the model is a cause. Per
+stratum it returns the observed cumulative incidence of each cause and the observed all-cause
+Kaplan–Meier curve, each beside the pointwise band of the replicate curves. It is the
+nonparametric counterpart of the cumulative incidence `predict_survival()` reports for a fitted
+model ([Competing risks](#competing-risks-cause-specific-hazards)).
+
+```rust
+let opts = VpcCifOptions {
+    n_sim: 500,
+    sim: SimulateOptions { seed: Some(1), ..Default::default() },
+    ..Default::default()
+};
+let vpc = vpc_cif(&model, &population, &fit_params, &opts)?;
+for s in &vpc.strata {
+    // s.grid; s.survival and s.causes[k].band: obs_on_grid, lo / med / hi, n_used;
+    // s.causes[k].cmt; s.observed (CifCurve: all_cause KmCurve, n_event, cif)
+}
+```
+
+The options are `vpc_tte()`'s without `cmt`: replicates, band probabilities, grid, censoring,
+strata and the simulator options. `vpc.cmts` lists the causes in ascending order, and
+`s.causes[k]` and `s.observed.cif[k]` follow it.
+
+#### The curves {#km-vpc-cif-curves}
+
+The cumulative incidence of cause `k` is the Aalen–Johansen estimate
+
+`F_k(t) = Σ_{t_j ≤ t} (S(t_j⁻) − S(t_j)) · d_kj / d_j`,
+
+where `S` is the all-cause Kaplan–Meier curve, `d_kj` the cause-`k` events at `t_j` and `d_j`
+the events of any cause there. Each drop of the all-cause curve is split among the causes in
+proportion to their events, the same split the parametric cumulative incidence uses. `S` is
+built by the Kaplan–Meier code `vpc_tte()` uses, so the rows and the tie convention are
+survfit's. At every time the observed `F_1 + … + F_K + S = 1`.
+
+This is not `1 − KM` of one cause with the other causes treated as censorings. That curve
+estimates the incidence in a world without the other causes and overstates it: on the survfit
+fixture below (stratum B, the first cause) it ends at 0.750 where the cumulative incidence ends
+at 0.375. It is also why
+`vpc_tte()` and `vpc_kmmc()` refuse several TTE endpoints without a `cmt`.
+
+The bands are pointwise, cause by cause. A band's median or limits at a time need not add up
+across causes, so a stacked plot (cumulative incidences on top of each other, survival on top)
+draws the observed curves, not the bands. A curve is read where its all-cause curve is
+defined: up to and including its last time, never past it, as for `vpc_tte()`.
+
+A model with a single TTE endpoint is accepted. Its cumulative incidence is `1 − KM`, and the
+result is `vpc_tte()`'s turned upside down: the same replicates, the same survival band bit
+for bit, and the cause band `1 − S` with the limits swapped.
+
+#### Censoring of the replicates {#km-vpc-cif-censoring}
+
+The censoring is `vpc_tte()`'s ([Censoring in the replicates](#censoring-in-the-replicates)),
+on the all-cause time. Under `VpcCensoring::Observed` a subject observed censored for every
+cause keeps its own time, and a subject with an event on some cause draws a censoring time from
+its stratum's reverse Kaplan–Meier curve, given that it exceeds the event time. A replicate's
+first event past that time becomes a censoring there. A subject's records on the other causes
+at its event time are competing events, not dropout, and never count as a censoring time. The
+draws are keyed by subject exactly as `vpc_tte()`'s, which is what makes the single-cause
+result equal. The data are read on `[0, H]` by the same cut. Like `vpc_tte()`, this assumes
+censoring is independent of the event within a stratum.
+
+Every subject with a cause record needs one record on **every** cause, all at the same time,
+with at most one of them an event. The simulator competes only the causes a subject has records
+on, so a subject with fewer would be simulated under fewer causes than the data imply; such a
+subject is refused, not skipped. A subject with no cause record at all (a PK-only subject in a
+joint model) is skipped.
+
+#### Reading it {#km-vpc-cif-reading}
+
+The cumulative incidences see what the all-cause curve cannot. A model can match the all-cause
+hazard while putting it on the wrong cause. In the self-consistency design below, replicates
+drawn with the two causes' rates swapped leave the survival band covering as before, while the
+cause bands cover the observed incidence in under half the datasets.
+
+#### Validation of the cumulative-incidence curves {#km-vpc-cif-validation}
+
+NONMEM has no nonparametric cumulative-incidence estimator and no VPC, so there is no NONMEM run
+to anchor against. R's `survfit` multi-state fit (`Surv(time, factor(cause))`) is the
+Aalen–Johansen estimator and the external reference. `tests/cif_survfit_reference.rs` matches
+survfit 3.8.12 row for row on 160 subjects in two strata with two causes (21 rows with more than
+one event, 11 with an event and a censoring at one time): the counts exactly, survival and both
+cumulative incidences within 2.2e-16. On seeded tied data the identities hold to rounding:
+`F = 1 − S` with one cause within 1.8e-15, and `ΣF + S = 1` with three causes within 5.6e-16.
+
+`tests/vpc_cif_self_consistency.rs` draws 200 datasets outside the simulator (100 subjects, two
+exponential causes with rates 0.06 and 0.04 under one shared frailty, uniform dropout, `H = 30`)
+and runs a 200-replicate VPC of each. Under the data's own model the observed curves lie inside
+their bands at H/4, H/2 and 3H/4 in 88 %, 85 % and 87.4 % of datasets for the first cause,
+90.5 %, 88.5 % and 86.9 % for the second, and 89 %, 87 % and 91.4 % for survival: all nine
+inside the 99 % binomial interval (83 %–94.5 %) around the 89.1 % a band from 200 replicates
+covers. With the causes' rates swapped on the first 100 datasets, the cause bands cover only 4 %
+to 27 % while the survival band still covers 89.8 % to 93 %. Replacing the replicates' estimator
+with `1 − KM` of each cause drops the first cause's coverage to 75 %, 40.5 % and 11.6 %. The
+numbers are the same on Linux and macOS. Two datasets had nobody under follow-up at 3H/4 and are
+left out of that time.
+
 ### What it refuses
 
 `vpc_tte()` returns `E_VPC_TTE_INPUT` rather than a wrong curve for: several TTE endpoints and
 no `cmt` (under competing risks, 1 − KM of one cause is not its cumulative incidence; with
-`cmt` set, the curve is that cause's survival with the other causes as censoring); a
-repeated-events endpoint, which `vpc_rtte()` draws; left truncation; interval-censored
+`cmt` set, the curve is that cause's survival with the other causes as censoring; `vpc_cif()`
+draws the cumulative incidence of every cause); a repeated-events endpoint, which `vpc_rtte()`
+draws; left truncation; interval-censored
 records; more than one record per subject on the endpoint; too few replicates or invalid band
 probabilities; and a stratification covariate a subject lacks or that has more than 10 values.
 
@@ -1374,7 +1469,13 @@ covariate named (`VpcKmmcOptions::default()` leaves it empty); a repeated-events
 the endpoint that lacks the covariate, or whose baseline value is missing; a `level` no subject
 has; and stratifying on the covariate itself.
 
-Cumulative-incidence VPCs, binned strata and left truncation are planned follow-ups.
+`vpc_cif()` returns the same code for: no TTE endpoint; a repeated-events endpoint (every cause
+must be single-event); a subject with records on some causes but not all; more than one record
+on a cause; a subject's cause records at different times; events on two causes in one subject;
+left truncation; interval-censored records; and the same replicate, probability and
+stratification checks.
+
+Binned strata and left truncation are planned follow-ups.
 
 ### Validation against survfit and by self-consistency
 

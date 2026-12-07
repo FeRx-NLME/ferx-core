@@ -20,7 +20,7 @@ use crate::stats::likelihood::{
 
 #[cfg(test)]
 use crate::stats::likelihood::{individual_nll_into_with_schedule, individual_nll_iov};
-use crate::stats::stacked_layout::{kappa_range, stacked_width};
+use crate::stats::stacked_layout::{iov_route, kappa_group_count, kappa_range, stacked_width};
 use crate::types::*;
 use nalgebra::{DMatrix, DVector};
 use std::cell::RefCell;
@@ -144,8 +144,15 @@ pub(crate) fn gradient_route_summary(
     model: &CompiledModel, population: &Population, requested: GradientMethod,
 ) -> String {
     let (mut analytic, mut fd) = (0usize, 0usize);
-    for subject in &population.subjects {
-        match resolve_gradient_method_for_reporting(model, subject, &model.default_params.theta) {
+    // On the pool: an IOV subject's route probe records a real gradient (see
+    // `fd_fallback_warning_skipping`).
+    let subjects = &population.subjects;
+    let theta = &model.default_params.theta;
+    let routes = crate::par::map(subjects.len(), |i| {
+        resolve_gradient_method_for_reporting(model, &subjects[i], theta)
+    });
+    for route in routes {
+        match route {
             InnerGradientMethod::Analytic => analytic += 1,
             InnerGradientMethod::Fd => fd += 1,
         }
@@ -301,8 +308,19 @@ pub(crate) fn fd_fallback_warning_skipping(
     let zeros = vec![0.0; model.n_eta];
     let n_total = population.subjects.len();
     let (mut n_survival, mut n_shape) = (0usize, 0usize);
-    for s in &population.subjects {
-        match subject_inner_fd_reason(model, s, theta, &zeros) {
+    // Per subject on the pool: each probe records a real gradient, which costs ≈0.4 s on a
+    // 112-dose ODE-twin subject, so a serial loop held the fit on one core for ≈40 s
+    // before its first inner solve. The probes also read thread-locals (forced FD via
+    // `GradientMethod::forced_fd`, the ODE override and inner settings, the fit id), so they
+    // are right only on the fit pool, whose workers carry the fit's scope
+    // (`pool::FitScope::install_on_worker`); `fit_inner` runs there. Called from elsewhere, they would
+    // see the global pool's defaults.
+    let subjects = &population.subjects;
+    let reasons = crate::par::map(subjects.len(), |i| {
+        subject_inner_fd_reason(model, &subjects[i], theta, &zeros)
+    });
+    for reason in reasons {
+        match reason {
             Some(InnerFdReason::Survival) => n_survival += 1,
             Some(InnerFdReason::Shape) => n_shape += 1,
             None => {}
@@ -416,20 +434,26 @@ fn iov_fd_fallback_warning(
     let n_total = population.subjects.len();
     let mut n_fd = 0usize;
     let mut reasons: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for subject in &population.subjects {
+    // On the pool, as the non-IOV probe: each route probe records a real gradient.
+    let subjects = &population.subjects;
+    let fd_reasons = crate::par::map(subjects.len(), |i| {
+        let subject = &subjects[i];
         // A refused subject's search is skipped, so it runs no gradient of either kind.
         if refused_skipped && crate::stats::likelihood::iov_refuses_frem(model, subject) {
-            continue;
+            return None;
         }
         // A subject with no observations has a prior-only inner problem and no data gradient of
         // either kind (`subject_inner_runs_fd`'s rule); the route is `None` for its empty list.
         if subject.obs_times.is_empty() && subject.obs_records.is_empty() {
-            continue;
+            return None;
         }
-        if iov_inner_subject_route(model, subject, theta).is_none() {
-            n_fd += 1;
-            *reasons.entry(iov_fd_reason(model, subject)).or_insert(0) += 1;
-        }
+        iov_inner_subject_route(model, subject, theta)
+            .is_none()
+            .then(|| iov_fd_reason(model, subject))
+    });
+    for reason in fd_reasons.into_iter().flatten() {
+        n_fd += 1;
+        *reasons.entry(reason).or_insert(0) += 1;
     }
     // Mirror the non-IOV contract, its #926 clause included: warn for a *mixed*
     // population, and for an all-FD one whose model-level report still claims analytic
@@ -595,8 +619,6 @@ pub struct EbeResult {
     /// point is not a fallback, so this and `used_fallback` are never both set (#2589).
     /// Always false under every other `inner_optimizer` (#2571).
     pub nm_polished: bool,
-    /// L2 gradient norm at the solution; 0.0 when Nelder-Mead was used.
-    pub grad_norm: f64,
     pub nll: f64,
     /// Per-occasion kappas (empty when n_kappa == 0).
     /// `kappas[k]` corresponds to the k-th unique occasion (same order as
@@ -640,7 +662,7 @@ pub struct EbeResult {
 ///   start-dependent point (slow-tests red since #1389, #1474). These models keep the
 ///   historical solve; the seed's speedup was measured on PK surfaces and is retained there.
 fn inner_seed_declined(model: &CompiledModel, subject: &Subject) -> bool {
-    if model.n_kappa > 0 && !subject.occasions.is_empty() {
+    if iov_route(model, subject) {
         return true;
     }
     if analytic_inner_common_bail(model) {
@@ -825,7 +847,7 @@ fn analytic_inner_seed_hessian(
 pub(crate) fn analytic_terminal_work(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta: &[f64],
 ) -> Option<(DMatrix<f64>, DMatrix<f64>)> {
-    if model.n_kappa > 0 && !subject.occasions.is_empty() {
+    if iov_route(model, subject) {
         return None;
     }
     if !crate::estimation::gauss_hermite::analytic_score_supported(model) {
@@ -949,7 +971,7 @@ impl EbeVariance {
     ) -> Self {
         let sheiner_beal =
             !interaction && crate::types::FitOptions::agq_nodes_for(method, n_agq).is_none();
-        if sheiner_beal && model.error_spec.has_f_dependent_variance() {
+        if sheiner_beal && model.has_f_dependent_variance() {
             Self::Population
         } else {
             Self::Conditional
@@ -1013,10 +1035,10 @@ pub(crate) struct InnerSolvePolicy {
     /// zero — a subject with no observations, a random effect no prediction reads — is taken
     /// for the cold placeholder at every evaluation and re-runs the guarded multi-start each
     /// time, which cannot move it: on `examples/mm_iv.ferx` with one unused η, 920 multi-starts
-    /// in 470 solves, none of which moved an EBE. Unlike `init_is_mode` it does not say the
-    /// starts are modes *at these parameters*, so the IOV solve's start gates — its seed gate
-    /// and, since #2730, its multi-start gate — read only that and still apply: an IOV
-    /// subject's exactly-zero mode is cold there at every evaluation. Set by
+    /// in 470 solves, none of which moved an EBE. The IOV solve's seed and multi-start gates
+    /// read it too, for a start that carries κ̂ as well as η̂ (#2900). Unlike `init_is_mode` it
+    /// does not say the starts are modes *at these parameters*, so the IOV solve's start
+    /// certificates read only that. Set by
     /// [`PrevEtas::Solved`]; `false`, the `Default`, otherwise.
     pub(crate) init_is_warm: bool,
     /// Return a warm start unchanged when [`FallbackCertifier::certifies_in_place`] already
@@ -1046,6 +1068,12 @@ pub(crate) struct InnerSolvePolicy {
     /// quadrature, whose objective is that constant; quadrature, IMP and the rest keep the
     /// solve. `false`, the `Default`, solves.
     pub(crate) skip_refused: bool,
+    /// Restart from a small kick of each informative coordinate of the returned EBE and keep a
+    /// lower mode ([`kink::kick_restarts`], #3159), where a second mode a barrier away is
+    /// otherwise reported as the subject's EBE. `[fit_options] inner_kick`, in every solve: kicked
+    /// in the final pass only, a fit's #833 recovery scores the warm, unkicked EBEs lower on OFV
+    /// and reports them (#3159 review). `false`, the `Default`.
+    pub(crate) kick: bool,
 }
 
 impl InnerSolvePolicy {
@@ -1067,6 +1095,7 @@ impl InnerSolvePolicy {
             keep_certified_start: false,
             unseeded_iov_warm: false,
             skip_refused: skips_refused_subjects(options),
+            kick: options.inner_kick,
         }
     }
 
@@ -1602,6 +1631,10 @@ thread_local! {
     /// [`InnerExit::Stuck`] exits of the inner searches on this thread, for the tests'
     /// fixture premises.
     pub(crate) static STUCK_EXITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Steps an ODE objective's search asked the gradient to verify
+    /// ([`exact_step_verified_by_gradient`], #3282).
+    pub(crate) static ODE_GRADIENT_VERIFICATIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     /// Nelder–Mead recoveries on this thread: `argmin_inner_fallback` and
     /// `FallbackCertifier::nelder_mead_recover` calls.
     pub(crate) static NM_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1718,10 +1751,11 @@ fn inner_stall_enabled(model: &CompiledModel, subject: &Subject) -> bool {
 /// [`inner_stall_enabled`] extended with the **parameter-dependent** flip-flop reroute
 /// (#1519).
 ///
-/// `effective_for` sees only the subject-static reroutes. A transit / IG closed form is *also*
+/// `effective_for` sees only the subject-static reroutes. An IG closed form is *also*
 /// rerouted to its ODE twin whenever the individual parameters leave the exponential-tilting
-/// domain (`ke ≥ KTR` for transit, `ke ≥ 1/(2·MAT·CV²)` for IG) — the flip-flop regime, decided
-/// per `(θ, η)` by [`crate::pk::effective_model_for_eval`]. That reroute is the one the outer
+/// domain (`ke ≥ 1/(2·MAT·CV²)`) — the flip-flop regime, decided per `(θ, η)` by
+/// [`crate::pk::effective_model_for_eval`]. (Transit was too, `ke ≥ KTR`, until #3258 served
+/// every rate in closed form; the measurements below are of that transit reroute.) That reroute is the one the outer
 /// loop walks into: the fit starts in-domain and closed form, then `θ` drifts across the
 /// abscissa and every likelihood evaluation for the subject becomes an RK45 solve.
 ///
@@ -2157,12 +2191,13 @@ pub(crate) fn find_ebe_for_stage_with_prev(
         restarts,
         schedule.as_ref(),
         // The historical seed, as `find_ebe_with_variance` uses; only the convention, the
-        // #2013 screen and the #2095 twin seed come from the stage.
+        // #2013 screen, the #2095 twin seed and the #3159 kicks come from the stage.
         InnerSolvePolicy {
             ebe_variance: EbeVariance::for_options(stage, model),
             screen: stage.inner_screen,
             twin_seed: stage.inner_twin_seed,
             skip_refused: skips_refused_subjects(stage),
+            kick: stage.inner_kick,
             ..InnerSolvePolicy::default()
         }
         .with_prev_etas(prev),
@@ -2456,6 +2491,9 @@ pub(crate) fn recording_handle() -> Option<RecordingHandle> {
     INNER_RECORDING.with(|r| r.borrow().clone())
 }
 
+#[path = "inner_kink.rs"]
+mod kink;
+
 /// Run `f` with this thread writing to `handle`, then restore what it wrote to before — on
 /// every exit path, a panic included, so a recorded fit that panics on a cached pool worker
 /// cannot leave its handle armed there (#2379).
@@ -2558,6 +2596,45 @@ fn find_ebe_impl_from(
     schedule: Option<&pk::event_driven::EventSchedule>, policy: InnerSolvePolicy,
     predicted_from: Option<PredictedFrom<'_>>,
 ) -> EbeResult {
+    let ebe = find_ebe_routed(
+        model,
+        subject,
+        params,
+        max_iter,
+        tol,
+        eta_init,
+        mu_k,
+        restarts,
+        schedule,
+        policy,
+        predicted_from,
+    );
+    // Every consumer sizes κ̂ by the occasion groups (`stacked_mode`, the R-matrix, fitrx),
+    // so the route must hand back exactly that many blocks or the subject is silently
+    // declined to FD (#3233). Checked at the exit so it covers both routes. Any
+    // `hard_reject` is exempt: the outer loop never stacks one (the nested `unprepared`
+    // placeholder carries no κ; the ODE-IOV start reject and the cancelled placeholder
+    // carry theirs). The flag is read rather than `unprepared` itself, which would build
+    // the subject's layout once more
+    // (`an_ebe_search_builds_the_subject_layout_a_fixed_number_of_times`).
+    debug_assert!(
+        ebe.hard_reject || ebe.kappas.len() == kappa_group_count(model, subject),
+        "subject {}: {} κ blocks returned, {} occasion groups",
+        subject.id,
+        ebe.kappas.len(),
+        kappa_group_count(model, subject),
+    );
+    ebe
+}
+
+/// The body of [`find_ebe_impl_from`]: picks the IOV or the η-only search.
+#[allow(clippy::too_many_arguments)]
+fn find_ebe_routed(
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, max_iter: usize, tol: f64,
+    eta_init: Option<&[f64]>, mu_k: Option<&[f64]>, restarts: usize,
+    schedule: Option<&pk::event_driven::EventSchedule>, policy: InnerSolvePolicy,
+    predicted_from: Option<PredictedFrom<'_>>,
+) -> EbeResult {
     if inner_profile_enabled() {
         PROFILE_INNER_SOLVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -2580,7 +2657,6 @@ fn find_ebe_impl_from(
             converged: false,
             used_fallback: false,
             nm_polished: false,
-            grad_norm: 0.0,
             nll: SUBJECT_SENTINEL_NLL,
             kappas: Vec::new(),
             hard_reject: true,
@@ -2590,10 +2666,12 @@ fn find_ebe_impl_from(
     }
 
     // ── IOV branch ─────────────────────────────────────────────────────────
-    // When the model has kappa declarations AND this subject has occasion labels,
+    // When the model has kappa declarations AND this subject has an occasion group (a
+    // dose-only occasion counts, #3233),
     // optimize over the flat vector [bsv_eta (n_eta), kappa_1 (n_kappa), ..., kappa_K (n_kappa)].
-    if model.n_kappa > 0 && !subject.occasions.is_empty() {
-        if policy.skip_refused && crate::stats::likelihood::iov_refuses_frem(model, subject) {
+    if iov_route(model, subject) {
+        let refused = crate::stats::likelihood::iov_refuses_frem(model, subject);
+        if policy.skip_refused && refused {
             return refused_iov_ebe(model, subject);
         }
         let ebe = find_ebe_iov_seeded(
@@ -2607,7 +2685,10 @@ fn find_ebe_impl_from(
             restarts,
             policy.ebe_variance,
             policy.init_is_mode,
+            // A refused subject's zeros are `refused_iov_ebe`'s placeholder, not a solve.
+            policy.init_is_warm && !refused,
             if policy.unseeded_iov_warm { InnerHessianSeed::None } else { policy.seed },
+            policy.kick,
         );
         #[cfg(test)]
         with_recording(|r| {
@@ -2690,8 +2771,8 @@ type ScreenDescent = Option<(Vec<f64>, InnerExit, f64)>;
 /// `init_is_mode` is the caller's certificate that `eta_init` came from a solve, which makes
 /// any `Some` warm, zeros included: a converged mode at these parameters
 /// ([`InnerSolvePolicy::init_is_mode`], #2076) or a mode an earlier inner pass returned
-/// ([`InnerSolvePolicy::init_is_warm`]); the non-IOV solve passes either
-/// ([`InnerSolvePolicy::is_warm`]), the IOV solve the first.
+/// ([`InnerSolvePolicy::init_is_warm`]); the solve's start gates pass either
+/// ([`InnerSolvePolicy::is_warm`]), the IOV solve's start certificates the first.
 fn is_warm_start(eta_init: Option<&[f64]>, init_is_mode: bool) -> bool {
     eta_init.is_some_and(|w| init_is_mode || w.iter().any(|&v| v != 0.0))
 }
@@ -2700,6 +2781,53 @@ fn is_warm_start(eta_init: Option<&[f64]>, init_is_mode: bool) -> bool {
 /// `find_ebe_impl`). Two solves reaching the *same* mode by different paths agree far below
 /// this; the second modes it exists for are separated by O(1).
 const COLD_SEED_TIE_TOL: f64 = 1e-9;
+
+/// The walks an EBE solve keeps for reading the mode's predictions back (#3042): the first point
+/// to reach the lowest value scored, and the latest point tied with it bit for bit. The mode can
+/// tie a point an ulp beside it, walked before it (macOS arm64, `mm_oral` subject 1) or after it
+/// (a line-search trial), so one slot keeps the earlier of a tie and the other the later, and the
+/// mode is found either way. The mode is not always the lowest value: a candidate scoring lower
+/// by under the multistart's `1e-9` is rejected, yet takes the first slot. A tie between three
+/// points, or a mode that is not the lowest, is walked again: only a copy is lost, never a value.
+#[derive(Default)]
+struct KeptWalks([Option<(Vec<u64>, f64, Vec<f64>)>; 2]);
+
+impl KeptWalks {
+    /// The value of a kept walk at exactly `e`.
+    fn held(&self, e: &[f64]) -> Option<f64> {
+        self.0.iter().flatten().find(|(k, ..)| same_bits(k, e)).map(|w| w.1)
+    }
+
+    /// Keep `(e, v, preds)` if `v` is a real value that is a new lowest or ties it.
+    fn offer(&mut self, e: &[f64], v: f64, preds: &[f64]) {
+        let slot = match &self.0[0] {
+            _ if !crate::stats::likelihood::is_usable_subject_nll(v) => return,
+            None => 0,
+            Some(b) if v < b.1 => 0,
+            Some(b) if v == b.1 => 1,
+            Some(_) => return,
+        };
+        let (k, bv, p) = self.0[slot].get_or_insert_with(Default::default);
+        k.clear();
+        k.extend(e.iter().map(|x| x.to_bits()));
+        *bv = v;
+        p.clear();
+        p.extend_from_slice(preds);
+    }
+
+    /// The predictions kept at exactly `mode`, if `n_obs` long.
+    fn take_at(self, mode: &[f64], n_obs: usize) -> Option<Vec<f64>> {
+        self.0
+            .into_iter()
+            .flatten()
+            .find(|(k, _, p)| same_bits(k, mode) && p.len() == n_obs)
+            .map(|w| w.2)
+    }
+}
+
+fn same_bits(k: &[u64], e: &[f64]) -> bool {
+    k.len() == e.len() && k.iter().zip(e).all(|(&b, &x)| b == x.to_bits())
+}
 
 /// One inner solve. `cold_seed = false` is the normal solve: the policy's Hessian seed is
 /// used only on a genuinely warm start. `cold_seed = true` forces the seed onto a cold start,
@@ -2811,7 +2939,7 @@ fn find_ebe_solve(
     // `agrad`'s scratch for its analytic-gradient call, kept separate from `obj`'s above.
     // The `match analytic_eta_nll_gradient_with_schedule(...) { ... }` below has its
     // scrutinee's `&mut …borrow_mut()` temporaries live for the *whole* match — including
-    // the `None` arm, which calls `gradient_fd(&obj, ..)` and so re-enters `obj` while
+    // the `None` arm, which calls `fd` and so re-enters `obj` while
     // those borrows are still outstanding. Sharing one RefCell pair between `obj` and
     // `agrad` would panic there with "already borrowed"; separate cells keep the fallback
     // re-entrant.
@@ -2880,15 +3008,14 @@ fn find_ebe_solve(
         key.extend(e.iter().map(|x| x.to_bits()));
         m.push((key, v));
     };
-    // The best point the walk has scored this solve, with the predictions it left: the 4-slot
+    // The best points the walk has scored this solve, with the predictions they left: the 4-slot
     // memo above decides which value a lookup returns (a fused gradient pass's value can sit
     // beside the walk's), and only on its miss is the walk's own, a pure function of η, read
     // back from here instead of walked again. The solve reads back one point's predictions —
-    // the mode's, which is the lowest value it scored — so one entry is all that is kept
-    // (not a vector per η the search and its finite-difference probes visited), written only
-    // on an improvement and read without a copy. An ODE walk is what a repeat is worth
-    // skipping; a closed form re-walks for less than the lookup costs.
-    let best_walk: RefCell<Option<(Vec<u64>, f64, Vec<f64>)>> = RefCell::new(None);
+    // the mode's, normally the lowest value it scored — so [`KeptWalks`] holds two entries, not
+    // a vector per η the search and its finite-difference probes visited. An ODE walk is what a
+    // repeat is worth skipping; a closed form re-walks for less than the lookup costs.
+    let best_walk: RefCell<KeptWalks> = RefCell::new(KeptWalks::default());
     let track_walks = model.ode_spec.is_some();
     let obj = |e: &[f64]| -> f64 {
         if let Some(v) = memo_get(e) {
@@ -2899,21 +3026,12 @@ fn find_ebe_solve(
             memo_put(e, v);
             return v;
         }
-        let held = best_walk.borrow().as_ref().and_then(|(k, v, _)| {
-            (k.len() == e.len() && k.iter().zip(e).all(|(&b, &x)| b == x.to_bits())).then_some(*v)
-        });
+        let held = best_walk.borrow().held(e);
         let v = if let Some(v) = held {
             v
         } else {
             let v = obj_uncached(e);
-            let mut best = best_walk.borrow_mut();
-            if v.is_finite() && best.as_ref().is_none_or(|b| v < b.1) {
-                let (k, bv, p) = best.get_or_insert_with(Default::default);
-                k.clear();
-                k.extend(e.iter().map(|x| x.to_bits()));
-                *bv = v;
-                p.clone_from(&pred_recycle.borrow());
-            }
+            best_walk.borrow_mut().offer(e, v, &pred_recycle.borrow());
             v
         };
         memo_put(e, v);
@@ -2942,7 +3060,6 @@ fn find_ebe_solve(
             converged: true,
             used_fallback: false,
             nm_polished: false,
-            grad_norm: 0.0,
             nll,
             kappas: Vec::new(),
             hard_reject: false,
@@ -2997,6 +3114,17 @@ fn find_ebe_solve(
     let opted_out = inner_analytic_opted_out(model);
     let profile = inner_profile_enabled();
     let fused_first_gradient = RefCell::new(None::<Vec<f64>>);
+    // Central differences, both FD arms below (#2868).
+    let integrating_step = model_integrating_fd_step(model);
+    // Finite-difference gradients this solve has taken: the provenance the gradient-verified
+    // ODE step reads ([`GradExact`], #3282 review).
+    let fd_taken = std::cell::Cell::new(0usize);
+    let fd = |e: &[f64]| {
+        fd_taken.set(fd_taken.get() + 1);
+        #[cfg(test)]
+        INNER_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1, c.get().2 + 1)));
+        ebe_gradient_fd(&obj, e, None, n_eta, integrating_step.filter(|_| stall_at(e)))
+    };
     // The gradient a fused pass ([`PrimeFn`]) took at the exact bits of its point.
     let primed: RefCell<Option<(Vec<u64>, Vec<f64>)>> = RefCell::new(None);
     let agrad = |e: &[f64]| -> Vec<f64> {
@@ -3025,11 +3153,7 @@ fn find_ebe_solve(
             g
         };
         if !use_analytic {
-            return exact().unwrap_or_else(|| {
-                #[cfg(test)]
-                INNER_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1, c.get().2 + 1)));
-                gradient_fd(&obj, e, n_eta)
-            });
+            return exact().unwrap_or_else(|| fd(e));
         }
         let t0 = GRADIENT_TIMINGS.start();
         // Invalidated by emptying, so the key buffer survives for the refill below.
@@ -3099,9 +3223,7 @@ fn find_ebe_solve(
                     GRADIENT_TIMINGS.record_analytic(t0);
                     return g;
                 }
-                #[cfg(test)]
-                INNER_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1, c.get().2 + 1)));
-                let g = gradient_fd(&obj, e, n_eta);
+                let g = fd(e);
                 GRADIENT_TIMINGS.record_fd(t0);
                 if profile {
                     PROFILE_INNER_FD_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3271,6 +3393,10 @@ fn find_ebe_solve(
             stop_precond,
             &stall_at,
             short_line_search,
+            &|| !kink::kink_suspected(model, policy.kick) && fd_taken.get() == 0,
+            // Not on every model (#3159 land): on by default it fired 390 times in a smooth
+            // transit fit, and the EBEs it moved broke BOBYQA's convergence.
+            kink::kink_escape_allowed(model, use_analytic, policy.kick),
         )
     };
 
@@ -3421,6 +3547,8 @@ fn find_ebe_solve(
                 #[cfg(test)]
                 TWIN_SEEDS_RUN.with(|n| n.set(n.get() + 1));
                 let mut cand = start;
+                // No kink escape on this probe (#3159 review): it is a short, independent
+                // exploration of the flip-flop twin, not the primary solve.
                 let ok = inner_minimize_with_grad(
                     &obj,
                     &agrad,
@@ -3432,6 +3560,7 @@ fn find_ebe_solve(
                     None,
                     stop_precond,
                     &stall_at,
+                    false,
                     false,
                 );
                 if cand.iter().all(|v| v.is_finite()) {
@@ -3454,13 +3583,14 @@ fn find_ebe_solve(
         // subject sits where `η_ka` and `η_V` move together (`ka ↔ CL/V`), and a cold
         // BFGS from η = 0 and every axis seed descend into the same shallower basin.
         // The screen scores `policy.screen` quasi-random points from `N(0, 4Ω)`, keyed
-        // by the subject's ID, and descends from the `SCREEN_TOP_K` lowest. A descent
+        // by the subject's ID, and descends from spread-out starts among the lowest until
+        // three descents end apart or `SCREEN_MAX_DESCENTS` have run (#3178). A descent
         // replaces the incumbent only when it is lower by more than the same `1e-9` the
         // axis scan uses AND lies more than `SCREEN_MIN_OMEGA_DIST` from it in the Ω⁻¹
         // metric: a descent that reconverges to the incumbent's basin, whatever its
         // objective, never moves the EBE. So a unimodal subject is bit-identical to
-        // `inner_screen = 0`, at the price of `N` objective evaluations and `K` descents
-        // per cold solve.
+        // `inner_screen = 0`, at the price of `N` objective evaluations and up to
+        // `SCREEN_MAX_DESCENTS` descents per cold solve.
         if policy.screen > 0 {
             let shared = screen_share.and_then(|c| c.borrow_mut().take());
             let descents: Vec<ScreenDescent> = match shared {
@@ -3501,11 +3631,12 @@ fn find_ebe_solve(
             }
         }
         // Reset / TV-covariate subjects (family 1) scan every coordinate, exactly
-        // as before — bit-identical. Everyone else (family 2) is probed per
+        // as before — bit-identical; an inert first-record reset does not count (#2081).
+        // Everyone else (family 2) is probed per
         // coordinate and scans only the weakly-identified ones, so well-informed
         // subjects pay just `2·n_eta` cheap objective evaluations and their EBE
         // stays bit-identical to `inner_restarts = 0` (no seed solve runs).
-        let scan_all = subject.has_resets() || subject.has_tv_covariates();
+        let scan_all = subject.has_effective_resets() || subject.has_tv_covariates();
         let scan_coord: Vec<bool> = if scan_all {
             vec![true; n_eta]
         } else {
@@ -3522,6 +3653,8 @@ fn find_ebe_solve(
             restarts,
             Some(&params.omega.matrix),
         ) {
+            // No kink escape on this probe (#3159 review): a restart seed already starts at a
+            // sizeable step, not on the search's own mode.
             let ok = inner_minimize_with_grad(
                 &obj,
                 &agrad,
@@ -3533,6 +3666,7 @@ fn find_ebe_solve(
                 None,
                 stop_precond,
                 &stall_at,
+                false,
                 false,
             );
             if cand.iter().all(|v| v.is_finite()) {
@@ -3549,6 +3683,54 @@ fn find_ebe_solve(
             }
         }
         MULTISTART_PROFILE.record(twin_moved, screen_moved, axis_moved);
+    }
+
+    // Kick restarts around the incumbent (#3159): a second mode a barrier away. Each probe is
+    // capped and cheap; the walk's end point is re-descended to the search's own tolerance
+    // before it is compared and adopted (`kink::kick_restarts`'s `finish`, #3159 review).
+    if policy.kick {
+        let sds: Vec<f64> =
+            omega_prior_diag(&params.omega, n_eta).iter().map(|p| p.var.max(0.0).sqrt()).collect();
+        let probe = |cand: &mut Vec<f64>| {
+            inner_minimize_with_grad(
+                &obj,
+                &agrad,
+                cand,
+                n_eta,
+                max_iter.min(kink::KICK_MAX_ITER),
+                tol,
+                precond.as_deref(),
+                None,
+                stop_precond,
+                &stall_at,
+                false,
+                false,
+            );
+        };
+        let finish = |cand: &mut Vec<f64>| {
+            inner_minimize_with_grad(
+                &obj,
+                &agrad,
+                cand,
+                n_eta,
+                max_iter,
+                tol,
+                precond.as_deref(),
+                None,
+                stop_precond,
+                &stall_at,
+                false,
+                use_analytic,
+            )
+        };
+        if let Some((cand, cand_nll, ok)) =
+            kink::kick_restarts(&eta, nll, &sds, &obj, probe, finish)
+        {
+            nll = cand_nll;
+            eta = cand;
+            ebe_exit = ok;
+            used_fallback = false;
+        }
     }
 
     // ── Runaway-EBE guard (#958) ───────────────────────────────────────────
@@ -3655,9 +3837,8 @@ fn find_ebe_solve(
     let ipreds = if at_mode(&preds_at.borrow()) && pred_recycle.borrow().len() == n_obs {
         Some(pred_recycle.take())
     } else {
-        // The last walk was another point (a finite-difference probe beside the mode).
-        let kept =
-            best_walk.take().filter(|(k, _, p)| at_mode(k) && p.len() == n_obs).map(|(_, _, p)| p);
+        // The last walk was another point (a line-search trial beside the mode).
+        let kept = best_walk.take().take_at(&eta_true, n_obs);
         #[cfg(test)]
         BEST_WALK_RESTORES.with(|c| c.set(c.get() + usize::from(kept.is_some())));
         kept
@@ -3672,7 +3853,6 @@ fn find_ebe_solve(
         converged: ebe_exit.converged(),
         used_fallback,
         nm_polished: ebe_exit == InnerExit::NmMoved,
-        grad_norm: 0.0, // not computed to avoid extra FD calls; available via nll.is_finite()
         nll,
         kappas: Vec::new(),
         hard_reject: false,
@@ -3780,18 +3960,13 @@ pub(crate) fn ebe_h_matrices_at(
     })
 }
 
-/// Whether `subject`'s `H` is the IOV one: the same branch `find_ebe_impl` takes.
-fn iov_h_route(model: &CompiledModel, subject: &Subject) -> bool {
-    model.n_kappa > 0 && !subject.occasions.is_empty()
-}
-
 /// One subject's `H` at its EBE, by the rule the inner loop finishes with and with no captured
 /// Jacobian. `kappas` is read on the IOV route only.
 fn ebe_h_matrix_of(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta: &[f64],
     kappas: &[DVector<f64>],
 ) -> DMatrix<f64> {
-    if iov_h_route(model, subject) {
+    if iov_route(model, subject) {
         iov_ebe_h_matrix(model, subject, params, eta, kappas)
     } else {
         let schedule = cacheable_schedule(model, subject);
@@ -3822,6 +3997,28 @@ thread_local! {
     /// on the analytic route" distinguishable from "no step ran" (#2209).
     pub(crate) static INNER_AGRAD_ROUTE: std::cell::Cell<(usize, usize, usize)> =
         const { std::cell::Cell::new((0, 0, 0)) };
+    /// The integrating step taken (`None`: the roundoff step) and the `origin` of every
+    /// `ebe_gradient_fd` call on this thread, so a test can read which step and which origin
+    /// each inner solve differenced with (#2868, #3145). `None` until a
+    /// test arms it ([`arm_ebe_fd_calls`]), so the worker threads of the cached fit pools,
+    /// which nothing arms, do not grow it across the lib test run.
+    pub(crate) static EBE_FD_CALLS: RefCell<Option<Vec<EbeFdCall>>> = const { RefCell::new(None) };
+}
+
+/// One `ebe_gradient_fd` call: the integrating step it took, if it did, and its `origin`.
+#[cfg(test)]
+pub(crate) type EbeFdCall = (Option<f64>, Option<Vec<f64>>);
+
+/// Start recording [`EBE_FD_CALLS`] on this thread, from empty.
+#[cfg(test)]
+pub(crate) fn arm_ebe_fd_calls() {
+    EBE_FD_CALLS.with(|c| *c.borrow_mut() = Some(Vec::new()));
+}
+
+/// The calls recorded on this thread since [`arm_ebe_fd_calls`], disarming it.
+#[cfg(test)]
+pub(crate) fn take_ebe_fd_calls() -> Vec<EbeFdCall> {
+    EBE_FD_CALLS.with(|c| c.borrow_mut().take()).expect("arm_ebe_fd_calls before take_ebe_fd_calls")
 }
 
 /// IOV inner optimizer: optimizes [bsv_psi, kappa_1, ..., kappa_K] jointly,
@@ -3849,7 +4046,9 @@ fn find_ebe_iov(
         0,
         ebe_variance,
         init_is_mode,
+        false,
         InnerHessianSeed::GaussNewton,
+        false,
     )
 }
 
@@ -3859,7 +4058,7 @@ fn find_ebe_iov(
 fn find_ebe_iov_seeded(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, max_iter: usize, tol: f64,
     eta_init: Option<&[f64]>, mu_k: Option<&[f64]>, restarts: usize, ebe_variance: EbeVariance,
-    init_is_mode: bool, seed: InnerHessianSeed,
+    init_is_mode: bool, init_is_warm: bool, seed: InnerHessianSeed, kick: bool,
 ) -> EbeResult {
     let n_eta = model.n_eta;
     let n_kappa = model.n_kappa;
@@ -3929,6 +4128,10 @@ fn find_ebe_iov_seeded(
         None => eta_init,
     };
     let mut x = iov_initial_vector(n_eta, n_flat, &mu, warm);
+    // A solved start is warm only when it carries κ̂ too (#2900): an all-zero η̂-only one (the
+    // ODE+IOV cache's, a nested subject's) restarts κ at 0, which the multi-start still scans.
+    let joint = warm.is_some_and(|w| w.len() == n_flat);
+    let warm_start = is_warm_start(eta_init, init_is_mode || (init_is_warm && joint));
     #[cfg(test)]
     with_recording(|r| {
         r.starts.push(IovStart {
@@ -4109,6 +4312,18 @@ fn find_ebe_iov_seeded(
             frozen,
         )
     };
+    // Central differences, every FD arm below: stepped from η, not ψ (#2868).
+    let integrating_step = model_integrating_fd_step(model);
+    // Finite-difference gradients this solve has taken: the provenance the gradient-verified
+    // ODE step reads ([`GradExact`], #3282 review). Not `analytic_iov_inner`: a subject outside
+    // it (a correlated residual) still takes the kernel's exact gradient below.
+    let fd_taken = std::cell::Cell::new(0usize);
+    let fd = |p: &[f64]| {
+        fd_taken.set(fd_taken.get() + 1);
+        #[cfg(test)]
+        IOV_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1 + 1)));
+        ebe_gradient_fd(&obj, p, Some(&mu), n_flat, integrating_step.filter(|_| stall_at(p)))
+    };
     // The gradient a fused trial ([`PrimeFn`]) took at the exact bits of its point.
     let primed: RefCell<Option<(Vec<u64>, Vec<f64>)>> = RefCell::new(None);
     // The gradient pass scores its value against the declared residual correlation; the
@@ -4133,11 +4348,7 @@ fn find_ebe_iov_seeded(
                     IOV_AGRAD_ROUTE.with(|c| c.set((c.get().0 + 1, c.get().1)));
                     g
                 }
-                None => {
-                    #[cfg(test)]
-                    IOV_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1 + 1)));
-                    gradient_fd(&obj, p, n_flat)
-                }
+                None => fd(p),
             };
         }
         let Some(layout) = &layout else {
@@ -4193,11 +4404,7 @@ fn find_ebe_iov_seeded(
                     IOV_AGRAD_ROUTE.with(|c| c.set((c.get().0 + 1, c.get().1)));
                     g
                 }
-                None => {
-                    #[cfg(test)]
-                    IOV_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1 + 1)));
-                    gradient_fd(&obj, p, n_flat)
-                }
+                None => fd(p),
             },
         }
     };
@@ -4253,7 +4460,6 @@ fn find_ebe_iov_seeded(
             converged: false,
             used_fallback: false,
             nm_polished: false,
-            grad_norm: 0.0,
             nll: start_nll,
             kappas: kappas_vec,
             hard_reject: true,
@@ -4280,7 +4486,7 @@ fn find_ebe_iov_seeded(
         && !model.has_covariate_nn()
         && !matches!(inner_optimizer_mode(), crate::types::InnerOptimizer::NelderMead)
         && !inner_use_lbfgs(n_flat);
-    let iov_seed = (seeded && is_warm_start(eta_init, init_is_mode))
+    let iov_seed = (seeded && warm_start)
         .then(|| {
             let mut st: Vec<f64> = x[..n_eta].iter().zip(mu.iter()).map(|(p, m)| p - m).collect();
             for k in to_kappas(&x) {
@@ -4292,6 +4498,8 @@ fn find_ebe_iov_seeded(
         })
         .flatten()
         .filter(|h| h.nrows() == n_flat && h.ncols() == n_flat);
+    #[cfg(test)]
+    LAST_INITIAL_HESSIAN.with(|h| *h.borrow_mut() = iov_seed.clone());
     // Value/gradient fusion on the line search's full-step trial, as in `find_ebe_solve`:
     // where the gradient pass also scores the value bit-equal to the native objective, the
     // trial runs that one pass — value for the Armijo test, gradient parked in `primed` for the
@@ -4339,6 +4547,8 @@ fn find_ebe_iov_seeded(
         None,
         &stall_at,
         false,
+        &|| !kink::kink_suspected(model, kick) && fd_taken.get() == 0,
+        kink::kink_escape_allowed(model, analytic_iov_inner, kick),
     );
     // On BFGS failure, recover exactly as the non-IOV `find_ebe` does (cold seed = prior
     // mode `bsv_psi = μ`, κ = 0): keep the lower-objective of {BFGS partial, NM restart}
@@ -4426,12 +4636,13 @@ fn find_ebe_iov_seeded(
     // Cost: `2·restarts` descents per scanned coordinate, so linear in the occasions, and
     // on cold solves only; the probes are objective evaluations, `2` per seed. The Sobol
     // screen and the twin seed stay off this path.
-    if restarts > 0 && !is_warm_start(eta_init, init_is_mode) {
+    if restarts > 0 && !warm_start {
         #[cfg(test)]
         EBE_MULTISTARTS_STARTED.with(|n| n.set(n.get() + 1));
         let mut nll = obj(&x);
         let prior = iov_prior_diag(n_eta, n_kappa, k_occasions, nested, params);
-        let scan_all = subject.has_resets() || subject.has_tv_covariates();
+        // An inert first-record reset does not count, as in `find_ebe_solve` (#2081, #3094).
+        let scan_all = subject.has_effective_resets() || subject.has_tv_covariates();
         let sds: Vec<f64> = prior.iter().map(|p| p.var.max(0.0).sqrt()).collect();
         let mut centre = vec![0.0; n_flat];
         centre[..n_eta].copy_from_slice(&mu);
@@ -4466,8 +4677,11 @@ fn find_ebe_iov_seeded(
                     }
                 });
             }
+            // No kink escape on this probe (#3159 review): a restart seed already starts at a
+            // sizeable step, not on the search's own mode.
             let ok = inner_minimize_with_grad(
                 &obj, &agrad, &mut cand, n_flat, max_iter, tol, None, None, None, &stall_at, false,
+                false,
             );
             if cand.iter().all(|v| v.is_finite()) {
                 let cand_nll = obj(&cand);
@@ -4488,6 +4702,54 @@ fn find_ebe_iov_seeded(
             }
         }
         MULTISTART_PROFILE.record(false, false, axis_moved);
+    }
+
+    // Kick restarts around the incumbent (#3159), on the flat `[ψ, κ_1, …, κ_K]`. Each probe is
+    // capped and cheap; the walk's end point is re-descended to the search's own tolerance
+    // before it is compared and adopted (`kink::kick_restarts`'s `finish`, #3159 review).
+    if kick {
+        let nll = obj(&x);
+        let sds: Vec<f64> = iov_prior_diag(n_eta, n_kappa, k_occasions, nested, params)
+            .iter()
+            .map(|p| p.var.max(0.0).sqrt())
+            .collect();
+        let probe = |cand: &mut Vec<f64>| {
+            inner_minimize_with_grad(
+                &obj,
+                &agrad,
+                cand,
+                n_flat,
+                max_iter.min(kink::KICK_MAX_ITER),
+                tol,
+                None,
+                None,
+                None,
+                &stall_at,
+                false,
+                false,
+            );
+        };
+        let finish = |cand: &mut Vec<f64>| {
+            inner_minimize_with_grad(
+                &obj,
+                &agrad,
+                cand,
+                n_flat,
+                max_iter,
+                tol,
+                None,
+                None,
+                None,
+                &stall_at,
+                false,
+                analytic_iov_inner,
+            )
+        };
+        if let Some((cand, _, ok)) = kink::kick_restarts(&x, nll, &sds, &obj, probe, finish) {
+            x = cand;
+            ebe_exit = ok;
+            used_fallback = false;
+        }
     }
 
     let runaway_limit = RUNAWAY_EBE_MAHA_PER_ETA * n_flat as f64;
@@ -4535,7 +4797,6 @@ fn find_ebe_iov_seeded(
         converged: ebe_exit.converged() && nll.is_finite(),
         used_fallback,
         nm_polished: ebe_exit == InnerExit::NmMoved,
-        grad_norm: 0.0,
         nll,
         kappas: kappas_vec,
         hard_reject: false,
@@ -4558,7 +4819,6 @@ fn refused_iov_ebe(model: &CompiledModel, subject: &Subject) -> EbeResult {
         converged: true,
         used_fallback: false,
         nm_polished: false,
-        grad_norm: 0.0,
         nll: crate::stats::likelihood::IOV_FREM_REFUSAL_NLL,
         kappas: (0..k_occasions).map(|_| DVector::zeros(model.n_kappa)).collect(),
         hard_reject: false,
@@ -4674,7 +4934,7 @@ fn compute_jacobian_fd_iov(
     let n_obs = subject.obs_times.len();
     let n_eta = eta.len();
 
-    let mut h = with_fd_jacobian_integration(model, |eps| {
+    let mut h = with_fd_jacobian_integration(model, n_obs, n_eta, |eps| {
         let mut h = DMatrix::zeros(n_obs, n_eta);
         let mut eta_pert = eta.to_vec();
 
@@ -4980,11 +5240,11 @@ fn profile_report_lines() -> Vec<String> {
 /// An eta-dependent `ExpressionScale` obs_scale is **not** a common bail: the adjoint recorder
 /// (`subject_eta_grad` → `adjoint::exact_obs_grads`) applies the quotient on the tape —
 /// `closed_form_finish` on the closed form, `apply_expression_scale` on the ODE static walk *and*
-/// the TV-cov event-driven walk (#534/#486 — the scale is subject-static even under time-varying
-/// covariates, so one post-walk quotient covers both), so both run analytically. The **IOV** inner
+/// the TV-cov event-driven walk (#534/#486; each observation at its own record's parameters
+/// since #3248), so both run analytically. The **IOV** inner
 /// path serves it too (#486): both the closed-form (`record_analytic_events`) and the ODE
 /// (`record_ode_iov`) IOV recorders, reached through `adjoint::exact_obs_grads_in`, apply a
-/// per-occasion-group post-walk quotient, so the IOV scope (pre-#2093 `iov_analytical_supported` /
+/// per-observation post-walk quotient under that occasion's κ, so the IOV scope (pre-#2093 `iov_analytical_supported` /
 /// `ode_iov_supported`, now the adjoint's `recorder_in_scope`) admits `ExpressionScale` and the
 /// inner and outer loops stay matched. Since #2093 the **ODE** inner path consults this common
 /// bail too (via [`analytic_inner_grad_supported_model`]); its per-subject scope is the
@@ -6261,6 +6521,7 @@ fn inner_minimize_with_grad(
     obj: &dyn Fn(&[f64]) -> f64, grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &mut [f64], n: usize,
     max_iter: usize, tol: f64, precond: Option<&[f64]>, hessian_seed: Option<&DMatrix<f64>>,
     stop_precond: Option<&[f64]>, stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool,
+    allow_kink_escape: bool,
 ) -> InnerExit {
     inner_minimize_with_prime(
         obj,
@@ -6275,6 +6536,8 @@ fn inner_minimize_with_grad(
         stop_precond,
         stall_at,
         short_line_search,
+        &|| false,
+        allow_kink_escape,
     )
 }
 
@@ -6292,7 +6555,8 @@ fn inner_minimize_with_prime(
     obj: &dyn Fn(&[f64]) -> f64, prime: Option<&PrimeFn<'_>>, grad: &dyn Fn(&[f64]) -> Vec<f64>,
     x: &mut [f64], n: usize, max_iter: usize, tol: f64, precond: Option<&[f64]>,
     hessian_seed: Option<&DMatrix<f64>>, stop_precond: Option<&[f64]>,
-    stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool,
+    stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool, exact_grad: &GradExact<'_>,
+    allow_kink_escape: bool,
 ) -> InnerExit {
     if matches!(inner_optimizer_mode(), crate::types::InnerOptimizer::NelderMead) {
         // NM's simplex-spread exit is its stopping rule, not a certificate (#1527): measured
@@ -6323,6 +6587,8 @@ fn inner_minimize_with_prime(
             stop_precond,
             stall_at,
             short_line_search,
+            exact_grad,
+            allow_kink_escape,
         )
     } else {
         dense_bfgs_run(
@@ -6338,6 +6604,8 @@ fn inner_minimize_with_prime(
             stop_precond,
             stall_at,
             short_line_search,
+            exact_grad,
+            allow_kink_escape,
         )
     };
     #[cfg(test)]
@@ -6355,6 +6623,8 @@ fn lbfgs_core(
     max_iter: usize, tol: f64, precond: Option<&[f64]>, stop_precond: Option<&[f64]>,
     stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool,
 ) -> bool {
+    // The fallback certifier's polish is a generic recovery primitive used far outside the
+    // primary search (covariance, SIR, profile): no kink escape here (#3159 review).
     lbfgs_run(
         obj,
         None,
@@ -6367,6 +6637,8 @@ fn lbfgs_core(
         stop_precond,
         stall_at,
         short_line_search,
+        &|| false,
+        false,
     )
     .converged()
 }
@@ -6377,6 +6649,7 @@ fn lbfgs_run(
     obj: &dyn Fn(&[f64]) -> f64, prime: Option<&PrimeFn<'_>>, grad: &dyn Fn(&[f64]) -> Vec<f64>,
     x: &mut [f64], n: usize, max_iter: usize, tol: f64, precond: Option<&[f64]>,
     stop_precond: Option<&[f64]>, stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool,
+    exact_grad: &GradExact<'_>, allow_kink_escape: bool,
 ) -> InnerExit {
     let mut s_hist: Vec<Vec<f64>> = Vec::new();
     let mut y_hist: Vec<Vec<f64>> = Vec::new();
@@ -6391,6 +6664,8 @@ fn lbfgs_run(
     let mut stall = 0u32;
     // Accepted non-moves in a row ([`exact_search_stuck`], #2497).
     let mut non_moves = NonMoveStreak::default();
+    // Kink escapes this solve has attempted ([`kink::stall_escape`], #3159).
+    let mut escapes = 0usize;
     let mut best_gnorm = f64::INFINITY;
     // The regime is a property of the *iterate*, not of the start point (#1521 review): a
     // transit/IG subject can begin inside the closed form's domain and cross the flip-flop
@@ -6468,6 +6743,7 @@ fn lbfgs_run(
             f_cur,
             stop_precond,
             enable_stall,
+            exact_grad,
             gnorm_improving,
             &mut line_search_point,
             short_line_search,
@@ -6490,6 +6766,27 @@ fn lbfgs_run(
             x[i] += s[i];
         }
         if stalled {
+            // A stall at a kink is not a minimum unless the gradients around it say so (#3159).
+            // Only with a gradient this solve already trusts to be exact: `stall_escape` reads
+            // the same `grad` closure, and on an FD-gradient ODE objective its samples carry
+            // the same solver noise `enable_stall` exists to tolerate — a model with no kink,
+            // forced to `gradient = fd`, moved OFV -442.3578 to -438.8685 on a measured
+            // example before this gate (#3159 review). `allow_kink_escape` is the caller's
+            // `analytic_inner_grad_supported` / `analytic_iov_inner_supported` verdict, and `inner_kick`.
+            if allow_kink_escape && escapes < kink::MAX_STALL_ESCAPES {
+                escapes += 1;
+                if let Some(e) = kink::stall_escape(obj, grad, x, f_cur, &g) {
+                    x.copy_from_slice(&e.x);
+                    f_cur = e.f;
+                    g = e.g;
+                    s_hist.clear();
+                    y_hist.clear();
+                    rho_hist.clear();
+                    stall = 0;
+                    best_gnorm = f64::INFINITY;
+                    continue;
+                }
+            }
             return InnerExit::Converged;
         }
         enable_stall = enable_stall || stall_at(x);
@@ -6640,6 +6937,8 @@ fn dense_bfgs_core(
     max_iter: usize, tol: f64, precond: Option<&[f64]>, hessian_seed: Option<&DMatrix<f64>>,
     stop_precond: Option<&[f64]>, stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool,
 ) -> bool {
+    // The fallback certifier's polish is a generic recovery primitive used far outside the
+    // primary search (covariance, SIR, profile): no kink escape here (#3159 review).
     dense_bfgs_run(
         obj,
         None,
@@ -6653,6 +6952,8 @@ fn dense_bfgs_core(
         stop_precond,
         stall_at,
         short_line_search,
+        &|| false,
+        false,
     )
     .converged()
 }
@@ -6663,7 +6964,8 @@ fn dense_bfgs_run(
     obj: &dyn Fn(&[f64]) -> f64, prime: Option<&PrimeFn<'_>>, grad: &dyn Fn(&[f64]) -> Vec<f64>,
     x: &mut [f64], n: usize, max_iter: usize, tol: f64, precond: Option<&[f64]>,
     hessian_seed: Option<&DMatrix<f64>>, stop_precond: Option<&[f64]>,
-    stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool,
+    stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool, exact_grad: &GradExact<'_>,
+    allow_kink_escape: bool,
 ) -> InnerExit {
     let seed_inv = seed_h_inv(n, hessian_seed);
     let mut h_inv = init_h_inv(n, precond, seed_inv.as_ref());
@@ -6695,6 +6997,8 @@ fn dense_bfgs_run(
     let mut stall = 0u32;
     // Accepted non-moves in a row ([`exact_search_stuck`], #2497).
     let mut non_moves = NonMoveStreak::default();
+    // Kink escapes this solve has attempted ([`kink::stall_escape`], #3159).
+    let mut escapes = 0usize;
     let mut best_gnorm = f64::INFINITY;
     // The regime is a property of the *iterate*, not of the start point (#1521 review): a
     // transit/IG subject can begin inside the closed form's domain and cross the flip-flop
@@ -6791,6 +7095,7 @@ fn dense_bfgs_run(
             f_cur,
             stop_precond,
             enable_stall,
+            exact_grad,
             gnorm_improving,
             &mut line_search_point,
             short_line_search,
@@ -6809,6 +7114,26 @@ fn dense_bfgs_run(
         let f_old = f_cur;
         f_cur = f_new;
         if stalled {
+            // A stall at a kink is not a minimum unless the gradients around it say so (#3159).
+            // Only with a gradient this solve already trusts to be exact: `stall_escape` reads
+            // the same `grad` closure, and on an FD-gradient ODE objective its samples carry
+            // the same solver noise `enable_stall` exists to tolerate — a model with no kink,
+            // forced to `gradient = fd`, moved OFV -442.3578 to -438.8685 on a measured
+            // example before this gate (#3159 review). `allow_kink_escape` is the caller's
+            // `analytic_inner_grad_supported` / `analytic_iov_inner_supported` verdict, and `inner_kick`.
+            if allow_kink_escape && escapes < kink::MAX_STALL_ESCAPES {
+                escapes += 1;
+                if let Some(e) = kink::stall_escape(obj, grad, x, f_cur, &g) {
+                    x.copy_from_slice(&e.x);
+                    f_cur = e.f;
+                    g = e.g;
+                    h_inv = init_h_inv(n, precond, seed_inv.as_ref());
+                    h_unshaped = true;
+                    stall = 0;
+                    best_gnorm = f64::INFINITY;
+                    continue;
+                }
+            }
             return InnerExit::Converged;
         }
         enable_stall = enable_stall || stall_at(x);
@@ -7047,16 +7372,24 @@ const INNER_FTOL_GNORM_PLATEAU: f64 = 1e-3;
 /// covariate's own variance, so its Mahalanobis distance stays O(1) and it never trips this.
 const RUNAWAY_EBE_MAHA_PER_ETA: f64 = 100.0;
 
-/// Starts the #2013 screen descends from: the lowest-objective Sobol points it scores.
+/// Distinct end points after which the #2013 screen stops descending (see [`screen_walk`]).
 const SCREEN_TOP_K: usize = 3;
+/// Most descents the #2013 screen runs per solve (see [`screen_walk`]). On the #2863 fit
+/// (`inner_restarts = 20`) every `inner_screen` from 100 to 16000 reaches the lower mode
+/// from a cap of 6 (macOS arm64; 3, 4 and 5 each miss at some size); 8 leaves two descents
+/// of headroom. `examples/schnider.ferx` keeps a byte-identical sdtab at every cap, its
+/// single-thread wall time 0.78 s at 3 and 0.85 s at 8 (#3178).
+const SCREEN_MAX_DESCENTS: usize = 8;
+/// The lowest-objective screen points [`screen_walk`] picks its spread-out starts from.
+const SCREEN_POOL: usize = 32;
 /// Scale of the #2013 screen's proposal: `N(0, (2)²·Ω)`, twice the prior SD per axis.
 const SCREEN_SD_MULT: f64 = 2.0;
 /// Least Ω⁻¹-metric distance from the incumbent η̂ at which a #2013 screen descent counts
 /// as a different mode.
 const SCREEN_MIN_OMEGA_DIST: f64 = 0.5;
 
-/// The #2013 screen's descents: one inner minimisation from each of [`screen_starts`]'
-/// points, in order. Reads neither the solve's incumbent nor its metric, so the two cold
+/// The #2013 screen's descents: [`screen_walk`] over [`screen_pool`], each descent one inner
+/// minimisation. Reads neither the solve's incumbent nor its metric, so the two cold
 /// solves of `find_ebe_impl` share them (`find_ebe_solve`'s `screen_share`).
 #[allow(clippy::too_many_arguments)]
 fn screen_descents(
@@ -7065,36 +7398,72 @@ fn screen_descents(
     tol: f64, precond: Option<&[f64]>, stop_precond: Option<&[f64]>,
     stall_at: &dyn Fn(&[f64]) -> bool,
 ) -> Vec<ScreenDescent> {
-    screen_starts(obj, omega, n_eta, n, subject_id)
-        .into_iter()
-        .map(|mut cand| {
-            let ok = inner_minimize_with_grad(
-                obj,
-                agrad,
-                &mut cand,
-                n_eta,
-                max_iter,
-                tol,
-                precond,
-                None,
-                stop_precond,
-                stall_at,
-                false,
-            );
-            cand.iter().all(|v| v.is_finite()).then(|| {
-                let v = obj(&cand);
-                (cand, ok, v)
-            })
+    screen_walk(screen_pool(obj, omega, n_eta, n, subject_id), omega, |mut cand| {
+        // No kink escape on this probe (#3159 review): one of many Sobol-screen points,
+        // not the search's own mode.
+        let ok = inner_minimize_with_grad(
+            obj,
+            agrad,
+            &mut cand,
+            n_eta,
+            max_iter,
+            tol,
+            precond,
+            None,
+            stop_precond,
+            stall_at,
+            false,
+            false,
+        );
+        cand.iter().all(|v| v.is_finite()).then(|| {
+            let v = obj(&cand);
+            (cand, ok, v)
         })
-        .collect()
+    })
 }
 
-/// Starts the #2013 screen keeps: the [`SCREEN_TOP_K`] lowest of `n` Sobol points from
-/// `N(0, (SCREEN_SD_MULT)²·Ω)`, by `obj`, lowest first. A point whose objective is not
-/// finite is dropped. The stream is keyed by [`screen_seed`] of the subject's ID, so it
-/// depends neither on the worker thread nor on the subject's position in the data. Empty
-/// when there is nothing to draw, or more random effects than the Sobol table carries.
-fn screen_starts(
+/// The #2013 screen's walk over `pool` (lowest first): it descends from each point more than
+/// [`SCREEN_MIN_OMEGA_DIST`] from every start before it, in the Ω⁻¹ metric, and stops once
+/// [`SCREEN_TOP_K`] descents have ended that far apart from one another, or after
+/// [`SCREEN_MAX_DESCENTS`]. One mode's basin can be far wider than the start spacing, so a
+/// larger screen, whose lowest points crowd that basin, would otherwise spend every descent
+/// re-finding the one mode and miss a second that a smaller screen reached (#2863, #3178).
+/// Deduplicating by end points needs no basin radius; the price is that a unimodal subject
+/// runs every start the cap allows. A descent that is not finite counts toward the cap
+/// only. Returns every descent, in order.
+fn screen_walk(
+    pool: Vec<Vec<f64>>, omega: &crate::types::OmegaMatrix,
+    mut descend: impl FnMut(Vec<f64>) -> ScreenDescent,
+) -> Vec<ScreenDescent> {
+    let far = |a: &[f64], b: &[f64]| omega_distance(a, b, omega) > SCREEN_MIN_OMEGA_DIST;
+    let mut starts: Vec<Vec<f64>> = Vec::new();
+    let mut ends: Vec<Vec<f64>> = Vec::new();
+    let mut out: Vec<ScreenDescent> = Vec::new();
+    for e in pool {
+        if ends.len() == SCREEN_TOP_K || out.len() == SCREEN_MAX_DESCENTS {
+            break;
+        }
+        if !starts.iter().all(|s| far(s, &e)) {
+            continue;
+        }
+        starts.push(e.clone());
+        let d = descend(e);
+        if let Some((end, _, _)) = &d {
+            if ends.iter().all(|x| far(x, end)) {
+                ends.push(end.clone());
+            }
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// The [`SCREEN_POOL`] lowest of `n` Sobol points from `N(0, (SCREEN_SD_MULT)²·Ω)`, by
+/// `obj`, lowest first; ties keep Sobol order. A point whose objective is not finite is
+/// dropped. The stream is keyed by [`screen_seed`] of the subject's ID, so it depends
+/// neither on the worker thread nor on the subject's position in the data. Empty when
+/// there is nothing to draw, or more random effects than the Sobol table carries.
+fn screen_pool(
     obj: &dyn Fn(&[f64]) -> f64, omega: &crate::types::OmegaMatrix, n_eta: usize, n: usize,
     subject_id: &str,
 ) -> Vec<Vec<f64>> {
@@ -7104,11 +7473,10 @@ fn screen_starts(
     if n == 0 || n_eta == 0 || n_eta > SOBOL_MAX_DIMS || omega.chol.nrows() != n_eta {
         return Vec::new();
     }
-    // The lowest `SCREEN_TOP_K` so far, lowest first. A point goes in after every
-    // kept point it ties (`total_cmp` is a total order), which is the order a
-    // stable sort of all `n` scored points gives, so only the kept starts are
-    // ever copied out of the reused buffers.
-    let mut best: Vec<(f64, Vec<f64>)> = Vec::with_capacity(SCREEN_TOP_K + 1);
+    // The lowest `SCREEN_POOL` so far, lowest first. A point goes in after every kept point
+    // it ties (`total_cmp` is a total order), which is the order a stable sort of all `n`
+    // scored points gives, so only the kept points are ever copied out of the reused buffers.
+    let mut best: Vec<(f64, Vec<f64>)> = Vec::with_capacity(SCREEN_POOL + 1);
     let mut z = DVector::<f64>::zeros(n_eta);
     let mut e = DVector::<f64>::zeros(n_eta);
     for_each_sobol_uniform(n_eta, n, screen_seed(subject_id), |u| {
@@ -7121,9 +7489,9 @@ fn screen_starts(
             return;
         }
         let at = best.partition_point(|(b, _)| b.total_cmp(&v).is_le());
-        if at < SCREEN_TOP_K {
+        if at < SCREEN_POOL {
             best.insert(at, (v, e.as_slice().to_vec()));
-            best.truncate(SCREEN_TOP_K);
+            best.truncate(SCREEN_POOL);
         }
     });
     best.into_iter().map(|(_, e)| e).collect()
@@ -7354,11 +7722,12 @@ fn step_below_resolution(d: &[f64], g: &[f64], f: f64) -> bool {
     dg < 0.0 && -dg <= INNER_FTOL_REL * (1.0 + f.abs())
 }
 
-/// On an **exact** objective (`!enable_stall`), a step whose predicted gain is below the
+/// On an **exact** objective (`!enable_stall`), or an ODE objective with an exact gradient
+/// ([`verifies_by_gradient`], #3282), a step whose predicted gain is below the
 /// objective's resolution ([`step_below_resolution`]) is taken when the gradient verifies it
 /// ([`gradient_verified_step`]: the objective stays within its resolution and the gradient norm
 /// at least halves), without a line search ([`Verdict::Verified`]); otherwise the step goes to
-/// the line search as before.
+/// the line search as before. `None` when the rule does not apply, so the step was not tried.
 ///
 /// Why (#2270): next to the mode the gain a good step can make is below the objective's rounding,
 /// so the Armijo test reads noise. Measured on `examples/warfarin_iov` started from the previous
@@ -7380,18 +7749,63 @@ fn step_below_resolution(d: &[f64], g: &[f64], f: f64) -> bool {
 fn exact_step_verified_by_gradient(
     obj: &dyn Fn(&[f64]) -> f64, prime: Option<&PrimeFn<'_>>, grad: &dyn Fn(&[f64]) -> Vec<f64>,
     x: &[f64], d: &[f64], f: f64, g: &[f64], stop_precond: Option<&[f64]>, enable_stall: bool,
-) -> Verdict {
-    if enable_stall || !step_below_resolution(d, g, f) {
-        return Verdict::Rejected(None);
+    exact_grad: &GradExact<'_>,
+) -> Option<Verdict> {
+    if !verifies_by_gradient(enable_stall, exact_grad()) || !step_below_resolution(d, g, f) {
+        return None;
     }
-    gradient_verified_step(obj, prime, grad, x, d, f, g, stop_precond)
+    #[cfg(test)]
+    if enable_stall {
+        ODE_GRADIENT_VERIFICATIONS.with(|c| c.set(c.get() + 1));
+    }
+    match gradient_verified_step(obj, prime, grad, x, d, f, g, stop_precond) {
+        // The candidate's gradient came from finite differences: not a verification on an ODE
+        // objective, whose FD gradient carries the solver's noise.
+        Verdict::Verified(_, g_cand) if !verifies_by_gradient(enable_stall, exact_grad()) => {
+            Some(Verdict::Rejected(Some(g_cand)))
+        }
+        verdict => Some(verdict),
+    }
+}
+
+/// Whether every inner gradient the solve has taken so far is exact — none from finite
+/// differences — read at each step before and after the candidate's gradient
+/// ([`exact_step_verified_by_gradient`]). The provenance of the evaluations themselves, not a
+/// scope prediction: a subject in the analytic scope can still fall back to FD at a declined
+/// point, and one outside it (an IOV subject with correlated residual rows) can still be served
+/// by the kernel's exact gradient (#3282 review). A solve that has taken one FD gradient stays
+/// out of the ODE arm. Both callers also answer `false` on an objective that may be kinked
+/// (`kink::kink_suspected`), whatever the gradient: there a gradient that halves is not
+/// progress, and the kink escape runs from the stall stop the verified steps would pass.
+type GradExact<'a> = dyn Fn() -> bool + 'a;
+
+/// Whether a sub-resolution step is verified by the gradient before the line search
+/// ([`exact_step_verified_by_gradient`]): on an exact objective (`!enable_stall`), whatever the
+/// gradient (#2270), and on an ODE objective when every inner gradient so far was exact
+/// ([`GradExact`]), #3282.
+///
+/// Why the ODE arm (#3282): next to the mode the gain a good step can make falls below the
+/// objective's resolution there too, so the Armijo test reads rounding, while an exact gradient
+/// still resolves the mode. Measured on the #3234 walk/twin crossing fixture
+/// (`ode_reltol = 1e-10`, FOCEI, IOV, the fit's seeded warm solve, `tol = 1e-12`) re-solved
+/// after moves of the mode of 7.2e-7 and 7.2e-6: the line search backtracked to α ≈ 1e-8 … 2e-6
+/// and accepted `f_new == f`, the gradient norm stopped improving, and the stall stop fired at
+/// ‖∇‖ 5.7e-7 and 1.4e-7, leaving η̂ 1.4e-8 and 4.7e-10 short of the mode a start 1e-3 off
+/// reaches. With this arm both solves take full gradient-verified steps to ‖∇‖ < `tol`, ending
+/// 1.8e-14 and 8.9e-15 from that mode. A finite-difference gradient on an ODE objective
+/// (`gradient = fd`, the FD fallback) carries the solver's noise, so it keeps the line search
+/// and its noise-floor stop. An unseeded warm solve still stops short there: its identity metric
+/// is never shaped by steps this small (the absolute `sᵀy` test of
+/// [`curvature_pair_accepted`]), so its full steps do not halve the gradient.
+fn verifies_by_gradient(enable_stall: bool, exact_grad: bool) -> bool {
+    !enable_stall || exact_grad
 }
 
 /// How far one step goes along `d`, for both BFGS drivers and the dense driver's
 /// steepest-descent reset — written once so the three sites cannot drift (#2280 review).
 ///
-/// In order: an exact objective's gradient-verified sub-resolution step
-/// ([`exact_step_verified_by_gradient`]); else the backtracking line search, trying the full step
+/// In order: a gradient-verified sub-resolution step on an exact objective, or on an ODE one
+/// with an exact gradient ([`exact_step_verified_by_gradient`]); else the backtracking line search, trying the full step
 /// alone at an ODE objective's noise floor ([`step_below_noise_floor`]); there an unverifiable
 /// step is convergence, not a failure, unless the gradient verifies it
 /// ([`gradient_verified_step`]); and no sufficient-decrease step at all is a failure, so the
@@ -7403,9 +7817,10 @@ fn exact_step_verified_by_gradient(
 fn choose_step(
     obj: &dyn Fn(&[f64]) -> f64, prime: Option<&PrimeFn<'_>>, grad: &dyn Fn(&[f64]) -> Vec<f64>,
     x: &[f64], d: &[f64], g: &[f64], f_cur: f64, stop_precond: Option<&[f64]>, enable_stall: bool,
-    gnorm_improving: bool, line_search_point: &mut [f64], short_line_search: bool,
+    exact_grad: &GradExact<'_>, gnorm_improving: bool, line_search_point: &mut [f64],
+    short_line_search: bool,
 ) -> StepChoice {
-    let at_full_step = match exact_step_verified_by_gradient(
+    let verdict = exact_step_verified_by_gradient(
         obj,
         prime,
         grad,
@@ -7415,11 +7830,17 @@ fn choose_step(
         g,
         stop_precond,
         enable_stall,
-    ) {
-        Verdict::Verified(f_new, g_new) => {
+        exact_grad,
+    );
+    // The full step was already tried on the gradient: the noise-floor arm below would ask the
+    // same question of the same point (#3282).
+    let tried = verdict.is_some();
+    let at_full_step = match verdict {
+        Some(Verdict::Verified(f_new, g_new)) => {
             return StepChoice::Step { alpha: 1.0, f_new, g_new: Some(g_new) }
         }
-        Verdict::Rejected(g_full) => g_full,
+        Some(Verdict::Rejected(g_full)) => g_full,
+        None => None,
     };
     let floor = step_below_noise_floor(enable_stall && !gnorm_improving, d, g, f_cur);
     let (alpha, f_new) = backtracking_line_search(
@@ -7433,6 +7854,9 @@ fn choose_step(
         short_line_search,
         floor,
     );
+    if alpha == 0.0 && floor && tried {
+        return StepChoice::ConvergedAtFloor;
+    }
     if alpha == 0.0 && floor {
         return match gradient_verified_step(obj, prime, grad, x, d, f_cur, g, stop_precond) {
             Verdict::Verified(f_new, g_new) => {
@@ -7693,13 +8117,115 @@ fn backtracking_line_search(
     (0.0, f0)
 }
 
+/// Central-difference step of the FD inner gradient on an objective that never integrates,
+/// per unit of `1 + |x|`, where only roundoff limits the difference.
+const FD_GRADIENT_STEP: f64 = 1e-7;
+
+/// Central-difference step of the FD inner gradient on an objective that integrates (#2868),
+/// per unit of `1 + |η|`. An adaptive solve is a different function of η at every step
+/// sequence, so a difference over `2e-7` reads the jump between two sequences as slope, and
+/// the search stops on it at an EBE that is not the mode. On the full-TMDD fixture of #2845
+/// (30 subjects, `rodas4`, `gradient = fd`, default tolerances, 25 `TVKON` points from 1.300
+/// to 1.348, OFV against the analytic inner gradient at the same tolerance), the worst point
+/// was 2.0 OFV off at `1e-7` and 0.0059 at `1e-3` (75.9 and 0.012 before #2939, which also
+/// measured 0.135 at `1e-5`, 0.009 at `1e-4` and 0.205 at `1e-2`). Under `rk45`, whose step
+/// sequence changes more often, `1e-7` leaves 109.3, `1e-4` left 0.506 and `1e-3` 0.125. At
+/// `1e-5` / `1e-8` the roundoff step leaves 0.57 and the step
+/// [`integrating_fd_step`] gives 0.0011; at `1e-6` / `1e-9`, 0.0007 and 0.0007. Taking the
+/// difference at the tightened [`ODE_FD_JACOBIAN_RELTOL`] did no better at `1e-3` and cost
+/// 6× the wall. Same value as [`ODE_FD_JACOBIAN_STEP`], for the same reason. This is the step
+/// at [`ODE_FD_GRADIENT_STEP_RELTOL`]; [`integrating_fd_step`] scales it to the fit's.
+const ODE_FD_GRADIENT_STEP: f64 = 1e-3;
+
+/// The `ode_reltol` at which the integrating step is [`ODE_FD_GRADIENT_STEP`]: the default.
+const ODE_FD_GRADIENT_STEP_RELTOL: f64 = crate::ode::solver::DEFAULT_RELTOL;
+
+/// The integrating step of the FD inner gradient at `ode_reltol = reltol` (#2868):
+/// [`ODE_FD_GRADIENT_STEP`] scaled by `(reltol / 1e-4)^(1/3)`, between [`FD_GRADIENT_STEP`]
+/// and [`ODE_FD_GRADIENT_STEP`]. A central difference errs by `h²·f‴/6` from truncation and by
+/// `ε/h` from noise in the objective, so its best step grows as `ε^(1/3)`, and the integrator's
+/// noise is of order `ode_reltol`. A fixed `1e-3` is too long at a tight tolerance: on
+/// `examples/warfarin_sde` at `1e-6` / `1e-8`, from six starts (every θ scaled by 0.90 to 1.10),
+/// it ended a median 0.009 OFV above the roundoff step, while this rule (`2.15e-4` there)
+/// ended 0.0013 below it, at a median wall ratio of 1.06 (0.81 to 1.30 per start). Exactly
+/// `1e-3` at the default, so the default-tolerance TMDD figures above stand. At an `ode_reltol`
+/// looser than the default the step stays at `1e-3`, a direction no fit has measured.
+fn integrating_fd_step(reltol: f64) -> f64 {
+    (ODE_FD_GRADIENT_STEP * (reltol / ODE_FD_GRADIENT_STEP_RELTOL).cbrt())
+        .clamp(FD_GRADIENT_STEP, ODE_FD_GRADIENT_STEP)
+}
+
+/// [`integrating_fd_step`] at the tolerance `model` integrates at on this thread, where the
+/// fit's override is in force; `None` when it never integrates adaptively. That is a model
+/// with no integrator, and one whose solve resolves to the matrix exponential
+/// ([`OdeMethod::Linear`](crate::ode::OdeMethod::Linear), #852): exact to roundoff, so a long
+/// step only adds truncation error. On `examples/emax_pkpd` (on that path under the default
+/// `auto`) at seven fixed θ scaled by 0.90 to 1.10, `1e-3` left the FD route 3.6e-5 OFV from the
+/// analytic one where `1e-7` left 1.1e-5. A segment the propagator declines is integrated at
+/// the roundoff step, as before #2868; no measured fit has declined one. A closed-form transit
+/// or inverse-Gaussian absorption model counts its ODE twin as its integrator, so it gets the
+/// step too, and the inner solves take it only at an iterate the twin serves (their per-iterate
+/// stall predicate).
+fn model_integrating_fd_step(model: &CompiledModel) -> Option<f64> {
+    let opts = model.integrator_spec()?.effective_solver_opts();
+    (opts.method != crate::ode::OdeMethod::Linear).then(|| integrating_fd_step(opts.reltol))
+}
+
 /// Central finite difference gradient (optimized step size)
 fn gradient_fd(obj: &dyn Fn(&[f64]) -> f64, x: &[f64], n: usize) -> Vec<f64> {
+    gradient_fd_step(obj, x, None, n, FD_GRADIENT_STEP)
+}
+
+/// The inner search's FD gradient: [`gradient_fd`] on an objective that never integrates, the
+/// given `integrating_step` on one that does — `Some` exactly when
+/// [`model_integrating_fd_step`] gives one and the inner solve's per-iterate
+/// [`inner_stall_enabled_at`] / [`inner_stall_enabled_at_iov`] holds. `origin` is the point
+/// the integrating step scales from, `x − origin` being η: the IOV search moves `ψ = η + μ`,
+/// and a step scaled by `|ψ|` would grow with the typical value `μ` carries. `None` is the
+/// origin. The roundoff step ignores it, so an objective that never integrates differences
+/// exactly as before #2868.
+///
+/// Where an evaluation of the integrating difference leaves a segment unfinished, the gradient
+/// is the roundoff one (#3145). The integrating step is sized for an integrator error of order
+/// `ode_reltol`, which a solve that ran out of steps does not have. Such points are reached on
+/// outer trials the EBE guard goes on to reject. On an 8-state `auto` model whose inner gradient
+/// is otherwise analytic, the recorders declined there, and the integrating step let more of those
+/// searches converge: of the solves that differenced, the fit needed 68 to reach the 17
+/// unconverged the guard stops at, against 36 here and at the roundoff step, at up to a minute
+/// each (3407 s against 2165 s and 2127 s for the fit, with identical results). The check reads
+/// the solver counters of the evaluations the difference makes anyway; only a declined one costs a
+/// second difference. On the TMDD fixture above it moves only `rk45`: worst point 0.103 OFV from
+/// the analytic route, 0.129 without it (Linux), for 7% more wall.
+fn ebe_gradient_fd(
+    obj: &dyn Fn(&[f64]) -> f64, x: &[f64], origin: Option<&[f64]>, n: usize,
+    integrating_step: Option<f64>,
+) -> Vec<f64> {
+    let integrated = integrating_step.and_then(|step| {
+        let (g, stats) =
+            crate::ode::solver::with_solver_stats(|| gradient_fd_step(obj, x, origin, n, step));
+        (stats.kept_unfinished_segments() == 0).then_some(g)
+    });
+    #[cfg(test)]
+    EBE_FD_CALLS.with(|c| {
+        if let Some(calls) = c.borrow_mut().as_mut() {
+            let taken = integrating_step.filter(|_| integrated.is_some());
+            calls.push((taken, origin.map(<[f64]>::to_vec)));
+        }
+    });
+    integrated.unwrap_or_else(|| gradient_fd(obj, x, n))
+}
+
+/// Central differences of `obj` at `x`, coordinate `i` stepped by
+/// `step · (1 + |x[i] − origin[i]|)` (the origin past its end, or when `None`, is 0).
+fn gradient_fd_step(
+    obj: &dyn Fn(&[f64]) -> f64, x: &[f64], origin: Option<&[f64]>, n: usize, step: f64,
+) -> Vec<f64> {
     let t0 = GRADIENT_TIMINGS.start();
     let mut g = vec![0.0; n];
     let mut x_work = x.to_vec();
     for i in 0..n {
-        let h = 1e-7 * (1.0 + x[i].abs());
+        let o = origin.and_then(|o| o.get(i)).copied().unwrap_or(0.0);
+        let h = step * (1.0 + (x[i] - o).abs());
         x_work[i] = x[i] + h;
         let fp = obj(&x_work);
         x_work[i] = x[i] - h;
@@ -7774,8 +8300,16 @@ fn fd_jacobian_ode_override(
 /// count against it. Otherwise it is redone at the fit's own settings with the same step, and
 /// counted in [`FD_H_REDONE`], which is how the fit reports it to the user.
 fn with_fd_jacobian_integration(
-    model: &CompiledModel, mut difference: impl FnMut(f64) -> DMatrix<f64>,
+    model: &CompiledModel, n_obs: usize, n_eta: usize,
+    mut difference: impl FnMut(f64) -> DMatrix<f64>,
 ) -> DMatrix<f64> {
+    // No Gaussian rows (doses only, or endpoint rows only): `H` is `0 × n_eta`, with nothing
+    // to difference and no tolerance to miss (#3245).
+    if n_obs == 0 {
+        return DMatrix::zeros(0, n_eta);
+    }
+    #[cfg(test)]
+    FD_JACOBIAN_BUILDS.with(|c| c.set(c.get() + 1));
     let step =
         if model.integrator_spec().is_some() { ODE_FD_JACOBIAN_STEP } else { FD_JACOBIAN_STEP };
     if let Some(tight) = fd_jacobian_ode_override(model) {
@@ -7799,6 +8333,12 @@ thread_local! {
     /// FD Jacobians on this thread that [`with_fd_jacobian_integration`] redid at the fit's
     /// tolerance. Read as a difference around one subject's `H`, on the thread that built it.
     static FD_H_REDONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// FD η-Jacobians [`with_fd_jacobian_integration`] built on this thread (#3245).
+    static FD_JACOBIAN_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// FD Jacobians redone on this thread so far, read on either side of building one `H`.
@@ -7836,7 +8376,7 @@ pub(crate) fn fd_h_subjects_redone(
                 return false;
             };
             let subject_kappas = kappas.get(i).map_or(&[][..], Vec::as_slice);
-            if iov_h_route(model, subject) && subject_kappas.is_empty() {
+            if iov_route(model, subject) && subject_kappas.is_empty() {
                 return false;
             }
             let before = fd_h_redone_on_this_thread();
@@ -7862,7 +8402,7 @@ fn compute_jacobian_fd(
     let n_obs = subject.obs_times.len();
     let n_eta = eta.len();
 
-    let mut h = with_fd_jacobian_integration(model, |eps| {
+    let mut h = with_fd_jacobian_integration(model, n_obs, n_eta, |eps| {
         let mut h = DMatrix::zeros(n_obs, n_eta);
         let mut eta_pert = eta.to_vec();
 
@@ -8123,8 +8663,7 @@ fn cancelled_ebe_placeholder(
         Some(e) if e.len() >= model.n_eta => DVector::from_column_slice(&e[..model.n_eta]),
         _ => DVector::zeros(model.n_eta),
     };
-    let n_occ =
-        if model.n_kappa > 0 { crate::stats::stacked_layout::group_count(subject) } else { 0 };
+    let n_occ = kappa_group_count(model, subject);
     EbeResult {
         eta,
         h_matrix: DMatrix::zeros(subject.obs_times.len(), model.n_eta),
@@ -8134,7 +8673,6 @@ fn cancelled_ebe_placeholder(
         converged: false,
         used_fallback: false,
         nm_polished: false,
-        grad_norm: 0.0,
         nll: f64::INFINITY,
         kappas: vec![DVector::zeros(model.n_kappa); n_occ],
         hard_reject: true,
@@ -8374,6 +8912,10 @@ fn run_inner_loop_warm_map_impl<T: Send + Default>(
 
     (eta_hats, h_matrices, stats, kappas, extras)
 }
+
+#[cfg(test)]
+#[path = "inner_kink_tests.rs"]
+mod kink_tests;
 
 #[cfg(test)]
 #[path = "inner_optimizer_tests.rs"]

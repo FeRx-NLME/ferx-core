@@ -259,7 +259,7 @@ fn epred_and_pwres_match_the_closed_form_moments_end_to_end() {
     let r = DVector::from_iterator(3, observed.iter().zip(mu.iter()).map(|(y, m)| y - m));
     let (sym, chol) = analytic(&sigma, &r);
 
-    let out = compute_npde_npd(&model, &pop, &model.default_params, 40_000, Some(2871), None)
+    let out = compute_npde_npd(&model, &pop, &model.default_params, 40_000, Some(2871), None, None)
         .expect("npde");
     let s = &out[0];
     let epred_gap = worst(&s.epred, mu.as_slice());
@@ -308,15 +308,15 @@ fn epred_is_emitted_where_pwres_is_masked() {
     pop.subjects[0].cens = vec![0, 1, 0];
     model.bloq_method = BloqMethod::M3;
     assert!(model.bloq_in_force().is_censored_row(1));
-    let out =
-        compute_npde_npd(&model, &pop, &model.default_params, 500, Some(1), None).expect("npde");
+    let out = compute_npde_npd(&model, &pop, &model.default_params, 500, Some(1), None, None)
+        .expect("npde");
     let s = &out[0];
     assert!(s.pwres.iter().chain(&s.npde).all(|v| v.is_nan()), "{s:?}");
     assert!(s.epred.iter().all(|v| v.is_finite()), "{s:?}");
 
     let (model, pop) = end_to_end_model_and_population(&observed);
-    let out =
-        compute_npde_npd(&model, &pop, &model.default_params, 3, Some(1), None).expect("npde");
+    let out = compute_npde_npd(&model, &pop, &model.default_params, 3, Some(1), None, None)
+        .expect("npde");
     let s = &out[0];
     assert!(s.pwres.iter().all(|v| v.is_nan()), "K = n_obs: {s:?}");
     assert!(s.epred.iter().all(|v| v.is_finite()), "K = n_obs: {s:?}");

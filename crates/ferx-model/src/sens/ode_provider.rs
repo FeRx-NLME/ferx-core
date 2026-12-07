@@ -99,8 +99,8 @@ pub fn ode_walk_model_scope(model: &CompiledModel) -> bool {
     // constant `ScalarScale` divisor (`f/k`), and the LTBS log (`ln f`). An η-dependent
     // `ExpressionScale` divisor (`obs_scale = expr(θ,η)`) is ALSO analytic (#486): applied post-walk
     // on the tape via the adjoint's `apply_expression_scale` (quotient rule) on the static AND the
-    // event-driven walk (the scale is subject-static even under TV covariates: production
-    // `apply_scaling` reads `subject.covariates`, not a per-event snapshot). Under LTBS the readout
+    // event-driven walk (each observation at its own record's parameters and covariates, as
+    // production's `obs_scale_divisors`, #3248). Under LTBS the readout
     // defers its log to that quotient (`apply_output_transform`), reproducing production's
     // scale-then-log `ln(f/s)`. Both compose with a Form-C readout (`y = state/V`). Allowlist (not
     // denylist), so a future scaling variant can only *narrow* the analytic scope. (ODE models have no
@@ -455,16 +455,15 @@ fn event_walk_scope(model: &CompiledModel, subject: &Subject) -> bool {
         return false;
     }
     // An η-dependent `ExpressionScale` `obs_scale` divisor IS served on this non-IOV TV-cov
-    // walk now (#486): the scale is **subject-static even for TV-cov subjects** (production
-    // `apply_scaling` reads `subject.covariates`), so the adjoint's `record_ode` applies it
-    // as a single subject-static post-walk quotient (`apply_expression_scale`) — the
-    // IOV per-occasion-group machinery (#590) collapses to one jet because there is no κ.
+    // walk now (#486): the adjoint's `record_ode` applies it as a post-walk quotient
+    // (`apply_expression_scale`), each observation at its own record's taped parameters and
+    // covariates (production's `obs_scale_divisors`, #3248).
     // Admissibility (`!log_transform`, axis counts, axis cap) was enforced upstream by the
     // pre-#2093 `ode_analytical_supported`'s scaling allowlist (only `None`/`ScalarScale`/an
     // axis-admissible `ExpressionScale` reach here), so no extra guard is needed; under LTBS
     // the log follows the quotient (`apply_expression_scale`). A `TIME`-built-in
     // structural parameter is served here too (per-event dynamic, mirrors TV-cov) and
-    // composes with the same subject-static scale quotient.
+    // composes with the same per-observation scale quotient.
     // Estimated lagtime IS supported here (bare or per-compartment `ALAGn`):
     // `integrate_tvcov_g` shifts each dose to `t_dose + lag` and injects the event-time
     // (saltation) sensitivity, propagated exactly through the per-event params (#439).
@@ -909,6 +908,8 @@ pub fn integrate_tvcov_readout<T: crate::sens::num::vm::VmNum>(
         .as_ref()
         .expect("ode_analytical_supported (via ode_tvcov_supported) guarantees rhs_program");
     let opts = ode.effective_solver_opts();
+    // Before the lowering below, so the index is the one production's walk reads.
+    let run_through = crate::pk::pk_only_run_through(model, subject);
     // An `SS=1` zero-order dose is walked as the duration-modeled infusion it is lowered to
     // (#2786), as production's `resolve_subject_doses` does: its window end rides the `dur`
     // slot's jet through the modeled-dose machinery below.
@@ -981,6 +982,7 @@ pub fn integrate_tvcov_readout<T: crate::sens::num::vm::VmNum>(
         &dose_modeled_slot,
         &opts,
         None,
+        &run_through,
     );
 
     // Each observation reads against its own per-event covariate snapshot `pk_at_obs[j]`.
@@ -1107,10 +1109,9 @@ pub fn ode_iov_walk_scope(
         }
     }
     // IOV + `ExpressionScale` `obs_scale` is served as a post-walk quotient. The scale
-    // materialisation mirrors production `predict_iov`: one scale per occasion group,
-    // evaluated at the subject-level covariate snapshot. A TV-cov subject may still use
-    // this route; the event walk gets TV-cov PK params, while scaling follows the live
-    // subject-static semantics (#590).
+    // materialisation mirrors production `predict_iov`: each observation's scale at its own
+    // record's covariates, `TIME` and occasion `[η, κ]` (#3248), the same snapshots the
+    // event walk reads for a TV-cov subject (#590).
     // #419: rate-defined infusion under `F ≠ 1` is handled via the rate-off saltation
     // (moving window boundary) — including a steady-state rate-defined infusion (#486:
     // `equilibrate_ss_state_g`'s per-cycle active/quiet split reads the same `F`-scaled
@@ -2606,6 +2607,10 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
     dose_modeled_slot: &[Option<(crate::types::RateMode, usize)>],
     opts: &crate::ode::solver::OdeSolverOptions,
     disposition: Option<&[T]>,
+    // The `EVID=2` rows integrated through rather than stopped at (#2764): production's
+    // `event_driven_walk` takes the same set (`pk::pk_only_run_through`), so both walks cut
+    // the same segments. Empty stops at every record.
+    run_through: &[bool],
 ) -> Vec<Vec<T>> {
     let n_obs = obs_times.len();
     let mut states: Vec<Vec<T>> = vec![vec![T::from_f64(0.0); n_states]; n_obs];
@@ -3088,7 +3093,9 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
         tl.push((tf(t), K_OBS, j));
     }
     for (m, &t) in subject.pk_only_times.iter().enumerate() {
-        tl.push((tf(t), K_PKONLY, m));
+        if !run_through.get(m).copied().unwrap_or(false) {
+            tl.push((tf(t), K_PKONLY, m));
+        }
     }
     // #486: break at each zero-order window end `w_end` (idx = the `zero_windows` index) so
     // every segment is fully inside or outside every window — the invariant the per-segment

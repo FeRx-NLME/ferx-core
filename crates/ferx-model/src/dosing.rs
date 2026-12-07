@@ -171,7 +171,8 @@ pub fn governing_record_indices(
 }
 
 /// One of a subject's records, by kind and index into that kind's vector: `subject.doses`,
-/// `subject.pk_only_times`, `subject.obs_times`. What [`first_record`] returns.
+/// `subject.pk_only_times`, `subject.obs_times`. What [`first_record`] returns, and what
+/// `GoverningRecords::new` hands its snapshot closure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FirstRecord {
     Dose(usize),
@@ -209,6 +210,86 @@ pub fn first_record(subject: &Subject, n_doses: usize) -> Option<FirstRecord> {
         consider(t, FirstRecord::Obs(j));
     }
     best.map(|(_, rec)| rec)
+}
+
+/// Every data record of a subject with its `$PK` snapshot, in the event walk's order (time,
+/// then dose < pk-only < observation, then index): what a state-driven endpoint's state pass (an
+/// ODE-accumulated hazard, a drug-driven CTMM generator) integrates its disposition under
+/// (#1920).
+///
+/// NONMEM runs `$PK` at every record and advances *to* it, so the interval ending at a record
+/// runs on that record's snapshot ([`governing_record_indices`]). An endpoint row (a TTE event, a
+/// CTMM state) is a record too, which the reader keeps as a pk-only record (#2368), so the
+/// hazard over `(t_8, t_20]` before an event row at 20 runs on the event row's `$PK`. Resets are
+/// not listed: as in the event walk, the segment ending at one is overwritten by its re-seed,
+/// which reads the reset row directly. Generic over the snapshot so the `f64` pass and the dual
+/// walk resolve governance by this one rule.
+pub(crate) struct GoverningRecords<S> {
+    times: Vec<f64>,
+    snaps: Vec<S>,
+}
+
+impl<S> GoverningRecords<S> {
+    /// The subject's records, `snapshot` taking each one's. `None` for a subject with none.
+    pub(crate) fn new(
+        subject: &Subject, mut snapshot: impl FnMut(FirstRecord) -> S,
+    ) -> Option<Self> {
+        let mut recs: Vec<(f64, u8, FirstRecord)> = Vec::new();
+        recs.extend(
+            subject.doses.iter().enumerate().map(|(k, d)| (d.time, 0, FirstRecord::Dose(k))),
+        );
+        recs.extend(
+            subject.pk_only_times.iter().enumerate().map(|(m, &t)| (t, 1, FirstRecord::PkOnly(m))),
+        );
+        recs.extend(
+            subject.obs_times.iter().enumerate().map(|(j, &t)| (t, 2, FirstRecord::Obs(j))),
+        );
+        if recs.is_empty() {
+            return None;
+        }
+        // Stable, so equal (time, kind) keeps index order.
+        recs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let times = recs.iter().map(|r| r.0).collect();
+        let snaps = recs.into_iter().map(|r| snapshot(r.2)).collect();
+        Some(GoverningRecords { times, snaps })
+    }
+
+    /// The record times, ascending.
+    #[cfg(feature = "survival")]
+    pub(crate) fn times(&self) -> &[f64] {
+        &self.times
+    }
+
+    /// The snapshot governing the interval ending at `t`: the first record at or after `t`,
+    /// past the last record the last one ([`governing_record_indices`]' forward fill).
+    pub(crate) fn at(&self, t: f64) -> &S {
+        let i = self.times.partition_point(|&r| r < t).min(self.snaps.len() - 1);
+        &self.snaps[i]
+    }
+
+    /// The snapshot a read just **after** every record at `t` sees: the last record at `t`
+    /// when there is one (an observation there reads its own row), else [`Self::at`]. A dense
+    /// readout on its `After` side (#3423) takes this, so its value at an observation time is
+    /// that observation's.
+    pub(crate) fn at_after(&self, t: f64) -> &S {
+        let i = self.times.partition_point(|&r| r <= t);
+        if i > 0 && self.times[i - 1] == t {
+            &self.snaps[i - 1]
+        } else {
+            self.at(t)
+        }
+    }
+
+    /// For a read at `t` (`after`: past every record at `t`) in a stretch that one of `resets`
+    /// ends before the next record: the last record before it, so the stretch stays in its own
+    /// session (#3423). `None` elsewhere. A walk discards that stretch at the reset; a dense
+    /// readout in it does not, and the next record belongs to the next session.
+    pub(crate) fn pre_reset(&self, t: f64, after: bool, resets: &[f64]) -> Option<&S> {
+        let i = self.times.partition_point(|&r| if after { r <= t } else { r < t });
+        let next_record = self.times.get(i).copied().unwrap_or(f64::INFINITY);
+        let ends = resets.iter().any(|&z| (if after { z > t } else { z >= t }) && z <= next_record);
+        ends.then(|| i.checked_sub(1)).flatten().map(|i| &self.snaps[i])
+    }
 }
 
 /// Dosing cycles simulated when pre-equilibrating an SS=1 dose. For t₁/₂/II < 2 the
@@ -539,18 +620,32 @@ pub const SS_WARN_REL_TOL: f64 = 1e-2;
 /// The capped equilibration runs deep in the rayon-parallel prediction walk, which has no
 /// warning channel, so the (model-structural) message is deduplicated here, one `BTreeSet` per
 /// run ([`run_scope`]), and drained via [`take_ss_nonconvergence_warnings`] by every `api`
-/// boundary with a `warnings` channel (`fit`, `predict_diag`, the `simulate*` `_diag` family,
-/// the adaptive driver; #1652). Writes outside any scope land in bucket `0`.
+/// boundary with a `warnings` channel (`predict_diag`, the `simulate*` `_diag` family, the
+/// adaptive driver; #1652). Writes outside any scope land in bucket `0`.
 /// [`clear_ss_nonconvergence_warnings`] on entry and the take on exit bracket the run's set, so
 /// code running inside an entry point must not call a draining one (hence
 /// `api::predict_diag_undrained` in `suggest_start::sweep`). Bare `predict()` / `simulate()`
 /// wrap their `_diag` forms, so they drain too and discard the note. Writers that do not drain
 /// (e.g. `pk::compute_predictions_with_states`) leave their note for the next draining entry
 /// point of the same run, whose clear discards it.
+///
+/// `fit` neither clears nor drains this sink: it reports the notes of its pass at the
+/// estimates ([`ss_notes_at_estimates`], #1522), and its run's search notes leave with its
+/// [`run_scope`].
+///
+/// A poisoned lock is recovered, as in `ss_at_estimates_lock`, so a panic in one task holding
+/// it neither drops the run's later notes nor strands its bucket (#3174).
 pub type SsSink =
     std::sync::Mutex<std::collections::HashMap<u64, std::collections::BTreeSet<String>>>;
 
-pub fn ss_nonconvergence_sink() -> &'static SsSink {
+fn ss_nonconvergence_sink() -> std::sync::MutexGuard<
+    'static,
+    std::collections::HashMap<u64, std::collections::BTreeSet<String>>,
+> {
+    ss_sink_mutex().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn ss_sink_mutex() -> &'static SsSink {
     static SINK: std::sync::OnceLock<SsSink> = std::sync::OnceLock::new();
     SINK.get_or_init(std::sync::Mutex::default)
 }
@@ -582,13 +677,11 @@ impl Drop for SsRunScope {
 
 /// Forget run `run`'s bucket (its scope ended).
 pub fn drop_ss_run(run: u64) {
-    if let Ok(mut m) = ss_nonconvergence_sink().lock() {
-        m.remove(&run);
-    }
+    ss_nonconvergence_sink().remove(&run);
 }
 
 /// Estimate the un-taken tail of a cycle-capped SS equilibration and, if non-negligible, note a
-/// warning in the [`ss_nonconvergence_sink`] (#867). Inputs from
+/// warning in the `ss_nonconvergence_sink` (#867). Inputs from
 /// [`SsStopTracker::recent_increments`].
 pub fn note_ss_nonconvergence_if_capped(
     early_stopped: bool, abs_prev: f64, abs_last: f64, mag: f64,
@@ -597,10 +690,60 @@ pub fn note_ss_nonconvergence_if_capped(
     // Recorded on every call so a converged run clears an earlier warning (#1289).
     record_ss_nonconvergence_warning(warning.as_deref());
     if let Some(msg) = warning {
-        if let Ok(mut m) = ss_nonconvergence_sink().lock() {
-            m.entry(ss_run_key()).or_default().insert(msg);
+        // No fit collecting (every search): no second lock on the note path.
+        if SS_COLLECTING.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            let fit = crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit();
+            if let Some(set) = ss_at_estimates_lock().get_mut(&fit) {
+                set.insert(msg.clone());
+            }
+        }
+        ss_nonconvergence_sink().entry(ss_run_key()).or_default().insert(msg);
+    }
+}
+
+/// The fits collecting the notes of their pass at the reported estimates, and those notes
+/// ([`ss_notes_at_estimates`]); [`SS_COLLECTING`] counts them, so a note written while none is
+/// collecting takes no lock here. A poisoned lock is recovered, on both sides, so a note is never
+/// dropped for it.
+fn ss_at_estimates_lock() -> std::sync::MutexGuard<
+    'static,
+    std::collections::HashMap<u64, std::collections::BTreeSet<String>>,
+> {
+    static AT: std::sync::OnceLock<SsSink> = std::sync::OnceLock::new();
+    AT.get_or_init(std::sync::Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How many fits are inside [`ss_notes_at_estimates`].
+static SS_COLLECTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `f`, run by the calling thread's fit, with the SS non-convergence notes its predictions write
+/// (its pool tasks carry the fit). A fit reports these, from its pass at the estimates, and not
+/// the run's: those also hold the trial points its searches visited, where an `η` far out can
+/// leave no periodic steady state at all — on #1522's linear model a line-search probe at
+/// `CL ≈ 1e-46` — while the estimates have one.
+///
+/// Called inside a fit (`current_fit() != 0`): bucket `0` is every unscoped thread's. The fit's
+/// entry and the count are released when `f` returns or unwinds.
+pub fn ss_notes_at_estimates<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    use std::sync::atomic::Ordering;
+    struct Collecting(u64);
+    impl Drop for Collecting {
+        fn drop(&mut self) {
+            ss_at_estimates_lock().remove(&self.0);
+            SS_COLLECTING.fetch_sub(1, Ordering::Release);
         }
     }
+    let fit = crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit();
+    debug_assert_ne!(fit, 0, "ss_notes_at_estimates outside a fit");
+    ss_at_estimates_lock().insert(fit, Default::default());
+    SS_COLLECTING.fetch_add(1, Ordering::Release);
+    let collecting = Collecting(fit);
+    let r = f();
+    let notes = ss_at_estimates_lock().get_mut(&fit).map(std::mem::take).unwrap_or_default();
+    drop(collecting);
+    (r, notes.into_iter().collect())
 }
 
 /// Build the #867 non-convergence warning from the last two **absolute** cycle increments and the
@@ -662,20 +805,18 @@ pub fn ss_equilibration_tail_warning(
 
 /// Drain and return the collected SS non-convergence warnings (#867). The `api` boundary calls
 /// this after its prediction pass and appends the result to `FitResult.warnings`. See
-/// [`ss_nonconvergence_sink`].
+/// `ss_nonconvergence_sink`.
 pub fn take_ss_nonconvergence_warnings() -> Vec<String> {
     #[cfg(any(test, feature = "test-support"))]
     SS_SINK_DRAINS.with(|c| c.set(c.get() + 1));
     ss_nonconvergence_sink()
-        .lock()
-        .ok()
-        .and_then(|mut m| m.remove(&ss_run_key()))
+        .remove(&ss_run_key())
         .map(|set| set.into_iter().collect())
         .unwrap_or_default()
 }
 
 /// Clear any residual SS non-convergence warnings so a top-level `api` call starts from a clean
-/// sink (#867). See [`ss_nonconvergence_sink`].
+/// sink (#867). See `ss_nonconvergence_sink`.
 pub fn clear_ss_nonconvergence_warnings() {
     #[cfg(any(test, feature = "test-support"))]
     SS_SINK_DRAINS.with(|c| c.set(c.get() + 1));
@@ -701,6 +842,37 @@ mod ss_warn_tests {
         note_ss_nonconvergence_if_capped(true, 1.0, 2.0, 10.0);
         assert_eq!(last_ss_equilibration_warning(), None);
         assert!(!last_ss_equilibration_warned());
+    }
+
+    /// #1522: a fit reports the notes of its pass at the estimates, including one a pool task of
+    /// its fit writes, and not a note its search wrote before the pass or another fit wrote during
+    /// it, and leaves nothing behind when it returns or unwinds. Mutations: write only the run's
+    /// bucket -> no notes; drop the fit-id check -> the other fit's note is among them; keep the
+    /// entry on return or unwind -> the entry is still there.
+    #[test]
+    fn a_fit_reports_only_the_notes_of_its_pass_at_the_estimates() {
+        use crate::parser::model_parser::rhs_regcode::kernel_jit::{current_fit, in_fit};
+        // Each note's ratio (`last` over a previous increment of 1) names its writer.
+        let note = |last: f64| note_ss_nonconvergence_if_capped(false, 1.0, last, 10.0);
+        let _run = run_scope();
+        let fit = current_fit();
+        note(4.0);
+        let ((), notes) = ss_notes_at_estimates(|| {
+            std::thread::scope(|s| {
+                s.spawn(|| in_fit(fit, || note(2.0)));
+                s.spawn(|| {
+                    let _other = run_scope();
+                    note(3.0)
+                });
+            })
+        });
+        let want = ss_equilibration_tail_warning(false, 1.0, 2.0, 10.0).unwrap();
+        assert_eq!(notes, vec![want]);
+        // The fit's entry leaves with the call, also when the pass unwinds, so a later note under
+        // the same id collects nowhere.
+        assert!(!ss_at_estimates_lock().contains_key(&fit));
+        let unwound = std::panic::catch_unwind(|| ss_notes_at_estimates(|| panic!("pass")));
+        assert!(unwound.is_err() && !ss_at_estimates_lock().contains_key(&fit));
     }
 
     /// #2067: two runs open at once keep their notes apart, including a note written by a pool
@@ -739,12 +911,38 @@ mod ss_warn_tests {
             let run = run_scope();
             let fit = current_fit();
             note_ss_nonconvergence_if_capped(false, 1.0, 2.0, 10.0);
-            assert!(ss_nonconvergence_sink().lock().unwrap().contains_key(&fit));
+            assert!(ss_nonconvergence_sink().contains_key(&fit));
             drop(run);
             fit
         };
-        let m = ss_nonconvergence_sink().lock().unwrap();
+        let m = ss_nonconvergence_sink();
         assert!(![fa, fb, left].iter().any(|k| m.contains_key(k)));
+    }
+
+    /// #3174: once a task panics holding the sink, a run still writes, takes and frees its
+    /// bucket. Mutations: skip the write on a poisoned lock -> the take is empty; skip the take ->
+    /// empty; skip the removal in `drop_ss_run` -> the bucket outlives its run.
+    #[test]
+    fn a_poisoned_sink_still_collects_and_frees_the_run() {
+        use crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit;
+        let poisoner = std::thread::spawn(|| {
+            let _held = ss_nonconvergence_sink();
+            panic!("task panics holding the sink");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(ss_sink_mutex().is_poisoned(), "the fixture must poison the sink");
+        let want = ss_equilibration_tail_warning(false, 1.0, 2.0, 10.0).expect("fixture warns");
+        let fit = {
+            let _run = run_scope();
+            clear_ss_nonconvergence_warnings();
+            note_ss_nonconvergence_if_capped(false, 1.0, 2.0, 10.0);
+            assert_eq!(take_ss_nonconvergence_warnings(), vec![want]);
+            note_ss_nonconvergence_if_capped(false, 1.0, 2.0, 10.0);
+            let fit = current_fit();
+            assert!(ss_nonconvergence_sink().contains_key(&fit));
+            fit
+        };
+        assert!(!ss_nonconvergence_sink().contains_key(&fit));
     }
 
     /// Every clear and every take counts as a drain on the calling thread (#2071).
@@ -1112,10 +1310,16 @@ pub fn ss_arrival_is_trough(dose: &DoseEvent, lag: f64) -> bool {
     lag <= dose.ii
 }
 
+/// [`ss_arrival_is_trough`] for a lag of any type: the same `lag ≤ II`, a recorded branch.
+pub(crate) fn ss_arrival_is_trough_g<G: crate::sens::num::PkNum>(dose: &DoseEvent, lag: G) -> bool {
+    lag.br_cmp_c(crate::sens::num::BranchCmp::Le, dose.ii)
+}
+
 /// Ordering slack shared by every [`tad_referent`] caller. `1e-12` is the value all four
 /// TAD folds already used before they were collapsed onto this function; it is deliberately
 /// *not* [`crate::ode::predictions::EVENT_MATCH_TOL`], which answers a different question
 /// (does this break time *name* this event) on a much looser scale.
+/// Also the snap of a `[derived]` `at(…, tad = X)` target onto a dose arrival (#3423).
 pub const TAD_EPS: f64 = 1e-12;
 
 /// **The** rule for what `TAD` at time `t` is measured from, for one dose — `None` when
@@ -1773,6 +1977,42 @@ mod governing_record_tests {
         // A dose arrival before any observation still runs on the record that
         // terminates its interval.
         assert_eq!(idx(3, &[2]), vec![Some(2), Some(2), Some(2)]);
+    }
+}
+
+#[cfg(all(test, feature = "survival"))]
+mod governing_records_tests {
+    use super::{FirstRecord as R, GoverningRecords};
+    use crate::types::{DoseEvent, Subject};
+
+    /// A dose at 0, an EVID=2 row and an observation both at 3, an observation at 5.
+    fn subject() -> Subject {
+        Subject {
+            doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+            pk_only_times: vec![3.0],
+            obs_times: vec![3.0, 5.0],
+            ..Subject::default()
+        }
+    }
+
+    /// Records sort by time, then dose < pk-only < observation (the event walk's order); the
+    /// interval ending at `t` runs on the first record at or after `t`, so a co-timed pk-only
+    /// row governs ahead of the observation; past the last record the last one (forward fill).
+    #[test]
+    fn the_first_record_at_or_after_t_governs_and_the_tail_keeps_the_last() {
+        let r = GoverningRecords::new(&subject(), |r| r).unwrap();
+        assert_eq!(r.times(), &[0.0, 3.0, 3.0, 5.0]);
+        assert_eq!(*r.at(0.0), R::Dose(0));
+        assert_eq!(*r.at(1.0), R::PkOnly(0));
+        assert_eq!(*r.at(3.0), R::PkOnly(0));
+        assert_eq!(*r.at(4.0), R::Obs(1));
+        assert_eq!(*r.at(5.0), R::Obs(1));
+        assert_eq!(*r.at(9.0), R::Obs(1));
+    }
+
+    #[test]
+    fn a_subject_with_no_record_has_none() {
+        assert!(GoverningRecords::new(&Subject::default(), |r| r).is_none());
     }
 }
 

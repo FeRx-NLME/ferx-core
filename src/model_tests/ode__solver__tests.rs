@@ -1,3 +1,4 @@
+use crate::ode::solver::*;
 #[allow(unused_imports)]
 use ferx_model::internal::*;
 // --- the imports of the original parent module (relocated test, #3041) ---
@@ -5,7 +6,6 @@ use ferx_model::sens::num::NonRecRead;
 use ferx_model::sens::num::PkNum;
 
 use approx::assert_relative_eq;
-use ferx_model::ode::solver::*;
 
 /// A hook that serves nothing: only its identity matters to the restore tests.
 struct NullHook;
@@ -1288,6 +1288,26 @@ fn the_stats_scope_collects_and_restores() {
     assert!(!stats_sink_active());
 }
 
+/// `with_solver_stats` reports its closure's work alone, hands it on to an enclosing scope
+/// (the settlement check wraps a whole inner solve in one, #3145), and without one leaves
+/// the sink unset.
+#[test]
+fn with_solver_stats_reports_its_own_work_and_passes_it_outward() {
+    let rhs = |u: &[f64], _p: &[f64], _t: f64, du: &mut [f64]| du[0] = -0.1 * u[0];
+    let opts = OdeSolverOptions::default();
+    let solve = || solve_ode(&rhs, &[1.0], (0.0, 10.0), &[], &[10.0], &opts).len();
+
+    let (n, one) = with_solver_stats(solve);
+    assert_eq!(n, 1);
+    assert!(one.attempted_steps > 0);
+    assert!(!stats_sink_active());
+
+    let outer = SolverStatsScope::enter();
+    solve();
+    assert_eq!(with_solver_stats(solve).1, one);
+    assert_eq!(outer.collected().attempted_steps, 2 * one.attempted_steps);
+}
+
 /// A caller that passes its own `&mut OdeSolverStats` keeps getting exactly that, scope or
 /// no scope: the sink is a tee, not a redirect.
 #[test]
@@ -1938,6 +1958,32 @@ fn threshold_budget_failure_on_a_finite_state_is_unchanged() {
     );
 }
 
+/// #2088: on the #1578 fixture `rodas5p` force-accepts a step at the pole whose linear
+/// solve turns *both* states `NaN` (measured: pre-step `u = [0.0200, -3.27e29]`, post-step
+/// `[NaN, NaN]`, at t=2.000425), so it leaves through the monitored-state guard, not the
+/// budget return T1 covers. The message must name the unmonitored state 1 too, and keep
+/// the monitored state as the guard's own fact.
+///
+/// Engine: `until_threshold_with` at `f64`, `rodas5p`. Mutations that redden it: drop the
+/// `nonfinite_states` scan at the guard (prints `monitored state 0 became …`); scan without
+/// skipping the monitor (prints `states 0, 1 and monitored state 0`).
+#[test]
+fn threshold_nonfinite_guard_names_the_unmonitored_state() {
+    let opts = OdeSolverOptions { method: OdeMethod::Rodas5P, ..Default::default() };
+    let mut u = [0.0, 1.0];
+    let msg = failed_text(solve_ode_until_threshold(
+        &accumulator_next_to_pole,
+        &mut u,
+        (0.0, 10.0),
+        &[],
+        &opts,
+        0,
+        1e9,
+    ));
+    assert!(msg.starts_with("state 1 and monitored state 0 became non-finite at t=2.0"), "{msg}");
+    assert!(!msg.contains("step budget"), "{msg}");
+}
+
 /// The helper's own two-state leg (the plural form), which no fixture above reaches.
 #[test]
 fn nonfinite_state_note_lists_every_non_finite_state() {
@@ -2134,4 +2180,30 @@ fn a_non_finite_dual_entry_state_carries_nan_jets() {
     assert!(res[0].u[0].value.is_nan());
     assert!(res[0].u[0].grad[0].is_nan());
     assert!(res[0].u[0].hess[0][0].is_nan());
+}
+
+/// #1412: the threshold search's steps reach an open `SolverStatsScope`, as every other
+/// driver's do. They read `0` on a search that integrated before, because the driver never
+/// tee'd. A search that ends on a crossing tees as one that reaches the end does. Mutation:
+/// drop `record_to_stats_sink` from the driver's tee -> `0` on both.
+#[test]
+fn the_threshold_search_counts_its_steps_in_the_scope() {
+    let rhs = |u: &[f64], _: &[f64], _: f64, du: &mut [f64]| du[0] = 1.0 + u[0];
+    let opts = OdeSolverOptions { method: OdeMethod::Rk45, ..Default::default() };
+    for (threshold, crossed) in [(5.0, true), (1e9, false)] {
+        let scope = SolverStatsScope::enter();
+        let mut u = vec![0.0];
+        let got = solve_ode_until_threshold(&rhs, &mut u, (0.0, 4.0), &[], &opts, 0, threshold);
+        let s = scope.collected();
+        assert_eq!(matches!(got, ThresholdCrossing::Crossed(_)), crossed, "{got:?}");
+        assert!(s.accepted_steps > 0, "{threshold}: {s:?}");
+    }
+    // A `Failed` search tees nothing: its caller reports it, and its clamps would add solver
+    // advice to a diverged right-hand side. Mutation: tee on `Failed` too -> steps here.
+    let blowup = |u: &[f64], _: &[f64], _: f64, du: &mut [f64]| du[0] = u[0] * u[0];
+    let scope = SolverStatsScope::enter();
+    let mut u = vec![1.0];
+    let got = solve_ode_until_threshold(&blowup, &mut u, (0.0, 4.0), &[], &opts, 0, f64::MAX);
+    assert!(matches!(got, ThresholdCrossing::Failed(_)), "{got:?}");
+    assert_eq!(scope.collected().attempted_steps, 0);
 }

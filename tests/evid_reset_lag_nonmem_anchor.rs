@@ -25,8 +25,8 @@
 //! | 5 / 6 | dose 9, EVID=4 10 / EVID=4 8.5, dose 9 | first dose cancelled / both live |
 //! | 7 / 8 | dose row then EVID=3 row, both at 10 / reversed | wiped / live |
 //! | 9 / 10 | as 7 / 8 at lag 0 | wiped / live |
-//! | 11 | 2 h infusion at 9, EVID=3 10 | 0 — but not a discriminating cell: its unlagged window ends at 11, so the reader shifts the reset to 12 (`RESET_SEGMENT_GAP`), past the lagged arrival at 11, and the old arrival rule gave 0 too. IDs 17 and 18 carry this cell |
-//! | 12 | unlagged 4 h infusion at 9, EVID=3 10 | 0 after the reset |
+//! | 11 | 2 h infusion at 9 (lagged arrival 11), EVID=3 10 | **0** — the reset stays at 10 inside the unlagged window (#1609), before the arrival, so the record rule cancels it. Until #1609 the reader shifted the reset to 12, past the arrival, and the old arrival rule gave 0 too |
+//! | 12 | unlagged 4 h infusion at 9, EVID=3 10 | 0 after the reset, which stays at 10 and cuts the running infusion (#1609) |
 //! | 13 / 14 | lag 11, `SS=1` at 10 (II 12), EVID=3 15 / no reset | **0** / live |
 //! | 15 | dose row then EVID=4 row, both at 10 | only the EVID=4 dose |
 //! | 16 | as 1, second dose IV into central | only the IV dose |
@@ -61,14 +61,9 @@ const TABLE_ADVAN13: &str = "nonmem_anchor/results/evid_reset_lag_advan13.sdtab"
 const ADVAN13_REFERENCE: &[&str] = &["23"];
 
 /// The analytic `lagtime=` slot lags every dose record, so it cannot express NONMEM's
-/// depot-only `ALAG1` on ID 16's central dose.
+/// depot-only `ALAG1` on ID 16's central dose. ID 23, an `SS=1` dose with `ALAG > II`, is
+/// asserted on the dual too, on both sides of its arrival (#1353).
 const CENTRAL_DOSE: &[&str] = &["16"];
-
-/// The analytic dual's skip list: `CENTRAL_DOSE`, plus ID 23 — an `SS=1` dose with
-/// `ALAG > II` on the static closed-form superposition, which wraps the pre-arrival tail where
-/// the value path clamps it (#1353, open, out of scope). It reads `ADVAN2`'s 4.5306 there
-/// while ferx's own value path reads 4.4741. ID 22, its cancelled twin, is asserted.
-const ANALYTIC_DUAL_SKIP: &[&str] = &["16", "23"];
 
 /// Pairs that differ in one input and straddle the gate: (with the dose cancelled, with it
 /// live). The live member carries one more dose than the cancelled one.
@@ -318,6 +313,19 @@ fn the_nonmem_table_straddles_the_record_gate() {
     }
 }
 
+/// The premise of IDs 11, 12 and 18 (#1609): each reset at 10 falls inside its infusion's
+/// unlagged window (ending 11, 13, 11) after every earlier record, so the reader leaves it at
+/// 10 and the engines cut the running infusion there, as NONMEM's table does. Until #1609 the
+/// reader moved each one past the window end.
+#[test]
+fn a_reset_inside_a_running_infusion_stays_at_its_written_time() {
+    let pop = pop();
+    for id in ["11", "12", "18"] {
+        let s = pop.subjects.iter().find(|s| s.id == id).expect("ID in the data");
+        assert_eq!(s.reset_times, vec![10.0], "ID {id}");
+    }
+}
+
 #[test]
 fn ode_predict_cancels_a_dose_recorded_before_the_reset() {
     assert_matches("ODE predict", &via_predict(&ode()), ODE_BOUND, &[]);
@@ -351,5 +359,5 @@ fn analytic_dual_cancels_a_dose_recorded_before_the_reset() {
     let m = analytic();
     let eta = vec![0.0; m.n_eta];
     let got = via_dual(&m, |s| subject_eta_grad(&m, s, &m.default_params.theta, &eta));
-    assert_matches("analytic dual", &got, ANALYTIC_BOUND, ANALYTIC_DUAL_SKIP);
+    assert_matches("analytic dual", &got, ANALYTIC_BOUND, CENTRAL_DOSE);
 }

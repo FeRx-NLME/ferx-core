@@ -2085,6 +2085,7 @@ fn iov_with_compartments_derived_emits_unsupported_warning() {
             eval: Box::new(|ctx| ctx.compartments.first().copied().unwrap_or(f64::NAN)),
         },
         uses_compartments: true,
+        dense_prediction: false,
     });
     let pop = make_iov_population();
     let opts = fast_opts(EstimationMethod::Foce, Optimizer::Bobyqa, false);
@@ -2149,6 +2150,7 @@ fn analytical_oral_depot_infusion_with_compartments_derived_emits_warning() {
             eval: Box::new(|ctx| ctx.compartments.first().copied().unwrap_or(f64::NAN)),
         },
         uses_compartments: true,
+        dense_prediction: false,
     });
 
     // One subject with an explicit zero-order infusion into the depot (cmt 1):
@@ -2482,7 +2484,7 @@ fn test_npde_derives_occasions_from_the_iov_occasion_rule() {
     let (nsim, seed) = (50, Some(1980));
 
     let (column, w_column) =
-        compute_npde_npd_diag(&model, &labelled, params, nsim, seed, None).expect("npde");
+        compute_npde_npd_diag(&model, &labelled, params, nsim, seed, None, None).expect("npde");
     let (rule, w_rule) = compute_npde_npd_diag(
         &model,
         &unlabelled,
@@ -2490,10 +2492,11 @@ fn test_npde_derives_occasions_from_the_iov_occasion_rule() {
         nsim,
         seed,
         Some(&IovOccasionRule::PerDose),
+        None,
     )
     .expect("npde");
     let (bare, w_bare) =
-        compute_npde_npd_diag(&model, &unlabelled, params, nsim, seed, None).expect("npde");
+        compute_npde_npd_diag(&model, &unlabelled, params, nsim, seed, None, None).expect("npde");
 
     assert!(column.iter().all(|s| s.npd.iter().all(|v| v.is_finite())));
     assert_eq!(
@@ -2527,6 +2530,7 @@ fn test_npde_derives_occasions_from_the_iov_occasion_rule() {
         nsim,
         seed,
         Some(&IovOccasionRule::Column),
+        None,
     )
     .expect("npde");
     assert_eq!(npde_bits(&col_rule), npde_bits(&column));
@@ -2554,6 +2558,7 @@ fn test_npde_post_hoc_matches_the_fit_under_a_derived_rule() {
         opts.npde_nsim,
         opts.npde_seed,
         res.iov_occasion.as_ref(),
+        None,
     )
     .expect("npde");
     let at_fit: Vec<(Vec<u64>, Vec<u64>)> = res
@@ -3025,4 +3030,62 @@ fn test_block_sigma_with_iov_takes_one_foce_and_focei_step() {
             result.ofv
         );
     }
+}
+
+/// `W_IOV_NO_OCCASIONS` counts only subjects with a record `iov_occasion_groups` reads. A
+/// subject with only non-Gaussian rows (an undosed placebo arm with counts) is skipped: κ
+/// cannot reach those rows and they carry no occasion label. Each record kind is pinned by
+/// its own case, so deleting any arm of the gate (or the gate) reddens that case; the mixed
+/// case kills a gate rewritten as "has no endpoint rows".
+#[test]
+fn no_occasion_warning_skips_a_subject_whose_records_kappa_cannot_reach() {
+    let count_only = Subject {
+        id: "placebo".into(),
+        obs_records: vec![ObsRecord::Count { time: 168.0, raw_time: 168.0, count: 3, cmt: 4 }],
+        ..Default::default()
+    };
+    let pop = |subjects: Vec<Subject>| Population {
+        subjects,
+        covariate_names: Vec::new(),
+        dv_column: "DV".to_string(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    };
+    let warn = |p: &Population| super::no_occasion_warning(true, p, "e", "r");
+
+    assert_eq!(warn(&pop(vec![count_only.clone()])), None, "count-only subject alone");
+
+    let dose = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
+    let cases: [(&str, Subject); 4] = [
+        ("dose", Subject { doses: vec![dose.clone()], ..Default::default() }),
+        (
+            "gaussian obs",
+            Subject {
+                obs_times: vec![1.0],
+                observations: vec![1.0],
+                obs_cmts: vec![1],
+                cens: vec![0],
+                ..Default::default()
+            },
+        ),
+        ("pk-only row", Subject { pk_only_times: vec![1.0], ..Default::default() }),
+        ("reset", Subject { reset_times: vec![1.0], ..Default::default() }),
+    ];
+    for (what, s) in cases {
+        let s = Subject { id: "unlabelled".into(), ..s };
+        let w = warn(&pop(vec![s, count_only.clone()]))
+            .unwrap_or_else(|| panic!("an unlabelled subject with a {what} must still warn"));
+        assert!(
+            w.starts_with("W_IOV_NO_OCCASIONS") && w.contains("1 of 2 subject(s)"),
+            "{what}: {w}"
+        );
+    }
+
+    // A subject with endpoint rows AND an unlabelled dose is still counted: the gate asks
+    // for a record `iov_occasion_groups` reads, not for the absence of endpoint rows.
+    let mixed = Subject { id: "mixed".into(), doses: vec![dose], ..count_only.clone() };
+    let w = warn(&pop(vec![mixed, count_only.clone()]))
+        .expect("a dosed, unlabelled subject with count rows must still warn");
+    assert!(w.contains("1 of 2 subject(s)"), "mixed: {w}");
 }

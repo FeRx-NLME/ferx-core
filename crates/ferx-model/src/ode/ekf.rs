@@ -3290,7 +3290,7 @@ pub mod tests {
         let want = run_f64(&x0);
         let n_out = want.len();
 
-        kj::begin();
+        let _rec = kj::begin();
         let lv: Vec<kj::Tr> = x0.iter().enumerate().map(|(j, &v)| kj::Tr::theta(j, v)).collect();
         let mut params: Vec<kj::Tr> = fx.pk.iter().map(|&v| kj::Tr::from_f64(v)).collect();
         for (s, l) in fx.slots.iter().zip(&lv) {
@@ -3437,7 +3437,7 @@ pub mod tests {
             };
             let want = run_f64(d0);
             let n_out = want.len();
-            kj::begin();
+            let _rec = kj::begin();
             let leaf = kj::Tr::theta(0, d0);
             let mut params: Vec<kj::Tr> = pk_at(d0).iter().map(|&v| kj::Tr::from_f64(v)).collect();
             params[slot] = leaf;

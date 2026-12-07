@@ -627,8 +627,53 @@ fn filter_referencing_absent_column_warns() {
         "absent filter column must warn, got {:?}",
         pop.warnings
     );
+    // An `ignore`-only typo says nothing about `accept`, which excludes nothing here (#1492).
+    assert!(!pop.warnings.iter().any(|w| w.contains("`accept`")), "{:?}", pop.warnings);
     // No rows excluded (the clause never fires): both records survive.
     assert_eq!(pop.subjects[0].observations, vec![5.0]);
+}
+
+/// #1492: what a condition on an absent column costs depends on its key, and the warning says
+/// which: an `ignore` excludes nothing, an `accept` every record. It used to say "no rows are
+/// excluded" for both, over a read that had excluded all of them. Mutation: swap the two
+/// sentences -> both asserts on the text fail.
+#[test]
+fn an_absent_column_warning_says_what_each_key_excludes() {
+    let f = write_csv("ID,TIME,DV,EVID,AMT\n1,0,.,1,100\n1,1,5.0,0,.\n");
+    let filter = SelectionFilter::from_opts(
+        &["COMENT == X".into(), "BETA == 1".into()],
+        &["STUDY == 7".into()],
+        &[],
+    )
+    .unwrap();
+    let pop = read_nonmem_csv_filtered(f.path(), None, None, &filter).unwrap();
+    assert!(pop.subjects.is_empty(), "the accept clause excludes every record");
+    let w = pop.warnings.iter().find(|w| w.contains("W_FILTER_COLUMN_ABSENT")).expect("warns");
+    // The column list keeps its place after the colon, in first-appearance order (`beta`
+    // after `coment`, not sorted).
+    assert!(w.contains("not found in the data: coment, beta, study. The `ignore`"), "{w}");
+    assert!(
+        w.contains("`ignore` conditions on coment, beta never match, so they exclude nothing"),
+        "{w}"
+    );
+    assert!(
+        w.contains("`accept` conditions on study never match, so they exclude every record"),
+        "{w}"
+    );
+}
+
+/// #1492: a column absent under both keys is listed once and named in both sentences.
+/// Mutation: drop the de-dup when merging the two keys' lists -> `study, study`.
+#[test]
+fn an_absent_column_under_both_keys_is_listed_once() {
+    let f = write_csv("ID,TIME,DV,EVID,AMT\n1,0,.,1,100\n1,1,5.0,0,.\n");
+    let filter =
+        SelectionFilter::from_opts(&["STUDY == 1".into()], &["STUDY == 7".into()], &[]).unwrap();
+    let pop = read_nonmem_csv_filtered(f.path(), None, None, &filter).unwrap();
+    let w = pop.warnings.iter().find(|w| w.contains("W_FILTER_COLUMN_ABSENT")).expect("warns");
+    assert!(w.contains("not found in the data: study. The `ignore`"), "{w}");
+    assert!(w.contains("`ignore` conditions on study never match"), "{w}");
+    assert!(w.contains("`accept` conditions on study never match"), "{w}");
 }
 
 #[test]
@@ -708,6 +753,109 @@ fn test_filter_on_undeclared_covariate_via_declared_path() {
     let excl = pop.exclusions.as_ref().expect("exclusions present");
     assert_eq!(excl.excluded_subject_ids, vec!["3".to_string(), "4".to_string()]);
     assert!(excl.fired_ignore.iter().any(|s| s.contains("STUDY == 2")));
+}
+
+/// Reads `csv` under `[data_selection] ignore = FLAG == 1` with the given endpoint routing.
+fn read_ignoring_flag(csv: &str, routing: &ObsRouting) -> Population {
+    let f = write_csv(csv);
+    let filter = SelectionFilter::from_opts(&["FLAG == 1".to_string()], &[], &[]).unwrap();
+    read_nonmem_csv_routed(f.path(), None, None, &[], None, Some(&filter), routing, &[]).unwrap().0
+}
+
+#[test]
+fn a_filter_that_excludes_one_endpoint_record_keeps_the_subject() {
+    // #3148: a subject made only of endpoint records (binary and count here; TTE below) has no
+    // Gaussian observations and no doses, so "both empty" read as "the filter emptied it" and
+    // one excluded record dropped the subject with its survivors. Subject 1 loses one record
+    // of four, subject 2 loses all four (the control: it is still dropped), subjects 3 and 4
+    // are untouched.
+    for routing in [
+        ObsRouting { discrete: [3].into_iter().collect(), ..Default::default() },
+        ObsRouting { count: [3].into_iter().collect(), ..Default::default() },
+    ] {
+        let mut csv = String::from("ID,TIME,DV,EVID,MDV,AMT,CMT,FLAG\n");
+        for (id, flags) in [(1, [0, 1, 0, 0]), (2, [1, 1, 1, 1]), (3, [0; 4]), (4, [0; 4])] {
+            for (t, flag) in flags.iter().enumerate() {
+                csv += &format!("{id},{t},{},0,0,.,3,{flag}\n", t % 2);
+            }
+        }
+        let pop = read_ignoring_flag(&csv, &routing);
+        let ids: Vec<&str> = pop.subjects.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["1", "3", "4"], "subject 1 keeps its three records");
+        let n: Vec<usize> = pop.subjects.iter().map(|s| s.obs_records.len()).collect();
+        assert_eq!(n, [3, 4, 4]);
+        let excl = pop.exclusions.as_ref().expect("exclusions present");
+        assert_eq!(excl.excluded_subject_ids, ["2"], "only the subject with no record left");
+        assert_eq!(excl.n_obs_excluded, 5);
+    }
+}
+
+#[cfg(feature = "survival")]
+#[test]
+fn a_filter_that_excludes_one_event_row_keeps_the_subject() {
+    // The TTE twin of the test above (#3148): the event row at t = 2 is excluded and the
+    // censoring row at t = 4 survives, so subject 1 stays with one record.
+    let routing = ObsRouting { tte: [2].into_iter().collect(), ..Default::default() };
+    let csv = "ID,TIME,DV,EVID,MDV,AMT,CMT,FLAG\n\
+               1,2,1,0,0,.,2,1\n1,4,0,0,0,.,2,0\n\
+               2,3,1,0,0,.,2,0\n";
+    let pop = read_ignoring_flag(csv, &routing);
+    let n: Vec<usize> = pop.subjects.iter().map(|s| s.obs_records.len()).collect();
+    assert_eq!(n, [1, 1]);
+    assert!(pop.exclusions.as_ref().unwrap().excluded_subject_ids.is_empty());
+}
+
+#[test]
+fn a_subject_with_endpoint_rows_left_is_warned_about_what_the_filter_took() {
+    // #3148, the joint case. Subject 1: the dose and the binary rows survive, every PK
+    // concentration is flagged. It is kept and, since it still scores its binary rows, is not
+    // warned that it "contributes nothing to the likelihood". Subject 2: the dose and the
+    // concentration are flagged and only the binary row survives; it is kept and warned that
+    // its predictions are undefined, which only a `has_obs` that counts endpoint records says.
+    let routing = ObsRouting { discrete: [3].into_iter().collect(), ..Default::default() };
+    let csv = "ID,TIME,DV,EVID,MDV,AMT,CMT,FLAG\n\
+               1,0,.,1,1,100,1,0\n\
+               1,1,5.0,0,0,.,1,1\n\
+               1,2,4.0,0,0,.,1,1\n\
+               1,1,1,0,0,.,3,0\n\
+               1,2,0,0,0,.,3,0\n\
+               2,0,.,1,1,100,1,1\n\
+               2,1,5.0,0,0,.,1,1\n\
+               2,1,1,0,0,.,3,0\n";
+    let pop = read_ignoring_flag(csv, &routing);
+    assert_eq!(pop.subjects.len(), 2);
+    let s = &pop.subjects[0];
+    assert_eq!((s.doses.len(), s.observations.len(), s.obs_records.len()), (1, 0, 2));
+    assert!(pop.exclusions.as_ref().unwrap().excluded_subject_ids.is_empty());
+    let warned = |frag: &str| pop.warnings.iter().filter(|w| w.contains(frag)).count();
+    assert_eq!(warned("contributes nothing"), 0, "{:?}", pop.warnings);
+    assert_eq!(warned("subject 2: all dose records were excluded"), 1, "{:?}", pop.warnings);
+}
+
+#[test]
+fn a_subject_left_with_one_markov_record_is_warned_it_contributes_nothing() {
+    // #3207: the dose survives, every concentration is flagged, and `n` discrete-state rows
+    // on CMT 3 survive. A Markov chain scores transitions, so one record scores nothing and
+    // is warned; two score one transition and are not. The same single record on a binary
+    // endpoint (CMT 3 not Markov) scores, so it is not warned either.
+    let warned = |n: usize, markov: bool| {
+        let routing = ObsRouting {
+            discrete: [3].into_iter().collect(),
+            markov: if markov { [3].into_iter().collect() } else { HashSet::new() },
+            ..Default::default()
+        };
+        let states: String = (0..n).map(|k| format!("1,{},{},0,0,.,3,0\n", k + 1, k % 2)).collect();
+        let csv = format!(
+            "ID,TIME,DV,EVID,MDV,AMT,CMT,FLAG\n1,0,.,1,1,100,1,0\n1,1,5.0,0,0,.,1,1\n{states}"
+        );
+        let pop = read_ignoring_flag(&csv, &routing);
+        let s = &pop.subjects[0];
+        assert_eq!((s.doses.len(), s.observations.len(), s.obs_records.len()), (1, 0, n));
+        pop.warnings.iter().filter(|w| w.contains("subject 1: all observation records")).count()
+    };
+    assert_eq!(warned(1, true), 1, "one Markov record scores nothing");
+    assert_eq!(warned(2, true), 0, "two Markov records score a transition");
+    assert_eq!(warned(1, false), 0, "one binary record scores");
 }
 
 #[test]
@@ -1137,6 +1285,72 @@ fn an_implied_dose_after_the_last_record_keeps_its_parents_snapshot() {
     assert_eq!(dose_x(&s), vec![(0.0, 1.0), (12.0, 2.0), (24.0, 1.0), (36.0, 1.0)]);
 }
 
+#[test]
+fn an_endpoint_row_is_a_record_that_can_govern_an_implied_dose() {
+    // #2368: NONMEM has no endpoint kinds, so a TTE, count or discrete-state row is a record
+    // like any other. The endpoint row at 2 (X=2) governs the interval ending at it, so it
+    // is a pk-only record with its own snapshot, and the first record after the implied
+    // dose at 1. Before, the dose took the Gaussian observation's X=3.
+    for routing in [
+        ObsRouting { count: [3].into_iter().collect(), ..Default::default() },
+        ObsRouting { discrete: [3].into_iter().collect(), ..Default::default() },
+        #[cfg(feature = "survival")]
+        ObsRouting { tte: [3].into_iter().collect(), ..Default::default() },
+    ] {
+        let f = write_csv(
+            "ID,TIME,DV,EVID,MDV,AMT,ADDL,II,CMT,X\n1,0,.,1,1,100,1,1,1,1\n\
+             1,2,1,0,0,.,.,.,3,2\n1,4,5,0,0,.,.,.,1,3\n",
+        );
+        let s = read_nonmem_csv_filtered_routed(f.path(), &routing).unwrap().subjects.remove(0);
+        assert_eq!(s.obs_records.len(), 1, "{routing:?}");
+        assert_eq!(s.pk_only_times, vec![2.0], "{routing:?}");
+        assert_eq!(s.pk_only_cov(0)["X"], 2.0, "{routing:?}");
+        assert_eq!(dose_x(&s), vec![(0.0, 1.0), (1.0, 2.0)], "{routing:?}");
+        // Ahead of every other record it is still a record, since the subject has another
+        // one (#3095): file position decides nothing, so the unsorted twin, the same rows in
+        // the other order, reads the same.
+        for csv in [
+            "ID,TIME,DV,EVID,MDV,AMT,CMT\n1,2,1,0,0,.,3\n1,4,5,0,0,.,1\n",
+            "ID,TIME,DV,EVID,MDV,AMT,CMT\n1,4,5,0,0,.,1\n1,2,1,0,0,.,3\n",
+        ] {
+            let f = write_csv(csv);
+            let s = read_nonmem_csv_filtered_routed(f.path(), &routing).unwrap();
+            assert_eq!(s.subjects[0].pk_only_times, vec![2.0], "{routing:?} {csv}");
+        }
+        // A subject of endpoint rows only keeps none of them: it integrates from 0.
+        let f = write_csv("ID,TIME,DV,EVID,MDV,AMT,CMT\n1,2,1,0,0,.,3\n1,4,1,0,0,.,3\n");
+        let s = read_nonmem_csv_filtered_routed(f.path(), &routing).unwrap();
+        assert!(s.subjects[0].pk_only_times.is_empty(), "{routing:?}");
+    }
+    // A leading TTE row with DV `.` (never skipped for its DV) is a record by the same rule
+    // (#2943 review r1, #3095).
+    #[cfg(feature = "survival")]
+    {
+        let routing = ObsRouting { tte: [3].into_iter().collect(), ..Default::default() };
+        let f = write_csv("ID,TIME,DV,EVID,MDV,AMT,CMT\n1,2,.,0,0,.,3\n1,4,5,0,0,.,1\n");
+        let s = read_nonmem_csv_filtered_routed(f.path(), &routing).unwrap();
+        assert_eq!(s.subjects[0].pk_only_times, vec![2.0]);
+    }
+    // A missing-DV count row is read as MDV=1, an ordinary record, so it alone keeps the
+    // endpoint rows of the subject too.
+    let routing = ObsRouting { count: [3].into_iter().collect(), ..Default::default() };
+    // The dropped rows take their filled cells (`Subject::filled_cells`) with them: the
+    // endpoint-only subject reads none, its twin with a later observation reads the one at 4.
+    let filled = |csv: &str| {
+        let f = write_csv(csv);
+        let (pop, _) =
+            read_nonmem_csv_routed(f.path(), Some(&["WT"]), None, &[], None, None, &routing, &[])
+                .unwrap();
+        pop.subjects[0].filled_cells.clone()
+    };
+    let head = "ID,TIME,DV,EVID,MDV,AMT,CMT,WT\n1,2,1,0,0,.,3,70\n1,4,1,0,0,.,3,.\n";
+    assert!(filled(head).is_empty());
+    assert_eq!(filled(&format!("{head}1,6,5,0,0,.,1,70\n")), vec![("WT".to_string(), 4.0)]);
+    let f = write_csv("ID,TIME,DV,EVID,MDV,AMT,CMT\n1,2,1,0,0,.,3\n1,4,.,0,0,.,3\n");
+    let s = read_nonmem_csv_filtered_routed(f.path(), &routing).unwrap();
+    assert_eq!(s.subjects[0].pk_only_times, vec![2.0, 4.0]);
+}
+
 /// `(parent, TIME $PK reads)` of each dose; `None` for a dose record. Every parent the
 /// reader writes passes `implied_dose_parent`'s check.
 fn implied(s: &crate::types::Subject) -> Vec<Option<(usize, f64)>> {
@@ -1213,14 +1427,15 @@ fn an_implied_dose_records_its_governing_records_engine_time() {
             "{label}: gov_time is the record's time after the move"
         );
     }
-    // A reset written inside a train is moved past the train's end on the engine clock (the
-    // occasion shift), so the train's last dose (36), the only one it can govern, records the
-    // reset's engine time — not its written 20, which `param_time` keeps.
-    let s = addl_subject("1,0,.,1,1,100,3,12,1\n1,20,.,3,1,.,.,.,7\n");
-    assert_eq!(s.doses[3].time, 36.0);
-    let i = s.doses[3].implied.expect("implied");
-    assert_eq!(i.param_time, 20.0);
-    assert!(s.reset_times[0] > 36.0, "the shift moved the reset: {:?}", s.reset_times);
+    // A reset that restarts TIME is moved past the train's end on the engine clock (the
+    // occasion shift), so the train's last dose (12), the only one it can govern, records the
+    // reset's engine time — not its written 0, which `param_time` keeps. (A reset written
+    // inside a train after every record stays put and cancels the doses still due, #1609.)
+    let s = addl_subject("1,0,.,1,1,100,1,12,1\n1,5,5,0,0,.,.,.,1\n1,0,.,3,1,.,.,.,7\n");
+    assert_eq!(s.doses[1].time, 12.0);
+    let i = s.doses[1].implied.expect("implied");
+    assert_eq!(i.param_time, 0.0);
+    assert_eq!(s.reset_times, vec![13.0], "the shift moved the reset past the train");
     assert_eq!(i.gov_time.to_bits(), s.reset_times[0].to_bits());
 }
 
@@ -1673,8 +1888,8 @@ fn test_addl_train_advances_occasion_watermark() {
     // is at t=5. A following EVID=4 occasion restarts at TIME=0. The
     // occasion shift must place the new reset past the *whole* ADDL train,
     // not just past the last observation — otherwise the later ADDL boluses
-    // (which a reset does not cancel) would land after the reset and
-    // contaminate occasion 2.
+    // would land after the shifted reset and contaminate occasion 2. (A reset
+    // the reader leaves in place cancels them instead, #1609.)
     let csv = "ID,TIME,DV,EVID,AMT,II,ADDL\n\
                    1,0,.,1,100,10,3\n\
                    1,5,5.0,0,.,.,.\n\
@@ -1701,6 +1916,170 @@ fn test_addl_train_advances_occasion_watermark() {
         "only occasion 2's own dose may sit at/after its reset; doses={:?}",
         subj.doses.iter().map(|d| d.time).collect::<Vec<_>>()
     );
+}
+
+/// The `nonmem_anchor/reset_window.csv` columns (#1609), one subject per call.
+fn reset_window_subject(rows: &str) -> Subject {
+    let csv = format!("ID,TIME,DV,EVID,AMT,CMT,MDV,II,ADDL,RATE\n{rows}");
+    let f = write_csv(&csv);
+    read_nonmem_csv(f.path(), None, None).unwrap().subjects.remove(0)
+}
+
+fn dose_times(s: &Subject) -> Vec<f64> {
+    s.doses.iter().map(|d| d.time).collect()
+}
+
+/// An infusion into the depot running at 9–13 (rate 25), and its control ending at 9.5
+/// (rate 200), with an in-order EVID=3 at 10 and a bolus at 16 (anchor IDs 12 / 13).
+fn infusion_at_reset(rate: u32) -> Subject {
+    reset_window_subject(&format!(
+        "1,0,0,1,100,1,1,0,0,0\n1,2,1,0,0,2,0,0,0,0\n1,9,0,1,100,1,1,0,0,{rate}\n\
+         1,9.5,1,0,0,2,0,0,0,0\n1,10,0,3,0,1,1,0,0,0\n1,11,1,0,0,2,0,0,0,0\n\
+         1,16,0,1,100,1,1,0,0,0\n1,17,1,0,0,2,0,0,0,0\n"
+    ))
+}
+
+#[test]
+fn test_a_reset_inside_a_running_infusion_stays_at_its_written_time() {
+    // #1609: the reset's TIME follows every earlier record, so it stays at 10, whether the
+    // infusion is still running (rate 25, ends 13) or not (rate 200, ends 9.5). Until #1609
+    // the first was moved to 14 (the infusion end + `RESET_SEGMENT_GAP`), and every later row
+    // with it. The engines cut the running infusion at the reset (`evid_reset_live`).
+    for rate in [25, 200] {
+        let s = infusion_at_reset(rate);
+        assert_eq!(s.reset_times, vec![10.0], "rate {rate}");
+        assert_eq!(s.obs_times, vec![2.0, 9.5, 11.0, 17.0], "rate {rate}");
+        assert_eq!(
+            s.obs_times, s.obs_raw_times,
+            "rate {rate}: the engine clock is the written one"
+        );
+        assert_eq!(dose_times(&s), vec![0.0, 9.0, 16.0], "rate {rate}");
+        assert!(s.reset_period_times.is_empty(), "rate {rate}: nothing is shifted");
+    }
+}
+
+/// A 100 q12h train from 0 with `addl` extra doses, a reset row at 18 and a bolus at 24
+/// (anchor IDs 1 / 2 / 4).
+fn train_at_reset(addl: u32, reset: &str) -> Subject {
+    reset_window_subject(&format!(
+        "1,0,0,1,100,1,1,12,{addl},0\n1,17,1,0,0,2,0,0,0,0\n{reset}\n\
+         1,19,1,0,0,2,0,0,0,0\n1,24,0,1,100,1,1,0,0,0\n1,26,1,0,0,2,0,0,0,0\n"
+    ))
+}
+
+#[test]
+fn test_a_reset_inside_an_addl_train_cancels_the_doses_still_due() {
+    // #1609: a reset at 18 inside a train 0/12/24/36 stays at 18 and cancels the implied
+    // doses at 24 and 36, as NONMEM does. What remains equals the control whose train ended
+    // at 12. Until #1609 the reset was moved to 37, past the train. Keeping the reset in
+    // place without the prune would leave 24 and 36 live after it.
+    for (addl, evid4) in [(3, false), (1, false), (3, true)] {
+        let reset = if evid4 { "1,18,0,4,50,1,1,0,0,0" } else { "1,18,0,3,0,1,1,0,0,0" };
+        let s = train_at_reset(addl, reset);
+        let label = format!("ADDL={addl} EVID={}", if evid4 { 4 } else { 3 });
+        assert_eq!(s.reset_times, vec![18.0], "{label}");
+        assert_eq!(s.obs_times, s.obs_raw_times, "{label}");
+        let want = if evid4 { vec![0.0, 12.0, 18.0, 24.0] } else { vec![0.0, 12.0, 24.0] };
+        assert_eq!(dose_times(&s), want, "{label}");
+        let amts: Vec<f64> = s.doses.iter().map(|d| d.amt).collect();
+        let want = if evid4 { vec![100.0, 100.0, 50.0, 100.0] } else { vec![100.0; 3] };
+        assert_eq!(amts, want, "{label}: the bolus at 24 is the record's, not the train's");
+    }
+}
+
+#[test]
+fn test_a_reset_inside_a_running_dose_keeps_the_sdtab_tad_on_the_written_clock() {
+    // #1609: the sdtab `TAD` (`time_after_dose_at_or_before`) after a reset inside a running
+    // infusion or `ADDL` train equals its control's, where the dose ended before the reset.
+    // While the reader moved the reset, the infusion subject read 6 at 11 (its control 2),
+    // and the train subject 2 at 19 (the cancelled dose at engine 36; its control 7).
+    let tad = |s: &Subject| -> Vec<f64> {
+        (0..s.obs_times.len()).map(|j| s.time_after_dose_at_or_before(j)).collect()
+    };
+    for rate in [25, 200] {
+        assert_eq!(tad(&infusion_at_reset(rate)), vec![2.0, 0.5, 2.0, 1.0], "rate {rate}");
+    }
+    for addl in [3, 1] {
+        let s = train_at_reset(addl, "1,18,0,3,0,1,1,0,0,0");
+        assert_eq!(tad(&s), vec![5.0, 7.0, 2.0], "ADDL={addl}");
+    }
+}
+
+#[test]
+fn test_a_reset_on_an_implied_dose_cancels_it() {
+    // #1609: a reset row at 24, after the train's parent, lands on the implied dose at 24.
+    // NONMEM cancels it (anchor ID 5); the bolus at 30.5 is the record's own.
+    let s = reset_window_subject(
+        "1,0,0,1,100,1,1,12,3,0\n1,17,1,0,0,2,0,0,0,0\n1,24,0,3,0,1,1,0,0,0\n\
+         1,26,1,0,0,2,0,0,0,0\n1,30.5,0,1,100,1,1,0,0,0\n1,36.5,1,0,0,2,0,0,0,0\n",
+    );
+    assert_eq!(s.reset_times, vec![24.0]);
+    assert_eq!(dose_times(&s), vec![0.0, 12.0, 30.5]);
+}
+
+#[test]
+fn test_a_reset_prunes_each_cancelled_doses_covariates_and_occasion_with_it() {
+    // #1609: a q12h train from 0 at X = 1, OCC = 1, then a record dose at 13 at X = 5,
+    // OCC = 2, then an in-order EVID=3 at 18. The reset cancels the implied doses at 24 / 36,
+    // which were pushed *before* the record dose at 13. Their `dose_covariates` and
+    // `dose_occasions` snapshots must go with them, or the snapshots fall out of step with
+    // the doses (measured: dropping either prune changes the dose at 12 or 13). The implied
+    // dose at 12 takes its governing record's (the dose at 13) X = 5 / OCC = 2.
+    let csv = "ID,TIME,DV,EVID,AMT,CMT,MDV,II,ADDL,X,OCC\n\
+               1,0,0,1,100,1,1,12,3,1,1\n1,6,1,0,0,2,0,0,0,1,1\n\
+               1,13,0,1,100,1,1,0,0,5,2\n1,15,1,0,0,2,0,0,0,5,2\n\
+               1,18,0,3,0,1,1,0,0,5,2\n1,20,1,0,0,2,0,0,0,5,2\n";
+    let f = write_csv(csv);
+    let s = read_nonmem_csv(f.path(), None, Some("OCC")).unwrap().subjects.remove(0);
+    assert_eq!(s.reset_times, vec![18.0]);
+    let got: Vec<(f64, f64, u32)> = (0..s.doses.len())
+        .map(|k| (s.doses[k].time, s.dose_covariates[k]["X"], s.dose_occasions[k]))
+        .collect();
+    assert_eq!(got, vec![(0.0, 1.0, 1), (12.0, 5.0, 2), (13.0, 5.0, 2)]);
+    assert_eq!(s.dose_covariates.len(), s.doses.len());
+    assert_eq!(s.dose_occasions.len(), s.doses.len());
+}
+
+#[test]
+fn test_a_reset_after_a_restart_prunes_the_period_clock_and_the_watermark() {
+    // #1609 with a restarting period: period 2 restarts TIME at 0 (EVID=4, moved by 7 as
+    // before #1609) and runs a q12h train. An in-order EVID=3 at written 18 (engine 25)
+    // stays and cancels the doses at written 24 / 36 (engine 31 / 43): their
+    // `reset_period_times` rows go with them. A later EVID=3 co-timed with the observation
+    // at written 22 is a tie and moves past the latest event, 29 (engine), to 30. Were the
+    // pruned train's end kept in the watermark, it would move past 43 instead.
+    let s = reset_window_subject(
+        "1,0,0,1,100,1,1,0,0,0\n1,2,1,0,0,2,0,0,0,0\n1,6,1,0,0,2,0,0,0,0\n\
+         1,0,0,4,100,1,1,12,3,0\n1,2,1,0,0,2,0,0,0,0\n1,14,1,0,0,2,0,0,0,0\n\
+         1,18,0,3,0,1,1,0,0,0\n1,20,0,1,100,1,1,0,0,0\n1,22,1,0,0,2,0,0,0,0\n\
+         1,22,0,3,0,1,1,0,0,0\n1,23,1,0,0,2,0,0,0,0\n",
+    );
+    assert_eq!(s.reset_times, vec![7.0, 25.0, 30.0]);
+    assert_eq!(dose_times(&s), vec![0.0, 7.0, 19.0, 27.0]);
+    for pruned in [31.0, 43.0] {
+        assert!(
+            s.reset_period_times.iter().all(|&(e, _)| e != pruned),
+            "a pruned dose's row at engine {pruned} survives: {:?}",
+            s.reset_period_times
+        );
+    }
+    // The observation at written 23 sits at engine 31 (offset 8 after the tie), where the
+    // pruned dose at written 24 was: it reads its own written time.
+    assert_eq!(s.obs_times.last(), Some(&31.0));
+    assert_eq!(crate::types::period_written_time(&s.reset_period_times, 31.0), 23.0);
+}
+
+#[test]
+fn test_a_reset_co_timed_with_a_dose_row_still_moves() {
+    // #1609 narrows the move to a reset at or before the latest earlier record. A dose row
+    // then an EVID=3 row at the same TIME is such a tie, and still moves by
+    // `RESET_SEGMENT_GAP`, so the record rule cancels the dose listed before it.
+    let s = reset_window_subject(
+        "1,0,0,1,100,1,1,0,0,0\n1,2,1,0,0,2,0,0,0,0\n1,30,0,1,100,1,1,0,0,0\n\
+         1,30,0,3,0,1,1,0,0,0\n1,32,1,0,0,2,0,0,0,0\n",
+    );
+    assert_eq!(s.reset_times, vec![31.0]);
+    assert_eq!(dose_times(&s), vec![0.0, 30.0]);
 }
 
 #[test]
@@ -1944,23 +2323,6 @@ fn test_evid0_mdv1_row_is_a_record_on_both_paths() {
 }
 
 #[test]
-fn test_missing_dv_observation_is_still_dropped() {
-    // #1809 keeps EVID=2 and EVID=0/MDV=1 rows as records. An EVID=0/MDV=0 row whose DV
-    // cell is missing is a different row: `W_MISSING_DV` skips it under
-    // `MissingDvPolicy::Skip` (#258). Whether NONMEM treats it as a record that starts the
-    // clock has not been measured, so #1809 leaves it out on purpose. This pins that
-    // scope: such a row reaches neither `obs_times` nor `pk_only_times`.
-    let csv = "ID,TIME,DV,EVID,MDV,AMT\n\
-                   1,0,.,0,0,.\n\
-                   1,2,4.0,0,0,.\n";
-    let f = write_csv(csv);
-    let pop = read_nonmem_csv(f.path(), None, None).unwrap();
-    let s = &pop.subjects[0];
-    assert_eq!(s.obs_times, vec![2.0]);
-    assert!(s.pk_only_times.is_empty());
-}
-
-#[test]
 fn test_reset_rows_captured_with_their_own_covariates() {
     // #1133: an EVID=3/4 row is a data record — `$PK` runs at it — so its own covariate
     // values must be captured, not just the reset time. Two resets, each carrying a `CR`
@@ -2132,66 +2494,43 @@ fn test_missing_dv_obs_skipped_and_warned() {
 }
 
 #[test]
-fn test_missing_dv_advice_says_mdv1_keeps_the_row_as_a_record() {
-    // PR #1875 review, row 4: since #1809 the advice's MDV=1 row is not the skipped row.
-    // One dataset, two spellings of the leading t = 0 row, so both sides of the claim are
-    // asserted here: skipped, it starts nothing; as MDV=1, it is a record that starts the
-    // clock and carries its own covariate and occasion. Each clause of the message is
-    // asserted next to the fact it states, so deleting either a clause or the behaviour
-    // behind it reddens this test.
-    let csv = |mdv: u32| {
-        format!(
+fn test_missing_dv_row_is_read_as_mdv1() {
+    // #2368: the row `W_MISSING_DV` skips is read as MDV=1, and since #1809 an MDV=1 row is a
+    // record that starts the clock and carries its own covariate and occasion. NONMEM, which
+    // reads the cell as 0, keeps it as a record too. So both spellings of the leading t = 0
+    // row give the same records, and only the warning tells them apart.
+    let read = |mdv: u32| {
+        let f = write_csv(&format!(
             "ID,TIME,DV,EVID,MDV,AMT,CMT,WT,OCC\n\
              1,0,.,0,{mdv},.,1,70,1\n\
              1,1,.,1,1,100,1,80,2\n\
              1,2,5.0,0,0,.,1,80,2\n"
-        )
-    };
-    let read = |mdv| {
-        let f = write_csv(&csv(mdv));
+        ));
         read_nonmem_csv(f.path(), Some(&["WT"][..]), Some("OCC")).unwrap()
     };
-    let skipped = read(0);
-    let s = &skipped.subjects[0];
-    assert!(s.pk_only_times.is_empty() && s.obs_times == vec![2.0]);
+    let (skipped, kept) = (read(0), read(1));
+    for s in [&skipped.subjects[0], &kept.subjects[0]] {
+        assert_eq!((&s.pk_only_times, &s.obs_times), (&vec![0.0], &vec![2.0]));
+        assert_eq!(s.pk_only_cov(0)["WT"], 70.0);
+        assert_eq!(s.pk_only_occasions, vec![1]);
+    }
     let warn = skipped
         .warnings
         .iter()
         .find(|w| w.starts_with("W_MISSING_DV"))
         .expect("the skipped row warns");
-    assert!(warn.contains("they were skipped (not scored as DV=0)"), "{warn}");
-    assert!(warn.contains("Otherwise, check for data errors."), "{warn}");
-
-    let kept = read(1);
+    // Every clause, so a reworded half of the message fails (#2943 review r1 row 3).
+    for clause in [
+        "they were skipped (not scored as DV=0) and read as MDV=1 rows, which are kept as records.",
+        "Setting MDV=1 on intentionally-missing observations silences this.",
+        "Otherwise, check for data errors.",
+    ] {
+        assert!(warn.contains(clause), "{clause}: {warn}");
+    }
     assert!(
         !kept.warnings.iter().any(|w| w.starts_with("W_MISSING_DV")),
         "the message says MDV=1 silences it"
     );
-    assert!(
-        warn.contains("Setting MDV=1 on intentionally-missing observations silences this"),
-        "{warn}"
-    );
-    let s = &kept.subjects[0];
-    assert!(
-        warn.contains("is not the same as the skip: an MDV=1 row is kept as a record"),
-        "{warn}"
-    );
-    assert_eq!(s.pk_only_times, vec![0.0]);
-    assert!(warn.contains("so it starts the integration clock"), "{warn}");
-    let first_record = s
-        .pk_only_times
-        .iter()
-        .chain(&s.obs_times)
-        .chain(s.doses.iter().map(|d| &d.time))
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    assert_eq!(first_record, 0.0, "the kept row is the subject's first record");
-    assert!(
-        warn.contains("its covariates and occasion govern the interval ending at it, as in NONMEM"),
-        "{warn}"
-    );
-    assert_eq!(s.pk_only_cov(0)["WT"], 70.0);
-    assert_eq!(s.pk_only_occasions, vec![1]);
 }
 
 #[test]
@@ -3546,12 +3885,55 @@ fn a_tte_row_dropped_for_entry_after_event_is_not_counted_as_an_observation() {
     );
 
     // TENTRY=50 > TIME=20: the reader warns about the row and `continue`s before it
-    // becomes an `obs_records` entry, so it is not a compartment the fit ever used.
+    // becomes an `obs_records` entry, so it is not a compartment the fit ever used
+    // (whether it is a record of the PK model is the next test's question).
     let one_dropped = read("50");
     assert!(
         one_dropped.contains("0 dose row(s) and 1 observation row(s)"),
-        "a TENTRY > TIME row is dropped, so it is not counted: {one_dropped}"
+        "a TENTRY > TIME row is not scored, so it is not counted: {one_dropped}"
     );
+}
+
+/// #2943 review r2: the `TENTRY > TIME` warning says whether the unscored row is a record of
+/// the PK model, and that turns on `has_record` (a record other than endpoint rows, #3095), as
+/// the push does. Both sides in one test, so a message stuck on either branch, or a push that
+/// stops following `has_record`, fails here.
+#[cfg(feature = "survival")]
+#[test]
+fn a_tte_row_with_entry_after_event_is_a_record_only_beside_another_record() {
+    let routing = ObsRouting { tte: [3].into_iter().collect(), ..Default::default() };
+    let read = |csv: &str| {
+        let f = write_csv(csv);
+        let pop = read_nonmem_csv_filtered_routed(f.path(), &routing).unwrap();
+        let warn = pop
+            .warnings
+            .iter()
+            .find(|w| w.contains("TENTRY=50 > TIME=20"))
+            .unwrap_or_else(|| panic!("no TENTRY warning in {:?}", pop.warnings))
+            .clone();
+        (pop.subjects[0].pk_only_times.clone(), warn)
+    };
+    let (stays, not_a) = (
+        "stays a record of the PK model, as in NONMEM",
+        "is not a record of the PK model either, since the subject has no record other than \
+         endpoint rows",
+    );
+
+    // Beside a dose, before or after it: a record, and the warning says so.
+    for csv in [
+        "ID,TIME,DV,EVID,MDV,AMT,CMT,TENTRY\n1,0,.,1,1,100,1,0\n1,20,1,0,0,.,3,50\n",
+        "ID,TIME,DV,EVID,MDV,AMT,CMT,TENTRY\n1,20,1,0,0,.,3,50\n1,30,.,1,1,100,1,0\n",
+    ] {
+        let (times, warn) = read(csv);
+        assert_eq!(times, vec![20.0], "beside a dose the row is a record: {csv}");
+        assert!(warn.contains(stays) && !warn.contains(not_a), "beside a dose: {warn}");
+    }
+
+    // Endpoint rows only: no record, and the warning does not claim one.
+    let (times, warn) =
+        read("ID,TIME,DV,EVID,MDV,AMT,CMT,TENTRY\n1,20,1,0,0,.,3,50\n1,30,0,0,0,.,3,0\n");
+    assert!(times.is_empty(), "an endpoint-only subject keeps no record: {times:?}");
+    assert!(warn.contains(not_a) && !warn.contains(stays), "endpoint-only: {warn}");
 }
 
 /// The other half of the same move, on the Gaussian arm: a missing-DV row skipped
@@ -5111,4 +5493,55 @@ fn an_off_row_and_a_reset_keep_their_file_order() {
     assert!(off_first.pk_only_times[0] < off_first.reset_times[0]);
     let reset_first = toggled("1,0,.,1,100,1,1\n1,4,.,3,.,1,1\n1,4,.,2,.,-2,1\n1,6,10,0,.,1,0\n");
     assert_eq!(reset_first.pk_only_times[0], reset_first.reset_times[0]);
+}
+
+/// #3369: the covariate table marks each record the fit did not use — one an
+/// `ignore` clause removed, every record of an `ignore_subjects` subject, and every
+/// record of a subject the filter emptied of doses and observations, the EVID=2
+/// record the filter kept included — and only those. Subject 4 follows the
+/// removed subjects, so a wrong row offset reddens its marks.
+#[test]
+fn the_covariate_table_marks_records_the_fit_did_not_use() {
+    let f = write_csv(
+        "ID,TIME,DV,EVID,MDV,AMT,CMT,WT,STUDY\n\
+         1,0,.,1,1,100,1,70,1\n\
+         1,1,5.0,0,0,.,1,70,1\n\
+         1,2,4.0,0,0,.,1,70,2\n\
+         2,0,.,1,1,100,1,80,1\n\
+         2,1,6.0,0,0,.,1,80,1\n\
+         3,0,.,1,1,100,1,90,2\n\
+         3,1,7.0,0,0,.,1,90,2\n\
+         3,2,.,2,1,.,1,90,1\n\
+         4,0,.,1,1,100,1,60,1\n\
+         4,1,8.0,0,0,.,1,60,2\n\
+         4,2,9.0,0,0,.,1,60,1\n",
+    );
+    let decls = vec![decl("WT", CovariateKind::Continuous)];
+    let filter = SelectionFilter::from_opts(&["STUDY == 2".to_string()], &[], &["2".to_string()])
+        .unwrap_or_else(|e| panic!("filter: {e}"));
+    let (pop, table) =
+        read_nonmem_csv_with_covariates_filtered(f.path(), &decls, &[], None, &filter)
+            .unwrap_or_else(|e| panic!("{e}"));
+    let ids: Vec<&str> = pop.subjects.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["1", "4"], "premise: subjects 2 and 3 are dropped");
+    let used: Vec<bool> = table.rows.iter().map(|r| r.used).collect();
+    assert_eq!(
+        used,
+        [true, true, false, false, false, false, false, false, true, false, true],
+        "rows: {:?}",
+        table.rows
+    );
+}
+
+/// #3369: with no `[data_selection]`, every record is used.
+#[test]
+fn the_covariate_table_marks_every_record_used_without_a_filter() {
+    let f = write_csv(
+        "ID,TIME,DV,EVID,AMT,WT\n\
+         1,0,.,1,100,70\n\
+         1,1,5.0,0,.,70\n",
+    );
+    let decls = vec![decl("WT", CovariateKind::Continuous)];
+    let (_pop, table) = read_nonmem_csv_with_covariates(f.path(), &decls, &[], None).unwrap();
+    assert!(table.rows.iter().all(|r| r.used), "{:?}", table.rows);
 }

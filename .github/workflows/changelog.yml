@@ -25,14 +25,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # `base...HEAD` needs the merge base, so the base commit must be present.
+          # `HEAD^1` (the merge's base-branch parent) must be present, not just HEAD.
           fetch-depth: 0
       - name: Require a fragment for user-facing changes
         # Values go through `env`, never interpolated into the script. The opt-out
         # is an exact-match boolean, not a joined label list: joining loses label
         # boundaries, so one label named `x,no-changelog` would read as two.
+        #
+        # HEAD is `refs/pull/N/merge`; its first parent is the base branch tip the
+        # merge was built on. Not `pull_request.base.sha`: that stays at the base the
+        # PR last saw, so diffing against it charges every later `main` commit (a
+        # release's `assemble`, say) to the PR (#3235). The first line refuses a
+        # checkout that is not that merge, where `HEAD^1` would be the PR's own parent.
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR: ${{ github.event.pull_request.number }}
           NO_CHANGELOG: ${{ contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
-        run: tools/changelog.sh require "$BASE_SHA" --pr "$PR" --opt-out "$NO_CHANGELOG"
+        run: |
+          git rev-parse --verify -q HEAD^2 >/dev/null || { echo "HEAD is not the PR merge commit" >&2; exit 1; }
+          tools/changelog.sh require HEAD^1 --pr "$PR" --opt-out "$NO_CHANGELOG"

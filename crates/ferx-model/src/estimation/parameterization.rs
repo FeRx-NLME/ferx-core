@@ -27,6 +27,9 @@ pub struct PackedBounds {
 /// `max(1e-10)` floor handling the boundary). This preserves the
 /// optimizer conditioning that established users rely on for
 /// sign-constrained parameters that can span many orders of magnitude.
+///
+/// The OMEGA printout reads the same rule: an additive ETA's CV% is shown only
+/// for a θ declared non-negative here (`additive_cv_applies`, #3236).
 #[inline]
 pub fn theta_packs_log(theta_lower: f64) -> bool {
     theta_lower >= 0.0
@@ -280,7 +283,7 @@ pub const SIGMA_PACK_UPPER: f64 = 5.0;
 /// `E_OMEGA_INIT_AT_RAIL` (#1229) both *compares against* it and quotes
 /// `exp(2·lower)` back at the user as the largest variance that lands on it —
 /// a number that was a hand-typed decimal literal until #1242; and
-/// `ferx-tools`' search seeder carried a **seventh** copy of that same decimal,
+/// `ferx-search`'s search seeder carried a **seventh** copy of that same decimal,
 /// in a crate that cannot see this constant, until the same change gave it
 /// [`omega_variance_at_or_below_rail`] to ask instead.
 ///
@@ -376,11 +379,11 @@ pub fn rail_variance_at(rail: f64) -> f64 {
 ///
 /// # Why this is public API
 ///
-/// `ferx-tools` seeds a search child's Ω and must not hand the engine a start
+/// `ferx-search` seeds a search child's Ω and must not hand the engine a start
 /// the engine will refuse. Before #1408's review it asked that question with its
 /// own copy of the answer — `const RAIL_VARIANCE: f64 = 6.144_212_353_328_21e-6`
 /// in `search/seed.rs`, a *seventh* spelling of this rail, in a crate that
-/// cannot see a `pub(crate)` constant. Moving the rail left every `ferx-tools`
+/// cannot see a `pub(crate)` constant. Moving the rail left every `ferx-search`
 /// test green (verified: at `OMEGA_CHOL_PACKED_LOWER = -4.0` the rail variance
 /// is 3.35e-4, 55x the seeder's own threshold, and 602 tests still passed) while
 /// every seeded candidate would have been refused by `fit()`.
@@ -1277,42 +1280,141 @@ pub enum PackedCoordKind {
     Sigma,
 }
 
-fn push_omega_kinds(kinds: &mut Vec<PackedCoordKind>, om: &OmegaMatrix) {
-    // Column-major lower triangle — mirrors `pack_params`. `lower_tri_iter`
-    // yields only `(i,i)` when diagonal, so a diagonal Ω pushes no off-diagonal.
-    for (i, j) in lower_tri_iter(om.dim(), om.diagonal) {
-        kinds.push(if i == j {
-            PackedCoordKind::OmegaDiagonal
-        } else {
-            PackedCoordKind::OmegaOffDiagonal
-        });
+/// The declaration block a packed coordinate comes from (#1863), in the vocabulary
+/// of `docs/estimation/parameterization.qmd`. One entry of [`PackedColumn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackedBlock {
+    /// A θ.
+    Theta,
+    /// A between-subject Ω Cholesky entry.
+    Omega,
+    /// A residual σ (SD scale).
+    Sigma,
+    /// An IOV Ω (κ) Cholesky entry.
+    Kappa,
+    /// A `[mixture]` per-class Ω or σ override (#977).
+    Mixture,
+    /// A `block_sigma` residual correlation ρ (#847).
+    SigmaOffdiag,
+}
+
+/// How a packed coordinate `x` maps to the value it stands for (#1863). See
+/// [`PackingKind::unpack`].
+///
+/// A logit-probability θ (#1548) is not a kind of its own: its column is packed
+/// like any θ, `Log` or `Identity` by its declared lower bound. Only SIR's
+/// *proposal* is drawn on the logit scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackingKind {
+    /// `exp(x)`: a θ declared with lower bound `>= 0`, a σ, a mixture σ override.
+    Log,
+    /// `x`: a θ declared with a negative lower bound.
+    Identity,
+    /// `L_ii = exp(x)`: a Cholesky diagonal of Ω / κ, or a mixture Ω override.
+    LogCholDiag,
+    /// `L_ij = x`: a Cholesky off-diagonal of Ω / κ.
+    CholOffdiag,
+    /// `ρ = tanh(x)`: a `block_sigma` correlation (Fisher z).
+    FisherZ,
+}
+
+impl PackingKind {
+    /// The value packed coordinate `x` stands for: θ itself, σ itself, ρ itself, or
+    /// the Cholesky entry `L_ij` of an Ω / κ, whose matrix is `Ω = L Lᵀ`. On a
+    /// diagonal Ω (and a mixture Ω override) the variance is `L_ii²`; on a block Ω
+    /// the variance of η_i is `Σ_k L_ik²`, which needs the row's other columns.
+    /// The same back-transforms [`unpack_params`] applies, entry by entry.
+    pub fn unpack(self, x: f64) -> f64 {
+        match self {
+            PackingKind::Log | PackingKind::LogCholDiag => x.exp(),
+            PackingKind::Identity | PackingKind::CholOffdiag => x,
+            PackingKind::FisherZ => unpack_rho(x),
+        }
     }
 }
 
-/// Per-coordinate [`PackedCoordKind`], in the same order as [`pack_params`]:
-/// `[theta…, Ω (lower-tri col-major)…, sigma…, Ω_IOV…, mixture overrides…]`.
-/// Mixture overrides (#977) are diagonal scalars carrying their base
-/// counterpart's rails, so they take the base kind.
-pub fn coordinate_kinds(template: &ModelParameters) -> Vec<PackedCoordKind> {
-    let mut kinds = Vec::with_capacity(packed_len(template));
-    kinds.resize(template.theta.len(), PackedCoordKind::Theta);
-    push_omega_kinds(&mut kinds, &template.omega);
-    kinds.resize(kinds.len() + template.sigma.values.len(), PackedCoordKind::Sigma);
+/// One column of a packed vector (#1863): its [`coordinate_names`] name, the block
+/// it belongs to and how it is packed. [`coordinate_columns`] lists them in
+/// [`pack_params`] order; `FitResult::sir_resamples_columns` describes the columns
+/// of `sir_resamples_packed` with them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PackedColumn {
+    /// The coordinate's name, as [`coordinate_names`] spells it.
+    pub name: String,
+    /// The declaration block the coordinate belongs to.
+    pub block: PackedBlock,
+    /// How the coordinate is packed.
+    pub packing: PackingKind,
+}
+
+fn push_omega_layout(
+    layout: &mut Vec<(PackedBlock, PackingKind)>, om: &OmegaMatrix, block: PackedBlock,
+) {
+    // Column-major lower triangle — mirrors `pack_params`. `lower_tri_iter`
+    // yields only `(i,i)` when diagonal, so a diagonal Ω pushes no off-diagonal.
+    for (i, j) in lower_tri_iter(om.dim(), om.diagonal) {
+        let packing = if i == j { PackingKind::LogCholDiag } else { PackingKind::CholOffdiag };
+        layout.push((block, packing));
+    }
+}
+
+/// Per-coordinate block and packing, in [`pack_params`] order: the one walk
+/// [`coordinate_columns`] and [`coordinate_kinds`] both read.
+fn coordinate_layout(template: &ModelParameters) -> Vec<(PackedBlock, PackingKind)> {
+    let mut layout = Vec::with_capacity(packed_len(template));
+    for &lo in &template.theta_lower {
+        let packing = if theta_packs_log(lo) { PackingKind::Log } else { PackingKind::Identity };
+        layout.push((PackedBlock::Theta, packing));
+    }
+    push_omega_layout(&mut layout, &template.omega, PackedBlock::Omega);
+    let n_sigma = template.sigma.values.len();
+    layout.resize(layout.len() + n_sigma, (PackedBlock::Sigma, PackingKind::Log));
     if let Some(ref iov) = template.omega_iov {
-        push_omega_kinds(&mut kinds, iov);
+        push_omega_layout(&mut layout, iov, PackedBlock::Kappa);
     }
     if let Some(ref mix) = template.mixture {
-        kinds.resize(kinds.len() + mix.omega_override_addr.len(), PackedCoordKind::OmegaDiagonal);
-        kinds.resize(kinds.len() + mix.sigma_override_addr.len(), PackedCoordKind::Sigma);
+        let n_om = mix.omega_override_addr.len();
+        layout.resize(layout.len() + n_om, (PackedBlock::Mixture, PackingKind::LogCholDiag));
+        let n_sig = mix.sigma_override_addr.len();
+        layout.resize(layout.len() + n_sig, (PackedBlock::Mixture, PackingKind::Log));
     }
-    // `block_sigma` off-diagonals (#847) are Fisher-z coordinates bounded
-    // symmetrically at ±`RHO_Z_BOUND`, so — exactly like an Ω off-diagonal —
-    // *either* rail is a runaway and neither is a collapse toward zero.
-    kinds.resize(
-        kinds.len() + template.residual_correlations.len(),
-        PackedCoordKind::OmegaOffDiagonal,
-    );
-    kinds
+    let n_rho = template.residual_correlations.len();
+    layout.resize(layout.len() + n_rho, (PackedBlock::SigmaOffdiag, PackingKind::FisherZ));
+    layout
+}
+
+/// One [`PackedColumn`] per packed coordinate of `params`, in [`pack_params`]
+/// order (#1863): what a consumer of a packed vector — the SIR resamples — needs to
+/// read each column without rebuilding the packing rule from the model file.
+pub fn coordinate_columns(params: &ModelParameters) -> Vec<PackedColumn> {
+    coordinate_names(params)
+        .into_iter()
+        .zip(coordinate_layout(params))
+        .map(|(name, (block, packing))| PackedColumn { name, block, packing })
+        .collect()
+}
+
+/// Per-coordinate [`PackedCoordKind`], in the same order as [`pack_params`]:
+/// `[theta…, Ω (lower-tri col-major)…, sigma…, Ω_IOV…, mixture overrides…, ρ…]`.
+/// Mixture overrides (#977) are diagonal scalars carrying their base
+/// counterpart's rails, so they take the base kind. `block_sigma` off-diagonals
+/// (#847) are Fisher-z coordinates bounded symmetrically at ±`RHO_Z_BOUND`, so —
+/// exactly like an Ω off-diagonal — *either* rail is a runaway and neither is a
+/// collapse toward zero.
+pub fn coordinate_kinds(template: &ModelParameters) -> Vec<PackedCoordKind> {
+    coordinate_layout(template)
+        .into_iter()
+        .map(|(block, packing)| match (block, packing) {
+            (PackedBlock::Theta, _) => PackedCoordKind::Theta,
+            (_, PackingKind::LogCholDiag) => PackedCoordKind::OmegaDiagonal,
+            (_, PackingKind::CholOffdiag | PackingKind::FisherZ) => {
+                PackedCoordKind::OmegaOffDiagonal
+            }
+            (_, PackingKind::Log | PackingKind::Identity) => PackedCoordKind::Sigma,
+        })
+        .collect()
 }
 
 /// Length of each segment of the packed vector, in [`pack_params`] order:
@@ -1636,10 +1738,16 @@ pub struct OutOfDeclaredRange {
 /// the shape most likely to carry the defect was the one shape invisible to
 /// the packed predicate. NM-TRAN rejects `$THETA (0, -5, 10)` with error 24.
 ///
-/// On the declared sides this predicate is **strictly stronger** than the
-/// packed one and never weaker: for a log-packed θ with `theta_lower >
+/// On the declared sides this predicate is **stronger** than the packed one, and
+/// weaker only where a bound's round trip moves its own `ln` (see below): for a
+/// log-packed θ with `theta_lower >
 /// LOG_PACK_FLOOR`, `packed < lower` holds exactly when `theta < theta_lower`
-/// up to `ln`'s rounding, which can only lose hits, never invent them. Measured
+/// up to `ln`'s rounding. That rounding used to invent hits: an estimate on a bound
+/// unpacks as `exp(ln(bound))`, one ULP either side of it, so a fit's own estimates read
+/// as outside their range when passed back as a start (#2896). A bound's round trip
+/// now counts as inside. Where `ln(exp(ln b)) != ln b` (3 of 2,000,000 random bounds,
+/// none of 200,000 round ones), the packed walk alone still reports that estimate.
+/// Measured
 /// over every `.ferx` in the tree at the time of writing — 154 that parse — it
 /// finds **zero** violations, the same answer the packed walk gives.
 ///
@@ -1676,9 +1784,12 @@ pub fn theta_outside_declared_range(
         if params.theta_fixed.get(index).copied().unwrap_or(false) {
             return None;
         }
-        let (side, bound) = if lower.is_finite() && value < lower {
+        // A log-packed bound unpacks as `exp(ln(bound))`, one ULP either side of it (#2896):
+        // what a fit reports for an estimate on the bound, so it is inside.
+        let rt = |b: f64| if theta_packs_log(lower) { b.ln().exp() } else { b };
+        let (side, bound) = if lower.is_finite() && value < lower.min(rt(lower)) {
             (BoxSide::Below, lower)
-        } else if upper.is_finite() && value > upper {
+        } else if upper.is_finite() && value > upper.max(rt(upper)) {
             (BoxSide::Above, upper)
         } else {
             return None;
@@ -3357,7 +3468,7 @@ pub mod tests {
     /// equality has to count as "at or below".
     ///
     /// It also gives the predicate a test in its **own** crate. It is public API
-    /// whose only consumer is `ferx-tools`, and a `ferx-core` item covered only
+    /// whose only consumer is `ferx-search`, and a `ferx-core` item covered only
     /// by another crate's suite is one the core coverage run never executes
     /// (which is how it first landed with 88% patch coverage).
     ///
@@ -3381,7 +3492,7 @@ pub mod tests {
         assert!(!omega_variance_at_or_below_rail(f64::from_bits(rail.to_bits() + 1)));
         assert!(!omega_variance_at_or_below_rail(0.09));
 
-        // The consumer's contract, without depending on `ferx-tools`: its
+        // The consumer's contract, without depending on `ferx-search`: its
         // seeding threshold (`MIN_CHOLESKY_VARIANCE = 8e-6`) must be startable.
         // `seed_tests::min_cholesky_variance_still_clears_the_engine_rail`
         // asserts the same thing from the other side, against the real constant.
@@ -4444,5 +4555,194 @@ pub mod tests {
                 PackedCoordKind::Theta => {}
             }
         }
+    }
+
+    /// #1863: `coordinate_columns` names, blocks and packs every column of a model
+    /// carrying each segment that has a column kind of its own — a log θ, an
+    /// identity θ (negative lower bound), a block Ω, σ, a block κ and a
+    /// `block_sigma` ρ — in pack order, one entry per packed coordinate.
+    /// `PackingKind::unpack` on each packed value then reproduces the value
+    /// `unpack_params` puts in that slot. Mutations: swapping `Log`/`Identity` in
+    /// the θ arm, `LogCholDiag`/`CholOffdiag` in `push_omega_layout`, or tagging
+    /// κ as `Omega` each redden the expected list; `FisherZ` unpacking as
+    /// identity reddens the ρ value.
+    #[test]
+    fn coordinate_columns_describe_each_segment_in_pack_order() {
+        use PackedBlock as B;
+        use PackingKind as K;
+        let model = crate::parser::model_parser::parse_model_string(
+            "[parameters]
+  theta TVCL(1.2, 0.1, 10.0)
+  theta ADD_CL(0.05, -0.1, 0.1)
+  block_omega (ETA_CL, ETA_V) = [0.1, 0.02, 0.2]
+  block_kappa (KAPPA_CL, KAPPA_V) = [0.03, 0.01, 0.04]
+  block_sigma (P1, P2) = [0.0144, 0.006, 0.0324]
+[individual_parameters]
+  CL = (TVCL + ADD_CL) * exp(ETA_CL + KAPPA_CL)
+  V  = 10 * exp(ETA_V + KAPPA_V)
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[error_model]
+  if (FREE == 0) {
+    DV ~ proportional(P1)
+  } else {
+    DV ~ proportional(P2)
+  }
+[covariates]
+  FREE continuous
+[fit_options]
+  iov_column = OCC
+",
+        )
+        .expect("parses");
+        let p = &model.default_params;
+        let cols = coordinate_columns(p);
+        let got: Vec<(&str, B, K)> =
+            cols.iter().map(|c| (c.name.as_str(), c.block, c.packing)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("TVCL", B::Theta, K::Log),
+                ("ADD_CL", B::Theta, K::Identity),
+                ("ETA_CL", B::Omega, K::LogCholDiag),
+                ("ETA_V~ETA_CL", B::Omega, K::CholOffdiag),
+                ("ETA_V", B::Omega, K::LogCholDiag),
+                ("P1", B::Sigma, K::Log),
+                ("P2", B::Sigma, K::Log),
+                ("KAPPA_CL", B::Kappa, K::LogCholDiag),
+                ("KAPPA_V~KAPPA_CL", B::Kappa, K::CholOffdiag),
+                ("KAPPA_V", B::Kappa, K::LogCholDiag),
+                ("P2~P1", B::SigmaOffdiag, K::FisherZ),
+            ]
+        );
+        assert_eq!(cols.len(), packed_len(p));
+
+        let x = pack_params(p);
+        let u = unpack_params(&x, p);
+        let iov = u.omega_iov.as_ref().expect("kappa");
+        let slots = [
+            u.theta[0],
+            u.theta[1],
+            u.omega.chol[(0, 0)],
+            u.omega.chol[(1, 0)],
+            u.omega.chol[(1, 1)],
+            u.sigma.values[0],
+            u.sigma.values[1],
+            iov.chol[(0, 0)],
+            iov.chol[(1, 0)],
+            iov.chol[(1, 1)],
+            u.residual_correlations[0].rho,
+        ];
+        for ((c, &xk), want) in cols.iter().zip(&x).zip(slots) {
+            assert_eq!(c.packing.unpack(xk), want, "{}", c.name);
+        }
+        // The identity θ is the case a "θ columns are log" reader gets wrong.
+        assert_eq!(x[1], 0.05);
+    }
+
+    /// #1863: the `[mixture]` overrides are `Mixture` columns — a class Ω override
+    /// packed like an Ω Cholesky diagonal, a class σ override like a σ — after the
+    /// base segments, and a logit θ (`MIXL`, negative lower bound) is packed like
+    /// any θ. Mutation: swapping the two mixture packings, or tagging them with
+    /// their base block, reddens the list; `unpack` of the Ω override squared must
+    /// be the declared class variance 0.4.
+    #[test]
+    fn coordinate_columns_describe_mixture_overrides() {
+        use PackedBlock as B;
+        use PackingKind as K;
+        let model = crate::parser::model_parser::parse_model_string(
+            "[parameters]
+  theta TVCL1(1.0, 0.001, 100.0)
+  theta TVCL2(3.0, 0.001, 100.0)
+  theta MIXL(0.0, -10.0, 10.0)
+  omega ETA_CL ~ 0.1
+  sigma EPS ~ 0.01
+[mixture]
+  nsub = 2
+  logit(1) = MIXL
+  omega(2) ETA_CL ~ 0.4
+  sigma(2) EPS ~ 0.09
+[individual_parameters]
+  CL = if (MIXNUM == 1) TVCL1 * exp(ETA_CL) else TVCL2 * exp(ETA_CL)
+  V  = 10
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[error_model]
+  DV ~ proportional(EPS)
+",
+        )
+        .expect("parses");
+        let p = &model.default_params;
+        let cols = coordinate_columns(p);
+        let got: Vec<(&str, B, K)> =
+            cols.iter().map(|c| (c.name.as_str(), c.block, c.packing)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("TVCL1", B::Theta, K::Log),
+                ("TVCL2", B::Theta, K::Log),
+                ("MIXL", B::Theta, K::Identity),
+                ("ETA_CL", B::Omega, K::LogCholDiag),
+                ("EPS", B::Sigma, K::Log),
+                ("ETA_CL_MIX2", B::Mixture, K::LogCholDiag),
+                ("EPS_MIX2", B::Mixture, K::Log),
+            ]
+        );
+        let x = pack_params(p);
+        assert!((cols[5].packing.unpack(x[5]).powi(2) - 0.4).abs() < 1e-12);
+        assert!(
+            (cols[6].packing.unpack(x[6]) - p.mixture.as_ref().unwrap().sigma[1].values[0]).abs()
+                < 1e-15
+        );
+    }
+
+    /// #1863: `coordinate_kinds` is now read off the same walk as
+    /// `coordinate_columns`; pin its mapping on every segment, including the two
+    /// that do not follow their block (a mixture override takes its base's kind,
+    /// a `block_sigma` ρ is an off-diagonal).
+    #[test]
+    fn coordinate_kinds_follow_the_column_layout() {
+        use PackedCoordKind as C;
+        let model = crate::parser::model_parser::parse_model_string(
+            "[parameters]
+  theta TVCL(1.0, 0.001, 100.0)
+  theta MIXL(0.0, -10.0, 10.0)
+  block_omega (ETA_CL, ETA_V) = [0.1, 0.02, 0.2]
+  block_sigma (P1, P2) = [0.0144, 0.006, 0.0324]
+[mixture]
+  nsub = 2
+  logit(1) = MIXL
+  sigma(2) P1 ~ 0.09
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = 10 * exp(ETA_V)
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[error_model]
+  if (FREE == 0) {
+    DV ~ proportional(P1)
+  } else {
+    DV ~ proportional(P2)
+  }
+[covariates]
+  FREE continuous
+",
+        )
+        .expect("parses");
+        let p = model.default_params;
+        assert_eq!(
+            coordinate_kinds(&p),
+            vec![
+                C::Theta,
+                C::Theta,
+                C::OmegaDiagonal,
+                C::OmegaOffDiagonal,
+                C::OmegaDiagonal,
+                C::Sigma,
+                C::Sigma,
+                C::Sigma,
+                C::OmegaOffDiagonal,
+            ]
+        );
     }
 }

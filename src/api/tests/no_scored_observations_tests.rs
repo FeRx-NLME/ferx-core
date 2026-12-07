@@ -24,6 +24,7 @@
 //! Asserted by code and message at the check level and at `fit()` (an `EngineError` since #1772).
 
 use super::*;
+use crate::diagnostics::EngineError;
 
 const CODE: &str = "E_NO_SCORED_OBSERVATIONS";
 /// S1: the count, which every refusal carries.
@@ -94,9 +95,10 @@ fn coded(report: &CheckReport) -> Vec<&Diagnostic> {
 }
 
 /// `ferx check --data` and the file-path fit on one cell: returns the single diagnostic's
-/// message and `fit()`'s error, after asserting the code fires exactly once and the fit is
-/// refused with the same text.
-fn refused(selection: Option<&str>, csv: &str) -> (String, String) {
+/// message and `fit()`'s error, after asserting the code fires exactly once, the fit is
+/// refused with the same text, and the refusal carries the reader warnings check reports
+/// (#3209).
+fn refused(selection: Option<&str>, csv: &str) -> (String, EngineError) {
     let (_dir, model, data) = files(selection, csv);
     let report = validate_model_file(&model, Some(&data));
     let hits = coded(&report);
@@ -107,10 +109,40 @@ fn refused(selection: Option<&str>, csv: &str) -> (String, String) {
         .map(|(r, _)| r.ofv)
         .expect_err("fit must refuse a population with nothing to score");
     assert_eq!(err.code(), Some(CODE), "fit() and check carry one code");
-    let err = err.to_string();
-    assert_eq!(err, hits[0].message, "fit() and check carry one message");
-    assert!(err.contains(S1_CONSEQUENCE), "S1's consequence: {err}");
+    assert_eq!(err.message(), hits[0].message, "fit() and check carry one message");
+    assert!(err.message().contains(S1_CONSEQUENCE), "S1's consequence: {err}");
+    // Every warning check reports on this pair is a data-reader warning, so the refusal
+    // carries exactly those, and `Display` shows each after the message (#3209).
+    let check_warnings: Vec<&str> =
+        report.diagnostics.iter().filter(|d| d.is_warning()).map(|d| d.message.as_str()).collect();
+    assert_eq!(err.warnings(), check_warnings, "fit() and check carry one set of warnings");
+    let shown = err.to_string();
+    for w in err.warnings() {
+        assert!(shown.contains(&format!("\nWarning: {w}")), "Display shows {w}: {shown}");
+    }
     (hits[0].message.clone(), err)
+}
+
+/// **#3209 — an `accept` on a column the data lacks.** The clause never matches, so it
+/// empties the population and the fit is refused. Before #3209 the refusal dropped the
+/// reader's `W_FILTER_COLUMN_ABSENT`, the one finding that names the column, so `fit`
+/// printed only the count and `ferx check` printed both. Mutation: drop the `map_err`
+/// in `fit()` → the refusal carries no warning and this test dies (as does `refused`'s
+/// warning-set equality on every cell whose reader warned).
+#[test]
+fn an_accept_on_an_absent_column_is_refused_naming_the_column() {
+    let (msg, err) = refused(Some("accept = STUDY == 7"), WITH_OBS);
+    assert!(msg.contains("has 0 subject(s)") && msg.contains(S2), "S1 + S2: {msg}");
+    let absent: Vec<&String> =
+        err.warnings().iter().filter(|w| w.starts_with("W_FILTER_COLUMN_ABSENT")).collect();
+    assert_eq!(absent.len(), 1, "one absent-column warning: {:?}", err.warnings());
+    assert!(
+        absent[0]
+            .contains("`accept` conditions on study never match, so they exclude every record"),
+        "it names the column and says what an `accept` on it costs: {}",
+        absent[0]
+    );
+    assert!(err.to_string().contains("\nWarning: W_FILTER_COLUMN_ABSENT"), "{err}");
 }
 
 /// **Z1 — R1 and R3 side by side: the gate's two branches in one test.**

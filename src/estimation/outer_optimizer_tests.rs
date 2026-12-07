@@ -717,7 +717,7 @@ fn test_assemble_score_cross_product_cancelled() {
     let mut options = FitOptions::default();
     options.cancel = Some(flag);
 
-    let s = assemble_score_cross_product(
+    let (s, _) = assemble_score_cross_product(
         &x,
         &template,
         &model,
@@ -939,6 +939,8 @@ fn stagnation_window_is_sized_in_free_coordinates() {
         Q = T4 * T7 * exp(E4)\n  V2 = T5 * T8 * exp(E5)\n\
         [structural_model]\n  pk two_cpt_oral(cl=CL, v1=V, q=Q, v2=V2, ka=KA)\n\
         [error_model]\n  DV ~ combined(S1, S2)\n";
+    // The packed layout of a model that carries `0 FIX` diagonals (#3150: the parser would drop them).
+    let _keep = crate::parser::model_parser::KeepZeroFixEtas::on();
     let model = crate::parser::model_parser::parse_model_string(src).expect("model parses");
     let start = pack_with_bounds(&model.default_params);
     assert_eq!(start.packed.len(), 9 + 21 + 2, "every packed coordinate");
@@ -2491,6 +2493,23 @@ fn test_cap_scaled_gradient_noop_when_within_budget() {
     assert_eq!(g, g_before, "in-budget gradient must be untouched");
 }
 
+/// [`cap_factor`] is the one scalar the cap divides by (#3153): the worst per-dimension
+/// ratio of `|g|` to its budget, and 1 when the gradient is within budget (no cap).
+#[test]
+fn test_cap_factor_is_the_scalar_cap_scaled_gradient_divides_by() {
+    let (lower, upper) = (vec![-1.0, -2.0, -0.1], vec![1.0, 2.0, 0.1]);
+    // Budgets 1.0, 1.0, 0.1: the third dimension drives it, 200 / 0.1.
+    let g = vec![10.0, 100.0, 200.0];
+    assert!((cap_factor(&g, &lower, &upper) - 2000.0).abs() < 1e-9);
+    let mut capped = g.clone();
+    assert!(cap_scaled_gradient(&mut capped, &lower, &upper));
+    for (c, g) in capped.iter().zip(&g) {
+        assert!((c - g / 2000.0).abs() < 1e-15);
+    }
+    // Within budget: the factor is exactly 1, so the objective is left alone.
+    assert_eq!(cap_factor(&[0.5, -0.3, 0.05], &lower, &upper), 1.0);
+}
+
 /// Even when one dimension has very wide bounds (a typical pattern in
 /// log-Cholesky omega/sigma packing, where bounds span 10+ units), the
 /// budget is clamped to 1.0 so the cap still fires.
@@ -2505,41 +2524,6 @@ fn test_cap_scaled_gradient_clamps_wide_bounds_to_unit_budget() {
     // Worst ratio = 5/1 = 5 → divide all by 5 → g[0] becomes 1.0.
     assert!((g[0] - 1.0).abs() < 1e-12, "g[0] post-cap should be 1.0, got {}", g[0]);
     assert_eq!(g[1], 0.0);
-}
-
-/// [`should_cap_gradient`] gates the overshoot cap per-algorithm (#960, #751):
-///   - SLSQP: cap every eval (QP re-solves from the current Hessian).
-///   - L-BFGS: cap the first gradient eval always, and later evals only on the
-///     stall-retry pass (`hold_cap_at_init`), which `optimize_nlopt` runs when
-///     the default attempt never left its initial estimates. Holding the cap on
-///     by default would corrupt the `(s, y)` curvature pairs L-BFGS builds from
-///     gradient differences — the regression that blocked a uniform fix.
-///   - MMA / BOBYQA: never capped here.
-#[test]
-fn test_should_cap_gradient_per_algo_gating() {
-    use crate::estimation::outer_optimizer::should_cap_gradient;
-    use nlopt::Algorithm;
-
-    // SLSQP: every eval, including well past the first, moved or not.
-    assert!(should_cap_gradient(Algorithm::Slsqp, 1, true));
-    assert!(should_cap_gradient(Algorithm::Slsqp, 5, false));
-
-    // L-BFGS: the first gradient eval is always capped. `n_grad_evals == 1` is
-    // the first eval because `population_gradient` increments before returning.
-    assert!(should_cap_gradient(Algorithm::Lbfgs, 1, false));
-    assert!(should_cap_gradient(Algorithm::Lbfgs, 1, true));
-
-    // Later evals: capped only on the retry pass. The default pass leaves every
-    // later `(s, y)` pair built from uncapped gradients (#960); the retry keeps
-    // the identity-Hessian step tame for a fit that already stalled (#751).
-    assert!(!should_cap_gradient(Algorithm::Lbfgs, 2, false));
-    assert!(!should_cap_gradient(Algorithm::Lbfgs, 50, false));
-    assert!(should_cap_gradient(Algorithm::Lbfgs, 2, true));
-    assert!(should_cap_gradient(Algorithm::Lbfgs, 50, true));
-
-    // Derivative-free / self-safeguarding methods are never capped here.
-    assert!(!should_cap_gradient(Algorithm::Mma, 1, true));
-    assert!(!should_cap_gradient(Algorithm::Bobyqa, 1, true));
 }
 
 /// [`resolve_stall_retry`] decides whether a finished fit is re-run with the
@@ -3991,8 +3975,8 @@ fn outer_maxiter_zero_is_eval_only_and_optimizer_independent() {
 // and its scaled first-step gradient never overshoots, so the cap does not change
 // its outcome — a unit "convergence" test here would pass with or without the fix
 // and guard nothing. The cap's *mechanism* is covered fast instead by
-// `should_cap_gradient` (per-algorithm gating) and the `cap_scaled_gradient_*`
-// rescale tests above; the L-BFGS call site is exercised by the non-SLSQP fit in
+// the `cap_scaled_gradient_*` rescale tests above and the #3153 turnover fits
+// (`tests/opening_step_scale.rs`); the L-BFGS call site is exercised by the non-SLSQP fit in
 // `non_convergence_reports_directly_without_second_optimization` below.
 
 /// A non-SLSQP gradient primary that stops **non-converged** runs exactly one
@@ -4012,8 +3996,11 @@ fn outer_maxiter_zero_is_eval_only_and_optimizer_independent() {
 /// opening line search fails and the resulting long flat tail is reclassified as
 /// a converged plateau (#751).
 ///
-/// This setup has now been repaired twice, both times because a fix elsewhere
-/// removed the failure it was riding and left the test green but empty. Pre-#960
+/// This setup has now been repaired three times, each because a fix elsewhere
+/// removed the failure it was riding and left the test green but empty. The third is
+/// #3153: with the opening step's objective scale a stage-1 fit of 8 iterations reaches the
+/// optimum (28.6168) and a stage-2 fit of 8 converges inside its budget, so the stages are
+/// now 1 and 3 iterations (88.9 → 29.4, cut off mid-descent). Pre-#960
 /// it relied on the L-BFGS first-step stall. It then moved to a starved inner
 /// loop (`inner_maxiter = 1`, `max_unconverged_frac = 0.0`), which turned out to
 /// starve nothing once #1290 stopped the EBE cache from adopting a
@@ -4027,7 +4014,7 @@ fn non_convergence_reports_directly_without_second_optimization() {
     let population = make_population(3);
     let n = pack_params(&model.default_params).len();
 
-    let outer_maxiter = 8;
+    let outer_maxiter = 3;
     let base = FitOptions {
         method: EstimationMethod::FoceI,
         interaction: true,
@@ -4043,7 +4030,8 @@ fn non_convergence_reports_directly_without_second_optimization() {
     // fails almost immediately and NLopt returns `Failure` on a long flat tail,
     // which #751 reclassifies as a converged plateau — the one shape stage 2
     // must not have.
-    let stage1 = optimize_population(&model, &population, &model.default_params, &base);
+    let first = FitOptions { outer_maxiter: 1, ..base.clone() };
+    let stage1 = optimize_population(&model, &population, &model.default_params, &first);
     let r = optimize_population(&model, &population, &stage1.params, &base);
     assert!(
         r.ofv < stage1.ofv - 1.0,
@@ -4075,7 +4063,7 @@ fn non_convergence_reports_directly_without_second_optimization() {
         r.warnings
     );
     // One optimization only. NLopt LD_LBFGS checks `maxeval` only between line
-    // searches, so a single run can overrun `outer_maxiter * (n + 1)` (budget 40
+    // searches, so a single run can overrun `outer_maxiter * (n + 1)` (budget 15
     // on this model); a re-added fallback would add a *second* full nlopt run
     // from the endpoint, pushing the total toward ~2× that. Bound at
     // `2 * budget` cleanly separates the single run from a doubling.
@@ -4716,6 +4704,34 @@ fn plateau_but_inconsistent_cold_restart_is_not_converged() {
     // inner-loop restart lands far worse (best-seen 83.3 vs final 121.4) — the
     // "optimum" was an EBE warm-start artifact, so it is rejected.
     assert!(!failure_is_converged_plateau(50, 40, Some(83.26), 121.36, true));
+}
+
+/// #2194: a stop the plateau check rejects on consistency says so, with both OFVs and the
+/// inner-loop advice, and files under `convergence` (not `ebe_start_dependent`). The pair
+/// straddles the consistency tolerance (`1e-3·(1 + 280.567) = 0.2816`): the issue's 0.4218
+/// gap is reported, a 0.2 gap is not; so is a cold solve below best-seen and a run with no
+/// best-seen objective. Dies if the helper ignores `cold_solve_is_consistent`, or if the
+/// message drops the convergence phrase or names the start-dependence token.
+#[test]
+fn a_plateau_rejected_on_consistency_says_why() {
+    let best = -280.567_495;
+    assert!(!failure_is_converged_plateau(149, 99, Some(best), -280.145_717, true));
+    let w = cold_consistency_rejection_warning(Some(best), -280.145_717).expect("rejected");
+    for part in
+        ["-280.1457", "-280.5675", "0.4218", "0.2816", "`inner_maxiter`", "`inner_restarts`"]
+    {
+        assert!(w.contains(part), "{part:?} missing: {w}");
+    }
+    let entry = crate::types::classify_warning(&w);
+    assert_eq!(
+        (entry.severity, entry.category),
+        (crate::types::WarningSeverity::Critical, crate::types::WarningCode::Convergence),
+        "{w}"
+    );
+    assert!(failure_is_converged_plateau(149, 99, Some(best), best + 0.2, true));
+    assert_eq!(cold_consistency_rejection_warning(Some(best), best + 0.2), None);
+    assert_eq!(cold_consistency_rejection_warning(Some(best), best - 1.0), None);
+    assert_eq!(cold_consistency_rejection_warning(None, best), None);
 }
 
 #[test]
@@ -6683,7 +6699,7 @@ pub(crate) mod outer_fd_fallback {
     }
 
     /// A log nobody wrote to is silent. This is the property that makes every route gate
-    /// unnecessary: BOBYQA (including the mixture `Auto` downgrade), GN, trust-region,
+    /// unnecessary: BOBYQA (including a mixture's `Auto` off the analytic gradient), GN, trust-region,
     /// `reconverge_gradient_interval = 1` and `outer_maxiter = 0` all reach the end
     /// without touching the analytic branch, so there is nothing to report.
     #[test]
@@ -6902,19 +6918,23 @@ pub(crate) mod outer_fd_fallback {
     /// the clean components reach 9.0e2. `reporting_fd_gradient` runs the same probes, so
     /// both stencils are bounded.
     ///
-    /// Which cap straddles the guard on exactly one side of some coordinate depends on the
-    /// platform's libm and on the M3 objective's last digits: 10 did on Linux aarch64 and
-    /// macOS until #2482 made `log Φ` accurate, after which 8 and 9 do on Linux x86_64
-    /// (one-sided k = 3, 5) and 10 guards nothing. So the test locates its straddle among
-    /// 8–10 rather than hard-coding one, and still fails if none straddles.
+    /// The straddle needs a coordinate whose two probes leave different numbers of subjects
+    /// unconverged, with `max_unconverged_frac` between them. Which cap gives that depends on
+    /// the platform's libm, the M3 objective's last digits and the inner search's stop rules,
+    /// and the default fraction 0.1 rarely falls between the two counts: a cap of 8–10 at the
+    /// default did until #3282, whose gradient-verified ODE steps made the two probes of every
+    /// coordinate converge alike at every cap from 3 to 12 but one. So the test looks for a cap
+    /// (3–12) whose probes differ in their counts on some coordinate, puts the fraction halfway
+    /// between, and still fails if no cap leaves such a coordinate.
     #[test]
     fn a_guarded_reconverged_probe_is_not_differenced_as_a_value() {
+        const N_SUBJ: usize = 10;
         let mut found = false;
-        for cap in [9usize, 8, 10] {
+        for cap in 3usize..=12 {
             let (model, pop, base) = load_iov_fixture(
                 include_str!("../../examples/warfarin_iov_ode_bloq.ferx"),
                 "data/warfarin_iov_bloq.csv",
-                cap,
+                N_SUBJ,
             );
             let d = FitOptions::default();
             let opts = FitOptions {
@@ -6928,11 +6948,40 @@ pub(crate) mod outer_fd_fallback {
             let x = pack_params(params);
             let bounds = compute_bounds(params);
             let fixed = packed_fixed_mask(params);
+            let probe = |k: usize, step: f64| {
+                let mut xw = x.clone();
+                xw[k] = (x[k] + step).clamp(bounds.lower[k], bounds.upper[k]);
+                xw
+            };
             let (one_sided, worst) = crate::pool::with_fit_scope(&opts, || {
                 let mu = compute_mu_k(&model, &params.theta, opts.mu_referencing);
                 let (ehs, _, _, kappas) =
                     run_inner_loop_warm(&model, &pop, params, 500, 1e-8, None, Some(&mu), 0, 0);
                 let warm = joint_warm_starts(&ehs, &kappas);
+                let tol = stencil_inner_tol(opts.inner_tol);
+                // The fraction halfway between the first coordinate's two unconverged counts
+                // that differ: a guard on the side with more of them only.
+                let split = (0..x.len()).filter(|&k| !fixed[k]).find_map(|k| {
+                    let h = 1e-4 * (1.0 + x[k].abs());
+                    let [a, b] = [h, -h].map(|step| {
+                        reconverged_probe_ofv(
+                            &probe(k, step),
+                            params,
+                            &model,
+                            &pop,
+                            &warm,
+                            &opts,
+                            tol,
+                        )
+                        .1
+                        .n_unconverged
+                    });
+                    (a != b).then(|| (a.min(b) as f64 + 0.5) / N_SUBJ as f64)
+                });
+                let Some(frac) = split else {
+                    return (Vec::new(), [0.0; 2]);
+                };
+                let opts = FitOptions { max_unconverged_frac: frac, ..opts.clone() };
                 // The straddle: a coordinate with exactly **one** guarded side. A coordinate
                 // guarded on both sides takes the both-missing arm, where the old wall gave
                 // `1e20 − 1e20 = 0` too, so it cannot see the mutation (review r1 #2). A
@@ -6945,11 +6994,15 @@ pub(crate) mod outer_fd_fallback {
                     let guarded = [h, -h]
                         .iter()
                         .filter(|&&step| {
-                            let mut xw = x.clone();
-                            xw[k] = (x[k] + step).clamp(bounds.lower[k], bounds.upper[k]);
-                            let tol = stencil_inner_tol(opts.inner_tol);
-                            let (f, _) =
-                                reconverged_probe_ofv(&xw, params, &model, &pop, &warm, &opts, tol);
+                            let (f, _) = reconverged_probe_ofv(
+                                &probe(k, step),
+                                params,
+                                &model,
+                                &pop,
+                                &warm,
+                                &opts,
+                                tol,
+                            );
                             !(f.is_finite() && f < 1e19)
                         })
                         .count();
@@ -6988,8 +7041,9 @@ pub(crate) mod outer_fd_fallback {
             }
             found = true;
             // Both worst components: 9.035e2 at cap 10 on Linux aarch64 and macOS, 45.4 at cap 9
-            // on Linux x86_64. The bound is 11× the larger and 19 orders below the 3.1e23 a
-            // differenced `1e20` produces at cap 9 (the mutation, measured).
+            // on Linux x86_64 (before #3282, at the default fraction); 9.035e2 at cap 5 on macOS
+            // since. The bound is 11× the larger and 19 orders below the 3.1e23 a differenced
+            // `1e20` produces at cap 9 (1.9e23 at cap 5; the mutation, measured).
             eprintln!(
                 "MEASURE #2378 cap {cap}: one-sided coordinates {one_sided:?}, worst |g| {worst:?}"
             );
@@ -6998,7 +7052,7 @@ pub(crate) mod outer_fd_fallback {
             }
             break;
         }
-        assert!(found, "fixture: no cap in 8–10 leaves a coordinate with exactly one guarded side");
+        assert!(found, "fixture: no cap in 3–12 leaves a coordinate with exactly one guarded side");
     }
 
     /// #2378: a missing probe (NaN) takes the one-sided difference against the centre, on
@@ -7311,6 +7365,31 @@ pub(crate) mod outer_fd_fallback {
     /// objective it is accepted at the first step, from two twin probes, and takes the twin's
     /// difference there. The twin's slope in `x₀` is the objective's plus 1e-5, well inside
     /// `RESOLVED_REL` but a different number, so the difference shows which side it came from.
+    /// #3097: a coordinate whose difference overflows with both probes usable is zeroed and
+    /// reported, gated or not. Coordinate 0 is declared at `1e-300`, so its span is `2e-304`
+    /// and a jump of `2e19` (each side below the `1e20` wall) gives `1e323`; the twin never
+    /// resolves, so the gate keeps its first step's difference. Coordinate 1 is an ordinary
+    /// difference and is not reported. Dies when the helper drops the report on either path.
+    #[test]
+    fn the_gradient_helper_reports_a_coordinate_zeroed_for_a_non_finite_difference() {
+        let x = [0.0, 1.5];
+        let fixed = [false, false];
+        let bounds = PackedBounds { lower: vec![-10.0; 2], upper: vec![10.0; 2] };
+        let f = |v: &[f64]| 1e19 * v[0].signum() * f64::from(v[0] != 0.0) + v[1] * v[1];
+        let floor = [1e-300, 1.0];
+        let unresolved = |_: &[f64]| -> Option<f64> { None };
+        for tight in [None, Some(&unresolved as &dyn Fn(&[f64]) -> Option<f64>)] {
+            let d = central_diff_packed_gated(&x, &fixed, &floor, &bounds, f, tight);
+            assert_eq!(d.nonfinite, vec![0], "gated: {}", tight.is_some());
+            assert_eq!(d.grad[0], 0.0);
+            assert!((d.grad[1] - 3.0).abs() < 1e-6, "{}", d.grad[1]);
+        }
+        // The straddle: a jump the span does not overflow is a value, not a report.
+        let small = |v: &[f64]| f(v) * 1e-30;
+        let d = central_diff_packed_gated(&x, &fixed, &floor, &bounds, small, None);
+        assert!(d.nonfinite.is_empty() && d.grad[0] > 1e200, "{:?} {:?}", d.nonfinite, d.grad);
+    }
+
     #[test]
     fn the_gradient_gate_leaves_floor_one_and_resolved_coordinates_alone() {
         use crate::estimation::parameterization::fd_step;
@@ -7320,7 +7399,8 @@ pub(crate) mod outer_fd_fallback {
         let f = |v: &[f64]| 3.0 * v[0] + 5.0 * v[0] * v[0] + 0.5 * v[1] * v[1] + v[0] * v[1];
         let bits = |g: &[f64]| g.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         let panics = |_: &[f64]| -> Option<f64> { panic!("a floor-1 coordinate reached the gate") };
-        let gated = central_diff_packed_gated(&x, &fixed, &[1.0; 2], &bounds, f, Some(&panics));
+        let gated =
+            central_diff_packed_gated(&x, &fixed, &[1.0; 2], &bounds, f, Some(&panics)).grad;
         let ungated = central_diff_packed(&x, &fixed, &[1.0; 2], &bounds, f);
         assert_eq!(bits(&gated), bits(&ungated));
 
@@ -7331,7 +7411,7 @@ pub(crate) mod outer_fd_fallback {
             calls.set(calls.get() + 1);
             Some(shifted(v))
         };
-        let gated = central_diff_packed_gated(&x, &fixed, &floor, &bounds, f, Some(&twin));
+        let gated = central_diff_packed_gated(&x, &fixed, &floor, &bounds, f, Some(&twin)).grad;
         let ungated = central_diff_packed(&x, &fixed, &floor, &bounds, f);
         assert_eq!(calls.get(), 2, "accepted at the first step, on its two twin probes");
         let h = fd_step(1e-4, x[0], floor[0]);
@@ -7369,7 +7449,8 @@ pub(crate) mod outer_fd_fallback {
         let twin = |v: &[f64]| Some(g(v));
         let want = 3.0 + 10.0 * x[0];
 
-        let gated = central_diff_packed_gated(&x, &fixed, &floor, &bounds, stalled, Some(&twin));
+        let gated =
+            central_diff_packed_gated(&x, &fixed, &floor, &bounds, stalled, Some(&twin)).grad;
         let ungated = central_diff_packed(&x, &fixed, &floor, &bounds, stalled);
         let (rel_gated, rel_ungated) =
             ((gated[0] - want).abs() / want, (ungated[0] - want).abs() / want);
@@ -7406,7 +7487,7 @@ pub(crate) mod outer_fd_fallback {
             }
         };
         let twin = |v: &[f64]| Some(f(v));
-        let gated = central_diff_packed_gated(&x, &fixed, &[1e-3], &bounds, f, Some(&twin));
+        let gated = central_diff_packed_gated(&x, &fixed, &[1e-3], &bounds, f, Some(&twin)).grad;
         let at_floor_one = central_diff_packed(&x, &fixed, &[1.0], &bounds, f);
         let at_own_floor = central_diff_packed(&x, &fixed, &[1e-3], &bounds, f);
         assert_eq!(gated[0].to_bits(), at_own_floor[0].to_bits(), "{gated:?} vs {at_own_floor:?}");
@@ -7557,7 +7638,8 @@ pub(crate) mod outer_fd_fallback {
                 &bounds,
                 |xv| probe(xv, tol).0,
                 Some(&tight),
-            )[ib];
+            )
+            .grad[ib];
             let evals = n.replace(0);
             let ungated =
                 central_diff_packed(&x, &only, &floors, &bounds, |xv| probe(xv, tol).0)[ib];
@@ -8272,6 +8354,195 @@ pub(crate) mod outer_fd_fallback {
             Optimizer::TrustRegion,
         ] {
             assert_eq!(SalvageGuardPolicy::for_optimizer(o), Off, "{o:?}");
+        }
+    }
+
+    /// #2776: once the fit is cancelled, the reconverged FD gradients' probes are missing,
+    /// not solved. Their re-solves do not poll the flag, so before this the #2406 gate grew a
+    /// floored step through every one of them. On fixture A (`BETA` declared at `1e-4`, so
+    /// the gate runs), each of the three gradients returns the live gradient with no flag,
+    /// solves nothing (an all-zero gradient) with the flag already set, and, with the cancel
+    /// landing between coordinates (`trip_after(6)`, coordinate 3), keeps the coordinates it
+    /// finished bit for bit and zeroes the rest: none is made up from one live probe and one
+    /// missing one.
+    ///
+    /// A cancel landing *inside* a floored coordinate's gate growth does not zero it
+    /// (#2776 review r1 §2): the gate runs on with every probe missing and returns what it
+    /// had, the last τ/100 difference or else the first floor's τ one — a difference of two
+    /// live probes, at a floor the gate had not accepted yet (measured: cuts 14–31 land in
+    /// `BETA`'s growth, `g[6]` = 2.81717 at 14 against the live 2.83145). The ungated
+    /// fallback can likewise return a one-sided difference against a centre cached before
+    /// the cancel. Either way the gradient is discarded: `fit()` returns `Err` on a cancel,
+    /// and the covariance step takes no reading on one (the test below). `trip_after(14)`
+    /// pins that shape: every coordinate before `BETA` kept, every one after it 0, and
+    /// `BETA` itself finite, non-zero, and not the live value.
+    #[test]
+    fn a_cancelled_fd_gradient_solves_no_probe() {
+        let (model, pop) = two_cpt_cov_beta(1e-4, 0.68 - 1e-4);
+        let params = &model.default_params;
+        let x = pack_params(params);
+        let bounds = compute_bounds(params);
+        let live = FitOptions {
+            method: EstimationMethod::FoceI,
+            interaction: true,
+            ..FitOptions::default()
+        };
+        // A fresh flag per gradient: `trip_after(0)` is cancelled from the first poll, and
+        // `trip_after(6)` after six probes.
+        let with = |flag: Option<fn() -> crate::cancel::CancelFlag>| FitOptions {
+            cancel: flag.map(|f| f()),
+            ..live.clone()
+        };
+        crate::pool::with_fit_scope(&live, || {
+            let mu = compute_mu_k(&model, &params.theta, live.mu_referencing);
+            let (ehs, _, _, kappas) =
+                run_inner_loop_warm(&model, &pop, params, 500, 1e-8, None, Some(&mu), 0, 0);
+            let nn_reg = crate::estimation::nn_reg::NnRegularizer::build(&model, &pop, &live);
+            let priors = build_prior_set(&model, params);
+            let grads = |flag: Option<fn() -> crate::cancel::CancelFlag>| {
+                [
+                    reconverged_fd_gradient(
+                        &x,
+                        params,
+                        &model,
+                        &pop,
+                        &ehs,
+                        &kappas,
+                        &bounds,
+                        &with(flag),
+                    ),
+                    reporting_fd_gradient(
+                        &x,
+                        params,
+                        &model,
+                        &pop,
+                        &ehs,
+                        &kappas,
+                        &bounds,
+                        &with(flag),
+                        &nn_reg,
+                        &priors,
+                    ),
+                    subject_reconverged_fd_gradient(
+                        &x,
+                        params,
+                        &model,
+                        &pop.subjects[0],
+                        &ehs[0],
+                        &bounds,
+                        &with(flag),
+                    ),
+                ]
+            };
+            let names = ["population", "reporting", "per-subject"];
+            let (lives, cuts, parts, gated) = (
+                grads(None),
+                grads(Some(|| crate::cancel::CancelFlag::trip_after(0))),
+                grads(Some(|| crate::cancel::CancelFlag::trip_after(6))),
+                grads(Some(|| crate::cancel::CancelFlag::trip_after(14))),
+            );
+            const BETA: usize = 6;
+            for (k, name) in names.iter().enumerate() {
+                let (g, c, p, q) = (&lives[k], &cuts[k], &parts[k], &gated[k]);
+                // The cut inside `BETA`'s gate: what the gate had, never a missing probe.
+                assert!(
+                    q[..BETA].iter().zip(&g[..BETA]).all(|(a, b)| a.to_bits() == b.to_bits())
+                        && q[BETA + 1..].iter().all(|v| *v == 0.0),
+                    "{name}: a cut inside BETA's gate touched another coordinate: {q:?} vs {g:?}"
+                );
+                assert!(
+                    q[BETA].is_finite() && q[BETA] != 0.0 && q[BETA] != g[BETA],
+                    "fixture: the cut lands inside {name}'s BETA growth: {} vs live {}",
+                    q[BETA],
+                    g[BETA]
+                );
+                assert!(g.iter().any(|v| *v != 0.0), "fixture: {name} gradient is live");
+                assert!(c.iter().all(|v| *v == 0.0), "{name}: a probe ran after the cancel: {c:?}");
+                let kept = |a: &f64, b: &f64| a.to_bits() == b.to_bits();
+                assert!(
+                    p.iter().zip(g).all(|(a, b)| kept(a, b) || *a == 0.0),
+                    "{name}: a value made up after the cancel: {p:?} vs {g:?}"
+                );
+                assert!(
+                    p.iter().zip(g).any(|(a, b)| *b != 0.0 && kept(a, b))
+                        && p.iter().zip(g).any(|(a, b)| *b != 0.0 && *a == 0.0),
+                    "fixture: the cancel lands partway through {name}: {p:?} vs {g:?}"
+                );
+            }
+        })
+        .expect("the fit scope runs");
+    }
+
+    /// #2776 review r1 §1: a cancel that lands *inside* the covariance step's stationarity
+    /// gradient takes no reading. Standalone `run_covariance` returns its result under a
+    /// cancel (only `fit()` turns one into an `Err`), and the reconverged-FD reporting
+    /// gradient now comes back part-zero once the flag trips, so a reading taken on it would
+    /// be a made-up Newton decrement. Fixture A at its FOCEI estimate, the reporting gradient
+    /// forced onto the FD arm (`reconverge_gradient_interval = 1`). The run's total poll count
+    /// is measured first; the cuts land in its last `2·n_free` polls, which the gradient's
+    /// `≥ 2·n_free` probes cover, after the matrix (asserted: the SEs are still there).
+    #[test]
+    fn a_cancel_inside_the_stationarity_gradient_takes_no_reading() {
+        let beta_hat = 0.6797630658491339;
+        let delta = 1e-4;
+        let (m, p) = two_cpt_cov_beta(delta, beta_hat - delta);
+        let mut est = m.default_params.clone();
+        est.theta = vec![
+            5.2731892416136725,
+            44.80341226071577,
+            9.584412470148976,
+            92.16535593441313,
+            1.4074112031924877,
+            0.010000000000000005,
+            delta,
+        ];
+        est.omega = crate::types::OmegaMatrix::from_matrix(
+            DMatrix::from_diagonal(&DVector::from_vec(vec![
+                0.04468165236754428,
+                0.12184225657519575,
+                0.05501817239402348,
+                0.060478622240645215,
+                0.1913558297443002,
+            ])),
+            est.omega.eta_names.clone(),
+            true,
+        );
+        est.sigma.values = vec![0.0160462218419714];
+        let base = FitOptions {
+            method: EstimationMethod::FoceI,
+            interaction: true,
+            covariance_method: crate::types::CovarianceMethod::Hessian,
+            covariance_method_set: true,
+            reconverge_gradient_interval: 1,
+            ..FitOptions::default()
+        };
+        let fit = crate::fit(
+            &m,
+            &p,
+            &est,
+            &FitOptions { outer_maxiter: 0, run_covariance_step: false, ..base.clone() },
+        )
+        .expect("fixture: the evaluation fit runs");
+        let cov = |polls: usize| {
+            let flag = crate::cancel::CancelFlag::trip_after(polls);
+            let opts = FitOptions { cancel: Some(flag.clone()), ..base.clone() };
+            let r = crate::run_covariance(&fit, Some(&m), Some(&p), &opts)
+                .expect("run_covariance returns under a cancel");
+            (r, polls - flag.polls_left().expect("a countdown flag"))
+        };
+        let (live, used) = cov(1 << 40);
+        let decrement = live.newton_decrement.expect("fixture: the live step takes a reading");
+        let n_free = pack_params(&est).len();
+        eprintln!("MEASURE #2776 stationarity: {used} polls, decrement {decrement:e}");
+        for back in [3, 9] {
+            assert!(back < 2 * n_free, "fixture: cut {back} back lands in the gradient");
+            let (cut, _) = cov(used - back);
+            assert!(cut.se_theta.is_some(), "fixture: cut {back} back lands after the matrix");
+            assert_eq!(
+                cut.newton_decrement, None,
+                "cut {back} polls from the end: a reading taken on a part-cancelled gradient \
+                 (live decrement {decrement:e})"
+            );
         }
     }
 
@@ -10108,30 +10379,30 @@ fn a_handful_of_switched_subjects_is_absorbed_into_the_running_leg() {
     assert_eq!(absorb_attempts, 1, "no second attempt");
 }
 
-/// End to end on `examples/warfarin_dcm.ferx`: the DCM fit converges at −1173.559691 with no
-/// start-dependence gap left (#2204).
+/// End to end on `examples/warfarin_dcm.ferx`: the DCM fit converges below the covariate-free
+/// model's −1185 with no start-dependence gap left (#2204, #3153).
 ///
-/// This fixture came in with #2093 as the basin probe's end-to-end test, asserting the
-/// −1185.462085 its author measured (two basin-shift restarts, 145 evaluations). That
-/// trajectory never reproduced on Linux, where every `main` run since converged at
-/// −1173.559691. Measured at `d837afb0`, `ci-test` profile:
+/// The example declares `init` (#3153). Before, its bare head made the outcome path-dependent
+/// (#2549): from the own start `main` converged at −1173.559691, and the #3153 fix at −231.5,
+/// a worse basin both reported as converged. Measured at the `init` example on Linux x86_64,
+/// `ci-test` profile: own start −1219.092774 in 1823 evaluations. Over 42 starts near it
+/// (omega and sigma × 0.95 to 1.05) every fit ends between −1194.8 and −1284.6. With CI's
+/// libm digits emulated (`GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-FMA,-AVX512F,...`) the own
+/// start ends at −1230.4537 in 4752 evaluations, converged, and the 42 range is −1275.5 to
+/// −1194.6 (41 of 42 converge, against 42). CI's own `slow-tests.yml` runner ends the own
+/// start at −1242.676698 in 1933 evaluations, converged. The bound below sits under the worst
+/// of them and under −1185; −231.5 and the −1154.59 unconverged trap #2093 fixed both fail it.
 ///
-/// - Linux x86_64 (`tools/linux-test.sh`): the first leg traps, the probe catches it at its
-///   64th feasible evaluation (cold −1168.482673 against best-seen −1157.15), and the
-///   restart converges at −1173.559691.
-/// - Linux x86_64 with `basin_probe_due` forced to `false`: the first leg runs to 96
-///   evaluations, the end-of-leg check finds the same trap (cold −1168.379472 against
-///   −1157.383437), and the restart converges at −1173.559691 — the same optimum.
-/// - native macOS arm64: no trap at all; −1173.559691 in 104 evaluations.
+/// The gap this test is about is the cold re-solve scoring worse than the optimizer's EBEs
+/// (#833), the trace a trapped basin leaves. On CI the final point also has one subject (7)
+/// whose EBE the Sobol screen moves to a lower individual objective (#2013's notice, filed
+/// under the same code). That is a per-subject second mode, reported at its lower EBE, not a
+/// gap, so it is allowed.
 ///
-/// So this fixture cannot tell the probe from the end-of-leg check, and the probe is owned
-/// end to end by `tests/ebe_basin_shift.rs` (a subset re-picked to trap on both platforms,
-/// stopped by the probe at its 33rd evaluation), the repeated restart by
-/// `the_restart_chain_repeats_basin_shifts_and_stops_on_rejection_cap_or_stall`. What this
-/// test pins is the fit's outcome against the failure #2093 fixed — −1154.590742,
-/// unconverged, a trap found too late to restart out of: converged, below −1173.5 (0.06
-/// above the measured optimum, 18.9 below that failure), and no `ebe_start_dependent`
-/// warning. A basin-shift restart notice is allowed, since the Linux path takes one.
+/// The basin probe is owned end to end by `tests/ebe_basin_shift.rs` (a subset re-picked to
+/// trap on both platforms) and by
+/// `the_restart_chain_repeats_basin_shifts_and_stops_on_rejection_cap_or_stall`; this
+/// test pins the fit's outcome. A basin-shift restart notice is allowed.
 #[cfg(feature = "nn")]
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
@@ -10146,13 +10417,14 @@ fn the_warfarin_dcm_fit_converges_with_no_start_dependence_left() {
     .expect("warfarin_dcm fits");
     assert!(r.converged, "the fit must converge (OFV {})", r.ofv);
     assert!(
-        r.ofv.is_finite() && r.ofv < -1173.5,
-        "OFV {} — measured −1173.559691 on Linux x86_64 and macOS arm64 (−1154.59 \
-         unconverged was the #2093 failure)",
+        r.ofv.is_finite() && r.ofv < -1190.0,
+        "OFV {} — measured −1219.092774 on Linux x86_64 (−231.5 was the bare head's \
+         basin, −1154.59 unconverged the #2093 failure)",
         r.ofv
     );
     assert!(
-        !r.warnings_structured.iter().any(|w| w.category == WarningCode::EbeStartDependent),
+        !r.warnings_structured.iter().any(|w| w.category == WarningCode::EbeStartDependent
+            && !w.message.contains("Sobol screen (`inner_screen`)")),
         "no start-dependence gap survives: {:?}",
         r.warnings
     );
@@ -12474,12 +12746,13 @@ fn gauss_newton_trial_starts_at_previous_iov_mode() {
     assert_eq!(counts, WarmCounts { iov: 2, plain: 1 }, "warfarin_iov gn");
 }
 
-/// #2508: on an ODE + IOV model the FOCE/FOCEI outer caches hand the next evaluation `η̂`
-/// alone, so each IOV subject's next solve restarts κ at 0 — the other side of
+/// #2508, #3176: on an ODE + IOV model the FOCE/FOCEI outer caches hand the next evaluation
+/// `η̂` with the κ seed the pass itself was handed, not the pass's own κ̂ — the other side of
 /// `outer_cache_warm_starts`'s gate from the closed-form tests above, which run the same
-/// optimizers on the same data and must see κ̂ carried. The previous pass's κ̂ must be
-/// nonzero, or a carried κ̂ would read as a restart.
-fn assert_next_pass_restarts_kappa(
+/// optimizers on the same data and must see κ̂ carried. Pass `a` is handed the pre-flight's
+/// joint modes, whose κ̂ is the seed (a cold, scanned solve); the seed must be non-zero, or a
+/// held seed would read as a restart at 0 (the pre-#3176 behaviour, which never re-scanned).
+fn assert_next_pass_holds_the_kappa_seed(
     label: &str, run: impl FnOnce(&CompiledModel, &Population, &FitOptions) + Send,
 ) {
     use crate::estimation::inner_optimizer::record_inner_solves;
@@ -12510,24 +12783,32 @@ fn assert_next_pass_restarts_kappa(
                 .unwrap_or_else(|| panic!("{label}: subject {} missing from pass {k}", subject.id))
         };
         let (prev, next) = (of(a), of(b));
+        let held = prev
+            .init
+            .as_deref()
+            .unwrap_or_else(|| panic!("{label}: subject {}: pass {a} is cold", subject.id));
         let init = next
             .init
             .as_deref()
             .unwrap_or_else(|| panic!("{label}: subject {}: pass {b} is cold", subject.id));
-        let eta_bits: Vec<u64> = prev.eta.iter().map(|x| x.to_bits()).collect();
+        let n_eta = prev.eta.len();
+        let expected: Vec<u64> =
+            prev.eta.iter().chain(&held[n_eta.min(held.len())..]).map(|x| x.to_bits()).collect();
         let init_bits: Vec<u64> = init.iter().map(|x| x.to_bits()).collect();
         assert_eq!(
-            init_bits, eta_bits,
-            "{label}: subject {}: pass {b} was handed {init:?}, not pass {a}'s η̂ {:?} alone",
+            init_bits, expected,
+            "{label}: subject {}: pass {b} was handed {init:?}, not pass {a}'s η̂ {:?} with the \
+             κ seed of {held:?}",
             subject.id, prev.eta
         );
         if prev.kappas.is_empty() {
+            assert_eq!(init.len(), n_eta, "{label}: subject {}: no κ, η̂ alone", subject.id);
             continue;
         }
         n_iov += 1;
         assert!(
-            prev.kappas.iter().flatten().any(|&v| v != 0.0),
-            "{label}: subject {}: fixture: every κ̂ is 0, so a carried κ block cannot show",
+            held[n_eta..].iter().any(|&v| v != 0.0),
+            "{label}: subject {}: fixture: the κ seed is 0, so a restart at 0 cannot show",
             subject.id
         );
         let start = rec
@@ -12535,9 +12816,11 @@ fn assert_next_pass_restarts_kappa(
             .iter()
             .find(|s| s.pass == Some(b) && s.subject == subject.id)
             .unwrap_or_else(|| panic!("{label}: subject {}: no IOV start in pass {b}", subject.id));
-        assert!(
-            start.kappas.iter().flatten().all(|&v| v == 0.0),
-            "{label}: subject {}: pass {b} started κ at {:?}, not 0",
+        let start_kappas: Vec<f64> = start.kappas.iter().flatten().copied().collect();
+        assert_eq!(
+            start_kappas,
+            held[n_eta..],
+            "{label}: subject {}: pass {b} started κ at {:?}, not at the seed",
             subject.id,
             start.kappas
         );
@@ -12546,13 +12829,13 @@ fn assert_next_pass_restarts_kappa(
 }
 
 #[test]
-fn nlopt_eval_restarts_kappa_on_an_ode_iov_model() {
-    assert_next_pass_restarts_kappa("warfarin_iov_ode nlopt", nlopt_second_eval);
+fn nlopt_eval_holds_the_kappa_seed_on_an_ode_iov_model() {
+    assert_next_pass_holds_the_kappa_seed("warfarin_iov_ode nlopt", nlopt_second_eval);
 }
 
 #[test]
-fn bfgs_probe_restarts_kappa_on_an_ode_iov_model() {
-    assert_next_pass_restarts_kappa("warfarin_iov_ode bfgs", bfgs_first_probe);
+fn bfgs_probe_holds_the_kappa_seed_on_an_ode_iov_model() {
+    assert_next_pass_holds_the_kappa_seed("warfarin_iov_ode bfgs", bfgs_first_probe);
 }
 
 /// #2261, the other side of the gate on a whole model: with no κ declared anywhere, every
@@ -13465,12 +13748,11 @@ fn unprofiled_stop_needs_verify_takes_every_stop_that_could_be_reported_converge
 #[test]
 fn unprofiled_verify_applies_to_foce_gradient_fits_only() {
     use nlopt::Algorithm as A;
-    assert!(unprofiled_verify_applies(A::Lbfgs, false, false));
-    assert!(unprofiled_verify_applies(A::Slsqp, false, false));
-    assert!(!unprofiled_verify_applies(A::Bobyqa, false, false));
-    assert!(!unprofiled_verify_applies(A::Mma, false, false));
-    assert!(!unprofiled_verify_applies(A::Lbfgs, true, false), "AGQ");
-    assert!(!unprofiled_verify_applies(A::Lbfgs, false, true), "mixture");
+    assert!(unprofiled_verify_applies(A::Lbfgs, false));
+    assert!(unprofiled_verify_applies(A::Slsqp, false));
+    assert!(!unprofiled_verify_applies(A::Bobyqa, false));
+    assert!(!unprofiled_verify_applies(A::Mma, false));
+    assert!(!unprofiled_verify_applies(A::Lbfgs, true), "AGQ");
 }
 
 /// Every exit of the #2462 loop, with the legs scripted.
@@ -13663,18 +13945,22 @@ fn with_verify_leg<R>(on: bool, f: impl FnOnce() -> R) -> (R, Vec<UnprofiledLeg>
     (r, UNPROFILED_VERIFY_LEGS.with(|v| v.borrow_mut().split_off(0)))
 }
 
-/// #2462, the stuck side. From (TVE0, EMAX, ET50) = (60, 6, 3.2), A2's unprofiled fit
-/// stops converged 4.10e-4 above NONMEM, and a warm-seeded leg from that incumbent
-/// fails its first line search on a Nelder–Mead fallback dip. With the leg the fit ends in
-/// NONMEM's band; with it switched off the same fit still reports the stuck stop
-/// converged, so the pair straddles the leg.
+/// #2462, the stuck side. From (TVE0, EMAX, ET50) = (60, 6, 3.2) at `inner_tol = 1e-3`, A2's
+/// unprofiled fit stops converged 1.94e-4 above NONMEM, and a warm-seeded leg from that
+/// incumbent descends the gap. With the leg the fit ends in NONMEM's band; with it switched off
+/// the same fit still reports the stuck stop converged, so the pair straddles the leg.
 ///
 /// The start was (55, 5, 3.2) until #2549's EBE warm-start predictor carried that start's
 /// leg-less fit into the band (+2.76e-7), then (55, 4, 3.2) until #2597 sized the
 /// stagnation window in free coordinates and that start's leg-less fit landed in the band
-/// too (+3.08e-7). Re-measured from a 3 × 4 × 3 scan of nearby starts, 21 of 36 of which
-/// still stop stuck: (60, 6, 3.2) +2.747e-7 with the leg, +4.101e-4 without (macOS arm64
-/// and Linux, see the PR); three of its four grid neighbours stop stuck too.
+/// too (+3.08e-7), then (60, 6, 3.2) at the default `inner_tol` (+4.101e-4 stuck, through
+/// #2460's floor restart). #3153's opening-step scale moved every start of a 7 × 6 × 5 scan
+/// (θ₁ 20–80, θ₂ 2–14, θ₃ 2–6) to within 1.3e-5 of NONMEM without the leg, and no first attempt
+/// ends on the floor any more, so there is no restart to hang the leg on. The noise floor that
+/// makes a stop stick is the EBE solve's, so the test loosens `inner_tol` to 1e-3 (the leg runs
+/// at 1e-10 regardless): of a 3 × 3 scan of starts at that tolerance (θ₁ 40–80, θ₂ 4–8, θ₃ 3.2),
+/// 4 of 9 stop above 5e-5 without the leg, and (60, 6, 3.2) is +1.936e-4 without it and −1.9e-5 with it
+/// (below NONMEM's value: the loose-tolerance objective is not NONMEM's to 1e-5), Linux x86_64.
 #[test]
 fn a_stuck_unprofiled_stop_is_verified_into_the_band() {
     let (prep, nm) = a2_unprofiled();
@@ -13683,35 +13969,19 @@ fn a_stuck_unprofiled_stop_is_verified_into_the_band() {
     let opts = FitOptions {
         verbose: false,
         run_covariance_step: false,
+        inner_tol: 1e-3,
         ..prep.parsed.fit_options.clone()
     };
-    // Through #2460's floor restart, as `fit` runs it: the start's first attempt ends with
-    // a θ on the log-packing floor, and the stuck stop is the restart's. The leg runs on the
-    // restart only, so the restart starts from the same point either way: a leg on the
-    // floored attempt moves that point, and the restart from there lands in band without
-    // the leg doing anything (measured: every leg gained under 1e-12).
     let fit = |on: bool| {
-        let calls = std::cell::Cell::new(0usize);
         with_verify_leg(on, || {
-            crate::estimation::floor_escape::escape_floor(
-                &init,
-                &opts,
-                prep.population.subjects.len(),
-                |p, o| {
-                    let restart = calls.get() > 0;
-                    calls.set(calls.get() + 1);
-                    UNPROFILED_VERIFY_OFF.with(|off| off.set(!(on && restart)));
-                    optimize_population(&prep.parsed.model, &prep.population, p, o)
-                },
-                |_| 0.0,
-            )
+            optimize_population(&prep.parsed.model, &prep.population, &init, &opts)
         })
     };
     let (with, legs) = fit(true);
     let (without, none) = fit(false);
     eprintln!(
-        "A2 (60, 6, 3.2): with the leg Δ {:+.3e} converged {} (leg gains {:?}); without Δ \
-         {:+.3e} converged {}",
+        "A2 (60, 6, 3.2) at inner_tol 1e-3: with the leg Δ {:+.3e} converged {} (leg gains \
+         {:?}); without Δ {:+.3e} converged {}",
         with.ofv - nm,
         with.converged,
         legs.iter().map(|l| l.gain).collect::<Vec<_>>(),
@@ -13719,12 +13989,12 @@ fn a_stuck_unprofiled_stop_is_verified_into_the_band() {
         without.converged
     );
     assert!(none.is_empty(), "the switch turns the leg off");
-    // The leg itself does the work: its gain is the stuck gap, measured 4.10e-4.
+    // The leg itself does the work: its gain is the stuck gap, measured 2.14e-4.
     assert!(
         legs.first().is_some_and(|l| l.gain > 1e-4),
-        "the restart's first leg must descend from the stuck stop: {legs:?}"
+        "the first leg must descend from the stuck stop: {legs:?}"
     );
-    // Measured +2.75e-7 (Linux aarch64); the profiled A2 anchor's band is 1e-5.
+    // Measured −1.9e-5 (Linux x86_64); the profiled A2 anchor's band is 1e-5.
     assert!(
         with.converged && with.ofv - nm < 1e-5,
         "a stuck stop is verified into the band: Δ {:+.3e}, converged {}, {:?}",
@@ -13732,7 +14002,7 @@ fn a_stuck_unprofiled_stop_is_verified_into_the_band() {
         with.converged,
         with.warnings
     );
-    // The control: without the leg the stop is the 4.10e-4 one, reported converged.
+    // The control: without the leg the stop is the 1.94e-4 one, reported converged.
     assert!(
         without.converged && without.ofv - nm > 1e-4,
         "the fixture must still stop stuck without the leg: Δ {:+.3e}, converged {}",
@@ -13751,41 +14021,55 @@ fn a_stuck_unprofiled_stop_is_verified_into_the_band() {
 /// The start was (42, 7, 3.2) until #2549 seeded the warm IOV inner solve: its more
 /// precise modes carry that start's leg-less fit to +3.7e-7, inside the band, so the
 /// control no longer stopped short. Re-measured (Linux x86_64) from a scan of nearby starts:
-/// (42, 8, 3.2) +2.747e-7 with the leg, +3.568e-6 without.
+/// (42, 8, 3.2) +2.747e-7 with the leg, +3.568e-6 without. And again for #3153, whose opening
+/// step's objective scale moved that fit to +9.4e-7 without the leg, inside the 1e-6 bound: of
+/// the 60 starts scanned (θ₁ 40–46, θ₂ 6–10, θ₃ 3.0–3.4), (40, 7, 3.2) is +2.747e-7 with the
+/// leg and +3.430e-6 without.
 #[test]
 fn an_unprofiled_leg_ranks_its_own_incumbent() {
     let (prep, nm) = a2_unprofiled();
-    let mut init = prep.init_params.clone();
-    init.theta[..3].copy_from_slice(&[42.0, 8.0, 3.2]);
     let opts = FitOptions {
         verbose: false,
         run_covariance_step: false,
         ..prep.parsed.fit_options.clone()
     };
-    let fit = |on| {
-        with_verify_leg(on, || {
-            optimize_population(&prep.parsed.model, &prep.population, &init, &opts)
-        })
-    };
-    let (with, legs) = fit(true);
-    let (without, _) = fit(false);
-    eprintln!(
-        "A2 (42, 8, 3.2): with the leg Δ {:+.3e} (leg gains {:?}); without Δ {:+.3e}",
-        with.ofv - nm,
-        legs.iter().map(|l| l.gain).collect::<Vec<_>>(),
-        without.ofv - nm,
-    );
-    assert!(with.converged && without.converged);
-    // Measured +2.747e-7 with the leg and +3.568e-6 without (Linux x86_64).
-    assert!(
-        with.ofv - nm < 1e-6,
-        "the leg's own incumbent reaches the optimum: Δ {:+.3e}",
-        with.ofv - nm
-    );
-    assert!(
-        without.ofv - nm > 1e-6,
-        "the fixture must stop short without the leg: Δ {:+.3e}",
-        without.ofv - nm
+    // Whether the leg-less fit stops short of 1e-6 is a round-off-level property of the start
+    // (it moves with the CPU's libm: +3.4e-6 here, +2.9e-7 at the first start on CI's), so the
+    // premise is searched for over a fixed grid of 60 starts (θ₁ 40–46, θ₂ 6–10, θ₃ 3.0–3.4),
+    // in order, like `cold_mode_pair`'s jitters; the claims are asserted on the first start
+    // that meets it.
+    let mut tried = Vec::new();
+    let grid = [40.0, 42.0, 44.0, 46.0].into_iter().flat_map(|a| {
+        [7.0, 6.0, 8.0, 9.0, 10.0]
+            .into_iter()
+            .flat_map(move |b| [3.2, 3.0, 3.4].into_iter().map(move |c| [a, b, c]))
+    });
+    for st in grid {
+        let mut init = prep.init_params.clone();
+        init.theta[..3].copy_from_slice(&st);
+        let fit = |on| {
+            with_verify_leg(on, || {
+                optimize_population(&prep.parsed.model, &prep.population, &init, &opts)
+            })
+        };
+        let (with, legs) = fit(true);
+        let (without, _) = fit(false);
+        eprintln!(
+            "A2 {st:?}: with the leg Δ {:+.3e} (leg gains {:?}); without Δ {:+.3e}",
+            with.ofv - nm,
+            legs.iter().map(|l| l.gain).collect::<Vec<_>>(),
+            without.ofv - nm,
+        );
+        // The claims, at the first start that shows both: the leg's own incumbent reaches the
+        // optimum (+2.7e-7 here), and without the leg the fit stops short of it.
+        if with.converged && without.converged && with.ofv - nm < 1e-6 && without.ofv - nm > 1e-6 {
+            return;
+        }
+        tried.push((st, with.ofv - nm, without.ofv - nm));
+    }
+    panic!(
+        "no start shows the leg reaching the optimum where the leg-less fit stops short \
+         ((start, Δ with the leg, Δ without it)): {tried:?}"
     );
 }
 
@@ -14135,6 +14419,38 @@ mod above_start {
         assert_eq!(leg.start_eval, Some(handed));
     }
 
+    /// The hand-off that joins the two tests above, inside `optimize_nlopt` (#2518): a
+    /// restart leg the chain builds and adopts publishes the **first** leg's start, not its
+    /// own first evaluation (which sits at the first leg's converged estimates, far below).
+    /// The hook makes the first attempt report a basin shift; one is adopted on a tie, so
+    /// the restart from a converged point is reported. Building the leg with
+    /// `start_eval: None` publishes `None`; with the leg's own start, its converged OFV.
+    #[test]
+    fn an_adopted_restart_in_optimize_nlopt_publishes_the_first_legs_start() {
+        let (model, pop, opts) = one_cpt_iv();
+        let first = run_once(&model, &pop, &opts, None, None);
+        let fits_start = first.start_eval.expect("the first evaluation is recorded");
+        assert!(first.converged, "{:?}", first.warnings);
+        NLOPT_ATTEMPTS.with(|c| c.set(0));
+        FORCE_BASIN_SHIFT_ONCE.with(|f| f.set(true));
+        let r = optimize_population(&model, &pop, &model.default_params, &opts);
+        let hook_left = FORCE_BASIN_SHIFT_ONCE.with(|f| f.replace(false));
+        assert!(!hook_left, "optimize_nlopt consumed the hook");
+        assert!(NLOPT_ATTEMPTS.with(|c| c.get()) >= 2, "a restart leg ran");
+        assert!(
+            r.warnings.iter().any(|w| w.contains("resumed from the best point seen")),
+            "the restart was adopted: {:?}",
+            r.warnings
+        );
+        let published = r.start_eval.expect("an adopted restart publishes the fit's start");
+        eprintln!(
+            "fit's start {:.9}, published {:.9}, reported {:.9}",
+            fits_start.ofv, published.ofv, r.ofv
+        );
+        assert_eq!(published, fits_start);
+        assert!(published.ofv > r.ofv + 1.0, "the leg's own start would be its converged OFV");
+    }
+
     /// The wiring end to end on a real fit, through `fit`'s own composition
     /// (`escape_floor` around `optimize_population`): the same converged fit, with only the
     /// published start moved 1000 below its result, is demoted and carries the warning;
@@ -14215,6 +14531,38 @@ fn two_cpt_iv_fixture() -> (CompiledModel, Population) {
     let pop = crate::read_nonmem_csv(std::path::Path::new("data/two_cpt_iv.csv"), None, None)
         .expect("data loads");
     (model, pop)
+}
+
+/// #3153 review r1 row 8: NLopt's first leg sees `f / c` and `∇f / c` for one scalar `c`
+/// ([`take_first_leg_scale_probe`]), not the gradient divided alone. Mutation: skipping the
+/// objective divide (`ofv / c` -> `ofv`, keeping `g.iter_mut().for_each(|gi| *gi /= c)`) makes
+/// `scaled_ofv == raw_ofv` while the gradient still shrinks, so the ratio check below fails;
+/// the four `tests/opening_step_scale.rs` tests TeunP's round-1 review ran this mutation
+/// against all stay green, which is why they cannot stand in for this test.
+#[test]
+fn nlopt_first_leg_scales_the_objective_and_gradient_by_the_same_factor() {
+    let (model, pop) = two_cpt_iv_fixture();
+    let opts = FitOptions {
+        optimizer: crate::types::Optimizer::NloptLbfgs,
+        outer_maxiter: 1,
+        run_covariance_step: false,
+        verbose: false,
+        threads: Some(1),
+        ..options_2506(crate::types::Optimizer::NloptLbfgs)
+    };
+    let _ = take_first_leg_scale_probe();
+    let _ = optimize_population(&model, &pop, &model.default_params, &opts);
+    let probe = take_first_leg_scale_probe();
+    assert!(!probe.is_empty(), "the opening step's cap must fire on this fixture");
+    for (raw_ofv, scaled_ofv, raw_grad_norm, scaled_grad_norm) in probe {
+        let ofv_ratio = scaled_ofv / raw_ofv;
+        let grad_ratio = scaled_grad_norm / raw_grad_norm;
+        assert!(
+            (ofv_ratio - grad_ratio).abs() < 1e-9 * grad_ratio.max(1.0),
+            "objective and gradient must share one scale: ofv {raw_ofv} -> {scaled_ofv} \
+             (ratio {ofv_ratio:e}), |g| {raw_grad_norm} -> {scaled_grad_norm} (ratio {grad_ratio:e})"
+        );
+    }
 }
 
 fn options_2506(optimizer: crate::types::Optimizer) -> FitOptions {
@@ -14541,7 +14889,7 @@ fn a_verified_start_reports_the_probe_and_skips_the_stall_retry() {
             ..at(&off, 4, probe_left)
         };
         let ((result, _), skip) =
-            settle_start_probe((first(), None), false, Some((probe, None, verdict)), |r| r.ofv);
+            settle_start_probe((first(), None), false, Some((probe, verdict)), |r| r.ofv);
         assert_eq!(skip, skip_retry, "{label}: retry skipped");
         assert_eq!(
             pack_params(&result.params) != init_packed,
@@ -14583,7 +14931,7 @@ fn a_verified_start_reports_the_probe_and_skips_the_stall_retry() {
     // above the start by the clean OFV but below it once penalized is the point reported.
     let probe = OuterResult { ofv: start_ofv + 1e-3, converged: true, ..at(&off, 4, true) };
     let ((result, _), _) =
-        settle_start_probe((first(), None), false, Some((probe, None, Some(true))), |r| {
+        settle_start_probe((first(), None), false, Some((probe, Some(true))), |r| {
             r.ofv - if pack_params(&r.params) == init_packed { 0.0 } else { 1.0 }
         });
     assert_eq!(
@@ -14591,6 +14939,25 @@ fn a_verified_start_reports_the_probe_and_skips_the_stall_retry() {
         start_ofv + 1e-3,
         "the penalized objective decides which point is reported"
     );
+    // No verdict: the probe's spent budget and its advice (and only that, of its warnings)
+    // are the first attempt's when the budget cut it (#2902), and nothing when it did not.
+    let budget_tag = eval_budget_warning(3);
+    for budget in [false, true] {
+        let mut warnings = vec![probe_tag.to_string()];
+        if budget {
+            warnings.push(budget_tag.clone());
+        }
+        let probe = OuterResult { eval_budget_spent: budget, warnings, ..at(&off, 4, false) };
+        let ((result, _), skip) =
+            settle_start_probe((first(), None), false, Some((probe, None)), |r| r.ofv);
+        assert!(!skip, "budget = {budget}: no verdict, retried");
+        assert_eq!(result.eval_budget_spent, budget, "budget = {budget}");
+        let mut expected = vec![first_tag.to_string()];
+        if budget {
+            expected.push(budget_tag.clone());
+        }
+        assert_eq!(result.warnings, expected, "budget = {budget}");
+    }
     // Unprobed, the retry follows `left_init` alone.
     for left in [false, true] {
         let (_, skip) = settle_start_probe((at(&init, 1, left), None), left, None, |r| r.ofv);
@@ -14749,6 +15116,48 @@ fn an_unmoved_leg_rejected_on_other_grounds_is_not_probed_as_a_restart() {
     }
 }
 
+/// #2903, the restart gate's basin-shift condition as wired at the call site: a leg stopped
+/// at its start on a bare `Failure` after a plateau (`FORCED_STOP_PLATEAU`) is one that
+/// displacement alone rejects, so as a restart it is probed — unless its cold re-solve beats
+/// the best seen (#1565), which restarts it on a basin shift instead and costs no probe.
+/// Raising the best seen by 0 and by 1 (> `BASIN_SHIFT_ABS_TOL`) straddles that condition on
+/// one fixture; the gap is asserted through `basin_shift`, the stop through
+/// `mid_descent_stall`. Dies if `basin_gap.is_some()` at the call site is pinned either way.
+#[test]
+fn a_restart_leg_restarted_on_a_basin_shift_is_not_probed() {
+    let (mut model, pop) = two_cpt_iv_fixture();
+    let opts = options_2506(crate::types::Optimizer::NloptLbfgs);
+    let init = model.default_params.clone();
+    for (raise, gap) in [(0.0, false), (1.0, true)] {
+        model.name = format!("restart_probe_basin_gate_2903_{gap}");
+        forced_stop_at_start::set(&model.name, None, false);
+        FORCED_STOP_PLATEAU.with(|c| c.set(Some(raise)));
+        let calls = std::cell::Cell::new(0);
+        let probe = |_: &ModelParameters, _: f64, _: usize| calls.set(calls.get() + 1);
+        let (result, outcome) = optimize_nlopt_attempt_probed(
+            &model,
+            &pop,
+            &init,
+            &opts,
+            false,
+            &OuterFdDeclineLog::new(pop.subjects.len()),
+            None,
+            None,
+            &[],
+            false,
+            Some((&probe, ProbeWhen::DisplacementAloneRejects)),
+        );
+        FORCED_STOP_PLATEAU.with(|c| c.set(None));
+        assert!(
+            !outcome.left_init && outcome.plateau_checked && outcome.mid_descent_stall,
+            "gap = {gap}: fixture precondition — an unmoved plateau `Failure`, rejected \
+             on displacement alone"
+        );
+        assert_eq!(outcome.basin_shift, gap, "gap = {gap}: the basin gap: {:?}", result.warnings);
+        assert_eq!(calls.get(), usize::from(!gap), "gap = {gap}: probe calls");
+    }
+}
+
 /// #2707: the first attempt is probed whenever it did not leave its start; a restart leg
 /// only when displacement is the one thing its acceptance rule rejects it on. From the one
 /// input set where the restart gate opens, each condition flipped alone closes it — so the
@@ -14805,7 +15214,6 @@ fn a_restart_probe_reports_a_verified_or_lower_probe_and_leaves_any_other_restar
     let restarted = || restarted_at(true);
     let restart_ofv = restarted().ofv;
     let restart_cause = Some(RestartCause::MidDescent);
-    let probe_cause = Some(RestartCause::BasinShift);
     let budget_tag = "Outer optimization hit the evaluation budget (maxiter = 9) before \
                       converging; increase maxiter for a tighter fit.";
     for (verdict, probe_delta, reports_probe, restart_left, probe_converged, probe_left, budget) in [
@@ -14845,7 +15253,7 @@ fn a_restart_probe_reports_a_verified_or_lower_probe_and_leaves_any_other_restar
         };
         let (result, cause, from_probe, verified) = settle_restart_probe(
             (restarted_at(restart_left), restart_cause),
-            Some((probe, probe_cause, verdict)),
+            Some((probe, verdict)),
             |r| r.ofv,
         );
         assert_eq!(
@@ -14867,7 +15275,7 @@ fn a_restart_probe_reports_a_verified_or_lower_probe_and_leaves_any_other_restar
                 if probe_run { probe_converged } else { false },
                 probe_run,
                 !probe_run,
-                if probe_run { probe_cause } else { restart_cause }
+                if probe_run { None } else { restart_cause }
             ),
             "{label}: whose verdict, warnings and restart cause: {:?}",
             result.warnings
@@ -14962,6 +15370,54 @@ fn a_stall_at_the_inits_stays_flagged_when_the_probe_finds_lower() {
         );
         assert!(!v.passed, "{status:?}: a stall fails the default strictness: {v:?}");
     }
+}
+
+/// #2902, end to end through `fit()`, per PR: a first attempt stopped at its start on
+/// `xtol` (not on its budget: a status-less forced stop is a one-evaluation `maxeval`, which
+/// already carries the budget signal itself) hands the probe the rest of the budget, and a
+/// budget too small for the probe to return from its perturbed start cuts it before a
+/// verdict. The first attempt is reported, and the budget the probe spent is the fit's:
+/// `eval_budget_spent` and exactly one "increase maxiter" advice, as the restart probe's
+/// (#2821). Started at `two_cpt_iv`'s FOCEI optimum, so the cut probe ends above the start,
+/// not below it (which would be the `Some(false)` stall verdict instead).
+#[test]
+fn a_first_attempt_probe_cut_by_the_budget_hands_on_the_spent_budget() {
+    let (mut model, pop) = two_cpt_iv_fixture();
+    model.name = "start_probe_budget_2902".into();
+    forced_stop_at_start::set(&model.name, Some(nlopt::SuccessState::XtolReached), false);
+    let opts = FitOptions { outer_maxiter: 2, ..options_2506(crate::types::Optimizer::NloptLbfgs) };
+    let mut at_optimum = model.default_params.clone();
+    at_optimum.theta = vec![4.414381, 15.532451, 3.137725, 29.347620];
+    at_optimum.omega = OmegaMatrix::from_diagonal(
+        &[0.0758052, 0.1038978, 0.1011922, 0.1555683],
+        model.default_params.omega.eta_names.clone(),
+    );
+    at_optimum.sigma.values = vec![0.01013468];
+    let result = crate::api::fit(&model, &pop, &at_optimum, &opts).expect("fit");
+    eprintln!(
+        "MEASURE #2902: {} evaluations, ofv {}, converged {}, left_init {:?}, stationary {}, \
+         warnings {:?}",
+        result.n_iterations,
+        result.ofv,
+        result.converged,
+        result.left_init,
+        result.stationary_start,
+        result.warnings
+    );
+    // The straddle: the probe ran, spent the budget, and returned no verdict.
+    let budget = 2 * (pack_params(&at_optimum).len() + 1);
+    assert!(result.n_iterations >= budget, "the probe spent the budget: {}", result.n_iterations);
+    assert!(!result.stationary_start, "no verdict: not verified");
+    assert!(
+        !result.warnings.iter().any(|w| w.contains("stalled on its initial estimates")),
+        "no verdict: not the stall verdict either: {:?}",
+        result.warnings
+    );
+    assert!(result.eval_budget_spent, "a budget spent by the probe is the fit's");
+    let advice: Vec<_> =
+        result.warnings.iter().filter(|w| w.contains("increase maxiter")).collect();
+    assert_eq!(advice.len(), 1, "the budget advice, once: {:?}", result.warnings);
+    assert!(advice[0].contains("(maxiter = 2)"), "{}", advice[0]);
 }
 
 /// #2506, end to end through `fit()`: a refit at a converged fit's estimates comes
@@ -15198,45 +15654,55 @@ fn a_leg_that_is_not_kept_hands_back_the_kept_ebe_state() {
         threads: Some(1),
         ..parsed.fit_options.clone()
     };
-    UNPROFILED_VERIFY_NEVER_SETTLE.with(|c| c.set(true));
-    UNPROFILED_VERIFY_LEGS.with(|v| v.borrow_mut().clear());
-    HELD_SOLVE_AT_RESTORED.with(|c| c.set(None));
-    // Under FOCEI this fixture no longer traps since #2549's predicted warm start (see
-    // `tests/ebe_basin_shift.rs`), so the first attempt is the one reported and takes the
-    // legs; the hand-back does not depend on which attempt that is.
-    // Recorded on this thread: the leg switches above are thread-locals of the caller.
-    let (result, rec) = crate::estimation::inner_optimizer::record_inner_solves(|| {
-        optimize_nlopt(
-            &model,
-            &pop,
-            &model.default_params,
-            &opts,
-            &OuterFdDeclineLog::new(pop.subjects.len()),
-            None,
-            &[],
-        )
-    });
-    UNPROFILED_VERIFY_NEVER_SETTLE.with(|c| c.set(false));
-    let legs = UNPROFILED_VERIFY_LEGS.with(|v| v.borrow_mut().split_off(0));
-    let held_at_restored = HELD_SOLVE_AT_RESTORED.with(|c| c.get());
-    eprintln!(
-        "legs {:?}; held at restored {held_at_restored:?}; OFV {}",
-        legs.iter().map(|l| l.best).collect::<Vec<_>>(),
-        result.ofv
-    );
-    let mut kept = f64::INFINITY;
-    let mut not_kept = 0;
-    for b in legs.iter().filter_map(|l| l.best) {
-        if b < kept {
-            kept = b;
-        } else {
-            not_kept += 1;
+    // Whether a forced leg ends no lower than the kept one is a 1e-9-level coin: the legs of
+    // this fit all end at −43.18585 and only the last digits order them, and which way they
+    // fall moves with the CPU's libm. So the start is jittered (relative 1e-3 steps on the
+    // first θ) until a leg is not kept, as `cold_mode_pair` jitters its starts; the claims are
+    // asserted on that fit. Under FOCEI this fixture no longer traps since #2549's predicted
+    // warm start (see `tests/ebe_basin_shift.rs`), so the first attempt is the one reported
+    // and takes the legs; the hand-back does not depend on which attempt that is.
+    let mut tried = Vec::new();
+    let mut found = None;
+    for k in 0..16 {
+        let mut start = model.default_params.clone();
+        start.theta[0] *= 1.0 + 1e-3 * f64::from(k);
+        UNPROFILED_VERIFY_NEVER_SETTLE.with(|c| c.set(true));
+        UNPROFILED_VERIFY_LEGS.with(|v| v.borrow_mut().clear());
+        HELD_SOLVE_AT_RESTORED.with(|c| c.set(None));
+        // Recorded on this thread: the leg switches above are thread-locals of the caller.
+        let (result, rec) = crate::estimation::inner_optimizer::record_inner_solves(|| {
+            optimize_nlopt(
+                &model,
+                &pop,
+                &start,
+                &opts,
+                &OuterFdDeclineLog::new(pop.subjects.len()),
+                None,
+                &[],
+            )
+        });
+        UNPROFILED_VERIFY_NEVER_SETTLE.with(|c| c.set(false));
+        let legs = UNPROFILED_VERIFY_LEGS.with(|v| v.borrow_mut().split_off(0));
+        let held_at_restored = HELD_SOLVE_AT_RESTORED.with(|c| c.get());
+        let mut kept = f64::INFINITY;
+        let mut not_kept = 0;
+        for b in legs.iter().filter_map(|l| l.best) {
+            if b < kept {
+                kept = b;
+            } else {
+                not_kept += 1;
+            }
         }
+        eprintln!("jitter {k}: {} legs, {not_kept} not kept, OFV {}", legs.len(), result.ofv);
+        if not_kept > 0 {
+            found = Some((rec, held_at_restored));
+            break;
+        }
+        tried.push(legs.iter().map(|l| l.best).collect::<Vec<_>>());
     }
-    assert!(
-        not_kept > 0,
-        "the fixture must run a leg that ends no lower than the kept one: {legs:?}"
-    );
+    let (rec, held_at_restored) = found.unwrap_or_else(|| {
+        panic!("no jittered start runs a leg that ends no lower than the kept one: {tried:?}")
+    });
     assert_eq!(
         held_at_restored,
         Some(true),
@@ -15414,7 +15880,12 @@ fn a_discarded_round_leaves_its_probe_and_latch_behind() {
             PolishEnd::Settled,
             |v| *v,
             || false,
-            PassState { basin_probe_fired: &probe, stagnation_latched: &latched, kept_best: &kept },
+            PassState {
+                basin_probe_fired: &probe,
+                stagnation_latched: &latched,
+                kept_best: &kept,
+                mixture: false,
+            },
             || true,
             |start, _| fake.run(start, start == LegStart::ColdModes && cold_wins),
         );
@@ -15443,7 +15914,12 @@ fn a_stop_that_owes_a_restart_takes_no_round() {
             end,
             |v| *v,
             || false,
-            PassState { basin_probe_fired: &probe, stagnation_latched: &latched, kept_best: &kept },
+            PassState {
+                basin_probe_fired: &probe,
+                stagnation_latched: &latched,
+                kept_best: &kept,
+                mixture: false,
+            },
             || {
                 asked.set(asked.get() + 1);
                 free
@@ -15490,7 +15966,12 @@ fn a_cancel_starts_no_further_round() {
         PolishEnd::Settled,
         |v| *v,
         || cancelled.get(),
-        PassState { basin_probe_fired: &probe, stagnation_latched: &latched, kept_best: &kept },
+        PassState {
+            basin_probe_fired: &probe,
+            stagnation_latched: &latched,
+            kept_best: &kept,
+            mixture: false,
+        },
         || true,
         |start, v| {
             ran.borrow_mut().push(start);
@@ -15528,9 +16009,11 @@ fn a_round_does_not_take_a_stop_from_its_restart() {
 }
 
 /// #2645, the side where the cold modes win. Warm legs alone verify the stop on the modes the
-/// fit holds; the pass finds the lower optimum another mode leads to. Measured gain 0.0097 on
-/// Linux aarch64 and 0.0094 on macOS arm64, the steadiest of 60 simulated datasets across the
-/// two: the bound is a tenth of that.
+/// fit holds; the pass finds the lower optimum another mode leads to. Re-picked for #3153,
+/// whose opening-step scale moved the original `cold_wins.csv` fit to the optimum without
+/// needing the pass: this data is the original with each observation given 8% multiplicative
+/// Gaussian noise (seed 33 of 60 tried, the fastest to meet the premise), simulated, not
+/// measured. Gain 0.2468 on Linux x86_64; the bound is under a fourth of that.
 #[test]
 #[cfg_attr(
     not(feature = "slow-tests"),
@@ -15557,8 +16040,11 @@ fn a_cold_mode_leg_below_the_verified_incumbent_is_kept() {
 }
 
 /// #2645, the Newton pass: the legs settle on a stop that is no minimum, and a leg from the
-/// capped BHHH step leaves it. Measured gain 0.81 on Linux aarch64, 0.83 on macOS arm64, with
-/// no help from the cold modes on this dataset (their pass gains 0 on both).
+/// capped BHHH step leaves it. Re-picked for #3153 alongside `cold_wins.csv` above, same
+/// noise: seed 37's `newton_wins.csv` gains 1.6988 (2 legs off, 4 on) both on a Linux x86_64
+/// host and on CI's `slow-tests.yml` runner, scanned over all 60 seeds on both. Seed 33, the
+/// first pick, gained 1.2673 on the host and nothing on CI. The bound is under a fourth of
+/// that.
 #[test]
 #[cfg_attr(
     not(feature = "slow-tests"),
@@ -15893,18 +16379,20 @@ fn a_quadrature_polish_that_cannot_take_its_predicted_gain_is_stalled() {
     assert!(w.contains("3.830e1") && w.contains("not reported as converged"), "{w}");
 }
 
-/// #2675: `outer_cache_warm_starts` hands an ODE + IOV model `η̂` alone (each inner solve
-/// restarts κ at 0, #2508) and every other model the joint `η̂ ++ κ̂` start (#2261).
+/// #2675, #3176: `outer_cache_warm_starts` hands every model the joint `η̂ ++ κ̂` start
+/// (#2261), except that on ODE + IOV the κ part is the seed `held` carries, not this pass's
+/// `κ̂` (#2508), and this pass's `κ̂` only where `held` is `None` or carries no κ.
 /// Three models differ only in the structural engine — same ω/κ/σ, same κ on CL — and
 /// cover both engine disjuncts of `is_ode_iov` plus its negative: a user `[odes]` model
 /// (`ode_spec`), a closed-form transit model whose IOV routes to an ODE twin
 /// (`absorption_ode_equivalent`, #814), and a closed-form oral model (neither). Each
 /// leg's routing is asserted, so the set cannot silently collapse onto one arm.
-/// Mutations this kills (checked by hand on the PR): the ODE + IOV arm returning
-/// `joint_warm_starts`; the joint arm returning `ehs.to_vec()`; and the helper's
-/// `is_ode_iov(model)` narrowed to `n_kappa > 0 && ode_spec.is_some()` (transit leg).
+/// Mutations this kills: the ODE + IOV arm ignoring `held` (`joint_warm_starts`); the
+/// closed-form arm reading `held`; the seed taken from this pass's `κ̂`; an η̂-only `held`
+/// read as a seed; and the helper's `is_ode_iov(model)` narrowed to
+/// `n_kappa > 0 && ode_spec.is_some()` (transit leg).
 #[test]
-fn outer_cache_warm_starts_drops_kappa_only_on_an_ode_iov_model() {
+fn outer_cache_warm_starts_hold_the_kappa_seed_only_on_an_ode_iov_model() {
     use crate::estimation::inner_optimizer::is_ode_iov;
     use crate::parser::model_parser::parse_model_string;
 
@@ -15962,23 +16450,72 @@ fn outer_cache_warm_starts_drops_kappa_only_on_an_ode_iov_model() {
         vec![DVector::from_vec(vec![-0.41]), DVector::from_vec(vec![0.42])],
     ];
 
+    let joint = vec![
+        DVector::from_vec(vec![0.11, -0.12, 0.13, 0.31]),
+        DVector::from_vec(vec![-0.21, 0.22, -0.23, -0.41, 0.42]),
+    ];
+    // The seed a cold pass left: other η, other κ in every cell.
+    let held = vec![
+        DVector::from_vec(vec![9.1, 9.2, 9.3, 5.1]),
+        DVector::from_vec(vec![9.4, 9.5, 9.6, -5.2, 5.3]),
+    ];
+    let seeded = vec![
+        DVector::from_vec(vec![0.11, -0.12, 0.13, 5.1]),
+        DVector::from_vec(vec![-0.21, 0.22, -0.23, -5.2, 5.3]),
+    ];
+    for (name, m) in [("ODE + IOV", &ode), ("transit + IOV (ODE twin)", &transit)] {
+        assert_eq!(
+            outer_cache_warm_starts(m, &ehs, &kappas, Some(&held)),
+            seeded,
+            "{name}: η̂ from this pass, κ from the held seed (#3176)"
+        );
+        assert_eq!(
+            outer_cache_warm_starts(m, &ehs, &kappas, None),
+            joint,
+            "{name}: a pass from the placeholder seeds κ with its own κ̂ (#3176)"
+        );
+        assert_eq!(
+            outer_cache_warm_starts(m, &ehs, &kappas, Some(&ehs)),
+            joint,
+            "{name}: a held start without κ is no seed (#3176)"
+        );
+    }
     assert_eq!(
-        outer_cache_warm_starts(&ode, &ehs, &kappas),
-        ehs,
-        "ODE + IOV: warm start is η̂ alone (κ restarts at 0, #2508)"
+        outer_cache_warm_starts(&closed, &ehs, &kappas, Some(&held)),
+        joint,
+        "closed-form IOV: warm start is η̂ then every cell's κ̂, whatever was held (#2261)"
+    );
+
+    // A mixture's cache goes class by class through the same rule (#3176 review): class 0 is
+    // held with a seed, class 1 was held without κ, so it takes its own κ̂. Swapping the
+    // classes' `held` or `kappas` reddens this.
+    let other_kappas = vec![
+        vec![DVector::from_vec(vec![0.61])],
+        vec![DVector::from_vec(vec![-0.71]), DVector::from_vec(vec![0.72])],
+    ];
+    let modes = crate::estimation::mixture::MixtureClassModes {
+        kappas: vec![kappas.clone(), other_kappas],
+    };
+    let by_class = vec![ehs.clone(), ehs.clone()];
+    let held_by_class = vec![held.clone(), ehs.clone()];
+    let class_1 = vec![
+        DVector::from_vec(vec![0.11, -0.12, 0.13, 0.61]),
+        DVector::from_vec(vec![-0.21, 0.22, -0.23, -0.71, 0.72]),
+    ];
+    assert_eq!(
+        mixture_cache_warm_starts(&ode, &by_class, &modes, Some(&held_by_class)),
+        vec![seeded.clone(), class_1.clone()],
+        "ODE + IOV mixture: each class seeded from its own held start"
     );
     assert_eq!(
-        outer_cache_warm_starts(&transit, &ehs, &kappas),
-        ehs,
-        "transit + IOV (ODE twin): warm start is η̂ alone (κ restarts at 0, #2508)"
+        mixture_cache_warm_starts(&ode, &by_class, &modes, None),
+        vec![joint.clone(), class_1.clone()],
+        "ODE + IOV mixture from a cold pass: each class's own κ̂"
     );
     assert_eq!(
-        outer_cache_warm_starts(&closed, &ehs, &kappas),
-        vec![
-            DVector::from_vec(vec![0.11, -0.12, 0.13, 0.31]),
-            DVector::from_vec(vec![-0.21, 0.22, -0.23, -0.41, 0.42]),
-        ],
-        "closed-form IOV: warm start is η̂ then every cell's κ̂ (#2261)"
+        mixture_cache_warm_starts(&closed, &by_class, &modes, Some(&held_by_class)),
+        vec![joint, class_1],
+        "closed-form IOV mixture: each class carries its κ̂ (#2261)"
     );
 }
 
@@ -16295,7 +16832,6 @@ mod guard_stop {
             converged: false,
             used_fallback: false,
             nm_polished: false,
-            grad_norm: 0.0,
             nll: f64::INFINITY,
             kappas: Vec::new(),
             hard_reject: true,
@@ -16386,7 +16922,6 @@ mod guard_stop {
             converged: false,
             used_fallback: true,
             nm_polished: false,
-            grad_norm: 0.0,
             nll: 0.0,
             kappas: Vec::new(),
             hard_reject: false,
@@ -16449,14 +16984,17 @@ mod guard_stop {
     }
 }
 
-/// #2799: `eval_budget_spent` is the budget state *after* a stagnation latch on the last
-/// permitted evaluation has been attributed to the guard. On `one_cpt_iv` / SLSQP with the
-/// #2462 verification leg off (the rule BOBYQA's polish keeps; under the verification a spent
-/// budget is final and never reset), a 106-evaluation budget ends inside the latch: NLopt
-/// returns `MaxEvalReached`, the plateau check takes the stop, and the fit is converged with
+/// #2799: `eval_budget_spent` is the budget state *after* a stagnation latch that the last
+/// permitted evaluation falls inside has been attributed to the guard. On `one_cpt_iv` / SLSQP
+/// with the #2462 verification leg off (the rule BOBYQA's polish keeps; under the verification
+/// a spent budget is final and never reset), a budget that ends inside the latch makes NLopt
+/// return `MaxEvalReached`, the plateau check takes the stop, and the fit is converged with
 /// `eval_budget_spent == false`. The guard-off twin at the same budget runs out on its own
-/// descent: `MaxEvalReached` and `true`. Measured window (macOS arm64): budgets 105–107 all
-/// straddle; 106 sits in its middle. Mutation: fill `eval_budget_spent` from
+/// descent: `MaxEvalReached` and `true`. The budget is found, not fixed (#2901): the window
+/// moves with the build by more than its own width, so the test takes the fewer of the two
+/// runs' unbudgeted evaluation counts, minus one. That can be the window's bottom (Linux
+/// x86_64 in #2901: latch at 107, budget 107) or its middle (macOS arm64). Mutation: fill
+/// `eval_budget_spent` from
 /// `max_eval_reached` as it stood *before* the latch reset → the latched run reads `true`.
 #[test]
 fn eval_budget_spent_is_read_after_the_latch_reset() {
@@ -16467,11 +17005,10 @@ fn eval_budget_spent_is_read_after_the_latch_reset() {
     use crate::read_nonmem_csv;
     use std::path::Path;
 
-    const BUDGET: u32 = 106;
     let model = parse_model_file(Path::new("examples/one_cpt_iv.ferx")).expect("model parses");
     let pop = read_nonmem_csv(Path::new("data/one_cpt_iv.csv"), None, None).expect("data loads");
     let _off = WarmPredictorOff::new();
-    let run = |guard: bool| {
+    let run = |guard: bool, budget: Option<u32>| {
         let opts = FitOptions {
             method: EstimationMethod::FoceI,
             interaction: true,
@@ -16483,7 +17020,7 @@ fn eval_budget_spent_is_read_after_the_latch_reset() {
             ..FitOptions::default()
         };
         UNPROFILED_VERIFY_OFF.with(|o| o.set(true));
-        EVAL_BUDGET_OVERRIDE.with(|o| o.set(Some(BUDGET)));
+        EVAL_BUDGET_OVERRIDE.with(|o| o.set(budget));
         let out = optimize_nlopt_once(
             &model,
             &pop,
@@ -16499,20 +17036,46 @@ fn eval_budget_spent_is_read_after_the_latch_reset() {
         UNPROFILED_VERIFY_OFF.with(|o| o.set(false));
         out
     };
-    let (on, on_outcome) = run(true);
-    let (off, off_outcome) = run(false);
+    // Both runs left to stop by themselves, then one evaluation fewer than either took
+    // (`n_iterations` counts NLopt's objective evaluations): the unguarded run is still
+    // descending there, and the guarded one has latched, which is asserted below. Why the
+    // guarded run has latched by then: a latch takes effect from the *next* evaluation, which
+    // answers with the incumbent and a zero gradient (`state.stagnation_stopped`), and that
+    // answer is what ends SLSQP, so a latched run stops at least one evaluation after its
+    // latch. Both runs share one trajectory up to the latch, so the unguarded count cannot
+    // fall below it either.
+    let (free, free_outcome) = run(true, None);
+    let (free_off, _) = run(false, None);
+    let by_itself = |r: &OuterResult| r.optimizer_stop.as_deref() != Some("MaxEvalReached");
+    assert!(
+        free_outcome.stagnation_latched && by_itself(&free) && by_itself(&free_off),
+        "premise: both runs stop by themselves and the guarded one latches, got {:?} / {:?}",
+        free.optimizer_stop,
+        free_off.optimizer_stop
+    );
+    let evals = free.n_iterations.min(free_off.n_iterations);
+    let budget = evals.checked_sub(1).and_then(|b| u32::try_from(b).ok());
+    assert!(budget.is_some(), "premise: an evaluation count ({evals})");
+    let (on, on_outcome) = run(true, budget);
+    let (off, off_outcome) = run(false, budget);
+    // Every message names the free stops and counts it was derived from: the premise only
+    // rules out `MaxEvalReached`, so a free run that ended otherwise shows up here.
+    let ctx = format!(
+        "free evals {} / {} ({:?} / {:?}), budget {budget:?}",
+        free.n_iterations, free_off.n_iterations, free.optimizer_stop, free_off.optimizer_stop
+    );
     // The straddle: both runs end on the budget, one inside the latch and one outside it.
-    assert!(on_outcome.stagnation_latched, "the guarded run must latch");
-    assert!(!off_outcome.stagnation_latched, "guard off never latches");
-    assert_eq!(on.optimizer_stop.as_deref(), Some("MaxEvalReached"));
-    assert_eq!(off.optimizer_stop.as_deref(), Some("MaxEvalReached"));
+    assert!(on_outcome.stagnation_latched, "the guarded run must latch; {ctx}");
+    assert!(!off_outcome.stagnation_latched, "guard off never latches; {ctx}");
+    assert_eq!(on.optimizer_stop.as_deref(), Some("MaxEvalReached"), "{ctx}");
+    assert_eq!(off.optimizer_stop.as_deref(), Some("MaxEvalReached"), "{ctx}");
     assert!(
         !on.eval_budget_spent,
-        "a latch on the last permitted eval is the guard's stop, not the budget's"
+        "a latch on the last permitted eval is the guard's stop, not the budget's; {ctx}"
     );
-    assert!(on.converged, "the plateau check accepts the latched stop");
-    assert!(off.eval_budget_spent, "the unguarded run spent its budget");
-    assert!(!off.converged);
+    assert!(on.converged, "the plateau check accepts the latched stop; {ctx}");
+    assert!(off.eval_budget_spent, "the unguarded run spent its budget; {ctx}");
+    assert!(!off.converged, "{ctx}");
 }
 
 /// #2799 r1 #2: the internal BFGS (`optimizer = bfgs`) publishes `eval_budget_spent` when its
@@ -16760,4 +17323,274 @@ fn a_replaced_mixture_optimizer_follows_the_gradient_the_loop_forms() {
         (Optimizer::Bobyqa, None),
         "auto without a gradient: BOBYQA, silently"
     );
+}
+
+// #2745: the #2462 verification leg on a mixture fit.
+
+const MIXTURE_IV_MODEL: &str = r"
+[parameters]
+  theta TVCL1(1.2, 0.01, 100.0)
+  theta TVCL2(2.5, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 1000.0)
+  theta MIXL(0.0, -10.0, 10.0)
+  omega ETA_CL ~ 0.09 FIX
+  sigma EPS ~ 0.04 FIX
+
+[mixture]
+  nsub = 2
+  logit(1) = MIXL
+
+[individual_parameters]
+  CL = if (MIXNUM == 1) TVCL1 * exp(ETA_CL) else TVCL2 * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(EPS)
+";
+
+#[cfg(feature = "slow-tests")]
+const MIXTURE_IV_IOV_MODEL: &str = r"
+[parameters]
+  theta TVCL1(1.0, 0.01, 100.0)
+  theta TVCL2(3.0, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 1000.0)
+  theta P1(0.5, 0.001, 0.999)
+  omega ETA_CL ~ 0.05 FIX
+  kappa KAPPA_CL ~ 0.02 FIX
+  sigma EPS ~ 0.04 FIX
+
+[mixture]
+  nsub = 2
+  p(1) = P1
+
+[individual_parameters]
+  CL = if (MIXNUM == 1) TVCL1 * exp(ETA_CL + KAPPA_CL) else TVCL2 * exp(ETA_CL + KAPPA_CL)
+  V  = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(EPS)
+";
+
+/// A public mixture fixture under `optimizer = auto` (L-BFGS since #3025), FOCEI, with the
+/// verification leg switched `on` or off.
+fn mixture_fit(
+    model: &str, csv: &str, occ: Option<&str>, on: bool,
+) -> (OuterResult, Vec<UnprofiledLeg>) {
+    let model = crate::parser::model_parser::parse_model_string(model).unwrap();
+    let pop = crate::read_nonmem_csv(std::path::Path::new(csv), Some(&["WT"]), occ).unwrap();
+    let opts = FitOptions {
+        verbose: false,
+        run_covariance_step: false,
+        interaction: true,
+        ..FitOptions::default()
+    };
+    with_verify_leg(on, || optimize_population(&model, &pop, &model.default_params, &opts))
+}
+
+/// The fixtures a fit-level #2745 test runs: `mixture_iv` per PR, both under `slow-tests`, as
+/// each is a converged fit.
+const MIXTURE_FIXTURES: &[(&str, &str, Option<&str>)] = &[
+    (MIXTURE_IV_MODEL, "tests/nonmem/mixture_iv.csv", None),
+    #[cfg(feature = "slow-tests")]
+    (MIXTURE_IV_IOV_MODEL, "tests/nonmem/mixture_iv_iov.csv", Some("OCC")),
+];
+
+/// #2745: a mixture's L-BFGS stop gets the verification leg. Measured on `mixture_iv` /
+/// `mixture_iv_iov` (Linux aarch64, with the leg at its own tolerance): one leg each, gaining
+/// 9.1e-13 and 1.1e-13, its first evaluation 1.9e-7 and 3.3e-8 from the loose fit's OFV, and
+/// the leg-on fit 1.4e-12 and 0 from the leg-off one (301.582018391 / 470.814251781, both
+/// converged); 25 against 21 evaluations and 36 against 30. macOS arm64 (re-measured on
+/// `main` after #3025) reads the same first evaluations and evaluation counts, gains of 3.2e-12
+/// and 1.1e-13, and 6.9e-12 and 0 between the fits. The bounds below are 10× the worst first
+/// evaluation and 145× the worst fit difference. The leg finds
+/// nothing on either, so this pins that it ran, started at the incumbent and did not disturb
+/// the fit; the straddle is two tests down. Since #3153 a mixture's first leg takes the
+/// opening-step cap too (it never did: the mixture gradient does not count in `n_grad_evals`),
+/// and on `mixture_iv` (Linux x86_64) the leg gains 1.9e-8 and the two fits differ by 1.7e-8, at
+/// 31 against 22 evaluations; the fit bound is 1e-7. It does not pin the per-class seed: clearing
+/// `cached_etas_by_class` at the leg's start leaves it green, because a cold class solve
+/// reaches the same modes here.
+#[test]
+fn a_mixture_stop_gets_one_verification_leg() {
+    for &(model, csv, occ) in MIXTURE_FIXTURES {
+        LEG_PASSES_APPLIED.with(|c| c.set(0));
+        let (on, legs) = mixture_fit(model, csv, occ, true);
+        let passes = LEG_PASSES_APPLIED.with(|c| c.get());
+        let (off, none) = mixture_fit(model, csv, occ, false);
+        assert!(none.is_empty(), "the switch turns the leg off: {none:?}");
+        assert_eq!(legs.len(), 1, "{csv}: one leg, no pass: {legs:?}");
+        assert_eq!(passes, 0, "{csv}: a mixture fit reaches no LegStart pass");
+        let first = legs[0].first.expect("the leg's first evaluation is feasible");
+        assert!(
+            (first - off.ofv).abs() < 2e-6,
+            "{csv}: the leg starts at the incumbent, first {first} vs {}",
+            off.ofv
+        );
+        assert!(legs[0].gain.is_finite() && legs[0].gain < UNPROFILED_VERIFY_GAIN, "{legs:?}");
+        assert!(on.converged && off.converged, "{csv}");
+        assert!(on.ofv.is_finite() && off.ofv.is_finite());
+        eprintln!(
+            "#2745 {csv}: leg gain {:.3e}, first-vs-off {:.3e}, on-vs-off {:.3e}, ofv {:.9} evals {} vs {}",
+            legs[0].gain,
+            first - off.ofv,
+            on.ofv - off.ofv,
+            on.ofv,
+            on.n_iterations,
+            off.n_iterations
+        );
+        assert!((on.ofv - off.ofv).abs() < 1e-7, "{csv}: {} vs {}", on.ofv, off.ofv);
+    }
+}
+
+/// #2745 review round 1 #1/#2: a mixture's leg solves every class at the leg tolerance. The
+/// mixture branch of the objective was handed the fit's options, not the leg's, so the leg was
+/// a restart at the fit's own `inner_tol` — the configuration that gains exactly 0 from a stuck
+/// stop (#2462) — and every other `a_mixture_*` test stayed green. Read where the tolerance is
+/// consumed (`mixture_ofv_impl`), not where it is chosen. With the leg off, or with the
+/// mixture calls handed `options` again, no evaluation runs at `UNPROFILED_VERIFY_INNER_TOL`.
+#[test]
+fn a_mixture_leg_solves_its_classes_at_the_leg_tolerance() {
+    use crate::estimation::mixture::MIXTURE_OFV_INNER_TOLS;
+    let fit_tol = FitOptions::default().inner_tol;
+    assert!(
+        fit_tol > UNPROFILED_VERIFY_INNER_TOL,
+        "the two tolerances must differ for this test to tell them apart"
+    );
+    for &(model, csv, occ) in MIXTURE_FIXTURES {
+        let tols_of = |on: bool| {
+            MIXTURE_OFV_INNER_TOLS.with(|t| t.borrow_mut().clear());
+            let (_, legs) = mixture_fit(model, csv, occ, on);
+            (MIXTURE_OFV_INNER_TOLS.with(|t| t.borrow_mut().split_off(0)), legs.len())
+        };
+        let (on, n_legs) = tols_of(true);
+        let (off, _) = tols_of(false);
+        let at = |tols: &[f64], tol: f64| tols.iter().filter(|t| **t == tol).count();
+        assert_eq!(n_legs, 1, "{csv}");
+        assert!(
+            at(&on, UNPROFILED_VERIFY_INNER_TOL) > 0,
+            "{csv}: the leg's evaluations run at the leg tolerance: {on:?}"
+        );
+        assert!(at(&on, fit_tol) > 0, "{csv}: the fit before the leg runs at its own: {on:?}");
+        assert_eq!(
+            at(&on, UNPROFILED_VERIFY_INNER_TOL) + at(&on, fit_tol),
+            on.len(),
+            "{csv}: no third tolerance: {on:?}"
+        );
+        assert!(
+            !off.is_empty() && at(&off, fit_tol) == off.len(),
+            "{csv}: with the leg off every evaluation is at the fit's tolerance: {off:?}"
+        );
+    }
+}
+
+/// #2745: the other side of the pass gate at fit level. The same data fitted as one population
+/// (no `[mixture]`) reaches the `LegStart` passes, so the zero counted for the mixture fits above
+/// is the `mixture` flag's doing and not a stop that never settles. Without this, replacing
+/// `init_params.mixture.is_some()` at the `PassState` call site by `false` left every test green.
+#[test]
+fn the_single_population_twin_of_a_mixture_fixture_reaches_the_leg_passes() {
+    const TWIN: &str = r"
+[parameters]
+  theta TVCL(1.8, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 1000.0)
+  omega ETA_CL ~ 0.09 FIX
+  sigma EPS ~ 0.04 FIX
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(EPS)
+";
+    LEG_PASSES_APPLIED.with(|c| c.set(0));
+    let (fit, legs) = mixture_fit(TWIN, "tests/nonmem/mixture_iv.csv", None, true);
+    let passes = LEG_PASSES_APPLIED.with(|c| c.get());
+    assert!(fit.ofv.is_finite(), "ofv {}", fit.ofv);
+    assert!(passes > 0, "a single population takes passes: {legs:?}");
+}
+
+/// #2745, the straddle: a mixture stop the leg does not settle is not reported converged,
+/// while the same fit with the leg off, or with a leg that settles, is. `NEVER_SETTLE` makes
+/// the leg's verdict the only difference.
+#[test]
+fn a_mixture_stop_its_leg_does_not_settle_is_not_converged() {
+    let (model, csv, occ) = MIXTURE_FIXTURES[0];
+    let (settled, _) = mixture_fit(model, csv, occ, true);
+    let (off, _) = mixture_fit(model, csv, occ, false);
+    UNPROFILED_VERIFY_NEVER_SETTLE.with(|c| c.set(true));
+    let (stuck, legs) = mixture_fit(model, csv, occ, true);
+    UNPROFILED_VERIFY_NEVER_SETTLE.with(|c| c.set(false));
+    assert!(settled.converged && off.converged);
+    assert!(legs.len() > 1, "legs run to the cap: {}", legs.len());
+    assert!(!stuck.converged, "an unsettled leg must not report converged");
+}
+
+/// #2837 review round 1 #5, at fit level: a mixture leg that follows one the fit did not keep
+/// starts from the kept incumbent's per-class modes, not the dropped leg's. The legs are
+/// forced to the cap and every leg after the first is dropped
+/// (`UNPROFILED_VERIFY_DROP_LATER_LEGS`), because whether a leg is kept otherwise turns on
+/// the last digit of the objective: unforced, `mixture_iv` drops legs 1 to 3 on macOS arm64
+/// and only leg 3 on Linux aarch64. Leg 1 starts from the kept leg's modes, so every later
+/// leg must too.
+#[test]
+fn a_mixture_leg_after_a_dropped_one_starts_from_the_kept_class_modes() {
+    for &(model, csv, occ) in MIXTURE_FIXTURES {
+        MIXTURE_LEG_START_MODES.with(|m| m.borrow_mut().clear());
+        UNPROFILED_VERIFY_NEVER_SETTLE.with(|c| c.set(true));
+        UNPROFILED_VERIFY_DROP_LATER_LEGS.with(|c| c.set(true));
+        let (_, legs) = mixture_fit(model, csv, occ, true);
+        UNPROFILED_VERIFY_DROP_LATER_LEGS.with(|c| c.set(false));
+        UNPROFILED_VERIFY_NEVER_SETTLE.with(|c| c.set(false));
+        let starts = MIXTURE_LEG_START_MODES.with(|m| m.borrow_mut().split_off(0));
+        assert_eq!(starts.len(), legs.len(), "{csv}: one start per leg");
+        assert!(starts.len() > 2, "{csv}: a dropped leg is followed: {legs:?}");
+        assert!(starts.iter().all(|s| !s.is_empty()), "{csv}: per-class modes");
+        for i in 2..starts.len() {
+            assert!(
+                starts[i] == starts[1],
+                "{csv}: leg {i} follows a dropped leg and must start from the kept modes"
+            );
+        }
+    }
+}
+
+/// #2745: a mixture takes its legs but neither leg pass (the cold-modes restart, the Newton
+/// step); a single population takes both passes.
+#[test]
+fn a_mixture_takes_no_leg_pass() {
+    for (mixture, want) in
+        [(false, vec![LegStart::ColdModes, LegStart::NewtonStep]), (true, vec![])]
+    {
+        let (probe, latched) =
+            (std::cell::Cell::new(false), std::sync::atomic::AtomicBool::new(false));
+        let kept = std::cell::Cell::new(None);
+        let ran = std::cell::RefCell::new(Vec::new());
+        drive_leg_passes(
+            PolishEnd::Settled,
+            |v| *v,
+            || false,
+            PassState {
+                basin_probe_fired: &probe,
+                stagnation_latched: &latched,
+                kept_best: &kept,
+                mixture,
+            },
+            || true,
+            |start, v| {
+                ran.borrow_mut().push(start);
+                *v
+            },
+        );
+        assert_eq!(*ran.borrow(), want, "mixture = {mixture}");
+    }
 }

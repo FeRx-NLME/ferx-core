@@ -470,6 +470,16 @@ fn transit_twin_ss_forcing_is_analytic_under_iov() {
 /// (`n_kappa > 0`, #719). Used to assert the inner loop treats it as ODE+IOV.
 const TRANSIT_IOV_MODEL: &str = "[parameters]\n  theta TVCL(0.2,0.001,10.0)\n  theta TVV(10.0,0.1,500.0)\n  theta TVMTT(1.0,0.01,50.0)\n  theta TVN(3.0,0.5,20.0)\n  omega ETA_V ~ 0.04\n  kappa KAPPA_CL ~ 0.01\n  sigma PROP_ERR ~ 0.2 (sd)\n[individual_parameters]\n  CL = TVCL * exp(KAPPA_CL)\n  V = TVV * exp(ETA_V)\n  MTT = TVMTT\n  NTR = TVN\n[structural_model]\n  pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)\n[error_model]\n  DV ~ proportional(PROP_ERR)\n[fit_options]\n  method = focei\n  iov_column = OCC\n";
 
+/// [`TRANSIT_IOV_MODEL`] as inverse-Gaussian absorption (`MAT = 1`, `CV² = 3`: abscissa
+/// `1/(2·1·3) = 0.167`), whose flip-flop pair still sends the subject to the twin (#3258).
+fn ig_iov_model() -> CompiledModel {
+    crate::parser::model_parser::parse_model_string(&TRANSIT_IOV_MODEL.replace(
+        "pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)",
+        "pk one_cpt_ig(cl=CL, v=V, mat=MTT, cv2=NTR)",
+    ))
+    .expect("parse IG IOV")
+}
+
 fn make_iov_model() -> CompiledModel {
     let omega = OmegaMatrix::from_diagonal(&[0.09], vec!["ETA_CL".into()]);
     let omega_iov = OmegaMatrix::from_diagonal(&[0.04], vec!["KAPPA_CL".into()]);
@@ -1052,13 +1062,14 @@ fn inner_stall_enabled_at_iov_tracks_the_effective_model() {
         &[0.0; 4]
     ));
 
-    // Closed-form transit + IOV. Stacked layout [η_V, κ_occ1, κ_occ2].
-    let transit_iov = parse_model_string(TRANSIT_IOV_MODEL).expect("parse transit IOV");
+    // Closed-form IG + IOV (#3258: transit's walk serves every pair; it is the negative,
+    // last). Stacked layout [η_V, κ_occ1, κ_occ2].
+    let transit_iov = ig_iov_model();
     let theta = transit_iov.default_params.theta.clone();
-    assert!(transit_iov.ode_spec.is_none(), "transit primary is analytic");
-    // κ = 0: ke = 0.2/10 = 0.02 against KTR = (3+1)/1 = 4 — in domain on both occasions.
+    assert!(transit_iov.ode_spec.is_none(), "IG primary is analytic");
+    // κ = 0: ke = 0.2/10 = 0.02 against 1/(2·1·3) = 0.167 — in domain on both occasions.
     let in_domain = [0.0, 0.0, 0.0];
-    // κ_occ2 = 6: CL = 0.2·e⁶ = 80.7, ke = 8.07 ≥ KTR = 4 — the second dose's pair flips.
+    // κ_occ2 = 6: CL = 0.2·e⁶ = 80.7, ke = 8.07 ≥ 0.167 — the second dose's pair flips.
     let flipped = [0.0, 0.0, 6.0];
 
     // The straddle, on the routing the gate is built from.
@@ -1087,7 +1098,13 @@ fn inner_stall_enabled_at_iov_tracks_the_effective_model() {
     );
     assert!(
         inner_stall_enabled_at_iov(&transit_iov, &subject, &theta, &flipped),
-        "#814: a twin-served transit+IOV subject integrates with RK45 and needs the stall stop"
+        "#814: a twin-served IG+IOV subject integrates with RK45 and needs the stall stop"
+    );
+    // The same κ on transit: the walk serves the flip-flop pair, exactly (#3258).
+    let transit = parse_model_string(TRANSIT_IOV_MODEL).expect("parse transit IOV");
+    assert!(
+        !inner_stall_enabled_at_iov(&transit, &subject, &theta, &flipped),
+        "#3258: a transit+IOV flip-flop pair is walk-served and must keep `gnorm < tol`"
     );
 }
 
@@ -2664,20 +2681,7 @@ fn fallback_certifier_honours_the_stall_stop_on_a_noise_floored_objective() {
 fn a_walk_served_iov_subject_stops_on_the_gradient_not_the_stall() {
     use crate::parser::model_parser::parse_model_string;
     let model = parse_model_string(TRANSIT_IOV_MODEL).expect("parse transit IOV");
-    let subject = Subject {
-        id: "1".into(),
-        doses: vec![
-            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
-            DoseEvent::new(24.0, 100.0, 1, 0.0, false, 0.0),
-        ],
-        obs_times: vec![0.5, 1.0, 2.0, 6.0, 12.0, 24.5, 25.0, 26.0, 30.0, 36.0],
-        observations: vec![3.0, 6.0, 8.0, 9.0, 8.5, 12.0, 14.0, 16.0, 15.0, 14.0],
-        obs_cmts: vec![1; 10],
-        cens: vec![0; 10],
-        occasions: vec![1, 1, 1, 1, 1, 2, 2, 2, 2, 2],
-        dose_occasions: vec![1, 2],
-        ..Default::default()
-    };
+    let subject = transit_iov_walk_subject();
     let params = model.default_params.clone();
     let solve = |tol: f64| {
         let r = find_ebe_iov(
@@ -2732,6 +2736,92 @@ fn a_walk_served_iov_subject_stops_on_the_gradient_not_the_stall() {
         "at tol 1e-10 the solve must converge with its gradient below tol, not stop on a plateau \
          or give up (converged {conv}, max |g| {gmax:e})"
     );
+}
+
+/// #2868 on a closed form with an ODE twin, IOV side: an IG + IOV subject (transit's walk serves
+/// every pair since #3258) earns the integrating step only at an iterate the twin serves. The model-level gate is open for
+/// both solves (asserted), so the difference between them is the per-iterate filter's: a
+/// cold start the absorption walk serves keeps the roundoff step on every call, and a start at
+/// `κ_occ2 = 6`, where the second dose's pair is in flip-flop, takes `1e-3` on its first.
+/// Dropping the filter reddens the cold solve, and a filter that never opens the warm one.
+#[test]
+fn an_ig_iov_fd_search_takes_the_integrating_step_only_where_the_twin_serves() {
+    let mut model = ig_iov_model();
+    model.gradient_method = GradientMethod::Fd;
+    let subject = transit_iov_walk_subject();
+    let params = model.default_params.clone();
+    assert_eq!(
+        model_integrating_fd_step(&model),
+        Some(1e-3),
+        "the IG model counts its ODE twin as its integrator"
+    );
+    // Stacked layout [η_V, κ_occ1, κ_occ2]; at κ_occ2 = 6, ke = 0.2·e⁶/10 = 8.07 ≥ 0.167.
+    let flipped = [0.0, 0.0, 6.0];
+    assert!(
+        std::ptr::eq(
+            crate::pk::effective_model_for_eval_iov(&model, &subject, &params.theta, &[0.0; 3]),
+            &model
+        ),
+        "fixture drift: κ = 0 must be served by the absorption walk"
+    );
+    assert!(
+        !std::ptr::eq(
+            crate::pk::effective_model_for_eval_iov(&model, &subject, &params.theta, &flipped),
+            &model
+        ),
+        "fixture drift: κ_occ2 = 6 must send the subject to the twin"
+    );
+    let steps = |init: Option<&[f64]>, init_is_mode: bool| {
+        arm_ebe_fd_calls();
+        find_ebe_iov(
+            &model,
+            &subject,
+            &params,
+            200,
+            1e-6,
+            init,
+            None,
+            EbeVariance::Conditional,
+            init_is_mode,
+        );
+        let calls = take_ebe_fd_calls();
+        assert!(!calls.is_empty(), "an FD solve differences its objective");
+        calls.into_iter().map(|c| c.0).collect::<Vec<_>>()
+    };
+
+    let cold = steps(None, false);
+    assert!(
+        cold.iter().all(Option::is_none),
+        "a walk-served solve keeps the roundoff step on every call: {cold:?}"
+    );
+    // Certified, so the start is kept: uncertified, its objective is over the ODE + IOV
+    // start-rejection gate and the search restarts at κ = 0, in the walk's domain.
+    let warm = steps(Some(&flipped), true);
+    assert_eq!(
+        warm.first(),
+        Some(&Some(1e-3)),
+        "a twin-served start takes the integrating step: {warm:?}"
+    );
+    assert!(warm.iter().all(|h| h.is_none() || *h == Some(1e-3)), "one of the two steps: {warm:?}");
+}
+
+/// Two doses on two occasions, ten observations, for [`TRANSIT_IOV_MODEL`]: at κ = 0 the
+/// absorption walk serves every (dose, interval) pair.
+fn transit_iov_walk_subject() -> Subject {
+    Subject {
+        id: "1".into(),
+        doses: vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(24.0, 100.0, 1, 0.0, false, 0.0),
+        ],
+        obs_times: vec![0.5, 1.0, 2.0, 6.0, 12.0, 24.5, 25.0, 26.0, 30.0, 36.0],
+        observations: vec![3.0, 6.0, 8.0, 9.0, 8.5, 12.0, 14.0, 16.0, 15.0, 14.0],
+        obs_cmts: vec![1; 10],
+        cens: vec![0; 10],
+        occasions: vec![1, 1, 1, 1, 1, 2, 2, 2, 2, 2],
+        dose_occasions: vec![1, 2],
+        ..Default::default()
+    }
 }
 
 /// #1082 PR3: the analytic IOV inner gradient of a nested-level model is over the compact
@@ -4908,6 +4998,149 @@ fn block_sigma_iov_exact_inner_gradient_matches_fd_of_the_live_rho_objective() {
     }
 }
 
+/// #3282 review: an IOV subject with correlated residual rows is outside `analytic_iov_inner`,
+/// yet its search takes the kernel's exact gradient (asserted: no FD step), so the
+/// gradient-verified ODE step applies to it too. The fit's warm solve, started at the mode
+/// before a small move of `TVCL`, must reach the mode a start 1e-3 off reaches.
+#[test]
+fn a_correlated_residual_iov_warm_solve_completes_a_small_move_of_its_mode() {
+    let m = crate::parser::model_parser::parse_model_string(BLOCK_SIGMA_IOV).unwrap();
+    let s = block_sigma_iov_subject(&m, true);
+    let p = live_rho_params(&m);
+    assert!(iov_inner_residual_correlation(&m, &s), "the premise: outside analytic_iov_inner");
+    assert!(inner_stall_enabled(&m, &s), "the premise: an ODE objective");
+    let stage = FitOptions {
+        method: crate::types::EstimationMethod::FoceI,
+        interaction: true,
+        ..FitOptions::default()
+    };
+    let policy = InnerSolvePolicy::for_stage(&stage, &m).with_prev_etas(PrevEtas::Solved);
+    let stacked = |r: &EbeResult| {
+        let mut v: Vec<f64> = r.eta.iter().copied().collect();
+        for k in &r.kappas {
+            v.extend(k.iter());
+        }
+        v
+    };
+    let solve = |p: &ModelParameters, start: &[f64]| {
+        stacked(&find_ebe_cached(&m, &s, p, 500, 1e-12, Some(start), None, 0, None, policy))
+    };
+    let base = solve(&p, &[0.0; 5]);
+    let mut moved = p.clone();
+    moved.theta[0] *= 1.0 + 1e-4;
+    IOV_AGRAD_ROUTE.with(|c| c.set((0, 0)));
+    let warm = solve(&moved, &base);
+    let (analytic, fd) = IOV_AGRAD_ROUTE.with(|c| c.get());
+    assert!(analytic >= 2 && fd == 0, "the premise: {analytic} exact / {fd} FD gradients");
+    let off: Vec<f64> = base.iter().map(|v| v + 1e-3).collect();
+    let reference = solve(&moved, &off);
+    let gap = |a: &[f64], b: &[f64]| {
+        assert!(a.iter().chain(b).all(|v| v.is_finite()), "{a:?} {b:?}");
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max) // nan-ok: asserted finite
+    };
+    let (shift, short) = (gap(&reference, &base), gap(&reference, &warm));
+    eprintln!(
+        "#3282 correlated IOV: the mode moved {shift:.3e}, the warm solve is {short:.3e} short"
+    );
+    // Measured 7.6e-16 (macOS arm64) after a move of 8.7e-5; 3.0e-12 with the step keyed on
+    // `analytic_iov_inner` (false here) instead of the gradients' provenance.
+    assert!(short < 1e-13, "{short:.3e} short of the mode");
+}
+
+/// #3282 review: the gradient-verified ODE step reads the provenance of the gradients a solve
+/// actually took, not a scope prediction. On the correlated fixture, a warm solve after a small
+/// move of `TVCL`:
+///
+/// | route | gradients | steps the gradient is asked to verify |
+/// |---|---|---|
+/// | IOV (outside `analytic_iov_inner`) | the kernel's, exact | some |
+/// | η-only, the model without κ | exact | some |
+/// | either, `gradient = fd` | finite differences | none |
+/// | η-only subject of the κ model (inside `analytic_inner_grad_supported`) | finite differences | none |
+/// | η-only, the model without κ, `inner_kick` (the kink escape armed) | exact | none |
+/// | IOV, `inner_kick` (exact, but no escape: outside `analytic_iov_inner`) | exact | none |
+///
+/// Mutations: drop the `fd_taken` count from a route's `fd` closure -> its `gradient = fd`
+/// solve asks; key the non-IOV solve on `use_analytic` -> the κ model's η-only row asks; key
+/// the IOV solve on `analytic_iov_inner` -> the first row does not; drop `kink_suspected` from
+/// either caller's gate -> that route's `inner_kick` row asks. (An FD gradient asked rarely
+/// halves, so counting verified steps instead would miss the first mutation.)
+#[test]
+fn only_exact_gradients_verify_an_ode_step() {
+    let no_kappa = |m: &str| {
+        m.replace("  kappa KAPPA_CL ~ 0.04\n", "")
+            .replace(" + KAPPA_CL", "")
+            .replace("  iov_column = OCC\n", "")
+    };
+    let strip_occasions = |mut s: Subject| {
+        s.occasions.clear();
+        s.dose_occasions.clear();
+        s
+    };
+    let stage = FitOptions {
+        method: crate::types::EstimationMethod::FoceI,
+        interaction: true,
+        ..FitOptions::default()
+    };
+    // (label, model source, the subject is IOV-routed, FD forced, inner_kick, verifications
+    // expected)
+    let cases = [
+        ("IOV", BLOCK_SIGMA_IOV.to_string(), true, false, false, true),
+        ("IOV, gradient = fd", BLOCK_SIGMA_IOV.to_string(), true, true, false, false),
+        ("η-only, no κ", no_kappa(BLOCK_SIGMA_IOV), false, false, false, true),
+        ("η-only, no κ, gradient = fd", no_kappa(BLOCK_SIGMA_IOV), false, true, false, false),
+        ("η-only subject of the κ model", BLOCK_SIGMA_IOV.to_string(), false, false, false, false),
+        ("η-only, no κ, inner_kick", no_kappa(BLOCK_SIGMA_IOV), false, false, true, false),
+        ("IOV, inner_kick", BLOCK_SIGMA_IOV.to_string(), true, false, true, false),
+    ];
+    for (label, src, iov, forced, kick, expect) in cases {
+        let mut m = crate::parser::model_parser::parse_model_string(&src).unwrap();
+        if forced {
+            m.gradient_method = GradientMethod::Fd;
+        }
+        let s = block_sigma_iov_subject(&m, true);
+        let s = if iov { s } else { strip_occasions(s) };
+        assert_eq!(iov_route(&m, &s), iov, "{label}: the premise, the route");
+        assert!(inner_stall_enabled(&m, &s), "{label}: the premise, an ODE objective");
+        let mut p = m.default_params.clone();
+        p.residual_correlations[0].rho = -0.3;
+        let policy = InnerSolvePolicy {
+            kick,
+            ..InnerSolvePolicy::for_stage(&stage, &m).with_prev_etas(PrevEtas::Solved)
+        };
+        let solve = |p: &ModelParameters, start: &[f64]| {
+            let r = find_ebe_cached(&m, &s, p, 500, 1e-13, Some(start), None, 0, None, policy);
+            let mut v: Vec<f64> = r.eta.iter().copied().collect();
+            for k in &r.kappas {
+                v.extend(k.iter());
+            }
+            v
+        };
+        let base = solve(&p, &vec![0.0; if iov { 5 } else { 2 }]);
+        let mut moved = p.clone();
+        moved.theta[0] *= 1.0 + 1e-4;
+        ODE_GRADIENT_VERIFICATIONS.with(|c| c.set(0));
+        IOV_AGRAD_ROUTE.with(|c| c.set((0, 0)));
+        INNER_AGRAD_ROUTE.with(|c| c.set((0, 0, 0)));
+        let _ = solve(&moved, &base);
+        let verified = ODE_GRADIENT_VERIFICATIONS.with(|c| c.get());
+        let fd = if iov {
+            IOV_AGRAD_ROUTE.with(|c| c.get().1)
+        } else {
+            INNER_AGRAD_ROUTE.with(|c| c.get().2)
+        };
+        eprintln!("#3282 {label}: {fd} FD gradients, {verified} gradient verifications");
+        assert_eq!(fd == 0, expect || kick, "{label}: the premise, the gradients' provenance");
+        assert_eq!(verified > 0, expect, "{label}: {verified} gradient verifications");
+    }
+    let m = crate::parser::model_parser::parse_model_string(BLOCK_SIGMA_IOV).unwrap();
+    let s = strip_occasions(block_sigma_iov_subject(&m, true));
+    assert!(
+        analytic_inner_grad_supported(&m, &s),
+        "the premise of the last row: inside the analytic scope"
+    );
+}
+
 /// #979: every subject of a `block_sigma` + IOV model searches its EBE on the kernel's
 /// exact gradient — paired rows (dense `R`) and a total-only twin (no coupled rows) alike,
 /// since the per-row IOV gradient reads the declared ρ — with no FD step, and the EBE is a
@@ -5106,7 +5339,9 @@ fn iov_solve_at_a_tight_tolerance_certifies_a_partial_at_its_mode() {
             0,
             EbeVariance::Conditional,
             false,
+            false,
             InnerHessianSeed::None,
+            false,
         )
     };
     let flat = |r: &EbeResult| {
@@ -5595,6 +5830,124 @@ fn iov_multistart_runs_on_cold_solves_only() {
     assert_eq!(started(), before + 1, "a cold one does");
 }
 
+/// #2900: an exactly-zero joint start an earlier pass returned (`PrevEtas::Solved`) is warm,
+/// as in the non-IOV solve (#2691), so it starts no multi-start; the same zeros as the cold
+/// placeholder do, and so does a solved η̂ alone (the ODE+IOV cache's), whose κ restart at 0.
+/// (An IOV subject none of whose η and κ the predictions read is re-scanned at every
+/// evaluation otherwise: 134 times in a 10-subject `warfarin_iov` fit.)
+#[test]
+fn iov_solved_zero_start_runs_no_multistart() {
+    let (model, subject) = two_mode_fixture(TWO_MODE_RESET, "1");
+    let r = cold_iov_solve(&model, &subject, 0, 1e-6, None);
+    let zero = vec![0.0; r.eta.len() + r.kappas.iter().map(|k| k.len()).sum::<usize>()];
+    let started = || EBE_MULTISTARTS_STARTED.with(|n| n.get());
+    let n_eta = r.eta.len();
+    for (prev, start, runs) in [
+        (PrevEtas::Solved, &zero[..], 0),
+        (PrevEtas::Placeholder, &zero[..], 1),
+        (PrevEtas::Solved, &zero[..n_eta], 1),
+    ] {
+        let before = started();
+        find_ebe_for_stage_with_prev(
+            &model,
+            &subject,
+            &model.default_params,
+            500,
+            1e-6,
+            Some(start),
+            None,
+            4,
+            &crate::types::FitOptions::default(),
+            prev,
+        );
+        assert_eq!(started() - before, runs, "{prev:?}, start of {}", start.len());
+    }
+}
+
+/// #3177: the claim behind #3022's gate. For a subject none of whose η and κ a prediction
+/// reads, the cold solve's scan (`restarts > 0`) and a solved zero joint start (no scan)
+/// return the same EBE and `−2LL`: the scan cannot move an inert subject, so skipping it
+/// loses nothing. Mutations: `is_warm_start(eta_init, init_is_mode)` back at the multi-start
+/// gate -> the second count reads 1; the scan's swap guard (`cand_nll + 1e-9 < nll && …`)
+/// replaced by `cand_nll.is_finite()` -> a seed moves κ to 1.0 and the EBE equality fails.
+#[test]
+fn iov_inert_subject_keeps_its_ebe_and_ofv_under_a_solved_zero_start() {
+    let mut model = make_iov_model();
+    // Declared and unused: CL and V read θ alone.
+    model.pk_param_fn = Box::new(|theta: &[f64], _: &[f64], _: &HashMap<String, f64>, _t: f64| {
+        let mut p = PkParams::default();
+        p.values[0] = theta[0];
+        p.values[1] = theta[1];
+        p
+    });
+    // A reset scans every coordinate (`scan_all`); without it an inert subject's coordinates
+    // are sharp and barrier-free, no seed runs, and the scan could not move anything.
+    let subject = Subject { reset_times: vec![3.5], ..make_iov_subject() };
+    let started = || EBE_MULTISTARTS_STARTED.with(|n| n.get());
+    let seeds = || IOV_AXIS_SEEDS_RUN.with(|n| n.get());
+    let (before, seeds_before) = (started(), seeds());
+    let cold = cold_iov_solve(&model, &subject, 4, 1e-6, None);
+    assert_eq!(started() - before, 1, "the cold solve scans");
+    assert!(seeds() > seeds_before, "and its scan runs seeds");
+    let zero = vec![0.0; cold.eta.len() + cold.kappas.iter().map(|k| k.len()).sum::<usize>()];
+    let before = started();
+    let solved = find_ebe_for_stage_with_prev(
+        &model,
+        &subject,
+        &model.default_params,
+        500,
+        1e-6,
+        Some(&zero),
+        None,
+        4,
+        &crate::types::FitOptions::default(),
+        PrevEtas::Solved,
+    );
+    assert_eq!(started() - before, 0, "a solved zero start does not");
+    let flat = |r: &EbeResult| -> Vec<f64> {
+        r.eta.iter().chain(r.kappas.iter().flat_map(|k| k.iter())).copied().collect()
+    };
+    assert_eq!(flat(&cold), flat(&solved), "EBE");
+    assert!(flat(&cold).iter().all(|&v| v == 0.0), "inert: the mode is 0, {:?}", flat(&cold));
+    assert!(cold.nll.is_finite());
+    assert_eq!(cold.nll.to_bits(), solved.nll.to_bits(), "{} vs {}", cold.nll, solved.nll);
+}
+
+/// #2900: the same start is seeded with the Gauss–Newton metric as a solved zero joint start
+/// and left unseeded as the cold placeholder or a solved η̂ alone, as the non-IOV solve does.
+/// Mutation: `is_warm_start(eta_init, init_is_mode)` back at the seed gate -> the first row
+/// reads unseeded.
+#[test]
+fn iov_solved_zero_start_is_seeded() {
+    let prep = crate::prepare_run("examples/warfarin_iov.ferx", Some("data/warfarin_iov.csv"))
+        .expect("prepare");
+    let (model, p) = (prep.parsed.model, prep.init_params);
+    let s = &prep.population.subjects[0];
+    let n_flat = model.n_eta + model.n_kappa * crate::stats::stacked_layout::group_count(s);
+    let zero = vec![0.0; n_flat];
+    for (warm, start, seeded) in
+        [(true, &zero[..], true), (false, &zero[..], false), (true, &zero[..model.n_eta], false)]
+    {
+        find_ebe_iov_seeded(
+            &model,
+            s,
+            &p,
+            200,
+            1e-6,
+            Some(start),
+            None,
+            0,
+            EbeVariance::Conditional,
+            false,
+            warm,
+            InnerHessianSeed::GaussNewton,
+            false,
+        );
+        let used = LAST_INITIAL_HESSIAN.with(|h| h.borrow().is_some());
+        assert_eq!(used, seeded, "warm {warm}, start of {}", start.len());
+    }
+}
+
 /// The issue's second validation: a unimodal IOV subject stays bit-identical, across a
 /// range of `tol` that makes the seeds' descents stop at points of their own on the same
 /// mode, some measurably below the primary's: the objective guard alone would take those.
@@ -5643,6 +5996,42 @@ fn iov_multistart_scans_every_coordinate_of_a_reset_subject_only() {
     let before = IOV_AXIS_SEEDS_RUN.with(|n| n.get());
     cold_iov_solve(&model, &subject, 1, 1e-6, None);
     assert_eq!(IOV_AXIS_SEEDS_RUN.with(|n| n.get()) - before, 2 * 4);
+}
+
+/// #3094: an `EVID=4` on the subject's first record, the common NONMEM spelling of a first
+/// dose, re-seeds the state the solve starts from and so is a no-op: the subject multi-starts
+/// as its `EVID=1` spelling does, not on the scan-every-coordinate arm. Subject 2 is
+/// unimodal, so the seed count is what tells the arms apart (`2·4` on the reset arm, above);
+/// the reset sends the predictions down the event walk, so the EBEs agree to rounding.
+#[test]
+fn iov_first_record_reset_multistarts_like_its_evid1_spelling() {
+    let src = std::fs::read_to_string("nonmem_anchor/iov_kappa_two_mode_noreset.csv").unwrap();
+    let evid4 = src.replacen("\n2,0.0,.,1,100.0,1,1\n", "\n2,0.0,.,4,100.0,1,1\n", 1);
+    assert_ne!(evid4, src, "test premise: subject 2's first dose was rewritten");
+    let dir = tempfile::tempdir().unwrap();
+    let solve = |csv: &str| {
+        let path = dir.path().join("data.csv");
+        std::fs::write(&path, csv).unwrap();
+        let (model, _) = two_mode_fixture(TWO_MODE_NO_RESET, "2");
+        let pop = crate::io::datareader::read_nonmem_csv(&path, None, Some("OCC")).unwrap();
+        let subject = pop.subjects.into_iter().find(|s| s.id == "2").unwrap();
+        let before = IOV_AXIS_SEEDS_RUN.with(|n| n.get());
+        let r = cold_iov_solve(&model, &subject, 1, 1e-6, None);
+        (subject, r, IOV_AXIS_SEEDS_RUN.with(|n| n.get()) - before)
+    };
+    let (plain, plain_r, plain_seeds) = solve(&src);
+    let (first, first_r, first_seeds) = solve(&evid4);
+    assert!(!plain.has_resets(), "the EVID=1 spelling carries no reset");
+    assert!(first.has_resets() && !first.has_effective_resets(), "{:?}", first.reset_times);
+    assert!(plain_seeds < 2 * 4, "premise: the EVID=1 spelling scans only flagged coordinates");
+    assert_eq!(first_seeds, plain_seeds, "the first-record reset took the scan-all arm");
+    let flat = |r: &EbeResult| -> Vec<f64> {
+        r.eta.iter().chain(r.kappas.iter().flat_map(|k| k.iter())).copied().collect()
+    };
+    for (a, b) in flat(&first_r).iter().zip(flat(&plain_r)) {
+        assert!((a - b).abs() < 1e-6, "{:?} vs {:?}", flat(&first_r), flat(&plain_r));
+    }
+    assert!((first_r.nll - plain_r.nll).abs() < 1e-8, "{} vs {}", first_r.nll, plain_r.nll);
 }
 
 /// A seed sits about the prior's centre, which for the BSV block of the search vector is
@@ -5885,6 +6274,81 @@ fn section_has_barrier_needs_a_rise_and_a_fall() {
     assert!(!section_has_barrier(&inf_mid, &x, &seed));
 }
 
+/// #2868: the IOV search's FD gradient takes the integrating step on an adaptively integrated
+/// ODE subject and the roundoff step on a closed-form one or one on the exact matrix-exponential
+/// path, and is stepped from η: it moves `ψ = η + μ`, so it hands `ebe_gradient_fd` μ as the
+/// origin. Read off the calls themselves, on the engines of one model, so the gate straddles:
+/// the regressions this catches are the IOV arm passing no integrating step (or one for a
+/// closed form or a `linear` solve, hence the `auto` leg on this affine `[odes]`), a step that
+/// ignores the fit's tolerance (hence the `1e-6` leg, armed as `fit` arms it), or no origin.
+#[test]
+fn the_iov_fd_inner_gradient_steps_by_the_engine_from_eta() {
+    use crate::ode::OdeMethod;
+    let mu = [0.7];
+    // (fit's ode_method, its ode_reltol, the method the ODE fixture resolves to, and the step
+    // an ODE subject takes: 1e-3·(reltol / 1e-4)^(1/3) when adaptive, roundoff when linear).
+    for (method, reltol, resolved, ode_step) in [
+        (None, None, OdeMethod::Linear, None),
+        (Some(OdeMethod::Rk45), None, OdeMethod::Rk45, Some(1e-3)),
+        (Some(OdeMethod::Rk45), Some(1e-6), OdeMethod::Rk45, Some(2.154_434_690_031_884e-4)),
+    ] {
+        let _fit =
+            crate::ode::solver::arm_ode_solver_override(crate::ode::solver::OdeSolverOverride {
+                method,
+                reltol,
+                ..Default::default()
+            });
+        for (label, mut m) in unlabelled_dose_models() {
+            if let Some(spec) = m.integrator_spec() {
+                assert_eq!(
+                    spec.effective_solver_opts().method,
+                    resolved,
+                    "{label}, method {method:?}: the leg must resolve to its engine"
+                );
+            }
+            let s = unlabelled_dose_subject(&m);
+            m.gradient_method = GradientMethod::Fd;
+            IOV_AGRAD_ROUTE.with(|c| c.set((0, 0)));
+            arm_ebe_fd_calls();
+            let ebe = find_ebe_iov(
+                &m,
+                &s,
+                &m.default_params,
+                200,
+                1e-5,
+                None,
+                Some(&mu),
+                EbeVariance::Conditional,
+                false,
+            );
+            let (analytic, fd) = IOV_AGRAD_ROUTE.with(|c| c.get());
+            let calls = take_ebe_fd_calls();
+            assert!(
+                ebe.nll.is_finite() && ebe.nll < 1e19,
+                "{label}, reltol {reltol:?}: EBE objective {}",
+                ebe.nll
+            );
+            assert!(
+                analytic == 0 && fd > 0 && calls.len() == fd,
+                "{label}, reltol {reltol:?}: {analytic} analytic / {fd} FD steps, {} FD calls",
+                calls.len()
+            );
+            let want = ode_step.filter(|_| label.starts_with("ode"));
+            assert!(
+                calls.iter().all(|(step, origin)| {
+                    origin.as_deref() == Some(&mu[..])
+                        && match (step, want) {
+                            (Some(h), Some(w)) => (h / w - 1.0).abs() < 1e-12,
+                            (None, None) => true,
+                            _ => false,
+                        }
+                }),
+                "{label}, method {method:?}, reltol {reltol:?}: want {want:?}, {calls:?}"
+            );
+        }
+    }
+}
+
 /// An SDE + IOV subject's EBE search takes the per-row IOV assembler, which reads the EKF
 /// variance rows off the subject's plan: the route is analytic, and the search runs no
 /// finite-difference step. (Its gradient against central differences of `individual_nll_iov`
@@ -6094,4 +6558,44 @@ fn iov_ebe_search_memoises_the_fused_value() {
         let puts = IOV_MEMO_FUSED_PUTS.with(|c| c.get());
         assert!(puts > 0, "{variance:?}: no fused value reached the memo");
     }
+}
+
+/// #3233: doses at occasions 1 and 2, no observations. `subject.occasions` (observation
+/// occasions) is empty, but every κ̂ consumer sizes by the occasion groups (2).
+pub(crate) fn make_dose_only_iov_subject() -> Subject {
+    Subject {
+        id: "dose_only".into(),
+        doses: vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(120.0, 100.0, 1, 0.0, false, 0.0),
+        ],
+        dose_occasions: vec![1, 2],
+        ..Default::default()
+    }
+}
+
+/// #3233: a dose-only IOV subject takes the IOV route and returns one κ̂ per occasion
+/// group. Before, it took the η-only search, came back with `kappas = []`, and
+/// `stacked_mode` declined it to FD for the outer gradient and the R-matrix.
+#[test]
+fn dose_only_iov_subject_returns_one_kappa_per_occasion_group() {
+    let model = make_iov_model();
+    let subject = make_dose_only_iov_subject();
+    assert!(subject.occasions.is_empty(), "fixture: no observation occasions");
+    assert_eq!(crate::stats::stacked_layout::group_count(&subject), 2, "fixture");
+    let params = model.default_params.clone();
+    let r = find_ebe(&model, &subject, &params, 200, 1e-8, None, None, 0);
+    assert_eq!(r.kappas.len(), 2, "one κ̂ per occasion group");
+    assert!(r.converged, "prior-only subject: the start is the mode");
+    // No data: the mode is the prior's, exactly zero.
+    assert_eq!(r.eta.as_slice(), &[0.0]);
+    for k in &r.kappas {
+        assert_eq!(k.as_slice(), &[0.0]);
+    }
+    let mode =
+        crate::estimation::covariance::stacked_mode(&model, &subject, &r.eta, Some(&r.kappas))
+            .expect("κ̂ matches the occasion groups");
+    assert_eq!(mode.len(), stacked_width(model.n_eta, model.n_kappa, 2));
+    // The Hessian seed stays off the IOV subject (#3233, `inner_seed_declined`).
+    assert!(inner_seed_declined(&model, &subject));
 }

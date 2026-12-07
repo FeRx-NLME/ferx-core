@@ -101,7 +101,15 @@ pub fn endpoint_only(model: &CompiledModel) -> bool {
 /// the public struct literal lacks them. Its `rhs` / `pk_param_fn` are opaque Rust closures
 /// that no recording can differentiate, so it is declined here and takes finite differences
 /// (#3004: the one scope gap that is not a parser model).
+///
+/// An SDE model with `block_sigma` correlations is declined too (#3126): its EKF variance rows
+/// carry ρ through the Kalman `R`, but that recording's leaves are θ‖σ only
+/// ([`ThetaLeaves`]), so the dual would silently differentiate a ρ-free `R` (FOCEI parity
+/// 3.755e-4 measured before this decline). Serving it on the dual is #3127.
 pub fn recorder_in_scope(model: &CompiledModel) -> bool {
+    if model.is_sde() && !model.residual_correlations.is_empty() {
+        return false;
+    }
     match model.ode_spec.as_ref() {
         _ if model.is_algebraic() => model
             .indiv_param_partials
@@ -166,8 +174,8 @@ pub fn subject_adjoint_packed_gradient(
 pub(super) struct Scoped<'m> {
     pub model: &'m CompiledModel,
     /// The engine production evaluates FOCE's typical-value variance `R⁰ = f(η = 0)` on: the
-    /// model resolved at `η = 0`, which a closed-form absorption model near its flip-flop switch
-    /// may route differently from `model` (resolved at `η̂`).
+    /// model resolved at `η = 0`, which an IG closed-form absorption model near its flip-flop
+    /// switch may route differently from `model` (resolved at `η̂`).
     pub pop_model: &'m CompiledModel,
     pub params: &'m ModelParameters,
     pub width: usize,
@@ -419,7 +427,7 @@ pub fn fixed_ebe_score(
     } else {
         Some(non_gaussian_eta_jets2(model, subject, theta, &eta_hat[..n_bsv])?)
     };
-    let use_pop = ng.is_none() && !interaction && model.error_spec.has_f_dependent_variance();
+    let use_pop = ng.is_none() && !interaction && model.has_f_dependent_variance();
     // FOCE's variance point f(η = 0) is needed before the objective can be scored; its
     // values come from one plain evaluation, its θ-derivatives from its own recording below.
     let fpop = if use_pop {
@@ -614,15 +622,13 @@ pub fn fixed_ebe_score_iov(
     } else {
         Some(non_gaussian_eta_jets2(model, subject, theta, &eta[..n_bsv])?)
     };
-    let pop =
-        if n_obs > 0 && ng.is_none() && !interaction && model.error_spec.has_f_dependent_variance()
-        {
-            let zeros = vec![0.0; sc.width];
-            let f64l = crate::sens::num::vm::Layout::F64;
-            Some(plan_forward(sc.pop_model, subject, lay, theta, &zeros, f64l)?)
-        } else {
-            None
-        };
+    let pop = if n_obs > 0 && ng.is_none() && !interaction && model.has_f_dependent_variance() {
+        let zeros = vec![0.0; sc.width];
+        let f64l = crate::sens::num::vm::Layout::F64;
+        Some(plan_forward(sc.pop_model, subject, lay, theta, &zeros, f64l)?)
+    } else {
+        None
+    };
     let ctx = LikCtx::new(model, subject, params);
     let so = stacked_omega(model, subject, template, params, sc.width);
     let pv = ParT::of_with_omega(
@@ -797,13 +803,24 @@ pub fn adjoint_gradient(
         }
         objective => objective,
     };
+    #[allow(clippy::too_many_arguments)]
     fn go(
-        sc: &Scoped, subject: &Subject, template: &ModelParameters, x: &[f64],
-        objective: Objective, held: bool, eta_dx: Option<&mut ModeOut>,
+        model: &CompiledModel, sc: &Scoped, subject: &Subject, template: &ModelParameters,
+        x: &[f64], objective: Objective, held: bool, eta_dx: Option<&mut ModeOut>,
     ) -> Option<Vec<f64>> {
+        // A polish step can cross the walk/twin switch, so each attempt records on the engine
+        // its own `eta` routes to, never on the one `scope` resolved at `η̂` (#3234). `eta` is
+        // in the recordings' axis basis; the router reads the stacked vector.
+        let engine = |eta: &[f64]| -> Option<&CompiledModel> {
+            let theta = &sc.params.theta;
+            Some(match expand_nested(model, sc.layout.as_deref(), eta, eta)? {
+                Some((stacked, _)) => engine_at(model, subject, theta, &stacked),
+                None => engine_at(model, subject, theta, eta),
+            })
+        };
         let go_run = |eta: &[f64], eta_dx: Option<&mut ModeOut>| match objective {
             Objective::Agq { n_agq, exact } => run_agq(
-                sc.model,
+                engine(eta)?,
                 subject,
                 sc.layout.as_deref(),
                 template,
@@ -816,7 +833,7 @@ pub fn adjoint_gradient(
                 eta_dx,
             ),
             _ => run(
-                sc.model,
+                engine(eta)?,
                 sc.pop_model,
                 subject,
                 sc.layout.as_deref(),
@@ -855,7 +872,7 @@ pub fn adjoint_gradient(
         }
         polish_mode(&sc.eta, o, polish_steps(), |eta, o| attempt(eta, Some(o)))
     }
-    go(&sc, subject, template, x, objective, held, eta_dx)
+    go(model, &sc, subject, template, x, objective, held, eta_dx)
 }
 
 /// The gradient [`polish_mode`] walks `‖∇_η l‖∞` down to.
@@ -1272,66 +1289,65 @@ pub fn divide_by_scale<T: VmNum>(y: T, s: T) -> T {
     }
 }
 
-/// An expression `obs_scale` divisor `s(θ, η, p)`, applied after the walk as the
-/// providers do: the scale program evaluated on the tape over the (subject-static)
-/// taped parameters, and every prediction becomes `pred / s` — each on its CMT's entry for a
-/// per-CMT scale — then the LTBS log. `None` only for an expression with no compiled program,
-/// which the parser never builds.
+/// An expression or per-CMT `obs_scale` divisor, applied after an ODE walk as the providers
+/// do: each prediction divided by its observation's scale (`divide_by_obs_scales`), then the
+/// LTBS log. A uniform constant scale was already divided in the walk
+/// (`apply_output_transform`), so only an expression or per-CMT scale comes through.
 pub fn apply_expression_scale<T: VmNum>(
-    model: &CompiledModel, subject: &Subject, theta: &[T], eta: &[T], by_slot: &[Option<T>],
-    mut preds: Vec<T>,
+    model: &CompiledModel, subject: &Subject, theta: &[T], eta: &[T], key: &dyn Fn(usize) -> usize,
+    slot: &dyn Fn(usize, usize) -> T, mut preds: Vec<T>,
 ) -> Option<Vec<T>> {
-    match &model.scaling {
-        ScalingSpec::ExpressionScale { deriv: Some(prog), .. } => {
-            let vars: Vec<T> = prog
-                .var_to_pk_slot()
-                .iter()
-                .map(|&sl| by_slot.get(sl).copied().flatten().unwrap_or(T::from_f64(0.0)))
-                .collect();
-            let s = prog.eval_scale_g(theta, eta, &subject.covariates, &vars);
-            for y in preds.iter_mut() {
-                *y = divide_by_scale(*y, s);
-                // Production's order: the scale, then the LTBS log (`apply_output_transform`
-                // left it for here).
-                if model.log_transform {
-                    *y = crate::sens::ode_provider::ltbs_readout(*y);
-                }
-            }
-            Some(preds)
-        }
-        // One entry per observed compartment, as production's `build_obs_scale_array`: each
-        // observation divided by its CMT's scale (an entry's expression evaluated once, at the
-        // subject-static parameters), a CMT with no entry a `NaN` prediction, then the LTBS log.
-        ScalingSpec::PerCmt(map) => {
-            let slot = |sl: usize| by_slot.get(sl).copied().flatten().unwrap_or(T::from_f64(0.0));
-            let mut scales: std::collections::HashMap<usize, Option<T>> = Default::default();
-            for (j, y) in preds.iter_mut().enumerate() {
-                let cmt = *subject.obs_cmts.get(j)?;
-                let s = match scales.get(&cmt) {
-                    Some(&s) => s,
-                    None => {
-                        let s = match map.get(&cmt) {
-                            Some(spec) => {
-                                scale_of_spec(spec, theta, eta, &subject.covariates, &slot)?
-                            }
-                            None => Some(T::from_f64(f64::NAN)),
-                        };
-                        scales.insert(cmt, s);
-                        s
-                    }
-                };
-                if let Some(s) = s {
-                    *y = divide_by_scale(*y, s);
-                }
-                if model.log_transform {
-                    *y = crate::sens::ode_provider::ltbs_readout(*y);
-                }
-            }
-            Some(preds)
-        }
-        ScalingSpec::ExpressionScale { .. } => None,
-        _ => Some(preds),
+    if !matches!(model.scaling, ScalingSpec::ExpressionScale { .. } | ScalingSpec::PerCmt(_)) {
+        return Some(preds);
     }
+    divide_by_obs_scales(model, subject, theta, eta, key, slot, &mut preds)?;
+    if model.log_transform {
+        for y in preds.iter_mut() {
+            // Production's order: the scale, then the LTBS log (`apply_output_transform`
+            // left it for here).
+            *y = crate::sens::ode_provider::ltbs_readout(*y);
+        }
+    }
+    Some(preds)
+}
+
+/// Each prediction divided by its observation's `[scaling]` divisor on the tape, as
+/// production's `pk::obs_scale_divisors` (#3248): its CMT's entry (a CMT with no entry a `NaN`
+/// prediction) at observation `j`'s own taped individual parameters `slot(j, ·)` and
+/// covariates. Observations with one `key(j)` read one parameter set, so each CMT's scale is
+/// recorded once per key. `None` for an expression with no compiled program or a nested
+/// per-CMT map, which the parser never builds.
+fn divide_by_obs_scales<T: VmNum>(
+    model: &CompiledModel, subject: &Subject, theta: &[T], eta: &[T], key: &dyn Fn(usize) -> usize,
+    slot: &dyn Fn(usize, usize) -> T, preds: &mut [T],
+) -> Option<()> {
+    let mut scales: std::collections::HashMap<(usize, usize), Option<T>> = Default::default();
+    for (j, y) in preds.iter_mut().enumerate() {
+        let (spec, cmt) = match &model.scaling {
+            ScalingSpec::PerCmt(map) => {
+                let cmt = *subject.obs_cmts.get(j)?;
+                (map.get(&cmt), cmt)
+            }
+            spec => (Some(spec), 0),
+        };
+        let s = match scales.get(&(key(j), cmt)) {
+            Some(&s) => s,
+            None => {
+                let s = match spec {
+                    Some(spec) => {
+                        scale_of_spec(spec, theta, eta, subject.obs_cov(j), &|sl| slot(j, sl))?
+                    }
+                    None => Some(T::from_f64(f64::NAN)),
+                };
+                scales.insert((key(j), cmt), s);
+                s
+            }
+        };
+        if let Some(s) = s {
+            *y = divide_by_scale(*y, s);
+        }
+    }
+    Some(())
 }
 
 /// One `[scaling]` entry's divisor over the tape (`None`: no division): a constant, or the
@@ -1395,7 +1411,9 @@ pub fn record_ode<T: VmNum>(
             &init_state,
             readout_leaves(model, th, et),
         )?;
-        return apply_expression_scale(model, subject, th, et, &by_slot, preds);
+        let slot =
+            |_: usize, sl: usize| by_slot.get(sl).copied().flatten().unwrap_or(T::from_f64(0.0));
+        return apply_expression_scale(model, subject, th, et, &|_| 0, &slot, preds);
     }
     if !event_walk_subject_supported(model, subject) {
         return None;
@@ -1422,14 +1440,12 @@ pub fn record_ode<T: VmNum>(
         readout_leaves(model, th, et),
         true,
     );
-    if !matches!(model.scaling, ScalingSpec::ExpressionScale { .. } | ScalingSpec::PerCmt(_)) {
-        return Some(preds);
-    }
-    // The scale is subject-static even under TV covariates (production's `apply_scaling`
-    // reads `subject.covariates`): its parameters are at the subject covariates.
-    let n_slots = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0).values.len();
-    let by_slot = taped_params(model, prog, n_slots, th, et, &subject.covariates);
-    apply_expression_scale(model, subject, th, et, &by_slot, preds)
+    // Each observation's scale at its own record's parameters (production's
+    // `obs_scale_divisors`, #3248); a subject whose records all read one set records it once.
+    let per_obs = subject.has_tv_covariates() || uses_time;
+    let key = |j: usize| if per_obs { j } else { 0 };
+    let slot = |j: usize, sl: usize| pk_at_obs[j].get(sl).copied().unwrap_or(T::from_f64(0.0));
+    apply_expression_scale(model, subject, th, et, &key, &slot, preds)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1479,7 +1495,8 @@ pub fn record_modified_release<T: VmNum>(
             crate::sens::ode_provider::apply_output_transform(model, y)
         })
         .collect();
-    apply_expression_scale(model, subject, th, et, &by_slot, preds)
+    let slot = |_: usize, sl: usize| by_slot.get(sl).copied().flatten().unwrap_or(T::from_f64(0.0));
+    apply_expression_scale(model, subject, th, et, &|_| 0, &slot, preds)
 }
 
 /// An SDE subject's EKF process-noise variances `p_obs_j` ([`crate::stats::likelihood::ekf_p_obs`]
@@ -1524,11 +1541,41 @@ pub fn record_sde_p<T: VmNum>(
     }
     let dose_f: Vec<T> =
         resolved.doses.iter().map(|d| params[f_bio_slot(ode, d.cmt_raw())]).collect();
-    // `ErrorSpec::Single` (an SDE model has no per-CMT readout): the key is unread.
-    let shape = model.error_spec.loading_shape(0, sigma.len());
-    let r_of = |_: usize, f: T| -> T {
-        let loads: Vec<(usize, T)> = shape.iter().map(|&(i, form)| (i, form.coeff_g(f))).collect();
-        let v = crate::stats::residual_error::loadings_variance_g(&loads, sigma, &[], |_| zero);
+    // The Kalman `R` of record `j` is that row's scored variance (#3126), production's
+    // `row_residual_variance`: the magnitude row (`weight =`, a `power` exponent) over the θ
+    // leaves, and `exp(2η_r)` on the η leaves. The row is θ/covariate/TIME-only, so it is
+    // evaluated once here. `block_sigma`'s ρ is not a leaf of this recording, so that
+    // combination declines (`recorder_in_scope` at the model level, and here for the per-row
+    // callers that record without asking it) and takes finite differences (#3127).
+    if !model.residual_correlations.is_empty() {
+        return None;
+    }
+    let rows: Option<Vec<Vec<T>>> = match model.ruv_magnitude.as_ref().filter(|rm| rm.is_active()) {
+        Some(rm) => Some(
+            (0..subject.observations.len())
+                .map(|j| rm.eval_subject_obs_g(&model.error_spec, subject, j, th.theta))
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        None => None,
+    };
+    let ruv = match model.residual_error_eta {
+        Some(r) => (T::from_f64(2.0) * et[r]).exp(),
+        None => T::from_f64(1.0),
+    };
+    let keys = model.error_spec.obs_keys(subject);
+    let n_shape = sigma.len();
+    let r_of = |j: usize, f: T| -> T {
+        let (loads, n) = crate::sens::focei_kernel::row_loadings_g(
+            &model.error_spec,
+            keys.get(j).copied().unwrap_or(0),
+            n_shape,
+            sigma.len(),
+            f,
+            rows.as_ref().and_then(|m| m.get(j)).map(Vec::as_slice),
+        );
+        let v =
+            crate::stats::residual_error::loadings_variance_g(&loads[..n], sigma, &[], |_| zero)
+                * ruv;
         // `ode_predictions_ekf_with_diffusion`'s guard: an unusable variance reads as 1.
         if v.br_cmp_c(BranchCmp::Gt, 0.0) && v.br_cmp_c(BranchCmp::Lt, f64::INFINITY) {
             v
@@ -1558,7 +1605,10 @@ pub fn record_analytic<T: VmNum>(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], th: &ThetaLeaves<'_, T>,
     et: &[T],
 ) -> Option<Vec<T>> {
-    if !closed_form_serves(model, subject) || closed_form_reshapes_f_window(model, subject) {
+    if !closed_form_serves(model, subject)
+        || closed_form_reshapes_f_window(model, subject)
+        || closed_form_init_reseeds_per_row(model, subject)
+    {
         return None;
     }
     let prog = crate::sens::provider::analytic_param_program(model)?;
@@ -1574,7 +1624,7 @@ pub fn record_analytic<T: VmNum>(
     );
     crate::scratch::give_opt_for::<T>(by_slot);
     let preds = preds?;
-    closed_form_finish(model, subject, theta, eta, th, et, prog, preds)
+    closed_form_finish(model, subject, theta, eta, th, et, prog, None, preds)
 }
 
 /// ODE IOV engine: the event walk fed per-occasion-group parameter sets
@@ -1632,7 +1682,7 @@ pub fn record_ode_iov<T: VmNum>(
         |g, c, t| seed(Some(g), c, t),
         |c, t| seed(None, c, t),
     )?;
-    let mut preds = integrate_tvcov_readout::<T>(
+    let preds = integrate_tvcov_readout::<T>(
         model,
         subject,
         &pk_at_dose,
@@ -1642,70 +1692,19 @@ pub fn record_ode_iov<T: VmNum>(
         readout_leaves(model, th, et),
         true,
     );
-    match &model.scaling {
-        // One scale per occasion group at the subject covariates (`predict_iov`'s
-        // `apply_scaling`), applied to that group's observations.
-        ScalingSpec::ExpressionScale { deriv: Some(sprog), .. } => {
-            let groups = match shared {
-                Some(g) => g,
-                None => static_groups()?,
-            };
-            let scales: Vec<T> = groups
-                .iter()
-                .map(|params| {
-                    let vars: Vec<T> = sprog
-                        .var_to_pk_slot()
-                        .iter()
-                        .map(|&sl| params.get(sl).copied().unwrap_or(T::from_f64(0.0)))
-                        .collect();
-                    sprog.eval_scale_g(th, &et[..n_eta], cov, &vars)
-                })
-                .collect();
-            for (j, y) in preds.iter_mut().enumerate() {
-                let s = scales[layout.group_of(*subject.occasions.get(j)?)?];
-                *y = divide_by_scale(*y, s);
-                if model.log_transform {
-                    *y = crate::sens::ode_provider::ltbs_readout(*y);
-                }
-            }
-        }
-        // One scale per (occasion group, CMT) (`predict_iov`'s `apply_scaling` over
-        // `build_obs_scale_array`), applied to that group's observation on that CMT.
-        ScalingSpec::PerCmt(map) => {
-            let groups = match shared {
-                Some(g) => g,
-                None => static_groups()?,
-            };
-            let mut scales: std::collections::HashMap<(usize, usize), Option<T>> =
-                Default::default();
-            for (j, y) in preds.iter_mut().enumerate() {
-                let g = layout.group_of(*subject.occasions.get(j)?)?;
-                let cmt = *subject.obs_cmts.get(j)?;
-                let s = match scales.get(&(g, cmt)) {
-                    Some(&s) => s,
-                    None => {
-                        let params = &groups[g];
-                        let slot = |sl: usize| params.get(sl).copied().unwrap_or(T::from_f64(0.0));
-                        let s = match map.get(&cmt) {
-                            Some(spec) => scale_of_spec(spec, th, &et[..n_eta], cov, &slot)?,
-                            None => Some(T::from_f64(f64::NAN)),
-                        };
-                        scales.insert((g, cmt), s);
-                        s
-                    }
-                };
-                if let Some(s) = s {
-                    *y = divide_by_scale(*y, s);
-                }
-                if model.log_transform {
-                    *y = crate::sens::ode_provider::ltbs_readout(*y);
-                }
-            }
-        }
-        ScalingSpec::ExpressionScale { .. } => return None,
-        _ => {}
+    if !matches!(model.scaling, ScalingSpec::ExpressionScale { .. } | ScalingSpec::PerCmt(_)) {
+        return Some(preds);
     }
-    Some(preds)
+    // Each observation's scale at its own record's parameters, which carry its occasion
+    // group's κ (`predict_iov`'s per-occasion `apply_scaling`, per observation since #3248).
+    // Without a covariate or `TIME` moving them, a group's records share one set.
+    let group: Vec<usize> = (0..preds.len())
+        .map(|j| layout.group_of(*subject.occasions.get(j)?))
+        .collect::<Option<_>>()?;
+    let per_obs = subject.has_tv_covariates() || uses_time;
+    let key = |j: usize| if per_obs { j } else { group[j] };
+    let slot = |j: usize, sl: usize| pk_at_obs[j].get(sl).copied().unwrap_or(T::from_f64(0.0));
+    apply_expression_scale(model, subject, th, &et[..n_eta], &key, &slot, preds)
 }
 
 /// A rate-defined infusion under an estimated bioavailability, which production
@@ -1714,6 +1713,17 @@ pub fn record_ode_iov<T: VmNum>(
 /// walk, whose dose resolution carries the stretched window as a moving boundary.
 pub fn closed_form_reshapes_f_window(model: &CompiledModel, subject: &Subject) -> bool {
     model.has_bioavailability() && subject.has_rate_defined_infusion()
+}
+
+/// An analytic `init(...)` re-seeded at a reset row whose `$PK` inputs can differ from the
+/// `t = 0` ones: the row carries its own covariates, or the model reads `TIME`. Production
+/// evaluates the re-seed's amount and decay at that row (#3304), which the static
+/// superposition's one snapshot cannot, so these subjects take the closed-form event walk.
+fn closed_form_init_reseeds_per_row(model: &CompiledModel, subject: &Subject) -> bool {
+    !model.analytical_init.is_empty()
+        && subject.has_resets()
+        && (!subject.reset_covariates.is_empty()
+            || crate::parser::model_parser::compiled_model_uses_time_builtin(model))
 }
 
 /// What either closed-form recorder needs from the model and subject, beyond its own
@@ -1725,62 +1735,32 @@ pub fn closed_form_serves(model: &CompiledModel, subject: &Subject) -> bool {
 }
 
 /// The closed-form output stage on the tape, as production's `apply_scaling` then
-/// `apply_log_transform`: each observation divided by its scale — none, a constant, an
-/// expression of the subject-static `t = 0` parameters, or per compartment any of those
-/// — then the LTBS log. `None` for an invalid scale or one with no compiled program.
+/// `apply_log_transform`: each observation divided by its scale (`divide_by_obs_scales`) —
+/// none, a constant, an expression, or per compartment any of those — then the LTBS log.
+/// `obs` gives each observation's key and taped parameters (the event engine's records);
+/// `None` reads the subject-static `t = 0` parameters for every observation. `None` for an
+/// invalid scale or one with no compiled program.
 #[allow(clippy::too_many_arguments)]
 pub fn closed_form_finish<T: VmNum>(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], th: &ThetaLeaves<'_, T>,
-    et: &[T], prog: &crate::parser::model_parser::IndivParamProgram, mut preds: Vec<T>,
+    et: &[T], prog: &crate::parser::model_parser::IndivParamProgram,
+    obs: Option<(&dyn Fn(usize) -> usize, &dyn Fn(usize, usize) -> T)>, mut preds: Vec<T>,
 ) -> Option<Vec<T>> {
     let n_eta = model.n_eta;
-    let mut static_slots: Option<Vec<Option<T>>> = None;
-    let mut scale_of = |spec: &ScalingSpec| -> Option<Option<T>> {
-        Some(match spec {
-            ScalingSpec::None => None,
-            ScalingSpec::ScalarScale(k) => Some(T::from_f64(*k)),
-            ScalingSpec::ExpressionScale { deriv: Some(sp), .. } => {
-                let slots = static_slots.get_or_insert_with(|| {
-                    let n = (model.pk_param_fn)(theta, &eta[..n_eta], &subject.covariates, 0.0)
-                        .values
-                        .len();
-                    taped_params(model, prog, n, th, &et[..], &subject.covariates)
-                });
-                let vars: Vec<T> = sp
-                    .var_to_pk_slot()
-                    .iter()
-                    .map(|&sl| slots.get(sl).copied().flatten().unwrap_or(T::from_f64(0.0)))
-                    .collect();
-                Some(sp.eval_scale_g(th, &et[..n_eta], &subject.covariates, &vars))
-            }
-            _ => return None,
-        })
+    let static_slots: std::cell::OnceCell<Vec<Option<T>>> = std::cell::OnceCell::new();
+    let static_slot = |_: usize, sl: usize| {
+        let slots = static_slots.get_or_init(|| {
+            let n =
+                (model.pk_param_fn)(theta, &eta[..n_eta], &subject.covariates, 0.0).values.len();
+            taped_params(model, prog, n, th, et, &subject.covariates)
+        });
+        slots.get(sl).copied().flatten().unwrap_or(T::from_f64(0.0))
     };
-    let apply = |y: &mut T, s: Option<T>| -> Option<()> {
-        if let Some(s) = s {
-            *y = divide_by_scale(*y, s);
-        }
-        Some(())
-    };
-    match &model.scaling {
-        ScalingSpec::PerCmt(map) => {
-            let scales: Vec<Option<T>> = subject
-                .obs_cmts
-                .iter()
-                .map(|c| map.get(c).map_or(Some(None), &mut scale_of))
-                .collect::<Option<_>>()?;
-            for (y, s) in preds.iter_mut().zip(scales) {
-                apply(y, s)?;
-            }
-        }
-        // One scale for every observation: applied directly, no per-observation copy
-        // (#2549 W1). The same divisions in the same order.
-        spec => {
-            let s = scale_of(spec)?;
-            for y in preds.iter_mut() {
-                apply(y, s)?;
-            }
-        }
+    let (key, slot): (&dyn Fn(usize) -> usize, &dyn Fn(usize, usize) -> T) =
+        obs.unwrap_or((&|_| 0, &static_slot));
+    // No scale: no division and no per-observation lookup (#2549 W1).
+    if !matches!(model.scaling, ScalingSpec::None) {
+        divide_by_obs_scales(model, subject, th, &et[..n_eta], key, slot, &mut preds)?;
     }
     if model.log_transform {
         preds.iter_mut().for_each(|y| *y = crate::pk::ltbs_log_g(*y));
@@ -1794,7 +1774,7 @@ pub fn closed_form_finish<T: VmNum>(
 /// `fill_iov_record_params` build them. Serves time-varying covariates, `TIME`, oral
 /// infusion and closed-form IOV, with analytic `init(...)` impulses, a Form C readout
 /// (at each observation's own parameters, as production evaluates it under IOV too) and
-/// output scaling (per occasion group under IOV).
+/// output scaling (per observation, under its occasion's κ under IOV, #3248).
 pub fn record_analytic_events<T: VmNum>(
     model: &CompiledModel, subject: &Subject,
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], eta: &[f64],
@@ -1947,31 +1927,30 @@ pub fn record_analytic_events<T: VmNum>(
         &at_pk_only,
         &slot_dual,
     )?;
-    // Analytic `init(...)` impulses before scaling: the amount at the subject-static `t = 0`
-    // parameters (BSV η only under IOV, as `predict_iov`); the decay at those parameters,
-    // or under IOV at each observation's own occasion parameters.
+    // Analytic `init(...)` impulses before scaling, each at its lay-down record's inputs (the
+    // first record's `t = 0` snapshot or the reset row's, #3304): the amount with BSV η only
+    // under IOV (κ = 0, as `predict_iov`), the decay at the same inputs, under IOV with each
+    // observation's occasion κ.
     if !model.analytical_init.is_empty() {
-        let n_slots =
-            (model.pk_param_fn)(theta, &eta[..n_eta], &subject.covariates, 0.0).values.len();
-        let pk0 = (model.pk_param_fn)(theta, &eta[..n_eta], &subject.covariates, 0.0);
-        let mut e0: Vec<T> = et[..n_eta].to_vec();
-        e0.extend(std::iter::repeat_n(T::from_f64(0.0), if iov { model.n_kappa } else { 0 }));
-        let amount: Vec<T> = taped_params(model, prog, n_slots, th, &e0, &subject.covariates)
-            .iter()
-            .zip(&pk0.values)
-            .map(|(d, &v)| d.unwrap_or(T::from_f64(v)))
-            .collect();
-        let decay: Option<Vec<Vec<T>>> =
-            iov.then(|| obs.iter().map(|&s| snaps[s].1.clone()).collect());
-        pv::add_closed_form_init_g(
-            model,
-            subject,
-            th,
-            &et[..n_eta],
-            &amount,
-            decay.as_deref(),
-            &mut preds,
-        )?;
+        let t_first = crate::ode::predictions::subject_integration_start(subject);
+        let amount = |row: Option<usize>| {
+            let (cov, time) = pv::init_origin_inputs(subject, t_first, row);
+            Some(at(u32::MAX, cov, time).1)
+        };
+        // Once per (origin, occasion): observations sharing both share one recording.
+        let memo: std::cell::RefCell<std::collections::HashMap<(Option<usize>, u32), Vec<T>>> =
+            Default::default();
+        let decay = |row: Option<usize>, j: usize| {
+            let occ = crate::pk::obs_row_occasion(subject, j).unwrap_or(u32::MAX);
+            let mut memo = memo.borrow_mut();
+            let p = memo.entry((row, occ)).or_insert_with(|| {
+                let (cov, time) = pv::init_origin_inputs(subject, t_first, row);
+                at(occ, cov, time).1
+            });
+            Some(p.clone())
+        };
+        let decay: Option<&dyn Fn(Option<usize>, usize) -> Option<Vec<T>>> = iov.then_some(&decay);
+        pv::add_closed_form_init_g(model, subject, th, &et[..n_eta], &amount, decay, &mut preds)?;
     }
     // The Form C readout, after the init impulses (production's order): at each observation's
     // own parameters, beside the depot amount at the occasion's subject-static `t = 0` snapshot
@@ -2004,37 +1983,12 @@ pub fn record_analytic_events<T: VmNum>(
             readout_leaves(model, th, et),
         )?;
     }
-    // Scaling then LTBS: per occasion group for an IOV expression scale, else the shared
-    // closed-form output stage.
-    if iov && matches!(model.scaling, ScalingSpec::ExpressionScale { .. }) {
-        // One scale per occasion group (`predict_iov`'s per-occasion `apply_scaling`): that
-        // group's parameters at the subject covariates and `t = 0`.
-        let ScalingSpec::ExpressionScale { deriv: Some(sprog), .. } = &model.scaling else {
-            return None;
-        };
-        let l = layout?;
-        let group_scale = |occ: u32| -> T {
-            let (_, params) = at(occ, &subject.covariates, 0.0);
-            let vars: Vec<T> = sprog
-                .var_to_pk_slot()
-                .iter()
-                .map(|&sl| params.get(sl).copied().unwrap_or(T::from_f64(0.0)))
-                .collect();
-            sprog.eval_scale_g(th, &et[..n_eta], &subject.covariates, &vars)
-        };
-        let mut cache: std::collections::HashMap<Option<usize>, T> =
-            std::collections::HashMap::new();
-        for (j, y) in preds.iter_mut().enumerate() {
-            let occ = subject.occasions.get(j).copied().unwrap_or(u32::MAX);
-            let s = *cache.entry(l.group_of(occ)).or_insert_with(|| group_scale(occ));
-            *y = divide_by_scale(*y, s);
-        }
-        if model.log_transform {
-            preds.iter_mut().for_each(|y| *y = crate::pk::ltbs_log_g(*y));
-        }
-        return Some(preds);
-    }
-    closed_form_finish(model, subject, theta, eta, th, et, prog, preds)
+    // Scaling then LTBS, each observation at its own record's parameters (its occasion's
+    // `[η, κ_g]` under IOV): production's per-observation `obs_scale_divisors` (#3248).
+    // An unlabelled observation reads κ = 0, as in `predict_iov` (`obs_row_occasion`, #3271).
+    let key = |j: usize| obs[j];
+    let slot = |j: usize, sl: usize| snaps[obs[j]].1.get(sl).copied().unwrap_or(T::from_f64(0.0));
+    closed_form_finish(model, subject, theta, eta, th, et, prog, Some((&key, &slot)), preds)
 }
 
 /// Compartment-free engine (`$PRED`-equivalent): the readout program over the
@@ -2162,7 +2116,8 @@ pub fn record_cells<T: VmNum>(
         // infusion, the `t = 0` static superposition otherwise.
         (false, false)
             if crate::sens::provider::subject_routes_to_event_walk(model, subject)
-                || closed_form_reshapes_f_window(model, subject) =>
+                || closed_form_reshapes_f_window(model, subject)
+                || closed_form_init_reseeds_per_row(model, subject) =>
         {
             record_analytic_events(model, subject, None, theta, eta, th, et)
         }
@@ -2800,8 +2755,8 @@ pub fn resolve<'m, 'l>(
     layout: Option<&'l crate::stats::stacked_layout::StackedLayout>,
 ) -> Option<(&'m CompiledModel, usize, Vec<f64>, Option<crate::stats::stacked_layout::LayRef<'l>>)>
 {
+    let eff = engine_at(model, subject, theta, eta);
     let (eff, w, e, lay) = if model.n_kappa > 0 {
-        let eff = crate::pk::effective_model_for_eval_iov(model, subject, theta, eta);
         // The caller's layout is the subject's under any route: an ODE twin has the
         // model's `n_eta` / `n_kappa` and, being parsed from the emitted source, its levels.
         let lay = match layout {
@@ -2820,9 +2775,23 @@ pub fn resolve<'m, 'l>(
         }
         let mut e = crate::scratch::take_with_capacity(eta.len());
         e.extend_from_slice(eta);
-        (crate::pk::effective_model_for_eval(model, subject, theta, eta), model.n_eta, e, None)
+        (eff, model.n_eta, e, None)
     };
     Some((eff, w, e, lay))
+}
+
+/// The engine the predictor evaluates `subject` on at `(theta, eta)` (`eta` stacked under
+/// IOV): an IG closed-form absorption model may route to its ODE twin near its flip-flop switch.
+/// [`resolve`] and every polish attempt of [`adjoint_gradient`] ask it at their own point, so
+/// a derivative is recorded on the engine its point routes to (#3234).
+fn engine_at<'m>(
+    model: &'m CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+) -> &'m CompiledModel {
+    if model.n_kappa > 0 {
+        crate::pk::effective_model_for_eval_iov(model, subject, theta, eta)
+    } else {
+        crate::pk::effective_model_for_eval(model, subject, theta, eta)
+    }
 }
 
 /// The number of random effects a recording of `subject` is over: `n_eta`, the stacked
@@ -3281,11 +3250,14 @@ pub fn ode_hazard_walk_in_scope(model: &CompiledModel, subject: &Subject) -> boo
         && (static_hazard_walk(model, subject) || event_walk_subject_supported(model, subject))
 }
 
-/// Whether the hazard solve takes the static walk: no steady state and the static walk's
+/// Whether the hazard solve takes the static walk: no steady state, one `$PK` snapshot for
+/// every record (the static walk has no per-record disposition, #1920) and the static walk's
 /// scope. Anything else takes the event-driven walk.
 #[cfg(feature = "survival")]
 pub fn static_hazard_walk(model: &CompiledModel, subject: &Subject) -> bool {
-    !subject.has_ss_doses() && static_walk_subject_supported(model, subject)
+    !subject.has_ss_doses()
+        && !crate::pk::subject_needs_per_event_pk(model, subject)
+        && static_walk_subject_supported(model, subject)
 }
 
 /// `H(t) = u[chz_state]` and `h(t) = u̇[chz_state]` at `times` from a solve saved there
@@ -3311,7 +3283,7 @@ pub fn cumhaz_hazard_from_states<T: VmNum>(
         super::eval_rhs_anchored::<T>(
             program,
             st,
-            &solved.params,
+            solved.params_at(t),
             T::from_f64(t),
             solved.first_dose_time,
             tad_anchor_g(&subject.doses, &solved.dose_lags, t),
@@ -3369,25 +3341,40 @@ pub fn tad_anchor_g<T: VmNum>(doses: &[crate::types::DoseEvent], lags: &[T], t: 
     })
 }
 
-/// [`ode_states_at_g`]'s result: the ODE state at each requested time, with the parameter
-/// vector (the disposition) and first-dose time the solve ran under, and each dose's lag
-/// (empty without one).
+/// [`ode_states_at_g`]'s result: the ODE state at each requested time, with the disposition
+/// and first-dose time the solve ran under, and each dose's lag (empty without one).
 #[cfg(feature = "survival")]
 pub struct DualStates<T> {
-    pub states: Vec<Vec<T>>,
-    pub params: Vec<T>,
-    pub first_dose_time: f64,
-    pub dose_lags: Vec<T>,
+    pub(crate) states: Vec<Vec<T>>,
+    /// The one disposition, or, with `records`, the `TIME = 0` snapshot nothing reads.
+    params: Vec<T>,
+    /// The per-record dispositions (#1920), when the subject's records differ.
+    records: Option<crate::dosing::GoverningRecords<Vec<T>>>,
+    pub(crate) first_dose_time: f64,
+    pub(crate) dose_lags: Vec<T>,
+}
+
+#[cfg(feature = "survival")]
+impl<T> DualStates<T> {
+    /// The disposition the interval ending at `t` ran under.
+    fn params_at(&self, t: f64) -> &[T] {
+        self.records.as_ref().map_or(&self.params[..], |r| &r.at(t)[..])
+    }
 }
 
 /// The subject's ODE state at `times` (sorted, non-decreasing) on any VM number type — what a
 /// state-driven endpoint (an ODE-accumulated hazard, a drug-driven CTMM intensity) reads —
-/// solved as production's single-pass hazard solve (`survival::ode_cumhaz_hazard`) solves it:
-/// one disposition snapshot, `$PK` at `TIME = 0` (#610), with every dose quantity (kernel, lag,
-/// `F`, modeled `D`/`R`, the steady-state run-in) read at its own dose record (#1575). The
-/// static dual walk (`integrate_g`) serves the subjects in its scope, where the two readings
-/// coincide; the event-driven walk (`integrate_tvcov_g`, every segment on the disposition)
-/// every other. `None` outside both, or on a non-finite state.
+/// solved as production's state pass (`survival::EndpointStatePk`) solves it: every dose
+/// quantity (kernel, lag, `F`, modeled `D`/`R`, the steady-state run-in) read at its own dose
+/// record (#1575), and the disposition and `init()` per record (#1920), or at the one
+/// `TIME = 0` snapshot for a subject whose records share it.
+///
+/// The static dual walk (`integrate_g`) serves the one-snapshot subjects in its scope; the
+/// event-driven walk (`integrate_tvcov_g`) every other. A per-record subject's save times are
+/// merged with its record times, each taking the snapshot of the record governing it
+/// (`dosing::GoverningRecords`): the walk reads every save time as a record, so a save time
+/// that is not one then subdivides its record's interval, as a non-record break does. `None`
+/// outside both walks, or on a non-finite state.
 #[cfg(feature = "survival")]
 pub fn ode_states_at_g<T: VmNum>(
     model: &CompiledModel, subject: &Subject, theta: &[T], eta: &[T], times: &[f64],
@@ -3418,6 +3405,8 @@ pub fn ode_states_at_g<T: VmNum>(
     let init =
         super::init_seed::<T>(ode, &params).unwrap_or_else(|| vec![T::from_f64(0.0); ode.n_states]);
     let first_dose_time = subject.doses.iter().map(|d| d.time).fold(f64::INFINITY, f64::min);
+    let per_record = crate::pk::subject_needs_per_event_pk(model, subject);
+    let mut records = None;
     let (states, dose_lags) = if static_hazard_walk(model, subject) {
         if params[crate::types::PK_IDX_LAGTIME]
             .abs()
@@ -3446,7 +3435,7 @@ pub fn ode_states_at_g<T: VmNum>(
         (states, Vec::new())
     } else {
         let uses_time = crate::parser::model_parser::compiled_model_uses_time_builtin(model);
-        let (pk_at_dose, ..) =
+        let (pk_at_dose, pk_at_obs, pk_at_pk_only, pk_at_reset) =
             seed_tvcov_snapshots::<T>(model, subject, uses_time, |cov, time| {
                 let _time_guard =
                     crate::parser::model_parser::ModelTimeGuard::enter_if(uses_time, time);
@@ -3472,25 +3461,62 @@ pub fn ode_states_at_g<T: VmNum>(
             .zip(&pk_at_dose)
             .map(|(d, p)| p[super::f_bio_slot(ode, d.cmt_raw())])
             .collect();
-        let same = |n: usize| vec![params.clone(); n];
-        let states = integrate_tvcov_g::<T>(
-            program,
-            ode,
-            ode.n_states,
-            subject,
-            times,
-            &pk_at_dose,
-            &same(times.len()),
-            &same(subject.pk_only_times.len()),
-            &same(subject.reset_times.len()),
-            &f_bio,
-            &init,
-            first_dose_time,
-            &lag_slot,
-            &modeled_slot,
-            &ode.effective_solver_opts(),
-            Some(&params),
-        );
+        let walk = |obs_times: &[f64],
+                    pk_at_obs: &[Vec<T>],
+                    pk_at_pk_only: &[Vec<T>],
+                    pk_at_reset: &[Vec<T>],
+                    init: &[T],
+                    disposition: Option<&[T]>| {
+            integrate_tvcov_g::<T>(
+                program,
+                ode,
+                ode.n_states,
+                subject,
+                obs_times,
+                &pk_at_dose,
+                pk_at_obs,
+                pk_at_pk_only,
+                pk_at_reset,
+                &f_bio,
+                init,
+                first_dose_time,
+                &lag_slot,
+                &modeled_slot,
+                &ode.effective_solver_opts(),
+                disposition,
+                &[],
+            )
+        };
+        let states = if per_record {
+            use crate::dosing::FirstRecord;
+            let at = |r: FirstRecord| match r {
+                FirstRecord::Dose(k) => &pk_at_dose[k],
+                FirstRecord::PkOnly(m) => &pk_at_pk_only[m],
+                FirstRecord::Obs(j) => &pk_at_obs[j],
+            };
+            let first =
+                crate::dosing::first_record(subject, subject.doses.len()).map_or(&params, at);
+            let init = super::init_seed::<T>(ode, first)
+                .unwrap_or_else(|| vec![T::from_f64(0.0); ode.n_states]);
+            let recs = crate::dosing::GoverningRecords::new(subject, |r| at(r).clone())?;
+            let mut merged: Vec<f64> = times.iter().chain(recs.times()).copied().collect();
+            crate::survival::sort_dedup(&mut merged);
+            let merged_pk: Vec<Vec<T>> = merged.iter().map(|&t| recs.at(t).clone()).collect();
+            let all = walk(&merged, &merged_pk, &pk_at_pk_only, &pk_at_reset, &init, None);
+            records = Some(recs);
+            let at = |t: f64| merged.binary_search_by(|x| x.total_cmp(&t)).ok();
+            times.iter().map(|&t| at(t).and_then(|i| all.get(i).cloned())).collect::<Option<_>>()?
+        } else {
+            let same = |n: usize| vec![params.clone(); n];
+            walk(
+                times,
+                &same(times.len()),
+                &same(subject.pk_only_times.len()),
+                &same(subject.reset_times.len()),
+                &init,
+                Some(&params),
+            )
+        };
         let lags = lag_slot.iter().zip(&pk_at_dose).map(|(&s, p)| p[s]).collect();
         (states, lags)
     };
@@ -3498,7 +3524,7 @@ pub fn ode_states_at_g<T: VmNum>(
     // at or before each segment, so a hazard reading it before the first dose integrates a
     // `NaN` the value path (anchored at the first arrival) does not.
     (states.len() == times.len() && states.iter().flatten().all(|v| v.br_abs_lt(f64::INFINITY)))
-        .then_some(DualStates { states, params, first_dose_time, dose_lags })
+        .then_some(DualStates { states, params, records, first_dose_time, dose_lags })
 }
 
 /// The fixed-η data objective `½·data_l` — `−log p(y | f(θ, η))` up to its constant, the
@@ -4377,7 +4403,7 @@ pub fn run(
     // production's objective takes the conditional variance, but the EBE is still the
     // frozen-variance inner objective's stationary point (#1722), so `∇_η l` reads this
     // point either way.
-    let planned_pop = if n_obs > 0 && !interaction && model.error_spec.has_f_dependent_variance() {
+    let planned_pop = if n_obs > 0 && !interaction && model.has_f_dependent_variance() {
         let zeros = vec![0.0; n];
         let f64l = crate::sens::num::vm::Layout::F64;
         Some(plan_forward(pop_model, subject, lay, theta, &zeros, f64l)?)

@@ -591,8 +591,16 @@ fn classify_warning_every_covariance_step_failure_is_covariance_failed() {
                 .into(),
             "",
         ),
-        // covariance.rs `S_SINGULAR_MSG`.
-        (crate::estimation::covariance::S_SINGULAR_MSG.into(), ""),
+        // covariance.rs `s_singular_msg`.
+        (
+            crate::estimation::covariance::s_singular_msg(
+                &nalgebra::DMatrix::zeros(1, 1),
+                &[crate::estimation::covariance::CoordUnits::IdentityTheta],
+                &["TVCL".into()],
+                12,
+            ),
+            "",
+        ),
         // covariance.rs quadrature score.
         (
             "Covariance step failed: could not obtain a converged, finite quadrature score \
@@ -1017,16 +1025,18 @@ fn classify_warning_flip_flop_beats_optimizer_health() {
     // also contains "degenerating", which the generic optimizer-health branch keys
     // on ("degenerate"), so the flip-flop branch must precede it to type these
     // `flip_flop`. These are representative proxies of the real emitters
-    // (src/api.rs ~2596 and ~6613); the drift-proof end-to-end check on the actual
-    // emitted string lives in `flip_flop_ebe_warning_fires_for_twinless_transit_crosser`.
+    // (`W_IG_FLIP_FLOP` in `api/validation.rs` and `absorption_flip_flop_ebe_warning` in
+    // `api/postfit.rs`; transit has none since #3258); the drift-proof end-to-end check on the
+    // actual emitted string lives in
+    // `flip_flop_ebe_warning_fires_for_a_twinless_crosser_and_never_for_transit`.
     for msg in [
-        "one_cpt_transit disposition rate (0.5000) ≥ transit rate KTR = (n+1)/mtt \
+        "one_cpt_ig disposition rate (0.5000) ≥ IG abscissa 1/(2·MAT·CV²) \
              (0.2000) at typical values (subject 3): the flip-flop regime, outside the \
              analytic absorption closed form's convergence domain. ferx automatically \
-             evaluates the equivalent ODE transit model for such parameters.",
-        "one_cpt_transit subject(s) [3] enter the analytic absorption closed form's \
-             clamp region — the flip-flop regime (disposition rate ≥ transit rate KTR = \
-             (n+1)/mtt), or (for a 2-cpt model) coincident disposition eigenvalues — at \
+             evaluates the equivalent ODE igd model for such parameters.",
+        "one_cpt_ig subject(s) [3] enter the analytic absorption closed form's \
+             clamp region — the flip-flop regime (disposition rate ≥ IG abscissa \
+             1/(2·MAT·CV²)), or (for a 2-cpt model) coincident disposition eigenvalues — at \
              their fitted empirical-Bayes estimates, silently degenerating those \
              subjects' likelihood contributions.",
     ] {
@@ -1201,6 +1211,7 @@ fn warning_code_tokens_are_stable() {
         (UncertaintyDrawsSkipped, "uncertainty_draws_skipped"),
         (DegenerateClearanceOrVolume, "degenerate_clearance_or_volume"),
         (OdeRhsRoute, "ode_rhs_route"),
+        (LowerOptimumProbe, "lower_optimum_probe"),
     ];
     // The list is hand-maintained, and had silently fallen four variants behind
     // when `StalledAtInit` was added (#997) — `FlipFlop`, `AbsorptionTwinDeclined`,
@@ -1252,11 +1263,12 @@ fn warning_code_tokens_are_stable() {
             UncertaintyDrawsSkipped => 37,
             DegenerateClearanceOrVolume => 38,
             OdeRhsRoute => 39,
+            LowerOptimumProbe => 40,
         }
     }
     assert_eq!(
         expected.len(),
-        40,
+        41,
         "every arm of `_every_variant_is_listed_above` needs a row in `expected`"
     );
     for (i, (code, _)) in expected.iter().enumerate() {
@@ -1456,6 +1468,32 @@ fn classify_warning_roundtrips_every_engine_message() {
         ),
         (
             "block omega: ETA_CL x ETA_V have mixed lognormal / additive parameterisations",
+            Warning,
+            "omega_structure",
+        ),
+        (
+            "omega_param_corr: ETA_V × ETA_CL are not both log-normal \
+             (ETA_V is log_normal, ETA_CL is custom); falling back to eta-level correlation",
+            Warning,
+            "omega_structure",
+        ),
+        (
+            "omega_param_corr: ETA_V × ETA_CL: ETA_V enters with both signs (+η and −η); \
+             falling back to eta-level correlation",
+            Warning,
+            "omega_structure",
+        ),
+        (
+            "omega_iov_param_corr: K_V × K_CL: K_V and K_CL enter with both signs \
+             (+η and −η); falling back to eta-level correlation",
+            Warning,
+            "omega_structure",
+        ),
+        (
+            "omega_param_corr: ETA_V × ETA_CL: ETA_V has no single parameter sign on the data \
+             (the factor besides exp(η) differs in sign between parameters, subjects, records \
+             or mixture classes, or a parameter is not evaluated); falling back to eta-level \
+             correlation",
             Warning,
             "omega_structure",
         ),
@@ -4185,11 +4223,12 @@ fn multi_start_notes_classify_info_whatever_error_text_they_carry() {
 
 /// #2799: `FitOptions::evaluation_only_run`, the source of `FitResult::evaluation_only`. Every
 /// stage must be an evaluator: `maxiter = 0` on a method that reads it as `MAXEVAL=0` (FOCE,
-/// FOCEI, Laplace, pure GN), or a standalone `imp_eval_only` / `agq_eval_only`. SAEM, IMP,
-/// IMPMAP, Bayes, VI and the GN hybrid (fixed 100-eval polish) search regardless, so
-/// `maxiter = 0` on them is not evaluation-only; one estimating stage in a chain makes the run
-/// estimate. Mutation: widen the method list to any method → the SAEM/VI/hybrid rows; drop the
-/// `eval_only_methods` arm → the IMP/AGQ rows.
+/// FOCEI, Laplace, pure GN, and the GN hybrid, whose polish is skipped there, #3261), or a
+/// standalone `imp_eval_only` / `agq_eval_only`. SAEM, IMP, IMPMAP, Bayes and VI search
+/// regardless, so `maxiter = 0` on them is not evaluation-only; one estimating stage in a chain
+/// makes the run estimate. Mutation: widen the method list to any method → the SAEM/VI rows;
+/// drop `FoceGnHybrid` from it → the two hybrid rows; drop the `eval_only_methods` arm → the
+/// IMP/AGQ rows.
 #[test]
 fn evaluation_only_run_reads_each_estimators_own_meaning_of_maxiter_zero() {
     use EstimationMethod::*;
@@ -4208,7 +4247,8 @@ fn evaluation_only_run_reads_each_estimators_own_meaning_of_maxiter_zero() {
         ("laplace maxiter 0", opts(&[Laplace], 0, false, false), true),
         ("pure gn maxiter 0", opts(&[FoceGn], 0, false, false), true),
         ("focei maxiter 500", opts(&[FoceI], 500, false, false), false),
-        ("gn hybrid maxiter 0", opts(&[FoceGnHybrid], 0, false, false), false),
+        ("gn hybrid maxiter 0", opts(&[FoceGnHybrid], 0, false, false), true),
+        ("gn hybrid then focei, maxiter 0", opts(&[FoceGnHybrid, FoceI], 0, false, false), true),
         ("saem maxiter 0", opts(&[Saem], 0, false, false), false),
         ("imp maxiter 0", opts(&[Imp], 0, false, false), false),
         ("impmap maxiter 0", opts(&[Impmap], 0, false, false), false),
@@ -4223,4 +4263,46 @@ fn evaluation_only_run_reads_each_estimators_own_meaning_of_maxiter_zero() {
     for (name, o, want) in rows {
         assert_eq!(o.evaluation_only_run(), want, "{name}");
     }
+}
+
+/// #2081: a reset is effective when a record precedes it. Read through the reader, which
+/// shifts a reset that is not the first record past every record before it, so a dose at
+/// the reset's own time that comes first in the file still makes it effective.
+#[test]
+fn a_reset_is_effective_only_after_a_record() {
+    let csv = "ID,TIME,DV,EVID,AMT,CMT,MDV\n\
+               1,0,.,4,100,1,1\n1,1,5,0,.,1,0\n\
+               2,0,.,3,.,1,1\n2,2,.,1,100,1,1\n2,3,5,0,.,1,0\n\
+               3,0,.,1,100,1,1\n3,0,.,4,100,1,1\n3,1,5,0,.,1,0\n\
+               4,0,.,1,100,1,1\n4,1,5,0,.,1,0\n4,5,.,3,.,1,1\n4,6,5,0,.,1,0\n\
+               5,0,.,1,100,1,1\n5,1,5,0,.,1,0\n\
+               6,0,4,0,.,1,0\n6,1,.,3,.,1,1\n6,2,.,1,100,1,1\n6,3,5,0,.,1,0\n\
+               7,0,.,2,.,1,1\n7,1,.,3,.,1,1\n7,2,.,1,100,1,1\n7,3,5,0,.,1,0\n\
+               8,0,.,0,.,1,0\n8,1,.,3,.,1,1\n8,2,.,1,100,1,1\n8,3,5,0,.,1,0\n";
+    let path = std::env::temp_dir().join(format!("ferx_2081_{}.csv", std::process::id()));
+    std::fs::write(&path, csv).unwrap();
+    let pop = crate::read_nonmem_csv(&path, None, None).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let got: Vec<(bool, bool)> =
+        pop.subjects.iter().map(|s| (s.has_resets(), s.has_effective_resets())).collect();
+    // The first-record EVID=4, an EVID=3 ahead of the first dose, a dose then EVID=4 at the
+    // same time, a reset after a dose, no reset; a reset after an observation and after an
+    // `EVID=2` row, with no dose before it; one after a missing-DV row, which the reader
+    // keeps as the `MDV=1` record it stands for (#2368), so the reset follows a record.
+    let (inert, live) = ((true, false), (true, true));
+    assert_eq!(got, [inert, inert, live, live, (false, false), live, live, live]);
+    // A subject with endpoint records counts any reset as effective, the conservative side.
+    let bare = Subject { reset_times: vec![0.0], ..Subject::default() };
+    let endpoint = Subject {
+        obs_records: vec![crate::types::ObsRecord::Count {
+            time: 5.0,
+            raw_time: 5.0,
+            count: 1,
+            cmt: 1,
+        }],
+        ..bare.clone()
+    };
+    assert!(!bare.has_effective_resets() && endpoint.has_effective_resets());
+    // ... but only with a reset: endpoint records alone are not one.
+    assert!(!Subject { reset_times: Vec::new(), ..endpoint }.has_effective_resets());
 }

@@ -1,3 +1,4 @@
+pub mod cif;
 pub mod convergence {
     #[allow(unused_imports)]
     pub(crate) use ferx_model::stats::convergence::*;

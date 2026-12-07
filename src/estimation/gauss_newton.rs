@@ -82,6 +82,52 @@ pub(crate) const GN_DEGENERATE_COLLAPSE_WARNING: &str =
 pub(crate) const GN_BUDGET_WARNING: &str =
     "Gauss-Newton: max iterations reached without convergence";
 
+/// The warning `method = gn` carries when the population has fewer subjects than free
+/// parameters (#2438): the BHHH information `Σᵢ gᵢgᵢᵀ` is one rank-one term per subject, so
+/// it is singular by construction, and the trust-region steps it models can stall along the
+/// directions it does not see (`pktte_joint`: 6 subjects, 7 free parameters, every step
+/// after iteration 5 rejected). `gn_hybrid` finishes with an L-BFGS polish that needs no BHHH.
+/// Owed only to plain `gn` (not `gn_hybrid`) that ends unconverged with fewer subjects than
+/// free parameters, else `None`; `fit` drops it from a GN stage a later stage re-optimises
+/// ([`is_gn_rank_deficient_warning`], `postfit::keep_gn_zero_eta_warning`).
+///
+/// Two more states owe nothing, because the message would name the wrong cause:
+/// - `stepped = false`: the loop took no step — `outer_maxiter = 0` is an evaluation (#2799),
+///   or the user cancelled — so nothing stalled.
+/// - `penalised = true`: parameter priors or the covariate-NN penalty add their curvature to
+///   the BHHH system (`assemble` in `run_foce_gn`), so the matrix GN steps on is no longer
+///   bounded by one rank per subject.
+pub(crate) fn gn_rank_deficient_warning(
+    converged: bool, stepped: bool, penalised: bool, n_subjects: usize, n_free: usize,
+    method: EstimationMethod,
+) -> Option<String> {
+    if converged
+        || !stepped
+        || penalised
+        || n_subjects >= n_free
+        || method == EstimationMethod::FoceGnHybrid
+    {
+        return None;
+    }
+    let subjects = if n_subjects == 1 { "subject" } else { "subjects" };
+    Some(format!(
+        "{GN_RANK_DEFICIENT_HEAD}{n_subjects} {subjects} for {n_free}{GN_RANK_DEFICIENT_MID}\
+         {n_subjects} and is singular; its steps can stall short of the optimum. Use method = \
+         gn_hybrid, or a different optimizer."
+    ))
+}
+
+/// The opening of [`gn_rank_deficient_warning`].
+const GN_RANK_DEFICIENT_HEAD: &str = "Gauss-Newton (BHHH): ";
+/// The fixed middle of [`gn_rank_deficient_warning`], between the two counts.
+const GN_RANK_DEFICIENT_MID: &str = " free parameters, so the BHHH information has rank at most ";
+
+/// Whether `warning` is [`gn_rank_deficient_warning`]'s, by its fixed head **and** middle, so
+/// another `Gauss-Newton (BHHH): …` warning is not mistaken for it.
+pub(crate) fn is_gn_rank_deficient_warning(warning: &str) -> bool {
+    warning.starts_with(GN_RANK_DEFICIENT_HEAD) && warning.contains(GN_RANK_DEFICIENT_MID)
+}
+
 /// Whether an accepted step ends the GN loop as converged on the small-change rule:
 /// the OFV moved by less than `1e-6` relative, from iteration 4 on, **and** the radius the
 /// step was solved under had not collapsed (`radius ≥ GN_COLLAPSED_RADIUS`, #2738). Below
@@ -204,7 +250,7 @@ pub fn run_foce_gn(
 
     if verbose {
         eprintln!("Starting FOCE Gauss-Newton estimation...");
-        eprintln!("  {} subjects, {} observations", n_subj, population.n_obs());
+        eprintln!("  {} subjects, {} observations", n_subj, population.n_scored_records());
         eprintln!("  {} packed parameters, initial trust radius={:.4}", n_packed, trust_radius);
     }
 
@@ -254,12 +300,15 @@ pub fn run_foce_gn(
     // radius (#2738): convergence is then decided at the next point from the BHHH Newton
     // decrement over that point's rows (`gn_collapsed_stop_converged`).
     let mut small_change_at_collapse = false;
+    // The user cancelled: the run was cut short, not stalled (#2438's rank warning).
+    let mut cancelled = false;
     for iter in 1..=maxiter {
         if crate::cancel::is_cancelled(&options.cancel) {
             if verbose {
                 eprintln!("  GN iter {:>3}: cancelled by user", iter);
             }
             warnings.push("cancelled by user".to_string());
+            cancelled = true;
             exited_early = true;
             break;
         }
@@ -520,14 +569,7 @@ pub fn run_foce_gn(
         let ofv_try =
             ofv_try_clean + nn_reg.penalty_value(&params_try.theta) + priors.penalty(&x_try);
 
-        // TR ratio: actual OFV decrease vs quadratic model decrease.
-        // rho < 0 or non-finite OFV → reject.
-        // A clamped step the model no longer predicts to descend is rejected too.
-        let rho = if ofv_try.is_finite() && pred_taken > 0.0 {
-            (ofv - ofv_try) / pred_taken
-        } else {
-            -1.0
-        };
+        let rho = tr_ratio(ofv, ofv_try, pred_taken);
 
         let radius_before = trust_radius;
         let (new_radius, accepted) = update_trust_radius(rho, trust_radius, delta_max);
@@ -673,9 +715,11 @@ pub fn run_foce_gn(
         // predicts a badly wrong answer — there is no inner EBE loop to absorb
         // a poor start, so the BHHH step can collapse orders of magnitude above
         // the optimum (8940 OFV units off on the `one_cpt_iv_pooled` anchor).
-        // `gn_hybrid` is exempt: its FOCEI polish re-optimises from here and
-        // recovers the optimum. A hand-written `method = [gn, focei]` chain
-        // earns the same exemption, but this function cannot see it — `api::fit`
+        // `gn_hybrid` is exempt: at `maxiter ≥ 1` its FOCEI polish re-optimises
+        // from here and recovers the optimum. At `maxiter = 0` there is no polish
+        // (#3261) and the run is an evaluation, unconverged by request, so the
+        // exemption still holds; pure `gn` warns there (not measured). A
+        // hand-written `method = [gn, focei]` chain earns the same exemption, but this function cannot see it — `api::fit`
         // blanks `stage_opts.methods` per stage — so that case is suppressed by
         // name in `fit_inner` via [`GN_ZERO_ETA_NONCONVERGENCE_WARNING`].
         // `ferx check` flags the same combination up front as
@@ -684,6 +728,17 @@ pub fn run_foce_gn(
             warnings.push(GN_ZERO_ETA_NONCONVERGENCE_WARNING.to_string());
         }
     }
+    // #2438: with fewer subjects than free parameters the BHHH is singular, the likely reason
+    // the loop stalled.
+    let n_free = fixed_mask.iter().filter(|&&f| !f).count();
+    warnings.extend(gn_rank_deficient_warning(
+        converged,
+        maxiter > 0 && !cancelled,
+        priors.is_active() || nn_reg.is_active(),
+        n_subj,
+        n_free,
+        options.method,
+    ));
 
     // Recompute gradient at the final accepted x so the stored value is always
     // at the converged point (mid-loop capture would be off by one step).
@@ -707,7 +762,10 @@ pub fn run_foce_gn(
     // Penalized: this is what the FOCEI polish below is ranked against.
     let gn_ofv = ofv;
     let gn_ofv_clean = ofv_clean;
-    let do_polish = matches!(options.method, EstimationMethod::FoceGnHybrid);
+    // At `outer_maxiter = 0` the hybrid is an evaluation, exactly like pure GN: the
+    // polish must not search (#3261).
+    let do_polish = matches!(options.method, EstimationMethod::FoceGnHybrid)
+        && crate::estimation::outer_optimizer::runs_outer_optimizer(options);
 
     // ---- Optional hybrid: polish with FOCEI from GN result ----
     if do_polish && verbose {
@@ -976,10 +1034,14 @@ pub fn run_foce_gn(
 /// runs instead (`kept_gn_check`, [`gn_ebe_check`] in production, #2097) — only then,
 /// since it costs a cold inner pass.
 ///
-/// A separate function because the rejected side cannot be pinned through
-/// `run_foce_gn`: the polish starts at the GN endpoint and keeps its best point,
-/// so it is rejected only on an exact tie, and no fixture ties on every
-/// platform — the one tried did on macOS and lost by 3.5e-4 OFV on Linux CI.
+/// A polish is rejected whenever its penalized objective is not below the GN result:
+/// on an exact tie, or when the EBE guard rejects every evaluation it makes (an
+/// `inner_maxiter` too small to converge cold at the GN endpoint), so that it reports
+/// its start re-scored by a cold re-solve, which can land above the GN result
+/// (`gn_hybrid_discards_a_polish_that_scores_above_the_gn_result` in
+/// `tests/gn_convergence.rs`, #2519). A separate function because the in-crate
+/// fixture reaches only the accepted side through `run_foce_gn`, so the unit tests
+/// pin the rejected side here.
 fn absorb_polish_warnings(
     warnings: &mut Vec<String>, polish: Vec<String>, accepted: bool,
     kept_gn_check: impl FnOnce() -> Vec<String>,
@@ -1020,6 +1082,18 @@ fn gn_trace_method_phase(method: EstimationMethod) -> (&'static str, &'static st
     match method {
         EstimationMethod::FoceGnHybrid => ("gn_hybrid", "gn"),
         _ => ("gn", ""),
+    }
+}
+
+/// TR ratio ρ: actual OFV decrease over the quadratic model's predicted decrease.
+///
+/// A non-finite trial OFV, or a clamped step the model no longer predicts to descend
+/// (`pred_taken ≤ 0`, or NaN), gives −1, so `update_trust_radius` rejects it.
+fn tr_ratio(ofv: f64, ofv_try: f64, pred_taken: f64) -> f64 {
+    if ofv_try.is_finite() && pred_taken > 0.0 {
+        (ofv - ofv_try) / pred_taken
+    } else {
+        -1.0
     }
 }
 
@@ -1283,7 +1357,7 @@ fn subject_nll_pop_grad_analytical(
     // matching `foce_subject_nll_standard`. f0 = f(η̂) − H·η̂ can cross zero on
     // a nonlinear model and make R̃ ill-conditioned; f(η=0) is always sensible.
     // Additive error is f-independent → keep f0 (bit-identical, no extra eval).
-    let use_pop_var = model.error_spec.has_f_dependent_variance();
+    let use_pop_var = model.has_f_dependent_variance();
     let zeros_eta = vec![0.0_f64; n_eta];
     let pop_preds: Vec<f64> = if use_pop_var {
         pk::compute_predictions_with_tv(model, subject, &params.theta, &zeros_eta)
@@ -2011,6 +2085,8 @@ pub(crate) fn closed_form_fixed_ebe_grad_ok(
         && kappas.is_empty()
         && model.residual_error_eta.is_none()
         && !model.has_theta_dependent_ruv_magnitude()
+        // A magnitude reading `IPRED` (#3121) is not a per-row constant in `f`.
+        && !model.ruv_reads_prediction()
         && !model.residual_cov_at(template).is_dense()
         && !model.has_non_gaussian()
         && model.frem_config.is_none()
@@ -2587,6 +2663,91 @@ mod tests {
         }
     }
 
+    /// #2438: plain `gn` that ends unconverged (`outer_maxiter = 2`; this fixture still stalls
+    /// at OFV 5.7e4 after 100) warns, once, when the population has fewer subjects than free
+    /// parameters, since its BHHH is then singular by construction. One more subject,
+    /// `gn_hybrid`, a `maxiter = 0` evaluation (no step taken) and a prior (its curvature is in
+    /// the system) do not warn. A FIX parameter is not counted. `make_model` has 4 free
+    /// parameters, `make_population` 3.
+    #[test]
+    fn gn_warns_when_its_bhhh_is_rank_deficient_by_construction() {
+        let model = make_model();
+        let pop = make_population();
+        let opts = FitOptions {
+            method: crate::types::EstimationMethod::FoceGn,
+            outer_maxiter: 2,
+            run_covariance_step: false,
+            ..FitOptions::default()
+        };
+        // A literal head, not `is_gn_rank_deficient_warning`, so a mutation of that predicate
+        // cannot hide a warning from this test (its own test is in `tests_cov_diagnostics`).
+        let rank_with =
+            |m: &CompiledModel, p: &Population, init: &ModelParameters, o: &FitOptions| {
+                let res = run_foce_gn(m, p, init, o);
+                // Plain `gn` must end unconverged, or a "no warning" case would pass on the
+                // converged gate; `gn_hybrid`'s polish converges here (OFV 28.6).
+                if o.method == EstimationMethod::FoceGn {
+                    assert!(!res.converged, "the fixture must end unconverged");
+                }
+                res.warnings
+                    .into_iter()
+                    .filter(|w| w.starts_with("Gauss-Newton (BHHH): "))
+                    .collect::<Vec<String>>()
+            };
+        let rank = |p: &Population, o: &FitOptions| rank_with(&model, p, &model.default_params, o);
+        assert_eq!(
+            rank(&pop, &opts),
+            ["Gauss-Newton (BHHH): 3 subjects for 4 free parameters, so the BHHH information \
+              has rank at most 3 and is singular; its steps can stall short of the optimum. Use \
+              method = gn_hybrid, or a different optimizer."]
+        );
+        let mut four = pop.clone();
+        four.subjects.push(Subject { id: "4".into(), ..pop.subjects[0].clone() });
+        assert!(rank(&four, &opts).is_empty(), "as many subjects as parameters");
+        let hybrid =
+            FitOptions { method: crate::types::EstimationMethod::FoceGnHybrid, ..opts.clone() };
+        assert!(rank(&pop, &hybrid).is_empty(), "gn_hybrid");
+        // An evaluation took no step, so it did not stall (#2799's `maxiter = 0`).
+        assert!(rank(&pop, &FitOptions { outer_maxiter: 0, ..opts.clone() }).is_empty(), "eval");
+        // FIX TVV: 3 free coordinates, so 3 subjects no longer warn and 2 do, counting 3.
+        let mut fixed = model.default_params.clone();
+        fixed.theta_fixed[1] = true;
+        assert!(rank_with(&model, &pop, &fixed, &opts).is_empty(), "FIX TVV, 3 subjects");
+        let mut two = pop.clone();
+        two.subjects.truncate(2);
+        assert_eq!(
+            rank_with(&model, &two, &fixed, &opts),
+            ["Gauss-Newton (BHHH): 2 subjects for 3 free parameters, so the BHHH information \
+              has rank at most 2 and is singular; its steps can stall short of the optimum. Use \
+              method = gn_hybrid, or a different optimizer."]
+        );
+        // A prior puts its own curvature into the BHHH system, so the bound no longer holds.
+        let mut priored = make_model();
+        priored.priors.push(crate::types::ParameterPrior {
+            name: "TVCL".into(),
+            value: 5.0,
+            spread: crate::types::PriorSpread::Rse(0.3),
+            kind: None,
+        });
+        assert!(
+            rank_with(&priored, &pop, &priored.default_params, &opts).is_empty(),
+            "a prior is in the system"
+        );
+        // A fit that converged is not told it stalled. No `gn` fixture with fewer subjects than
+        // parameters converges, so that gate, and the covariate-NN half of `penalised`, are
+        // pinned on the function.
+        let fn_warns = |converged, stepped, penalised| {
+            gn_rank_deficient_warning(converged, stepped, penalised, 3, 4, EstimationMethod::FoceGn)
+                .is_some()
+        };
+        assert!(fn_warns(false, true, false));
+        assert!(!fn_warns(true, true, false), "converged");
+        assert!(!fn_warns(false, false, false), "no step taken");
+        assert!(!fn_warns(false, true, true), "penalised");
+        assert!(gn_rank_deficient_warning(false, true, false, 1, 2, EstimationMethod::FoceGn)
+            .is_some_and(|w| w.starts_with("Gauss-Newton (BHHH): 1 subject for")));
+    }
+
     /// #816 follow-up regression: GN and its FOCEI hybrid both optimize in packed
     /// Cholesky space, so their covariance step uses the optimizer's exact factor
     /// `L`. Both return sites must carry `packed_estimate` so a standalone
@@ -2714,6 +2875,34 @@ mod tests {
         let (radius, accepted) = update_trust_radius(0.9, 6.0, 10.0);
         assert!(accepted);
         assert!((radius - 10.0).abs() < 1e-12, "radius must be capped at 10: got {radius}");
+    }
+
+    /// tr_ratio: a non-finite trial OFV or a step not predicted to descend gives −1, which
+    /// `update_trust_radius` rejects; a finite predicted descent gives the plain ratio
+    /// (#2519). Reddens on `else { -1.0 }` → `1.0`, `0.25` or `0.2`; on `&&` → `||`;
+    /// on `pred_taken > 0.0` → `>= 0.0`; on dropping either operand of the `&&`; and on
+    /// `!(pred_taken <= 0.0)`, which lets a NaN `pred_taken` through.
+    #[test]
+    fn tr_ratio_rejects_a_non_finite_or_non_descending_trial() {
+        let (ofv, ok) = (10.0, 8.0);
+        let rejected = [
+            ("NaN trial OFV", ofv, f64::NAN, 1.0),
+            ("+inf trial OFV", ofv, f64::INFINITY, 1.0),
+            ("-inf trial OFV", ofv, f64::NEG_INFINITY, 1.0),
+            ("pred_taken = 0", ofv, ok, 0.0),
+            ("pred_taken < 0", ofv, ok, -0.5),
+            ("pred_taken NaN", ofv, ok, f64::NAN),
+        ];
+        for (case, ofv, ofv_try, pred) in rejected {
+            let rho = tr_ratio(ofv, ofv_try, pred);
+            assert_eq!(rho.to_bits(), (-1.0f64).to_bits(), "{case}: rho {rho}");
+            assert!(!update_trust_radius(rho, 1.0, 10.0).1, "{case}: step accepted");
+        }
+        // Finite descent: (10 − 8) / 4 = 0.5, accepted. Pins that the reject arm is not
+        // the only one reached.
+        let rho = tr_ratio(ofv, ok, 4.0);
+        assert_eq!(rho, 0.5);
+        assert!(update_trust_radius(rho, 1.0, 10.0).1);
     }
 
     /// update_trust_radius: rho < 0.25 shrinks (÷ 4) and rejects.
@@ -5081,6 +5270,21 @@ mod tests {
         check_gn_grad_matches_fd(&model, false);
     }
 
+    /// A θ-*free* magnitude that reads `IPRED` (#3121) on the additive slot: the θ gate
+    /// does not fire, so only `ruv_reads_prediction` in `closed_form_fixed_ebe_grad_ok`
+    /// routes it to the FD fallback. The closed forms decide `∂d/∂log σ` by whether the
+    /// slot's *loading* reads `f` (`slot_reads_f`), which an additive slot does not, so on
+    /// them the additive σ's gradient drops its `h(f)` slope. Mutation, run by hand:
+    /// dropping that gate fails the Laplace leg at `grad[3]` (σ_add), rel 3.9e-2. A weakly
+    /// f-dependent `sqrt(1 + IPRED)` passed under the same mutation, hence the `exp`.
+    #[test]
+    fn ipred_magnitude_gn_grad_matches_fd_via_fallback() {
+        let model = weighted_gn_model("DV ~ combined(PROP_ERR, ADD_ERR * exp(0.3 * IPRED))", "");
+        assert!(model.ruv_reads_prediction() && !model.has_theta_dependent_ruv_magnitude());
+        check_gn_grad_matches_fd(&model, true);
+        check_gn_grad_matches_fd(&model, false);
+    }
+
     /// A θ-free `power(σ, P)` loading (#1182) stays on the closed forms — both
     /// the Laplace and the Sheiner–Beal gradient take `R`, `∂R/∂f` and
     /// `∂R/∂log σ` from `residual_error`'s exponent-aware `_scaled` dispatch.
@@ -5527,8 +5731,9 @@ mod tests {
             "the accepted polish's warning must reach the fit, got {:?}",
             hybrid.warnings
         );
-        // The GN phase's own record of how the polish's start was reached stays.
-        for w in &pure.warnings {
+        // The GN phase's own record of how the polish's start was reached stays. `pure` runs
+        // that phase as plain `gn`, whose rank warning (#2438) the hybrid does not raise.
+        for w in pure.warnings.iter().filter(|w| !is_gn_rank_deficient_warning(w)) {
             assert!(
                 hybrid.warnings.contains(w),
                 "GN-phase warning {w:?} dropped: {:?}",
@@ -5582,7 +5787,9 @@ mod tests {
     /// 57706.3 → 28.6 from every start tried, and the polish budget is hard-coded
     /// to 100 evaluations inside `run_foce_gn`, so it cannot be starved into
     /// losing.) A future edit that adds gradient handling to the `else` arm needs
-    /// its own fixture; this one would not see it.
+    /// its own fixture; this one would not see it. A rejected polish is reached by
+    /// `gn_hybrid_discards_a_polish_that_scores_above_the_gn_result`
+    /// (`tests/gn_convergence.rs`, #2519).
     #[test]
     fn the_gn_phase_reports_its_own_gradient_under_the_optimizer_label() {
         let model = make_model();
@@ -5603,6 +5810,58 @@ mod tests {
             "and `report_final_gradient = false` must not suppress a gradient the \
              optimizer produced anyway"
         );
+    }
+
+    /// At `outer_maxiter = 0` the hybrid is an evaluation: bit-equal to pure GN at
+    /// `outer_maxiter = 0`, unconverged, its polish never run (#3261). Compared with
+    /// GN, not with the input: the pack/unpack round trip moves θ by ~2.2e-16 on every
+    /// method.
+    ///
+    /// Measured with the guard deleted (macOS arm64): the polish runs and the hybrid
+    /// reports OFV 28.616820 against GN's 57706.314556, a gap of 57677.7, so the
+    /// mutation cannot pass by accident.
+    ///
+    /// The other side of the gate: at `outer_maxiter = 1` the polish still runs, so a
+    /// guard that also skipped it there (`outer_maxiter > 1`) reddens this test
+    /// (#3272 review r1, row 1). Measured (macOS arm64): hybrid OFV 28.616770 against
+    /// GN's 57703.314634; the 1-unit margin leaves the gap 57674.7 of headroom.
+    #[test]
+    fn the_hybrid_at_maxiter_zero_evaluates_like_pure_gn() {
+        let model = make_model();
+        let pop = make_population();
+        let run = |method, outer_maxiter| {
+            run_foce_gn(
+                &model,
+                &pop,
+                &model.default_params,
+                &FitOptions { method, outer_maxiter, ..hybrid_opts(true) },
+            )
+        };
+        let (gn1, hybrid1) = (
+            run(crate::types::EstimationMethod::FoceGn, 1),
+            run(crate::types::EstimationMethod::FoceGnHybrid, 1),
+        );
+        assert!(gn1.ofv.is_finite() && hybrid1.ofv.is_finite(), "{} {}", gn1.ofv, hybrid1.ofv);
+        assert!(
+            hybrid1.ofv < gn1.ofv - 1.0,
+            "at maxiter 1 the polish must run: hybrid {} vs gn {}",
+            hybrid1.ofv,
+            gn1.ofv
+        );
+        let gn = run(crate::types::EstimationMethod::FoceGn, 0);
+        let hybrid = run(crate::types::EstimationMethod::FoceGnHybrid, 0);
+        let bits = |r: &OuterResult| -> Vec<u64> {
+            let p = &r.params;
+            std::iter::once(r.ofv)
+                .chain(p.theta.iter().copied())
+                .chain(p.omega.matrix.iter().copied())
+                .chain(p.sigma.values.iter().copied())
+                .map(f64::to_bits)
+                .collect()
+        };
+        assert_eq!(bits(&hybrid), bits(&gn), "OFV, θ, Ω, σ must be GN's evaluation, bit for bit");
+        assert!(!gn.converged && !hybrid.converged, "an evaluation does not converge");
+        assert_eq!(hybrid.final_gradient_source, gn.final_gradient_source);
     }
 
     // ── Non-Gaussian data terms reach the fixed-EBE gradient ──

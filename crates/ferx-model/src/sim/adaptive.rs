@@ -122,6 +122,10 @@ impl MonitorSpec {
     }
 }
 
+/// A monitor's `[scaling]` divisor: `(η, covariate row, written TIME) → divisor` (#3248).
+pub type MonitorScale<'a> =
+    dyn Fn(&[f64], &std::collections::HashMap<String, f64>, f64) -> f64 + 'a;
+
 /// A monitor paired with its optional compiled `observe` expression, so the two cannot
 /// desync. `observe == None` reads the model's `cmt` readout; `Some(f)` is the
 /// `[adaptive_dosing]` block's compiled signal expression (#391 S2).
@@ -129,18 +133,22 @@ pub struct AdaptiveMonitor<'a> {
     pub spec: &'a MonitorSpec,
     pub observe: Option<&'a crate::ode::OdeOutputFn>,
     /// The `[scaling]` Form A/B divisor of this monitor's readout as a function of the η
-    /// in force (#2129). `None` when nothing divides it: no `[scaling]`, a Form C readout,
-    /// or an `observe` expression.
-    pub obs_scale: Option<&'a dyn Fn(&[f64]) -> f64>,
+    /// in force (#2129) and the covariate row and written `TIME` it is read at (#3248), as
+    /// an observation row on the same record divides by. `None` when nothing divides it:
+    /// no `[scaling]`, a Form C readout, or an `observe` expression.
+    pub obs_scale: Option<&'a MonitorScale<'a>>,
 }
 
 impl AdaptiveMonitor<'_> {
-    /// `raw` — the readout at `spec.cmt` — in observation units under `eta`; the
-    /// identity when [`Self::obs_scale`] is `None`. An invalid divisor reads `NaN`,
-    /// which the driver refuses as a non-finite signal.
-    pub fn scale_readout(&self, raw: f64, eta: &[f64]) -> f64 {
+    /// `raw` — the readout at `spec.cmt` — in observation units under `eta`, at the
+    /// covariate row `cov` and written `TIME` `t` it is read at; the identity when
+    /// [`Self::obs_scale`] is `None`. An invalid divisor reads `NaN`, which the driver
+    /// refuses as a non-finite signal.
+    pub fn scale_readout(
+        &self, raw: f64, eta: &[f64], cov: &std::collections::HashMap<String, f64>, t: f64,
+    ) -> f64 {
         match self.obs_scale {
-            Some(scale) => crate::pk::divide_by_obs_scale(raw, scale(eta)),
+            Some(scale) => crate::pk::divide_by_obs_scale(raw, scale(eta, cov, t)),
             None => raw,
         }
     }
@@ -215,7 +223,10 @@ impl ControllerCtx<'_> {
 
 /// One realized dose, with the provenance the Part-D ledger output and the
 /// Part-E verifier need. Emitted for every dose a controller actually issues.
+/// `#[non_exhaustive]` since the assay replicate tag (`rep`, #946): read the rows; a new
+/// field is additive.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct DoseLedgerEntry {
     /// Subject id.
     pub subject: String,
@@ -224,6 +235,11 @@ pub struct DoseLedgerEntry {
     pub draw: usize,
     /// Replicate index within the draw — matches [`crate::sim_result::SimulationResult::sim`].
     pub sim: usize,
+    /// Assay replicate within the `(draw, sim)`, 1-based (#946): with
+    /// `crate::AdaptiveSimulateOptions::n_reps` `= R`, each subject's η (and mixture
+    /// class) is held fixed across reps `1..=R` while IOV κ and the `Dv` assay noise are
+    /// redrawn. `1` in a run with the default `R = 1`.
+    pub rep: usize,
     /// 0-based index of this dose among the subject's realized doses.
     pub dose_idx: usize,
     /// Time the dose was applied.
@@ -310,6 +326,11 @@ pub struct DecisionLogEntry {
     pub draw: usize,
     /// Replicate index within the draw — matches [`crate::sim_result::SimulationResult::sim`].
     pub sim: usize,
+    /// Assay replicate within the `(draw, sim)`, 1-based (#946): with
+    /// `crate::AdaptiveSimulateOptions::n_reps` `= R`, each subject's η (and mixture
+    /// class) is held fixed across reps `1..=R` while IOV κ and the `Dv` assay noise are
+    /// redrawn. `1` in a run with the default `R = 1`.
+    pub rep: usize,
     /// 0-based index of this decision in the schedule.
     pub decision_idx: usize,
     /// Decision time on the subject's clock.
@@ -355,6 +376,11 @@ pub struct AdaptiveSubjectMetrics {
     pub draw: usize,
     /// Replicate index within the draw (matches [`crate::sim_result::SimulationResult::sim`]).
     pub sim: usize,
+    /// Assay replicate within the `(draw, sim)`, 1-based (#946): with
+    /// `crate::AdaptiveSimulateOptions::n_reps` `= R`, each subject's η (and mixture
+    /// class) is held fixed across reps `1..=R` while IOV κ and the `Dv` assay noise are
+    /// redrawn. `1` in a run with the default `R = 1`.
+    pub rep: usize,
     /// Total nominal dose delivered — Σ `amt` over the run's ledger rows
     /// (pre-bioavailability: the prescribed amount, matching the ledger).
     pub cumulative_dose: f64,
@@ -491,6 +517,8 @@ pub fn compute_subject_metrics(
         subject: subject.to_string(),
         draw,
         sim,
+        // Stamped by the caller, which knows the assay replicate; the ledger does not.
+        rep: 1,
         cumulative_dose,
         n_doses,
         n_increases,
@@ -577,23 +605,26 @@ pub struct ReplicateTag {
     /// The parameter draw, `None` when the run draws no parameter uncertainty.
     pub draw: Option<usize>,
     pub sim: usize,
+    /// The assay replicate, `None` when the run has one (`n_reps = 1`, the default), so
+    /// every message keeps the text it had before replicates existed.
+    pub rep: Option<usize>,
 }
 
 impl ReplicateTag {
-    /// `"sim 3"`, or `"draw 2, sim 3"` under uncertainty.
+    /// `"sim 3"`, `"draw 2, sim 3"` under uncertainty, then `", rep 2"` with replicates.
     pub fn sim_label(self) -> String {
-        match self.draw {
-            None => format!("sim {}", self.sim),
-            Some(d) => format!("draw {d}, sim {}", self.sim),
-        }
+        self.label("sim")
     }
 
-    /// `"replicate 3"`, or `"draw 2, replicate 3"` under uncertainty.
+    /// `"replicate 3"`, `"draw 2, replicate 3"` under uncertainty, then `", rep 2"`.
     pub fn replicate_label(self) -> String {
-        match self.draw {
-            None => format!("replicate {}", self.sim),
-            Some(d) => format!("draw {d}, replicate {}", self.sim),
-        }
+        self.label("replicate")
+    }
+
+    fn label(self, noun: &str) -> String {
+        let draw = self.draw.map(|d| format!("draw {d}, ")).unwrap_or_default();
+        let rep = self.rep.map(|r| format!(", rep {r}")).unwrap_or_default();
+        format!("{draw}{noun} {}{rep}", self.sim)
     }
 }
 
@@ -1052,6 +1083,11 @@ impl AbsorbedIncrease {
     }
 }
 
+/// The block parser's refusal of an `[adaptive_dosing]` block without a rule. A hand-built
+/// spec may have none ([`AdaptiveDosingSpec::fixed_reference`]); in a model file a missing
+/// rule is a mistake, and a fixed regimen belongs in the data's dose records.
+pub(crate) const NO_RULES: &str = "[adaptive_dosing]: at least one `when … : …` rule is required";
+
 /// P4 (#944): `round_to` together with a `levels` ladder.
 pub const ROUND_TO_WITH_LEVELS: &str = "[adaptive_dosing]: round_to cannot be combined \
      with levels: a levels ladder is already discrete, so write the rounded doses as the levels";
@@ -1410,12 +1446,25 @@ impl AdaptiveDosingSpec {
         .collect()
     }
 
+    /// The spec with its rules cleared (#946): the reference regimen of a controller
+    /// contrast (`crate::decompose_contrast`, `crate::summarize_contrast`). With no rule
+    /// to fire, the controller re-issues its running dose at every due point, so this is
+    /// the start dose at every due point: each subject's own value of a `start_dose`
+    /// expression (#944, evaluated as the adaptive arm evaluates it), placed on the
+    /// `round_to` grid, clamped to `dose_bounds`, on `start_interval`. Everything else
+    /// (schedule, monitor, route, metrics bands) is unchanged, so the two arms share their
+    /// decision grid by construction. It is not a fair reference for a controller with a
+    /// loading dose: name the reference in `crate::AdaptiveArmLabels`, and pass any other
+    /// regimen through the programmatic entry.
+    pub fn fixed_reference(&self) -> Self {
+        Self { rules: Vec::new(), ..self.clone() }
+    }
+
     /// Enforce every invariant the block parser checks. Called by the parser and again
-    /// by `compile_adaptive` as the safety net for a hand-built `pub` spec.
+    /// by `compile_adaptive` as the safety net for a hand-built `pub` spec. A spec without
+    /// rules is valid here, the fixed regimen of [`Self::fixed_reference`]; the block
+    /// parser alone requires a rule (`NO_RULES`).
     pub fn validate(&self) -> Result<(), String> {
-        if self.rules.is_empty() {
-            return Err("[adaptive_dosing]: at least one `when … : …` rule is required".to_string());
-        }
         // Dose invariants among the numeric values (#944, #2667); those involving an
         // expression run per subject in `resolve_dose_plans`. Reported at each check's
         // historical position so the same invariant is named as before #944.
@@ -2288,10 +2337,9 @@ pub mod tests {
         s.start_dose = (500.0).into();
         assert!(s.validate().unwrap_err().contains("outside dose_bounds"));
 
-        // no rules.
-        let mut s = base_spec();
-        s.rules.clear();
-        assert!(s.validate().unwrap_err().contains("rule"));
+        // no rules: the fixed reference regimen (#946), valid on a hand-built spec. The
+        // block parser refuses it (`a_block_without_rules_is_refused_by_the_parser`).
+        assert_eq!(base_spec().fixed_reference().validate(), Ok(()));
 
         // a Level step with no `levels` ladder (a silent no-op in `step_dose`).
         let mut s = base_spec();
@@ -2500,6 +2548,7 @@ pub mod tests {
             subject: "1".to_string(),
             draw: 0,
             sim: 0,
+            rep: 1,
             dose_idx: 2,
             time: 48.0,
             amt: 75.0,
@@ -2531,6 +2580,7 @@ pub mod tests {
             subject: "1".to_string(),
             draw: 0,
             sim: 0,
+            rep: 1,
             decision_idx: 3,
             time: 72.0,
             observed_signals: vec![obs.clone()],
@@ -2723,6 +2773,7 @@ pub mod tests {
             subject: "S".to_string(),
             draw: 0,
             sim: 0,
+            rep: 1,
             dose_idx: 0,
             time: 0.0,
             amt,
@@ -2742,6 +2793,7 @@ pub mod tests {
             subject: "S".to_string(),
             draw: 0,
             sim: 0,
+            rep: 1,
             decision_idx: 0,
             time,
             observed_signals: signal

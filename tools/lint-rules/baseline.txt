@@ -11,7 +11,6 @@
 #     cargo run -p patterns-lint -- --update-baseline
 #
 # which only ever lowers or removes entries.
-nan-fold 1 crates/ferx-model/src/io/datareader_tests.rs::test_missing_dv_advice_says_mdv1_keeps_the_row_as_a_record
 nan-fold 1 crates/ferx-model/src/markov/mod.rs::tests::max_abs_diff
 nan-fold 2 crates/ferx-model/src/ode/ekf.rs::tests::ekf_covariance_matches_a_quadrature_oracle_on_a_time_varying_rate
 nan-fold 1 crates/ferx-model/src/ode/ekf.rs::tests::ekf_infusion_under_f_matches_nonmem
@@ -174,7 +173,6 @@ nan-fold 1 src/model_tests/sens__ode_adjoint_tests.rs::cov_diag_on_a_covariate_n
 nan-fold 1 src/model_tests/sens__ode_adjoint_tests.rs::cov_diag_on_axes_is_the_full_hessians_diagonal
 nan-fold 1 src/model_tests/sens__ode_adjoint_tests.rs::eta_dx_matches_the_re_solved_ebe_with_a_non_gaussian_term
 nan-fold 1 src/model_tests/sens__ode_adjoint_tests.rs::exact_inner_hessian_matches_fd_of_the_production_objective
-nan-fold 2 src/model_tests/sens__ode_adjoint_tests.rs::fd_oracle
 nan-fold 1 src/model_tests/sens__ode_adjoint_tests.rs::fd_oracle_agq
 nan-fold 1 src/model_tests/sens__ode_adjoint_tests.rs::kernel_m3_censored_rows_match_reconverged_fd
 nan-fold 2 src/model_tests/sens__ode_adjoint_tests.rs::mm_template_and_hand_written_gradients_agree_per_subject
@@ -301,12 +299,9 @@ nan-fold 1 tests/theta_level_blocks.rs::in_fit_sir_resamples_a_negative_bounded_
 nan-fold 1 tests/theta_level_blocks.rs::mbma_placebo_level_uncertainty_joins_the_fits_own
 nan-fold 1 tests/theta_level_blocks.rs::mbma_placebo_with_mdv_rows
 nan-fold 3 tests/tied_obs_split_nonmem_anchor.rs::a_reader_split_tie_matches_nonmem
-nan-fold 1 tests/transit_analytic_equivalence.rs::transit_flip_flop_routes_to_ode_twin
 nan-fold 1 tests/transit_analytic_equivalence.rs::transit_flipflop_lag_f_autoroutes_and_matches_twin
 nan-fold 1 tests/transit_analytic_equivalence.rs::transit_flipflop_noncanonical_lag_f_alias_matches_canonical
-nan-fold 1 tests/transit_analytic_equivalence.rs::two_cpt_transit_flip_flop_routes_to_ode_twin
 nan-fold 2 tests/transit_iov_nonmem_anchor.rs::transit_iov_objective_matches_nonmem
-nan-fold 1 tests/trough_tie.rs::adaptive_driver_reads_a_trough_before_its_co_timed_record
 nan-fold 1 tests/trough_tie.rs::assert_closed_form
 nan-fold 1 tests/trough_tie.rs::nonmem_reads_every_cell_as_the_closed_form
 nan-fold 1 tests/tte_convergence.rs::joint_pktte_event_times_match_model_survival

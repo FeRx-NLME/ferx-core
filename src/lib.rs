@@ -184,14 +184,14 @@ pub mod parser {
             path: &std::path::Path,
         ) -> Result<ferx_model::types::CompiledModel, String> {
             crate::io::fitrx::install_fit_estimates_reader();
-            ferx_model::parser::model_parser::parse_model_file(path)
+            Ok(parse_full_model_file(path)?.model)
         }
         /// Parse a full model file including simulation spec, initial values, and fit options.
         pub fn parse_full_model_file(
             path: &std::path::Path,
         ) -> Result<ferx_model::types::ParsedModel, String> {
             crate::io::fitrx::install_fit_estimates_reader();
-            ferx_model::parser::model_parser::parse_full_model_file(path)
+            crate::io::model_source::ModelSource::read(path).map(|source| source.parsed)
         }
         /// `parse_full_model_file` on text already read from `path`: relative paths
         /// resolve against `path`'s directory as they would from the file. What
@@ -258,6 +258,7 @@ pub mod parser {
     }
 }
 pub mod pk {
+    pub(crate) use ferx_model::pk::readouts;
     #[allow(unused_imports)]
     pub(crate) use ferx_model::pk::*;
     pub use ferx_model::pk::{
@@ -430,8 +431,8 @@ pub mod types {
     pub(crate) use ferx_model::types::*;
     pub use ferx_model::types::{
         classify_warning, framework_keys, method_specific_keys, omega_se_at,
-        AbsorptionOdeEquivalent, AggFunction, AnalyticReadout, AnalyticalInit, BayesResult,
-        BicInputs, BloqMethod, CmtToggle, CompiledModel, CondDist, CovarianceFallback,
+        AbsorptionOdeEquivalent, AggFunction, AnalyticReadout, AnalyticalInit, AtTarget,
+        BayesResult, BicInputs, BloqMethod, CmtToggle, CompiledModel, CondDist, CovarianceFallback,
         CovarianceMethod, CovarianceStatus, CovariateDecl, CovariateForm, CovariateKind,
         CovariateLevels, CovariateModelSpec, CovariateMuRef, CovariateOp, CovariateRelation,
         CovariateRelationEstimate, CovariateRow, CovariateStat, CovariateSummary, CovariateTable,
@@ -465,28 +466,33 @@ pub mod types {
     #[cfg(feature = "markov")]
     pub use ferx_model::types::{GeneratorFn, TransitionProbFn};
 }
+#[cfg(feature = "survival")]
+pub(crate) mod tte_records;
 
 // Deprecated in favour of `bind_from_fit` (#1619); kept for callers pinned to it.
 #[allow(deprecated)]
 pub use api::bind_theta_levels_from_fit;
 pub use api::{
     bind_from_fit, bind_theta_levels, check_model_data, check_model_data_warnings,
-    check_model_options, configure_global_thread_pool, fit, fit_from_files, install_on_engine_pool,
-    layout_from_fit, predict, predict_diag, prepare_run, prepare_run_with_inits,
-    read_population_with, read_population_with_source, resolve_data_path, run_model_simulate,
-    run_model_simulate_with_overrides, run_model_with_data, run_model_with_data_inits,
-    run_model_with_overrides, simulate, simulate_adaptive, simulate_adaptive_from_spec,
-    simulate_adaptive_from_spec_with_inputs, simulate_adaptive_with_inputs, simulate_with_options,
+    check_model_options, configure_global_thread_pool, decompose_adaptive, decompose_contrast, fit,
+    fit_from_files, install_on_engine_pool, layout_from_fit, predict, predict_diag, prepare_run,
+    prepare_run_with_inits, read_population_with, read_population_with_source, resolve_data_path,
+    run_model_simulate, run_model_simulate_with_overrides, run_model_with_data,
+    run_model_with_data_inits, run_model_with_overrides, simulate, simulate_adaptive,
+    simulate_adaptive_from_spec, simulate_adaptive_from_spec_with_inputs,
+    simulate_adaptive_with_inputs, simulate_at_etas_diag, simulate_with_options,
     simulate_with_options_diag, simulate_with_seed, simulate_with_uncertainty,
-    simulate_with_uncertainty_diag, summarize_adaptive, theta_level_map, theta_level_values,
-    validate_model_file, validate_model_file_with, AdaptiveBandStatus, AdaptiveInputs,
-    AdaptivePopulationSummary, AdaptivePredictionInterval, AdaptiveQuantiles,
-    AdaptiveSimulateOptions, AdaptiveSimulationResult, AdaptiveSummaryBand, AdaptiveSummaryMetric,
-    AdaptiveSummaryOptions, AdaptiveSummaryRow, AdaptiveSummaryStatistic, DrawnParameters,
-    PoolPlan, PredictionOutput, PredictionResult, PreparedRun, ReaderSettings, RunOverrides,
-    SimulateOptions, SimulateUncertaintyOptions, SimulatedParameters, SimulatedSubjectParameters,
-    SimulationOutput, SimulationResult, SuppliedEtas, UncertaintySpec, UnmatchedSubjects,
-    FIT_RAYON_STACK_SIZE,
+    simulate_with_uncertainty_diag, summarize_adaptive, summarize_contrast, theta_level_map,
+    theta_level_values, validate_model_file, validate_model_file_with, AdaptiveArmLabels,
+    AdaptiveBandStatus, AdaptiveComponentStatus, AdaptiveContrast, AdaptiveDecomposition,
+    AdaptiveDecompositionSkip, AdaptiveInputs, AdaptivePopulationSummary,
+    AdaptivePredictionInterval, AdaptiveQuantiles, AdaptiveRunManifest, AdaptiveSimulateOptions,
+    AdaptiveSimulationResult, AdaptiveSummaryBand, AdaptiveSummaryMetric, AdaptiveSummaryOptions,
+    AdaptiveSummaryRow, AdaptiveSummaryStatistic, AdaptiveVarianceComponent, AdaptiveVarianceLayer,
+    AdaptiveVarianceScope, DrawnParameters, PoolPlan, PredictionOutput, PredictionResult,
+    PreparedRun, ReaderSettings, RunOverrides, SimulateOptions, SimulateUncertaintyOptions,
+    SimulatedParameters, SimulatedSubjectParameters, SimulationOutput, SimulationResult,
+    SuppliedEtas, UncertaintySpec, UnmatchedSubjects, FIT_RAYON_STACK_SIZE,
 };
 pub use cancel::CancelFlag;
 pub use diagnostics::{CheckReport, Diagnostic, EngineError, Severity};
@@ -525,6 +531,9 @@ pub use api::{
     predict_categorical, predict_survival, predict_survival_at_etas_diag, predict_survival_diag,
     SurvivalPredictionOutput, SurvivalPredictionResult,
 };
+// Cumulative-incidence VPC of competing risks: every cause's Aalen–Johansen curve (#1887).
+#[cfg(feature = "survival")]
+pub use api::{vpc_cif, CifCauseBand, CifVpc, CifVpcBand, CifVpcStratum, VpcCifOptions};
 // Kaplan–Meier mean covariate VPC of a single-event TTE endpoint (#1886).
 #[cfg(feature = "survival")]
 pub use api::{vpc_kmmc, KmmcVpc, KmmcVpcStratum, VpcKmmcOptions};

@@ -150,7 +150,6 @@ fn read_model_file(
     let src = crate::io::model_source::ModelSource::load(
         Path::new(path),
         fit.model_hash.as_deref(),
-        "",
         &because,
     )
     .map_err(crate::api::model_source_refusal)?;
@@ -591,7 +590,7 @@ fn unrecorded_rule_refusal(fit: &FitResult, file_rule: Option<&IovOccasionRule>)
 }
 
 /// A rule in the DSL's spelling: `dose`, `time(24, 48)`.
-fn rule_dsl(rule: &IovOccasionRule) -> String {
+pub(crate) fn rule_dsl(rule: &IovOccasionRule) -> String {
     match rule {
         IovOccasionRule::Column => "column".to_string(),
         IovOccasionRule::PerDose => "dose".to_string(),
@@ -691,6 +690,7 @@ pub(crate) fn with_scoring_record(
         inner_restarts,
         inner_screen,
         inner_twin_seed,
+        inner_kick,
         mu_referencing,
         n_agq,
         inner_optimizer,
@@ -718,6 +718,7 @@ pub(crate) fn with_scoring_record(
     recorded!(inner_restarts);
     recorded!(inner_screen);
     recorded!(inner_twin_seed);
+    recorded!(inner_kick);
     recorded!(mu_referencing);
     recorded!(n_agq);
     recorded!(inner_optimizer);

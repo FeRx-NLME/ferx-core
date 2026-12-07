@@ -515,9 +515,10 @@ pub fn is_closed_form_kind(kind: InputRateKind) -> bool {
     }
 }
 
-/// Whether a `transit`/`igd` route is in its flip-flop domain, where the
-/// exponential-tilting closed form does not converge and the kernel returns `0`.
-/// Such a subject must integrate (the ODE forcing is valid for any params), so
+/// Whether an `igd` route is in its flip-flop domain, where the exponential-tilting
+/// closed form does not converge and the kernel returns `0`, or a `transit`/`igd` route's
+/// parameters are non-physical or `NaN` (transit's closed form itself serves every rate,
+/// #3258). Such a subject must integrate (the ODE forcing is valid for any params), so
 /// its presence declines the whole model from the closed-form path — mirroring
 /// the single-route flip-flop reroute (`absorption_flip_flop_at`). `first_order`
 /// never flips (the `ka ≈ ke` limit is handled inside the kernel).
@@ -534,9 +535,11 @@ fn route_flips(f: &InputRateForcing, dp: &DispParams<f64>, p: &[f64]) -> bool {
             let ke = dp.cl / dp.v;
             match f.kind {
                 InputRateKind::Transit => {
+                    // Every rate is in transit's domain (#3258): only a non-physical or
+                    // `NaN` parameter declines.
                     let n = forcing_arg(f, p, 0, 0.0);
                     let mtt = forcing_arg(f, p, 1, 1.0);
-                    mtt <= 0.0 || !(ke < (n + 1.0) / mtt)
+                    !(mtt > 0.0 && n >= 0.0) || ke.is_nan()
                 }
                 InputRateKind::InverseGaussian => {
                     let mat = forcing_arg(f, p, 0, 1.0);
@@ -2226,15 +2229,30 @@ pub mod tests {
         );
     }
 
+    /// T4b (#3258): a `transit()` route in flip-flop (`ke = CL/V = 6 ≥ KTR = (2+1)/1 = 3`)
+    /// takes the closed-form MR path and reduces to the ODE; the same route as `igd()` past
+    /// its abscissa (`1/(2·MAT·CV²) = 1 < 6`) still declines — the discriminator and its
+    /// negative. Dies when `route_flips` declines transit flip-flop again (first half) or
+    /// stops declining IG's (second).
     #[test]
-    fn declines_flip_flop_transit_route() {
-        let model = parse(TRANSIT_FLIPFLOP);
-        // ke = CL/V = 60/10 = 6 ≥ KTR = (2+1)/1 = 3 → flip-flop, no closed form.
-        let subject =
-            mk_subject(vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)], vec![0.5, 1.0, 2.0]);
+    fn a_flip_flop_transit_route_takes_the_closed_form_and_an_ig_one_declines() {
+        let theta = [60.0, 10.0, 2.0, 1.0];
+        let dose = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
+        // The ODE at default tolerance is 7e-5 off in flip-flop (its own error, plan P7), so it
+        // runs tight here.
+        let tight = format!(
+            "{TRANSIT_FLIPFLOP}[fit_options]\n  ode_reltol = 1e-12\n  ode_abstol = 1e-14\n"
+        );
+        assert_reduces_to_ode(&tight, &theta, &[0.0], vec![dose.clone()]);
+        let ig = parse(
+            &TRANSIT_FLIPFLOP
+                .replace("  MTT = TVMTT\n", "  MTT = TVMTT\n  CV2 = N / 4\n")
+                .replace("transit(n=N, mtt=MTT)", "igd(mat=MTT, cv2=CV2)"),
+        );
+        let subject = mk_subject(vec![dose], vec![0.5, 1.0, 2.0]);
         assert!(
-            mr_predictions(&model, &subject, &[60.0, 10.0, 2.0, 1.0], &[0.0]).is_none(),
-            "a transit route past its flip-flop bound must decline"
+            mr_predictions(&ig, &subject, &theta, &[0.0]).is_none(),
+            "an igd route past its flip-flop bound must decline"
         );
     }
 
@@ -2447,18 +2465,16 @@ pub mod tests {
         );
     }
 
+    /// T4b (#3258), 2-cpt: a transit route with `α ≥ KTR` while `k10 < KTR` (CL=5, V1=50 →
+    /// k10=0.1; Q=100, V2=10 → α≈12; KTR=(1+1)/0.5=4) takes the closed-form MR path, each
+    /// macro-rate on its own arm, and reduces to the ODE. Dies when `route_flips` declines it.
     #[test]
-    fn declines_2cpt_transit_when_macro_rate_out_of_domain() {
-        let model = parse(TWOCPT_TRANSIT);
-        // CL=5,V1=50 → k10=0.1; Q=100,V2=10 → k12=2, k21=10 → α≈12.
-        // KTR=(1+1)/0.5=4. So ke=k10=0.1 < 4 (the OLD 1-cpt check WRONGLY passes),
-        // but α≈12 ≥ 4 (the kernel returns 0) → the 2-cpt check must decline.
-        let theta = [5.0, 50.0, 100.0, 10.0, 1.0, 0.5];
-        let subject =
-            mk_subject(vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)], vec![0.5, 1.0, 2.0]);
-        assert!(
-            mr_predictions(&model, &subject, &theta, &[0.0]).is_none(),
-            "a 2-cpt transit route past its macro-rate domain (α≥KTR while k10<KTR) must decline"
+    fn a_2cpt_transit_route_past_its_macro_rate_takes_the_closed_form() {
+        assert_reduces_to_ode(
+            TWOCPT_TRANSIT,
+            &[5.0, 50.0, 100.0, 10.0, 1.0, 0.5],
+            &[0.0],
+            vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
         );
     }
 

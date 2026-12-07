@@ -844,6 +844,80 @@ fn extract_first_order_with_per_route_lag() {
     assert_eq!(forcings[0].frac_slot, None);
 }
 
+/// #2873: a route lag whose variable the line reads again gets its own synthetic
+/// parameter; one it reads only as `lag=` keeps its slot.
+#[test]
+fn a_shared_route_lag_variable_gets_its_own_synthetic_parameter() {
+    let lines: Vec<String> = [
+        "d/dt(depot) = first_order(ka=TLAG, lag=TLAG) - KA*depot",
+        "d/dt(gut) = FR*first_order(ka=KA, lag = FR) - KA*gut",
+        "d/dt(central) = first_order(ka=KA, lag=LAG) + KA*depot - LAG2*central",
+        "d/dt(periph) = first_order(ka=KA, lag=LAG2) - TLAG*periph",
+    ]
+    .map(String::from)
+    .to_vec();
+    let mut names: Vec<String> = ["KA", "TLAG", "FR", "LAG", "LAG2"].map(String::from).to_vec();
+    let mut stmts = Vec::new();
+    let out = desugar_shared_route_lags(&lines, &mut names, &mut stmts).unwrap();
+    assert_eq!(out[0], "d/dt(depot) = first_order(ka=TLAG, lag=__ferx_rlag_TLAG) - KA*depot");
+    assert_eq!(out[1], "d/dt(gut) = FR*first_order(ka=KA, lag = __ferx_rlag_FR) - KA*gut");
+    // `LAG` appears once (its own `lag=`); `LAG2` is read on another line only.
+    assert_eq!(out[2..], lines[2..]);
+    assert_eq!(names[5..], ["__ferx_rlag_TLAG", "__ferx_rlag_FR"]);
+    assert!(matches!(
+        &stmts[..],
+        [Statement::Assign(a, Expression::Variable(x)), Statement::Assign(b, Expression::Variable(y))]
+            if a == "__ferx_rlag_TLAG" && x == "TLAG" && b == "__ferx_rlag_FR" && y == "FR"
+    ));
+    assert!(names[5..].iter().all(|n| is_synthetic_readout_param(n)));
+
+    // The parsed model routes the lag to the synthetic's slot, distinct from `ka`'s.
+    let model = parse_model_string(
+        "[parameters]\n  theta TVKA(1.0, 0.01, 10.0)\n  theta TVCL(1.0, 0.01, 10.0)\n  \
+         omega ETA_CL ~ 0.1\n  sigma PROP ~ 0.1 (sd)\n[individual_parameters]\n  \
+         TLAG = TVKA\n  CL = TVCL * exp(ETA_CL)\n  V = 10\n\
+         [structural_model]\n  ode(obs_cmt=central, states=[central])\n[odes]\n  \
+         d/dt(central) = first_order(ka=TLAG, lag=TLAG) - (CL/V) * central\n\
+         [error_model]\n  DV ~ proportional(PROP)\n",
+    )
+    .unwrap();
+    let f = &model.ode_spec.as_ref().unwrap().input_rate[0];
+    let slot_of = |name: &str| {
+        let i = model.indiv_param_names.iter().position(|n| n == name).unwrap();
+        model.pk_indices[i]
+    };
+    assert_eq!(f.arg_slots, vec![slot_of("TLAG")]);
+    assert_eq!(f.lag_slot, Some(slot_of("__ferx_rlag_TLAG")));
+    assert_ne!(f.lag_slot, Some(f.arg_slots[0]));
+}
+
+/// #2873: a shared route lag with no free slot left is refused, not compiled onto the
+/// shared slot; one free slot is enough, and a lag read only as `lag=` needs none.
+#[test]
+fn a_shared_route_lag_without_a_free_slot_is_refused() {
+    let line = vec!["d/dt(central) = first_order(ka=TLAG, lag=TLAG) - K*central".to_string()];
+    let fill = |free: usize| {
+        let mut names = vec!["TLAG".to_string()];
+        while ode_free_slot_count(&names) > free {
+            names.push(format!("P{}", names.len()));
+        }
+        assert_eq!(ode_free_slot_count(&names), free);
+        names
+    };
+    let mut names = fill(0);
+    let err = desugar_shared_route_lags(&line, &mut names, &mut Vec::new()).unwrap_err();
+    assert!(err.contains("`lag=TLAG` needs a PK slot") && err.contains("#2873"), "{err}");
+    let mut names = fill(1);
+    let out = desugar_shared_route_lags(&line, &mut names, &mut Vec::new()).unwrap();
+    assert!(out[0].contains("lag=__ferx_rlag_TLAG"), "{}", out[0]);
+    let unshared = vec!["d/dt(central) = first_order(ka=KA, lag=TLAG) - K*central".to_string()];
+    let mut names = fill(0);
+    assert_eq!(
+        desugar_shared_route_lags(&unshared, &mut names, &mut Vec::new()).unwrap(),
+        unshared
+    );
+}
+
 #[test]
 fn extract_parallel_distinct_per_route_lags() {
     // Each parallel route may carry its OWN lag: FR1*first_order(ka=KA1, lag=L1)
@@ -1355,6 +1429,9 @@ fn direct_pk_time_synth_param_not_flagged_unused() {
         "direct pk(q=TIME) must not flag the synthetic __ferx_pktime_q as dead: {:?}",
         p.model.parse_warnings
     );
+    // No block's text names the synthetic slot, so only the analytical structural
+    // slots keep its TIME read on the time-varying route (#3349).
+    assert!(compiled_model_uses_time_builtin(&p.model));
 }
 
 /// #486: a user parameter using the reserved `__ferx_pktime_` prefix is rejected, and
@@ -1615,6 +1692,31 @@ fn dose_attr_read_in_odes_rhs_is_matched_case_insensitively() {
         err.contains("reserved dose-attribute name"),
         "a lower-case read of `F` is the same double use: {err}"
     );
+}
+
+/// #1931: the #993 walk counts only reads that can reach a derivative row. `F` read into an
+/// intermediate that a later line overwrites on every path is never applied, so the model is
+/// accepted; the same read with the kill removed, or with the overwrite inside one `if` arm
+/// (the other path keeps the `F`-reading value), is the double use and is rejected.
+#[test]
+fn a_killed_dose_attr_read_in_odes_is_not_a_double_use() {
+    let with =
+        |body: &str| dose_attr_rhs_model("F").replace("  d/dt(central) = -F * central", body);
+    let killed = with("  K = F * central\n  K = 0.1 * central\n  d/dt(central) = -K");
+    if let Err(e) = parse_model_string(&killed) {
+        panic!("a killed read of F applies it nowhere: {e}");
+    }
+    for (what, body) in [
+        ("live twin", "  K = F * central\n  d/dt(central) = -K"),
+        (
+            "conditional overwrite",
+            "  K = F * central\n  if (central > 1.0) {\n    K = 0.1 * central\n  }\n  \
+             d/dt(central) = -K",
+        ),
+    ] {
+        let err = expect_parse_err(&with(body));
+        assert!(err.contains("reserved dose-attribute name"), "{what}: {err}");
+    }
 }
 
 /// Build a 1-compartment ODE model that declares dose attribute `name` and reads it
@@ -4306,6 +4408,26 @@ fn test_apply_fit_option_npde() {
     // NULL/NA from R clears the seed back to the default.
     assert_eq!(apply_fit_option(&mut opts, "npde_seed", "null"), Ok(true));
     assert_eq!(opts.npde_seed, None);
+}
+
+/// #3388: `npde_match` names each method, case-insensitively, and `none` turns it off.
+#[test]
+fn test_apply_fit_option_npde_match() {
+    use crate::propensity_match::MatchMethod;
+    let mut opts = FitOptions::default();
+    assert_eq!(opts.npde_match, None, "unmatched by default");
+    for (v, want) in [
+        ("optimal", MatchMethod::Optimal),
+        ("Nearest", MatchMethod::Nearest),
+        ("RANK", MatchMethod::Rank),
+    ] {
+        assert_eq!(apply_fit_option(&mut opts, "npde_match", v), Ok(true));
+        assert_eq!(opts.npde_match, Some(want), "{v}");
+    }
+    assert_eq!(apply_fit_option(&mut opts, "npde_match", "none"), Ok(true));
+    assert_eq!(opts.npde_match, None);
+    let err = apply_fit_option(&mut opts, "npde_match", "greedy").unwrap_err();
+    assert!(err.contains("unknown value `greedy`"), "{err}");
 }
 
 #[test]
@@ -8920,6 +9042,68 @@ fn ruv_magnitude_reads_a_constant_assigned_in_individual_parameters() {
     assert_eq!(m, vec![3.0]);
 }
 
+/// #3349: a `TIME` read that reaches only names `[error_model]` reads does not
+/// set the routing flag. The magnitude substitutes the definition and evaluates it
+/// per observation (#2915), so the dynamics stay on the static route.
+fn time_routes(indiv: &str, mag: &str) -> bool {
+    let model = parse_full_model(&ruv_indiv_model(indiv, mag)).unwrap().model;
+    compiled_model_uses_time_builtin(&model)
+}
+
+#[test]
+fn time_read_only_by_error_model_leaves_the_routing_flag_unset() {
+    const W: &str = "  W = if (TIME > 5) 3 else 1";
+    // The issue's case, and the same TIME read reaching the error model through an
+    // intermediate: neither reaches the dynamics.
+    assert!(!time_routes(W, "PROP_ERR * W"));
+    assert!(!time_routes("  A = if (TIME > 5) 3 else 1\n  W = A * 2", "PROP_ERR * W"));
+    // Straddle: the structural model reading the same name, or a structural
+    // parameter reading the intermediate, sets it.
+    let cl_reads_w = format!("{W}\n  CL2 = CL * W");
+    let src = ruv_indiv_model(&cl_reads_w, "PROP_ERR * W")
+        .replace("pk one_cpt_iv(cl=CL, v=V)", "pk one_cpt_iv(cl=CL2, v=V)");
+    assert!(compiled_model_uses_time_builtin(&parse_full_model(&src).unwrap().model));
+    let src = ruv_indiv_model(
+        "  A = if (TIME > 5) 3 else 1\n  W = A * 2\n  CL2 = CL * A",
+        "PROP_ERR * W",
+    )
+    .replace("pk one_cpt_iv(cl=CL, v=V)", "pk one_cpt_iv(cl=CL2, v=V)");
+    assert!(compiled_model_uses_time_builtin(&parse_full_model(&src).unwrap().model));
+    // The ODE spelling the issue measured, and a dose attribute the engine reads by
+    // name with no textual reader, which counts.
+    let ode = |indiv: &str, mag: &str| {
+        let src = ruv_indiv_model(indiv, mag).replace(
+            "pk one_cpt_iv(cl=CL, v=V)",
+            "ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -(CL/V) * central",
+        );
+        compiled_model_uses_time_builtin(&parse_full_model(&src).unwrap().model)
+    };
+    assert!(!ode(W, "PROP_ERR * W"));
+    assert!(ode("  F1 = if (TIME > 5) 0.5 else 1", "PROP_ERR"));
+    // A θ of the same name declares `W` without reading it: the error model alone
+    // still reads the assigned value (review 1).
+    let src = ruv_indiv_model(W, "PROP_ERR * W")
+        .replace("  theta RUV_K(1.5, 0.0, 10.0)", "  theta RUV_K(1.5, 0.0, 10.0)\n  theta W(2.0)");
+    assert!(!compiled_model_uses_time_builtin(&parse_full_model(&src).unwrap().model));
+    // A name assigned inside an `if` still counts, read or not.
+    assert!(time_routes("  if (TIME > 5) {\n    W2 = 3\n  } else {\n    W2 = 1\n  }", "PROP_ERR"));
+}
+
+/// #3349: the routing flag cleared, the parameter is still evaluated at the time
+/// asked for when a caller reads it back (sdtab, postfit): the `TIME` guard follows
+/// the block's raw read, not the routing flag.
+#[test]
+fn time_read_only_by_error_model_still_evaluates_at_the_record_time() {
+    let src = ruv_indiv_model("  W = if (TIME > 5) 3 else 1", "PROP_ERR * W");
+    let model = parse_full_model(&src).unwrap().model;
+    assert!(!compiled_model_uses_time_builtin(&model));
+    let w = model.indiv_param_names.iter().position(|n| n == "W").unwrap();
+    let theta = model.default_params.theta.clone();
+    let cov = HashMap::from([("WT".to_string(), 70.0)]);
+    let at = |t| model.indiv_param_values(&theta, &[0.0], &cov, t, None)[w];
+    assert_eq!((at(1.0), at(10.0)), (1.0, 3.0));
+}
+
 /// A θ- and covariate-dependent definition, through a chain of two names: the
 /// runtime value follows the per-observation covariate, and the θ-derivative
 /// program (the adjoint's) sees the inlined θ, so the magnitude counts as
@@ -11848,6 +12032,9 @@ fn cmt_line_magnitude_follows_the_rows_endpoint() {
     assert_eq!(rows[0], vec![1.0, 1.5], "CMT=1, EARLY=1");
     assert_eq!(rows[1], vec![1.0, 1.0], "CMT=1, EARLY=0");
     assert_eq!(rows[2], vec![1.0, 1.0], "CMT=2 is bare");
+    // #3251: the endpoint's factor marks its σ scaled (no CV%), the bare one not.
+    let m = model.ruv_magnitude.as_ref().unwrap();
+    assert_eq!((m.scales_slot(0), m.scales_slot(1)), (false, true));
 }
 
 #[test]
@@ -11920,7 +12107,7 @@ fn endpoint_magnitude_keeps_the_plain_line_rules() {
         ("ADD_ERR_PD * ETA_CL", "random effect"),
         // `CL` is η-bearing in [individual_parameters] (#2915), not undeclared.
         ("ADD_ERR_PD * CL", "`CL`, which [individual_parameters] assigns"),
-        ("ADD_ERR_PD * IPRED", "may not reference `IPRED`"),
+        ("ADD_ERR_PD * PRED", "may not reference `PRED`"),
         ("ADD_ERR_PD * NOPE", "undeclared covariate `NOPE`"),
     ] {
         let err = expect_parse_err(&pkpd_magnitude_str(&format!(
@@ -13954,6 +14141,49 @@ fn test_diffusion_block_fix_flag() {
     assert!(m.default_params.theta_fixed[idx], "DIFF_CENTRAL should be FIX");
 }
 
+/// `(index, lower, upper, fixed)` of `DIFF_CENTRAL` in a parsed diffusion model.
+fn diff_central_bounds(diffusion_lines: &str) -> (f64, f64, f64, bool) {
+    let parsed = parse_full_model(&minimal_ode_model_with_diffusion(diffusion_lines)).unwrap();
+    let p = &parsed.model.default_params;
+    let idx = parsed.model.theta_names.iter().position(|n| n == "DIFF_CENTRAL").unwrap();
+    (p.theta[idx], p.theta_lower[idx], p.theta_upper[idx], p.theta_fixed[idx])
+}
+
+#[test]
+fn test_diffusion_block_default_bounds() {
+    assert_eq!(diff_central_bounds("  central ~ 0.05"), (0.05, 0.0, f64::INFINITY, false));
+}
+
+#[test]
+fn test_diffusion_block_explicit_bounds() {
+    // #19: `STATE ~ init (lower, upper)` sets the DIFF_<STATE> theta bounds.
+    assert_eq!(diff_central_bounds("  central ~ 0.1 (1e-6, 100.0)"), (0.1, 1e-6, 100.0, false));
+    assert_eq!(diff_central_bounds("  central ~ 0.1(1e-6,100)"), (0.1, 1e-6, 100.0, false));
+    assert_eq!(diff_central_bounds("  central ~ 0.1 (1e-6, 100.0) FIX"), (0.1, 1e-6, 100.0, true));
+    assert_eq!(
+        diff_central_bounds("  central ~ 0.1 (1e-6, 100.0) # note"),
+        (0.1, 1e-6, 100.0, false)
+    );
+}
+
+#[test]
+fn test_diffusion_block_rejects_bad_bounds() {
+    for (line, needle) in [
+        // trailing text used to be silently dropped by the unanchored regex
+        ("  central ~ 0.1 (1e-6)", "invalid line"),
+        ("  central ~ 0.1 junk", "invalid line"),
+        ("  central ~ 0.1 (-1, 100)", "0 <= lower < upper"),
+        ("  central ~ 0.1 (1, 1)", "0 <= lower < upper"),
+        ("  central ~ 0.1 (0.2, 100)", "outside its bounds"),
+        ("  central ~ 200 (0.2, 100)", "outside its bounds"),
+    ] {
+        let Err(err) = parse_full_model(&minimal_ode_model_with_diffusion(line)) else {
+            panic!("`{line}` must be rejected")
+        };
+        assert!(err.contains(needle), "`{line}`: expected `{needle}` in: {err}");
+    }
+}
+
 #[test]
 fn test_diffusion_block_unknown_state_error() {
     let src = minimal_ode_model_with_diffusion("  depot ~ 0.01");
@@ -15148,7 +15378,7 @@ fn test_scaling_intermediate_keeps_the_analytic_readout_path() {
     }
 }
 
-/// `obs_scale` is a subject-static divisor, so a `TIME` reference in it is
+/// An `obs_scale` expression is handed no time, so a `TIME` reference in it is
 /// rejected (#1028). Routing that reference through an intermediate must not
 /// launder it — the inlining happens before the check.
 #[test]
@@ -15156,7 +15386,7 @@ fn test_scaling_intermediate_cannot_smuggle_time_into_obs_scale() {
     let src = analytical_model_with_scaling(Some("  K = 1 + TIME\n  obs_scale = K\n"));
     let err = parse_model_string(&src).expect_err("TIME in obs_scale must be rejected");
     assert!(
-        err.contains("subject-static divisor"),
+        err.contains("has no `TIME` of its own"),
         "expected the obs_scale TIME rejection, got: {}",
         err
     );
@@ -16363,9 +16593,8 @@ fn scaling_obs_scale_indiv_param_is_not_a_covariate() {
     );
 }
 
-/// `obs_scale` is a subject-static divisor — `apply_scaling` evaluates it once per
-/// subject at t = 0 and divides the whole prediction vector by the result — so a
-/// `TIME` reference in it would always read the t=0 value. Reject it (naming Form C
+/// An `obs_scale` expression is evaluated per observation (#3248) but handed no time,
+/// so a `TIME` reference in it would always read the t=0 default. Reject it (naming Form C
 /// as the place for a time-dependent readout) rather than serve the silent
 /// collapse. Both spellings of the built-in are caught.
 #[test]
@@ -16375,9 +16604,12 @@ fn scaling_obs_scale_rejects_the_time_builtin() {
         let err =
             parse_model_string(&src).expect_err("obs_scale referencing TIME must be rejected");
         assert!(
-            err.contains("subject-static") && err.contains("y = <expr>"),
-            "error for `{expr}` must explain the subject-static divisor and point at \
-             Form C, got: {err}"
+            err.contains("no `TIME` of its own")
+                && err.contains("individual parameter the scale reads")
+                && err.contains("y = <expr>")
+                && !err.contains("subject-static"),
+            "error for `{expr}` must say the expression has no TIME, point at an individual \
+             parameter and at Form C, and not call the divisor subject-static (#3248), got: {err}"
         );
     }
 }
@@ -16864,7 +17096,7 @@ fn dm_reference(e: &Expression, vars: &[Dm], covs: &[f64], time: f64) -> Dm {
                 BinOp::Mul => a * b,
                 BinOp::Div if b.value.abs() < 1e-30 => Dm::constant(0.0),
                 BinOp::Div => a / b,
-                BinOp::Mod => unreachable!("not used by these fixtures"),
+                BinOp::Mod | BinOp::Shape(..) => unreachable!("not used by these fixtures"),
             }
         }
         Expression::UnaryFn(name, arg) if name == "exp" => {
@@ -18838,6 +19070,7 @@ fn parse_derived_per_row() {
             time: 1.0,
             tafd: 1.0,
             tad: 1.0,
+            cmt: 1.0,
             prev_derived: &prev_derived,
             compartments: &[],
             compartment_names: &[],
@@ -18873,6 +19106,7 @@ fn parse_derived_two_arg_max_at_statement_top_level() {
             time: 1.0,
             tafd: 1.0,
             tad: 1.0,
+            cmt: 1.0,
             prev_derived: &prev_derived,
             compartments: &[],
             compartment_names: &[],
@@ -18910,6 +19144,7 @@ fn parse_derived_clamp_is_unambiguous() {
             time: 1.0,
             tafd: 1.0,
             tad: 1.0,
+            cmt: 1.0,
             prev_derived: &prev_derived,
             compartments: &[],
             compartment_names: &[],
@@ -18971,10 +19206,114 @@ fn parse_derived_aggregate_rejects_trailing_tokens() {
         Err(e) => e,
     };
     assert!(
-        err.contains("unexpected token(s) after"),
+        err.contains(
+            "`max(…)` is an aggregate over the subject's rows and must be the whole \
+                      right-hand side"
+        ),
         "expected the trailing-token error, got: {}",
         err
     );
+}
+
+/// A8 (#3423): `at(expr, time = T)` / `at(expr, tad = X)` parses to [`DerivedKind::At`] with its
+/// target and `cmt`, and every malformed call is refused with a message naming its own cause.
+#[test]
+fn parse_derived_at_forms() {
+    use crate::types::AtTarget;
+    let at_of = |line: &str| {
+        parse_full_model(&minimal_model_with_derived(line)).map(|p| {
+            let spec = &p.model.derived_exprs[0];
+            match &spec.kind {
+                DerivedKind::At { target, cmt, .. } => (*target, *cmt, spec.dense_prediction),
+                _ => panic!("`{line}`: expected at()"),
+            }
+        })
+    };
+    assert_eq!(at_of("X = at(IPRED, tad=12)"), Ok((AtTarget::Tad(12.0), None, true)));
+    assert_eq!(at_of("X = at(IPRED, time=24)"), Ok((AtTarget::Time(24.0), None, true)));
+    assert_eq!(at_of("X = at(IPRED / 2, TAD = 12)"), Ok((AtTarget::Tad(12.0), None, true)));
+    assert_eq!(at_of("X = at(IPRED, tad=0)"), Ok((AtTarget::Tad(0.0), None, true)));
+    assert_eq!(at_of("X = at(IPRED, time=-1)"), Ok((AtTarget::Time(-1.0), None, true)));
+    assert_eq!(at_of("X = at(IPRED, tad=12, cmt=1)"), Ok((AtTarget::Tad(12.0), Some(1), true)));
+    // No prediction read: no dense-grid warning gate.
+    assert_eq!(at_of("X = at(CL, time=3)"), Ok((AtTarget::Time(3.0), None, false)));
+    for (bad, needle, absent) in [
+        ("X = at(IPRED)", "needs exactly one of `time=` / `tad=`", "unknown"),
+        ("X = at(IPRED, cmt=1)", "needs exactly one of `time=` / `tad=`", "unknown"),
+        ("X = at(IPRED, tad=12, time=3)", "needs exactly one of `time=` / `tad=`", "unknown"),
+        ("X = at(IPRED, tad=-1)", "`tad=` must be zero or positive, got -1", "number"),
+        ("X = at(IPRED, tad=nan)", "`tad=` takes a number, got `nan`", "positive"),
+        ("X = at(IPRED, time=1e999)", "`time=` must be finite, got inf", "positive"),
+        ("X = at(IPRED, CL, tad=12)", "takes one expression; the rest are keyword", "unknown"),
+        ("X = at(tad=12)", "takes an expression first", "exactly one"),
+        ("X = at(IPRED, step=0.1, tad=12)", "unknown keyword argument `step` for `at()`", "DV"),
+        ("X = at(IPRED, window=12, tad=12)", "unknown keyword argument `window`", "DV"),
+        ("X = at(IPRED, tad=12, cmt=0)", "`cmt=` takes a compartment number", "exactly one"),
+        ("X = at(DV, tad=12)", "`DV` exists only at the observations", "step"),
+        // `one_cpt_iv` has one compartment (`check_derived_cmts`).
+        ("X = at(IPRED, tad=12, cmt=2)", "`cmt = 2` names no compartment", "exactly one"),
+        ("X = at(IPRED, tad=12) * 2", "must be the whole right-hand side", "unexpected token"),
+    ] {
+        let err = at_of(bad).err().unwrap_or_else(|| panic!("`{bad}` must be refused"));
+        assert!(err.contains(needle), "`{bad}`: {err}");
+        assert!(!err.contains(absent), "`{bad}` must not say {absent:?}: {err}");
+    }
+}
+
+/// A9 (#3423): an aggregate or `at()` anywhere but the whole right-hand side fails with the one
+/// sentence the trailing case uses, not a missing parenthesis or an unknown function; the
+/// numeric `max(a, b)` / `min(a, b)` still nests.
+#[test]
+fn parse_derived_nested_aggregate_must_be_the_whole_rhs() {
+    let err_of = |line: &str| {
+        parse_full_model(&minimal_model_with_derived(line))
+            .err()
+            .unwrap_or_else(|| panic!("`{line}` must be refused"))
+    };
+    let trailing = err_of("X = max(IPRED, step=0.1) * 2");
+    for (line, f) in [
+        ("X = 2 * max(IPRED, window=12, step=0.1)", "max"),
+        ("X = 2 * min(IPRED, window=12, step=0.1)", "min"),
+        ("X = 2 * max(IPRED)", "max"),
+        // An empty call is refused, not a panic (#3463 review round 2).
+        ("X = 2 * max()", "max"),
+        ("X = 2 * min()", "min"),
+        ("X = 1 + max(IPRED, DV > 0)", "max"),
+        ("X = 2 * tmax(IPRED, step=0.1)", "tmax"),
+        ("X = 2 * integral(IPRED, window=12)", "integral"),
+        ("X = 2 * at(IPRED, tad=12)", "at"),
+        ("X = max(2 * max(IPRED, step=0.1), 1)", "max"),
+    ] {
+        let err = err_of(line);
+        assert!(
+            err.contains(&format!(
+                "`{f}(…)` is an aggregate over the subject's rows and must be \
+                                   the whole right-hand side"
+            )),
+            "`{line}`: {err}"
+        );
+        assert!(err.contains("`X = 2 * CMAX`"), "`{line}`: {err}");
+        for absent in ["Missing closing parenthesis", "exactly two arguments", "unknown function"] {
+            assert!(!err.contains(absent), "`{line}` must not say {absent:?}: {err}");
+        }
+        // The nested and the trailing case share one message function.
+        if f == "max" {
+            assert_eq!(err.replace("`X`", ""), trailing.replace("`X`", ""), "`{line}`");
+        }
+    }
+    // A nested numeric call with the wrong argument count keeps the shared parser's message
+    // (#3463 review row 4):
+    // three plain arguments are not the aggregate's shape.
+    for line in ["X = 2 * max(CL, V, 3)", "X = 2 * min(CL, V, 3)"] {
+        let err = err_of(line);
+        assert!(err.contains("takes 2 arguments, but a third `,` was found"), "`{line}`: {err}");
+        assert!(!err.contains("is an aggregate over the subject's rows"), "`{line}`: {err}");
+    }
+    for ok in ["X = 2 * max(IPRED, 0.5)", "X = 2 * min(CL, 3)", "X = 1 + max(min(CL, 3), V)"] {
+        let p = parse_full_model(&minimal_model_with_derived(ok))
+            .unwrap_or_else(|e| panic!("`{ok}` must parse: {e}"));
+        assert!(matches!(p.model.derived_exprs[0].kind, DerivedKind::PerRow { .. }), "`{ok}`");
+    }
 }
 
 #[test]
@@ -18999,6 +19338,7 @@ fn parse_derived_sequential_reference() {
             time: 1.0,
             tafd: 1.0,
             tad: 1.0,
+            cmt: 1.0,
             prev_derived: &prev_derived,
             compartments: &[],
             compartment_names: &[],
@@ -19020,6 +19360,7 @@ fn parse_derived_sequential_reference() {
             time: 1.0,
             tafd: 1.0,
             tad: 1.0,
+            cmt: 1.0,
             prev_derived: &prev_derived,
             compartments: &[],
             compartment_names: &[],
@@ -19190,6 +19531,7 @@ fn mod_operator_euclidean() {
                 time: 0.0,
                 tafd: 0.0,
                 tad: 0.0,
+                cmt: 1.0,
                 prev_derived: &prev,
                 compartments: &[],
                 compartment_names: &[],
@@ -19222,6 +19564,7 @@ fn floor_ceil_round_functions() {
                 time: 0.0,
                 tafd: 0.0,
                 tad: 0.0,
+                cmt: 1.0,
                 prev_derived: &prev,
                 compartments: &[],
                 compartment_names: &[],
@@ -19254,6 +19597,7 @@ fn macheps_available_in_derived() {
             time: 1.0,
             tafd: 1.0,
             tad: 0.0, // zero
+            cmt: 1.0,
             prev_derived: &prev,
             compartments: &[],
             compartment_names: &[],
@@ -19919,6 +20263,7 @@ fn derived_resolves_covariate_case_insensitively() {
             time: 0.0,
             tafd: 0.0,
             tad: 0.0,
+            cmt: 1.0,
             prev_derived: &prev,
             compartments: &[],
             compartment_names: &[],
@@ -24145,10 +24490,11 @@ fn a_time_dependent_hazard_does_not_make_the_pk_block_non_autonomous() {
     );
 }
 
-/// The narrowing is scoped to joint models by construction: with no injected
-/// lines the filter is empty and the new flag *is* the old one. Asserted for
-/// both a time-reading and an autonomous RHS, and in a build without the
-/// `survival` feature this is the only shape that exists.
+/// The `__chz` narrowing is scoped to joint models by construction: with no
+/// injected lines the filter removes only dead assignments (#1931), so on a
+/// program without one the new flag *is* the old one. Asserted for both a
+/// time-reading and an autonomous RHS, and in a build without the `survival`
+/// feature this is the only shape that exists.
 #[test]
 fn without_an_event_model_the_narrow_flag_equals_the_wide_one() {
     fn flags(term: &str) -> (bool, bool, bool) {
@@ -24192,6 +24538,46 @@ fn without_an_event_model_the_narrow_flag_equals_the_wide_one() {
             "pk_reads_absolute_time on `{term}` with no [event_model]"
         );
     }
+}
+
+/// #1931: the PK-block view is kill-aware. A `TIME` read in an `[odes]` intermediate that a
+/// later line overwrites before any derivative reads it never reaches a state, so the PK block
+/// is autonomous — while the wide flag, which asks whether any statement reads `TIME` at all,
+/// still says yes (the straddle). With the kill removed, or the overwrite inside one `if` arm,
+/// the read reaches `central` and the PK block is non-autonomous.
+#[test]
+fn a_killed_time_read_does_not_make_the_pk_block_non_autonomous() {
+    fn flags(body: &str) -> (bool, bool) {
+        let src = format!(
+            r"
+[parameters]
+  theta TVCL(1.0, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+[odes]
+{body}
+  d/dt(central) = -K * (CL/V) * central
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"
+        );
+        let m = parse_model_string(&src).expect("parse");
+        let p = m.ode_spec.as_ref().and_then(|o| o.rhs_program.as_ref()).expect("rhs program");
+        (p.reads_model_time(), p.pk_reads_model_time())
+    }
+    assert_eq!(flags("  K = 1.0 + 0.01 * TIME\n  K = 2.0"), (true, false), "killed TIME read");
+    assert_eq!(flags("  K = 1.0 + 0.01 * TIME"), (true, true), "live twin");
+    assert_eq!(
+        flags("  K = 1.0 + 0.01 * TIME\n  if (central > 1.0) {\n    K = 2.0\n  }"),
+        (true, true),
+        "an overwrite inside one `if` arm is not a kill"
+    );
 }
 
 /// The exclusion is keyed on the **slot** the parser injected, never on the name.
@@ -27993,11 +28379,11 @@ fn the_pattern_three_pair_straddles_the_old_gate() {
         Expression::BinOp(Box::new(Expression::Theta(1)), BinOp::Add, Box::new(Expression::Eta(1)));
     let three = Expression::BinOp(Box::new(two.clone()), BinOp::Add, Box::new(Expression::Eta(2)));
     assert_eq!(
-        classify_expr(&two, 4).map(|c| c.param_type),
+        classify_expr(&two, 4, 4).map(|c| c.param_type),
         Some(Additive),
         "twin 1 must be the old Pattern 3"
     );
-    assert_eq!(classify_expr(&three, 4), None, "twin 2 must miss every pattern");
+    assert_eq!(classify_expr(&three, 4, 4), None, "twin 2 must miss every pattern");
 
     let base = "  CL = TVCL * exp(ETA_CL)\n";
     let m1 = eta_scale_model(&format!("{base}  V = TVV + ETA_V"), "");
@@ -29630,8 +30016,8 @@ fn assert_inliner_matches_eager(
         n += 1;
         changed += usize::from(format!("{raw:?}") != format!("{want:?}"));
         assert_eq!(
-            format!("{:?}", classify_mu_ref(view, tn, en, &[])),
-            format!("{:?}", classify_mu_ref(want, tn, en, &[])),
+            format!("{:?}", classify_mu_ref(view, tn, en, en.len(), &[])),
+            format!("{:?}", classify_mu_ref(want, tn, en, en.len(), &[])),
             "{label}: `{name}` mu-ref"
         );
         // A group's typical value compares by value: the program keeps each
@@ -30656,7 +31042,7 @@ fn too_many_unbound_parameters_for_the_free_slots_is_refused() {
 /// `--features survival`"), so an ungated test here is red in the `--features ci` job and
 /// green in the one that has it. `cargo check --tests` cannot see it — the gate is the
 /// parser's answer at run time, not a compile error.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 fn time_taint_model(ip: &str) -> CompiledModel {
     let m = format!(
         r"
@@ -30691,7 +31077,7 @@ fn time_taint_model(ip: &str) -> CompiledModel {
 }
 
 /// `(name, reads TIME)` pairs, in declaration order, for the model built from `ip`.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 fn time_mask_of(ip: &str) -> Vec<(String, bool)> {
     let model = time_taint_model(ip);
     let mask = model
@@ -30710,7 +31096,7 @@ fn time_mask_of(ip: &str) -> Vec<(String, bool)> {
 
 /// `name`'s entry in the mask; panics if the model has no such parameter, so a renamed
 /// fixture fails loudly instead of silently asserting about nothing.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 fn reads_time(mask: &[(String, bool)], name: &str) -> bool {
     mask.iter()
         .find(|(n, _)| n == name)
@@ -30722,7 +31108,7 @@ fn reads_time(mask: &[(String, bool)], name: &str) -> bool {
 /// is flagged and its time-free siblings are not. Both halves matter — a mask stuck
 /// on `true` (the whole-block flag `uses_time_builtin`, which the refusal must not
 /// use) passes the first assertion and fails the rest.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 #[test]
 fn the_time_mask_flags_only_the_parameter_that_reads_time() {
     let mask = time_mask_of(
@@ -30741,7 +31127,7 @@ fn the_time_mask_flags_only_the_parameter_that_reads_time() {
 /// Taint is **transitive**: a parameter whose own right-hand side never mentions
 /// `TIME` still depends on it through an intermediate that does. The fixpoint is
 /// what finds this; a single straight-line pass would miss the forward reference.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 #[test]
 fn the_time_mask_propagates_through_an_intermediate() {
     let mask = time_mask_of(
@@ -30761,7 +31147,7 @@ fn the_time_mask_propagates_through_an_intermediate() {
 /// no branch body mentions `TIME`: which value `CL` takes is a function of `TIME`.
 /// `V` is assigned in the same `if` to pin that the rule is the condition's, not the
 /// branch's: both are tainted here, and the time-free control is `KA`, outside.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 #[test]
 fn the_time_mask_taints_an_assignment_under_a_time_reading_condition() {
     let mask = time_mask_of(
@@ -30796,7 +31182,7 @@ fn the_time_mask_taints_an_assignment_under_a_time_reading_condition() {
 ///
 /// `AUX` is the control: it is assigned in the `TIME`-reading arm, so it must be tainted
 /// either way, and `KA` outside the `if` must not be.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 #[test]
 fn the_time_mask_taints_an_else_if_body_governed_by_an_earlier_time_condition() {
     let mask = time_mask_of(
@@ -30825,7 +31211,7 @@ fn the_time_mask_taints_an_else_if_body_governed_by_an_earlier_time_condition() 
 
 /// No `TIME` anywhere in `[individual_parameters]` ⇒ every entry is `false`. The
 /// straddle against the three tests above, and the fast path the #1853 gate exits on.
-#[cfg(feature = "survival")]
+#[cfg(feature = "markov")]
 #[test]
 fn the_time_mask_is_empty_for_a_time_free_block() {
     let ip = "  CL   = TVCL * exp(ETA_CL)\n\
@@ -33564,8 +33950,8 @@ fn profile_accepts_every_affine_route_with_a_data_coefficient() {
     parse_full_model(&f1).unwrap_or_else(|e| panic!("F1: {e}"));
 }
 
-/// Through a function, a power, a remainder or an inline `if`: the construct and
-/// the site are named.
+/// Through a function, a power, a remainder, a shape transform or an inline `if`: the
+/// construct and the site are named.
 #[test]
 fn profile_refuses_a_route_through_a_function_power_or_inline_if() {
     for (indiv, y, construct, at) in [
@@ -33585,6 +33971,14 @@ fn profile_refuses_a_route_through_a_function_power_or_inline_if() {
             "  BASE = TVE0 + ETA_E0 + ETA_EM",
             "BASE + PLACEBO[STUDY] mod 2",
             "a remainder (`mod`)",
+            "in the `y` readout",
+        ),
+        // Nonlinear, but its second argument is data, which the generic binary
+        // arm reads as a data coefficient (#1716).
+        (
+            "  BASE = TVE0 + ETA_E0 + ETA_EM",
+            "BASE + boxcox(PLACEBO[STUDY], 0.5)",
+            "`boxcox(...)`",
             "in the `y` readout",
         ),
         (
@@ -34462,10 +34856,10 @@ mod analytic_hazard_time_1919 {
             let model =
                 parse_model_string(&model(&ip, "  family = exponential\n  scale = LAM", ""))
                     .unwrap_or_else(|e| panic!("{label}: must parse, got: {e}"));
-            assert!(
-                compiled_model_uses_time_builtin(&model),
-                "{label}: straddle — the block must read TIME"
-            );
+            // The raw read: the routing flag is clear here, since no value the
+            // model reads depends on `TIME` (#3349).
+            let program = model.indiv_param_partials.indiv_param_program().as_ref().unwrap();
+            assert!(program.reads_time_builtin(), "{label}: straddle — the block must read TIME");
         }
     }
 
@@ -34911,7 +35305,7 @@ fn a_log_normal_pattern_is_resolved_by_use() {
     );
     for e in [&mul, &sum] {
         assert_eq!(
-            classify_expr(e, 4).map(|c| c.param_type),
+            classify_expr(e, 4, 4).map(|c| c.param_type),
             Some(LogNormal),
             "{e:?} must be a log-normal pattern"
         );
@@ -35918,7 +36312,7 @@ fn a_theta_dependent_gather_index_selects_its_level_in_the_recording() {
         })],
     };
     let run = |bc: &Bytecode, th1: f64| {
-        kj::begin();
+        let _rec = kj::begin();
         let th = [kj::Tr::theta(0, 5.0), kj::Tr::theta(1, th1)];
         let y = eval_bytecode_g(bc, &th, &[], &[2.0], &[], &[], &mut Vec::new());
         (y.recorded(), kj::end(Some(vec![y.reg()])))
@@ -36497,4 +36891,1312 @@ fn mstep_optimizer_accepts_newton_and_names_it_in_the_error() {
     assert_eq!(opts.mstep_optimizer, MstepOptimizer::Newton);
     let err = apply_fit_option(&mut opts, "mstep_optimizer", "adam").unwrap_err();
     assert!(err.contains("bobyqa/lbfgs/newton"), "{err}");
+}
+
+// ── #1716: symbolic partials through a shape transform ──────────────────────
+
+/// The symbolic `IndivParamPartials` of a shaped parameter match FD of
+/// `pk_param_fn`, for every θ (the shape θ included) and every η: the
+/// `differentiate_with_chain` arm `∂h = ∂h/∂η·l' + ∂h/∂s·r'`.
+/// Dies under: the `DEta`/`DShape` partial nodes swapped, or either term of the
+/// chain dropped.
+#[test]
+fn indiv_partials_through_shape_transforms_match_fd() {
+    let model_str = "
+[parameters]
+  theta TVCL(7.5)
+  theta TVV(75.0)
+  theta TVKA(1.05)
+  theta LAMBDA(0.4)
+  theta NU(6.0)
+  theta LJD(0.7)
+  omega ETA_CL ~ 0.135
+  omega ETA_V  ~ 0.135
+  omega ETA_KA ~ 0.225
+  sigma EPS ~ 0.245
+
+[individual_parameters]
+  CL = TVCL * exp(boxcox(ETA_CL, LAMBDA))
+  V  = TVV  * exp(tdist(ETA_V, NU))
+  KA = TVKA * exp(johndraper(ETA_KA, LJD))
+
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+
+[error_model]
+  DV ~ proportional(EPS)
+";
+    let parsed = parse_full_model(model_str).unwrap();
+    let m = &parsed.model;
+    let partials = &m.indiv_param_partials;
+    assert_eq!(*partials.names(), vec!["CL", "V", "KA"]);
+    let theta = &[7.5, 75.0, 1.05, 0.4, 6.0, 0.7];
+    let cov: HashMap<String, f64> = HashMap::new();
+    for eta in [[0.3, -0.25, 0.4], [-0.35, 0.2, -0.15]] {
+        for i in 0..3 {
+            for k in 0..theta.len() {
+                let sym = eval_partial(partials, i, DiffAxis::Theta(k), theta, &eta, &cov);
+                let fd = fd_d_theta(m, i, k, theta, &eta, &cov);
+                assert!(
+                    (sym - fd).abs() < 1e-6 * sym.abs().max(fd.abs()).max(1e-8),
+                    "∂{}/∂θ_{k} at {eta:?}: sym={sym}, fd={fd}",
+                    partials.names()[i],
+                );
+            }
+            for k in 0..3 {
+                let sym = eval_partial(partials, i, DiffAxis::Eta(k), theta, &eta, &cov);
+                let fd = fd_d_eta(m, i, k, theta, &eta, &cov);
+                assert!(
+                    (sym - fd).abs() < 1e-6 * sym.abs().max(fd.abs()).max(1e-8),
+                    "∂{}/∂η_{k} at {eta:?}: sym={sym}, fd={fd}",
+                    partials.names()[i],
+                );
+            }
+        }
+    }
+}
+
+// ---- residual magnitudes that read the prediction (#3121) ------------------------------
+
+/// A compartment-free model with structural name `EFF` and readout `y`, under `error`.
+fn ipred_magnitude_str(error: &str) -> String {
+    format!(
+        "[parameters]
+  theta TVE0(5.0)
+  theta A(1.0)
+  theta B(0.1)
+  omega ETA_E0 ~ 0.1
+  sigma EPS ~ 1.0 FIX
+[covariates]
+  NIND continuous
+[individual_parameters]
+  E0 = TVE0 + ETA_E0
+[structural_model]
+  EFF = 0.5 * TIME
+  y = E0 - EFF
+[error_model]
+  {error}
+"
+    )
+}
+
+/// `IPRED` is readable in a magnitude, on a plain line and on a `CMT=N:` line; `PRED`,
+/// `DV` and η stay refused there, and an IPRED-free model reads no prediction.
+#[test]
+fn ipred_in_a_magnitude_parses_and_the_rest_of_the_scope_holds() {
+    let m = parse_model_string(&ipred_magnitude_str(
+        "DV ~ additive(EPS * A * exp(B * IPRED) / sqrt(NIND))",
+    ))
+    .unwrap();
+    assert!(m.ruv_reads_prediction() && m.has_f_dependent_variance());
+    assert!(m.has_theta_dependent_ruv_magnitude(), "the leaves read A and B");
+    let m = parse_model_string(&ipred_magnitude_str("DV ~ additive(EPS * A)")).unwrap();
+    assert!(!m.ruv_reads_prediction() && !m.has_f_dependent_variance());
+    for (arg, want) in [
+        ("EPS * (1 + PRED)", "may not reference `PRED`"),
+        ("EPS * (1 + DV)", "may not reference `DV`"),
+        ("EPS * exp(ETA_E0 * IPRED)", "random effect"),
+    ] {
+        let err = expect_parse_err(&ipred_magnitude_str(&format!("DV ~ additive({arg})")));
+        assert!(err.contains(want), "{arg}: {err}");
+    }
+    let cmt = pkpd_magnitude_str(
+        "  CMT=1: DV ~ additive(ADD_ERR_PD)\n  CMT=2: DV ~ additive(ADD_ERR_PD * sqrt(1 + IPRED))\n",
+    );
+    assert!(parse_model_string(&cmt).unwrap().ruv_reads_prediction());
+}
+
+/// `IPRED` is the natural-scale prediction: under LTBS, where `f` is its log, the program
+/// reads `exp(f)`. At `f = ln 4` the magnitude `1 + IPRED` is `5`, not `1 + ln 4`.
+#[test]
+fn ipred_in_a_magnitude_is_natural_scale_under_ltbs() {
+    for (error, want) in [
+        ("log(DV) ~ additive(EPS * (1 + IPRED))", 5.0),
+        ("DV ~ additive(EPS * (1 + IPRED))", 1.0 + 4f64.ln()),
+    ] {
+        let m = parse_model_string(&ipred_magnitude_str(error)).unwrap();
+        let rm = m.ruv_magnitude.as_ref().unwrap();
+        let row = rm.eval_obs(&m.default_params.theta, &HashMap::new(), 1.0, 0.0);
+        let prog = crate::stats::residual_error::slot_fmag(&row, 1, 0).expect("a tail");
+        let h = crate::stats::residual_error::eval_fmag(prog, |a| a, 4f64.ln());
+        assert!((h - want).abs() < 1e-14, "{error}: {h} vs {want}");
+    }
+}
+
+/// A construct the program cannot carry is refused by name, never mis-evaluated.
+#[test]
+fn ipred_under_an_unsupported_construct_is_refused() {
+    for (arg, want) in [
+        ("EPS * floor(IPRED)", "`floor(...)` cannot take `IPRED`"),
+        ("EPS * (if (IPRED > 1) 2 else 1)", "an `if`, `min` or `max` cannot take `IPRED`"),
+        // `max` desugars to a conditional; the message must name what the user wrote.
+        ("EPS * max(1, IPRED)", "an `if`, `min` or `max` cannot take `IPRED`"),
+    ] {
+        let err = expect_parse_err(&ipred_magnitude_str(&format!("DV ~ additive({arg})")));
+        assert!(err.contains(want), "{arg}: {err}");
+    }
+}
+
+/// `weight =` and a power exponent stay prediction-free, and the refusal names what the
+/// user wrote: a `weight =` is never called the magnitude it desugars into (#3121).
+#[test]
+fn ipred_refusals_name_the_construct_the_user_wrote() {
+    let err = expect_parse_err(&ipred_magnitude_str(
+        "DV ~ additive(EPS) weight = (1 + abs(IPRED)) / sqrt(NIND)",
+    ));
+    assert!(err.contains("`weight =` expression may not reference `IPRED`"), "{err}");
+    assert!(err.contains("property of the datum"), "{err}");
+    assert!(!err.contains("residual-magnitude"), "{err}");
+    let err = expect_parse_err(&ipred_magnitude_str("DV ~ power(EPS, 1 + IPRED)"));
+    assert!(err.contains("power exponent may not reference `IPRED`"), "{err}");
+    assert!(err.contains("may be read in a residual-magnitude expression"), "{err}");
+    assert!(!err.contains("property of the datum"), "{err}");
+    // The allowed-names list is the construct's own (#3125 review 4): a magnitude may read
+    // `IPRED` and its sigma, a power exponent neither.
+    let err = expect_parse_err(&ipred_magnitude_str("DV ~ additive(EPS * (1 + PRED))"));
+    assert!(err.contains("TAD, IPRED, covariates") && err.contains("and the sigma"), "{err}");
+    let err = expect_parse_err(&ipred_magnitude_str("DV ~ power(EPS, 1 + PRED)"));
+    assert!(err.contains("power exponent may not reference `PRED`"), "{err}");
+    assert!(!err.contains("IPRED, covariates") && !err.contains("sigma"), "{err}");
+}
+
+/// A declared `IPRED` covariate would be the column everywhere else and the prediction in
+/// the magnitude, silently (#3125 review 1): refused, naming both readings. Without the
+/// declaration the same magnitude reads the prediction.
+#[test]
+fn a_declared_ipred_covariate_is_not_silently_read_as_the_prediction() {
+    let error = "DV ~ additive(EPS * (1 + abs(IPRED)))";
+    let declared =
+        ipred_magnitude_str(error).replace("  NIND continuous\n", "  IPRED continuous\n");
+    let err = expect_parse_err(&declared);
+    assert!(err.contains("references `IPRED`") && err.contains("individual prediction"), "{err}");
+    assert!(err.contains("covariate named `IPRED` is also declared"), "{err}");
+    assert!(parse_model_string(&ipred_magnitude_str(error)).unwrap().ruv_reads_prediction());
+}
+
+/// A `[structural_model]` name is a prediction-side name, not an undeclared covariate:
+/// the message points to `IPRED`, not to `[covariates]` (where declaring it is a second
+/// refusal). Both constructs, and every block that assigns one: a `[structural_model]`
+/// intermediate and readout, an `[odes]` state and an indexed `[scaling]` readout.
+#[test]
+fn a_structural_name_in_a_magnitude_or_weight_gets_its_own_message() {
+    let ode = |error: &str| {
+        pkpd_magnitude_str(&format!("  CMT=1: {error}\n  CMT=2: DV ~ proportional(PROP_ERR_PK)\n"))
+    };
+    for (src, what, name) in [
+        (
+            ipred_magnitude_str("DV ~ additive(EPS * (1 + abs(EFF)))"),
+            "residual-magnitude expression",
+            "EFF",
+        ),
+        (
+            ipred_magnitude_str("DV ~ additive(EPS) weight = 1 + abs(y)"),
+            "`weight =` expression",
+            "y",
+        ),
+        (
+            ode("DV ~ additive(ADD_ERR_PD * (1 + effect))"),
+            "residual-magnitude expression",
+            "effect",
+        ),
+        (ode("DV ~ additive(ADD_ERR_PD * (1 + y))"), "residual-magnitude expression", "y"),
+    ] {
+        let err = expect_parse_err(&src);
+        assert!(err.contains(&format!("{what} references `{name}`")), "{name}: {err}");
+        assert!(err.contains("[structural_model] / [scaling] / [odes]"), "{name}: {err}");
+        assert!(
+            err.contains("prediction as `IPRED`") && err.contains("intermediate"),
+            "{name}: {err}"
+        );
+        assert!(!err.contains("[covariates]"), "{name}: {err}");
+    }
+    // A genuinely undeclared name keeps the covariate advice.
+    let err = expect_parse_err(&ipred_magnitude_str("DV ~ additive(EPS * NOPE)"));
+    assert!(err.contains("undeclared covariate `NOPE`") && err.contains("[covariates]"), "{err}");
+}
+
+// ── #3150: an `omega NAME ~ 0 FIX` placeholder is held at 0 and dropped ──────────────────────
+
+/// A one-compartment model with two live ηs; `decl` adds placeholders to `[parameters]`, `cl`
+/// and `v` are the individual-parameter right-hand sides, `extra` is appended to `[error_model]`.
+fn zero_eta_src(decl: &str, cl: &str, v: &str, extra: &str) -> String {
+    format!(
+        "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(12.0, 1.0, 500.0)\n  \
+         omega ETA_CL ~ 0.15\n  omega ETA_V ~ 0.1\n{decl}  sigma PROP ~ 0.1 (sd)\n\
+         [individual_parameters]\n  CL = {cl}\n  V = {v}\n[structural_model]\n  \
+         pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP)\n{extra}"
+    )
+}
+
+fn dropped_note(m: &CompiledModel) -> Option<&str> {
+    crate::types::dropped_zero_eta_note(m)
+}
+
+/// The placeholders go whole, in every form they take in a sum and outside one, and what is
+/// left is the model written without them: the same ηs, and the same individual parameters
+/// bit for bit. Mutation: have the pass drop the declaration but not rewrite the expressions,
+/// and the model fails to parse (`ETA_Z1` undeclared); turn the names into `0` without deleting
+/// the terms, and the mu-reference of `ETA_CL` is lost.
+#[test]
+fn zero_fix_placeholders_are_dropped_and_leave_the_model_written_without_them() {
+    let decl = "  omega ETA_Z1 ~ 0.0 FIX\n  omega ETA_Z2 ~ 0 FIX\n  omega ETA_Z3 ~ 0.0 FIX\n";
+    // `+ Z`, `- Z`, `Z +` and `-Z +` as the first term, and `Z` where it is not a whole term
+    // (`0.5 * Z`).
+    let with = parse_model_string(&zero_eta_src(
+        decl,
+        "TVCL * exp(ETA_Z3 + ETA_CL + ETA_Z1 - ETA_Z2)",
+        "TVV * exp(-ETA_Z3 + ETA_V) * (1 + 0.5 * ETA_Z1)",
+        "",
+    ))
+    .expect("the model with placeholders parses");
+    let without = parse_model_string(&zero_eta_src(
+        "",
+        "TVCL * exp(ETA_CL)",
+        "TVV * exp(ETA_V) * (1 + 0.5 * 0)",
+        "",
+    ))
+    .expect("the reduced model parses");
+    assert_eq!(with.eta_names, ["ETA_CL", "ETA_V"]);
+    assert_eq!(with.n_eta, 2);
+    assert_eq!(with.default_params.omega.dim(), without.default_params.omega.dim());
+    let note = dropped_note(&with).expect("the dropped placeholders are named");
+    assert!(note.contains("ETA_Z1, ETA_Z2, ETA_Z3") && note.contains("are held at 0"), "{note}");
+    assert!(dropped_note(&without).is_none());
+    let at = |m: &CompiledModel| {
+        let pk = (m.pk_param_fn)(&m.default_params.theta, &[0.3, -0.2], &HashMap::new(), 0.0);
+        format!("{pk:?}")
+    };
+    assert_eq!(at(&with), at(&without), "the individual parameters, bit for bit");
+    // And the structure read from the text: `exp(ETA_CL + 0 - 0)` is no longer recognised as
+    // `TVCL * exp(ETA_CL)`, so a pass that only turned the names into `0` loses the mu-reference
+    // that SAEM and the η re-centring read.
+    let mu = |m: &CompiledModel| {
+        let mut v: Vec<String> = m.mu_refs.iter().map(|(k, r)| format!("{k}: {r:?}")).collect();
+        v.sort();
+        (v, format!("{:?}", m.eta_param_info))
+    };
+    assert_eq!(mu(&with), mu(&without), "mu-references and η parameter info");
+}
+
+/// Everything that keeps a placeholder, one item at a time: an `iiv_on_ruv` that names it, a
+/// `[mixture]` per-class override, a zero block with one name read elsewhere (a block goes
+/// whole or not at all), and a model whose every η is a placeholder (SAEM / IMP / IMPMAP /
+/// Bayes refuse an η-free model, so none goes). Each is asserted both ways: the placeholder is
+/// still declared and the note is absent. Mutation: drop the `declared_once` condition and the
+/// mixture case drops its η; drop the `etas.len() >= …` guard and the all-zero model
+/// loses every η.
+#[test]
+fn a_placeholder_that_anything_else_reads_keeps_its_declaration() {
+    let z1 = "  omega ETA_Z1 ~ 0.0 FIX\n";
+    let sum = "TVCL * exp(ETA_CL + ETA_Z1)";
+    let kept = |name: &str, src: String, still: &[&str]| {
+        let m = parse_model_string(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for n in still {
+            assert!(
+                m.eta_names.iter().any(|e| e == n),
+                "{name}: {n} was dropped: {:?}",
+                m.eta_names
+            );
+        }
+        assert!(dropped_note(&m).is_none(), "{name}: {:?}", dropped_note(&m));
+    };
+    kept("iiv_on_ruv", zero_eta_src(z1, sum, "TVV", "  iiv_on_ruv = ETA_Z1\n"), &["ETA_Z1"]);
+    // A zero block: one name read by `iiv_on_ruv` keeps the whole block.
+    let block = "  block_omega (ETA_Z1, ETA_Z2) = [0, 0, 0] FIX\n";
+    kept(
+        "block with a name read elsewhere",
+        zero_eta_src(
+            block,
+            "TVCL * exp(ETA_CL + ETA_Z1 + ETA_Z2)",
+            "TVV",
+            "  iiv_on_ruv = ETA_Z2\n",
+        ),
+        &["ETA_Z1", "ETA_Z2"],
+    );
+    // A block with a non-zero member is not a placeholder at all.
+    kept(
+        "block with non-zero members",
+        zero_eta_src(
+            "  block_omega (ETA_A, ETA_B) = [0.09, 0.02, 0.04]\n",
+            "TVCL * exp(ETA_CL + ETA_A)",
+            "TVV * exp(ETA_B)",
+            "",
+        ),
+        &["ETA_A", "ETA_B"],
+    );
+    // The `[mixture]` override of a placeholder.
+    kept(
+        "mixture override",
+        MIXTURE_2CLASS
+            .replace("  omega ETA_CL ~ 0.1\n", "  omega ETA_CL ~ 0.1\n  omega ETA_Z1 ~ 0.0 FIX\n")
+            .replace(
+                "  omega(2) ETA_CL ~ 0.4\n",
+                "  omega(2) ETA_CL ~ 0.4\n  omega(2) ETA_Z1 ~ 0.2\n",
+            )
+            .replace("TVCL1 * exp(ETA_CL)", "TVCL1 * exp(ETA_CL + ETA_Z1)"),
+        &["ETA_Z1"],
+    );
+    // No η would remain.
+    let all_zero = "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(12.0, 1.0, 500.0)\n  \
+        omega ETA_Z1 ~ 0.0 FIX\n  omega ETA_Z2 ~ 0.0 FIX\n  sigma PROP ~ 0.1 (sd)\n\
+        [individual_parameters]\n  CL = TVCL * exp(ETA_Z1)\n  V = TVV * exp(ETA_Z2)\n\
+        [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP)\n";
+    kept("no η would remain", all_zero.to_string(), &["ETA_Z1", "ETA_Z2"]);
+}
+
+/// A zero `FIX` block goes whole.
+#[test]
+fn a_zero_fix_block_goes_whole() {
+    let block = parse_model_string(&zero_eta_src(
+        "  block_omega (ETA_Z1, ETA_Z2) = [0, 0, 0] FIX\n",
+        "TVCL * exp(ETA_CL + ETA_Z1)",
+        "TVV * exp(ETA_Z2 + ETA_V)",
+        "",
+    ))
+    .expect("parses");
+    assert_eq!(block.eta_names, ["ETA_CL", "ETA_V"]);
+    assert!(dropped_note(&block).is_some_and(|n| n.contains("ETA_Z1, ETA_Z2")));
+}
+
+/// An η read by a named endpoint block goes (#3201): the block is rewritten with the others, so
+/// the model parses with the placeholder gone. Mutation: rewrite only the unnamed blocks and the
+/// parse fails on the undeclared `ETA_Z1`; take the endpoint blocks out of
+/// `ZERO_ETA_EXPRESSION_BLOCKS` and `ETA_Z1` stays.
+#[cfg(feature = "survival")]
+#[test]
+fn a_placeholder_read_by_a_named_endpoint_block_goes() {
+    let m = parse_model_string(&zero_eta_src(
+        "  omega ETA_Z1 ~ 0.0 FIX\n",
+        "TVCL * exp(ETA_CL)",
+        "TVV * exp(ETA_V)",
+        "[event_model cause_a]\n  cmt = 2\n  family = exponential\n  \
+         scale = 0.05 * exp(ETA_CL + ETA_Z1)\n",
+    ))
+    .expect("parses");
+    assert_eq!(m.eta_names, ["ETA_CL", "ETA_V"]);
+    assert!(dropped_note(&m).is_some_and(|n| n.contains("omega ETA_Z1 ~ 0 FIX is held")));
+}
+
+/// A zero `FIX` κ goes as a zero `FIX` η does (#3201), a zero `FIX` `block_kappa` whole, and one
+/// note names both kinds. No κ goes when none would be left, so the only κ of a model stays,
+/// while the only κ of one `at LEVEL` level goes when another level keeps one (#3201 review).
+/// Mutation: drop the guard and the sole κ goes; leave κ out of the groups and `KAPPA_Z` stays.
+#[test]
+fn a_zero_fix_kappa_goes_unless_no_kappa_would_be_left() {
+    let src = |decl: &str, cl: &str| zero_eta_src(decl, cl, "TVV * exp(ETA_V)", "");
+    let both = parse_model_string(&src(
+        "  omega ETA_Z1 ~ 0.0 FIX\n  kappa KAPPA_CL ~ 0.01\n  kappa KAPPA_Z ~ 0.0 FIX\n  \
+         block_kappa (KAPPA_B1, KAPPA_B2) = [0, 0, 0] FIX\n",
+        "TVCL * exp(ETA_CL + ETA_Z1 + KAPPA_CL + KAPPA_Z + KAPPA_B1 + KAPPA_B2)",
+    ))
+    .expect("parses");
+    assert_eq!(both.eta_names, ["ETA_CL", "ETA_V"]);
+    assert_eq!(both.kappa_names, ["KAPPA_CL"]);
+    let note = dropped_note(&both).expect("named");
+    assert!(
+        note.contains(
+            "omega ETA_Z1 ~ 0 FIX and kappa KAPPA_Z, KAPPA_B1, KAPPA_B2 ~ 0 FIX are held"
+        ),
+        "{note}"
+    );
+    // The only κ stays.
+    let sole =
+        parse_model_string(&src("  kappa KAPPA_Z ~ 0.0 FIX\n", "TVCL * exp(ETA_CL + KAPPA_Z)"))
+            .expect("parses");
+    assert_eq!(sole.kappa_names, ["KAPPA_Z"], "a model with no κ left");
+    assert!(dropped_note(&sole).is_none());
+    let levels = parse_model_string(&src(
+        "  level OCC by OCC in ID\n  level DAY by DAY in OCC\n  kappa KAPPA_CL ~ 0.01 at OCC\n  \
+         kappa KAPPA_Z ~ 0.0 FIX at DAY\n",
+        "TVCL * exp(ETA_CL + KAPPA_CL + KAPPA_Z)",
+    ))
+    .expect("a level left with no κ parses");
+    assert_eq!(levels.kappa_names, ["KAPPA_CL"], "DAY's only κ goes");
+    assert!(dropped_note(&levels).is_some_and(|n| n.contains("kappa KAPPA_Z ~ 0 FIX is held")));
+}
+
+/// A multi-line `block_kappa (...) = [` ... `] FIX` goes whole, read as one logical line as
+/// `parse_parameters` reads it (#3201 review r4). `alone` has no other fixed declaration: a
+/// per-physical-line fast gate never sees its `FIX` and keeps it. `with_omega` adds a fixed ω:
+/// removing only the opening line leaves `0, 0, 0` and `] FIX` behind and the parse fails.
+#[test]
+fn a_multi_line_zero_fix_block_kappa_goes_whole() {
+    let src = |extra: &str| {
+        zero_eta_src(
+            &format!(
+                "{extra}  kappa KAPPA_CL ~ 0.01\n  block_kappa (KAPPA_B1, KAPPA_B2) = [\n    0,\n    \
+                 0, 0\n  ] FIX\n"
+            ),
+            "TVCL * exp(ETA_CL + KAPPA_CL + KAPPA_B1 + KAPPA_B2)",
+            "TVV * exp(ETA_V)",
+            "",
+        )
+    };
+    let alone = parse_model_string(&src("")).expect("parses");
+    assert_eq!(alone.kappa_names, ["KAPPA_CL"], "the block is seen behind its own `[`");
+    assert!(
+        dropped_note(&alone)
+            .is_some_and(|n| n.contains("kappa KAPPA_B1, KAPPA_B2 ~ 0 FIX are held")),
+        "{:?}",
+        dropped_note(&alone)
+    );
+    let with_omega = parse_model_string(&src("  omega ETA_Z ~ 0.0 FIX\n"))
+        .expect("no stray `0, 0` line is left behind");
+    assert_eq!(with_omega.eta_names, ["ETA_CL", "ETA_V"]);
+    assert_eq!(with_omega.kappa_names, ["KAPPA_CL"]);
+}
+
+/// An endpoint block's metadata is not an η whatever it spells: a placeholder named
+/// `exponential` goes, its hazard term with it, and `family = exponential` is left as written
+/// (#3201 review). Mutation: rewrite the whole line and the family reads `0`, so the parse fails.
+#[cfg(feature = "survival")]
+#[test]
+fn an_endpoint_blocks_metadata_is_not_rewritten() {
+    let m = parse_model_string(&zero_eta_src(
+        "  omega exponential ~ 0 FIX\n",
+        "TVCL * exp(ETA_CL)",
+        "TVV * exp(ETA_V)",
+        "[event_model]\n  cmt = 2\n  family = exponential\n  \
+         scale = 0.05 * exp(ETA_CL + exponential)\n",
+    ))
+    .expect("the family survives the rewrite");
+    assert_eq!(m.eta_names, ["ETA_CL", "ETA_V"]);
+    assert!(dropped_note(&m).is_some_and(|n| n.contains("omega exponential ~ 0 FIX is held")));
+}
+
+/// The kink flag that turns the inner stall escape on by default (#3210). A branch counts when
+/// its condition or operand reads a random effect or a state, in `[individual_parameters]` or a
+/// `y` readout; a branch on time, a covariate or θ alone, one in `[derived]`, and an `[odes]`
+/// switch do not. Each mutation reddens its own rows: the predicate stuck at `true` reddens every
+/// negative, stuck at `false` every positive; dropping the dependence test reddens the TIME, WT
+/// and θ rows only; skipping block `if` conditions reddens the block-`if` row only, and not
+/// recursing into an `if` body or an `else` body reddens its nested row only; a taint blind to
+/// κ slots reddens the κ row only.
+#[test]
+fn prediction_has_kink_flags_an_eta_or_state_branch_on_the_prediction_path() {
+    let model = |indiv: &str, odes: &str, scaling: &str| {
+        format!(
+            "[parameters]\n  theta TVBASE(10.0, 0.1, 100.0)\n  theta K(0.15, 0.001, 5.0)\n  \
+             theta TVTH(4.0, 0.01, 50.0)\n  omega ETA_BASE ~ 0.04\n  omega ETA_TH ~ 0.09\n  \
+             sigma ADD_ERR ~ 0.15 (sd)\n[individual_parameters]\n  BASE = TVBASE * exp(ETA_BASE)\n  \
+             TH = TVTH * exp(ETA_TH)\n  F1 = BASE\n{indiv}\n[structural_model]\n  \
+             ode(obs_cmt=eff, states=[eff])\n[odes]\n  d/dt(eff) = {odes}\n[scaling]\n  \
+             y = {scaling}\n[error_model]\n  DV ~ additive(ADD_ERR)\n"
+        )
+    };
+    let decay = "-KI * eff";
+    let mut rows: Vec<(String, String, bool)> = ["abs", "floor", "ceil", "round"]
+        .iter()
+        .map(|f| {
+            let indiv = format!("  KI = K * exp({f}(ETA_BASE))");
+            (format!("{f}(η) in an individual parameter"), model(&indiv, decay, "eff"), true)
+        })
+        .collect();
+    rows.extend(
+        [
+            (
+                "clipped readout (state and η)",
+                model("  KI = K", decay, "if (eff - TH < 0) 0 else eff - TH"),
+                true,
+            ),
+            ("max readout, η in TH", model("  KI = K", decay, "max(eff - TH, 0)"), true),
+            (
+                "a readout branch on the state alone",
+                model("  KI = K", decay, "if (eff > 5) eff else 2 * eff"),
+                true,
+            ),
+            (
+                "an η reached through TH only",
+                model("  KI = if (TH > 5) K else 2 * K", decay, "eff"),
+                true,
+            ),
+            (
+                "block if on η",
+                model(
+                    "  if (ETA_BASE > 0) {\n    KI = K\n  } else {\n    KI = 2 * K\n  }",
+                    decay,
+                    "eff",
+                ),
+                true,
+            ),
+            (
+            "nested block if on η",
+            model(
+                "  if (K > 1) {\n    if (ETA_BASE > 0) {\n      KI = K\n    } else {\n      KI = 2 * K\n    \
+                 }\n  } else {\n    KI = 3 * K\n  }",
+                decay,
+                "eff",
+            ),
+            true,
+        ),
+        (
+            "block if on η inside an else body",
+            model(
+                "  if (K > 1) {\n    KI = K\n  } else {\n    KI = 2 * K\n    if (ETA_BASE > 0) {\n      \
+                 KI = 3 * K\n    }\n  }",
+                decay,
+                "eff",
+            ),
+            true,
+        ),
+        (
+            "a branch on a κ alone",
+            model("  KI = if (KAPPA_TH > 0) K else 2 * K", decay, "eff")
+                .replace("  sigma ADD_ERR", "  kappa KAPPA_TH ~ 0.04\n  sigma ADD_ERR"),
+            true,
+        ),
+        ("if on TIME", model("  KI = K", decay, "if (TIME > 6) eff else 2 * eff"), false),
+            ("if on WT", model("  KI = if (WT > 70) K else 2 * K", decay, "eff"), false),
+            ("a branch on θ alone", model("  KI = if (K > 1) K else 2 * K", decay, "eff"), false),
+            (
+                "an [odes] switch on the observed state",
+                model("  KI = K", "if (eff > 5) -KI * eff else -2 * KI * eff", "eff"),
+                false,
+            ),
+            ("a smooth readout", model("  KI = K", decay, "eff - TH"), false),
+        ]
+        .map(|(what, src, want)| (what.to_string(), src, want)),
+    );
+    let mut wrong = Vec::new();
+    for (what, src, want) in &rows {
+        let got = parse_full_model(src).unwrap_or_else(|e| panic!("{what}: {e}")).model;
+        if got.prediction_has_kink != *want {
+            wrong.push(format!("{what}: {}", got.prediction_has_kink));
+        }
+    }
+    // `warfarin_ode_time` has a branch on an unobserved state and on TAD in `[odes]`, and
+    // `max(IPRED)` in `[derived]`; the six done-5 ODE examples have no branch (#3210 m1).
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    for name in [
+        "warfarin_ode_time",
+        "mm_iv",
+        "mm_oral",
+        "emax_pkpd",
+        "one_cpt_iv_ode",
+        "pkpd_nonmem",
+        "transit_2cpt",
+    ] {
+        let parsed = parse_full_model_file(&dir.join(format!("{name}.ferx"))).expect(name);
+        if parsed.model.prediction_has_kink {
+            wrong.push(format!("{name}: true"));
+        }
+    }
+    assert!(wrong.is_empty(), "rows the flag got wrong: {wrong:#?}");
+}
+
+// ── #3262: the sign a random effect enters its scale with ──────────────────
+
+/// `(ETA_V's type, its sign)` in `eta_scale_model(indiv)`, with `CL` log-normal
+/// on `ETA_CL` prepended when `indiv` does not assign it, and the model.
+fn eta_v_sign(indiv: &str) -> (Option<crate::types::EtaParamType>, Option<i8>, CompiledModel) {
+    let indiv = if indiv.contains("CL =") {
+        indiv.to_string()
+    } else {
+        format!("  CL = TVCL * exp(ETA_CL)\n{indiv}")
+    };
+    let m = eta_scale_model(&indiv, "");
+    let k = m.eta_names.iter().position(|n| n == "ETA_V").expect("ETA_V declared");
+    (crate::io::output::eta_type(&m.eta_param_info, "ETA_V"), m.random_effect_signs[k], m)
+}
+
+/// The sign rows of #3262: `(label, [individual_parameters], type, sign)`.
+fn sign_rows() -> Vec<(&'static str, &'static str, crate::types::EtaParamType, Option<i8>)> {
+    use crate::types::EtaParamType::{Additive, LogNormal};
+    vec![
+        ("plain exp", "  V = TVV * exp(ETA_V)", LogNormal, Some(1)),
+        ("negated inside exp", "  V = TVV * exp(-ETA_V)", LogNormal, Some(-1)),
+        ("divided by exp", "  V = TVV / exp(ETA_V)", LogNormal, Some(-1)),
+        ("double flip: / and unary minus", "  V = TVV / exp(-ETA_V)", LogNormal, Some(1)),
+        ("subtracted inside exp", "  V = exp(TVV - ETA_V)", LogNormal, Some(-1)),
+        ("added inside exp", "  V = exp(TVV + ETA_V)", LogNormal, Some(1)),
+        // The sign of the η-free factor `A` is out of scope (#3262): η's own
+        // sign is +, as `∂ log|V|/∂η` is.
+        ("negated product (sign of A)", "  V = -(TVV * exp(ETA_V))", LogNormal, Some(1)),
+        ("negated exp factor (sign of A)", "  V = TVV * -exp(ETA_V)", LogNormal, Some(1)),
+        ("added", "  V = TVV + ETA_V", Additive, Some(1)),
+        ("subtracted", "  V = TVV - ETA_V", Additive, Some(-1)),
+        ("double flip: two subtractions", "  V = TVV - (TH_WT - ETA_V)", Additive, Some(1)),
+        ("unary minus in a sum", "  V = TVV + -ETA_V", Additive, Some(-1)),
+        ("leading unary minus", "  V = -ETA_V + TVV", Additive, Some(-1)),
+        ("negated alias", "  E = -ETA_V\n  V = TVV * exp(E)", LogNormal, Some(-1)),
+        ("alias negated at its use", "  E = ETA_V\n  V = TVV * exp(-E)", LogNormal, Some(-1)),
+        ("negated alias divided", "  E = -ETA_V\n  V = TVV / exp(E)", LogNormal, Some(1)),
+        // A pattern (`TV * exp(η)`, `TV + η`) on an intermediate the parameter
+        // reads negated: the pattern ETA's sign comes from the walk too.
+        (
+            "log-normal pattern divided into",
+            "  VI = TVV * exp(ETA_V)\n  V = TVCL / VI",
+            LogNormal,
+            Some(-1),
+        ),
+        ("additive pattern subtracted", "  E = TVV + ETA_V\n  V = TH_WT - E", Additive, Some(-1)),
+        // Audit row 3: the memo of `E`'s scale is relative to `E`, so its two
+        // leaves (+ and −) each multiply it by their own sign.
+        (
+            "alias with both signs",
+            "  E = if (WT > 70) ETA_V else -ETA_V\n  V = TVV * exp(E)",
+            LogNormal,
+            None,
+        ),
+        (
+            "inline if, both signs",
+            "  V = if (WT > 70) TVV * exp(ETA_V) else TVV * exp(-ETA_V)",
+            LogNormal,
+            None,
+        ),
+        (
+            "statement if, both signs",
+            "  if (WT > 70) {\n    V = TVV * exp(ETA_V)\n  } else {\n    V = TVV / exp(ETA_V)\n  }",
+            LogNormal,
+            None,
+        ),
+        // #3274 review r1 finding 3: an `if` without an `else` is a use too
+        // (its type is not, so the type stays the top-level one).
+        (
+            "if without else, opposite sign",
+            "  V = TVV * exp(ETA_V)\n  if (WT > 70) {\n    V = TVV * exp(-ETA_V)\n  }",
+            LogNormal,
+            None,
+        ),
+        (
+            "if without else, same sign",
+            "  V = TVV * exp(ETA_V)\n  if (WT > 70) {\n    V = 2 * TVV * exp(ETA_V)\n  }",
+            LogNormal,
+            Some(1),
+        ),
+        // Audit row 4: the sign is merged across every use of the ETA.
+        (
+            "two parameters, opposite signs",
+            "  CL = TVCL * exp(ETA_CL)\n  Q = TVCL * exp(-ETA_V)\n  V = TVV * exp(ETA_V)",
+            LogNormal,
+            None,
+        ),
+        (
+            "two parameters, one sign",
+            "  CL = TVCL * exp(ETA_CL)\n  Q = TVCL / exp(ETA_V)\n  V = TVV * exp(-ETA_V)",
+            LogNormal,
+            Some(-1),
+        ),
+    ]
+}
+
+/// #3262: the scale fold carries η's sign. Unary minus and the right operand
+/// of `-` flip it in a sum, the right operand of `/` flips it in a product,
+/// and the type is unchanged (CV% does not depend on the sign, #1724).
+/// Dies under: each flip rule removed in turn (the `exp(-η)`, `/ exp`,
+/// `TVV - η`, `exp(TVV - η)` rows); a flip applied in the wrong state (the
+/// sign-of-A rows); the leaf's sign not applied to an alias's scale (the alias
+/// rows); a memo holding absolute signs ("alias with both signs");
+/// `common_scale` taking the first leaf's sign (the `if` rows); the per-use
+/// signs not merged (the two-parameter rows).
+#[test]
+fn the_scale_fold_carries_the_eta_sign() {
+    let mut wrong = Vec::new();
+    for (label, indiv, want_t, want_s) in sign_rows() {
+        let (t, s, _) = eta_v_sign(indiv);
+        if (t, s) != (Some(want_t), want_s) {
+            wrong.push(format!("{label}: {t:?} {s:?}, want {want_t:?} {want_s:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #3262 P2: the fold's sign is the sign of the measured coefficient, `∂P/∂η`
+/// for `Additive` and `∂ log|P|/∂η` for `LogNormal`, by central differences of
+/// `V` on the value path at three ETA_V values (and both `WT` sides of an
+/// `if`). A row with no sign is skipped. An independent oracle: the fold is
+/// syntactic, the value path evaluates the model.
+/// Dies under: the fold and the value path disagreeing on any row.
+#[test]
+fn the_folded_sign_is_the_sign_of_the_measured_coefficient() {
+    use crate::types::EtaParamType::LogNormal;
+    let mut wrong = Vec::new();
+    for (label, indiv, want_t, want_s) in sign_rows() {
+        let Some(want_s) = want_s else { continue };
+        let (_, _, m) = eta_v_sign(indiv);
+        let k = m.eta_names.iter().position(|n| n == "ETA_V").unwrap();
+        let n_axes = m.n_eta + m.n_kappa;
+        for wt in [60.0, 80.0] {
+            let cov: HashMap<String, f64> = [("WT".to_string(), wt)].into();
+            for e0 in [-0.3, 0.0, 0.4] {
+                let v_at = |e: f64| {
+                    let mut eta = vec![0.05; n_axes];
+                    eta[k] = e;
+                    let map =
+                        m.indiv_param_value_map(&m.default_params.theta, &eta, &cov, 0.0, None);
+                    let v = map["V"];
+                    if want_t == LogNormal {
+                        v.abs().ln()
+                    } else {
+                        v
+                    }
+                };
+                let h = 1e-5;
+                let d = (v_at(e0 + h) - v_at(e0 - h)) / (2.0 * h);
+                assert!(d.is_finite(), "{label}: {d}");
+                if (d - f64::from(want_s)).abs() > 1e-6 {
+                    wrong.push(format!("{label} (WT {wt}, η {e0}): measured {d}, fold {want_s}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #3262 audit row 8: a kappa carries its sign the same way, on its own slot
+/// after the BSV ETAs (`random_effect_signs[n_eta + k]`).
+/// Dies under: the kappa signs not appended (a short vector), appended in
+/// place of the ETAs', or the fold's sign dropped for a kappa.
+#[test]
+fn a_kappa_carries_its_sign() {
+    use crate::types::EtaParamType::LogNormal;
+    let cases = [
+        ("subtracted inside exp", "  V = TVV * exp(ETA_V - K)", Some(-1)),
+        ("added inside exp", "  V = TVV * exp(ETA_V + K)", Some(1)),
+        ("two uses, both signs", "  V = TVV * exp(ETA_V + K)\n  Q = TVV * exp(-K)", None),
+    ];
+    for (label, line, want) in cases {
+        let m = eta_scale_model(&format!("  CL = TVCL * exp(ETA_CL)\n{line}"), "");
+        assert_eq!(m.random_effect_signs.len(), m.n_eta + m.n_kappa, "{label}");
+        assert_eq!(m.kappa_param_types, [LogNormal], "{label}");
+        let eta = &m.random_effect_signs;
+        assert_eq!(eta[m.n_eta], want, "{label}: kappa");
+        assert_eq!(eta[..m.n_eta], [Some(1), Some(1)], "{label}: ETAs");
+    }
+}
+
+/// #3262 P3: none of the negated forms is mu-referenced, so SAEM, IMP and
+/// Bayes never read them as `θ + η` and need no sign. The plain forms are, as
+/// the control. Pins step 1 of the plan.
+/// Dies under: `find_exp_eta_in_mul` taking `exp(η1 - η2)` or `exp(-η)` like
+/// `exp(η1 + η2)`, or the product walk entering `/`; `detect_pattern` taking
+/// `θ - η` like `θ + η`.
+#[test]
+fn negated_etas_are_not_mu_referenced() {
+    let (th, et) = (&["TVV"][..], &["ETA_V", "K"][..]);
+    let negated = [
+        "V = TVV * exp(-ETA_V)",
+        "V = TVV / exp(ETA_V)",
+        "V = exp(TVV - ETA_V)",
+        "V = TVV - ETA_V",
+        "V = TVV * exp(ETA_V - K)",
+        "V = TVV * exp(K - ETA_V)",
+    ];
+    for src in negated {
+        assert!(!detect_plain(src, th, et).contains_key("ETA_V"), "{src}");
+    }
+    let plain = ["V = TVV * exp(ETA_V)", "V = TVV + ETA_V", "V = TVV * exp(ETA_V + K)"];
+    for src in plain {
+        assert!(detect_plain(src, th, et).contains_key("ETA_V"), "control: {src}");
+    }
+}
+
+/// #3274 review r1 finding 3: walking every definition must not count the
+/// parser's readout mirror `__ferx_ro_eta0 = ETA_CL` (a bare copy, #486) as
+/// a `+η` use, or a negated ETA read by a Form-C readout would have no sign.
+/// Dies under: the synthetic-parameter skip removed from `walked_scale`.
+#[test]
+fn a_readout_mirror_is_not_a_use_of_the_eta() {
+    let src = ode_model_with_scaling(
+        "ode(states=[depot, central])",
+        Some("  y = central / V * TVCL + ETA_CL\n"),
+    )
+    .replace("  CL = TVCL * exp(ETA_CL)", "  CL = TVCL / exp(ETA_CL)");
+    let model = parse_model_string(&src).expect("parses");
+    assert!(
+        model.indiv_param_names.iter().any(|n| n.starts_with("__ferx_ro_eta")),
+        "the readout must create the ETA mirror: {:?}",
+        model.indiv_param_names
+    );
+    assert_eq!(model.random_effect_signs[0], Some(-1));
+}
+
+/// #3342: `has_structural_model` is false exactly for the endpoint-only models,
+/// whose `pk_model` is a placeholder, and true for analytical PK, ODE,
+/// compartment-free and PK-driven TTE models.
+#[test]
+fn has_structural_model_is_false_only_without_a_structural_model() {
+    let parse = |name: &str, src: &str| {
+        parse_model_string(src).unwrap_or_else(|e| panic!("{name} should parse: {e}"))
+    };
+    #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
+    let mut with: Vec<(&str, &str)> = vec![
+        ("warfarin", include_str!("../../examples/warfarin.ferx")),
+        ("warfarin_ode", include_str!("../../examples/warfarin_ode.ferx")),
+    ];
+    #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
+    let mut without: Vec<(&str, &str)> = Vec::new();
+    #[cfg(feature = "survival")]
+    {
+        // A TTE with an analytical PK structure (#3342: ferx-r keeps its PK label) and
+        // a joint PK-TTE on ODEs.
+        with.push(("tte_exponential", include_str!("../../examples/tte_exponential.ferx")));
+        with.push(("pktte_joint", include_str!("../../examples/pktte_joint.ferx")));
+        without.push(("binary_logistic", include_str!("../../examples/binary_logistic.ferx")));
+        without.push(("tte_weibull", include_str!("../../examples/tte_weibull.ferx")));
+        without.push(("rtte_exponential", include_str!("../../examples/rtte_exponential.ferx")));
+        without.push(("count_pois", include_str!("../../nonmem_anchor/count_pois.ferx")));
+    }
+    #[cfg(feature = "markov")]
+    {
+        with.push(("ctmm_pd_2state", include_str!("../../examples/ctmm_pd_2state.ferx")));
+        without.push(("ctmm_2state", include_str!("../../examples/ctmm_2state.ferx")));
+        without.push(("dtmm_2state", include_str!("../../examples/dtmm_2state.ferx")));
+    }
+    for (name, src) in with {
+        assert!(parse(name, src).has_structural_model(), "{name} declares a structural model");
+    }
+    for (name, src) in without {
+        let mut model = parse(name, src);
+        assert!(!model.has_structural_model(), "{name} has no structural model");
+        assert!(!model.is_ode_based() && !model.is_algebraic(), "{name}");
+        // Derived from the model's structure, not from analysis metadata that a
+        // caller may replace.
+        model.indiv_param_partials = IndivParamPartials::empty();
+        assert!(!model.has_structural_model(), "{name} after replacing its partials");
+    }
+    let algebraic =
+        parse("algebraic", &algebraic_model_str("  y = E0 - EMAX * TIME / (ET50 + TIME)\n"));
+    assert!(algebraic.is_algebraic() && algebraic.has_structural_model());
+    // The invariant the derivation rests on: a structural model never comes with an
+    // empty error spec, because an empty `[error_model]` is refused.
+    let warfarin = include_str!("../../examples/warfarin.ferx");
+    let cut = warfarin.find("[error_model]").expect("warfarin has an [error_model]");
+    let rest = &warfarin[cut + "[error_model]".len()..];
+    let end = rest.find("\n[").map_or(warfarin.len(), |k| cut + "[error_model]".len() + k);
+    let emptied = format!("{}[error_model]\n{}", &warfarin[..cut], &warfarin[end..]);
+    let err = parse_model_string(&emptied).expect_err("an empty [error_model] must not parse");
+    assert!(err.contains("Missing [error_model]"), "refused for its error model: {err}");
+}
+
+/// #3369: the covariate table writes its own `USED` column, so a covariate of that
+/// name (any case) is refused; a name merely containing it is not.
+#[test]
+fn a_covariate_named_used_is_reserved() {
+    let block = |line: &str| parse_covariates_block(&[line.to_string()]);
+    for line in ["USED continuous", "used categorical"] {
+        let e = block(line).unwrap_err();
+        assert!(e.contains("is reserved") && e.contains("`USED` column"), "{line}: {e}");
+    }
+    let ok = block("USED_DOSE continuous").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ok[0].name, "USED_DOSE");
+}
+
+// ─── #3227: `parse_full_model_file` names the file it cannot read or parse ──
+
+/// Both failures name the file, as `ModelSource::read` does, and a parse failure
+/// keeps the parser's own message after the path.
+///
+/// Mutation — return `parse_full_model_source`'s error unwrapped: the parse
+/// assertion; read with `read_to_string` and the old `Failed to read model file`:
+/// the read assertion.
+#[test]
+fn parse_full_model_file_names_the_file_it_cannot_read_or_parse() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("absent.ferx");
+    let err = parse_full_model_file(&missing).err().expect("a missing file fails");
+    let want = format!("cannot read the model file {}: ", missing.display());
+    assert!(err.starts_with(&want), "{err}");
+    assert!(!err.contains("error parsing"), "{err}");
+
+    let broken = dir.path().join("broken.ferx");
+    std::fs::write(&broken, "[scalings]\n  V = 1.0\n").unwrap();
+    let err = parse_full_model_file(&broken).err().expect("an unknown block fails");
+    let want =
+        format!("error parsing the model file {}: Unknown block `[scalings]`", broken.display());
+    assert!(err.starts_with(&want), "{err}");
+    assert!(!err.contains("cannot read"), "{err}");
+}
+
+/// T11 (#3423): the aggregates take `step=` and a window, `integral()` takes `obs = true`;
+/// each refusal has a passing twin, so a refusal stuck on either side reddens.
+#[test]
+fn parse_dense_aggregate_and_obs_keywords() {
+    let kind_of = |line: &str| {
+        let src = minimal_model_with_derived(line);
+        parse_full_model(&src).map(|p| {
+            let s = p.model.derived_exprs.into_iter().next().unwrap();
+            (s.kind, s.dense_prediction)
+        })
+    };
+    // `step=` + `window=` on max: a dense windowed aggregate reading IPRED.
+    match kind_of("CMAX = max(IPRED, step=0.1, window=12)").unwrap() {
+        (
+            DerivedKind::Aggregate {
+                step: Some(s),
+                window: Some(IntegralWindow::Periodic { period, .. }),
+                ..
+            },
+            true,
+        ) => assert_eq!((s, period), (0.1, 12.0)),
+        _ => panic!("expected a dense windowed aggregate"),
+    }
+    // A row filter still parses ahead of the keywords; without `step=` nothing is dense.
+    match kind_of("CMIN = min(IPRED, TIME > 2, window=12)").unwrap() {
+        (DerivedKind::Aggregate { step: None, window: Some(_), filter: Some(_), .. }, false) => {}
+        _ => panic!("expected a filtered, windowed row aggregate"),
+    }
+    // A bare `max(IPRED)` is unchanged: rows, no window, not dense.
+    assert!(matches!(
+        kind_of("CMAX = max(IPRED)").unwrap(),
+        (DerivedKind::Aggregate { step: None, window: None, .. }, false)
+    ));
+    // `obs = true` puts an IPRED integral on the observation times (not dense); on DV it is
+    // what DV already does.
+    for (line, dense) in [
+        ("A = integral(IPRED, window=12, obs=true)", false),
+        ("A = integral(IPRED, window=12, obs=false)", true),
+        ("A = integral(DV, window=12, obs=true)", false),
+    ] {
+        match kind_of(line).unwrap() {
+            (DerivedKind::Integral { step, .. }, d) => {
+                assert_eq!(d, dense, "{line}");
+                assert_eq!(matches!(step, IntegralStep::ObsTimes), !dense, "{line}");
+            }
+            _ => panic!("{line}: expected an integral"),
+        }
+    }
+    // Refusals, each beside the form that passes.
+    for (bad, needle) in [
+        ("A = max(IPRED, step=0)", "`step=` must be positive"),
+        ("A = min(IPRED, step=-1)", "`step=` must be positive"),
+        (
+            "A = integral(IPRED, window=12, obs=true, step=0.1)",
+            "`obs = true` and `step=` cannot be combined",
+        ),
+        ("A = max(IPRED, window=12, from=0)", "cannot specify both `window=` and `from=`/`to=`"),
+        ("A = max(IPRED, from=0)", "missing required argument `to=`"),
+        ("A = max(IPRED, obs=true)", "max(): keyword arg `obs=` must be followed by a numeric"),
+        ("A = integral(IPRED, window=12, obs=yes)", "`obs=` takes `true` or `false`"),
+    ] {
+        let err = kind_of(bad).err().unwrap_or_else(|| panic!("{bad} must be refused"));
+        assert!(err.contains(needle), "{bad}: {err}");
+    }
+    for good in [
+        "A = max(IPRED, step=0.5)",
+        "A = max(IPRED, from=0, to=12)",
+        "A = integral(IPRED, window=12, step=0.1)",
+    ] {
+        kind_of(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+    }
+}
+
+/// 3d (#3443): `cmt = N` on the aggregates and `integral()` is a positive integer naming a
+/// compartment the model reads: one of its compartments, or a `y[CMT=N]` entry under a
+/// per-compartment output. On a `DV` aggregate it only selects rows. Each refusal has a passing
+/// twin.
+#[test]
+fn parse_derived_cmt_keyword() {
+    let cmt_of = |src: &str| {
+        parse_full_model(src).map(|p| match &p.model.derived_exprs[0].kind {
+            DerivedKind::Aggregate { cmt, .. }
+            | DerivedKind::Integral { cmt, .. }
+            | DerivedKind::At { cmt, .. } => *cmt,
+            DerivedKind::PerRow { .. } => panic!("expected an aggregate, integral or at()"),
+        })
+    };
+    let iv = |line: &str| cmt_of(&minimal_model_with_derived(line));
+    assert_eq!(iv("A = max(IPRED, step=0.1, cmt=1)"), Ok(Some(1)));
+    assert_eq!(iv("A = integral(IPRED, from=0, to=12, cmt=1)"), Ok(Some(1)));
+    assert_eq!(iv("A = max(IPRED, step=0.1)"), Ok(None));
+    // A DV aggregate takes it as a row selection (no grid; no warning about it).
+    let p = parse_full_model(&minimal_model_with_derived("A = max(DV, cmt=1)")).unwrap();
+    assert!(matches!(p.model.derived_exprs[0].kind, DerivedKind::Aggregate { cmt: Some(1), .. }));
+    assert!(
+        !p.model.parse_warnings.iter().any(|w| w.contains("cmt")),
+        "{:?}",
+        p.model.parse_warnings
+    );
+    for (bad, needle) in [
+        ("A = max(IPRED, step=0.1, cmt=0)", "max(): `cmt=` takes a compartment number"),
+        ("A = tmax(IPRED, step=0.1, cmt=1.5)", "tmax(): `cmt=` takes a compartment number"),
+        ("A = integral(IPRED, from=0, to=12, cmt=-2)", "got -2"),
+        // `one_cpt_iv` has one compartment.
+        (
+            "A = min(IPRED, step=0.1, cmt=2)",
+            "`A`: `cmt = 2` names no compartment this model reads; it can read CMT 1",
+        ),
+    ] {
+        let err = iv(bad).err().unwrap_or_else(|| panic!("{bad} must be refused"));
+        assert!(err.contains(needle), "{bad}: {err}");
+    }
+    // A per-compartment output: the `y[CMT=N]` keys, not the state count, are the choices.
+    let per_cmt = |n: usize| {
+        format!(
+            "[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+[structural_model]
+  ode(states=[parent, metab, sink])
+[odes]
+  d/dt(parent) = -CL / V * parent
+  d/dt(metab)  = CL / V * parent - metab
+  d/dt(sink)   = metab
+[scaling]
+  y[CMT=1] = parent / V
+  y[CMT=3] = metab / V
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[derived]
+  M = max(IPRED, step=0.1, cmt={n})
+"
+        )
+    };
+    assert_eq!(cmt_of(&per_cmt(3)), Ok(Some(3)));
+    let err = cmt_of(&per_cmt(2)).unwrap_err();
+    assert!(
+        err.contains("`cmt = 2` names no compartment this model reads; it can read CMT 1, 3"),
+        "{err}"
+    );
+    // r1 #1/#3: per-CMT `[scaling]` on a one-compartment closed form. CMT is a label there, so
+    // its keys (above the compartment count) are the choices, and only keys with a scale.
+    let scaled = |n: usize| {
+        let mut s = analytical_model_with_scaling(Some(
+            "  obs_scale[CMT=1] = 1000\n  obs_scale[CMT=3] = 1\n",
+        ));
+        s.push_str(&format!("\n[derived]\n  M = max(IPRED, step=0.1, cmt={n})\n"));
+        s
+    };
+    assert_eq!(cmt_of(&scaled(3)), Ok(Some(3)));
+    let err = cmt_of(&scaled(2)).unwrap_err();
+    assert!(
+        err.contains("`cmt = 2` names no compartment this model reads; it can read CMT 1, 3"),
+        "{err}"
+    );
+    // A per-CMT readout under per-CMT `[scaling]`: only the readout keys with a scale.
+    let both = per_cmt(3).replace("  y[CMT=3]", "  obs_scale[CMT=1] = 1\n  y[CMT=3]");
+    let err = cmt_of(&both).unwrap_err();
+    assert!(
+        err.contains("`cmt = 3` names no compartment this model reads; it can read CMT 1"),
+        "{err}"
+    );
+}
+
+/// #3426 r1 B2: a grid point has no `DV`, so `step=` on an aggregate whose value or filter
+/// reads `DV` is dropped with `W_DERIVED_STEP_IGNORED` (it gave `-inf` / the last grid time),
+/// and kept, silently, when neither does.
+#[test]
+fn parse_dense_aggregate_reading_dv_ignores_step() {
+    for (line, reads_dv) in [
+        ("A = max(DV, step=0.5)", true),
+        ("A = tmax(DV, window=12, step=0.5)", true),
+        ("A = max(IPRED, DV > 0, step=0.5)", true),
+        ("A = max(IPRED, TIME > 0, step=0.5)", false),
+        ("A = max(DV)", false),
+    ] {
+        let p = parse_full_model(&minimal_model_with_derived(line))
+            .unwrap_or_else(|e| panic!("{line}: {e}"));
+        let warned: Vec<&String> = p
+            .model
+            .parse_warnings
+            .iter()
+            .filter(|w| w.contains("W_DERIVED_STEP_IGNORED"))
+            .collect();
+        let s = &p.model.derived_exprs[0];
+        let DerivedKind::Aggregate { step, .. } = &s.kind else { panic!("{line}: aggregate") };
+        let had_step = line.contains("step=");
+        assert_eq!(step.is_some(), had_step && !reads_dv, "{line}");
+        assert_eq!(warned.len(), usize::from(had_step && reads_dv), "{line}: {warned:?}");
+        if let Some(w) = warned.first() {
+            assert!(w.contains("`A`") && w.contains("reads `DV`"), "{line}: {w}");
+        }
+        assert_eq!(s.dense_prediction, had_step && !reads_dv, "{line}");
+    }
+}
+
+/// #3457 (PR #3461 review row 4): a column read on the model grid without `cmt = N` sees
+/// `CMT` as `NaN` at every grid point, so reading `CMT` in its value or filter warns
+/// `W_DERIVED_GRID_CMT_NAN`. The warning is not raised where `CMT` is real: on the rows (no
+/// `step=`, `obs = true`, a `DV` read that drops `step=`), or under `cmt = N`. It is also not
+/// raised when the column does not read `CMT`.
+#[test]
+fn parse_grid_column_reading_cmt_without_cmt_n_warns() {
+    for (line, warns) in [
+        ("A = max(IPRED, CMT == 1, step=0.5)", true),
+        ("A = tmax(IPRED * CMT, window=12, step=0.5)", true),
+        ("A = min(IPRED, cmt == 1, step=0.5)", true),
+        ("A = integral(IPRED, CMT == 1, from=0, to=24)", true),
+        ("A = integral(IPRED * CMT, from=0, to=24, step=0.5)", true),
+        ("A = max(IPRED, CMT == 1, step=0.5, cmt=1)", false),
+        ("A = integral(IPRED, CMT == 1, from=0, to=24, cmt=1)", false),
+        ("A = max(IPRED, CMT == 1)", false),
+        ("A = integral(IPRED, CMT == 1, from=0, to=24, obs = true)", false),
+        ("A = max(DV, CMT == 1, step=0.5)", false),
+        ("A = max(IPRED, TIME > 0, step=0.5)", false),
+        ("A = integral(IPRED, from=0, to=24)", false),
+    ] {
+        let p = parse_full_model(&minimal_model_with_derived(line))
+            .unwrap_or_else(|e| panic!("{line}: {e}"));
+        let warned: Vec<&String> = p
+            .model
+            .parse_warnings
+            .iter()
+            .filter(|w| w.contains("W_DERIVED_GRID_CMT_NAN"))
+            .collect();
+        assert_eq!(warned.len(), usize::from(warns), "{line}: {warned:?}");
+        if let Some(w) = warned.first() {
+            for needle in [
+                "`A`",
+                "reads `CMT`",
+                "`NaN` at every point",
+                "no data row",
+                "Name the compartment with `cmt = N`",
+            ] {
+                assert!(w.contains(needle), "{line}: missing {needle:?}: {w}");
+            }
+        }
+    }
+}
+
+/// `CMT` is a per-row `[derived]` built-in (#3445). Before, nothing bound it, so the
+/// lookup missed and read 0: `if (CMT == 2) IPRED else 0` gave 0 on a CMT=2 row.
+/// Mutation: drop the `CMT` insert in `build_derived_vars` → the `cmt = 2` row is 0.
+#[test]
+fn derived_cmt_is_the_rows_cmt() {
+    let parsed = parse_full_model(&minimal_model_with_derived("R2 = if (CMT == 2) IPRED else 0"))
+        .expect("parse ok");
+    let DerivedKind::PerRow { eval } = &parsed.model.derived_exprs[0].kind else {
+        panic!("expected PerRow");
+    };
+    let (theta, eta, indiv_params, covariates, prev_derived) = make_derived_ctx_simple();
+    let at = |cmt: f64| {
+        eval(&DerivedContext {
+            theta: &theta,
+            eta: &eta,
+            indiv_params: &indiv_params,
+            covariates: &covariates,
+            ipred: 3.5,
+            pred: 0.0,
+            dv: 0.0,
+            time: 1.0,
+            tafd: 1.0,
+            tad: 1.0,
+            cmt,
+            prev_derived: &prev_derived,
+            compartments: &[],
+            compartment_names: &[],
+        })
+    };
+    assert_eq!(at(2.0), 3.5, "a CMT=2 row reads IPRED");
+    assert_eq!(at(1.0), 0.0, "a CMT=1 row reads the else branch");
+}
+
+/// `derived_data_names` (#3445): the `(column, name)` reads only the data can resolve.
+/// An individual parameter (`CL`, any of its three spellings), a compartment
+/// (`central`), a built-in in UPPER or lower case (`IPRED`, `ipred`, `CMT`) and an
+/// earlier `[derived]` column (`KE`) resolve without the data; a covariate (`WT`), an
+/// unknown name (`FOO`) and a wrong-case built-in (`Ipred`, which reads 0) do not.
+/// Mutations: matching built-ins case-insensitively drops `Ipred`; dropping `CMT` from
+/// `DERIVED_BUILTIN_VARS` adds `CMT`.
+#[test]
+fn derived_data_names_are_the_reads_only_the_data_resolves() {
+    let src = minimal_model_with_derived(
+        "KE = CL / v + cl\n  A = central + IPRED + ipred + CMT + KE + ke\n  \
+         F2 = max(IPRED, FOO == 2)\n  LI = Ipred\n  W = WT",
+    );
+    let parsed = parse_full_model(&src).expect("parse ok");
+    let pairs = |c: &str, n: &str| (c.to_string(), n.to_string());
+    assert_eq!(
+        parsed.model.derived_data_names(),
+        &[pairs("F2", "FOO"), pairs("LI", "Ipred"), pairs("W", "WT")],
+    );
+}
+
+/// #3462: a `__cmt_` name is a compartment read only when it is exactly what
+/// `compartments[i]` lowers to. Mutations: drop the round trip (`__cmt_03`, `__cmt_00`
+/// accepted), drop the `MAX_CMT_INDEX` bound (`__cmt_256`, `__cmt_300` accepted).
+#[test]
+fn derived_cmt_index_accepts_only_what_compartments_emits() {
+    for (read, want) in [("__cmt_0", Some(0)), ("__cmt_1", Some(1)), ("__cmt_255", Some(255))] {
+        assert_eq!(derived_cmt_index(read), want, "{read}");
+    }
+    for read in [
+        "__cmt_03",
+        "__cmt_00",
+        "__cmt_+3",
+        "__cmt_256",
+        "__cmt_300",
+        "__cmt_0300",
+        "__cmt_99999999999999999999999",
+        "__cmt_",
+        "__cmt_x",
+        "__cmt_1x",
+        "__CMT_1",
+        "cmt_1",
+    ] {
+        assert_eq!(derived_cmt_index(read), None, "{read}");
+    }
+}
+
+/// Every `compartments[i]` the parser accepts lowers to a name `derived_cmt_index`
+/// accepts, so none of them becomes a data read (#3462). Mutation: change the
+/// lowering's `format!` (e.g. zero-pad it), and indices past 9 are read from the data.
+#[test]
+fn every_compartments_index_lowers_to_a_derived_cmt_index() {
+    let lines: Vec<String> =
+        (0..=MAX_CMT_INDEX).map(|i| format!("  C{i} = compartments[{i}]")).collect();
+    let parsed = parse_full_model(&minimal_model_with_derived(&lines.join("\n"))).expect("parse");
+    assert!(parsed.model.derived_reads().is_empty(), "{:?}", parsed.model.derived_reads());
+    assert!(parsed.model.derived_data_names().is_empty());
+}
+
+/// #3462: a hand-written `__cmt_` name `compartments[i]` would not emit is a data read,
+/// in an expression and in a condition, so #3445 refuses it; a canonical one is not.
+/// Mutation: put `starts_with("__cmt_")` back in `note_derived_reads`.
+#[test]
+fn derived_data_names_hold_the_non_canonical_cmt_names() {
+    let src = minimal_model_with_derived(
+        "  X = __cmt_03 + __cmt_300 + __cmt_ + __cmt_x + __cmt_1 + compartments[2]\n  \
+         Y = max(IPRED, __cmt_00 > 0)",
+    );
+    let parsed = parse_full_model(&src).expect("parse ok");
+    let pairs = |c: &str, n: &str| (c.to_string(), n.to_string());
+    assert_eq!(
+        parsed.model.derived_data_names(),
+        &[
+            pairs("X", "__cmt_03"),
+            pairs("X", "__cmt_300"),
+            pairs("X", "__cmt_"),
+            pairs("X", "__cmt_x"),
+            pairs("Y", "__cmt_00"),
+        ],
+    );
+}
+
+/// What still parses reads what it read before #3462: canonical compartment reads,
+/// bare or subscripted, add no data read beside the covariate.
+#[test]
+fn canonical_cmt_reads_keep_their_reads_list() {
+    let parsed =
+        parse_full_model(&minimal_model_with_derived("  X = __cmt_1 + compartments[0] + WT"))
+            .expect("parse ok");
+    assert_eq!(parsed.model.derived_reads(), &["WT".to_string()]);
+    assert_eq!(parsed.model.derived_data_names(), &[("X".to_string(), "WT".to_string())]);
+}
+
+/// A `__cmt_` name is a compartment read for `uses_compartments` exactly when
+/// `derived_cmt_index` says so, the predicate `note_derived_reads` uses (#3464 review
+/// row 4): a carried column `__cmt_03` is a data read, not a state read, so it neither
+/// routes the column onto the state grid nor gates the `W_DERIVED_CMT_*` warnings. Read
+/// through a value, a row filter and an integrand. Mutation: revert
+/// `expr_refs_compartments` to `starts_with("__cmt_")` (the `false` rows go `true`).
+#[test]
+fn uses_compartments_agrees_with_derived_cmt_index() {
+    let src = minimal_model_with_derived(
+        "  A = __cmt_1\n  B = __cmt_03 + __cmt_300 + __cmt_x\n  C = max(IPRED, __cmt_00 > 0)\n  \
+         D = max(IPRED, __cmt_0 > 0)\n  E = integral(__cmt_03, from=0, to=24)\n  \
+         F = integral(__cmt_1, from=0, to=24)",
+    );
+    let parsed = parse_full_model(&src).expect("parse ok");
+    let uses: Vec<(&str, bool)> =
+        parsed.model.derived_exprs.iter().map(|s| (s.name.as_str(), s.uses_compartments)).collect();
+    assert_eq!(
+        uses,
+        [("A", true), ("B", false), ("C", false), ("D", true), ("E", false), ("F", true)]
+    );
 }

@@ -206,10 +206,9 @@ fn categorical2_binds_its_reference_to_the_mode() {
 }
 
 #[test]
-fn linear_bounds_follow_the_psn_table() {
-    // PsN state 2: init 0.001/(med−min), lower 1/(med−max), upper 1/(med−min).
-    // These bounds are what keep `1 + θ(COV − med)` positive over the observed
-    // range, so they are adopted verbatim rather than re-invented.
+fn linear_default_bounds_follow_the_covariate_range() {
+    // init 0.001/(med−min), lower 1/(med−max), upper 1/(med−min): the range that
+    // keeps `1 + θ(COV − med)` non-negative over the observed covariate values.
     let text = model("  WT continuous", "  CL ~ WT linear(center = median)");
     let pop = population("WT", &[50.0, 60.0, 70.0, 80.0, 90.0]);
     let bound = bind(&text, &pop).expect("binding should succeed");
@@ -220,7 +219,7 @@ fn linear_bounds_follow_the_psn_table() {
 }
 
 #[test]
-fn hockey_bounds_follow_the_psn_table() {
+fn hockey_default_bounds_follow_the_covariate_range() {
     let text = model("  WT continuous", "  CL ~ WT hockey(breakpoint = median)");
     let pop = population("WT", &[50.0, 60.0, 70.0, 80.0, 90.0]);
     let bound = bind(&text, &pop).expect("binding should succeed");
@@ -232,6 +231,18 @@ fn hockey_bounds_follow_the_psn_table() {
     assert_eq!(thetas[1].name, "THETA_CL_WT_HI");
     assert!((thetas[1].lower - 1.0 / -20.0).abs() < 1e-15);
     assert!((thetas[1].upper - 1e6).abs() < 1e-9);
+}
+
+/// #2864: `=> NAME(init)` on `hockey` takes each slope's bound defaults, by position.
+#[test]
+fn an_init_only_hockey_clause_takes_the_bound_defaults() {
+    let text =
+        model("  WT continuous", "  CL ~ WT hockey(breakpoint = median) => A(0.01), B(0.02)");
+    let pop = population("WT", &[50.0, 60.0, 70.0, 80.0, 90.0]);
+    let bound = bind(&text, &pop).expect("binding should succeed");
+    let t = &bound.covariate_model.as_ref().unwrap().relations[0].thetas;
+    let got: Vec<_> = t.iter().map(|t| (t.name.as_str(), t.init, t.lower, t.upper)).collect();
+    assert_eq!(got, [("A", 0.01, -1e6, 1.0 / 20.0), ("B", 0.02, -1.0 / 20.0, 1e6)]);
 }
 
 /// A covariate value carried on a non-observation record still reaches the
@@ -1380,4 +1391,56 @@ fn covariate_values_include_count_record_snapshots() {
     let mut vals = ferx_model::covariate_stats::subject_covariate_values(s, "TRT");
     vals.sort_by(f64::total_cmp);
     assert_eq!(vals, vec![0.0, 1.0]);
+}
+
+/// #3228: an init-only part's bounds come from the data it is bound to, its init from the
+/// fit it was seeded from. On data whose range gives bounds that exclude the init (here
+/// [-1/20, 1/20] over WT 50..90), the init starts on the nearer bound, with a warning that
+/// names the θ, rather than a start the fit refuses. An init inside the bounds is kept as
+/// written, with no warning.
+#[test]
+fn an_init_only_linear_init_outside_the_data_bounds_is_clamped_with_a_warning() {
+    let pop = population("WT", &[50.0, 60.0, 70.0, 80.0, 90.0]);
+    let at = |init: &str| {
+        let text =
+            model("  WT continuous", &format!("  CL ~ WT linear(center = median) => T({init})"));
+        let bound = bind(&text, &pop).expect("binding should succeed");
+        let t = bound.covariate_model.as_ref().unwrap().relations[0].thetas[0].clone();
+        let warned: Vec<String> =
+            bound.parse_warnings.iter().filter(|w| w.contains("lies outside")).cloned().collect();
+        (t.init, t.lower, t.upper, warned)
+    };
+    let (init, lower, upper, warned) = at("0.2");
+    assert_eq!((init, lower, upper), (1.0 / 20.0, -1.0 / 20.0, 1.0 / 20.0));
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("`T`") && warned[0].contains("0.2"), "{}", warned[0]);
+    let (init, ..) = at("-0.2");
+    assert_eq!(init, -1.0 / 20.0);
+    let (init, _, _, warned) = at("0.01");
+    assert_eq!(init, 0.01);
+    assert!(warned.is_empty(), "{warned:?}");
+}
+
+/// #3228: a categorical clause seeded on one dataset (`levels = auto`, so levels 1 and 2
+/// carry θ) and bound to another. Same levels in another order: each θ keeps its level.
+/// A level the new data lacks, or different levels of the same count, is refused by the
+/// level it names, not attached to whatever level sits at that position.
+#[test]
+fn a_seeded_categorical_clause_is_matched_by_level_on_other_data() {
+    let text = model(
+        "  SEX categorical(levels = auto)",
+        "  CL ~ SEX categorical(ref = 0) => A(0.1, level = 1), B(0.2, level = 2)",
+    );
+    let levels_of = |pop: &Population| -> Result<Vec<(String, Option<f64>)>, String> {
+        let bound = bind(&text, pop)?;
+        let rel = &bound.covariate_model.as_ref().unwrap().relations[0];
+        Ok(rel.thetas.iter().map(|t| (t.name.clone(), t.level)).collect())
+    };
+    let same = levels_of(&population("SEX", &[2.0, 0.0, 1.0])).unwrap();
+    assert_eq!(same, [("A".into(), Some(1.0)), ("B".into(), Some(2.0))]);
+    let e = levels_of(&population("SEX", &[0.0, 1.0, 1.0])).unwrap_err();
+    assert!(e.contains("`B` names level 2, which is not one"), "{e}");
+    assert!(!e.contains("generates"), "{e}");
+    let e = levels_of(&population("SEX", &[0.0, 1.0, 3.0])).unwrap_err();
+    assert!(e.contains("`B` names level 2, which is not one") && e.contains("[1, 3]"), "{e}");
 }

@@ -43,11 +43,15 @@
 //!
 //! The tilting identity needs `ke` below the MGF's abscissa of convergence
 //! (`ke < KTR` for transit). Physically this is "elimination slower than the
-//! absorption rate constant" — the usual absorption-rate-limited regime. Callers
-//! that may violate it must guard upstream: the analytic dispatch keeps such a
-//! model on the numerical ODE forcing path instead.
+//! absorption rate constant" — the usual absorption-rate-limited regime.
+//!
+//! **Transit has no domain limit** (#3258): from `KTR·(1 − δ)` up it is evaluated as
+//! `s^a e^{−s}/Γ(a+1) · S(a, (k − KTR)t)` ([`PkNum::transit_series`]), which holds for every
+//! `k` (flip-flop included) and keeps its jets where the tilting product's `M(k)` diverges.
+//! Below the band the product is unchanged. **IG** keeps the limit: a flip-flop IG subject is
+//! kept on the numerical ODE forcing path by the dispatch.
 
-use crate::sens::num::PkNum;
+use crate::sens::num::{BranchCmp, PkNum};
 use crate::stats::special::{log_normal_cdf_g, normal_cdf_g, regularized_gamma_p};
 
 /// An absorption-time distribution that is **closed under exponential tilting**:
@@ -65,6 +69,33 @@ pub trait TiltedAbsorption<T: PkNum> {
     /// CDF at `t` of the `e^{ku}`-tilted density `g(u) = e^{ku} f(u) / M(k)`,
     /// i.e. `G(t; k) = (1/M(k)) ∫₀ᵗ e^{ku} f(u) du`.
     fn tilted_cdf(&self, t: T, k: T) -> T;
+
+    /// `w · ∫₀ᵗ f(u) e^{−k(t−u)} du`, the weighted unit-dose convolution. The default is the
+    /// tilting product `((w·M(k))·e^{−kt})·G(t; k)`, valid below the MGF's abscissa; an
+    /// implementor with a form valid past it overrides this (transit, #3258).
+    fn convolved_weighted(&self, t: T, k: T, w: T) -> T {
+        tilting_product(self, t, k, w)
+    }
+
+    /// `∫_{t0}^{t1} f(u) e^{−k(t1−u)} du`, the windowed term of `windowed_tilted_term`. The
+    /// default is `(M(k)·e^{−k t1})·(G(t1; k) − G(t0; k))`, valid below the MGF's abscissa.
+    fn windowed(&self, t0: T, t1: T, k: T) -> T {
+        tilting_window(self, t0, t1, k)
+    }
+}
+
+/// [`TiltedAbsorption::convolved_weighted`]'s default, a function so an override can keep it
+/// on its own domain.
+#[inline]
+fn tilting_product<T: PkNum, A: TiltedAbsorption<T> + ?Sized>(abs: &A, t: T, k: T, w: T) -> T {
+    w * abs.mgf(k) * (-(k * t)).exp() * abs.tilted_cdf(t, k)
+}
+
+/// [`TiltedAbsorption::windowed`]'s default, a function so an override can keep it on its own
+/// domain.
+#[inline]
+fn tilting_window<T: PkNum, A: TiltedAbsorption<T> + ?Sized>(abs: &A, t0: T, t1: T, k: T) -> T {
+    abs.mgf(k) * (-(k * t1)).exp() * (abs.tilted_cdf(t1, k) - abs.tilted_cdf(t0, k))
 }
 
 /// Savic et al. (2007) transit-compartment absorption: the dose's first-passage
@@ -89,7 +120,47 @@ impl<T: PkNum> TransitAbsorption<T> {
     fn ktr(&self) -> T {
         (self.n + T::from_f64(1.0)) / self.mtt
     }
+
+    /// Whether `k` takes the series arm: `k ≥ KTR·(1 − δ)` ([`TRANSIT_SEAM_DELTA`]). A
+    /// decision through the branch API, so a recording guards it per rate (#3258).
+    #[inline]
+    fn series_arm(&self, k: T) -> bool {
+        k.br_cmp(BranchCmp::Ge, self.ktr() * T::from_f64(1.0 - TRANSIT_SEAM_DELTA))
+    }
+
+    /// The unit-dose convolution `∫₀ᵗ f(u) e^{−k(t−u)} du` by the series form, valid for
+    /// every `k`:
+    ///
+    /// ```text
+    ///   s^a e^{−s} / Γ(a+1) · S(a, (k − KTR)·t),   a = n + 1,  s = KTR·t,
+    /// ```
+    ///
+    /// with `S` = [`PkNum::transit_series`]. Every factor is positive, so nothing cancels, and
+    /// no factor diverges as `k → KTR` (where the tilting product's `M(k)` does). `0` for
+    /// `t ≤ 0`, and when the prefactor underflows (`a·ln s − s < −747`; `S ≤ e^{δ·s}` inside
+    /// the band, so the product is below the smallest normal number there too).
+    fn series_conv(&self, t: T, k: T) -> T {
+        if t.br_cmp_c(BranchCmp::Le, 0.0) {
+            return T::from_f64(0.0);
+        }
+        let one = T::from_f64(1.0);
+        let a = self.n + one;
+        let ktr = self.ktr();
+        let s = ktr * t;
+        let ln_pref = a * s.ln() - s;
+        if ln_pref.br_cmp_c(BranchCmp::Lt, -747.0) {
+            return T::from_f64(0.0);
+        }
+        (ln_pref - (a + one).ln_gamma()).exp() * a.transit_series((k - ktr) * t)
+    }
 }
+
+/// Width of the band below `KTR` that the transit series serves (#3258): `k ≥ KTR·(1 − δ)`.
+/// The tilting product `M(k)·e^{−kt}·P(a, (KTR − k)t)` loses its jets as `k → KTR⁻` (its
+/// `M` and `P` factors cancel: second-derivative error 1.3e-9 at `k = KTR(1 − 1e-2)`,
+/// 1.7e-1 at `KTR(1 − 1e-6)`, a = 5, t = 10; plan amendment row 5), so the series takes over
+/// before it. Below the band the product is unchanged bit for bit.
+pub const TRANSIT_SEAM_DELTA: f64 = 1e-2;
 
 impl<T: PkNum> TiltedAbsorption<T> for TransitAbsorption<T> {
     fn mgf(&self, k: T) -> T {
@@ -97,14 +168,15 @@ impl<T: PkNum> TiltedAbsorption<T> for TransitAbsorption<T> {
         let ktr = self.ktr();
         // Enforce the domain at the point of violation: above the abscissa the base
         // KTR/(KTR−k) goes negative and `.pow` of a non-integer exponent is NaN,
-        // which would otherwise propagate silently into the likelihood. The analytic
-        // dispatch guards `ke < KTR` upstream (routing to the ODE path otherwise), so
-        // this never fires on a valid call — it catches a guard regression in tests.
+        // which would otherwise propagate silently into the likelihood. The product
+        // arm is taken only below `KTR·(1 − δ)` (`series_arm`; the series serves the
+        // rest, #3258), so this never fires on a valid call — it catches a regression
+        // of that gate in tests.
         // A debug check on values: skipped on a dependent recorded value (nothing to check
         // there that a guard would not over-constrain).
         debug_assert!(
             k.nonrec_val().zip(ktr.nonrec_val()).is_none_or(|(a, b)| a < b),
-            "transit MGF diverges for k ≥ KTR; caller must guard ke < KTR"
+            "transit MGF diverges for k ≥ KTR; only the series arm may serve k near or past KTR"
         );
         (ktr / (ktr - k)).pow(self.n + T::from_f64(1.0))
     }
@@ -114,6 +186,27 @@ impl<T: PkNum> TiltedAbsorption<T> for TransitAbsorption<T> {
         // the regularized lower incomplete gamma P(n+1, (KTR−k)·t).
         let ktr = self.ktr();
         regularized_gamma_p(self.n + T::from_f64(1.0), (ktr - k) * t)
+    }
+
+    /// The series form from `KTR·(1 − δ)` up, which serves every `k` there (flip-flop
+    /// included); the tilting product below, bit for bit.
+    fn convolved_weighted(&self, t: T, k: T, w: T) -> T {
+        if self.series_arm(k) {
+            w * self.series_conv(t, k)
+        } else {
+            tilting_product(self, t, k, w)
+        }
+    }
+
+    /// `conv(t1) − e^{−k(t1−t0)}·conv(t0)` from `KTR·(1 − δ)` up (both terms positive past
+    /// `KTR`, where the integrand grows, so only a short window cancels); the tilting product
+    /// below, bit for bit.
+    fn windowed(&self, t0: T, t1: T, k: T) -> T {
+        if self.series_arm(k) {
+            self.series_conv(t1, k) - (-(k * (t1 - t0))).exp() * self.series_conv(t0, k)
+        } else {
+            tilting_window(self, t0, t1, k)
+        }
     }
 }
 
@@ -209,13 +302,14 @@ impl<T: PkNum> TiltedAbsorption<T> for IgAbsorption<T> {
 ///   C(t) = (F·Dose/V) · M(ke) · e^{-ke t} · G(t; ke).
 /// ```
 ///
-/// `f_dose_over_v = F·Dose/V`. Requires `ke` below `abs`'s MGF abscissa (for
-/// transit, `ke < KTR`) — the caller guards this upstream.
+/// `f_dose_over_v = F·Dose/V`. Evaluated by [`TiltedAbsorption::convolved_weighted`]: for
+/// transit every `ke` is in the domain (the series form past `KTR`, #3258); for IG `ke` must be
+/// below the MGF abscissa, which the caller guards upstream.
 #[inline]
 pub fn convolve_1cpt<T: PkNum, A: TiltedAbsorption<T>>(
     abs: &A, t: T, ke: T, f_dose_over_v: T,
 ) -> T {
-    f_dose_over_v * abs.mgf(ke) * (-(ke * t)).exp() * abs.tilted_cdf(t, ke)
+    abs.convolved_weighted(t, ke, f_dose_over_v)
 }
 
 /// The **windowed** tilting term: the part of one unit dose absorbed through `abs` during
@@ -233,10 +327,11 @@ pub fn convolve_1cpt<T: PkNum, A: TiltedAbsorption<T>>(
 /// window's rate. `G(t ≤ 0; k) = 0` for both kernels, so a window beginning at the arrival
 /// needs no special case — and, under `Dual2`, contributes no jet from its lower limit.
 ///
-/// Same domain requirement as [`convolve_1cpt`] (`k` below `abs`'s MGF abscissa).
+/// Same domain as [`convolve_1cpt`] (transit: every `k`; IG: below its MGF abscissa), through
+/// [`TiltedAbsorption::windowed`].
 #[inline]
 pub fn windowed_tilted_term<T: PkNum, A: TiltedAbsorption<T>>(abs: &A, t0: T, t1: T, k: T) -> T {
-    abs.mgf(k) * (-(k * t1)).exp() * (abs.tilted_cdf(t1, k) - abs.tilted_cdf(t0, k))
+    abs.windowed(t0, t1, k)
 }
 
 /// Central-compartment concentration at time `t` for a single dose absorbed into a
@@ -258,9 +353,9 @@ pub fn windowed_tilted_term<T: PkNum, A: TiltedAbsorption<T>>(abs: &A, t0: T, t1
 /// it reduces to the IV bolus; with first-order absorption (transit `n = 0`) it
 /// reduces to [`crate::sens::two_cpt::two_cpt_oral_amt_g`].
 ///
-/// `f_dose_over_v1 = F·Dose/V1`. Requires **both** macro-rates below `abs`'s MGF
-/// abscissa; since `α ≥ β`, the caller's single `α < KTR` guard
-/// ([`crate::sens::two_cpt::two_cpt_transit_amt_g`]) suffices. The caller also
+/// `f_dose_over_v1 = F·Dose/V1`. Each rate takes its own arm of
+/// [`TiltedAbsorption::convolved_weighted`], so for transit any `α`, `β` are in the domain
+/// (#3258); IG needs both below its MGF abscissa, guarded by the caller. The caller also
 /// excludes the confluent `α = β` case (`diff → 0`).
 #[inline]
 pub fn convolve_2cpt<T: PkNum, A: TiltedAbsorption<T>>(
@@ -1355,4 +1450,105 @@ pub mod tests {
     /// trades it for rounding on the smallest cross entries (1e-2). 2e-3 leaves ~4×
     /// headroom; the defect it guards is a `NaN`, caught by the `is_finite` lines first.
     const IG_FD_TOL: f64 = 2e-3;
+
+    /// `(a, KTR, t, k, conv)`: the unit-dose transit convolution at rates on both sides of
+    /// `KTR`, exact to 25+ digits outside ferx (`nonmem_anchor/transit_flipflop_closed_form.py`,
+    /// Python `decimal`, 80 digits: the elementary integral for integer `a`, cross-checked
+    /// against a decimal series; the series alone for `a = 4.3`). `y = (k − KTR)t` covers
+    /// `0` (`k = KTR` exactly), `1e-9`, `0.5`, `83`, `1270` and the seam band below `KTR`.
+    const TRANSIT_CONV_EXACT: [(f64, f64, f64, f64, f64); 19] = [
+        (1.0, 0.5, 10.0, 5.00000000000000000000e-1, 3.36897349954273355e-2),
+        (1.0, 0.5, 10.0, 5.00000000100000000000e-1, 3.36897349785824680e-2),
+        (1.0, 0.5, 10.0, 5.50000000000000000000e-1, 2.65117556062140010e-2),
+        (1.0, 0.1, 672.0, 2.23511904761904761905e-1, 5.29300125273693963e-30),
+        (1.0, 0.1, 672.0, 1.98988095238095238095e+0, 3.45920554312729125e-31),
+        (1.0, 0.5, 10.0, 4.96000000000000000000e-1, 3.43726041874946099e-2),
+        (1.0, 0.25, 100.0, 2.48000000000000000000e-1, 3.84353634609580424e-10),
+        (5.0, 0.5, 10.0, 5.00000000000000000000e-1, 1.75467369767850706e-1),
+        (5.0, 0.5, 10.0, 5.00000000100000000000e-1, 1.75467369738606144e-1),
+        (5.0, 0.5, 10.0, 5.50000000000000000000e-1, 1.61827712685444798e-1),
+        (5.0, 0.1, 672.0, 2.23511904761904761905e-1, 4.28836790869561183e-24),
+        (5.0, 0.1, 672.0, 1.98988095238095238095e+0, 2.93005275415371926e-25),
+        (5.0, 0.5, 10.0, 4.96000000000000000000e-1, 1.76643870275695256e-1),
+        (5.0, 0.25, 100.0, 2.48000000000000000000e-1, 1.16898112821146012e-6),
+        (4.3, 0.25, 10.0, 3.73200000000000000000e-1, 8.93816937013620362e-2),
+        (4.3, 0.25, 300.0, 3.73200000000000000000e-1, 8.66306846925891087e-28),
+        (4.3, 0.5, 20.0, 4.96000000000000000000e-1, 2.41529749437009476e-2),
+        (21.0, 2.0, 50.0, 1.98200000000000000000e+0, 7.59126264231139368e-22),
+        (21.0, 2.0, 50.0, 2.80000000000000000000e+0, 2.53405102285616867e-22),
+    ];
+
+    /// T1 (#3258): the transit convolution serves every rate, flip-flop (`k > KTR`) included,
+    /// to the exact values. Dies when a series term is dropped, a weight `a/(a+j)` is off by
+    /// one, the sum stops at the mode, or the flip-flop arm is removed (the tilting product's
+    /// `M(k)` is `NaN` past `KTR`).
+    #[test]
+    fn transit_convolution_matches_exact_values_at_every_rate() {
+        let mut worst = 0.0_f64;
+        for (a, ktr, t, k, want) in TRANSIT_CONV_EXACT {
+            let abs = TransitAbsorption { n: a - 1.0, mtt: a / ktr };
+            let got = abs.convolved_weighted(t, k, 1.0);
+            let rel = ((got - want) / want).abs();
+            assert!(rel.is_finite(), "a {a} KTR {ktr} t {t} k {k}: {got} vs {want}");
+            worst = worst.max(rel); // nan-ok: asserted finite above
+        }
+        assert!(worst <= TRANSIT_CONV_TOL, "worst relative error {worst:.2e}");
+    }
+
+    /// [`transit_convolution_matches_exact_values_at_every_rate`]'s bound: measured worst
+    /// 1.57e-13 (macOS arm64), which is the input's own rounding: the convolution's
+    /// sensitivity to `ln k` is up to `k·t ≈ 1340`, times `k`'s 1.1e-16 rounding is 1.5e-13.
+    /// 1e-12 leaves 6× headroom.
+    const TRANSIT_CONV_TOL: f64 = 1e-12;
+
+    /// Largest scaled difference between two `Dual2<3>` concentrations: value relative to the
+    /// value, each gradient and Hessian entry relative to its largest entry.
+    fn jet_gap(l: &Dual2<3>, r: &Dual2<3>) -> f64 {
+        let gs = l.grad.iter().fold(0.0_f64, |m, g| m.max(g.abs())); // nan-ok: gap asserted finite
+        let hs = l.hess.iter().flatten().fold(0.0_f64, |m, h| m.max(h.abs())); // nan-ok: same
+        let mut gap = ((l.value - r.value) / l.value).abs();
+        for i in 0..3 {
+            gap = gap.max((l.grad[i] - r.grad[i]).abs() / gs); // nan-ok: gap asserted finite
+            for j in 0..3 {
+                gap = gap.max((l.hess[i][j] - r.hess[i][j]).abs() / hs); // nan-ok: same
+            }
+        }
+        gap
+    }
+
+    /// T2 (#3258): the value and the first and second jets (in `n`, `mtt`, `ke`) are continuous
+    /// across `k = KTR` (Kummer form below, Poisson form above, both at `k = KTR` exactly) and
+    /// across the seam `k = KTR·(1 − δ)` (tilting product below, series above). Each pair sits
+    /// 1e-12 apart, where the true change is below 1e-11. Dies when the band is removed
+    /// (`δ = 0`: the product's second jets just below `KTR` are 2e5 off, plan amendment row 5),
+    /// or when either series form is wrong near `y = 0`.
+    #[test]
+    fn transit_jets_continuous_across_ktr_and_the_seam() {
+        let (n, fdv) = (4.0, 2.0);
+        let mut worst = [0.0_f64; 2];
+        for &mtt in &[2.0, 10.0] {
+            let ktr = (n + 1.0) / mtt;
+            for &t in &[0.5, 10.0, 100.0] {
+                for (s, k0) in [ktr, ktr * (1.0 - TRANSIT_SEAM_DELTA)].into_iter().enumerate() {
+                    let at = |rel: f64| dual_conc(n, mtt, t, k0 * (1.0 + rel), fdv);
+                    let (l, c, r) = (at(-1e-12), at(0.0), at(1e-12));
+                    assert!(c.value > 0.0, "mtt {mtt} t {t} k {k0}: {c:?}");
+                    for gap in [jet_gap(&l, &c), jet_gap(&c, &r), jet_gap(&l, &r)] {
+                        assert!(gap.is_finite(), "mtt {mtt} t {t} k {k0}: {l:?} {c:?} {r:?}");
+                        worst[s] = worst[s].max(gap); // nan-ok: asserted finite above
+                    }
+                }
+            }
+        }
+        assert!(worst[0] <= TRANSIT_KTR_JET_TOL, "across KTR: {:.2e}", worst[0]);
+        assert!(worst[1] <= TRANSIT_SEAM_JET_TOL, "across the seam: {:.2e}", worst[1]);
+    }
+
+    /// [`transit_jets_continuous_across_ktr_and_the_seam`]'s bound across `k = KTR`: measured
+    /// worst 8.3e-11 (macOS arm64), the size of the true change of a Hessian entry over the
+    /// pair's `2e-12·k` at `t = 100` (`≈ k·t·Δ`). 1e-9 leaves 12× headroom; the defects it
+    /// guards are off by 1e-1 and more.
+    const TRANSIT_KTR_JET_TOL: f64 = 1e-9;
+    /// The same across the seam `k = KTR·(1 − δ)`: measured worst 1.1e-10 (macOS arm64).
+    const TRANSIT_SEAM_JET_TOL: f64 = 1e-9;
 }

@@ -16,6 +16,7 @@
 //! carries the full `f64` and writes `null`, including for a non-finite value, matching
 //! [`FitResult::to_json_value`]'s convention for every other float.
 
+use crate::io::output::{eta_type, sigma_cv_pct, sigma_row_at};
 use crate::types::*;
 
 /// One value of an estimate entry, tagged with how the YAML prints it.
@@ -356,7 +357,7 @@ pub fn omega_section(result: &FitResult) -> Section {
             .unwrap_or_else(|| format!("omega_{}_{}", i + 1, i + 1));
         let mut e = Entry::new(name.clone());
         e.push("variance", Value::Num(var));
-        if let Some((k, v)) = spread_field(eta_type(result, &name), var) {
+        if let Some((k, v)) = spread_field(eta_type(&result.eta_param_info, &name), var) {
             e.push(k, v);
         }
         e.push_se(SeState::of(result, ParameterKind::Omega, i, fixed, se));
@@ -392,8 +393,9 @@ pub fn omega_section(result: &FitResult) -> Section {
 }
 
 /// The `sigma:` section. σ is stored as an SD, so `estimate` is the SD and `variance` its
-/// square for both component types; `cv_pct` (`σ·100`) only for a proportional one, where
-/// it is the coefficient of variation directly — an additive σ is in observation units.
+/// square for both component types; `cv_pct` wherever `sigma_cv_pct` gives one (`σ·100`
+/// for a proportional σ, the exact log-normal CV% for an SD on the log scale), none for a
+/// σ in observation units or one scaled per observation (#3251).
 pub fn sigma_section(result: &FitResult) -> Section {
     let mut section = Section::new("sigma");
     section.comment = Some(format!(
@@ -424,8 +426,8 @@ pub fn sigma_section(result: &FitResult) -> Section {
                 .to_string(),
             ),
         );
-        if matches!(sigma_type, Some(SigmaType::Proportional)) {
-            e.push("cv_pct", Value::Pct(s * 100.0));
+        if let Some(cv) = sigma_cv_pct(&sigma_row_at(result, i, "", s)) {
+            e.push("cv_pct", Value::Cv(cv));
         }
         e.push_se(SeState::of(result, ParameterKind::Sigma, i, fixed, se));
         section.entries.push(e);
@@ -566,13 +568,18 @@ pub fn mixture_overrides_section(result: &FitResult) -> Option<Section> {
             ParameterKind::Omega => {
                 e.push("kind", Value::Token("omega".into()));
                 e.push("variance", Value::Num(row.value));
-                if let Some((k, v)) = spread_field(eta_type(result, base), row.value) {
+                if let Some((k, v)) =
+                    spread_field(eta_type(&result.eta_param_info, base), row.value)
+                {
                     e.push(k, v);
                 }
             }
             _ => {
                 e.push("kind", Value::Token("sigma".into()));
                 e.push("estimate", Value::Num(row.value));
+                if let Some(cv) = sigma_cv_pct(&sigma_row_at(result, p.index, "", row.value)) {
+                    e.push("cv_pct", Value::Cv(cv));
+                }
             }
         }
         e.push_se(match row.se {
@@ -681,13 +688,6 @@ pub fn sd_from_var(var: f64) -> f64 {
 /// The type of the ETA called `name`, looked up **by name** in `eta_param_info`
 /// (statement order, one entry per use): all agree → that type; disagreement →
 /// `Custom`; none → `None`.
-pub fn eta_type(result: &FitResult, name: &str) -> Option<EtaParamType> {
-    let mut types =
-        result.eta_param_info.iter().filter(|i| i.eta_name == name).map(|i| i.param_type);
-    let first = types.next()?;
-    Some(if types.all(|t| t == first) { first } else { EtaParamType::Custom })
-}
-
 /// Why `[mixture]` override `o` has no SE (#2833), or `None`: a
 /// [`FitResult::held_at_bound`] entry of **its** class, family and base index.
 pub fn override_held(result: &FitResult, o: &MixtureOverrideParam) -> Option<HeldReason> {

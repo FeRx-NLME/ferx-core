@@ -15,8 +15,8 @@ use crate::estimation::covariance::{free_coordinate_units, unit_coordinate_scale
 use crate::estimation::inner_optimizer::{run_inner_loop_warm_map, InnerSolvePolicy};
 use crate::estimation::outer_optimizer::pop_nll_opts;
 use crate::estimation::parameterization::{
-    compute_mu_k, coordinate_names, coordinate_values, pack_with_bounds, packed_segments,
-    unpack_params, PackedBounds, PackedStart,
+    compute_mu_k, coordinate_columns, coordinate_names, coordinate_values, pack_with_bounds,
+    packed_segments, unpack_params, PackedBounds, PackedStart,
 };
 use crate::estimation::uncertainty_samples::{
     admissible_values, bounds_to_draw_scale, from_draw_scale, log_abs_jacobian,
@@ -34,14 +34,23 @@ pub use crate::estimation::sir_settings::SirSettings;
 /// Results from the SIR procedure.
 #[derive(Debug, Clone)]
 pub struct SirResult {
-    /// 95% CI (2.5th, 97.5th percentile) for each theta on original scale
+    /// 95% CI for each theta on its natural (reported) scale.
+    ///
+    /// Every `ci_*` is computed the same way (#1864): unpack each of the
+    /// `n_resamples` resampled vectors (unweighted: the importance weights are
+    /// spent by the resampling) with
+    /// [`unpack_params`],
+    /// read the parameter's natural-scale value, and take the 2.5th and 97.5th
+    /// percentiles under Hyndman–Fan type 7 (R's `quantile()` default): with
+    /// the values sorted ascending as `x[0..n]` and `h = (n − 1)·p`, the
+    /// `p`-quantile is `(1 − g)·x[⌊h⌋] + g·x[⌊h⌋ + 1]`, `g = h − ⌊h⌋`.
     pub ci_theta: Vec<(f64, f64)>,
-    /// 95% CI for each omega diagonal element
+    /// 95% CI for each omega diagonal element, as a variance (see `ci_theta`).
     pub ci_omega: Vec<(f64, f64)>,
-    /// 95% CI for each sigma
+    /// 95% CI for each sigma, as `ModelParameters::sigma` holds it (see `ci_theta`).
     pub ci_sigma: Vec<(f64, f64)>,
     /// 95% CI for each IOV kappa variance (the `omega_iov` diagonal, packed
-    /// order). Empty when the model declares no kappa (#1705).
+    /// order; see `ci_theta`). Empty when the model declares no kappa (#1705).
     pub ci_kappa: Vec<(f64, f64)>,
     /// Effective sample size (ESS = 1 / sum(w_k^2))
     pub effective_sample_size: f64,
@@ -49,6 +58,9 @@ pub struct SirResult {
     /// `FitOptions.sir_keep_samples = true`. `None` otherwise.
     /// Length equals `FitOptions.sir_resamples` when populated.
     pub resamples_packed: Option<Vec<Vec<f64>>>,
+    /// One descriptor per column of `resamples_packed` — name, block, packing —
+    /// in pack order (#1863). `Some` exactly when `resamples_packed` is.
+    pub resamples_columns: Option<Vec<crate::estimation::parameterization::PackedColumn>>,
     /// Diagnostics about the proposal that callers should surface to the user
     /// — currently the rank deficiency and the bound-driven shrinkage the
     /// proposal needed (#1021). Empty on a clean run.
@@ -1347,10 +1359,11 @@ fn run_sir_in_box(
     let ci_sigma: Vec<(f64, f64)> = sigma_samples.iter().map(|s| percentile_ci(s)).collect();
     let ci_kappa: Vec<(f64, f64)> = kappa_samples.iter().map(|s| percentile_ci(s)).collect();
 
-    let resamples_packed = if options.sir_keep_samples {
-        Some(resampled_indices.iter().map(|&idx| samples[idx].clone()).collect())
+    let (resamples_packed, resamples_columns) = if options.sir_keep_samples {
+        let draws = resampled_indices.iter().map(|&idx| samples[idx].clone()).collect();
+        (Some(draws), Some(coordinate_columns(params)))
     } else {
-        None
+        (None, None)
     };
 
     Ok(SirResult {
@@ -1360,6 +1373,7 @@ fn run_sir_in_box(
         ci_kappa,
         effective_sample_size: ess,
         resamples_packed,
+        resamples_columns,
         warnings,
         settings,
     })
@@ -1647,6 +1661,7 @@ mod tests {
             ci_kappa: Vec::new(),
             effective_sample_size: 10.0,
             resamples_packed: None,
+            resamples_columns: None,
             warnings: Vec::new(),
             settings: SirSettings::default(),
         };
@@ -1776,6 +1791,93 @@ mod tests {
         assert_eq!(e.block(), Some("parameters"));
         assert_eq!(e.to_string(), err);
     }
+    /// #1864: every reported `ci_*` is what a consumer recomputes from
+    /// `resamples_packed` with the rule documented on `SirResult::ci_theta`
+    /// (and in `docs/estimation/sir.qmd`): unpack each row, read the natural
+    /// value (Ω as a variance), take Hyndman–Fan type 7 at 0.025 / 0.975. The
+    /// oracle below is written from that text, not from `percentile_ci`.
+    /// Mutations: the old nearest-rank rule, a dropped blend, or Ω read as an SD
+    /// each break an endpoint here. 199 resamples puts `g = 0.95` / `0.05` on
+    /// both sides, so a blend that swaps `g` and `1 − g` dies too.
+    #[test]
+    fn sir_cis_are_type7_percentiles_of_the_unpacked_resamples() {
+        let model = crate::parser::model_parser::parse_model_string(
+            "
+[parameters]
+  theta TVCL(5.0, 0.01, 100)
+  theta TVV(50.0, -1000, 1000)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.15 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+",
+        )
+        .expect("parse");
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("d.csv");
+        std::fs::write(
+            &data,
+            "ID,TIME,AMT,EVID,CMT,DV,MDV\n\
+             1,0,100,1,1,.,1\n1,1,0,0,1,1.8,0\n1,4,0,0,1,1.3,0\n\
+             2,0,100,1,1,.,1\n2,1,0,0,1,2.1,0\n2,4,0,0,1,1.6,0\n",
+        )
+        .unwrap();
+        let pop = crate::io::datareader::read_nonmem_csv(&data, None, None).unwrap();
+        let params = model.default_params.clone();
+        let n_packed = crate::estimation::parameterization::packed_len(&params);
+        let mut cov = DMatrix::identity(n_packed, n_packed) * 0.01;
+        cov[(1, 1)] = 4.0; // TVV packs as θ itself (negative lower bound)
+        let etas = vec![DVector::zeros(1); pop.subjects.len()];
+        let opts = FitOptions {
+            sir_samples: 400,
+            sir_resamples: 199,
+            sir_keep_samples: true,
+            sir_seed: Some(1864),
+            verbose: false,
+            ..FitOptions::default()
+        };
+        let r = run_sir_core(&model, &pop, &params, &etas, &cov, 0.0, &opts).expect("sir");
+        let rows = r.resamples_packed.as_ref().expect("kept");
+        assert_eq!(rows.len(), 199);
+
+        let type7 = |mut x: Vec<f64>, p: f64| -> f64 {
+            assert!(x.iter().all(|v| v.is_finite()));
+            x.sort_by(|a, b| a.total_cmp(b));
+            let h = (x.len() - 1) as f64 * p;
+            let (j, g) = (h.floor() as usize, h - h.floor());
+            if g == 0.0 {
+                x[j]
+            } else {
+                (1.0 - g) * x[j] + g * x[j + 1]
+            }
+        };
+        let unpacked: Vec<ModelParameters> =
+            rows.iter().map(|x| unpack_params(x, &params)).collect();
+        let ci = |f: &dyn Fn(&ModelParameters) -> f64| -> (f64, f64) {
+            let v: Vec<f64> = unpacked.iter().map(f).collect();
+            (type7(v.clone(), 0.025), type7(v, 0.975))
+        };
+        let want_theta = [ci(&|p| p.theta[0]), ci(&|p| p.theta[1])];
+        let want_omega = [ci(&|p| p.omega.matrix[(0, 0)])];
+        let want_sigma = [ci(&|p| p.sigma.values[0])];
+        assert_eq!(r.ci_theta, want_theta);
+        assert_eq!(r.ci_omega, want_omega);
+        assert_eq!(r.ci_sigma, want_sigma);
+        assert!(r.ci_kappa.is_empty());
+        // Non-degenerate: each interval has width, so the rank chosen matters.
+        for (lo, hi) in want_theta.iter().chain(&want_omega).chain(&want_sigma) {
+            assert!(hi > lo, "degenerate interval ({lo}, {hi})");
+        }
+    }
+
     // Target sd of ln θ is 6.9/sqrt(12) = 2.0, so 4000 resamples give SE >= 0.03
     // (more after weighting); measured error 0.005. 0.25 is ~5 SE and 6x short
     // of the 1.6 gap to the no-Jacobian target.
@@ -2314,12 +2416,25 @@ mod tests {
         assert!(!d.contains("P2"), "{d}");
     }
 
+    /// #1864: the bounds are Hyndman–Fan type 7, so symmetric. On `1..=200`,
+    /// `h = 199 × 0.025 = 4.975`: `x[4] + 0.975 = 5.975` and its mirror
+    /// `195.025`, what R's `quantile(1:200, c(0.025, 0.975))` prints. The
+    /// nearest-rank rule this replaced gives `(6, 197)`, one rank up on both
+    /// sides; dropping the blend (`sorted[lo]`) gives `(5, 195)`. Shuffled input
+    /// pins the sort.
     #[test]
     fn test_percentile_ci_sorted() {
-        let values: Vec<f64> = (0..1000).map(|i| i as f64 / 1000.0).collect();
+        let mut values: Vec<f64> = (1..=200).map(f64::from).collect();
+        values.reverse();
+        values.swap(3, 150);
         let (lo, hi) = percentile_ci(&values);
-        assert!(lo >= 0.02 && lo <= 0.03, "lo={}", lo);
-        assert!(hi >= 0.97 && hi <= 0.98, "hi={}", hi);
+        assert!((lo - 5.975).abs() < 1e-12, "lo={lo}");
+        assert!((hi - 195.025).abs() < 1e-12, "hi={hi}");
+        assert!((lo - 1.0 - (200.0 - hi)).abs() < 1e-12, "asymmetric: ({lo}, {hi})");
+        // Default `sir_resamples = 250`: `h = 6.225` and `242.775`.
+        let v: Vec<f64> = (0..250).map(f64::from).collect();
+        let (lo, hi) = percentile_ci(&v);
+        assert!((lo - 6.225).abs() < 1e-12 && (hi - 242.775).abs() < 1e-12, "({lo}, {hi})");
     }
 
     #[test]
@@ -2482,5 +2597,88 @@ mod tests {
             "Student-t (nu=1000) vs MVN: diff = {:.4e}",
             (log_t - log_mvn).abs()
         );
+    }
+
+    /// #1863: kept resamples carry one descriptor per column, in pack order, and
+    /// `PackingKind::unpack` on each column reproduces the `ci_*` intervals under
+    /// `percentile_ci` exactly — θ and σ as unpacked, an Ω diagonal as `L²`. The
+    /// identity-packed θ (`SHIFT`, negative lower bound) is the column a "θ is
+    /// log" reader misreads: its `exp`-mapped interval is asserted to differ, so
+    /// the row can fail. Without kept samples there is no descriptor. Mutations:
+    /// `Some(coordinate_columns(..))` regardless of `sir_keep_samples` (the last
+    /// assertion), a `Log`/`Identity` swap (the `SHIFT` row).
+    #[test]
+    fn kept_resamples_describe_their_columns_and_reproduce_the_intervals() {
+        let model_src = "
+[parameters]
+  theta TVCL(5.0, 0.01, 100)
+  theta TVV(50.0, FIX)
+  theta TVKA(1.5, FIX)
+  theta SHIFT(0.02, -0.5, 0.5)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.15 (sd)
+
+[individual_parameters]
+  CL = (TVCL + SHIFT) * exp(ETA_CL)
+  V  = TVV
+  KA = TVKA
+
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+";
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("d.csv");
+        std::fs::write(
+            &data,
+            "ID,TIME,AMT,EVID,CMT,DV,MDV\n\
+             1,0,100,1,1,.,1\n1,1,0,0,1,1.2,0\n1,4,0,0,1,1.4,0\n\
+             2,0,100,1,1,.,1\n2,1,0,0,1,1.0,0\n2,4,0,0,1,1.6,0\n",
+        )
+        .unwrap();
+        let pop = crate::io::datareader::read_nonmem_csv(&data, None, None).unwrap();
+        let model = crate::parser::model_parser::parse_model_string(model_src).expect("parse");
+        let params = model.default_params.clone();
+        let n_packed = crate::estimation::parameterization::packed_len(&params);
+        let mut cov = DMatrix::zeros(n_packed, n_packed);
+        for (k, v) in [(0, 0.04), (3, 1e-4), (4, 0.04), (5, 0.04)] {
+            cov[(k, k)] = v;
+        }
+        let etas = vec![DVector::zeros(1); pop.subjects.len()];
+        let run = |keep: bool| {
+            let opts = FitOptions {
+                sir_samples: 600,
+                sir_resamples: 300,
+                sir_keep_samples: keep,
+                sir_seed: Some(7),
+                verbose: false,
+                ..FitOptions::default()
+            };
+            run_sir_core(&model, &pop, &params, &etas, &cov, 0.0, &opts).expect("sir")
+        };
+        let r = run(true);
+        let cols = r.resamples_columns.as_ref().expect("columns kept with the draws");
+        assert_eq!(cols, &coordinate_columns(&params));
+        let draws = r.resamples_packed.as_ref().expect("kept");
+        let ci_of = |k: usize, f: &dyn Fn(f64) -> f64| {
+            percentile_ci(
+                &draws.iter().map(|d| f(cols[k].packing.unpack(d[k]))).collect::<Vec<_>>(),
+            )
+        };
+        let same = |f: f64| f;
+        for k in 0..4 {
+            assert_eq!(ci_of(k, &same), r.ci_theta[k], "{}", cols[k].name);
+        }
+        assert_eq!(ci_of(4, &|l| l * l), r.ci_omega[0], "ETA_CL");
+        assert_eq!(ci_of(5, &same), r.ci_sigma[0], "PROP_ERR");
+
+        assert_eq!(cols[3].packing, crate::estimation::parameterization::PackingKind::Identity);
+        assert!(r.ci_theta[3].0 < r.ci_theta[3].1, "SHIFT interval is not a point");
+        assert_ne!(ci_of(3, &f64::exp), r.ci_theta[3], "exp on an identity column");
+
+        let bare = run(false);
+        assert!(bare.resamples_packed.is_none() && bare.resamples_columns.is_none());
     }
 }

@@ -91,12 +91,13 @@ pub fn ctmm_unsupported(message: impl Into<String>) -> EngineError {
     coded("E_CTMM_UNSUPPORTED", Some("markov_model"), message.into())
 }
 
-/// `E_VPC_TTE_INPUT`: an input `vpc_tte`, `vpc_rtte` or `vpc_kmmc` would draw a wrong
-/// curve or band from (#1886) — several TTE endpoints and no `cmt`, an endpoint of the
-/// wrong kind (repeated events for `vpc_tte` and `vpc_kmmc`, a single event for
-/// `vpc_rtte`), left truncation, an interval-censored record, bad band probabilities,
-/// too few replicates, too many strata, a missing KMMC covariate, and the like. `ferx
-/// check` has no VPC options, so only those three entry points raise it.
+/// `E_VPC_TTE_INPUT`: an input `vpc_tte`, `vpc_rtte`, `vpc_kmmc` or `vpc_cif` would draw
+/// a wrong curve or band from (#1886, #1887) — several TTE endpoints and no `cmt`, an
+/// endpoint of the wrong kind (repeated events for `vpc_tte`, `vpc_kmmc` and `vpc_cif`, a
+/// single event for `vpc_rtte`), left truncation, an interval-censored record, bad band
+/// probabilities, too few replicates, too many strata, a missing KMMC covariate, a subject
+/// without a record on every cause, and the like. `ferx check` has no VPC options, so only
+/// those four entry points raise it.
 #[cfg(feature = "survival")]
 pub fn vpc_tte_input(message: impl Into<String>) -> EngineError {
     coded("E_VPC_TTE_INPUT", None, message.into())
@@ -198,11 +199,14 @@ pub fn adaptive_options(message: impl Into<String>) -> EngineError {
     coded("E_ADAPTIVE_OPTIONS", None, message.into())
 }
 
-/// `E_SUPPLIED_ETAS`: per-subject η handed to an adaptive run that cannot be used as
-/// given (#1594): a table whose IDs and rows differ in count, a row that is not one
-/// finite value per named η, a repeated ID, η names that are not the model's in the
-/// model's order, a `[mixture]` model, or a simulated subject with no supplied η under
-/// `UnmatchedSubjects::Refuse`.
+/// `E_SUPPLIED_ETAS`: per-subject η (and κ) handed to an adaptive run,
+/// `predict_survival_at_etas_diag` or `simulate_at_etas_diag` that cannot be used as given
+/// (#1594, #1885, #3424): a table whose IDs and rows differ in count, a row that is not one
+/// finite value per named η (or κ), a repeated ID (or ID and occasion), η or κ names that
+/// are not the model's in the model's order, a `[mixture]` model, a subject with no
+/// supplied η (an adaptive run only under `UnmatchedSubjects::Refuse`), and, for
+/// `simulate_at_etas_diag`, `match_method`, a fit's κ̂ without labels or under another
+/// occasion rule, supplied κ on nested levels, or a subject without κ.
 pub fn supplied_etas(message: impl Into<String>) -> EngineError {
     coded("E_SUPPLIED_ETAS", None, message.into())
 }

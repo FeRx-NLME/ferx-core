@@ -5952,48 +5952,57 @@ fn modified_release_plan_objective_and_hessian_match_production() {
 
 const MR_HESS_BOUND: f64 = 8e-7;
 
-/// A flip-flop `transit` route (`ke ≥ (n+1)/mtt`) is out of the closed form's domain: the gate
+/// A flip-flop `igd` route (`ke ≥ 1/(2·MAT·CV²)`) is out of the closed form's domain: the gate
 /// declines it to the ODE twin, so a plan recorded there holds a solver loop and is not served
 /// as values; and a closed-form plan cached from an in-domain point does not serve the flip
 /// point (its recorded domain guard fails) -- it is re-recorded, never replayed as the kernel's
-/// `0`. Back in domain, the closed form serves again. Mutation: drop `mr_scope`'s
-/// `route_flips` decline -> the flip point records the closed form and its values are the
-/// kernel's `0`, off the native (ODE) prediction.
+/// `0`. The same point on a `transit` route is served by the closed-form plan (#3258), and its
+/// values are the native prediction's. Mutations: drop `mr_scope`'s `route_flips` IG decline ->
+/// the IG flip point records the closed form (served); restore the transit decline -> the
+/// transit flip point is not served.
 #[test]
 fn modified_release_flip_flop_point_is_recorded_on_the_ode_twin() {
-    let m = parse_model_string(&mr_transit_src(false)).unwrap();
-    let s = subject(
-        &m,
-        vec![
-            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
-            DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
-        ],
-        &[0.5, 2.0, 6.0, 12.5, 15.0, 24.0],
-        &[0.05, -0.03],
-    );
-    let ok = moved_params(&m).theta;
-    // CL/V = 6 against (n+1)/mtt = 3.
-    let mut flip = ok.clone();
-    flip[0] = 60.0;
-    flip[1] = 10.0;
-    let eta = probe_eta(m.n_eta);
-    let serve = |theta: &[f64]| {
-        let mut got = Vec::new();
-        // Record at this point first (`plan_values` never records): the closed form where the
-        // gate admits it, the ODE twin where it declines.
-        exact_eta_jacobian(&m, &s, theta, &eta).expect("record the plan");
-        let served = plan_values(&m, &s, None, theta, &eta, &mut got);
-        (served, got)
-    };
-    assert!(serve(&ok).0, "in domain: closed-form plan");
-    let (served, _) = serve(&flip);
-    assert!(!served, "flip-flop point: the ODE twin, not the closed form");
-    let native = crate::pk::compute_predictions_with_tv(&m, &s, &flip, &eta);
-    assert!(
-        native.iter().any(|&y| y > 1e-3),
-        "the twin predicts drug at the flip point: {native:?}"
-    );
-    // (Back in domain the ODE variant stays valid and may serve first: slower, never wrong.)
+    let transit = mr_transit_src(false);
+    // `MAT = MTT = 2`, `CV² = N/10 = 0.5`: abscissa 0.5, against `CL/V = 0.1` in domain.
+    let ig = transit
+        .replace("  N   = TVN\n", "  N   = TVN\n  CV2 = N / 10\n")
+        .replace("transit(n=N, mtt=MTT)", "igd(mat=MTT, cv2=CV2)");
+    for (family, src, served_at_flip) in [("transit", transit, true), ("igd", ig, false)] {
+        let m = parse_model_string(&src).unwrap();
+        let s = subject(
+            &m,
+            vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            ],
+            &[0.5, 2.0, 6.0, 12.5, 15.0, 24.0],
+            &[0.05, -0.03],
+        );
+        let ok = moved_params(&m).theta;
+        // CL/V = 6 against (n+1)/mtt = 3 (transit) and 0.5 (igd).
+        let mut flip = ok.clone();
+        flip[0] = 60.0;
+        flip[1] = 10.0;
+        let eta = probe_eta(m.n_eta);
+        let serve = |theta: &[f64]| {
+            let mut got = Vec::new();
+            // Record at this point first (`plan_values` never records): the closed form where
+            // the gate admits it, the ODE twin where it declines.
+            exact_eta_jacobian(&m, &s, theta, &eta).expect("record the plan");
+            let served = plan_values(&m, &s, None, theta, &eta, &mut got);
+            (served, got)
+        };
+        assert!(serve(&ok).0, "{family} in domain: closed-form plan");
+        let (served, got) = serve(&flip);
+        assert_eq!(served, served_at_flip, "{family} flip-flop point served by the closed form");
+        let native = crate::pk::compute_predictions_with_tv(&m, &s, &flip, &eta);
+        assert!(native.iter().any(|&y| y > 1e-3), "{family}: drug at the flip point: {native:?}");
+        if served {
+            for (a, b) in got.iter().zip(&native) {
+                assert!((a - b).abs() <= 1e-12 * b.abs().max(1e-300), "{family}: {a} vs {b}");
+            }
+        }
+    }
 }
 
 /// The closed-form plan against its own ODE twin, on every modified-release variant: the same

@@ -114,6 +114,7 @@ fn the_tad_column_shifts_an_implied_dose_by_its_parents_lag() {
     crate::api::compute_extra_output_columns(
         &model,
         &pop,
+        &pop,
         &model.default_params.theta,
         &[],
         &mut results,
@@ -198,6 +199,27 @@ fn an_implied_dose_takes_its_transit_routes_lag_from_its_parent() {
         );
     assert!(src.matches("transit(").count() == 2, "{src}");
     assert_route_lags_follow_the_parent(&src);
+}
+
+/// #2873: the central route reads its lag variable as `ka` too. The implied dose at 13 takes
+/// only the lag from its parent (X = 1); `ka` stays the governing record's (X = 4), as NONMEM
+/// reads `KA` there. Sharing one slot copied both (`ka` = 0.1).
+#[test]
+fn an_implied_dose_reads_a_route_lag_variables_other_uses_at_its_governing_record() {
+    let src = ROUTE_LAG_MODEL.replace("first_order(ka=KA, lag=LC)", "first_order(ka=LC, lag=LC)");
+    assert!(src.contains("first_order(ka=LC, lag=LC)"), "{src}");
+    assert_route_lags_follow_the_parent(&src);
+
+    let (_, mut pop) = fixture_population();
+    let subject = pop.subjects.remove(0);
+    let model = crate::parser::model_parser::parse_full_model(&src).expect("parses").model;
+    let f = model.ode_spec.as_ref().unwrap().input_rate.iter().find(|f| f.cmt == 1).unwrap();
+    let ka = f.arg_slots[0];
+    let mut dose = Vec::new();
+    let eta = vec![0.0; model.n_eta];
+    compute_dose_pk_params_into(&model, &subject, &model.default_params.theta, &eta, &mut dose);
+    assert_eq!(dose[3].values[ka], 0.4, "ka at the governing record (X = 4)");
+    assert_eq!(dose[1].values[ka], 0.1, "ka at the parent row (X = 1)");
 }
 
 fn assert_route_lags_follow_the_parent(model_src: &str) {

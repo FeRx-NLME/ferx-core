@@ -34,5 +34,6 @@ pub mod output {
         KappaRowsInput, KappaRowsOptions, OffDiagCorr, OffDiagCorrSource, OmegaRowsInput,
         OmegaRowsOptions, THETA_BLOCK_COMPACT_MIN,
     };
+    pub use ferx_model::io::output::{format_sigma_row, SigmaRow, SigmaRowsOptions};
 }
 pub(crate) use ferx_model::io::serde_nan;

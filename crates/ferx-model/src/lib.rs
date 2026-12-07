@@ -28,6 +28,7 @@ pub mod ode;
 pub mod par;
 pub mod parser;
 pub mod pk;
+pub mod propensity_match;
 pub mod rng;
 pub mod scratch;
 pub mod sens;

@@ -459,6 +459,14 @@ pub trait PkNum:
     fn gamma_pq(self, x: Self, upper: bool) -> Self {
         crate::stats::special::gamma_pq_g(self, x, upper)
     }
+    /// The transit flip-flop series `S(self, y) = ₁F₁(1; self + 1; −y)`, for `self > 0` and
+    /// any finite `y`: the factor that carries the transit closed form past the absorption
+    /// rate (#3258). A recording type (#2786) records it as one primitive rather than its
+    /// value-dependent summation.
+    #[inline]
+    fn transit_series(self, y: Self) -> Self {
+        crate::stats::special::transit_series_g(self, y)
+    }
     /// Whether every **derivative** component is finite — the gradient, and the Hessian
     /// block when the type carries one. Says nothing about `val`, which a
     /// caller checks separately.
@@ -589,6 +597,12 @@ pub trait RecHooks: Sized {
     #[cfg(feature = "markov")]
     #[inline]
     fn note_declined() {}
+    /// This engine declines the point being recorded because of the point's own values (the
+    /// absorption walk's flip-flop check sends it to the ODE twin, #3234), so a recording
+    /// that fails here is the point's failure, not the subject's. Nothing but a recording
+    /// type has anything to note.
+    #[inline]
+    fn note_point_decline(_why: &str) {}
     /// The span [`Self::span_hint`] left, taken (`None` once taken, and on every type but a
     /// recording one).
     #[inline]
@@ -1208,6 +1222,23 @@ pub mod vm {
         /// cache (`RhsHoist` in the parser): a lifted value is a pure function of the
         /// inputs it reads, so bit-identical inputs give a bit-identical value.
         fn same_bits(&self, other: &Self) -> bool;
+        /// The bytecode VM's `Op::Sqrt`: the type's `sqrt` of a positive argument, else the
+        /// constant `±0` (a zero keeps its sign) or `+0` (negative, `NaN`), with zero jets
+        /// (#2892, #2844). A recording type records one total node instead: its branches
+        /// would be guards (#3002).
+        fn sqrt_vm(self) -> Self
+        where
+            Self: super::PkNum,
+        {
+            use super::BranchCmp::{Ge, Gt};
+            if self.br_cmp_c(Gt, 0.0) {
+                self.sqrt()
+            } else if self.br_cmp_c(Ge, 0.0) {
+                self.value_only()
+            } else {
+                Self::from_f64(0.0)
+            }
+        }
     }
 
     /// [`super::PkNum`] plus the VM's in-place arithmetic: the bound for code that runs

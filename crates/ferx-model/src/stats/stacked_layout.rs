@@ -49,6 +49,22 @@ pub fn group_count(subject: &Subject) -> usize {
     crate::stats::likelihood::iov_occasion_groups(subject).len()
 }
 
+/// Number of κ blocks `subject`'s EBE carries under `model`: [`group_count`] under IOV,
+/// 0 without it. Dose-only occasions count, so a subject with doses and no observations
+/// still stacks its κ blocks (#3233); `subject.occasions` lists observation occasions only.
+pub fn kappa_group_count(model: &CompiledModel, subject: &Subject) -> usize {
+    if model.n_kappa > 0 {
+        group_count(subject)
+    } else {
+        0
+    }
+}
+
+/// Whether `subject` takes the IOV (occasion-stacked) EBE route under `model`.
+pub fn iov_route(model: &CompiledModel, subject: &Subject) -> bool {
+    kappa_group_count(model, subject) > 0
+}
+
 /// Block-diagonal `a ⊕ (I_K ⊗ b)`: `a` on the leading block, then `n_groups` copies of
 /// `b` at the κ offsets. Serves both the prior covariance (`Ω`, `Ω_iov`) and the prior
 /// precision (`Ω⁻¹`, `Ω_iov⁻¹`), which have the same block structure.

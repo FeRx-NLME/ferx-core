@@ -222,7 +222,7 @@ fn record_body(
     let outs = f(&vars);
     let out_vals: Vec<f64> = outs.iter().map(|o| o.v).collect();
     let (region, guard, pool) = rec(|r| {
-        let region = r.code.split_off(start_code);
+        let region = r.cut(start_code);
         let g = r.guard.take();
         r.guard = outer_guard;
         r.guarded = outer_guarded;
@@ -312,25 +312,36 @@ fn record_body(
     )
 }
 
+/// The saved and interpolated points of a segment whose recording has failed: the entry state at
+/// every time. The recording is discarded whatever it holds (`end` keeps the first reason), so
+/// this stands in for bodies nothing will run.
+fn entry_state(
+    u0: &[Tr], saveat: &[f64], interp_at: &[f64],
+) -> (Vec<SolPointG<Tr>>, Vec<SolPointG<Tr>>) {
+    let at = |ts: &[f64]| -> Vec<SolPointG<Tr>> {
+        ts.iter().map(|&t| SolPointG { t, u: u0.to_vec() }).collect()
+    };
+    (at(saveat), at(interp_at))
+}
+
 /// Record one ODE segment (see the module docs): the bodies, a value-only run for the
-/// record-time outputs, and the call in the outer recording. `None` — the recording fails — if
-/// a body cannot be recorded or the run does not complete.
+/// record-time outputs, and the call in the outer recording. A segment whose recording fails —
+/// before the call, or because a body cannot be recorded or the run does not complete — returns
+/// `entry_state`, never a value that sends the caller to the generic driver: that driver,
+/// over the recording type, would append every adaptive step to a recording about to be
+/// discarded, up to `max_steps` (#3161).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_segment(
     rhs: &dyn Fn(&[Tr], &[Tr], Tr, &mut [Tr]), u0: &[Tr], t_span: (f64, f64), params: &[Tr],
     saveat: &[f64], interp_at: &[f64], opts: &OdeSolverOptions, auto: &mut sol::OdeAutoSwitchState,
-) -> Option<(Vec<SolPointG<Tr>>, Vec<SolPointG<Tr>>)> {
+) -> (Vec<SolPointG<Tr>>, Vec<SolPointG<Tr>>) {
     let n = u0.len();
     // The span the walk named, when its ends depend on the inputs.
     let span = <Tr as crate::sens::num::RecHooks>::take_span()
         .filter(|(a, b)| (a.v, b.v) == t_span && (a.dep || b.dep));
-    // A recording that has already failed is discarded whatever it records next (`end` keeps
-    // the first reason): the entry state at every time, rather than bodies nothing will run.
+    // A recording that has already failed records no bodies.
     if rec(|r| r.failed.is_some()) {
-        let at = |ts: &[f64]| -> Vec<SolPointG<Tr>> {
-            ts.iter().map(|&t| SolPointG { t, u: u0.to_vec() }).collect()
-        };
-        return Some((at(saveat), at(interp_at)));
+        return entry_state(u0, saveat, interp_at);
     }
     // A certified-linear segment the exact path declined is integrated as `auto`.
     let opts = if opts.method == OdeMethod::Linear { opts.for_integration() } else { *opts };
@@ -339,9 +350,9 @@ pub(super) fn record_segment(
     // Inside a sub-plan region every input lane may be live (its parameters are dense).
     let masks = rec(|r| {
         if r.sub_depth > 0 {
-            vec![DirMask::ALL; r.n_regs as usize]
+            Rc::new(vec![DirMask::ALL; r.n_regs as usize])
         } else {
-            direction_masks(&r.code, r.n_regs as usize, &r.eta_regs, false)
+            r.masks()
         }
     });
     // Every lane the state can carry: what its inputs do.
@@ -464,7 +475,7 @@ pub(super) fn record_segment(
         methods.push(MethodBodies { method: m, c, cl, start, step, accept, forced });
     }
     if rec(|r| r.failed.is_some()) {
-        return None;
+        return entry_state(u0, saveat, interp_at);
     }
     // A moving end is one more capture: no body reads it, the driver does.
     let mut span_caps = [None, None];
@@ -505,7 +516,7 @@ pub(super) fn record_segment(
     // is this point's.
     let Some(kernels) = LoopKernels::resolve(&spec, Layout::F64, Sweep::Forward) else {
         fail_subject("an ODE segment has no kernels");
-        return None;
+        return entry_state(u0, saveat, interp_at);
     };
     let ran = run_loop(&spec, &kernels, 1, &inputs, &mut out, auto, None);
     if !ran {
@@ -524,7 +535,7 @@ pub(super) fn record_segment(
             });
         }
         fail_here("an ODE segment's record-time run failed");
-        return None;
+        return entry_state(u0, saveat, interp_at);
     }
     // The call.
     let id = rec(|r| {
@@ -556,7 +567,7 @@ pub(super) fn record_segment(
             .map(|(j, &t)| SolPointG { t, u: outs[base + j * n..base + (j + 1) * n].to_vec() })
             .collect()
     };
-    Some((at(saveat, 0), at(interp_at, saveat.len() * n)))
+    (at(saveat, 0), at(interp_at, saveat.len() * n))
 }
 
 /// A loop call's kernels at one layout: the right-hand side at the value layout (the driver's
@@ -2473,7 +2484,7 @@ mod tests {
     /// The loop call one ODE segment records: `states` decaying states, sampled at the span's
     /// end and at `soft`.
     fn segment(states: usize, rate: f64, span: f64, soft: &[f64]) -> Arc<LoopSpec> {
-        begin();
+        let _rec = begin();
         let eta = Tr::eta(0, 0.1);
         let k = |c: f64| Tr::from_f64(c);
         let p = [k(rate) * eta.exp()];
@@ -2498,6 +2509,46 @@ mod tests {
                 _ => None,
             })
             .expect("one loop call")
+    }
+
+    /// A segment whose recording fails while its bodies are recorded is not integrated over the
+    /// recording type (#3161): the solve hands back the entry state at every time, so the
+    /// right-hand side runs only for the bodies, never once per adaptive step into a recording
+    /// about to be discarded. Measured on a 20/h decay over two weeks at `reltol = 1e-8`: 14
+    /// right-hand-side calls (the bodies), against 399 with the generic driver. Mutation: return
+    /// `None` from `Tr::ode_segment` when the recording has failed (the fall-through before the
+    /// fix) -> 399 calls fails the bound, and the outputs are integrated values, not the entry
+    /// state.
+    #[test]
+    fn a_segment_whose_bodies_fail_is_not_traced_step_by_step() {
+        let calls = std::cell::Cell::new(0usize);
+        let _rec = begin();
+        let eta = Tr::eta(0, 0.1);
+        let p = [Tr::from_f64(20.0) * eta.exp()];
+        let u0 = [Tr::from_f64(1.0) + Tr::from_f64(0.2) * eta];
+        let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+            calls.set(calls.get() + 1);
+            // The failure a replay meeting another structure sets mid-recording.
+            fail_subject("another structure than its template");
+            du[0] = -p[0] * u[0];
+        };
+        let opts = OdeSolverOptions { method: OdeMethod::Auto, reltol: 1e-8, ..Default::default() };
+        let mut auto = OdeAutoSwitchState::default();
+        let out = crate::ode::solver::solve_ode_g_with_auto_state(
+            &rhs,
+            &u0,
+            (0.0, 336.0),
+            &p,
+            &[1.0, 336.0],
+            &opts,
+            &mut auto,
+        );
+        let failed = end(Some(out.iter().map(|s| s.u[0].reg()).collect()));
+        assert_eq!(failed.err().expect("the recording fails").1, FailScope::Subject);
+        assert!(calls.get() < 50, "{} right-hand-side calls: the segment was traced", calls.get());
+        for s in &out {
+            assert_eq!(s.u[0].v, u0[0].v, "the entry state stands in at t = {}", s.t);
+        }
     }
 
     /// A call's slot tables follow from its shape alone, so every layout of a plan and every

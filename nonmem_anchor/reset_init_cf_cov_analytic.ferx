@@ -1,0 +1,37 @@
+# ferx closed-form twin of nonmem_anchor/reset_init_cf_cov.ctl (#3304): ADVAN1 re-applies A_0
+# from $PK at the EVID=4 reset row, so the re-seeded amount (BASE*V, BASE = TVBASE*(WT/70)) and its decay
+# (CL ~ WT) read the reset row's weight. Parameters at NONMEM's optimum
+# (results/reset_init_cf_cov.ext), evaluated once (maxiter = 0) by
+# tests/reset_init_cf_cov_nonmem_anchor.rs.
+[parameters]
+  theta TVCL(2.2280821923428755, 0.01, 100.0)
+  theta TVV(19.960403718174462, 1.0, 500.0)
+  theta TVBASE(3.0538352293730275, 0.01, 100.0)
+  omega ETA_CL ~ 0.089098114250507454
+  omega ETA_V  ~ 0.036584991384666934
+  sigma PROP_ERR ~ 0.0091260496588030614 (variance)
+  sigma ADD_ERR ~ 0.0001 (variance) FIX
+
+[covariates]
+  WT continuous
+
+[individual_parameters]
+  CL = TVCL * (WT / 70.0)^0.75 * exp(ETA_CL)
+  V  = TVV * exp(ETA_V)
+  BASE = TVBASE * (WT / 70.0)
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[initial_conditions]
+  init(central) = BASE * V
+
+[error_model]
+  DV ~ combined(PROP_ERR, ADD_ERR)
+
+[fit_options]
+  method  = focei
+  maxiter = 0
+  inner_tol = 1e-8
+  covariance = false
+

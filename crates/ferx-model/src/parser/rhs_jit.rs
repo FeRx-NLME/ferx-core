@@ -426,8 +426,8 @@ pub(super) fn lower_value_inst(
         Inst::Call1(Shim1::Sqrt, x) => b.ins().sqrt(r(x)),
         Inst::Call1(s, x) => call(b, unary, s.f() as usize, &[r(x)]),
         Inst::Powf(x, y) => call(b, binary, shim_powf as F2 as usize, &[r(x), r(y)]),
-        Inst::Gamma { upper, i, j, a: x, x: y } => {
-            call(b, binary, ir::gamma_shim(upper, i, j) as usize, &[r(x), r(y)])
+        Inst::Gamma { kind, i, j, a: x, x: y } => {
+            call(b, binary, ir::gamma_shim(kind, i, j) as usize, &[r(x), r(y)])
         }
         Inst::Cmp(cc, x, y) => {
             let cc = match cc {

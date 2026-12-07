@@ -30,9 +30,10 @@ pub mod parameterization {
     pub(crate) use ferx_model::estimation::parameterization::*;
     pub use ferx_model::estimation::parameterization::{
         apply_scale, clamp_to_bounds, compute_bounds, compute_mu_k, compute_scale,
-        coordinate_names, coordinate_values, coordinate_values_raw, get_eta_init,
-        omega_structural_zero_mask, omega_variance_at_or_below_rail, pack_params,
-        packed_fixed_mask, packed_len, remove_scale, unpack_params, PackedBounds,
+        coordinate_columns, coordinate_names, coordinate_values, coordinate_values_raw,
+        get_eta_init, omega_structural_zero_mask, omega_variance_at_or_below_rail, pack_params,
+        packed_fixed_mask, packed_len, remove_scale, unpack_params, PackedBlock, PackedBounds,
+        PackedColumn, PackingKind,
     };
 }
 pub(crate) use ferx_model::estimation::population_check;

@@ -41,9 +41,10 @@ use crate::diagnostics::EngineError;
 use crate::sim::adaptive::combine_seed;
 use crate::stats::special::normal_inv_cdf;
 use crate::survival::DegenerateHazardTally;
+use crate::tte_records::{no_tte_endpoint, single_event_records, Entry};
 use crate::types::{
-    CompiledModel, EndpointLikelihood, EventType, IovOccasionRule, ModelParameters, ObsRecord,
-    Population, SimOutcome, TteRecurrence,
+    CompiledModel, EndpointLikelihood, IovOccasionRule, ModelParameters, Population, SimOutcome,
+    TteRecurrence,
 };
 use rand::{RngExt, SeedableRng};
 use std::collections::HashMap;
@@ -95,18 +96,14 @@ fn batch_seed(seed: u64, batch: usize) -> u64 {
 }
 
 fn refuse(message: String) -> EngineError {
-    crate::entry_refusals::npde_tte_input(message)
+    Entry::Npde.refuse(message)
 }
 
 /// The model's one single-event TTE endpoint.
 fn scored_cmt(model: &CompiledModel) -> Result<usize, EngineError> {
     let tte = model.tte_cmts();
     let cmt = match tte.as_slice() {
-        [] => {
-            return Err(refuse(
-                "compute_tte_npde: the model declares no TTE endpoint ([event_model]).".to_string(),
-            ))
-        }
+        [] => return Err(no_tte_endpoint(Entry::Npde)),
         [only] => *only,
         several => {
             let list = several.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
@@ -136,90 +133,44 @@ pub(crate) type Scored = Option<(f64, f64, bool)>;
 pub(crate) fn scored_records(
     population: &Population, cmt: usize,
 ) -> Result<Vec<Scored>, EngineError> {
-    let mut seen: HashMap<&str, ()> = HashMap::new();
-    let mut out = Vec::with_capacity(population.subjects.len());
-    for s in &population.subjects {
-        if seen.insert(s.id.as_str(), ()).is_some() {
-            return Err(refuse(format!(
-                "compute_tte_npde: subject id {} appears more than once in the population. \
-                 Simulated draws are matched to subjects by id.",
-                s.id
-            )));
-        }
-        let mut on_cmt = Vec::new();
-        for r in &s.obs_records {
-            let ObsRecord::Event { time, event_type, entry_time, cmt: rc } = r else {
-                continue;
-            };
-            if *rc != cmt {
-                continue;
-            }
-            if !(time.is_finite() && *time >= 0.0) {
-                return Err(refuse(format!(
-                    "compute_tte_npde: subject {} has time {time} on cmt {cmt}, which is not a \
-                     finite, non-negative number.",
-                    s.id
-                )));
-            }
-            if *entry_time > 0.0 {
-                return Err(refuse(format!(
-                    "compute_tte_npde: subject {} has entry time {entry_time} on cmt {cmt}: left \
-                     truncation (delayed entry) is not supported yet.",
-                    s.id
-                )));
-            }
-            let censored = match event_type {
-                EventType::Exact => false,
-                EventType::RightCensored => true,
-                EventType::IntervalCensored { .. } => {
-                    return Err(refuse(format!(
-                        "compute_tte_npde: subject {} has an interval-censored record on cmt \
-                         {cmt}; npde needs an exact or a right-censored time.",
-                        s.id
-                    )))
-                }
-            };
-            on_cmt.push((*time, s.param_time_at(*time), censored));
-        }
-        match on_cmt.as_slice() {
-            [] => out.push(None),
-            [one] => out.push(Some(*one)),
-            more => {
-                return Err(refuse(format!(
-                    "compute_tte_npde: subject {} has {} records on cmt {cmt}. A single-event \
-                     endpoint takes one per subject.",
-                    s.id,
-                    more.len()
-                )))
-            }
-        }
-    }
-    if out.iter().all(Option::is_none) {
-        return Err(refuse(format!("compute_tte_npde: no subject has a record on cmt {cmt}.")));
-    }
-    Ok(out)
+    let records = single_event_records(Entry::Npde, population, cmt)?;
+    Ok(population
+        .subjects
+        .iter()
+        .zip(records)
+        .map(|(s, r)| r.map(|(time, event)| (time, s.param_time_at(time), !event)))
+        .collect())
 }
 
 /// The simulator's warnings over every batch, one string per warning code: the first
 /// message of the code, and how many the reference draws raised when more than one.
 /// A per-subject simulation warning (`W_TTE_DEGENERATE_HAZARD`, `W_TTE_SOLVE_FAILED`)
-/// would otherwise repeat once per batch.
+/// would otherwise repeat once per batch. A warning with no code (see `warning_code`)
+/// passes through unfolded, in place: its prose is not a key (#2934).
 pub(crate) fn fold_warnings(all: Vec<String>, nsim: usize) -> Vec<String> {
-    let mut order: Vec<String> = Vec::new();
+    // `Ok(code)` holds a code's place in the output, `Err(w)` an uncoded warning.
+    let mut order: Vec<Result<String, String>> = Vec::new();
     let mut first: HashMap<String, (String, usize)> = HashMap::new();
     for w in all {
-        let code = w.split(':').next().unwrap_or_default().to_string();
+        let Some(code) = warning_code(&w).map(str::to_string) else {
+            order.push(Err(w));
+            continue;
+        };
         match first.get_mut(&code) {
             Some(entry) => entry.1 += 1,
             None => {
-                order.push(code.clone());
+                order.push(Ok(code.clone()));
                 first.insert(code, (w, 1));
             }
         }
     }
     order
         .into_iter()
-        .map(|code| {
+        .map(|slot| {
+            let code = match slot {
+                Ok(code) => code,
+                Err(uncoded) => return uncoded,
+            };
             let (w, n) = first.remove(&code).expect("every code in `order` was inserted");
             if n == 1 {
                 w
@@ -231,6 +182,17 @@ pub(crate) fn fold_warnings(all: Vec<String>, nsim: usize) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// The code a warning opens with: `W_` or `E_`, then one or more of `[A-Z0-9_]`, up
+/// to the first `:`. `None` for any other message, so prose before a colon is never
+/// taken for a code.
+pub(crate) fn warning_code(w: &str) -> Option<&str> {
+    let (head, _) = w.split_once(':')?;
+    let tail = head.strip_prefix("W_").or_else(|| head.strip_prefix("E_"))?;
+    let coded = !tail.is_empty()
+        && tail.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    coded.then_some(head)
 }
 
 /// Whether a simulated replicate `(time, observed)` had its event strictly before `y`.
@@ -288,6 +250,7 @@ pub(crate) fn reference_counts(
             &opts,
             false,
             Some(&mut tally),
+            None,
         )?;
         degenerate.absorb(tally, done);
         for row in &out.results {
@@ -319,7 +282,7 @@ pub(crate) fn reference_counts(
 /// dropped: the simulator raises it for every subject with a replicate that never has an
 /// event, which is what a cure-fraction hazard (Gompertz `gamma < 0`) legitimately draws,
 /// and its text ("check the hazard parameters") would be a false alarm on a correct fit.
-pub(crate) fn fit_time_warnings(folded: Vec<String>) -> Vec<String> {
+fn fit_time_warnings(folded: Vec<String>) -> Vec<String> {
     const CODE: &str = "W_TTE_SOLVE_FAILED: ";
     folded
         .into_iter()
@@ -399,6 +362,36 @@ pub fn compute_tte_npde(
         })
         .collect();
     Ok((scores, fold_warnings(warnings, nsim)))
+}
+
+/// `W_NPDE_TTE_SKIPPED`: why a fit with `npde_nsim > 0` left its time-to-event rows
+/// without a score (#1889), quoting the reason [`compute_tte_npde`] or the simulator gave.
+fn tte_npde_skipped_warning(why: &EngineError) -> String {
+    format!(
+        "W_NPDE_TTE_SKIPPED: the time-to-event records were not scored, so the NPDE / NPD \
+         cells of their rows are blank. Every other row is scored as usual. Reason: {why}"
+    )
+}
+
+/// [`compute_tte_npde`] as a fit with `[fit_options] npde_nsim > 0` runs it (#1889,
+/// #2969): the scores, or `None` when the records cannot be scored, and the warnings
+/// the fit reports, in the fit's wording.
+///
+/// A refused input or a failed reference simulation is the warning
+/// `W_NPDE_TTE_SKIPPED`, never an error: the fit succeeded before the score existed.
+/// Of the reference draws' warnings only a failed event-time solve is kept, reworded
+/// for where it happened; a `W_TTE_DEGENERATE_HAZARD` is dropped, since the simulator
+/// raises it for every subject with a replicate that never has an event, which is what
+/// a cure-fraction hazard (Gompertz `gamma < 0`) legitimately draws. A post-hoc caller
+/// that wants a fit's warnings for its scores calls this rather than restating either rule.
+pub fn compute_tte_npde_for_fit(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, nsim: usize,
+    seed: Option<u64>, iov_occasion: Option<&IovOccasionRule>,
+) -> (Option<Vec<Vec<TteNpde>>>, Vec<String>) {
+    match compute_tte_npde(model, population, params, nsim, seed, iov_occasion) {
+        Ok((scores, warnings)) => (Some(scores), fit_time_warnings(warnings)),
+        Err(why) => (None, vec![tte_npde_skipped_warning(&why)]),
+    }
 }
 
 #[cfg(test)]

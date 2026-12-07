@@ -1086,60 +1086,65 @@ pub fn optimize_population_warm(
 //  NLopt-based outer optimizer (matches Julia's NLopt path exactly)
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Identity-Hessian first-step overshoot guard for the scaled gradient.
+/// Identity-Hessian first-step overshoot guard: the scalar `c ≥ 1` such that no component
+/// of `g / c` exceeds `clamp(half_width, 0.1, 1.0)` in scaled space (the clamp keeps it
+/// effective on fixed / very narrow and on very wide bounds).
 ///
 /// SLSQP and L-BFGS start with `H = I`, so the first step is `−∇f` projected onto the box;
-/// with |∇f|∞ ≈ 10²–10³ (analytic FOCE gradients) it pins every component to a corner and
-/// the fit stays at init (#55 SLSQP, #960 L-BFGS). This rescales `g` in place by one
-/// scalar so no component of the step exceeds `clamp(half_width, 0.1, 1.0)` in scaled
-/// space (the clamp keeps it effective on fixed / very narrow and on very wide bounds).
-/// Uniform, so the direction is unchanged. Returns whether the cap fired.
+/// with |∇f|∞ ≈ 10²–10⁸ it pins every component to a corner and the fit stays at init
+/// (#55 SLSQP, #960 L-BFGS). So the first gradient evaluation of a leg sets `c`, and NLopt
+/// minimises `f / c` with gradient `∇f / c` for the rest of that leg
+/// ([`optimize_nlopt_attempt_probed`]). Dividing the objective too is what keeps the two
+/// consistent (#3153). When only the gradient was divided, the first line search's slope
+/// test was `c` times off and backtracked to ~1% of its step. The first secant pair
+/// `y = g₂ − g₁/c` could also fail `sᵀy > 0`: Luksan's PLIS then restarted on the raw
+/// gradient and took the uncapped step to a bound. A turnover model's `KIN` stayed on its
+/// guard there, 1887 OFV above the optimum. MMA and BOBYQA are never capped.
 ///
-/// Applied on every SLSQP eval but only the first L-BFGS eval ([`should_cap_gradient`]):
-/// capping later corrupts L-BFGS's `(s, y)` curvature (#960). MMA and BOBYQA are never capped.
-pub(crate) fn cap_scaled_gradient(g: &mut [f64], lower_s: &[f64], upper_s: &[f64]) -> bool {
+/// `c` is set once per leg's first gradient and reset to 1 after the first leg
+/// ([`optimize_nlopt_attempt_probed`]), so only the first leg of an attempt is ever capped.
+/// Before #3153, SLSQP was capped (gradient only) on every evaluation of every leg; now a
+/// verification, polish or basin-shift restart leg runs it uncapped, at `H = I`, on the raw
+/// gradient. L-BFGS legs were already uncapped past the first (#960), so they are unchanged.
+/// Whether to re-arm `c` for every leg, on both algorithms, is a design question (#3198)
+/// outside this fix's scope: it changes the step every later leg takes, not only the first.
+pub(crate) fn cap_factor(g: &[f64], lower_s: &[f64], upper_s: &[f64]) -> f64 {
     debug_assert_eq!(g.len(), lower_s.len());
     debug_assert_eq!(g.len(), upper_s.len());
-    let mut worst_ratio = 0.0_f64;
-    for i in 0..g.len() {
-        let budget = ((upper_s[i] - lower_s[i]).abs() * 0.5).clamp(0.1, 1.0);
-        let ratio = g[i].abs() / budget;
-        if ratio > worst_ratio {
-            worst_ratio = ratio;
-        }
-    }
-    if worst_ratio > 1.0 {
-        for gi in g.iter_mut() {
-            *gi /= worst_ratio;
-        }
-        true
-    } else {
-        false
-    }
+    (0..g.len())
+        .map(|i| g[i].abs() / ((upper_s[i] - lower_s[i]).abs() * 0.5).clamp(0.1, 1.0))
+        .fold(1.0, f64::max)
 }
 
-/// Whether the overshoot cap ([`cap_scaled_gradient`]) fires on this gradient eval.
-/// `n_grad_evals` counts this eval too, so the first is `1`.
-///
-/// - **SLSQP** — every eval (its QP stores no curvature from gradients, #55).
-/// - **L-BFGS** — the first eval, and later ones only on the stall-retry pass while
-///   still at the initial estimates (`hold_cap_at_init`; see [`optimize_nlopt`]).
-///   Holding it from the start corrupts the `(s, y)` curvature: ~11 OFV on
-///   `scaling_convergence`, ~4 on the 2-cpt transit fit (#960).
-/// - **MMA / BOBYQA** — never.
-pub(crate) fn should_cap_gradient(
-    algo: nlopt::Algorithm, n_grad_evals: usize, hold_cap_at_init: bool,
-) -> bool {
-    match algo {
-        nlopt::Algorithm::Slsqp => true,
-        nlopt::Algorithm::Lbfgs => n_grad_evals == 1 || hold_cap_at_init,
-        _ => false,
-    }
+/// Divide `g` in place by [`cap_factor`]; returns whether it fired. Only the #751 stall
+/// retry does this, on every evaluation while still at the initial estimates
+/// (`hold_cap_at_init`; see [`optimize_nlopt`]).
+pub(crate) fn cap_scaled_gradient(g: &mut [f64], lower_s: &[f64], upper_s: &[f64]) -> bool {
+    let c = cap_factor(g, lower_s, upper_s);
+    g.iter_mut().for_each(|gi| *gi /= c);
+    c > 1.0
+}
+
+// #3153 review r1 row 8: what NLopt's first leg actually receives, each time `c` fires —
+// `(raw_ofv, scaled_ofv, raw_grad_norm, scaled_grad_norm)`. A build that divides only the
+// gradient (the pre-#3153 shape) pushes a point where `scaled_ofv == raw_ofv` but
+// `scaled_grad_norm < raw_grad_norm`; [`take_first_leg_scale_probe`]'s one caller asserts
+// the two ratios agree instead.
+#[cfg(test)]
+thread_local! {
+    static FIRST_LEG_SCALE_PROBE: std::cell::RefCell<Vec<(f64, f64, f64, f64)>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// Drains [`FIRST_LEG_SCALE_PROBE`].
+#[cfg(test)]
+pub(crate) fn take_first_leg_scale_probe() -> Vec<(f64, f64, f64, f64)> {
+    FIRST_LEG_SCALE_PROBE.with(|v| v.borrow_mut().split_off(0))
 }
 
 /// Scaled-space displacement from the initial estimates below which a point still counts
 /// as "at init" (~1% on O(1) scaled coordinates). Gates: the [`optimize_nlopt`] stall
-/// retry, [`should_cap_gradient`]'s held cap, and [`failure_is_converged_plateau`]'s
+/// retry, its held cap ([`cap_scaled_gradient`]), and [`failure_is_converged_plateau`]'s
 /// refusal to call a bare `Failure` converged at init (#751: a stalled fit moved 1.4e-4).
 /// Well above the FOCE noise floor (~1e-4) and below a real first step (O(0.1)).
 pub(crate) const INIT_ESCAPE_STEP_S: f64 = 1e-2;
@@ -1147,7 +1152,7 @@ pub(crate) const INIT_ESCAPE_STEP_S: f64 = 1e-2;
 /// L∞ distance between two scaled vectors, or `NaN` for mismatched lengths or any
 /// non-finite coordinate. Callers compare against [`INIT_ESCAPE_STEP_S`], and `NaN`
 /// fails both comparisons — the conservative reading for
-/// [`failure_is_converged_plateau`] and [`should_cap_gradient`] alike (an `f64::max`
+/// [`failure_is_converged_plateau`] and the held cap alike (an `f64::max`
 /// fold would drop `NaN` and report "at init"). Lengths never differ (`debug_assert`).
 pub(crate) fn max_scaled_deviation(a: &[f64], b: &[f64]) -> f64 {
     debug_assert_eq!(a.len(), b.len());
@@ -1661,6 +1666,13 @@ impl NloptState {
             self.cached_etas = modes;
             self.cached_etas_kind = PrevEtas::Solved;
         }
+    }
+
+    /// The warm starts a pass just read, as [`outer_cache_warm_starts`]'s `held`: `None`
+    /// when they were the cold placeholder (a pass leaves a placeholder kind unchanged,
+    /// [`PrevEtas::after_pass`]).
+    fn held_warm_starts(&self) -> Option<&[DVector<f64>]> {
+        (self.cached_etas_kind != PrevEtas::Placeholder).then_some(self.cached_etas.as_slice())
     }
 }
 
@@ -3058,7 +3070,12 @@ fn absorb_cold_incumbent(
     last_gradient: &mut Option<Vec<f64>>, plateau: &mut (f64, usize, usize),
     (ofv, ofv_clean): (f64, f64), model: &CompiledModel, solve: IncumbentSolve,
 ) {
-    state.restart_from_modes(Some(outer_cache_warm_starts(model, &solve.etas, &solve.kappas)));
+    state.restart_from_modes(Some(outer_cache_warm_starts(
+        model,
+        &solve.etas,
+        &solve.kappas,
+        None,
+    )));
     if ofv < state.best_ofv {
         state.best_ofv = ofv;
     }
@@ -3521,6 +3538,16 @@ pub(crate) fn final_ebe_check(
 ///     `PLATEAU_MIN_FLAT_EVALS`;
 ///   - **consistency**: the cold `final_ofv` is not materially *worse* than
 ///     `best_seen_ofv` (materially better is [`cold_solve_beats_best_seen`]'s, #1565).
+///
+/// It reads neither the gradient norm nor the verification's predicted Newton gain, on
+/// measurement (#3172). `warfarin_dcm` with a bare NN head stopped here at OFV −231.51
+/// with |g|∞ = 1158 and a predicted gain of 24.1, and was a local minimum: along −g the
+/// curvature is ~4.7e8, so steepest descent can gain at most g²/2K ≈ 2.5e-3 (realised:
+/// −1.3e-3 at α = 1e-6, +8.2e-3 at 1e-5), and the BHHH step gains nothing at any fraction
+/// (+2.6e-3 at 1e-6, +35 at 1e-2). The |g| measured curvature on unscaled NN inputs; the
+/// gain was the rank-deficient-`S` constant that `newton_gain_warrants_a_leg` refuses (130
+/// coordinates, 30 subjects). A worse basin is the start's to avoid
+/// (`W_NN_BARE_OUTPUT_START`), not this test's to demote.
 fn failure_is_converged_plateau(
     feasible_evals: usize, last_sig_feasible_eval: usize, best_seen_ofv: Option<f64>,
     final_ofv: f64, left_init: bool,
@@ -3639,18 +3666,21 @@ fn start_probe_due(
 /// retry ([`resolve_stall_retry`]).
 ///
 /// - `Some(false)` — the first attempt, a stall, with [`start_probe_stall_warning`]; retried.
-/// - `Some(true)` — [`verified_start_result`]; no retry.
-/// - `None` — the first attempt, retried exactly when it did not leave its start.
+/// - `Some(true)` — [`verified_start_result`], with no restart cause: the probe ran the fit's
+///   restart chain, so it has had its restarts (#2905); no retry.
+/// - `None` — the first attempt, retried exactly when it did not leave its start. A probe
+///   the budget cut before its verdict hands on the spent budget and its advice
+///   ([`take_probe_budget`]).
 ///
 /// The probe's evaluations count in `n_iterations` either way.
-type ProbedAttempt = (OuterResult, Option<RestartCause>, Option<bool>);
+type ProbedAttempt = (OuterResult, Option<bool>);
 fn settle_start_probe(
     first: (OuterResult, Option<RestartCause>), first_left_init: bool,
     probed: Option<ProbedAttempt>, penalized: impl Fn(&OuterResult) -> f64,
 ) -> ((OuterResult, Option<RestartCause>), bool) {
     let (mut first, first_cause) = first;
     match probed {
-        Some((found, _, Some(false))) => {
+        Some((found, Some(false))) => {
             first.warnings.push(start_probe_stall_warning(
                 first.ofv,
                 first.n_iterations,
@@ -3660,14 +3690,15 @@ fn settle_start_probe(
             first.n_iterations += found.n_iterations;
             ((first, first_cause), first_left_init)
         }
-        Some((found, found_cause, Some(true))) => {
+        Some((found, Some(true))) => {
             let start_wins = penalized(&first) <= penalized(&found);
-            // A start that wins is the user's own, never left.
+            // A start that wins is the user's own, never left. The probe has had its
+            // restarts, so no restart cause is carried on.
             let left = found.left_init != Some(false) && !start_wins;
-            ((verified_start_result(found, left, first, start_wins), found_cause), true)
+            ((verified_start_result(found, left, first, start_wins), None), true)
         }
-        Some((spent, _, None)) => {
-            first.n_iterations += spent.n_iterations;
+        Some((spent, None)) => {
+            take_probe_budget(&mut first, spent);
             ((first, first_cause), first_left_init)
         }
         None => ((first, first_cause), first_left_init),
@@ -3680,7 +3711,7 @@ fn settle_start_probe(
 ///
 /// - `Some(true)` — the probe's result, through [`verified_start_result`] as for the first
 ///   attempt ([`settle_start_probe`]): the restart's point is an optimum an independent run
-///   came back to, and the probe's own verdict, warnings and restart cause stand, at the
+///   came back to, and the probe's own verdict and warnings stand, at the
 ///   restart's point when that is at or below the probe's. One difference: the published
 ///   `left_init` is the reported point's own, measured from the user's start, and
 ///   `stationary_start` its negation, whichever point wins.
@@ -3694,8 +3725,9 @@ fn settle_start_probe(
 ///
 /// Every probe's evaluations count in `n_iterations`, whichever result is kept. No probe ran
 /// (`probed` is `None`) unless the restart did not leave its start and displacement was all
-/// its acceptance rule rejected it on. Returns the result, the restart cause, whether the
-/// reported point is the probe's, and whether the probe verified the point (`Some(true)`),
+/// its acceptance rule rejected it on. Returns the result, the restart cause (none once a
+/// probe's verdict stands: the probe ran the restart chain), whether the reported point is
+/// the probe's, and whether the probe verified the point (`Some(true)`),
 /// which lets a mid-descent restart that ties its stalled leg be adopted.
 fn settle_restart_probe(
     restarted: (OuterResult, Option<RestartCause>), probed: Option<ProbedAttempt>,
@@ -3703,39 +3735,39 @@ fn settle_restart_probe(
 ) -> (OuterResult, Option<RestartCause>, bool, bool) {
     let (mut restarted, cause) = restarted;
     match probed {
-        Some((found, found_cause, Some(true))) => {
+        Some((found, Some(true))) => {
             let start_wins = penalized(&restarted) <= penalized(&found);
             // The displacement published is the reported point's own, from the user's start
             // (both legs measure it against `escape_from`): a restart's start is the previous
             // leg's estimates, so a restart whose point wins is not, as on the first attempt,
             // a start the fit never left.
             let left = if start_wins { &restarted } else { &found }.left_init != Some(false);
-            (
-                verified_start_result(found, left, restarted, start_wins),
-                found_cause,
-                !start_wins,
-                true,
-            )
+            (verified_start_result(found, left, restarted, start_wins), None, !start_wins, true)
         }
-        Some((mut found, found_cause, Some(false))) => {
+        Some((mut found, Some(false))) => {
             found.start_eval = restarted.start_eval;
             found.n_iterations += restarted.n_iterations;
-            (found, found_cause, true, false)
+            (found, None, true, false)
         }
-        Some((spent, _, None)) => {
-            restarted.n_iterations += spent.n_iterations;
-            // A probe cut by the budget before its verdict spent the rest of this fit's: the
-            // restart's own leg stopped short of it, so the spent budget and the advice the
-            // probe was given are the fit's (#2821 review r1).
-            if spent.eval_budget_spent && !restarted.eval_budget_spent {
-                restarted.eval_budget_spent = true;
-                restarted.warnings.extend(
-                    spent.warnings.into_iter().filter(|w| w.starts_with(EVAL_BUDGET_WARNING_HEAD)),
-                );
-            }
+        Some((spent, None)) => {
+            take_probe_budget(&mut restarted, spent);
             (restarted, cause, false, false)
         }
         None => (restarted, cause, false, false),
+    }
+}
+
+/// What a leg keeps from a start probe that returned no verdict, the first attempt's
+/// (#2506) or a restart leg's (#2707): the probe's evaluations, and, when the budget cut it,
+/// the spent budget and the advice the probe was given. The probe spent the rest of the
+/// fit's budget the leg's own run stopped short of, so they are the fit's (#2821 review r1,
+/// #2902). A #751 stall retry adopted after the first attempt reports its own instead.
+fn take_probe_budget(leg: &mut OuterResult, spent: OuterResult) {
+    leg.n_iterations += spent.n_iterations;
+    if spent.eval_budget_spent && !leg.eval_budget_spent {
+        leg.eval_budget_spent = true;
+        leg.warnings
+            .extend(spent.warnings.into_iter().filter(|w| w.starts_with(EVAL_BUDGET_WARNING_HEAD)));
     }
 }
 
@@ -3912,6 +3944,29 @@ fn plateau_trace_shape(feasible_evals: usize, last_sig_feasible_eval: usize) -> 
 fn cold_solve_is_consistent(best_seen_ofv: Option<f64>, final_ofv: f64) -> bool {
     best_seen_ofv
         .is_none_or(|best| final_ofv <= best + PLATEAU_CONSISTENCY_REL_TOL * (1.0 + best.abs()))
+}
+
+/// The reason a stop the plateau check rejected on **consistency** (#2194): the cold
+/// re-solve at the best point scores materially worse than the best-seen objective
+/// ([`cold_solve_is_consistent`]), so the flat objective the optimizer stopped on may be a
+/// warm-start artefact. `None` when the cold re-solve is consistent — a rejection on the
+/// trace shape or on displacement has its own warnings. Pushed before the generic "Outer
+/// optimization did not converge" line, which alone gave the user no reason. It does not
+/// name the start-dependence warning's `W_` token: `classify_warning` would file it there,
+/// and this one is a convergence verdict ("not reported as converged").
+fn cold_consistency_rejection_warning(best_seen_ofv: Option<f64>, cold_ofv: f64) -> Option<String> {
+    let best = best_seen_ofv.filter(|_| !cold_solve_is_consistent(best_seen_ofv, cold_ofv))?;
+    let tol = PLATEAU_CONSISTENCY_REL_TOL * (1.0 + best.abs());
+    Some(format!(
+        "Outer optimization stopped on a flat objective but is not reported as converged: \
+         re-solving the empirical Bayes estimates cold at the best point scores {cold_ofv:.4}, \
+         {gap:.4} OFV units worse than the best-seen {best:.4} (tolerance {tol:.4}), so the \
+         plateau may be an artefact of warm-started EBEs rather than an optimum. Either the \
+         individual objective has more than one mode there, or the inner loop cannot reach \
+         it from a cold start within `inner_maxiter`; raise `inner_maxiter`, or \
+         `inner_restarts` for a suspected second mode, and refit.",
+        gap = cold_ofv - best,
+    ))
 }
 
 /// Per-subject outer gradients `∂nllᵢ/∂x` (packed) at `x` of the objective the fit
@@ -4192,18 +4247,58 @@ pub(crate) fn joint_warm_starts(
 }
 
 /// The warm starts the FOCE/FOCEI outer caches hand the next evaluation:
-/// [`joint_warm_starts`] (`η̂` then every `κ̂`, #2261), except on ODE + IOV, where they are
-/// `η̂` alone and κ restarts at 0 (#2508): there the BFGS partial depends on its start on the
-/// RK45 noise floor, so the objective became path-dependent (busulfan: OFV moved 2–4e-3 on
-/// re-evaluation, 118 evaluations to the latch instead of 63).
+/// [`joint_warm_starts`] (`η̂` then every `κ̂`, #2261), except on ODE + IOV.
+///
+/// There the κ part is a fixed seed, not the last pass's `κ̂`: handing `κ̂` on made the
+/// objective path-dependent, since the BFGS partial depends on its start on the RK45 noise
+/// floor (#2508; busulfan: OFV moved 2–4e-3 on re-evaluation, 118 evaluations to the latch
+/// instead of 63). Nor can κ restart at 0: a non-zero `η̂` makes the start warm, so the
+/// multi-start never scans κ again and a subject with a second κ mode is scored in the one a
+/// descent from 0 reaches at every evaluation after the first (#3176; the public
+/// `iov_kappa_two_mode` fixture written in `[odes]` never left its start). The seed is the
+/// `κ̂` of a pass that started cold, which the multi-start scanned: each subject keeps the κ
+/// part of `held`, the warm starts the pass read, and takes `kappas` only where `held` is
+/// `None` or carries no κ: the pass started from the placeholder, `kappas` are a cold
+/// re-solve's, or a leg restarts at the incumbent's modes (whose `κ̂` descend from the seed).
 pub(super) fn outer_cache_warm_starts(
     model: &CompiledModel, ehs: &[DVector<f64>], kappas: &[Vec<DVector<f64>>],
+    held: Option<&[DVector<f64>]>,
 ) -> Vec<DVector<f64>> {
-    if crate::estimation::inner_optimizer::is_ode_iov(model) {
-        ehs.to_vec()
-    } else {
-        joint_warm_starts(ehs, kappas)
+    if !crate::estimation::inner_optimizer::is_ode_iov(model) {
+        return joint_warm_starts(ehs, kappas);
     }
+    ehs.iter()
+        .enumerate()
+        .map(|(i, eta)| match held.and_then(|h| h.get(i)).filter(|h| h.len() > eta.len()) {
+            Some(seed) => DVector::from_iterator(
+                seed.len(),
+                eta.iter().chain(seed.iter().skip(eta.len())).copied(),
+            ),
+            None => joint_warm_start(eta, kappas.get(i).map(Vec::as_slice).unwrap_or(&[])),
+        })
+        .collect()
+}
+
+/// A mixture's per-class warm-start cache (`[class][subject]`): each class's modes through
+/// [`outer_cache_warm_starts`], so an ODE + IOV class keeps the κ seed of `held` (the cache
+/// the pass read) as the single population does (#3176), and every other IOV class carries
+/// its `κ̂` (#2261).
+fn mixture_cache_warm_starts(
+    model: &CompiledModel, etas_by_class: &[Vec<DVector<f64>>],
+    modes: &crate::estimation::mixture::MixtureClassModes, held: Option<&[Vec<DVector<f64>>]>,
+) -> Vec<Vec<DVector<f64>>> {
+    etas_by_class
+        .iter()
+        .enumerate()
+        .map(|(c, etas)| {
+            outer_cache_warm_starts(
+                model,
+                etas,
+                modes.kappas.get(c).map(Vec::as_slice).unwrap_or(&[]),
+                held.and_then(|h| h.get(c)).map(Vec::as_slice),
+            )
+        })
+        .collect()
 }
 
 /// One subject's [`joint_warm_starts`]: `eta`, then each of its κ `cells` in order.
@@ -4466,6 +4561,18 @@ thread_local! {
     /// leg count as still descending, so the run reaches the leg cap (#1782).
     pub(crate) static POLISH_MIN_GAIN_OVERRIDE: std::cell::Cell<Option<f64>> =
         const { std::cell::Cell::new(None) };
+    /// With a leg forced to stop at its start (`forced_stop_at_start`), report that stop as a
+    /// bare `Failure` after a plateau, with the best-seen objective the basin check reads
+    /// raised by this much (#2903): a stop its acceptance rule takes with displacement and
+    /// rejects without it, and a basin gap once the raise exceeds `BASIN_SHIFT_ABS_TOL`.
+    pub(crate) static FORCED_STOP_PLATEAU: std::cell::Cell<Option<f64>> =
+        const { std::cell::Cell::new(None) };
+    /// Makes the next attempt `optimize_nlopt` runs on this thread report
+    /// [`RestartCause::BasinShift`], once, so a test reaches the restart-chain hand-off
+    /// (`RestartLeg::continuing`) on a fixture that never shifts basin by itself (#2518). A
+    /// basin shift is adopted on a tie, so a converged first attempt still hands over.
+    pub(crate) static FORCE_BASIN_SHIFT_ONCE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// The best point an optimizer has seen — the single source of truth for "where the fit is",
@@ -4590,7 +4697,7 @@ pub(crate) enum RestartCause {
 /// ways a run can stop somewhere that is not a minimum.
 ///
 /// The first attempt is the default configuration: the identity-Hessian
-/// overshoot cap fires on L-BFGS's opening gradient eval only, because holding
+/// overshoot cap ([`cap_factor`]) is set on L-BFGS's opening gradient eval only, because holding
 /// it on corrupts the `(s, y)` curvature pairs of a fit that is descending
 /// normally (#960 — measured at ~11 OFV units on `scaling_convergence`).
 ///
@@ -4648,6 +4755,10 @@ pub(crate) fn optimize_nlopt(
             true,
             probe.map(|p| (p, ProbeWhen::Unmoved)),
         );
+        #[cfg(test)]
+        if FORCE_BASIN_SHIFT_ONCE.with(|f| f.replace(false)) {
+            return ((result, Some(RestartCause::BasinShift)), outcome.left_init);
+        }
         ((result, outcome.restart_cause()), outcome.left_init)
     };
     // #2506: a first attempt that never leaves its start is probed — restarted from a
@@ -4734,14 +4845,14 @@ pub(crate) fn optimize_nlopt(
         }
         (restarted, restarted_cause, verified)
     };
-    // The probe. With `chain`, its leg runs the fit's own restart chain
-    // ([`resolve_restart_chain`]) before its verdict is read (#2707): from a perturbation of
-    // a restart's point, on a multimodal inner problem, the probe's warm EBEs can be trapped
-    // as the fit's were, and a probe stopped at a basin shift has not finished — it would
-    // return no verdict on a start that is an optimum. The chain's last restart cause is not
-    // carried on: the probe has had its restarts. The first attempt's probe keeps #2506's
-    // single leg.
-    let probe_for = |chain: bool| {
+    // The probe, the first attempt's (#2506) and every restart leg's (#2707) alike. Its leg
+    // runs the fit's own restart chain ([`resolve_restart_chain`]) before its verdict is
+    // read: from a perturbation of the start, on a multimodal inner problem, the probe's
+    // warm EBEs can be trapped as the fit's were, and a probe stopped at a basin shift has
+    // not finished — it would return no verdict on a start that is an optimum (#2905: the
+    // flip-flop fixture warm-started from its own estimates). The chain's last restart cause
+    // is not carried on: the probe has had its restarts.
+    let probe = {
         let (restart_leg, probed, penalized) = (&restart_leg, &probed, &penalized);
         move |start: &ModelParameters, start_ofv: f64, spent_evals: usize| {
             // Its covariance step is deferred like every attempt's: `optimize_nlopt` runs it
@@ -4759,24 +4870,19 @@ pub(crate) fn optimize_nlopt(
                 identity_scales,
                 true,
             );
-            let (result, cause) = if chain {
-                let finished = resolve_restart_chain(
-                    options.verbose,
-                    crate::cancel::is_cancelled(&options.cancel),
-                    (result, outcome.restart_cause()),
-                    |stalled, cause| {
-                        restart_leg(
-                            stalled,
-                            cause,
-                            RestartLegOwner::Probe { spent_before: spent_evals },
-                        )
-                    },
-                    penalized,
-                );
-                (finished, None)
-            } else {
-                (result, outcome.restart_cause())
-            };
+            let result = resolve_restart_chain(
+                options.verbose,
+                crate::cancel::is_cancelled(&options.cancel),
+                (result, outcome.restart_cause()),
+                |stalled, cause| {
+                    restart_leg(
+                        stalled,
+                        cause,
+                        RestartLegOwner::Probe { spent_before: spent_evals },
+                    )
+                },
+                penalized,
+            );
             let verdict = start_probe_verdict(start_ofv, penalized(&result), result.converged);
             if options.verbose {
                 eprintln!(
@@ -4787,11 +4893,10 @@ pub(crate) fn optimize_nlopt(
                     result.converged,
                 );
             }
-            *probed.borrow_mut() = Some((result, cause, verdict));
+            *probed.borrow_mut() = Some((result, verdict));
         }
     };
-    let (first_probe, restart_probe) = (probe_for(false), probe_for(true));
-    let ((first, first_cause), first_left_init) = attempt(init_params, false, Some(&first_probe));
+    let ((first, first_cause), first_left_init) = attempt(init_params, false, Some(&probe));
     let first_attempt =
         settle_start_probe((first, first_cause), first_left_init, probed.take(), &penalized);
     let (first, restart_cause) = resolve_stall_retry(
@@ -4810,7 +4915,7 @@ pub(crate) fn optimize_nlopt(
         options.verbose,
         crate::cancel::is_cancelled(&options.cancel),
         (first, restart_cause),
-        |stalled, cause| restart_leg(stalled, cause, RestartLegOwner::Fit(&restart_probe)),
+        |stalled, cause| restart_leg(stalled, cause, RestartLegOwner::Fit(&probe)),
         &penalized,
     );
     // The covariance step, once, on the attempt reported, at the exact packed vector it
@@ -4947,7 +5052,7 @@ const MAX_BASIN_RESTARTS: usize = 3;
 /// first iteration always is — returns a bare `Failure` that discards every
 /// point it accepted (#1411, `plis.c` instrumented). The eval-12 abort is the
 /// *extrapolation* cap inside the first line search: the identity-Hessian
-/// overshoot cap ([`should_cap_gradient`]) shrank the opening gradient 1.7e5×,
+/// overshoot cap (which then divided the gradient alone, [`cap_factor`]) shrank the opening gradient 1.7e5×,
 /// so every trial point showed a huge real decrease next to a tiny predicted
 /// slope and the search extrapolated eleven times — before any `(s, y)` pair
 /// exists. A fresh run from the best point works there because it re-arms that
@@ -5405,14 +5510,11 @@ pub(crate) const UNPROFILED_VERIFY_GAIN: f64 = 3e-5;
 /// gradient optimizer (L-BFGS, SLSQP), whose `1e-12` stops are unreachable, so that its
 /// stops are bare `Failure`s the plateau rule accepts or tolerance stops met mid-descent.
 /// Not a quadrature objective, which has reachable stops
-/// (`gradient_run_has_reachable_stops`) and its own noise floor, and not a mixture, whose
-/// objective is a different solve.
-pub(crate) fn unprofiled_verify_applies(
-    algo: nlopt::Algorithm, reachable_stops: bool, is_mixture: bool,
-) -> bool {
-    matches!(algo, nlopt::Algorithm::Lbfgs | nlopt::Algorithm::Slsqp)
-        && !reachable_stops
-        && !is_mixture
+/// (`gradient_run_has_reachable_stops`) and its own noise floor. A mixture takes the
+/// incumbent-seeded legs (#2745), each class's inner solve at the leg tolerance, but not
+/// the [`LegStart`] passes, which score the single-population objective.
+pub(crate) fn unprofiled_verify_applies(algo: nlopt::Algorithm, reachable_stops: bool) -> bool {
+    matches!(algo, nlopt::Algorithm::Lbfgs | nlopt::Algorithm::Slsqp) && !reachable_stops
 }
 
 /// Does a stop need a verification leg before it may be called converged (#2462)? Every
@@ -5668,12 +5770,16 @@ pub(crate) fn verified_stop_owes_a_restart(best: f64, cold: f64) -> bool {
         || cold_solve_beats_best_seen(Some(cold), Some(best)).is_some()
 }
 
-/// The fit's own state a pass can leave behind, restored when the pass is discarded.
+/// The fit's own state a pass can leave behind, restored when the pass is discarded, and
+/// whether the fit takes passes at all (`mixture`).
 pub(crate) struct PassState<'a> {
     pub(crate) basin_probe_fired: &'a std::cell::Cell<bool>,
     pub(crate) stagnation_latched: &'a std::sync::atomic::AtomicBool,
     /// The incumbent's objective at the leg tolerance: what a kept pass changes.
     pub(crate) kept_best: &'a std::cell::Cell<Option<f64>>,
+    /// A mixture fit takes no pass (#2745): a pass's cold solve, Newton step and comparison of
+    /// modes are the single-population objective's and do not score a mixture's classes.
+    pub(crate) mixture: bool,
 }
 
 /// Runs each [`LegStart`] pass that applies after the verdict `warm`, and returns the verdict
@@ -5688,6 +5794,9 @@ pub(crate) fn drive_leg_passes<V>(
     warm: V, end_of: impl Fn(&V) -> PolishEnd, cancelled: impl Fn() -> bool, state: PassState<'_>,
     stop_is_free: impl FnOnce() -> bool, mut pass: impl FnMut(LegStart, &V) -> V,
 ) -> V {
+    if state.mixture {
+        return warm;
+    }
     let mut verdict = warm;
     let mut stop_is_free = Some(stop_is_free);
     for start in [LegStart::ColdModes, LegStart::NewtonStep] {
@@ -5695,6 +5804,8 @@ pub(crate) fn drive_leg_passes<V>(
         if !leg_pass_applies(start, end_of(&verdict), probe_fired, cancelled()) {
             continue;
         }
+        #[cfg(test)]
+        LEG_PASSES_APPLIED.with(|c| c.set(c.get() + 1));
         if stop_is_free.take().is_some_and(|free| !free()) {
             break;
         }
@@ -5762,6 +5873,17 @@ thread_local! {
     /// The #2645 passes turned off on this thread, for the tests' straddles.
     pub(crate) static LEG_PASSES_OFF: std::cell::Cell<&'static [LegStart]> =
         const { std::cell::Cell::new(&[]) };
+    /// [`LegStart`] passes `drive_leg_passes` reached on this thread, for the tests (#2745).
+    pub(crate) static LEG_PASSES_APPLIED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// The per-class modes each #2462 leg of a mixture started from on this thread, for the
+    /// tests (#2837 r1 #5).
+    pub(crate) static MIXTURE_LEG_START_MODES: std::cell::RefCell<Vec<Vec<Vec<DVector<f64>>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Test switch: every #2462 leg after the first kept one is treated as not kept, so a
+    /// dropped leg is followed by another whatever the last digits of the objective do.
+    pub(crate) static UNPROFILED_VERIFY_DROP_LATER_LEGS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// The #2462 legs `optimize_nlopt_attempt` ran on this thread, for the tests.
     pub(crate) static UNPROFILED_VERIFY_LEGS: std::cell::RefCell<Vec<UnprofiledLeg>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -5837,7 +5959,7 @@ fn optimize_nlopt_once(
 /// [`AttemptOutcome`] — whether the fit left its initial estimates, and whether
 /// it stopped mid-descent — which is what [`optimize_nlopt`] runs a second
 /// attempt on. `hold_cap_at_init` is the retry mode — see
-/// [`should_cap_gradient`].
+/// [`cap_scaled_gradient`].
 ///
 /// `restart` is `Some` for the #1277 restart leg only, and carries the two
 /// things that leg inherits from the stalled one ([`RestartLeg`]):
@@ -5940,7 +6062,7 @@ fn optimize_nlopt_attempt_probed(
     //
     // IOV + SLSQP auto-enables per-coordinate scaling (#101): IOV models pack disparate
     // magnitudes (block-diagonal omega plus the kappa block), and SLSQP's uniform gradient cap
-    // (`cap_scaled_gradient`, every SLSQP eval) would otherwise rescale the whole gradient by
+    // ([`cap_factor`]) would otherwise rescale the whole gradient by
     // the worst (theta) component and starve the omega / omega_iov step. The #99 regression that
     // made scaling default-off was on non-IOV models and other algorithms (notably MMA), so the
     // auto-enable is scoped to the combination that needs it. Since #155/#490 the default
@@ -6142,16 +6264,17 @@ fn optimize_nlopt_attempt_probed(
     // objectives at the user's tolerance; `leg_first` is the leg's first feasible
     // objective, for its gain.
     let verify_on = unprofiled_verify_enabled()
-        && unprofiled_verify_applies(
-            algo,
-            gradient_run_has_reachable_stops(options),
-            init_params.mixture.is_some(),
-        );
+        && unprofiled_verify_applies(algo, gradient_run_has_reachable_stops(options));
     let leg_options = FitOptions {
         inner_tol: options.inner_tol.min(UNPROFILED_VERIFY_INNER_TOL),
         ..options.clone()
     };
     let in_leg = std::cell::Cell::new(false);
+    // The first leg's objective scale (`cap_factor`); later legs see the OFV itself.
+    let obj_scale = std::cell::Cell::new(1.0_f64);
+    // Until the leg's first real (unguarded) gradient. Not `n_grad_evals == 1`: the mixture
+    // gradient does not count there, and SLSQP on a mixture must still be capped.
+    let first_gradient = std::cell::Cell::new(true);
     let leg_best = std::cell::RefCell::new(BestPoint::new());
     let leg_first: std::cell::Cell<Option<f64>> = std::cell::Cell::new(None);
     // Set when the #2093 basin probe ends a leg. Such a stop belongs to the basin-shift
@@ -6189,7 +6312,7 @@ fn optimize_nlopt_attempt_probed(
             }
             state.n_evals += 1;
             n_evals_cl.fetch_add(1, Ordering::Relaxed);
-            return state.best_ofv;
+            return state.best_ofv / obj_scale.get();
         }
         // Unscale from optimizer space to real (log/Cholesky) space.
         let x: Vec<f64> = (0..n).map(|i| xs[i] * scale[i]).collect();
@@ -6249,29 +6372,20 @@ fn optimize_nlopt_attempt_probed(
             let solved = if params.mixture.is_some() {
                 let warm = (!state.cached_etas_by_class.is_empty())
                     .then_some(state.cached_etas_by_class.as_slice());
-                let mut m =
-                    if grad.is_some() && crate::estimation::mixture::needs_class_modes(&params) {
-                        let (m, modes) = crate::estimation::mixture::mixture_ofv_cached(
-                            model,
-                            population,
-                            &params,
-                            options,
-                            warm,
-                            Some(&schedule_cache),
-                        );
-                        mixmodes = Some(modes);
-                        m
-                    } else {
-                        crate::estimation::mixture::mixture_ofv_cached(
-                            model,
-                            population,
-                            &params,
-                            options,
-                            warm,
-                            Some(&schedule_cache),
-                        )
-                        .0
-                    };
+                let (mut m, modes) = crate::estimation::mixture::mixture_ofv_cached(
+                    model,
+                    population,
+                    &params,
+                    eval_options,
+                    warm,
+                    Some(&schedule_cache),
+                );
+                // Each class's warm starts as the single population's (#3176): on ODE + IOV
+                // the κ seed `warm` holds, or this pass's κ̂ when it started cold.
+                let class_warm = mixture_cache_warm_starts(model, &m.etas_by_class, &modes, warm);
+                if grad.is_some() && crate::estimation::mixture::needs_class_modes(&params) {
+                    mixmodes = Some(modes);
+                }
                 let stats = InnerLoopStats {
                     n_unconverged: m.ebe_stats.n_unconverged,
                     n_fallback: m.ebe_stats.n_fallback,
@@ -6279,14 +6393,12 @@ fn optimize_nlopt_attempt_probed(
                     n_start_rejected: m.ebe_stats.n_start_rejected,
                 };
                 let ofv = m.ofv;
-                // A derivative-free eval (`grad` is `None` — e.g. BOBYQA)
-                // never touches `mixeval` or the analytic gradient, so avoid the full
-                // per-class EBE cache clone: move `etas_by_class` straight into the
-                // warm-start cache and the MIXEST EBEs into the result. When a gradient
-                // *is* requested the analytic path reads `m.etas_by_class`, so it must
-                // stay intact and the cache takes a clone.
+                // A derivative-free eval (`grad` is `None` — e.g. BOBYQA) never touches
+                // `mixeval` or the analytic gradient, so the MIXEST EBEs move straight into
+                // the result. When a gradient *is* requested the analytic path reads `m`
+                // whole, so it stays intact.
+                state.cached_etas_by_class = class_warm;
                 if grad.is_some() {
-                    state.cached_etas_by_class = m.etas_by_class.clone();
                     let out = (
                         m.mixest_etas.clone(),
                         m.mixest_h_mats.clone(),
@@ -6298,7 +6410,6 @@ fn optimize_nlopt_attempt_probed(
                     mixeval = Some(m);
                     out
                 } else {
-                    state.cached_etas_by_class = std::mem::take(&mut m.etas_by_class);
                     (
                         std::mem::take(&mut m.mixest_etas),
                         std::mem::take(&mut m.mixest_h_mats),
@@ -6409,7 +6520,7 @@ fn optimize_nlopt_attempt_probed(
                 let warm = if params.mixture.is_some() {
                     state.cached_etas.clone()
                 } else {
-                    outer_cache_warm_starts(model, &solved.0, &solved.3)
+                    outer_cache_warm_starts(model, &solved.0, &solved.3, state.held_warm_starts())
                 };
                 cold_start = Some(ColdStart {
                     cached_etas: std::mem::replace(&mut state.cached_etas, warm),
@@ -6539,7 +6650,8 @@ fn optimize_nlopt_attempt_probed(
             want_dx: warm_predictor,
             ..Default::default()
         };
-        if let Some(g) = grad {
+        let mut grad = grad;
+        if let Some(g) = grad.as_deref_mut() {
             // A rejected or non-finite point has no useful population gradient: steepest
             // ascent toward bounds center nudges the optimizer back. Fall through (no early
             // return) so the eval is still traced and prev_x / stagnation stay correct,
@@ -6563,7 +6675,7 @@ fn optimize_nlopt_attempt_probed(
                         population,
                         init_params,
                         &x,
-                        options,
+                        eval_options,
                         mev,
                         mixmodes.as_ref(),
                         declines,
@@ -6630,15 +6742,22 @@ fn optimize_nlopt_attempt_probed(
                 // Clone the scaled gradient for the trace only when a trace is
                 // open — this runs on every gradient eval (the hot path), so an
                 // unconditional `to_vec` would waste an allocation per eval on
-                // the default trace-off path (#640 review). Snapshot before the
-                // SLSQP cap below so it matches `grad_norm_for_trace`.
+                // the default trace-off path (#640 review). The trace holds the
+                // unscaled gradient, matching `grad_norm_for_trace`: the `1/c` of
+                // [`cap_factor`] is applied just before the closure returns.
                 if crate::estimation::trace::is_active() {
                     grad_vec_for_trace = Some(g.to_vec());
                 }
                 let hold_cap =
                     hold_cap_at_init && max_scaled_deviation(xs, &x0_start_s) < INIT_ESCAPE_STEP_S;
-                if should_cap_gradient(algo, state.n_grad_evals, hold_cap) {
+                let capped = matches!(algo, nlopt::Algorithm::Lbfgs | nlopt::Algorithm::Slsqp);
+                let first = first_gradient.replace(false);
+                if capped && hold_cap {
+                    // The #751 stall retry: the gradient alone, on every evaluation while the
+                    // fit is still at its start, as before #3153 (the objective is not scaled).
                     cap_scaled_gradient(g, &lower_s, &upper_s);
+                } else if capped && first {
+                    obj_scale.set(cap_factor(g, &lower_s, &upper_s));
                 }
                 // Gate on the global best (same tracker as the `best_seen` update
                 // below) so `last_gradient` always reflects the best point seen.
@@ -6675,8 +6794,9 @@ fn optimize_nlopt_attempt_probed(
             );
             // The next evaluation starts every subject at this one's whole mode, κ̂ with
             // η̂, rather than restarting an IOV subject's κ at 0 (#2261) — except on an
-            // ODE + IOV model, see `outer_cache_warm_starts` (#2508).
-            state.cached_etas = outer_cache_warm_starts(model, &ehs, &kappas);
+            // ODE + IOV model, see `outer_cache_warm_starts` (#2508, #3176).
+            state.cached_etas =
+                outer_cache_warm_starts(model, &ehs, &kappas, state.held_warm_starts());
             state.cached_etas_kind = state.cached_etas_kind.after_pass(true);
             // The next evaluation predicts its warm start from this incumbent's mode
             // response; a gradient-free evaluation keeps the last response, re-anchored here.
@@ -7067,7 +7187,25 @@ fn optimize_nlopt_attempt_probed(
 
         state.prev_x = xs.to_vec();
 
-        ofv
+        // NLopt sees `f / c` and `∇f / c` ([`cap_factor`]); everything above keeps the OFV.
+        let c = obj_scale.get();
+        let reported_ofv = ofv / c;
+        if let Some(g) = grad {
+            g.iter_mut().for_each(|gi| *gi /= c);
+            #[cfg(test)]
+            if !in_verify_leg && c > 1.0 {
+                let after = g.iter().map(|v| v * v).sum::<f64>().sqrt();
+                FIRST_LEG_SCALE_PROBE.with(|v| {
+                    v.borrow_mut().push((
+                        ofv,
+                        reported_ofv,
+                        grad_norm_for_trace.unwrap_or(f64::NAN),
+                        after,
+                    ));
+                });
+            }
+        }
+        reported_ofv
     };
 
     // Create NLopt optimizer with state (operates in scaled xs space)
@@ -7161,6 +7299,11 @@ fn optimize_nlopt_attempt_probed(
         resolve_outer_ftol(model.has_non_gaussian(), model.is_ode_based(), options.outer_ftol)
             .min(POLISH_FTOL_REL);
     let first_leg = opt.optimize(&mut x0);
+    let c = obj_scale.replace(1.0);
+    // Back from `f / c` to `f`, for consistency with every later leg's OFV units: nothing
+    // downstream reads this value numerically (only the status, e.g. `verified_stop_needs_left_init`),
+    // so no test can tell this rescale apart from leaving it unscaled.
+    let first_leg = first_leg.map(|(st, f)| (st, f * c)).map_err(|(st, f)| (st, f * c));
     #[cfg(test)]
     FIRST_LEG_EVALS.with(|c| c.set(Some(n_evals_outer.load(Ordering::Relaxed))));
     let mut opt_slot = Some(opt);
@@ -7243,7 +7386,7 @@ fn optimize_nlopt_attempt_probed(
                     .unwrap()
                     .as_ref()
                     .filter(|inc| inc.xs == best_x)
-                    .map(|inc| outer_cache_warm_starts(model, &inc.etas, &inc.kappas)),
+                    .map(|inc| outer_cache_warm_starts(model, &inc.etas, &inc.kappas, None)),
                 LegStart::ColdModes => {
                     let x_inc: Vec<f64> = best_x.iter().zip(&scale).map(|(v, s)| v * s).collect();
                     let p = unpack_params(&x_inc, init_params);
@@ -7277,7 +7420,7 @@ fn optimize_nlopt_attempt_probed(
                     if moved == 0 {
                         return None;
                     }
-                    Some(outer_cache_warm_starts(model, &cold.etas, &cold.kappas))
+                    Some(outer_cache_warm_starts(model, &cold.etas, &cold.kappas, None))
                 }
                 LegStart::NewtonStep => {
                     let incumbent = best_solve_cl.lock().unwrap();
@@ -7309,7 +7452,7 @@ fn optimize_nlopt_attempt_probed(
                         .zip(&scale)
                         .map(|(v, s)| v / s)
                         .collect();
-                    Some(outer_cache_warm_starts(model, &inc.etas, &inc.kappas))
+                    Some(outer_cache_warm_starts(model, &inc.etas, &inc.kappas, None))
                 }
             };
             let mut state = opt_slot.take()?.recover_user_data();
@@ -7339,6 +7482,21 @@ fn optimize_nlopt_attempt_probed(
             // re-solve of them and a subject the cold solve left unconverged is not what
             // the guard judges (#2645).
             state.restart_from_modes(held);
+            // A mixture's classes start at the incumbent's own modes too, which
+            // [`keep_verify_leg`] put back if the last leg was dropped (#2837 r1 #5); cold when
+            // the held state is another point's.
+            state.cached_etas_by_class = best_solve_cl
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|inc| inc.xs == best_x)
+                .map(|inc| inc.class_etas.clone())
+                .unwrap_or_default();
+            #[cfg(test)]
+            if init_params.mixture.is_some() {
+                MIXTURE_LEG_START_MODES
+                    .with(|m| m.borrow_mut().push(state.cached_etas_by_class.clone()));
+            }
             *leg_best.borrow_mut() = BestPoint::new();
             leg_first.set(None);
             let mut leg = nlopt::Nlopt::new(algo, n, &objective, nlopt::Target::Minimize, state);
@@ -7361,7 +7519,13 @@ fn optimize_nlopt_attempt_probed(
             // ([`keep_verify_leg`]).
             let mut live =
                 (last_gradient.lock().unwrap().take(), best_solve.lock().unwrap().take());
-            if keep_verify_leg(&mut kept_leg_best, &mut kept_leg_state, best, &mut live) {
+            #[cfg(test)]
+            let judged = best.filter(|_| {
+                kept_leg_best.is_none() || !UNPROFILED_VERIFY_DROP_LATER_LEGS.with(|c| c.get())
+            });
+            #[cfg(not(test))]
+            let judged = best;
+            if keep_verify_leg(&mut kept_leg_best, &mut kept_leg_state, judged, &mut live) {
                 *best_seen.lock().unwrap() = leg_best.borrow().clone();
             }
             kept_best_seen.set(kept_leg_best);
@@ -7394,6 +7558,7 @@ fn optimize_nlopt_attempt_probed(
                 basin_probe_fired: &basin_probe_fired,
                 stagnation_latched: &stagnation_latched,
                 kept_best: &kept_best_seen,
+                mixture: init_params.mixture.is_some(),
             },
             || {
                 // Clean, as the final check reads it: the cold objective carries no penalty.
@@ -7552,10 +7717,16 @@ fn optimize_nlopt_attempt_probed(
     };
     let opt = opt_slot;
     #[cfg(test)]
-    let (result, polish_end, verified_stop) = match forced_stop.and_then(|stop| stop.status) {
-        Some(status) => (Ok((status, f64::NAN)), PolishEnd::NotNeeded, false),
-        None => (result, polish_end, verified_stop),
-    };
+    let forced_plateau = forced_stop.and(FORCED_STOP_PLATEAU.with(|c| c.get()));
+    #[cfg(test)]
+    let (result, polish_end, verified_stop) =
+        match (forced_plateau, forced_stop.and_then(|stop| stop.status)) {
+            (Some(_), _) => {
+                (Err((nlopt::FailState::Failure, f64::NAN)), PolishEnd::NotNeeded, false)
+            }
+            (None, Some(status)) => (Ok((status, f64::NAN)), PolishEnd::NotNeeded, false),
+            (None, None) => (result, polish_end, verified_stop),
+        };
 
     // `max_eval_reached` distinguishes a spent evaluation budget from other
     // non-convergence: it gets its own warning ("increase maxiter") rather than
@@ -7995,8 +8166,19 @@ fn optimize_nlopt_attempt_probed(
     let consistency_ofv = cold_ofv.unwrap_or(final_ofv);
     // #1565, read here rather than with its warning below because a restart leg's probe
     // (#2707) is not run on a leg that will be restarted on a basin shift anyway.
+    #[cfg(not(test))]
     let basin_gap = cold_solve_beats_best_seen(cold_ofv, best_seen_ofv);
+    #[cfg(test)]
+    let basin_gap = cold_solve_beats_best_seen(
+        cold_ofv,
+        best_seen_ofv.map(|best| best + forced_plateau.unwrap_or(0.0)),
+    );
     let (_, last_sig_feasible_eval, feasible_evals) = *plateau_tracker.lock().unwrap();
+    #[cfg(test)]
+    let (last_sig_feasible_eval, feasible_evals) = match forced_plateau {
+        Some(_) => (2, 2 + PLATEAU_MIN_FLAT_EVALS),
+        None => (last_sig_feasible_eval, feasible_evals),
+    };
     // The acceptance rule of a stop whose `converged` is decided here (a bare `Failure` /
     // `ForcedStop`, a latched stop, or a verified one — `stationarity_check_pending`), as a
     // function of whether the leg left its start: the #2462 verified-stop branch, else
@@ -8053,6 +8235,10 @@ fn optimize_nlopt_attempt_probed(
     if stationarity_check_pending {
         if stop_accepted(left_init) {
             converged = true;
+        }
+        // #2194: say why, next to the generic "did not converge" line below.
+        if !converged {
+            warnings.extend(cold_consistency_rejection_warning(best_seen_ofv, consistency_ofv));
         }
         if options.verbose {
             let flat_tail = feasible_evals.saturating_sub(last_sig_feasible_eval);
@@ -8542,6 +8728,7 @@ fn optimize_bfgs(
      -> (f64, Vec<f64>, Vec<DVector<f64>>, Vec<DMatrix<f64>>, Vec<f64>) {
         let params = unpack_params(x, init_params);
         let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
+        let prev = cached_etas_kind.replace(PrevEtas::Solved);
         let (mut ehs, mut hms, _, mut kappas, nll, _, contribs) = run_inner_loop_and_nll_prepared(
             model,
             population,
@@ -8552,7 +8739,7 @@ fn optimize_bfgs(
             Some(&mu_k),
             None,
             None,
-            cached_etas_kind.replace(PrevEtas::Solved),
+            prev,
             None, // the built-in BFGS loop polls between iterations (#574)
             None,
         );
@@ -8608,8 +8795,9 @@ fn optimize_bfgs(
         let ofv = ofv + priors.penalty_and_gradient(x, &mut g);
         let f = if ofv.is_finite() { ofv } else { 1e20 };
         // The EBEs come back as the next solve's warm starts, κ̂ with η̂ (#2261), except
-        // on an ODE + IOV model (#2508).
-        (f, g, outer_cache_warm_starts(model, &ehs, &kappas), hms, contribs)
+        // on an ODE + IOV model (#2508, #3176).
+        let held = (prev != PrevEtas::Placeholder).then_some(prev_etas);
+        (f, g, outer_cache_warm_starts(model, &ehs, &kappas, held), hms, contribs)
     };
 
     // Per-element scale factors for the BFGS outer loop.
@@ -9007,7 +9195,28 @@ pub(crate) fn reconverged_fd_gradient(
     // Same bounded central-difference policy as the per-subject reconverged-FD gradients —
     // shared so the `eps`/clamp/missing-probe convention can't drift (#466 review round 4 #8).
     let floor = fd_step_floors(init_params, model);
-    central_diff_packed_gated(x, &fixed, &floor, bounds, eval, Some(&tight))
+    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight).grad
+}
+
+/// [`central_diff_packed_gated`] for a stencil whose probes re-solve the inner loop and so
+/// do not poll the cancel flag themselves (#2776): once `cancel` is set, every remaining probe
+/// is missing, not solved — `eval` reads `NaN`, `tight` reads `None`. Without this the #2406
+/// gate would grow every floored step through the remaining probes (up to ~44 population
+/// re-solves per floored coordinate) before the caller saw the cancel. The **one** guard for
+/// its four callers — the three reconverged-FD gradients and the AGQ/Laplace reconverged FD
+/// score (`SubjectScoreContext::finite_difference_score`, #3136), which polls its centre solve
+/// itself and declines a cancelled stencil; a coordinate a cancel cuts inside its gate growth
+/// keeps what the gate had, which every caller discards (`fit()` errs, the covariance step
+/// skips its reading).
+pub(crate) fn central_diff_until_cancel(
+    x: &[f64], fixed: &[bool], floor: &[f64], bounds: &PackedBounds,
+    cancel: &Option<crate::cancel::CancelFlag>, eval: impl Fn(&[f64]) -> f64,
+    tight: impl Fn(&[f64]) -> Option<f64>,
+) -> GatedDiff {
+    let live = || !crate::cancel::is_cancelled(cancel);
+    let eval = |xv: &[f64]| if live() { eval(xv) } else { f64::NAN };
+    let tight = |xv: &[f64]| live().then(|| tight(xv)).flatten();
+    central_diff_packed_gated(x, fixed, floor, bounds, eval, Some(&tight))
 }
 
 /// One probe of [`reconverged_fd_gradient`]: the OFV at packed `xv`, re-solving the inner
@@ -9311,7 +9520,7 @@ fn reporting_fd_gradient(
         crate::estimation::fd_resolution::inner_resolved(&stats).then_some(v)
     };
     let floor = fd_step_floors(init_params, model);
-    central_diff_packed_gated(x, &fixed, &floor, bounds, eval, Some(&tight))
+    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight).grad
 }
 
 /// Bounded central-difference of a packed-space scalar `eval`, skipping fixed
@@ -9344,13 +9553,18 @@ fn reporting_fd_gradient(
 /// at its own floor, with its one-sided fallback — the covariance gate's fallback too. Floor 1
 /// was the worst step there: on a `V = TVV/k` volume it is the step through `V ≤ 0` that made
 /// the probe go missing (#2406 review r1).
-fn central_diff_packed_gated(
+///
+/// A coordinate whose difference is not finite — both probes usable, but the quotient
+/// overflowed — is left at 0 and listed in `GatedDiff::nonfinite`, so a caller that must
+/// not read a 0 there can decline (#3097).
+pub(crate) fn central_diff_packed_gated(
     x: &[f64], fixed: &[bool], floor: &[f64], bounds: &PackedBounds, eval: impl Fn(&[f64]) -> f64,
     tight: Option<&dyn Fn(&[f64]) -> Option<f64>>,
-) -> Vec<f64> {
+) -> GatedDiff {
     let n = x.len();
     let eps = 1e-4;
     let mut grad = vec![0.0_f64; n];
+    let mut nonfinite = Vec::new();
     let mut xw = x.to_vec();
     let usable = crate::stats::likelihood::is_usable_subject_nll;
     let mut centre: Option<f64> = None;
@@ -9386,6 +9600,8 @@ fn central_diff_packed_gated(
             if let Some(r) = resolved {
                 if r.value.is_finite() {
                     grad[k] = r.value;
+                } else {
+                    nonfinite.push(k);
                 }
                 continue;
             }
@@ -9422,9 +9638,19 @@ fn central_diff_packed_gated(
         };
         if d.is_finite() {
             grad[k] = d;
+        } else {
+            nonfinite.push(k);
         }
     }
-    grad
+    GatedDiff { grad, nonfinite }
+}
+
+/// `central_diff_packed_gated`'s gradient, and the coordinates it zeroed for a non-finite
+/// difference (#3097).
+pub(crate) struct GatedDiff {
+    pub(crate) grad: Vec<f64>,
+    /// Ascending; each is 0 in `grad`.
+    pub(crate) nonfinite: Vec<usize>,
 }
 
 /// [`central_diff_packed_gated`] without the gate: the difference every coordinate took before
@@ -9433,7 +9659,7 @@ fn central_diff_packed_gated(
 fn central_diff_packed(
     x: &[f64], fixed: &[bool], floor: &[f64], bounds: &PackedBounds, eval: impl Fn(&[f64]) -> f64,
 ) -> Vec<f64> {
-    central_diff_packed_gated(x, fixed, floor, bounds, eval, None)
+    central_diff_packed_gated(x, fixed, floor, bounds, eval, None).grad
 }
 
 /// Per-subject packed gradient `dᵢ = d(nllᵢ)/dx` at the **held** EBE `η̂ᵢ` and held
@@ -9740,7 +9966,7 @@ fn subject_central_diff(
         resolved.then_some(v)
     };
     let floor = fd_step_floors(init_params, model);
-    central_diff_packed_gated(x, &fixed, &floor, bounds, eval, Some(&tight))
+    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight).grad
 }
 
 /// The exact analytic per-subject packed **outer** gradient at the packed point `pt` the
@@ -10149,8 +10375,8 @@ fn declined_subject_gradient(
 ///
 /// Recording instead of probing also removes every gate this diagnostic would otherwise
 /// need, because a decline can only be recorded on an evaluation that actually happened:
-/// a derivative-free BOBYQA fit (including the silent mixture `Auto` → BOBYQA downgrade in
-/// [`resolve_outer_optimizer`]),
+/// a derivative-free BOBYQA fit (including a mixture's `Auto` resolved to BOBYQA off the
+/// analytic gradient by [`resolve_outer_optimizer`]),
 /// a `reconverge_gradient_interval = 1` fit that bypasses the analytic branch on every
 /// eval, a GN / trust-region fit, and an `outer_maxiter = 0` evaluation-only run all reach
 /// the end with an empty log and say nothing.

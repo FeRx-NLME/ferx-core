@@ -226,6 +226,11 @@ fn tagged_sir(tag: f64) -> crate::estimation::sir::SirResult {
         ci_kappa: vec![(tag + 0.03, tag + 0.04)],
         effective_sample_size: 10.0 * tag,
         resamples_packed: Some(vec![vec![tag; 3]]),
+        resamples_columns: Some(vec![crate::estimation::parameterization::PackedColumn {
+            name: format!("C{tag}"),
+            block: crate::estimation::parameterization::PackedBlock::Theta,
+            packing: crate::estimation::parameterization::PackingKind::Log,
+        }]),
         warnings: Vec::new(),
         settings,
     }
@@ -239,6 +244,7 @@ fn assert_sir_fields_from(out: &FitResult, sir: &crate::estimation::sir::SirResu
     assert_eq!(out.sir_ci_kappa.as_ref(), Some(&sir.ci_kappa), "{who}: κ");
     assert_eq!(out.sir_ess, Some(sir.effective_sample_size), "{who}: ESS");
     assert_eq!(out.sir_resamples_packed, sir.resamples_packed, "{who}: resamples");
+    assert_eq!(out.sir_resamples_columns, sir.resamples_columns, "{who}: columns");
     assert_eq!(out.sir_seed, Some(sir.settings.seed), "{who}: seed");
     assert_eq!(out.sir_settings.as_ref(), Some(&sir.settings), "{who}: settings");
 }
@@ -284,6 +290,7 @@ fn apply_sir_result_clears_every_field_when_sir_did_not_run() {
     assert_eq!(out.sir_ci_kappa, None);
     assert_eq!(out.sir_ess, None);
     assert_eq!(out.sir_resamples_packed, None);
+    assert_eq!(out.sir_resamples_columns, None);
     assert_eq!(out.sir_seed, None);
     assert_eq!(out.sir_settings, None);
 }

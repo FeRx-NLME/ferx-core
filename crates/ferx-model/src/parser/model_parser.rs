@@ -6,6 +6,7 @@ use crate::sim::adaptive::{
     AdaptiveRoute, AdaptiveRule, Comparison, DecisionCovariates, DoseKnowledge, DoseStep,
     DoseValue, IntervalStep,
 };
+use crate::stats::residual_error::FOp;
 use crate::types::*;
 use regex::Regex;
 use std::collections::HashMap;
@@ -13,8 +14,14 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::LazyLock;
 
-pub static DIFFUSION_LINE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(\w+)\s*~\s*([0-9eE.+-]+)(?:\s+(FIX)\b)?").unwrap());
+/// `STATE ~ init [(lower, upper)] [FIX]`, anchored at both ends so trailing text
+/// (e.g. a malformed bounds group) is an error rather than silently dropped (#19).
+pub static DIFFUSION_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(\w+)\s*~\s*([0-9eE.+-]+)(?:\s*\(\s*([0-9eE.+-]+)\s*,\s*([0-9eE.+-]+)\s*\))?(?:\s+(FIX))?\s*$",
+    )
+    .unwrap()
+});
 
 /// Identifier scanner for `[error_model]` argument text, hoisted because the regex
 /// compile costs far more than the scan and it runs on every parse. Every identifier
@@ -68,7 +75,7 @@ pub fn mul_anchors_of<'a, V: RhsView<'a>>(v: V) -> Vec<MuRefAnchor> {
 /// returning the eta index. For the two-eta case (IIV+IOV combined pattern)
 /// returns the **minimum** index; BSV etas are numbered `0..n_eta` and kappa etas
 /// `n_eta..`, so min always selects the BSV eta regardless of expression order.
-pub fn find_exp_eta_in_mul<'a, V: RhsView<'a>>(v: V) -> Option<usize> {
+pub fn find_exp_eta_in_mul<'a, V: RhsView<'a>>(v: V, n_bsv: usize) -> Option<usize> {
     if v.is_definition() {
         return None; // eta-free (`InlineScope::record`)
     }
@@ -82,18 +89,31 @@ pub fn find_exp_eta_in_mul<'a, V: RhsView<'a>>(v: V) -> Option<usize> {
             if let Expression::BinOp(l, BinOp::Add, r) = arg.expr() {
                 let li = if let Expression::Eta(j) = arg.child(l).expr() { Some(*j) } else { None };
                 let ri = if let Expression::Eta(j) = arg.child(r).expr() { Some(*j) } else { None };
+                // A bare κ (index ≥ `n_bsv`) beside an operand that reads a BSV η is no
+                // reference: in `exp(boxcox(ETA_CL, λ) + KAPPA_CL)` the BSV η is shaped, and
+                // the bare κ was registered as a κ mu-ref, which `method = bayes` refuses
+                // (#1721 review). Every other bare operand is the reference, as before.
+                let reads_bsv = |e: &Expression| {
+                    let mut found = false;
+                    visit_expr_nodes(e, &mut |n| {
+                        found |= matches!(n, Expression::Eta(j) if *j < n_bsv);
+                    });
+                    found
+                };
+                let bare_reference = |bare: usize, other: &Expression| {
+                    (bare < n_bsv || !reads_bsv(other)).then_some(bare)
+                };
                 return match (li, ri) {
                     (Some(a), Some(b)) => Some(a.min(b)),
-                    // One operand is not a bare Eta (e.g. exp(ETA + constant));
-                    // return whichever index was found.
-                    (a, b) => a.or(b),
+                    (Some(a), None) => bare_reference(a, arg.child(r).expr()),
+                    (None, Some(b)) => bare_reference(b, arg.child(l).expr()),
+                    (None, None) => None,
                 };
             }
             None
         }
-        Expression::BinOp(l, BinOp::Mul, r) => {
-            find_exp_eta_in_mul(v.child(l)).or_else(|| find_exp_eta_in_mul(v.child(r)))
-        }
+        Expression::BinOp(l, BinOp::Mul, r) => find_exp_eta_in_mul(v.child(l), n_bsv)
+            .or_else(|| find_exp_eta_in_mul(v.child(r), n_bsv)),
         _ => None,
     }
 }
@@ -413,7 +433,9 @@ pub fn extract_eta_indices_for_var(stmts: &[Statement], var_name: &str) -> Vec<u
 /// - 2: `exp(log(THETA) + ETA)` → lognormal
 /// - 3: `THETA + ETA` or `ETA + THETA` → additive
 /// - 4: `THETA * exp(ETA) * <const>` → lognormal (`mul_anchors_of` walks the chain)
-pub fn detect_pattern<'a, V: RhsView<'a>>(v: V) -> Option<(usize, MuRefAnchor, bool)> {
+pub fn detect_pattern<'a, V: RhsView<'a>>(
+    v: V, n_bsv: usize,
+) -> Option<(usize, MuRefAnchor, bool)> {
     match v.expr() {
         // Pattern 2: exp(log(THETA) + ETA)
         Expression::UnaryFn(name, inner) if name == "exp" => {
@@ -456,7 +478,7 @@ pub fn detect_pattern<'a, V: RhsView<'a>>(v: V) -> Option<(usize, MuRefAnchor, b
         _ => {
             let anchors = v.mul_anchors();
             if anchors.len() == 1 {
-                if let Some(ei) = find_exp_eta_in_mul(v) {
+                if let Some(ei) = find_exp_eta_in_mul(v, n_bsv) {
                     return Some((ei, anchors[0], true));
                 }
             }
@@ -540,21 +562,21 @@ impl MuRefScan<'_> {
             return None;
         };
         let (theta_names, eta_names, nn) = (self.theta_names, self.eta_names, self.nn_specs);
-        let (eta_idx, mu_ref) =
-            classify_mu_ref(raw_expr, theta_names, eta_names, nn).or_else(|| {
-                let inlined = scope.view(at, raw_expr);
-                (!scope.is_empty())
-                    .then(|| classify_mu_ref(inlined, theta_names, eta_names, nn))
-                    .flatten()
-                    .or_else(|| {
-                        let (e, t) = additive_sum_anchor(inlined, self.n_bsv)?;
-                        let mu_ref = MuRef {
-                            theta_name: theta_names.get(t)?.clone(),
-                            transform: MuTransform::Identity,
-                        };
-                        (e < eta_names.len()).then_some((e, mu_ref))
-                    })
-            })?;
+        let (eta_idx, mu_ref) = classify_mu_ref(raw_expr, theta_names, eta_names, self.n_bsv, nn)
+            .or_else(|| {
+            let inlined = scope.view(at, raw_expr);
+            (!scope.is_empty())
+                .then(|| classify_mu_ref(inlined, theta_names, eta_names, self.n_bsv, nn))
+                .flatten()
+                .or_else(|| {
+                    let (e, t) = additive_sum_anchor(inlined, self.n_bsv)?;
+                    let mu_ref = MuRef {
+                        theta_name: theta_names.get(t)?.clone(),
+                        transform: MuTransform::Identity,
+                    };
+                    (e < eta_names.len()).then_some((e, mu_ref))
+                })
+        })?;
         if mu_ref.transform != MuTransform::Identity || eta_idx >= self.n_bsv {
             return Some((eta_idx, mu_ref));
         }
@@ -656,7 +678,7 @@ pub fn mixnum_eq_class(cond: &Condition) -> Option<usize> {
 /// The trailing `else` fills every class not named; a class named twice keeps the
 /// first arm. `None` (numerical M-step) for anything else, NN anchors included.
 pub fn detect_mixture_pattern(
-    expr: &Expression, n_classes: usize,
+    expr: &Expression, n_classes: usize, n_bsv: usize,
 ) -> Option<(usize, Vec<usize>, bool)> {
     // The expression must actually be a conditional — a plain `THETA*exp(ETA)`
     // is the classical (class-shared) mu-ref and is handled by `detect_mu_refs`.
@@ -670,9 +692,9 @@ pub fn detect_mixture_pattern(
     // Validate one arm and fold its (eta, log_transformed) into the running
     // consistency check. Returns the arm's anchor theta index.
     fn check_arm(
-        arm: &Expression, eta: &mut Option<usize>, log_t: &mut Option<bool>,
+        arm: &Expression, eta: &mut Option<usize>, log_t: &mut Option<bool>, n_bsv: usize,
     ) -> Option<usize> {
-        let (ei, anchor, lt) = detect_pattern(arm)?;
+        let (ei, anchor, lt) = detect_pattern(arm, n_bsv)?;
         let MuRefAnchor::Theta(ti) = anchor else {
             // An NN-anchored class arm has no theta to shift.
             return None;
@@ -694,7 +716,7 @@ pub fn detect_mixture_pattern(
                 if k > n_classes {
                     return None;
                 }
-                let ti = check_arm(then_e.as_ref(), &mut eta, &mut log_t)?;
+                let ti = check_arm(then_e.as_ref(), &mut eta, &mut log_t, n_bsv)?;
                 // First arm naming a class wins, as at eval time.
                 if by_class[k - 1].is_none() {
                     by_class[k - 1] = Some(ti);
@@ -702,7 +724,7 @@ pub fn detect_mixture_pattern(
                 cur = else_e.as_ref();
             }
             terminal => {
-                let ti = check_arm(terminal, &mut eta, &mut log_t)?;
+                let ti = check_arm(terminal, &mut eta, &mut log_t, n_bsv)?;
                 // The trailing `else` serves every class the chain never named.
                 for slot in by_class.iter_mut() {
                     if slot.is_none() {
@@ -740,7 +762,7 @@ pub fn detect_mixture_mu_refs(
         let Statement::Assign(name, expr) = s else {
             continue;
         };
-        let class_aware = detect_mixture_pattern(expr, n_classes);
+        let class_aware = detect_mixture_pattern(expr, n_classes, scan.n_bsv);
         let ordinary = match class_aware {
             None => scan.classify_assignment(stmts, &scope, at),
             Some(_) => None,
@@ -805,7 +827,8 @@ pub fn expr_uses_mixnum(expr: &Expression) -> bool {
 /// `(eta_idx, MuRef)`. Logit forms go first: `detect_pattern` cannot see
 /// `inv_logit(THETA + ETA)` (#918).
 pub fn classify_mu_ref<'a, V: RhsView<'a>>(
-    expr: V, theta_names: &[String], eta_names: &[String], nn_specs: &[(String, Vec<String>)],
+    expr: V, theta_names: &[String], eta_names: &[String], n_bsv: usize,
+    nn_specs: &[(String, Vec<String>)],
 ) -> Option<(usize, MuRef)> {
     if let Some((eta_idx, theta_idx, prob_scale)) = detect_logit_pattern(expr) {
         if eta_idx < eta_names.len() && theta_idx < theta_names.len() {
@@ -823,7 +846,7 @@ pub fn classify_mu_ref<'a, V: RhsView<'a>>(
         }
     }
 
-    let (eta_idx, anchor, log_transformed) = detect_pattern(expr)?;
+    let (eta_idx, anchor, log_transformed) = detect_pattern(expr, n_bsv)?;
     if eta_idx >= eta_names.len() {
         return None;
     }
@@ -2373,7 +2396,7 @@ pub struct ExprClass {
 
 /// Classify a single expression into an `ExprClass`, or return `None` if no ETA
 /// is present / no pattern recognised (caller handles `Custom` fallback).
-pub fn classify_expr(expr: &Expression, n_theta: usize) -> Option<ExprClass> {
+pub fn classify_expr(expr: &Expression, n_theta: usize, n_bsv: usize) -> Option<ExprClass> {
     use crate::types::{EtaParamType, ThetaTransform};
 
     // inv_logit(THETA + ETA) or inv_logit(logit(THETA) + ETA)
@@ -2416,7 +2439,7 @@ pub fn classify_expr(expr: &Expression, n_theta: usize) -> Option<ExprClass> {
     // TVCL * exp(ETA), exp(log(THETA) + ETA), TVCL + ETA, TYPICAL_PK.CL * exp(ETA).
     // NN-anchored variants are still classified as Lognormal/Additive — the
     // eta's *statistical* shape is the same; only the anchor differs.
-    if let Some((ei, anchor, log_transformed)) = detect_pattern(expr) {
+    if let Some((ei, anchor, log_transformed)) = detect_pattern(expr, n_bsv) {
         let valid = match anchor {
             MuRefAnchor::Theta(ti) => ti < n_theta,
             MuRefAnchor::NnOutput { .. } => true,
@@ -2448,7 +2471,7 @@ pub fn classify_expr(expr: &Expression, n_theta: usize) -> Option<ExprClass> {
     // detect_pattern already handles the Theta-anchored case, so this
     // only fires when anchors.len() != 1 but the expression is still
     // structurally log-normal.
-    if let Some(ei) = find_exp_eta_in_mul(expr) {
+    if let Some(ei) = find_exp_eta_in_mul(expr, n_bsv) {
         if !has_bare_eta(expr) {
             return Some(ExprClass {
                 eta_idx: ei,
@@ -2791,6 +2814,10 @@ pub fn classify_indiv_params(
 ) -> (Vec<crate::types::EtaParamInfo>, Vec<crate::types::ThetaTransform>) {
     use crate::types::{EtaParamInfo, ThetaTransform};
 
+    // `eta_names` is the BSV ηs, so its length is `classify_expr`'s `n_bsv`. Here that
+    // bound cannot change the result: the κ class it can let through has
+    // `eta_idx >= eta_names.len()`, which `apply_class` drops, leaving the same entries as
+    // no class (#1721 review r4, row B: `usize::MAX` survives every parser test).
     let n_theta = theta_names.len();
     let mut theta_transform = vec![ThetaTransform::Identity; n_theta];
     let mut eta_infos: Vec<EtaParamInfo> = Vec::new();
@@ -2817,7 +2844,7 @@ pub fn classify_indiv_params(
                 emit_eta_infos(
                     param_name,
                     &[expr],
-                    classify_expr(expr, n_theta),
+                    classify_expr(expr, n_theta, eta_names.len()),
                     &cx,
                     &mut theta_transform,
                     &mut eta_infos,
@@ -2831,8 +2858,10 @@ pub fn classify_indiv_params(
                 let candidate_names = collect_assigned_names_in_if(s);
                 for param_name in &candidate_names {
                     if let Some(exprs) = if_branch_exprs(s, param_name) {
-                        let classes: Vec<Option<ExprClass>> =
-                            exprs.iter().map(|e| classify_expr(e, n_theta)).collect();
+                        let classes: Vec<Option<ExprClass>> = exprs
+                            .iter()
+                            .map(|e| classify_expr(e, n_theta, eta_names.len()))
+                            .collect();
                         let unanimous = match classes.split_first() {
                             Some((Some(first), rest)) => rest.iter().all(|c| {
                                 c.as_ref().is_some_and(|c| {
@@ -3043,11 +3072,12 @@ pub fn emit_eta_infos(
             match cx.walk.def_of(e) {
                 Some(def) => cx.walk.resolved_leaf_scales(def, &is_eta, &mut seen),
                 // Unreachable: every expression comes from the statements the
-                // walk was built from. Unknown is `Custom`, never a guess.
-                None => seen.push(EtaParamType::Custom),
+                // walk was built from. Unknown is `Custom`, never a guess (and
+                // a `Custom` sign is never read).
+                None => seen.push((EtaParamType::Custom, 1, None)),
             }
         }
-        common_scale(&seen)
+        common_scale(&seen).0
     };
     let pattern_eta = class.as_ref().map(|c| c.eta_idx);
     if let Some(mut c) = class {
@@ -3165,8 +3195,10 @@ pub struct ScaleWalk<'a> {
     scopes: Vec<Scope>,
     ifs: Vec<IfShape>,
     consumers: &'a HashSet<String>,
-    /// Per definition, one slot per [`Pending`] state ([`Pending::slot`]).
-    memo: std::cell::RefCell<Vec<[Option<Vec<crate::types::EtaParamType>>; 2]>>,
+    /// Per definition, one slot per [`Pending`] state ([`Pending::slot`]). The
+    /// signs are relative to the definition's root, so one entry serves every
+    /// leaf that reaches it, whatever that leaf's own sign (#3262).
+    memo: std::cell::RefCell<Vec<[Option<Vec<SignedScale>>; 2]>>,
 }
 
 /// Where one definition is **in force**, per branch path, as a walk over the
@@ -3251,13 +3283,20 @@ impl<'a> ScaleWalk<'a> {
     /// The scale of every leaf that `is_leaf` picks out in definition `def`,
     /// with a leaf that reached the root resolved by [`Self::root_scale`].
     fn resolved_leaf_scales(
-        &self, def: usize, is_leaf: &dyn Fn(&Expression) -> bool,
-        out: &mut Vec<crate::types::EtaParamType>,
+        &self, def: usize, is_leaf: &dyn Fn(&Expression) -> bool, out: &mut Vec<SignedScale>,
     ) {
         for r in leaf_scales(self.assigns[def].1, is_leaf, Pending::Sum) {
-            match r {
-                LeafReach::At(t) => out.push(t),
-                LeafReach::Root(p) => out.extend(self.root_scale(def, p)),
+            self.resolve(def, r, out);
+        }
+    }
+
+    /// Push the scale(s) of one leaf of definition `def`: its own, or for a leaf
+    /// open at the root, [`Self::root_scale`]'s, times the leaf's sign.
+    fn resolve(&self, def: usize, r: LeafReach, out: &mut Vec<SignedScale>) {
+        match r {
+            LeafReach::At(t, s) => out.push((t, s, None)),
+            LeafReach::Root(p, s) => {
+                out.extend(self.root_scale(def, p).into_iter().map(|(t, r, d)| (t, s * r, d)))
             }
         }
     }
@@ -3282,9 +3321,10 @@ impl<'a> ScaleWalk<'a> {
     ///
     /// A reader is always a later definition, so the recursion terminates: an
     /// in-place reassignment (`A = A + 1`) never reads itself.
-    fn root_scale(&self, def: usize, pending: Pending) -> Vec<crate::types::EtaParamType> {
-        use crate::types::EtaParamType;
-        #[cfg(any(test, feature = "test-support"))]
+    ///
+    /// Each sign is relative to the variable's own (#3262).
+    fn root_scale(&self, def: usize, pending: Pending) -> Vec<SignedScale> {
+        #[cfg(test)]
         ROOT_SCALE_CALLS.with(|c| c.set(c.get() + 1));
         if let Some(done) = &self.memo.borrow()[def][pending.slot()] {
             return done.clone();
@@ -3304,10 +3344,7 @@ impl<'a> ScaleWalk<'a> {
             if !consumed || *lhs == var {
                 for r in leaf_scales(e, &is_var, pending) {
                     read = true;
-                    match r {
-                        LeafReach::At(t) => out.push(t),
-                        LeafReach::Root(p) => out.extend(self.root_scale(j, p)),
-                    }
+                    self.resolve(j, r, &mut out);
                 }
             }
             if *lhs == var && in_force.end(other, &self.ifs) {
@@ -3316,9 +3353,9 @@ impl<'a> ScaleWalk<'a> {
             }
         }
         if !read || (consumed && !replaced) {
-            out.push(pending.at_root());
+            out.push((pending.at_root(), 1, Some(def)));
         }
-        let mut distinct: Vec<EtaParamType> = Vec::new();
+        let mut distinct: Vec<SignedScale> = Vec::new();
         for t in out {
             if !distinct.contains(&t) {
                 distinct.push(t);
@@ -3330,12 +3367,23 @@ impl<'a> ScaleWalk<'a> {
 }
 
 /// The common type of every scale a random effect was seen at; `Custom` on any
-/// disagreement, and when it was seen at none (read only in a condition).
-pub fn common_scale(seen: &[crate::types::EtaParamType]) -> crate::types::EtaParamType {
-    match seen.split_first() {
-        Some((first, rest)) if rest.iter().all(|t| t == first) => *first,
+/// disagreement, and when it was seen at none (read only in a condition). With
+/// it, the common sign ([`agreed_sign`]).
+pub fn common_scale(seen: &[SignedScale]) -> (crate::types::EtaParamType, Option<i8>) {
+    let t = match seen.split_first() {
+        Some((first, rest)) if rest.iter().all(|t| t.0 == first.0) => first.0,
         _ => crate::types::EtaParamType::Custom,
-    }
+    };
+    (t, agreed_sign(seen.iter().map(|s| Some(s.1))))
+}
+
+/// The sign every one of `signs` agrees on; `None` when one is `None`, two
+/// differ, or there are none (#3262). An `if` with `+η` in one arm and `-η` in
+/// the other, or one ETA entering two parameters with opposite signs, has no
+/// sign: no single `s·ω_ij` describes it.
+pub fn agreed_sign(mut signs: impl Iterator<Item = Option<i8>>) -> Option<i8> {
+    let first = signs.next()??;
+    signs.all(|s| s == Some(first)).then_some(first)
 }
 
 /// Blocks that read an `[individual_parameters]` variable **as a parameter**:
@@ -3366,9 +3414,10 @@ pub const NON_PARAM_CONSUMER_BLOCKS: &[&str] = &[
     // `[individual_parameters]` statements that use it.
     "derived",
     "output",
-    // The block being classified, and the one desugared into it.
+    // The block being classified, and the ones desugared into it.
     "individual_parameters",
     "covariate_model",
+    "eta_shape",
     // Read θ, η, σ, covariates, states or observations, never a parameter.
     "error_model",
     "diffusion",
@@ -3420,6 +3469,8 @@ pub const NON_OUTSIDE_READER_BLOCKS: &[&str] = &[
     "parameters",
     "individual_parameters",
     "covariate_model",
+    // `[eta_shape]` likewise: desugared into `[individual_parameters]` (#1716).
+    "eta_shape",
     "covariate_nn",
     // Names θ, ω, σ and κ to put a prior on. The prior is a population term the
     // FOCE family adds to the objective and the covariance step adds to the θ
@@ -3451,17 +3502,23 @@ pub fn every_block_body(
     unnamed.chain(named)
 }
 
+/// The lines of a block of type `ty` that read the names they mention: all of them, but a
+/// `[mixture]` class-variance line, which names an ETA without reading it. The one filter
+/// behind every scan of what the other blocks read (`identifiers_of_blocks`, the
+/// `[eta_shape]` raw-read refusal).
+fn reading_lines(ty: &str, lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|l| ty != "mixture" || !is_mixture_class_variance_line(l))
+        .cloned()
+        .collect()
+}
+
 /// Upper-cased identifiers of every block in `kinds`, unnamed and named.
 pub fn identifiers_of_blocks(extracted: &ExtractedBlocks, kinds: &[&str]) -> HashSet<String> {
     let mut out = HashSet::new();
     for (ty, _, lines) in every_block_body(extracted).filter(|(ty, _, _)| kinds.contains(ty)) {
-        if ty == "mixture" {
-            let reads: Vec<String> =
-                lines.iter().filter(|l| !is_mixture_class_variance_line(l)).cloned().collect();
-            collect_referenced_identifiers(&reads, &mut out);
-        } else {
-            collect_referenced_identifiers(lines, &mut out);
-        }
+        collect_referenced_identifiers(&reading_lines(ty, lines), &mut out);
     }
     out
 }
@@ -3501,22 +3558,60 @@ pub fn is_mixture_class_variance_line(line: &str) -> bool {
 pub fn classify_kappa_params(
     stmts: &[Statement], n_eta: usize, kappa_names: &[String], consumers: &HashSet<String>,
 ) -> Vec<crate::types::EtaParamType> {
-    // Every assignment, top level and inside `if` branches. No synthetic-parameter
-    // skip, unlike `classify_indiv_params`: a readout may not read a kappa (#107),
-    // so no `__ferx_ro_*` mirror holds one, and a `__ferx_pktime_*` line is a bare
-    // `TIME`.
     let walk = ScaleWalk::new(stmts, consumers);
-    (0..kappa_names.len())
-        .map(|k| {
-            let slot = n_eta + k;
-            let is_kappa = |e: &Expression| matches!(e, Expression::Eta(i) if *i == slot);
-            let mut seen = Vec::new();
-            for def in 0..walk.assigns.len() {
-                walk.resolved_leaf_scales(def, &is_kappa, &mut seen);
-            }
-            common_scale(&seen)
+    (0..kappa_names.len()).map(|k| walked_scale(&walk, n_eta + k).0 .0).collect()
+}
+
+/// The scale and sign ([`common_scale`]) of random effect `slot` over every
+/// definition that reads it: top level and inside `if` branches, with or
+/// without an `else`. With them, the variables the walk took as its
+/// **parameters** (where a leaf ended at a root, deduplicated): the one set
+/// the η sign and the fit-time factor sign read (#3274 review r4), and a
+/// kappa's type. A BSV ETA's type is still read per use by `emit_eta_infos`,
+/// which skips an `if` without an `else`; an ETA seen only there has no type,
+/// so its pairs fall back to eta-level (review r5).
+/// A parser-internal readout mirror (`__ferx_ro_*`, a bare copy of an ETA) is
+/// not a parameterisation and is skipped; a readout may not read a kappa
+/// (#107), and a `__ferx_pktime_*` line is a bare `TIME`.
+fn walked_scale(
+    walk: &ScaleWalk<'_>, slot: usize,
+) -> ((crate::types::EtaParamType, Option<i8>), Vec<String>) {
+    let is_slot = |e: &Expression| matches!(e, Expression::Eta(i) if *i == slot);
+    let mut seen = Vec::new();
+    for def in 0..walk.assigns.len() {
+        if !is_synthetic_readout_param(walk.assigns[def].0) {
+            walk.resolved_leaf_scales(def, &is_slot, &mut seen);
+        }
+    }
+    let mut params: Vec<String> = Vec::new();
+    for d in seen.iter().filter_map(|s| s.2) {
+        let var = walk.assigns[d].0;
+        if !params.iter().any(|p| p == var) {
+            params.push(var.to_owned());
+        }
+    }
+    (common_scale(&seen), params)
+}
+
+/// Every random effect's sign, by slot (the BSV ETAs, then the kappas;
+/// [`crate::types::CompiledModel::random_effect_signs`], #3262): the one every
+/// definition that reads it agrees on ([`walked_scale`]). Unlike the ETA's
+/// type, which [`classify_indiv_params`] reads only from parameters assigned
+/// on every branch, this sees an `if` without an `else` too, so a `-η` there
+/// is a disagreement (#3274 review r1 finding 3).
+///
+/// With them, each slot's parameters ([`walked_scale`]), which the fit-time
+/// factor sign is measured on ([`IndivParamPartials::slot_parameters`]).
+fn classify_random_effect_signs(
+    stmts: &[Statement], n_slots: usize, consumers: &HashSet<String>,
+) -> (Vec<Option<i8>>, Vec<Vec<String>>) {
+    let walk = ScaleWalk::new(stmts, consumers);
+    (0..n_slots)
+        .map(|slot| {
+            let ((_, sign), params) = walked_scale(&walk, slot);
+            (sign, params)
         })
-        .collect()
+        .unzip()
 }
 
 /// Push the scale of every occurrence of `Eta(slot)` in `expr` onto `out`,
@@ -3528,8 +3623,8 @@ pub fn classify_kappa_scale(
 ) {
     let is_eta = |e: &Expression| matches!(e, Expression::Eta(i) if *i == slot);
     out.extend(leaf_scales(expr, &is_eta, Pending::Sum).into_iter().map(|r| match r {
-        LeafReach::At(t) => t,
-        LeafReach::Root(p) => p.at_root(),
+        LeafReach::At(t, _) => t,
+        LeafReach::Root(p, _) => p.at_root(),
     }));
 }
 
@@ -3560,24 +3655,40 @@ impl Pending {
     }
 }
 
+/// A random effect's scale, the sign it enters that scale with, `1` or `-1`
+/// (#3262): `exp(-η)` and `TV / exp(η)` are `(LogNormal, -1, _)`, `TV - η` is
+/// `(Additive, -1, _)`, and the definition (an index into
+/// [`ScaleWalk::assigns`]) whose variable the walk took as the **parameter**,
+/// where the leaf ended at a root ([`Pending::at_root`]); `None` when it ended
+/// at a scale inside a statement. The sign is relative to where the walk
+/// started, and means something only beside `LogNormal` or `Additive`.
+type SignedScale = (crate::types::EtaParamType, i8, Option<usize>);
+
 /// Where a leaf's path ended: at a scale, or still open at the root of its
-/// assignment, for the caller to resolve by the variable's use.
+/// assignment, for the caller to resolve by the variable's use. Each carries
+/// the sign folded so far (`SignedScale`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LeafReach {
-    At(crate::types::EtaParamType),
-    Root(Pending),
+    At(crate::types::EtaParamType, i8),
+    Root(Pending, i8),
 }
 
 /// One ancestor on a leaf's path, as [`leaf_scales`]'s fold reads it.
 #[derive(Clone, Copy)]
 pub enum PathOp {
-    /// `+`, `-`.
+    /// `+`, and the left operand of `-`.
     AddSub,
+    /// The right operand of `-`: flips the sign in [`Pending::Sum`] (#3262).
+    SubRight,
     /// Unary minus (`0 - x`): a sign, which no scale's CV depends on, so it
-    /// leaves either state as it is (#1724).
+    /// leaves either state as it is (#1724). In [`Pending::Sum`] it flips the
+    /// sign of η; in [`Pending::Product`] it is the sign of the η-free factor
+    /// (`-(TV * exp(η))`), which `fit()` measures on the data (#3262).
     Neg,
-    /// `*`, `/`.
+    /// `*`, and the left operand of `/`.
     MulDiv,
+    /// The right operand of `/`: flips the sign in [`Pending::Product`] (#3262).
+    DivRight,
     Exp,
     /// `inv_logit`, `expit`.
     Logit,
@@ -3599,6 +3710,12 @@ pub enum PathOp {
 /// the root is [`LeafReach::Root`], which the caller resolves by use. An inline `if`
 /// is transparent; a leaf in a condition or a gather index is not a scale
 /// position and is not counted.
+///
+/// The fold also carries η's sign (#3262): unary minus and the right operand of
+/// `-` flip it in `Sum`, the right operand of `/` flips it in `Product`. Every
+/// other place those operators can sit is already `Custom`, except unary minus
+/// in `Product`, which negates the η-free factor and leaves η's sign alone. So
+/// the sign is that of `∂P/∂η` (`Sum`) or `∂ log|P|/∂η` (`Product`).
 pub fn leaf_scales(
     expr: &Expression, is_leaf: &dyn Fn(&Expression) -> bool, start: Pending,
 ) -> Vec<LeafReach> {
@@ -3606,18 +3723,19 @@ pub fn leaf_scales(
 
     /// `path` is root first, so it is folded in reverse.
     fn fold(path: &[PathOp], start: Pending) -> LeafReach {
-        let mut state = start;
+        let (mut state, mut sign) = (start, 1);
         for op in path.iter().rev() {
-            state = match (state, op) {
-                (Pending::Sum, PathOp::AddSub) => Pending::Sum,
-                (Pending::Sum, PathOp::Exp) => Pending::Product,
-                (Pending::Sum, PathOp::Logit) => return LeafReach::At(EtaParamType::Logit),
-                (Pending::Product, PathOp::MulDiv) => Pending::Product,
-                (state, PathOp::Neg) => state,
-                _ => return LeafReach::At(EtaParamType::Custom),
+            (state, sign) = match (state, op) {
+                (Pending::Sum, PathOp::AddSub) => (Pending::Sum, sign),
+                (Pending::Sum, PathOp::SubRight | PathOp::Neg) => (Pending::Sum, -sign),
+                (Pending::Sum, PathOp::Exp) => (Pending::Product, sign),
+                (Pending::Sum, PathOp::Logit) => return LeafReach::At(EtaParamType::Logit, sign),
+                (Pending::Product, PathOp::MulDiv | PathOp::Neg) => (Pending::Product, sign),
+                (Pending::Product, PathOp::DivRight) => (Pending::Product, -sign),
+                _ => return LeafReach::At(EtaParamType::Custom, sign),
             };
         }
-        LeafReach::Root(state)
+        LeafReach::Root(state, sign)
     }
 
     fn walk(
@@ -3628,18 +3746,26 @@ pub fn leaf_scales(
             out.push(fold(path, start));
             return;
         }
-        let (op, args): (PathOp, [Option<&Expression>; 2]) = match e {
+        // Each operand with the op it sits under: the two sides of `-` and `/`
+        // differ in sign (#3262).
+        let args: [Option<(&Expression, PathOp)>; 2] = match e {
             Expression::BinOp(l, BinOp::Sub, r) if is_literal_zero(l) => {
-                (PathOp::Neg, [Some(r), None])
+                [Some((r, PathOp::Neg)), None]
             }
-            Expression::BinOp(l, BinOp::Add | BinOp::Sub, r) => {
-                (PathOp::AddSub, [Some(l), Some(r)])
+            Expression::BinOp(l, BinOp::Add, r) => {
+                [Some((l, PathOp::AddSub)), Some((r, PathOp::AddSub))]
             }
-            Expression::BinOp(l, BinOp::Mul | BinOp::Div, r) => {
-                (PathOp::MulDiv, [Some(l), Some(r)])
+            Expression::BinOp(l, BinOp::Sub, r) => {
+                [Some((l, PathOp::AddSub)), Some((r, PathOp::SubRight))]
+            }
+            Expression::BinOp(l, BinOp::Mul, r) => {
+                [Some((l, PathOp::MulDiv)), Some((r, PathOp::MulDiv))]
+            }
+            Expression::BinOp(l, BinOp::Div, r) => {
+                [Some((l, PathOp::MulDiv)), Some((r, PathOp::DivRight))]
             }
             Expression::BinOp(l, _, r) | Expression::Power(l, r) => {
-                (PathOp::Other, [Some(l), Some(r)])
+                [Some((l, PathOp::Other)), Some((r, PathOp::Other))]
             }
             Expression::UnaryFn(name, a) => {
                 let op = match name.as_str() {
@@ -3647,7 +3773,7 @@ pub fn leaf_scales(
                     "inv_logit" | "expit" => PathOp::Logit,
                     _ => PathOp::Other,
                 };
-                (op, [Some(a), None])
+                [Some((a, op)), None]
             }
             // Transparent, like a statement-level `if`: each value branch keeps
             // the path above it, and a leaf read only in the condition is not
@@ -3659,11 +3785,11 @@ pub fn leaf_scales(
             }
             _ => return,
         };
-        path.push(op);
-        for a in args.into_iter().flatten() {
+        for (a, op) in args.into_iter().flatten() {
+            path.push(op);
             walk(a, is_leaf, start, path, out);
+            path.pop();
         }
-        path.pop();
     }
     let mut out = Vec::new();
     walk(expr, is_leaf, start, &mut Vec::new(), &mut out);
@@ -3918,10 +4044,16 @@ pub fn parse_model_file(path: &Path) -> Result<CompiledModel, String> {
 }
 
 /// Parse a full model file including simulation spec, initial values, and fit options.
+///
+/// The read and its failures name the path,
+/// so the file is named on this path too (#3227): an unreadable file fails with
+/// `cannot read the model file {path}: {e}.`, one that does not parse with
+/// `error parsing the model file {path}: {e}`.
 pub fn parse_full_model_file(path: &Path) -> Result<ParsedModel, String> {
-    let content =
-        std::fs::read_to_string(path).map_err(|e| format!("Failed to read model file: {}", e))?;
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read the model file {}: {e}.", path.display()))?;
     parse_full_model_source(&content, path)
+        .map_err(|e| format!("error parsing the model file {}: {e}", path.display()))
 }
 
 /// [`parse_full_model_file`] on text already read from `path`: relative paths
@@ -4092,7 +4224,9 @@ pub fn parse_full_model_with(
     let mut extracted = extract_blocks(content)?;
     // A deprecated block (`[initial_values]`) is a warning, not an error (#2913):
     // taken out here so it seeds `parse_warnings` when the model is built.
-    let deprecated_block_warnings = std::mem::take(&mut extracted.warnings);
+    let mut deprecated_block_warnings = std::mem::take(&mut extracted.warnings);
+    // `omega NAME ~ 0 FIX` placeholders are held at 0 and taken out of the model (#3150).
+    deprecated_block_warnings.extend(apply_zero_fix_etas(&mut extracted, level_bindings));
     // `ode_template NAME(...)` desugaring (#322 Phase 0b): if [structural_model]
     // uses `ode_template`, rewrite it (and the [odes]/[scaling] blocks) into the
     // hand-written `ode(...)` form *before* anything else looks at the blocks, so
@@ -4122,7 +4256,12 @@ pub fn parse_full_model_with(
     // everything below — including the absorption twin reconstructed on the next
     // line, which re-emits these very blocks — sees a plain classical model. A
     // twin built from un-desugared text would silently carry no covariate effect.
-    let covariate_model = apply_covariate_model_block(&mut extracted, bindings)?;
+    let covariate_model =
+        apply_covariate_model_block(&mut extracted, bindings, &mut deprecated_block_warnings)?;
+    // `[eta_shape]` desugaring (#1716), after `[covariate_model]` so the lines it
+    // generated are rewritten too, and before the absorption twin re-emits the
+    // blocks: everything below sees inline `boxcox(ETA, SHAPE)` calls.
+    apply_eta_shape_block(&mut extracted, bindings)?;
     let absorption_ode_equivalent_src: Option<String> =
         absorption_ode_equivalent_source(&extracted);
     // Keep the historical `blocks` binding for unnamed blocks so the rest of
@@ -4657,8 +4796,8 @@ pub fn parse_full_model_with(
         .map_err(|e| retarget_scaling_diag(is_algebraic, e))?,
         None => Vec::new(),
     };
-    // #486 — the `__ferx_ro_` (Form-C readout) and `__ferx_pktime_` (direct `pk(...=TIME)`
-    // mapping) prefixes are reserved for synthetic individual parameters. Reject a
+    // #486 — the `__ferx_ro_` (Form-C readout), `__ferx_pktime_` (direct `pk(...=TIME)`
+    // mapping) and `__ferx_rlag_` (route lag, #2873) prefixes are reserved for synthetic individual parameters. Reject a
     // user/generated parameter that carries either rather than silently misclassifying it
     // as internal (it would vanish from EBE/sdtab output and be rejected as an unknown
     // output column by `is_synthetic_readout_param`). This runs before either desugaring
@@ -4672,6 +4811,8 @@ pub fn parse_full_model_with(
     {
         let (prefix, reserved_for) = if bad.starts_with(PKTIME_SYNTH_PREFIX) {
             (PKTIME_SYNTH_PREFIX, "internal `pk(...=TIME)` mapping parameters")
+        } else if bad.starts_with(ROUTE_LAG_SYNTH_PREFIX) {
+            (ROUTE_LAG_SYNTH_PREFIX, "internal route-lag parameters")
         } else {
             (READOUT_SYNTH_PREFIX, "internal Form-C readout parameters")
         };
@@ -4685,6 +4826,16 @@ pub fn parse_full_model_with(
     // took no slot) must not start failing the fixed PK-slot layout now. If
     // the synthetics would overflow, keep the readout on the FD fallback (its prior
     // behaviour) instead of erroring, and note it.
+    // #2873: a route lag whose variable its own `d/dt` line also reads elsewhere gets a
+    // dedicated slot, so an `ADDL`-implied dose copies only the lag from its parent row.
+    // It takes its slot before the readout synthetics below, which fall back to FD when
+    // none is left; a shared lag without a slot would be a wrong answer, so it is refused.
+    let odes_block = match blocks.get("odes") {
+        Some(lines) if is_ode => {
+            Some(desugar_shared_route_lags(lines, &mut indiv_var_names, &mut indiv_stmts)?)
+        }
+        other => other.cloned(),
+    };
     if uses_ode_param_layout {
         if !readout_synth_params.is_empty() {
             let free = ode_free_slot_count(&indiv_var_names);
@@ -4730,22 +4881,14 @@ pub fn parse_full_model_with(
     let mut chz_state_map: std::collections::HashMap<usize, usize> =
         std::collections::HashMap::new();
 
-    let (
-        pk_model,
-        mut pk_param_map,
-        mut ode_spec,
-        diffusion_theta_names,
-        diffusion_theta_inits,
-        diffusion_theta_fixed,
-        diffusion_state_indices,
-    ) = if is_ode {
+    let (pk_model, mut pk_param_map, mut ode_spec, diffusion_decls) = if is_ode {
         #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
         let (mut state_names, obs_cmt_name) = parse_ode_structural(struct_lines)?;
         // Owned copy of the [odes] derivative lines so joint PK-TTE can append a
         // cumulative-hazard accumulator without mutating the shared block map.
         #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
         let mut ode_lines: Vec<String> =
-            blocks.get("odes").ok_or("ODE model requires [odes] block")?.clone();
+            odes_block.clone().ok_or("ODE model requires [odes] block")?;
         // State slots of the hazard accumulators appended just below — empty for
         // every model without an `[event_model]`, and in a build without the
         // `survival` feature. `build_ode_spec` needs them by slot (#1166).
@@ -4787,43 +4930,28 @@ pub fn parse_full_model_with(
             &chz_state_slots,
         )?;
 
-        // Parse optional [diffusion] block
-        let (diff_var, diff_names, diff_fixed, diff_state_idx) =
-            if let Some(diff_lines) = blocks.get("diffusion") {
-                let (variances, names, fixed) = parse_diffusion_block(diff_lines, &state_names)?;
-                // Collect indices of states that actually have diffusion
-                let state_idx: Vec<usize> =
-                    names.iter().enumerate().filter_map(|(i, n)| n.as_ref().map(|_| i)).collect();
-                (variances, names, fixed, state_idx)
-            } else {
-                (
-                    vec![0.0; state_names.len()],
-                    vec![None; state_names.len()],
-                    vec![false; state_names.len()],
-                    Vec::new(),
-                )
-            };
+        // Parse optional [diffusion] block: one `DIFF_<STATE>` theta per declared state.
+        let diffusion_decls: Vec<(usize, String, DiffusionDecl)> = match blocks.get("diffusion") {
+            Some(diff_lines) => parse_diffusion_block(diff_lines, &state_names)?
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, d)| {
+                    d.map(|d| (i, format!("DIFF_{}", state_names[i].to_uppercase()), d))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
 
-        // Store initial diffusion variances in the ODE spec (non-zero states only)
-        if !diff_state_idx.is_empty() {
-            ode_spec.diffusion_var = diff_var.clone();
+        // Store initial diffusion variances in the ODE spec (declared states only)
+        if !diffusion_decls.is_empty() {
+            let mut diff_var = vec![0.0; state_names.len()];
+            for (i, _, d) in &diffusion_decls {
+                diff_var[*i] = d.init;
+            }
+            ode_spec.diffusion_var = diff_var;
         }
-
-        // Collect diffusion parameters that will become thetas (non-zero, non-fixed)
-        let diff_theta_names: Vec<String> = diff_names.iter().filter_map(|n| n.clone()).collect();
-        let diff_theta_inits: Vec<f64> = diff_state_idx.iter().map(|&i| diff_var[i]).collect();
-        let diff_theta_fixed_vec: Vec<bool> =
-            diff_state_idx.iter().map(|&i| diff_fixed[i]).collect();
         // PK model not used for ODE, but we need a placeholder + empty param map
-        (
-            PkModel::OneCptOral,
-            HashMap::new(),
-            Some(ode_spec),
-            diff_theta_names,
-            diff_theta_inits,
-            diff_theta_fixed_vec,
-            diff_state_idx,
-        )
+        (PkModel::OneCptOral, HashMap::new(), Some(ode_spec), diffusion_decls)
     } else {
         // [diffusion] outside an ODE model is an error
         if blocks.contains_key("diffusion") {
@@ -4844,7 +4972,7 @@ pub fn parse_full_model_with(
         } else {
             parse_structural_model(struct_lines)?
         };
-        (pk_model, pk_param_map, None, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        (pk_model, pk_param_map, None, Vec::new())
     };
 
     // #486 — desugar a direct `pk(...=TIME)` structural mapping into a synthetic
@@ -5110,27 +5238,26 @@ pub fn parse_full_model_with(
     // `__ferx_ro_*` variables (#486/#1636), which would hide the block.
     // #1065: per θ block, the one plain column every read indexes it by.
     let mut read_index: Vec<(String, Option<String>)> = Vec::new();
+    let readout = match blocks.get("scaling") {
+        Some(lines) => readout_y_exprs(lines, &theta_names, &eta_names, &indiv_var_names)
+            .map_err(|e| retarget_scaling_diag(is_algebraic, e))?,
+        None => Vec::new(),
+    };
+    // #1649/#1650: the per-η couplings also follow the random effects into the
+    // states, which the share above does not.
+    let state_lines: Vec<&String> =
+        ["odes", "initial_conditions"].iter().filter_map(|b| blocks.get(*b)).flatten().collect();
+    let states = StateInputs::new(
+        &state_lines,
+        is_algebraic,
+        ode_spec.as_ref().map(|s| s.state_names.as_slice()),
+        pk_model,
+        &pk_param_map,
+        &indiv_var_names,
+    );
+    // #3210: turns the inner stall escape on by default.
+    let prediction_has_kink = prediction_has_kink(&indiv_stmts, &readout, &states);
     if !level_block_decls.is_empty() || vector_theta_decls.iter().any(|d| d.profiled) {
-        let readout = match blocks.get("scaling") {
-            Some(lines) => readout_y_exprs(lines, &theta_names, &eta_names, &indiv_var_names)
-                .map_err(|e| retarget_scaling_diag(is_algebraic, e))?,
-            None => Vec::new(),
-        };
-        // #1649/#1650: the per-η couplings also follow the random effects into the
-        // states, which the share above does not.
-        let state_lines: Vec<&String> = ["odes", "initial_conditions"]
-            .iter()
-            .filter_map(|b| blocks.get(*b))
-            .flatten()
-            .collect();
-        let states = StateInputs::new(
-            &state_lines,
-            is_algebraic,
-            ode_spec.as_ref().map(|s| s.state_names.as_slice()),
-            pk_model,
-            &pk_param_map,
-            &indiv_var_names,
-        );
         let mut readout_with_states = states.readout(&readout, blocks.contains_key("scaling"));
         // #2562: a `[binary_model]` predictor is a prediction too. It reads no state,
         // so it joins both readout lists as written.
@@ -5250,6 +5377,14 @@ pub fn parse_full_model_with(
         }
     }
 
+    // What every reading block but the error model reads (#3349): right-hand sides
+    // only, so a declaration (`theta W(...)`) or a key being written is not a read.
+    let mut read_outside_error_model = HashSet::new();
+    for (ty, _, lines) in every_block_body(&extracted) {
+        if ty != "error_model" && !NON_READING_BLOCKS.contains(&ty) {
+            collect_read_identifiers(ty, &reading_lines(ty, lines), &mut read_outside_error_model);
+        }
+    }
     let (pk_param_fn, referenced_covariates, mut indiv_param_partials, indiv_param_program) =
         build_pk_param_fn(
             indiv_stmts.clone(),
@@ -5258,6 +5393,7 @@ pub fn parse_full_model_with(
             &ode_slot_map,
             &analytical_modeled_slots,
             &readout_extra_slots,
+            &read_outside_error_model,
             thetas.len(),
             n_eta_extended_for_partials,
             #[cfg(feature = "nn")]
@@ -5348,16 +5484,16 @@ pub fn parse_full_model_with(
     }
 
     let diff_theta_start = theta_values.len(); // index of first diffusion theta
-    for (i, &init) in diffusion_theta_inits.iter().enumerate() {
-        let is_fixed = diffusion_theta_fixed[i];
+    for (_, name, d) in &diffusion_decls {
         // Only clamp estimated params — a fixed 0.0 diffusion should stay 0.0
-        let clamped = if is_fixed { init } else { init.max(1e-10) };
+        let clamped = if d.fixed { d.init } else { d.init.max(1e-10) };
         theta_values.push(clamped);
-        theta_names.push(diffusion_theta_names[i].clone());
-        theta_lower.push(0.0);
-        theta_upper.push(f64::INFINITY);
-        theta_fixed.push(is_fixed);
+        theta_names.push(name.clone());
+        theta_lower.push(d.lower);
+        theta_upper.push(d.upper);
+        theta_fixed.push(d.fixed);
     }
+    let diffusion_state_indices: Vec<usize> = diffusion_decls.iter().map(|(i, _, _)| *i).collect();
     // set here after diffusion thetas are appended above
     n_theta = theta_names.len();
     // BSV omega is built from the BSV-only eta names (no kappas). An empty eta list
@@ -5389,11 +5525,15 @@ pub fn parse_full_model_with(
     // validate the magnitude expressions).
     let single_error_args: Option<(ErrorModel, Vec<String>, Option<String>)> =
         match &parsed_error_model {
-            ParsedErrorModel::Single(em, args, exponent) => {
+            ParsedErrorModel::Single(em, args, exponent, _) => {
                 Some((*em, args.clone(), exponent.clone()))
             }
             ParsedErrorModel::PerCmt(_) | ParsedErrorModel::Selected { .. } => None,
         };
+    let error_weight: Option<String> = match &parsed_error_model {
+        ParsedErrorModel::Single(.., w) => w.clone(),
+        _ => None,
+    };
     let endpoint_error_args = endpoint_magnitude_args(&parsed_error_model);
     // Covariates the #658 error selector references become required data columns
     // (validated as E_MISSING_COVARIATE at fit setup). Capture before
@@ -5680,6 +5820,11 @@ pub fn parse_full_model_with(
     // Uses BSV-only eta names (no kappas).
     let (mut eta_param_info, theta_transform) =
         classify_indiv_params(&indiv_stmts, &theta_names, &eta_names_bsv, &param_consumers);
+    let (random_effect_signs, slot_parameters) = classify_random_effect_signs(
+        &indiv_stmts,
+        eta_names_bsv.len() + kappa_names.len(),
+        &param_consumers,
+    );
     withdraw_multiplied_scales(
         &indiv_param_partials,
         &indiv_stmts,
@@ -5694,6 +5839,22 @@ pub fn parse_full_model_with(
     // the statements rather than read off the labels above (#1669 review).
     indiv_param_partials.mu_ref_owners = mu_ref_owners;
     indiv_param_partials.mu_fold = mu_fold;
+    // A walk parameter that is neither evaluated nor read by a consuming block is
+    // dead code (an `if`-assigned name nothing reads, with or without an `else`):
+    // it moves nothing, so its factor is not measured (#3274 review r5). The η
+    // sign still sees it, so a dead `-η` there reads as both signs, a loud
+    // fallback (review r6).
+    indiv_param_partials.slot_parameters = slot_parameters
+        .into_iter()
+        .map(|names| {
+            names
+                .into_iter()
+                .filter(|n| {
+                    indiv_var_names.contains(n) || param_consumers.contains(&n.to_ascii_uppercase())
+                })
+                .collect()
+        })
+        .collect();
     indiv_param_partials.lognormal_eta_chain = Some(lognormal_eta_chain_exact(
         &indiv_stmts,
         &indiv_var_names,
@@ -5857,8 +6018,10 @@ pub fn parse_full_model_with(
         gradient_method: GradientMethod::default(),
         parse_warnings: deprecated_block_warnings, // more pushed below
         has_conditional_eta_params: false,
+        prediction_has_kink,
         eta_param_info,
         kappa_param_types,
+        random_effect_signs,
         theta_transform,
         theta_eta_linked,
         scaling: ScalingSpec::None,
@@ -6037,7 +6200,9 @@ pub fn parse_full_model_with(
                 }
                 _ => None,
             })
-            .filter(|(_, expr)| detect_mixture_pattern(expr, mix.n_classes).is_none())
+            .filter(|(_, expr)| {
+                detect_mixture_pattern(expr, mix.n_classes, model.eta_names.len()).is_none()
+            })
             .map(|(name, _)| name.clone())
             .collect();
         if !unmatched.is_empty() {
@@ -6722,12 +6887,8 @@ pub fn parse_full_model_with(
         // For analytical models, use analytical_compartment_names() so that
         // named references like `central`, `depot`, `peripheral` in [derived]
         // also set uses_compartments=true and trigger W_DERIVED_CMT_* warnings.
-        let ode_state_names: Vec<String> = model
-            .ode_spec
-            .as_ref()
-            .map(|s| s.state_names.clone())
-            .unwrap_or_else(|| model.analytical_compartment_names().to_vec());
-        let (derived_exprs, derived_reads) = parse_derived_block(
+        let ode_state_names: Vec<String> = model.derived_state_names().to_vec();
+        let (derived_exprs, derived_reads, derived_data_names) = parse_derived_block(
             derived_lines,
             &model.theta_names.clone(),
             &model.eta_names.clone(),
@@ -6737,7 +6898,9 @@ pub fn parse_full_model_with(
             &mut derived_warnings,
         )?;
         model.derived_exprs = derived_exprs;
+        check_derived_cmts(&model)?;
         model.indiv_param_partials.derived_reads = derived_reads;
+        model.indiv_param_partials.derived_data_names = derived_data_names;
         model.parse_warnings.extend(derived_warnings);
     }
 
@@ -6773,6 +6936,9 @@ pub fn parse_full_model_with(
             &ruv_eta_names,
             &covariate_decls,
             &indiv_stmts,
+            error_weight.as_deref(),
+            ltbs_flags.log_transform,
+            &prediction_side_names(&blocks),
         )?;
         model.ruv_magnitude = rm;
         // A covariate that appears *only* in a magnitude / `weight =` expression
@@ -7308,6 +7474,7 @@ pub fn parse_full_model_with(
         levels: bindings.levels.clone(),
         covariate_stats: bindings.covariate_stats.clone(),
     };
+    model.indiv_param_partials.data_renames = data_column_map.clone();
 
     Ok(ParsedModel {
         model,
@@ -7334,7 +7501,20 @@ pub fn parse_full_model_with(
 /// they cannot drift apart.
 pub const MAX_CMT_INDEX: usize = 255;
 
-/// Built-in sdtab column names that `derived` names must not clash with.
+/// The index `i` of a `[derived]` name that is exactly what `compartments[i]` lowers
+/// to (`__cmt_{i}`, `i ≤ MAX_CMT_INDEX`): the keys `build_derived_vars` seeds. Any
+/// other name, `__cmt_03`, `__cmt_300` or `__cmt_x` typed by hand included, is `None`
+/// and so an ordinary read, refused when nothing resolves it (#3462). The round trip
+/// is the canonical-digits check: it rejects a leading zero (and the `+` that
+/// `usize::from_str` accepts); an empty or non-digit suffix and an overflow fail
+/// `parse`.
+pub fn derived_cmt_index(read: &str) -> Option<usize> {
+    let digits = read.strip_prefix("__cmt_")?;
+    let i: usize = digits.parse().ok()?;
+    (i <= MAX_CMT_INDEX && i.to_string() == digits).then_some(i)
+}
+
+/// Built-in sdtab column names that `[derived]` names must not clash with.
 pub const DERIVED_BUILTIN_NAMES: &[&str] = &[
     "ID", "TIME", "DV", "PRED", "IPRED", "CWRES", "IWRES", "NPDE", "NPD", "EPRED", "PWRES",
     "EWRES", "EBE_OFV", "N_OBS", "TAFD", "TAD", "CENS", "OCC", "CMT",
@@ -7342,6 +7522,13 @@ pub const DERIVED_BUILTIN_NAMES: &[&str] = &[
     // would write two `MIXNUM` headers, the derived values hidden behind the class.
     "MIXNUM", "MIXEST",
 ];
+
+/// The built-in variables a `[derived]` expression reads, each bound in
+/// `build_derived_vars` under this (UPPER) spelling and its lower-case one. Names
+/// that resolve to `Variable` (not Theta/Eta) at parse time; looked up in the vars
+/// map at closure-call time.
+pub const DERIVED_BUILTIN_VARS: &[&str] =
+    &["IPRED", "PRED", "DV", "TIME", "TAFD", "TAD", "CMT", "MACHEPS"];
 
 /// Split a token slice at top-level commas (depth 0 inside parentheses).
 pub fn split_top_level_commas(tokens: &[Token]) -> Vec<&[Token]> {
@@ -7454,11 +7641,12 @@ pub fn parse_derived_cond(
 /// looked up in `build_derived_vars`' map at evaluation time, where a covariate
 /// overrides an individual parameter or compartment of the same name, so it is a
 /// read of the data column it names whenever one exists (#2599). `compartments[i]`
-/// (`__cmt_i`) never names a column; the built-ins and prior derived columns, which
-/// shadow a covariate, are dropped by the caller.
+/// (`__cmt_i`, see `derived_cmt_index`) never names a column; a hand-written
+/// `__cmt_` name it would not emit is a read like any other (#3462). The built-ins
+/// and prior derived columns, which shadow a covariate, are dropped by the caller.
 pub fn note_derived_reads(e: &Expression, reads: &mut Vec<String>) {
     if let Expression::Variable(name) | Expression::Covariate(name) = e {
-        if !name.starts_with("__cmt_") && !reads.contains(name) {
+        if derived_cmt_index(name).is_none() && !reads.contains(name) {
             reads.push(name.clone());
         }
     }
@@ -7501,7 +7689,7 @@ pub fn build_derived_filter_fn(cond: Condition) -> DerivedFilterFn {
 /// regardless of the dataset header's case. (A header such as `WT` has an
 /// uppercase form identical to itself, so the lowercase alias is what makes a
 /// lowercase `wt` reference resolve.)
-/// Built-in time variables (TIME, TAFD, TAD, IPRED, PRED, DV) are inserted in
+/// Built-in variables (TIME, TAFD, TAD, CMT, IPRED, PRED, DV) are inserted in
 /// both uppercase and lowercase for the same reason.
 /// Whether a `[derived]` read of `read` resolves to the value stored under `key`
 /// (a data column, individual parameter, compartment or earlier `[derived]`
@@ -7579,6 +7767,7 @@ pub fn build_derived_vars(ctx: &DerivedContext<'_>) -> HashMap<String, f64> {
         ("TIME", ctx.time),
         ("TAFD", ctx.tafd),
         ("TAD", ctx.tad),
+        ("CMT", ctx.cmt),
         ("MACHEPS", f64::EPSILON),
     ] {
         vars.insert(name.to_string(), val);
@@ -7616,7 +7805,8 @@ pub fn cond_refs_dv(cond: &Condition) -> bool {
 pub fn expr_refs_compartments(expr: &Expression, ode_state_names: &[String]) -> bool {
     match expr {
         Expression::Variable(s) => {
-            s.starts_with("__cmt_") || ode_state_names.iter().any(|n| n.eq_ignore_ascii_case(s))
+            derived_cmt_index(s).is_some()
+                || ode_state_names.iter().any(|n| n.eq_ignore_ascii_case(s))
         }
         Expression::BinOp(l, _, r) => {
             expr_refs_compartments(l, ode_state_names) || expr_refs_compartments(r, ode_state_names)
@@ -7648,10 +7838,352 @@ pub fn cond_refs_compartments(cond: &Condition, ode_state_names: &[String]) -> b
     }
 }
 
+/// The keyword arguments `integral()` and the `max`/`min`/`tmax` aggregates share (#3423):
+/// a window (`from=`/`to=`, or `window=` with `anchor=`), a model-grid `step=`, the compartment
+/// `cmt = N` (#3443), and — for `integral()` only (`allow_obs`) — `obs = true`.
+struct WindowStepArgs {
+    window: Option<IntegralWindow>,
+    /// `from=` given without `to=`: the missing-argument error names `to=`.
+    from_only: bool,
+    step: Option<f64>,
+    obs: bool,
+    cmt: Option<usize>,
+}
+
+fn parse_window_step_args(
+    fname: &str, args: &[&[Token]], allow_obs: bool,
+) -> Result<WindowStepArgs, String> {
+    let mut from_val: Option<f64> = None;
+    let mut to_val: Option<f64> = None;
+    let mut window_val: Option<f64> = None;
+    let mut anchor_val: f64 = 0.0;
+    let mut step_val: Option<f64> = None;
+    let mut obs = false;
+    let mut cmt: Option<usize> = None;
+    for arg in args {
+        if let [Token::Ident(k), Token::Eq, Token::Ident(b)] = arg {
+            if allow_obs && k.eq_ignore_ascii_case("obs") {
+                obs = match b.to_lowercase().as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(format!(
+                            "[derived] {fname}(): `obs=` takes `true` or `false`, got `{b}`"
+                        ))
+                    }
+                };
+                continue;
+            }
+        }
+        let (k, v) =
+            parse_keyword_float_arg(arg).map_err(|e| format!("[derived] {fname}(): {e}"))?;
+        match k.to_lowercase().as_str() {
+            "from" => from_val = Some(v),
+            "to" => to_val = Some(v),
+            "window" => {
+                if v <= 0.0 {
+                    return Err(format!(
+                        "[derived] {fname}(): `window=` must be positive, got {v}"
+                    ));
+                }
+                window_val = Some(v);
+            }
+            "anchor" => anchor_val = v,
+            "step" => {
+                if v <= 0.0 {
+                    return Err(format!("[derived] {fname}(): `step=` must be positive, got {v}"));
+                }
+                step_val = Some(v);
+            }
+            "cmt" => {
+                if v < 1.0 || v.fract() != 0.0 || v > u32::MAX as f64 {
+                    return Err(format!(
+                        "[derived] {fname}(): `cmt=` takes a compartment number (a positive \
+                         integer, as in the data's CMT column), got {v}"
+                    ));
+                }
+                cmt = Some(v as usize);
+            }
+            other => {
+                return Err(format!("[derived] {fname}(): unknown keyword argument `{other}`"))
+            }
+        }
+    }
+    let window = if let Some(w) = window_val {
+        if from_val.is_some() || to_val.is_some() {
+            return Err(format!(
+                "[derived] {fname}(): cannot specify both `window=` and `from=`/`to=`"
+            ));
+        }
+        Some(IntegralWindow::Periodic { period: w, anchor: anchor_val })
+    } else {
+        match (from_val, to_val) {
+            (Some(f), Some(t)) => Some(IntegralWindow::Explicit { from: f, to: t }),
+            (None, None) => None,
+            (Some(_), None) => {
+                return Ok(WindowStepArgs {
+                    window: None,
+                    from_only: true,
+                    step: step_val,
+                    obs,
+                    cmt,
+                })
+            }
+            (None, Some(_)) => {
+                return Err(format!("[derived] {fname}(): missing required argument `from=`"))
+            }
+        }
+    };
+    Ok(WindowStepArgs { window, from_only: false, step: step_val, obs, cmt })
+}
+
+/// The compartments a `[derived]` `cmt = N` (#3443) may name: the `y[CMT=N]` entries of a
+/// per-compartment readout, else the keys of per-compartment `[scaling]`, else the model's
+/// compartments (`1..=n`); under per-compartment `[scaling]`, only those with a scale. Per-CMT
+/// `[error_model]` keys do not change `IPRED`, so they are not consulted. `None` for a
+/// compartment-free model, where `cmt=` only selects rows.
+fn derived_cmt_choices(model: &CompiledModel) -> Option<Vec<usize>> {
+    if model.is_algebraic() {
+        return None;
+    }
+    let readout = match &model.ode_spec {
+        Some(ode) => Some(&ode.readout),
+        None => model.analytic_readout.as_ref().map(|r| &r.readout),
+    };
+    // Outside a per-CMT readout CMT is a label (one state slot, or one closed-form
+    // concentration), so per-CMT `[scaling]` keys may exceed the compartment count.
+    let mut choices: Vec<usize> = match (readout, &model.scaling) {
+        (Some(crate::ode::OdeReadout::PerCmt(map)), _) => map.keys().copied().collect(),
+        (_, ScalingSpec::PerCmt(map)) => map.keys().copied().collect(),
+        _ => {
+            let n = match &model.ode_spec {
+                Some(ode) => ode.state_names.len(),
+                None => model.analytical_compartment_names().len(),
+            };
+            (1..=n).collect()
+        }
+    };
+    if let ScalingSpec::PerCmt(map) = &model.scaling {
+        choices.retain(|c| map.contains_key(c));
+    }
+    choices.sort_unstable();
+    Some(choices)
+}
+
+/// Every `[derived]` `cmt = N` (#3443) names a compartment of the model ([`derived_cmt_choices`]).
+fn check_derived_cmts(model: &CompiledModel) -> Result<(), String> {
+    let Some(choices) = derived_cmt_choices(model) else {
+        return Ok(());
+    };
+    for spec in &model.derived_exprs {
+        let (DerivedKind::Aggregate { cmt: Some(n), .. }
+        | DerivedKind::Integral { cmt: Some(n), .. }
+        | DerivedKind::At { cmt: Some(n), .. }) = &spec.kind
+        else {
+            continue;
+        };
+        if !choices.contains(n) {
+            let list: Vec<String> = choices.iter().map(|c| c.to_string()).collect();
+            return Err(format!(
+                "[derived] `{}`: `cmt = {n}` names no compartment this model reads; it can read \
+                 CMT {}",
+                spec.name,
+                list.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Returns true if the expression subtree reads the model prediction (`IPRED` or `PRED`).
+fn expr_refs_prediction(expr: &Expression) -> bool {
+    let is_pred = |n: &str| n.eq_ignore_ascii_case("IPRED") || n.eq_ignore_ascii_case("PRED");
+    match expr {
+        Expression::Variable(name) => is_pred(name),
+        Expression::BinOp(l, _, r) => expr_refs_prediction(l) || expr_refs_prediction(r),
+        Expression::UnaryFn(_, arg) => expr_refs_prediction(arg),
+        Expression::ThetaGather { idx, .. } => expr_refs_prediction(idx),
+        Expression::Power(b, e) => expr_refs_prediction(b) || expr_refs_prediction(e),
+        Expression::Conditional(c, t, e) => {
+            cond_refs_prediction(c) || expr_refs_prediction(t) || expr_refs_prediction(e)
+        }
+        _ => false,
+    }
+}
+
+fn cond_refs_prediction(cond: &Condition) -> bool {
+    match cond {
+        Condition::Compare(l, _, r) => expr_refs_prediction(l) || expr_refs_prediction(r),
+        Condition::And(l, r) | Condition::Or(l, r) => {
+            cond_refs_prediction(l) || cond_refs_prediction(r)
+        }
+        Condition::Not(c) => cond_refs_prediction(c),
+        Condition::Present(e) => expr_refs_prediction(e),
+    }
+}
+
+/// The `[derived]` functions whose call is a whole column, never part of a larger expression
+/// (#3423): the aggregates `max`/`min`/`tmax`/`integral` and `at()`.
+const DERIVED_WHOLE_RHS_FUNCTIONS: &[&str] = &["max", "min", "tmax", "integral", "at"];
+
+/// `min(a, b)` / `max(a, b)` given these arguments is the numeric two-argument function (#1030),
+/// not the aggregate `min(<value>, <row filter>)`: two arguments, the second neither a
+/// comparison (a row filter) nor a keyword argument (`step=`, …).
+fn is_numeric_min_max(args: &[&[Token]]) -> bool {
+    args.len() == 2 && !tokens_contain_comparison(args[1]) && !is_keyword_arg_tokens(args[1])
+}
+
+/// The one message for a `[derived]` aggregate or `at()` that is not the whole right-hand side,
+/// whether something follows it or it sits inside a larger expression (#3423).
+fn derived_not_whole_rhs(name: &str, f: &str) -> String {
+    format!(
+        "[derived] `{name}`: `{f}(…)` is an aggregate over the subject's rows and must be the \
+         whole right-hand side; compute it in its own column and reference it (e.g. `CMAX = \
+         max(IPRED, step=0.1)`, then `X = 2 * CMAX`)."
+    )
+}
+
+/// The index of the `)` closing the `(` at `tokens[open]`.
+fn matching_token_paren(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, tok) in tokens.iter().enumerate().skip(open) {
+        match tok {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The first aggregate or `at()` call ([`DERIVED_WHOLE_RHS_FUNCTIONS`]) anywhere in a
+/// `[derived]` right-hand side but its first token, skipping a `min`/`max` call without the
+/// aggregate's shape (the numeric function, #1030). Such a call is nested in a larger expression, which
+/// the shared expression parser would misreport (#3423).
+fn nested_whole_rhs_function(tokens: &[Token]) -> Option<String> {
+    (1..tokens.len()).find_map(|i| {
+        let Token::Ident(f) = &tokens[i] else { return None };
+        let f = f.to_lowercase();
+        if !DERIVED_WHOLE_RHS_FUNCTIONS.contains(&f.as_str())
+            || tokens.get(i + 1) != Some(&Token::LParen)
+        {
+            return None;
+        }
+        if matches!(f.as_str(), "max" | "min") {
+            // Only the aggregate's shape is flagged: at most one argument (`max()` included, so
+            // `args[1..]` is never reached on an empty list), or a row filter or keyword after
+            // the first. Any other argument count is the numeric function's, and the
+            // shared parser's "exactly two arguments" is the right message for it.
+            let close = matching_token_paren(tokens, i + 1)?;
+            let args = split_top_level_commas(&tokens[i + 2..close]);
+            let aggregate = args.len() <= 1
+                || args[1..]
+                    .iter()
+                    .any(|a| tokens_contain_comparison(a) || is_keyword_arg_tokens(a));
+            if !aggregate {
+                return None;
+            }
+        }
+        Some(f)
+    })
+}
+
+/// A keyword value of `at()`: a number, optionally negated.
+fn at_keyword_value(name: &str, key: &str, value: &[Token]) -> Result<f64, String> {
+    let v = match value {
+        [Token::Number(v)] => *v,
+        [Token::Minus, Token::Number(v)] => -*v,
+        _ => {
+            let shown: Vec<String> = value
+                .iter()
+                .map(|t| match t {
+                    Token::Number(v) => v.to_string(),
+                    Token::Ident(s) => s.clone(),
+                    Token::Minus => "-".into(),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            return Err(format!(
+                "[derived] `{name}`: `at()`: `{key}=` takes a number, got `{}`",
+                shown.join(" ")
+            ));
+        }
+    };
+    if !v.is_finite() {
+        return Err(format!("[derived] `{name}`: `at()`: `{key}=` must be finite, got {v}"));
+    }
+    Ok(v)
+}
+
+/// Parse the interior args of `at(...)` (#3423): one expression, then exactly one of `time=` /
+/// `tad=`, and an optional `cmt=`. Returns the kind, whether the expression reads `IPRED` or
+/// `PRED`, and whether it reads a compartment state.
+fn parse_at_kind(
+    name: &str, args: &[&[Token]], ctx: ParseCtx<'_>, reads: &mut Vec<String>,
+) -> Result<(DerivedKind, bool, bool), String> {
+    let Some((value_tokens, keywords)) = args.split_first() else {
+        return Err(format!("[derived] `{name}`: `at()` needs an expression"));
+    };
+    if value_tokens.is_empty() || is_keyword_arg_tokens(value_tokens) {
+        return Err(format!(
+            "[derived] `{name}`: `at()` takes an expression first, as in `at(IPRED, tad = 12)`"
+        ));
+    }
+    let mut target: Option<AtTarget> = None;
+    let mut cmt: Option<usize> = None;
+    let mut both = false;
+    for kw in keywords {
+        let [Token::Ident(k), Token::Eq, value @ ..] = kw else {
+            return Err(format!(
+                "[derived] `{name}`: `at()` takes one expression; the rest are keyword \
+                 arguments (`time=`, `tad=`, `cmt=`)"
+            ));
+        };
+        let key = k.to_lowercase();
+        match key.as_str() {
+            "time" | "tad" => {
+                let v = at_keyword_value(name, &key, value)?;
+                if key == "tad" && v < 0.0 {
+                    return Err(format!(
+                        "[derived] `{name}`: `at()`: `tad=` must be zero or positive, got {v}"
+                    ));
+                }
+                both |= target.is_some();
+                target = Some(if key == "time" { AtTarget::Time(v) } else { AtTarget::Tad(v) });
+            }
+            // The aggregates' `cmt=` rule and message.
+            "cmt" => cmt = parse_window_step_args("at", &[kw], false)?.cmt,
+            other => {
+                return Err(format!(
+                    "[derived] `{name}`: unknown keyword argument `{other}` for `at()`; it takes \
+                     `time`, `tad` and `cmt`"
+                ))
+            }
+        }
+    }
+    let (Some(target), false) = (target, both) else {
+        return Err(format!("[derived] `{name}`: `at()` needs exactly one of `time=` / `tad=`"));
+    };
+    let expr = parse_derived_expr(value_tokens, ctx, reads)?;
+    if expr_refs_dv(&expr) {
+        return Err(format!(
+            "[derived] `{name}`: `DV` exists only at the observations, so `at()` cannot read it"
+        ));
+    }
+    let reads_pred = expr_refs_prediction(&expr);
+    let uses = expr_refs_compartments(&expr, ctx.ode_state_names);
+    Ok((DerivedKind::At { value: build_derived_eval_fn(expr), target, cmt }, reads_pred, uses))
+}
+
 /// Parse the interior args of `integral(...)` into a `DerivedKind::Integral`.
 pub fn parse_integral_kind(
     args: &[&[Token]], ctx: ParseCtx<'_>, parse_warnings: &mut Vec<String>, reads: &mut Vec<String>,
-) -> Result<DerivedKind, String> {
+) -> Result<(DerivedKind, bool), String> {
     if args.is_empty() {
         return Err(
             "[derived] integral() requires at least one argument (the integrand expression)".into(),
@@ -7660,16 +8192,12 @@ pub fn parse_integral_kind(
 
     let integrand_expr = parse_derived_expr(args[0], ctx, reads)?;
     let data_based = expr_refs_dv(&integrand_expr);
+    let mut reads_pred = expr_refs_prediction(&integrand_expr);
     // Also checked against condition below — must be `mut` so we can OR in
     // the condition's compartment references before the struct is built.
     let mut uses_compartments = expr_refs_compartments(&integrand_expr, ctx.ode_state_names);
 
     let mut condition: Option<DerivedFilterFn> = None;
-    let mut from_val: Option<f64> = None;
-    let mut to_val: Option<f64> = None;
-    let mut window_val: Option<f64> = None;
-    let mut anchor_val: f64 = 0.0;
-    let mut step_val: Option<f64> = None;
 
     let mut i = 1;
     // Second positional arg is a condition if it contains comparison operators.
@@ -7684,53 +8212,31 @@ pub fn parse_integral_kind(
         if cond_refs_compartments(&cond, ctx.ode_state_names) {
             uses_compartments = true;
         }
+        reads_pred |= cond_refs_prediction(&cond);
         condition = Some(build_derived_filter_fn(cond));
         i += 1;
     }
 
     // Remaining args are keyword args.
-    while i < args.len() {
-        let (k, v) =
-            parse_keyword_float_arg(args[i]).map_err(|e| format!("[derived] integral(): {e}"))?;
-        match k.to_lowercase().as_str() {
-            "from" => from_val = Some(v),
-            "to" => to_val = Some(v),
-            "window" => {
-                if v <= 0.0 {
-                    return Err(format!(
-                        "[derived] integral(): `window=` must be positive, got {v}"
-                    ));
-                }
-                window_val = Some(v);
-            }
-            "anchor" => anchor_val = v,
-            "step" => {
-                if v <= 0.0 {
-                    return Err(format!("[derived] integral(): `step=` must be positive, got {v}"));
-                }
-                step_val = Some(v);
-            }
-            other => {
-                return Err(format!("[derived] integral(): unknown keyword argument `{other}`"))
-            }
+    let kw = parse_window_step_args("integral", &args[i..], true)?;
+    let step_val = kw.step;
+    let int_window = match kw.window {
+        Some(w) => w,
+        None if kw.from_only => {
+            return Err("[derived] integral(): missing required argument `to=`".into())
         }
-        i += 1;
+        None => return Err("[derived] integral(): missing required argument `from=`".into()),
+    };
+    if kw.obs && step_val.is_some() {
+        return Err("[derived] integral(): `obs = true` and `step=` cannot be combined — \
+                    `obs = true` integrates over the observation times, `step=` over a model \
+                    grid"
+            .into());
     }
 
-    let int_window = if let Some(w) = window_val {
-        if from_val.is_some() || to_val.is_some() {
-            return Err(
-                "[derived] integral(): cannot specify both `window=` and `from=`/`to=`".into()
-            );
-        }
-        IntegralWindow::Periodic { period: w, anchor: anchor_val }
-    } else {
-        let f = from_val.ok_or("[derived] integral(): missing required argument `from=`")?;
-        let t = to_val.ok_or("[derived] integral(): missing required argument `to=`")?;
-        IntegralWindow::Explicit { from: f, to: t }
-    };
-
-    let int_step = if data_based {
+    let int_step = if kw.obs {
+        IntegralStep::ObsTimes
+    } else if data_based {
         if step_val.is_some() {
             parse_warnings.push(
                 "[derived] integral(): `step=` is ignored for DV-based integrands \
@@ -7745,14 +8251,16 @@ pub fn parse_integral_kind(
         IntegralStep::Auto
     };
 
-    Ok(DerivedKind::Integral {
+    let kind = DerivedKind::Integral {
         integrand: build_derived_eval_fn(integrand_expr),
         condition,
         data_based,
         uses_compartments,
         window: int_window,
         step: int_step,
-    })
+        cmt: kw.cmt,
+    };
+    Ok((kind, reads_pred))
 }
 
 /// Parse a `[derived]` block into a sequence of `DerivedExprSpec`s.
@@ -7766,15 +8274,13 @@ pub fn parse_integral_kind(
 pub fn parse_derived_block(
     lines: &[String], theta_names: &[String], eta_names: &[String], indiv_param_names: &[String],
     covariate_names: &[String], ode_state_names: &[String], parse_warnings: &mut Vec<String>,
-) -> Result<(Vec<DerivedExprSpec>, Vec<String>), String> {
+) -> Result<DerivedBlock, String> {
     let mut specs: Vec<DerivedExprSpec> = Vec::new();
     // Every name the block reads from the data (#2599): see `derived_reads`.
     let mut block_reads: Vec<String> = Vec::new();
+    // `(column, name)` only the data can resolve (#3445): see `derived_data_names`.
+    let mut data_names: Vec<(String, String)> = Vec::new();
     let mut defined_derived: Vec<String> = Vec::new();
-
-    // Names that resolve to Variable (not Theta/Eta) at parse time; these are
-    // looked up in the vars HashMap at closure-call time.
-    const BUILTIN_SPECIALS: &[&str] = &["IPRED", "PRED", "DV", "TIME", "TAFD", "TAD", "MACHEPS"];
 
     for raw_line in lines {
         let line =
@@ -7824,7 +8330,7 @@ pub fn parse_derived_block(
         // indiv params, covariates, and context fields (IPRED, DV, etc.) are all
         // resolved via the vars HashMap at closure-call time.
         let mut defined_vars: Vec<String> = indiv_param_names.to_vec();
-        defined_vars.extend(BUILTIN_SPECIALS.iter().map(|s| s.to_string()));
+        defined_vars.extend(DERIVED_BUILTIN_VARS.iter().map(|s| s.to_string()));
         defined_vars.extend(covariate_names.iter().cloned());
         defined_vars.extend(defined_derived.iter().cloned());
 
@@ -7856,28 +8362,18 @@ pub fn parse_derived_block(
         // Propagated into `DerivedExprSpec::uses_compartments` so that the
         // post-fit warning logic can gate on "compartments actually requested"
         // rather than "any [derived] block exists".
+        let mut dense_prediction = false;
+        // An aggregate or `at()` inside a larger expression would reach the shared expression
+        // parser, which knows none of them (#3423).
+        if let Some(f) = nested_whole_rhs_function(&tokens) {
+            return Err(derived_not_whole_rhs(&name, &f));
+        }
         let (kind, spec_uses_compartments) = if let Token::Ident(func_name) = &tokens[0] {
             let fname_lc = func_name.to_lowercase();
-            if matches!(fname_lc.as_str(), "max" | "min" | "tmax" | "integral")
+            if DERIVED_WHOLE_RHS_FUNCTIONS.contains(&fname_lc.as_str())
                 && tokens.get(1) == Some(&Token::LParen)
             {
-                // Find the matching closing paren at depth 0 (after the opening LParen at [1]).
-                let mut depth = 0usize;
-                let mut close_idx = None;
-                for (i, tok) in tokens[1..].iter().enumerate() {
-                    match tok {
-                        Token::LParen => depth += 1,
-                        Token::RParen => {
-                            depth -= 1;
-                            if depth == 0 {
-                                close_idx = Some(i + 1); // index in `tokens`
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let close_idx = close_idx.ok_or_else(|| {
+                let close_idx = matching_token_paren(&tokens, 1).ok_or_else(|| {
                     format!("[derived] `{name}`: `{fname_lc}(` missing closing `)`")
                 })?;
 
@@ -7885,15 +8381,25 @@ pub fn parse_derived_block(
                 let interior = &tokens[2..close_idx];
                 let args = split_top_level_commas(interior);
 
-                if fname_lc == "integral" {
-                    let kind = parse_integral_kind(&args, ctx, parse_warnings, &mut reads)?;
+                if fname_lc == "at" {
+                    if close_idx + 1 != tokens.len() {
+                        return Err(derived_not_whole_rhs(&name, &fname_lc));
+                    }
+                    let (kind, reads_pred, uses) = parse_at_kind(&name, &args, ctx, &mut reads)?;
+                    dense_prediction = reads_pred;
+                    (kind, uses)
+                } else if fname_lc == "integral" {
+                    let (kind, reads_pred) =
+                        parse_integral_kind(&args, ctx, parse_warnings, &mut reads)?;
                     let uses =
                         matches!(kind, DerivedKind::Integral { uses_compartments: true, .. });
+                    dense_prediction = reads_pred
+                        && !matches!(
+                            kind,
+                            DerivedKind::Integral { step: IntegralStep::ObsTimes, .. }
+                        );
                     (kind, uses)
-                } else if matches!(fname_lc.as_str(), "max" | "min")
-                    && args.len() == 2
-                    && !tokens_contain_comparison(args[1])
-                {
+                } else if matches!(fname_lc.as_str(), "max" | "min") && is_numeric_min_max(&args) {
                     // Two-argument numeric `min(a, b)` / `max(a, b)` (#1030) shares a
                     // spelling with the aggregate's `min(<value>, <row filter>)`.
                     // Disambiguate the way the rest of the parser already does: a
@@ -7910,10 +8416,7 @@ pub fn parse_derived_block(
                     // silently dropped: `max(A1) * 2` computed `max(A1)`. No aggregate
                     // form continues into a larger expression, so say so.
                     if close_idx + 1 != tokens.len() {
-                        return Err(format!(
-                            "[derived] `{name}`: unexpected token(s) after `{fname_lc}(…)` — an \
-                             aggregate over rows cannot be combined into a larger expression."
-                        ));
+                        return Err(derived_not_whole_rhs(&name, &fname_lc));
                     }
                     // Only `args[0]` (the value) and `args[1]` (the row filter) are
                     // read below, so a third argument used to be dropped in silence —
@@ -7923,6 +8426,16 @@ pub fn parse_derived_block(
                     // (#1092). The `parse_atom` path already says this; say it here
                     // too, since a statement-top-level `min`/`max` in `[derived]`
                     // never reaches that path.
+                    // Keyword arguments (`step=`, `window=`, …, #3423) follow the value and
+                    // the optional row filter.
+                    let n_pos = args.iter().take_while(|a| !is_keyword_arg_tokens(a)).count();
+                    let kw = parse_window_step_args(&fname_lc, &args[n_pos..], false)?;
+                    if kw.from_only {
+                        return Err(format!(
+                            "[derived] {fname_lc}(): missing required argument `to=`"
+                        ));
+                    }
+                    let args = &args[..n_pos];
                     if args.len() > 2 {
                         let hint = if fname_lc == "tmax" {
                             ""
@@ -7945,17 +8458,36 @@ pub fn parse_derived_block(
                     let filter_tokens = if args.len() >= 2 { Some(args[1]) } else { None };
                     let value_expr = parse_derived_expr(value_tokens, ctx, &mut reads)?;
                     let value_uses = expr_refs_compartments(&value_expr, ctx.ode_state_names);
+                    let mut reads_pred = expr_refs_prediction(&value_expr);
+                    let mut reads_dv = expr_refs_dv(&value_expr);
                     let (filter, filter_uses) = if let Some(ft) = filter_tokens {
                         let cond = parse_derived_cond(ft, ctx, &mut reads)?;
                         let uses = cond_refs_compartments(&cond, ctx.ode_state_names);
+                        reads_pred |= cond_refs_prediction(&cond);
+                        reads_dv |= cond_refs_dv(&cond);
                         (Some(build_derived_filter_fn(cond)), uses)
                     } else {
                         (None, false)
                     };
+                    // `DV` exists only at the observations, so a grid point has none: the
+                    // aggregate stays on the rows, as a DV-based integral does.
+                    let step = if reads_dv && kw.step.is_some() {
+                        parse_warnings.push(format!(
+                            "[derived] `{name}`: `step=` is ignored because `{fname_lc}(…)` reads \
+                             `DV`, which exists only at the observations (W_DERIVED_STEP_IGNORED)"
+                        ));
+                        None
+                    } else {
+                        kw.step
+                    };
+                    dense_prediction = reads_pred && step.is_some();
                     let kind = DerivedKind::Aggregate {
                         func: agg_fn,
                         value: build_derived_eval_fn(value_expr),
                         filter,
+                        step,
+                        window: kw.window,
+                        cmt: kw.cmt,
                     };
                     (kind, value_uses || filter_uses)
                 }
@@ -7972,10 +8504,41 @@ pub fn parse_derived_block(
             (DerivedKind::PerRow { eval: build_derived_eval_fn(expr) }, uses)
         };
 
+        // A grid point has no row, so a grid column without `cmt = N` reads `CMT` as
+        // `NaN` at every point (#3457): a filter on it drops them all.
+        let on_grid_without_cmt = match &kind {
+            DerivedKind::Aggregate { step: Some(_), cmt: None, .. } => true,
+            DerivedKind::Integral { step, cmt: None, .. } => {
+                !matches!(step, IntegralStep::ObsTimes)
+            }
+            _ => false,
+        };
+        if on_grid_without_cmt && reads.iter().any(|r| r == "CMT" || r == "cmt") {
+            parse_warnings.push(format!(
+                "[derived] `{name}`: reads `CMT`, which is `NaN` at every point of its model \
+                 grid, since a grid point has no data row. Name the compartment with \
+                 `cmt = N` (W_DERIVED_GRID_CMT_NAN)"
+            ));
+        }
+
+        // Resolved without the data: matched with the spellings `build_derived_vars`
+        // stores (verbatim, UPPER, lower for a name; UPPER and lower for a built-in),
+        // not case-insensitively, since `Ipred` would read 0 (#3445).
+        for r in &reads {
+            let resolved = indiv_param_names
+                .iter()
+                .chain(ode_state_names)
+                .chain(&defined_derived)
+                .any(|k| derived_read_resolves(k, r))
+                || DERIVED_BUILTIN_VARS.iter().any(|b| r == b || *r == b.to_lowercase());
+            if !resolved {
+                data_names.push((name.clone(), r.clone()));
+            }
+        }
         // A built-in or an earlier derived column shadows a covariate of the same
         // name in `build_derived_vars`, so it is not a read of the data.
         reads.retain(|r| {
-            !BUILTIN_SPECIALS.iter().any(|b| b.eq_ignore_ascii_case(r))
+            !DERIVED_BUILTIN_VARS.iter().any(|b| b.eq_ignore_ascii_case(r))
                 && !defined_derived.iter().any(|d| derived_read_resolves(d, r))
         });
         for r in reads {
@@ -7984,11 +8547,21 @@ pub fn parse_derived_block(
             }
         }
         defined_derived.push(name.clone());
-        specs.push(DerivedExprSpec { name, kind, uses_compartments: spec_uses_compartments });
+        specs.push(DerivedExprSpec {
+            name,
+            kind,
+            uses_compartments: spec_uses_compartments,
+            dense_prediction,
+        });
     }
 
-    Ok((specs, block_reads))
+    Ok((specs, block_reads, data_names))
 }
+
+/// What [`parse_derived_block`] returns: the specs, the names read from the data
+/// (`derived_reads`, #2599) and the `(column, name)` pairs only the data can
+/// resolve (`derived_data_names`, #3445).
+type DerivedBlock = (Vec<DerivedExprSpec>, Vec<String>, Vec<(String, String)>);
 
 /// Parse an `[output]` block: whitespace-separated column names.
 pub fn parse_output_block(lines: &[String]) -> Vec<String> {
@@ -8097,12 +8670,75 @@ pub fn push_covariate_decl(
     if name.is_empty() {
         return Err("[covariates]: empty covariate name".to_string());
     }
+    // The covariate table writes its own `USED` column (#3369); a covariate of that
+    // name would give the covtab two.
+    if name.eq_ignore_ascii_case("used") {
+        return Err(format!(
+            "[covariates]: '{name}' is reserved — the covariate table writes a `USED` column \
+             marking the records the fit used. Rename the column, e.g. with a rename in the \
+             [data] block."
+        ));
+    }
     // Names are case-sensitive (matching the data reader's covariate lookup).
     if !seen.insert(name.to_string()) {
         return Err(format!("[covariates]: covariate '{}' is declared more than once", name));
     }
     decls.push(CovariateDecl { name: name.to_string(), kind, levels });
     Ok(())
+}
+
+/// Desugar the optional `[eta_shape]` block (#1716) into inline shape calls,
+/// rewriting `[parameters]` and `[individual_parameters]` in place
+/// (`crate::parser::eta_shape::apply_eta_shape`). A no-op when the block is
+/// absent.
+fn apply_eta_shape_block(
+    extracted: &mut ExtractedBlocks, bindings: &ParseBindings,
+) -> Result<(), String> {
+    let Some(block_lines) = extracted.unnamed.remove("eta_shape") else {
+        return Ok(());
+    };
+    // `[parameters]` parsed once more for its η/κ/θ names, as
+    // `apply_covariate_model_block` does and for the same reason.
+    let param_lines =
+        extracted.unnamed.get("parameters").ok_or("Missing [parameters] block")?.clone();
+    let (thetas, _, _, _, _, eta_names, kappa_info, _, _, _, _) =
+        parse_parameters(&param_lines, &bindings.levels)?;
+    let theta_names: Vec<String> = thetas.into_iter().map(|t| t.name).collect();
+    let mut parameters = extracted.unnamed.remove("parameters").unwrap_or_default();
+    let mut individual_parameters = extracted
+        .unnamed
+        .remove("individual_parameters")
+        .ok_or("[eta_shape] needs an [individual_parameters] block to apply to")?;
+    let cx = crate::parser::eta_shape::EtaShapeContext {
+        eta_names: &eta_names,
+        kappa_names: &kappa_info.names_ordered,
+        theta_names: &theta_names,
+    };
+    // The other blocks whose text can carry an η into the objective, unnamed and named
+    // (`[event_model NAME]`, labelled with its name): a shaped ETA read raw there would see
+    // η, not h(η). Sorted, so the block a refusal names does not follow hash order.
+    let mut readers: Vec<(String, &str, Vec<String>)> = every_block_body(extracted)
+        .filter(|(ty, _, _)| OUTSIDE_READER_BLOCKS.contains(ty))
+        .map(|(ty, inst, lines)| {
+            let label = inst.map_or_else(|| ty.to_string(), |i| format!("{ty} {i}"));
+            (label, ty, reading_lines(ty, lines))
+        })
+        .collect();
+    readers.sort();
+    let readers: Vec<crate::parser::eta_shape::Reader<'_>> = readers
+        .iter()
+        .map(|(label, ty, lines)| crate::parser::eta_shape::Reader { label, ty, lines })
+        .collect();
+    let applied = crate::parser::eta_shape::apply_eta_shape(
+        &block_lines,
+        &mut parameters,
+        &mut individual_parameters,
+        &readers,
+        &cx,
+    );
+    extracted.unnamed.insert("parameters".to_string(), parameters);
+    extracted.unnamed.insert("individual_parameters".to_string(), individual_parameters);
+    applied
 }
 
 /// Desugar the optional `[covariate_model]` block (#1111), rewriting
@@ -8118,7 +8754,7 @@ pub fn push_covariate_decl(
 /// microseconds; the alternative — re-deriving η/κ names by scanning the block
 /// text — would duplicate knowledge that already has exactly one owner.
 pub fn apply_covariate_model_block(
-    extracted: &mut ExtractedBlocks, bindings: &ParseBindings,
+    extracted: &mut ExtractedBlocks, bindings: &ParseBindings, warnings: &mut Vec<String>,
 ) -> Result<Option<crate::types::CovariateModelSpec>, String> {
     let Some(block_lines) = extracted.unnamed.get("covariate_model").cloned() else {
         return Ok(None);
@@ -8156,6 +8792,7 @@ pub fn apply_covariate_model_block(
         &mut parameters,
         &mut individual_parameters,
         &ctx,
+        warnings,
     )?;
 
     extracted.unnamed.insert("parameters".to_string(), parameters);
@@ -8934,8 +9571,8 @@ pub fn parse_event_model_block(
                 hazard: HazardSpec::OdeAccumulated { chz_state },
                 recurrence,
                 // The ODE-accumulated hazard's covariate dependencies flow through the
-                // injected `d/dt(__chz)` derivative; the whole-subject time-varying check
-                // (the ODE solve freezes PK params at t=0) guards them, not this list.
+                // injected `d/dt(__chz)` derivative and `[individual_parameters]`; the
+                // time-varying check walks that dependency slice (#3155), not this list.
                 hazard_covariates: Vec::new(),
                 hazard_program: None,
             },
@@ -9943,12 +10580,14 @@ pub fn parse_markov_model_block(
     }
 
     // Reject a literal `TIME` reference in an intensity (or in an
-    // `[individual_parameters]` value an intensity reaches). The CTMM is
-    // time-homogeneous: the generator is built once per subject, *outside* any
-    // model-time scope (unlike the binary logit, which is wrapped per record), so
+    // `[individual_parameters]` value an intensity reaches). Neither generator kind
+    // binds model time: a time-homogeneous generator is built once per subject, and a
+    // drug-driven one is evaluated at the ODE states along each gap — both *outside*
+    // any model-time scope (unlike the binary logit, which is wrapped per record). So
     // `Expression::Time` would resolve to the thread-local default 0.0 and the fit
     // would silently drop the time term. The TV-covariate guard does not catch this —
-    // `TIME` is not a covariate. A drug/time-driven Q(t) is Phase 6.
+    // `TIME` is not a covariate. A time-varying intensity references an ODE state
+    // instead (a concentration, or a clock `d/dt(clock) = 1`).
     {
         let mut time_hit = false;
         {
@@ -9963,11 +10602,14 @@ pub fn parse_markov_model_block(
             visit_stmt_nodes(&needed_indiv_stmts, &mut mark);
         }
         if time_hit {
-            return Err("[markov_model]: a transition intensity references TIME. The CTMM is \
-                 time-homogeneous — the generator is built once per subject and evaluated \
-                 outside any model-time scope, so TIME would silently resolve to 0. Write the \
-                 intensity in terms of θ/η/covariates only; a time-varying (drug-driven) \
-                 generator Q(t) is Phase 6."
+            return Err("[markov_model]: a transition intensity references TIME. Intensities \
+                 are evaluated without the record time, for a time-homogeneous and a \
+                 drug-driven generator alike, so TIME would silently read 0. For an intensity \
+                 that changes over time, reference a state of an ODE model in the transition: \
+                 a drug concentration, or a clock `d/dt(clock) = 1`, which counts time from \
+                 the subject's first dose, Gaussian observation, EVID 2 row or reset (from \
+                 TIME 0 if it has none) and restarts at an EVID 3/4 reset. See the drug-driven \
+                 intensities section of the [markov_model] docs."
                 .to_string());
         }
     }
@@ -11110,6 +11752,9 @@ pub fn parse_adaptive_dosing_block(
         auc_target,
         rules,
     };
+    if spec.rules.is_empty() {
+        return Err(crate::sim::adaptive::NO_RULES.to_string());
+    }
     spec.validate()?;
     if let (Some(step), Some(ladder)) = (at_step, &spec.intervals) {
         check_intervals_on_every_grid(ladder, step)?;
@@ -12020,6 +12665,7 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         "inner_maxiter" => opts.inner_maxiter = parse_usize("inner_maxiter")?,
         "inner_tol" => opts.inner_tol = parse_f64("inner_tol")?,
         "inner_restarts" => opts.inner_restarts = parse_usize("inner_restarts")?,
+        "inner_kick" => opts.inner_kick = parse_bool("inner_kick")?,
         "inner_screen" => opts.inner_screen = parse_usize("inner_screen")?,
         "inner_twin_seed" => opts.inner_twin_seed = parse_bool("inner_twin_seed")?,
         // Validated like its covariance-step sibling `fd_hessian_step`, not like
@@ -12051,6 +12697,7 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
             };
         }
         "ode_auto_switch" => opts.ode_auto_switch = parse_bool("ode_auto_switch")?,
+        "ode_ofv_check" => opts.ode_ofv_check = parse_bool("ode_ofv_check")?,
         "ode_method" => {
             opts.ode_method = crate::ode::OdeMethod::parse(value).ok_or_else(|| {
                 format!(
@@ -12548,6 +13195,17 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         }
         "npde_nsim" => opts.npde_nsim = parse_usize("npde_nsim")?,
         "npde_seed" => opts.npde_seed = parse_u64_opt("npde_seed")?,
+        "npde_match" => {
+            opts.npde_match = match value.to_lowercase().as_str() {
+                "none" => None,
+                other => Some(other.parse().map_err(|_| {
+                    format!(
+                        "fit option `npde_match`: unknown value `{other}` — expected 'optimal', \
+                         'nearest', 'rank' or 'none'"
+                    )
+                })?),
+            };
+        }
         "mu_referencing" => opts.mu_referencing = parse_bool("mu_referencing")?,
         "bloq_method" | "bloq" => {
             opts.bloq_method = match value.to_lowercase().as_str() {
@@ -12861,20 +13519,18 @@ pub fn build_obs_scale_spec(
     // Named intermediates are inlined before any of the checks below, so each one
     // sees the expression the user would have had to write by hand (#1030).
     inline_scaling_intermediates(&mut expr, intermediates, ctx)?;
-    // `obs_scale` is a **subject-static** divisor: `apply_scaling` evaluates it once
-    // per subject against the baseline covariate map and a `t = 0` `pk_param_fn`
-    // snapshot, then divides the whole prediction vector by the result. A `TIME`
-    // reference in it would therefore read whatever the model-time thread-local
-    // happened to hold — in practice the `0.0` default — and silently scale every
-    // observation by the t=0 value. Reject it rather than serve that (#1028); a
-    // genuinely time-dependent readout is Form C's job, where `TIME` resolves per
-    // observation.
+    // `obs_scale` is evaluated per observation (#3248), but its `scale_fn` is handed the
+    // record's covariates and individual parameters, not its time: a `TIME` reference in
+    // the expression itself would read whatever the model-time thread-local happened to
+    // hold — in practice the `0.0` default. Reject it rather than serve that (#1028). An
+    // individual parameter it reads is evaluated at the observation's time, and a
+    // time-dependent readout is Form C's job, where `TIME` resolves per observation.
     if expr_references_time_builtin(&expr, declared_covariates) {
         return Err(format!(
             "[scaling] obs_scale: `{}` references the `TIME` built-in (or its `T` alias), \
-             but `obs_scale` is a subject-static divisor — it is evaluated once per \
-             subject at t = 0 and applied to every observation, so `TIME` would always \
-             read 0. Write the time-dependent readout as Form C instead \
+             but an `obs_scale` expression has no `TIME` of its own, so it would always \
+             read 0. Put the time dependence in an individual parameter the scale reads \
+             (it is evaluated at each observation's time), or write the readout as Form C \
              (`y = <expr>`, or `y[CMT=N] = <expr>`), where `TIME` resolves to each \
              observation's own time. See issue #1028.",
             value.trim()
@@ -13704,15 +14360,15 @@ pub fn build_y_output_fn(
 ///
 /// `is_ode = true` enables Form C and lets expressions reference state names. `pk_indices` is
 /// parallel to `indiv_var_names` (`pk_indices[i]` is the `PkParams.values` slot of the i-th
-/// individual parameter), used by Form B to look up indiv-param values (e.g. `V`) from a
-/// subject-static `pk_param_fn` evaluation supplied to `scale_fn` at call time.
+/// individual parameter), used by Form B to look up indiv-param values (e.g. `V`) from the
+/// observation's own `pk_param_fn` evaluation supplied to `scale_fn` at call time (#3248).
 ///
 /// Validation (errors unless noted):
 /// - unknown keys (anything other than `obs_scale[…]` / `y[…]`); `y[…]` on an analytical model;
 /// - mixing uniform (`obs_scale = K`) with per-CMT (`obs_scale[CMT=N] = K`) in one group;
 ///   duplicate `[CMT=N]` keys;
-/// - `obs_scale` referencing the `TIME` built-in (or its `T` alias): the divisor is
-///   subject-static, so `TIME` would always read the t=0 default (#1028); Form C `y = <expr>` is
+/// - `obs_scale` referencing the `TIME` built-in (or its `T` alias): the expression is handed
+///   no time, so `TIME` would always read the t=0 default (#1028); Form C `y = <expr>` is
 ///   where a time-dependent readout belongs;
 /// - `obs_scale` referencing the individual parameter bound to a built-in `pk <model>(...)`
 ///   block's `v`/`v1` role is a **warning** (`parse_warnings`): supported, but also the signature
@@ -14303,7 +14959,7 @@ pub fn absorption_ode_equivalent_source(extracted: &ExtractedBlocks) -> Option<S
     // its role (`f=LAGTIME`: the `LAGTIME` param name-routes to the lagtime slot the closed form
     // never used it for, so the twin would apply it as both F and lag). Declining keeps the model
     // closed-form (matching the closed form, which never applied that param as the shadowed
-    // F/lag) and, if it is also flip-flop, rejected up front — rather than the twin silently
+    // F/lag) and, if it is also an IG flip-flop, rejected up front — rather than the twin silently
     // applying an extra F/lagtime the closed form did not.
     //
     // The same pass records the twin's individual-parameter names for the collision guard below.
@@ -14347,7 +15003,7 @@ pub fn absorption_ode_equivalent_source(extracted: &ExtractedBlocks) -> Option<S
     // real (filtered) parameter set, so it catches every real collision — at worst it declines an
     // *unused* colliding name the real twin would not hit, which is harmless (the model stays
     // closed-form). If it fails, decline the twin so the model stays closed-form — and, if
-    // flip-flop, is rejected up front with a clean error rather than panicking at eval time.
+    // an IG flip-flop, is rejected up front with a clean error rather than panicking at eval time.
     twin_param_names.extend(alias_names.iter().map(|s| s.to_string()));
     // A parameter assigned in several `if`/`else` branches appears once in the twin's real
     // parameter list (`unconditionally_assigned_vars` de-duplicates), so counting each raw LHS
@@ -14378,11 +15034,20 @@ pub fn absorption_ode_equivalent_source(extracted: &ExtractedBlocks) -> Option<S
     // asserts on the re-emitted source directly. Second, the twin is reached only through
     // `CompiledModel::effective_for` on the prediction path (`pk/mod.rs`), which reads no controller
     // spec (`simulate_adaptive_from_spec` takes the primary's), so a carried block would be stale.
+    //
+    // `covariate_model` is dropped because it has already been applied (#3243): this source is
+    // built after `apply_covariate_model_block` wrote every relation into the re-emitted
+    // `[individual_parameters]` and `[parameters]`, so carrying the block too made the twin's own
+    // parse desugar it a second time — each factor applied twice under auto-generated θ names,
+    // and the twin declined outright (a duplicate θ) under explicit `=> NAME(...)` ones.
     let mut src = String::new();
     let mut names: Vec<&String> = extracted.unnamed.keys().collect();
     names.sort();
     for name in names {
-        if matches!(name.as_str(), "structural_model" | "odes" | "scaling" | "adaptive_dosing") {
+        if matches!(
+            name.as_str(),
+            "structural_model" | "odes" | "scaling" | "adaptive_dosing" | "covariate_model"
+        ) {
             continue;
         }
         src.push_str(&format!("[{name}]\n"));
@@ -14479,13 +15144,23 @@ pub fn parse_ode_structural(lines: &[String]) -> Result<(Vec<String>, Option<Str
 /// States not listed default to 0 (no diffusion).
 ///
 /// Also validates that all named states exist in `state_names`.
-pub fn parse_diffusion_block(
+/// One `[diffusion]` declaration: the `DIFF_<STATE>` theta's initial variance,
+/// bounds and FIX flag.
+#[derive(Clone, Debug, PartialEq)]
+struct DiffusionDecl {
+    init: f64,
+    lower: f64,
+    upper: f64,
+    fixed: bool,
+}
+
+/// Parses `[diffusion]` into one optional declaration per ODE state (index-aligned
+/// with `state_names`). Without an explicit `(lower, upper)` the bounds are
+/// `[0, +inf)`: a variance cannot be negative.
+fn parse_diffusion_block(
     lines: &[String], state_names: &[String],
-) -> Result<(Vec<f64>, Vec<Option<String>>, Vec<bool>), String> {
-    let n = state_names.len();
-    let mut variances = vec![0.0f64; n];
-    let mut names: Vec<Option<String>> = vec![None; n];
-    let mut fixed = vec![false; n];
+) -> Result<Vec<Option<DiffusionDecl>>, String> {
+    let mut decls: Vec<Option<DiffusionDecl>> = vec![None; state_names.len()];
 
     for line in lines {
         let line = line.trim();
@@ -14494,15 +15169,25 @@ pub fn parse_diffusion_block(
         }
         let caps = DIFFUSION_LINE_RE.captures(line).ok_or_else(|| {
             format!(
-                "[diffusion] invalid line (expected `STATE ~ value` or `STATE ~ value FIX`): `{}`",
+                "[diffusion] invalid line (expected `STATE ~ value`, optionally followed by \
+                 `(lower, upper)` and/or `FIX`): `{}`",
                 line
             )
         })?;
         let state = caps[1].to_string();
-        let value: f64 = caps[2]
-            .parse()
-            .map_err(|_| format!("[diffusion] bad variance value in: `{}`", line))?;
-        let is_fixed = caps.get(3).is_some();
+        let num = |i: usize| -> Result<Option<f64>, String> {
+            caps.get(i)
+                .map(|m| {
+                    m.as_str().parse::<f64>().map_err(|_| {
+                        format!("[diffusion] bad number `{}` in: `{}`", m.as_str(), line)
+                    })
+                })
+                .transpose()
+        };
+        let init = num(2)?.expect("init is a required capture");
+        let lower = num(3)?.unwrap_or(0.0);
+        let upper = num(4)?.unwrap_or(f64::INFINITY);
+        let fixed = caps.get(5).is_some();
 
         let idx =
             state_names.iter().position(|s| s.eq_ignore_ascii_case(&state)).ok_or_else(|| {
@@ -14514,18 +15199,25 @@ pub fn parse_diffusion_block(
                 )
             })?;
 
-        if value < 0.0 {
+        if init < 0.0 {
+            return Err(format!("[diffusion] variance for `{}` must be >= 0, got {}", state, init));
+        }
+        if lower < 0.0 || lower >= upper {
             return Err(format!(
-                "[diffusion] variance for `{}` must be >= 0, got {}",
-                state, value
+                "[diffusion] bounds for `{}` must satisfy 0 <= lower < upper, got ({}, {})",
+                state, lower, upper
             ));
         }
-        variances[idx] = value;
-        names[idx] = Some(format!("DIFF_{}", state.to_uppercase()));
-        fixed[idx] = is_fixed;
+        if init < lower || init > upper {
+            return Err(format!(
+                "[diffusion] initial variance {} for `{}` is outside its bounds ({}, {})",
+                init, state, lower, upper
+            ));
+        }
+        decls[idx] = Some(DiffusionDecl { init, lower, upper, fixed });
     }
 
-    Ok((variances, names, fixed))
+    Ok(decls)
 }
 
 // ── [covariate_nn NAME] block ────────────────────────────────────────────────
@@ -15400,6 +16092,94 @@ pub fn split_args_on_commas(s: &str) -> Vec<&str> {
     parts
 }
 
+/// Reserved prefix for the individual parameter that gives a route lag its own slot
+/// (`__ferx_rlag_<X> = X`, #2873). See [`desugar_shared_route_lags`].
+pub(crate) const ROUTE_LAG_SYNTH_PREFIX: &str = "__ferx_rlag_";
+
+/// Give a route lag `fn(..., lag=X)` a dedicated slot when its `d/dt` line also reads `X`
+/// elsewhere (another argument, a fraction prefix, the RHS). An `ADDL`-implied dose copies
+/// the route lag's slot from its parent row (#2367, `pk::parent_dose_attr_copies`); a slot
+/// shared with, say, `ka=X` would carry the parent's `ka` too, where NONMEM reads `KA` at
+/// the governing record. Appends `__ferx_rlag_X = X` to the individual parameters and
+/// rewrites the `lag=` argument to it. Lines are otherwise returned untouched. A model
+/// whose slot layout has no room for the copy is refused: sharing the slot would silently
+/// give an implied dose its parent's value for the other reads.
+pub fn desugar_shared_route_lags(
+    lines: &[String], indiv_var_names: &mut Vec<String>, indiv_stmts: &mut Vec<Statement>,
+) -> Result<Vec<String>, String> {
+    lines
+        .iter()
+        .map(|line| {
+            let mut out = line.clone();
+            // Right to left, so the spans found on `line` stay valid in `out`.
+            for (lo, hi, var) in shared_route_lag_spans(line).into_iter().rev() {
+                let synth = format!("{ROUTE_LAG_SYNTH_PREFIX}{var}");
+                if !indiv_var_names.contains(&synth) {
+                    // An already-overflowing layout is reported by `ode_param_slots`.
+                    if ode_free_slot_count(indiv_var_names) == 0
+                        && ode_param_slots(indiv_var_names).is_ok()
+                    {
+                        return Err(format!(
+                            "[odes]: `lag={var}` needs a PK slot of its own, because `{}` \
+                             also reads `{var}` and an `ADDL`-implied dose takes only the lag \
+                             from its parent row, but the {MAX_PK_PARAMS}-slot layout is full. \
+                             Remove one individual parameter to make room (#2873).",
+                            line.trim()
+                        ));
+                    }
+                    indiv_var_names.push(synth.clone());
+                    indiv_stmts.push(Statement::Assign(synth.clone(), Expression::Variable(var)));
+                }
+                out.replace_range(lo..hi, &synth);
+            }
+            Ok(out)
+        })
+        .collect()
+}
+
+/// `(start, end, X)` of the value of every `lag=X` argument of an input-rate call on `line`
+/// whose `X` the line reads again outside that argument, left to right.
+fn shared_route_lag_spans(line: &str) -> Vec<(usize, usize, String)> {
+    let mut spans = Vec::new();
+    for &(fname, _, _) in INPUT_RATE_FNS {
+        let mut from = 0;
+        while let Some(rel) = find_word_call(&line[from..], fname) {
+            let open = from + rel + fname.len();
+            let Some((inner, end)) = balanced_parens(line, open) else { break };
+            let mut at = open + 1;
+            for part in split_args_on_commas(&inner) {
+                if let Some((name, val)) = part.split_once('=') {
+                    let var = val.trim();
+                    if name.trim() == "lag" && word_reads(line, var) > 1 {
+                        let lo = at + name.len() + 1 + (val.len() - val.trim_start().len());
+                        spans.push((lo, lo + var.len(), var.to_string()));
+                    }
+                }
+                at += part.len() + 1;
+            }
+            from = end;
+        }
+    }
+    spans.sort_by_key(|s| s.0);
+    spans
+}
+
+/// How many times `line` reads the identifier `var`: whole-word occurrences, less those
+/// naming an argument (`var=`, not `var==`).
+fn word_reads(line: &str, var: &str) -> usize {
+    let b = line.as_bytes();
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    line.match_indices(var)
+        .filter(|&(i, _)| {
+            let j = i + var.len();
+            let rest = line[j..].trim_start();
+            (i == 0 || !is_ident(b[i - 1]))
+                && b.get(j).is_none_or(|&c| !is_ident(c))
+                && !(rest.starts_with('=') && !rest.starts_with("=="))
+        })
+        .count()
+}
+
 /// Built-in absorption input-rate functions recognised in `[odes]` RHS lines
 /// (design A), each with its `InputRateKind` and the **ordered** named
 /// arguments it requires. Arguments are resolved to individual-parameter slots
@@ -15999,13 +16779,10 @@ pub fn build_ode_spec_with(
     // unshifted, each table byte-identical to its twin seeding from an ordinary parameter. Likewise a
     // `D{n}`/`R{n}` read in an init is not a prediction-path read: the marking loop below is driven
     // by this same `rhs_reads` set, so leaving init out keeps it from recording one.
-    let mut rhs_reads: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut collect_reads = |e: &Expression| {
-        if let Expression::Variable(name) = e {
-            rhs_reads.insert(name.to_ascii_uppercase());
-        }
-    };
-    visit_stmt_nodes(&stmts_owned, &mut collect_reads);
+    //
+    // Only reads that can reach a derivative row count (#1931): `K = F * central` overwritten by
+    // `K = 0.1 * central` before `d/dt(central) = -K` reads it never applies `F`.
+    let rhs_reads = live_variable_reads(&stmts_owned);
     check_dose_attr_double_use(
         &indiv_names_owned,
         &indiv_slots_owned,
@@ -16278,15 +17055,13 @@ pub fn build_ode_spec_with(
     // f(TT)`) is an ordinary assignment, and keeping it made the PK block read
     // time although no PK derivative depends on it (#1279). So the view is a
     // **dataflow cut** — an intermediate survives only if some retained
-    // derivative line transitively reads it; see `pk_block_statements`.
-    let pk_stmts: Vec<Statement> = if chz_state_slots.is_empty() {
-        Vec::new()
-    } else {
-        pk_block_statements(&stmts_owned, chz_state_slots)
-    };
+    // derivative line transitively reads it; see `pk_block_statements`. The cut is also
+    // kill-aware (#1931), on every model, not only a joint one: a time read in an assignment
+    // a later one overwrites before any derivative reads it does not make the block
+    // non-autonomous, since the value it computes never reaches a state.
+    //
     // The one view every PK-block-only question below is asked of, so the `__chz`
-    // exclusion has a single implementation. With no injected lines the filter is a
-    // no-op, so the *clone* is skipped and the whole program is the PK block.
+    // exclusion has a single implementation.
     //
     // #1166 kept a second `if chz_state_slots.is_empty()` arm here, reusing the
     // already-computed `uses_time_vars || rhs_reads_time_builtin` so the common case did no
@@ -16294,7 +17069,8 @@ pub fn build_ode_spec_with(
     // three walks below are what replaces it — one per slot group plus one built-in walk,
     // with `pk_reads_model_time` *derived* rather than re-walked. `uses_time_vars` unions all
     // three time slots and cannot be decomposed after the fact, so it stays its own walk.
-    let pk_view: &[Statement] = if chz_state_slots.is_empty() { &stmts_owned } else { &pk_stmts };
+    let pk_stmts = pk_block_statements(&stmts_owned, chz_state_slots, n_vars_total);
+    let pk_view: &[Statement] = &pk_stmts;
     // The **absolute-clock** half of `pk_reads_model_time`, split by spelling (#1139 T3).
     //
     // `tad_slot` is deliberately absent: `TAD` is bounded inside one dosing interval, so a
@@ -17142,6 +17918,7 @@ pub const BLOCK_REGISTRY: &[(&str, BlockForm, Option<&str>)] = &[
     ("derived", BlockForm::Unnamed, None),
     ("diffusion", BlockForm::Unnamed, None),
     ("error_model", BlockForm::Unnamed, None),
+    ("eta_shape", BlockForm::Unnamed, None),
     ("event_model", BlockForm::Either, Some("survival")),
     ("fit_options", BlockForm::Unnamed, None),
     ("individual_parameters", BlockForm::Unnamed, None),
@@ -18447,6 +19224,241 @@ pub fn mixing_logp_grad(
         }
     }
     out
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static KEEP_ZERO_FIX_ETAS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only: while alive on this thread, [`apply_zero_fix_etas`] drops nothing, so a test of
+/// the machinery that carries a `0 FIX` η through Ω (simulation's exact zero, the packed
+/// layout) still has one to carry. Such an η survives in a model when it is read by
+/// `iiv_on_ruv` or a `[mixture]` override, and in every Ω built from a bare matrix.
+#[cfg(any(test, feature = "test-support"))]
+pub struct KeepZeroFixEtas(bool);
+
+#[cfg(any(test, feature = "test-support"))]
+impl KeepZeroFixEtas {
+    pub fn on() -> Self {
+        Self(KEEP_ZERO_FIX_ETAS.with(|k| k.replace(true)))
+    }
+    fn is_on() -> bool {
+        KEEP_ZERO_FIX_ETAS.with(std::cell::Cell::get)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for KeepZeroFixEtas {
+    fn drop(&mut self) {
+        KEEP_ZERO_FIX_ETAS.with(|k| k.set(self.0));
+    }
+}
+
+/// Blocks whose lines are expressions an η may appear in as a plain value: the four the
+/// structural model is written in, and the endpoint blocks (unnamed or named), each of which
+/// parses every right-hand side as an expression that reads an η by name (#3201). A placeholder
+/// mentioned anywhere else (`iiv_on_ruv = NAME` in `[error_model]`, a `[mixture]` override,
+/// `frem_predictions`, `[eta_shape]`) keeps its declaration: those read the η by name or by
+/// position, which dropping it would move. The four structural blocks come first
+/// ([`expression_start`] reads every line of those as an expression).
+const ZERO_ETA_EXPRESSION_BLOCKS: [&str; 8] = [
+    "individual_parameters",
+    "odes",
+    "scaling",
+    "derived",
+    "event_model",
+    "binary_model",
+    "count_model",
+    "markov_model",
+];
+
+/// The keys of an endpoint block whose value is an expression; a `transition A -> B = <expr>`
+/// line is one too. Every other key (`cmt`, `family`, `type`, `link`, `clock`, `states`) holds
+/// metadata, which may spell a word that is also an η's name.
+const ENDPOINT_EXPRESSION_KEYS: [&str; 15] = [
+    "scale",
+    "rate",
+    "shape",
+    "alpha",
+    "gamma",
+    "loghr",
+    "hazard",
+    "logit",
+    "probit",
+    "lambda",
+    "log_lambda",
+    "r",
+    "tau",
+    "lp",
+    "cutpoints",
+];
+
+/// Where the expression of a line of block `ty` starts: the whole line in the structural
+/// blocks, the text after `=` of an expression key in an endpoint block, and nothing (the
+/// line's end) for an endpoint block's metadata line.
+fn expression_start(ty: &str, line: &str) -> usize {
+    if ZERO_ETA_EXPRESSION_BLOCKS[..4].contains(&ty) {
+        return 0;
+    }
+    let Some(eq) = line.find('=') else { return line.len() };
+    let key = line[..eq].trim();
+    let transition =
+        key.strip_prefix("transition").is_some_and(|r| r.starts_with(char::is_whitespace));
+    if transition || ENDPOINT_EXPRESSION_KEYS.contains(&key) {
+        eq + 1
+    } else {
+        line.len()
+    }
+}
+
+/// Design A2 of #3150: an `omega NAME ~ 0 FIX` η (or every name of an all-zero `FIX`
+/// `block_omega`) is held at 0, as NONMEM holds `$OMEGA 0 FIX`, so it is taken out of the model
+/// instead of being carried through every subject's inner problem at variance `1e-8`. A
+/// `kappa NAME ~ 0 FIX` (or an all-zero `FIX` `block_kappa`) goes the same way (#3201): NONMEM
+/// holds a zero `FIX` IOV block at 0 too, and a κ is carried once per occasion.
+///
+/// A text pass on the extracted blocks, run before anything reads them: the declaration is
+/// removed, a term `+ NAME`, `- NAME`, `NAME +` or `-NAME +` is deleted from the sum it is in,
+/// and a `NAME` left anywhere else reads as `0` (`NAME * k`, `exp(NAME)`: the same value, though
+/// a pattern the fit reads from the text, such as mu-referencing, can then differ). For the
+/// deleted spellings the model that results is the one written without the placeholder.
+///
+/// A placeholder goes only if its declaration is its single mention in `[parameters]` and its
+/// other mentions all sit in [`ZERO_ETA_EXPRESSION_BLOCKS`], and it carries no `prior(...)`; a
+/// block goes whole or not at all.
+/// No η goes when it would leave no η (SAEM, IMP, IMPMAP and Bayes refuse a model with none),
+/// and no κ when it would leave no κ.
+/// Returns the one `W_ZERO_FIX_ETA_DROPPED` note, or nothing.
+fn apply_zero_fix_etas(
+    extracted: &mut ExtractedBlocks, level_bindings: &LevelBindings,
+) -> Vec<String> {
+    #[cfg(any(test, feature = "test-support"))]
+    if KeepZeroFixEtas::is_on() {
+        return Vec::new();
+    }
+    let Some(lines) = extracted.unnamed.get("parameters") else { return Vec::new() };
+    // One logical line per declaration, as `parse_parameters` reads them: a multi-line
+    // `block_kappa (...) = [` ... `] FIX` is matched and removed whole.
+    let lines = join_bracketed_lines(lines);
+    // The common model has no fixed omega or kappa: no second parse, no regex.
+    let fixed_variance = |l: &String| {
+        let l = l.to_ascii_lowercase();
+        (l.contains("omega") || l.contains("kappa")) && l.contains("fix")
+    };
+    if !lines.iter().any(fixed_variance) {
+        return Vec::new();
+    }
+    let Ok((_, omegas, blocks, _, _, _, kappas, _, _, _, priors)) =
+        parse_parameters(&lines, level_bindings)
+    else {
+        return Vec::new();
+    };
+    // A mention in any case keeps the placeholder. η names bind case-sensitively, so a differently
+    // cased mention reads as a covariate; matching it anyway only ever keeps more, never drops.
+    let word = |n: &str| Regex::new(&format!(r"(?i)\b{}\b", regex::escape(n))).unwrap();
+    let decl = Regex::new(r"(?i)^\s*(omega|block_omega|kappa|block_kappa)\b").unwrap();
+    let expression_block = |ty: &String| ZERO_ETA_EXPRESSION_BLOCKS.contains(&ty.as_str());
+    let goes = |name: &String| {
+        let w = word(name);
+        let mut own = lines.iter().filter(|l| w.is_match(l));
+        let declared_once = own.next().is_some_and(|l| decl.is_match(l)) && own.next().is_none();
+        let elsewhere = |(ty, ls): (&String, &Vec<String>)| {
+            expression_block(ty) || !ls.iter().any(|l| w.is_match(l))
+        };
+        // A `prior(...)` tail is a directive the prior checks must see (a prior on a fixed
+        // parameter is refused), so a placeholder that carries one stays.
+        declared_once
+            && !priors.iter().any(|p| p.name == *name)
+            && extracted.unnamed.iter().filter(|(ty, _)| *ty != "parameters").all(elsewhere)
+            && !extracted
+                .named
+                .iter()
+                .filter(|(ty, _)| !expression_block(ty))
+                .flat_map(|(_, m)| m.values().flatten())
+                .any(|l| w.is_match(l))
+    };
+    // Groups that go together: each zero diagonal alone, each all-zero `FIX` block whole.
+    let zero_block = |fixed: bool, lower: &[f64]| fixed && lower.iter().all(|&v| v == 0.0);
+    let mut etas: Vec<String> = omegas
+        .iter()
+        .filter(|o| o.fixed && o.variance == 0.0)
+        .map(|o| vec![o.name.clone()])
+        .chain(
+            blocks
+                .iter()
+                .filter(|b| zero_block(b.fixed, &b.lower_triangle))
+                .map(|b| b.names.clone()),
+        )
+        .filter(|g| g.iter().all(goes))
+        .flatten()
+        .collect();
+    if etas.len() >= omegas.len() + blocks.iter().map(|b| b.names.len()).sum::<usize>() {
+        etas.clear();
+    }
+    let mut kappa_names: Vec<String> = kappas
+        .diagonal
+        .iter()
+        .filter(|k| k.fixed && k.variance == 0.0)
+        .map(|k| vec![k.name.clone()])
+        .chain(
+            kappas
+                .block
+                .iter()
+                .filter(|b| zero_block(b.fixed, &b.lower_triangle))
+                .map(|b| b.names.clone()),
+        )
+        .filter(|g| g.iter().all(goes))
+        .flatten()
+        .collect();
+    if kappa_names.len() >= kappas.names_ordered.len() {
+        kappa_names.clear();
+    }
+    let dropped: Vec<&String> = etas.iter().chain(&kappa_names).collect();
+    if dropped.is_empty() {
+        return Vec::new();
+    }
+    let alt = dropped.iter().map(|n| regex::escape(n)).collect::<Vec<_>>().join("|");
+    let any_name = Regex::new(&format!(r"\b({alt})\b")).unwrap();
+    let kept = lines.into_iter().filter(|l| !(decl.is_match(l) && any_name.is_match(l))).collect();
+    extracted.unnamed.insert("parameters".to_string(), kept);
+    // A whole additive term goes: `x + NAME` and `x - NAME` before a closing `)`, `,`, `+`, `-`
+    // or the line's end (never `x + NAME * y`), and `NAME +` as the first term of a sum. What
+    // is left of the name (`NAME * y`, `exp(-NAME)`) reads as 0.
+    let trailing = Regex::new(&format!(r"([\w)])\s*[+-]\s*\b({alt})\b(\s*[)+,-]|\s*$)")).unwrap();
+    let leading = Regex::new(&format!(r"(^|[(,=])\s*-?\s*\b({alt})\b\s*\+\s*")).unwrap();
+    // Only the expression of a line is rewritten: an endpoint block's metadata (`family =
+    // exponential`, `states = [...]`, a transition's `A -> B`) is not an η, whatever its name.
+    let rewrite = |ty: &str, l: &mut String| {
+        let start = expression_start(ty, l);
+        let mut text = l[start..].to_string();
+        loop {
+            let next = trailing.replace_all(&text, "$1$3").into_owned();
+            let next = leading.replace_all(&next, "$1").into_owned();
+            if next == text {
+                break;
+            }
+            text = next;
+        }
+        *l = format!("{}{}", &l[..start], any_name.replace_all(&text, "0"));
+    };
+    for ty in ZERO_ETA_EXPRESSION_BLOCKS {
+        extracted.unnamed.get_mut(ty).into_iter().flatten().for_each(|l| rewrite(ty, l));
+        let named = extracted.named.get_mut(ty).into_iter().flat_map(|m| m.values_mut());
+        named.flatten().for_each(|l| rewrite(ty, l));
+    }
+    let kind = |word: &str, names: &[String]| {
+        (!names.is_empty()).then(|| format!("{word} {} ~ 0 FIX", names.join(", ")))
+    };
+    let what: Vec<String> =
+        [kind("omega", &etas), kind("kappa", &kappa_names)].into_iter().flatten().collect();
+    vec![format!(
+        "{ZERO_FIX_ETA_TOKEN}: {} {} held at 0 and removed from the model, as NONMEM holds \
+         `$OMEGA 0 FIX`: no row in Ω, Ω_IOV, the EBEs or the shrinkage tables, and a supplied \
+         Ω, omega_iov or per-subject η sized for the declared shape is refused (#3150).",
+        what.join(" and "),
+        if dropped.len() == 1 { "is" } else { "are" },
+    )]
 }
 
 pub fn parse_parameters(
@@ -20053,8 +21065,9 @@ pub enum ParsedErrorModel {
     /// positionally from the global sigma vector). The third field is the
     /// exponent expression of a `power(SIGMA, P)` statement (#1182) — `None`
     /// for every other form — which `build_ruv_magnitude` compiles onto the
-    /// proportional slot.
-    Single(ErrorModel, Vec<String>, Option<String>),
+    /// proportional slot. The fourth is the `weight =` text (#1029), already folded into
+    /// its slot's argument and kept so a refusal can name what the user wrote.
+    Single(ErrorModel, Vec<String>, Option<String>, Option<String>),
     /// Per-CMT error models (every line prefixed `CMT=N:`). One entry per line,
     /// in source order; duplicates are rejected here.
     PerCmt(Vec<(usize, ErrorModel, Vec<String>)>),
@@ -20961,7 +21974,9 @@ pub fn parse_error_model_inner(
 
     // singles carry the per-line LTBS flags so the chosen single can stamp them,
     // and the `power(...)` exponent expression when the line is that form.
-    let mut singles: Vec<(ErrorModel, Vec<String>, LtbsFlags, Option<String>)> = Vec::new();
+    #[allow(clippy::type_complexity)]
+    let mut singles: Vec<(ErrorModel, Vec<String>, LtbsFlags, Option<String>, Option<String>)> =
+        Vec::new();
     let mut per_cmt: Vec<(usize, ErrorModel, Vec<String>)> = Vec::new();
     // Each per-CMT line's LTBS flags (#2729): the log transform is model-wide, so the
     // lines must agree, which is checked once they are all read.
@@ -21184,7 +22199,7 @@ pub fn parse_error_model_inner(
                 per_cmt.push((cmt, error_model, sigma_names));
                 per_cmt_flags.push((cmt, flags));
             }
-            None => singles.push((error_model, sigma_names, flags, exponent)),
+            None => singles.push((error_model, sigma_names, flags, exponent, weight_expr)),
         }
     }
 
@@ -21249,8 +22264,8 @@ pub fn parse_error_model_inner(
     }
 
     match singles.into_iter().next() {
-        Some((model, names, flags, exponent)) => {
-            Ok((ParsedErrorModel::Single(model, names, exponent), flags, iiv_on_ruv))
+        Some((model, names, flags, exponent, weight)) => {
+            Ok((ParsedErrorModel::Single(model, names, exponent, weight), flags, iiv_on_ruv))
         }
         None => Err("No error model found in [error_model] block".to_string()),
     }
@@ -21270,7 +22285,7 @@ pub fn build_error_spec(
     is_algebraic: bool,
 ) -> Result<(ErrorModel, ErrorSpec), String> {
     match parsed {
-        ParsedErrorModel::Single(model, args, _exponent) => {
+        ParsedErrorModel::Single(model, args, _exponent, _) => {
             // Single-endpoint sigmas are consumed positionally from the global sigma vector:
             // `ErrorSpec::Single` carries no indices, so every consumer (`sigma_loadings`,
             // `residual_variance`, `sigma_types`, the #484 magnitude multipliers, …) reads the *leading*
@@ -21719,11 +22734,15 @@ pub fn resolve_ruv_indiv_names(
 /// `sigma_name` is `None` for a `power(...)` exponent (#1182), which scales no
 /// sigma and may name none — the variance must stay a quadratic form in σ so
 /// the σ-gradient's `2·R` shortcut and the `(sd)` reporting stay exact.
+///
+/// `what` names the construct as the user wrote it (`residual-magnitude expression`,
+/// `` `weight =` expression ``, `power exponent`). `prediction_names` are the names the
+/// prediction side assigns (`[structural_model]`, `[odes]`, `[scaling]`), refused with
+/// their own message rather than called undeclared covariates (#3121).
 pub fn validate_ruv_expr(
     expr: &Expression, sigma_name: Option<&str>, allowed_covs: Option<&[String]>,
+    prediction_names: &[String], what: &str,
 ) -> Result<(), String> {
-    let what =
-        if sigma_name.is_some() { "residual-magnitude expression" } else { "power exponent" };
     let mut err: Option<String> = None;
     visit_expr_nodes(expr, &mut |e: &Expression| {
         if err.is_some() {
@@ -21784,10 +22803,36 @@ pub fn validate_ruv_expr(
             Expression::Covariate(name) => {
                 let upper = name.to_uppercase();
                 if RUV_FORBIDDEN_NAMES.contains(&upper.as_str()) {
+                    // `IPRED` is readable in a residual-magnitude expression (#3121); it
+                    // reaches here only from a `weight =` or a power exponent.
+                    let hint = match (upper.as_str(), what.contains("weight")) {
+                        ("IPRED", true) => {
+                            ". A weight is a property of the datum; to make the residual SD a \
+                             function of the prediction, write it in the magnitude: \
+                             `additive(SIGMA * h(IPRED))`"
+                        }
+                        ("IPRED", false) => {
+                            ". `IPRED` may be read in a residual-magnitude expression: \
+                             `additive(SIGMA * h(IPRED))`"
+                        }
+                        _ => "",
+                    };
+                    // The list is what *this* construct may read: `IPRED` only in a
+                    // magnitude, the sigma only where one is scaled (#3125 review 4).
+                    let ipred = if what == RUV_MAG_LABEL { "IPRED, " } else { "" };
+                    let sigma = if sigma_name.is_some() { " and the sigma" } else { "" };
                     err = Some(format!(
-                        "{what} may not reference `{}` (only TIME, TAD, covariates, thetas, and \
-                         the sigma are allowed)",
-                        name
+                        "{what} may not reference `{name}` (only TIME, TAD, {ipred}covariates, \
+                         thetas{}η-free [individual_parameters] names{sigma} are allowed){hint}",
+                        if sigma.is_empty() { " and " } else { ", " }
+                    ));
+                } else if prediction_names.iter().any(|p| p == name) {
+                    err = Some(format!(
+                        "{what} references `{name}`, which the model computes on the prediction \
+                         side ([structural_model] / [scaling] / [odes]), so it cannot be read \
+                         here. A residual-magnitude expression reads the model's prediction as \
+                         `IPRED`; an intermediate or a state other than the prediction is not \
+                         readable"
                     ));
                 } else if !name.eq_ignore_ascii_case("TIME")
                     && !is_declared_level_index_column(name)
@@ -21916,6 +22961,130 @@ pub fn at_error_endpoint(label: &str, err: String) -> String {
     err.replacen("[error_model]", &format!("[error_model] {label}"), 1)
 }
 
+/// The names the prediction side assigns — `NAME = …` in `[structural_model]` and
+/// `[scaling]` (also an indexed readout `NAME[CMT=1] = …`), `d/dt(NAME)` in `[odes]` — so a
+/// residual magnitude reading one is told it is a prediction-side name rather than an
+/// undeclared covariate (#3121).
+fn prediction_side_names(blocks: &HashMap<String, Vec<String>>) -> Vec<String> {
+    static ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:d/dt\(\s*)?([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)?\)?\s*=").unwrap()
+    });
+    ["structural_model", "scaling", "odes"]
+        .iter()
+        .filter_map(|b| blocks.get(*b))
+        .flatten()
+        .filter_map(|l| ASSIGN_RE.captures(l).map(|c| c[1].to_string()))
+        .collect()
+}
+
+/// How a scope error names a residual-magnitude expression.
+const RUV_MAG_LABEL: &str = "residual-magnitude expression";
+
+/// What `build_ruv_magnitude`'s compiler returns: the postfix program over `f` when the
+/// magnitude reads `IPRED` (#3121), and the lowered parts (its `Push` operands in order, or
+/// the one whole expression).
+type RuvParts = (Option<Vec<FOp>>, Vec<(RuvMagFn, RuvMagDerivProgram)>);
+
+/// Place a compiled slot: a plain magnitude as the slot's `(multiplier, θ-program)`, or a
+/// prediction-reading one into `preds[slot]` (grown to fit), its multiplier then `1`.
+fn place_ruv_parts(
+    (ops, parts): RuvParts, slot: usize, preds: &mut Vec<Option<PredMagnitude>>,
+) -> (Option<RuvMagFn>, Option<RuvMagDerivProgram>) {
+    match ops {
+        None => {
+            let (f, d) = parts.into_iter().next().expect("a plain magnitude is one part");
+            (Some(f), Some(d))
+        }
+        Some(ops) => {
+            if preds.len() <= slot {
+                preds.resize_with(slot + 1, || None);
+            }
+            let (leaves, leaf_derivs) = parts.into_iter().unzip();
+            preds[slot] = Some(PredMagnitude { ops, leaves, leaf_derivs });
+            (None, None)
+        }
+    }
+}
+
+/// Whether `e` reads the prediction `IPRED`.
+fn reads_ipred(e: &Expression) -> bool {
+    let mut hit = false;
+    visit_expr_nodes(e, &mut |n| {
+        hit |= matches!(n, Expression::Covariate(c) if c.eq_ignore_ascii_case("IPRED"));
+    });
+    hit
+}
+
+/// Lower a magnitude that reads `IPRED` (#3121) to a postfix program over `f` (`ops`) and
+/// its maximal prediction-free subtrees (`leaves`, one per `Push`, in order). `IPRED` is
+/// the natural-scale prediction, so under LTBS (`f` its log) it reads `exp(f)`.
+fn split_ipred(
+    e: &Expression, ltbs: bool, ops: &mut Vec<FOp>, leaves: &mut Vec<Expression>,
+) -> Result<(), String> {
+    split_ipred_node(e, ltbs, ops, leaves)?;
+    let mut depth = 0i32;
+    for op in ops.iter() {
+        depth += op.stack_effect();
+        if depth as usize > crate::stats::residual_error::FMAG_MAX_STACK {
+            return Err("the expression around `IPRED` nests too deeply".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn split_ipred_node(
+    e: &Expression, ltbs: bool, ops: &mut Vec<FOp>, leaves: &mut Vec<Expression>,
+) -> Result<(), String> {
+    if !reads_ipred(e) {
+        ops.push(FOp::Push);
+        leaves.push(e.clone());
+        return Ok(());
+    }
+    let (args, op): (Vec<&Expression>, FOp) = match e {
+        Expression::Covariate(_) => (vec![], if ltbs { FOp::ExpF } else { FOp::F }),
+        Expression::BinOp(l, op, r) => (
+            vec![l, r],
+            match op {
+                BinOp::Add => FOp::Add,
+                BinOp::Sub => FOp::Sub,
+                BinOp::Mul => FOp::Mul,
+                BinOp::Div => FOp::Div,
+                BinOp::Mod => return Err(ipred_unsupported("`%`")),
+                // A random-effect shape transform (#1716) reads an η, which a residual
+                // magnitude may not.
+                BinOp::Shape(..) => return Err(ipred_unsupported("a shape transform")),
+            },
+        ),
+        Expression::Power(b, x) => (vec![b, x], FOp::Pow),
+        Expression::UnaryFn(name, a) => (
+            vec![a],
+            match name.as_str() {
+                "exp" => FOp::Exp,
+                "log" | "ln" => FOp::Ln,
+                "sqrt" => FOp::Sqrt,
+                "abs" => FOp::Abs,
+                "inv_logit" | "expit" => FOp::InvLogit,
+                _ => return Err(ipred_unsupported(&format!("`{name}(...)`"))),
+            },
+        ),
+        // `min` / `max` desugar to a conditional, so name all three (#3125 review 3).
+        Expression::Conditional(..) => return Err(ipred_unsupported("an `if`, `min` or `max`")),
+        _ => return Err(ipred_unsupported("this construct")),
+    };
+    for a in args {
+        split_ipred_node(a, ltbs, ops, leaves)?;
+    }
+    ops.push(op);
+    Ok(())
+}
+
+fn ipred_unsupported(what: &str) -> String {
+    format!(
+        "{what} cannot take `IPRED`: a residual magnitude combines the prediction with \
+         `+ - * / ^`, `exp`, `log`, `sqrt`, `abs` and `inv_logit` only"
+    )
+}
+
 /// Build the custom residual-error magnitude (#484) from the `[error_model]`
 /// arguments, once covariate names are known: `single_error_args` for a plain
 /// statement, `endpoint_args` for a `CMT=N:` or `if/else` block (#2731). Returns
@@ -21933,6 +23102,7 @@ pub fn build_ruv_magnitude(
     single_error_args: &Option<(ErrorModel, Vec<String>, Option<String>)>,
     endpoint_args: &[EndpointMagnitudeArgs], sigma_names: &[String], theta_names: &[String],
     eta_names: &[String], covariate_decls: &Option<Vec<CovariateDecl>>, indiv_stmts: &[Statement],
+    weight: Option<&str>, ltbs: bool, prediction_names: &[String],
 ) -> Result<(Option<RuvMagnitude>, std::collections::HashSet<usize>, Vec<String>), String> {
     let mut used_thetas = std::collections::HashSet::new();
     let mut used_covs: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -21951,10 +23121,16 @@ pub fn build_ruv_magnitude(
     // `MACHEPS`. Returns the AST, its `Dual2` θ-program and the runtime closure.
     // Indexes the block only; a name is judged and expanded when a magnitude reads it.
     let indiv_scope = RuvIndivScope::new(indiv_stmts);
+    // `what` prefixes a parse error, `label` names the construct in a scope error, and
+    // `allow_ipred` admits the prediction (#3121): the magnitude then splits into a
+    // postfix program over `f` (`Some(ops)`) and its prediction-free parts, each lowered
+    // like any magnitude; otherwise the one part is the whole expression.
     let mut compile = |src: &str,
                        sigma_name: Option<&str>,
-                       what: &str|
-     -> Result<(RuvMagFn, RuvMagDerivProgram), String> {
+                       what: &str,
+                       label: &str,
+                       allow_ipred: bool|
+     -> Result<RuvParts, String> {
         // The scaled sigma resolves to a `Variable` (bound to 1.0 at eval);
         // unknown identifiers fall back to model covariates. TIME/time parse
         // as event-time built-ins. `MACHEPS`/`macheps`/`TAD`/`tad` must resolve
@@ -21983,9 +23159,7 @@ pub fn build_ruv_magnitude(
         // A name assigned in [individual_parameters] reads its value, as in every
         // other block (#2915). Substituted before validation, so the definition
         // is held to the same θ / covariate / TIME / TAD rule as inline text.
-        let what_long =
-            if sigma_name.is_some() { "residual-magnitude expression" } else { "power exponent" };
-        let inlined = resolve_ruv_indiv_names(&mut expr, &indiv_scope, theta_names, what_long)?;
+        let inlined = resolve_ruv_indiv_names(&mut expr, &indiv_scope, theta_names, label)?;
         if !inlined.is_empty() {
             // The parse recorded gather sites against the names as written; the
             // substituted tree may read other columns, or a literal (review 2).
@@ -21993,48 +23167,83 @@ pub fn build_ruv_magnitude(
             renormalize_rewritten_gathers(&mut expr)
                 .map_err(|e| format!("[error_model] {what} `{}`: {}", src, e))?;
         }
-        validate_ruv_expr(&expr, sigma_name, allowed_covs.as_deref()).map_err(|e| {
-            if inlined.is_empty() {
-                e
-            } else {
-                let names: Vec<String> = inlined.iter().map(|n| format!("`{n}`")).collect();
-                format!(
-                    "{e} (after substituting the [individual_parameters] definition of {})",
-                    names.join(", ")
-                )
-            }
-        })?;
-        // `note_theta_eta` counts a gather as every θ of its block (#1638): a
-        // magnitude reading `ERRSCALE[STUDY]` is θ-dependent, so GN must take its
-        // magnitude-aware fallback, and the levels are not "unreferenced". η is
-        // already refused by `validate_ruv_expr`, so `etas` stays empty.
-        let mut etas = std::collections::HashSet::new();
-        visit_expr_nodes(&expr, &mut |e: &Expression| {
-            note_theta_eta(e, &mut used_thetas, &mut etas);
-            if matches!(e, Expression::Variable(name) if name.eq_ignore_ascii_case("TAD")) {
-                uses_tad = true;
-            }
-        });
-        collect_covariates(&expr, &mut used_covs);
-        let deriv = compile_ruv_mag_deriv_program(&expr, sigma_name, theta_names.len());
-        let sig = sigma_name.map(|s| s.to_string());
-        let f: RuvMagFn = Box::new(move |theta, obs_cov, time, tad| {
-            let mut vars: HashMap<String, f64> = HashMap::new();
-            if let Some(s) = &sig {
-                vars.insert(s.clone(), 1.0);
-            }
-            vars.insert("TAD".to_string(), tad);
-            vars.insert("tad".to_string(), tad);
-            // Preserve the legacy covariate-map injection for any pre-built
-            // expression that still treats TIME as a covariate; parsed models
-            // now use the event-time built-in via `with_model_time`.
-            let mut cov = obs_cov.clone();
-            cov.insert("TIME".to_string(), time);
-            cov.insert("time".to_string(), time);
-            with_model_time(time, || eval_expression(&expr, theta, &[], &cov, &vars, &[]))
-        });
-        Ok((f, deriv))
+        let reads_pred = allow_ipred && reads_ipred(&expr);
+        // A declared `IPRED` column would be read as the prediction here and as the
+        // column everywhere else: two meanings with no message, refused as `TAD` is
+        // (#3125 review 1).
+        let declared = allowed_covs.iter().flatten().find(|c| c.eq_ignore_ascii_case("IPRED"));
+        if let Some(col) = declared.filter(|_| reads_pred) {
+            return Err(format!(
+                "[error_model] {label} `{src}` references `IPRED`, which here is the model's \
+                 individual prediction, but a covariate named `{col}` is also declared in \
+                 [covariates] and the rest of the model reads that column. To read the column, \
+                 rename it (in the data and in [covariates]); to read the prediction, drop \
+                 `{col}` from [covariates]"
+            ));
+        }
+        let (ops, parts) = if reads_pred {
+            let (mut ops, mut leaves) = (Vec::new(), Vec::new());
+            split_ipred(&expr, ltbs, &mut ops, &mut leaves)
+                .map_err(|e| format!("[error_model] {label} `{src}`: {e}"))?;
+            (Some(ops), leaves)
+        } else {
+            (None, vec![expr])
+        };
+        let mut lowered = Vec::with_capacity(parts.len());
+        for expr in parts {
+            validate_ruv_expr(&expr, sigma_name, allowed_covs.as_deref(), prediction_names, label)
+                .map_err(|e| {
+                    if inlined.is_empty() {
+                        e
+                    } else {
+                        let names: Vec<String> = inlined.iter().map(|n| format!("`{n}`")).collect();
+                        format!(
+                            "{e} (after substituting the [individual_parameters] definition of {})",
+                            names.join(", ")
+                        )
+                    }
+                })?;
+            // `note_theta_eta` counts a gather as every θ of its block (#1638): a
+            // magnitude reading `ERRSCALE[STUDY]` is θ-dependent, so GN must take its
+            // magnitude-aware fallback, and the levels are not "unreferenced". η is
+            // already refused by `validate_ruv_expr`, so `etas` stays empty.
+            let mut etas = std::collections::HashSet::new();
+            visit_expr_nodes(&expr, &mut |e: &Expression| {
+                note_theta_eta(e, &mut used_thetas, &mut etas);
+                if matches!(e, Expression::Variable(name) if name.eq_ignore_ascii_case("TAD")) {
+                    uses_tad = true;
+                }
+            });
+            collect_covariates(&expr, &mut used_covs);
+            let deriv = compile_ruv_mag_deriv_program(&expr, sigma_name, theta_names.len());
+            let sig = sigma_name.map(|s| s.to_string());
+            let f: RuvMagFn = Box::new(move |theta, obs_cov, time, tad| {
+                let mut vars: HashMap<String, f64> = HashMap::new();
+                if let Some(s) = &sig {
+                    vars.insert(s.clone(), 1.0);
+                }
+                vars.insert("TAD".to_string(), tad);
+                vars.insert("tad".to_string(), tad);
+                // Preserve the legacy covariate-map injection for any pre-built
+                // expression that still treats TIME as a covariate; parsed models
+                // now use the event-time built-in via `with_model_time`.
+                let mut cov = obs_cov.clone();
+                cov.insert("TIME".to_string(), time);
+                cov.insert("time".to_string(), time);
+                with_model_time(time, || eval_expression(&expr, theta, &[], &cov, &vars, &[]))
+            });
+            lowered.push((f, deriv));
+        }
+        Ok((ops, lowered))
     };
+    // `weight =` is a property of the datum (#1029): validated on its own text first, so
+    // a refusal names what the user wrote rather than the magnitude it desugars into.
+    if let (Some(w), Some((em, args, _))) = (weight, single_error_args) {
+        let slot = usize::from(!matches!(em, ErrorModel::Additive));
+        let sigma = args.get(slot).and_then(|a| arg_sigma_name(a, sigma_names).ok());
+        compile(w, sigma.as_deref(), "`weight =`", "`weight =` expression", false)?;
+    }
+    let mut per_sigma_pred: Vec<Option<PredMagnitude>> = Vec::new();
 
     let mut per_sigma: Vec<Option<RuvMagFn>> = Vec::with_capacity(args.len());
     let mut per_sigma_deriv: Vec<Option<RuvMagDerivProgram>> = Vec::with_capacity(args.len());
@@ -22048,9 +23257,11 @@ pub fn build_ruv_magnitude(
             continue;
         }
         any = true;
-        let (f, deriv) = compile(trimmed, Some(&sigma_name), "magnitude")?;
-        per_sigma.push(Some(f));
-        per_sigma_deriv.push(Some(deriv));
+        let k = per_sigma.len();
+        let parts = compile(trimmed, Some(&sigma_name), "magnitude", RUV_MAG_LABEL, true)?;
+        let (f, deriv) = place_ruv_parts(parts, k, &mut per_sigma_pred);
+        per_sigma.push(f);
+        per_sigma_deriv.push(deriv);
     }
     // A `CMT=N:` or `if/else` block: each endpoint gets its own table over the flat
     // sigma vector, so one sigma can carry a factor on one endpoint and none on
@@ -22060,6 +23271,7 @@ pub fn build_ruv_magnitude(
         let mut table = EndpointMagnitude {
             per_sigma: std::iter::repeat_with(|| None).take(sigma_names.len()).collect(),
             per_sigma_deriv: vec![None; sigma_names.len()],
+            per_sigma_pred: Vec::new(),
         };
         let mut claimed: Vec<usize> = Vec::with_capacity(ep.args.len());
         let mut has_expr = false;
@@ -22085,10 +23297,11 @@ pub fn build_ruv_magnitude(
                 continue;
             }
             has_expr = true;
-            let (f, deriv) = compile(trimmed, Some(sigma_name), "magnitude")
+            let parts = compile(trimmed, Some(sigma_name), "magnitude", RUV_MAG_LABEL, true)
                 .map_err(|e| at_error_endpoint(&ep.label, e))?;
-            table.per_sigma[slot] = Some(f);
-            table.per_sigma_deriv[slot] = Some(deriv);
+            let (f, deriv) = place_ruv_parts(parts, slot, &mut table.per_sigma_pred);
+            table.per_sigma[slot] = f;
+            table.per_sigma_deriv[slot] = deriv;
         }
         if has_expr {
             per_endpoint.insert(ep.key, table);
@@ -22118,7 +23331,8 @@ pub fn build_ruv_magnitude(
             ));
         }
         any = true;
-        let (f, deriv) = compile(trimmed, None, "power exponent")?;
+        let (_, mut parts) = compile(trimmed, None, "power exponent", "power exponent", false)?;
+        let (f, deriv) = parts.pop().expect("a power exponent lowers to one part");
         per_sigma_exponent =
             std::iter::repeat_with(|| None).take(sigma_names.len().max(1)).collect();
         per_sigma_exponent_deriv =
@@ -22139,6 +23353,7 @@ pub fn build_ruv_magnitude(
         rm.per_sigma_exponent_deriv = per_sigma_exponent_deriv;
         rm.uses_tad = uses_tad;
         rm.per_endpoint = per_endpoint;
+        rm.per_sigma_pred = per_sigma_pred;
         Some(rm)
     } else {
         None
@@ -22235,6 +23450,9 @@ pub fn build_pk_param_fn(
     // closure AND carried in the program's `pk_var_slots` — the readout needs their
     // exact `∂/∂(θ,η)`. Empty for ODE models and readout-free models.
     readout_extra_slots: &[(String, usize)],
+    // Upper-cased identifiers the reading blocks other than `[error_model]` read
+    // (`collect_read_identifiers`): the names something besides it reads (#3349).
+    read_outside_error_model: &HashSet<String>,
     n_theta_base: usize,
     n_eta_extended: usize,
     #[cfg(feature = "nn")] covariate_nns: &[crate::nn::CovariateNn],
@@ -22286,7 +23504,7 @@ pub fn build_pk_param_fn(
     // (`STEP = if (TIME > 5) 1 else 0`) route through the per-event evaluation
     // path. (A genuine `if`-statement block survives resolution and was detected
     // either way; the conditional-expression form regressed silently — #610.)
-    let stmts_use_time = stmts_use_time_builtin(&stmts_resolved);
+    let reads_time_builtin = stmts_use_time_builtin(&stmts_resolved);
 
     resolve_variable_indices(&mut stmts_resolved, &var_idx, &cov_idx, None);
 
@@ -22541,9 +23759,18 @@ pub fn build_pk_param_fn(
     };
     let pk_slot_indices = pk_var_slots.iter().map(|&(slot, _)| slot).collect();
     // A direct `pk(...=TIME)` mapping is desugared into a `__ferx_pktime_* = TIME`
-    // statement upstream (#486), so `stmts_use_time` already covers it — no separate
+    // statement upstream (#486), so `reads_time_builtin` already covers it — no separate
     // literal-TIME-binding term is needed.
-    let uses_time_builtin = stmts_use_time;
+    let uses_time_builtin = reads_time_builtin
+        && time_reaches_beyond_error_model(
+            &stmts_owned,
+            n_vars,
+            &vars_in_order,
+            // An ODE model gives every name a slot, so its `pk_var_slots` name no
+            // reader; its `[odes]` text does, and the scan covers it.
+            if is_analytical_pk { &pk_var_slots } else { &[] },
+            read_outside_error_model,
+        );
     let indiv_param_program = IndivParamProgram {
         stmts: stmts_owned.clone(),
         n_vars,
@@ -22554,6 +23781,7 @@ pub fn build_pk_param_fn(
         n_eta: n_eta_extended,
         cov_names: cov_names_for_lookup.clone(),
         uses_time_builtin,
+        reads_time_builtin,
         // `all_var_names` starts as a copy of `var_names` (= `indiv_param_names`)
         // and only appends if-body names after it, so this prefix length is exactly
         // the top-level individual parameters (#1356).
@@ -22618,9 +23846,11 @@ pub fn build_pk_param_fn(
             // `Expression::Time` / `Op::PushTime` (including the desugared
             // `__ferx_pktime_* = TIME` parameters, #486) read the model-time
             // thread-local, so set it here for the duration of this evaluation. Gated
-            // on `uses_time_builtin` so models that don't use the built-in (the common
-            // case) pay nothing for the guard (#610).
-            let _time_guard = uses_time_builtin.then(|| ModelTimeGuard::enter(time));
+            // on `reads_time_builtin` so models that don't use the built-in (the common
+            // case) pay nothing for the guard (#610), and not on the routing flag
+            // `uses_time_builtin`: a name only `[error_model]` reads still gets its
+            // value at `time` when a caller reads it back (#3349).
+            let _time_guard = reads_time_builtin.then(|| ModelTimeGuard::enter(time));
             // Pre-compute each NN's forward output once per call. The
             // indexed evaluator reads `nn_outputs[nn_idx][output_idx]` for
             // every `Expression::NnOutput` it visits, so multiple `.CL`,
@@ -22867,7 +24097,8 @@ pub const UNARY_FN_ARM_MISSING: &str =
 /// parser desugars plus the conditions-only `present`.
 pub fn supported_function_list() -> String {
     format!(
-        "{}, min(a, b), max(a, b), clamp(x, lo, hi), present(x) (conditions only)",
+        "{}, min(a, b), max(a, b), clamp(x, lo, hi), boxcox(eta, lambda), tdist(eta, nu), \
+         johndraper(eta, lambda), present(x) (conditions only)",
         SUPPORTED_UNARY_FNS.join(", ")
     )
 }
@@ -23777,6 +25008,12 @@ pub enum BinOp {
     Div,
     /// Euclidean remainder — result always non-negative for positive divisor.
     Mod,
+    /// A random-effect shape transform `h(l; r)` — `boxcox(η, λ)`,
+    /// `tdist(η, ν)`, `johndraper(η, λ)` — or, for the symbolic partials only,
+    /// one of its first derivatives (#1716). A binary operator rather than a
+    /// node of its own, so every walker that recurses into a `BinOp`'s operands
+    /// sees the η inside it; the kernel is `crate::parser::eta_shape::shape_g`.
+    Shape(crate::parser::eta_shape::ShapeKind, crate::parser::eta_shape::ShapeOut),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -24083,42 +25320,24 @@ pub fn map_condition_operands<'a>(
 ///
 /// The readout is read from its source text, where a block lifted into `__ferx_ro_g{n}` by the #1636
 /// desugaring is still the gather it is; the statements that desugaring appends to `stmts` only
-/// re-state a readout read, so they add no share. The propagation is a fixpoint over assignment
-/// order, so a forward reference cannot be missed by a single pass. `only_eta` restricts the η
-/// taint to one slot of the extended η vector (#1649): each [`EtaCoupling::share`] is this question
-/// asked of one random effect.
+/// re-state a readout read, so they add no share. Both propagations are fixpoints over assignment
+/// order (`eta_tainted_names` for the η one). `only_eta` restricts the η taint to one slot of the
+/// extended η vector (#1649): each [`EtaCoupling::share`] is this question asked of one random
+/// effect.
 pub fn block_shares_scale_with_eta(
     stmts: &[Statement], readout: &[Expression], endpoint_labels: &[&'static str], block: &str,
     only_eta: Option<usize>,
 ) -> Option<ScaleShare> {
-    /// Every `(lhs, rhs)` assignment in source order, `if`-branches included.
-    fn assignments<'a>(stmts: &'a [Statement], out: &mut Vec<(Option<&'a str>, &'a Expression)>) {
-        for s in stmts {
-            match s {
-                Statement::Assign(n, e) => out.push((Some(n.as_str()), e)),
-                Statement::If { branches, else_body } => {
-                    for (_, body) in branches {
-                        assignments(body, out);
-                    }
-                    if let Some(eb) = else_body {
-                        assignments(eb, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
     let mut assigns = Vec::new();
     assignments(stmts, &mut assigns);
     let n_y = readout.len() - endpoint_labels.len();
     // `None` is the readout: it is read, never assigned to.
     assigns.extend(readout.iter().map(|e| (None, e)));
     let first_readout = assigns.len() - readout.len();
+    let eta_tainted = eta_tainted_names(&assigns, only_eta);
     let mut block_tainted: Vec<&str> = Vec::new();
-    let mut eta_tainted: Vec<&str> = Vec::new();
     loop {
-        let before = (block_tainted.len(), eta_tainted.len());
+        let before = block_tainted.len();
         for (at, (lhs, rhs)) in assigns.iter().enumerate() {
             let mut reads_block = false;
             let mut reads_eta = false;
@@ -24150,15 +25369,122 @@ pub fn block_shares_scale_with_eta(
                 if reads_block && !block_tainted.contains(&lhs) {
                     block_tainted.push(lhs);
                 }
-                if (reads_eta || eta_via.is_some()) && !eta_tainted.contains(&lhs) {
-                    eta_tainted.push(lhs);
-                }
             }
         }
-        if (block_tainted.len(), eta_tainted.len()) == before {
+        if block_tainted.len() == before {
             return None;
         }
     }
+}
+
+/// Every `(lhs, rhs)` assignment of `stmts` in source order, `if`-branches included.
+fn assignments<'a>(stmts: &'a [Statement], out: &mut Vec<(Option<&'a str>, &'a Expression)>) {
+    for s in stmts {
+        match s {
+            Statement::Assign(n, e) => out.push((Some(n.as_str()), e)),
+            Statement::If { branches, else_body } => {
+                for (_, body) in branches {
+                    assignments(body, out);
+                }
+                if let Some(eb) = else_body {
+                    assignments(eb, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether `expr` reads a random effect: an `Eta` node (only slot `only_eta`, when given) or a
+/// name in `tainted`.
+fn expr_reads_eta(expr: &Expression, tainted: &[&str], only_eta: Option<usize>) -> bool {
+    let mut reads = false;
+    visit_expr_nodes(expr, &mut |n| match n {
+        Expression::Eta(i) => reads |= only_eta.is_none_or(|k| k == *i),
+        Expression::Variable(v) => reads |= tainted.contains(&v.as_str()),
+        _ => {}
+    });
+    reads
+}
+
+/// The assigned names whose value depends on a random effect through any chain of assignments
+/// (`assigns` as [`assignments`] lists them; a `None` left-hand side is read, never assigned). A
+/// fixpoint over assignment order, so a forward reference or a reassignment cannot be missed by a
+/// single pass. `only_eta` restricts the taint to one slot of the extended η vector (#1649).
+fn eta_tainted_names<'a>(
+    assigns: &[(Option<&'a str>, &'a Expression)], only_eta: Option<usize>,
+) -> Vec<&'a str> {
+    let mut tainted: Vec<&str> = Vec::new();
+    loop {
+        let before = tainted.len();
+        for (lhs, rhs) in assigns {
+            if let Some(lhs) = *lhs {
+                if !tainted.contains(&lhs) && expr_reads_eta(rhs, &tainted, only_eta) {
+                    tainted.push(lhs);
+                }
+            }
+        }
+        if tainted.len() == before {
+            return tainted;
+        }
+    }
+}
+
+/// Whether the prediction has a kink an inner search can stall at (#3210): an `if`, `min`, `max` or
+/// `clamp` (each a `Conditional` once desugared), `abs`, `floor`, `ceil` or `round` whose
+/// condition or operand depends on a random effect or a state, in an `[individual_parameters]`
+/// statement (block `if` conditions included) or a `y` readout (`readout`, as [`readout_y_exprs`]
+/// gives it). A branch on time or a covariate alone is smooth in η and does not count. Not read:
+/// `[odes]` right-hand sides, `[derived]`, and event times, so an η-moved switch or dose end that
+/// crosses an observation is a kink this misses (the gain measured on #3210 was 7.8e-7).
+fn prediction_has_kink(stmts: &[Statement], readout: &[Expression], states: &StateInputs) -> bool {
+    let mut assigns = Vec::new();
+    assignments(stmts, &mut assigns);
+    let eta = eta_tainted_names(&assigns, None);
+    let tainted = |e: &Expression| {
+        let mut state = false;
+        visit_expr_nodes(e, &mut |n| {
+            if let Expression::Variable(v) | Expression::Covariate(v) = n {
+                state |= states.is_state(v);
+            }
+        });
+        state || expr_reads_eta(e, &eta, None)
+    };
+    let cond_tainted = |c: &Condition| {
+        let mut t = false;
+        visit_condition_nodes(c, &mut |n| t |= tainted(n));
+        t
+    };
+    let kinked = |e: &Expression| {
+        let mut k = false;
+        visit_expr_nodes(e, &mut |n| {
+            k |= match n {
+                Expression::Conditional(c, _, _) => cond_tainted(c),
+                Expression::UnaryFn(f, a) => {
+                    matches!(f.as_str(), "abs" | "floor" | "ceil" | "round") && tainted(a)
+                }
+                _ => false,
+            }
+        });
+        k
+    };
+    fn conditions<'a>(stmts: &'a [Statement], out: &mut Vec<&'a Condition>) {
+        for s in stmts {
+            if let Statement::If { branches, else_body } = s {
+                for (c, body) in branches {
+                    out.push(c);
+                    conditions(body, out);
+                }
+                if let Some(eb) = else_body {
+                    conditions(eb, out);
+                }
+            }
+        }
+    }
+    let mut conds = Vec::new();
+    conditions(stmts, &mut conds);
+    conds.into_iter().any(cond_tainted)
+        || assigns.iter().map(|(_, e)| *e).chain(readout).any(kinked)
 }
 
 /// The name a readout leaf takes for "some state" when `y` is a state by
@@ -25255,6 +26581,11 @@ impl ProfileWalk<'_, '_> {
             Expression::BinOp(_, BinOp::Mod, _) => {
                 fail(ProfileRouteBreak::Construct("a remainder (`mod`)".into()))
             }
+            // Nonlinear in both arguments: the generic arm below would read
+            // `boxcox(β·WT, 0.5)` as a data-scaled β.
+            Expression::BinOp(_, BinOp::Shape(kind, _), _) => {
+                fail(ProfileRouteBreak::Construct(format!("`{}(...)`", kind.name())))
+            }
             Expression::BinOp(l, op, r) => {
                 let (a, b) = (self.affine(l, at, site)?, self.affine(r, at, site)?);
                 match (op, a, b) {
@@ -25545,6 +26876,34 @@ pub fn stmts_assign_mixnum(stmts: &[Statement]) -> bool {
         }
         _ => false,
     })
+}
+
+/// Whether a `TIME` read in the resolved `[individual_parameters]` program reaches a
+/// var slot the dynamics read (#3349). A slot is exempt only when it is a top-level
+/// name (`var_names`, the leading slots) that no block but `[error_model]` names, that
+/// is not an analytical model's structural slot (`structural_slots`: a desugared
+/// `pk(cl=TIME)` writes one no block's text names, #486), and that the engine does not
+/// read by name as a dose attribute (`F1`, `ALAG2`, `D1`, …; #993). `[error_model]`
+/// substitutes such a name's definition and evaluates it per observation (#2915), so
+/// it needs no per-event parameter route. A name assigned inside an `if` (a slot past
+/// `var_names`) always counts. Taint propagates through slots
+/// ([`compute_time_dependent_mask`]), so an intermediate that feeds a structural slot
+/// counts through that slot.
+fn time_reaches_beyond_error_model(
+    stmts: &[Statement], n_vars: usize, var_names: &[String], structural_slots: &[(usize, usize)],
+    read_outside_error_model: &HashSet<String>,
+) -> bool {
+    let exempt = |slot: usize| {
+        var_names.get(slot).is_some_and(|name| {
+            !structural_slots.iter().any(|&(_, v)| v == slot)
+                && !read_outside_error_model.contains(&name.to_ascii_uppercase())
+                && engine_dose_attr(name, false).is_none()
+        })
+    };
+    compute_time_dependent_mask(stmts, n_vars)
+        .iter()
+        .enumerate()
+        .any(|(slot, &timed)| timed && !exempt(slot))
 }
 
 pub fn compiled_model_uses_time_builtin(model: &CompiledModel) -> bool {
@@ -26033,7 +27392,9 @@ pub const PKTIME_SYNTH_PREFIX: &str = "__ferx_pktime_";
 /// ([`PKTIME_SYNTH_PREFIX`]). User-facing per-subject output skips these so the synthetic
 /// parameters never surface as sdtab / fit-output columns.
 pub fn is_synthetic_readout_param(name: &str) -> bool {
-    name.starts_with(READOUT_SYNTH_PREFIX) || name.starts_with(PKTIME_SYNTH_PREFIX)
+    name.starts_with(READOUT_SYNTH_PREFIX)
+        || name.starts_with(PKTIME_SYNTH_PREFIX)
+        || name.starts_with(ROUTE_LAG_SYNTH_PREFIX)
 }
 
 /// A θ/η reference desugared out of a Form-C readout into a synthetic individual
@@ -26850,7 +28211,7 @@ pub fn used_sigma_names(
         }
     };
     match parsed {
-        ParsedErrorModel::Single(_, args, _) => {
+        ParsedErrorModel::Single(_, args, ..) => {
             for a in args {
                 scan(a, &mut out);
             }
@@ -27120,6 +28481,7 @@ pub fn eval_expr<E: EvalEnv>(
                         l.rem_euclid(r)
                     }
                 }
+                BinOp::Shape(kind, out) => crate::parser::eta_shape::shape_f64(*kind, *out, l, r),
             }
         }
         Expression::UnaryFn(name, arg) => {
@@ -27318,7 +28680,9 @@ pub enum Op {
     IsPresent,
     JumpIfFalse(u32), // pops top; jumps to bytecode index if value == 0.0
     Jump(u32),
-    Mod,   // rem_euclid (binary)
+    Mod, // rem_euclid (binary)
+    /// `h(a; b)`, a random-effect shape transform (binary; #1716).
+    Shape(crate::parser::eta_shape::ShapeKind),
     Floor, // unary
     Ceil,  // unary
     Round, // unary
@@ -27391,6 +28755,7 @@ pub fn ip_op_cost(op: &Op) -> u32 {
         | Op::Cos
         | Op::Pnorm => 20,
         Op::Div | Op::Mod => 4,
+        Op::Shape(_) => 30,
         _ => 1,
     }
 }
@@ -27451,6 +28816,7 @@ pub fn ip_deps_bytecode(bc: &Bytecode, d: &mut IpStmtDeps) {
             | Op::JumpIfFalse(_)
             | Op::Jump(_)
             | Op::Mod
+            | Op::Shape(_)
             | Op::Floor
             | Op::Ceil
             | Op::Round => {}
@@ -27621,6 +28987,7 @@ pub fn ip_op_pops(op: &Op) -> Option<usize> {
         | Op::Div
         | Op::Pow
         | Op::Mod
+        | Op::Shape(_)
         | Op::CmpLt
         | Op::CmpLe
         | Op::CmpGt
@@ -27953,7 +29320,7 @@ pub const IP_CACHE_WAYS: usize = 64;
 /// One memoized evaluation of a model's η-independent prefix.
 ///
 /// `model_id` distinguishes the closures of different `CompiledModel`s sharing a
-/// worker thread (a joint PK-TTE fit, a `ferx-tools` search, a test binary), so
+/// worker thread (a joint PK-TTE fit, a `ferx-search` run, a test binary), so
 /// a stale entry from another model can never be served: it is compared, not
 /// assumed.
 #[derive(Debug, Default)]
@@ -28270,6 +29637,7 @@ pub fn scan_stack_depth(ops: &[Op]) -> (i32, i32) {
             | Op::Mul
             | Op::Div
             | Op::Mod
+            | Op::Shape(_)
             | Op::Pow
             | Op::CmpLt
             | Op::CmpLe
@@ -28393,6 +29761,10 @@ pub fn compile_expr_into(bc: &mut Bytecode, expr: &Expression) {
                 BinOp::Mul => Op::Mul,
                 BinOp::Div => Op::Div,
                 BinOp::Mod => Op::Mod,
+                BinOp::Shape(kind, crate::parser::eta_shape::ShapeOut::Value) => Op::Shape(*kind),
+                // The partial nodes exist only in the symbolic
+                // `IndivParamPartials`, which nothing compiles (#145).
+                BinOp::Shape(_, out) => unreachable!("compile_bytecode: shape partial {out:?}"),
             });
         }
         Expression::Power(base, exp) => {
@@ -28643,6 +30015,7 @@ pub fn eval_bytecode_lanes<L: Lane>(
             Op::Div => binary!(|a, b| if b.abs() < 1e-30 { 0.0 } else { a / b }),
             Op::Pow => binary!(|b, e| b.powf(e)),
             Op::Mod => binary!(|a, b| if b.abs() < 1e-30 { 0.0 } else { a.rem_euclid(b) }),
+            Op::Shape(kind) => binary!(|eta, s| crate::parser::eta_shape::shape_g(kind, eta, s)),
             Op::Exp => unary!(|v| v.exp()),
             Op::Ln => unary!(|v| (if v >= 1e-30 { v } else { 1e-30 }).ln()),
             Op::Sqrt => unary!(|v| (if v >= 0.0 { v } else { 0.0 }).sqrt()),
@@ -28724,24 +30097,7 @@ pub fn apply_unary<T: crate::sens::num::vm::VmNum>(op: Op, v: T) -> T {
     match op {
         Op::Exp => v.exp(),
         Op::Ln => v.guard_floor(1e-30).ln(),
-        // A positive argument is the type's own `sqrt`. Anything else is a constant, so the
-        // derivative there is zero (`PkNum::sqrt`'s convention, #2892): `inf · 0` would otherwise put
-        // a `NaN` in the jets, whose bits optimised code does not reproduce from one route to
-        // the next (#2844). The value is the `f64` lane VM's (`eval_bytecode`): `±0` passes
-        // through as `sqrt(±0) = ±0`, and a negative or `NaN` argument floors to `+0`. The
-        // `v >= 0` test, not `f64::max`, whose signed-zero result is not specified.
-        // The tests are recordable branches (`val` would fail a recording, #2786); the
-        // `±0` case is the value as a constant, so a zero keeps its sign.
-        Op::Sqrt => {
-            use crate::sens::num::BranchCmp::{Ge, Gt};
-            if v.br_cmp_c(Gt, 0.0) {
-                v.sqrt()
-            } else if v.br_cmp_c(Ge, 0.0) {
-                v.value_only()
-            } else {
-                T::from_f64(0.0)
-            }
-        }
+        Op::Sqrt => v.sqrt_vm(),
         Op::Abs => v.abs(),
         // Constants of the value (no derivative), recorded as primitives by a recording type.
         Op::Floor => v.floor_c(),
@@ -28948,6 +30304,12 @@ pub fn eval_bytecode_range_g<T: crate::sens::num::vm::VmNum>(
                 let e = pop!();
                 let b = pop!();
                 push!(b.pow(e));
+            }
+            // The same kernel the `f64` VM runs, over `T`: exact jets (#1716).
+            Op::Shape(kind) => {
+                let s = pop!();
+                let eta = pop!();
+                push!(crate::parser::eta_shape::shape_g(kind, eta, s));
             }
             Op::Mod => {
                 let b = pop!();
@@ -29510,88 +30872,216 @@ pub fn stmts_read_slots(stmts: &[Statement], slots: &[usize]) -> bool {
 /// The statements the **PK block** depends on: the RHS with the injected
 /// joint-PK-TTE hazard lines (`d/dt(__chz_*)`, slots in `chz_state_slots`)
 /// removed, and with every assignment removed that no retained derivative line
-/// reads, directly or through a chain of intermediates (#1279).
+/// reads, directly or through a chain of intermediates (#1279) — the
+/// `live_statements` of every other derivative row. Kill-aware (#1931): an
+/// assignment a later one overwrites on every path before any retained read is
+/// removed too.
 ///
-/// A fixpoint over the set of *live* assignment targets: start with none live,
-/// cut, then mark live every target the cut program reads, and repeat until the
-/// set stops growing. It only grows, so it terminates. Flow-insensitive — a
-/// target is live if *any* retained statement reads it, wherever the read sits —
-/// which can only keep more than strictly needed, never less.
-///
-/// An `if` survives when any arm keeps a statement, with the conditions up to and
-/// including the last such arm (all of them when the `else` keeps one), so a
-/// condition guarding a retained statement still counts as a read and one that
-/// only follows it does not. An
-/// unresolved `Assign` / `DiffEq` has no slot to test and is always kept, and
+/// An unresolved `Assign` / `DiffEq` has no slot to test and is always kept, and
 /// `DiffEqIdx` / `AssignIdx` are matched alongside the bytecode forms: silently
 /// dropping a shape this does not model would narrow the flag, not widen it.
-pub fn pk_block_statements(stmts: &[Statement], chz_state_slots: &[usize]) -> Vec<Statement> {
-    fn cut(stmts: &[Statement], chz: &[usize], live: &[usize]) -> Vec<Statement> {
-        stmts
-            .iter()
-            .filter_map(|s| match s {
-                Statement::DiffEqBc(k, _) | Statement::DiffEqIdx(k, _) => {
-                    (!chz.contains(k)).then(|| s.clone())
+pub fn pk_block_statements(
+    stmts: &[Statement], chz_state_slots: &[usize], n_vars: usize,
+) -> Vec<Statement> {
+    let spec = slot_live_spec(n_vars);
+    let mut live: HashSet<Def<usize>> = HashSet::new();
+    collect_derivs(stmts, &spec, &mut live);
+    live.retain(|d| !matches!(d, Def::Deriv(k) if chz_state_slots.contains(k)));
+    live_statements(stmts, &spec, &mut live)
+}
+
+/// What a statement defines, for [`live_statements`]: a variable, or the derivative row
+/// of a state. The two are different cells — `d/dt(X)` writes `du`, not the slot a read of
+/// `X` sees — so a derivative write never kills a state read, nor the reverse.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Def<K> {
+    Var(K),
+    Deriv(K),
+}
+
+/// How [`live_statements`] sees one program's statements: `def` names what a non-`if`
+/// statement writes (`None` for one it cannot attribute, which is kept and kills nothing),
+/// `reads` / `cond_reads` the variables a non-`if` statement / a condition reads.
+struct LiveSpec<'a, K> {
+    def: Box<dyn Fn(&Statement) -> Option<Def<K>> + 'a>,
+    reads: Box<dyn Fn(&Statement) -> Vec<K> + 'a>,
+    cond_reads: Box<dyn Fn(&Condition) -> Vec<K> + 'a>,
+}
+
+/// Insert every `Def::Deriv` the program writes into `out`.
+fn collect_derivs<K: Clone + Eq + std::hash::Hash>(
+    stmts: &[Statement], spec: &LiveSpec<'_, K>, out: &mut HashSet<Def<K>>,
+) {
+    for s in stmts {
+        match s {
+            Statement::If { branches, else_body } => {
+                for (_, b) in branches {
+                    collect_derivs(b, spec, out);
                 }
-                Statement::AssignBc(t, _) | Statement::AssignIdx(t, _) => {
-                    live.contains(t).then(|| s.clone())
+                if let Some(b) = else_body {
+                    collect_derivs(b, spec, out);
                 }
-                Statement::Assign(..) | Statement::DiffEq(..) => Some(s.clone()),
-                Statement::If { branches, else_body } => {
-                    let mut branches: Vec<(Condition, Vec<Statement>)> =
-                        branches.iter().map(|(c, b)| (c.clone(), cut(b, chz, live))).collect();
-                    let else_body =
-                        else_body.as_deref().map(|b| cut(b, chz, live)).filter(|b| !b.is_empty());
-                    // Arm `k` runs only after conditions `0..k` failed, so a retained
-                    // arm depends on its own condition and every earlier one — never
-                    // on a later one. Keep the condition prefix through the last live
-                    // arm (all of them when the `else` survives), as
-                    // `chz_dependency_slice` does: a trailing `else if (TT > 5)` whose
-                    // arm fed only the hazard must not make `TT` live.
-                    if else_body.is_none() {
-                        let live_arms =
-                            branches.iter().rposition(|(_, b)| !b.is_empty()).map_or(0, |k| k + 1);
-                        branches.truncate(live_arms);
-                    }
-                    (!branches.is_empty()).then_some(Statement::If { branches, else_body })
+            }
+            _ => {
+                if let Some(d @ Def::Deriv(_)) = (spec.def)(s) {
+                    out.insert(d);
                 }
-            })
-            .collect()
-    }
-    fn targets(stmts: &[Statement], out: &mut Vec<usize>) {
-        for s in stmts {
-            match s {
-                Statement::AssignBc(t, _) | Statement::AssignIdx(t, _) => {
-                    if !out.contains(t) {
-                        out.push(*t);
-                    }
-                }
-                Statement::If { branches, else_body } => {
-                    for (_, b) in branches {
-                        targets(b, out);
-                    }
-                    if let Some(b) = else_body {
-                        targets(b, out);
-                    }
-                }
-                _ => {}
             }
         }
     }
-    let mut all = Vec::new();
-    targets(stmts, &mut all);
-    let mut live: Vec<usize> = Vec::new();
-    loop {
-        let kept = cut(stmts, chz_state_slots, &live);
-        let before = live.len();
-        for t in &all {
-            if !live.contains(t) && stmts_read_slots(&kept, &[*t]) {
-                live.push(*t);
+}
+
+/// **Dead-store elimination** (#1931): the statements of `stmts` that can affect a cell in
+/// `live` (the cells read after `stmts`, on entry), and on return `live` holds the cells
+/// read before `stmts` writes them. One backward pass; statements run in order on a buffer
+/// re-zeroed per call, so no fixpoint is needed.
+///
+/// * A statement writing a live cell is kept, and puts what it reads in. Its write is a
+///   **kill**: what is read below it sees its value, not the one before.
+/// * An `if` takes the **union over paths**: each arm walked back from the live-out set (its
+///   own kills are real on its path), plus the live-out set itself for the fall-through
+///   when there is no `else`. A write inside one arm never kills for the other path — the
+///   false accept a kill-aware analysis must not make.
+/// * **Control dependence per arm**: arm `k` runs only when conditions `0..k` were all false
+///   and its own is true, so a kept `if` keeps — and reads — conditions `0..=k` through its
+///   last kept arm, all of them when the `else` keeps something, and no later one. Adding
+///   every condition over-refuses a `TIME`-reading condition on a sibling arm (round-2
+///   review of PR #1924); adding only the kept arm's own under-approximates.
+fn live_statements<K: Clone + Eq + std::hash::Hash>(
+    stmts: &[Statement], spec: &LiveSpec<'_, K>, live: &mut HashSet<Def<K>>,
+) -> Vec<Statement> {
+    let mut kept: Vec<Statement> = Vec::new();
+    for s in stmts.iter().rev() {
+        match s {
+            Statement::If { branches, else_body } => {
+                let out = live.clone();
+                let mut before = if else_body.is_some() { HashSet::new() } else { out.clone() };
+                let mut arm = |body: &[Statement]| {
+                    let mut l = out.clone();
+                    let k = live_statements(body, spec, &mut l);
+                    before.extend(l);
+                    k
+                };
+                let mut arms: Vec<(Condition, Vec<Statement>)> =
+                    branches.iter().map(|(c, b)| (c.clone(), arm(b))).collect();
+                let else_kept = else_body.as_deref().map(&mut arm).filter(|b| !b.is_empty());
+                if else_kept.is_none() {
+                    arms.truncate(
+                        arms.iter().rposition(|(_, b)| !b.is_empty()).map_or(0, |k| k + 1),
+                    );
+                }
+                for (c, _) in &arms {
+                    before.extend((spec.cond_reads)(c).into_iter().map(Def::Var));
+                }
+                *live = before;
+                if !arms.is_empty() {
+                    kept.push(Statement::If { branches: arms, else_body: else_kept });
+                }
+            }
+            _ => {
+                let def = (spec.def)(s);
+                if def.as_ref().is_some_and(|d| !live.remove(d)) {
+                    continue;
+                }
+                live.extend((spec.reads)(s).into_iter().map(Def::Var));
+                kept.push(s.clone());
             }
         }
-        if live.len() == before {
-            return kept;
+    }
+    kept.reverse();
+    kept
+}
+
+/// Every variable a [`live_statements`] result reads: its statements' reads and its kept
+/// conditions'.
+fn kept_reads<K: Clone + Eq + std::hash::Hash>(
+    stmts: &[Statement], spec: &LiveSpec<'_, K>, out: &mut HashSet<K>,
+) {
+    for s in stmts {
+        match s {
+            Statement::If { branches, else_body } => {
+                for (c, b) in branches {
+                    out.extend((spec.cond_reads)(c));
+                    kept_reads(b, spec, out);
+                }
+                if let Some(b) = else_body {
+                    kept_reads(b, spec, out);
+                }
+            }
+            _ => out.extend((spec.reads)(s)),
         }
+    }
+}
+
+/// The variable names (upper-cased) the name-based, unresolved `[odes]` program reads on a
+/// path to some derivative row: the reads of its [`live_statements`], every row live. A
+/// resolved statement carries no name, so it is kept and reads nothing — the resolved forms
+/// do not occur before `resolve_variable_indices`.
+fn live_variable_reads(stmts: &[Statement]) -> HashSet<String> {
+    let names = |visit: &dyn Fn(&mut dyn FnMut(&Expression))| -> Vec<String> {
+        let mut out = Vec::new();
+        visit(&mut |e| {
+            if let Expression::Variable(n) = e {
+                out.push(n.to_ascii_uppercase());
+            }
+        });
+        out
+    };
+    let spec = LiveSpec {
+        def: Box::new(|s: &Statement| match s {
+            Statement::Assign(n, _) => Some(Def::Var(n.to_ascii_uppercase())),
+            Statement::DiffEq(n, _) => Some(Def::Deriv(n.to_ascii_uppercase())),
+            _ => None,
+        }),
+        reads: Box::new(move |s: &Statement| match s {
+            Statement::Assign(_, e)
+            | Statement::AssignIdx(_, e)
+            | Statement::DiffEq(_, e)
+            | Statement::DiffEqIdx(_, e) => names(&|f| visit_expr_nodes(e, f)),
+            _ => Vec::new(),
+        }),
+        cond_reads: Box::new(move |c: &Condition| names(&|f| visit_condition_nodes(c, f))),
+    };
+    let mut live = HashSet::new();
+    collect_derivs(stmts, &spec, &mut live);
+    let kept = live_statements(stmts, &spec, &mut live);
+    let mut read = HashSet::new();
+    kept_reads(&kept, &spec, &mut read);
+    read
+}
+
+/// [`LiveSpec`]'s `def` over the resolved, slot-indexed program of `n_vars` slots. A write
+/// to a slot outside it (`usize::MAX`, an unresolvable name) and an unresolved name-based
+/// statement are unattributable: kept, killing nothing.
+fn slot_def(s: &Statement, n_vars: usize) -> Option<Def<usize>> {
+    match s {
+        Statement::AssignBc(i, _) | Statement::AssignIdx(i, _) => {
+            (*i < n_vars).then_some(Def::Var(*i))
+        }
+        Statement::DiffEqBc(i, _) | Statement::DiffEqIdx(i, _) => {
+            (*i < n_vars).then_some(Def::Deriv(*i))
+        }
+        Statement::Assign(..) | Statement::DiffEq(..) | Statement::If { .. } => None,
+    }
+}
+
+/// [`LiveSpec`] over the resolved program of `n_vars` slots. Each read set is probed with
+/// [`stmts_read_slots`] / [`cond_reads_slots`] one slot at a time rather than extracted by a
+/// new walk, so there is no second reader of the bytecode to drift from them. An unresolved
+/// name-based statement reads every slot, so an unresolved snapshot degrades to the
+/// syntactic answer rather than to a false accept.
+fn slot_live_spec(n_vars: usize) -> LiveSpec<'static, usize> {
+    // `n_vars` is tens and these run once per model.
+    fn probe(n: usize, hit: impl Fn(usize) -> bool) -> Vec<usize> {
+        (0..n).filter(|&t| hit(t)).collect()
+    }
+    LiveSpec {
+        def: Box::new(move |s: &Statement| slot_def(s, n_vars)),
+        reads: Box::new(move |s: &Statement| match s {
+            Statement::Assign(..) | Statement::DiffEq(..) => (0..n_vars).collect(),
+            _ => probe(n_vars, |t| stmts_read_slots(std::slice::from_ref(s), &[t])),
+        }),
+        cond_reads: Box::new(move |c: &Condition| probe(n_vars, |t| cond_reads_slots(c, &[t]))),
     }
 }
 
@@ -30662,32 +32152,24 @@ impl OdeRhsProgram {
     /// `bool` per var slot of this compiled `[odes]` block, `true` where that slot's
     /// value can affect the accumulator (#1853, round-1 review of PR #1924).
     ///
-    /// This is the predicate the #1853 refusal needs, and a syntactic "does the RHS
-    /// mention it" is not: on a model with `CL = TVCL·(1 + K·TIME)`,
-    /// `d/dt(central) = −(CL/V)·central` and `hazard = H0`, the accumulator integrates
-    /// `H0` alone, so freezing `CL` at `TIME = 0` cannot move `H` or `h` and refusing the
+    /// This is the predicate the state-dependency refusals need (#1918, #3155), and a
+    /// syntactic "does the RHS mention it" is not: on a model with `CL = TVCL·WT/70`, `WT`
+    /// time-varying, `d/dt(central) = −(CL/V)·central` and `hazard = H0`, the accumulator
+    /// integrates `H0` alone, so reading `CL` at baseline cannot move `H` or `h` and refusing the
     /// model would be a false refusal of a correctly-handled one. `d/dt(chz)` reading
     /// `central` is what pulls `central` — and through its own derivative `CL` and `V` —
     /// into the slice.
     ///
-    /// A standard backward slice, by fixpoint over the var slots (a slot can be written
-    /// after the statement that reads it, so one pass is not enough):
-    ///
-    /// * seed `chz_slot` itself;
-    /// * a statement writing a slot already in the slice puts everything it reads in;
-    /// * an `if` whose branch `k` writes a slot in the slice puts the reads of
-    ///   conditions **`0..=k`** in — and of no later one — since branch `k` runs exactly
-    ///   when those decided it should; a needed `else` takes the whole prefix. Adding
-    ///   every condition instead over-refuses a `TIME`-reading condition that governs
-    ///   only a sibling arm the hazard never sees, and adding the needed arm's own
-    ///   condition alone under-approximates the other way (round-2 review of PR #1924);
-    /// * a name-based `Statement::Assign` / `DiffEq` — which the resolved program does
-    ///   not contain — puts *every* slot in, so an unresolved snapshot degrades to the
-    ///   syntactic answer rather than to a false accept.
-    ///
-    /// Each statement's read set is probed with [`stmts_read_slots`] one slot at a time
-    /// rather than extracted by a new walk, so there is no second reader of the bytecode
-    /// to drift from it; `n_vars_total` is tens and this runs once per model.
+    /// The reads of the [`live_statements`] of `d/dt(chz)` — dead-store elimination, so
+    /// a definition a later write discards on every path never reaches the slice, and a
+    /// write inside one `if` arm kills only on that arm's path (#1931); the conditions
+    /// governing a kept arm are in, through that arm and no later one — repeated to a
+    /// fixpoint over the derivative rows, since a state read at the RHS's entry makes
+    /// its own row needed. `chz_slot` itself is always in. A derivative row is its own
+    /// cell, so a later unconditional `d/dt(X)` kills an earlier one. A name-based
+    /// `Statement::Assign` / `DiffEq` — which the resolved program does not contain —
+    /// reads every slot, so an unresolved snapshot degrades to the syntactic answer
+    /// rather than to a false accept.
     ///
     /// **What it deliberately leaves out** is the dose-record half: the input-rate
     /// forcings (absorption kernel, pathway fraction, route lag), `F`/`ALAG`/`D`/`R` and
@@ -30697,125 +32179,29 @@ impl OdeRhsProgram {
     /// `stmts`, so this falls out rather than needing a rule.
     #[cfg(feature = "survival")]
     pub(crate) fn chz_dependency_slice(&self, chz_slot: usize) -> Vec<bool> {
-        /// Every slot any statement in `stmts` writes, recursively.
-        fn writes_into(stmts: &[Statement], out: &mut Vec<usize>) {
-            for s in stmts {
-                match s {
-                    Statement::AssignBc(i, _)
-                    | Statement::AssignIdx(i, _)
-                    | Statement::DiffEqBc(i, _)
-                    | Statement::DiffEqIdx(i, _) => out.push(*i),
-                    Statement::Assign(..) | Statement::DiffEq(..) => {}
-                    Statement::If { branches, else_body } => {
-                        for (_, body) in branches {
-                            writes_into(body, out);
-                        }
-                        if let Some(eb) = else_body {
-                            writes_into(eb, out);
-                        }
-                    }
-                }
-            }
-        }
-        fn add(slot: usize, needed: &mut [bool], changed: &mut bool) {
-            if let Some(x) = needed.get_mut(slot) {
-                if !*x {
-                    *x = true;
-                    *changed = true;
-                }
-            }
-        }
-        fn expand(stmts: &[Statement], n: usize, needed: &mut Vec<bool>, changed: &mut bool) {
-            for s in stmts {
-                match s {
-                    Statement::AssignBc(i, _)
-                    | Statement::AssignIdx(i, _)
-                    | Statement::DiffEqBc(i, _)
-                    | Statement::DiffEqIdx(i, _) => {
-                        // A write to a slot outside the mask (`usize::MAX`, an
-                        // unresolvable name) is treated as needed: its reads go in.
-                        if !needed.get(*i).copied().unwrap_or(true) {
-                            continue;
-                        }
-                        let one = std::slice::from_ref(s);
-                        for t in 0..n {
-                            if stmts_read_slots(one, &[t]) {
-                                add(t, needed, changed);
-                            }
-                        }
-                    }
-                    Statement::If { branches, else_body } => {
-                        // Control dependence, **per arm**. Branch `k` runs only when
-                        // conditions `0..k` were all false and its own is true, so a
-                        // needed write inside it is governed by conditions `0..=k` — and
-                        // by no later one. A needed write in the `else` is governed by
-                        // all of them.
-                        //
-                        // Taking the highest such arm covers every lower one
-                        // (`0..=k ⊇ 0..=j` for `j < k`), so this is one prefix, not a
-                        // union of ranges. Adding *every* condition whenever *anything*
-                        // inside is needed over-refuses: a `TIME`-reading condition on a
-                        // sibling arm that only writes a state the hazard never sees
-                        // would be pulled in (round-2 review of PR #1924). Adding only
-                        // the needed arm's own condition would under-approximate the
-                        // other way, which is a false accept — hence the prefix.
-                        let needed_write = |body: &[Statement], needed: &[bool]| -> bool {
-                            let mut written: Vec<usize> = Vec::new();
-                            writes_into(body, &mut written);
-                            written.iter().any(|&w| needed.get(w).copied().unwrap_or(true))
-                        };
-                        let mut upto: Option<usize> = None;
-                        for (k, (_, body)) in branches.iter().enumerate() {
-                            if needed_write(body, needed) {
-                                upto = Some(k);
-                            }
-                        }
-                        if let Some(eb) = else_body {
-                            if needed_write(eb, needed) {
-                                upto = branches.len().checked_sub(1);
-                            }
-                        }
-                        if let Some(upto) = upto {
-                            for (cond, _) in branches.iter().take(upto + 1) {
-                                for t in 0..n {
-                                    if cond_reads_slots(cond, &[t]) {
-                                        add(t, needed, changed);
-                                    }
-                                }
-                            }
-                        }
-                        for (_, body) in branches {
-                            expand(body, n, needed, changed);
-                        }
-                        if let Some(eb) = else_body {
-                            expand(eb, n, needed, changed);
-                        }
-                    }
-                    // Unresolved arms cannot be attributed to a slot; the resolved
-                    // program has none (`resolve_variable_indices` rewrites every one to
-                    // `AssignBc`/`DiffEqBc`). Degrade to "everything reaches the hazard",
-                    // which is the pre-slice syntactic answer.
-                    Statement::Assign(..) | Statement::DiffEq(..) => {
-                        for t in 0..n {
-                            add(t, needed, changed);
-                        }
-                    }
-                }
-            }
-        }
-
+        // The RHS runs once per solver stage on a `vars` buffer re-zeroed per call (or one
+        // `rhs_defines_before_reads` proves needs no re-zero), so what is live at its
+        // entry and is not a state, parameter or seeded time slot reads `0` — a constant.
+        // What *does* carry across calls is a state: one live at entry makes its
+        // derivative row needed, which can make more slots live, hence the fixpoint over
+        // the needed derivative rows alone (monotone, at most `state_count` rounds).
         let n = self.n_vars_total;
-        let mut needed = vec![false; n];
-        let mut changed = false;
-        add(chz_slot, &mut needed, &mut changed);
+        let spec = slot_live_spec(n);
+        let mut rows: HashSet<Def<usize>> = HashSet::from([Def::Deriv(chz_slot)]);
         loop {
-            let mut changed = false;
-            expand(&self.stmts, n, &mut needed, &mut changed);
-            if !changed {
-                break;
+            let mut live = rows.clone();
+            let kept = live_statements(&self.stmts, &spec, &mut live);
+            let before = rows.len();
+            rows.extend(live.into_iter().filter_map(|d| match d {
+                Def::Var(s) if s < self.state_count => Some(Def::Deriv(s)),
+                _ => None,
+            }));
+            if rows.len() == before {
+                let mut read: HashSet<usize> = HashSet::new();
+                kept_reads(&kept, &spec, &mut read);
+                return (0..n).map(|t| t == chz_slot || read.contains(&t)).collect();
             }
         }
-        needed
     }
 
     /// Does individual parameter `i` (declaration order, parallel to
@@ -30904,8 +32290,9 @@ impl OdeRhsProgram {
     /// system, which is what a steady-state dose equilibrates — `__chz` included,
     /// and a time-reading `__chz` line does break that state's cycle recurrence.
     ///
-    /// Safe to ask on a non-joint model: with no injected lines the two are equal
-    /// by construction, asserted rather than assumed.
+    /// Safe to ask on a non-joint model: with no injected lines the two differ only
+    /// where a time read sits in a dead assignment — one a later write discards before
+    /// any derivative reads it (#1931) — which this one ignores.
     ///
     /// The exclusion is a dataflow cut, not a statement-kind filter (#1279): an
     /// `[odes]` intermediate consumed only by the hazard (`TT = TIME` … `hazard =
@@ -31145,6 +32532,7 @@ pub fn bytecode_is_dynamic(bc: &Bytecode, dyn_vars: &[bool]) -> bool {
         | Op::JumpIfFalse(_)
         | Op::Jump(_)
         | Op::Mod
+        | Op::Shape(_)
         | Op::Floor
         | Op::Ceil
         | Op::Round => false,
@@ -31256,7 +32644,7 @@ pub fn compute_cov_static_mask(stmts: &[Statement], n_vars: usize) -> Vec<bool> 
 /// value changes with the `TIME` built-in, directly or through another slot that
 /// does (#1853). The `[individual_parameters]` analogue of
 /// [`compute_cov_static_mask`], and the per-parameter refinement of
-/// `IndivParamProgram::uses_time_builtin`, which is one flag for the whole block.
+/// `IndivParamProgram::reads_time_builtin`, which is one flag for the whole block.
 ///
 /// `TIME` is the only time axis this block has: `T`, `TAD` and `TAFD` are ordinary
 /// covariates outside `[odes]` (see [`ODE_INIT_SCOPE_BUILTINS`]), and a covariate that
@@ -31264,8 +32652,11 @@ pub fn compute_cov_static_mask(stmts: &[Statement], n_vars: usize) -> Vec<bool> 
 /// mapping is desugared into a `__ferx_pktime_* = TIME` statement upstream (#486), so it
 /// is an ordinary assignment here.
 ///
-/// Same monotone fixpoint as `compute_cov_static_mask`, for the same reason (var
-/// references can be forward, so one pass is not enough), and the same branch rule: an
+/// One ordered pass, aware of **kills** (#1931): an unconditional write replaces the
+/// slot's taint, so a `TIME`-dependent definition a later assignment discards does not
+/// count, while a write inside an `if` arm never clears what the other path keeps. (Unlike
+/// `compute_cov_static_mask`'s fixpoint, which still unions over every write — the safe
+/// direction for a fold.) The branch rule is the same as there: an
 /// assignment under an `if` whose condition reads `TIME` is time-dependent however
 /// time-free its own right-hand side is, because *which* value it takes depends on
 /// `TIME`. The four walks it asks — [`stmts_read_time_builtin`], [`stmts_read_slots`],
@@ -31277,7 +32668,6 @@ pub fn compute_cov_static_mask(stmts: &[Statement], n_vars: usize) -> Vec<bool> 
 /// `compute_cov_static_mask` skips them: the snapshot this runs on is the *resolved*
 /// program (`build_pk_param_fn` clones `stmts_owned` after `resolve_variable_indices`),
 /// where every assignment carries its slot.
-#[cfg(feature = "survival")]
 pub fn compute_time_dependent_mask(stmts: &[Statement], n_vars: usize) -> Vec<bool> {
     compute_source_dependent_mask(stmts, n_vars, &stmts_read_time_builtin, &cond_reads_time_builtin)
 }
@@ -31289,36 +32679,46 @@ pub fn compute_time_dependent_mask(stmts: &[Statement], n_vars: usize) -> Vec<bo
 /// read the source itself"; the slot propagation and the branch rule are this walk's,
 /// shared so the two questions cannot drift apart. See [`compute_time_dependent_mask`]
 /// for why each rule is what it is.
-#[cfg(feature = "survival")]
 pub fn compute_source_dependent_mask(
     stmts: &[Statement], n_vars: usize, reads: &dyn Fn(&[Statement]) -> bool,
     cond_reads: &dyn Fn(&Condition) -> bool,
 ) -> Vec<bool> {
+    /// One ordered pass, with `mask` the taint of every slot *at this point* of the
+    /// program (#1931). The block runs top to bottom on a buffer re-zeroed per call
+    /// (`eval_vars_g`), so no fixpoint is needed: a write **replaces** the slot's taint
+    /// rather than adding to it, which is what drops a definition a later assignment
+    /// kills; and a forward reference reads the zeroed slot, a constant, which the mask
+    /// at that point (still clear) already says.
+    ///
+    /// `governed`: some enclosing condition reads the source, so *which* value any
+    /// write below takes depends on it, however source-free its right-hand side.
     fn walk(
-        stmts: &[Statement], ctx_time: bool, time_vars: &mut Vec<bool>, changed: &mut bool,
+        stmts: &[Statement], governed: bool, mask: &mut Vec<bool>,
         reads: &dyn Fn(&[Statement]) -> bool, cond_reads: &dyn Fn(&Condition) -> bool,
     ) {
-        // The slot list the two slot-walks take, rebuilt per statement group from the
-        // current mask (`n_vars` is tens, and this runs once per model).
+        // The slot list the two slot-walks take, rebuilt from the current mask
+        // (`n_vars` is tens, and this runs once per model).
         let tainted = |mask: &[bool]| -> Vec<usize> {
             mask.iter().enumerate().filter_map(|(i, &t)| t.then_some(i)).collect()
         };
         for s in stmts {
             match s {
                 Statement::AssignBc(idx, _) | Statement::AssignIdx(idx, _) => {
-                    if time_vars.get(*idx).copied().unwrap_or(true) {
-                        continue;
-                    }
                     let one = std::slice::from_ref(s);
-                    let slots = tainted(time_vars);
-                    if ctx_time || reads(one) || stmts_read_slots(one, &slots) {
-                        if let Some(slot) = time_vars.get_mut(*idx) {
-                            *slot = true;
-                            *changed = true;
-                        }
+                    let now = governed || reads(one) || stmts_read_slots(one, &tainted(mask));
+                    if let Some(slot) = mask.get_mut(*idx) {
+                        *slot = now;
                     }
                 }
                 Statement::If { branches, else_body } => {
+                    // Exactly one arm runs, or none when there is no `else`, so the
+                    // taint after the `if` is the **union over paths**: each arm walked
+                    // from the entry taint (inside an arm execution is sequential again,
+                    // so its own kills are real), plus the entry taint itself for the
+                    // fall-through path. A write in one arm therefore never clears a
+                    // taint the other path keeps — the false accept a kill-aware pass
+                    // must not make.
+                    //
                     // Branch `k` fires only when conditions `0..k` were all false and its
                     // own is true, so it is governed by **every condition up to and
                     // including its own** — not by its own alone. An `else if` whose
@@ -31333,16 +32733,28 @@ pub fn compute_source_dependent_mask(
                     // this gate exists to prevent (round-1 review of PR #1924). The
                     // `else` arm is governed by all of them, which is the same variable
                     // after the loop. `compute_cov_static_mask` uses the same
-                    // accumulation for its own question (#1927).
-                    let mut governed = ctx_time;
+                    // accumulation for its own question (#1927). Every condition is
+                    // evaluated before any arm runs, so all of them read the entry taint.
+                    let entry = mask.clone();
+                    let slots = tainted(&entry);
+                    let mut after =
+                        if else_body.is_some() { vec![false; entry.len()] } else { entry.clone() };
+                    let mut arm = |body: &[Statement], g: bool| {
+                        let mut out = entry.clone();
+                        walk(body, g, &mut out, reads, cond_reads);
+                        for (acc, t) in after.iter_mut().zip(out) {
+                            *acc |= t;
+                        }
+                    };
+                    let mut g = governed;
                     for (cond, body) in branches {
-                        let slots = tainted(time_vars);
-                        governed = governed || cond_reads(cond) || cond_reads_slots(cond, &slots);
-                        walk(body, governed, time_vars, changed, reads, cond_reads);
+                        g = g || cond_reads(cond) || cond_reads_slots(cond, &slots);
+                        arm(body, g);
                     }
                     if let Some(eb) = else_body {
-                        walk(eb, governed, time_vars, changed, reads, cond_reads);
+                        arm(eb, g);
                     }
+                    *mask = after;
                 }
                 // No wildcard arm, for the reason `bytecode_is_dynamic`'s `Op` list has
                 // none: a `Statement` variant this walk cannot attribute to a slot must
@@ -31353,14 +32765,7 @@ pub fn compute_source_dependent_mask(
                 // none (`resolve_variable_indices` rewrites every assignment to
                 // `AssignBc`), but if one ever reached here its slot is unknown, and the
                 // conservative direction is a false refusal, not a false accept.
-                Statement::Assign(..) | Statement::DiffEq(..) => {
-                    for i in 0..time_vars.len() {
-                        if !time_vars[i] {
-                            time_vars[i] = true;
-                            *changed = true;
-                        }
-                    }
-                }
+                Statement::Assign(..) | Statement::DiffEq(..) => mask.fill(true),
                 // `d/dt(...)` is only legal in `[odes]`; the individual-parameter program
                 // this runs on has no derivative statements to taint through.
                 Statement::DiffEqBc(..) | Statement::DiffEqIdx(..) => {}
@@ -31368,15 +32773,9 @@ pub fn compute_source_dependent_mask(
         }
     }
 
-    let mut time_vars = vec![false; n_vars];
-    loop {
-        let mut changed = false;
-        walk(stmts, false, &mut time_vars, &mut changed, reads, cond_reads);
-        if !changed {
-            break;
-        }
-    }
-    time_vars
+    let mut mask = vec![false; n_vars];
+    walk(stmts, false, &mut mask, reads, cond_reads);
+    mask
 }
 
 /// Classify each individual-parameter var slot as dependent (`true`) on any of the
@@ -31388,7 +32787,7 @@ pub fn compute_source_dependent_mask(
 /// a `[covariate_nn]` output (its inputs are covariates, chosen outside this program, so
 /// any NN read counts as reading the set), and an unresolved `Covariate` / `Variable`
 /// name, which the resolved program does not contain.
-#[cfg(feature = "markov")]
+#[cfg(feature = "survival")]
 pub fn compute_covariate_dependent_mask(
     stmts: &[Statement], n_vars: usize, cov_idx: &[usize],
 ) -> Vec<bool> {
@@ -31826,9 +33225,17 @@ pub struct IndivParamProgram {
     n_eta: usize,
     /// Covariate names in `referenced_covariates` order (for the cov slice).
     cov_names: Vec<String>,
-    /// Whether `[individual_parameters]` or a direct analytical `pk(...=TIME)`
-    /// mapping reads the event-time built-in.
+    /// Whether the event-time built-in reaches a value the dynamics read: a name
+    /// any block but `[error_model]` reads, an engine-read dose attribute, a
+    /// structural slot, or a name assigned inside an `if` (#3349). The routing
+    /// flag ([`compiled_model_uses_time_builtin`]). `[error_model]` substitutes a
+    /// name's definition and evaluates it per observation (#2915), so a `TIME`
+    /// read that reaches only such names leaves the dynamics time-free.
     uses_time_builtin: bool,
+    /// Whether `[individual_parameters]` (or a direct analytical `pk(...=TIME)`
+    /// mapping, desugared into it) reads the event-time built-in at all: what the
+    /// evaluators' `TIME` guard needs, so every value read back is at its time.
+    reads_time_builtin: bool,
     /// How many leading var slots are top-level individual parameters, i.e. the
     /// length of `CompiledModel::indiv_param_names`.
     ///
@@ -31843,6 +33250,11 @@ pub struct IndivParamProgram {
 }
 
 impl IndivParamProgram {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn reads_time_builtin(&self) -> bool {
+        self.reads_time_builtin
+    }
+
     /// User-declared θ count the individual parameters reference (the dual seed
     /// dimension of η axis `k` is `n_theta_axis() + k`).
     pub(crate) fn n_theta_axis(&self) -> usize {
@@ -31863,9 +33275,9 @@ impl IndivParamProgram {
     /// `bool` per entry of [`crate::types::CompiledModel::indiv_param_names`] and in
     /// that order (#1853).
     ///
-    /// The per-parameter refinement of [`Self::uses_time_builtin`]: that flag answers
-    /// "does this block read `TIME` at all", which is what the *routing* gates need
-    /// ([`compiled_model_uses_time_builtin`]), while a refusal has to name the parameter
+    /// The per-parameter refinement of [`Self::reads_time_builtin`]: that flag answers
+    /// "does this block read `TIME` at all" (the *routing* gates ask the narrower
+    /// [`compiled_model_uses_time_builtin`], #3349), while a refusal has to name the parameter
     /// and must not fire on a model whose only `TIME`-reading parameter is one the
     /// engines already read at each dose record (#1575). See
     /// [`compute_time_dependent_mask`] for the walk and for why `TIME` is the only axis.
@@ -31874,7 +33286,7 @@ impl IndivParamProgram {
     /// length is `indiv_param_names[i]` (#1356, pinned by
     /// `indiv_param_values_are_var_slot_ordered`). A slot the mask does not cover reads
     /// `true` — a missing answer must not look like "time-free" to a gate.
-    #[cfg(feature = "survival")]
+    #[cfg(feature = "markov")]
     pub(crate) fn params_reading_time(&self) -> Vec<bool> {
         let mask = compute_time_dependent_mask(&self.stmts, self.n_vars);
         (0..self.n_top_level_vars).map(|i| mask.get(i).copied().unwrap_or(true)).collect()
@@ -31887,7 +33299,7 @@ impl IndivParamProgram {
     /// mask does not cover. A name this block never reads contributes nothing, but a
     /// `[covariate_nn]` output read counts as reading every name (see
     /// [`compute_covariate_dependent_mask`]).
-    #[cfg(feature = "markov")]
+    #[cfg(feature = "survival")]
     pub(crate) fn params_reading_covariates(&self, names: &[&str]) -> Vec<bool> {
         let cov_idx: Vec<usize> = self
             .cov_names
@@ -32067,7 +33479,7 @@ impl IndivParamProgram {
         &self, theta: &[f64], eta: &[f64], covariates: &HashMap<String, f64>, time: f64,
         nn_outputs: &[Vec<f64>],
     ) -> Vec<f64> {
-        let _time_guard = self.uses_time_builtin.then(|| ModelTimeGuard::enter(time));
+        let _time_guard = self.reads_time_builtin.then(|| ModelTimeGuard::enter(time));
         let cov_vec: Vec<f64> =
             self.cov_names.iter().map(|n| covariates.get(n).copied().unwrap_or(0.0)).collect();
         let mut vars = vec![0.0f64; self.n_vars];
@@ -32649,6 +34061,17 @@ pub fn differentiate_with_chain(
                     ),
                 }
             }
+            // ∂h(l; r) = ∂h/∂η · l' + ∂h/∂s · r', the partials being the kernel's
+            // own (`ShapeOut::DEta` / `DShape`). A partial node is a first
+            // derivative already, and nothing differentiates twice.
+            BinOp::Shape(kind, crate::parser::eta_shape::ShapeOut::Value) => {
+                use crate::parser::eta_shape::ShapeOut;
+                let part = |out| Expression::BinOp(l.clone(), BinOp::Shape(*kind, out), r.clone());
+                let dl = differentiate_with_chain(l, axis, chain);
+                let dr = differentiate_with_chain(r, axis, chain);
+                add(mul(part(ShapeOut::DEta), dl), mul(part(ShapeOut::DShape), dr))
+            }
+            BinOp::Shape(_, out) => unreachable!("differentiate: second derivative of {out:?}"),
         },
         Expression::UnaryFn(name, arg) => {
             let da = differentiate_with_chain(arg, axis, chain);
@@ -32841,7 +34264,7 @@ pub fn simplify_expr(expr: &Expression) -> Expression {
                         Expression::BinOp(Box::new(l), *op, Box::new(r))
                     }
                 }
-                BinOp::Mod => Expression::BinOp(Box::new(l), *op, Box::new(r)),
+                BinOp::Mod | BinOp::Shape(..) => Expression::BinOp(Box::new(l), *op, Box::new(r)),
             }
         }
         Expression::UnaryFn(name, arg) => {
@@ -33027,12 +34450,28 @@ pub struct IndivParamPartials {
     /// The mu lines and θ the covariance Hessian folds into η-space ([`MuFoldSpec`], #2982).
     /// Empty for hand-built fixtures, which then take no fold.
     pub(crate) mu_fold: MuFoldSpec,
+    /// Per random-effect slot (BSV ETAs, then kappas), the variables the scale walk
+    /// took as that slot's **parameters** (`walked_scale`) that are evaluated or
+    /// read by a consuming block: the η sign's set, less dead code. Read at fit time by the factor sign of the
+    /// parameter-scale correlation (#3262, #3274 review r4). Empty for hand-built
+    /// fixtures, which then measure no factor.
+    pub(crate) slot_parameters: Vec<Vec<String>>,
     /// The names a `[derived]` expression looks up at evaluation time (#2599),
     /// read through [`crate::types::CompiledModel::derived_reads`]. Parser bookkeeping
     /// kept here rather than on the public `DerivedExprSpec`, whose fields are
     /// all public, so recording it does not break a downstream struct literal.
     /// Empty without a `[derived]` block, and for hand-built fixtures.
     pub(crate) derived_reads: Vec<String>,
+    /// `(derived column, name)` for every `[derived]` read only the data can resolve:
+    /// not an individual parameter, compartment, built-in or earlier `[derived]`
+    /// column (#3445). `check_derived_names` refuses each one no subject carries,
+    /// which would otherwise read 0. Empty without a `[derived]` block.
+    pub(crate) derived_data_names: Vec<(String, String)>,
+    /// The `[data]` block's renames, `(new name, header)` (#3452). The reader keeps a
+    /// renamed column under its new name only, so `check_derived_names` tells a
+    /// `[derived]` read of the old header to write the new one. Empty without a
+    /// `[data]` block, and for hand-built fixtures.
+    pub(crate) data_renames: Vec<(String, String)>,
     /// The individual parameters whose value depends on a draw — an η or κ, or `MIXNUM`,
     /// through any intermediate or `if` condition (#944) — sorted. `None` for a hand-built
     /// fixture that never went through the parser, which every consumer treats as "every
@@ -33063,7 +34502,10 @@ impl IndivParamPartials {
             nested_levels: None,
             mu_ref_owners: std::collections::BTreeMap::new(),
             mu_fold: MuFoldSpec::default(),
+            slot_parameters: Vec::new(),
             derived_reads: Vec::new(),
+            derived_data_names: Vec::new(),
+            data_renames: Vec::new(),
             random_indiv_params: None,
         }
     }
@@ -33135,7 +34577,10 @@ pub fn build_indiv_param_partials(
         nested_levels: None,
         mu_ref_owners: std::collections::BTreeMap::new(),
         mu_fold: MuFoldSpec::default(),
+        slot_parameters: Vec::new(),
         derived_reads: Vec::new(),
+        derived_data_names: Vec::new(),
+        data_renames: Vec::new(),
         random_indiv_params: None,
     }
 }
@@ -33874,6 +35319,40 @@ pub fn parse_atom(
                 let func_name = name.to_lowercase();
                 let is_min_max = matches!(func_name.as_str(), "min" | "max");
                 let is_clamp = func_name == "clamp";
+                // A shape transform `boxcox(η, λ)` / `tdist(η, ν)` /
+                // `johndraper(η, λ)` (#1716): exactly two arguments, built as the
+                // `BinOp::Shape` its kernel evaluates.
+                if let Some(kind) = crate::parser::eta_shape::ShapeKind::from_name(&func_name) {
+                    let (arg, p) = parse_add_sub(tokens, pos + 2, ctx)?;
+                    let arity = || {
+                        format!(
+                            "`{func_name}` takes exactly two arguments: `{func_name}(eta, shape)`."
+                        )
+                    };
+                    if tokens.get(p) != Some(&Token::Comma) {
+                        return Err(arity());
+                    }
+                    let (shape, p) = parse_add_sub(tokens, p + 1, ctx)?;
+                    if tokens.get(p) != Some(&Token::RParen) {
+                        return Err(arity());
+                    }
+                    // One shape per random effect. This is also how an ETA that
+                    // `[eta_shape]` shapes *and* the model wraps inline is caught:
+                    // the desugaring nests the two calls.
+                    let mut nested = false;
+                    visit_expr_nodes(&arg, &mut |e| {
+                        nested |= matches!(e, Expression::BinOp(_, BinOp::Shape(..), _));
+                    });
+                    if nested {
+                        return Err(format!(
+                            "`{func_name}(...)` is applied to an expression that is already \
+                             shape-transformed — a random effect takes one shape, written \
+                             either inline or in [eta_shape], not both."
+                        ));
+                    }
+                    let op = BinOp::Shape(kind, crate::parser::eta_shape::ShapeOut::Value);
+                    return Ok((Expression::BinOp(Box::new(arg), op, Box::new(shape)), p + 1));
+                }
                 // Reject an unrecognised name here — *before* any argument is
                 // parsed (#1332). An unrecognised name used to become
                 // `UnaryFn(name, arg)`, which every consumer evaluated as the
@@ -33889,7 +35368,7 @@ pub fn parse_atom(
                 // sends the reader looking for an arity bug in a function ferx
                 // does not have. `min`/`max`/`clamp` are exempt because they are
                 // desugared below and never reach `UnaryFn`; they keep their own
-                // arity diagnostics.
+                // arity diagnostics. The shape transforms have returned above.
                 if !is_min_max && !is_clamp && !SUPPORTED_UNARY_FNS.contains(&func_name.as_str()) {
                     if func_name == "present" {
                         return Err(format!(

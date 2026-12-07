@@ -288,7 +288,7 @@ fn a_record_without_a_level_label_is_refused() {
     pop.subjects[0].pk_only_covariates[0].remove("STUDY");
     let msg = code_in(&check_model_data(&m, &pop), "E_LEVEL_MISSING_LABEL").expect("refused");
     assert!(msg.contains("level `STUDY` reads column `STUDY`"), "{msg}");
-    assert!(msg.contains("non-observation (EVID=2 or MDV=1) record of subject `1`"), "{msg}");
+    assert!(msg.contains("EVID=2, MDV=1, missing-DV or endpoint (TTE, count or discrete-state) record of subject `1`"), "{msg}");
 }
 
 #[test]
@@ -543,10 +543,10 @@ fn the_npde_reference_refuses_what_simulate_refuses_on_a_nested_model() {
     use crate::stats::npde::compute_npde_npd_diag;
     let m = model();
     let p = full_design();
-    assert!(compute_npde_npd_diag(&m, &p, &m.default_params, 20, Some(1), None).is_ok());
+    assert!(compute_npde_npd_diag(&m, &p, &m.default_params, 20, Some(1), None, None).is_ok());
     let mut blank = full_design();
     blank.subjects[1].obs_covariates[2].insert("ARM".to_string(), f64::NAN);
-    let err = compute_npde_npd_diag(&m, &blank, &m.default_params, 20, Some(1), None)
+    let err = compute_npde_npd_diag(&m, &blank, &m.default_params, 20, Some(1), None, None)
         .err()
         .expect("refused");
     assert_eq!(err.code(), Some("E_LEVEL_MISSING_LABEL"));
@@ -557,6 +557,7 @@ fn the_npde_reference_refuses_what_simulate_refuses_on_a_nested_model() {
         20,
         Some(1),
         Some(&IovOccasionRule::PerDose),
+        None,
     )
     .err()
     .expect("refused");
@@ -567,7 +568,8 @@ fn the_npde_reference_refuses_what_simulate_refuses_on_a_nested_model() {
         &m.default_params,
         20,
         Some(1),
-        Some(&IovOccasionRule::Column)
+        Some(&IovOccasionRule::Column),
+        None
     )
     .is_ok());
 }
@@ -595,7 +597,7 @@ fn simulation_refuses_an_omega_iov_that_couples_two_levels() {
         "{msg}"
     );
     assert!(msg.contains("Set the entry to 0."), "{msg}");
-    let err = crate::stats::npde::compute_npde_npd_diag(&m, &p, &params, 20, Some(1), None)
+    let err = crate::stats::npde::compute_npde_npd_diag(&m, &p, &params, 20, Some(1), None, None)
         .err()
         .expect("refused");
     assert_eq!(err.code(), Some("E_PARAM_SHAPE"));

@@ -181,6 +181,54 @@ fn fit_warns_when_the_ofv_moves_at_a_tighter_tolerance_and_not_when_settled() {
     assert!(not_settled(&tight).is_none(), "a settled objective warned: {:?}", tight.warnings);
 }
 
+/// #3157: `ode_ofv_check = false` skips the check and the fit says so, under the token an
+/// unrunnable check uses; the same evaluation with the check on warns and times it. Both sides
+/// of the gate in one test, so a gate that is always open or always shut fails. The check's
+/// time is zero where it did not run (switched off, or nothing integrates), and the subject
+/// results are timed either way.
+#[test]
+fn switching_the_check_off_skips_it_and_says_so_and_the_phases_are_timed() {
+    let prep = mm_iv();
+    let at = |on: bool, prep: &crate::api::PreparedRun| {
+        let opts = FitOptions {
+            verbose: false,
+            outer_maxiter: 0,
+            run_covariance_step: false,
+            ode_reltol: 1e-3,
+            ode_abstol: 1e-3,
+            ode_method: crate::ode::OdeMethod::Rk45,
+            ode_ofv_check: on,
+            ..prep.parsed.fit_options.clone()
+        };
+        crate::fit(&prep.parsed.model, &prep.population, &prep.init_params, &opts).expect("fit")
+    };
+    let on = at(true, &prep);
+    assert!(not_settled(&on).is_some(), "the loose pair must warn: {:?}", on.warnings);
+    assert!(on.ofv_settlement_wall_time_secs > 0.0 && on.subject_results_wall_time_secs > 0.0);
+    assert!(!on.warnings.iter().any(|w| w.contains("ode_ofv_check")), "{:?}", on.warnings);
+
+    let off = at(false, &prep);
+    assert!(not_settled(&off).is_none(), "{:?}", off.warnings);
+    let note = off
+        .warnings
+        .iter()
+        .find(|w| {
+            w.starts_with("W_ODE_OFV_SETTLEMENT_UNCHECKED:") && w.contains("ode_ofv_check = false")
+        })
+        .unwrap_or_else(|| panic!("no skip note in {:?}", off.warnings));
+    assert_eq!(crate::types::classify_warning(note).category, WarningCode::OdeSolver);
+    assert_eq!(off.ofv_settlement_wall_time_secs, 0.0);
+    assert!(off.subject_results_wall_time_secs > 0.0);
+    assert_eq!(off.ofv, on.ofv, "the check never changes the objective");
+
+    // Nothing integrates: no check to switch off, so no note, and no check time either way.
+    let warfarin = crate::api::prepare_run("examples/warfarin.ferx", Some("data/warfarin.csv"))
+        .expect("prepare warfarin");
+    let closed = at(false, &warfarin);
+    assert!(!closed.warnings.iter().any(|w| w.contains("ode_ofv_check")), "{:?}", closed.warnings);
+    assert_eq!(closed.ofv_settlement_wall_time_secs, 0.0);
+}
+
 /// A Monte-Carlo estimator owning the published OFV is out of scope: it reports an objective
 /// `pop_nll_opts` does not compute, so comparing against it would blame the estimator's own
 /// noise on the ODE tolerance. A differential pair: the same model and tolerance warn under
@@ -290,7 +338,7 @@ fn a_vi_fit_finished_by_an_agq_readout_is_checked() {
 /// A check that applied but could not run says so, typed, and is not the not-settled finding.
 #[test]
 fn a_check_that_could_not_run_is_reported_not_silent() {
-    let msg = not_checked_warning("pool build failed");
+    let msg = not_checked_warning("pool build failed", false);
     for clause in [
         "W_ODE_OFV_SETTLEMENT_UNCHECKED: ",
         "whether the OFV is settled at the fit's ODE tolerance could not be checked",
@@ -301,13 +349,74 @@ fn a_check_that_could_not_run_is_reported_not_silent() {
         assert!(msg.contains(clause), "missing {clause:?} in {msg}");
     }
     assert!(!msg.contains("W_ODE_OFV_NOT_SETTLED"), "{msg}");
-    let (_, entry) = crate::api::postfit::ode_ofv_not_checked_warning("pool build failed");
+    assert!(!msg.contains("not reliable"), "{msg}");
+    let (_, entry) = crate::api::postfit::ode_ofv_not_checked_warning(&Unchecked {
+        reason: "pool build failed".into(),
+        ofv_unreliable: false,
+    });
     assert_eq!(entry.category, WarningCode::OdeSolver);
     assert_eq!(entry.severity, WarningSeverity::Warning);
     assert_eq!(entry.details.as_ref().unwrap()["reason"], "pool build failed");
+    assert_eq!(entry.details.as_ref().unwrap()["ofv_unreliable"], false);
     let classified = crate::types::classify_warning(&msg);
     assert_eq!(classified.category, WarningCode::OdeSolver);
     assert_eq!(classified.severity, WarningSeverity::Warning);
+}
+
+/// #3154: when the objective itself came from a solve that did not integrate cleanly, the
+/// unchecked warning says the OFV is not reliable and drops "unaffected" and the refit-and-
+/// compare advice, which would invite comparing models by it. Both sides of the flag in one
+/// test, so a wording stuck on either branch fails.
+#[test]
+fn an_unchecked_warning_over_an_unclean_objective_says_the_ofv_is_not_reliable() {
+    let reason = "at the fit's own tolerance, the solve did not integrate cleanly: 3 unfinished \
+                  segments";
+    let bad = not_checked_warning(reason, true);
+    let ok = not_checked_warning(reason, false);
+    for clause in [
+        "W_ODE_OFV_SETTLEMENT_UNCHECKED: ",
+        "could not be completed, because at the fit's own tolerance",
+        "is not reliable and must not be used to compare models",
+        "named here or in W_ODE_SOLVER_DIAGNOSTICS, then refit",
+    ] {
+        assert!(bad.contains(clause), "missing {clause:?} in {bad}");
+        assert_eq!(
+            ok.contains(clause),
+            clause.starts_with("W_ODE") || clause.starts_with("could not"),
+            "{clause:?} in {ok}"
+        );
+    }
+    for clause in ["The fit and its OFV are unaffected", "compare the OFV before comparing models"]
+    {
+        assert!(!bad.contains(clause), "{clause:?} in {bad}");
+        assert!(ok.contains(clause), "missing {clause:?} in {ok}");
+    }
+    let (_, entry) = crate::api::postfit::ode_ofv_not_checked_warning(&Unchecked {
+        reason: reason.into(),
+        ofv_unreliable: true,
+    });
+    assert_eq!(entry.message, bad);
+    assert_eq!(entry.details.as_ref().unwrap()["ofv_unreliable"], true);
+    assert_eq!(crate::types::classify_warning(&bad).severity, WarningSeverity::Warning);
+    // The unreliable wording prescribes no solver knob: the failure may be a diverged segment
+    // or an abandoned timeline, which no ode_method or step budget repairs (#3154 review).
+    for knob in ["rodas5p", "ode_max_steps", "freeze-padded"] {
+        assert!(!bad.contains(knob), "{knob:?} in {bad}");
+    }
+
+    // The switched-off check takes the same two wordings (#3154 review).
+    let off_bad = check_off_warning(true);
+    let off_ok = check_off_warning(false);
+    for m in [&off_bad, &off_ok] {
+        assert!(m.contains("was not checked, because `ode_ofv_check = false`"), "{m}");
+    }
+    assert!(off_bad.contains("is not reliable") && !off_bad.contains("unaffected"), "{off_bad}");
+    assert!(off_ok.contains("unaffected") && !off_ok.contains("not reliable"), "{off_ok}");
+    let (_, e) = crate::api::postfit::ode_ofv_check_off_warning(true);
+    assert_eq!(e.message, off_bad);
+    assert_eq!(e.details.as_ref().unwrap()["ofv_unreliable"], true);
+    let (_, e) = crate::api::postfit::ode_ofv_check_off_warning(false);
+    assert_eq!(e.details.as_ref().unwrap()["ofv_unreliable"], false);
 }
 
 /// A kept clamp, a kept unfinished segment or an abandoned walk makes a pass unclean, by name;
@@ -383,6 +492,49 @@ fn a_tight_pass_that_clamped_is_reported_unchecked_not_compared() {
     assert!(msg.contains("because at the tighter tolerance, "), "{msg}");
     assert!(msg.contains("the solve did not integrate cleanly:"), "{msg}");
     assert!(msg.contains("steps clamped at the minimum step size"), "{msg}");
+    // Only the tighter side was unclean, so the published OFV is not impugned (#3154).
+    assert!(msg.contains("The fit and its OFV are unaffected"), "{msg}");
+    assert!(!msg.contains("not reliable"), "{msg}");
+
+    // The other side of the pair: at 1e-8 the fit-side re-solve clamps too, so the published
+    // objective rests on freeze-padded trajectories and must not be called unaffected (#3154).
+    let r = evaluate(&prep, 1e-8);
+    let msg = r
+        .warnings
+        .iter()
+        .find(|w| w.starts_with("W_ODE_OFV_SETTLEMENT_UNCHECKED:"))
+        .unwrap_or_else(|| panic!("no unchecked warning in {:?}", r.warnings));
+    assert!(msg.contains("because at the fit's own tolerance, "), "{msg}");
+    assert!(msg.contains("the solve did not integrate cleanly:"), "{msg}");
+    assert!(msg.contains("is not reliable"), "{msg}");
+    assert!(!msg.contains("unaffected"), "{msg}");
+
+    // With the check switched off, the verdict comes from the post-fit prediction pass
+    // (#3154 review). That pass sees fewer integrations than the re-score (no EBE search):
+    // measured here (macOS arm64) it is clean at 1e-6 and 1e-8 and clamps at 1e-10, so the
+    // pair is 1e-10 / 1e-6, each side's straddle asserted.
+    let off = |tol: f64| {
+        let opts = FitOptions {
+            verbose: false,
+            outer_maxiter: 0,
+            run_covariance_step: false,
+            ode_reltol: tol,
+            ode_abstol: tol,
+            ode_method: crate::ode::OdeMethod::Rk45,
+            ode_ofv_check: false,
+            ..prep.parsed.fit_options.clone()
+        };
+        let r = crate::fit(&prep.parsed.model, &prep.population, &prep.init_params, &opts)
+            .expect("the evaluation runs");
+        let w = r.warnings.iter().find(|w| w.starts_with("W_ODE_OFV_SETTLEMENT_UNCHECKED:"));
+        (w.cloned().expect("the skip note"), r.warnings.clone())
+    };
+    let (bad, all) = off(1e-10);
+    assert!(all.iter().any(|w| w.starts_with("W_ODE_SOLVER_DIAGNOSTICS")), "fixture: {all:?}");
+    assert!(bad.contains("is not reliable") && !bad.contains("unaffected"), "{bad}");
+    let (ok, all) = off(1e-6);
+    assert!(!all.iter().any(|w| w.starts_with("W_ODE_SOLVER_DIAGNOSTICS")), "fixture: {all:?}");
+    assert!(ok.contains("unaffected") && !ok.contains("not reliable"), "{ok}");
     let entry = r
         .warnings_structured
         .iter()
@@ -418,8 +570,15 @@ fn an_estimating_laplace_stage_is_checked_under_its_own_stage_options() {
 
 /// #2994 review r3: the counters cover every integration that forms the re-scored objective,
 /// not a prediction at the mode. Each AGQ node integrates the subject again, so the same
-/// re-score counts more accepted steps at 3 nodes than at 1; a mode-only sweep counts the
+/// re-score counts more accepted steps at 3 nodes than at 2; a mode-only sweep counts the
 /// same at both. And the per-subject score is `pop_nll_opts`' objective at the re-found modes.
+///
+/// 2 nodes, not 1 (#3167): one node seeds the EBE search with the exact Hessian and more
+/// than one with Gauss-Newton (`InnerHessianSeed::for_options`), so 1 against 3 compares two
+/// different searches as well as the scoring. Measured accepted steps, 1 / 2 / 3 nodes: 5899 /
+/// 5291 / 5941 (Linux x86_64, AMD Zen 4, glibc 2.44); a Xeon Platinum 8488C (glibc 2.28) read
+/// 5964 at 1 node and 5941 at 3, which failed the old 1-vs-3 comparison. The mutant that
+/// collects the counters before scoring (a mode-only sweep) reads 4641 at both 2 and 3.
 #[test]
 fn the_rescore_counts_the_integrations_behind_every_term() {
     let prep = mm_iv();
@@ -433,14 +592,15 @@ fn the_rescore_counts_the_integrations_behind_every_term() {
         rescore_counted(model, &prep.population, params, &etas, &kappas, &opts)
     };
     let (ofv1, ebe1, one) = at(1);
+    let (_, _, two) = at(2);
     let (_, _, three) = at(3);
     assert_eq!(ebe1.n_start_rejected, 0);
     assert!(one.accepted_steps > 0, "integrations were counted");
     assert!(
-        three.accepted_steps > one.accepted_steps,
-        "AGQ nodes integrate: {} at 3 nodes vs {} at 1",
+        three.accepted_steps > two.accepted_steps,
+        "AGQ nodes integrate: {} at 3 nodes vs {} at 2",
         three.accepted_steps,
-        one.accepted_steps
+        two.accepted_steps
     );
 
     let opts = FitOptions { method: EstimationMethod::Laplace, ..FitOptions::default() };

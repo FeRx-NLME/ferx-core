@@ -521,6 +521,7 @@ fn require_skips_changes_that_are_not_user_facing() {
         ("core-src", "src/stats/npde.rs"),
         ("cli-src", "crates/ferx-cli/src/main.rs"),
         ("tools-src", "crates/ferx-tools/src/lib.rs"),
+        ("search-src", "crates/ferx-search/src/lib.rs"),
         // `git diff --name-only` quotes non-ASCII under the default `core.quotePath`,
         // and always quotes a `"`: neither may hide the `src/` prefix.
         ("unicode", "src/modèles.rs"),
@@ -686,8 +687,8 @@ fn the_preflight_group_fails_when_the_fragments_do() {
 }
 
 /// The workflow's wiring is what makes `require` a gate: each of these lines has a
-/// one-token edit (`base.sha` -> `github.sha`, dropping `unlabeled`, a shallow
-/// checkout) that leaves every test above green and the gate inert or stale.
+/// one-token edit (`HEAD^1` -> `HEAD`, dropping `unlabeled`, a shallow checkout) that
+/// leaves every test above green and the gate inert or stale.
 #[test]
 fn the_changelog_workflow_is_wired_to_the_pr_base_and_its_labels() {
     let p = repo_root().join(".github").join("workflows").join("changelog.yml");
@@ -704,13 +705,19 @@ fn the_changelog_workflow_is_wired_to_the_pr_base_and_its_labels() {
     }
     for want in [
         "fetch-depth: 0",
-        "BASE_SHA: ${{ github.event.pull_request.base.sha }}",
         "PR: ${{ github.event.pull_request.number }}",
         "NO_CHANGELOG: ${{ contains(github.event.pull_request.labels.*.name, 'no-changelog') }}",
-        r#"run: tools/changelog.sh require "$BASE_SHA" --pr "$PR" --opt-out "$NO_CHANGELOG""#,
+        r#"git rev-parse --verify -q HEAD^2 >/dev/null || { echo "HEAD is not the PR merge commit" >&2; exit 1; }"#,
+        r#"tools/changelog.sh require HEAD^1 --pr "$PR" --opt-out "$NO_CHANGELOG""#,
     ] {
         assert!(lines.contains(&want), "changelog.yml lost `{want}` — see #1545");
     }
+    // `pull_request.base.sha` is the base the PR last saw, not the one the merge
+    // was built on: diffing against it charges `main`'s commits to the PR (#3235).
+    assert!(
+        !lines.iter().any(|l| l.contains("base.sha")),
+        "changelog.yml diffs against the stale PR base (#3235)"
+    );
     // The default checkout is the PR's merge commit. A `ref:` override (e.g. to
     // `base.sha`) makes HEAD the base, the diff empty, and the gate inert.
     assert!(
@@ -790,6 +797,60 @@ fn require_fails_a_release_pr_that_leaves_a_fragment_pending() {
     let o = run(&d, &["require", &base, "--pr", "12"]);
     assert!(!o.status.success(), "a release PR leaving #20 pending passed");
     assert!(stderr(&o).contains(concat!("changelog.d", "/20.fixed.md")), "{}", stderr(&o));
+}
+
+/// #3235: CI checks out `refs/pull/N/merge`, whose first parent is the base branch's
+/// *current* tip, while `pull_request.base.sha` stays at the commit the PR last saw.
+/// Diffed against that stale base, `main`'s own release (a reworded fragment, then
+/// `assemble`, then a fragment added after it) reads as this PR's: one false red for
+/// a "lost" fragment, one for a release PR leaving fragments pending. Against the
+/// merge's first parent, which is what `changelog.yml` passes, only the PR remains.
+#[test]
+fn require_against_the_merge_first_parent_ignores_main_since_a_stale_base() {
+    // One run per false red: a reworded-then-assembled fragment reads as lost; a
+    // plain release reads as this PR's, leaving #20 "pending".
+    for (slot, reword, flagged) in
+        [("reworded", true, "/10.fixed.md"), ("release", false, "/20.fixed.md")]
+    {
+        let (d, _) = git_repo(&format!("stale-base-{slot}"));
+        commit_file(&d, concat!("changelog.d", "/10.fixed.md"), "- Fix (#10).\n");
+        let stale = git(&d, &["rev-parse", "HEAD"]).trim().to_string();
+
+        // The PR, branched at the stale base: a source change and its own fragment.
+        git(&d, &["checkout", "-q", "-b", "pr"]);
+        commit_file(&d, "src/lib.rs", "// v2\n");
+        commit_file(&d, concat!("changelog.d", "/11.fixed.md"), "- Mine (#11).\n");
+
+        // `main` moves on: (reword #10,) release, then a new pending fragment.
+        git(&d, &["checkout", "-q", "main"]);
+        if reword {
+            commit_file(&d, concat!("changelog.d", "/10.fixed.md"), "- Fix, reworded (#10).\n");
+        }
+        let o = run(&d, &["assemble", "0.2.0", "--date", "2026-10-05"]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        git(&d, &["add", "-A"]);
+        git(&d, &["commit", "-q", "-m", "release"]);
+        commit_file(&d, concat!("changelog.d", "/20.fixed.md"), "- Later fix (#20).\n");
+
+        // What `actions/checkout` builds for a PR event: main first, the PR second.
+        git(&d, &["merge", "-q", "--no-ff", "-m", "merge pr", "pr"]);
+
+        // The straddle: the stale base reproduces the false red ...
+        let o = run(&d, &["require", &stale, "--pr", "11"]);
+        let err = stderr(&o);
+        assert!(!o.status.success(), "{slot}: the stale base no longer reproduces #3235");
+        assert!(err.contains(&format!("changelog.d{flagged}")), "{slot}: {err}");
+        // ... and the merge's first parent sees only the PR, which is clean.
+        let o = run(&d, &["require", "HEAD^1", "--pr", "11"]);
+        assert!(o.status.success(), "{slot}: {}", stderr(&o));
+        // Still a gate: without its fragment the same PR fails against HEAD^1.
+        git(&d, &["rm", "-q", concat!("changelog.d", "/11.fixed.md")]);
+        git(&d, &["commit", "-q", "--amend", "--no-edit"]);
+        let o = run(&d, &["require", "HEAD^1", "--pr", "11"]);
+        assert!(!o.status.success(), "{slot}: HEAD^1 made the gate inert");
+        let err = stderr(&o);
+        assert!(err.contains("Missing: changelog.d/11.<category>.md"), "{slot}: {err}");
+    }
 }
 
 /// The tag-time backstop run by `release.yml`.
