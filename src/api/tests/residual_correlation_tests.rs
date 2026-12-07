@@ -598,8 +598,10 @@ fn eta_gate_at(
 /// a log-normal η and a proportional error give a covariance that varies with the
 /// prediction, a `weight =` one that varies with the row, and `iiv_on_ruv` scales `cs`'s
 /// share subject by subject while leaving ω² alone. Every sentence of the message is asserted.
-/// Dies under: `subject_partition_match`'s `Cs` test, each quarter of its homoscedastic test,
-/// or the `additive_etas` emptiness test dropped; the refusal raised for a partial match.
+/// Dies under: `subject_partition_match`'s `Cs` or `iiv_on_ruv` test dropped,
+/// `etas_shifting_every_row_alike` skipping the variance (the proportional and weighted rows),
+/// or the shift comparison (the log-normal and log-transformed rows); the refusal raised for
+/// a partial match.
 #[test]
 fn cs_over_whole_subjects_next_to_an_additive_eta_is_refused() {
     let whole: &[&[(f64, f64)]] =
@@ -705,31 +707,47 @@ fn a_held_rho_sigma_or_omega_lifts_the_eta_gate() {
     }
 }
 
-/// #2928 review rounds 7 and 8: a residual magnitude that is one number on every row (θ-free
-/// and constant over the data, or built from θ alone, held or free), and an
-/// `iiv_on_ruv` eta held at a zero variance, leave the error homoscedastic, so the model is
-/// refused like the plain one; the twins whose magnitude varies, or whose eta can move, are
-/// not. `weight = 1 + TVSL * TIME` at `TVSL = 0` is one number at these θ but not elsewhere.
-/// Dies under: `residual_magnitude_is_constant` returning false for any magnitude (the
-/// constant rows) or ignoring `theta_only` (the two θ-multiple rows), `theta_only` blind to
-/// `TIME` in a condition (the `if (TIME > 1)` row), comparing no rows (the TIME row), skipping its θ-dependence test (the
-/// `TVSL = 0` row) or its prediction test (the `IPRED` row); `inert_ruv_eta` ignoring the
-/// variance (the held-0.1 row) or the FIX flag (the free-zero row).
+/// #2928: the gate reads the model's own predictions and residual variances, so it is
+/// refused however the additive eta and a constant variance are written, and let through
+/// wherever the shift or the variance can differ between rows at some θ, even when it does
+/// not at the initial values.
+/// Dies under, in `etas_shifting_every_row_alike`: the variance test dropped (every
+/// error row with 0 that is not about the eta), the shift test dropped (every mean row with
+/// 0), one shift per η point instead of per θ point (the `exp`, `|η|` and `η²` rows), the
+/// nonzero test dropped (the `0 *` row), or `theta_points` returning the initial θ only (the rows that agree at
+/// the initial values: `ZERO`, `TVSL = 0` and the θ chosen by TIME); in
+/// `subject_partition_match`, `inert_ruv_eta` ignoring the variance (the held-0.1 row) or the
+/// FIX flag (the free-zero row).
 #[test]
-fn a_constant_magnitude_or_a_held_zero_ruv_eta_keeps_the_eta_gate() {
+fn the_eta_gate_reads_the_models_own_predictions() {
     let whole: &[&[(f64, f64)]] =
         &[&[(1.0, 0.0), (1.0, 1.0), (1.0, 2.0)], &[(2.0, 0.0), (2.0, 1.0), (2.0, 2.0)]];
     let pop = population(whole);
-    let ruv = |omega: &str| {
-        let src = intercept_src("TVE0 + ETA_E0", "additive(ADD_ERR)\n  iiv_on_ruv = ETA_RUV", "cs")
-            .replace("  sigma ADD_ERR", &format!("  omega ETA_RUV ~ {omega}\n  sigma ADD_ERR"));
+    // `intercept_src` with `extra` declared after the θs and `line` replacing one of them.
+    let parse = |e0: &str, error: &str, extra: &str, replace: (&str, &str)| {
+        let src = intercept_src(e0, error, "cs")
+            .replace(replace.0, replace.1)
+            .replace("  sigma ADD_ERR", &format!("{extra}  sigma ADD_ERR"));
         parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
     };
+    let mean =
+        |e0: &str| parse(e0, "additive(ADD_ERR)", "  theta ZERO(0.0, -1.0, 1.0)\n", ("", ""));
     let error = |e: &str| intercept_model("TVE0 + ETA_E0", e, "cs");
+    let ruv = |omega: &str| {
+        parse(
+            "TVE0 + ETA_E0",
+            "additive(ADD_ERR)\n  iiv_on_ruv = ETA_RUV",
+            &format!("  omega ETA_RUV ~ {omega}\n"),
+            ("", ""),
+        )
+    };
     let scale = |decl: &str| {
-        let src = intercept_src("TVE0 + ETA_E0", "additive(ADD_ERR * SCALE)", "cs")
-            .replace("  sigma ADD_ERR", &format!("  theta SCALE({decl})\n  sigma ADD_ERR"));
-        parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
+        parse(
+            "TVE0 + ETA_E0",
+            "additive(ADD_ERR * SCALE)",
+            &format!("  theta SCALE({decl})\n"),
+            ("", ""),
+        )
     };
     let tvsl_zero = {
         let m = error("additive(ADD_ERR) weight = 1 + TVSL * TIME");
@@ -738,11 +756,35 @@ fn a_constant_magnitude_or_a_held_zero_ruv_eta_keeps_the_eta_gate() {
         p.theta[k] = 0.0;
         (m, p)
     };
+    let flat = ("theta TVSL(0.5, -10.0, 10.0)", "theta TVSL(0.0, FIX)");
     let cases: Vec<(&str, CompiledModel, Option<crate::types::ModelParameters>, usize)> = vec![
+        // How the eta enters the mean.
+        ("a θ multiple", mean("TVE0 + TVSL * ETA_E0"), None, 1),
+        ("through log(exp(η))", mean("TVE0 + log(exp(ETA_E0))"), None, 1),
+        ("a θ multiple starting at 0", mean("TVE0 + (1 + ZERO) * ETA_E0"), None, 1),
+        ("η times a slope θ starting at 0", mean("TVE0 + ETA_E0 * (1 + ZERO * TIME)"), None, 0),
+        ("scaled by a covariate", mean("TVE0 + ARM * ETA_E0"), None, 0),
+        ("exp(η)", mean("TVE0 * exp(ETA_E0)"), None, 0),
+        ("|η|", mean("TVE0 + sqrt(ETA_E0 * ETA_E0)"), None, 0),
+        ("η²", mean("TVE0 + ETA_E0 * ETA_E0"), None, 0),
+        ("0 * η", mean("TVE0 + 0 * ETA_E0"), None, 0),
+        (
+            "log-normal under log_additive, flat mean",
+            parse("TVE0 * exp(ETA_E0)", "log_additive(ADD_ERR)", "", flat),
+            None,
+            1,
+        ),
+        (
+            "additive under log_additive, flat mean",
+            parse("TVE0 + ETA_E0", "log_additive(ADD_ERR)", "", flat),
+            None,
+            0,
+        ),
+        // How the residual variance is written.
         ("weight = 1", error("additive(ADD_ERR) weight = 1"), None, 1),
         ("a constant multiple", error("additive(ADD_ERR * 2)"), None, 1),
         ("iiv_on_ruv held at 0", ruv("0 FIX"), None, 1),
-        ("a held θ multiple (review round 8)", scale("2.0, FIX"), None, 1),
+        ("a held θ multiple", scale("2.0, FIX"), None, 1),
         ("a free θ multiple", scale("2.0, 0.1, 10.0"), None, 1),
         (
             "a θ chosen by TIME, equal at these θ",

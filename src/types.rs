@@ -3765,10 +3765,6 @@ pub struct RuvMagnitude {
     /// so the scan runs only when an expression can see the result. Set by
     /// the parser; `false` for every model built before this field existed.
     pub(crate) uses_tad: bool,
-    /// Whether every multiplier and exponent expression reads θ and numbers only (#2928):
-    /// no `TIME`, `TAD`, covariate or column-indexed θ, so the magnitude is one number on
-    /// every row at any θ, a prediction it reads ([`Self::reads_prediction`]) aside. `false` for a magnitude not built by the parser.
-    pub(crate) theta_only: bool,
     /// Per-endpoint magnitudes of a `CMT=N:` or `if/else` block (#2731), keyed as
     /// [`ErrorSpec::obs_key`] keys the row: the data `CMT` for `PerCmt`, the branch
     /// index for `Selected`. An endpoint with only bare sigmas has no entry, and its
@@ -5111,15 +5107,6 @@ pub struct CompiledModel {
     /// θ is `FIX`ed at 0 (the parser drops the line, as it drops a `FIX` zero
     /// `block_sigma` off-diagonal).
     pub residual_serial: Option<ResidualSerial>,
-    /// The subject-level random effects that move every `y` readout by the same
-    /// `c·η`, `c` a nonzero population constant: every route from the η to each readout
-    /// passes through `+`, `-`, and `*` or `/` by a factor of numbers and θ only (`E0 = TVE0 + ETA_E0`,
-    /// `y = E0 + SL * TIME`). Set by
-    /// the parser for a model with a `correlation` line, empty otherwise (#2928). Next to
-    /// an additive error, `cs` blocks that are whole subjects carry the covariance such a
-    /// random effect gives, and the fit refuses the pair
-    /// (`E_RESIDUAL_CORRELATION_CONFOUNDED_ETA`).
-    pub etas_additive_in_y: Vec<String>,
     pub pk_param_fn: PkParamFn,
     pub n_theta: usize,
     /// Number of between-subject variability (BSV) ETAs.

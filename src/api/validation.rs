@@ -5286,13 +5286,14 @@ impl PartitionMatch {
 
 /// `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA` (#2928): gate B one level up. A `cs` line whose
 /// blocks are whole subjects in every subject (`by ID`, or any column with one value per
-/// subject), next to a subject-level random effect that moves the prediction by a constant
-/// multiple of itself (`CompiledModel::etas_additive_in_y`) under an additive
-/// error. The random effect adds `c²ω²` to every pair of a subject's rows and `cs` adds
-/// `ρσ²`, so only their sum is identified: measured on `dw_sequential_algebraic/rich.csv`,
-/// the objective is −132.318001 with and without the line while σ and ω² both move.
-/// A multiplicative or state-borne η is not refused: its covariance varies with the
-/// prediction, row by row, and is not compound symmetry.
+/// subject), next to a subject-level random effect that shifts every observation by the
+/// same amount `c·η` while the residual variance is one number on every observation
+/// ([`etas_shifting_every_row_alike`]). The random effect adds `c²ω²` to every pair of a
+/// subject's rows and `cs` adds `ρσ²`, so only their sum is identified: measured on
+/// `dw_sequential_algebraic/rich.csv`, the objective is −132.318001 with and without the
+/// line while σ and ω² both move. A random effect whose shift varies from row to row
+/// (log-normal, state-borne, scaled by a covariate) is not refused: its covariance is not
+/// compound symmetry.
 fn residual_correlation_confounded_eta(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
 ) -> Vec<Diagnostic> {
@@ -5355,50 +5356,16 @@ fn residual_correlation_partly_confounded_eta(
     )]
 }
 
-/// Whether `model`'s residual magnitude (a magnitude expression or `weight =`) is one number
-/// on every observation of `population` at every θ the fit can visit, as the #2928 gate needs
-/// for `cs` and an additive eta to give the same covariance. It is when there is none, and
-/// otherwise only when it reads no prediction and either reads θ and numbers only
-/// (`weight = 1`, `additive(ADD_ERR * SCALE)`, `SCALE` held or not), or reads no θ and is
-/// equal on every row, since the data then fix it (a covariate that is one value throughout).
-/// A magnitude reading both θ and a row value is declined. A per-endpoint magnitude never
-/// reaches here: the parser refuses a `correlation` line next to a `CMT=N:` or `if … else`
-/// error model.
-fn residual_magnitude_is_constant(
-    model: &CompiledModel, population: &Population, theta: &[f64],
-) -> bool {
-    let Some(mag) = &model.ruv_magnitude else {
-        return true;
-    };
-    if mag.reads_prediction() {
-        return false;
-    }
-    if mag.theta_only {
-        return true;
-    }
-    if mag.theta_dependent {
-        return false;
-    }
-    let mut rows =
-        population.subjects.iter().filter_map(|s| model.ruv_obs_mult(s, theta)).flatten();
-    let Some(first) = rows.next() else {
-        return true;
-    };
-    rows.all(|r| r == first)
-}
-
 /// The subject-level partition count both halves of the #2928 gate read: in how many
-/// subjects a `cs` line's blocks are the whole subject. `None` unless the line is `cs`, some
-/// eta is additive in `y`, and the error is homoscedastic within a subject — additive, not
-/// log-transformed, with a magnitude or `weight =` that is one number on every row
-/// ([`residual_magnitude_is_constant`]) — and shared by all subjects, with no `iiv_on_ruv`
-/// whose eta can move (it scales `cs`'s `ρσ²` by `exp(2η_ruv)` subject by subject and leaves
-/// `ω²` alone; one held at a zero variance is `exp(0) = 1`), since only then is the eta's
-/// covariance the same compound symmetry `cs` adds.
-///
-/// Only the eta whose variance `params` estimates count, and only while ρ and σ are both
-/// estimated too: with any one of the three held, the diagonal `σ² + ω²` and the
-/// off-diagonal `ρσ² + ω²` identify the other two.
+/// subjects a `cs` line's blocks are the whole subject, and which etas shift every
+/// observation alike ([`etas_shifting_every_row_alike`]). `None` unless the line is `cs`
+/// with ρ and σ both estimated, the model has no non-Gaussian endpoint (a time-to-event,
+/// binary, count or Markov endpoint reads the etas without ρ or σ, so it can identify their
+/// variance on its own; such a model is refused by `E_RESIDUAL_CORRELATION_SCOPE` anyway),
+/// and no `iiv_on_ruv` eta can move (it scales `cs`'s `ρσ²` by `exp(2η_ruv)` subject by
+/// subject and leaves `ω²` alone; one held at a zero variance is `exp(0) = 1`). Only the
+/// etas whose variance `params` estimates count: with any one of ρ, σ and ω held, the
+/// diagonal `σ² + ω²` and the off-diagonal `ρσ² + ω²` identify the other two.
 fn subject_partition_match(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
 ) -> Option<PartitionMatch> {
@@ -5408,34 +5375,131 @@ fn subject_partition_match(
         fixed(&params.omega_fixed, k)
             && params.omega.matrix.get((k, k)).is_some_and(|v| *v <= OMEGA_REGULARIZATION_FLOOR)
     };
-    let homoscedastic = model.error_model == crate::types::ErrorModel::Additive
-        && !model.log_transform
-        && residual_magnitude_is_constant(model, population, &params.theta)
-        && model.residual_error_eta.is_none_or(inert_ruv_eta);
-    let etas: Vec<String> = model
-        .etas_additive_in_y
-        .iter()
-        .filter(|e| {
-            let k = model.eta_names.iter().position(|n| n == *e);
-            k.is_some_and(|k| !fixed(&params.omega_fixed, k))
-        })
-        .cloned()
-        .collect();
-    // A time-to-event, binary, count or Markov endpoint reads the random effects without
-    // ρ or σ, so it can identify their variance on its own (such a model is refused by
-    // `E_RESIDUAL_CORRELATION_SCOPE` anyway, for a reason of its own).
     if serial.kind != crate::types::ResidualSerialKind::Cs
-        || etas.is_empty()
-        || !homoscedastic
         || model.has_non_gaussian()
+        || !model.residual_error_eta.is_none_or(inert_ruv_eta)
         || fixed(&params.theta_fixed, serial.rho_theta)
         || fixed(&params.sigma_fixed, 0)
     {
         return None;
     }
-    Some(partition_match(model, population, "the subject".to_string(), etas, &|s: &Subject| {
+    let mut hit = partition_match(model, population, "the subject".to_string(), Vec::new(), &|s| {
         vec![0; s.obs_times.len()]
-    }))
+    });
+    // Cost only: with no whole-subject block neither diagnostic fires, so skip the
+    // predictions below.
+    if hit.matched == 0 {
+        return None;
+    }
+    let free = (0..model.n_eta)
+        .filter(|&k| !fixed(&params.omega_fixed, k) && model.residual_error_eta != Some(k))
+        .collect();
+    hit.effects = etas_shifting_every_row_alike(model, population, params, free)
+        .into_iter()
+        .map(|k| model.eta_names[k].clone())
+        .collect();
+    (!hit.effects.is_empty()).then_some(hit)
+}
+
+/// How closely two prediction shifts, or two residual variances, must agree to count as one
+/// (#2928), relative to their size and the prediction's. An algebraic or ODE prediction moved
+/// by an additive eta changes by the same amount to rounding; a coefficient that varies at
+/// all varies by far more.
+const SAME_SHIFT_RTOL: f64 = 1e-8;
+
+/// The etas among `candidates` whose covariance is the compound symmetry a `cs` line over
+/// whole subjects adds (#2928): moving one shifts every observation of every subject by the
+/// same nonzero amount `c·Δη`, `c` free of η (on the log scale under a log-transformed
+/// error, as the predictions are), while the residual variance, magnitude and `weight =` included, is one number on
+/// every observation. Empty when the variance differs anywhere.
+///
+/// This is checked on the model's own predictions, not read off its syntax, so every way of
+/// writing a model (functions, `if`, states, covariates, per-`CMT` readouts) is covered
+/// alike. At the initial θ and at two more points with every free θ moved within its bounds
+/// ([`theta_points`]), each eta is moved by its standard deviation (clamped to [0.1, 1]) from
+/// η = 0 and from half a step below 0, and the shift must agree from both: `exp(η)` or `|η|`
+/// moves every row alike too, but by an amount that depends on η. A coefficient or a
+/// variance that is not one number for all θ almost surely differs at a moved θ, even where
+/// it agrees at the initial values (a slope θ starting at 0, say).
+fn etas_shifting_every_row_alike(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, mut alive: Vec<usize>,
+) -> Vec<usize> {
+    use crate::pk::compute_predictions_with_tv as predict;
+    let n_eta = model.n_eta;
+    let step: Vec<f64> = (0..n_eta)
+        .map(|k| params.omega.matrix.get((k, k)).map_or(1.0, |v| v.max(0.0).sqrt()).clamp(0.1, 1.0))
+        .collect();
+    // Half a step below 0, so a step from it crosses 0: `|η|` moves by 0 there, by a whole
+    // step from η = 0.
+    let below_zero: Vec<f64> = step.iter().map(|s| -0.5 * s).collect();
+    // `v` agrees with the first value `slot` saw, to the rounding of a number of size `size`.
+    let admit = |slot: &mut Option<f64>, v: f64, size: f64| {
+        let first = *slot.get_or_insert(v);
+        (v - first).abs() <= SAME_SHIFT_RTOL * (first.abs() + size.abs())
+    };
+    for theta in theta_points(params) {
+        // One shift per θ point, from both η: `c` may depend on θ, never on η.
+        let mut shift = vec![None; n_eta];
+        for eta0 in [vec![0.0; n_eta], below_zero.clone()] {
+            let mut variance = None;
+            for s in population.subjects.iter().filter(|s| !s.obs_times.is_empty()) {
+                let f0 = predict(model, s, &theta, &eta0);
+                let r = crate::stats::residual_error::compute_r_diag_maybe_scaled(
+                    &model.error_spec,
+                    &f0,
+                    &model.error_spec.obs_keys(s),
+                    &params.sigma.values,
+                    model.ruv_obs_mult(s, &theta).as_deref(),
+                );
+                if !r.iter().all(|&v| admit(&mut variance, v, v)) {
+                    return Vec::new();
+                }
+                alive.retain(|&k| {
+                    let mut eta = eta0.clone();
+                    eta[k] += step[k];
+                    let f1 = predict(model, s, &theta, &eta);
+                    f1.iter().zip(&f0).all(|(&f1, &f0)| admit(&mut shift[k], f1 - f0, f0))
+                });
+                if alive.is_empty() {
+                    return alive;
+                }
+            }
+        }
+        alive.retain(|&k| shift[k].is_some_and(|d: f64| d != 0.0));
+    }
+    alive
+}
+
+/// The θ points [`etas_shifting_every_row_alike`] checks: `params.theta`, and twice every
+/// free θ moved by a fixed fraction between 10% and 30% of `1 + |θ|`, a different one per θ
+/// and per point, kept inside its bounds. A FIXed θ keeps its value.
+fn theta_points(params: &ModelParameters) -> [Vec<f64>; 3] {
+    let moved = |point: usize| -> Vec<f64> {
+        let bound = |b: &[f64], i: usize, none: f64| b.get(i).copied().unwrap_or(none);
+        params
+            .theta
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                if params.theta_fixed.get(i).copied().unwrap_or(false) {
+                    return t;
+                }
+                let stride = (i + 1) as f64 * 0.618_033_988_75 + point as f64 * 0.414_213_562_37;
+                let d = (0.1 + 0.2 * stride.fract()) * (1.0 + t.abs());
+                let (lo, hi) = (
+                    bound(&params.theta_lower, i, f64::NEG_INFINITY),
+                    bound(&params.theta_upper, i, f64::INFINITY),
+                );
+                let (first, second) =
+                    if (i + point) % 2 == 0 { (t + d, t - d) } else { (t - d, t + d) };
+                [first, second, 0.5 * (t + lo.max(t - d)), 0.5 * (t + hi.min(t + d))]
+                    .into_iter()
+                    .find(|v| *v > lo && *v < hi && *v != t)
+                    .unwrap_or(t)
+            })
+            .collect()
+    };
+    [params.theta.clone(), moved(1), moved(2)]
 }
 
 /// The one partition count both halves of gate B read (#1082 PR5, decision

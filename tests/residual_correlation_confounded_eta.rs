@@ -37,8 +37,8 @@ fn fit_line(kind: &str) -> Result<f64, ferx_core::EngineError> {
 }
 
 /// The issue's repro is refused, naming the random effect; the `ar1` twin evaluates.
-/// Dies under: `residual_correlation_confounded_eta` dropped from the fatal checks, or the
-/// parser leaving `additive_etas` empty for `E0 = TVE0 + ETA_E0`, `y = E0 + SL * TIME`.
+/// Dies under: `residual_correlation_confounded_eta` dropped from the fatal checks, or
+/// `etas_shifting_every_row_alike` declining `E0 = TVE0 + ETA_E0`, `y = E0 + SL * TIME`.
 #[test]
 fn cs_by_id_next_to_an_additive_intercept_is_refused() {
     let err = fit_line("cs").expect_err("cs by ID must be refused");

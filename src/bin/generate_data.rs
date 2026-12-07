@@ -140,7 +140,6 @@ fn bare_model(default_params: ModelParameters) -> CompiledModel {
     CompiledModel {
         plan_id: Default::default(),
         residual_serial: None,
-        etas_additive_in_y: Vec::new(),
         priors: Vec::new(),
         prior_from_fit: None,
         covariate_model: None,
