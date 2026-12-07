@@ -174,7 +174,7 @@ pub(crate) fn check_derived_names(
 /// intact; no digits (`__cmt_`, `__cmt_x`), which name no index.
 fn derived_cmt_refusal(head: &str, name: &str) -> Option<(String, String)> {
     use crate::parser::model_parser::MAX_CMT_INDEX as MAX;
-    let suffix = name.get(6..).filter(|_| name[..6].eq_ignore_ascii_case("__cmt_"))?;
+    let suffix = crate::parser::model_parser::cmt_prefix_suffix(name)?;
     if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
         return Some((
             format!(

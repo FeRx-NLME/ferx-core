@@ -44,7 +44,11 @@ where `name` becomes a new sdtab column and `expression` is evaluated for every 
 | *state name* (ODE) | Named ODE state variable directly, e.g. `Ce`, `depot`, `A_central` |
 
 A name matches as written, in all upper case or in all lower case (`WT` reads a
-`WT` or `wt` column, `Wt` reads neither). A name that resolves to none of the above
+`WT` or `wt` column, `Wt` reads neither). One exception: `__cmt_<i>` is always
+compartment `i` (it is what `compartments[i]` is read as), even when a data column has
+that name; such a column is read only under its other spellings, e.g. `__CMT_1`. An ODE
+state, individual parameter, theta or eta in the `__cmt_` prefix (any case) is refused
+when the model is parsed (#3465). A name that resolves to none of the above
 is refused before the run, by `fit()`, `simulate()` and `ferx check`, with
 `E_DERIVED_UNKNOWN_NAME` naming the column and the name (#3445): an unknown or
 misspelt name, a wrong-case one, a record column of the data (`AMT`, `EVID`, …), a
@@ -212,6 +216,7 @@ A `[derived]` name must **not** clash with:
 
 - Built-in sdtab columns: `ID`, `TIME`, `DV`, `PRED`, `IPRED`, `CWRES`, `IWRES`, `EBE_OFV`, `N_OBS`, `TAFD`, `TAD`, `CENS`, `OCC`, `CMT`, and the mixture columns `MIXNUM`, `MIXEST` (#2784)
 - Any theta, eta, or individual-parameter name in the model
+- The `__cmt_` prefix, in any case (`__cmt_1`, `__CMT_x`): it is reserved for compartment reads, since `compartments[i]` is read as `__cmt_<i>`, so a column of that name could never be read back (#3465)
 
 Shadowing a **covariate** name is permitted (the covariate column is replaced) but will emit a `W_DERIVED_COVARIATE_SHADOW` warning.
 
@@ -231,6 +236,8 @@ After the fit, the state of every model compartment is available in `[derived]` 
 
 - **Subscript**: `compartments[i]` — 0-based index into the state vector.
 - **Named** (ODE models only): the ODE state variable name directly, e.g. `Ce`, `depot`, `A_central`.
+
+`compartments[i]` always reads compartment `i`'s state, even when a data column is spelt `__cmt_<i>` in any case; before, such a column, or a state or parameter of that name, replaced the state (#3465).
 
 ### ODE example — effect compartment
 

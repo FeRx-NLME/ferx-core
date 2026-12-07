@@ -38147,11 +38147,193 @@ fn uses_compartments_agrees_with_derived_cmt_index() {
     );
 }
 
+/// #3465: a `[derived]` name in the `__cmt_` prefix (any case) is refused, because
+/// every read of `__cmt_<i>` is a compartment read: the column could never be read
+/// back by name. Every row gets the new arm's full text, never another arm's; a name
+/// with the prefix not leading parses. Mutations: delete the arm (every refused row);
+/// `==` in `cmt_prefix_suffix` (`__CMT_1`, `__Cmt_x`); `derived_cmt_index` in place of
+/// the prefix (`__cmt_01`, `__cmt_300`, `__cmt_x`, `__cmt_`); `contains` in place of
+/// the prefix (`A__cmt_1`).
+#[test]
+fn derived_name_in_the_cmt_prefix_is_refused() {
+    for name in ["__cmt_1", "__cmt_01", "__cmt_300", "__cmt_x", "__cmt_", "__CMT_1", "__Cmt_x"] {
+        let src = minimal_model_with_derived(&format!("  {name} = CL * 100"));
+        let Err(msg) = parse_full_model(&src) else { panic!("{name}: parsed") };
+        assert!(
+            msg.contains(&format!(
+                "[derived] name `{name}` uses the `__cmt_` prefix (matched in any case), which \
+                 is reserved for compartment reads: `compartments[i]` is read as `__cmt_<i>`. \
+                 Rename the column. (E_DERIVED_NAME_CONFLICT)"
+            )),
+            "{name}: {msg}"
+        );
+        for other in [
+            "built-in sdtab column",
+            "theta",
+            "individual-parameter",
+            "compartments[1]",
+            "exceeds",
+            "written by hand",
+            "matches only as written",
+        ] {
+            assert!(!msg.contains(other), "{name}: `{other}` in {msg}");
+        }
+    }
+    for name in ["A__cmt_1", "_cmt_1", "cmt_1"] {
+        let src = minimal_model_with_derived(&format!("  {name} = CL * 100"));
+        let parsed = parse_full_model(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(parsed.model.derived_exprs[0].name, name);
+    }
+}
+
+/// #3465: `compartments[i]` (and the bare canonical `__cmt_<i>`, the same node) reads
+/// compartment `i`'s state whatever else is spelt `__cmt_<i>`: a covariate in any case,
+/// an individual parameter, an earlier `[derived]` column, a compartment name (the last
+/// three built by hand: the parser refuses them). Before, each named source shadowed
+/// the state with 100. Discriminator, every case: the source is still there under its
+/// other spelling (`__CMT_1` reads 100; `__CMT_0` reads the index-1 state). Mutations
+/// in `derived_lookup`: the `derived_cmt_index` check back after the named sources
+/// (every case); between `prev_derived` and the covariates (the `prev_derived` case
+/// only); drop one named source (that case only).
+#[test]
+fn compartments_read_is_never_shadowed_by_a_cmt_spelt_name() {
+    let src = minimal_model_with_derived(
+        "  Y = compartments[1]\n  B = __cmt_1\n  Z = compartments[0]\n  U = __CMT_1\n  \
+         N = __CMT_0",
+    );
+    let parsed = parse_full_model(&src).expect("parse ok");
+    let eval_of = |i: usize| match &parsed.model.derived_exprs[i].kind {
+        DerivedKind::PerRow { eval } => eval,
+        _ => panic!("expected PerRow"),
+    };
+    type Map = std::collections::HashMap<String, f64>;
+    let (theta, eta, base_ip, _, _) = make_derived_ctx_simple();
+    let map = |k: &str| Map::from([(k.to_string(), 100.0)]);
+    let empty = Map::new();
+    let plain_names: Vec<String> = vec!["central".into(), "periph".into()];
+    let shadow_names: Vec<String> = vec!["central".into(), "__CMT_0".into()];
+    let mut ip_shadow = base_ip.clone();
+    ip_shadow.insert("__cmt_1".to_string(), 100.0);
+    let (cov_lo, cov_up, cov_mixed, prev) =
+        (map("__cmt_1"), map("__CMT_1"), map("__Cmt_1"), map("__cmt_1"));
+    // (case, indiv params, covariates, prev_derived, compartment names)
+    let cases: [(&str, &Map, &Map, &Map, &Vec<String>); 6] = [
+        ("covariate __cmt_1", &base_ip, &cov_lo, &empty, &plain_names),
+        ("covariate __CMT_1", &base_ip, &cov_up, &empty, &plain_names),
+        ("covariate __Cmt_1", &base_ip, &cov_mixed, &empty, &plain_names),
+        ("indiv param __cmt_1", &ip_shadow, &empty, &empty, &plain_names),
+        ("prev_derived __cmt_1", &base_ip, &empty, &prev, &plain_names),
+        ("compartment name __CMT_0", &base_ip, &empty, &empty, &shadow_names),
+    ];
+    for (case, ip, cov, prev, names) in cases {
+        let ctx = DerivedContext {
+            theta: &theta,
+            eta: &eta,
+            indiv_params: ip,
+            covariates: cov,
+            ipred: 0.0,
+            pred: 0.0,
+            dv: 0.0,
+            time: 1.0,
+            tafd: 1.0,
+            tad: 1.0,
+            cmt: 1.0,
+            prev_derived: prev,
+            compartments: &[5.0, 7.0],
+            compartment_names: names,
+        };
+        assert_eq!(eval_of(0)(&ctx).to_bits(), 7.0f64.to_bits(), "{case}: compartments[1]");
+        assert_eq!(eval_of(1)(&ctx).to_bits(), 7.0f64.to_bits(), "{case}: bare __cmt_1");
+        assert_eq!(eval_of(2)(&ctx).to_bits(), 5.0f64.to_bits(), "{case}: compartments[0]");
+        // The source is still there under its other spelling (#3473 review row 2).
+        if case == "compartment name __CMT_0" {
+            assert_eq!(eval_of(4)(&ctx), 7.0, "{case}: `__CMT_0` reads the index-1 state");
+        } else {
+            assert_eq!(eval_of(3)(&ctx), 100.0, "{case}: `__CMT_1` still reads the source");
+        }
+    }
+}
+
+/// #3465 (#3473 review row 1): a `[derived]` read of `__cmt_<i>` is always compartment
+/// `i`, so an ODE state, individual parameter, theta or eta in the `__cmt_` prefix (any
+/// case) is refused where it is defined: it would mean one thing there and another in
+/// `[derived]`. Each refusal has its own opening and noun, never the `[derived]` arm's
+/// code; a name with the prefix not leading parses. Mutations: delete the state check
+/// (state rows); delete the parameter check (parameter rows); drop `theta_names` /
+/// `eta_names` from its chain (that row); `contains` in `cmt_prefix_suffix` (negatives).
+#[test]
+fn state_and_parameter_names_in_the_cmt_prefix_are_refused() {
+    let ode = |state: &str, extra: &str| {
+        format!(
+            "
+[parameters]
+  theta TVCL(5.0, 0.0, 1e15)
+  theta TVV(50.0, 0.0, 1e15)
+{extra}  omega ETA_CL ~ 0.09
+  sigma PROP ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  ode(states=[{state}])
+
+[odes]
+  d/dt({state}) = -(CL/V) * {state}
+
+[scaling]
+  y = {state} / V
+
+[error_model]
+  DV ~ proportional(PROP)
+"
+        )
+    };
+    let text = |what: &str, name: &str, noun: &str| {
+        format!(
+            "{what} `{name}` uses the `__cmt_` prefix (matched in any case), which is reserved \
+             for compartment reads: `compartments[i]` is read as `__cmt_<i>`. Rename the {noun}."
+        )
+    };
+    let refused = |src: String, want: String| {
+        let Err(msg) = parse_full_model(&src) else { panic!("parsed: {want}") };
+        assert!(msg.contains(&want), "want {want}\n got {msg}");
+        for other in ["E_DERIVED_NAME_CONFLICT", "column", "#486"] {
+            assert!(!msg.contains(other), "`{other}` in {msg}");
+        }
+    };
+    for state in ["__cmt_0", "__CMT_5", "__Cmt_x"] {
+        refused(ode(state, ""), text("ODE state", state, "state"));
+    }
+    for (name, line) in [("__cmt_1", "  __cmt_1 = CL * 100"), ("__CMT_x", "  __CMT_x = CL")] {
+        let src = minimal_model_with_derived("  Y = IPRED")
+            .replace("[structural_model]", &format!("{line}\n\n[structural_model]"));
+        refused(src, text("parameter name", name, "parameter"));
+    }
+    refused(
+        ode("central", "  theta __Cmt_1(1.0, 0.0, 10.0)\n"),
+        text("parameter name", "__Cmt_1", "parameter"),
+    );
+    refused(
+        ode("central", "  omega __cmt_2 ~ 0.04\n"),
+        text("parameter name", "__cmt_2", "parameter"),
+    );
+    // The prefix not leading: every site parses.
+    parse_full_model(&ode("A__cmt_0", "  theta A__cmt_1(1.0, 0.0, 10.0)\n")).expect("state, theta");
+    let src = minimal_model_with_derived("  Y = IPRED")
+        .replace("[structural_model]", "  cmt_1 = CL\n\n[structural_model]");
+    parse_full_model(&src).expect("parameter");
+}
+
 // ── #3458: `[derived]` name lookup, the per-call map as the oracle ──────────
 
 /// The `[derived]` variable map as `build_derived_vars` built it per evaluation at
 /// `d5feef17c`, copied verbatim (only the name changed). It is the oracle for the
 /// map-free lookup that replaced it (#3458): every read must give the same bits.
+/// It seeds `__cmt_<i>` first, so it agrees with `derived_lookup` only where no source
+/// is spelt `__cmt_<i>`: #3465 moved `compartments[i]` ahead of the named sources, and
+/// `compartments_read_is_never_shadowed_by_a_cmt_spelt_name` pins that difference.
 pub(super) fn reference_derived_vars(ctx: &DerivedContext<'_>) -> HashMap<String, f64> {
     let mut vars: HashMap<String, f64> = HashMap::new();
 

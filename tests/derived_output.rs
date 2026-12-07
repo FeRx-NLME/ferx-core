@@ -2064,3 +2064,35 @@ fn hand_written_cmt_name_is_refused_on_warfarin_data() {
     assert!(refused[0].message.contains("whose index 300 exceeds the maximum (255)"));
     assert!(errors("X = __cmt_1").is_empty());
 }
+
+/// `[derived] Y = compartments[0]` read 999 on every row when the data carried an
+/// undeclared column `__CMT_0 = 999`: the reader keeps it as a covariate, and its
+/// lower-case alias overwrote the compartment state (#3465, measured `[999, 999]` at
+/// `bc56235d3`). Now `Y` equals, bit for bit, the twin whose extra column is `WT`
+/// (both `[8.151561010526606, 2.9338959005525638]` on macOS, FOCE). `C` reads the extra column by its own spelling: 999 in
+/// both twins, so the column reaches `[derived]` and the twin is not vacuous.
+/// Mutation: move the `derived_cmt_index` check in `derived_lookup` back after the named
+/// sources → `Y` is `[999, 999]`.
+#[test]
+fn compartments_read_ignores_a_data_column_spelt_cmt() {
+    let run = |col: &str| {
+        let model = format!(
+            "{BASE_MODEL}\n[derived]\n  Y = compartments[0]\n  C = {col}\n\n[fit_options]\n  \
+             method = foce\n  maxiter = 0\n  covariance = false\n"
+        );
+        let csv = format!(
+            "ID,TIME,AMT,DV,EVID,MDV,{col}\n1,0,100,0,1,1,999\n1,2,0,7,0,0,999\n\
+             1,12,0,3,0,0,999\n"
+        );
+        let r = dense::fit_on(&format!("3465_{col}"), &model, &csv, None);
+        let sr = &r.subjects[0];
+        (dense::col(sr, "Y").to_vec(), dense::col(sr, "C").to_vec())
+    };
+    let ((control, c_control), (twin, c_twin)) = (run("WT"), run("__CMT_0"));
+    assert_eq!(c_control, [999.0, 999.0]);
+    assert_eq!(c_twin, [999.0, 999.0], "the twin's column reaches [derived]");
+    assert_eq!(control.len(), 2);
+    assert!(control.iter().all(|v| v.is_finite() && *v != 999.0), "{control:?}");
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&twin), bits(&control), "twin {twin:?} vs control {control:?}");
+}

@@ -4809,6 +4809,15 @@ pub fn parse_full_model_with(
              reserves for {reserved_for} (#486). Rename it."
         ));
     }
+    // #3465: a `[derived]` read of `__cmt_<i>` is always compartment `i`.
+    if let Some(msg) = all_assigned
+        .iter()
+        .chain(theta_names.iter())
+        .chain(eta_names.iter())
+        .find_map(|n| cmt_prefix_refusal("parameter name", n, "parameter"))
+    {
+        return Err(msg);
+    }
     // #486 slot headroom: each synthetic readout param consumes a PK slot. A model
     // that previously parsed via the FD fallback (where a direct θ/η in the readout
     // took no slot) must not start failing the fixed PK-slot layout now. If
@@ -4872,6 +4881,12 @@ pub fn parse_full_model_with(
     let (pk_model, mut pk_param_map, mut ode_spec, diffusion_decls) = if is_ode {
         #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
         let (mut state_names, obs_cmt_name) = parse_ode_structural(struct_lines)?;
+        // #3465: a `[derived]` read of `__cmt_<i>` is always compartment `i`.
+        if let Some(msg) =
+            state_names.iter().find_map(|s| cmt_prefix_refusal("ODE state", s, "state"))
+        {
+            return Err(msg);
+        }
         // Owned copy of the [odes] derivative lines so joint PK-TTE can append a
         // cumulative-hazard accumulator without mutating the shared block map.
         #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
@@ -7501,6 +7516,26 @@ pub(crate) fn derived_cmt_index(read: &str) -> Option<usize> {
     (i <= MAX_CMT_INDEX && i.to_string() == digits).then_some(i)
 }
 
+/// The text after a leading `__cmt_` matched in any ASCII case, `None` when `name`
+/// does not start with it: the prefix a `[derived]` name may not use (#3465) and the
+/// spelling `derived_cmt_refusal` explains when a read of it is not canonical (#3462).
+pub(crate) fn cmt_prefix_suffix(name: &str) -> Option<&str> {
+    name.get(6..).filter(|_| name[..6].eq_ignore_ascii_case("__cmt_"))
+}
+
+/// The refusal of a user name in the `__cmt_` prefix (`cmt_prefix_suffix`), `None` for
+/// any other name: `what` is the opening (`[derived] name`, `[odes] state`, `parameter
+/// name`), `noun` what to rename. A `[derived]` read of `__cmt_<i>` is always
+/// compartment `i` (#3465), so a column, state or parameter of that name would mean
+/// one thing where it is defined and another in `[derived]`.
+fn cmt_prefix_refusal(what: &str, name: &str, noun: &str) -> Option<String> {
+    cmt_prefix_suffix(name)?;
+    Some(format!(
+        "{what} `{name}` uses the `__cmt_` prefix (matched in any case), which is reserved \
+         for compartment reads: `compartments[i]` is read as `__cmt_<i>`. Rename the {noun}."
+    ))
+}
+
 /// Built-in sdtab column names that [derived] names must not clash with.
 const DERIVED_BUILTIN_NAMES: &[&str] = &[
     "ID", "TIME", "DV", "PRED", "IPRED", "CWRES", "IWRES", "NPDE", "NPD", "EPRED", "PWRES",
@@ -7626,9 +7661,10 @@ fn parse_derived_cond(
 
 /// Record a name node of a `[derived]` expression in `reads`. Every such name is
 /// looked up by `derived_lookup` at evaluation time, where a covariate
-/// overrides an individual parameter or compartment of the same name, so it is a
-/// read of the data column it names whenever one exists (#2599). `compartments[i]`
-/// (`__cmt_i`, see `derived_cmt_index`) never names a column; a hand-written
+/// overrides an individual parameter or compartment name of the same name, so it is
+/// a read of the data column it names whenever one exists (#2599). `compartments[i]`
+/// (`__cmt_i`, see `derived_cmt_index`) never names a column: it reads the state
+/// even beside a column of that name (#3465); a hand-written
 /// `__cmt_` name it would not emit is a read like any other (#3462). The built-ins
 /// and prior derived columns, which shadow a covariate, are dropped by the caller.
 fn note_derived_reads(e: &Expression, reads: &mut Vec<String>) {
@@ -7746,8 +7782,10 @@ fn derived_last_match(source: &HashMap<String, f64>, read: &str) -> Option<f64> 
 /// The value a `[derived]` read resolves to in `ctx`, or `None` for an unknown name.
 ///
 /// Sources, highest precedence first: the built-ins (`DERIVED_BUILTIN_VARS`, in
-/// UPPER or lower case only), earlier `[derived]` columns, covariates, individual
-/// parameters, compartment names, then `compartments[i]` (parsed to `__cmt_<i>`).
+/// UPPER or lower case only), `compartments[i]` (parsed to `__cmt_<i>`, see
+/// `derived_cmt_index`), then earlier `[derived]` columns, covariates, individual
+/// parameters and compartment names. `__cmt_<i>` comes before every named source
+/// because a data column spelt `__CMT_0` would otherwise replace the state (#3465).
 /// Names match by `derived_read_resolves`. A compartment name or index with no
 /// state at this point (IOV, analytical TV-covariate and reset subjects, a grid point
 /// that carries no states, or an index past the model's states) reads `NaN`, never
@@ -7771,6 +7809,12 @@ fn derived_lookup(ctx: &DerivedContext<'_>, read: &str) -> Option<f64> {
             return Some(val);
         }
     }
+    // `__cmt_<i>` exactly as `compartments[i]` emits it, ahead of every named source
+    // (#3465); any other `__cmt_` spelling is refused before a fit runs (#3462) and
+    // falls through to the named sources.
+    if let Some(i) = derived_cmt_index(read) {
+        return Some(ctx.compartments.get(i).copied().unwrap_or(f64::NAN));
+    }
     let named = derived_last_match(ctx.prev_derived, read)
         .or_else(|| derived_last_match(ctx.covariates, read))
         .or_else(|| derived_last_match(ctx.indiv_params, read));
@@ -7787,13 +7831,7 @@ fn derived_lookup(ctx: &DerivedContext<'_>, read: &str) -> Option<f64> {
             }
         }
     }
-    if compartment.is_some() {
-        return compartment;
-    }
-    // `__cmt_<i>` exactly as `compartments[i]` emits it; any other `__cmt_` spelling is
-    // refused before a fit runs (#3462) and resolves to nothing here.
-    let i = derived_cmt_index(read)?;
-    Some(ctx.compartments.get(i).copied().unwrap_or(f64::NAN))
+    compartment
 }
 
 /// Returns true if the expression subtree references the `DV` variable.
@@ -8322,6 +8360,11 @@ fn parse_derived_block(
         }
 
         // ── Name conflict checks ──────────────────────────────────────────────
+        // First: every read of `__cmt_<i>` is a compartment read (#3462, #3465), so
+        // a column in that prefix could never be read back by name.
+        if let Some(msg) = cmt_prefix_refusal("[derived] name", &name, "column") {
+            return Err(format!("{msg} (E_DERIVED_NAME_CONFLICT)"));
+        }
         if DERIVED_BUILTIN_NAMES.iter().any(|b| b.eq_ignore_ascii_case(&name))
             || eta_names.iter().any(|e| e.eq_ignore_ascii_case(&name))
         {
