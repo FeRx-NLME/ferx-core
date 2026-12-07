@@ -4,8 +4,9 @@
 //! the system is conserved, and `[scaling] y` is the sum of every state. The noise-free
 //! prediction is then the total mass, and it must equal the bioavailable amount delivered
 //! by that time. RK and Rosenbrock steppers conserve linear invariants and the matrix
-//! exponential is exact, so the gap is round-off on every stepper and tolerance; it does
-//! not grow as the tolerance loosens.
+//! exponential is exact, so the gap is round-off. This file runs at default tolerances; the
+//! #947 plan's probe also ran `ode_reltol = 1e-10` / `ode_abstol = 1e-12` on rk45 and rodas4,
+//! and the gap was round-off there too (≤ 2.4e-14).
 //!
 //! This is a test, not a runtime check (#947 Q2): an arbitrary `[odes]` block has no
 //! identifiable elimination flux, so a mass balance on a user model is not defined.
@@ -23,10 +24,12 @@ use std::io::Write;
 /// Every pinned stepper (`OdeMethod`, less `auto`, which picks one of these).
 const STEPPERS: [&str; 6] = ["linear", "rk45", "vern7", "rosenbrock23", "rodas4", "rodas5p"];
 
-// Measured worst relative error over every checked row of all 24 stepper × case runs:
+// Measured worst relative error over every checked row of all 36 stepper × case runs:
 // 4.762e-13 (stop/linear) on Linux aarch64, and the same on macOS arm64; every RK and
 // Rosenbrock run ≤ 1.6e-14. 1e-11 is 21× the worst. The smallest error a landing mutation
-// produced is 3.0e-1 (F applied twice at a bolus landing, F = 0.7).
+// produced is 3.0e-1 (F applied twice at a bolus landing, F = 0.7). One band for every
+// stepper is the #947 Q2 decision: the defects it guards are O(1e-1), so a tighter
+// per-stepper band would buy no detection.
 const MASS_BAND: f64 = 1e-11;
 
 /// A base dose from the dataset (not in the ledger): `(time, amt, lag)`, F = 1.
@@ -137,6 +140,13 @@ const INFUSION: Case = Case {
     base: &[],
 };
 
+/// A 2 h infusion with `F1 = 0.7`: F reaches both the delivered amount and the window end the
+/// driver inserts as a break.
+const INFUSION_F: Case = Case { indiv: "  F1 = 0.7", ..INFUSION };
+
+/// 24 h infusions every 12 h, so consecutive infusions overlap (F = 1, mid-window rows checked).
+const OVERLAP: Case = Case { route: "infuse(cmt=1, over=24)", ..INFUSION };
+
 /// Two-compartment 6 h infusions with a `stop` rule: a stopped subject's mass stays at what
 /// it was given.
 const STOP: Case = Case {
@@ -245,11 +255,49 @@ fn mass_balance_lagged_base_dose() {
     }
 }
 
+/// Checked rows strictly inside some controller infusion's window (F = 1 only).
+fn mid_window_rows(res: &AdaptiveSimulationResult) -> usize {
+    res.trajectories
+        .iter()
+        .filter(|r| {
+            res.ledger.iter().any(|l| {
+                l.subject == r.id
+                    && l.draw == r.draw
+                    && l.sim == r.sim
+                    && l.time < r.time
+                    && r.time < l.time + l.amt / l.rate
+            }) && delivered(res, r, &[]).is_some()
+        })
+        .count()
+}
+
 #[test]
 fn mass_balance_infusion() {
     for res in assert_mass_balance("infusion", &INFUSION) {
-        // Mid-window rows are checked: an infusion of 2 h on a 0.5 h grid.
         assert!(res.ledger.iter().all(|l| l.rate > 0.0 && l.f_applied == 1.0));
+        // A 2 h infusion on a 0.5 h grid: rows inside the window are checked, not skipped.
+        assert!(mid_window_rows(&res) > 0, "no checked row inside an infusion window");
+    }
+}
+
+#[test]
+fn mass_balance_infusion_with_f() {
+    for res in assert_mass_balance("infusion_f", &INFUSION_F) {
+        // F ≠ 1, so a window end inserted without F leaves part of the dose undelivered.
+        assert!(res.ledger.iter().all(|l| l.rate > 0.0 && l.f_applied == 0.7));
+    }
+}
+
+#[test]
+fn mass_balance_overlapping_infusions() {
+    for res in assert_mass_balance("overlap", &OVERLAP) {
+        let overlapping = res.ledger.windows(2).any(|w| {
+            w[0].subject == w[1].subject
+                && w[0].sim == w[1].sim
+                && w[1].time < w[0].time + w[0].amt / w[0].rate
+        });
+        assert!(overlapping, "no two consecutive infusions overlap");
+        assert!(mid_window_rows(&res) > 0, "no checked row inside an infusion window");
     }
 }
 
