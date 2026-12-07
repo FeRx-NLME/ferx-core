@@ -623,7 +623,7 @@ fn filter_referencing_absent_column_warns() {
     let filter = SelectionFilter::from_opts(&["COMENT == X".to_string()], &[], &[]).unwrap();
     let pop = read_nonmem_csv_filtered(f.path(), None, None, &filter).unwrap();
     assert!(
-        pop.warnings.iter().any(|w| w.contains("W_FILTER_COLUMN_ABSENT") && w.contains("coment")),
+        pop.warnings.iter().any(|w| w.contains("W_FILTER_COLUMN_ABSENT") && w.contains("COMENT")),
         "absent filter column must warn, got {:?}",
         pop.warnings
     );
@@ -649,15 +649,15 @@ fn an_absent_column_warning_says_what_each_key_excludes() {
     let pop = read_nonmem_csv_filtered(f.path(), None, None, &filter).unwrap();
     assert!(pop.subjects.is_empty(), "the accept clause excludes every record");
     let w = pop.warnings.iter().find(|w| w.contains("W_FILTER_COLUMN_ABSENT")).expect("warns");
-    // The column list keeps its place after the colon, in first-appearance order (`beta`
-    // after `coment`, not sorted).
-    assert!(w.contains("not found in the data: coment, beta, study. The `ignore`"), "{w}");
+    // The column list keeps its place after the colon, in first-appearance order (`BETA`
+    // after `COMENT`, not sorted), each spelt as written (#3493).
+    assert!(w.contains("not found in the data: COMENT, BETA, STUDY. The `ignore`"), "{w}");
     assert!(
-        w.contains("`ignore` conditions on coment, beta never match, so they exclude nothing"),
+        w.contains("`ignore` conditions on COMENT, BETA never match, so they exclude nothing"),
         "{w}"
     );
     assert!(
-        w.contains("`accept` conditions on study never match, so they exclude every record"),
+        w.contains("`accept` conditions on STUDY never match, so they exclude every record"),
         "{w}"
     );
 }
@@ -671,9 +671,9 @@ fn an_absent_column_under_both_keys_is_listed_once() {
         SelectionFilter::from_opts(&["STUDY == 1".into()], &["STUDY == 7".into()], &[]).unwrap();
     let pop = read_nonmem_csv_filtered(f.path(), None, None, &filter).unwrap();
     let w = pop.warnings.iter().find(|w| w.contains("W_FILTER_COLUMN_ABSENT")).expect("warns");
-    assert!(w.contains("not found in the data: study. The `ignore`"), "{w}");
-    assert!(w.contains("`ignore` conditions on study never match"), "{w}");
-    assert!(w.contains("`accept` conditions on study never match"), "{w}");
+    assert!(w.contains("not found in the data: STUDY. The `ignore`"), "{w}");
+    assert!(w.contains("`ignore` conditions on STUDY never match"), "{w}");
+    assert!(w.contains("`accept` conditions on STUDY never match"), "{w}");
 }
 
 #[test]
@@ -5540,4 +5540,132 @@ fn the_covariate_table_marks_every_record_used_without_a_filter() {
     let decls = vec![decl("WT", CovariateKind::Continuous)];
     let (_pop, table) = read_nonmem_csv_with_covariates(f.path(), &decls, &[], None).unwrap();
     assert!(table.rows.iter().all(|r| r.used), "{:?}", table.rows);
+}
+
+// ── #3493: a filter reads one of two columns spelt alike by the `[derived]` rule ──
+
+/// `n` subjects, each a dose and an observation, under `headers` (after the
+/// standard `ID,TIME,DV,EVID,AMT`) with every row carrying `cells`.
+fn case_twin_csv(n: usize, headers: &str, cells: &str) -> NamedTempFile {
+    let mut csv = format!("ID,TIME,DV,EVID,AMT,{headers}\n");
+    for id in 1..=n {
+        csv += &format!("{id},0,.,1,100,{cells}\n{id},1,5.0,0,.,{cells}\n");
+    }
+    write_csv(&csv)
+}
+
+fn ignoring(clause: &str) -> SelectionFilter {
+    SelectionFilter::from_opts(&[clause.to_string()], &[], &[]).expect("clause parses")
+}
+
+/// T3: a string comparison reads the header spelt as written, in either header
+/// order. Before #3493 the raw-cell map was keyed lowercased, so the later header
+/// won: `FLAG,flag` read `flag`, `flag,FLAG` read `FLAG`. Here `FLAG` holds `C`
+/// in both orders, so `FLAG == C` drops every record. Mutation: key the map by
+/// `name.to_lowercase()` again (the first order keeps every subject).
+#[test]
+fn a_string_filter_reads_the_header_spelt_as_written_in_either_order() {
+    for (headers, cells) in [("FLAG,flag", "C,D"), ("flag,FLAG", "D,C")] {
+        let f = case_twin_csv(4, headers, cells);
+        let pop = read_nonmem_csv_filtered(f.path(), None, None, &ignoring("FLAG == C"))
+            .unwrap_or_else(|e| panic!("{headers}: {e}"));
+        assert!(pop.subjects.is_empty(), "{headers}: reads `FLAG` (C), so drops all");
+        let pop = read_nonmem_csv_filtered(f.path(), None, None, &ignoring("flag == C"))
+            .unwrap_or_else(|e| panic!("{headers}: {e}"));
+        assert_eq!(pop.subjects.len(), 4, "{headers}: `flag` (D) keeps every subject");
+    }
+}
+
+/// T4: a read two headers match only by case, neither as written, is refused
+/// before any row is read, under each key, naming the key, the clause, the read
+/// as written and both headers sorted. Mutations: the `Ambiguous` arm returning
+/// the first match; deleting any sentence of the message.
+#[test]
+fn an_ambiguous_filter_column_is_refused_naming_the_key_and_both_headers() {
+    let f = case_twin_csv(2, "bW,Bw", "20,40");
+    let err = read_nonmem_csv_filtered(f.path(), None, None, &ignoring("BW >= 30")).unwrap_err();
+    assert_eq!(
+        err,
+        "E_FILTER_AMBIGUOUS_COLUMN: [data_selection] ignore condition \"BW >= 30\" reads \
+         `BW`, which matches the data columns `Bw` and `bW` but none of them as written: a \
+         name reads the key spelt exactly as written, otherwise the single key it is the \
+         all-upper- or all-lower-case spelling of. Write one of them as it is spelt."
+    );
+    assert!(!err.contains("[derived]") && !err.contains("E_DERIVED"), "{err}");
+    let accept = SelectionFilter::from_opts(&[], &["BW < 30".to_string()], &[]).unwrap();
+    let err = read_nonmem_csv_filtered(f.path(), None, None, &accept).unwrap_err();
+    assert!(err.contains("accept condition \"BW < 30\" reads `BW`"), "{err}");
+    assert!(!err.contains("ignore"), "{err}");
+    // Resolved against the headers after the `[data]` remap: renaming `bW` away
+    // leaves `Bw` the one match, read without a refusal (40, so `BW >= 30` drops all).
+    let map = [("WT".to_string(), "bW".to_string())];
+    let pop = read_nonmem_csv_filtered_mapped(f.path(), None, None, &ignoring("BW >= 30"), &map)
+        .unwrap_or_else(|e| panic!("remapped: {e}"));
+    assert!(pop.subjects.is_empty(), "`BW` reads `Bw` once `bW` is renamed to `WT`");
+}
+
+/// T5: the `[covariates]` declaration does not decide which twin a filter reads.
+/// R4 shape: declared `bw`, `ignore = BW >= 30` reads `BW` (20, keeps all), where
+/// the case-insensitive dedup of the read set used to read `bw`. R5 shape:
+/// declared `BW`, `ignore = bw >= 30` reads `bw` (40, drops all). Mutations:
+/// resolve against the declared names instead of the headers; keep the
+/// case-insensitive read-set dedup.
+#[test]
+fn the_covariates_declaration_does_not_choose_the_twin_a_filter_reads() {
+    let f = case_twin_csv(16, "BW,bw", "20,40");
+    let decl = |name: &str| {
+        vec![CovariateDecl {
+            name: name.to_string(),
+            kind: CovariateKind::Continuous,
+            levels: None,
+        }]
+    };
+    let read = |declared: &str, clause: &str| {
+        read_nonmem_csv_with_covariates_filtered(
+            f.path(),
+            &decl(declared),
+            &[],
+            None,
+            &ignoring(clause),
+        )
+        .map(|(pop, _)| pop.subjects.len())
+        .unwrap_or_else(|e| panic!("{declared} / {clause}: {e}"))
+    };
+    assert_eq!(read("bw", "BW >= 30"), 16, "declared `bw`, filter `BW` reads `BW`");
+    assert_eq!(read("BW", "bw >= 30"), 0, "declared `BW`, filter `bw` reads `bw`");
+    // The explicit-list path the same way (an empty list used to read `bw`).
+    let pop = read_nonmem_csv_filtered(f.path(), Some(&[]), None, &ignoring("BW >= 30")).unwrap();
+    assert_eq!(pop.subjects.len(), 16, "an empty list, filter `BW` reads `BW`");
+    assert!(pop.covariate_names.iter().any(|c| c == "BW"), "{:?}", pop.covariate_names);
+}
+
+/// T6: a mixed-case read matching no header is absent, and the warning names it
+/// as written. `Bw` against header `BW` is neither spelling of it; `BW` against
+/// header `bw` is (all-upper), so it reads `bw` without a warning. Mutations:
+/// the absent check falling back to a case-insensitive header match; lowercasing
+/// the column at parse (the warning would say `bw`).
+#[test]
+fn a_mixed_case_read_of_one_header_is_absent_and_named_as_written() {
+    let f = case_twin_csv(2, "BW", "40");
+    let pop = read_nonmem_csv_filtered(f.path(), None, None, &ignoring("Bw >= 30")).unwrap();
+    let w = pop.warnings.iter().find(|w| w.contains("W_FILTER_COLUMN_ABSENT")).expect("warns");
+    assert!(w.contains("not found in the data: Bw."), "{w}");
+    assert!(w.contains("Available columns: ID, TIME, DV, EVID, AMT, BW."), "{w}");
+    assert_eq!(pop.subjects.len(), 2, "the clause never fires");
+
+    let f = case_twin_csv(2, "bw", "40");
+    let pop = read_nonmem_csv_filtered(f.path(), None, None, &ignoring("BW >= 30")).unwrap();
+    assert!(
+        !pop.warnings.iter().any(|w| w.contains("W_FILTER_COLUMN_ABSENT")),
+        "{:?}",
+        pop.warnings
+    );
+    assert!(pop.subjects.is_empty(), "`BW` reads `bw` (40)");
+    // A standard column in any case is no covariate read and never absent.
+    let pop = read_nonmem_csv_filtered(f.path(), None, None, &ignoring("Time > 99")).unwrap();
+    assert!(
+        !pop.warnings.iter().any(|w| w.contains("W_FILTER_COLUMN_ABSENT")),
+        "{:?}",
+        pop.warnings
+    );
 }

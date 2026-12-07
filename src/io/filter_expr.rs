@@ -3,7 +3,12 @@ use std::collections::HashMap;
 /// A single comparison: `column op value`.
 #[derive(Debug, Clone)]
 pub struct FilterExpr {
-    col: String, // lowercase
+    /// The column as written; after `FilterClause::resolve_columns`, the data
+    /// header a covariate read resolved to (#3493).
+    col: String,
+    /// The standard column `col` names (matched case-insensitively once, at parse),
+    /// or `None` for a covariate column.
+    role: Option<Role>,
     op: CmpOp,
     rhs: FilterValue,
 }
@@ -16,6 +21,47 @@ enum CmpOp {
     Le,
     Gt,
     Ge,
+}
+
+/// The standard NONMEM columns a filter reads (`is_standard_column`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Id,
+    Time,
+    Dv,
+    Evid,
+    Amt,
+    Cmt,
+    Rate,
+    Mdv,
+    Cens,
+    Ii,
+    Ss,
+    /// A reader-standard column with no [`RowContext`] field: a condition on it is
+    /// an inert no-op.
+    Addl,
+}
+
+impl Role {
+    /// The standard column `col` names, in any case; `None` for a covariate.
+    fn of(col: &str) -> Option<Role> {
+        let role = match col.to_ascii_lowercase().as_str() {
+            "id" => Role::Id,
+            "time" => Role::Time,
+            "dv" => Role::Dv,
+            "evid" => Role::Evid,
+            "amt" => Role::Amt,
+            "cmt" => Role::Cmt,
+            "rate" => Role::Rate,
+            "mdv" => Role::Mdv,
+            "cens" => Role::Cens,
+            "ii" => Role::Ii,
+            "ss" => Role::Ss,
+            "addl" => Role::Addl,
+            _ => return None,
+        };
+        Some(role)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -37,7 +83,8 @@ impl FilterExpr {
         ];
         for (sym, op) in ops {
             if let Some(pos) = s.find(sym) {
-                let col = s[..pos].trim().to_lowercase();
+                let col = s[..pos].trim().to_string();
+                let role = Role::of(&col);
                 let rhs_raw = s[pos + sym.len()..].trim();
                 if col.is_empty() || rhs_raw.is_empty() {
                     return Err(format!(
@@ -48,7 +95,7 @@ impl FilterExpr {
                 // ID is a string label; ordered comparisons on it are not
                 // meaningful and would otherwise silently evaluate to false.
                 // Reject them up front with a clear message.
-                if col == "id" && !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                if role == Some(Role::Id) && !matches!(op, CmpOp::Eq | CmpOp::Ne) {
                     return Err(format!(
                         "filter expression '{}': ordered comparisons (<, <=, >, >=) are not \
                          supported on ID (a string label); use == / != or ignore_subjects.",
@@ -62,7 +109,7 @@ impl FilterExpr {
                         || (rhs_raw.starts_with('\'') && rhs_raw.ends_with('\'')));
                 let rhs = if is_quoted {
                     FilterValue::Str(rhs_raw[1..rhs_raw.len() - 1].to_string())
-                } else if col == "id" {
+                } else if role == Some(Role::Id) {
                     // ID is a string label, so it is always compared as a string —
                     // even when written bare (`ID == 3`). Without this, a bare
                     // numeric would be parsed as `Num`, and `eval` short-circuits
@@ -98,7 +145,7 @@ impl FilterExpr {
                 // typo than intent — reject at parse time so the user gets a clear
                 // error instead of a no-op fit on unfiltered data. ID is exempt: it
                 // is itself a string label and is compared as one.
-                if matches!(rhs, FilterValue::Str(_)) && col != "id" && is_standard_column(&col) {
+                if matches!(rhs, FilterValue::Str(_)) && role.is_some_and(|r| r != Role::Id) {
                     return Err(format!(
                         "filter expression '{}': '{}' is a numeric column, so its value must be \
                          numeric (got '{}'). Check for a typo in the value.",
@@ -107,7 +154,7 @@ impl FilterExpr {
                         rhs_raw
                     ));
                 }
-                return Ok(FilterExpr { col, op: *op, rhs });
+                return Ok(FilterExpr { col, role, op: *op, rhs });
             }
         }
         // No operator. Accept a lone column name as shorthand for the NONMEM
@@ -120,7 +167,8 @@ impl FilterExpr {
             && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
             return Ok(FilterExpr {
-                col: t.to_lowercase(),
+                col: t.to_string(),
+                role: Role::of(t),
                 op: CmpOp::Eq,
                 rhs: FilterValue::Str(t.to_string()),
             });
@@ -135,27 +183,24 @@ impl FilterExpr {
         let col = self.col.as_str();
         match &self.rhs {
             FilterValue::Num(rhs) => {
-                let lhs = match col {
-                    "id" => return false, // numeric comparison against ID string: never match
-                    "time" => ctx.time,
-                    "dv" => ctx.dv,
-                    "evid" => ctx.evid as f64,
-                    "amt" => ctx.amt,
-                    "cmt" => ctx.cmt as f64,
-                    "rate" => ctx.rate,
-                    "mdv" => ctx.mdv as f64,
-                    "cens" => ctx.cens as f64,
-                    "ii" => ctx.ii,
-                    "ss" => ctx.ss as u8 as f64,
-                    // Case-insensitive lookup so `BW >= 30` matches a "BW" or "bw"
-                    // column. `col` is already lowercased; `eq_ignore_ascii_case`
-                    // avoids allocating a lowercased key per row in the read loop.
-                    _ => match ctx
-                        .covariates
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(col))
-                        .map(|(_, &v)| v)
-                    {
+                let lhs = match self.role {
+                    // A numeric comparison against the ID string never matches.
+                    Some(Role::Id) => return false,
+                    Some(Role::Time) => ctx.time,
+                    Some(Role::Dv) => ctx.dv,
+                    Some(Role::Evid) => ctx.evid as f64,
+                    Some(Role::Amt) => ctx.amt,
+                    Some(Role::Cmt) => ctx.cmt as f64,
+                    Some(Role::Rate) => ctx.rate,
+                    Some(Role::Mdv) => ctx.mdv as f64,
+                    Some(Role::Cens) => ctx.cens as f64,
+                    Some(Role::Ii) => ctx.ii,
+                    Some(Role::Ss) => ctx.ss as u8 as f64,
+                    // A covariate column: an exact lookup of the header the reader
+                    // resolved the read to (`resolve_columns`, #3493). A first
+                    // case-insensitive hit in `HashMap` order read `BW` or `bw` at
+                    // random, per subject, when the data had both.
+                    Some(Role::Addl) | None => match ctx.covariates.get(col).copied() {
                         Some(v) => v,
                         // Unknown column: never fires (safe default).
                         None => return false,
@@ -164,15 +209,15 @@ impl FilterExpr {
                 cmp_f64(lhs, *rhs, self.op)
             }
             FilterValue::Str(rhs) => {
-                let lhs: &str = match col {
-                    "id" => ctx.id,
+                let lhs: &str = match self.role {
+                    Some(Role::Id) => ctx.id,
                     // Covariate column: compare the raw (possibly non-numeric) CSV
                     // cell as a string. This is what lets `IGNORE(C.EQ.C)` drop a
                     // comment row whose label column holds a literal `C`, which the
-                    // numeric covariate map cannot represent. `col` is lowercased;
-                    // `str_covariates` is keyed lowercased to match. A string RHS
-                    // against a standard numeric column is rejected at parse time,
-                    // so only `id` and covariate columns reach here.
+                    // numeric covariate map cannot represent. `col` is the resolved
+                    // header and `str_covariates` is keyed by header (#3493). A
+                    // string RHS against a standard numeric column is rejected at
+                    // parse time, so only `id` and covariate columns reach here.
                     _ => match ctx.str_covariates.get(col) {
                         Some(v) => v.as_str(),
                         // Column absent for this row: never fires (safe default).
@@ -290,12 +335,14 @@ impl FilterClause {
     /// 0` on an observation record is decided by `EVID` alone. The clause depends on
     /// `cols` when it reads one of them and every other sub-expression holds.
     pub(crate) fn depends_on(&self, ctx: &RowContext<'_>, cols: &[&str]) -> bool {
+        // `cols` are reader role names (`time`, `cmt`, `fremtype`, ...), not data
+        // headers a read resolves to, so they compare case-insensitively (#3493).
         let reads = |e: &FilterExpr| cols.iter().any(|c| e.col.eq_ignore_ascii_case(c));
         self.exprs.iter().any(reads) && self.exprs.iter().filter(|e| !reads(e)).all(|e| e.eval(ctx))
     }
 
-    /// Non-standard (covariate) column names referenced by this clause, in
-    /// lowercase. Standard NONMEM columns (ID/TIME/DV/...) are excluded since
+    /// Non-standard (covariate) column names referenced by this clause, as
+    /// written (the resolved headers after `resolve_columns`). Standard NONMEM columns (ID/TIME/DV/...) are excluded since
     /// they are read directly into [`RowContext`] rather than via the covariate
     /// map. Used by the reader to ensure a filtered covariate column is read
     /// even when a `[covariates]` block did not declare it.
@@ -303,20 +350,20 @@ impl FilterClause {
         self.columns().filter(|c| !is_standard_column(c))
     }
 
-    /// **Every** column this clause reads, lowercased — the standard NONMEM columns
+    /// **Every** column this clause reads, as written — the standard NONMEM columns
     /// included, unlike [`Self::covariate_columns`].
     ///
     /// Asked by `api::validation`'s `W_CMT_DEFAULTED` scope, which needs to know
     /// whether a `[data_selection]` clause compares `CMT` — a standard column, and
     /// one the filter is handed *after* the reader has defaulted it (#1409).
-    /// Reading it off the parsed sub-expressions means the `&&` split, the
-    /// case-folding and the bare-identifier `IGNORE=C` shorthand are all answered by
+    /// Reading it off the parsed sub-expressions means the `&&` split and the
+    /// bare-identifier `IGNORE=C` shorthand are all answered by
     /// the parser rather than re-spelled by the caller.
     pub(crate) fn columns(&self) -> impl Iterator<Item = &str> {
         self.exprs.iter().map(|e| e.col.as_str())
     }
 
-    /// The columns this clause compares as **numbers**, lowercased — every
+    /// The columns this clause compares as **numbers**, as written — every
     /// sub-expression with a numeric right-hand side. A string comparison reads the
     /// raw cell instead (`RowContext::str_covariates`), so a label column the numeric
     /// map holds as `NaN` is not a missing value to it (#2599).
@@ -330,32 +377,33 @@ impl FilterClause {
     /// that allocation entirely. `id` string comparisons read [`RowContext::id`]
     /// directly, not the map, so they do not count.
     pub fn needs_str_covariates(&self) -> bool {
-        self.exprs.iter().any(|e| matches!(e.rhs, FilterValue::Str(_)) && e.col != "id")
+        self.exprs.iter().any(|e| matches!(e.rhs, FilterValue::Str(_)) && e.role != Some(Role::Id))
+    }
+
+    /// This clause with each covariate read replaced by `resolve(col)`: the data
+    /// header it reads, or `None` to leave it as written (no header matches, so
+    /// `W_FILTER_COLUMN_ABSENT` names it). Standard columns are left alone.
+    pub(crate) fn resolve_columns(
+        &self, mut resolve: impl FnMut(&str) -> Result<Option<String>, String>,
+    ) -> Result<FilterClause, String> {
+        let mut out = self.clone();
+        for e in out.exprs.iter_mut().filter(|e| e.role.is_none()) {
+            if let Some(header) = resolve(&e.col)? {
+                e.col = header;
+            }
+        }
+        Ok(out)
     }
 }
 
 /// True for the fixed NONMEM columns the reader handles specially, so they are
-/// not mistaken for covariates by `covariate_columns()` (case-insensitive; `col`
-/// is expected already lowercased). `addl` is included — it is a reader-standard
+/// not mistaken for covariates by `covariate_columns()` (case-insensitive). `addl` is included — it is a reader-standard
 /// column, not a covariate, even though it has no [`RowContext`] field and so is
 /// not a usable filter target (a condition on it is an inert no-op). The dynamic
 /// occasion / IOV column cannot be listed here; filtering on it is likewise
 /// unsupported (see `docs/model-file/data-selection.qmd`).
 pub fn is_standard_column(col: &str) -> bool {
-    matches!(
-        col,
-        "id" | "time"
-            | "dv"
-            | "evid"
-            | "amt"
-            | "cmt"
-            | "rate"
-            | "mdv"
-            | "cens"
-            | "ii"
-            | "ss"
-            | "addl"
-    )
+    Role::of(col).is_some()
 }
 
 /// Per-row context passed to `FilterClause::eval`.
@@ -372,11 +420,11 @@ pub struct RowContext<'a> {
     pub ii: f64,
     pub ss: bool,
     /// Covariate values for this row, keyed by the original CSV header name
-    /// (NOT case-folded). `FilterExpr::eval` matches case-insensitively via
-    /// `eq_ignore_ascii_case`, so callers must not assume lowercased keys.
+    /// (NOT case-folded). `FilterExpr::eval` reads the header the reader resolved
+    /// the clause's column to, exactly (#3493).
     pub covariates: &'a HashMap<String, f64>,
     /// Raw (unparsed, trimmed) covariate cell values for this row, keyed by the
-    /// **lowercased** header name. Used by string-valued filters (e.g. NONMEM's
+    /// header name, like `covariates`. Used by string-valued filters (e.g. NONMEM's
     /// `IGNORE(C.EQ.C)`) to compare a non-numeric label column the numeric
     /// `covariates` map cannot hold. Built only when a filter is active.
     pub str_covariates: &'a HashMap<String, String>,
@@ -385,7 +433,7 @@ pub struct RowContext<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     fn ctx(id: &str, _dv: f64, _evid: u32, bw: f64) -> (String, HashMap<String, f64>) {
         let mut cov = HashMap::new();
@@ -401,8 +449,27 @@ mod tests {
         expr: &str, id: &str, dv: f64, evid: u32, bw: f64, str_cov: &HashMap<String, String>,
     ) -> bool {
         let (_, cov) = ctx(id, dv, evid, bw);
-        let clause = FilterClause::parse(expr).expect("parse ok");
-        clause.eval(&RowContext {
+        // The reader resolves a clause against the headers before any row (#3493):
+        // here the headers are the keys of the two maps.
+        let headers: Vec<&str> = cov.keys().chain(str_cov.keys()).map(String::as_str).collect();
+        resolved(expr, &headers).eval(&row(id, dv, evid, &cov, str_cov))
+    }
+
+    /// `expr` as the reader holds it once `SelectionFilter::resolve` has bound each
+    /// covariate read to one of `headers`.
+    fn resolved(expr: &str, headers: &[&str]) -> FilterClause {
+        let headers: Vec<String> = headers.iter().map(|h| h.to_string()).collect();
+        let filter =
+            crate::io::datareader::SelectionFilter::from_opts(&[expr.to_string()], &[], &[])
+                .expect("parse ok");
+        filter.resolve(&headers).expect("resolves").ignore.remove(0)
+    }
+
+    fn row<'a>(
+        id: &'a str, dv: f64, evid: u32, cov: &'a HashMap<String, f64>,
+        str_cov: &'a HashMap<String, String>,
+    ) -> RowContext<'a> {
+        RowContext {
             id,
             time: 0.0,
             dv,
@@ -414,9 +481,9 @@ mod tests {
             cens: 0,
             ii: 0.0,
             ss: false,
-            covariates: &cov,
+            covariates: cov,
             str_covariates: str_cov,
-        })
+        }
     }
 
     // ── Operator tests ────────────────────────────────────────────────────────
@@ -458,13 +525,71 @@ mod tests {
         assert!(!eval("BW >= 30", "1", 0.0, 0, 29.0));
     }
 
-    // ── Case-insensitive column names ────────────────────────────────────────
+    // ── Column names: the `[derived]` rule (#3493) ───────────────────────────
 
+    /// T9: a covariate read names the header spelt as written, else the single
+    /// header it is the all-upper- or all-lower-case spelling of. So key `bw` is
+    /// read by `bw` and `BW`, but not by `Bw` (which reads nothing and never
+    /// fires). Mutation: resolve with `eq_ignore_ascii_case` instead of
+    /// `column_match` (then `Bw` reads `bw`).
     #[test]
     fn test_case_insensitive_column() {
         assert!(eval("bw >= 30", "1", 0.0, 0, 30.0));
         assert!(eval("BW >= 30", "1", 0.0, 0, 30.0));
-        assert!(eval("Bw >= 30", "1", 0.0, 0, 30.0));
+        assert!(!eval("Bw >= 30", "1", 0.0, 0, 30.0), "`Bw` is neither spelling of `bw`");
+        assert!(!eval("Bw < 30", "1", 0.0, 0, 30.0), "an unmatched read never fires");
+    }
+
+    /// T2: the parser keeps each column as written; only the standard-column role
+    /// is matched case-insensitively, once, at parse. Mutation: lowercase `col` at
+    /// the operator arm or the bare-identifier arm of `parse_one`.
+    #[test]
+    fn parse_keeps_each_column_as_written() {
+        let clause = FilterClause::parse("Bw >= 30 && bw < 9 && FLAG").expect("parses");
+        assert_eq!(clause.columns().collect::<Vec<_>>(), vec!["Bw", "bw", "FLAG"]);
+        assert_eq!(clause.covariate_columns().collect::<Vec<_>>(), vec!["Bw", "bw", "FLAG"]);
+        // `id` / `ID` are still the subject label, compared as a string.
+        let (cov, s) = (HashMap::new(), HashMap::new());
+        for id in ["id == 3", "ID == 3", "Id == 3"] {
+            let c = FilterClause::parse(id).expect("parses");
+            assert!(c.eval(&row("3", 0.0, 0, &cov, &s)), "{id}");
+            assert!(!c.eval(&row("4", 0.0, 0, &cov, &s)), "{id}");
+            assert_eq!(c.covariate_columns().count(), 0, "{id}");
+        }
+        assert!(FilterClause::parse("Id >= 3").is_err(), "ordered ID comparison");
+        // `Time` still reads the record time, not a covariate.
+        let time = FilterClause::parse("Time > 1").expect("parses");
+        let mut r = row("1", 0.0, 0, &cov, &s);
+        r.time = 2.0;
+        assert!(time.eval(&r));
+        r.time = 0.5;
+        assert!(!time.eval(&r));
+        assert_eq!(time.covariate_columns().count(), 0);
+    }
+
+    /// T1: one answer whatever the map's iteration order. Each of 64 maps
+    /// `{BW: 20, bw: 40}` has a fresh `RandomState`; `BW >= 30` resolved against
+    /// headers `BW, bw` reads `BW` (20, so never fires) on all of them.
+    /// **Straddle:** the lookup it replaced, the first case-insensitive key in
+    /// iteration order, reads both 20 and 40 over the same maps (all-same
+    /// probability 2·2⁻⁶⁴). Mutation: restore that lookup in `eval`.
+    #[test]
+    fn a_case_twin_reads_one_column_whatever_the_map_order() {
+        let clause = resolved("BW >= 30", &["BW", "bw"]);
+        let s = HashMap::new();
+        let maps: Vec<HashMap<String, f64>> = (0..64)
+            .map(|_| HashMap::from([("BW".to_string(), 20.0), ("bw".to_string(), 40.0)]))
+            .collect();
+        let fired: Vec<bool> = maps.iter().map(|m| clause.eval(&row("1", 0.0, 0, m, &s))).collect();
+        assert!(fired.iter().all(|f| !f), "reads `BW` (20) on every map: {fired:?}");
+        let old: HashSet<u64> = maps
+            .iter()
+            .map(|m| {
+                let v = m.iter().find(|(k, _)| k.eq_ignore_ascii_case("bw")).map(|(_, &v)| v);
+                v.expect("a key matches").to_bits()
+            })
+            .collect();
+        assert_eq!(old.len(), 2, "the old first-hit lookup read both columns: {old:?}");
     }
 
     // ── Quoted strings stripped (R-style) ────────────────────────────────────
@@ -612,26 +737,13 @@ mod tests {
     fn test_bare_identifier_shorthand() {
         // `ignore = C` is shorthand for `C == C`.
         let clause = FilterClause::parse("C").expect("bare identifier parses");
+        // The bare column is reported as a referenced covariate column, as written,
+        // so the reader knows to read it.
+        assert_eq!(clause.covariate_columns().collect::<Vec<_>>(), vec!["C"]);
+        let clause = resolved("C", &["c"]);
         let mut s = HashMap::new();
         s.insert("c".to_string(), "C".to_string());
-        assert!(clause.eval(&RowContext {
-            id: "1",
-            time: 0.0,
-            dv: 0.0,
-            evid: 0,
-            amt: 0.0,
-            cmt: 1,
-            rate: 0.0,
-            mdv: 0,
-            cens: 0,
-            ii: 0.0,
-            ss: false,
-            covariates: &HashMap::new(),
-            str_covariates: &s,
-        }));
-        // The bare column is reported as a referenced covariate column so the
-        // reader knows to read it.
-        assert_eq!(clause.covariate_columns().collect::<Vec<_>>(), vec!["c"]);
+        assert!(clause.eval(&row("1", 0.0, 0, &HashMap::new(), &s)));
     }
 
     #[test]
