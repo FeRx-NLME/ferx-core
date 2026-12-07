@@ -657,19 +657,9 @@ fn adaptive_iov_matches_predict_iov_with_reconstructed_kappa() {
         .expect("adaptive IOV sim runs and passes the default verifier");
     assert_eq!(res.ledger.len(), 4, "a dose at every decision");
 
-    // Reconstruct the BSV η exactly as `run_adaptive_population` drew it: the same
-    // seeded `StdRng`, one N(0,1) per η for this single (sim 1, subject "1"), then
-    // Ω's Cholesky. (With `seed` set, the assay/κ streams don't touch this rng, so
-    // the η draw is the only consumer — reproducible here.)
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
-    let z_eta: Vec<f64> = (0..model.n_eta).map(|_| rng.sample(normal)).collect();
-    let eta_bsv: Vec<f64> = (&model.default_params.omega.chol
-        * nalgebra::DVector::from_column_slice(&z_eta))
-    .iter()
-    .copied()
-    .collect();
+    // Reconstruct the BSV η exactly as `run_adaptive_population` drew it: subject "1"'s
+    // η substream at (sim 1, draw 1), then Ω's Cholesky.
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
 
     // Reconstruct the exact per-occasion κ from the seeded substream (the same
     // derivation `run_adaptive_population` uses: κ_g = chol(Ω_IOV) · z, z keyed by
@@ -763,15 +753,7 @@ fn adaptive_iov_reset_matches_predict_iov_and_zeros_state() {
 
     // Reconstruct BSV η and the per-occasion κ exactly as `run_adaptive_population` drew
     // them (identical derivation to `adaptive_iov_matches_predict_iov_with_reconstructed_kappa`).
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
-    let z_eta: Vec<f64> = (0..model.n_eta).map(|_| rng.sample(normal)).collect();
-    let eta_bsv: Vec<f64> = (&model.default_params.omega.chol
-        * nalgebra::DVector::from_column_slice(&z_eta))
-    .iter()
-    .copied()
-    .collect();
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
     let omega_iov = model.default_params.omega_iov.as_ref().expect("omega_iov");
     let base_seed = crate::sim::adaptive::subject_kappa_base_seed(seed, "1", 1);
     let kappas: Vec<Vec<f64>> = (0..decisions.len())
@@ -1712,19 +1694,12 @@ fn adaptive_base_input_rate_dose_with_tv_covariate_is_rejected() {
     );
 }
 
-/// Reconstruct the exact BSV η a seeded single-subject `simulate_adaptive` run drew for
-/// (sim 1, subject `id`): the seeded `StdRng`, one N(0,1) per η, then Ω's Cholesky. With
-/// `seed` set the assay/κ streams don't touch this rng, so the η draw is its only consumer —
-/// reproducible here. Mirrors `run_adaptive_population`'s BSV draw.
-fn reconstruct_eta_bsv(model: &CompiledModel, seed: u64) -> Vec<f64> {
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
-    let z_eta: Vec<f64> = (0..model.n_eta).map(|_| rng.sample(normal)).collect();
-    (&model.default_params.omega.chol * nalgebra::DVector::from_column_slice(&z_eta))
-        .iter()
-        .copied()
-        .collect()
+/// Reconstruct the exact BSV η a seeded `simulate_adaptive` run drew for (sim 1, draw 1,
+/// subject `id`): the subject's id-keyed η substream (#947), then Ω's Cholesky. The one
+/// place the tests rebuild a drawn η, so a change of η key is edited here alone.
+pub(super) fn reconstruct_eta_bsv(model: &CompiledModel, seed: u64, id: &str) -> Vec<f64> {
+    let z = crate::sim::adaptive::subject_eta_standard_normals(seed, id, 1, model.n_eta);
+    (&model.default_params.omega.chol * nalgebra::DVector::from_vec(z)).iter().copied().collect()
 }
 
 /// Reconstruct the exact per-occasion κ a seeded run drew for (subject `id`, sim 1):
@@ -1777,7 +1752,7 @@ fn adaptive_base_loading_under_iov_matches_predict_iov() {
         .expect("adaptive IOV base-loading sim runs and passes the default verifiers");
     assert!(res.ledger.is_empty(), "controller holds — only the base loading dose");
 
-    let eta_bsv = reconstruct_eta_bsv(&model, seed);
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
     let kappas = reconstruct_kappas(&model, seed, "1", decisions.len());
     assert!(
         kappas.iter().any(|k| k[0].abs() > 1e-6),
@@ -2004,7 +1979,7 @@ fn adaptive_base_infusion_under_iov_matches_predict_iov() {
         .expect("base infusion × IOV runs and passes the default verifiers");
     assert!(res.ledger.is_empty(), "controller holds — only the base infusion");
 
-    let eta_bsv = reconstruct_eta_bsv(&model, seed);
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
     let kappas = reconstruct_kappas(&model, seed, "1", decisions.len());
     assert!(kappas.iter().any(|k| k[0].abs() > 1e-6), "reconstructed κ must be nonzero");
 
@@ -2525,15 +2500,7 @@ fn adaptive_base_regimen_with_reset_under_iov_matches_predict_iov() {
     let decisions = BASE_RESET_DECISIONS.to_vec();
     let obs = BASE_RESET_OBS.to_vec();
 
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
-    let z_eta: Vec<f64> = (0..model.n_eta).map(|_| rng.sample(normal)).collect();
-    let eta_bsv: Vec<f64> = (&model.default_params.omega.chol
-        * nalgebra::DVector::from_column_slice(&z_eta))
-    .iter()
-    .copied()
-    .collect();
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
     let omega_iov = model.default_params.omega_iov.as_ref().expect("omega_iov");
     let kappa_seed = crate::sim::adaptive::subject_kappa_base_seed(seed, "1", 1);
     let kappas: Vec<Vec<f64>> = (0..decisions.len())
@@ -3469,7 +3436,6 @@ fn adaptive_auc_target_follows_iov() {
     use super::adaptive_auc_tv_tests::{
         assert_window_aucs, exact_window_aucs, reconstructed_kappa, Seg, AUC_TOL,
     };
-    use rand::SeedableRng;
     let mut parsed = parse_full_model(SPEC_IOV).expect("model + block parse");
     let adaptive = parsed.adaptive_dosing.as_mut().expect("[adaptive_dosing]");
     adaptive.auc_target = Some((400.0, 600.0));
@@ -3482,11 +3448,9 @@ fn adaptive_auc_target_follows_iov() {
     let res = simulate_adaptive_from_spec(m, &pop, &m.default_params, 1, &spec, &opts)
         .expect("auc_target on an IOV model runs and verifies");
 
-    // The BSV η, drawn first from the run seed (see
+    // The BSV η, from subject "1"'s η substream (see
     // `adaptive_iov_matches_predict_iov_with_reconstructed_kappa`).
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let z: f64 = rng.sample(rand_distr::Normal::new(0.0, 1.0).unwrap());
-    let eta = m.default_params.omega.chol[(0, 0)] * z;
+    let eta = reconstruct_eta_bsv(m, seed, "1")[0];
     let kappa = reconstructed_kappa(m, seed, obs.len());
     assert!(
         kappa.windows(2).all(|w| (w[1] - w[0]).abs() > 0.05),
@@ -7024,15 +6988,7 @@ fn adaptive_iov_origin_matches_predict_iov() {
 
     let (driver, _) = origin_run(&pop, &model, &decisions, vec![1, 2], false).expect("driver");
 
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
-    let z_eta: Vec<f64> = (0..model.n_eta).map(|_| rng.sample(normal)).collect();
-    let eta_bsv: Vec<f64> = (&model.default_params.omega.chol
-        * nalgebra::DVector::from_column_slice(&z_eta))
-    .iter()
-    .copied()
-    .collect();
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
     let omega_iov = model.default_params.omega_iov.as_ref().expect("omega_iov");
     let kbase = crate::sim::adaptive::subject_kappa_base_seed(seed, "1", 1);
     let kappas: Vec<Vec<f64>> = (0..decisions.len())
@@ -8550,7 +8506,7 @@ fn iov_implied_dose_oracle(
         &model,
         &static_subject,
         &model.default_params.theta,
-        &reconstruct_eta_bsv(&model, seed),
+        &reconstruct_eta_bsv(&model, seed, "1"),
         &kappas,
     );
     let got: Vec<f64> = res.trajectories.iter().map(|r| r.ipred).collect();
@@ -8734,7 +8690,7 @@ fn iov_trough_before_a_cotimed_base_dose_reads_pre_dose_2532() {
     let decisions = [0.0, 18.0];
     let (res, reads) = run_trough_tie_2532(&model, seed);
 
-    let eta_bsv = reconstruct_eta_bsv(&model, seed);
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
     let kappas = reconstruct_kappas(&model, seed, "1", decisions.len());
     assert!(
         (kappas[0][0] - kappas[1][0]).abs() > 1e-3,
@@ -9032,7 +8988,7 @@ fn iov_decision_before_the_first_record_verifies_and_matches_predict_iov_2125() 
         .expect("a decision before the first record passes the replay verifier");
     assert_eq!(res.ledger.len(), 1, "one bolus, at 2");
 
-    let eta_bsv = reconstruct_eta_bsv(&model, seed);
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
     let kappas = reconstruct_kappas(&model, seed, "1", decisions.len());
     assert!(
         (kappas[0][0] - kappas[1][0]).abs() > 1e-3,
@@ -9118,15 +9074,7 @@ fn adaptive_equals_predict_iov_when_a_record_follows_each_dose_within_its_occasi
     ];
 
     // The η and κ the run draws, as in `adaptive_iov_matches_predict_iov_with_reconstructed_kappa`.
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
-    let z_eta: Vec<f64> = (0..model.n_eta).map(|_| rng.sample(normal)).collect();
-    let eta_bsv: Vec<f64> = (&model.default_params.omega.chol
-        * nalgebra::DVector::from_column_slice(&z_eta))
-    .iter()
-    .copied()
-    .collect();
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
     let omega_iov = model.default_params.omega_iov.as_ref().expect("omega_iov");
     let base = crate::sim::adaptive::subject_kappa_base_seed(seed, "1", 1);
     let kappas: Vec<Vec<f64>> = (0..decisions.len())
@@ -9290,4 +9238,200 @@ fn dv_monitor_metrics_are_scored_on_latent_signal_946() {
         Some(in_window(&latent) as f64 / latent.len() as f64),
         "pct_readings_in_window counts latent readings in the window"
     );
+}
+
+// ----- #947: η on a substream keyed by subject id ---------------------------
+
+/// Two correlated η on CL and V, so each η component and Ω's off-diagonal reach IPRED.
+/// `{omega}` is spliced in, so a run's `params` can carry an Ω other than the declared one.
+fn ode_eta_key(omega: &str) -> String {
+    format!(
+        r"
+[parameters]
+  theta TVCL(5.0, 0.1, 50.0)
+  theta TVV(50.0, 1.0, 500.0)
+  block_omega (ETA_CL, ETA_V) = [{omega}]
+  sigma PROP ~ 0.04
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV * exp(ETA_V)
+[structural_model]
+  ode(states=[central])
+[odes]
+  d/dt(central) = -(CL / V) * central
+[scaling]
+  y = central / V
+[error_model]
+  DV ~ proportional(PROP)
+"
+    )
+}
+
+const ETA_KEY_OBS: [f64; 3] = [2.0, 8.0, 20.0];
+const ETA_KEY_SEED: u64 = 947;
+
+fn eta_key_pop(ids: &[&str]) -> Population {
+    population(ids.iter().map(|id| subj(id, ETA_KEY_OBS.to_vec(), vec![])).collect())
+}
+
+fn eta_key_opts(n_reps: usize) -> AdaptiveSimulateOptions {
+    AdaptiveSimulateOptions {
+        seed: Some(ETA_KEY_SEED),
+        decision_times: vec![0.0, 4.0, 12.0],
+        monitors: vec![MonitorSpec::new("A", 1, ObserveMode::Ipred)],
+        n_reps,
+        ..Default::default()
+    }
+}
+
+/// Subject `id`'s IPRED rows in replicate `sim`, in row order. Rep 1 only: the run keeps
+/// no trajectory rows for a later assay rep.
+fn eta_key_rows(r: &AdaptiveSimulationResult, id: &str, sim: usize) -> Vec<u64> {
+    r.trajectories
+        .iter()
+        .filter(|t| t.id == id && t.sim == sim)
+        .map(|t| t.ipred.to_bits())
+        .collect()
+}
+
+/// The `Ipred` signal subject `id` read at each decision of `(sim, rep)`: the η of a
+/// later assay rep is seen here, not in the trajectory rows. Decisions at 4 and 12 read a
+/// concentration that depends on both η.
+fn eta_key_signals(r: &AdaptiveSimulationResult, id: &str, sim: usize, rep: usize) -> Vec<u64> {
+    let v: Vec<u64> = r
+        .decisions
+        .iter()
+        .filter(|d| d.subject == id && d.sim == sim && d.rep == rep)
+        .map(|d| d.observed_signals[0].value.to_bits())
+        .collect();
+    assert_eq!(v.len(), 3, "{id}, sim {sim}, rep {rep}: one signal per decision");
+    v
+}
+
+/// The η a drawn subject runs at is re-derived from its key with no code shared with the
+/// draw: this test's own fold of the key (salt, id hash, `replicate_key(sim, 1, 1)`), its
+/// own `StdRng` normals and its own Cholesky factor of the run's Ω. A second run at that η,
+/// supplied, must give the drawn run's trajectory and every rep's signals bit for bit. The
+/// run's `params` carry an
+/// Ω other than the declared one, so a draw under the declared Ω is seen too (the check
+/// `tests/adaptive_fitted_params.rs` made before it moved to supplied η).
+///
+/// Regressions: the η key keyed by the assay rep (`replicate_key(sim, draw, rep)`) → rep 2
+/// differs; keyed at rep 0 → every row differs; the factor taken from the declared Ω →
+/// every row differs.
+#[test]
+fn drawn_eta_rederives_from_its_id_key() {
+    use crate::sim::adaptive::{combine_seed, replicate_key, stable_hash_str, ETA_PURPOSE_SALT};
+    use rand::SeedableRng;
+    use rand_distr::{Distribution, Normal};
+
+    let model = parse_model_string(&ode_eta_key("0.09, 0.02, 0.04")).expect("parse");
+    let params =
+        parse_model_string(&ode_eta_key("0.16, -0.05, 0.09")).expect("parse").default_params;
+    assert_ne!(params.omega.matrix, model.default_params.omega.matrix, "run Ω is not the declared");
+    let ids = ["3", "7"];
+    let (n_sim, n_reps) = (2, 2);
+    let pop = eta_key_pop(&ids);
+    let opts = eta_key_opts(n_reps);
+    let drawn = simulate_adaptive(&model, &pop, &params, n_sim, fixed_bolus, &opts).expect("drawn");
+
+    let factor = params.omega.matrix.clone().cholesky().expect("Ω is positive definite").l();
+    let rederive = |id: &str, sim: usize| -> Vec<f64> {
+        let key = replicate_key(sim, 1, 1) as u64;
+        let s = combine_seed(ETA_KEY_SEED ^ ETA_PURPOSE_SALT, stable_hash_str(id));
+        let mut rng = rand::rngs::StdRng::seed_from_u64(combine_seed(s, key));
+        let normal = Normal::new(0.0, 1.0).unwrap();
+        let z: Vec<f64> = (0..model.n_eta).map(|_| normal.sample(&mut rng)).collect();
+        (&factor * nalgebra::DVector::from_vec(z)).iter().copied().collect()
+    };
+    for sim in 1..=n_sim {
+        let etas: Vec<Vec<f64>> = ids.iter().map(|id| rederive(id, sim)).collect();
+        for (id, eta) in ids.iter().zip(&etas) {
+            assert!(eta.iter().all(|e| e.is_finite() && e.abs() > 1e-6), "{id}: η {eta:?}");
+        }
+        let table = SuppliedEtas::from_table(
+            ids.iter().map(|s| s.to_string()).collect(),
+            model.eta_names.clone(),
+            etas,
+        )
+        .expect("valid table");
+        let inputs = AdaptiveInputs::new(&params).with_etas(&table);
+        let at = simulate_adaptive_with_inputs(&model, &pop, &inputs, 1, fixed_bolus, &opts)
+            .expect("supplied");
+        for id in ids {
+            let got = eta_key_rows(&drawn, id, sim);
+            assert_eq!(got.len(), ETA_KEY_OBS.len(), "{id}, sim {sim}: row count");
+            assert_eq!(got, eta_key_rows(&at, id, 1), "{id}, sim {sim}: drawn vs re-derived η");
+            for rep in 1..=n_reps {
+                assert_eq!(
+                    eta_key_signals(&drawn, id, sim, rep),
+                    eta_key_signals(&at, id, 1, rep),
+                    "{id}, sim {sim}, rep {rep}: signals at drawn vs re-derived η"
+                );
+            }
+        }
+    }
+}
+
+/// The point of keying η by subject id (#947, option A): subject "7"'s η is the same in a
+/// run of {3, 7, 9}, a run of {7} alone and a run of {9, 7, 3}, in every replicate.
+///
+/// Regression: the sequential draw (one `StdRng` from the seed across subjects) → "7" is
+/// the second draw in the first run and the first in the second, and every row differs.
+#[test]
+fn a_subjects_eta_is_the_same_in_any_subset_and_order() {
+    let model = parse_model_string(&ode_eta_key("0.09, 0.02, 0.04")).expect("parse");
+    let run = |ids: &[&str]| {
+        simulate_adaptive(
+            &model,
+            &eta_key_pop(ids),
+            &model.default_params,
+            2,
+            fixed_bolus,
+            &eta_key_opts(1),
+        )
+        .expect("run")
+    };
+    let (all, alone, reversed) = (run(&["3", "7", "9"]), run(&["7"]), run(&["9", "7", "3"]));
+    for sim in 1..=2 {
+        let want = eta_key_rows(&all, "7", sim);
+        assert_eq!(want.len(), ETA_KEY_OBS.len(), "sim {sim}: row count");
+        assert_eq!(eta_key_rows(&alone, "7", sim), want, "sim {sim}: {{7}} vs {{3, 7, 9}}");
+        assert_eq!(
+            eta_key_rows(&reversed, "7", sim),
+            want,
+            "sim {sim}: {{9, 7, 3}} vs {{3, 7, 9}}"
+        );
+    }
+    // Straddle: the subjects' trajectories differ, so equal rows are not a shared-η artefact.
+    assert_ne!(eta_key_rows(&all, "3", 1), eta_key_rows(&all, "7", 1), "3 and 7 share an η");
+    assert_ne!(eta_key_rows(&all, "7", 1), eta_key_rows(&all, "7", 2), "sims share an η");
+}
+
+/// η stays fixed across the assay replicates of one draw (#946, #947): with no κ and no
+/// assay noise, every rep of a subject reads the same signals, bit for bit.
+///
+/// Regression: the η key keyed by the rep (`replicate_key(sim, draw, rep)`) → reps 2 and 3
+/// differ from rep 1.
+#[test]
+fn eta_is_fixed_across_assay_replicates() {
+    let model = parse_model_string(&ode_eta_key("0.09, 0.02, 0.04")).expect("parse");
+    let n_reps = 3;
+    let res = simulate_adaptive(
+        &model,
+        &eta_key_pop(&["3", "7"]),
+        &model.default_params,
+        1,
+        fixed_bolus,
+        &eta_key_opts(n_reps),
+    )
+    .expect("run");
+    for id in ["3", "7"] {
+        let first = eta_key_signals(&res, id, 1, 1);
+        for rep in 2..=n_reps {
+            assert_eq!(eta_key_signals(&res, id, 1, rep), first, "{id}: rep {rep} vs rep 1");
+        }
+    }
+    // Straddle: the signals see η, so two subjects' differ.
+    assert_ne!(eta_key_signals(&res, "3", 1, 1), eta_key_signals(&res, "7", 1, 1), "3 vs 7");
 }
