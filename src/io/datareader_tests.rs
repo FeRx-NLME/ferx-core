@@ -2018,6 +2018,29 @@ fn test_a_reset_on_an_implied_dose_cancels_it() {
 }
 
 #[test]
+fn test_a_reset_prunes_each_cancelled_doses_covariates_and_occasion_with_it() {
+    // #1609: a q12h train from 0 at X = 1, OCC = 1, then a record dose at 13 at X = 5,
+    // OCC = 2, then an in-order EVID=3 at 18. The reset cancels the implied doses at 24 / 36,
+    // which were pushed *before* the record dose at 13. Their `dose_covariates` and
+    // `dose_occasions` snapshots must go with them, or the snapshots fall out of step with
+    // the doses (measured: dropping either prune changes the dose at 12 or 13). The implied
+    // dose at 12 takes its governing record's (the dose at 13) X = 5 / OCC = 2.
+    let csv = "ID,TIME,DV,EVID,AMT,CMT,MDV,II,ADDL,X,OCC\n\
+               1,0,0,1,100,1,1,12,3,1,1\n1,6,1,0,0,2,0,0,0,1,1\n\
+               1,13,0,1,100,1,1,0,0,5,2\n1,15,1,0,0,2,0,0,0,5,2\n\
+               1,18,0,3,0,1,1,0,0,5,2\n1,20,1,0,0,2,0,0,0,5,2\n";
+    let f = write_csv(csv);
+    let s = read_nonmem_csv(f.path(), None, Some("OCC")).unwrap().subjects.remove(0);
+    assert_eq!(s.reset_times, vec![18.0]);
+    let got: Vec<(f64, f64, u32)> = (0..s.doses.len())
+        .map(|k| (s.doses[k].time, s.dose_covariates[k]["X"], s.dose_occasions[k]))
+        .collect();
+    assert_eq!(got, vec![(0.0, 1.0, 1), (12.0, 5.0, 2), (13.0, 5.0, 2)]);
+    assert_eq!(s.dose_covariates.len(), s.doses.len());
+    assert_eq!(s.dose_occasions.len(), s.doses.len());
+}
+
+#[test]
 fn test_a_reset_after_a_restart_prunes_the_period_clock_and_the_watermark() {
     // #1609 with a restarting period: period 2 restarts TIME at 0 (EVID=4, moved by 7 as
     // before #1609) and runs a q12h train. An in-order EVID=3 at written 18 (engine 25)
