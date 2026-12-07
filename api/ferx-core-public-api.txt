@@ -2571,8 +2571,6 @@ pub ferx_core::sim::adaptive::DoseLedgerEntry::dose_idx: usize
 pub ferx_core::sim::adaptive::DoseLedgerEntry::draw: usize
 pub ferx_core::sim::adaptive::DoseLedgerEntry::f_applied: f64
 pub ferx_core::sim::adaptive::DoseLedgerEntry::observed_signals: alloc::vec::Vec<ferx_core::sim::adaptive::ObservedSignal>
-pub ferx_core::sim::adaptive::DoseLedgerEntry::post_state: core::option::Option<alloc::vec::Vec<f64>>
-pub ferx_core::sim::adaptive::DoseLedgerEntry::pre_state: core::option::Option<alloc::vec::Vec<f64>>
 pub ferx_core::sim::adaptive::DoseLedgerEntry::rate: f64
 pub ferx_core::sim::adaptive::DoseLedgerEntry::rep: usize
 pub ferx_core::sim::adaptive::DoseLedgerEntry::rule_fired: alloc::string::String
@@ -5461,8 +5459,6 @@ pub ferx_core::DoseLedgerEntry::dose_idx: usize
 pub ferx_core::DoseLedgerEntry::draw: usize
 pub ferx_core::DoseLedgerEntry::f_applied: f64
 pub ferx_core::DoseLedgerEntry::observed_signals: alloc::vec::Vec<ferx_core::sim::adaptive::ObservedSignal>
-pub ferx_core::DoseLedgerEntry::post_state: core::option::Option<alloc::vec::Vec<f64>>
-pub ferx_core::DoseLedgerEntry::pre_state: core::option::Option<alloc::vec::Vec<f64>>
 pub ferx_core::DoseLedgerEntry::rate: f64
 pub ferx_core::DoseLedgerEntry::rep: usize
 pub ferx_core::DoseLedgerEntry::rule_fired: alloc::string::String
