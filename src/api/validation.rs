@@ -8677,21 +8677,25 @@ pub fn validate_output_columns(model: &CompiledModel, population: &Population) -
 /// there. The data are checked per subject map, as the echo reads one map per row
 /// (`Wt` on one subject and `wT` on another are each unique), one diagnostic per
 /// distinct set of names; then the individual parameters, but only when no map was
-/// ambiguous, since an ambiguous covariate never falls through to them.
+/// ambiguous and some map has no match: the echo falls through to them only there.
 fn output_ambiguous_column(
     population: &Population, indiv_names: &[&String], col: &str,
 ) -> Vec<Diagnostic> {
     use crate::parser::model_parser::{derived_ambiguous_message, derived_match, DerivedMatch};
     let mut sets: Vec<(Vec<&str>, &str)> = Vec::new();
+    // The echo reads an individual parameter only on a map that has no match.
+    let mut indiv_reached = false;
     for (map, id) in population.subjects.iter().flat_map(|s| {
         std::iter::once(&s.covariates).chain(s.record_maps()).map(move |m| (m, s.id.as_str()))
     }) {
-        if let DerivedMatch::Ambiguous(names) =
-            derived_match(map.keys().map(|k| (k.as_str(), ())), col)
-        {
-            if !sets.iter().any(|(n, _)| *n == names) {
-                sets.push((names, id));
+        match derived_match(map.keys().map(|k| (k.as_str(), ())), col) {
+            DerivedMatch::Ambiguous(names) => {
+                if !sets.iter().any(|(n, _)| *n == names) {
+                    sets.push((names, id));
+                }
             }
+            DerivedMatch::None => indiv_reached = true,
+            DerivedMatch::One(()) => {}
         }
     }
     let ambiguous = |head: String, noun: &str, names: &[&str]| {
@@ -8713,6 +8717,9 @@ fn output_ambiguous_column(
                 )
             })
             .collect();
+    }
+    if !indiv_reached {
+        return Vec::new();
     }
     match derived_match(indiv_names.iter().map(|n| (n.as_str(), ())), col) {
         DerivedMatch::Ambiguous(names) => {

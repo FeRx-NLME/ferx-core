@@ -8,10 +8,11 @@
 //! | O1r | the same pair in one `obs_covariates` map only | as O1 |
 //! | O1s | O1 plus an individual parameter `WT` | as O1: no fall-through |
 //! | O2 | individual parameters `Ka`, `kA`, `[output] KA` | ambiguous, individual parameters |
+//! | O2r | O2 with data `KA` on one subject of two | as O2: the other subject reads them |
 //! | O3 | covariates `{Wt, wT, wt}`, `[output] WT` | ambiguous, the three names sorted |
 //! | W1–W3 | a name matching only in case | `E_OUTPUT_UNKNOWN_COLUMN`, wrong-case text |
 //! | U1 | `[output] NOPE` | `E_OUTPUT_UNKNOWN_COLUMN`, "Known:" text |
-//! | N1–N6 | exact or single match, per-map uniqueness, a `[derived]` shadow | nothing |
+//! | N1–N7 | exact or single match, per-map uniqueness, a `[derived]` shadow, data resolving on every map | nothing |
 //! | S1, S2 | U1 and O1 through `check_simulation_data` | the fit's code and text |
 
 use super::*;
@@ -103,6 +104,7 @@ fn ambiguous_output_name_is_refused_per_subject_map() {
     assert!(!m.contains("Known:") && !m.contains("only in case"), "{m}");
     let d = &errors(&model("", "", "WT"), &pop(&["Wt", "wT"]))[0];
     assert_eq!(d.block.as_deref(), Some("output"));
+    assert_eq!(d.suggestion.as_deref(), Some("write one of `Wt` and `wT` as it is spelt"));
 
     // O1r: the pair only in an observation record's map.
     let mut s = subject("1", &["Wt"]);
@@ -119,6 +121,13 @@ fn ambiguous_output_name_is_refused_per_subject_map() {
     assert!(m.starts_with("[output] column `KA`, which matches"), "{m}");
     assert!(m.contains("the individual parameters `Ka` and `kA`"), "{m}");
     assert!(!m.contains("data column") && !m.contains("at subject"), "{m}");
+    let d = &errors(&model("Ka = 1\n  kA = 2", "", "KA"), &pop(&[]))[0];
+    assert_eq!(d.suggestion.as_deref(), Some("write one of `Ka` and `kA` as it is spelt"));
+
+    // O2r: the data resolve `KA` on subject 1 only; subject 2 reads the parameters.
+    let partial = population(vec![subject("1", &["KA"]), subject("2", &[])]);
+    let m = one(&model("Ka = 1\n  kA = 2", "", "KA"), &partial, "E_OUTPUT_AMBIGUOUS_COLUMN");
+    assert!(m.contains("the individual parameters `Ka` and `kA`"), "{m}");
 
     // O3: every key `WT` is the upper-case spelling of, sorted, on fresh maps.
     for _ in 0..32 {
@@ -152,6 +161,10 @@ fn unambiguous_output_names_pass() {
     assert!(errors(&model("", "WT = 1", "WT"), &pop(&["Wt", "wT"])).is_empty());
     // N6: an all-lower read of an upper-case column.
     assert!(errors(&model("", "", "wt"), &pop(&["WT"])).is_empty());
+    // N7: every map resolves `WT`, so the echo never reaches the parameters `Wt`, `wT`.
+    for data in [&["WT"][..], &["wt"]] {
+        assert!(errors(&model("Wt = 1\n  wT = 2", "", "WT"), &pop(data)).is_empty());
+    }
 }
 
 #[test]
