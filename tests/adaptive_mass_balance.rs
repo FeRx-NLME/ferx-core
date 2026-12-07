@@ -23,7 +23,10 @@ use std::io::Write;
 /// Every pinned stepper (`OdeMethod`, less `auto`, which picks one of these).
 const STEPPERS: [&str; 6] = ["linear", "rk45", "vern7", "rosenbrock23", "rodas4", "rodas5p"];
 
-// Measured worst relative error over every checked row, all 24 cases: see the PR (#947).
+// Measured worst relative error over every checked row of all 24 stepper × case runs:
+// 4.762e-13 (stop/linear) on Linux aarch64, and the same on macOS arm64; every RK and
+// Rosenbrock run ≤ 1.6e-14. 1e-11 is 21× the worst. The smallest error a landing mutation
+// produced is 3.0e-1 (F applied twice at a bolus landing, F = 0.7).
 const MASS_BAND: f64 = 1e-11;
 
 /// A base dose from the dataset (not in the ledger): `(time, amt, lag)`, F = 1.
