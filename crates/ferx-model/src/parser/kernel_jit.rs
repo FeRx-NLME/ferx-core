@@ -1352,7 +1352,7 @@ pub fn begin() -> Open {
     })
 }
 
-/// A recording [`begin`] opened: its depth in [`REC`]. Dropped after its [`end`] it does
+/// A recording [`begin`] opened: its depth in `REC`. Dropped after its [`end`] it does
 /// nothing; dropped before, it closes the recording.
 #[must_use = "the recording is closed as soon as this guard drops"]
 pub struct Open(usize);
