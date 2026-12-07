@@ -37947,3 +37947,97 @@ fn derived_data_names_are_the_reads_only_the_data_resolves() {
         &[pairs("F2", "FOO"), pairs("LI", "Ipred"), pairs("W", "WT")],
     );
 }
+
+/// #3462: a `__cmt_` name is a compartment read only when it is exactly what
+/// `compartments[i]` lowers to. Mutations: drop the round trip (`__cmt_03`, `__cmt_00`
+/// accepted), drop the `MAX_CMT_INDEX` bound (`__cmt_256`, `__cmt_300` accepted).
+#[test]
+fn derived_cmt_index_accepts_only_what_compartments_emits() {
+    for (read, want) in [("__cmt_0", Some(0)), ("__cmt_1", Some(1)), ("__cmt_255", Some(255))] {
+        assert_eq!(derived_cmt_index(read), want, "{read}");
+    }
+    for read in [
+        "__cmt_03",
+        "__cmt_00",
+        "__cmt_+3",
+        "__cmt_256",
+        "__cmt_300",
+        "__cmt_0300",
+        "__cmt_99999999999999999999999",
+        "__cmt_",
+        "__cmt_x",
+        "__cmt_1x",
+        "__CMT_1",
+        "cmt_1",
+    ] {
+        assert_eq!(derived_cmt_index(read), None, "{read}");
+    }
+}
+
+/// Every `compartments[i]` the parser accepts lowers to a name `derived_cmt_index`
+/// accepts, so none of them becomes a data read (#3462). Mutation: change the
+/// lowering's `format!` (e.g. zero-pad it), and indices past 9 are read from the data.
+#[test]
+fn every_compartments_index_lowers_to_a_derived_cmt_index() {
+    let lines: Vec<String> =
+        (0..=MAX_CMT_INDEX).map(|i| format!("  C{i} = compartments[{i}]")).collect();
+    let parsed = parse_full_model(&minimal_model_with_derived(&lines.join("\n"))).expect("parse");
+    assert!(parsed.model.derived_reads().is_empty(), "{:?}", parsed.model.derived_reads());
+    assert!(parsed.model.derived_data_names().is_empty());
+}
+
+/// #3462: a hand-written `__cmt_` name `compartments[i]` would not emit is a data read,
+/// in an expression and in a condition, so #3445 refuses it; a canonical one is not.
+/// Mutation: put `starts_with("__cmt_")` back in `note_derived_reads`.
+#[test]
+fn derived_data_names_hold_the_non_canonical_cmt_names() {
+    let src = minimal_model_with_derived(
+        "  X = __cmt_03 + __cmt_300 + __cmt_ + __cmt_x + __cmt_1 + compartments[2]\n  \
+         Y = max(IPRED, __cmt_00 > 0)",
+    );
+    let parsed = parse_full_model(&src).expect("parse ok");
+    let pairs = |c: &str, n: &str| (c.to_string(), n.to_string());
+    assert_eq!(
+        parsed.model.derived_data_names(),
+        &[
+            pairs("X", "__cmt_03"),
+            pairs("X", "__cmt_300"),
+            pairs("X", "__cmt_"),
+            pairs("X", "__cmt_x"),
+            pairs("Y", "__cmt_00"),
+        ],
+    );
+}
+
+/// What still parses reads what it read before #3462: canonical compartment reads,
+/// bare or subscripted, add no data read beside the covariate.
+#[test]
+fn canonical_cmt_reads_keep_their_reads_list() {
+    let parsed =
+        parse_full_model(&minimal_model_with_derived("  X = __cmt_1 + compartments[0] + WT"))
+            .expect("parse ok");
+    assert_eq!(parsed.model.derived_reads(), &["WT".to_string()]);
+    assert_eq!(parsed.model.derived_data_names(), &[("X".to_string(), "WT".to_string())]);
+}
+
+/// A `__cmt_` name is a compartment read for `uses_compartments` exactly when
+/// `derived_cmt_index` says so, the predicate `note_derived_reads` uses (#3464 review
+/// row 4): a carried column `__cmt_03` is a data read, not a state read, so it neither
+/// routes the column onto the state grid nor gates the `W_DERIVED_CMT_*` warnings. Read
+/// through a value, a row filter and an integrand. Mutation: revert
+/// `expr_refs_compartments` to `starts_with("__cmt_")` (the `false` rows go `true`).
+#[test]
+fn uses_compartments_agrees_with_derived_cmt_index() {
+    let src = minimal_model_with_derived(
+        "  A = __cmt_1\n  B = __cmt_03 + __cmt_300 + __cmt_x\n  C = max(IPRED, __cmt_00 > 0)\n  \
+         D = max(IPRED, __cmt_0 > 0)\n  E = integral(__cmt_03, from=0, to=24)\n  \
+         F = integral(__cmt_1, from=0, to=24)",
+    );
+    let parsed = parse_full_model(&src).expect("parse ok");
+    let uses: Vec<(&str, bool)> =
+        parsed.model.derived_exprs.iter().map(|s| (s.name.as_str(), s.uses_compartments)).collect();
+    assert_eq!(
+        uses,
+        [("A", true), ("B", false), ("C", false), ("D", true), ("E", false), ("F", true)]
+    );
+}

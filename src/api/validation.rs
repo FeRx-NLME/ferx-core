@@ -166,8 +166,49 @@ pub(crate) fn check_derived_names(
         .collect()
 }
 
+/// The message and suggestion of a `[derived]` read spelt `__cmt_…` (prefix in any case)
+/// that `compartments[i]` would not emit (#3462), `None` for any other name; `head` is
+/// the message's opening. Three classes: digits naming an index `compartments[i]` accepts
+/// (`__cmt_03`, `__CMT_1`); digits past `MAX_CMT_INDEX` (`__cmt_300`), whose index text
+/// is the digits themselves, never a parsed number, so an overflow reaches the message
+/// intact; no digits (`__cmt_`, `__cmt_x`), which name no index.
+fn derived_cmt_refusal(head: &str, name: &str) -> Option<(String, String)> {
+    use crate::parser::model_parser::MAX_CMT_INDEX as MAX;
+    let suffix = name.get(6..).filter(|_| name[..6].eq_ignore_ascii_case("__cmt_"))?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return Some((
+            format!(
+                "{head}, which is not a compartment read: the `__cmt_` prefix names one by its \
+                 index, and `{name}` carries none. Read a compartment as `compartments[i]`, \
+                 with `i` a literal integer from 0 to {MAX}."
+            ),
+            "write `compartments[i]`".to_string(),
+        ));
+    }
+    let index = match suffix.trim_start_matches('0') {
+        "" => "0",
+        i => i,
+    };
+    Some(if index.parse::<usize>().is_ok_and(|i| i <= MAX) {
+        (
+            format!("{head}, a compartment read written by hand: write `compartments[{index}]`."),
+            format!("write `compartments[{index}]`"),
+        )
+    } else {
+        (
+            format!(
+                "{head}, a compartment read written by hand whose index {index} exceeds the \
+                 maximum ({MAX}): use `compartments[0]` through `compartments[{MAX}]`."
+            ),
+            format!("use an index from 0 to {MAX}"),
+        )
+    })
+}
+
 /// The `E_DERIVED_UNKNOWN_NAME` of `check_derived_names` for `column` reading `name`.
-/// Five input classes, decided in this order: a wrong-case spelling of a name that
+/// Six input classes, decided in this order: a hand-written `__cmt_` name that
+/// `compartments[i]` would not emit (`derived_cmt_refusal`, #3462; first, so an
+/// undeclared header in that spelling gets it too); a wrong-case spelling of a name that
 /// exists (it resolves only verbatim, all upper or all lower case); a header of the data
 /// the reader did not keep as a covariate, a record column (no remedy, #3454 review) or
 /// another one, the `iov_column` included (declare it, #3452); a header the `[data]`
@@ -188,9 +229,9 @@ fn derived_unknown_name(
         .chain(model.derived_exprs.iter().map(|s| s.name.as_str()).take_while(|n| *n != column))
         .collect();
     let head = format!("[derived] `{column}` reads `{name}`");
-    let (message, suggestion) = if let Some(k) =
-        candidates.iter().find(|k| k.eq_ignore_ascii_case(name))
-    {
+    let (message, suggestion) = if let Some(refusal) = derived_cmt_refusal(&head, name) {
+        refusal
+    } else if let Some(k) = candidates.iter().find(|k| k.eq_ignore_ascii_case(name)) {
         (
             format!(
                 "{head}, which resolves to nothing: a name matches only as written, in all \

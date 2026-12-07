@@ -49,7 +49,10 @@ is refused before the run, by `fit()`, `simulate()` and `ferx check`, with
 misspelt name, a wrong-case one, a record column of the data (`AMT`, `EVID`, …), a
 header the [`[data]`](data.qmd) block renames (read only as its new name, so write
 that; #3452), or another data column that is not read as a covariate, the
-`iov_column` included (declare it in `[covariates]`). Before, such a name read as 0.
+`iov_column` included (declare it in `[covariates]`). So is a hand-written
+`__cmt_<i>`, the internal name `compartments[i]` is read under, unless it is exactly
+what `compartments[i]` produces (`__cmt_3`, never `__cmt_03` or `__cmt_300`): write
+`compartments[i]` (#3462). Before, such a name read as 0.
 
 ## Operators and functions
 

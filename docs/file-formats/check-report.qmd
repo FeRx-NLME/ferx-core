@@ -439,7 +439,7 @@ An observed compartment is missing a scaling or error-model entry, a declared pe
 | Code | Severity | Meaning |
 |------|----------|---------|
 | `E_DERIVED_NAME_CONFLICT` | error | A `[derived]` name clashes with a built-in sdtab column, theta, eta, or individual-parameter name. |
-| `E_DERIVED_UNKNOWN_NAME` | error | A `[derived]` expression reads a name that resolves to nothing: an unknown, misspelt or wrong-case name, a record column (`AMT`, …), a header `[data]` renames (write its new name; #3452), or a data column `[covariates]` leaves undeclared, the `iov_column` included (declare it; #3445, #3452). |
+| `E_DERIVED_UNKNOWN_NAME` | error | A `[derived]` expression reads a name that resolves to nothing: an unknown, misspelt or wrong-case name, a record column (`AMT`, …), a header `[data]` renames (write its new name; #3452), or a data column `[covariates]` leaves undeclared, the `iov_column` included (declare it; #3445, #3452). Also a hand-written `__cmt_<i>` that `compartments[i]` would not produce, such as `__cmt_03` or `__cmt_300` (write `compartments[i]`; #3462). |
 | `W_DERIVED_COVARIATE_SHADOW` | warning | A `[derived]` name shadows a covariate (allowed but may be confusing). |
 | `W_DERIVED_STEP_IGNORED` | warning | `step=` given for a DV-based integral or `max`/`min`/`tmax` (ignored; DV is read at the observation times). |
 | `W_DERIVED_GRID_CMT_NAN` | warning | A `[derived]` column read on the model grid (`max`/`min`/`tmax` with `step=`, a grid `integral`) reads `CMT` without `cmt = N`. A grid point has no row, so `CMT` is `NaN` there (#3457). |
