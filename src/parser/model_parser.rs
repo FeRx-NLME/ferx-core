@@ -7648,6 +7648,13 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+/// Test-only (#3458 review, finding 1): `[derived]` evaluations that took the reference
+/// path, so the bit-identity test can show its reference ran on the map. Only that test
+/// sets `DERIVED_REFERENCE_MAP`, so no other test moves the count.
+#[cfg(test)]
+pub(crate) static DERIVED_REFERENCE_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Build a DerivedEvalFn closure from a parsed Expression.
 /// At evaluation time the closure walks the AST, resolving each name straight from
 /// the DerivedContext through `derived_lookup` (no per-call map, #3458).
@@ -7656,6 +7663,7 @@ fn build_derived_eval_fn(expr: Expression) -> DerivedEvalFn {
     Box::new(move |ctx: &DerivedContext<'_>| {
         #[cfg(test)]
         if DERIVED_REFERENCE_MAP.with(std::cell::Cell::get) {
+            DERIVED_REFERENCE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return tests::reference_derived_eval(&expr, ctx);
         }
         // A bare `TIME` parses to `Expression::Time`, resolved from the model-time
@@ -7672,6 +7680,7 @@ fn build_derived_filter_fn(cond: Condition) -> DerivedFilterFn {
     Box::new(move |ctx: &DerivedContext<'_>| {
         #[cfg(test)]
         if DERIVED_REFERENCE_MAP.with(std::cell::Cell::get) {
+            DERIVED_REFERENCE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return tests::reference_derived_filter(&cond, ctx);
         }
         // Match `build_derived_eval_fn`: a `TIME`-keyed filter sees this row's
@@ -7710,13 +7719,7 @@ impl EvalEnv for DerivedEnv<'_, '_> {
     fn resolve(&self, expr: &Expression) -> f64 {
         match expr {
             // Covariates parse to `Variable` here (`fallback_covariate = false`).
-            Expression::Variable(name) => {
-                if name.eq_ignore_ascii_case("MACHEPS") {
-                    f64::EPSILON
-                } else {
-                    derived_lookup(self.0, name).unwrap_or(0.0)
-                }
-            }
+            Expression::Variable(name) => derived_lookup(self.0, name).unwrap_or(0.0),
             Expression::Covariate(_) => 0.0,
             _ => {
                 debug_assert!(false, "indexed expression reached a [derived] closure");
@@ -7748,9 +7751,13 @@ fn derived_last_match(source: &HashMap<String, f64>, read: &str) -> Option<f64> 
 /// Names match by `derived_read_resolves`. A compartment name or index with no
 /// state at this point (IOV, analytical TV-covariate and reset subjects, a grid point
 /// that carries no states, or an index past the model's states) reads `NaN`, never
-/// 0.0, which would look like an empty compartment. Indices above `MAX_CMT_INDEX`
-/// are refused at parse time.
+/// 0.0, which would look like an empty compartment. `compartments[i]` above
+/// `MAX_CMT_INDEX` is refused at parse time.
 fn derived_lookup(ctx: &DerivedContext<'_>, read: &str) -> Option<f64> {
+    // `MACHEPS` in any case, ahead of every source, as `MapEnv` resolves it.
+    if read.eq_ignore_ascii_case("MACHEPS") {
+        return Some(f64::EPSILON);
+    }
     for (upper, lower, val) in [
         ("IPRED", "ipred", ctx.ipred),
         ("PRED", "pred", ctx.pred),
@@ -7759,7 +7766,6 @@ fn derived_lookup(ctx: &DerivedContext<'_>, read: &str) -> Option<f64> {
         ("TAFD", "tafd", ctx.tafd),
         ("TAD", "tad", ctx.tad),
         ("CMT", "cmt", ctx.cmt),
-        ("MACHEPS", "macheps", f64::EPSILON),
     ] {
         if read == upper || read == lower {
             return Some(val);

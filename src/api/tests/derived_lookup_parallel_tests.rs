@@ -73,19 +73,39 @@ fn population() -> crate::types::Population {
     crate::read_nonmem_csv(f.path(), None, None).unwrap()
 }
 
+/// `DERIVED_REFERENCE_MAP` on for this thread until dropped, so a panic in the reference
+/// run cannot leave a cached pool thread on the map.
+struct ReferenceMapOn;
+
+impl ReferenceMapOn {
+    fn enter() -> Self {
+        crate::parser::model_parser::DERIVED_REFERENCE_MAP.with(|m| m.set(true));
+        ReferenceMapOn
+    }
+}
+
+impl Drop for ReferenceMapOn {
+    fn drop(&mut self) {
+        crate::parser::model_parser::DERIVED_REFERENCE_MAP.with(|m| m.set(false));
+    }
+}
+
 fn column<'a>(sr: &'a SubjectResult, name: &str) -> &'a [f64] {
     &sr.extra_columns.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("{name}")).1
 }
 
 /// The production `[derived]` lookup and per-subject loop give the same columns, bit
 /// for bit and in subject order, as the per-call map (#3458). The reference runs on a
-/// 1-worker pool with the closures switched to the map; the production side runs from
-/// this plain test thread, so the engine-pool wrapper is on the tested path.
+/// 1-worker pool with the closures switched to the map, and the hook's call count
+/// shows it ran there and not in the production run. The production side runs from
+/// this plain test thread, so the engine-pool wrapper is exercised; no test pins it,
+/// since a bare `par::map` gives the same values on the global pool.
 ///
 /// Mutations, each reddening this test: M1–M3 of the lookup (see
 /// `derived_lookup_matches_the_per_call_map`; this fixture has no stateless subject
 /// for M4 and no column shadowing a covariate for M5, which T1 covers); M11 results
-/// written back in reverse subject order; M12 `per_obs_tad` left unassigned.
+/// written back in reverse subject order; M12 `per_obs_tad` left unassigned; the
+/// reference hook never firing (both sides production).
 #[test]
 fn derived_columns_match_the_per_call_map_in_subject_order() {
     let model = crate::parser::model_parser::parse_model_string(MODEL).unwrap();
@@ -124,15 +144,23 @@ fn derived_columns_match_the_per_call_map_in_subject_order() {
         )
     };
 
+    use crate::parser::model_parser::DERIVED_REFERENCE_CALLS;
+    use std::sync::atomic::Ordering::Relaxed;
+    let calls_before = DERIVED_REFERENCE_CALLS.load(Relaxed);
     let mut reference = base.clone();
     crate::pool::install_on_pool_sized(1, || {
-        use crate::parser::model_parser::DERIVED_REFERENCE_MAP;
-        DERIVED_REFERENCE_MAP.with(|m| m.set(true));
+        let _map = ReferenceMapOn::enter();
         run(&mut reference);
-        DERIVED_REFERENCE_MAP.with(|m| m.set(false));
     });
+    let calls_reference = DERIVED_REFERENCE_CALLS.load(Relaxed);
+    assert!(calls_reference > calls_before, "the reference run evaluates on the map");
     let mut production = base.clone();
     run(&mut production);
+    assert_eq!(
+        DERIVED_REFERENCE_CALLS.load(Relaxed),
+        calls_reference,
+        "the production run never takes the map"
+    );
 
     let mut filter_live = false;
     for (si, (r, p)) in reference.iter().zip(&production).enumerate() {
