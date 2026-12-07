@@ -529,6 +529,85 @@ fn detect_mu_refs_with_owners(
     result
 }
 
+/// Mu-references written directly in an endpoint block (`[event_model]`,
+/// `[binary_model]`, `[count_model]`, `[markov_model]`): `scale = TVLAMBDA *
+/// exp(ETA_LAMBDA)` is `log scale = log TVLAMBDA + ETA_LAMBDA` exactly as the same
+/// line in `[individual_parameters]` would be (#3306). An event-only model has no
+/// `[structural_model]`, so it cannot route the hazard through an individual
+/// parameter, and without this its θ took only SAEM's η-frozen numerical M-step.
+///
+/// `endpoint_stmts` are the synthetic assignments the endpoint parsers emit, one per
+/// parameter expression. An ODE-accumulated `hazard = ...` emits none: it compiles as
+/// an `[odes]` line, which cannot read θ or η, so its pairs come from
+/// `[individual_parameters]` like any other ODE input. A pair is kept only when its θ and its η each reach the
+/// likelihood through that one expression: each occurs once in it, neither is read by
+/// `[individual_parameters]`, and each name is spelled on exactly one line of all the
+/// [`OUTSIDE_READER_BLOCKS`].
+/// The closed-form shift re-centres η and moves θ together, which leaves the
+/// likelihood unchanged only if nothing else reads either of them.
+fn detect_endpoint_mu_refs(
+    endpoint_stmts: &[Statement], indiv_stmts: &[Statement], extracted: &ExtractedBlocks,
+    theta_names: &[String], eta_names: &[String],
+) -> HashMap<String, MuRef> {
+    let mut lines_spelling: HashMap<String, usize> = HashMap::new();
+    for (ty, _, lines) in every_block_body(extracted) {
+        if !OUTSIDE_READER_BLOCKS.contains(&ty) {
+            continue;
+        }
+        for line in reading_lines(ty, lines) {
+            let mut ids = HashSet::new();
+            collect_referenced_identifiers(std::slice::from_ref(&line), &mut ids);
+            for id in ids {
+                *lines_spelling.entry(id).or_default() += 1;
+            }
+        }
+    }
+    let on_one_line =
+        |name: &str| lines_spelling.get(&name.to_ascii_uppercase()).copied() == Some(1);
+    let (mut indiv_thetas, mut indiv_etas) = (HashSet::new(), HashSet::new());
+    visit_stmt_nodes(indiv_stmts, &mut |e| note_theta_eta(e, &mut indiv_thetas, &mut indiv_etas));
+    let mut out = HashMap::new();
+    for s in endpoint_stmts {
+        let Statement::Assign(_, expr) = s else {
+            continue;
+        };
+        let Some((eta_idx, mu_ref)) =
+            classify_mu_ref(expr, theta_names, eta_names, eta_names.len(), &[])
+        else {
+            continue;
+        };
+        let Some(theta_idx) = theta_names.iter().position(|n| *n == mu_ref.theta_name) else {
+            continue;
+        };
+        // Once each inside the expression too: the classifier matches a product
+        // with a factor anywhere in it, so `TVL * exp(ETA) * exp(ETA)` or
+        // `TVL * exp(ETA) * sqrt(TVL)` would otherwise pass, and for those the
+        // shift does not leave the likelihood unchanged.
+        let (mut theta_reads, mut eta_reads) = (0, 0);
+        visit_expr_nodes(expr, &mut |e| match e {
+            Expression::Theta(i) if *i == theta_idx => theta_reads += 1,
+            Expression::ThetaGather { spec, .. }
+                if spec.theta_indices().any(|t| t == theta_idx) =>
+            {
+                theta_reads += 1
+            }
+            Expression::Eta(i) if *i == eta_idx => eta_reads += 1,
+            _ => {}
+        });
+        if theta_reads != 1
+            || eta_reads != 1
+            || indiv_thetas.contains(&theta_idx)
+            || indiv_etas.contains(&eta_idx)
+            || !on_one_line(&mu_ref.theta_name)
+            || !on_one_line(&eta_names[eta_idx])
+        {
+            continue;
+        }
+        out.insert(eta_names[eta_idx].clone(), mu_ref);
+    }
+    out
+}
+
 /// What the per-line mu-reference classification reads besides the line: the
 /// names, how many of the etas are BSV (the rest are kappas), and the
 /// identifiers the other blocks spell (for the exclusivity gate).
@@ -7251,6 +7330,14 @@ pub fn parse_full_model_with(
     // A θ that meets its η only in an endpoint block is random-class for the
     // mixed BIC (#1177): re-run the classification over the individual
     // parameters plus the endpoint expressions, which may reference them.
+    // Mu-references an endpoint block spells itself (#3306).
+    model.mu_refs.extend(detect_endpoint_mu_refs(
+        &endpoint_stmts,
+        &indiv_stmts,
+        &extracted,
+        &model.theta_names,
+        &model.eta_names,
+    ));
     if !endpoint_stmts.is_empty() {
         let mut all_stmts = indiv_stmts.clone();
         all_stmts.extend(endpoint_stmts);
