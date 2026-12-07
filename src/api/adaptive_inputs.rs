@@ -286,8 +286,9 @@ pub(crate) enum SuppliedEtasEntry {
 
 /// Each population subject's supplied η, in population order (`None`: not supplied,
 /// which only an adaptive run under [`UnmatchedSubjects::Draw`] returns). Refuses a
-/// `[mixture]` model, η names that are not the model's, and (unless the entry may draw)
-/// a population subject with no row. A supplied ID the population lacks is ignored.
+/// `[mixture]` model, η names that are not the model's, a population in which one id
+/// names two subjects (#3469), and (unless the entry may draw) a population subject with
+/// no row. A supplied ID the population lacks is ignored.
 pub(crate) fn resolve_supplied_etas(
     model: &CompiledModel, population: &Population, etas: &SuppliedEtas, entry: SuppliedEtasEntry,
 ) -> Result<Vec<Option<Vec<f64>>>, EngineError> {
@@ -330,6 +331,11 @@ pub(crate) fn resolve_supplied_etas(
                 .map_or(String::new(), |n| format!(". Note: {n}"))
         )));
     }
+    // Two subjects with one id would both take that id's row (#3469).
+    crate::entry_refusals::repeated_subject_id(
+        population,
+        "Supplied η are matched to subjects by id, so both subjects would take the same row.",
+    )?;
     let resolved: Vec<Option<Vec<f64>>> =
         population.subjects.iter().map(|s| etas.get(&s.id).map(<[f64]>::to_vec)).collect();
     if matches!(entry, SuppliedEtasEntry::Adaptive(UnmatchedSubjects::Draw)) {

@@ -1985,6 +1985,69 @@ fn write_level_kappa_csv<W: Write>(
     Ok(())
 }
 
+/// Matches the rows of a per-subject CSV to subjects by `ID` (#3469). An ID that names one
+/// subject is looked up, so its rows may come in any order. The data reader starts a new
+/// subject wherever `ID` changes, so one ID can name several subjects; every writer here
+/// emits each subject's rows as one block, in subject order, so the k-th block of such an
+/// ID's rows is its k-th subject. Such an ID must have exactly one block per subject:
+/// otherwise (a subject with no rows, or a block split by a hand edit) its rows cannot be
+/// told apart, and the bundle is refused rather than loaded onto a guessed subject.
+struct RowSubjects<'a> {
+    by_id: std::collections::BTreeMap<&'a str, Vec<usize>>,
+    blocks: HashMap<&'a str, usize>,
+    prev: Option<String>,
+}
+
+impl<'a> RowSubjects<'a> {
+    fn new(ids: impl Iterator<Item = &'a str>) -> Self {
+        let mut by_id = std::collections::BTreeMap::<&str, Vec<usize>>::new();
+        for (i, id) in ids.enumerate() {
+            by_id.entry(id).or_default().push(i);
+        }
+        Self { by_id, blocks: HashMap::new(), prev: None }
+    }
+
+    /// The subject index of a row whose `ID` cell is `id`, rows taken in file order.
+    fn subject(&mut self, id: &str) -> Result<usize, String> {
+        let starts_block = self.prev.as_deref() != Some(id);
+        if starts_block {
+            self.prev = Some(id.to_string());
+        }
+        let Some((&key, subjects)) = self.by_id.get_key_value(id) else {
+            return Err(format!("unknown ID {id:?}"));
+        };
+        if let [only] = subjects[..] {
+            return Ok(only);
+        }
+        let n = self.blocks.entry(key).or_insert(0);
+        *n += usize::from(starts_block);
+        subjects.get(*n - 1).copied().ok_or_else(|| {
+            format!(
+                "ID {id:?} names {} subjects but has more blocks of rows than that, so its \
+                 rows cannot be matched to subjects",
+                subjects.len()
+            )
+        })
+    }
+
+    /// Refuses a repeated ID with some rows but fewer blocks than subjects; call after the
+    /// last row. An ID with no rows at all is unambiguous (none of its subjects has any).
+    fn finish(&self) -> Result<(), String> {
+        for (id, subjects) in self.by_id.iter().filter(|(_, s)| s.len() > 1) {
+            let n = self.blocks.get(id).copied().unwrap_or(0);
+            if n != 0 && n != subjects.len() {
+                let blocks = if n == 1 { "block" } else { "blocks" };
+                return Err(format!(
+                    "ID {id:?} names {} subjects but has {n} {blocks} of rows, so its rows \
+                     cannot be matched to subjects",
+                    subjects.len()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Parse one `ebes_kappa_<LEVEL>.csv` back into its groups, per subject in
 /// `subject_ids` order. Rows are placed by `GROUP`, which must run 1..n per subject.
 fn parse_level_kappa_csv(
@@ -2008,8 +2071,7 @@ fn parse_level_kappa_csv(
             expected.join(",")
         )));
     }
-    let by_id: HashMap<&str, usize> =
-        subject_ids.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+    let mut rows_of = RowSubjects::new(subject_ids.iter().map(String::as_str));
     let mut staged: Vec<Vec<(usize, crate::types::LevelGroupEbe)>> =
         vec![Vec::new(); subject_ids.len()];
     for (i, line) in lines.enumerate() {
@@ -2025,9 +2087,7 @@ fn parse_level_kappa_csv(
                 cols.len()
             )));
         }
-        let idx = *by_id
-            .get(fields[0].as_str())
-            .ok_or_else(|| corrupt(format!("unknown ID {:?}", fields[0])))?;
+        let idx = rows_of.subject(&fields[0]).map_err(corrupt)?;
         let group = fields[1]
             .parse::<usize>()
             .ok()
@@ -2044,6 +2104,7 @@ fn parse_level_kappa_csv(
             .collect::<Result<_, _>>()?;
         staged[idx].push((group, crate::types::LevelGroupEbe { labels, kappa }));
     }
+    rows_of.finish().map_err(corrupt)?;
     let mut groups = Vec::with_capacity(staged.len());
     for (idx, mut rows) in staged.into_iter().enumerate() {
         rows.sort_by_key(|(g, _)| *g);
@@ -3167,10 +3228,7 @@ fn parse_ebe_kappas(
     }
     let n_kappa = cols.len() - 2;
 
-    let mut by_id: HashMap<String, usize> = HashMap::new();
-    for (idx, id) in subject_ids.iter().enumerate() {
-        by_id.insert(id.clone(), idx);
-    }
+    let mut rows_of = RowSubjects::new(subject_ids.iter().map(String::as_str));
     // We collect (occ, kappa) pairs per subject and place them by OCC at the
     // end, so file order doesn't determine occasion-index. The writer always
     // writes in order, but a hand-edited or third-party-written bundle could
@@ -3191,9 +3249,9 @@ fn parse_ebe_kappas(
                 cols.len()
             )));
         }
-        let idx = *by_id.get(&fields[0]).ok_or_else(|| {
-            FitrxError::Corrupt(format!("ebes_kappa.csv: unknown ID {:?}", fields[0]))
-        })?;
+        let idx = rows_of
+            .subject(&fields[0])
+            .map_err(|m| FitrxError::Corrupt(format!("ebes_kappa.csv: {m}")))?;
         let occ = fields[1].parse::<u32>().map_err(|_| {
             FitrxError::Corrupt(format!(
                 "ebes_kappa.csv row {}: bad OCC value {:?} (expected positive integer)",
@@ -3215,6 +3273,7 @@ fn parse_ebe_kappas(
         }
         staged[idx].push((occ, v));
     }
+    rows_of.finish().map_err(|m| FitrxError::Corrupt(format!("ebes_kappa.csv: {m}")))?;
 
     // Resolve per-subject occasion slots. Each subject's `staged` vector is
     // sorted by OCC; we validate that OCCs are contiguous 1..n and that no
@@ -3253,10 +3312,7 @@ fn parse_conddist_csv(csv: &str, fit: &FitResult) -> Result<CondDist, FitrxError
     let n_subjects = fit.subjects.len();
     let n_eta = fit.eta_names.len();
 
-    let mut by_id: HashMap<&str, usize> = HashMap::new();
-    for (idx, s) in fit.subjects.iter().enumerate() {
-        by_id.insert(s.id.as_str(), idx);
-    }
+    let mut rows_of = RowSubjects::new(fit.subjects.iter().map(|s| s.id.as_str()));
     let mut by_eta: HashMap<&str, usize> = HashMap::new();
     for (idx, name) in fit.eta_names.iter().enumerate() {
         by_eta.insert(name.as_str(), idx);
@@ -3287,9 +3343,9 @@ fn parse_conddist_csv(csv: &str, fit: &FitResult) -> Result<CondDist, FitrxError
                 fields.len()
             )));
         }
-        let si = *by_id.get(fields[0].as_str()).ok_or_else(|| {
-            FitrxError::Corrupt(format!("conddist.csv: unknown ID {:?}", fields[0]))
-        })?;
+        let si = rows_of
+            .subject(&fields[0])
+            .map_err(|m| FitrxError::Corrupt(format!("conddist.csv: {m}")))?;
         let ei = *by_eta.get(fields[1].as_str()).ok_or_else(|| {
             FitrxError::Corrupt(format!("conddist.csv: unknown ETA {:?}", fields[1]))
         })?;
@@ -3331,7 +3387,9 @@ fn parse_conddist_csv(csv: &str, fit: &FitResult) -> Result<CondDist, FitrxError
         }
     }
 
-    // Every (subject, eta) pair must be present exactly once. The duplicate
+    // Every (subject, eta) pair must be present exactly once (so a repeated ID with fewer
+    // blocks than subjects, which `RowSubjects::finish` refuses elsewhere, leaves a subject
+    // without rows and is refused here). The duplicate
     // check above covers "more than once"; this covers a truncated bundle.
     for (si, s) in fit.subjects.iter().enumerate() {
         for (ei, eta_name) in fit.eta_names.iter().enumerate() {
@@ -6871,6 +6929,147 @@ mod tests {
             &ids,
         ));
         assert!(msg.contains("unknown ID"), "{msg}");
+    }
+
+    // ── #3469 review r1 #1: one ID naming two subjects ──────────────────────────
+    //
+    // The data reader starts a new subject wherever ID changes, so IDs `1, 2, 1` are three
+    // subjects. Each per-subject CSV is written one block per subject, in subject order, so
+    // the k-th block of a repeated ID belongs to that ID's k-th subject. Keyed on the ID
+    // alone, both "1" blocks land on the last "1" subject.
+
+    fn repeated_ids() -> Vec<String> {
+        ["1", "2", "1"].map(String::from).to_vec()
+    }
+
+    /// Mutation: key the rows on the ID alone (the third subject takes both "1" blocks).
+    #[test]
+    fn ebes_kappa_rows_of_a_repeated_id_go_to_their_own_subject() {
+        let csv = "ID,OCC,kappa_CL\n1,1,0.1\n1,2,0.2\n2,1,0.3\n1,1,0.4\n";
+        let k = parse_ebe_kappas(csv, &repeated_ids()).unwrap();
+        let got: Vec<Vec<f64>> = k.iter().map(|s| s.iter().map(|v| v[0]).collect()).collect();
+        assert_eq!(got, [vec![0.1, 0.2], vec![0.3], vec![0.4]]);
+    }
+
+    /// Mutation: key the rows on the ID alone.
+    #[test]
+    fn level_kappa_rows_of_a_repeated_id_go_to_their_own_subject() {
+        let csv = "ID,GROUP,STUDY,ARM,K_ARM\n1,1,1,1,0.1\n1,2,1,2,0.2\n2,1,2,1,0.3\n\
+                   1,1,3,1,0.4\n";
+        let l = parse_level_kappa_csv(csv, arm_level(), &repeated_ids()).unwrap();
+        let got: Vec<Vec<f64>> =
+            l.groups.iter().map(|s| s.iter().map(|g| g.kappa[0]).collect()).collect();
+        assert_eq!(got, [vec![0.1, 0.2], vec![0.3], vec![0.4]]);
+        assert_eq!(l.groups[2][0].labels, [3.0, 1.0]);
+    }
+
+    /// Mutation: key the rows on the ID alone (the third subject's rows repeat as
+    /// "duplicate row", and the first subject's go missing).
+    #[test]
+    fn conddist_rows_of_a_repeated_id_go_to_their_own_subject() {
+        let mut fit = minimal_fit_result();
+        fit.subjects = repeated_ids().iter().map(|id| dummy_subject(id, 2, 3)).collect();
+        let csv = "ID,ETA,COND_MEAN,COND_SD,COND_MODE\n\
+                   1,eta_CL,0.11,0.05,0.1\n1,eta_V,0.12,0.05,0.2\n\
+                   2,eta_CL,0.21,0.05,0.1\n2,eta_V,0.22,0.05,0.2\n\
+                   1,eta_CL,0.31,0.05,0.1\n1,eta_V,0.32,0.05,0.2\n";
+        let cd = parse_conddist_csv(csv, &fit).unwrap();
+        assert_eq!(cd.cond_mean, [vec![0.11, 0.12], vec![0.21, 0.22], vec![0.31, 0.32]]);
+    }
+
+    /// A unique ID's rows may still come in any order: only a repeated ID is matched by
+    /// block. Mutation: match every ID by block (S1's split rows become a second block of
+    /// an ID with one subject).
+    #[test]
+    fn a_unique_ids_rows_may_still_be_split() {
+        let csv = "ID,OCC,kappa_CL\nS1,1,0.1\nS2,1,0.3\nS1,2,0.2\n";
+        let k = parse_ebe_kappas(csv, &["S1".into(), "S2".into()]).unwrap();
+        assert_eq!(k[0].len(), 2);
+        assert_eq!(k[1].len(), 1);
+    }
+
+    /// A repeated ID whose block count is not its subject count cannot be matched (here the
+    /// first "1" subject has no κ̂ rows, so its one block could be either subject's): the
+    /// bundle is refused, never loaded onto a guessed subject. Mutation: drop the count
+    /// check (the one block silently lands on the first "1" subject).
+    #[test]
+    fn a_repeated_id_with_fewer_blocks_than_subjects_is_corrupt() {
+        let csv = "ID,OCC,kappa_CL\n2,1,0.3\n1,1,0.4\n";
+        match parse_ebe_kappas(csv, &repeated_ids()) {
+            Err(FitrxError::Corrupt(msg)) => assert_eq!(
+                msg,
+                "ebes_kappa.csv: ID \"1\" names 2 subjects but has 1 block of rows, so its \
+                 rows cannot be matched to subjects"
+            ),
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
+        // A hand edit that splits a subject's block gives "1" a third block.
+        let split = "ID,OCC,kappa_CL\n1,1,0.1\n2,1,0.3\n1,1,0.4\n2,2,0.6\n1,2,0.5\n";
+        match parse_ebe_kappas(split, &repeated_ids()) {
+            Err(FitrxError::Corrupt(msg)) => assert_eq!(
+                msg,
+                "ebes_kappa.csv: ID \"1\" names 2 subjects but has more blocks of rows than \
+                 that, so its rows cannot be matched to subjects"
+            ),
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
+        // The same count check guards the level CSV. Mutation: drop its `finish` call.
+        let msg = corrupt_message(parse_level_kappa_csv(
+            "ID,GROUP,STUDY,ARM,K_ARM\n2,1,2,1,0.3\n1,1,3,1,0.4\n",
+            arm_level(),
+            &repeated_ids(),
+        ));
+        assert_eq!(
+            msg,
+            "ebes_kappa_ARM.csv: ID \"1\" names 2 subjects but has 1 block of rows, so its rows \
+             cannot be matched to subjects"
+        );
+        // conddist.csv needs no count check: every subject has rows there, so a missing
+        // block is a missing row.
+        let mut fit = minimal_fit_result();
+        fit.subjects = repeated_ids().iter().map(|id| dummy_subject(id, 2, 3)).collect();
+        let csv = "ID,ETA,COND_MEAN,COND_SD,COND_MODE\n\
+                   1,eta_CL,0.11,0.05,0.1\n1,eta_V,0.12,0.05,0.2\n\
+                   2,eta_CL,0.21,0.05,0.1\n2,eta_V,0.22,0.05,0.2\n";
+        match parse_conddist_csv(csv, &fit) {
+            Err(FitrxError::Corrupt(msg)) => {
+                assert!(msg.starts_with("conddist.csv: missing row for ID \"1\""), "{msg}")
+            }
+            other => panic!("expected Corrupt, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    /// A repeated ID with no rows at all is unambiguous: none of its subjects has any.
+    /// Mutation: refuse every block count but the subject count (zero included).
+    #[test]
+    fn a_repeated_id_with_no_rows_loads_empty() {
+        let k = parse_ebe_kappas("ID,OCC,kappa_CL\n2,1,0.3\n", &repeated_ids()).unwrap();
+        assert_eq!(k.iter().map(Vec::len).collect::<Vec<_>>(), [0, 1, 0]);
+    }
+
+    /// The writer and the reader agree end to end: an IOV fit on `1, 2, 1` saves and
+    /// reloads with each subject's own κ̂.
+    #[test]
+    fn a_kappa_fit_with_a_repeated_id_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dup-kappa.fitrx");
+        let mut r = minimal_fit_result();
+        r.subjects = repeated_ids().iter().map(|id| dummy_subject(id, 2, 3)).collect();
+        r.n_subjects = 3;
+        r.n_obs = 9;
+        r.omega_iov = Some(DMatrix::from_row_slice(1, 1, &[0.05]));
+        r.kappa_names = vec!["kappa_CL".into()];
+        r.kappa_fixed = vec![false];
+        r.kappa_init_as_sd = vec![false];
+        r.kappa_param_types = vec![EtaParamType::LogNormal];
+        r.shrinkage_kappa = vec![0.1];
+        r.ebe_kappas = [vec![0.1, 0.2], vec![0.3], vec![0.4]]
+            .map(|s| s.into_iter().map(|v| DVector::from_vec(vec![v])).collect())
+            .to_vec();
+        let p = dummy_population(&["1", "2", "1"], 3);
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        let loaded = load_fit(&path).unwrap();
+        assert_eq!(loaded.fit.ebe_kappas, r.ebe_kappas);
     }
 
     /// fit.json names each bundled level; a bundle that names one and lacks its CSV is

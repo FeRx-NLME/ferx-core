@@ -536,6 +536,11 @@ mod tests_mixture_postfit;
 #[path = "tests/derived_lookup_parallel_tests.rs"]
 mod derived_lookup_parallel_tests;
 
+// #3469: a subject id that names two subjects, refused where the id is a key.
+#[cfg(test)]
+#[path = "tests/duplicate_subject_id_tests.rs"]
+mod duplicate_subject_id_tests;
+
 // #2163: each simulated subject runs under a class drawn from the mixing probabilities.
 #[cfg(test)]
 #[path = "tests/tests_mixture_simulate.rs"]

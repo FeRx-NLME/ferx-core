@@ -69,8 +69,15 @@ pub(crate) fn check_adaptive_model_data(
 /// compartments at each reset and turns off infusions opened before it, and the
 /// frozen-replay verifier is reset-aware, so the reset is honored and checked (#716).
 pub(crate) fn reject_unsupported_adaptive(
-    model: &CompiledModel, _population: &Population,
+    model: &CompiledModel, population: &Population,
 ) -> Result<(), EngineError> {
+    // Two subjects with one id would draw identical assay noise, κ and mixture class, and
+    // share one row of supplied η (#3469).
+    crate::entry_refusals::repeated_subject_id(
+        population,
+        "An adaptive run keys each subject's random draws (assay noise, κ, mixture class) by \
+         subject id, so the two subjects would draw the same values.",
+    )?;
     if model.is_sde() {
         return Err(crate::entry_refusals::adaptive_unsupported(
             Some("diffusion"),
