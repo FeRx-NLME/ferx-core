@@ -4,8 +4,6 @@ use crate::pk;
 use crate::types::*;
 #[cfg(test)]
 use nalgebra::{DMatrix, DVector};
-#[cfg(test)]
-use rand::RngExt;
 use std::path::Path;
 
 // ── validation subsystem (extracted verbatim; see src/api/validation.rs) ──

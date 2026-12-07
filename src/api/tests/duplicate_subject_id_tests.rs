@@ -2,8 +2,8 @@
 //! string as a key, and accepted everywhere else.
 //!
 //! The data reader starts a new subject wherever `ID` changes (as NONMEM does), so IDs
-//! `1, 2, 1` are three subjects, two of them with id "1". An adaptive run draws assay
-//! noise, κ and the mixture class per id, `simulate*` on a `[mixture]` model draws the
+//! `1, 2, 1` are three subjects, two of them with id "1". An adaptive run draws η (#947),
+//! assay noise, κ and the mixture class per id, `simulate*` on a `[mixture]` model draws the
 //! class per id, and supplied η are matched by id: there the two "1" subjects would share
 //! draws or a row. A plain `simulate()` draws η and ε from the sequential stream, which
 //! keys nothing on the id, so it keeps accepting (as does `fit()`).
