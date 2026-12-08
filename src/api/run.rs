@@ -536,12 +536,14 @@ pub fn run_model_simulate_with_overrides(
     // the generator is a later slice. Return a clear Err here rather than fall through
     // to the "nothing to simulate" message (CTMM-only) or the all-zero Gaussian emitter
     // (with `times`); the library `simulate()` chokepoint panics on the same case.
+    // A DTMM (#3319) is simulated from data, never from a synthetic design: its chain
+    // starts at each subject's first observed state.
     #[cfg(feature = "markov")]
     if parsed.model.has_dtmm() {
-        return Err(crate::entry_refusals::ctmm_unsupported(
-            "[simulation]: a [markov_model] `type = dtmm` endpoint cannot be simulated yet — \
-             sampling a discrete-time state chain is a later slice. fit() supports DTMM; \
-             --simulate does not.",
+        return Err(crate::entry_refusals::dtmm_unsupported(
+            "[simulation]: a [markov_model] `type = dtmm` endpoint cannot be simulated from a \
+             synthetic design — its chain starts at each subject's first observed state, which \
+             a [simulation] block does not give. Simulate on a dataset (--data) instead.",
         ));
     }
     #[cfg(feature = "markov")]

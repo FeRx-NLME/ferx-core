@@ -550,7 +550,6 @@ The model runs, but on a path that is experimental or that quietly drops a capab
 
 | Code | Severity | Meaning |
 |------|----------|---------|
-| `E_CTMM_UNSUPPORTED` | error | A `[markov_model]` endpoint reached `predict()` with no continuous observation to predict, or `simulate()` or `run_model_simulate()`: neither has a state-occupancy path yet ([#820](https://github.com/FeRx-NLME/ferx-core/issues/820)). `fit()` supports the model. Block `markov_model`. |
 | `E_TTE_NOT_SIMULATABLE` | error | A TTE endpoint the event-time simulator cannot draw for this population: more than one repeated-event stream on a subject, a repeated-event cause beside a single-event one, an EVID=3/4 reset under a repeated-event or a drug-driven hazard, or left truncation under a drug-driven hazard. Block `event_model`. |
 | `E_SIMULATE_HORIZON` | error | The simulation horizon is missing where a repeated-event or drug-driven TTE endpoint needs one, is not finite and positive, or lies below a subject's entry time. The message names the option of the entry point that was called: `[simulation] horizon` / `SimulateOptions.horizon`, or `SimulateUncertaintyOptions.horizon` on `simulate_with_uncertainty()` ([#2003](https://github.com/FeRx-NLME/ferx-core/issues/2003)). `run_model_simulate()` returns it for a `[simulation]` block with a TTE endpoint of any kind and no `horizon`, the time its template rows are censored at ([#1788](https://github.com/FeRx-NLME/ferx-core/issues/1788)). |
 | `E_PROPENSITY_INPUT` | error | Propensity-score matching was requested on a population it cannot compute posthoc etas from: empty, a subject with no observations, a subject with a non-finite `DV`, or a `[mixture]` model. |
@@ -561,6 +560,13 @@ The model runs, but on a path that is experimental or that quietly drops a capab
 | `E_FREM_NON_GAUSSIAN_ENDPOINT` | error | `prepare_frem()` or `transform_dataset_for_frem()` was handed a model that declares a non-Gaussian endpoint (`[event_model]`, `[binary_model]` or `[markov_model]`). The FREM dataset is written from Gaussian rows only, so the endpoint's records would be dropped; the message names the endpoint CMTs. Run FREM on the PK model without that block. |
 
 A missing Ω~IOV~ on `simulate()` reuses an existing code, since the cause is the same: it is `E_PARAM_SHAPE`, the parameter-shape code the other entry points return (see [matching on the code](../warnings.qmd#entry-point-error-codes)).
+
+#### Markov models {#codes-markov}
+
+| Code | Severity | Meaning |
+|------|----------|---------|
+| `E_DTMM_UNSUPPORTED` | error | A DTMM endpoint reached `predict()` with no continuous row (use `predict_categorical()`), `simulate()` with IOV, or `run_model_simulate()` ([#3319](https://github.com/FeRx-NLME/ferx-core/issues/3319)). |
+| `E_CTMM_UNSUPPORTED` | error | A CTMM `[markov_model]` endpoint reached `predict()` with no continuous observation to predict, or `simulate()` or `run_model_simulate()`: neither has a state-occupancy path yet ([#820](https://github.com/FeRx-NLME/ferx-core/issues/820)). `fit()` supports the model. Block `markov_model`. |
 
 #### Kaplan–Meier VPC {#codes-vpc-tte}
 
