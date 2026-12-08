@@ -31361,13 +31361,9 @@ pub fn cond_reads_time_builtin(c: &Condition) -> bool {
     }
 }
 
-/// [`expr_reads_time_builtin`] over a whole RHS body — bytecode ops, plain
-/// expressions, and `if` conditions / branch bodies alike. A condition is as
-/// load-bearing as an assignment here: `if (TIME > 6) { … }` makes the system
-/// non-autonomous even though no statement outside the branch mentions `TIME`.
 /// Replace every `Op::PushTime` in compiled RHS statements, and every `TIME` in an `if`
-/// condition, with a read of the time slot,
-/// which the RHS binding seeds with the same integrator clock (see the call site).
+/// condition, with a read of the time slot, which the RHS binding seeds with the same
+/// integrator clock (see the call site).
 pub fn rewrite_push_time_to_slot(stmts: &mut [Statement], time_slot: usize) {
     for st in stmts.iter_mut() {
         match st {
@@ -31398,6 +31394,10 @@ pub fn rewrite_push_time_to_slot(stmts: &mut [Statement], time_slot: usize) {
     }
 }
 
+/// [`expr_reads_time_builtin`] over a whole RHS body — bytecode ops, plain
+/// expressions, and `if` conditions / branch bodies alike. A condition is as
+/// load-bearing as an assignment here: `if (TIME > 6) { … }` makes the system
+/// non-autonomous even though no statement outside the branch mentions `TIME`.
 pub fn stmts_read_time_builtin(stmts: &[Statement]) -> bool {
     stmts.iter().any(|s| match s {
         Statement::AssignBc(_, bc) | Statement::DiffEqBc(_, bc) => {
