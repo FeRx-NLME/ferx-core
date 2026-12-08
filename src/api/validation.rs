@@ -5337,7 +5337,7 @@ fn residual_correlation_confounded_eta(
 /// `W_RESIDUAL_CORRELATION_CONFOUNDED_ETA` (#2928): the finding of
 /// [`residual_correlation_confounded_eta`] on a model outside [`plainly_additive`] (a
 /// magnitude or `weight =`, a combined or log-transformed error, a held θ, a held-at-zero
-/// `iiv_on_ruv`). The probe says the two covariances agree there too,
+/// `iiv_on_ruv`, a kappa). The probe says the two covariances agree there too,
 /// but it samples the model rather than proving it, so the fit goes ahead with a warning.
 fn residual_correlation_likely_confounded_eta(
     model: &CompiledModel, population: &Population, iov_rule: &IovOccasionRule,
@@ -5355,9 +5355,10 @@ fn residual_correlation_likely_confounded_eta(
     vec![Diagnostic::warning(
         "W_RESIDUAL_CORRELATION_CONFOUNDED_ETA",
         &format!(
-            "{} The model is not refused, because its residual error is not a plain \
-             `additive(σ)` with every θ and σ estimated, where the check is certain; expect \
-             wide standard errors on ρ and that variance. Use `ar1` or `car1` (when subjects \
+            "{} The model is not refused, because it is not the plain case where the check \
+             is certain (`additive(σ)` with no magnitude, `weight =`, log transform, \
+             `iiv_on_ruv` or kappa, and every θ estimated); expect wide standard errors on ρ \
+             and that variance. Use `ar1` or `car1` (when subjects \
              have rows at more than one lag), group the line by a column that splits \
              subjects, or drop the random effect.",
             confounded_eta_finding(&line, &hit)
@@ -5379,8 +5380,10 @@ fn confounded_eta_finding(line: &str, hit: &PartitionMatch) -> String {
 }
 
 /// The case `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA` refuses outright (#2928): `additive(σ)`
-/// with no magnitude or `weight =`, no log transform and no `iiv_on_ruv`, and every θ free
-/// (σ is free whenever the finding is made: [`residual_scale_is_estimated`]). The residual
+/// with no magnitude or `weight =`, no log transform, no `iiv_on_ruv`, no kappa (the probe
+/// holds kappas at 0, and one that interacts with the eta can identify its variance), and
+/// every θ free (σ is free whenever the finding is made: [`residual_scale_is_estimated`]).
+/// The residual
 /// variance is then `σ²` on every row by construction, so the refusal rests only on the eta
 /// probe; every other model the probe flags warns instead.
 fn plainly_additive(model: &CompiledModel, params: &ModelParameters) -> bool {
@@ -5388,6 +5391,7 @@ fn plainly_additive(model: &CompiledModel, params: &ModelParameters) -> bool {
         && model.ruv_magnitude.as_ref().is_none_or(|m| !m.is_active())
         && !model.log_transform
         && model.residual_error_eta.is_none()
+        && model.n_kappa == 0
         && !params.theta_fixed.iter().any(|&f| f)
 }
 
@@ -5451,7 +5455,6 @@ fn subject_partition_match(
         || model.has_non_gaussian()
         || !model.residual_error_eta.is_none_or(inert_ruv_eta)
         || fixed(&params.theta_fixed, serial.rho_theta)
-        || !residual_scale_is_estimated(model, population, params)
     {
         return None;
     }
@@ -5462,10 +5465,12 @@ fn subject_partition_match(
     if hit.matched == 0 {
         return None;
     }
-    // The probe runs the predictor, which assumes data the other checks have passed (a
-    // dose into a compartment the model lacks can panic it); their error is reported
-    // instead.
-    if model_data_errors(model, population, iov_rule, params).iter().any(Diagnostic::is_error) {
+    // The σ test and the probe run the predictor, which assumes data the other checks have
+    // passed (a dose into a compartment the model lacks can panic it); their error is
+    // reported instead.
+    if model_data_errors(model, population, iov_rule, params).iter().any(Diagnostic::is_error)
+        || !residual_scale_is_estimated(model, population, params)
+    {
         return None;
     }
     let free = (0..model.n_eta)
@@ -5513,16 +5518,13 @@ fn residual_scale_is_estimated(
 }
 
 /// How closely two slopes, or two residual variances, must agree to count as one (#2928),
-/// relative to their size. An algebraic or ODE prediction moved by an
-/// additive eta changes by the same amount to rounding; a coefficient that varies at all
-/// varies by far more.
-const SAME_SHIFT_RTOL: f64 = 1e-8;
-
-/// The rounding allowed on top of [`SAME_SHIFT_RTOL`], in units of the prediction's size: a
-/// difference of two predictions of size `f` is exact to a few `ε·|f|`. Relative to the
-/// prediction alone, a loading that varies by 10% could hide under a large intercept
-/// (`1e8 + 0.1·η·TIME`, review round 13).
-const ROUNDING: f64 = 64.0 * f64::EPSILON;
+/// relative to their size alone. An algebraic or ODE prediction moved by an additive eta
+/// changes by the same amount to rounding, far below this unless the prediction is some
+/// 10⁶ times the slope; a loading that varies at all varies by more. There is no allowance
+/// scaled by the prediction: one hid a 0.2% loading under a large intercept and refused an
+/// identified model (review rounds 13 and 14); the cost is that an additive eta on an
+/// intercept beyond that ratio is not flagged.
+const SAME_SHIFT_RTOL: f64 = 1e-7;
 
 /// How many (baseline, step) pairs [`etas_shifting_every_row_alike`] probes at each θ point.
 const AFFINE_PROBES: usize = 12;
@@ -5564,12 +5566,12 @@ fn etas_shifting_every_row_alike(
     let sd: Vec<f64> = (0..n_eta)
         .map(|k| params.omega.matrix.get((k, k)).map_or(1.0, |v| v.max(0.0).sqrt()).clamp(0.1, 1.0))
         .collect();
-    // `v` agrees with the first value `slot` saw, relatively, beyond the rounding of a
-    // difference of two numbers of size `size`.
-    let admit = |slot: &mut Option<f64>, v: f64, size: f64| {
+    // `v` agrees with the first value `slot` saw.
+    let admit = |slot: &mut Option<f64>, v: f64| {
         let first = *slot.get_or_insert(v);
-        (v - first).abs() <= SAME_SHIFT_RTOL * first.abs() + ROUNDING * size.abs()
+        (v - first).abs() <= SAME_SHIFT_RTOL * first.abs()
     };
+    let mut moves = vec![false; n_eta];
     for (point, theta) in theta_points(params).into_iter().enumerate() {
         let sigma = sigma_at_point(params, point);
         // One slope size and one variance per θ point: either may depend on θ, never on η.
@@ -5601,7 +5603,7 @@ fn etas_shifting_every_row_alike(
                     &sigma,
                     model.ruv_obs_mult(s, &theta).as_deref(),
                 );
-                if !r.iter().all(|&v| admit(&mut variance, v, v)) {
+                if !r.iter().all(|&v| admit(&mut variance, v)) {
                     return Vec::new();
                 }
                 alive.retain(|&k| {
@@ -5610,8 +5612,7 @@ fn etas_shifting_every_row_alike(
                     let f1 = predict(model, s, &theta, &eta);
                     f1.iter().zip(&f0).all(|(&f1, &f0)| {
                         let c = (f1 - f0) / step;
-                        admit(&mut own[k][i], c, f0 / step)
-                            && admit(&mut slope[k], c.abs(), f0 / step)
+                        admit(&mut own[k][i], c) && admit(&mut slope[k], c.abs())
                     })
                 });
                 if alive.is_empty() {
@@ -5619,8 +5620,13 @@ fn etas_shifting_every_row_alike(
                 }
             }
         }
-        alive.retain(|&k| slope[k].is_some_and(|d: f64| d != 0.0));
+        for &k in &alive {
+            moves[k] |= slope[k].is_some_and(|d: f64| d != 0.0);
+        }
     }
+    // Zero at one θ point is allowed (a free `SCALE * ETA_E0` starting at 0): the eta then
+    // drops out there, and is confounded wherever it does not.
+    alive.retain(|&k| moves[k]);
     alive
 }
 
@@ -5803,6 +5809,10 @@ fn partition_match(
         .subjects
         .iter()
         .filter_map(|s| {
+            // One row: nothing to correlate, whatever its labels say.
+            if s.obs_times.len() < 2 {
+                return None;
+            }
             let (g, b) = (groups(s), blocks(s));
             if g != b {
                 return Some(false);

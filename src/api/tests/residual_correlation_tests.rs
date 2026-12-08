@@ -601,8 +601,8 @@ fn eta_gate_at(
 /// #2928, option two of the review: the probe's finding is refused only in the plain case
 /// (`additive`, no magnitude, no log transform, no `iiv_on_ruv`, every θ free); flipping any one of those conditions turns the refusal into
 /// `W_RESIDUAL_CORRELATION_CONFOUNDED_ETA`, which names the finding and does not stop the fit.
-/// Dies under: any one condition of `plainly_additive` dropped (its row refuses), or the two
-/// tiers trading places (the plain row warns).
+/// Dies under: any one condition of `plainly_additive` dropped (its row refuses, the kappa
+/// one included), or the two tiers trading places (the plain row warns).
 #[test]
 fn the_eta_finding_is_refused_only_in_the_plain_case() {
     let whole: &[&[(f64, f64)]] =
@@ -641,6 +641,21 @@ fn the_eta_finding_is_refused_only_in_the_plain_case() {
         let p = m.default_params.clone();
         (m, p)
     };
+    // A kappa the probe holds at 0, over two occasions per subject (so gate B's occasion
+    // partition does not match the blocks).
+    let kappa = {
+        let src = intercept_src("TVE0 + ETA_E0 + ETA_E0 * K_B * TIME", "additive(ADD_ERR)", "cs")
+            .replace("  sigma ADD_ERR", "  kappa K_B ~ 0.1\n  sigma ADD_ERR")
+            .replace("[fit_options]\n", "[fit_options]\n  iov_column = OCC\n");
+        parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
+    };
+    let mut occ_pop = population(whole);
+    for s in &mut occ_pop.subjects {
+        s.occasions = vec![1, 1, 2];
+    }
+    let (found, _) = eta_gate_at(&kappa, &occ_pop, &kappa.default_params);
+    assert_eq!(found.len(), 1, "a kappa: {found:#?}");
+    assert_eq!(found[0].code, LIKELY_CONFOUNDED_ETA, "a kappa warns");
     let warned: [(&str, &CompiledModel, crate::types::ModelParameters); 5] = [
         ("a held θ", &plain, held_theta),
         ("iiv_on_ruv held at 0", &ruv, ruv.default_params.clone()),
@@ -656,9 +671,10 @@ fn the_eta_finding_is_refused_only_in_the_plain_case() {
     for sentence in [
         "`correlation cs(RHO) by ARM` correlates every row of a subject with every other",
         "so ρ and the variance of ETA_E0 are not identified together",
-        "The model is not refused, because its residual error is not a plain `additive(σ)` \
-         with every θ and σ estimated, where the check is certain; expect wide standard \
-         errors on ρ and that variance.",
+        "The model is not refused, because it is not the plain case where the check is \
+         certain (`additive(σ)` with no magnitude, `weight =`, log transform, `iiv_on_ruv` \
+         or kappa, and every θ estimated); expect wide standard errors on ρ and that \
+         variance.",
         "Use `ar1` or `car1` (when subjects have rows at more than one lag), group the line \
          by a column that splits subjects, or drop the random effect.",
     ] {
@@ -788,8 +804,9 @@ fn a_held_rho_sigma_or_omega_lifts_the_eta_gate() {
 /// not at the initial values.
 /// Dies under, in `etas_shifting_every_row_alike`: the variance test dropped (every
 /// error row with 0 that is not about the eta), the shift test dropped (every mean row with
-/// 0), the sign compared across subjects (the ±1 row), the rounding allowance scaled to
-/// the slope by the prediction's size alone (the large-intercept row), one slope per
+/// 0), the sign compared across subjects (the ±1 row), an allowance scaled by the
+/// prediction's size (the two large-intercept rows), the nonzero test per θ point instead
+/// of over all of them (the `ZERO *` row), one slope per
 /// baseline instead of per θ point (the `exp`, `|η|`, `η²` and cubic
 /// rows), one variance per baseline instead of per θ point (the flat proportional row), the
 /// nonzero test dropped (the `0 *` row), or `theta_points` returning the initial θ only (the rows that agree at
@@ -858,6 +875,18 @@ fn the_eta_gate_reads_the_models_own_predictions() {
         ("|η|", mean("TVE0 + sqrt(ETA_E0 * ETA_E0)"), None, 0),
         ("η²", mean("TVE0 + ETA_E0 * ETA_E0"), None, 0),
         ("0 * η", mean("TVE0 + 0 * ETA_E0"), None, 0),
+        (
+            "a free θ multiple starting at 0 (review round 14)",
+            mean("TVE0 + ZERO * ETA_E0"),
+            None,
+            1,
+        ),
+        (
+            "a 0.2% loading on a 1e12 intercept (review round 14)",
+            mean("1e12 + TVE0 + ETA_E0 * (1 + 0.002 * TIME)"),
+            None,
+            0,
+        ),
         (
             "a cubic with the same 0→1 and −0.5→0.5 secants (review round 10)",
             mean("TVE0 + ETA_E0 - 0.75 * ETA_E0 * ETA_E0 + ETA_E0 * ETA_E0 * ETA_E0"),
@@ -1093,6 +1122,44 @@ fn the_eta_probe_waits_for_valid_data() {
     assert!(found.is_empty() && partial.is_empty(), "{found:#?} {partial:#?}");
 }
 
+/// #2928 review round 14: neither the σ test nor the probe runs the predictor before the
+/// dose checks pass. An infusion into CMT 2 of `one_cpt_iv` panics the event-driven walk;
+/// validation must report `E_DOSE_CMT_OUT_OF_RANGE` instead, from both the error list and
+/// the warning walk.
+/// Dies under: `residual_scale_is_estimated` called ahead of the `model_data_errors` guard,
+/// or the guard dropped (both panic).
+#[test]
+fn an_unroutable_dose_is_reported_before_the_eta_probe_runs() {
+    let whole: &[&[(f64, f64)]] =
+        &[&[(1.0, 1.0), (1.0, 2.0), (1.0, 3.0)], &[(2.0, 1.0), (2.0, 2.0), (2.0, 3.0)]];
+    let mut pop = population(whole);
+    pop.subjects[0].doses = vec![crate::types::DoseEvent::new(0.0, 100.0, 2, 10.0, false, 0.0)];
+    let m = model("cs", "(0.3, 0.0, 0.95)");
+    let rule = crate::types::IovOccasionRule::Column;
+    let errs = super::check_model_data_rule_at(&m, &pop, &rule, &m.default_params);
+    assert!(errs.iter().any(|d| d.code == "E_DOSE_CMT_OUT_OF_RANGE"), "{errs:#?}");
+    let warns = check_model_data_warnings(&m, &pop, &m.default_params);
+    assert!(warns.iter().all(|d| !d.code.contains("CONFOUNDED_ETA")), "{warns:#?}");
+}
+
+/// #2928 review round 14: a one-row subject is in neither count, even when its row is in
+/// no block (`ARM` is NaN), so it does not turn the refusal into the partial warning.
+/// Dies under: `partition_match` counting a one-row subject.
+#[test]
+fn a_one_row_subject_with_no_block_counts_on_neither_side() {
+    let rows: &[&[(f64, f64)]] = &[&[(1.0, 0.0), (1.0, 1.0), (1.0, 2.0)], &[(2.0, 0.0)]];
+    let mut pop = population(rows);
+    pop.subjects[1].obs_covariates[0].insert("ARM".into(), f64::NAN);
+    let m = intercept_model("TVE0 + ETA_E0", "additive(ADD_ERR)", "cs");
+    let rule = crate::types::IovOccasionRule::Column;
+    let all = super::check_model_data_rule_at(&m, &pop, &rule, &m.default_params);
+    assert!(all.iter().all(|d| !d.is_error() || d.code == CONFOUNDED_ETA), "{all:#?}");
+    let (errs, warns) = eta_gate(&m, &pop);
+    assert_eq!(errs.len(), 1, "{errs:#?}");
+    assert_eq!(errs[0].code, CONFOUNDED_ETA);
+    assert!(warns.is_empty(), "{warns:#?}");
+}
+
 /// #2928 review round 6: a binary endpoint reads `ETA_E0` without ρ or σ, so it can identify
 /// ω on its own; the eta gate stays quiet (`E_RESIDUAL_CORRELATION_SCOPE` refuses the model,
 /// for its own reason). `[binary_model]` needs the `survival` feature.
@@ -1110,6 +1177,20 @@ fn a_non_gaussian_endpoint_lifts_the_eta_gate() {
         .replace("[fit_options]", "[binary_model]\n  cmt   = 2\n  logit = E0 - 10\n[fit_options]");
     let m = parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model;
     assert!(m.has_non_gaussian(), "the twin carries a binary endpoint");
+    // A binary record per subject, so the endpoint has data and no other error stands in
+    // for the guard under test (review round 14).
+    let mut pop = pop;
+    for s in &mut pop.subjects {
+        s.obs_records.push(crate::types::ObsRecord::DiscreteState {
+            time: 3.0,
+            raw_time: 3.0,
+            state: 1,
+            cmt: 2,
+        });
+    }
+    let rule = crate::types::IovOccasionRule::Column;
+    let data = super::check_model_data_rule_at(&m, &pop, &rule, &m.default_params);
+    assert!(data.iter().all(|d| !d.is_error() || d.code == CONFOUNDED_ETA), "{data:#?}");
     let (errs, warns) = eta_gate(&m, &pop);
     assert!(errs.is_empty() && warns.is_empty(), "{errs:#?} {warns:#?}");
 }
