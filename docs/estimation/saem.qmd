@@ -49,6 +49,8 @@ Measured on the `rtte_exponential` reference anchor (exact GLMM MLE $\omega^2 = 
 
 At 200 iterations the default sits 1.1 seed-SE from the MLE, against 2.5 SE for $1/k$; `tests/tte_convergence.rs` pins that pair. Long chains settle about 0.004 below the MLE (0.05 of the parameter's own SE; the FOCE/Laplace OFV at those estimates is within 0.01 of the optimum), and more MH steps per iteration shrink that remainder (`n_mh_steps = 60`, 5000 iterations: 0.1627), so it belongs to the E-step rather than the step size. Because that remainder is about one seed-SE at 20 seeds, another seed set can land further off (seeds 21–40 at the default: mean 0.1550, SE 0.0041), and the test's band is 2 SE. Polyak–Ruppert averaging of the convergence-phase iterates, over the whole phase or only its second half, did not help here (mean 0.1583–0.1604 at 200 iterations), so ferx does not offer it.
 
+The price of the slower decay is noisier final values on short chains. On the sparse combined-error fixture of `tests/saem_combined_error.rs` (additive σ, truth 1.8, seeds 1–8, macOS) the default gives σ_add 1.598 (sd 0.309) at 150 + 250 iterations, against 1.435 (sd 0.225) for $1/k$; at 300 + 700 the spread is smaller than under $1/k$ (1.505, sd 0.153, against 1.523, sd 0.223). Lengthen `n_convergence` before reading much into one seed.
+
 ## Per-Iteration Steps
 
 Each SAEM iteration consists of:
