@@ -200,31 +200,63 @@ fn assert_frem_rows_are_not_the_readout(rows: &[f64], label: &str) {
 /// row for row — FREM covariate rows included — under Form A, B and C, through both
 /// non-supplied entry points, with the frozen-replay verifier on.
 ///
-/// Same seed ⇒ same η: both entry points draw η first from one seeded stream. Every
-/// row is compared bit for bit: the realised difference is exactly 0 on all 24 PK rows
-/// (the conversion runs the sink's own `apply_scaling` on the same readout), and the
-/// FREM rows are `θ + η` on both sides.
+/// Both sides run at one supplied, non-zero η (#947: the adaptive run draws η on its own
+/// id-keyed substream, so a drawn η is no longer shared with `simulate()`). `simulate()`'s
+/// parameter table must carry that η, and it must move every PK row by more than 1% off
+/// the η = 0 run, so parity shows the adaptive run read the same η. Every row is compared
+/// bit for bit: the realised difference is exactly 0 on all PK rows (the conversion runs
+/// the sink's own `apply_scaling` on the same readout), and the FREM rows are `θ + η` on
+/// both sides.
 ///
 /// Regression: drop `apply_frem_prediction_override` from
 /// `adaptive_rows_to_model_scale` → each FREM row is the readout (Form A row 0: 2.5545
 /// against `simulate()`'s 64.2325, measured), and the parity and the straddle fail.
+/// The supplied `[ETA_V, ETA_WT]` of the `simulate()` parity: both non-zero.
+const SUPPLIED: [f64; 2] = [0.3, 11.5];
+
 #[test]
 fn holding_controller_matches_simulate_on_frem_rows() {
     for (label, readout, cmts) in FORMS {
         let m = model(readout, false, cmts);
         let pop = population(cmts);
-        let reference = simulate_with_seed(&m, &pop, &m.default_params, 1, 7).expect("sim");
-        let want: Vec<f64> = reference.iter().map(|r| r.ipred).collect();
+        let sim_at = |eta: [f64; 2]| {
+            let e = SuppliedEtas::from_table(
+                vec!["1".to_string()],
+                vec!["ETA_V".to_string(), "ETA_WT".to_string()],
+                vec![eta.to_vec()],
+            )
+            .expect("valid table");
+            let o = SimulateOptions { seed: Some(7), ..Default::default() };
+            let out = simulate_at_etas_diag(&m, &pop, &m.default_params, &e, 1, &o).expect("sim");
+            assert_eq!(out.parameters.rows.len(), 1, "{label}: one simulated subject");
+            assert_eq!(out.parameters.rows[0].eta, eta.to_vec(), "{label}: simulate() η");
+            (e, out.results.iter().map(|r| r.ipred).collect::<Vec<f64>>())
+        };
+        let (e, want) = sim_at(SUPPLIED);
+        let (_, at_zero) = sim_at([0.0, 0.0]);
         assert_frem_rows_are_not_the_readout(&want, &format!("{label}: simulate()"));
+        for (j, (w, z)) in want.iter().zip(&at_zero).enumerate() {
+            if FREMTYPE[j] == 0 {
+                assert!((w - z).abs() > 0.01 * z.abs(), "{label}: PK row {j}: {w} vs η = 0 {z}");
+            }
+        }
 
+        let inputs = AdaptiveInputs::new(&m.default_params).with_etas(&e);
         let programmatic =
-            simulate_adaptive(&m, &pop, &m.default_params, 1, hold, &opts()).expect("adaptive");
-        let declarative =
-            simulate_adaptive_from_spec(&m, &pop, &m.default_params, 1, &spec_hold(), &spec_opts())
-                .expect("from spec");
-        for (entry, run) in
-            [("simulate_adaptive", &programmatic), ("simulate_adaptive_from_spec", &declarative)]
-        {
+            simulate_adaptive_with_inputs(&m, &pop, &inputs, 1, hold, &opts()).expect("adaptive");
+        let declarative = simulate_adaptive_from_spec_with_inputs(
+            &m,
+            &pop,
+            &inputs,
+            1,
+            &spec_hold(),
+            &spec_opts(),
+        )
+        .expect("from spec");
+        for (entry, run) in [
+            ("simulate_adaptive_with_inputs", &programmatic),
+            ("simulate_adaptive_from_spec_with_inputs", &declarative),
+        ] {
             let label = format!("{label}, {entry}");
             let got = ipreds(run);
             assert_eq!(got.len(), want.len(), "{label}: row count");

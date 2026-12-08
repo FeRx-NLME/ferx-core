@@ -47,8 +47,10 @@
   # Cmax within the current dosing interval (TAD < 24 h)
   CMAX_INTERVAL = max(IPRED, TAD < 24)
 
-  # Steady-state trough: minimum IPRED near dose time (TAD ≈ 0 after ADDL expansion)
-  # 1e-10 absorbs floating-point residuals when TAD is mathematically zero
+  # IPRED at the dose-time samples (TAD = 0). Catches a sample at a dose time only
+  # when the dose record comes first; a trough listed before its dose reads the
+  # time since the previous dose. For a trough per interval whatever the record
+  # order: min(IPRED, window=II, step=0.1)
   CMIN_TAU = min(IPRED, TAD < 1e-10)
 
   # Day-1 Cmax vs steady-state (day 14, tau = 24 h → TAFD window [312, 336))
@@ -65,4 +67,4 @@
   AUC_TAU = integral(IPRED, window=24, anchor=0, step=0.1)
 
 [output]
-  WT
+  CL V KA

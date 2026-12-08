@@ -7,11 +7,9 @@ use nalgebra::DMatrix;
 
 // ── BIC variants ────────────────────────────────────────────────────────────
 
-/// Pharmpy's `pheno` example (`tests/testdata/nonmem/pheno_real.mod`): 59
-/// subjects, 155 observations, three θ (all reaching an η-bearing parameter:
-/// `TVCL = THETA(1)*WGT`, `TVV = THETA(2)*WGT*(1+THETA(3))`), two diagonal Ω,
-/// one σ. OFV from `pheno_real.ext`; the four BIC values are the
-/// `calculate_bic` docstring's own outputs on that fit.
+/// A 59-subject, 155-observation fit: three θ, all reaching an η-bearing
+/// parameter, two diagonal Ω, one σ. The same tally is anchored against an
+/// external BIC oracle in `crates/ferx-search/tests/bic_pharmpy_anchor.rs`.
 fn pheno_like() -> FitResult {
     let mut r = minimal_fit_result();
     r.ofv = 586.27605628188053;
@@ -29,30 +27,6 @@ fn pheno_like() -> FitResult {
         sigma_random: false,
     };
     r
-}
-
-#[test]
-fn bic_variants_match_pharmpy_calculate_bic_on_pheno() {
-    let r = pheno_like();
-    let pharmpy = [
-        (BicType::Mixed, 611.7071686216575),
-        (BicType::Fixed, 616.5366069867251),
-        (BicType::Random, 610.741280948644),
-        (BicType::Iiv, 594.4311311730211),
-    ];
-    // All four sit a constant 3.3e-9 above `OFV + penalty` on the `.ext` OFV —
-    // Pharmpy reads its OFV from a differently-rounded source — so the
-    // penalties are anchored through the *differences* between variants,
-    // which cancel that offset, and the absolute values to 1e-8.
-    for (kind, want) in pharmpy {
-        let got = bic(&r, kind);
-        assert!((got - want).abs() < 1e-8, "{kind:?}: {got} vs {want}");
-    }
-    let offset = bic(&r, BicType::Fixed) - 616.5366069867251;
-    for (kind, want) in pharmpy {
-        let got = bic(&r, kind) - offset;
-        assert!((got - want).abs() < 1e-12, "{kind:?}: {got} vs {want}");
-    }
 }
 
 #[test]

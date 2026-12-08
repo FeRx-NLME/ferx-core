@@ -1554,7 +1554,8 @@ fn rtte_convergence_fixed_matches_mle() {
 /// omega^2 ≈ 0.1645, OFV ≈ 1748.49 (see `tests/reference/rtte_exponential/expected.md`).
 /// FOCEI is deterministic, so the bands are tight. The frailty omega^2 is well-identified
 /// here because the data is event-rich; the Karlsson Laplace bias is a low-event-rate
-/// effect, so FOCEI, SAEM, NONMEM and the GLMM all coincide on this design.
+/// effect, so FOCEI, NONMEM and the GLMM coincide on this design. SAEM does not pin to
+/// them: its omega^2 scatters by about ±0.04 across seeds with a low mean (#3306).
 #[test]
 fn rtte_convergence_mixed_matches_nonmem() {
     let model = parse_model_string(RTTE_FIT_MIXED).expect("mixed RTTE model must parse");
@@ -1578,6 +1579,56 @@ fn rtte_convergence_mixed_matches_nonmem() {
         "omega^2 {omega2:.5} off the NONMEM/GLMM value ~0.1645"
     );
     assert!((r.ofv - 1748.493).abs() < 0.2, "OFV {:.4} must match NONMEM LAPLACE 1748.493", r.ofv);
+}
+
+/// Mean and standard error of the SAEM frailty ω² over `seeds` on the committed RTTE
+/// dataset, at the reference run's 400 + 200 iterations.
+fn rtte_saem_seed_mean_omega(seeds: std::ops::RangeInclusive<u64>, px: bool) -> (f64, f64) {
+    let model = parse_model_string(RTTE_FIT_MIXED).expect("mixed RTTE model must parse");
+    let (pop, _cov) = read_population_for(&model, &None, RTTE_REF_CSV, None, None, None, &[])
+        .expect("reference CSV reads");
+    let w: Vec<f64> = seeds
+        .map(|seed| {
+            let opts = FitOptions {
+                method: ferx_core::types::EstimationMethod::Saem,
+                saem_n_exploration: 400,
+                saem_n_convergence: 200,
+                saem_seed: Some(seed),
+                saem_px: px,
+                run_covariance_step: false,
+                verbose: false,
+                ..FitOptions::default()
+            };
+            let r = fit(&model, &pop, &model.default_params, &opts).expect("SAEM fit");
+            let omega2 = r.omega[(0, 0)];
+            assert!(omega2.is_finite() && omega2 > 0.0 && omega2 < 10.0, "seed {seed}: {omega2}");
+            omega2
+        })
+        .collect();
+    let n = w.len() as f64;
+    let mean = w.iter().sum::<f64>() / n;
+    let sd = (w.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+    (mean, sd / n.sqrt())
+}
+
+/// PX-SAEM (#3495) brings the 20-seed mean SAEM ω² on the frailty anchor to the exact
+/// GLMM MLE (0.16455, `expected.md`) within one seed SE, where plain SAEM sits ~2.5 SE
+/// low because ω² is still climbing when exploration ends. Measured on macOS arm64:
+/// `saem_px` seeds 1–20 0.1677 (SE 0.0033), seeds 21–40 0.1654 (SE 0.0027); plain SAEM
+/// 0.1521 (SE 0.0050). The plain run is asserted to sit outside the band, so the test
+/// cannot pass on a band that would accept the defect.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn rtte_saem_px_seed_mean_omega_matches_glmm_mle() {
+    const MLE: f64 = 0.16455;
+    let (mean, se) = rtte_saem_seed_mean_omega(1..=20, true);
+    let (plain, plain_se) = rtte_saem_seed_mean_omega(1..=20, false);
+    eprintln!("[rtte saem_px] seeds 1-20 omega^2 mean {mean:.5} SE {se:.5}; plain {plain:.5} SE {plain_se:.5}");
+    assert!((mean - MLE).abs() < se, "saem_px mean {mean:.5} ± {se:.5} off the MLE {MLE}");
+    assert!(
+        (plain - MLE).abs() > plain_se,
+        "plain SAEM {plain:.5} ± {plain_se:.5} reached the MLE"
+    );
 }
 
 // ── RTTE clock-reset (gap time) — tests/reference/rtte_weibull_reset ───────────
