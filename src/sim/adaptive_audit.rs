@@ -20,6 +20,9 @@
 //! It runs in-process, because the dose plan and the rule behind a hold or stop are in
 //! no output. A closure controller has no rules, so it is not audited.
 
+#[allow(unused_imports)]
+use ferx_model::internal::*;
+
 use crate::ode::predictions::adaptive_point_is_due;
 use crate::sim::adaptive::{
     percent_step, AdaptiveAction, AdaptiveDosingSpec, AdaptiveRoute, DecisionLogEntry,
@@ -138,11 +141,15 @@ impl DecisionAudit<'_> {
                                 doses = issued(&spec.route, dose);
                             }
                             AdaptiveAction::Maintain => doses = issued(&spec.route, dose),
+                            // Non-exhaustive across the ferx-model boundary (#3041), like the
+                            // controller's own match: a new variant must be replayed here too.
+                            _ => unreachable!("an `AdaptiveAction` this audit does not replay"),
                         }
                         if let (Some(step), Some(ladder)) = (rule.interval, &spec.intervals) {
                             let to = match step {
                                 IntervalStep::Lengthen => (rung + 1).min(ladder.len() - 1),
                                 IntervalStep::Shorten => rung.saturating_sub(1),
+                                _ => unreachable!("an `IntervalStep` this audit does not replay"),
                             };
                             if to != rung {
                                 rung = to;

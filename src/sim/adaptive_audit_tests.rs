@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::sim::adaptive::{AdaptiveRule, Comparison, ObserveMode, ObservedSignal};
+use ferx_model::internal::AdaptiveDosingSpecInternal;
 
 /// `when signal < 10 : increase 25%` (confirm 1), start 100 within `[0, 1000]`, on
 /// `route`.
@@ -62,22 +63,68 @@ fn entry(k: usize, signal: f64, outcome: DecisionOutcome) -> DecisionLogEntry {
     }
 }
 
+/// A real ledger row: `DoseLedgerEntry` is `#[non_exhaustive]` across the ferx-model
+/// boundary (#3041), so this module cannot write one as a literal. It takes the first row
+/// of a one-subject run, once, and `row` overwrites every field the audit reads.
+fn template_row() -> DoseLedgerEntry {
+    static ROW: std::sync::OnceLock<DoseLedgerEntry> = std::sync::OnceLock::new();
+    ROW.get_or_init(|| {
+        let p = crate::parser::model_parser::parse_full_model(
+            "[parameters]
+  theta TVCL(5.0, 0.1, 50.0)
+  theta TVV(50.0, 1.0, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma ADD ~ 1
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+[structural_model]
+  ode(states=[CENT])
+[odes]
+  d/dt(CENT) = -(CL / V) * CENT
+[scaling]
+  y = CENT / V
+[error_model]
+  DV ~ additive(ADD)
+[adaptive_dosing]
+  observe = SIG
+  at = [0]
+  start_dose = 100
+  route = bolus(cmt=1)
+  dose_bounds = [0, 1000]
+  when signal < 10 : increase 25%
+",
+        )
+        .expect("model parses");
+        let mut f = tempfile::NamedTempFile::new().expect("temp file");
+        std::io::Write::write_all(&mut f, b"ID,TIME,DV,AMT,EVID,CMT,MDV,SIG\n1,0,0,0,0,1,0,5\n")
+            .expect("write csv");
+        let population = crate::read_nonmem_csv(f.path(), None, None).expect("data reads");
+        let spec = p.adaptive_dosing.as_ref().expect("block present");
+        let opts = crate::AdaptiveSimulateOptions { seed: Some(1), ..Default::default() };
+        let r = crate::simulate_adaptive_from_spec(
+            &p.model,
+            &population,
+            &p.model.default_params,
+            1,
+            spec,
+            &opts,
+        )
+        .expect("the template run");
+        r.ledger[0].clone()
+    })
+    .clone()
+}
+
 fn row(dose_idx: usize, k: usize, amt: f64, rate: f64) -> DoseLedgerEntry {
-    DoseLedgerEntry {
-        subject: "1".to_string(),
-        draw: 0,
-        sim: 0,
-        rep: 0,
-        dose_idx,
-        time: 24.0 * k as f64,
-        amt,
-        cmt: 1,
-        rate,
-        decision_idx: k,
-        rule_fired: String::new(),
-        observed_signals: Vec::new(),
-        f_applied: 1.0,
-    }
+    let mut r = template_row();
+    r.dose_idx = dose_idx;
+    r.time = 24.0 * k as f64;
+    r.amt = amt;
+    r.cmt = 1;
+    r.rate = rate;
+    r.decision_idx = k;
+    r
 }
 
 const DOSED: DecisionOutcome = DecisionOutcome::Dosed { n: 1 };
