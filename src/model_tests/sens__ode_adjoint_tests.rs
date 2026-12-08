@@ -555,7 +555,8 @@ fn a_live_exponent_at_a_zero_base_stays_in_adjoint_scope() {
     // Linux x86_64: gradient vs `fd_oracle` 1.2e-8 and 8.0e-9, covariance Hessian vs
     // `hessian_gaps` 3.3e-10 and 1.1e-10; the bounds are 40x and 30x over those. The Hessian is
     // the second-order pass through the `tangent` arm and the exponent's `ln 0` (#3173), the
-    // cell that runs per PR (at 0.8); the gradient (#3151) is `powf_base_slope`'s (#3320).
+    // cell that runs per PR (at 0.8); the gradient (#3151, `slow-tests` only) is
+    // `powf_base_slope`'s (#3320).
     let model_at = |start: &str| {
         with_tol(parse_model_string(&hill.replace("START", start)).unwrap(), 1e-12, 1e-14)
     };
