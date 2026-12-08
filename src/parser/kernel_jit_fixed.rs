@@ -337,7 +337,7 @@ fn record_sub(
     let y = f(&vars);
     let (region, guard, marks) = rec(|r| {
         r.sub_depth -= 1;
-        let region = r.code.split_off(start_code);
+        let region = r.cut(start_code);
         let g = r.guard.take();
         r.guard = outer_guard;
         r.guarded = outer_guarded;

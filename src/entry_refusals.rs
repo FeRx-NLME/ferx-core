@@ -84,11 +84,19 @@ pub(crate) fn level_mixed_with_iov_rule(first_level: &str) -> EngineError {
     )
 }
 
-/// `E_CTMM_UNSUPPORTED`: a `[markov_model]` endpoint reached `predict*` / `simulate*`,
+/// `E_CTMM_UNSUPPORTED`: a `[markov_model]` CTMM endpoint reached `predict*` / `simulate*`,
 /// which have no state-occupancy path yet (#759, #820).
 #[cfg(feature = "markov")]
 pub(crate) fn ctmm_unsupported(message: impl Into<String>) -> EngineError {
     coded("E_CTMM_UNSUPPORTED", Some("markov_model"), message.into())
+}
+
+/// `E_DTMM_UNSUPPORTED`: a `[markov_model] type = dtmm` endpoint reached an entry point with
+/// no DTMM path (#3319): `predict()` with no continuous observation, a `[simulation]` design,
+/// or `simulate*` on a model with IOV.
+#[cfg(feature = "markov")]
+pub(crate) fn dtmm_unsupported(message: impl Into<String>) -> EngineError {
+    coded("E_DTMM_UNSUPPORTED", Some("markov_model"), message.into())
 }
 
 /// `E_VPC_TTE_INPUT`: an input `vpc_tte`, `vpc_rtte`, `vpc_kmmc` or `vpc_cif` would draw
@@ -201,13 +209,40 @@ pub(crate) fn adaptive_options(message: impl Into<String>) -> EngineError {
     coded("E_ADAPTIVE_OPTIONS", None, message.into())
 }
 
-/// `E_SUPPLIED_ETAS`: per-subject η handed to an adaptive run that cannot be used as
-/// given (#1594): a table whose IDs and rows differ in count, a row that is not one
-/// finite value per named η, a repeated ID, η names that are not the model's in the
-/// model's order, a `[mixture]` model, or a simulated subject with no supplied η under
-/// `UnmatchedSubjects::Refuse`.
+/// `E_SUPPLIED_ETAS`: per-subject η (and κ) handed to an adaptive run,
+/// `predict_survival_at_etas_diag` or `simulate_at_etas_diag` that cannot be used as given
+/// (#1594, #1885, #3424): a table whose IDs and rows differ in count, a row that is not one
+/// finite value per named η (or κ), a repeated ID (or ID and occasion), η or κ names that
+/// are not the model's in the model's order, a `[mixture]` model, a subject with no
+/// supplied η (an adaptive run only under `UnmatchedSubjects::Refuse`), and, for
+/// `simulate_at_etas_diag`, `match_method`, a fit's κ̂ without labels or under another
+/// occasion rule, supplied κ on nested levels, or a subject without κ.
 pub(crate) fn supplied_etas(message: impl Into<String>) -> EngineError {
     coded("E_SUPPLIED_ETAS", None, message.into())
+}
+
+/// `E_DUPLICATE_SUBJECT_ID`: a population in which one subject id names two subjects
+/// ([`Population::repeated_id`](crate::types::Population::repeated_id)), refused where the
+/// run uses the id string as a key (#3469): an adaptive run (its assay noise, κ and
+/// mixture class are drawn per id), `simulate*` on a `[mixture]` model (the class is drawn
+/// per id), and supplied η (matched to subjects by id). `why` is the entry's sentence on
+/// what it keys by id. `fit()` and `simulate*` on any other model key nothing on the id,
+/// so they accept such a population.
+pub(crate) fn repeated_subject_id(
+    population: &crate::types::Population, why: &str,
+) -> Result<(), EngineError> {
+    match population.repeated_id() {
+        None => Ok(()),
+        Some((id, first, second)) => Err(coded(
+            "E_DUPLICATE_SUBJECT_ID",
+            None,
+            format!(
+                "subject id {id} is used by subjects {first} and {second} of the population \
+                 (the data reader starts a new subject wherever ID changes). {why} Give each \
+                 subject a unique ID."
+            ),
+        )),
+    }
 }
 
 /// `E_ADAPTIVE_CONTROLLER_ACTION`: a controller returned an action the driver refuses —

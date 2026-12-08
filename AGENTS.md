@@ -127,7 +127,7 @@ A test that calls `fit()` and expects an immediate `Err` needs no gate.
 
 **Every new feature that produces numerical results requires a comparison with NONMEM output** (estimates, OFV, residuals, diagnostics), in the feature's docs page or the PR description. A control stream committed under `nonmem_anchor/` gets a row in `nonmem_anchor/README.md`'s catalogue table in the same PR (`tests/nonmem_anchor_index.rs` enforces it, #1024). Exceptions, only when there is genuinely no NONMEM spelling of the quantity (not when the construction is merely hard):
 
-- *Adaptive / feedback dosing (#391):* NONMEM has no feedback dosing. Use a degenerate oracle (a controller re-emitting a fixed regimen equals `simulate()` bit-for-bit), the frozen-schedule replay verifier, and reproduction of a published **mrgsolve** dynamic-dosing example.
+- *Adaptive / feedback dosing (#391):* NONMEM has no feedback dosing. Use a degenerate oracle (at supplied η, a controller re-emitting a fixed regimen equals `simulate()` bit-for-bit; the adaptive η stream is keyed by subject id, #947), the frozen-schedule replay verifier, and reproduction of a published **mrgsolve** dynamic-dosing example.
 - *Survival terms with no NONMEM/survreg estimator* (e.g. recurrent left truncation under gap-time RTTE, #740): use exact hand-computed closed forms and reduction to an already-anchored term. On the simulate side, `entry = 0` must be bit-identical to the non-truncated draw, and a simulated left-truncated stream must refit under the convention it was drawn from.
 - *Hazard times at or before a subject's first record* (#1223): use exact hand-computed values, agreement across every production caller (asserted per caller), and a differential pair straddling the boundary. Callers routed to the same engine are not independent geometries; the PR says which is which. A merely awkward anchor is still required (`ss_chz_r5_drug_lag`, #1220).
 
@@ -159,7 +159,7 @@ Never commit another tool's text: its listings, logs or documentation (#3182). N
 
 - **Fixtures:** commit our own inputs (control stream, config, data) and the extracted numbers, with the tool version and the command to regenerate them. No NONMEM listings (`.lst`) or PsN logs: they carry license-holder details and the tool's own text. `tools/nonmem-extract.py run.lst` writes the numbers of a listing to `run.nm.json`. Numeric tables (`.ext`, `.phi`, `.tab`, `.cov`) are fine. `tools/preflight.sh patterns` fails on a committed listing.
 - **Comments and docs:** cite a paper or name the tool; do not quote or closely paraphrase its manual or source. Say "compatible with", not "verbatim", and only after checking against a named version.
-- **Source:** do not read PsN (GPL) source to write code here. Pharmpy (LGPL) source may inform model search only (`crates/ferx-search`, to be relicensed LGPL under #3181). Record the source used in the PR.
+- **Source:** do not read PsN (GPL) or pyDarwin (GPL) source to write code here; pyDarwin's published documentation, default numbers and option names are fine. Pharmpy (LGPL) source may inform model search only (`crates/ferx-search`, LGPL since #3181). Record the source used in the PR.
 - **Data:** record the source and license beside every third-party dataset.
 
 ## Documentation

@@ -63,8 +63,8 @@ fn build_neural_network_infos(model: &CompiledModel) -> Vec<NeuralNetworkInfo> {
 ///
 /// Each subject is classified on the engine that serves it at the fitted `(θ, η̂)`
 /// ([`pk::effective_model_for_eval`], the same call `compute_predictions_with_states`
-/// makes). A closed-form transit/IG subject rerouted to its ODE twin has no states in the
-/// closed form's layout and gets `W_DERIVED_CMT_TWIN_ANALYTICAL` instead (#1580). IOV
+/// makes). A closed-form transit/IG subject rerouted to its ODE twin gets the twin's exact
+/// states mapped into the closed form's layout (#3179), so it warns about nothing. IOV
 /// subjects (non-empty κ) are skipped: their states are empty for a different reason,
 /// `W_DERIVED_CMT_IOV_UNSUPPORTED`.
 ///
@@ -74,7 +74,7 @@ fn build_neural_network_infos(model: &CompiledModel) -> Vec<NeuralNetworkInfo> {
 /// | analytical | either or both | empty → NaN | `_TV_ANALYTICAL` |
 /// | ODE | neither (a reset, or an `[odes]` RHS reading time, keeps one snapshot) | exact | — |
 /// | ODE | either or both | disposition frozen at the first observation | `_TV_ODE` |
-/// | ODE twin of a closed-form transit/IG | any | empty → NaN | `_TWIN_ANALYTICAL` |
+/// | ODE twin of a closed-form transit/IG | any | the twin's, exact, mapped | — |
 ///
 /// The analytical row's `TIME` column asks [`pk::model_uses_time_anywhere`], the
 /// predicate its state routing asks; the ODE row's asks
@@ -88,7 +88,6 @@ pub(crate) fn derived_cmt_time_varying_warnings(
     // (any subject with a TV covariate, any subject on a TIME-reading model), per engine.
     let mut analytical = (false, false);
     let mut ode = (false, false);
-    let mut twin = false;
     for (i, subject) in population.subjects.iter().enumerate() {
         if kappas.get(i).is_some_and(|k| !k.is_empty()) {
             continue;
@@ -96,7 +95,6 @@ pub(crate) fn derived_cmt_time_varying_warnings(
         let eta = eta_hats.get(i).map_or(&[][..], |e| e.as_slice());
         let m = pk::effective_model_for_eval(model, subject, theta, eta);
         if model.ode_spec.is_none() && m.ode_spec.is_some() {
-            twin = true;
             continue;
         }
         let (slot, tv_cov, time) = if m.ode_spec.is_some() {
@@ -138,27 +136,7 @@ pub(crate) fn derived_cmt_time_varying_warnings(
             cause(ode)
         ));
     }
-    if twin {
-        out.push(
-            "W_DERIVED_CMT_TWIN_ANALYTICAL: closed-form transit/IG model with subjects its \
-             ODE equivalent serves (for example a steady-state or infusion dose, a \
-             TIME-reading parameter, or the flip-flop regime) — compartment states are \
-             not available for those subjects; [derived] expressions that reference \
-             compartments[i] evaluate to NaN for them."
-                .to_string(),
-        );
-    }
     out
-}
-
-/// `W_NPDE_TTE_SKIPPED`: why a fit with `npde_nsim > 0` left its time-to-event rows
-/// without a score (#1889), quoting the reason `compute_tte_npde` or the simulator gave.
-#[cfg(feature = "survival")]
-fn tte_npde_skipped_warning(why: &EngineError) -> String {
-    format!(
-        "W_NPDE_TTE_SKIPPED: the time-to-event records were not scored, so the NPDE / NPD \
-         cells of their rows are blank. Every other row is scored as usual. Reason: {why}"
-    )
 }
 
 #[cfg(test)]
@@ -215,12 +193,13 @@ pub fn fit_from_files(
     // The settings the data are read with, recorded on the fit (#1685): the model
     // file's `[data]` renames, `[covariates]` and `[data_selection]`, with the
     // caller's selection clauses merged in. The file's `[fit_options]` are ignored
-    // here by design — its `iov_column` included, so none is read — but its
-    // `[data_selection]` is not.
+    // here by design, its `iov_column` included: the occasion column read is the
+    // caller's `opts.iov_column` (#832), or none. Its `[data_selection]` is not
+    // ignored.
     let mut reader_settings = ReaderSettings::from_parsed(&parsed).with_call_selection(&opts);
     reader_settings.fallback_columns =
         covariate_columns.map(|c| c.iter().map(|s| s.to_string()).collect::<Vec<String>>());
-    reader_settings.iov_column = None;
+    reader_settings.iov_column = opts.iov_column.clone();
     // The options handed to `fit()` have to carry the merged clauses too, or
     // `CmtConsumer::DataSelectionFilter` is asked about an empty list and withholds
     // `W_CMT_DEFAULTED` on a fit that really was filtered on a compartment the reader
@@ -978,6 +957,11 @@ pub fn fit(
 /// without kappa, the rule overriding `iov_column` (`had_column`), and DV ≤ 0
 /// under LTBS. The single-occasion refusal and the occasion-count warning stay
 /// in `fit()`.
+///
+/// The pruned population decides each subject's route (engine, predictions,
+/// compartment states). `[derived]` and `[output]` read covariate values from the
+/// population handed in here, before the prune (`fit_inner`'s `values`), so the
+/// prune never changes an output value (#3456).
 pub(crate) fn fitted_population<'a>(
     model: &CompiledModel, rule: &IovOccasionRule, had_column: bool,
     population: std::borrow::Cow<'a, Population>, warnings: &mut Vec<String>,
@@ -1127,11 +1111,11 @@ fn fit_unstamped(
     // before any prediction reaches the superposition dispatch's `unreachable!` arms.
     // `E_TRANSIT_UNSUPPORTED` / `E_IG_UNSUPPORTED`, as `ferx check` and `predict` (#1772).
     first_error(&check_absorption_closed_form_support_diags(model, population))?;
-    // Reject a twin-less transit closed form that starts in the flip-flop regime (#776):
+    // Reject a twin-less IG closed form that starts in the flip-flop regime (#776):
     // it returns an identically-zero profile that silently degenerates the objective and,
     // unlike a twin-carrying model, has no ODE twin to reroute to. Parameter-dependent, so
     // evaluated at η = 0 typical values here rather than in `check_absorption_closed_form_support`.
-    // `E_TRANSIT_FLIP_FLOP` / `E_IG_FLIP_FLOP` (#1772).
+    // `E_IG_FLIP_FLOP` (#1772; transit has no flip-flop regime, #3258).
     first_error(&check_absorption_flip_flop_no_twin_diags(model, population, &init_params.theta))?;
     // Reject a depot-referencing analytic Form C readout on reset subjects (#650):
     // the depot amount can't be superposed across an EVID=3/4 reset, so predicting
@@ -1254,13 +1238,13 @@ fn fit_unstamped(
             penalized: nn_reg.is_active(),
         };
         let run = || {
-            fit_inner(model, scored_ref, pop_ref, init_params, options).map(|result| {
+            fit_inner(model, scored_ref, pop_ref, population, init_params, options).map(|result| {
                 let probe = super::lower_optimum_probe::lower_optimum_warning(
                     &result,
                     init_params,
                     options,
                     &ranking,
-                    |start, opts| fit_inner(model, scored_ref, pop_ref, start, opts),
+                    |start, opts| fit_inner(model, scored_ref, pop_ref, population, start, opts),
                 );
                 (result, probe)
             })
@@ -1317,7 +1301,7 @@ fn fit_unstamped(
                 opts_k_storage = per_start_options(options, k);
                 &opts_k_storage
             };
-            (k, fit_inner(model, scored_ref, pop_ref, &init_k, opts_ref))
+            (k, fit_inner(model, scored_ref, pop_ref, population, &init_k, opts_ref))
         })
     };
 
@@ -1695,11 +1679,37 @@ fn saem_reported_objective(
     }
 }
 
+/// The occasion label of each κ̂ in `kappas` (#3424), parallel to it: each fitted
+/// subject's `iov_occasion_groups` labels, the order every estimator sizes its κ̂ by. A
+/// subject with no κ̂ (its inner solve failed) gets none; a model without κ gives no labels.
+fn kappa_occasion_labels(
+    model: &CompiledModel, population: &Population, kappas: &[Vec<DVector<f64>>],
+) -> Vec<Vec<u32>> {
+    if model.n_kappa == 0 {
+        return Vec::new();
+    }
+    population
+        .subjects
+        .iter()
+        .zip(kappas)
+        .map(|(s, k)| {
+            if k.is_empty() {
+                return Vec::new();
+            }
+            let labels = crate::stats::likelihood::iov_group_labels(s);
+            debug_assert_eq!(labels.len(), k.len(), "κ̂ are sized by iov_occasion_groups");
+            labels
+        })
+        .collect()
+}
+
 /// One fit of `population`, the records the estimators score (`scored_population`, #2778).
 /// `all_records` is the same population with every record, for the data warnings and the
-/// `[derived]` outputs, whose grids run past the last observation.
+/// `[derived]` outputs, whose grids run past the last observation. `values` is
+/// `all_records` before `fitted_population` pruned it: the covariate values the
+/// `[derived]` and `[output]` columns read (#3456).
 fn fit_inner(
-    model: &CompiledModel, population: &Population, all_records: &Population,
+    model: &CompiledModel, population: &Population, all_records: &Population, values: &Population,
     init_params: &ModelParameters, options: &FitOptions,
 ) -> Result<FitResult, EngineError> {
     // `SS=1` doses into a `zero_order()` compartment are lowered to the infusions they are
@@ -3012,6 +3022,7 @@ fn fit_inner(
         compute_extra_output_columns(
             model,
             all_records,
+            values,
             &result.params.theta,
             &result.kappas,
             &mut subjects,
@@ -3056,28 +3067,24 @@ fn fit_inner(
     // before the score existed.
     #[cfg(feature = "survival")]
     if options.npde_nsim > 0 && !model.tte_cmts().is_empty() {
-        match crate::stats::npde::compute_tte_npde(
+        let (scores, npde_warnings) = crate::stats::npde::compute_tte_npde_for_fit(
             model,
             population,
             &result.params,
             options.npde_nsim,
             options.npde_seed,
             None,
-        ) {
-            Ok((per_subj, npde_warnings)) => {
-                // One score per record, in `tte_rows` order; a subject with no TTE
-                // record has neither. Zipped by subject, never flattened.
-                for (sr, scores) in subjects.iter_mut().zip(per_subj) {
-                    for (row, score) in sr.tte_rows.iter_mut().zip(scores) {
-                        row.npde = score.npde;
-                    }
+        );
+        if let Some(per_subj) = scores {
+            // One score per record, in `tte_rows` order; a subject with no TTE record
+            // has neither. Zipped by subject, never flattened.
+            for (sr, scores) in subjects.iter_mut().zip(per_subj) {
+                for (row, score) in sr.tte_rows.iter_mut().zip(scores) {
+                    row.npde = score.npde;
                 }
-                // A failed event-time solve among the reference draws is worth a line;
-                // a replicate that simply never has an event is not.
-                result.warnings.extend(crate::stats::npde::fit_time_warnings(npde_warnings));
             }
-            Err(why) => result.warnings.push(tte_npde_skipped_warning(&why)),
         }
+        result.warnings.extend(npde_warnings);
     }
 
     let n_obs = population.n_scored_records();
@@ -3118,7 +3125,7 @@ fn fit_inner(
     // A non-finite value (a VI fit with no objective, a record-free BIC) is `None` too: one
     // way to say "no information criterion", and a `.fitrx` round trip that is lossless.
     let aic = ic_ofv.map(|o| o + 2.0 * n_params as f64).filter(|v| v.is_finite());
-    // BIC = OFV + k·ln(n), n every scored record (Gaussian and non-Gaussian), so an
+    // BIC = ofv_data + k·ln(n), n every scored record (Gaussian and non-Gaussian), so an
     // endpoint-only fit's BIC is finite.
     let bic = ic_ofv
         .filter(|_| n_obs > 0)
@@ -3149,6 +3156,9 @@ fn fit_inner(
     // `rebuild_warnings_structured` prefers these over re-classifying the string.
     let mut native_warnings: Vec<WarningEntry> = Vec::new();
 
+    // A `[derived]` IPRED/PRED read on a dense model grid (#3423) for a subject whose
+    // prediction engine has no readouts: NaN, said once.
+    warnings.extend(crate::pk::readouts::dense_unsupported_warning(model, &all_records.subjects));
     // Warn when [derived] expressions that reference compartments[i] will
     // silently evaluate to NaN due to unsupported model/subject configurations.
     // Gate on `uses_compartments` so that a `[derived]` block with only IPRED/DV
@@ -3864,6 +3874,7 @@ fn fit_inner(
         shrinkage_kappa,
         shrinkage_kappa_by_occ,
         ebe_kappas: result.kappas.clone(),
+        ebe_kappa_occasions: kappa_occasion_labels(model, population, &result.kappas),
         kappa_levels: nested_kappa.as_ref().map_or_else(Vec::new, |f| f.kappa_levels.clone()),
         ebe_kappas_by_level: nested_kappa.map_or_else(Vec::new, |f| f.by_level),
         saem_mu_ref_m_step_evals_saved: result.saem_mu_ref_m_step_evals_saved,
@@ -3917,6 +3928,9 @@ fn fit_inner(
         sigma_log_scale: model
             .error_spec
             .sigma_log_scale(result.params.sigma.values.len(), model.log_transform),
+        sigma_magnitude: (0..result.params.sigma.values.len())
+            .map(|k| model.ruv_magnitude.as_ref().is_some_and(|m| m.scales_slot(k)))
+            .collect(),
         cov_eigenvalues,
         cov_condition_number,
         bic_inputs,

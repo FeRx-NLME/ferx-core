@@ -1529,7 +1529,8 @@ fn seed_inits_carries_estimates_over_by_name_not_position() {
 /// optimum (19.85 OFV off on `examples/two_cpt_oral_covmodel.ferx` with its clauses
 /// stripped). Now each fitted coefficient is written into its relation as `NAME(estimate)`,
 /// keeping the default bounds, or with the bounds its clause states; a categorical relation
-/// gets one part per level, in the form's order. A `FIX` relation, one whose θ `[parameters]`
+/// gets one part per level, each naming its level (#3228), and a `level = v` the clause
+/// already carries is replaced, not repeated. A `FIX` relation, one whose θ `[parameters]`
 /// declares, one with a non-finite estimate and one of another form are left alone.
 /// Re-parsed, every coefficient starts at its exact estimate (`1/29`, which 15 digits would
 /// round past a default bound of that value) with the bounds it had. On a stated bound it
@@ -1537,6 +1538,7 @@ fn seed_inits_carries_estimates_over_by_name_not_position() {
 /// full-precision bound survives.
 #[test]
 fn seed_inits_writes_covariate_model_coefficients_2864() {
+    // A name ending in a digit is a categorical θ of that level, as the fit reports it.
     let rel = |p: &str, cov: &str, form: &str, names: &[(&str, f64)], fixed: bool| {
         crate::types::CovariateRelationEstimate {
             parameter: p.into(),
@@ -1552,7 +1554,11 @@ fn seed_inits_writes_covariate_model_coefficients_2864() {
                     estimate: *v,
                     se: None,
                     fixed,
-                    level: None,
+                    level: (form == "categorical").then(|| match *n {
+                        "A" | "C" => 1.0,
+                        "B" | "D" => 2.0,
+                        n => n[n.len() - 1..].parse().unwrap(),
+                    }),
                 })
                 .collect(),
         }
@@ -1579,7 +1585,7 @@ fn seed_inits_writes_covariate_model_coefficients_2864() {
         "{}\n[covariate_model]\n  CL ~ WT power(center = 70)\n  \
          V ~ WT power(center = 70) => THETA_V_WT(0.5, 0.01, 5.0)\n  {}\n  \
          CL ~ SEX categorical(ref = 0)\n  {}\n  \
-         KA ~ SEX categorical(ref = 0) => A(1.0, 0.01, 10.0), B(0.0, -0.02, 0.034482758620689655)\n  \
+         KA ~ SEX categorical(ref = 0) => A(1.0, 0.01, 10.0, level = 1), B(0.0, -0.02, 0.034482758620689655)\n  \
          V ~ SEX categorical(ref = 0) => C(6.0, 5.0, 10.0), D(0.1, -1.0, 5.0)\n",
         BASE.replace(
             "  WT continuous",
@@ -1597,13 +1603,14 @@ fn seed_inits_writes_covariate_model_coefficients_2864() {
             "CL ~ WT power(center = 70) => THETA_CL_WT(0.034482758620689655)",
             "V ~ WT power(center = 70) => THETA_V_WT(0.91, 0.01, 5.0)",
             untouched[0],
-            "CL ~ SEX categorical(ref = 0) => THETA_CL_SEX_1(0.1), THETA_CL_SEX_2(0.2)",
+            "CL ~ SEX categorical(ref = 0) => THETA_CL_SEX_1(0.1, level = 1), \
+             THETA_CL_SEX_2(0.2, level = 2)",
             untouched[1],
             untouched[2],
             untouched[3],
-            "KA ~ SEX categorical(ref = 0) => A(10.0, 0.01, 10.0), \
-             B(0.034482758620689655, -0.02, 0.034482758620689655)",
-            "V ~ SEX categorical(ref = 0) => C(5.0, 5.0, 10.0), D(0.3, -1.0, 5.0)",
+            "KA ~ SEX categorical(ref = 0) => A(10.0, 0.01, 10.0, level = 1), \
+             B(0.034482758620689655, -0.02, 0.034482758620689655, level = 2)",
+            "V ~ SEX categorical(ref = 0) => C(5.0, 5.0, 10.0, level = 1), D(0.3, -1.0, 5.0, level = 2)",
         ]
     );
     let m = crate::parser::model_parser::parse_full_model(&text.render()).unwrap().model;
@@ -1616,6 +1623,9 @@ fn seed_inits_writes_covariate_model_coefficients_2864() {
     assert_eq!(at("THETA_V_WT"), (0.91, 0.01, 5.0));
     assert_eq!(at("THETA_CL_SEX_2"), (0.2, -1.0, 5.0));
     assert_eq!(at("B"), (1.0 / 29.0, -0.02, 1.0 / 29.0));
+    let ka_sex = &m.covariate_model.as_ref().unwrap().relations[7];
+    let levels: Vec<_> = ka_sex.thetas.iter().map(|t| (t.name.as_str(), t.level)).collect();
+    assert_eq!(levels, [("A", Some(1.0)), ("B", Some(2.0))]);
 }
 
 #[test]

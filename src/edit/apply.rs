@@ -1513,24 +1513,34 @@ fn seed_inits(text: &mut ModelText, fit: &FitResult) -> Result<(), String> {
         if !form.is_some_and(|f| f.split('(').next().unwrap().eq_ignore_ascii_case(&rel.form)) {
             continue;
         }
-        let stated: HashMap<String, String> =
+        // Each part's numbers; a `level = v` it already carries is rewritten from the fit.
+        let stated: HashMap<String, Vec<String>> =
             crate::parser::model_parser::split_top_level_args(clause)
                 .iter()
                 .filter_map(|p| p.trim().strip_suffix(')')?.split_once('('))
-                .map(|(n, a)| (n.trim().to_string(), a.to_string()))
+                .map(|(n, a)| {
+                    let nums = a.split(',').map(str::trim).filter(|t| !t.contains('='));
+                    (n.trim().to_string(), nums.map(String::from).collect())
+                })
                 .collect();
         // `{:?}` round-trips exactly: a 15-digit init on a default bound computed at full
         // precision (`1/(centre - min)`) could land outside it. A log-packed θ on a stated
-        // bound carries the `exp(ln(bound))` noise `{:?}` keeps, so it is clamped back.
+        // bound carries the `exp(ln(bound))` noise `{:?}` keeps, so it is clamped back. A
+        // categorical part names its level, so on other data it is matched by level, not
+        // position (#3228).
         let parts: Vec<String> = rel
             .thetas
             .iter()
-            .map(|t| match stated.get(&t.name).and_then(|a| a.split_once(',')) {
-                Some((_, bounds)) => {
-                    let est = clamp_into_stated(t.estimate, bounds);
-                    format!("{}({est:?}, {})", t.name, bounds.trim())
-                }
-                None => format!("{}({:?})", t.name, t.estimate),
+            .map(|t| {
+                let mut args = match stated.get(&t.name).map(Vec::as_slice) {
+                    Some([_, lower, upper]) => {
+                        let est = clamp_into_stated(t.estimate, lower, upper);
+                        vec![format!("{est:?}"), lower.clone(), upper.clone()]
+                    }
+                    _ => vec![format!("{:?}", t.estimate)],
+                };
+                args.extend(t.level.map(|l| format!("level = {l}")));
+                format!("{}({})", t.name, args.join(", "))
             })
             .collect();
         stale.extend(text.set_span(&span, &format!("{} => {}", body.trim_end(), parts.join(", "))));
@@ -1540,9 +1550,9 @@ fn seed_inits(text: &mut ModelText, fit: &FitResult) -> Result<(), String> {
 }
 
 /// `estimate` inside a `=>` part's stated `lower, upper`.
-fn clamp_into_stated(estimate: f64, bounds: &str) -> f64 {
-    match bounds.split_once(',').map(|(l, u)| (l.trim().parse::<f64>(), u.trim().parse::<f64>())) {
-        Some((Ok(lower), Ok(upper))) => estimate.max(lower).min(upper),
+fn clamp_into_stated(estimate: f64, lower: &str, upper: &str) -> f64 {
+    match (lower.parse::<f64>(), upper.parse::<f64>()) {
+        (Ok(lower), Ok(upper)) => estimate.max(lower).min(upper),
         _ => estimate,
     }
 }

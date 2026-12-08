@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::parser::model_parser::parse_model_string;
-use crate::types::Subject;
+use crate::types::{EventType, ObsRecord, Subject};
 
 /// Exponential hazard, no random effect: `F(t) = 1 − exp(−0.1 t)` for every subject.
 const EXP_FIXED: &str = r"
@@ -453,6 +453,44 @@ fn simulator_warnings_fold_to_one_per_code() {
     assert!(fold_warnings(vec![], 10).is_empty());
 }
 
+/// An uncoded warning passes through the fold unfolded and in place; only a real
+/// `W_`/`E_` code is a key (#2934).
+///
+/// Dies on: keying on the text before the first colon again (the two `Note:` warnings
+/// merge, and the colon-free pair merges under its whole text); dropping the `E_`
+/// arm, the `[A-Z0-9_]` check, or the empty-tail check of `warning_code`.
+#[test]
+fn uncoded_warnings_pass_through_the_fold() {
+    let folded = fold_warnings(
+        vec![
+            "Note: subject 1 drew no event".into(),
+            "E_X1: first".into(),
+            "Note: subject 2 drew no event".into(),
+            "no colon here".into(),
+            "E_X1: second".into(),
+            "no colon here".into(),
+        ],
+        50,
+    );
+    assert_eq!(
+        folded,
+        vec![
+            "Note: subject 1 drew no event".to_string(),
+            "E_X1: first [2 `E_X1` warnings were raised over the 50 npde reference \
+             replicates; the first is shown.]"
+                .to_string(),
+            "Note: subject 2 drew no event".to_string(),
+            "no colon here".to_string(),
+            "no colon here".to_string(),
+        ]
+    );
+    assert_eq!(warning_code("W_TTE_SOLVE_FAILED: x"), Some("W_TTE_SOLVE_FAILED"));
+    assert_eq!(warning_code("E_M3: x"), Some("E_M3"));
+    for uncoded in ["W_: x", "W_Lower: x", "X_A: x", "W_A x", "W_A has: a colon"] {
+        assert_eq!(warning_code(uncoded), None, "{uncoded}");
+    }
+}
+
 /// Bounds of T5, set from the realised worst errors it prints (macOS arm64, R 4.6.1,
 /// npde 3.5): `|pd − (1 − pd_R)|` and `|F̂(c) − (1 − ploq_R)|` are both 5.6e-17, one
 /// rounding of `1 − x`; `|npde + npde_R|` is 2.1e-9, the gap between `normal_inv_cdf`
@@ -790,6 +828,36 @@ fn a_fit_keeps_only_failed_solves_of_the_reference_draws() {
             .to_string()]
     );
     assert!(fit_time_warnings(vec![]).is_empty());
+}
+
+/// The public fit-time entry point (#2969): a scorable input gives the same scores as
+/// `compute_tte_npde`; a refused one gives no scores and exactly the fit's
+/// `W_NPDE_TTE_SKIPPED` line quoting the refusal, never an error.
+///
+/// Dies on: the skipped sentence reworded or the reason dropped; `Err` turned into
+/// `Some(empty)`; the `Ok` scores replaced or the warnings not filtered.
+#[test]
+fn for_fit_wraps_scores_and_says_a_refusal_as_the_fit_does() {
+    let m = model(EXP_FIXED);
+    let p = pop(vec![event(3.0), censor(5.0)]);
+    let (got, warnings) = compute_tte_npde_for_fit(&m, &p, &m.default_params, 200, Some(7), None);
+    let got = got.expect("scored");
+    let want = scores(&m, &p, 200, 7);
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().flatten().zip(want.iter().flatten()) {
+        assert_eq!(g.npde.to_bits(), w.npde.to_bits());
+    }
+    assert!(warnings.iter().all(|w| !w.starts_with("W_TTE_DEGENERATE_HAZARD")), "{warnings:?}");
+
+    let (got, warnings) = compute_tte_npde_for_fit(&m, &p, &m.default_params, 0, Some(7), None);
+    assert!(got.is_none());
+    assert_eq!(
+        warnings,
+        vec!["W_NPDE_TTE_SKIPPED: the time-to-event records were not scored, so the NPDE / \
+              NPD cells of their rows are blank. Every other row is scored as usual. Reason: \
+              compute_tte_npde: `nsim` must be at least 1."
+            .to_string()]
+    );
 }
 
 /// Every scored time at 0 (review r1 #9): no event lies strictly before time 0, so the

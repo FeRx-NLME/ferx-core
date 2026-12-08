@@ -95,7 +95,7 @@ fn a_model_with_no_magnitude_is_not_checked() {
 /// A `TAD`-reading magnitude on a dataset with a **pre-dose** sample (review
 /// of #1273): `Subject::time_after_dose` once returned `NaN` there, this check
 /// saw a non-finite multiplier and `fit()` refused a valid model with the
-/// covariate-cell message. The pre-dose row is Pharmpy's dose group `0` and
+/// covariate-cell message. The pre-dose row is dose group `0` and
 /// reads a finite offset now.
 #[test]
 fn a_tad_magnitude_passes_with_a_pre_dose_sample() {
@@ -128,8 +128,8 @@ fn a_tad_magnitude_passes_with_a_pre_dose_sample() {
     };
     let diags = check_model_data(&model, &pop);
     assert!(diags.iter().all(|d| d.code != "E_RUV_MAGNITUDE_NONPOSITIVE"), "{diags:?}");
-    // The pre-dose row is in the early group (TAD = 0 < 2), like Pharmpy's
-    // group 0 — not, as a NaN would have it, in the late one.
+    // The pre-dose row is in the early group (TAD = 0 < 2), as dose group 0
+    // has it — not, as a NaN would have it, in the late one.
     let mult = model
         .ruv_obs_mult(&pop.subjects[0], &model.default_params.theta)
         .expect("active magnitude");

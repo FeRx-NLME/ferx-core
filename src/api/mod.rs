@@ -4,8 +4,6 @@ use crate::pk;
 use crate::types::*;
 #[cfg(test)]
 use nalgebra::{DMatrix, DVector};
-#[cfg(test)]
-use rand::RngExt;
 use std::path::Path;
 
 // ── validation subsystem (extracted verbatim; see src/api/validation.rs) ──
@@ -29,12 +27,12 @@ pub(crate) use validation::{
     check_absorption_closed_form_support, check_absorption_closed_form_support_diags,
     check_absorption_dosing, check_absorption_flip_flop_no_twin,
     check_absorption_flip_flop_no_twin_diags, check_analytic_readout_support,
-    check_covariate_levels, check_covariate_model_bound, check_covariates, check_dose_compartments,
-    check_endpoint_routing, check_kappa_weights, check_level_index_columns,
-    check_modeled_dose_rates, check_ode_method_linear, check_packed_start_in_box,
-    check_per_cmt_scaling, check_residual_magnitude, check_simulation_data,
-    check_unbound_theta_levels, check_variance_init_rails, unbound_level_refusal, LevelDataEntry,
-    UnboundLevelsEntry,
+    check_covariate_levels, check_covariate_model_bound, check_covariates, check_derived_names,
+    check_dose_compartments, check_endpoint_routing, check_kappa_weights,
+    check_level_index_columns, check_modeled_dose_rates, check_ode_method_linear,
+    check_packed_start_in_box, check_per_cmt_scaling, check_residual_magnitude,
+    check_simulation_data, check_unbound_theta_levels, check_variance_init_rails,
+    unbound_level_refusal, LevelDataEntry, UnboundLevelsEntry,
 };
 pub use validation::{
     check_experimental_features, check_model_data, check_model_data_rule,
@@ -180,8 +178,8 @@ fn note_draw_independent_run() {
 pub(crate) use simulate::obs_row_time;
 pub(crate) use simulate::{check_param_shape, ParamBlock};
 pub use simulate::{
-    simulate, simulate_with_options, simulate_with_options_diag, simulate_with_seed,
-    simulate_with_uncertainty, simulate_with_uncertainty_diag, SimulateOptions,
+    simulate, simulate_at_etas_diag, simulate_with_options, simulate_with_options_diag,
+    simulate_with_seed, simulate_with_uncertainty, simulate_with_uncertainty_diag, SimulateOptions,
     SimulateUncertaintyOptions, SimulatedParameters, SimulatedSubjectParameters, SimulationOutput,
     SimulationResult,
 };
@@ -499,9 +497,19 @@ mod fit_refusal_codes_tests;
 #[path = "tests/covariate_presence_tests.rs"]
 mod covariate_presence_tests;
 
+// #3445: a `[derived]` name that resolves to nothing is refused.
+#[cfg(test)]
+#[path = "tests/derived_names_tests.rs"]
+mod derived_names_tests;
+
 #[cfg(test)]
 #[path = "tests/covariate_missing_scope_tests.rs"]
 mod covariate_missing_scope_tests;
+
+// #3476: an `[output]` name matches as the echo reads it; simulate checks it too.
+#[cfg(test)]
+#[path = "tests/output_columns_check_tests.rs"]
+mod output_columns_check_tests;
 
 // #1614: every `simulate*` entry refuses a θ vector whose length is not the model's.
 #[cfg(test)]
@@ -526,6 +534,15 @@ mod multi_start_tests;
 #[cfg(test)]
 #[path = "tests/tests_mixture_postfit.rs"]
 mod tests_mixture_postfit;
+
+#[cfg(test)]
+#[path = "tests/derived_lookup_parallel_tests.rs"]
+mod derived_lookup_parallel_tests;
+
+// #3469: a subject id that names two subjects, refused where the id is a key.
+#[cfg(test)]
+#[path = "tests/duplicate_subject_id_tests.rs"]
+mod duplicate_subject_id_tests;
 
 // #2163: each simulated subject runs under a class drawn from the mixing probabilities.
 #[cfg(test)]
@@ -557,6 +574,10 @@ mod tests_derived_session_clock;
 #[cfg(test)]
 #[path = "tests/tests_derived_iov_kappa.rs"]
 mod tests_derived_iov_kappa;
+
+#[cfg(test)]
+#[path = "tests/derived_values_tests.rs"]
+mod derived_values_tests;
 
 // ── Tests: adaptive (state-reactive) dosing — simulate_adaptive (#391 S1.4b) ──
 #[cfg(test)]
@@ -657,6 +678,13 @@ mod adaptive_uncertainty_tests;
 #[cfg(test)]
 #[path = "tests/adaptive_snapshot_verify_tests.rs"]
 mod adaptive_snapshot_verify_tests;
+
+// #947 (S6) C2': each controller dose's `F`, re-derived from primitives and bit-compared
+// with the ledger's `f_applied`, so an `F` the driver took from the wrong PK snapshot
+// fails the run itself rather than only hand-written assertions.
+#[cfg(test)]
+#[path = "tests/adaptive_dose_f_verify_tests.rs"]
+mod adaptive_dose_f_verify_tests;
 
 // #1764: Ω / σ / Ω_IOV shape against the model, and θ length on `fit()`'s initial parameters.
 #[cfg(test)]

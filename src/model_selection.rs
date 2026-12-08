@@ -9,7 +9,7 @@
 //!
 //! # BIC variants
 //!
-//! `FitResult::bic` is the classical `OFV + p·ln(n_obs)`. Pharmpy's `iivsearch`
+//! `FitResult::bic` is the classical `ofv_data + p·ln(n_obs)`. Pharmpy's `iivsearch`
 //! and `modelsearch` rank on the Delattre et al. (2014) *mixed* BIC instead,
 //! which penalises population parameters of the random-effects class on
 //! `ln(n_subjects)` and the rest on `ln(n_obs)` — ranking IIV structures on the
@@ -76,7 +76,8 @@ impl BicInputs {
 
 /// The BIC of a fit under one of the four penalty conventions.
 ///
-/// `OFV + penalty`, where the penalty is:
+/// `FitResult::ofv_data + penalty`: the −2 log L without any prior penalty (#3399), as
+/// in `FitResult::bic`. The penalty is:
 ///
 /// | kind     | penalty |
 /// |----------|---------|
@@ -93,7 +94,7 @@ impl BicInputs {
 /// Returns `NaN` when the fit has no information criterion (`FitResult::bic` is `None`,
 /// #2973), or when the tally cannot support the penalty: a hand-built result
 /// (all-zero counts with `n_parameters > 0`), or a zero subject / record count under a convention that needs its log. A
-/// count of zero never needs a log — every variant is `ofv` for a fit with no
+/// count of zero never needs a log — every variant is `ofv_data` for a fit with no
 /// free parameter, whatever `n_subjects` / `n_obs` say — so the four variants
 /// agree on such a fit and `Fixed` stays equal to `FitResult::bic` on it.
 pub fn bic(result: &FitResult, kind: BicType) -> f64 {
@@ -137,7 +138,7 @@ pub fn bic(result: &FitResult, kind: BicType) -> f64 {
         }
     };
     match penalty {
-        Some(p) => result.ofv + p,
+        Some(p) => result.ofv_data + p,
         None => f64::NAN,
     }
 }

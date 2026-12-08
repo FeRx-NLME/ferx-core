@@ -629,6 +629,65 @@ fn laplace_fold_takes_the_exact_curvature_at_a_boundary_mode() {
     );
 }
 
+/// #2511: the #2473 boundary closed forms, now held by the exact curvature the Laplace fold
+/// reads (`non_gaussian_eta_jets2`, #2786) instead of a guarded stencil. Two states,
+/// records 0→1, 1→0, 0→1, linear probabilities:
+///
+/// * one η, `P01 = A + η` at `P01 = 1 − 1e-9` and at `1`: `NLL = −2·log P01 − log B`,
+///   `∂²/∂η² = 2 / P01²`;
+/// * two η, `P01 = A + η₁ + η₂`, `P10 = B + η₂` at `P01 = 1 − 1e-9`:
+///   `H = 2/P01²·[[1,1],[1,1]] + diag(0, 1/P10²)`.
+///
+/// Each mode is valid while a step of `1e-6` up in `η₁` leaves `[0, 1]` (asserted), so a
+/// central stencil there reads the sentinel; the guarded fallback this replaced matched
+/// these to 5e-6 (diagonal) and 2e-5 (off-diagonal). Mutation: the `1/P²` term of the log's
+/// second derivative dropped, or the cross term `∂P·∂Pᵀ` taken diagonal, misses every entry.
+#[test]
+fn boundary_modes_take_the_closed_form_hessian_to_rounding() {
+    let two = |p01: &str, p10: &str, omegas: &str| {
+        parse_model_string(&format!(
+            "[parameters]\n  theta A(0.5, -10.0, 10.0)\n  theta B(0.3, -10.0, 10.0)\n{omegas}\n\
+             [markov_model]\n  type   = dtmm\n  cmt    = 5\n  states = [0, 1]\n  \
+             transition 0 -> 1 = {p01}\n  transition 1 -> 0 = {p10}\n"
+        ))
+        .expect("parse")
+    };
+    let s = subject(&[(0.0, 0), (1.0, 1), (2.0, 0), (3.0, 1)]);
+    let theta = [0.5_f64, 0.3];
+    let check = |model: &CompiledModel, eta: &[f64], want: &[Vec<f64>]| {
+        let f = |e: &[f64]| dtmm_subject_nll(model, &s, &theta, e);
+        assert!(f(eta) < 1e3, "the mode itself is valid: {}", f(eta));
+        let mut up = eta.to_vec();
+        up[0] += 1e-6;
+        assert!(f(&up) >= 1e20, "a stencil step leaves [0, 1], or the boundary is untested");
+        let (_, _, h) = crate::survival::non_gaussian_eta_jets2(model, &s, &theta, eta)
+            .expect("the plan serves a valid boundary mode");
+        let mut worst = 0.0_f64;
+        for (j, row) in want.iter().enumerate() {
+            for (k, &w) in row.iter().enumerate() {
+                let err = (h[(j, k)] - w).abs() / w;
+                assert!(err.is_finite(), "H[{j},{k}] = {} vs {w}", h[(j, k)]);
+                worst = worst.max(err);
+            }
+        }
+        eprintln!("boundary Hessian at {eta:?}: worst rel {worst:.3e}");
+        // measured 2.2e-16 worst (macOS arm64): rounding only, no stencil error
+        assert!(worst < 1e-14, "got {h}, exact {want:?}");
+    };
+
+    let one = two("A + ETA", "B", "  omega ETA ~ 0.1");
+    for gap in [1e-9_f64, 0.0] {
+        let p01 = 1.0 - gap;
+        check(&one, &[0.5 - gap], &[vec![2.0 / (p01 * p01)]]);
+    }
+
+    let pair = two("A + ETA1 + ETA2", "B + ETA2", "  omega ETA1 ~ 0.1\n  omega ETA2 ~ 0.1");
+    let edge = [0.25 - 1e-9, 0.25];
+    let (p01, p10) = (0.5 + edge[0] + edge[1], 0.3 + edge[1]);
+    let a = 2.0 / (p01 * p01);
+    check(&pair, &edge, &[vec![a, a], vec![a, a + 1.0 / (p10 * p10)]]);
+}
+
 fn mode_is_valid(model: &CompiledModel, s: &Subject, a: f64) -> bool {
     dtmm_subject_nll(model, s, &[a, 0.3], &[0.0]) < 1e3
 }
@@ -719,4 +778,167 @@ fn obs_routing_marks_dtmm_and_ctmm_cmts_markov() {
         assert_eq!(routing.markov, [5].into_iter().collect());
         assert!(routing.discrete.contains(&5));
     }
+}
+
+/// Two states coded 1 and 2 (not 0-based) whose transition probabilities are the θ
+/// themselves, so a row can be made degenerate (`P = 0` or `1`) or invalid (`P > 1`).
+const RAW_PROB: &str = r"
+[parameters]
+  theta P12(0.5, 0.0, 2.0)
+  theta P21(0.5, 0.0, 2.0)
+  omega ETA ~ 0.1
+
+[markov_model]
+  type   = dtmm
+  cmt    = 5
+  states = [awake=1, asleep=2]
+  transition awake  -> asleep = P12
+  transition asleep -> awake  = P21
+";
+
+fn sim_rows(
+    model: &CompiledModel, s: &Subject, theta: &[f64], seed: u64,
+) -> (Vec<crate::api::SimulationResult>, Vec<String>) {
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(seed);
+    let (mut rows, mut warnings) = (Vec::new(), Vec::new());
+    simulate_dtmm(model, s, theta, &[0.0], 1, 1, &mut rng, &mut rows, &mut warnings);
+    (rows, warnings)
+}
+
+fn sim_states(rows: &[crate::api::SimulationResult]) -> Vec<usize> {
+    rows.iter()
+        .map(|r| match r.outcome {
+            crate::types::SimOutcome::Category { state } => state,
+            ref o => panic!("not a category row: {o:?}"),
+        })
+        .collect()
+}
+
+/// `draw_state` walks the row's cumulative probabilities: the first state whose cumulative
+/// probability exceeds `u`, never a zero-probability state, and the last positive state
+/// when round-off leaves the row short of `u`.
+#[test]
+fn draw_state_inverts_the_cumulative_row() {
+    let row = [0.2, 0.0, 0.5, 0.3];
+    assert_eq!(draw_state(&row, 1e-9), 0);
+    assert_eq!(draw_state(&row, 0.199), 0);
+    assert_eq!(draw_state(&row, 0.2), 2); // strict `<`; state 1 has probability 0
+    assert_eq!(draw_state(&row, 0.699), 2);
+    assert_eq!(draw_state(&row, 0.7), 3);
+    assert_eq!(draw_state(&[0.4, 0.6 - 1e-15, 0.0], 1.0 - 1e-16), 1);
+    assert_eq!(draw_state(&[0.0, 1.0], 1e-300), 1);
+}
+
+/// The chain draws each state from the state it **simulated** before, not from the one the
+/// template observed, and emits DV codes, not state indices. With both switch
+/// probabilities 1 the simulated chain alternates from the first record's observed state;
+/// conditioning on the template's all-awake DVs would give `[1, 2, 2, 2, 2]`, and emitting
+/// indices `[0, 1, 0, 1, 0]`. The first record keeps its data state.
+#[test]
+fn simulated_chain_steps_from_the_simulated_state_and_emits_codes() {
+    let model = parse_model_string(RAW_PROB).expect("parse");
+    let s = subject(&[(0.0, 1), (1.0, 1), (2.5, 1), (3.0, 1), (7.0, 1)]);
+    let (rows, warnings) = sim_rows(&model, &s, &[1.0, 1.0], 3);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(sim_states(&rows), vec![1, 2, 1, 2, 1]);
+    let times: Vec<f64> = rows.iter().map(|r| r.time).collect();
+    assert_eq!(times, vec![0.0, 1.0, 2.5, 3.0, 7.0]);
+    assert!(rows.iter().all(|r| r.cmt == 5 && r.ipred.is_nan() && r.id == "1"));
+    // starting asleep, with no way back: every later record stays asleep
+    let s = subject(&[(0.0, 2), (1.0, 1), (2.0, 1)]);
+    assert_eq!(sim_states(&sim_rows(&model, &s, &[1.0, 0.0], 3).0), vec![2, 2, 2]);
+}
+
+/// The drawn frequencies are the rows the likelihood scores. One subject of two records
+/// from each starting state, drawn many times on a seeded stream: the share that switched
+/// matches `P_01 = inv_logit(A_AS + η)` and `P_10 = inv_logit(A_SA)`. Measured errors at
+/// n = 40 000: 5.29e-3 and 1.26e-3 (binomial sd 2.4e-3 and 2.1e-3); the bound 0.01 is 4.1 sd
+/// of the larger, and 0.17 below the gap a swapped row (`P_01` ↔ `P_10`) would leave.
+#[test]
+fn drawn_switch_frequencies_match_the_transition_rows() {
+    let model = parse_model_string(TWO_STATE).expect("parse");
+    let (theta, eta) = ([-0.8_f64, -1.3], [0.35_f64]);
+    let n = 40_000;
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(3319);
+    for (start, want) in [(0, inv_logit(-0.8 + 0.35)), (1, inv_logit(-1.3))] {
+        let s = subject(&[(0.0, start), (1.0, start)]);
+        let mut rows = Vec::new();
+        let mut warnings = Vec::new();
+        for _ in 0..n {
+            simulate_dtmm(&model, &s, &theta, &eta, 1, 1, &mut rng, &mut rows, &mut warnings);
+        }
+        let states = sim_states(&rows);
+        assert_eq!(states.len(), 2 * n);
+        let switched = states.chunks(2).filter(|c| c[0] != c[1]).count() as f64 / n as f64;
+        eprintln!(
+            "start {start}: switched {switched}, want {want}, |err| {:.2e}",
+            (switched - want).abs()
+        );
+        assert!((switched - want).abs() < 0.01, "start {start}: {switched} vs {want}");
+    }
+}
+
+/// A record whose matrix is not stochastic has no law to draw from: it is skipped with one
+/// warning per subject and endpoint, and the next valid record draws from the last
+/// simulated state. Here `P12 = 1.5` makes every awake row invalid while `P21 = 0` keeps
+/// asleep absorbing: the subject starting asleep is untouched, the one starting awake
+/// emits only its first record.
+#[test]
+fn an_invalid_row_is_skipped_with_one_warning() {
+    let model = parse_model_string(RAW_PROB).expect("parse");
+    let awake = subject(&[(0.0, 1), (1.0, 1), (2.0, 2)]);
+    let (rows, warnings) = sim_rows(&model, &awake, &[1.5, 0.0], 3);
+    assert_eq!(sim_states(&rows), vec![1]);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("subject 1 has 2 record(s)"), "{}", warnings[0]);
+    assert!(warnings[0].contains("type = dtmm"), "{}", warnings[0]);
+    // `is_stochastic` judges every row, so the asleep chain is invalid too
+    let asleep = subject(&[(0.0, 2), (1.0, 2)]);
+    let (rows, warnings) = sim_rows(&model, &asleep, &[1.5, 0.0], 3);
+    assert_eq!(sim_states(&rows), vec![2]);
+    assert_eq!(warnings.len(), 1);
+    // and a valid matrix warns nothing
+    assert!(sim_rows(&model, &awake, &[1.0, 0.0], 3).1.is_empty());
+}
+
+/// `predict_dtmm` gives each record after the first the row `P_k[s_{k−1}, ·]` at the
+/// **observed** previous state and the record's own covariates, so `−Σ log probs[observed]`
+/// over its predictions is the subject's likelihood (anchored to NONMEM by
+/// `tests/dtmm_nonmem_anchor.rs`) to rounding. The `DOSE` change on record 2 straddles the
+/// current- and previous-record readings (`time_varying_covariate_reads_the_current_record`).
+#[test]
+fn predicted_rows_score_to_the_likelihood() {
+    let model = dose_model();
+    let (theta, eta) = ([-0.8_f64, -1.3], [0.1_f64]);
+    let mut s = subject(&[(0.0, 0), (1.0, 1), (2.0, 0), (3.0, 0)]);
+    s.covariates = dose_cov(1.0);
+    s.endpoint_covariates = vec![dose_cov(1.0), dose_cov(1.0), dose_cov(3.0), dose_cov(3.0)];
+    let mut preds = Vec::new();
+    predict_dtmm(&model, &s, &theta, &eta, &mut preds);
+    assert_eq!(preds.iter().map(|p| p.time).collect::<Vec<_>>(), vec![1.0, 2.0, 3.0]);
+    let p01 = inv_logit(-0.8 + 0.1);
+    let p10 = inv_logit(-1.3 + 0.6 * 3.0);
+    let want = [[1.0 - p01, p01], [p10, 1.0 - p10], [1.0 - p01, p01]];
+    let mut nll = 0.0;
+    for (p, w) in preds.iter().zip(want) {
+        let crate::types::Prediction::CatProbs { probs } = &p.prediction else { panic!("{p:?}") };
+        assert!(probs.iter().zip(w).all(|(a, b)| (a - b).abs() < 1e-15), "{probs:?} vs {w:?}");
+        assert_eq!(p.cmt, 5);
+        let obs = p.observed.expect("observed state") as usize;
+        nll -= probs[obs].ln();
+    }
+    let got = dtmm_subject_nll(&model, &s, &theta, &eta);
+    assert!((nll - got).abs() < 1e-14, "predicted {nll}, likelihood {got}");
+}
+
+/// `observed` is the DV code and `probs` is indexed by state: on 1/2 codes the observed
+/// asleep record reads `probs[1]`, not `probs[2]`.
+#[test]
+fn predicted_observed_is_the_code() {
+    let model = parse_model_string(RAW_PROB).expect("parse");
+    let mut preds = Vec::new();
+    predict_dtmm(&model, &subject(&[(0.0, 1), (1.0, 2)]), &[0.3, 0.6], &[0.0], &mut preds);
+    assert_eq!(preds.len(), 1);
+    assert_eq!(preds[0].observed, Some(2.0));
+    assert_eq!(preds[0].prediction, crate::types::Prediction::CatProbs { probs: vec![0.7, 0.3] });
 }

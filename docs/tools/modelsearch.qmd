@@ -349,8 +349,7 @@ deduplicated (the same canonical text as an earlier one) is seeded from its
 representative's fit, and carries that fit out if it wins; a candidate that
 produced no fit at all extends with its own initial estimates, and the
 notes say so; and a `--resume` row whose cached `fits/<hash>.json` is
-missing or unreadable is an error naming the row and the fix (refit
-without `--resume`) rather than a search that quietly continues from the
+missing or unreadable is refitted (#3421) rather than continued from the
 file's initials.
 
 The `seconds` column is deliberate. The analytic templates cost about the

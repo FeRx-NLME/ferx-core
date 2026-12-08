@@ -709,8 +709,9 @@ itself is a property of the input design, not re-emitted onto the output rows.)
 
 A Laplace-based fit (`focei`/`foce`) can **underestimate the frailty ω²** for RTTE at
 low event rates (Karlsson et al. 2009: −91 % to −96 % below a 43 % event rate). ferx
-warns and recommends `method = saem` or `method = imp`. For an *event-rich* design the
-methods coincide (see the anchor below).
+warns and recommends `method = saem` or `method = imp`. For an *event-rich* design
+FOCEI is unbiased and matches NONMEM and the exact MLE; SAEM's ω² there scatters by
+about ±0.04 across seeds and sits low on average (see the anchor below).
 :::
 
 ### Validation — constant-hazard RTTE
@@ -728,15 +729,19 @@ Poisson-lognormal GLMM on the counts is the exact MLE (`count_equivalence.R`).
 | Poisson-LN GLMM (exact mixed MLE) | 0.14062 | 0.16455 | — |
 | **NONMEM** LAPLACE | 0.14062 | 0.16450 | 1748.49 |
 | **ferx** FOCEI | 0.14062 | 0.16455 | 1748.49 |
-| ferx SAEM (seed 31) | 0.14141 | 0.12355 | 1748.87 |
-| ferx SAEM, seeds 1–20 (range; mean) | 0.133–0.155 | 0.108–0.185; mean 0.151 | 1748.50–1750.37 |
+| ferx SAEM (seed 31) | 0.13977 | 0.14337 | 1748.63 |
+| ferx SAEM, seeds 1–20 (range; mean) | 0.138–0.145 | 0.106–0.194; mean 0.152 | 1748.50–1749.25 |
 
 ferx FOCEI reproduces NONMEM LAPLACE to 4–5 significant figures and the OFV to the
 decimal (1748.49), and both land on the exact Poisson-LN GLMM MLE. The frailty ω² is
 well-identified here because the design is event-rich, so FOCEI shows no Laplace bias —
 the Karlsson bias is a *low-event-rate* effect. SAEM's ω² moves by about ±0.04 from seed
-to seed at this chain length, and it sits low: the seeds 1–20 mean is 0.151, against the
-GLMM's 0.1646, with only 3 of 20 seeds above it. The SAEM rows' OFV is the FOCE/Laplace
+to seed at this chain length, and it sits low: the seeds 1–20 mean is 0.152, against the
+GLMM's 0.1646, with only 4 of 20 seeds above it. A longer `n_convergence` does not close
+the gap: the convergence phase's 1/k averaging forgets where exploration ended only very
+slowly for a variance this poorly informed per subject (#3306, #3433). The hazard
+`TVLAMBDA * exp(ETA_LAMBDA)` written in `[event_model]` is mu-referenced like the same
+line in `[individual_parameters]`, so TVLAMBDA takes SAEM's closed-form shift. The SAEM rows' OFV is the FOCE/Laplace
 diagnostic at the estimates, not the SAEM objective the fit reports as its OFV. Full write-up
 in `tests/reference/rtte_exponential/expected.md`.
 
@@ -958,7 +963,9 @@ stored cells.
 Not scored: a repeated-events endpoint, competing risks, left truncation, an
 interval-censored record, more than one record per subject on the endpoint. At fit time
 the cells stay blank and the fit carries one `W_NPDE_TTE_SKIPPED` warning quoting the
-reason; `compute_tte_npde` returns `E_NPDE_TTE_INPUT`.
+reason; `compute_tte_npde` returns `E_NPDE_TTE_INPUT`. A post-hoc caller that wants the
+fit's behaviour, warnings included, calls `stats::npde::compute_tte_npde_for_fit`: the
+scores or `None`, and the warnings as the fit words them.
 
 #### Validation of the npde {#tte-npde-validation}
 

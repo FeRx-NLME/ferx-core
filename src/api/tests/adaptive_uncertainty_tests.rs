@@ -280,13 +280,13 @@ fn draws_at_the_point_estimate_reproduce_the_run_without_uncertainty() {
     assert_eq!(got, want);
 }
 
-/// C4: under L1 the η stream runs on into the next draw, so two draws at the same
+/// C4: under L1 the draw is part of η's key (#947), so two draws at the same
 /// parameters simulate different patients. No κ and no assay, so η is the only thing
 /// that can tell the draws apart.
 ///
-/// Mutation: re-seeding the η stream per draw (draw 2 = draw 1).
+/// Mutation: the draw dropped from η's key (`replicate_key(sim, 1, 1)`; draw 2 = draw 1).
 #[test]
-fn eta_stream_continues_across_draws() {
+fn each_draw_keys_its_own_eta() {
     let model = iiv();
     let p = &model.default_params;
     let draws = [p.clone(), p.clone()];

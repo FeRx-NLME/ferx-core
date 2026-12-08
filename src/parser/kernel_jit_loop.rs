@@ -222,7 +222,7 @@ fn record_body(
     let outs = f(&vars);
     let out_vals: Vec<f64> = outs.iter().map(|o| o.v).collect();
     let (region, guard, pool) = rec(|r| {
-        let region = r.code.split_off(start_code);
+        let region = r.cut(start_code);
         let g = r.guard.take();
         r.guard = outer_guard;
         r.guarded = outer_guarded;
@@ -350,9 +350,9 @@ pub(super) fn record_segment(
     // Inside a sub-plan region every input lane may be live (its parameters are dense).
     let masks = rec(|r| {
         if r.sub_depth > 0 {
-            vec![DirMask::ALL; r.n_regs as usize]
+            Rc::new(vec![DirMask::ALL; r.n_regs as usize])
         } else {
-            direction_masks(&r.code, r.n_regs as usize, &r.eta_regs, false)
+            r.masks()
         }
     });
     // Every lane the state can carry: what its inputs do.
@@ -2486,7 +2486,7 @@ mod tests {
     /// The loop call one ODE segment records: `states` decaying states, sampled at the span's
     /// end and at `soft`.
     fn segment(states: usize, rate: f64, span: f64, soft: &[f64]) -> Arc<LoopSpec> {
-        begin();
+        let _rec = begin();
         let eta = Tr::eta(0, 0.1);
         let k = |c: f64| Tr::from_f64(c);
         let p = [k(rate) * eta.exp()];
@@ -2524,7 +2524,7 @@ mod tests {
     #[test]
     fn a_segment_whose_bodies_fail_is_not_traced_step_by_step() {
         let calls = std::cell::Cell::new(0usize);
-        begin();
+        let _rec = begin();
         let eta = Tr::eta(0, 0.1);
         let p = [Tr::from_f64(20.0) * eta.exp()];
         let u0 = [Tr::from_f64(1.0) + Tr::from_f64(0.2) * eta];

@@ -3604,6 +3604,13 @@ pub fn iov_occasion_groups(subject: &Subject) -> Vec<(u32, Vec<usize>)> {
     groups
 }
 
+/// The occasion label of each [`iov_occasion_groups`] entry, in that order: the label each
+/// of the subject's κ belongs to (#3424). `fit()` stores it beside the κ̂, and a simulation
+/// at supplied κ̂ looks each group's κ̂ up by it.
+pub(crate) fn iov_group_labels(subject: &Subject) -> Vec<u32> {
+    iov_occasion_groups(subject).into_iter().map(|(occ, _)| occ).collect()
+}
+
 /// Whether `subject` has a record of a kind [`iov_occasion_groups`] reads: a Gaussian
 /// observation, a dose, a pk-only row or a reset. Read from those kinds' *times*, so it
 /// holds for an unlabelled subject too (whose `*_occasions` are empty). A new

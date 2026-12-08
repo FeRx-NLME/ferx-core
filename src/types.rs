@@ -1386,6 +1386,22 @@ pub(crate) fn same_instant(obs_times: &[f64], j: usize, k: usize) -> bool {
     a == b || a.next_down() == b || b.next_down() == a
 }
 
+/// Which doses at or near an observation's time the data-`TAD` kernel counts
+/// (`Subject::data_tad_at`).
+#[derive(Clone, Copy)]
+enum DataTadTie {
+    /// The sdtab column: a dose counts iff `time ≤ obs_t`, exactly. The engine
+    /// clock already carries record order (#614/#1810), so this is the history the
+    /// row's `PRED` comes from (#3422).
+    RecordOrder,
+    /// The dose-group convention of [`Subject::time_after_dose`]: a non-`SS` dose at
+    /// the observation's time is skipped (`time < obs_t − 1e-12`), whichever side of
+    /// it the sample is listed; an `SS` dose there counts unless the reader moved the
+    /// sample one ULP below it (a sample listed before every co-timed dose), the
+    /// [`Self::RecordOrder`] rule (#3422).
+    DoseGroup,
+}
+
 impl Subject {
     pub fn has_censored_observation(&self) -> bool {
         self.cens.iter().any(|&c| c != 0)
@@ -1556,6 +1572,13 @@ impl Subject {
             .chain(&self.endpoint_covariates)
     }
 
+    /// The CMT of observation `j`, `1` (the reader's default) for a subject built
+    /// without `obs_cmts`. The one source of the sdtab `CMT` column and the
+    /// `[derived]` `CMT` built-in (#3445), so the two cannot disagree.
+    pub(crate) fn obs_cmt(&self, j: usize) -> usize {
+        self.obs_cmts.get(j).copied().unwrap_or(1)
+    }
+
     /// Covariate snapshot at observation index `j`. Falls back to the
     /// subject-static `covariates` map when per-event snapshots aren't present.
     pub fn obs_cov(&self, j: usize) -> &HashMap<String, f64> {
@@ -1722,21 +1745,21 @@ impl Subject {
 
     /// Time after dose at observation `j`, from the data alone — no lag time,
     /// steady-state aware (a `SS` dose with an interval contributes the most
-    /// recent implied dose time) — with **Pharmpy's grouping of a dose and an
-    /// observation at the same time** (`get_doseid`, which
-    /// `add_time_after_dose` builds on): an observation at exactly the time of
+    /// recent implied dose time) — with the **dose-group convention for a dose
+    /// and an observation at the same time**: an observation at exactly the time of
     /// a non-`SS` dose belongs to the *previous* dose, whichever side of the
     /// dose record it sits on, so a trough drawn at the dosing time reads
-    /// `TAD = II` rather than `0`; an observation at the time of an `SS` dose
-    /// stays with that dose (`TAD = 0`), as does one at the time of the first
-    /// dose, which has no previous dose to belong to. This is what the `TAD`
-    /// built-in of an `[error_model]` magnitude expression reads and what
-    /// `ruvsearch` cuts its time-varying candidates on (#1182).
+    /// `TAD = II` rather than `0`; at the first dose that is dose group `0`
+    /// below. An observation at the time of an `SS` dose follows record order:
+    /// listed after the dose it stays with it (`TAD = 0`), listed before it
+    /// belongs to the previous dose (#3422). This is what the `TAD` built-in of
+    /// an `[error_model]` magnitude expression reads and what `ruvsearch` cuts
+    /// its time-varying candidates on (#1182); `ferx-search`'s tests compare it
+    /// with the reference implementation that tool follows.
     ///
-    /// An observation **before the first dose** is Pharmpy's dose group `0`:
-    /// `add_time_after_dose` cumsums the time differences within each
-    /// `(ID, DOSEID)` group, so a pre-dose record reads its offset from the
-    /// subject's *first* pre-dose record — `0` for a single baseline sample,
+    /// An observation **before the first dose** is dose group `0`: the time
+    /// accumulates within each dose group, so a pre-dose record reads its offset
+    /// from the subject's *first* pre-dose record — `0` for a single baseline sample,
     /// never `NaN`. (A subject with no dose at all is one such group, so its
     /// every observation reads time since the first record.) The pre-dose
     /// anchor is the earliest observation, `EVID=2` or reset record ahead of
@@ -1763,20 +1786,14 @@ impl Subject {
     /// for a finite `obs_t`: with no dose at or before it, the time since the
     /// earliest record ahead of the first dose, `obs_t` itself counted.
     pub(crate) fn time_after_dose_at(&self, obs_t: f64) -> f64 {
-        let strict = self.data_tad_at(obs_t, false);
-        if strict.is_finite() {
-            return strict;
-        }
-        // Pharmpy's first-dose exception: nothing precedes the dose, so an
-        // observation at its time keeps it (`TAD = 0`).
-        let at_or_before = self.data_tad_at(obs_t, true);
-        if at_or_before.is_finite() {
-            return at_or_before;
+        let tad = self.data_tad_at(obs_t, DataTadTie::DoseGroup);
+        if tad.is_finite() {
+            return tad;
         }
         self.pre_dose_tad_at(obs_t)
     }
 
-    /// Pharmpy's dose group `0` at engine time `obs_t`: the time since the
+    /// Dose group `0` at engine time `obs_t`: the time since the
     /// subject's first record ahead of the first dose. See
     /// [`Self::time_after_dose`].
     ///
@@ -1805,28 +1822,28 @@ impl Subject {
     /// `api/output_columns.rs`. Steady-state aware, no lag time, `NaN` before
     /// the first dose. See [`Self::time_after_dose`] for why the `TAD`
     /// built-in reads the same-time trough differently.
+    ///
+    /// The tie is decided on the engine clock with an exact `≤`: the reader
+    /// already puts a sample listed before its co-timed dose one ULP earlier
+    /// (#614/#1810), so this reads the previous dose there, the same history the
+    /// row's `PRED` comes from (#3422). Never negative.
     pub(crate) fn time_after_dose_at_or_before(&self, j: usize) -> f64 {
         match self.obs_times.get(j) {
-            Some(&obs_t) => self.data_tad_at(obs_t, true),
+            Some(&obs_t) => self.data_tad_at(obs_t, DataTadTie::RecordOrder),
             None => f64::NAN,
         }
     }
 
-    /// The one data-TAD kernel behind both conventions. `same_time_counts`
-    /// decides whether a non-`SS` dose at exactly the observation's time is
-    /// the most recent dose (`true`, NONMEM record order) or is skipped so the
-    /// observation reads from the dose before it (`false`, Pharmpy's
-    /// `get_doseid`). An `SS` dose at the observation's time counts under both.
-    fn data_tad_at(&self, obs_t: f64, same_time_counts: bool) -> f64 {
+    /// The one data-TAD kernel behind both conventions. `tie` decides which
+    /// doses at or near the observation's time count; see [`DataTadTie`].
+    fn data_tad_at(&self, obs_t: f64, tie: DataTadTie) -> f64 {
         let last_eff = self
             .doses
             .iter()
-            .filter(|d| {
-                if same_time_counts || d.ss {
-                    d.time <= obs_t + 1e-12
-                } else {
-                    d.time < obs_t - 1e-12
-                }
+            .filter(|d| match tie {
+                DataTadTie::RecordOrder => d.time <= obs_t,
+                DataTadTie::DoseGroup if d.ss => d.time <= obs_t,
+                DataTadTie::DoseGroup => d.time < obs_t - 1e-12,
             })
             .map(|d| {
                 if d.ss && d.ii > 0.0 {
@@ -1988,6 +2005,21 @@ pub struct Population {
 }
 
 impl Population {
+    /// The id whose second subject comes first in population order, with the 1-based
+    /// positions of its first two subjects (#3469): `1, 2, 3, 2, 1` gives id 2 at 2 and 4. The data reader starts a new
+    /// subject wherever `ID` changes, as NONMEM does, so rows of one ID separated by
+    /// another ID's rows are two subjects with one id.
+    pub(crate) fn repeated_id(&self) -> Option<(&str, usize, usize)> {
+        let mut first: HashMap<&str, usize> = HashMap::with_capacity(self.subjects.len());
+        for (i, s) in self.subjects.iter().enumerate() {
+            if let Some(&j) = first.get(s.id.as_str()) {
+                return Some((&s.id, j + 1, i + 1));
+            }
+            first.insert(&s.id, i);
+        }
+        None
+    }
+
     /// Gaussian observations only. A binary, count, Markov or time-to-event record
     /// is not one; [`Self::n_scored_records`] counts those too.
     pub fn n_obs(&self) -> usize {
@@ -2017,6 +2049,11 @@ impl Population {
     /// covariates are all time-constant, so the existing
     /// `has_tv_covariates()`-based dispatcher routes those subjects
     /// through the fast path automatically.
+    ///
+    /// The prune decides only the route, never a value: `fit()`'s `[derived]` and
+    /// `[output]` pass reads covariate values from the population as read, before
+    /// this prune, so a time-varying column read only there keeps its per-row
+    /// values (#3456).
     ///
     /// Returns the number of subjects whose snapshots were cleared
     /// (for diagnostic / warning purposes).
@@ -3623,7 +3660,7 @@ impl ErrorSpec {
 /// constant across the inner EBE loop for a fixed θ. The covariate map must
 /// supply any model covariates the expression names; `TIME` is provided by the
 /// parser's event-time built-in and `TAD` — the data-file time after dose with
-/// Pharmpy's same-time grouping, [`Subject::time_after_dose`] (#1182) — is
+/// the dose-group convention, [`Subject::time_after_dose`] (#1182) — is
 /// the fourth argument.
 ///
 /// The same signature serves a `power(...)` exponent program
@@ -3811,6 +3848,17 @@ impl RuvMagnitude {
             || self.has_exponent()
             || self.has_endpoint_magnitude()
             || self.reads_prediction()
+    }
+
+    /// Whether flat sigma slot `k` carries a per-observation multiplier or a power
+    /// exponent on any endpoint, so its SD is `σ` only where the magnitude is 1 (#3251).
+    pub(crate) fn scales_slot(&self, k: usize) -> bool {
+        let at = |m: &[Option<RuvMagFn>], p: &[Option<PredMagnitude>]| {
+            m.get(k).is_some_and(|s| s.is_some()) || p.get(k).is_some_and(|s| s.is_some())
+        };
+        at(&self.per_sigma, &self.per_sigma_pred)
+            || self.per_sigma_exponent.get(k).is_some_and(|s| s.is_some())
+            || self.per_endpoint.values().any(|e| at(&e.per_sigma, &e.per_sigma_pred))
     }
 
     /// Whether some slot's magnitude reads the prediction `IPRED` (#3121), so the
@@ -5405,9 +5453,9 @@ pub struct CompiledModel {
     /// Per-theta Delattre class for the mixed BIC (#1177): `true` when theta i
     /// enters — directly or through intermediate `[individual_parameters]`
     /// assignments — an individual parameter that carries an ETA or KAPPA, so it
-    /// is penalised on `ln(n_subjects)` rather than `ln(n_obs)`. Mirrors
-    /// `pharmpy.modeling.calculate_bic`'s `_categorize_parameters`. Length ==
-    /// n_theta; `[covariate_model]` thetas are classified after desugaring.
+    /// is penalised on `ln(n_subjects)` rather than `ln(n_obs)` (Delattre et al.
+    /// 2014; compatible with Pharmpy's `calculate_bic`). Length == n_theta;
+    /// `[covariate_model]` thetas are classified after desugaring.
     pub theta_eta_linked: Vec<bool>,
     /// Parsed `[covariate_nn NAME]` blocks (one entry per block in the model
     /// file). Empty when the `nn` feature is off or no block is present.
@@ -5489,8 +5537,8 @@ pub struct CompiledModel {
     /// absorption window, so a mid-profile `TIME` switch or time-varying covariates route to
     /// this exact ODE (`transit()` / `igd()`) equivalent instead (a full boxed sub-model, built
     /// eagerly at parse time so it reuses the whole ODE prediction/sensitivity path unchanged).
-    /// It is also the target of the parameter-dependent flip-flop reroute (`ke` outside the
-    /// tilting convergence domain).
+    /// For IG it is also the target of the parameter-dependent flip-flop reroute (`ke` outside
+    /// the tilting convergence domain); transit's closed form serves every rate (#3258).
     ///
     /// `None` means the model has **no ODE fallback**, for any of three reasons: it is not a
     /// closed-form absorption model at all; it is one the desugar declines by name (a
@@ -5831,7 +5879,7 @@ impl CompiledModel {
 
     /// The spec this model integrates on: its own, or for a closed form its absorption twin's
     /// (a model has one or the other). `None` for a model that never integrates. The twin
-    /// counts even when no current subject reaches it, since the flip-flop reroute is decided
+    /// counts even when no current subject reaches it, since IG's flip-flop reroute is decided
     /// per `(θ, η)` and can reach it at a perturbed point only (#520 review).
     pub(crate) fn integrator_spec(&self) -> Option<&crate::ode::predictions::OdeSpec> {
         self.ode_spec.as_ref().or_else(|| {
@@ -6744,6 +6792,12 @@ impl CompiledModel {
         &self.indiv_param_partials.derived_reads
     }
 
+    /// `(derived column, name)` for each `[derived]` read only the data can resolve
+    /// (#3445): the names `check_derived_names` looks up in the population.
+    pub(crate) fn derived_data_names(&self) -> &[(String, String)] {
+        &self.indiv_param_partials.derived_data_names
+    }
+
     /// Whether some residual magnitude reads the prediction `IPRED` (#3121).
     #[inline]
     pub(crate) fn ruv_reads_prediction(&self) -> bool {
@@ -6867,6 +6921,15 @@ impl CompiledModel {
             None => self.error_spec.variance_at_with_correlations(key, f_pred, sigma, correlations),
         };
         v * ruv_scale
+    }
+
+    /// The compartment names a `[derived]` expression reads: the ODE state names,
+    /// else [`analytical_compartment_names`](Self::analytical_compartment_names).
+    pub(crate) fn derived_state_names(&self) -> &[String] {
+        self.ode_spec
+            .as_ref()
+            .map(|s| s.state_names.as_slice())
+            .unwrap_or_else(|| self.analytical_compartment_names())
     }
 
     /// Canonical compartment names for analytical models, used in `[derived]` expressions.
@@ -7148,6 +7211,9 @@ pub struct DerivedContext<'a> {
     pub time: f64,
     pub tafd: f64,
     pub tad: f64,
+    /// The row's CMT, read as the `CMT` built-in (#3445). A dense grid point has
+    /// no row: there it is the column's `cmt = N`, else `NaN` (#3457).
+    pub cmt: f64,
     pub prev_derived: &'a HashMap<String, f64>,
     /// Raw compartment state at this observation time. For ODE models this is
     /// the solver state `u[i]`; for SDE models these are deterministic ODE states
@@ -7170,14 +7236,30 @@ pub struct DerivedExprSpec {
     /// named ODE state variable.  Used to gate `W_DERIVED_CMT_*` warnings so
     /// they fire only when compartment states are actually requested.
     pub uses_compartments: bool,
+    /// True when the expression reads `IPRED` or `PRED` on a dense model grid (an `integral`
+    /// that is not on the observation times, an aggregate with `step=`, or `at()`, #3423). Gates
+    /// `W_DERIVED_DENSE_UNSUPPORTED` so it fires only where such a read is requested.
+    pub dense_prediction: bool,
 }
 
 pub enum DerivedKind {
     /// Evaluated independently at each observation row.
     PerRow { eval: DerivedEvalFn },
-    /// Reduction over observation rows (max/min/tmax), optionally filtered.
-    /// The scalar is repeated for all rows of the subject.
-    Aggregate { func: AggFunction, value: DerivedEvalFn, filter: Option<DerivedFilterFn> },
+    /// Reduction (max/min/tmax), optionally filtered: over the observation rows, or with
+    /// `step` over a model grid of that step joined with the observation times (#3423).
+    /// Without `window` the scalar is repeated for all rows of the subject; with it each row
+    /// gets its window's value, a window being `[from, to)` plus the left limit at `to`.
+    Aggregate {
+        func: AggFunction,
+        value: DerivedEvalFn,
+        filter: Option<DerivedFilterFn>,
+        step: Option<f64>,
+        window: Option<IntegralWindow>,
+        /// `cmt = N` (#3443): the 1-based compartment the column reads. Grid points read
+        /// compartment `N`, and only observation rows on CMT `N` contribute. `None`: every
+        /// row, and the grid reads the subject's one observed compartment.
+        cmt: Option<usize>,
+    },
     /// Numeric integration over a time window.
     Integral {
         integrand: DerivedEvalFn,
@@ -7191,7 +7273,28 @@ pub enum DerivedKind {
         uses_compartments: bool,
         window: IntegralWindow,
         step: IntegralStep,
+        /// `cmt = N` (#3443), as on [`DerivedKind::Aggregate`].
+        cmt: Option<usize>,
     },
+    /// `at(expr, time = T)` / `at(expr, tad = X)` (#3423): `value` at one dense readout, the
+    /// left limit (the level before any dose at that instant). `time = T` gives one value per
+    /// `EVID=3/4` session on the user's clock; `tad = X` one per row, read `X` after the dose
+    /// that row's `TAD` is measured from.
+    At {
+        value: DerivedEvalFn,
+        target: AtTarget,
+        /// `cmt = N` (#3443), as on [`DerivedKind::Aggregate`].
+        cmt: Option<usize>,
+    },
+}
+
+/// Where [`DerivedKind::At`] reads (#3423).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AtTarget {
+    /// `time = T`: at `TIME = T` on the user's clock, in each session.
+    Time(f64),
+    /// `tad = X`: `X` after the dose the row's `TAD` is measured from.
+    Tad(f64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8642,7 +8745,10 @@ pub struct FitResult {
     ///
     /// This is what [`Self::aic`] and [`Self::bic`] are computed from, and what
     /// should be compared against an unpriored fit of the same model.
-    #[serde(default)]
+    ///
+    /// Required on read (#3420): defaulting a missing key to `0.0` would make
+    /// [`crate::model_selection::bic`] return its penalty alone. Every ferx writer
+    /// emits it, and no reader accepts a file that predates it.
     pub ofv_data: f64,
     /// The prior half of [`Self::ofv`]: `Σ ((x̂ − m)/s)²` over the priored
     /// coordinates (#254). Exactly `0.0` when no prior is declared.
@@ -8842,6 +8948,16 @@ pub struct FitResult {
     /// per group of its own level.
     #[serde(with = "crate::serde_nalgebra::vec_vec_dvector")]
     pub ebe_kappas: Vec<Vec<DVector<f64>>>,
+    /// The occasion label each κ̂ belongs to, parallel to [`Self::ebe_kappas`]:
+    /// `ebe_kappa_occasions[i][k]` is the label (the occasion column's value, or the label
+    /// `iov_occasion` derived) of `ebe_kappas[i][k]` (#3424). The order is the fitted
+    /// subject's occasion groups: occasions with observations in first-seen order, then
+    /// dose-only, pk-only and reset occasions. A subject whose κ̂ is empty has no labels.
+    ///
+    /// Empty when `n_kappa == 0`, and for a fit read from a `.fitrx` written before the
+    /// labels were bundled. Under nested levels (#1082) a label names an occasion cell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ebe_kappa_occasions: Vec<Vec<u32>>,
     /// The level each kappa lives at, parallel to `kappa_names`, for a model with
     /// nested levels (#1082): `kappa K_ST … at STUDY` gives `"STUDY"`. Empty for every
     /// other model, including a single `level` (today's IOV), so their output is
@@ -9042,7 +9158,7 @@ pub struct FitResult {
     pub theta_transform: Vec<ThetaTransform>,
     /// Declared lower bound of each θ, parallel to `theta` (`-inf` when
     /// unbounded). Empty when unknown (a hand-built result or older JSON).
-    /// Decides whether an additive ETA's OMEGA row may show a CV% (#3236).
+    /// Saved in `.fitrx` bundles (#3236).
     #[serde(default)]
     pub theta_lower: Vec<f64>,
     /// Per-sigma type (Proportional / Additive), parallel to `sigma`.
@@ -9053,6 +9169,12 @@ pub struct FitResult {
     /// result or older JSON), read as natural scale.
     #[serde(default)]
     pub sigma_log_scale: Vec<bool>,
+    /// Per-sigma: `true` when a `weight =`, a magnitude expression or a `power(...)`
+    /// exponent scales the σ per observation, parallel to `sigma`. Its SD is then σ
+    /// only where the magnitude is 1, so it prints no CV% (#3251). Empty when unknown
+    /// (a hand-built result or older JSON), read as unscaled.
+    #[serde(default)]
+    pub sigma_magnitude: Vec<bool>,
     /// Eigenvalues of the correlation matrix of free (non-fixed) parameters,
     /// sorted descending. `None` when the covariance step was not run, failed,
     /// or fewer than two free parameters exist.
@@ -10152,6 +10274,14 @@ pub struct FitOptions {
     /// the γ=1 M-step would otherwise install as Ω, starving the proposal.
     /// Clamped to `saem_n_exploration` at use. `0` disables the burn-in.
     pub saem_omega_burnin: usize,
+    /// Parameter-expanded SAEM (PX-SAEM; Lavielle & Meza 2007), `[fit_options]
+    /// saem_px`. After each Ω sufficient-statistic update, every eligible η
+    /// (mu-referenced, diagonal, not FIX) is rescaled by the factor that best
+    /// explains the data at the current draws, and Ω's statistic with it. This
+    /// moves the scale of η at the rate the data dictate rather than at EM's
+    /// `1 − r`, which is what makes Ω slow under high missing information. Default
+    /// `false`; see `docs/estimation/saem.qmd` (#3495).
+    pub saem_px: bool,
     pub saem_seed: Option<u64>,
     /// Run a post-fit conditional-distribution pass after SAEM converges.
     ///
@@ -10756,6 +10886,7 @@ impl Default for FitOptions {
             mstep_optimizer: MstepOptimizer::default(),
             saem_mstep_draws: 1,
             saem_omega_burnin: 20,
+            saem_px: false,
             saem_seed: None,
             saem_conddist: false,
             saem_conddist_nsamp: 200,
@@ -11384,6 +11515,10 @@ pub enum ViSigmaUpdate {
     Adam,
 }
 
+/// `imp` keys the `saem_ofv = imp` readout reads (`saem_reported_objective` in `api/fit.rs`).
+const SAEM_IMP_READOUT_KEYS: &[&str] =
+    &["imp_seed", "imp_proposal_df", "imp_low_ess_threshold", "imp_adapt_passes"];
+
 /// Which objective a SAEM fit reports as its OFV (`saem_ofv`, #2973). Default is NONMEM's
 /// `SAEMOBJ` (not a likelihood; AIC/BIC `None`); the FOCE/Laplace value stays on
 /// [`SaemObjective::foce_ofv`].
@@ -11654,14 +11789,19 @@ impl FitOptions {
         let mut applicable: std::collections::BTreeSet<&'static str> =
             std::collections::BTreeSet::new();
         applicable.extend(framework_keys().iter().copied());
-        for &m in &chain {
-            applicable.extend(method_specific_keys(m).iter().copied());
-        }
         let mut method_only: std::collections::BTreeSet<&'static str> =
             std::collections::BTreeSet::new();
         for &m in &chain {
             method_only.extend(method_specific_keys(m).iter().copied());
         }
+        // The `saem_ofv = imp` readout runs the importance-sampling evaluator on these
+        // options, so its seed and proposal keys are read (#3318). The readout runs only
+        // when SAEM ends the chain; `imp_samples` / `imp_adapt_samples` are overridden by
+        // the `saem_ofv_*` counts and stay unread.
+        if chain.last() == Some(&EstimationMethod::Saem) && self.saem_ofv == SaemOfv::Imp {
+            method_only.extend(SAEM_IMP_READOUT_KEYS.iter().copied());
+        }
+        applicable.extend(method_only.iter().copied());
         let chain_label: String = if chain.len() == 1 {
             chain[0].label().to_string()
         } else {
@@ -12047,6 +12187,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "saem_imh_defensive",
             "saem_imh_min_obs_per_eta",
             "omega_burnin",
+            "saem_px",
             "conddist",
             "saem_conddist",
             "conddist_nsamp",

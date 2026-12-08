@@ -5279,8 +5279,8 @@ fn one_column_message(
 }
 
 /// `` `A` ``, `` `A` and `B` ``, `` `A`, `B` and `C` ``.
-fn and_list(names: &[String]) -> String {
-    let ticked: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+pub(crate) fn and_list<S: AsRef<str>>(names: &[S]) -> String {
+    let ticked: Vec<String> = names.iter().map(|n| format!("`{}`", n.as_ref())).collect();
     match ticked.split_last() {
         None => String::new(),
         Some((last, [])) => last.clone(),
