@@ -370,6 +370,10 @@ For each subject, the `DV` codes of its rows on `cmt`, in record order, form a c
 - **The first record is conditioned on** — it contributes nothing, as in a
   `PREVIOUS`-DV `$PRED` where the first record of an individual has no previous value.
   There is no `init` / stationary distribution.
+  A subject with one record on the chain therefore scores nothing on it; when
+  `[data_selection]` leaves a dosed subject with only that one record, the reader warns
+  that the subject contributes nothing to the likelihood
+  ([#3207](https://github.com/FeRx-NLME/ferx-core/issues/3207)).
 - **A step is a record, not a time unit.** `P_k` does not depend on the spacing of the
   records; irregular intervals are accepted and each step uses the same per-record
   probability. To make a probability depend on time, reference `TIME`.
@@ -430,11 +434,12 @@ As for the CTMM, IOV (κ) is not supported.
 ## Current limitations
 
 - DTMM: drug-driven (state-dependent) transition probabilities (after
-  [#2510](https://github.com/FeRx-NLME/ferx-core/issues/2510)), simulation / prediction,
-  and an `init` / stationary distribution for the first record — planned.
+  [#2510](https://github.com/FeRx-NLME/ferx-core/issues/2510)) and an `init` / stationary
+  distribution for the first record — planned. DTMM simulation and prediction are in
+  [DTMM](../estimation/dtmm.qmd#simulation-and-prediction).
 - The matrix (`q12 = …`) spelling and an `init` occupancy vector — planned.
-- Simulation / prediction of a CTMM endpoint — planned (`simulate()` refuses both
-  families with `E_CTMM_UNSUPPORTED`).
+- Simulation / prediction of a CTMM endpoint — planned (`simulate()` refuses it with
+  `E_CTMM_UNSUPPORTED`).
 - A drug/PD-driven intensity requires an ODE model and a state referenced **directly** in the
   transition; analytic (closed-form) PK as a driver is planned.
 - Estimators: `focei` (default), `saem`, and `imp`. Gauss–Newton (`gn`/`gn_hybrid`) is

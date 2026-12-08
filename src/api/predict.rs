@@ -3,6 +3,8 @@
 use super::*;
 use crate::diagnostics::{first_error, EngineError};
 use crate::pk;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 /// Predict concentrations for a population using given parameters (no random effects).
 ///
@@ -186,6 +188,9 @@ pub(crate) fn predict_diag_undrained(
     #[cfg(feature = "survival")]
     first_error(&check_survival_tv_covariates(model, population))?;
     first_error(&check_analytic_readout_support(model, population))?;
+    // An observed CMT with no `y[CMT=N]` / per-CMT scaling entry reads back as NaN (#3225);
+    // refuse it as `E_PER_CMT_SCALING`, as fit() does.
+    first_error(&check_per_cmt_scaling(model, population))?;
     first_error(&check_absorption_dosing(model, population))?;
     // CTMM (#759) has no prediction path: its records live in `obs_records`, which the
     // Gaussian loop below never visits, so a CTMM-only model would silently return an
@@ -203,10 +208,10 @@ pub(crate) fn predict_diag_undrained(
     // are simply absent, exactly as a binary endpoint's are (occupancy prediction is #820).
     #[cfg(feature = "markov")]
     if model.has_dtmm() && population.subjects.iter().all(|s| s.obs_times.is_empty()) {
-        return Err(crate::entry_refusals::ctmm_unsupported(
-            "predict() does not support a [markov_model] `type = dtmm` endpoint yet, and this \
-             population has no continuous observations either — so the call would return an \
-             empty vec. DTMM state prediction is a later slice.",
+        return Err(crate::entry_refusals::dtmm_unsupported(
+            "predict() returns continuous predictions only, and this population has none — so \
+             the call would return an empty vec. A [markov_model] `type = dtmm` endpoint's \
+             one-step state probabilities come from predict_categorical().",
         ));
     }
     #[cfg(feature = "markov")]
@@ -311,7 +316,10 @@ pub struct PredictionResult {
 }
 
 /// Category probabilities for every binary-endpoint record in the population
-/// (#760 Slice 1b) — the categorical analogue of [`predict_survival`].
+/// (#760 Slice 1b) — the categorical analogue of [`predict_survival`]. Also the mean count of
+/// every count record (#2877) and, with the `markov` feature, the one-step state
+/// probabilities of every `[markov_model] type = dtmm` record after a subject's first,
+/// conditioned on the observed previous state and indexed in `states = [...]` order (#3319).
 ///
 /// [`predict`] cannot serve this: its [`PredictionResult`] carries a single `f64`,
 /// and a categorical prediction is a probability vector (§8.8.1). It is a separate
@@ -334,7 +342,8 @@ pub struct PredictionResult {
 /// (`E_THETA_LEVELS_DATA_MISMATCH`, #1762), and a covariate the model reads anywhere that the
 /// data lacks: model-wide, as `predict_diag` checks it, so the selector of a
 /// covariate-selected `[error_model]` is required though this entry never reads it
-/// (`E_MISSING_COVARIATE`). These are the only checks it makes.
+/// (`E_MISSING_COVARIATE`). A DTMM record `fit()` would refuse is `E_CTMM_RECORDS`. These
+/// are the only checks it makes.
 #[cfg(feature = "survival")]
 pub fn predict_categorical(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
@@ -361,11 +370,20 @@ pub fn predict_categorical(
     // A categorical value outside its relation's levels takes the reference factor
     // on the linear predictor too (#1740).
     first_error(&check_covariate_levels(model, population))?;
+    // A DTMM record is predicted from its observed previous state (#3319): an undeclared
+    // code, out-of-order times or an undeclared observed step are refused as `fit()`
+    // refuses them, not skipped.
+    #[cfg(feature = "markov")]
+    if model.has_dtmm() {
+        first_error(&super::validation::check_ctmm_records(model, population))?;
+    }
     let zero_eta = vec![0.0_f64; model.n_eta + model.n_kappa];
     let mut results = Vec::new();
     for subject in &population.subjects {
         crate::categorical::predict_binary(model, subject, &params.theta, &zero_eta, &mut results);
         crate::categorical::predict_count(model, subject, &params.theta, &zero_eta, &mut results);
+        #[cfg(feature = "markov")]
+        crate::markov::dtmm::predict_dtmm(model, subject, &params.theta, &zero_eta, &mut results);
     }
     Ok(results)
 }

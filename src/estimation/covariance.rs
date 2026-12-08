@@ -4,6 +4,8 @@
 //! and the progress reporter all live here. `outer_optimizer` retains only the
 //! population optimizers, the outer-gradient family, `OuterResult`, and
 //! `pop_nll`/`pop_nll_opts` (imported below).
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::cold_sort::ColdSort;
 use crate::estimation::cov_diagnostics::{
@@ -1048,7 +1050,7 @@ const COV_STENCIL_ODE_MAX_STEPS_FACTOR: usize = 10;
 ///
 /// Keyed on the twin's *existence*, not on [`OdeToleranceFacts::from_route`]'s per-subject
 /// walk: the flip-flop reroute ([`crate::pk::effective_model_for_eval`]) is decided per
-/// `(θ, η)`, so a transit / inverse-Gaussian subject can reach its twin at a perturbed stencil
+/// `(θ, η)`, so an inverse-Gaussian subject can reach its twin at a perturbed stencil
 /// point only, which no per-subject prediction sees (#520 review). Arming the override on a
 /// model whose subjects never integrate changes no number; it costs a pool lease.
 fn cov_ode_override(
@@ -4141,6 +4143,8 @@ mod nn_reg_tests;
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use ferx_model::internal::*;
     // The moved cov-specific unit tests remain in `outer_optimizer`'s test module
     // (they reach the moved symbols via the cross-module import added there). The
     // `run_covariance_step` gate + match is exercised end-to-end by every
@@ -7056,3 +7060,7 @@ mod tests {
         assert_starts_at_modes("S-matrix FD score", &rec, |_| true, &pop, &etas, &kappas);
     }
 }
+
+#[cfg(test)]
+#[path = "covariance_multidose_fd_tests.rs"]
+mod multidose_fd_tests;

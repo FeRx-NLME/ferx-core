@@ -581,6 +581,47 @@ fn an_observed_cmt_with_no_readout_entry_is_an_error_on_every_readout() {
     }
 }
 
+/// #3225: `predict()` and `simulate()` refuse the #1457 case as `fit()` does. They ran
+/// `check_analytic_readout_support` but not `check_per_cmt_scaling`, so an observed CMT with
+/// no `y[CMT=N]` entry read back as NaN rows with no diagnostic (`read_observable`), on every
+/// engine. One fixture per readout leg (`[odes]`, analytic, compartment-free). Observations on
+/// the declared CMTs are the control, which must still predict and simulate finite values.
+/// Mutations: drop the call in `predict_diag_undrained` -> the predict assertion reddens; drop
+/// it in `DrawIndependentChecked::run` -> the simulate one does.
+#[test]
+fn predict_and_simulate_refuse_an_observed_cmt_with_no_readout_entry() {
+    let declared = "  y[CMT=1] = central / V\n  y[CMT=2] = central / V";
+    let models = [
+        (per_cmt_readout_model(declared), "scaling"),
+        (per_cmt_analytic_readout_model(declared), "scaling"),
+        (compartment_free_readout_model(), "structural_model"),
+    ];
+    let opts = SimulateOptions { seed: Some(7), ..Default::default() };
+    let uncovered = population(OBS_CMT_1_2_3);
+    let covered = population(OBS_BOTH_CMTS);
+    for (m, block) in &models {
+        let assert_refused = |entry: &str, err: crate::diagnostics::EngineError| {
+            assert_eq!(err.code(), Some("E_PER_CMT_SCALING"), "{entry} [{block}]: {err}");
+            assert_eq!(err.block(), Some(*block), "{entry}: {err}");
+            let msg = err.to_string();
+            assert!(msg.contains("missing entries for observed CMTs [3]"), "{entry}: {msg}");
+        };
+        let predicted = predict_diag(m, &uncovered, &m.default_params);
+        assert_refused("predict", predicted.expect_err("predict must refuse, not return NaN"));
+        let simulated = simulate_with_options_diag(m, &uncovered, &m.default_params, 1, &opts);
+        assert_refused("simulate", simulated.expect_err("simulate must refuse, not return NaN"));
+
+        // The control: covered CMTs predict and simulate finite values.
+        let rows = predict_diag(m, &covered, &m.default_params).expect("covered predict");
+        assert!(!rows.results.is_empty(), "[{block}] control predicted no rows");
+        assert!(rows.results.iter().all(|r| r.pred.is_finite()), "[{block}] non-finite pred");
+        let sim = simulate_with_options_diag(m, &covered, &m.default_params, 1, &opts)
+            .expect("covered simulate");
+        assert!(!sim.results.is_empty(), "[{block}] control simulated no rows");
+        assert!(sim.results.iter().all(|r| r.ipred.is_finite()), "[{block}] non-finite ipred");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The rendered list
 // ---------------------------------------------------------------------------

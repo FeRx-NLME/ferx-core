@@ -26,6 +26,8 @@ Each line assigns a PK parameter using an arithmetic expression that can referen
   parse error (`Bad number: 1e`). `[structural_model]` expressions read literals
   the same way.
 
+A parameter name may not start with `__cmt_` (any case): `[derived]` reads `__cmt_<i>` as `compartments[i]`, so the parse refuses it (#3465). The same holds for theta, eta and ODE state names.
+
 ## Evaluation Order
 
 Statements are evaluated top to bottom, so a name must be **declared before it is
@@ -591,12 +593,20 @@ What follows from the removal:
 - **Seeded stochastic methods** (`saem`, `imp`, `impmap`, `bayes`, `vi`) and simulation draw a
   different stream, since it follows the η count.
 
-A placeholder **stays** when anything but those four blocks reads it: `iiv_on_ruv = NAME`, a
-`[mixture]` per-class override, an endpoint block (`[binary_model]`, `[event_model]`, …),
-`frem_predictions`, or a second line of `[parameters]` that mentions it; a zero-`FIX` `kappa` is
-not an `omega` and stays too. None is removed when that would leave the model with no η, since
-`saem`, `imp`, `impmap` and `bayes` refuse a model without one. A placeholder that stays behaves
-as below.
+A zero-`FIX` `kappa` (or an all-zero `FIX` `block_kappa`) goes the same way (#3201): NONMEM holds
+a zero-`FIX` IOV block at 0 too, and a κ is carried once per occasion, so it costs more than an η.
+An η read by an endpoint block (`[binary_model]`, `[event_model]`, `[count_model]`,
+`[markov_model]`, unnamed or named) is removed too: those blocks read it as a plain value. Only
+their expressions are rewritten; a key's metadata (`family = exponential`, `states = [...]`) is
+left as written, whatever word it spells.
+
+A placeholder **stays** when anything else reads it: `iiv_on_ruv = NAME`, a `[mixture]` per-class
+override, `frem_predictions`, `[eta_shape]`, a second line of `[parameters]` that mentions it, or
+a `prior(...)` on its own line (refused, as a prior on any fixed parameter is).
+No η is removed when that would leave the model with no η, since `saem`, `imp`, `impmap` and
+`bayes` refuse a model without one, and no κ when that would leave the model with no κ. (A nested
+`level` whose only κ goes is left with none, which is allowed.) A placeholder that stays behaves as
+below.
 
 In a **simulation** (`simulate`, VPC, `simulate_adaptive`, the NPDE reference distribution) a zero
 `omega` or `kappa` that stays draws exactly `ETA_CL = 0` for every subject, as NONMEM's
@@ -940,23 +950,20 @@ the CLI and `format_summary()` never print them:
 | Option | Adds |
 |---|---|
 | `type_tag` | `[log-normal]`, `[additive]`, `[logit]` or `[custom]` after the name |
-| `typical_value_spread` | inside the note, for an ETA linked to a θ (`TVV + ETA_V`, `inv_logit(TH + ETA)`): an additive ETA's `CV% = … at TVV = …` (its SD over the θ, for a positive θ declared non-negative only), and a logit ETA's `+/-1 SD = [lo, hi]` on the probability scale |
+| `typical_value_spread` | inside the note, for an ETA linked to a θ (`TVV + ETA_V`, `inv_logit(TH + ETA)`): an additive ETA's `+/-1 SD = [lo, hi] at TVV = …` (the θ minus and plus the SD), and a logit ETA's `+/-1 SD = [lo, hi]` on the probability scale |
 | `init_as_sd` | `[initial specified as SD]` after an ETA declared `omega NAME ~ X (sd)` |
 
-A CV% is a relative spread, so it is shown only for a θ that is a positive
-quantity: an estimate above 0 whose lower bound is 0 or more, as in
-`theta TVCL(5, 0.01, 100)`. A θ whose lower bound lets it go negative, such as
-`theta TVE0(0, -50, 50)` in `E0 = TVE0 + ETA_E0`, is a location (an intercept or
-an offset); its CV% would grow without limit as the estimate nears 0, so its row
-shows the SD alone. This is the same rule the optimizer uses to decide which θs
-are sign-constrained. When the bounds are unknown (a result built by hand, or
-a `.fitrx` saved before the bound was recorded), an estimate above 0 alone decides.
+An additive ETA's spread is the range `[θ − SD, θ + SD]`, not a CV%
+(#3250). `SD/θ·100` grows without limit as the estimate nears 0, which a θ
+held at a lower bound of 0 does, and changes sign for a θ that may go negative,
+such as `theta TVE0(0, -50, 50)` in `E0 = TVE0 + ETA_E0` (an intercept or an
+offset). The range is finite and exact for every θ.
 
-The ±1 SD range is centred on the θ on the logit scale: the θ itself, or
+A logit ETA's ±1 SD range is centred on the θ on the logit scale: the θ itself, or
 `logit(θ)` when the θ's transform is `LogitProbability` (it is a probability).
 The spread goes wherever the note goes, so a failed covariance step drops it
-too. The view's `eta_linked_thetas` carries each ETA's θ name, estimate,
-transform and lower bound, resolved by name like the types. An ETA whose uses link different θs
+too. The view's `eta_linked_thetas` carries each ETA's θ name, estimate and
+transform, resolved by name like the types. An ETA whose uses link different θs
 has none.
 
 ## Covariate Detection

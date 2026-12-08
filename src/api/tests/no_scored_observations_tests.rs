@@ -24,6 +24,7 @@
 //! Asserted by code and message at the check level and at `fit()` (an `EngineError` since #1772).
 
 use super::*;
+use crate::diagnostics::EngineError;
 
 const CODE: &str = "E_NO_SCORED_OBSERVATIONS";
 /// S1: the count, which every refusal carries.
@@ -75,12 +76,19 @@ const ONE_OBS: &str = "ID,TIME,DV,AMT,EVID,MDV,CMT\n1,0,.,100,1,1,1\n1,1,2.1,.,0
 
 /// A model file (with an optional `[data_selection]` body) and a dataset, in a temp dir.
 fn files(selection: Option<&str>, csv: &str) -> (tempfile::TempDir, String, String) {
+    files_for(MODEL, selection, csv)
+}
+
+/// [`files`] for another model text.
+fn files_for(
+    model_text: &str, selection: Option<&str>, csv: &str,
+) -> (tempfile::TempDir, String, String) {
     let dir = tempfile::tempdir().unwrap();
     let model = dir.path().join("m.ferx");
     let data = dir.path().join("d.csv");
     let text = match selection {
-        Some(s) => format!("{MODEL}\n[data_selection]\n  {s}\n"),
-        None => MODEL.to_string(),
+        Some(s) => format!("{model_text}\n[data_selection]\n  {s}\n"),
+        None => model_text.to_string(),
     };
     std::fs::write(&model, text).unwrap();
     std::fs::write(&data, csv).unwrap();
@@ -94,10 +102,16 @@ fn coded(report: &CheckReport) -> Vec<&Diagnostic> {
 }
 
 /// `ferx check --data` and the file-path fit on one cell: returns the single diagnostic's
-/// message and `fit()`'s error, after asserting the code fires exactly once and the fit is
-/// refused with the same text.
-fn refused(selection: Option<&str>, csv: &str) -> (String, String) {
-    let (_dir, model, data) = files(selection, csv);
+/// message and `fit()`'s error, after asserting the code fires exactly once, the fit is
+/// refused with the same text, and the refusal carries the reader warnings check reports
+/// (#3209).
+fn refused(selection: Option<&str>, csv: &str) -> (String, EngineError) {
+    refused_for(MODEL, selection, csv)
+}
+
+/// [`refused`] for another model text.
+fn refused_for(model_text: &str, selection: Option<&str>, csv: &str) -> (String, EngineError) {
+    let (_dir, model, data) = files_for(model_text, selection, csv);
     let report = validate_model_file(&model, Some(&data));
     let hits = coded(&report);
     assert!(!report.valid, "check must fail: {:?}", report.diagnostics);
@@ -107,10 +121,40 @@ fn refused(selection: Option<&str>, csv: &str) -> (String, String) {
         .map(|(r, _)| r.ofv)
         .expect_err("fit must refuse a population with nothing to score");
     assert_eq!(err.code(), Some(CODE), "fit() and check carry one code");
-    let err = err.to_string();
-    assert_eq!(err, hits[0].message, "fit() and check carry one message");
-    assert!(err.contains(S1_CONSEQUENCE), "S1's consequence: {err}");
+    assert_eq!(err.message(), hits[0].message, "fit() and check carry one message");
+    assert!(err.message().contains(S1_CONSEQUENCE), "S1's consequence: {err}");
+    // Every warning check reports on this pair is a data-reader warning, so the refusal
+    // carries exactly those, and `Display` shows each after the message (#3209).
+    let check_warnings: Vec<&str> =
+        report.diagnostics.iter().filter(|d| d.is_warning()).map(|d| d.message.as_str()).collect();
+    assert_eq!(err.warnings(), check_warnings, "fit() and check carry one set of warnings");
+    let shown = err.to_string();
+    for w in err.warnings() {
+        assert!(shown.contains(&format!("\nWarning: {w}")), "Display shows {w}: {shown}");
+    }
     (hits[0].message.clone(), err)
+}
+
+/// **#3209 — an `accept` on a column the data lacks.** The clause never matches, so it
+/// empties the population and the fit is refused. Before #3209 the refusal dropped the
+/// reader's `W_FILTER_COLUMN_ABSENT`, the one finding that names the column, so `fit`
+/// printed only the count and `ferx check` printed both. Mutation: drop the `map_err`
+/// in `fit()` → the refusal carries no warning and this test dies (as does `refused`'s
+/// warning-set equality on every cell whose reader warned).
+#[test]
+fn an_accept_on_an_absent_column_is_refused_naming_the_column() {
+    let (msg, err) = refused(Some("accept = STUDY == 7"), WITH_OBS);
+    assert!(msg.contains("has 0 subject(s)") && msg.contains(S2), "S1 + S2: {msg}");
+    let absent: Vec<&String> =
+        err.warnings().iter().filter(|w| w.starts_with("W_FILTER_COLUMN_ABSENT")).collect();
+    assert_eq!(absent.len(), 1, "one absent-column warning: {:?}", err.warnings());
+    assert!(
+        absent[0]
+            .contains("`accept` conditions on STUDY never match, so they exclude every record"),
+        "it names the column and says what an `accept` on it costs: {}",
+        absent[0]
+    );
+    assert!(err.to_string().contains("\nWarning: W_FILTER_COLUMN_ABSENT"), "{err}");
 }
 
 /// **Z1 — R1 and R3 side by side: the gate's two branches in one test.**
@@ -151,6 +195,35 @@ fn a_filter_that_empties_every_subject_is_refused_naming_the_filter() {
     assert!(r2.contains(S2), "R2 S2: {r2}");
     assert!(r2.contains("2 subject(s) entirely"), "R2 S2 subjects: {r2}");
     assert!(!r2.contains(S3), "R2: {r2}");
+}
+
+/// **#3190 — R2 on a model that reads a covariate.** With no subject left, no subject
+/// carries `WT`, so the covariate check used to run first and refuse with "in the data but
+/// were not read as covariates: WT", a symptom of the empty population. The zero-subject
+/// refusal must win `fit()`'s first error and be the only error `ferx check` reports.
+///
+/// Mutation: delete the empty-population early return in `check_model_data_rule_at` →
+/// `fit()` names `E_MISSING_COVARIATE` and this dies.
+#[test]
+fn a_filter_that_empties_every_subject_wins_over_a_covariate_read() {
+    let model = MODEL
+        .replace("V  = TVV", "V  = TVV * (WT / 70)")
+        .replace("[structural_model]", "[covariates]\n  WT continuous\n\n[structural_model]");
+    let csv = "ID,TIME,DV,AMT,EVID,MDV,CMT,WT\n\
+               1,0,.,100,1,1,1,70\n1,1,2.1,.,0,0,1,70\n1,4,1.9,.,0,0,1,70\n\
+               2,0,.,100,1,1,1,80\n2,1,2.4,.,0,0,1,80\n2,4,2.0,.,0,0,1,80\n";
+    // Control: without the filter the pair passes every check.
+    let (_dir, m, d) = files_for(&model, None, csv);
+    let report = validate_model_file(&m, Some(&d));
+    assert!(report.valid, "control: {:?}", report.diagnostics);
+
+    let (msg, _) = refused_for(&model, Some("ignore = TIME >= 0"), csv);
+    assert!(msg.contains("has 0 subject(s)") && msg.contains(S2), "S1 + S2: {msg}");
+    let (_dir, m, d) = files_for(&model, Some("ignore = TIME >= 0"), csv);
+    let report = validate_model_file(&m, Some(&d));
+    let errors: Vec<&str> =
+        report.diagnostics.iter().filter(|d| d.is_error()).map(|d| d.code.as_str()).collect();
+    assert_eq!(errors, [CODE], "the only error is the zero-subject one: {:?}", report.diagnostics);
 }
 
 /// **Z1 — R7: a filter that removed only dose rows is not blamed.** `ignore = TIME >= 0` on

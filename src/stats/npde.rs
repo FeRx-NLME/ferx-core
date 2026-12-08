@@ -66,7 +66,10 @@
 //! (`FitResult::iov_occasion`) and the labels are derived here, as `fit()` derives
 //! them (#1980). A subject still carrying no label is scored at κ = 0, which
 //! [`compute_npde_npd_diag`] reports as `W_IOV_NO_OCCASIONS`.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
+use crate::propensity_match::MatchMethod;
 use crate::stats::special::normal_inv_cdf;
 use crate::types::{BloqMethod, CompiledModel, IovOccasionRule, ModelParameters, Population};
 use nalgebra::{DMatrix, DVector};
@@ -74,9 +77,7 @@ use rand::SeedableRng;
 use rand_distr::{Distribution, Normal};
 
 #[cfg(feature = "survival")]
-pub(crate) use super::npde_tte::fit_time_warnings;
-#[cfg(feature = "survival")]
-pub use super::npde_tte::{compute_tte_npde, TteNpde};
+pub use super::npde_tte::{compute_tte_npde, compute_tte_npde_for_fit, TteNpde};
 
 /// Seed used when the caller leaves `npde_seed` unset, so the diagnostic is
 /// reproducible across invocations.
@@ -155,11 +156,24 @@ pub struct SubjectNpde {
 /// at κ = 0. `None`, `Some(Column)` or a model with no κ uses the population's
 /// labels as given. [`compute_npde_npd_diag`] also reports the subjects left
 /// without a label.
+///
+/// # Propensity-score matching
+///
+/// `match_method = Some(m)` matches the reference η to the subjects' posthoc η, as
+/// `SimulateOptions::match_method` does for a VPC (#396, #3388), for adaptively dosed
+/// data whose design carries η. The posthoc η come from one MAP pass at `params`, the
+/// pass the matched simulation runs; per replicate, one η per subject is drawn from
+/// N(0, Ω) on that replicate's own stream and assigned by `m` under the Ω Mahalanobis
+/// metric. Only η is matched: κ and ε are drawn as without matching, from the
+/// subject's stream. A FREM model is matched on its whole η, covariate η included.
+/// `None` is the unmatched reference, unchanged. Matching is refused with
+/// `E_PROPENSITY_INPUT` on a `[mixture]` model, an empty population, a subject with no
+/// observations or a non-finite `DV`; a non-finite posthoc η is an uncoded `Err`.
 pub fn compute_npde_npd(
     model: &CompiledModel, population: &Population, params: &ModelParameters, nsim: usize,
-    seed: Option<u64>, iov_occasion: Option<&IovOccasionRule>,
+    seed: Option<u64>, iov_occasion: Option<&IovOccasionRule>, match_method: Option<MatchMethod>,
 ) -> Result<Vec<SubjectNpde>, crate::diagnostics::EngineError> {
-    compute_npde_npd_diag(model, population, params, nsim, seed, iov_occasion)
+    compute_npde_npd_diag(model, population, params, nsim, seed, iov_occasion, match_method)
         .map(|(scores, _warnings)| scores)
 }
 
@@ -179,7 +193,7 @@ pub fn compute_npde_npd(
 /// As [`compute_npde_npd`].
 pub fn compute_npde_npd_diag(
     model: &CompiledModel, population: &Population, params: &ModelParameters, nsim: usize,
-    seed: Option<u64>, iov_occasion: Option<&IovOccasionRule>,
+    seed: Option<u64>, iov_occasion: Option<&IovOccasionRule>, match_method: Option<MatchMethod>,
 ) -> Result<(Vec<SubjectNpde>, Vec<String>), crate::diagnostics::EngineError> {
     // A model-side occasion rule's labels first (#1980), so the checks and the κ draw
     // below see them: `fit()` derives them on its own copy (`fitted_population`), and a
@@ -262,6 +276,13 @@ pub fn compute_npde_npd_diag(
     // each replicate first draws the subject's class, keyed off `base_seed` (#2163), so the
     // reference is the fitted mixture's predictive distribution rather than class 1's.
     let classes = crate::api::SimClasses::new(model, params, base_seed)?;
+    // Propensity-score matching (#3388): replicate k's η are drawn as one pool for the
+    // whole population and assigned to subjects by their posthoc η, so the draws are
+    // made here, per replicate, before the per-subject walk reads them back.
+    let matched = match match_method {
+        Some(method) => Some(matched_etas(model, population, params, nsim, base_seed, method)?),
+        None => None,
+    };
     let scores = crate::pool::install_on_engine_pool(|| {
         crate::par::map(population.subjects.len(), |i| {
             let subject = &population.subjects[i];
@@ -322,9 +343,15 @@ pub fn compute_npde_npd_diag(
                 let params = class.params;
                 let ruv_mult = ruv_mult_by_class[class.index]
                     .get_or_insert_with(|| model.ruv_obs_mult(subject, &params.theta));
-                // η ~ N(0, Ω) via the Cholesky factor; pad zero kappas for IOV.
-                let z: Vec<f64> = (0..n_eta).map(|_| normal.sample(&mut rng)).collect();
-                let eta = class.eta_factor * DVector::from_column_slice(&z);
+                // η ~ N(0, Ω) via the Cholesky factor, or the replicate's matched draw
+                // (no draw from the subject's stream then); pad zero kappas for IOV.
+                let eta = match &matched {
+                    Some(etas) => etas[k][i].clone(),
+                    None => {
+                        let z: Vec<f64> = (0..n_eta).map(|_| normal.sample(&mut rng)).collect();
+                        class.eta_factor * DVector::from_column_slice(&z)
+                    }
+                };
                 let mut eta_slice: Vec<f64> = eta.iter().copied().collect();
                 eta_slice.resize(n_eta + model.n_kappa, 0.0);
                 flip_flop.observe(model, subject, &params.theta, &eta_slice);
@@ -421,6 +448,37 @@ pub fn compute_npde_npd_diag(
         .collect();
     warnings.extend(flip_flop.npde_reference_warning(model));
     Ok((scores, warnings))
+}
+
+/// The propensity-matched η of every replicate (#3388), `etas[k][i]` for replicate `k`
+/// and subject `i`: the subjects' posthoc η from one MAP pass
+/// (`crate::api::propensity_fitted_etas`, the pass `simulate_with_options` matches
+/// on), then per replicate a pool drawn and assigned by
+/// `crate::propensity_match::draw_matched_etas`. Replicate `k`'s pool comes from
+/// `crate::propensity_match::pool_rng(base_seed, k)`, apart from the subjects' `[i]`
+/// streams, so the replicates are assigned in parallel and reproducibly, and the matched
+/// `simulate_with_options` at the same seed draws the same η per subject and replicate.
+fn matched_etas(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, nsim: usize,
+    base_seed: u64, method: MatchMethod,
+) -> Result<Vec<Vec<DVector<f64>>>, crate::diagnostics::EngineError> {
+    let fitted = crate::api::propensity_fitted_etas(model, population, params, "Score the NPDE")?;
+    let crate::api::SimClasses::Single { eta_factor, .. } =
+        crate::api::SimClasses::new(model, params, base_seed)?
+    else {
+        unreachable!("propensity matching is refused on a [mixture] model")
+    };
+    Ok(crate::pool::install_on_engine_pool(|| {
+        crate::par::map(nsim, |k| {
+            crate::propensity_match::draw_matched_etas(
+                &mut crate::propensity_match::pool_rng(base_seed, k),
+                &eta_factor,
+                &fitted,
+                &params.omega.inv,
+                method,
+            )
+        })
+    }))
 }
 
 /// Per-observation empirical-CDF normal scores, without decorrelation. Rows
@@ -631,6 +689,10 @@ mod block_sigma_tests;
 mod pwres_tests;
 
 #[cfg(test)]
+#[path = "npde_match_tests.rs"]
+mod match_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
@@ -670,13 +732,15 @@ mod tests {
         };
         let params = model.default_params.clone();
 
-        let ok = compute_npde_npd(&model, &pop([1.0, 2.0, 2.0]), &params, 200, Some(1740), None)
-            .expect("listed levels only");
+        let ok =
+            compute_npde_npd(&model, &pop([1.0, 2.0, 2.0]), &params, 200, Some(1740), None, None)
+                .expect("listed levels only");
         assert_eq!(ok.len(), 3);
         assert!(ok.iter().all(|s| s.npd.iter().all(|v| v.is_finite())));
 
-        let e = compute_npde_npd(&model, &pop([1.0, 2.0, 4.0]), &params, 200, Some(1740), None)
-            .expect_err("an unlisted level must be refused");
+        let e =
+            compute_npde_npd(&model, &pop([1.0, 2.0, 4.0]), &params, 200, Some(1740), None, None)
+                .expect_err("an unlisted level must be refused");
         assert!(e.to_string().contains("`GRP` takes [4.0] in this data"), "{e}");
         // #1746: the refusal carries `ferx check`'s code.
         assert_eq!(e.code(), Some("E_COV_LEVEL_UNKNOWN"), "{e}");
@@ -703,8 +767,8 @@ mod tests {
             exclusions: None,
             warnings: Vec::new(),
         };
-        let out =
-            compute_npde_npd(&model, &population, &params, 1000, Some(506), None).expect("npde");
+        let out = compute_npde_npd(&model, &population, &params, 1000, Some(506), None, None)
+            .expect("npde");
         assert_eq!(out.len(), 1);
         for (j, &npd) in out[0].npd.iter().enumerate() {
             assert!(npd.abs() < 0.25, "row {j}: NPD={npd} not ≈0 — TV covariate snapshot ignored?");
@@ -1008,7 +1072,7 @@ mod tests {
         let seed = Some(734);
 
         let with_iov =
-            compute_npde_npd(&model, &population, &params, nsim, seed, None).expect("npde");
+            compute_npde_npd(&model, &population, &params, nsim, seed, None, None).expect("npde");
         let sd_with = implied_reference_sd(&with_iov);
 
         // Control: Ω_IOV forced to zero. The per-occasion κ draws still happen
@@ -1020,7 +1084,7 @@ mod tests {
             om.matrix.fill(0.0);
         }
         let without_iov =
-            compute_npde_npd(&model, &population, &zero_iov, nsim, seed, None).expect("npde");
+            compute_npde_npd(&model, &population, &zero_iov, nsim, seed, None, None).expect("npde");
         let sd_without = implied_reference_sd(&without_iov);
 
         eprintln!(
@@ -1042,6 +1106,31 @@ mod tests {
         );
     }
 
+    /// #3388: matching assigns only η; the occasion κ is still drawn per occasion, from
+    /// the subject's own stream. With one subject the assignment is the identity, so the
+    /// matched reference is the unmatched one in distribution (the degenerate oracle):
+    /// its spread is `sqrt(ω²_V + ω²_κ)`, not the κ-less `ω_V`. Same 3% band as #734.
+    #[test]
+    fn matched_npde_still_draws_the_occasion_kappa() {
+        let (model, population) = iov_npde_model_and_population();
+        let out = compute_npde_npd(
+            &model,
+            &population,
+            &model.default_params,
+            20_000,
+            Some(734),
+            None,
+            Some(MatchMethod::Optimal),
+        )
+        .expect("npde");
+        let sd = implied_reference_sd(&out);
+        assert!(
+            (sd / IOV_REF_SD - 1.0).abs() < 0.03,
+            "matched reference spread {sd:.5} must keep the κ: sqrt(ω²_V + ω²_κ) = \
+             {IOV_REF_SD:.5}, not ω_V = {BSV_ONLY_SD:.5}"
+        );
+    }
+
     /// A caller-rebuilt `ModelParameters` that drops the IOV block (the #1019
     /// failure mode on the R bridge) must not panic the diagnostic: the
     /// reference falls back to κ = 0 — documented on `compute_npde_npd`, and the
@@ -1052,8 +1141,8 @@ mod tests {
         let (model, population) = iov_npde_model_and_population();
         let mut params = model.default_params.clone();
         params.omega_iov = None;
-        let out =
-            compute_npde_npd(&model, &population, &params, 20_000, Some(734), None).expect("npde");
+        let out = compute_npde_npd(&model, &population, &params, 20_000, Some(734), None, None)
+            .expect("npde");
         let sd = implied_reference_sd(&out);
         assert!(
             (sd / BSV_ONLY_SD - 1.0).abs() < 0.03,
@@ -1077,6 +1166,7 @@ mod tests {
             20_000,
             Some(734),
             Some(&IovOccasionRule::PerDose),
+            None,
         )
         .expect("npde");
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -1097,11 +1187,13 @@ mod tests {
         population.subjects[0].dose_occasions.clear();
         let mut params = model.default_params.clone();
         let (_, warnings) =
-            compute_npde_npd_diag(&model, &population, &params, 20, Some(1), None).expect("npde");
+            compute_npde_npd_diag(&model, &population, &params, 20, Some(1), None, None)
+                .expect("npde");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         params.omega_iov = None;
         let (_, warnings) =
-            compute_npde_npd_diag(&model, &population, &params, 20, Some(1), None).expect("npde");
+            compute_npde_npd_diag(&model, &population, &params, 20, Some(1), None, None)
+                .expect("npde");
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
@@ -1118,9 +1210,16 @@ mod tests {
         let (model, mut population) = iov_npde_model_and_population();
         population.subjects[0].occasions.clear();
         population.subjects[0].dose_occasions.clear();
-        let out =
-            compute_npde_npd(&model, &population, &model.default_params, 20_000, Some(734), None)
-                .expect("npde");
+        let out = compute_npde_npd(
+            &model,
+            &population,
+            &model.default_params,
+            20_000,
+            Some(734),
+            None,
+            None,
+        )
+        .expect("npde");
         let sd = implied_reference_sd(&out);
         assert!(
             (sd / BSV_ONLY_SD - 1.0).abs() < 0.03,

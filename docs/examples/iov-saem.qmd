@@ -85,7 +85,12 @@ ferx examples/warfarin_iov_saem.ferx --data data/warfarin_iov_saem.csv
 Or via the Rust API:
 
 ```rust
-let result = fit_from_files("examples/warfarin_iov_saem.ferx", "data/warfarin_iov_saem.csv")?;
+// Reads `method = saem` and `iov_column = OCC` from the file's `[fit_options]`,
+// as the CLI does. (`fit_from_files` ignores that block: pass the method and
+// `iov_column` on its `FitOptions` instead.)
+let (result, _population) = ferx_core::run_model_with_data(
+    "examples/warfarin_iov_saem.ferx", Some("data/warfarin_iov_saem.csv"),
+)?;
 println!("Omega IOV: {:?}", result.omega_iov);
 ```
 
