@@ -1,0 +1,108 @@
+{
+ "nonmem_version": "7.5.1",
+ "data_file": "kpd_nonlinear_idr.csv",
+ "data_records": 576,
+ "observations": 504,
+ "individuals": 36,
+ "nmtran_warnings": [2],
+ "markers": [
+  "MINIMIZATION TERMINATED",
+  "ROUNDING ERRORS"
+ ],
+ "steps": [
+  {
+   "method": "First Order Conditional Estimation with Interaction",
+   "objv": 2011.928,
+   "objv_without_constant": 2011.928412619266,
+   "objv_with_constant": 2938.218454089576,
+   "function_evaluations": 2656,
+   "etabar": [
+    [0.0025548, -0.0094855, 0.00088497]
+   ],
+   "etabar_se": [
+    [0.047935, 0.029937, 0.033837]
+   ],
+   "p_val": [
+    [0.95749, 0.75136, 0.97913]
+   ],
+   "etashrinksd": [
+    [5.8714, 25.73, 0.25929]
+   ],
+   "etashrinkvr": [
+    [11.398, 44.84, 0.5179]
+   ],
+   "ebvshrinksd": [
+    [5.1516, 25.643, 0.28173]
+   ],
+   "ebvshrinkvr": [
+    [10.038, 44.71, 0.56266]
+   ],
+   "relativeinf": [
+    [87.981, 54.041, 99.378]
+   ],
+   "epsshrinksd": [
+    [9.1023]
+   ],
+   "epsshrinkvr": [
+    [17.376]
+   ],
+   "final": {
+    "theta": [1.04, 8.71, 100.0, 0.0988, 0.784],
+    "omega": {
+     "ETA1": [0.0934],
+     "ETA2": [0.0, 0.0585],
+     "ETA3": [0.0, 0.0, 0.0414]
+    },
+    "sigma": {
+     "EPS1": [9.51]
+    }
+   },
+   "markers": [
+    "MINIMIZATION TERMINATED",
+    "ROUNDING ERRORS"
+   ]
+  }
+ ],
+ "control_stream_as_run": [
+  "$PROBLEM #2970 nonlinear K-PD anchor: FOCEI fit of the NONMEM-simulated responses",
+  "; Same model as kpd_nonlinear_idr_sim.ctl (truth VMAX 1, A50 10, BASE 100, KOUT 0.1,",
+  "; IMAX 0.8; OMEGA 0.1 / 0.1 / 0.04; additive SD 3), fitted from initial estimates",
+  "; deliberately off the truth, with KM* fixed to 1 as Ooi et al. 2020 had to.",
+  "; The ferx twin is examples/kpd_nonlinear_a50.ferx.",
+  "$INPUT ID TIME AMT CMT EVID MDV DV",
+  "$DATA kpd_nonlinear_idr.csv IGNORE=@",
+  "",
+  "$SUBROUTINE ADVAN13 TOL=10",
+  "$MODEL COMP=(VIRT DEFDOSE) COMP=(RESP DEFOBS)",
+  "",
+  "$PK",
+  "VMAX = THETA(1)*EXP(ETA(1))",
+  "A50  = THETA(2)*EXP(ETA(2))",
+  "BASE = THETA(3)*EXP(ETA(3))",
+  "KOUT = THETA(4)",
+  "IMAX = THETA(5)",
+  "KM   = 1",
+  "KIN  = BASE*KOUT",
+  "A_0(2) = BASE",
+  "",
+  "$DES",
+  "INH     = IMAX*A(1)/(A50 + A(1))",
+  "DADT(1) = -VMAX*A(1)/(KM + A(1))",
+  "DADT(2) = KIN*(1 - INH) - KOUT*A(2)",
+  "",
+  "$ERROR",
+  "IPRED = A(2)",
+  "Y     = IPRED + EPS(1)",
+  "",
+  "$THETA (0.01, 0.7, 100)   ; TVVMAX (truth 1)",
+  "$THETA (0.1, 6, 1000)     ; TVA50  (truth 10)",
+  "$THETA (1, 80, 1000)      ; TVBASE   (truth 100)",
+  "$THETA (0.001, 0.15, 10)  ; TVKOUT (truth 0.1)",
+  "$THETA (0.01, 0.6, 1)     ; TVIMAX (truth 0.8)",
+  "$OMEGA 0.05 0.05 0.05",
+  "$SIGMA 16                 ; additive variance (truth 9)",
+  "",
+  "$ESTIMATION METHOD=1 INTERACTION MAXEVAL=9999 PRINT=5 NOABORT SIGDIGITS=4",
+  "$COVARIANCE MATRIX=R UNCONDITIONAL"
+ ]
+}

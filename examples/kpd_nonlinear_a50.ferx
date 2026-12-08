@@ -1,0 +1,64 @@
+# Nonlinear K-PD model driving a turnover response (Ooi et al. 2020), issue #2970.
+#
+# The virtual compartment eliminates by Michaelis-Menten kinetics, and the response
+# is an indirect-response (turnover) model whose production is inhibited by the
+# virtual AMOUNT through A50, the amount giving half the maximal inhibition:
+#
+#   dA/dt = -VMAX * A / (KM + A)
+#   dR/dt = KIN * (1 - IMAX * A / (A50 + A)) - KOUT * R,   R(0) = KIN / KOUT = BASE
+#
+# Under nonlinear elimination the EDK50 form (drive = elimination rate / EDK50) is
+# biased, because EDK50 = CL * EC50 and CL changes with the amount; the A50 form is
+# not (Ooi et al. 2020). VMAX and KM are strongly correlated without concentrations,
+# so KM (in amount units, KM* = KM * V) is fixed to 1, as in that paper. See
+# docs/model-file/kpd.qmd.
+#
+# Run:
+#   cargo run --release -p ferx-cli -- examples/kpd_nonlinear_a50.ferx \
+#       --data data/kpd_nonlinear_a50.csv
+#
+# The data are NONMEM's own simulation (three dose groups, two doses 24 h apart,
+# responses only). This file is the ferx twin of the NONMEM anchor
+# nonmem_anchor/kpd_nonlinear_idr.ctl (ADVAN13); the initial estimates below are
+# that control stream's, deliberately off the simulation truth (VMAX 1, A50 10,
+# BASE 100, KOUT 0.1, IMAX 0.8). tests/kpd_nonmem_anchor.rs compares the two.
+
+[parameters]
+  theta TVVMAX(0.7, 0.01, 100)      # maximal elimination rate of the virtual compartment (mg/h)
+  theta TVA50(6, 0.1, 1000)         # virtual amount giving half the maximal inhibition (mg)
+  theta TVBASE(80, 1, 1000)         # baseline response, KIN / KOUT
+  theta TVKOUT(0.15, 0.001, 10)     # first-order loss of the response (1/h)
+  theta TVIMAX(0.6, 0.01, 1)        # maximal fractional inhibition of KIN
+
+  omega ETA_VMAX ~ 0.05
+  omega ETA_A50  ~ 0.05
+  omega ETA_BASE ~ 0.05
+
+  sigma ADD ~ 16 (variance)         # additive residual error
+
+[individual_parameters]
+  VMAX = TVVMAX * exp(ETA_VMAX)
+  A50  = TVA50 * exp(ETA_A50)
+  BASE = TVBASE * exp(ETA_BASE)
+  KOUT = TVKOUT
+  IMAX = TVIMAX
+  KM   = 1                          # fixed: not identifiable from response data
+  KIN  = BASE * KOUT
+
+[structural_model]
+  ode(states=[virt, resp])
+
+[odes]
+  init(resp) = BASE                 # the response starts at its baseline KIN / KOUT
+  d/dt(virt) = -VMAX * virt / (KM + virt)
+  d/dt(resp) = KIN * (1 - IMAX * virt / (A50 + virt)) - KOUT * resp
+
+[scaling]
+  y = resp
+
+[error_model]
+  DV ~ additive(ADD)
+
+[fit_options]
+  method     = focei
+  ode_reltol = 1e-8                 # the default 1e-4 moves this OFV by ~0.01 (#2970)

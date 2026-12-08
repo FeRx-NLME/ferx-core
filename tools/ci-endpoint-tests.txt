@@ -67,4 +67,5 @@ vpc_cif_self_consistency
 vpc_kmmc_self_consistency
 vpc_rtte_self_consistency
 vpc_tte_self_consistency
+zero_fix_kappa_and_endpoint
 zero_omega_fit

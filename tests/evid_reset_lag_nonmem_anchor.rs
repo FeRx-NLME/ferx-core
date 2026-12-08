@@ -25,8 +25,8 @@
 //! | 5 / 6 | dose 9, EVID=4 10 / EVID=4 8.5, dose 9 | first dose cancelled / both live |
 //! | 7 / 8 | dose row then EVID=3 row, both at 10 / reversed | wiped / live |
 //! | 9 / 10 | as 7 / 8 at lag 0 | wiped / live |
-//! | 11 | 2 h infusion at 9, EVID=3 10 | 0 — but not a discriminating cell: its unlagged window ends at 11, so the reader shifts the reset to 12 (`RESET_SEGMENT_GAP`), past the lagged arrival at 11, and the old arrival rule gave 0 too. IDs 17 and 18 carry this cell |
-//! | 12 | unlagged 4 h infusion at 9, EVID=3 10 | 0 after the reset |
+//! | 11 | 2 h infusion at 9 (lagged arrival 11), EVID=3 10 | **0** — the reset stays at 10 inside the unlagged window (#1609), before the arrival, so the record rule cancels it. Until #1609 the reader shifted the reset to 12, past the arrival, and the old arrival rule gave 0 too |
+//! | 12 | unlagged 4 h infusion at 9, EVID=3 10 | 0 after the reset, which stays at 10 and cuts the running infusion (#1609) |
 //! | 13 / 14 | lag 11, `SS=1` at 10 (II 12), EVID=3 15 / no reset | **0** / live |
 //! | 15 | dose row then EVID=4 row, both at 10 | only the EVID=4 dose |
 //! | 16 | as 1, second dose IV into central | only the IV dose |
@@ -310,6 +310,19 @@ fn the_nonmem_table_straddles_the_record_gate() {
             d.iter().zip(&l).all(|(&a, &b)| b - a > 0.1),
             "ID {live} must carry the dose ID {dead} cancels: {l:?} vs {d:?}"
         );
+    }
+}
+
+/// The premise of IDs 11, 12 and 18 (#1609): each reset at 10 falls inside its infusion's
+/// unlagged window (ending 11, 13, 11) after every earlier record, so the reader leaves it at
+/// 10 and the engines cut the running infusion there, as NONMEM's table does. Until #1609 the
+/// reader moved each one past the window end.
+#[test]
+fn a_reset_inside_a_running_infusion_stays_at_its_written_time() {
+    let pop = pop();
+    for id in ["11", "12", "18"] {
+        let s = pop.subjects.iter().find(|s| s.id == id).expect("ID in the data");
+        assert_eq!(s.reset_times, vec![10.0], "ID {id}");
     }
 }
 

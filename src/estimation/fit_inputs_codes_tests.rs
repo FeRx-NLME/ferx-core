@@ -144,7 +144,14 @@ fn assert_check_agrees(what: &str, model: &Path, data: Option<&Path>, e: &Engine
         .unwrap_or_else(|| panic!("{what}: ferx check reports no error"));
     assert_eq!(Some(d.code.as_str()), e.code(), "{what}: code");
     assert_eq!(d.block.as_deref(), e.block(), "{what}: block");
-    assert_eq!(d.message, e.message(), "{what}: message");
+    // An entry names the file a parse failure is in (#1807); `ferx check` shows the file
+    // beside the diagnostic, so its message is the parser's alone.
+    let named = format!("error parsing the model file {}: ", show(model));
+    assert_eq!(
+        d.message,
+        e.message().strip_prefix(&named).unwrap_or(e.message()),
+        "{what}: message"
+    );
 }
 
 /// The reader's own refusal for `path` under `settings`: `read_population_for`, the
@@ -152,7 +159,7 @@ fn assert_check_agrees(what: &str, model: &Path, data: Option<&Path>, e: &Engine
 /// taken from `read_population_with` would pass through `data_read_diagnostic`, the
 /// code under test, so a classifier that rewrote the message would agree with itself
 /// (review r1 #1).
-fn raw_read(model: &CompiledModel, settings: &crate::api::ReaderSettings, path: &Path) -> String {
+fn raw_read(model: &CompiledModel, settings: &crate::types::ReaderSettings, path: &Path) -> String {
     assert!(
         settings.ignore_exprs.is_empty()
             && settings.accept_exprs.is_empty()
@@ -399,7 +406,10 @@ fn the_re_reads_carry_ferx_checks_codes() {
             r,
             "E_MISSING_BLOCK",
             Some("error_model"),
-            "Missing [error_model] block",
+            &format!(
+                "error parsing the model file {}: Missing [error_model] block",
+                show(&fs.model)
+            ),
         ));
 
         // E_DATA: the data file is gone, at its hash and at each of the three readers.

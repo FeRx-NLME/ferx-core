@@ -80,6 +80,26 @@ surface is flat along the split between the two ω's, and NONMEM stops earlier o
 exact evaluation at ferx's estimates gives 1046.894 too, so the lower value is real. The
 comparisons are `tests/dtmm_nonmem_anchor.rs`.
 
+## Simulation and prediction
+
+`simulate()` draws each subject's chain record by record ([#3319](https://github.com/FeRx-NLME/ferx-core/issues/3319)).
+The dataset is the template: its state records, in record order, are the chain's records,
+and the first record of each subject keeps its data state, which the likelihood
+conditions on too. Each later record's state is drawn from the transition row
+$P_k[s_{k-1}, \cdot]$, evaluated at that record (its `TIME` and covariates) from the
+state **simulated** at the record before, so the data's later states are not read.
+Rows carry the declared state code (the `DV` the data would hold), so a VPC of state
+occupancy reads the simulated rows directly. A record whose transition probabilities
+are not a valid probability matrix is skipped with a warning, and the next record
+draws from the last simulated state.
+
+`predict_categorical()` gives every record after a subject's first the one-step
+probabilities $P_k[s_{k-1}, \cdot]$ at $\eta = 0$, conditioned on the **observed**
+previous state (NONMEM's `PREVIOUS`-DV prediction), indexed in `states = [...]` order,
+with the observed code beside them. $-\sum \log$ of the observed state's probability
+is the likelihood the fit scores. `predict()` returns continuous predictions only, and
+refuses a population with none with `E_DTMM_UNSUPPORTED`.
+
 ## Current scope
 
 - A transition probability may not read an ODE model state (a drug-driven DTMM is refused at
@@ -89,6 +109,7 @@ comparisons are `tests/dtmm_nonmem_anchor.rs`.
   model can be fitted as a `type = ctmm`.
 - A time-varying covariate is refused on a subject that also carries `[event_model]` rows,
   whose state records cannot be matched to per-record covariate values.
-- No `init` / stationary distribution for the first record, and no simulation or
-  prediction yet (`simulate()` refuses with `E_CTMM_UNSUPPORTED`).
+- No `init` / stationary distribution for the first record.
 - IOV (κ) and Gauss–Newton (`gn` / `gn_hybrid`) are refused, as for the CTMM.
+- Simulation needs a dataset: a `[simulation]` design (`ferx --simulate` without `--data`)
+  gives no first state to start a chain from, and is refused with `E_DTMM_UNSUPPORTED`.

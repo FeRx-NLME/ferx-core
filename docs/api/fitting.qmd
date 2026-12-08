@@ -180,7 +180,7 @@ whether a candidate's fit is trustworthy enough to be ranked at all.
 
 ### BIC variants (`bic`)
 
-`FitResult::bic` is the classical `OFV + p · ln(n_obs)`. Pharmpy's `iivsearch`
+`FitResult::bic` is the classical `ofv_data + p · ln(n_obs)`. Pharmpy's `iivsearch`
 and `modelsearch` rank on the Delattre et al. (2014) **mixed** BIC instead, which
 penalises the *random-effects class* of parameters on `ln(n_subjects)` and the
 rest on `ln(n_obs)` — ranking IIV structures on the observation-count BIC
@@ -202,6 +202,10 @@ let fixed  = bic(&result, BicType::Fixed);   // == result.bic
 | `Iiv` | `n_omega · ln(n_subjects)` |
 | `Random` | `n_parameters · ln(n_subjects)` |
 | `Fixed` | `n_parameters · ln(n_obs)` |
+
+Every variant adds its penalty to `ofv_data`, the −2 log L without the penalty
+from any [parameter priors](../estimation/priors.qmd). On a fit without priors
+that is `ofv`.
 
 Class membership follows Pharmpy: every free Ω / Ω_IOV element is random; a θ
 is random when it reaches — directly or through intermediate

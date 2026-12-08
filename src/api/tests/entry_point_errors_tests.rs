@@ -21,6 +21,8 @@
 //! # Tiering
 //!
 //! Tier 1. `fit()` is called, but only on inputs it refuses before its first iteration.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use super::*;
 use crate::diagnostics::EngineError;
@@ -186,6 +188,16 @@ const TWINLESS_TRANSIT: &str = "[parameters]\n  theta TVCL(0.5, 0.001, 50.0)\n  
     pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)\n[scaling]\n  obs_scale = 1\n\
     [error_model]\n  DV ~ proportional(PROP)\n";
 
+/// [`TWINLESS_TRANSIT`] as inverse-Gaussian with `CV² = 1/(2(n+1)) = 0.125`, whose abscissa
+/// `1/(2·MAT·CV²)` is transit's `KTR`: the flip-flop family's fixture since #3258, transit
+/// having no flip-flop regime.
+const TWINLESS_IG_SWITCH: &str = "[parameters]\n  theta TVCL(0.5, 0.001, 50.0)\n  \
+    theta TVV(4.0, 0.1, 500.0)\n  theta TVNTR(3.0, 0.0, 20.0)\n  theta TVMTT(20.0, 0.05, 200.0)\n  \
+    omega ETA_CL ~ 0.09\n  sigma PROP ~ 0.01 (sd)\n[individual_parameters]\n  \
+    CL = TVCL * exp(ETA_CL)\n  V = TVV\n  CV2 = 1 / (2 * (TVNTR + 1))\n  MTT = TVMTT\n\
+    [structural_model]\n  pk one_cpt_ig(cl=CL, v=V, mat=MTT, cv2=CV2)\n[scaling]\n  \
+    obs_scale = 1\n[error_model]\n  DV ~ proportional(PROP)\n";
+
 const DEPOT_READOUT: &str = "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  \
     theta TVV(50.0, 5.0, 500.0)\n  theta TVKA(1.0, 0.01, 10.0)\n  omega ETA_CL ~ 0.09\n  \
     sigma PROP ~ 0.01 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n  \
@@ -291,12 +303,13 @@ fn families() -> Vec<Family> {
             theta: None,
         },
         Family {
-            // ke = CL/V = 2/4 = 0.5 ≥ KTR = (n+1)/MTT = 4/20 = 0.2: the flip-flop regime, on a
+            // ke = CL/V = 2/4 = 0.5 ≥ 1/(2·20·0.125) = 0.2: the IG flip-flop regime, on a
             // model the inert `[scaling]` block leaves without an ODE twin to reroute to.
+            // (The same θ on `TWINLESS_TRANSIT` is served, #3258.)
             name: "flip-flop, no twin (#776)",
             phrase: "flip-flop",
-            code: Some("E_TRANSIT_FLIP_FLOP"),
-            model: parse_model_string(TWINLESS_TRANSIT).expect("parse"),
+            code: Some("E_IG_FLIP_FLOP"),
+            model: parse_model_string(TWINLESS_IG_SWITCH).expect("parse"),
             pop: one(subject_with(vec![bolus()], 1)),
             theta: Some(vec![2.0, 4.0, 3.0, 20.0]),
         },
@@ -533,7 +546,7 @@ fn fit_carries_the_options_check_code() {
 fn fit_refuses_recorded_settings_outside_the_fit_options_domain() {
     let model = parse_model_string(ONE_CPT_IV).expect("parse");
     let pop = accepted_population();
-    let max = crate::estimation::agq::MAX_AGQ_NODES;
+    let max = crate::estimation::gauss_hermite::MAX_AGQ_NODES;
     let foce = |set: &dyn Fn(&mut FitOptions)| {
         let mut o = FitOptions { method: EstimationMethod::Foce, ..FitOptions::default() };
         set(&mut o);
@@ -1108,6 +1121,8 @@ fn no_library_code_re_raises_a_precondition_err_as_a_panic() {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     rust_sources(&root.join("src"), &mut files);
+    // The model layer moved to its own crate in #3041; it is scanned as before.
+    rust_sources(&root.join("crates/ferx-model/src"), &mut files);
 
     let unwrapped_call =
         regex::Regex::new(r"(^|[^\w.])(predict|simulate|simulate_with_seed)\(.*\)\.unwrap\(\)")
@@ -1128,7 +1143,13 @@ fn no_library_code_re_raises_a_precondition_err_as_a_panic() {
         // Stop at an inline `mod tests {` — test code may unwrap freely.
         for (n, line) in text
             .lines()
-            .take_while(|l| !(l.starts_with("mod ") && l.contains("test") && l.ends_with('{')))
+            .take_while(|l| {
+                !(l.trim_start_matches("pub(crate) ")
+                    .trim_start_matches("pub ")
+                    .starts_with("mod ")
+                    && l.contains("test")
+                    && l.ends_with('{'))
+            })
             .enumerate()
         {
             let code = line.trim_start();
