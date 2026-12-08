@@ -8,7 +8,7 @@
 //! objective. On a proportional and a combined error model the two objectives are 34.6 and
 //! 28.3 OFV units apart, so each cell separates them.
 //!
-//! **Tier 2** (every PR): seven evaluations (`maxiter = 0`) and one short fit, all on 10 subjects.
+//! **Tier 2** (every PR): eight evaluations (`maxiter = 0`) and one short fit, all on 10 subjects.
 
 use ferx_core::run_model_with_data;
 use ferx_core::types::FitResult;

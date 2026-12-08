@@ -2085,7 +2085,11 @@ impl ferx_model::types::HeldReason
 pub fn ferx_model::types::HeldReason::as_str(self) -> &'static str
 pub enum ferx_model::types::HessianAnchor
 pub ferx_model::types::HessianAnchor::Exact
+pub ferx_model::types::HessianAnchor::ExactFrozen
 pub ferx_model::types::HessianAnchor::GaussNewton
+impl ferx_model::types::HessianAnchor
+pub fn ferx_model::types::HessianAnchor::frozen_for(self, model: &ferx_model::types::CompiledModel) -> bool
+pub fn ferx_model::types::HessianAnchor::is_exact(self) -> bool
 pub enum ferx_model::types::InfusionDef
 pub ferx_model::types::InfusionDef::DurationDefined
 pub ferx_model::types::InfusionDef::RateDefined
@@ -2713,6 +2717,7 @@ pub ferx_model::types::FitOptions::iov_column: core::option::Option<alloc::strin
 pub ferx_model::types::FitOptions::iov_occasion: ferx_model::types::IovOccasionRule
 pub ferx_model::types::FitOptions::iscale_max: f64
 pub ferx_model::types::FitOptions::iscale_min: f64
+pub ferx_model::types::FitOptions::laplace_interaction: bool
 pub ferx_model::types::FitOptions::lbfgs_memory: usize
 pub ferx_model::types::FitOptions::max_unconverged_frac: f64
 pub ferx_model::types::FitOptions::method: ferx_model::types::EstimationMethod
