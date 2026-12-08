@@ -39,7 +39,10 @@ P       = (I - K e') P
 ```
 
 The objective is the prediction-error decomposition: each record contributes
-`log S + (y - y_pred)^2 / S`. Records at one time are assimilated in turn, each conditioning
+`log S + (y - y_pred)^2 / S`. Against NONMEM 7.5.1 running the same filter in `$PRED`
+(`nonmem_anchor/sde_kalman_*.ctl`, a 1-cpt IV SDE, 8 subjects × 5 records), the Laplace
+objective agrees to 8e-5 and FOCEI to 6.3e-4 on an OFV of 66.37. Without the mean update the
+objective is 70.07. Records at one time are assimilated in turn, each conditioning
 on the ones before it ([#1285](https://github.com/FeRx-NLME/ferx-core/issues/1285)). A
 censored (M3) row, a FREM pseudo-observation or a non-Gaussian endpoint row is predicted but
 not assimilated.
