@@ -1196,20 +1196,18 @@ fn sqrt_at_its_guard_is_the_interpreter_bit_for_bit_on_every_route() {
     }
 }
 
-/// An `[odes]` `sqrt` recorded through `apply_unary` (the interpreter, over the recording type)
-/// at a positive argument and run at zero or below holds the plan's checks, with the VM's flat
-/// `+0` and zero jets to second order (#3002). With the guarded branches in `Op::Sqrt` instead,
-/// each was a guard and the plan declined the segment.
-#[test]
-fn a_recorded_ode_sqrt_holds_at_a_non_positive_argument() {
+/// `d/dt(x1) = <f>(x1)` recorded through `apply_unary` (the interpreter, over the recording
+/// type) at `x1 = record_at`, then run at each `(at, [value, d/dx1, d²/dx1²])`: the plan's checks
+/// hold and every lane matches.
+fn assert_recorded_ode_unary_holds(f: &str, record_at: f64, cases: &[(f64, [f64; 3])]) {
     use super::kernel_jit::{begin, end, Tr};
     use crate::sens::num::vm::Layout;
-    let prog = program("  d/dt(x1) = sqrt(x1)\n  d/dt(x2) = 0\n  d/dt(x3) = 0");
+    let prog = program(&format!("  d/dt(x1) = {f}(x1)\n  d/dt(x2) = 0\n  d/dt(x3) = 0"));
     let _rec = begin();
     let c = |v| <Tr as PkNum>::from_f64(v);
     let mut vars = bind(
         &prog,
-        &[Tr::eta(0, 0.25), c(0.0), c(0.0)],
+        &[Tr::eta(0, record_at), c(0.0), c(0.0)],
         &vec![c(0.0); crate::types::MAX_PK_PARAMS + 2],
         &[c(1.75); 4],
     );
@@ -1230,15 +1228,42 @@ fn a_recorded_ode_sqrt_holds_at_a_non_positive_argument() {
     let lay = Layout { n: 1, m: 1, th: false, wide: false, tan: 0 };
     let plan = rec.plan(lay, 1, 0).expect("plans");
     let l = lay.lanes();
-    for (at, want) in
-        [(0.36, [0.6, 1.0 / 1.2, -0.25 / 0.36f64.powf(1.5)]), (0.0, [0.0; 3]), (-0.25, [0.0; 3])]
-    {
+    for &(at, want) in cases {
         let mut du = vec![0.0; 2 * l];
         plan.forward_layout(lay, &[at, 1.0, 0.0], &[], &mut du).expect("runs");
-        assert_eq!(du[l], 1.0, "the plan's checks hold at {at}");
+        assert_eq!(du[l], 1.0, "{f}: the plan's checks hold at {at} (recorded at {record_at})");
         for (k, w) in want.iter().enumerate() {
-            assert!((du[k] - w).abs() < 1e-12, "sqrt({at}) lane {k}: {} vs {w}", du[k]);
+            let rel = (du[k] - w).abs() / (1.0 + w.abs());
+            assert!(rel < 1e-12, "{f}({at}) lane {k}: {} vs {w}", du[k]);
         }
+    }
+}
+
+/// An `[odes]` `sqrt` recorded at a positive argument and run at zero or below holds the plan's
+/// checks, with the VM's flat `+0` and zero jets to second order (#3002). With the guarded
+/// branches in `Op::Sqrt` instead, each was a guard and the plan declined the segment.
+#[test]
+fn a_recorded_ode_sqrt_holds_at_a_non_positive_argument() {
+    assert_recorded_ode_unary_holds(
+        "sqrt",
+        0.25,
+        &[(0.36, [0.6, 1.0 / 1.2, -0.25 / 0.36f64.powf(1.5)]), (0.0, [0.0; 3]), (-0.25, [0.0; 3])],
+    );
+}
+
+/// An `[odes]` `ln` recorded on either side of the VM's `1e-30` floor and run on the other holds
+/// the plan's checks, flat below the floor (#3193). With `guard_floor`'s branch in `Op::Ln`
+/// instead, it was a guard: `ln(KTR·TAD)`, recorded at a dose (`TAD = 0`), declined every
+/// segment and sent 24 of 24 subjects to FD.
+#[test]
+fn a_recorded_ode_ln_holds_across_its_floor() {
+    let floor = [1e-30f64.ln(), 0.0, 0.0];
+    for record_at in [0.25, 0.0] {
+        assert_recorded_ode_unary_holds(
+            "ln",
+            record_at,
+            &[(0.5, [0.5f64.ln(), 2.0, -4.0]), (0.0, floor), (-0.25, floor)],
+        );
     }
 }
 
