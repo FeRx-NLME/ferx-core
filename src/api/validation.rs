@@ -4370,13 +4370,16 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         // The filter reads one parameter set per subject (#1285): an occasion's κ would reach
         // no prediction it scores.
         if model.n_kappa > 0 {
-            diags.push(Diagnostic::error(
-                "E_SDE_INCOMPATIBLE",
-                "inter-occasion variability (`[iov]` / occasion κ) is not supported with a \
-                 [diffusion] block: the extended Kalman filter reads one parameter set per \
-                 subject, so κ would move no prediction it scores. Remove the IOV terms or \
-                 the [diffusion] block.",
-            ));
+            diags.push(
+                Diagnostic::error(
+                    "E_SDE_INCOMPATIBLE",
+                    "inter-occasion variability (`kappa` parameters) is not supported with a \
+                     [diffusion] block: the extended Kalman filter reads one parameter set per \
+                     subject, so a kappa would move no prediction it scores. Remove the kappa \
+                     terms or the [diffusion] block.",
+                )
+                .with_block("parameters"),
+            );
         }
         // `gradient_method = ad` is rejected unconditionally below (E_AD_RETIRED),
         // so it needs no SDE-specific case here.
@@ -7788,12 +7791,10 @@ pub fn check_experimental_features(model: &CompiledModel) -> Vec<Diagnostic> {
              of toy examples, with estimator support limited to FOCE/FOCEI. \
              Standard errors and convergence behaviour are not yet proven across \
              diverse datasets — validate results carefully before relying on \
-             them. The filter is covariance-only: the state mean is propagated \
-             by the ODE and is never corrected by the observed data, so a \
-             [diffusion] fit scores the deterministic ODE prediction with an \
-             inflated observation variance rather than a filtered state. There \
-             is no filtered state trajectory, and sdtab IWRES from such a fit \
-             is scaled by the residual error alone, so it reads over-dispersed. \
+             them. The filter corrects its state with each observation: a \
+             [diffusion] fit scores the filter's one-step-ahead predictions, which \
+             are the sdtab IPRED. It evaluates the individual parameters once per \
+             subject, at the baseline covariates. \
              See the Feature Maturity and SDE pages in the documentation.",
         ));
     }

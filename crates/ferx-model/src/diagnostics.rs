@@ -43,7 +43,7 @@
 //! | `E_ENDPOINT_RECORD_KIND`  | a record on an endpoint's CMT is of a variant that endpoint's likelihood does not score (a hand-built population) |
 //! | `E_NO_SCORED_OBSERVATIONS` | the population has no record the likelihood scores — no Gaussian observation and no endpoint record on any subject — so the data contribute nothing to the objective. One population-level finding, last in `check_model_data_rule` so the specific data codes win `fit()`'s first error; the message names `[data_selection]` when it removed observation rows, and otherwise says what makes a row scored (#1491) |
 //! | `E_DATA`                  | the `--data` file could not be read or parsed. Also raised by `run_sir` / `run_covariance` when the re-read of `fit.data_path` fails for any other reason than a covariate column (#1774), through the same classifier; there the message is the reader's own, without `ferx check`'s `Failed to read data file` lead |
-//! | `E_SDE_INCOMPATIBLE`      | an SDE (`[diffusion]`) model used with SAEM / GN |
+//! | `E_SDE_INCOMPATIBLE`      | an SDE (`[diffusion]`) model used with SAEM / GN / IMPMAP, or with IOV `kappa` terms |
 //! | `E_AD_RETIRED`            | `gradient_method = ad` requested; the Enzyme AD path was retired (use `auto` / `fd`) |
 //! | `W_AUTO_OPTIMIZER_FOLLOWS_GRADIENT` | `gradient = fd` with `optimizer` left at `auto` on a model whose analytic gradient *is* in scope: `auto` follows the gradient, so the one line moved the optimizer too (#1381) |
 //! | `E_IMP_CHAIN`             | `imp` mis-placed in a method chain (repeated / non-terminal) |
@@ -63,7 +63,8 @@
 //! | `W_STEADY_STATE_ABSOLUTE_TIME` | SS=1 dose on an `[odes]` PK block reading an absolute clock (`TAFD`, or `T` / `TIME`) — the run-in expands the train on a cycle-local clock, so there is no periodic limit to converge to: `TAFD` reads `NaN`, `T` / `TIME` return NONMEM's value (#1139) |
 //! | `W_SDE_RESET`             | EVID=3/4 resets after a subject's first record under an SDE model are not honoured |
 //! | `W_SDE_LAGTIME`           | an absorption lag time under an SDE model is not honoured |
-//! | `W_EXPERIMENTAL_SDE`      | an SDE (`[diffusion]`) model uses an experimental feature; the filter is covariance-only, so the state mean is never corrected by the data (see Feature Maturity and the SDE page) |
+//! | `W_SDE_TV_COVARIATE`      | a time-varying covariate the model reads under an SDE model; the filter reads each subject's baseline value |
+//! | `W_EXPERIMENTAL_SDE`      | an SDE (`[diffusion]`) model uses an experimental feature; the fit scores the filter's one-step-ahead predictions (see Feature Maturity and the SDE page) |
 //! | `W_EXPERIMENTAL_NN`       | a neural-network (`[covariate_nn]`) model uses an experimental feature (see Feature Maturity docs) |
 //! | `W_NN_BARE_OUTPUT_START`  | a `[covariate_nn]` block starts with every output-layer bias at 0 over live output weights — the start when it declares no `init` — so each output begins at `activation(0)` whatever parameter it feeds. Read from the start `fit()` is handed, so a warm start stays quiet (#1561) |
 //! | `W_NN_UNSCALED_INPUT` | a `[covariate_nn]` input whose data, after the block's `center`/`scale`, reach past `3/a` (`6/a` for a sigmoid), `a = √(6/(fan_in+fan_out))` the first layer's Glorot scale — where that input alone saturates a hidden unit at its initial weights. Saturating hidden activations only (#2549) |

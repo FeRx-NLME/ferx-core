@@ -1129,7 +1129,7 @@ pub mod tests {
             for (g, w) in [(got.ipred, want.0), (got.p_obs, want.1)] {
                 assert!(g.is_finite(), "record {j}: {got:?}");
                 let rel = (g - w).abs() / w.abs().max(1e-300);
-                worst = worst.max(if w == 0.0 { g.abs() } else { rel });
+                worst = worst.max(if w == 0.0 { g.abs() } else { rel }); // nan-ok: `g` asserted finite above, `w` is the closed form
             }
             assert!(
                 (got.ipred - want.0).abs() <= 1e-12 * want.0
@@ -2632,9 +2632,10 @@ pub mod tests {
                 s.ipred > 0.0 && s.p_obs > 0.0 && s.p_obs.is_finite(),
                 "split idx {i}: {s:?} (a prefill reads 0.0)"
             );
+            assert!(s.ipred.is_finite() && u.ipred.is_finite() && u.p_obs.is_finite());
             assert_relative_eq!(s.ipred, u.ipred, max_relative = 1e-12);
             assert_relative_eq!(s.p_obs, u.p_obs, max_relative = 1e-12);
-            worst = worst
+            worst = worst // nan-ok: both runs' rows asserted finite above
                 .max((s.ipred - u.ipred).abs() / u.ipred)
                 .max((s.p_obs - u.p_obs).abs() / u.p_obs);
         }
