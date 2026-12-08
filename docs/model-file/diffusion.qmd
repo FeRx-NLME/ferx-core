@@ -102,7 +102,7 @@ loop, or a covariate effect).
 
 ## Derivatives
 
-Every estimation route on an SDE model is exact (the EKF's process-noise variance is differentiated through the adjoint): FOCE/FOCEI, AGQ/Laplace, IOV, `[scaling]` and LTBS, time-varying covariates, and the covariance step. A steady-state dose, a modeled `RATE`/`D` dose and a rate-defined infusion under an estimated `F` are exact too: a moving infusion window end carries its derivatives through the filter.
+Every estimation route on an SDE model is exact (the filter's predictions and its process-noise variance are differentiated through the adjoint): FOCE/FOCEI, AGQ/Laplace and the covariance step. A time-varying covariate is differentiated as the filter reads it, at the subject's baseline value (`W_SDE_TV_COVARIATE`). A steady-state dose, a modeled `RATE`/`D` dose and a rate-defined infusion under an estimated `F` are exact too: a moving infusion window end carries its derivatives through the filter.
 
 ## When to use SDE models
 
@@ -134,6 +134,12 @@ recovered.  Fit the missing compartment, not the noise.
   at the subject's baseline covariates. A covariate the model reads that varies within a
   subject raises `W_SDE_TV_COVARIATE`; inter-occasion `kappa` terms are refused
   (`E_SDE_INCOMPATIBLE`).
+- **Gaussian records only.** The filter does not condition on a censored record or a FREM
+  covariate row, so `bloq_method = m3` and FREM are refused with `[diffusion]`
+  (`E_SDE_INCOMPATIBLE`).
+- **A negative mean.** The prediction is `max(x, 0)`, as on the ODE path. Where the filtered
+  mean is negative that function is flat, so the record's state variance is `0` and it does
+  not update the state.
 - **What sdtab reports.** `IPRED` is the filter's one-step-ahead prediction and `IWRES` is
   scaled by `sqrt(V_residual + P)`, the variance the objective scores. `PRED` and `CWRES` use
   the population prediction, the ODE at η = 0, and `CWRES` leaves `P` out, so it reads
@@ -210,7 +216,8 @@ the ODE alone explains the data; a large value suggests model misspecification.
 | `[diffusion]` on an analytical PK model (`pk ...`) | Parse-time error |
 | `method = saem` with `[diffusion]` and `block_sigma` | Hard error at fit time |
 | `[scaling]` or a log-transform-both-sides error model with `[diffusion]` | Parse-time error |
-| Analytic gradients with `[diffusion]` | Exact on every route: FOCE/FOCEI, AGQ/Laplace, the covariance step, fixed-EBE scores (GN, trust region), SAEM's IMH proposal, IOV, steady state, a modeled `RATE`/`D`, a custom magnitude, `weight =`, `power(...)` and `iiv_on_ruv` |
+| Analytic gradients with `[diffusion]` | Exact on every route: FOCE/FOCEI, AGQ/Laplace, the covariance step, fixed-EBE scores (GN, trust region), SAEM's IMH proposal, steady state, a modeled `RATE`/`D`, a custom magnitude, `weight =`, `power(...)` and `iiv_on_ruv` |
+| Inter-occasion `kappa` terms, `bloq_method = m3`, or a FREM covariate model with `[diffusion]` | Hard error before the fit (`E_SDE_INCOMPATIBLE`): the filter reads one parameter set per subject and conditions on Gaussian records only |
 | `block_sigma` with `[diffusion]` (FOCE/FOCEI, AGQ/Laplace) | Supported; the Kalman `R` carries the correlation. The gradient, inner gradient and covariance step use **finite differences** for this combination, so `optimizer = auto` resolves as it does without an exact gradient — BOBYQA, unless the model has more than 64 free parameters ([#3127](https://github.com/FeRx-NLME/ferx-core/issues/3127)) |
 | State name not in `states = [...]` | Parse-time error |
 | Negative initial value | Parse-time error |

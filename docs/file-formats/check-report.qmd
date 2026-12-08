@@ -228,7 +228,7 @@ The chosen estimation method or optimizer cannot serve this model.
 | `E_OPTIMIZER_IOV` | error | `optimizer = trust_region` used with an IOV model (`n_kappa > 0`). |
 | `E_NESTED_LEVEL_METHOD_UNSUPPORTED` | error | A model with nested levels (more than one `level`) fitted with a method other than `foce` / `focei` at `n_agq = 1`: SAEM, IMP, IMPMAP, Bayes, VI, Laplace, FOCEI quadrature or GN anywhere in the chain, or with a `[mixture]` or FREM. The message names the first such stage. A single level is not affected. Block `fit_options`. |
 | `E_OPTIMIZER_AGQ` | error | `optimizer = trust_region` used with a quadrature stage (`method = laplace`, or `method = focei` with `n_agq > 1`). The trust region scores the quadrature objective but its gradient is the FOCE/Laplace closed form, so it would converge to the FOCE optimum while reporting quadrature OFVs. |
-| `E_SDE_INCOMPATIBLE` | error | An SDE (`[diffusion]`) model used with an incompatible method (`saem`, `gn`, `gn_hybrid`, `impmap`) or with inter-occasion `kappa` terms. |
+| `E_SDE_INCOMPATIBLE` | error | An SDE (`[diffusion]`) model used with an incompatible method (`saem`, `gn`, `gn_hybrid`, `impmap`) or with inter-occasion `kappa` terms, `bloq_method = m3` or a FREM covariate model. |
 | `E_AD_RETIRED` | error | `gradient_method = ad` was requested. The Enzyme automatic-differentiation path was retired; use `auto` (the analytic sensitivities, with finite differences outside their scope) or `fd`. The token still parses so an old model file gets this message rather than a parse error. |
 
 #### Quadrature

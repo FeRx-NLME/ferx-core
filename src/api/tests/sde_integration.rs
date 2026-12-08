@@ -623,6 +623,39 @@ mod sde_one_parameter_set {
         assert!(!refused(&model(false, true, false)), "[diffusion] without kappa is an SDE fit");
     }
 
+    /// The filter conditions on Gaussian records only: M3 censoring and FREM pseudo-observations
+    /// under `[diffusion]` are refused (#1285 review), each against the same model without the
+    /// block and the SDE model without the shape.
+    #[test]
+    fn m3_and_frem_under_diffusion_are_refused() {
+        let refused = |m: &CompiledModel, what: &str| {
+            super::super::check_model_options(m, &fast_foce_opts()).iter().any(|d| {
+                d.code == "E_SDE_INCOMPATIBLE"
+                    && d.severity == crate::diagnostics::Severity::Error
+                    && d.message.contains(what)
+            })
+        };
+        let m3 = |diffusion: bool| {
+            let mut m = model(false, diffusion, false);
+            m.bloq_method = BloqMethod::M3;
+            m
+        };
+        let frem = |diffusion: bool| {
+            let mut m = model(false, diffusion, false);
+            m.frem_config = Some(FremConfig {
+                fremtype_to_indices: std::collections::HashMap::from([(100, (0, 0))]),
+                covariate_sigma_index: 0,
+            });
+            m
+        };
+        assert!(refused(&m3(true), "bloq_method = m3"), "M3 × [diffusion] must be refused");
+        assert!(!refused(&m3(false), "bloq_method = m3"), "M3 alone is an M3 fit");
+        assert!(refused(&frem(true), "FREM"), "FREM × [diffusion] must be refused");
+        assert!(!refused(&frem(false), "FREM"), "FREM alone is a FREM fit");
+        let sde = model(false, true, false);
+        assert!(!refused(&sde, "bloq_method = m3") && !refused(&sde, "FREM"), "plain SDE");
+    }
+
     #[test]
     fn a_time_varying_covariate_under_diffusion_warns() {
         let pop = |varies: bool| {

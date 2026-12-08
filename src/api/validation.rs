@@ -4381,6 +4381,31 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                 .with_block("parameters"),
             );
         }
+        // The filter assimilates Gaussian records only (#1285): an M3 row is a censoring
+        // event the state is not conditioned on, and a FREM pseudo-observation is scored
+        // against its own `θ + η` prediction, not the filter's state. Either would make the
+        // product of the rows something other than the state-space likelihood.
+        if matches!(model.bloq_in_force(), crate::types::BloqMethod::M3) {
+            diags.push(
+                Diagnostic::error(
+                    "E_SDE_INCOMPATIBLE",
+                    "bloq_method = m3 is not supported with a [diffusion] block: the extended \
+                     Kalman filter does not condition its state on a censored record, so the \
+                     objective would not be the state-space likelihood. Use bloq_method = drop \
+                     (or remove the [diffusion] block).",
+                )
+                .with_block("fit_options"),
+            );
+        }
+        if model.frem_config.is_some() {
+            diags.push(Diagnostic::error(
+                "E_SDE_INCOMPATIBLE",
+                "a FREM covariate model is not supported with a [diffusion] block: the \
+                 extended Kalman filter's predictions replace the model's, and the FREM \
+                 covariate rows are not states of the filter. Remove the FREM covariates or \
+                 the [diffusion] block.",
+            ));
+        }
         // `gradient_method = ad` is rejected unconditionally below (E_AD_RETIRED),
         // so it needs no SDE-specific case here.
     }

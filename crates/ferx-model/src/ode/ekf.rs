@@ -544,34 +544,31 @@ impl<T: VmNum> EkfObsPoint<T> {
     }
 }
 
-/// The EKF mean at the observed compartment, as the prediction it is reported as.
-///
-/// A negative mean is clamped to `0`, as `ode_predictions` does. A `NaN` mean is **kept**
-/// (#1539): it used to be rewritten to `0.0` here, which served a plausible zero for a state
-/// the solver never integrated — once a state diverges the solver `NaN`-pads the rest of the
-/// segment, and this was the one reader that turned that back into a finite number.
-fn ekf_ipred<T: VmNum>(v: T) -> T {
-    if v.br_cmp_c(BranchCmp::Lt, 0.0) {
-        T::from_f64(0.0)
-    } else {
-        v
-    }
-}
-
 /// Read record `j` off the mean `u` and, when `y_of` gives it a value, assimilate it: the
 /// pre-update pair `(ipred, P[c,c])` is returned, and `u` and `p_mat` are left conditioned on
 /// the record (#1285). A record with no value is read only.
+///
+/// The observation function is `h(x) = max(x_c, 0)`, as `ode_predictions` clamps a negative
+/// amount. Where the mean is negative `h` is flat, so its Jacobian is zero: the record's state
+/// variance `H·P·Hᵀ` is `0`, its gain is zero, and neither the mean nor `P` moves — the
+/// linearisation of the function the record is scored on, rather than the raw state's update
+/// against a clamped innovation. A `NaN` mean is **kept** (#1539) and fails the scoring
+/// downstream: rewriting it to `0.0` once served a plausible zero for a state the solver never
+/// integrated.
 fn assimilate<T: VmNum>(
     u: &mut [T], p_mat: &mut Mat<T>, obs_cmt: usize, j: usize, r_of: &dyn Fn(usize, T) -> T,
     y_of: &dyn Fn(usize, T) -> Option<T>, n: usize,
 ) -> EkfObsPoint<T> {
-    let ipred = ekf_ipred(u[obs_cmt]);
+    let x = u[obs_cmt];
+    if x.br_cmp_c(BranchCmp::Lt, 0.0) {
+        return EkfObsPoint { ipred: T::from_f64(0.0), p_obs: T::from_f64(0.0) };
+    }
     let p_cc = p_mat[obs_cmt * n + obs_cmt];
-    if let Some(y) = y_of(j, ipred) {
-        let (p_new, _) = kalman_update(p_mat, u, obs_cmt, r_of(j, ipred), y - ipred, n);
+    if let Some(y) = y_of(j, x) {
+        let (p_new, _) = kalman_update(p_mat, u, obs_cmt, r_of(j, x), y - x, n);
         *p_mat = p_new;
     }
-    EkfObsPoint { ipred, p_obs: p_cc }
+    EkfObsPoint { ipred: x, p_obs: p_cc }
 }
 
 /// Propagate mean and covariance through a subject's dose+obs timeline.
@@ -1144,6 +1141,62 @@ pub mod tests {
         println!("EKF scalar random walk: worst relative gap {worst:.3e}");
         // Non-vacuity: the data moved the mean.
         assert!(pts.iter().any(|p| (p.ipred - x0).abs() > 1.0), "{pts:?}");
+    }
+
+    /// **A clamped record is the flat part of `h(x) = max(x, 0)` (#1285 review).** A zero-drift
+    /// state at `1` (the filter starts at the first record, `P = 0`) is pulled below zero by a
+    /// record at `−5` with a tight `R`. The records after it predict `0`, and since `h` is flat
+    /// there they report `p_obs = 0` and leave the state and `P` alone: the last record is
+    /// bit-identical to a run where the clamped records carry no value. Before, the innovation
+    /// `y − 0` was applied to the raw negative state and `P` shrank at every clamped record.
+    /// Mutation: dropping the early return fails the flat-record and bit-identity assertions.
+    #[test]
+    fn ekf_clamped_record_neither_moves_the_state_nor_shrinks_p() {
+        let flat = |_: &[f64], _: &[f64], _: f64, dy: &mut [f64]| dy[0] = 0.0;
+        let (q, r) = (0.3, 0.01);
+        let times = [1.0, 2.0, 3.0, 4.0];
+        let ys = [1.0, -5.0, 4.0, 4.0];
+        let opts = OdeSolverOptions { abstol: 1e-12, reltol: 1e-10, ..OdeSolverOptions::default() };
+        let pts = solve_ekf_g::<f64, _>(
+            &FdRhs(&flat),
+            1,
+            0,
+            &[q],
+            &make_pk(1.0, 1.0),
+            &[],
+            &[],
+            &[1.0],
+            &[],
+            &times,
+            &|_, _| r,
+            &|j, _| Some(ys[j]),
+            opts,
+        );
+        let p1 = q * 1.0;
+        let x1 = 1.0 + p1 / (p1 + r) * (ys[1] - 1.0);
+        assert!(x1 < 0.0, "premise: the second record drives the state negative ({x1})");
+        assert!((pts[1].p_obs - p1).abs() <= 1e-12 * p1, "{pts:?}");
+        for p in &pts[2..] {
+            assert!(p.ipred == 0.0 && p.p_obs == 0.0, "a clamped record is flat: {pts:?}");
+        }
+        // The control: the clamped records carry no value, so they cannot move anything.
+        let after = solve_ekf_g::<f64, _>(
+            &FdRhs(&flat),
+            1,
+            0,
+            &[q],
+            &make_pk(1.0, 1.0),
+            &[],
+            &[],
+            &[1.0],
+            &[],
+            &times,
+            &|_, _| r,
+            &|j, _| (j <= 1).then_some(ys[j]),
+            opts,
+        );
+        assert_eq!(pts[3].ipred.to_bits(), after[3].ipred.to_bits());
+        assert_eq!(pts[3].p_obs.to_bits(), after[3].p_obs.to_bits());
     }
 
     /// With zero diffusion the EKF must return identical ipred to `ode_predictions`.
