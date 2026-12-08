@@ -10250,6 +10250,17 @@ pub struct FitOptions {
     // SAEM-specific options
     pub saem_n_exploration: usize,
     pub saem_n_convergence: usize,
+    /// Exponent `α` of the convergence-phase SA step `γ_k = (k − K₁)^-α`
+    /// (#3433). Default `0.6`; `1.0` is the classical Robbins–Monro `1/(k − K₁)`
+    /// that ferx used before.
+    ///
+    /// When the fraction of missing information `r` is high, `1/k` forgets the
+    /// state the exploration phase ended in only like `k^-(1−r)`, so that
+    /// state's noise stays in the estimate (a frailty ω² on the
+    /// `rtte_exponential` anchor sat 2.5 seed-SE below the exact MLE). A
+    /// slower-decaying step forgets it faster, at the price of noisier
+    /// iterates. Must be in `(0.5, 1]`.
+    pub saem_step_exponent: f64,
     /// Number of block-kernel MH proposals per subject per SAEM outer
     /// iteration, or `0` — the default, written `n_mh_steps = auto` in a model
     /// file — to size it from the dataset.
@@ -10345,7 +10356,8 @@ pub struct FitOptions {
     /// drift).
     ///
     /// Below `1.0` the M-step result is blended in as `θ ← θ + γ_θ·(θ* − θ)`
-    /// during exploration and averaged at `γ = 1/(k−k1)` in convergence,
+    /// during exploration and averaged at the convergence-phase step
+    /// `γ = (k−k1)^-α` (see [`FitOptions::saem_step_exponent`]) after that,
     /// instead of assigned. That cap divides the number of EM steps the
     /// exploration phase amounts to, and was measured (#1415) to hold every
     /// theta with no ETA near its initial estimate rather than estimate it;
@@ -10990,6 +11002,7 @@ impl Default for FitOptions {
             global_maxeval: 0,
             saem_n_exploration: 150,
             saem_n_convergence: 250,
+            saem_step_exponent: 0.6,
             // 0 = `auto` (`estimation::saem::auto_n_mh_steps`, #1459).
             saem_n_mh_steps: 0,
             saem_adapt_interval: 50,
@@ -12280,6 +12293,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "inner_optimizer",
             "n_exploration",
             "n_convergence",
+            "saem_step_exponent",
             "n_mh_steps",
             "n_leapfrog",
             "saem_n_leapfrog",

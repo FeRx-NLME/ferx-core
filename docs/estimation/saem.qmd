@@ -29,9 +29,27 @@ Default: 150 iterations.
 
 ### Phase 2: Convergence (iterations K1+1 to K1+K2)
 
-Step size $\gamma_k = 1/(k - K_1)$. The algorithm performs a decreasing-weight average, which guarantees almost-sure convergence to the MLE under regularity conditions.
+Step size $\gamma_k = (k - K_1)^{-\alpha}$, with $\alpha$ = `saem_step_exponent` (default 0.6; see [Step exponent](#step-exponent)). The algorithm performs a decreasing-weight average, which guarantees almost-sure convergence to the MLE under regularity conditions ($\sum \gamma_k = \infty$, $\sum \gamma_k^2 < \infty$, hence $\alpha \in (0.5, 1]$).
 
 Default: 250 iterations.
+
+#### Step exponent
+
+`saem_step_exponent = α` (default `0.6`, allowed range $(0.5, 1]$) sets the convergence step to $\gamma_k = (k - K_1)^{-\alpha}$ (issue #3433). Before #3433 the step was the classical $1/(k-K_1)$, which `saem_step_exponent = 1` restores. With a high fraction of missing information $r$ (a weakly identified variance, such as a frailty $\omega^2$ informed by a few events per subject), $1/(k-K_1)$ forgets the state the exploration phase ended in only like $(k-K_1)^{-(1-r)}$. That state's noise then stays in the final estimate however long the convergence phase runs. A smaller $\alpha$ forgets it faster, at the price of noisier iterates.
+
+Measured on the `rtte_exponential` reference anchor (exact GLMM MLE $\omega^2 = 0.16455$), 400 exploration iterations, 20 seeds, macOS arm64:
+
+| `n_convergence` | `saem_step_exponent` | $\omega^2$ mean | sd over seeds |
+|---|---|---|---|
+| 200 | 1 (pre-#3433) | 0.1521 | 0.0222 |
+| 200 | 0.6 (default) | 0.1603 | 0.0172 |
+| 1000 | 1 | 0.1529 | 0.0201 |
+| 1000 | 0.6 | 0.1593 | 0.0081 |
+| 2000 (10 seeds) | 0.6 | 0.1604 | 0.0036 |
+
+At 200 iterations the default sits 1.1 seed-SE from the MLE, against 2.5 SE for $1/k$; `tests/tte_convergence.rs` pins that pair. Long chains settle about 0.004 below the MLE (0.05 of the parameter's own SE; the FOCE/Laplace OFV at those estimates is within 0.01 of the optimum), and more MH steps per iteration shrink that remainder (`n_mh_steps = 60`, 5000 iterations: 0.1627), so it belongs to the E-step rather than the step size. Because that remainder is about one seed-SE at 20 seeds, another seed set can land further off (seeds 21–40 at the default: mean 0.1550, SE 0.0041), and the test's band is 2 SE. Polyak–Ruppert averaging of the convergence-phase iterates, over the whole phase or only its second half, did not help here (mean 0.1583–0.1604 at 200 iterations), so ferx does not offer it.
+
+The price of the slower decay is noisier final values on short chains. On the sparse combined-error fixture of `tests/saem_combined_error.rs` (additive σ, truth 1.8, seeds 1–8, macOS) the default gives σ_add 1.598 (sd 0.309) at 150 + 250 iterations, against 1.435 (sd 0.225) for $1/k$; at 300 + 700 the spread is smaller than under $1/k$ (1.505, sd 0.153, against 1.523, sd 0.223). Lengthen `n_convergence` before reading much into one seed.
 
 ## Per-Iteration Steps
 
@@ -295,9 +313,9 @@ $$
 S_2 \leftarrow (1 - \gamma_k^\Omega) \cdot S_2 + \gamma_k^\Omega \cdot \frac{1}{N} \sum_{i=1}^{N} \eta_i \eta_i^T
 $$
 
-**Damped Ω step.** The θ M-step uses the full $\gamma_k$ (1.0 during exploration), but the Ω sufficient statistic uses a *capped* step $\gamma_k^\Omega = \min(\gamma_k, 0.1)$. With the full $\gamma=1$, Ω would be overwritten every exploration iteration by a single warm-started, not-yet-equilibrated MCMC draw; for a correlated block that one snapshot is biased toward the chain's current correlation, and the bias feeds back through $\mathrm{chol}(\Omega)$ into the next proposal — the same rank-1 runaway the componentwise kernel guards against, here attacked from the M-step side. Capping the Ω learning rate during exploration averages those draws (Robbins-Monro) and breaks the feedback while θ still moves at full speed. The cap applies during exploration only; in the convergence phase it is lifted and Ω uses the full decaying $\gamma_k = 1/(k-K_1)$ — the same Robbins-Monro schedule as θ — so the SA estimate settles correctly (by then the chain is equilibrated, so the single-draw overwrite risk no longer applies).
+**Damped Ω step.** The θ M-step uses the full $\gamma_k$ (1.0 during exploration), but the Ω sufficient statistic uses a *capped* step $\gamma_k^\Omega = \min(\gamma_k, 0.1)$. With the full $\gamma=1$, Ω would be overwritten every exploration iteration by a single warm-started, not-yet-equilibrated MCMC draw; for a correlated block that one snapshot is biased toward the chain's current correlation, and the bias feeds back through $\mathrm{chol}(\Omega)$ into the next proposal — the same rank-1 runaway the componentwise kernel guards against, here attacked from the M-step side. Capping the Ω learning rate during exploration averages those draws (Robbins-Monro) and breaks the feedback while θ still moves at full speed. The cap applies during exploration only; in the convergence phase it is lifted and Ω uses the full decaying $\gamma_k = (k-K_1)^{-\alpha}$ — the same Robbins-Monro schedule as θ — so the SA estimate settles correctly (by then the chain is equilibrated, so the single-draw overwrite risk no longer applies).
 
-**Damped σ step.** The residual σ that rides the numerical M-step gets its own capped step, $\gamma_k^\sigma = \min(\gamma_k,\,0.2,\,\gamma_k^\theta)$, applied to $\sigma^2$ rather than to $\log\sigma$ (issue #1445). Until then it was the one SAEM statistic with no stochastic approximation at all — assigned outright in both phases — so the reported σ was a single draw of the M-step maximiser rather than its average. The cap is on in **both** phases, which is what distinguishes it from the Ω step: Ω accepts the $\gamma=1$ assignment at the first convergence iteration because $(1/N)\sum_i \eta_i\eta_i^T$ over $N$ subjects is a well-determined statistic, while the σ maximiser of a *minority* variance component is not. The additive half of a `combined(PROP, ADD)` model on sparse data is exactly that: its single-draw conditional maximiser is boundary-heavy, so an assigned σ reports whichever value the last iteration happened to draw. Beyond $k-K_1 = 5$ the cap no longer binds and the full decaying $\gamma_k = 1/(k-K_1)$ takes over, which is what lets the SA estimate settle. Averaging on the variance scale is deliberate — it is the scale the [scalar residual sufficient statistic](#scalar-residual-error-update) already averages on, and a geometric mean of a sequence with mass near zero collapses where the arithmetic mean of $\sigma^2$ does not (measured: $\log\sigma$ averaging leaves the #1445 fixture's $\sigma_{\text{add}}$ at 0.47 against a truth of 1.8, where the $\sigma^2$ average reaches 1.4). The third term is one-sided: σ never steps *faster* than θ, but the two are not always equal. They are equal during **exploration** whenever `mstep_damping` is at or below 0.2 (the `iiv_on_ruv` default of 0.03 is), and from the fifth convergence iteration on, where $1/(k-K_1) \le 0.2$. They differ over the four hand-off iterations $k-K_1 \in \{1,2,3,4\}$ — θ takes 1, ½, ⅓, ¼ while σ takes 0.2 — and during exploration for any `mstep_damping` above 0.2, where σ is the slower of the two. So no configuration, `iiv_on_ruv` included, is bit-identical to before; what is preserved is that σ is never given a larger step than the θ it shares a maximiser with.
+**Damped σ step.** The residual σ that rides the numerical M-step gets its own capped step, $\gamma_k^\sigma = \min(\gamma_k,\,0.2,\,\gamma_k^\theta)$, applied to $\sigma^2$ rather than to $\log\sigma$ (issue #1445). Until then it was the one SAEM statistic with no stochastic approximation at all — assigned outright in both phases — so the reported σ was a single draw of the M-step maximiser rather than its average. The cap is on in **both** phases, which is what distinguishes it from the Ω step: Ω accepts the $\gamma=1$ assignment at the first convergence iteration because $(1/N)\sum_i \eta_i\eta_i^T$ over $N$ subjects is a well-determined statistic, while the σ maximiser of a *minority* variance component is not. The additive half of a `combined(PROP, ADD)` model on sparse data is exactly that: its single-draw conditional maximiser is boundary-heavy, so an assigned σ reports whichever value the last iteration happened to draw. Once $(k-K_1)^{-\alpha} \le 0.2$ the cap no longer binds and the full decaying $\gamma_k$ takes over, which is what lets the SA estimate settle: from $k-K_1 = 15$ at the default $\alpha = 0.6$, from $k-K_1 = 5$ at $\alpha = 1$. Averaging on the variance scale is deliberate — it is the scale the [scalar residual sufficient statistic](#scalar-residual-error-update) already averages on, and a geometric mean of a sequence with mass near zero collapses where the arithmetic mean of $\sigma^2$ does not (measured: $\log\sigma$ averaging leaves the #1445 fixture's $\sigma_{\text{add}}$ at 0.47 against a truth of 1.8, where the $\sigma^2$ average reaches 1.4). The third term is one-sided: σ never steps *faster* than θ, but the two are not always equal. They are equal during **exploration** whenever `mstep_damping` is at or below 0.2 (the `iiv_on_ruv` default of 0.03 is), and in the convergence phase once $(k-K_1)^{-\alpha} \le 0.2$. They differ over the hand-off iterations before that — $k-K_1 \in \{1,\dots,14\}$ at the default $\alpha = 0.6$, where θ takes 1, 0.66, 0.52, …, 0.205 while σ takes 0.2 ($\{1,2,3,4\}$ at $\alpha = 1$) — and during exploration for any `mstep_damping` above 0.2, where σ is the slower of the two. So no configuration, `iiv_on_ruv` included, is bit-identical to before; what is preserved is that σ is never given a larger step than the θ it shares a maximiser with.
 
 #### Which σ components the exploration cap applies to {#saem-sigma-cap-release}
 
@@ -357,17 +375,21 @@ in Ω. Others are left alone and named in a warning; IOV, mixture and FREM model
 not expanded at all.
 
 `rtte_exponential` (`rtte_exp.ferx`, 400 + 200 iterations, macOS arm64; exact GLMM
-MLE ω² = 0.16455):
+MLE ω² = 0.16455). The exploration rows do not depend on the
+[step exponent](#step-exponent); the 400 + 200 rows give it:
 
 | setup | plain SAEM ω² (SE) | `saem_px` ω² (SE) |
 |---|---|---|
 | end of exploration, 150 iterations, seeds 1–40 | 0.1241 (0.0026) | 0.1676 (0.0032) |
 | end of exploration, 400 iterations, seeds 1–40 | 0.1535 (0.0031) | 0.1616 (0.0025) |
-| 400 + 200, seeds 1–20 | 0.1521 (0.0050) | 0.1677 (0.0033) |
-| 400 + 200, seeds 21–40 | 0.1518 (0.0039) | 0.1654 (0.0027) |
+| 400 + 200, α = 1, seeds 1–20 | 0.1521 (0.0050) | 0.1677 (0.0033) |
+| 400 + 200, α = 1, seeds 21–40 | 0.1518 (0.0039) | 0.1654 (0.0027) |
+| 400 + 200, α = 0.6 (default), seeds 1–20 | 0.1603 (0.0039) | 0.1644 (0.0017) |
+| 400 + 200, α = 0.6 (default), seeds 21–40 | 0.1550 (0.0041) | 0.1647 (0.0020) |
 
-Both 20-seed means land within one seed SE of the MLE. Each fit took 0.2 s against
-0.1 s. Other SAEM anchors, three to five seeds each against the same seeds without it:
+Every `saem_px` 20-seed mean lands within one seed SE of the MLE, and at the default
+α its seed-to-seed spread is about half that at α = 1. Each fit took 0.2 s against
+0.1 s. Other SAEM anchors, three to five seeds each against the same seeds without it (measured at α = 1, before #3433 changed the default):
 
 | anchor | expanded | what moved |
 |---|---|---|
@@ -1005,7 +1027,7 @@ mu-references](#saem-mstep-covariate-mu-ref) apply, that remains the better fix.
 
 `mstep_damping` blends the numerical M-step result in as
 `θ ← θ + γ_θ·(θ* − θ)` during exploration, with `γ_θ` capped at the value
-you set, and averages it at `γ = 1/(k−k1)` in convergence. **It is off by
+you set, and averages it at the convergence-phase `γ` after that. **It is off by
 default** (`1.0`, plain assignment in both phases) for every model except one
 with `iiv_on_ruv`, which keeps the 0.03 cap — the reason is measured below:
 
@@ -1034,6 +1056,7 @@ M-step solver repaired:
   0.1 → 0.340, 0.3 → 0.403, off → 0.961. Thiotepa (IS −2 log L, optimum
   5824): 0.03 → 5928, 0.1 → 5897, 0.3 → 5860, off → 5827.
 * **The convergence-phase Robbins-Monro average hurts too.** `γ = 1/(k−k1)`
+  (the convergence step until #3433)
   is the right average for a statistic that is stationary around the optimum,
   but the sequence of η-frozen maximisers is an EM trajectory, so averaging it
   weights the early, still-crawling iterates most (`TH_WT` 0.637 with the
@@ -1412,8 +1435,8 @@ the joint density of the data and the random effects, **no `2π` constants** (ne
 During burn-in the average runs over the chain states of the current iteration; in the
 accumulation phase over the draws **and the iterations**, which is the value NONMEM prints last.
 ferx keeps a running log-sum-exp of the joint density per subject over its convergence phase
-(one draw per iteration, scored under the parameters the iteration ends with; with the step
-$\gamma_k = 1/(k-K_1)$ the stochastic-approximation average is this plain mean), so the
+(one draw per iteration, scored under the parameters the iteration ends with; it is the plain
+mean whatever `saem_step_exponent` is), so the
 objective costs nothing beyond the NLL cache the E-step already refreshes.
 
 This was established on NONMEM 7.6.0 with a linear-Gaussian model where the posterior
@@ -1430,21 +1453,27 @@ importance-sampled readout reports.
 
 A complete ferx SAEM fit (default settings, the committed `*_fit.ferx` models) against NONMEM's
 own printed SAEMOBJ. Both sides are one Monte-Carlo run with its own estimates, so the
-difference is the two runs' spread, not a convention gap:
+difference is the two runs' spread, not a convention gap. The ferx column was measured on
+macOS arm64 at the #3433 change (default `saem_step_exponent = 0.6`):
 
 | anchor | NONMEM `SAEMOBJ` | ferx | (ferx − NONMEM) / (N·n_η) |
 |---|---:|---:|---:|
-| `covmuref_additive_saem` | −1855.592 | −1856.433 | −0.007 |
-| `covmuref_power_saem` | −1887.202 | −1887.145 | +0.000 |
-| `covmuref_shared_saem` | −2210.147 | −2208.459 | +0.011 |
-| `covmuref_anchor_a_saem` | −2210.552 | −2216.564 | −0.040 |
-| `covmuref_anchor_b_saem` | −2210.896 | −2216.564 | −0.038 |
-| `logit_fraction_saem` (ODE) | −4603.996 | −4604.612 | −0.003 |
-| `saem_additive_mu` | 151.755 | 151.604 | −0.025 |
+| `covmuref_additive_saem` | −1855.592 | −1855.966 | −0.003 |
+| `covmuref_power_saem` | −1887.202 | −1886.087 | +0.009 |
+| `covmuref_shared_saem` | −2210.147 | −2177.281 | +0.219 |
+| `covmuref_anchor_a_saem` | −2210.552 | −2178.885 | +0.211 |
+| `covmuref_anchor_b_saem` | −2210.896 | −2178.885 | +0.213 |
+| `logit_fraction_saem` (ODE) | −4603.996 | −4602.172 | +0.010 |
+| `saem_additive_mu` | 151.755 | 151.733 | −0.004 |
 
-The worst is 0.040 per subject per random effect, a fifth of the 0.31 by which the posterior
-expectation differs, and `src/estimation/saem_objective_tests.rs` asserts 0.04 on the three
-fastest anchors.
+On the four single-group anchors the worst is 0.010 per subject per random effect, a thirtieth
+of the 0.31 by which the posterior expectation differs, and
+`src/estimation/saem_objective_tests.rs` asserts 0.04 on the three fastest. The three
+anchors on the shared-covariate dataset (5 ETAs, 30 subjects) do **not** agree: ferx sits
+about 0.21 per subject per random effect above NONMEM. That predates #3433. Under the
+classical 1/k step, `main` at `fcd857914` gives −2168.500 (shared) and −2174.753 (anchors a
+and b), 0.25–0.28 above NONMEM, whereas earlier versions of this table had them within
+0.04. That regression is not yet explained.
 
 #### Where it is reported, and explicit stages {#saem-ofv-where}
 
@@ -2087,7 +2116,7 @@ waiting for a covariance matrix you won't use.
 $\gamma_k$ is the **stochastic-approximation step size**, not a model quantity — it is intrinsic to the SAEM algorithm and tells you which phase the run is in and how aggressively the estimates are still moving:
 
 - **Exploration** (`[explore]`, $k \le K_1$): $\gamma_k = 1$. Each iteration fully replaces the running sufficient statistics, so the chain roams freely toward the basin of the MLE.
-- **Convergence** (`[converge]`, $k > K_1$): $\gamma_k = 1/(k - K_1)$ decays toward zero. Updates shrink into a decreasing-weight average that damps the Monte-Carlo noise so the estimates settle. The printed value (e.g. `0.020`, `0.004`) is exactly this decaying weight applied to the Ω, θ, and σ updates each iteration.
+- **Convergence** (`[converge]`, $k > K_1$): $\gamma_k = (k - K_1)^{-\alpha}$ (`saem_step_exponent`, default 0.6) decays toward zero. Updates shrink into a decreasing-weight average that damps the Monte-Carlo noise so the estimates settle. The printed value (e.g. `0.020`, `0.004`) is exactly this decaying weight applied to the Ω, θ, and σ updates each iteration.
 
 ### Why `condNLL` and not `OFV`
 

@@ -9,7 +9,9 @@ use ferx_model::internal::*;
 ///
 /// Two-phase step-size schedule (Monolix convention):
 ///   Phase 1 (exploration, k ≤ K1):  γₖ = 1          — rapid basin convergence
-///   Phase 2 (convergence, k > K1):  γₖ = 1/(k−K1)   — almost-sure convergence to MLE
+///   Phase 2 (convergence, k > K1):  γₖ = (k−K1)^-α  — almost-sure convergence to MLE
+///                                   (α = `saem_step_exponent`, default 0.6; α = 1
+///                                   is the classical 1/(k−K1), #3433)
 use crate::estimation::covariate_mu_ref::GroupStepInput;
 use crate::estimation::fixed_eta_gradient::{
     obs_nll_subject_into_iov, obs_nll_subject_into_iov_memo, obs_nll_subject_score,
@@ -377,7 +379,8 @@ const SAEM_RUV_OMEGA_LN_GROWTH: f64 = 3.0;
 /// (1.0 in exploration), but Ω is averaged at no more than this rate so a single
 /// un-equilibrated MCMC draw cannot overwrite a correlated Ω and trigger the
 /// rank-1 collapse feedback. In the convergence phase the cap is lifted and Ω
-/// uses the full decaying γ = 1/(k−k1), the same Robbins-Monro schedule as θ.
+/// uses the full decaying γ = (k−k1)^-α (`saem_step_exponent`), the same
+/// Robbins-Monro schedule as θ.
 const OMEGA_SA_MAX_STEP: f64 = 0.1;
 
 /// Maximum per-iteration stochastic-approximation step for the **residual σ**
@@ -407,14 +410,15 @@ const OMEGA_SA_MAX_STEP: f64 = 0.1;
 /// * Exploration (`γ = 1`) would otherwise be pure assignment, and σ feeds
 ///   straight back into the next E-step's posterior — the same feedback the Ω
 ///   cap exists to break, here on the residual side.
-/// * The first convergence iteration (`γ = 1/(k−k1) = 1` at `k = k1+1`) would
+/// * The first convergence iteration (`γ = (k−k1)^-α = 1` at `k = k1+1`) would
 ///   otherwise overwrite the whole exploration average with a single draw. Ω
 ///   accepts that hand-off deliberately, because `(1/N)Σηηᵀ` over N subjects is
 ///   a well-determined statistic; the σ maximiser of a minority component is
-///   not, so σ does not get the same treatment. The cap only binds for the first
-///   five convergence iterations — beyond `k − k1 = 5`, `1/(k−k1) < 0.2` and the
-///   full decaying Robbins-Monro schedule takes over unchanged, which is what
-///   the SA estimate needs to settle.
+///   not, so σ does not get the same treatment. The cap only binds while
+///   `(k−k1)^-α > 0.2` — the first 14 convergence iterations at the default
+///   `α = 0.6`, the first 4 at `α = 1` — after which the full decaying
+///   Robbins-Monro schedule takes over unchanged, which is what the SA estimate
+///   needs to settle.
 ///
 /// **The value is measured, not inherited from [`OMEGA_SA_MAX_STEP`].** A cap is
 /// a trade: it is what makes the estimate an average, and it is also what makes
@@ -650,11 +654,11 @@ fn damps_numerical_mstep(
 /// * Exploration → capped at the `mstep_damping` value, the θ-side counterpart
 ///   of the [`OMEGA_SA_MAX_STEP`] cap on Ω. The default [`MSTEP_SA_MAX_STEP`]
 ///   is `1.0`, i.e. no cap (#1415).
-/// * Convergence → the full decaying `γ = 1/(k−k1)`, same schedule as Ω.
+/// * Convergence → the full decaying `γ = (k−k1)^-α`, same schedule as Ω.
 ///
 /// **`cap >= 1.0` is a sentinel, not a cap value.** It disables the damping in
 /// *both* phases, so the option is deliberately discontinuous at 1.0: `0.999`
-/// still buys the full convergence schedule `γ = 1/(k−k1)`, and `1.0` buys none
+/// still buys the full convergence schedule `γ = (k−k1)^-α`, and `1.0` buys none
 /// of it. There is no way to spell "cap exploration a little, leave convergence
 /// alone" — `cap` only ever governs exploration — and "off" has to restore the
 /// whole pre-#1011 trajectory to be worth having (lifting only the exploration
@@ -662,7 +666,7 @@ fn damps_numerical_mstep(
 /// unit test below pins that regression).
 ///
 /// **The first convergence iteration is undamped.** At `k = k1 + 1`,
-/// `γ = 1/(k−k1) = 1.0`, so the exploration-accumulated θ/σ is overwritten by
+/// `γ = (k−k1)^-α = 1.0`, so the exploration-accumulated θ/σ is overwritten by
 /// that iteration's maximiser — the same assignment the damping exists to avoid.
 /// That is intentional and mirrors `gamma_omega`'s schedule exactly: by the end
 /// of exploration the chain is equilibrated, which is the condition the
@@ -671,7 +675,7 @@ fn damps_numerical_mstep(
 fn mstep_sa_step(numerically_estimated_theta: bool, exploring: bool, gamma: f64, cap: f64) -> f64 {
     // `cap >= 1.0` is the documented "off" switch and must restore the pre-#1011
     // assignment in **both** phases. Returning `gamma` in convergence would still
-    // damp at `1/(k−k1)`, so "off" has to short-circuit here rather than rely on
+    // damp at `(k−k1)^-α`, so "off" has to short-circuit here rather than rely on
     // the `min` below.
     if !numerically_estimated_theta || cap >= 1.0 {
         return 1.0;
@@ -695,12 +699,14 @@ fn mstep_sa_step(numerically_estimated_theta: bool, exploring: bool, gamma: f64,
 ///   **exploration** has `γ_σ = γ_θ = cap`, unchanged from before #1445.
 /// * `mstep_damping > 0.2` (up to and including the "off" sentinel `1.0`):
 ///   exploration has `γ_θ = cap` but `γ_σ = 0.2`, so σ is the slower of the two.
-/// * **Convergence**, either way: `γ_θ = 1/(k−k1)` uncapped, `γ_σ` capped at
-///   0.2, so they differ for `k − k1 ∈ {1, 2, 3, 4}` (θ takes 1, ½, ⅓, ¼ while
-///   σ takes 0.2) and are equal from `k − k1 = 5` on, where `1/(k−k1) ≤ 0.2`.
+/// * **Convergence**, either way: `γ_θ = (k−k1)^-α` uncapped, `γ_σ` capped at
+///   0.2, so they differ while `(k−k1)^-α > 0.2` and are equal after. At the
+///   default `α = 0.6` that is `k − k1 ∈ {1, …, 14}` (θ takes 1, 0.66, 0.52, …,
+///   0.205 while σ takes 0.2), equal from `k − k1 = 15` on; at `α = 1` it is
+///   `k − k1 ∈ {1, 2, 3, 4}` (θ takes 1, ½, ⅓, ¼).
 ///
 /// So even the `iiv_on_ruv` shape is not bit-identical: it changes over exactly
-/// those four hand-off iterations.
+/// those hand-off iterations.
 ///
 /// **On [`mstep_sa_step`]'s "one γ for both components" argument.** That doc is
 /// right that `theta_sigma_mstep_light` returns a *joint* maximiser, and that
@@ -769,10 +775,10 @@ const SIGMA_CAP_RELEASE_MAX_LOG_SE: f64 = 0.1;
 /// `log_se` is [`sigma_log_se`]'s output; `None` (out of scope, not computed,
 /// or a singular block) keeps the cap on every component, which is the
 /// pre-#1464 schedule bit-for-bit. **Convergence is never released**: the
-/// hand-off cap — that `γ = 1/(k−k1) = 1` at `k = k1+1` must not overwrite
+/// hand-off cap — that `γ = (k−k1)^-α = 1` at `k = k1+1` must not overwrite
 /// the exploration average with one draw — is #1445's second half, and the
-/// #1464 measurement is of the first. It binds for four iterations either
-/// way.
+/// #1464 measurement is of the first. It binds while `(k−k1)^-α > 0.2` either
+/// way (14 iterations at the default `α = 0.6`, 4 at `α = 1`).
 fn sigma_mstep_sa_steps(
     gamma: f64, gamma_mstep: f64, exploring: bool, log_se: Option<&[f64]>, n_sigma: usize,
 ) -> Vec<f64> {
@@ -1813,6 +1819,30 @@ struct SaemState {
     omega_iov_mat: DMatrix<f64>,
     /// Current sigma values
     sigma_vals: Vec<f64>,
+}
+
+/// SA step `γ_k` at 1-based outer iteration `k`: `1` through the `k1`
+/// exploration iterations, then `(k − k1)^-α` (#3433). `α = 1` is spelled
+/// `1/(k − k1)` so `saem_step_exponent = 1` reproduces the pre-#3433 default
+/// schedule bit for bit.
+fn sa_step(k: usize, k1: usize, alpha: f64) -> f64 {
+    if k <= k1 {
+        1.0
+    } else if alpha == 1.0 {
+        1.0 / (k - k1) as f64
+    } else {
+        ((k - k1) as f64).powf(-alpha)
+    }
+}
+
+/// `alpha` if it is a usable [`FitOptions::saem_step_exponent`] (in
+/// `(0.5, 1]`), else the default.
+fn sanitize_step_exponent(alpha: f64) -> f64 {
+    if alpha > 0.5 && alpha <= 1.0 {
+        alpha
+    } else {
+        FitOptions::default().saem_step_exponent
+    }
 }
 
 /// Simple Gaussian residual channel whose complete-data σ M-step has a scalar
@@ -4629,6 +4659,16 @@ pub fn run_saem(
     }
 
     let mut warnings = Vec::new();
+    // `FitOptions` is public, so an exponent set from Rust has not been through
+    // the parser's range check (#3433).
+    let step_exponent = sanitize_step_exponent(options.saem_step_exponent);
+    if step_exponent != options.saem_step_exponent {
+        warnings.push(format!(
+            "SAEM: `saem_step_exponent` = {} is outside (0.5, 1] — using the default {} \
+             instead (#3433).",
+            options.saem_step_exponent, step_exponent
+        ));
+    }
     // Acceptance window in which the Robbins-Monro step is skipped entirely
     // (#1449). Read once here so the two call sites below cannot drift, and
     // sanitised here because `FitOptions` is public and a band built in Rust
@@ -5525,7 +5565,7 @@ pub fn run_saem(
             }
             break;
         }
-        let gamma = if k <= k1 { 1.0 } else { 1.0 / (k - k1) as f64 };
+        let gamma = sa_step(k, k1, step_exponent);
         // Damped SA step for the Ω sufficient statistic during exploration only.
         // With the full γ=1 used for θ, an undamped Ω would be overwritten each
         // exploration iteration by a single (warm-started, not-yet-equilibrated)
@@ -5535,7 +5575,7 @@ pub fn run_saem(
         // Ω learning rate during exploration averages those draws (Robbins-Monro)
         // and breaks the feedback, while θ keeps moving at full γ. In the
         // convergence phase the cap is lifted: Ω uses the full decaying
-        // γ = 1/(k−k1), the same schedule as θ, so the SA estimate settles
+        // γ = (k−k1)^-α, the same schedule as θ, so the SA estimate settles
         // correctly (the chain is equilibrated by then, so the single-draw
         // overwrite risk that motivated the cap no longer applies).
         // #1011: SA step for the numerical θ/σ M-step result, mirroring
@@ -7817,6 +7857,72 @@ mod tests {
             hit.contains("-0.5") && hit.contains(&format!("{MSTEP_SA_MAX_STEP}")),
             "warning must name the rejected value and the substitute: {hit}"
         );
+    }
+
+    /// `γ_k` is 1 through exploration; at `α = 1` it is exactly the pre-#3433
+    /// `1/(k − k1)`, bit for bit, and a smaller `α` (the default 0.6) decays slower.
+    #[test]
+    fn sa_step_schedule() {
+        let k1 = 5;
+        for k in 1..=k1 {
+            assert_eq!(sa_step(k, k1, 1.0), 1.0);
+            assert_eq!(sa_step(k, k1, 0.6), 1.0);
+        }
+        for m in 1..=300usize {
+            assert_eq!(sa_step(k1 + m, k1, 1.0).to_bits(), (1.0 / m as f64).to_bits());
+            assert_eq!(sa_step(k1 + m, k1, 0.6), (m as f64).powf(-0.6));
+        }
+        assert_eq!(sa_step(k1 + 1, k1, 0.6), 1.0);
+        // 100^-0.6 ≈ 0.063 against 1/100.
+        assert!(sa_step(k1 + 100, k1, 0.6) > 6.0 * sa_step(k1 + 100, k1, 1.0));
+    }
+
+    #[test]
+    fn sanitize_step_exponent_keeps_only_half_open_range() {
+        for ok in [0.5000001, 0.6, 0.75, 1.0] {
+            assert_eq!(sanitize_step_exponent(ok), ok);
+        }
+        let default = FitOptions::default().saem_step_exponent;
+        for bad in [0.5, 0.0, -1.0, 1.0000001, 2.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(sanitize_step_exponent(bad), default, "{bad}");
+        }
+    }
+
+    fn step_exponent_fit(alpha: f64) -> crate::types::FitResult {
+        let model = noeta_model("TVV");
+        let pop = mix996_pop(3);
+        let mut opts = FitOptions::default();
+        opts.method = crate::types::EstimationMethod::Saem;
+        opts.saem_n_exploration = 4;
+        opts.saem_n_convergence = 6;
+        opts.saem_seed = Some(3433);
+        opts.run_covariance_step = false;
+        opts.saem_step_exponent = alpha;
+        crate::api::fit(&model, &pop, &model.default_params, &opts).expect("SAEM Ok")
+    }
+
+    /// A `saem_step_exponent` that never passed the parser is replaced by the
+    /// default and reported; an in-range one is used silently and moves the fit.
+    #[test]
+    fn saem_step_exponent_reaches_the_fit() {
+        let default_alpha = FitOptions::default().saem_step_exponent;
+        let default = step_exponent_fit(default_alpha);
+        let bad = step_exponent_fit(0.25);
+        let classic = step_exponent_fit(1.0);
+        let has_warning = |r: &crate::types::FitResult| {
+            r.warnings.iter().any(|w| w.contains("`saem_step_exponent` = "))
+        };
+        let hit = bad
+            .warnings
+            .iter()
+            .find(|w| w.contains("`saem_step_exponent` = "))
+            .unwrap_or_else(|| panic!("expected the clamp warning, got {:?}", bad.warnings));
+        assert!(hit.contains("0.25") && hit.contains(&format!("default {default_alpha}")), "{hit}");
+        assert!(!has_warning(&default) && !has_warning(&classic));
+        // The clamped fit runs the default schedule: identical estimates.
+        assert_eq!(bad.theta, default.theta);
+        assert!(default.theta.iter().chain(&classic.theta).all(|t| t.is_finite()));
+        assert_ne!(classic.theta, default.theta, "α = 1 must change the convergence-phase step");
     }
 
     /// The undamped assignment must be reproduced byte-for-byte at `γ >= 1.0`,

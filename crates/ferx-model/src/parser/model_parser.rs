@@ -13009,6 +13009,17 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         "global_maxeval" => opts.global_maxeval = parse_usize("global_maxeval")?,
         "n_exploration" => opts.saem_n_exploration = parse_usize("n_exploration")?,
         "n_convergence" => opts.saem_n_convergence = parse_usize("n_convergence")?,
+        "saem_step_exponent" => {
+            let v = parse_f64(key)?;
+            // α ≤ ½ breaks the Robbins–Monro condition Σγ² < ∞ (#3433).
+            if !(v > 0.5 && v <= 1.0) {
+                return Err(format!(
+                    "fit option `{key}` must be in (0.5, 1] — the SAEM convergence-phase step \
+                     is (k − K1)^-α, and 1.0 is the classical 1/k (#3433), got {v}"
+                ));
+            }
+            opts.saem_step_exponent = v;
+        }
         // `auto` (the default) sizes the block kernel from the dataset — see
         // `estimation::saem::auto_n_mh_steps` (#1459). It is spelled out here
         // rather than left as a bare 0 so a model file can say what it means.
