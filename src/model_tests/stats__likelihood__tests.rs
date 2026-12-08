@@ -2032,7 +2032,7 @@ fn rtte_forward_ode_hazard_scores_the_same_on_every_arm() {
     // Measured (Linux x86_64): dedicated 0 to 12 digits; the share 1.6e-4, its own solve's
     // gap (2.5e-4 on the same subject scored as single events).
     assert!((dedicated - on_walk).abs() < 1e-8, "dedicated {dedicated} vs walk {on_walk}");
-    assert!((shared - on_walk).abs() < 1e-3, "shared {shared} vs walk {on_walk}");
+    assert!((shared - on_walk).abs() < 5e-4, "shared {shared} vs walk {on_walk}");
     assert!((single - on_walk).abs() > 0.1, "premise: the records couple");
 }
 

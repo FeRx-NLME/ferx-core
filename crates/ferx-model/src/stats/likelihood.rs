@@ -77,7 +77,8 @@ pub fn individual_nll_into(
 /// events) and feeds `crate::survival::tte_nll_from_curves`. Re-solves every call.
 ///
 /// **Test-only** since #901: the reference the dedicated arm of
-/// [`tte_endpoint_nll_visit`] must equal bit for bit.
+/// [`tte_endpoint_nll_visit`] must equal bit for bit, for a single-event endpoint (it scores
+/// each record on its own).
 #[cfg(all(any(test, feature = "test-support"), feature = "survival"))]
 pub fn tte_ode_nll(
     model: &CompiledModel, subject: &Subject, chz_state: usize, records: &[ObsRecord],
@@ -304,7 +305,8 @@ pub fn try_joint_pktte_shared_solve(
 /// solver tolerance. Pre-start times score `H = 0` (#1223); a NaN state maps to the
 /// `1e20` sentinel, matching `ode_cumhaz_hazard`.
 ///
-/// **Test-only** since #901: [`tte_endpoint_nll_visit`]'s shared arm must equal it.
+/// **Test-only** since #901: [`tte_endpoint_nll_visit`]'s shared arm must equal it, for a
+/// single-event endpoint (it scores each record on its own).
 #[cfg(all(any(test, feature = "test-support"), feature = "survival"))]
 pub fn tte_ode_nll_from_shared(
     ode: &crate::ode::OdeSpec, share: &JointPkTteSolve, chz_state: usize, records: &[ObsRecord],
