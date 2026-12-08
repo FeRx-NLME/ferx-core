@@ -8,10 +8,11 @@
 //!
 //! The oracle is the static engine: with a controller that holds at every decision
 //! and the dose schedule carried as a base regimen, the adaptive run is a plain
-//! simulation of that regimen, so its IPRED must equal `simulate_with_options` at the
-//! same parameters and seed, bit for bit. One subject, one replicate: the static path
-//! draws ε between subjects on the η stream, the adaptive path does not, so only the
-//! first (subject, replicate) shares its η draw across the two engines.
+//! simulation of that regimen, so its IPRED must equal `simulate_at_etas_diag` at the
+//! same parameters and supplied η, bit for bit. The η is supplied because the two
+//! engines draw η on different streams (#947: the adaptive one is keyed by subject id).
+//! At supplied η Ω is not read; that a drawn η uses the run's Ω, not the initial one,
+//! is `drawn_eta_rederives_from_its_id_key` in `src/api/tests/adaptive_sim_tests.rs`.
 //!
 //! It runs once per readout form. Form C (`y = central / V`) divides inside the readout
 //! expression. Form A (`obs_scale = V`) divides afterwards, on a path of its own that
@@ -27,9 +28,18 @@ use ferx_core::estimation::uncertainty_samples::fitted_params_from_result;
 use ferx_core::parser::model_parser::parse_full_model;
 use ferx_core::types::{DoseEvent, Population, SimOutcome};
 use ferx_core::{
-    fit, simulate_adaptive_from_spec, simulate_with_options, AdaptiveSimulateOptions, FitOptions,
-    SimulateOptions,
+    fit, simulate_adaptive_from_spec_with_inputs, simulate_at_etas_diag, simulate_with_options,
+    AdaptiveInputs, AdaptiveSimulateOptions, FitOptions, SimulateOptions, SuppliedEtas,
 };
+
+/// The supplied η of the parity: non-zero, so a run that dropped it for a drawn or zero
+/// η leaves `simulate()`.
+const ETA_CL: f64 = 0.25;
+
+fn supplied(eta: f64) -> SuppliedEtas {
+    SuppliedEtas::from_table(vec!["1".to_string()], vec!["ETA_CL".to_string()], vec![vec![eta]])
+        .expect("valid table")
+}
 
 /// How the model turns `central` (an amount) into a concentration.
 #[derive(Clone, Copy)]
@@ -161,15 +171,6 @@ fn check_fitted_params_reach_the_adaptive_run(readout: Readout) {
              entry point that ignores its params"
         );
     }
-    // The same for Ω, which sets the η draw: an entry point that drew η from the
-    // initial Ω would otherwise pass whenever the fit left Ω where it started.
-    let (f, d) = (params.omega.matrix[(0, 0)], model.default_params.omega.matrix[(0, 0)]);
-    assert_ne!(
-        f.to_bits(),
-        d.to_bits(),
-        "fitted Ω(ETA_CL) = {f} equals its initial estimate, so this test could not see an \
-         entry point that draws η from the initial Ω"
-    );
 
     let seed = 7;
     let target = population(1);
@@ -177,18 +178,33 @@ fn check_fitted_params_reach_the_adaptive_run(readout: Readout) {
     let mut adaptive_opts = AdaptiveSimulateOptions::default();
     adaptive_opts.seed = Some(seed);
 
-    let adaptive = simulate_adaptive_from_spec(model, &target, &params, 1, spec, &adaptive_opts)
-        .expect("adaptive run on fitted params");
+    let etas = supplied(ETA_CL);
+    let inputs = AdaptiveInputs::new(&params).with_etas(&etas);
+    let adaptive =
+        simulate_adaptive_from_spec_with_inputs(model, &target, &inputs, 1, spec, &adaptive_opts)
+            .expect("adaptive run on fitted params");
     assert!(adaptive.ledger.is_empty(), "the controller holds throughout");
 
-    let reference = simulate_with_options(
-        model,
-        &target,
-        &params,
-        1,
-        &SimulateOptions { seed: Some(seed), ..Default::default() },
-    )
-    .expect("static simulate on fitted params");
+    let static_at = |e: &SuppliedEtas| {
+        let o = SimulateOptions { seed: Some(seed), ..Default::default() };
+        simulate_at_etas_diag(model, &target, &params, e, 1, &o).expect("static simulate")
+    };
+    let out = static_at(&etas);
+    // The supplied η reached the static side, and moves every row off η = 0, so the
+    // parity below shows it reached the adaptive side too.
+    assert_eq!(out.parameters.rows.len(), 1, "one simulated subject");
+    assert_eq!(out.parameters.rows[0].eta, vec![ETA_CL], "simulate() ran at the supplied η");
+    let at_zero = static_at(&supplied(0.0)).results;
+    let reference = out.results;
+    for (r, z) in reference.iter().zip(&at_zero) {
+        assert!(
+            (r.ipred - z.ipred).abs() > 0.01 * z.ipred.abs(),
+            "t = {}: the supplied η leaves IPRED at {} vs η = 0 {}",
+            r.time,
+            r.ipred,
+            z.ipred
+        );
+    }
 
     assert_eq!(adaptive.trajectories.len(), OBS_TIMES.len());
     assert_eq!(adaptive.trajectories.len(), reference.len());
@@ -198,7 +214,7 @@ fn check_fitted_params_reach_the_adaptive_run(readout: Readout) {
         assert_eq!(
             a.ipred.to_bits(),
             r.ipred.to_bits(),
-            "t = {}: adaptive IPRED {} != simulate IPRED {} at the same fitted params and seed",
+            "t = {}: adaptive IPRED {} != simulate IPRED {} at the same fitted params and η",
             a.time,
             a.ipred,
             r.ipred

@@ -291,9 +291,12 @@ impl Runner {
         // every subject — so computing one for a cacheless run would hash
         // hundreds of megabytes for a value nothing reads.
         let manifest = self.cache_dir.as_ref().map(|_| SearchManifest::new(options, data));
-        let kept = match (&self.cache_dir, &manifest, options.resume) {
-            (Some(dir), Some(manifest), true) => load_resumable(dir, manifest)?,
-            _ => Vec::new(),
+        let (kept, mut cached_fits) = match (&self.cache_dir, &manifest, options.resume) {
+            (Some(dir), Some(manifest), true) => {
+                let wanted: HashSet<&str> = representative.keys().copied().collect();
+                load_resumable(dir, manifest, &wanted)?
+            }
+            _ => (Vec::new(), HashMap::new()),
         };
         let reused: HashMap<&str, &CandidateRecord> =
             kept.iter().map(|record| (record.hash.as_str(), record)).collect();
@@ -504,8 +507,8 @@ impl Runner {
                 outcomes.insert(i, result);
             } else if let Some(record) = reused.get(hashes[i].as_str()) {
                 n_reused += 1;
-                let result =
-                    reused_result(&candidates[i], record, self.cache_dir.as_deref(), options);
+                let fit = cached_fits.remove(hashes[i].as_str());
+                let result = reused_result(&candidates[i], record, fit, options);
                 // A resumed fit is re-scored from its cached file: same rule as a fresh one.
                 if result.fit.as_ref().is_some_and(ranks_on_no_likelihood) {
                     return Err(no_information_criterion_message(&candidates[i].id));
@@ -661,14 +664,14 @@ fn record_of(result: &CandidateResult) -> CandidateRecord {
     }
 }
 
-/// Rebuild a result from a journalled row, loading the cached fit when it is
-/// still readable. A missing cache file costs the `FitResult`, not the row —
-/// including the row's `ofv` and `converged`, which are carried across from the
-/// journal rather than read back off the fit that may be gone.
+/// Rebuild a result from a journalled row and its cached fit, which
+/// [`load_resumable`] has already loaded: a row that produced a fit is reused
+/// only when that fit is still readable, and refitted otherwise.
 ///
-/// The verdict and the criterion are **recomputed from the cached fit** when it
-/// loads, exactly as [`foreign_result`] does for another directory's fit, and
-/// only read off the row when the fit is gone. Both are functions of a finished
+/// The verdict and the criterion are **recomputed from the cached fit**,
+/// exactly as [`foreign_result`] does for another directory's fit. Only a row
+/// that never produced a fit (a model failure) has its verdict read off the
+/// row, and it has no criterion. Both are functions of a finished
 /// `FitResult` and of this run's options, so the fit is the source of truth
 /// and the row is its cache. The manifest refuses a resume whose gate
 /// *configuration* changed ([`SearchManifest::check_compatible`]); it cannot
@@ -677,13 +680,14 @@ fn record_of(result: &CandidateResult) -> CandidateRecord {
 /// build passed — and re-judging the fit is what makes such a change reach a
 /// run interrupted before it, instead of a journalled `passed: true` ranking a
 /// candidate the current gate excludes.
+///
+/// The row's journalled `criterion` is never read (#3421): its definition can
+/// change under an unchanged manifest key (#3399 moved the prior penalty out
+/// of `bic_mixed`), so a fit-bearing row whose fit is gone is refitted rather
+/// than ranked on a number an older build computed.
 fn reused_result(
-    candidate: &Candidate, record: &CandidateRecord, dir: Option<&Path>, options: &RunOptions,
+    candidate: &Candidate, record: &CandidateRecord, fit: Option<FitResult>, options: &RunOptions,
 ) -> CandidateResult {
-    let fit = match (record.has_fit, dir) {
-        (true, Some(dir)) => journal::load_fit(dir, &record.hash),
-        _ => None,
-    };
     let (verdict, criterion) = match &fit {
         Some(fit) => (check_strictness(fit, &options.strictness), options.criterion.of(fit)),
         None => (
@@ -692,7 +696,7 @@ fn reused_result(
                 failures: record.failures.clone(),
                 skipped: record.skipped.clone(),
             },
-            record.criterion.unwrap_or(f64::NAN),
+            f64::NAN,
         ),
     };
     CandidateResult {
@@ -860,19 +864,29 @@ fn foreign_result(
 /// which is what [`SearchManifest::check_compatible`] rules out. A kept row is
 /// not believed outright either: [`reused_result`] re-judges and re-scores its
 /// cached fit under this run's options, so the row's own verdict is read only
-/// when the fit file is gone.
-fn load_resumable(dir: &Path, manifest: &SearchManifest) -> Result<Vec<CandidateRecord>, String> {
+/// for a candidate that never produced a fit.
+///
+/// Returns the kept rows and, keyed by hash, the cached fits of the kept rows
+/// in `wanted` (this run's candidates). A `wanted` row that produced a fit
+/// whose file is gone or unreadable is dropped, so the candidate is refitted
+/// (#3421) — the rule [`load_foreign`] applies to another directory's rows.
+/// Rows outside `wanted` are kept as they are, unread, so the rewritten
+/// journal still carries them.
+fn load_resumable(
+    dir: &Path, manifest: &SearchManifest, wanted: &HashSet<&str>,
+) -> Result<(Vec<CandidateRecord>, HashMap<String, FitResult>), String> {
     let manifest_path = journal::manifest_path(dir);
     if !manifest_path.exists() {
         // Nothing to be incompatible with — a directory that was never written
         // resumes as an empty run rather than failing.
-        return Ok(Vec::new());
+        return Ok((Vec::new(), HashMap::new()));
     }
     let disk = SearchManifest::read(&manifest_path)?;
     manifest.check_compatible(&disk, dir)?;
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut kept = Vec::new();
+    let mut fits: HashMap<String, FitResult> = HashMap::new();
     for record in journal::read_records(&journal::journal_path(dir)) {
         // A *retryable* failure is not reused. The row says the run failed, not
         // that the candidate is bad — `install_on_fit_pool` returns `Err` when
@@ -888,11 +902,20 @@ fn load_resumable(dir: &Path, manifest: &SearchManifest) -> Result<Vec<Candidate
         }
         // A hash appearing twice — two runs over the same directory — keeps the
         // first row, so a resume is not sensitive to the order of the log.
-        if seen.insert(record.hash.clone()) {
-            kept.push(record);
+        if !seen.insert(record.hash.clone()) {
+            continue;
         }
+        if record.has_fit && wanted.contains(record.hash.as_str()) {
+            match journal::load_fit(dir, &record.hash) {
+                Some(fit) => {
+                    fits.insert(record.hash.clone(), fit);
+                }
+                None => continue,
+            }
+        }
+        kept.push(record);
     }
-    Ok(kept)
+    Ok((kept, fits))
 }
 
 /// Compile one candidate against the data and fit it.

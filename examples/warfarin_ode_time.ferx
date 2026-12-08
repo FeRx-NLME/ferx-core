@@ -52,6 +52,8 @@
   T_HALF = 0.6931472 / KE
 
   Cmax   = max(IPRED)
+  # IPRED at the dose-time samples: a sample at a dose time counts only when the
+  # dose record comes first (a trough per interval: min(IPRED, window=II, step=0.1))
   Cmin   = min(IPRED, TAD < 1e-10)
 
   # AUC from the predicted curve (does not use the ODE accumulator)

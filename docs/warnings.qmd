@@ -182,10 +182,12 @@ found:
 | `TIME`-dependent disposition under a drug-driven CTMM generator | `E_ENDPOINT_TIME_DEPENDENT_PK` |
 | unsupported depot readout | `E_READOUT_DEPOT_UNSUPPORTED` |
 | a CTMM model (`predict*`, `simulate*`) | `E_CTMM_UNSUPPORTED` |
+| a DTMM model: `predict()` with no continuous row, `simulate*` with IOV | `E_DTMM_UNSUPPORTED` |
 | TTE simulatable | `E_TTE_NOT_SIMULATABLE`, `E_SIMULATE_HORIZON` |
 | Ω~IOV~ present (`simulate*`) | `E_PARAM_SHAPE` |
 | `SimulateOptions.horizon`, `SimulateUncertaintyOptions.horizon` | `E_SIMULATE_HORIZON` |
 | propensity-score matching inputs | `E_PROPENSITY_INPUT` |
+| one subject id naming two subjects, where the run keys on the id: an adaptive run, `simulate*` on a `[mixture]` model, supplied per-subject η | `E_DUPLICATE_SUBJECT_ID` |
 | adaptive dosing: the model, the options, the spec, a subject's dose values, which subjects' values a dose may read, the controller's actions, supplied per-subject η | `E_ADAPTIVE_UNSUPPORTED`, `E_ADAPTIVE_OPTIONS`, `E_ADAPTIVE_SPEC`, `E_ADAPTIVE_DOSE_VALUE`, `E_ADAPTIVE_DOSE_KNOWLEDGE`, `E_ADAPTIVE_CONTROLLER_ACTION`, `E_SUPPLIED_ETAS`; an `observe` or dose-expression covariate the data lack, `E_MISSING_COVARIATE` |
 | individual survival curves (`predict_survival_at_etas_diag`): supplied per-subject η on a `[mixture]` model, with the wrong names, or missing for a subject | `E_SUPPLIED_ETAS` |
 | simulating at supplied random effects (`simulate_at_etas_diag`, `SuppliedEtas::with_kappas`): the η cases above, `match_method`, κ with the wrong names, missing for a subject, without occasion labels or under another occasion rule, or on nested levels; a malformed κ table | `E_SUPPLIED_ETAS` |
@@ -226,7 +228,7 @@ The file entry points add three: no data path and no `[data] path`
 (`E_MISSING_BLOCK`), a design with nothing to observe (`E_SIMULATION_DESIGN`), a
 design missing a covariate the model reads (`E_MISSING_COVARIATE`), a TTE
 endpoint with no `horizon` (`E_SIMULATE_HORIZON`), a CTMM model
-(`E_CTMM_UNSUPPORTED`) and a derived `iov_occasion` that gives the template one
+(`E_CTMM_UNSUPPORTED`), a DTMM model (`E_DTMM_UNSUPPORTED`) and a derived `iov_occasion` that gives the template one
 occasion (`E_IOV_SINGLE_OCCASION`). Every message reads as before. `code()` is
 `None` only for a run that fails rather than a refused input: a cancelled fit,
 an estimator stage's own failure, every start of a multi-start fit failing, or

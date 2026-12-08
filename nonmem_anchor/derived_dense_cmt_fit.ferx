@@ -1,0 +1,51 @@
+# #3443 dense [derived] grid on two observed compartments, the ferx side of
+# `derived_dense_cmt.ctl`: the same model and fixed parameters on `derived_dense_cmt_ferx.csv`
+# (the records, no grid rows). Each compartment's grid is read by the [derived] columns naming
+# it with `cmt = N`; `tests/derived_dense_cmt_nonmem_anchor.rs` compares them with NONMEM's
+# IPRED on its EVID=2 rows of that CMT.
+
+[parameters]
+  theta TVCL(2.0, 0.01, 100.0)
+  theta TVV(20.0, 0.1, 500.0)
+  theta TVKA(1.0, 0.01, 50.0)
+  theta TVCLM(1.0, 0.01, 100.0)
+  theta TVVM(10.0, 0.1, 500.0)
+  omega ETA_CL  ~ 0.09
+  omega ETA_V   ~ 0.04
+  omega ETA_CLM ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+
+[individual_parameters]
+  CL  = TVCL * exp(ETA_CL) * (WT / 70)
+  V   = TVV  * exp(ETA_V)
+  KA  = TVKA
+  CLM = TVCLM * exp(ETA_CLM)
+  VM  = TVVM
+
+[structural_model]
+  ode(states=[depot, parent, metab])
+
+[odes]
+  d/dt(depot)  = -KA * depot
+  d/dt(parent) = KA * depot - CL / V * parent
+  d/dt(metab)  = CL / V * parent - CLM / VM * metab
+
+[scaling]
+  y[CMT=2] = parent / V
+  y[CMT=3] = metab / VM
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[derived]
+  AUC_P  = integral(IPRED, window=12, step=0.5, cmt=2)
+  AUC_M  = integral(IPRED, window=12, step=0.5, cmt=3)
+  CMAX_P = max(IPRED, step=0.5, cmt=2)
+  CMAX_M = max(IPRED, step=0.5, cmt=3)
+
+[fit_options]
+  method = focei
+  maxiter = 0
+  covariance = false
+  ode_reltol = 1e-12
+  ode_abstol = 1e-14
