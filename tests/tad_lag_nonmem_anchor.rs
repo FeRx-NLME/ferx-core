@@ -184,13 +184,16 @@ fn run_anchor(data: &str, nonmem_ofv: f64, tolerance: f64) {
     // is not: any per-subject decline reaching these 12 subjects would send the fit to FD,
     // which is also right here (see the table above), so the OFV assertion would still pass
     // while the model-level string still read "analytic" and this anchor quietly stopped
-    // exercising the analytic chain at all. The FD-fallback warning IS per-subject.
+    // exercising the analytic chain at all. The FD-fallback warning IS per-subject: one
+    // phrase per producer, as it is written (inner, outer, compiled plan). The filter this
+    // replaced matched none of them (#3510 review r2, F1).
     let fd_fallbacks: Vec<&String> = res
         .warnings
         .iter()
         .filter(|w| {
-            let l = w.to_lowercase();
-            l.contains("finite difference") || l.contains("fd fallback") || l.contains("falls back")
+            w.contains("use finite-difference inner gradients")
+                || w.contains("could not be given the exact analytic outer gradient")
+                || w.contains("W_PLAN_FD_FALLBACK")
         })
         .collect();
     assert!(

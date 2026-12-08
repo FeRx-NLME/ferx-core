@@ -1007,9 +1007,9 @@ fn test_reset_co_timed_with_a_post_dose_obs_stays() {
 
 #[test]
 fn test_trough_before_a_co_timed_reset_reads_the_pre_reset_state() {
-    // The other file order: obs, EVID=3, dose. The reset shifts the rest of the record past
-    // the observation (`RESET_SEGMENT_GAP`), so the observation is pre-reset and nothing at
-    // its time needs the #614 move, and the reset is not moved either.
+    // The other file order: obs, EVID=3, dose. The reset ties with the observation, so it
+    // and the dose after it run `RESET_TIE_GAP` later (#3470): the observation is
+    // pre-reset, nothing at its time needs the #614 move, and the dose follows the reset.
     let csv = "ID,TIME,DV,EVID,AMT\n\
                    1,0,.,1,100\n\
                    1,30,5.0,0,.\n\
@@ -1019,7 +1019,8 @@ fn test_trough_before_a_co_timed_reset_reads_the_pre_reset_state() {
     let pop = read_nonmem_csv(f.path(), None, None).unwrap();
     let subj = &pop.subjects[0];
     assert_eq!(subj.obs_times, vec![30.0]);
-    assert_eq!(subj.reset_times, vec![31.0]);
+    assert_eq!(subj.reset_times, vec![30.0 + RESET_TIE_GAP]);
+    assert_eq!(dose_times(subj), vec![0.0, 30.0 + RESET_TIE_GAP]);
 }
 
 #[test]
@@ -2040,20 +2041,26 @@ fn test_a_reset_prunes_each_cancelled_doses_covariates_and_occasion_with_it() {
     assert_eq!(s.dose_occasions.len(), s.doses.len());
 }
 
-#[test]
-fn test_a_reset_after_a_restart_prunes_the_period_clock_and_the_watermark() {
-    // #1609 with a restarting period: period 2 restarts TIME at 0 (EVID=4, moved by 7 as
-    // before #1609) and runs a q12h train. An in-order EVID=3 at written 18 (engine 25)
-    // stays and cancels the doses at written 24 / 36 (engine 31 / 43): their
-    // `reset_period_times` rows go with them. A later EVID=3 co-timed with the observation
-    // at written 22 is a tie and moves past the latest event, 29 (engine), to 30. Were the
-    // pruned train's end kept in the watermark, it would move past 43 instead.
-    let s = reset_window_subject(
+/// #1609 with a restarting period: period 2 restarts TIME at 0 (EVID=4, moved by 7) and
+/// runs a q12h train. An in-order EVID=3 at written 18 (engine 25) stays and cancels the
+/// doses at written 24 / 36 (engine 31 / 43). Then a dose at written 20 (engine 27), an
+/// observation at written 22 (engine 29), the `last_reset` row, and an observation at
+/// written 23.
+fn restart_then_reset(last_reset: &str) -> Subject {
+    reset_window_subject(&format!(
         "1,0,0,1,100,1,1,0,0,0\n1,2,1,0,0,2,0,0,0,0\n1,6,1,0,0,2,0,0,0,0\n\
          1,0,0,4,100,1,1,12,3,0\n1,2,1,0,0,2,0,0,0,0\n1,14,1,0,0,2,0,0,0,0\n\
          1,18,0,3,0,1,1,0,0,0\n1,20,0,1,100,1,1,0,0,0\n1,22,1,0,0,2,0,0,0,0\n\
-         1,22,0,3,0,1,1,0,0,0\n1,23,1,0,0,2,0,0,0,0\n",
-    );
+         {last_reset}\n1,23,1,0,0,2,0,0,0,0\n"
+    ))
+}
+
+#[test]
+fn test_a_reset_after_a_restart_prunes_the_period_clock_and_the_watermark() {
+    // A second restart, at written 21, moves past the latest event, engine 29, to 30. The
+    // cancelled doses' `reset_period_times` rows go with them, and were the pruned train's
+    // end (43) kept in the watermark, this restart would move past it to 44 instead.
+    let s = restart_then_reset("1,21,0,3,0,1,1,0,0,0");
     assert_eq!(s.reset_times, vec![7.0, 25.0, 30.0]);
     assert_eq!(dose_times(&s), vec![0.0, 7.0, 19.0, 27.0]);
     for pruned in [31.0, 43.0] {
@@ -2063,23 +2070,132 @@ fn test_a_reset_after_a_restart_prunes_the_period_clock_and_the_watermark() {
             s.reset_period_times
         );
     }
-    // The observation at written 23 sits at engine 31 (offset 8 after the tie), where the
-    // pruned dose at written 24 was: it reads its own written time.
-    assert_eq!(s.obs_times.last(), Some(&31.0));
-    assert_eq!(crate::types::period_written_time(&s.reset_period_times, 31.0), 23.0);
+    // The observation at written 23 sits at engine 32 (offset 9 after the restart): it
+    // reads its own written time.
+    assert_eq!(s.obs_times.last(), Some(&32.0));
+    assert_eq!(crate::types::period_written_time(&s.reset_period_times, 32.0), 23.0);
 }
 
 #[test]
-fn test_a_reset_co_timed_with_a_dose_row_still_moves() {
-    // #1609 narrows the move to a reset at or before the latest earlier record. A dose row
-    // then an EVID=3 row at the same TIME is such a tie, and still moves by
-    // `RESET_SEGMENT_GAP`, so the record rule cancels the dose listed before it.
+fn test_a_reset_tied_after_a_restart_runs_just_after_the_tied_record() {
+    // #3470: an EVID=3 at written 22, after the observation at written 22 (engine 29), is a
+    // tie, not a restart: it runs `RESET_TIE_GAP` after engine 29, still in period 2. Taken
+    // by the restart branch it would move past the latest event to 30. The observation at
+    // written 23 follows it on the same offset and reads its own written time.
+    let s = restart_then_reset("1,22,0,3,0,1,1,0,0,0");
+    let tie = s.reset_times[2];
+    assert_eq!(&s.reset_times[..2], &[7.0, 25.0]);
+    assert!(tie > 29.0 && (tie - 29.0 - RESET_TIE_GAP).abs() < 1e-12, "tie at {tie}");
+    assert!(s.obs_times.contains(&29.0), "the tied observation stays at engine 29");
+    let last = *s.obs_times.last().unwrap();
+    assert!((last - 30.0 - RESET_TIE_GAP).abs() < 1e-12, "last obs at {last}");
+    assert_eq!(crate::types::period_written_time(&s.reset_period_times, last), 23.0);
+}
+
+#[test]
+fn test_a_reset_co_timed_with_a_dose_row_runs_just_after_it() {
+    // #3470: a dose row then an EVID=3 row at the same TIME is a tie. The reset runs
+    // `RESET_TIE_GAP` after the dose and zeros it, as NONMEM does (`reset_tie` ID 5); the
+    // dose is a record before the reset, so the reader keeps it.
     let s = reset_window_subject(
         "1,0,0,1,100,1,1,0,0,0\n1,2,1,0,0,2,0,0,0,0\n1,30,0,1,100,1,1,0,0,0\n\
          1,30,0,3,0,1,1,0,0,0\n1,32,1,0,0,2,0,0,0,0\n",
     );
-    assert_eq!(s.reset_times, vec![31.0]);
+    assert_eq!(s.reset_times, vec![30.0 + RESET_TIE_GAP]);
     assert_eq!(dose_times(&s), vec![0.0, 30.0]);
+}
+
+#[test]
+fn test_tafd_keeps_records_tied_before_a_reset_in_their_occasion() {
+    // #3470: a tied reset runs `RESET_TIE_GAP` (1e-10) after the record it ties with, so
+    // `occasion_first_dose_time` must compare exactly; 1e-9 of slack put a trough tied
+    // with an EVID=4 in the next occasion (TAFD -1e-10, not 12), and kept a dose tied
+    // before an EVID=3 as the first dose of the occasion it starts (TAFD 6, not NaN).
+    let evid4 = reset_window_subject(
+        "1,0,0,1,100,1,1,0,0,0\n1,12,1,0,0,2,0,0,0,0\n1,12,0,4,50,1,1,0,0,0\n\
+         1,18,1,0,0,2,0,0,0,0\n",
+    );
+    assert_eq!(evid4.reset_times, vec![12.0 + RESET_TIE_GAP], "premise");
+    assert_eq!(evid4.occasion_first_dose_time(12.0), 0.0, "the trough reads occasion 1");
+    let after = evid4.obs_times[1];
+    assert_eq!(evid4.occasion_first_dose_time(after), 12.0 + RESET_TIE_GAP);
+
+    let evid3 = reset_window_subject(
+        "1,0,0,1,100,1,1,0,0,0\n1,12,0,1,100,1,1,0,0,0\n1,12,0,3,0,1,1,0,0,0\n\
+         1,18,1,0,0,2,0,0,0,0\n",
+    );
+    assert_eq!(dose_times(&evid3), vec![0.0, 12.0], "premise");
+    assert_eq!(evid3.reset_times, vec![12.0 + RESET_TIE_GAP], "premise");
+    let obs = evid3.obs_times[0];
+    assert_eq!(evid3.occasion_first_dose_time(obs), f64::INFINITY, "the reset wiped the dose");
+}
+
+#[test]
+fn test_a_reset_tied_inside_a_running_train_stays_at_its_time() {
+    // #3470, the issue's case: a q12h train from 0 (`ADDL=3`), an observation at 18, then
+    // EVID=3 at 18. The reset runs `RESET_TIE_GAP` after the observation and cancels the
+    // implied doses at 24 and 36; every later row moves by the same gap. The old reader
+    // moved it past the train's last dose, to 37. The control writes the observation at 17,
+    // so the reset follows every record and stays at 18 exactly (#1609).
+    let rows = |obs: &str| {
+        format!(
+            "1,0,0,1,100,1,1,12,3,0\n1,6,1,0,0,2,0,0,0,0\n1,{obs},1,0,0,2,0,0,0,0\n\
+             1,18,0,3,0,1,1,0,0,0\n1,19,1,0,0,2,0,0,0,0\n1,30,0,1,100,1,1,0,0,0\n"
+        )
+    };
+    let tied = reset_window_subject(&rows("18"));
+    assert_eq!(tied.reset_times, vec![18.0 + RESET_TIE_GAP]);
+    assert_eq!(tied.obs_times, vec![6.0, 18.0, 19.0 + RESET_TIE_GAP]);
+    assert_eq!(dose_times(&tied), vec![0.0, 12.0, 30.0 + RESET_TIE_GAP]);
+    assert_eq!(tied.obs_raw_times, vec![6.0, 18.0, 19.0], "the written TIMEs are kept");
+    let control = reset_window_subject(&rows("17"));
+    assert_eq!(control.reset_times, vec![18.0]);
+    assert_eq!(dose_times(&control), vec![0.0, 12.0, 30.0]);
+}
+
+#[test]
+fn test_tied_resets_at_zero_at_large_time_and_back_to_back() {
+    // #3470's edges. At TIME 0 the tie still runs `RESET_TIE_GAP` later, the EVID=4 dose
+    // with it.
+    let zero =
+        reset_window_subject("1,0,0,1,100,1,1,0,0,0\n1,0,0,4,50,1,1,0,0,0\n1,2,1,0,0,2,0,0,0,0\n");
+    assert_eq!(zero.reset_times, vec![RESET_TIE_GAP]);
+    assert_eq!(dose_times(&zero), vec![0.0, RESET_TIE_GAP]);
+    // At 4e6 one ULP (9.3e-10) is above twice the gap, so `t + RESET_TIE_GAP` rounds back to
+    // `t`: the reset takes the next float instead, still after the tied observation.
+    let t = 4e6_f64;
+    assert_eq!(t + RESET_TIE_GAP, t, "premise: the gap is below half an ULP here");
+    let large = reset_window_subject(&format!(
+        "1,0,0,1,100,1,1,0,0,0\n1,{t},1,0,0,2,0,0,0,0\n1,{t},0,3,0,1,1,0,0,0\n"
+    ));
+    assert_eq!(large.reset_times, vec![t.next_up()]);
+    // Two resets tied at one TIME run in file order, one gap apart.
+    let twice = reset_window_subject(
+        "1,0,0,1,100,1,1,0,0,0\n1,18,1,0,0,2,0,0,0,0\n1,18,0,3,0,1,1,0,0,0\n\
+         1,18,0,3,0,1,1,0,0,0\n1,19,1,0,0,2,0,0,0,0\n",
+    );
+    let (a, b) = (twice.reset_times[0], twice.reset_times[1]);
+    assert_eq!(a, 18.0 + RESET_TIE_GAP);
+    assert!(b > a && (b - a - RESET_TIE_GAP).abs() < 1e-12, "{a} then {b}");
+}
+
+#[test]
+fn test_a_tie_after_a_restart_at_large_time_lands_after_the_tied_record() {
+    // Audit A1 of #3470. After a restart the offset is rounded, so `time + offset` can miss
+    // its target. Here, at engine 4.5e6, the tie's target is the float after the tied
+    // observation, and `21.65… + (target − 21.65…)` rounds back onto the observation.
+    // The observation at the same written TIME after the reset must not sort before it.
+    let p = 4499983.997922942_f64;
+    let t = 21.65026708925143_f64;
+    let s = reset_window_subject(&format!(
+        "1,0,0,1,100,1,1,0,0,0\n1,{p},1,0,0,2,0,0,0,0\n1,0,0,4,100,1,1,0,0,0\n\
+         1,{t},1,0,0,2,0,0,0,0\n1,{t},0,3,0,1,1,0,0,0\n1,{t},1,0,0,2,0,0,0,0\n"
+    ));
+    let tied = s.obs_times[1];
+    let reset = s.reset_times[1];
+    assert_eq!(tied, t + (p + 1.0), "premise: the restart offset");
+    assert!(reset > tied, "reset {reset} must follow the tied record {tied}");
+    assert!(s.obs_times[2] >= reset, "row after the reset at {} < {reset}", s.obs_times[2]);
 }
 
 #[test]

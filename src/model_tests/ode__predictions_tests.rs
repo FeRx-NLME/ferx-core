@@ -6496,7 +6496,7 @@ fn ode_reset_reseeds_each_reset_from_its_own_snapshot() {
 fn state_pass_reseeds_co_timed_resets_from_the_last_row() {
     // #2133: the state pass re-seeds a reset at its own row, and of two resets within
     // `EVENT_MATCH_TOL` the event-driven walk applies both in order, so the last row's
-    // seed survives. The reader shifts co-timed reset rows `RESET_SEGMENT_GAP` apart, so
+    // seed survives. The reader runs co-timed reset rows `RESET_TIE_GAP` apart (#3470), so
     // this pair is reachable only from a hand-built subject: no anchor can tell the first
     // match from the last. Reset 0 -> baseline 20, reset 1 -> baseline 35, then decay under
     // KIN = 10, KOUT = 2 to t = 7: 5 + 30·e^{−4} = 5.5496, against 5 + 15·e^{−4} = 5.2747

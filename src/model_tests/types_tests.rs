@@ -4266,8 +4266,8 @@ fn evaluation_only_run_reads_each_estimators_own_meaning_of_maxiter_zero() {
 }
 
 /// #2081: a reset is effective when a record precedes it. Read through the reader, which
-/// shifts a reset that is not the first record past every record before it, so a dose at
-/// the reset's own time that comes first in the file still makes it effective.
+/// runs a reset tied with the record before it `RESET_TIE_GAP` after that record (#3470),
+/// so a dose at the reset's own time that comes first in the file still makes it effective.
 #[test]
 fn a_reset_is_effective_only_after_a_record() {
     let csv = "ID,TIME,DV,EVID,AMT,CMT,MDV\n\

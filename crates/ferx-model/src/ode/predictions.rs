@@ -2261,9 +2261,9 @@ pub fn input_rate_undelivered<'p>(
 /// its record. The caller passes that reset as `reset_floor` — the floor every walker
 /// already tracks, `NEG_INFINITY` before the first reset — because only the walker knows
 /// which resets it has visited. A dose recorded *at* the floor is live: an EVID=4 row's
-/// own dose, and a dose row after a co-timed EVID=3 row (the reader shifts a reset that
-/// lands at or before an earlier dose past it, `RESET_SEGMENT_GAP`, so a dose row
-/// *before* a co-timed reset reaches the engines with `record < reset`).
+/// own dose, and a dose row after a co-timed EVID=3 row (the reader runs a reset tied with
+/// the record before it `RESET_TIE_GAP` after that record, #3470, so a dose row *before*
+/// a co-timed reset reaches the engines with `record < reset`).
 ///
 /// Generic over the segment's time type (#2786): `f64` on every walk but a recording
 /// type's, whose segment times can move with the inputs — its decisions then go through
@@ -7887,9 +7887,10 @@ pub fn adaptive_frozen_replay_tv(
         //
         // No fixture reaches a pre-event read *here* today, measured by mutation (#2485
         // review): this walk's record set holds every dose time, so a dose keeps its own
-        // break and fires there ([`event_on_break`]), and the reader moves an EVID=3/4 row
-        // listed after a co-timed record to a new occasion past it (`RESET_SEGMENT_GAP`), so
-        // nothing is applied at a break whose band holds an earlier record. The read is kept
+        // break and fires there ([`event_on_break`]), and the reader runs an EVID=3/4 row
+        // listed after a co-timed record `RESET_TIE_GAP` (1e-10, past `EVENT_MATCH_TOL`)
+        // after it (#3470), so nothing is applied at a break whose band holds an earlier
+        // record. The read is kept
         // so the replay stays the driver's twin if either invariant is relaxed (a lagged or
         // input-rate base dose on the time-varying path, refused upstream today); without
         // it, that change would surface as a verifier refusal rather than a wrong value.
