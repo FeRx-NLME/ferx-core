@@ -1,10 +1,11 @@
-//! A decision at a tied reset's written `TIME` runs after that reset (#3470).
+//! A decision at or after a tied reset's written `TIME` moves with the rows after it (#3470).
 //!
 //! The reader runs an EVID=3/4 reset written at the `TIME` of the record before it 1e-10 h
 //! after that record (`RESET_TIE_GAP`), and every later row with it. Decision times are on
 //! the engine clock, so `run_adaptive_population` moves a decision at or after the reset's
-//! written `TIME` and before its engine time onto the engine time, where the driver applies
-//! the reset first. The ledger and decision log report it at the written time.
+//! written `TIME` by the same shift: at the reset's `TIME` it runs at the reset's engine
+//! time, where the driver applies the reset first, and later it runs with the rows written
+//! at its `TIME`. The ledger and decision log report it at the written time.
 //!
 //! Every fixture is read through `read_nonmem_csv`, because the gap is the reader's: an
 //! in-memory subject carries no written times, so its two clocks agree by construction.
@@ -196,19 +197,112 @@ fn a_reset_after_a_restart_is_not_mapped() {
 }
 
 #[test]
-fn two_decisions_in_the_gap_are_refused() {
-    // 18 and 18 + 5e-11 both fall between the written reset and its engine time, so both
-    // would run at `TIED_18`.
-    let pop = read(&infusion_rows(true));
+fn a_tie_before_a_restart_moves_only_the_decisions_before_the_restart() {
+    // A tie at 6, then a restart (`TIME` back to 0, engine 25 + δ). 10 is written in the
+    // first period and moves with its rows; 30 is past the restart, so it is an engine time
+    // and stays. Without the restart cut-off it would take the tie's shift too.
+    let pop = read(
+        "1,0,0,1,100,1,1,0,0,0
+1,6,0,0,0,1,0,0,0,0
+1,6,0,3,0,1,1,0,0,0
+1,24,0,0,0,1,0,0,0,0
+1,0,0,3,0,1,1,0,0,0
+1,0,0,1,100,1,1,0,0,0
+1,6,0,0,0,1,0,0,0,0
+",
+    );
+    let resets = pop.subjects[0].reset_times.clone();
+    let shift = resets[0] - 6.0;
+    assert!(shift > 0.0 && shift < 2e-10, "premise: the tie at 6 shifts {shift:e}");
+    assert!(resets[1] > 25.0 && resets[1] < 25.0 + 1e-9, "premise: restart at 25: {resets:?}");
+    let (res, seen) = bolus_at_each_decision(&pop, &[10.0, 30.0]);
+    assert_eq!(seen, vec![10.0 + shift, 30.0]);
+    assert_eq!(res.ledger.iter().map(|e| e.time).collect::<Vec<_>>(), vec![10.0, 30.0]);
+}
+
+/// Two ties, at 18 and 30, with `WT` changing at 24 and 36; with `tied = false` the
+/// observations at 18 and 30 are written at 17 and 29, so neither reset ties and nothing
+/// moves. Every row after a tie runs its shift later, so a decision at 24 or 36 has to move
+/// with them to read the row written there.
+fn covariate_rows(tied: bool) -> String {
+    let (a, b) = if tied { (18, 30) } else { (17, 29) };
+    format!(
+        "ID,TIME,DV,EVID,AMT,CMT,MDV,RATE,II,ADDL,WT
+1,0,0,1,100,1,1,0,0,0,70
+1,6,0,0,0,1,0,0,0,0,70
+1,{a},0,0,0,1,0,0,0,0,70
+1,18,0,3,0,1,1,0,0,0,70
+1,20,0,1,100,1,1,0,0,0,70
+1,24,0,0,0,1,0,0,0,0,90
+1,{b},0,0,0,1,0,0,0,0,90
+1,30,0,3,0,1,1,0,0,0,90
+1,32,0,1,100,1,1,0,0,0,90
+1,36,0,0,0,1,0,0,0,0,110
+1,40,0,0,0,1,0,0,0,0,110
+"
+    )
+}
+
+#[test]
+fn a_decision_after_a_tie_reads_the_row_written_at_its_time() {
+    // #3510 review r1, finding 1: mapping only the gap left a decision at 24 at engine 24,
+    // before the row written at 24 (at 24 + δ), so it read WT 70 from the row before. The
+    // second tie doubles the shift: a decision moved by the first tie's alone reads 90 at 36.
+    let decide = |rows: &str| {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut f, rows.as_bytes()).unwrap();
+        let pop = crate::io::datareader::read_nonmem_csv(f.path(), None, None).unwrap();
+        let m = model();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let make = || {
+            let seen = Arc::clone(&seen);
+            move |c: &ControllerCtx| {
+                seen.lock().unwrap().push((c.t, c.covariates["WT"]));
+                vec![DoseAction::Hold]
+            }
+        };
+        let res = simulate_adaptive(&m, &pop, &m.default_params, 1, make, &options(&[24.0, 36.0]))
+            .expect("the run completes and passes the frozen-replay verifier");
+        let decided: Vec<f64> = res.decisions.iter().map(|d| d.time).collect();
+        assert_eq!(decided, vec![24.0, 36.0], "the decision log keeps the written times");
+        let seen = seen.lock().unwrap().clone();
+        (pop.subjects[0].reset_times.clone(), seen)
+    };
+    let (resets, seen) = decide(&covariate_rows(true));
+    let (one, two) = (resets[0] - 18.0, resets[1] - 30.0);
+    assert!(one > 0.0 && two > one && two < 3e-10, "premise: two ties shift {one:e}, {two:e}");
+    assert_eq!(seen, vec![(24.0 + one, 90.0), (36.0 + two, 110.0)]);
+    let (resets, seen) = decide(&covariate_rows(false));
+    assert_eq!(resets, vec![18.0, 30.0], "control: no tie, nothing moves");
+    assert_eq!(seen, vec![(24.0, 90.0), (36.0, 110.0)]);
+}
+
+#[test]
+fn two_decisions_shifted_onto_one_time_are_refused() {
+    // A tie at 1 shifts every later decision by about 1e-10. Near 2 that crosses into the
+    // next binade, whose ULP is twice theirs, so these two neighbouring floats round onto
+    // one engine time, and the driver could not order them.
+    let pop = read(
+        "1,0,0,1,100,1,1,0,0,0
+1,1,0,0,0,1,0,0,0,0
+1,1,0,3,0,1,1,0,0,0
+1,3,0,0,0,1,0,0,0,0
+",
+    );
+    let (a, b) = (1.9999999999999991, 1.9999999999999993);
+    assert!(a < b, "premise: the decisions are strictly increasing");
     let m = model();
     let make = || |_c: &ControllerCtx| vec![DoseAction::Hold];
-    let err =
-        simulate_adaptive(&m, &pop, &m.default_params, 1, make, &options(&[18.0, 18.00000000005]))
-            .err()
-            .expect("refused")
-            .to_string();
+    let err = simulate_adaptive(&m, &pop, &m.default_params, 1, make, &options(&[a, b]))
+        .err()
+        .expect("refused")
+        .to_string();
     assert!(
-        err.contains("subject '1': decision times 18 and 18.00000000005 both fall between"),
+        err.contains(
+            "subject '1': decision times 1.9999999999999991 and 1.9999999999999993 land on one \
+             engine time, 2.000000000099999, once moved with the rows after a reset that ties \
+             with the record before it (#3470); keep one of them"
+        ),
         "{err}"
     );
 }

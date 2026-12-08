@@ -1504,11 +1504,13 @@ and cancels the `ADDL` doses still due, as in NONMEM (#1609). A reset written at
 NONMEM: the data reader runs it 1e-10 h after that record, and every later row with it
 (#3470).
 
-A decision at a reset's written `TIME` runs after the reset, as an `EVID=4` row's own
-dose does, so its dose survives the reset. With an observation at 18 followed by `EVID=3`
-at 18, a decision at 18 runs at the reset's engine time, 18 + 1e-10, and the ledger and
-decision log report it at 18. Two decisions in that 1e-10 h window would run at one time,
-so the run refuses them. The controller's `t` is the engine time.
+A decision at or after a tied reset's written `TIME` moves with the rows after it. At the
+reset's own `TIME` it runs after the reset, as an `EVID=4` row's own dose does, so its
+dose survives the reset. With an observation at 18 followed by `EVID=3` at 18, a decision
+at 18 runs at the reset's engine time, 18 + 1e-10, and a decision at 24 runs with the
+rows written at 24, so it reads their covariates. The ledger and decision log report each
+at its written time; the controller's `t` is the engine time. Two neighbouring decision
+times that the move rounds onto one engine time are refused.
 
 A reset whose `TIME` goes back (a restarting period) moves onto a new period with every
 later row, and no decision is mapped there or after it. A written decision time is

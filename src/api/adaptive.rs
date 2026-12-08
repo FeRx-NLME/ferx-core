@@ -869,30 +869,36 @@ fn check_start_interval(decision_times: &[f64], interval: f64) -> Result<(), Str
 }
 
 /// The subject's decision times on the engine clock (#3470): a decision at or after an
-/// EVID=3/4 reset's written `TIME` and before the time the reset runs at moves onto the
-/// reset's engine time. The driver applies a reset before the decision hook at the same
-/// break, so such a decision runs after the reset, as an EVID=4 row's own dose does.
+/// EVID=3/4 reset's written `TIME` moves by that reset's shift `engine − written`, as the
+/// reader moved the reset and every row after it. A decision at the reset's own `TIME`
+/// then runs at the reset's engine time, where the driver applies the reset before the
+/// decision hook, as an EVID=4 row's own dose; a later one runs with the records written
+/// at its `TIME`, so it reads their covariates, not the row before.
 ///
 /// `read_nonmem_csv` runs a reset tied with the latest earlier record `RESET_TIE_GAP`
-/// (1e-10 h) after it, and every later row with it. The driver reads `decision_times` on
-/// the engine clock, so without this a decision written at the reset's `TIME` would run
-/// before the reset, and the reset would wipe the dose it issued. A reset after every
-/// record stays at its written time (#1609), so `written == engine` maps nothing.
+/// (1e-10 h) after it, and every later row with it, so the shift adds up over ties. A
+/// reset after every record stays at its written time (#1609) and adds nothing, so a
+/// subject with no tie maps nothing. The shift is the reset row's, not each later row's
+/// own `time + offset`: the two differ by rounding, below `EVENT_MATCH_TOL` up to `TIME`
+/// about 4000 h, which is the tolerance the driver matches a decision to a record with.
 ///
-/// Only an **in-order** reset is mapped: its written `TIME` is not before any earlier
-/// record. A reset whose `TIME` goes back (a restarting period) is skipped, and so is
-/// every reset after it: a written decision time is ambiguous there, since that `TIME`
-/// exists in both periods, and the user writes every later decision on the engine clock.
+/// Only an **in-order** reset counts: its written `TIME` is not before any earlier
+/// record. A reset whose `TIME` goes back (a restarting period) ends the mapping for the
+/// subject: a written decision time is ambiguous there, since that `TIME` exists in both
+/// periods, so the user writes every decision from the restart on on the engine clock.
 ///
 /// Reads the written times the reader kept (`reset_period_times` and the raw-time
 /// vectors). An in-memory subject has none, so its two clocks agree and nothing maps.
 /// The caller reports a mapped decision at the time written in `decision_times`.
-fn decisions_after_tied_resets<'a>(
+fn decisions_on_engine_clock<'a>(
     s: &Subject, decision_times: &'a [f64],
 ) -> std::borrow::Cow<'a, [f64]> {
     use crate::ode::predictions::EVENT_MATCH_TOL;
     let after = |t: f64, reset: f64| t >= reset - EVENT_MATCH_TOL;
-    let mut mapped = std::borrow::Cow::Borrowed(decision_times);
+    // `(written TIME, shift)` of each in-order reset, and the engine time of the first
+    // restart, from which decisions are on the engine clock.
+    let mut shifts: Vec<(f64, f64)> = Vec::new();
+    let mut restart = f64::INFINITY;
     for &engine in &s.reset_times {
         let written = s.param_time_at(engine);
         let earlier_records = (0..s.obs_times.len())
@@ -915,16 +921,21 @@ fn decisions_after_tied_resets<'a>(
         // is on the decision clock, in order or not (#2595 review r1, row 1). `reset_times`
         // is ascending, so every later reset is skipped.
         if earlier_records.into_iter().any(|w| written < w) {
+            restart = engine;
             break;
         }
-        let before_reset = |d: f64| after(d, written) && !after(d, engine);
-        if mapped.iter().any(|&d| before_reset(d)) {
-            for d in mapped.to_mut().iter_mut().filter(|d| before_reset(**d)) {
-                *d = engine;
-            }
-        }
+        shifts.push((written, engine - written));
     }
-    mapped
+    if shifts.iter().all(|&(_, shift)| shift == 0.0) {
+        return std::borrow::Cow::Borrowed(decision_times);
+    }
+    let shift_at = |d: f64| {
+        if after(d, restart) {
+            return 0.0;
+        }
+        shifts.iter().rev().find(|&&(written, _)| after(d, written)).map_or(0.0, |&(_, s)| s)
+    };
+    std::borrow::Cow::Owned(decision_times.iter().map(|&d| d + shift_at(d)).collect())
 }
 
 /// Report a dose or decision the driver ran at a mapped decision time at the time written
@@ -1038,23 +1049,20 @@ where
     crate::sim::adaptive::validate_increasing_finite(decision_times, "`decision_times`")
         .map_err(crate::entry_refusals::adaptive_options)?;
     // Each subject's decision times on the engine clock (#3470). Data-only, so once per run,
-    // not per replicate. The input is strictly increasing and the mapping keeps the order,
-    // so two decisions are equal only when both fall between a reset's written `TIME` and
-    // the 1e-10 h later time it runs at.
-    let subject_decisions: Vec<std::borrow::Cow<'_, [f64]>> = population
-        .subjects
-        .iter()
-        .map(|s| decisions_after_tied_resets(s, decision_times))
-        .collect();
+    // not per replicate. The input is strictly increasing; adding a shift can round two
+    // neighbouring times onto one, which the driver cannot order.
+    let subject_decisions: Vec<std::borrow::Cow<'_, [f64]>> =
+        population.subjects.iter().map(|s| decisions_on_engine_clock(s, decision_times)).collect();
     for (s, d) in population.subjects.iter().zip(&subject_decisions) {
-        if let Some(g) = d.windows(2).position(|w| w[1] == w[0]) {
+        if let Some(g) = d.windows(2).position(|w| w[1] <= w[0]) {
             return Err(crate::entry_refusals::adaptive_options(format!(
-                "subject '{}': decision times {} and {} both fall between a reset's TIME and \
-                 the time it runs at, 1e-10 h later, after the record it ties with (#3470), so \
-                 both would run at that time; keep one of them",
+                "subject '{}': decision times {} and {} land on one engine time, {}, once \
+                 moved with the rows after a reset that ties with the record before it \
+                 (#3470); keep one of them",
                 s.id,
                 decision_times[g],
-                decision_times[g + 1]
+                decision_times[g + 1],
+                d[g + 1]
             )));
         }
     }
