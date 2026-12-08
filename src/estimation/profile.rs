@@ -1154,7 +1154,7 @@ impl ProfileCtx<'_> {
             subject,
             pt,
             &mode,
-            self.objective()?,
+            self.objective(),
             &touched,
         )?;
         if self.reads_a_log_packed_level(i, pt.template) {
@@ -1201,17 +1201,16 @@ impl ProfileCtx<'_> {
     /// same gaps to every printed digit); the choice is kept for when that scope widens.
     /// Under quadrature it is the quadrature marginal at the stage's anchor (#2107), which
     /// is a different function: `Focei` there is the gradient of FOCEI's objective.
-    ///
-    /// `None` for a frozen-`R⁰` Laplace stage (#3156): the adjoint records the conditional
-    /// objective, so its subjects take the finite-difference route.
-    fn objective(&self) -> Option<crate::sens::ode_provider::adjoint::Objective> {
+    fn objective(&self) -> crate::sens::ode_provider::adjoint::Objective {
         use crate::sens::ode_provider::adjoint::Objective;
         if let Some(n_agq) = self.options.agq_nodes() {
-            let anchor = self.options.hessian_anchor();
-            return (!anchor.frozen_for(self.model))
-                .then_some(Objective::Agq { n_agq, exact: anchor.is_exact() });
+            return Objective::agq(n_agq, self.options.hessian_anchor(), self.model);
         }
-        Some(if self.options.interaction { Objective::Focei } else { Objective::Foce })
+        if self.options.interaction {
+            Objective::Focei
+        } else {
+            Objective::Foce
+        }
     }
 
     /// Whether subject `i` reads a level whose θ log-packs in `template`. The adjoint's
@@ -1283,7 +1282,7 @@ impl ProfileCtx<'_> {
             &s.eta,
             Some(&s.kappas),
         )?;
-        let g = subject_adjoint_gradient_at(self.model, subject, pt, &mode, self.objective()?)?;
+        let g = subject_adjoint_gradient_at(self.model, subject, pt, &mode, self.objective())?;
         // One unpack per call, not per (read, move) pair.
         let theta = unpack_params(pt.x, pt.template).theta;
         let out: Vec<f64> = self.layout.reads[i]
@@ -4161,7 +4160,7 @@ impl ProfileCtx<'_> {
             subject,
             pt,
             &mode,
-            self.objective()?,
+            self.objective(),
             &axes,
         )?;
         if self.reads_a_log_packed_level(i, pt.template) {

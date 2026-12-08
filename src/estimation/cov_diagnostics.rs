@@ -102,7 +102,7 @@ pub(crate) enum CovScopeDecline {
     /// A non-Gaussian data term (`[event_model]` TTE, `[binary_model]`, CTMM).
     NonGaussianEndpoint,
     /// `interaction = false` on `method = laplace` with a prediction-dependent variance: the
-    /// adjoint records the conditional objective, not the frozen-`R⁰` one (#3156).
+    /// adjoint's covariance Hessian does not record the frozen-`R⁰` objective (#3156).
     FrozenLaplace,
     /// Every model-level clause passed but the per-subject assembly still bailed (a per-point
     /// provider decline, a non-finite block, an occasion/κ length mismatch, …).

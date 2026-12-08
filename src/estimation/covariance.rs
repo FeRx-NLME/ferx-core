@@ -970,12 +970,12 @@ pub(crate) enum ExactDecline {
 ///
 /// A mixture's class objective is the same one (`mixture_ofv` scores each class with FOCE,
 /// FOCEI or the Laplace/AGQ quadrature, #3025), so a mixture takes no separate rule.
-pub(crate) fn cov_objective(options: &FitOptions) -> crate::sens::ode_provider::adjoint::Objective {
+pub(crate) fn cov_objective(
+    options: &FitOptions, model: &CompiledModel,
+) -> crate::sens::ode_provider::adjoint::Objective {
     use crate::sens::ode_provider::adjoint::Objective;
     match options.agq_nodes() {
-        Some(n_agq) => {
-            Objective::Agq { n_agq, exact: options.hessian_anchor() != HessianAnchor::GaussNewton }
-        }
+        Some(n_agq) => Objective::agq(n_agq, options.hessian_anchor(), model),
         None if options.interaction => Objective::Focei,
         None => Objective::Foce,
     }
@@ -1148,7 +1148,7 @@ pub(crate) fn analytic_cov_model_declines(
     if model.has_non_gaussian()
         && !crate::sens::ode_provider::adjoint::cov_non_gaussian_served(
             model,
-            cov_objective(options),
+            cov_objective(options, model),
         )
     {
         out.push(CovScopeDecline::NonGaussianEndpoint);
@@ -1314,7 +1314,7 @@ fn per_subject_adjoint<R: Send>(
     if options.agq_nodes().is_some() && options.hessian_anchor().frozen_for(model) {
         return None;
     }
-    let objective = cov_objective(options);
+    let objective = cov_objective(options, model);
     // One unpack for the population: every subject is at `x`.
     let pt = crate::sens::ode_provider::adjoint::PackedPoint::new(template, x)?;
     Some(crate::par::map(population.subjects.len().min(eta_hats.len()), |i| {

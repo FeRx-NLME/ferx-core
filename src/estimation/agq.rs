@@ -534,14 +534,15 @@ fn anchor_hessian(
 ) -> Option<DMatrix<f64>> {
     match anchor {
         HessianAnchor::Exact | HessianAnchor::ExactFrozen => {
-            // A frozen integrand (#3156) has no analytic Hessian: the recording is the
-            // conditional objective's, so it takes the finite difference of its own.
-            if stack.frozen.is_none() {
-                if let Some(h) = crate::sens::ode_provider::adjoint::exact_inner_hessian(
-                    model, subject, params, b_hat,
-                ) {
-                    return Some(h);
-                }
+            // A frozen integrand's (#3156) is that objective's own.
+            if let Ok(h) = crate::sens::ode_provider::adjoint::exact_inner_hessian_in(
+                model,
+                subject,
+                params,
+                b_hat,
+                stack.frozen.as_deref(),
+            ) {
+                return Some(h);
             }
             // A decline at a point the value path scores is a plan defect (see above).
             let at_mode = stack.nll_at(model, subject, params, b_hat, scratch, schedule);
@@ -622,14 +623,12 @@ fn agq_subject_evaluate(
         return stack.nll_at(model, subject, params, b_hat, &mut scratch, schedule);
     }
 
-    // The inner solve's (or the score pass's) exact Hessian is the conditional objective's:
-    // a frozen integrand (#3156) takes its own.
-    let h = (anchor.is_exact() && stack.frozen.is_none())
-        .then(|| terminal_hessian.cloned())
-        .flatten()
-        .or_else(|| {
-            anchor_hessian(anchor, model, subject, params, stack, b_hat, &mut scratch, schedule)
-        });
+    // The inner solve's or the score pass's exact Hessian. The inner solve's is the conditional
+    // one, so a frozen stack (#3156) takes the score pass's or `anchor_hessian`'s
+    // (`agq_inner_solve_policy` does not capture it).
+    let h = anchor.is_exact().then(|| terminal_hessian.cloned()).flatten().or_else(|| {
+        anchor_hessian(anchor, model, subject, params, stack, b_hat, &mut scratch, schedule)
+    });
     let Some(h) = h else {
         // Gauss-Newton anchor out of the recorder's scope (guarded up front by
         // `check_model_options`, so this is only reachable if that guard is bypassed).
@@ -981,7 +980,7 @@ fn agq_population_evaluate_impl(
     let context = SubjectScoreContext::new(model, template, x, options, bounds, false)
         .with_declines(declines);
 
-    let exact_anchor = anchor.is_exact() && !anchor.frozen_for(model);
+    let exact_anchor = anchor.is_exact();
     let per_subject: Vec<(f64, Option<(Vec<f64>, ScoreRoute)>, ModeOut)> =
         crate::par::map(population.subjects.len(), |i| {
             let subject = &population.subjects[i];
@@ -1118,7 +1117,7 @@ fn agq_subject_packed_gradient(
 ) -> Option<()> {
     // AGQ (either anchor, any node count) by the adjoint (`sens::ode_provider::adjoint`).
     use crate::sens::ode_provider::adjoint::{subject_adjoint_gradient_at, Objective};
-    let objective = Objective::Agq { n_agq, exact: anchor.is_exact() };
+    let objective = Objective::agq(n_agq, anchor, model);
     let g = subject_adjoint_gradient_at(model, subject, pt, b_hat, objective)?;
     if g.len() != out.len() || !g.iter().all(|v| v.is_finite()) {
         return None;
@@ -1175,11 +1174,7 @@ impl<'a> SubjectScoreContext<'a> {
             nodes: nodes.to_vec(),
             log_weights: weights.iter().map(|w| w.ln()).collect(),
             fixed: crate::estimation::parameterization::packed_fixed_mask(template),
-            // A frozen integrand (#3156) has no analytic score yet: the adjoint records the
-            // conditional objective, so its subjects take the reconverged finite difference.
-            force_fd: force_fd
-                || !analytic_gradient_available(model)
-                || options.hessian_anchor().frozen_for(model),
+            force_fd: force_fd || !analytic_gradient_available(model),
             fd_inner_tol: crate::estimation::inner_optimizer::stencil_inner_tol(options.inner_tol),
             point: crate::sens::ode_provider::adjoint::PackedPoint::new(template, x),
             declines: None,
@@ -1243,10 +1238,8 @@ impl<'a> SubjectScoreContext<'a> {
             use crate::sens::ode_provider::adjoint::{
                 subject_adjoint_gradient_and_mode_at, Objective,
             };
-            let objective = Objective::Agq {
-                n_agq: self.nodes.len(),
-                exact: self.options.hessian_anchor().is_exact(),
-            };
+            let objective =
+                Objective::agq(self.nodes.len(), self.options.hessian_anchor(), self.model);
             let accept = |g: Option<Vec<f64>>| {
                 let mut g = g?;
                 if g.len() != self.x.len() || !g.iter().all(|v| v.is_finite()) {
@@ -1333,10 +1326,11 @@ impl<'a> SubjectScoreContext<'a> {
             return None;
         }
         let b = stack_mode(ebe.eta.as_slice(), &ebe.kappas);
-        let objective = crate::sens::ode_provider::adjoint::Objective::Agq {
-            n_agq: self.nodes.len(),
-            exact: self.options.hessian_anchor().is_exact(),
-        };
+        let objective = crate::sens::ode_provider::adjoint::Objective::agq(
+            self.nodes.len(),
+            self.options.hessian_anchor(),
+            self.model,
+        );
         let g = crate::sens::ode_provider::adjoint::subject_adjoint_gradient_and_mode_at(
             self.model, subject, pt, &b, objective, mode,
         )?;
@@ -1501,7 +1495,7 @@ pub(crate) fn population_gradient_mixed(
     }
     let want_eta_dx = eta_dx.as_ref().is_some_and(|s| s.want_dx);
     let anchor = options.hessian_anchor();
-    let want_hessian = want_eta_dx && anchor.is_exact() && !anchor.frozen_for(model);
+    let want_hessian = want_eta_dx && anchor.is_exact();
     let context = SubjectScoreContext::new(model, template, x, options, bounds, force_fd)
         .with_declines(declines);
     let scores: Vec<_> = crate::par::map(population.subjects.len(), |i| {
@@ -1564,6 +1558,8 @@ fn assemble_eta_dx(
 /// Packed gradient of the AGQ **OFV** (`2 · Σᵢ Fᵢ`), or `None` if a complete finite gradient
 /// cannot be formed for any subject. Unavailable analytic ingredients use the numerical
 /// routes above; a failure there declines the whole gradient rather than omitting terms.
+/// `eta_hats` are the modes of `anchor`'s own inner objective: under
+/// [`HessianAnchor::ExactFrozen`] the frozen-variance ones (`find_ebe_for_stage`, #3156).
 ///
 /// Parallel over subjects; the per-subject gradients are reduced **serially in subject
 /// order** so the result cannot depend on the thread count (#703), exactly as
@@ -1573,10 +1569,6 @@ pub fn agq_population_gradient(
     template: &ModelParameters, x: &[f64], eta_hats: &[nalgebra::DVector<f64>],
     kappas: &[Vec<nalgebra::DVector<f64>>], n_nodes: usize, anchor: HessianAnchor,
 ) -> Option<Vec<f64>> {
-    if anchor.frozen_for(model) {
-        // The adjoint records the conditional objective, not the frozen-`R⁰` one (#3156).
-        return None;
-    }
     let n_packed = x.len();
     let _ = params;
     // One unpack for the population: every subject is at the same packed point.

@@ -69,9 +69,9 @@ const PROP: (&str, &str) = ("  sigma PROP ~ 0.15 (sd)", "proportional(PROP)");
 const CMB: (&str, &str) =
     ("  sigma PROP ~ 0.15 (sd)\n  sigma ADD ~ 0.2 (sd)", "combined(PROP, ADD)");
 
-/// Each cell against NONMEM at the same values. Measured (Linux x86_64): 2.9e-7 / 2.6e-7
-/// (proportional, with / without interaction) and 3.7e-7 / −5.3e-8 (combined); the bound is
-/// about 5× over the worst. The two objectives of one model are 28–35 units apart.
+/// Each cell against NONMEM at the same values. Measured (Linux x86_64): 2.9e-7 / 1.6e-9
+/// (proportional, with / without interaction) and 3.7e-7 / −3.9e-9 (combined); each bound is
+/// about 5× over its worst. The two objectives of one model are 28–35 units apart.
 #[test]
 fn laplace_with_and_without_interaction_matches_nonmem() {
     for (tag, (sigmas, error)) in [("prop", PROP), ("cmb", CMB)] {
@@ -81,7 +81,8 @@ fn laplace_with_and_without_interaction_matches_nonmem() {
             let fit = run(&name, &model(sigmas, error, interaction, 0));
             let want = nonmem_obj(&name);
             eprintln!("{name}: ferx {:.9} NONMEM {want:.9} diff {:e}", fit.ofv, fit.ofv - want);
-            assert!((fit.ofv - want).abs() < 2e-6, "{name}: {} vs NONMEM {want}", fit.ofv);
+            let bound = if interaction { 2e-6 } else { 2e-8 };
+            assert!((fit.ofv - want).abs() < bound, "{name}: {} vs NONMEM {want}", fit.ofv);
             ofv.push(fit.ofv);
         }
         assert!(ofv[0] - ofv[1] > 20.0, "{tag}: the two objectives {ofv:?}");
@@ -97,14 +98,14 @@ fn an_additive_error_without_interaction_is_the_interaction_objective() {
     assert_eq!(on.ofv.to_bits(), off.ofv.to_bits(), "{} vs {}", on.ofv, off.ofv);
 }
 
-/// A fit from the control streams' values converges on the frozen objective (its outer
-/// gradient is the reconverged finite difference until the analytic one lands), and ends below
-/// the starting point.
+/// A fit from the control streams' values converges on the frozen objective, on its analytic
+/// outer gradient (no subject falls back to finite differences), and ends below the start.
 #[test]
 fn a_fit_without_interaction_converges() {
     let start = run("start", &model(PROP.0, PROP.1, false, 0)).ofv;
     let fit = run("fit", &model(PROP.0, PROP.1, false, 300));
     assert!(fit.converged, "{:?}", fit.warnings);
+    assert!(!fit.warnings.iter().any(|w| w.contains("finite-difference")), "{:?}", fit.warnings);
     assert!(fit.ofv < start - 1.0, "{} vs the start's {start}", fit.ofv);
 }
 

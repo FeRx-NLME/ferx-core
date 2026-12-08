@@ -197,14 +197,14 @@ NONMEM 7.5.1, `MAXEVAL=0`):
 
 | Error model | NONMEM `LAPLACE INTERACTION` | ferx `laplace` | NONMEM `LAPLACE` | ferx `laplace`, `interaction = false` |
 |---|---|---|---|---|
-| proportional | 108.475039002 | 108.475039294 | 73.887831803 | 73.887832059 |
-| combined | 116.527943701 | 116.527944068 | 88.179427768 | 88.179427715 |
+| proportional | 108.475039002 | 108.475039294 | 73.887831803 | 73.887831804 |
+| combined | 116.527943701 | 116.527944068 | 88.179427768 | 88.179427764 |
 
 With `n_agq > 1` the grid integrates the same frozen integrand. An additive error does not read
-the prediction, so there the two objectives are one, bit for bit. For now the outer gradient and
-the covariance step's R-matrix of this objective are reconverged finite differences (correct, slower;
-the analytic route is to follow), and `interaction = false` is refused (`E_LAPLACE_INTERACTION_SCOPE`)
-with M3 censoring, a `[mixture]` model or between-occasion variability.
+the prediction, so there the two objectives are one, bit for bit. The outer gradient is analytic,
+the adjoint of the same frozen objective; the covariance step's R-matrix is the finite-difference
+one for now. `interaction = false` is refused (`E_LAPLACE_INTERACTION_SCOPE`) with M3 censoring,
+a `[mixture]` model or between-occasion variability.
 
 ### The one-node rule carries no jitter (#2538)
 

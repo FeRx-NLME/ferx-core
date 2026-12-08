@@ -145,8 +145,18 @@ pub(crate) enum Objective {
     Focei,
     /// Adaptive Gauss–Hermite quadrature with `n_agq` nodes per dimension around the
     /// conditional mode, scaled by the exact Hessian (`exact`: Laplace at one node) or by
-    /// FOCEI's Gauss–Newton `H̃`.
-    Agq { n_agq: usize, exact: bool },
+    /// FOCEI's Gauss–Newton `H̃`. `frozen`: each row's residual variance held at the
+    /// population prediction `R⁰` (`laplace` with `interaction = false`, #3156).
+    Agq { n_agq: usize, exact: bool, frozen: bool },
+}
+
+impl Objective {
+    /// The quadrature objective of `anchor` on `model` at `n_agq` nodes.
+    pub(crate) fn agq(
+        n_agq: usize, anchor: crate::types::HessianAnchor, model: &CompiledModel,
+    ) -> Self {
+        Objective::Agq { n_agq, exact: anchor.is_exact(), frozen: anchor.frozen_for(model) }
+    }
 }
 
 /// Exact per-subject FOCE/FOCEI packed gradient `dFᵢ/dx` (`pack_params` order, the same
@@ -798,8 +808,8 @@ fn adjoint_gradient(
     let sc = scope(model, subject, pt, eta_hat)?;
     let objective = match objective {
         // No random effects: both anchors are the empty `H`, and `Ψ = F`.
-        Objective::Agq { n_agq, exact: true } if sc.width == 0 => {
-            Objective::Agq { n_agq, exact: false }
+        Objective::Agq { n_agq, exact: true, .. } if sc.width == 0 => {
+            Objective::Agq { n_agq, exact: false, frozen: false }
         }
         objective => objective,
     };
@@ -819,8 +829,9 @@ fn adjoint_gradient(
             })
         };
         let go_run = |eta: &[f64], eta_dx: Option<&mut ModeOut>| match objective {
-            Objective::Agq { n_agq, exact } => run_agq(
+            Objective::Agq { n_agq, exact, frozen } => run_agq(
                 engine(eta)?,
+                frozen.then_some(sc.pop_model),
                 subject,
                 sc.layout.as_deref(),
                 template,
@@ -3784,6 +3795,15 @@ pub(crate) fn exact_inner_hessian(
 pub(crate) fn exact_inner_hessian_or_decline(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta: &[f64],
 ) -> Result<DMatrix<f64>, HessianDecline> {
+    exact_inner_hessian_in(model, subject, params, eta, None)
+}
+
+/// [`exact_inner_hessian_or_decline`] of the objective with each row's residual variance held
+/// at `frozen` (a non-interaction Laplace's `R⁰`, #3156), or the conditional one.
+pub(crate) fn exact_inner_hessian_in(
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta: &[f64],
+    frozen: Option<&[f64]>,
+) -> Result<DMatrix<f64>, HessianDecline> {
     use HessianDecline as D;
     let (model, w, eta, lay) = resolve(model, subject, &params.theta, eta, None).ok_or(D::Width)?;
     // A subject's non-Gaussian records add their term's exact η-Hessian.
@@ -3821,8 +3841,9 @@ pub(crate) fn exact_inner_hessian_or_decline(
     let f: Vec<f64> = (0..p.rows()).map(|j| p.v(j)).collect();
     let g: Vec<Vec<f64>> = (0..p.rows()).map(|j| p.row_g(j).to_vec()).collect();
     let q: Vec<Vec<f64>> = (0..p.rows()).map(|j| p.row_q(j).to_vec()).collect();
-    let h = crate::sens::focei_kernel::exact_inner_hessian_kernel(&ctx, &f, &g, &q, &eta, &pv)
-        .ok_or(D::Kernel)?;
+    let h =
+        crate::sens::focei_kernel::exact_inner_hessian_kernel(&ctx, &f, &g, &q, &eta, &pv, frozen)
+            .ok_or(D::Kernel)?;
     let mut h = DMatrix::from_fn(w, w, |a, b| h[a][b]);
     if !h.iter().all(|v| v.is_finite()) {
         return Err(D::Kernel);
@@ -4790,9 +4811,12 @@ fn factor_anchor<T: crate::sens::num::PkNum>(
 /// layout there and its reverse is seeded with the adjoints of `Q` (see `ode_adjoint_agq.rs`),
 /// so `Q` itself is never formed. The Gauss–Newton anchor reads no `Q`, so its forward is
 /// first order.
+///
+/// `pop_model` (a non-interaction Laplace, #3156): every row's residual variance is held at
+/// its population prediction `R⁰`, that model's plan at `η = 0`, as FOCE's is in [`run`].
 #[allow(clippy::too_many_arguments)]
 fn run_agq(
-    model: &CompiledModel, subject: &Subject,
+    model: &CompiledModel, pop_model: Option<&CompiledModel>, subject: &Subject,
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, template: &ModelParameters,
     params: &ModelParameters, x: &[f64], eta: &[f64], n_agq: usize, exact: bool, held: bool,
     eta_dx: Option<&mut ModeOut>,
@@ -4838,6 +4862,18 @@ fn run_agq(
     let n_rows = pl.rows();
     let f1: Vec<f64> = (0..n_rows).map(|j| pl.v(j)).collect();
     let g1: Vec<Vec<f64>> = (0..n_rows).map(|j| pl.row_g(j).to_vec()).collect();
+    let p_pop = match pop_model {
+        Some(pm) if n_obs > 0 => Some(plan_forward(
+            pm,
+            subject,
+            lay,
+            theta,
+            &vec![0.0; n],
+            crate::sens::num::vm::Layout::F64,
+        )?),
+        _ => None,
+    };
+    let fz = p_pop.as_ref().map(|p| p.1.as_slice());
     // A subject's non-Gaussian records (TTE, binary, CTMM): the term's η-jets to third order
     // at η̂, over the BSV block (the leading one of the stacked `[η, κ]` under IOV). Both
     // anchors carry its `∇²q`, as production's do (`exact_inner_hessian`, `exact_htilde`).
@@ -4849,8 +4885,9 @@ fn run_agq(
     };
     let h_exact = if exact {
         let q1: Vec<Vec<f64>> = (0..n_rows).map(|j| pl.row_q(j).to_vec()).collect();
-        let h =
-            crate::sens::focei_kernel::exact_inner_hessian_kernel(&ctx, &f1, &g1, &q1, eta, &pv)?;
+        let h = crate::sens::focei_kernel::exact_inner_hessian_kernel(
+            &ctx, &f1, &g1, &q1, eta, &pv, fz,
+        )?;
         let mut h = DMatrix::from_fn(n, n, |a, b| h[a][b]);
         if let Some(j) = ng.as_ref() {
             for a in 0..n_bsv {
@@ -4934,6 +4971,7 @@ fn run_agq(
         eta_dx,
         p1.as_ref(),
         p_var.as_ref(),
+        p_pop.as_ref(),
         &pl,
     )
 }

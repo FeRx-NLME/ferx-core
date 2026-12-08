@@ -773,7 +773,7 @@ pub(crate) fn mixture_subject_gradients(
     }
     let dtheta_dx = theta_chain_factors(params);
     // The objective the fit scores: FOCE, FOCEI, or the quadrature (#3025).
-    let objective = crate::estimation::covariance::cov_objective(options);
+    let objective = crate::estimation::covariance::cov_objective(options, model);
     let mixing = MixingGradCache::new(model);
     // Class k's packed layout [θ, Ω(base slots), σ, …], unpacked once per class.
     let classes: Vec<(ModelParameters, Vec<f64>)> = (0..mp.omega.len())
@@ -1086,7 +1086,7 @@ fn mixture_derivatives_at_modes(
     };
     let spec = model.mixture.as_ref().ok_or(ExactDecline::OutOfScope)?;
     let mp = params.mixture.as_ref().ok_or(ExactDecline::OutOfScope)?;
-    let objective = crate::estimation::covariance::cov_objective(options);
+    let objective = crate::estimation::covariance::cov_objective(options, model);
     let n = packed_segments(params).total();
     // The mixture coordinate -> its position on the axes.
     let mut pos: Vec<Option<usize>> = vec![None; n];

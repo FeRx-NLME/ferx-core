@@ -435,24 +435,11 @@ pub fn optimize_population(
     // the runtime log, rather than from a probe in `fit_inner`: only this scope knows
     // which evaluations ran, and the log is empty for every route that never reaches the
     // analytic branch — so no route gate is needed and none can go stale.
-    // A frozen-`R⁰` Laplace stage (#3156) takes the finite difference by design, not because
-    // a recorder failed: say so, rather than the per-subject decline's reason (every subject
-    // of it is forced onto that route, so the log holds nothing else).
-    let frozen = options.agq_nodes().is_some() && options.hessian_anchor().frozen_for(model);
-    if frozen {
-        result.warnings.push(FROZEN_LAPLACE_FD_NOTE.to_string());
-    } else if let Some(w) = outer_fd_fallback_warning(population, &declines) {
+    if let Some(w) = outer_fd_fallback_warning(population, &declines) {
         result.warnings.push(w);
     }
     result
 }
-
-/// The note a fit with `interaction = false` on `method = laplace` carries in place of the
-/// per-subject FD-fallback warning (#3156).
-pub(crate) const FROZEN_LAPLACE_FD_NOTE: &str = "Laplace without interaction \
-     (interaction = false) has no analytic outer gradient yet: its outer gradient is the \
-     reconverged finite difference, and its covariance step's R-matrix the finite-difference \
-     one. Results are correct but slower.";
 
 /// What the flat-theta pre-flight ([`freeze_flat_thetas`]) hands back to
 /// [`optimize_population`].
@@ -4107,10 +4094,7 @@ fn per_subject_outer_gradients_checked(
     ehs: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], options: &FitOptions,
     require_complete: bool, mixture_start: Option<MixtureStart<'_>>,
 ) -> Option<Vec<Vec<f64>>> {
-    if !crate::sens::provider::analytic_outer_gradient_available(model)
-        || options.hessian_anchor().frozen_for(model)
-    {
-        // A frozen-`R⁰` Laplace stage (#3156) has no analytic per-subject gradient yet.
+    if !crate::sens::provider::analytic_outer_gradient_available(model) {
         return None;
     }
     // One subject's row, with its integrations counted on its own worker.
@@ -4154,7 +4138,7 @@ fn per_subject_outer_gradients_checked(
             checked,
         );
     }
-    let objective = crate::estimation::covariance::cov_objective(options);
+    let objective = crate::estimation::covariance::cov_objective(options, model);
     // One unpack for the population: every subject is at the same packed point.
     let pt = crate::sens::ode_provider::adjoint::PackedPoint::new(init_params, x);
     crate::par::map(population.subjects.len(), |i| {

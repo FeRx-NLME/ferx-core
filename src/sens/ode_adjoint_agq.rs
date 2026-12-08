@@ -41,7 +41,8 @@ pub(super) fn agq_planned(
     pv: &ParT<f64>, grid: &[(Vec<f64>, f64, Vec<f64>)], h_exact: Option<&DMatrix<f64>>,
     exact: bool, held: bool, ng: Option<&AgqNg>, mut eta_dx: Option<&mut ModeOut>,
     mode_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>,
-    var_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>, p1: &PredLanes<&[f64]>,
+    var_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>,
+    pop_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>, p1: &PredLanes<&[f64]>,
 ) -> Option<Vec<f64>> {
     let theta = &params.theta;
     let n_obs = subject.observations.len();
@@ -93,6 +94,7 @@ pub(super) fn agq_planned(
             eta_dx.as_deref_mut(),
             mode_fwd,
             var_fwd,
+            pop_fwd,
             p1,
         )
         .filter(|g| g.iter().all(|v| v.is_finite()))
@@ -118,7 +120,7 @@ pub(super) fn agq_planned(
             let Some((du, _, _)) = nodes.get(j) else {
                 return true;
             };
-            inner_l(ctx, du, &grid[j].2, pv, None).is_some_and(|l| {
+            inner_l(ctx, du, &grid[j].2, pv, pop_fwd.map(|p| p.1.as_slice())).is_some_and(|l| {
                 crate::stats::likelihood::is_usable_subject_nll(
                     l + ng.map_or(0.0, |ng| ng.nodes[j].0),
                 )
@@ -142,7 +144,8 @@ fn agq_planned_over(
     pv: &ParT<f64>, grid: &[(Vec<f64>, f64, Vec<f64>)], nodes: &[Node], keep: &[usize],
     h_exact: Option<&DMatrix<f64>>, exact: bool, held: bool, ng: Option<&AgqNg>,
     mut eta_dx: Option<&mut ModeOut>, mode_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>,
-    var_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>, p1: &PredLanes<&[f64]>,
+    var_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>,
+    pop_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>, p1: &PredLanes<&[f64]>,
 ) -> Option<Vec<f64>> {
     let theta = &params.theta;
     let n_obs = subject.observations.len();
@@ -188,6 +191,8 @@ fn agq_planned_over(
         })
         .collect();
     let er: Vec<Leaf> = eta.iter().map(|&v| inp.leaf(v)).collect();
+    // A non-interaction Laplace's `R⁰` predictions (#3156), every row's variance read there.
+    let p0r: Option<Vec<Leaf>> = pop_fwd.map(|p| p.1.iter().map(|&v| inp.leaf(v)).collect());
     let (pr, om) = param_leaves(pv, so, &mut inp);
     let ng_r = ng.map(|ng| ng_leaves(n, &ng.jets, &mut inp));
     let node_qr: Vec<Leaf> =
@@ -221,6 +226,7 @@ fn agq_planned_over(
         grid.len(),
         n_nodes_b,
         ng.map(|n| n.jets.g.len()),
+        p0r.is_some(),
         &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
     ));
     type T = kj_tr::Tr;
@@ -235,8 +241,10 @@ fn agq_planned_over(
         let er: Vec<T> = er.iter().map(|&l| t(l)).collect();
         let pr = param_tr(model, subject, &pr, lv)?;
         let ngr = ng_r.as_ref().map(|n| ng_tr(n, lv));
+        let p0: Option<Vec<T>> = p0r.as_ref().map(|v| v.iter().map(|&l| t(l)).collect());
+        let fz = p0.as_deref();
         let mut h_a: Vec<Vec<T>> = if exact {
-            crate::sens::focei_kernel::exact_inner_hessian_kernel(ctx, &fr, &gr, &qr, &er, &pr)?
+            crate::sens::focei_kernel::exact_inner_hessian_kernel(ctx, &fr, &gr, &qr, &er, &pr, fz)?
         } else {
             crate::sens::focei_kernel::focei_htilde(ctx, &fr, &gr, &er, &pr)?
         };
@@ -253,7 +261,7 @@ fn agq_planned_over(
         let ng_q = ngr.as_ref().map_or(c(0.0), |n| n.q);
         let mut bs: Vec<T> = Vec::with_capacity(n_nodes_b * n);
         let a = if grid_l.is_empty() {
-            inner_l(ctx, &fr, &er, &pr, None)? + ng_q + half_logdet
+            inner_l(ctx, &fr, &er, &pr, fz)? + ng_q + half_logdet
         } else {
             let mut terms: Vec<T> = Vec::with_capacity(grid_l.len());
             for (j, (z, cw, b0)) in grid_l.iter().enumerate() {
@@ -283,11 +291,11 @@ fn agq_planned_over(
                     }
                     None => c(0.0),
                 };
-                terms.push(t(*cw) - (inner_l(ctx, &fb, &b, &pr, None)? + qb));
+                terms.push(t(*cw) - (inner_l(ctx, &fb, &b, &pr, fz)? + qb));
             }
             c(0.5 * n as f64 * std::f64::consts::PI.ln()) + half_logdet - log_sum_exp(&terms)
         };
-        let mut lg = inner_grad(ctx, &fr, &gr, &er, &pr, None)?;
+        let mut lg = inner_grad(ctx, &fr, &gr, &er, &pr, fz)?;
         if let Some(ngr) = ngr.as_ref() {
             for k in 0..n {
                 lg[k] = lg[k] + ngr.g[k];
@@ -456,7 +464,8 @@ fn agq_planned_over(
     let bvec = DVector::from_column_slice(&grad_eta);
     let mut at_mode = true;
     let w = match mode_solve(h_inner, &bvec, &grad_l, || {
-        let mut g = inner_search_gradient(model, subject, lay, theta, eta, ctx, pv, None)?;
+        let fz = pop_fwd.map(|p| p.1.as_slice());
+        let mut g = inner_search_gradient(model, subject, lay, theta, eta, ctx, pv, fz)?;
         if let Some(ng) = ng {
             for (gk, qk) in g.iter_mut().zip(&ng.jets.g) {
                 *gk += qk;
@@ -516,10 +525,20 @@ fn agq_planned_over(
     };
     let psi_c: Vec<f64> = std::iter::once(1.0).chain(w.iter().map(|v| -v)).collect();
     let psi_of = |v: Leaf| comb_adj(&psi_c, v);
+    // An output's θ adjoint through `R⁰`: its population plan's value reverse (#3156).
+    let pop_theta = |of: &dyn Fn(Leaf) -> f64, ta: &mut [f64]| -> Option<()> {
+        let (Some((pp, _, pf)), Some(p0)) = (pop_fwd, p0r.as_ref()) else { return Some(()) };
+        let du: Vec<f64> = p0.iter().map(|&v| of(v)).collect();
+        let (mut ub, mut pb) = (vec![0.0; n], vec![0.0; n_th]);
+        pp.reverse_from(pf, Layout::F64, 1, &mut ub, &mut pb, &du).then_some(())?;
+        ta.iter_mut().zip(&pb).for_each(|(t, d)| *t += d);
+        Some(())
+    };
     let mut theta_adj = theta_a;
     for (t, d) in theta_adj.iter_mut().zip(theta_of(0)) {
         *t += d;
     }
+    pop_theta(&psi_of, &mut theta_adj)?;
     if let (Some(ngr), Some(_)) = (ng_r.as_ref(), ng) {
         let (a_q, a_g, a_h) = ng_adjoints(ngr, n_bsv, psi_of);
         let mut parts = vec![NgSeed { eta: &eta[..n_bsv], a_q, a_g: &a_g, a_h: &a_h }];
@@ -541,6 +560,9 @@ fn agq_planned_over(
         if want_rows && n_rows > 0 {
             let row_c = |r: usize| coefs[1 + r].as_slice();
             let mut tas: Vec<Vec<f64>> = (0..n_rows).map(|r| theta_of(1 + r)).collect();
+            for (r, ta) in tas.iter_mut().enumerate() {
+                pop_theta(&|v| comb_adj(row_c(r), v), ta)?;
+            }
             if let Some(ngr) = ng_r.as_ref() {
                 let ng_seeds: Vec<_> = (0..n_rows)
                     .map(|r| ng_adjoints(ngr, n_bsv, |v| comb_adj(row_c(r), v)))

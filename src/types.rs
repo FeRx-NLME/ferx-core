@@ -11437,7 +11437,7 @@ pub enum HessianAnchor {
     /// [`Exact`](Self::Exact) on the objective with each quantified row's residual variance
     /// held at the population prediction, `R⁰ = V(f(η = 0))`: NONMEM `LAPLACE` without
     /// `INTERACTION` (#3156, `interaction = false` on `method = laplace`). The integrand reads
-    /// `R⁰` too, and the mode's Hessian is a finite difference of that frozen objective. A
+    /// `R⁰` too, and the mode's Hessian is the exact one of that frozen objective. A
     /// model whose variance does not read the prediction is [`Exact`](Self::Exact) here
     /// (`frozen_for`).
     ExactFrozen,
@@ -11450,8 +11450,8 @@ impl HessianAnchor {
     }
 
     /// Whether `model`'s integrand holds `R⁰` under this anchor: [`Self::ExactFrozen`] on a
-    /// prediction-dependent variance. Every analytic route of the conditional objective
-    /// declines where this holds (#3156).
+    /// prediction-dependent variance (#3156). The analytic covariance Hessian and the inner
+    /// solve's terminal-Hessian capture (both the conditional objective's) decline where it holds.
     pub(crate) fn frozen_for(self, model: &CompiledModel) -> bool {
         self == Self::ExactFrozen && model.has_f_dependent_variance()
     }

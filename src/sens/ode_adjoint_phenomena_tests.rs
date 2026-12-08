@@ -1610,7 +1610,7 @@ fn third_order_derivatives_across_an_ode_moving_boundary_are_exact() {
     );
     eprintln!("route lag: R-matrix vs closed-form twin {r:.2e}");
     assert!(r < 1e-6, "route lag R-matrix vs closed-form twin {r:.2e}");
-    let laplace = Objective::Agq { n_agq: 1, exact: true };
+    let laplace = Objective::Agq { n_agq: 1, exact: true, frozen: false };
     let lap = |m: &CompiledModel, s: &Subject, e: &[f64]| {
         subject_adjoint_gradient(m, s, &params, &x, e, laplace).expect("served")
     };
@@ -1696,7 +1696,7 @@ pub(super) fn fd_oracle_agq_iov(m: &CompiledModel, s: &Subject, n_agq: usize, ex
         &params,
         &x,
         eta.as_slice(),
-        Objective::Agq { n_agq, exact },
+        Objective::Agq { n_agq, exact, frozen: false },
     )
     .expect("IOV AGQ subject must be in adjoint scope");
     let f_at = |xv: &[f64]| {
@@ -1749,7 +1749,7 @@ fn cov_hessian_matches_profile_fd_iov_under_laplace_and_agq() {
     assert_eq!(subject_width(&m, &s), Some(4));
     for (n_agq, exact, name) in [(1, true, "IOV Laplace"), (2, false, "IOV AGQ-2 H̃")] {
         let g = fd_oracle_agq_iov(&m, &s, n_agq, exact);
-        let (fd, _) = hessian_gaps_for(&m, &s, Objective::Agq { n_agq, exact });
+        let (fd, _) = hessian_gaps_for(&m, &s, Objective::Agq { n_agq, exact, frozen: false });
         eprintln!("{name}: gradient vs FD {g:.2e}; R-matrix vs FD {fd:.2e}");
         // Measured gradient 8.3e-7 / 3.7e-7, R-matrix 7.0e-7 / 3.6e-7 (Laplace / AGQ-2) on
         // Linux; ~10× headroom.
@@ -2291,7 +2291,7 @@ fn off_the_mode_the_identity_beats_the_held_ebe_gradient() {
     let s = two_dose_subject(&m);
     let params = moved_params(&m);
     let x = pack_params(&params);
-    let laplace = Objective::Agq { n_agq: 1, exact: true };
+    let laplace = Objective::Agq { n_agq: 1, exact: true, frozen: false };
     let star = ebe_for(&m, &s, &params, 1e-12, true);
     let truth = subject_adjoint_gradient(&m, &s, &params, &x, star.as_slice(), laplace).unwrap();
     let rel = |g: &[f64]| {
