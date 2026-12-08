@@ -11562,14 +11562,14 @@ pub enum HessianAnchor {
 
 impl HessianAnchor {
     /// Whether this is the exact Hessian of the integrand (frozen or not), not Gauss-Newton.
-    pub(crate) fn is_exact(self) -> bool {
+    pub fn is_exact(self) -> bool {
         !matches!(self, Self::GaussNewton)
     }
 
     /// Whether `model`'s integrand holds `R⁰` under this anchor: [`Self::ExactFrozen`] on a
     /// prediction-dependent variance (#3156). The analytic covariance Hessian and the inner
     /// solve's terminal-Hessian capture (both the conditional objective's) decline where it holds.
-    pub(crate) fn frozen_for(self, model: &CompiledModel) -> bool {
+    pub fn frozen_for(self, model: &CompiledModel) -> bool {
         self == Self::ExactFrozen && model.has_f_dependent_variance()
     }
 }
