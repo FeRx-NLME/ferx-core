@@ -3245,6 +3245,13 @@ fn find_ebe_solve(
     // fused trial on, mm +19% instructions (232.7e9 → 277.4e9) and pk2_ode +3%. Those keep the
     // native value-only trial and take only the free direction, the gradient pass's value
     // landing in the objective memo.
+    //
+    // Re-measured for #2968 (fused trial on ODE, its plan value in the memo and the Armijo test;
+    // `RAYON_NUM_THREADS=1`, release, macOS arm64, whole-fit instructions retired, OFV
+    // unchanged): mm_oral 10.24e9 → 11.55e9 (+12.8%), warfarin_ode 0.990e9 → 1.023e9 (+3.4%),
+    // transit_2cpt 29.72e9 → 29.88e9 (+0.5%). It loses even on transit_2cpt, whose full step
+    // #2968 counted as accepted 84% of the time, so a per-subject acceptance-rate rule would not
+    // rescue it.
     let fuse_eligible = use_analytic
         && !enable_stall
         && !opted_out
