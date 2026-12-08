@@ -6807,9 +6807,11 @@ fn lbfgs_run(
                     kink::Stall::Uncleared => {}
                 }
             }
-            // The gradient at the stalled point, as `stall_escape` reads it, not the previous one.
-            let at_x = verified_g.take().unwrap_or_else(|| grad(x));
-            return if !checked && l2_norm(&at_x) >= kink::STALL_GNORM {
+            // The gradient at the stalled point, as `stall_escape` reads it, not the previous one;
+            // taken only when no escape checked the stall.
+            return if !checked
+                && l2_norm(&verified_g.take().unwrap_or_else(|| grad(x))) >= kink::STALL_GNORM
+            {
                 InnerExit::KinkStall
             } else {
                 InnerExit::Converged
@@ -7167,9 +7169,11 @@ fn dense_bfgs_run(
                     kink::Stall::Uncleared => {}
                 }
             }
-            // The gradient at the stalled point, as `stall_escape` reads it, not the previous one.
-            let at_x = verified_g.take().unwrap_or_else(|| grad(x));
-            return if !checked && l2_norm(&at_x) >= kink::STALL_GNORM {
+            // The gradient at the stalled point, as `stall_escape` reads it, not the previous one;
+            // taken only when no escape checked the stall.
+            return if !checked
+                && l2_norm(&verified_g.take().unwrap_or_else(|| grad(x))) >= kink::STALL_GNORM
+            {
                 InnerExit::KinkStall
             } else {
                 InnerExit::Converged

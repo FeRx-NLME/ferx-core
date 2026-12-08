@@ -2306,6 +2306,7 @@ pub ferx_model::types::WarningCode::CovarianceStep
 pub ferx_model::types::WarningCode::DataQuality
 pub ferx_model::types::WarningCode::DegenerateClearanceOrVolume
 pub ferx_model::types::WarningCode::DwAutocorrelation
+pub ferx_model::types::WarningCode::EbeNotStationary
 pub ferx_model::types::WarningCode::EbeStartDependent
 pub ferx_model::types::WarningCode::EpsShrinkage
 pub ferx_model::types::WarningCode::EtaNormality
