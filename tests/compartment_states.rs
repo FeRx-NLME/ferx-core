@@ -2560,7 +2560,9 @@ fn twin_served_transit_states_match_the_closed_form() {
 /// `NaN`). With an observation at every grid point, each grid trapezoid equals the trapezoid
 /// of the per-observation column; `CEN` is the sdtab `IPRED`; nothing is warned. Realised
 /// worst relative gap (macOS arm64) 5.7e-16 on the dense pass (the same steps) and 0 on the
-/// walk (a readout at a record time reads the walk's own state there); bound 1e-12. Dropping the grid side's `/ V` or its `depot` misses by the volume,
+/// walk (a readout at a record time reads the walk's own state there); bound 1e-12. A bolus
+/// recorded at the window's end is outside the integral (its right end is the left limit,
+/// review 2), though the observation there counts it. Dropping the grid side's `/ V` or its `depot` misses by the volume,
 /// or by the whole depot AUC.
 #[test]
 fn twin_served_transit_grid_integrals_agree_with_the_per_obs_reads() {
@@ -2570,21 +2572,29 @@ fn twin_served_transit_grid_integrals_agree_with_the_per_obs_reads() {
     let times: Vec<f64> = (0..=80).map(|k| k as f64 * 0.1).collect();
     let dv: Vec<f64> = times.iter().map(|t| 1.0 + 0.1 * t).collect();
     let n = times.len();
-    let ss = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0);
-    let infusion = DoseEvent::new(0.0, 100.0, 1, 50.0, false, 0.0);
+    let ss = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0)];
+    let infusion = vec![DoseEvent::new(0.0, 100.0, 1, 50.0, false, 0.0)];
+    // A bolus recorded at the window's right end, `to = 8`, where the grid reads the left limit
+    // (review 2): the observation there counts it, the integral must not.
+    let mut at_end = infusion.clone();
+    at_end.push(DoseEvent::new(8.0, 100.0, 1, 0.0, false, 0.0));
     let mut worst = [0.0_f64; 2];
-    for (src, doses, slot) in [(&plain, vec![ss, infusion.clone()], 0), (&time, vec![infusion], 1)]
-    {
+    for (src, regimens, slot) in [
+        (&plain, vec![ss, infusion.clone(), at_end.clone()], 0),
+        (&time, vec![infusion, at_end], 1),
+    ] {
         let parsed =
             ferx_core::parser::model_parser::parse_full_model(src).expect("model must parse");
         let model = parsed.model;
-        let subjects: Vec<_> = doses
+        let subjects: Vec<_> = regimens
             .into_iter()
             .enumerate()
-            .map(|(i, dose)| {
-                common::subject(&i.to_string(), vec![dose], times.clone(), dv.clone(), vec![2; n])
+            .map(|(i, doses)| {
+                common::subject(&i.to_string(), doses, times.clone(), dv.clone(), vec![2; n])
             })
             .collect();
+        let dosed_at_end: Vec<bool> =
+            subjects.iter().map(|s| s.doses.iter().any(|d| d.time == 8.0)).collect();
         for sub in &subjects {
             assert!(model.effective_for(sub).ode_spec.is_some(), "the twin serves {}", sub.id);
         }
@@ -2604,7 +2614,7 @@ fn twin_served_transit_grid_integrals_agree_with_the_per_obs_reads() {
             "{:?}",
             result.warnings
         );
-        for sr in &result.subjects {
+        for (sr, &end_dose) in result.subjects.iter().zip(&dosed_at_end) {
             let col = |name: &str| {
                 sr.extra_columns.iter().find(|(c, _)| c == name).expect("column").1.clone()
             };
@@ -2612,12 +2622,19 @@ fn twin_served_transit_grid_integrals_agree_with_the_per_obs_reads() {
                 assert!((c - ip).abs() <= 1e-12 * ip.abs(), "{}: CEN {c} vs IPRED {ip}", sr.id);
             }
             for (read, auc) in [("DEP", "AUC_DEP"), ("CEN", "AUC_CEN")] {
-                let r = col(read);
+                let mut r = col(read);
                 assert!(
                     r.iter().all(|x| x.is_finite()) && r.iter().any(|&x| x > 0.0),
                     "{}: {read}",
                     sr.id
                 );
+                if end_dose && read == "DEP" {
+                    // The observation at 8 holds the new dose (F = 1); the grid's left limit
+                    // there does not.
+                    let jump = r[n - 1] - r[n - 2];
+                    assert!(jump > 90.0, "{}: the dose at 8 must be in DEP there: {jump}", sr.id);
+                    r[n - 1] -= 100.0;
+                }
                 let trapz: f64 = r.windows(2).map(|w| 0.05 * (w[0] + w[1])).sum();
                 let grid = col(auc)[0];
                 let rel = (grid - trapz).abs() / trapz;

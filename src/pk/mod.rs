@@ -2357,10 +2357,9 @@ pub(crate) fn ode_single_pass(model: &CompiledModel, subject: &Subject) -> bool 
 /// own record, `dose_params(k)`). Floored at `0` like [`analytical_state_at_times`].
 fn twin_states_in_closed_form_layout<'p>(
     twin_ode: &crate::ode::OdeSpec, subject: &Subject, dose_params: impl Fn(usize) -> &'p [f64],
-    times: &[f64], volumes: impl Fn(usize) -> (f64, f64), twin_states: Vec<Vec<f64>>,
+    at: &[readouts::Readout], volumes: impl Fn(usize) -> (f64, f64), twin_states: Vec<Vec<f64>>,
 ) -> Vec<Vec<f64>> {
-    let depot =
-        crate::ode::predictions::input_rate_undelivered(twin_ode, subject, dose_params, times);
+    let depot = crate::ode::predictions::input_rate_undelivered(twin_ode, subject, dose_params, at);
     let floor = |x: f64| if x < 0.0 { 0.0 } else { x };
     twin_states
         .into_iter()
@@ -2375,6 +2374,11 @@ fn twin_states_in_closed_form_layout<'p>(
             }
         })
         .collect()
+}
+
+/// Each observation as a readout: after the events at its time, as it reads them.
+fn observation_reads(subject: &Subject) -> Vec<readouts::Readout> {
+    subject.obs_times.iter().map(|&t| readouts::Readout::after(t)).collect()
 }
 
 /// The closed form's `V` and `V2` in a record's parameters.
@@ -2427,11 +2431,11 @@ impl TwinWalk {
 
     /// `states` at `times` (rows governed by `volumes(i)`) in the closed form's layout.
     fn map(
-        &self, ode: &crate::ode::OdeSpec, subject: &Subject, times: &[f64],
+        &self, ode: &crate::ode::OdeSpec, subject: &Subject, at: &[readouts::Readout],
         volumes: impl Fn(usize) -> (f64, f64), states: Vec<Vec<f64>>,
     ) -> Vec<Vec<f64>> {
         let dose_params = |k: usize| self.twin.dose[k].values.as_slice();
-        twin_states_in_closed_form_layout(ode, subject, dose_params, times, volumes, states)
+        twin_states_in_closed_form_layout(ode, subject, dose_params, at, volumes, states)
     }
 }
 
@@ -2445,7 +2449,8 @@ fn twin_walk_obs_states(
     let mut walk = TwinWalk::run(primary, twin, subject, theta, eta, &[]);
     let states = std::mem::take(&mut walk.obs_states);
     let pr = &walk.primary;
-    let mapped = walk.map(ode, subject, &subject.obs_times, |j| volumes_of(&pr.obs[j]), states);
+    let at = observation_reads(subject);
+    let mapped = walk.map(ode, subject, &at, |j| volumes_of(&pr.obs[j]), states);
     (std::mem::take(&mut walk.ipred), mapped)
 }
 
@@ -2479,7 +2484,7 @@ pub(crate) fn twin_states_on_grid(
             ode,
             subject,
             dose_params,
-            grid_times,
+            readouts,
             |_| volumes_of(&p),
             states,
         );
@@ -2494,7 +2499,7 @@ pub(crate) fn twin_states_on_grid(
         None => (f64::NAN, f64::NAN),
     };
     let states = std::mem::take(&mut walk.readout_states);
-    walk.map(ode, subject, grid_times, volumes, states)
+    walk.map(ode, subject, readouts, volumes, states)
 }
 
 /// Superposition of compartment states at each `subject.obs_times`/// Superposition of compartment states at each `subject.obs_times`
@@ -2551,7 +2556,7 @@ pub fn compute_predictions_with_states(
                     ode,
                     subject,
                     |_| pk.values.as_slice(),
-                    &subject.obs_times,
+                    &observation_reads(subject),
                     |_| volumes_of(&p),
                     states,
                 );

@@ -2123,7 +2123,7 @@ fn ss_periodic_forcing_shifted<T: crate::sens::num::PkNum>(
     local
 }
 
-/// The bioavailable mass still inside the built-in absorption kernels at each of `times`
+/// The bioavailable mass still inside the built-in absorption kernels at each of `at`
 /// (#3179): the `[derived]` `depot` of a closed-form transit/IG subject its ODE twin serves.
 /// It reads the doses [`add_prepared_input_rate_forcing`] delivers, with the same lags, `F`,
 /// pathway fraction, `SS=1` and EVID=3/4 resets and compartment cutoffs, each dose's kernel read
@@ -2131,10 +2131,12 @@ fn ss_periodic_forcing_shifted<T: crate::sens::num::PkNum>(
 /// pulse train's `m·Σ_j S(tad_j)` (the cycles of [`ss_periodic_forcing_shifted`], stopped by the
 /// same rule), an infusion of window `w` leaves `(m/w)·∫ S` over the window
 /// ([`PreparedInputRate::survival_integral`]), or nothing when the window is empty (`AMT = 0`,
-/// `F = 0`), as the forcing delivers nothing for it. A dose arriving at `t` counts in full, the analytical `depot`'s
-/// dose-before-observation convention.
+/// `F = 0`), as the forcing delivers nothing for it. A record, reset or arrival at a readout's
+/// time is on the side the readout takes: an `After` read (an observation's) counts a dose
+/// recorded or arriving there in full and is past a reset there; a `Before` read (the left
+/// limit, the `[derived]` grid's right end) counts neither and is still before the reset.
 pub(crate) fn input_rate_undelivered<'p>(
-    ode: &OdeSpec, subject: &Subject, dose_params: impl Fn(usize) -> &'p [f64], times: &[f64],
+    ode: &OdeSpec, subject: &Subject, dose_params: impl Fn(usize) -> &'p [f64], at: &[Readout],
 ) -> Vec<f64> {
     let params: Vec<&[f64]> = (0..subject.doses.len()).map(dose_params).collect();
     let dose_params = |k: usize| params[k];
@@ -2144,18 +2146,27 @@ pub(crate) fn input_rate_undelivered<'p>(
     let prepared =
         PreparedForcings::per_dose(ode, doses.len(), dose_params, InputRateForcing::prepare);
     let (dose_lagtimes, dose_f_bio) = subject_dose_attrs_with(&resolved, ode, dose_params);
-    let share =
-        |prep: &PreparedInputRate, age: f64| if age < 0.0 { 0.0 } else { prep.survival(age) };
-    times
-        .iter()
-        .map(|&t| {
+    at.iter()
+        .map(|r| {
+            let (t, after) = (r.time, r.side == crate::pk::readouts::ReadSide::After);
+            // The gate reaches every record within `EVENT_MATCH_TOL` past its segment start; a
+            // `Before` read reaches only those strictly before `t`.
+            let reach = if after { t } else { t - 2.0 * EVENT_MATCH_TOL };
             let reset_floor = subject
                 .reset_times
                 .iter()
                 .copied()
-                .filter(|&r| r <= t)
+                .filter(|&x| x <= reach + EVENT_MATCH_TOL)
                 .fold(f64::NEG_INFINITY, f64::max);
-            let gate = ResetGate::at_segment(doses, reset_floor, t);
+            let gate = ResetGate::at_segment(doses, reset_floor, reach);
+            // A dose arriving at `t` has arrived for an `After` read only.
+            let share = |prep: &PreparedInputRate, age: f64| {
+                if age < 0.0 || (!after && age <= 0.0) {
+                    0.0
+                } else {
+                    prep.survival(age)
+                }
+            };
             let mut total = 0.0;
             for (fi, forcing) in ode.input_rate.iter().enumerate() {
                 for (k, d) in doses.iter().enumerate() {

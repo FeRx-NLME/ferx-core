@@ -1973,7 +1973,7 @@ fn twin_states_along_a_changing_timeline_match_the_walk() {
             twin(&model).ode_spec.as_ref().unwrap(),
             &subject,
             |_| ev.dose[0].values.as_slice(),
-            &subject.obs_times,
+            &readouts,
         );
         let off: Vec<f64> =
             one_kernel.iter().zip(&want).map(|(a, w)| (a - w[0]).abs() / w[0]).collect();
@@ -1996,7 +1996,7 @@ fn an_infusion_that_delivers_nothing_leaves_no_depot() {
     let pk = (twin(&model).pk_param_fn)(&theta, &[0.0], &wt(70.0), 0.0);
     let mut no_f = pk.values.clone();
     no_f[crate::types::PK_IDX_F] = 0.0;
-    let times = [1.0, 2.0, 5.0];
+    let times = [1.0, 2.0, 5.0].map(crate::pk::readouts::Readout::after);
     let bolus = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
     let depot = |extra: DoseEvent, params: &[f64]| {
         let mut s = subject_from(&[(0.0, 1, 70.0)], &[(5.0, 1, 70.0)]);
@@ -2026,4 +2026,51 @@ fn an_infusion_that_delivers_nothing_leaves_no_depot() {
     ] {
         assert_eq!(depot(extra, params), want, "{name}");
     }
+}
+
+/// #3179 review 2: a readout at a dose record, a dose's arrival or a reset reads the depot on
+/// its own side — the `[derived]` grid's right end is the left limit (`Before`), an observation
+/// the right (`After`). Against the same subject's depot one step away from each boundary:
+///
+/// * a bolus recorded at `t = 4` (no lag): `After` adds its full bioavailable mass, `Before`
+///   does not;
+/// * the same dose under a 0.7 h lag: its record at 4 changes nothing on either side, its
+///   arrival at 4.7 adds the mass on the `After` side only;
+/// * an EVID=3/4 reset at `t = 6`: `Before` keeps the depot, `After` empties it.
+///
+/// Reading every point `After` (the bug) gives the dose to the `Before` reads and empties the
+/// depot before the reset.
+#[test]
+fn the_depot_at_a_boundary_is_read_on_the_readouts_side() {
+    use crate::pk::readouts::Readout;
+    let model = model_2cpt_tv("transit");
+    let ode = twin(&model).ode_spec.as_ref().unwrap();
+    let theta = model.default_params.theta.clone();
+    let pk = (twin(&model).pk_param_fn)(&theta, &[0.0], &wt(70.0), 0.0);
+    let f = pk.values[crate::types::PK_IDX_F];
+    let mass = f * 100.0;
+    let depot = |lag: f64, resets: &[f64], at: Readout| {
+        let mut params = pk.values.clone();
+        params[crate::types::PK_IDX_LAGTIME] = lag;
+        let mut s = subject_from(&[(0.0, 1, 70.0), (4.0, 1, 70.0)], &[(9.0, 1, 70.0)]);
+        s.dose_covariates.clear();
+        s.obs_covariates.clear();
+        s.reset_times = resets.to_vec();
+        crate::ode::predictions::input_rate_undelivered(ode, &s, |_| &params, &[at])[0]
+    };
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs().max(1.0);
+    // The dose record at 4, unlagged: the arrival is the record.
+    let (before, after) =
+        (depot(0.0, &[], Readout::before(4.0)), depot(0.0, &[], Readout::after(4.0)));
+    assert!(before.is_finite() && before > 1.0, "dose 1 is still absorbing: {before}");
+    assert!(close(after - before, mass), "after {after} - before {before} vs {mass}");
+    // Lagged: nothing at the record, the mass at the arrival.
+    let (rb, ra) = (depot(0.7, &[], Readout::before(4.0)), depot(0.7, &[], Readout::after(4.0)));
+    assert!(close(rb, ra), "a lagged dose's record moves nothing: {rb} vs {ra}");
+    let (ab, aa) = (depot(0.7, &[], Readout::before(4.7)), depot(0.7, &[], Readout::after(4.7)));
+    assert!(close(aa - ab, mass), "arrival: after {aa} - before {ab} vs {mass}");
+    // The reset at 6.
+    let kept = depot(0.0, &[6.0], Readout::before(6.0));
+    assert!(close(kept, depot(0.0, &[], Readout::after(6.0))) && kept > 1.0, "{kept}");
+    assert_eq!(depot(0.0, &[6.0], Readout::after(6.0)), 0.0);
 }
