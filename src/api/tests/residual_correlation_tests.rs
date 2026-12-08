@@ -602,7 +602,8 @@ fn eta_gate_at(
 /// (`additive`, no magnitude, no log transform, no `iiv_on_ruv`, every θ free); flipping any one of those conditions turns the refusal into
 /// `W_RESIDUAL_CORRELATION_CONFOUNDED_ETA`, which names the finding and does not stop the fit.
 /// Dies under: any one condition of `plainly_additive` dropped (its row refuses, the kappa
-/// one included), or the two tiers trading places (the plain row warns).
+/// kink and prior ones included), the η step
+/// capped at one SD (the wide-ω floor is flagged), or the two tiers trading places (the plain row warns).
 #[test]
 fn the_eta_finding_is_refused_only_in_the_plain_case() {
     let whole: &[&[(f64, f64)]] =
@@ -656,7 +657,29 @@ fn the_eta_finding_is_refused_only_in_the_plain_case() {
     let (found, _) = eta_gate_at(&kappa, &occ_pop, &kappa.default_params);
     assert_eq!(found.len(), 1, "a kappa: {found:#?}");
     assert_eq!(found[0].code, LIKELY_CONFOUNDED_ETA, "a kappa warns");
-    let warned: [(&str, &CompiledModel, crate::types::ModelParameters); 5] = [
+    // A floor on the prediction (review round 15). Under ω = 100 the probe's steps scale
+    // with the SD, reach the floor and see the shift differ between rows: not flagged. At
+    // −100 under ω = 1 no probe reaches it, so the finding is made, and the kink warns.
+    let floor = |omega: &str, at: &str| {
+        let src = intercept_src("TVE0 + ETA_E0", "additive(ADD_ERR)", "cs")
+            .replace("omega ETA_E0 ~ 1.0", &format!("omega ETA_E0 ~ {omega}"))
+            .replace(
+                "y = E0 + SL * TIME",
+                &format!("y = if (E0 + SL * TIME > {at}) E0 + SL * TIME else {at}"),
+            );
+        parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
+    };
+    let wide = floor("100", "0");
+    assert!(eta_gate(&wide, &pop).0.is_empty(), "a floor within the η's range");
+    let floored = floor("1.0", "-100");
+    let priored = {
+        let src = intercept_src("TVE0 + ETA_E0", "additive(ADD_ERR)", "cs")
+            .replace("omega ETA_E0 ~ 1.0", "omega ETA_E0 ~ 1.0 prior(1.0, rse = 40%)");
+        parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
+    };
+    let warned: [(&str, &CompiledModel, crate::types::ModelParameters); 7] = [
+        ("a floor beyond the probe", &floored, floored.default_params.clone()),
+        ("a prior on ω", &priored, priored.default_params.clone()),
         ("a held θ", &plain, held_theta),
         ("iiv_on_ruv held at 0", &ruv, ruv.default_params.clone()),
         ("two σ, one held at 0", &combined.0, combined.1),
@@ -672,9 +695,9 @@ fn the_eta_finding_is_refused_only_in_the_plain_case() {
         "`correlation cs(RHO) by ARM` correlates every row of a subject with every other",
         "so ρ and the variance of ETA_E0 are not identified together",
         "The model is not refused, because it is not the plain case where the check is \
-         certain (`additive(σ)` with no magnitude, `weight =`, log transform, `iiv_on_ruv` \
-         or kappa, and every θ estimated); expect wide standard errors on ρ and that \
-         variance.",
+         certain (`additive(σ)` with no magnitude, `weight =`, log transform, `iiv_on_ruv`, \
+         kappa, kink or prior, and every θ estimated); expect wide standard errors on ρ and \
+         that variance.",
         "Use `ar1` or `car1` (when subjects have rows at more than one lag), group the line \
          by a column that splits subjects, or drop the random effect.",
     ] {
@@ -754,7 +777,8 @@ fn cs_over_some_whole_subjects_warns_with_the_count() {
     for sentence in [
         "`correlation cs(RHO) by ARM`: in 1 of 3 subjects the block is the whole subject",
         "random effect ETA_E0 shifts the prediction",
-        "separated only by the other 2; expect wide standard errors on both.",
+        "so ρ and the variance of ETA_E0 are separated only by the other 2; expect wide \
+         standard errors on both.",
         "If the blocks should split every subject, check the `by` column.",
     ] {
         assert!(msg.contains(sentence), "missing {sentence:?} in {msg}");

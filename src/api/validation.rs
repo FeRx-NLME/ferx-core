@@ -5337,7 +5337,7 @@ fn residual_correlation_confounded_eta(
 /// `W_RESIDUAL_CORRELATION_CONFOUNDED_ETA` (#2928): the finding of
 /// [`residual_correlation_confounded_eta`] on a model outside [`plainly_additive`] (a
 /// magnitude or `weight =`, a combined or log-transformed error, a held θ, a held-at-zero
-/// `iiv_on_ruv`, a kappa). The probe says the two covariances agree there too,
+/// `iiv_on_ruv`, a kappa, a kink, a prior). The probe says the two covariances agree there too,
 /// but it samples the model rather than proving it, so the fit goes ahead with a warning.
 fn residual_correlation_likely_confounded_eta(
     model: &CompiledModel, population: &Population, iov_rule: &IovOccasionRule,
@@ -5357,7 +5357,7 @@ fn residual_correlation_likely_confounded_eta(
         &format!(
             "{} The model is not refused, because it is not the plain case where the check \
              is certain (`additive(σ)` with no magnitude, `weight =`, log transform, \
-             `iiv_on_ruv` or kappa, and every θ estimated); expect wide standard errors on ρ \
+             `iiv_on_ruv`, kappa, kink or prior, and every θ estimated); expect wide standard errors on ρ \
              and that variance. Use `ar1` or `car1` (when subjects \
              have rows at more than one lag), group the line by a column that splits \
              subjects, or drop the random effect.",
@@ -5381,9 +5381,11 @@ fn confounded_eta_finding(line: &str, hit: &PartitionMatch) -> String {
 
 /// The case `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA` refuses outright (#2928): `additive(σ)`
 /// with no magnitude or `weight =`, no log transform, no `iiv_on_ruv`, no kappa (the probe
-/// holds kappas at 0, and one that interacts with the eta can identify its variance), and
-/// every θ free (σ is free whenever the finding is made: [`residual_scale_is_estimated`]).
-/// The residual
+/// holds kappas at 0, and one that interacts with the eta can identify its variance), no
+/// kink in the prediction (`prediction_has_kink`: a floor the probe's η range does not reach
+/// can make the eta's shift differ between rows), no prior (a penalized objective picks a
+/// point on the ridge; `[priors] from_fit` is expanded into them at parse), and every θ free (σ is free whenever the finding is made:
+/// [`residual_scale_is_estimated`]). The residual
 /// variance is then `σ²` on every row by construction, so the refusal rests only on the eta
 /// probe; every other model the probe flags warns instead.
 fn plainly_additive(model: &CompiledModel, params: &ModelParameters) -> bool {
@@ -5392,6 +5394,8 @@ fn plainly_additive(model: &CompiledModel, params: &ModelParameters) -> bool {
         && !model.log_transform
         && model.residual_error_eta.is_none()
         && model.n_kappa == 0
+        && !model.prediction_has_kink
+        && model.priors.is_empty()
         && !params.theta_fixed.iter().any(|&f| f)
 }
 
@@ -5540,7 +5544,7 @@ const AFFINE_PROBES: usize = 12;
 /// writing a model (functions, `if`, states, covariates, per-`CMT` readouts) is covered
 /// alike. At the initial θ and at two more points with every free θ moved within its bounds
 /// ([`theta_points`]), with every free σ moved too ([`sigma_at_point`]), the etas are set to [`AFFINE_PROBES`] baselines between −1.5 and 1.5
-/// standard deviations (clamped to [0.1, 1]), a different one for each eta so that no two
+/// standard deviations (at least 0.1), a different one for each eta so that no two
 /// cancel, and from each one every eta is stepped by between 0.5 and 1.5 of them. The slope
 /// `Δf / Δη` must be the same on every observation, from every baseline and for every step,
 /// and the variance the same at every baseline, which moves every eta at once. The
@@ -5564,7 +5568,7 @@ fn etas_shifting_every_row_alike(
     const ROOT5: f64 = 0.236_067_977_499_790;
     let n_eta = model.n_eta;
     let sd: Vec<f64> = (0..n_eta)
-        .map(|k| params.omega.matrix.get((k, k)).map_or(1.0, |v| v.max(0.0).sqrt()).clamp(0.1, 1.0))
+        .map(|k| params.omega.matrix.get((k, k)).map_or(1.0, |v| v.max(0.0).sqrt()).max(0.1))
         .collect();
     // `v` agrees with the first value `slot` saw.
     let admit = |slot: &mut Option<f64>, v: f64| {

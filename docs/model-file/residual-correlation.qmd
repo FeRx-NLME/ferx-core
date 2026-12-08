@@ -293,7 +293,9 @@ it.
   `SCALE * ETA_E0` starting at 0 is flagged). Slopes are compared relative to their
   own size, so an additive η on an intercept more than about 10⁶ times its slope is
   not flagged. A log-normal η on a mean that varies, an η
-  through a state, scaled by `TIME` or by a covariate whose size differs between
+  through a state whose dynamics change its shift from row to row (a constant state
+  such as `init(BASE) = TVE0 + ETA_E0`, `d/dt(BASE) = 0` carries the same shift and is
+  flagged), scaled by `TIME` or by a covariate whose size differs between
   subjects, a `weight =` that reads a row value, a free `iiv_on_ruv`
   (which rescales `cs` subject by subject and not the η), and `ar1`/`car1` are not
   flagged: there the two covariances differ row by row (for `ar1`/`car1`, once the
@@ -303,10 +305,11 @@ it.
 
   What happens to a flagged model depends on how plain its error is. With
   `additive(σ)` and no magnitude or `weight =`, no log transform, no `iiv_on_ruv`, no
-  kappa (the check holds kappas at 0), and every θ estimated, the variance is `σ²` on every row by construction, and the
+  kappa (the check holds kappas at 0), no η-dependent `if`, `min`, `max` or similar kink
+  in the prediction, no prior, and every θ estimated, the variance is `σ²` on every row by construction, and the
   fit is refused with `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA`. Any other flagged
   model (`weight = 1`, `additive(ADD_ERR * SCALE)`, `combined` with its
-  proportional σ held at 0, `log_additive`, a held θ, a kappa) gets
+  proportional σ held at 0, `log_additive`, a held θ, a kappa, a floor, a prior) gets
   `W_RESIDUAL_CORRELATION_CONFOUNDED_ETA` and fits: the probe samples such a model
   rather than proving it, so it does not block one. Blocks that are whole subjects
   in only some subjects warn with `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA`.
