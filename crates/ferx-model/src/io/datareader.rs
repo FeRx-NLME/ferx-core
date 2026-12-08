@@ -2710,8 +2710,13 @@ fn parse_subject(
                 // The subtraction above is exact (Sterbenz) unless TIME < half the target,
                 // so the loop runs only when the offset exceeds TIME; then one ULP of the
                 // offset is at least half a ULP of the sum, and it exits within two steps.
+                // The bound is asserted so a floor lost from the line above fails fast
+                // instead of stepping through subnormals for hours (#3510 review r1, row 7).
+                let mut steps = 0;
                 while time + time_offset <= max_rec_time {
                     time_offset = time_offset.next_up();
+                    steps += 1;
+                    debug_assert!(steps <= 2, "tie offset guard took {steps} steps at {time}");
                 }
             } else if written < max_rec_time {
                 time_offset = max_eff_time + RESET_SEGMENT_GAP - time;
