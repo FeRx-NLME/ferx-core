@@ -8,8 +8,12 @@ use crate::propensity_match::MatchMethod;
 use crate::stats::residual_error::{
     compute_r_matrix_with_correlations_cov, compute_r_matrix_with_correlations_scaled_cov,
 };
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use nalgebra::{DMatrix, DVector};
 use rand::{RngExt, SeedableRng};
+
+pub use crate::sim_result::SimulationResult;
 
 /// Simulate observations from a model with given parameters (random seed).
 ///
@@ -630,6 +634,16 @@ impl<'a> DrawIndependentChecked<'a> {
     /// reads the model's own default θ, the same for every draw.
     fn run(model: &'a CompiledModel, population: &'a Population) -> Result<Self, EngineError> {
         super::note_draw_independent_run();
+        // A `[mixture]` class is drawn per subject id (`mixture_class_uniform`), so two
+        // subjects with one id would draw the same class (#3469). Without `[mixture]` η
+        // and ε come from the sequential stream, which keys nothing on the id.
+        if model.mixture.is_some() {
+            crate::entry_refusals::repeated_subject_id(
+                population,
+                "On a [mixture] model each subject's mixture class is drawn per subject id, so \
+                 the two subjects would draw the same class.",
+            )?;
+        }
         // Nested levels (#1082 PR4): the κ draw groups records by their level labels, so a
         // record with none is refused, as `fit()` refuses it.
         first_error(&super::validation::check_level_labels(model, population))?;
@@ -650,6 +664,13 @@ impl<'a> DrawIndependentChecked<'a> {
         // rows (#3225); refuse it as `E_PER_CMT_SCALING`, as fit() does.
         first_error(&check_per_cmt_scaling(model, population))?;
         first_error(&check_absorption_dosing(model, population))?;
+        // A DTMM chain (#3319) starts at each subject's first observed state and runs in
+        // record order: an undeclared code or out-of-order times are refused as `fit()`
+        // refuses them (`E_CTMM_RECORDS`), not dropped by the row sampler.
+        #[cfg(feature = "markov")]
+        if model.has_dtmm() {
+            first_error(&super::validation::check_ctmm_records(model, population))?;
+        }
         Ok(Self { model, population })
     }
 
@@ -1319,6 +1340,19 @@ fn emit_subject_rows<R: rand::Rng>(
         results,
         warnings,
     );
+    // DTMM state chains (#3319), on the same stream right after the count draws.
+    #[cfg(feature = "markov")]
+    crate::markov::dtmm::simulate_dtmm(
+        model,
+        subject,
+        &params.theta,
+        eta_slice,
+        draw,
+        sim,
+        rng,
+        results,
+        warnings,
+    );
 
     DrawnPrediction { ipreds, kappas }
 }
@@ -1731,14 +1765,15 @@ fn simulate_inner_with_draw<R: rand::Rng>(
     // sampled). Fail loud rather than return garbage — fit() supports CTMM, simulate()
     // does not. Mirrors the survival guards above; the CLI `--simulate` path returns this
     // as a clean Err in `run_model_simulate`. This is the single simulate chokepoint.
-    // DTMM (#2473) likewise: its records are discrete states the Gaussian emitter never
-    // visits, so a simulation would silently drop them.
+    // DTMM (#3319) is simulated by its row sampler (`simulate_dtmm`), which, like the
+    // likelihood, evaluates the transition probabilities at BSV η only: a κ would be
+    // silently ignored, so IOV is refused here as `fit()` refuses it.
     #[cfg(feature = "markov")]
-    if model.has_dtmm() {
-        return Err(crate::entry_refusals::ctmm_unsupported(
-            "simulate()/predict() does not support a [markov_model] `type = dtmm` endpoint yet \
-             — its discrete-time state chain has no simulation path, so its records would be \
-             silently dropped. DTMM simulation is a later slice.",
+    if model.has_dtmm() && model.n_kappa > 0 {
+        return Err(crate::entry_refusals::dtmm_unsupported(
+            "simulate() does not support a [markov_model] `type = dtmm` endpoint together with \
+             inter-occasion variability ([iov] / κ): its transition probabilities are evaluated \
+             with per-subject (BSV) η only, so κ would be ignored.",
         ));
     }
     #[cfg(feature = "markov")]
@@ -2128,6 +2163,7 @@ fn drawn_derived_columns(
     super::compute_extra_output_columns(
         model,
         &simulated,
+        &simulated,
         theta,
         &kappas,
         &mut subjects,
@@ -2213,7 +2249,7 @@ pub fn simulate_with_uncertainty(
 /// collected over every draw. `postfit::non_fit_diagnostics` documents what that bundle
 /// includes and leaves out.
 ///
-/// Refuses, with the `E_TRANSIT_FLIP_FLOP` / `E_IG_FLIP_FLOP` code `simulate()` uses, when the
+/// Refuses, with the `E_IG_FLIP_FLOP` code `simulate()` uses, when the
 /// fit's point estimate is itself in that flip-flop regime, or when every one of `n > 0` draws
 /// is skipped.
 ///
@@ -2421,7 +2457,7 @@ pub(super) fn simulate_uncertainty_draws(
     sim_warnings.extend(degenerate.warnings_by_draw());
     if let Some(reason) = first_reason {
         if skipped.len() == draws.len() {
-            first_error(&all_uncertainty_draws_skipped_diags(model, draws.len(), &reason))?;
+            first_error(&all_uncertainty_draws_skipped_diags(draws.len(), &reason))?;
         }
         sim_warnings.push(uncertainty_draws_skipped_warning(model, &skipped, draws.len()));
     }
@@ -2430,37 +2466,6 @@ pub(super) fn simulate_uncertainty_draws(
     // refused, and it simulated no individual to tally anyway.
     sim_warnings.extend(flip_flop.warning(model));
     Ok(())
-}
-
-/// A single simulated observation.
-///
-/// `draw` is the uncertainty draw index (1-based). For `simulate()` /
-/// `simulate_with_seed()`, which use point-estimate parameters, `draw` is
-/// always `1`. For `simulate_with_uncertainty()` it spans
-/// `1..=n_uncertainty_draws`. `sim` is the replicate index *within* a draw.
-#[derive(Debug, Clone)]
-pub struct SimulationResult {
-    pub draw: usize,
-    pub sim: usize,
-    pub id: String,
-    /// For Gaussian rows: the scheduled observation time from the subject's grid.
-    /// For TTE rows: the sampled event time (equals `SimOutcome::Event::time`; the
-    /// outer field exists for uniform iteration without matching on `outcome`).
-    pub time: f64,
-    /// CMT column value for this observation row. For Gaussian subjects this mirrors the data
-    /// file's CMT (e.g. 1 for a central-compartment PK endpoint — not necessarily 0). For TTE
-    /// rows (requires `survival` feature) it matches the `[event_model] cmt` declaration.
-    pub cmt: usize,
-    /// Individual prediction at η (Gaussian path only; NAN for non-Gaussian).
-    pub ipred: f64,
-    /// Simulated observation outcome.  For Gaussian: `SimOutcome::Continuous { value }`.
-    /// For TTE (requires `survival` feature): `SimOutcome::Event { time, observed }`.
-    pub outcome: SimOutcome,
-    /// The mixture class (`MIXNUM`, 1-based) this row's subject was simulated under in its
-    /// `(draw, sim)` replicate (#2372): `Some(k)` on a `[mixture]` model, `None` otherwise.
-    /// NONMEM's `$TABLE MIXNUM` under `$SIMULATION`. Every row of one subject in one
-    /// replicate carries the same class; the class is redrawn per replicate (#2163).
-    pub mixnum: Option<usize>,
 }
 
 /// One simulated subject's drawn parameters in one `(draw, sim)` replicate (#2505) — a row

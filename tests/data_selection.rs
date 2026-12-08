@@ -289,3 +289,71 @@ fn fit_result_carries_exclusions() {
     let excl = result.exclusions.as_ref().expect("exclusions on FitResult");
     assert!(excl.n_obs_excluded > 0, "fit result carries positive obs exclusion count");
 }
+
+// ─── #3493: a filter reads one of two columns spelt alike ─────────────────────
+
+/// A one-compartment model reading no covariate, `ignore = {clause}`.
+fn twin_model(clause: &str) -> String {
+    format!("{MODEL_SRC}\n[data_selection]\n  ignore = {clause}\n")
+}
+
+/// 16 subjects, a dose and an observation each, with `cells` under `headers`.
+fn twin_data(headers: &str, cells: &str) -> tempfile::NamedTempFile {
+    let mut csv = format!("ID,TIME,DV,EVID,AMT,CMT,MDV,{headers}\n");
+    for id in 1..=16 {
+        csv += &format!("{id},0,.,1,100,1,1,{cells}\n{id},2,5.0,0,.,1,0,{cells}\n");
+    }
+    let mut f = tempfile::Builder::new().suffix(".csv").tempfile().expect("temp file");
+    std::io::Write::write_all(&mut f, csv.as_bytes()).expect("write");
+    f
+}
+
+fn filter_of(o: &FitOptions) -> SelectionFilter {
+    SelectionFilter::from_opts(&o.ignore_exprs, &o.accept_exprs, &o.ignore_subjects).unwrap()
+}
+
+/// T8 — the read `fit_from_files` makes, with no `[covariates]` block: headers
+/// `BW, bw` (20, 40) and `ignore = BW >= 30` read `BW` for every subject, so all
+/// 16 are kept. Before #3493 each subject read either column (a fresh map per
+/// subject), keeping 4–13 of 16. One read; the unit test
+/// `a_case_twin_reads_one_column_whatever_the_map_order` owns the order straddle.
+#[test]
+fn a_filter_on_a_case_twin_reads_the_column_it_names_for_every_subject() {
+    let data = twin_data("BW,bw", "20,40");
+    for (clause, kept) in [("BW >= 30", 16), ("bw >= 30", 0)] {
+        let parsed = parse_full_model(&twin_model(clause)).expect("parse ok");
+        let (pop, _) = ferx_core::api::read_population_for(
+            &parsed.model,
+            &parsed.covariate_decls,
+            data.path().to_str().unwrap(),
+            None,
+            None,
+            Some(&filter_of(&parsed.fit_options)),
+            &parsed.column_map,
+        )
+        .unwrap_or_else(|e| panic!("{clause}: {e}"));
+        assert_eq!(pop.subjects.len(), kept, "{clause}");
+    }
+}
+
+/// The refusal reaches the simulation read too (`simulate()` reads through
+/// `read_population_for_simulation`).
+#[test]
+fn an_ambiguous_filter_column_refuses_the_simulation_read() {
+    let data = twin_data("Bw,bW", "20,40");
+    let parsed = parse_full_model(&twin_model("BW >= 30")).expect("parse ok");
+    let err = ferx_core::api::read_population_for_simulation(
+        &parsed.model,
+        &parsed.covariate_decls,
+        data.path().to_str().unwrap(),
+        None,
+        None,
+        Some(&filter_of(&parsed.fit_options)),
+        &parsed.column_map,
+    )
+    .expect_err("ambiguous");
+    assert!(
+        err.starts_with("E_FILTER_AMBIGUOUS_COLUMN: [data_selection] ignore condition"),
+        "{err}"
+    );
+}

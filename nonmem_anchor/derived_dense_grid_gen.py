@@ -11,6 +11,10 @@ from it (the record before it, the t = 25 sample, reads WT = 70 itself, so a rea
   between records. A grid row at a dose time sorts after the dose (the post-dose level).
 * `derived_dense_grid_ferx.csv` - ferx: the records only (CMT 1 on observations, ferx keying).
   ferx reads the grid itself, as `[derived]` readouts.
+* `derived_dense_formc.csv` - NONMEM, for the #3442 Form C anchor (`derived_dense_formc.ctl`):
+  `derived_dense_grid.csv` plus a grid row ahead of each dose (the pre-dose level). The Form C
+  output reads the depot amount, which jumps at a dose, and an `integral` window ends on the
+  left limit there.
 
 Run from `nonmem_anchor/`: `python3 derived_dense_grid_gen.py`.
 """
@@ -38,7 +42,7 @@ def records(sid):
     return rows
 
 
-def write(path, grid, obs_cmt):
+def write(path, grid, obs_cmt, predose=False):
     out = ["ID,TIME,DV,EVID,AMT,CMT,MDV,WT"]
     for sid in range(1, 7):
         rows = records(sid)
@@ -48,6 +52,8 @@ def write(path, grid, obs_cmt):
                 t = 0.5 * k
                 nxt = next((r for r in times if r >= t), times[-1])  # NOCB
                 rows.append((t, 1, f"{sid},{t:g},.,2,.,2,1,{wt(nxt)}"))
+            if predose:
+                rows += [(t, -1, f"{sid},{t:g},.,2,.,2,1,{wt(t)}") for t in DOSES]
         rows.sort(key=lambda r: (r[0], r[1]))
         out += [r[2].format(cmt=obs_cmt) for r in rows]
     open(path, "w").write("\n".join(out) + "\n")
@@ -55,3 +61,4 @@ def write(path, grid, obs_cmt):
 
 write("derived_dense_grid.csv", grid=True, obs_cmt=2)
 write("derived_dense_grid_ferx.csv", grid=False, obs_cmt=1)
+write("derived_dense_formc.csv", grid=True, obs_cmt=2, predose=True)

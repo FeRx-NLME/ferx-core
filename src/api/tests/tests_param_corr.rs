@@ -645,6 +645,24 @@ fn the_factor_sign_is_measured_on_the_data() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// #3283: an intermediate named like a `[structural_model]` keyword (`PK`, `ONE_CPT_IV`) is
+/// not a parameter, so ETA_V has the one parameter `V`, negative: −0.238244 and no warning,
+/// as for the control name `VX`. Before, the walk stopped at the keyword-named variable and
+/// measured it as ETA_V's parameter: factor `+`, and the correlation's sign lost.
+/// Dies under: the consumer set built from every token of the block.
+#[test]
+fn a_variable_named_like_a_keyword_is_not_a_parameter() {
+    for name in ["VX", "PK", "ONE_CPT_IV"] {
+        let (c, w, f) = on_data(
+            &format!("  CL = TVCL * exp(ETA_CL)\n  {name} = TVV * exp(ETA_V)\n  V = -{name}"),
+            0.1,
+        );
+        assert_eq!(f, [Some(1), Some(-1)], "{name}");
+        assert!((c + 0.238244262257).abs() < 5e-11, "{name}: {c}");
+        assert!(w.is_empty(), "{name}: {w:?}");
+    }
+}
+
 /// Review r4 finding 4: one ETA on two parameters with opposite factor signs
 /// (`CL` positive, an unread `Q` negative) has no single factor sign either;
 /// the message names parameters as well as subjects and records.
