@@ -32,6 +32,13 @@ const UNCODED_SITES: &[(&str, &str, usize, &str)] = &[
          frozen-replay verifier",
     ),
     (
+        "src/api/adaptive.rs",
+        "audit_decisions",
+        1,
+        "internal only: the decision audit (#947 C1) finds a declarative controller's decision \
+         that its own rules do not give on the logged signal, an engine defect",
+    ),
+    (
         "src/api/simulate.rs",
         "propensity_fitted_etas",
         1,

@@ -1297,6 +1297,36 @@ with any supplied η. It also checks that each decision's ledger rows number the
 doses its log entry reports. A mismatch fails the run and names the subject, the
 decision, the compartment and both values of `F`.
 
+### Decision audit
+
+The checks above verify what each dose did. The decision audit verifies that the
+block's rules chose it (#947). A declarative controller's state (the running dose,
+the level, the interval rung, the `confirm` streak, a `stop`) depends only on the
+subject's dose plan and the signal values it read, and the decision log records
+each value the controller saw. So after every run the verifier replays the
+block's rules on the logged values, from the subject's own dose plan, with code of
+its own: first match, the `confirm` streak, level and interval saturation, `stop`,
+and points not yet due. It shares only the leaf steps with the controller: the
+rule comparison, the percentage step and the dose grid. For each decision it
+compares, to the bit, the outcome, the number of doses, each dose's amount,
+compartment and rate, and the interval left in force. A mismatch fails the run
+and names the subject, the decision, the field and both values.
+
+The audit is exact because both sides take the same inputs through the same
+float operations, so a mismatch is a defect, never round-off. It runs with each
+subject's own plan, under a `[mixture]` class and with supplied η.
+
+What it cannot see:
+
+- **A closure controller.** A controller passed to `simulate_adaptive()` has no
+  rules to replay, so it is not audited. The other checks still run.
+- **A wrong signal that was logged as used.** The audit replays the value the log
+  records. If the engine computed the signal wrongly (a wrong readout, a wrong
+  assay draw) and handed the controller the same wrong value it logged, the replay
+  agrees. It sees a signal defect only where the controller's input and the log
+  differ, for example the controller reading the latent value while the log
+  records the assay draw.
+
 ## Validation
 
 NONMEM has **no native feedback dosing**, so there is no equivalent NONMEM run to
