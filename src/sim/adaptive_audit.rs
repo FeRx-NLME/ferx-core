@@ -36,6 +36,25 @@ pub(crate) struct DecisionAudit<'s> {
     pub plan: Arc<SubjectDosePlan>,
 }
 
+/// Test builds only: the subject of every run the audit was called on. A correct run
+/// passes the audit silently, so this is how a test sees that the audit is wired into
+/// the spec path, and only under `verify`. Kept here, not in `api/adaptive.rs`, whose
+/// source a test scans as production code only (`non_fit_diagnostics_tests`).
+#[cfg(test)]
+pub(crate) static AUDITED_SUBJECTS: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Record that `subject`'s run is being audited; a no-op outside test builds.
+pub(crate) fn note_audited(subject: &str) {
+    #[cfg(test)]
+    AUDITED_SUBJECTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(subject.to_string());
+    #[cfg(not(test))]
+    let _ = subject;
+}
+
 /// One dose the replay issues: `(amt, cmt, rate)`, `rate = 0` for a bolus.
 type Dose = (f64, usize, f64);
 

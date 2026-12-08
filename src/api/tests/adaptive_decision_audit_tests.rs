@@ -264,7 +264,7 @@ fn a_spec_run_is_audited_under_verify_and_only_then() {
     )
     .unwrap_or_else(|e| panic!("a correct oracle run: {e}"));
     assert!(r.metrics.iter().all(|m| m.dose_oracle), "the oracle arm ran: {:?}", r.metrics);
-    let audited = super::adaptive::AUDITED_SUBJECTS
+    let audited = crate::sim::adaptive_audit::AUDITED_SUBJECTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();

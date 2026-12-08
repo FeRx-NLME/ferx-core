@@ -2723,13 +2723,6 @@ pub fn simulate_adaptive_from_spec_with_inputs(
     Ok(result)
 }
 
-/// Test-only: the subject of every run `audit_decisions` audited. A correct run passes
-/// the audit silently, so this is how a test sees that the audit is wired into the spec
-/// path, and only under `verify`.
-#[cfg(test)]
-pub(crate) static AUDITED_SUBJECTS: std::sync::Mutex<Vec<String>> =
-    std::sync::Mutex::new(Vec::new());
-
 /// C1 (#947) on one `(subject, replicate)` run: the decision audit of a declarative
 /// controller. `audit` is `None` for a closure controller, which has no rules to replay,
 /// so the run passes unaudited.
@@ -2738,11 +2731,7 @@ pub(crate) fn audit_decisions(
     subject: &str, at: &str,
 ) -> Result<(), EngineError> {
     let Some(audit) = audit else { return Ok(()) };
-    #[cfg(test)]
-    AUDITED_SUBJECTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(subject.to_string());
+    crate::sim::adaptive_audit::note_audited(subject);
     audit.check(decisions, ledger).map_err(|e| {
         EngineError::uncoded(format!("decision audit failed for subject '{subject}' ({at}): {e}"))
     })
