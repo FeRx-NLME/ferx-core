@@ -471,6 +471,13 @@ including an `EVID=4` row's own dose. A dose row that comes before a reset row a
 same `TIME` is cancelled, which follows row order as NONMEM does. Before #1587 ferx
 applied a lagged dose recorded before a reset whenever its arrival came after the reset.
 
+The same holds for a dose still running at the reset. A reset written inside an infusion
+stops it, and one written inside an `ADDL` train cancels the train's doses at or after
+the reset's `TIME`. Both stay at their written `TIME`, so `TIME`, `t` in `[odes]` and
+`TAD` after them read the clock you wrote (`nonmem_anchor/reset_window`). Before #1609
+ferx moved such a reset past the end of the infusion or train, and every later row with
+it.
+
 ### Stacked occasions with a restarting clock
 
 A common NONMEM idiom is to stack several independent dosing episodes under one

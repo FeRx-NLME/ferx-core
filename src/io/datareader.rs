@@ -1,8 +1,8 @@
 use crate::cold_sort::ColdSort;
 use crate::io::filter_expr::{FilterClause, RowContext};
 use crate::types::{
-    CovariateDecl, CovariateRow, CovariateTable, DoseEvent, ExclusionSummary, Population, RateMode,
-    Subject,
+    CovariateDecl, CovariateRow, CovariateTable, DoseEvent, ExclusionSummary, ObsRecord,
+    Population, RateMode, Subject,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -37,24 +37,17 @@ impl SelectionFilter {
         self.ignore.is_empty() && self.accept.is_empty() && self.ignore_subject_ids.is_empty()
     }
 
-    /// De-duplicated, lowercased covariate columns referenced by any ignore/accept
-    /// clause (standard NONMEM columns excluded), so the reader reads an undeclared
-    /// filtered column instead of the clause silently never firing.
+    /// De-duplicated covariate columns referenced by any ignore/accept clause, as
+    /// written (standard NONMEM columns excluded).
     pub fn referenced_covariate_columns(&self) -> Vec<String> {
-        let mut cols: Vec<String> = Vec::new();
-        for clause in self.ignore.iter().chain(self.accept.iter()) {
-            for c in clause.covariate_columns() {
-                if !cols.iter().any(|existing| existing == c) {
-                    cols.push(c.to_string());
-                }
-            }
-        }
-        cols
+        covariate_columns_of(self.ignore.iter().chain(self.accept.iter()))
     }
 
     /// True when any ignore/accept clause reads `col` (case-insensitive; standard
     /// columns included). Asked for `cmt` by `api::validation`: a clause naming a
-    /// defaulted `CMT` must raise `W_CMT_DEFAULTED` (#1409).
+    /// defaulted `CMT` must raise `W_CMT_DEFAULTED` (#1409). `col` is a reader role
+    /// name, not a data header a read resolves to, so it stays case-insensitive
+    /// (#3493).
     pub(crate) fn references_column(&self, col: &str) -> bool {
         self.ignore
             .iter()
@@ -63,15 +56,59 @@ impl SelectionFilter {
             .any(|c| c.eq_ignore_ascii_case(col))
     }
 
-    /// True when any ignore/accept clause compares `col` as a number
-    /// (case-insensitive). Gates `W_COVARIATE_MISSING`: a string comparison reads
-    /// the raw text, so a non-numeric label is not a missing value (#2599).
+    /// True when any ignore/accept clause compares the data header `col` as a
+    /// number. Gates `W_COVARIATE_MISSING`: a string comparison reads the raw text,
+    /// so a non-numeric label is not a missing value (#2599). Exact: the reader
+    /// asks a [`Self::resolve`]d filter, whose columns are headers, so a filter on
+    /// `BW` does not make a `bw` header's missing cells a warning (#3493).
     pub(crate) fn reads_column_numerically(&self, col: &str) -> bool {
         self.ignore
             .iter()
             .chain(self.accept.iter())
             .flat_map(|c| c.numeric_columns())
-            .any(|c| c.eq_ignore_ascii_case(col))
+            .any(|c| c == col)
+    }
+
+    /// This filter with every covariate column resolved to the data header it reads
+    /// (#3493), by `columns::column_match` over the `headers` (after the `[data]`
+    /// remap): the header spelt as written, else the single header the read is the
+    /// all-upper- or all-lower-case spelling of. A read no header matches is left as
+    /// written (`W_FILTER_COLUMN_ABSENT`); one two or more headers match by case
+    /// alone is `E_FILTER_AMBIGUOUS_COLUMN`. Never `HashMap` order or header order.
+    /// Only covariate reads resolve, and a match has the read's letters, so a
+    /// standard column is never a match. The covariate reads are the filter's own
+    /// non-standard columns, not `RECORD_COLUMNS`: `FREMTYPE`, `TENTRY` and `L2` are
+    /// covariate reads to a filter.
+    pub(crate) fn resolve(&self, headers: &[String]) -> Result<SelectionFilter, String> {
+        use crate::columns::{ambiguous_column_message, column_match, ColumnMatch};
+        let candidates = || headers.iter().map(|h| (h.as_str(), h));
+        let resolve_all =
+            |clauses: &[FilterClause], key: &str| -> Result<Vec<FilterClause>, String> {
+                clauses
+                    .iter()
+                    .map(|clause| {
+                        clause.resolve_columns(|col| match column_match(candidates(), col) {
+                            ColumnMatch::None => Ok(None),
+                            ColumnMatch::One(h) => Ok(Some(h.clone())),
+                            ColumnMatch::Ambiguous(names) => {
+                                let head = format!(
+                                    "[data_selection] {key} condition \"{}\" reads `{col}`",
+                                    clause.source
+                                );
+                                Err(format!(
+                                    "E_FILTER_AMBIGUOUS_COLUMN: {}.",
+                                    ambiguous_column_message(&head, "data columns", &names)
+                                ))
+                            }
+                        })
+                    })
+                    .collect()
+            };
+        Ok(SelectionFilter {
+            ignore: resolve_all(&self.ignore, "ignore")?,
+            accept: resolve_all(&self.accept, "accept")?,
+            ignore_subject_ids: self.ignore_subject_ids.clone(),
+        })
     }
 
     /// True when any ignore/accept clause compares a covariate column as a raw
@@ -85,6 +122,9 @@ impl SelectionFilter {
     /// the first clause that fired. Short-circuits, so a record is attributed to
     /// the first excluding rule (see `docs/model-file/data-selection.qmd`).
     /// Wraps the crate-internal `first_excluding_rule` so the two cannot disagree.
+    /// A covariate column is looked up in `ctx` exactly as written: the reader
+    /// first resolves each one to the data header it reads (#3493), so `bw >= 30`
+    /// against a key `BW` does not fire here.
     pub fn should_exclude(&self, ctx: &RowContext<'_>) -> (bool, Option<String>) {
         match self.first_excluding_rule(ctx) {
             None => (false, None),
@@ -130,6 +170,17 @@ impl SelectionFilter {
     }
 }
 
+/// De-duplicated covariate columns `clauses` reference, as written, in first-appearance order.
+fn covariate_columns_of<'a>(clauses: impl Iterator<Item = &'a FilterClause>) -> Vec<String> {
+    let mut cols: Vec<String> = Vec::new();
+    for c in clauses.flat_map(FilterClause::covariate_columns) {
+        if !cols.iter().any(|existing| existing == c) {
+            cols.push(c.to_string());
+        }
+    }
+    cols
+}
+
 /// Which rule removed a record — the answer [`SelectionFilter::first_excluding_rule`]
 /// gives, carried as the rule itself rather than as its rendered message so a caller
 /// can ask what the rule *reads* as well as what it says (#1409).
@@ -143,9 +194,10 @@ pub(crate) enum Excluder<'a> {
 }
 
 impl Excluder<'_> {
-    /// Whether the rule that fired reads `col` (case-insensitive). Asked for `cmt`:
-    /// a record removed on a defaulted compartment counts toward `W_CMT_DEFAULTED`;
-    /// scoped to the firing rule only.
+    /// Whether the rule that fired reads `col` (case-insensitive: `col` is a reader
+    /// role name, not a data header, #3493). Asked for `cmt`: a record removed on a
+    /// defaulted compartment counts toward `W_CMT_DEFAULTED`; scoped to the firing
+    /// rule only.
     pub(crate) fn reads_column(&self, col: &str) -> bool {
         match self {
             Excluder::Subject => false,
@@ -188,6 +240,9 @@ pub(crate) struct SubjectExclusion {
     pub n_other_excluded: usize,
     /// Sources that matched at least one row ("ignore: DV < 0.001", etc.).
     pub fired: Vec<String>,
+    /// Positions (in the subject's `rows`) of the records the filter removed, so the
+    /// covariate table can mark them (#3369).
+    pub rows: Vec<usize>,
 }
 
 /// The clause the `W_CMT_DEFAULTED` summary uses when a `[data_selection]` rule
@@ -204,10 +259,17 @@ pub(crate) const ERR_COV_MISSING_COLUMNS: &str =
 /// Leading text of the "declared covariate value is not numeric" error.
 pub(crate) const ERR_COV_NON_NUMERIC: &str = "[covariates]: non-numeric value";
 
-/// Wall-clock gap between reset-delimited occasion segments when a subject's TIME
-/// restarts. The reset zeros every compartment, so the magnitude is numerically
-/// irrelevant; it only keeps the occasions from colliding on the sorted timeline.
+/// Wall-clock gap between reset-delimited occasion segments when an EVID=3/4 reset's
+/// TIME is at or before an earlier record's (a restart, or a tie). The reset zeros every
+/// compartment, so the magnitude is numerically irrelevant; it only keeps the occasions
+/// from colliding on the sorted timeline.
 const RESET_SEGMENT_GAP: f64 = 1.0;
+
+/// Keep the elements of `v` whose entry in the parallel `keep` is true.
+fn retain_by<T>(v: &mut Vec<T>, keep: &[bool]) {
+    let mut k = keep.iter();
+    v.retain(|_| *k.next().expect("`keep` is parallel to `v`"));
+}
 
 /// True when a CSV cell represents a missing value (blank / `.` / `NA` / `NaN`).
 /// NONMEM convention uses `.` for missing.
@@ -235,6 +297,14 @@ pub fn read_nonmem_csv(
 ) -> Result<Population, String> {
     read_nonmem_csv_mapped(path, covariate_columns, iov_column, &[])
 }
+
+/// The record columns (matched case-insensitively): read into dose and observation
+/// records, never into the covariate map, unless the model references one (#1936).
+/// `[derived]` names one of them when refusing a read of it (#3445).
+pub(crate) const RECORD_COLUMNS: &[&str] = &[
+    "id", "time", "dv", "evid", "amt", "cmt", "rate", "mdv", "ii", "ss", "cens", "addl", "tentry",
+    "fremtype", "l2",
+];
 
 /// Like [`read_nonmem_csv`] (model-blind: no endpoint routing, see there) but with
 /// a `[data]` canonical-role → header remapping (#730). `column_map` entries are `(canonical_role, actual_header)`;
@@ -285,18 +355,6 @@ fn union_exact(mut union: Vec<String>, extra: &[String]) -> Vec<String> {
     union
 }
 
-/// Add every covariate column a `[data_selection]` filter references to `cols`
-/// (case-insensitive dedup), so a filter on an unread column still fires.
-fn augment_with_filter(cols: &mut Vec<String>, filter: Option<&SelectionFilter>) {
-    if let Some(f) = filter {
-        for c in f.referenced_covariate_columns() {
-            if !cols.iter().any(|n| n.eq_ignore_ascii_case(&c)) {
-                cols.push(c);
-            }
-        }
-    }
-}
-
 /// Like [`read_nonmem_csv_with_covariates`] but with a `[data]` column
 /// remapping (#730). See [`read_nonmem_csv_mapped`].
 pub(crate) fn read_nonmem_csv_with_covariates_mapped(
@@ -334,8 +392,8 @@ pub(crate) fn read_nonmem_csv_filtered_mapped(
     path: &Path, covariate_columns: Option<&[&str]>, iov_column: Option<&str>,
     filter: &SelectionFilter, column_map: &[(String, String)],
 ) -> Result<Population, String> {
-    // `read_nonmem_csv_routed` adds filter-referenced columns to an explicit list
-    // (auto-detect already reads every non-standard column).
+    // `read_nonmem_csv_impl` adds the headers filter columns resolve to to an
+    // explicit list (auto-detect already reads every non-standard column).
     read_nonmem_csv_routed(
         path,
         covariate_columns,
@@ -415,6 +473,9 @@ pub(crate) struct ObsRouting {
     /// CMTs whose integer-DV rows become `ObsRecord::DiscreteState`
     /// (binary / ordinal / Markov state index).
     pub discrete: HashSet<usize>,
+    /// The CMTs of `discrete` that are Markov (DTMM / CTMM) endpoints, whose likelihood
+    /// scores transitions, so a chain needs two records to score anything (#3207).
+    pub markov: HashSet<usize>,
     /// CMTs whose non-negative-integer-DV rows become `ObsRecord::Count`
     /// (Poisson / negative-binomial).
     pub count: HashSet<usize>,
@@ -441,12 +502,9 @@ pub(crate) struct CovariateReads {
     /// Matched exactly: a model covariate is case-sensitive, so reading `WT` says
     /// nothing about an unread `wt` column beside it.
     pub exact: HashSet<String>,
-    /// Matched ignoring ASCII case: the `[output]` echo, which looks a name up
-    /// case-insensitively.
-    pub any_case: HashSet<String>,
-    /// `[derived]` reads, matched as its variable map resolves them: a column `K`
-    /// is read by `K`, its all-uppercase or its all-lowercase spelling, nothing
-    /// else (`derived_read_resolves`).
+    /// `[derived]` reads and the `[output]` echo, matched as both resolve a name: a
+    /// column `K` is read by `K`, its all-uppercase or its all-lowercase spelling,
+    /// nothing else (`column_read_resolves`; the echo since #3476).
     pub derived: HashSet<String>,
 }
 
@@ -454,11 +512,7 @@ impl CovariateReads {
     /// Whether a consumer reads the dataset column `name`.
     fn reads(&self, name: &str) -> bool {
         self.exact.contains(name)
-            || self.any_case.iter().any(|c| c.eq_ignore_ascii_case(name))
-            || self
-                .derived
-                .iter()
-                .any(|r| crate::parser::model_parser::derived_read_resolves(name, r))
+            || self.derived.iter().any(|r| crate::columns::column_read_resolves(name, r))
     }
 }
 
@@ -473,6 +527,13 @@ impl ObsRouting {
     /// endpoints (#2877).
     pub(crate) fn with_count(mut self, count: HashSet<usize>) -> Self {
         self.count = count;
+        self
+    }
+
+    /// Mark `markov` CMTs (a subset of `discrete`) as Markov endpoints (builder form;
+    /// see [`ObsRouting::markov`]).
+    pub(crate) fn with_markov(mut self, markov: HashSet<usize>) -> Self {
+        self.markov = markov;
         self
     }
 
@@ -499,7 +560,8 @@ impl ObsRouting {
     }
 
     /// Whether `W_COVARIATE_MISSING` may be raised for column `name`; `filter`'s
-    /// numeric comparisons count as readers (case-insensitive).
+    /// numeric comparisons count as readers, of the header each resolved to (exact,
+    /// #3493).
     fn warns_missing_covariate(&self, name: &str, filter: Option<&SelectionFilter>) -> bool {
         self.warn_missing_covariates.as_ref().map_or(true, |reads| {
             reads.reads(name) || filter.is_some_and(|f| f.reads_column_numerically(name))
@@ -696,20 +758,15 @@ pub(crate) fn read_nonmem_csv_routed_from(
     routing: &ObsRouting, column_map: &[(String, String)],
 ) -> Result<(Population, Option<CovariateTable>), String> {
     // Declared covariates first (table column order); else the explicit list or
-    // `None` for auto-detect. Filter-referenced columns are always added.
+    // `None` for auto-detect. `read_nonmem_csv_impl` adds the filter's columns once
+    // it has resolved them against the headers (#3493).
     let cols: Option<Vec<String>> = match decls {
-        Some(d) => {
-            let mut union = declared_union(d, extra_columns);
-            augment_with_filter(&mut union, filter);
-            Some(union)
-        }
+        Some(d) => Some(declared_union(d, extra_columns)),
         // An explicit list is read as list ∪ extras (#1936): a model-aware caller's
         // extras are columns the model reads, which a narrower list must not drop.
         None => covariate_columns.map(|cols| {
             let base: Vec<String> = cols.iter().map(|s| s.to_string()).collect();
-            let mut v = union_exact(base, extra_columns);
-            augment_with_filter(&mut v, filter);
-            v
+            union_exact(base, extra_columns)
         }),
     };
     let cols_ref: Option<Vec<&str>> = cols.as_ref().map(|v| v.iter().map(|s| s.as_str()).collect());
@@ -717,7 +774,6 @@ pub(crate) fn read_nonmem_csv_routed_from(
         // The declared branch ignores the caller's list, so it exempts nothing there.
         covariate_columns.filter(|_| decls.is_none()),
         extra_columns,
-        filter,
     );
     read_nonmem_csv_impl(
         input,
@@ -733,23 +789,18 @@ pub(crate) fn read_nonmem_csv_routed_from(
 }
 
 /// The model extras that must bind a header by exact case (#1946): `extra_columns`
-/// entries neither named in the caller's list nor referenced by a filter. A
-/// column the model references binds only the header it spells exactly, so a
-/// case-differing reference stays unread (`check_covariates` reports it). Inert
+/// entries not named in the caller's list. A column the model references binds
+/// only the header it spells exactly, so a case-differing reference stays unread
+/// (`check_covariates` reports it). A filter's columns join the read set as the
+/// headers they resolve to (`SelectionFilter::resolve`, #3493), so they need no
+/// exemption here. Inert
 /// on the auto-detect path. On the `[covariates]` path the extras are the
 /// referenced-but-*undeclared* columns, so no declared name is among them, and the
 /// caller passes `None` for `covariate_columns` (declarations take precedence).
-fn exact_case_extras(
-    covariate_columns: Option<&[&str]>, extra_columns: &[String], filter: Option<&SelectionFilter>,
-) -> Vec<String> {
-    let filter_cols = filter.map(|f| f.referenced_covariate_columns()).unwrap_or_default();
+fn exact_case_extras(covariate_columns: Option<&[&str]>, extra_columns: &[String]) -> Vec<String> {
     extra_columns
         .iter()
-        .filter(|e| {
-            let listed = covariate_columns.is_some_and(|l| l.iter().any(|c| c == *e));
-            let filtered = filter_cols.iter().any(|c| c.eq_ignore_ascii_case(e));
-            !listed && !filtered
-        })
+        .filter(|e| !covariate_columns.is_some_and(|l| l.iter().any(|c| c == *e)))
         .cloned()
         .collect()
 }
@@ -761,6 +812,19 @@ fn exact_case_extras(
 /// `auto_extras`: on auto-detect, columns the model reads that detection would
 /// skip (role / `iov_column`, #1936), matched exactly. `exact_extras`: listed
 /// names that must match a header by exact case (see [`exact_case_extras`]).
+/// Whether the likelihood scores any of `subject`'s rows: a Gaussian observation, a
+/// non-Markov endpoint record, or a Markov chain (CMT in `markov`) of two records or more.
+/// A chain scores transitions, so one record scores nothing (`markov/dtmm.rs`,
+/// `markov/endpoint.rs`), unlike `Subject::n_scored_rows`, which counts it (#3207).
+fn scores_a_row(subject: &Subject, markov: &HashSet<usize>) -> bool {
+    let on =
+        |r: &ObsRecord, c: usize| matches!(r, ObsRecord::DiscreteState { cmt, .. } if *cmt == c);
+    let records = &subject.obs_records;
+    !subject.observations.is_empty()
+        || records.iter().any(|r| !markov.iter().any(|&c| on(r, c)))
+        || markov.iter().any(|&c| records.iter().filter(|r| on(r, c)).count() >= 2)
+}
+
 /// `routing`: per-CMT endpoint routing, validated for disjointness up front.
 fn read_nonmem_csv_impl(
     input: CsvInput<'_>, covariate_columns: Option<&[&str]>, auto_extras: &[String],
@@ -838,6 +902,10 @@ fn read_nonmem_csv_impl(
         }
     }
 
+    // Every filter column read as the header it resolves to (#3493), from here on.
+    let resolved_filter = filter.map(|f| f.resolve(&headers)).transpose()?;
+    let filter = resolved_filter.as_ref();
+
     let col_idx_ci =
         |name: &str| -> Option<usize> { headers.iter().position(|h| h.eq_ignore_ascii_case(name)) };
     let col_idx_cs = |name: &str| -> Option<usize> { headers.iter().position(|h| h == name) };
@@ -870,12 +938,8 @@ fn read_nonmem_csv_impl(
         return Err(format!("iov_column '{}' not found in dataset headers", iov_column.unwrap()));
     }
 
-    const STANDARD_COLS: &[&str] = &[
-        "id", "time", "dv", "evid", "amt", "cmt", "rate", "mdv", "ii", "ss", "cens", "addl",
-        "tentry", "fremtype", "l2",
-    ];
     let is_standard = |h: &str| {
-        STANDARD_COLS.iter().any(|s| h.eq_ignore_ascii_case(s))
+        RECORD_COLUMNS.iter().any(|s| h.eq_ignore_ascii_case(s))
             || iov_column.map_or(false, |iov| h.eq_ignore_ascii_case(iov))
     };
 
@@ -890,30 +954,43 @@ fn read_nonmem_csv_impl(
             .cloned()
             .collect(),
     };
-    let cov_indices: Vec<(String, usize)> = cov_names
+    let mut cov_indices: Vec<(String, usize)> = cov_names
         .iter()
         .filter_map(|name| {
-            // Exact header match, else case-insensitive (filter names are
-            // lowercased) — except model extras the caller did not name (#1946).
-            // Store the actual header name.
+            // Exact header match, else case-insensitive — except model extras the
+            // caller did not name (#1946). Store the actual header name.
             let exact_only = exact_extras.iter().any(|e| e == name);
             col_idx_cs(name)
                 .or_else(|| (!exact_only).then(|| col_idx_ci(name)).flatten())
                 .map(|idx| (headers[idx].clone(), idx))
         })
         .collect();
+    // A listed read set also reads every header a filter column resolved to, so a
+    // filter on an undeclared column still fires. Deduplicated by header index: a
+    // declared `WT` bound to header `wt` is not read twice. (Auto-detect already
+    // reads every non-record header.)
+    if let (Some(_), Some(f)) = (covariate_columns, filter) {
+        for c in f.referenced_covariate_columns() {
+            if let Some(idx) = col_idx_cs(&c) {
+                if !cov_indices.iter().any(|(_, i)| *i == idx) {
+                    cov_indices.push((c, idx));
+                }
+            }
+        }
+    }
 
     // A filter on a covariate column absent from the data can never fire (often a
-    // typo, e.g. `ignore = Coment`); collect those names and warn once below.
-    // ID is never a covariate.
-    let filter_absent_cols: Vec<String> = filter
-        .map(|f| {
-            f.referenced_covariate_columns()
-                .into_iter()
-                .filter(|c| c != "id" && col_idx_cs(c).is_none() && col_idx_ci(c).is_none())
-                .collect()
-        })
-        .unwrap_or_default();
+    // typo, e.g. `ignore = Coment`); collect those names and warn once below, per key:
+    // a clause that never fires excludes nothing under `ignore` and every record under
+    // `accept` (#1492).
+    // A resolved column is a header, so a read still not spelt as one matched none.
+    let absent_in = |clauses: &[FilterClause]| -> Vec<String> {
+        let mut cols = covariate_columns_of(clauses.iter());
+        cols.retain(|c| col_idx_cs(c).is_none());
+        cols
+    };
+    let (absent_ignore, absent_accept) =
+        filter.map_or_else(Default::default, |f| (absent_in(&f.ignore), absent_in(&f.accept)));
 
     // Optional covariate table over the *declared* covariates. Every declared
     // column must exist — otherwise it would silently vanish and evaluate to
@@ -986,7 +1063,8 @@ fn read_nonmem_csv_impl(
                     }
                 }
             }
-            table_rows.push(CovariateRow { id: id.clone(), time, evid, values });
+            // `used` is cleared below for records the selection filter removes.
+            table_rows.push(CovariateRow { id: id.clone(), time, evid, values, used: true });
         }
 
         if id != current_id {
@@ -1006,12 +1084,24 @@ fn read_nonmem_csv_impl(
     let mut total_amt_ignored: usize = 0;
     let mut subjects_with_amt_ignored: usize = 0;
     let mut population_warnings: Vec<String> = Vec::new();
-    if !filter_absent_cols.is_empty() {
+    let mut absent = absent_ignore.clone();
+    absent.extend(absent_accept.iter().filter(|c| !absent_ignore.contains(c)).cloned());
+    if !absent.is_empty() {
+        let mut effects = String::new();
+        for (cols, key, what) in
+            [(&absent_ignore, "ignore", "nothing"), (&absent_accept, "accept", "every record")]
+        {
+            if !cols.is_empty() {
+                let cols = cols.join(", ");
+                effects += &format!(
+                    " The `{key}` conditions on {cols} never match, so they exclude {what}."
+                );
+            }
+        }
         population_warnings.push(format!(
             "W_FILTER_COLUMN_ABSENT: data-selection filter references column(s) not found in the \
-             data: {}. These conditions never match, so no rows are excluded for them — check for \
-             a typo in the column name. Available columns: {}.",
-            filter_absent_cols.join(", "),
+             data: {}.{effects} Check for a typo in the column name. Available columns: {}.",
+            absent.join(", "),
             headers.join(", ")
         ));
     }
@@ -1021,7 +1111,12 @@ fn read_nonmem_csv_impl(
     // the loop rather than pushed into the summary's `Vec` per subject.
     let mut excl_obs_cmts_all: std::collections::BTreeSet<usize> =
         std::collections::BTreeSet::new();
+    // Position in `table_rows` of each subject's first record: `rows_by_id` groups
+    // consecutive records in file order, the order the table was built in.
+    let mut table_offset: usize = 0;
     for (id, rows) in &rows_by_id {
+        let first_row = table_offset;
+        table_offset += rows.len();
         let (
             subject,
             occ_failures,
@@ -1082,7 +1177,8 @@ fn read_nonmem_csv_impl(
         // `population_warnings` (not printed) per the warning convention —
         // they surface via `FitResult.warnings`.
         let has_doses = !subject.doses.is_empty();
-        // Scored rows: Gaussian observations and endpoint records (binary, TTE, count, state).
+        // Rows: Gaussian observations and endpoint records (binary, TTE, count, state). Whether
+        // any of them is scored (a lone Markov record is not) is `scores_a_row`'s question.
         let has_obs = subject.n_scored_rows() > 0;
         let excluded_doses = subj_excl.n_dose_excluded > 0;
         let excluded_obs = subj_excl.n_obs_excluded > 0;
@@ -1093,7 +1189,7 @@ fn read_nonmem_csv_impl(
                  observations remain — predictions will be undefined."
             ));
         }
-        if excluded_obs && !has_obs && has_doses {
+        if excluded_obs && !scores_a_row(&subject, &routing.markov) && has_doses {
             population_warnings.push(format!(
                 "subject {id}: all observation records were excluded by [data_selection] but \
                  dose records remain — subject contributes nothing to the likelihood."
@@ -1106,7 +1202,16 @@ fn read_nonmem_csv_impl(
         // reasons (only EVID=2/3) are kept as before.
         let had_exclusions =
             subj_excl.n_obs_excluded + subj_excl.n_dose_excluded + subj_excl.n_other_excluded > 0;
-        if had_exclusions && subject.doses.is_empty() && !has_obs {
+        let subject_dropped = had_exclusions && subject.doses.is_empty() && !has_obs;
+        if build_table {
+            let table = &mut table_rows[first_row..table_offset];
+            if subject_dropped {
+                table.iter_mut().for_each(|r| r.used = false);
+            } else {
+                subj_excl.rows.iter().for_each(|&i| table[i].used = false);
+            }
+        }
+        if subject_dropped {
             // Subject entirely excluded by the filter — do not add to the list.
             excl_summary.excluded_subject_ids.push(id.clone());
             continue;
@@ -2212,6 +2317,7 @@ fn parse_subject(
     let mut excl_n_dose: usize = 0;
     let mut excl_n_other: usize = 0;
     let mut excl_fired: Vec<String> = Vec::new();
+    let mut excl_rows: Vec<usize> = Vec::new();
     let mut parse_warnings: Vec<String> = Vec::new();
     let mut addl_missing_ii_warned = false;
     // One `W_CENS_UNEXPECTED` per subject for each sign, since the two signs are
@@ -2340,15 +2446,20 @@ fn parse_subject(
     // Compartment on/off rows (#2732), in file order.
     let mut cmt_toggles: Vec<crate::types::CmtToggle> = Vec::new();
 
-    // Reset-delimited occasion segmentation. An EVID=3/4 reset whose TIME restarts
-    // at/below the running timeline begins a fresh occasion; sorting by absolute
-    // time would interleave such occasions and double the dose. Each restarting
-    // segment is shifted past the previous one onto one monotonic timeline. The
-    // reset zeros every compartment, so predictions equal integrating each occasion
-    // separately while keeping one set of random effects (NONMEM's EVID=4).
-    // `time_offset` is the running shift; `max_eff_time` the latest shifted time.
+    // Reset-delimited occasion segmentation. An EVID=3/4 reset whose TIME is at or
+    // before the latest earlier record (a restarting clock, or a tie with a record)
+    // begins a fresh occasion; sorting by absolute time would interleave such
+    // occasions and double the dose. Each such segment is shifted past the previous
+    // one, its running infusions and `ADDL` doses included, onto one monotonic
+    // timeline. A reset inside a running infusion or `ADDL` train, after every earlier
+    // record, stays at its written time, as in NONMEM (#1609). The reset zeros every
+    // compartment, so predictions equal integrating each occasion separately while
+    // keeping one set of random effects (NONMEM's EVID=4). `time_offset` is the
+    // running shift; `max_eff_time` the latest shifted time, dose ends included.
     let mut time_offset = 0.0f64;
     let mut max_eff_time = f64::NEG_INFINITY;
+    // The latest shifted *record* time (no dose ends): whether a reset moves (#1609).
+    let mut max_rec_time = f64::NEG_INFINITY;
     // `(engine time, TIME as written)` of every dose and reset row once `time_offset`
     // is non-zero: `Subject::reset_period_times` (#1969).
     let mut reset_period_times: Vec<(f64, f64)> = Vec::new();
@@ -2439,14 +2550,14 @@ fn parse_subject(
                 .and_then(|s| parse_unsigned_cell::<usize>(s))
                 .is_some_and(|ss| ss > 0);
             let cens_for_ctx = resolve_row_cens(row, cens_col).selection_flag();
-            // Raw covariate cells, keyed lowercased, for string filters on label
-            // columns (NONMEM `IGNORE(C.EQ.C)`). Only built when a string filter is
-            // active.
+            // Raw covariate cells, keyed by header like the numeric map (#3493), for
+            // string filters on label columns (NONMEM `IGNORE(C.EQ.C)`). Only built
+            // when a string filter is active.
             let str_covariates: HashMap<String, String> = if needs_str_cov {
                 cov_indices
                     .iter()
                     .filter_map(|(name, idx)| {
-                        row.get(*idx).map(|cell| (name.to_lowercase(), cell.trim().to_string()))
+                        row.get(*idx).map(|cell| (name.clone(), cell.trim().to_string()))
                     })
                     .collect()
             } else {
@@ -2529,6 +2640,7 @@ fn parse_subject(
                 } else {
                     excl_n_other += 1;
                 }
+                excl_rows.push(row_seq);
                 continue; // skip this row
             }
         }
@@ -2574,13 +2686,35 @@ fn parse_subject(
         // uses the shifted monotonic `time`.
         let raw_time = time;
 
-        // Occasion segmentation (see `time_offset`): a reset at or before the
-        // running timeline starts a new segment shifted past the latest event.
-        if (evid == 3 || evid == 4) && time + time_offset <= max_eff_time {
+        // Occasion segmentation (see `time_offset`): a reset at or before the latest
+        // earlier record starts a new segment, shifted past the latest event.
+        if (evid == 3 || evid == 4) && time + time_offset <= max_rec_time {
             time_offset = max_eff_time + RESET_SEGMENT_GAP - time;
         }
         let time = time + time_offset;
         if time > max_eff_time {
+            max_eff_time = time;
+        }
+        if time > max_rec_time {
+            max_rec_time = time;
+        }
+        // A reset cancels the `ADDL` doses still due at or after it, as NONMEM does (#1609);
+        // the engines already cut a running infusion at it (`evid_reset_live`). Every
+        // earlier record lies before an unmoved reset, and everything lies before a moved
+        // one, so only implied doses can be dropped here. With them goes their train's end,
+        // which would otherwise inflate a later restart's offset.
+        if evid == 3 || evid == 4 {
+            let keep: Vec<bool> = doses.iter().map(|d: &DoseEvent| d.time < time).collect();
+            retain_by(&mut doses, &keep);
+            retain_by(&mut dose_rec, &keep);
+            retain_by(&mut dose_implied, &keep);
+            if occ_col.is_some() {
+                retain_by(&mut dose_occasions, &keep);
+            }
+            if any_tv {
+                retain_by(&mut dose_covariates, &keep);
+            }
+            reset_period_times.retain(|&(t, _)| t < time);
             max_eff_time = time;
         }
 
@@ -2701,7 +2835,8 @@ fn parse_subject(
             }
             // Advance the occasion watermark past this dose's *end* (start +
             // duration), so the next restarting occasion does not land inside its
-            // dosing window. Uses unlagged times: ALAG is unknown at parse time.
+            // dosing window. It sets how far a moved reset shifts, not whether it moves
+            // (`max_rec_time`, #1609). Uses unlagged times: ALAG is unknown at parse time.
             let dose_end = {
                 let d = doses.last().unwrap();
                 d.time + d.duration
@@ -2749,7 +2884,8 @@ fn parse_subject(
                         }
                         // Fold each expanded dose's end into the watermark so the next
                         // restarting occasion is shifted past the whole ADDL train
-                        // (#195): boluses aren't gated by reset_floor.
+                        // (#195): boluses aren't gated by reset_floor. A reset that does
+                        // not move drops the train's later doses instead (#1609).
                         let addl_end = {
                             let d = doses.last().unwrap();
                             d.time + d.duration
@@ -3392,6 +3528,7 @@ fn parse_subject(
             n_dose_excluded: excl_n_dose,
             n_other_excluded: excl_n_other,
             fired: excl_fired,
+            rows: excl_rows,
         },
         parse_warnings,
         amt_ignored_rows,

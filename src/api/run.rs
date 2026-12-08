@@ -312,7 +312,7 @@ pub fn run_model_with_overrides(
     eprintln!(
         "Data:  {} subjects, {} observations from {}",
         population.subjects.len(),
-        population.n_obs(),
+        population.n_scored_records(),
         data_path
     );
 
@@ -536,12 +536,14 @@ pub fn run_model_simulate_with_overrides(
     // the generator is a later slice. Return a clear Err here rather than fall through
     // to the "nothing to simulate" message (CTMM-only) or the all-zero Gaussian emitter
     // (with `times`); the library `simulate()` chokepoint panics on the same case.
+    // A DTMM (#3319) is simulated from data, never from a synthetic design: its chain
+    // starts at each subject's first observed state.
     #[cfg(feature = "markov")]
     if parsed.model.has_dtmm() {
-        return Err(crate::entry_refusals::ctmm_unsupported(
-            "[simulation]: a [markov_model] `type = dtmm` endpoint cannot be simulated yet — \
-             sampling a discrete-time state chain is a later slice. fit() supports DTMM; \
-             --simulate does not.",
+        return Err(crate::entry_refusals::dtmm_unsupported(
+            "[simulation]: a [markov_model] `type = dtmm` endpoint cannot be simulated from a \
+             synthetic design — its chain starts at each subject's first observed state, which \
+             a [simulation] block does not give. Simulate on a dataset (--data) instead.",
         ));
     }
     #[cfg(feature = "markov")]
@@ -955,15 +957,13 @@ pub fn run_model_simulate_with_overrides(
         }
     }
 
-    // `n_obs()` counts only Gaussian observations; add the simulated TTE event
-    // rows so a TTE-only `--simulate` run doesn't misleadingly report "0
-    // observations" (#522 review).
-    #[cfg(feature = "survival")]
-    let n_records =
-        population.n_obs() + population.subjects.iter().map(|s| s.obs_records.len()).sum::<usize>();
-    #[cfg(not(feature = "survival"))]
-    let n_records = population.n_obs();
-    eprintln!("Loaded {} subjects, {} observations", population.subjects.len(), n_records);
+    // Every record, not only the Gaussian ones, so a TTE-only `--simulate` run doesn't
+    // misleadingly report "0 observations" (#522 review, #3232).
+    eprintln!(
+        "Loaded {} subjects, {} observations",
+        population.subjects.len(),
+        population.n_scored_records()
+    );
 
     let init_params = build_init_params(&parsed);
     // Same `--threads` precedence as the data path (#1416).
@@ -1016,7 +1016,7 @@ pub fn run_model_simulate_with_overrides(
 pub(crate) fn read_model_source(
     model_path: &str,
 ) -> Result<crate::io::model_source::ModelSource, EngineError> {
-    crate::io::model_source::ModelSource::load(Path::new(model_path), None, "", "")
+    crate::io::model_source::ModelSource::load(Path::new(model_path), None, "")
         .map_err(crate::api::model_source_refusal)
 }
 

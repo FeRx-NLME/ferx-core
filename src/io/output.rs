@@ -257,10 +257,6 @@ pub struct EtaLinkedTheta {
     /// The θ's transform (`FitResult::theta_transform`); `None` when unknown.
     /// Decides whether a logit ETA's θ is already a probability.
     pub transform: Option<ThetaTransform>,
-    /// The θ's declared lower bound (`FitResult::theta_lower`, `-inf` when
-    /// unbounded); `None` when unknown. Decides whether an additive ETA's θ is a
-    /// positive quantity that a CV% applies to (#3236).
-    pub lower: Option<f64>,
 }
 
 /// The facts an `--- OMEGA Estimates ---` row reads, borrowed from a [`FitResult`]
@@ -334,7 +330,6 @@ fn eta_linked_theta(result: &FitResult, name: &str) -> Option<EtaLinkedTheta> {
         name: first.to_string(),
         value: *result.theta.get(k)?,
         transform: result.theta_transform.get(k).copied(),
-        lower: result.theta_lower.get(k).copied(),
     })
 }
 
@@ -347,8 +342,7 @@ pub struct OmegaRowsOptions {
     /// unknown type.
     pub type_tag: bool,
     /// Extend the note with the ETA's spread at its linked θ: additive
-    /// `CV% = SD/θ·100 at NAME = θ` when θ is a positive quantity (θ > 0 and,
-    /// when its lower bound is known, declared non-negative; #3236), logit
+    /// `+/-1 SD = [θ − SD, θ + SD] at NAME = θ` (#3250), logit
     /// `+/-1 SD = [lo, hi]` on the probability scale. Absent whenever the note is.
     pub typical_value_spread: bool,
     /// `  [initial specified as SD]` after the SE of an ETA whose initial value
@@ -376,32 +370,30 @@ fn eta_type_tag(t: Option<EtaParamType>) -> &'static str {
     }
 }
 
-/// Whether an additive ETA's CV% at its linked θ means anything: θ must be a
-/// positive quantity, so θ > 0 and, when the lower bound is known, declared
-/// non-negative by the optimizer's own rule (`theta_packs_log`). A θ the model
-/// lets go negative is a location (an intercept, an offset), whose CV% grows
-/// without limit as it nears 0 (#3236).
-fn additive_cv_applies(theta: &EtaLinkedTheta) -> bool {
-    theta.value > 0.0
-        && theta.lower.map_or(true, crate::estimation::parameterization::theta_packs_log)
-}
-
 /// The clause [`OmegaRowsOptions::typical_value_spread`] appends, or `None`:
-/// additive `, CV% = … at NAME = …` when [`additive_cv_applies`], logit
+/// additive `, +/-1 SD = [θ − SD, θ + SD] at NAME = θ`, logit
 /// `, +/-1 SD = [lo, hi]` around `logit(θ)` when θ is a probability, skipped when
 /// not finite.
+///
+/// The additive spread is a range, not `CV% = SD/θ·100`: that CV% grows without
+/// limit as θ nears 0 (a θ at a 0 lower bound, a location θ such as an intercept)
+/// and changes sign with θ, where the range stays finite and exact for every θ
+/// (#3236, #3250).
 fn typical_value_clause(
     t: Option<EtaParamType>, var: f64, theta: &EtaLinkedTheta,
 ) -> Option<String> {
     use crate::sens::num::PkNum;
     let sd = sd_from_var(var);
     match t {
-        Some(EtaParamType::Additive) if additive_cv_applies(theta) => Some(format!(
-            ", CV% = {} at {} = {:.4}",
-            console_cv_pct(sd / theta.value * 100.0),
-            theta.name,
-            theta.value
-        )),
+        Some(EtaParamType::Additive) => theta.value.is_finite().then(|| {
+            format!(
+                ", +/-1 SD = [{:.4}, {:.4}] at {} = {:.4}",
+                theta.value - sd,
+                theta.value + sd,
+                theta.name,
+                theta.value
+            )
+        }),
         Some(EtaParamType::Logit | EtaParamType::LogitProbability) => {
             let on_probability_scale = match theta.transform {
                 Some(tf) => tf == ThetaTransform::LogitProbability,
@@ -483,22 +475,26 @@ fn format_omega_rows_held(
     out
 }
 
-/// The CV% of a residual-error component with SD `sigma`, or `None` when it is in
-/// `DV` units (an additive σ on the natural scale, a `log_combined` ADD): the exact
-/// log-normal [`cv_pct`]`(σ²)` for an SD on the log scale under log-transform-both-
-/// sides (`log_scale`), `σ·100` for a natural-scale proportional σ (exact:
-/// `SD(Y)/F = σ`). The one rule for every σ CV%: console, mixture overrides, YAML,
-/// and a wrapper's rows through [`format_sigma_row`] (#3236).
-fn sigma_cv_pct(t: Option<SigmaType>, log_scale: bool, sigma: f64) -> Option<f64> {
-    if log_scale {
-        return Some(cv_pct(sigma * sigma));
+/// The CV% of the residual-error component of `row`, or `None` when it is in `DV`
+/// units (an additive σ on the natural scale, a `log_combined` ADD) or scaled per
+/// observation (`magnitude`: its SD is σ·m_i, so σ alone gives the CV only where
+/// m_i = 1, #3251): the exact log-normal [`cv_pct`]`(σ²)` for an SD on the log scale
+/// under log-transform-both-sides (`log_scale`), `σ·100` for a natural-scale
+/// proportional σ (exact: `SD(Y)/F = σ`). The one rule for every σ CV%: console,
+/// mixture overrides, YAML, and a wrapper's rows through [`format_sigma_row`] (#3236).
+fn sigma_cv_pct(row: &SigmaRow) -> Option<f64> {
+    if row.magnitude {
+        return None;
     }
-    (t == Some(SigmaType::Proportional)).then_some(sigma * 100.0)
+    if row.log_scale {
+        return Some(cv_pct(row.value * row.value));
+    }
+    (row.sigma_type == Some(SigmaType::Proportional)).then_some(row.value * 100.0)
 }
 
-/// Whether σ `i` of `result` is an SD on the log scale; `false` when unrecorded.
-fn sigma_log_scale_at(result: &FitResult, i: usize) -> bool {
-    result.sigma_log_scale.get(i).copied().unwrap_or(false)
+/// Entry `i` of a per-sigma flag of a [`FitResult`]; `false` when unrecorded.
+fn sigma_flag_at(flags: &[bool], i: usize) -> bool {
+    flags.get(i).copied().unwrap_or(false)
 }
 
 /// One `--- SIGMA ---` row as [`format_sigma_row`] prints it: a base σ, or a
@@ -516,6 +512,9 @@ pub struct SigmaRow<'a> {
     /// `FitResult::sigma_log_scale`: an SD on the log scale under
     /// log-transform-both-sides, whose CV% is `√(exp(σ²) − 1)·100`.
     pub log_scale: bool,
+    /// `FitResult::sigma_magnitude`: scaled per observation by a `weight =`, a
+    /// magnitude expression or a `power(...)` exponent, so no CV% (#3251).
+    pub magnitude: bool,
     /// Fixed by the model: the label gets ` [FIX]`, the SE prints `---`.
     pub fixed: bool,
     /// The SE; `None` (none computed, or held at a bound) prints `N/A`.
@@ -556,7 +555,8 @@ impl Default for SigmaRowsOptions {
 /// One SIGMA row, newline included: `  NAME = σ  (note)  SE = …`. The note joins,
 /// in this order, an additive σ's `SD = …` ([`SigmaRowsOptions::additive_sd`]),
 /// `var = …` ([`SigmaRowsOptions::variance`]) and the CV% where one applies (a
-/// proportional σ, or an SD on the log scale); it is left out when empty.
+/// proportional σ, or an SD on the log scale, neither scaled per observation); it
+/// is left out when empty.
 ///
 /// With every option on (name width 16, or 20 for an override) this is ferx-r's SIGMA
 /// row, byte for byte, for every realistic σ. Two edges differ: a CV% of 1e6 or more
@@ -576,7 +576,7 @@ pub fn format_sigma_row(row: &SigmaRow, opts: SigmaRowsOptions) -> String {
     if opts.variance {
         note.push(format!("var = {:.6}", row.value * row.value));
     }
-    if let Some(cv) = sigma_cv_pct(row.sigma_type, row.log_scale, row.value) {
+    if let Some(cv) = sigma_cv_pct(row) {
         note.push(format!("CV% = {}", console_cv_pct(cv)));
     }
     let note = if note.is_empty() { String::new() } else { format!("  ({})", note.join(", ")) };
@@ -597,7 +597,8 @@ fn sigma_row_at<'a>(result: &FitResult, i: usize, name: &'a str, value: f64) -> 
         name,
         value,
         sigma_type: result.sigma_types.get(i).copied(),
-        log_scale: sigma_log_scale_at(result, i),
+        log_scale: sigma_flag_at(&result.sigma_log_scale, i),
+        magnitude: sigma_flag_at(&result.sigma_magnitude, i),
         fixed: false,
         se: None,
         init_as_sd: result.sigma_init_as_sd.get(i).copied().unwrap_or(false),
@@ -2167,8 +2168,9 @@ fn sdtab_rows(
             times.push(subj.readout_time(j));
             dvs.push(subj.observations[j]);
             cens_col.push(sr.cens.get(j).copied().unwrap_or(0) as f64);
-            occ_col.push(subj.occasions.get(j).copied().unwrap_or(0) as f64);
-            cmt_col.push(subj.obs_cmts.get(j).copied().unwrap_or(1) as f64);
+            // An unlabelled observation reads κ = 0, not occasion 0's (#3271): missing.
+            occ_col.push(crate::pk::obs_row_occasion(subj, j).map_or(f64::NAN, f64::from));
+            cmt_col.push(subj.obs_cmt(j) as f64);
             preds.push(sr.pred[j]);
             ipreds.push(sr.ipred[j]);
             cwres_vec.push(sr.cwres[j]);
@@ -2537,23 +2539,25 @@ fn restored_sdtab_refusal(
     })
 }
 
-/// Write the covariate table (`[covariates]`) as CSV: `ID, TIME, EVID, <declared
-/// covariates...>`, one row per input record, `NaN` as empty cells, IDs escaped
-/// by the `csv` writer.
+/// Write the covariate table (`[covariates]`) as CSV: `ID, TIME, EVID, USED,
+/// <declared covariates...>`, one row per input record, `NaN` as empty cells, IDs
+/// escaped by the `csv` writer. `USED` is 1 for a record the fit used, 0 for one
+/// `[data_selection]` removed (#3369).
 pub fn write_covtab_csv(table: &crate::types::CovariateTable, path: &str) -> Result<(), String> {
     let mut wtr = csv::WriterBuilder::new()
         .from_path(path)
         .map_err(|e| format!("Failed to create {}: {}", path, e))?;
 
-    let mut header: Vec<String> = vec!["ID".into(), "TIME".into(), "EVID".into()];
+    let mut header: Vec<String> = vec!["ID".into(), "TIME".into(), "EVID".into(), "USED".into()];
     header.extend(table.names.iter().cloned());
     wtr.write_record(&header).map_err(|e| e.to_string())?;
 
     for row in &table.rows {
-        let mut rec: Vec<String> = Vec::with_capacity(3 + row.values.len());
+        let mut rec: Vec<String> = Vec::with_capacity(4 + row.values.len());
         rec.push(row.id.clone());
         rec.push(fmt_num(row.time));
         rec.push(row.evid.to_string());
+        rec.push(u8::from(row.used).to_string());
         rec.extend(row.values.iter().map(|&v| fmt_num(v)));
         wtr.write_record(&rec).map_err(|e| e.to_string())?;
     }
@@ -3044,6 +3048,10 @@ pub fn write_estimates_yaml(result: &FitResult, path: &str) -> Result<(), String
     // ran), so the sdtab NPDE/NPD columns can be regenerated exactly.
     if let Some(seed) = result.npde_seed {
         writeln!(f, "  npde_seed: {seed}").map_err(|e| e.to_string())?;
+    }
+    // …and its propensity-score match method, only when the reference was matched (#3388).
+    if let Some(m) = result.npde_match {
+        writeln!(f, "  npde_match: {}", m.label()).map_err(|e| e.to_string())?;
     }
 
     writeln!(f, "\nobjective_function:").map_err(|e| e.to_string())?;
@@ -3917,6 +3925,7 @@ mod tests {
             shrinkage_kappa: Vec::new(),
             shrinkage_kappa_by_occ: Vec::new(),
             ebe_kappas: Vec::new(),
+            ebe_kappa_occasions: Vec::new(),
             kappa_levels: Vec::new(),
             ebe_kappas_by_level: Vec::new(),
             saem_mu_ref_m_step_evals_saved: None,
@@ -3956,6 +3965,7 @@ mod tests {
             theta_transform: Vec::new(),
             theta_lower: Vec::new(),
             sigma_log_scale: Vec::new(),
+            sigma_magnitude: Vec::new(),
             sigma_types,
             cov_eigenvalues: None,
             cov_condition_number: None,
@@ -3990,6 +4000,7 @@ mod tests {
             scoring_settings: None,
             imp_seed: None,
             npde_seed: None,
+            npde_match: None,
             bloq_method: "drop".to_string(),
             outer_maxiter: 0,
             outer_gtol: 0.0,
@@ -5302,6 +5313,7 @@ mod tests {
             shrinkage_kappa: Vec::new(),
             shrinkage_kappa_by_occ: Vec::new(),
             ebe_kappas: Vec::new(),
+            ebe_kappa_occasions: Vec::new(),
             kappa_levels: Vec::new(),
             ebe_kappas_by_level: Vec::new(),
             saem_mu_ref_m_step_evals_saved: None,
@@ -5341,6 +5353,7 @@ mod tests {
             theta_transform: Vec::new(),
             theta_lower: Vec::new(),
             sigma_log_scale: Vec::new(),
+            sigma_magnitude: Vec::new(),
             sigma_types,
             cov_eigenvalues: None,
             cov_condition_number: None,
@@ -5375,6 +5388,7 @@ mod tests {
             scoring_settings: None,
             imp_seed: None,
             npde_seed: None,
+            npde_match: None,
             bloq_method: "drop".to_string(),
             outer_maxiter: 0,
             outer_gtol: 0.0,
@@ -5436,6 +5450,27 @@ mod tests {
             "expected original subject IDs, got {:?}",
             id_col
         );
+    }
+
+    /// An observation past the end of `occasions` reads κ = 0 (#3271), so its `OCC` is
+    /// missing, not occasion 0's label (#3279). The labelled rows keep theirs, 0 included.
+    #[test]
+    fn sdtab_occ_is_missing_for_an_unlabelled_observation() {
+        let result = minimal_sdtab_result(vec![sdtab_subject_result("1", 3)]);
+        let mut subject = sdtab_subject("1", 3, vec![1, 1, 1]);
+        subject.occasions = vec![0, 1];
+        let population = Population {
+            subjects: vec![subject],
+            covariate_names: vec![],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+        };
+        let cols = sdtab(&result, &population);
+        let occ = &cols.iter().find(|(name, _)| name == "OCC").expect("OCC column").1;
+        assert_eq!(occ[..2], [0.0, 1.0]);
+        assert!(occ[2].is_nan(), "OCC = {occ:?}");
     }
 
     // ── Step 2: sdtab CMT column appears only for multi-endpoint datasets ─────
@@ -6386,12 +6421,14 @@ mod tests {
                     time: 0.0,
                     evid: 1,
                     values: vec![70.0, 1.0],
+                    used: true,
                 },
                 CovariateRow {
                     id: "B".to_string(),
                     time: 1.5,
                     evid: 0,
                     values: vec![f64::NAN, 0.0], // missing WT → blank cell
+                    used: false,                 // removed by [data_selection]
                 },
             ],
         };
@@ -6402,15 +6439,15 @@ mod tests {
         let csv = std::fs::read_to_string(&path).expect("covtab read");
 
         let lines: Vec<&str> = csv.lines().collect();
-        assert_eq!(lines[0], "ID,TIME,EVID,WT,SEX");
+        assert_eq!(lines[0], "ID,TIME,EVID,USED,WT,SEX");
         // ID with a comma is quoted, not split across columns.
         assert!(
-            lines[1].starts_with("\"A,1\",0.000000,1,70.000000,1.000000"),
+            lines[1].starts_with("\"A,1\",0.000000,1,1,70.000000,1.000000"),
             "row 1 escaping wrong: {}",
             lines[1]
         );
         // Missing WT serializes to an empty cell.
-        assert_eq!(lines[2], "B,1.500000,0,,0.000000");
+        assert_eq!(lines[2], "B,1.500000,0,0,,0.000000");
     }
 
     // ── parameter_table: theta / omega / sigma rows ──────────────────────────
@@ -7503,6 +7540,24 @@ mod tests {
             !std::fs::read_to_string(&path).unwrap().contains("npde_seed"),
             "npde_seed line should be absent when NPDE did not run"
         );
+    }
+
+    /// #3388: the match method is recorded beside the seed, only when the reference was
+    /// matched, each method under its own spelling.
+    #[test]
+    fn write_yaml_emits_npde_match_only_when_matched() {
+        let mut r = make_sigma_only_result(ErrorModel::Proportional, vec![0.1]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fit.yaml");
+        for m in crate::MatchMethod::ALL {
+            r.npde_match = Some(m);
+            write_estimates_yaml(&r, path.to_str().unwrap()).expect("yaml write");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(&format!("  npde_match: {}\n", m.label())), "{m:?}");
+        }
+        r.npde_match = None;
+        write_estimates_yaml(&r, path.to_str().unwrap()).expect("yaml write");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("npde_match"));
     }
 
     /// A weighted kappa (#1031) prints the weight and, when the dataset gave
@@ -9106,12 +9161,7 @@ mod tests {
                 "eta_LP" => ("TH_LP", 0.7, ThetaTransform::LogitProbability),
                 _ => return None,
             };
-            Some(EtaLinkedTheta {
-                name: name.into(),
-                value,
-                transform: Some(transform),
-                lower: None,
-            })
+            Some(EtaLinkedTheta { name: name.into(), value, transform: Some(transform) })
         };
         let mut options = Vec::new();
         for type_tag in [false, true] {
@@ -9195,7 +9245,7 @@ mod tests {
             "  eta_LN               [log-normal] = 0.200000  (CV% = 47.1)  SE = 0.001000  \
              [initial specified as SD]\n  \
              eta_ADD              [additive]   = 156.036966  \
-             (SD = 12.4915, CV% = 20.0 at TVV = 62.5000)  SE = 0.007000\n  \
+             (SD = 12.4915, +/-1 SD = [50.0085, 74.9915] at TVV = 62.5000)  SE = 0.007000\n  \
              eta_LGT              [logit]      = 0.500000  \
              (SD = 0.7071, logit scale, +/-1 SD = [0.424, 0.752])  SE = 0.012000\n  \
              eta_LP               [logit]      = 0.300000  \
@@ -9227,7 +9277,10 @@ mod tests {
         assert_eq!(
             only(OmegaRowsOptions { typical_value_spread: true, ..Default::default() }),
             default
-                .replace("(SD = 12.4915)", "(SD = 12.4915, CV% = 20.0 at TVV = 62.5000)")
+                .replace(
+                    "(SD = 12.4915)",
+                    "(SD = 12.4915, +/-1 SD = [50.0085, 74.9915] at TVV = 62.5000)"
+                )
                 .replace(
                     "(SD = 0.7071, logit scale)",
                     "(SD = 0.7071, logit scale, +/-1 SD = [0.424, 0.752])"
@@ -9249,11 +9302,10 @@ mod tests {
     }
 
     /// #1884 extras: the spread clause's edge cases on `typical_value_clause`
-    /// directly, and `eta_linked_theta`'s by-name rule. Additive (#3236): a CV%
-    /// only for a θ > 0 declared non-negative (lower bound ≥ 0, the packing
-    /// rule); a lower bound below 0, `-inf` or `NaN` (JSON's `-inf`) is a
-    /// location and gets none, whatever θ's sign; an unknown bound falls back to
-    /// θ > 0. Logit: the lower bound plays no part; the θ's transform decides
+    /// directly, and `eta_linked_theta`'s by-name rule. Additive (#3250): the
+    /// `+/-1 SD = [θ − SD, θ + SD]` range for every finite θ — positive, at 0,
+    /// tiny, negative — where the old `CV% = SD/θ·100` grew without limit as θ
+    /// neared 0; a non-finite θ adds nothing. Logit: the θ's transform decides
     /// the scale and wins over the ETA's type; an unknown transform falls back
     /// to the ETA's type, both ways (the pair straddles that gate); a
     /// probability-scale θ outside (0, 1) adds nothing. Log-normal and custom
@@ -9261,38 +9313,30 @@ mod tests {
     #[test]
     fn omega_rows_typical_value_clause_edges() {
         use EtaParamType::*;
-        let th =
-            |value, transform| EtaLinkedTheta { name: "TH".into(), value, transform, lower: None };
+        let th = |value, transform| EtaLinkedTheta { name: "TH".into(), value, transform };
         let id = Some(ThetaTransform::Identity);
-        let add = |lower: Option<f64>, value: f64| {
-            let theta = EtaLinkedTheta { lower, ..th(value, id) };
-            typical_value_clause(Some(Additive), 0.25, &theta)
-        };
-        // Rows a–k of the #3236 plan; SD = 0.5, so CV% = 50/θ.
-        let cv = [
-            ("a", Some(0.01), 5.0, ", CV% = 10.0 at TH = 5.0000"),
-            ("b", Some(0.0), 3.0, ", CV% = 16.7 at TH = 3.0000"),
-            ("i", None, 0.7, ", CV% = 71.4 at TH = 0.7000"),
-            // A tiny θ with no known bound: the console's scientific spelling, not
-            // 36 digits (#3246 review round 1, finding 4).
-            ("m", None, 1e-12, ", CV% = 5.00e13 at TH = 0.0000"),
+        let add = |value: f64| typical_value_clause(Some(Additive), 0.25, &th(value, id));
+        // SD = 0.5, so the range is [θ − 0.5, θ + 0.5].
+        let range = [
+            (5.0, ", +/-1 SD = [4.5000, 5.5000] at TH = 5.0000"),
+            (0.7, ", +/-1 SD = [0.2000, 1.2000] at TH = 0.7000"),
+            (-4.13, ", +/-1 SD = [-4.6300, -3.6300] at TH = -4.1300"),
+            // θ at a 0 lower bound, and a tiny θ with no known bound: the CV% was
+            // unbounded (5.00e13 at 1e-12); the range is not.
+            (0.0, ", +/-1 SD = [-0.5000, 0.5000] at TH = 0.0000"),
+            (1e-12, ", +/-1 SD = [-0.5000, 0.5000] at TH = 0.0000"),
         ];
-        for (row, lower, value, want) in cv {
-            assert_eq!(add(lower, value).as_deref(), Some(want), "row {row}");
+        for (value, want) in range {
+            assert_eq!(add(value).as_deref(), Some(want), "θ = {value}");
         }
-        let none = [
-            ("c", Some(-50.0), -4.13),
-            ("d", Some(-50.0), 0.5),
-            ("e", Some(-50.0), 28.6),
-            ("f", Some(f64::NEG_INFINITY), 3.0),
-            ("g", Some(f64::NAN), 3.0),
-            ("h", Some(0.0), 0.0),
-            ("j", None, -2.0),
-            ("k", None, 0.0),
-        ];
-        for (row, lower, value) in none {
-            assert_eq!(add(lower, value), None, "row {row}");
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(add(value), None, "θ = {value}");
         }
+        // A zero variance: a zero-width range, not a sentinel.
+        assert_eq!(
+            typical_value_clause(Some(Additive), 0.0, &th(2.0, id)).as_deref(),
+            Some(", +/-1 SD = [2.0000, 2.0000] at TH = 2.0000")
+        );
         let as_logit = Some(", +/-1 SD = [0.538, 0.777]");
         let as_prob = Some(", +/-1 SD = [0.574, 0.801]");
         for (t, tf, want) in [
@@ -9305,13 +9349,6 @@ mod tests {
                 typical_value_clause(Some(t), 0.3, &th(0.7, tf)).as_deref(),
                 want,
                 "{t:?} {tf:?}"
-            );
-            // Row l: a location-like lower bound does not reach the logit arm.
-            let bounded = EtaLinkedTheta { lower: Some(-50.0), ..th(0.7, tf) };
-            assert_eq!(
-                typical_value_clause(Some(t), 0.3, &bounded).as_deref(),
-                want,
-                "row l {t:?} {tf:?}"
             );
         }
         assert_eq!(
@@ -9336,13 +9373,8 @@ mod tests {
                 name: "TH_LP".into(),
                 value: 0.7,
                 transform: Some(ThetaTransform::LogitProbability),
-                lower: None,
             })
         );
-        // The lower bound is read at the θ's own index (#3236); `-inf` survives.
-        r.theta_lower = vec![0.01, 0.1, f64::NEG_INFINITY, -50.0];
-        assert_eq!(eta_linked_theta(&r, "eta_LP").and_then(|t| t.lower), Some(-50.0));
-        assert_eq!(eta_linked_theta(&r, "eta_LGT").and_then(|t| t.lower), Some(f64::NEG_INFINITY));
         let info = |n: &str, th: &str| EtaParamInfo {
             eta_name: n.into(),
             param_type: Additive,
@@ -9433,6 +9465,7 @@ mod tests {
             value,
             sigma_type,
             log_scale: false,
+            magnitude: false,
             fixed,
             se,
             init_as_sd,

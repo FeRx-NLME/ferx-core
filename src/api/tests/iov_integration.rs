@@ -2083,6 +2083,7 @@ fn iov_with_compartments_derived_emits_unsupported_warning() {
             eval: Box::new(|ctx| ctx.compartments.first().copied().unwrap_or(f64::NAN)),
         },
         uses_compartments: true,
+        dense_prediction: false,
     });
     let pop = make_iov_population();
     let opts = fast_opts(EstimationMethod::Foce, Optimizer::Bobyqa, false);
@@ -2147,6 +2148,7 @@ fn analytical_oral_depot_infusion_with_compartments_derived_emits_warning() {
             eval: Box::new(|ctx| ctx.compartments.first().copied().unwrap_or(f64::NAN)),
         },
         uses_compartments: true,
+        dense_prediction: false,
     });
 
     // One subject with an explicit zero-order infusion into the depot (cmt 1):
@@ -2480,7 +2482,7 @@ fn test_npde_derives_occasions_from_the_iov_occasion_rule() {
     let (nsim, seed) = (50, Some(1980));
 
     let (column, w_column) =
-        compute_npde_npd_diag(&model, &labelled, params, nsim, seed, None).expect("npde");
+        compute_npde_npd_diag(&model, &labelled, params, nsim, seed, None, None).expect("npde");
     let (rule, w_rule) = compute_npde_npd_diag(
         &model,
         &unlabelled,
@@ -2488,10 +2490,11 @@ fn test_npde_derives_occasions_from_the_iov_occasion_rule() {
         nsim,
         seed,
         Some(&IovOccasionRule::PerDose),
+        None,
     )
     .expect("npde");
     let (bare, w_bare) =
-        compute_npde_npd_diag(&model, &unlabelled, params, nsim, seed, None).expect("npde");
+        compute_npde_npd_diag(&model, &unlabelled, params, nsim, seed, None, None).expect("npde");
 
     assert!(column.iter().all(|s| s.npd.iter().all(|v| v.is_finite())));
     assert_eq!(
@@ -2525,6 +2528,7 @@ fn test_npde_derives_occasions_from_the_iov_occasion_rule() {
         nsim,
         seed,
         Some(&IovOccasionRule::Column),
+        None,
     )
     .expect("npde");
     assert_eq!(npde_bits(&col_rule), npde_bits(&column));
@@ -2552,6 +2556,7 @@ fn test_npde_post_hoc_matches_the_fit_under_a_derived_rule() {
         opts.npde_nsim,
         opts.npde_seed,
         res.iov_occasion.as_ref(),
+        None,
     )
     .expect("npde");
     let at_fit: Vec<(Vec<u64>, Vec<u64>)> = res

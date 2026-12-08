@@ -23,6 +23,7 @@
 //! Tier 1. `fit()` is called, but only on inputs it refuses before its first iteration.
 
 use super::*;
+use crate::diagnostics::EngineError;
 use crate::parser::model_parser::{parse_full_model, parse_model_string};
 use crate::types::{DoseEvent, FitOptions, Population, RateMode, Subject};
 use std::collections::HashMap;
@@ -81,8 +82,19 @@ fn unroutable() -> (CompiledModel, Population) {
 /// What `fit()` says about this input — the reference every other entry point is held to.
 fn fit_err(model: &CompiledModel, pop: &Population, params: &ModelParameters) -> String {
     match fit(model, pop, params, &FitOptions::default()) {
-        Err(e) => e.to_string(),
+        Err(e) => refusal_text(&e),
         Ok(_) => panic!("fixture is supposed to be refused by fit()"),
+    }
+}
+
+/// A `fit()` error's text without the data-reader warnings it lists after the refusal
+/// (#3209): the other entry points carry none, so their text is compared with this.
+fn refusal_text(e: &EngineError) -> String {
+    let shown = e.to_string();
+    let tail: String = e.warnings().iter().map(|w| format!("\nWarning: {w}")).collect();
+    match shown.strip_suffix(&tail) {
+        Some(head) => head.to_string(),
+        None => panic!("the reader warnings close the text: {shown}"),
     }
 }
 
@@ -173,6 +185,16 @@ const TWINLESS_TRANSIT: &str = "[parameters]\n  theta TVCL(0.5, 0.001, 50.0)\n  
     CL = TVCL * exp(ETA_CL)\n  V = TVV\n  NTR = TVNTR\n  MTT = TVMTT\n[structural_model]\n  \
     pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)\n[scaling]\n  obs_scale = 1\n\
     [error_model]\n  DV ~ proportional(PROP)\n";
+
+/// [`TWINLESS_TRANSIT`] as inverse-Gaussian with `CV² = 1/(2(n+1)) = 0.125`, whose abscissa
+/// `1/(2·MAT·CV²)` is transit's `KTR`: the flip-flop family's fixture since #3258, transit
+/// having no flip-flop regime.
+const TWINLESS_IG_SWITCH: &str = "[parameters]\n  theta TVCL(0.5, 0.001, 50.0)\n  \
+    theta TVV(4.0, 0.1, 500.0)\n  theta TVNTR(3.0, 0.0, 20.0)\n  theta TVMTT(20.0, 0.05, 200.0)\n  \
+    omega ETA_CL ~ 0.09\n  sigma PROP ~ 0.01 (sd)\n[individual_parameters]\n  \
+    CL = TVCL * exp(ETA_CL)\n  V = TVV\n  CV2 = 1 / (2 * (TVNTR + 1))\n  MTT = TVMTT\n\
+    [structural_model]\n  pk one_cpt_ig(cl=CL, v=V, mat=MTT, cv2=CV2)\n[scaling]\n  \
+    obs_scale = 1\n[error_model]\n  DV ~ proportional(PROP)\n";
 
 const DEPOT_READOUT: &str = "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  \
     theta TVV(50.0, 5.0, 500.0)\n  theta TVKA(1.0, 0.01, 10.0)\n  omega ETA_CL ~ 0.09\n  \
@@ -279,12 +301,13 @@ fn families() -> Vec<Family> {
             theta: None,
         },
         Family {
-            // ke = CL/V = 2/4 = 0.5 ≥ KTR = (n+1)/MTT = 4/20 = 0.2: the flip-flop regime, on a
+            // ke = CL/V = 2/4 = 0.5 ≥ 1/(2·20·0.125) = 0.2: the IG flip-flop regime, on a
             // model the inert `[scaling]` block leaves without an ODE twin to reroute to.
+            // (The same θ on `TWINLESS_TRANSIT` is served, #3258.)
             name: "flip-flop, no twin (#776)",
             phrase: "flip-flop",
-            code: Some("E_TRANSIT_FLIP_FLOP"),
-            model: parse_model_string(TWINLESS_TRANSIT).expect("parse"),
+            code: Some("E_IG_FLIP_FLOP"),
+            model: parse_model_string(TWINLESS_IG_SWITCH).expect("parse"),
             pop: one(subject_with(vec![bolus()], 1)),
             theta: Some(vec![2.0, 4.0, 3.0, 20.0]),
         },
@@ -451,7 +474,7 @@ fn fit_refusals_carry_the_code_predict_carries() {
             Ok(out) => panic!("{}: predict accepted, {} rows", f.name, out.results.len()),
         };
         assert_eq!(got.code(), f.code, "{}: fit()'s code", f.name);
-        assert_eq!(got.to_string(), predicted.to_string(), "{}: text", f.name);
+        assert_eq!(refusal_text(&got), predicted.to_string(), "{}: text", f.name);
         assert_eq!(got.block(), predicted.block(), "{}: block", f.name);
         assert_eq!(got.suggestion(), predicted.suggestion(), "{}: suggestion", f.name);
     }

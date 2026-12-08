@@ -1006,16 +1006,18 @@ fn classify_warning_flip_flop_beats_optimizer_health() {
     // also contains "degenerating", which the generic optimizer-health branch keys
     // on ("degenerate"), so the flip-flop branch must precede it to type these
     // `flip_flop`. These are representative proxies of the real emitters
-    // (src/api.rs ~2596 and ~6613); the drift-proof end-to-end check on the actual
-    // emitted string lives in `flip_flop_ebe_warning_fires_for_twinless_transit_crosser`.
+    // (`W_IG_FLIP_FLOP` in `api/validation.rs` and `absorption_flip_flop_ebe_warning` in
+    // `api/postfit.rs`; transit has none since #3258); the drift-proof end-to-end check on the
+    // actual emitted string lives in
+    // `flip_flop_ebe_warning_fires_for_a_twinless_crosser_and_never_for_transit`.
     for msg in [
-        "one_cpt_transit disposition rate (0.5000) ≥ transit rate KTR = (n+1)/mtt \
+        "one_cpt_ig disposition rate (0.5000) ≥ IG abscissa 1/(2·MAT·CV²) \
              (0.2000) at typical values (subject 3): the flip-flop regime, outside the \
              analytic absorption closed form's convergence domain. ferx automatically \
-             evaluates the equivalent ODE transit model for such parameters.",
-        "one_cpt_transit subject(s) [3] enter the analytic absorption closed form's \
-             clamp region — the flip-flop regime (disposition rate ≥ transit rate KTR = \
-             (n+1)/mtt), or (for a 2-cpt model) coincident disposition eigenvalues — at \
+             evaluates the equivalent ODE igd model for such parameters.",
+        "one_cpt_ig subject(s) [3] enter the analytic absorption closed form's \
+             clamp region — the flip-flop regime (disposition rate ≥ IG abscissa \
+             1/(2·MAT·CV²)), or (for a 2-cpt model) coincident disposition eigenvalues — at \
              their fitted empirical-Bayes estimates, silently degenerating those \
              subjects' likelihood contributions.",
     ] {
@@ -1190,6 +1192,7 @@ fn warning_code_tokens_are_stable() {
         (UncertaintyDrawsSkipped, "uncertainty_draws_skipped"),
         (DegenerateClearanceOrVolume, "degenerate_clearance_or_volume"),
         (OdeRhsRoute, "ode_rhs_route"),
+        (LowerOptimumProbe, "lower_optimum_probe"),
     ];
     // The list is hand-maintained, and had silently fallen four variants behind
     // when `StalledAtInit` was added (#997) — `FlipFlop`, `AbsorptionTwinDeclined`,
@@ -1241,11 +1244,12 @@ fn warning_code_tokens_are_stable() {
             UncertaintyDrawsSkipped => 37,
             DegenerateClearanceOrVolume => 38,
             OdeRhsRoute => 39,
+            LowerOptimumProbe => 40,
         }
     }
     assert_eq!(
         expected.len(),
-        40,
+        41,
         "every arm of `_every_variant_is_listed_above` needs a row in `expected`"
     );
     for (i, (code, _)) in expected.iter().enumerate() {
@@ -4092,7 +4096,7 @@ fn retain_records_keeps_the_record_snapshots_aligned() {
 
 /// #2741 T12: `time_after_dose(j)` is a thin wrapper over the time-keyed
 /// `time_after_dose_at`, bit for bit, on every fixture of
-/// `subject_time_after_dose_is_the_data_tad` (Pharmpy same-time grouping, group 0,
+/// `subject_time_after_dose_is_the_data_tad` (dose-group same-time rule, group 0,
 /// SS with and without a preceding dose). Regression: a `j` wrapper that diverges
 /// from `*_at` (the assay reads `*_at`, every estimator reads the wrapper).
 #[test]
@@ -4154,7 +4158,7 @@ fn time_after_dose_at_a_decision_before_every_record_is_zero() {
     };
     assert_eq!(s.time_after_dose_at(0.0), 0.0, "decision before every record");
     assert_eq!(s.time_after_dose_at(5.0), 4.0, "decision after the first record");
-    assert_eq!(s.time_after_dose_at(8.0), 0.0, "at the first dose: that dose's");
+    assert_eq!(s.time_after_dose_at(8.0), 7.0, "at the first dose: group 0 (#3422)");
 }
 
 /// #2799: the multi-start notes `fit()` appends to the returned run classify `(Info,
@@ -4301,4 +4305,197 @@ fn a_reset_is_effective_only_after_a_record() {
     assert!(!bare.has_effective_resets() && endpoint.has_effective_resets());
     // ... but only with a reset: endpoint records alone are not one.
     assert!(!Subject { reset_times: Vec::new(), ..endpoint }.has_effective_resets());
+}
+
+/// #3420: a fit JSON without `ofv_data` is refused, not read as `0.0` — on which
+/// `model_selection::bic` would return its penalty alone. The key is present in
+/// what `to_json_value` writes, so the round trip still loads it. Mutation: put
+/// `#[serde(default)]` back on the field.
+#[test]
+fn fit_json_without_ofv_data_is_refused() {
+    let mut r = crate::types::test_helpers::empty_fit_result();
+    r.ofv = 110.0;
+    r.ofv_data = 100.0;
+    r.ofv_prior = 10.0;
+    let mut v = r.to_json_value();
+    let back = FitResult::from_json_str(&v.to_string()).expect("round trip");
+    assert_eq!(back.ofv_data, 100.0);
+    assert!(v.as_object_mut().unwrap().remove("ofv_data").is_some(), "premise: written");
+    let err = FitResult::from_json_str(&v.to_string()).unwrap_err().to_string();
+    assert!(err.contains("missing field `ofv_data`"), "{err}");
+}
+
+/// #3422 fixture: plain bolus records at `times`.
+fn tad_plain_doses(times: &[f64]) -> Vec<DoseEvent> {
+    times.iter().map(|&t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)).collect()
+}
+
+/// #3422 T1/T1b: the sdtab fallback decides a same-`TIME` tie by record order, which
+/// the reader carries in the engine clock (#614/#1810). A sample listed before its dose
+/// reads `120f64.next_down()` and must take the dose at `0` (`TAD = 120⁻`); the same
+/// sample listed after its dose reads `120.0` and takes the dose at `120` (`TAD = 0`).
+/// The two rows straddle the tie.
+///
+/// Mutations: restore the `+ 1e-12` record-side slack and the `120⁻` row reads
+/// `120⁻ − 120 = −1.42e-14`; make the comparison strict (`<`) and the `120` row reads `120`.
+#[test]
+fn the_sdtab_tad_fallback_follows_record_order_at_a_same_time_tie() {
+    let s = Subject {
+        id: "1".into(),
+        doses: tad_plain_doses(&[0.0, 120.0]),
+        obs_times: vec![12.0, 120f64.next_down(), 124.0, 120.0],
+        ..Default::default()
+    };
+    let got: Vec<u64> = (0..4).map(|j| s.time_after_dose_at_or_before(j).to_bits()).collect();
+    let want: Vec<u64> =
+        [12.0, 120f64.next_down(), 4.0, 0.0].iter().map(|v: &f64| v.to_bits()).collect();
+    assert_eq!(got, want, "rows 12, 120⁻ (sample first), 124, 120 (dose first)");
+}
+
+/// #3422 T2: an `SS=1 II=12` dose listed after a co-timed sample is not applied before
+/// it, so the sample reads the time since the plain dose at `0`.
+///
+/// Mutation: keep the slack on the `SS` arm only and the row reads
+/// `rem_euclid(−1.42e-14, 12) = 11.999999999999986`.
+#[test]
+fn the_sdtab_tad_fallback_skips_an_ss_dose_listed_after_the_sample() {
+    let s = Subject {
+        id: "4".into(),
+        doses: vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(120.0, 100.0, 1, 0.0, true, 12.0),
+        ],
+        obs_times: vec![120f64.next_down()],
+        ..Default::default()
+    };
+    assert_eq!(s.time_after_dose_at_or_before(0).to_bits(), 120f64.next_down().to_bits());
+}
+
+/// #3422 T3: a sample listed before the first dose is before every dose, so the
+/// fallback reads `NaN` (the sdtab's "not dosed yet"), never a negative value.
+///
+/// Mutation: restore the slack and the row reads `0⁻ − 0 = −5e-324`.
+#[test]
+fn the_sdtab_tad_fallback_is_nan_for_a_sample_listed_before_the_first_dose() {
+    let s = Subject {
+        id: "3".into(),
+        doses: tad_plain_doses(&[0.0]),
+        obs_times: vec![0f64.next_down()],
+        ..Default::default()
+    };
+    assert!(s.time_after_dose_at_or_before(0).is_nan());
+}
+
+/// #3422 T4: an `ADDL` implied dose whose computed time lands above the written sample
+/// (`0 + 3·0.1 = 0.30000000000000004 > 0.3`, the reader's arithmetic) is applied after
+/// it by every engine, so `TAD` is measured from the dose before it, `0.3 − 0.2`
+/// (`2·0.1` is exact). No reader nudge is involved.
+///
+/// Mutation: restore the slack and the row reads `0.3 − 0.30000000000000004 = −5.5e-17`.
+#[test]
+fn the_sdtab_tad_fallback_reads_an_addl_residual_above_the_sample_as_the_previous_dose() {
+    let times: Vec<f64> = (0..10).map(|k| 0.0 + (k as f64) * 0.1).collect();
+    assert!(times[3] > 0.3, "the fixture must put the implied dose after the sample");
+    let s = Subject {
+        id: "5".into(),
+        doses: tad_plain_doses(&times),
+        obs_times: vec![0.3],
+        ..Default::default()
+    };
+    assert_eq!(s.time_after_dose_at_or_before(0).to_bits(), (0.3f64 - 0.2).to_bits());
+}
+
+/// #3422 T5: the dose-group `TAD` (`time_after_dose`, read by the `[error_model]`
+/// built-in and `ruvsearch`) on rows the reader nudged one ULP below a co-timed dose
+/// (`120⁻`), by hand from the convention:
+///
+/// - a non-`SS` tie belongs to the previous dose: the T1 subject reads `[12, 120⁻, 4]`,
+///   the same before and after the fix (control);
+/// - at the first dose that is group `0`: with a run-in record at `100` the row reads
+///   `120⁻ − 100`, alone it reads `0`;
+/// - an `SS` dose counts only when listed first: listed after the sample, the sample
+///   reads the previous dose (`120⁻ − 0`) or, with none, group `0` (`0`); listed before
+///   it, `0`. That last case carries a run-in record at `100`, so "that dose" (`0`) and
+///   "group 0" (`20`) differ there.
+///
+/// Before the fix the run-in row read `−1.42e-14` (a first-dose arm with `1e-12` slack)
+/// and the `SS`-after rows read `12 − 1.42e-14` (the same slack on the `SS` arm).
+/// Mutations: restore either slack and its rows redden; a strict `<` on the `SS` arm
+/// reddens the `SS`-before row (review of #3477, finding 1).
+#[test]
+fn dose_group_tad_follows_record_order_on_nudged_rows() {
+    let at = 120f64.next_down();
+    let bits = |s: &Subject, n: usize| -> Vec<u64> {
+        (0..n).map(|j| s.time_after_dose(j).to_bits()).collect()
+    };
+    let want = |v: &[f64]| -> Vec<u64> { v.iter().map(|x| x.to_bits()).collect() };
+    let ss = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, true, 12.0);
+    let subject = |doses: Vec<DoseEvent>, obs_times: Vec<f64>| Subject {
+        id: "1".into(),
+        doses,
+        obs_times,
+        ..Default::default()
+    };
+
+    let t1 = subject(tad_plain_doses(&[0.0, 120.0]), vec![12.0, at, 124.0]);
+    assert_eq!(bits(&t1, 3), want(&[12.0, at, 4.0]), "non-SS tie: previous dose");
+
+    let run_in = subject(tad_plain_doses(&[120.0]), vec![100.0, at, 124.0]);
+    assert_eq!(bits(&run_in, 3), want(&[0.0, at - 100.0, 4.0]), "first dose: group 0");
+    let alone = subject(tad_plain_doses(&[120.0]), vec![at, 124.0]);
+    assert_eq!(bits(&alone, 2), want(&[0.0, 4.0]), "first dose, no run-in: group 0");
+
+    let mut ss_after = tad_plain_doses(&[0.0]);
+    ss_after.push(ss(120.0));
+    let ss_after = subject(ss_after, vec![at, 124.0]);
+    assert_eq!(bits(&ss_after, 2), want(&[at, 4.0]), "SS listed after: previous dose");
+    let ss_first_after = subject(vec![ss(120.0)], vec![at, 124.0]);
+    assert_eq!(bits(&ss_first_after, 2), want(&[0.0, 4.0]), "SS listed after: group 0");
+    let ss_before = subject(vec![ss(120.0)], vec![100.0, 120.0, 124.0]);
+    assert_eq!(bits(&ss_before, 3), want(&[0.0, 0.0, 4.0]), "SS listed before: that dose");
+}
+
+fn saem_ofv_opts(chain: &[EstimationMethod], saem_ofv: SaemOfv, keys: &[&str]) -> FitOptions {
+    FitOptions {
+        method: chain[0],
+        methods: chain.to_vec(),
+        saem_ofv,
+        user_set_keys: keys.iter().map(|k| k.to_string()).collect(),
+        ..FitOptions::default()
+    }
+}
+
+/// #3318: the `saem_ofv = imp` readout reads `imp_seed` and the evaluator's proposal keys,
+/// so they must not warn "will be ignored", and the option list names them.
+#[test]
+fn saem_ofv_imp_readout_keys_do_not_warn() {
+    let saem = [EstimationMethod::Saem];
+    let readout = &["imp_seed", "imp_proposal_df", "imp_low_ess_threshold", "imp_adapt_passes"];
+    let w = saem_ofv_opts(&saem, SaemOfv::Imp, readout).unsupported_keys_warnings();
+    assert!(w.is_empty(), "{w:?}");
+
+    // The counts are overridden by `saem_ofv_samples` / `saem_ofv_pilot_samples`: still unread.
+    let w = saem_ofv_opts(&saem, SaemOfv::Imp, &["imp_samples", "imp_adapt_samples"])
+        .unsupported_keys_warnings();
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(w[0].contains("`imp_samples` is not used by method `SAEM`"), "{}", w[0]);
+    assert!(w[0].contains("imp_seed"), "the readout's keys are listed: {}", w[0]);
+
+    // Without the imp readout `imp_seed` is unread and warns, unlisted.
+    for ofv in [SaemOfv::Saem, SaemOfv::Agq, SaemOfv::Focei] {
+        let w = saem_ofv_opts(&saem, ofv, &["imp_seed"]).unsupported_keys_warnings();
+        assert_eq!(w.len(), 1, "{ofv:?}: {w:?}");
+        assert!(w[0].contains("`imp_seed` is not used by method `SAEM`"), "{}", w[0]);
+        assert!(!w[0].contains("imp_proposal_df"), "{}", w[0]);
+    }
+
+    // A chain that does not end in SAEM runs no SAEM readout.
+    let w = saem_ofv_opts(
+        &[EstimationMethod::Saem, EstimationMethod::FoceI],
+        SaemOfv::Imp,
+        &["imp_seed"],
+    )
+    .unsupported_keys_warnings();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("`imp_seed` is not used"), "{}", w[0]);
 }

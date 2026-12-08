@@ -83,12 +83,11 @@ impl<T: PkNum> TwoCpt<T> {
 /// parameter region or they drift out of mass balance (#634 review findings 4/7).
 /// Returns the macro-rates `(α, β, k21)` when the disposition params are physical,
 /// the eigenvalues are distinct (non-confluent — `convolve_2cpt`'s `1/(α−β)`
-/// residues are otherwise undefined), and the fast macro-rate is inside the
-/// convergence domain `α < KTR = (n+1)/mtt` (since `α ≥ β`, guarding `α` suffices);
-/// returns `None` otherwise. The `α < KTR` test is written `!(α < KTR)` so a
-/// transient `NaN` macro-rate (an additive-η / wide-FD excursion on a mis-specified
-/// fit) short-circuits to `None` rather than slipping past a `α >= KTR` form into
-/// `mgf`'s `debug_assert`.
+/// residues are otherwise undefined); returns `None` otherwise. Every `KTR` is in the
+/// domain: each macro-rate takes its own arm of the transit convolution, the series past
+/// `KTR` (#3258). Valid parameters give `α − β = √((k10−k21)² + 2k12(k10+k21) + k12²) > 0`,
+/// so the `α ≤ β` test is only the guard before `1/(α−β)` against rounding, and against a
+/// `NaN` macro-rate.
 pub(crate) fn transit_2cpt_domain_ok<T: PkNum>(
     cl: T, v1: T, q: T, v2: T, n: T, mtt: T,
 ) -> Option<(T, T, T)> {
@@ -102,11 +101,7 @@ pub(crate) fn transit_2cpt_domain_ok<T: PkNum>(
         return None;
     }
     let (alpha, beta, k21) = macro_rates_g(cl, v1, q, v2);
-    if alpha.br_cmp(crate::sens::num::BranchCmp::Le, beta) {
-        return None;
-    }
-    let ktr = (n + T::from_f64(1.0)) / mtt;
-    if !(alpha.br_cmp(crate::sens::num::BranchCmp::Lt, ktr)) {
+    if !alpha.br_cmp(crate::sens::num::BranchCmp::Gt, beta) {
         return None;
     }
     Some((alpha, beta, k21))
@@ -271,16 +266,11 @@ pub fn two_cpt_transit_g<T: PkNum>(
 
 /// As [`two_cpt_transit_g`] but with a generic amount `amt` (issue #524 init path).
 ///
-/// Domain: the exponential-tilting closed form converges only when **both** macro-
-/// rates lie below the transit rate `KTR = (n+1)/mtt`; since `α ≥ β`, guarding
-/// `α < KTR` suffices. Outside it — invalid params, confluent eigenvalues, or
-/// flip-flop `α ≥ KTR` — this returns `0.0`, matching the sibling closed forms'
-/// invalid-parameter convention (penalising the optimiser back into the valid
-/// region rather than letting `convolve_2cpt` emit a NaN). The `α < KTR` test is
-/// written `!(α < KTR)` so a transient `NaN` macro-rate (an additive-η / wide-FD
-/// excursion) also returns `0.0` instead of slipping past the guard into `mgf`'s
-/// `debug_assert` — the panic mode found when fitting the 1-cpt analytic transit
-/// on mis-specified data.
+/// Domain: every valid parameter set, flip-flop `α ≥ KTR = (n+1)/mtt` included (each
+/// macro-rate takes its own arm of the transit convolution, #3258). Invalid params or
+/// (by rounding only) confluent eigenvalues return `0.0`, matching the sibling closed
+/// forms' invalid-parameter convention (penalising the optimiser back into the valid
+/// region rather than letting `convolve_2cpt` divide by `α − β = 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn two_cpt_transit_amt_g<T: PkNum>(
     amt: T, t: T, cl: T, v1: T, q: T, v2: T, n: T, mtt: T, f_bio: T,
@@ -292,7 +282,7 @@ pub fn two_cpt_transit_amt_g<T: PkNum>(
     if [cl, v1, q, v2, n, mtt].iter().any(|x| x.br_is_nan()) {
         return crate::sens::one_cpt::nan_jet(cl + v1);
     }
-    // Shared disposition-domain guard (params valid, non-confluent, α<KTR, NaN-safe);
+    // Shared disposition-domain guard (params valid, non-confluent, NaN-safe);
     // central and peripheral read the same helper so they can't drift (#634 finding 7).
     let Some((alpha, beta, k21)) = transit_2cpt_domain_ok(cl, v1, q, v2, n, mtt) else {
         return T::from_f64(0.0);
@@ -623,7 +613,7 @@ mod tests {
     }
 
     /// Domain / robustness guards for `two_cpt_transit_amt_g` (#386 PR D): the
-    /// flip-flop `α ≥ KTR` (the closed form diverges), invalid params, and a
+    /// flip-flop `α ≥ KTR` is served (equal to the oral form at `n = 0`, #3258); invalid params, and a
     /// transient NaN macro-rate must all yield a finite `0.0` — never a NaN nor a
     /// `mgf` `debug_assert` panic. A valid absorption-rate-limited case is the
     /// positive control; a `Dual2` evaluation checks the sensitivity path
@@ -635,9 +625,14 @@ mod tests {
         // Valid (small mtt ⇒ ka = 1/mtt > α): positive and finite.
         let ok = two_cpt_transit_amt_g::<f64>(100.0, 2.0, cl, v1, q, v2, 3.0, 0.3, 1.0);
         assert!(ok.is_finite() && ok > 0.0, "valid case = {ok}");
-        // Flip-flop α ≥ KTR (large mtt ⇒ tiny KTR) ⇒ 0, no panic.
+        // Flip-flop α ≥ KTR (large mtt ⇒ tiny KTR) is served (#3258): with n = 0 it is
+        // first-order absorption at ka = 1/mtt, so it must equal the 2-cpt oral closed form.
         let flip = two_cpt_transit_amt_g::<f64>(100.0, 2.0, cl, v1, q, v2, 0.0, 50.0, 1.0);
-        assert_eq!(flip, 0.0, "flip-flop α≥KTR must return 0");
+        let oral = two_cpt_oral_amt_g::<f64>(100.0, 2.0, cl, v1, q, v2, 1.0 / 50.0, 1.0);
+        assert!(
+            oral > 0.0 && (flip - oral).abs() <= 1e-12 * oral,
+            "flip-flop {flip} vs oral {oral}"
+        );
         // Each invalid-param guard branch ⇒ 0.
         for p in [
             (0.0, v1, q, v2, 3.0, 0.3),   // cl ≤ 0

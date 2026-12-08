@@ -623,12 +623,57 @@ fn filter_referencing_absent_column_warns() {
     let filter = SelectionFilter::from_opts(&["COMENT == X".to_string()], &[], &[]).unwrap();
     let pop = read_nonmem_csv_filtered(f.path(), None, None, &filter).unwrap();
     assert!(
-        pop.warnings.iter().any(|w| w.contains("W_FILTER_COLUMN_ABSENT") && w.contains("coment")),
+        pop.warnings.iter().any(|w| w.contains("W_FILTER_COLUMN_ABSENT") && w.contains("COMENT")),
         "absent filter column must warn, got {:?}",
         pop.warnings
     );
+    // An `ignore`-only typo says nothing about `accept`, which excludes nothing here (#1492).
+    assert!(!pop.warnings.iter().any(|w| w.contains("`accept`")), "{:?}", pop.warnings);
     // No rows excluded (the clause never fires): both records survive.
     assert_eq!(pop.subjects[0].observations, vec![5.0]);
+}
+
+/// #1492: what a condition on an absent column costs depends on its key, and the warning says
+/// which: an `ignore` excludes nothing, an `accept` every record. It used to say "no rows are
+/// excluded" for both, over a read that had excluded all of them. Mutation: swap the two
+/// sentences -> both asserts on the text fail.
+#[test]
+fn an_absent_column_warning_says_what_each_key_excludes() {
+    let f = write_csv("ID,TIME,DV,EVID,AMT\n1,0,.,1,100\n1,1,5.0,0,.\n");
+    let filter = SelectionFilter::from_opts(
+        &["COMENT == X".into(), "BETA == 1".into()],
+        &["STUDY == 7".into()],
+        &[],
+    )
+    .unwrap();
+    let pop = read_nonmem_csv_filtered(f.path(), None, None, &filter).unwrap();
+    assert!(pop.subjects.is_empty(), "the accept clause excludes every record");
+    let w = pop.warnings.iter().find(|w| w.contains("W_FILTER_COLUMN_ABSENT")).expect("warns");
+    // The column list keeps its place after the colon, in first-appearance order (`BETA`
+    // after `COMENT`, not sorted), each spelt as written (#3493).
+    assert!(w.contains("not found in the data: COMENT, BETA, STUDY. The `ignore`"), "{w}");
+    assert!(
+        w.contains("`ignore` conditions on COMENT, BETA never match, so they exclude nothing"),
+        "{w}"
+    );
+    assert!(
+        w.contains("`accept` conditions on STUDY never match, so they exclude every record"),
+        "{w}"
+    );
+}
+
+/// #1492: a column absent under both keys is listed once and named in both sentences.
+/// Mutation: drop the de-dup when merging the two keys' lists -> `study, study`.
+#[test]
+fn an_absent_column_under_both_keys_is_listed_once() {
+    let f = write_csv("ID,TIME,DV,EVID,AMT\n1,0,.,1,100\n1,1,5.0,0,.\n");
+    let filter =
+        SelectionFilter::from_opts(&["STUDY == 1".into()], &["STUDY == 7".into()], &[]).unwrap();
+    let pop = read_nonmem_csv_filtered(f.path(), None, None, &filter).unwrap();
+    let w = pop.warnings.iter().find(|w| w.contains("W_FILTER_COLUMN_ABSENT")).expect("warns");
+    assert!(w.contains("not found in the data: STUDY. The `ignore`"), "{w}");
+    assert!(w.contains("`ignore` conditions on STUDY never match"), "{w}");
+    assert!(w.contains("`accept` conditions on STUDY never match"), "{w}");
 }
 
 #[test]
@@ -785,6 +830,32 @@ fn a_subject_with_endpoint_rows_left_is_warned_about_what_the_filter_took() {
     let warned = |frag: &str| pop.warnings.iter().filter(|w| w.contains(frag)).count();
     assert_eq!(warned("contributes nothing"), 0, "{:?}", pop.warnings);
     assert_eq!(warned("subject 2: all dose records were excluded"), 1, "{:?}", pop.warnings);
+}
+
+#[test]
+fn a_subject_left_with_one_markov_record_is_warned_it_contributes_nothing() {
+    // #3207: the dose survives, every concentration is flagged, and `n` discrete-state rows
+    // on CMT 3 survive. A Markov chain scores transitions, so one record scores nothing and
+    // is warned; two score one transition and are not. The same single record on a binary
+    // endpoint (CMT 3 not Markov) scores, so it is not warned either.
+    let warned = |n: usize, markov: bool| {
+        let routing = ObsRouting {
+            discrete: [3].into_iter().collect(),
+            markov: if markov { [3].into_iter().collect() } else { HashSet::new() },
+            ..Default::default()
+        };
+        let states: String = (0..n).map(|k| format!("1,{},{},0,0,.,3,0\n", k + 1, k % 2)).collect();
+        let csv = format!(
+            "ID,TIME,DV,EVID,MDV,AMT,CMT,FLAG\n1,0,.,1,1,100,1,0\n1,1,5.0,0,0,.,1,1\n{states}"
+        );
+        let pop = read_ignoring_flag(&csv, &routing);
+        let s = &pop.subjects[0];
+        assert_eq!((s.doses.len(), s.observations.len(), s.obs_records.len()), (1, 0, n));
+        pop.warnings.iter().filter(|w| w.contains("subject 1: all observation records")).count()
+    };
+    assert_eq!(warned(1, true), 1, "one Markov record scores nothing");
+    assert_eq!(warned(2, true), 0, "two Markov records score a transition");
+    assert_eq!(warned(1, false), 0, "one binary record scores");
 }
 
 #[test]
@@ -1356,14 +1427,15 @@ fn an_implied_dose_records_its_governing_records_engine_time() {
             "{label}: gov_time is the record's time after the move"
         );
     }
-    // A reset written inside a train is moved past the train's end on the engine clock (the
-    // occasion shift), so the train's last dose (36), the only one it can govern, records the
-    // reset's engine time — not its written 20, which `param_time` keeps.
-    let s = addl_subject("1,0,.,1,1,100,3,12,1\n1,20,.,3,1,.,.,.,7\n");
-    assert_eq!(s.doses[3].time, 36.0);
-    let i = s.doses[3].implied.expect("implied");
-    assert_eq!(i.param_time, 20.0);
-    assert!(s.reset_times[0] > 36.0, "the shift moved the reset: {:?}", s.reset_times);
+    // A reset that restarts TIME is moved past the train's end on the engine clock (the
+    // occasion shift), so the train's last dose (12), the only one it can govern, records the
+    // reset's engine time — not its written 0, which `param_time` keeps. (A reset written
+    // inside a train after every record stays put and cancels the doses still due, #1609.)
+    let s = addl_subject("1,0,.,1,1,100,1,12,1\n1,5,5,0,0,.,.,.,1\n1,0,.,3,1,.,.,.,7\n");
+    assert_eq!(s.doses[1].time, 12.0);
+    let i = s.doses[1].implied.expect("implied");
+    assert_eq!(i.param_time, 0.0);
+    assert_eq!(s.reset_times, vec![13.0], "the shift moved the reset past the train");
     assert_eq!(i.gov_time.to_bits(), s.reset_times[0].to_bits());
 }
 
@@ -1816,8 +1888,8 @@ fn test_addl_train_advances_occasion_watermark() {
     // is at t=5. A following EVID=4 occasion restarts at TIME=0. The
     // occasion shift must place the new reset past the *whole* ADDL train,
     // not just past the last observation — otherwise the later ADDL boluses
-    // (which a reset does not cancel) would land after the reset and
-    // contaminate occasion 2.
+    // would land after the shifted reset and contaminate occasion 2. (A reset
+    // the reader leaves in place cancels them instead, #1609.)
     let csv = "ID,TIME,DV,EVID,AMT,II,ADDL\n\
                    1,0,.,1,100,10,3\n\
                    1,5,5.0,0,.,.,.\n\
@@ -1844,6 +1916,170 @@ fn test_addl_train_advances_occasion_watermark() {
         "only occasion 2's own dose may sit at/after its reset; doses={:?}",
         subj.doses.iter().map(|d| d.time).collect::<Vec<_>>()
     );
+}
+
+/// The `nonmem_anchor/reset_window.csv` columns (#1609), one subject per call.
+fn reset_window_subject(rows: &str) -> Subject {
+    let csv = format!("ID,TIME,DV,EVID,AMT,CMT,MDV,II,ADDL,RATE\n{rows}");
+    let f = write_csv(&csv);
+    read_nonmem_csv(f.path(), None, None).unwrap().subjects.remove(0)
+}
+
+fn dose_times(s: &Subject) -> Vec<f64> {
+    s.doses.iter().map(|d| d.time).collect()
+}
+
+/// An infusion into the depot running at 9–13 (rate 25), and its control ending at 9.5
+/// (rate 200), with an in-order EVID=3 at 10 and a bolus at 16 (anchor IDs 12 / 13).
+fn infusion_at_reset(rate: u32) -> Subject {
+    reset_window_subject(&format!(
+        "1,0,0,1,100,1,1,0,0,0\n1,2,1,0,0,2,0,0,0,0\n1,9,0,1,100,1,1,0,0,{rate}\n\
+         1,9.5,1,0,0,2,0,0,0,0\n1,10,0,3,0,1,1,0,0,0\n1,11,1,0,0,2,0,0,0,0\n\
+         1,16,0,1,100,1,1,0,0,0\n1,17,1,0,0,2,0,0,0,0\n"
+    ))
+}
+
+#[test]
+fn test_a_reset_inside_a_running_infusion_stays_at_its_written_time() {
+    // #1609: the reset's TIME follows every earlier record, so it stays at 10, whether the
+    // infusion is still running (rate 25, ends 13) or not (rate 200, ends 9.5). Until #1609
+    // the first was moved to 14 (the infusion end + `RESET_SEGMENT_GAP`), and every later row
+    // with it. The engines cut the running infusion at the reset (`evid_reset_live`).
+    for rate in [25, 200] {
+        let s = infusion_at_reset(rate);
+        assert_eq!(s.reset_times, vec![10.0], "rate {rate}");
+        assert_eq!(s.obs_times, vec![2.0, 9.5, 11.0, 17.0], "rate {rate}");
+        assert_eq!(
+            s.obs_times, s.obs_raw_times,
+            "rate {rate}: the engine clock is the written one"
+        );
+        assert_eq!(dose_times(&s), vec![0.0, 9.0, 16.0], "rate {rate}");
+        assert!(s.reset_period_times.is_empty(), "rate {rate}: nothing is shifted");
+    }
+}
+
+/// A 100 q12h train from 0 with `addl` extra doses, a reset row at 18 and a bolus at 24
+/// (anchor IDs 1 / 2 / 4).
+fn train_at_reset(addl: u32, reset: &str) -> Subject {
+    reset_window_subject(&format!(
+        "1,0,0,1,100,1,1,12,{addl},0\n1,17,1,0,0,2,0,0,0,0\n{reset}\n\
+         1,19,1,0,0,2,0,0,0,0\n1,24,0,1,100,1,1,0,0,0\n1,26,1,0,0,2,0,0,0,0\n"
+    ))
+}
+
+#[test]
+fn test_a_reset_inside_an_addl_train_cancels_the_doses_still_due() {
+    // #1609: a reset at 18 inside a train 0/12/24/36 stays at 18 and cancels the implied
+    // doses at 24 and 36, as NONMEM does. What remains equals the control whose train ended
+    // at 12. Until #1609 the reset was moved to 37, past the train. Keeping the reset in
+    // place without the prune would leave 24 and 36 live after it.
+    for (addl, evid4) in [(3, false), (1, false), (3, true)] {
+        let reset = if evid4 { "1,18,0,4,50,1,1,0,0,0" } else { "1,18,0,3,0,1,1,0,0,0" };
+        let s = train_at_reset(addl, reset);
+        let label = format!("ADDL={addl} EVID={}", if evid4 { 4 } else { 3 });
+        assert_eq!(s.reset_times, vec![18.0], "{label}");
+        assert_eq!(s.obs_times, s.obs_raw_times, "{label}");
+        let want = if evid4 { vec![0.0, 12.0, 18.0, 24.0] } else { vec![0.0, 12.0, 24.0] };
+        assert_eq!(dose_times(&s), want, "{label}");
+        let amts: Vec<f64> = s.doses.iter().map(|d| d.amt).collect();
+        let want = if evid4 { vec![100.0, 100.0, 50.0, 100.0] } else { vec![100.0; 3] };
+        assert_eq!(amts, want, "{label}: the bolus at 24 is the record's, not the train's");
+    }
+}
+
+#[test]
+fn test_a_reset_inside_a_running_dose_keeps_the_sdtab_tad_on_the_written_clock() {
+    // #1609: the sdtab `TAD` (`time_after_dose_at_or_before`) after a reset inside a running
+    // infusion or `ADDL` train equals its control's, where the dose ended before the reset.
+    // While the reader moved the reset, the infusion subject read 6 at 11 (its control 2),
+    // and the train subject 2 at 19 (the cancelled dose at engine 36; its control 7).
+    let tad = |s: &Subject| -> Vec<f64> {
+        (0..s.obs_times.len()).map(|j| s.time_after_dose_at_or_before(j)).collect()
+    };
+    for rate in [25, 200] {
+        assert_eq!(tad(&infusion_at_reset(rate)), vec![2.0, 0.5, 2.0, 1.0], "rate {rate}");
+    }
+    for addl in [3, 1] {
+        let s = train_at_reset(addl, "1,18,0,3,0,1,1,0,0,0");
+        assert_eq!(tad(&s), vec![5.0, 7.0, 2.0], "ADDL={addl}");
+    }
+}
+
+#[test]
+fn test_a_reset_on_an_implied_dose_cancels_it() {
+    // #1609: a reset row at 24, after the train's parent, lands on the implied dose at 24.
+    // NONMEM cancels it (anchor ID 5); the bolus at 30.5 is the record's own.
+    let s = reset_window_subject(
+        "1,0,0,1,100,1,1,12,3,0\n1,17,1,0,0,2,0,0,0,0\n1,24,0,3,0,1,1,0,0,0\n\
+         1,26,1,0,0,2,0,0,0,0\n1,30.5,0,1,100,1,1,0,0,0\n1,36.5,1,0,0,2,0,0,0,0\n",
+    );
+    assert_eq!(s.reset_times, vec![24.0]);
+    assert_eq!(dose_times(&s), vec![0.0, 12.0, 30.5]);
+}
+
+#[test]
+fn test_a_reset_prunes_each_cancelled_doses_covariates_and_occasion_with_it() {
+    // #1609: a q12h train from 0 at X = 1, OCC = 1, then a record dose at 13 at X = 5,
+    // OCC = 2, then an in-order EVID=3 at 18. The reset cancels the implied doses at 24 / 36,
+    // which were pushed *before* the record dose at 13. Their `dose_covariates` and
+    // `dose_occasions` snapshots must go with them, or the snapshots fall out of step with
+    // the doses (measured: dropping either prune changes the dose at 12 or 13). The implied
+    // dose at 12 takes its governing record's (the dose at 13) X = 5 / OCC = 2.
+    let csv = "ID,TIME,DV,EVID,AMT,CMT,MDV,II,ADDL,X,OCC\n\
+               1,0,0,1,100,1,1,12,3,1,1\n1,6,1,0,0,2,0,0,0,1,1\n\
+               1,13,0,1,100,1,1,0,0,5,2\n1,15,1,0,0,2,0,0,0,5,2\n\
+               1,18,0,3,0,1,1,0,0,5,2\n1,20,1,0,0,2,0,0,0,5,2\n";
+    let f = write_csv(csv);
+    let s = read_nonmem_csv(f.path(), None, Some("OCC")).unwrap().subjects.remove(0);
+    assert_eq!(s.reset_times, vec![18.0]);
+    let got: Vec<(f64, f64, u32)> = (0..s.doses.len())
+        .map(|k| (s.doses[k].time, s.dose_covariates[k]["X"], s.dose_occasions[k]))
+        .collect();
+    assert_eq!(got, vec![(0.0, 1.0, 1), (12.0, 5.0, 2), (13.0, 5.0, 2)]);
+    assert_eq!(s.dose_covariates.len(), s.doses.len());
+    assert_eq!(s.dose_occasions.len(), s.doses.len());
+}
+
+#[test]
+fn test_a_reset_after_a_restart_prunes_the_period_clock_and_the_watermark() {
+    // #1609 with a restarting period: period 2 restarts TIME at 0 (EVID=4, moved by 7 as
+    // before #1609) and runs a q12h train. An in-order EVID=3 at written 18 (engine 25)
+    // stays and cancels the doses at written 24 / 36 (engine 31 / 43): their
+    // `reset_period_times` rows go with them. A later EVID=3 co-timed with the observation
+    // at written 22 is a tie and moves past the latest event, 29 (engine), to 30. Were the
+    // pruned train's end kept in the watermark, it would move past 43 instead.
+    let s = reset_window_subject(
+        "1,0,0,1,100,1,1,0,0,0\n1,2,1,0,0,2,0,0,0,0\n1,6,1,0,0,2,0,0,0,0\n\
+         1,0,0,4,100,1,1,12,3,0\n1,2,1,0,0,2,0,0,0,0\n1,14,1,0,0,2,0,0,0,0\n\
+         1,18,0,3,0,1,1,0,0,0\n1,20,0,1,100,1,1,0,0,0\n1,22,1,0,0,2,0,0,0,0\n\
+         1,22,0,3,0,1,1,0,0,0\n1,23,1,0,0,2,0,0,0,0\n",
+    );
+    assert_eq!(s.reset_times, vec![7.0, 25.0, 30.0]);
+    assert_eq!(dose_times(&s), vec![0.0, 7.0, 19.0, 27.0]);
+    for pruned in [31.0, 43.0] {
+        assert!(
+            s.reset_period_times.iter().all(|&(e, _)| e != pruned),
+            "a pruned dose's row at engine {pruned} survives: {:?}",
+            s.reset_period_times
+        );
+    }
+    // The observation at written 23 sits at engine 31 (offset 8 after the tie), where the
+    // pruned dose at written 24 was: it reads its own written time.
+    assert_eq!(s.obs_times.last(), Some(&31.0));
+    assert_eq!(crate::types::period_written_time(&s.reset_period_times, 31.0), 23.0);
+}
+
+#[test]
+fn test_a_reset_co_timed_with_a_dose_row_still_moves() {
+    // #1609 narrows the move to a reset at or before the latest earlier record. A dose row
+    // then an EVID=3 row at the same TIME is such a tie, and still moves by
+    // `RESET_SEGMENT_GAP`, so the record rule cancels the dose listed before it.
+    let s = reset_window_subject(
+        "1,0,0,1,100,1,1,0,0,0\n1,2,1,0,0,2,0,0,0,0\n1,30,0,1,100,1,1,0,0,0\n\
+         1,30,0,3,0,1,1,0,0,0\n1,32,1,0,0,2,0,0,0,0\n",
+    );
+    assert_eq!(s.reset_times, vec![31.0]);
+    assert_eq!(dose_times(&s), vec![0.0, 30.0]);
 }
 
 #[test]
@@ -5253,4 +5489,215 @@ fn an_off_row_and_a_reset_keep_their_file_order() {
     assert!(off_first.pk_only_times[0] < off_first.reset_times[0]);
     let reset_first = toggled("1,0,.,1,100,1,1\n1,4,.,3,.,1,1\n1,4,.,2,.,-2,1\n1,6,10,0,.,1,0\n");
     assert_eq!(reset_first.pk_only_times[0], reset_first.reset_times[0]);
+}
+
+/// #3369: the covariate table marks each record the fit did not use — one an
+/// `ignore` clause removed, every record of an `ignore_subjects` subject, and every
+/// record of a subject the filter emptied of doses and observations, the EVID=2
+/// record the filter kept included — and only those. Subject 4 follows the
+/// removed subjects, so a wrong row offset reddens its marks.
+#[test]
+fn the_covariate_table_marks_records_the_fit_did_not_use() {
+    let f = write_csv(
+        "ID,TIME,DV,EVID,MDV,AMT,CMT,WT,STUDY\n\
+         1,0,.,1,1,100,1,70,1\n\
+         1,1,5.0,0,0,.,1,70,1\n\
+         1,2,4.0,0,0,.,1,70,2\n\
+         2,0,.,1,1,100,1,80,1\n\
+         2,1,6.0,0,0,.,1,80,1\n\
+         3,0,.,1,1,100,1,90,2\n\
+         3,1,7.0,0,0,.,1,90,2\n\
+         3,2,.,2,1,.,1,90,1\n\
+         4,0,.,1,1,100,1,60,1\n\
+         4,1,8.0,0,0,.,1,60,2\n\
+         4,2,9.0,0,0,.,1,60,1\n",
+    );
+    let decls = vec![decl("WT", CovariateKind::Continuous)];
+    let filter = SelectionFilter::from_opts(&["STUDY == 2".to_string()], &[], &["2".to_string()])
+        .unwrap_or_else(|e| panic!("filter: {e}"));
+    let (pop, table) =
+        read_nonmem_csv_with_covariates_filtered(f.path(), &decls, &[], None, &filter)
+            .unwrap_or_else(|e| panic!("{e}"));
+    let ids: Vec<&str> = pop.subjects.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["1", "4"], "premise: subjects 2 and 3 are dropped");
+    let used: Vec<bool> = table.rows.iter().map(|r| r.used).collect();
+    assert_eq!(
+        used,
+        [true, true, false, false, false, false, false, false, true, false, true],
+        "rows: {:?}",
+        table.rows
+    );
+}
+
+/// #3369: with no `[data_selection]`, every record is used.
+#[test]
+fn the_covariate_table_marks_every_record_used_without_a_filter() {
+    let f = write_csv(
+        "ID,TIME,DV,EVID,AMT,WT\n\
+         1,0,.,1,100,70\n\
+         1,1,5.0,0,.,70\n",
+    );
+    let decls = vec![decl("WT", CovariateKind::Continuous)];
+    let (_pop, table) = read_nonmem_csv_with_covariates(f.path(), &decls, &[], None).unwrap();
+    assert!(table.rows.iter().all(|r| r.used), "{:?}", table.rows);
+}
+
+// ── #3493: a filter reads one of two columns spelt alike by the `[derived]` rule ──
+
+/// `n` subjects, each a dose and an observation, under `headers` (after the
+/// standard `ID,TIME,DV,EVID,AMT`) with every row carrying `cells`.
+fn case_twin_csv(n: usize, headers: &str, cells: &str) -> NamedTempFile {
+    let mut csv = format!("ID,TIME,DV,EVID,AMT,{headers}\n");
+    for id in 1..=n {
+        csv += &format!("{id},0,.,1,100,{cells}\n{id},1,5.0,0,.,{cells}\n");
+    }
+    write_csv(&csv)
+}
+
+fn ignoring(clause: &str) -> SelectionFilter {
+    SelectionFilter::from_opts(&[clause.to_string()], &[], &[]).expect("clause parses")
+}
+
+/// T3: a string comparison reads the header spelt as written, in either header
+/// order. Before #3493 the raw-cell map was keyed lowercased, so the later header
+/// won: `FLAG,flag` read `flag`, `flag,FLAG` read `FLAG`. Here `FLAG` holds `C`
+/// in both orders, so `FLAG == C` drops every record. Mutation: key the map by
+/// `name.to_lowercase()` again (the first order keeps every subject).
+#[test]
+fn a_string_filter_reads_the_header_spelt_as_written_in_either_order() {
+    for (headers, cells) in [("FLAG,flag", "C,D"), ("flag,FLAG", "D,C")] {
+        let f = case_twin_csv(4, headers, cells);
+        let pop = read_nonmem_csv_filtered(f.path(), None, None, &ignoring("FLAG == C"))
+            .unwrap_or_else(|e| panic!("{headers}: {e}"));
+        assert!(pop.subjects.is_empty(), "{headers}: reads `FLAG` (C), so drops all");
+        let pop = read_nonmem_csv_filtered(f.path(), None, None, &ignoring("flag == C"))
+            .unwrap_or_else(|e| panic!("{headers}: {e}"));
+        assert_eq!(pop.subjects.len(), 4, "{headers}: `flag` (D) keeps every subject");
+    }
+}
+
+/// T4: a read two headers match only by case, neither as written, is refused
+/// before any row is read, under each key, naming the key, the clause, the read
+/// as written and both headers sorted. Mutations: the `Ambiguous` arm returning
+/// the first match; deleting any sentence of the message.
+#[test]
+fn an_ambiguous_filter_column_is_refused_naming_the_key_and_both_headers() {
+    let f = case_twin_csv(2, "bW,Bw", "20,40");
+    let err = read_nonmem_csv_filtered(f.path(), None, None, &ignoring("BW >= 30")).unwrap_err();
+    assert_eq!(
+        err,
+        "E_FILTER_AMBIGUOUS_COLUMN: [data_selection] ignore condition \"BW >= 30\" reads \
+         `BW`, which matches the data columns `Bw` and `bW` but none of them as written: a \
+         name reads the key spelt exactly as written, otherwise the single key it is the \
+         all-upper- or all-lower-case spelling of. Write one of them as it is spelt."
+    );
+    assert!(!err.contains("[derived]") && !err.contains("E_DERIVED"), "{err}");
+    let accept = SelectionFilter::from_opts(&[], &["BW < 30".to_string()], &[]).unwrap();
+    let err = read_nonmem_csv_filtered(f.path(), None, None, &accept).unwrap_err();
+    assert!(err.contains("accept condition \"BW < 30\" reads `BW`"), "{err}");
+    assert!(!err.contains("ignore"), "{err}");
+    // Resolved against the headers after the `[data]` remap: renaming `bW` away
+    // leaves `Bw` the one match, read without a refusal (40, so `BW >= 30` drops all).
+    let map = [("WT".to_string(), "bW".to_string())];
+    let pop = read_nonmem_csv_filtered_mapped(f.path(), None, None, &ignoring("BW >= 30"), &map)
+        .unwrap_or_else(|e| panic!("remapped: {e}"));
+    assert!(pop.subjects.is_empty(), "`BW` reads `Bw` once `bW` is renamed to `WT`");
+}
+
+/// T5: the `[covariates]` declaration does not decide which twin a filter reads.
+/// `BW = 20`, `bw = 40`, and each clause fires only on the column it names, so a
+/// read of the twin or of no column at all keeps every subject. R4 shape:
+/// declared `bw`, `ignore = BW < 30` reads `BW` and drops all, where the
+/// case-insensitive dedup of the read set used to read `bw`. R5 shape: declared
+/// `BW`, `ignore = bw >= 30` reads `bw` and drops all. Mutations: resolve against
+/// the declared names instead of the headers; keep the case-insensitive read-set
+/// dedup.
+#[test]
+fn the_covariates_declaration_does_not_choose_the_twin_a_filter_reads() {
+    let f = case_twin_csv(16, "BW,bw", "20,40");
+    let decl = |name: &str| {
+        vec![CovariateDecl {
+            name: name.to_string(),
+            kind: CovariateKind::Continuous,
+            levels: None,
+        }]
+    };
+    let read = |declared: &str, clause: &str| {
+        read_nonmem_csv_with_covariates_filtered(
+            f.path(),
+            &decl(declared),
+            &[],
+            None,
+            &ignoring(clause),
+        )
+        .map(|(pop, _)| pop.subjects.len())
+        .unwrap_or_else(|e| panic!("{declared} / {clause}: {e}"))
+    };
+    assert_eq!(read("bw", "BW < 30"), 0, "declared `bw`, filter `BW` reads `BW`");
+    assert_eq!(read("BW", "bw >= 30"), 0, "declared `BW`, filter `bw` reads `bw`");
+    // The explicit-list path the same way (an empty list used to read `bw`).
+    let pop = read_nonmem_csv_filtered(f.path(), Some(&[]), None, &ignoring("BW < 30")).unwrap();
+    assert!(pop.subjects.is_empty(), "an empty list, filter `BW` reads `BW`");
+    let pop = read_nonmem_csv_filtered(f.path(), Some(&[]), None, &ignoring("TIME > 99")).unwrap();
+    assert!(pop.covariate_names.is_empty(), "control: the list adds nothing by itself");
+}
+
+/// T6: a mixed-case read matching no header is absent, and the warning names it
+/// as written. `Bw` against header `BW` is neither spelling of it; `BW` against
+/// header `bw` is (all-upper), so it reads `bw` without a warning. Mutations:
+/// the absent check falling back to a case-insensitive header match; lowercasing
+/// the column at parse (the warning would say `bw`).
+#[test]
+fn a_mixed_case_read_of_one_header_is_absent_and_named_as_written() {
+    let f = case_twin_csv(2, "BW", "40");
+    let pop = read_nonmem_csv_filtered(f.path(), None, None, &ignoring("Bw >= 30")).unwrap();
+    let w = pop.warnings.iter().find(|w| w.contains("W_FILTER_COLUMN_ABSENT")).expect("warns");
+    assert!(w.contains("not found in the data: Bw."), "{w}");
+    assert!(w.contains("Available columns: ID, TIME, DV, EVID, AMT, BW."), "{w}");
+    assert_eq!(pop.subjects.len(), 2, "the clause never fires");
+
+    let f = case_twin_csv(2, "bw", "40");
+    let pop = read_nonmem_csv_filtered(f.path(), None, None, &ignoring("BW >= 30")).unwrap();
+    assert!(
+        !pop.warnings.iter().any(|w| w.contains("W_FILTER_COLUMN_ABSENT")),
+        "{:?}",
+        pop.warnings
+    );
+    assert!(pop.subjects.is_empty(), "`BW` reads `bw` (40)");
+    // A standard column in any case is no covariate read and never absent.
+    let pop = read_nonmem_csv_filtered(f.path(), None, None, &ignoring("Time > 99")).unwrap();
+    assert!(
+        !pop.warnings.iter().any(|w| w.contains("W_FILTER_COLUMN_ABSENT")),
+        "{:?}",
+        pop.warnings
+    );
+}
+
+/// A record column a filter reads as a covariate (`FREMTYPE`, `TENTRY`, `L2`) is a
+/// resolution candidate too: on the declared path `fremtype == 0` against header
+/// `FREMTYPE` reads it and drops every record. Mutation: resolve over the headers
+/// outside `RECORD_COLUMNS` (then `fremtype` stays unresolved, is reported absent
+/// and never fires).
+#[test]
+fn a_filter_resolves_a_record_column_it_reads_as_a_covariate() {
+    let f = case_twin_csv(3, "FREMTYPE,WT", "0,70");
+    let decls = vec![CovariateDecl {
+        name: "WT".to_string(),
+        kind: CovariateKind::Continuous,
+        levels: None,
+    }];
+    let (pop, _) = read_nonmem_csv_with_covariates_filtered(
+        f.path(),
+        &decls,
+        &[],
+        None,
+        &ignoring("fremtype == 0"),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        !pop.warnings.iter().any(|w| w.contains("W_FILTER_COLUMN_ABSENT")),
+        "{:?}",
+        pop.warnings
+    );
+    assert!(pop.subjects.is_empty(), "`fremtype` reads `FREMTYPE` (0) on every record");
 }

@@ -394,7 +394,7 @@ pub(crate) fn omega_section(result: &FitResult) -> Section {
 /// The `sigma:` section. σ is stored as an SD, so `estimate` is the SD and `variance` its
 /// square for both component types; `cv_pct` wherever `sigma_cv_pct` gives one (`σ·100`
 /// for a proportional σ, the exact log-normal CV% for an SD on the log scale), none for a
-/// σ in observation units.
+/// σ in observation units or one scaled per observation (#3251).
 pub(crate) fn sigma_section(result: &FitResult) -> Section {
     let mut section = Section::new("sigma");
     section.comment = Some(format!(
@@ -425,7 +425,7 @@ pub(crate) fn sigma_section(result: &FitResult) -> Section {
                 .to_string(),
             ),
         );
-        if let Some(cv) = sigma_cv_pct(sigma_type, sigma_log_scale_at(result, i), s) {
+        if let Some(cv) = sigma_cv_pct(&sigma_row_at(result, i, "", s)) {
             e.push("cv_pct", Value::Cv(cv));
         }
         e.push_se(SeState::of(result, ParameterKind::Sigma, i, fixed, se));
@@ -576,9 +576,7 @@ pub(crate) fn mixture_overrides_section(result: &FitResult) -> Option<Section> {
             _ => {
                 e.push("kind", Value::Token("sigma".into()));
                 e.push("estimate", Value::Num(row.value));
-                let (t, log_scale) =
-                    (result.sigma_types.get(p.index).copied(), sigma_log_scale_at(result, p.index));
-                if let Some(cv) = sigma_cv_pct(t, log_scale, row.value) {
+                if let Some(cv) = sigma_cv_pct(&sigma_row_at(result, p.index, "", row.value)) {
                     e.push("cv_pct", Value::Cv(cv));
                 }
             }

@@ -42,10 +42,11 @@
   # Subject-level Cmax across all observations
   Cmax = max(IPRED)
 
-  # Steady-state trough: minimum IPRED at dose time (TAD resets to ≈ 0 after
-  # ADDL expansion). Use 1e-10 to absorb floating-point residuals from modular
-  # arithmetic (mathematically TAD = 0 but may be ~1e-14 numerically).
-  Cmin_tau = min(IPRED, TAD < 1e-10)
+  # Trough of each 24 h dosing interval: the model's IPRED just before the next
+  # dose, read on a 0.1 h grid, so it holds whatever the record order of the
+  # trough samples. (`min(IPRED, TAD < 1e-10)` finds a dose-time sample only
+  # when the dose record comes first.)
+  Cmin_tau = min(IPRED, window=24, anchor=0, step=0.1)
 
   # Late-interval trough: minimum IPRED in the last 4 h of each interval
   Cmin_late = min(IPRED, TAD > 20)

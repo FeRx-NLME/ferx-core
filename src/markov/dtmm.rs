@@ -196,6 +196,177 @@ pub(crate) fn dtmm_subject_nll(
     nll
 }
 
+/// The transition row `P_k[from, ·]` at chain record `rec`, indexed by state: each declared
+/// off-diagonal and the filled-in stay probability, from the same [`step_probability`] the
+/// likelihood scores, so a prediction or a draw cannot disagree with the fit. `None` when
+/// `P_k` is not a stochastic matrix (the regime the likelihood penalizes): it has no law to
+/// predict or draw from.
+#[allow(clippy::too_many_arguments)]
+fn transition_row(
+    subject: &Subject, snaps: Option<&[std::collections::HashMap<String, f64>]>, rec: ChainRecord,
+    from: usize, n_states: usize, transitions: &[(usize, usize)],
+    prob_fn: &crate::types::TransitionProbFn, theta: &[f64], eta: &[f64],
+) -> Option<Vec<f64>> {
+    let cov = subject.record_cov(snaps, rec.idx);
+    let probs = with_model_time(rec.raw_time, || prob_fn(theta, eta, cov));
+    if !is_stochastic(transitions, &probs, n_states) {
+        return None;
+    }
+    Some(
+        (0..n_states)
+            .map(|to| step_probability(transitions, &probs, from, to).unwrap_or(0.0))
+            .collect(),
+    )
+}
+
+/// The state index a uniform `u ∈ (0, 1)` draws from the probability row `row`: the first
+/// state whose cumulative probability exceeds `u`. A zero-probability state is never drawn;
+/// when round-off leaves the row summing a few ULPs short of `u`, the last state with
+/// positive probability is drawn.
+fn draw_state(row: &[f64], u: f64) -> usize {
+    let mut cum = 0.0;
+    let mut last = 0;
+    for (k, &p) in row.iter().enumerate() {
+        if p > 0.0 {
+            cum += p;
+            last = k;
+            if u < cum {
+                return k;
+            }
+        }
+    }
+    last
+}
+
+/// Simulate every `Dtmm` endpoint of `subject` (#3319): the row sampler. Per endpoint CMT the
+/// subject's `DiscreteState` records are the chain, in record order, as the likelihood reads
+/// them. The first record is conditioned on, as in the likelihood: it keeps its data state
+/// and is emitted as is. Each later record's state is drawn from `P_k[s_{k−1}, ·]`, with
+/// `P_k` evaluated at that record (its covariates and written `TIME`) and `s_{k−1}` the
+/// state **simulated** at the record before — one `Open01` uniform per drawn record on the
+/// shared stream. Rows carry the declared state code (the data's DV), and `ipred = NaN`: a
+/// record's prediction is a probability row, not a scalar.
+///
+/// A record whose `P_k` is not a stochastic matrix has no law to draw from: it is skipped,
+/// the next record draws from the last simulated state (as the likelihood links past a
+/// missing DV), and the subject gets one warning per endpoint.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn simulate_dtmm<R: rand::Rng>(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], draw: usize, sim: usize,
+    rng: &mut R, results: &mut Vec<crate::api::SimulationResult>, warnings: &mut Vec<String>,
+) {
+    if subject.obs_records.is_empty() {
+        return;
+    }
+    let snaps = subject.record_covariate_snapshots();
+    for (cmt, endpoint) in dtmm_endpoints(model) {
+        let EndpointLikelihood::Dtmm { n_states, state_codes, transitions, prob_fn, .. } = endpoint
+        else {
+            continue;
+        };
+        // Every code is declared: the simulate preconditions run `validate_dtmm_records`.
+        let Ok(chain) = collect_states(cmt, state_codes, &subject.obs_records) else {
+            continue;
+        };
+        let Some(first) = chain.first() else {
+            continue;
+        };
+        let mut push = |time: f64, state: usize| {
+            results.push(crate::api::SimulationResult {
+                draw,
+                sim,
+                id: subject.id.clone(),
+                time,
+                cmt,
+                ipred: f64::NAN,
+                outcome: crate::types::SimOutcome::Category { state: state_codes[state] },
+                mixnum: None, // stamped by the caller that holds the class (#2372)
+            });
+        };
+        let mut state = first.state;
+        push(first.raw_time, state);
+        let mut n_invalid = 0usize;
+        for &rec in &chain[1..] {
+            let Some(row) = transition_row(
+                subject,
+                snaps,
+                rec,
+                state,
+                *n_states,
+                transitions,
+                prob_fn,
+                theta,
+                eta,
+            ) else {
+                n_invalid += 1;
+                continue;
+            };
+            let u: f64 = rand::RngExt::sample(rng, rand::distr::Open01);
+            state = draw_state(&row, u);
+            push(rec.raw_time, state);
+        }
+        if n_invalid > 0 {
+            warnings.push(format!(
+                "[markov_model] cmt = {cmt} (type = dtmm): subject {} has {n_invalid} record(s) \
+                 whose transition probabilities are not a valid probability matrix (a value \
+                 outside [0, 1], or a row whose off-diagonals sum past 1) — those rows were \
+                 skipped and carry no simulated state. Check the `transition` expressions and \
+                 the subject's covariates.",
+                subject.id
+            ));
+        }
+    }
+}
+
+/// One-step state probabilities for every `Dtmm` record of `subject` after its first
+/// (#3319): `P_k[s_{k−1}, ·]`, the row the likelihood scores record `k` from, conditioned on
+/// the **observed** previous state (NONMEM's `PREVIOUS`-DV prediction). Indexed by state, in
+/// `states = [...]` order; `observed` is the record's DV code. The first record is
+/// conditioned on and gets no prediction, nor does a record whose `P_k` is not a stochastic
+/// matrix.
+pub(crate) fn predict_dtmm(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+    results: &mut Vec<crate::types::EndpointPredictionResult>,
+) {
+    if subject.obs_records.is_empty() {
+        return;
+    }
+    let snaps = subject.record_covariate_snapshots();
+    for (cmt, endpoint) in dtmm_endpoints(model) {
+        let EndpointLikelihood::Dtmm { n_states, state_codes, transitions, prob_fn, .. } = endpoint
+        else {
+            continue;
+        };
+        // Every code is declared: `predict_categorical` runs `validate_dtmm_records`.
+        let Ok(chain) = collect_states(cmt, state_codes, &subject.obs_records) else {
+            continue;
+        };
+        for w in chain.windows(2) {
+            let (prev, rec) = (w[0], w[1]);
+            let Some(probs) = transition_row(
+                subject,
+                snaps,
+                rec,
+                prev.state,
+                *n_states,
+                transitions,
+                prob_fn,
+                theta,
+                eta,
+            ) else {
+                continue;
+            };
+            results.push(crate::types::EndpointPredictionResult {
+                id: subject.id.clone(),
+                cmt,
+                time: rec.raw_time,
+                observed: Some(state_codes[rec.state] as f64),
+                prediction: crate::types::Prediction::CatProbs { probs },
+            });
+        }
+    }
+}
+
 /// Every `Dtmm` endpoint's data term on the subject as a function of `(θ, η)`, on any number
 /// type: each record's probabilities replayed through the endpoint's program (at the record's
 /// covariates and written `TIME`) and scored as `−log P_obs`, where `P_obs` is the declared

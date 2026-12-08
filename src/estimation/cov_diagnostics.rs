@@ -195,12 +195,12 @@ impl OdeToleranceFacts {
     /// an ODE twin, and [`CompiledModel::effective_for`] reroutes a subject onto it for a
     /// `TIME`-dependent structural parameter, a steady-state record or an infusion. (IOV and
     /// time-varying covariates alone no longer reach it: the exact absorption walk serves
-    /// those subjects since #1560, and they integrate only in the flip-flop regime below.) Keying on `ode_spec` alone suppressed the
+    /// those subjects since #1560, and they integrate only in IG's flip-flop regime below.) Keying on `ode_spec` alone suppressed the
     /// tolerance guidance on exactly those fits, whose FD covariance stencil reads the twin's
     /// integration noise like any other (#1508 review §4). `sync_ode_solver_opts` stamps the
     /// fit's tolerances onto the twin too, so the numbers reported are the ones in force.
     ///
-    /// **Known gap.** The *flip-flop* reroute ([`crate::pk::effective_model_for_eval`]) is
+    /// **Known gap.** IG's *flip-flop* reroute ([`crate::pk::effective_model_for_eval`]) is
     /// decided per `(θ, η)` at evaluation time, not per subject, so a model that only ever
     /// reaches its twin that way is still reported as closed-form here. That direction is
     /// silent-but-conservative: it withholds advice, it never states something false.

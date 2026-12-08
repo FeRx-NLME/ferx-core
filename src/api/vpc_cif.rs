@@ -43,7 +43,7 @@ use crate::diagnostics::EngineError;
 use crate::stats::cif::{aalen_johansen, vpc_band_cif, CifCurve};
 use crate::stats::km::{band_over, VpcBand};
 use crate::types::{CompiledModel, ModelParameters, ObsRecord, Population, SimOutcome};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const WHO: Entry = Entry::Cif;
 
@@ -157,9 +157,9 @@ fn observed_cause_rows(
 ) -> Result<(Vec<ObsRow>, Vec<usize>, Vec<Option<f64>>, Vec<String>), EngineError> {
     let list = cmts.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
     let mut picked: Vec<(String, f64, usize, Option<f64>)> = Vec::new();
-    let mut seen: HashMap<&str, ()> = HashMap::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for s in &population.subjects {
-        if seen.insert(s.id.as_str(), ()).is_some() {
+        if !seen.insert(s.id.as_str()) {
             return Err(duplicate_id(WHO, &s.id));
         }
         // Per cause: the (time, is an event) of each of its records.

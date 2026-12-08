@@ -768,13 +768,17 @@ fn a_non_finite_literal_centre_is_an_error() {
 #[test]
 fn a_malformed_theta_clause_is_an_error() {
     let e = err("  WT continuous", "  CL ~ WT power(center = 70) => THETA_WT");
-    assert!(e.contains("expected `=> NAME(init, lower, upper)`"), "{e}");
+    assert!(e.contains("expected `=> NAME(init[, lower, upper])`"), "{e}");
 
     let e = err("  WT continuous", "  CL ~ WT power(center = 70) => T(0.75, low, 10)");
     assert!(e.contains("`low` is not a number"), "{e}");
 
+    // `NaN` would read as `NAME(init)`'s "no bounds stated" (#2864).
+    let e = err("  WT continuous", "  CL ~ WT power(center = 70) => T(1, nan, nan)");
+    assert!(e.contains("`nan` is not a number"), "{e}");
+
     let e = err("  WT continuous", "  CL ~ WT power(center = 70) => T(0.75, -10)");
-    assert!(e.contains("needs exactly (init, lower, upper)"), "{e}");
+    assert!(e.contains("needs (init) or (init, lower, upper)"), "{e}");
 
     let e = err("  WT continuous", "  CL ~ WT power(center = 70) => ");
     assert!(e.contains("empty `=>` clause"), "{e}");
@@ -1162,4 +1166,68 @@ fn the_two_operators_are_still_one_line_per_pair() {
     let e =
         err("  WT continuous", "  CL ~ WT linear(center = 70)\n  CL ~ WT linear(center = 70) +");
     assert!(e.contains("declared more than once"), "{e}");
+}
+
+/// #2864: `=> NAME(init)` names the θ and sets its init, and keeps the bounds the form
+/// gives it with no clause, per θ and by position: what `SeedInits` writes for a fitted
+/// coefficient. A part that states its bounds keeps them.
+#[test]
+fn an_init_only_theta_clause_keeps_the_form_default_bounds() {
+    let bounds = |s: &CovariateModelSpec| -> Vec<(String, f64, f64, f64)> {
+        s.relations[0].thetas.iter().map(|t| (t.name.clone(), t.init, t.lower, t.upper)).collect()
+    };
+    let bare = spec("  WT continuous", "  CL ~ WT power(center = 70)");
+    let seeded = spec("  WT continuous", "  CL ~ WT power(center = 70) => THETA_CL_WT(0.82)");
+    assert_eq!(bounds(&seeded), [("THETA_CL_WT".into(), 0.82, -100.0, 1e6)]);
+    assert_eq!(bounds(&bare)[0].2..bounds(&bare)[0].3, -100.0..1e6);
+    let levels = "  SEX categorical(levels = [0, 1, 2])";
+    let cat = spec(levels, "  CL ~ SEX categorical(ref = 0) => A(0.1), B(0.2, -0.5, 0.5)");
+    assert_eq!(bounds(&cat), [("A".into(), 0.1, -1.0, 5.0), ("B".into(), 0.2, -0.5, 0.5)]);
+    // Bounds still to bind from data: unresolved, as with no clause, with no `NaN` bound left.
+    let lin = spec("  WT continuous", "  CL ~ WT linear(center = 70) => T(0.01)");
+    assert!(lin.generated_thetas.is_empty() && lin.relations[0].thetas.is_empty());
+    assert_eq!(lin.unresolved().len(), 1);
+}
+
+/// #3228: a categorical part may name its level (`level = v`, what `SeedInits` writes),
+/// and is then tied to that level by value, not by position. A clause that names a level
+/// the covariate does not offer as a non-reference level, misses one, names one twice, or
+/// names levels on some parts only is refused by name; so is `level` off a categorical.
+#[test]
+fn a_categorical_part_that_names_its_level_is_matched_by_level() {
+    let levels = "  SEX categorical(levels = [0, 1, 2])";
+    let got = |s: &CovariateModelSpec| -> Vec<(String, Option<f64>)> {
+        s.relations[0].thetas.iter().map(|t| (t.name.clone(), t.level)).collect()
+    };
+    // Written out of order: each θ still contrasts the level it names.
+    let swapped =
+        spec(levels, "  CL ~ SEX categorical(ref = 0) => A(0.1, level = 2), B(0.2, level = 1)");
+    assert_eq!(got(&swapped), [("A".into(), Some(2.0)), ("B".into(), Some(1.0))]);
+    let desugared = cl_line(&swapped);
+    assert!(desugared.contains("SEX == 2") && desugared.contains("A"), "{desugared}");
+    // With bounds, and `level` in any position.
+    let bounded = spec(
+        levels,
+        "  CL ~ SEX categorical(ref = 0) => A(level = 1, 0.1, -0.5, 0.5), B(0.2, level = 2)",
+    );
+    assert_eq!(bounded.relations[0].thetas[0].lower, -0.5);
+    assert_eq!(got(&bounded), [("A".into(), Some(1.0)), ("B".into(), Some(2.0))]);
+
+    let e = err(levels, "  CL ~ SEX categorical(ref = 0) => A(0.1, level = 3), B(0.2, level = 1)");
+    assert!(e.contains("`A` names level 3, which is not one") && e.contains("[1, 2]"), "{e}");
+    // The reference is not a non-reference level.
+    let e = err(levels, "  CL ~ SEX categorical(ref = 1) => A(0.1, level = 1), B(0.2, level = 2)");
+    assert!(e.contains("`A` names level 1, which is not one") && e.contains("[0, 2]"), "{e}");
+    let e = err(levels, "  CL ~ SEX categorical(ref = 0) => A(0.1, level = 1)");
+    assert!(e.contains("names no θ for level 2"), "{e}");
+    let e = err(levels, "  CL ~ SEX categorical(ref = 0) => A(0.1, level = 1), B(0.2, level = 1)");
+    assert!(e.contains("level 1 is named more than once"), "{e}");
+    let e = err(levels, "  CL ~ SEX categorical(ref = 0) => A(0.1, level = 1), B(0.2)");
+    assert!(e.contains("`B` names no level"), "{e}");
+    let e = err("  WT continuous", "  CL ~ WT power(center = 70) => T(0.1, level = 1)");
+    assert!(e.contains("only a categorical relation"), "{e}");
+    let e = err(levels, "  CL ~ SEX categorical(ref = 0) => A(0.1, level = x), B(0.2, level = 2)");
+    assert!(e.contains("level `x` is not a number"), "{e}");
+    let e = err(levels, "  CL ~ SEX categorical(ref = 0) => A(0.1, level = 1, level = 2)");
+    assert!(e.contains("`level` is given more than once"), "{e}");
 }

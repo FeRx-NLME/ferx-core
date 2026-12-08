@@ -1048,7 +1048,7 @@ const COV_STENCIL_ODE_MAX_STEPS_FACTOR: usize = 10;
 ///
 /// Keyed on the twin's *existence*, not on [`OdeToleranceFacts::from_route`]'s per-subject
 /// walk: the flip-flop reroute ([`crate::pk::effective_model_for_eval`]) is decided per
-/// `(θ, η)`, so a transit / inverse-Gaussian subject can reach its twin at a perturbed stencil
+/// `(θ, η)`, so an inverse-Gaussian subject can reach its twin at a perturbed stencil
 /// point only, which no per-subject prediction sees (#520 review). Arming the override on a
 /// model whose subjects never integrate changes no number; it costs a pool lease.
 fn cov_ode_override(
@@ -7064,3 +7064,7 @@ mod tests {
         assert_starts_at_modes("S-matrix FD score", &rec, |_| true, &pop, &etas, &kappas);
     }
 }
+
+#[cfg(test)]
+#[path = "covariance_multidose_fd_tests.rs"]
+mod multidose_fd_tests;

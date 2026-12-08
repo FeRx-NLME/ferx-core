@@ -789,9 +789,13 @@ fn legacy_step(
     obj: &dyn Fn(&[f64]) -> f64, grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &[f64], d: &[f64],
     g: &[f64], n: usize, f0: f64,
 ) -> (f64, f64, Option<Vec<f64>>) {
-    match exact_step_verified_by_gradient(obj, None, grad, x, d, f0, g, None, false) {
-        Verdict::Verified(fc, gc) => (1.0, fc, Some(gc)),
-        Verdict::Rejected(g_full) => {
+    match exact_step_verified_by_gradient(obj, None, grad, x, d, f0, g, None, false, &|| false) {
+        Some(Verdict::Verified(fc, gc)) => (1.0, fc, Some(gc)),
+        verdict => {
+            let g_full = match verdict {
+                Some(Verdict::Rejected(g_full)) => g_full,
+                _ => None,
+            };
             let (alpha, f) = legacy_line_search(obj, x, d, g, n, f0);
             (alpha, f, if alpha == 1.0 { g_full } else { None })
         }
@@ -2319,7 +2323,13 @@ fn cached_schedule_inner_loop_matches_uncached() {
 /// A transit model whose `[parameters]` block is spelled by the caller, so the only thing
 /// that differs between the two sides of the flip-flop gate is `(TVCL, TVV, TVMTT, TVN)`.
 fn flip_flop_transit_model(cl: f64, v: f64, mtt: f64, n: f64) -> CompiledModel {
-    let src = format!(
+    crate::parser::model_parser::parse_model_string(&flip_flop_transit_src(cl, v, mtt, n))
+        .expect("1-cpt transit model with a proportional error parses")
+}
+
+/// [`flip_flop_transit_model`]'s source.
+fn flip_flop_transit_src(cl: f64, v: f64, mtt: f64, n: f64) -> String {
+    format!(
         "[parameters]
   theta TVCL({cl}, 0.1, 100.0)
   theta TVV({v}, 5.0, 500.0)
@@ -2344,9 +2354,42 @@ fn flip_flop_transit_model(cl: f64, v: f64, mtt: f64, n: f64) -> CompiledModel {
 [fit_options]
   method = focei
 "
-    );
-    crate::parser::model_parser::parse_model_string(&src)
-        .expect("1-cpt transit model with a proportional error parses")
+    )
+}
+
+/// [`flip_flop_transit_model`] as inverse-Gaussian absorption, `MAT = mat`, `CV² = cv2`
+/// (abscissa `1/(2·MAT·CV²)`): since #3258 transit has no flip-flop reroute, so the switch
+/// these tests pin is IG's.
+fn flip_flop_ig_model(cl: f64, v: f64, mat: f64, cv2: f64) -> CompiledModel {
+    flip_flop_ig_model_with(cl, v, mat, cv2, "")
+}
+
+/// [`flip_flop_ig_model`] with `extra` appended to its `[fit_options]`.
+fn flip_flop_ig_model_with(cl: f64, v: f64, mat: f64, cv2: f64, extra: &str) -> CompiledModel {
+    let src = flip_flop_transit_src(cl, v, mat, cv2).replace(
+        "pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)",
+        "pk one_cpt_ig(cl=CL, v=V, mat=MTT, cv2=NTR)",
+    ) + extra;
+    crate::parser::model_parser::parse_model_string(&src).expect("1-cpt IG model parses")
+}
+
+/// The IG crossing fixture: [`flip_flop_ig_model`] at `(TVCL, 110, MAT 24, CV² 0.5)` —
+/// abscissa `1/(2·24·0.5) = 0.0417`, so `ke = TVCL/110` is in domain at `η = 0` for
+/// `TVCL ≤ 4.5` — with a subject whose six observations are the model's own prediction at
+/// `η_CL = 0.3`, so the mode lands past the abscissa (`η̂_CL ≈ 0.54` at `TVCL = 4`) and a cold
+/// solve crosses into the ODE twin partway through its search (#3258: IG's reroute is the one
+/// left; the transit #1521 fixture no longer crosses anything).
+fn ig_crossing_fixture(tvcl: f64) -> (CompiledModel, Subject) {
+    let m = flip_flop_ig_model(tvcl, 110.0, 24.0, 0.5);
+    let mut subject = flip_flop_transit_subject();
+    subject.obs_times = vec![1.1, 4.29, 8.0, 15.06, 27.78, 48.0];
+    let n = subject.obs_times.len();
+    subject.obs_cmts = vec![1; n];
+    subject.cens = vec![0; n];
+    subject.occasions = vec![1; n];
+    subject.observations =
+        crate::pk::compute_predictions_with_tv(&m, &subject, &m.default_params.theta, &[0.3, 0.0]);
+    (m, subject)
 }
 
 /// Subject 2 of `data/datsim_oral.csv`, verbatim — one of the 16 subjects that #1519
@@ -2375,12 +2418,15 @@ fn flip_flop_transit_subject() -> Subject {
 /// blind to the parameter-dependent flip-flop reroute. That blindness is asserted directly
 /// (it reads `false` on *both* sides), so a reader cannot mistake the old spelling for one
 /// that merely needed different parameters.
+///
+/// Since #3258 the reroute is IG's alone, so the fixture is IG; the same flipped point as
+/// transit is served in closed form and must keep `gnorm < tol` (the negative, last).
 #[test]
 fn inner_stall_enabled_at_straddles_the_flip_flop_abscissa() {
-    // ke = 5/50 = 0.1 against KTR = (3+1)/1 = 4 — in domain, closed form.
-    let in_domain = flip_flop_transit_model(5.0, 50.0, 1.0, 3.0);
-    // ke = 80/110 = 0.727 against KTR = (0+1)/24 = 0.0417 — flip-flop, ODE twin.
-    let flipped = flip_flop_transit_model(80.0, 110.0, 24.0, 0.0);
+    // ke = 5/50 = 0.1 against 1/(2·1·0.25) = 2 — in domain, closed form.
+    let in_domain = flip_flop_ig_model(5.0, 50.0, 1.0, 0.25);
+    // ke = 80/110 = 0.727 against 1/(2·24·1) = 0.0208 — flip-flop, ODE twin.
+    let flipped = flip_flop_ig_model(80.0, 110.0, 24.0, 1.0);
     let subject = flip_flop_transit_subject();
     let eta = [0.0, 0.0];
 
@@ -2414,42 +2460,68 @@ fn inner_stall_enabled_at_straddles_the_flip_flop_abscissa() {
         inner_stall_enabled_at(&flipped, &subject, &flipped.default_params.theta, &eta),
         "a flip-flop subject's objective is an RK45 solve and must get the stall stop"
     );
+    // ke = 0.727 against KTR = (0+1)/24 = 0.0417: transit flip-flop, served in closed form.
+    let transit = flip_flop_transit_model(80.0, 110.0, 24.0, 0.0);
+    assert!(
+        !inner_stall_enabled_at(&transit, &subject, &transit.default_params.theta, &eta),
+        "#3258: a transit flip-flop subject is exact and must keep `gnorm < tol`"
+    );
 }
 
-/// The behavioural regression, on the same subject and parameters the measurement used: a
-/// flip-flop-rerouted subject's inner solve must terminate on the objective-stall stop
-/// rather than exhausting its budget and buying the Nelder-Mead recovery -- which does not
-/// merely cost time, it *moves* the returned eta_hat to a worse point.
+/// The behavioural regression: a flip-flop-rerouted subject's inner solve must terminate on the
+/// objective-stall stop rather than exhausting its budget and buying the Nelder-Mead recovery
+/// -- which does not merely cost time, it *moves* the returned eta_hat to a worse point.
 ///
-/// Measured on this fixture, cold start, `inner_tol = 1e-6`:
+/// #1519 measured it on a transit subject; since #3258 transit flip-flop is a closed form, so the
+/// fixture is the IG crossing fixture (`TVCL = 4.5`) solved from a start already past the
+/// abscissa (`η_CL = 0.4`), where the objective is the twin's RK45 solve from iteration 0. IG's
+/// `igd()` twin is non-stiff, so at default tolerance its noise never blocks `gnorm < tol` and the
+/// gate cannot be seen; the twin here runs at `ode_reltol = 1e-2`, which restores the noise
+/// floor the stall stop exists for. Measured, `inner_tol = 1e-6`:
 ///
 /// | | `used_fallback` | gradient L2 norm at the returned eta_hat |
 /// |---|---|---|
-/// | with the flip-flop-aware gate | `false` | **1.106e-4** |
-/// | gate reverted to `effective_for` | `true` | **2.368e-1** (2100x worse) |
+/// | with the flip-flop-aware gate | `false` | **8.1e-3** |
+/// | gate blind to the reroute (`EvalRoute::at` keyed on `effective_for`) | `true` | **9.3e-2** |
 ///
-/// so the bound below is set at `1e-3` -- 9x headroom over the realised 1.106e-4, and 236x
-/// below the 2.368e-1 the mutation produces. `used_fallback` is asserted as well because it
-/// names the mechanism; the norm is asserted because a future recovery that happened not to
-/// set that flag would still have to land somewhere sane.
+/// so the norm bound is `2e-2`: 2.5x over the realised value, 4.6x under the mutation's.
+///
+/// `used_fallback` is asserted because it names the mechanism; the norm because a future
+/// recovery that happened not to set that flag would still have to land somewhere sane.
 ///
 /// The in-domain arm is asserted in the same test so a mutation that switches the stall stop
 /// on *unconditionally* -- which would silence the flipped arm just as well -- reddens it
 /// too: an exact closed-form objective must still stop on `gnorm < tol`, not on a plateau.
 #[test]
 fn a_flip_flop_subject_stops_instead_of_falling_back_to_nelder_mead() {
-    let subject = flip_flop_transit_subject();
+    let (_, subject) = ig_crossing_fixture(4.5);
+    let flipped = flip_flop_ig_model_with(
+        4.5,
+        110.0,
+        24.0,
+        0.5,
+        "  ode_reltol = 1e-2\n  ode_abstol = 1e-4\n",
+    );
     let gnorm_at = |m: &CompiledModel, p: &crate::types::ModelParameters, eta: &[f64]| -> f64 {
         let g = analytic_eta_nll_gradient(m, &subject, &p.theta, eta, &p.omega, &p.sigma.values)
-            .expect("the analytic eta-gradient is in scope for a 1-cpt transit subject");
+            .expect("the analytic eta-gradient is in scope for a 1-cpt IG subject");
         let n = grad_norm_metric(&g, None);
         assert!(n.is_finite(), "the gradient at the returned eta_hat must be finite");
         n
     };
 
-    let flipped = flip_flop_transit_model(80.0, 110.0, 24.0, 0.0);
     let flipped_params = flipped.default_params.clone();
-    let res = find_ebe(&flipped, &subject, &flipped_params, 200, 1e-6, None, None, 0);
+    let start = [0.4_f64, 0.0];
+    assert!(
+        crate::pk::absorption_flip_flop_at(&flipped, &subject, &flipped_params.theta, &start),
+        "fixture drift: the start must be past the abscissa"
+    );
+    let res = find_ebe(&flipped, &subject, &flipped_params, 200, 1e-6, Some(&start), None, 0);
+    eprintln!(
+        "#3258 stall: fallback {} gnorm {:e}",
+        res.used_fallback,
+        gnorm_at(&flipped, &flipped_params, res.eta.as_slice())
+    );
     assert!(
         !res.used_fallback,
         "the flip-flop subject's inner solve ran out of budget and recovered with \
@@ -2459,14 +2531,14 @@ fn a_flip_flop_subject_stops_instead_of_falling_back_to_nelder_mead() {
     assert!(res.converged, "the stall stop must report a terminated solve");
     let flipped_gnorm = gnorm_at(&flipped, &flipped_params, res.eta.as_slice());
     assert!(
-        flipped_gnorm < 1e-3,
+        flipped_gnorm < 2e-2,
         "the stall stop must return the BFGS descent point, not a Nelder-Mead excursion \
-         (norm = {flipped_gnorm:e}, realised with the fix: 1.106e-4)"
+         (norm = {flipped_gnorm:e})"
     );
 
     // The other side of the gate: an in-domain closed-form subject is exact, reaches
     // `gnorm < tol`, and must not be handed the stall stop by this change.
-    let in_domain = flip_flop_transit_model(5.0, 50.0, 1.0, 3.0);
+    let in_domain = flip_flop_ig_model(5.0, 50.0, 1.0, 0.25);
     let in_params = in_domain.default_params.clone();
     let exact = find_ebe(&in_domain, &subject, &in_params, 200, 1e-6, None, None, 0);
     assert!(
@@ -2482,7 +2554,12 @@ fn a_flip_flop_subject_stops_instead_of_falling_back_to_nelder_mead() {
 }
 
 /// The crossing case, found in review of PR #1521: a solve that **starts in domain and
-/// enters the flip-flop regime partway through the search**.
+/// enters the flip-flop regime partway through the search**. Since #3258 it is the IG crossing
+/// fixture ([`ig_crossing_fixture`]); the table below is #1521's transit measurement, and the
+/// IG one: returned `η_CL` 0.5446694 / 0.5600088, `used_fallback` `false` / `false` with the
+/// latched gate; with the gate blind to the reroute the `TVCL = 4` solve falls back (`true`),
+/// which is the kill. Against the forced-stall-on reference: 4.7e-5 (`TVCL = 4`, the two
+/// solves' different plateau stops) and 1.1e-9; the bound below is `1e-4`.
 ///
 /// The first cut of this fix read the reroute once, at the solve's start point, so a
 /// subject whose `eta` walks across the abscissa mid-search kept the exact `gnorm < tol`
@@ -2508,18 +2585,17 @@ fn a_flip_flop_subject_stops_instead_of_falling_back_to_nelder_mead() {
 /// model and theta, warm-started at `eta = [0.40, 0]` — already past the abscissa, asserted
 /// below — so its start-point gate is on from iteration 0 whatever the latch does.
 ///
-/// Realised max-abs agreement against that reference: **3.708e-7** (`TVCL = 4.0`) and
-/// **2.660e-6** (`TVCL = 4.5`). The bound is `1e-5`: 3.8x headroom over the worse of the
-/// two. The residual is the two solves' different start points, not the stall policy.
+/// Realised max-abs agreement against that reference (#1521, transit): **3.708e-7** and
+/// **2.660e-6**; on the IG fixture (#3258): 4.7e-5 and 1.1e-9, so the bound is `1e-4` (2x).
+/// The residual is the two solves' different start points, not the stall policy.
 #[test]
 fn a_solve_that_crosses_the_flip_flop_abscissa_mid_search_still_stalls() {
-    let subject = flip_flop_transit_subject();
     // Already past the abscissa at every `TVCL` below, so the reference solve has the stall
     // stop on from its own start point.
     let past_the_boundary = [0.40_f64, 0.0];
 
     for tvcl in [4.0_f64, 4.5] {
-        let m = flip_flop_transit_model(tvcl, 110.0, 24.0, 0.0);
+        let (m, subject) = ig_crossing_fixture(tvcl);
         let p = m.default_params.clone();
         let cold = vec![0.0; m.n_eta];
 
@@ -2565,10 +2641,11 @@ fn a_solve_that_crosses_the_flip_flop_abscissa_mid_search_still_stalls() {
             );
             acc.max((a - b).abs())
         });
+        eprintln!("#3258 crossing TVCL = {tvcl}: {worst:e} from the forced-stall-on reference");
         assert!(
-            worst < 1e-5,
+            worst < 1e-4,
             "TVCL = {tvcl}: the crossing solve landed {worst:e} from the forced-stall-on \
-             reference (realised on this fixture: 3.708e-7 and 2.660e-6)"
+             reference"
         );
     }
 }
@@ -4582,33 +4659,49 @@ fn a_step_onto_an_ode_objective_has_its_pair_judged_as_ode() {
 /// | ODE at its noise floor (not improving) | 0 | noise-floor verified step, its gradient reused |
 /// | ODE, gradient still improving | 0 | ordinary line search, shorter step, nothing reused |
 /// | ODE at its noise floor | ¾ of the start's | converged at the floor |
+/// | ODE, exact gradient, still improving | 0 | gradient-verified step, its gradient reused |
+/// | ODE, exact gradient, at its noise floor | ¾ of the start's | converged at the floor, one gradient |
+/// | ODE, exact gradient here, FD at the end point | 0 | ordinary line search, shorter step |
 /// | exact, ascent direction | — | failed |
+///
+/// The exact-gradient ODE rows are #3282's: without them the improving row's shorter step is
+/// the one the warm re-solve took, and the floor row asks the gradient twice at one point.
 #[test]
 fn choose_step_takes_each_arm() {
     let lambda = 256.0;
     let x0 = 2f64.powi(-23);
     let g0 = [lambda * x0];
     let f0 = 10.0 + 0.5 * lambda * x0 * x0;
-    let grad = |x: &[f64]| vec![lambda * x[0]];
-    let run = |end: f64, d: f64, stall: bool, improving: bool| {
-        let obj = move |x: &[f64]| {
-            10.0 + 0.5 * lambda * x[0] * x[0] + if x[0] == end { 5e-11 } else { 0.0 }
+    let grads = std::cell::Cell::new(0usize);
+    let grad = |x: &[f64]| {
+        grads.set(grads.get() + 1);
+        vec![lambda * x[0]]
+    };
+    let run_with =
+        |end: f64, d: f64, stall: bool, exact_grad: &dyn Fn() -> bool, improving: bool| {
+            let obj = move |x: &[f64]| {
+                10.0 + 0.5 * lambda * x[0] * x[0] + if x[0] == end { 5e-11 } else { 0.0 }
+            };
+            let mut buf = [0.0];
+            grads.set(0);
+            choose_step(
+                &obj,
+                None,
+                &grad,
+                &[x0],
+                &[d],
+                &g0,
+                f0,
+                None,
+                stall,
+                exact_grad,
+                improving,
+                &mut buf,
+                false,
+            )
         };
-        let mut buf = [0.0];
-        choose_step(
-            &obj,
-            None,
-            &grad,
-            &[x0],
-            &[d],
-            &g0,
-            f0,
-            None,
-            stall,
-            improving,
-            &mut buf,
-            false,
-        )
+    let run = |end: f64, d: f64, stall: bool, improving: bool| {
+        run_with(end, d, stall, &|| false, improving)
     };
     let newton = -x0;
     match run(0.0, newton, false, false) {
@@ -4641,6 +4734,31 @@ fn choose_step_takes_each_arm() {
         matches!(run(0.75 * x0, short, true, false), StepChoice::ConvergedAtFloor),
         "ODE floor, ∇ not halved: converged at the floor"
     );
+    assert_eq!(grads.get(), 1, "ODE floor: the full step's gradient, once");
+    match run_with(0.0, newton, true, &|| true, true) {
+        StepChoice::Step { alpha, g_new, .. } => {
+            assert_eq!(alpha, 1.0, "ODE, exact gradient, improving: the verified full step");
+            assert_eq!(
+                g_new,
+                Some(vec![0.0]),
+                "ODE, exact gradient, improving: the end point's gradient is handed back"
+            );
+        }
+        _ => panic!("ODE, exact gradient, improving: the verified step must be taken"),
+    }
+    assert!(
+        matches!(run_with(0.75 * x0, short, true, &|| true, false), StepChoice::ConvergedAtFloor),
+        "ODE floor, exact gradient, ∇ not halved: converged at the floor"
+    );
+    assert_eq!(grads.get(), 1, "ODE floor, exact gradient: the full step's gradient, once");
+    // Provenance (#3282 review): exact at the start, finite differences at the end point (the
+    // first gradient this call takes). Not a verification: the line search's shorter step.
+    match run_with(0.0, newton, true, &|| grads.get() == 0, true) {
+        StepChoice::Step { alpha, .. } => {
+            assert!(alpha < 1.0, "ODE, FD at the end point: not verified, α = {alpha}");
+        }
+        _ => panic!("ODE, FD at the end point: the line search must take a step"),
+    }
     assert!(
         matches!(run(0.0, x0, false, false), StepChoice::Failed),
         "an ascent direction: failed"
@@ -5937,6 +6055,7 @@ fn inner_drivers_stop_on_repeated_exact_non_moves() {
                 None,
                 &never_stall,
                 false,
+                &|| false,
                 false,
             )
         } else {
@@ -5952,6 +6071,7 @@ fn inner_drivers_stop_on_repeated_exact_non_moves() {
                 None,
                 &never_stall,
                 false,
+                &|| false,
                 false,
             )
         };
@@ -6004,6 +6124,7 @@ fn inner_drivers_do_not_call_a_moving_gradient_stuck() {
                     None,
                     &never_stall,
                     false,
+                    &|| false,
                     false,
                 )
             } else {
@@ -6019,6 +6140,7 @@ fn inner_drivers_do_not_call_a_moving_gradient_stuck() {
                     None,
                     &never_stall,
                     false,
+                    &|| false,
                     false,
                 )
             };
@@ -6056,10 +6178,25 @@ fn inner_drivers_do_not_call_a_moving_iterate_stuck() {
                 None,
                 &never_stall,
                 false,
+                &|| false,
                 false,
             )
         } else {
-            lbfgs_run(&obj, None, &grad, &mut x, 2, 60, 1e-20, m, None, &never_stall, false, false)
+            lbfgs_run(
+                &obj,
+                None,
+                &grad,
+                &mut x,
+                2,
+                60,
+                1e-20,
+                m,
+                None,
+                &never_stall,
+                false,
+                &|| false,
+                false,
+            )
         };
         let name = if dense { "dense BFGS" } else { "L-BFGS" };
         assert_ne!(exit, InnerExit::Stuck, "{name}: the iterate moved to {x:?}");
@@ -6094,10 +6231,25 @@ fn inner_drivers_do_not_call_a_cumulative_drift_stuck() {
                 None,
                 &never_stall,
                 false,
+                &|| false,
                 false,
             )
         } else {
-            lbfgs_run(&obj, None, &grad, &mut x, 2, 30, 1e-20, m, None, &never_stall, false, false)
+            lbfgs_run(
+                &obj,
+                None,
+                &grad,
+                &mut x,
+                2,
+                30,
+                1e-20,
+                m,
+                None,
+                &never_stall,
+                false,
+                &|| false,
+                false,
+            )
         };
         let name = if dense { "dense BFGS" } else { "L-BFGS" };
         assert_ne!(exit, InnerExit::Stuck, "{name}: the iterate drifted to {x:?}");
@@ -6816,22 +6968,22 @@ fn an_fd_inner_search_takes_the_integrating_step_only_where_the_solve_finishes()
     }
 }
 
-/// #2868 on a closed form with an ODE twin: a transit subject earns the integrating step only
+/// #2868 on a closed form with an ODE twin: an IG subject (transit's since #3258 never reaches
+/// its twin by flip-flop) earns the integrating step only
 /// at an iterate the twin serves. The fixture is the crossing case above, whose search starts
 /// in the closed form's domain and ends past the flip-flop abscissa, so one solve has a
 /// roundoff leg and an integrating leg. The model-level gate is open throughout (asserted), so
 /// the first call's roundoff step is the per-iterate filter's alone: dropping it hands every
 /// call `1e-3`, and a filter that never opens hands none of them `1e-3`.
 #[test]
-fn a_transit_fd_search_takes_the_integrating_step_only_past_the_flip_flop_abscissa() {
-    let subject = flip_flop_transit_subject();
-    let mut m = flip_flop_transit_model(4.0, 110.0, 24.0, 0.0);
+fn an_ig_fd_search_takes_the_integrating_step_only_past_the_flip_flop_abscissa() {
+    let (mut m, subject) = ig_crossing_fixture(4.0);
     m.gradient_method = GradientMethod::Fd;
     let p = m.default_params.clone();
     assert_eq!(
         model_integrating_fd_step(&m),
         Some(1e-3),
-        "the transit model counts its ODE twin as its integrator"
+        "the IG model counts its ODE twin as its integrator"
     );
 
     arm_ebe_fd_calls();
@@ -7017,14 +7169,14 @@ fn lagged_closed_form_memo_holds_native_values_only() {
     assert!(control.0 > 0, "the lag-free closed form stopped memoising");
 }
 
-/// The effective model is decided at each evaluation, not once per solve: a transit solve that
-/// starts in the closed form's domain and crosses into its ODE twin (the #1521 fixture) must put
-/// no fused value in the memo at an ODE-twin point, where plan and native integrations differ.
+/// The effective model is decided at each evaluation, not once per solve: an IG solve that
+/// starts in the closed form's domain and crosses into its ODE twin ([`ig_crossing_fixture`];
+/// transit has no such crossing since #3258) must put no fused value in the memo at an ODE-twin
+/// point, where plan and native integrations differ.
 #[test]
 fn memo_holds_no_plan_value_once_a_solve_crosses_into_the_ode_twin() {
-    let subject = flip_flop_transit_subject();
     for tvcl in [4.0_f64, 4.5] {
-        let m = flip_flop_transit_model(tvcl, 110.0, 24.0, 0.0);
+        let (m, subject) = ig_crossing_fixture(tvcl);
         let p = m.default_params.clone();
         let b = MEMO_PLAN_PUTS_NON_NATIVE.with(|c| c.get());
         let res = find_ebe(&m, &subject, &p, 200, 1e-6, None, None, 0);

@@ -3389,7 +3389,7 @@ mod tests {
     /// with the labels of `ode/predictions.rs` `chz_threshold_state_labels`), each with the
     /// diagnosis sentence and the advice the warning must carry for it.
     #[cfg(feature = "survival")]
-    const SOLVE_FAILED_REASONS: [(&str, Diagnosis, &str); 8] = [
+    const SOLVE_FAILED_REASONS: [(&str, Diagnosis, &str); 9] = [
         (
             "[odes] state `blowup` became non-finite before t=2.500017; step budget (10000) \
              exhausted before reaching t_end=30.000000 (reached t=2.500017)",
@@ -3397,6 +3397,11 @@ mod tests {
             ODES,
         ),
         ("the cumulative hazard became non-finite at t=2.000000", Diagnosis::HazardNonFinite, BOTH),
+        (
+            "[odes] state `blowup` and the cumulative hazard became non-finite at t=2.000000",
+            Diagnosis::Both,
+            BOTH,
+        ),
         (
             "the cumulative hazard decreased (0.500000 → 0.400000) over [1.000000, 1.100000]: \
              non-monotone accumulator (negative rate / hazard)",

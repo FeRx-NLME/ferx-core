@@ -174,8 +174,8 @@ pub(crate) fn subject_adjoint_packed_gradient(
 pub(super) struct Scoped<'m> {
     pub model: &'m CompiledModel,
     /// The engine production evaluates FOCE's typical-value variance `R⁰ = f(η = 0)` on: the
-    /// model resolved at `η = 0`, which a closed-form absorption model near its flip-flop switch
-    /// may route differently from `model` (resolved at `η̂`).
+    /// model resolved at `η = 0`, which an IG closed-form absorption model near its flip-flop
+    /// switch may route differently from `model` (resolved at `η̂`).
     pub pop_model: &'m CompiledModel,
     pub params: &'m ModelParameters,
     pub width: usize,
@@ -1605,7 +1605,10 @@ fn record_analytic<T: VmNum>(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], th: &ThetaLeaves<'_, T>,
     et: &[T],
 ) -> Option<Vec<T>> {
-    if !closed_form_serves(model, subject) || closed_form_reshapes_f_window(model, subject) {
+    if !closed_form_serves(model, subject)
+        || closed_form_reshapes_f_window(model, subject)
+        || closed_form_init_reseeds_per_row(model, subject)
+    {
         return None;
     }
     let prog = crate::sens::provider::analytic_param_program(model)?;
@@ -1710,6 +1713,17 @@ fn record_ode_iov<T: VmNum>(
 /// walk, whose dose resolution carries the stretched window as a moving boundary.
 fn closed_form_reshapes_f_window(model: &CompiledModel, subject: &Subject) -> bool {
     model.has_bioavailability() && subject.has_rate_defined_infusion()
+}
+
+/// An analytic `init(...)` re-seeded at a reset row whose `$PK` inputs can differ from the
+/// `t = 0` ones: the row carries its own covariates, or the model reads `TIME`. Production
+/// evaluates the re-seed's amount and decay at that row (#3304), which the static
+/// superposition's one snapshot cannot, so these subjects take the closed-form event walk.
+fn closed_form_init_reseeds_per_row(model: &CompiledModel, subject: &Subject) -> bool {
+    !model.analytical_init.is_empty()
+        && subject.has_resets()
+        && (!subject.reset_covariates.is_empty()
+            || crate::parser::model_parser::compiled_model_uses_time_builtin(model))
 }
 
 /// What either closed-form recorder needs from the model and subject, beyond its own
@@ -1913,31 +1927,30 @@ fn record_analytic_events<T: VmNum>(
         &at_pk_only,
         &slot_dual,
     )?;
-    // Analytic `init(...)` impulses before scaling: the amount at the subject-static `t = 0`
-    // parameters (BSV η only under IOV, as `predict_iov`); the decay at those parameters,
-    // or under IOV at each observation's own occasion parameters.
+    // Analytic `init(...)` impulses before scaling, each at its lay-down record's inputs (the
+    // first record's `t = 0` snapshot or the reset row's, #3304): the amount with BSV η only
+    // under IOV (κ = 0, as `predict_iov`), the decay at the same inputs, under IOV with each
+    // observation's occasion κ.
     if !model.analytical_init.is_empty() {
-        let n_slots =
-            (model.pk_param_fn)(theta, &eta[..n_eta], &subject.covariates, 0.0).values.len();
-        let pk0 = (model.pk_param_fn)(theta, &eta[..n_eta], &subject.covariates, 0.0);
-        let mut e0: Vec<T> = et[..n_eta].to_vec();
-        e0.extend(std::iter::repeat_n(T::from_f64(0.0), if iov { model.n_kappa } else { 0 }));
-        let amount: Vec<T> = taped_params(model, prog, n_slots, th, &e0, &subject.covariates)
-            .iter()
-            .zip(&pk0.values)
-            .map(|(d, &v)| d.unwrap_or(T::from_f64(v)))
-            .collect();
-        let decay: Option<Vec<Vec<T>>> =
-            iov.then(|| obs.iter().map(|&s| snaps[s].1.clone()).collect());
-        pv::add_closed_form_init_g(
-            model,
-            subject,
-            th,
-            &et[..n_eta],
-            &amount,
-            decay.as_deref(),
-            &mut preds,
-        )?;
+        let t_first = crate::ode::predictions::subject_integration_start(subject);
+        let amount = |row: Option<usize>| {
+            let (cov, time) = pv::init_origin_inputs(subject, t_first, row);
+            Some(at(u32::MAX, cov, time).1)
+        };
+        // Once per (origin, occasion): observations sharing both share one recording.
+        let memo: std::cell::RefCell<std::collections::HashMap<(Option<usize>, u32), Vec<T>>> =
+            Default::default();
+        let decay = |row: Option<usize>, j: usize| {
+            let occ = crate::pk::obs_row_occasion(subject, j).unwrap_or(u32::MAX);
+            let mut memo = memo.borrow_mut();
+            let p = memo.entry((row, occ)).or_insert_with(|| {
+                let (cov, time) = pv::init_origin_inputs(subject, t_first, row);
+                at(occ, cov, time).1
+            });
+            Some(p.clone())
+        };
+        let decay: Option<&dyn Fn(Option<usize>, usize) -> Option<Vec<T>>> = iov.then_some(&decay);
+        pv::add_closed_form_init_g(model, subject, th, &et[..n_eta], &amount, decay, &mut preds)?;
     }
     // The Form C readout, after the init impulses (production's order): at each observation's
     // own parameters, beside the depot amount at the occasion's subject-static `t = 0` snapshot
@@ -2103,7 +2116,8 @@ fn record_cells<T: VmNum>(
         // infusion, the `t = 0` static superposition otherwise.
         (false, false)
             if crate::sens::provider::subject_routes_to_event_walk(model, subject)
-                || closed_form_reshapes_f_window(model, subject) =>
+                || closed_form_reshapes_f_window(model, subject)
+                || closed_form_init_reseeds_per_row(model, subject) =>
         {
             record_analytic_events(model, subject, None, theta, eta, th, et)
         }
@@ -2768,7 +2782,7 @@ fn resolve<'m, 'l>(
 }
 
 /// The engine the predictor evaluates `subject` on at `(theta, eta)` (`eta` stacked under
-/// IOV): a closed-form absorption model may route to its ODE twin near its flip-flop switch.
+/// IOV): an IG closed-form absorption model may route to its ODE twin near its flip-flop switch.
 /// [`resolve`] and every polish attempt of [`adjoint_gradient`] ask it at their own point, so
 /// a derivative is recorded on the engine its point routes to (#3234).
 fn engine_at<'m>(
@@ -3471,6 +3485,7 @@ pub(crate) fn ode_states_at_g<T: VmNum>(
                 &modeled_slot,
                 &ode.effective_solver_opts(),
                 disposition,
+                &[],
             )
         };
         let states = if per_record {

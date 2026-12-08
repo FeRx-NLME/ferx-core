@@ -4,6 +4,7 @@ pub mod cancel;
 #[cfg(feature = "survival")]
 pub mod categorical;
 pub(crate) mod cold_sort;
+pub(crate) mod columns;
 pub(crate) mod covariate_stats;
 pub mod diagnostics;
 pub(crate) mod dosing;
@@ -35,6 +36,8 @@ pub mod stats;
 pub mod suggest_start;
 #[cfg(feature = "survival")]
 pub mod survival;
+#[cfg(feature = "survival")]
+pub(crate) mod tte_records;
 pub mod types;
 
 // Deprecated in favour of `bind_from_fit` (#1619); kept for callers pinned to it.
@@ -48,19 +51,19 @@ pub use api::{
     run_model_simulate, run_model_simulate_with_overrides, run_model_with_data,
     run_model_with_data_inits, run_model_with_overrides, simulate, simulate_adaptive,
     simulate_adaptive_from_spec, simulate_adaptive_from_spec_with_inputs,
-    simulate_adaptive_with_inputs, simulate_with_options, simulate_with_options_diag,
-    simulate_with_seed, simulate_with_uncertainty, simulate_with_uncertainty_diag,
-    summarize_adaptive, summarize_contrast, theta_level_map, theta_level_values,
-    validate_model_file, validate_model_file_with, AdaptiveArmLabels, AdaptiveBandStatus,
-    AdaptiveComponentStatus, AdaptiveContrast, AdaptiveDecomposition, AdaptiveDecompositionSkip,
-    AdaptiveInputs, AdaptivePopulationSummary, AdaptivePredictionInterval, AdaptiveQuantiles,
-    AdaptiveRunManifest, AdaptiveSimulateOptions, AdaptiveSimulationResult, AdaptiveSummaryBand,
-    AdaptiveSummaryMetric, AdaptiveSummaryOptions, AdaptiveSummaryRow, AdaptiveSummaryStatistic,
-    AdaptiveVarianceComponent, AdaptiveVarianceLayer, AdaptiveVarianceScope, DrawnParameters,
-    PoolPlan, PredictionOutput, PredictionResult, PreparedRun, ReaderSettings, RunOverrides,
-    SimulateOptions, SimulateUncertaintyOptions, SimulatedParameters, SimulatedSubjectParameters,
-    SimulationOutput, SimulationResult, SuppliedEtas, UncertaintySpec, UnmatchedSubjects,
-    FIT_RAYON_STACK_SIZE,
+    simulate_adaptive_with_inputs, simulate_at_etas_diag, simulate_with_options,
+    simulate_with_options_diag, simulate_with_seed, simulate_with_uncertainty,
+    simulate_with_uncertainty_diag, summarize_adaptive, summarize_contrast, theta_level_map,
+    theta_level_values, validate_model_file, validate_model_file_with, AdaptiveArmLabels,
+    AdaptiveBandStatus, AdaptiveComponentStatus, AdaptiveContrast, AdaptiveDecomposition,
+    AdaptiveDecompositionSkip, AdaptiveInputs, AdaptivePopulationSummary,
+    AdaptivePredictionInterval, AdaptiveQuantiles, AdaptiveRunManifest, AdaptiveSimulateOptions,
+    AdaptiveSimulationResult, AdaptiveSummaryBand, AdaptiveSummaryMetric, AdaptiveSummaryOptions,
+    AdaptiveSummaryRow, AdaptiveSummaryStatistic, AdaptiveVarianceComponent, AdaptiveVarianceLayer,
+    AdaptiveVarianceScope, DrawnParameters, PoolPlan, PredictionOutput, PredictionResult,
+    PreparedRun, ReaderSettings, RunOverrides, SimulateOptions, SimulateUncertaintyOptions,
+    SimulatedParameters, SimulatedSubjectParameters, SimulationOutput, SimulationResult,
+    SuppliedEtas, UncertaintySpec, UnmatchedSubjects, FIT_RAYON_STACK_SIZE,
 };
 pub use cancel::CancelFlag;
 pub use diagnostics::{CheckReport, Diagnostic, EngineError, Severity};

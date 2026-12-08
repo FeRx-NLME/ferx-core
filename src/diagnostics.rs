@@ -68,9 +68,12 @@
 //! | `W_NN_BARE_OUTPUT_START`  | a `[covariate_nn]` block starts with every output-layer bias at 0 over live output weights — the start when it declares no `init` — so each output begins at `activation(0)` whatever parameter it feeds. Read from the start `fit()` is handed, so a warm start stays quiet (#1561) |
 //! | `W_NN_UNSCALED_INPUT` | a `[covariate_nn]` input whose data, after the block's `center`/`scale`, reach past `3/a` (`6/a` for a sigmoid), `a = √(6/(fan_in+fan_out))` the first layer's Glorot scale — where that input alone saturates a hidden unit at its initial weights. Saturating hidden activations only (#2549) |
 //! | `W_NEGATIVE_LAGTIME`      | `predict()` / `simulate()` only: a lag time is negative at the typical values, and is served — the non-fit severity of `E_NEGATIVE_LAGTIME` (#1189) |
-//! | `E_DERIVED_NAME_CONFLICT` | `[derived]` name clashes with a built-in sdtab column, theta, eta, or indiv-param name |
+//! | `E_DERIVED_NAME_CONFLICT` | `[derived]` name clashes with a built-in sdtab column, theta, eta, or indiv-param name, or uses the reserved `__cmt_` prefix (any case; #3465) |
+//! | `E_DERIVED_AMBIGUOUS_NAME` | a `[derived]` read matches two or more names of one source only by case and none as written (data columns `Wt` and `wT` read as `WT`; also individual parameters or earlier `[derived]` columns, refused at parse; #3474). Block `derived`. Raised by `fit()`, `simulate()`, `ferx check` and the parser |
+//! | `E_DERIVED_UNKNOWN_NAME` | a `[derived]` expression reads a name that resolves to nothing: not an individual parameter, compartment, built-in, earlier `[derived]` column or covariate some subject carries (an unknown, misspelt or wrong-case name, a record column, a header `[data]` renames, a column `[covariates]` leaves undeclared, the `iov_column` included; a hand-written `__cmt_<i>` that `compartments[i]` would not produce, such as `__cmt_03` or `__cmt_300`; #3445, #3452, #3462). Block `derived`. Raised by `fit()`, `simulate()` and `ferx check` |
 //! | `W_DERIVED_COVARIATE_SHADOW` | `[derived]` name shadows a covariate (allowed but may be confusing) |
-//! | `W_DERIVED_STEP_IGNORED`  | `step=` given for a DV-based integral (ignored; DV integrals use observation times) |
+//! | `W_DERIVED_STEP_IGNORED`  | `step=` given for a DV-based integral or `max`/`min`/`tmax` (ignored; DV is read at the observation times) |
+//! | `W_DERIVED_GRID_CMT_NAN`  | a `[derived]` column read on the model grid (`max`/`min`/`tmax` with `step=`, a grid `integral`) reads `CMT` without `cmt = N`: a grid point has no row, so `CMT` is `NaN` there (#3457) |
 //! | `W_COV_ANALYTIC_SALVAGE` | the covariance step assembled the exact analytic R-matrix for the in-scope subjects and finite-differenced the information terms of the subjects outside its scope, rather than dropping the whole population onto the objective stencil (#1514) |
 //! | `W_COV_QUADRATURE_OBJECTIVE` | a `saem` / `imp` / `impmap` estimate on a model with a non-Gaussian endpoint had its covariance R and S matrices taken on the 7-node adaptive Gauss–Hermite marginal (`method = laplace, n_agq = 7`) rather than the FOCEI objective, whose minimum can sit far from that estimate (#1781) |
 //! | `W_COV_QUADRATURE_DECLINED` | the same fit where the quadrature marginal could not be used — a mixture, inter-occasion variability, or more than three random effects — so its standard errors are the FOCEI objective's curvature at a point that objective need not minimise (#1781) |
@@ -80,9 +83,10 @@
 //! | `W_COV_NON_STATIONARY_ESTIMATE` | the covariance R matrix needed an eigenvalue floor (indefinite, or an eigenvalue under `max(1e-10·λ_max, 1e-12)`) at a `saem` / `imp` / `impmap` / `vi` estimate, which those methods never minimise the R objective at; a requested `r` / `rsr` was replaced by `S⁻¹`, or the step failed when `S` was unavailable too (#1781). Also emitted when R was positive definite and returned, but the Newton decrement of R's objective at the estimate exceeds 1 OFV unit, so the estimate is not a stationary point (#2541) |
 //! | `W_COV_ODE_TOLERANCE_NOT_TIGHTENED` | the covariance step's finite-difference matrices (`R`'s stencil, the score matrix `S`) of an integrated model could not be run at `ode_reltol = 1e-6` / `ode_abstol = 1e-8` and ran at the fit's looser tolerance, so the standard errors may be inflated by integration noise (#520) |
 //! | `W_PROFILE_FD_GRADIENT` | a profiled fit on the analytic gradient route where the adjoint could not differentiate some subjects' terms over their profiled levels, in the fit's profile solves or in the covariance step's; those subjects' level gradients used reconverged central differences, re-solving their EBEs at every point. The levels are the same minimum, the solve slower (#2405) |
-//! | `W_ZERO_FIX_ETA_DROPPED` | an `omega NAME ~ 0 FIX` placeholder η was held at 0 and removed from the model, as NONMEM holds `$OMEGA 0 FIX`; it has no row in Ω, the EBEs or the shrinkage tables (#3150) |
+//! | `W_ZERO_FIX_ETA_DROPPED` | an `omega NAME ~ 0 FIX` or `kappa NAME ~ 0 FIX` placeholder was held at 0 and removed from the model, as NONMEM holds `$OMEGA 0 FIX`; it has no row in Ω, Ω_IOV, the EBEs or the shrinkage tables (#3150, #3201) |
 //! | `W_ABSORPTION_TWIN_DECLINED` | an analytic transit / IG model's ODE twin could not be built; the model stays closed-form with no ODE fallback (#1008) |
-//! | `E_OUTPUT_UNKNOWN_COLUMN` | a name in `[output]` is not recognised as any known quantity |
+//! | `E_OUTPUT_UNKNOWN_COLUMN` | a name in `[output]` is not recognised as any known quantity, or matches a data column or individual parameter only in case (`Wt` against `WT`; #3476) |
+//! | `E_OUTPUT_AMBIGUOUS_COLUMN` | an `[output]` echo matches two or more names of one source only by case and none as written (data columns `Wt` and `wT` read as `WT`, per subject map; or individual parameters; #3476). Block `output`. Raised by `fit()`, `simulate()` and `ferx check` |
 //! | `W_OUTPUT_DUPLICATE`      | a name in `[output]` is already in the mandatory sdtab minimum |
 //! | `W_OUTPUT_MIXNUM_IS_CLASS` | `[output] MIXNUM` on a `[mixture]` model whose data carry a `MIXNUM` column: the sdtab column is the class (simulated, else the fitted `MIXEST`), not that data (#2784) |
 //! | `W_ADDL_MISSING_II`       | ADDL > 0 on a dose row but II is zero or missing; additional doses not expanded |
@@ -91,6 +95,7 @@
 //! | `W_COVARIATE_MISSING`     | a covariate column that exists has no value (every cell `.`, blank or `NA`) for some subjects, so it is `NaN` for them. Reported once per covariate, naming it and up to five subject IDs, and — on a model-aware read — only for a covariate a relation of the model reads, `[derived]`, `[output]` and a numeric (not a string) `[data_selection]` comparison included (#2599). A relation that reads it is then `NaN` (non-finite objective) or, through `log`, `sqrt`, `min`, `max` or a comparison, a finite value with no further warning; guard it with `present(COV)` (#2041) |
 //! | `W_IOV_OCC_MISSING`       | rows in the IOV occasion column had a missing or unparseable value and were assigned occasion 0 |
 //! | `W_CENS_UNEXPECTED`       | an observation row's `CENS` cell is a whole number other than `-1` (above ULOQ), `0` (quantified) or `1` (below LLOQ), such as `7` or `-2`. Every engine reads only the flag's sign, so under `bloq_method = m3` a positive flag is scored on the lower tail, like `1`, and a negative one on the upper tail, like `-1`; under `bloq_method = drop` the row is scored as an ordinary observation. The message quotes the cell as written (`200`, not the `127` it saturates to) and is reported once per subject for each sign. It is not raised on a simulation design row with no `DV`, which is never scored. A cell that is **not a whole number** (`1.5`, `abc`, `inf`) is not this warning but a read error — `E_DATA` in `ferx check` — on a Gaussian observation row that carries a `DV` and that `[data_selection]` keeps; on a dose row, a row whose `DV` is missing, or a row the filter removes, the cell is not read (#1496) |
+//! | `E_FILTER_AMBIGUOUS_COLUMN` | a `[data_selection]` condition reads a covariate column that two or more headers match only by case, none spelt as written (`Bw` and `bW` read as `BW`; #3493). A read error, refused before any row is read: raised by `fit()`, `simulate()` and the readers; `ferx check --data` reports it as `E_DATA` with this text |
 //! | `W_FILTER_COLUMN_ABSENT`  | a `[data_selection]` condition names a column the dataset does not have; the comparison never matches, so the condition does not select what was meant. The message names the missing column(s) and lists the headers the file does have. Raised once per read, whichever key the condition came from — and what "never matches" costs depends on that key: an `ignore` excludes nothing, an `accept` excludes everything. Reaches `ferx check` only since [#1465](https://github.com/FeRx-NLME/ferx-core/issues/1465), which made the check compile the clauses at all |
 //! | `W_AMT_NOT_DOSED`         | record(s) carry `AMT != 0` but were **not** read as dose events, because `EVID` is neither 1 nor 4; their `AMT` was ignored. With no `EVID` column a nonzero `AMT` is enough to infer a dose, so this is a dataset that has one. Reported with the record and subject counts, and it wins over `W_NO_DOSES`, which is the generic backstop for a dataset carrying no `AMT` signal at all (#262) |
 //! | `W_NO_DOSES`              | zero dose events parsed across every subject **although scored observations are present**. Silent on a dataset with no scored observations (an all-`EVID=2` / covariate-only file is not a fit), and silent when any subject carries a non-Gaussian observation — a TTE / survival or discrete endpoint legitimately has no PK dose, so warning there would be a false positive (#262) |
@@ -129,7 +134,8 @@
 //! | `E_ENDPOINT_TV_COVARIATE` | a covariate that varies within a subject is read by an endpoint that evaluates it at the baseline: an analytic hazard's own parameters, any covariate under an ODE-accumulated hazard, a `[binary_model]` predictor, a `[markov_model]` intensity or DTMM transition probability (#741, #2473). Block is the endpoint's (`event_model` / `binary_model` / `markov_model`). Raised by `fit()`, `ferx check` (since #1774), `predict` / `predict_diag` / `predict_survival` / `predict_categorical` and the `simulate*` entry points |
 //! | `E_ENDPOINT_TIME_DEPENDENT_PK` | a drug-driven (time-inhomogeneous) CTMM generator reads `[odes]` states that a `TIME`-dependent individual parameter reaches (through the RHS or an `init()` seed) (#1918), or, fail-closed, a hand-built model lacks the compiled programs that decide it. Block `markov_model`. A function of the model alone. Raised by `fit()`, `ferx check` (without `--data`), `run_covariance()` and `run_sir()`. An ODE-accumulated hazard reads `$PK` per record and is not refused (#1920) |
 //! | `E_READOUT_DEPOT_UNSUPPORTED` | an analytic `[scaling] y` readout reads the oral `depot` amount on a subject dose superposition cannot reconstruct it for: an EVID=3/4 reset (#650) or a dose into a non-default compartment (#375). Block `scaling`. Raised by `fit()`, `ferx check` (since #1774) and `predict` / `predict_diag` |
-//! | `E_CTMM_UNSUPPORTED`      | a `[markov_model]` endpoint reached `predict` / `predict_diag` with no continuous observation, or a `simulate*` entry point; neither has an occupancy path (#759, #820). Block `markov_model`. Never by `ferx check` or `fit()`, which supports CTMM (#1774); `run_model_simulate` raises it for a `[simulation]` block on a CTMM model (#2062). A DTMM (#2473) gets the same refusal from the same entry points |
+//! | `E_CTMM_UNSUPPORTED`      | a `[markov_model]` endpoint reached `predict` / `predict_diag` with no continuous observation, or a `simulate*` entry point; neither has an occupancy path (#759, #820). Block `markov_model`. Never by `ferx check` or `fit()`, which supports CTMM (#1774); `run_model_simulate` raises it for a `[simulation]` block on a CTMM model (#2062). A CTMM only: a DTMM gets `E_DTMM_UNSUPPORTED` |
+//! | `E_DTMM_UNSUPPORTED`      | a `[markov_model] type = dtmm` endpoint reached an entry point with no DTMM path (#3319): `predict` / `predict_diag` with no continuous observation (its state probabilities come from `predict_categorical`), a `simulate*` entry point on a model with IOV (κ), or `run_model_simulate` with a `[simulation]` design, which gives no first observed state to start the chain from. Block `markov_model`. Never by `ferx check` or `fit()` |
 //! | `E_TTE_NOT_SIMULATABLE`   | a TTE endpoint the event-time simulator cannot draw for this population: two repeated-event streams on a subject, a repeated-event cause beside a single-event one, a reset under a repeated-event or ODE-accumulated hazard, left truncation under an ODE-accumulated hazard. Block `event_model`. Raised by the `simulate*` entry points (#1774) |
 //! | `E_SIMULATE_HORIZON`      | the simulation horizon is missing where a repeated-event or ODE-accumulated TTE endpoint needs one, is not finite and positive, or lies below a subject's entry time; the message names the called entry point's own option (`SimulateUncertaintyOptions.horizon` on `simulate_with_uncertainty`, #2003). Raised by the `simulate*` entry points (#1774), and by `run_model_simulate` for a `[simulation]` block with a TTE endpoint of any kind and no `horizon`, the censoring time of its template rows (#1788) |
 //! | `E_SIMULATION_DESIGN`     | a `[simulation]` design that gives the model nothing to observe: no `times` for a continuous (residual-error) or `[binary_model]` endpoint, or no `times` and no TTE endpoint to observe at a `horizon`. Block `simulation`. Raised by `run_model_simulate` (#1788); `ferx check` does not read `[simulation]` |
@@ -143,7 +149,8 @@
 //! | `E_ADAPTIVE_SPEC`         | an `[adaptive_dosing]` spec that does not compile against the model: a parser invariant (on a spec built in code), `assay_cmt` out of range or with no `[error_model]` (#1983), a `route` compartment out of range or fed by an input-rate function, or — once the driver runs — a `route` dose it refuses (a lagged compartment) (#1983), an `observe` that does not compile. Block `adaptive_dosing`. Raised by `simulate_adaptive_from_spec`, whose context it carries (#1774). An `observe` or dose-expression covariate absent from the data is `E_MISSING_COVARIATE` there, block `adaptive_dosing` |
 //! | `E_ADAPTIVE_DOSE_VALUE`   | an `[adaptive_dosing]` dose expression (`start_dose`, `dose_bounds`, `levels`) whose value for one subject breaks a dose invariant — not finite, negative, `low > high`, a start dose outside the bounds or off the ladder, a rung outside the bounds, a ladder that does not increase, no multiple of `round_to` within the bounds, or a low bound of 0 with `round_to` under percentage steps (#944). Checked for every subject before any is simulated, except a subject dosed from its drawn values under `dose_knowledge = oracle`, which is checked in each replicate after its draw (the message then names the replicate); the message names the subject, the expression and the covariate and individual values read. Block `adaptive_dosing`. Raised by `simulate_adaptive_from_spec` |
 //! | `E_ADAPTIVE_DOSE_KNOWLEDGE` | an `[adaptive_dosing]` dose expression reads a subject's individual parameter or random effect while some subjects' η are drawn by the simulation, under `dose_knowledge = known` (#944). The message lists the drawn subjects and names the three routes (a data column, supplied η, `dose_knowledge = oracle`). Checked before any subject is simulated. Block `adaptive_dosing`. Raised by `simulate_adaptive_from_spec` |
-//! | `E_SUPPLIED_ETAS`         | per-subject η that an adaptive run cannot use as given (#1594): from `SuppliedEtas::from_table` / `from_fit`, IDs and rows that differ in count, a row that is not one finite value per named η, a repeated ID, a fit whose η names are not the model's; from the `*_with_inputs` adaptive entry points before any subject runs, a `[mixture]` model (the run carries no class), η names that are not the model's in its order, or a simulated subject with no supplied η under `UnmatchedSubjects::Refuse`; from `predict_survival_at_etas_diag` after `predict_survival_diag`'s checks (#1885), the same three, a subject with no supplied η always refused |
+//! | `E_SUPPLIED_ETAS`         | per-subject η (and κ) that an adaptive run, an individual survival curve or `simulate_at_etas_diag` cannot use as given (#1594): from `SuppliedEtas::from_table` / `from_fit`, IDs and rows that differ in count, a row that is not one finite value per named η, a repeated ID, a fit whose η names are not the model's; from the `*_with_inputs` adaptive entry points before any subject runs, a `[mixture]` model (the run carries no class), η names that are not the model's in its order, or a simulated subject with no supplied η under `UnmatchedSubjects::Refuse`; from `predict_survival_at_etas_diag` after `predict_survival_diag`'s checks (#1885), the same three, a subject with no supplied η always refused; from `simulate_at_etas_diag` (#3424), the same three (a subject with no supplied η always refused), plus `SimulateOptions::match_method` set, κ names that are not the model's, a fit's κ̂ without occasion labels or derived under another `iov_occasion` rule than the run's, supplied κ on a model with nested levels, and a subject with no κ when κ are supplied; from `SuppliedEtas::with_kappas`, IDs, occasions and rows that differ in count, a row that is not one finite value per named κ, a repeated (ID, occasion) |
+//! | `E_DUPLICATE_SUBJECT_ID`  | one subject id names two subjects (the reader starts a new subject wherever `ID` changes), where the run keys on the id: an adaptive run (assay noise, κ and mixture class are drawn per id), `simulate*` on a `[mixture]` model (the class is drawn per id), and supplied η (`simulate_at_etas_diag`, `predict_survival_at_etas_diag`; matched by id). `fit()` and `simulate*` without `[mixture]` accept it (#3469) |
 //! | `E_LEVEL_MIXED_WITH_IOV_COLUMN` | a `level` declaration beside `iov_column` / `iov_occasion`, or a `kappa` with no `at LEVEL` once levels are declared (#1082). Block `parameters`; raised at parse time, so a parse error's message carries the code. Also a derived `iov_occasion` rule handed to `fit()` or `simulate_with_options*` with a nested model, block `fit_options` |
 //! | `E_LEVEL_MISSING_LABEL`   | a record with no value in a level column of a nested model (#1082), including a blank cell a model-blind reader filled from another record (#2036). Block `parameters`. Raised by `fit()`, `ferx check --data` and every `simulate*` entry point |
 //! | `E_LEVEL_SINGLE_MEMBER`   | a level with at most one group in every parent group whose kappa reads the same parameters as a random effect of the parent level (#1082). Block `parameters` |
@@ -218,14 +225,12 @@
 //! | `E_ABSORPTION_SS_ZERO_ORDER_LAG` | an `SS=1` dose (`II > 0`) into a lone `zero_order()` compartment that carries both a per-route `lag=` and its own `lagtime`/`ALAG{c}` — the two lags add and the steady-state infusion the dose is served as carries one (#2786) |
 //! | `E_ABSORPTION_DIFFUSION` | an `[odes]` model with a built-in absorption input-rate function (`transit()`, `igd()`, …) also has a `[diffusion]` block; the EKF propagation does not carry the input-rate forcing |
 //! | `E_TRANSIT_UNSUPPORTED` | a transit closed form (`one_cpt_transit` / `two_cpt_transit`) meets a feature it cannot serve: a non-depot (CMT≥2) dose, an EVID=3/4 reset, an SS infusion, or (twin-less) IOV, a TIME-dependent parameter, TV covariates, SS or an infusion (#386) |
-//! | `E_TRANSIT_FLIP_FLOP` | a twin-less transit closed form (`one_cpt_transit` / `two_cpt_transit` with no ODE twin) starts outside its convergence domain at η = 0 — flip-flop or (2-cpt) coincident eigenvalues — so it predicts zero (#776); also every uncertainty draw flip-flopped |
-//! | `W_TRANSIT_FLIP_FLOP` | a twin-carrying transit absorption model is in the flip-flop regime at typical values (η = 0) for some subject; ferx evaluates the equivalent ODE model there (informational) |
 //! | `E_IG_UNSUPPORTED` | an inverse-Gaussian closed form (`one_cpt_ig` / `two_cpt_ig`) meets a feature it cannot serve: a non-depot (CMT≥2) dose, an EVID=3/4 reset, an SS infusion, or (twin-less) IOV, a TIME-dependent parameter, TV covariates, SS or an infusion (#790) |
 //! | `E_IG_FLIP_FLOP` | a twin-less inverse-Gaussian closed form (`one_cpt_ig` / `two_cpt_ig` with no ODE twin) starts outside its convergence domain at η = 0 — flip-flop regime or (2-cpt) coincident disposition eigenvalues — so it predicts zero (#776); also every uncertainty draw flip-flopped |
 //! | `W_IG_FLIP_FLOP` | a twin-carrying inverse-Gaussian absorption model is in the flip-flop regime at typical values (η = 0) for some subject; ferx evaluates the equivalent ODE model there (informational) |
 //! | `W_IOV_NO_OCCASIONS` | an IOV model with an Ω_IOV was handed subjects with no occasion label after the occasion rule was applied, so they were simulated at κ = 0 with no inter-occasion variability (#1955, #1980) |
 //! | `W_FREM_DRAWN_ETA` | a FREM model was simulated with η drawn from Ω for some subjects (no `match_method`, no supplied η), so their PK follows the drawn covariate η, not their own covariate values (#2245) |
-//! | `W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET` | an adaptive decision point lies after an in-order EVID=3/4 reset on the written clock and before it on the engine clock, because the reader moved the reset past a running infusion, `ADDL` train or co-timed record (#1609); the dose issued there is wiped by the reset. Silent from a restarting period on. Raised by every `simulate_adaptive*` entry point (#2559) |
+//! | `W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET` | an adaptive decision point lies after an in-order EVID=3/4 reset on the written clock and before it on the engine clock, because the reader moved a reset co-timed with an earlier record past it (and past any infusion or `ADDL` train still running; a reset inside a running infusion or `ADDL` train after every record is not moved, #1609); the dose issued there is wiped by the reset. Silent from a restarting period on. Raised by every `simulate_adaptive*` entry point (#2559) |
 //! | `W_ADAPTIVE_DOSE_ORACLE` | under `dose_knowledge = oracle`, some subjects of an adaptive simulation were dosed from their drawn individual parameters or random effects — a perfect-information arm; each such subject has `AdaptiveSubjectMetrics::dose_oracle` set (#944). Raised by `simulate_adaptive_from_spec` |
 //! | `W_ADAPTIVE_STEP_ABSORBED` | with `round_to`, the smallest `increase N%` rounds back to the same dose at a dose some subjects can be at — their start dose, or the dose the decrease rules bring it down to — so that rule fires there and the dose does not move (#2810). Raised by `simulate_adaptive_from_spec` |
 //! | `W_SIMULATED_FLIP_FLOP` | some simulated individuals dosed before an observation drew an η in the flip-flop regime of a twin-less transit / IG closed form, so their dose-driven concentration was clamped to zero (#1823); also counted for the NPDE/NPD reference replicates (#1928) |
@@ -250,6 +255,8 @@
 //! | `W_MCEM_SETTLING_UNTESTED` | an IMP / IMPMAP run was too short to test whether its objective settled; the verdict stands, and only says the run did not diverge (#2686) |
 //! | `W_DEGENERATE_CL_V` | the final estimates put a non-positive or non-finite `CL` or `V` on some dose, observation, EVID=2 or EVID=3/4 record of a 1-/2-/3-cpt IV / oral closed-form model; such a record is served 0 (non-positive / infinite) or `NaN` (#2104) |
 //! | `W_EBE_START_DEPENDENT` | the EBEs at the final parameters depend on where the inner loop starts: a cold re-solve scores materially worse or non-finite (#833), lower than the minimised objective (#1565), or the Sobol screen moved subjects (#2013) |
+//! | `W_LOWER_OPTIMUM_FOUND` | a converged single-start FOCE-family fit with an estimated Ω correlation at or beyond ±0.99 was refit once from its own θ/σ with the initial Ω, and that refit reached an OFV more than 0.5 lower; the reported fit is unchanged and the message and `details.refit` give the refit's estimates (#3366) |
+//! | `W_LOWER_OPTIMUM_NOT_FOUND` | informational: the same probe ran and its refit landed no more than 0.5 below the reported OFV, or failed (#3366) |
 //! | `W_MIXTURE_MERGED_CLASSES` | a `[mixture]` fit ended with fewer distinct classes than `nsub`: a pair of classes no subject's data favours either of by more than 1 log-likelihood unit (merged), or a class no subject has posterior probability 1e-2 of (empty); the message names each pair and class (#2907) |
 //! | `W_VI_BAD_BASIN` | VI's final ELBO tightness check found the data term more than 25× further above its value at the variational means than expected, so the fit is in a bad basin and reported `converged: false` |
 //! | `W_ODE_SOLVER_DIAGNOSTICS` | the ODE solver did not integrate cleanly on that pass: kept min-step clamps, rejected or failed stiff escalations, unfinished, stiff-aborted or diverged segments, or an abandoned non-finite timeline (#1080, #1304) |
@@ -261,9 +268,9 @@
 //! | `W_PLAN_FD_FALLBACK` | some subjects' compiled per-subject plan failed at run time, so they took finite-difference derivatives instead; the message counts them and quotes the first failure's reason. Results are correct but slower, and it should never appear: please report it (#2786) |
 //! | `W_ODE_RHS_NOT_NATIVE` | informational: the `[odes]` right-hand side compiled but runs as register code, because native code is switched off, the host is not a Cranelift target, or the program was not built (#2681) |
 //! | `W_DERIVED_CMT_IOV_UNSUPPORTED` | a `[derived]` expression reads `compartments[i]` on a fit where some subject has IOV (κ); those subjects have no compartment states, so it evaluates to NaN |
+//! | `W_DERIVED_DENSE_UNSUPPORTED` | a `[derived]` expression reads `IPRED`/`PRED` on a model grid or with `at()` (#3423) for subjects whose prediction engine has no readouts between records (compartment-free, FREM, or several observed compartments with no `cmt = N` on the column, #3443); it evaluates to NaN for those subjects, and the message counts subjects per column and, for several compartments, says how to name one |
 //! | `W_DERIVED_CMT_TV_ANALYTICAL` | analytical model with a `[derived]` expression reading `compartments[i]` and subject(s) with time-varying covariates, or individual parameters that read `TIME` (#1855); compartment states are not built for those subjects, so the expression is NaN |
 //! | `W_DERIVED_CMT_TV_ODE` | `[odes]` model with a `[derived]` expression reading `compartments[i]` and subject(s) with time-varying covariates, or individual parameters that read `TIME` (#1855); their compartment states come from first-observation parameters and are approximate |
-//! | `W_DERIVED_CMT_TWIN_ANALYTICAL` | closed-form transit/IG model with a `[derived]` expression reading `compartments[i]` and subject(s) its ODE twin serves (SS or infusion dose, `TIME`-reading parameters, flip-flop); the twin's states are not in the closed form's layout, so the expression is NaN (#1580) |
 //! | `W_DERIVED_CMT_RESET_ANALYTICAL` | a `[derived]` `compartments[i]` read on an analytical model where some subject has an EVID=3/4 reset after its first record; those subjects get NaN states and compartment-based integrals |
 //! | `W_DERIVED_CMT_ORAL_DEPOT_INFUSION_ANALYTICAL` | a `[derived]` `compartments[i]` read on an analytical model with a dose superposition cannot place (infusion outside central, bolus outside CMT 1); those subjects get NaN states (#400, #375) |
 //! | `W_DERIVED_INIT_ANALYTICAL` | analytical model with an `[initial_conditions]` baseline and a `[derived]` expression reading `compartments[i]`; compartment states are not available, so the expression is NaN (#521) |
@@ -471,12 +478,13 @@ pub fn first_error(diagnostics: &[Diagnostic]) -> Result<(), EngineError> {
 /// steps' `E_FIT_INPUT_MISSING` / `E_FIT_INPUT_CHANGED` / `E_FIT_INPUT_MODEL` /
 /// `E_SIR_OPTIONS` / `E_SIR_NOTHING_TO_SAMPLE` / `E_ODE_SOLVER_OPTIONS`, the
 /// uncertainty draws' `E_LOGIT_THETA_OUT_OF_RANGE` (#2044), and the
-/// predict / simulate / adaptive codes of #1774 (`E_CTMM_UNSUPPORTED`,
+/// predict / simulate / adaptive codes of #1774 (`E_CTMM_UNSUPPORTED`, `E_DTMM_UNSUPPORTED`,
 /// `E_TTE_NOT_SIMULATABLE`, `E_SIMULATE_HORIZON`, `E_PROPENSITY_INPUT`, `E_VPC_TTE_INPUT`,
 /// `E_NPDE_TTE_INPUT`,
 /// `E_ADAPTIVE_UNSUPPORTED`, `E_ADAPTIVE_OPTIONS`, `E_ADAPTIVE_SPEC`, `E_ADAPTIVE_DOSE_VALUE`,
 /// `E_ADAPTIVE_DOSE_KNOWLEDGE`,
-/// `E_ADAPTIVE_CONTROLLER_ACTION`), `E_SUPPLIED_ETAS` (#1594), and the file entry
+/// `E_ADAPTIVE_CONTROLLER_ACTION`), `E_SUPPLIED_ETAS` (#1594), `E_DUPLICATE_SUBJECT_ID`
+/// (#3469), and the file entry
 /// points' `E_DATA_PATH_MISSING`, `E_SIMULATION_DESIGN` and `E_IOV_SINGLE_OCCASION`
 /// (#1788).
 /// A failure with no code carries none ([`diagnostic`](Self::diagnostic) is `None`).
@@ -492,6 +500,12 @@ pub fn first_error(diagnostics: &[Diagnostic]) -> Result<(), EngineError> {
 /// [`message`](Self::message) stays the bare message and the suggestion is only in
 /// [`suggestion`](Self::suggestion). So a renderer shows either `to_string()` alone,
 /// or `message()` and `suggestion()` side by side — never the advice twice.
+///
+/// A refused fit also carries the data reader's warnings ([`warnings`](Self::warnings),
+/// #3209): the refusal can be caused by what they report (an `accept` on a column the
+/// data lacks empties the population), and with no `FitResult` they have nowhere else
+/// to go. `Display` lists them after the message, one `Warning: ` line each, so a
+/// caller printing `to_string()` shows them; `message()` stays bare.
 #[derive(Debug, Clone)]
 pub struct EngineError {
     diagnostic: Option<Diagnostic>,
@@ -499,6 +513,7 @@ pub struct EngineError {
     context: Option<String>,
     /// `Display` appends the diagnostic's suggestion as a sentence after the message.
     suggestion_in_display: bool,
+    warnings: Vec<String>,
 }
 
 impl EngineError {
@@ -509,6 +524,7 @@ impl EngineError {
             diagnostic: Some(d),
             context: None,
             suggestion_in_display: false,
+            warnings: Vec::new(),
         }
     }
 
@@ -541,6 +557,7 @@ impl EngineError {
             message: message.into(),
             context: None,
             suggestion_in_display: false,
+            warnings: Vec::new(),
         }
     }
 
@@ -548,6 +565,18 @@ impl EngineError {
     pub(crate) fn in_context(mut self, context: impl Into<String>) -> Self {
         self.context = Some(context.into());
         self
+    }
+
+    /// This error, carrying the data reader's `warnings` (#3209).
+    pub(crate) fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings = warnings;
+        self
+    }
+
+    /// The data reader's warnings on the population a fit refused (#3209); empty
+    /// for every other error.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// The diagnostic `ferx check` reports for this refusal, if it has one.
@@ -594,6 +623,9 @@ impl std::fmt::Display for EngineError {
                     write!(f, " {}{}.", first.to_uppercase(), chars.as_str())?;
                 }
             }
+        }
+        for w in &self.warnings {
+            write!(f, "\nWarning: {w}")?;
         }
         Ok(())
     }
@@ -718,6 +750,20 @@ mod tests {
             Diagnostic::error("E_X", "Short.").with_suggestion("advice"),
         );
         assert_eq!(plain_coded.to_string(), "Short.");
+    }
+
+    /// #3209: a refused fit's reader warnings follow the message (and a folded
+    /// suggestion) in `Display`, one `Warning: ` line each, while `message()` stays bare.
+    #[test]
+    fn warnings_follow_the_message_in_display_only() {
+        let e = EngineError::with_suggestion_in_display(
+            Diagnostic::error("E_X", "Short.").with_suggestion("advice"),
+        )
+        .with_warnings(vec!["W_A: one".into(), "W_B: two".into()]);
+        assert_eq!(e.message(), "Short.");
+        assert_eq!(e.warnings(), ["W_A: one", "W_B: two"]);
+        assert_eq!(e.to_string(), "Short. Advice.\nWarning: W_A: one\nWarning: W_B: two");
+        assert!(EngineError::uncoded("x").warnings().is_empty());
     }
 
     #[test]

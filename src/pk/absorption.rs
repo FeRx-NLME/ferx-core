@@ -20,6 +20,19 @@ use crate::sens::num::PkNum;
 /// 1e-12, so a typo here cannot pass unnoticed.
 const LN_2PI: f64 = 1.837_877_066_409_345_5;
 
+/// The inverse-Gaussian CDF's `(z₁, z₂, 2λ/μ)` at age `s > 0`, `μ = MAT`, `λ = MAT/CV² =
+/// 2·MAT²·inv_2cv2mat`: `z₁ = √(λ/s)·(s/μ − 1)`, `z₂ = −√(λ/s)·(s/μ + 1)`. Shared by
+/// [`PreparedInputRate::cdf`] and [`PreparedInputRate::survival_integral`].
+#[inline]
+fn ig_cdf_terms<T: PkNum>(mat: T, inv_2cv2mat: T, s: T) -> (T, T, T) {
+    let lambda = T::from_f64(2.0) * mat * mat * inv_2cv2mat;
+    let sqrt_lam_over_s = (lambda / s).sqrt();
+    let s_over_mu = s / mat;
+    let z1 = sqrt_lam_over_s * (s_over_mu - T::from_f64(1.0));
+    let z2 = -sqrt_lam_over_s * (s_over_mu + T::from_f64(1.0));
+    (z1, z2, T::from_f64(2.0) * lambda / mat)
+}
+
 /// Savic et al. (2007) transit-compartment input rate into the **depot**, for a *continuous*
 /// number of transit compartments `n`:
 ///
@@ -678,12 +691,7 @@ impl<T: PkNum> PreparedInputRate<T> {
                 //   z₁ = √(λ/s)·(s/μ − 1),  z₂ = −√(λ/s)·(s/μ + 1).
                 // `exp(2λ/μ)` overflows for small CV², so fold it through `log Φ`
                 // (`log_normal_cdf_g`), exactly as the analytic IG closed form does.
-                let lambda = T::from_f64(2.0) * mat * mat * inv_2cv2mat;
-                let sqrt_lam_over_s = (lambda / s).sqrt();
-                let s_over_mu = s / mat;
-                let z1 = sqrt_lam_over_s * (s_over_mu - T::from_f64(1.0));
-                let z2 = -sqrt_lam_over_s * (s_over_mu + T::from_f64(1.0));
-                let two_lambda_over_mu = T::from_f64(2.0) * lambda / mat;
+                let (z1, z2, two_lambda_over_mu) = ig_cdf_terms(mat, inv_2cv2mat, s);
                 // A recording type reads this inside an ODE step (the stage time moves `z`),
                 // where the branches of `Φ` would be guards that fail at another stage.
                 if T::RECORDS_BRANCHES {
@@ -1007,10 +1015,76 @@ impl<T: PkNum> PreparedInputRate<T> {
     }
 }
 
+impl PreparedInputRate<f64> {
+    /// `∫₀ˢ S(u) du` with `S = 1 − G` the not-yet-absorbed fraction ([`Self::survival`]), `0`
+    /// for `s ≤ 0`: the undelivered mass of an infusion into the kernel is `(m/w)·[I(tad) −
+    /// I(tad − w)]` (#3179). By parts, `s·S(s) + ∫₀ˢ u·g(u) du`, the second term the kernel's
+    /// partial first moment in closed form — transit's `(n+1)/KTR · P(n+2, KTR·s)`,
+    /// inverse-Gaussian's `MAT·[Φ(z₁) − e^{2λ/MAT}·Φ(z₂)]`. Only the kernels of a closed-form
+    /// model's ODE twin need it; the other kinds are `NaN`.
+    pub(crate) fn survival_integral(&self, s: f64) -> f64 {
+        use crate::stats::special::{log_normal_cdf_g, normal_cdf_g, regularized_gamma_p};
+        if s <= 0.0 {
+            return 0.0;
+        }
+        let partial_mean = match *self {
+            PreparedInputRate::Transit { ktr, n, .. } => {
+                (n + 1.0) / ktr * regularized_gamma_p(n + 2.0, ktr * s)
+            }
+            PreparedInputRate::InverseGaussian { mat, inv_2cv2mat, .. } => {
+                let (z1, z2, two_lambda_over_mu) = ig_cdf_terms(mat, inv_2cv2mat, s);
+                mat * (normal_cdf_g(z1) - (two_lambda_over_mu + log_normal_cdf_g(z2)).exp())
+            }
+            _ => return f64::NAN,
+        };
+        s * self.survival(s) + partial_mean
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    /// `survival_integral` (#3179) against a composite Simpson rule on `survival`, for both twin
+    /// kernels (a non-integer transit `n`, whose survival has an infinite slope at the onset, and
+    /// an inverse-Gaussian in and out of its small-CV² overflow fold), at ages before the mode,
+    /// past it, and deep in the tail where it reaches the mean. A wrong partial first moment
+    /// (dropping it, or transit's `P(n+2, ·)` for `P(n+1, ·)`) misses by ≥ 1e-2 everywhere.
+    /// Realised worst relative gap 2.6e-11 (macOS arm64; the Simpson error at 200 000 panels).
+    #[test]
+    fn survival_integral_matches_quadrature_of_survival() {
+        let kernels = [
+            ("transit n=2.4", PreparedInputRate::transit(2.4, 1.5)),
+            ("transit n=0.5", PreparedInputRate::transit(0.5, 0.8)),
+            ("ig cv2=0.3", PreparedInputRate::inverse_gaussian(2.0, 0.3)),
+            ("ig cv2=0.004", PreparedInputRate::inverse_gaussian(1.2, 0.004)),
+        ];
+        let mut worst = 0.0_f64;
+        for (name, k) in kernels {
+            assert_eq!(k.survival_integral(0.0), 0.0, "{name}");
+            assert_eq!(k.survival_integral(-1.0), 0.0, "{name}");
+            for x in [0.3, 1.0, 2.5, 40.0] {
+                let n = 200_000usize;
+                let h = x / n as f64;
+                let f = |i: usize| if i == 0 { 1.0 } else { k.survival(i as f64 * h) };
+                let mut acc = f(0) + f(n);
+                for i in 1..n {
+                    acc += if i % 2 == 1 { 4.0 } else { 2.0 } * f(i);
+                }
+                let quad = acc * h / 3.0;
+                let got = k.survival_integral(x);
+                assert!(got.is_finite() && quad.is_finite(), "{name} at {x}: {got} vs {quad}");
+                let rel = (got - quad).abs() / quad;
+                assert!(rel.is_finite(), "non-finite gap {rel}");
+                worst = worst.max(rel);
+                assert!(rel < 1e-8, "{name} at {x}: {got} vs quadrature {quad} (rel {rel:e})");
+            }
+        }
+        eprintln!("survival_integral worst relative gap {worst:e}");
+        // Only the twin kernels have one.
+        assert!(PreparedInputRate::first_order(1.0).survival_integral(1.0).is_nan());
+    }
 
     /// The infused appearance rate (`rate_infused`, #719 gap 2) must equal the superposition of
     /// many tiny bolus sub-doses spread over the infusion window — the definition of a

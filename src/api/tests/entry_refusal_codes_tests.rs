@@ -462,6 +462,84 @@ fn ctmm_refusals_carry_their_code() {
     ]);
 }
 
+/// `E_DTMM_UNSUPPORTED` from the entry points with no DTMM path (#3319): `predict()` with no
+/// continuous row (pinned with its text in `tests/dtmm_nonmem_anchor.rs`), `simulate()` with
+/// IOV, and a `[simulation]` design. And a template record `fit()` refuses is
+/// `E_CTMM_RECORDS` from `simulate()` and `predict_categorical()`, not a dropped chain.
+#[cfg(feature = "markov")]
+#[test]
+fn dtmm_refusals_carry_their_code() {
+    let src = std::fs::read_to_string("examples/dtmm_2state.ferx").expect("example");
+    let model = parse_model_string(&src).expect("parse");
+    let iov = parse_model_string(
+        &src.replace("omega ETA_SA ~ 0.3", "omega ETA_SA ~ 0.3\n  kappa K_AS ~ 0.04"),
+    )
+    .expect("parse");
+    assert_eq!(iov.n_kappa, 1);
+    let pop = population_of(vec![Subject { id: "1".to_string(), ..Default::default() }], &[]);
+    let state = |time: f64, state: usize| crate::types::ObsRecord::DiscreteState {
+        time,
+        raw_time: time,
+        state,
+        cmt: 5,
+    };
+    let bad = population_of(
+        vec![Subject {
+            id: "1".to_string(),
+            obs_records: vec![state(0.0, 0), state(1.0, 7)],
+            covariates: std::collections::HashMap::from([("DOSE".to_string(), 0.0)]),
+            ..Default::default()
+        }],
+        &["DOSE"],
+    );
+    let f = tempfile::Builder::new().suffix(".ferx").tempfile().unwrap();
+    std::fs::write(
+        f.path(),
+        format!(
+            "{src}\n[simulation]\n  n_subjects = 2\n  dose_amt = 0\n  dose_cmt = 1\n  \
+             times = [1, 2]\n"
+        ),
+    )
+    .unwrap();
+    const RECORDS: &str = "[markov_model] cmt = 5: observed DV 7 is not one of the declared \
+                           states [0, 1]. Every DV value on a [markov_model] CMT must match a \
+                           `states` code.";
+    check_rows(vec![
+        row(
+            "simulate, DTMM with IOV",
+            simulate(&iov, &pop, &iov.default_params, 1),
+            "E_DTMM_UNSUPPORTED",
+            Some("markov_model"),
+            "simulate() does not support a [markov_model] `type = dtmm` endpoint together with \
+             inter-occasion variability ([iov] / κ): its transition probabilities are evaluated \
+             with per-subject (BSV) η only, so κ would be ignored.",
+        ),
+        row(
+            "run_model_simulate, DTMM",
+            crate::api::run_model_simulate(f.path().to_str().unwrap()),
+            "E_DTMM_UNSUPPORTED",
+            Some("markov_model"),
+            "[simulation]: a [markov_model] `type = dtmm` endpoint cannot be simulated from a \
+             synthetic design — its chain starts at each subject's first observed state, which \
+             a [simulation] block does not give. Simulate on a dataset (--data) instead.",
+        ),
+        row(
+            "simulate, undeclared DTMM code",
+            simulate(&model, &bad, &model.default_params, 1),
+            "E_CTMM_RECORDS",
+            Some("markov_model"),
+            RECORDS,
+        ),
+        row(
+            "predict_categorical, undeclared DTMM code",
+            crate::api::predict_categorical(&model, &bad, &model.default_params),
+            "E_CTMM_RECORDS",
+            Some("markov_model"),
+            RECORDS,
+        ),
+    ]);
+}
+
 const ODE_ADAPTIVE: &str = "[parameters]\n  theta TVCL(4.0, 0.5, 20.0)\n  \
     theta TVV(50.0, 5.0, 200.0)\n  omega ETA_CL ~ 0.09\n  sigma PROP ~ 0.10 (sd)\n\
     [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V  = TVV\n[structural_model]\n  \

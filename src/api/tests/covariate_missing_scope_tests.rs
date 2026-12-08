@@ -232,3 +232,17 @@ fn a_column_read_only_by_a_string_comparison_does_not_warn() {
     assert_eq!(warned(&pop), ["ALB", "CRCL", "KEEP", "LAB", "OUT", "WT"], "{:?}", pop.warnings);
     assert_eq!(pop.subjects.len(), 2, "no row holds FLAG = DROP");
 }
+
+/// T7 (#3493): a filter reads the header its column resolves to, so a filter on
+/// `WT` does not make the unread case twin `wt` warn. **Straddle:** a filter on
+/// `wt` itself does. Mutation: `reads_column_numerically` matching ignoring case
+/// (`wt` warns under the `WT` filter).
+#[test]
+fn a_filter_on_one_case_twin_does_not_make_the_other_warn() {
+    let on = |clause: &str| {
+        let filter = SelectionFilter::from_opts(&[clause.to_string()], &[], &[]).unwrap();
+        warned(&read_filtered(MODEL, None, Some(&filter)))
+    };
+    assert_eq!(on("WT > 999"), ["ALB", "CRCL", "LAB", "OUT", "WT"]);
+    assert_eq!(on("wt > 999"), ["ALB", "CRCL", "LAB", "OUT", "WT", "wt"]);
+}

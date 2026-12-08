@@ -56,7 +56,7 @@
 //! Each step ranks its candidates *and its parent* on `[rank] type` among
 //! the models that pass the strictness gate; the parent wins a tie, and a
 //! `cutoff` is the improvement over the parent a candidate must show. The
-//! default is the **BIC(iiv)** — `OFV + n_ω·ln(n_subjects)`, Pharmpy's
+//! default is the **BIC(iiv)** — `ofv_data + n_ω·ln(n_subjects)`, Pharmpy's
 //! `bic_iiv`, which is what `type = "bic"` means for this tool (#1177: the
 //! observation-count BIC mis-ranks variability structures; the mixed BIC is
 //! `bic_mixed`). At the end the selected model is compared with the

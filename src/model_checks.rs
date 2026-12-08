@@ -1730,6 +1730,13 @@ pub(crate) fn obs_routing_for(model: &CompiledModel, missing_dv: MissingDvPolicy
         .collect();
     #[cfg(not(feature = "markov"))]
     let design_states: HashMap<usize, usize> = HashMap::new();
+    // Markov CMTs score transitions, not records (#3207): the reader's "contributes nothing"
+    // warning needs to know which discrete CMTs they are.
+    #[cfg(feature = "markov")]
+    let markov_cmts: std::collections::HashSet<usize> =
+        model.ctmm_cmts().into_iter().chain(model.dtmm_cmts()).collect();
+    #[cfg(not(feature = "markov"))]
+    let markov_cmts: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
     // Nested levels (#1082): a blank level cell is missing, not the previous record's label.
     let no_carry_forward: std::collections::HashSet<String> = model
@@ -1747,6 +1754,7 @@ pub(crate) fn obs_routing_for(model: &CompiledModel, missing_dv: MissingDvPolicy
         .with_count(count_cmts)
         .with_missing_dv(missing_dv)
         .with_design_states(design_states)
+        .with_markov(markov_cmts)
         .with_no_carry_forward(no_carry_forward)
         // `W_COVARIATE_MISSING` only for a column a relation reads (#2599).
         .with_warn_missing_covariates(columns_read_by_relations(model))
@@ -1755,18 +1763,17 @@ pub(crate) fn obs_routing_for(model: &CompiledModel, missing_dv: MissingDvPolicy
 /// Every data column a relation of `model` reads, the set `W_COVARIATE_MISSING`
 /// is raised for (#2599); the reader adds the columns its `[data_selection]`
 /// filter reads. Matched exactly: the required [`referenced_columns`], which are
-/// case-sensitive. Matched in any case: the `[output]` columns echoed from the
-/// data, resolved case-insensitively. Matched as `[derived]` resolves them (the
-/// verbatim, uppercase or lowercase spelling of the column): the names a
-/// `[derived]` expression looks up at evaluation time (not required columns, so
-/// not in `referenced_covariates`). A column only declared in `[covariates]` or
+/// case-sensitive. Matched as `[derived]` resolves them (the verbatim, uppercase
+/// or lowercase spelling of the column): the names a `[derived]` expression looks
+/// up at evaluation time (not required columns, so not in `referenced_covariates`)
+/// and the `[output]` columns echoed from the data, which resolve by the same rule
+/// (#3476). A column only declared in `[covariates]` or
 /// listed in `covariate_columns`, with nothing reading it, is in neither — a gap
 /// in it reaches neither the objective nor an output.
 pub(crate) fn columns_read_by_relations(model: &CompiledModel) -> CovariateReads {
     CovariateReads {
         exact: referenced_columns(model).into_iter().collect(),
-        any_case: output_echo_columns(model).cloned().collect(),
-        derived: model.derived_reads().iter().cloned().collect(),
+        derived: model.derived_reads().iter().chain(output_echo_columns(model)).cloned().collect(),
     }
 }
 

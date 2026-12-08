@@ -459,6 +459,14 @@ pub trait PkNum:
     fn gamma_pq(self, x: Self, upper: bool) -> Self {
         crate::stats::special::gamma_pq_g(self, x, upper)
     }
+    /// The transit flip-flop series `S(self, y) = ₁F₁(1; self + 1; −y)`, for `self > 0` and
+    /// any finite `y`: the factor that carries the transit closed form past the absorption
+    /// rate (#3258). A recording type (#2786) records it as one primitive rather than its
+    /// value-dependent summation.
+    #[inline]
+    fn transit_series(self, y: Self) -> Self {
+        crate::stats::special::transit_series_g(self, y)
+    }
     /// Whether every **derivative** component is finite — the gradient, and the Hessian
     /// block when the type carries one. Says nothing about `val`, which a
     /// caller checks separately.
@@ -1230,6 +1238,16 @@ pub(crate) mod vm {
             } else {
                 Self::from_f64(0.0)
             }
+        }
+        /// The bytecode VM's `Op::Ln`: `ln` of the argument floored at `1e-30` (a `NaN`
+        /// floors), flat below the floor. A recording type records one total node instead:
+        /// the floor's branch would be a guard, and a loop body recorded on one side of it
+        /// would decline its segment once a step crossed it (#3193; `ln(KTR·TAD)` at a dose).
+        fn ln_vm(self) -> Self
+        where
+            Self: super::PkNum,
+        {
+            self.guard_floor(1e-30).ln()
         }
     }
 

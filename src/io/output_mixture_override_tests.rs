@@ -108,13 +108,35 @@ fn sigma_cv_pct_follows_log_scale_in_every_renderer() {
     // round 1, finding 1): no other entry of the fixture has that value.
     assert!(yaml.contains("cv_pct: 79.52"), "{yaml}");
     use SigmaType::*;
-    assert_eq!(sigma_cv_pct(Some(Proportional), false, 0.05), Some(5.0));
-    assert_eq!(sigma_cv_pct(Some(Additive), true, 0.0), Some(0.0));
-    assert_eq!(sigma_cv_pct(Some(Additive), false, 0.4), None);
-    assert_eq!(sigma_cv_pct(None, false, 0.4), None);
+    let cv = |sigma_type, log_scale, value| {
+        sigma_cv_pct(&SigmaRow { sigma_type, log_scale, ..sigma_row_at(&r, 0, "X", value) })
+    };
+    assert_eq!(cv(Some(Proportional), false, 0.05), Some(5.0));
+    assert_eq!(cv(Some(Additive), true, 0.0), Some(0.0));
+    assert_eq!(cv(Some(Additive), false, 0.4), None);
+    assert_eq!(cv(None, false, 0.4), None);
     // A σ beyond the recorded types and flags (a hand-built result) has no CV%.
     let beyond = format_sigma_row(&sigma_row_at(&r, 5, "X", 0.4), SigmaRowsOptions::default());
     assert_eq!(beyond, format!("  {:<20} = 0.400000  SE = N/A\n", "X"));
+}
+
+/// #3251: a σ scaled per observation (`sigma_magnitude`) prints no CV% in any renderer,
+/// and a `[mixture]` override reads its base's flag. Only `add` is scaled, so `prop`
+/// keeps its 5.0 while `add` (41.7) and its override `add_MIX2` (79.5) lose theirs.
+/// Mutations: drop the `magnitude` arm of `sigma_cv_pct` (41.7 / 79.5 return); index
+/// the flag by the override's row instead of `param.index`.
+#[test]
+fn sigma_cv_pct_withheld_for_a_scaled_sigma_in_every_renderer() {
+    let mut r = result();
+    r.sigma_log_scale = vec![false, true];
+    r.sigma_magnitude = vec![false, true];
+    let text = format_summary(&r);
+    assert!(row(&text, "prop").contains("(CV% = 5.0)"), "{text}");
+    assert!(row(&text, "add").contains("= 0.400000  SE ="), "{text}");
+    assert!(row(&text, "add_MIX2").contains("= 0.700000  SE ="), "{text}");
+    let yaml = yaml_of(&r);
+    assert!(yaml.contains("cv_pct: 5.00"), "{yaml}");
+    assert!(!yaml.contains("cv_pct: 41.65") && !yaml.contains("cv_pct: 79.52"), "{yaml}");
 }
 
 /// T2 (#2833): the covariance labels name every packed row — the overrides by their

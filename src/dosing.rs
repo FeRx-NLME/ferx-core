@@ -225,13 +225,11 @@ pub(crate) fn first_record(subject: &Subject, n_doses: usize) -> Option<FirstRec
 /// not listed: as in the event walk, the segment ending at one is overwritten by its re-seed,
 /// which reads the reset row directly. Generic over the snapshot so the `f64` pass and the dual
 /// walk resolve governance by this one rule.
-#[cfg(feature = "survival")]
 pub(crate) struct GoverningRecords<S> {
     times: Vec<f64>,
     snaps: Vec<S>,
 }
 
-#[cfg(feature = "survival")]
 impl<S> GoverningRecords<S> {
     /// The subject's records, `snapshot` taking each one's. `None` for a subject with none.
     pub(crate) fn new(
@@ -258,6 +256,7 @@ impl<S> GoverningRecords<S> {
     }
 
     /// The record times, ascending.
+    #[cfg(feature = "survival")]
     pub(crate) fn times(&self) -> &[f64] {
         &self.times
     }
@@ -267,6 +266,30 @@ impl<S> GoverningRecords<S> {
     pub(crate) fn at(&self, t: f64) -> &S {
         let i = self.times.partition_point(|&r| r < t).min(self.snaps.len() - 1);
         &self.snaps[i]
+    }
+
+    /// The snapshot a read just **after** every record at `t` sees: the last record at `t`
+    /// when there is one (an observation there reads its own row), else [`Self::at`]. A dense
+    /// readout on its `After` side (#3423) takes this, so its value at an observation time is
+    /// that observation's.
+    pub(crate) fn at_after(&self, t: f64) -> &S {
+        let i = self.times.partition_point(|&r| r <= t);
+        if i > 0 && self.times[i - 1] == t {
+            &self.snaps[i - 1]
+        } else {
+            self.at(t)
+        }
+    }
+
+    /// For a read at `t` (`after`: past every record at `t`) in a stretch that one of `resets`
+    /// ends before the next record: the last record before it, so the stretch stays in its own
+    /// session (#3423). `None` elsewhere. A walk discards that stretch at the reset; a dense
+    /// readout in it does not, and the next record belongs to the next session.
+    pub(crate) fn pre_reset(&self, t: f64, after: bool, resets: &[f64]) -> Option<&S> {
+        let i = self.times.partition_point(|&r| if after { r <= t } else { r < t });
+        let next_record = self.times.get(i).copied().unwrap_or(f64::INFINITY);
+        let ends = resets.iter().any(|&z| (if after { z > t } else { z >= t }) && z <= next_record);
+        ends.then(|| i.checked_sub(1)).flatten().map(|i| &self.snaps[i])
     }
 }
 
@@ -1294,26 +1317,34 @@ pub(crate) fn ss_arrival_is_trough_g<G: crate::sens::num::PkNum>(dose: &DoseEven
     lag.br_cmp_c(crate::sens::num::BranchCmp::Le, dose.ii)
 }
 
-/// Ordering slack shared by every [`tad_referent`] caller. `1e-12` is the value all four
-/// TAD folds already used before they were collapsed onto this function; it is deliberately
-/// *not* [`crate::ode::predictions::EVENT_MATCH_TOL`], which answers a different question
-/// (does this break time *name* this event) on a much looser scale.
-const TAD_EPS: f64 = 1e-12;
+/// Ordering slack of the **engine** anchors, every [`tad_referent`] caller: which doses the
+/// integrator applied at a break, events that sit in a symmetric band around it. `1e-12` is
+/// the value all four TAD folds already used before they were collapsed onto this function;
+/// it is deliberately *not* [`crate::ode::predictions::EVENT_MATCH_TOL`], which answers a
+/// different question (does this break time *name* this event) on a much looser scale.
+///
+/// The reporting fold [`tad_at`] does not use it (#3422): a sample listed before its
+/// co-timed dose sits one ULP earlier on the engine clock (#614/#1810), inside this band, so
+/// the band would count a dose the engine has not applied yet and report a negative `TAD`.
+///
+/// Also the snap of a `[derived]` `at(…, tad = X)` target onto a dose arrival (#3423).
+pub(crate) const TAD_EPS: f64 = 1e-12;
 
 /// **The** rule for what `TAD` at time `t` is measured from, for one dose — `None` when
 /// this dose has no referent at `t` yet.
 ///
 /// Every **lag-aware** `TAD` fold is this function under a `max`: the dense predictor's
 /// [`crate::ode::predictions::tad_anchor_for`] (which the EKF and the event-driven walk also
-/// use) and the sdtab column's `api::output_columns::tad_at_time`, via [`tad_at`]. Before
+/// use) and the sdtab column's `api::output_columns::tad_at_time`, via [`tad_at`] (which
+/// applies the same rule without the [`TAD_EPS`] record-side slack, #3422). Before
 /// #1126 those were hand-written copies that disagreed on
 /// `(t_dose = 120, ALAG = 3, II = 12, t = 121)`, returning `-2.0`, `NaN` and `+1.0`. The
 /// referent is a property of a dose, not of an engine, so it is stated once.
 ///
 /// **[`crate::types::Subject::data_tad`] is deliberately not folded in** (#1182/#1273). It
 /// answers a different question — what the *dataset* says `TAD` is, before any model, with no
-/// lagtime at all and a `same_time_counts` switch between NONMEM's record order and Pharmpy's
-/// `get_doseid` grouping. Being lag-free, the pre-arrival window this function exists for is
+/// lagtime at all and a tie switch between NONMEM's record order and the dose-group
+/// convention. Being lag-free, the pre-arrival window this function exists for is
 /// empty there (record and arrival coincide), so it needs nothing from here; and this function
 /// has no tie-convention parameter, so it could not serve there without growing one. Two
 /// kernels, two questions — recorded rather than left to look like an oversight.
@@ -1367,16 +1398,24 @@ pub(crate) fn tad_referent(dose: &DoseEvent, lag: f64, t: f64) -> Option<f64> {
 pub(crate) fn tad_referent_g<G: crate::sens::num::PkNum>(
     dose: &DoseEvent, lag: G, t: G,
 ) -> Option<G> {
+    tad_referent_with(dose, lag, t, TAD_EPS)
+}
+
+/// The body of [`tad_referent_g`] with the record-side `slack` as an argument: the engine
+/// anchors pass [`TAD_EPS`], the reporting fold [`tad_at`] passes `0.0` (#3422).
+#[inline]
+fn tad_referent_with<G: crate::sens::num::PkNum>(
+    dose: &DoseEvent, lag: G, t: G, slack: f64,
+) -> Option<G> {
     use crate::sens::num::BranchCmp::Le;
     let arrival = G::from_f64(dose.time) + lag;
-    if arrival.br_cmp(Le, t + G::from_f64(TAD_EPS)) {
+    if arrival.br_cmp(Le, t + G::from_f64(slack)) {
         if dose.ss && dose.ii > 0.0 {
             return Some(t - wrap_into_period_g(t - arrival, dose.ii));
         }
         return Some(arrival);
     }
-    if ss_seeded_at_record_g(dose, lag)
-        && G::from_f64(dose.time).br_cmp(Le, t + G::from_f64(TAD_EPS))
+    if ss_seeded_at_record_g(dose, lag) && G::from_f64(dose.time).br_cmp(Le, t + G::from_f64(slack))
     {
         return Some(G::from_f64(dose.time) - ss_seed_phase_g(dose, lag));
     }
@@ -1398,7 +1437,14 @@ pub(crate) fn wrap_into_period_g<G: crate::sens::num::PkNum>(x: G, ii: f64) -> G
     }
 }
 
-/// `TAD` at `t` — [`tad_referent`] folded over a dose list, `NaN` when no dose has a referent.
+/// `TAD` at `t` — [`tad_referent`]'s rule folded over a dose list, `NaN` when no dose has a
+/// referent.
+///
+/// The fold applies the rule with **no** record-side slack: a dose counts once its arrival is
+/// exactly `≤ t`, the one-sided recording rule #1226 gave the predictors. The reader encodes
+/// record order in `t` (#614/#1810), so a sample listed before its co-timed dose reads the
+/// previous dose, as the `PRED` on its row does, and the value is never negative (#3422).
+/// [`crate::ode::predictions::tad_anchor_for`] keeps [`TAD_EPS`].
 ///
 /// The **reporting** answer: the per-dose rule was the interesting duplication, but the fold
 /// around it — `fold(NEG_INFINITY, f64::max)`, then `is_finite`, then `NaN` — was written out
@@ -1427,7 +1473,9 @@ pub(crate) fn tad_at(doses: &[DoseEvent], dose_lagtimes: &[f64], t: f64) -> f64 
     let last = doses
         .iter()
         .enumerate()
-        .filter_map(|(i, d)| tad_referent(d, dose_lagtimes.get(i).copied().unwrap_or(0.0), t))
+        .filter_map(|(i, d)| {
+            tad_referent_with(d, dose_lagtimes.get(i).copied().unwrap_or(0.0), t, 0.0)
+        })
         .fold(f64::NEG_INFINITY, f64::max);
     if last.is_finite() {
         t - last
@@ -2303,25 +2351,40 @@ mod tad_referent_tests {
         let subject = Subject {
             id: "1".into(),
             doses: vec![plain(0.0), plain(24.0)],
-            obs_times: vec![0.0, 2.0, 23.9, 24.0, 30.0],
+            // `24f64.next_down()` is the same tie with the sample listed **before** the dose
+            // (the reader's nudge, #614/#1810): both kernels read the previous dose (#3422).
+            obs_times: vec![0.0, 2.0, 23.9, 24.0, 30.0, 24f64.next_down()],
             ..Default::default()
         };
         let mine: Vec<f64> =
             subject.obs_times.iter().map(|&t| super::tad_at(&subject.doses, &[], t)).collect();
         let theirs: Vec<f64> =
             (0..subject.obs_times.len()).map(|j| subject.time_after_dose_at_or_before(j)).collect();
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(
-            mine, theirs,
+            bits(&mine),
+            bits(&theirs),
             "the zero-lag fold and the sdtab fallback must agree on every row, including the \
              same-time tie at t = 24 where a dose record and an observation share a TIME"
         );
+        assert_eq!(mine[5].to_bits(), 24f64.next_down().to_bits(), "sample listed first");
+        // The same tie against an `SS=1` dose listed after the sample (#3422).
+        let ss_tie = Subject {
+            id: "4".into(),
+            doses: vec![plain(0.0), DoseEvent::new(120.0, 100.0, 1, 0.0, true, 12.0)],
+            obs_times: vec![120f64.next_down()],
+            ..Default::default()
+        };
+        let ss_tie_mine = super::tad_at(&ss_tie.doses, &[], 120f64.next_down());
+        assert_eq!(ss_tie_mine.to_bits(), ss_tie.time_after_dose_at_or_before(0).to_bits());
+        assert_eq!(ss_tie_mine.to_bits(), 120f64.next_down().to_bits(), "SS listed after");
         // The straddle: assert the fixture actually reaches the tie, so this cannot quietly
         // become a comparison of two functions on rows where every spelling agrees.
         assert_eq!(mine[3], 0.0, "obs@24 takes the dose at 24 — NONMEM record order");
         assert_eq!(
             subject.time_after_dose(3),
             24.0,
-            "…and Pharmpy's `get_doseid` convention deliberately does NOT. If this stops \
+            "…and the dose-group convention deliberately does NOT. If this stops \
              differing, the fixture no longer sits on the boundary and the assertion above \
              has stopped meaning anything"
         );
@@ -2363,6 +2426,47 @@ mod tad_referent_tests {
         // literal `11.9` here fails on the float and not on the fold. Halves are exact.
         assert_eq!(ss_mine[3], 11.5, "just before the next virtual pulse");
         assert_eq!(ss_mine[4], 0.0, "…and the wrap back to zero at II");
+    }
+
+    /// #3422 T6: the reporting fold counts a dose only once the engine has applied it, an
+    /// exact `arrival ≤ t`. A sample listed before its co-timed dose reads
+    /// `120f64.next_down()` and takes the dose at `0`.
+    ///
+    /// Mutation: give `tad_at` the engine slack `TAD_EPS` and the row reads `−1.42e-14`.
+    #[test]
+    fn the_reporting_fold_skips_a_dose_listed_after_the_sample() {
+        let t = 120f64.next_down();
+        assert_eq!(super::tad_at(&[plain(0.0), plain(120.0)], &[], t).to_bits(), t.to_bits());
+    }
+
+    /// #3422 T7: the seeded pre-arrival branch (an `SS=1` dose with a lag) also waits for
+    /// its record: a sample listed before the `SS` record at `120` reads the plain dose's
+    /// arrival at `2`, so `TAD = 120⁻ − 2`.
+    ///
+    /// Mutation: keep the slack in the seeded comparison only and the row reads
+    /// `120 − ss_seed_phase(2, 12) = 110`, so `TAD ≈ 10`.
+    #[test]
+    fn the_reporting_fold_waits_for_a_seeded_ss_record_listed_after_the_sample() {
+        let t = 120f64.next_down();
+        let doses = [plain(0.0), DoseEvent::new(120.0, 100.0, 1, 0.0, true, 12.0)];
+        assert_eq!(super::tad_at(&doses, &[2.0, 2.0], t).to_bits(), (t - 2.0).to_bits());
+    }
+
+    /// #3422 T8, a control that passes before and after the fix: the model-internal anchor
+    /// keeps its `TAD_EPS` band, because it asks which doses the integrator applied **at** a
+    /// break, and those sit in a symmetric band. A segment starting `1e-13` before the dose
+    /// at `120` is anchored at `120`.
+    ///
+    /// Mutation: give `tad_anchor_for` the reporting slack `0.0` and the anchor falls back to
+    /// the dose at `0`.
+    #[test]
+    fn the_engine_anchor_keeps_its_break_time_band() {
+        let anchor = crate::ode::predictions::tad_anchor_for(
+            &[plain(0.0), plain(120.0)],
+            &[],
+            120.0 - 1e-13,
+        );
+        assert_eq!(anchor, 120.0);
     }
 
     /// `SS=1` with a non-positive `II` is not a periodic train — `W_STEADY_STATE_II` warns and

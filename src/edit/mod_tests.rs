@@ -1524,6 +1524,110 @@ fn seed_inits_carries_estimates_over_by_name_not_position() {
     assert!(params.contains(&"sigma PROP_ERR ~ 0.05 (sd)".to_string()), "{params:?}");
 }
 
+/// #2864: a `[covariate_model]` coefficient has no `[parameters]` line, so `SeedInits` left
+/// it at the form's default (`0.001` for `power`) and the seeded model was not the fit's
+/// optimum (19.85 OFV off on `examples/two_cpt_oral_covmodel.ferx` with its clauses
+/// stripped). Now each fitted coefficient is written into its relation as `NAME(estimate)`,
+/// keeping the default bounds, or with the bounds its clause states; a categorical relation
+/// gets one part per level, each naming its level (#3228), and a `level = v` the clause
+/// already carries is replaced, not repeated. A `FIX` relation, one whose θ `[parameters]`
+/// declares, one with a non-finite estimate and one of another form are left alone.
+/// Re-parsed, every coefficient starts at its exact estimate (`1/29`, which 15 digits would
+/// round past a default bound of that value) with the bounds it had. On a stated bound it
+/// starts at that bound: `exp(ln(10))` is above 10, `exp(ln(5))` below 5, and a
+/// full-precision bound survives.
+#[test]
+fn seed_inits_writes_covariate_model_coefficients_2864() {
+    // A name ending in a digit is a categorical θ of that level, as the fit reports it.
+    let rel = |p: &str, cov: &str, form: &str, names: &[(&str, f64)], fixed: bool| {
+        crate::types::CovariateRelationEstimate {
+            parameter: p.into(),
+            covariate: cov.into(),
+            form: form.into(),
+            center_source: None,
+            center: None,
+            expression: None,
+            thetas: names
+                .iter()
+                .map(|(n, v)| crate::types::CovariateThetaEstimate {
+                    name: n.to_string(),
+                    estimate: *v,
+                    se: None,
+                    fixed,
+                    level: (form == "categorical").then(|| match *n {
+                        "A" | "C" => 1.0,
+                        "B" | "D" => 2.0,
+                        n => n[n.len() - 1..].parse().unwrap(),
+                    }),
+                })
+                .collect(),
+        }
+    };
+    let mut fit = fit_with(&[], &[], &[], &[], &[], &[]);
+    fit.covariate_relations = vec![
+        rel("CL", "WT", "power", &[("THETA_CL_WT", 1.0 / 29.0)], false),
+        rel("V", "WT", "power", &[("THETA_V_WT", 0.91)], false),
+        rel("KA", "WT", "power", &[("THETA_KA_WT", 0.3)], true),
+        rel("CL", "SEX", "categorical", &[("THETA_CL_SEX_1", 0.1), ("THETA_CL_SEX_2", 0.2)], false),
+        rel("CL", "AGE", "power", &[("THETA_CL_AGE", 0.7)], false),
+        rel("KA", "AGE", "power", &[("THETA_KA_AGE", f64::NAN)], false),
+        rel("V", "AGE", "linear", &[("THETA_V_AGE", 0.01)], false),
+        rel("KA", "SEX", "categorical", &[("A", 10.000000000000002), ("B", 1.0 / 29.0)], false),
+        rel("V", "SEX", "categorical", &[("C", 4.999999999999999), ("D", 0.3)], false),
+    ];
+    let untouched = [
+        "KA ~ WT power(center = 70, fix = 0.3)",
+        "CL ~ AGE power(center = 40)",
+        "KA ~ AGE power(center = 40)",
+        "V ~ AGE power(center = 40)",
+    ];
+    let src = format!(
+        "{}\n[covariate_model]\n  CL ~ WT power(center = 70)\n  \
+         V ~ WT power(center = 70) => THETA_V_WT(0.5, 0.01, 5.0)\n  {}\n  \
+         CL ~ SEX categorical(ref = 0)\n  {}\n  \
+         KA ~ SEX categorical(ref = 0) => A(1.0, 0.01, 10.0, level = 1), B(0.0, -0.02, 0.034482758620689655)\n  \
+         V ~ SEX categorical(ref = 0) => C(6.0, 5.0, 10.0), D(0.1, -1.0, 5.0)\n",
+        BASE.replace(
+            "  WT continuous",
+            "  WT continuous\n  AGE continuous\n  SEX categorical(levels = [0, 1, 2])"
+        )
+        .replace("  theta TVKA", "  theta THETA_CL_AGE(0.5, -5.0, 5.0)\n  theta TVKA"),
+        untouched[0],
+        untouched[1..].join("\n  ")
+    );
+    let mut text = ModelText::parse(&src).unwrap();
+    apply(&mut text, ModelEdit::SeedInits(&fit));
+    assert_eq!(
+        text.block_lines("covariate_model"),
+        [
+            "CL ~ WT power(center = 70) => THETA_CL_WT(0.034482758620689655)",
+            "V ~ WT power(center = 70) => THETA_V_WT(0.91, 0.01, 5.0)",
+            untouched[0],
+            "CL ~ SEX categorical(ref = 0) => THETA_CL_SEX_1(0.1, level = 1), \
+             THETA_CL_SEX_2(0.2, level = 2)",
+            untouched[1],
+            untouched[2],
+            untouched[3],
+            "KA ~ SEX categorical(ref = 0) => A(10.0, 0.01, 10.0, level = 1), \
+             B(0.034482758620689655, -0.02, 0.034482758620689655, level = 2)",
+            "V ~ SEX categorical(ref = 0) => C(5.0, 5.0, 10.0, level = 1), D(0.3, -1.0, 5.0, level = 2)",
+        ]
+    );
+    let m = crate::parser::model_parser::parse_full_model(&text.render()).unwrap().model;
+    let at = |n: &str| {
+        let i = m.theta_names.iter().position(|x| x == n).unwrap();
+        let p = &m.default_params;
+        (p.theta[i], p.theta_lower[i], p.theta_upper[i])
+    };
+    assert_eq!(at("THETA_CL_WT"), (1.0 / 29.0, -100.0, 1e6));
+    assert_eq!(at("THETA_V_WT"), (0.91, 0.01, 5.0));
+    assert_eq!(at("THETA_CL_SEX_2"), (0.2, -1.0, 5.0));
+    assert_eq!(at("B"), (1.0 / 29.0, -0.02, 1.0 / 29.0));
+    let ka_sex = &m.covariate_model.as_ref().unwrap().relations[7];
+    let levels: Vec<_> = ka_sex.thetas.iter().map(|t| (t.name.as_str(), t.level)).collect();
+    assert_eq!(levels, [("A", Some(1.0)), ("B", Some(2.0))]);
+}
+
 #[test]
 fn seed_inits_writes_a_collapsed_variance_verbatim() {
     // `SeedInits` reproduces the fit it is given, including an η that
@@ -1625,6 +1729,42 @@ fn seed_inits_fills_a_multi_line_block_omega() {
     // The old triangle's continuation lines are gone, not left below the
     // rewritten declaration.
     assert!(!text.render().contains("0.006"), "{}", text.render());
+}
+
+#[test]
+fn a_rewritten_line_keeps_its_end_of_line_comment() {
+    // #3229: `set_span` kept a line's indentation but dropped its trailing
+    // comment, so every rewrite (here, `SeedInits` over `[parameters]`)
+    // silently deleted the author's annotation. Both markers, with the
+    // author's spacing before them.
+    let src = BASE
+        .replace("theta TVCL(0.2, 0.001, 10.0)", "theta TVCL(0.2, 0.001, 10.0)   # clearance")
+        .replace("omega ETA_V  ~ 0.04", "omega ETA_V  ~ 0.04 // volume IIV");
+    let fit = fit_with(&["TVCL"], &[0.35], &["ETA_V"], &[0.11], &[], &[]);
+    let mut text = ModelText::parse(&src).unwrap();
+    apply(&mut text, ModelEdit::SeedInits(&fit));
+    let out = text.render();
+    assert!(out.contains("  theta TVCL(0.35, 0.001, 10.0)   # clearance\n"), "{out}");
+    assert!(out.contains("  omega ETA_V  ~ 0.11 // volume IIV\n"), "{out}");
+
+    // A `[covariate_model]` line through the same primitive, and a CRLF file:
+    // the comment goes before the terminator, not after it.
+    let src = "[parameters]\r\n  theta TVCL(1, 0, 10)\r\n[covariate_model]\r\n  CL ~ WT \
+               power(center = 70)  # allometry\r\n";
+    let mut text = ModelText::parse(src).unwrap();
+    let (span, _) = text.logical_lines("covariate_model").remove(0);
+    let stale = text.set_span(&span, "CL ~ WT power(center = 70) => B_WT(0.75)");
+    assert!(stale.is_empty());
+    assert!(
+        text.render().ends_with("  CL ~ WT power(center = 70) => B_WT(0.75)  # allometry\r\n"),
+        "{:?}",
+        text.render()
+    );
+    // A marker inside a quoted value is content, not a comment to carry.
+    let src = "[data]\n  path = \"s3://bucket/a.csv\"\n";
+    let mut text = ModelText::parse(src).unwrap();
+    text.set_code(1, "path = \"b.csv\"");
+    assert_eq!(text.render(), "[data]\n  path = \"b.csv\"\n");
 }
 
 // ── Number formatting ──────────────────────────────────────────────────────

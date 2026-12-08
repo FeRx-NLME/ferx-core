@@ -258,11 +258,6 @@ pub struct DoseLedgerEntry {
     /// The signals at this decision, per analyte: the value the controller saw, its
     /// latent readout (which the controller did not see, #946) and the mode.
     pub observed_signals: Vec<ObservedSignal>,
-    /// State immediately before / after the dose discontinuity, for the mass-balance
-    /// checks (S6). `None` when snapshots are not retained.
-    pub pre_state: Option<Vec<f64>>,
-    /// See [`DoseLedgerEntry::pre_state`].
-    pub post_state: Option<Vec<f64>>,
     /// Bioavailable fraction applied to this dose.
     pub f_applied: f64,
 }
@@ -553,6 +548,10 @@ const ASSAY_PURPOSE_SALT: u64 = 0xA55A_E155_0DE0_0001;
 /// of the same run seed (#701).
 const KAPPA_PURPOSE_SALT: u64 = 0xCA99_0CCA_5104_0001;
 
+/// Purpose salt keeping the between-subject η stream disjoint from the assay, κ and
+/// output streams of the same run seed (#947).
+pub(crate) const ETA_PURPOSE_SALT: u64 = 0xE7A0_5B5D_1D00_0001;
+
 /// 64-bit golden-ratio odd constant for seed mixing (same family as the
 /// per-chain seeding in `estimation/bayes.rs`).
 const GOLDEN64: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -650,6 +649,22 @@ pub(crate) fn assay_standard_normal(base_seed: u64, decision_index: usize, analy
 pub(crate) fn subject_kappa_base_seed(root: u64, subject_id: &str, replicate: usize) -> u64 {
     let s = combine_seed(root ^ KAPPA_PURPOSE_SALT, stable_hash_str(subject_id));
     combine_seed(s, replicate as u64)
+}
+
+/// A subject's `n_eta` standard normals for η (#947), from a fresh RNG seeded by
+/// `(root, subject id, replicate)`, so a subject's η depends on its id and replicate
+/// alone: not on the subjects before it, nor on which subjects are in the run. The
+/// caller passes `replicate_key(sim, draw, 1)` (never the assay rep, so η stays fixed
+/// across `n_reps`) and applies the Ω factor.
+pub(crate) fn subject_eta_standard_normals(
+    root: u64, subject_id: &str, replicate: usize, n_eta: usize,
+) -> Vec<f64> {
+    use rand::SeedableRng;
+    use rand_distr::{Distribution, Normal};
+    let s = combine_seed(root ^ ETA_PURPOSE_SALT, stable_hash_str(subject_id));
+    let mut rng = rand::rngs::StdRng::seed_from_u64(combine_seed(s, replicate as u64));
+    let normal = Normal::new(0.0, 1.0).unwrap();
+    (0..n_eta).map(|_| normal.sample(&mut rng)).collect()
 }
 
 /// One standard-normal draw for κ `component` on `occasion`, from a fresh RNG seeded by
@@ -2494,38 +2509,6 @@ mod tests {
     }
 
     #[test]
-    fn ledger_entry_and_observed_signal_round_trip() {
-        let obs = ObservedSignal {
-            name: "CONC".to_string(),
-            value: 12.5,
-            latent: 11.0,
-            mode: ObserveMode::Dv,
-        };
-        let entry = DoseLedgerEntry {
-            subject: "1".to_string(),
-            draw: 0,
-            sim: 0,
-            rep: 1,
-            dose_idx: 2,
-            time: 48.0,
-            amt: 75.0,
-            cmt: 1,
-            rate: 0.0,
-            decision_idx: 2,
-            rule_fired: "bolus".to_string(),
-            observed_signals: vec![obs.clone()],
-            pre_state: Some(vec![0.5, 0.1]),
-            post_state: Some(vec![75.5, 0.1]),
-            f_applied: 1.0,
-        };
-        assert_eq!(entry.clone(), entry);
-        assert_eq!(entry.observed_signals[0], obs);
-        let pre = entry.pre_state.as_ref().unwrap();
-        let post = entry.post_state.as_ref().unwrap();
-        assert_eq!(post[0] - pre[0], 75.0);
-    }
-
-    #[test]
     fn decision_log_entry_round_trips_and_outcomes_are_distinct() {
         let obs = ObservedSignal {
             name: "A".to_string(),
@@ -2739,8 +2722,6 @@ mod tests {
             decision_idx: 0,
             rule_fired: "bolus".to_string(),
             observed_signals: Vec::new(),
-            pre_state: None,
-            post_state: None,
             f_applied: 1.0,
         }
     }
