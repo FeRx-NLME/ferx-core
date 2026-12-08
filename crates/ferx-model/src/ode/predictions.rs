@@ -2144,6 +2144,93 @@ pub fn ss_periodic_forcing_shifted<T: crate::sens::num::PkNum>(
     local
 }
 
+/// The bioavailable mass still inside the built-in absorption kernels at each of `at`
+/// (#3179): the `[derived]` `depot` of a closed-form transit/IG subject its ODE twin serves.
+/// It reads the doses [`add_prepared_input_rate_forcing`] delivers, with the same lags, `F`,
+/// pathway fraction, `SS=1` and EVID=3/4 resets and compartment cutoffs, each dose's kernel read
+/// at its own record (`dose_params(k)`, #1575): a bolus leaves `m·S(tad)`, an `SS=1` dose its
+/// pulse train's `m·Σ_j S(tad_j)` (the cycles of [`ss_periodic_forcing_shifted`], stopped by the
+/// same rule), an infusion of window `w` leaves `(m/w)·∫ S` over the window
+/// (`PreparedInputRate::survival_integral`), or nothing when the window is empty (`AMT = 0`,
+/// `F = 0`), as the forcing delivers nothing for it. A record, reset or arrival at a readout's
+/// time is on the side the readout takes: an `After` read (an observation's) counts a dose
+/// recorded or arriving there in full and is past a reset there; a `Before` read (the left
+/// limit, the `[derived]` grid's right end) counts neither and is still before the reset.
+pub fn input_rate_undelivered<'p>(
+    ode: &OdeSpec, subject: &Subject, dose_params: impl Fn(usize) -> &'p [f64], at: &[Readout],
+) -> Vec<f64> {
+    let params: Vec<&[f64]> = (0..subject.doses.len()).map(dose_params).collect();
+    let dose_params = |k: usize| params[k];
+    let with_cutoffs = subject.with_cmt_cutoffs();
+    let resolved = resolve_subject_doses_with(&with_cutoffs, &ode.dose_attr_map, dose_params);
+    let doses = &resolved.doses;
+    let prepared =
+        PreparedForcings::per_dose(ode, doses.len(), dose_params, InputRateForcing::prepare);
+    let (dose_lagtimes, dose_f_bio) = subject_dose_attrs_with(&resolved, ode, dose_params);
+    at.iter()
+        .map(|r| {
+            let (t, after) = (r.time, r.side == crate::pk::readouts::ReadSide::After);
+            // The gate reaches every record within `EVENT_MATCH_TOL` past its segment start; a
+            // `Before` read reaches only those strictly before `t`.
+            let reach = if after { t } else { t - 2.0 * EVENT_MATCH_TOL };
+            let reset_floor = subject
+                .reset_times
+                .iter()
+                .copied()
+                .filter(|&x| x <= reach + EVENT_MATCH_TOL)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let gate = ResetGate::at_segment(doses, reset_floor, reach);
+            // A dose arriving at `t` has arrived for an `After` read only.
+            let share = |prep: &PreparedInputRate, age: f64| {
+                if age < 0.0 || (!after && age <= 0.0) {
+                    0.0
+                } else {
+                    prep.survival(age)
+                }
+            };
+            let mut total = 0.0;
+            for (fi, forcing) in ode.input_rate.iter().enumerate() {
+                for (k, d) in doses.iter().enumerate() {
+                    if d.cmt_idx() != forcing.cmt || !gate.live(doses, k) || !gate.record_reached(d)
+                    {
+                        continue;
+                    }
+                    let rate = prepared.get(fi, k);
+                    let prep = &rate.prep;
+                    let lag = dose_lagtimes[k] + rate.route_lag;
+                    let tad = t - (d.time + lag);
+                    let left = if d.ss && d.ii > 0.0 {
+                        let shift = (lag - d.ii).max(0.0);
+                        let mut sum = 0.0;
+                        for j in 0..SS_EQUILIBRATION_CYCLES {
+                            let term = share(prep, tad_cycle(tad, d.ii, shift, j));
+                            sum += term;
+                            if j >= 1 && sum > 0.0 && term <= SS_TAIL_REL_FLOOR * sum {
+                                break;
+                            }
+                        }
+                        sum
+                    } else if d.is_infusion() {
+                        let window = match d.infusion_def {
+                            crate::types::InfusionDef::RateDefined => dose_f_bio[k] * d.duration,
+                            crate::types::InfusionDef::DurationDefined => d.duration,
+                        };
+                        if window <= 0.0 {
+                            continue;
+                        }
+                        (prep.survival_integral(tad) - prep.survival_integral(tad - window))
+                            / window
+                    } else {
+                        share(prep, tad)
+                    };
+                    total += rate.frac * dose_f_bio[k] * d.amt * left;
+                }
+            }
+            total
+        })
+        .collect()
+}
+
 /// The `SS=1` reset (#1576) of one integration segment, built once per segment and read
 /// by [`add_prepared_input_rate_forcing`] on every RHS evaluation.
 ///
@@ -6690,9 +6777,11 @@ pub fn ode_predictions_adaptive_impl(
                             // `TIME` and the time after dose on `shadow`, the causal record
                             // (base regimen + the controller doses realized before this
                             // reading). Where no dose precedes the reading and the first is
-                            // decided here, the frozen replay — which holds that dose — reads
-                            // `TAD = 0`; the reading cannot see a dose not yet decided, so it
-                            // reads the time since the first record (the #1151 peek).
+                            // decided here, the reading cannot see a dose not yet decided, so
+                            // it reads the time since the first record (the #1151 peek). The
+                            // frozen replay, which holds that dose, reads the same for a
+                            // non-`SS` dose (dose group `0`, #3422); for an `SS` one record
+                            // order decides (`TAD = 0` when the dose is listed first).
                             let row = crate::sim::adaptive::AssayRow {
                                 cmt: m.cmt,
                                 ipred: latent,
@@ -8124,6 +8213,7 @@ pub fn ode_predictions_event_driven(
         0,
         &[],
         &mut [],
+        None,
     )
 }
 
@@ -8132,12 +8222,13 @@ pub fn ode_predictions_event_driven(
 ///
 /// `run_through[m]`: integrate through `EVID=2` row `m` instead of stopping there (#2764;
 /// `pk::pk_only_run_through`, also read by the dual walk). Empty stops at every record.
+/// `readout_states`, when given, also receives the full state at each readout (#3179).
 #[allow(clippy::too_many_arguments)]
 pub fn event_driven_walk(
     ode: &OdeSpec, subject: &Subject, theta: &[f64], eta: &[f64], pk_at_dose: &[PkParams],
     pk_at_obs: &[PkParams], pk_at_pk_only: &[PkParams], pk_at_reset: &[PkParams],
     run_through: &[bool], mut obs_states: Option<&mut [Vec<f64>]>, readout_cmt: usize,
-    readouts: &[Readout], readout_out: &mut [f64],
+    readouts: &[Readout], readout_out: &mut [f64], mut readout_states: Option<&mut [Vec<f64>]>,
 ) -> Vec<f64> {
     debug_assert_eq!(readouts.len(), readout_out.len());
     assert_eq!(pk_at_dose.len(), subject.doses.len());
@@ -8574,14 +8665,18 @@ pub fn event_driven_walk(
                   off_states: &[usize],
                   mut auto: OdeAutoSwitchState,
                   due: &[Readout],
-                  out: &mut [f64]| {
+                  out: &mut [f64],
+                  mut states: Option<&mut [Vec<f64>]>| {
         let mut ts: Vec<f64> = due.iter().map(|r| r.time).collect();
         ts.dedup();
         let Some(&t_end) = ts.last() else { return };
         let sol = solve_segment(u, seg, t_end, pk, &ts, reset_floor, off_states, &mut auto);
-        for (r, slot) in due.iter().zip(out.iter_mut()) {
+        for (k, (r, slot)) in due.iter().zip(out.iter_mut()).enumerate() {
             if let Some(p) = sol.iter().find(|p| p.t == r.time) {
                 *slot = read_at(&p.u, pk, cov, r.time);
+                if let Some(st) = states.as_deref_mut() {
+                    st[k] = p.u.clone();
+                }
             }
         }
     };
@@ -8594,6 +8689,9 @@ pub fn event_driven_walk(
     };
     for k in cursor.take_through(timeline[0].0, false) {
         readout_out[k] = read_at(&u, &last_pk, last_cov, readouts[k].time);
+        if let Some(st) = readout_states.as_deref_mut() {
+            st[k] = u.clone();
+        }
     }
 
     for (i, &(t_event, kind, idx)) in timeline.iter().enumerate() {
@@ -8623,6 +8721,9 @@ pub fn event_driven_walk(
             // through this segment under the record governing it.
             for k in cursor.take_through(cur_t, true) {
                 readout_out[k] = read_at(&u, &last_pk, last_cov, readouts[k].time);
+                if let Some(st) = readout_states.as_deref_mut() {
+                    st[k] = u.clone();
+                }
             }
             let due = cursor.take_through(t_event, false);
             let (pk_r, cov_r) = match readout_record[i] {
@@ -8638,7 +8739,8 @@ pub fn event_driven_walk(
                 &off_states,
                 auto_state,
                 &readouts[due.clone()],
-                &mut readout_out[due],
+                &mut readout_out[due.clone()],
+                readout_states.as_deref_mut().map(|st| &mut st[due]),
             );
         }
         if t_event > cur_t {
@@ -8841,6 +8943,9 @@ pub fn event_driven_walk(
     // last record (`governing_record_indices`' forward fill).
     for k in cursor.take_through(cur_t, true) {
         readout_out[k] = read_at(&u, &last_pk, last_cov, readouts[k].time);
+        if let Some(st) = readout_states.as_deref_mut() {
+            st[k] = u.clone();
+        }
     }
     let due = cursor.rest();
     if let Some(t_last) = readouts[due.clone()].last().map(|r| r.time) {
@@ -8853,7 +8958,8 @@ pub fn event_driven_walk(
             &off_states,
             auto_state,
             &readouts[due.clone()],
-            &mut readout_out[due],
+            &mut readout_out[due.clone()],
+            readout_states.as_deref_mut().map(|st| &mut st[due]),
         );
     }
 
@@ -9329,6 +9435,7 @@ pub(crate) fn event_driven_with_states(
             0,
             &[],
             &mut [],
+            None,
         );
         return (ipreds, states);
     }
@@ -9351,6 +9458,7 @@ pub(crate) fn event_driven_with_states(
         0,
         &[],
         &mut [],
+        None,
     );
 
     // Second pass: extract the full ODE state at each obs time via the dense walk

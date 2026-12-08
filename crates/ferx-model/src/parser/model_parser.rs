@@ -1,4 +1,5 @@
 use crate::cold_sort::ColdSort;
+use crate::columns::{ambiguous_column_message, column_match, column_read_resolves, ColumnMatch};
 use crate::parser::covariate_model::CovariateStatBindings;
 use crate::sens::num::NonRecRead;
 use crate::sim::adaptive::{
@@ -3388,7 +3389,7 @@ impl<'a> ScaleWalk<'a> {
     /// #1689) that read the variable (a reassignment reads it before ending it).
     ///
     /// A variable a consuming block reads (`consumers`, built by
-    /// [`identifiers_of_blocks`] over [`PARAM_CONSUMER_BLOCKS`]) is a parameter: the leaf takes
+    /// [`param_consumers_of`]) is a parameter: the leaf takes
     /// [`Pending::at_root`] on it — `Additive` for a sum, `LogNormal` for a
     /// product — and other readers (`K10 = CL / V`) do not change that. But a
     /// consumer sees the variable's **last** value, so a reader that reassigns
@@ -3600,6 +3601,67 @@ pub fn identifiers_of_blocks(extracted: &ExtractedBlocks, kinds: &[&str]) -> Has
         collect_referenced_identifiers(&reading_lines(ty, lines), &mut out);
     }
     out
+}
+
+/// The upper-cased names the [`PARAM_CONSUMER_BLOCKS`] read **as values**: the stop set of
+/// [`ScaleWalk::root_scale`], so an `[individual_parameters]` variable named like any other
+/// word of those blocks is not taken for a parameter (#3283). Each line is scanned as the
+/// #1857 refusal scans it ([`collect_targets_aside`]: no assignment target, no fixed word of
+/// a [`WORD_VALUED_KEYS`] key, no `states = [...]` label), by [`collect_value_tokens`] (no
+/// key, call name or directive), and what is left drops the ODE states (`central`, read in a
+/// right-hand side; no individual parameter may share a state's name, case-insensitively)
+/// and the `if`/`else` keywords.
+fn param_consumers_of(extracted: &ExtractedBlocks) -> HashSet<String> {
+    let states: HashSet<String> = extracted
+        .unnamed
+        .get("structural_model")
+        .and_then(|l| parse_ode_structural(l).ok())
+        .into_iter()
+        .flat_map(|(s, _)| s)
+        .map(|s| s.to_ascii_uppercase())
+        .collect();
+    let mut ids = HashSet::new();
+    for (ty, _, lines) in
+        every_block_body(extracted).filter(|(ty, _, _)| PARAM_CONSUMER_BLOCKS.contains(ty))
+    {
+        collect_targets_aside(ty, &reading_lines(ty, lines), collect_value_tokens, &mut ids);
+    }
+    ids.into_iter()
+        .map(|id| id.to_ascii_uppercase())
+        .filter(|id| !states.contains(id) && !matches!(id.as_str(), "IF" | "ELSE"))
+        .collect()
+}
+
+/// The identifiers of `lines` but those that cannot be a value: one followed by `=` (not `==`), a role key (`cl=CL`, `obs_cmt=central`); one
+/// followed by `(`, a call or directive (`one_cpt_iv(`, `ode(`, `exp(`); a line's leading
+/// `pk`, `ode` or `ode_template`; and a `d/dt(...)` head of any form (#3283). The scanner of
+/// [`param_consumers_of`].
+fn collect_value_tokens(lines: &[String], out: &mut HashSet<String>) {
+    static D_DT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bd\s*/\s*dt\s*\([^)]*\)").unwrap());
+    static HEAD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\s*(?:pk|ode|ode_template)\b").unwrap());
+    for line in lines {
+        let line = D_DT.replace_all(line, " ");
+        let line = HEAD.replace(&line, " ");
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if !(b[i] == b'_' || b[i].is_ascii_alphabetic()) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphanumeric()) {
+                i += 1;
+            }
+            let next = line[i..].trim_start().as_bytes();
+            let key = next.first() == Some(&b'=') && next.get(1) != Some(&b'=');
+            if !key && next.first() != Some(&b'(') {
+                out.insert(line[start..i].to_string());
+            }
+        }
+    }
 }
 
 /// A `[mixture]` per-class variance override, `omega(k) ETA_CL ~ 0.15` or
@@ -4747,7 +4809,7 @@ pub fn parse_full_model_with(
     // kappa's nearest ancestor would be that `/`, i.e. `Custom`.
     // The stop set is the blocks that consume a parameter (#1662), not the
     // tier-2 `downstream_refs` above: `[derived]` only reports a value.
-    let param_consumers = identifiers_of_blocks(&extracted, PARAM_CONSUMER_BLOCKS);
+    let param_consumers = param_consumers_of(&extracted);
     let mut kappa_param_types =
         classify_kappa_params(&indiv_stmts, n_eta, &kappa_names, &param_consumers);
     if !weighted_kappa_slots.is_empty() {
@@ -7825,26 +7887,6 @@ pub fn build_derived_filter_fn(cond: Condition) -> DerivedFilterFn {
     })
 }
 
-/// Whether a `[derived]` read of `read` resolves to the value stored under `key`
-/// (a data column, individual parameter, compartment or earlier `[derived]`
-/// column): the read must equal the key verbatim, uppercased or lowercased. So
-/// `Wt` reads neither `wT` nor `WT` — only those three spellings of the key
-/// resolve (#2599). The one rule for evaluation (`derived_lookup`) and the parse-
-/// and read-time checks alike.
-pub fn derived_read_resolves(key: &str, read: &str) -> bool {
-    if !key.is_ascii() {
-        // `str::to_lowercase` has context rules (a final sigma) with no byte-wise
-        // equivalent, so a non-ASCII key keeps the allocating comparison.
-        return read == key || read == key.to_uppercase() || read == key.to_lowercase();
-    }
-    // An ASCII key's case maps are byte-wise, so compare without allocating (#3458).
-    let (r, k) = (read.as_bytes(), key.as_bytes());
-    r.len() == k.len()
-        && (r == k
-            || r.iter().zip(k).all(|(a, b)| *a == b.to_ascii_uppercase())
-            || r.iter().zip(k).all(|(a, b)| *a == b.to_ascii_lowercase()))
-}
-
 /// Name resolution for `[derived]` expressions and filters: every name reads
 /// straight from the context through `derived_lookup`; an unknown name reads 0.0.
 struct DerivedEnv<'c, 'a>(&'c DerivedContext<'a>);
@@ -7864,72 +7906,14 @@ impl EvalEnv for DerivedEnv<'_, '_> {
     }
 }
 
-/// Which key of one source a `[derived]` read names (#3474).
-pub enum DerivedMatch<'k, V> {
-    /// No key resolves the read.
-    None,
-    /// The key spelt exactly as the read, else the single key the read is the
-    /// upper- or lower-case spelling of.
-    One(V),
-    /// Two or more keys resolve the read and none is spelt as written: their
-    /// names, sorted.
-    Ambiguous(Vec<&'k str>),
-}
-
-/// The one implementation of the `[derived]` name rule within a source (#3474): a
-/// read names the key spelt exactly as written; otherwise the **one** key it
-/// resolves (`derived_read_resolves`: the read is that key's all-upper or all-lower
-/// spelling, so `WT` resolves `Wt`, `Wt` only `Wt`); two or
-/// more such keys are ambiguous. Never the iteration order of a `HashMap`, which
-/// gave `WT` and `wt` a per-row random winner. `derived_lookup` passes values;
-/// the parse- and read-time refusals pass the keys themselves.
-pub fn derived_match<'k, V>(
-    entries: impl IntoIterator<Item = (&'k str, V)>, read: &str,
-) -> DerivedMatch<'k, V> {
-    let mut first: Option<(&'k str, V)> = None;
-    let mut others: Vec<&'k str> = Vec::new();
-    for (k, v) in entries {
-        if k == read {
-            return DerivedMatch::One(v);
-        }
-        if derived_read_resolves(k, read) {
-            if first.is_none() {
-                first = Some((k, v));
-            } else {
-                others.push(k);
-            }
-        }
-    }
-    match first {
-        None => DerivedMatch::None,
-        Some((_, v)) if others.is_empty() => DerivedMatch::One(v),
-        Some((k, _)) => {
-            others.push(k);
-            others.sort_unstable();
-            DerivedMatch::Ambiguous(others)
-        }
-    }
-}
-
-/// The message of `E_DERIVED_AMBIGUOUS_NAME` (#3474): `head` (which read), the
-/// source's plural `noun`, and the sorted `names` the read matches by case alone.
-pub fn derived_ambiguous_message(head: &str, noun: &str, names: &[&str]) -> String {
-    format!(
-        "{head}, which matches the {noun} {} but none of them as written: a name reads the \
-         key spelt exactly as written, otherwise the single key it is the all-upper- or \
-         all-lower-case spelling of. Write one of them as it is spelt",
-        crate::levels::and_list(names)
-    )
-}
-
-/// `derived_match` over a context map: `Some(v)` for a match, `Some(NaN)` for an
+/// `column_match` over a context map: `Some(v)` for a match, `Some(NaN)` for an
 /// ambiguous read, which stops the search rather than falling through to the next
 /// source; `None` when no key resolves.
 fn derived_source_value(source: &HashMap<String, f64>, read: &str) -> Option<f64> {
-    match derived_match(source.iter().map(|(k, &v)| (k.as_str(), v)), read) {
-        DerivedMatch::None => None,
-        DerivedMatch::One(v) => Some(v),
-        DerivedMatch::Ambiguous(_) => Some(f64::NAN),
+    match column_match(source.iter().map(|(k, &v)| (k.as_str(), v)), read) {
+        ColumnMatch::None => None,
+        ColumnMatch::One(v) => Some(v),
+        ColumnMatch::Ambiguous(_) => Some(f64::NAN),
     }
 }
 
@@ -7941,10 +7925,10 @@ fn derived_source_value(source: &HashMap<String, f64>, read: &str) -> Option<f64
 /// parameters and compartment names. `__cmt_<i>` comes before every named source
 /// because a data column spelt `__CMT_0` would otherwise replace the state (#3465).
 /// Within a source, a name reads the key spelt exactly as written, else the single
-/// key it is the upper- or lower-case spelling of (`derived_match`); an ambiguous
+/// key it is the upper- or lower-case spelling of (`column_match`); an ambiguous
 /// read gives `NaN` and goes
 /// no further, though validation refuses one before any evaluation (#3474).
-/// Compartment names match by `derived_read_resolves`. A compartment name or index
+/// Compartment names match by `column_read_resolves`. A compartment name or index
 /// with no state at this point (IOV, analytical TV-covariate and reset subjects, a grid point
 /// that carries no states, or an index past the model's states) reads `NaN`, never
 /// 0.0, which would look like an empty compartment. `compartments[i]` above
@@ -7982,7 +7966,7 @@ fn derived_lookup(ctx: &DerivedContext<'_>, read: &str) -> Option<f64> {
     // The last name with a state gives the value; a name with none gives NaN.
     let mut compartment = None;
     for (j, name) in ctx.compartment_names.iter().enumerate() {
-        if derived_read_resolves(name, read) {
+        if column_read_resolves(name, read) {
             match ctx.compartments.get(j) {
                 Some(&v) => compartment = Some(v),
                 None => compartment = compartment.or(Some(f64::NAN)),
@@ -8757,11 +8741,11 @@ pub fn parse_derived_block(
                 (indiv_param_names, "individual parameters"),
             ];
             for (keys, noun) in sources.into_iter().filter(|_| !builtin) {
-                if let DerivedMatch::Ambiguous(names) =
-                    derived_match(keys.iter().map(|k| (k.as_str(), ())), r)
+                if let ColumnMatch::Ambiguous(names) =
+                    column_match(keys.iter().map(|k| (k.as_str(), ())), r)
                 {
                     let head = format!("[derived] `{name}` reads `{r}`");
-                    let msg = derived_ambiguous_message(&head, noun, &names);
+                    let msg = ambiguous_column_message(&head, noun, &names);
                     return Err(format!("{msg} (E_DERIVED_AMBIGUOUS_NAME)"));
                 }
             }
@@ -8769,7 +8753,7 @@ pub fn parse_derived_block(
                 .iter()
                 .chain(ode_state_names)
                 .chain(&defined_derived)
-                .any(|k| derived_read_resolves(k, r))
+                .any(|k| column_read_resolves(k, r))
                 || builtin;
             if !resolved {
                 data_names.push((name.clone(), r.clone()));
@@ -8779,7 +8763,7 @@ pub fn parse_derived_block(
         // name in `derived_lookup`, so it is not a read of the data.
         reads.retain(|r| {
             !DERIVED_BUILTIN_VARS.iter().any(|b| b.eq_ignore_ascii_case(r))
-                && !defined_derived.iter().any(|d| derived_read_resolves(d, r))
+                && !defined_derived.iter().any(|d| column_read_resolves(d, r))
         });
         for r in reads {
             if !block_reads.contains(&r) {
@@ -13157,6 +13141,7 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
             opts.saem_imh_min_obs_per_eta = v;
         }
         "omega_burnin" => opts.saem_omega_burnin = parse_usize("omega_burnin")?,
+        "saem_px" => opts.saem_px = parse_bool("saem_px")?,
         "conddist" | "saem_conddist" => opts.saem_conddist = parse_bool("conddist")?,
         "conddist_nsamp" => opts.saem_conddist_nsamp = parse_usize("conddist_nsamp")?,
         "conddist_burnin" => opts.saem_conddist_burnin = parse_usize("conddist_burnin")?,
@@ -27393,17 +27378,27 @@ pub const ACTIVATION_WORDS: &[&str] =
 pub fn collect_read_identifiers(
     block: &str, lines: &[String], out: &mut std::collections::HashSet<String>,
 ) {
+    collect_targets_aside(block, lines, collect_referenced_identifiers, out)
+}
+
+/// [`collect_read_identifiers`] with `scan` as the identifier scanner of each line (or its
+/// right-hand side): shared with [`param_consumers_of`] (#3283), so the two never disagree
+/// on what a target or a fixed word is.
+fn collect_targets_aside(
+    block: &str, lines: &[String], scan: fn(&[String], &mut HashSet<String>),
+    out: &mut HashSet<String>,
+) {
     for line in lines {
         let Some((target, rhs)) = split_assignment_target(line) else {
-            collect_referenced_identifiers(std::slice::from_ref(line), out);
+            scan(std::slice::from_ref(line), out);
             continue;
         };
         let value = WORD_VALUED_KEYS
             .iter()
             .find(|(b, k, _)| *b == block && *k == target)
             .map(|(_, _, v)| *v);
-        let mut ids = std::collections::HashSet::new();
-        collect_referenced_identifiers(&[rhs.to_string()], &mut ids);
+        let mut ids = HashSet::new();
+        scan(&[rhs.to_string()], &mut ids);
         match value {
             Some(WordValue::Labels) => {}
             Some(WordValue::Words(words)) => out.extend(
@@ -30336,7 +30331,7 @@ pub fn apply_binary_in<T: crate::sens::num::vm::VmNum>(a: &mut T, op: Op, b: &T)
 pub fn apply_unary<T: crate::sens::num::vm::VmNum>(op: Op, v: T) -> T {
     match op {
         Op::Exp => v.exp(),
-        Op::Ln => v.guard_floor(1e-30).ln(),
+        Op::Ln => v.ln_vm(),
         Op::Sqrt => v.sqrt_vm(),
         Op::Abs => v.abs(),
         // Constants of the value (no derivative), recorded as primitives by a recording type.
@@ -36238,3 +36233,7 @@ mod residual_correlation_tests;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "derived_lookup_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "model_parser_param_consumer_tests.rs"]
+mod param_consumer_tests;

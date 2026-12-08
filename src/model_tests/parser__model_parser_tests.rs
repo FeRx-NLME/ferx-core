@@ -3644,6 +3644,11 @@ fn test_apply_fit_option_known_applies() {
 
     assert_eq!(apply_fit_option(&mut opts, "omega_burnin", "30"), Ok(true));
     assert_eq!(opts.saem_omega_burnin, 30);
+
+    assert!(!opts.saem_px, "PX-SAEM is opt-in (#3495)");
+    assert_eq!(apply_fit_option(&mut opts, "saem_px", "true"), Ok(true));
+    assert!(opts.saem_px);
+    assert!(apply_fit_option(&mut opts, "saem_px", "maybe").is_err());
 }
 
 /// `n_mh_steps` takes a count or the word `auto` (#1459), which is the default
@@ -24936,15 +24941,15 @@ fn magnitude_expression_reads_tad() {
     assert_eq!(deriv_theta_grad(p, &th, &cov, 100.0, 20.0), vec![0.0, 0.0, 0.0]);
 }
 
-/// `Subject::time_after_dose` is the data TAD with Pharmpy's `get_doseid`
-/// grouping: an observation at exactly a non-SS dose's time belongs to the
-/// previous dose (`dose@0, dose@24, obs@24` → `24`, not `0`), steady-state
-/// aware, and a pre-dose observation is Pharmpy's dose group `0` — its
+/// `Subject::time_after_dose` is the data TAD with the dose-group convention:
+/// an observation at exactly a non-SS dose's time belongs to the previous dose
+/// (`dose@0, dose@24, obs@24` → `24`, not `0`; at the first dose, group `0`),
+/// steady-state aware, and a pre-dose observation is dose group `0` — its
 /// offset from the subject's first pre-dose record, `0` for a lone baseline
 /// sample. The sdtab fallback `time_after_dose_at_or_before` keeps NONMEM's
 /// record-order `0` on the same-time row and `NaN` before the first dose.
 /// Regression for the review of #1182: with `<=` the trough at the dosing
-/// time read `0`, shifting `ruvsearch`'s TAD quantiles away from Pharmpy's;
+/// time read `0`, shifting `ruvsearch`'s TAD quantiles;
 /// and for the review of #1273: the pre-dose row read `NaN`, which failed
 /// `fit()` at `check_residual_magnitude` for any dataset with a baseline
 /// sample and put those rows in the late group of a time-varying candidate.
@@ -24963,9 +24968,10 @@ fn subject_time_after_dose_is_the_data_tad() {
     let tad: Vec<f64> = (0..6).map(|j| subject.time_after_dose(j)).collect();
     assert_eq!(
         tad,
-        [0.0, 0.0, 2.0, 23.9, 24.0, 6.0],
-        "Pharmpy grouping: the lone pre-dose sample is group 0 at offset 0; \
-         obs@24 belongs to dose@0; obs@0 keeps the first dose"
+        [0.0, 1.0, 2.0, 23.9, 24.0, 6.0],
+        "dose groups: the lone pre-dose sample is group 0 at offset 0; obs@0, at \
+         the first dose, is group 0 too (offset 1 from obs@-1, #3422); obs@24 \
+         belongs to dose@0"
     );
     let nonmem: Vec<f64> = (0..6).map(|j| subject.time_after_dose_at_or_before(j)).collect();
     assert!(nonmem[0].is_nan(), "sdtab fallback: NaN before the first dose");
@@ -24977,12 +24983,11 @@ fn subject_time_after_dose_is_the_data_tad() {
     // The two conventions differ on exactly the same-time row (the pre-dose
     // row is NaN on one side, so it is compared separately above).
     let differing: Vec<usize> = (1..6).filter(|&j| tad[j] != nonmem[j]).collect();
-    assert_eq!(differing, [4]);
+    assert_eq!(differing, [1, 4]);
 
-    // Pharmpy's group-0 cumsum: several pre-dose records read their offset
-    // from the first of them, whichever record kind that is (an `EVID=2` row
-    // here), and a record *at* the first dose's time is that dose's, not
-    // group 0's.
+    // Group 0: several pre-dose records read their offset from the first of
+    // them, whichever record kind that is (an `EVID=2` row here), and a record
+    // *at* the first dose's time belongs to group 0 as well (#3422: `10 − −3`).
     let run_in = Subject {
         id: "4".into(),
         doses: vec![DoseEvent::new(10.0, 100.0, 1, 0.0, false, 0.0)],
@@ -24993,7 +24998,7 @@ fn subject_time_after_dose_is_the_data_tad() {
         ..Default::default()
     };
     let tad: Vec<f64> = (0..4).map(|j| run_in.time_after_dose(j)).collect();
-    assert_eq!(tad, [1.0, 3.0, 0.0, 2.0]);
+    assert_eq!(tad, [1.0, 3.0, 13.0, 2.0]);
     // A subject with no dose at all is one group-0 run: time since its first
     // record, never NaN.
     let undosed = Subject { id: "5".into(), obs_times: vec![0.0, 4.0, 9.0], ..Default::default() };
@@ -25013,8 +25018,8 @@ fn subject_time_after_dose_is_the_data_tad() {
         "an observation at an SS dose's time stays with that dose (no swap)"
     );
     assert_eq!(ss.time_after_dose(1), 2.0, "SS with II=12: last implied dose at 24");
-    // An SS dose at the observation's time counts under Pharmpy's rule even
-    // when a non-SS dose precedes it.
+    // An SS dose at the observation's time counts under the dose-group rule
+    // even when a non-SS dose precedes it.
     let ss_later = Subject {
         id: "3".into(),
         doses: vec![
@@ -28584,6 +28589,63 @@ fn a_named_event_model_consumes_a_parameter() {
          [event_model death]\n  cmt    = 2\n  family = exponential\n  scale  = LAM\n",
     );
     assert_eq!(eta_entries(&m, "ETA_CL"), [("LAM".into(), Additive)], "ETA_CL on LAM");
+}
+
+/// #3283: the stop set holds what a consuming block reads as a value, not its keys and
+/// keywords. A variable named like a role key (`v=`), a directive (`pk`, `one_cpt_iv`,
+/// `ode`, `d/dt`), a declaration (`states`) or an assignment target (`y =`) is an
+/// intermediate the walk follows into `V`, ETA_V's one parameter (`slot_parameters`, the set
+/// the param-corr factor sign reads, #3274). Before, every token of the block was in the
+/// set and the walk stopped at the keyword-named variable. `VX` is the control.
+/// Dies under: `param_consumers_of` scanning with `collect_referenced_identifiers`; each
+/// row under the matching skip rule of `collect_value_identifiers` dropped.
+#[test]
+fn a_variable_named_like_a_block_keyword_is_not_consumed() {
+    let ode = "[structural_model]\n  ode(obs_cmt=central, states=[central])\n\n\
+               [odes]\n  d/dt(central) = -CL / V * central\n\n\
+               [scaling]\n  y = central / V\n\n\
+               [error_model]\n  DV ~ proportional(EPS)\n";
+    let cases = [
+        ("VX", ""),
+        ("PK", ""),
+        ("ONE_CPT_IV", ""),
+        ("ODE", ode),
+        ("OBS_CMT", ode),
+        ("STATES", ode),
+        ("D", ode),
+        ("DT", ode),
+        ("Y", ode),
+    ];
+    let mut wrong = Vec::new();
+    for (name, tail) in cases {
+        let m = eta_scale_model(
+            &format!("  CL = TVCL\n  {name} = TVV + ETA_V\n  V = {name} + 1"),
+            tail,
+        );
+        let got = &m.indiv_param_partials.slot_parameters()[1];
+        if *got != ["V"] {
+            wrong.push(format!("{name}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #3283: in `[event_model]`, a variable named like a key (`FAMILY`) or a fixed word
+/// (`WEIBULL`, `RESET`) is an intermediate the walk follows into `LAM`, which the block reads.
+/// Dies under: the consumer set built without the #1902/#1905 target and word drops.
+#[cfg(feature = "survival")]
+#[test]
+fn a_variable_named_like_an_event_model_word_is_not_consumed() {
+    for name in ["LX", "FAMILY", "WEIBULL", "RESET"] {
+        let m = eta_scale_model(
+            &format!("  CL = TVCL\n  V = TVV\n  {name} = TVCL + ETA_CL\n  LAM = {name} + 1"),
+            "[structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+             [error_model]\n  DV ~ proportional(EPS)\n\n\
+             [event_model]\n  cmt    = 2\n  family = weibull\n  type   = rtte\n  \
+             clock  = reset\n  scale  = LAM\n  shape  = 1.0\n",
+        );
+        assert_eq!(m.indiv_param_partials.slot_parameters()[0], ["LAM"], "{name}");
+    }
 }
 
 /// #1662: every registered block is sorted into exactly one of the consumer

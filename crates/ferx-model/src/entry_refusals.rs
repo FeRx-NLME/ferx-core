@@ -84,11 +84,19 @@ pub fn level_mixed_with_iov_rule(first_level: &str) -> EngineError {
     )
 }
 
-/// `E_CTMM_UNSUPPORTED`: a `[markov_model]` endpoint reached `predict*` / `simulate*`,
+/// `E_CTMM_UNSUPPORTED`: a `[markov_model]` CTMM endpoint reached `predict*` / `simulate*`,
 /// which have no state-occupancy path yet (#759, #820).
 #[cfg(feature = "markov")]
 pub fn ctmm_unsupported(message: impl Into<String>) -> EngineError {
     coded("E_CTMM_UNSUPPORTED", Some("markov_model"), message.into())
+}
+
+/// `E_DTMM_UNSUPPORTED`: a `[markov_model] type = dtmm` endpoint reached an entry point with
+/// no DTMM path (#3319): `predict()` with no continuous observation, a `[simulation]` design,
+/// or `simulate*` on a model with IOV.
+#[cfg(feature = "markov")]
+pub fn dtmm_unsupported(message: impl Into<String>) -> EngineError {
+    coded("E_DTMM_UNSUPPORTED", Some("markov_model"), message.into())
 }
 
 /// `E_VPC_TTE_INPUT`: an input `vpc_tte`, `vpc_rtte`, `vpc_kmmc` or `vpc_cif` would draw

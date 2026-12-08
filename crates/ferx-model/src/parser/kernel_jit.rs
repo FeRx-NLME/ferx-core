@@ -582,6 +582,8 @@ pub const T_GATE: u8 = 32;
 /// `T_GAMMA + 2`: that is `T_VMDIV`, and a series and a division over the same two registers
 /// would hash-cons to one node (#3431 review).
 const T_TRANSIT_SERIES: u8 = 36;
+/// The bytecode VM's floored `ln` (`VmArith::ln_vm`, #3193): not `T_LN`, the unguarded one.
+const T_LN_VM: u8 = 37;
 /// A comparison: this plus its `ir::Cc`.
 pub const T_CMP: u8 = 40;
 
@@ -1238,6 +1240,10 @@ impl crate::sens::num::vm::VmArith for Tr {
     fn sqrt_vm(self) -> Self {
         let v = if self.v >= 0.0 { self.v } else { 0.0 };
         self.unary(T_SQRT_VM, Unary::SqrtRhs, v.sqrt())
+    }
+    fn ln_vm(self) -> Self {
+        let v = if self.v >= 1e-30 { self.v } else { 1e-30 };
+        self.unary(T_LN_VM, Unary::Ln, v.ln())
     }
 }
 

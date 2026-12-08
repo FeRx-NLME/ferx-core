@@ -1239,6 +1239,16 @@ pub mod vm {
                 Self::from_f64(0.0)
             }
         }
+        /// The bytecode VM's `Op::Ln`: `ln` of the argument floored at `1e-30` (a `NaN`
+        /// floors), flat below the floor. A recording type records one total node instead:
+        /// the floor's branch would be a guard, and a loop body recorded on one side of it
+        /// would decline its segment once a step crossed it (#3193; `ln(KTR·TAD)` at a dose).
+        fn ln_vm(self) -> Self
+        where
+            Self: super::PkNum,
+        {
+            self.guard_floor(1e-30).ln()
+        }
     }
 
     /// [`super::PkNum`] plus the VM's in-place arithmetic: the bound for code that runs

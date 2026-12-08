@@ -37,16 +37,17 @@ impl SelectionFilter {
         self.ignore.is_empty() && self.accept.is_empty() && self.ignore_subject_ids.is_empty()
     }
 
-    /// De-duplicated, lowercased covariate columns referenced by any ignore/accept
-    /// clause (standard NONMEM columns excluded), so the reader reads an undeclared
-    /// filtered column instead of the clause silently never firing.
+    /// De-duplicated covariate columns referenced by any ignore/accept clause, as
+    /// written (standard NONMEM columns excluded).
     pub fn referenced_covariate_columns(&self) -> Vec<String> {
         covariate_columns_of(self.ignore.iter().chain(self.accept.iter()))
     }
 
     /// True when any ignore/accept clause reads `col` (case-insensitive; standard
     /// columns included). Asked for `cmt` by `api::validation`: a clause naming a
-    /// defaulted `CMT` must raise `W_CMT_DEFAULTED` (#1409).
+    /// defaulted `CMT` must raise `W_CMT_DEFAULTED` (#1409). `col` is a reader role
+    /// name, not a data header a read resolves to, so it stays case-insensitive
+    /// (#3493).
     pub(crate) fn references_column(&self, col: &str) -> bool {
         self.ignore
             .iter()
@@ -55,15 +56,59 @@ impl SelectionFilter {
             .any(|c| c.eq_ignore_ascii_case(col))
     }
 
-    /// True when any ignore/accept clause compares `col` as a number
-    /// (case-insensitive). Gates `W_COVARIATE_MISSING`: a string comparison reads
-    /// the raw text, so a non-numeric label is not a missing value (#2599).
+    /// True when any ignore/accept clause compares the data header `col` as a
+    /// number. Gates `W_COVARIATE_MISSING`: a string comparison reads the raw text,
+    /// so a non-numeric label is not a missing value (#2599). Exact: the reader
+    /// asks a [`Self::resolve`]d filter, whose columns are headers, so a filter on
+    /// `BW` does not make a `bw` header's missing cells a warning (#3493).
     pub(crate) fn reads_column_numerically(&self, col: &str) -> bool {
         self.ignore
             .iter()
             .chain(self.accept.iter())
             .flat_map(|c| c.numeric_columns())
-            .any(|c| c.eq_ignore_ascii_case(col))
+            .any(|c| c == col)
+    }
+
+    /// This filter with every covariate column resolved to the data header it reads
+    /// (#3493), by `columns::column_match` over the `headers` (after the `[data]`
+    /// remap): the header spelt as written, else the single header the read is the
+    /// all-upper- or all-lower-case spelling of. A read no header matches is left as
+    /// written (`W_FILTER_COLUMN_ABSENT`); one two or more headers match by case
+    /// alone is `E_FILTER_AMBIGUOUS_COLUMN`. Never `HashMap` order or header order.
+    /// Only covariate reads resolve, and a match has the read's letters, so a
+    /// standard column is never a match. The covariate reads are the filter's own
+    /// non-standard columns, not `RECORD_COLUMNS`: `FREMTYPE`, `TENTRY` and `L2` are
+    /// covariate reads to a filter.
+    pub(crate) fn resolve(&self, headers: &[String]) -> Result<SelectionFilter, String> {
+        use crate::columns::{ambiguous_column_message, column_match, ColumnMatch};
+        let candidates = || headers.iter().map(|h| (h.as_str(), h));
+        let resolve_all =
+            |clauses: &[FilterClause], key: &str| -> Result<Vec<FilterClause>, String> {
+                clauses
+                    .iter()
+                    .map(|clause| {
+                        clause.resolve_columns(|col| match column_match(candidates(), col) {
+                            ColumnMatch::None => Ok(None),
+                            ColumnMatch::One(h) => Ok(Some(h.clone())),
+                            ColumnMatch::Ambiguous(names) => {
+                                let head = format!(
+                                    "[data_selection] {key} condition \"{}\" reads `{col}`",
+                                    clause.source
+                                );
+                                Err(format!(
+                                    "E_FILTER_AMBIGUOUS_COLUMN: {}.",
+                                    ambiguous_column_message(&head, "data columns", &names)
+                                ))
+                            }
+                        })
+                    })
+                    .collect()
+            };
+        Ok(SelectionFilter {
+            ignore: resolve_all(&self.ignore, "ignore")?,
+            accept: resolve_all(&self.accept, "accept")?,
+            ignore_subject_ids: self.ignore_subject_ids.clone(),
+        })
     }
 
     /// True when any ignore/accept clause compares a covariate column as a raw
@@ -77,6 +122,9 @@ impl SelectionFilter {
     /// the first clause that fired. Short-circuits, so a record is attributed to
     /// the first excluding rule (see `docs/model-file/data-selection.qmd`).
     /// Wraps the crate-internal `first_excluding_rule` so the two cannot disagree.
+    /// A covariate column is looked up in `ctx` exactly as written: the reader
+    /// first resolves each one to the data header it reads (#3493), so `bw >= 30`
+    /// against a key `BW` does not fire here.
     pub fn should_exclude(&self, ctx: &RowContext<'_>) -> (bool, Option<String>) {
         match self.first_excluding_rule(ctx) {
             None => (false, None),
@@ -122,7 +170,7 @@ impl SelectionFilter {
     }
 }
 
-/// De-duplicated, lowercased covariate columns `clauses` reference, in first-appearance order.
+/// De-duplicated covariate columns `clauses` reference, as written, in first-appearance order.
 fn covariate_columns_of<'a>(clauses: impl Iterator<Item = &'a FilterClause>) -> Vec<String> {
     let mut cols: Vec<String> = Vec::new();
     for c in clauses.flat_map(FilterClause::covariate_columns) {
@@ -146,9 +194,10 @@ pub enum Excluder<'a> {
 }
 
 impl Excluder<'_> {
-    /// Whether the rule that fired reads `col` (case-insensitive). Asked for `cmt`:
-    /// a record removed on a defaulted compartment counts toward `W_CMT_DEFAULTED`;
-    /// scoped to the firing rule only.
+    /// Whether the rule that fired reads `col` (case-insensitive: `col` is a reader
+    /// role name, not a data header, #3493). Asked for `cmt`: a record removed on a
+    /// defaulted compartment counts toward `W_CMT_DEFAULTED`; scoped to the firing
+    /// rule only.
     pub fn reads_column(&self, col: &str) -> bool {
         match self {
             Excluder::Subject => false,
@@ -306,18 +355,6 @@ fn union_exact(mut union: Vec<String>, extra: &[String]) -> Vec<String> {
     union
 }
 
-/// Add every covariate column a `[data_selection]` filter references to `cols`
-/// (case-insensitive dedup), so a filter on an unread column still fires.
-fn augment_with_filter(cols: &mut Vec<String>, filter: Option<&SelectionFilter>) {
-    if let Some(f) = filter {
-        for c in f.referenced_covariate_columns() {
-            if !cols.iter().any(|n| n.eq_ignore_ascii_case(&c)) {
-                cols.push(c);
-            }
-        }
-    }
-}
-
 /// Like [`read_nonmem_csv_with_covariates`] but with a `[data]` column
 /// remapping (#730). See [`read_nonmem_csv_mapped`].
 pub fn read_nonmem_csv_with_covariates_mapped(
@@ -355,8 +392,8 @@ pub fn read_nonmem_csv_filtered_mapped(
     path: &Path, covariate_columns: Option<&[&str]>, iov_column: Option<&str>,
     filter: &SelectionFilter, column_map: &[(String, String)],
 ) -> Result<Population, String> {
-    // `read_nonmem_csv_routed` adds filter-referenced columns to an explicit list
-    // (auto-detect already reads every non-standard column).
+    // `read_nonmem_csv_impl` adds the headers filter columns resolve to to an
+    // explicit list (auto-detect already reads every non-standard column).
     read_nonmem_csv_routed(
         path,
         covariate_columns,
@@ -465,12 +502,9 @@ pub struct CovariateReads {
     /// Matched exactly: a model covariate is case-sensitive, so reading `WT` says
     /// nothing about an unread `wt` column beside it.
     pub exact: HashSet<String>,
-    /// Matched ignoring ASCII case: the `[output]` echo, which looks a name up
-    /// case-insensitively.
-    pub any_case: HashSet<String>,
-    /// `[derived]` reads, matched as its variable map resolves them: a column `K`
-    /// is read by `K`, its all-uppercase or its all-lowercase spelling, nothing
-    /// else (`derived_read_resolves`).
+    /// `[derived]` reads and the `[output]` echo, matched as both resolve a name: a
+    /// column `K` is read by `K`, its all-uppercase or its all-lowercase spelling,
+    /// nothing else (`column_read_resolves`; the echo since #3476).
     pub derived: HashSet<String>,
 }
 
@@ -478,11 +512,7 @@ impl CovariateReads {
     /// Whether a consumer reads the dataset column `name`.
     fn reads(&self, name: &str) -> bool {
         self.exact.contains(name)
-            || self.any_case.iter().any(|c| c.eq_ignore_ascii_case(name))
-            || self
-                .derived
-                .iter()
-                .any(|r| crate::parser::model_parser::derived_read_resolves(name, r))
+            || self.derived.iter().any(|r| crate::columns::column_read_resolves(name, r))
     }
 }
 
@@ -530,7 +560,8 @@ impl ObsRouting {
     }
 
     /// Whether `W_COVARIATE_MISSING` may be raised for column `name`; `filter`'s
-    /// numeric comparisons count as readers (case-insensitive).
+    /// numeric comparisons count as readers, of the header each resolved to (exact,
+    /// #3493).
     fn warns_missing_covariate(&self, name: &str, filter: Option<&SelectionFilter>) -> bool {
         self.warn_missing_covariates.as_ref().map_or(true, |reads| {
             reads.reads(name) || filter.is_some_and(|f| f.reads_column_numerically(name))
@@ -727,20 +758,15 @@ pub fn read_nonmem_csv_routed_from(
     routing: &ObsRouting, column_map: &[(String, String)],
 ) -> Result<(Population, Option<CovariateTable>), String> {
     // Declared covariates first (table column order); else the explicit list or
-    // `None` for auto-detect. Filter-referenced columns are always added.
+    // `None` for auto-detect. `read_nonmem_csv_impl` adds the filter's columns once
+    // it has resolved them against the headers (#3493).
     let cols: Option<Vec<String>> = match decls {
-        Some(d) => {
-            let mut union = declared_union(d, extra_columns);
-            augment_with_filter(&mut union, filter);
-            Some(union)
-        }
+        Some(d) => Some(declared_union(d, extra_columns)),
         // An explicit list is read as list ∪ extras (#1936): a model-aware caller's
         // extras are columns the model reads, which a narrower list must not drop.
         None => covariate_columns.map(|cols| {
             let base: Vec<String> = cols.iter().map(|s| s.to_string()).collect();
-            let mut v = union_exact(base, extra_columns);
-            augment_with_filter(&mut v, filter);
-            v
+            union_exact(base, extra_columns)
         }),
     };
     let cols_ref: Option<Vec<&str>> = cols.as_ref().map(|v| v.iter().map(|s| s.as_str()).collect());
@@ -748,7 +774,6 @@ pub fn read_nonmem_csv_routed_from(
         // The declared branch ignores the caller's list, so it exempts nothing there.
         covariate_columns.filter(|_| decls.is_none()),
         extra_columns,
-        filter,
     );
     read_nonmem_csv_impl(
         input,
@@ -764,23 +789,18 @@ pub fn read_nonmem_csv_routed_from(
 }
 
 /// The model extras that must bind a header by exact case (#1946): `extra_columns`
-/// entries neither named in the caller's list nor referenced by a filter. A
-/// column the model references binds only the header it spells exactly, so a
-/// case-differing reference stays unread (`check_covariates` reports it). Inert
+/// entries not named in the caller's list. A column the model references binds
+/// only the header it spells exactly, so a case-differing reference stays unread
+/// (`check_covariates` reports it). A filter's columns join the read set as the
+/// headers they resolve to (`SelectionFilter::resolve`, #3493), so they need no
+/// exemption here. Inert
 /// on the auto-detect path. On the `[covariates]` path the extras are the
 /// referenced-but-*undeclared* columns, so no declared name is among them, and the
 /// caller passes `None` for `covariate_columns` (declarations take precedence).
-fn exact_case_extras(
-    covariate_columns: Option<&[&str]>, extra_columns: &[String], filter: Option<&SelectionFilter>,
-) -> Vec<String> {
-    let filter_cols = filter.map(|f| f.referenced_covariate_columns()).unwrap_or_default();
+fn exact_case_extras(covariate_columns: Option<&[&str]>, extra_columns: &[String]) -> Vec<String> {
     extra_columns
         .iter()
-        .filter(|e| {
-            let listed = covariate_columns.is_some_and(|l| l.iter().any(|c| c == *e));
-            let filtered = filter_cols.iter().any(|c| c.eq_ignore_ascii_case(e));
-            !listed && !filtered
-        })
+        .filter(|e| !covariate_columns.is_some_and(|l| l.iter().any(|c| c == *e)))
         .cloned()
         .collect()
 }
@@ -882,6 +902,10 @@ fn read_nonmem_csv_impl(
         }
     }
 
+    // Every filter column read as the header it resolves to (#3493), from here on.
+    let resolved_filter = filter.map(|f| f.resolve(&headers)).transpose()?;
+    let filter = resolved_filter.as_ref();
+
     let col_idx_ci =
         |name: &str| -> Option<usize> { headers.iter().position(|h| h.eq_ignore_ascii_case(name)) };
     let col_idx_cs = |name: &str| -> Option<usize> { headers.iter().position(|h| h == name) };
@@ -930,26 +954,39 @@ fn read_nonmem_csv_impl(
             .cloned()
             .collect(),
     };
-    let cov_indices: Vec<(String, usize)> = cov_names
+    let mut cov_indices: Vec<(String, usize)> = cov_names
         .iter()
         .filter_map(|name| {
-            // Exact header match, else case-insensitive (filter names are
-            // lowercased) — except model extras the caller did not name (#1946).
-            // Store the actual header name.
+            // Exact header match, else case-insensitive — except model extras the
+            // caller did not name (#1946). Store the actual header name.
             let exact_only = exact_extras.iter().any(|e| e == name);
             col_idx_cs(name)
                 .or_else(|| (!exact_only).then(|| col_idx_ci(name)).flatten())
                 .map(|idx| (headers[idx].clone(), idx))
         })
         .collect();
+    // A listed read set also reads every header a filter column resolved to, so a
+    // filter on an undeclared column still fires. Deduplicated by header index: a
+    // declared `WT` bound to header `wt` is not read twice. (Auto-detect already
+    // reads every non-record header.)
+    if let (Some(_), Some(f)) = (covariate_columns, filter) {
+        for c in f.referenced_covariate_columns() {
+            if let Some(idx) = col_idx_cs(&c) {
+                if !cov_indices.iter().any(|(_, i)| *i == idx) {
+                    cov_indices.push((c, idx));
+                }
+            }
+        }
+    }
 
     // A filter on a covariate column absent from the data can never fire (often a
     // typo, e.g. `ignore = Coment`); collect those names and warn once below, per key:
     // a clause that never fires excludes nothing under `ignore` and every record under
     // `accept` (#1492).
+    // A resolved column is a header, so a read still not spelt as one matched none.
     let absent_in = |clauses: &[FilterClause]| -> Vec<String> {
         let mut cols = covariate_columns_of(clauses.iter());
-        cols.retain(|c| col_idx_cs(c).is_none() && col_idx_ci(c).is_none());
+        cols.retain(|c| col_idx_cs(c).is_none());
         cols
     };
     let (absent_ignore, absent_accept) =
@@ -1732,7 +1769,7 @@ fn truncate_example(cell: &str) -> String {
 
 /// Rows whose compartment the reader chose because the dataset did not say
 /// (#1009), summed into one `W_CMT_DEFAULTED` line that
-/// [`crate::api::validation::reader_warning_suppressed`] withholds from
+/// `reader_warning_suppressed` in `ferx-core` withholds from
 /// single-compartment models.
 #[derive(Debug, Default, Clone)]
 struct CmtDefaults {
@@ -1935,7 +1972,7 @@ fn is_dosing_amt(amt: f64) -> bool {
 /// Classify and validate the `RATE` cell of a dose record into its [`RateMode`]:
 /// `0` bolus, `>0` constant-rate infusion, `-1` [`RateMode::ModeledRate`] (`R{n}`),
 /// `-2` [`RateMode::ModeledDuration`] (`D{n}`) (#324). Whether the model has the
-/// matching parameter is checked at [`crate::api::check_model_data`]; any other
+/// matching parameter is checked at `ferx_core::api::check_model_data`; any other
 /// negative or non-finite value is rejected here.
 fn validate_dose_rate(rate: f64, id: &str, time: f64) -> Result<RateMode, String> {
     if !rate.is_finite() {
@@ -2513,14 +2550,14 @@ fn parse_subject(
                 .and_then(|s| parse_unsigned_cell::<usize>(s))
                 .is_some_and(|ss| ss > 0);
             let cens_for_ctx = resolve_row_cens(row, cens_col).selection_flag();
-            // Raw covariate cells, keyed lowercased, for string filters on label
-            // columns (NONMEM `IGNORE(C.EQ.C)`). Only built when a string filter is
-            // active.
+            // Raw covariate cells, keyed by header like the numeric map (#3493), for
+            // string filters on label columns (NONMEM `IGNORE(C.EQ.C)`). Only built
+            // when a string filter is active.
             let str_covariates: HashMap<String, String> = if needs_str_cov {
                 cov_indices
                     .iter()
                     .filter_map(|(name, idx)| {
-                        row.get(*idx).map(|cell| (name.to_lowercase(), cell.trim().to_string()))
+                        row.get(*idx).map(|cell| (name.clone(), cell.trim().to_string()))
                     })
                     .collect()
             } else {

@@ -237,7 +237,7 @@ pub enum Criterion {
     Aic,
     /// `ferx_core::bic(result, kind)`.
     Bic(BicType),
-    /// pyDarwin's penalized fitness: `OFV` plus a charge per estimated
+    /// pyDarwin-style penalized fitness: `OFV` plus a charge per estimated
     /// parameter and per failure — see [`Penalties`] (#1185).
     Penalized(Penalties),
 }

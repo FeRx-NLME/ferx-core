@@ -15,6 +15,11 @@ pub mod categorical {
     };
 }
 pub(crate) use ferx_model::cold_sort;
+pub(crate) mod columns {
+    pub(crate) use ferx_model::internal::{
+        ambiguous_column_message, column_match, column_read_resolves, ColumnMatch,
+    };
+}
 pub(crate) use ferx_model::covariate_stats;
 pub mod diagnostics {
     #[allow(unused_imports)]

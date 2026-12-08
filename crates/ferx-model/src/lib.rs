@@ -8,6 +8,7 @@ pub mod cancel;
 #[cfg(feature = "survival")]
 pub mod categorical;
 pub mod cold_sort;
+mod columns;
 pub mod construct;
 pub mod covariate_stats;
 pub mod diagnostics;

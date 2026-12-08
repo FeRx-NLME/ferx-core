@@ -1283,6 +1283,28 @@ fn a_recorded_vm_sqrt_holds_at_a_non_positive_argument() {
     }
 }
 
+/// The bytecode VM's `ln` (`VmArith::ln_vm`) records one total node, not the floor's branch
+/// (#3193): recorded on either side of the `1e-30` floor and run on the other, the plan's checks
+/// hold and it reads the VM's value, flat below the floor. As a branch it was a guard, and an
+/// `[odes]` `ln(KTR·TAD)` (zero at each dose) sent 24 of 24 subjects to FD.
+#[test]
+fn a_recorded_vm_ln_holds_across_its_floor() {
+    let floor = 1e-30f64.ln();
+    for record_at in [0.25, 0.0] {
+        for (at, v, d, h) in
+            [(0.5, 0.5f64.ln(), 2.0, -4.0), (0.0, floor, 0.0, 0.0), (-0.25, floor, 0.0, 0.0)]
+        {
+            let out = run2(|e| vec![e[0].ln_vm()], [record_at, 0.0], [at, 0.0]);
+            close(out[0][0], v, "value");
+            close(out[0][1], d, "d/du");
+            close(out[0][3], h, "d2/du2");
+            if at <= 0.0 {
+                assert_eq!((out[0][1], out[0][3]), (0.0, 0.0), "flat at {at}");
+            }
+        }
+    }
+}
+
 /// A plan resolves each `(layout, direction)` once, in a slot read without a lock: the same
 /// key gives the same kernels (one slice), and a key past the slots still serves, resolved per
 /// call (so the tail of a plan's layouts never goes missing).

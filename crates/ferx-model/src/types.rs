@@ -1503,6 +1503,22 @@ pub fn same_instant(obs_times: &[f64], j: usize, k: usize) -> bool {
     a == b || a.next_down() == b || b.next_down() == a
 }
 
+/// Which doses at or near an observation's time the data-`TAD` kernel counts
+/// (`Subject::data_tad_at`).
+#[derive(Clone, Copy)]
+enum DataTadTie {
+    /// The sdtab column: a dose counts iff `time ≤ obs_t`, exactly. The engine
+    /// clock already carries record order (#614/#1810), so this is the history the
+    /// row's `PRED` comes from (#3422).
+    RecordOrder,
+    /// The dose-group convention of [`Subject::time_after_dose`]: a non-`SS` dose at
+    /// the observation's time is skipped (`time < obs_t − 1e-12`), whichever side of
+    /// it the sample is listed; an `SS` dose there counts unless the reader moved the
+    /// sample one ULP below it (a sample listed before every co-timed dose), the
+    /// [`Self::RecordOrder`] rule (#3422).
+    DoseGroup,
+}
+
 impl Subject {
     pub fn has_censored_observation(&self) -> bool {
         self.cens.iter().any(|&c| c != 0)
@@ -1846,21 +1862,21 @@ impl Subject {
 
     /// Time after dose at observation `j`, from the data alone — no lag time,
     /// steady-state aware (a `SS` dose with an interval contributes the most
-    /// recent implied dose time) — with **Pharmpy's grouping of a dose and an
-    /// observation at the same time** (`get_doseid`, which
-    /// `add_time_after_dose` builds on): an observation at exactly the time of
+    /// recent implied dose time) — with the **dose-group convention for a dose
+    /// and an observation at the same time**: an observation at exactly the time of
     /// a non-`SS` dose belongs to the *previous* dose, whichever side of the
     /// dose record it sits on, so a trough drawn at the dosing time reads
-    /// `TAD = II` rather than `0`; an observation at the time of an `SS` dose
-    /// stays with that dose (`TAD = 0`), as does one at the time of the first
-    /// dose, which has no previous dose to belong to. This is what the `TAD`
-    /// built-in of an `[error_model]` magnitude expression reads and what
-    /// `ruvsearch` cuts its time-varying candidates on (#1182).
+    /// `TAD = II` rather than `0`; at the first dose that is dose group `0`
+    /// below. An observation at the time of an `SS` dose follows record order:
+    /// listed after the dose it stays with it (`TAD = 0`), listed before it
+    /// belongs to the previous dose (#3422). This is what the `TAD` built-in of
+    /// an `[error_model]` magnitude expression reads and what `ruvsearch` cuts
+    /// its time-varying candidates on (#1182); `ferx-search`'s tests compare it
+    /// with the reference implementation that tool follows.
     ///
-    /// An observation **before the first dose** is Pharmpy's dose group `0`:
-    /// `add_time_after_dose` cumsums the time differences within each
-    /// `(ID, DOSEID)` group, so a pre-dose record reads its offset from the
-    /// subject's *first* pre-dose record — `0` for a single baseline sample,
+    /// An observation **before the first dose** is dose group `0`: the time
+    /// accumulates within each dose group, so a pre-dose record reads its offset
+    /// from the subject's *first* pre-dose record — `0` for a single baseline sample,
     /// never `NaN`. (A subject with no dose at all is one such group, so its
     /// every observation reads time since the first record.) The pre-dose
     /// anchor is the earliest observation, `EVID=2` or reset record ahead of
@@ -1887,20 +1903,14 @@ impl Subject {
     /// for a finite `obs_t`: with no dose at or before it, the time since the
     /// earliest record ahead of the first dose, `obs_t` itself counted.
     pub(crate) fn time_after_dose_at(&self, obs_t: f64) -> f64 {
-        let strict = self.data_tad_at(obs_t, false);
-        if strict.is_finite() {
-            return strict;
-        }
-        // Pharmpy's first-dose exception: nothing precedes the dose, so an
-        // observation at its time keeps it (`TAD = 0`).
-        let at_or_before = self.data_tad_at(obs_t, true);
-        if at_or_before.is_finite() {
-            return at_or_before;
+        let tad = self.data_tad_at(obs_t, DataTadTie::DoseGroup);
+        if tad.is_finite() {
+            return tad;
         }
         self.pre_dose_tad_at(obs_t)
     }
 
-    /// Pharmpy's dose group `0` at engine time `obs_t`: the time since the
+    /// Dose group `0` at engine time `obs_t`: the time since the
     /// subject's first record ahead of the first dose. See
     /// [`Self::time_after_dose`].
     ///
@@ -1929,28 +1939,28 @@ impl Subject {
     /// `api/output_columns.rs`. Steady-state aware, no lag time, `NaN` before
     /// the first dose. See [`Self::time_after_dose`] for why the `TAD`
     /// built-in reads the same-time trough differently.
+    ///
+    /// The tie is decided on the engine clock with an exact `≤`: the reader
+    /// already puts a sample listed before its co-timed dose one ULP earlier
+    /// (#614/#1810), so this reads the previous dose there, the same history the
+    /// row's `PRED` comes from (#3422). Never negative.
     pub(crate) fn time_after_dose_at_or_before(&self, j: usize) -> f64 {
         match self.obs_times.get(j) {
-            Some(&obs_t) => self.data_tad_at(obs_t, true),
+            Some(&obs_t) => self.data_tad_at(obs_t, DataTadTie::RecordOrder),
             None => f64::NAN,
         }
     }
 
-    /// The one data-TAD kernel behind both conventions. `same_time_counts`
-    /// decides whether a non-`SS` dose at exactly the observation's time is
-    /// the most recent dose (`true`, NONMEM record order) or is skipped so the
-    /// observation reads from the dose before it (`false`, Pharmpy's
-    /// `get_doseid`). An `SS` dose at the observation's time counts under both.
-    fn data_tad_at(&self, obs_t: f64, same_time_counts: bool) -> f64 {
+    /// The one data-TAD kernel behind both conventions. `tie` decides which
+    /// doses at or near the observation's time count; see [`DataTadTie`].
+    fn data_tad_at(&self, obs_t: f64, tie: DataTadTie) -> f64 {
         let last_eff = self
             .doses
             .iter()
-            .filter(|d| {
-                if same_time_counts || d.ss {
-                    d.time <= obs_t + 1e-12
-                } else {
-                    d.time < obs_t - 1e-12
-                }
+            .filter(|d| match tie {
+                DataTadTie::RecordOrder => d.time <= obs_t,
+                DataTadTie::DoseGroup if d.ss => d.time <= obs_t,
+                DataTadTie::DoseGroup => d.time < obs_t - 1e-12,
             })
             .map(|d| {
                 if d.ss && d.ii > 0.0 {
@@ -3767,7 +3777,7 @@ impl ErrorSpec {
 /// constant across the inner EBE loop for a fixed θ. The covariate map must
 /// supply any model covariates the expression names; `TIME` is provided by the
 /// parser's event-time built-in and `TAD` — the data-file time after dose with
-/// Pharmpy's same-time grouping, [`Subject::time_after_dose`] (#1182) — is
+/// the dose-group convention, [`Subject::time_after_dose`] (#1182) — is
 /// the fourth argument.
 ///
 /// The same signature serves a `power(...)` exponent program
@@ -10381,6 +10391,14 @@ pub struct FitOptions {
     /// the γ=1 M-step would otherwise install as Ω, starving the proposal.
     /// Clamped to `saem_n_exploration` at use. `0` disables the burn-in.
     pub saem_omega_burnin: usize,
+    /// Parameter-expanded SAEM (PX-SAEM; Lavielle & Meza 2007), `[fit_options]
+    /// saem_px`. After each Ω sufficient-statistic update, every eligible η
+    /// (mu-referenced, diagonal, not FIX) is rescaled by the factor that best
+    /// explains the data at the current draws, and Ω's statistic with it. This
+    /// moves the scale of η at the rate the data dictate rather than at EM's
+    /// `1 − r`, which is what makes Ω slow under high missing information. Default
+    /// `false`; see `docs/estimation/saem.qmd` (#3495).
+    pub saem_px: bool,
     pub saem_seed: Option<u64>,
     /// Run a post-fit conditional-distribution pass after SAEM converges.
     ///
@@ -10985,6 +11003,7 @@ impl Default for FitOptions {
             mstep_optimizer: MstepOptimizer::default(),
             saem_mstep_draws: 1,
             saem_omega_burnin: 20,
+            saem_px: false,
             saem_seed: None,
             saem_conddist: false,
             saem_conddist_nsamp: 200,
@@ -11613,6 +11632,10 @@ pub enum ViSigmaUpdate {
     Adam,
 }
 
+/// `imp` keys the `saem_ofv = imp` readout reads (`saem_reported_objective` in `api/fit.rs`).
+const SAEM_IMP_READOUT_KEYS: &[&str] =
+    &["imp_seed", "imp_proposal_df", "imp_low_ess_threshold", "imp_adapt_passes"];
+
 /// Which objective a SAEM fit reports as its OFV (`saem_ofv`, #2973). Default is NONMEM's
 /// `SAEMOBJ` (not a likelihood; AIC/BIC `None`); the FOCE/Laplace value stays on
 /// [`SaemObjective::foce_ofv`].
@@ -11883,14 +11906,19 @@ impl FitOptions {
         let mut applicable: std::collections::BTreeSet<&'static str> =
             std::collections::BTreeSet::new();
         applicable.extend(framework_keys().iter().copied());
-        for &m in &chain {
-            applicable.extend(method_specific_keys(m).iter().copied());
-        }
         let mut method_only: std::collections::BTreeSet<&'static str> =
             std::collections::BTreeSet::new();
         for &m in &chain {
             method_only.extend(method_specific_keys(m).iter().copied());
         }
+        // The `saem_ofv = imp` readout runs the importance-sampling evaluator on these
+        // options, so its seed and proposal keys are read (#3318). The readout runs only
+        // when SAEM ends the chain; `imp_samples` / `imp_adapt_samples` are overridden by
+        // the `saem_ofv_*` counts and stay unread.
+        if chain.last() == Some(&EstimationMethod::Saem) && self.saem_ofv == SaemOfv::Imp {
+            method_only.extend(SAEM_IMP_READOUT_KEYS.iter().copied());
+        }
+        applicable.extend(method_only.iter().copied());
         let chain_label: String = if chain.len() == 1 {
             chain[0].label().to_string()
         } else {
@@ -12276,6 +12304,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "saem_imh_defensive",
             "saem_imh_min_obs_per_eta",
             "omega_burnin",
+            "saem_px",
             "conddist",
             "saem_conddist",
             "conddist_nsamp",

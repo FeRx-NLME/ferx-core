@@ -7,6 +7,9 @@
 //! traits are sealed: nothing outside this crate can implement them.
 #![allow(clippy::too_many_arguments, clippy::wrong_self_convention, missing_docs)]
 #![allow(unused_imports)]
+pub use crate::columns::{
+    ambiguous_column_message, column_match, column_read_resolves, ColumnMatch,
+};
 use crate::diagnostics::Diagnostic;
 use crate::diagnostics::EngineError;
 use crate::estimation::population_check::OutOfDomain;

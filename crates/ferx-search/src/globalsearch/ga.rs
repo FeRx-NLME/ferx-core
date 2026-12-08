@@ -10,9 +10,18 @@
 //!
 //! # The algorithm
 //!
-//! pyDarwin's GA (DEAP underneath), integer-coded rather than bit-coded —
-//! one gene per axis holding an allele index, which is the same search
-//! space without the bit strings that encode nothing between two alleles.
+//! The textbook GA operators pyDarwin also uses, integer-coded rather than
+//! bit-coded — one gene per axis holding an allele index, which is the same
+//! search space without the bit strings that encode nothing between two
+//! alleles.
+//!
+//! Provenance: an independent implementation from the GA literature
+//! (Goldberg & Richardson 1987 for fitness sharing) and pyDarwin's
+//! published documentation (ideas and option names only). No pyDarwin
+//! (GPL-3.0) or DEAP code is translated here. An audit against pyDarwin
+//! 3.2.0 (PR #3492) found no translated code, and the sharing formula and
+//! distance, niche selection, downhill loop and elitism implemented
+//! differently.
 //!
 //! 1. An initial population of distinct random genomes.
 //! 2. Each generation: evaluate, keep the `elites` best, then fill the
@@ -32,7 +41,8 @@
 //! one basin: for selection only, an individual's fitness is raised by
 //! `niche_penalty` times its crowding, Goldberg–Richardson's
 //! `Σ 1 − (d/r)^α` over the other individuals within `niche_radius`. Ranking
-//! and the report use the raw fitness.
+//! and the report use the raw fitness. (pyDarwin 3.2.0 uses a different
+//! sharing function.)
 //!
 //! Every fitness the oracle returns is cached by genome inside the oracle
 //! (that is the caller's contract), so a genome the GA proposes twice costs
@@ -46,7 +56,8 @@ use serde::Deserialize;
 /// One allele index per axis.
 pub type Genome = Vec<usize>;
 
-/// The GA's knobs — pyDarwin's option names where the option exists there.
+/// The GA's knobs — ferx's options, named after their pyDarwin counterparts
+/// where one exists (see `docs/tools/global-search.qmd` for the mapping).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GaOptions {

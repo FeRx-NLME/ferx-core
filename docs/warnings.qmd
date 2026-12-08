@@ -182,6 +182,7 @@ found:
 | `TIME`-dependent disposition under a drug-driven CTMM generator | `E_ENDPOINT_TIME_DEPENDENT_PK` |
 | unsupported depot readout | `E_READOUT_DEPOT_UNSUPPORTED` |
 | a CTMM model (`predict*`, `simulate*`) | `E_CTMM_UNSUPPORTED` |
+| a DTMM model: `predict()` with no continuous row, `simulate*` with IOV | `E_DTMM_UNSUPPORTED` |
 | TTE simulatable | `E_TTE_NOT_SIMULATABLE`, `E_SIMULATE_HORIZON` |
 | Ω~IOV~ present (`simulate*`) | `E_PARAM_SHAPE` |
 | `SimulateOptions.horizon`, `SimulateUncertaintyOptions.horizon` | `E_SIMULATE_HORIZON` |
@@ -227,7 +228,7 @@ The file entry points add three: no data path and no `[data] path`
 (`E_MISSING_BLOCK`), a design with nothing to observe (`E_SIMULATION_DESIGN`), a
 design missing a covariate the model reads (`E_MISSING_COVARIATE`), a TTE
 endpoint with no `horizon` (`E_SIMULATE_HORIZON`), a CTMM model
-(`E_CTMM_UNSUPPORTED`) and a derived `iov_occasion` that gives the template one
+(`E_CTMM_UNSUPPORTED`), a DTMM model (`E_DTMM_UNSUPPORTED`) and a derived `iov_occasion` that gives the template one
 occasion (`E_IOV_SINGLE_OCCASION`). Every message reads as before. `code()` is
 `None` only for a run that fails rather than a refused input: a cancelled fit,
 an estimator stage's own failure, every start of a multi-start fit failing, or

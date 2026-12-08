@@ -2767,6 +2767,7 @@ pub ferx_model::types::FitOptions::saem_ofv_nodes: usize
 pub ferx_model::types::FitOptions::saem_ofv_pilot_samples: usize
 pub ferx_model::types::FitOptions::saem_ofv_samples: usize
 pub ferx_model::types::FitOptions::saem_omega_burnin: usize
+pub ferx_model::types::FitOptions::saem_px: bool
 pub ferx_model::types::FitOptions::saem_scale_adaptation: ferx_model::types::ScaleAdaptation
 pub ferx_model::types::FitOptions::saem_scale_deadband: core::option::Option<(f64, f64)>
 pub ferx_model::types::FitOptions::saem_seed: core::option::Option<u64>

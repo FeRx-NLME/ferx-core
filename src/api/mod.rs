@@ -6,8 +6,6 @@ use crate::types::*;
 use ferx_model::internal::*;
 #[cfg(test)]
 use nalgebra::{DMatrix, DVector};
-#[cfg(test)]
-use rand::RngExt;
 use std::path::Path;
 
 // ── validation subsystem (extracted verbatim; see src/api/validation.rs) ──
@@ -510,6 +508,11 @@ mod derived_names_tests;
 #[path = "tests/covariate_missing_scope_tests.rs"]
 mod covariate_missing_scope_tests;
 
+// #3476: an `[output]` name matches as the echo reads it; simulate checks it too.
+#[cfg(test)]
+#[path = "tests/output_columns_check_tests.rs"]
+mod output_columns_check_tests;
+
 // #1614: every `simulate*` entry refuses a θ vector whose length is not the model's.
 #[cfg(test)]
 #[path = "tests/theta_length_gate_tests.rs"]
@@ -677,6 +680,13 @@ mod adaptive_uncertainty_tests;
 #[cfg(test)]
 #[path = "tests/adaptive_snapshot_verify_tests.rs"]
 mod adaptive_snapshot_verify_tests;
+
+// #947 (S6) C2': each controller dose's `F`, re-derived from primitives and bit-compared
+// with the ledger's `f_applied`, so an `F` the driver took from the wrong PK snapshot
+// fails the run itself rather than only hand-written assertions.
+#[cfg(test)]
+#[path = "tests/adaptive_dose_f_verify_tests.rs"]
+mod adaptive_dose_f_verify_tests;
 
 // #1764: Ω / σ / Ω_IOV shape against the model, and θ length on `fit()`'s initial parameters.
 #[cfg(test)]
