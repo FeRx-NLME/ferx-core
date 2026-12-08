@@ -693,6 +693,12 @@ mod adaptive_snapshot_verify_tests;
 #[path = "tests/adaptive_dose_f_verify_tests.rs"]
 mod adaptive_dose_f_verify_tests;
 
+// #947 (S6) C1: a declarative controller's decisions, replayed from its rules on the logged
+// signals, so a state-machine defect fails the run itself.
+#[cfg(test)]
+#[path = "tests/adaptive_decision_audit_tests.rs"]
+mod adaptive_decision_audit_tests;
+
 // #1764: Ω / σ / Ω_IOV shape against the model, and θ length on `fit()`'s initial parameters.
 #[cfg(test)]
 #[path = "tests/param_shape_gate_tests.rs"]
