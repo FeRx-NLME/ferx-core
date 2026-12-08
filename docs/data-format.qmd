@@ -483,7 +483,8 @@ another reset) also stays at that `TIME`, after the tied records, as in NONMEM
 (`nonmem_anchor/reset_tie`). A tied observation reads the state before the reset, a tied
 dose is cancelled, and a running infusion or `ADDL` train is cut as above. ferx orders
 the reset 1e-10 h after the tied record, and every later row with it, so `t` in `[odes]`
-reads the written clock to within 1e-10 h. Before #3470 ferx moved such a reset past the
+reads the written clock to within 1e-10 h per tied reset before it (one unit in the last
+place of `TIME` from about 5 × 10⁵ h, where 1e-10 h rounds away). Before #3470 ferx moved such a reset past the
 latest event, a running infusion's end or the train's last dose included: a model reading
 `t` in `[odes]` was off NONMEM by up to 0.12 × (1 + |prediction|) after it.
 
