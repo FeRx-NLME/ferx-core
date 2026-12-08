@@ -13141,6 +13141,7 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
             opts.saem_imh_min_obs_per_eta = v;
         }
         "omega_burnin" => opts.saem_omega_burnin = parse_usize("omega_burnin")?,
+        "saem_px" => opts.saem_px = parse_bool("saem_px")?,
         "conddist" | "saem_conddist" => opts.saem_conddist = parse_bool("conddist")?,
         "conddist_nsamp" => opts.saem_conddist_nsamp = parse_usize("conddist_nsamp")?,
         "conddist_burnin" => opts.saem_conddist_burnin = parse_usize("conddist_burnin")?,

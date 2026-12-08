@@ -3605,6 +3605,11 @@ fn test_apply_fit_option_known_applies() {
 
     assert_eq!(apply_fit_option(&mut opts, "omega_burnin", "30"), Ok(true));
     assert_eq!(opts.saem_omega_burnin, 30);
+
+    assert!(!opts.saem_px, "PX-SAEM is opt-in (#3495)");
+    assert_eq!(apply_fit_option(&mut opts, "saem_px", "true"), Ok(true));
+    assert!(opts.saem_px);
+    assert!(apply_fit_option(&mut opts, "saem_px", "maybe").is_err());
 }
 
 /// `n_mh_steps` takes a count or the word `auto` (#1459), which is the default

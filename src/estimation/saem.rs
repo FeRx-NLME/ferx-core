@@ -1692,6 +1692,117 @@ pub(crate) fn floor_omega_diagonal(omega_mat: &mut DMatrix<f64>, omega_fixed: &[
     }
 }
 
+/// Half-width, on `log a`, of the central differences behind the PX-SAEM Newton step
+/// (#3495). The step settles where `f(u − h) = f(u + h)`, which is off the data's
+/// minimum by `O(h²)`: measured 1.2e-3 in `log a` at `h = 0.05` on the
+/// `saem_px_tests` fixture. Small enough for that, large against ODE-tolerance noise
+/// in a population −log L (`h²` times a curvature of order N).
+const PX_LOG_SCALE_H: f64 = 0.01;
+
+/// Largest `|log a|` one PX-SAEM step may propose, before the SA step multiplies it
+/// (#3495). A guard against a near-flat curvature, not a tuning knob: at the Ω cap of
+/// exploration a step proposes at most `exp(0.1·0.5) ≈ 1.05` on the scale of η.
+const PX_MAX_LOG_SCALE: f64 = 0.5;
+
+/// Why `saem_px` cannot run on this model at all, or `None` (#3495). The expansion is
+/// derived for one η per subject entering through `φ = μ + a·η`; a κ, a class draw, or a
+/// FREM covariate η would each need its own derivation.
+fn px_scope_gap(model: &CompiledModel, is_mixture: bool) -> Option<&'static str> {
+    if is_mixture {
+        Some(MIXTURE_GAP)
+    } else if model.n_kappa > 0 {
+        Some("the model has inter-occasion variability")
+    } else if model.frem_config.is_some() {
+        Some("the model is a FREM model")
+    } else {
+        None
+    }
+}
+
+/// The ETAs PX-SAEM rescales, and the warning naming the ones it leaves alone (#3495).
+///
+/// Eligible: mu-referenced, by a single θ or a covariate group (`mu_ref_etas`, so its
+/// draws are centred on the typical value and scaling them scales the spread, not the
+/// location), not FIX, and with no free off-diagonal in Ω, so the rescaled Ω is `a²·ω²`
+/// on one entry and stays diagonal.
+fn px_eligible_etas(
+    eta_names: &[String], mu_ref_etas: &[usize], omega_free_mask: &DMatrix<bool>,
+    omega_fixed: &[bool], scope_gap: Option<&'static str>,
+) -> (Vec<usize>, Option<String>) {
+    if let Some(gap) = scope_gap {
+        return (Vec::new(), Some(format!("SAEM: `saem_px` is ignored because {gap}.")));
+    }
+    let n = eta_names.len();
+    let (eligible, left): (Vec<usize>, Vec<usize>) = (0..n).partition(|&j| {
+        mu_ref_etas.contains(&j)
+            && !omega_fixed.get(j).copied().unwrap_or(false)
+            && (0..n).all(|l| l == j || !omega_free_mask[(j, l)])
+    });
+    let warning = (!left.is_empty()).then(|| {
+        let names: Vec<&str> = left.iter().map(|&j| eta_names[j].as_str()).collect();
+        format!(
+            "SAEM: `saem_px` leaves {} unexpanded: it rescales only a mu-referenced, \
+             non-FIX η with no free covariance in Ω.",
+            names.join(", ")
+        )
+    });
+    (eligible, warning)
+}
+
+/// The PX-SAEM scale step for one η, as `log a`, from the data −log L at the current
+/// draws with that η scaled by `exp(−h)`, `1`, `exp(h)` (#3495).
+///
+/// A Newton step on `log a`: the slope at this iteration's draws over `curvature`, the
+/// curvature averaged across iterations at the Ω step `gamma`; clamped to
+/// [`PX_MAX_LOG_SCALE`]. The slope at `a = 1` is `−Σᵢ ηᵢ ∂φ log p(yᵢ|φᵢ)`, whose posterior
+/// expectation is `N − Σᵢ E[ηᵢ²]/ω²` (Stein), zero exactly where Ω's own score is, so the
+/// expansion adds a direction to the iteration and no new fixed point. That holds for
+/// the slope over a fixed curvature only: this iteration's own curvature grows with the
+/// spread of the same draws, and `E[slope/curvature]` is then not zero at the MLE.
+/// Measured on `rtte_exponential` (40 seeds, end of 400 exploration iterations, MLE
+/// ω² = 0.1646): ω² 0.179 with the per-draw curvature, 0.1646 with the averaged one.
+///
+/// `None` (no step; `curvature` untouched) when a value is not finite, or when the
+/// averaged curvature is not positive (the data are not convex in the scale there).
+fn px_log_scale_step(
+    f_minus: f64, f0: f64, f_plus: f64, h: f64, curvature: &mut Option<f64>, gamma: f64,
+) -> Option<f64> {
+    if !(f_minus.is_finite() && f0.is_finite() && f_plus.is_finite()) {
+        return None;
+    }
+    let now = (f_plus - 2.0 * f0 + f_minus) / (h * h);
+    let averaged = match *curvature {
+        None => now,
+        Some(c) => (1.0 - gamma) * c + gamma * now,
+    };
+    *curvature = Some(averaged);
+    if averaged.is_nan() || averaged <= 0.0 {
+        return None;
+    }
+    let slope = (f_plus - f_minus) / (2.0 * h);
+    Some((-slope / averaged).clamp(-PX_MAX_LOG_SCALE, PX_MAX_LOG_SCALE))
+}
+
+/// Map a PX-SAEM step back to the original parameters (#3495): `η_j ← a·η_j` on the
+/// current and the stored draws, and Ω's statistic `S₂ ← A S₂ A` with `A = diag(…, a, …)`,
+/// so the next Ω M-step reads `a²·ω²` on entry `j`.
+fn px_rescale_eta(
+    etas: &mut [Vec<f64>], extra_eta_draws: &mut [Vec<Vec<f64>>], s2: &mut DMatrix<f64>,
+    eta_idx: usize, log_a: f64,
+) {
+    let a = log_a.exp();
+    for e in etas.iter_mut() {
+        e[eta_idx] *= a;
+    }
+    for e in extra_eta_draws.iter_mut().flatten() {
+        e[eta_idx] *= a;
+    }
+    for l in 0..s2.nrows() {
+        s2[(eta_idx, l)] *= a;
+        s2[(l, eta_idx)] *= a;
+    }
+}
+
 struct SaemState {
     /// Per-subject current ETAs
     etas: Vec<Vec<f64>>,
@@ -5131,6 +5242,25 @@ pub fn run_saem(
         ));
     }
 
+    // PX-SAEM (#3495): the ETAs whose scale the Ω step expands, decided once.
+    let px_etas: Vec<usize> = if options.saem_px {
+        let mu_ref_etas: Vec<usize> =
+            mu_ref_pairs.iter().map(|&(_, e)| e).chain(cov_group_etas.iter().copied()).collect();
+        let (etas, warning) = px_eligible_etas(
+            &init_params.omega.eta_names,
+            &mu_ref_etas,
+            &init_params.omega.free_mask,
+            &init_params.omega_fixed,
+            px_scope_gap(model, saem_mix.is_some()),
+        );
+        warnings.extend(warning);
+        etas
+    } else {
+        Vec::new()
+    };
+
+    // Each expanded η's SA-averaged data curvature in `log a` (`px_log_scale_step`).
+    let mut px_curvature: Vec<Option<f64>> = vec![None; px_etas.len()];
     let use_closed_form_mstep = options.mu_referencing
         && if saem_mix.is_some() {
             // Mixture: the class-aware shift replaces the per-θ numerical
@@ -6196,6 +6326,47 @@ pub fn run_saem(
         // snapshot), so the first Ω update after burn-in reflects the warmed-up
         // chain, not the cold-start spread.
         if k > omega_burnin {
+            // ---- PX-SAEM (#3495): expand each eligible η's scale ----
+            // The data, not the prior, decide the scale `a` of η at the current
+            // draws (`φ = μ + a·η`); mapping back rescales η and `s2`, so Ω moves
+            // by the data's step instead of EM's `1 − r` fraction of it. Damped by
+            // the Ω step, so it shares the exploration cap and decays with γ. Three
+            // population data passes per expanded η per iteration.
+            for (n, &j) in px_etas.iter().enumerate() {
+                let data_nll = |log_a: f64| -> f64 {
+                    let a = log_a.exp();
+                    let scaled: Vec<Vec<f64>> = state
+                        .etas
+                        .iter()
+                        .map(|e| {
+                            let mut e = e.clone();
+                            e[j] *= a;
+                            e
+                        })
+                        .collect();
+                    obs_nll_sum(
+                        model,
+                        population,
+                        &state.theta,
+                        &state.sigma_vals,
+                        &scaled,
+                        &schedules,
+                    )
+                };
+                let h = PX_LOG_SCALE_H;
+                let (f_minus, f0, f_plus) = (data_nll(-h), data_nll(0.0), data_nll(h));
+                if let Some(log_a) =
+                    px_log_scale_step(f_minus, f0, f_plus, h, &mut px_curvature[n], gamma_omega)
+                {
+                    px_rescale_eta(
+                        &mut state.etas,
+                        &mut extra_eta_draws,
+                        &mut state.s2,
+                        j,
+                        gamma_omega * log_a,
+                    );
+                }
+            }
             // ---- Step 3a: Omega_bsv (closed form) ----
             // Restore FIX-ed rows / columns from the template. An eta flagged FIX
             // keeps its initial variance AND its initial off-diagonal couplings
@@ -12565,3 +12736,7 @@ mod mstep_sa_tests;
 #[cfg(test)]
 #[path = "saem_sigma_release_tests.rs"]
 mod sigma_release_tests;
+
+#[cfg(test)]
+#[path = "saem_px_tests.rs"]
+mod px_tests;
