@@ -307,10 +307,11 @@ fn focei_objective_matches_nonmem() {
         "#3470 FOCEI routes: inner {:?}, outer {:?}",
         result.gradient_method_inner, result.gradient_method_outer
     );
-    assert!(
-        result.gradient_method_inner.to_lowercase().contains("analytic"),
-        "the inner gradient is not analytic: {}",
-        result.gradient_method_inner
+    // Exact, not `contains`: a mixed label ("analytic ×k, FD ×m") also names the analytic route.
+    assert_eq!(
+        result.gradient_method_inner,
+        ferx_core::build_info::GradientMethodKind::Analytic.as_str(),
+        "the inner gradient is not analytic for every subject"
     );
     // The per-subject route, which that label cannot see, is in the warnings. One phrase per
     // producer, as it is written:
