@@ -18,7 +18,7 @@
 //! A new one anywhere fails — in an unlisted file, or as one more in a listed one —
 //! and so does one that disappeared, so the list cannot go stale.
 //!
-//! Scope: production code under `src/` — `*_tests.rs` siblings, `tests/` folders,
+//! Scope: production code under `src/` and each `crates/*/src/` — `*_tests.rs` siblings, `tests/` folders,
 //! `test_helpers` files and the bodies of inline `#[cfg(test)] mod … { }` modules are
 //! skipped (the scope of `interaction_for_is_the_one_resolver.rs`). Known gaps: a
 //! case-insensitive lookup not written as a pair closure (`map.keys().find(|k| …)`, a
@@ -36,6 +36,12 @@ use std::path::{Path, PathBuf};
 /// Written from the repo root, not `src/`: `slow_test_path_filter.rs` reads every
 /// path literal under `tests/` as a repo-relative input.
 const ALLOWED: &[(&str, usize, &str)] = &[
+    (
+        "crates/ferx-tools/src/bootstrap/mod.rs",
+        1,
+        "`strata_from_csv` finds the `id` role in the `[data]` column map: a role name, not \
+         a data header, and the map holds one entry per role",
+    ),
     (
         "src/frem/mod.rs",
         3,
@@ -148,6 +154,16 @@ fn case_folded_pair_searches_stay_on_the_allow_list() {
     let mut sources = Vec::new();
     rust_sources(&root.join("src"), &mut sources);
     assert!(sources.len() > 50, "found only {} sources under src/", sources.len());
+    // The member crates too: ferx-tools and ferx-search read data columns as well.
+    let crates: Vec<PathBuf> = std::fs::read_dir(root.join("crates"))
+        .expect("readable crates/")
+        .map(|e| e.expect("readable dir entry").path().join("src"))
+        .filter(|p| p.is_dir())
+        .collect();
+    assert!(crates.len() >= 3, "found only {} member crates with a src/", crates.len());
+    for dir in &crates {
+        rust_sources(dir, &mut sources);
+    }
 
     let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for path in &sources {
