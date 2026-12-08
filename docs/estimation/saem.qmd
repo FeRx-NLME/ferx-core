@@ -1451,6 +1451,8 @@ is why the closed-form experiment, not the anchors, settles it). `IMP EONLY=1` p
 `−2 log L` without `N_obs·log 2π` and with the `NIND·NETA·log 2π` term, which is what ferx's
 importance-sampled readout reports.
 
+##### Against NONMEM's printed SAEMOBJ {#saem-objective-anchors}
+
 A complete ferx SAEM fit (default settings, the committed `*_fit.ferx` models) against NONMEM's
 own printed SAEMOBJ. Both sides are one Monte-Carlo run with its own estimates, so the
 difference is the two runs' spread, not a convention gap. The ferx column was measured on
@@ -1467,13 +1469,42 @@ macOS arm64 at the #3433 change (default `saem_step_exponent = 0.6`):
 | `saem_additive_mu` | 151.755 | 151.733 | −0.004 |
 
 On the four single-group anchors the worst is 0.010 per subject per random effect, a thirtieth
-of the 0.31 by which the posterior expectation differs, and
-`src/estimation/saem_objective_tests.rs` asserts 0.04 on the three fastest. The three
-anchors on the shared-covariate dataset (5 ETAs, 30 subjects) do **not** agree: ferx sits
-about 0.21 per subject per random effect above NONMEM. That predates #3433. Under the
-classical 1/k step, `main` at `fcd857914` gives −2168.500 (shared) and −2174.753 (anchors a
-and b), 0.25–0.28 above NONMEM, whereas earlier versions of this table had them within
-0.04. That regression is not yet explained.
+of the 0.31 by which the posterior expectation differs.
+
+##### The shared-covariate anchors: two basins {#saem-objective-two-basins}
+
+The three anchors on the shared-covariate dataset (5 ETAs, 30 subjects) are a different
+case: at the default settings ferx's seed 1 lands in a **worse local optimum**, not on a
+different objective (#3497). The likelihood of this dataset has two basins. In the second,
+subject 2 sits in the flip-flop mode of its V1/KA posterior (η_V1 ≈ −1.8, η_KA ≈ −1.0
+instead of ≈ 0.1 and ≈ 1.0), and that one subject doubles ω²(V1) to about 0.23 against
+NONMEM's 0.111; the larger ω²(V1) in turn makes the flip-flop mode cheaper to stay in. The
+importance-sampled −2 log L (`saem_ofv = imp`) at those estimates is about −1170, against
+−1199.4 in the main basin, so the second basin is genuinely worse, and the SAEMOBJ of a fit
+there is correctly about 0.2 per subject per random effect higher. Which basin a run reaches
+is decided early in the exploration phase: seed 1 stays in the second one at 2000 exploration
+iterations as at 150.
+
+| shared-dataset anchor | default (`rw`), seed 1 | main basin, seeds 1–15 | `saem_kernel = imh`, seed 1 | `imh`, seeds 1–15 |
+|---|---:|---:|---:|---:|
+| `covmuref_shared_saem` | −2177.281 (+0.219) | 9 of 15 | −2212.898 (−0.018) | −2213.29 … −2205.45 (15 of 15) |
+| `covmuref_anchor_a_saem` | −2178.885 (+0.211) | 9 of 15 | −2211.910 (−0.009) | −2213.06 … −2207.51 (15 of 15) |
+| `covmuref_anchor_b_saem` | −2178.885 (+0.213) | 9 of 15 | −2211.910 (−0.007) | −2213.06 … −2207.51 (15 of 15) |
+
+NONMEM 7.6.0 on `covmuref_shared_saem.ctl` (`ISAMPLE=10` chains per subject, 2000 + 1000
+iterations) reaches the main basin on each of seeds 1–5: SAEMOBJ −2210.96, −2210.42, −2210.29,
+−2210.60, −2210.56, `IMP EONLY` −1199.4 to −1199.8. ferx's default single random-walk chain
+reaches it on 9 of 15 seeds; the f-SAEM kernel, whose proposal is centred on each subject's
+conditional mode found from the prior mean, on all 15, with a mean SAEMOBJ of −2210.24
+(−0.001 per subject per random effect from NONMEM's committed −2210.147). Within the main
+basin the objective agrees, so the readout is not in question. The earlier rows of this table
+(−2208.459 and −2216.564) were seed 1 landing in the main basin; bisecting from the commit that wrote them puts the move at
+#3021, which hashed the per-subject random streams and so gave seed 1 a different Monte
+Carlo path, not a different estimator.
+
+`src/estimation/saem_objective_tests.rs` asserts 0.04 on the three fastest single-group
+anchors and on `covmuref_shared_saem` under `saem_kernel = imh`; under the random walk that
+assertion would test which basin seed 1 falls into.
 
 #### Where it is reported, and explicit stages {#saem-ofv-where}
 
