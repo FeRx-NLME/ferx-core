@@ -1417,6 +1417,8 @@ where
                     // Baseline PK snapshot at the start of the simulation horizon (t=0).
                     let pk =
                         (model.pk_param_fn)(&params.theta, &eta_slice, &subject.covariates, 0.0);
+                    // The one binding the driver and its frozen replay both read (#947 C3).
+                    crate::sim::adaptive::note_baseline_pk((draw, sim, rep), &subject.id, &pk);
 
                     // Controller-assay capability for any `Dv` monitor: resolve the
                     // endpoint's residual variance by CMT (scaled by this subject's
@@ -1835,10 +1837,10 @@ pub(crate) fn adaptive_rows_to_model_scale(
 /// tests' `crcl_seen` assertions pin that wiring.
 ///
 /// Scope: the constant-path baseline `pk` (a single t=0 evaluation at the subject-static
-/// covariate) is a shared snapshot too, but a trivial one — it is left to the degenerate
-/// oracle rather than re-derived per run here; extending the check to it is a possible
-/// follow-up. On the constant-covariate / non-IOV path (no `eta_occ`, no `event_pk`)
-/// this function checks nothing.
+/// covariate) is a shared snapshot too, but a trivial one — it is not re-derived per run
+/// here; a Tier-1 test re-derives it from the leaves instead (#947 C3,
+/// `adaptive_baseline_pk_tests`). On the constant-covariate / non-IOV path (no `eta_occ`,
+/// no `event_pk`) this function checks nothing.
 ///
 /// On success it returns, per decision, the PK the driver is specified to read there,
 /// re-derived from the same primitives (#947): the input of [`verify_dose_f`].
