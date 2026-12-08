@@ -28548,6 +28548,69 @@ fn a_named_event_model_consumes_a_parameter() {
     assert_eq!(eta_entries(&m, "ETA_CL"), [("LAM".into(), Additive)], "ETA_CL on LAM");
 }
 
+/// #3283: the stop set holds what a consuming block reads as a value, not its keys and
+/// keywords. A variable named like a role key (`v=`), a directive (`pk`, `one_cpt_iv`,
+/// `ode`, `d/dt`), a declaration (`states`) or an assignment target (`y =`) is an
+/// intermediate the walk follows into `V`, ETA_V's one parameter (`slot_parameters`, the set
+/// the param-corr factor sign reads, #3274). Before, every token of the block was in the
+/// set and the walk stopped at the keyword-named variable. `VX` is the control.
+/// Dies under: `param_consumers_of` scanning with `collect_referenced_identifiers`; each
+/// row under the matching skip rule of `collect_value_identifiers` dropped.
+#[test]
+fn a_variable_named_like_a_block_keyword_is_not_consumed() {
+    let ode = "[structural_model]\n  ode(obs_cmt=cent, states=[cent])\n\n\
+               [odes]\n  d/dt(cent) = -CL / V * cent\n\n\
+               [scaling]\n  y = cent / V\n\n\
+               [error_model]\n  DV ~ proportional(EPS)\n";
+    let cases = [
+        ("VX", ""),
+        ("PK", ""),
+        ("ONE_CPT_IV", ""),
+        ("ODE", ode),
+        ("OBS_CMT", ode),
+        ("STATES", ode),
+        ("D", ode),
+        ("DT", ode),
+        ("Y", ode),
+    ];
+    let mut wrong = Vec::new();
+    for (name, tail) in cases {
+        let m = eta_scale_model(
+            &format!("  CL = TVCL\n  {name} = TVV + ETA_V\n  V = {name} + 1"),
+            tail,
+        );
+        let got = &m.indiv_param_partials.slot_parameters[1];
+        if *got != ["V"] {
+            wrong.push(format!("{name}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #3283: the value scan keeps every value read, and drops keys and keywords only.
+/// Dies under: any one skip rule of `collect_value_identifiers` dropped or widened.
+#[test]
+fn collect_value_identifiers_keeps_values_only() {
+    let lines: Vec<String> = [
+        "pk one_cpt_iv(cl=CL, v=VC)",
+        "ode(obs_cmt=central, states=[depot, central])",
+        "d/dt(central) = KA * depot - exp(KE) * central",
+        "y = central / V2 + if (X == 1) A else B",
+        "transition s0 -> s1 = exp(LQ01)",
+        "obs_scale = OS",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let mut got = HashSet::new();
+    collect_value_identifiers(&lines, &mut got);
+    let mut got: Vec<String> = got.into_iter().collect();
+    got.sort();
+    let want =
+        ["A", "B", "CENTRAL", "CL", "DEPOT", "ELSE", "KA", "KE", "LQ01", "OS", "V2", "VC", "X"];
+    assert_eq!(got, want);
+}
+
 /// #1662: every registered block is sorted into exactly one of the consumer
 /// lists, so a new block cannot reach the stop set (or miss it) by default.
 #[test]
