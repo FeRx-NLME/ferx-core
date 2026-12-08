@@ -3172,11 +3172,14 @@ fn ebe_basin_shift_warning(
          parameters scores {gap:.4} OFV units *lower* than the objective the optimizer \
          minimised there ({cold_ofv:.4} vs {best_seen_ofv:.4}): {who} stayed in a higher \
          individual mode throughout the warm-started trajectory, so the parameters \
-         minimise that higher surrogate, {reported}, and the fit is not reported as \
-         converged. Refit starting from these estimates — the first inner solve of a new \
-         fit is cold, so it starts in the lower modes{remedy}"
+         minimise that higher surrogate, {reported}, and {NOT_REPORTED_CONVERGED}. Refit \
+         starting from these estimates — the first inner solve of a new fit is cold, so it \
+         starts in the lower modes{remedy}"
     )
 }
+
+/// What [`ebe_basin_shift_warning`] says of the verdict, and [`describes_its_point`] keys on.
+const NOT_REPORTED_CONVERGED: &str = "the fit is not reported as converged";
 
 /// Which objective a fit whose cold re-solve beat its own publishes, and whether the
 /// leg could have been restarted — the two facts [`ebe_basin_shift_warning`] states.
@@ -3844,7 +3847,7 @@ fn verified_start_result(
 /// fit "is not reported as converged", so it goes with the verdict, which is the probe's.
 fn describes_its_point(warning: &str) -> bool {
     classify_warning(warning).category == WarningCode::EbeStartDependent
-        && !warning.contains("the fit is not reported as converged")
+        && !warning.contains(NOT_REPORTED_CONVERGED)
 }
 
 /// The `FitResult` warning a fit carries when it stalled on its initial estimates and the
