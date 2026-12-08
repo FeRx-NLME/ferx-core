@@ -62,7 +62,8 @@ use super::{DoseEvent, InfusionDef, ObsRecord, Population, RateMode, Subject};
 ///   missing `DV`, are pk-only records (`pk_only_times`).
 /// - `9`: #3095. An endpoint row ahead of every other record of a subject that has a record
 ///   of another kind is a pk-only record (`pk_only_times`, `pk_only_raw_times`), and an
-///   endpoint-only subject keeps none.
+///   endpoint-only subject keeps none of its rows as one (with their occasions, covariates
+///   and filled cells), where under `8` its later rows were.
 pub const SCHEME: u32 = 9;
 
 /// A fingerprint of the population a fit was given: per subject, its ID, its
