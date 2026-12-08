@@ -557,6 +557,7 @@ fn compute_npde_npd_assigns_blocks_on_a_caller_population() {
 
 const CONFOUNDED_ETA: &str = "E_RESIDUAL_CORRELATION_CONFOUNDED_ETA";
 const PARTLY_CONFOUNDED_ETA: &str = "W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA";
+const LIKELY_CONFOUNDED_ETA: &str = "W_RESIDUAL_CORRELATION_CONFOUNDED_ETA";
 
 /// The compartment-free intercept-and-slope model of #2928 with `E0 = {e0}`, the error
 /// `DV ~ {error}` and `correlation {kind}(RHO) by ARM`.
@@ -581,15 +582,88 @@ fn eta_gate(m: &CompiledModel, pop: &Population) -> (Vec<Diagnostic>, Vec<Diagno
     eta_gate_at(m, pop, &m.default_params)
 }
 
-/// [`eta_gate`] at `params`, whose FIX flags the gate reads.
+/// [`eta_gate`] at `params`, whose FIX flags the gate reads. The first list is the
+/// whole-subject finding in either tier: the refusal, or its warning outside the plain case.
 fn eta_gate_at(
     m: &CompiledModel, pop: &Population, params: &crate::types::ModelParameters,
 ) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
     let rule = crate::types::IovOccasionRule::Column;
     let errs = super::check_model_data_rule_at(m, pop, &rule, params);
     let warns = check_model_data_warnings(m, pop, params);
-    let pick = |d: Vec<Diagnostic>, code: &str| d.into_iter().filter(|d| d.code == code).collect();
-    (pick(errs, CONFOUNDED_ETA), pick(warns, PARTLY_CONFOUNDED_ETA))
+    let pick = |d: &[Diagnostic], code: &str| {
+        d.iter().filter(|d| d.code == code).cloned().collect::<Vec<_>>()
+    };
+    let mut found = pick(&errs, CONFOUNDED_ETA);
+    found.extend(pick(&warns, LIKELY_CONFOUNDED_ETA));
+    (found, pick(&warns, PARTLY_CONFOUNDED_ETA))
+}
+
+/// #2928, option two of the review: the probe's finding is refused only in the plain case
+/// (`additive`, no magnitude, no log transform, no `iiv_on_ruv`, every θ free); flipping any one of those conditions turns the refusal into
+/// `W_RESIDUAL_CORRELATION_CONFOUNDED_ETA`, which names the finding and does not stop the fit.
+/// Dies under: any one condition of `plainly_additive` dropped (its row refuses), or the two
+/// tiers trading places (the plain row warns).
+#[test]
+fn the_eta_finding_is_refused_only_in_the_plain_case() {
+    let whole: &[&[(f64, f64)]] =
+        &[&[(1.0, 0.0), (1.0, 1.0), (1.0, 2.0)], &[(2.0, 0.0), (2.0, 1.0), (2.0, 2.0)]];
+    let pop = population(whole);
+    let tier = |m: &CompiledModel, p: &crate::types::ModelParameters| {
+        let (found, _) = eta_gate_at(m, &pop, p);
+        assert_eq!(found.len(), 1, "flagged once: {found:#?}");
+        found[0].code.clone()
+    };
+    let with = |error: &str, extra: &str| {
+        let src = intercept_src("TVE0 + ETA_E0", error, "cs")
+            .replace("  sigma ADD_ERR", &format!("{extra}  sigma ADD_ERR"));
+        parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
+    };
+    let plain = with("additive(ADD_ERR)", "");
+    assert_eq!(tier(&plain, &plain.default_params), CONFOUNDED_ETA, "the plain case");
+    let held_theta = {
+        let mut p = plain.default_params.clone();
+        p.theta_fixed[0] = true;
+        p
+    };
+    let ruv = with("additive(ADD_ERR)\n  iiv_on_ruv = ETA_RUV", "  omega ETA_RUV ~ 0 FIX\n");
+    let combined = {
+        let m = with("combined(PROP, ADD_ERR)", "  sigma PROP ~ 0.1 (sd)\n");
+        let mut p = m.default_params.clone();
+        p.sigma.values[0] = 0.0;
+        p.sigma_fixed[0] = true;
+        (m, p)
+    };
+    let weighted = with("additive(ADD_ERR) weight = 1", "");
+    let logged = {
+        let src = intercept_src("TVE0 * exp(ETA_E0)", "log_additive(ADD_ERR)", "cs")
+            .replace("SL = TVSL", "SL = 0 * TVSL");
+        let m = parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model;
+        let p = m.default_params.clone();
+        (m, p)
+    };
+    let warned: [(&str, &CompiledModel, crate::types::ModelParameters); 5] = [
+        ("a held θ", &plain, held_theta),
+        ("iiv_on_ruv held at 0", &ruv, ruv.default_params.clone()),
+        ("two σ, one held at 0", &combined.0, combined.1),
+        ("weight = 1", &weighted, weighted.default_params.clone()),
+        ("log_additive", &logged.0, logged.1),
+    ];
+    for (label, m, p) in warned {
+        assert_eq!(tier(m, &p), LIKELY_CONFOUNDED_ETA, "{label}");
+    }
+    let (found, _) = eta_gate_at(&weighted, &pop, &weighted.default_params);
+    let msg = &found[0].message;
+    for sentence in [
+        "`correlation cs(RHO) by ARM` correlates every row of a subject with every other",
+        "so ρ and the variance of ETA_E0 are not identified together",
+        "The model is not refused, because its residual error is not a plain `additive(σ)` \
+         with every θ and σ estimated, where the check is certain; expect wide standard \
+         errors on ρ and that variance.",
+        "Use `ar1` or `car1`, group the line by a column that splits subjects, or drop the \
+         random effect.",
+    ] {
+        assert!(msg.contains(sentence), "missing {sentence:?} in {msg}");
+    }
 }
 
 /// #2928: `cs` blocks that are whole subjects (`ARM` constant in each), next to an η that

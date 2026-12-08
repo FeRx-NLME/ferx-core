@@ -5292,8 +5292,12 @@ impl PartitionMatch {
 /// subject's rows and `cs` adds `ρσ²`, so only their sum is identified: measured on
 /// `dw_sequential_algebraic/rich.csv`, the objective is −132.318001 with and without the
 /// line while σ and ω² both move. A random effect whose shift varies from row to row
-/// (log-normal, state-borne, scaled by a covariate) is not refused: its covariance is not
+/// (log-normal, state-borne, scaled by a covariate) is not flagged: its covariance is not
 /// compound symmetry.
+///
+/// Refused only in the plain case ([`plainly_additive`]); elsewhere the same finding is
+/// `W_RESIDUAL_CORRELATION_CONFOUNDED_ETA` ([`residual_correlation_likely_confounded_eta`]),
+/// since the probe is numeric and a fatal gate must not block an identified model.
 fn residual_correlation_confounded_eta(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
 ) -> Vec<Diagnostic> {
@@ -5302,24 +5306,72 @@ fn residual_correlation_confounded_eta(
     else {
         return Vec::new();
     };
-    if !hit.everywhere() {
+    if !hit.everywhere() || !plainly_additive(model, params) {
         return Vec::new();
     }
     vec![Diagnostic::error(
         "E_RESIDUAL_CORRELATION_CONFOUNDED_ETA",
         format!(
-            "`{line}` correlates every row of a subject with every other (in every subject \
-             the blocks are the whole subject), and {etas_shift} the prediction of all of a \
-             subject's rows by the same amount. Under an additive error both give each pair \
-             of a subject's rows the same covariance, so ρ and the variance of {etas} are \
-             not identified together: the objective cannot tell them apart. Use `ar1` or \
-             `car1`, whose correlation decays with the lag, group the line by a column that \
-             splits subjects, or drop the random effect.",
-            etas_shift = hit.etas_shift(),
-            etas = hit.effects.join(", "),
+            "{} Use `ar1` or `car1`, whose correlation decays with the lag, group the line by \
+             a column that splits subjects, or drop the random effect.",
+            confounded_eta_finding(&line, &hit)
         ),
     )
     .with_block("error_model")]
+}
+
+/// `W_RESIDUAL_CORRELATION_CONFOUNDED_ETA` (#2928): the finding of
+/// [`residual_correlation_confounded_eta`] on a model outside [`plainly_additive`] (a
+/// magnitude or `weight =`, a combined or log-transformed error, a held θ, a held-at-zero
+/// `iiv_on_ruv`). The probe says the two covariances agree there too,
+/// but it samples the model rather than proving it, so the fit goes ahead with a warning.
+fn residual_correlation_likely_confounded_eta(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+) -> Vec<Diagnostic> {
+    let (Some(line), Some(hit)) =
+        (residual_correlation_line(model), subject_partition_match(model, population, params))
+    else {
+        return Vec::new();
+    };
+    if !hit.everywhere() || plainly_additive(model, params) {
+        return Vec::new();
+    }
+    vec![Diagnostic::warning(
+        "W_RESIDUAL_CORRELATION_CONFOUNDED_ETA",
+        &format!(
+            "{} The model is not refused, because its residual error is not a plain \
+             `additive(σ)` with every θ and σ estimated, where the check is certain; expect \
+             wide standard errors on ρ and that variance. Use `ar1` or `car1`, group the line \
+             by a column that splits subjects, or drop the random effect.",
+            confounded_eta_finding(&line, &hit)
+        ),
+    )]
+}
+
+/// The finding both whole-subject #2928 diagnostics open with.
+fn confounded_eta_finding(line: &str, hit: &PartitionMatch) -> String {
+    format!(
+        "`{line}` correlates every row of a subject with every other (in every subject the \
+         blocks are the whole subject), and {etas_shift} the prediction of all of a subject's \
+         rows by the same amount. Under an additive error both give each pair of a subject's \
+         rows the same covariance, so ρ and the variance of {etas} are not identified \
+         together: the objective cannot tell them apart.",
+        etas_shift = hit.etas_shift(),
+        etas = hit.effects.join(", "),
+    )
+}
+
+/// The case `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA` refuses outright (#2928): `additive(σ)`
+/// with no magnitude or `weight =`, no log transform and no `iiv_on_ruv`, and every θ free
+/// (σ is free whenever the finding is made: [`residual_scale_is_estimated`]). The residual
+/// variance is then `σ²` on every row by construction, so the refusal rests only on the eta
+/// probe; every other model the probe flags warns instead.
+fn plainly_additive(model: &CompiledModel, params: &ModelParameters) -> bool {
+    matches!(model.error_spec, crate::types::ErrorSpec::Single(crate::types::ErrorModel::Additive))
+        && model.ruv_magnitude.as_ref().is_none_or(|m| !m.is_active())
+        && !model.log_transform
+        && model.residual_error_eta.is_none()
+        && !params.theta_fixed.iter().any(|&f| f)
 }
 
 /// `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA` (#2928): the warning half of
@@ -7092,6 +7144,7 @@ pub(crate) fn check_model_data_warnings_rule(
     diags.extend(residual_correlation_inert(model, population));
     diags.extend(residual_correlation_partly_confounded(model, population, iov_rule));
     diags.extend(residual_correlation_partly_confounded_eta(model, population, init_params));
+    diags.extend(residual_correlation_likely_confounded_eta(model, population, init_params));
 
     // A compartment-free model (#811) has nothing for a dose to land in, so every
     // dose record the reader parsed is silently dropped from the prediction —

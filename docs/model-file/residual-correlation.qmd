@@ -279,27 +279,31 @@ it.
   (`E0 = TVE0 + ETA_E0`, `y = E0 + SL * TIME`) under an additive error, the η adds
   `ω²` to every pair of a subject's rows, as `cs` adds `ρσ²`: only the sum is
   identified. On `tests/data/dw_sequential_algebraic/rich.csv` the objective was
-  −132.318001 with and without the line, while σ and ω² both moved. Such a fit is
-  refused with `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA`, and blocks that are whole
-  subjects in only some subjects warn with
-  `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA`. The check runs on the model's
-  own predictions, not its syntax: at the initial θ and at two points with every
-  free θ moved within its bounds (and every free σ, so one starting at 0
-  counts), moving the η must shift every observation of every
-  subject by the same amount per unit of η, from a dozen baselines and step sizes
-  alike (so `exp(η)`, `|η|` and polynomials in η pass through), and the residual
-  variance must be one number on every observation and at every baseline (so a
-  proportional error is not refused even on a flat mean). Under a log-transformed
-  error the shift is read on the log scale, so `TVE0 * exp(ETA_E0)` with a flat
-  `log_additive` mean is refused. So `2 * ETA_E0`, `SCALE * ETA_E0` (even when `SCALE` starts at 0),
-  `weight = 1` and `additive(ADD_ERR * SCALE)` are refused however they are written, while a
-  log-normal η on a mean that varies, an η through a state or scaled by a covariate or
-  by `TIME`, a proportional or combined error (unless its proportional σ is held
-  at 0), a `weight =` that reads a row value,
-  `iiv_on_ruv` (which rescales `cs` subject by subject and not the η, unless its η is
-  held at a zero variance), and `ar1`/`car1` are not: there the two covariances differ
-  row by row. Nor is a model that holds ρ, every σ that enters the variance, or the
-  η's ω (`FIX`): the other two are then identified.
+  −132.318001 with and without the line, while σ and ω² both moved.
+
+  The check runs on the model's own predictions, not its syntax. At the initial θ
+  and at two points with every free θ and σ moved (so one starting at 0 counts),
+  moving the η must shift every observation of every subject by the same amount per
+  unit of η, from a dozen baselines and step sizes alike (so `exp(η)`, `|η|` and
+  polynomials in η are not flagged), and the residual variance must be one number on
+  every observation and at every baseline (so a proportional error is not flagged,
+  even on a flat mean; under a log-transformed error the shift is read on the log
+  scale). A log-normal η on a mean that varies, an η through a state or scaled by a
+  covariate or by `TIME`, a `weight =` that reads a row value, a free `iiv_on_ruv`
+  (which rescales `cs` subject by subject and not the η), and `ar1`/`car1` are not
+  flagged: there the two covariances differ row by row. Nor is a model that holds ρ,
+  every σ that enters the variance, or the η's ω (`FIX`): the other two are then
+  identified.
+
+  What happens to a flagged model depends on how plain its error is. With
+  `additive(σ)` and no magnitude or `weight =`, no log transform, no `iiv_on_ruv`,
+  and every θ estimated, the variance is `σ²` on every row by construction, and the
+  fit is refused with `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA`. Any other flagged
+  model (`weight = 1`, `additive(ADD_ERR * SCALE)`, `combined` with its
+  proportional σ held at 0, `log_additive`, a held θ) gets
+  `W_RESIDUAL_CORRELATION_CONFOUNDED_ETA` and fits: the probe samples such a model
+  rather than proving it, so it does not block one. Blocks that are whole subjects
+  in only some subjects warn with `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA`.
 - **`ar1`** is for serial dependence: the correlation decays with the number of
   visits between two rows. On the naproxen data it fits 6 OFV points better than
   `cs` for the same one parameter.
