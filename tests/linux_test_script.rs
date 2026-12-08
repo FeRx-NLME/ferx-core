@@ -10,6 +10,8 @@
 //! - without the git common dir mounted at its own path, every `git ls-files` test fails;
 //! - above one build job, the full sweep is OOM-killed on Docker Desktop's default VM;
 //! - an arch-shared target volume fails with `exec format error`, not a clean rebuild.
+//! - with any step in the foreground of the container's PID-1 bash, Ctrl-C left the
+//!   container running and the next run blocked on the cargo lock (#1693).
 //!
 //! `--dry-run` prints the command without touching docker, so these run on every PR with
 //! no daemon. Tier 2: they spawn `bash` and read no numerical path.
@@ -200,13 +202,55 @@ fn dry_run_prints_the_measured_container_layout() {
         d.inner[cargo]
     );
 
-    // The script's exit status is cargo's: a red Linux run must not report success.
+    // The script's exit status is cargo's: a red Linux run must not report success. The
+    // workload subshell exits with it, and PID 1 ends on `wait $!`, whose status is the
+    // subshell's.
+    let n = d.inner.len();
     assert!(
         d.inner.get(cargo + 1).map(String::as_str) == Some("code=$?")
-            && d.inner.last().map(String::as_str) == Some("exit \"$code\""),
-        "the inner script must capture cargo's status on the next line and exit with it:\n{}",
+            && d.inner[n - 3] == "exit \"$code\""
+            && d.inner[n - 2] == ") &"
+            && d.inner[n - 1] == "wait $!",
+        "the inner script must capture cargo's status on the next line, exit the workload \
+         subshell with it, and end on `wait $!`:\n{}",
         d.inner.join("\n")
     );
+
+    // Ctrl-C stops the container (#1693), in EVERY phase. bash is PID 1, so a signal it has
+    // no handler for is dropped, and a trap only runs once a FOREGROUND child exits: the
+    // whole workload (copy, free-space check, `rustup toolchain install`, cargo) must
+    // run in one background subshell, under INT and TERM traps set before it, that kill
+    // every other process in the container. Measured: without them the container was still
+    // Up 10 s after SIGINT; with them Ctrl-C during the copy, the toolchain install and
+    // cargo each exits 130 within 2 s, and the next run does not block on the cargo lock.
+    let stop = d
+        .inner_line(|l| l.starts_with("stop() {"))
+        .expect("the inner script defines the stop() trap handler");
+    assert!(
+        d.inner[stop].contains("kill -TERM -1") && d.inner[stop].contains("exit \"$1\""),
+        "stop() must signal every process in the container and exit with its argument: {}",
+        d.inner[stop]
+    );
+    let open = d.inner_line(|l| l == "(").expect("the workload runs in a `(` … `) &` subshell");
+    let copy = d.inner_line(|l| l.starts_with("tar -C /ro")).expect("the copy-in");
+    let rustup =
+        d.inner_line(|l| l.starts_with("rustup toolchain install")).expect("the toolchain install");
+    assert!(
+        open < copy && copy < rustup && rustup < marker && marker < cargo && cargo < n - 2,
+        "the copy, the toolchain install, the marker and cargo must all sit inside the background \
+         subshell, or Ctrl-C is lost while that step runs:\n{}",
+        d.inner.join("\n")
+    );
+    for (sig, code) in [("INT", 130), ("TERM", 143)] {
+        let trap = format!("trap 'stop {code}' {sig}");
+        let at = d.inner_line(|l| l == trap).unwrap_or_else(|| {
+            panic!("the inner script must carry `{trap}`:\n{}", d.inner.join("\n"))
+        });
+        assert!(
+            stop < at && at < open,
+            "`{trap}` must be set after stop() and before the workload starts"
+        );
+    }
 
     // `set -e` is off around cargo, or a failing cargo exits the script before the OOM
     // hint below can ever print.

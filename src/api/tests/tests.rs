@@ -144,6 +144,37 @@ fn fit_from_files_uses_model_data_block_when_data_path_none() {
     assert_eq!(result.data_path.as_deref(), Some(data.to_str().unwrap()));
 }
 
+/// #832: `fit_from_files` ignores the model file's `[fit_options]`, so the
+/// occasion column has to come from the caller's `opts.iov_column`. It used to
+/// be hardcoded to none, so an `OCC`-column IOV model refused with "no occasion
+/// labels were found" whatever the caller set.
+#[test]
+fn fit_from_files_reads_the_callers_iov_column() {
+    let model = "examples/warfarin_iov.ferx";
+    let data = Some("data/warfarin_iov.csv");
+    let opts = FitOptions {
+        iov_column: Some("OCC".to_string()),
+        outer_maxiter: 0,
+        run_covariance_step: true,
+        ..FitOptions::default()
+    };
+    let result = fit_from_files(model, data, None, Some(opts))
+        .expect("an OCC-column IOV model must fit through fit_from_files");
+    assert_eq!(result.kappa_names, vec!["KAPPA_CL".to_string()]);
+    let se_kappa = result.se_kappa.as_ref().expect("covariance step must report se_kappa");
+    assert_eq!(se_kappa.len(), 1);
+    assert!(se_kappa[0].is_finite() && se_kappa[0] > 0.0, "se_kappa = {se_kappa:?}");
+    // The recorded reader settings carry the column, so a post-hoc re-read of the
+    // data sees the same occasions.
+    let settings = result.reader_settings.as_ref().unwrap();
+    assert_eq!(settings.iov_column.as_deref(), Some("OCC"));
+
+    // Without the caller's column the file's `iov_column = OCC` is still ignored.
+    let opts = FitOptions { outer_maxiter: 0, run_covariance_step: false, ..FitOptions::default() };
+    let err = fit_from_files(model, data, None, Some(opts)).unwrap_err();
+    assert!(err.to_string().contains("no occasion labels"), "{err}");
+}
+
 /// #658: an adaptive-dosing simulation on a covariate-selected error model
 /// must be rejected — the assay keys residual variance by CMT, but a
 /// `Selected` spec keys endpoints by covariate branch (a CMT-keyed lookup

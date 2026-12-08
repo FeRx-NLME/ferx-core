@@ -1,15 +1,14 @@
-//! #3236: an additive ETA's OMEGA row shows `CV% = SD/θ·100` only for a θ
-//! declared non-negative. Parser → `fit()` → printout, so the declared bounds
-//! must reach `FitResult::theta_lower` and the row text.
+//! #3250: an additive ETA's OMEGA row shows its spread at the linked θ as the
+//! range `+/-1 SD = [θ − √ω, θ + √ω]`, whatever the θ's lower bound (#3236 gave
+//! a CV% to a θ declared non-negative only). Parser → `fit()` → printout, so the
+//! declared bounds still reach `FitResult::theta_lower`.
 //!
 //! A twin pair differing only in the θ's lower bound: `TVCL(0.2, 0.01, 10)` is a
-//! positive quantity and keeps its CV%; `TVKA(1.5, -50, 50)` may go negative, so
-//! it is a location and prints the SD alone, though its value is positive (the
-//! case the cheaper "θ > 0" rule gets wrong). Eval-only (`outer_maxiter = 0`),
-//! so θ stays at its initial value.
+//! positive quantity, `TVKA(1.5, -50, 50)` a location; both print the range.
+//! Eval-only (`outer_maxiter = 0`), so θ stays at its initial value.
 //!
 //! No NONMEM anchor: display text, which NONMEM has no spelling of. The oracle
-//! is the closed form `CV% = √ω / θ · 100`.
+//! is the closed form `θ ± √ω`.
 
 use std::path::Path;
 
@@ -46,7 +45,7 @@ const SRC: &str = r"
 ";
 
 #[test]
-fn additive_cv_only_for_a_theta_declared_non_negative() {
+fn additive_spread_is_a_range_whatever_the_lower_bound() {
     let parsed = parse_full_model(SRC).expect("model must parse");
     let population = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None)
         .expect("warfarin data must load");
@@ -66,11 +65,10 @@ fn additive_cv_only_for_a_theta_declared_non_negative() {
             .unwrap_or_else(|| panic!("no {eta} row in:\n{text}"))
             .to_string()
     };
-    // SD = √0.0004 = 0.02 at TVCL = 0.2: CV% = 10.0.
+    // SD = √0.0004 = 0.02 at TVCL = 0.2.
     let cl = row("ETA_CL");
-    assert!(cl.contains("(SD = 0.0200, CV% = 10.0 at TVCL = 0.2000)"), "{cl}");
-    // SD = √0.09 = 0.3 at TVKA = 1.5 would be CV% = 20.0 under "θ > 0".
+    assert!(cl.contains("(SD = 0.0200, +/-1 SD = [0.1800, 0.2200] at TVCL = 0.2000)"), "{cl}");
+    // SD = √0.09 = 0.3 at TVKA = 1.5: a location θ gets the range too.
     let ka = row("ETA_KA");
-    assert!(ka.contains("(SD = 0.3000)"), "{ka}");
-    assert!(!ka.contains("CV%"), "{ka}");
+    assert!(ka.contains("(SD = 0.3000, +/-1 SD = [1.2000, 1.8000] at TVKA = 1.5000)"), "{ka}");
 }

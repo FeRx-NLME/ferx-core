@@ -409,3 +409,38 @@ fn a_reader_warning_is_reported_under_the_code_the_reader_wrote() {
     let d = diagnostic_for(&censored, "W_CENS_UNEXPECTED");
     assert_eq!(d.code, "W_CENS_UNEXPECTED", "not the generic `W_DATA`: {}", d.message);
 }
+
+/// T10 (#3493) — a `[data_selection]` read two headers match only by case is
+/// refused by the read itself, so it reaches `ferx check --data` and the fit
+/// alike, with one sentence. `H_CSV` plus the twins `Bw` and `bW`.
+///
+/// Mutation that must redden it: resolve the filter only on the fit's read, or
+/// after the check has built its population.
+#[test]
+fn an_ambiguous_filter_column_reaches_check_and_the_fit() {
+    let csv: String = H_CSV
+        .lines()
+        .enumerate()
+        .map(|(i, l)| if i == 0 { format!("{l},Bw,bW\n") } else { format!("{l},20,40\n") })
+        .collect();
+    let model = format!("{H_MODEL}\n[data_selection]\n  ignore = BW >= 30\n");
+    let (report, fit) = check_and_fit(&model, &csv);
+    let want = "E_FILTER_AMBIGUOUS_COLUMN: [data_selection] ignore condition \"BW >= 30\" \
+                reads `BW`, which matches the data columns `Bw` and `bW` but none of them as \
+                written";
+    let d = report
+        .diagnostics
+        .iter()
+        .find(|d| d.message.contains(want))
+        .unwrap_or_else(|| panic!("check must report the refusal: {:?}", report.diagnostics));
+    assert_eq!(d.code, "E_DATA", "a data-read refusal, as check-report.qmd documents");
+    let err = fit.expect_err("the fit refuses the same read");
+    assert!(err.contains(want), "{err}");
+    // Control: the twins alone, read by no clause, are not refused.
+    let (clean, _) = check_and_fit(H_MODEL, &csv);
+    assert!(
+        !clean.diagnostics.iter().any(|d| d.message.contains("E_FILTER_AMBIGUOUS_COLUMN")),
+        "{:?}",
+        clean.diagnostics
+    );
+}
