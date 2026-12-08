@@ -12,6 +12,7 @@
 use crate::diagnostics::EngineError;
 use crate::estimation::uncertainty_samples::UncertaintyMethod;
 use crate::types::{CompiledModel, FitResult, IovOccasionRule, ModelParameters, Population};
+use ferx_model::internal::CompiledModelInternal;
 use std::collections::HashMap;
 
 /// Each known subject's between-subject random effects (η), keyed by subject ID.

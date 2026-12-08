@@ -7,6 +7,8 @@
 //! `pub` / `pub(crate)` re-exports in the parent module.
 use super::*;
 use crate::cold_sort::ColdSort;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 #[cfg(all(test, feature = "markov"))]
 pub(crate) use crate::model_checks::check_ctmm_time_dependent_pk;
@@ -159,9 +161,7 @@ pub(crate) fn check_derived_names(
     let mut diags: Vec<Diagnostic> = model
         .derived_data_names()
         .iter()
-        .filter(|(_, name)| {
-            !keys.iter().any(|k| crate::parser::model_parser::derived_read_resolves(k, name))
-        })
+        .filter(|(_, name)| !keys.iter().any(|k| crate::columns::column_read_resolves(k, name)))
         .map(|(column, name)| derived_unknown_name(model, population, &keys, column, name))
         .collect();
     diags.extend(derived_ambiguous_names(model, population));
@@ -176,15 +176,15 @@ pub(crate) fn check_derived_names(
 /// another are each unique. One diagnostic per distinct set of names, naming the
 /// first subject that carries it.
 fn derived_ambiguous_names(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
-    use crate::parser::model_parser::{derived_ambiguous_message, derived_match, DerivedMatch};
+    use crate::columns::{ambiguous_column_message, column_match, ColumnMatch};
     let mut diags = Vec::new();
     for name in model.derived_reads() {
         let mut sets: Vec<(Vec<&str>, &str)> = Vec::new();
         for (map, id) in population.subjects.iter().flat_map(|s| {
             std::iter::once(&s.covariates).chain(s.record_maps()).map(move |m| (m, s.id.as_str()))
         }) {
-            if let DerivedMatch::Ambiguous(names) =
-                derived_match(map.keys().map(|k| (k.as_str(), ())), name)
+            if let ColumnMatch::Ambiguous(names) =
+                column_match(map.keys().map(|k| (k.as_str(), ())), name)
             {
                 if !sets.iter().any(|(n, _)| *n == names) {
                     sets.push((names, id));
@@ -196,7 +196,7 @@ fn derived_ambiguous_names(model: &CompiledModel, population: &Population) -> Ve
             diags.push(
                 Diagnostic::error(
                     "E_DERIVED_AMBIGUOUS_NAME",
-                    format!("{}.", derived_ambiguous_message(&head, "data columns", &names)),
+                    format!("{}.", ambiguous_column_message(&head, "data columns", &names)),
                 )
                 .with_block("derived")
                 .with_suggestion(format!(
@@ -308,7 +308,7 @@ fn derived_unknown_name(
         }
     } else if let Some((new, header)) = model
         .indiv_param_partials
-        .data_renames
+        .data_renames()
         .iter()
         .find(|(_, header)| header.eq_ignore_ascii_case(name))
     {
@@ -4020,8 +4020,8 @@ pub(crate) fn check_profiled_levels(
 ) -> Vec<Diagnostic> {
     let blocks: Vec<&str> = model
         .indiv_param_partials
-        .theta_blocks
-        .decls
+        .theta_blocks()
+        .decls()
         .iter()
         .filter(|d| d.profiled)
         .map(|d| d.name.as_str())
@@ -4243,7 +4243,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         && chain
             .iter()
             .rposition(|&m| m == EstimationMethod::FoceGn)
-            .is_some_and(|idx| crate::api::is_last_estimating_stage(&chain, idx, &eval_only))
+            .is_some_and(|idx| crate::types::is_last_estimating_stage(&chain, idx, &eval_only))
     {
         diags.push(
             Diagnostic::warning(
@@ -4559,7 +4559,9 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
     // run, with the code and text `run_sir` refuses it with: the in-fit SIR would
     // otherwise only report it as a `SIR failed:` warning after the whole fit.
     if options.sir || options.covariance_fallback == crate::types::CovarianceFallback::Sir {
-        if let Err(e) = crate::estimation::fit_inputs::sir_df_in_domain("sir_df", options.sir_df) {
+        if let Err(e) =
+            crate::estimation::population_check::sir_df_in_domain("sir_df", options.sir_df)
+        {
             diags.push(Diagnostic::error("E_SIR_OPTIONS", e.to_string()));
         }
     }
@@ -4571,7 +4573,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
     // or a pure-TTE endpoint), reject up front rather than fail deep in the objective.
     if chain.iter().any(|&m| matches!(m, EstimationMethod::FoceI))
         && options.n_agq > 1
-        && !crate::estimation::agq::analytic_score_supported(model)
+        && !crate::estimation::gauss_hermite::analytic_score_supported(model)
     {
         diags.push(
             Diagnostic::error(
@@ -4599,7 +4601,8 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
     // The per-dimension node cap below, for a chain no quadrature reads `n_agq` in: the
     // value goes unused but is recorded in `scoring_settings`, and a `.fitrx` holding one
     // past the cap does not load (#1770).
-    if !(laplace_stage || focei_quadrature) && options.n_agq > crate::estimation::agq::MAX_AGQ_NODES
+    if !(laplace_stage || focei_quadrature)
+        && options.n_agq > crate::estimation::gauss_hermite::MAX_AGQ_NODES
     {
         diags.push(
             Diagnostic::error(
@@ -4608,8 +4611,8 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                     "n_agq = {} exceeds the {}-node per-dimension limit. No stage of this fit \
                      reads it; remove n_agq or set it within 1..={}.",
                     options.n_agq,
-                    crate::estimation::agq::MAX_AGQ_NODES,
-                    crate::estimation::agq::MAX_AGQ_NODES,
+                    crate::estimation::gauss_hermite::MAX_AGQ_NODES,
+                    crate::estimation::gauss_hermite::MAX_AGQ_NODES,
                 ),
             )
             .with_block("fit_options"),
@@ -4635,7 +4638,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         // bypasses that path — so re-check here, alongside the grid cap, or an
         // out-of-range `n_agq` (e.g. 100 with a single η, which slips under the grid
         // cap) would reach `gauss_hermite` past the point Golub–Welsch stays accurate.
-        if n_nodes > crate::estimation::agq::MAX_AGQ_NODES {
+        if n_nodes > crate::estimation::gauss_hermite::MAX_AGQ_NODES {
             diags.push(
                 Diagnostic::error(
                     "E_AGQ_NODES_TOO_LARGE",
@@ -4644,7 +4647,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                          limit: beyond ~20 nodes the Golub–Welsch rule loses its extreme nodes to \
                          round-off and the marginal gains nothing. Lower n_agq (n_agq = 1 is the \
                          Laplace approximation, i.e. FOCEI-equivalent cost).",
-                        crate::estimation::agq::MAX_AGQ_NODES,
+                        crate::estimation::gauss_hermite::MAX_AGQ_NODES,
                     ),
                 )
                 .with_block("fit_options"),
@@ -4760,7 +4763,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         let has_mixture = model.default_params.mixture.is_some();
         let in_scope = crate::sens::provider::analytic_outer_gradient_in_scope(model);
         let resolve = |analytic: bool| {
-            crate::estimation::outer_optimizer::resolve_outer_optimizer(
+            crate::estimation::outer_policy::resolve_outer_optimizer(
                 Optimizer::Auto,
                 model,
                 has_mixture,
@@ -8605,7 +8608,7 @@ pub(crate) fn output_mixnum_is_class(
 /// Validate `model.output_columns` against known quantities, emitting
 /// `W_OUTPUT_DUPLICATE`, `E_OUTPUT_UNKNOWN_COLUMN` and `E_OUTPUT_AMBIGUOUS_COLUMN`
 /// diagnostics. A covariate or individual-parameter name matches by
-/// `derived_read_resolves` (#3476), the rule the echo reads it by; a `[derived]`
+/// `column_read_resolves` (#3476), the rule the echo reads it by; a `[derived]`
 /// name in any case.
 pub fn validate_output_columns(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
@@ -8650,7 +8653,7 @@ pub fn validate_output_columns(model: &CompiledModel, population: &Population) -
         // An echo of a covariate or individual parameter, matched as `[derived]` reads
         // are (#3476). Synthetic readout parameters (`__ferx_ro_*`, #486) are internal —
         // not user-requestable.
-        let resolves = |n: &&String| crate::parser::model_parser::derived_read_resolves(n, col);
+        let resolves = |n: &&String| crate::columns::column_read_resolves(n, col);
         let known = cov_names.iter().any(|c| resolves(&c)) || indiv_names.iter().any(resolves);
         if known {
             diags.extend(output_ambiguous_column(population, &indiv_names, col));
@@ -8688,27 +8691,27 @@ pub fn validate_output_columns(model: &CompiledModel, population: &Population) -
 fn output_ambiguous_column(
     population: &Population, indiv_names: &[&String], col: &str,
 ) -> Vec<Diagnostic> {
-    use crate::parser::model_parser::{derived_ambiguous_message, derived_match, DerivedMatch};
+    use crate::columns::{ambiguous_column_message, column_match, ColumnMatch};
     let mut sets: Vec<(Vec<&str>, &str)> = Vec::new();
     // The echo reads an individual parameter only on a map that has no match.
     let mut indiv_reached = false;
     for (map, id) in population.subjects.iter().flat_map(|s| {
         std::iter::once(&s.covariates).chain(s.record_maps()).map(move |m| (m, s.id.as_str()))
     }) {
-        match derived_match(map.keys().map(|k| (k.as_str(), ())), col) {
-            DerivedMatch::Ambiguous(names) => {
+        match column_match(map.keys().map(|k| (k.as_str(), ())), col) {
+            ColumnMatch::Ambiguous(names) => {
                 if !sets.iter().any(|(n, _)| *n == names) {
                     sets.push((names, id));
                 }
             }
-            DerivedMatch::None => indiv_reached = true,
-            DerivedMatch::One(()) => {}
+            ColumnMatch::None => indiv_reached = true,
+            ColumnMatch::One(()) => {}
         }
     }
     let ambiguous = |head: String, noun: &str, names: &[&str]| {
         Diagnostic::error(
             "E_OUTPUT_AMBIGUOUS_COLUMN",
-            format!("{}.", derived_ambiguous_message(&head, noun, names)),
+            format!("{}.", ambiguous_column_message(&head, noun, names)),
         )
         .with_block("output")
         .with_suggestion(format!("write one of {} as it is spelt", crate::levels::and_list(names)))
@@ -8728,8 +8731,8 @@ fn output_ambiguous_column(
     if !indiv_reached {
         return Vec::new();
     }
-    match derived_match(indiv_names.iter().map(|n| (n.as_str(), ())), col) {
-        DerivedMatch::Ambiguous(names) => {
+    match column_match(indiv_names.iter().map(|n| (n.as_str(), ())), col) {
+        ColumnMatch::Ambiguous(names) => {
             vec![ambiguous(format!("[output] column `{col}`"), "individual parameters", &names)]
         }
         _ => Vec::new(),

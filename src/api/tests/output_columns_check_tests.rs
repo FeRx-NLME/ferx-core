@@ -1,5 +1,5 @@
 //! Tier-1 tests for #3476: `validate_output_columns` matches a covariate or individual
-//! parameter as the echo reads it (`derived_match`, the `[derived]` rule), and
+//! parameter as the echo reads it (`column_match`, the `[derived]` rule), and
 //! `check_simulation_data` runs it too.
 //!
 //! | Row | Input | Outcome |

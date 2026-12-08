@@ -334,7 +334,7 @@ fn fit_produces_finite_derived_and_output_columns() {
 
 /// Regression: an [output] covariate written in all lower case against an upper-case
 /// dataset header must echo the covariate value, not NaN. A name resolves its key as
-/// written, in all upper case or in all lower case (`derived_match`, #3476): `wt` is
+/// written, in all upper case or in all lower case (`column_match`, #3476): `wt` is
 /// `WT`'s lower-case spelling, so `validate_output_columns` accepts it and the post-fit
 /// echo in `compute_extra_output_columns` reads `WT`.
 #[test]

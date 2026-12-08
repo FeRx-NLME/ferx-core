@@ -1239,6 +1239,8 @@ is refused with `E_DUPLICATE_SUBJECT_ID` (#3469). The data reader starts a new
 subject wherever `ID` changes, so IDs `1, 2, 1` are three subjects, and a run draws
 each subject's assay noise, κ and mixture class, and matches supplied η, by id.
 
+### The frozen-schedule replay
+
 The replay reproduces the reactive driver's *segment structure* — the driver
 restarts the integrator at every decision time (holds included), so the replay
 feeds those same decision times back in as no-op breaks. It builds the rest of
@@ -1253,10 +1255,16 @@ dose-bookkeeping mismatch that was its own artifact. One builder, so the two sid
 of the oracle cannot segment the timeline differently. Both engines then walk
 the same segments through the same integrator, so the comparison sits at the
 solver's true round-off floor (a small multiple of its error control) rather than
-a wide held-decision slack. A real bookkeeping bug — a dropped dose, wrong
-compartment, double-applied bioavailability — moves a prediction by orders of
-magnitude more, so the tight check still catches it without ever false-positiving
-on a legitimate run.
+a wide held-decision slack. A real bookkeeping bug — a dropped dose, a wrong
+compartment, a dose's bioavailability applied twice or differently from what the
+ledger records — moves a prediction by orders of magnitude more, so the tight
+check still catches it without ever false-positiving on a legitimate run.
+
+The replay reads each controller dose's bioavailability `F` from the ledger, so it
+cannot see an `F` that is wrong but recorded the same way it was applied. The check
+in [Each dose's bioavailability](#each-doses-bioavailability) covers that.
+
+### Re-derived snapshots
 
 On the time-varying-covariate and IOV paths the driver and the replay share
 precomputed per-event / per-occasion PK snapshots, so replay agreement alone would
@@ -1269,6 +1277,61 @@ by both sides and slipping through unnoticed (#748). Which record a decision rea
 ([What a decision reads](#what-a-decision-reads)) is checked the same way: the
 verifier works it out again from the subject's data rows with code of its own, and
 fails the run if the driver read a different row (#1599).
+
+### Each dose's bioavailability
+
+The verifier re-derives every controller dose's `F` from the PK its decision reads
+and compares it, to the bit, with the ledger's `f_applied` (#947). The PK a
+decision reads is:
+
+- with IOV, the decision's own PK: its window's κ, the covariate row in force, and
+  the decision's `TIME`;
+- with time-varying covariates or a `TIME`-dependent PK and no IOV, the PK of the
+  data record in force, at that record's `TIME` (or the t=0 baseline before the
+  first record);
+- otherwise, the t=0 baseline.
+
+The two `TIME` rules differ between records for a model whose PK reads `TIME`
+(#3482); the check follows each. It runs in the subject's `[mixture]` class and
+with any supplied η. It also checks that each decision's ledger rows number the
+doses its log entry reports. A mismatch fails the run and names the subject, the
+decision, the compartment and both values of `F`.
+
+### Decision audit
+
+The checks above verify what each dose did. The decision audit verifies that the
+block's rules chose it (#947). A declarative controller's state (the running dose,
+the level, the interval rung, the `confirm` streak, a `stop`) depends only on the
+subject's dose plan and the signal values it read, and the decision log records
+each value the controller saw. So after every run the verifier replays the
+block's rules on the logged values, from the subject's own dose plan, with code of
+its own: first match, the `confirm` streak, level and interval saturation, `stop`,
+and points not yet due. It shares only the leaf steps with the controller (the
+rule comparison, the percentage step and the dose grid) and the driver's test
+for a point being due. For each decision it compares, to the bit, its time
+against the block's `at`, the outcome, the number of doses, each dose's time,
+amount, compartment and rate, and the interval left in force. A mismatch fails
+the run and names the subject and the decision. Where a logged value differs from
+the replayed one, the message also names the field and both values.
+
+The audit is exact because both sides take the same inputs through the same
+float operations, so a mismatch is a defect, never round-off. It runs with each
+subject's own plan, under a `[mixture]` class and with supplied η.
+
+What it cannot see:
+
+- **A closure controller.** A controller passed to `simulate_adaptive()` has no
+  rules to replay, so it is not audited. The other checks still run.
+- **A wrong signal that was logged as used.** The audit replays the value the log
+  records. If the engine computed the signal wrongly (a wrong readout, a wrong
+  assay draw) and handed the controller the same wrong value it logged, the replay
+  agrees. It sees a signal defect only where the controller's input and the log
+  differ, for example the controller reading the latent value while the log
+  records the assay draw.
+- **A defect in what both sides share.** The audit replays from the same dose
+  plan the controller was built from, so a dose plan resolved wrongly (for
+  example a wrong `2 * WT` bound) goes into both sides and passes. The same holds
+  for a defect in a shared leaf step or in the due test.
 
 ## Validation
 
