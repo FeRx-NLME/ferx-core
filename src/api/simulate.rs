@@ -660,6 +660,13 @@ impl<'a> DrawIndependentChecked<'a> {
         // rows (#3225); refuse it as `E_PER_CMT_SCALING`, as fit() does.
         first_error(&check_per_cmt_scaling(model, population))?;
         first_error(&check_absorption_dosing(model, population))?;
+        // A DTMM chain (#3319) starts at each subject's first observed state and runs in
+        // record order: an undeclared code or out-of-order times are refused as `fit()`
+        // refuses them (`E_CTMM_RECORDS`), not dropped by the row sampler.
+        #[cfg(feature = "markov")]
+        if model.has_dtmm() {
+            first_error(&super::validation::check_ctmm_records(model, population))?;
+        }
         Ok(Self { model, population })
     }
 
@@ -1329,6 +1336,19 @@ fn emit_subject_rows<R: rand::Rng>(
         results,
         warnings,
     );
+    // DTMM state chains (#3319), on the same stream right after the count draws.
+    #[cfg(feature = "markov")]
+    crate::markov::dtmm::simulate_dtmm(
+        model,
+        subject,
+        &params.theta,
+        eta_slice,
+        draw,
+        sim,
+        rng,
+        results,
+        warnings,
+    );
 
     DrawnPrediction { ipreds, kappas }
 }
@@ -1741,14 +1761,15 @@ fn simulate_inner_with_draw<R: rand::Rng>(
     // sampled). Fail loud rather than return garbage — fit() supports CTMM, simulate()
     // does not. Mirrors the survival guards above; the CLI `--simulate` path returns this
     // as a clean Err in `run_model_simulate`. This is the single simulate chokepoint.
-    // DTMM (#2473) likewise: its records are discrete states the Gaussian emitter never
-    // visits, so a simulation would silently drop them.
+    // DTMM (#3319) is simulated by its row sampler (`simulate_dtmm`), which, like the
+    // likelihood, evaluates the transition probabilities at BSV η only: a κ would be
+    // silently ignored, so IOV is refused here as `fit()` refuses it.
     #[cfg(feature = "markov")]
-    if model.has_dtmm() {
-        return Err(crate::entry_refusals::ctmm_unsupported(
-            "simulate()/predict() does not support a [markov_model] `type = dtmm` endpoint yet \
-             — its discrete-time state chain has no simulation path, so its records would be \
-             silently dropped. DTMM simulation is a later slice.",
+    if model.has_dtmm() && model.n_kappa > 0 {
+        return Err(crate::entry_refusals::dtmm_unsupported(
+            "simulate() does not support a [markov_model] `type = dtmm` endpoint together with \
+             inter-occasion variability ([iov] / κ): its transition probabilities are evaluated \
+             with per-subject (BSV) η only, so κ would be ignored.",
         ));
     }
     #[cfg(feature = "markov")]

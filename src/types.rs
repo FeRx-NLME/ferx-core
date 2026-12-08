@@ -10286,6 +10286,14 @@ pub struct FitOptions {
     /// the γ=1 M-step would otherwise install as Ω, starving the proposal.
     /// Clamped to `saem_n_exploration` at use. `0` disables the burn-in.
     pub saem_omega_burnin: usize,
+    /// Parameter-expanded SAEM (PX-SAEM; Lavielle & Meza 2007), `[fit_options]
+    /// saem_px`. After each Ω sufficient-statistic update, every eligible η
+    /// (mu-referenced, diagonal, not FIX) is rescaled by the factor that best
+    /// explains the data at the current draws, and Ω's statistic with it. This
+    /// moves the scale of η at the rate the data dictate rather than at EM's
+    /// `1 − r`, which is what makes Ω slow under high missing information. Default
+    /// `false`; see `docs/estimation/saem.qmd` (#3495).
+    pub saem_px: bool,
     pub saem_seed: Option<u64>,
     /// Run a post-fit conditional-distribution pass after SAEM converges.
     ///
@@ -10891,6 +10899,7 @@ impl Default for FitOptions {
             mstep_optimizer: MstepOptimizer::default(),
             saem_mstep_draws: 1,
             saem_omega_burnin: 20,
+            saem_px: false,
             saem_seed: None,
             saem_conddist: false,
             saem_conddist_nsamp: 200,
@@ -11519,6 +11528,10 @@ pub enum ViSigmaUpdate {
     Adam,
 }
 
+/// `imp` keys the `saem_ofv = imp` readout reads (`saem_reported_objective` in `api/fit.rs`).
+const SAEM_IMP_READOUT_KEYS: &[&str] =
+    &["imp_seed", "imp_proposal_df", "imp_low_ess_threshold", "imp_adapt_passes"];
+
 /// Which objective a SAEM fit reports as its OFV (`saem_ofv`, #2973). Default is NONMEM's
 /// `SAEMOBJ` (not a likelihood; AIC/BIC `None`); the FOCE/Laplace value stays on
 /// [`SaemObjective::foce_ofv`].
@@ -11789,14 +11802,19 @@ impl FitOptions {
         let mut applicable: std::collections::BTreeSet<&'static str> =
             std::collections::BTreeSet::new();
         applicable.extend(framework_keys().iter().copied());
-        for &m in &chain {
-            applicable.extend(method_specific_keys(m).iter().copied());
-        }
         let mut method_only: std::collections::BTreeSet<&'static str> =
             std::collections::BTreeSet::new();
         for &m in &chain {
             method_only.extend(method_specific_keys(m).iter().copied());
         }
+        // The `saem_ofv = imp` readout runs the importance-sampling evaluator on these
+        // options, so its seed and proposal keys are read (#3318). The readout runs only
+        // when SAEM ends the chain; `imp_samples` / `imp_adapt_samples` are overridden by
+        // the `saem_ofv_*` counts and stay unread.
+        if chain.last() == Some(&EstimationMethod::Saem) && self.saem_ofv == SaemOfv::Imp {
+            method_only.extend(SAEM_IMP_READOUT_KEYS.iter().copied());
+        }
+        applicable.extend(method_only.iter().copied());
         let chain_label: String = if chain.len() == 1 {
             chain[0].label().to_string()
         } else {
@@ -12183,6 +12201,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "saem_imh_defensive",
             "saem_imh_min_obs_per_eta",
             "omega_burnin",
+            "saem_px",
             "conddist",
             "saem_conddist",
             "conddist_nsamp",

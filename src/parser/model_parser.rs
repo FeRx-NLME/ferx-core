@@ -3381,7 +3381,7 @@ impl<'a> ScaleWalk<'a> {
     /// #1689) that read the variable (a reassignment reads it before ending it).
     ///
     /// A variable a consuming block reads (`consumers`, built by
-    /// [`identifiers_of_blocks`] over [`PARAM_CONSUMER_BLOCKS`]) is a parameter: the leaf takes
+    /// [`param_consumers_of`]) is a parameter: the leaf takes
     /// [`Pending::at_root`] on it — `Additive` for a sum, `LogNormal` for a
     /// product — and other readers (`K10 = CL / V`) do not change that. But a
     /// consumer sees the variable's **last** value, so a reader that reassigns
@@ -3593,6 +3593,67 @@ fn identifiers_of_blocks(extracted: &ExtractedBlocks, kinds: &[&str]) -> HashSet
         collect_referenced_identifiers(&reading_lines(ty, lines), &mut out);
     }
     out
+}
+
+/// The upper-cased names the [`PARAM_CONSUMER_BLOCKS`] read **as values**: the stop set of
+/// [`ScaleWalk::root_scale`], so an `[individual_parameters]` variable named like any other
+/// word of those blocks is not taken for a parameter (#3283). Each line is scanned as the
+/// #1857 refusal scans it ([`collect_targets_aside`]: no assignment target, no fixed word of
+/// a [`WORD_VALUED_KEYS`] key, no `states = [...]` label), by [`collect_value_tokens`] (no
+/// key, call name or directive), and what is left drops the ODE states (`central`, read in a
+/// right-hand side; no individual parameter may share a state's name, case-insensitively)
+/// and the `if`/`else` keywords.
+fn param_consumers_of(extracted: &ExtractedBlocks) -> HashSet<String> {
+    let states: HashSet<String> = extracted
+        .unnamed
+        .get("structural_model")
+        .and_then(|l| parse_ode_structural(l).ok())
+        .into_iter()
+        .flat_map(|(s, _)| s)
+        .map(|s| s.to_ascii_uppercase())
+        .collect();
+    let mut ids = HashSet::new();
+    for (ty, _, lines) in
+        every_block_body(extracted).filter(|(ty, _, _)| PARAM_CONSUMER_BLOCKS.contains(ty))
+    {
+        collect_targets_aside(ty, &reading_lines(ty, lines), collect_value_tokens, &mut ids);
+    }
+    ids.into_iter()
+        .map(|id| id.to_ascii_uppercase())
+        .filter(|id| !states.contains(id) && !matches!(id.as_str(), "IF" | "ELSE"))
+        .collect()
+}
+
+/// The identifiers of `lines` but those that cannot be a value: one followed by `=` (not `==`), a role key (`cl=CL`, `obs_cmt=central`); one
+/// followed by `(`, a call or directive (`one_cpt_iv(`, `ode(`, `exp(`); a line's leading
+/// `pk`, `ode` or `ode_template`; and a `d/dt(...)` head of any form (#3283). The scanner of
+/// [`param_consumers_of`].
+fn collect_value_tokens(lines: &[String], out: &mut HashSet<String>) {
+    static D_DT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bd\s*/\s*dt\s*\([^)]*\)").unwrap());
+    static HEAD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\s*(?:pk|ode|ode_template)\b").unwrap());
+    for line in lines {
+        let line = D_DT.replace_all(line, " ");
+        let line = HEAD.replace(&line, " ");
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if !(b[i] == b'_' || b[i].is_ascii_alphabetic()) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphanumeric()) {
+                i += 1;
+            }
+            let next = line[i..].trim_start().as_bytes();
+            let key = next.first() == Some(&b'=') && next.get(1) != Some(&b'=');
+            if !key && next.first() != Some(&b'(') {
+                out.insert(line[start..i].to_string());
+            }
+        }
+    }
 }
 
 /// A `[mixture]` per-class variance override, `omega(k) ETA_CL ~ 0.15` or
@@ -4735,7 +4796,7 @@ pub fn parse_full_model_with(
     // kappa's nearest ancestor would be that `/`, i.e. `Custom`.
     // The stop set is the blocks that consume a parameter (#1662), not the
     // tier-2 `downstream_refs` above: `[derived]` only reports a value.
-    let param_consumers = identifiers_of_blocks(&extracted, PARAM_CONSUMER_BLOCKS);
+    let param_consumers = param_consumers_of(&extracted);
     let mut kappa_param_types =
         classify_kappa_params(&indiv_stmts, n_eta, &kappa_names, &param_consumers);
     if !weighted_kappa_slots.is_empty() {
@@ -13152,6 +13213,7 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
             opts.saem_imh_min_obs_per_eta = v;
         }
         "omega_burnin" => opts.saem_omega_burnin = parse_usize("omega_burnin")?,
+        "saem_px" => opts.saem_px = parse_bool("saem_px")?,
         "conddist" | "saem_conddist" => opts.saem_conddist = parse_bool("conddist")?,
         "conddist_nsamp" => opts.saem_conddist_nsamp = parse_usize("conddist_nsamp")?,
         "conddist_burnin" => opts.saem_conddist_burnin = parse_usize("conddist_burnin")?,
@@ -27378,17 +27440,27 @@ const ACTIVATION_WORDS: &[&str] =
 fn collect_read_identifiers(
     block: &str, lines: &[String], out: &mut std::collections::HashSet<String>,
 ) {
+    collect_targets_aside(block, lines, collect_referenced_identifiers, out)
+}
+
+/// [`collect_read_identifiers`] with `scan` as the identifier scanner of each line (or its
+/// right-hand side): shared with [`param_consumers_of`] (#3283), so the two never disagree
+/// on what a target or a fixed word is.
+fn collect_targets_aside(
+    block: &str, lines: &[String], scan: fn(&[String], &mut HashSet<String>),
+    out: &mut HashSet<String>,
+) {
     for line in lines {
         let Some((target, rhs)) = split_assignment_target(line) else {
-            collect_referenced_identifiers(std::slice::from_ref(line), out);
+            scan(std::slice::from_ref(line), out);
             continue;
         };
         let value = WORD_VALUED_KEYS
             .iter()
             .find(|(b, k, _)| *b == block && *k == target)
             .map(|(_, _, v)| *v);
-        let mut ids = std::collections::HashSet::new();
-        collect_referenced_identifiers(&[rhs.to_string()], &mut ids);
+        let mut ids = HashSet::new();
+        scan(&[rhs.to_string()], &mut ids);
         match value {
             Some(WordValue::Labels) => {}
             Some(WordValue::Words(words)) => out.extend(
@@ -30319,7 +30391,7 @@ fn apply_binary_in<T: crate::sens::num::vm::VmNum>(a: &mut T, op: Op, b: &T) {
 fn apply_unary<T: crate::sens::num::vm::VmNum>(op: Op, v: T) -> T {
     match op {
         Op::Exp => v.exp(),
-        Op::Ln => v.guard_floor(1e-30).ln(),
+        Op::Ln => v.ln_vm(),
         Op::Sqrt => v.sqrt_vm(),
         Op::Abs => v.abs(),
         // Constants of the value (no derivative), recorded as primitives by a recording type.

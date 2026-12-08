@@ -1581,34 +1581,38 @@ fn rtte_convergence_mixed_matches_nonmem() {
     assert!((r.ofv - 1748.493).abs() < 0.2, "OFV {:.4} must match NONMEM LAPLACE 1748.493", r.ofv);
 }
 
-/// SAEM's frailty `omega^2` over seeds 1–20 at the anchor's own chain length (400 + 200),
-/// with the convergence-phase step `(k − K1)^-alpha`. Returns (mean, SE of the mean).
-fn rtte_saem_omega2_over_seeds(alpha: f64) -> (f64, f64) {
+/// Mean and standard error of the SAEM frailty ω² over `seeds` on the committed RTTE
+/// dataset, at the reference run's 400 + 200 iterations, with `saem_px` and the
+/// convergence-phase step `(k − K1)^-alpha` (`saem_step_exponent`, #3433).
+fn rtte_saem_seed_mean_omega(
+    seeds: std::ops::RangeInclusive<u64>, px: bool, alpha: f64,
+) -> (f64, f64) {
     let model = parse_model_string(RTTE_FIT_MIXED).expect("mixed RTTE model must parse");
     let (pop, _cov) = read_population_for(&model, &None, RTTE_REF_CSV, None, None, None, &[])
         .expect("reference CSV reads");
-    let omegas: Vec<f64> = (1..=20u64)
+    let w: Vec<f64> = seeds
         .map(|seed| {
             let opts = FitOptions {
-                verbose: false,
                 method: EstimationMethod::Saem,
                 saem_n_exploration: 400,
                 saem_n_convergence: 200,
                 saem_seed: Some(seed),
+                saem_px: px,
                 saem_step_exponent: alpha,
                 run_covariance_step: false,
+                verbose: false,
                 ..FitOptions::default()
             };
             let r = fit(&model, &pop, &model.default_params, &opts).expect("SAEM fit");
-            let w = r.omega[(0, 0)];
-            assert!(w.is_finite() && w > 0.0, "seed {seed}: omega^2 {w}");
-            w
+            let omega2 = r.omega[(0, 0)];
+            assert!(omega2.is_finite() && omega2 > 0.0 && omega2 < 10.0, "seed {seed}: {omega2}");
+            omega2
         })
         .collect();
-    let n = omegas.len() as f64;
-    let mean = omegas.iter().sum::<f64>() / n;
-    let var = omegas.iter().map(|w| (w - mean).powi(2)).sum::<f64>() / (n - 1.0);
-    (mean, (var / n).sqrt())
+    let n = w.len() as f64;
+    let mean = w.iter().sum::<f64>() / n;
+    let sd = (w.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+    (mean, sd / n.sqrt())
 }
 
 /// #3433: SAEM's seed-mean frailty `omega^2` on `rtte_exponential` must land on the exact
@@ -1634,15 +1638,16 @@ fn rtte_saem_omega2_over_seeds(alpha: f64) -> (f64, f64) {
 /// settles at 0.1625 (10 seeds, SE 0.0010). So about 0.002 is a fixed-point offset of
 /// the E-step, and the rest is drift that a step schedule cannot hurry. Closing it needs
 /// an accelerator such as parameter-expanded SAEM (Lavielle & Meza 2007), a separate
-/// change. Tighten this band to 1 SE once #3495 (PX-SAEM) and #3496 (the E-step
-/// offset) land; 2 SE is the maintainer's decision for #3433.
+/// change: `saem_px` (#3495) does it and has its own 1-SE test below, but it is opt-in,
+/// so this default-options band stays at 2 SE (the maintainer's decision for #3433)
+/// until #3496 (the E-step offset) lands.
 #[test]
 fn rtte_saem_seed_mean_omega_matches_glmm_mle() {
     const GLMM_OMEGA2: f64 = 0.16455;
     let default_alpha = FitOptions::default().saem_step_exponent;
     assert!(default_alpha < 1.0, "the default step must not be the plain 1/k");
-    let (mean, se) = rtte_saem_omega2_over_seeds(default_alpha);
-    let (mean_1k, se_1k) = rtte_saem_omega2_over_seeds(1.0);
+    let (mean, se) = rtte_saem_seed_mean_omega(1..=20, false, default_alpha);
+    let (mean_1k, se_1k) = rtte_saem_seed_mean_omega(1..=20, false, 1.0);
     eprintln!(
         "[rtte saem seeds 1-20] alpha {default_alpha}: mean {mean:.4} SE {se:.4} | \
          alpha 1: mean {mean_1k:.4} SE {se_1k:.4} | GLMM {GLMM_OMEGA2}"
@@ -1656,6 +1661,31 @@ fn rtte_saem_seed_mean_omega_matches_glmm_mle() {
         GLMM_OMEGA2 - mean_1k > 2.0 * se_1k,
         "the alpha = 1 control ({mean_1k:.4}, SE {se_1k:.4}) no longer sits low — the pair \
          has stopped straddling the band"
+    );
+}
+
+/// PX-SAEM (#3495) brings the 20-seed mean SAEM ω² on the frailty anchor to the exact
+/// GLMM MLE (0.16455, `expected.md`) within one seed SE, where plain SAEM under the
+/// classical `1/(k − K1)` step sits ~2.5 SE low because ω² is still climbing when
+/// exploration ends. Measured on macOS arm64, 400 + 200 iterations: `saem_px` at the
+/// default step exponent 0.6 (#3433), seeds 1–20 0.1644 (SE 0.0017), seeds 21–40 0.1647
+/// (SE 0.0020); at `saem_step_exponent = 1` seeds 1–20 0.1677 (SE 0.0033), seeds 21–40
+/// 0.1654 (SE 0.0027); plain SAEM at `saem_step_exponent = 1` 0.1521 (SE 0.0050). The
+/// control is that plain `1/k` run, asserted to sit outside the band, so the test cannot
+/// pass on a band that would accept the defect. (Plain SAEM at the default 0.6 gives
+/// 0.1603, SE 0.0039: 1.1 SE off, too close to the band to serve as the control.)
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn rtte_saem_px_seed_mean_omega_matches_glmm_mle() {
+    const MLE: f64 = 0.16455;
+    let (mean, se) =
+        rtte_saem_seed_mean_omega(1..=20, true, FitOptions::default().saem_step_exponent);
+    let (plain, plain_se) = rtte_saem_seed_mean_omega(1..=20, false, 1.0);
+    eprintln!("[rtte saem_px] seeds 1-20 omega^2 mean {mean:.5} SE {se:.5}; plain {plain:.5} SE {plain_se:.5}");
+    assert!((mean - MLE).abs() < se, "saem_px mean {mean:.5} ± {se:.5} off the MLE {MLE}");
+    assert!(
+        (plain - MLE).abs() > plain_se,
+        "plain SAEM {plain:.5} ± {plain_se:.5} reached the MLE"
     );
 }
 

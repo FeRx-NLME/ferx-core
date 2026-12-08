@@ -1795,6 +1795,7 @@ pub(crate) fn predict_iov_in<K: AsRef<[f64]>>(
             0,
             &[],
             &mut [],
+            None,
         )
     } else if walk {
         match absorption_walk::absorption_walk_predictions(
@@ -2341,6 +2342,142 @@ pub fn analytical_state_at_times(
         .collect()
 }
 
+/// Whether the ODE `model` serves `subject` in one dense pass from a single parameter
+/// snapshot — no time-varying covariate, reset, compartment on/off row or `TIME` read —
+/// rather than the event-driven walk.
+pub(crate) fn ode_single_pass(model: &CompiledModel, subject: &Subject) -> bool {
+    !(subject.has_tv_covariates() || subject.has_state_events() || model_uses_time_anywhere(model))
+}
+
+/// The ODE twin's states `[central(, periph)]` (amounts), rows of `twin_states` at `times`, in
+/// the closed-form model's `[depot, central(, peripheral)]` layout and convention (#3179):
+/// central and peripheral as concentrations over the closed form's own `V` and `V2` at each
+/// row's governing record (`volumes(i)`), `depot` the bioavailable mass still in the absorption
+/// kernel ([`crate::ode::predictions::input_rate_undelivered`], each dose's kernel read at its
+/// own record, `dose_params(k)`). Floored at `0` like [`analytical_state_at_times`].
+fn twin_states_in_closed_form_layout<'p>(
+    twin_ode: &crate::ode::OdeSpec, subject: &Subject, dose_params: impl Fn(usize) -> &'p [f64],
+    at: &[readouts::Readout], volumes: impl Fn(usize) -> (f64, f64), twin_states: Vec<Vec<f64>>,
+) -> Vec<Vec<f64>> {
+    let depot = crate::ode::predictions::input_rate_undelivered(twin_ode, subject, dose_params, at);
+    let floor = |x: f64| if x < 0.0 { 0.0 } else { x };
+    twin_states
+        .into_iter()
+        .zip(depot)
+        .enumerate()
+        .map(|(i, (row, dep))| {
+            let (v, v2) = volumes(i);
+            match row[..] {
+                [c] => vec![floor(dep), floor(c / v)],
+                [c, per] => vec![floor(dep), floor(c / v), floor(per / v2)],
+                _ => vec![],
+            }
+        })
+        .collect()
+}
+
+/// Each observation as a readout: after the events at its time, as it reads them.
+fn observation_reads(subject: &Subject) -> Vec<readouts::Readout> {
+    subject.obs_times.iter().map(|&t| readouts::Readout::after(t)).collect()
+}
+
+/// The closed form's `V` and `V2` in a record's parameters.
+fn volumes_of(p: &PkParams) -> (f64, f64) {
+    (p.v(), p.v2())
+}
+
+/// A closed-form transit/IG subject its ODE `twin` serves along a changing timeline: the
+/// twin's event-driven walk, with the exact state at each observation and at each of
+/// `readouts` (#3179), and the closed form's per-record parameters for the volumes.
+struct TwinWalk {
+    twin: EventPkParams,
+    primary: EventPkParams,
+    ipred: Vec<f64>,
+    obs_states: Vec<Vec<f64>>,
+    readout_states: Vec<Vec<f64>>,
+}
+
+impl TwinWalk {
+    fn run(
+        primary: &CompiledModel, twin: &CompiledModel, subject: &Subject, theta: &[f64],
+        eta: &[f64], readouts: &[readouts::Readout],
+    ) -> Self {
+        let ode = twin.ode_spec.as_ref().expect("the twin is an ODE model");
+        let mut tw = EventPkParams::with_capacity_for(subject);
+        compute_event_pk_params_into(twin, subject, theta, eta, &mut tw);
+        let mut pr = EventPkParams::with_capacity_for(subject);
+        compute_event_pk_params_into(primary, subject, theta, eta, &mut pr);
+        let mut obs_states = vec![vec![f64::NAN; ode.n_states]; subject.obs_times.len()];
+        let mut readout_states = vec![vec![f64::NAN; ode.n_states]; readouts.len()];
+        let mut readout_out = vec![f64::NAN; readouts.len()];
+        let ipred = crate::ode::predictions::event_driven_walk(
+            ode,
+            subject,
+            theta,
+            eta,
+            &tw.dose,
+            &tw.obs,
+            &tw.pk_only,
+            &tw.reset,
+            &pk_only_run_through(twin, subject),
+            Some(&mut obs_states),
+            0,
+            readouts,
+            &mut readout_out,
+            Some(&mut readout_states),
+        );
+        TwinWalk { twin: tw, primary: pr, ipred, obs_states, readout_states }
+    }
+
+    /// `states` at `times` (rows governed by `volumes(i)`) in the closed form's layout.
+    fn map(
+        &self, ode: &crate::ode::OdeSpec, subject: &Subject, at: &[readouts::Readout],
+        volumes: impl Fn(usize) -> (f64, f64), states: Vec<Vec<f64>>,
+    ) -> Vec<Vec<f64>> {
+        let dose_params = |k: usize| self.twin.dose[k].values.as_slice();
+        twin_states_in_closed_form_layout(ode, subject, dose_params, at, volumes, states)
+    }
+}
+
+/// `(ipred, states)` of a closed-form transit/IG subject its ODE `twin` serves along a changing
+/// timeline: the twin walk's exact state at each observation, under that observation's own
+/// record, in the closed form's layout (#3179).
+fn twin_walk_obs_states(
+    primary: &CompiledModel, twin: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let ode = twin.ode_spec.as_ref().expect("the twin is an ODE model");
+    let mut walk = TwinWalk::run(primary, twin, subject, theta, eta, &[]);
+    let states = std::mem::take(&mut walk.obs_states);
+    let pr = &walk.primary;
+    let at = observation_reads(subject);
+    let mapped = walk.map(ode, subject, &at, |j| volumes_of(&pr.obs[j]), states);
+    (std::mem::take(&mut walk.ipred), mapped)
+}
+
+/// The `[derived]` grid's compartment states of a closed-form transit/IG subject its ODE
+/// `twin` serves, at each of `readouts` (sorted), in the closed form's layout (#3179): the
+/// twin's event-driven walk read at each readout on its side and under its governing record
+/// ([`readouts::governing_records`]). Always the walk, never the one-snapshot dense pass the
+/// per-observation states may take: that pass samples every time after the events there, so
+/// the grid's right end — the left limit — would read past an `SS=1` record's equilibration.
+pub(crate) fn twin_states_on_grid(
+    primary: &CompiledModel, twin: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+    readouts: &[readouts::Readout],
+) -> Vec<Vec<f64>> {
+    let ode = twin.ode_spec.as_ref().expect("the twin is an ODE model");
+    let mut walk = TwinWalk::run(primary, twin, subject, theta, eta, readouts);
+    let recs = readouts::governing_records(subject, readouts).unwrap_or_default();
+    let pr = &walk.primary;
+    let volumes = |i: usize| match recs.get(i) {
+        Some(crate::dosing::FirstRecord::Dose(k)) => volumes_of(&pr.dose[*k]),
+        Some(crate::dosing::FirstRecord::PkOnly(m)) => volumes_of(&pr.pk_only[*m]),
+        Some(crate::dosing::FirstRecord::Obs(j)) => volumes_of(&pr.obs[*j]),
+        None => (f64::NAN, f64::NAN),
+    };
+    let states = std::mem::take(&mut walk.readout_states);
+    walk.map(ode, subject, readouts, volumes, states)
+}
+
 /// Superposition of compartment states at each `subject.obs_times`
 /// ([`analytical_state_at_times`]).
 pub fn predict_all_states(
@@ -2357,10 +2494,10 @@ pub fn compute_predictions_with_states(
     model: &crate::types::CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> (Vec<f64>, Vec<Vec<f64>>) {
     // A transit/IG subject the closed form can't serve routes to its ODE twin, for IPRED as
-    // in `compute_predictions_with_tv` (#486). The twin's states (`[central(, periph)]`
-    // amounts) are not the closed form's `[depot, central(, peripheral)]` concentrations
-    // `[derived]` names them by, so such a subject reports none (#1580,
-    // `W_DERIVED_CMT_TWIN_ANALYTICAL`).
+    // in `compute_predictions_with_tv` (#486). The twin's `[central(, periph)]` amounts are
+    // mapped into the closed form's `[depot, central(, peripheral)]` layout `[derived]` names
+    // them by (#3179).
+    let primary = model;
     let closed_form = model.ode_spec.is_none();
     let model = effective_model_for_eval(model, subject, theta, eta);
     let uses_time = model_uses_time_anywhere(model);
@@ -2368,29 +2505,46 @@ pub fn compute_predictions_with_states(
         // ODE path: TV-covariate and reset subjects use the event-driven pass; its states
         // are approximate where `ode_cmt_states_approximate` (`W_DERIVED_CMT_TV_ODE`, #1855).
         let pk = pk_params_at_time(model, theta, eta, &subject.covariates, 0.0);
-        let (mut ipred, states) =
-            if subject.has_tv_covariates() || subject.has_state_events() || uses_time {
-                let mut scratch = EventPkParams::with_capacity_for(subject);
-                compute_event_pk_params_into(model, subject, theta, eta, &mut scratch);
-                crate::ode::predictions::event_driven_with_states(
+        let single_pass = ode_single_pass(model, subject);
+        let (mut ipred, states) = if closed_form && !single_pass {
+            twin_walk_obs_states(primary, model, subject, theta, eta)
+        } else if !single_pass {
+            let mut scratch = EventPkParams::with_capacity_for(subject);
+            compute_event_pk_params_into(model, subject, theta, eta, &mut scratch);
+            crate::ode::predictions::event_driven_with_states(
+                ode,
+                subject,
+                theta,
+                eta,
+                &scratch.dose,
+                &scratch.obs,
+                &scratch.pk_only,
+                &scratch.reset,
+                &pk_only_run_through(model, subject),
+            )
+        } else {
+            // Single-pass: one ODE integration yields both ipred and states.
+            let (ipred, states) =
+                crate::ode::ode_predictions_with_states(ode, &pk.values, theta, eta, subject);
+            if closed_form {
+                let p = (primary.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
+                let states = twin_states_in_closed_form_layout(
                     ode,
                     subject,
-                    theta,
-                    eta,
-                    &scratch.dose,
-                    &scratch.obs,
-                    &scratch.pk_only,
-                    &scratch.reset,
-                    &pk_only_run_through(model, subject),
-                )
+                    |_| pk.values.as_slice(),
+                    &observation_reads(subject),
+                    |_| volumes_of(&p),
+                    states,
+                );
+                (ipred, states)
             } else {
-                // Single-pass: one ODE integration yields both ipred and states.
-                crate::ode::ode_predictions_with_states(ode, &pk.values, theta, eta, subject)
-            };
+                (ipred, states)
+            }
+        };
         // The sink's tail ([scaling], LTBS, FREM override), as in
         // compute_predictions_with_tv_into_with_schedule (#2259).
         to_observation_scale(model, subject, theta, eta, &mut ipred);
-        (ipred, if closed_form { vec![] } else { states })
+        (ipred, states)
     } else {
         // Analytical path: ipred via compute_predictions_with_tv (handles SS, resets,
         // TV covariates); states via predict_all_states (superposition only — valid
@@ -2691,6 +2845,7 @@ pub(crate) fn compute_predictions_with_tv_recycle_with_schedule(
                 0,
                 &[],
                 &mut [],
+                None,
             )
         } else if let Some(mr) = modified_release::mr_predictions(model, subject, theta, eta) {
             // Closed-form modified-release fast path (#860) for a static multi-route model

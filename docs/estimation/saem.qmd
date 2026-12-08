@@ -17,6 +17,7 @@ SAEM replaces the deterministic inner loop of FOCE with stochastic sampling, fol
 
 - Delyon, Lavielle, Moulines (1999). *Convergence of a stochastic approximation version of the EM algorithm.* Annals of Statistics, 94--128.
 - Kuhn & Lavielle (2004). *Coupling a stochastic approximation version of EM with an MCMC procedure.* ESAIM: Probability and Statistics 8:115--131.
+- Lavielle & Meza (2007). *A parameter expansion version of the SAEM algorithm.* Statistics and Computing 17:121--130.
 
 ## Two-Phase Schedule
 
@@ -344,6 +345,60 @@ $$
 with structurally-zero entries (cross-block off-diagonals, standalone-vs-block off-diagonals, and all off-diagonals in a fully-diagonal Ω) zeroed out — the SA accumulator $(1/N) \sum_i \eta_i \eta_i^T$ is dense by construction, but the model declares which entries are free parameters. Without this projection the chain feeds spurious sampling correlations into the next iteration's MH proposal Cholesky and Ω drifts toward rank-deficiency. Free diagonals are then floored at `1e-6` to keep them away from zero (which would collapse the per-eta proposal scale `δ·chol(Ω)`); this floor does not by itself guarantee positive-definiteness of a full block Ω.
 
 **Burn-in.** This M-step is suppressed for the first `omega_burnin` iterations (default 20, clamped to `n_exploration`): Ω is held at its starting value while the MH chain warms up. The MH proposal scale is $\delta_i \cdot \mathrm{chol}(\Omega)$, so Ω and the sampler are coupled. On sparse data (few observations per subject) a cold-start chain (η = 0, only `n_mh_steps` proposals) produces a tiny $(1/N) \sum_i \eta_i \eta_i^T$; with $\gamma_1 = 1$ the M-step would install that as Ω on iteration 1, shrinking the proposal, which keeps the chain near zero — a self-reinforcing collapse that dumps between-subject variability into the residual error. The SA statistic $S_2$ is still refreshed each burn-in iteration (at the damped rate $\gamma_k^\Omega$, so it is a running average of the warming chain), so the first Ω update after burn-in reflects the warmed-up chain rather than the cold-start spread. Set `omega_burnin = 0` to disable the burn-in; note that the damped Ω step above now also guards this cold-start collapse on its own (it is a strict generalisation — continuous rather than for the first `omega_burnin` iterations only), so disabling the burn-in no longer reproduces the collapse by itself.
+
+#### Parameter expansion (`saem_px`) {#saem-px}
+
+When the data say little about each η (high shrinkage), Ω converges slowly: each
+iteration the draws move only a fraction $1-r$ of the way toward the data's answer,
+where $r$ is the fraction of missing information. On the `rtte_exponential` frailty
+anchor ($r \approx 0.98$, 44 % shrinkage) that leaves ω² still climbing when exploration
+ends, and with the exploration cap of 0.1 on the Ω step it closes only about
+$0.1\,(1-r)$ of the remaining gap per iteration.
+
+`saem_px = true` adds the parameter expansion of PX-SAEM (Lavielle & Meza 2007, after
+Liu, Rubin & Wu 1998). Write $\phi_i = \mu + a\,\eta_i$ with a working scale $a$.
+After each update of $S_2$, for every eligible η, $\log a$ takes one Newton step on the
+data $-\log L$ at the current draws, three population passes, damped by the Ω step
+$\gamma_k^\Omega$. The result is mapped back: $\eta_i \leftarrow a\,\eta_i$ and
+$S_2 \leftarrow A S_2 A$, so the Ω M-step reads $a^2\omega^2$. The slope at $a=1$
+has posterior expectation $N - \sum_i E[\eta_i^2]/\omega^2$, zero exactly where Ω's
+own score is. So the expansion changes the path, not the fixed point. The curvature
+is a stochastic-approximation average over iterations, not each iteration's own: the
+latter grows with the spread of the same draws, and dividing by it biased ω² upward
+(0.179 against an MLE of 0.1646 at the end of 400 exploration iterations, 40 seeds).
+
+Eligible: an η that is mu-referenced, by one θ or by a
+[covariate group](#saem-mstep-covariate-mu-ref), is not FIX, and has no free covariance
+in Ω. Others are left alone and named in a warning; IOV, mixture and FREM models are
+not expanded at all.
+
+`rtte_exponential` (`rtte_exp.ferx`, 400 + 200 iterations, macOS arm64; exact GLMM
+MLE ω² = 0.16455). The exploration rows do not depend on the
+[step exponent](#step-exponent); the 400 + 200 rows give it:
+
+| setup | plain SAEM ω² (SE) | `saem_px` ω² (SE) |
+|---|---|---|
+| end of exploration, 150 iterations, seeds 1–40 | 0.1241 (0.0026) | 0.1676 (0.0032) |
+| end of exploration, 400 iterations, seeds 1–40 | 0.1535 (0.0031) | 0.1616 (0.0025) |
+| 400 + 200, α = 1, seeds 1–20 | 0.1521 (0.0050) | 0.1677 (0.0033) |
+| 400 + 200, α = 1, seeds 21–40 | 0.1518 (0.0039) | 0.1654 (0.0027) |
+| 400 + 200, α = 0.6 (default), seeds 1–20 | 0.1603 (0.0039) | 0.1644 (0.0017) |
+| 400 + 200, α = 0.6 (default), seeds 21–40 | 0.1550 (0.0041) | 0.1647 (0.0020) |
+
+Every `saem_px` 20-seed mean lands within one seed SE of the MLE, and at the default
+α its seed-to-seed spread is about half that at α = 1. Each fit took 0.2 s against
+0.1 s. Other SAEM anchors, three to five seeds each against the same seeds without it (measured at α = 1, before #3433 changed the default):
+
+| anchor | expanded | what moved |
+|---|---|---|
+| `covmuref_additive_saem`, `covmuref_power_saem` | `ETA_CL`, `ETA_V` | nothing beyond seed spread |
+| `covmuref_shared_saem`, `covmuref_anchor_a_saem` | all five | nothing beyond seed spread (SAEMOBJ means −2187.5 → −2189.4 and −2195.2 → −2193.9) |
+| `saem_additive_mu` | `ETA` (additive) | nothing beyond seed spread |
+| `logit_fraction_saem` (ODE) | all three | ω²(logit FR1) 0.166 → 0.178; NONMEM SAEM 0.1828 |
+
+The cost is three population passes per expanded η per iteration: fit time roughly
+doubled on these fast analytic and ODE anchors (0.2 → 0.4 s with five ETAs, 0.3 → 0.6 s
+on the ODE anchor). The option stays off by default until it has been measured more widely.
 
 ### 4. M-Step for Theta and Sigma (Optimization) {#4-m-step-for-theta-and-sigma-optimization}
 
@@ -1882,6 +1937,7 @@ well, which is what a direct `fit()` caller bypassing `ferx check` sees.
   adapt_interval = 50      # Step-size adaptation frequency (interval rule)
   scale_adaptation = interval  # or robbins_monro
   omega_burnin  = 20       # Iterations to hold Ω fixed while the chain warms up
+  saem_px       = false    # Parameter expansion of η's scale (see above)
   seed          = 12345    # RNG seed for reproducibility
   covariance    = true     # Compute standard errors
 

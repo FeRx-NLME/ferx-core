@@ -434,11 +434,12 @@ As for the CTMM, IOV (κ) is not supported.
 ## Current limitations
 
 - DTMM: drug-driven (state-dependent) transition probabilities (after
-  [#2510](https://github.com/FeRx-NLME/ferx-core/issues/2510)), simulation / prediction,
-  and an `init` / stationary distribution for the first record — planned.
+  [#2510](https://github.com/FeRx-NLME/ferx-core/issues/2510)) and an `init` / stationary
+  distribution for the first record — planned. DTMM simulation and prediction are in
+  [DTMM](../estimation/dtmm.qmd#simulation-and-prediction).
 - The matrix (`q12 = …`) spelling and an `init` occupancy vector — planned.
-- Simulation / prediction of a CTMM endpoint — planned (`simulate()` refuses both
-  families with `E_CTMM_UNSUPPORTED`).
+- Simulation / prediction of a CTMM endpoint — planned (`simulate()` refuses it with
+  `E_CTMM_UNSUPPORTED`).
 - A drug/PD-driven intensity requires an ODE model and a state referenced **directly** in the
   transition; analytic (closed-form) PK as a driver is planned.
 - Estimators: `focei` (default), `saem`, and `imp`. Gauss–Newton (`gn`/`gn_hybrid`) is

@@ -275,6 +275,10 @@ uncovered compartment that a clause deletes, with a non-zero exit code.
   columns referenced by a condition are read even when a `[covariates]` block
   does not declare them, so filtering on an undeclared covariate works as
   expected.)
+- A filter that removes every subject (e.g. `ignore = TIME >= 0`) is refused
+  with `E_NO_SCORED_OBSERVATIONS` alone, naming `[data_selection]`, before any
+  other data check: a covariate no subject is left to carry is a symptom, not a
+  second error ([#3190](https://github.com/FeRx-NLME/ferx-core/issues/3190)).
 - A non-numeric value against a **standard** numeric column (the columns in the
   table above, e.g. `DV == 0.O01` with a letter O, or `EVID == abc`) is rejected
   at parse time. Such a comparison could never match, so it is treated as a typo

@@ -448,9 +448,9 @@ fn walk_2cpt_matches_quadrature_and_twin() {
 /// / `convolve_2cpt` / `convolve_2cpt_peripheral` and the `*_depot` amounts, evaluated once
 /// from each arrival with no windows and no carried state. This pins the walk's **states**
 /// — the kernel `depot`, and the 2-cpt peripheral that the IPRED references only see
-/// through `k21` — which no other reference here can: a closed-form subject the twin serves
-/// gets no states at all (warned `W_DERIVED_CMT_TWIN_ANALYTICAL`, #1580), so the twin is not
-/// an oracle for them.
+/// through `k21` — which no other reference here can: the twin's states are an independent
+/// integration (#3179) but only to its solver tolerance, so the static closed form is the
+/// tighter oracle for them.
 #[test]
 fn walk_reduces_to_the_static_superposition_including_states() {
     let static_subject = |doses: &[(f64, u32, f64)], obs: &[(f64, u32, f64)]| {
@@ -1850,4 +1850,267 @@ fn covariate_model_on_both_routes_matches_nonmem() {
     assert!(worst[0] < 1e-10, "walk vs NONMEM {:.3e}", worst[0]);
     assert!(worst[1] < 5e-9, "walk (flip-flop) vs NONMEM {:.3e}", worst[1]);
     assert!(worst[2] < 5e-9, "twin vs NONMEM {:.3e}", worst[2]);
+}
+
+/// A non-IOV 2-cpt closed-form model with `WT` on `CL`, `V1`, `V2` and the kernel's time
+/// scale (`MTT` / `MAT`), plus `F` and a lag: every record carries its own volumes and every
+/// dose its own kernel, so a twin-state mapping that read either from one snapshot is off.
+fn model_2cpt_tv(kernel: &str) -> CompiledModel {
+    let (thetas, params, pk) = match kernel {
+        "transit" => (
+            "  theta TVA(3.0, 0.0, 30.0)\n  theta TVB(2.5, 0.05, 24.0)",
+            "  NTR = TVA\n  MTT = TVB * (WT/70)^4",
+            "pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT, f=FB, lagtime=LAG)",
+        ),
+        "ig" => (
+            "  theta TVA(2.5, 0.05, 24.0)\n  theta TVB(0.5, 0.01, 5.0)",
+            "  MAT = TVA * (WT/70)^4\n  CV2 = TVB",
+            "pk two_cpt_ig(cl=CL, v1=V1, q=Q, v2=V2, mat=MAT, cv2=CV2, f=FB, lagtime=LAG)",
+        ),
+        other => panic!("unknown kernel {other}"),
+    };
+    parse_model_string(&format!(
+        r#"
+[parameters]
+  theta TVCL(4.0, 0.1, 100.0)
+  theta TVV1(30.0, 1.0, 500.0)
+  theta TVQ(3.0, 0.1, 100.0)
+  theta TVV2(60.0, 1.0, 1000.0)
+{thetas}
+  theta TVF(0.8, 0.01, 1.0)
+  theta TVLAG(0.7, 0.0, 5.0)
+  omega ETA_V ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL  = TVCL * (WT/70)^0.75
+  V1  = TVV1 * (WT/70)^3 * exp(ETA_V)
+  Q   = TVQ
+  V2  = TVV2 * (WT/70)^3
+{params}
+  FB  = TVF
+  LAG = TVLAG
+[structural_model]
+  {pk}
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+  ode_reltol = 1e-12
+  ode_abstol = 1e-14
+"#
+    ))
+    .expect("the 2-cpt TV fixture model parses")
+}
+
+/// #3179: the ODE twin's states of a subject whose parameters change along its timeline,
+/// mapped into the closed form's `[depot, central, peripheral]` layout, equal the absorption
+/// walk's own states — an independent engine (the windowed tilting terms, `undelivered`) on a
+/// subject both serve — per observation (`twin_walk_obs_states`) and on the `[derived]` grid
+/// (`twin_states_on_grid`, readouts at the observation times). `WT` moves `V1`, `V2` and the
+/// kernel's time scale at every record, and doses 2–4 are given while earlier ones still
+/// absorb, so reading the volumes or a dose's kernel from any one snapshot is off by > 1 %
+/// (the straddle is asserted). Realised worst relative gap 1.1e-9 (transit) / 2.4e-12 (IG) on
+/// macOS arm64, the twin's `ode_reltol = 1e-12` integration; bound 2e-8.
+#[test]
+fn twin_states_along_a_changing_timeline_match_the_walk() {
+    use crate::pk::readouts::Readout;
+    use crate::pk::{
+        compute_event_pk_params_into, twin_states_on_grid, twin_walk_obs_states, EventPkParams,
+    };
+    let subject = subject_from(&DOSES_2, &OBS_2);
+    let eta = [0.1];
+    for kernel in ["transit", "ig"] {
+        let model = model_2cpt_tv(kernel);
+        let theta = model.default_params.theta.clone();
+        let mut ev = EventPkParams::default();
+        compute_event_pk_params_into(&model, &subject, &theta, &eta, &mut ev);
+        let mut want = Vec::new();
+        absorption_walk_predictions(
+            model.pk_model,
+            &subject,
+            &ev.dose,
+            &ev.obs,
+            &ev.pk_only,
+            Some(&mut want),
+        )
+        .expect("the fixture sits inside the tilting domain");
+        let (_, per_obs) = twin_walk_obs_states(&model, twin(&model), &subject, &theta, &eta);
+        let readouts: Vec<_> = subject.obs_times.iter().map(|&t| Readout::after(t)).collect();
+        let grid = twin_states_on_grid(&model, twin(&model), &subject, &theta, &eta, &readouts);
+        let mut worst = 0.0_f64;
+        for (name, got) in [("per-obs", &per_obs), ("grid", &grid)] {
+            assert_eq!(got.len(), want.len(), "{kernel} {name}");
+            for (j, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g.len(), 3, "{kernel} {name}: the closed form's layout");
+                for i in 0..3 {
+                    assert!(g[i].is_finite() && w[i] > 0.0, "{kernel} {name} {j}/{i}: {g:?}");
+                    let rel = (g[i] - w[i]).abs() / w[i];
+                    assert!(rel.is_finite(), "non-finite gap {rel}");
+                    worst = worst.max(rel);
+                    assert!(
+                        rel < 2e-8,
+                        "{kernel} {name} obs {j} state {i}: twin {} vs walk {} (rel {rel:e})",
+                        g[i],
+                        w[i]
+                    );
+                }
+            }
+        }
+        // The straddle: one snapshot's volumes, or dose 1's kernel for every dose, is off.
+        let v0 = (ev.obs[0].v(), ev.obs[0].v2());
+        let last = OBS_2.len() - 1;
+        assert!((ev.obs[last].v() / v0.0 - 1.0).abs() > 0.01);
+        assert!((ev.obs[last].v2() / v0.1 - 1.0).abs() > 0.01);
+        let one_kernel = crate::ode::predictions::input_rate_undelivered(
+            twin(&model).ode_spec.as_ref().unwrap(),
+            &subject,
+            |_| ev.dose[0].values.as_slice(),
+            &readouts,
+        );
+        let off: Vec<f64> =
+            one_kernel.iter().zip(&want).map(|(a, w)| (a - w[0]).abs() / w[0]).collect();
+        assert!(off.iter().all(|e| e.is_finite()));
+        assert!(off.iter().fold(0.0, |m: f64, &e| m.max(e)) > 0.01, "{kernel}: dose 1's kernel");
+        eprintln!("#3179 {kernel}: twin vs walk worst {worst:e}");
+    }
+}
+
+/// #3179 review: an infusion that delivers nothing — `AMT = 0`, `F = 0` on a rate-defined
+/// infusion (window `F·duration = 0`), or a duration-defined one whose window resolved to `0`
+/// — leaves nothing in the kernel, as the twin's forcing delivers nothing for it
+/// (`rate_infused_from`), rather than the `0/0 = NaN` of its window average. Each is
+/// added to a bolus subject and must leave that subject's depot unchanged.
+#[test]
+fn an_infusion_that_delivers_nothing_leaves_no_depot() {
+    let model = model_2cpt_tv("transit");
+    let ode = twin(&model).ode_spec.as_ref().unwrap();
+    let theta = model.default_params.theta.clone();
+    let pk = (twin(&model).pk_param_fn)(&theta, &[0.0], &wt(70.0), 0.0);
+    let mut no_f = pk.values.clone();
+    no_f[crate::types::PK_IDX_F] = 0.0;
+    let times = [1.0, 2.0, 5.0].map(crate::pk::readouts::Readout::after);
+    let bolus = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
+    let depot = |extra: DoseEvent, params: &[f64]| {
+        let mut s = subject_from(&[(0.0, 1, 70.0)], &[(5.0, 1, 70.0)]);
+        s.dose_covariates.clear();
+        s.obs_covariates.clear();
+        s.doses = vec![bolus.clone(), extra];
+        crate::ode::predictions::input_rate_undelivered(ode, &s, |_| params, &times)
+    };
+    let alone = {
+        let mut s = subject_from(&[(0.0, 1, 70.0)], &[(5.0, 1, 70.0)]);
+        s.dose_covariates.clear();
+        s.obs_covariates.clear();
+        crate::ode::predictions::input_rate_undelivered(ode, &s, |_| &pk.values, &times)
+    };
+    assert!(alone.iter().all(|&x| x.is_finite() && x > 0.0), "{alone:?}");
+    let zero_amt = DoseEvent::new(0.5, 0.0, 1, 10.0, false, 0.0);
+    let infusion = DoseEvent::new(0.5, 100.0, 1, 10.0, false, 0.0);
+    let mut zero_window = infusion.clone();
+    zero_window.infusion_def = crate::types::InfusionDef::DurationDefined;
+    zero_window.duration = 0.0;
+    assert!(zero_amt.is_infusion() && zero_window.is_infusion());
+    // `F = 0` scales the bolus too, so its baseline is the empty depot.
+    for (name, extra, params, want) in [
+        ("AMT = 0", zero_amt, &pk.values, alone.clone()),
+        ("zero window", zero_window, &pk.values, alone.clone()),
+        ("F = 0", infusion, &no_f, vec![0.0; 3]),
+    ] {
+        assert_eq!(depot(extra, params), want, "{name}");
+    }
+}
+
+/// #3179 review 2: a readout at a dose record, a dose's arrival or a reset reads the depot on
+/// its own side — the `[derived]` grid's right end is the left limit (`Before`), an observation
+/// the right (`After`). Against the same subject's depot one step away from each boundary:
+///
+/// * a bolus recorded at `t = 4` (no lag): `After` adds its full bioavailable mass, `Before`
+///   does not;
+/// * the same dose under a 0.7 h lag: its record at 4 changes nothing on either side, its
+///   arrival at 4.7 adds the mass on the `After` side only;
+/// * an EVID=3/4 reset at `t = 6`: `Before` keeps the depot, `After` empties it.
+///
+/// Reading every point `After` (the bug) gives the dose to the `Before` reads and empties the
+/// depot before the reset.
+#[test]
+fn the_depot_at_a_boundary_is_read_on_the_readouts_side() {
+    use crate::pk::readouts::Readout;
+    let model = model_2cpt_tv("transit");
+    let ode = twin(&model).ode_spec.as_ref().unwrap();
+    let theta = model.default_params.theta.clone();
+    let pk = (twin(&model).pk_param_fn)(&theta, &[0.0], &wt(70.0), 0.0);
+    let f = pk.values[crate::types::PK_IDX_F];
+    let mass = f * 100.0;
+    let depot = |lag: f64, resets: &[f64], at: Readout| {
+        let mut params = pk.values.clone();
+        params[crate::types::PK_IDX_LAGTIME] = lag;
+        let mut s = subject_from(&[(0.0, 1, 70.0), (4.0, 1, 70.0)], &[(9.0, 1, 70.0)]);
+        s.dose_covariates.clear();
+        s.obs_covariates.clear();
+        s.reset_times = resets.to_vec();
+        crate::ode::predictions::input_rate_undelivered(ode, &s, |_| &params, &[at])[0]
+    };
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs().max(1.0);
+    // The dose record at 4, unlagged: the arrival is the record.
+    let (before, after) =
+        (depot(0.0, &[], Readout::before(4.0)), depot(0.0, &[], Readout::after(4.0)));
+    assert!(before.is_finite() && before > 1.0, "dose 1 is still absorbing: {before}");
+    assert!(close(after - before, mass), "after {after} - before {before} vs {mass}");
+    // Lagged: nothing at the record, the mass at the arrival.
+    let (rb, ra) = (depot(0.7, &[], Readout::before(4.0)), depot(0.7, &[], Readout::after(4.0)));
+    assert!(close(rb, ra), "a lagged dose's record moves nothing: {rb} vs {ra}");
+    let (ab, aa) = (depot(0.7, &[], Readout::before(4.7)), depot(0.7, &[], Readout::after(4.7)));
+    assert!(close(aa - ab, mass), "arrival: after {aa} - before {ab} vs {mass}");
+    // The reset at 6.
+    let kept = depot(0.0, &[6.0], Readout::before(6.0));
+    assert!(close(kept, depot(0.0, &[], Readout::after(6.0))) && kept > 1.0, "{kept}");
+    assert_eq!(depot(0.0, &[6.0], Readout::after(6.0)), 0.0);
+}
+
+/// #3179 review 3: an `SS=1` record at the `[derived]` grid's right end. The grid reads its
+/// right end as the left limit, so up to and including that point the subject must read
+/// exactly as it does without the record — central, peripheral and depot — while the `After`
+/// read there is past the equilibration (asserted different, so the pair straddles it). The
+/// subject has one parameter set, so its per-observation states take the dense pass; the
+/// grid must not, since that pass samples every time after the events there.
+#[test]
+fn an_ss_record_at_the_grids_right_end_is_read_before_it() {
+    use crate::pk::readouts::Readout;
+    use crate::pk::twin_states_on_grid;
+    let model = model_2cpt_tv("transit");
+    let mut theta = model.default_params.theta.clone();
+    theta[7] = 0.0; // TVLAG: an SS record, not its lagged arrival, is the boundary here.
+    let eta = [0.0];
+    let one = |doses: &[DoseEvent]| {
+        let mut s = subject_from(&[(0.0, 1, 70.0)], &[(9.0, 1, 70.0)]);
+        s.dose_covariates.clear();
+        s.obs_covariates.clear();
+        s.doses = doses.to_vec();
+        s
+    };
+    let bolus = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
+    let ss = DoseEvent::new(8.0, 100.0, 1, 0.0, true, 12.0);
+    let (plain, with_ss) = (one(&[bolus.clone()]), one(&[bolus, ss]));
+    assert!(crate::pk::ode_single_pass(twin(&model), &with_ss));
+    let mut readouts: Vec<Readout> = (0..80).map(|k| Readout::after(k as f64 * 0.1)).collect();
+    readouts.push(Readout::before(8.0));
+    let grid = |s: &Subject, rs: &[Readout]| {
+        twin_states_on_grid(&model, twin(&model), s, &theta, &eta, rs)
+    };
+    let (want, got) = (grid(&plain, &readouts), grid(&with_ss, &readouts));
+    for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+        for i in 0..3 {
+            assert!(g[i].is_finite() && w[i].is_finite(), "{k}/{i}: {g:?} vs {w:?}");
+            assert!(
+                (g[i] - w[i]).abs() <= 1e-12 * w[i].abs(),
+                "readout {k} state {i}: with the SS record {} vs without {}",
+                g[i],
+                w[i]
+            );
+        }
+    }
+    let past = &grid(&with_ss, &[Readout::after(8.0)])[0];
+    let left = &got[readouts.len() - 1];
+    for i in 0..3 {
+        assert!((past[i] / left[i] - 1.0).abs() > 0.05, "state {i}: {past:?} vs {left:?}");
+    }
 }
