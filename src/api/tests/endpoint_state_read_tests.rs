@@ -88,8 +88,35 @@ fn predictor_reading_a_pk_state_is_refused_at_parse() {
             assert!(e.contains(&format!("{block}: {key} reads {state}, a PK state")), "{e}");
             assert!(!e.contains(other_block) && !e.contains(other_state), "{e}");
             assert!(e.contains("not from PK states"), "{e}");
-            assert!(e.contains("exposure summary from `[individual_parameters]`"), "{e}");
+            assert!(e.contains("exposure summary computed from parameters"), "{e}");
             assert!(!e.contains("covariate(s) not found"), "{e}");
+        }
+    }
+}
+
+/// The same read through an `[individual_parameters]` value (`CP = central / V`, read as
+/// `log_lambda = CP` / `logit = CP`), on both engines: the predictor itself names no state,
+/// so the refusal names the value and the state it reads (review round 1).
+#[test]
+fn predictor_reading_a_pk_state_through_an_individual_parameter_is_refused() {
+    for head in [ODE_HEAD, ANALYTIC_HEAD] {
+        let head = head.replace("  KA = TVKA\n", "  KA = TVKA\n  CP = central / V\n");
+        assert!(head.contains("CP = central / V"), "{head}");
+        for (tail, block, other_block) in [
+            (COUNT_MEAN, "[count_model]", "[binary_model]"),
+            (BINARY, "[binary_model]", "[count_model]"),
+        ] {
+            let tail = tail.replace("central / V", "CP");
+            let e = parse_err(&format!("{head}{tail}"));
+            assert!(e.contains(ENDPOINT_READS_STATE), "{e}");
+            assert!(
+                e.contains(&format!(
+                    "{block}: the predictor reads the `[individual_parameters]` value `CP`, \
+                     which reads `central`, a PK state"
+                )),
+                "{e}"
+            );
+            assert!(!e.contains(other_block), "{e}");
         }
     }
 }
@@ -112,9 +139,12 @@ fn predictor_reading_an_exposure_summary_parses() {
     }
 }
 
+/// The ODE model with `CP = central / V` added to `[individual_parameters]`: inert unless
+/// the tail reads `CP`.
 fn model_file(tail: &str) -> tempfile::NamedTempFile {
     let f = tempfile::Builder::new().suffix(".ferx").tempfile().unwrap();
-    std::fs::write(f.path(), format!("{ODE_HEAD}{tail}")).unwrap();
+    let head = ODE_HEAD.replace("  KA = TVKA\n", "  KA = TVKA\n  CP = central / V\n");
+    std::fs::write(f.path(), format!("{head}{tail}")).unwrap();
     f
 }
 
@@ -122,8 +152,14 @@ fn model_file(tail: &str) -> tempfile::NamedTempFile {
 /// the message, and no `E_PARSE` fallback.
 #[test]
 fn ferx_check_reports_the_state_read() {
-    for (tail, block) in [(COUNT_MEAN, "[count_model]"), (BINARY, "[binary_model]")] {
-        let f = model_file(tail);
+    let indirect = |t: &str| t.replace("central / V", "CP");
+    for (tail, block) in [
+        (COUNT_MEAN.to_string(), "[count_model]"),
+        (BINARY.to_string(), "[binary_model]"),
+        (indirect(COUNT_MEAN), "[count_model]"),
+        (indirect(BINARY), "[binary_model]"),
+    ] {
+        let f = model_file(&tail);
         let report = validate_model_file(f.path().to_str().unwrap(), None);
         assert!(!report.valid);
         let codes: Vec<&str> = report.diagnostics.iter().map(|d| d.code.as_str()).collect();
@@ -137,8 +173,14 @@ fn ferx_check_reports_the_state_read() {
 /// `predict()` takes a `CompiledModel`, which this model cannot become.
 #[test]
 fn fit_and_simulate_report_the_state_read() {
-    for (tail, block) in [(COUNT_MEAN, "[count_model]"), (BINARY, "[binary_model]")] {
-        let f = model_file(tail);
+    let indirect = |t: &str| t.replace("central / V", "CP");
+    for (tail, block) in [
+        (COUNT_MEAN.to_string(), "[count_model]"),
+        (BINARY.to_string(), "[binary_model]"),
+        (indirect(COUNT_MEAN), "[count_model]"),
+        (indirect(BINARY), "[binary_model]"),
+    ] {
+        let f = model_file(&tail);
         let path = f.path().to_str().unwrap();
         let fit = run_model_with_data(path, Some("data/warfarin.csv")).unwrap_err();
         let sim = run_model_simulate(path).unwrap_err();

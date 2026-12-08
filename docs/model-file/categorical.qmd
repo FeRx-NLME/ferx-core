@@ -32,9 +32,10 @@ where the **linear predictor** `logit` (the log-odds) is any expression over
 population parameters `θ`, random effects `η`, data covariates, values from
 `[individual_parameters]`, and the per-record `TIME` builtin. It does **not** read PK
 states: a predictor that names an ODE state or a closed-form compartment
-(`logit = … central / V`) is refused when the model is parsed, with
-`E_ENDPOINT_READS_STATE`. Put an exposure summary in `[individual_parameters]` instead
-(`AUC = DOSE / CL`) and read that. The data term is the negative Bernoulli log-likelihood
+(`logit = … central / V`), directly or through an `[individual_parameters]` value it
+reads, is refused when the model is parsed, with
+`E_ENDPOINT_READS_STATE`. Compute an exposure summary from parameters and
+covariates in `[individual_parameters]` instead (`AUC = DOSE / CL`) and read that. The data term is the negative Bernoulli log-likelihood
 
 $$
 -\log L = -\sum_j \big[\, y_j \log p_j + (1 - y_j)\log(1 - p_j) \,\big].

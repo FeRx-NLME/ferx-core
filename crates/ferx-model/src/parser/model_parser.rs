@@ -10043,7 +10043,7 @@ pub fn parse_binary_model_block(
                     ));
                 }
                 let e = parse_scalar_expression(value, ctx)?;
-                refuse_state_read("binary_model", key, &e, state_names)?;
+                refuse_key_state_read("binary_model", key, &e, state_names)?;
                 predictor = Some((this, e));
             }
             "link" => {
@@ -10115,6 +10115,7 @@ pub fn parse_binary_model_block(
         kappa_names,
         "binary_model",
     )?;
+    refuse_indiv_state_read("binary_model", &needed_indiv_stmts, state_names)?;
 
     // The same predictor in dual-evaluable form, for the analytic inner gradient (#2024).
     let lp_program = Some(build_endpoint_expr_program(
@@ -10156,22 +10157,50 @@ pub const ENDPOINT_READS_STATE: &str = "E_ENDPOINT_READS_STATE: ";
 /// The predictor is evaluated from θ, η, covariates, `[individual_parameters]` and `TIME`
 /// only, so a state name parses as a covariate, and the fit then refused it as a column
 /// missing from the data while `ferx check` passed. `state_names` is the model's ODE states,
-/// or its closed-form compartments. The first state in `state_names` order is named.
+/// or its closed-form compartments. `reader` names what reads the covariates `covs` (a key,
+/// or an `[individual_parameters]` value). The first state in `state_names` order is named.
 #[cfg(feature = "survival")]
 fn refuse_state_read(
+    block: &str, reader: &str, covs: &std::collections::HashSet<String>, state_names: &[String],
+) -> Result<(), String> {
+    match state_names.iter().find(|s| covs.contains(*s)) {
+        None => Ok(()),
+        Some(state) => Err(format!(
+            "{ENDPOINT_READS_STATE}[{block}]: {reader} reads `{state}`, a PK state. Count and \
+             binary predictors are evaluated from θ, η, covariates, `[individual_parameters]` \
+             values and `TIME` only, not from PK states. Use an exposure summary computed from \
+             parameters and covariates in `[individual_parameters]` instead \
+             (e.g. `AUC = DOSE / CL`)."
+        )),
+    }
+}
+
+/// [`refuse_state_read`] on one key's expression, read directly.
+#[cfg(feature = "survival")]
+fn refuse_key_state_read(
     block: &str, key: &str, expr: &Expression, state_names: &[String],
 ) -> Result<(), String> {
     let mut covs = std::collections::HashSet::new();
     collect_covariates(expr, &mut covs);
-    match state_names.iter().find(|s| covs.contains(*s)) {
-        None => Ok(()),
-        Some(state) => Err(format!(
-            "{ENDPOINT_READS_STATE}[{block}]: `{key}` reads `{state}`, a PK state. Count and \
-             binary predictors are evaluated from θ, η, covariates, `[individual_parameters]` \
-             values and `TIME` only, not from PK states. Use an exposure summary from \
-             `[individual_parameters]` instead (e.g. `AUC = DOSE / CL`)."
-        )),
+    refuse_state_read(block, &format!("`{key}`"), &covs, state_names)
+}
+
+/// [`refuse_state_read`] on each `[individual_parameters]` statement the predictor reaches
+/// (`needed` from [`restrict_and_validate_indiv_stmts`]), naming the value that reads the state.
+#[cfg(feature = "survival")]
+fn refuse_indiv_state_read(
+    block: &str, needed: &[Statement], state_names: &[String],
+) -> Result<(), String> {
+    for stmt in needed {
+        let stmt = std::slice::from_ref(stmt);
+        let mut covs = std::collections::HashSet::new();
+        collect_covariates_in_stmts(stmt, &mut covs);
+        let names = assigned_vars_in_order(stmt).join("`, `");
+        let reader =
+            format!("the predictor reads the `[individual_parameters]` value `{names}`, which");
+        refuse_state_read(block, &reader, &covs, state_names)?;
     }
+    Ok(())
 }
 
 /// Parse one `[count_model]` block — a Poisson / negative-binomial count endpoint (#2877).
@@ -10269,7 +10298,7 @@ pub fn parse_count_model_block(
                     ));
                 }
                 let e = parse_scalar_expression(value, ctx)?;
-                refuse_state_read("count_model", key, &e, state_names)?;
+                refuse_key_state_read("count_model", key, &e, state_names)?;
                 mean = Some((this, e));
             }
             "r" => {
@@ -10277,7 +10306,7 @@ pub fn parse_count_model_block(
                     return Err("[count_model]: `r` is given twice".to_string());
                 }
                 let e = parse_scalar_expression(value, ctx)?;
-                refuse_state_read("count_model", key, &e, state_names)?;
+                refuse_key_state_read("count_model", key, &e, state_names)?;
                 size = Some(e);
             }
             other => {
@@ -10346,6 +10375,7 @@ pub fn parse_count_model_block(
         kappa_names,
         "count_model",
     )?;
+    refuse_indiv_state_read("count_model", &needed_indiv_stmts, state_names)?;
     // Total (#3004): every parsed count predictor compiles, so the endpoint is served exactly.
     let param_program = Some(build_endpoint_expr_program(
         &exprs,
