@@ -72,8 +72,9 @@
 //! contribution is not small. The contribution is only known after `nll(η_j)` is evaluated,
 //! which is the entire cost. Dimensionality is therefore bounded by [`MAX_AGQ_GRID`]
 //! instead, and a sparse (Smolyak) rule is the real answer for `d = 5..8` (issue #251).
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
-use crate::cold_sort::ColdSort;
 use crate::sens::ode_provider::adjoint::ModeOut;
 use crate::stats::stacked_layout::{kappa_range, stacked_width};
 use nalgebra::{DMatrix, DVector};
@@ -89,23 +90,10 @@ use crate::stats::likelihood::{
 use crate::stats::util::log_sum_exp as logsumexp;
 use crate::types::{CompiledModel, HessianAnchor, ModelParameters, Population, Subject};
 
-/// Upper bound on `n_agq`. Beyond ~20 nodes the Golub–Welsch eigenproblem starts to lose
-/// the extreme nodes to round-off, and the marginal accuracy gain is nil for any realistic
-/// NLME integrand.
-pub const MAX_AGQ_NODES: usize = 21;
-
-static GAUSS_HERMITE_RULES: [OnceLock<(Vec<f64>, Vec<f64>, Vec<f64>)>; MAX_AGQ_NODES] =
-    [const { OnceLock::new() }; MAX_AGQ_NODES];
-
-pub(crate) fn cached_gauss_hermite(n: usize) -> (&'static [f64], &'static [f64], &'static [f64]) {
-    assert!((1..=MAX_AGQ_NODES).contains(&n));
-    let (nodes, weights, log_weights) = GAUSS_HERMITE_RULES[n - 1].get_or_init(|| {
-        let (nodes, weights) = gauss_hermite(n);
-        let log_weights = weights.iter().map(|w| w.ln()).collect();
-        (nodes, weights, log_weights)
-    });
-    (nodes, weights, log_weights)
-}
+pub use crate::estimation::gauss_hermite::{
+    analytic_score_supported, analytic_score_supported_model, MAX_AGQ_NODES,
+};
+pub(crate) use crate::estimation::gauss_hermite::{cached_gauss_hermite, gauss_hermite};
 
 fn cached_log_weights_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -143,36 +131,6 @@ pub(crate) type TerminalLaplaceWork = (Option<DMatrix<f64>>, f64);
 /// overflowing — callers compare against [`MAX_AGQ_GRID`] and reject long before that.
 pub fn grid_size(n_nodes: usize, n_eta: usize) -> usize {
     n_nodes.saturating_pow(n_eta as u32)
-}
-
-/// Gauss–Hermite nodes and weights for the *physicists'* weight `e^{−x²}` (so the weights
-/// sum to `√π`), via Golub–Welsch: the nodes are the eigenvalues of the symmetric
-/// tridiagonal Jacobi matrix with zero diagonal and off-diagonal `β_k = √(k/2)`, and the
-/// weights are `√π · v_{0,k}²` from the first component of each unit eigenvector.
-///
-/// Computing them beats a hard-coded table: it is exact at every `n` (no transcription
-/// risk), and `n = 1` falls out as the 1×1 zero matrix → node `0`, weight `√π`, which is
-/// precisely what makes AGQ collapse to Laplace.
-pub(crate) fn gauss_hermite(n: usize) -> (Vec<f64>, Vec<f64>) {
-    debug_assert!(n >= 1, "gauss_hermite needs at least one node");
-    let mut j = DMatrix::<f64>::zeros(n, n);
-    for k in 1..n {
-        let beta = (k as f64 / 2.0).sqrt();
-        j[(k - 1, k)] = beta;
-        j[(k, k - 1)] = beta;
-    }
-    let eig = j.symmetric_eigen();
-    let sqrt_pi = PI.sqrt();
-    let mut pairs: Vec<(f64, f64)> = (0..n)
-        .map(|k| {
-            let v0 = eig.eigenvectors[(0, k)];
-            (eig.eigenvalues[k], sqrt_pi * v0 * v0)
-        })
-        .collect();
-    // Ascending node order: the grid is then deterministic and reproducible run to run,
-    // independent of whatever order the eigensolver happened to converge in.
-    pairs.cold_sort_by(&|a, b| a.0.partial_cmp(&b.0).expect("GH nodes are finite"));
-    pairs.into_iter().unzip()
 }
 
 /// The per-subject **integration variable** and its prior.
@@ -1048,21 +1006,6 @@ fn stack_mode(eta_hat: &[f64], kappas: &[nalgebra::DVector<f64>]) -> Vec<f64> {
 // rebuild and no inner re-solve. A subject outside the adjoint's scope takes the
 // reconverged per-subject finite difference (`SubjectScoreContext::finite_difference_score`).
 
-/// Alias kept for `build_info::gradient_method_outer`, which reports scope by model.
-/// Identical to [`analytic_score_supported`] — the predicate is purely model-level.
-pub fn analytic_score_supported_model(model: &CompiledModel) -> bool {
-    analytic_score_supported(model)
-}
-
-/// Whether the AGQ/Laplace analytic score applies to `model`: **the same predicate
-/// FOCE/FOCEI gate on** ([`analytic_outer_gradient_available`](crate::sens::provider::analytic_outer_gradient_available)),
-/// with no separate copy, so widening the adjoint's scope extends FOCE, FOCEI, AGQ and Laplace
-/// together (#251). Model-level only: a subject the adjoint declines at run time takes the
-/// per-subject finite-difference score.
-pub fn analytic_score_supported(model: &CompiledModel) -> bool {
-    crate::sens::provider::analytic_outer_gradient_available(model)
-}
-
 /// Whether AGQ/Laplace supplies its own outer gradient for `model` — always: each
 /// subject's score is the adjoint's exact `dFᵢ/dx` where it serves the subject (every block,
 /// `block_sigma`'s ρ included) and the per-subject finite-difference score
@@ -1369,7 +1312,8 @@ impl<'a> SubjectScoreContext<'a> {
     /// one-sided difference against the centre (both failing leaves that coordinate 0).
     /// Without it, a probe that fails at a coordinate's first step declines the score, as
     /// before #2678; one that fails only at a floor the gate grew to keeps what the smaller
-    /// floors resolved, the gate's own policy.
+    /// floors resolved, the gate's own policy. A coordinate the helper zeroed for a
+    /// non-finite difference declines it too, as before #2992 (#3097); `salvage` keeps the 0.
     ///
     /// Cancel (#2776, #3136): the wrapper skips every probe once `options.cancel` is set, so
     /// the centre solve — which it does not see — is polled here, and a non-`salvage` score
@@ -1404,8 +1348,12 @@ impl<'a> SubjectScoreContext<'a> {
             },
             tight,
         );
-        (salvage || !(missing.get() || crate::cancel::is_cancelled(&self.options.cancel)))
-            .then_some(g)
+        // Lazy: the salvage reads no decline, so it polls no cancel here (#3137 review r1).
+        let keep = salvage
+            || !(missing.get()
+                || !g.nonfinite.is_empty()
+                || crate::cancel::is_cancelled(&self.options.cancel));
+        keep.then_some(g.grad)
     }
 }
 
@@ -2523,5 +2471,171 @@ mod tests {
         let salvaged = salvaged.expect("the salvage keeps its centre");
         assert_eq!(salvaged.len(), live.len());
         assert!(salvaged.iter().all(|v| *v == 0.0), "skipped probes left {salvaged:?}");
+    }
+
+    /// #3098: one subject of `data/two_cpt_oral_cov.csv` on a one-compartment model whose only
+    /// free coordinate is a covariate exponent `BETA` (packed coordinate [`WALLED_BETA`]),
+    /// declared at 1e-4 so it is identity-packed with floor 1e-4 and the #2406 gate grows its
+    /// step, and whose objective is missing above `BETA = wall`: there `V = 1e-300`, whose
+    /// predictions the likelihood does not score. (`V ≤ 0`, or `V = 0`, would not do: the
+    /// subject scores a finite ~2.6e13 there.) Hands `f` the Laplace FD-score context (forced
+    /// FD) at the declared point, the subject, its mode and `x`.
+    fn with_walled_beta<R>(
+        wall: f64, inner_maxiter: usize,
+        f: impl FnOnce(&SubjectScoreContext<'_>, &Subject, &DVector<f64>, &[f64]) -> R,
+    ) -> R {
+        let src = format!(
+            "[parameters]
+  theta TVCL(4.0, 0.1, 100.0) FIX
+  theta TVV(60.0, 1.0, 500.0) FIX
+  theta TVKA(1.0, 0.01, 10.0) FIX
+  theta BETA(1e-4, -5.0, 5.0)
+  omega ETA_CL ~ 0.15 FIX
+  omega ETA_V ~ 0.15 FIX
+  sigma PROP_ERR ~ 0.1 (sd) FIX
+[individual_parameters]
+  CL = TVCL * (CRCL / 100)^(BETA + 0.5) * exp(ETA_CL)
+  V = (if (BETA > {wall:e}) 1e-300 else TVV) * exp(ETA_V)
+  KA = TVKA
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"
+        );
+        let model = parse_model_string(&src).expect("model parses");
+        let mut pop =
+            crate::read_nonmem_csv(std::path::Path::new("data/two_cpt_oral_cov.csv"), None, None)
+                .expect("data loads");
+        pop.subjects.truncate(1);
+        let opts = crate::types::FitOptions {
+            method: crate::types::EstimationMethod::Laplace,
+            inner_maxiter,
+            ..Default::default()
+        };
+        let p = &model.default_params;
+        let x = crate::estimation::parameterization::pack_params(p);
+        let bounds = crate::estimation::parameterization::compute_bounds(p);
+        let (etas, _, _, _) = crate::estimation::inner_optimizer::run_inner_loop_warm(
+            &model, &pop, p, 200, 1e-8, None, None, 0, 0,
+        );
+        let context = SubjectScoreContext::new(&model, p, &x, &opts, &bounds, true);
+        let floors = crate::estimation::parameterization::fd_step_floors(p, &model);
+        let free: Vec<usize> = (0..x.len()).filter(|&k| !context.fixed[k]).collect();
+        assert_eq!(free, [WALLED_BETA], "fixture: BETA is the one free coordinate");
+        assert_eq!((x[WALLED_BETA], floors[WALLED_BETA]), (1e-4, 1e-4), "fixture: BETA floored");
+        f(&context, &pop.subjects[0], &etas[0], &x)
+    }
+
+    /// `BETA`'s packed coordinate in [`with_walled_beta`].
+    const WALLED_BETA: usize = 3;
+
+    /// `x` with `BETA` moved by `d`, as the stencil probes it.
+    fn beta_at(x: &[f64], d: f64) -> Vec<f64> {
+        let mut v = x.to_vec();
+        v[WALLED_BETA] += d;
+        v
+    }
+
+    /// The step of `BETA` at floor `floor`.
+    fn beta_step(x: &[f64], floor: f64) -> f64 {
+        crate::estimation::parameterization::fd_step(1e-4, x[WALLED_BETA], floor)
+    }
+
+    /// #3098: the AGQ score's #2406 twin (`reconverged_nll(.., tight = true)`) rejects a re-solve
+    /// that fell to Nelder–Mead, though it converged. `inner_maxiter = 2` from a warm start
+    /// 1e-2 off the mode leaves BFGS short, and the certified fallback converges — at τ and at
+    /// τ/100 alike — so the τ probe keeps it and only the twin's `ebe_resolved` clause turns
+    /// it away. Mutation: dropping `(tight && !ebe_resolved(&ebe))` fails "the twin kept".
+    #[test]
+    fn the_agq_twin_rejects_a_converged_nelder_mead_resolve() {
+        use crate::estimation::fd_resolution::tight_tol;
+        with_walled_beta(1.0, 2, |context, subject, eta, x| {
+            let warm: Vec<f64> = eta.iter().map(|v| v + 1e-2).collect();
+            let p = crate::estimation::parameterization::unpack_params(x, context.template);
+            let mu = crate::estimation::parameterization::compute_mu_k(
+                context.model,
+                &p.theta,
+                context.options.mu_referencing,
+            );
+            let ebe = crate::estimation::inner_optimizer::find_ebe(
+                context.model,
+                subject,
+                &p,
+                context.options.inner_maxiter,
+                tight_tol(context.fd_inner_tol),
+                Some(&warm),
+                Some(&mu),
+                context.options.inner_restarts,
+            );
+            assert!(
+                ebe.converged && ebe.used_fallback && !ebe.hard_reject && ebe.nll.is_finite(),
+                "fixture: the τ/100 re-solve is not a converged fallback"
+            );
+            let loose = context.reconverged_nll(subject, x, &warm, false);
+            assert!(loose.is_some_and(f64::is_finite), "fixture: the τ probe keeps it: {loose:?}");
+            let tight = context.reconverged_nll(subject, x, &warm, true);
+            assert_eq!(tight, None, "the twin kept a Nelder–Mead re-solve");
+        });
+    }
+
+    /// #3098: a probe missing at `BETA`'s first step. Its + probe at floor 1e-4 is past the
+    /// wall, so the gate has no difference at any floor and the coordinate falls back to the
+    /// ungated one-sided difference at its own floor. The forced-FD score (`score`, no
+    /// salvage) declines; `reconverged_score` (#3025's salvage) keeps that one-sided
+    /// difference, bit for bit. Mutations: ignoring `salvage` fails "the salvage declined";
+    /// `first_step` reading false everywhere fails "a first-step miss kept the score".
+    #[test]
+    fn an_agq_fd_score_missing_at_the_first_step_declines_but_the_salvage_keeps_it() {
+        let h = |x: &[f64]| beta_step(x, 1e-4);
+        with_walled_beta(1e-4 + 1e-8, 200, |context, subject, eta, x| {
+            let warm = eta.as_slice();
+            let at = |d: f64| context.reconverged_nll(subject, &beta_at(x, d), warm, false);
+            assert!(h(x) > 1e-8, "fixture: the first step crosses the wall");
+            assert_eq!(at(h(x)), None, "fixture: the + probe is missing");
+            let (f0, fm) = (at(0.0).expect("the centre"), at(-h(x)).expect("the − probe"));
+            assert_eq!(context.score(subject, warm, &[]), None, "a first-step miss kept the score");
+            let g = context.reconverged_score(subject, warm).expect("the salvage declined");
+            let xm = x[WALLED_BETA] - h(x);
+            let one_sided = (f0 - fm) / (x[WALLED_BETA] - xm);
+            assert!(one_sided.is_finite() && one_sided != 0.0, "fixture: {one_sided}");
+            assert_eq!(g[WALLED_BETA].to_bits(), one_sided.to_bits(), "{g:?} vs {one_sided}");
+        });
+    }
+
+    /// #3098: a probe missing only at a floor the gate grew to. The wall sits between the first
+    /// step (floor 1e-4) and floor 1e-3's. At the first step the τ/100 difference's numerator
+    /// is below the noise guard (`|f₊ − f₋| ≈ 1.5e-8` against `√ε·|f| ≈ 1.6e-6`), so the gate
+    /// cannot accept there on any platform and grows to 1e-3, whose + probe is past the wall,
+    /// then to the cap with every larger + probe missing too. No floor after the first has a
+    /// τ/100 difference to compare with it, so it keeps the first step's, and the forced-FD
+    /// score keeps it as well: the miss is not at the first step. (An earlier version put the
+    /// wall at floor 1e-2 and leaned on floor 1e-3's τ and τ/100 solves stopping at the same
+    /// iterate, which held on macOS and not on Linux.) Mutation: `first_step` reading true
+    /// everywhere fails "a grown-floor miss declined".
+    #[test]
+    fn an_agq_fd_score_missing_only_at_a_grown_floor_keeps_the_smaller_floor() {
+        use crate::estimation::fd_resolution::NOISE_GUARD;
+        with_walled_beta(1e-4 + 5e-8, 200, |context, subject, eta, x| {
+            let warm = eta.as_slice();
+            let at =
+                |d: f64, tight: bool| context.reconverged_nll(subject, &beta_at(x, d), warm, tight);
+            let (h0, h1) = (beta_step(x, 1e-4), beta_step(x, 1e-3));
+            assert!(h0 < 5e-8 && h1 > 5e-8, "fixture: the wall sits between {h0:e} and {h1:e}");
+            assert_eq!(at(h1, false), None, "fixture: floor 1e-3's + probe is missing");
+            assert!(at(h0, false).is_some(), "fixture: the first step's + probe is not");
+            let (fp, fm) = (at(h0, true).expect("+"), at(-h0, true).expect("−"));
+            let guard = NOISE_GUARD * f64::EPSILON.sqrt() * fp.abs().max(fm.abs());
+            assert!(
+                (fp - fm).abs() < guard,
+                "fixture: the first step could be accepted ({:e} vs guard {guard:e})",
+                (fp - fm).abs()
+            );
+            let (xp, xm) = (x[WALLED_BETA] + h0, x[WALLED_BETA] - h0);
+            let kept = (fp - fm) / (xp - xm);
+            assert!(kept.is_finite() && kept != 0.0, "fixture: {kept}");
+            let g = context.score(subject, warm, &[]).expect("a grown-floor miss declined");
+            assert_eq!(g[WALLED_BETA].to_bits(), kept.to_bits(), "{g:?} vs {kept}");
+        });
     }
 }

@@ -20,6 +20,8 @@
 //!
 //! Cost is ≈ K× the inner loop (K EBE searches per subject per outer iteration).
 //! Parallelising across (subject × class) is a later optimisation (#977 risks).
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use nalgebra::{DMatrix, DVector};
 
@@ -1406,36 +1408,69 @@ pub(crate) struct ClassScorer<'a> {
 /// evaluated at a point the optimizer can never reach. A FIX coordinate's box is pinned
 /// to a point, so its span is zero and its gradient stays 0.
 ///
-/// It takes no #2406 resolution gate. Its probes re-solve every class's EBEs cold, not warm
-/// from the mode, so they do not stop inside τ of the centre's; that mechanism was not
-/// isolated. Measured on `MIX_PARITY_MODEL` with an O(1) exponent on CL declared at `1e-4`
-/// and `1e-6` (#2678): within 1.4e-7 and 2.8e-5 of the exact gradient, against 4.6e-7
-/// declared at 1.
+/// A coordinate whose floor is below 1 passes the #2406 resolution gate
+/// ([`resolve_floored_step`](crate::estimation::fd_resolution::resolve_floored_step)): its
+/// probes are re-solved a second time at `inner_tol`/100, and the step grows ×10 (never past
+/// floor 1) until the two differences agree. The probes re-solve every class's EBEs cold, not
+/// warm from the mode, but a floored O(1) θ still needs the gate. Measured on
+/// `MIX_PARITY_MODEL` with an O(1) exponent on CL declared at `1e-6`, at the default
+/// `inner_tol`: 0.46 from the exact gradient ungated, 8.2e-6 gated, against 1.0e-6 declared at
+/// 1 (`the_mixture_fd_gradient_resolves_a_small_exponents_step`, #3096).
 pub(crate) fn mixture_gradient_fd(
     model: &CompiledModel, population: &Population, x: &[f64], init_params: &ModelParameters,
     options: &FitOptions, schedules: Option<&ScheduleCache>,
 ) -> Vec<f64> {
+    use crate::estimation::fd_resolution::{
+        inner_resolved, resolve_floored_step, tight_tol, Difference,
+    };
     let floor = crate::estimation::parameterization::fd_step_floors(init_params, model);
     let bounds = crate::estimation::parameterization::compute_bounds(init_params);
-    let n = x.len();
-    let mut g = vec![0.0f64; n];
-    for i in 0..n {
-        let h = 1e-5 * floor[i];
-        let mut xp = x.to_vec();
-        let mut xm = x.to_vec();
+    let tight_options = FitOptions { inner_tol: tight_tol(options.inner_tol), ..options.clone() };
+    let usable = crate::stats::likelihood::is_usable_subject_nll;
+    // The OFV at `xv`, re-solved at `options.inner_tol` or (`tight`) its τ/100 twin, which is
+    // `None` unless every class's solve resolved.
+    let ofv_at = |xv: &[f64], tight: bool| -> Option<f64> {
+        let p = crate::estimation::parameterization::unpack_params(xv, init_params);
+        let opts = if tight { &tight_options } else { options };
+        let m = mixture_ofv_cached(model, population, &p, opts, None, schedules).0;
+        (!tight || inner_resolved(&m.ebe_stats)).then_some(m.ofv)
+    };
+    // The probes at step floor `fl`, clamped to the box; `None` when they collapse onto one
+    // point. Collapsed probes only — see `central_diff_packed_gated`: an absolute cutoff on the
+    // span would zero a θ declared below ~1e-11 (#2187 review).
+    let probes = |i: usize, fl: f64| -> Option<(Vec<f64>, Vec<f64>)> {
+        let h = 1e-5 * fl;
+        let (mut xp, mut xm) = (x.to_vec(), x.to_vec());
         xp[i] = (x[i] + h).min(bounds.upper[i]);
         xm[i] = (x[i] - h).max(bounds.lower[i]);
-        // Collapsed probes only — see `central_diff_packed_gated`: an absolute cutoff on the span
-        // would zero a θ declared below ~1e-11 (#2187 review).
-        if xp[i] <= xm[i] {
-            continue;
+        (xp[i] > xm[i]).then_some((xp, xm))
+    };
+    let mut g = vec![0.0f64; x.len()];
+    for i in 0..x.len() {
+        if floor[i] < 1.0 {
+            let resolved = resolve_floored_step(floor[i], |fl, tight| {
+                let (xp, xm) = probes(i, fl)?;
+                let fp = ofv_at(&xp, tight).filter(|&v| usable(v))?;
+                let fm = ofv_at(&xm, tight).filter(|&v| usable(v))?;
+                let span = xp[i] - xm[i];
+                Some(Difference {
+                    value: (fp - fm) / span,
+                    numer: (fp - fm).abs(),
+                    scale: fp.abs().max(fm.abs()),
+                    span,
+                })
+            });
+            if let Some(r) = resolved {
+                if r.value.is_finite() {
+                    g[i] = r.value;
+                }
+                continue;
+            }
         }
-        let denom = xp[i] - xm[i];
-        let pp = crate::estimation::parameterization::unpack_params(&xp, init_params);
-        let pm = crate::estimation::parameterization::unpack_params(&xm, init_params);
-        let fp = mixture_ofv_cached(model, population, &pp, options, None, schedules).0.ofv;
-        let fm = mixture_ofv_cached(model, population, &pm, options, None, schedules).0.ofv;
-        g[i] = (fp - fm) / denom;
+        let Some((xp, xm)) = probes(i, floor[i]) else { continue };
+        let fp = ofv_at(&xp, false).expect("the τ probe always has a value");
+        let fm = ofv_at(&xm, false).expect("the τ probe always has a value");
+        g[i] = (fp - fm) / (xp[i] - xm[i]);
     }
     g
 }
@@ -1443,6 +1478,8 @@ pub(crate) fn mixture_gradient_fd(
 #[cfg(test)]
 mod tests {
     use super::{any_contributing, combine_subject};
+    #[allow(unused_imports)]
+    use ferx_model::internal::*;
 
     mod merged_classes {
         use super::super::{
@@ -3029,7 +3066,7 @@ mod tests {
             // No recorder serves a model whose individual-parameter program is gone.
             let mut no_recorder =
                 crate::parser::model_parser::parse_model_string(MIX_PARITY_MODEL).unwrap();
-            no_recorder.indiv_param_partials.indiv_param_program = None;
+            *no_recorder.indiv_param_partials.indiv_param_program_mut() = None;
             assert!(!crate::sens::ode_provider::adjoint::recorder_in_scope(&no_recorder));
             assert_eq!(
                 call(&no_recorder, &warm, &opts).err(),
@@ -3173,13 +3210,15 @@ mod tests {
     /// #2187: `mixture_gradient_fd` steps a small identity-packed θ by `1e-5·|θ₀|`, not a
     /// flat `1e-5` in its own units. `MIX_PARITY_MODEL` with `V = TVV_S / k`, `TVV_S`
     /// identity-packed at `10·k`: `k·∂OFV/∂TVV_S` at `k = 1e-4` is `∂OFV/∂TVV_S` at `k = 1`,
-    /// whose floor is 1 and so keeps the flat step. Measured (macOS arm64): 4.1e-9 relative;
-    /// the flat step, 1 % of `TVV_S`, gives 2.8e-3. The bound sits between the two.
+    /// whose floor is 1 and so keeps the flat step. Measured (macOS arm64): 2.7e-9 relative;
+    /// the flat step, 1 % of `TVV_S`, gives 2.8e-3. The bound sits between the two. At
+    /// `inner_tol = 1e-8`, since a floored `TVV_S` reads the #2406 gate's τ/100 difference and
+    /// the floor-1 reference the τ one: at the default `1e-5` they differ by 1.5e-6 (#3096).
     #[test]
     fn mixture_gradient_fd_steps_a_small_identity_theta_relatively() {
         use crate::estimation::parameterization::pack_params;
         let pop = read_pop(&bimodal_csv(4, 1.0, 3.0));
-        let opts = crate::types::FitOptions::default();
+        let opts = crate::types::FitOptions { inner_tol: 1e-8, ..Default::default() };
         let scaled = |k: f64| -> f64 {
             let tvv = 10.0 * k;
             let src = MIX_PARITY_MODEL
@@ -3262,6 +3301,64 @@ mod tests {
         let rel = (fd[k] - reference).abs() / reference.abs();
         eprintln!("MEASURE #2187 mixture bound: {} vs {reference:e}, rel {rel:e}", fd[k]);
         assert!(rel < 1e-3, "rel {rel:e}");
+    }
+
+    /// #3096: the `gradient = fd` opt-out's outer gradient (`mixture_gradient_fd`) passes the
+    /// #2406 gate on a floored θ. `MIX_PARITY_MODEL` with an O(1) exponent on CL,
+    /// `CL ∝ 2^(BE + c)`, `BE` identity-packed at its declared `t0`, so its step floor is
+    /// `|t0|` and the ungated step `1e-5·t0` — the declared-at-1 case is the same point with
+    /// floor 1. `mixture_outer_gradient` under `gradient = fd` at the default `inner_tol`,
+    /// against the exact gradient at `inner_tol = 1e-10`. Measured (macOS arm64), `BE`'s
+    /// entry relative: 8.2e-6 declared at `1e-6` (the gate accepts at floor 0.1), 1.0e-6
+    /// declared at 1; ungated, `1e-6` gives 0.46 (the `1e-11` step's cold re-solves stop inside
+    /// τ). Dies if the gate is dropped from `mixture_gradient_fd`.
+    #[test]
+    fn the_mixture_fd_gradient_resolves_a_small_exponents_step() {
+        use crate::estimation::parameterization::pack_params;
+        use crate::types::{FitOptions, GradientMethod};
+        let pop = read_pop(&bimodal_csv(4, 1.0, 3.0));
+        let rel_at = |t0: f64| -> f64 {
+            let src = MIX_PARITY_MODEL
+                .replace(
+                    "  theta BWT(0.05, -5.0, 5.0)\n",
+                    &format!("  theta BWT(0.05, -5.0, 5.0)\n  theta BE({t0:e}, -5.0, 5.0)\n"),
+                )
+                .replace(
+                    "CL = TVCL * exp(ETA_CL)\n",
+                    &format!("CL = TVCL * exp(ETA_CL) * 2^(BE + {:e})\n", 0.3 - t0),
+                );
+            assert!(src.contains("2^(BE +"), "fixture: CL carries the exponent");
+            let mut model = crate::parser::model_parser::parse_model_string(&src).unwrap();
+            model.gradient_method = GradientMethod::Fd;
+            let params = model.default_params.clone();
+            let x = pack_params(&params);
+            let k = model.theta_names.iter().position(|n| n == "BE").unwrap();
+            assert_eq!(x[k], t0, "fixture: BE is identity-packed at its declared value");
+            let opts = FitOptions::default();
+            let (eval, modes) = super::mixture_ofv_with_modes(&model, &pop, &params, &opts, None);
+            let declines =
+                crate::estimation::outer_optimizer::OuterFdDeclineLog::new(pop.subjects.len());
+            let fd = super::mixture_outer_gradient(
+                &model,
+                &pop,
+                &params,
+                &x,
+                &opts,
+                &eval,
+                Some(&modes),
+                &declines,
+                None,
+            )[k];
+            let tight = FitOptions { inner_tol: 1e-10, ..opts };
+            let exact = exact_mixture_grad(&model, &pop, &params, &tight)[k];
+            assert!(exact.abs() > 1.0, "fixture: a live gradient ({exact})");
+            let rel = (fd - exact).abs() / exact.abs();
+            eprintln!("MEASURE #3096 mixture BE at {t0:e}: {fd:e} vs exact {exact:e}, rel {rel:e}");
+            rel
+        };
+        let (small, unit) = (rel_at(1e-6), rel_at(1.0));
+        assert!(unit < 5e-6, "declared at 1: rel {unit:e}");
+        assert!(small < 2e-5, "declared at 1e-6: rel {small:e}");
     }
 
     #[test]
@@ -3442,7 +3539,7 @@ mod tests {
 
     #[test]
     fn mixture_replacement_warning_covers_every_optimizer() {
-        use crate::estimation::outer_optimizer::resolve_outer_optimizer;
+        use crate::estimation::outer_policy::resolve_outer_optimizer;
         use crate::types::Optimizer;
         const ALL_OPTIMIZERS: [Optimizer; 8] = [
             Optimizer::Auto,
@@ -3847,6 +3944,7 @@ mod tests {
                 None,
             )
             .expect("finite S")
+            .0
         };
         let reference = run(1e-8, None);
         let probe = run(1.0, Some(1e-8));
@@ -3885,7 +3983,7 @@ mod tests {
         assert_eq!(free, [0, 1, 2, 3], "the four θ are the free coordinates");
         let opts = crate::types::FitOptions { interaction: true, ..Default::default() };
         let eval = super::mixture_ofv(&model, &pop, params, &opts, None);
-        let s = assemble_score_cross_product(
+        let (s, _) = assemble_score_cross_product(
             &x,
             params,
             &model,

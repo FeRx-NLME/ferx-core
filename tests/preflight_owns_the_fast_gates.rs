@@ -579,18 +579,26 @@ fn the_failure_diagnostic_names_the_group_that_actually_failed() {
 
 /// The gates must run on the channel CI runs, not on whatever rustup resolves.
 ///
-/// `rust-toolchain.toml` says `nightly`, but it is not the last word: an inherited
+/// `rust-toolchain.toml` names a channel, but it is not the last word: an inherited
 /// `RUSTUP_TOOLCHAIN`, or a `rustup override` on this directory or any parent, beats it.
 /// Measured in this repo, `RUSTUP_TOOLCHAIN=stable cargo fmt --version` reports
-/// `rustfmt 1.9.0-stable` where a plain `cargo fmt --version` reports `1.10.0-nightly`.
-/// A developer with a stable override would get a quietly laxer clippy — whole lint
-/// groups are nightly-only — which is the local/CI split this whole script exists to
-/// remove. `ci.yml` pins the channel at workflow level; the script has to as well.
+/// `rustfmt 1.9.0-stable` where a nightly override reports `1.10.0-nightly`. A developer
+/// with an override would lint with a different clippy lint set — which is the local/CI
+/// split this whole script exists to remove. `ci.yml` pins the channel at workflow level;
+/// the script's default has to be that same value, read from `ci.yml` here so the two
+/// cannot drift (#3238).
 #[test]
 fn the_gates_run_on_ci_s_toolchain_unless_the_caller_says_otherwise() {
+    let ci_text = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml"))
+        .expect("read .github/workflows/ci.yml");
+    let ci: serde_json::Value =
+        serde_saphyr::from_str(&ci_text).expect("ci.yml does not parse as YAML");
+    let ci_toolchain = ci["env"]["RUSTUP_TOOLCHAIN"]
+        .as_str()
+        .expect("ci.yml sets no workflow-level RUSTUP_TOOLCHAIN");
     let (counter, path) = fake_cargo_on_path("toolchain");
 
-    // Nothing set, and a `rustup override` may well be in force: must still be nightly.
+    // Nothing set, and a `rustup override` may well be in force: must still be CI's.
     let _ = std::fs::remove_file(&counter);
     let out = Command::new("bash")
         .arg(preflight())
@@ -603,10 +611,11 @@ fn the_gates_run_on_ci_s_toolchain_unless_the_caller_says_otherwise() {
         .expect("run tools/preflight.sh check");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "all commands passed but the script failed:\n{stdout}");
+    let expected = format!("fake cargo saw RUSTUP_TOOLCHAIN={ci_toolchain}\n");
     assert!(
-        stdout.contains("RUSTUP_TOOLCHAIN=nightly"),
-        "the gates did not run on nightly, so a local `rustup override` would silently \
-         check something CI never checks:\n{stdout}"
+        stdout.contains(&expected),
+        "the gates did not run on ci.yml's `{ci_toolchain}`, so a local `rustup override` \
+         would silently check something CI never checks:\n{stdout}"
     );
 
     // A deliberate choice by the caller still wins — this is a default, not a clamp.
@@ -741,11 +750,12 @@ fn load_bearing_flags_and_feature_coverage_survive_in_the_command_list() {
     //
     // Deliberately NOT `-Dwarnings`: measured at the same commit, the ferx-core command
     // alone PRINTS 819 warn-level clippy findings — 272 `field_reassign_with_default`, 74
-    // `too_many_arguments`, 67 `type_complexity`, … — and CI installs a fresh nightly every
-    // run, so denying the whole moving surface would redden PRs on lints that did not exist
-    // when they were opened. (Count printed diagnostics, not cargo's per-unit counters:
-    // those read 356 for `lib` and 579 for `lib test`, and 354 of the second is the first
-    // counted again, so adding them overstates the total by a third.)
+    // `too_many_arguments`, 67 `type_complexity`, … — and CI installs the current stable
+    // every run, whose lint set grows with each release, so denying the whole moving
+    // surface would redden PRs on lints that did not exist when they were opened. (Count
+    // printed diagnostics, not cargo's per-unit counters: those read 356 for `lib` and
+    // 579 for `lib test`, and 354 of the second is the first counted again, so adding them
+    // overstates the total by a third.)
     //
     // `unused` is smaller on that count and SLOWER, not still. Measured with
     // `rustc -W help`: the group holds 23 lints on `stable` and on `nightly-2026-05-29`,
@@ -1163,9 +1173,9 @@ fn preflight_is_executable_and_lists_every_group() {
         // ci · ci,survival,slow-tests · ci,markov · ci,nn,slow-tests · members · ferx-cli
         // without search (#3187)
         ("check", 6),
-        // ferx-core ci,markov,nn · ferx-core ci --lib (#2075) · members · ferx-cli without
+        // ferx-core ci,markov,nn · ferx-core ci --lib (#2075) · ci,markov,nn --lib (#3041) · members · ferx-cli without
         // search (#3187)
-        ("clippy", 4),
+        ("clippy", 5),
         ("rustdoc", 2),    // ferx-core rustdoc · members
         ("docs", 2),       // cargo test -p docs-lint · cargo clippy -p docs-lint
         ("patterns", 2),   // cargo test -p patterns-lint · cargo clippy -p patterns-lint (#2634)
@@ -1559,4 +1569,40 @@ fn no_crate_level_allow_switches_a_rustdoc_lint_off() {
          internal target, a resolvable path for a public one.\n  {}",
         offenders.join("\n  ")
     );
+}
+
+/// Since #3041 the engine is two packages, and the workspace root selects only `ferx-core`:
+/// a bare `cargo test --lib` builds `ferx-model` as a dependency but never compiles or runs
+/// its unit tests, with every line still green. So in each group that compiles the engine,
+/// a command that builds `ferx-core` (by naming it, or by naming no package) must also
+/// select `ferx-model`. That includes the guards-on and guards-off lanes, which hold moved
+/// `debug_assert!` checks such as the modified-release ODE twin.
+#[test]
+fn every_engine_gate_selects_both_engine_crates() {
+    for group in ["check", "clippy", "rustdoc", "debug-assertions", "release-semantics"] {
+        let cmds = listed_commands(group);
+        let engine: Vec<&String> = cmds
+            .iter()
+            .filter(|c| {
+                let words: Vec<&str> = c.split_whitespace().collect();
+                let named: Vec<&str> = words
+                    .windows(2)
+                    .filter(|w| w[0] == "-p" || w[0] == "--package")
+                    .map(|w| w[1])
+                    .collect();
+                named.is_empty() || named.contains(&"ferx-core")
+            })
+            .collect();
+        assert!(!engine.is_empty(), "the `{group}` group builds no engine command");
+        for cmd in engine {
+            let selects_both = cmd.contains("--workspace")
+                || (cmd.contains("-p ferx-core") && cmd.contains("-p ferx-model"));
+            assert!(
+                selects_both,
+                "`{cmd}` (group `{group}`) builds `ferx-core` without selecting \
+                 `ferx-model`, so the moved unit tests and lints never run there (#3041). \
+                 Add `-p ferx-core -p ferx-model`."
+            );
+        }
+    }
 }

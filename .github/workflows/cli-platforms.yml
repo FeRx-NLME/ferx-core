@@ -20,7 +20,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTUP_TOOLCHAIN: nightly
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   cli:
@@ -32,8 +32,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - name: Install nightly toolchain
-        run: rustup toolchain install nightly --profile minimal
+      - name: Install stable toolchain
+        run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@v2
       # `ci-fast`: release optimisation without LTO, so the job builds in minutes. The
       # allocator and the code that links it are the same as in `release`.

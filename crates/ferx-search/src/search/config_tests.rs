@@ -27,6 +27,7 @@ cutoff = 3.84
 require_converged    = true
 max_condition_number = 1000.0
 max_correlation      = 0.95
+max_rse_pct          = 250.0
 reject_on_boundary   = true
 
 [run]
@@ -73,6 +74,8 @@ fn the_issue_example_loads_and_maps_onto_the_runner() {
     assert!(opts.strictness.require_converged);
     assert_eq!(opts.strictness.max_condition_number, Some(1000.0));
     assert_eq!(opts.strictness.max_correlation, Some(0.95));
+    // Not the default (1000), so this reads the key rather than the overlay base.
+    assert_eq!(opts.strictness.max_rse_pct, Some(250.0));
     assert!(opts.strictness.reject_on_boundary);
     // Keys the file did not state keep ferx-core's defaults.
     let d = Strictness::default();

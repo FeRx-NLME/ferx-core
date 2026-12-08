@@ -28,6 +28,8 @@ use crate::estimation::outer_optimizer::{
 };
 use crate::parser::model_parser::parse_model_string;
 use crate::types::{BloqMethod, ViFinalOfv, WarningCode, WarningSeverity};
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  G1 — the reported regression, end to end
@@ -867,7 +869,9 @@ fn every_published_convergence_verdict_is_gated_on_its_objective() {
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
+    // Both engine trees: half the engine lives in `crates/ferx-model` since #3041.
     rust_sources(&root.join("src"), &mut files);
+    rust_sources(&root.join("crates/ferx-model/src"), &mut files);
     files.sort();
     assert!(
         files.len() > 100,
@@ -897,7 +901,11 @@ fn every_published_convergence_verdict_is_gated_on_its_objective() {
         let lines: Vec<&str> = text.lines().collect();
         let end = lines
             .iter()
-            .position(|l| l.starts_with("mod ") && l.contains("test") && l.ends_with('{'))
+            .position(|l| {
+                l.trim_start_matches("pub(crate) ").trim_start_matches("pub ").starts_with("mod ")
+                    && l.contains("test")
+                    && l.ends_with('{')
+            })
             .unwrap_or(lines.len());
         let lines = &lines[..end];
 
@@ -1009,7 +1017,7 @@ fn shifted_subject(id: &str) -> Subject {
 
 /// The contribution source of a FOCEI fit: the contributions are its own terms.
 fn foce_source() -> ContributionSource {
-    ContributionSource::of(EstimationMethod::FoceI, &FitOptions::default(), false, 0.0)
+    ContributionSource::of(EstimationMethod::FoceI, &FitOptions::default(), false, 0.0, None)
 }
 
 /// A term scorer for a model with no separately scored term.
@@ -1468,7 +1476,7 @@ fn a_negative_covariate_on_every_record_names_its_subject() {
 
     let control = evaluate(&model, &warfarin_with_wt(NegativeWt::Nowhere));
     assert!(
-        crate::estimation::outer_optimizer::ofv_is_valid(control.ofv),
+        crate::estimation::outer_policy::ofv_is_valid(control.ofv),
         "premise: WT = 70 everywhere is a healthy fit; ofv = {}",
         control.ofv
     );
@@ -1503,17 +1511,19 @@ fn a_negative_covariate_on_every_record_names_its_subject() {
     );
 }
 
-/// **N5q — the same subject under quadrature carries no FOCE/FOCEI curvature part** (#3149,
-/// #3166 review). N5's fit names `Gaussian residual term = NaN, curvature (H̃ not positive
-/// definite) = NaN` for subject 3; under `laplace` the contribution is the quadrature term,
-/// whose parts those are not, so the subject is still named (its predictions are `NaN`) and
-/// `failed_terms` is empty. A differential pair on one population: FOCEI names the parts and
-/// Laplace does not, so a gate that is always open or always shut fails one half.
+/// **N5q — the same subject under quadrature names the quadrature term, not the FOCE/FOCEI
+/// curvature part** (#3149, #3166 review, #3195). N5's fit names `Gaussian residual term =
+/// NaN, curvature (H̃ not positive definite) = NaN` for subject 3; under `laplace` the
+/// contribution is the quadrature term, whose parts those are not, so the subject is named
+/// (its predictions are `NaN`) with that term alone as its failed term. A differential pair
+/// on one population: FOCEI names the parts and Laplace the quadrature term, so a gate that
+/// is always open or always shut fails one half.
 ///
-/// Mutation (run): drop the `.filter(|_| agq_term.is_none())` on the scorer's `h_matrices` →
-/// the Laplace half names the FOCEI parts.
+/// Mutations (run): drop the `.filter(|_| agq_term.is_none())` on the scorer's `h_matrices`
+/// → the Laplace half names the FOCEI parts too; drop the scorer's quadrature term → the
+/// Laplace sentence ends without a term clause and `failed_terms` is empty (#3195).
 #[test]
-fn a_quadrature_fits_unusable_subject_names_no_focei_curvature_part() {
+fn a_quadrature_fits_unusable_subject_names_its_quadrature_term() {
     let model = wt_power_model(false);
     let pop = warfarin_with_wt(NegativeWt::EveryRecord);
     let run = |method: EstimationMethod| {
@@ -1540,8 +1550,18 @@ fn a_quadrature_fits_unusable_subject_names_no_focei_curvature_part() {
     assert_eq!(subjects.len(), 1, "only subject 3 is named: {subjects:?}");
     assert_eq!(subjects[0]["id"], "3");
     assert_eq!(subjects[0]["nonfinite_predictions"], 11, "{subjects:?}");
-    assert_eq!(subjects[0]["failed_terms"], serde_json::json!([]), "{subjects:?}");
-    assert!(!message.contains("failed term"), "{message}");
+    assert_eq!(
+        subjects[0]["failed_terms"],
+        serde_json::json!([{"term": "quadrature marginal (n_agq = 1)", "nll": 1e20}]),
+        "{subjects:?}"
+    );
+    assert!(
+        message.ends_with(
+            "a non-finite IPRED or PRED on 11 of 11 observations, the first at TIME 0.5, \
+             failed term: quadrature marginal (n_agq = 1) = 1e20)."
+        ),
+        "{message}"
+    );
 }
 
 /// **N6 — end to end, one bad record, on both engines.** A negative `WT` on subject
@@ -2086,12 +2106,14 @@ fn the_sentence_names_the_term_that_failed() {
 /// objective published, not the estimator: every `2·pop_nll` objective (FOCE family,
 /// SAEM, IMP, IMPMAP, VI's Laplace final OFV) sums the contributions
 /// `compute_subject_results` scores, and so does quadrature, scored with its own term
-/// (#3149); BAYES's posterior-mean NLL, a mixture marginal and an interaction mismatch
+/// (#3149); BAYES's posterior-mean NLL, a SAEM objective that replaced `2·pop_nll`
+/// (SAEMOBJ, IS or AGQ readout, #3168), a mixture marginal and an interaction mismatch
 /// are named, with node count and mixture.
 ///
 /// Mutation (run): drop any clause of `same` → its row fires; drop the BAYES or mixture
 /// suffix, or the `n_agq` suffix of the quadrature `score` → its row fires; go back to a
-/// FOCE-family method list → the SAEM/IMP/IMPMAP/VI rows fire.
+/// FOCE-family method list → the SAEM/IMP/IMPMAP/VI rows fire; drop `saem.is_none()`
+/// from `same` → every SAEM-objective row fires.
 #[test]
 fn the_contribution_source_names_every_objective_it_is_not_a_term_of() {
     use EstimationMethod::*;
@@ -2110,8 +2132,9 @@ fn the_contribution_source_names_every_objective_it_is_not_a_term_of() {
         (Laplace, true, 1, false, "LAPLACE", None),
         (Laplace, true, 5, false, "LAPLACE (n_agq = 5)", None),
         (Laplace, true, 1, true, "FOCEI", Some("LAPLACE mixture")),
-        // SAEM, IMP, IMPMAP and VI's `vi_final_ofv = laplace` publish `2·pop_nll`,
-        // the sum of these scores (review r1).
+        // SAEM under `saem_ofv = focei`, IMP, IMPMAP and VI's `vi_final_ofv = laplace`
+        // publish `2·pop_nll`, the sum of these scores (review r1). Other SAEM objectives
+        // are below.
         (Saem, true, 1, false, "FOCEI", None),
         (Imp, false, 1, false, "FOCE", None),
         (Impmap, true, 1, false, "FOCEI", None),
@@ -2124,11 +2147,29 @@ fn the_contribution_source_names_every_objective_it_is_not_a_term_of() {
         (Foce, true, 1, false, "FOCEI", Some("FOCE")),
     ];
     for (method, interaction, n_agq, mixture, score, objective) in cases {
-        let got = ContributionSource::of(method, &opts(interaction, n_agq), mixture, 0.0);
+        let got = ContributionSource::of(method, &opts(interaction, n_agq), mixture, 0.0, None);
         assert_eq!(
             (got.score.as_str(), got.objective.as_deref()),
             (score, objective),
             "{method:?}, interaction {interaction}, n_agq {n_agq}, mixture {mixture}"
+        );
+    }
+    // A SAEM objective that replaced `2·pop_nll` (`FitResult::saem_objective`, #3168) is not
+    // the sum of the post-hoc scores, whichever readout it is, mixture or not.
+    use crate::types::SaemOfv;
+    let saem_cases: [(SaemOfv, bool, bool, &str, &str); 5] = [
+        (SaemOfv::Saem, true, false, "FOCEI", "SAEM (SAEMOBJ)"),
+        (SaemOfv::Saem, false, false, "FOCE", "SAEM (SAEMOBJ)"),
+        (SaemOfv::Imp, true, false, "FOCEI", "SAEM importance-sampled"),
+        (SaemOfv::Agq, true, false, "FOCEI", "SAEM adaptive-quadrature"),
+        (SaemOfv::Imp, true, true, "FOCEI", "SAEM importance-sampled mixture"),
+    ];
+    for (kind, interaction, mixture, score, objective) in saem_cases {
+        let got = ContributionSource::of(Saem, &opts(interaction, 1), mixture, 0.0, Some(kind));
+        assert_eq!(
+            (got.score.as_str(), got.objective.as_deref()),
+            (score, Some(objective)),
+            "{kind:?}, interaction {interaction}, mixture {mixture}"
         );
     }
 }
@@ -2151,7 +2192,8 @@ fn the_contribution_source_names_every_objective_it_is_not_a_term_of() {
 #[test]
 fn a_non_foce_objective_says_whose_contributions_it_lists_or_why_it_names_nobody() {
     let pop = population_of(vec![shifted_subject("A"), shifted_subject("B")]);
-    let bayes = ContributionSource::of(EstimationMethod::Bayes, &FitOptions::default(), false, 0.0);
+    let bayes =
+        ContributionSource::of(EstimationMethod::Bayes, &FitOptions::default(), false, 0.0, None);
     let healthy = [
         crate::types::test_helpers::dummy_subject("A", 1, 4),
         crate::types::test_helpers::dummy_subject("B", 1, 4),
@@ -2232,7 +2274,7 @@ fn a_non_foce_objective_says_whose_contributions_it_lists_or_why_it_names_nobody
 
     // A quadrature objective's usable contributions are its own terms (#3149).
     let quadrature =
-        ContributionSource::of(EstimationMethod::Laplace, &FitOptions::default(), false, 0.0);
+        ContributionSource::of(EstimationMethod::Laplace, &FitOptions::default(), false, 0.0, None);
     let (msg, mut entry) = sentinel_warning();
     let own = name_nonfinite_subjects(
         msg,
@@ -2334,7 +2376,8 @@ fn overflowing_tte(overflow: bool) -> (CompiledModel, Population) {
 /// Laplace one.** Subject 3 of a TTE-only population has an overflowing hazard. Before
 /// #2267 it was named "every IPRED and PRED finite", which it meets trivially: it has
 /// no Gaussian prediction. Now the sentence names the TTE term at its sentinel, under
-/// Laplace too, whose contributions are its own terms (#3149). The control (`Z = 0`) pins that
+/// Laplace too, whose contributions are its own terms (#3149) and which lists that
+/// quadrature term first (#3195). The control (`Z = 0`) pins that
 /// the naming is caused by the overflow and that a healthy fit stays silent.
 ///
 /// Mutation (run): pass a scorer returning no term in `fit_inner` → the "failed
@@ -2354,14 +2397,24 @@ fn an_overflowing_hazard_names_its_time_to_event_term() {
         };
         fit(&model, &pop, &model.default_params, &opts).expect("fit")
     };
-    let subject_3 = "3 (contribution 2e20, no Gaussian observation, failed term: \
-                     time-to-event on CMT 2 = 1e20).";
-    for (method, tail) in
-        [(EstimationMethod::FoceI, String::new()), (EstimationMethod::Laplace, String::new())]
-    {
+    let tte = serde_json::json!({"term": "time-to-event on CMT 2", "nll": 1e20});
+    // Under Laplace the subject's own quadrature term is listed first (#3195).
+    let quadrature = serde_json::json!({"term": "quadrature marginal (n_agq = 1)", "nll": 1e20});
+    for (method, clause, failed) in [
+        (
+            EstimationMethod::FoceI,
+            "failed term: time-to-event on CMT 2 = 1e20",
+            serde_json::json!([tte.clone()]),
+        ),
+        (
+            EstimationMethod::Laplace,
+            "failed terms: quadrature marginal (n_agq = 1) = 1e20, time-to-event on CMT 2 = 1e20",
+            serde_json::json!([quadrature, tte.clone()]),
+        ),
+    ] {
         let control = run(method, false);
         assert!(
-            crate::estimation::outer_optimizer::ofv_is_valid(control.ofv),
+            crate::estimation::outer_policy::ofv_is_valid(control.ofv),
             "{method:?}: premise: Z = 0 is a healthy fit; ofv = {}",
             control.ofv
         );
@@ -2375,14 +2428,10 @@ fn an_overflowing_hazard_names_its_time_to_event_term() {
         let (message, subjects) = named_subjects(&result);
         let want = format!(
             " 1 of 30 subjects have an objective contribution that is itself unusable: \
-             {subject_3}{tail}"
+             3 (contribution 2e20, no Gaussian observation, {clause})."
         );
         assert!(message.ends_with(&want), "{method:?}: {message}");
-        assert_eq!(
-            subjects[0]["failed_terms"],
-            serde_json::json!([{"term": "time-to-event on CMT 2", "nll": 1e20}]),
-            "{method:?}"
-        );
+        assert_eq!(subjects[0]["failed_terms"], failed, "{method:?}");
     }
 }
 
@@ -2399,7 +2448,7 @@ fn an_overflowing_hazard_names_its_time_to_event_term() {
 fn an_unusable_prior_penalty_is_named_as_a_population_level_term() {
     let pop = population_of(vec![shifted_subject("A"), shifted_subject("B")]);
     let source =
-        |method, prior| ContributionSource::of(method, &FitOptions::default(), false, prior);
+        |method, prior| ContributionSource::of(method, &FitOptions::default(), false, prior, None);
     let mut b = crate::types::test_helpers::dummy_subject("B", 1, 4);
     b.ofv_contribution = 2e20;
     let one_bad = [crate::types::test_helpers::dummy_subject("A", 1, 4), b];
@@ -2700,7 +2749,7 @@ fn each_branch_records_the_parts_of_its_own_contribution() {
     let twice_sum = |list: &[(String, f64)]| list.iter().map(|(_, v)| 2.0 * v).sum::<f64>();
     let failing = |list: &[(String, f64)]| -> Vec<String> {
         list.iter()
-            .filter(|(_, v)| !crate::estimation::outer_optimizer::ofv_is_valid(2.0 * v))
+            .filter(|(_, v)| !crate::estimation::outer_policy::ofv_is_valid(2.0 * v))
             .map(|(n, _)| n.clone())
             .collect()
     };
@@ -2927,7 +2976,7 @@ fn an_iov_subjects_parts_sum_to_its_stacked_contribution() {
     .expect("one κ per occasion");
     let failing = |list: &[(String, f64)]| -> Vec<String> {
         list.iter()
-            .filter(|(_, v)| !crate::estimation::outer_optimizer::ofv_is_valid(2.0 * v))
+            .filter(|(_, v)| !crate::estimation::outer_policy::ofv_is_valid(2.0 * v))
             .map(|(n, _)| n.clone())
             .collect()
     };
@@ -3122,7 +3171,7 @@ fn the_label_is_read_from_the_subjects_when_they_are_the_objective() {
             b.ofv_contribution = 4.995e13;
         }
         let (msg, mut entry) = warning_at(ofv, method);
-        let source = ContributionSource::of(method, &FitOptions::default(), false, 0.0);
+        let source = ContributionSource::of(method, &FitOptions::default(), false, 0.0, None);
         let out = name_nonfinite_subjects(
             msg,
             &mut entry,

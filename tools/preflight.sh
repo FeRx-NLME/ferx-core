@@ -36,19 +36,20 @@ script_path="${BASH_SOURCE[0]}"
 repo_root="$(cd "$(dirname "$script_path")/.." && pwd)"
 cd "$repo_root"
 
-# Mirror `ci.yml`'s workflow-level `RUSTUP_TOOLCHAIN: nightly`.
+# Mirror `ci.yml`'s workflow-level `RUSTUP_TOOLCHAIN: stable`
+# (`tests/preflight_owns_the_fast_gates.rs` pins the two equal).
 #
-# `rust-toolchain.toml` says `nightly`, but it is NOT the last word: an inherited
+# `rust-toolchain.toml` says `stable`, but it is NOT the last word: an inherited
 # `RUSTUP_TOOLCHAIN`, or a `rustup override` on this directory or any parent,
 # both beat it. Measured in this repo — `RUSTUP_TOOLCHAIN=stable cargo fmt
-# --version` reports `rustfmt 1.9.0-stable` where a plain `cargo fmt --version`
-# reports `1.10.0-nightly`. Running the fast gates on a channel CI never uses is
-# the exact local/CI split this script exists to remove, and clippy is where it
-# bites: whole lint groups are nightly-only, so a stable run is quietly laxer.
+# --version` reports `rustfmt 1.9.0-stable` where a nightly override reports
+# `1.10.0-nightly`. Running the fast gates on a channel CI never uses is the
+# exact local/CI split this script exists to remove, and clippy is where it
+# bites: the lint set differs by channel (nightly's `unused` group is larger).
 #
 # `:-` so a caller who sets it deliberately (bisecting a toolchain regression,
 # say) still wins.
-export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
 
 # ── The group list ──────────────────────────────────────────────────────────
 # The ONE place groups are enumerated. Argument validation, the default
@@ -281,8 +282,8 @@ group_fmt() {
   # `--all`: without it `cargo fmt` touches only the root package, so
   # the workspace members go unchecked (#1114).
   #
-  # No `+nightly`: `rust-toolchain.toml` pins the channel locally and the
-  # workflow exports `RUSTUP_TOOLCHAIN: nightly`. `.githooks/pre-commit` calls
+  # No `+stable`: `rust-toolchain.toml` pins the channel locally and the
+  # workflow exports `RUSTUP_TOOLCHAIN: stable`. `.githooks/pre-commit` calls
   # THIS group rather than repeating the command, so the hook, the local gate
   # and CI are one owner.
   run cargo fmt --all -- --check
@@ -291,22 +292,25 @@ group_fmt() {
 group_check() {
   CI_JOB="Check"
 
-  run cargo check --tests --no-default-features --features ci
+  # Both engine crates (#3041): `ferx-model` is a dependency of `ferx-core`, so a root-only
+  # `cargo check --tests` would compile its library but never its own unit tests. The two
+  # share feature names (ferx-core forwards each to ferx-model), so one feature list fits both.
+  run cargo check -p ferx-core -p ferx-model --tests --no-default-features --features ci
 
   # `tests/tte_convergence.rs` is gated on BOTH `survival` and `slow-tests`, and no
   # other per-PR job sets both — so those Tier-3 TTE tests compile in *neither*.
   # Without this a renamed public API or changed `FitResult` field lands green and
   # only breaks the nightly slow-tests run, decoupled from the offending PR.
-  # Compile-only: the tests themselves stay nightly per the tier rules.
+  # Compile-only: the tests themselves run in `slow-tests.yml` per the tier rules.
   # (#441 review finding #3.)
-  run cargo check --tests --no-default-features --features ci,survival,slow-tests
+  run cargo check -p ferx-core -p ferx-model --tests --no-default-features --features ci,survival,slow-tests
 
   # This is also what COMPILE-GATES the whole feature-gated surface. The
   # `Tests + coverage (TTE/CTMM endpoints)` job builds only the handful of endpoint
   # test binaries, so a break in any *other* file under `--features ci,markov`
   # (which implies `survival`) is caught here in ~1 min, rather than by an 18-min
   # instrumented build.
-  run cargo check --tests --no-default-features --features ci,markov
+  run cargo check -p ferx-core -p ferx-model --tests --no-default-features --features ci,markov
 
   # Same rationale for `nn`, with `slow-tests` folded in for the same reason as the
   # survival line — but the double-gated bodies are in `src/`, not `tests/`.
@@ -321,7 +325,7 @@ group_check() {
   # One cheap check covers the whole `nn` surface — `src/nn`, the `[covariate_nn]`
   # parser, the θ-gradient module, and every nn-gated test file. This is the exact
   # line that would have caught #1133's E0063, and #1446's E0425, before the push.
-  run cargo check --tests --no-default-features --features ci,nn,slow-tests
+  run cargo check -p ferx-core -p ferx-model --tests --no-default-features --features ci,nn,slow-tests
 
   # The workspace members (#1114). `-p` rather than `--workspace` so the `ferx-core`
   # targets above are not rebuilt, and the feature is package-qualified
@@ -366,14 +370,13 @@ group_clippy() {
   # and 579 for `lib test`, and 354 of the second number is the first counted again,
   # so adding them overstates the total by a third. Measured that way once here, and
   # the corrected figures are the ones above.) It would also put a MOVING surface in
-  # the gate: CI installs a fresh
-  # nightly every run (see the note below), and clippy's warn-level lint set grows
-  # with it, so an unrelated PR would go red on a lint that did not exist when it was
-  # opened. `unused` is smaller on the first count and SLOWER, not still, on the second.
+  # the gate: clippy's warn-level lint set grows with every toolchain roll (see the
+  # note below), so an unrelated PR would go red on a lint that did not exist when it
+  # was opened. `unused` is smaller on the first count and SLOWER, not still, on the second.
   # Measured with `rustc -W help` on the three toolchains installed here: the group holds
   # 23 lints on `stable` and on `nightly-2026-05-29`, and 25 on the `nightly` of
   # 2026-08-29 — `repeated_reprs` and `unreachable_cfg_select_predicates` joined it
-  # inside three months of one channel. So the argument is blast radius and recovery, not
+  # inside three months of the nightly channel (CI ran nightly until #3238). So the argument is blast radius and recovery, not
   # stasis: a couple of lints a quarter, each stating that one item is unused, where the
   # fix is deleting the item rather than an 800-finding cleanup. Do not write this down as
   # "long-stable" again — one `rustc -W help` is the measurement.
@@ -381,7 +384,7 @@ group_clippy() {
   # Two consequences worth knowing before you hit one. Denying a GROUP also promotes its
   # allow-by-default members: `unused_extern_crates` and `unused_macro_rules` are `allow`
   # in `rustc -W help` but in `unused`, so a `macro_rules!` arm nothing invokes is an
-  # error here even though a plain nightly build never mentions it. And `dead_code` never
+  # error here even though a plain build never mentions it. And `dead_code` never
   # fires on a `pub` item and counts a test-only reader as a use under `--all-targets` —
   # which is exactly what the two `#[cfg(test)]`s in #1470 rely on, and the reason a green
   # run means "nothing unused among non-`pub` items", not "no dead code". The tree is
@@ -399,7 +402,7 @@ group_clippy() {
   #
   # What it does NOT cover: `slow-tests` is off here, so an unused item inside a
   # `slow-tests`-gated body is still invisible. Denying it would also be wrong — the
-  # nightly job that compiles that code is where it is used.
+  # scheduled slow-tests job that compiles that code is where it is used.
   #
   # `markov` and `nn` so the CTMM module and the covariate-NN / DCM stack are linted
   # too (both compiled out of the base `ci` build). `markov = ["survival"]`, so this
@@ -411,11 +414,11 @@ group_clippy() {
   # That gap hid 6 `approx_constant` ERRORS (not warnings) that the default
   # invocation exits 0 on (#1023).
   #
-  # NOTE: CI installs a FRESH nightly every run, so its lint set is newer than a
-  # local toolchain unless you have updated recently — one of those 6
+  # NOTE: CI installs the CURRENT stable every run, so after a stable release its
+  # lint set is newer than a local toolchain you have not updated — one of those 6
   # (`EULER_GAMMA`, `src/stats/special.rs`) is invisible to an old clippy. Run
-  # `rustup update nightly` before trusting a green result here.
-  run cargo clippy --no-default-features --features ci,markov,nn --all-targets -- -Dunused
+  # `rustup update stable` before trusting a green result here.
+  run cargo clippy -p ferx-core -p ferx-model --no-default-features --features ci,markov,nn --all-targets -- -Dunused
 
   # The same gate on the feature set ferx-core SHIPS with (`default = []`, which is what
   # ferx-r builds). The line above cannot see it: `markov` implies `survival`, so an item
@@ -432,7 +435,18 @@ group_clippy() {
   # production helper that only a test calls still warns in ferx-r's build while this
   # line passes. ferx-r compiles the lib alone; so does this. Test code is linted by
   # the feature-rich `--all-targets` line above.
-  run cargo clippy --no-default-features --features ci --lib -- -Dunused
+  run cargo clippy -p ferx-core -p ferx-model --no-default-features --features ci --lib -- -Dunused
+
+  # The same no-dev-dependency `--lib` build on every feature ferx-core ships (#3041).
+  # ferx-core dev-depends on `ferx-model` with `test-support`, and cargo unifies that
+  # feature into any build that compiles a test target — every `check --tests` line, the
+  # `--all-targets` line above, every `cargo test`. Several ferx-model types are
+  # `#[non_exhaustive]` only when `test-support` is OFF (`WarningCode`, `AdaptiveRule`,
+  # `MixtureSpec`, …), so those builds all see them exhaustive: a wildcard-less match or a
+  # struct literal in ferx-core compiles there and fails with E0004/E0639 in ferx-r's
+  # build. The line above builds without dev-deps but on `ci` alone, so `markov`/`nn`-gated
+  # code would slip past it; this line is the one that sees it as ferx-r does.
+  run cargo clippy -p ferx-core -p ferx-model --no-default-features --features ci,markov,nn --lib -- -Dunused
 
   # Same package-qualified-feature trick as `check`, so the members reuse the
   # `ferx-core` build the line above just produced. `--tests` here (unlike the
@@ -520,7 +534,7 @@ group_rustdoc() {
   # `cargo doc` documents the library only — `#[cfg(test)]` modules and sibling
   # `*_tests.rs` files are not rustdoc'd, so a doc link in test code is not
   # gated. That is fine: it renders nowhere.
-  run env RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --no-default-features \
+  run env RUSTDOCFLAGS=-Dwarnings cargo doc -p ferx-core -p ferx-model --no-deps --no-default-features \
     --features ci,markov,nn
 
   # The members, for the same reason clippy checks them separately (#1114):
@@ -590,7 +604,7 @@ group_debug_assertions() {
   # `CARGO_PROFILE_CI_COV_DEBUG_ASSERTIONS`, or a `--profile` that quietly reverted
   # to `ci-fast` would neuter it with every test still green. The canary is opt-in
   # precisely because every OTHER job legitimately runs with the guards off.
-  run env FERX_REQUIRE_DEBUG_ASSERTIONS=1 cargo test --lib --profile ci-cov \
+  run env FERX_REQUIRE_DEBUG_ASSERTIONS=1 cargo test --lib -p ferx-core -p ferx-model --profile ci-cov \
     --no-default-features --features ci
 
   # The feature-gated surface, for the same non-nesting reason `check` is a matrix
@@ -600,7 +614,7 @@ group_debug_assertions() {
   # were in every job before #1248. `markov` implies `survival`, so `ci,markov,nn`
   # is the union of the production cfgs — the same set `clippy` and `rustdoc` take,
   # and for the same reason. In CI this half is the endpoints coverage job.
-  run env FERX_REQUIRE_DEBUG_ASSERTIONS=1 cargo test --lib --profile ci-cov \
+  run env FERX_REQUIRE_DEBUG_ASSERTIONS=1 cargo test --lib -p ferx-core -p ferx-model --profile ci-cov \
     --no-default-features --features ci,markov,nn
 }
 
@@ -633,7 +647,7 @@ group_release_semantics() {
   # (`src/lib_tests.rs`). Without it the lane's value rests on `ci-fast` never
   # acquiring `debug-assertions`, and if it did this job would quietly become a
   # second copy of the coverage jobs with every test still green.
-  run env FERX_REQUIRE_NO_DEBUG_ASSERTIONS=1 cargo test --lib --profile ci-fast \
+  run env FERX_REQUIRE_NO_DEBUG_ASSERTIONS=1 cargo test --lib -p ferx-core -p ferx-model --profile ci-fast \
     --no-default-features --features ci,markov,nn
 }
 

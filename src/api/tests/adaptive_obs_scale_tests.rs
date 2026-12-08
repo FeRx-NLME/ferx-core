@@ -105,6 +105,41 @@ fn run_hold(m: &CompiledModel, pop: &Population, mode: ObserveMode) -> AdaptiveS
     simulate_adaptive(m, pop, &m.default_params, 1, hold, &opts).expect("adaptive run")
 }
 
+/// The supplied η of the `simulate()` parity: non-zero, so a run that dropped it for a
+/// drawn or zero η leaves `simulate()` on the η-dependent case.
+const ETA_V: f64 = 0.3;
+
+fn supplied_eta() -> SuppliedEtas {
+    SuppliedEtas::from_table(vec!["1".to_string()], vec!["ETA_V".to_string()], vec![vec![ETA_V]])
+        .expect("valid table")
+}
+
+/// `run_hold` at the supplied η (#947: the degenerate oracle is claimed at supplied η, the
+/// adaptive and static runs drawing η on different streams).
+fn run_hold_at(
+    m: &CompiledModel, pop: &Population, etas: &SuppliedEtas,
+) -> AdaptiveSimulationResult {
+    let opts = AdaptiveSimulateOptions {
+        seed: Some(7),
+        decision_times: DECISIONS.to_vec(),
+        monitors: vec![MonitorSpec::new("A", 1, ObserveMode::Ipred)],
+        ..Default::default()
+    };
+    let hold = || |_c: &ControllerCtx| vec![DoseAction::Hold];
+    let inputs = AdaptiveInputs::new(&m.default_params).with_etas(etas);
+    simulate_adaptive_with_inputs(m, pop, &inputs, 1, hold, &opts).expect("adaptive run")
+}
+
+/// `simulate()` at `etas`, after checking the η reached it: its parameter table carries
+/// the supplied η for the one subject.
+fn simulate_at(m: &CompiledModel, pop: &Population, etas: &SuppliedEtas) -> Vec<f64> {
+    let opts = SimulateOptions { seed: Some(7), ..Default::default() };
+    let out = simulate_at_etas_diag(m, pop, &m.default_params, etas, 1, &opts).expect("sim");
+    assert_eq!(out.parameters.rows.len(), 1, "one simulated subject");
+    assert_eq!(out.parameters.rows[0].eta, vec![ETA_V], "simulate() ran at the supplied η");
+    out.results.iter().map(|r| r.ipred).collect()
+}
+
 fn ipreds(r: &AdaptiveSimulationResult) -> Vec<f64> {
     r.trajectories.iter().map(|t| t.ipred).collect()
 }
@@ -144,8 +179,10 @@ const TOL: f64 = 1e-12;
 /// individual parameter, η-dependent), Form B (per-CMT, observations on both CMTs) and
 /// Form C, on a constant and on a time-varying covariate.
 ///
-/// Same seed ⇒ same η: both entry points draw η first from one seeded stream, which the
-/// η-dependent case would otherwise expose as a different trajectory, not a tolerance.
+/// Both sides run at one supplied, non-zero η (#947): the adaptive run draws η on its
+/// own id-keyed substream, so a drawn η is no longer shared with `simulate()`. On the
+/// η-dependent case the supplied η must move `simulate()` off its η = 0 rows by more than
+/// 1%, so parity there shows the adaptive run read the same η.
 ///
 /// Regression: drop the `apply_scaling` call on the adaptive trajectory rows and every
 /// Form A/B case comes back as the amount — ×50, ×1000, ×2, ×50·e^η — while the Form C
@@ -178,9 +215,26 @@ fn holding_controller_matches_simulate_under_every_scaling_form() {
             let err = if cmts == [1; 4] { PROP } else { per_cmt_err };
             let m = model(readout, v, err);
             let pop = population(cmts, tv_wt);
-            let adaptive = run_hold(&m, &pop, ObserveMode::Ipred);
-            let reference = simulate_with_seed(&m, &pop, &m.default_params, 1, 7).expect("sim");
-            let want: Vec<f64> = reference.iter().map(|r| r.ipred).collect();
+            let adaptive = run_hold_at(&m, &pop, &supplied_eta());
+            let want = simulate_at(&m, &pop, &supplied_eta());
+            if v.contains("ETA_V") {
+                let zero = SuppliedEtas::from_table(
+                    vec!["1".to_string()],
+                    vec!["ETA_V".to_string()],
+                    vec![vec![0.0]],
+                )
+                .expect("valid table");
+                let opts = SimulateOptions { seed: Some(7), ..Default::default() };
+                let at_zero = simulate_at_etas_diag(&m, &pop, &m.default_params, &zero, 1, &opts)
+                    .expect("sim at η = 0");
+                for (j, (w, z)) in want.iter().zip(&at_zero.results).enumerate() {
+                    assert!(
+                        (w - z.ipred).abs() > 0.01 * z.ipred.abs(),
+                        "{label}: row {j}: the supplied η leaves simulate() at {w} vs {}",
+                        z.ipred
+                    );
+                }
+            }
             let w = worst_rel(&ipreds(&adaptive), &want, &label);
             assert!(w <= TOL, "{label}: adaptive ipred vs simulate() {w:e}");
             // The trajectory value is the individual prediction (no residual draw), so
@@ -235,6 +289,39 @@ fn monitor_signal_reads_the_scaled_readout() {
                     signals(&a)[0]
                 );
             }
+        }
+    }
+}
+
+/// #3248: with a time-varying covariate on `V`, the monitor's `obs_scale = V` divisor is the
+/// one an observation row on the decision's record divides by, not the baseline's. `V ∝ WT`,
+/// WT 70 → 90 from the observation at t = 4, and a decision at t = 4. The degenerate oracle
+/// (no NONMEM spelling of feedback dosing, #391): a holding controller's rows equal
+/// `simulate()`'s, its signal equals the Form C twin `y = central / V` (which has always read
+/// the record's V), and the signal at t = 4 equals the trajectory row at t = 4.
+///
+/// Regression: put the monitor divisor back on `(&subject.covariates, 0.0)` and the signal
+/// at t = 4 reads V(70): 90/70 of the row it should equal, while the rows stay green.
+#[test]
+fn monitor_signal_reads_the_records_divisor_under_a_time_varying_v() {
+    let v = "TVV * WT / 70";
+    let pop = population([1; 4], true);
+    for mode in [ObserveMode::Ipred, ObserveMode::Dv] {
+        let label = format!("{mode:?} monitor");
+        let m = model("  obs_scale = V", v, ADD);
+        let a = run_hold(&m, &pop, mode);
+        let reference = simulate_with_seed(&m, &pop, &m.default_params, 1, 7).expect("sim");
+        let want: Vec<f64> = reference.iter().map(|r| r.ipred).collect();
+        let w = worst_rel(&ipreds(&a), &want, &label);
+        assert!(w <= TOL, "{label}: adaptive ipred vs simulate() {w:e}");
+        let c = run_hold(&model("  y = central / V", v, ADD), &pop, mode);
+        let w = worst_rel(&signals(&a), &signals(&c), &label);
+        assert!(w <= TOL, "{label}: Form A signal vs Form C twin {w:e}");
+        if mode == ObserveMode::Ipred {
+            // Non-degenerate: the row at t = 4 reads WT = 90, so the baseline V is 70/90 of it.
+            let row = ipreds(&a)[1];
+            let s = signals(&a)[0];
+            assert!((s - row).abs() <= TOL * row, "{label}: signal {s} at t=4 != row {row}");
         }
     }
 }

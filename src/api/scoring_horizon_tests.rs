@@ -4,6 +4,8 @@
 //! trailing doses as `fit()` now runs it, the same dataset with the view switched off
 //! (`SCORE_ALL_RECORDS`, what `fit()` did before), and the dataset with those rows deleted.
 //! The structural tests pin the horizon itself, one record kind at a time.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use super::*;
 use crate::api::fit;
@@ -485,6 +487,30 @@ fn trailing_doses_do_not_change_npde() {
     assert!(new.subjects[0].npde.iter().all(|x| x.is_finite()));
     assert!(!new.subjects[0].npde.is_empty());
     assert_eq!(numbers(&new), numbers(&fitted_on_every_record(&full, &options)));
+}
+
+/// #3388: `[fit_options] npde_match` reaches the post-fit reference: the same fit with
+/// it set scores its NPDE against a different (matched) reference.
+#[test]
+fn npde_match_reaches_the_post_fit_reference() {
+    let full = prepared(&model_text(INDIVIDUAL, CLOSED_FORM), &dataset(Tail::Doses, 70.0, 2));
+    let options = FitOptions { outer_maxiter: 0, npde_nsim: 20, ..few_iterations() };
+    let unmatched = fitted(&full, &options);
+    let matched = fitted(
+        &full,
+        &FitOptions { npde_match: Some(crate::MatchMethod::Optimal), ..options.clone() },
+    );
+    assert!(matched.subjects.iter().all(|s| s.npd.iter().all(|x| x.is_finite())));
+    assert_ne!(numbers(&matched), numbers(&unmatched), "matching must change the reference");
+    // …and the result records it, only when NPDE ran (#3388).
+    assert_eq!(matched.npde_match, Some(crate::MatchMethod::Optimal));
+    assert_eq!(unmatched.npde_match, None);
+    let no_npde = FitOptions {
+        npde_nsim: 0,
+        npde_match: Some(crate::MatchMethod::Optimal),
+        ..options.clone()
+    };
+    assert_eq!(fitted(&full, &no_npde).npde_match, None, "NPDE did not run");
 }
 
 // ── the horizon, at the objective ────────────────────────────────────────────

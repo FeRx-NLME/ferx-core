@@ -18,18 +18,21 @@
 //!   - inverse-gamma via `1 / Gamma` ([`inverse_gamma_draw`]);
 //!   - inverse-Wishart via the Bartlett decomposition of a Wishart draw, then
 //!     matrix inversion ([`inverse_wishart_draw`], [`wishart_draw`]).
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::cold_sort::ColdSort;
 use crate::estimation::bayes_mu_design::{within_bounds, DrawOutcome, MuDesign};
 use crate::estimation::mixture::combine_subject;
 use crate::estimation::outer_optimizer::OuterResult;
 use crate::estimation::saem::{mh_kappa_steps, mh_steps_componentwise, mh_steps_with_proposal};
+use crate::estimation::uncertainty_samples::LOGIT_DRAW_LIMIT;
 use crate::parser::model_parser::{eval_mixing_log_probs, MixtureClassGuard};
 use crate::pk::EventPkParams;
 use crate::stats::likelihood::{individual_nll_into_with_schedule_cov, individual_nll_iov};
 use crate::types::{
     BayesResult, CompiledModel, EstimationMethod, FitOptions, ModelParameters, OmegaMatrix,
-    Population, SigmaVector, Subject,
+    Population, SigmaVector, Subject, ThetaTransform,
 };
 use nalgebra::{Cholesky, DMatrix, DVector};
 use rand::rngs::StdRng;
@@ -540,8 +543,56 @@ fn rhat_warning(
 /// One coordinate of the population random-walk block.
 #[derive(Clone, Copy)]
 enum PopCoord {
-    Theta { idx: usize, log: bool },
+    Theta { idx: usize, scale: ThetaScale },
     Sigma { idx: usize },
+}
+
+/// The unconstrained scale `u` a random-walk θ moves on. The prior
+/// `N(u_init, POP_PRIOR_SD)` is placed on this same scale, so no Jacobian
+/// enters the acceptance ratio.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ThetaScale {
+    /// `u = θ` (declared lower bound < 0).
+    Identity,
+    /// `u = ln θ` (declared lower bound ≥ 0).
+    Log,
+    /// `u = logit θ`: a `LogitProbability` θ (`inv_logit(logit(θ) + η)`), which
+    /// lives on (0, 1) whatever its declared bounds (#1554). On the log scale a
+    /// proposal above 1 with a wide upper bound would be scored with the
+    /// clamped `Op::Logit`, where the likelihood is flat (`F = 1`), so the
+    /// posterior could carry mass on θ > 1.
+    Logit,
+}
+
+impl ThetaScale {
+    fn of(transform: Option<&ThetaTransform>, lower: f64) -> Self {
+        if transform == Some(&ThetaTransform::LogitProbability) {
+            ThetaScale::Logit
+        } else if crate::estimation::parameterization::theta_packs_log(lower) {
+            ThetaScale::Log
+        } else {
+            ThetaScale::Identity
+        }
+    }
+
+    fn to_u(self, theta: f64) -> f64 {
+        match self {
+            ThetaScale::Identity => theta,
+            ThetaScale::Log => theta.max(TINY).ln(),
+            ThetaScale::Logit => (theta / (1.0 - theta)).ln(),
+        }
+    }
+
+    /// Above `LOGIT_DRAW_LIMIT` `inv_logit(u)` rounds to 1 (the `F = 1` point
+    /// mass), so the logit scale returns `+inf`, which `within_bounds` rejects.
+    fn from_u(self, u: f64) -> f64 {
+        match self {
+            ThetaScale::Identity => u,
+            ThetaScale::Log => u.exp(),
+            ThetaScale::Logit if u > LOGIT_DRAW_LIMIT => f64::INFINITY,
+            ThetaScale::Logit => 1.0 / (1.0 + (-u).exp()),
+        }
+    }
 }
 
 /// Per-subject negative log-likelihood, routing to the IOV-aware kernel when the
@@ -871,8 +922,17 @@ pub fn run_bayes(
         {
             continue;
         }
-        let log = init_params.theta_lower.get(j).copied().unwrap_or(0.0) >= 0.0;
-        pop_coords.push(PopCoord::Theta { idx: j, log });
+        let scale = ThetaScale::of(
+            model.theta_transform.get(j),
+            init_params.theta_lower.get(j).copied().unwrap_or(0.0),
+        );
+        if scale == ThetaScale::Logit && !(init_params.theta[j] > 0.0 && init_params.theta[j] < 1.0)
+        {
+            let name = init_params.theta_names.get(j).map(String::as_str).unwrap_or("?");
+            let d = crate::entry_refusals::logit_theta_out_of_range(name, init_params.theta[j]);
+            return Err(crate::diagnostics::EngineError::with_suggestion_in_display(d).to_string());
+        }
+        pop_coords.push(PopCoord::Theta { idx: j, scale });
     }
     for k in 0..n_sigma {
         if !init_params.sigma_fixed.get(k).copied().unwrap_or(false) {
@@ -1049,13 +1109,7 @@ pub fn run_bayes(
             pop_coords
                 .iter()
                 .map(|c| match *c {
-                    PopCoord::Theta { idx, log } => {
-                        if log {
-                            theta[idx].max(TINY).ln()
-                        } else {
-                            theta[idx]
-                        }
-                    }
+                    PopCoord::Theta { idx, scale } => scale.to_u(theta[idx]),
                     PopCoord::Sigma { idx } => sigma[idx].max(TINY).ln(),
                 })
                 .collect()
@@ -1530,24 +1584,17 @@ pub fn run_bayes(
                 // regardless of whether the joint proposal exists or is well
                 // scaled (a mixture kernel: the joint move below can only help).
                 for c in 0..n_pop {
-                    let (idx, log, is_theta) = match pop_coords[c] {
-                        PopCoord::Theta { idx, log } => (idx, log, true),
-                        PopCoord::Sigma { idx } => (idx, true, false),
+                    let (idx, scale, is_theta) = match pop_coords[c] {
+                        PopCoord::Theta { idx, scale } => (idx, scale, true),
+                        PopCoord::Sigma { idx } => (idx, ThetaScale::Log, false),
                     };
-                    let u_old = if is_theta {
-                        if log {
-                            theta[idx].max(TINY).ln()
-                        } else {
-                            theta[idx]
-                        }
-                    } else {
-                        sigma[idx].max(TINY).ln()
-                    };
+                    let u_old =
+                        if is_theta { scale.to_u(theta[idx]) } else { sigma[idx].max(TINY).ln() };
                     let u_new = u_old + rw_scales[c] * rng.sample::<f64, _>(StandardNormal);
                     // A θ outside its declared bounds has zero posterior
                     // density: reject without evaluating (#1626).
                     if is_theta {
-                        let v = if log { u_new.exp() } else { u_new };
+                        let v = scale.from_u(u_new);
                         if !within_bounds(
                             v,
                             idx,
@@ -1563,7 +1610,7 @@ pub fn run_bayes(
                     // clone per move) and restore it on reject.
                     let old_val = if is_theta { theta[idx] } else { sigma[idx] };
                     if is_theta {
-                        theta[idx] = if log { u_new.exp() } else { u_new };
+                        theta[idx] = scale.from_u(u_new);
                     } else {
                         sigma[idx] = u_new.exp();
                     }
@@ -1614,9 +1661,7 @@ pub fn run_bayes(
                     let mut sigma_prop = sigma.clone();
                     for (c, &up) in pop_coords.iter().zip(&u_prop) {
                         match *c {
-                            PopCoord::Theta { idx, log } => {
-                                theta_prop[idx] = if log { up.exp() } else { up };
-                            }
+                            PopCoord::Theta { idx, scale } => theta_prop[idx] = scale.from_u(up),
                             PopCoord::Sigma { idx } => sigma_prop[idx] = up.exp(),
                         }
                     }
@@ -2597,6 +2642,98 @@ mod tests {
         }
     }
 
+    /// #1554: a `LogitProbability` θ moves on the logit scale, so every
+    /// proposal lies strictly inside (0, 1), whatever the declared bounds; the
+    /// other θ keep log / identity by their lower bound.
+    #[test]
+    fn theta_scale_keeps_logit_probability_inside_the_unit_interval() {
+        let lp = Some(&ThetaTransform::LogitProbability);
+        assert_eq!(ThetaScale::of(lp, 0.001), ThetaScale::Logit);
+        assert_eq!(ThetaScale::of(lp, -1.0), ThetaScale::Logit);
+        assert_eq!(ThetaScale::of(Some(&ThetaTransform::Log), 0.0), ThetaScale::Log);
+        assert_eq!(ThetaScale::of(None, 0.0), ThetaScale::Log);
+        assert_eq!(ThetaScale::of(None, -1.0), ThetaScale::Identity);
+
+        let s = ThetaScale::Logit;
+        for u in [-40.0, -5.0, 0.0, 3.0, 20.0, LOGIT_DRAW_LIMIT] {
+            let t = s.from_u(u);
+            assert!(t > 0.0 && t < 1.0, "u = {u} -> {t}");
+            // Round trip, where θ itself carries the digits: measured worst
+            // 3.1e-15 (u = 3). Near 1 the stored θ cannot hold `1 − θ` (3.6e-8
+            // at u = 20, 0.1 at the limit), so the walk re-reads u from θ.
+            if u <= 3.0 {
+                assert!((s.to_u(t) - u).abs() < 1e-13, "u = {u}");
+            }
+        }
+        // Past the limit inv_logit rounds to 1: +inf, which within_bounds rejects.
+        assert_eq!(s.from_u(LOGIT_DRAW_LIMIT + 1e-9), f64::INFINITY);
+        assert!(!within_bounds(s.from_u(40.0), 0, &[0.001], &[1e9]));
+        assert_eq!(ThetaScale::Log.from_u(2.0f64.ln()), 2.0);
+        assert_eq!(ThetaScale::Identity.from_u(-0.5), -0.5);
+    }
+
+    /// #1554: with a wide upper bound (5) the bioavailability model's
+    /// THETA_F trades off against V (only V/F is identified from oral data).
+    /// On the old `ln θ` scale the random walk proposed θ > 1, where
+    /// `Op::Logit` clamps F = 1 and the likelihood is flat in θ. On the logit
+    /// scale the whole posterior stays inside (0, 1).
+    #[test]
+    fn run_bayes_logit_probability_theta_stays_below_one_with_a_wide_upper_bound() {
+        use std::path::Path;
+        let model = crate::parser::model_parser::parse_model_file(Path::new(
+            "examples/bioavailability.ferx",
+        ))
+        .expect("bioavailability model parses");
+        let pop = crate::read_nonmem_csv(Path::new("data/bioavailability_oral.csv"), None, None)
+            .expect("bioavailability data loads");
+        let f = model.theta_names.iter().position(|n| n == "THETA_F").expect("THETA_F");
+        assert_eq!(model.theta_transform[f], ThetaTransform::LogitProbability);
+        let v = model.theta_names.iter().position(|n| n == "TVV").expect("TVV");
+        let mut params = model.default_params.clone();
+        params.theta_upper[f] = 5.0;
+        params.theta[f] = 0.9;
+        // The data pin V/F near 71 (truth 50/0.7). A V floor of 80 puts that
+        // ridge at F > 1, so on the old `ln θ` scale the chain is pulled there.
+        params.theta_lower[v] = 80.0;
+        params.theta[v] = 90.0;
+
+        let mut opts = FitOptions::default();
+        opts.bayes_warmup = 100;
+        opts.bayes_iters = 200;
+        opts.bayes_chains = 1;
+        opts.bayes_seed = Some(1);
+        opts.saem_n_mh_steps = 3;
+
+        let res = run_bayes(&model, &pop, &params, &opts).expect("bayes runs");
+        let b = res.bayes.as_ref().expect("BayesResult present");
+        let s = b.summaries.iter().find(|s| s.name == "THETA_F").expect("THETA_F");
+        // Measured: 0.9959 .. 0.99990 (mean 0.9990). On the old ln θ scale:
+        // 1.010 .. 4.85 (mean 2.58), spread over the flat clamped region.
+        assert!(s.q025 > 0.0 && s.q975 < 1.0, "THETA_F 95% interval {} .. {}", s.q025, s.q975);
+        assert!(s.mean > 0.0 && s.mean < 1.0, "THETA_F mean {}", s.mean);
+    }
+
+    /// #1554: a free `LogitProbability` θ initialised outside (0, 1) has no
+    /// logit, so there is no logit-scale walk to start: refuse it.
+    #[test]
+    fn run_bayes_refuses_a_logit_probability_theta_initialised_at_one() {
+        use std::path::Path;
+        let model = crate::parser::model_parser::parse_model_file(Path::new(
+            "examples/bioavailability.ferx",
+        ))
+        .expect("bioavailability model parses");
+        let pop = crate::read_nonmem_csv(Path::new("data/bioavailability_oral.csv"), None, None)
+            .expect("bioavailability data loads");
+        let f = model.theta_names.iter().position(|n| n == "THETA_F").expect("THETA_F");
+        let mut params = model.default_params.clone();
+        params.theta_upper[f] = 5.0;
+        params.theta[f] = 1.0;
+        let Err(err) = run_bayes(&model, &pop, &params, &FitOptions::default()) else {
+            panic!("a LogitProbability theta initialised at 1 must be refused");
+        };
+        assert!(err.contains("THETA_F") && err.contains("(0, 1)"), "{err}");
+    }
+
     /// IOV (per-occasion kappa) end-to-end: the warfarin IOV model has a
     /// zero-mean KAPPA_CL. Asserts the sampler runs the kappa block + Ω_iov
     /// draw, surfaces an OMEGA_IOV posterior on $bayes, and recovers a sane
@@ -3252,7 +3389,8 @@ mod tests {
 
     #[test]
     fn worst_rhat_driver_classifies_every_recorded_block() {
-        let pop_coords = vec![PopCoord::Theta { idx: 1, log: true }, PopCoord::Sigma { idx: 0 }];
+        let pop_coords =
+            vec![PopCoord::Theta { idx: 1, scale: ThetaScale::Log }, PopCoord::Sigma { idx: 0 }];
         let conj: std::collections::HashSet<usize> = [0usize].into_iter().collect();
         // θ0 conjugate, θ1 random walk, θ2 FIX; Ω entries 3..5; σ / Ω_iov from 5.
         let d = |p| worst_rhat_driver(p, 3, 5, &pop_coords, &conj, &[None, None]);

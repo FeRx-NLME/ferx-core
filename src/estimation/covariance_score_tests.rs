@@ -183,7 +183,7 @@ fn the_fd_fallback_rows_of_s_use_the_covariance_inner_tolerance() {
     let PackedStart { packed: x, bounds, fixed, .. } = pack_with_bounds(template);
     let (etas, _, kappas) = modes(&model, &pop, &opts, 1e-12);
     let free: Vec<usize> = (0..x.len()).filter(|&j| !fixed[j]).collect();
-    let s = assemble_score_cross_product(
+    let (s, _) = assemble_score_cross_product(
         &x, template, &model, &pop, &etas, &kappas, &bounds, &opts, &free, None,
     )
     .expect("S assembles");
@@ -278,7 +278,7 @@ fn iov_s_matrix_is_the_adjoint_rows_over_the_stacked_mode() {
     let free: Vec<usize> = (0..x.len()).filter(|&j| !fixed[j]).collect();
     let (etas, _, kappas) = modes(&model, &pop, &opts, 1e-10);
     assert!(kappas.iter().any(|k| !k.is_empty()), "fixture: some subject carries κ̂");
-    let s = assemble_score_cross_product(
+    let (s, _) = assemble_score_cross_product(
         &x, template, &model, &pop, &etas, &kappas, &bounds, &opts, &free, None,
     )
     .expect("S");
@@ -390,6 +390,53 @@ fn fewer_subjects_than_parameters_states_the_rank_only_below_the_count() {
     assert!(!both.contains("collinear") && !both.contains("rsr"), "{both}");
 }
 
+/// #3092: the design sentence counts the subjects that score, not the subjects listed. Ten
+/// subjects, two with a score on the three free coordinates, one scoring only on a fixed
+/// coordinate: `S` has rank at most 2, which is the cause to name. Counting the listed subjects
+/// (10 ≥ 3) reports collinearity among all three instead, which the straddle asserts.
+/// Mutations: count every row, or judge a row on its fixed coordinate too, and the count fails.
+#[test]
+fn zero_score_subjects_do_not_count_toward_the_design() {
+    let mut rows = vec![vec![0.0; 4]; 10];
+    rows[2] = vec![1.0, 2.0, 0.5, 0.0];
+    rows[6] = vec![-1.0, 0.5, 2.0, 0.0];
+    rows[8] = vec![0.0, 0.0, 0.0, 7.0]; // nonzero only on the fixed coordinate 3
+    let (s, n_scoring) = super::score_cross_product_of(&rows, &[0, 1, 2]);
+    assert_eq!(n_scoring, 2);
+    assert_eq!(s, cross(&[[1.0, 2.0, 0.5], [-1.0, 0.5, 2.0]]));
+    let m = singular_msg(&s, n_scoring);
+    assert!(m.contains("With 2 subjects and 3 free parameters S has rank at most 2"), "{m}");
+    assert!(!m.contains("collinear"), "{m}");
+    let listed = singular_msg(&s, rows.len());
+    assert!(listed.contains("are collinear") && !listed.contains("rank at most"), "{listed}");
+}
+
+/// #3092, through the assembly: a dose-only subject (no scored record) adds a zero row and is
+/// not counted; the scoring subjects are. Mutation: return `n_subj` and the count fails.
+#[test]
+fn the_score_assembly_counts_only_scoring_subjects() {
+    let (model, mut pop, opts) = warfarin(3, true);
+    let template = &model.default_params;
+    let PackedStart { packed: x, bounds, fixed, .. } = pack_with_bounds(template);
+    let (mut etas, _, mut kappas) = modes(&model, &pop, &opts, 1e-10);
+    let first = &pop.subjects[0];
+    pop.subjects.push(crate::types::Subject {
+        id: "dose-only".into(),
+        doses: first.doses.clone(),
+        covariates: first.covariates.clone(),
+        ..Default::default()
+    });
+    etas.push(DVector::zeros(etas[0].len()));
+    kappas.push(Vec::new());
+    let free: Vec<usize> = (0..x.len()).filter(|&j| !fixed[j]).collect();
+    let (_, n_scoring) = assemble_score_cross_product(
+        &x, template, &model, &pop, &etas, &kappas, &bounds, &opts, &free, None,
+    )
+    .expect("S");
+    assert_eq!(pop.subjects.len(), 4);
+    assert_eq!(n_scoring, 3);
+}
+
 /// Two parameters whose scores cancel in every subject (the likelihood reads only their ratio)
 /// are named, and the third is not; the same design with the pair informed separately inverts.
 #[test]
@@ -424,4 +471,50 @@ fn collinear_scores_name_the_parameters_they_cancel_in() {
         ),
         "{rank1}"
     );
+}
+
+/// #3093: the #1781 fallback (a non-positive-definite `R` falling back to `S`) and
+/// `covariance_method = s` name the same parameters for one singular `S` — a zero score and a
+/// collinear pair, with enough subjects and below the design's rank — and the fallback never
+/// carries the `s`-route's design sentence or its `r`/`rsr` advice, which `R` has just failed.
+#[test]
+fn the_r_fallback_names_the_parameters_covariance_method_s_names() {
+    use super::CoordUnits::{Dimensionless, IdentityTheta};
+    use crate::estimation::cov_diagnostics::{format_non_stationary_warning, NonStationaryFacts};
+    use crate::types::{CovarianceMethod, EstimationMethod};
+    let names = ["TVKON".to_string(), "TVVB".into(), "TVV".into()];
+    let units = [Dimensionless, Dimensionless, IdentityTheta];
+    let zero = cross(&[[1.0, 0.0, 2.0], [3.0, 0.0, -1.0], [2.0, 0.0, 5.0]]);
+    let collinear =
+        cross(&[[1.0, -1.0, 40.0], [2.0, -2.0, -30.0], [-0.5, 0.5, 70.0], [3.0, -3.0, 10.0]]);
+    let cases = [
+        (&zero, 3, "The score for TVVB is zero in every subject"),
+        (&zero, 2, "The score for TVVB is zero in every subject"),
+        (&collinear, 4, "The per-subject scores of TVKON, TVVB are collinear"),
+    ];
+    for (s, n_subjects, want) in cases {
+        let (causes, _) = super::s_parameter_causes(s, &units, &names, n_subjects);
+        assert_eq!(causes.len(), 1, "{causes:?}");
+        assert!(causes[0].starts_with(want), "{causes:?}");
+        let s_route = singular_msg(s, n_subjects);
+        let fallback = format_non_stationary_warning(&NonStationaryFacts {
+            method: EstimationMethod::Saem,
+            objective: EstimationMethod::FoceI,
+            requested: CovarianceMethod::Hessian,
+            min_eigenvalue: -0.1,
+            max_eigenvalue: 10.0,
+            s_unavailable: Some("S is singular"),
+            s_causes: &causes,
+            quadrature_nodes: None,
+            n_subjects,
+            n_free: 3,
+            sir_interaction: true,
+            sir_armed: false,
+        });
+        for m in [&s_route, &fallback] {
+            assert!(m.contains(&format!("{} ", causes[0])), "{m}");
+        }
+        assert!(!fallback.contains("covariance_method = r or rsr"), "{fallback}");
+        assert_eq!(fallback.matches("rank at most").count(), usize::from(n_subjects < 3));
+    }
 }

@@ -135,3 +135,55 @@ fn the_stall_escape_runs_on_an_analytic_gradient_with_a_kink_or_inner_kick() {
         assert_eq!(got, want, "analytic {analytic}, inner_kick {kick}, kink {kink}");
     }
 }
+
+/// `find_ebe_for_stage` (`find_ebe_for_stage_with_prev`) kicks when its stage says `inner_kick`
+/// (#3212).
+/// The clipped fixture of `tests/inner_kink_nonsmooth.rs` without IOV, occasion 1 only, subject
+/// 20 at the fixture's initial estimates: the unkicked solve ends in a second mode and the kicked
+/// one reaches the minimum, `[-0.292328, 0.568448]` (`oracle.py clipped.csv occ1`), as in
+/// `without_iov_the_kicks_reach_a_second_mode`. None of that test file's fits calls the
+/// stage solve (a print probe in it never fired), so they cannot see one that drops the kicks.
+/// Measured (macOS): kicked 2.9e-7, bound 1e-4; unkicked 3.4e-2, at `[-0.2724, 0.6029]`; with
+/// the policy literal mutated to `kick: false` the kicked solve ends 3.4e-2 away too.
+#[test]
+fn a_stage_solve_kicks_when_the_stage_asks() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clipped_decay");
+    let src = std::fs::read_to_string(dir.join("clipped.ferx")).unwrap();
+    let src = src
+        .replace("  kappa KAPPA_TH ~ 0.04\n", "")
+        .replace(" + KAPPA_TH", "")
+        .replace("  iov_column = OCC\n", "");
+    let parsed = crate::parser::model_parser::parse_full_model(&src).expect("model");
+    let csv: String = std::fs::read_to_string(dir.join("clipped.csv"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.ends_with(",2"))
+        .map(|l| l.to_owned() + "\n")
+        .collect();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("occ1.csv");
+    std::fs::write(&path, csv).unwrap();
+    let pop = crate::io::datareader::read_nonmem_csv(&path, None, None).expect("data");
+    let s = pop.subjects.iter().find(|s| s.id == "20").expect("subject 20");
+    let model = &parsed.model;
+    let dist = |kick: bool| {
+        let stage = crate::types::FitOptions { inner_kick: kick, ..parsed.fit_options.clone() };
+        let e = crate::estimation::inner_optimizer::find_ebe_for_stage(
+            model,
+            s,
+            &model.default_params,
+            stage.inner_maxiter,
+            stage.inner_tol,
+            None,
+            None,
+            0,
+            &stage,
+        );
+        assert!(e.eta.iter().all(|v| v.is_finite()), "{:?}", e.eta);
+        let d = (e.eta[0] + 0.292328).abs().max((e.eta[1] - 0.568448).abs()); // nan-ok: asserted above
+        eprintln!("MEASURE kick {kick}: {d:.2e} {:?}", e.eta.as_slice());
+        d
+    };
+    assert!(dist(false) > 1e-2, "premise: the unkicked stage solve stays in the second mode");
+    assert!(dist(true) < 1e-4, "the stage solve dropped the kicks");
+}

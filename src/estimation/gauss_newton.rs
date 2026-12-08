@@ -20,6 +20,8 @@ use crate::estimation::parameterization::{compute_mu_k, *};
 use crate::estimation::trust_region::{adaptive_steihaug_budget, solve_trust_region_subproblem};
 use crate::stats::likelihood::{chol_log_det, compute_r_tilde, is_usable_subject_nll};
 use crate::types::*;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use nalgebra::{DMatrix, DVector};
 
 /// The #1006 post-fit warning carried by a **pure** Gauss-Newton run that ends
@@ -248,7 +250,7 @@ pub fn run_foce_gn(
 
     if verbose {
         eprintln!("Starting FOCE Gauss-Newton estimation...");
-        eprintln!("  {} subjects, {} observations", n_subj, population.n_obs());
+        eprintln!("  {} subjects, {} observations", n_subj, population.n_scored_records());
         eprintln!("  {} packed parameters, initial trust radius={:.4}", n_packed, trust_radius);
     }
 
@@ -567,14 +569,7 @@ pub fn run_foce_gn(
         let ofv_try =
             ofv_try_clean + nn_reg.penalty_value(&params_try.theta) + priors.penalty(&x_try);
 
-        // TR ratio: actual OFV decrease vs quadratic model decrease.
-        // rho < 0 or non-finite OFV → reject.
-        // A clamped step the model no longer predicts to descend is rejected too.
-        let rho = if ofv_try.is_finite() && pred_taken > 0.0 {
-            (ofv - ofv_try) / pred_taken
-        } else {
-            -1.0
-        };
+        let rho = tr_ratio(ofv, ofv_try, pred_taken);
 
         let radius_before = trust_radius;
         let (new_radius, accepted) = update_trust_radius(rho, trust_radius, delta_max);
@@ -720,9 +715,11 @@ pub fn run_foce_gn(
         // predicts a badly wrong answer — there is no inner EBE loop to absorb
         // a poor start, so the BHHH step can collapse orders of magnitude above
         // the optimum (8940 OFV units off on the `one_cpt_iv_pooled` anchor).
-        // `gn_hybrid` is exempt: its FOCEI polish re-optimises from here and
-        // recovers the optimum. A hand-written `method = [gn, focei]` chain
-        // earns the same exemption, but this function cannot see it — `api::fit`
+        // `gn_hybrid` is exempt: at `maxiter ≥ 1` its FOCEI polish re-optimises
+        // from here and recovers the optimum. At `maxiter = 0` there is no polish
+        // (#3261) and the run is an evaluation, unconverged by request, so the
+        // exemption still holds; pure `gn` warns there (not measured). A
+        // hand-written `method = [gn, focei]` chain earns the same exemption, but this function cannot see it — `api::fit`
         // blanks `stage_opts.methods` per stage — so that case is suppressed by
         // name in `fit_inner` via [`GN_ZERO_ETA_NONCONVERGENCE_WARNING`].
         // `ferx check` flags the same combination up front as
@@ -765,7 +762,10 @@ pub fn run_foce_gn(
     // Penalized: this is what the FOCEI polish below is ranked against.
     let gn_ofv = ofv;
     let gn_ofv_clean = ofv_clean;
-    let do_polish = matches!(options.method, EstimationMethod::FoceGnHybrid);
+    // At `outer_maxiter = 0` the hybrid is an evaluation, exactly like pure GN: the
+    // polish must not search (#3261).
+    let do_polish = matches!(options.method, EstimationMethod::FoceGnHybrid)
+        && crate::estimation::outer_optimizer::runs_outer_optimizer(options);
 
     // ---- Optional hybrid: polish with FOCEI from GN result ----
     if do_polish && verbose {
@@ -1034,10 +1034,14 @@ pub fn run_foce_gn(
 /// runs instead (`kept_gn_check`, [`gn_ebe_check`] in production, #2097) — only then,
 /// since it costs a cold inner pass.
 ///
-/// A separate function because the rejected side cannot be pinned through
-/// `run_foce_gn`: the polish starts at the GN endpoint and keeps its best point,
-/// so it is rejected only on an exact tie, and no fixture ties on every
-/// platform — the one tried did on macOS and lost by 3.5e-4 OFV on Linux CI.
+/// A polish is rejected whenever its penalized objective is not below the GN result:
+/// on an exact tie, or when the EBE guard rejects every evaluation it makes (an
+/// `inner_maxiter` too small to converge cold at the GN endpoint), so that it reports
+/// its start re-scored by a cold re-solve, which can land above the GN result
+/// (`gn_hybrid_discards_a_polish_that_scores_above_the_gn_result` in
+/// `tests/gn_convergence.rs`, #2519). A separate function because the in-crate
+/// fixture reaches only the accepted side through `run_foce_gn`, so the unit tests
+/// pin the rejected side here.
 fn absorb_polish_warnings(
     warnings: &mut Vec<String>, polish: Vec<String>, accepted: bool,
     kept_gn_check: impl FnOnce() -> Vec<String>,
@@ -1078,6 +1082,18 @@ fn gn_trace_method_phase(method: EstimationMethod) -> (&'static str, &'static st
     match method {
         EstimationMethod::FoceGnHybrid => ("gn_hybrid", "gn"),
         _ => ("gn", ""),
+    }
+}
+
+/// TR ratio ρ: actual OFV decrease over the quadratic model's predicted decrease.
+///
+/// A non-finite trial OFV, or a clamped step the model no longer predicts to descend
+/// (`pred_taken ≤ 0`, or NaN), gives −1, so `update_trust_radius` rejects it.
+fn tr_ratio(ofv: f64, ofv_try: f64, pred_taken: f64) -> f64 {
+    if ofv_try.is_finite() && pred_taken > 0.0 {
+        (ofv - ofv_try) / pred_taken
+    } else {
+        -1.0
     }
 }
 
@@ -2859,6 +2875,34 @@ mod tests {
         let (radius, accepted) = update_trust_radius(0.9, 6.0, 10.0);
         assert!(accepted);
         assert!((radius - 10.0).abs() < 1e-12, "radius must be capped at 10: got {radius}");
+    }
+
+    /// tr_ratio: a non-finite trial OFV or a step not predicted to descend gives −1, which
+    /// `update_trust_radius` rejects; a finite predicted descent gives the plain ratio
+    /// (#2519). Reddens on `else { -1.0 }` → `1.0`, `0.25` or `0.2`; on `&&` → `||`;
+    /// on `pred_taken > 0.0` → `>= 0.0`; on dropping either operand of the `&&`; and on
+    /// `!(pred_taken <= 0.0)`, which lets a NaN `pred_taken` through.
+    #[test]
+    fn tr_ratio_rejects_a_non_finite_or_non_descending_trial() {
+        let (ofv, ok) = (10.0, 8.0);
+        let rejected = [
+            ("NaN trial OFV", ofv, f64::NAN, 1.0),
+            ("+inf trial OFV", ofv, f64::INFINITY, 1.0),
+            ("-inf trial OFV", ofv, f64::NEG_INFINITY, 1.0),
+            ("pred_taken = 0", ofv, ok, 0.0),
+            ("pred_taken < 0", ofv, ok, -0.5),
+            ("pred_taken NaN", ofv, ok, f64::NAN),
+        ];
+        for (case, ofv, ofv_try, pred) in rejected {
+            let rho = tr_ratio(ofv, ofv_try, pred);
+            assert_eq!(rho.to_bits(), (-1.0f64).to_bits(), "{case}: rho {rho}");
+            assert!(!update_trust_radius(rho, 1.0, 10.0).1, "{case}: step accepted");
+        }
+        // Finite descent: (10 − 8) / 4 = 0.5, accepted. Pins that the reject arm is not
+        // the only one reached.
+        let rho = tr_ratio(ofv, ok, 4.0);
+        assert_eq!(rho, 0.5);
+        assert!(update_trust_radius(rho, 1.0, 10.0).1);
     }
 
     /// update_trust_radius: rho < 0.25 shrinks (÷ 4) and rejects.
@@ -5743,7 +5787,9 @@ mod tests {
     /// 57706.3 → 28.6 from every start tried, and the polish budget is hard-coded
     /// to 100 evaluations inside `run_foce_gn`, so it cannot be starved into
     /// losing.) A future edit that adds gradient handling to the `else` arm needs
-    /// its own fixture; this one would not see it.
+    /// its own fixture; this one would not see it. A rejected polish is reached by
+    /// `gn_hybrid_discards_a_polish_that_scores_above_the_gn_result`
+    /// (`tests/gn_convergence.rs`, #2519).
     #[test]
     fn the_gn_phase_reports_its_own_gradient_under_the_optimizer_label() {
         let model = make_model();
@@ -5764,6 +5810,58 @@ mod tests {
             "and `report_final_gradient = false` must not suppress a gradient the \
              optimizer produced anyway"
         );
+    }
+
+    /// At `outer_maxiter = 0` the hybrid is an evaluation: bit-equal to pure GN at
+    /// `outer_maxiter = 0`, unconverged, its polish never run (#3261). Compared with
+    /// GN, not with the input: the pack/unpack round trip moves θ by ~2.2e-16 on every
+    /// method.
+    ///
+    /// Measured with the guard deleted (macOS arm64): the polish runs and the hybrid
+    /// reports OFV 28.616820 against GN's 57706.314556, a gap of 57677.7, so the
+    /// mutation cannot pass by accident.
+    ///
+    /// The other side of the gate: at `outer_maxiter = 1` the polish still runs, so a
+    /// guard that also skipped it there (`outer_maxiter > 1`) reddens this test
+    /// (#3272 review r1, row 1). Measured (macOS arm64): hybrid OFV 28.616770 against
+    /// GN's 57703.314634; the 1-unit margin leaves the gap 57674.7 of headroom.
+    #[test]
+    fn the_hybrid_at_maxiter_zero_evaluates_like_pure_gn() {
+        let model = make_model();
+        let pop = make_population();
+        let run = |method, outer_maxiter| {
+            run_foce_gn(
+                &model,
+                &pop,
+                &model.default_params,
+                &FitOptions { method, outer_maxiter, ..hybrid_opts(true) },
+            )
+        };
+        let (gn1, hybrid1) = (
+            run(crate::types::EstimationMethod::FoceGn, 1),
+            run(crate::types::EstimationMethod::FoceGnHybrid, 1),
+        );
+        assert!(gn1.ofv.is_finite() && hybrid1.ofv.is_finite(), "{} {}", gn1.ofv, hybrid1.ofv);
+        assert!(
+            hybrid1.ofv < gn1.ofv - 1.0,
+            "at maxiter 1 the polish must run: hybrid {} vs gn {}",
+            hybrid1.ofv,
+            gn1.ofv
+        );
+        let gn = run(crate::types::EstimationMethod::FoceGn, 0);
+        let hybrid = run(crate::types::EstimationMethod::FoceGnHybrid, 0);
+        let bits = |r: &OuterResult| -> Vec<u64> {
+            let p = &r.params;
+            std::iter::once(r.ofv)
+                .chain(p.theta.iter().copied())
+                .chain(p.omega.matrix.iter().copied())
+                .chain(p.sigma.values.iter().copied())
+                .map(f64::to_bits)
+                .collect()
+        };
+        assert_eq!(bits(&hybrid), bits(&gn), "OFV, θ, Ω, σ must be GN's evaluation, bit for bit");
+        assert!(!gn.converged && !hybrid.converged, "an evaluation does not converge");
+        assert_eq!(hybrid.final_gradient_source, gn.final_gradient_source);
     }
 
     // ── Non-Gaussian data terms reach the fixed-EBE gradient ──

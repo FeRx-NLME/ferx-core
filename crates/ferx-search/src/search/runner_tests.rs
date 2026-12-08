@@ -205,7 +205,7 @@ fn a_reused_or_resumed_saem_objective_fit_stops_the_run() {
             fit.aic = None;
             fit.bic = None;
             fit.saem_objective = saem_objective_fit(fit.ofv).saem_objective;
-            std::fs::write(&path, serde_json::to_string(&fit).expect("ser")).expect("write");
+            std::fs::write(&path, fit.to_json_value().to_string()).expect("write");
         }
         seeded
     };
@@ -633,14 +633,14 @@ fn a_resumed_row_is_rejudged_from_its_cached_fit_not_from_its_journalled_verdict
     // `passed: true`. The verdict is a function of the fit and this run's
     // options, so the cached fit is re-judged and the row is only a cache.
     //
-    // Three rows, so the test straddles the choice both ways and pins the one
-    // case where the row *is* all there is:
+    // Three rows, so the test straddles the choice both ways:
     //   `a`   — the row says failed, the cached fit passes   → passes
     //   `bb`  — the row says passed, the cached fit now fails → fails
-    //   `ccc` — the row says failed and its fit file is gone  → the row stands
-    // A resume that kept every row agrees with the fix on `ccc` alone; one that
-    // re-judged every row agrees on `a` and `bb` alone and produces a verdict
-    // for `ccc` out of nothing.
+    //   `ccc` — the row says failed, with a criterion an older build scored,
+    //           and its fit file is gone                     → refitted (#3421)
+    // A row that never produced a fit (a model failure) is the one case where
+    // the row is all there is; that is
+    // `a_resume_refits_an_environment_failure_and_trusts_a_model_failure`.
     let dir = tempfile::tempdir().expect("tempdir");
     let candidates = vec![
         candidate("a", "[parameters]\ntheta CL = 1\n"),
@@ -659,7 +659,10 @@ fn a_resumed_row_is_rejudged_from_its_cached_fit_not_from_its_journalled_verdict
     );
 
     // Age the journal: flip `a` and `ccc` to a failure the current gate does
-    // not produce, and leave `bb` as the pass it was.
+    // not produce, and leave `bb` as the pass it was. `ccc`'s criterion is the
+    // one an older definition gave (#3399 moved the prior penalty out of
+    // `bic_mixed` under the same manifest key): low enough to win the ranking.
+    const STALE_CRITERION: f64 = 1.0;
     let path = journal::journal_path(dir.path());
     let stale = "converged: a verdict the previous build wrote".to_string();
     let aged: Vec<String> = journal::read_records(&path)
@@ -669,6 +672,9 @@ fn a_resumed_row_is_rejudged_from_its_cached_fit_not_from_its_journalled_verdict
                 record.passed = false;
                 record.failures = vec![stale.clone()];
             }
+            if record.id == "ccc" {
+                record.criterion = Some(STALE_CRITERION);
+            }
             serde_json::to_string(&record).expect("serialize")
         })
         .collect();
@@ -677,18 +683,15 @@ fn a_resumed_row_is_rejudged_from_its_cached_fit_not_from_its_journalled_verdict
     let bb_hash = &first.results[1].hash;
     let mut unconverged = converged_fit(102.0);
     unconverged.converged = false;
-    std::fs::write(
-        journal::fit_path(dir.path(), bb_hash),
-        serde_json::to_string(&unconverged).expect("serialize"),
-    )
-    .expect("write fit");
+    std::fs::write(journal::fit_path(dir.path(), bb_hash), unconverged.to_json_value().to_string())
+        .expect("write fit");
     // …and `ccc` has no cached fit to re-judge.
     std::fs::remove_file(journal::fit_path(dir.path(), &first.results[2].hash)).expect("rm");
 
     let resumed_options = RunOptions { resume: true, ..options };
     let (resumed, fitted) = run_over(dir.path(), &candidates, &resumed_options);
-    assert!(fitted.is_empty(), "a journalled candidate was refitted: {fitted:?}");
-    assert_eq!((resumed.fitted, resumed.reused), (0, 3));
+    assert_eq!(fitted, vec!["ccc"], "only the candidate whose fit is gone is refitted");
+    assert_eq!((resumed.fitted, resumed.reused), (1, 2));
 
     let [a, bb, ccc] = resumed.results.as_slice() else {
         panic!("expected three results, got {}", resumed.results.len());
@@ -705,15 +708,17 @@ fn a_resumed_row_is_rejudged_from_its_cached_fit_not_from_its_journalled_verdict
         bb.verdict.failures
     );
     assert!(bb.verdict.failures.iter().all(|f| f != &stale));
-    assert!(ccc.fit.is_none(), "`ccc`'s fit file was deleted");
+    assert!(!ccc.reused && ccc.fit.is_some(), "`ccc` was refitted, not read off its row");
     assert!(
-        !ccc.verdict.passed && ccc.verdict.failures == vec![stale.clone()],
-        "`ccc` has no fit to re-judge, so its row is the verdict: {:?}",
+        ccc.verdict.passed && ccc.verdict.failures.is_empty(),
+        "`ccc` carried its journalled verdict instead of its refit's: {:?}",
         ccc.verdict.failures
     );
-    // The criterion is re-scored off the fit for the same reason.
+    // The criterion is re-scored off the fit for the same reason, and never
+    // read off the row: `ccc` is ranked on its refit, not on the stale number.
     assert_eq!(a.criterion, converged_fit(101.0).ofv);
     assert_eq!(bb.criterion, unconverged.ofv);
+    assert_eq!(ccc.criterion, converged_fit(103.0).ofv);
 }
 
 #[test]

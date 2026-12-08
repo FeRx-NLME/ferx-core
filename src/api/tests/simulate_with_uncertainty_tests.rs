@@ -185,8 +185,8 @@ pub(super) fn tv_refusal(model: &CompiledModel, pop: &Population, block: &str) -
 #[cfg(feature = "survival")]
 #[test]
 fn binary_tv_covariate_refusal_names_the_lowest_cmt_on_every_compile() {
+    use crate::model_tests::survival::endpoint_order_test_helpers::COMPILES;
     use crate::parser::model_parser::parse_model_string;
-    use crate::survival::endpoint_order_test_helpers::COMPILES;
     let block = |name: &str, cmt: usize| {
         format!("[binary_model {name}]\n  cmt   = {cmt}\n  logit = TH0 + THX * X\n")
     };
@@ -329,37 +329,115 @@ fn analytic_hazard_ignores_tv_covariate_it_does_not_reference() {
     );
 }
 
+/// A joint PK-TTE model: `V` reads `WT`, and `central / V` is in the hazard; `KE` reads `AGE`
+/// and drives an `effect` state the hazard never reads. `VISIT` is read by nothing.
+#[cfg(feature = "survival")]
+const ODE_HAZARD_TV: &str = r"
+[parameters]
+  theta TVCL(1.0, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 500.0)
+  theta TVKE(0.5, 0.01, 10.0)
+  theta TVH0(0.01, 1e-5, 10.0)
+  theta TVBETA(0.5, -10.0, 10.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.05 (sd)
+[individual_parameters]
+  CL   = TVCL * exp(ETA_CL)
+  V    = TVV * (WT / 70)
+  KE   = TVKE * (AGE / 40)
+  H0   = TVH0
+  BETA = TVBETA
+[structural_model]
+  ode(obs_cmt=central, states=[central, effect])
+[odes]
+  d/dt(central) = -(CL/V) * central
+  d/dt(effect)  = KE * (central - effect)
+[event_model]
+  cmt    = 3
+  hazard = H0 * exp(BETA * (central / V))
+[error_model]
+  DV ~ proportional(PROP_ERR)
+";
+
+/// #3155: the ODE-accumulated arm refuses a time-varying column only when it reaches the
+/// cumulative-hazard state's dependency slice. Both sides in one test: `WT` (read by `V`,
+/// which `central / V` in the hazard reads) is refused naming `V`; `VISIT` (read by nothing)
+/// and `AGE` (read by `KE`, which only the unread `effect` state sees) are accepted, alone
+/// and together.
+///
+/// Mutations: restore "refuse on `tv[0]`" and the accepted cells die (on main `VISIT` was
+/// refused); return `Ok(None)` unconditionally and the `WT` cell dies; take the slice of
+/// every state instead of the accumulator's and the `AGE` cell dies.
 #[cfg(feature = "survival")]
 #[test]
-fn ode_accumulated_hazard_rejects_any_time_varying_covariate() {
-    // The survival ODE solve freezes the whole PK-parameter vector at t=0, so ANY
-    // time-varying covariate corrupts the drug-driven hazard — even one not listed in
-    // `hazard_covariates` (empty for the ODE variant).
-    let mut model = parse_tte_hazard_cov_model();
-    model.endpoints.insert(
-        2,
-        crate::types::EndpointLikelihood::Tte {
-            hazard: crate::types::HazardSpec::OdeAccumulated { chz_state: 0 },
-            recurrence: crate::types::TteRecurrence::Single,
-            hazard_covariates: Vec::new(),
-            hazard_program: None,
-        },
-    );
-    let pop = tte_cov_snapshot_pop(
-        "S9",
-        vec![HashMap::from([("WT".to_string(), 70.0)]), HashMap::from([("WT".to_string(), 90.0)])],
-    );
+fn ode_accumulated_hazard_refuses_only_a_covariate_reaching_the_hazard() {
+    use crate::parser::model_parser::parse_model_string;
+    let model = parse_model_string(ODE_HAZARD_TV).expect("joint PK-TTE model parses");
+    let snaps = |varying: &[&str]| {
+        (0..2)
+            .map(|k| {
+                let mut m = HashMap::from([
+                    ("WT".to_string(), 70.0),
+                    ("AGE".to_string(), 40.0),
+                    ("VISIT".to_string(), 1.0),
+                ]);
+                for &c in varying {
+                    *m.get_mut(c).unwrap() += 10.0 * k as f64;
+                }
+                m
+            })
+            .collect::<Vec<_>>()
+    };
+    for accepted in [&["VISIT"][..], &["AGE"], &["AGE", "VISIT"]] {
+        let pop = tte_cov_snapshot_pop("S9", snaps(accepted));
+        assert_eq!(pop.subjects[0].time_varying_covariate_names().len(), accepted.len());
+        let diags = check_survival_tv_covariates(&model, &pop);
+        assert!(diags.is_empty(), "{accepted:?} cannot reach the hazard: {diags:?}");
+    }
+    // `AGE` sorts before `WT`, so a check that named the first varying column would name it.
+    let pop = tte_cov_snapshot_pop("S9", snaps(&["AGE", "VISIT", "WT"]));
     let msg = tv_refusal(&model, &pop, "event_model");
     assert_eq!(
         msg,
-        "[event_model] on CMT=2: the ODE-accumulated (joint PK-TTE) hazard is integrated with \
-         covariates frozen at their t=0 baseline, but covariate `WT` is time-varying for \
-         subject `S9`. Time-varying covariates on a drug-driven hazard are not yet supported \
-         (#741). Hold the covariate constant within each subject for now.",
+        "[event_model] on CMT=3: the ODE-accumulated (joint PK-TTE) hazard is integrated with \
+         the individual parameters at their baseline covariate values, but `V` reads covariate \
+         `WT`, which is time-varying for subject `S9`, and the [odes] RHS reads it. \
+         Time-varying covariates on the disposition a drug-driven hazard reads are not yet \
+         supported (#741): the Gaussian predictions evaluate `[individual_parameters]` at \
+         every record while the hazard pass keeps the baseline value. Hold `WT` constant \
+         within each subject for now.",
         "the whole text (#1774)"
     );
-    assert!(msg.contains("WT"), "must name the covariate: {msg}");
-    assert!(msg.contains("#741"), "must cite the issue: {msg}");
+}
+
+/// #3155: without a compiled `[odes]` program, whether a time-varying covariate reaches the
+/// ODE-accumulated hazard cannot be decided, so the arm fails closed on the first one, even
+/// `VISIT`, which the parsed model shows reaches nothing.
+///
+/// Mutation: map `Err(())` to "accept" and this dies.
+#[cfg(feature = "survival")]
+#[test]
+fn ode_accumulated_hazard_tv_check_fails_closed_without_the_ode_program() {
+    use crate::parser::model_parser::parse_model_string;
+    let mut model = parse_model_string(ODE_HAZARD_TV).expect("joint PK-TTE model parses");
+    let pop = tte_cov_snapshot_pop(
+        "S9",
+        vec![
+            HashMap::from([("VISIT".to_string(), 1.0)]),
+            HashMap::from([("VISIT".to_string(), 2.0)]),
+        ],
+    );
+    assert!(check_survival_tv_covariates(&model, &pop).is_empty(), "control");
+    model.ode_spec.as_mut().expect("ODE model").rhs_program = None;
+    assert_eq!(
+        tv_refusal(&model, &pop, "event_model"),
+        "[event_model] on CMT=3: covariate `VISIT` is time-varying for subject `S9`, and this \
+         model's ODE-accumulated (joint PK-TTE) hazard is integrated at the baseline covariate \
+         values, but it has no compiled `[odes]` / `[individual_parameters]` program, so \
+         whether the covariate reaches that solve cannot be determined (#3155). Build the \
+         model through `parse_model_string` / `parse_model_file`, or hold the covariate \
+         constant within each subject."
+    );
 }
 
 /// The CTMM text (#759): a time-varying covariate on a transition intensity is refused on
@@ -384,10 +462,10 @@ fn ctmm_intensity_time_varying_covariate_is_rejected() {
     assert_eq!(
         msg,
         "[markov_model] on CMT=2: a transition intensity references covariate `WT`, which is \
-         time-varying for subject `S3`. Time-varying covariates on the generator are not yet \
-         supported — the generator is evaluated at the baseline covariate value \
-         (time-homogeneous CTMM), so the fit would silently use the wrong intensity (#741). A \
-         drug-driven Q(t) is Phase 6; use a time-constant (baseline) covariate for now."
+         time-varying for subject `S3`. Time-varying covariates on the transition intensities \
+         are not yet supported — they are evaluated at the baseline covariate value, so the \
+         fit would silently use the wrong intensity (#741). Use a time-constant (baseline) \
+         covariate for now."
     );
     assert!(
         check_survival_tv_covariates(&model, &tte_cov_snapshot_pop("S3", snaps(70.0))).is_empty(),
@@ -623,6 +701,7 @@ pub(super) fn synthetic_fit(template: &ModelParameters) -> FitResult {
         sir_ci_kappa: None,
         sir_ess: None,
         sir_resamples_packed: None,
+        sir_resamples_columns: None,
         importance_sampling: None,
         saem_objective: None,
         impmap_trace: None,
@@ -638,6 +717,7 @@ pub(super) fn synthetic_fit(template: &ModelParameters) -> FitResult {
         shrinkage_kappa: vec![],
         shrinkage_kappa_by_occ: vec![],
         ebe_kappas: vec![],
+        ebe_kappa_occasions: Vec::new(),
         kappa_levels: Vec::new(),
         ebe_kappas_by_level: Vec::new(),
         saem_mu_ref_m_step_evals_saved: None,
@@ -675,6 +755,9 @@ pub(super) fn synthetic_fit(template: &ModelParameters) -> FitResult {
         kappa_param_types: Vec::new(),
         data_bindings: Default::default(),
         theta_transform: vec![],
+        theta_lower: Vec::new(),
+        sigma_log_scale: Vec::new(),
+        sigma_magnitude: Vec::new(),
         sigma_types: vec![],
         cov_eigenvalues: None,
         cov_condition_number: None,
@@ -709,6 +792,7 @@ pub(super) fn synthetic_fit(template: &ModelParameters) -> FitResult {
         scoring_settings: None,
         imp_seed: None,
         npde_seed: None,
+        npde_match: None,
         bloq_method: "drop".to_string(),
         outer_maxiter: 0,
         outer_gtol: 0.0,
@@ -735,10 +819,14 @@ pub(super) fn synthetic_fit(template: &ModelParameters) -> FitResult {
 }
 
 // ── #785 / #786 flip-flop follow-up fixtures & tests ─────────────────────────
-// A twin-*less* transit / IG closed form whose *typical* parameters are IN-DOMAIN
-// (`ke = CL/V` below the tilting abscissa) — so it passes the η=0 fit-start reject —
-// but which a large positive `ETA_CL` drives into the flip-flop regime. ke0 = 0.5/4 =
-// 0.125 < KTR = (3+1)/20 = 0.2.
+// A twin-*less* IG closed form whose *typical* parameters are IN-DOMAIN (`ke = CL/V` below
+// the tilting abscissa) — so it passes the η=0 fit-start reject — but which a large positive
+// `ETA_CL` drives into the flip-flop regime. ke0 = 0.5/4 = 0.125 < 1/(2·MTT·CV²) = 0.2.
+//
+// Until #3258 these were transit fixtures; transit has no flip-flop regime now, so they are IG
+// with `CV² = 1/(2(n+1))`, which puts IG's abscissa `1/(2·MTT·CV²)` at transit's
+// `KTR = (n+1)/MTT` for every MTT: the same switch, so the same draws cross. The counts measured
+// on the transit fixtures were re-measured on these.
 // Genuinely twin-less: a user `[scaling]` block declines the ODE-twin desugar. (A
 // `lagtime=`/`f=` mapping no longer declines it — those auto-route now, #735 — so a
 // `[scaling]` form is what keeps this the twin-less case the #785 EBE warning targets.)
@@ -746,7 +834,7 @@ pub(super) fn synthetic_fit(template: &ModelParameters) -> FitResult {
 // `pk` block's built-in concentration output. (Using the volume `V` would divide by V a
 // second time and emit the #712 double-scale warning; the flip-flop detection keys off
 // `CL/V`, so the scale value is otherwise immaterial here.)
-pub(super) const INDOMAIN_TWINLESS_TRANSIT_SRC: &str = "\
+pub(super) const INDOMAIN_TWINLESS_IG_SWITCH_SRC: &str = "\
 [parameters]
   theta TVCL(0.5, 0.001, 50.0)
   theta TVV(4.0, 0.1, 500.0)
@@ -758,11 +846,11 @@ pub(super) const INDOMAIN_TWINLESS_TRANSIT_SRC: &str = "\
 [individual_parameters]
   CL = TVCL * exp(ETA_CL)
   V = TVV
-  NTR = TVNTR
+  CV2 = 1 / (2 * (TVNTR + 1))
   MTT = TVMTT
 
 [structural_model]
-  pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)
+  pk one_cpt_ig(cl=CL, v=V, mat=MTT, cv2=CV2)
 
 [scaling]
   obs_scale = 1
@@ -822,6 +910,24 @@ const PLAIN_TWIN_TRANSIT_SRC: &str = "\
   DV ~ proportional(PROP)
 ";
 
+/// The transit model an IG-switch fixture was converted from (#3258): the same parameters with
+/// `transit(n, mtt)` absorption, which has no flip-flop regime — the negative of every test
+/// below that pins a flip-flop diagnostic.
+fn as_transit(src: &str) -> String {
+    let out = src
+        .replace("  CV2 = 1 / (2 * (TVNTR + 1))\n", "  NTR = TVNTR\n")
+        .replace(
+            "pk one_cpt_ig(cl=CL, v=V, mat=MTT, cv2=CV2)",
+            "pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)",
+        )
+        .replace(
+            "pk two_cpt_ig(cl=CL, v1=V1, q=Q, v2=V2, mat=MTT, cv2=CV2)",
+            "pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)",
+        );
+    assert!(out.contains("_transit("), "not an IG-switch fixture");
+    out
+}
+
 pub(super) fn parse_fixture(src: &str) -> CompiledModel {
     crate::parser::model_parser::parse_full_model(src).expect("fixture model parses").model
 }
@@ -830,14 +936,15 @@ fn eta_vec(values: &[f64]) -> nalgebra::DVector<f64> {
     nalgebra::DVector::from_column_slice(values)
 }
 
-/// #785: a twin-less transit closed form in-domain at η=0 but whose second
-/// subject's fitted EBE (`ETA_CL = 0.6` → CL/V = 0.911/4 = 0.228 ≥ KTR = 0.2)
+/// #785: a twin-less IG closed form in-domain at η=0 but whose second
+/// subject's fitted EBE (`ETA_CL = 0.6` → CL/V = 0.911/4 = 0.228 ≥ 0.2)
 /// crosses the flip-flop boundary must surface a typed `FlipFlop` warning naming
-/// that subject — the silent-degeneration case the η=0 reject cannot catch.
+/// that subject — the silent-degeneration case the η=0 reject cannot catch. The same
+/// fixture as transit raises nothing (#3258): its closed form serves the crossing EBE.
 #[test]
-fn flip_flop_ebe_warning_fires_for_twinless_transit_crosser() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
-    assert!(model.absorption_ode_equivalent.is_none(), "a [scaling] transit model is twin-less");
+fn flip_flop_ebe_warning_fires_for_a_twinless_crosser_and_never_for_transit() {
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
+    assert!(model.absorption_ode_equivalent.is_none(), "a [scaling] IG model is twin-less");
     // The inert `obs_scale = 1` must not double-scale the `pk` block's built-in concentration
     // output: no #712 volume double-scale warning (reverting to `obs_scale = V` would
     // reintroduce it and this pins that regression).
@@ -855,7 +962,7 @@ fn flip_flop_ebe_warning_fires_for_twinless_transit_crosser() {
     assert_eq!(entry.category, crate::types::WarningCode::FlipFlop);
     assert_eq!(entry.message, msg);
     assert!(msg.contains("flip-flop regime"), "wording: {msg}");
-    assert!(msg.contains("transit()"), "transit ODE hint: {msg}");
+    assert!(msg.contains("igd()") && !msg.contains("transit"), "IG ODE hint: {msg}");
     assert!(msg.contains("S2"), "must name the crossing subject: {msg}");
     assert!(!msg.contains("S1"), "must not name the in-domain subject: {msg}");
     // The real emitter's message must itself classify to `flip_flop` — pins the
@@ -864,6 +971,12 @@ fn flip_flop_ebe_warning_fires_for_twinless_transit_crosser() {
     let details = entry.details.expect("native entry carries details");
     assert_eq!(details["phase"], "ebe");
     assert_eq!(details["subjects"], serde_json::json!(["S2"]));
+    let transit = parse_fixture(&as_transit(INDOMAIN_TWINLESS_IG_SWITCH_SRC));
+    assert!(
+        absorption_flip_flop_ebe_warning(&transit, &pop, &transit.default_params.theta, &eta_hats)
+            .is_none(),
+        "#3258: a transit crosser is served, so nothing warns"
+    );
 }
 
 /// #785: the IG closed form takes the same path, with IG-specific wording.
@@ -891,7 +1004,7 @@ fn flip_flop_ebe_warning_fires_for_twinless_ig_crosser() {
 /// #785: every subject in-domain at its EBE → no warning.
 #[test]
 fn flip_flop_ebe_warning_silent_when_all_in_domain() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let pop = tiny_population();
     // CL/V = 0.5·e^{0.1}/4 = 0.138 < 0.2 for both.
     let eta_hats = [eta_vec(&[0.0]), eta_vec(&[0.1])];
@@ -931,7 +1044,7 @@ fn flip_flop_ebe_warning_silent_for_non_absorption() {
 /// warning — proving the guard, not a panic.
 #[test]
 fn flip_flop_ebe_warning_skips_wrong_length_eta() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let pop = tiny_population();
     // S1 valid (in-domain, len 1); S2 has a zero-length eta (≠ n_eta = 1).
     let eta_hats = [eta_vec(&[0.0]), eta_vec(&[])];
@@ -946,7 +1059,7 @@ fn flip_flop_ebe_warning_skips_wrong_length_eta() {
 /// draws are skipped; the rest still yield rows.
 #[test]
 fn uncertainty_skips_flip_flop_draws_without_panicking() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let pop = tiny_population();
     let mut fit = synthetic_fit(&model.default_params);
     // Inflate the log-TVCL variance (packed index 0) so a good fraction of draws
@@ -1037,9 +1150,9 @@ fn skip_run(model: &CompiledModel, var: f64, n: usize, seed: u64) -> (String, Ve
     (only_skip_warning(&out.warnings).to_string(), skipped)
 }
 
-// 2-cpt transit, in-domain at the point estimate: k10 = k12 = 0.125, k21 = 0.0625 →
+// 2-cpt IG-switch (was transit), in-domain at the point estimate: k10 = k12 = 0.125, k21 = 0.0625 →
 // α ≈ 0.285 < KTR = (3+1)/10 = 0.4. Twin-less through the inert `[scaling]` block.
-const INDOMAIN_TWINLESS_TRANSIT_2CPT_SRC: &str = "\
+const INDOMAIN_TWINLESS_IG_SWITCH_2CPT_SRC: &str = "\
 [parameters]
   theta TVCL(0.5, 0.001, 50.0)
   theta TVV1(4.0, 0.1, 500.0)
@@ -1055,11 +1168,11 @@ const INDOMAIN_TWINLESS_TRANSIT_2CPT_SRC: &str = "\
   V1 = TVV1
   Q = TVQ
   V2 = TVV2
-  NTR = TVNTR
+  CV2 = 1 / (2 * (TVNTR + 1))
   MTT = TVMTT
 
 [structural_model]
-  pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)
+  pk two_cpt_ig(cl=CL, v1=V1, q=Q, v2=V2, mat=MTT, cv2=CV2)
 
 [scaling]
   obs_scale = 1
@@ -1107,14 +1220,15 @@ const INDOMAIN_TWINLESS_IG_2CPT_SRC: &str = "\
   DV ~ proportional(PROP)
 ";
 
-/// #1485: every sentence of the skip warning, on all three families, with both sides of
-/// each wording gate asserted in the same test — transit vs IG (domain + ODE rewrite) and
-/// 1-cpt vs 2-cpt (the confluent-eigenvalue clause).
+/// #1485: every sentence of the skip warning, on three IG fixtures, with both sides of the
+/// 1-cpt vs 2-cpt wording gate (the confluent-eigenvalue clause) asserted in the same test. The
+/// transit-vs-IG wording gate is gone with transit's flip-flop regime (#3258): the two IG-switch
+/// fixtures as transit skip no draw at all (asserted last).
 #[test]
 fn uncertainty_skip_warning_wording_per_family() {
-    let transit = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let transit = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let ig = parse_fixture(INDOMAIN_TWINLESS_IG_SRC);
-    let transit2 = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_2CPT_SRC);
+    let transit2 = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_2CPT_SRC);
     assert!(transit2.absorption_ode_equivalent.is_none(), "twin-less");
     assert!(
         check_absorption_flip_flop_no_twin(
@@ -1131,9 +1245,9 @@ fn uncertainty_skip_warning_wording_per_family() {
     let (t2, t2_skipped) = skip_run(&transit2, 4.0, 30, 7);
 
     for (msg, skipped, n_name) in [
-        (&t1, &t1_skipped, "one_cpt_transit"),
+        (&t1, &t1_skipped, "one_cpt_ig"),
         (&ig1, &ig1_skipped, "one_cpt_ig"),
-        (&t2, &t2_skipped, "two_cpt_transit"),
+        (&t2, &t2_skipped, "two_cpt_ig"),
     ] {
         // Count + indices sentence: exactly the draws missing from the rows.
         let list = skipped.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", ");
@@ -1158,19 +1272,39 @@ fn uncertainty_skip_warning_wording_per_family() {
         assert_eq!(entry.category, crate::types::WarningCode::UncertaintyDrawsSkipped);
         assert_eq!(entry.severity, crate::types::WarningSeverity::Warning);
     }
-    // Transit vs IG: the domain and the ODE rewrite.
-    for m in [&t1, &t2] {
-        assert!(m.contains("transit rate KTR = (n+1)/mtt"), "{m}");
-        assert!(m.contains("explicit ODE `transit()` model"), "{m}");
-        assert!(!m.contains("igd()") && !m.contains("MAT"), "{m}");
+    // The domain and the ODE rewrite are IG's, and nothing names transit.
+    for m in [&t1, &ig1, &t2] {
+        assert!(m.contains("disposition rate ≥ 1/(2·MAT·CV²)"), "{m}");
+        assert!(m.contains("explicit ODE `igd()` model"), "{m}");
+        assert!(!m.contains("KTR") && !m.contains("transit"), "{m}");
     }
-    assert!(ig1.contains("disposition rate ≥ 1/(2·MAT·CV²)"), "{ig1}");
-    assert!(ig1.contains("explicit ODE `igd()` model"), "{ig1}");
-    assert!(!ig1.contains("KTR") && !ig1.contains("transit()"), "{ig1}");
     // 1-cpt vs 2-cpt: only a 2-cpt model has a confluent-eigenvalue edge.
     assert!(t2.contains("or with coincident disposition eigenvalues"), "{t2}");
     assert!(!t1.contains("coincident"), "{t1}");
     assert!(!ig1.contains("coincident"), "{ig1}");
+    // #3258: as transit, the same runs skip nothing.
+    for src in [INDOMAIN_TWINLESS_IG_SWITCH_SRC, INDOMAIN_TWINLESS_IG_SWITCH_2CPT_SRC] {
+        let m = parse_fixture(&as_transit(src));
+        let mut fit = synthetic_fit(&m.default_params);
+        if let Some(cov) = fit.covariance_matrix.as_mut() {
+            cov[(0, 0)] = 4.0;
+        }
+        let opts = SimulateUncertaintyOptions {
+            n_uncertainty_draws: 30,
+            n_sim_per_draw: 1,
+            method: UncertaintyMethod::Asymptotic,
+            seed: Some(7),
+            horizon: None,
+        };
+        let out = simulate_with_uncertainty_diag(&m, &tiny_population(), &fit, &opts)
+            .expect("transit runs every draw");
+        assert!(
+            !out.warnings.iter().any(|w| w.contains("flip-flop")),
+            "{:?}: {:?}",
+            m.pk_model,
+            out.warnings
+        );
+    }
 }
 
 /// The M1 transit fixture with `[scaling]` swapped for an individual parameter named after
@@ -1179,7 +1313,7 @@ fn uncertainty_skip_warning_wording_per_family() {
 /// [`crate::types::absorption_twin_decline_reason`]. One builder for the two tests that need
 /// that distinction (#1485's skip warning and #1823's tally).
 fn declined_twin_transit_src() -> String {
-    INDOMAIN_TWINLESS_TRANSIT_SRC
+    INDOMAIN_TWINLESS_IG_SWITCH_SRC
         .replace("  MTT = TVMTT\n", "  MTT = TVMTT\n  CENTRAL = TVX\n")
         .replace(
             "  theta TVMTT(20.0, 0.05, 200.0)\n",
@@ -1199,7 +1333,7 @@ fn uncertainty_skip_warning_carries_the_twin_decline_clause() {
         crate::types::absorption_twin_decline_reason(&declined).is_some(),
         "the twin was built and declined"
     );
-    let scaling = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let scaling = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     assert!(crate::types::absorption_twin_decline_reason(&scaling).is_none());
 
     let clause = "its twin was built and then rejected by its own parse";
@@ -1212,10 +1346,11 @@ fn uncertainty_skip_warning_carries_the_twin_decline_clause() {
 
 /// #1485: an in-domain point estimate whose every draw is skipped is refused rather than
 /// returning an empty `Ok`. Fixture chosen by measurement: point estimate TVCL = 0.75 (ke =
-/// 0.1875 < KTR = 0.2) with a log-variance wide enough that, at this seed, all draws cross.
+/// 0.1875 < 0.2) with a log-variance wide enough that, at this seed, all draws cross. The same
+/// run on the transit model simulates every draw (#3258: no draw is in a domain it lacks).
 #[test]
 fn uncertainty_refuses_when_every_draw_is_skipped() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let pop = tiny_population();
     let mut params = model.default_params.clone();
     params.theta[0] = 0.75;
@@ -1233,11 +1368,15 @@ fn uncertainty_refuses_when_every_draw_is_skipped() {
     };
     let err = simulate_with_uncertainty_diag(&model, &pop, &fit, &opts)
         .expect_err("every draw skipped must be refused");
-    assert_eq!(err.code(), Some("E_TRANSIT_FLIP_FLOP"), "{err}");
+    assert_eq!(err.code(), Some("E_IG_FLIP_FLOP"), "{err}");
     let msg = err.to_string();
     assert!(msg.contains(&format!("all {ALL_SKIP_N} uncertainty draws")), "{msg}");
     assert!(msg.contains("although the point estimate is in-domain"), "{msg}");
-    assert!(msg.contains("First draw: one_cpt_transit"), "{msg}");
+    assert!(msg.contains("First draw: one_cpt_ig"), "{msg}");
+    let transit = parse_fixture(&as_transit(INDOMAIN_TWINLESS_IG_SWITCH_SRC));
+    let ran = simulate_with_uncertainty_diag(&transit, &pop, &fit, &opts)
+        .expect("#3258: transit simulates every draw");
+    assert!(!ran.warnings.iter().any(|w| w.contains("W_UNCERTAINTY_DRAWS_SKIPPED")), "{ran:?}");
     assert!(!msg.contains("W_UNCERTAINTY_DRAWS_SKIPPED"), "{msg}");
     // Straddle on the `k = n` boundary: the same fixture at a seed that skips n − 1 draws
     // still runs, and says so — a refusal at `k ≥ n − 1` reddens this half.
@@ -1293,15 +1432,15 @@ const ALL_SKIP_VAR: f64 = 0.01;
 const ALL_SKIP_N: usize = 5;
 const ALL_SKIP_SEED: u64 = 9;
 
-/// #1485: a point estimate that is itself in the flip-flop regime of a twin-less transit
+/// #1485: a point estimate that is itself in the flip-flop regime of a twin-less IG
 /// closed form is refused with the code `simulate()` gives at that θ, before any draw —
-/// pre-fix it returned `Ok` with 28 of 30 draws skipped.
+/// pre-fix it returned `Ok` with 28 of 30 draws skipped. As transit it is not refused (#3258).
 #[test]
 fn uncertainty_refuses_a_flip_flop_point_estimate() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let pop = tiny_population();
     let mut params = model.default_params.clone();
-    params.theta[0] = 1.0; // TVCL = 1.0 → ke = 0.25 ≥ KTR = 0.2
+    params.theta[0] = 1.0; // TVCL = 1.0 → ke = 0.25 ≥ 0.2
     let mut fit = synthetic_fit(&params);
     if let Some(cov) = fit.covariance_matrix.as_mut() {
         cov[(0, 0)] = 0.01;
@@ -1315,11 +1454,14 @@ fn uncertainty_refuses_a_flip_flop_point_estimate() {
     };
     let err = simulate_with_uncertainty_diag(&model, &pop, &fit, &opts)
         .expect_err("a flip-flop point estimate must be refused");
-    assert_eq!(err.code(), Some("E_TRANSIT_FLIP_FLOP"), "{err}");
+    assert_eq!(err.code(), Some("E_IG_FLIP_FLOP"), "{err}");
     // The same refusal `simulate()` gives at that θ — not the all-draws-skipped one.
     let point = simulate(&model, &pop, &params, 1).expect_err("simulate refuses too");
     assert_eq!(err.to_string(), point.to_string());
     assert!(!err.to_string().contains("uncertainty draws"), "{err}");
+    let transit = parse_fixture(&as_transit(INDOMAIN_TWINLESS_IG_SWITCH_SRC));
+    simulate_with_uncertainty_diag(&transit, &pop, &fit, &opts)
+        .expect("#3258: a transit flip-flop point estimate is served");
 }
 
 // ── #1823 simulated-η flip-flop tally ────────────────────────────────────────
@@ -1338,7 +1480,7 @@ fn uncertainty_refuses_a_flip_flop_point_estimate() {
 ///
 /// This is the oracle `ipred == 0.0` cannot be, because a clamped individual is only
 /// literally zero when nothing is layered on the closed form's output afterwards
-/// (`validation::clamp_shows_as_literal_zero`) — measured on `TWINLESS_TRANSIT_INIT_SRC`,
+/// (`validation::clamp_shows_as_literal_zero`) — measured on `TWINLESS_IG_SWITCH_INIT_SRC`,
 /// where 27 individuals are clamped and not one row reads 0.
 fn dose_free(pop: &Population) -> Population {
     let mut out = pop.clone();
@@ -1408,7 +1550,7 @@ fn the_documented_warning_example_is_the_message_the_code_emits() {
     let quoted = normalize_ws(&page[start..end]);
 
     // The real thing, at the fixture and seed the page names.
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let (msg, clamped, total) = clamped_run(&model, 0.09, 300, 7);
     assert_eq!((clamped, total), (27, 600), "the page's 27 of 600");
     let emitted = normalize_ws(&msg.expect("the fixture reports"));
@@ -1449,10 +1591,10 @@ fn normalize_ws(s: &str) -> String {
 /// discriminator rather than a second copy of the first.
 #[test]
 fn simulated_flip_flop_tally_skips_a_nonfinite_individual() {
-    let cl_only = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let cl_only = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     // Same fixture with η on V as well, so a huge draw overflows both and the ratio is NaN.
     let cl_and_v = parse_fixture(
-        &INDOMAIN_TWINLESS_TRANSIT_SRC.replace("  V = TVV\n", "  V = TVV * exp(ETA_CL)\n"),
+        &INDOMAIN_TWINLESS_IG_SWITCH_SRC.replace("  V = TVV\n", "  V = TVV * exp(ETA_CL)\n"),
     );
     let pop = tiny_population();
     let subject = &pop.subjects[0];
@@ -1554,17 +1696,18 @@ fn simulated_flip_flop_message_holds_where_the_clamp_was_not_the_cause() {
 
     // ── 1. lagtime past every observation ───────────────────────────────────────────
     let lagged = parse_fixture(
-        &INDOMAIN_TWINLESS_TRANSIT_SRC
+        &INDOMAIN_TWINLESS_IG_SWITCH_SRC
             .replace("  MTT = TVMTT\n", "  MTT = TVMTT\n  LAG = TVLAG\n")
             .replace(
                 "  theta TVMTT(20.0, 0.05, 200.0)\n",
                 "  theta TVMTT(20.0, 0.05, 200.0)\n  theta TVLAG(50.0, 0.0, 500.0)\n",
             )
             .replace(
-                "pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)",
-                "pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT, lagtime=LAG)",
+                "pk one_cpt_ig(cl=CL, v=V, mat=MTT, cv2=CV2)",
+                "pk one_cpt_ig(cl=CL, v=V, mat=MTT, cv2=CV2, lagtime=LAG)",
             ),
     );
+    assert!(lagged.has_lagtime(), "the lag is bound");
     assert!(
         lagged.absorption_ode_equivalent.is_none(),
         "the `[scaling]` block declines the twin even with a `lagtime=` binding (#735)"
@@ -1596,7 +1739,7 @@ fn simulated_flip_flop_message_holds_where_the_clamp_was_not_the_cause() {
 
     // ── 2. an η-dependent obs_scale going non-positive ──────────────────────────────
     let scaled = parse_fixture(
-        &INDOMAIN_TWINLESS_TRANSIT_SRC.replace("  obs_scale = 1\n", "  obs_scale = 1 - ETA_CL\n"),
+        &INDOMAIN_TWINLESS_IG_SWITCH_SRC.replace("  obs_scale = 1\n", "  obs_scale = 1 - ETA_CL\n"),
     );
     let theta = scaled.default_params.theta.clone();
     for (eta, want_finite) in [(0.0_f64, true), (0.6, true), (2.0, false)] {
@@ -1624,7 +1767,7 @@ fn simulated_flip_flop_message_holds_where_the_clamp_was_not_the_cause() {
 #[test]
 #[should_panic(expected = "the dose-free oracle is degenerate on this fixture")]
 fn dose_free_oracle_rejects_a_degenerate_fixture() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let rows = flip_flop_rows(&model, 1e-4, 2, 7);
     assert!(!rows.is_empty(), "the fixture emits rows");
     // `rows` against itself: matched == total, which must be refused.
@@ -1718,7 +1861,7 @@ fn clamped_run(
 // in-domain at η = 0 (same ke = 0.125 < KTR = 0.2 as the M1 fixture). The init baseline
 // `BASE / V = 10` is layered on the closed form's output *after* the flip-flop clamp, so a
 // clamped individual's rows are the baseline's decay, not zeros (#1823 review r1).
-const TWINLESS_TRANSIT_INIT_SRC: &str = "\
+const TWINLESS_IG_SWITCH_INIT_SRC: &str = "\
 [parameters]
   theta TVCL(0.5, 0.001, 50.0)
   theta TVV(4.0, 0.1, 500.0)
@@ -1731,7 +1874,7 @@ const TWINLESS_TRANSIT_INIT_SRC: &str = "\
 [individual_parameters]
   CL = TVCL * exp(ETA_CL)
   V = TVV
-  NTR = TVNTR
+  CV2 = 1 / (2 * (TVNTR + 1))
   MTT = TVMTT
   BASE = TVBASE
 
@@ -1739,7 +1882,7 @@ const TWINLESS_TRANSIT_INIT_SRC: &str = "\
   init(central) = BASE
 
 [structural_model]
-  pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)
+  pk one_cpt_ig(cl=CL, v=V, mat=MTT, cv2=CV2)
 
 [error_model]
   DV ~ proportional(PROP)
@@ -1749,7 +1892,7 @@ const TWINLESS_TRANSIT_INIT_SRC: &str = "\
 /// adds a constant: `apply_analytic_readout` replaces the output after the clamp, so a
 /// clamped individual reads 2.5, not 0.
 fn twinless_transit_form_c_src() -> String {
-    INDOMAIN_TWINLESS_TRANSIT_SRC
+    INDOMAIN_TWINLESS_IG_SWITCH_SRC
         .replace("[scaling]\n  obs_scale = 1\n", "[scaling]\n  y = central/V + 2.5\n")
 }
 
@@ -1761,14 +1904,15 @@ fn twinless_transit_form_c_src() -> String {
 /// `analytic_readout.is_some()` for both — and the opposite row value. This pair is why the
 /// message makes no claim about what a clamped row contains (#1823 review r2).
 fn twinless_transit_form_c_zero_preserving_src() -> String {
-    INDOMAIN_TWINLESS_TRANSIT_SRC
+    INDOMAIN_TWINLESS_IG_SWITCH_SRC
         .replace("[scaling]\n  obs_scale = 1\n", "[scaling]\n  y = central/V\n")
 }
 
 /// The M1 fixture under log-transform-both-sides: `apply_log_transform` maps the clamped
 /// `0` to `ln(LTBS_FLOOR)`, a large negative number, so again not a zero.
 fn twinless_transit_ltbs_src() -> String {
-    INDOMAIN_TWINLESS_TRANSIT_SRC.replace("  DV ~ proportional(PROP)", "  log(DV) ~ additive(PROP)")
+    INDOMAIN_TWINLESS_IG_SWITCH_SRC
+        .replace("  DV ~ proportional(PROP)", "  log(DV) ~ additive(PROP)")
 }
 
 /// #1823 review r2: the message **claims nothing about what a clamped individual's rows
@@ -1797,10 +1941,10 @@ fn twinless_transit_ltbs_src() -> String {
 /// | `log(DV) ~ additive(PROP)` | LTBS log transform | 27 | 0 |
 #[test]
 fn simulated_flip_flop_warning_claims_nothing_about_the_row_values() {
-    let plain = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let plain = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let form_c_zero = parse_fixture(&twinless_transit_form_c_zero_preserving_src());
     let form_c_add = parse_fixture(&twinless_transit_form_c_src());
-    let init = parse_fixture(TWINLESS_TRANSIT_INIT_SRC);
+    let init = parse_fixture(TWINLESS_IG_SWITCH_INIT_SRC);
     let ltbs = parse_fixture(&twinless_transit_ltbs_src());
 
     let cases = [
@@ -1918,7 +2062,7 @@ fn simulated_flip_flop_warning_claims_nothing_about_the_row_values() {
 /// subject's are not, and a population of placebo subjects alone reports nothing at all.
 #[test]
 fn simulated_flip_flop_tally_skips_an_undosed_subject() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let theta = model.default_params.theta.clone();
     let dosed = tiny_population();
     let placebo = dose_free(&dosed);
@@ -1977,8 +2121,10 @@ fn simulated_flip_flop_tally_skips_an_undosed_subject() {
 /// absorption contributes exactly zero central concentration at elapsed time zero — nothing
 /// has transited yet. Moving it slightly earlier gives a tiny but non-zero concentration, so
 /// `d.time < last_obs` sits on the right side of the boundary. (`<=` would be right for an
-/// IV bolus; this family is oral.) "Slightly" is per family: `1e-9` for transit, but `1e-2`
-/// for IG, whose CDF vanishes like `exp(−λ/2t)` — at `1e-9` it is `2.7e-1447648277`, an
+/// IV bolus; this family is oral.) "Slightly" is per fixture: `1e-9` for transit (before
+/// #3258 the first row was a transit fixture), `1` h for the IG-switch fixture (`λ = MAT/CV² =
+/// 160`, so at `1e-2` its CDF is an exact `0`), and `1e-2` for the other IG, whose CDF vanishes
+/// like `exp(−λ/2t)` — at `1e-9` it is `2.7e-1447648277`, an
 /// exact `0` in f64, and at `1e-2` it is `1.5e-145` (`mpmath`, `λ = 6.67`, #2769). Until
 /// #2769 the IG case passed at `1e-9` only because the old `ln Φ` floor left
 /// `(F·D/V)·M(ke)·exp(2λr/μ + ln 1e-300) ≈ 1.3e-297` standing in for that zero.
@@ -1988,7 +2134,7 @@ fn simulated_flip_flop_tally_skips_an_undosed_subject() {
 /// an identity asserted there says nothing about whether the dose could have contributed.
 #[test]
 fn simulated_flip_flop_tally_skips_a_dose_that_reaches_no_observation() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let ig = parse_fixture(INDOMAIN_TWINLESS_IG_SRC);
     let base = tiny_population();
     let last_obs = *base.subjects[0].obs_times.last().expect("an obs grid");
@@ -2006,7 +2152,7 @@ fn simulated_flip_flop_tally_skips_a_dose_that_reaches_no_observation() {
     // The oracle, at η = 0, on both families: a dose at or after the last observation
     // contributes nothing; one just before it does.
     for (fam, m, crosser, just_before) in
-        [("transit", &model, 0.6_f64, 1e-9), ("ig", &ig, 2.3, 1e-2)]
+        [("ig-switch", &model, 0.6_f64, 1.0), ("ig", &ig, 2.3, 1e-2)]
     {
         let theta = m.default_params.theta.clone();
         for (name, t, reaches) in [
@@ -2096,7 +2242,7 @@ fn simulated_flip_flop_tally_skips_a_dose_that_reaches_no_observation() {
 /// any channel.
 #[test]
 fn simulated_flip_flop_count_equals_the_zeroed_individuals() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     assert!(model.absorption_ode_equivalent.is_none(), "twin-less");
     // The point estimate is in-domain, so nothing refuses this run and the η = 0 gates are
     // all silent — the crossing is the draw's, not θ's.
@@ -2142,7 +2288,7 @@ fn simulated_flip_flop_count_equals_the_zeroed_individuals() {
 /// unmatched branch's call must not: the two sides of the twin are mutated separately.
 #[test]
 fn simulated_flip_flop_count_covers_the_propensity_matched_branch() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let (msg, zeroed, total) =
         flip_flop_run(&model, 0.09, 300, 7, Some(crate::propensity_match::MatchMethod::Optimal));
     assert!(zeroed > 0, "the matched run must produce crossers or this proves nothing");
@@ -2159,27 +2305,26 @@ fn simulated_flip_flop_count_covers_the_propensity_matched_branch() {
     // different order and their pools differ from the second subject on.
 }
 
-/// #1823: every sentence of the warning, on all three absorption families, with both sides
-/// of each wording gate asserted in the same test — transit vs IG (domain + ODE rewrite)
-/// and 1-cpt vs 2-cpt (the confluent-eigenvalue clause). Mirrors
-/// `uncertainty_skip_warning_wording_per_family`, which gates on the same two helpers, so
-/// three fixtures kill both gates in both directions (the two predicates are independent:
-/// one keys on IG-vs-transit, the other on 1-cpt-vs-2-cpt).
+/// #1823: every sentence of the warning, on four IG fixtures, with both sides of the 1-cpt vs
+/// 2-cpt wording gate (the confluent-eigenvalue clause) asserted in the same test. Mirrors
+/// `uncertainty_skip_warning_wording_per_family`. The transit-vs-IG gate is gone with
+/// transit's flip-flop regime (#3258): the two IG-switch fixtures as transit count no
+/// individual (asserted last), and the family predicate now enumerates the IG variants only.
 ///
 /// Deleting any one of the three sentences must redden this test; that is the point of
 /// asserting each separately rather than matching the whole string.
 #[test]
 fn simulated_flip_flop_warning_wording_per_family() {
-    let transit = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let transit = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let ig = parse_fixture(INDOMAIN_TWINLESS_IG_SRC);
-    let transit2 = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_2CPT_SRC);
+    let transit2 = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_2CPT_SRC);
     let ig2 = parse_fixture(INDOMAIN_TWINLESS_IG_2CPT_SRC);
-    // All four `PkModel` variants the family predicate enumerates, so dropping any one of
-    // them from it reddens here (#1823 review r6 — before `ig2` existed, dropping
-    // `TwoCptIg` left the suite green).
+    // Both `PkModel` variants the family predicate enumerates, each twice, so dropping either
+    // from it reddens here (#1823 review r6 — before `ig2` existed, dropping `TwoCptIg` left
+    // the suite green).
     assert_eq!(
         [transit.pk_model, ig.pk_model, transit2.pk_model, ig2.pk_model],
-        [PkModel::OneCptTransit, PkModel::OneCptIg, PkModel::TwoCptTransit, PkModel::TwoCptIg]
+        [PkModel::OneCptIg, PkModel::OneCptIg, PkModel::TwoCptIg, PkModel::TwoCptIg]
     );
 
     // ω² chosen per family so each produces crossers: the IG abscissa sits at 0.833 (vs
@@ -2189,15 +2334,15 @@ fn simulated_flip_flop_warning_wording_per_family() {
     let (ig1, ig1_zeroed, _) = flip_flop_run(&ig, 4.0, 300, 7, None);
     let (t2, t2_zeroed, _) = flip_flop_run(&transit2, 1.0, 300, 7, None);
     let (ig2m, ig2_zeroed, _) = flip_flop_run(&ig2, 4.0, 300, 7, None);
-    let t1 = t1.expect("transit crossers");
+    let t1 = t1.expect("IG-switch crossers");
     let ig1 = ig1.expect("IG crossers");
-    let t2 = t2.expect("2-cpt transit crossers");
+    let t2 = t2.expect("2-cpt IG-switch crossers");
     let ig2m = ig2m.expect("2-cpt IG crossers");
 
     for (msg, zeroed, name) in [
-        (&t1, t1_zeroed, "one_cpt_transit"),
+        (&t1, t1_zeroed, "one_cpt_ig"),
         (&ig1, ig1_zeroed, "one_cpt_ig"),
-        (&t2, t2_zeroed, "two_cpt_transit"),
+        (&t2, t2_zeroed, "two_cpt_ig"),
         (&ig2m, ig2_zeroed, "two_cpt_ig"),
     ] {
         // Sentence 1 — the count, the cause, and the consequence for `ipred`.
@@ -2243,16 +2388,11 @@ fn simulated_flip_flop_warning_wording_per_family() {
         assert_eq!(entry.category, crate::types::WarningCode::FlipFlop);
         assert_eq!(entry.severity, crate::types::WarningSeverity::Warning);
     }
-    // Transit vs IG: the domain bound and the ODE rewrite, on both compartment counts.
-    for m in [&t1, &t2] {
-        assert!(m.contains("transit rate KTR = (n+1)/mtt"), "{m}");
-        assert!(m.contains("explicit ODE `transit()` model"), "{m}");
-        assert!(!m.contains("igd()") && !m.contains("MAT"), "{m}");
-    }
-    for m in [&ig1, &ig2m] {
+    // The domain bound and the ODE rewrite are IG's, on both compartment counts.
+    for m in [&t1, &t2, &ig1, &ig2m] {
         assert!(m.contains("disposition rate ≥ 1/(2·MAT·CV²)"), "{m}");
         assert!(m.contains("explicit ODE `igd()` model"), "{m}");
-        assert!(!m.contains("KTR") && !m.contains("transit()"), "{m}");
+        assert!(!m.contains("KTR") && !m.contains("transit"), "{m}");
     }
     // 1-cpt vs 2-cpt: only a 2-cpt model has a confluent-eigenvalue edge — on both families.
     for m in [&t2, &ig2m] {
@@ -2260,6 +2400,14 @@ fn simulated_flip_flop_warning_wording_per_family() {
     }
     for m in [&t1, &ig1] {
         assert!(!m.contains("coincident"), "{m}");
+    }
+    // #3258: as transit, the same runs count no individual.
+    for (src, var) in
+        [(INDOMAIN_TWINLESS_IG_SWITCH_SRC, 0.09), (INDOMAIN_TWINLESS_IG_SWITCH_2CPT_SRC, 1.0)]
+    {
+        let m = parse_fixture(&as_transit(src));
+        let (msg, zeroed, _) = flip_flop_run(&m, var, 300, 7, None);
+        assert!(msg.is_none() && zeroed == 0, "{:?}: {msg:?}", m.pk_model);
     }
 }
 
@@ -2275,7 +2423,7 @@ fn simulated_flip_flop_warning_carries_the_twin_decline_clause() {
         crate::types::absorption_twin_decline_reason(&declined).is_some(),
         "the twin was built and declined"
     );
-    let scaling = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let scaling = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     assert!(crate::types::absorption_twin_decline_reason(&scaling).is_none());
 
     let clause = "its twin was built and then rejected by its own parse";
@@ -2299,7 +2447,7 @@ fn simulated_flip_flop_warning_carries_the_twin_decline_clause() {
 /// the plain message correctly on its own).
 #[test]
 fn simulated_flip_flop_warning_classifies_on_its_token_not_the_reason() {
-    let mut model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let mut model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     model.parse_warnings.push(crate::types::absorption_twin_declined_warning(
         "[odes]: the Jacobian is ill-conditioned at the initial state",
     ));
@@ -2321,7 +2469,7 @@ fn simulated_flip_flop_warning_classifies_on_its_token_not_the_reason() {
 #[test]
 fn simulated_flip_flop_warning_silent_without_a_crosser() {
     for (name, model, var) in [
-        ("narrow ω", parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC), 1e-4),
+        ("narrow ω", parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC), 1e-4),
         ("twin", parse_fixture(PLAIN_TWIN_TRANSIT_SRC), 4.0),
         ("non-absorption", tiny_model(), 4.0),
     ] {
@@ -2337,7 +2485,7 @@ fn simulated_flip_flop_warning_silent_without_a_crosser() {
 /// at the wrong shape must not be counted on either side of the ratio.
 #[test]
 fn simulated_flip_flop_tally_skips_a_wrong_length_eta() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let pop = tiny_population();
     let theta = &model.default_params.theta;
     let crosser = [0.6_f64]; // CL/V = 0.5·e^0.6/4 = 0.228 ≥ KTR = 0.2
@@ -2362,7 +2510,7 @@ fn simulated_flip_flop_tally_skips_a_wrong_length_eta() {
 /// across the 1828 draws that ran (1095 of the 10968 returned rows).
 #[test]
 fn uncertainty_reports_the_tally_alongside_the_skipped_draws() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let pop = tiny_population();
     let mut fit = synthetic_fit(&model.default_params);
     if let Some(cov) = fit.covariance_matrix.as_mut() {
@@ -2402,7 +2550,7 @@ fn uncertainty_reports_the_tally_alongside_the_skipped_draws() {
 /// have something to report.
 #[test]
 fn row_only_simulate_still_returns_the_diag_rows_when_individuals_cross() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let pop = tiny_population();
     let mut params = model.default_params.clone();
     params.omega = OmegaMatrix::from_diagonal(&[0.09], vec!["ETA_CL".into()]);
@@ -2478,6 +2626,7 @@ fn compute_npde_npd_shapes_finite_and_reproducible() {
         nsim,
         Some(7),
         None,
+        None,
     )
     .expect("npde");
     let b = crate::stats::npde::compute_npde_npd(
@@ -2486,6 +2635,7 @@ fn compute_npde_npd_shapes_finite_and_reproducible() {
         &model.default_params,
         nsim,
         Some(7),
+        None,
         None,
     )
     .expect("npde");
@@ -3353,7 +3503,7 @@ fn every_public_options_struct_implements_default() {
 // channel at all.
 
 /// The crossers an NPDE reference run at `seed` draws on [`tiny_population`] under
-/// [`INDOMAIN_TWINLESS_TRANSIT_SRC`] at ω²(ETA_CL) = `var`, counted **outside** the engine:
+/// [`INDOMAIN_TWINLESS_IG_SWITCH_SRC`] at ω²(ETA_CL) = `var`, counted **outside** the engine:
 /// the subject-`i` stream is `StdRng::seed_from_u64(stream_seed(seed, &[i]))`, each replicate draws one η
 /// normal then one ε normal per observation (a single σ, no `block_sigma`, so the per-row
 /// draw), and the domain test is the closed form — `CL/V = 0.5·e^η/4 ≥ KTR = (3+1)/20`
@@ -3392,6 +3542,7 @@ fn npde_flip_flop_run(model: &CompiledModel, var: f64, nsim: usize, seed: u64) -
         nsim,
         Some(seed),
         None,
+        None,
     )
     .expect("an in-domain point estimate scores");
     assert_eq!(scores.len(), 2);
@@ -3407,7 +3558,7 @@ fn npde_flip_flop_run(model: &CompiledModel, var: f64, nsim: usize, seed: u64) -
 /// `2000 · P(z ≥ ln 1.6 / 0.3) = 2000 · 0.0586 ≈ 117`.
 #[test]
 fn npde_reference_reports_its_flip_flop_crossers() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let (nsim, seed) = (1000, 7);
     let want = npde_reference_crossers(0.09, nsim, seed);
     assert!(want > 0, "the fixture must produce crossers");
@@ -3435,7 +3586,7 @@ fn npde_reference_reports_its_flip_flop_crossers() {
 fn npde_reference_flip_flop_silent_without_a_crosser() {
     assert_eq!(npde_reference_crossers(1e-4, 300, 7), 0);
     for (name, model, var) in [
-        ("narrow ω", parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC), 1e-4),
+        ("narrow ω", parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC), 1e-4),
         ("twin", parse_fixture(PLAIN_TWIN_TRANSIT_SRC), 4.0),
         ("non-absorption", tiny_model(), 4.0),
     ] {
@@ -3449,7 +3600,7 @@ fn npde_reference_flip_flop_silent_without_a_crosser() {
 /// the fixture's ω² = 0.09 and the count is the replay's.
 #[test]
 fn fit_surfaces_the_npde_reference_flip_flop_count() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let (nsim, seed) = (1000, 7);
     let opts = crate::types::FitOptions {
         outer_maxiter: 0,
@@ -3484,7 +3635,7 @@ fn draw_independent_runs<T>(f: impl FnOnce() -> T) -> (T, usize) {
 /// `simulate_with_options_diag` twice, up front and again at the chokepoint.
 #[test]
 fn draw_independent_preconditions_run_once_per_call() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     let pop = tiny_population();
     let mut fit = synthetic_fit(&model.default_params);
     if let Some(cov) = fit.covariance_matrix.as_mut() {
@@ -3524,7 +3675,7 @@ fn draw_independent_preconditions_run_once_per_call() {
 /// whose only defect is a draw-independent one would simulate `Ok`.
 #[test]
 fn draw_independent_preconditions_run_when_draw_one_is_skipped() {
-    let model = parse_fixture(INDOMAIN_TWINLESS_TRANSIT_SRC);
+    let model = parse_fixture(INDOMAIN_TWINLESS_IG_SWITCH_SRC);
     // A seed whose draw 1 lands in the flip-flop regime and is skipped, while later draws
     // run — searched for, so the test does not lean on one RNG stream.
     let seed = (0..200u64)

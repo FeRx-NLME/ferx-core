@@ -161,6 +161,19 @@ fn omega_distance_is_the_prior_metric() {
     assert!((omega_distance(&[0.0, 0.0], &[0.0, 3.0], &omega) - 3.0).abs() < 1e-12);
 }
 
+/// The starts [`screen_walk`] descends from over [`screen_pool`] when every descent ends where
+/// it starts, so each start is a distinct end point and the walk stops at `SCREEN_TOP_K`.
+fn screen_starts(
+    obj: &dyn Fn(&[f64]) -> f64, omega: &crate::types::OmegaMatrix, n_eta: usize, n: usize,
+    id: &str,
+) -> Vec<Vec<f64>> {
+    let pool = screen_pool(obj, omega, n_eta, n, id);
+    screen_walk(pool, omega, |e| Some((e, InnerExit::Converged, 0.0)))
+        .into_iter()
+        .map(|d| d.expect("the identity descent is finite").0)
+        .collect()
+}
+
 /// The starts the screen keeps from `sorted` (a stable sort of the draws by objective): of the
 /// pool's lowest, lowest first, each farther than `SCREEN_MIN_OMEGA_DIST` from those before.
 fn spread(sorted: &[Vec<f64>], omega: &crate::types::OmegaMatrix) -> Vec<Vec<f64>> {
@@ -1583,7 +1596,17 @@ fn candidate_nm_stops(
             let base = solve(m, o, subj, 0, 0, None);
             flip_flop_twin_start(m, subj, &p.theta, base.eta.as_slice()).into_iter().collect()
         }
-        Swap::Screen => screen_starts(&obj, &p.omega, m.n_eta, 100, &subj.id),
+        // Every start the walk may descend from: a walk whose descents never end finitely
+        // runs `SCREEN_MAX_DESCENTS` spread starts, a superset of any real walk's.
+        Swap::Screen => {
+            let mut starts = Vec::new();
+            let pool = screen_pool(&obj, &p.omega, m.n_eta, 100, &subj.id);
+            screen_walk(pool, &p.omega, |e| {
+                starts.push(e);
+                None
+            });
+            starts
+        }
         // `off` is the `inner_restarts = 0` solve; one restart seeds `±2·sd` on every
         // coordinate of a scan-all subject.
         Swap::Axis => (0..m.n_eta)
@@ -1784,3 +1807,140 @@ fn a_large_screen_spreads_its_starts_out_of_one_mode() {
     assert!(omega_distance(&all[0], &all[1], &omega) <= SCREEN_MIN_OMEGA_DIST);
     assert_eq!(got, spread(&all, &omega));
 }
+
+/// Runs [`screen_walk`] over a 1-D pool `0, 0.6, 1.2, …` (32 points, each farther than
+/// `SCREEN_MIN_OMEGA_DIST` from every other under Ω = 1, so every point is a start) with
+/// `end` as the descent, and returns `(start, end)` of every descent run.
+fn walk_1d(end: impl Fn(f64) -> Option<f64>) -> Vec<(f64, Option<f64>)> {
+    let omega = diag_omega(&[1.0]);
+    let pool: Vec<Vec<f64>> = (0..SCREEN_POOL).map(|i| vec![0.6 * i as f64]).collect();
+    let mut starts = Vec::new();
+    let ends = screen_walk(pool, &omega, |e| {
+        starts.push(e[0]);
+        end(e[0]).map(|x| (vec![x], InnerExit::Converged, 0.0))
+    });
+    assert_eq!(starts.len(), ends.len(), "one descent per start");
+    starts.into_iter().zip(ends.into_iter().map(|d| d.map(|(e, _, _)| e[0]))).collect()
+}
+
+/// #3178: one mode's basin is wider than the start spacing, so the first three starts all
+/// reconverge to it. The walk keeps descending until three end points lie apart, and so
+/// reaches the modes at 5 and 10 that the plain top three never would. Dies when the walk
+/// stops after `SCREEN_TOP_K` descents (the #3024 rule).
+#[test]
+fn the_screen_walk_descends_past_starts_that_reconverge_to_one_mode() {
+    let got = walk_1d(|x| {
+        Some(if x < 1.5 {
+            0.0
+        } else if x < 2.5 {
+            5.0
+        } else {
+            10.0
+        })
+    });
+    let ends: Vec<f64> = got.iter().map(|(_, e)| e.unwrap()).collect();
+    // The straddle: the first `SCREEN_TOP_K` descents find only the one mode.
+    assert!(ends[..SCREEN_TOP_K].iter().all(|&e| e == 0.0), "{got:?}");
+    assert_eq!(ends, [0.0, 0.0, 0.0, 5.0, 5.0, 10.0], "{got:?}");
+}
+
+/// An end point counts as new only when it is far from *every* earlier one: 0.2 is far from
+/// 5 but within `SCREEN_MIN_OMEGA_DIST` of 0, so the walk runs a fourth descent.
+#[test]
+fn a_screen_end_point_is_new_only_when_far_from_every_earlier_one() {
+    let modes = [0.0, 5.0, 0.2, 10.0, 20.0];
+    let got = walk_1d(|x| Some(modes[(x / 0.6).round() as usize % modes.len()]));
+    let ends: Vec<f64> = got.iter().map(|(_, e)| e.unwrap()).collect();
+    assert_eq!(ends, [0.0, 5.0, 0.2, 10.0], "{got:?}");
+}
+
+/// A unimodal subject, or one whose descents all fail, pays the cap and no more: the first
+/// `SCREEN_MAX_DESCENTS` starts of a pool that has more. A descent that is not finite counts
+/// toward the cap but is no end point.
+#[test]
+fn the_screen_walk_stops_at_the_descent_cap() {
+    let want: Vec<f64> = (0..SCREEN_MAX_DESCENTS).map(|i| 0.6 * i as f64).collect();
+    assert!(SCREEN_MAX_DESCENTS < SCREEN_POOL, "the pool must hold more starts than the cap");
+    for (name, got) in [("unimodal", walk_1d(|_| Some(0.0))), ("not finite", walk_1d(|_| None))] {
+        let starts: Vec<f64> = got.iter().map(|(s, _)| *s).collect();
+        assert_eq!(starts, want, "{name}");
+    }
+    // A non-finite descent is no end point: two finite modes among failures are not three.
+    let got = walk_1d(|x| {
+        if x == 0.0 {
+            Some(0.0)
+        } else if x == 0.6 {
+            Some(5.0)
+        } else {
+            None
+        }
+    });
+    assert_eq!(got.len(), SCREEN_MAX_DESCENTS);
+}
+
+/// #3178, on the subject that showed it: ID 5 of `data/two_cpt_oral_cov.csv` under the #2863
+/// model, at the parameters where that fit with `inner_screen = 4000` stopped (`RUN8_AT_4000`).
+/// The subject has two modes, objective −12.3491 at `η ≈ (−0.18, −0.09, 0.00)`, which a cold
+/// solve without the screen reaches, and −12.6475 at `η ≈ (−0.16, −1.46, −1.36)`. Every screen
+/// size reaches the lower one. Measured (macOS arm64): with the walk cut at three descents,
+/// `inner_screen` 100, 4000 and 8000 stay at −12.3491; at eight, none does. The two modes'
+/// objectives at the four sizes that reach them agree to 3e-14.
+#[test]
+fn every_screen_size_reaches_the_lower_mode_of_the_2863_subject() {
+    const UPPER: f64 = -12.349077976731653;
+    const LOWER: f64 = -12.647459797255657;
+    let parsed = parse_full_model(RUN8_AT_4000).expect("the #2863 model parses");
+    let (m, opts) = (parsed.model, parsed.fit_options);
+    let pop = crate::io::datareader::read_nonmem_csv(
+        std::path::Path::new("data/two_cpt_oral_cov.csv"),
+        None,
+        None,
+    )
+    .expect("the #2863 data reads");
+    let subj = pop.subjects.iter().find(|s| s.id == "5").expect("subject 5");
+    // The straddle: without the screen the cold solve stays in the upper mode.
+    let off = solve(&m, &opts, subj, 0, 20, None);
+    assert!((off.nll - UPPER).abs() < 1e-9, "inner_screen = 0: nll {}", off.nll);
+    for n in [100, 400, 1000, 2000, 4000, 8000, 16000] {
+        let on = solve(&m, &opts, subj, n, 20, None);
+        assert!(
+            (on.nll - LOWER).abs() < 1e-9,
+            "inner_screen = {n}: nll {} is not the lower mode {LOWER} (upper {UPPER})",
+            on.nll
+        );
+        assert!(on.screen_moved, "inner_screen = {n}: the screen moved the EBE");
+    }
+}
+
+/// The #2863 model (`run8.ferx`) at the estimates its fit with `inner_restarts = 20`,
+/// `inner_screen = 4000` ended at, the covariate medians resolved and their exponents fixed.
+const RUN8_AT_4000: &str = "[parameters]
+  theta TVCL(4.519038, 0.1, 100.0)
+  theta TVV(48.100578, 1.0, 500.0)
+  theta TVKA(1.274929, 0.01, 10.0)
+  omega ETA_CL ~ 0.114054
+  omega ETA_V  ~ 0.169999
+  omega ETA_KA ~ 0.324062
+  sigma PROP_ERR ~ 0.059464 (sd)
+  theta TVQ(9.137990, 0.0, 1000000.0)
+  theta TVV2(91.621721, 0.0, 1000000.0)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV  * exp(ETA_V)
+  KA = TVKA * exp(ETA_KA)
+  Q = TVQ
+  V2 = TVV2
+[structural_model]
+  pk two_cpt_oral(cl=CL, v1=V, q=Q, v2=V2, ka=KA)
+[covariates]
+  WT   continuous
+  CRCL continuous
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+  method     = focei
+  inner_restarts = 20
+[covariate_model]
+  CL ~ WT power(center = 70.85, fix = 0.821439)
+  CL ~ CRCL power(center = 82.9, fix = 0.571117)
+";

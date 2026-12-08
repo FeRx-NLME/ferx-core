@@ -90,8 +90,8 @@ ferx gam model.ferx --data data.csv --no-fit
 `--from-fit` needs `--data` as well when the bundle was written without
 `--include-data`; the dataset must be the one the fit was run on, since ETAs are
 matched to covariates by subject position. `--no-fit` is refused for methods
-that would estimate anyway — SAEM, IMPMAP, Bayes, VI, and `gn_hybrid`, whose
-FOCEI polish runs a fixed 100 iterations regardless of `outer_maxiter`.
+that would estimate anyway — SAEM, IMPMAP, Bayes and VI. `gn` and `gn_hybrid`
+are allowed: at `outer_maxiter = 0` the hybrid skips its FOCEI polish.
 
 | flag | default | meaning |
 |---|---|---|
@@ -165,10 +165,10 @@ accordingly.
 ferx globalsearch warfarin.ferxsearch --directory warfarin-globalsearch --threads 8
 ```
 
-pyDarwin in ferx: a genetic algorithm (or, with `algorithm = "exhaustive"`,
+A pyDarwin-style genetic algorithm (or, with `algorithm = "exhaustive"`,
 every point) over **one grid** whose axes are the structural categories and
-the `COVARIATE?` pairs of a [`.ferxsearch` file](tools/search.qmd), ranked on
-pyDarwin's **penalized fitness** (`[rank] type = "penalized"`: OFV + 10 per
+the `COVARIATE?` pairs of a [`.ferxsearch` file](tools/search.qmd), ranked on a
+pyDarwin-style **penalized fitness** (`[rank] type = "penalized"`: OFV + 10 per
 estimated parameter + 100 per failure, `[rank.penalties]` overlaying any
 charge). A `[globalsearch]` section picks the algorithm and, under
 `[globalsearch.ga]`, the population size, generations, seed and the
@@ -291,7 +291,8 @@ diffing two fits, or piping into a report. The summary covers:
   with CV% and off-diagonal correlations, KAPPA (IOV) variances for a fit with
   occasion effects (the same rows the fit prints, including a weighted kappa's
   `weight = …` line) with a `block_kappa`'s off-diagonal correlations (#1667),
-  and SIGMA (with CV% for the proportional component).
+  and SIGMA (with CV% for a proportional component and for an SD on the log scale
+  under log-transform-both-sides).
   `[FIX]`-flagged parameters show `---` for SE.
 - **Diagnostics** — covariance status, condition number, and η / ε shrinkage,
   plus kappa shrinkage (pooled, then per occasion slot) for a fit with occasion
@@ -395,7 +396,7 @@ comparison table's ΔOFV row; `null` when the first bundle failed to load).
 ```json
 {
   "schema_version": 1,
-  "fit_schema_version": 1,
+  "fit_schema_version": 2,
   "reference_run": 0,
   "runs": [
     { "label": "run1", "path": "run1.fitrx", "ofv": -280.3595, "delta_ofv": 0.0,

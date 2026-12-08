@@ -578,17 +578,19 @@ finds *zero* inputs. It writes `robots.txt` and `sitemap.xml`, renders not one
 page, prints no warning and **exits 0**. The script stages `docs/` outside the
 dot directory in that case, and fails loudly if a render produces no pages.
 
-### 8.6 Build portability (stock nightly)
+### 8.6 Build portability (stable)
 
-ferx-core builds on a **stock nightly** toolchain — no custom compiler. The exact
-FOCE/FOCEI and HMC gradients come from hand-rolled analytic `Dual2` sensitivities
-(`sens/`), and models outside the provider's scope fall back to finite differences.
+ferx-core builds, lints and tests on the **stable** toolchain users build it with
+— no custom compiler, no nightly-only code. The exact FOCE/FOCEI and HMC gradients
+come from hand-rolled analytic `Dual2` sensitivities (`sens/`), and models outside
+the provider's scope fall back to finite differences.
 
-In fact there is no nightly-only code left, which is why the three coverage jobs
-in `ci.yml` override `RUSTUP_TOOLCHAIN` to **stable**: stable's rustc version
-holds for ~6 weeks against nightly's daily bump, keeping their instrumented build
-cache warm. `rust-toolchain.toml` still pins nightly as the default, and `Check` /
-`Clippy` / `Format` run on it.
+`rust-toolchain.toml` pins `stable`, and every workflow sets `RUSTUP_TOOLCHAIN:
+stable` (#3238), so the slow-test anchors and golden fits measure the same
+compiler the ferx R package ships with. A stable rustc also holds for ~6 weeks, so
+a moved fit number points at a merge rather than a daily toolchain roll. The one
+exception is the `Public API baseline` job: rustdoc JSON needs a nightly, so it
+pins a dated one in `tools/update-public-api.sh`.
 
 - **Keep the build toolchain-light.** Standard-Rust users (Mac / Linux / Windows)
   and CI install ferx with `cargo build` alone. Do not reintroduce a dependency on
@@ -650,8 +652,13 @@ one job by default: Docker Desktop's default 8 GB VM runs out of memory at two
 jobs on the full slow sweep (`--jobs N` once you have raised Docker's memory).
 Before cargo starts, the container prints a
 `ferx-platform: Linux/<arch> <libc> <rustc>` marker, which tooling uses to tell a
-Linux log from a macOS one. Build caches live in the Docker volumes
-`ferx-linux-target` and `ferx-linux-registry` (`--amd64` uses its own pair);
+Linux log from a macOS one. The first run builds a local image (`rust:1` plus
+cmake), and every run installs the toolchain `rust-toolchain.toml` names, so the
+container follows CI's stable and rebuilds once per stable release. Build caches
+live in Docker volumes: the registry and toolchain are shared, and each worktree
+gets its own `ferx-linux-target-<hash>` volume (about 25 GB once built), so one
+tree's run never links against another's artifacts. A run into an empty target
+volume first checks the Docker VM's free space (`--amd64` uses its own volumes);
 `tools/linux-test.sh --help` shows how to remove them.
 
 To get the x86_64 CI digits of a test that *passes* — whose `eprintln!` output
@@ -697,8 +704,8 @@ Trunk-based, so a release is a **tag on `main`**:
    cargo publish --workspace --exclude docs-lint --dry-run   # then without --dry-run
    ```
 
-   Cargo publishes `ferx-core` → `ferx-tools` → `ferx-search` → `ferx-cli` in
-   dependency order. `ferx-search` is LGPL-3.0-or-later, the others MIT (#3183);
+   Cargo publishes `ferx-model` → `ferx-core` → `ferx-tools` → `ferx-search` → `ferx-cli` in
+   dependency order. `ferx-model` shares `ferx-core`'s version (#3041). `ferx-search` is LGPL-3.0-or-later, the others MIT (#3183);
    `tools/preflight.sh licenses` checks that each tarball carries its texts.
    A published version can be yanked but never replaced, so check the dry-run's
    file list (`cargo package -p <crate> --list`) first.
@@ -724,7 +731,7 @@ form. User-facing breaking changes also carry **migration notes** (PR template).
 
 **Distribution.** Releases are **GitHub releases** built by `release.yml` on
 each `vX.Y.Z` tag. Since `0.4.0`, `ferx-core`, `ferx-tools` and `ferx-cli` are
-also published to **crates.io** (step 5 above), joined by `ferx-search` from
+also published to **crates.io** (step 5 above), joined by `ferx-model` and `ferx-search` from
 0.5.0; `docs-lint` and `patterns-lint` are `publish = false`. ferx-r is installed from source / GitHub (`R CMD INSTALL`, e.g.
 `remotes::install_github`). If we later publish to a CRAN-style channel, add
 that step here.
@@ -856,9 +863,9 @@ posture: push these checks into CI rather than bolt them on later.
   demand).
 - **Dependabot** (`.github/dependabot.yml`) opens weekly `cargo` and
   `github-actions` update PRs for ferx-core. *(ferx-r: still to add.)*
-- Pin the nightly toolchain (`rust-toolchain.toml`) and bump it deliberately;
-  a toolchain roll should not silently change numerical behaviour
-  ([§8](#cicd-and-quality-gates)).
+- Pin the stable channel (`rust-toolchain.toml`), and the public-API job's dated
+  nightly; bump the latter deliberately. A toolchain roll should not silently
+  change numerical behaviour ([§8](#cicd-and-quality-gates)).
 
 **Native / unsafe code.** Review any `unsafe` and the **extendr FFI boundary**
 (`src/rust/src/lib.rs` in ferx-r) with extra care — a memory-safety bug there
