@@ -25,8 +25,8 @@ sys.stderr.reconfigure(encoding='utf-8')
 root, core_listing, model_listing = sys.argv[1:4]
 
 # ferx-model's public modules, from its own listing.
-model_mods = {m.group(1) for m in (re.match(r'^pub mod ferx_model::([\w:]+)$', l.strip())
-                                   for l in open(model_listing, encoding='utf-8')) if m}
+model_mods = {m.group(1) for m in (re.match(r'^pub mod ferx_model::([\w:]+)$', line.strip())
+                                   for line in open(model_listing, encoding='utf-8')) if m}
 
 # 1. Every ferx_model item ferx-core re-exports publicly: `pub use ferx_model::…` in the facade,
 #    and `pub use crate::<m>::…` where `<m>` is a module ferx-core takes from ferx-model (the
@@ -100,11 +100,11 @@ PRIMITIVE_MEMBER = re.compile(r'^pub (?:[a-z ]+ )?(?:f64|f32|usize|u64|u32|i64|i
 # path of every re-exported item by name, from the item lines of the listing.
 lines = open(model_listing, encoding='utf-8').read().split('\n')
 defined = collections.defaultdict(set)
-for l in lines:
-    m = re.match(r'^(?:#\[[^\]]*\]\s*)*pub (?:struct|enum|trait|union|type) (ferx_model::\w+(?:::\w+)*)', l)
+for line in lines:
+    m = re.match(r'^(?:#\[[^\]]*\]\s*)*pub (?:struct|enum|trait|union|type) (ferx_model::\w+(?:::\w+)*)', line)
     if m:
         defined[m.group(1).rsplit('::', 1)[1]].add(m.group(1))
-    m = re.match(r'^(?:unsafe )?impl(?:<[^>]*(?:<[^>]*>[^>]*)*>)? (?:.* for )?(ferx_model::\w+(?:::\w+)*)', l)
+    m = re.match(r'^(?:unsafe )?impl(?:<[^>]*(?:<[^>]*>[^>]*)*>)? (?:.* for )?(ferx_model::\w+(?:::\w+)*)', line)
     if m:
         defined[m.group(1).rsplit('::', 1)[1]].add(m.group(1))
 for src in list(sources):
