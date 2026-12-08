@@ -639,9 +639,10 @@ pub struct EbeResult {
     /// search would otherwise have returned. Named in the same warning as `screen_moved`.
     pub(crate) twin_moved: bool,
     /// True when the cold IOV multi-start (#2730) replaced the point the descent from the
-    /// prior centre reached: the subject's individual objective has a second mode the
-    /// descent misses. On ODE + IOV the outer cache hands this subject's `κ̂` on as a seed
-    /// and every other subject's `η̂` alone (`outer_cache_warm_starts`, #3386).
+    /// prior centre reached with one whose κ block lies elsewhere ([`kappa_block_moved`]):
+    /// the subject has a κ mode the descent misses. A swap that moves only η does not count.
+    /// On ODE + IOV the outer cache hands this subject's `κ̂` on as a seed and every other
+    /// subject's `η̂` alone (`outer_cache_warm_starts`, #3386).
     pub(crate) iov_scan_moved: bool,
 }
 
@@ -4657,10 +4658,12 @@ fn find_ebe_iov_seeded(
     // Cost: `2·restarts` descents per scanned coordinate, so linear in the occasions, and
     // on cold solves only; the probes are objective evaluations, `2` per seed. The Sobol
     // screen and the twin seed stay off this path.
-    let mut axis_moved = false;
+    let mut iov_scan_moved = false;
     if restarts > 0 && !warm_start {
         #[cfg(test)]
         EBE_MULTISTARTS_STARTED.with(|n| n.set(n.get() + 1));
+        let descent = x.clone();
+        let mut axis_moved = false;
         let mut nll = obj(&x);
         let prior = iov_prior_diag(n_eta, n_kappa, k_occasions, nested, params);
         // An inert first-record reset does not count, as in `find_ebe_solve` (#2081, #3094).
@@ -4723,6 +4726,10 @@ fn find_ebe_iov_seeded(
             }
         }
         MULTISTART_PROFILE.record(false, false, axis_moved);
+        // Only a move of the κ block is a κ mode the outer cache must hold (#3386): a scan
+        // that found a deeper η mode alone leaves κ to a descent from 0, as before #3176.
+        iov_scan_moved = axis_moved
+            && kappa_block_moved(&descent, &x, &mu, n_eta, n_kappa, k_occasions, nested, params);
     }
 
     // Kick restarts around the incumbent (#3159), on the flat `[ψ, κ_1, …, κ_K]`. Each probe is
@@ -4823,7 +4830,7 @@ fn find_ebe_iov_seeded(
         hard_reject: false,
         screen_moved: false,
         twin_moved: false,
-        iov_scan_moved: axis_moved,
+        iov_scan_moved,
     }
 }
 
@@ -7688,6 +7695,24 @@ fn ebe_prior_maha(eta: &[f64], omega: &crate::types::OmegaMatrix) -> f64 {
 /// shifted back out of ψ-space first, since the prior is centred on `μ`, not on 0. A model
 /// with no `omega_iov` contributes only the BSV block (its κ block is not a random effect
 /// with a prior to be far from).
+/// Whether the κ block of the flat `[ψ, κ_1, …, κ_K]` moved from `from` to `to` by more than
+/// `SCREEN_MIN_OMEGA_DIST` in the IOV prior's metric, whatever the ψ block did: the
+/// multi-start's swap found a κ mode, not only an η one (`EbeResult::iov_scan_moved`, #3386).
+#[allow(clippy::too_many_arguments)]
+fn kappa_block_moved(
+    from: &[f64], to: &[f64], mu: &[f64], n_eta: usize, n_kappa: usize, k_occasions: usize,
+    nested: Option<&crate::stats::nested_levels::NestedLayout>, params: &ModelParameters,
+) -> bool {
+    // ψ held at `μ`, so the BSV term is 0 and only the κ difference is measured.
+    let gap: Vec<f64> = mu
+        .iter()
+        .copied()
+        .chain(to[n_eta..].iter().zip(&from[n_eta..]).map(|(t, f)| t - f))
+        .collect();
+    iov_prior_maha(&gap, mu, n_eta, n_kappa, k_occasions, nested, params).sqrt()
+        > SCREEN_MIN_OMEGA_DIST
+}
+
 fn iov_prior_maha(
     x: &[f64], mu: &[f64], n_eta: usize, n_kappa: usize, k_occasions: usize,
     nested: Option<&crate::stats::nested_levels::NestedLayout>, params: &ModelParameters,

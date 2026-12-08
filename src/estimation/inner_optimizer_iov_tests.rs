@@ -6604,3 +6604,44 @@ fn dose_only_iov_subject_returns_one_kappa_per_occasion_group() {
     // The Hessian seed stays off the IOV subject (#3233, `inner_seed_declined`).
     assert!(inner_seed_declined(&model, &subject));
 }
+
+/// #3386 review: a scan that moves only the η block is not a κ mode. The anchor's subject 1
+/// second-occasion records, given twice as two occasions, with KA's variability moved from
+/// κ to η and a small κ on CL instead: η_KA is now the bimodal coordinate (the descent from
+/// 0 stops near +0.12, the scan finds ≈ −2.02) and κ_CL is unimodal. The scan's swap must
+/// not flag the subject, or the outer cache would hold its κ seed for the whole fit.
+/// Straddle: the swap itself happens (η_KA and the objective move), so `iov_scan_moved =
+/// axis_moved` (the first version of #3386) reddens this.
+#[test]
+fn iov_scan_that_moves_only_eta_is_not_a_kappa_move() {
+    let src = include_str!("../../nonmem_anchor/iov_kappa_two_mode.ferx");
+    for anchor in
+        ["  kappa KAPPA_KA ~ 1.0\n", "CL = TVCL * exp(ETA_CL)", "KA = TVKA * exp(KAPPA_KA)"]
+    {
+        assert_eq!(src.matches(anchor).count(), 1, "anchor {anchor:?} moved");
+    }
+    let src = src
+        .replace("  kappa KAPPA_KA ~ 1.0\n", "  omega ETA_KA ~ 1.0\n  kappa KAPPA_CL ~ 0.01\n")
+        .replace("CL = TVCL * exp(ETA_CL)", "CL = TVCL * exp(ETA_CL + KAPPA_CL)")
+        .replace("KA = TVKA * exp(KAPPA_KA)", "KA = TVKA * exp(ETA_KA)");
+    let model = crate::parser::model_parser::parse_model_string(&src).expect("model");
+    let csv = "ID,TIME,DV,EVID,AMT,CMT,OCC\n\
+        1,72.0,.,4,100.0,1,1\n1,80.0,3.6222,0,.,2,1\n1,84.0,3.6090,0,.,2,1\n1,96.0,2.1591,0,.,2,1\n\
+        1,144.0,.,4,100.0,1,2\n1,152.0,3.6222,0,.,2,2\n1,156.0,3.6090,0,.,2,2\n1,168.0,2.1591,0,.,2,2\n";
+    let path =
+        std::env::temp_dir().join(format!("ferx_3386_eta_bimodal_{}.csv", std::process::id()));
+    std::fs::write(&path, csv).expect("write data");
+    let pop = crate::io::datareader::read_nonmem_csv(&path, None, Some("OCC")).expect("data");
+    let _ = std::fs::remove_file(&path);
+    let subject = &pop.subjects[0];
+    let off = cold_iov_solve(&model, subject, 0, 1e-6, None);
+    let on = cold_iov_solve(&model, subject, 1, 1e-6, None);
+    // Measured: η_KA +0.116 -> -2.022, nll -9.653 -> -11.894, κ_CL -0.0152 -> -0.0002 (0.15
+    // prior SDs per occasion).
+    assert!(off.eta[2] > 0.0 && on.eta[2] < -1.5, "η_KA {} -> {}", off.eta[2], on.eta[2]);
+    assert!(on.nll + 1.0 < off.nll, "the scan swapped: {} vs {}", on.nll, off.nll);
+    for (a, b) in off.kappas.iter().zip(&on.kappas) {
+        assert!((a[0] - b[0]).abs() < 0.05, "κ_CL barely moves: {a} -> {b}");
+    }
+    assert!(!on.iov_scan_moved, "an η-only move is not a κ move (#3386)");
+}
