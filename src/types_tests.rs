@@ -4430,3 +4430,48 @@ fn dose_group_tad_follows_record_order_on_nudged_rows() {
     let ss_before = subject(vec![ss(120.0)], vec![100.0, 120.0, 124.0]);
     assert_eq!(bits(&ss_before, 3), want(&[0.0, 0.0, 4.0]), "SS listed before: that dose");
 }
+
+fn saem_ofv_opts(chain: &[EstimationMethod], saem_ofv: SaemOfv, keys: &[&str]) -> FitOptions {
+    FitOptions {
+        method: chain[0],
+        methods: chain.to_vec(),
+        saem_ofv,
+        user_set_keys: keys.iter().map(|k| k.to_string()).collect(),
+        ..FitOptions::default()
+    }
+}
+
+/// #3318: the `saem_ofv = imp` readout reads `imp_seed` and the evaluator's proposal keys,
+/// so they must not warn "will be ignored", and the option list names them.
+#[test]
+fn saem_ofv_imp_readout_keys_do_not_warn() {
+    let saem = [EstimationMethod::Saem];
+    let readout = &["imp_seed", "imp_proposal_df", "imp_low_ess_threshold", "imp_adapt_passes"];
+    let w = saem_ofv_opts(&saem, SaemOfv::Imp, readout).unsupported_keys_warnings();
+    assert!(w.is_empty(), "{w:?}");
+
+    // The counts are overridden by `saem_ofv_samples` / `saem_ofv_pilot_samples`: still unread.
+    let w = saem_ofv_opts(&saem, SaemOfv::Imp, &["imp_samples", "imp_adapt_samples"])
+        .unsupported_keys_warnings();
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(w[0].contains("`imp_samples` is not used by method `SAEM`"), "{}", w[0]);
+    assert!(w[0].contains("imp_seed"), "the readout's keys are listed: {}", w[0]);
+
+    // Without the imp readout `imp_seed` is unread and warns, unlisted.
+    for ofv in [SaemOfv::Saem, SaemOfv::Agq, SaemOfv::Focei] {
+        let w = saem_ofv_opts(&saem, ofv, &["imp_seed"]).unsupported_keys_warnings();
+        assert_eq!(w.len(), 1, "{ofv:?}: {w:?}");
+        assert!(w[0].contains("`imp_seed` is not used by method `SAEM`"), "{}", w[0]);
+        assert!(!w[0].contains("imp_proposal_df"), "{}", w[0]);
+    }
+
+    // A chain that does not end in SAEM runs no SAEM readout.
+    let w = saem_ofv_opts(
+        &[EstimationMethod::Saem, EstimationMethod::FoceI],
+        SaemOfv::Imp,
+        &["imp_seed"],
+    )
+    .unsupported_keys_warnings();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("`imp_seed` is not used"), "{}", w[0]);
+}
