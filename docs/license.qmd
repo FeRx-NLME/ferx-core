@@ -29,6 +29,15 @@ them were written with its source as a reference. The crate's
 `NOTICE` records this. The LGPL version 3 is a set of additional permissions on
 top of the GNU GPL version 3, so the crate ships both texts.
 
+The global search (`ferx globalsearch`) is modelled on the ideas of
+[pyDarwin](https://github.com/certara/pyDarwin) (GPL-3.0, Certara). It is an
+independent reimplementation, not a port: it takes pyDarwin's option names and
+default penalty numbers from its published documentation, and contains no code
+translated from pyDarwin or from DEAP, the GA library pyDarwin builds on. It is
+not affiliated with or endorsed by Certara. The NOTICE records this too, and
+[Global model search](tools/global-search.qmd#compared-with-pydarwin) lists
+where the two differ.
+
 `ferx-core` and `ferx-tools` never depend on `ferx-search`, so their source
 stays MIT.
 

@@ -435,6 +435,53 @@ fn escape_floor_probes_evaluation_only_then_restarts_from_the_reset_stop() {
     }
 }
 
+/// #2628: an evaluation-only pass `escape_floor` makes after the fit stopped writes no
+/// checkpoint, so the file keeps the fit's own point. The fake optimizer writes the θ it
+/// returns whenever it is called, through a due sink (interval 0): the fit stops on the floor, and
+/// the uphill probe is the last call. Without the suspension the probe's θ (TVE0 at
+/// `FLOOR_PROBE_REL` of its start) replaces the stop's, and two writes happen, not one. The
+/// sink is back, still active, afterwards. A downhill probe's restart is an outer
+/// optimization and keeps writing.
+#[test]
+fn evaluation_only_passes_leave_the_fits_checkpoint_alone() {
+    use crate::io::checkpoint;
+    use std::cell::Cell;
+    let start = template();
+    let options = FitOptions::default();
+    let mut stop = start.clone();
+    stop.theta = vec![LOG_PACK_FLOOR, 6.67, 1.47];
+    let path = std::env::temp_dir()
+        .join(format!("ferx-2628-{}.tmp", std::process::id()))
+        .to_string_lossy()
+        .into_owned();
+    for (probe_ofv, writes) in [(300.0, 1), (273.79, 2)] {
+        checkpoint::remove(&path);
+        checkpoint::init(path.clone(), "test".into(), None, None, vec![], vec![], 0);
+        let before = checkpoint::writes();
+        let n = Cell::new(0);
+        let run = |p: &ModelParameters, _: &FitOptions| {
+            n.set(n.get() + 1);
+            let out = match n.get() {
+                1 => Stub { params: stop.clone(), ..floor_stop() },
+                2 => Stub { params: p.clone(), ofv: probe_ofv, ..floor_stop() },
+                _ => landed(),
+            };
+            checkpoint::maybe_write(0, out.ofv, &out.params.theta);
+            out
+        };
+        escape_floor(&start, &options, 4, run, |_| 0.0);
+        assert_eq!(n.get(), writes + 1, "probe {probe_ofv}: fit, probe, and any restart");
+        assert_eq!(checkpoint::writes() - before, writes, "probe {probe_ofv}");
+        assert!(checkpoint::is_active(), "the sink is restored");
+        let cp = checkpoint::load(&path).expect("the fit's own write");
+        if writes == 1 {
+            assert_eq!(cp.packed, stop.theta, "the fit's stop, not the probe point");
+        }
+        checkpoint::abandon();
+        checkpoint::remove(&path);
+    }
+}
+
 /// Row 7 of #2460's review: the run that is not reported still spent its covariance step,
 /// and those seconds go to the kept result's covariance time — the restart's when it is
 /// adopted (on or off the floor), the stop's when it is not — never to estimation time.

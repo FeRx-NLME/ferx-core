@@ -145,13 +145,13 @@ fn the_stall_escape_runs_on_an_analytic_gradient_with_a_kink_or_inner_kick() {
     }
 }
 
-/// `find_ebe_for_stage` (`find_ebe_for_stage_with_prev`, the covariance stencil's, the mixture
-/// class solve's and the profile's entry point) kicks when its stage says `inner_kick` (#3212).
+/// `find_ebe_for_stage` (`find_ebe_for_stage_with_prev`) kicks when its stage says `inner_kick`
+/// (#3212).
 /// The clipped fixture of `tests/inner_kink_nonsmooth.rs` without IOV, occasion 1 only, subject
 /// 20 at the fixture's initial estimates: the unkicked solve ends in a second mode and the kicked
 /// one reaches the minimum, `[-0.292328, 0.568448]` (`oracle.py clipped.csv occ1`), as in
-/// `without_iov_the_kicks_reach_a_second_mode`. The fit's polled final pass reaches the minimum
-/// from either, so the end-to-end tests cannot see a stage path that drops the kicks.
+/// `without_iov_the_kicks_reach_a_second_mode`. None of that test file's fits calls the
+/// stage solve (a print probe in it never fired), so they cannot see one that drops the kicks.
 /// Measured (macOS): kicked 2.9e-7, bound 1e-4; unkicked 3.4e-2, at `[-0.2724, 0.6029]`; with
 /// the policy literal mutated to `kick: false` the kicked solve ends 3.4e-2 away too.
 #[test]
