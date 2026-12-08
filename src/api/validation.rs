@@ -7,6 +7,8 @@
 //! `pub` / `pub(crate)` re-exports in the parent module.
 use super::*;
 use crate::cold_sort::ColdSort;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 #[cfg(all(test, feature = "markov"))]
 pub(crate) use crate::model_checks::check_ctmm_time_dependent_pk;
@@ -156,14 +158,55 @@ pub(crate) fn check_derived_names(
         .flat_map(|s| std::iter::once(&s.covariates).chain(s.record_maps()))
         .flat_map(|m| m.keys().map(String::as_str))
         .collect();
-    model
+    let mut diags: Vec<Diagnostic> = model
         .derived_data_names()
         .iter()
-        .filter(|(_, name)| {
-            !keys.iter().any(|k| crate::parser::model_parser::derived_read_resolves(k, name))
-        })
+        .filter(|(_, name)| !keys.iter().any(|k| crate::columns::column_read_resolves(k, name)))
         .map(|(column, name)| derived_unknown_name(model, population, &keys, column, name))
-        .collect()
+        .collect();
+    diags.extend(derived_ambiguous_names(model, population));
+    diags
+}
+
+/// `E_DERIVED_AMBIGUOUS_NAME` for each `[derived]` read that two or more columns of
+/// one subject map resolve, none spelt as the read (#3474): evaluation would read
+/// `NaN` there. Every read that reaches the data (`derived_reads`, not
+/// `derived_data_names`: a covariate shadows an individual parameter), checked per
+/// map, as `derived_lookup` sees one map per row: `Wt` on one subject and `wT` on
+/// another are each unique. One diagnostic per distinct set of names, naming the
+/// first subject that carries it.
+fn derived_ambiguous_names(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
+    use crate::columns::{ambiguous_column_message, column_match, ColumnMatch};
+    let mut diags = Vec::new();
+    for name in model.derived_reads() {
+        let mut sets: Vec<(Vec<&str>, &str)> = Vec::new();
+        for (map, id) in population.subjects.iter().flat_map(|s| {
+            std::iter::once(&s.covariates).chain(s.record_maps()).map(move |m| (m, s.id.as_str()))
+        }) {
+            if let ColumnMatch::Ambiguous(names) =
+                column_match(map.keys().map(|k| (k.as_str(), ())), name)
+            {
+                if !sets.iter().any(|(n, _)| *n == names) {
+                    sets.push((names, id));
+                }
+            }
+        }
+        for (names, id) in sets {
+            let head = format!("[derived] reads `{name}` at subject `{id}`");
+            diags.push(
+                Diagnostic::error(
+                    "E_DERIVED_AMBIGUOUS_NAME",
+                    format!("{}.", ambiguous_column_message(&head, "data columns", &names)),
+                )
+                .with_block("derived")
+                .with_suggestion(format!(
+                    "write one of {} as it is spelt",
+                    crate::levels::and_list(&names)
+                )),
+            );
+        }
+    }
+    diags
 }
 
 /// The message and suggestion of a `[derived]` read spelt `__cmt_…` (prefix in any case)
@@ -174,7 +217,7 @@ pub(crate) fn check_derived_names(
 /// intact; no digits (`__cmt_`, `__cmt_x`), which name no index.
 fn derived_cmt_refusal(head: &str, name: &str) -> Option<(String, String)> {
     use crate::parser::model_parser::MAX_CMT_INDEX as MAX;
-    let suffix = name.get(6..).filter(|_| name[..6].eq_ignore_ascii_case("__cmt_"))?;
+    let suffix = crate::parser::model_parser::cmt_prefix_suffix(name)?;
     if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
         return Some((
             format!(
@@ -265,7 +308,7 @@ fn derived_unknown_name(
         }
     } else if let Some((new, header)) = model
         .indiv_param_partials
-        .data_renames
+        .data_renames()
         .iter()
         .find(|(_, header)| header.eq_ignore_ascii_case(name))
     {
@@ -1544,6 +1587,9 @@ pub(crate) fn check_simulation_data(
     diags.extend(check_level_index_columns(model, population, LevelDataEntry::Run));
     diags.extend(check_covariates(model, population));
     diags.extend(check_derived_names(model, population));
+    // An unknown or ambiguous `[output]` name, refused as `fit()` refuses it (#3476);
+    // the callers read errors only, so `W_OUTPUT_DUPLICATE` is dropped here.
+    diags.extend(validate_output_columns(model, population));
     // Unrouted half only: a design template has no event rows by construction. An
     // unrouted template would otherwise simulate *no* events (the TTE draw is keyed
     // on `obs_records`) and emit a concentration for every event-CMT design row.
@@ -1592,6 +1638,13 @@ pub(crate) fn check_model_data_rule_at(
 ) -> Vec<Diagnostic> {
     let mut diags = check_finite_observations(population);
     diags.extend(check_covariate_model_bound(model));
+    // No subject (a `[data_selection]` that removed every row, or an empty in-memory
+    // population): every data check below reports a symptom of that, e.g. a covariate
+    // "not read" because no subject carries it (#3190), so refuse with the count alone.
+    if population.subjects.is_empty() {
+        diags.extend(check_scored_observations(population));
+        return diags;
+    }
     diags.extend(check_covariate_levels(model, population));
     diags.extend(check_level_index_columns(model, population, LevelDataEntry::Fit));
     diags.extend(check_covariates(model, population));
@@ -3967,8 +4020,8 @@ pub(crate) fn check_profiled_levels(
 ) -> Vec<Diagnostic> {
     let blocks: Vec<&str> = model
         .indiv_param_partials
-        .theta_blocks
-        .decls
+        .theta_blocks()
+        .decls()
         .iter()
         .filter(|d| d.profiled)
         .map(|d| d.name.as_str())
@@ -4190,7 +4243,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         && chain
             .iter()
             .rposition(|&m| m == EstimationMethod::FoceGn)
-            .is_some_and(|idx| crate::api::is_last_estimating_stage(&chain, idx, &eval_only))
+            .is_some_and(|idx| crate::types::is_last_estimating_stage(&chain, idx, &eval_only))
     {
         diags.push(
             Diagnostic::warning(
@@ -4506,7 +4559,9 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
     // run, with the code and text `run_sir` refuses it with: the in-fit SIR would
     // otherwise only report it as a `SIR failed:` warning after the whole fit.
     if options.sir || options.covariance_fallback == crate::types::CovarianceFallback::Sir {
-        if let Err(e) = crate::estimation::fit_inputs::sir_df_in_domain("sir_df", options.sir_df) {
+        if let Err(e) =
+            crate::estimation::population_check::sir_df_in_domain("sir_df", options.sir_df)
+        {
             diags.push(Diagnostic::error("E_SIR_OPTIONS", e.to_string()));
         }
     }
@@ -4518,7 +4573,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
     // or a pure-TTE endpoint), reject up front rather than fail deep in the objective.
     if chain.iter().any(|&m| matches!(m, EstimationMethod::FoceI))
         && options.n_agq > 1
-        && !crate::estimation::agq::analytic_score_supported(model)
+        && !crate::estimation::gauss_hermite::analytic_score_supported(model)
     {
         diags.push(
             Diagnostic::error(
@@ -4546,7 +4601,8 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
     // The per-dimension node cap below, for a chain no quadrature reads `n_agq` in: the
     // value goes unused but is recorded in `scoring_settings`, and a `.fitrx` holding one
     // past the cap does not load (#1770).
-    if !(laplace_stage || focei_quadrature) && options.n_agq > crate::estimation::agq::MAX_AGQ_NODES
+    if !(laplace_stage || focei_quadrature)
+        && options.n_agq > crate::estimation::gauss_hermite::MAX_AGQ_NODES
     {
         diags.push(
             Diagnostic::error(
@@ -4555,8 +4611,8 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                     "n_agq = {} exceeds the {}-node per-dimension limit. No stage of this fit \
                      reads it; remove n_agq or set it within 1..={}.",
                     options.n_agq,
-                    crate::estimation::agq::MAX_AGQ_NODES,
-                    crate::estimation::agq::MAX_AGQ_NODES,
+                    crate::estimation::gauss_hermite::MAX_AGQ_NODES,
+                    crate::estimation::gauss_hermite::MAX_AGQ_NODES,
                 ),
             )
             .with_block("fit_options"),
@@ -4582,7 +4638,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         // bypasses that path — so re-check here, alongside the grid cap, or an
         // out-of-range `n_agq` (e.g. 100 with a single η, which slips under the grid
         // cap) would reach `gauss_hermite` past the point Golub–Welsch stays accurate.
-        if n_nodes > crate::estimation::agq::MAX_AGQ_NODES {
+        if n_nodes > crate::estimation::gauss_hermite::MAX_AGQ_NODES {
             diags.push(
                 Diagnostic::error(
                     "E_AGQ_NODES_TOO_LARGE",
@@ -4591,7 +4647,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                          limit: beyond ~20 nodes the Golub–Welsch rule loses its extreme nodes to \
                          round-off and the marginal gains nothing. Lower n_agq (n_agq = 1 is the \
                          Laplace approximation, i.e. FOCEI-equivalent cost).",
-                        crate::estimation::agq::MAX_AGQ_NODES,
+                        crate::estimation::gauss_hermite::MAX_AGQ_NODES,
                     ),
                 )
                 .with_block("fit_options"),
@@ -4707,7 +4763,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         let has_mixture = model.default_params.mixture.is_some();
         let in_scope = crate::sens::provider::analytic_outer_gradient_in_scope(model);
         let resolve = |analytic: bool| {
-            crate::estimation::outer_optimizer::resolve_outer_optimizer(
+            crate::estimation::outer_policy::resolve_outer_optimizer(
                 Optimizer::Auto,
                 model,
                 has_mixture,
@@ -8550,11 +8606,19 @@ pub(crate) fn output_mixnum_is_class(
 }
 
 /// Validate `model.output_columns` against known quantities, emitting
-/// `W_OUTPUT_DUPLICATE` and `E_OUTPUT_UNKNOWN_COLUMN` diagnostics.
+/// `W_OUTPUT_DUPLICATE`, `E_OUTPUT_UNKNOWN_COLUMN` and `E_OUTPUT_AMBIGUOUS_COLUMN`
+/// diagnostics. A covariate or individual-parameter name matches by
+/// `column_read_resolves` (#3476), the rule the echo reads it by; a `[derived]`
+/// name in any case.
 pub fn validate_output_columns(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let derived_names: Vec<&str> = model.derived_exprs.iter().map(|s| s.name.as_str()).collect();
     let cov_names = &population.covariate_names;
+    let indiv_names: Vec<&String> = model
+        .indiv_param_names
+        .iter()
+        .filter(|p| !crate::parser::model_parser::is_synthetic_readout_param(p))
+        .collect();
 
     for col in &model.output_columns {
         // Already in mandatory minimum, or an ETA (reported via ebe_etas, not sdtab)?
@@ -8582,37 +8646,138 @@ pub fn validate_output_columns(model: &CompiledModel, population: &Population) -
         if super::output_columns::is_mixture_class_column(model, col) {
             continue;
         }
-        // Valid if it's a covariate, indiv param, or derived name. Synthetic
-        // readout parameters (`__ferx_ro_*`, #486) are internal — not user-requestable.
-        let known = cov_names.iter().any(|c| c.eq_ignore_ascii_case(col))
-            || model.indiv_param_names.iter().any(|p| {
-                !crate::parser::model_parser::is_synthetic_readout_param(p)
-                    && p.eq_ignore_ascii_case(col)
-            })
-            || derived_names.iter().any(|d| d.eq_ignore_ascii_case(col));
-        if !known {
-            let mut candidates: Vec<&str> = cov_names.iter().map(|s| s.as_str()).collect();
-            candidates.extend(
-                model
-                    .indiv_param_names
-                    .iter()
-                    .filter(|p| !crate::parser::model_parser::is_synthetic_readout_param(p))
-                    .map(|s| s.as_str()),
-            );
-            candidates.extend(derived_names.iter().copied());
-            candidates.extend(OUTPUT_MANDATORY.iter().copied());
-            if model.mixture.is_some() {
-                candidates.push(super::output_columns::MIXNUM_COLUMN);
-            }
-            diags.push(Diagnostic::error(
-                "E_OUTPUT_UNKNOWN_COLUMN",
-                format!(
-                    "[output] column `{col}` is not recognised as a covariate, individual \
-                     parameter, or derived expression. Known: {}",
-                    candidates.join(", ")
-                ),
-            ));
+        // A `[derived]` column of that name (any case) is written in place of the echo.
+        if derived_names.iter().any(|d| d.eq_ignore_ascii_case(col)) {
+            continue;
         }
+        // An echo of a covariate or individual parameter, matched as `[derived]` reads
+        // are (#3476). Synthetic readout parameters (`__ferx_ro_*`, #486) are internal —
+        // not user-requestable.
+        let resolves = |n: &&String| crate::columns::column_read_resolves(n, col);
+        let known = cov_names.iter().any(|c| resolves(&c)) || indiv_names.iter().any(resolves);
+        if known {
+            diags.extend(output_ambiguous_column(population, &indiv_names, col));
+            continue;
+        }
+        if let Some(d) = output_wrong_case_column(cov_names, &indiv_names, col) {
+            diags.push(d);
+            continue;
+        }
+        let mut candidates: Vec<&str> = cov_names.iter().map(|s| s.as_str()).collect();
+        candidates.extend(indiv_names.iter().map(|s| s.as_str()));
+        candidates.extend(derived_names.iter().copied());
+        candidates.extend(OUTPUT_MANDATORY.iter().copied());
+        if model.mixture.is_some() {
+            candidates.push(super::output_columns::MIXNUM_COLUMN);
+        }
+        diags.push(Diagnostic::error(
+            "E_OUTPUT_UNKNOWN_COLUMN",
+            format!(
+                "[output] column `{col}` is not recognised as a covariate, individual \
+                 parameter, or derived expression. Known: {}",
+                candidates.join(", ")
+            ),
+        ));
     }
     diags
+}
+
+/// `E_OUTPUT_AMBIGUOUS_COLUMN` (#3476) for the echo `col` where two or more names of
+/// one source resolve it and none is spelt as written: the echo would read `NaN`
+/// there. The data are checked per subject map, as the echo reads one map per row
+/// (`Wt` on one subject and `wT` on another are each unique), one diagnostic per
+/// distinct set of names; then the individual parameters, but only when no map was
+/// ambiguous and some map has no match: the echo falls through to them only there.
+fn output_ambiguous_column(
+    population: &Population, indiv_names: &[&String], col: &str,
+) -> Vec<Diagnostic> {
+    use crate::columns::{ambiguous_column_message, column_match, ColumnMatch};
+    let mut sets: Vec<(Vec<&str>, &str)> = Vec::new();
+    // The echo reads an individual parameter only on a map that has no match.
+    let mut indiv_reached = false;
+    for (map, id) in population.subjects.iter().flat_map(|s| {
+        std::iter::once(&s.covariates).chain(s.record_maps()).map(move |m| (m, s.id.as_str()))
+    }) {
+        match column_match(map.keys().map(|k| (k.as_str(), ())), col) {
+            ColumnMatch::Ambiguous(names) => {
+                if !sets.iter().any(|(n, _)| *n == names) {
+                    sets.push((names, id));
+                }
+            }
+            ColumnMatch::None => indiv_reached = true,
+            ColumnMatch::One(()) => {}
+        }
+    }
+    let ambiguous = |head: String, noun: &str, names: &[&str]| {
+        Diagnostic::error(
+            "E_OUTPUT_AMBIGUOUS_COLUMN",
+            format!("{}.", ambiguous_column_message(&head, noun, names)),
+        )
+        .with_block("output")
+        .with_suggestion(format!("write one of {} as it is spelt", crate::levels::and_list(names)))
+    };
+    if !sets.is_empty() {
+        return sets
+            .into_iter()
+            .map(|(names, id)| {
+                ambiguous(
+                    format!("[output] column `{col}` at subject `{id}`"),
+                    "data columns",
+                    &names,
+                )
+            })
+            .collect();
+    }
+    if !indiv_reached {
+        return Vec::new();
+    }
+    match column_match(indiv_names.iter().map(|n| (n.as_str(), ())), col) {
+        ColumnMatch::Ambiguous(names) => {
+            vec![ambiguous(format!("[output] column `{col}`"), "individual parameters", &names)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `E_OUTPUT_UNKNOWN_COLUMN` for an `[output]` name that matches covariates or
+/// individual parameters only in case (#3476), naming each; `None` when none does.
+fn output_wrong_case_column(
+    cov_names: &[String], indiv_names: &[&String], col: &str,
+) -> Option<Diagnostic> {
+    let same = |n: &&str| n.eq_ignore_ascii_case(col);
+    let covs: Vec<&str> = cov_names.iter().map(String::as_str).filter(same).collect();
+    let params: Vec<&str> = indiv_names.iter().map(|s| s.as_str()).filter(same).collect();
+    let phrase = |one: &str, many: &str, names: &[&str]| match names.len() {
+        0 => None,
+        1 => Some(format!("{one} {}", crate::levels::and_list(names))),
+        _ => Some(format!("{many} {}", crate::levels::and_list(names))),
+    };
+    let what: Vec<String> = [
+        phrase("data column", "data columns", &covs),
+        phrase("individual parameter", "individual parameters", &params),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if what.is_empty() {
+        return None;
+    }
+    let remedy = match (covs.len() + params.len(), covs.first().or(params.first())) {
+        (1, Some(name)) => format!("write `{name}`"),
+        _ => "write one of them as it is spelt".to_string(),
+    };
+    Some(
+        Diagnostic::error(
+            "E_OUTPUT_UNKNOWN_COLUMN",
+            format!(
+                "[output] column `{col}` matches the {} only in case: a name reads a column \
+                 as written, in all upper case or in all lower case. {}{}.",
+                what.join(" and the "),
+                remedy[..1].to_uppercase(),
+                &remedy[1..]
+            ),
+        )
+        .with_block("output")
+        .with_suggestion(remedy),
+    )
 }

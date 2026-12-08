@@ -37,14 +37,24 @@ where `name` becomes a new sdtab column and `expression` is evaluated for every 
 | `PRED` | Population prediction (eta = 0) at the row's time point |
 | `DV` | Observed value |
 | `TAFD` | Time after first dose |
-| `TAD` | Time after most recent dose (SS-aware) |
+| `TAD` | Time after most recent dose (SS-aware), as in the [sdtab `TAD` column](../output.qmd): a dose at the row's `TIME` counts only when its record comes first |
 | `TIME` | Nominal time |
 | `CMT` | The row's compartment, as in the sdtab `CMT` column (#3445). At a [model-grid](#on-the-model-grid-step-window) point, which has no row: the column's [`cmt = N`](#several-observed-compartments-cmt-n) (#3457), else `NaN` |
 | `compartments[i]` | Amount/concentration in ODE compartment `i` (0-based) or equivalent analytical state |
 | *state name* (ODE) | Named ODE state variable directly, e.g. `Ce`, `depot`, `A_central` |
 
-A name matches as written, in all upper case or in all lower case (`WT` reads a
-`WT` or `wt` column, `Wt` reads neither). A name that resolves to none of the above
+A name matches a key spelt as written, or a key it is the all-upper- or
+all-lower-case spelling of (`WT` reads a `WT`, `wt`, `Wt` or `wT` column; `Wt` reads
+only `Wt`). When two names of one source both match,
+the one spelt exactly as written wins: with data columns `WT` and `wt`, `WT` reads
+`WT` and `wt` reads `wt`. Two such matches and none spelt as written (columns `Wt`
+and `wT`, read as `WT`) are refused before the run with `E_DERIVED_AMBIGUOUS_NAME`,
+and two individual parameters or earlier `[derived]` columns of that kind at parse
+(#3474). One exception: `__cmt_<i>` is always
+compartment `i` (it is what `compartments[i]` is read as), even when a data column has
+that name; such a column is read only under its other spellings, e.g. `__CMT_1`. An ODE
+state, individual parameter, theta or eta in the `__cmt_` prefix (any case) is refused
+when the model is parsed (#3465). A name that resolves to none of the above
 is refused before the run, by `fit()`, `simulate()` and `ferx check`, with
 `E_DERIVED_UNKNOWN_NAME` naming the column and the name (#3445): an unknown or
 misspelt name, a wrong-case one, a record column of the data (`AMT`, `EVID`, …), a
@@ -110,11 +120,13 @@ A filter can be applied as the second argument inside the parentheses:
 
 ```
 CmaxAfter12 = max(IPRED, TIME > 12)
-Ctrough      = min(IPRED, TAD < 1e-10)
+CtroughQ12   = min(IPRED, TAD > 11.5)
 CmaxD14      = max(IPRED, TAFD >= 312 && TAFD < 336)
 ```
 
 The filter uses the same expression language. If no observation passes the filter the result is `NaN`.
+
+`TAD < 1e-10` finds a sample at a dose's time only when the dose record comes before the sample's and the dose has no lag time (with one, `TAD` runs from the arrival): that row reads `TAD = 0` and, after an IV bolus, holds the peak, not the trough. A trough listed before its dose (the usual NONMEM layout) reads the time since the previous dose, so no row passes and the result is `NaN`; so does a sample just ahead of an `ADDL` dose whose computed time rounds above it. For a trough per dosing interval use the grid form `min(IPRED, window=II, step=dt)` [below](#on-the-model-grid-step-window), which reads the level just before each next dose whatever the record order, or a row filter such as `TAD > II - 0.5`.
 
 #### On the model grid (`step=`, `window=`)
 
@@ -173,7 +185,7 @@ Ttr   = at(IPRED / MIC, tad=12)  # any expression of the grid variables
 ```
 
 - **`time = T`** reads `TIME = T` on the data's clock. Across an `EVID=3`/`4` reset each session is read at its own `TIME = T` (a session whose `TIME` restarts at 0 is read at its own 0 + T), and every row of the session gets that value. It is `NaN` where `T` lies past the session's reset.
-- **`tad = X`** gives each row its own value, read `X` hours after the dose the row's sdtab `TAD` is measured from (lag- and SS-aware). It is `NaN` before the first dose (where `TAD` is `NaN`) and where the target passes the session's reset. `X` larger than the dosing interval reads past the next dose.
+- **`tad = X`** gives each row its own value, read `X` hours after the dose the row's sdtab `TAD` is measured from (lag- and SS-aware; for a sample listed before a dose at its own `TIME`, the previous dose). It is `NaN` before the first dose (where `TAD` is `NaN`) and where the target passes the session's reset. `X` larger than the dosing interval reads past the next dose.
 
 `at()` always reads the **left limit**: at a dose time, the level just before that dose. So `at(IPRED, tad=12)` on a q12h regimen is the trough, `at(IPRED, time=24)` with a dose at 24 is the trough before it, and `tad=0` is the level just before the row's dose, not the post-dose peak (use `max(IPRED, window=…, step=…)` for that). An observation row at a dose time reads *after* the dose, so `at(IPRED, time=t)` there differs from that row's `IPRED` by the dose; away from a dose they agree.
 
@@ -212,6 +224,7 @@ A `[derived]` name must **not** clash with:
 
 - Built-in sdtab columns: `ID`, `TIME`, `DV`, `PRED`, `IPRED`, `CWRES`, `IWRES`, `EBE_OFV`, `N_OBS`, `TAFD`, `TAD`, `CENS`, `OCC`, `CMT`, and the mixture columns `MIXNUM`, `MIXEST` (#2784)
 - Any theta, eta, or individual-parameter name in the model
+- The `__cmt_` prefix, in any case (`__cmt_1`, `__CMT_x`): it is reserved for compartment reads, since `compartments[i]` is read as `__cmt_<i>`, so a column of that name could never be read back (#3465)
 
 Shadowing a **covariate** name is permitted (the covariate column is replaced) but will emit a `W_DERIVED_COVARIATE_SHADOW` warning.
 
@@ -231,6 +244,8 @@ After the fit, the state of every model compartment is available in `[derived]` 
 
 - **Subscript**: `compartments[i]` — 0-based index into the state vector.
 - **Named** (ODE models only): the ODE state variable name directly, e.g. `Ce`, `depot`, `A_central`.
+
+`compartments[i]` always reads compartment `i`'s state, even when a data column is spelt `__cmt_<i>` in any case; before, such a column, or a state or parameter of that name, replaced the state (#3465).
 
 ### ODE example — effect compartment
 
@@ -361,10 +376,14 @@ and the compartment state is inaccessible by name — use `compartments[i]` inst
   the superposition path does not support
   (`W_DERIVED_CMT_TV_ANALYTICAL` warning is emitted).
 - **Closed-form transit and inverse-Gaussian models** (`one_cpt_transit`, `two_cpt_transit`,
-  `one_cpt_ig`, `two_cpt_ig`): `compartments[i]` evaluates to `NaN` for a subject the model's
-  ODE equivalent serves, for example one with a steady-state or infusion dose (#1580). That
-  integration's states are not in the closed form's `[depot, central, …]` layout
-  (`W_DERIVED_CMT_TWIN_ANALYTICAL` warning is emitted).
+  `one_cpt_ig`, `two_cpt_ig`): a subject the model's ODE equivalent serves — one with a
+  steady-state or infusion dose, inverse-Gaussian parameters in the flip-flop regime, a
+  `TIME`-reading individual parameter, or a time-varying covariate the closed form cannot
+  carry — gets that integration's states in the closed form's `[depot, central, …]` layout
+  (#3179): `depot` is the bioavailable amount not yet absorbed, `central` and `peripheral`
+  are concentrations over the closed form's volumes at each record, as for a subject the
+  closed form serves itself. Unlike an `[odes]` model under time-varying parameters (below),
+  these states are exact: each interval integrates under its own record's parameters.
 - **ODE models with a time-varying covariate that an individual parameter reads, or
   individual parameters that read `TIME`** (e.g. `CL = TVCL * (1 + k * TIME)`, #1855): `compartments[i]` is approximate —
   states integrate under the first observation's disposition parameters (`CL`, `V`,

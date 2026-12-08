@@ -2,10 +2,10 @@ use crate::diagnostics::{CheckReport, Diagnostic};
 use crate::io::datareader::{ERR_COV_MISSING_COLUMNS, ERR_COV_NON_NUMERIC};
 use crate::pk;
 use crate::types::*;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 #[cfg(test)]
 use nalgebra::{DMatrix, DVector};
-#[cfg(test)]
-use rand::RngExt;
 use std::path::Path;
 
 // ── validation subsystem (extracted verbatim; see src/api/validation.rs) ──
@@ -106,8 +106,8 @@ pub use crate::levels::{
     theta_level_values, ThetaLevelValue,
 };
 pub(crate) use crate::levels::{bind_from_fit_on, rsr_one_subject_levels_warning};
+pub(crate) use output_columns::compute_extra_output_columns;
 pub use output_columns::tafd_tad_for_subject;
-pub(crate) use output_columns::{compute_extra_output_columns, trapezoid};
 // The fit path reaches these through `kappa_shrinkages` (#1911); the shrinkage tests
 // call them directly.
 pub(crate) use postfit::{
@@ -123,7 +123,7 @@ pub(crate) use postfit::{
     profiled_bound_report, rebuild_warnings_structured, refresh_held_at_bound_report,
     refresh_profiled_bound_report, report_resolved_levels, resolve_covariance_status,
     resolve_sir_fallback, runaway_guard_warning_for, sir_unavailable_warning, solver_stats_scope,
-    stalled_at_init_warning, step_held, with_solver_stats, ContributionSource, SolverStatsPhase,
+    stalled_at_init_warning, with_solver_stats, ContributionSource, SolverStatsPhase,
 };
 #[cfg(test)]
 pub(crate) use postfit::{
@@ -508,6 +508,11 @@ mod derived_names_tests;
 #[path = "tests/covariate_missing_scope_tests.rs"]
 mod covariate_missing_scope_tests;
 
+// #3476: an `[output]` name matches as the echo reads it; simulate checks it too.
+#[cfg(test)]
+#[path = "tests/output_columns_check_tests.rs"]
+mod output_columns_check_tests;
+
 // #1614: every `simulate*` entry refuses a θ vector whose length is not the model's.
 #[cfg(test)]
 #[path = "tests/theta_length_gate_tests.rs"]
@@ -535,6 +540,11 @@ mod tests_mixture_postfit;
 #[cfg(test)]
 #[path = "tests/derived_lookup_parallel_tests.rs"]
 mod derived_lookup_parallel_tests;
+
+// #3469: a subject id that names two subjects, refused where the id is a key.
+#[cfg(test)]
+#[path = "tests/duplicate_subject_id_tests.rs"]
+mod duplicate_subject_id_tests;
 
 // #2163: each simulated subject runs under a class drawn from the mixing probabilities.
 #[cfg(test)]
@@ -656,6 +666,11 @@ mod adaptive_inputs_tests;
 #[path = "tests/adaptive_uncertainty_tests.rs"]
 mod adaptive_uncertainty_tests;
 
+// #947 C3: the baseline `pk` re-derived from the leaves.
+#[cfg(test)]
+#[path = "tests/adaptive_baseline_pk_tests.rs"]
+mod adaptive_baseline_pk_tests;
+
 // ── Tests: #748 independent adaptive-snapshot correctness check ──────────────
 //
 // The frozen-replay verifier reuses the precomputed snapshots (`eta_occ`,
@@ -670,6 +685,19 @@ mod adaptive_uncertainty_tests;
 #[cfg(test)]
 #[path = "tests/adaptive_snapshot_verify_tests.rs"]
 mod adaptive_snapshot_verify_tests;
+
+// #947 (S6) C2': each controller dose's `F`, re-derived from primitives and bit-compared
+// with the ledger's `f_applied`, so an `F` the driver took from the wrong PK snapshot
+// fails the run itself rather than only hand-written assertions.
+#[cfg(test)]
+#[path = "tests/adaptive_dose_f_verify_tests.rs"]
+mod adaptive_dose_f_verify_tests;
+
+// #947 (S6) C1: a declarative controller's decisions, replayed from its rules on the logged
+// signals, so a state-machine defect fails the run itself.
+#[cfg(test)]
+#[path = "tests/adaptive_decision_audit_tests.rs"]
+mod adaptive_decision_audit_tests;
 
 // #1764: Ω / σ / Ω_IOV shape against the model, and θ length on `fit()`'s initial parameters.
 #[cfg(test)]

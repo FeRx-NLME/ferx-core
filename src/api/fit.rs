@@ -6,6 +6,8 @@ use crate::estimation::outer_optimizer::optimize_population;
 use crate::estimation::parameterization::theta_packs_log;
 use crate::estimation::saem;
 use crate::pk;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use nalgebra::{DMatrix, DVector};
 use rand::SeedableRng;
 use rand_distr::{Distribution, Normal};
@@ -63,8 +65,8 @@ fn build_neural_network_infos(model: &CompiledModel) -> Vec<NeuralNetworkInfo> {
 ///
 /// Each subject is classified on the engine that serves it at the fitted `(θ, η̂)`
 /// ([`pk::effective_model_for_eval`], the same call `compute_predictions_with_states`
-/// makes). A closed-form transit/IG subject rerouted to its ODE twin has no states in the
-/// closed form's layout and gets `W_DERIVED_CMT_TWIN_ANALYTICAL` instead (#1580). IOV
+/// makes). A closed-form transit/IG subject rerouted to its ODE twin gets the twin's exact
+/// states mapped into the closed form's layout (#3179), so it warns about nothing. IOV
 /// subjects (non-empty κ) are skipped: their states are empty for a different reason,
 /// `W_DERIVED_CMT_IOV_UNSUPPORTED`.
 ///
@@ -74,7 +76,7 @@ fn build_neural_network_infos(model: &CompiledModel) -> Vec<NeuralNetworkInfo> {
 /// | analytical | either or both | empty → NaN | `_TV_ANALYTICAL` |
 /// | ODE | neither (a reset, or an `[odes]` RHS reading time, keeps one snapshot) | exact | — |
 /// | ODE | either or both | disposition frozen at the first observation | `_TV_ODE` |
-/// | ODE twin of a closed-form transit/IG | any | empty → NaN | `_TWIN_ANALYTICAL` |
+/// | ODE twin of a closed-form transit/IG | any | the twin's, exact, mapped | — |
 ///
 /// The analytical row's `TIME` column asks [`pk::model_uses_time_anywhere`], the
 /// predicate its state routing asks; the ODE row's asks
@@ -88,7 +90,6 @@ pub(crate) fn derived_cmt_time_varying_warnings(
     // (any subject with a TV covariate, any subject on a TIME-reading model), per engine.
     let mut analytical = (false, false);
     let mut ode = (false, false);
-    let mut twin = false;
     for (i, subject) in population.subjects.iter().enumerate() {
         if kappas.get(i).is_some_and(|k| !k.is_empty()) {
             continue;
@@ -96,7 +97,6 @@ pub(crate) fn derived_cmt_time_varying_warnings(
         let eta = eta_hats.get(i).map_or(&[][..], |e| e.as_slice());
         let m = pk::effective_model_for_eval(model, subject, theta, eta);
         if model.ode_spec.is_none() && m.ode_spec.is_some() {
-            twin = true;
             continue;
         }
         let (slot, tv_cov, time) = if m.ode_spec.is_some() {
@@ -137,16 +137,6 @@ pub(crate) fn derived_cmt_time_varying_warnings(
              compartments[i] results with care for those subjects.",
             cause(ode)
         ));
-    }
-    if twin {
-        out.push(
-            "W_DERIVED_CMT_TWIN_ANALYTICAL: closed-form transit/IG model with subjects its \
-             ODE equivalent serves (for example a steady-state or infusion dose, a \
-             TIME-reading parameter, or an inverse-Gaussian flip-flop) — compartment states are \
-             not available for those subjects; [derived] expressions that reference \
-             compartments[i] evaluate to NaN for them."
-                .to_string(),
-        );
     }
     out
 }
@@ -208,7 +198,8 @@ pub fn fit_from_files(
     // here by design, its `iov_column` included: the occasion column read is the
     // caller's `opts.iov_column` (#832), or none. Its `[data_selection]` is not
     // ignored.
-    let mut reader_settings = ReaderSettings::from_parsed(&parsed).with_call_selection(&opts);
+    let mut reader_settings =
+        super::run::with_call_selection(ReaderSettings::from_parsed(&parsed), &opts);
     reader_settings.fallback_columns =
         covariate_columns.map(|c| c.iter().map(|s| s.to_string()).collect::<Vec<String>>());
     reader_settings.iov_column = opts.iov_column.clone();
@@ -289,7 +280,7 @@ pub(crate) fn reported_optimizer_label(
         EstimationMethod::Impmap => "impmap-bobyqa".to_string(),
         EstimationMethod::Imp => "imp-bobyqa".to_string(),
         _ => {
-            let (resolved, _) = crate::estimation::outer_optimizer::resolve_outer_optimizer(
+            let (resolved, _) = crate::estimation::outer_policy::resolve_outer_optimizer(
                 stage_optimizer_request(method, options.optimizer),
                 model,
                 has_mixture,
@@ -785,7 +776,7 @@ pub(crate) fn per_start_options(options: &FitOptions, k: usize) -> FitOptions {
 /// OFV is non-finite and therefore also invalid, so it can never block a finite
 /// valid candidate. See `estimation::outer_optimizer::ofv_is_valid`.
 pub(crate) fn multistart_prefers(b_ofv: f64, b_conv: bool, c_ofv: f64, c_conv: bool) -> bool {
-    let valid = crate::estimation::outer_optimizer::ofv_is_valid;
+    let valid = crate::estimation::outer_policy::ofv_is_valid;
     match (valid(b_ofv), valid(c_ofv)) {
         (false, true) => true,
         (true, false) => false,
@@ -1636,10 +1627,10 @@ fn saem_reported_objective(
             }
             // The model-file parser checks this range; a `FitOptions` built in code does not
             // pass through it, and `gauss_hermite` asserts it.
-            if !(2..=crate::estimation::agq::MAX_AGQ_NODES).contains(&n_nodes) {
+            if !(2..=crate::estimation::gauss_hermite::MAX_AGQ_NODES).contains(&n_nodes) {
                 return Err(format!(
                     "saem_ofv_nodes must be in 2..={}, got {n_nodes}",
-                    crate::estimation::agq::MAX_AGQ_NODES
+                    crate::estimation::gauss_hermite::MAX_AGQ_NODES
                 ));
             }
             // IOV stacks every occasion's κ into the grid (d = n_η + n_occ·n_κ), which the
@@ -2001,7 +1992,7 @@ fn fit_inner(
     // What the covariance step differentiates: a `profile`d block's levels (#1065) are
     // re-profiled inside its stencil, not stenciled, so its cost and its scale routing
     // read the structural count.
-    let profiled = model.indiv_param_partials.theta_blocks.profiled_theta_indices();
+    let profiled = model.indiv_param_partials.theta_blocks().profiled_theta_indices();
     let n_params_pre = held_mask
         .iter()
         .enumerate()
@@ -2754,7 +2745,7 @@ fn fit_inner(
             // parameters; `check_profiled_levels` has refused every method but foce, focei
             // and laplace at one node. A run that did not leave its start is probed
             // (#2591), as on every other outer optimizer.
-            _ if !model.indiv_param_partials.theta_blocks.profiled_names().is_empty() => {
+            _ if !model.indiv_param_partials.theta_blocks().profiled_names().is_empty() => {
                 floor_escaped(model, population, &stage_params, &stage_opts, |p, o| {
                     crate::estimation::profile::optimize_profiled_probed(model, population, p, o)
                 })
@@ -3946,7 +3937,7 @@ fn fit_inner(
         cov_eigenvalues,
         cov_condition_number,
         bic_inputs,
-        profiled_blocks: model.indiv_param_partials.theta_blocks.profiled_names(),
+        profiled_blocks: model.indiv_param_partials.theta_blocks().profiled_names(),
         profiled_levels_at_bound,
         held_at_bound: Vec::new(),
         eta_log_transformed,
@@ -3994,7 +3985,7 @@ fn fit_inner(
         outer_maxiter: options.outer_maxiter,
         outer_gtol: options.outer_gtol,
         inits_from_nca: options.inits_from_nca.map(|m| {
-            use crate::suggest_start::NcaInit;
+            use crate::types::NcaInit;
             match m {
                 NcaInit::Nca => "nca",
                 NcaInit::Sweep => "nca_sweep",

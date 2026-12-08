@@ -291,7 +291,9 @@ when κ are supplied, without κ (a fit leaves none for a subject whose inner so
 #3424; refit, or use `with_kappas`); a fit's κ̂ with `opts.iov_occasion` not the fit's rule
 (`FitResult::iov_occasion`, unset meaning `column`), which would key them by other labels;
 supplied κ on a model with nested levels. An adaptive run given the same
-`SuppliedEtas` reads only the η and still draws κ.
+`SuppliedEtas` reads only the η and still draws κ. Supplied η are matched to subjects by
+id, so a population in which one id names two subjects is refused with
+`E_DUPLICATE_SUBJECT_ID` (#3469).
 
 ## `predict()`
 
@@ -628,6 +630,10 @@ For each replicate and each subject:
    probabilities, evaluated at its own covariates, and run the steps below with
    `MIXNUM = k` and class $k$'s Ω and Σ. See
    [Mixture models: simulation](../estimation/mixture.qmd#simulation-under-a-mixture).
+   The class is drawn per subject id, so a population in which one id names two
+   subjects (the data reader starts a new subject wherever `ID` changes, so IDs
+   `1, 2, 1` are three subjects) is refused with `E_DUPLICATE_SUBJECT_ID` (#3469).
+   Without `[mixture]` such a population is simulated as given.
 1. Sample random effects: $\eta_i \sim N(0, \Omega)$ using the Cholesky factor $L$: $\eta = L \cdot z$, where $z \sim N(0, I)$
 2. Generate predictions through the same time-varying-covariate-aware dispatcher
    used by estimation and `predict()` (`compute_predictions_with_tv`). PK
