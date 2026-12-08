@@ -228,8 +228,11 @@ FREM models is tracked in [#1365](https://github.com/FeRx-NLME/ferx-core/issues/
   PK is not. The `_diag` entry points and adaptive results report this as
   `W_FREM_DRAWN_ETA`
   ([#2245](https://github.com/FeRx-NLME/ferx-core/issues/2245)). Two routes keep
-  the association: supply the FREM fit's EBEs as `SuppliedEtas` to an adaptive
-  simulation (exact, for the fitted subjects only; see
+  the association: simulate the fitted subjects at the FREM fit's EBEs with
+  `simulate_at_etas_diag()` and `SuppliedEtas::from_fit` (exact, for the fitted
+  subjects only; see
+  [Simulating the fitted subjects at their EBEs](../api/simulation.qmd#simulate-at-etas);
+  an adaptive simulation takes them too, see
   [Supplied individual values](../model-file/adaptive-dosing.qmd#supplied-individual-values)),
   or set `SimulateOptions::match_method` on `simulate_with_options()`, which
   reassigns the drawn η by matching them to each subject's posthoc η

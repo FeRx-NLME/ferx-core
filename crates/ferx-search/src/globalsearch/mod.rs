@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! Global model search — pyDarwin's genetic algorithm and exhaustive
+//! Global model search — a pyDarwin-style genetic algorithm and exhaustive
 //! enumeration over one candidate grid, with penalized fitness (#1185, P6 of
 //! the #1175 epic).
 //!
@@ -18,7 +18,7 @@
 //! Every candidate goes through the shared runner (`StepFitter`) — the
 //! same dedup by canonical hash, the same journal, the same strictness gate,
 //! the same per-candidate cost tiers for `[odes]` structures — and is ranked
-//! on `[rank] type`, which for this tool defaults to pyDarwin's
+//! on `[rank] type`, which for this tool defaults to the pyDarwin-style
 //! [`penalized`](crate::search::Penalties) fitness. Beyond the criterion the
 //! search charges three things the criterion cannot see: a gene that changed
 //! nothing in the rendered model (a covariate on a parameter the structural
@@ -155,7 +155,7 @@ impl GlobalsearchOptions {
             iiv_strategy: section.iiv_strategy,
             max_models: section.max_models.unwrap_or(DEFAULT_MAX_MODELS),
             ga: section.ga,
-            // pyDarwin's ranking is the point of the tool, so the file's
+            // The pyDarwin-style ranking is the point of the tool, so the file's
             // silence means penalized here, where every other tool reads it
             // as a BIC.
             rank: config.rank.kind.unwrap_or(RankType::Penalized),
@@ -831,7 +831,8 @@ impl<'a> Evaluator<'a> {
                 effects.push(effect.clone());
             } else {
                 // The structural choice removed the parameter: the gene
-                // changes nothing, and pyDarwin charges it for that.
+                // changes nothing, and the `non_influential` charge (a
+                // pyDarwin default) is applied for it.
                 non_influential += 1;
                 features.set(pair.clone(), format!("{} (non-influential)", effect.form_label()));
             }

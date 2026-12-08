@@ -12,7 +12,13 @@ use crate::stats::likelihood::{
     foce_subject_nll_iov_linearized, iov_linearization, population_variance_preds_iov,
 };
 use crate::stats::residual_error::compute_iwres_with_correlations;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use nalgebra::{DMatrix, DVector};
+
+pub(crate) use crate::types::is_last_estimating_stage;
+
+pub(crate) use crate::estimation::parameterization::step_held;
 
 /// Rebuild `warnings_structured` from the current `warnings` vec.
 ///
@@ -342,7 +348,7 @@ pub(crate) fn factor_signs(
     // Each slot's parameters, as indices into `indiv_param_names`.
     let slot_params: Vec<Vec<usize>> = (0..n_slots)
         .map(|k| {
-            let names = model.indiv_param_partials.slot_parameters.get(k);
+            let names = model.indiv_param_partials.slot_parameters().get(k);
             (0..model.indiv_param_names.len())
                 .filter(|&i| names.is_some_and(|n| n.contains(&model.indiv_param_names[i])))
                 .collect()
@@ -356,7 +362,7 @@ pub(crate) fn factor_signs(
         .map(|k| {
             model
                 .indiv_param_partials
-                .slot_parameters
+                .slot_parameters()
                 .get(k)
                 .is_some_and(|names| names.iter().any(|n| !model.indiv_param_names.contains(n)))
         })
@@ -605,28 +611,6 @@ pub(crate) fn compute_param_corr(
         }
     }
     Some(corr)
-}
-
-/// Whether `stage_idx` is the last *estimating* stage of `chain` — the single
-/// stage that owns the covariance / SIR step. Running it on every stage is
-/// wasteful and not expected (#615); only the final estimate needs SEs.
-///
-/// An evaluation-only IMP (`imp_eval_only`, NONMEM `IMP EONLY=1`) is a likelihood
-/// evaluation, not an estimator, so trailing eval-only IMP stages cede the
-/// covariance step to the preceding estimator. A default (estimating) IMP is a
-/// real estimator that owns the step itself, so it must not be skipped. Split out
-/// of `fit()` so the per-stage gating is unit-testable.
-pub(crate) fn is_last_estimating_stage(
-    chain: &[EstimationMethod], stage_idx: usize, eval_only: &[EstimationMethod],
-) -> bool {
-    let is_last = stage_idx + 1 == chain.len();
-    // Every remaining stage is a pure evaluator, so *this* one is the last that estimates.
-    // `eval_only` is the set of methods running in evaluation-only mode for this fit —
-    // `imp` under `imp_eval_only`, `laplace` under `agq_eval_only`. An empty slice means
-    // nothing is an evaluator, so only the literal last stage qualifies.
-    let trailing_all_eval_only = !chain[stage_idx + 1..].is_empty()
-        && chain[stage_idx + 1..].iter().all(|m| eval_only.contains(m));
-    is_last || trailing_all_eval_only
 }
 
 /// Whether a Gauss-Newton stage's warning survives into `FitResult.warnings`.
@@ -2439,7 +2423,7 @@ pub(crate) fn nonfinite_objective_warning(
     let details = serde_json::json!({
         "ofv": json_value(ofv),
         "reason": crate::estimation::outer_optimizer::nonfinite_objective_reason(ofv),
-        "divergence_cutoff": crate::estimation::outer_optimizer::DIVERGENCE_OFV,
+        "divergence_cutoff": crate::estimation::outer_policy::DIVERGENCE_OFV,
         "method": method.label(),
     });
     let entry = warning_entry_with_severity(
@@ -2934,7 +2918,7 @@ pub(crate) fn name_nonfinite_subjects(
     model: &CompiledModel, params: &ModelParameters, mixest: Option<&[usize]>,
     source: &ContributionSource, terms: &TermScorer<'_>,
 ) -> String {
-    use crate::estimation::outer_optimizer::ofv_is_valid;
+    use crate::estimation::outer_policy::ofv_is_valid;
     // A term's `nll` is raw; the contribution it sits in is `2·nll`-scaled.
     let term_failed = |t: &ContributionTerm| !ofv_is_valid(2.0 * t.nll);
     let prior_failed = !ofv_is_valid(source.prior);
@@ -3270,14 +3254,6 @@ pub(crate) fn name_nonfinite_subjects(
 /// rail is a runaway too.
 /// The opening of the guard warning's text, by which a refresh finds the copy it replaces.
 const RUNAWAY_GUARD_PREFIX: &str = "Internal optimizer parameter guard reached by estimate(s):";
-
-/// Whether the covariance step held packed coordinate `p` (#2797): it produced a matrix
-/// and `p`'s row is the zero row [`crate::estimation::covariance::condition_on_held`]
-/// embeds. Read only for a coordinate [`held_guard_coordinates`] lists: a free coordinate
-/// the step did not hold has the positive diagonal of a positive-definite inverse.
-pub(crate) fn step_held(cov: Option<&DMatrix<f64>>, p: usize) -> bool {
-    cov.is_some_and(|m| p < m.nrows() && m[(p, p)] == 0.0)
-}
 
 /// The guard warning, given the covariance matrix the step produced (`None`: no
 /// matrix). A collapse is a [`HeldReason::CollapsedAtGuard`] coordinate, whose SE is not
@@ -3627,13 +3603,13 @@ pub(crate) fn stalled_at_init_warning(
     Some((msg, entry))
 }
 
-/// Build the human message + native structured entry for a **twin-less** transit /
-/// IG absorption closed form whose *fitted* per-subject EBE crosses into the
-/// flip-flop regime, or `None`.
+/// Build the human message + native structured entry for a **twin-less** IG absorption
+/// closed form whose *fitted* per-subject EBE crosses into the flip-flop regime, or `None`
+/// (transit's closed form serves every rate, #3258).
 ///
 /// The up-front [`check_absorption_flip_flop_no_twin`] reject only samples η = 0
 /// typical values. The flip-flop boundary is parameter-dependent, so a subject
-/// whose empirical-Bayes CL/V (or MTT/N, MAT/CV²) drives `ke` past the tilting
+/// whose empirical-Bayes CL/V (or MAT/CV²) drives `ke` past the tilting
 /// abscissa passes that check but still hits the closed form's clamp — an
 /// identically-zero profile that silently degenerates *that subject's* likelihood
 /// contribution (#785). A twin-*carrying* model reroutes such subjects to the ODE
@@ -3641,17 +3617,17 @@ pub(crate) fn stalled_at_init_warning(
 /// `f` / user-`[odes]` form declined the desugar).
 ///
 /// Runs at fit end, once the EBEs are known, and *warns* rather than erroring — the
-/// fit already completed — pointing at the ODE `transit()`/`igd()` forcing form,
+/// fit already completed — pointing at the ODE `igd()` forcing form,
 /// which reroutes per-eval at the actual η.
 pub(crate) fn absorption_flip_flop_ebe_warning(
     model: &CompiledModel, population: &Population, theta: &[f64], eta_hats: &[DVector<f64>],
 ) -> Option<(String, WarningEntry)> {
-    // Only a twin-less transit/IG closed form can degenerate this way: a twin-carrying
+    // Only a twin-less IG closed form can degenerate this way: a twin-carrying
     // model reroutes per-eval, a non-absorption model has no flip-flop regime.
     if !crate::api::twinless_absorption_closed_form(model) {
         return None;
     }
-    // Twin-less transit/IG closed forms reject IOV up front, so `eta_hats` carry exactly
+    // Twin-less IG closed forms reject IOV up front, so `eta_hats` carry exactly
     // the `n_eta` BSV etas (`n_kappa == 0`). Guard the length so an unexpected shape
     // skips the subject rather than panicking inside `pk_params_at_time`.
     let expected = model.n_eta + model.n_kappa;
@@ -3668,12 +3644,7 @@ pub(crate) fn absorption_flip_flop_ebe_warning(
     if crossers.is_empty() {
         return None;
     }
-    let is_transit = matches!(model.pk_model, PkModel::OneCptTransit | PkModel::TwoCptTransit);
-    let (abscissa_label, ode_fn, params) = if is_transit {
-        ("transit rate KTR = (n+1)/mtt", "transit()", "MTT / CL")
-    } else {
-        ("IG abscissa 1/(2·MAT·CV²)", "igd()", "MAT / CV² / CL")
-    };
+    let (abscissa_label, ode_fn, params) = ("IG abscissa 1/(2·MAT·CV²)", "igd()", "MAT / CV² / CL");
     let id_list = crossers.join(", ");
     let msg = format!(
         "{} subject(s) [{}] enter the analytic absorption closed form's clamp region — the \

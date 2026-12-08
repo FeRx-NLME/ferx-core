@@ -610,7 +610,8 @@ An ODE subject is integrated by one of two engines. A subject with no time-varyi
 covariates, resets or `TIME` reads takes the **single-pass** engine: one solve per dose
 interval, with the observations as output points. Every other subject takes the
 **event-driven** walk, which starts a fresh solve at every record so that each record's
-covariate snapshot governs the interval ending there. Both meet `ode_reltol` /
+covariate snapshot governs the interval ending there (except at an `EVID=2` row that
+[changes nothing](#evid2-run-through)). Both meet `ode_reltol` /
 `ode_abstol`, but they take different steps, so their predictions agree to the solver
 tolerance and not to the last bit.
 
@@ -638,6 +639,43 @@ single-pass engine. Two consequences
 
 If a comparison has to be exact, put both sides on the same engine, or tighten
 `ode_reltol` / `ode_abstol` until the gap is below what you are measuring.
+
+### An `EVID=2` row that changes nothing does not restart the solver {#evid2-run-through}
+
+A dose diary carried as a time-varying covariate, with one `EVID=2` row per day, used to
+restart the event-driven solve every day. Each restart resets the adaptive step size, so
+most of the integration was spent climbing back from the initial step. The result also
+depended on the dataset's layout: the same covariate history, written with or without the
+redundant rows, gave different objectives.
+
+The walk now integrates straight through an `EVID=2` row when every input of
+`[individual_parameters]` there (each covariate it references, bit for bit) equals that of
+the next record: the next dose, `EVID=2` or observation row. Both intervals then run on the
+same parameters, so only the step sequence changes. Dropping the redundant rows from the
+dataset leaves the predictions unchanged to the last bit. The analytic gradients take the
+same path, so they still match the objective.
+([#2764](https://github.com/FeRx-NLME/ferx-core/issues/2764))
+
+A row still restarts the solve when:
+
+- a covariate the model reads changes at the next record,
+- it is the subject's first record (it starts the clock),
+- it turns a compartment on or off,
+- a reset (`EVID=3/4`) or an `ADDL`-implied dose comes next, or no record follows it,
+- `[individual_parameters]` reads `TIME`, or the model has IOV.
+
+An observation row always restarts the solve.
+
+This moves ODE results by about `ode_reltol`, the accuracy the tolerance asks for.
+Restarting forced small steps, which bought accuracy the tolerance did not ask for. NONMEM
+restarts at every record, so at the default tolerance ferx and NONMEM can differ slightly
+more on such data. Tighten `ode_reltol` when the comparison has to be closer.
+
+Measured on a 30-subject, 182-day tumour-growth diary (5,250 `EVID=2` rows, `TIME` in the
+right-hand side, `--threads 1`, macOS arm64, median of 3): the FOCEI fit took 5.89 s
+restarting at every row and 0.67 s running through them. The OFV moved from 1148.0758 to
+1148.0760, and every estimate agreed to its printed precision. The same data with only the
+rows where the dose changes kept fits in 0.51 s to the same OFV.
 
 ### A right-hand side that reads model time is always integrated {#non-autonomous-rhs}
 

@@ -249,6 +249,17 @@ pub fn maybe_write(iter: usize, ofv: f64, packed: &[f64]) {
     });
 }
 
+/// Run `f` with this thread's sink set aside, then put it back unchanged (its clock
+/// included). For evaluations a fit makes after its own optimization stopped, such as
+/// `floor_escape`'s probes: their incumbent is a point the fit does not report, so a write
+/// from inside them would replace the fit's checkpoint with it (#2628).
+pub(crate) fn suspended<R>(f: impl FnOnce() -> R) -> R {
+    let sink = SINK.with(|s| s.borrow_mut().take());
+    let out = f();
+    SINK.with(|s| *s.borrow_mut() = sink);
+    out
+}
+
 /// Successful completion: drop the sink and delete the checkpoint file. The
 /// run finished, so there is nothing left to resume.
 pub fn finish_success() {

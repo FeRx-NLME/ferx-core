@@ -1002,6 +1002,16 @@ pub(crate) fn escape_floor<T: StoppedFit>(
     run: impl Fn(&ModelParameters, &FitOptions) -> T, penalty: impl Fn(&ModelParameters) -> f64,
 ) -> T {
     let first = run(start, options);
+    // Every later evaluation-only call (`outer_maxiter = 0`: the probes, the re-scores, the
+    // start's re-score) runs with the checkpoint sink off, so its own incumbent cannot
+    // replace the fit's checkpoint (#2628). Restarts are outer optimizations and keep it.
+    let run = |p: &ModelParameters, o: &FitOptions| {
+        if o.outer_maxiter == 0 {
+            crate::io::checkpoint::suspended(|| run(p, o))
+        } else {
+            run(p, o)
+        }
+    };
     let mut fit_start = *first.start_eval();
     let (reported, escape, _) = escape_floor_from(first, start, options, &run, &penalty);
     // Collapse first: its restart re-inflates a variance from far below its start, and the

@@ -2,12 +2,18 @@ use crate::estimation::inner_optimizer::{
     find_ebe_for_stage, run_inner_loop_warm_map, run_inner_loop_warm_seeded, stencil_inner_tol,
     GuardStop, InnerHessianSeed, InnerLoopStats, InnerSolvePolicy, PrevEtas,
 };
+#[cfg(test)]
+pub(crate) use crate::estimation::outer_policy::DIVERGENCE_OFV;
+pub(crate) use crate::estimation::outer_policy::{ofv_is_valid, resolve_outer_optimizer};
 use crate::estimation::parameterization::{compute_mu_k, *};
 use crate::stats::likelihood::{
     foce_subject_nll_cov_at, foce_subject_nll_iov_cov, SUBJECT_SENTINEL_NLL,
 };
 use crate::types::*;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use nalgebra::{DMatrix, DVector};
+
 // `SymmetricEigen` is used only by this module's `#[cfg(test)]` code (the non-PD
 // fallback tests); gate the import so a non-test build doesn't flag it unused.
 #[cfg(test)]
@@ -214,57 +220,6 @@ impl OuterResult {
 /// [`optimize_population`]); shared so diagnostics cannot claim one ran (#1381).
 pub(crate) fn runs_outer_optimizer(options: &FitOptions) -> bool {
     options.outer_maxiter > 0
-}
-
-/// The outer optimizer a fit actually runs, and the warning owed when an explicit
-/// choice could not be honoured. **Single source of truth for `auto`**:
-/// `Optimizer::resolve_auto` alone is wrong on a mixture model (#1381).
-/// `analytic_outer_gradient` is a parameter so the same rule answers the
-/// counterfactual "what would `auto` pick had the gradient not been forced?".
-pub(crate) fn resolve_outer_optimizer(
-    requested: Optimizer, model: &CompiledModel, has_mixture: bool, analytic_outer_gradient: bool,
-) -> (Optimizer, Option<String>) {
-    // Mixture models (#977, #3025). An analytic posterior-weighted outer gradient exists
-    // for the mixture objective, so `auto` resolves exactly as for a single population
-    // (NLopt L-BFGS on the exact gradient where it is available, BOBYQA where it is
-    // not), and an explicit NLopt optimizer -- gradient-based or BOBYQA -- is honoured
-    // without a warning (#2852): those route through `optimize_nlopt`, whose objective
-    // closure branches to `mixture_gradient`. The built-in BFGS / L-BFGS and
-    // trust-region paths do not carry the mixture objective and fall back to what
-    // `auto` resolves to (L-BFGS on the exact gradient, BOBYQA without one: never a
-    // gradient-based optimizer on a gradient the loop does not form), with a warning.
-    if has_mixture {
-        // Exhaustive, no wildcard: a new variant must say here whether it carries
-        // the mixture objective.
-        let resolved = match requested {
-            Optimizer::Bobyqa | Optimizer::Slsqp | Optimizer::NloptLbfgs | Optimizer::Mma => {
-                requested
-            }
-            Optimizer::Auto | Optimizer::Bfgs | Optimizer::Lbfgs | Optimizer::TrustRegion => {
-                Optimizer::Auto.resolve_auto_given_analytic(model, analytic_outer_gradient)
-            }
-        };
-        // The warning is owed exactly when an *explicit* choice did not run — keyed
-        // on the outcome, not on a second list of variants, so "replaced" can never
-        // be said of an optimizer that ran as requested (#2852). `Auto` asked for
-        // no optimizer in particular and resolves silently by design.
-        let replaced = requested != Optimizer::Auto && resolved != requested;
-        let warning = replaced.then(|| {
-            format!(
-                "Mixture models are optimized with an NLopt method (L-BFGS / SLSQP / MMA / \
-                 BOBYQA); the requested `{}` optimizer does not carry the mixture \
-                 objective and was replaced by {}.",
-                requested.label(),
-                if resolved == Optimizer::NloptLbfgs {
-                    "NLopt L-BFGS"
-                } else {
-                    "BOBYQA (no analytic outer gradient)"
-                }
-            )
-        });
-        return (resolved, warning);
-    }
-    (requested.resolve_auto_given_analytic(model, analytic_outer_gradient), None)
 }
 
 /// Run the outer optimizer for one stage from `init_params`. The returned `converged`
@@ -2494,33 +2449,6 @@ fn nlopt_scale_vector(
     scale
 }
 
-/// Resolve the derivative-free `bobyqa` outer optimizer's `ftol_rel` stop tolerance.
-///
-/// `override_ftol` (`[fit_options] outer_ftol`) wins when set. Otherwise auto-select:
-/// `1e-8` for a **pure non-Gaussian** model (TTE or the Phase-4 categorical family,
-/// #760) — its data objective is evaluated *exactly*, so the looser historical `1e-6`
-/// stopped BOBYQA short of the optimum on the near-flat frailty/random-effect-ω² ridge
-/// (#469: a Weibull shape-frailty read 0.204 vs the NONMEM/nlmixr2 0.175 consensus;
-/// `1e-8` lands 0.176) — and `1e-6` for everything else. The floor is deliberate: on a
-/// **noisy** objective (ODE solver error, or an FD-inner FOCE model such as LTBS) `1e-8`
-/// is unreachable, so BOBYQA would grind toward its maxeval budget instead of converging
-/// (≈3× the evaluations on an ODE fit). A non-Gaussian endpoint carried on an ODE
-/// disposition (`is_ode` true) therefore keeps `1e-6`.
-/// OFVs at or above this are treated as diverged/invalid.
-///
-/// The inner objective clamps a blown-up value to a `~1e20` sentinel, which is
-/// *finite* — so `is_finite()` alone does not separate a diverged run from a real
-/// one. This cutoff sits well below the sentinel and far above any legitimate
-/// population OFV, so a real fit never trips it.
-pub(crate) const DIVERGENCE_OFV: f64 = 1e14;
-
-/// Whether an OFV is a real population objective rather than a clamped sentinel or `NaN`.
-/// One rule for multi-start ranking (`api::fit::multistart_prefers`) and the convergence
-/// verdict.
-pub(crate) fn ofv_is_valid(ofv: f64) -> bool {
-    ofv.is_finite() && ofv < DIVERGENCE_OFV
-}
-
 /// **The one exemption from [`gate_converged_on_objective`] (#1303).** `method = vi` with
 /// `vi_final_ofv = none` reports `ofv = NaN` deliberately (the ELBO is not a −2 log L;
 /// [`crate::ViFinalOfv::None`]), so the `NaN` declares no objective was published and must
@@ -4016,6 +3944,29 @@ fn plateau_trace_shape(feasible_evals: usize, last_sig_feasible_eval: usize) -> 
 fn cold_solve_is_consistent(best_seen_ofv: Option<f64>, final_ofv: f64) -> bool {
     best_seen_ofv
         .is_none_or(|best| final_ofv <= best + PLATEAU_CONSISTENCY_REL_TOL * (1.0 + best.abs()))
+}
+
+/// The reason a stop the plateau check rejected on **consistency** (#2194): the cold
+/// re-solve at the best point scores materially worse than the best-seen objective
+/// ([`cold_solve_is_consistent`]), so the flat objective the optimizer stopped on may be a
+/// warm-start artefact. `None` when the cold re-solve is consistent — a rejection on the
+/// trace shape or on displacement has its own warnings. Pushed before the generic "Outer
+/// optimization did not converge" line, which alone gave the user no reason. It does not
+/// name the start-dependence warning's `W_` token: `classify_warning` would file it there,
+/// and this one is a convergence verdict ("not reported as converged").
+fn cold_consistency_rejection_warning(best_seen_ofv: Option<f64>, cold_ofv: f64) -> Option<String> {
+    let best = best_seen_ofv.filter(|_| !cold_solve_is_consistent(best_seen_ofv, cold_ofv))?;
+    let tol = PLATEAU_CONSISTENCY_REL_TOL * (1.0 + best.abs());
+    Some(format!(
+        "Outer optimization stopped on a flat objective but is not reported as converged: \
+         re-solving the empirical Bayes estimates cold at the best point scores {cold_ofv:.4}, \
+         {gap:.4} OFV units worse than the best-seen {best:.4} (tolerance {tol:.4}), so the \
+         plateau may be an artefact of warm-started EBEs rather than an optimum. Either the \
+         individual objective has more than one mode there, or the inner loop cannot reach \
+         it from a cold start within `inner_maxiter`; raise `inner_maxiter`, or \
+         `inner_restarts` for a suspected second mode, and refit.",
+        gap = cold_ofv - best,
+    ))
 }
 
 /// Per-subject outer gradients `∂nllᵢ/∂x` (packed) at `x` of the objective the fit
@@ -8284,6 +8235,10 @@ fn optimize_nlopt_attempt_probed(
     if stationarity_check_pending {
         if stop_accepted(left_init) {
             converged = true;
+        }
+        // #2194: say why, next to the generic "did not converge" line below.
+        if !converged {
+            warnings.extend(cold_consistency_rejection_warning(best_seen_ofv, consistency_ofv));
         }
         if options.verbose {
             let flat_tail = feasible_evals.saturating_sub(last_sig_feasible_eval);
