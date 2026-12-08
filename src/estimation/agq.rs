@@ -474,7 +474,7 @@ fn fd_posterior_hessian(
 ///   refinement of FOCEI.
 ///
 /// **The two anchors stay different matrices — that is the estimator distinction.** Sharing
-/// one recorder (the adjoint's `run_agq`, `Objective::Agq { exact }`) unifies the
+/// one recorder (the adjoint's `run_agq`, `Objective::Agq { exact, frozen }`) unifies the
 /// *computation*, not the result: `laplace, n_agq = 1` is NONMEM
 /// `LAPLACIAN INTER` and `focei, n_agq = 1` is plain FOCEI, and it is exactly the anchor that
 /// separates them. Reading `htilde` here for `Exact` would silently turn Laplace into FOCEI

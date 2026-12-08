@@ -30,7 +30,8 @@
 //!
 //! There are no third-order sensitivity tables and no finite differences, and FOCE's
 //! frozen-variance mode (whose `R⁰` moves with θ through `f(η = 0)`) is just another term
-//! of `g`.
+//! of `g`. A non-interaction Laplace stage (`Objective::Agq { frozen: true, .. }`, #3156) is
+//! declined here and takes the finite difference, though its gradient is analytic.
 #![allow(clippy::needless_range_loop)]
 
 use super::*;

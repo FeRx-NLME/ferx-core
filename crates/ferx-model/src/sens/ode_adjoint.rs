@@ -152,9 +152,7 @@ pub enum Objective {
 
 impl Objective {
     /// The quadrature objective of `anchor` on `model` at `n_agq` nodes.
-    pub(crate) fn agq(
-        n_agq: usize, anchor: crate::types::HessianAnchor, model: &CompiledModel,
-    ) -> Self {
+    pub fn agq(n_agq: usize, anchor: crate::types::HessianAnchor, model: &CompiledModel) -> Self {
         Objective::Agq { n_agq, exact: anchor.is_exact(), frozen: anchor.frozen_for(model) }
     }
 }
@@ -3799,7 +3797,7 @@ pub fn exact_inner_hessian_or_decline(
 
 /// [`exact_inner_hessian_or_decline`] of the objective with each row's residual variance held
 /// at `frozen` (a non-interaction Laplace's `R⁰`, #3156), or the conditional one.
-pub(crate) fn exact_inner_hessian_in(
+pub fn exact_inner_hessian_in(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta: &[f64],
     frozen: Option<&[f64]>,
 ) -> Result<DMatrix<f64>, HessianDecline> {
