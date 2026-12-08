@@ -31365,7 +31365,8 @@ pub fn cond_reads_time_builtin(c: &Condition) -> bool {
 /// expressions, and `if` conditions / branch bodies alike. A condition is as
 /// load-bearing as an assignment here: `if (TIME > 6) { … }` makes the system
 /// non-autonomous even though no statement outside the branch mentions `TIME`.
-/// Replace every `Op::PushTime` in compiled RHS statements with a read of the time slot,
+/// Replace every `Op::PushTime` in compiled RHS statements, and every `TIME` in an `if`
+/// condition, with a read of the time slot,
 /// which the RHS binding seeds with the same integrator clock (see the call site).
 pub fn rewrite_push_time_to_slot(stmts: &mut [Statement], time_slot: usize) {
     for st in stmts.iter_mut() {
@@ -31378,7 +31379,14 @@ pub fn rewrite_push_time_to_slot(stmts: &mut [Statement], time_slot: usize) {
                 }
             }
             Statement::If { branches, else_body } => {
-                for (_, body) in branches.iter_mut() {
+                // A condition is AST, not bytecode: a recording compiles it with `TIME` read
+                // from the thread-local, which holds 0.0 there, so its arm froze (#3514).
+                for (cond, body) in branches.iter_mut() {
+                    visit_condition_nodes_mut(cond, &mut |e| {
+                        if matches!(e, Expression::Time) {
+                            *e = Expression::VariableIdx(time_slot);
+                        }
+                    });
                     rewrite_push_time_to_slot(body, time_slot);
                 }
                 if let Some(eb) = else_body.as_deref_mut() {
