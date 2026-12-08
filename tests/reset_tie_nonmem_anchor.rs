@@ -299,6 +299,17 @@ fn focei_objective_matches_nonmem() {
     let result = fit(&parsed.model, &pop, &parsed.model.default_params, &options).expect("fit");
     assert!(result.ofv.is_finite(), "OFV {}", result.ofv);
     println!("#3470 FOCEI warnings: {:?}", result.warnings);
+    // The FD-fallback warning is per subject: a tie subject routed to FD would leave the OFV
+    // to the FD path and this anchor blind to the analytic chain (#3510 review r1, row 2).
+    let fd: Vec<&String> = result
+        .warnings
+        .iter()
+        .filter(|w| {
+            let l = w.to_lowercase();
+            l.contains("finite difference") || l.contains("fd fallback") || l.contains("falls back")
+        })
+        .collect();
+    assert!(fd.is_empty(), "the fit fell back to FD: {fd:?}");
     let delta = (result.ofv - NM_OFV_FOCEI).abs();
     println!("#3470 FOCEI OFV: ferx {:.8} vs NONMEM {NM_OFV_FOCEI:.8} (Δ {delta:.3e})", result.ofv);
     assert!(delta < OFV_BOUND, "OFV {} vs NONMEM {NM_OFV_FOCEI} (Δ {delta:.3e})", result.ofv);
