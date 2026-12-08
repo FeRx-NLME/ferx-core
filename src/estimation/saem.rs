@@ -10758,7 +10758,8 @@ DV ~ additive(EPS)
         let n_draws = 200_000;
         let mut moments = Vec::new();
         for componentwise in [false, true] {
-            let mut rng = StdRng::seed_from_u64(3496 + componentwise as u64);
+            let mut rng =
+                StdRng::seed_from_u64(crate::rng::stream_seed(3496, &[componentwise as u64]));
             let mut scratch = MhScratch::default();
             scratch.begin_subject(&model, &subj, theta, 1);
             let mut eta = vec![0.0];
@@ -10808,9 +10809,11 @@ DV ~ additive(EPS)
             }
             moments.push((s1 / n_draws as f64, s2 / n_draws as f64));
         }
-        // Monte Carlo bounds, ~3× the worst realised error (macOS arm64, 200 000 draws):
-        // E[η] 4.6e-3 prior SD, E[η²] 1.2%, Var[η] 1.3%. Tempering the block kernel's
-        // log-ratio by 0.9 (a 10% wider target) moves Var[η] by 14%, the same in the componentwise sweep by 12%.
+        // Monte Carlo bounds (macOS arm64, 200 000 draws). Worst realised error at these
+        // seeds: E[η] 1.1e-4 prior SD, E[η²] 0.3%, Var[η] 0.5%; at another seed pair it
+        // was 4.6e-3, 1.2% and 1.3%, so the bounds sit ~3× above the worse of the two.
+        // Tempering the block kernel's log-ratio by 0.9 (a 10% wider target) moved Var[η]
+        // by 14%, the same in the componentwise sweep by 12%.
         const TOL_MEAN: f64 = 0.015;
         const TOL_REL: f64 = 0.04;
         for (kernel, (c1, c2)) in ["block", "componentwise"].iter().zip(&moments) {
