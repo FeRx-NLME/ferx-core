@@ -71,21 +71,17 @@ impl SelectionFilter {
 
     /// This filter with every covariate column resolved to the data header it reads
     /// (#3493), by `columns::column_match` over the `headers` (after the `[data]`
-    /// remap) that are not standard filter columns: the header spelt as written,
-    /// else the single header the read is the all-upper- or all-lower-case spelling
-    /// of. A read no header matches is left as written (`W_FILTER_COLUMN_ABSENT`);
-    /// one two or more headers match by case alone is `E_FILTER_AMBIGUOUS_COLUMN`.
-    /// Never `HashMap` order or header order. The candidates are the filter's own
-    /// covariates, not `RECORD_COLUMNS`: `FREMTYPE`, `TENTRY` and `L2` are
+    /// remap): the header spelt as written, else the single header the read is the
+    /// all-upper- or all-lower-case spelling of. A read no header matches is left as
+    /// written (`W_FILTER_COLUMN_ABSENT`); one two or more headers match by case
+    /// alone is `E_FILTER_AMBIGUOUS_COLUMN`. Never `HashMap` order or header order.
+    /// Only covariate reads resolve, and a match has the read's letters, so a
+    /// standard column is never a match. The covariate reads are the filter's own
+    /// non-standard columns, not `RECORD_COLUMNS`: `FREMTYPE`, `TENTRY` and `L2` are
     /// covariate reads to a filter.
     pub(crate) fn resolve(&self, headers: &[String]) -> Result<SelectionFilter, String> {
         use crate::columns::{ambiguous_column_message, column_match, ColumnMatch};
-        let candidates = || {
-            headers
-                .iter()
-                .filter(|h| !crate::io::filter_expr::is_standard_column(h))
-                .map(|h| (h.as_str(), h))
-        };
+        let candidates = || headers.iter().map(|h| (h.as_str(), h));
         let resolve_all =
             |clauses: &[FilterClause], key: &str| -> Result<Vec<FilterClause>, String> {
                 clauses
@@ -126,6 +122,9 @@ impl SelectionFilter {
     /// the first clause that fired. Short-circuits, so a record is attributed to
     /// the first excluding rule (see `docs/model-file/data-selection.qmd`).
     /// Wraps the crate-internal `first_excluding_rule` so the two cannot disagree.
+    /// A covariate column is looked up in `ctx` exactly as written: the reader
+    /// first resolves each one to the data header it reads (#3493), so `bw >= 30`
+    /// against a key `BW` does not fire here.
     pub fn should_exclude(&self, ctx: &RowContext<'_>) -> (bool, Option<String>) {
         match self.first_excluding_rule(ctx) {
             None => (false, None),
@@ -561,7 +560,8 @@ impl ObsRouting {
     }
 
     /// Whether `W_COVARIATE_MISSING` may be raised for column `name`; `filter`'s
-    /// numeric comparisons count as readers (case-insensitive).
+    /// numeric comparisons count as readers, of the header each resolved to (exact,
+    /// #3493).
     fn warns_missing_covariate(&self, name: &str, filter: Option<&SelectionFilter>) -> bool {
         self.warn_missing_covariates.as_ref().map_or(true, |reads| {
             reads.reads(name) || filter.is_some_and(|f| f.reads_column_numerically(name))

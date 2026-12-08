@@ -74,8 +74,10 @@ pub(crate) fn column_match<'k, V>(
     }
 }
 
-/// The message of `E_DERIVED_AMBIGUOUS_NAME` (#3474): `head` (which read), the
-/// source's plural `noun`, and the sorted `names` the read matches by case alone.
+/// The shared message of `E_DERIVED_AMBIGUOUS_NAME` (#3474),
+/// `E_OUTPUT_AMBIGUOUS_COLUMN` (#3476) and `E_FILTER_AMBIGUOUS_COLUMN` (#3493): an
+/// edit here changes all three. `head` (which read), the source's plural `noun`,
+/// and the sorted `names` the read matches by case alone.
 pub(crate) fn ambiguous_column_message(head: &str, noun: &str, names: &[&str]) -> String {
     format!(
         "{head}, which matches the {noun} {} but none of them as written: a name reads the \
