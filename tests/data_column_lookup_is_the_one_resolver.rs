@@ -50,7 +50,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
          such a pair. Not a data column; on the follow-up epic of #3493",
     ),
     (
-        "src/parser/model_parser.rs",
+        "crates/ferx-model/src/parser/model_parser.rs",
         1,
         "the `[data]` duplicate-target check: an existence test (`any`), not a read",
     ),
