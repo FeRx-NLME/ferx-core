@@ -638,6 +638,11 @@ pub struct EbeResult {
     /// True when the cold multi-start's flip-flop twin seed (#2095) replaced the EBE the
     /// search would otherwise have returned. Named in the same warning as `screen_moved`.
     pub(crate) twin_moved: bool,
+    /// True when the cold IOV multi-start (#2730) replaced the point the descent from the
+    /// prior centre reached: the subject's individual objective has a second mode the
+    /// descent misses. On ODE + IOV the outer cache hands this subject's `κ̂` on as a seed
+    /// and every other subject's `η̂` alone (`outer_cache_warm_starts`, #3386).
+    pub(crate) iov_scan_moved: bool,
 }
 
 /// Positive conditional Gauss–Newton metric for dense-BFGS initialization.
@@ -1156,6 +1161,9 @@ pub struct InnerLoopStats {
     /// NLL). Any non-zero count forces the outer EBE guard to reject the trial,
     /// regardless of `max_unconverged_frac` or the `min_obs` filter (#603 review #1/#2).
     pub n_start_rejected: usize,
+    /// Per subject, in population order, `EbeResult::iov_scan_moved`: empty where the
+    /// pass did not report it (a mixture's or a stopped pass's counts).
+    pub(crate) iov_scan_moved: Vec<bool>,
 }
 
 /// The non-IOV inner-EBE cold seed: η = 0, except that every FREM covariate
@@ -2401,6 +2409,8 @@ pub(crate) struct PassRecord {
     pub(crate) eta: Vec<f64>,
     /// Per-cell κ̂; empty for a subject with no κ.
     pub(crate) kappas: Vec<Vec<f64>>,
+    /// [`EbeResult::iov_scan_moved`].
+    pub(crate) scan_moved: bool,
 }
 
 /// What [`record_inner_solves`] saw.
@@ -2662,6 +2672,7 @@ fn find_ebe_routed(
             hard_reject: true,
             screen_moved: false,
             twin_moved: false,
+            iov_scan_moved: false,
         };
     }
 
@@ -3065,6 +3076,7 @@ fn find_ebe_solve(
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            iov_scan_moved: false,
         });
     }
 
@@ -3865,6 +3877,7 @@ fn find_ebe_solve(
         hard_reject: false,
         screen_moved,
         twin_moved,
+        iov_scan_moved: false,
     })
 }
 
@@ -4472,6 +4485,7 @@ fn find_ebe_iov_seeded(
             hard_reject: true,
             screen_moved: false,
             twin_moved: false,
+            iov_scan_moved: false,
         };
     }
 
@@ -4643,6 +4657,7 @@ fn find_ebe_iov_seeded(
     // Cost: `2·restarts` descents per scanned coordinate, so linear in the occasions, and
     // on cold solves only; the probes are objective evaluations, `2` per seed. The Sobol
     // screen and the twin seed stay off this path.
+    let mut axis_moved = false;
     if restarts > 0 && !warm_start {
         #[cfg(test)]
         EBE_MULTISTARTS_STARTED.with(|n| n.set(n.get() + 1));
@@ -4671,7 +4686,6 @@ fn find_ebe_iov_seeded(
                 })
                 .collect()
         };
-        let mut axis_moved = false;
         for mut cand in axis_seed_starts(&x, &centre, &scan_coord, &sds, restarts, bsv_omega) {
             #[cfg(test)]
             {
@@ -4809,6 +4823,7 @@ fn find_ebe_iov_seeded(
         hard_reject: false,
         screen_moved: false,
         twin_moved: false,
+        iov_scan_moved: axis_moved,
     }
 }
 
@@ -4831,6 +4846,7 @@ fn refused_iov_ebe(model: &CompiledModel, subject: &Subject) -> EbeResult {
         hard_reject: false,
         screen_moved: false,
         twin_moved: false,
+        iov_scan_moved: false,
     }
 }
 
@@ -8685,6 +8701,7 @@ fn cancelled_ebe_placeholder(
         hard_reject: true,
         screen_moved: false,
         twin_moved: false,
+        iov_scan_moved: false,
     }
 }
 
@@ -8780,6 +8797,7 @@ impl GuardStop {
             n_fallback: self.fallback.load(Ordering::Relaxed),
             n_nm_polished: self.nm_polished.load(Ordering::Relaxed),
             n_start_rejected: self.start_rejected.load(Ordering::Relaxed),
+            iov_scan_moved: Vec::new(),
         }
     }
 
@@ -8888,6 +8906,7 @@ fn run_inner_loop_warm_map_impl<T: Send + Default>(
                 init: prev_etas.map(|pe| pe[i].as_slice().to_vec()),
                 eta: ebe.eta.as_slice().to_vec(),
                 kappas: ebe.kappas.iter().map(|k| k.as_slice().to_vec()).collect(),
+                scan_moved: ebe.iov_scan_moved,
             });
         }
     });
@@ -8903,6 +8922,7 @@ fn run_inner_loop_warm_map_impl<T: Send + Default>(
         // No `min_obs` filter: a hard reject forces trial rejection even for a single
         // short-record subject, which the `n_unconverged` filter would otherwise drop.
         n_start_rejected: results.iter().filter(|(r, _)| r.hard_reject).count(),
+        iov_scan_moved: results.iter().map(|(r, _)| r.iov_scan_moved).collect(),
     };
     let mut eta_hats = Vec::with_capacity(results.len());
     let mut h_matrices = Vec::with_capacity(results.len());

@@ -5789,6 +5789,8 @@ fn iov_multistart_reaches_the_deep_kappa_mode_of_a_reset_subject() {
     assert!(on.nll + 1.0 < off.nll, "{} vs {}", on.nll, off.nll);
     assert!(on.converged, "the deep mode's descent converged");
     assert!(!on.used_fallback);
+    // The flag the ODE + IOV outer cache seeds this subject's κ on (#3386), and its negative.
+    assert!(on.iov_scan_moved && !off.iov_scan_moved);
 }
 
 /// A family-2 subject: the same mode with no reset. κ₂ is sharp at the incumbent, so the
@@ -5826,6 +5828,7 @@ fn iov_multistart_runs_on_cold_solves_only() {
     );
     assert_eq!(started(), before, "a warm solve starts no multi-start");
     assert!(r.kappas[1][0] > 0.0, "and stays put: {:?}", r.kappas);
+    assert!(!r.iov_scan_moved, "nor reports a scan that moved it (#3386)");
     cold_iov_solve(&model, &subject, 1, 1e-6, None);
     assert_eq!(started(), before + 1, "a cold one does");
 }
@@ -5969,6 +5972,8 @@ fn iov_multistart_leaves_a_unimodal_subject_bit_identical() {
             let on = cold_iov_solve(&model, &subject, 3, tol, None);
             assert_eq!(bits(&off), bits(&on), "subject {id}, tol {tol}");
             assert_eq!(off.converged, on.converged);
+            // Unmoved, so the ODE + IOV outer cache hands this subject η̂ alone (#3386).
+            assert!(!on.iov_scan_moved, "subject {id}, tol {tol}");
         }
     }
 }
