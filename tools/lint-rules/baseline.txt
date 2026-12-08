@@ -14,7 +14,6 @@
 nan-fold 1 crates/ferx-model/src/markov/mod.rs::tests::max_abs_diff
 nan-fold 2 crates/ferx-model/src/ode/ekf.rs::tests::ekf_covariance_matches_a_quadrature_oracle_on_a_time_varying_rate
 nan-fold 1 crates/ferx-model/src/ode/ekf.rs::tests::ekf_infusion_under_f_matches_nonmem
-nan-fold 1 crates/ferx-model/src/ode/ekf.rs::tests::ekf_reader_split_tie_is_one_instant
 nan-fold 1 crates/ferx-model/src/ode/ekf.rs::tests::ekf_tafd_anchors_at_the_first_dose_not_at_zero
 nan-fold 2 crates/ferx-model/src/ode/ekf.rs::tests::worst_rel
 nan-fold 1 crates/ferx-model/src/ode/linear_tests.rs::expm_dual2_gradient_and_hessian_match_fd

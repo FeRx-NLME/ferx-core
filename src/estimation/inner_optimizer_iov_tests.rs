@@ -2912,7 +2912,7 @@ fn the_nested_walks_decline_an_unprepared_subject() {
         let p = &m.default_params;
         (
             exact_inner_hessian(m, s, p, &stacked).is_some(),
-            exact_obs_grads(m, s, &p.theta, &stacked).is_some(),
+            exact_obs_grads(m, s, &p.theta, &[], &stacked).is_some(),
         )
     };
     let (transit, mut pop) = fx::prepared(&fx::transit(), 1);

@@ -4123,6 +4123,7 @@ fn gradient_fd_keeps_the_inner_search_and_h_off_the_exact_routes() {
         &model,
         subj,
         &params.theta,
+        &[],
         ebe.eta.as_slice(),
     )
     .expect("the adjoint serves warfarin");

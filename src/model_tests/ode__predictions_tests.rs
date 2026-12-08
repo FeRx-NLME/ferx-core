@@ -14625,7 +14625,7 @@ fn a_dose_recorded_before_an_evid3_reset_is_cancelled_on_every_ode_engine() {
 /// both cells on `ode_predictions`, `ode_predictions_with_states`, `ode_dense_solve_states`
 /// and `ode_predictions_adaptive`. The two event-driven engines stay green, since they walk
 /// records rather than a `saveat`. The EKF is asserted in `ode/ekf.rs`
-/// (`ekf_reader_split_tie_is_one_instant`).
+/// (`ekf_reader_split_tie_is_the_unsplit_pair`).
 #[test]
 fn a_reader_split_tie_is_read_on_every_ode_engine() {
     let t = 4.0f64;

@@ -203,7 +203,7 @@ fn fd_h_of_an_integrated_model_resolves_at_the_default_tolerance() {
         let eta = eta_of(i);
         let truth = {
             let _oracle = oracle_scope();
-            exact_eta_jacobian(&model, s, theta, &eta).expect("the adjoint serves the chain")
+            exact_eta_jacobian(&model, s, theta, &[], &eta).expect("the adjoint serves the chain")
         };
         let h = compute_jacobian_fd(&model, s, theta, &eta, &mut scratch, None);
         let replaced = roundoff_step_jacobian(s.obs_times.len(), &eta, &mut |e| {
@@ -234,7 +234,7 @@ fn fd_h_under_iov_resolves_at_the_default_tolerance() {
         let stacked: Vec<f64> = eta.iter().chain(kappas.iter().flatten()).copied().collect();
         let truth = {
             let _oracle = oracle_scope();
-            exact_eta_jacobian(&model, s, theta, &stacked)
+            exact_eta_jacobian(&model, s, theta, &[], &stacked)
                 .expect("the adjoint serves the chain")
                 .columns(0, eta.len())
                 .into_owned()

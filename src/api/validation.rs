@@ -4367,6 +4367,45 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                 .with_block("fit_options"),
             );
         }
+        // The filter reads one parameter set per subject (#1285): an occasion's κ would reach
+        // no prediction it scores.
+        if model.n_kappa > 0 {
+            diags.push(
+                Diagnostic::error(
+                    "E_SDE_INCOMPATIBLE",
+                    "inter-occasion variability (`kappa` parameters) is not supported with a \
+                     [diffusion] block: the extended Kalman filter reads one parameter set per \
+                     subject, so a kappa would move no prediction it scores. Remove the kappa \
+                     terms or the [diffusion] block.",
+                )
+                .with_block("parameters"),
+            );
+        }
+        // The filter assimilates Gaussian records only (#1285): an M3 row is a censoring
+        // event the state is not conditioned on, and a FREM pseudo-observation is scored
+        // against its own `θ + η` prediction, not the filter's state. Either would make the
+        // product of the rows something other than the state-space likelihood.
+        if matches!(model.bloq_in_force(), crate::types::BloqMethod::M3) {
+            diags.push(
+                Diagnostic::error(
+                    "E_SDE_INCOMPATIBLE",
+                    "bloq_method = m3 is not supported with a [diffusion] block: the extended \
+                     Kalman filter does not condition its state on a censored record, so the \
+                     objective would not be the state-space likelihood. Use bloq_method = drop \
+                     (or remove the [diffusion] block).",
+                )
+                .with_block("fit_options"),
+            );
+        }
+        if model.frem_config.is_some() {
+            diags.push(Diagnostic::error(
+                "E_SDE_INCOMPATIBLE",
+                "a FREM covariate model is not supported with a [diffusion] block: the \
+                 extended Kalman filter's predictions replace the model's, and the FREM \
+                 covariate rows are not states of the filter. Remove the FREM covariates or \
+                 the [diffusion] block.",
+            ));
+        }
         // `gradient_method = ad` is rejected unconditionally below (E_AD_RETIRED),
         // so it needs no SDE-specific case here.
     }
@@ -7285,8 +7324,9 @@ pub(crate) fn check_model_data_warnings_rule(
                 format!(
                     "{} subject(s) have EVID=3/4 reset rows with a [diffusion] (SDE) \
                      model. System resets are not yet honoured on the EKF/SDE path — \
-                     the resets are ignored and compartment amounts carry through. \
-                     Use an ODE or analytical model if resets are required.",
+                     the resets are ignored and compartment amounts carry through, in the \
+                     filter's predictions the fit scores (IPRED). Use an ODE or analytical \
+                     model if resets are required.",
                     n_reset_sde
                 ),
             ));
@@ -7302,10 +7342,38 @@ pub(crate) fn check_model_data_warnings_rule(
             "W_SDE_LAGTIME",
             "This model declares an absorption lag time (`lagtime` / `ALAGn`) with a \
              [diffusion] (SDE) model. Lag times are not yet honoured on the EKF/SDE \
-             path — every dose is applied at its record time and the lag is ignored. \
-             Use an ODE or analytical model if the lag matters."
+             path — every dose is applied at its record time and the lag is ignored, in \
+             the filter's predictions the fit scores (IPRED). Use an ODE or analytical \
+             model if the lag matters."
                 .to_string(),
         ));
+    }
+
+    // The filter evaluates the individual parameters once per subject, at its baseline
+    // covariates (#1285): a referenced covariate that varies within a subject is read at its
+    // first value in the predictions the fit scores.
+    if model.is_sde() {
+        let n_tv = population
+            .subjects
+            .iter()
+            .filter(|s| {
+                s.time_varying_covariate_names()
+                    .iter()
+                    .any(|c| model.referenced_covariates.contains(c))
+            })
+            .count();
+        if n_tv > 0 {
+            diags.push(Diagnostic::warning(
+                "W_SDE_TV_COVARIATE",
+                format!(
+                    "{n_tv} subject(s) have a time-varying covariate the model reads, with a \
+                     [diffusion] (SDE) model. The EKF evaluates the individual parameters once \
+                     per subject at the baseline covariates, so the filter's predictions the \
+                     fit scores (IPRED) read each covariate at its first value. Use an ODE or \
+                     analytical model if the change matters."
+                ),
+            ));
+        }
     }
 
     // Analytic absorption flip-flop diagnostic (#634 review finding 3; IG #790). The
@@ -7748,12 +7816,10 @@ pub fn check_experimental_features(model: &CompiledModel) -> Vec<Diagnostic> {
              of toy examples, with estimator support limited to FOCE/FOCEI. \
              Standard errors and convergence behaviour are not yet proven across \
              diverse datasets — validate results carefully before relying on \
-             them. The filter is covariance-only: the state mean is propagated \
-             by the ODE and is never corrected by the observed data, so a \
-             [diffusion] fit scores the deterministic ODE prediction with an \
-             inflated observation variance rather than a filtered state. There \
-             is no filtered state trajectory, and sdtab IWRES from such a fit \
-             is scaled by the residual error alone, so it reads over-dispersed. \
+             them. The filter corrects its state with each observation: a \
+             [diffusion] fit scores the filter's one-step-ahead predictions, which \
+             are the sdtab IPRED. It evaluates the individual parameters once per \
+             subject, at the baseline covariates. \
              See the Feature Maturity and SDE pages in the documentation.",
         ));
     }

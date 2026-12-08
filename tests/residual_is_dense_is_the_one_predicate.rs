@@ -164,7 +164,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     (
         "crates/ferx-model/src/sens/ode_adjoint.rs",
         "if !model.residual_correlations.is_empty() {",
-        "record_sde_p: the same decline for the per-row callers that skip the model gate",
+        "record_sde_rows: the same decline for the per-row callers that skip the model gate",
     ),
     // The declaration's own validation.
     (
