@@ -285,10 +285,12 @@ it.
   `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA`. The check runs on the model's
   own predictions, not its syntax: at the initial θ and at two points with every
   free θ moved within its bounds, moving the η must shift every observation of every
-  subject by the same amount, from η = 0 and from below 0 alike, and the residual
-  variance must be one number on every observation (on the log scale under a
-  log-transformed error, so `TVE0 * exp(ETA_E0)` with a flat `log_additive` mean is
-  refused). So `2 * ETA_E0`, `SCALE * ETA_E0` (even when `SCALE` starts at 0),
+  subject by the same amount per unit of η, from a dozen baselines and step sizes
+  alike (so `exp(η)`, `|η|` and polynomials in η pass through), and the residual
+  variance must be one number on every observation and at every baseline (so a
+  proportional error is not refused even on a flat mean). Under a log-transformed
+  error the shift is read on the log scale, so `TVE0 * exp(ETA_E0)` with a flat
+  `log_additive` mean is refused. So `2 * ETA_E0`, `SCALE * ETA_E0` (even when `SCALE` starts at 0),
   `weight = 1` and `additive(ADD_ERR * SCALE)` are refused however they are written, while a
   log-normal η on a mean that varies, an η through a state or scaled by a covariate or
   by `TIME`, a proportional or combined error, a `weight =` that reads a row value,

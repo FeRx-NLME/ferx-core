@@ -5401,47 +5401,63 @@ fn subject_partition_match(
     (!hit.effects.is_empty()).then_some(hit)
 }
 
-/// How closely two prediction shifts, or two residual variances, must agree to count as one
-/// (#2928), relative to their size and the prediction's. An algebraic or ODE prediction moved
-/// by an additive eta changes by the same amount to rounding; a coefficient that varies at
-/// all varies by far more.
+/// How closely two slopes, or two residual variances, must agree to count as one (#2928),
+/// relative to their size and the prediction's. An algebraic or ODE prediction moved by an
+/// additive eta changes by the same amount to rounding; a coefficient that varies at all
+/// varies by far more.
 const SAME_SHIFT_RTOL: f64 = 1e-8;
 
+/// How many (baseline, step) pairs [`etas_shifting_every_row_alike`] probes at each θ point.
+const AFFINE_PROBES: usize = 12;
+
 /// The etas among `candidates` whose covariance is the compound symmetry a `cs` line over
-/// whole subjects adds (#2928): moving one shifts every observation of every subject by the
-/// same nonzero amount `c·Δη`, `c` free of η (on the log scale under a log-transformed
-/// error, as the predictions are), while the residual variance, magnitude and `weight =` included, is one number on
-/// every observation. Empty when the variance differs anywhere.
+/// whole subjects adds (#2928): the prediction is `g + c·η` with `c` nonzero and one number
+/// on every observation of every subject (on the log scale under a log-transformed error, as
+/// the predictions are), while the residual variance, magnitude and `weight =` included, is
+/// one number on every observation and for every η. Empty when the variance differs
+/// anywhere.
 ///
 /// This is checked on the model's own predictions, not read off its syntax, so every way of
 /// writing a model (functions, `if`, states, covariates, per-`CMT` readouts) is covered
 /// alike. At the initial θ and at two more points with every free θ moved within its bounds
-/// ([`theta_points`]), each eta is moved by its standard deviation (clamped to [0.1, 1]) from
-/// η = 0 and from half a step below 0, and the shift must agree from both: `exp(η)` or `|η|`
-/// moves every row alike too, but by an amount that depends on η. A coefficient or a
+/// ([`theta_points`]), all etas are set to [`AFFINE_PROBES`] baselines between −1.5 and 1.5
+/// standard deviations (clamped to [0.1, 1]), and from each one every eta is stepped by
+/// between 0.5 and 1.5 of them. The slope `Δf / Δη` must be the same on every observation,
+/// from every baseline and for every step, and the variance the same at every baseline. The
+/// baselines and steps are irrational fractions that differ between θ points, so an
+/// expression nonlinear in η (`exp(η)`, `|η|`, a polynomial) would have to match an affine
+/// one at a dozen unrelated pairs per point to pass. For a polynomial that is exact: at each
+/// point the twelve secant slopes of `η², …, η¹²` and a constant are linearly independent
+/// (measured: full rank to 1e-10), so one of degree 12 or less whose slopes all agree is
+/// affine. An η-dependent variance
+/// (a proportional error on a flat mean) differs between baselines. A coefficient or a
 /// variance that is not one number for all θ almost surely differs at a moved θ, even where
 /// it agrees at the initial values (a slope θ starting at 0, say).
 fn etas_shifting_every_row_alike(
     model: &CompiledModel, population: &Population, params: &ModelParameters, mut alive: Vec<usize>,
 ) -> Vec<usize> {
     use crate::pk::compute_predictions_with_tv as predict;
+    const GOLDEN: f64 = 0.618_033_988_749_895;
+    const ROOT2: f64 = 0.414_213_562_373_095;
+    const ROOT3: f64 = 0.732_050_807_568_877;
     let n_eta = model.n_eta;
-    let step: Vec<f64> = (0..n_eta)
+    let sd: Vec<f64> = (0..n_eta)
         .map(|k| params.omega.matrix.get((k, k)).map_or(1.0, |v| v.max(0.0).sqrt()).clamp(0.1, 1.0))
         .collect();
-    // Half a step below 0, so a step from it crosses 0: `|η|` moves by 0 there, by a whole
-    // step from η = 0.
-    let below_zero: Vec<f64> = step.iter().map(|s| -0.5 * s).collect();
     // `v` agrees with the first value `slot` saw, to the rounding of a number of size `size`.
     let admit = |slot: &mut Option<f64>, v: f64, size: f64| {
         let first = *slot.get_or_insert(v);
         (v - first).abs() <= SAME_SHIFT_RTOL * (first.abs() + size.abs())
     };
-    for theta in theta_points(params) {
-        // One shift per θ point, from both η: `c` may depend on θ, never on η.
-        let mut shift = vec![None; n_eta];
-        for eta0 in [vec![0.0; n_eta], below_zero.clone()] {
-            let mut variance = None;
+    for (point, theta) in theta_points(params).into_iter().enumerate() {
+        // One slope and one variance per θ point: either may depend on θ, never on η.
+        let mut slope = vec![None; n_eta];
+        let mut variance = None;
+        for j in 0..AFFINE_PROBES {
+            let (j, p) = (j as f64, point as f64);
+            let base = 3.0 * (j * GOLDEN + p * ROOT2 + 0.5).fract() - 1.5;
+            let step = 0.5 + (j * ROOT3 + p * GOLDEN).fract();
+            let eta0: Vec<f64> = sd.iter().map(|s| base * s).collect();
             for s in population.subjects.iter().filter(|s| !s.obs_times.is_empty()) {
                 let f0 = predict(model, s, &theta, &eta0);
                 let r = crate::stats::residual_error::compute_r_diag_maybe_scaled(
@@ -5456,16 +5472,18 @@ fn etas_shifting_every_row_alike(
                 }
                 alive.retain(|&k| {
                     let mut eta = eta0.clone();
-                    eta[k] += step[k];
+                    eta[k] += step * sd[k];
                     let f1 = predict(model, s, &theta, &eta);
-                    f1.iter().zip(&f0).all(|(&f1, &f0)| admit(&mut shift[k], f1 - f0, f0))
+                    f1.iter()
+                        .zip(&f0)
+                        .all(|(&f1, &f0)| admit(&mut slope[k], (f1 - f0) / step, f0 / step))
                 });
                 if alive.is_empty() {
                     return alive;
                 }
             }
         }
-        alive.retain(|&k| shift[k].is_some_and(|d: f64| d != 0.0));
+        alive.retain(|&k| slope[k].is_some_and(|d: f64| d != 0.0));
     }
     alive
 }

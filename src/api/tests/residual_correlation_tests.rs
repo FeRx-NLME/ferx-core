@@ -713,7 +713,8 @@ fn a_held_rho_sigma_or_omega_lifts_the_eta_gate() {
 /// not at the initial values.
 /// Dies under, in `etas_shifting_every_row_alike`: the variance test dropped (every
 /// error row with 0 that is not about the eta), the shift test dropped (every mean row with
-/// 0), one shift per η point instead of per θ point (the `exp`, `|η|` and `η²` rows), the
+/// 0), one slope per baseline instead of per θ point (the `exp`, `|η|`, `η²` and cubic
+/// rows), one variance per baseline instead of per θ point (the flat proportional row), the
 /// nonzero test dropped (the `0 *` row), or `theta_points` returning the initial θ only (the rows that agree at
 /// the initial values: `ZERO`, `TVSL = 0` and the θ chosen by TIME); in
 /// `subject_partition_match`, `inert_ruv_eta` ignoring the variance (the held-0.1 row) or the
@@ -768,6 +769,24 @@ fn the_eta_gate_reads_the_models_own_predictions() {
         ("|η|", mean("TVE0 + sqrt(ETA_E0 * ETA_E0)"), None, 0),
         ("η²", mean("TVE0 + ETA_E0 * ETA_E0"), None, 0),
         ("0 * η", mean("TVE0 + 0 * ETA_E0"), None, 0),
+        (
+            "a cubic with the same 0→1 and −0.5→0.5 secants (review round 10)",
+            mean("TVE0 + ETA_E0 - 0.75 * ETA_E0 * ETA_E0 + ETA_E0 * ETA_E0 * ETA_E0"),
+            None,
+            0,
+        ),
+        (
+            "proportional error on a flat mean (review round 10)",
+            parse("TVE0 + ETA_E0", "proportional(ADD_ERR)", "", flat),
+            None,
+            0,
+        ),
+        (
+            "additive error on a flat mean",
+            parse("TVE0 + ETA_E0", "additive(ADD_ERR)", "", flat),
+            None,
+            1,
+        ),
         (
             "log-normal under log_additive, flat mean",
             parse("TVE0 * exp(ETA_E0)", "log_additive(ADD_ERR)", "", flat),
