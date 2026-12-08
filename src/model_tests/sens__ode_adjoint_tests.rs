@@ -349,8 +349,8 @@ fn the_in_scope_fixture_is_served() {
     assert!(in_scope(&base, &s));
 }
 
-/// A clamp on a state in `[odes]` (`max(eff, 0)`, or the same as an `if`) is served, and its
-/// gradient matches the reconverged FD: its recording kept a register of an earlier body in the
+/// A clamp on a state in `[odes]` (`max(eff, 0)`, or the same as an `if` or a `min`) is served,
+/// and its gradient matches the reconverged FD (one spelling per PR): its recording kept a register of an earlier body in the
 /// compiled program's scratch, which the next body read, so every subject's plan failed to build
 /// and the fit ran on finite differences (#3350). Mutation: drop the `stack.clear()` for
 /// recording types in `OdeRhsProgram::eval_rhs_g` -> `W_PLAN_FD_FALLBACK`.
@@ -368,7 +368,9 @@ fn a_clamp_on_a_state_is_served() {
         d/dt(per) = QI * central / V2I - QI * per / V3I\n  \
         d/dt(pd) = KIN * (1 - EFFI) - KOUT * pd\n  d/dt(eff) = KEO * (central / V2I) - KEO * eff\n  \
         init(pd) = BSL\n[scaling]\n  y = pd\n[error_model]\n  DV ~ additive(SIG)\n";
-    for ce in ["max(eff, 0)", "if (eff > 0) eff else 0"] {
+    let spellings = ["max(eff, 0)", "if (eff > 0) eff else 0", "-min(-eff, 0)"];
+    let oracle = oracle_cells(spellings.to_vec(), &[0]);
+    for ce in spellings {
         let model = parse_model_string(&src.replace("{CE}", ce)).unwrap();
         let doses: Vec<_> =
             (0..3).map(|k| DoseEvent::new(168.0 * k as f64, 300.0, 1, 0.0, false, 0.0)).collect();
@@ -393,10 +395,13 @@ fn a_clamp_on_a_state_is_served() {
         let r = crate::api::fit(&model, &pop, &model.default_params, &opts).expect("fit");
         let bad: Vec<_> = r.warnings.iter().filter(|w| w.contains("W_PLAN_FD_FALLBACK")).collect();
         assert!(bad.is_empty(), "{ce}: {bad:?}");
+        if !oracle.contains(&ce) {
+            continue;
+        }
         let tight_model = tight(model);
         let one = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
         let worst = parity(&tight_model, &subject(&tight_model, one, &TIMES, &[0.1]));
-        // Measured 1.2e-9 for both spellings (Linux x86_64); about 8× headroom.
+        // Measured 1.2e-9 for `max` and `if` (Linux x86_64); about 8× headroom.
         assert!(worst < 1e-8, "{ce}: worst relative difference {worst:.2e}");
     }
 }
