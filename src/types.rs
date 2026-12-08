@@ -11515,6 +11515,10 @@ pub enum ViSigmaUpdate {
     Adam,
 }
 
+/// `imp` keys the `saem_ofv = imp` readout reads (`saem_reported_objective` in `api/fit.rs`).
+const SAEM_IMP_READOUT_KEYS: &[&str] =
+    &["imp_seed", "imp_proposal_df", "imp_low_ess_threshold", "imp_adapt_passes"];
+
 /// Which objective a SAEM fit reports as its OFV (`saem_ofv`, #2973). Default is NONMEM's
 /// `SAEMOBJ` (not a likelihood; AIC/BIC `None`); the FOCE/Laplace value stays on
 /// [`SaemObjective::foce_ofv`].
@@ -11785,14 +11789,19 @@ impl FitOptions {
         let mut applicable: std::collections::BTreeSet<&'static str> =
             std::collections::BTreeSet::new();
         applicable.extend(framework_keys().iter().copied());
-        for &m in &chain {
-            applicable.extend(method_specific_keys(m).iter().copied());
-        }
         let mut method_only: std::collections::BTreeSet<&'static str> =
             std::collections::BTreeSet::new();
         for &m in &chain {
             method_only.extend(method_specific_keys(m).iter().copied());
         }
+        // The `saem_ofv = imp` readout runs the importance-sampling evaluator on these
+        // options, so its seed and proposal keys are read (#3318). The readout runs only
+        // when SAEM ends the chain; `imp_samples` / `imp_adapt_samples` are overridden by
+        // the `saem_ofv_*` counts and stay unread.
+        if chain.last() == Some(&EstimationMethod::Saem) && self.saem_ofv == SaemOfv::Imp {
+            method_only.extend(SAEM_IMP_READOUT_KEYS.iter().copied());
+        }
+        applicable.extend(method_only.iter().copied());
         let chain_label: String = if chain.len() == 1 {
             chain[0].label().to_string()
         } else {
