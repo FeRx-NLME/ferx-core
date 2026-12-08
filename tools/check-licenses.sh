@@ -2,7 +2,7 @@
 #
 # License gate (#3183), run by `tools/preflight.sh licenses`.
 #
-# ferx-search is LGPL-3.0-or-later; ferx-core, ferx-tools and ferx-cli are MIT,
+# ferx-search is LGPL-3.0-or-later; ferx-model, ferx-core, ferx-tools and ferx-cli are MIT,
 # and the `ferx` binary links ferx-search, so it carries the LGPL texts and the
 # third-party notices (`ferx --licenses`). Each crate tarball has to contain its
 # own license texts: ferx-tools 0.4.0 and ferx-cli 0.4.0 shipped with none. This
@@ -25,7 +25,7 @@ fail() {
 
 # 1. License fields.
 metadata="$(cargo metadata --format-version 1 --no-deps --locked)"
-for expect in ferx-core=MIT ferx-tools=MIT ferx-cli=MIT ferx-search=LGPL-3.0-or-later; do
+for expect in ferx-model=MIT ferx-core=MIT ferx-tools=MIT ferx-cli=MIT ferx-search=LGPL-3.0-or-later; do
   name="${expect%%=*}"
   want="${expect#*=}"
   got="$(printf '%s' "$metadata" | python3 -c '
@@ -52,6 +52,7 @@ need_in_package() {
     grep -qx "$f" <<<"$list" || fail "the $pkg package does not contain $f"
   done
 }
+need_in_package ferx-model LICENSE
 need_in_package ferx-core LICENSE
 need_in_package ferx-tools LICENSE
 need_in_package ferx-search COPYING COPYING.LESSER LICENSE-MIT NOTICE
@@ -61,7 +62,7 @@ need_in_package ferx-cli LICENSE THIRD-PARTY-NOTICES.txt \
 # 4. Copies agree. The member MIT files are the root LICENSE's MIT grant, which
 # is everything above its first `-----` rule.
 mit="$(sed '/^-----/,$d' LICENSE)"
-for f in crates/ferx-tools/LICENSE crates/ferx-cli/LICENSE crates/ferx-search/LICENSE-MIT; do
+for f in crates/ferx-model/LICENSE crates/ferx-tools/LICENSE crates/ferx-cli/LICENSE crates/ferx-search/LICENSE-MIT; do
   [ "$(cat "$f")" = "$mit" ] || fail "$f differs from the MIT grant at the top of LICENSE"
 done
 cmp -s crates/ferx-search/COPYING crates/ferx-cli/licenses/GPL-3.0.txt \

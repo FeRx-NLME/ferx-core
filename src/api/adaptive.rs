@@ -6,6 +6,9 @@ use crate::sim::adaptive::{
     AdaptiveRun, AdaptiveSubjectMetrics, ControllerCtx, DecisionLogEntry, DoseAction,
     DoseLedgerEntry, MonitorSpec,
 };
+use crate::sim::adaptive_audit::DecisionAudit;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use nalgebra::DVector;
 use rand::RngExt;
 use std::collections::HashMap;
@@ -139,8 +142,9 @@ pub struct AdaptiveSimulateOptions {
     /// the monitor's per-subject RNG substream (#391 S1.5).
     pub monitors: Vec<MonitorSpec>,
     /// Run the frozen-schedule replay verifier after each (subject, replicate)
-    /// (default `true`). A divergence is a typed `Err` that taints the whole
-    /// result — never a buried warning (#391 Part E).
+    /// (default `true`), and on [`simulate_adaptive_from_spec`] the decision audit,
+    /// which replays the block's rules on the logged signals (#947). A divergence is a
+    /// typed `Err` that taints the whole result — never a buried warning (#391 Part E).
     pub verify: bool,
     /// Per-run decision cap — the runaway / closed-loop guard. The driver errors
     /// if a schedule exceeds it.
@@ -414,7 +418,8 @@ where
         .iter()
         .map(|spec| crate::sim::adaptive::AdaptiveMonitor { spec, observe: None, obs_scale: None })
         .collect();
-    // The caller's controllers take no subject: the factory ignores the index.
+    // The caller's controllers take no subject: the factory ignores the index. A closure
+    // has no rules to replay, so C1 does not audit it (#947).
     let make = move |_subject: usize, _drawn: &DrawnValues<'_>| {
         let mut c = make_controller();
         Ok((
@@ -423,6 +428,7 @@ where
                 rule: None,
             },
             false,
+            None,
         ))
     };
     run_adaptive_population(
@@ -914,7 +920,7 @@ fn decisions_before_moved_reset_warnings(
                 .chain(
                     s.doses
                         .iter()
-                        .filter(|d| d.implied.is_none() && d.time < engine)
+                        .filter(|d| d.implied().is_none() && d.time < engine)
                         .map(|d| s.param_time_at(d.time)),
                 )
                 .chain(s.reset_times.iter().filter(|&&t| t < engine).map(|&t| s.param_time_at(t)));
@@ -982,10 +988,11 @@ fn decisions_before_moved_reset_warnings(
 /// `population` and its drawn values in the replicate. The spec entry evaluates each
 /// subject's dose plan there (#944), so a subject whose dose values break an invariant
 /// is refused before any subject runs; only an oracle subject's plan waits for its draw.
-/// The factory returns the controller and whether its doses read drawn values (the
-/// metrics' `dose_oracle`).
+/// The factory returns the controller, whether its doses read drawn values (the
+/// metrics' `dose_oracle`), and, for a declarative controller, the decision audit that
+/// replays its rules under `opts.verify` (C1, #947); `None` for a closure controller.
 #[allow(clippy::too_many_arguments)]
-fn run_adaptive_population<P, F, C>(
+fn run_adaptive_population<'s, P, F, C>(
     model: &CompiledModel, ode: &crate::ode::OdeSpec, population: &Population,
     inputs: &AdaptiveInputs<'_>, n_sim: usize, decision_times: &[f64],
     monitors: &[crate::sim::adaptive::AdaptiveMonitor], prepare: P,
@@ -995,7 +1002,7 @@ fn run_adaptive_population<P, F, C>(
 ) -> Result<AdaptiveSimulationResult, EngineError>
 where
     P: FnOnce(&[Option<Vec<f64>>]) -> Result<F, EngineError>,
-    F: Fn(usize, &DrawnValues<'_>) -> Result<(C, bool), EngineError>,
+    F: Fn(usize, &DrawnValues<'_>) -> Result<(C, bool, Option<DecisionAudit<'s>>), EngineError>,
     C: FnMut(&ControllerCtx) -> crate::sim::adaptive::ControllerDecision,
 {
     // Start the process-global SS-equilibration non-convergence sink clean (#867, #1652). This
@@ -1415,6 +1422,8 @@ where
                     // Baseline PK snapshot at the start of the simulation horizon (t=0).
                     let pk =
                         (model.pk_param_fn)(&params.theta, &eta_slice, &subject.covariates, 0.0);
+                    // The one binding the driver and its frozen replay both read (#947 C3).
+                    crate::sim::adaptive::note_baseline_pk((draw, sim, rep), &subject.id, &pk);
 
                     // Controller-assay capability for any `Dv` monitor: resolve the
                     // endpoint's residual variance by CMT (scaled by this subject's
@@ -1430,7 +1439,7 @@ where
                         needs_tad: model
                             .ruv_magnitude
                             .as_ref()
-                            .is_some_and(|rm| rm.is_active() && rm.uses_tad),
+                            .is_some_and(|rm| rm.is_active() && rm.uses_tad()),
                         base_seed: crate::sim::adaptive::subject_assay_base_seed(
                             assay_root,
                             &subject.id,
@@ -1472,7 +1481,8 @@ where
                         theta: &params.theta,
                         eta: eta_occ.as_ref().map_or(&eta_slice, |e| &e[0]),
                     };
-                    let (mut controller, dose_oracle) = make_controller(subject_idx, &drawn)?;
+                    let (mut controller, dose_oracle, audit) =
+                        make_controller(subject_idx, &drawn)?;
                     // The exposure metric's window AUCs (#391 S2.5b), integrated by the driver on its
                     // own walk (#943): requested only when an `auc_target` is declared (its sole
                     // consumer) and a monitor exists to read.
@@ -1508,6 +1518,16 @@ where
                     })?;
 
                     if opts.verify {
+                        // C1 (#947): a declarative controller's decisions, replayed from its
+                        // rules on the signals the log recorded. The verifiers below check
+                        // what the doses did; this checks that the rules chose them.
+                        audit_decisions(
+                            audit.as_ref(),
+                            &run.decisions,
+                            &run.ledger,
+                            &subject.id,
+                            &at,
+                        )?;
                         // #748: the frozen-replay verifier below reuses the *same* precomputed
                         // snapshots (`event_pk`, `decision_pk`, `eta_occ`) the driver did, so it
                         // validates that the two *consume* them identically — never that they are
@@ -1833,10 +1853,10 @@ pub(crate) fn adaptive_rows_to_model_scale(
 /// tests' `crcl_seen` assertions pin that wiring.
 ///
 /// Scope: the constant-path baseline `pk` (a single t=0 evaluation at the subject-static
-/// covariate) is a shared snapshot too, but a trivial one — it is left to the degenerate
-/// oracle rather than re-derived per run here; extending the check to it is a possible
-/// follow-up. On the constant-covariate / non-IOV path (no `eta_occ`, no `event_pk`)
-/// this function checks nothing.
+/// covariate) is a shared snapshot too, but a trivial one — it is not re-derived per run
+/// here; a Tier-1 test re-derives it from the leaves instead (#947 C3,
+/// `adaptive_baseline_pk_tests`). On the constant-covariate / non-IOV path (no `eta_occ`,
+/// no `event_pk`) this function checks nothing.
 ///
 /// On success it returns, per decision, the PK the driver is specified to read there,
 /// re-derived from the same primitives (#947): the input of [`verify_dose_f`].
@@ -2172,7 +2192,7 @@ pub(super) fn decision_records_by_scan<'a>(
     }));
     rows.extend(
         (0..subject.doses.len())
-            .filter(|&k| subject.doses[k].implied.is_none())
+            .filter(|&k| subject.doses[k].implied().is_none())
             .map(|k| (subject.doses[k].time, (subject.dose_cov(k), subject.dose_param_time(k)))),
     );
     rows.extend((0..subject.pk_only_times.len()).map(|m| {
@@ -2271,6 +2291,7 @@ pub(crate) fn verify_decision_records(
             Some(decision_nocb_covs_by_scan(subject, decision_times))
         }
         crate::sim::adaptive::DecisionCovariates::Locf => None,
+        _ => return Err("a decision-covariate rule this check does not know".to_string()),
     };
     for (g, &t) in decision_times.iter().enumerate() {
         let row = nocb.as_ref().and_then(|v| v[g]).unwrap_or(locf[g]);
@@ -2364,7 +2385,7 @@ fn check_event_pk_records(
             let d = &subject.doses[k];
             (model.pk_param_fn)(
                 theta,
-                eta_at(d.implied.map_or(d.time, |i| i.gov_time)),
+                eta_at(d.implied().map_or(d.time, |i| i.gov_time)),
                 subject.dose_cov(k),
                 subject.dose_param_time(k),
             )
@@ -2646,13 +2667,20 @@ pub fn simulate_adaptive_from_spec_with_inputs(
                 }
             }
             let make = compiled.make_controller.as_ref();
+            // Built for every run: `verify` is tested once, where the audit is called, so a
+            // second gate here could not change which runs are audited. The plans are
+            // shared, so a run's audit costs a reference count, not a copy of its plan.
+            let plans: Vec<_> = plans.into_iter().map(|p| p.map(std::sync::Arc::new)).collect();
             Ok(move |i: usize, drawn: &DrawnValues<'_>| match &plans[i] {
-                Some(plan) => Ok((make(plan), false)),
+                Some(plan) => {
+                    Ok((make(plan), false, Some(DecisionAudit { spec, plan: plan.clone() })))
+                }
                 None => {
                     let plan =
                         oracle_dose_plan(model, &population.subjects[i], spec, exprs, drawn)?;
                     note_absorbed(i, Some(drawn.replicate), &plan);
-                    Ok((make(&plan), true))
+                    let audit = DecisionAudit { spec, plan: std::sync::Arc::new(plan) };
+                    Ok((make(&audit.plan), true, Some(audit)))
                 }
             })
         },
@@ -2695,6 +2723,20 @@ pub fn simulate_adaptive_from_spec_with_inputs(
         result.warnings.push(w);
     }
     Ok(result)
+}
+
+/// C1 (#947) on one `(subject, replicate)` run: the decision audit of a declarative
+/// controller. `audit` is `None` for a closure controller, which has no rules to replay,
+/// so the run passes unaudited.
+pub(crate) fn audit_decisions(
+    audit: Option<&DecisionAudit<'_>>, decisions: &[DecisionLogEntry], ledger: &[DoseLedgerEntry],
+    subject: &str, at: &str,
+) -> Result<(), EngineError> {
+    let Some(audit) = audit else { return Ok(()) };
+    crate::sim::adaptive_audit::note_audited(subject);
+    audit.check(decisions, ledger).map_err(|e| {
+        EngineError::uncoded(format!("decision audit failed for subject '{subject}' ({at}): {e}"))
+    })
 }
 
 /// The dose-expression covariates (key, name) that the model's own expressions do not
