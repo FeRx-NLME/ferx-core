@@ -980,18 +980,21 @@ fn an_implied_dose_does_not_stop_a_trough_before_an_explicit_dose() {
     }
 }
 
-/// #2369 in a period whose `TIME` restarts: the moved implied dose still reads its written
-/// `TIME` exactly, from its own `reset_period_times` row.
+/// #2369 with a later period whose `TIME` restarts: every record, moved implied doses and
+/// the explicit doses and observations after them included, reads its written `TIME`
+/// exactly, in the first period (offset 0) and in the restarted one (two moved doses).
 #[test]
 fn a_moved_implied_dose_keeps_its_written_time_in_a_restarted_period() {
-    let csv = "ID,TIME,DV,EVID,AMT,ADDL,II\n1,0,.,4,100,0,0\n1,8,2.0,0,.,0,0\n\
-               1,0,.,4,100,1,12\n1,12,5.0,0,.,0,0\n1,12,.,1,100,0,0\n";
+    let csv = "ID,TIME,DV,EVID,AMT,ADDL,II\n1,0,.,1,100,1,12\n1,12,5.0,0,.,0,0\n\
+               1,12,.,1,100,0,0\n1,20,4.0,0,.,0,0\n1,0,.,4,100,2,12\n1,12,5.0,0,.,0,0\n\
+               1,12,.,1,100,0,0\n1,24,6.0,0,.,0,0\n1,24,.,1,100,0,0\n";
     let f = write_csv(csv);
     let subj = &read_nonmem_csv(f.path(), None, None).unwrap().subjects[0];
-    let implied = subj.doses.iter().find(|d| d.implied.is_some()).unwrap();
-    assert_eq!(implied.time, subj.doses.last().unwrap().time.next_down());
-    assert_eq!(subj.obs_times[1], implied.time);
-    assert_eq!(subj.param_time_at(implied.time), 12.0);
+    let written = |ts: Vec<f64>| ts.into_iter().map(|t| subj.param_time_at(t)).collect::<Vec<_>>();
+    let doses: Vec<f64> = subj.doses.iter().map(|d| d.time).collect();
+    assert_eq!(subj.doses.iter().filter(|d| d.implied.is_some()).count(), 3);
+    assert_eq!(written(doses), vec![0.0, 12.0, 12.0, 0.0, 12.0, 12.0, 24.0, 24.0]);
+    assert_eq!(written(subj.obs_times.clone()), vec![12.0, 20.0, 12.0, 24.0]);
 }
 
 #[test]

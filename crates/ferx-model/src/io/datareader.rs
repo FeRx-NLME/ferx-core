@@ -3452,16 +3452,19 @@ fn parse_subject(
             }
         }
     }
-    // A moved implied dose keeps its written `TIME` through its own `reset_period_times` row.
+    // A moved implied dose and its tie each keep their written `TIME` through their own
+    // `reset_period_times` row, looked up before any is added.
+    let mut rows = Vec::new();
     for (d, _) in sorted_doses.iter_mut().zip(&sorted_implied).filter(|(_, &i)| i) {
         if moved_ties.contains(&d.time) {
             if !reset_period_times.is_empty() {
                 let written = crate::types::period_written_time(&reset_period_times, d.time);
-                reset_period_times.push((d.time.next_down(), written));
+                rows.extend([(d.time.next_down(), written), (d.time, written)]);
             }
             d.time = d.time.next_down();
         }
     }
+    reset_period_times.extend(rows);
     reset_period_times.cold_sort_by(&|a, b| a.0.total_cmp(&b.0));
     reset_period_times.dedup();
     // Both the reset's new engine time and the tie's need a `reset_period_times` row,
