@@ -1137,16 +1137,15 @@ fn draw_ode_tte_latent<R: rand::Rng>(
     }
 }
 
-/// A subject's single RTTE cause: `(cmt, clock, family, params, entry)`, or `None` for a
-/// non-RTTE subject. All rows at the RTTE CMT are one recurrent stream.
+/// A subject's single RTTE cause: `(cmt, clock, hazard, entry)`, or `None` for a non-RTTE
+/// subject. All rows at the RTTE CMT are one recurrent stream.
 /// `api::validate_tte_simulatable` rejects a second RTTE CMT or a competing single-TTE
-/// sibling; this panics if either (or a non-analytic hazard) slips through.
+/// sibling; this panics if either slips through.
 #[cfg(feature = "survival")]
-fn rtte_cause(
-    model: &crate::types::CompiledModel, subject: &crate::types::Subject, theta: &[f64],
-    eta: &[f64],
-) -> Option<(usize, RtteClock, HazardFamily, Vec<f64>, f64)> {
-    let mut found: Option<(usize, RtteClock, HazardFamily, Vec<f64>, f64)> = None;
+fn rtte_cause<'m>(
+    model: &'m crate::types::CompiledModel, subject: &crate::types::Subject,
+) -> Option<(usize, RtteClock, &'m HazardSpec, f64)> {
+    let mut found: Option<(usize, RtteClock, &'m HazardSpec, f64)> = None;
     for record in &subject.obs_records {
         let ObsRecord::Event { cmt, entry_time, .. } = record else {
             continue;
@@ -1159,26 +1158,10 @@ fn rtte_cause(
         else {
             continue;
         };
-        // `validate_tte_simulatable` refuses `type = rtte` with an ODE-accumulated hazard
-        // (#3152), so only the analytic closed form reaches simulation.
-        let HazardSpec::Analytic { family, param_fn, .. } = hazard else {
-            panic!(
-                "RTTE endpoint on CMT={cmt} carries a non-analytic hazard; \
-                 `validate_tte_simulatable` refuses it, so this is unreachable"
-            );
-        };
         match &found {
-            None => {
-                found = Some((
-                    *cmt,
-                    *clock,
-                    *family,
-                    param_fn(theta, eta, &subject.covariates),
-                    *entry_time,
-                ));
-            }
+            None => found = Some((*cmt, *clock, hazard, *entry_time)),
             // Additional rows on the same CMT belong to the same recurrent stream;
-            // one call to `simulate_rtte_stream` regenerates all of them.
+            // one stream regenerates all of them.
             Some((c0, ..)) if *c0 == *cmt => {}
             Some((c0, ..)) => panic!(
                 "subject '{}' has RTTE causes on multiple CMTs ({c0} and {cmt}); \
@@ -1188,6 +1171,58 @@ fn rtte_cause(
         }
     }
     found
+}
+
+/// Backstop against a degenerate recurrent hazard whose inter-event gaps vanish (#762).
+#[cfg(feature = "survival")]
+const MAX_RTTE_EVENTS: usize = 1_000_000;
+
+/// Where one subject's recurrent stream goes: its rows and its #762 warnings, shared by the
+/// analytic and the ODE-accumulated stream.
+#[cfg(feature = "survival")]
+struct RtteRows<'a> {
+    id: &'a str,
+    cmt: usize,
+    draw: usize,
+    sim: usize,
+    horizon: f64,
+}
+
+#[cfg(feature = "survival")]
+impl RtteRows<'_> {
+    fn push(&self, time: f64, observed: bool, results: &mut Vec<crate::api::SimulationResult>) {
+        results.push(crate::api::SimulationResult {
+            draw: self.draw,
+            sim: self.sim,
+            id: self.id.to_string(),
+            time,
+            cmt: self.cmt,
+            ipred: f64::NAN,
+            outcome: SimOutcome::Event { time, observed },
+            mixnum: None, // stamped by the caller that holds the class (#2372)
+        });
+    }
+
+    /// The pre-flight skip (#762): `expected` events before the horizon is too many to draw.
+    fn skipped(&self, expected: f64) -> String {
+        format!(
+            "W_RTTE_DEGENERATE: subject '{}' (CMT={}) has a degenerate recurrent hazard \
+             (~{expected:.3e} events expected before horizon {}); its event stream was \
+             skipped and the subject censored at the horizon (#762). Check the hazard \
+             parameters / covariate values.",
+            self.id, self.cmt, self.horizon
+        )
+    }
+
+    /// The backstop (#762): an unlucky realisation passed [`MAX_RTTE_EVENTS`].
+    fn truncated(&self) -> String {
+        format!(
+            "W_RTTE_DEGENERATE: subject '{}' (CMT={}) produced over {MAX_RTTE_EVENTS} \
+             events before horizon {} (vanishing inter-event gaps); its stream was \
+             truncated and the subject censored at the horizon (#762).",
+            self.id, self.cmt, self.horizon
+        )
+    }
 }
 
 /// Generate one subject's RTTE stream to `horizon` and append the rows (analytic hazard
@@ -1207,26 +1242,10 @@ fn rtte_cause(
 #[cfg(feature = "survival")]
 #[allow(clippy::too_many_arguments)]
 fn simulate_rtte_stream<R: rand::Rng>(
-    family: HazardFamily, params: &[f64], clock: RtteClock, horizon: f64, entry: f64, cmt: usize,
-    id: &str, draw: usize, sim: usize, rng: &mut R,
-    results: &mut Vec<crate::api::SimulationResult>, warnings: &mut Vec<String>,
+    family: HazardFamily, params: &[f64], clock: RtteClock, entry: f64, rows: &RtteRows,
+    rng: &mut R, results: &mut Vec<crate::api::SimulationResult>, warnings: &mut Vec<String>,
 ) {
-    let push = |time: f64, observed: bool, results: &mut Vec<crate::api::SimulationResult>| {
-        results.push(crate::api::SimulationResult {
-            draw,
-            sim,
-            id: id.to_string(),
-            time,
-            cmt,
-            ipred: f64::NAN,
-            outcome: SimOutcome::Event { time, observed },
-            mixnum: None, // stamped by the caller that holds the class (#2372)
-        });
-    };
-
-    // Backstop against a degenerate hazard whose inter-event gaps vanish.
-    const MAX_EVENTS: usize = 1_000_000;
-
+    let horizon = rows.horizon;
     // Pre-flight degeneracy guard (#762): skip a stream whose expected event count is
     // huge, recording the censor plus a warning. Clock-specific (#772):
     //   * forward: `E[N] = H(horizon)` exactly;
@@ -1241,14 +1260,9 @@ fn simulate_rtte_stream<R: rand::Rng>(
         }
         RtteClock::Reset => (horizon - entry.max(0.0)) / sample_event_time(family, params, 0.5),
     };
-    if !expected.is_finite() || expected > MAX_EVENTS as f64 {
-        warnings.push(format!(
-            "W_RTTE_DEGENERATE: subject '{id}' (CMT={cmt}) has a degenerate recurrent hazard \
-             (~{expected:.3e} events expected before horizon {horizon}); its event stream was \
-             skipped and the subject censored at the horizon (#762). Check the hazard \
-             parameters / covariate values."
-        ));
-        push(horizon, false, results);
+    if !expected.is_finite() || expected > MAX_RTTE_EVENTS as f64 {
+        warnings.push(rows.skipped(expected));
+        rows.push(horizon, false, results);
         return;
     }
 
@@ -1284,15 +1298,11 @@ fn simulate_rtte_stream<R: rand::Rng>(
         if t_next < horizon {
             // Backstop for an unlucky realisation (#762): truncate and warn, checked
             // before the push so no ~1e6 rows pile up.
-            if n_events >= MAX_EVENTS {
-                warnings.push(format!(
-                    "W_RTTE_DEGENERATE: subject '{id}' (CMT={cmt}) produced over {MAX_EVENTS} \
-                     events before horizon {horizon} (vanishing inter-event gaps); its stream was \
-                     truncated and the subject censored at the horizon (#762)."
-                ));
+            if n_events >= MAX_RTTE_EVENTS {
+                warnings.push(rows.truncated());
                 break;
             }
-            push(t_next, true, results);
+            rows.push(t_next, true, results);
             t_prev = t_next;
             n_events += 1;
         } else {
@@ -1300,7 +1310,73 @@ fn simulate_rtte_stream<R: rand::Rng>(
         }
     }
     // Trailing administrative right-censoring row at the horizon.
-    push(horizon, false, results);
+    rows.push(horizon, false, results);
+}
+
+/// Generate one subject's clock-forward RTTE stream on an ODE-accumulated hazard to the
+/// horizon (#3224), the dual of [`simulate_rtte_stream`]'s clock-forward arm: the `k`-th event
+/// is the first time `H` reaches `E₁ + … + Eₖ`, `Eᵢ = −log uᵢ`, which is that arm's draw
+/// conditional on survival past the previous event. One threshold walk
+/// ([`crate::ode::predictions::ode_walk_chz_thresholds`]) carries the PK state through every
+/// event. One uniform per event plus the one that misses the horizon, as the analytic stream
+/// draws, so on a hazard that does not read the PK the two streams agree draw for draw.
+///
+/// The pre-flight skip (#762) reads `E[N] = H(horizon)` off one solve, which costs that solve
+/// again; without it a degenerate hazard would walk to [`MAX_RTTE_EVENTS`]. A failed solve
+/// drops the stream's rows and censors the subject at the horizon with
+/// `W_TTE_SOLVE_FAILED` (#2087). Left truncation and resets are refused up front.
+#[cfg(feature = "survival")]
+#[allow(clippy::too_many_arguments)]
+fn simulate_ode_rtte_stream<R: rand::Rng>(
+    model: &crate::types::CompiledModel, subject: &crate::types::Subject, theta: &[f64],
+    eta: &[f64], chz_state: usize, rows: &RtteRows, rng: &mut R,
+    results: &mut Vec<crate::api::SimulationResult>, warnings: &mut Vec<String>,
+) {
+    let horizon = rows.horizon;
+    let expected = ode_cumhaz_hazard(model, subject, chz_state, theta, eta, &[horizon]).0[0];
+    // A non-finite `H` is a failed solve, which the walk reports in its own words.
+    if expected.is_finite() && expected > MAX_RTTE_EVENTS as f64 {
+        warnings.push(rows.skipped(expected));
+        rows.push(horizon, false, results);
+        return;
+    }
+    let pk = EndpointStatePk::new(model, subject, theta, eta);
+    let ode = model.ode_spec.as_ref().expect("ODE-accumulated hazard requires an [odes] block");
+    let start = results.len();
+    let exp1 = |rng: &mut R| -rng.sample::<f64, _>(rand::distr::Open01).ln();
+    let mut level = exp1(rng);
+    let (mut n_events, mut truncated) = (0usize, false);
+    let walked = crate::ode::predictions::ode_walk_chz_thresholds(
+        ode,
+        pk.disposition(),
+        pk.init_reads(),
+        pk.dose_reads(),
+        subject,
+        chz_state,
+        level,
+        horizon,
+        &mut |t| {
+            // A crossing on the horizon is not an event, as in the analytic stream.
+            if t >= horizon {
+                return None;
+            }
+            if n_events >= MAX_RTTE_EVENTS {
+                truncated = true;
+                return None;
+            }
+            rows.push(t, true, results);
+            n_events += 1;
+            level += exp1(rng);
+            Some(level)
+        },
+    );
+    if let Err(why) = walked {
+        results.truncate(start);
+        warnings.push(ode_solve_failed_warning(rows.id, rows.cmt, &why, horizon, false));
+    } else if truncated {
+        warnings.push(rows.truncated());
+    }
+    rows.push(horizon, false, results);
 }
 
 /// Draw TTE event/censoring outcomes for a subject and append them to `results`.
@@ -1352,25 +1428,27 @@ pub(crate) fn simulate_tte_reporting<R: rand::Rng>(
 ) {
     // RTTE subjects are one recurrent stream, routed first so the single / competing path
     // stays byte-identical. Invariants are enforced in `api::validate_tte_simulatable`.
-    if let Some((cmt, clock, family, params, entry)) = rtte_cause(model, subject, theta, eta) {
+    if let Some((cmt, clock, hazard, entry)) = rtte_cause(model, subject) {
         let horizon = horizon.expect(
             "RTTE simulation requires a finite horizon; the simulate entry points validate this \
              before sampling",
         );
-        simulate_rtte_stream(
-            family,
-            &params,
-            clock,
-            horizon,
-            entry,
-            cmt,
-            &subject.id,
-            draw,
-            sim,
-            rng,
-            results,
-            warnings,
-        );
+        let rows = RtteRows { id: &subject.id, cmt, draw, sim, horizon };
+        match (hazard, clock) {
+            (HazardSpec::Analytic { family, param_fn, .. }, _) => {
+                let params = param_fn(theta, eta, &subject.covariates);
+                simulate_rtte_stream(*family, &params, clock, entry, &rows, rng, results, warnings);
+            }
+            (HazardSpec::OdeAccumulated { chz_state }, RtteClock::Forward) => {
+                simulate_ode_rtte_stream(
+                    model, subject, theta, eta, *chz_state, &rows, rng, results, warnings,
+                );
+            }
+            (HazardSpec::OdeAccumulated { .. }, RtteClock::Reset) => panic!(
+                "CMT={cmt}: clock-reset RTTE with an ODE-accumulated hazard reached simulation; \
+                 `validate_tte_simulatable` refuses it, so this is unreachable"
+            ),
+        }
         return;
     }
 
@@ -2643,12 +2721,8 @@ mod tests {
             family,
             params,
             clock,
-            horizon,
             0.0,
-            2,
-            "1",
-            0,
-            1,
+            &RtteRows { id: "1", cmt: 2, draw: 0, sim: 1, horizon: horizon },
             rng,
             &mut results,
             &mut warnings,
@@ -2697,14 +2771,10 @@ mod tests {
             let mut warnings = Vec::new();
             simulate_rtte_stream(
                 HazardFamily::Exponential,
-                &[1.0e7], // λ·horizon = 3e8 ≫ MAX_EVENTS
+                &[1.0e7], // λ·horizon = 3e8 ≫ MAX_RTTE_EVENTS
                 clock,
-                horizon,
                 0.0,
-                2,
-                "S1",
-                0,
-                1,
+                &RtteRows { id: "S1", cmt: 2, draw: 0, sim: 1, horizon },
                 &mut rng,
                 &mut results,
                 &mut warnings,
@@ -2747,12 +2817,8 @@ mod tests {
             HazardFamily::Weibull,
             &params,
             RtteClock::Reset,
-            horizon,
             0.0,
-            2,
-            "S1",
-            0,
-            1,
+            &RtteRows { id: "S1", cmt: 2, draw: 0, sim: 1, horizon: horizon },
             &mut rng,
             &mut results,
             &mut warnings,
@@ -2778,12 +2844,8 @@ mod tests {
             HazardFamily::Weibull,
             &params,
             RtteClock::Forward,
-            horizon,
             0.0,
-            2,
-            "S1",
-            0,
-            1,
+            &RtteRows { id: "S1", cmt: 2, draw: 0, sim: 1, horizon: horizon },
             &mut rng2,
             &mut fwd_results,
             &mut fwd_warnings,
@@ -2996,12 +3058,8 @@ mod tests {
                 HazardFamily::Exponential,
                 &[0.0],
                 clock,
-                horizon,
                 0.0,
-                2,
-                "s",
-                0,
-                1,
+                &RtteRows { id: "s", cmt: 2, draw: 0, sim: 1, horizon: horizon },
                 &mut rng,
                 &mut results,
                 &mut warnings,
@@ -3031,12 +3089,8 @@ mod tests {
             family,
             params,
             clock,
-            horizon,
             entry,
-            2,
-            "lt",
-            0,
-            1,
+            &RtteRows { id: "lt", cmt: 2, draw: 0, sim: 1, horizon: horizon },
             rng,
             &mut results,
             &mut warnings,

@@ -3164,7 +3164,7 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
             if ode && matches!(clock, RtteClock::Reset) {
                 return Some(format!(
                     "RTTE endpoint CMT={cmt}: `clock = reset` with an ODE-accumulated \
-                     `hazard = ...` is not supported (#3224). Use `clock = forward`."
+                     `hazard = ...` is not supported (#3507). Use `clock = forward`."
                 ));
             }
             if ode {

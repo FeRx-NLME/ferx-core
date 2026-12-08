@@ -296,6 +296,18 @@ fn tte_simulation_refusals_carry_their_codes() {
     .expect("parse");
     let single = parse_model_string(&competing).expect("parse");
     let ode_tte = parse_model_string(&read("examples/pktte_joint.ferx")).expect("parse");
+    // The parser refuses `clock = reset` with an ODE hazard; a hand-built model reaches here.
+    let mut ode_rtte_reset = parse_model_string(
+        &read("examples/pktte_joint.ferx")
+            .replace("  cmt    = 3\n", "  cmt    = 3\n  type = rtte\n"),
+    )
+    .expect("parse");
+    for ep in ode_rtte_reset.endpoints.values_mut() {
+        if let crate::types::EndpointLikelihood::Tte { recurrence, .. } = ep {
+            *recurrence =
+                crate::types::TteRecurrence::Repeated { clock: crate::types::RtteClock::Reset };
+        }
+    }
 
     let sim = |m: &CompiledModel, pop: Population, h: Option<f64>| {
         simulate_with_options(m, &pop, &m.default_params, 1, &opts(h))
@@ -369,6 +381,15 @@ fn tte_simulation_refusals_carry_their_codes() {
             "ODE-accumulated TTE simulation does not support left truncation \
              (entry_time=2 for subject '4'); conditional sampling past entry is a \
              deferred follow-up",
+        ),
+        row(
+            "ODE-accumulated RTTE under clock = reset",
+            sim(&ode_rtte_reset, one(tte_subject(vec![event(3, 0.0)])), Some(20.0)),
+            "E_TTE_NOT_SIMULATABLE",
+            Some("event_model"),
+            "CMT=3: simulating repeated events under `clock = reset` with an \
+             ODE-accumulated `hazard = ...` is not supported (#3507). Use `clock = forward`, \
+             or an analytic `family` hazard for gap-time events.",
         ),
         row(
             "horizon below an entry time",

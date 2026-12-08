@@ -177,6 +177,57 @@ fn until_chz_threshold_parity_with_dense_solve() {
     assert_relative_eq!(states[0][1], threshold, epsilon = 1e-4);
 }
 
+/// #3224: the walk carried past each crossing finds every level `20, 40, …` the accumulator
+/// reaches, on one solve across three doses, each where a fresh search from `t = 0` for that
+/// level finds it. The levels fall inside dose segments and on both sides of the later doses, so
+/// a walk that lost the state at a crossing, or the segment it was in, would land elsewhere.
+#[cfg(feature = "survival")]
+#[test]
+fn walk_chz_thresholds_finds_every_level_across_doses() {
+    let ode = one_cpt_chz_ode_spec();
+    let doses = [0.0, 12.0, 24.0].map(|t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)).to_vec();
+    let subject = make_subject(doses, vec![]);
+    let pk = pk_one(10.0, 100.0);
+    let reads = || {
+        (
+            DispositionReads::Shared(&pk.values),
+            InitReads::Disposition,
+            DoseReads::Shared(&pk.values),
+        )
+    };
+    let (horizon, step) = (36.0, 20.0);
+    let mut crossings = Vec::new();
+    let (d, i, r) = reads();
+    ode_walk_chz_thresholds(&ode, d, i, r, &subject, 1, step, horizon, &mut |t| {
+        crossings.push(t);
+        Some(step * (crossings.len() + 1) as f64)
+    })
+    .expect("the walk reaches the horizon");
+    let segments = [12.0, 24.0, horizon].map(|end| crossings.iter().filter(|&&t| t < end).count());
+    assert!(
+        segments[0] > 0 && segments[1] > segments[0] && segments[2] > segments[1],
+        "{crossings:?}"
+    );
+    let h_end = ode_dense_solve_states(&ode, &pk.values, &[], &[], &subject, &[horizon])[0][1];
+    assert_eq!(crossings.len(), (h_end / step).floor() as usize, "H({horizon}) = {h_end}");
+    let mut worst = 0.0_f64;
+    for (k, &t) in crossings.iter().enumerate() {
+        let (d, i, r) = reads();
+        let level = step * (k + 1) as f64;
+        let fresh = match ode_solve_until_chz_threshold(&ode, d, i, r, &subject, 1, level, horizon)
+        {
+            ThresholdOutcome::Crossed(t) => t,
+            other => panic!("level {level}: {other:?}"),
+        };
+        assert!(t.is_finite() && fresh.is_finite(), "{t} vs {fresh}");
+        worst = worst.max((t - fresh).abs());
+    }
+    eprintln!("{} crossings {crossings:?}, worst |Δt| {worst:.2e}", crossings.len());
+    // Measured (macOS arm64; no fit, so no libm-sensitive optimum): 3.66e-7, the two searches'
+    // bisection tolerance. About 5×.
+    assert!(worst < 2e-6, "worst |Δt| {worst:.2e}");
+}
+
 /// #570 driver-level share: `ode_predictions_and_chz` returns the Gaussian
 /// predictions **bit-identical** to `ode_predictions` (the obs `saveat` / step
 /// sequence is untouched) and the **full** ODE state at every event time equal to

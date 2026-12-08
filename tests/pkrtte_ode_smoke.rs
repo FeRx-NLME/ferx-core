@@ -4,8 +4,8 @@
 //! the analytic side scores the closed form. Equal objectives at the start (`maxiter = 0`) pin
 //! the value; equal optima pin the gradient, which runs through the same scorer over dual
 //! numbers. Exponential is a constant hazard; Weibull (shape 1.5) varies in time through `TIME`.
-//! Left truncation is twinned too. `clock = reset` with an ODE hazard is still refused, and
-//! `simulate()` refuses the model.
+//! Left truncation is twinned too, and so is `simulate()`'s recurrent stream (#3224).
+//! `clock = reset` with an ODE hazard is still refused (#3507).
 //!
 //! Tier 2 (the converged pairs: Tier 3).
 
@@ -125,17 +125,89 @@ mod pkrtte_ode {
     const BOUND_EXP: f64 = 2e-7;
     const BOUND_WEIBULL: f64 = 1e-5;
 
-    /// Until #3152 the parser kept this model away from `simulate()`, whose stream draws
-    /// analytic hazards only; it panicked on one ("unreachable"). It is refused instead.
+    /// The simulated event rows of `src` on the first 20 subjects, `n_sim` replicates to a horizon
+    /// of 20, under one seed.
+    fn simulate(src: &str, data: &str, ode_reltol: Option<f64>) -> Vec<(String, f64, bool)> {
+        let mut m = parse_model_string(src).unwrap_or_else(|e| panic!("parses: {e}\n{src}"));
+        if let (Some(ode), Some(rtol)) = (m.ode_spec.as_mut(), ode_reltol) {
+            ode.solver_opts.reltol = rtol;
+            ode.solver_opts.abstol = rtol * 1e-2;
+        }
+        let path = format!("{}/data/{data}", env!("CARGO_MANIFEST_DIR"));
+        let (mut pop, _) = read_population_for(&m, &None, &path, None, None, None, &[]).unwrap();
+        pop.subjects.truncate(20);
+        let o = ferx_core::SimulateOptions {
+            horizon: Some(20.0),
+            seed: Some(3224),
+            ..Default::default()
+        };
+        let rows = ferx_core::simulate_with_options(&m, &pop, &m.default_params, 3, &o).unwrap();
+        rows.into_iter()
+            .filter_map(|r| match r.outcome {
+                ferx_core::types::SimOutcome::Event { time, observed } => {
+                    Some((r.id, time, observed))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #3224: `simulate()` draws a clock-forward RTTE stream on an ODE hazard by walking the
+    /// threshold search through each event. On the Weibull twin (a hazard that varies in `TIME`
+    /// and reads no PK) it draws the analytic stream's events, draw for draw: the same rows, the
+    /// same flags, the same times to the ODE solve's tolerance. A walk that restarted `H` at an
+    /// event, or that skipped an event's uniform, would put the rows out of step.
     #[test]
-    fn simulating_it_is_refused_not_a_panic() {
-        let p = "[parameters]\n  theta TVH(0.1, 0.001, 10.0)\n";
+    fn simulating_it_draws_the_analytic_stream() {
+        let [params, indiv, family, hazard] = WEIBULL;
+        let data = "rtte_weibull_reset.csv";
+        let a = simulate(&model(params, indiv, family, hazard, false), data, None);
+        let o = simulate(&model(params, indiv, family, hazard, true), data, Some(1e-10));
+        let events = a.iter().filter(|r| r.2).count();
+        assert!(events > 100, "{events} events: the streams recur");
+        assert_eq!(a.len(), o.len(), "the same number of rows");
+        let mut worst = 0.0_f64;
+        for (x, y) in a.iter().zip(&o) {
+            assert_eq!((&x.0, x.2), (&y.0, y.2), "row {x:?} vs {y:?}");
+            assert!(x.1.is_finite() && y.1.is_finite(), "{x:?} vs {y:?}");
+            worst = worst.max((x.1 - y.1).abs());
+        }
+        eprintln!("{events} events over {} rows, worst |Δt| {worst:.2e}", a.len());
+        assert!(worst < BOUND_SIM_T, "worst |Δt| {worst:.2e}");
+    }
+
+    // Measured (macOS arm64; no fit, so no libm-sensitive optimum): worst |Δt| 9.14e-7 at
+    // `ode_reltol` 1e-10, over 540 events. About 11×.
+    const BOUND_SIM_T: f64 = 1e-5;
+
+    /// #762 on the ODE stream: a hazard expecting ~1e8 events before the horizon is skipped by
+    /// the pre-flight read of `H(horizon)`, so each subject keeps one censor row and one warning
+    /// instead of walking a million crossings.
+    #[test]
+    fn a_degenerate_ode_hazard_is_skipped() {
+        let p = "[parameters]\n  theta TVH(5.0e6, 0.001, 1.0e8)\n";
         let m = parse_model_string(&model(p, "  H = TVH\n", "", "H", true)).unwrap();
         let path = format!("{}/data/rtte_exponential.csv", env!("CARGO_MANIFEST_DIR"));
-        let (pop, _) = read_population_for(&m, &None, &path, None, None, None, &[]).unwrap();
+        let (mut pop, _) = read_population_for(&m, &None, &path, None, None, None, &[]).unwrap();
+        pop.subjects.truncate(2);
         let o = ferx_core::SimulateOptions { horizon: Some(20.0), ..Default::default() };
-        let err = ferx_core::simulate_with_options(&m, &pop, &m.default_params, 1, &o).unwrap_err();
-        assert_eq!(err.code(), Some("E_TTE_NOT_SIMULATABLE"), "{err}");
+        let out =
+            ferx_core::api::simulate_with_options_diag(&m, &pop, &m.default_params, 1, &o).unwrap();
+        let rows: Vec<_> = out.results.iter().map(|r| (r.time, &r.outcome)).collect();
+        assert_eq!(out.results.len(), 2, "{rows:?}");
+        assert!(out.results.iter().all(|r| matches!(
+            r.outcome,
+            ferx_core::types::SimOutcome::Event { time: 20.0, observed: false }
+        )));
+        assert_eq!(out.warnings.len(), 2, "{:#?}", out.warnings);
+        assert!(
+            out.warnings
+                .iter()
+                .all(|w| w.starts_with("W_RTTE_DEGENERATE")
+                    && w.contains("~1.000e8 events expected")),
+            "{:#?}",
+            out.warnings
+        );
     }
 
     #[test]

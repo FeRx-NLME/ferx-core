@@ -10224,6 +10224,45 @@ pub(crate) fn ode_solve_until_chz_threshold(
     ode: &OdeSpec, disposition: DispositionReads<'_>, init_reads: InitReads<'_>,
     dose_reads: DoseReads<'_>, subject: &Subject, chz_state: usize, threshold: f64, horizon: f64,
 ) -> ThresholdOutcome {
+    let mut crossed = None;
+    let walked = ode_walk_chz_thresholds(
+        ode,
+        disposition,
+        init_reads,
+        dose_reads,
+        subject,
+        chz_state,
+        threshold,
+        horizon,
+        &mut |t| {
+            crossed = Some(t);
+            None
+        },
+    );
+    match (walked, crossed) {
+        (Err(why), _) => ThresholdOutcome::SolveFailed(why),
+        (Ok(()), Some(t)) => ThresholdOutcome::Crossed(t),
+        (Ok(()), None) => ThresholdOutcome::CensoredAtHorizon,
+    }
+}
+
+/// The segmented walk behind [`ode_solve_until_chz_threshold`], carried past a crossing: at each
+/// time `t` the accumulator reaches the current absolute `threshold`, `on_cross(t)` returns the
+/// next absolute threshold to search for, or `None` to stop there. The walk then re-integrates
+/// the segment from its entry (or the previous crossing) to `t`, since the search leaves the
+/// state unspecified at a crossing, and goes on from that state. This draws a clock-forward
+/// repeated-event stream on one solve (#3224): with thresholds `E₁, E₁ + E₂, …`, `Eₖ ~ Exp(1)`,
+/// the crossings are the events of the process with cumulative intensity `H`.
+///
+/// `Ok(())` when the walk reached `horizon` or `on_cross` stopped it; `Err` with the solver's
+/// reason when a segment failed, after any crossings already reported.
+#[cfg(feature = "survival")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ode_walk_chz_thresholds(
+    ode: &OdeSpec, disposition: DispositionReads<'_>, init_reads: InitReads<'_>,
+    dose_reads: DoseReads<'_>, subject: &Subject, chz_state: usize, mut threshold: f64,
+    horizon: f64, on_cross: &mut dyn FnMut(f64) -> Option<f64>,
+) -> Result<(), String> {
     use crate::ode::solver::{solve_ode_until_threshold_labelled, ThresholdCrossing};
 
     let n = ode.n_states;
@@ -10268,7 +10307,7 @@ pub(crate) fn ode_solve_until_chz_threshold(
     // never apply it, and return a finite crossing time — the silent-wrong-number
     // outcome, on the one engine whose typed failure was supposed to make it loud.
     if abandon_non_finite_timeline(break_times.iter().copied(), None) {
-        return ThresholdOutcome::SolveFailed("non-finite break time".to_string());
+        return Err("non-finite break time".to_string());
     }
     break_times.retain(|&t| t <= horizon + 1e-15);
 
@@ -10328,24 +10367,46 @@ pub(crate) fn ode_solve_until_chz_threshold(
 
         // The absolute CHZ threshold is held across segments — `u[chz_state]`
         // accumulates continuously, so a crossing in any segment is the event.
-        match solve_ode_until_threshold_labelled(
-            &wrapped_rhs,
-            &mut u,
-            (t_start, t_end),
-            &ext_params,
-            &opts,
-            chz_state,
-            threshold,
-            Some(&labels),
-        ) {
-            ThresholdCrossing::Crossed(t) => return ThresholdOutcome::Crossed(t),
-            // `u` advanced (in the cumulative frame, if any): carry it into the next segment.
-            ThresholdCrossing::ReachedEnd => force.to_physical(t_end, &mut u),
-            ThresholdCrossing::Failed(why) => return ThresholdOutcome::SolveFailed(why),
+        let search = |u: &mut [f64], from: f64, to: f64, threshold: f64| {
+            solve_ode_until_threshold_labelled(
+                &wrapped_rhs,
+                u,
+                (from, to),
+                &ext_params,
+                &opts,
+                chz_state,
+                threshold,
+                Some(&labels),
+            )
+        };
+        let mut from = t_start;
+        let mut u_from = u.clone();
+        loop {
+            match search(&mut u, from, t_end, threshold) {
+                ThresholdCrossing::Crossed(t) => {
+                    threshold = match on_cross(t) {
+                        Some(next) => next,
+                        None => return Ok(()),
+                    };
+                    // `u` is unspecified at a crossing: integrate `from → t` again, with no
+                    // threshold to stop at, for the state the next search starts from.
+                    u.copy_from_slice(&u_from);
+                    if let ThresholdCrossing::Failed(why) = search(&mut u, from, t, f64::INFINITY) {
+                        return Err(why);
+                    }
+                    (from, u_from) = (t, u.clone());
+                }
+                // `u` advanced (in the cumulative frame, if any): carry it into the next segment.
+                ThresholdCrossing::ReachedEnd => {
+                    force.to_physical(t_end, &mut u);
+                    break;
+                }
+                ThresholdCrossing::Failed(why) => return Err(why),
+            }
         }
     }
 
-    ThresholdOutcome::CensoredAtHorizon
+    Ok(())
 }
 
 #[cfg(test)]

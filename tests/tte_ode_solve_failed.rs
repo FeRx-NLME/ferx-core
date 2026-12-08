@@ -281,3 +281,41 @@ fn competing_risks_failure_censors_every_cause() {
     assert_eq!(a2.len(), 3 * n_sim);
     assert_eq!(a2, b2, "subject 2's rows must not depend on subject 1's solve failing");
 }
+
+/// T5 (#3224): a repeated-event stream whose solve fails part-way. With `H0 = 1` subject 1
+/// draws events before its state diverges at t = 2; the failure drops them, censors the
+/// subject at the horizon (the one row a stream with no event has) and warns once per
+/// replicate. The healthy run (K = 0.01) is the premise: there, subject 1 does have events
+/// before t = 2, so the dropped rows are real.
+///
+/// Mutations that redden it: keep the rows drawn before the failure (row-count assert); drop
+/// the censor row (row-count assert); drop the warning (warning-count assert).
+#[test]
+fn rtte_failure_drops_the_stream_and_censors_at_the_horizon() {
+    let n_sim = 3;
+    let src = MODEL
+        .replace("TVH0(0.001, FIX)", "TVH0(1.0, FIX)")
+        .replace("  cmt    = 2\n", "  cmt    = 2\n  type   = rtte\n");
+    let a = simulate(&src, &data(0.5), n_sim);
+    let b = simulate(&src, &data(0.01), n_sim);
+    let tte = |out, id| -> Vec<(f64, bool)> {
+        rows_of(out, id).into_iter().filter(|r| r.cmt == 2).filter_map(event).collect()
+    };
+    assert!(solve_failed(&b).is_empty(), "{:#?}", b.warnings);
+    assert!(tte(&b, "1").iter().any(|&(t, obs)| obs && t < 2.0), "premise: {:?}", tte(&b, "1"));
+
+    assert_eq!(solve_failed(&a).len(), n_sim, "{:#?}", a.warnings);
+    assert!(
+        solve_failed(&a).iter().all(|w| w.contains("subject '1' (CMT=2)")),
+        "{:#?}",
+        a.warnings
+    );
+    let s1 = tte(&a, "1");
+    assert_eq!(s1.len(), n_sim, "one censor row per replicate: {s1:?}");
+    for (t, observed) in s1 {
+        assert!(!observed && t.to_bits() == HORIZON.to_bits(), "censored at the horizon: {t}");
+    }
+    let s2 = tte(&a, "2");
+    assert!(s2.iter().filter(|r| r.1).count() > n_sim, "subject 2 recurs: {s2:?}");
+    assert_eq!(s2.iter().filter(|r| !r.1).count(), n_sim, "one censor row per replicate");
+}

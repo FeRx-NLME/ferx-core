@@ -681,7 +681,8 @@ inter-event gaps). For a time-homogeneous hazard the two coincide. See
 A drug-driven [ODE-accumulated hazard](#joint-pk-tte) (`hazard = H0 * exp(BETA * (central / V))`,
 joint PK-RTTE) fits under `clock = forward`: each gap scores `H(tₖ) − H(tₖ₋₁)` off the one
 integrated cumulative hazard ([#3152](https://github.com/FeRx-NLME/ferx-core/issues/3152)).
-Under `clock = reset` it is rejected. So is an EVID=3/4 reset inside a subject's risk window
+Under `clock = reset` it is rejected: the hazard has no gap-time clock to restart, so it would
+score what `clock = forward` scores ([#3507](https://github.com/FeRx-NLME/ferx-core/issues/3507)). So is an EVID=3/4 reset inside a subject's risk window
 (after TIME 0, from its entry to its last record): the reset zeroes the cumulative hazard, so
 the gaps across it cannot be scored (`E_RTTE_RECORDS`).
 
@@ -748,8 +749,8 @@ in `tests/reference/rtte_exponential/expected.md`.
 ### Simulating repeated events
 
 `simulate()` draws a **recurrent event stream** per subject up to the administrative
-`[simulation] horizon` (analytic hazard families; a drug-driven ODE hazard, which fits under
-`clock = forward`, is refused with `E_TTE_NOT_SIMULATABLE`). Under `clock = forward` each
+`[simulation] horizon` (analytic hazard families under both clocks, a drug-driven ODE hazard
+under `clock = forward`). Under `clock = forward` each
 next event is drawn *conditional on survival past the previous one* — the closed-form
 inverse of `H(t) − H(t_{k−1}) = −log u`
 — so a time-varying hazard keeps accumulating across the window; under `clock = reset`
@@ -759,6 +760,16 @@ round-trips straight back through the data reader. A finite horizon is required 
 stream has no implicit end); left truncation, multiple RTTE causes, an RTTE cause mixed
 with a competing single-event cause, and EVID=3/4 resets are rejected with a clear error
 rather than silently mis-sampled.
+
+A drug-driven hazard draws the same stream by the threshold search of a
+[single drug-driven event](#simulating-drug-driven-event-times), carried through each event on
+one solve: the *k*-th event is the first time `H` reaches `E₁ + … + Eₖ`, `Eᵢ = −log uᵢ`, and
+the PK state goes on through it ([#3224](https://github.com/FeRx-NLME/ferx-core/issues/3224)).
+It uses one uniform per event plus the one that misses the horizon, as the analytic stream
+does, so on a hazard that does not read the PK the two draw the same events, draw for draw
+(the Weibull twin in `tests/pkrtte_ode_smoke.rs` agrees to 9e-7 in time). Left truncation and
+EVID=3/4 resets are refused as for a single drug-driven event, and a failed solve censors the
+subject at the horizon, dropping the events drawn before it, with `W_TTE_SOLVE_FAILED`.
 
 Unlike fitting, `simulate()` **regenerates** each subject's stream from `t = 0` out of the
 model and drawn frailty — it never reads the input event rows. The fit-boundary
