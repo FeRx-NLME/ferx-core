@@ -10707,6 +10707,134 @@ DV ~ additive(EPS)
         );
     }
 
+    /// #3496: at fixed (θ, Ω, σ) both E-step kernels sample the exact conditional
+    /// `p(η | y) ∝ exp(−individual_nll(η))`. The oracle is 1-D quadrature of that same
+    /// density, so it checks the kernels (proposal symmetry, the acceptance ratio, the
+    /// cached baseline), not the likelihood. Candidate 1 of #3496 was an E-step bias at the
+    /// SAEM fixed point; this is the experiment that ruled it out, kept as the guard.
+    #[test]
+    fn mh_kernels_sample_the_exact_conditional_moments() {
+        use crate::stats::likelihood::individual_nll;
+        use crate::types::test_helpers::parsed_analytical_model;
+        use crate::types::DoseEvent;
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        let model = parsed_analytical_model(GradientMethod::Auto);
+        let p = &model.default_params;
+        let (theta, omega) = (&p.theta, &p.omega);
+        // One late sample with a residual SD of 1 (the helper's 0.1 leaves a near-point
+        // conditional): CL moves the concentration at t = 12 by about its own size, so the
+        // conditional is narrower than the prior but far from a point.
+        let sigma = &vec![1.0];
+        let subj = Subject {
+            id: "1".into(),
+            doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+            obs_times: vec![12.0],
+            observations: vec![2.0],
+            obs_cmts: vec![1],
+            cens: vec![0],
+            ..Default::default()
+        };
+        let nll = |e: f64| individual_nll(&model, &subj, theta, &[e], omega, sigma);
+
+        // Quadrature: the conditional's first two moments on a fine grid over ±8 prior SD.
+        let sd = omega.matrix[(0, 0)].sqrt();
+        let grid: Vec<f64> = (0..=16_000).map(|j| -8.0 * sd + j as f64 * sd / 1000.0).collect();
+        let f: Vec<f64> = grid.iter().map(|&e| nll(e)).collect();
+        assert!(f.iter().all(|v| v.is_finite()), "nll is finite on the grid");
+        let f_min = f.iter().copied().fold(f64::INFINITY, f64::min); // nan-ok: asserted finite
+        let w: Vec<f64> = f.iter().map(|v| (f_min - v).exp()).collect();
+        let z: f64 = w.iter().sum();
+        let m1: f64 = grid.iter().zip(&w).map(|(e, w)| e * w).sum::<f64>() / z;
+        let m2: f64 = grid.iter().zip(&w).map(|(e, w)| e * e * w).sum::<f64>() / z;
+        let post_sd = (m2 - m1 * m1).sqrt();
+        assert!(
+            (0.2 * sd..0.8 * sd).contains(&post_sd),
+            "the data must inform η, but only partly: posterior sd {post_sd} vs prior {sd}"
+        );
+
+        // The two kernels SAEM runs, each from the prior mean, as long chains.
+        let n_draws = 200_000;
+        let mut moments = Vec::new();
+        for componentwise in [false, true] {
+            let mut rng = StdRng::seed_from_u64(3496 + componentwise as u64);
+            let mut scratch = MhScratch::default();
+            scratch.begin_subject(&model, &subj, theta, 1);
+            let mut eta = vec![0.0];
+            let mut cur = nll(0.0);
+            let (mut s1, mut s2) = (0.0, 0.0);
+            for _ in 0..n_draws {
+                cur = if componentwise {
+                    let scales = [post_sd / sd * 2.4];
+                    mh_steps_componentwise(
+                        &mut eta,
+                        cur,
+                        &subj,
+                        &model,
+                        theta,
+                        omega,
+                        sigma,
+                        &scales,
+                        &[sd],
+                        &mut rng,
+                        1,
+                        &mut scratch,
+                        None,
+                        None,
+                    )
+                    .2
+                } else {
+                    mh_steps(
+                        &mut eta,
+                        cur,
+                        &subj,
+                        &model,
+                        theta,
+                        omega,
+                        sigma,
+                        post_sd / sd * 2.4,
+                        None,
+                        &mut rng,
+                        1,
+                        &mut scratch,
+                        None,
+                        None,
+                    )
+                    .1
+                };
+                s1 += eta[0];
+                s2 += eta[0] * eta[0];
+            }
+            moments.push((s1 / n_draws as f64, s2 / n_draws as f64));
+        }
+        // Monte Carlo bounds, ~3× the worst realised error (macOS arm64, 200 000 draws):
+        // E[η] 4.6e-3 prior SD, E[η²] 1.2%, Var[η] 1.3%. Tempering the block kernel's
+        // log-ratio by 0.9 (a 10% wider target) moves Var[η] by 14%, the same in the componentwise sweep by 12%.
+        const TOL_MEAN: f64 = 0.015;
+        const TOL_REL: f64 = 0.04;
+        for (kernel, (c1, c2)) in ["block", "componentwise"].iter().zip(&moments) {
+            eprintln!(
+                "[#3496 {kernel}] E[η] chain {c1:.5} quad {m1:.5} | E[η²] chain {c2:.5} quad \
+                 {m2:.5} | posterior sd {post_sd:.4}"
+            );
+            let var = c2 - c1 * c1;
+            eprintln!(
+                "[#3496 {kernel}] errors: E[η] {:.2e} prior SD | E[η²] {:.2e} rel | var {:.2e} rel",
+                (c1 - m1).abs() / sd,
+                (c2 / m2 - 1.0).abs(),
+                (var / (post_sd * post_sd) - 1.0).abs()
+            );
+            assert!((c1 - m1).abs() < TOL_MEAN * sd, "{kernel}: E[η] {c1} vs exact {m1}");
+            assert!((c2 / m2 - 1.0).abs() < TOL_REL, "{kernel}: E[η²] {c2} vs exact {m2}");
+            assert!(
+                (var / (post_sd * post_sd) - 1.0).abs() < TOL_REL,
+                "{kernel}: Var[η] {var} vs exact {}",
+                post_sd * post_sd
+            );
+        }
+    }
+
     /// Bug 3 / closed-form M-step: a synthetic SAEM run with mu_referencing=true
     /// and mean(eta) ≠ 0 must move log_theta in the right direction *without*
     /// pinning at the bound. We exercise the closed-form formula directly:
