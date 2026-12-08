@@ -4124,6 +4124,7 @@ mod tests {
                     model,
                     s,
                     &template.theta,
+                    &[],
                     eta_hat.as_slice(),
                 )
                 .unwrap()
@@ -6302,6 +6303,7 @@ mod tests {
                 &model,
                 &pop.subjects[0],
                 &template.theta,
+                &[],
                 eta_hat.as_slice(),
             )
             .unwrap();
@@ -6422,6 +6424,7 @@ mod tests {
                     &model,
                     &pop.subjects[0],
                     &template.theta,
+                    &[],
                     eta_hat.as_slice(),
                 )
                 .unwrap();

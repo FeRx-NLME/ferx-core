@@ -4367,6 +4367,17 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                 .with_block("fit_options"),
             );
         }
+        // The filter reads one parameter set per subject (#1285): an occasion's κ would reach
+        // no prediction it scores.
+        if model.n_kappa > 0 {
+            diags.push(Diagnostic::error(
+                "E_SDE_INCOMPATIBLE",
+                "inter-occasion variability (`[iov]` / occasion κ) is not supported with a \
+                 [diffusion] block: the extended Kalman filter reads one parameter set per \
+                 subject, so κ would move no prediction it scores. Remove the IOV terms or \
+                 the [diffusion] block.",
+            ));
+        }
         // `gradient_method = ad` is rejected unconditionally below (E_AD_RETIRED),
         // so it needs no SDE-specific case here.
     }
@@ -7285,8 +7296,9 @@ pub(crate) fn check_model_data_warnings_rule(
                 format!(
                     "{} subject(s) have EVID=3/4 reset rows with a [diffusion] (SDE) \
                      model. System resets are not yet honoured on the EKF/SDE path — \
-                     the resets are ignored and compartment amounts carry through. \
-                     Use an ODE or analytical model if resets are required.",
+                     the resets are ignored and compartment amounts carry through, in the \
+                     filter's predictions the fit scores (IPRED). Use an ODE or analytical \
+                     model if resets are required.",
                     n_reset_sde
                 ),
             ));
@@ -7302,10 +7314,38 @@ pub(crate) fn check_model_data_warnings_rule(
             "W_SDE_LAGTIME",
             "This model declares an absorption lag time (`lagtime` / `ALAGn`) with a \
              [diffusion] (SDE) model. Lag times are not yet honoured on the EKF/SDE \
-             path — every dose is applied at its record time and the lag is ignored. \
-             Use an ODE or analytical model if the lag matters."
+             path — every dose is applied at its record time and the lag is ignored, in \
+             the filter's predictions the fit scores (IPRED). Use an ODE or analytical \
+             model if the lag matters."
                 .to_string(),
         ));
+    }
+
+    // The filter evaluates the individual parameters once per subject, at its baseline
+    // covariates (#1285): a referenced covariate that varies within a subject is read at its
+    // first value in the predictions the fit scores.
+    if model.is_sde() {
+        let n_tv = population
+            .subjects
+            .iter()
+            .filter(|s| {
+                s.time_varying_covariate_names()
+                    .iter()
+                    .any(|c| model.referenced_covariates.contains(c))
+            })
+            .count();
+        if n_tv > 0 {
+            diags.push(Diagnostic::warning(
+                "W_SDE_TV_COVARIATE",
+                format!(
+                    "{n_tv} subject(s) have a time-varying covariate the model reads, with a \
+                     [diffusion] (SDE) model. The EKF evaluates the individual parameters once \
+                     per subject at the baseline covariates, so the filter's predictions the \
+                     fit scores (IPRED) read each covariate at its first value. Use an ODE or \
+                     analytical model if the change matters."
+                ),
+            ));
+        }
     }
 
     // Analytic absorption flip-flop diagnostic (#634 review finding 3; IG #790). The

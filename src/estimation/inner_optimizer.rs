@@ -203,7 +203,13 @@ pub(crate) fn iov_inner_subject_route(
     }
     let k_occasions = crate::stats::stacked_layout::group_count(subject);
     let stacked = vec![0.0; stacked_width(model.n_eta, model.n_kappa, k_occasions)];
-    crate::sens::ode_provider::adjoint::exact_obs_grads(model, subject, theta, &stacked)
+    crate::sens::ode_provider::adjoint::exact_obs_grads(
+        model,
+        subject,
+        theta,
+        &model.default_params.sigma.values,
+        &stacked,
+    )
 }
 
 /// Whether an IOV subject's residuals are correlated across rows by a `correlation … by`
@@ -425,7 +431,9 @@ fn subject_inner_runs_fd(
     if subject.obs_times.is_empty() && subject.obs_records.is_empty() {
         return false;
     }
-    crate::sens::ode_provider::adjoint::exact_obs_grads(model, subject, theta, eta).is_none()
+    // A scope probe: an SDE recording reads σ, whose value does not change what records.
+    let sigma = &model.default_params.sigma.values;
+    crate::sens::ode_provider::adjoint::exact_obs_grads(model, subject, theta, sigma, eta).is_none()
 }
 
 fn iov_fd_fallback_warning(
@@ -856,7 +864,7 @@ pub(crate) fn analytic_terminal_work(
     // `∂f/∂η` and the exact Hessian from one tape-free recording each.
     use crate::sens::ode_provider::adjoint::{exact_eta_jacobian, exact_inner_hessian};
     let (mut jac, h) = (
-        exact_eta_jacobian(model, subject, &params.theta, eta)?,
+        exact_eta_jacobian(model, subject, &params.theta, &params.sigma.values, eta)?,
         exact_inner_hessian(model, subject, params, eta)?,
     );
     if jac.nrows() != subject.obs_times.len() {
@@ -3900,6 +3908,7 @@ fn ebe_h_matrix(
                 model,
                 subject,
                 &params.theta,
+                &params.sigma.values,
                 eta,
             )
             .filter(|rows| rows.len() == subject.obs_times.len())
@@ -3926,6 +3935,7 @@ fn ebe_h_matrix(
                     model,
                     subject,
                     &params.theta,
+                    &params.sigma.values,
                     eta,
                 )
             })
@@ -3938,8 +3948,11 @@ fn ebe_h_matrix(
             None => {
                 // FD Jacobian fallback for models no exact provider covers.
                 let t0 = GRADIENT_TIMINGS.start();
-                let j =
-                    compute_jacobian_fd(model, subject, &params.theta, eta, pk_scratch, schedule);
+                let j = if model.is_sde() {
+                    sde_jacobian_fd(model, subject, params, eta)
+                } else {
+                    compute_jacobian_fd(model, subject, &params.theta, eta, pk_scratch, schedule)
+                };
                 GRADIENT_TIMINGS.record_jac_fd(t0);
                 j
             }
@@ -4879,6 +4892,7 @@ fn iov_ebe_h_matrix(
                 model,
                 subject,
                 &params.theta,
+                &params.sigma.values,
                 &stacked_hat,
             )
         })
@@ -8395,6 +8409,51 @@ pub(crate) fn fd_h_subjects_redone(
         .count()
 }
 
+/// Central differences of `predict` over η (`n_obs × n_eta`), at the step
+/// [`with_fd_jacobian_integration`] chooses.
+fn fd_jacobian_of(
+    model: &CompiledModel, subject: &Subject, eta: &[f64],
+    predict: &mut dyn FnMut(&[f64]) -> Vec<f64>,
+) -> DMatrix<f64> {
+    let (n_obs, n_eta) = (subject.obs_times.len(), eta.len());
+    with_fd_jacobian_integration(model, n_obs, n_eta, |eps| {
+        let mut h = DMatrix::zeros(n_obs, n_eta);
+        let mut eta_pert = eta.to_vec();
+        for j in 0..n_eta {
+            let h_step = eps * (1.0 + eta[j].abs());
+            eta_pert[j] = eta[j] + h_step;
+            let preds_plus = predict(&eta_pert);
+            eta_pert[j] = eta[j] - h_step;
+            let preds_minus = predict(&eta_pert);
+            for i in 0..n_obs {
+                h[(i, j)] = (preds_plus[i] - preds_minus[i]) / (2.0 * h_step);
+            }
+            eta_pert[j] = eta[j];
+        }
+        h
+    })
+}
+
+/// [`compute_jacobian_fd`] of an SDE model: its predictions are the filter's
+/// (`ekf_rows`, #1285), which read σ and the observations.
+fn sde_jacobian_fd(
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta: &[f64],
+) -> DMatrix<f64> {
+    let ruv_mult = model.ruv_obs_mult(subject, &params.theta);
+    fd_jacobian_of(model, subject, eta, &mut |e| {
+        crate::stats::likelihood::ekf_rows(
+            model,
+            subject,
+            &params.theta,
+            e,
+            &params.sigma.values,
+            &params.residual_correlations,
+            ruv_mult.as_deref(),
+        )
+        .0
+    })
+}
+
 /// Compute Jacobian H = d(predictions)/d(eta) via finite differences.
 /// H is n_obs x n_eta.
 ///
@@ -8406,33 +8465,10 @@ fn compute_jacobian_fd(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
     scratch: &mut pk::EventPkParams, schedule: Option<&pk::event_driven::EventSchedule>,
 ) -> DMatrix<f64> {
-    let n_obs = subject.obs_times.len();
-    let n_eta = eta.len();
-
-    let mut h = with_fd_jacobian_integration(model, n_obs, n_eta, |eps| {
-        let mut h = DMatrix::zeros(n_obs, n_eta);
-        let mut eta_pert = eta.to_vec();
-
-        for j in 0..n_eta {
-            let h_step = eps * (1.0 + eta[j].abs());
-
-            eta_pert[j] = eta[j] + h_step;
-            let preds_plus = pk::compute_predictions_with_tv_into_with_schedule(
-                model, subject, theta, &eta_pert, scratch, schedule,
-            );
-
-            eta_pert[j] = eta[j] - h_step;
-            let preds_minus = pk::compute_predictions_with_tv_into_with_schedule(
-                model, subject, theta, &eta_pert, scratch, schedule,
-            );
-
-            for i in 0..n_obs {
-                h[(i, j)] = (preds_plus[i] - preds_minus[i]) / (2.0 * h_step);
-            }
-
-            eta_pert[j] = eta[j];
-        }
-        h
+    let mut h = fd_jacobian_of(model, subject, eta, &mut |e| {
+        pk::compute_predictions_with_tv_into_with_schedule(
+            model, subject, theta, e, scratch, schedule,
+        )
     });
 
     // Overwrite FREM pseudo-observation rows with exact analytical Jacobian.
@@ -8440,7 +8476,7 @@ fn compute_jacobian_fd(
     // ∂Y/∂η_j = 1 if j == m, 0 otherwise. The FD values for these rows
     // are noisy (esp. cross-terms that should be exactly 0) and corrupt
     // the posterior Hessian used by the IS proposal.
-    overwrite_frem_pseudo_obs_rows(&mut h, model, subject, n_eta);
+    overwrite_frem_pseudo_obs_rows(&mut h, model, subject, eta.len());
 
     h
 }

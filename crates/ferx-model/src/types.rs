@@ -5486,7 +5486,7 @@ pub struct CompiledModel {
     /// Index of the first diffusion theta in the theta vector, and the parallel
     /// mapping from diffusion-theta index to ODE state index.
     /// `None` when no `[diffusion]` block is present.
-    /// Used by `ekf_p_obs` to read current diffusion variances from `theta`
+    /// Used by `ekf_rows` to read current diffusion variances from `theta`
     /// without requiring mutation of `ode_spec` during estimation.
     pub diffusion_theta_start: Option<usize>,
     /// For each diffusion theta (offset from `diffusion_theta_start`),

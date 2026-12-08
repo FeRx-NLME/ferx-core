@@ -103,9 +103,9 @@ fn theta_effect(m: &CompiledModel, s: &Subject, eta: &[f64], k: usize) -> f64 {
 /// difference of the production predictor, asserting every η column is live.
 fn jacobian_gap(m: &CompiledModel, s: &Subject, eta: &[f64], label: &str) -> f64 {
     let theta = &m.default_params.theta;
-    let jac = exact_eta_jacobian(m, s, theta, eta)
+    let jac = exact_eta_jacobian(m, s, theta, &[], eta)
         .unwrap_or_else(|| panic!("{label}: the recorder declined the η-Jacobian"));
-    let fd = oracle_jacobian(m, s, theta, eta);
+    let fd = oracle_jacobian(m, s, theta, &m.default_params.sigma.values, eta);
     assert_eq!(jac.shape(), fd.shape(), "{label}: Jacobian shape");
     for k in 0..m.n_eta {
         let col = fd.column(k).iter().fold(0.0f64, |a, v| a.max(v.abs()));
@@ -353,7 +353,7 @@ fn ulp_below_rate_off_gaps(src: &str, mode: RateMode, label: &str) -> (f64, f64)
 
     // The window-length η at exactly 0, so the window is `TV = 0.1` and ends on the sliver.
     let eta = [0.05, 0.0];
-    let jac = exact_eta_jacobian(&m, &s, &theta, &eta)
+    let jac = exact_eta_jacobian(&m, &s, &theta, &[], &eta)
         .unwrap_or_else(|| panic!("{label}: the recorder must serve this subject"));
     let pred =
         |e: f64| crate::pk::compute_predictions_with_tv(&m, &s, &theta, &[eta[0], eta[1] + e]);
@@ -1137,8 +1137,8 @@ fn a_diverged_timeline_never_yields_a_finite_adjoint_gradient() {
                 "{label}: a diverged subject came back with a finite gradient {g:?}"
             );
         }
-        if let Some(j) = exact_eta_jacobian(m, s, &p.theta, &[0.0]) {
-            let vals: Vec<f64> = exact_obs_grads(m, s, &p.theta, &[0.0])
+        if let Some(j) = exact_eta_jacobian(m, s, &p.theta, &[], &[0.0]) {
+            let vals: Vec<f64> = exact_obs_grads(m, s, &p.theta, &[], &[0.0])
                 .map(|r| r.iter().map(|o| o.f).collect())
                 .unwrap_or_default();
             assert!(
@@ -1206,7 +1206,7 @@ fn iov_lag_subject(m: &CompiledModel, ss: bool, reset: bool) -> Subject {
 /// `predict_iov`, asserting every stacked column is live.
 fn iov_jacobian_gap(m: &CompiledModel, s: &Subject, stacked: &[f64], label: &str) -> f64 {
     let theta = &m.default_params.theta;
-    let jac = exact_eta_jacobian(m, s, theta, stacked).expect("stacked Jacobian");
+    let jac = exact_eta_jacobian(m, s, theta, &[], stacked).expect("stacked Jacobian");
     let n = m.n_eta;
     let pred = |st: &[f64]| {
         let kap: Vec<Vec<f64>> = st[n..].chunks(m.n_kappa).map(<[f64]>::to_vec).collect();
@@ -2096,7 +2096,7 @@ fn joint_pktte_serves_ss_gaussian_rows_and_the_ss_hazard() {
     };
     let ss = mk(true);
     let p = m.default_params.clone();
-    assert!(exact_eta_jacobian(&m, &ss, &p.theta, &[0.0]).is_some(), "SS is served");
+    assert!(exact_eta_jacobian(&m, &ss, &p.theta, &[], &[0.0]).is_some(), "SS is served");
     let mut ss_tte = ss.clone();
     ss_tte.obs_records = vec![crate::types::ObsRecord::Event {
         time: 10.0,
@@ -2144,7 +2144,7 @@ fn analytic_terminal_work_routes_as_documented() {
     let eta = probe_eta(m.n_eta);
     assert!(crate::estimation::gauss_hermite::analytic_score_supported(&m));
     let (jac, h) = analytic_terminal_work(&m, &s, &p, &eta).expect("served");
-    let direct = exact_eta_jacobian(&m, &s, &p.theta, &eta).unwrap();
+    let direct = exact_eta_jacobian(&m, &s, &p.theta, &[], &eta).unwrap();
     assert_eq!(jac.shape(), direct.shape());
     for (a, b) in jac.iter().zip(direct.iter()) {
         assert_eq!(a.to_bits(), b.to_bits(), "terminal Jacobian is not the recorder's");
@@ -2158,7 +2158,7 @@ fn analytic_terminal_work_routes_as_documented() {
     let si = iov_lag_subject(&iov, false, false);
     let pi = iov.default_params.clone();
     let st = [0.06, -0.04, 0.05, -0.03, 0.04];
-    assert!(exact_eta_jacobian(&iov, &si, &pi.theta, &st).is_some(), "recorder serves it");
+    assert!(exact_eta_jacobian(&iov, &si, &pi.theta, &[], &st).is_some(), "recorder serves it");
     assert!(analytic_terminal_work(&iov, &si, &pi, &st).is_none(), "IOV must decline");
 }
 
@@ -3003,8 +3003,8 @@ fn anchor_steady_state_shapes_match_reconverged_fd() {
         let s = observed(&lagged, &reset);
         let f =
             crate::pk::compute_predictions_with_tv(&lagged, &s, &lagged.default_params.theta, &eta);
-        let jac =
-            exact_eta_jacobian(&lagged, &s, &lagged.default_params.theta, &eta).expect("served");
+        let jac = exact_eta_jacobian(&lagged, &s, &lagged.default_params.theta, &[], &eta)
+            .expect("served");
         assert!(
             f.iter().all(|v| *v == 0.0) && jac.iter().all(|v| *v == 0.0),
             "ID 13, {e}: the cancelled pulse leaks: f {f:?}, ∂f/∂η {jac}"
@@ -3552,14 +3552,16 @@ fn sde_variants_over(m: &CompiledModel, s: &Subject) -> usize {
         );
         let key = kj::SubjectKey::new(m, s, n, m.default_params.theta.len() + sigma.len())
             .with_layout(None)
-            .with_kind(SDE_P_KIND);
+            .with_kind(SDE_P_KIND)
+            .with_observed(s);
         if let kj::Lookup::Found(ks) = kj::lookup(&key) {
             eprintln!("sde churn point {k}: {} variants, theta {theta:?} eta {eta:?}", ks.len());
         }
     }
     let key = kj::SubjectKey::new(m, s, n, m.default_params.theta.len() + sigma.len())
         .with_layout(None)
-        .with_kind(SDE_P_KIND);
+        .with_kind(SDE_P_KIND)
+        .with_observed(s);
     match kj::lookup(&key) {
         kj::Lookup::Found(ks) => ks.len(),
         _ => panic!("the subject has no variance plan"),
@@ -3769,6 +3771,7 @@ fn clinical_ode_shapes_run_the_exact_inner_gradient() {
             &m,
             &s,
             &m.default_params.theta,
+            &[],
             &zeros,
         );
         assert!(got.is_some(), "{label}: the inner gradient runs on FD (shape decline)");
@@ -4255,7 +4258,7 @@ fn breaks_on_a_fixed_record_are_served_and_match_one_sided_fd() {
             let theta = m.default_params.theta.clone();
             let lag = if c.lag { theta[if ode { 2 } else { 3 }] * eta[1].exp() } else { 0.0 };
             let s = tie_subject(&m, &c, if ode { 1 } else { 2 }, 2.0 + lag);
-            let jac = exact_eta_jacobian(&m, &s, &theta, &eta)
+            let jac = exact_eta_jacobian(&m, &s, &theta, &[], &eta)
                 .unwrap_or_else(|| panic!("{label}: the recorder declined the η-Jacobian"));
             let fd = one_sided_jacobian(&m, &s, &theta, &eta, c.side);
             let mut worst = 0.0f64;
@@ -5918,7 +5921,7 @@ fn modified_release_plan_values_are_bit_equal_to_the_value_path() {
             let mut got = Vec::new();
             // `plan_values` serves recorded plans only (a miss is the native predictor's), so
             // record this point's plan first, as the gradient that precedes it in a fit does.
-            exact_eta_jacobian(&m, &s, &theta, &eta).expect("record the plan");
+            exact_eta_jacobian(&m, &s, &theta, &[], &eta).expect("record the plan");
             assert!(
                 plan_values(&m, &s, None, &theta, &eta, &mut got),
                 "{label}: the plan must be served without a solver loop"
@@ -5988,7 +5991,7 @@ fn modified_release_flip_flop_point_is_recorded_on_the_ode_twin() {
             let mut got = Vec::new();
             // Record at this point first (`plan_values` never records): the closed form where
             // the gate admits it, the ODE twin where it declines.
-            exact_eta_jacobian(&m, &s, theta, &eta).expect("record the plan");
+            exact_eta_jacobian(&m, &s, theta, &[], &eta).expect("record the plan");
             let served = plan_values(&m, &s, None, theta, &eta, &mut got);
             (served, got)
         };
@@ -6019,12 +6022,13 @@ fn modified_release_plan_agrees_with_its_ode_twin() {
         let params = moved_params(&m);
         let x = pack_params(&params);
         let eta = probe_eta(m.n_eta);
-        let jac_mr = exact_eta_jacobian(&m, &s, &params.theta, &eta).expect("closed-form jacobian");
+        let jac_mr =
+            exact_eta_jacobian(&m, &s, &params.theta, &[], &eta).expect("closed-form jacobian");
         let g_mr =
             subject_adjoint_packed_gradient(&m, &s, &params, &x, &eta, true).expect("gradient");
         let (jac_ode, g_ode) = with_mr_plan_off(|| {
             (
-                exact_eta_jacobian(&t, &s, &params.theta, &eta).expect("twin jacobian"),
+                exact_eta_jacobian(&t, &s, &params.theta, &[], &eta).expect("twin jacobian"),
                 subject_adjoint_packed_gradient(&t, &s, &params, &x, &eta, true)
                     .expect("twin gradient"),
             )

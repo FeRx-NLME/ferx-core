@@ -21,9 +21,9 @@ use crate::sens::num::{log_sum_exp, wsum3};
 
 /// A quadrature node's plan forward, kept for its one reverse.
 type Fwd = (PlanArc, std::sync::Arc<kj_fwd::Fwd>);
-/// Per node: its rows (the predictions, then an SDE's variances) and the plan forwards that
-/// produced them (the predictions', the variances').
-type Node = (Vec<f64>, Fwd, Option<Fwd>);
+/// Per node: its rows (the predictions, or an SDE's filter rows: predictions then variances)
+/// and the plan forward that produced them.
+type Node = (Vec<f64>, Fwd);
 
 /// The quadrature (AGQ, Laplace) gradient of a subject through its plans; `None` where a
 /// plan cannot be recorded.
@@ -55,18 +55,15 @@ pub(super) fn agq_planned(
         if n_obs == 0 {
             break;
         }
+        // An SDE subject's node rows are its filter's (predictions, then variances), one
+        // plan over θ then σ (#1285).
         let rec = || -> Option<Node> {
-            let (plan, mut du, f) =
-                plan_forward_f64(mode_plan, model, subject, lay, theta, &b[..])?;
-            let var = if var_fwd.is_some() {
-                let (pp, dp, pf) =
-                    plan_forward_in(model, subject, lay, theta, Some(sigma), &b[..], Layout::F64)?;
-                du.extend(dp);
-                Some((pp, std::sync::Arc::new(pf)))
+            let (plan, du, f) = if var_fwd.is_some() {
+                plan_forward_in(model, subject, lay, theta, Some(sigma), &b[..], Layout::F64)?
             } else {
-                None
+                plan_forward_f64(mode_plan, model, subject, lay, theta, &b[..])?
             };
-            Some((du, (plan, std::sync::Arc::new(f)), var))
+            Some((du, (plan, std::sync::Arc::new(f))))
         };
         nodes.push(rec()?);
     }
@@ -115,7 +112,7 @@ pub(super) fn agq_planned(
         .iter()
         .copied()
         .filter(|&j| {
-            let Some((du, _, _)) = nodes.get(j) else {
+            let Some((du, _)) = nodes.get(j) else {
                 return true;
             };
             inner_l(ctx, du, &grid[j].2, pv, None).is_some_and(|l| {
@@ -145,15 +142,14 @@ fn agq_planned_over(
     var_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>, p1: &PredLanes<&[f64]>,
 ) -> Option<Vec<f64>> {
     let theta = &params.theta;
-    let n_obs = subject.observations.len();
     let n_bsv = model.n_eta;
     let n = eta.len();
     let full = terms::layout2(n);
     // A reverse that seeds no `Q` lane runs at the first-order layout, the kept forward's
     // leading lanes.
     let first = terms::layout1(n);
-    // An SDE subject's EKF variance rows (the kernel's rows `n..2n`): a plan of their own over
-    // θ then σ, at η̂ and at every node.
+    // An SDE subject's rows are its filter's (the kernel's rows `0..2n`, #1285): one plan
+    // over θ then σ, at η̂ and at every node, in place of the predictions'.
     let sde = var_fwd.is_some();
     let sigma = params.sigma.values.as_slice();
     let n_rows = p1.rows();
@@ -212,7 +208,7 @@ fn agq_planned_over(
         })
         .collect();
     let node_f: Vec<Vec<Leaf>> =
-        nodes.iter().map(|(fv, _, _)| fv.iter().map(|&v| inp.leaf(v)).collect()).collect();
+        nodes.iter().map(|(fv, _)| fv.iter().map(|&v| inp.leaf(v)).collect()).collect();
     let n_nodes_b = nodes.len();
     let n_out = 1 + n + n_nodes_b * n;
     let variant = kernel::variant_of(&(
@@ -307,27 +303,14 @@ fn agq_planned_over(
     let mut theta_nodes = vec![0.0; n_cols];
     if n_nodes_b > 0 {
         let mut seed = vec![0.0; n_out];
-        for (j, (_, (plan, ff), var)) in nodes.iter().enumerate() {
+        for (j, (_, (plan, ff))) in nodes.iter().enumerate() {
             let du: Vec<f64> = node_f[j].iter().map(|&l| l.adj(&base[0])).collect();
             if du.iter().all(|&x| x == 0.0) {
                 continue;
             }
-            let (mut ub, mut pb) = (vec![0.0; n], vec![0.0; n_th]);
-            if !plan.reverse_from(ff, Layout::F64, 1, &mut ub, &mut pb, &du[..n_obs]) {
+            let (mut ub, mut pb) = (vec![0.0; n], vec![0.0; plan.n_theta()]);
+            if !plan.reverse_from(ff, Layout::F64, 1, &mut ub, &mut pb, &du) {
                 return None;
-            }
-            if let Some((pp, pf)) = var {
-                let mut pbv = vec![0.0; n_cols];
-                let mut ubv = vec![0.0; n];
-                if !pp.reverse_from(pf, Layout::F64, 1, &mut ubv, &mut pbv, &du[n_obs..]) {
-                    return None;
-                }
-                for (a, b) in ub.iter_mut().zip(&ubv) {
-                    *a += b;
-                }
-                for (a, b) in theta_nodes.iter_mut().zip(&pbv) {
-                    *a += b;
-                }
             }
             seed[1 + n + j * n..1 + n + (j + 1) * n].copy_from_slice(&ub[..n]);
             for (t, d) in theta_nodes.iter_mut().zip(&pb) {
@@ -367,15 +350,17 @@ fn agq_planned_over(
     // (both plans' summed) and, per seed, the θ (then σ) adjoints.
     let reverse_at_mode = |seeds: usize, du_bar: &[f64], rl: Layout| {
         let lf = rl.lanes();
-        let (nu, w_out, w_p) = (n * lf, n_rows * lf, n_obs * lf);
+        let (nu, w_out) = (n * lf, n_rows * lf);
         let (mut ub, mut pb) = (vec![0.0; seeds * nu], vec![0.0; seeds * n_cols]);
-        for (fwd, off, cols) in [(mode_fwd, 0, n_th), (var_fwd, 1, n_cols)] {
-            let Some((plan, _, fwd)) = fwd else { continue };
+        let mut off = 0;
+        for (plan, _, fwd) in [mode_fwd, var_fwd].into_iter().flatten() {
+            let (w_p, cols) = (plan.n_out() * lf, plan.n_theta());
             let mut dub = vec![0.0; seeds * w_p];
             for s in 0..seeds {
                 dub[s * w_p..(s + 1) * w_p]
-                    .copy_from_slice(&du_bar[s * w_out + off * w_p..s * w_out + (off + 1) * w_p]);
+                    .copy_from_slice(&du_bar[s * w_out + off..s * w_out + off + w_p]);
             }
+            off += w_p;
             let (mut u, mut p) = (vec![0.0; seeds * nu], vec![0.0; seeds * cols * lf]);
             if !plan.reverse_from(fwd, rl, seeds, &mut u, &mut p, &dub) {
                 return None;

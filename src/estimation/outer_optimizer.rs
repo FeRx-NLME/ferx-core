@@ -2073,7 +2073,8 @@ pub(crate) fn adopt_polished_modes(
     if polished.iter().all(Option::is_none) || model.has_nested_levels() {
         return;
     }
-    let theta = unpack_params(x, init_params).theta;
+    let unpacked = unpack_params(x, init_params);
+    let (theta, sigma) = (&unpacked.theta, &unpacked.sigma.values);
     let n_eta = model.n_eta;
     for (i, stacked) in polished.iter().enumerate() {
         let Some(stacked) = stacked else { continue };
@@ -2084,7 +2085,8 @@ pub(crate) fn adopt_polished_modes(
         let Some(jac) = crate::sens::ode_provider::adjoint::exact_eta_jacobian(
             model,
             &population.subjects[i],
-            &theta,
+            theta,
+            sigma,
             stacked,
         ) else {
             continue;
@@ -9720,6 +9722,7 @@ pub(crate) fn is_structural_decline(
         model,
         subject,
         &init_params.theta,
+        &init_params.sigma.values,
         eta_hat,
     )
     .is_none()

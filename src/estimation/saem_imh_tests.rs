@@ -2130,9 +2130,9 @@ fn sde_subject(model: &CompiledModel) -> Subject {
 
 /// IMH on an SDE subject: the refresh's gradient and curvature read the EKF variance rows off
 /// the subject's plan. The proposal's centre is the mode of the exact objective
-/// (`individual_nll`, which runs `ekf_p_obs`) to the search's own stop: the Newton step its
+/// (`individual_nll`, which runs `ekf_rows`) to the search's own stop: the Newton step its
 /// central differences give there is shorter than `GN_CONVERGED_MAHA` in the precision's
-/// metric. Its precision is `conditional_eta_precision` over production's own `ekf_p_obs`
+/// metric. Its precision is `conditional_eta_precision` over production's own `ekf_rows`
 /// (the plan's variance rows are the filter's, bit for bit) up to the curvature's staleness
 /// (`GN_RECURVE_MAHA`), and without the rows (the pre-fix refresh) it is a different matrix.
 /// Dies when the refresh's gradient or curvature drops the variance rows.
@@ -2158,7 +2158,7 @@ fn sde_imh_proposal_is_the_exact_objective_s() {
         assert!(g[a].is_finite());
     }
     let p_obs =
-        crate::stats::likelihood::ekf_p_obs(&model, &subject, &theta, &eta, &sigma, &[], None);
+        crate::stats::likelihood::ekf_rows(&model, &subject, &theta, &eta, &sigma, &[], None).1;
     let (jac, f, p_plan) =
         super::eta_jacobian_and_preds(&model, &subject, &theta, Some(&sigma), &eta)
             .expect("in scope");
@@ -2179,7 +2179,7 @@ fn sde_imh_proposal_is_the_exact_objective_s() {
         p_plan.iter().zip(&p_obs).fold(0.0f64, |w, (a, b)| w.max((a - b).abs() / b.abs())); // nan-ok: operands asserted finite above; b is a positive precision entry
     let step = g.dot(&want.clone().cholesky().expect("SPD").solve(&g)).sqrt();
     eprintln!(
-        "sde IMH: Newton step at the centre {step:.2e}, plan vs ekf_p_obs {worst_p:.2e}, \
+        "sde IMH: Newton step at the centre {step:.2e}, plan vs ekf_rows {worst_p:.2e}, \
          precision vs production's {:.2e}, without the rows {:.2e}",
         rel(&got, &want),
         rel(&without, &want)
@@ -2188,9 +2188,10 @@ fn sde_imh_proposal_is_the_exact_objective_s() {
     assert!(step < super::GN_CONVERGED_MAHA, "the centre is not the mode: {step:.2e}");
     // Measured 0: the same filter on the same values.
     assert!(worst_p == 0.0, "the plan's rows are not the filter's: {worst_p:.2e}");
-    // Measured 1.25e-2 (a curvature built within `GN_RECURVE_MAHA` of the centre) against
-    // 7.3e-1 without the variance rows.
-    assert!(rel(&got, &want) < 5e-2, "{:.2e}", rel(&got, &want));
+    // Measured 5.1e-2 (a curvature built within `GN_RECURVE_MAHA` of the centre; 1.25e-2
+    // before the filter's mean update, #1285) against
+    // 5.2e-1 without the variance rows. Bound 0.1, 5× under the control.
+    assert!(rel(&got, &want) < 1e-1, "{:.2e}", rel(&got, &want));
     assert!(rel(&without, &want) > 0.3, "the variance rows do not move H̃");
 }
 
