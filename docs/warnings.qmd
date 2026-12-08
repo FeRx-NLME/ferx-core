@@ -112,11 +112,11 @@ covariate-selected `[error_model]` is required by `predict_survival()` and
 #### A skipped draw is not a refusal
 
 One deliberate exception: inside `simulate_with_uncertainty()`, a parameter
-*draw* that lands in a twin-less transit or IG model's flip-flop regime is
+*draw* that lands in a twin-less inverse-Gaussian model's flip-flop regime is
 skipped and the run continues. The point estimate is checked first and refused
 with the same code `simulate()` gives, so the skip only ever drops draws around
 an in-domain estimate. A run in which **every** draw is skipped is refused as
-well, with `E_TRANSIT_FLIP_FLOP` (`E_IG_FLIP_FLOP`).
+well, with `E_IG_FLIP_FLOP`. A transit model has no flip-flop limit (#3258).
 
 A surviving draw is not automatically clean, because the skip is decided at the
 draw's typical (η = 0) parameters: an individual inside it whose own **sampled**
@@ -130,7 +130,7 @@ Otherwise the skips are reported as one `uncertainty_draws_skipped` warning: how
 many of the requested draws were dropped, and which. The dropped draws are not a
 random subset — they are the tail in which elimination is at least as fast as
 absorption — so intervals built from the rest are biased, not just wider. An
-explicit ODE `transit()` / `igd()` model simulates every draw.
+explicit ODE `igd()` model simulates every draw.
 
 #### Matching on the code {#entry-point-error-codes}
 
@@ -172,7 +172,7 @@ found:
 | Ω, σ, Ω~IOV~ shape, residual correlation indices | `E_PARAM_SHAPE` |
 | dose compartment | `E_DOSE_CMT_OUT_OF_RANGE`, `E_DOSE_CMT_NOT_INFUSABLE` |
 | absorption closed-form support | `E_TRANSIT_UNSUPPORTED` (`E_IG_UNSUPPORTED` for an inverse-Gaussian model) |
-| flip-flop without an ODE twin | `E_TRANSIT_FLIP_FLOP` (`E_IG_FLIP_FLOP`) |
+| flip-flop without an ODE twin | `E_IG_FLIP_FLOP` (inverse-Gaussian only; transit has no flip-flop limit, #3258) |
 | absorption input rate | `E_ABSORPTION_FRACTION`, `E_ABSORPTION_DOMAIN`, `E_ABSORPTION_DIFFUSION`, `E_ABSORPTION_RATE_ZERO_ORDER`, `E_ABSORPTION_SS_INFUSION`, `E_ABSORPTION_SS_ZERO_ORDER_MIXED`, `E_ABSORPTION_SS_ZERO_ORDER_LAG` |
 | κ weights, residual weights | `E_KAPPA_WEIGHT_NONPOSITIVE`, `E_RUV_MAGNITUDE_NONPOSITIVE` |
 | endpoint routing | `E_ENDPOINT_UNROUTED`; on `run_sir()` / `run_covariance()` also `E_ENDPOINT_NO_RECORDS` |
@@ -182,12 +182,15 @@ found:
 | `TIME`-dependent disposition under a drug-driven CTMM generator | `E_ENDPOINT_TIME_DEPENDENT_PK` |
 | unsupported depot readout | `E_READOUT_DEPOT_UNSUPPORTED` |
 | a CTMM model (`predict*`, `simulate*`) | `E_CTMM_UNSUPPORTED` |
+| a DTMM model: `predict()` with no continuous row, `simulate*` with IOV | `E_DTMM_UNSUPPORTED` |
 | TTE simulatable | `E_TTE_NOT_SIMULATABLE`, `E_SIMULATE_HORIZON` |
 | Ω~IOV~ present (`simulate*`) | `E_PARAM_SHAPE` |
 | `SimulateOptions.horizon`, `SimulateUncertaintyOptions.horizon` | `E_SIMULATE_HORIZON` |
 | propensity-score matching inputs | `E_PROPENSITY_INPUT` |
+| one subject id naming two subjects, where the run keys on the id: an adaptive run, `simulate*` on a `[mixture]` model, supplied per-subject η | `E_DUPLICATE_SUBJECT_ID` |
 | adaptive dosing: the model, the options, the spec, a subject's dose values, which subjects' values a dose may read, the controller's actions, supplied per-subject η | `E_ADAPTIVE_UNSUPPORTED`, `E_ADAPTIVE_OPTIONS`, `E_ADAPTIVE_SPEC`, `E_ADAPTIVE_DOSE_VALUE`, `E_ADAPTIVE_DOSE_KNOWLEDGE`, `E_ADAPTIVE_CONTROLLER_ACTION`, `E_SUPPLIED_ETAS`; an `observe` or dose-expression covariate the data lack, `E_MISSING_COVARIATE` |
 | individual survival curves (`predict_survival_at_etas_diag`): supplied per-subject η on a `[mixture]` model, with the wrong names, or missing for a subject | `E_SUPPLIED_ETAS` |
+| simulating at supplied random effects (`simulate_at_etas_diag`, `SuppliedEtas::with_kappas`): the η cases above, `match_method`, κ with the wrong names, missing for a subject, without occasion labels or under another occasion rule, or on nested levels; a malformed κ table | `E_SUPPLIED_ETAS` |
 | a fit's inputs (`run_sir()`, `run_covariance()`): missing, changed since the fit, a model that is not the fit's | `E_FIT_INPUT_MISSING`, `E_FIT_INPUT_CHANGED`, `E_FIT_INPUT_MODEL`; the fit's θ count, `E_THETA_LENGTH`; a `[mixture]` fit's override values (also `simulate_with_uncertainty()`), `E_FIT_INPUT_MISSING` or `E_FIT_INPUT_MODEL` |
 | the covariance matrix or SIR resamples to draw from (`simulate_with_uncertainty()`): not on the fit, or an empty pool; not the size of the model's packed parameters | `E_FIT_INPUT_MISSING`; `E_FIT_INPUT_MODEL` |
 | SIR settings (`run_sir()`) | `E_SIR_OPTIONS`; a fit whose parameters are all FIX, `E_SIR_NOTHING_TO_SAMPLE` |
@@ -225,7 +228,7 @@ The file entry points add three: no data path and no `[data] path`
 (`E_MISSING_BLOCK`), a design with nothing to observe (`E_SIMULATION_DESIGN`), a
 design missing a covariate the model reads (`E_MISSING_COVARIATE`), a TTE
 endpoint with no `horizon` (`E_SIMULATE_HORIZON`), a CTMM model
-(`E_CTMM_UNSUPPORTED`) and a derived `iov_occasion` that gives the template one
+(`E_CTMM_UNSUPPORTED`), a DTMM model (`E_DTMM_UNSUPPORTED`) and a derived `iov_occasion` that gives the template one
 occasion (`E_IOV_SINGLE_OCCASION`). Every message reads as before. `code()` is
 `None` only for a run that fails rather than a refused input: a cancelled fit,
 an estimator stage's own failure, every start of a multi-start fit failing, or
@@ -492,15 +495,15 @@ outer (population) one.
 | `multi_start` | Info | Multi-start notes: how the starts compare (on every multi-start fit), and which starts failed. | Check whether the converged starts agree; see [What the starts did](model-file/fit-options.qmd#multi-start-spread). |
 | `cancelled` | Info | Run cancelled by the user. | None. |
 | `threads` | Info | Thread-count efficiency note. | Optionally tune `threads`. |
-| `simulation` | Warning | A simulated subject was handled specially — a degenerate hazard draw (censored, no event) or an over-large recurrent-event stream (skipped/truncated). Surfaced by `simulate_with_options_diag` and on `--simulate` runs (#762/#763). Also `W_IOV_NO_OCCASIONS`: a `kappa` model simulated subjects that carry no occasion label at κ = 0, with no inter-occasion variability, from `simulate_with_options_diag` and `simulate_with_uncertainty_diag` (#1955), or simulated their NPDE/NPD reference distribution that way, from `compute_npde_npd_diag` (#1980). Also `W_FREM_DRAWN_ETA`: a FREM model simulated subjects at an η drawn from Ω, covariate η included, so their PK does not follow their own covariate values (#2245). Also `W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET`: an adaptive decision point runs before a reset the data reader moved, although it was written after it, so the reset removes that decision's dose (#2559). Also `W_ADAPTIVE_DOSE_ORACLE`: under `dose_knowledge = oracle`, some subjects were dosed from their drawn individual values, a perfect-information arm (#944). Also `W_ADAPTIVE_STEP_ABSORBED`: with `round_to`, the smallest `increase N%` rounds back to the same dose at a dose some subjects can be at, so that rule cannot raise it (#2810). | Inspect the named subject's hazard parameters / covariate values; the estimated model is unaffected. For `W_IOV_NO_OCCASIONS`, label the occasions in the data (`iov_column`) or pass the model's `iov_occasion` rule; see [IOV: Simulation](model-file/iov.qmd#simulation). For `W_FREM_DRAWN_ETA`, supply the FREM fit's EBEs or set `match_method`; see [FREM: Limitations](estimation/frem.qmd#limitations). For `W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET`, add the shift the warning names to the decision times after that reset; see [Adaptive dosing: Decision times after a moved reset](model-file/adaptive-dosing.qmd#decision-times-after-a-moved-reset). `W_ADAPTIVE_DOSE_ORACLE` is informational: the flagged subjects are in the metrics' `dose_oracle`; see [Adaptive dosing: Which subjects' values are known](model-file/adaptive-dosing.qmd#which-subjects-values-are-known). For `W_ADAPTIVE_STEP_ABSORBED`, use a smaller `round_to` or a larger increase step, or, where the upper bound allows, raise the start dose and the low of `dose_bounds` to the lowest dose the warning says the step can raise; see [Adaptive dosing: Rounding doses to a grid](model-file/adaptive-dosing.qmd#rounding-doses-to-a-grid). |
+| `simulation` | Warning | A simulated subject was handled specially — a degenerate hazard draw (censored, no event) or an over-large recurrent-event stream (skipped/truncated). Surfaced by `simulate_with_options_diag` and on `--simulate` runs (#762/#763). Also `W_IOV_NO_OCCASIONS`: a `kappa` model simulated subjects that carry no occasion label at κ = 0, with no inter-occasion variability, from `simulate_with_options_diag` and `simulate_with_uncertainty_diag` (#1955), or simulated their NPDE/NPD reference distribution that way, from `compute_npde_npd_diag` (#1980). Also `W_FREM_DRAWN_ETA`: a FREM model simulated subjects at an η drawn from Ω, covariate η included, so their PK does not follow their own covariate values (#2245). Also `W_ADAPTIVE_DOSE_ORACLE`: under `dose_knowledge = oracle`, some subjects were dosed from their drawn individual values, a perfect-information arm (#944). Also `W_ADAPTIVE_STEP_ABSORBED`: with `round_to`, the smallest `increase N%` rounds back to the same dose at a dose some subjects can be at, so that rule cannot raise it (#2810). | Inspect the named subject's hazard parameters / covariate values; the estimated model is unaffected. For `W_IOV_NO_OCCASIONS`, label the occasions in the data (`iov_column`) or pass the model's `iov_occasion` rule; see [IOV: Simulation](model-file/iov.qmd#simulation). For `W_FREM_DRAWN_ETA`, supply the FREM fit's EBEs or set `match_method`; see [FREM: Limitations](estimation/frem.qmd#limitations). `W_ADAPTIVE_DOSE_ORACLE` is informational: the flagged subjects are in the metrics' `dose_oracle`; see [Adaptive dosing: Which subjects' values are known](model-file/adaptive-dosing.qmd#which-subjects-values-are-known). For `W_ADAPTIVE_STEP_ABSORBED`, use a smaller `round_to` or a larger increase step, or, where the upper bound allows, raise the start dose and the low of `dose_bounds` to the lowest dose the warning says the step can raise; see [Adaptive dosing: Rounding doses to a grid](model-file/adaptive-dosing.qmd#rounding-doses-to-a-grid). |
 
 ### Absorption diagnostics {#codes-absorption}
 
 | Code (`category`) | Severity | Flags | Typical agent response |
 |-------------------|----------|-------|------------------------|
-| `flip_flop` | Warning | A transit / inverse-Gaussian absorption closed form entered the flip-flop regime (disposition rate ≥ the tilting abscissa). One cause, three phases: auto-rerouted to the ODE twin (informational); or, on a twin-less model, a silently degenerate likelihood contribution at a subject's fitted EBE (#785), or `W_SIMULATED_FLIP_FLOP` — a per-run count of the simulated individuals dosed before one of their observations whose sampled η crossed, so none of their rows carries anything from the doses the subject was given (they are *undosed*, not drug-free — an `[initial_conditions]` baseline survives the clamp); not necessarily `ipred == 0.0`, because a baseline / Form-C readout / log transform / FREM override can run after the clamp (#1823). | Rewrite as an explicit ODE `transit()`/`igd()` model (which reroutes per subject and per simulated individual), or check the named subject's MTT/CL (transit) or MAT/CV²/CL (IG) estimates. |
-| `uncertainty_draws_skipped` | Warning | `simulate_with_uncertainty_diag()` skipped some parameter draws because they fell in the flip-flop regime of a twin-less transit / inverse-Gaussian closed form (#1485). One warning per run, with the count and the 1-based draw indices. The surviving draws are a truncated sample, so intervals built from them are biased. | Rewrite as an explicit ODE `transit()`/`igd()` model, which simulates every draw; otherwise treat the interval as one-sided. |
-| `absorption_twin_declined` | Warning | An analytic transit / inverse-Gaussian model's ODE twin could not be built, so the model keeps no ODE fallback (#1008). The fit itself is an ordinary closed-form fit; what is lost is the reroute, so a subject needing it (time-varying covariates, a `TIME`-dependent parameter, IOV, SS / infusion doses, the flip-flop regime) is rejected with an explicit error. | Read the quoted reason — usually an individual parameter named after a twin state (`CENTRAL`, `PERIPH`); rename it to restore the twin. |
+| `flip_flop` | Warning | An inverse-Gaussian absorption closed form entered the flip-flop regime (disposition rate ≥ the tilting abscissa). One cause, three phases: auto-rerouted to the ODE twin (informational); or, on a twin-less model, a silently degenerate likelihood contribution at a subject's fitted EBE (#785), or `W_SIMULATED_FLIP_FLOP` — a per-run count of the simulated individuals dosed before one of their observations whose sampled η crossed, so none of their rows carries anything from the doses the subject was given (they are *undosed*, not drug-free — an `[initial_conditions]` baseline survives the clamp); not necessarily `ipred == 0.0`, because a baseline / Form-C readout / log transform / FREM override can run after the clamp (#1823). | Rewrite as an explicit ODE `igd()` model (which reroutes per subject and per simulated individual), or check the named subject's MAT/CV²/CL estimates. A transit model never raises it: its closed form serves every rate (#3258). |
+| `uncertainty_draws_skipped` | Warning | `simulate_with_uncertainty_diag()` skipped some parameter draws because they fell in the flip-flop regime of a twin-less inverse-Gaussian closed form (#1485). One warning per run, with the count and the 1-based draw indices. The surviving draws are a truncated sample, so intervals built from them are biased. | Rewrite as an explicit ODE `igd()` model, which simulates every draw; otherwise treat the interval as one-sided. |
+| `absorption_twin_declined` | Warning | An analytic transit / inverse-Gaussian model's ODE twin could not be built, so the model keeps no ODE fallback (#1008). The fit itself is an ordinary closed-form fit; what is lost is the reroute, so a subject needing it (time-varying covariates, a `TIME`-dependent parameter, IOV, SS / infusion doses, an inverse-Gaussian flip-flop) is rejected with an explicit error. | Read the quoted reason — usually an individual parameter named after a twin state (`CENTRAL`, `PERIPH`); rename it to restore the twin. |
 
 ### Solver, numerics, and unclassified {#codes-solver}
 

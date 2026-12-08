@@ -509,7 +509,7 @@ A leg started at the incumbent can verify a stop that a different start would le
 legs have settled, two more rounds of legs may run (#2645). Each opens from somewhere the legs could
 not reach, and the fit keeps a round only if it ended lower; otherwise the incumbent and its verdict
 stand. Neither start wins everywhere, which is why the warm legs run first: a cold start left a
-subject unconverged on the `transit_flip_flop` ODE twin, and on one simulated dataset the cold
+subject unconverged on the `transit_flip_flop` ODE twin (before #3258 moved transit flip-flop to the closed form), and on one simulated dataset the cold
 round ended several OFV above the incumbent. A `[mixture]` fit runs neither round (#2745).
 
 - **From a cold solve's modes.** A cold solve at the verified point runs, and if any subject's `−2LL`
@@ -640,7 +640,9 @@ kept beside it as `optimizer_stop` (#2785), and the two can disagree in either d
 - a bare `Failure` is converged when the OFV trace has gone flat and a cold re-solve
   reproduces it ([Leaving the initial estimates](#leaving-the-initial-estimates)) — the
   analytic-gradient L-BFGS returns one at a plateaued optimum its line search can no longer
-  improve on;
+  improve on. When the cold re-solve scores materially worse instead, the fit is not converged,
+  and a `convergence` warning beside "Outer optimization did not converge" gives both OFVs and
+  points to `inner_maxiter` / `inner_restarts` (#2194);
 - an `FtolReached`, an `XtolReached`, or that same accepted `Failure` is **not** converged when the
   estimates are not a stationary point of the objective.
 

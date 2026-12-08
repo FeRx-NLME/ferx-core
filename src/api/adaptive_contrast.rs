@@ -214,8 +214,8 @@ fn minus(a: Vec<Option<f64>>, b: Vec<Option<f64>>) -> Vec<Option<f64>> {
     a.into_iter().zip(b).map(|(x, y)| x.zip(y).map(|(x, y)| x - y)).collect()
 }
 
-/// Subjects in population order (the order η is drawn in), each with whether its η was
-/// supplied.
+/// Subjects in population order (the order the arms are paired in), each with whether
+/// its η was supplied.
 fn subjects_of(result: &AdaptiveSimulationResult) -> Vec<(&str, bool)> {
     let mut out: Vec<(&str, bool)> = Vec::new();
     for m in &result.metrics {
@@ -304,8 +304,9 @@ fn check_pair(
     for (k, ((ida, supa), (idr, supr))) in sa.iter().zip(&sr).enumerate() {
         if ida != idr {
             return Err(format!(
-                "subject {} is '{ida}' in the adaptive arm and '{idr}' in the reference arm; η \
-                 is drawn in population order, so both arms need the same population",
+                "subject {} is '{ida}' in the adaptive arm and '{idr}' in the reference arm; \
+                 subjects are paired by position, so both arms need the same population in the \
+                 same order",
                 k + 1
             ));
         }

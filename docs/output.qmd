@@ -51,7 +51,7 @@ A CSV file with per-observation diagnostics, one row per observation per subject
 | `EBE_OFV` | Each subject's contribution to the total OFV; they sum to it for `foce`, `focei`, `laplace` and AGQ, and for other objectives it is the post-hoc FOCE/FOCEI score ([warnings](warnings.qmd#contributions-from-another-objective)). A SAEM fit's contributions sum to `saem_objective.foce_ofv`, which is its `ofv` only under `saem_ofv = focei` |
 | `N_OBS` | Number of Gaussian observations for the subject (blank on a discrete-record row). Binary, count, Markov and time-to-event records are not counted, so for such a fit these do not sum to the fit's `n_obs`, which counts every scored record |
 | `TAFD` | Time after first dose |
-| `TAD` | Time after most recent dose (SS-aware) |
+| `TAD` | Time after most recent dose (SS-aware; with a lag time, after its arrival). A dose counts only once it is applied before the row, the same history the row's `PRED` comes from: a dose at the row's `TIME` counts when its record comes first, as in NONMEM. A trough listed before its dose reads the time since the previous dose, not `0`, and an `ADDL` dose whose computed time lands a rounding error after the row counts as after it. `NaN` before the first dose; never negative |
 | *`[derived]` names* | One column per expression in the `[derived]` block |
 | *`[output]` names* | Covariates and individual parameters declared in `[output]` |
 | `COXSNELL` | Time-to-event rows only: Cox–Snell residual `ΔH`; omitted without a TTE endpoint |
@@ -479,9 +479,9 @@ which the fit JSON and the `.fitrx` bundle carry as `starts`.
   qualify it, always present (`[]` when there are none). See [Fit
   status](#fit-status) (#2799).
 - **ofv**: Objective Function Value (-2 log-likelihood)
-- **aic**: Akaike Information Criterion (OFV + 2p); `null` when the reported objective is not a
+- **aic**: Akaike Information Criterion (`ofv_data` + 2p); `null` when the reported objective is not a
   likelihood (a SAEM fit under the default `saem_ofv = saem`, #2973)
-- **bic**: Bayesian Information Criterion (OFV + p * ln(n), with n the number of
+- **bic**: Bayesian Information Criterion (`ofv_data` + p * ln(n), with n the number of
   observations). The Delattre-style variants a model search ranks on (`mixed`,
   `iiv`, `random`) are computed from the same result by `ferx_core::bic()` — see
   [Ranking candidates](api/fitting.qmd#ranking-candidates-bic-variants-and-strictness).
@@ -718,7 +718,7 @@ A series with fewer than 2 finite IWRES values contributes no pair. Both fields 
 
 When `dw_statistic < 1.5`, ferx warns. On a model with compartments the warning suggests a transit absorption model, an additional compartment, or IOV on ka/F; on a compartment-free model it suggests a `correlation` line ([`dw_autocorrelation`](warnings.qmd#codes-residuals)). When `dw_statistic > 2.5`, the warning suggests over-parameterization or a misspecified error model.
 
-The warning used to add "SDE process noise may also help" on ODE models. It no longer does: the Kalman filter behind `[diffusion]` propagates the state covariance but never corrects the state mean with the observed data, so it inflates the observation variance instead of supplying the dynamics the statistic is reporting — see [what the filter does not do](model-file/diffusion.qmd#what-the-filter-does-not-do).
+The warning does not suggest `[diffusion]` process noise: a diffusion term can absorb serial correlation that a missing compartment or absorption model causes, so it is not a fix for the structure the statistic is reporting — see [when to use SDE models](model-file/diffusion.qmd#when-to-use-sde-models).
 
 Under a [`correlation` line](model-file/residual-correlation.qmd#diagnostics) both
 statistics are taken on each subject's residuals **decorrelated by the fitted

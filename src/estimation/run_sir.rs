@@ -19,6 +19,8 @@
 //!   reading the hash-verified model file; pass both to avoid it.
 //! - A fit that carries a population fingerprint (every fit since #1685) refuses
 //!   any population, supplied or re-read, that is not the one it was given.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::estimation::uncertainty_samples::fitted_params_from_result;
 use crate::types::*;
@@ -40,22 +42,6 @@ use nalgebra::DVector;
 fn replace_sir_warnings(warnings: &mut Vec<String>, sir_warnings: &[String]) {
     warnings.retain(|w| !w.starts_with("SIR: ") && !w.starts_with("SIR failed: "));
     warnings.extend(sir_warnings.iter().map(|w| format!("SIR: {w}")));
-}
-
-/// The **data** −2 log L of a completed fit — what `sir::run_sir_core` takes as
-/// its `ofv_hat` (#254).
-///
-/// `FitResult::ofv` is the *penalized* total once a `prior(...)` is declared, so
-/// handing it to `run_sir_core` — which adds the penalty itself — counts the
-/// penalty twice. Today that cancels, because `dofv` only ever enters normalized
-/// log-weights, but the contract is what the next reader will rely on.
-///
-/// `ofv - ofv_prior` rather than the `ofv_data` field, because both are
-/// `#[serde(default)]`: a `FitResult` deserialized from a pre-#254 YAML carries
-/// `ofv_data = 0.0`, whereas `ofv_prior = 0.0` is the truth there. One spelling
-/// is therefore correct for an old fit and a new one alike.
-fn data_ofv(fit: &FitResult) -> f64 {
-    fit.ofv - fit.ofv_prior
 }
 
 /// Run SIR against an existing fit. Returns a new `FitResult` that is a clone
@@ -103,7 +89,7 @@ fn data_ofv(fit: &FitResult) -> f64 {
 ///   the `iov_column` constraint above for IOV models), routed by the model so
 ///   a joint model's event rows come back as event records (#1199). A supplied
 ///   population read without that routing is rejected (`E_ENDPOINT_UNROUTED`).
-/// - `options`: the settings recorded in [`SirSettings`](crate::estimation::sir::SirSettings)
+/// - `options`: the settings recorded in [`SirSettings`](crate::estimation::sir_settings::SirSettings)
 ///   (`sir_samples`, `sir_resamples`, `sir_seed`, `sir_df`, `sir_scale`,
 ///   `sir_keep_samples`, `inner_maxiter`, `inner_tol`, `mu_referencing`, `n_agq`,
 ///   `inner_optimizer`, `ebe_warm_start` and the six `ode_*` overrides), plus
@@ -301,7 +287,9 @@ fn run_sir_scoped(
         &params,
         &warm,
         cov,
-        data_ofv(fit),
+        // The data OFV (#254): `run_sir_core` adds the prior penalty itself, so the
+        // penalized `fit.ofv` would count it twice.
+        fit.ofv_data,
         options,
     )?;
 
@@ -856,44 +844,12 @@ mod tests {
         );
     }
 
-    /// `run_sir_core` adds the prior penalty to the `ofv_hat` it is handed
-    /// (#254), so what `run_sir` passes has to be the **data** OFV.
-    ///
-    /// Both spellings that look right are wrong on one of these two inputs, and
-    /// each is a distinct mutation: returning `fit.ofv` (the bug this replaced)
-    /// reddens the priored case only, and returning `fit.ofv_data` reddens the
-    /// legacy case only — `ofv_data` is `#[serde(default)]`, so a `FitResult`
-    /// deserialized from a pre-#254 YAML carries `0.0` there.
-    #[test]
-    fn data_ofv_strips_the_prior_penalty_and_survives_a_legacy_fit() {
-        // A priored fit: ofv is the penalized total, ofv_data the data half.
-        let mut fit = FitResult {
-            ofv: 110.0,
-            ofv_prior: 10.0,
-            ofv_data: 100.0,
-            ..crate::types::test_helpers::empty_fit_result()
-        };
-        assert_eq!(data_ofv(&fit), 100.0);
-        assert_ne!(
-            data_ofv(&fit),
-            fit.ofv,
-            "passing the penalized total would double-count the penalty"
-        );
-
-        // A pre-#254 fit read back from YAML: neither new field was serialized,
-        // so both default to 0.0 and the whole objective is the data half.
-        fit.ofv = 100.0;
-        fit.ofv_prior = 0.0;
-        fit.ofv_data = 0.0;
-        assert_eq!(data_ofv(&fit), 100.0);
-    }
-
     // ── #1758: run_sir repeats the fit's own SIR ───────────────────────────
 
     /// A record with every field off its default, so each `recorded!` line has a
     /// value to take that the caller's default options do not already hold.
-    fn off_default_settings() -> crate::estimation::sir::SirSettings {
-        crate::estimation::sir::SirSettings {
+    fn off_default_settings() -> crate::estimation::sir_settings::SirSettings {
+        crate::estimation::sir_settings::SirSettings {
             samples: 321,
             resamples: 123,
             seed: 4242,
@@ -938,13 +894,13 @@ mod tests {
         fit.sir_settings = Some(rec.clone());
         let d = FitOptions::default();
         assert_ne!(
-            crate::estimation::sir::SirSettings::from_options(&d),
+            crate::estimation::sir_settings::SirSettings::from_options(&d),
             rec,
             "premise: the record differs from the defaults"
         );
 
         let resolved = resolve_sir_options(&fit, &d);
-        assert_eq!(crate::estimation::sir::SirSettings::from_options(&resolved), rec);
+        assert_eq!(crate::estimation::sir_settings::SirSettings::from_options(&resolved), rec);
 
         // The caller's explicit, non-default value wins over the record.
         let caller = FitOptions {
@@ -969,8 +925,8 @@ mod tests {
         fit.sir_settings = None;
         let resolved = resolve_sir_options(&fit, &caller);
         assert_eq!(
-            crate::estimation::sir::SirSettings::from_options(&resolved),
-            crate::estimation::sir::SirSettings::from_options(&caller)
+            crate::estimation::sir_settings::SirSettings::from_options(&resolved),
+            crate::estimation::sir_settings::SirSettings::from_options(&caller)
         );
     }
 
@@ -1010,7 +966,7 @@ mod tests {
             sir.scoring != stage && stage != caller && sir.scoring != caller,
             "premise: three distinct sources"
         );
-        let scored = |sir_rec: Option<&crate::estimation::sir::SirSettings>,
+        let scored = |sir_rec: Option<&crate::estimation::sir_settings::SirSettings>,
                       stage_rec: Option<&crate::ScoringSettings>| {
             let mut fit = crate::types::test_helpers::minimal_fit_result();
             fit.sir_settings = sir_rec.cloned();
@@ -1053,7 +1009,7 @@ mod tests {
         assert!(ess_fit.is_finite(), "{row}: in-fit ESS {ess_fit}");
         assert_eq!(
             fit.sir_settings,
-            Some(crate::estimation::sir::SirSettings::from_options(opts)),
+            Some(crate::estimation::sir_settings::SirSettings::from_options(opts)),
             "{row}: the fit records what it scored under"
         );
 

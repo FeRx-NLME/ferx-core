@@ -395,6 +395,25 @@ estimates (within 2.1e-8 on the committed anchors), and on fixed effects it equa
 parameterisation `var = μ + αμ²` is `r = 1 / ALPHA`; see [Negative-binomial
 parameterisation](model-file/count.qmd#negative-binomial-parameterisation).
 
+## How do I fit a K-PD model (response data, no concentrations), like in NONMEM, Monolix or Pumas?
+
+Write it with what ferx already has; there is no K-PD keyword. The linear K-PD is a
+closed-form `pk one_cpt_iv(cl=KDE, v=V1)` with `V1 = 1` and a Form C readout on
+`central`, which is what NONMEM's ADVAN1 with `V` fixed to 1 does. A K-PD driving a
+turnover model, or one with Michaelis–Menten elimination, is an `[odes]` model with
+`init(resp) = KIN / KOUT`, NONMEM's ADVAN13 with `A_0(2)`. Both are anchored against
+NONMEM 7.5.1. See [K-PD Models](model-file/kpd.qmd) for the code, the examples and
+the limitations.
+
+The one choice that matters across tools is the potency parameter. The Pumas tutorial
+writes the effect through $EDK_{50}$ and, after González-Sales et al. (2017), says
+K-PD does not hold for nonlinear elimination. Ooi et al. (2020) traced that bias to
+the $EDK_{50}$ parameterisation: driving the effect by amount through $A_{50}$ was
+unbiased. With linear elimination either works; with nonlinear elimination use
+$A_{50}$ and fix $K_M^*$. The identifiability caveats (Monolix's documentation warns
+of them too) apply in every tool: $K_{DE}$ and $k_{out}$ can swap unless the design
+has several dose levels and both the onset and the offset of the effect.
+
 ## How do I validate a model file without running a full fit?
 
 Use `ferx check`:
