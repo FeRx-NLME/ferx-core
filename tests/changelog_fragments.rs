@@ -964,6 +964,7 @@ fn check_judges_a_long_fragment_by_its_first_line() {
         ("long-ok", "- A fix (#12).\n", None),
         ("long-crlf", "- A fix (#12).\r\n", Some("CR line endings")),
         ("long-two-bullets", "- A fix (#12).\n- Two (#12).\n", Some("must be a single bullet")),
+        ("long-no-ref", "- A fix.\n", Some("no issue/PR reference")),
     ] {
         let o = run(&tree(slot, &[("12.fixed.md", &format!("{first}{rest}"))]), &["check"]);
         match want {

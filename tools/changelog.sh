@@ -235,7 +235,7 @@ cmd_check() {
       continue
     fi
     # A real number: `#0` / `#00` is a placeholder left in, not a reference.
-    if ! [[ $body =~ \#[1-9] ]]; then
+    if ! [[ $body =~ [#][1-9] ]]; then
       echo "changelog.d/$name: no issue/PR reference — cite it as (#NN)" >&2
       errors=$((errors + 1))
       continue
