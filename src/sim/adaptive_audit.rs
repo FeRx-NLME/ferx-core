@@ -215,11 +215,11 @@ impl DecisionAudit<'_> {
                 next_due = interval.map(|i| d.time + i);
             }
         }
-        if stopped_at.is_none() && decisions.len() != spec.at.len() {
+        if stopped_at.is_none() && decisions.len() != schedule.len() {
             return Err(format!(
                 "the log ends after {} of {} decisions without a stop",
                 decisions.len(),
-                spec.at.len()
+                schedule.len()
             ));
         }
         if let Some(r) = rows.next() {
