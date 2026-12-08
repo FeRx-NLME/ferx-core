@@ -299,14 +299,30 @@ fn focei_objective_matches_nonmem() {
     let result = fit(&parsed.model, &pop, &parsed.model.default_params, &options).expect("fit");
     assert!(result.ofv.is_finite(), "OFV {}", result.ofv);
     println!("#3470 FOCEI warnings: {:?}", result.warnings);
-    // The FD-fallback warning is per subject: a tie subject routed to FD would leave the OFV
-    // to the FD path and this anchor blind to the analytic chain (#3510 review r1, row 2).
+    // A tie subject routed to FD would leave the OFV to the FD path and this anchor blind to
+    // the analytic chain (#3510 review r1, row 2); at `outer_maxiter = 0` the FD EBEs give the
+    // same OFV, so only the reported route tells them apart. The model-level route is the
+    // `gradient_method_inner` label: a model put on FD as a whole emits no warning.
+    println!(
+        "#3470 FOCEI routes: inner {:?}, outer {:?}",
+        result.gradient_method_inner, result.gradient_method_outer
+    );
+    assert!(
+        result.gradient_method_inner.to_lowercase().contains("analytic"),
+        "the inner gradient is not analytic: {}",
+        result.gradient_method_inner
+    );
+    // The per-subject route, which that label cannot see, is in the warnings. One phrase per
+    // producer, as it is written:
+    // the inner (`fd_fallback_warning`), the outer (`outer_fd_fallback_warning`) and the
+    // compiled plan (`plan_fd_fallback_warning`) each count the subjects they put on FD.
     let fd: Vec<&String> = result
         .warnings
         .iter()
         .filter(|w| {
-            let l = w.to_lowercase();
-            l.contains("finite difference") || l.contains("fd fallback") || l.contains("falls back")
+            w.contains("use finite-difference inner gradients")
+                || w.contains("could not be given the exact analytic outer gradient")
+                || w.contains("W_PLAN_FD_FALLBACK")
         })
         .collect();
     assert!(fd.is_empty(), "the fit fell back to FD: {fd:?}");
