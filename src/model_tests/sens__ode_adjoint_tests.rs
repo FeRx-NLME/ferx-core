@@ -1469,7 +1469,7 @@ fn ode_time_varying_covariate_on_the_event_walk_matches_reconverged_fd() {
 /// segment the switch crosses in skips them too (its plan does not serve at its own point).
 #[test]
 fn ode_clock_switch_placed_by_a_covariate_records_its_jumps_only_where_it_crosses() {
-    use crate::parser::model_parser::rhs_regcode::kernel_jit::SWITCH_SEGMENTS;
+    use crate::parser::model_parser::rhs_regcode::kernel_jit::{plan_failures, SWITCH_SEGMENTS};
     let src = ODE_TVCOV.replace("  KA = TVKA\n", "  KA = TVKA\n  TOFF = WT / 10.0\n").replace(
         "- (CL/V) * central",
         "- (CL/V) * central * (if (TIME - TOFF >= 3.0) 2.0 else 1.0)",
@@ -1485,6 +1485,7 @@ fn ode_clock_switch_placed_by_a_covariate_records_its_jumps_only_where_it_crosse
     );
     assert!(skipped > 0 && kept > 0, "skipped {skipped}, kept {kept}");
     assert!(worst < 4e-6, "worst relative difference {worst:.2e}");
+    assert!(plan_failures(&model, std::slice::from_ref(&s)).is_none(), "a plan failed");
 }
 
 /// `ODE_TVCOV` with clearance drifting in `TIME`, which keeps the segments off the exact

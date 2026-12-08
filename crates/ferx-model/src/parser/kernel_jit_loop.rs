@@ -458,7 +458,7 @@ pub(super) fn record_segment(
                 *s &= g0[k] * g1[k] > 0.0;
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         SWITCH_SEGMENTS.with(|c| {
             let (s, k) = c.get();
             let skipped = skip.iter().filter(|&&x| x).count();
