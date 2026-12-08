@@ -293,11 +293,12 @@ it.
   `log_additive` mean is refused. So `2 * ETA_E0`, `SCALE * ETA_E0` (even when `SCALE` starts at 0),
   `weight = 1` and `additive(ADD_ERR * SCALE)` are refused however they are written, while a
   log-normal η on a mean that varies, an η through a state or scaled by a covariate or
-  by `TIME`, a proportional or combined error, a `weight =` that reads a row value,
+  by `TIME`, a proportional or combined error (unless its proportional σ is held
+  at 0), a `weight =` that reads a row value,
   `iiv_on_ruv` (which rescales `cs` subject by subject and not the η, unless its η is
   held at a zero variance), and `ar1`/`car1` are not: there the two covariances differ
-  row by row. Nor is a model that holds ρ, σ or the η's ω (`FIX`): the other two are
-  then identified.
+  row by row. Nor is a model that holds ρ, every σ that enters the variance, or the
+  η's ω (`FIX`): the other two are then identified.
 - **`ar1`** is for serial dependence: the correlation decays with the number of
   visits between two rows. On the naproxen data it fits 6 OFV points better than
   `cs` for the same one parameter.

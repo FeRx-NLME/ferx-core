@@ -913,6 +913,68 @@ fn the_eta_gate_reads_the_callers_held_thetas() {
     }
 }
 
+/// #2928 review round 11: which σ is held, and an eta that cancels another at the baselines.
+/// `combined(PROP, ADD_ERR)` with `PROP` (σ slot 0) held at 0 is an additive error whose
+/// `ADD_ERR` is estimated, so it is refused; with `ADD_ERR` held too, or `PROP` held at a
+/// nonzero value, it is not. `ETA_E0 − ETA_B` with `ETA_B`'s ω held cancels along a shared
+/// baseline direction; under a proportional error on a flat mean, stepping `ETA_E0` alone
+/// moves the variance, so it is not refused, while the additive twin is.
+/// `ETA_E0 · (1 + ETA_B − ETA_C)` has a slope in `ETA_E0` of 1 wherever `ETA_B = ETA_C`, as
+/// on a shared baseline, and of `1 + ETA_B − ETA_C` elsewhere, so it is not refused.
+/// Dies under: the σ test reading `sigma_fixed[0]` (the first row), ignoring the FIX flags
+/// (the all-held row), or one baseline shared by every eta (the proportional and the
+/// `ETA_B − ETA_C` rows).
+#[test]
+fn the_eta_gate_reads_the_estimated_sigma_and_each_eta_alone() {
+    let whole: &[&[(f64, f64)]] =
+        &[&[(1.0, 0.0), (1.0, 1.0), (1.0, 2.0)], &[(2.0, 0.0), (2.0, 1.0), (2.0, 2.0)]];
+    let pop = population(whole);
+    let build = |e0: &str, error: &str, extra: &str, flat: bool| {
+        let mut src = intercept_src(e0, error, "cs")
+            .replace("  sigma ADD_ERR", &format!("{extra}  sigma ADD_ERR"));
+        if flat {
+            src = src.replace("theta TVSL(0.5, -10.0, 10.0)", "theta TVSL(0.0, FIX)");
+        }
+        parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
+    };
+    let combined =
+        build("TVE0 + ETA_E0", "combined(PROP, ADD_ERR)", "  sigma PROP ~ 0.1 (sd)\n", false);
+    let prop_at = |v: f64, add_held: bool| {
+        let mut p = combined.default_params.clone();
+        p.sigma.values[0] = v;
+        p.sigma_fixed[0] = true;
+        p.sigma_fixed[1] = add_held;
+        p
+    };
+    let cancelling = |error: &str| {
+        let m = build("TVE0 + ETA_E0 - ETA_B", error, "  omega ETA_B ~ 1.0\n", true);
+        let mut p = m.default_params.clone();
+        let b = m.eta_names.iter().position(|n| n == "ETA_B").expect("ETA_B");
+        p.omega_fixed[b] = true;
+        (m, p)
+    };
+    let product = build(
+        "TVE0 + ETA_E0 * (1 + ETA_B - ETA_C)",
+        "additive(ADD_ERR)",
+        "  omega ETA_B ~ 1.0\n  omega ETA_C ~ 1.0\n",
+        false,
+    );
+    let (prop_m, prop_p) = cancelling("proportional(ADD_ERR)");
+    let (add_m, add_p) = cancelling("additive(ADD_ERR)");
+    let cases = [
+        ("PROP held at 0, ADD_ERR free", &combined, prop_at(0.0, false), 1),
+        ("PROP and ADD_ERR held", &combined, prop_at(0.0, true), 0),
+        ("PROP held at 0.1", &combined, prop_at(0.1, false), 0),
+        ("ETA_E0 - ETA_B, proportional, flat", &prop_m, prop_p, 0),
+        ("ETA_E0 - ETA_B, additive, flat", &add_m, add_p, 1),
+        ("ETA_E0 * (1 + ETA_B - ETA_C)", &product, product.default_params.clone(), 0),
+    ];
+    for (label, m, p, want) in cases {
+        let (errs, _) = eta_gate_at(m, &pop, &p);
+        assert_eq!(errs.len(), want, "{label}: {errs:#?}");
+    }
+}
+
 /// #2928 review round 6: a binary endpoint reads `ETA_E0` without ρ or σ, so it can identify
 /// ω on its own; the eta gate stays quiet (`E_RESIDUAL_CORRELATION_SCOPE` refuses the model,
 /// for its own reason). `[binary_model]` needs the `survival` feature.

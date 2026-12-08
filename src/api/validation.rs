@@ -5379,7 +5379,7 @@ fn subject_partition_match(
         || model.has_non_gaussian()
         || !model.residual_error_eta.is_none_or(inert_ruv_eta)
         || fixed(&params.theta_fixed, serial.rho_theta)
-        || fixed(&params.sigma_fixed, 0)
+        || !residual_scale_is_estimated(model, population, params)
     {
         return None;
     }
@@ -5401,6 +5401,40 @@ fn subject_partition_match(
     (!hit.effects.is_empty()).then_some(hit)
 }
 
+/// Whether some σ the fit estimates moves the residual variance (#2928): with every σ that
+/// enters it held, `σ²` is known and the diagonal `σ² + ω²` and the off-diagonal `ρσ² + ω²`
+/// identify ρ and ω. Read off the variance of the first observed subject at the initial θ and
+/// η = 0, each free σ moved in turn, so a held σ that does not enter (`combined(PROP, ADD)`
+/// with `PROP` held at 0 still estimates `ADD`) and a σ in any slot are told apart alike.
+fn residual_scale_is_estimated(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+) -> bool {
+    let Some(s) = population.subjects.iter().find(|s| !s.obs_times.is_empty()) else {
+        return false;
+    };
+    let f =
+        crate::pk::compute_predictions_with_tv(model, s, &params.theta, &vec![0.0; model.n_eta]);
+    let (keys, mult) = (model.error_spec.obs_keys(s), model.ruv_obs_mult(s, &params.theta));
+    let variance = |sigma: &[f64]| {
+        crate::stats::residual_error::compute_r_diag_maybe_scaled(
+            &model.error_spec,
+            &f,
+            &keys,
+            sigma,
+            mult.as_deref(),
+        )
+    };
+    let held = variance(&params.sigma.values);
+    (0..params.sigma.values.len()).any(|k| {
+        if params.sigma_fixed.get(k).copied().unwrap_or(false) {
+            return false;
+        }
+        let mut sigma = params.sigma.values.clone();
+        sigma[k] += 0.1 * (1.0 + sigma[k].abs());
+        variance(&sigma) != held
+    })
+}
+
 /// How closely two slopes, or two residual variances, must agree to count as one (#2928),
 /// relative to their size and the prediction's. An algebraic or ODE prediction moved by an
 /// additive eta changes by the same amount to rounding; a coefficient that varies at all
@@ -5420,15 +5454,17 @@ const AFFINE_PROBES: usize = 12;
 /// This is checked on the model's own predictions, not read off its syntax, so every way of
 /// writing a model (functions, `if`, states, covariates, per-`CMT` readouts) is covered
 /// alike. At the initial θ and at two more points with every free θ moved within its bounds
-/// ([`theta_points`]), all etas are set to [`AFFINE_PROBES`] baselines between −1.5 and 1.5
-/// standard deviations (clamped to [0.1, 1]), and from each one every eta is stepped by
-/// between 0.5 and 1.5 of them. The slope `Δf / Δη` must be the same on every observation,
-/// from every baseline and for every step, and the variance the same at every baseline. The
+/// ([`theta_points`]), the etas are set to [`AFFINE_PROBES`] baselines between −1.5 and 1.5
+/// standard deviations (clamped to [0.1, 1]), a different one for each eta so that no two
+/// cancel, and from each one every eta is stepped by between 0.5 and 1.5 of them. The slope
+/// `Δf / Δη` must be the same on every observation, from every baseline and for every step,
+/// and the variance the same at every baseline, which moves every eta at once. The
 /// baselines and steps are irrational fractions that differ between θ points, so an
 /// expression nonlinear in η (`exp(η)`, `|η|`, a polynomial) would have to match an affine
 /// one at a dozen unrelated pairs per point to pass. For a polynomial that is exact: at each
 /// point the twelve secant slopes of `η², …, η¹²` and a constant are linearly independent
-/// (measured: full rank to 1e-10), so one of degree 12 or less whose slopes all agree is
+/// (measured for each of the first 16 etas: full rank to 1e-10), so one of degree 12 or
+/// less whose slopes all agree is
 /// affine. An η-dependent variance
 /// (a proportional error on a flat mean) differs between baselines. A coefficient or a
 /// variance that is not one number for all θ almost surely differs at a moved θ, even where
@@ -5440,6 +5476,7 @@ fn etas_shifting_every_row_alike(
     const GOLDEN: f64 = 0.618_033_988_749_895;
     const ROOT2: f64 = 0.414_213_562_373_095;
     const ROOT3: f64 = 0.732_050_807_568_877;
+    const ROOT5: f64 = 0.236_067_977_499_790;
     let n_eta = model.n_eta;
     let sd: Vec<f64> = (0..n_eta)
         .map(|k| params.omega.matrix.get((k, k)).map_or(1.0, |v| v.max(0.0).sqrt()).clamp(0.1, 1.0))
@@ -5455,9 +5492,16 @@ fn etas_shifting_every_row_alike(
         let mut variance = None;
         for j in 0..AFFINE_PROBES {
             let (j, p) = (j as f64, point as f64);
-            let base = 3.0 * (j * GOLDEN + p * ROOT2 + 0.5).fract() - 1.5;
             let step = 0.5 + (j * ROOT3 + p * GOLDEN).fract();
-            let eta0: Vec<f64> = sd.iter().map(|s| base * s).collect();
+            // Each eta its own baseline, so no two can cancel along a shared direction.
+            let eta0: Vec<f64> = sd
+                .iter()
+                .enumerate()
+                .map(|(k, s)| {
+                    let k = k as f64;
+                    s * (3.0 * (j * GOLDEN + p * ROOT2 + k * ROOT5 + 0.5).fract() - 1.5)
+                })
+                .collect();
             for s in population.subjects.iter().filter(|s| !s.obs_times.is_empty()) {
                 let f0 = predict(model, s, &theta, &eta0);
                 let r = crate::stats::residual_error::compute_r_diag_maybe_scaled(
