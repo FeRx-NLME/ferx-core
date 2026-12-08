@@ -5454,7 +5454,7 @@ const AFFINE_PROBES: usize = 12;
 /// This is checked on the model's own predictions, not read off its syntax, so every way of
 /// writing a model (functions, `if`, states, covariates, per-`CMT` readouts) is covered
 /// alike. At the initial θ and at two more points with every free θ moved within its bounds
-/// ([`theta_points`]), the etas are set to [`AFFINE_PROBES`] baselines between −1.5 and 1.5
+/// ([`theta_points`]), with every free σ moved too ([`sigma_at_point`]), the etas are set to [`AFFINE_PROBES`] baselines between −1.5 and 1.5
 /// standard deviations (clamped to [0.1, 1]), a different one for each eta so that no two
 /// cancel, and from each one every eta is stepped by between 0.5 and 1.5 of them. The slope
 /// `Δf / Δη` must be the same on every observation, from every baseline and for every step,
@@ -5487,6 +5487,7 @@ fn etas_shifting_every_row_alike(
         (v - first).abs() <= SAME_SHIFT_RTOL * (first.abs() + size.abs())
     };
     for (point, theta) in theta_points(params).into_iter().enumerate() {
+        let sigma = sigma_at_point(params, point);
         // One slope and one variance per θ point: either may depend on θ, never on η.
         let mut slope = vec![None; n_eta];
         let mut variance = None;
@@ -5508,7 +5509,7 @@ fn etas_shifting_every_row_alike(
                     &model.error_spec,
                     &f0,
                     &model.error_spec.obs_keys(s),
-                    &params.sigma.values,
+                    &sigma,
                     model.ruv_obs_mult(s, &theta).as_deref(),
                 );
                 if !r.iter().all(|&v| admit(&mut variance, v, v)) {
@@ -5530,6 +5531,29 @@ fn etas_shifting_every_row_alike(
         alive.retain(|&k| slope[k].is_some_and(|d: f64| d != 0.0));
     }
     alive
+}
+
+/// The σ values [`etas_shifting_every_row_alike`] reads the variance with at θ point
+/// `point`: `params.sigma` at the initial point, and every free σ moved up by a fixed
+/// fraction between 10% and 30% of `1 + |σ|` at the others, as [`theta_points`] moves θ. A
+/// free σ that starts at 0 (`combined(PROP, ADD)` with `PROP ~ 0`) enters the variance
+/// there, so its row-to-row shape is seen; a held one keeps its value.
+fn sigma_at_point(params: &ModelParameters, point: usize) -> Vec<f64> {
+    let values = &params.sigma.values;
+    if point == 0 {
+        return values.clone();
+    }
+    values
+        .iter()
+        .enumerate()
+        .map(|(k, &v)| {
+            if params.sigma_fixed.get(k).copied().unwrap_or(false) {
+                return v;
+            }
+            let stride = (k + 1) as f64 * 0.618_033_988_75 + point as f64 * 0.414_213_562_37;
+            v + (0.1 + 0.2 * stride.fract()) * (1.0 + v.abs())
+        })
+        .collect()
 }
 
 /// The θ points [`etas_shifting_every_row_alike`] checks: `params.theta`, and twice every

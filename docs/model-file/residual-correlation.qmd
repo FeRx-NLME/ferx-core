@@ -284,7 +284,8 @@ it.
   subjects in only some subjects warn with
   `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA`. The check runs on the model's
   own predictions, not its syntax: at the initial θ and at two points with every
-  free θ moved within its bounds, moving the η must shift every observation of every
+  free θ moved within its bounds (and every free σ, so one starting at 0
+  counts), moving the η must shift every observation of every
   subject by the same amount per unit of η, from a dozen baselines and step sizes
   alike (so `exp(η)`, `|η|` and polynomials in η pass through), and the residual
   variance must be one number on every observation and at every baseline (so a

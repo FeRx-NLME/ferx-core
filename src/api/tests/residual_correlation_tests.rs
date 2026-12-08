@@ -921,8 +921,11 @@ fn the_eta_gate_reads_the_callers_held_thetas() {
 /// moves the variance, so it is not refused, while the additive twin is.
 /// `ETA_E0 · (1 + ETA_B − ETA_C)` has a slope in `ETA_E0` of 1 wherever `ETA_B = ETA_C`, as
 /// on a shared baseline, and of `1 + ETA_B − ETA_C` elsewhere, so it is not refused.
-/// Dies under: the σ test reading `sigma_fixed[0]` (the first row), ignoring the FIX flags
-/// (the all-held row), or one baseline shared by every eta (the proportional and the
+/// Free from 0, `PROP` moves the variance row by row once estimated, so that twin is not
+/// refused.
+/// Dies under: the σ test reading `sigma_fixed[0]` (the first row), `sigma_at_point` keeping
+/// a free σ at its initial value (the free-from-0 row), ignoring the FIX flags (the all-held
+/// row), or one baseline shared by every eta (the proportional and the
 /// `ETA_B − ETA_C` rows).
 #[test]
 fn the_eta_gate_reads_the_estimated_sigma_and_each_eta_alone() {
@@ -946,6 +949,11 @@ fn the_eta_gate_reads_the_estimated_sigma_and_each_eta_alone() {
         p.sigma_fixed[1] = add_held;
         p
     };
+    let prop_free_zero = {
+        let mut p = combined.default_params.clone();
+        p.sigma.values[0] = 0.0;
+        p
+    };
     let cancelling = |error: &str| {
         let m = build("TVE0 + ETA_E0 - ETA_B", error, "  omega ETA_B ~ 1.0\n", true);
         let mut p = m.default_params.clone();
@@ -963,6 +971,7 @@ fn the_eta_gate_reads_the_estimated_sigma_and_each_eta_alone() {
     let (add_m, add_p) = cancelling("additive(ADD_ERR)");
     let cases = [
         ("PROP held at 0, ADD_ERR free", &combined, prop_at(0.0, false), 1),
+        ("PROP free from 0 (review round 12)", &combined, prop_free_zero, 0),
         ("PROP and ADD_ERR held", &combined, prop_at(0.0, true), 0),
         ("PROP held at 0.1", &combined, prop_at(0.1, false), 0),
         ("ETA_E0 - ETA_B, proportional, flat", &prop_m, prop_p, 0),
