@@ -47,8 +47,8 @@ When working on any branch other than `main`, use `EnterWorktree` at the start o
 ```
 ferx-core/                       # repo root = ferx-core package + workspace root
 ├─ Cargo.toml                    # [package] ferx-core + [workspace] members
-├─ src/                          # the engine
-├─ api/ferx-core-public-api.txt  # public-API baseline, diffed in CI
+├─ src/                          # estimators, fit orchestration, and the public facade
+├─ api/                          # both public-API baselines, diffed in CI
 └─ crates/
    ├─ ferx-model/                # the model/numerics layer; ferx-core re-exports it (#3041)
    ├─ ferx-tools/                # depends on ferx-core
@@ -59,23 +59,24 @@ ferx-core/                       # repo root = ferx-core package + workspace roo
 ```
 
 - **The root package must stay `ferx-core`, and `ferx-tools` and `ferx-search` must stay at `crates/ferx-tools` and `crates/ferx-search`.** ferx-r's Makevars looks for all three there; moving any of them breaks its local builds.
-- **Boundary rule.** `ferx-core` = one model, one dataset, one fit. `ferx-tools` = many fits of a given model (bootstrap, GAM screening, the `run_in_lanes` fit queue). `ferx-search` = many fits over a space of models (the `.ferxsearch` layer and the search tools). If it calls `fit()` more than once, it is not core. Statistical kernels (npde, CWRES, shrinkage, covariance/SE, SIR, FREM, VPC statistics) stay in core. `ferx-cli` is thin: argument parsing, printing, exit codes. The dependency is strictly one-way, `ferx-search` → `ferx-tools` → `ferx-core`: neither `ferx-tools` nor `ferx-core` ever depends on `ferx-search`, not even as a dev-dependency or through a re-export (#3185), and `ferx-core` never depends on a member (both pinned by `tests/public_api_boundary.rs`). `docs-lint` and `patterns-lint` (source-pattern lints over test code, #2634; rules and baseline in `tools/lint-rules/`) depend on no workspace crate and nothing depends on them, which keeps their CI jobs fast (#969).
-- **Licenses follow the boundary** (#3183). `ferx-search` is LGPL-3.0-or-later (it follows Pharmpy's behaviour; see its `NOTICE`); `ferx-core`, `ferx-tools` and the `ferx-cli` source are MIT. This is the second reason the arrow points one way: MIT crates must never depend on `ferx-search`, and code moved from `ferx-search` into an MIT crate needs its authors' agreement. Every `.rs` file under `crates/ferx-search` starts with `// SPDX-License-Identifier: LGPL-3.0-or-later`. A `Cargo.lock` change that adds or bumps a dependency of `ferx-cli` means regenerating `crates/ferx-cli/THIRD-PARTY-NOTICES.txt` with `tools/third-party-notices.py` (`ferx --licenses` prints it). `tools/preflight.sh licenses` checks all of this.
+- **Boundary rule.** `ferx-model` owns model compilation and numerical kernels. `ferx-core` owns fitting one model to one dataset, including estimation and fit-dependent statistics such as NPDE. `ferx-tools` owns many fits of a given model (bootstrap, GAM screening, the `run_in_lanes` fit queue). `ferx-search` owns many fits over a space of models (the `.ferxsearch` layer and search tools). `ferx-cli` handles argument parsing, printing, and exit codes. Library dependencies point down the stack: `ferx-search` → `ferx-tools` → `ferx-core` → `ferx-model`. `ferx-model` is the only workspace crate `ferx-core` may depend on. Keep workspace dependencies out of `ferx-model`, including dev-dependencies. `tests/public_api_boundary.rs` guards the core/tool/search API boundaries and the `ferx-model` version pin. Keep `docs-lint` and `patterns-lint` independent of the workspace crates in both directions so their CI jobs stay fast (#969, #2634).
+- **Licenses follow the boundary** (#3183). `ferx-search` is LGPL-3.0-or-later (see its `NOTICE`). `ferx-model`, `ferx-core`, `ferx-tools`, and the `ferx-cli` source are MIT. Keep the engine and tools libraries independent of `ferx-search`. The CLI links it through `ferx-cli/search`. Moving code from `ferx-search` into an MIT crate requires its authors' agreement. Every `.rs` file under `crates/ferx-search` starts with `// SPDX-License-Identifier: LGPL-3.0-or-later`. A `Cargo.lock` change that adds or bumps a dependency of `ferx-cli` means regenerating `crates/ferx-cli/THIRD-PARTY-NOTICES.txt` with `tools/third-party-notices.py` (`ferx --licenses` prints it). `tools/preflight.sh licenses` checks all of this.
 - **Widening the public API is a design step.** Any new `pub` item fails the `Public API baseline` CI job until the baseline is regenerated in the same PR (`tools/update-public-api.sh`, `--check` is what CI runs; #1114). Say in the PR description which tool needs each added item and why the existing surface does not suffice.
   - **No `#[doc(hidden)] pub`.** `cargo public-api` omits such items, so it bypasses the gate; `tests/public_api_boundary.rs` bans it. An item is either public API or `pub(crate)`.
   - Anything `ferx-tools` or `ferx-search` needs must also make sense from ferx-r, which consumes `ferx-core` as an ordinary external crate.
-- **Feature flags belong to `ferx-core`**, so workspace-wide or member-scoped commands must package-qualify them: `--features ferx-core/ci`, not `--features ci` (which fails with `none of the selected packages contains this feature`). The one member feature is `ferx-cli/search` (model search, default-on, #3187): a `--no-default-features` command covering `ferx-cli` must name it, or the search subcommands drop out (`tests/preflight_owns_the_fast_gates.rs` enforces it).
+- **Engine features are forwarded by `ferx-core` to `ferx-model`.** With both engine packages selected, use their shared feature names, as in `tools/preflight.sh`. For a command scoped to a consumer package, qualify the engine features with `ferx-core/`, for example `--features ferx-core/ci`. Keep the `ferx-model/test-support` feature on the `ferx-core` dev-dependency. The default CLI includes `ferx-cli/search`. Include that feature explicitly in the CLI preflight commands that use `--no-default-features` (`tests/preflight_owns_the_fast_gates.rs`, #3187).
 
 **`ferx-model`: the layer below the estimators (#3041).** The data types, the parser and its
 JIT, the closed-form and ODE engines, the sensitivities, the likelihood kernels and the data
-reader / output writer live in `crates/ferx-model`, so its lib and lib-test compile in parallel
-with `ferx-core`'s and an edit above it does not recompile it (lib-test build −59%, measured).
-Four rules:
+reader and output writer live in `crates/ferx-model/src/`. Edit the implementation there when
+changing a moved module. Its library can be reused after edits confined to `ferx-core`.
 
-- **Nothing in `ferx-model` names `ferx-core`** (an estimator, `api`, `io::fitrx`). Move the
-  piece down, or inject it: the one hook is the `.fitrx` reader for `[priors] from_fit`.
-- **`ferx-core`'s public API does not change.** Its moved modules are inline facades that
-  `pub use` exactly the baseline's items. `tools/update-public-api.sh` gates both
+- **`ferx-model` must stay independent of `ferx-core`.** Keep estimators, `api`, and `io::fitrx`
+  in `ferx-core`. The parser's `.fitrx` reader for `[priors] from_fit` is injected by
+  `ferx-core` at its parsing and bundle entry points.
+- **Keep `ferx-core` as the consumer API.** Its moved modules are inline facades with explicit
+  public re-exports. Keep implementation changes in `ferx-model` and preserve those re-export
+  paths unless making an intentional API change. `tools/update-public-api.sh` gates both
   `api/ferx-core-public-api.txt` and `api/ferx-model-public-api.txt` (the shape of every item
   ferx-core re-exports, which `cargo public-api` lists in ferx-core as bare `pub use` lines).
 - **A crate-private member ferx-core needs stays `pub(crate)`** and is reached through the
@@ -85,6 +86,9 @@ Four rules:
   is everything that reads it** (a hook set by a test and read only under `cfg(test)` tests
   nothing). A `ferx-model` unit test that needs `fit()` lives in `src/model_tests/`, mounted at
   its original module path so libtest filters still match.
+- **Version the engine crates together.** Keep `ferx-model`'s version equal to `ferx-core`'s
+  and keep the normal dependency pinned to that exact version. Publish `ferx-model` before
+  the matching `ferx-core` release.
 
 
 ## First-time setup
@@ -110,7 +114,7 @@ CI's `Check`, `Clippy`, `Format`, `Rustdoc`, `Changelog`, `Licenses`, `Docs lint
 Things to know:
 
 - Clippy runs `--all-targets -- -Dunused`. `cargo clippy` exits 0 on warnings, so `-Dunused` is what turns a left-behind import/item into a failure (#1470). It is deliberately not `-Dwarnings` (hundreds of style findings, and CI installs the current stable, whose lint set moves with each release). Fix an unused-item error by deleting the item. The gate's limits: `dead_code` never fires on a `pub` item; under `--all-targets` a test-only reader counts as a use; an unused item inside a `slow-tests` body is not compiled. `-Dunused` also promotes `unused_macro_rules`. "Used" is per feature set: an item read only from a `#[cfg(feature = "survival")]` body is dead in the default build ferx-r ships, so the group also lints `--lib` alone under `ci`, where a test-only reader does not count (#2075) — gate such an item on the same feature as its reader.
-- `rustdoc` (doc comments in `src/**`) and `docs` (the `.qmd` linter) are different gates. Fix an intra-doc link that is broken **or resolves to a `pub(crate)` item** at the link — inline code for an internal target, a resolvable path for a public one — never with a crate-level `#![allow(rustdoc::...)]`.
+- `rustdoc` checks both engine crates and `docs` checks `.qmd` files. Fix broken intra-doc links at the link. Use inline code for internal targets and resolvable paths for public targets. A reference from `ferx-model` to an item defined in `ferx-core` needs inline code. Keep the rustdoc lint active for the whole crate.
 
 ## Build & Run Commands
 
@@ -127,7 +131,7 @@ The binary is called `ferx` and outputs `{model}-fit.yaml` (estimates) and `{mod
 
 Put a new test in the lowest tier whose constraints it fits.
 
-**Tier 1 — Fast unit tests** (`#[cfg(test)]` modules in `src/**/*.rs`). Test the smallest helper that isolates the behaviour; avoid calling `fit()`. Run with `cargo test --lib`; must stay fast. In the largest files the test module lives in a sibling file (`#[cfg(test)] #[path = "<file>_tests.rs"] mod tests;`) — **add new tests to the sibling when one exists.** api's siblings live under `src/api/tests/`. A module-scope `#[cfg(test)]` helper stays in the parent.
+**Tier 1 — Fast unit tests** (`#[cfg(test)]` modules under `src/` and `crates/ferx-model/src/`). Test the smallest helper that isolates the behaviour and avoid calling `fit()`. Run both unit suites with `cargo test --lib -p ferx-core -p ferx-model`, or select the package that owns the test for a focused run. In the largest files the test module lives in a sibling file (`#[cfg(test)] #[path = "<file>_tests.rs"] mod tests;`) — **add new tests to the sibling when one exists.** api's siblings live under `src/api/tests/`. A module-scope `#[cfg(test)]` helper stays in the parent.
 
 **Tier 2 — Integration tests** (`tests/*.rs`). Call the public API but return immediately (`Ok` after a handful of outer iterations, or `Err`). No convergence loops. Run on every PR (coverage shards) and nightly.
 
