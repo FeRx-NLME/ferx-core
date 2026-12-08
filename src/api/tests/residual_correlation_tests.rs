@@ -659,8 +659,8 @@ fn the_eta_finding_is_refused_only_in_the_plain_case() {
         "The model is not refused, because its residual error is not a plain `additive(σ)` \
          with every θ and σ estimated, where the check is certain; expect wide standard \
          errors on ρ and that variance.",
-        "Use `ar1` or `car1`, group the line by a column that splits subjects, or drop the \
-         random effect.",
+        "Use `ar1` or `car1` (when subjects have rows at more than one lag), group the line \
+         by a column that splits subjects, or drop the random effect.",
     ] {
         assert!(msg.contains(sentence), "missing {sentence:?} in {msg}");
     }
@@ -693,8 +693,9 @@ fn cs_over_whole_subjects_next_to_an_additive_eta_is_refused() {
         "random effect ETA_E0 shifts the prediction of all of a subject's rows by the same \
          amount",
         "so ρ and the variance of ETA_E0 are not identified together",
-        "Use `ar1` or `car1`, whose correlation decays with the lag, group the line by a \
-         column that splits subjects, or drop the random effect.",
+        "Use `ar1` or `car1`, whose correlation decays with the lag (when subjects have rows \
+         at more than one lag), group the line by a column that splits subjects, or drop the \
+         random effect.",
     ] {
         assert!(msg.contains(sentence), "missing {sentence:?} in {msg}");
     }
@@ -719,8 +720,8 @@ fn cs_over_whole_subjects_next_to_an_additive_eta_is_refused() {
 /// #2928: blocks that are the whole subject in some subjects but split the others warn
 /// with the count, and do not refuse: the split subjects separate ρ from ω². A
 /// one-observation subject is in neither count.
-/// Dies under: the warning's `matched == 0` test dropped (the all-split row), or the
-/// refusal and the warning trading places.
+/// Dies under: `subject_partition_match`'s `matched == 0` return dropped (the all-split
+/// row), or the refusal and the warning trading places.
 #[test]
 fn cs_over_some_whole_subjects_warns_with_the_count() {
     let m = intercept_model("TVE0 + ETA_E0", "additive(ADD_ERR)", "cs");
@@ -787,7 +788,9 @@ fn a_held_rho_sigma_or_omega_lifts_the_eta_gate() {
 /// not at the initial values.
 /// Dies under, in `etas_shifting_every_row_alike`: the variance test dropped (every
 /// error row with 0 that is not about the eta), the shift test dropped (every mean row with
-/// 0), one slope per baseline instead of per θ point (the `exp`, `|η|`, `η²` and cubic
+/// 0), the sign compared across subjects (the ±1 row), the rounding allowance scaled to
+/// the slope by the prediction's size alone (the large-intercept row), one slope per
+/// baseline instead of per θ point (the `exp`, `|η|`, `η²` and cubic
 /// rows), one variance per baseline instead of per θ point (the flat proportional row), the
 /// nonzero test dropped (the `0 *` row), or `theta_points` returning the initial θ only (the rows that agree at
 /// the initial values: `ZERO`, `TVSL = 0` and the θ chosen by TIME); in
@@ -839,6 +842,18 @@ fn the_eta_gate_reads_the_models_own_predictions() {
         ("a θ multiple starting at 0", mean("TVE0 + (1 + ZERO) * ETA_E0"), None, 1),
         ("η times a slope θ starting at 0", mean("TVE0 + ETA_E0 * (1 + ZERO * TIME)"), None, 0),
         ("scaled by a covariate", mean("TVE0 + ARM * ETA_E0"), None, 0),
+        ("a covariate sign, ±1 (review round 13)", mean("TVE0 + (3 - 2 * ARM) * ETA_E0"), None, 1),
+        (
+            "a 10% loading on a large intercept (review round 13)",
+            parse(
+                "TVE0 + ETA_E0 * (1 + 0.1 * TIME)",
+                "additive(ADD_ERR)",
+                "",
+                ("theta TVE0(10.0, 0.1, 100.0)", "theta TVE0(1e8, 9e7, 1.1e8)"),
+            ),
+            None,
+            0,
+        ),
         ("exp(η)", mean("TVE0 * exp(ETA_E0)"), None, 0),
         ("|η|", mean("TVE0 + sqrt(ETA_E0 * ETA_E0)"), None, 0),
         ("η²", mean("TVE0 + ETA_E0 * ETA_E0"), None, 0),
@@ -1056,6 +1071,26 @@ fn the_eta_gate_reads_the_estimated_sigma_and_each_eta_alone() {
         let (errs, _) = eta_gate_at(m, &pop, &p);
         assert_eq!(errs.len(), want, "{label}: {errs:#?}");
     }
+}
+
+/// #2928 review round 13: the probe runs the predictor, so it waits for the data to pass
+/// every other check; a model whose data fail one gets that error, not the eta finding (a
+/// dose into a compartment the model lacks could otherwise panic the predictor first).
+/// Dies under: the `model_data_errors` guard in `subject_partition_match` dropped.
+#[test]
+fn the_eta_probe_waits_for_valid_data() {
+    let whole: &[&[(f64, f64)]] =
+        &[&[(1.0, 0.0), (1.0, 1.0), (1.0, 2.0)], &[(2.0, 0.0), (2.0, 1.0), (2.0, 2.0)]];
+    let m = intercept_model("TVE0 + ETA_E0", "additive(ADD_ERR)", "cs");
+    let clean = population(whole);
+    assert_eq!(eta_gate(&m, &clean).0.len(), 1, "the clean data are refused");
+    let mut bad = population(whole);
+    bad.subjects[1].observations[2] = f64::NAN;
+    let rule = crate::types::IovOccasionRule::Column;
+    let errs = super::check_model_data_rule_at(&m, &bad, &rule, &m.default_params);
+    assert!(errs.iter().any(|d| d.code == "E_NONFINITE_DV"), "{errs:#?}");
+    let (found, partial) = eta_gate(&m, &bad);
+    assert!(found.is_empty() && partial.is_empty(), "{found:#?} {partial:#?}");
 }
 
 /// #2928 review round 6: a binary endpoint reads `ETA_E0` without ρ or σ, so it can identify

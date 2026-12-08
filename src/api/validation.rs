@@ -1423,6 +1423,17 @@ pub(crate) fn check_model_data_rule_at(
     model: &CompiledModel, population: &Population, iov_rule: &IovOccasionRule,
     params: &ModelParameters,
 ) -> Vec<Diagnostic> {
+    let mut diags = model_data_errors(model, population, iov_rule, params);
+    diags.extend(residual_correlation_confounded_eta(model, population, iov_rule, params));
+    diags
+}
+
+/// Every check of [`check_model_data_rule_at`] but the #2928 eta probe, which evaluates the
+/// predictor and so runs only on data these pass ([`subject_partition_match`]).
+fn model_data_errors(
+    model: &CompiledModel, population: &Population, iov_rule: &IovOccasionRule,
+    params: &ModelParameters,
+) -> Vec<Diagnostic> {
     let mut diags = check_finite_observations(population);
     diags.extend(check_covariate_model_bound(model));
     diags.extend(check_covariate_levels(model, population));
@@ -1436,7 +1447,6 @@ pub(crate) fn check_model_data_rule_at(
     diags.extend(check_residual_magnitude(model, population));
     diags.extend(check_residual_correlation(model, population, params));
     diags.extend(residual_correlation_confounded(model, population, iov_rule));
-    diags.extend(residual_correlation_confounded_eta(model, population, params));
     // Errors only; the within-occasion-variation *warning* is a separate walk,
     // surfaced by `check_model_data_warnings` so `fit()` reports it too (this
     // list is consumed error-first by `first_error`).
@@ -5292,18 +5302,21 @@ impl PartitionMatch {
 /// subject's rows and `cs` adds `ρσ²`, so only their sum is identified: measured on
 /// `dw_sequential_algebraic/rich.csv`, the objective is −132.318001 with and without the
 /// line while σ and ω² both move. A random effect whose shift varies from row to row
-/// (log-normal, state-borne, scaled by a covariate) is not flagged: its covariance is not
+/// (log-normal, state-borne, scaled by a covariate whose size differs between subjects) is
+/// not flagged: its covariance is not
 /// compound symmetry.
 ///
 /// Refused only in the plain case ([`plainly_additive`]); elsewhere the same finding is
 /// `W_RESIDUAL_CORRELATION_CONFOUNDED_ETA` ([`residual_correlation_likely_confounded_eta`]),
 /// since the probe is numeric and a fatal gate must not block an identified model.
 fn residual_correlation_confounded_eta(
-    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    model: &CompiledModel, population: &Population, iov_rule: &IovOccasionRule,
+    params: &ModelParameters,
 ) -> Vec<Diagnostic> {
-    let (Some(line), Some(hit)) =
-        (residual_correlation_line(model), subject_partition_match(model, population, params))
-    else {
+    let (Some(line), Some(hit)) = (
+        residual_correlation_line(model),
+        subject_partition_match(model, population, iov_rule, params),
+    ) else {
         return Vec::new();
     };
     if !hit.everywhere() || !plainly_additive(model, params) {
@@ -5312,8 +5325,9 @@ fn residual_correlation_confounded_eta(
     vec![Diagnostic::error(
         "E_RESIDUAL_CORRELATION_CONFOUNDED_ETA",
         format!(
-            "{} Use `ar1` or `car1`, whose correlation decays with the lag, group the line by \
-             a column that splits subjects, or drop the random effect.",
+            "{} Use `ar1` or `car1`, whose correlation decays with the lag (when subjects have \
+             rows at more than one lag), group the line by a column that splits subjects, or \
+             drop the random effect.",
             confounded_eta_finding(&line, &hit)
         ),
     )
@@ -5326,11 +5340,13 @@ fn residual_correlation_confounded_eta(
 /// `iiv_on_ruv`). The probe says the two covariances agree there too,
 /// but it samples the model rather than proving it, so the fit goes ahead with a warning.
 fn residual_correlation_likely_confounded_eta(
-    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    model: &CompiledModel, population: &Population, iov_rule: &IovOccasionRule,
+    params: &ModelParameters,
 ) -> Vec<Diagnostic> {
-    let (Some(line), Some(hit)) =
-        (residual_correlation_line(model), subject_partition_match(model, population, params))
-    else {
+    let (Some(line), Some(hit)) = (
+        residual_correlation_line(model),
+        subject_partition_match(model, population, iov_rule, params),
+    ) else {
         return Vec::new();
     };
     if !hit.everywhere() || plainly_additive(model, params) {
@@ -5341,8 +5357,9 @@ fn residual_correlation_likely_confounded_eta(
         &format!(
             "{} The model is not refused, because its residual error is not a plain \
              `additive(σ)` with every θ and σ estimated, where the check is certain; expect \
-             wide standard errors on ρ and that variance. Use `ar1` or `car1`, group the line \
-             by a column that splits subjects, or drop the random effect.",
+             wide standard errors on ρ and that variance. Use `ar1` or `car1` (when subjects \
+             have rows at more than one lag), group the line by a column that splits \
+             subjects, or drop the random effect.",
             confounded_eta_finding(&line, &hit)
         ),
     )]
@@ -5380,14 +5397,16 @@ fn plainly_additive(model: &CompiledModel, params: &ModelParameters) -> bool {
 /// some subjects have one occasion): those carry the covariance twice, the rest separate ρ
 /// from the eta variance, so the model fits.
 fn residual_correlation_partly_confounded_eta(
-    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    model: &CompiledModel, population: &Population, iov_rule: &IovOccasionRule,
+    params: &ModelParameters,
 ) -> Vec<Diagnostic> {
-    let (Some(line), Some(m)) =
-        (residual_correlation_line(model), subject_partition_match(model, population, params))
-    else {
+    let (Some(line), Some(m)) = (
+        residual_correlation_line(model),
+        subject_partition_match(model, population, iov_rule, params),
+    ) else {
         return Vec::new();
     };
-    if m.matched == 0 || m.everywhere() {
+    if m.everywhere() {
         return Vec::new();
     }
     vec![Diagnostic::warning(
@@ -5419,7 +5438,8 @@ fn residual_correlation_partly_confounded_eta(
 /// etas whose variance `params` estimates count: with any one of ρ, σ and ω held, the
 /// diagonal `σ² + ω²` and the off-diagonal `ρσ² + ω²` identify the other two.
 fn subject_partition_match(
-    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    model: &CompiledModel, population: &Population, iov_rule: &IovOccasionRule,
+    params: &ModelParameters,
 ) -> Option<PartitionMatch> {
     let serial = model.residual_serial.as_ref()?;
     let fixed = |flags: &[bool], i: usize| flags.get(i).copied().unwrap_or(false);
@@ -5438,9 +5458,14 @@ fn subject_partition_match(
     let mut hit = partition_match(model, population, "the subject".to_string(), Vec::new(), &|s| {
         vec![0; s.obs_times.len()]
     });
-    // Cost only: with no whole-subject block neither diagnostic fires, so skip the
-    // predictions below.
+    // No whole-subject block: none of the three diagnostics fires.
     if hit.matched == 0 {
+        return None;
+    }
+    // The probe runs the predictor, which assumes data the other checks have passed (a
+    // dose into a compartment the model lacks can panic it); their error is reported
+    // instead.
+    if model_data_errors(model, population, iov_rule, params).iter().any(Diagnostic::is_error) {
         return None;
     }
     let free = (0..model.n_eta)
@@ -5488,17 +5513,23 @@ fn residual_scale_is_estimated(
 }
 
 /// How closely two slopes, or two residual variances, must agree to count as one (#2928),
-/// relative to their size and the prediction's. An algebraic or ODE prediction moved by an
+/// relative to their size. An algebraic or ODE prediction moved by an
 /// additive eta changes by the same amount to rounding; a coefficient that varies at all
 /// varies by far more.
 const SAME_SHIFT_RTOL: f64 = 1e-8;
+
+/// The rounding allowed on top of [`SAME_SHIFT_RTOL`], in units of the prediction's size: a
+/// difference of two predictions of size `f` is exact to a few `ε·|f|`. Relative to the
+/// prediction alone, a loading that varies by 10% could hide under a large intercept
+/// (`1e8 + 0.1·η·TIME`, review round 13).
+const ROUNDING: f64 = 64.0 * f64::EPSILON;
 
 /// How many (baseline, step) pairs [`etas_shifting_every_row_alike`] probes at each θ point.
 const AFFINE_PROBES: usize = 12;
 
 /// The etas among `candidates` whose covariance is the compound symmetry a `cs` line over
-/// whole subjects adds (#2928): the prediction is `g + c·η` with `c` nonzero and one number
-/// on every observation of every subject (on the log scale under a log-transformed error, as
+/// whole subjects adds (#2928): the prediction is `g + c_i·η` with `c_i` nonzero, one number
+/// on every observation of subject `i`, and `|c_i|` one number over every subject (on the log scale under a log-transformed error, as
 /// the predictions are), while the residual variance, magnitude and `weight =` included, is
 /// one number on every observation and for every η. Empty when the variance differs
 /// anywhere.
@@ -5533,15 +5564,19 @@ fn etas_shifting_every_row_alike(
     let sd: Vec<f64> = (0..n_eta)
         .map(|k| params.omega.matrix.get((k, k)).map_or(1.0, |v| v.max(0.0).sqrt()).clamp(0.1, 1.0))
         .collect();
-    // `v` agrees with the first value `slot` saw, to the rounding of a number of size `size`.
+    // `v` agrees with the first value `slot` saw, relatively, beyond the rounding of a
+    // difference of two numbers of size `size`.
     let admit = |slot: &mut Option<f64>, v: f64, size: f64| {
         let first = *slot.get_or_insert(v);
-        (v - first).abs() <= SAME_SHIFT_RTOL * (first.abs() + size.abs())
+        (v - first).abs() <= SAME_SHIFT_RTOL * first.abs() + ROUNDING * size.abs()
     };
     for (point, theta) in theta_points(params).into_iter().enumerate() {
         let sigma = sigma_at_point(params, point);
-        // One slope and one variance per θ point: either may depend on θ, never on η.
+        // One slope size and one variance per θ point: either may depend on θ, never on η.
+        // The sign may differ between subjects (`c_i = ±c` adds the same `c²ω²`), never
+        // within one.
         let mut slope = vec![None; n_eta];
+        let mut own = vec![vec![None; population.subjects.len()]; n_eta];
         let mut variance = None;
         for j in 0..AFFINE_PROBES {
             let (j, p) = (j as f64, point as f64);
@@ -5555,7 +5590,9 @@ fn etas_shifting_every_row_alike(
                     s * (3.0 * (j * GOLDEN + p * ROOT2 + k * ROOT5 + 0.5).fract() - 1.5)
                 })
                 .collect();
-            for s in population.subjects.iter().filter(|s| !s.obs_times.is_empty()) {
+            for (i, s) in
+                population.subjects.iter().enumerate().filter(|(_, s)| !s.obs_times.is_empty())
+            {
                 let f0 = predict(model, s, &theta, &eta0);
                 let r = crate::stats::residual_error::compute_r_diag_maybe_scaled(
                     &model.error_spec,
@@ -5571,9 +5608,11 @@ fn etas_shifting_every_row_alike(
                     let mut eta = eta0.clone();
                     eta[k] += step * sd[k];
                     let f1 = predict(model, s, &theta, &eta);
-                    f1.iter()
-                        .zip(&f0)
-                        .all(|(&f1, &f0)| admit(&mut slope[k], (f1 - f0) / step, f0 / step))
+                    f1.iter().zip(&f0).all(|(&f1, &f0)| {
+                        let c = (f1 - f0) / step;
+                        admit(&mut own[k][i], c, f0 / step)
+                            && admit(&mut slope[k], c.abs(), f0 / step)
+                    })
                 });
                 if alive.is_empty() {
                     return alive;
@@ -7143,8 +7182,18 @@ pub(crate) fn check_model_data_warnings_rule(
     diags.extend(output_mixnum_is_class(model, population));
     diags.extend(residual_correlation_inert(model, population));
     diags.extend(residual_correlation_partly_confounded(model, population, iov_rule));
-    diags.extend(residual_correlation_partly_confounded_eta(model, population, init_params));
-    diags.extend(residual_correlation_likely_confounded_eta(model, population, init_params));
+    diags.extend(residual_correlation_partly_confounded_eta(
+        model,
+        population,
+        iov_rule,
+        init_params,
+    ));
+    diags.extend(residual_correlation_likely_confounded_eta(
+        model,
+        population,
+        iov_rule,
+        init_params,
+    ));
 
     // A compartment-free model (#811) has nothing for a dose to land in, so every
     // dose record the reader parsed is silently dropped from the prediction —

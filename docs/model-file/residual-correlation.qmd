@@ -275,10 +275,10 @@ it.
   declaring a random effect; with a kappa at the grouping, use `ar1` or `car1`.
 - **`cs` over whole subjects and an additive subject η are the same covariance**
   too. When every block is a whole subject (`by ID`, or any column with one value
-  per subject) and an η moves the prediction by a constant multiple of itself
-  (`E0 = TVE0 + ETA_E0`, `y = E0 + SL * TIME`) under an additive error, the η adds
-  `ω²` to every pair of a subject's rows, as `cs` adds `ρσ²`: only the sum is
-  identified. On `tests/data/dw_sequential_algebraic/rich.csv` the objective was
+  per subject) and an η moves the prediction by a constant multiple `c` of itself
+  (`E0 = TVE0 + ETA_E0`, `y = E0 + SL * TIME`, where `c = 1`) under an additive
+  error, the η adds `c²ω²` to every pair of a subject's rows, as `cs` adds `ρσ²`:
+  only the sum is identified. On `tests/data/dw_sequential_algebraic/rich.csv` the objective was
   −132.318001 with and without the line, while σ and ω² both moved.
 
   The check runs on the model's own predictions, not its syntax. At the initial θ
@@ -288,10 +288,13 @@ it.
   polynomials in η are not flagged), and the residual variance must be one number on
   every observation and at every baseline (so a proportional error is not flagged,
   even on a flat mean; under a log-transformed error the shift is read on the log
-  scale). A log-normal η on a mean that varies, an η through a state or scaled by a
-  covariate or by `TIME`, a `weight =` that reads a row value, a free `iiv_on_ruv`
+  scale). The size of the shift must also be the same in every subject; its sign may
+  differ (`c = ±1` adds the same `ω²`). A log-normal η on a mean that varies, an η
+  through a state, scaled by `TIME` or by a covariate whose size differs between
+  subjects, a `weight =` that reads a row value, a free `iiv_on_ruv`
   (which rescales `cs` subject by subject and not the η), and `ar1`/`car1` are not
-  flagged: there the two covariances differ row by row. Nor is a model that holds ρ,
+  flagged: there the two covariances differ row by row (for `ar1`/`car1`, once
+  subjects have rows at more than one lag; with two rows each they confound too). Nor is a model that holds ρ,
   every σ that enters the variance, or the η's ω (`FIX`): the other two are then
   identified.
 
