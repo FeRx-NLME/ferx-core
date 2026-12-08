@@ -2857,11 +2857,12 @@ pub fn exact_eta_jacobian(
 /// [`exact_eta_jacobian`]'s κ columns alone (`n_obs × width`, the BSV η columns left zero),
 /// for callers that already hold the η columns (the IOV linearisation, the
 /// importance-sampling proposal): the subject's first-order plan's (#2786), which carries
-/// every column. `None` without IOV, or where [`exact_eta_jacobian`] declines.
+/// every column. `None` without IOV, under `gradient = fd` (so every caller takes its central
+/// difference, as the η columns do, #3515), or where [`exact_eta_jacobian`] declines.
 pub fn exact_kappa_jacobian(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> Option<DMatrix<f64>> {
-    if model.n_kappa == 0 {
+    if model.n_kappa == 0 || crate::estimation::inner_settings::analytic_inner_common_bail(model) {
         return None;
     }
     let mut jac = exact_eta_jacobian(model, subject, theta, eta)?;
