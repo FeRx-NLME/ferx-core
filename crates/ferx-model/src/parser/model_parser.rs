@@ -19554,8 +19554,8 @@ fn expression_start(ty: &str, line: &str) -> usize {
 /// block goes whole or not at all. No κ goes when it would leave no κ. Every η goes, leaving
 /// none, only when [`may_drop_every_eta`] holds: the file's method chain is FOCE, FOCEI or
 /// Laplace, which fit a model with no η as it is (#3381). SAEM, IMP, IMPMAP and Bayes refuse such
-/// a model, and the Gauss-Newton methods and VI are not reliable on one, so under those the
-/// placeholders stay. A method set at call time meets the no-random-effects refusal, which then
+/// a model, `gn` is start-sensitive on one (`W_GN_NO_RANDOM_EFFECTS`), and the other methods
+/// (`gn_hybrid`, VI) are left as they were, so under those the placeholders stay. A method set at call time meets the no-random-effects refusal, which then
 /// names the placeholders. Returns the one `W_ZERO_FIX_ETA_DROPPED` note, or nothing.
 fn apply_zero_fix_etas(
     extracted: &mut ExtractedBlocks, level_bindings: &LevelBindings,

@@ -46,8 +46,8 @@ fn options(method: EstimationMethod, maxiter: usize) -> FitOptions {
 }
 
 /// Under `focei`, `foce` and `laplace` the placeholder model is the η-free one: no η, no EBE, and
-/// the evaluation, the fit, its θ and its predictions bit for bit. Mutation: restore the
-/// `dropped.len() >= declared` guard and the model keeps two ηs (and the OFVs differ by the
+/// the evaluation, the fit, its θ and its predictions bit for bit. Mutation: make
+/// `may_drop_every_eta` return `false` and the model keeps two ηs (and the OFVs differ by the
 /// `1e-8` floor's residue).
 #[test]
 fn every_placeholder_goes_and_the_fit_is_the_eta_free_one() {
