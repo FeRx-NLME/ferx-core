@@ -2666,7 +2666,9 @@ pub fn simulate_adaptive_from_spec_with_inputs(
             }
             let make = compiled.make_controller.as_ref();
             // Built for every run: `verify` is tested once, where the audit is called, so a
-            // second gate here could not change which runs are audited.
+            // second gate here could not change which runs are audited. The plans are
+            // shared, so a run's audit costs a reference count, not a copy of its plan.
+            let plans: Vec<_> = plans.into_iter().map(|p| p.map(std::sync::Arc::new)).collect();
             Ok(move |i: usize, drawn: &DrawnValues<'_>| match &plans[i] {
                 Some(plan) => {
                     Ok((make(plan), false, Some(DecisionAudit { spec, plan: plan.clone() })))
@@ -2675,7 +2677,8 @@ pub fn simulate_adaptive_from_spec_with_inputs(
                     let plan =
                         oracle_dose_plan(model, &population.subjects[i], spec, exprs, drawn)?;
                     note_absorbed(i, Some(drawn.replicate), &plan);
-                    Ok((make(&plan), true, Some(DecisionAudit { spec, plan })))
+                    let audit = DecisionAudit { spec, plan: std::sync::Arc::new(plan) };
+                    Ok((make(&audit.plan), true, Some(audit)))
                 }
             })
         },

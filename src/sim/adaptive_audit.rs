@@ -27,12 +27,13 @@ use crate::sim::adaptive::{
 };
 use crate::sim::adaptive_control::ADAPTIVE_SIGNAL;
 use std::fmt::Display;
+use std::sync::Arc;
 
 /// What the audit needs of one `(subject, replicate)`: the block's rules and the dose
-/// plan the controller was built from.
+/// plan the controller was built from (shared across a subject's replicates).
 pub(crate) struct DecisionAudit<'s> {
     pub spec: &'s AdaptiveDosingSpec,
-    pub plan: SubjectDosePlan,
+    pub plan: Arc<SubjectDosePlan>,
 }
 
 /// One dose the replay issues: `(amt, cmt, rate)`, `rate = 0` for a bolus.

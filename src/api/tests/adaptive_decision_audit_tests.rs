@@ -316,7 +316,10 @@ fn the_runs_error_names_the_subject_and_a_closure_controller_is_not_audited() {
     let mut ledger = r.ledger.clone();
     ledger[1].amt = 200.0;
     let spec = p.adaptive_dosing.as_ref().expect("block present");
-    let audit = DecisionAudit { spec, plan: spec.literal_dose_plan().expect("numbers") };
+    let audit = DecisionAudit {
+        spec,
+        plan: std::sync::Arc::new(spec.literal_dose_plan().expect("numbers")),
+    };
     let e = audit_decisions(Some(&audit), &r.decisions, &ledger, "7", "sim 1")
         .expect_err("a tampered amount");
     assert_eq!(e.code(), None, "an engine defect carries no `ferx check` code");

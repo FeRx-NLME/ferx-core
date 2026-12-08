@@ -93,7 +93,7 @@ fn bolus_log() -> (Vec<DecisionLogEntry>, Vec<DoseLedgerEntry>) {
 fn audit(
     s: &AdaptiveDosingSpec, decisions: &[DecisionLogEntry], ledger: &[DoseLedgerEntry],
 ) -> Result<(), String> {
-    DecisionAudit { spec: s, plan: plan(s) }.check(decisions, ledger)
+    DecisionAudit { spec: s, plan: Arc::new(plan(s)) }.check(decisions, ledger)
 }
 
 fn bolus_spec() -> AdaptiveDosingSpec {
