@@ -511,8 +511,8 @@ fewer. A block keeps the interpreter if it uses a statement-level `if (cond) { .
 other than the states, the individual parameters, its own intermediate variables, literals and
 the time variables. `sqrt` compiles (as `sqrt(max(x, 0))`, the interpreter's guard, with a
 zero derivative where the argument is not positive), so a
-quasi-steady-state root no longer needs to be written with `^ 0.5` to get native code. Which
-form of that root to write, so that it does not lose precision, is described
+quasi-steady-state root no longer needs to be written with `^ 0.5` to get native code. How
+that root is compiled so that it does not lose precision is described
 [below](#stable-quadratic-root).
 
 Whole fits (FOCEI with the covariance step, one thread) with forward native code alone
@@ -879,34 +879,24 @@ A stiff step is more expensive than an explicit one — it builds the right-hand
 so on a non-stiff one- to three-compartment model RK45 remains faster. Switch only when
 stiffness, not accuracy, is what is capping the step size.
 
-### Write a binding root without cancellation {#stable-quadratic-root}
+### A binding root compiles without cancellation {#stable-quadratic-root}
 
 A quasi-steady-state or binding model usually takes its free concentration as the positive root
 of a quadratic, `0.5 * (B + sqrt(B * B + 4 * KSS * CT))`, with `B = CT - RT - KSS`. When the
 target far exceeds the drug (`B` large and negative), this form subtracts two nearly equal
 numbers. On the model of [#2846](https://github.com/FeRx-NLME/ferx-core/issues/2846)
-(`B ≈ −4e7`, a root near `0.02`) the computed root is off by up to about `3e-8` relative, and by
-up to `2e-5` as `CT` approaches zero. The prediction hardly notices. The analytic gradient does:
-an explicit stepper (`rk45`, and `auto` while it stays explicit) amplifies that noise in the fast
-binding mode into the η-derivatives. At that model's true parameter values (`maxiter = 0`) the
-OFV was 1119 where `vern7` and `rodas5p` give 429.89, and a fit from those values ended with
-three parameters at their lower bounds. Write the same root as
+(`B ≈ −4e7`, a root near `0.02`) the root was off by up to about `3e-8` relative. The prediction
+hardly notices. The analytic gradient does: an explicit stepper (`rk45`, and `auto` while it stays
+explicit) amplifies that noise in the fast binding mode into the η-derivatives, and at that model's
+true parameter values the OFV was 1119 where `vern7` and `rodas5p` give 429.89.
 
-```
-CF = 2 * KSS * CT / (sqrt(B * B + 4 * KSS * CT) - B)    # B < 0: target in excess
-CF = 0.5 * (B + sqrt(B * B + 4 * KSS * CT))             # B ≥ 0: drug in excess
-```
-
-The two lines are the same function, and each is accurate on its own side of `B = 0`: where one
-cancels, the other does not. Use the first when the target is in excess over the whole dosing
-range, the usual case for a quasi-steady-state model. On the #2846 model it gives the right OFV
-under pinned `rk45` with the analytic gradient, and a fit from the true values reaches the same
-optimum as `vern7` (OFV 423.67) in about 30 s on two threads, where `vern7` on the original form
-took about 290 s. That is one model and one start; a fit from a poor start can still stop at a
-local minimum. When `B` changes sign over the dosing range, neither line is accurate on both
-sides; an inline `if (B < 0) ... else ...` joins them, but a branch on a state in `[odes]`
-currently sends every subject to finite-difference derivatives
-([#3350](https://github.com/FeRx-NLME/ferx-core/issues/3350)).
+So `[odes]` compiles every `B + sqrt(B*B + C)` written inline (`sqrt` or `^ 0.5`, `B*B` or `B^2`,
+in either order) as `P + (P*P + C) / (sqrt(B*B + C) - N)`, with `P = max(B, 0)` and
+`N = min(B, 0)`: the same function, accurate for either sign of `B`, with no branch. The model
+file needs no change. Two forms are not matched: a root held in its own variable
+(`S = sqrt(B*B + C)`, then `B + S`), and a difference (`sqrt(B*B + C) - B`, which cancels for
+`B > 0`). For `B < 0` write the first as `CF = 2 * KSS * CT / (S - B)`; it is `0/0` where `B ≥ 0`
+and `KSS * CT = 0`.
 
 ### Letting ferx pick the stepper (`ode_method = auto`) {#letting-ferx-pick-the-stepper-ode_method--auto}
 
