@@ -1935,16 +1935,7 @@ fn twin_states_along_a_changing_timeline_match_the_walk() {
         .expect("the fixture sits inside the tilting domain");
         let (_, per_obs) = twin_walk_obs_states(&model, twin(&model), &subject, &theta, &eta);
         let readouts: Vec<_> = subject.obs_times.iter().map(|&t| Readout::after(t)).collect();
-        let grid = twin_states_on_grid(
-            &model,
-            twin(&model),
-            &subject,
-            &theta,
-            &eta,
-            &subject.covariates,
-            &readouts,
-            &subject.obs_times,
-        );
+        let grid = twin_states_on_grid(&model, twin(&model), &subject, &theta, &eta, &readouts);
         let mut worst = 0.0_f64;
         for (name, got) in [("per-obs", &per_obs), ("grid", &grid)] {
             assert_eq!(got.len(), want.len(), "{kernel} {name}");
@@ -2073,4 +2064,53 @@ fn the_depot_at_a_boundary_is_read_on_the_readouts_side() {
     let kept = depot(0.0, &[6.0], Readout::before(6.0));
     assert!(close(kept, depot(0.0, &[], Readout::after(6.0))) && kept > 1.0, "{kept}");
     assert_eq!(depot(0.0, &[6.0], Readout::after(6.0)), 0.0);
+}
+
+/// #3179 review 3: an `SS=1` record at the `[derived]` grid's right end. The grid reads its
+/// right end as the left limit, so up to and including that point the subject must read
+/// exactly as it does without the record — central, peripheral and depot — while the `After`
+/// read there is past the equilibration (asserted different, so the pair straddles it). The
+/// subject has one parameter set, so its per-observation states take the dense pass; the
+/// grid must not, since that pass samples every time after the events there.
+#[test]
+fn an_ss_record_at_the_grids_right_end_is_read_before_it() {
+    use crate::pk::readouts::Readout;
+    use crate::pk::twin_states_on_grid;
+    let model = model_2cpt_tv("transit");
+    let mut theta = model.default_params.theta.clone();
+    theta[7] = 0.0; // TVLAG: an SS record, not its lagged arrival, is the boundary here.
+    let eta = [0.0];
+    let one = |doses: &[DoseEvent]| {
+        let mut s = subject_from(&[(0.0, 1, 70.0)], &[(9.0, 1, 70.0)]);
+        s.dose_covariates.clear();
+        s.obs_covariates.clear();
+        s.doses = doses.to_vec();
+        s
+    };
+    let bolus = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
+    let ss = DoseEvent::new(8.0, 100.0, 1, 0.0, true, 12.0);
+    let (plain, with_ss) = (one(&[bolus.clone()]), one(&[bolus, ss]));
+    assert!(crate::pk::ode_single_pass(twin(&model), &with_ss));
+    let mut readouts: Vec<Readout> = (0..80).map(|k| Readout::after(k as f64 * 0.1)).collect();
+    readouts.push(Readout::before(8.0));
+    let grid = |s: &Subject, rs: &[Readout]| {
+        twin_states_on_grid(&model, twin(&model), s, &theta, &eta, rs)
+    };
+    let (want, got) = (grid(&plain, &readouts), grid(&with_ss, &readouts));
+    for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+        for i in 0..3 {
+            assert!(g[i].is_finite() && w[i].is_finite(), "{k}/{i}: {g:?} vs {w:?}");
+            assert!(
+                (g[i] - w[i]).abs() <= 1e-12 * w[i].abs(),
+                "readout {k} state {i}: with the SS record {} vs without {}",
+                g[i],
+                w[i]
+            );
+        }
+    }
+    let past = &grid(&with_ss, &[Readout::after(8.0)])[0];
+    let left = &got[readouts.len() - 1];
+    for i in 0..3 {
+        assert!((past[i] / left[i] - 1.0).abs() > 0.05, "state {i}: {past:?} vs {left:?}");
+    }
 }

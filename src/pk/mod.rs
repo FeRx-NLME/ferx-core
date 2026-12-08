@@ -2455,40 +2455,16 @@ fn twin_walk_obs_states(
 }
 
 /// The `[derived]` grid's compartment states of a closed-form transit/IG subject its ODE
-/// `twin` serves, at each of `readouts` (sorted, their times `grid_times`), in the closed
-/// form's layout (#3179) — the grid counterpart of [`compute_predictions_with_states`], on the
-/// same engine: one dense snapshot pass where [`ode_single_pass`], else the twin's
-/// event-driven walk read at each readout under its governing record
-/// ([`readouts::governing_records`]). `cov` is the snapshot's covariates.
-#[allow(clippy::too_many_arguments)]
+/// `twin` serves, at each of `readouts` (sorted), in the closed form's layout (#3179): the
+/// twin's event-driven walk read at each readout on its side and under its governing record
+/// ([`readouts::governing_records`]). Always the walk, never the one-snapshot dense pass the
+/// per-observation states may take: that pass samples every time after the events there, so
+/// the grid's right end — the left limit — would read past an `SS=1` record's equilibration.
 pub(crate) fn twin_states_on_grid(
     primary: &CompiledModel, twin: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
-    cov: &std::collections::HashMap<String, f64>, readouts: &[readouts::Readout],
-    grid_times: &[f64],
+    readouts: &[readouts::Readout],
 ) -> Vec<Vec<f64>> {
     let ode = twin.ode_spec.as_ref().expect("the twin is an ODE model");
-    if ode_single_pass(twin, subject) {
-        let pk = (twin.pk_param_fn)(theta, eta, cov, 0.0);
-        let p = (primary.pk_param_fn)(theta, eta, cov, 0.0);
-        let mut pk_at_dose = Vec::new();
-        compute_dose_pk_params_into(twin, subject, theta, eta, &mut pk_at_dose);
-        let states = crate::ode::predictions::ode_dense_solve_states_reading(
-            ode,
-            &pk.values,
-            crate::ode::predictions::DoseReads::PerDose(&pk_at_dose),
-            subject,
-            grid_times,
-        );
-        let dose_params = |k: usize| pk_at_dose[k].values.as_slice();
-        return twin_states_in_closed_form_layout(
-            ode,
-            subject,
-            dose_params,
-            readouts,
-            |_| volumes_of(&p),
-            states,
-        );
-    }
     let mut walk = TwinWalk::run(primary, twin, subject, theta, eta, readouts);
     let recs = readouts::governing_records(subject, readouts).unwrap_or_default();
     let pr = &walk.primary;
@@ -2502,7 +2478,7 @@ pub(crate) fn twin_states_on_grid(
     walk.map(ode, subject, readouts, volumes, states)
 }
 
-/// Superposition of compartment states at each `subject.obs_times`/// Superposition of compartment states at each `subject.obs_times`
+/// Superposition of compartment states at each `subject.obs_times`
 /// ([`analytical_state_at_times`]).
 pub fn predict_all_states(
     pk_model: PkModel, subject: &Subject, pk_params: &PkParams,

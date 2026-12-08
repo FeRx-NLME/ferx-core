@@ -2555,15 +2555,18 @@ fn twin_served_transit_states_match_the_closed_form() {
 }
 
 /// #3179: the `[derived]` grid integrals of a twin-served transit subject map the twin's
-/// states as the per-observation reads do — on one dense pass (an `SS=1` dose, an infusion)
-/// and on the twin's event-driven walk (a `CL` that reads `TIME`, which before #3179 read
-/// `NaN`). With an observation at every grid point, each grid trapezoid equals the trapezoid
-/// of the per-observation column; `CEN` is the sdtab `IPRED`; nothing is warned. Realised
-/// worst relative gap (macOS arm64) 5.7e-16 on the dense pass (the same steps) and 0 on the
-/// walk (a readout at a record time reads the walk's own state there); bound 1e-12. A bolus
+/// states as the per-observation reads do — for subjects whose observations take one dense
+/// pass (an `SS=1` dose, an infusion) and for ones on the twin's event-driven walk (a `CL`
+/// that reads `TIME`, which before #3179 read `NaN`). The grid always reads the walk, on each
+/// readout's side. With an observation at every grid point, each grid trapezoid equals the
+/// trapezoid of the per-observation column; `CEN` is the sdtab `IPRED`; nothing is warned.
+/// Realised worst relative gap (macOS arm64): 1.8e-7 where the observations took the dense
+/// pass (two integrations at the default tolerances; bound 2e-6) and 0 where they took the
+/// walk too (a readout at a record time reads the walk's own state there; bound 1e-12). A bolus
 /// recorded at the window's end is outside the integral (its right end is the left limit,
-/// review 2), though the observation there counts it. Dropping the grid side's `/ V` or its `depot` misses by the volume,
-/// or by the whole depot AUC.
+/// review 2), though the observation there counts it; the 100 it adds is 3 % of the depot AUC.
+/// Dropping the grid side's `/ V` or its `depot` misses by the volume, or by the whole depot
+/// AUC.
 #[test]
 fn twin_served_transit_grid_integrals_agree_with_the_per_obs_reads() {
     let plain = transit_derived_model(false);
@@ -2641,7 +2644,7 @@ fn twin_served_transit_grid_integrals_agree_with_the_per_obs_reads() {
                 assert!(rel.is_finite(), "non-finite gap {rel}");
                 worst[slot] = worst[slot].max(rel);
                 assert!(
-                    rel < 1e-12,
+                    rel < [2e-6, 1e-12][slot],
                     "{} {auc}: grid {grid} vs per-obs trapezoid {trapz} (rel {rel:e})",
                     sr.id
                 );

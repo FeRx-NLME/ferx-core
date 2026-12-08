@@ -954,9 +954,7 @@ pub(crate) fn compute_extra_output_columns(
                                     subject,
                                     theta,
                                     grid_eta_full,
-                                    grid_cov,
                                     &readouts,
-                                    &grid_times,
                                 )
                             } else if crate::parser::model_parser::compiled_model_uses_time_builtin(
                                 model,
