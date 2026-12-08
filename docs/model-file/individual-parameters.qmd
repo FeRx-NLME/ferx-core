@@ -26,6 +26,8 @@ Each line assigns a PK parameter using an arithmetic expression that can referen
   parse error (`Bad number: 1e`). `[structural_model]` expressions read literals
   the same way.
 
+A parameter name may not start with `__cmt_` (any case): `[derived]` reads `__cmt_<i>` as `compartments[i]`, so the parse refuses it (#3465). The same holds for theta, eta and ODE state names.
+
 ## Evaluation Order
 
 Statements are evaluated top to bottom, so a name must be **declared before it is

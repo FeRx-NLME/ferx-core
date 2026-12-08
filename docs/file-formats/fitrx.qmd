@@ -591,6 +591,12 @@ ID,OCC,kappa_CL,kappa_V
 
 `OCC` is 1-based occasion index per subject.
 
+Rows are matched to subjects by `ID`, here and in `ebes_kappa_<LEVEL>.csv` and
+`conddist.csv`. The data reader starts a new subject wherever `ID` changes, so one ID can
+name two subjects (IDs `1, 2, 1`). Each subject's rows are written as one block, in fit
+order, so the k-th block of such an ID's rows belongs to its k-th subject. A bundle in
+which such an ID's blocks do not match its subjects one to one is refused as corrupt.
+
 ## `conddist.csv`
 
 Present only when the fit ran the SAEM conditional-distribution pass
