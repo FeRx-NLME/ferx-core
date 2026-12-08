@@ -357,6 +357,9 @@ mod simulation_design_covariates_tests;
 #[cfg(test)]
 #[path = "tests/endpoint_routing_tests.rs"]
 mod endpoint_routing_tests;
+#[cfg(test)]
+#[path = "tests/endpoint_state_read_tests.rs"]
+mod endpoint_state_read_tests;
 
 #[cfg(test)]
 #[path = "tests/referenced_role_column_read_tests.rs"]

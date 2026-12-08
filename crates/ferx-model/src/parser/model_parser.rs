@@ -7212,6 +7212,7 @@ pub fn parse_full_model_with(
                 &eta_names,
                 &indiv_stmts,
                 &model.kappa_names,
+                model.derived_state_names(),
                 &model.error_spec,
                 &mut endpoint_stmts,
             )?;
@@ -7248,6 +7249,7 @@ pub fn parse_full_model_with(
                 &eta_names,
                 &indiv_stmts,
                 &model.kappa_names,
+                model.derived_state_names(),
                 &model.error_spec,
                 &mut endpoint_stmts,
             )?;
@@ -9977,7 +9979,8 @@ pub fn parse_event_model_block(
 #[cfg(feature = "survival")]
 pub fn parse_binary_model_block(
     lines: &[String], theta_names: &[String], eta_names: &[String], indiv_stmts: &[Statement],
-    kappa_names: &[String], error_spec: &ErrorSpec, endpoint_stmts: &mut Vec<Statement>,
+    kappa_names: &[String], state_names: &[String], error_spec: &ErrorSpec,
+    endpoint_stmts: &mut Vec<Statement>,
 ) -> Result<
     (
         usize,
@@ -10039,7 +10042,9 @@ pub fn parse_binary_model_block(
                          under the key that names its link"
                     ));
                 }
-                predictor = Some((this, parse_scalar_expression(value, ctx)?));
+                let e = parse_scalar_expression(value, ctx)?;
+                refuse_state_read("binary_model", key, &e, state_names)?;
+                predictor = Some((this, e));
             }
             "link" => {
                 declared_link = Some(match value {
@@ -10144,6 +10149,31 @@ pub fn parse_binary_model_block(
     ))
 }
 
+/// Message prefix of an `E_ENDPOINT_READS_STATE` parse error (#3165).
+pub const ENDPOINT_READS_STATE: &str = "E_ENDPOINT_READS_STATE: ";
+
+/// Refuse a `[count_model]` / `[binary_model]` predictor that reads a PK state (#3165).
+/// The predictor is evaluated from θ, η, covariates, `[individual_parameters]` and `TIME`
+/// only, so a state name parses as a covariate, and the fit then refused it as a column
+/// missing from the data while `ferx check` passed. `state_names` is the model's ODE states,
+/// or its closed-form compartments. The first state in `state_names` order is named.
+#[cfg(feature = "survival")]
+fn refuse_state_read(
+    block: &str, key: &str, expr: &Expression, state_names: &[String],
+) -> Result<(), String> {
+    let mut covs = std::collections::HashSet::new();
+    collect_covariates(expr, &mut covs);
+    match state_names.iter().find(|s| covs.contains(*s)) {
+        None => Ok(()),
+        Some(state) => Err(format!(
+            "{ENDPOINT_READS_STATE}[{block}]: `{key}` reads `{state}`, a PK state. Count and \
+             binary predictors are evaluated from θ, η, covariates, `[individual_parameters]` \
+             values and `TIME` only, not from PK states. Use an exposure summary from \
+             `[individual_parameters]` instead (e.g. `AUC = DOSE / CL`)."
+        )),
+    }
+}
+
 /// Parse one `[count_model]` block — a Poisson / negative-binomial count endpoint (#2877).
 /// Mirrors [`parse_binary_model_block`] with a mean expression (and, for a negative
 /// binomial, a size expression) in place of the linear predictor.
@@ -10157,11 +10187,12 @@ pub fn parse_binary_model_block(
 ///   (variance `λ + λ²/r`; the dispersion is `α = 1/r`)
 ///
 /// Every expression reads the `[binary_model]` namespace: θ, η, covariates,
-/// `[individual_parameters]` and `TIME` (per record).
+/// `[individual_parameters]` and `TIME` (per record), never a PK state (#3165).
 #[cfg(feature = "survival")]
 pub fn parse_count_model_block(
     lines: &[String], theta_names: &[String], eta_names: &[String], indiv_stmts: &[Statement],
-    kappa_names: &[String], error_spec: &ErrorSpec, endpoint_stmts: &mut Vec<Statement>,
+    kappa_names: &[String], state_names: &[String], error_spec: &ErrorSpec,
+    endpoint_stmts: &mut Vec<Statement>,
 ) -> Result<
     (
         usize,
@@ -10237,13 +10268,17 @@ pub fn parse_count_model_block(
                          or as `log_lambda = …`"
                     ));
                 }
-                mean = Some((this, parse_scalar_expression(value, ctx)?));
+                let e = parse_scalar_expression(value, ctx)?;
+                refuse_state_read("count_model", key, &e, state_names)?;
+                mean = Some((this, e));
             }
             "r" => {
                 if size.is_some() {
                     return Err("[count_model]: `r` is given twice".to_string());
                 }
-                size = Some(parse_scalar_expression(value, ctx)?);
+                let e = parse_scalar_expression(value, ctx)?;
+                refuse_state_read("count_model", key, &e, state_names)?;
+                size = Some(e);
             }
             other => {
                 return Err(format!(

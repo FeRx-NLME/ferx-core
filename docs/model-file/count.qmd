@@ -45,7 +45,10 @@ The constant `ln Γ(k+1)` is kept, so the OFV is the full `−2 log L` — NONME
 
 Every expression reads the same namespace as a `[binary_model]` predictor: θ, η,
 covariates (each record's own value, as a `$PRED` reads the current record), values from
-`[individual_parameters]`, and `TIME`. A count-only model needs no `[structural_model]`,
+`[individual_parameters]`, and `TIME`. It does **not** read PK states: a mean or size
+that names an ODE state or a closed-form compartment (`log_lambda = … central / V`) is
+refused when the model is parsed, with `E_ENDPOINT_READS_STATE`. Put an exposure summary
+in `[individual_parameters]` instead (`AUC = DOSE / CL`) and read that. A count-only model needs no `[structural_model]`,
 `[error_model]` or `[individual_parameters]` block. `r` is an ordinary θ — write
 `r = R` with `theta R(5, 0.01, 1000)`, or put a covariate or random effect on it.
 A θ level block (`theta PLACEBO[STUDY, TIME](0.0)`) read bare in the mean is scored at

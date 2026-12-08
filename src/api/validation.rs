@@ -8036,6 +8036,16 @@ pub(crate) fn parse_error_to_diagnostic(err: &str) -> Diagnostic {
             .with_block("parameters");
         }
     }
+    // #3165: a count / binary predictor reading a PK state. The message opens with its
+    // block (`[count_model]: ` / `[binary_model]: `), so no `.with_block()`.
+    #[cfg(feature = "survival")]
+    if let Some(at) = err.find(crate::parser::model_parser::ENDPOINT_READS_STATE) {
+        let prefix = crate::parser::model_parser::ENDPOINT_READS_STATE;
+        return Diagnostic::error(
+            prefix.trim_end_matches(": "),
+            err[at + prefix.len()..].to_string(),
+        );
+    }
     if let Some(rest) = err.strip_prefix("Missing [") {
         if let Some(end) = rest.find(']') {
             let block = &rest[..end];
