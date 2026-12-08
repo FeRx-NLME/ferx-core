@@ -121,6 +121,44 @@ fn predictor_reading_a_pk_state_through_an_individual_parameter_is_refused() {
     }
 }
 
+/// A `compartments[N]` read lowers to an unbound `__cmt_N` variable, not a covariate, and
+/// the endpoint compiled it as a silent `0.0` (review round 2). It is refused too, read
+/// directly and through an `[individual_parameters]` value, on both engines and for every
+/// key, named as written.
+#[test]
+fn predictor_reading_compartments_index_is_refused() {
+    for head in [ODE_HEAD, ANALYTIC_HEAD] {
+        let indirect_head =
+            head.replace("  KA = TVKA\n", "  KA = TVKA\n  CP = compartments[1] / V\n");
+        assert!(indirect_head.contains("CP = compartments[1]"), "{indirect_head}");
+        for (tail, block, key) in
+            [(COUNT_MEAN, "[count_model]", "`log_lambda`"), (BINARY, "[binary_model]", "`logit`")]
+        {
+            let direct = tail.replace("central / V", "compartments[1] / V");
+            let e = parse_err(&format!("{head}{direct}"));
+            assert!(e.contains(ENDPOINT_READS_STATE), "{e}");
+            assert!(
+                e.contains(&format!("{block}: {key} reads `compartments[1]`, a PK state")),
+                "{e}"
+            );
+            assert!(!e.contains("__cmt_"), "{e}");
+            let via = tail.replace("central / V", "CP");
+            let e = parse_err(&format!("{indirect_head}{via}"));
+            assert!(e.contains(ENDPOINT_READS_STATE), "{e}");
+            assert!(
+                e.contains(&format!(
+                    "{block}: the predictor reads the `[individual_parameters]` value `CP`, \
+                     which reads `compartments[1]`, a PK state"
+                )),
+                "{e}"
+            );
+        }
+        let size = COUNT_SIZE.replace("depot", "compartments[0]");
+        let e = parse_err(&format!("{head}{size}"));
+        assert!(e.contains("[count_model]: `r` reads `compartments[0]`, a PK state"), "{e}");
+    }
+}
+
 /// The negative: the same blocks reading an exposure summary from
 /// `[individual_parameters]` (and a covariate) parse, on both engines.
 #[test]

@@ -10155,15 +10155,35 @@ pub const ENDPOINT_READS_STATE: &str = "E_ENDPOINT_READS_STATE: ";
 
 /// Refuse a `[count_model]` / `[binary_model]` predictor that reads a PK state (#3165).
 /// The predictor is evaluated from θ, η, covariates, `[individual_parameters]` and `TIME`
-/// only, so a state name parses as a covariate, and the fit then refused it as a column
-/// missing from the data while `ferx check` passed. `state_names` is the model's ODE states,
-/// or its closed-form compartments. `reader` names what reads the covariates `covs` (a key,
-/// or an `[individual_parameters]` value). The first state in `state_names` order is named.
+/// only. A state name parses as a covariate, so the fit refused it as a column missing from
+/// the data while `ferx check` passed; a `compartments[N]` read lowers to an unbound
+/// `__cmt_N` variable, which the endpoint compiled as a silent `0.0`. `visit` walks what
+/// `reader` names (a key, or an `[individual_parameters]` value). `state_names` is the
+/// model's ODE states, or its closed-form compartments; the first in that order is named,
+/// else the first `compartments[N]` read in name order.
 #[cfg(feature = "survival")]
 fn refuse_state_read(
-    block: &str, reader: &str, covs: &std::collections::HashSet<String>, state_names: &[String],
+    block: &str, reader: &str, visit: impl FnOnce(&mut dyn FnMut(&Expression)),
+    state_names: &[String],
 ) -> Result<(), String> {
-    match state_names.iter().find(|s| covs.contains(*s)) {
+    let mut covs = std::collections::HashSet::new();
+    let mut cmt_reads = std::collections::BTreeSet::new();
+    visit(&mut |e: &Expression| match e {
+        Expression::Covariate(name) => {
+            covs.insert(name.clone());
+        }
+        Expression::Variable(name) if cmt_prefix_suffix(name).is_some() => {
+            cmt_reads.insert(name.clone());
+        }
+        _ => {}
+    });
+    let state = state_names.iter().find(|s| covs.contains(*s)).cloned().or_else(|| {
+        cmt_reads.into_iter().next().map(|n| match derived_cmt_index(&n) {
+            Some(i) => format!("compartments[{i}]"),
+            None => n,
+        })
+    });
+    match state {
         None => Ok(()),
         Some(state) => Err(format!(
             "{ENDPOINT_READS_STATE}[{block}]: {reader} reads `{state}`, a PK state. Count and \
@@ -10180,9 +10200,7 @@ fn refuse_state_read(
 fn refuse_key_state_read(
     block: &str, key: &str, expr: &Expression, state_names: &[String],
 ) -> Result<(), String> {
-    let mut covs = std::collections::HashSet::new();
-    collect_covariates(expr, &mut covs);
-    refuse_state_read(block, &format!("`{key}`"), &covs, state_names)
+    refuse_state_read(block, &format!("`{key}`"), |f| visit_expr_nodes(expr, f), state_names)
 }
 
 /// [`refuse_state_read`] on each `[individual_parameters]` statement the predictor reaches
@@ -10193,12 +10211,10 @@ fn refuse_indiv_state_read(
 ) -> Result<(), String> {
     for stmt in needed {
         let stmt = std::slice::from_ref(stmt);
-        let mut covs = std::collections::HashSet::new();
-        collect_covariates_in_stmts(stmt, &mut covs);
         let names = assigned_vars_in_order(stmt).join("`, `");
         let reader =
             format!("the predictor reads the `[individual_parameters]` value `{names}`, which");
-        refuse_state_read(block, &reader, &covs, state_names)?;
+        refuse_state_read(block, &reader, |f| visit_stmt_nodes(stmt, f), state_names)?;
     }
     Ok(())
 }
