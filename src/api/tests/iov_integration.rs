@@ -2,6 +2,8 @@ use super::fit;
 use super::simulate_with_seed;
 use super::{simulate_with_options, SimOutcome};
 use crate::types::*;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use std::collections::HashMap;
 
@@ -2083,6 +2085,7 @@ fn iov_with_compartments_derived_emits_unsupported_warning() {
             eval: Box::new(|ctx| ctx.compartments.first().copied().unwrap_or(f64::NAN)),
         },
         uses_compartments: true,
+        dense_prediction: false,
     });
     let pop = make_iov_population();
     let opts = fast_opts(EstimationMethod::Foce, Optimizer::Bobyqa, false);
@@ -2147,6 +2150,7 @@ fn analytical_oral_depot_infusion_with_compartments_derived_emits_warning() {
             eval: Box::new(|ctx| ctx.compartments.first().copied().unwrap_or(f64::NAN)),
         },
         uses_compartments: true,
+        dense_prediction: false,
     });
 
     // One subject with an explicit zero-order infusion into the depot (cmt 1):

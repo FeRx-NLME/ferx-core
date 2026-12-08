@@ -49,7 +49,7 @@ threads = 8
 | `groups` | — | the κ blocks by parameter name, with `explicit` |
 | `column` | the base's | the occasion column, checked against the base model's `iov_column` |
 | `block_retries` | `2` | extra starts per κ beyond two in a candidate's largest `block_kappa` |
-| `[rank] type` | `bic` | the BIC(random) — `OFV + n_parameters·ln(n_subjects)`, Pharmpy's `bic_random`; or any other [rank type](search.qmd#ranking-strictness-and-run-settings) |
+| `[rank] type` | `bic` | the BIC(random) — `ofv_data + n_parameters·ln(n_subjects)`, Pharmpy's `bic_random`; or any other [rank type](search.qmd#ranking-strictness-and-run-settings) |
 | `[rank] cutoff` | none | the improvement over its parent a candidate must show |
 
 **The occasions come from the base model.** `prepare_run` reads the

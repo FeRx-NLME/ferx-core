@@ -18,9 +18,9 @@ use crate::covsearch_cmd::{flag, parse_threads, scan_args, value};
 pub const GLOBALSEARCH_USAGE: &str = "\
 Usage: ferx globalsearch <search.ferxsearch> [options]
 
-Global model search — pyDarwin's genetic algorithm, or exhaustive enumeration,
-over one grid of structural and covariate choices, ranked on pyDarwin's
-penalized fitness. The .ferxsearch file names the base model and data, the
+Global model search — a pyDarwin-style genetic algorithm, or exhaustive
+enumeration, over one grid of structural and covariate choices, ranked on a
+pyDarwin-style penalized fitness. The .ferxsearch file names the base model and data, the
 grid as MFL (every structural category is an axis with its values as alleles,
 every `COVARIATE?` pair an axis with `none` and each of its forms), the
 criterion in [rank] (`penalized` by default: OFV + 10 per estimated

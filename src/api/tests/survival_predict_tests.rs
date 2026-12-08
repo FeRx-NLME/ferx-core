@@ -586,7 +586,7 @@ fn supplied_eta_survival_without_etas_is_the_population_curve() {
 
 // ── endpoint order (#2531) ───────────────────────────────────────────────────
 
-use crate::survival::endpoint_order_test_helpers::{EndpointOrderFixture, COMPILES};
+use crate::model_tests::survival::endpoint_order_test_helpers::{EndpointOrderFixture, COMPILES};
 
 /// Each subject's CMT blocks, in the order `predict_survival` emitted them.
 fn cmt_blocks(rows: &[SurvivalPredictionResult]) -> Vec<(String, Vec<usize>)> {
@@ -655,7 +655,7 @@ fn predict_survival_rows_are_in_ascending_cmt_order_on_every_compile() {
 /// Mutation: as for the row-order test, at the same site.
 #[test]
 fn predict_survival_cif_bits_are_the_same_on_every_compile() {
-    use crate::survival::endpoint_order_test_helpers::permutations;
+    use crate::model_tests::survival::endpoint_order_test_helpers::permutations;
     const CIF_GRID: [f64; 4] = [0.7, 1.3, 5.0, 14.0];
     let bits = |r: &SurvivalPredictionResult| {
         (r.id.clone(), r.cmt, r.survival_all.to_bits(), r.cif.to_bits())
@@ -720,8 +720,8 @@ fn predict_survival_cif_bits_are_the_same_on_every_compile() {
 /// for every subject, the reason its objective was already reproducible before #2531.
 #[test]
 fn focei_objective_of_a_three_cause_model_is_the_same_bits_on_every_compile() {
+    use crate::model_tests::survival::endpoint_order_test_helpers::order_sensitive;
     use crate::stats::likelihood::accumulate_non_gaussian_nll;
-    use crate::survival::endpoint_order_test_helpers::order_sensitive;
     use crate::types::{EstimationMethod, FitOptions};
     let opts = FitOptions {
         method: EstimationMethod::FoceI,
@@ -885,4 +885,30 @@ fn named_event_model_blocks_parse_in_the_same_order_on_every_compile() {
             );
         }
     }
+}
+
+/// #3469: supplied η are matched to subjects by id, so two subjects with one id (IDs
+/// `1, 2, 1`: the reader starts a new subject wherever ID changes) would both take id 1's
+/// row. Refused in `resolve_supplied_etas`, the one site every supplied-η entry shares;
+/// `predict_survival_diag` keys nothing on the id and accepts the same population.
+///
+/// Mutation: delete the check in `resolve_supplied_etas`.
+#[test]
+fn individual_curves_refuse_a_repeated_id() {
+    let m = pure_tte(2, "");
+    let csv = "ID,TIME,DV,EVID,AMT,CMT,MDV\n1,7,1,0,0,2,0\n2,30,0,0,0,2,0\n1,12,1,0,0,2,0\n";
+    let p = read(&m, csv);
+    let ids: Vec<&str> = p.subjects.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["1", "2", "1"]);
+    let etas = supplied(&["ETA_SCALE"], &[("1", &[0.6]), ("2", &[0.0])]);
+    let err = predict_survival_at_etas_diag(&m, &p, &m.default_params, &etas, &GRID)
+        .expect_err("a repeated id must be refused");
+    assert_eq!(err.code(), Some("E_DUPLICATE_SUBJECT_ID"), "{err}");
+    assert_eq!(
+        err.to_string(),
+        "subject id 1 is used by subjects 1 and 3 of the population (the data reader starts a \
+         new subject wherever ID changes). Supplied η are matched to subjects by id, so both \
+         subjects would take the same row. Give each subject a unique ID."
+    );
+    predict_survival_diag(&m, &p, &m.default_params, &GRID).expect("no η, no id key: accepted");
 }
