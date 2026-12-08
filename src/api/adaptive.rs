@@ -1516,6 +1516,9 @@ where
                         // by both sides and passes the replay bit-exact. Close that blind spot by
                         // independently re-deriving each snapshot from primitives and bit-asserting
                         // it against what the driver was handed — default-on, before the replay.
+                        //
+                        // C2' (#947) then re-derives each controller dose's `F` from the PK the
+                        // decision reads, since the replay reuses the ledger's `f_applied`.
                         verify_adaptive_snapshots(
                             model,
                             params,
@@ -1528,6 +1531,7 @@ where
                             decision_pk.as_deref(),
                             event_pk,
                         )
+                        .and_then(|read_pk| verify_dose_f(ode, &read_pk, &run))
                         .map_err(|e| {
                             EngineError::uncoded(format!(
                             "adaptive snapshot verification failed for subject '{}' ({at}): {e}",
@@ -1832,21 +1836,24 @@ pub(crate) fn adaptive_rows_to_model_scale(
 /// covariate) is a shared snapshot too, but a trivial one — it is left to the degenerate
 /// oracle rather than re-derived per run here; extending the check to it is a possible
 /// follow-up. On the constant-covariate / non-IOV path (no `eta_occ`, no `event_pk`)
-/// this function is therefore a no-op.
+/// this function checks nothing.
+///
+/// On success it returns, per decision, the PK the driver is specified to read there,
+/// re-derived from the same primitives (#947): the input of [`verify_dose_f`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_adaptive_snapshots(
     model: &CompiledModel, params: &ModelParameters, subject: &Subject, eta_slice: &[f64],
     decision_times: &[f64], assay_root: u64, (draw, sim, rep): (usize, usize, usize),
     eta_occ: Option<&[Vec<f64>]>, decision_pk: Option<&[PkParams]>,
     event_pk: Option<&crate::pk::EventPkParams>,
-) -> Result<(), String> {
+) -> Result<Vec<PkParams>, String> {
     let n_eta = model.n_eta;
 
     // ── Every per-event path: each decision's covariate row, derived independently ──
     // (#1599). The constant path never consults the record index, so there is nothing to
     // check there.
-    let derived_cov = if event_pk.is_some() || decision_pk.is_some() {
-        let derived = decision_covs_by_scan(subject, decision_times);
+    let derived_rec = if event_pk.is_some() || decision_pk.is_some() {
+        let derived = decision_records_by_scan(subject, decision_times);
         let records =
             crate::ode::predictions::AdaptiveRecordIndex::new(subject, subject.doses.len());
         for (g, &t) in decision_times.iter().enumerate() {
@@ -1856,7 +1863,7 @@ pub(crate) fn verify_adaptive_snapshots(
                 subject,
                 &subject.covariates,
             );
-            check_decision_cov(g, t, derived[g], picked)?;
+            check_decision_cov(g, t, derived[g].0, picked)?;
         }
         Some(derived)
     } else {
@@ -1894,10 +1901,11 @@ pub(crate) fn verify_adaptive_snapshots(
             ));
         }
 
-        let derived_cov = derived_cov
+        let derived_rec = derived_rec
             .as_deref()
             .expect("decision_pk present ⇒ the covariate rows were derived above");
         let mut eta_occ_check: Vec<Vec<f64>> = Vec::with_capacity(n_occ);
+        let mut read_pk: Vec<PkParams> = Vec::with_capacity(n_occ);
         for g in 0..n_occ {
             // Re-draw occasion g's κ on the dedicated substream and assemble the
             // per-window eta [η_bsv | κ_g] — an independent copy of the build loop.
@@ -1926,7 +1934,7 @@ pub(crate) fn verify_adaptive_snapshots(
             let dpk = (model.pk_param_fn)(
                 &params.theta,
                 &e,
-                derived_cov[g],
+                derived_rec[g].0,
                 subject.param_time_at(decision_times[g]),
             );
             if !pk_bits_eq(&dpk, &decision_pk[g]) {
@@ -1940,6 +1948,8 @@ pub(crate) fn verify_adaptive_snapshots(
                 ));
             }
             eta_occ_check.push(e);
+            // Under IOV a decision reads `decision_pk[g]`: the decision's own `TIME`.
+            read_pk.push(dpk);
         }
 
         // event_pk (per-record obs / pk-only PK) re-derived from the *check's* occasion
@@ -1949,7 +1959,7 @@ pub(crate) fn verify_adaptive_snapshots(
              must each carry a per-event snapshot (#748)"
                 .to_string()
         })?;
-        return check_event_pk_records(
+        check_event_pk_records(
             model,
             &params.theta,
             eta_slice,
@@ -1957,24 +1967,80 @@ pub(crate) fn verify_adaptive_snapshots(
             decision_times,
             Some(&eta_occ_check),
             ev,
-        );
+        )?;
+        return Ok(read_pk);
     }
 
     // ── TV-covariate / TIME-in-PK path without IOV ──────────────────────────────
     // Every record uses the baseline η; re-derive per record and compare.
     if let Some(ev) = event_pk {
-        return check_event_pk_records(
-            model,
-            &params.theta,
-            eta_slice,
-            subject,
-            decision_times,
-            None,
-            ev,
-        );
+        check_event_pk_records(model, &params.theta, eta_slice, subject, decision_times, None, ev)?;
+        // Off IOV a decision reads the snapshot of the record in force, built at THAT
+        // record's `TIME`, not the decision's (#947 audit 3 row 6). This differs from the
+        // IOV rule above for a model whose PK reads `TIME` (#3482); this follows each.
+        let derived_rec = derived_rec.expect("event_pk present ⇒ the rows were derived above");
+        return Ok(derived_rec
+            .iter()
+            .map(|&(cov, pt)| (model.pk_param_fn)(&params.theta, eta_slice, cov, pt))
+            .collect());
     }
 
-    // ── Constant-covariate path: only the baseline `pk` (checked above) applies. ─
+    // ── Constant-covariate path: every decision reads the t=0 baseline. ─
+    let baseline = (model.pk_param_fn)(&params.theta, eta_slice, &subject.covariates, 0.0);
+    Ok(vec![baseline; decision_times.len()])
+}
+
+/// C2' (#947): every controller dose's `F`, re-derived and bit-compared with the ledger.
+///
+/// The driver resolves one `F` per dose and writes it both to the dose it integrates and
+/// to the ledger's `f_applied`; the frozen replay then reads `f_applied` back. So an `F`
+/// the driver took from the wrong PK snapshot is applied by both sides and the replay
+/// agrees with it. Here `F` is `f_bio` at `read_pk[g]`, the PK
+/// [`verify_adaptive_snapshots`] re-derived for the dose's decision `g`, so such a run
+/// fails instead.
+///
+/// It also checks that each decision's ledger rows number its decision-log entry's
+/// `n_dosed()`, so the ledger the replay reads and the decision log cannot disagree. It
+/// does not see the doses the driver integrates; the replay compares those.
+pub(crate) fn verify_dose_f(
+    ode: &crate::ode::OdeSpec, read_pk: &[PkParams], run: &crate::sim::adaptive::AdaptiveRun,
+) -> Result<(), String> {
+    // One pass over the ledger (#3486 review r1 row 2): rows per decision index.
+    let mut rows = vec![0usize; read_pk.len()];
+    for e in &run.ledger {
+        let Some(n) = rows.get_mut(e.decision_idx) else {
+            return Err(format!(
+                "the dose at t={} names decision {}, but the run has {} decision time(s) (#947).",
+                e.time,
+                e.decision_idx,
+                read_pk.len()
+            ));
+        };
+        *n += 1;
+    }
+    for d in &run.decisions {
+        let rows = rows.get(d.decision_idx).copied().unwrap_or(0);
+        if rows != d.outcome.n_dosed() {
+            return Err(format!(
+                "decision {} at t={} logged {} dose(s) but the dose ledger holds {rows} row(s) \
+                 for it (#947).",
+                d.decision_idx,
+                d.time,
+                d.outcome.n_dosed()
+            ));
+        }
+    }
+    for e in &run.ledger {
+        let want = ode.dose_attr_map.f_bio(e.cmt, &read_pk[e.decision_idx].values);
+        if !f64_bits_eq(want, e.f_applied) {
+            return Err(format!(
+                "decision {} at t={}: the dose into compartment {} applied F = {}, but the PK \
+                 this decision reads gives F = {want}. The applied F came from another PK \
+                 snapshot, and the frozen replay reuses it, so only this check sees it (#947).",
+                e.decision_idx, e.time, e.cmt, e.f_applied
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -2086,30 +2152,44 @@ fn slice_bits_eq(a: &[f64], b: &[f64]) -> bool {
 pub(super) fn decision_covs_by_scan<'a>(
     subject: &'a Subject, decision_times: &[f64],
 ) -> Vec<&'a HashMap<String, f64>> {
+    decision_records_by_scan(subject, decision_times).into_iter().map(|(cov, _)| cov).collect()
+}
+
+/// [`decision_covs_by_scan`] with the `TIME` as written of the record each row comes from
+/// (#947): the `TIME` `[individual_parameters]` read when that record's PK snapshot was
+/// built, which is the snapshot a non-IOV decision reads. Before the first record it is
+/// the baseline row and a literal `0.0`, the `TIME` of the t=0 baseline snapshot.
+pub(super) fn decision_records_by_scan<'a>(
+    subject: &'a Subject, decision_times: &[f64],
+) -> Vec<(&'a HashMap<String, f64>, f64)> {
     // Pushed in processing order at an instant — resets, doses, EVID=2 rows, observations,
     // each kind in file order — and sorted by time only. `sort_by` is stable, so the push
     // order IS the tie order: one mechanism, not a key that restates it.
-    let mut rows: Vec<(f64, &HashMap<String, f64>)> = Vec::new();
-    rows.extend(
-        (0..subject.reset_times.len()).map(|r| (subject.reset_times[r], subject.reset_cov(r))),
-    );
+    let mut rows: Vec<(f64, (&HashMap<String, f64>, f64))> = Vec::new();
+    rows.extend((0..subject.reset_times.len()).map(|r| {
+        let t = subject.reset_times[r];
+        (t, (subject.reset_cov(r), subject.param_time_at(t)))
+    }));
     rows.extend(
         (0..subject.doses.len())
             .filter(|&k| subject.doses[k].implied.is_none())
-            .map(|k| (subject.doses[k].time, subject.dose_cov(k))),
+            .map(|k| (subject.doses[k].time, (subject.dose_cov(k), subject.dose_param_time(k)))),
     );
+    rows.extend((0..subject.pk_only_times.len()).map(|m| {
+        (subject.pk_only_times[m], (subject.pk_only_cov(m), subject.param_time_pk_only(m)))
+    }));
     rows.extend(
-        (0..subject.pk_only_times.len())
-            .map(|m| (subject.pk_only_times[m], subject.pk_only_cov(m))),
+        (0..subject.obs_times.len())
+            .map(|j| (subject.obs_times[j], (subject.obs_cov(j), subject.param_time_obs(j)))),
     );
-    rows.extend((0..subject.obs_times.len()).map(|j| (subject.obs_times[j], subject.obs_cov(j))));
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut order: Vec<usize> = (0..decision_times.len()).collect();
     order.sort_by(|&a, &b| decision_times[a].total_cmp(&decision_times[b]));
-    let mut out = vec![&subject.covariates; decision_times.len()];
+    let baseline = (&subject.covariates, 0.0);
+    let mut out = vec![baseline; decision_times.len()];
     let mut next = 0;
-    let mut in_force = &subject.covariates;
+    let mut in_force = baseline;
     for g in order {
         let horizon = decision_times[g] + crate::ode::predictions::EVENT_MATCH_TOL;
         while next < rows.len() && rows[next].0 <= horizon {
