@@ -5292,6 +5292,19 @@ impl PartitionMatch {
             if self.effects.len() > 1 { ("effects", "shift") } else { ("effect", "shifts") };
         format!("random {word} {} {verb}", self.effects.join(", "))
     }
+
+    /// "drop the random effect" / "drop all of ETA_A, ETA_B (dropping one leaves the others
+    /// confounded)".
+    fn drop_advice(&self) -> String {
+        if self.effects.len() > 1 {
+            format!(
+                "drop all of {} (dropping one leaves the others confounded)",
+                self.effects.join(", ")
+            )
+        } else {
+            "drop the random effect".to_string()
+        }
+    }
 }
 
 /// `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA` (#2928): gate B one level up. A `cs` line whose
@@ -5327,8 +5340,9 @@ fn residual_correlation_confounded_eta(
         format!(
             "{} Use `ar1` or `car1`, whose correlation decays with the lag (when subjects have \
              rows at more than one lag), group the line by a column that splits subjects, or \
-             drop the random effect.",
-            confounded_eta_finding(&line, &hit)
+             {}.",
+            confounded_eta_finding(&line, &hit),
+            hit.drop_advice()
         ),
     )
     .with_block("error_model")]
@@ -5357,11 +5371,13 @@ fn residual_correlation_likely_confounded_eta(
         &format!(
             "{} The model is not refused, because it is not the plain case where the check \
              is certain (`additive(σ)` with no magnitude, `weight =`, log transform, \
-             `iiv_on_ruv`, kappa, kink or prior, and every θ estimated); expect wide standard errors on ρ \
+             `iiv_on_ruv`, kappa, kink or prior, every θ estimated, and no held ω in a \
+             correlated Ω); expect wide standard errors on ρ \
              and that variance. Use `ar1` or `car1` (when subjects \
              have rows at more than one lag), group the line by a column that splits \
-             subjects, or drop the random effect.",
-            confounded_eta_finding(&line, &hit)
+             subjects, or {}.",
+            confounded_eta_finding(&line, &hit),
+            hit.drop_advice()
         ),
     )]
 }
@@ -5379,12 +5395,19 @@ fn confounded_eta_finding(line: &str, hit: &PartitionMatch) -> String {
     )
 }
 
+/// Whether Ω has no nonzero off-diagonal entry.
+fn omega_is_diagonal(omega: &nalgebra::DMatrix<f64>) -> bool {
+    (0..omega.nrows()).all(|i| (0..omega.ncols()).all(|j| i == j || omega[(i, j)] == 0.0))
+}
+
 /// The case `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA` refuses outright (#2928): `additive(σ)`
 /// with no magnitude or `weight =`, no log transform, no `iiv_on_ruv`, no kappa (the probe
 /// holds kappas at 0, and one that interacts with the eta can identify its variance), no
 /// kink in the prediction (`prediction_has_kink`: a floor the probe's η range does not reach
 /// can make the eta's shift differ between rows), no prior (a penalized objective picks a
-/// point on the ridge; `[priors] from_fit` is expanded into them at parse), and every θ free (σ is free whenever the finding is made:
+/// point on the ridge; `[priors] from_fit` is expanded into them at parse), no held ω
+/// inside an Ω with off-diagonals (the Cholesky coordinates then tie a covariance to the
+/// free variance, which can identify it), and every θ free (σ is free whenever the finding is made:
 /// [`residual_scale_is_estimated`]). The residual
 /// variance is then `σ²` on every row by construction, so the refusal rests only on the eta
 /// probe; every other model the probe flags warns instead.
@@ -5397,6 +5420,7 @@ fn plainly_additive(model: &CompiledModel, params: &ModelParameters) -> bool {
         && !model.prediction_has_kink
         && model.priors.is_empty()
         && !params.theta_fixed.iter().any(|&f| f)
+        && (!params.omega_fixed.iter().any(|&f| f) || omega_is_diagonal(&params.omega.matrix))
 }
 
 /// `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA` (#2928): the warning half of

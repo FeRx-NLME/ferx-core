@@ -306,10 +306,12 @@ it.
   What happens to a flagged model depends on how plain its error is. With
   `additive(σ)` and no magnitude or `weight =`, no log transform, no `iiv_on_ruv`, no
   kappa (the check holds kappas at 0), no η-dependent `if`, `min`, `max` or similar kink
-  in the prediction, no prior, and every θ estimated, the variance is `σ²` on every row by construction, and the
+  in the prediction, no prior, every θ estimated, and no ω held inside a correlated
+  Ω (whose coordinates tie the covariance to the free variance), the variance is `σ²` on every row by construction, and the
   fit is refused with `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA`. Any other flagged
   model (`weight = 1`, `additive(ADD_ERR * SCALE)`, `combined` with its
-  proportional σ held at 0, `log_additive`, a held θ, a kappa, a floor, a prior) gets
+  proportional σ held at 0, `log_additive`, a held θ, a kappa, a floor, a prior, a
+  held ω in a `block_omega`) gets
   `W_RESIDUAL_CORRELATION_CONFOUNDED_ETA` and fits: the probe samples such a model
   rather than proving it, so it does not block one. Blocks that are whole subjects
   in only some subjects warn with `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA`.

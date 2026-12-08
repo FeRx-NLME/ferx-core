@@ -696,8 +696,8 @@ fn the_eta_finding_is_refused_only_in_the_plain_case() {
         "so ρ and the variance of ETA_E0 are not identified together",
         "The model is not refused, because it is not the plain case where the check is \
          certain (`additive(σ)` with no magnitude, `weight =`, log transform, `iiv_on_ruv`, \
-         kappa, kink or prior, and every θ estimated); expect wide standard errors on ρ and \
-         that variance.",
+         kappa, kink or prior, every θ estimated, and no held ω in a correlated Ω); expect \
+         wide standard errors on ρ and that variance.",
         "Use `ar1` or `car1` (when subjects have rows at more than one lag), group the line \
          by a column that splits subjects, or drop the random effect.",
     ] {
@@ -1144,6 +1144,55 @@ fn the_eta_probe_waits_for_valid_data() {
     assert!(errs.iter().any(|d| d.code == "E_NONFINITE_DV"), "{errs:#?}");
     let (found, partial) = eta_gate(&m, &bad);
     assert!(found.is_empty() && partial.is_empty(), "{found:#?} {partial:#?}");
+}
+
+/// #2928 review round 16: an ω held inside a correlated Ω ties the covariance to the free
+/// variance through the Cholesky coordinates, which can identify it, so that model warns;
+/// with every ω free it is refused. A free ω starting at 0 still gets a probe step (the
+/// 0.1 SD minimum) and is refused. Two named effects get advice to drop all of them.
+/// Dies under: the held-ω-in-a-block condition dropped (the held row refuses), the 0.1
+/// minimum dropped (the zero row is not flagged), or the advice naming one effect.
+#[test]
+fn held_omega_blocks_zero_starts_and_two_effects() {
+    let whole: &[&[(f64, f64)]] =
+        &[&[(1.0, 0.0), (1.0, 1.0), (1.0, 2.0)], &[(2.0, 0.0), (2.0, 1.0), (2.0, 2.0)]];
+    let pop = population(whole);
+    let parse = |src: String| parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model;
+    let block = parse(
+        intercept_src("TVE0 + ETA_E0", "additive(ADD_ERR)", "cs")
+            .replace("  omega ETA_E0 ~ 1.0\n", "  block_omega (ETA_E0, ETA_SL) = [1.0, 0.5, 1.0]\n")
+            .replace("SL = TVSL", "SL = TVSL + ETA_SL"),
+    );
+    let sl = block.eta_names.iter().position(|n| n == "ETA_SL").expect("ETA_SL");
+    let (free, _) = eta_gate_at(&block, &pop, &block.default_params);
+    assert_eq!(free.len(), 1, "{free:#?}");
+    assert_eq!(free[0].code, CONFOUNDED_ETA, "every ω free: refused");
+    let mut held = block.default_params.clone();
+    held.omega_fixed[sl] = true;
+    let (found, _) = eta_gate_at(&block, &pop, &held);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].code, LIKELY_CONFOUNDED_ETA, "the slope's ω held in the block: warns");
+
+    // Exactly 0 at the caller's start (the parser floors a declared 0 above it).
+    let zero = intercept_model("TVE0 + ETA_E0", "additive(ADD_ERR)", "cs");
+    let mut at_zero = zero.default_params.clone();
+    at_zero.omega.matrix[(0, 0)] = 0.0;
+    let (found, _) = eta_gate_at(&zero, &pop, &at_zero);
+    assert_eq!(found.len(), 1, "a free ω from 0: {found:#?}");
+    assert_eq!(found[0].code, CONFOUNDED_ETA);
+
+    let two = parse(
+        intercept_src("TVE0 + ETA_E0 + (3 - 2 * ARM) * ETA_B", "additive(ADD_ERR)", "cs")
+            .replace("  sigma ADD_ERR", "  omega ETA_B ~ 1.0\n  sigma ADD_ERR"),
+    );
+    let (found, _) = eta_gate(&two, &pop);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let msg = &found[0].message;
+    assert!(
+        msg.contains("or drop all of ETA_E0, ETA_B (dropping one leaves the others confounded)."),
+        "{msg}"
+    );
+    assert!(!msg.contains("drop the random effect"), "{msg}");
 }
 
 /// #2928 review round 14: neither the σ test nor the probe runs the predictor before the
