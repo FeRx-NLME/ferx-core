@@ -28558,9 +28558,9 @@ fn a_named_event_model_consumes_a_parameter() {
 /// row under the matching skip rule of `collect_value_identifiers` dropped.
 #[test]
 fn a_variable_named_like_a_block_keyword_is_not_consumed() {
-    let ode = "[structural_model]\n  ode(obs_cmt=cent, states=[cent])\n\n\
-               [odes]\n  d/dt(cent) = -CL / V * cent\n\n\
-               [scaling]\n  y = cent / V\n\n\
+    let ode = "[structural_model]\n  ode(obs_cmt=central, states=[central])\n\n\
+               [odes]\n  d/dt(central) = -CL / V * central\n\n\
+               [scaling]\n  y = central / V\n\n\
                [error_model]\n  DV ~ proportional(EPS)\n";
     let cases = [
         ("VX", ""),
@@ -28587,28 +28587,57 @@ fn a_variable_named_like_a_block_keyword_is_not_consumed() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// #3283: the value scan keeps every value read, and drops keys and keywords only.
-/// Dies under: any one skip rule of `collect_value_identifiers` dropped or widened.
+/// #3283: the consumer set keeps every value a consuming block reads, and drops its keys,
+/// assignment targets, call names, directives, fixed option words, state labels, ODE
+/// states and the `if`/`else` keywords.
+/// Dies under: any one drop of `param_consumers_of` / `collect_value_tokens` removed
+/// (its name appears in `got`), or widened to a value (its value is missing).
 #[test]
-fn collect_value_identifiers_keeps_values_only() {
-    let lines: Vec<String> = [
-        "pk one_cpt_iv(cl=CL, v=VC)",
-        "ode(obs_cmt=central, states=[depot, central])",
-        "d/dt(central) = KA * depot - exp(KE) * central",
-        "y = central / V2 + if (X == 1) A else B",
-        "transition s0 -> s1 = exp(LQ01)",
-        "obs_scale = OS",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    let mut got = HashSet::new();
-    collect_value_identifiers(&lines, &mut got);
-    let mut got: Vec<String> = got.into_iter().collect();
-    got.sort();
-    let want =
-        ["A", "B", "CENTRAL", "CL", "DEPOT", "ELSE", "KA", "KE", "LQ01", "OS", "V2", "VC", "X"];
-    assert_eq!(got, want);
+fn param_consumers_are_the_values_read() {
+    let consumers = |src: &str| {
+        let mut got: Vec<String> =
+            param_consumers_of(&extract_blocks(src).unwrap()).into_iter().collect();
+        got.sort();
+        got
+    };
+    let ode = "[structural_model]\n  ode(obs_cmt=central, states=[depot, central])\n\n\
+               [odes]\n  d/dt(depot) = -KA * depot\n  \
+               d/dt(central) = KA * depot - exp(KE) * central\n\n\
+               [scaling]\n  y = central / V2 + if (X == 1) A else B\n  obs_scale = OS\n";
+    assert_eq!(consumers(ode), ["A", "B", "KA", "KE", "OS", "V2", "X"]);
+    let pk = "[structural_model]\n  pk one_cpt_iv(cl=CL, v=VC)\n";
+    assert_eq!(consumers(pk), ["CL", "VC"]);
+    #[cfg(feature = "markov")]
+    {
+        let markov = format!(
+            "{pk}\n[markov_model]\n  type = dtmm\n  states = [s0=0, s1=1]\n  \
+             transition s0 -> s1 = exp(LQ01)\n"
+        );
+        assert_eq!(consumers(&markov), ["CL", "LQ01", "VC"]);
+    }
+    #[cfg(feature = "survival")]
+    {
+        let event = format!("{pk}\n[event_model]\n  family = weibull\n  scale = H0\n");
+        assert_eq!(consumers(&event), ["CL", "H0", "VC"]);
+    }
+}
+
+/// #3283: in `[event_model]`, a variable named like a key (`FAMILY`) or a fixed word
+/// (`WEIBULL`, `RESET`) is an intermediate the walk follows into `LAM`, which the block reads.
+/// Dies under: the consumer set built without the #1902/#1905 target and word drops.
+#[cfg(feature = "survival")]
+#[test]
+fn a_variable_named_like_an_event_model_word_is_not_consumed() {
+    for name in ["LX", "FAMILY", "WEIBULL", "RESET"] {
+        let m = eta_scale_model(
+            &format!("  CL = TVCL\n  V = TVV\n  {name} = TVCL + ETA_CL\n  LAM = {name} + 1"),
+            "[structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+             [error_model]\n  DV ~ proportional(EPS)\n\n\
+             [event_model]\n  cmt    = 2\n  family = weibull\n  type   = rtte\n  \
+             clock  = reset\n  scale  = LAM\n  shape  = 1.0\n",
+        );
+        assert_eq!(m.indiv_param_partials.slot_parameters[0], ["LAM"], "{name}");
+    }
 }
 
 /// #1662: every registered block is sorted into exactly one of the consumer

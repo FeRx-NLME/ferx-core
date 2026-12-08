@@ -3588,43 +3588,51 @@ fn reading_lines(ty: &str, lines: &[String]) -> Vec<String> {
 
 /// Upper-cased identifiers of every block in `kinds`, unnamed and named.
 fn identifiers_of_blocks(extracted: &ExtractedBlocks, kinds: &[&str]) -> HashSet<String> {
-    collect_from_blocks(extracted, kinds, collect_referenced_identifiers)
-}
-
-/// The upper-cased identifiers that the [`PARAM_CONSUMER_BLOCKS`] read **as values**: the
-/// stop set of [`ScaleWalk::root_scale`]. Unlike [`identifiers_of_blocks`], it leaves out
-/// the blocks' own keys and keywords (`v` of `v=VC`, `pk`, `one_cpt_iv`, `d/dt(...)`), so
-/// an `[individual_parameters]` variable named like one is not taken for a parameter (#3283).
-fn param_consumers_of(extracted: &ExtractedBlocks) -> HashSet<String> {
-    collect_from_blocks(extracted, PARAM_CONSUMER_BLOCKS, collect_value_identifiers)
-}
-
-fn collect_from_blocks(
-    extracted: &ExtractedBlocks, kinds: &[&str], collect: fn(&[String], &mut HashSet<String>),
-) -> HashSet<String> {
     let mut out = HashSet::new();
     for (ty, _, lines) in every_block_body(extracted).filter(|(ty, _, _)| kinds.contains(ty)) {
-        collect(&reading_lines(ty, lines), &mut out);
+        collect_referenced_identifiers(&reading_lines(ty, lines), &mut out);
     }
     out
 }
 
-/// The identifiers a consuming block's lines read as values, upper-cased (#3283). Every
-/// identifier but:
-/// - one followed by `=` (not `==`): a role key (`cl=CL`), an option key (`cmt = 2`) or the
-///   target of an assignment (`y = CENT / V`, `transition s0 -> s1 = …`);
-/// - one followed by `(`: a call or a directive (`one_cpt_iv(`, `ode(`, `exp(`, `init(`);
-/// - one followed by `->`: the source state of a `transition`;
-/// - a line's leading `pk`, `ode`, `ode_template` or `transition` keyword;
-/// - the whole `d/dt(STATE)` head of an ODE, and a `states = [...]` declaration list.
-///
-/// What remains may still hold a state name or an option value (`family = weibull`); an
-/// `[individual_parameters]` variable named like one is still taken for a parameter.
-fn collect_value_identifiers(lines: &[String], out: &mut HashSet<String>) {
+/// The upper-cased names the [`PARAM_CONSUMER_BLOCKS`] read **as values**: the stop set of
+/// [`ScaleWalk::root_scale`], so an `[individual_parameters]` variable named like any other
+/// word of those blocks is not taken for a parameter (#3283). Each line is scanned as the
+/// #1857 refusal scans it ([`collect_targets_aside`]: no assignment target, no fixed word of
+/// a [`WORD_VALUED_KEYS`] key, no `states = [...]` label), by [`collect_value_tokens`] (no
+/// key, call name or directive), and what is left drops the ODE states (`central`, read in a
+/// right-hand side; no individual parameter may share a state's name, case-insensitively)
+/// and the `if`/`else` keywords.
+fn param_consumers_of(extracted: &ExtractedBlocks) -> HashSet<String> {
+    let states: HashSet<String> = extracted
+        .unnamed
+        .get("structural_model")
+        .and_then(|l| parse_ode_structural(l).ok())
+        .into_iter()
+        .flat_map(|(s, _)| s)
+        .map(|s| s.to_ascii_uppercase())
+        .collect();
+    let mut ids = HashSet::new();
+    for (ty, _, lines) in
+        every_block_body(extracted).filter(|(ty, _, _)| PARAM_CONSUMER_BLOCKS.contains(ty))
+    {
+        collect_targets_aside(ty, &reading_lines(ty, lines), collect_value_tokens, &mut ids);
+    }
+    ids.into_iter()
+        .map(|id| id.to_ascii_uppercase())
+        .filter(|id| !states.contains(id) && !matches!(id.as_str(), "IF" | "ELSE"))
+        .collect()
+}
+
+/// The identifiers of `lines` but those that cannot be a value: one followed by `=` (not `==`), a role key (`cl=CL`, `obs_cmt=central`); one
+/// followed by `(`, a call or directive (`one_cpt_iv(`, `ode(`, `exp(`); a line's leading
+/// `pk`, `ode` or `ode_template`; and a `d/dt(...)` head of any form (#3283). The scanner of
+/// [`param_consumers_of`].
+fn collect_value_tokens(lines: &[String], out: &mut HashSet<String>) {
     static D_DT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\bd\s*/\s*dt\s*\([^)]*\)").unwrap());
     static HEAD: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^\s*(?:pk|ode|ode_template|transition)\b").unwrap());
+        LazyLock::new(|| Regex::new(r"^\s*(?:pk|ode|ode_template)\b").unwrap());
     for line in lines {
         let line = D_DT.replace_all(line, " ");
         let line = HEAD.replace(&line, " ");
@@ -3639,25 +3647,10 @@ fn collect_value_identifiers(lines: &[String], out: &mut HashSet<String>) {
             while i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphanumeric()) {
                 i += 1;
             }
-            let ident = &line[start..i];
-            let mut j = i;
-            while j < b.len() && b[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let at = |k: usize| b.get(k).copied();
-            let is_key = at(j) == Some(b'=') && at(j + 1) != Some(b'=');
-            if is_key && ident.eq_ignore_ascii_case("states") {
-                // `states = [depot, central]`: declarations, not reads.
-                let rest = line[j + 1..].trim_start();
-                if rest.starts_with('[') {
-                    i = rest.find(']').map_or(b.len(), |k| b.len() - rest.len() + k + 1);
-                }
-                continue;
-            }
-            let read =
-                !is_key && at(j) != Some(b'(') && !(at(j) == Some(b'-') && at(j + 1) == Some(b'>'));
-            if read {
-                out.insert(ident.to_ascii_uppercase());
+            let next = line[i..].trim_start().as_bytes();
+            let key = next.first() == Some(&b'=') && next.get(1) != Some(&b'=');
+            if !key && next.first() != Some(&b'(') {
+                out.insert(line[start..i].to_string());
             }
         }
     }
@@ -27436,17 +27429,27 @@ const ACTIVATION_WORDS: &[&str] =
 fn collect_read_identifiers(
     block: &str, lines: &[String], out: &mut std::collections::HashSet<String>,
 ) {
+    collect_targets_aside(block, lines, collect_referenced_identifiers, out)
+}
+
+/// [`collect_read_identifiers`] with `scan` as the identifier scanner of each line (or its
+/// right-hand side): shared with [`param_consumers_of`] (#3283), so the two never disagree
+/// on what a target or a fixed word is.
+fn collect_targets_aside(
+    block: &str, lines: &[String], scan: fn(&[String], &mut HashSet<String>),
+    out: &mut HashSet<String>,
+) {
     for line in lines {
         let Some((target, rhs)) = split_assignment_target(line) else {
-            collect_referenced_identifiers(std::slice::from_ref(line), out);
+            scan(std::slice::from_ref(line), out);
             continue;
         };
         let value = WORD_VALUED_KEYS
             .iter()
             .find(|(b, k, _)| *b == block && *k == target)
             .map(|(_, _, v)| *v);
-        let mut ids = std::collections::HashSet::new();
-        collect_referenced_identifiers(&[rhs.to_string()], &mut ids);
+        let mut ids = HashSet::new();
+        scan(&[rhs.to_string()], &mut ids);
         match value {
             Some(WordValue::Labels) => {}
             Some(WordValue::Words(words)) => out.extend(
