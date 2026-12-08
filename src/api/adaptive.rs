@@ -6,9 +6,9 @@ use crate::sim::adaptive::{
     AdaptiveRun, AdaptiveSubjectMetrics, ControllerCtx, DecisionLogEntry, DoseAction,
     DoseLedgerEntry, MonitorSpec,
 };
+use crate::sim::adaptive_audit::DecisionAudit;
 #[allow(unused_imports)]
 use ferx_model::internal::*;
-use crate::sim::adaptive_audit::DecisionAudit;
 use nalgebra::DVector;
 use rand::RngExt;
 use std::collections::HashMap;
