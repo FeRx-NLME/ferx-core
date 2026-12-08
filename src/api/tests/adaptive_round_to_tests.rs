@@ -368,7 +368,10 @@ fn an_oracle_subject_is_counted_over_every_assay_replicate() {
 /// absorbed, and a draw above it at 500 or more, where it is not. The rule never fires
 /// (`signal < 0`), so each replicate's first ledger dose is its placed start dose: the
 /// expected count and first replicate are read from the ledger. Both kinds of
-/// replicate must occur, which is asserted.
+/// replicate must occur, which is asserted, and sim 1 must not be absorbed, so the first
+/// absorbed replicate is not the run's first. Seed 23: since η is keyed by subject id
+/// (#947), seeds 17 to 22 and 24 all absorb sim 1 (measured); 23 absorbs 10 of 12 from
+/// sim 2 on.
 ///
 /// Mutations: `{n_sim} of {n_sim}` or `{n} of {n}` in the text; the first replicate of
 /// the run named in place of the first absorbed one.
@@ -381,7 +384,17 @@ fn an_oracle_subject_counts_only_the_replicates_the_step_is_absorbed_in() {
         "  dose_knowledge = oracle\n",
         "signal < 0 : increase 25%",
     ));
-    let r = run_n(&p, &pop(&[("1", 70.0)]), N).expect("runs");
+    let spec = p.adaptive_dosing.as_ref().expect("block present");
+    let opts = AdaptiveSimulateOptions { seed: Some(23), ..Default::default() };
+    let r = simulate_adaptive_from_spec(
+        &p.model,
+        &pop(&[("1", 70.0)]),
+        &p.model.default_params,
+        N,
+        spec,
+        &opts,
+    )
+    .expect("runs");
     let starts: Vec<(usize, f64)> =
         r.ledger.iter().filter(|e| e.dose_idx == 0).map(|e| (e.sim, e.amt)).collect();
     assert_eq!(starts.len(), N, "{starts:?}");
