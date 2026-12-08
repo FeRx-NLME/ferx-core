@@ -206,19 +206,19 @@ fn aggregate_readouts(
 }
 
 /// The value an `[output]` echo column `name` reads at one row: the row's covariates
-/// first, then its individual parameters, each matched by `derived_match` (#3476), the
+/// first, then its individual parameters, each matched by `column_match` (#3476), the
 /// rule `[derived]` reads use. The key spelt as written wins, else the single key
 /// `name` is the all-upper or all-lower spelling of; never a `HashMap`'s iteration
 /// order, which gave `WT` and `wt` a per-row random winner. An ambiguous source reads
 /// `NaN` and stops there (validation refuses that name before any run); no match in
 /// either source reads `NaN`.
 fn echo_value(cov: &HashMap<String, f64>, indiv: &HashMap<String, f64>, name: &str) -> f64 {
-    use crate::parser::model_parser::{derived_match, DerivedMatch};
+    use crate::columns::{column_match, ColumnMatch};
     for source in [cov, indiv] {
-        match derived_match(source.iter().map(|(k, &v)| (k.as_str(), v)), name) {
-            DerivedMatch::One(v) => return v,
-            DerivedMatch::Ambiguous(_) => return f64::NAN,
-            DerivedMatch::None => {}
+        match column_match(source.iter().map(|(k, &v)| (k.as_str(), v)), name) {
+            ColumnMatch::One(v) => return v,
+            ColumnMatch::Ambiguous(_) => return f64::NAN,
+            ColumnMatch::None => {}
         }
     }
     f64::NAN
