@@ -15,6 +15,8 @@
 //!
 //! Each draw is unpacked via [`unpack_params`] so theta, Omega, and Sigma are
 //! perturbed coherently (they share one packed vector).
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::api::ParamBlock;
 use crate::diagnostics::EngineError;
@@ -750,7 +752,7 @@ fn draw_asymptotic(
         if matches!(
             h.reason,
             crate::types::HeldReason::CollapsedAtGuard | crate::types::HeldReason::Unknown
-        ) && crate::api::step_held(Some(cov), h.packed_index)
+        ) && crate::estimation::parameterization::step_held(Some(cov), h.packed_index)
         {
             if let Some(f) = fixed_mask.get_mut(h.packed_index) {
                 *f = true;
@@ -971,6 +973,7 @@ mod tests {
             shrinkage_kappa: vec![],
             shrinkage_kappa_by_occ: vec![],
             ebe_kappas: vec![],
+            ebe_kappa_occasions: Vec::new(),
             kappa_levels: Vec::new(),
             ebe_kappas_by_level: Vec::new(),
             saem_mu_ref_m_step_evals_saved: None,
@@ -1010,6 +1013,7 @@ mod tests {
             theta_transform: vec![],
             theta_lower: Vec::new(),
             sigma_log_scale: Vec::new(),
+            sigma_magnitude: Vec::new(),
             sigma_types: vec![],
             cov_eigenvalues: None,
             cov_condition_number: None,
@@ -1044,6 +1048,7 @@ mod tests {
             scoring_settings: None,
             imp_seed: None,
             npde_seed: None,
+            npde_match: None,
             bloq_method: "drop".to_string(),
             outer_maxiter: 0,
             outer_gtol: 0.0,
