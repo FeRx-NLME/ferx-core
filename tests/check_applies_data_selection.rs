@@ -433,7 +433,7 @@ fn an_ambiguous_filter_column_reaches_check_and_the_fit() {
         .iter()
         .find(|d| d.message.contains(want))
         .unwrap_or_else(|| panic!("check must report the refusal: {:?}", report.diagnostics));
-    assert!(d.code.starts_with('E'), "an error, not a warning: {}", d.code);
+    assert_eq!(d.code, "E_DATA", "a data-read refusal, as check-report.qmd documents");
     let err = fit.expect_err("the fit refuses the same read");
     assert!(err.contains(want), "{err}");
     // Control: the twins alone, read by no clause, are not refused.
