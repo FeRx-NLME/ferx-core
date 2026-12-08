@@ -9206,7 +9206,8 @@ pub struct FitResult {
     /// and 3.68e5 under `s`, and both are correct for their estimator.
     #[serde(default)]
     pub covariance_method: Option<CovarianceMethod>,
-    /// ETA shrinkage per random effect: `1 - SD(eta_hat_k) / sqrt(omega_kk)`.
+    /// ETA shrinkage per random effect: `1 - sqrt(mean(eta_hat_k²)) / sqrt(omega_kk)`, the
+    /// uncentred SD of NONMEM 7.6.0's `ETASHRINKSD`.
     /// `NaN` when `omega_kk` is zero. Computed from the conditional **mode**
     /// (EBE); for the distribution-based counterpart see
     /// `cond_dist.shrinkage`.
@@ -9215,7 +9216,7 @@ pub struct FitResult {
     /// opt-in SAEM conditional-distribution pass. `Some` only when
     /// `method = saem` and `saem_conddist = true`; `None` otherwise (#257).
     pub cond_dist: Option<CondDist>,
-    /// EPS shrinkage: `1 - SD(IWRES)`.  `NaN` when fewer than 2 valid residuals.
+    /// EPS shrinkage: `1 - sqrt(mean(IWRES²))`. `NaN` when fewer than 2 valid residuals.
     pub shrinkage_eps: f64,
     /// Pooled lag-1 Pearson correlation of IWRES across subjects.
     /// `NaN` when no series has ≥ 2 valid IWRES values (a series is a subject's

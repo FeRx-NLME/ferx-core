@@ -485,7 +485,7 @@ fn make_subject(eta: Vec<f64>, iwres: Vec<f64>) -> SubjectResult {
 
 #[test]
 fn test_eta_shrinkage_zero_when_eta_rms_matches_omega_sd() {
-    // NONMEM convention: shrinkage = 1 - sqrt(mean(eta^2)) / sqrt(omega).
+    // NONMEM 7.6.0 `ETASHRINKSD`: shrinkage = 1 - sqrt(mean(eta^2)) / sqrt(omega).
     // omega = 1.0, eta = [+1, -1] => mean(eta^2) = 1 => shrinkage = 0.
     let omega = DMatrix::from_diagonal_element(1, 1, 1.0);
     let subjects = vec![make_subject(vec![1.0], vec![0.0]), make_subject(vec![-1.0], vec![0.0])];
@@ -565,7 +565,7 @@ fn test_eta_shrinkage_nan_when_fewer_than_2_subjects() {
 
 #[test]
 fn test_eps_shrinkage_near_zero_for_unit_normal_iwres() {
-    // NONMEM convention: shrinkage = 1 - sqrt(mean(IWRES^2)).
+    // Uncentred: shrinkage = 1 - sqrt(mean(IWRES^2)).
     // IWRES = [+1, -1] => mean(IWRES^2) = 1 => shrinkage = 0.
     let subjects = vec![make_subject(vec![0.0], vec![1.0]), make_subject(vec![0.0], vec![-1.0])];
     let sh = compute_eps_shrinkage(&subjects);

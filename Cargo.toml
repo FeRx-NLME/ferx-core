@@ -63,8 +63,7 @@ exclude = [
   # Repo infrastructure, not crate content. None of it is needed to build or
   # document the crate, and together it is roughly 7.5 MB of a 19.6 MB tarball.
   # `nonmem_anchor/` goes with `tests/`: it is the NONMEM reference output the
-  # anchor tests read, and nothing outside `tests/` opens it (the mentions in
-  # `src/` are prose in doc comments). Consumers who want to run the test suite
+  # anchor tests read (a few unit tests under `src/` too). Consumers who want to run the test suite
   # clone the repo; the published crate exists to be built against.
   "tests/*",
   "nonmem_anchor/*",

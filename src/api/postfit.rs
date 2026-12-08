@@ -1544,7 +1544,7 @@ pub(crate) fn compute_eps_shrinkage(subjects: &[SubjectResult]) -> f64 {
 /// Threshold below which negative `shrinkage_eps` triggers a warning.
 ///
 /// Small negative values are normal sampling noise around 0 on well-fit models
-/// (the NONMEM uncentered estimator has a small downward bias when the sample
+/// (the uncentred estimator has a small downward bias when the sample
 /// mean of IWRES is non-zero). Past this threshold the residual error model
 /// genuinely fails to absorb the residuals at the EBE etas and the user should
 /// see it.
