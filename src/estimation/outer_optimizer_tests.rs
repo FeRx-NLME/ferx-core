@@ -4,6 +4,8 @@ use crate::estimation::inner_optimizer::test_helpers::{
     kappa_correlation_fixture, load_iov_fixture, nested_levels_fixture, on_one_thread,
     warfarin_iov_fixture, warfarin_iov_ode_fixture,
 };
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 // Cov helpers moved to `estimation::covariance` (refactor T4); the unit tests
 // below still live here and reach them across the module boundary.
 use crate::estimation::covariance::covariance_steps_run_on;
@@ -4704,6 +4706,34 @@ fn plateau_but_inconsistent_cold_restart_is_not_converged() {
     assert!(!failure_is_converged_plateau(50, 40, Some(83.26), 121.36, true));
 }
 
+/// #2194: a stop the plateau check rejects on consistency says so, with both OFVs and the
+/// inner-loop advice, and files under `convergence` (not `ebe_start_dependent`). The pair
+/// straddles the consistency tolerance (`1e-3·(1 + 280.567) = 0.2816`): the issue's 0.4218
+/// gap is reported, a 0.2 gap is not; so is a cold solve below best-seen and a run with no
+/// best-seen objective. Dies if the helper ignores `cold_solve_is_consistent`, or if the
+/// message drops the convergence phrase or names the start-dependence token.
+#[test]
+fn a_plateau_rejected_on_consistency_says_why() {
+    let best = -280.567_495;
+    assert!(!failure_is_converged_plateau(149, 99, Some(best), -280.145_717, true));
+    let w = cold_consistency_rejection_warning(Some(best), -280.145_717).expect("rejected");
+    for part in
+        ["-280.1457", "-280.5675", "0.4218", "0.2816", "`inner_maxiter`", "`inner_restarts`"]
+    {
+        assert!(w.contains(part), "{part:?} missing: {w}");
+    }
+    let entry = crate::types::classify_warning(&w);
+    assert_eq!(
+        (entry.severity, entry.category),
+        (crate::types::WarningSeverity::Critical, crate::types::WarningCode::Convergence),
+        "{w}"
+    );
+    assert!(failure_is_converged_plateau(149, 99, Some(best), best + 0.2, true));
+    assert_eq!(cold_consistency_rejection_warning(Some(best), best + 0.2), None);
+    assert_eq!(cold_consistency_rejection_warning(Some(best), best - 1.0), None);
+    assert_eq!(cold_consistency_rejection_warning(None, best), None);
+}
+
 #[test]
 fn plateau_with_better_cold_restart_is_converged() {
     // A cold restart that ties or *improves* on best-seen passes the plateau check —
@@ -6888,19 +6918,23 @@ pub(crate) mod outer_fd_fallback {
     /// the clean components reach 9.0e2. `reporting_fd_gradient` runs the same probes, so
     /// both stencils are bounded.
     ///
-    /// Which cap straddles the guard on exactly one side of some coordinate depends on the
-    /// platform's libm and on the M3 objective's last digits: 10 did on Linux aarch64 and
-    /// macOS until #2482 made `log Φ` accurate, after which 8 and 9 do on Linux x86_64
-    /// (one-sided k = 3, 5) and 10 guards nothing. So the test locates its straddle among
-    /// 8–10 rather than hard-coding one, and still fails if none straddles.
+    /// The straddle needs a coordinate whose two probes leave different numbers of subjects
+    /// unconverged, with `max_unconverged_frac` between them. Which cap gives that depends on
+    /// the platform's libm, the M3 objective's last digits and the inner search's stop rules,
+    /// and the default fraction 0.1 rarely falls between the two counts: a cap of 8–10 at the
+    /// default did until #3282, whose gradient-verified ODE steps made the two probes of every
+    /// coordinate converge alike at every cap from 3 to 12 but one. So the test looks for a cap
+    /// (3–12) whose probes differ in their counts on some coordinate, puts the fraction halfway
+    /// between, and still fails if no cap leaves such a coordinate.
     #[test]
     fn a_guarded_reconverged_probe_is_not_differenced_as_a_value() {
+        const N_SUBJ: usize = 10;
         let mut found = false;
-        for cap in [9usize, 8, 10] {
+        for cap in 3usize..=12 {
             let (model, pop, base) = load_iov_fixture(
                 include_str!("../../examples/warfarin_iov_ode_bloq.ferx"),
                 "data/warfarin_iov_bloq.csv",
-                cap,
+                N_SUBJ,
             );
             let d = FitOptions::default();
             let opts = FitOptions {
@@ -6914,11 +6948,40 @@ pub(crate) mod outer_fd_fallback {
             let x = pack_params(params);
             let bounds = compute_bounds(params);
             let fixed = packed_fixed_mask(params);
+            let probe = |k: usize, step: f64| {
+                let mut xw = x.clone();
+                xw[k] = (x[k] + step).clamp(bounds.lower[k], bounds.upper[k]);
+                xw
+            };
             let (one_sided, worst) = crate::pool::with_fit_scope(&opts, || {
                 let mu = compute_mu_k(&model, &params.theta, opts.mu_referencing);
                 let (ehs, _, _, kappas) =
                     run_inner_loop_warm(&model, &pop, params, 500, 1e-8, None, Some(&mu), 0, 0);
                 let warm = joint_warm_starts(&ehs, &kappas);
+                let tol = stencil_inner_tol(opts.inner_tol);
+                // The fraction halfway between the first coordinate's two unconverged counts
+                // that differ: a guard on the side with more of them only.
+                let split = (0..x.len()).filter(|&k| !fixed[k]).find_map(|k| {
+                    let h = 1e-4 * (1.0 + x[k].abs());
+                    let [a, b] = [h, -h].map(|step| {
+                        reconverged_probe_ofv(
+                            &probe(k, step),
+                            params,
+                            &model,
+                            &pop,
+                            &warm,
+                            &opts,
+                            tol,
+                        )
+                        .1
+                        .n_unconverged
+                    });
+                    (a != b).then(|| (a.min(b) as f64 + 0.5) / N_SUBJ as f64)
+                });
+                let Some(frac) = split else {
+                    return (Vec::new(), [0.0; 2]);
+                };
+                let opts = FitOptions { max_unconverged_frac: frac, ..opts.clone() };
                 // The straddle: a coordinate with exactly **one** guarded side. A coordinate
                 // guarded on both sides takes the both-missing arm, where the old wall gave
                 // `1e20 − 1e20 = 0` too, so it cannot see the mutation (review r1 #2). A
@@ -6931,11 +6994,15 @@ pub(crate) mod outer_fd_fallback {
                     let guarded = [h, -h]
                         .iter()
                         .filter(|&&step| {
-                            let mut xw = x.clone();
-                            xw[k] = (x[k] + step).clamp(bounds.lower[k], bounds.upper[k]);
-                            let tol = stencil_inner_tol(opts.inner_tol);
-                            let (f, _) =
-                                reconverged_probe_ofv(&xw, params, &model, &pop, &warm, &opts, tol);
+                            let (f, _) = reconverged_probe_ofv(
+                                &probe(k, step),
+                                params,
+                                &model,
+                                &pop,
+                                &warm,
+                                &opts,
+                                tol,
+                            );
                             !(f.is_finite() && f < 1e19)
                         })
                         .count();
@@ -6974,8 +7041,9 @@ pub(crate) mod outer_fd_fallback {
             }
             found = true;
             // Both worst components: 9.035e2 at cap 10 on Linux aarch64 and macOS, 45.4 at cap 9
-            // on Linux x86_64. The bound is 11× the larger and 19 orders below the 3.1e23 a
-            // differenced `1e20` produces at cap 9 (the mutation, measured).
+            // on Linux x86_64 (before #3282, at the default fraction); 9.035e2 at cap 5 on macOS
+            // since. The bound is 11× the larger and 19 orders below the 3.1e23 a differenced
+            // `1e20` produces at cap 9 (1.9e23 at cap 5; the mutation, measured).
             eprintln!(
                 "MEASURE #2378 cap {cap}: one-sided coordinates {one_sided:?}, worst |g| {worst:?}"
             );
@@ -6984,7 +7052,7 @@ pub(crate) mod outer_fd_fallback {
             }
             break;
         }
-        assert!(found, "fixture: no cap in 8–10 leaves a coordinate with exactly one guarded side");
+        assert!(found, "fixture: no cap in 3–12 leaves a coordinate with exactly one guarded side");
     }
 
     /// #2378: a missing probe (NaN) takes the one-sided difference against the centre, on
@@ -9188,7 +9256,7 @@ fn predicted_remaining_gain_is_withheld_when_the_exact_path_declines_a_segment()
         FORCE_LINEAR_DECLINE.set(true);
         // The seam is no value a compiled plan's guard reads (#2786): the plans recorded on
         // the exact path go, so the declined pass records its own.
-        crate::parser::model_parser::rhs_regcode::kernel_jit::reset();
+        crate::parser::model_parser::rhs_regcode::kernel_jit::reset_model(&m);
         let declined = gain_with(&m, &pop, p, &x, &ehs, &kappas, &opts);
         FORCE_LINEAR_DECLINE.set(false);
         (exact, declined)
@@ -12678,12 +12746,13 @@ fn gauss_newton_trial_starts_at_previous_iov_mode() {
     assert_eq!(counts, WarmCounts { iov: 2, plain: 1 }, "warfarin_iov gn");
 }
 
-/// #2508: on an ODE + IOV model the FOCE/FOCEI outer caches hand the next evaluation `η̂`
-/// alone, so each IOV subject's next solve restarts κ at 0 — the other side of
+/// #2508, #3176: on an ODE + IOV model the FOCE/FOCEI outer caches hand the next evaluation
+/// `η̂` with the κ seed the pass itself was handed, not the pass's own κ̂ — the other side of
 /// `outer_cache_warm_starts`'s gate from the closed-form tests above, which run the same
-/// optimizers on the same data and must see κ̂ carried. The previous pass's κ̂ must be
-/// nonzero, or a carried κ̂ would read as a restart.
-fn assert_next_pass_restarts_kappa(
+/// optimizers on the same data and must see κ̂ carried. Pass `a` is handed the pre-flight's
+/// joint modes, whose κ̂ is the seed (a cold, scanned solve); the seed must be non-zero, or a
+/// held seed would read as a restart at 0 (the pre-#3176 behaviour, which never re-scanned).
+fn assert_next_pass_holds_the_kappa_seed(
     label: &str, run: impl FnOnce(&CompiledModel, &Population, &FitOptions) + Send,
 ) {
     use crate::estimation::inner_optimizer::record_inner_solves;
@@ -12714,24 +12783,32 @@ fn assert_next_pass_restarts_kappa(
                 .unwrap_or_else(|| panic!("{label}: subject {} missing from pass {k}", subject.id))
         };
         let (prev, next) = (of(a), of(b));
+        let held = prev
+            .init
+            .as_deref()
+            .unwrap_or_else(|| panic!("{label}: subject {}: pass {a} is cold", subject.id));
         let init = next
             .init
             .as_deref()
             .unwrap_or_else(|| panic!("{label}: subject {}: pass {b} is cold", subject.id));
-        let eta_bits: Vec<u64> = prev.eta.iter().map(|x| x.to_bits()).collect();
+        let n_eta = prev.eta.len();
+        let expected: Vec<u64> =
+            prev.eta.iter().chain(&held[n_eta.min(held.len())..]).map(|x| x.to_bits()).collect();
         let init_bits: Vec<u64> = init.iter().map(|x| x.to_bits()).collect();
         assert_eq!(
-            init_bits, eta_bits,
-            "{label}: subject {}: pass {b} was handed {init:?}, not pass {a}'s η̂ {:?} alone",
+            init_bits, expected,
+            "{label}: subject {}: pass {b} was handed {init:?}, not pass {a}'s η̂ {:?} with the \
+             κ seed of {held:?}",
             subject.id, prev.eta
         );
         if prev.kappas.is_empty() {
+            assert_eq!(init.len(), n_eta, "{label}: subject {}: no κ, η̂ alone", subject.id);
             continue;
         }
         n_iov += 1;
         assert!(
-            prev.kappas.iter().flatten().any(|&v| v != 0.0),
-            "{label}: subject {}: fixture: every κ̂ is 0, so a carried κ block cannot show",
+            held[n_eta..].iter().any(|&v| v != 0.0),
+            "{label}: subject {}: fixture: the κ seed is 0, so a restart at 0 cannot show",
             subject.id
         );
         let start = rec
@@ -12739,9 +12816,11 @@ fn assert_next_pass_restarts_kappa(
             .iter()
             .find(|s| s.pass == Some(b) && s.subject == subject.id)
             .unwrap_or_else(|| panic!("{label}: subject {}: no IOV start in pass {b}", subject.id));
-        assert!(
-            start.kappas.iter().flatten().all(|&v| v == 0.0),
-            "{label}: subject {}: pass {b} started κ at {:?}, not 0",
+        let start_kappas: Vec<f64> = start.kappas.iter().flatten().copied().collect();
+        assert_eq!(
+            start_kappas,
+            held[n_eta..],
+            "{label}: subject {}: pass {b} started κ at {:?}, not at the seed",
             subject.id,
             start.kappas
         );
@@ -12750,13 +12829,13 @@ fn assert_next_pass_restarts_kappa(
 }
 
 #[test]
-fn nlopt_eval_restarts_kappa_on_an_ode_iov_model() {
-    assert_next_pass_restarts_kappa("warfarin_iov_ode nlopt", nlopt_second_eval);
+fn nlopt_eval_holds_the_kappa_seed_on_an_ode_iov_model() {
+    assert_next_pass_holds_the_kappa_seed("warfarin_iov_ode nlopt", nlopt_second_eval);
 }
 
 #[test]
-fn bfgs_probe_restarts_kappa_on_an_ode_iov_model() {
-    assert_next_pass_restarts_kappa("warfarin_iov_ode bfgs", bfgs_first_probe);
+fn bfgs_probe_holds_the_kappa_seed_on_an_ode_iov_model() {
+    assert_next_pass_holds_the_kappa_seed("warfarin_iov_ode bfgs", bfgs_first_probe);
 }
 
 /// #2261, the other side of the gate on a whole model: with no κ declared anywhere, every
@@ -14338,6 +14417,38 @@ mod above_start {
             }),
         );
         assert_eq!(leg.start_eval, Some(handed));
+    }
+
+    /// The hand-off that joins the two tests above, inside `optimize_nlopt` (#2518): a
+    /// restart leg the chain builds and adopts publishes the **first** leg's start, not its
+    /// own first evaluation (which sits at the first leg's converged estimates, far below).
+    /// The hook makes the first attempt report a basin shift; one is adopted on a tie, so
+    /// the restart from a converged point is reported. Building the leg with
+    /// `start_eval: None` publishes `None`; with the leg's own start, its converged OFV.
+    #[test]
+    fn an_adopted_restart_in_optimize_nlopt_publishes_the_first_legs_start() {
+        let (model, pop, opts) = one_cpt_iv();
+        let first = run_once(&model, &pop, &opts, None, None);
+        let fits_start = first.start_eval.expect("the first evaluation is recorded");
+        assert!(first.converged, "{:?}", first.warnings);
+        NLOPT_ATTEMPTS.with(|c| c.set(0));
+        FORCE_BASIN_SHIFT_ONCE.with(|f| f.set(true));
+        let r = optimize_population(&model, &pop, &model.default_params, &opts);
+        let hook_left = FORCE_BASIN_SHIFT_ONCE.with(|f| f.replace(false));
+        assert!(!hook_left, "optimize_nlopt consumed the hook");
+        assert!(NLOPT_ATTEMPTS.with(|c| c.get()) >= 2, "a restart leg ran");
+        assert!(
+            r.warnings.iter().any(|w| w.contains("resumed from the best point seen")),
+            "the restart was adopted: {:?}",
+            r.warnings
+        );
+        let published = r.start_eval.expect("an adopted restart publishes the fit's start");
+        eprintln!(
+            "fit's start {:.9}, published {:.9}, reported {:.9}",
+            fits_start.ofv, published.ofv, r.ofv
+        );
+        assert_eq!(published, fits_start);
+        assert!(published.ofv > r.ofv + 1.0, "the leg's own start would be its converged OFV");
     }
 
     /// The wiring end to end on a real fit, through `fit`'s own composition
@@ -16268,18 +16379,20 @@ fn a_quadrature_polish_that_cannot_take_its_predicted_gain_is_stalled() {
     assert!(w.contains("3.830e1") && w.contains("not reported as converged"), "{w}");
 }
 
-/// #2675: `outer_cache_warm_starts` hands an ODE + IOV model `η̂` alone (each inner solve
-/// restarts κ at 0, #2508) and every other model the joint `η̂ ++ κ̂` start (#2261).
+/// #2675, #3176: `outer_cache_warm_starts` hands every model the joint `η̂ ++ κ̂` start
+/// (#2261), except that on ODE + IOV the κ part is the seed `held` carries, not this pass's
+/// `κ̂` (#2508), and this pass's `κ̂` only where `held` is `None` or carries no κ.
 /// Three models differ only in the structural engine — same ω/κ/σ, same κ on CL — and
 /// cover both engine disjuncts of `is_ode_iov` plus its negative: a user `[odes]` model
 /// (`ode_spec`), a closed-form transit model whose IOV routes to an ODE twin
 /// (`absorption_ode_equivalent`, #814), and a closed-form oral model (neither). Each
 /// leg's routing is asserted, so the set cannot silently collapse onto one arm.
-/// Mutations this kills (checked by hand on the PR): the ODE + IOV arm returning
-/// `joint_warm_starts`; the joint arm returning `ehs.to_vec()`; and the helper's
-/// `is_ode_iov(model)` narrowed to `n_kappa > 0 && ode_spec.is_some()` (transit leg).
+/// Mutations this kills: the ODE + IOV arm ignoring `held` (`joint_warm_starts`); the
+/// closed-form arm reading `held`; the seed taken from this pass's `κ̂`; an η̂-only `held`
+/// read as a seed; and the helper's `is_ode_iov(model)` narrowed to
+/// `n_kappa > 0 && ode_spec.is_some()` (transit leg).
 #[test]
-fn outer_cache_warm_starts_drops_kappa_only_on_an_ode_iov_model() {
+fn outer_cache_warm_starts_hold_the_kappa_seed_only_on_an_ode_iov_model() {
     use crate::estimation::inner_optimizer::is_ode_iov;
     use crate::parser::model_parser::parse_model_string;
 
@@ -16337,23 +16450,72 @@ fn outer_cache_warm_starts_drops_kappa_only_on_an_ode_iov_model() {
         vec![DVector::from_vec(vec![-0.41]), DVector::from_vec(vec![0.42])],
     ];
 
+    let joint = vec![
+        DVector::from_vec(vec![0.11, -0.12, 0.13, 0.31]),
+        DVector::from_vec(vec![-0.21, 0.22, -0.23, -0.41, 0.42]),
+    ];
+    // The seed a cold pass left: other η, other κ in every cell.
+    let held = vec![
+        DVector::from_vec(vec![9.1, 9.2, 9.3, 5.1]),
+        DVector::from_vec(vec![9.4, 9.5, 9.6, -5.2, 5.3]),
+    ];
+    let seeded = vec![
+        DVector::from_vec(vec![0.11, -0.12, 0.13, 5.1]),
+        DVector::from_vec(vec![-0.21, 0.22, -0.23, -5.2, 5.3]),
+    ];
+    for (name, m) in [("ODE + IOV", &ode), ("transit + IOV (ODE twin)", &transit)] {
+        assert_eq!(
+            outer_cache_warm_starts(m, &ehs, &kappas, Some(&held)),
+            seeded,
+            "{name}: η̂ from this pass, κ from the held seed (#3176)"
+        );
+        assert_eq!(
+            outer_cache_warm_starts(m, &ehs, &kappas, None),
+            joint,
+            "{name}: a pass from the placeholder seeds κ with its own κ̂ (#3176)"
+        );
+        assert_eq!(
+            outer_cache_warm_starts(m, &ehs, &kappas, Some(&ehs)),
+            joint,
+            "{name}: a held start without κ is no seed (#3176)"
+        );
+    }
     assert_eq!(
-        outer_cache_warm_starts(&ode, &ehs, &kappas),
-        ehs,
-        "ODE + IOV: warm start is η̂ alone (κ restarts at 0, #2508)"
+        outer_cache_warm_starts(&closed, &ehs, &kappas, Some(&held)),
+        joint,
+        "closed-form IOV: warm start is η̂ then every cell's κ̂, whatever was held (#2261)"
+    );
+
+    // A mixture's cache goes class by class through the same rule (#3176 review): class 0 is
+    // held with a seed, class 1 was held without κ, so it takes its own κ̂. Swapping the
+    // classes' `held` or `kappas` reddens this.
+    let other_kappas = vec![
+        vec![DVector::from_vec(vec![0.61])],
+        vec![DVector::from_vec(vec![-0.71]), DVector::from_vec(vec![0.72])],
+    ];
+    let modes = crate::estimation::mixture::MixtureClassModes {
+        kappas: vec![kappas.clone(), other_kappas],
+    };
+    let by_class = vec![ehs.clone(), ehs.clone()];
+    let held_by_class = vec![held.clone(), ehs.clone()];
+    let class_1 = vec![
+        DVector::from_vec(vec![0.11, -0.12, 0.13, 0.61]),
+        DVector::from_vec(vec![-0.21, 0.22, -0.23, -0.71, 0.72]),
+    ];
+    assert_eq!(
+        mixture_cache_warm_starts(&ode, &by_class, &modes, Some(&held_by_class)),
+        vec![seeded.clone(), class_1.clone()],
+        "ODE + IOV mixture: each class seeded from its own held start"
     );
     assert_eq!(
-        outer_cache_warm_starts(&transit, &ehs, &kappas),
-        ehs,
-        "transit + IOV (ODE twin): warm start is η̂ alone (κ restarts at 0, #2508)"
+        mixture_cache_warm_starts(&ode, &by_class, &modes, None),
+        vec![joint.clone(), class_1.clone()],
+        "ODE + IOV mixture from a cold pass: each class's own κ̂"
     );
     assert_eq!(
-        outer_cache_warm_starts(&closed, &ehs, &kappas),
-        vec![
-            DVector::from_vec(vec![0.11, -0.12, 0.13, 0.31]),
-            DVector::from_vec(vec![-0.21, 0.22, -0.23, -0.41, 0.42]),
-        ],
-        "closed-form IOV: warm start is η̂ then every cell's κ̂ (#2261)"
+        mixture_cache_warm_starts(&closed, &by_class, &modes, Some(&held_by_class)),
+        vec![joint, class_1],
+        "closed-form IOV mixture: each class carries its κ̂ (#2261)"
     );
 }
 

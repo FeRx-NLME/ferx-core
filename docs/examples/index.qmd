@@ -25,6 +25,7 @@ ferx-core includes several example models in the `examples/` directory with corr
 | [Transit Absorption](transit-absorption.qmd) | 2-cpt ODE | Oral | `transit()` shortcut (continuous n), FOCEI |
 | [Stochastic Differential Equations](sde.qmd) | 1-cpt ODE | Oral | `[diffusion]` block, EKF process noise |
 | [Multi-start](multistart.qmd) | 1-cpt ODE | Oral | Multiple starting values to avoid local minima |
+| [Concentration-QTc](concentration-qtc.qmd) | Compartment-free | None | `$PRED`-style model, categorical TIME, delta-method CI, NONMEM and nlme anchors |
 
 ## Running Examples
 

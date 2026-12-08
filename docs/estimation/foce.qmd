@@ -57,10 +57,11 @@ Two cases where the objective alone is the wrong guide, both changed in #2093:
 
 #### A start next to the mode {#inner-loop-near-mode}
 
-A warm start is often close to the mode of the previous outer evaluation, a few `inner_tol` from the new one. Two rules keep BFGS finishing from there, rather than handing the subject to the Nelder–Mead fallback (#2270). Both apply to exact objectives only; an ODE objective keeps the rules above.
+A warm start is often close to the mode of the previous outer evaluation, a few `inner_tol` from the new one. Two rules keep BFGS finishing from there, rather than handing the subject to the Nelder–Mead fallback (#2270). Both apply to exact objectives; the second also to an ODE objective while every gradient its search has taken is exact, none from finite differences, unless the kink escape [below](#inner-loop-kinks) is armed: that escape runs from the stall stop, which verified steps would carry the search past (#3282). Otherwise an ODE objective keeps the rules above.
 
 - **A short step still teaches curvature.** BFGS updates its metric from each accepted step's pair $(s, y)$ when $s^\top y > 10^{-12}$, *or* when $s^\top y > 10^{-8}\lVert s\rVert\lVert y\rVert$. Near the mode $s^\top y \approx \lambda\lVert s\rVert^2$ is tiny for every step, so the absolute test alone stopped updating the metric, and the search zigzagged to `inner_maxiter`. On `examples/warfarin` the inner objective evaluations fell from 143,927 to 18,424 with both rules, and the BFGS failures from 63 to 2. With every IOV warm start at the previous mode (η̂, κ̂), as #2271 makes it, `nested_levels_3` had 24 such failures and went from 100,960 to 16,879 evaluations. An ODE objective keeps the absolute test only: there a short step's $y$ is the solver's noise, which the relative test would admit as curvature.
-- **On an exact objective, the gradient verifies a step the objective cannot resolve.** When a step's predicted gain is below $10^{-11}(1+|f|)$, the same verification as at an ODE's noise floor runs first: the full step is taken when it keeps the objective within that resolution and at least halves the gradient norm. Otherwise the line search runs as before. This only accepts steps. The solve still counts as converged only at $\lVert\nabla_\eta\rVert < \texttt{inner\_tol}$.
+- **The gradient verifies a step the objective cannot resolve.** When a step's predicted gain is below $10^{-11}(1+|f|)$, the same verification as at an ODE's noise floor runs first: the full step is taken when it keeps the objective within that resolution and at least halves the gradient norm. Otherwise the line search runs as before. This only accepts steps. On an exact objective the solve still counts as converged only at $\lVert\nabla_\eta\rVert < \texttt{inner\_tol}$; on an ODE objective the stall stop above still applies once the steps stop verifying.
+  On an ODE objective with the exact gradient, the line search used to backtrack such a step to a near-zero length, which the objective could not tell from no move, and the stall stop fired. A warm re-solve after the mode moved by $7 \times 10^{-7}$ (a transit + IOV model on its ODE twin, `ode_reltol = 1e-10`) stopped $1.4 \times 10^{-8}$ short of the mode in η, a first-order error in the FOCEI objective. With the verified steps it converges to $\lVert\nabla_\eta\rVert < 10^{-12}$, $2 \times 10^{-14}$ from the mode. On the bundled nonlinear ODE examples the final OFV moved by at most $8 \times 10^{-11}$, at the same run time. A finite-difference gradient carries the solver's noise, so a search that has taken one — under `gradient = fd`, or at a point the exact gradient declines — keeps the line search.
 
 #### A kink in the individual objective {#inner-loop-kinks}
 
@@ -190,7 +191,7 @@ The practical reading for a user: a `gradient:` banner of `analytic` together wi
 
 "Finishing away from the optimum" has a specific, fixable cause on closed-form absorption models, found by instrumenting every one of the 19,924 inner solves in the fit above ([#1519](https://github.com/FeRx-NLME/ferx-core/issues/1519)).
 
-A transit or inverse-Gaussian closed form is valid only while absorption outruns elimination ($k_e < K_{tr}$ for transit, $k_e < 1/(2\,\mathrm{MAT}\,\mathrm{CV}^2)$ for IG). Outside that domain — the flip-flop regime — ferx reroutes the subject to the model's ODE twin, which is valid in both regimes. The reroute is a function of $(\theta, \eta)$, not of the subject's records: a fit can start in-domain and closed-form, and walk across the abscissa as $\theta$ moves. From that point on, that subject's individual objective is an adaptive RK45 integration, and so carries the solver's local-error noise floor.
+An inverse-Gaussian closed form is valid only while absorption outruns elimination ($k_e < 1/(2\,\mathrm{MAT}\,\mathrm{CV}^2)$); so was a transit one ($k_e < K_{tr}$) until [#3258](https://github.com/FeRx-NLME/ferx-core/issues/3258), which serves every rate in closed form, and the measurements below are of that earlier transit reroute. Outside that domain — the flip-flop regime — ferx reroutes the subject to the model's ODE twin, which is valid in both regimes. The reroute is a function of $(\theta, \eta)$, not of the subject's records: a fit can start in-domain and closed-form, and walk across the abscissa as $\theta$ moves. From that point on, that subject's individual objective is an adaptive RK45 integration, and so carries the solver's local-error noise floor.
 
 The inner loop already has the right response to a noisy objective — the objective-stall stop, which accepts a point whose objective has flattened and whose gradient has stopped improving, instead of chasing a `gnorm < inner_tol` target that solver noise makes unreachable. Until #1519 that stop was keyed on the *subject-static* reroutes only (a time-varying covariate, a `TIME` reference, IOV), so it stayed off for every flip-flop-rerouted subject. The measured consequence, on `examples/one_cpt_transit.ferx` + `data/datsim_oral.csv`:
 
@@ -593,31 +594,33 @@ For a mixed block + diagonal Ω, the structural-zero cross-block off-diagonals (
 
 ### NONMEM cross-check
 
-On `data/warfarin.csv` (10 subjects, 1-cpt oral, proportional error) against NONMEM 7.5.1 `$COVARIANCE MATRIX=R`, **FOCEI** (`$EST METHOD=1 INTER`):
+On `data/warfarin.csv` (10 subjects, 1-cpt oral, proportional error), ferx's converged fit against NONMEM 7.6.0 `$COVARIANCE MATRIX=R` at NONMEM's MLE (`nonmem_anchor/wf_{focei,foce}_cov_{r0,r12}.ctl`: the MLE printed to six significant figures, `MAXEVAL=0`), at the default precision and at `SIGL=12` ([#2201](https://github.com/FeRx-NLME/ferx-core/issues/2201)). ferx reaches NONMEM's OBJ to 1e-6 in both methods. **FOCEI** (`$EST METHOD=1 INTER`, OBJ −286.0042):
 
-| Parameter | ferx SE | NONMEM SE | rel. diff |
-|-----------|---------|-----------|-----------|
-| TVCL      | 0.00712 | 0.00710   | +0.3% |
-| TVV       | 0.2350  | 0.2401    | −2.1% |
-| TVKA      | 0.1506  | 0.1486    | +1.3% |
-| PROP_ERR (SD) | 0.000832 | 0.000835 | −0.4% |
-| ω²(CL)    | 0.01291 | 0.01279   | +0.9% |
-| ω²(V)     | 0.00403 | 0.00431   | −6.4% |
-| ω²(KA)    | 0.1530  | 0.1504    | +1.8% |
+| Parameter | ferx SE | NONMEM `MATRIX=R` | rel. diff | NONMEM `MATRIX=R SIGL=12` | rel. diff |
+|-----------|---------|---------|--------|---------|--------|
+| TVCL      | 0.007097 | 0.007097 | −0.00% | 0.007098 | −0.01% |
+| TVV       | 0.2401  | 0.2401  | −0.01% | 0.2401  | −0.01% |
+| TVKA      | 0.1486  | 0.1487  | −0.02% | 0.1488  | −0.12% |
+| PROP_ERR (SD) | 0.0008354 | 0.0008355 | −0.01% | 0.0008356 | −0.02% |
+| ω²(CL)    | 0.01279 | 0.01279 | +0.01% | 0.01279 | +0.01% |
+| ω²(V)     | 0.004305 | 0.004306 | −0.01% | 0.004306 | −0.01% |
+| ω²(KA)    | 0.1504  | 0.1504  | +0.01% | 0.1504  | +0.00% |
 
-and **FOCE** (`$EST METHOD=1`, no `INTER`), where ferx's OFV equals NONMEM's (−280.3595 for both since #1722 froze the EBE search's residual variance at $f(\eta{=}0)$; −280.3640 before) and so do the standard errors:
+and **FOCE** (`$EST METHOD=1`, no `INTER`, OBJ −280.3595; ferx's OFV has equalled NONMEM's since #1722 froze the EBE search's residual variance at $f(\eta{=}0)$):
 
-| Parameter | ferx SE | NONMEM SE | rel. diff |
-|-----------|---------|-----------|-----------|
-| TVCL      | 0.006630 | 0.006627 | +0.04% |
-| TVV       | 0.2341  | 0.2340    | +0.01% |
-| TVKA      | 0.1245  | 0.1245    | 0.00% |
-| PROP_ERR (SD) | 0.000942 | 0.000941 | +0.04% |
-| ω²(CL)    | 0.01280 | 0.01280   | +0.01% |
-| ω²(V)     | 0.004297 | 0.004297 | −0.01% |
-| ω²(KA)    | 0.1608  | 0.1606    | +0.09% |
+| Parameter | ferx SE | NONMEM `MATRIX=R` | rel. diff | NONMEM `MATRIX=R SIGL=12` | rel. diff |
+|-----------|---------|---------|--------|---------|--------|
+| TVCL      | 0.006628 | 0.006628 | −0.00% | 0.006626 | +0.02% |
+| TVV       | 0.2340  | 0.2341  | −0.00% | 0.2341  | −0.00% |
+| TVKA      | 0.1245  | 0.1245  | +0.01% | 0.1250  | −0.44% |
+| PROP_ERR (SD) | 0.0009416 | 0.0009415 | +0.00% | 0.0009419 | −0.03% |
+| ω²(CL)    | 0.01280 | 0.01280 | −0.00% | 0.01280 | −0.00% |
+| ω²(V)     | 0.004298 | 0.004298 | +0.00% | 0.004298 | +0.00% |
+| ω²(KA)    | 0.1608  | 0.1608  | +0.01% | 0.1608  | −0.02% |
 
-(macOS arm64. Before #1722 the FOCE column was off by up to 6% — ω²(KA) 0.1510 — because the covariance step linearised around EBEs NONMEM does not use. A FOCE fit with proportional or combined error now takes the FD covariance stencil; see [Where the residual variance is taken](#inner-loop-residual-variance).) Both are guarded by `tests/warfarin_covariance_nonmem.rs` within a 20% band.
+(macOS arm64 and Linux aarch64 give the same gaps to the digits shown.) The IOV fit (`data/warfarin_iov.csv`, κ on CL, FOCEI, OBJ 308.8305) agrees as closely: worst gap −0.31% against the default precision and +0.85% against `SIGL=12`, both SE(TVKA); κ²(CL) within 0.02%. All three are guarded by `tests/warfarin_covariance_nonmem.rs` against the `SIGL=12` column, with bands set from the measured worst gaps: 0.2% (FOCEI), 0.7% (FOCE) and 1.5% (IOV). Before #2201 the anchors read NONMEM 7.5.1 at default precision with a 20% band (40% on κ, whose two fits then sat at different optima).
+
+Here the default-precision column is the closer one. `SIGL=12` moves NONMEM's θ SEs, SE(TVKA) most, away from both its own default and ferx's analytic R; the Ω SEs barely move. ferx's reconverged finite-difference R agrees with its analytic R to 2e-4, and a tighter `$ESTIMATION SIGL=12` leaves NONMEM's numbers unchanged. The gap is therefore NONMEM's finite-difference error at the smaller step. (Before #1722 the FOCE column was off by up to 6% — ω²(KA) 0.1510 — because the covariance step linearised around EBEs NONMEM does not use. A FOCE fit with proportional or combined error now takes the FD covariance stencil; see [Where the residual variance is taken](#inner-loop-residual-variance).)
 
 #### Compare against `$COV SIGL=12`, not the default {#nonmem-cov-precision}
 
@@ -630,7 +633,7 @@ NONMEM builds its R-matrix by finite differences, at a precision `$COVARIANCE` i
 | ω²(sponsor) | 0.05712 | 0.07262 | −21.3% | 0.05713 | −0.02% |
 | σ² (ADD)  | 0.02621 | 0.03253 | −19.4% | 0.02629 | −0.30% |
 
-The other four parameters agree within 1% at `SIGL=12` too. A central-difference Hessian of ferx's own OFV, re-finding the EBEs at every point, agrees with the analytic R to 2.3e-4, so the default-precision column was NONMEM's error, not ferx's. For an SE comparison, set `$COVARIANCE MATRIX=R SIGL=12` (with `$ESTIMATION SIGDIG` unchanged, the optimum does not move). Guarded by `nested_levels_r_ses_match_nonmem_matrix_r_at_sigl12` in `tests/nested_levels_nonmem_anchor.rs` (3% band; it also asserts the default-precision column fails that band).
+The other four parameters agree within 1% at `SIGL=12` too. A central-difference Hessian of ferx's own OFV, re-finding the EBEs at every point, agrees with the analytic R to 2.3e-4, so the default-precision column was NONMEM's error, not ferx's. For an SE comparison, set `$COVARIANCE MATRIX=R SIGL=12` (with `$ESTIMATION SIGDIG` unchanged, the optimum does not move). `SIGL=12` is not uniformly closer, though: on the warfarin anchors above it moves SE(TVKA) by up to 1.2% away from both ferx and NONMEM's own default, so when the two NONMEM columns disagree, a third computation (ferx's reconverged finite-difference R, `analytic_cov_hessian = false`) decides which side is wrong. Guarded by `nested_levels_r_ses_match_nonmem_matrix_r_at_sigl12` in `tests/nested_levels_nonmem_anchor.rs` (3% band; it also asserts the default-precision column fails that band).
 
 ### Covariance estimator: R, S, or sandwich
 
@@ -781,7 +784,7 @@ The SIR fallback inherits all `sir_*` settings (`sir_samples`, `sir_df`, `sir_re
 
 The outer loop terminates when any of:
 - The gradient norm falls below `outer_gtol` (default 1e-6)
-- The maximum number of iterations (`maxiter`) is reached
+- `maxiter` is spent (objective evaluations on the NLopt optimizers, iterations on `trust_region`; [what it counts](../model-file/fit-options.qmd#maxiter-budget))
 - The optimizer reports convergence (NLopt `XtolReached` or `FtolReached`)
 
 The inner loop terminates when the gradient norm falls below `inner_tol` (default `1e-5`, tight enough that residual EBE noise does not perturb the marginal objective the outer optimizer minimises — see [`fit-options.md`](../model-file/fit-options.qmd#general-options) for tuning guidance) or `inner_maxiter` (default 200) iterations are reached.
@@ -1066,6 +1069,54 @@ The start is left unscored, and not compared, when it fails at `inner_maxiter` o
 more (a re-score would repeat the same solve), when the re-score fails as well, and in an
 evaluation-only fit. The unprofiled loop never needs this: an inner loop that runs out of
 iterations still scores, and the guard rejects the start as above.
+
+### When Ω converges next to singular {#lower-optimum-probe}
+
+A fit can converge to a genuine local minimum while a lower one exists at a different
+*population* mode, for example with the inter-individual variability carried by a different
+parameter. The EBE checks of [the final inner loop](#final-inner-loop) cannot see this,
+because the EBEs are not what moved. The one sign ferx reads is an estimated Ω correlation
+at the edge of the positive-definite cone: when a converged single-start `foce`, `focei`,
+`laplace`, `gn` or `gn_hybrid` fit ends with an estimated (not fixed, not structural)
+correlation at `|ρ| ≥ 0.99`, ferx **refits once** from the fit's own θ and σ with the model's
+initial Ω, without the covariance step
+([#3366](https://github.com/FeRx-NLME/ferx-core/issues/3366)). When that refit reaches an OFV
+more than 0.5 below the reported one, the fit carries `W_LOWER_OPTIMUM_FOUND` and its status
+reads `CONVERGED WITH ISSUES`. The message gives the refit's OFV and every estimate a restart
+needs (θ, the whole Ω, Ω_IOV, σ and residual correlations), and the warning's `details` carry
+the same values as JSON (`refit.theta`, `refit.omega`, `refit.sigma`, …). The reported
+estimates are not replaced and `converged` is not changed: the message is for you to refit
+from those values, or with `n_starts > 1`, and compare. A refit within 0.5, or one that
+fails, is noted at `Info` as `W_LOWER_OPTIMUM_NOT_FOUND` (same code, `lower_optimum_probe`),
+so a run says that it checked; the status is unchanged. Under a covariate-network penalty (`nn_l2` / `nn_smooth`) the two fits
+are compared on the penalized objective they both minimised, as multi-start ranks its starts. The 0.5 sits above the 0.33 OFV that `bobyqa` starts on one optimum
+were measured apart, so a derivative-free stop short of the same optimum does not warn.
+
+A multi-start fit (`n_starts > 1`), a method chain and a `[mixture]` model are not probed:
+the first already compares starts, the probe would restart only the chain's last stage, and
+the restart does not carry a mixture's per-class Ω. The refit's cost,
+one more fit without the covariance step, is paid only when the trigger fires, and is not
+counted in the reported wall time. It can exceed the fit's own: on the synthetic fixture of
+`tests/lower_optimum_probe.rs` the fit takes 0.8 s and the refit 5.4 s (macOS arm64, one
+thread), and on the melphalan model below 1.1 s and 0.4 s.
+
+The probe is a single restart, not a search, and on a flat objective its outcome can depend
+on the platform: on that fixture the refit lands 3.15 below the fit on macOS arm64 (a
+warning) and 0.08 below it on Linux arm64 (a note). A clean note is not proof that no lower
+optimum exists.
+
+On a melphalan two-compartment ODE model (68 subjects, 221 observations, block Ω on CL, V
+and V2; macOS arm64):
+
+| Run | OFV | ω²(V) | ω²(V2) |
+|---|---|---|---|
+| ferx from the model's initial values | 2686.6707 | 0.185 | 0.423 |
+| the probe's refit | 2685.9107 | 0.357 | 0.187 |
+| NONMEM 7 FOCEI, stopped at its evaluation limit | 2686.2386 | 0.360 | 0.183 |
+
+The first run converges with ρ(η_CL, η_V) = 0.999 and the variability on V2, and now warns;
+the refit carries it on V, with ρ ≈ 0.86. ferx scores NONMEM's final estimates at 2686.2388,
+so the three runs share one objective: NONMEM was on its way into the lower basin.
 
 ## Warm Starting
 

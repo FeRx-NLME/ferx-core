@@ -443,8 +443,8 @@ How supplied η are used:
 | Matching | By subject ID. A supplied subject that is not in the simulated population is ignored. |
 | A simulated subject with no supplied η | Refused (`E_SUPPLIED_ETAS`), listing the IDs. With `.with_unmatched(UnmatchedSubjects::Draw)` its η is drawn from Ω instead, so known and virtual patients can share one run. |
 | A row | Every η of the model, named and ordered as the model's. There is no partial row: under a block Ω the missing η would need a draw conditional on the given ones. |
-| Replicates | A supplied η is the same in every replicate. κ and the controller's assay (a `Dv` monitor) are still drawn. Adaptive trajectories carry no residual error, so without IOV or an assay the replicates of a supplied subject are identical. |
-| The η stream | A supplied subject still uses up its draw, so every other subject gets the η the same seed gives without supplied η. |
+| Replicates | A supplied η is the same in every replicate. κ and the controller's assay (a `Dv` monitor) are still drawn, even when the `SuppliedEtas` carry κ̂ (`from_fit` on an IOV fit): only [`simulate_at_etas_diag()`](../api/simulation.qmd#simulate-at-etas) reads them. Adaptive trajectories carry no residual error, so without IOV or an assay the replicates of a supplied subject are identical. |
+| The η stream | Each subject's η is drawn on a stream of its own, keyed by its ID, so every other subject gets the η the same seed gives without supplied η. |
 | The metrics | `AdaptiveSubjectMetrics::eta_supplied` is `true` for a supplied subject. |
 | A `[mixture]` model | Refused. A mixture fit estimates each subject's η under its own class, and an adaptive run draws each subject's class from the mixing probabilities ([#2163](https://github.com/FeRx-NLME/ferx-core/issues/2163)), so the η could be simulated under another class. |
 
@@ -908,7 +908,7 @@ held-at-bound parameters stay at their estimates.
 | Stream | Across draws |
 |---|---|
 | Parameter draws | A stream of their own, rooted at the run seed. Asking for more draws leaves the earlier ones, and every row simulated under them, unchanged. |
-| η | The one η stream continues from draw to draw, so each draw simulates new virtual patients. Draw 1 uses the standard normals the same seed gives without uncertainty, scaled by draw 1's Ω. |
+| η | Each subject's η stream is keyed by the draw, so each draw simulates new virtual patients. Draw 1 uses the standard normals the same seed gives without uncertainty, scaled by draw 1's Ω. |
 | κ, `Dv` assay | Keyed by subject, draw, sim and assay replicate (`rep`, see [Assay replicates](#assay-replicates)). Draw 1, rep 1 keeps the keys of a run without uncertainty. |
 | Mixture class | Keyed by subject, draw and sim (never an assay replicate), under the draw's mixing probabilities. |
 
@@ -1163,7 +1163,7 @@ grows. The parameter layer is what the controller cannot see.
 
 The two runs share their random numbers when they have the same seed, parameters and
 decision grid. That holds whatever the controllers do. η is drawn once per
-`(draw, sim, subject)`, in population order, before the controller runs. κ and the assay
+`(draw, sim, subject)`, keyed by the subject's ID, before the controller runs. κ and the assay
 noise are keyed by the decision's grid index, so a `Stop`, a hold, an interval change or
 an extra dose shifts no other draw. The run records these inputs in
 `AdaptiveSimulationResult::manifest` (`seed`, `point_parameters`, `decision_times`).
@@ -1178,7 +1178,7 @@ first difference:
 | Different parameters, draw count, or a draw's values | Other η scales, other draws |
 | Different decision grid | κ occasions and assay draws are keyed by grid index |
 | Different `n_sim` or `n_reps` | The runs cannot be matched one to one |
-| Different subject count or order | η is drawn in population order |
+| Different subject count or order | Subjects are paired by position |
 | A supplied η in one arm only | One arm's η is not drawn |
 
 The model, the covariates, the base regimen in the data and the supplied η values
@@ -1234,6 +1234,13 @@ static engine are different code, agreement proves the driver applied every dose
 identically to the static engine. A divergence is a typed error that taints the
 result — never a silent wrong number.
 
+Before any subject runs, a population in which one subject id names two subjects
+is refused with `E_DUPLICATE_SUBJECT_ID` (#3469). The data reader starts a new
+subject wherever `ID` changes, so IDs `1, 2, 1` are three subjects, and a run draws
+each subject's assay noise, κ and mixture class, and matches supplied η, by id.
+
+### The frozen-schedule replay
+
 The replay reproduces the reactive driver's *segment structure* — the driver
 restarts the integrator at every decision time (holds included), so the replay
 feeds those same decision times back in as no-op breaks. It builds the rest of
@@ -1248,10 +1255,16 @@ dose-bookkeeping mismatch that was its own artifact. One builder, so the two sid
 of the oracle cannot segment the timeline differently. Both engines then walk
 the same segments through the same integrator, so the comparison sits at the
 solver's true round-off floor (a small multiple of its error control) rather than
-a wide held-decision slack. A real bookkeeping bug — a dropped dose, wrong
-compartment, double-applied bioavailability — moves a prediction by orders of
-magnitude more, so the tight check still catches it without ever false-positiving
-on a legitimate run.
+a wide held-decision slack. A real bookkeeping bug — a dropped dose, a wrong
+compartment, a dose's bioavailability applied twice or differently from what the
+ledger records — moves a prediction by orders of magnitude more, so the tight
+check still catches it without ever false-positiving on a legitimate run.
+
+The replay reads each controller dose's bioavailability `F` from the ledger, so it
+cannot see an `F` that is wrong but recorded the same way it was applied. The check
+in [Each dose's bioavailability](#each-doses-bioavailability) covers that.
+
+### Re-derived snapshots
 
 On the time-varying-covariate and IOV paths the driver and the replay share
 precomputed per-event / per-occasion PK snapshots, so replay agreement alone would
@@ -1265,14 +1278,72 @@ by both sides and slipping through unnoticed (#748). Which record a decision rea
 verifier works it out again from the subject's data rows with code of its own, and
 fails the run if the driver read a different row (#1599).
 
+### Each dose's bioavailability
+
+The verifier re-derives every controller dose's `F` from the PK its decision reads
+and compares it, to the bit, with the ledger's `f_applied` (#947). The PK a
+decision reads is:
+
+- with IOV, the decision's own PK: its window's κ, the covariate row in force, and
+  the decision's `TIME`;
+- with time-varying covariates or a `TIME`-dependent PK and no IOV, the PK of the
+  data record in force, at that record's `TIME` (or the t=0 baseline before the
+  first record);
+- otherwise, the t=0 baseline.
+
+The two `TIME` rules differ between records for a model whose PK reads `TIME`
+(#3482); the check follows each. It runs in the subject's `[mixture]` class and
+with any supplied η. It also checks that each decision's ledger rows number the
+doses its log entry reports. A mismatch fails the run and names the subject, the
+decision, the compartment and both values of `F`.
+
+### Decision audit
+
+The checks above verify what each dose did. The decision audit verifies that the
+block's rules chose it (#947). A declarative controller's state (the running dose,
+the level, the interval rung, the `confirm` streak, a `stop`) depends only on the
+subject's dose plan and the signal values it read, and the decision log records
+each value the controller saw. So after every run the verifier replays the
+block's rules on the logged values, from the subject's own dose plan, with code of
+its own: first match, the `confirm` streak, level and interval saturation, `stop`,
+and points not yet due. It shares only the leaf steps with the controller (the
+rule comparison, the percentage step and the dose grid) and the driver's test
+for a point being due. For each decision it compares, to the bit, its time
+against the block's `at`, the outcome, the number of doses, each dose's time,
+amount, compartment and rate, and the interval left in force. A mismatch fails
+the run and names the subject and the decision. Where a logged value differs from
+the replayed one, the message also names the field and both values.
+
+The audit is exact because both sides take the same inputs through the same
+float operations, so a mismatch is a defect, never round-off. It runs with each
+subject's own plan, under a `[mixture]` class and with supplied η.
+
+What it cannot see:
+
+- **A closure controller.** A controller passed to `simulate_adaptive()` has no
+  rules to replay, so it is not audited. The other checks still run.
+- **A wrong signal that was logged as used.** The audit replays the value the log
+  records. If the engine computed the signal wrongly (a wrong readout, a wrong
+  assay draw) and handed the controller the same wrong value it logged, the replay
+  agrees. It sees a signal defect only where the controller's input and the log
+  differ, for example the controller reading the latent value while the log
+  records the assay draw.
+- **A defect in what both sides share.** The audit replays from the same dose
+  plan the controller was built from, so a dose plan resolved wrongly (for
+  example a wrong `2 * WT` bound) goes into both sides and passes. The same holds
+  for a defect in a shared leaf step or in the due test.
+
 ## Validation
 
 NONMEM has **no native feedback dosing**, so there is no equivalent NONMEM run to
 anchor against — the standard NONMEM comparison does not apply to this feature
 family. It is validated instead by:
 
-- a **degenerate oracle** — a controller that re-emits a fixed regimen reproduces
-  a plain simulation of that regimen, bit-for-bit;
+- a **degenerate oracle** — at supplied η (`with_etas`), a controller that re-emits a
+  fixed regimen reproduces a plain simulation of that regimen (`simulate_at_etas_diag`),
+  bit-for-bit. A drawn η is not shared with `simulate()`: the adaptive run keys each
+  subject's η by its ID, so a subject's η does not depend on which subjects run beside
+  it or in what order;
 - the **frozen-schedule replay** verifier above (an exact internal bookkeeping
   anchor);
 - the **three-witnesses** check — a declarative `[adaptive_dosing]` block and a
@@ -1426,17 +1497,20 @@ holds every dose the controller would set reproduces the run without it.
 
 ### Decision times after a moved reset
 
-Decision times are on the engine clock. The data reader moves a reset written at or before
-the end of a running infusion or `ADDL` train, or at the `TIME` of the record before it, to
-just past that point, and every later row moves with it (#1609). A decision time names the
+Decision times are on the engine clock. The data reader moves a reset written at the
+`TIME` of the record before it to just past the latest event (that record, a still
+running infusion's end, or the last dose of a still running `ADDL` train), and every later
+row moves with it. A decision time names the
 moved clock, so a decision written after such a reset can run before it, and the reset then
-removes the dose that decision issued.
+removes the dose that decision issued. A reset written inside a running infusion or `ADDL`
+train, after every earlier record, stays where it is written: it cuts the infusion and
+cancels the `ADDL` doses still due, as in NONMEM (#1609).
 
-When that happens, the run's `warnings` carry `W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET`
-(#2559). It names the subject, the decision times, the reset's written and engine times,
-and the shift to add to the decision times between that reset and the next one. An
-infusion of 600 at rate 20 from 0 with `EVID=3` at 18 runs to 30, so the reset runs at 31,
-and a decision written at 24 is flagged with a shift of 13.
+When a decision runs before a moved reset, the run's `warnings` carry
+`W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET` (#2559). It names the subject, the decision times,
+the reset's written and engine times, and the shift to add to the decision times between
+that reset and the next one. An observation at 18 followed by `EVID=3` at 18 moves the
+reset to 19, and a decision written at 18.5 is flagged with a shift of 1.
 
 A reset whose `TIME` goes back (a restarting period) is not checked, and neither is any
 reset after it. A written decision time is ambiguous there, since that `TIME` exists in

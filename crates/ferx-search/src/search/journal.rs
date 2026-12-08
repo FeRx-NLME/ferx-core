@@ -29,9 +29,11 @@
 //!   interrupted run's journal is never the only copy of its own recovery data.
 //!
 //! The fits themselves live beside the journal as `fits/<hash>.json`. They are
-//! a *cache*: a missing or unreadable one costs the reused candidate its
-//! `FitResult`, never its journalled criterion and verdict, so a corrupt fit
-//! file degrades a resume instead of failing it.
+//! a *cache*: a missing or unreadable one costs a resume that candidate's
+//! refit (#3421), never the run, so a corrupt fit file degrades a resume
+//! instead of failing it. The row's journalled criterion is not read back in
+//! its place, since an older build may have scored it under another
+//! definition.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -262,8 +264,9 @@ fn store_fit(dir: &Path, hash: &str, fit: &FitResult) -> Result<(), String> {
     std::fs::create_dir_all(fits_dir(dir))
         .map_err(|e| format!("cannot create `{}`: {e}", fits_dir(dir).display()))?;
     let temp = part_path(&final_path);
-    let text = serde_json::to_string(fit)
-        .map_err(|e| format!("cannot serialize the fit of `{hash}`: {e}"))?;
+    // `to_json_value`, the writer `from_json_str` pairs with: it stamps `schema_version`,
+    // so a fit cached under an older schema is a miss (a refit), not a misread.
+    let text = fit.to_json_value().to_string();
     std::fs::write(&temp, text).map_err(|e| format!("cannot write `{}`: {e}", temp.display()))?;
     std::fs::rename(&temp, &final_path).map_err(|e| {
         let _ = std::fs::remove_file(&temp);

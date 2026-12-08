@@ -25,6 +25,7 @@ Notes for language models and coding agents:
 - [Random-effect shapes](https://ferx-nlme.org/ferx-core/model-file/eta-shape.html): `boxcox` / `tdist` / `johndraper` transforms of an ETA and the `[eta_shape]` block
 - [Structural model](https://ferx-nlme.org/ferx-core/model-file/structural-model.html): the analytical PK models
 - [ODE models](https://ferx-nlme.org/ferx-core/model-file/ode-models.html): `[odes]` blocks and solver choice
+- [K-PD models](https://ferx-nlme.org/ferx-core/model-file/kpd.html): response-time models without concentrations (virtual compartment), EDK50 vs A50
 - [Error model](https://ferx-nlme.org/ferx-core/model-file/error-model.html): additive, proportional and combined residual error
 - [Covariates](https://ferx-nlme.org/ferx-core/model-file/covariates.html): reading covariates from the data
 - [Fit options](https://ferx-nlme.org/ferx-core/model-file/fit-options.html): every `[fit_options]` key, including `method`
@@ -50,6 +51,7 @@ Notes for language models and coding agents:
 ## Examples and tools
 
 - [Examples](https://ferx-nlme.org/ferx-core/examples/index.html): worked models with data
+- [Concentration-QTc](https://ferx-nlme.org/ferx-core/examples/concentration-qtc.html): a compartment-free (`$PRED`-style) model with categorical TIME and a delta-method CI, anchored against NONMEM and nlme
 - [Tools](https://ferx-nlme.org/ferx-core/tools/index.html): bootstrap, covariate search, model search and other multi-fit tools
 
 ## R package

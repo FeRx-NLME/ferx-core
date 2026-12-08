@@ -1,8 +1,23 @@
+pub(crate) use crate::estimation::inner_settings::{
+    analytic_inner_common_bail, inner_reports_analytic_model, no_analytic_inner_forced,
+};
+#[allow(unused_imports)]
+use ferx_model::internal::*;
+
+#[cfg(test)]
+pub(crate) use crate::estimation::inner_settings::analytic_inner_grad_supported_model;
+#[cfg(all(test, feature = "markov"))]
+pub(crate) use crate::estimation::inner_settings::non_gaussian_endpoints_served;
+pub(crate) use crate::estimation::inner_settings::{
+    cacheable_schedule_iov, cacheable_schedule_iov_cached, non_gaussian_eta_grad_served,
+    schedule_stays_fresh, subject_has_survival_records, subject_schedule, InnerSettings,
+};
 use crate::pk;
 use crate::stats::likelihood::{
     individual_nll_into_prepared_with_schedule_frozen, individual_nll_iov_frozen_in,
     SUBJECT_SENTINEL_NLL,
 };
+
 #[cfg(test)]
 use crate::stats::likelihood::{individual_nll_into_with_schedule, individual_nll_iov};
 use crate::stats::stacked_layout::{iov_route, kappa_group_count, kappa_range, stacked_width};
@@ -835,7 +850,7 @@ pub(crate) fn analytic_terminal_work(
     if iov_route(model, subject) {
         return None;
     }
-    if !crate::estimation::agq::analytic_score_supported(model) {
+    if !crate::estimation::gauss_hermite::analytic_score_supported(model) {
         return None;
     }
     // `∂f/∂η` and the exact Hessian from one tape-free recording each.
@@ -1623,6 +1638,10 @@ thread_local! {
     /// [`InnerExit::Stuck`] exits of the inner searches on this thread, for the tests'
     /// fixture premises.
     pub(crate) static STUCK_EXITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Steps an ODE objective's search asked the gradient to verify
+    /// ([`exact_step_verified_by_gradient`], #3282).
+    pub(crate) static ODE_GRADIENT_VERIFICATIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     /// Nelder–Mead recoveries on this thread: `argmin_inner_fallback` and
     /// `FallbackCertifier::nelder_mead_recover` calls.
     pub(crate) static NM_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1739,10 +1758,11 @@ fn inner_stall_enabled(model: &CompiledModel, subject: &Subject) -> bool {
 /// [`inner_stall_enabled`] extended with the **parameter-dependent** flip-flop reroute
 /// (#1519).
 ///
-/// `effective_for` sees only the subject-static reroutes. A transit / IG closed form is *also*
+/// `effective_for` sees only the subject-static reroutes. An IG closed form is *also*
 /// rerouted to its ODE twin whenever the individual parameters leave the exponential-tilting
-/// domain (`ke ≥ KTR` for transit, `ke ≥ 1/(2·MAT·CV²)` for IG) — the flip-flop regime, decided
-/// per `(θ, η)` by [`crate::pk::effective_model_for_eval`]. That reroute is the one the outer
+/// domain (`ke ≥ 1/(2·MAT·CV²)`) — the flip-flop regime, decided per `(θ, η)` by
+/// [`crate::pk::effective_model_for_eval`]. (Transit was too, `ke ≥ KTR`, until #3258 served
+/// every rate in closed form; the measurements below are of that transit reroute.) That reroute is the one the outer
 /// loop walks into: the fit starts in-domain and closed form, then `θ` drifts across the
 /// abscissa and every likelihood evaluation for the subject becomes an RK45 solve.
 ///
@@ -1912,50 +1932,6 @@ pub(crate) fn cacheable_schedule(
     ((subject.has_tv_covariates() || subject.has_resets() || pk::model_uses_time_anywhere(model))
         && schedule_stays_fresh(model, subject))
     .then(|| subject_schedule(model, subject))
-}
-
-/// [`cacheable_schedule`] for an IOV subject (#1564): its staleness rules alone, without
-/// the routing arm. An IOV subject on an event-driven model always walks the event-driven
-/// funnel (`pk::predict_iov_in`), which otherwise rebuilt and re-sorted the schedule inside
-/// every objective evaluation of the EBE search (10.6% of a `warfarin_iov` fit).
-pub(crate) fn cacheable_schedule_iov(
-    model: &CompiledModel, subject: &Subject,
-) -> Option<pk::event_driven::EventSchedule> {
-    schedule_stays_fresh(model, subject).then(|| subject_schedule(model, subject))
-}
-
-/// [`cacheable_schedule_iov`], built once per fit for a registered subject
-/// ([`kernel_jit::prepared`](crate::parser::model_parser::rhs_regcode::kernel_jit::prepared)): it
-/// is a function of the subject and the model's identity alone.
-pub(crate) fn cacheable_schedule_iov_cached(
-    model: &CompiledModel, subject: &Subject,
-) -> std::sync::Arc<Option<pk::event_driven::EventSchedule>> {
-    crate::parser::model_parser::rhs_regcode::kernel_jit::prepared(
-        subject,
-        ("iov-schedule", model.n_eta, model.n_kappa, model.plan_id.get()),
-        || cacheable_schedule_iov(model, subject),
-    )
-}
-
-/// The staleness rules of [`cacheable_schedule`], the one place they live, so the IOV
-/// gate ([`cacheable_schedule_iov`]) and the routed one cannot drift: an analytical,
-/// event-driven, non-algebraic model, with no lagtime and no `F` reshaping a rate-defined
-/// infusion's window.
-fn schedule_stays_fresh(model: &CompiledModel, subject: &Subject) -> bool {
-    model.ode_spec.is_none()
-        // A compartment-free model (#811) never runs the event-driven walk — the
-        // predictor short-circuits before it — and its `pk_model` is a placeholder,
-        // so a schedule built from it would be a cache for a route nothing takes.
-        // Time-varying covariates are the norm for such models (a per-row study or
-        // arm covariate), so this is the common path, not an edge case.
-        && !model.is_algebraic()
-        && pk::event_driven::supports_event_driven(model.pk_model)
-        && !model.has_lagtime()
-        && !(model.has_bioavailability() && subject.has_rate_defined_infusion())
-}
-
-fn subject_schedule(model: &CompiledModel, subject: &Subject) -> pk::event_driven::EventSchedule {
-    pk::event_driven::EventSchedule::for_subject(subject, model.pk_model, &subject.doses, &[])
 }
 
 /// Per-coordinate "weakly-identified random effect" detector for the guarded
@@ -3147,7 +3123,11 @@ fn find_ebe_solve(
     let fused_first_gradient = RefCell::new(None::<Vec<f64>>);
     // Central differences, both FD arms below (#2868).
     let integrating_step = model_integrating_fd_step(model);
+    // Finite-difference gradients this solve has taken: the provenance the gradient-verified
+    // ODE step reads ([`GradExact`], #3282 review).
+    let fd_taken = std::cell::Cell::new(0usize);
     let fd = |e: &[f64]| {
+        fd_taken.set(fd_taken.get() + 1);
         #[cfg(test)]
         INNER_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1, c.get().2 + 1)));
         ebe_gradient_fd(&obj, e, None, n_eta, integrating_step.filter(|_| stall_at(e)))
@@ -3420,6 +3400,7 @@ fn find_ebe_solve(
             stop_precond,
             &stall_at,
             short_line_search,
+            &|| !kink::kink_suspected(model, policy.kick) && fd_taken.get() == 0,
             // Not on every model (#3159 land): on by default it fired 390 times in a smooth
             // transit fit, and the EBEs it moved broke BOBYQA's convergence.
             kink::kink_escape_allowed(model, use_analytic, policy.kick),
@@ -3609,13 +3590,14 @@ fn find_ebe_solve(
         // subject sits where `η_ka` and `η_V` move together (`ka ↔ CL/V`), and a cold
         // BFGS from η = 0 and every axis seed descend into the same shallower basin.
         // The screen scores `policy.screen` quasi-random points from `N(0, 4Ω)`, keyed
-        // by the subject's ID, and descends from spread-out starts among the lowest. A descent
+        // by the subject's ID, and descends from spread-out starts among the lowest until
+        // three descents end apart or `SCREEN_MAX_DESCENTS` have run (#3178). A descent
         // replaces the incumbent only when it is lower by more than the same `1e-9` the
         // axis scan uses AND lies more than `SCREEN_MIN_OMEGA_DIST` from it in the Ω⁻¹
         // metric: a descent that reconverges to the incumbent's basin, whatever its
         // objective, never moves the EBE. So a unimodal subject is bit-identical to
-        // `inner_screen = 0`, at the price of `N` objective evaluations and `K` descents
-        // per cold solve.
+        // `inner_screen = 0`, at the price of `N` objective evaluations and up to
+        // `SCREEN_MAX_DESCENTS` descents per cold solve.
         if policy.screen > 0 {
             let shared = screen_share.and_then(|c| c.borrow_mut().take());
             let descents: Vec<ScreenDescent> = match shared {
@@ -4339,7 +4321,12 @@ fn find_ebe_iov_seeded(
     };
     // Central differences, every FD arm below: stepped from η, not ψ (#2868).
     let integrating_step = model_integrating_fd_step(model);
+    // Finite-difference gradients this solve has taken: the provenance the gradient-verified
+    // ODE step reads ([`GradExact`], #3282 review). Not `analytic_iov_inner`: a subject outside
+    // it (a correlated residual) still takes the kernel's exact gradient below.
+    let fd_taken = std::cell::Cell::new(0usize);
     let fd = |p: &[f64]| {
+        fd_taken.set(fd_taken.get() + 1);
         #[cfg(test)]
         IOV_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1 + 1)));
         ebe_gradient_fd(&obj, p, Some(&mu), n_flat, integrating_step.filter(|_| stall_at(p)))
@@ -4567,6 +4554,7 @@ fn find_ebe_iov_seeded(
         None,
         &stall_at,
         false,
+        &|| !kink::kink_suspected(model, kick) && fd_taken.get() == 0,
         kink::kink_escape_allowed(model, analytic_iov_inner, kick),
     );
     // On BFGS failure, recover exactly as the non-IOV `find_ebe` does (cold seed = prior
@@ -5067,22 +5055,6 @@ const LBFGS_MEMORY: usize = 8;
 /// in [`InnerOptimizer::Auto`]; an explicit `inner_optimizer` pins the solver.
 pub const INNER_LBFGS_MIN_DIM: usize = 32;
 
-/// The inner-loop settings an EBE solve runs under: `FitOptions::inner_optimizer` and
-/// `FitOptions::ebe_warm_start` of the call that scheduled it. The default (`Auto`, warm
-/// start off) is what a thread outside any fit-scoped call reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct InnerSettings {
-    pub(crate) mode: crate::types::InnerOptimizer,
-    pub(crate) warm: bool,
-}
-
-impl InnerSettings {
-    /// True for the settings a thread with nothing armed reads, i.e. arming this is a no-op.
-    pub(crate) fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
 // Where the settings live: one thread-local, and the pool that carries it — the same shape,
 // for the same reasons, as the ODE solver override (`ode::solver::LOCAL_OVERRIDE`). They were
 // process globals until #426, written by every `fit()` and never restored, so a fit in one
@@ -5209,14 +5181,6 @@ fn inner_profile_enabled() -> bool {
     *E.get_or_init(|| std::env::var("FERX_PROFILE").map(|v| v == "1").unwrap_or(false))
 }
 
-/// `FERX_NO_ANALYTIC_INNER=1` forces the FD inner gradient everywhere (A-B toggle).
-/// Cached in a `OnceLock`: the value cannot change mid-run, and this is queried per
-/// subject on every inner-loop entry (issue #438 review).
-fn no_analytic_inner_forced() -> bool {
-    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("FERX_NO_ANALYTIC_INNER").map(|v| v == "1").unwrap_or(false))
-}
-
 /// Print the accumulated inner-loop attribution profile (no-op unless `FERX_PROFILE=1`).
 pub fn profile_report() {
     write_profile_report(inner_profile_enabled(), &mut std::io::stderr().lock());
@@ -5301,131 +5265,6 @@ pub(crate) fn inner_analytic_opted_out(model: &CompiledModel) -> bool {
     no_analytic_inner_forced() || GradientMethod::forced_fd(model)
 }
 
-pub(crate) fn analytic_inner_common_bail(model: &CompiledModel) -> bool {
-    no_analytic_inner_forced() || GradientMethod::forced_fd(model)
-    // An SDE model is served: its EKF process-noise variances are rows of the subject's
-    // canonical recording beside the predictions, read by the kernel
-    // (`exact_inner_gradient`, `exact_inner_hessian`) and the per-row assemblers alike.
-    // LTBS is served analytically on the inner loop for every combination now — plain,
-    // × `ExpressionScale` on the closed form (the η-quotient then the `ln f`,
-    // `closed_form_finish`), × TV-cov (the event-driven walk applies the same transform
-    // LAST), and × IOV (`record_analytic_events` applies `ltbs_log_g` last over the
-    // stacked axes, #486). So there is no
-    // `log_transform` clause here: the closed-form inner and outer IOV gradients now
-    // differentiate the same `ln(f/s)`, closing the last inner/outer scope split.
-    // Correlated residual error (`block_sigma`) is now served analytically by the
-    // dense-R inner gradient (`dense_residual_inner_gradient`, #627), so it is no
-    // longer a blanket bail. (An eta-dependent `ExpressionScale` is NOT a bail either.)
-    // Custom residual-error magnitude (#484, `weight =`) is not a bail either, alone
-    // or with a dense R: `residual_inner_obs` and the dense-R kernel both thread the
-    // per-obs multiplier (#576/#627), which the η-gradient sees as a constant (#2209).
-    // `iiv_on_ruv` needs no bail here: residual-η is served analytically on both loops for
-    // every combination — closed-form and ODE, plain / IOV / M3-BLOQ including the triples
-    // (#474/#4b/#4c/#591/#623/#677); the scaling and the censored/quantified `η_ruv` terms
-    // live in the shared, provider-agnostic gradient.
-}
-
-/// True when the subject carries survival/TTE observation records, whose hazard-likelihood
-/// term neither analytic inner provider models — both the non-IOV and IOV inner gradients
-/// decline such subjects (a single source so the two cannot drift; #466 review round 2).
-/// Always `false` without the `survival` feature.
-#[inline]
-pub(crate) fn subject_has_survival_records(subject: &Subject) -> bool {
-    #[cfg(feature = "survival")]
-    {
-        !subject.obs_records.is_empty()
-    }
-    #[cfg(not(feature = "survival"))]
-    {
-        let _ = subject;
-        false
-    }
-}
-
-/// Whether [`analytic_eta_nll_gradient_with_schedule`] serves **every** non-Gaussian term
-/// `subject` carries: none at all, or only CTMM state records and `[binary_model]` records
-/// whose exact programs cover them.
-///
-/// That function asks this itself and declines (`None` → FD) when the answer is no, since
-/// for a subject with no Gaussian rows it returns the Ω prior plus the served non-Gaussian
-/// blocks and nothing else. The inner loop also asks up front, through
-/// [`analytic_inner_grad_supported`], so its route report matches what runs.
-pub(crate) fn non_gaussian_eta_grad_served(model: &CompiledModel, subject: &Subject) -> bool {
-    !subject_has_survival_records(subject) || non_gaussian_records_fully_analytic(model, subject)
-}
-
-/// Whether **every** non-Gaussian record on this subject is one the analytic path can
-/// serve exactly — a CTMM state observation on an endpoint with a dual-evaluable generator
-/// program (#759, [`ctmm_subject_eta_grad`](crate::markov::endpoint::ctmm_subject_eta_grad)),
-/// or a binary observation on an endpoint with a dual-evaluable linear predictor (#2024,
-/// [`discrete_subject_eta_grad`](crate::categorical::discrete_subject_eta_grad)).
-///
-/// Strict on purpose. The inner gradient is a *sum* of term gradients, so admitting a
-/// subject that also carries a record whose term has no exact channel would silently drop
-/// that term's contribution — a wrong gradient, not a slow one. A count record (#2877) is
-/// served like a binary one, by its endpoint's `param_program`. A TTE record is served when its
-/// endpoint has an exact channel ([`crate::survival::tte_subject_eta_grad`]): an analytic
-/// hazard with a dual-evaluable program, or an ODE-accumulated one whose subject the dual
-/// walk serves (`survival::tte_record_served`). A record without one keeps FD for the whole
-/// objective.
-///
-/// Always `false` without the `survival` feature (there are no such records to serve).
-fn non_gaussian_records_fully_analytic(model: &CompiledModel, subject: &Subject) -> bool {
-    #[cfg(feature = "survival")]
-    {
-        use crate::types::{EndpointLikelihood, ObsRecord};
-        // The CMTs whose endpoint term we can differentiate exactly. A binary endpoint with
-        // no `lp_program`, or a CTMM endpoint with no `generator_program`, is not one of
-        // them; a parsed endpoint always has its program, so that is an opaque Rust closure.
-        let served = |cmt: usize| -> bool {
-            match model.endpoints.get(&cmt) {
-                Some(EndpointLikelihood::Binary { lp_program, .. }) => lp_program.is_some(),
-                Some(EndpointLikelihood::Count { param_program, .. }) => param_program.is_some(),
-                #[cfg(feature = "markov")]
-                Some(EndpointLikelihood::Ctmm { generator_program, .. }) => {
-                    generator_program.is_some()
-                }
-                #[cfg(feature = "markov")]
-                Some(EndpointLikelihood::Dtmm { prob_program, .. }) => prob_program.is_some(),
-                _ => false,
-            }
-        };
-        // A subject's records sit on one or two CMTs: decide each CMT once rather than per
-        // record (two endpoint-map lookups each, on every gate of every inner evaluation).
-        let mut last: Option<(bool, usize, bool)> = None;
-        subject.obs_records.iter().all(|r| {
-            let (event, cmt) = match r {
-                ObsRecord::DiscreteState { cmt, .. } | ObsRecord::Count { cmt, .. } => {
-                    (false, *cmt)
-                }
-                ObsRecord::Event { cmt, .. } => (true, *cmt),
-            };
-            if let Some((e, c, ok)) = last {
-                if (e, c) == (event, cmt) {
-                    return ok;
-                }
-            }
-            // A record on a CMT no endpoint claims is read by no term (every likelihood path
-            // selects its records by endpoint), so it cannot leave a term unserved — counting
-            // it would send the whole subject to FD over data the objective ignores.
-            let ok = if !model.endpoints.contains_key(&cmt) {
-                true
-            } else if event {
-                crate::survival::tte_record_served(model, subject, cmt)
-            } else {
-                served(cmt)
-            };
-            last = Some((event, cmt, ok));
-            ok
-        })
-    }
-    #[cfg(not(feature = "survival"))]
-    {
-        let _ = (model, subject);
-        false
-    }
-}
-
 /// The η-gradient (1×, BSV η) of the subject's non-Gaussian data terms — TTE, binary and
 /// CTMM, each exact — summed. `None` when any term the subject carries declines (the caller
 /// then keeps FD for the point). Zero without the `survival` feature (no such records).
@@ -5455,116 +5294,6 @@ fn non_gaussian_eta_grad(
     #[cfg(not(feature = "survival"))]
     let _ = (model, subject, theta);
     Some(g)
-}
-
-/// Whether every non-Gaussian endpoint of `model` has an exact channel: a binary predictor
-/// and a CTMM generator with dual-evaluable programs, and every TTE endpoint served
-/// ([`crate::survival::tte_endpoint_served`]). Vacuously `true` with none.
-pub(crate) fn non_gaussian_endpoints_served(model: &CompiledModel) -> bool {
-    #[cfg(feature = "markov")]
-    if model.has_ctmm() && !all_ctmm_endpoints_analytic(model) {
-        return false;
-    }
-    #[cfg(feature = "survival")]
-    {
-        if model.has_discrete() && !crate::categorical::all_discrete_endpoints_analytic(model) {
-            return false;
-        }
-        if model.has_tte()
-            && !model.endpoints.iter().all(|(cmt, ep)| {
-                !matches!(ep, crate::types::EndpointLikelihood::Tte { .. })
-                    || crate::survival::tte_endpoint_served(model, *cmt)
-            })
-        {
-            return false;
-        }
-    }
-    let _ = model;
-    true
-}
-
-/// Model-level half of [`analytic_inner_grad_supported`]: every gate that does
-/// not depend on the subject. `build_info::gradient_method_inner` reports the
-/// inner route off **this same** predicate, so the reported `gradient_method_inner`
-/// cannot drift from what `find_ebe` actually runs (PR #381 review #9).
-pub(crate) fn analytic_inner_grad_supported_model(model: &CompiledModel) -> bool {
-    // Escape hatch, explicit `gradient = fd`, SDE, and the `iiv_on_ruv` cases that
-    // force FD all revert the inner EBE gradient to FD (see `analytic_inner_common_bail`
-    // for the per-reason rationale). LTBS is now served analytically on the plain
-    // closed-form inner too (the `g = ln(f)` jet in `subject_eta_grad`), with the
-    // covariance step reconverging at the tighter `cov_inner_tol`; the LTBS paths the
-    // kernels don't carry (TV-cov, IOV, `ExpressionScale`) still decline via their own
-    // gates. An eta-dependent `ExpressionScale` obs_scale is served on *both* loops
-    // (#534/#486) so it is not a bail here either.
-    if analytic_inner_common_bail(model) {
-        return false;
-    }
-    // CTMM (#759): a subject's CTMM term is analytic only when its generator carries a
-    // dual-evaluable program. A parsed generator always has one (a drug-driven `Q(t)` and a
-    // wide `(θ, η)` included); only an opaque Rust-closure endpoint lacks it, and then
-    // *every* subject declines at the
-    // survival-record guard in `analytic_inner_grad_supported`, so reporting "analytic" here
-    // would be a pure misreport.
-    //
-    // `recorder_in_scope` below does **not** catch this (nor did the retired
-    // `analytical_supported` it replaced), which is the trap: an
-    // endpoint-only model (a `[markov_model]` with no `[structural_model]`) is *still* given
-    // a default `pk_model` and a vacuous `tv_fn` (`model_parser.rs`, `tv_fn = Some(..)` for
-    // any non-ODE model), and its `pk_indices` are empty so the per-slot check passes
-    // trivially — so the closed-form scope check waves it straight through despite there
-    // being no closed form at all.
-    #[cfg(feature = "markov")]
-    if model.has_ctmm() && !all_ctmm_endpoints_analytic(model) {
-        return false;
-    }
-    // Binary (#2024): the same reasoning — a `[binary_model]` whose linear predictor has no
-    // dual-evaluable program declines every subject carrying its records.
-    #[cfg(feature = "survival")]
-    if model.has_discrete() && !crate::categorical::all_discrete_endpoints_analytic(model) {
-        return false;
-    }
-    // TTE (#1861): an endpoint with an exact η-channel (`survival::tte_endpoint_served`: an
-    // analytic hazard with a dual-evaluable program, or an ODE-accumulated one) is reported
-    // analytic; one without declines every subject carrying its records at the guard in
-    // `analytic_inner_grad_supported`, and reporting "analytic" then would mislabel the fit.
-    #[cfg(feature = "survival")]
-    if model.has_tte()
-        && !model.endpoints.iter().all(|(cmt, ep)| {
-            !matches!(ep, crate::types::EndpointLikelihood::Tte { .. })
-                || crate::survival::tte_endpoint_served(model, *cmt)
-        })
-    {
-        return false;
-    }
-    // The unified recorder's scope, or an endpoint-only model (no structural model, no
-    // compartments), whose inner gradient is the prior plus the exactly-served endpoint term.
-    crate::sens::ode_provider::adjoint::recorder_in_scope(model)
-        || (model.ode_spec.is_none()
-            && !model.is_algebraic()
-            && model.pk_indices.is_empty()
-            && model.has_non_gaussian())
-}
-
-/// Whether the inner (per-subject EBE) loop reports an **analytic** gradient at the model
-/// level: [`analytic_inner_grad_supported_model`], the unified recorder's scope behind the
-/// shared escape hatches. **Single source of truth** for `build_info::gradient_method_inner`
-/// and [`fd_fallback_warning`]'s whole-population-FD guard, so the persisted label and the
-/// reconciling warning cannot drift. Best-case and model-level: a per-subject FD fallback is
-/// reported by `fd_fallback_warning`.
-pub(crate) fn inner_reports_analytic_model(model: &CompiledModel) -> bool {
-    analytic_inner_grad_supported_model(model)
-}
-
-/// Every `Ctmm` endpoint on the model carries a dual-evaluable generator program, i.e. its
-/// transition term can be differentiated exactly rather than finite-differenced. The
-/// model-level counterpart of [`non_gaussian_records_fully_analytic`]'s per-subject check.
-#[cfg(feature = "markov")]
-fn all_ctmm_endpoints_analytic(model: &CompiledModel) -> bool {
-    use crate::types::EndpointLikelihood;
-    model.endpoints.iter().all(|(_, ep)| match ep {
-        EndpointLikelihood::Ctmm { generator_program, .. } => generator_program.as_ref().is_some(),
-        _ => true,
-    })
 }
 
 /// Whether the exact analytic η-gradient of the individual NLL
@@ -6814,6 +6543,7 @@ fn inner_minimize_with_grad(
         stop_precond,
         stall_at,
         short_line_search,
+        &|| false,
         allow_kink_escape,
     )
 }
@@ -6832,7 +6562,8 @@ fn inner_minimize_with_prime(
     obj: &dyn Fn(&[f64]) -> f64, prime: Option<&PrimeFn<'_>>, grad: &dyn Fn(&[f64]) -> Vec<f64>,
     x: &mut [f64], n: usize, max_iter: usize, tol: f64, precond: Option<&[f64]>,
     hessian_seed: Option<&DMatrix<f64>>, stop_precond: Option<&[f64]>,
-    stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool, allow_kink_escape: bool,
+    stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool, exact_grad: &GradExact<'_>,
+    allow_kink_escape: bool,
 ) -> InnerExit {
     if matches!(inner_optimizer_mode(), crate::types::InnerOptimizer::NelderMead) {
         // NM's simplex-spread exit is its stopping rule, not a certificate (#1527): measured
@@ -6863,6 +6594,7 @@ fn inner_minimize_with_prime(
             stop_precond,
             stall_at,
             short_line_search,
+            exact_grad,
             allow_kink_escape,
         )
     } else {
@@ -6879,6 +6611,7 @@ fn inner_minimize_with_prime(
             stop_precond,
             stall_at,
             short_line_search,
+            exact_grad,
             allow_kink_escape,
         )
     };
@@ -6911,6 +6644,7 @@ fn lbfgs_core(
         stop_precond,
         stall_at,
         short_line_search,
+        &|| false,
         false,
     )
     .converged()
@@ -6922,7 +6656,7 @@ fn lbfgs_run(
     obj: &dyn Fn(&[f64]) -> f64, prime: Option<&PrimeFn<'_>>, grad: &dyn Fn(&[f64]) -> Vec<f64>,
     x: &mut [f64], n: usize, max_iter: usize, tol: f64, precond: Option<&[f64]>,
     stop_precond: Option<&[f64]>, stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool,
-    allow_kink_escape: bool,
+    exact_grad: &GradExact<'_>, allow_kink_escape: bool,
 ) -> InnerExit {
     let mut s_hist: Vec<Vec<f64>> = Vec::new();
     let mut y_hist: Vec<Vec<f64>> = Vec::new();
@@ -7016,6 +6750,7 @@ fn lbfgs_run(
             f_cur,
             stop_precond,
             enable_stall,
+            exact_grad,
             gnorm_improving,
             &mut line_search_point,
             short_line_search,
@@ -7224,6 +6959,7 @@ fn dense_bfgs_core(
         stop_precond,
         stall_at,
         short_line_search,
+        &|| false,
         false,
     )
     .converged()
@@ -7235,7 +6971,8 @@ fn dense_bfgs_run(
     obj: &dyn Fn(&[f64]) -> f64, prime: Option<&PrimeFn<'_>>, grad: &dyn Fn(&[f64]) -> Vec<f64>,
     x: &mut [f64], n: usize, max_iter: usize, tol: f64, precond: Option<&[f64]>,
     hessian_seed: Option<&DMatrix<f64>>, stop_precond: Option<&[f64]>,
-    stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool, allow_kink_escape: bool,
+    stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool, exact_grad: &GradExact<'_>,
+    allow_kink_escape: bool,
 ) -> InnerExit {
     let seed_inv = seed_h_inv(n, hessian_seed);
     let mut h_inv = init_h_inv(n, precond, seed_inv.as_ref());
@@ -7365,6 +7102,7 @@ fn dense_bfgs_run(
             f_cur,
             stop_precond,
             enable_stall,
+            exact_grad,
             gnorm_improving,
             &mut line_search_point,
             short_line_search,
@@ -7641,9 +7379,15 @@ const INNER_FTOL_GNORM_PLATEAU: f64 = 1e-3;
 /// covariate's own variance, so its Mahalanobis distance stays O(1) and it never trips this.
 const RUNAWAY_EBE_MAHA_PER_ETA: f64 = 100.0;
 
-/// Most starts the #2013 screen descends from (see [`screen_starts`]).
+/// Distinct end points after which the #2013 screen stops descending (see [`screen_walk`]).
 const SCREEN_TOP_K: usize = 3;
-/// The lowest-objective screen points [`screen_starts`] picks its spread-out starts from.
+/// Most descents the #2013 screen runs per solve (see [`screen_walk`]). On the #2863 fit
+/// (`inner_restarts = 20`) every `inner_screen` from 100 to 16000 reaches the lower mode
+/// from a cap of 6 (macOS arm64; 3, 4 and 5 each miss at some size); 8 leaves two descents
+/// of headroom. `examples/schnider.ferx` keeps a byte-identical sdtab at every cap, its
+/// single-thread wall time 0.78 s at 3 and 0.85 s at 8 (#3178).
+const SCREEN_MAX_DESCENTS: usize = 8;
+/// The lowest-objective screen points [`screen_walk`] picks its spread-out starts from.
 const SCREEN_POOL: usize = 32;
 /// Scale of the #2013 screen's proposal: `N(0, (2)²·Ω)`, twice the prior SD per axis.
 const SCREEN_SD_MULT: f64 = 2.0;
@@ -7651,8 +7395,8 @@ const SCREEN_SD_MULT: f64 = 2.0;
 /// as a different mode.
 const SCREEN_MIN_OMEGA_DIST: f64 = 0.5;
 
-/// The #2013 screen's descents: one inner minimisation from each of [`screen_starts`]'
-/// points, in order. Reads neither the solve's incumbent nor its metric, so the two cold
+/// The #2013 screen's descents: [`screen_walk`] over [`screen_pool`], each descent one inner
+/// minimisation. Reads neither the solve's incumbent nor its metric, so the two cold
 /// solves of `find_ebe_impl` share them (`find_ebe_solve`'s `screen_share`).
 #[allow(clippy::too_many_arguments)]
 fn screen_descents(
@@ -7661,40 +7405,72 @@ fn screen_descents(
     tol: f64, precond: Option<&[f64]>, stop_precond: Option<&[f64]>,
     stall_at: &dyn Fn(&[f64]) -> bool,
 ) -> Vec<ScreenDescent> {
-    screen_starts(obj, omega, n_eta, n, subject_id)
-        .into_iter()
-        .map(|mut cand| {
-            // No kink escape on this probe (#3159 review): one of many Sobol-screen points,
-            // not the search's own mode.
-            let ok = inner_minimize_with_grad(
-                obj,
-                agrad,
-                &mut cand,
-                n_eta,
-                max_iter,
-                tol,
-                precond,
-                None,
-                stop_precond,
-                stall_at,
-                false,
-                false,
-            );
-            cand.iter().all(|v| v.is_finite()).then(|| {
-                let v = obj(&cand);
-                (cand, ok, v)
-            })
+    screen_walk(screen_pool(obj, omega, n_eta, n, subject_id), omega, |mut cand| {
+        // No kink escape on this probe (#3159 review): one of many Sobol-screen points,
+        // not the search's own mode.
+        let ok = inner_minimize_with_grad(
+            obj,
+            agrad,
+            &mut cand,
+            n_eta,
+            max_iter,
+            tol,
+            precond,
+            None,
+            stop_precond,
+            stall_at,
+            false,
+            false,
+        );
+        cand.iter().all(|v| v.is_finite()).then(|| {
+            let v = obj(&cand);
+            (cand, ok, v)
         })
-        .collect()
+    })
 }
 
-/// Starts the #2013 screen keeps: up to [`SCREEN_TOP_K`] of the [`SCREEN_POOL`] lowest of
-/// `n` Sobol points from `N(0, (SCREEN_SD_MULT)²·Ω)`, by `obj`, lowest first, each more than
-/// [`SCREEN_MIN_OMEGA_DIST`] from those before it in the Ω⁻¹ metric. A point whose
-/// objective is not finite is dropped. The stream is keyed by [`screen_seed`] of the subject's ID, so it
-/// depends neither on the worker thread nor on the subject's position in the data. Empty
-/// when there is nothing to draw, or more random effects than the Sobol table carries.
-fn screen_starts(
+/// The #2013 screen's walk over `pool` (lowest first): it descends from each point more than
+/// [`SCREEN_MIN_OMEGA_DIST`] from every start before it, in the Ω⁻¹ metric, and stops once
+/// [`SCREEN_TOP_K`] descents have ended that far apart from one another, or after
+/// [`SCREEN_MAX_DESCENTS`]. One mode's basin can be far wider than the start spacing, so a
+/// larger screen, whose lowest points crowd that basin, would otherwise spend every descent
+/// re-finding the one mode and miss a second that a smaller screen reached (#2863, #3178).
+/// Deduplicating by end points needs no basin radius; the price is that a unimodal subject
+/// runs every start the cap allows. A descent that is not finite counts toward the cap
+/// only. Returns every descent, in order.
+fn screen_walk(
+    pool: Vec<Vec<f64>>, omega: &crate::types::OmegaMatrix,
+    mut descend: impl FnMut(Vec<f64>) -> ScreenDescent,
+) -> Vec<ScreenDescent> {
+    let far = |a: &[f64], b: &[f64]| omega_distance(a, b, omega) > SCREEN_MIN_OMEGA_DIST;
+    let mut starts: Vec<Vec<f64>> = Vec::new();
+    let mut ends: Vec<Vec<f64>> = Vec::new();
+    let mut out: Vec<ScreenDescent> = Vec::new();
+    for e in pool {
+        if ends.len() == SCREEN_TOP_K || out.len() == SCREEN_MAX_DESCENTS {
+            break;
+        }
+        if !starts.iter().all(|s| far(s, &e)) {
+            continue;
+        }
+        starts.push(e.clone());
+        let d = descend(e);
+        if let Some((end, _, _)) = &d {
+            if ends.iter().all(|x| far(x, end)) {
+                ends.push(end.clone());
+            }
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// The [`SCREEN_POOL`] lowest of `n` Sobol points from `N(0, (SCREEN_SD_MULT)²·Ω)`, by
+/// `obj`, lowest first; ties keep Sobol order. A point whose objective is not finite is
+/// dropped. The stream is keyed by [`screen_seed`] of the subject's ID, so it depends
+/// neither on the worker thread nor on the subject's position in the data. Empty when
+/// there is nothing to draw, or more random effects than the Sobol table carries.
+fn screen_pool(
     obj: &dyn Fn(&[f64]) -> f64, omega: &crate::types::OmegaMatrix, n_eta: usize, n: usize,
     subject_id: &str,
 ) -> Vec<Vec<f64>> {
@@ -7725,17 +7501,7 @@ fn screen_starts(
             best.truncate(SCREEN_POOL);
         }
     });
-    // The starts, lowest first, each farther than `SCREEN_MIN_OMEGA_DIST` from those kept
-    // before it: a larger screen holds more points near one mode, and the plain lowest
-    // `SCREEN_TOP_K` would all descend into it (#2863).
-    let mut starts: Vec<Vec<f64>> = Vec::with_capacity(SCREEN_TOP_K);
-    for (_, e) in best {
-        let far = |s: &Vec<f64>| omega_distance(s, &e, omega) > SCREEN_MIN_OMEGA_DIST;
-        if starts.len() < SCREEN_TOP_K && starts.iter().all(far) {
-            starts.push(e);
-        }
-    }
-    starts
+    best.into_iter().map(|(_, e)| e).collect()
 }
 
 /// 64-bit FNV-1a of a subject ID: the #2013 screen's Sobol scramble seed. A fixed
@@ -7963,11 +7729,12 @@ fn step_below_resolution(d: &[f64], g: &[f64], f: f64) -> bool {
     dg < 0.0 && -dg <= INNER_FTOL_REL * (1.0 + f.abs())
 }
 
-/// On an **exact** objective (`!enable_stall`), a step whose predicted gain is below the
+/// On an **exact** objective (`!enable_stall`), or an ODE objective with an exact gradient
+/// ([`verifies_by_gradient`], #3282), a step whose predicted gain is below the
 /// objective's resolution ([`step_below_resolution`]) is taken when the gradient verifies it
 /// ([`gradient_verified_step`]: the objective stays within its resolution and the gradient norm
 /// at least halves), without a line search ([`Verdict::Verified`]); otherwise the step goes to
-/// the line search as before.
+/// the line search as before. `None` when the rule does not apply, so the step was not tried.
 ///
 /// Why (#2270): next to the mode the gain a good step can make is below the objective's rounding,
 /// so the Armijo test reads noise. Measured on `examples/warfarin_iov` started from the previous
@@ -7989,18 +7756,63 @@ fn step_below_resolution(d: &[f64], g: &[f64], f: f64) -> bool {
 fn exact_step_verified_by_gradient(
     obj: &dyn Fn(&[f64]) -> f64, prime: Option<&PrimeFn<'_>>, grad: &dyn Fn(&[f64]) -> Vec<f64>,
     x: &[f64], d: &[f64], f: f64, g: &[f64], stop_precond: Option<&[f64]>, enable_stall: bool,
-) -> Verdict {
-    if enable_stall || !step_below_resolution(d, g, f) {
-        return Verdict::Rejected(None);
+    exact_grad: &GradExact<'_>,
+) -> Option<Verdict> {
+    if !verifies_by_gradient(enable_stall, exact_grad()) || !step_below_resolution(d, g, f) {
+        return None;
     }
-    gradient_verified_step(obj, prime, grad, x, d, f, g, stop_precond)
+    #[cfg(test)]
+    if enable_stall {
+        ODE_GRADIENT_VERIFICATIONS.with(|c| c.set(c.get() + 1));
+    }
+    match gradient_verified_step(obj, prime, grad, x, d, f, g, stop_precond) {
+        // The candidate's gradient came from finite differences: not a verification on an ODE
+        // objective, whose FD gradient carries the solver's noise.
+        Verdict::Verified(_, g_cand) if !verifies_by_gradient(enable_stall, exact_grad()) => {
+            Some(Verdict::Rejected(Some(g_cand)))
+        }
+        verdict => Some(verdict),
+    }
+}
+
+/// Whether every inner gradient the solve has taken so far is exact — none from finite
+/// differences — read at each step before and after the candidate's gradient
+/// ([`exact_step_verified_by_gradient`]). The provenance of the evaluations themselves, not a
+/// scope prediction: a subject in the analytic scope can still fall back to FD at a declined
+/// point, and one outside it (an IOV subject with correlated residual rows) can still be served
+/// by the kernel's exact gradient (#3282 review). A solve that has taken one FD gradient stays
+/// out of the ODE arm. Both callers also answer `false` on an objective that may be kinked
+/// (`kink::kink_suspected`), whatever the gradient: there a gradient that halves is not
+/// progress, and the kink escape runs from the stall stop the verified steps would pass.
+type GradExact<'a> = dyn Fn() -> bool + 'a;
+
+/// Whether a sub-resolution step is verified by the gradient before the line search
+/// ([`exact_step_verified_by_gradient`]): on an exact objective (`!enable_stall`), whatever the
+/// gradient (#2270), and on an ODE objective when every inner gradient so far was exact
+/// ([`GradExact`]), #3282.
+///
+/// Why the ODE arm (#3282): next to the mode the gain a good step can make falls below the
+/// objective's resolution there too, so the Armijo test reads rounding, while an exact gradient
+/// still resolves the mode. Measured on the #3234 walk/twin crossing fixture
+/// (`ode_reltol = 1e-10`, FOCEI, IOV, the fit's seeded warm solve, `tol = 1e-12`) re-solved
+/// after moves of the mode of 7.2e-7 and 7.2e-6: the line search backtracked to α ≈ 1e-8 … 2e-6
+/// and accepted `f_new == f`, the gradient norm stopped improving, and the stall stop fired at
+/// ‖∇‖ 5.7e-7 and 1.4e-7, leaving η̂ 1.4e-8 and 4.7e-10 short of the mode a start 1e-3 off
+/// reaches. With this arm both solves take full gradient-verified steps to ‖∇‖ < `tol`, ending
+/// 1.8e-14 and 8.9e-15 from that mode. A finite-difference gradient on an ODE objective
+/// (`gradient = fd`, the FD fallback) carries the solver's noise, so it keeps the line search
+/// and its noise-floor stop. An unseeded warm solve still stops short there: its identity metric
+/// is never shaped by steps this small (the absolute `sᵀy` test of
+/// [`curvature_pair_accepted`]), so its full steps do not halve the gradient.
+fn verifies_by_gradient(enable_stall: bool, exact_grad: bool) -> bool {
+    !enable_stall || exact_grad
 }
 
 /// How far one step goes along `d`, for both BFGS drivers and the dense driver's
 /// steepest-descent reset — written once so the three sites cannot drift (#2280 review).
 ///
-/// In order: an exact objective's gradient-verified sub-resolution step
-/// ([`exact_step_verified_by_gradient`]); else the backtracking line search, trying the full step
+/// In order: a gradient-verified sub-resolution step on an exact objective, or on an ODE one
+/// with an exact gradient ([`exact_step_verified_by_gradient`]); else the backtracking line search, trying the full step
 /// alone at an ODE objective's noise floor ([`step_below_noise_floor`]); there an unverifiable
 /// step is convergence, not a failure, unless the gradient verifies it
 /// ([`gradient_verified_step`]); and no sufficient-decrease step at all is a failure, so the
@@ -8012,9 +7824,10 @@ fn exact_step_verified_by_gradient(
 fn choose_step(
     obj: &dyn Fn(&[f64]) -> f64, prime: Option<&PrimeFn<'_>>, grad: &dyn Fn(&[f64]) -> Vec<f64>,
     x: &[f64], d: &[f64], g: &[f64], f_cur: f64, stop_precond: Option<&[f64]>, enable_stall: bool,
-    gnorm_improving: bool, line_search_point: &mut [f64], short_line_search: bool,
+    exact_grad: &GradExact<'_>, gnorm_improving: bool, line_search_point: &mut [f64],
+    short_line_search: bool,
 ) -> StepChoice {
-    let at_full_step = match exact_step_verified_by_gradient(
+    let verdict = exact_step_verified_by_gradient(
         obj,
         prime,
         grad,
@@ -8024,11 +7837,17 @@ fn choose_step(
         g,
         stop_precond,
         enable_stall,
-    ) {
-        Verdict::Verified(f_new, g_new) => {
+        exact_grad,
+    );
+    // The full step was already tried on the gradient: the noise-floor arm below would ask the
+    // same question of the same point (#3282).
+    let tried = verdict.is_some();
+    let at_full_step = match verdict {
+        Some(Verdict::Verified(f_new, g_new)) => {
             return StepChoice::Step { alpha: 1.0, f_new, g_new: Some(g_new) }
         }
-        Verdict::Rejected(g_full) => g_full,
+        Some(Verdict::Rejected(g_full)) => g_full,
+        None => None,
     };
     let floor = step_below_noise_floor(enable_stall && !gnorm_improving, d, g, f_cur);
     let (alpha, f_new) = backtracking_line_search(
@@ -8042,6 +7861,9 @@ fn choose_step(
         short_line_search,
         floor,
     );
+    if alpha == 0.0 && floor && tried {
+        return StepChoice::ConvergedAtFloor;
+    }
     if alpha == 0.0 && floor {
         return match gradient_verified_step(obj, prime, grad, x, d, f_cur, g, stop_precond) {
             Verdict::Verified(f_new, g_new) => {

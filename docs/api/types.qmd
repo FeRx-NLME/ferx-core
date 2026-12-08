@@ -114,7 +114,7 @@ Constructors:
 ```rust
 pub struct FitOptions {
     pub method: EstimationMethod,      // Foce, FoceI, or Saem
-    pub outer_maxiter: usize,          // Default: 500
+    pub outer_maxiter: usize,          // Default: 500 (what it counts: fit-options#maxiter-budget)
     pub outer_gtol: f64,               // Default: 1e-6
     pub inner_maxiter: usize,          // Default: 200
     pub inner_tol: f64,                // Default: 1e-5
@@ -157,7 +157,7 @@ pub struct FitResult {
     pub se_omega: Option<Vec<f64>>,
     pub se_sigma: Option<Vec<f64>>,
     pub subjects: Vec<SubjectResult>,
-    pub n_obs: usize,
+    pub n_obs: usize,             // every scored record: Gaussian + binary/count/Markov/TTE; the BIC's n (#3232)
     pub n_subjects: usize,
     pub n_parameters: usize,      // free packed coordinates (FIX and structural zeros excluded)
     pub bic_inputs: BicInputs,    // free-parameter tally by Delattre class, for `bic()`
