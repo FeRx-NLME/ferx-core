@@ -327,6 +327,7 @@ pub(crate) fn individual_predictions_at<K: AsRef<[f64]>>(
             read_cmt,
             readouts,
             &mut out,
+            None,
         );
     } else if super::absorption_walk::is_absorption_closed_form(model.pk_model) {
         // The engine the sdtab `IPRED` takes for this subject at these parameters
@@ -600,6 +601,7 @@ mod tests {
                 subj.obs_cmts[0],
                 rs,
                 out,
+                None,
             )
         };
         let plain = walk(&[], &mut []);

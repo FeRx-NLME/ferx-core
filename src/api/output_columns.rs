@@ -925,6 +925,14 @@ pub(crate) fn compute_extra_output_columns(
                         // we re-run the solver at grid points (exact); for analytical models
                         // we evaluate the superposition formula at each grid point.
                         let grid_cmt_states: Vec<Vec<f64>> = if *uses_compartments {
+                            // The engine serving this subject: the model itself, or the ODE
+                            // twin of a closed-form transit/IG model (#1580).
+                            let served = crate::pk::effective_model_for_eval(
+                                model,
+                                subject,
+                                theta,
+                                grid_eta_full,
+                            );
                             if model.n_kappa > 0 {
                                 // IOV subjects: a single fixed PK snapshot (one occasion's
                                 // kappa) cannot represent a dose history spanning multiple
@@ -935,6 +943,19 @@ pub(crate) fn compute_extra_output_columns(
                                 // consistent with per-obs compartment_states being empty
                                 // for IOV subjects. W_DERIVED_CMT_IOV_UNSUPPORTED explains why.
                                 vec![]
+                            } else if model.ode_spec.is_none() && served.ode_spec.is_some() {
+                                // A closed-form transit/IG subject its ODE twin serves: the
+                                // twin's states in the closed form's layout, on the engine the
+                                // per-obs states take — whatever reroutes it, `TIME`, a
+                                // time-varying covariate or an on/off row included (#3179).
+                                crate::pk::twin_states_on_grid(
+                                    model,
+                                    served,
+                                    subject,
+                                    theta,
+                                    grid_eta_full,
+                                    &readouts,
+                                )
                             } else if crate::parser::model_parser::compiled_model_uses_time_builtin(
                                 model,
                             ) {
@@ -967,10 +988,8 @@ pub(crate) fn compute_extra_output_columns(
                                 // for widening: its ODE branch returns populated states
                                 // for an `[odes]` model (`uses_time` routes to
                                 // `ode_predictions_event_driven_with_states`, which
-                                // still computes states via `ode_dense_solve_states`),
-                                // and empty states only for a twin-served closed-form
-                                // subject (#1580), whose twin states have the wrong
-                                // layout. Widening here would make a `[derived]`
+                                // still computes states via `ode_dense_solve_states`).
+                                // Widening here would make a `[derived]`
                                 // integral NaN while the adjacent per-obs
                                 // `compartments[i]` column stayed finite.
                                 vec![]
@@ -979,19 +998,6 @@ pub(crate) fn compute_extra_output_columns(
                                 // on/off record, so it would integrate through the off
                                 // window (#2732). NaN, like every case here with no valid
                                 // answer.
-                                vec![]
-                            } else if model.ode_spec.is_none()
-                                && crate::pk::effective_model_for_eval(
-                                    model,
-                                    subject,
-                                    theta,
-                                    grid_eta_full,
-                                )
-                                .ode_spec
-                                .is_some()
-                            {
-                                // A closed-form transit/IG subject its ODE twin serves: no
-                                // states in the closed form's layout, as per-obs (#1580).
                                 vec![]
                             } else if let Some(ref ode) = model.ode_spec {
                                 // Time-independent params: the disposition is one snapshot

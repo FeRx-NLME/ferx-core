@@ -193,8 +193,9 @@ fn transit_time_desugar_matches_hand_written_ode() {
         "observations must straddle the TIME switch"
     );
 
-    // The twin's states are not in the closed form's `[depot, central]` layout `[derived]`
-    // names them by, so a twin-served subject reports none (#1580).
+    // The twin's states in the closed form's `[depot, central]` layout `[derived]` names them
+    // by (#3179; empty before it, #1580): `central` is the concentration the hand ODE predicts,
+    // and the depot only empties.
     let eta = vec![0.0; sh.n_eta];
     let (_, sh_states) = ferx_core::pk::compute_predictions_with_states(
         &sh,
@@ -202,7 +203,19 @@ fn transit_time_desugar_matches_hand_written_ode() {
         &sh.default_params.theta,
         &eta,
     );
-    assert!(sh_states.is_empty(), "twin-served transit + TIME subject reports no states");
+    assert_eq!(sh_states.len(), ph.len(), "one state row per observation");
+    for (st, y) in sh_states.iter().zip(&ph) {
+        assert_eq!(st.len(), 2, "[depot, central]");
+        assert!(st[0].is_finite() && st[0] >= 0.0, "t={}: depot {}", y.time, st[0]);
+        assert!(
+            (st[1] - y.pred).abs() <= 1e-9 + 1e-9 * y.pred.abs(),
+            "t={:.3}: central {} vs hand ODE {}",
+            y.time,
+            st[1],
+            y.pred
+        );
+    }
+    assert!(sh_states.windows(2).all(|w| w[1][0] <= w[0][0]), "the depot only empties");
 }
 
 /// Flip-flop transit: individual parameters with `ke = CL/V ≥ KTR` (absorption no faster than
