@@ -1521,7 +1521,6 @@ where
                         // what the doses did; this checks that the rules chose them.
                         audit_decisions(
                             audit.as_ref(),
-                            decision_times.len(),
                             &run.decisions,
                             &run.ledger,
                             &subject.id,
@@ -2666,16 +2665,17 @@ pub fn simulate_adaptive_from_spec_with_inputs(
                 }
             }
             let make = compiled.make_controller.as_ref();
-            let audit = |plan: &crate::sim::adaptive::SubjectDosePlan| {
-                Some(DecisionAudit { spec, plan: plan.clone() })
-            };
+            // Built for every run: `verify` is tested once, where the audit is called, so a
+            // second gate here could not change which runs are audited.
             Ok(move |i: usize, drawn: &DrawnValues<'_>| match &plans[i] {
-                Some(plan) => Ok((make(plan), false, audit(plan))),
+                Some(plan) => {
+                    Ok((make(plan), false, Some(DecisionAudit { spec, plan: plan.clone() })))
+                }
                 None => {
                     let plan =
                         oracle_dose_plan(model, &population.subjects[i], spec, exprs, drawn)?;
                     note_absorbed(i, Some(drawn.replicate), &plan);
-                    Ok((make(&plan), true, audit(&plan)))
+                    Ok((make(&plan), true, Some(DecisionAudit { spec, plan })))
                 }
             })
         },
@@ -2720,15 +2720,27 @@ pub fn simulate_adaptive_from_spec_with_inputs(
     Ok(result)
 }
 
-/// C1 (#947) on one `(subject, replicate)` run of a grid of `n_points`: the decision audit
-/// of a declarative controller. `audit` is `None` for a closure controller, which has no
-/// rules to replay, so the run passes unaudited.
+/// Test-only: the subject of every run `audit_decisions` audited. A correct run passes
+/// the audit silently, so this is how a test sees that the audit is wired into the spec
+/// path, and only under `verify`.
+#[cfg(test)]
+pub(crate) static AUDITED_SUBJECTS: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// C1 (#947) on one `(subject, replicate)` run: the decision audit of a declarative
+/// controller. `audit` is `None` for a closure controller, which has no rules to replay,
+/// so the run passes unaudited.
 pub(crate) fn audit_decisions(
-    audit: Option<&DecisionAudit<'_>>, n_points: usize, decisions: &[DecisionLogEntry],
-    ledger: &[DoseLedgerEntry], subject: &str, at: &str,
+    audit: Option<&DecisionAudit<'_>>, decisions: &[DecisionLogEntry], ledger: &[DoseLedgerEntry],
+    subject: &str, at: &str,
 ) -> Result<(), EngineError> {
     let Some(audit) = audit else { return Ok(()) };
-    audit.check(n_points, decisions, ledger).map_err(|e| {
+    #[cfg(test)]
+    AUDITED_SUBJECTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(subject.to_string());
+    audit.check(decisions, ledger).map_err(|e| {
         EngineError::uncoded(format!("decision audit failed for subject '{subject}' ({at}): {e}"))
     })
 }

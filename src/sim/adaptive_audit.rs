@@ -10,7 +10,8 @@
 //! The replay is a **second orchestration** of the rule state machine (first match, the
 //! `confirm` streak, level and rung saturation, the stop, points not yet due). It calls
 //! only the leaves the controller calls (`AdaptiveRule::matches`, `percent_step`,
-//! [`DoseGrid`], `adaptive_point_is_due`), never the controller's own decision code: a
+//! [`DoseGrid`]) and the driver's due test (`adaptive_point_is_due`), never the
+//! controller's own decision code: a
 //! verifier that reused the orchestration it checks would agree with it on any defect
 //! (#1599). Same leaves, same float operations, same inputs, so any difference is a
 //! defect in the state machine or in the plumbing between it and the log, never
@@ -39,10 +40,10 @@ type Dose = (f64, usize, f64);
 
 impl DecisionAudit<'_> {
     /// Replay the rules on the logged signals of `decisions` (one run's log, in schedule
-    /// order, over a grid of `n_points`) and compare with the log and `ledger`. `Err`
-    /// names the first decision that differs, the field and both values.
+    /// order, over the block's `at` grid) and compare with the log and `ledger`. `Err`
+    /// names the first decision that differs and how.
     pub(crate) fn check(
-        &self, n_points: usize, decisions: &[DecisionLogEntry], ledger: &[DoseLedgerEntry],
+        &self, decisions: &[DecisionLogEntry], ledger: &[DoseLedgerEntry],
     ) -> Result<(), String> {
         let (spec, plan) = (self.spec, &self.plan);
         let grid = spec.dose_grid(plan.dose_bounds);
@@ -65,6 +66,24 @@ impl DecisionAudit<'_> {
             }
             if let Some(s) = stopped_at {
                 return Err(format!("{} is logged after the stop at decision {s}", at()));
+            }
+            // The driver logs decision k at the block's `at[k]`, to the bit: the due test
+            // below reads `d.time`, so a decision logged at the wrong time must fail here.
+            match spec.at.get(k) {
+                None => {
+                    return Err(format!(
+                        "{} is logged beyond the schedule's {} decisions",
+                        at(),
+                        spec.at.len()
+                    ))
+                }
+                Some(t) if t.to_bits() != d.time.to_bits() => {
+                    return Err(format!(
+                        "{} is logged off the schedule, which places it at t={t}",
+                        at()
+                    ))
+                }
+                Some(_) => {}
             }
             let signal = d
                 .observed_signals
@@ -143,6 +162,10 @@ impl DecisionAudit<'_> {
                 return Err(mismatch(at(), "ledger rows", n_rows, n));
             }
             if let (Some(r), Some((amt, cmt, rate))) = (first, doses) {
+                // A controller dose is applied at its decision's time.
+                if r.time.to_bits() != d.time.to_bits() {
+                    return Err(mismatch(at(), "dose time", r.time, d.time));
+                }
                 if r.amt.to_bits() != amt.to_bits() {
                     return Err(mismatch(at(), "dose amt", r.amt, amt));
                 }
@@ -163,10 +186,11 @@ impl DecisionAudit<'_> {
                 next_due = interval.map(|i| d.time + i);
             }
         }
-        if stopped_at.is_none() && decisions.len() != n_points {
+        if stopped_at.is_none() && decisions.len() != spec.at.len() {
             return Err(format!(
-                "the log ends after {} of {n_points} decisions without a stop",
-                decisions.len()
+                "the log ends after {} of {} decisions without a stop",
+                decisions.len(),
+                spec.at.len()
             ));
         }
         if let Some(r) = rows.next() {

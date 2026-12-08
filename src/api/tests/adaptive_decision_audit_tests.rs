@@ -227,6 +227,52 @@ fn points_not_due_and_a_saturated_rung_without_a_false_positive() {
     assert_eq!(doses(&r, "1"), [100.0; 4]);
 }
 
+/// A correct run passes the audit silently, so the wiring is read off the test-only
+/// record of audited subjects: a spec run is audited under `verify` (the default), from
+/// its literal plan and from an oracle plan, and not without `verify`. The subject ids
+/// are this test's own, so other tests' runs cannot touch them.
+///
+/// Mutations: the spec factory's plan arm returning no audit reddens the first
+/// assertion, its oracle arm the second. Calling the audit outside `verify` reddens the
+/// third.
+#[test]
+fn a_spec_run_is_audited_under_verify_and_only_then() {
+    let p = model(1.0, &block(AT4, "1000", "", &["signal < 10 : increase 50%"]));
+    let spec = p.adaptive_dosing.as_ref().expect("block present");
+    let run = |id: &str, verify: bool| {
+        let opts = AdaptiveSimulateOptions { seed: Some(5), verify, ..Default::default() };
+        let population = pop4(&[(id, &[5.0; 4])]);
+        simulate_adaptive_from_spec(&p.model, &population, &p.model.default_params, 1, spec, &opts)
+            .unwrap_or_else(|e| panic!("a correct run: {e}"));
+    };
+    run("c1-wired-on", true);
+    run("c1-wired-off", false);
+    // A start dose read off the drawn CL: the subject is dosed from its oracle plan.
+    let oracle = block(AT4, "1000", "  dose_knowledge = oracle\n", &["signal < 10 : increase 50%"])
+        .replace("start_dose = 100", "start_dose = 4 * CL");
+    let po = model(1.0, &oracle);
+    let opts = AdaptiveSimulateOptions { seed: Some(5), ..Default::default() };
+    let spec = po.adaptive_dosing.as_ref().expect("block present");
+    let population = pop4(&[("c1-wired-oracle", &[5.0; 4])]);
+    let r = simulate_adaptive_from_spec(
+        &po.model,
+        &population,
+        &po.model.default_params,
+        1,
+        spec,
+        &opts,
+    )
+    .unwrap_or_else(|e| panic!("a correct oracle run: {e}"));
+    assert!(r.metrics.iter().all(|m| m.dose_oracle), "the oracle arm ran: {:?}", r.metrics);
+    let audited = super::adaptive::AUDITED_SUBJECTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(audited.iter().any(|s| s == "c1-wired-on"), "a verified spec run is audited");
+    assert!(audited.iter().any(|s| s == "c1-wired-oracle"), "an oracle-plan run is audited");
+    assert!(!audited.iter().any(|s| s == "c1-wired-off"), "an unverified run is not");
+}
+
 /// Each subject's dose plan (#944), here bounds of `2·WT`: the replay must run from the
 /// subject's own plan. Subjects of WT 60 and 90 clamp at 120 and 180; subject 1 has its η
 /// supplied, subject 2 drawn. The per-subject `[mixture]` oracle plan is the run in
@@ -271,7 +317,7 @@ fn the_runs_error_names_the_subject_and_a_closure_controller_is_not_audited() {
     ledger[1].amt = 200.0;
     let spec = p.adaptive_dosing.as_ref().expect("block present");
     let audit = DecisionAudit { spec, plan: spec.literal_dose_plan().expect("numbers") };
-    let e = audit_decisions(Some(&audit), 4, &r.decisions, &ledger, "7", "sim 1")
+    let e = audit_decisions(Some(&audit), &r.decisions, &ledger, "7", "sim 1")
         .expect_err("a tampered amount");
     assert_eq!(e.code(), None, "an engine defect carries no `ferx check` code");
     assert_eq!(
@@ -279,7 +325,7 @@ fn the_runs_error_names_the_subject_and_a_closure_controller_is_not_audited() {
         "decision audit failed for subject '7' (sim 1): decision 1 at t=24: dose amt: the \
          controller logged 200, a replay of its rules on the logged signal gives 225"
     );
-    audit_decisions(None, 4, &r.decisions, &ledger, "7", "sim 1").expect("no audit, no check");
+    audit_decisions(None, &r.decisions, &ledger, "7", "sim 1").expect("no audit, no check");
 }
 
 /// A closure controller has no rules: a run of one that no rule set describes (a dose that

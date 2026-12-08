@@ -93,7 +93,7 @@ fn bolus_log() -> (Vec<DecisionLogEntry>, Vec<DoseLedgerEntry>) {
 fn audit(
     s: &AdaptiveDosingSpec, decisions: &[DecisionLogEntry], ledger: &[DoseLedgerEntry],
 ) -> Result<(), String> {
-    DecisionAudit { spec: s, plan: plan(s) }.check(3, decisions, ledger)
+    DecisionAudit { spec: s, plan: plan(s) }.check(decisions, ledger)
 }
 
 fn bolus_spec() -> AdaptiveDosingSpec {
@@ -212,6 +212,40 @@ fn a_misnumbered_decision_is_caught() {
     assert_eq!(
         audit(&bolus_spec(), &d, &l).unwrap_err(),
         "decision 1 at t=24 is logged as decision 5"
+    );
+}
+
+/// The due test reads `d.time`, so a decision logged off the block's `at` grid is caught
+/// before it is replayed.
+#[test]
+fn a_decision_logged_off_the_schedule_is_caught() {
+    let (mut d, l) = bolus_log();
+    d[1].time = 25.0;
+    assert_eq!(
+        audit(&bolus_spec(), &d, &l).unwrap_err(),
+        "decision 1 at t=25 is logged off the schedule, which places it at t=24"
+    );
+}
+
+#[test]
+fn a_decision_beyond_the_schedule_is_caught() {
+    let (mut d, mut l) = bolus_log();
+    d.push(entry(3, 50.0, DOSED));
+    l.push(row(3, 3, 156.25, 0.0));
+    assert_eq!(
+        audit(&bolus_spec(), &d, &l).unwrap_err(),
+        "decision 3 at t=72 is logged beyond the schedule's 3 decisions"
+    );
+}
+
+#[test]
+fn a_dose_stamped_off_its_decision_is_caught() {
+    let (d, mut l) = bolus_log();
+    l[1].time = 30.0;
+    assert_eq!(
+        audit(&bolus_spec(), &d, &l).unwrap_err(),
+        "decision 1 at t=24: dose time: the controller logged 30, a replay of its rules on \
+         the logged signal gives 24"
     );
 }
 
