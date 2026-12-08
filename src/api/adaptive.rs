@@ -591,9 +591,10 @@ fn resolve_dose_plans(
         .collect()
 }
 
-/// One subject's dose plan, evaluated at the first decision `at[0]`: the covariates
-/// `locf_decision_cov` resolves there and, when `eta` is given (`[η | κ]`), the PK
-/// `pk_param_fn` gives under it at those covariates and at the `TIME` as written there
+/// One subject's dose plan, evaluated at the first decision `at[0]` on the subject's
+/// engine clock (`decisions_on_engine_clock`, #3470), where the driver runs it: the
+/// covariates `locf_decision_cov` resolves there and, when `eta` is given (`[η | κ]`), the
+/// PK `pk_param_fn` gives under it at those covariates and at the `TIME` as written there
 /// (`param_time_at`, #1969) — the same call that builds `decision_pk[0]`, so an oracle
 /// subject under IOV reads exactly the PK its first dose acts under. A plan that breaks
 /// an invariant is `E_ADAPTIVE_DOSE_VALUE`, naming the replicate when there is one.
@@ -603,7 +604,7 @@ fn subject_dose_plan(
     exprs: &crate::sim::adaptive_control::CompiledDoseExprs, eta: Option<&[f64]>,
     replicate: Option<crate::sim::adaptive::ReplicateTag>,
 ) -> Result<crate::sim::adaptive::SubjectDosePlan, EngineError> {
-    let at0 = spec.at[0];
+    let at0 = decisions_on_engine_clock(subject, &spec.at[..1])[0];
     let records = crate::ode::predictions::AdaptiveRecordIndex::new(subject, subject.doses.len());
     let covs =
         crate::ode::predictions::locf_decision_cov(&records, at0, subject, &subject.covariates);
@@ -1522,6 +1523,7 @@ where
                         // what the doses did; this checks that the rules chose them.
                         audit_decisions(
                             audit.as_ref(),
+                            decision_times,
                             &run.decisions,
                             &run.ledger,
                             &subject.id,
@@ -2728,15 +2730,16 @@ pub fn simulate_adaptive_from_spec_with_inputs(
 }
 
 /// C1 (#947) on one `(subject, replicate)` run: the decision audit of a declarative
-/// controller. `audit` is `None` for a closure controller, which has no rules to replay,
-/// so the run passes unaudited.
+/// controller, against `schedule`, the subject's decision times on the engine clock the
+/// driver ran (`decisions_on_engine_clock`). `audit` is `None` for a closure controller,
+/// which has no rules to replay, so the run passes unaudited.
 pub(crate) fn audit_decisions(
-    audit: Option<&DecisionAudit<'_>>, decisions: &[DecisionLogEntry], ledger: &[DoseLedgerEntry],
-    subject: &str, at: &str,
+    audit: Option<&DecisionAudit<'_>>, schedule: &[f64], decisions: &[DecisionLogEntry],
+    ledger: &[DoseLedgerEntry], subject: &str, at: &str,
 ) -> Result<(), EngineError> {
     let Some(audit) = audit else { return Ok(()) };
     crate::sim::adaptive_audit::note_audited(subject);
-    audit.check(decisions, ledger).map_err(|e| {
+    audit.check(schedule, decisions, ledger).map_err(|e| {
         EngineError::uncoded(format!("decision audit failed for subject '{subject}' ({at}): {e}"))
     })
 }

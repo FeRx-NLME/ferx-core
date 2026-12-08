@@ -63,10 +63,12 @@ type Dose = (f64, usize, f64);
 
 impl DecisionAudit<'_> {
     /// Replay the rules on the logged signals of `decisions` (one run's log, in schedule
-    /// order, over the block's `at` grid) and compare with the log and `ledger`. `Err`
-    /// names the first decision that differs and how.
+    /// order) and compare with the log and `ledger`. `schedule` is the grid the driver ran:
+    /// the block's `at` on the subject's engine clock, which a reset tied with the record
+    /// before it moves along with every later row (#3470). `Err` names the first decision
+    /// that differs and how.
     pub(crate) fn check(
-        &self, decisions: &[DecisionLogEntry], ledger: &[DoseLedgerEntry],
+        &self, schedule: &[f64], decisions: &[DecisionLogEntry], ledger: &[DoseLedgerEntry],
     ) -> Result<(), String> {
         let (spec, plan) = (self.spec, &self.plan);
         let grid = spec.dose_grid(plan.dose_bounds);
@@ -90,14 +92,14 @@ impl DecisionAudit<'_> {
             if let Some(s) = stopped_at {
                 return Err(format!("{} is logged after the stop at decision {s}", at()));
             }
-            // The driver logs decision k at the block's `at[k]`, to the bit: the due test
-            // below reads `d.time`, so a decision logged at the wrong time must fail here.
-            match spec.at.get(k) {
+            // The driver logs decision k at `schedule[k]`, to the bit: the due test below
+            // reads `d.time`, so a decision logged at the wrong time must fail here.
+            match schedule.get(k) {
                 None => {
                     return Err(format!(
                         "{} is logged beyond the schedule's {} decisions",
                         at(),
-                        spec.at.len()
+                        schedule.len()
                     ))
                 }
                 Some(t) if t.to_bits() != d.time.to_bits() => {

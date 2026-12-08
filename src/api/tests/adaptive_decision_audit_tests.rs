@@ -320,7 +320,7 @@ fn the_runs_error_names_the_subject_and_a_closure_controller_is_not_audited() {
         spec,
         plan: std::sync::Arc::new(spec.literal_dose_plan().expect("numbers")),
     };
-    let e = audit_decisions(Some(&audit), &r.decisions, &ledger, "7", "sim 1")
+    let e = audit_decisions(Some(&audit), &spec.at, &r.decisions, &ledger, "7", "sim 1")
         .expect_err("a tampered amount");
     assert_eq!(e.code(), None, "an engine defect carries no `ferx check` code");
     assert_eq!(
@@ -328,7 +328,8 @@ fn the_runs_error_names_the_subject_and_a_closure_controller_is_not_audited() {
         "decision audit failed for subject '7' (sim 1): decision 1 at t=24: dose amt: the \
          controller logged 200, a replay of its rules on the logged signal gives 225"
     );
-    audit_decisions(None, &r.decisions, &ledger, "7", "sim 1").expect("no audit, no check");
+    audit_decisions(None, &spec.at, &r.decisions, &ledger, "7", "sim 1")
+        .expect("no audit, no check");
 }
 
 /// A closure controller has no rules: a run of one that no rule set describes (a dose that
