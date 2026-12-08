@@ -666,6 +666,11 @@ mod adaptive_inputs_tests;
 #[path = "tests/adaptive_uncertainty_tests.rs"]
 mod adaptive_uncertainty_tests;
 
+// #947 C3: the baseline `pk` re-derived from the leaves.
+#[cfg(test)]
+#[path = "tests/adaptive_baseline_pk_tests.rs"]
+mod adaptive_baseline_pk_tests;
+
 // ── Tests: #748 independent adaptive-snapshot correctness check ──────────────
 //
 // The frozen-replay verifier reuses the precomputed snapshots (`eta_occ`,
