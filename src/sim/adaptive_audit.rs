@@ -56,23 +56,25 @@ impl DecisionAudit<'_> {
         let mut stopped_at: Option<usize> = None;
         let mut rows = ledger.iter().peekable();
 
+        // Every message is built only on a mismatch: the audit runs on every decision of
+        // every verified run, so the passing path allocates nothing.
         for (k, d) in decisions.iter().enumerate() {
-            let at = format!("decision {k} at t={}", d.time);
+            let at = || format!("decision {k} at t={}", d.time);
             if d.decision_idx != k {
-                return Err(format!("{at} is logged as decision {}", d.decision_idx));
+                return Err(format!("{} is logged as decision {}", at(), d.decision_idx));
             }
             if let Some(s) = stopped_at {
-                return Err(format!("{at} is logged after the stop at decision {s}"));
+                return Err(format!("{} is logged after the stop at decision {s}", at()));
             }
             let signal = d
                 .observed_signals
                 .iter()
                 .find(|s| s.name == ADAPTIVE_SIGNAL)
-                .ok_or_else(|| format!("{at} logs no `{ADAPTIVE_SIGNAL}` reading"))?
+                .ok_or_else(|| format!("{} logs no `{ADAPTIVE_SIGNAL}` reading", at()))?
                 .value;
 
             let due = adaptive_point_is_due(next_due, d.time);
-            let mut doses: Vec<Dose> = Vec::new();
+            let mut doses: Option<Dose> = None;
             let mut stop = false;
             if due {
                 let matched = spec.rules.iter().position(|r| r.matches(signal));
@@ -114,36 +116,46 @@ impl DecisionAudit<'_> {
                 }
             }
 
+            let n = usize::from(doses.is_some());
             let expected = if !due {
                 DecisionOutcome::NotDue
             } else if stop {
-                DecisionOutcome::Stop { dosed: doses.len() }
-            } else if doses.is_empty() {
+                DecisionOutcome::Stop { dosed: n }
+            } else if n == 0 {
                 DecisionOutcome::Hold
             } else {
-                DecisionOutcome::Dosed { n: doses.len() }
+                DecisionOutcome::Dosed { n }
             };
             let (got, want) = (d.outcome.label(), expected.label());
-            differ(&at, "outcome", got == want, got, want)?;
-            let (got, want) = (d.outcome.n_dosed(), doses.len());
-            differ(&at, "doses", got == want, got, want)?;
-            let mine: Vec<&DoseLedgerEntry> =
-                std::iter::from_fn(|| rows.next_if(|r| r.decision_idx == k)).collect();
-            differ(&at, "ledger rows", mine.len() == doses.len(), mine.len(), doses.len())?;
-            for (j, (r, &(amt, cmt, rate))) in mine.iter().zip(&doses).enumerate() {
-                differ(
-                    &at,
-                    &format!("dose {j} amt"),
-                    r.amt.to_bits() == amt.to_bits(),
-                    r.amt,
-                    amt,
-                )?;
-                differ(&at, &format!("dose {j} cmt"), r.cmt == cmt, r.cmt, cmt)?;
-                let same = r.rate.to_bits() == rate.to_bits();
-                differ(&at, &format!("dose {j} rate"), same, r.rate, rate)?;
+            if got != want {
+                return Err(mismatch(at(), "outcome", got, want));
             }
-            let same = d.interval.map(f64::to_bits) == interval.map(f64::to_bits);
-            differ(&at, "interval", same, shown(d.interval), shown(interval))?;
+            if d.outcome.n_dosed() != n {
+                return Err(mismatch(at(), "doses", d.outcome.n_dosed(), n));
+            }
+            let mut first: Option<&DoseLedgerEntry> = None;
+            let mut n_rows = 0usize;
+            while let Some(r) = rows.next_if(|r| r.decision_idx == k) {
+                first = first.or(Some(r));
+                n_rows += 1;
+            }
+            if n_rows != n {
+                return Err(mismatch(at(), "ledger rows", n_rows, n));
+            }
+            if let (Some(r), Some((amt, cmt, rate))) = (first, doses) {
+                if r.amt.to_bits() != amt.to_bits() {
+                    return Err(mismatch(at(), "dose amt", r.amt, amt));
+                }
+                if r.cmt != cmt {
+                    return Err(mismatch(at(), "dose cmt", r.cmt, cmt));
+                }
+                if r.rate.to_bits() != rate.to_bits() {
+                    return Err(mismatch(at(), "dose rate", r.rate, rate));
+                }
+            }
+            if d.interval.map(f64::to_bits) != interval.map(f64::to_bits) {
+                return Err(mismatch(at(), "interval", shown(d.interval), shown(interval)));
+            }
 
             if stop {
                 stopped_at = Some(k);
@@ -197,30 +209,25 @@ fn stepped(
 }
 
 /// The dose `dose` issues on `route`: none at exactly 0 (a hold), else one.
-fn issued(route: &AdaptiveRoute, dose: f64) -> Vec<Dose> {
+fn issued(route: &AdaptiveRoute, dose: f64) -> Option<Dose> {
     if dose == 0.0 {
-        return Vec::new();
+        return None;
     }
-    match *route {
-        AdaptiveRoute::Bolus { cmt } => vec![(dose, cmt, 0.0)],
-        AdaptiveRoute::Infuse { cmt, over } => vec![(dose, cmt, dose / over)],
-    }
+    Some(match *route {
+        AdaptiveRoute::Bolus { cmt } => (dose, cmt, 0.0),
+        AdaptiveRoute::Infuse { cmt, over } => (dose, cmt, dose / over),
+    })
 }
 
 fn shown(interval: Option<f64>) -> String {
     interval.map_or_else(|| "none".to_string(), |i| i.to_string())
 }
 
-fn differ(
-    at: &str, field: &str, same: bool, logged: impl Display, replay: impl Display,
-) -> Result<(), String> {
-    if same {
-        return Ok(());
-    }
-    Err(format!(
+fn mismatch(at: String, field: &str, logged: impl Display, replay: impl Display) -> String {
+    format!(
         "{at}: {field}: the controller logged {logged}, a replay of its rules on the logged \
          signal gives {replay}"
-    ))
+    )
 }
 
 #[cfg(test)]

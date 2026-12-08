@@ -113,7 +113,7 @@ fn a_wrong_amount_names_decision_dose_and_both_values() {
     l[2].amt = 150.0;
     assert_eq!(
         audit(&bolus_spec(), &d, &l).unwrap_err(),
-        "decision 2 at t=48: dose 0 amt: the controller logged 150, a replay of its rules on \
+        "decision 2 at t=48: dose amt: the controller logged 150, a replay of its rules on \
          the logged signal gives 156.25"
     );
 }
@@ -125,7 +125,7 @@ fn an_amount_one_ulp_off_is_caught() {
     l[2].amt = f64::from_bits(156.25f64.to_bits() + 1);
     let e = audit(&bolus_spec(), &d, &l).unwrap_err();
     assert!(
-        e.starts_with("decision 2 at t=48: dose 0 amt: the controller logged 156.25000000000003"),
+        e.starts_with("decision 2 at t=48: dose amt: the controller logged 156.25000000000003"),
         "{e}"
     );
 }
@@ -136,7 +136,7 @@ fn a_wrong_compartment_is_caught() {
     l[0].cmt = 2;
     assert_eq!(
         audit(&bolus_spec(), &d, &l).unwrap_err(),
-        "decision 0 at t=0: dose 0 cmt: the controller logged 2, a replay of its rules on the \
+        "decision 0 at t=0: dose cmt: the controller logged 2, a replay of its rules on the \
          logged signal gives 1"
     );
 }
@@ -154,7 +154,7 @@ fn an_infusion_rate_is_the_dose_over_its_duration() {
     l[2].rate = 62.5;
     assert_eq!(
         audit(&s, &d, &l).unwrap_err(),
-        "decision 2 at t=48: dose 0 rate: the controller logged 62.5, a replay of its rules on \
+        "decision 2 at t=48: dose rate: the controller logged 62.5, a replay of its rules on \
          the logged signal gives 78.125"
     );
 }
