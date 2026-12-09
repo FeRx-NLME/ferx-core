@@ -1,5 +1,7 @@
 use crate::cold_sort::ColdSort;
-use crate::columns::{ambiguous_column_message, column_match, column_read_resolves, ColumnMatch};
+use crate::columns::{
+    ambiguous_column_message, case_twin, column_match, column_read_resolves, ColumnMatch,
+};
 use crate::parser::covariate_model::CovariateStatBindings;
 use crate::sens::num::NonRecRead;
 use crate::sim::adaptive::{
@@ -4357,6 +4359,31 @@ impl DataBindings {
     }
 }
 
+/// Refuse two θ / η / σ names that differ only in case (`theta TVCL` beside
+/// `theta tvcl`), within a kind or across kinds (#3533). A consumer matching a
+/// fit's parameter names case-insensitively, such as the FREM warm start, would
+/// read the first twin's value for both.
+fn reject_parameter_case_twins(
+    theta: &[String], eta: &[String], sigma: &[String],
+) -> Result<(), String> {
+    let all: Vec<(&str, &str)> = [("theta", theta), ("omega", eta), ("sigma", sigma)]
+        .into_iter()
+        .flat_map(|(kind, names)| names.iter().map(move |n| (kind, n.as_str())))
+        .collect();
+    let names: Vec<&str> = all.iter().map(|&(_, n)| n).collect();
+    match case_twin(&names) {
+        None => Ok(()),
+        Some((i, j)) => {
+            let ((ka, a), (kb, b)) = (all[i], all[j]);
+            Err(format!(
+                "E_PARAMETERS_CASE_TWINS: [parameters] declares {ka} `{a}` and {kb} `{b}`, \
+                 whose names differ only in case. A name read case-insensitively (a FREM \
+                 warm start from a fit) would give both the first one's value. Rename one."
+            ))
+        }
+    }
+}
+
 /// [`parse_full_model`] with every data-derived binding supplied.
 pub fn parse_full_model_with(
     content: &str, bindings: &ParseBindings,
@@ -4565,6 +4592,7 @@ pub fn parse_full_model_with(
             ));
         }
     }
+    reject_parameter_case_twins(&theta_names, &eta_names_bsv, &sigma_names)?;
     let n_theta;
     let n_eta = eta_names_bsv.len(); // BSV-only count
     let n_kappa = kappa_info.names_ordered.len();
@@ -36329,3 +36357,7 @@ mod tests;
 #[cfg(test)]
 #[path = "model_parser_param_consumer_tests.rs"]
 mod param_consumer_tests;
+
+#[cfg(test)]
+#[path = "model_parser_case_twins_tests.rs"]
+mod case_twins_tests;

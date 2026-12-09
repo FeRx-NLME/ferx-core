@@ -8489,9 +8489,11 @@ pub(crate) fn parse_error_to_diagnostic(err: &str) -> Diagnostic {
     // no `at` once levels are declared. The parser writes the code as the message's
     // prefix; the diagnostic carries it as its code and keeps the rest as the message.
     // #1065: the declaration and route halves of a `profile`d θ level block, same shape.
+    // #3533: two θ / η / σ names that differ only in case, same shape.
     const MIXED: &str = "E_LEVEL_MIXED_WITH_IOV_COLUMN: ";
     for prefix in [
         MIXED,
+        "E_PARAMETERS_CASE_TWINS: ",
         crate::parser::model_parser::PROFILE_SCOPE,
         crate::parser::model_parser::PROFILE_NOT_LINEAR,
     ] {
