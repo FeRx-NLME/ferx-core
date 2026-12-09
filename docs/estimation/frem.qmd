@@ -28,14 +28,16 @@ If you don't want *every* declared covariate in the FREM model, pass a
 included, and each must be declared in the block. The filter never introduces
 covariates the model hasn't declared, nor changes their kind.
 
-A name in the filter, and each covariate's data column, is matched as it is
-written, else as the one declaration or column it is the all-upper- or
-all-lower-case spelling of (`wt` selects `WT`). A name that two of them match
-only by case is refused, and so are two selected covariates that differ only in
-case (`WT` with `wt`), since both would generate `TV_WT` and `ETA_WT_FREM`. A
-fit passed to warm-start the FREM model may not name two θ, or two η, that
-differ only in case; the parser already refuses such a model
-(`E_PARAMETERS_CASE_TWINS`). These refusals carry `E_FREM_CASE_TWINS` (#3533).
+A name in the filter, and each covariate's and categorical's data column, is
+matched as it is written, else as the one declaration or column it is the
+all-upper- or all-lower-case spelling of (`wt` selects `WT`). A name that two
+of them match only by case is refused with `E_FREM_AMBIGUOUS_COLUMN`, and a
+categorical that matches no column is refused rather than left unexpanded. Two
+requested covariates that differ only in case (`WT` with `wt`) are refused with
+`E_FREM_CASE_TWINS`, since both would generate `TV_WT` and `ETA_WT_FREM`; so is
+a fit passed to warm-start the FREM model that names two θ, or two η, differing
+only in case. The parser already refuses such a model
+(`E_PARAMETERS_CASE_TWINS`, #3533).
 
 ## How it works
 

@@ -31,6 +31,13 @@ fn a_case_twin_of_each_kind_is_refused_and_named_by_kind() {
             err.contains(&format!("{kind} `{a}` and {kind} `{b}`")),
             "{kind}: the message names both spellings and their kind: {err}"
         );
+        assert!(
+            err.ends_with(
+                "A name read case-insensitively (a FREM warm start from a fit) would give \
+                 both the first one's value. Rename one."
+            ),
+            "{kind}: the message gives its reason and remedy: {err}"
+        );
         for other in ["theta", "omega", "sigma"].into_iter().filter(|k| *k != kind) {
             assert!(!err.contains(other), "{kind}: the message names `{other}`: {err}");
         }

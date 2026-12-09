@@ -131,6 +131,10 @@ pub fn transform_dataset_for_frem(
 ) -> Result<(String, FremDataInfo), String> {
     let missing_val = missing_value.unwrap_or(-99.0);
     reject_non_gaussian_endpoints(base_model)?;
+    // Two requested names that differ only in case would generate the same `TV_*`
+    // and `ETA_*_FREM` names, or resolve to one column read twice; refuse them as
+    // written, before resolution can merge them (#3533).
+    reject_covariate_case_twins(covariates)?;
     // Resolve each covariate to the data header it reads, and read its values under
     // that header everywhere below (#3533): a case-insensitive existence check over an
     // exact read let `WT` over a column `wt` pass, then read every value as missing.
@@ -144,10 +148,19 @@ pub fn transform_dataset_for_frem(
         })?);
     }
     let covariates = &resolved[..];
-    // A categorical the data lacks has no levels and is not expanded, as before.
+    // A categorical resolves by the same rule, so `race` over a column `RACE` is
+    // expanded into indicators. One that reads no column is refused: kept as written,
+    // it would find no levels and leave its covariate modelled as continuous.
     let categorical_covariates = categorical_covariates
         .iter()
-        .map(|c| Ok(frem_data_column(population, c)?.unwrap_or_else(|| c.clone())))
+        .map(|c| {
+            frem_data_column(population, c)?.ok_or_else(|| {
+                format!(
+                    "FREM categorical covariate '{}' not found in dataset (available: {:?})",
+                    c, population.covariate_names
+                )
+            })
+        })
         .collect::<Result<Vec<String>, String>>()?;
 
     // ── Categorical expansion ──────────────────────────────────────
@@ -436,13 +449,13 @@ pub fn transform_dataset_for_frem(
 
 /// The data header `cov` reads by the column name rule (`columns::column_match`), or
 /// `None` when no header does. Two headers that `cov` matches only by case, none
-/// spelt as written, are refused (#3533).
+/// spelt as written, are refused with `E_FREM_AMBIGUOUS_COLUMN` (#3533).
 fn frem_data_column(population: &Population, cov: &str) -> Result<Option<String>, String> {
     match column_match(population.covariate_names.iter().map(|n| (n.as_str(), n)), cov) {
         ColumnMatch::One(n) => Ok(Some(n.clone())),
         ColumnMatch::None => Ok(None),
         ColumnMatch::Ambiguous(names) => Err(format!(
-            "E_FREM_CASE_TWINS: {}.",
+            "E_FREM_AMBIGUOUS_COLUMN: {}.",
             ambiguous_column_message(&format!("FREM covariate `{cov}`"), "data columns", &names)
         )),
     }
@@ -958,7 +971,7 @@ fn resolve_frem_covariates(
 /// case, none as written (#3533).
 fn ambiguous_declaration(name: &str, twins: &[&str]) -> String {
     format!(
-        "E_FREM_CASE_TWINS: {}.",
+        "E_FREM_AMBIGUOUS_COLUMN: {}.",
         ambiguous_column_message(
             &format!("FREM covariate `{name}`"),
             "[covariates] declarations",
@@ -2274,7 +2287,7 @@ mod tests {
         let err =
             transform_dataset_for_frem(&pop, &make_test_model(), &["WT".to_string()], &[], None)
                 .unwrap_err();
-        assert!(err.starts_with("E_FREM_CASE_TWINS: FREM covariate `WT`"), "{err}");
+        assert!(err.starts_with("E_FREM_AMBIGUOUS_COLUMN: FREM covariate `WT`"), "{err}");
         assert!(err.contains("`Wt` and `wT`"), "{err}");
     }
 
@@ -2319,28 +2332,42 @@ mod tests {
             for err in [generated, prepared] {
                 assert!(err.starts_with("E_FREM_CASE_TWINS: "), "{kind}: {err}");
                 assert!(err.contains(&want), "{kind}: {err}");
+                assert!(err.ends_with("both would get one value. Rename one."), "{kind}: {err}");
             }
         }
     }
 
     /// #3533: selecting `WT` and `wt` together would generate `TV_WT` and
-    /// `ETA_WT_FREM` twice; refused before any name is built.
+    /// `ETA_WT_FREM` twice; refused before any name is built, by
+    /// `transform_dataset_for_frem` on the names as written (over two columns, or over
+    /// a lone `WT` both resolve to) and by `generate_frem_model` on a hand-built
+    /// `FremDataInfo`. Dies under: either `reject_covariate_case_twins` call removed
+    /// (the transform then reads `WT` twice, or the model declares `TV_WT` twice).
     #[test]
     fn covariates_whose_generated_names_collide_are_refused() {
-        let mut pop = make_test_population();
-        pop.covariate_names = vec!["WT".to_string(), "wt".to_string()];
-        for s in &mut pop.subjects {
+        let mut two_columns = make_test_population();
+        two_columns.covariate_names = vec!["WT".to_string(), "wt".to_string()];
+        for s in &mut two_columns.subjects {
             s.covariates.insert("wt".to_string(), 1.0 + s.covariates["WT"]);
         }
         let model = make_test_model();
-        let (_, info) = transform_dataset_for_frem(
-            &pop,
+        let twins = ["WT".to_string(), "wt".to_string()];
+        let want = "E_FREM_CASE_TWINS: FREM covariates `WT` and `wt` would both generate \
+                    `TV_WT` and `ETA_WT_FREM`. Select one of them.";
+        for pop in [&two_columns, &make_test_population()] {
+            let err = transform_dataset_for_frem(pop, &model, &twins, &[], None).unwrap_err();
+            assert_eq!(err, want, "{:?}", pop.covariate_names);
+        }
+        let (_, mut info) = transform_dataset_for_frem(
+            &make_test_population(),
             &model,
-            &["WT".to_string(), "wt".to_string()],
+            &["WT".to_string(), "AGE".to_string()],
             &[],
             None,
         )
-        .expect("each name reads its own column");
+        .unwrap();
+        info.covariate_names[1] = "wt".to_string();
+        info.fremtype_map[1].0 = "wt".to_string();
         let err = generate_frem_model(
             crate::test_models::ONE_CPT_ORAL_2,
             &model,
@@ -2349,10 +2376,26 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert!(
-            err.starts_with("E_FREM_CASE_TWINS: FREM covariates `WT` and `wt` would both generate"),
-            "{err}"
-        );
+        assert_eq!(err, want);
+    }
+
+    /// #3533: a categorical resolves to its column by the name rule, so `race` over a
+    /// column `RACE` is expanded into indicators (before, it found no levels and RACE
+    /// was modelled as continuous). One that reads no column (`Race`) is refused
+    /// rather than silently left unexpanded. Dies under: the categorical map restored
+    /// to `c.clone()` (first assertion), or its not-found error turned back into a
+    /// fallback to the name as written (second).
+    #[test]
+    fn a_categorical_resolves_by_the_name_rule_and_a_missing_one_is_refused() {
+        let pop = make_test_population_with_race();
+        let model = make_test_model();
+        let covs = ["WT".to_string(), "RACE".to_string()];
+        let (_, info) =
+            transform_dataset_for_frem(&pop, &model, &covs, &["race".to_string()], None).unwrap();
+        assert_eq!(info.covariate_names, ["WT", "RACE_2", "RACE_3"]);
+        let err = transform_dataset_for_frem(&pop, &model, &covs, &["Race".to_string()], None)
+            .unwrap_err();
+        assert!(err.starts_with("FREM categorical covariate 'Race' not found in dataset"), "{err}");
     }
 
     /// #3533: with `WT` and `wt` both declared, `covariates = ["wt"]` selects `wt`.
@@ -2368,7 +2411,7 @@ mod tests {
         let twins =
             vec![decl("Wt", CovariateKind::Continuous), decl("wT", CovariateKind::Continuous)];
         let err = resolve_frem_covariates(&["WT".to_string()], None, Some(&twins)).unwrap_err();
-        assert!(err.starts_with("E_FREM_CASE_TWINS: FREM covariate `WT`"), "{err}");
+        assert!(err.starts_with("E_FREM_AMBIGUOUS_COLUMN: FREM covariate `WT`"), "{err}");
         assert!(err.contains("`Wt` and `wT`"), "{err}");
     }
 

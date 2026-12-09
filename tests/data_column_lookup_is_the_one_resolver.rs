@@ -45,7 +45,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "src/frem/mod.rs",
         3,
-        "θ/η names of a fit: the parser and `prepare_frem` / `generate_frem_model` refuse \
+        "θ names of a fit: the parser and `prepare_frem` / `generate_frem_model` refuse \
          case twins, so at most one hit (#3533)",
     ),
     (

@@ -577,7 +577,8 @@ A missing Ω~IOV~ on `simulate()` reuses an existing code, since the cause is th
 | Code | Severity | Meaning |
 |------|----------|---------|
 | `E_FREM_NON_GAUSSIAN_ENDPOINT` | error | `prepare_frem()` or `transform_dataset_for_frem()` was handed a model that declares a non-Gaussian endpoint (`[event_model]`, `[binary_model]` or `[markov_model]`). The FREM dataset is written from Gaussian rows only, so the endpoint's records would be dropped; the message names the endpoint CMTs. Run FREM on the PK model without that block. |
-| `E_FREM_CASE_TWINS` | error | `prepare_frem()`, `generate_frem_model()` or `transform_dataset_for_frem()` refused a case clash: the supplied fit names two θ, or two η, that differ only in case; two selected covariates share an upper-case name (`WT` and `wt` would both generate `TV_WT` and `ETA_WT_FREM`); or a covariate name matches two data columns or two `[covariates]` declarations only by case, none spelt as written. Rename or select one ([#3533](https://github.com/FeRx-NLME/ferx-core/issues/3533)). |
+| `E_FREM_CASE_TWINS` | error | `prepare_frem()`, `generate_frem_model()` or `transform_dataset_for_frem()` refused a case clash: the supplied fit names two θ, or two η, that differ only in case; or two requested covariates share an upper-case name (`WT` and `wt` would both generate `TV_WT` and `ETA_WT_FREM`). Rename or select one ([#3533](https://github.com/FeRx-NLME/ferx-core/issues/3533)). |
+| `E_FREM_AMBIGUOUS_COLUMN` | error | `prepare_frem()` or `transform_dataset_for_frem()` was given a covariate name that two data columns or two `[covariates]` declarations match only by case, none spelt as written (`Wt` and `wT`, read as `WT`). Write one of them as it is spelt ([#3533](https://github.com/FeRx-NLME/ferx-core/issues/3533)). |
 
 #### Markov models {#codes-markov}
 
