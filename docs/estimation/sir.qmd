@@ -83,10 +83,10 @@ Each per-draw field has one entry per proposal draw, in draw order:
 | Field | Content |
 |-------|---------|
 | `columns` | One descriptor per packed column, as for `sir_resamples_columns` (see [Column descriptors](parameterization.qmd#column-descriptors)) |
-| `draws_packed` | The proposal draw on the **packed** scale, FIX-ed coordinates at their estimate. A rejected draw can hold a non-finite coordinate (a logit θ drawn past its limit maps to `+∞` and is out of bounds); in a `.fitrx` bundle it reads back as `NaN` |
-| `dofv` | `ofv_k − ofv_hat`, with any prior penalty on both sides: the ΔOFV the weight scores. `NaN` for a draw never scored |
-| `log_proposal_density` | `log q_k − log q̂`, the proposal's log density relative to its centre. `NaN` for a draw never scored |
-| `log_jacobian` | The weight's log-Jacobian term relative to the estimate: the logit-θ draw-scale term, plus the natural-scale term under `sir_scale = natural`. `0` when neither applies; `NaN` for a draw never scored |
+| `draws_packed` | The proposal draw on the **packed** scale, FIX-ed coordinates at their estimate. A rejected draw can hold `+∞` (a logit θ drawn past its limit maps there and is out of bounds) |
+| `dofv` | `ofv_k − ofv_hat`, with any prior penalty on both sides: the ΔOFV the weight scores. `NaN` for every draw not accepted |
+| `log_proposal_density` | `log q_k − log q̂`, the proposal's log density relative to its centre. Defined for every draw |
+| `log_jacobian` | The weight's log-Jacobian term relative to the estimate: the logit-θ draw-scale term, plus the natural-scale term under `sir_scale = natural`. `0` when neither applies. Defined for every draw inside the box with admissible values; `NaN` for an `out_of_bounds`, `inadmissible_values` or `cancelled` draw |
 | `log_weight` | The unnormalised log weight, `−dofv/2 + log_jacobian − log_proposal_density`. `−∞` for a draw that was not accepted |
 | `outcome` | `accepted`, `out_of_bounds` (with the first offending packed `index`), `inadmissible_values`, `non_finite_ofv`, `start_rejected` or `cancelled` |
 

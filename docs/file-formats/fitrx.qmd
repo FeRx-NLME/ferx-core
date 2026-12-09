@@ -387,9 +387,9 @@ given when it has neither ([#1806](https://github.com/FeRx-NLME/ferx-core/issues
 `sir.diagnostics` is the per-draw SIR record (`FitResult::sir_diagnostics`,
 [#3540](https://github.com/FeRx-NLME/ferx-core/issues/3540)), present when the
 fit ran with `sir_keep_diagnostics = true` (the default); its fields are described in
-[SIR](../estimation/sir.qmd#per-draw-diagnostics). A non-finite value is `null`. A
-`null` in `log_weight` reads back as `−∞`, the weight of a draw that was not accepted;
-everywhere else, a non-finite coordinate of a rejected draw included, as `NaN`.
+[SIR](../estimation/sir.qmd#per-draw-diagnostics). Every float in it round-trips exactly:
+`NaN` is `null` and `±∞` the strings `"inf"` / `"-inf"` (a rejected draw's `−∞`
+log-weight, a `+∞` coordinate of a logit θ drawn past its limit).
 The load refuses as corrupt a record whose per-draw lists differ in length from
 `draws_packed` or from `sir.settings.samples`, a draw whose length differs from
 `columns`, a `resampled_indices` whose length differs from `sir.settings.resamples`,

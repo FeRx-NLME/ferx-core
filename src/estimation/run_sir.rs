@@ -1107,7 +1107,7 @@ mod tests {
     ///   record `0..n_resamples`, or draws in another order); the θ intervals
     ///   recomputed from those draws under #1864 are `sir_ci_theta`.
     /// * an accepted draw has a finite log-weight equal to its recorded terms, and
-    ///   every other one `−∞` with `NaN` terms.
+    ///   every other one `−∞` with a `NaN` ΔOFV and a finite proposal density.
     /// * `run_sir` on the fit with default options reproduces the record (epic #1759).
     #[test]
     fn sir_keep_diagnostics_records_the_draws_the_intervals_came_from() {
@@ -1166,7 +1166,7 @@ mod tests {
                 assert!((d.log_weight[k] - terms).abs() < 1e-12, "draw {k}");
             } else {
                 assert_eq!(d.log_weight[k], f64::NEG_INFINITY, "draw {k}");
-                assert!(d.dofv[k].is_nan() && d.log_proposal_density[k].is_nan(), "draw {k}");
+                assert!(d.dofv[k].is_nan() && d.log_proposal_density[k].is_finite(), "draw {k}");
             }
         }
         assert!(n_accepted > opts.sir_resamples, "premise: {n_accepted} accepted");

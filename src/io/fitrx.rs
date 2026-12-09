@@ -5566,8 +5566,8 @@ mod tests {
             columns: vec![col("CL"), col("V")],
             draws_packed: vec![vec![0.1, 0.2], vec![f64::INFINITY, 0.3], vec![0.15, -0.1]],
             dofv: vec![1.5, nan, nan],
-            log_proposal_density: vec![-0.75, nan, nan],
-            log_jacobian: vec![0.0, nan, nan],
+            log_proposal_density: vec![-0.75, -3.5, -1.25],
+            log_jacobian: vec![0.0, nan, 0.5],
             log_weight: vec![0.0, f64::NEG_INFINITY, f64::NEG_INFINITY],
             outcome: vec![
                 SirDrawOutcome::Accepted,
@@ -5579,13 +5579,12 @@ mod tests {
         r
     }
 
-    /// #3540: the per-draw record survives the bundle, `NaN` terms as `NaN` and a
-    /// zero weight as `−∞` (not the `NaN` a bare `null` reads as), and the outcomes
-    /// travel as snake-case tokens. A rejected draw's `+∞` coordinate is written as
-    /// `null` and reads back as `NaN`. Mutations: drop the field from either side of
-    /// the wire (the record is lost); read `log_weight` with `serde_nan::vec` (the
-    /// `−∞` comes back `NaN`). (`load_fit` reads every `null` on an `f64` as `NaN`, so
-    /// `draws_packed`'s own adapter is pinned by the plain-serde load below.)
+    /// #3540: the per-draw record survives the bundle bit for bit: `NaN` terms as
+    /// `NaN`, a zero weight as `−∞` and a rejected draw's `+∞` coordinate as `+∞` (not
+    /// the `NaN` a bare `null` reads as), and the outcomes travel as snake-case
+    /// tokens. Mutations: drop the field from either side of the wire (the record is
+    /// lost); read any vector with `serde_nan::vec` / `vec_vec` (its infinity comes
+    /// back `NaN`).
     #[test]
     fn roundtrip_keeps_sir_diagnostics() {
         let dir = tempfile::tempdir().unwrap();
@@ -5597,21 +5596,25 @@ mod tests {
             serde_json::json!(["accepted", {"out_of_bounds": {"index": 0}}, "non_finite_ofv"])
         );
         assert_eq!(wire["sir"]["settings"]["keep_diagnostics"], serde_json::json!(true));
+        assert_eq!(
+            wire["sir"]["diagnostics"]["log_weight"],
+            serde_json::json!([0.0, "-inf", "-inf"])
+        );
+        assert_eq!(wire["sir"]["diagnostics"]["draws_packed"][1], serde_json::json!(["inf", 0.3]));
+        assert_eq!(wire["sir"]["diagnostics"]["dofv"], serde_json::json!([1.5, null, null]));
         let p = dummy_population(&["S1", "S2"], 3);
         save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
         let loaded = load_fit(&path).unwrap().fit;
         let (got, want) = (loaded.sir_diagnostics.unwrap(), r.sir_diagnostics.unwrap());
-        assert_eq!(got.log_weight, want.log_weight, "−∞ stays −∞");
-        assert!(got.dofv[1].is_nan() && got.log_jacobian[2].is_nan());
         let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got.log_weight), bits(&want.log_weight), "−∞ stays −∞");
         assert_eq!(bits(&got.dofv), bits(&want.dofv));
         assert_eq!(bits(&got.log_proposal_density), bits(&want.log_proposal_density));
         assert_eq!(bits(&got.log_jacobian), bits(&want.log_jacobian));
         assert_eq!(got.ofv_hat, want.ofv_hat);
         assert_eq!(got.columns, want.columns);
-        assert!(got.draws_packed[1][0].is_nan(), "{:?}", got.draws_packed[1]);
-        let finite = |d: &[Vec<f64>]| vec![d[0].clone(), vec![d[1][1]], d[2].clone()];
-        assert_eq!(finite(&got.draws_packed), finite(&want.draws_packed));
+        let rows = |d: &[Vec<f64>]| d.iter().map(|r| bits(r)).collect::<Vec<_>>();
+        assert_eq!(rows(&got.draws_packed), rows(&want.draws_packed), "+∞ stays +∞");
         assert_eq!(got.outcome, want.outcome);
         assert_eq!(got.resampled_indices, want.resampled_indices);
         assert_eq!(loaded.sir_settings, r.sir_settings);
@@ -5623,7 +5626,8 @@ mod tests {
     /// edit of an otherwise loadable bundle, read with plain `serde_json` (any
     /// reader of the record, not only `load_fit`). Mutations: delete any one check in
     /// `check_sir_diagnostics` (its case loads); drop `draws_packed`'s `serde_nan`
-    /// adapter (the `+∞` draw's `null` no longer loads).
+    /// adapter (the `+∞` draw's `"inf"` no longer loads). An unknown token is refused
+    /// too, not read as `NaN`.
     #[test]
     fn sir_diagnostics_absent_loads_and_misaligned_is_corrupt() {
         let r = sir_fit_with_diagnostics();
@@ -5671,6 +5675,11 @@ mod tests {
                 other => panic!("{want}: expected Corrupt, got {:?}", other.map(|_| ())),
             }
         }
+        let mut d = serde_json::to_value(r.sir_diagnostics.as_ref().unwrap()).unwrap();
+        d["log_weight"][1] = serde_json::json!("Inf");
+        let err = serde_json::from_value::<crate::estimation::sir_settings::SirDiagnostics>(d)
+            .expect_err("an unknown token must not load");
+        assert!(err.to_string().contains(r#"got "Inf""#), "{err}");
     }
 
     /// A SIR record with every field, and every enum, off its default — so a

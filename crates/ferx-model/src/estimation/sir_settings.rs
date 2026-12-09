@@ -108,6 +108,9 @@ pub enum SirDrawOutcome {
 /// ferx resamples **with replacement** (proportional to the weights), so a draw
 /// can appear in `resampled_indices` more than once; a without-replacement
 /// "sample exhaustion" diagnostic has no direct analogue.
+///
+/// On the wire every float round-trips exactly: `NaN` is `null`, `±∞` the strings
+/// `"inf"` / `"-inf"`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SirDiagnostics {
     /// The OFV at the estimates every `dofv` is relative to: the data OFV plus the
@@ -119,30 +122,30 @@ pub struct SirDiagnostics {
     /// back-transform it.
     pub columns: Vec<crate::estimation::parameterization::PackedColumn>,
     /// Each proposal draw on the packed scale (`pack_params` layout), FIX-ed
-    /// coordinates at their estimate. A rejected draw can hold a non-finite
-    /// coordinate (a logit θ drawn past its limit maps to `+∞`, and is then out of
-    /// bounds); it is written as `null` in JSON and reads back as `NaN`.
-    #[serde(with = "crate::io::serde_nan::vec_vec")]
+    /// coordinates at their estimate. A rejected draw can hold `+∞` (a logit θ
+    /// drawn past its limit maps there, and is then out of bounds).
+    #[serde(with = "crate::io::serde_nan::exact_vec_vec")]
     pub draws_packed: Vec<Vec<f64>>,
     /// `ofv_k − ofv_hat`, the prior penalty included on both sides: exactly the
-    /// ΔOFV the weight scores. `NaN` for a draw that was never scored.
-    #[serde(with = "crate::io::serde_nan::vec")]
+    /// ΔOFV the weight scores. `NaN` for every draw that was not `accepted`.
+    #[serde(with = "crate::io::serde_nan::exact_vec")]
     pub dofv: Vec<f64>,
     /// `log q_k − log q̂`: the proposal's log density at the draw relative to its
-    /// centre (on the proposal's own scale). `NaN` for a draw that was never scored.
-    #[serde(with = "crate::io::serde_nan::vec")]
+    /// centre (on the proposal's own scale). Defined for every draw.
+    #[serde(with = "crate::io::serde_nan::exact_vec")]
     pub log_proposal_density: Vec<f64>,
     /// The log-Jacobian term of the weight, relative to the estimate: the
     /// logit-θ draw-scale term, plus the natural-scale term under
-    /// `sir_scale = natural`. `0` when neither applies; `NaN` for a draw that was
-    /// never scored.
-    #[serde(with = "crate::io::serde_nan::vec")]
+    /// `sir_scale = natural`. `0` when neither applies. Defined for every draw inside
+    /// the box with admissible values; `NaN` for one that is not (outcome
+    /// `out_of_bounds` or `inadmissible_values`) and for a `cancelled` draw.
+    #[serde(with = "crate::io::serde_nan::exact_vec")]
     pub log_jacobian: Vec<f64>,
     /// The unnormalised log importance weight,
     /// `−dofv/2 + log_jacobian − log_proposal_density`; `−∞` for a draw that was
     /// not accepted. Normalising `exp(log_weight − max)` gives the weights the
     /// resampling and the ESS used.
-    #[serde(with = "crate::io::serde_nan::vec_neg_inf")]
+    #[serde(with = "crate::io::serde_nan::exact_vec")]
     pub log_weight: Vec<f64>,
     /// What became of each draw.
     pub outcome: Vec<SirDrawOutcome>,

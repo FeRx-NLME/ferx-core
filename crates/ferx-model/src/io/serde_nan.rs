@@ -13,8 +13,8 @@
 //! - `crate::io::serde_nan::vec_vec` for `Vec<Vec<f64>>`
 //! - `crate::io::serde_nan::opt`     for `Option<f64>`
 //! - `crate::io::serde_nan::opt_vec` for `Option<Vec<f64>>`
-//! - `crate::io::serde_nan::vec_neg_inf` for a `Vec<f64>` of log values whose
-//!   non-finite entries are `−∞` (SIR's log-weights)
+//! - `crate::io::serde_nan::exact_vec` / `exact_vec_vec` for vectors whose
+//!   infinities must survive: `±∞` as `"inf"` / `"-inf"`, `NaN` as `null`
 
 use serde::{Serialize, Serializer};
 
@@ -100,20 +100,70 @@ pub mod vec_vec {
     }
 }
 
-/// `Vec<f64>` field of log values whose only non-finite entry is `−∞` (a zero
-/// weight): each non-finite element -> `null`, `null` -> `−∞`, so such a vector
-/// round-trips exactly.
-pub mod vec_neg_inf {
-    use super::NanNullSlice;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+/// A single `f64` that round-trips exactly, infinities included: finite as
+/// itself, `NaN` as `null`, `±∞` as the strings `"inf"` / `"-inf"`. For records
+/// whose infinities mean something (SIR's `−∞` log-weight of a rejected draw, a
+/// `+∞` coordinate of a logit θ drawn past its limit), which `null` would fold
+/// into `NaN`.
+struct Exact(f64);
 
-    pub fn serialize<S: Serializer>(value: &Vec<f64>, ser: S) -> Result<S::Ok, S::Error> {
-        NanNullSlice(value.as_slice()).serialize(ser)
+impl Serialize for Exact {
+    fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            v if v.is_finite() => ser.serialize_f64(v),
+            v if v == f64::INFINITY => ser.serialize_str("inf"),
+            v if v == f64::NEG_INFINITY => ser.serialize_str("-inf"),
+            _ => ser.serialize_none(),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Exact {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Cell {
+            Num(f64),
+            Tok(String),
+        }
+        match Option::<Cell>::deserialize(de)? {
+            None => Ok(Exact(f64::NAN)),
+            Some(Cell::Num(v)) => Ok(Exact(v)),
+            Some(Cell::Tok(t)) if t == "inf" => Ok(Exact(f64::INFINITY)),
+            Some(Cell::Tok(t)) if t == "-inf" => Ok(Exact(f64::NEG_INFINITY)),
+            Some(Cell::Tok(t)) => Err(serde::de::Error::custom(format!(
+                "expected a number, null, \"inf\" or \"-inf\", got {t:?}"
+            ))),
+        }
+    }
+}
+
+/// `Vec<f64>` field that round-trips exactly, infinities included: finite as itself, `NaN` as `null`, `±∞` as `"inf"` / `"-inf"`.
+pub mod exact_vec {
+    use super::Exact;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &[f64], ser: S) -> Result<S::Ok, S::Error> {
+        ser.collect_seq(value.iter().map(|&v| Exact(v)))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<f64>, D::Error> {
-        let opts: Vec<Option<f64>> = Vec::deserialize(de)?;
-        Ok(opts.into_iter().map(|o| o.unwrap_or(f64::NEG_INFINITY)).collect())
+        Ok(Vec::<Exact>::deserialize(de)?.into_iter().map(|e| e.0).collect())
+    }
+}
+
+/// `Vec<Vec<f64>>` field that round-trips exactly, infinities included: finite as itself, `NaN` as `null`, `±∞` as `"inf"` / `"-inf"`.
+pub mod exact_vec_vec {
+    use super::Exact;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &[Vec<f64>], ser: S) -> Result<S::Ok, S::Error> {
+        ser.collect_seq(value.iter().map(|row| row.iter().map(|&v| Exact(v)).collect::<Vec<_>>()))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<Vec<f64>>, D::Error> {
+        let rows = Vec::<Vec<Exact>>::deserialize(de)?;
+        Ok(rows.into_iter().map(|r| r.into_iter().map(|e| e.0).collect()).collect())
     }
 }
 

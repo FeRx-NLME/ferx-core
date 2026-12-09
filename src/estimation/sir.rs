@@ -1217,41 +1217,42 @@ fn run_sir_in_box(
     let scored: Vec<(SampleOutcome, ScoredDraw)> =
         crate::par::map(samples.len().min(z_vectors.len()), |k| {
             let (x_k, z) = (&samples[k], &z_vectors[k]);
-            if crate::cancel::is_cancelled(&options.cancel) {
-                return (SampleOutcome::Cancelled, ScoredDraw::UNSCORED);
-            }
-            let params_k = match screen_draw(x_k, &bounds, params) {
-                Ok(p) => p,
-                Err(outcome) => return (outcome, ScoredDraw::UNSCORED),
-            };
-
-            let Some(ofv_k) = ofv_at(&params_k, x_k) else {
-                return (SampleOutcome::StartRejected, ScoredDraw::UNSCORED);
-            };
-            if !ofv_k.is_finite() {
-                return (SampleOutcome::NonFiniteOfv, ScoredDraw::UNSCORED);
-            }
-
-            let dofv = ofv_k - ofv_hat;
-
-            // Log Student-t proposal density at x_k.
+            // Log Student-t proposal density at x_k, defined for every draw.
             // z holds the scaled standardised residual L^{-1}(x_k - x_hat), so
             // the quadratic form is z^T z (already in the scaled space).
             let quad_form: f64 = z.iter().map(|zi| zi * zi).sum();
             let log_q_k = proposal_log_density(nu, d, log_det_proposal, quad_form);
+            let log_q = log_q_k - log_q_hat;
+            if crate::cancel::is_cancelled(&options.cancel) {
+                return (SampleOutcome::Cancelled, ScoredDraw::rejected(log_q, f64::NAN));
+            }
+
+            let params_k = match screen_draw(x_k, &bounds, params) {
+                Ok(p) => p,
+                Err(outcome) => return (outcome, ScoredDraw::rejected(log_q, f64::NAN)),
+            };
 
             // The proposal density is on the draw scale, the target on the
             // packed scale: `π_y(y) = π_x(x(y)) |dx/dy|`. Taken relative to the
             // centre, like `log_q_hat`; exactly 0 with no logit coordinate.
+            // Defined for every draw in the box.
             let mut log_jac = log_abs_jacobian(x_k, &logit_coords) - log_jac_hat;
             if natural {
                 log_jac += log_abs_jacobian_natural(x_k, params, &fixed_mask) - log_jac_nat_hat;
             }
 
+            let Some(ofv_k) = ofv_at(&params_k, x_k) else {
+                return (SampleOutcome::StartRejected, ScoredDraw::rejected(log_q, log_jac));
+            };
+            if !ofv_k.is_finite() {
+                return (SampleOutcome::NonFiniteOfv, ScoredDraw::rejected(log_q, log_jac));
+            }
+
+            let dofv = ofv_k - ofv_hat;
+
             // Importance weight: log w_k = -0.5 * dOFV_k + log|dx/dy| - log_q_k + log_q_hat
             let log_weight = -0.5 * dofv + log_jac - log_q_k + log_q_hat;
-            let draw = ScoredDraw { log_weight, dofv, log_q: log_q_k - log_q_hat, log_jac };
-            (SampleOutcome::Accepted, draw)
+            (SampleOutcome::Accepted, ScoredDraw { log_weight, dofv, log_q, log_jac })
         });
     let log_weights: Vec<f64> = scored.iter().map(|(_, s)| s.log_weight).collect();
     let outcomes: Vec<SampleOutcome> = scored.iter().map(|(o, _)| *o).collect();
@@ -1397,10 +1398,11 @@ struct ScoredDraw {
 }
 
 impl ScoredDraw {
-    /// A draw that earned no weight: never scored, so every term is `NaN` and the
-    /// log-weight `−∞`.
-    const UNSCORED: Self =
-        Self { log_weight: f64::NEG_INFINITY, dofv: f64::NAN, log_q: f64::NAN, log_jac: f64::NAN };
+    /// A draw that earned no weight: log-weight `−∞` and no ΔOFV, with whichever of
+    /// its proposal and Jacobian terms are defined (`NaN` otherwise).
+    fn rejected(log_q: f64, log_jac: f64) -> Self {
+        Self { log_weight: f64::NEG_INFINITY, dofv: f64::NAN, log_q, log_jac }
+    }
 }
 
 /// The **data** objective (−2 log L, no prior) SIR scores one draw with: the objective
@@ -1816,6 +1818,80 @@ mod tests {
         assert_eq!(e.block(), Some("parameters"));
         assert_eq!(e.to_string(), err);
     }
+    /// #3540: a draw the box rejects keeps its proposal density in the per-draw
+    /// record (the density is defined for every draw), with a `NaN` ΔOFV and
+    /// Jacobian and a `−∞` log-weight; an accepted draw has all four finite. A
+    /// tight box on `TVCL` and a wide proposal give both kinds. Mutation: return
+    /// the rejected terms before computing the proposal density (`log_q` is `NaN`).
+    #[test]
+    fn sir_record_keeps_the_proposal_density_of_a_rejected_draw() {
+        let model = crate::parser::model_parser::parse_model_string(
+            "
+[parameters]
+  theta TVCL(5.0, 4.0, 6.0)
+  theta TVV(50.0, FIX)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.15 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+",
+        )
+        .expect("parse");
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("d.csv");
+        std::fs::write(
+            &data,
+            "ID,TIME,AMT,EVID,CMT,DV,MDV\n\
+             1,0,100,1,1,.,1\n1,1,0,0,1,1.8,0\n1,4,0,0,1,1.3,0\n\
+             2,0,100,1,1,.,1\n2,1,0,0,1,2.1,0\n2,4,0,0,1,1.6,0\n",
+        )
+        .unwrap();
+        let pop = crate::io::datareader::read_nonmem_csv(&data, None, None).unwrap();
+        let params = model.default_params.clone();
+        let n_packed = crate::estimation::parameterization::packed_len(&params);
+        let mut cov = DMatrix::identity(n_packed, n_packed) * 0.01;
+        cov[(0, 0)] = 0.25; // ln TVCL: sd 0.5 against a box of ln(4..6)
+        cov[(1, 1)] = 0.0; // FIX
+        let etas = vec![DVector::zeros(1); pop.subjects.len()];
+        let opts = FitOptions {
+            sir_samples: 100,
+            sir_resamples: 50,
+            sir_seed: Some(3540),
+            verbose: false,
+            ..FitOptions::default()
+        };
+        assert!(opts.sir_keep_diagnostics, "premise: kept by default");
+        let r = run_sir_core(&model, &pop, &params, &etas, &cov, 0.0, &opts).expect("sir");
+        let d = r.diagnostics.expect("record");
+        let (mut n_out, mut n_in) = (0, 0);
+        for k in 0..opts.sir_samples {
+            assert!(d.log_proposal_density[k].is_finite(), "draw {k}");
+            match d.outcome[k] {
+                SirDrawOutcome::OutOfBounds { index } => {
+                    n_out += 1;
+                    assert_eq!(index, 0, "draw {k}: only TVCL can leave its box");
+                    assert!(d.dofv[k].is_nan() && d.log_jacobian[k].is_nan(), "draw {k}");
+                    assert_eq!(d.log_weight[k], f64::NEG_INFINITY, "draw {k}");
+                }
+                SirDrawOutcome::Accepted => {
+                    n_in += 1;
+                    assert!(d.dofv[k].is_finite() && d.log_weight[k].is_finite(), "draw {k}");
+                    assert_eq!(d.log_jacobian[k], 0.0, "draw {k}: packed target, no logit θ");
+                }
+                other => panic!("draw {k}: unexpected {other:?}"),
+            }
+        }
+        assert!(n_out > 0 && n_in > 0, "premise: both kinds ({n_out} out, {n_in} in)");
+    }
+
     /// #1864: every reported `ci_*` is what a consumer recomputes from
     /// `resamples_packed` with the rule documented on `SirResult::ci_theta`
     /// (and in `docs/estimation/sir.qmd`): unpack each row, read the natural
