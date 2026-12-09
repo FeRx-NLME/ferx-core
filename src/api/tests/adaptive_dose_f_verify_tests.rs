@@ -147,6 +147,32 @@ fn time_dependent_f_reads_the_decisions_time_on_both_arms() {
     }
 }
 
+/// A decision before the subject's first record reads its own `TIME` too (#3482). The
+/// first observation is at 6 and the decision at 2 has no record at or before it: F 1.02 on
+/// both arms. Before #3482 the non-IOV arm read the t=0 snapshot there (F 1.00).
+#[test]
+fn time_dependent_f_before_the_first_record_reads_the_decisions_time() {
+    let f = |time: f64| 1.0 + 0.01 * time;
+    let mut arms: Vec<u64> = Vec::new();
+    for kappa in [None, Some("0.09")] {
+        let model = parse_model_string(&f_model("1.0 + 0.01 * TIME", kappa)).expect("parse");
+        let pop = population(vec![subj("1", vec![6.0, 24.0], vec![])]);
+        let opts = AdaptiveSimulateOptions {
+            seed: Some(1),
+            decision_times: vec![2.0, 12.0],
+            ..Default::default()
+        };
+        let res = simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &opts)
+            .unwrap_or_else(|e| panic!("the run must pass every verifier, C2' included: {e}"));
+        let got = f_at(&res, "1", 2.0);
+        assert_eq!(got, f(2.0), "iov={}: the decision at 2 reads TIME 2", kappa.is_some());
+        arms.push(got.to_bits());
+    }
+    assert_eq!(arms[0], arms[1], "the non-IOV and IOV arms read one rule");
+    // The straddle: the t=0 snapshot (the non-IOV rule before #3482) gives another F.
+    assert_ne!(f(2.0), f(0.0));
+}
+
 /// The decision's `TIME` as written, not its engine time (#1969, #3482). An EVID=4 reset at
 /// engine 48 restarts `TIME` at 0, so the engine and written clocks part after it:
 ///
