@@ -316,6 +316,11 @@ fn derived_unknown_name(
         // that column (`AMT = amt`), not this rename's old header (#3454 review). The
         // reader matches a rename's header case-insensitively and keeps the column under
         // its new name only, so declaring the old header finds nothing.
+        //
+        // The case fold has at most one hit, and only picks hint text (#3511 row 5): the
+        // `[data]` parser refuses two sources that differ only in case ("targets X and Y
+        // both map to column …" in `parse_data_block`), pinned by
+        // `test_parse_data_block_duplicate_target_is_error`.
         (
             format!(
                 "{head}, which `[data]` renames to `{new}`: the column is read as `{new}` \
