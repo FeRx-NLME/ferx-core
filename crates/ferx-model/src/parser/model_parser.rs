@@ -1,5 +1,7 @@
 use crate::cold_sort::ColdSort;
-use crate::columns::{ambiguous_column_message, column_match, column_read_resolves, ColumnMatch};
+use crate::columns::{
+    ambiguous_column_message, case_twin, column_match, column_read_resolves, ColumnMatch,
+};
 use crate::parser::covariate_model::CovariateStatBindings;
 use crate::sens::num::NonRecRead;
 use crate::sim::adaptive::{
@@ -4357,6 +4359,28 @@ impl DataBindings {
     }
 }
 
+/// Refuse two θ, two η or two σ names that differ only in case (`theta TVCL`
+/// beside `theta tvcl`; #3533). A consumer matching a fit's names of one kind
+/// case-insensitively, such as the FREM warm start, would read the first twin's
+/// value for both. Names of different kinds are never matched against each other,
+/// so a pair across kinds (`theta prior`, `omega PRIOR`) is left alone.
+fn reject_parameter_case_twins(
+    theta: &[String], eta: &[String], sigma: &[String],
+) -> Result<(), String> {
+    for (kind, names) in [("theta", theta), ("omega", eta), ("sigma", sigma)] {
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        if let Some((i, j)) = case_twin(&names) {
+            return Err(format!(
+                "E_PARAMETERS_CASE_TWINS: [parameters] declares {kind} `{}` and {kind} `{}`, \
+                 whose names differ only in case. A name read case-insensitively (a FREM \
+                 warm start from a fit) would give both the first one's value. Rename one.",
+                names[i], names[j]
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// [`parse_full_model`] with every data-derived binding supplied.
 pub fn parse_full_model_with(
     content: &str, bindings: &ParseBindings,
@@ -4565,6 +4589,7 @@ pub fn parse_full_model_with(
             ));
         }
     }
+    reject_parameter_case_twins(&theta_names, &eta_names_bsv, &sigma_names)?;
     let n_theta;
     let n_eta = eta_names_bsv.len(); // BSV-only count
     let n_kappa = kappa_info.names_ordered.len();
@@ -36329,3 +36354,7 @@ mod tests;
 #[cfg(test)]
 #[path = "model_parser_param_consumer_tests.rs"]
 mod param_consumer_tests;
+
+#[cfg(test)]
+#[path = "model_parser_case_twins_tests.rs"]
+mod case_twins_tests;

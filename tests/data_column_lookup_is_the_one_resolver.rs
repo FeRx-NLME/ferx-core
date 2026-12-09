@@ -55,9 +55,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "src/frem/mod.rs",
         3,
-        "theta names of a prior fit (`FremFitInit::theta`, a `Vec`): deterministic, but the \
-         first of two names that differ only in case wins, and the parser does not refuse \
-         such a pair. Not a data column; on the follow-up epic of #3493",
+        "θ names of a fit: the parser and `prepare_frem` / `generate_frem_model` refuse \
+         case twins, so at most one hit (#3533)",
     ),
     (
         "crates/ferx-model/src/parser/model_parser.rs",
