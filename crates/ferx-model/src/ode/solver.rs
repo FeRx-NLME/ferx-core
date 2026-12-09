@@ -1207,6 +1207,7 @@ pub fn locate_switch<T: PkNum>(
     let mut at_hi = true;
     for _ in 0..=g_old.len() {
         let (mut lo, mut flo, mut fhi, mut side) = (0.0_f64, g_old[k], g_hi[k], 0i8);
+        let mut nudged = false;
         for _ in 0..SWITCH_LOCATE_MAX {
             if (hi - lo) * h <= tol {
                 break;
@@ -1214,6 +1215,12 @@ pub fn locate_switch<T: PkNum>(
             let mut th = lo + (hi - lo) * (flo / (flo - fhi));
             if !(th > lo && th < hi) {
                 th = 0.5 * (lo + hi);
+                // An end on the switch itself (`g = 0`, often the first secant on a clock) pins
+                // the secant there, and bisection then takes ~44 attempts: try once just past it.
+                if !nudged && (flo == 0.0 || fhi == 0.0) {
+                    let d = 0.5 * tol / h;
+                    (th, nudged) = (if flo == 0.0 { lo + d } else { hi - d }, true);
+                }
             }
             if !(th > lo && th < hi) {
                 break;
@@ -3788,6 +3795,33 @@ pub fn jets_finite_g<T: PkNum>(points: &[SolPointG<T>]) -> bool {
 #[cfg(test)]
 mod step_guard_tests {
     use super::*;
+
+    /// A secant that lands on the switch (`g = 0` exactly, as it does on `TIME > 7`) closes the
+    /// bracket with one more attempt. Mutation: no nudge -> 309 right-hand sides, by bisection.
+    #[test]
+    fn a_secant_on_the_switch_closes_the_bracket() {
+        let calls = std::cell::Cell::new(0usize);
+        let rhs = |u: &[f64], _p: &[f64], t: f64, du: &mut [f64]| {
+            calls.set(calls.get() + 1);
+            let g = t - 7.0;
+            du[0] = if g + u.get(1).copied().unwrap_or(0.0) > 0.0 { -0.2 * u[0] } else { 0.0 };
+            if let Some(d) = du.get_mut(1) {
+                *d = g;
+            }
+        };
+        let opts = OdeSolverOptions::default();
+        let mut sw =
+            Switches { k: 1, n: 1, hook: None, rhs: &rhs, params: &[], ue: vec![], du: vec![] };
+        let mut stepper = make_stepper::<f64>(1, OdeMethod::Rk45);
+        let (u, t, h) = ([100.0], 6.5, 1.0);
+        let (theta, _, g, _) =
+            locate_switch(&mut *stepper, &mut sw, (&u, t, h), &[-0.5], vec![0.5], 0, &opts);
+        assert!(
+            g[0] > 0.0 && theta * h - 0.5 <= SWITCH_LOCATE_ULPS * f64::EPSILON * (t + h),
+            "{theta} {g:?}"
+        );
+        assert!(calls.get() <= 3 * 8, "{} right-hand sides", calls.get());
+    }
 
     /// `nonfinite_states` skips the monitored index, and with labels names the rest by label;
     /// all-finite but the skipped state is `None`, which is what keeps the guard's
