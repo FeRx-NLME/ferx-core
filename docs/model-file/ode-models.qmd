@@ -68,7 +68,8 @@ Expressions can reference:
   known, so every step ends there instead (#3523), and the step after it starts on
   the new arm. A step straddling it was off by far more than the tolerance. The
   stop works on `TIME` or `T` compared directly with a number, up to 8 distinct
-  times per model; through an intermediate (`TT = TIME - 2`) it is stepped across.
+  times per model; through an intermediate (`TT = TIME - 2`) it is stepped across,
+  as it is by the time-to-event threshold search.
   Nothing is located for a state that no parameter reaches against a literal, a
   comparison by `==` or `!=`, `min`, `max`, `clamp`
   with literal bounds, or an inline `if` whose arms meet at its switch, such as

@@ -2257,7 +2257,7 @@ pub fn integrate_dense_g<T: PkNum>(
     method: OdeMethod, rhs: &RhsG<'_, T>, u0: &[T], t_span: (f64, f64), params: &[T],
     saveat: &[f64], interp_at: &[f64], opts: &OdeSolverOptions,
     mut stats: Option<&mut OdeSolverStats>, auto_state: &mut OdeAutoSwitchState, resume: bool,
-    end: Option<&mut Vec<T>>,
+    end: Option<&mut (f64, Vec<T>)>,
 ) -> (Vec<SolPointG<T>>, Vec<SolPointG<T>>) {
     let n = u0.len();
     let (t0, tf) = t_span;
@@ -2286,7 +2286,7 @@ pub fn integrate_dense_g<T: PkNum>(
                 .collect()
         };
         if let Some(e) = end {
-            *e = u0.to_vec();
+            *e = (tf, u0.to_vec());
         }
         return (at(saveat, false), at(interp_at, true));
     }
@@ -2700,7 +2700,7 @@ pub fn integrate_dense_g<T: PkNum>(
         interp_idx += 1;
     }
     if let Some(e) = end {
-        *e = u;
+        *e = (t, u);
     }
 
     (results, interp_results)
@@ -2710,7 +2710,8 @@ pub fn integrate_dense_g<T: PkNum>(
 /// whose new arm starts on a `saveat` time or at `tf`, where a step already ends and the next
 /// starts on it.
 fn next_clock_stop(opts: &OdeSolverOptions, t: f64, tf: f64, saveat: &[f64]) -> Option<f64> {
-    let ends = |s: f64| s.next_up() >= tf || saveat.contains(&s.next_up());
+    let on = |x: f64| saveat.binary_search_by(|v| v.total_cmp(&x)).is_ok();
+    let ends = |s: f64| s.next_up() >= tf || on(s.next_up());
     opts.clock_stops.iter().copied().find(|&s| s > t && !ends(s))
 }
 
@@ -2738,7 +2739,7 @@ fn by_clock_stops<T: PkNum>(
         let k = saveat.partition_point(|&x| x <= s);
         let j = interp_at.partition_point(|&x| x <= s);
         let (sv, ip) = (&saveat[hard.len()..k], &interp_at[soft.len()..j]);
-        let (resume, mut next) = (t > t0.next_up(), Vec::new());
+        let (resume, mut next) = (t > t0.next_up(), (tf, Vec::new()));
         let st = stats.as_deref_mut();
         let (a, b) = integrate_dense_g(
             method,
@@ -2756,10 +2757,32 @@ fn by_clock_stops<T: PkNum>(
         );
         hard.extend(a);
         soft.extend(b);
+        let (t_end, u_end) = next;
+        if t_end < s - 1e-15 {
+            // The piece stopped short (its step budget, a failed step): pad the rest of the span
+            // as the driver pads its own, with `NaN` when the state diverged (#1539).
+            let bad = u_end.iter().any(|v| !v.plain().is_finite());
+            let nan = T::from_f64(f64::NAN);
+            let pad: Vec<T> = if bad { u_end.iter().map(|&v| v * nan).collect() } else { u_end };
+            let hook = lane_hook::<T>();
+            for (times, soft_, out) in
+                [(&saveat[k..], false, &mut hard), (&interp_at[j..], true, &mut soft)]
+            {
+                for &t in times {
+                    if let Some(h) = &hook {
+                        h.tail(soft_, bad);
+                    }
+                    out.push(SolPointG { t, u: pad.clone() });
+                }
+            }
+            return (hard, soft);
+        }
         if s >= tf {
             return (hard, soft);
         }
-        (t, u) = (s.next_up(), next);
+        // One ulp past the stop, or two when that is a stop too (`TIME < 7` beside `TIME > 7`).
+        let t1 = s.next_up();
+        (t, u) = (if opts.clock_stops.contains(&t1) { t1.next_up() } else { t1 }, u_end);
     }
 }
 

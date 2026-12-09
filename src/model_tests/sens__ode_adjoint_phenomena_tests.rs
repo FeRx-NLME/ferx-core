@@ -957,6 +957,25 @@ fn time_in_individual_parameters_matches_reconverged_fd() {
     assert!(grad < 3e-6, "TIME gradient: {grad:.2e}");
 }
 
+/// #3523: `TIME > 7` against a literal puts a clock stop inside the record span from 6 to 12.
+/// The span is integrated as two pieces, the second resuming the recording's lane hook one ulp
+/// past the stop: the plan still serves the subject, and `∂f/∂η` and the FOCEI gradient match.
+#[test]
+fn a_clock_stop_inside_a_span_keeps_the_exact_derivatives() {
+    let src = "[parameters]\n  theta TVK(0.2, 0.001, 5)\n  theta TVV(10, 0.1, 100)\n  \
+        omega ETA_K ~ 0.09\n  omega ETA_V ~ 0.09\n  sigma PROP ~ 0.1\n[individual_parameters]\n  \
+        K = TVK * exp(ETA_K)\n  V = TVV * exp(ETA_V)\n[structural_model]\n  \
+        ode(states=[central])\n[odes]\n  d/dt(central) = if (T > 7) -K * central else 0\n\
+        [scaling]\n  y[CMT=1] = central / V\n[error_model]\n  DV ~ proportional(PROP)\n";
+    let m = tight(parse_model_string(src).unwrap());
+    assert!(m.ode_spec.as_ref().unwrap().solver_opts.clock_stops[0] == 7.0);
+    let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let s = subject(&m, dose, &[1.0, 2.0, 4.0, 6.0, 12.0, 24.0], &[0.1, -0.05]);
+    let (jac, grad) = measure(&m, &s, &[0, 1], "clock stop");
+    // Measured 3.9e-11 and 1.3e-9 (Linux); ~10×.
+    assert!(jac < 4e-10 && grad < 1.3e-8, "∂f/∂η {jac:.2e}, gradient {grad:.2e}");
+}
+
 // ---- CMT=0 doses ---------------------------------------------------------------------
 
 const ONE_CPT_ORAL_ODE: &str = crate::test_models::ODE_6;

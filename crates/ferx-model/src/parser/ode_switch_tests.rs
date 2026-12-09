@@ -331,11 +331,12 @@ fn a_clock_switch_against_a_literal_is_accurate() {
     let pred = |m: &CompiledModel| {
         crate::pk::compute_predictions_with_tv(m, &s, &m.default_params.theta, &[0.0])
     };
-    for (c, rhs) in [(7.0, ">"), (6.0, ">"), (0.0, ">"), (7.0, "<")] {
-        let rhs = if rhs == "<" {
-            format!("if (TIME < {c:.1}) 0.0 else -KE * a")
-        } else {
-            format!("if (TIME > {c:.1}) -KE * a else 0.0")
+    for (c, rhs) in [(7.0, ">"), (6.0, ">"), (0.0, ">"), (7.0, "<"), (7.0, "both")] {
+        let rhs = match rhs {
+            ">" => format!("if (TIME > {c:.1}) -KE * a else 0.0"),
+            "<" => format!("if (TIME < {c:.1}) 0.0 else -KE * a"),
+            // Stops one ulp apart, `7⁻` and `7`: the restart skips both.
+            _ => format!("if (TIME < {c:.1}) 0.0 else if (TIME > {c:.1}) -KE * a else 0.0"),
         };
         for (t, p) in times.iter().zip(&pred(&model("", "", &rhs))) {
             let exact = 100.0 * (-0.2 * (t - c).max(0.0)).exp();
@@ -346,6 +347,28 @@ fn a_clock_switch_against_a_literal_is_accurate() {
     let with = pred(&m);
     m.ode_spec.as_mut().expect("ode").solver_opts.clock_stops[0] = f64::INFINITY;
     assert_eq!(with, pred(&m));
+}
+
+/// #3523: a piece that stops short of its stop (here its step budget) pads the rest of the
+/// span with its last state, as the driver does, instead of the next piece integrating on from
+/// it past the stop. Mutation: no pad -> the values after 7 decay from 100.
+#[test]
+fn a_piece_that_stops_short_pads_the_rest() {
+    let mut m = model("", "", "if (TIME > 7.0) -KE * a else 0.0");
+    m.ode_spec.as_mut().expect("ode").solver_opts.max_steps = 2;
+    let times = [6.0, 8.0];
+    let s = crate::types::Subject {
+        id: "1".to_string(),
+        doses: vec![crate::types::DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        obs_times: times.to_vec(),
+        observations: vec![1.0; times.len()],
+        obs_cmts: vec![1; times.len()],
+        cens: vec![0; times.len()],
+        occasions: vec![1; times.len()],
+        ..Default::default()
+    };
+    let p = crate::pk::compute_predictions_with_tv(&m, &s, &m.default_params.theta, &[0.0]);
+    assert!(p.iter().all(|&v| v == p[0]), "{p:?}");
 }
 
 /// How many moving switches the model's integration locates.
