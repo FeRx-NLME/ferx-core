@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use ferx_core::cancel::is_cancelled;
+use ferx_core::columns::{ambiguous_column_message, column_match, ColumnMatch};
 use ferx_core::types::CovarianceFallback;
 use ferx_core::{
     fit, CancelFlag, CompiledModel, FitOptions, FitResult, ModelParameters, OmegaMatrix,
@@ -681,18 +682,16 @@ pub fn strata_from_csv(
         .map_err(|e| format!("--stratify-on: cannot read the header row of `{data_path}`: {e}"))?
         .clone();
 
-    let find = |name: &str| headers.iter().position(|h| h.trim().eq_ignore_ascii_case(name));
-    let id_col = id_header
-        .as_deref()
-        .and_then(find)
-        .or_else(|| find("ID"))
+    let trimmed: Vec<&str> = headers.iter().map(str::trim).collect();
+    let id_col = id_column(&trimmed, id_header.as_deref())?
         .ok_or_else(|| format!("--stratify-on: no ID column found in `{data_path}`"))?;
-    let strat_col = find(stratify_on).ok_or_else(|| {
-        format!(
-            "--stratify-on: column `{stratify_on}` is not in `{data_path}`. Columns present: {:?}",
-            headers.iter().collect::<Vec<_>>()
-        )
-    })?;
+    let strat_col = header_match(&trimmed, stratify_on, &format!("--stratify-on `{stratify_on}`"))?
+        .ok_or_else(|| {
+            format!(
+                "--stratify-on: column `{stratify_on}` is not in `{data_path}`. Columns present: {:?}",
+                headers.iter().collect::<Vec<_>>()
+            )
+        })?;
 
     let mut by_id: HashMap<String, String> = HashMap::new();
     for record in reader.records() {
@@ -730,6 +729,47 @@ pub fn strata_from_csv(
         labels.push(label.clone());
     }
     Ok(Strata::from_labels(&labels, stratify_on))
+}
+
+/// The header a user-written name reads, by `column_match` (#3532): the header
+/// spelt as written, else the one it is the all-upper or all-lower spelling of.
+/// `Ok(None)` when none matches; `Err` when several do and none is spelt as written.
+fn header_match(headers: &[&str], name: &str, what: &str) -> Result<Option<usize>, String> {
+    match column_match(headers.iter().copied().zip(0..), name) {
+        ColumnMatch::One(i) => Ok(Some(i)),
+        ColumnMatch::None => Ok(None),
+        ColumnMatch::Ambiguous(names) => Err(format!(
+            "E_BOOTSTRAP_AMBIGUOUS_COLUMN: {}",
+            ambiguous_column_message(what, "columns", &names)
+        )),
+    }
+}
+
+/// The subject-id column of the header row (#3532). A `[data]`-mapped header
+/// (`ID = Subj`) is user-written and resolves through `header_match`. The
+/// canonical `ID` reads a header of any casing but refuses case twins (`ID,id`),
+/// as the data reader does for record columns, so the bootstrap and the reader
+/// cannot read different columns for one role.
+// TODO(#3529): call the reader's shared record-column twin check once it lands.
+fn id_column(headers: &[&str], mapped: Option<&str>) -> Result<Option<usize>, String> {
+    if let Some(mapped) = mapped {
+        let what = format!("--stratify-on: the `[data]` ID column `{mapped}`");
+        if let Some(i) = header_match(headers, mapped, &what)? {
+            return Ok(Some(i));
+        }
+    }
+    let ids: Vec<usize> =
+        (0..headers.len()).filter(|&i| headers[i].eq_ignore_ascii_case("ID")).collect();
+    match ids[..] {
+        [] => Ok(None),
+        [i] => Ok(Some(i)),
+        _ => Err(format!(
+            "E_DATA_AMBIGUOUS_RECORD_COLUMN: --stratify-on: the headers {} are case twins of \
+             the record column `ID`, so it cannot be told which one holds the subject id. \
+             Rename all but one",
+            ids.iter().map(|&i| format!("`{}`", headers[i])).collect::<Vec<_>>().join(", ")
+        )),
+    }
 }
 
 // ── the run ─────────────────────────────────────────────────────────────────
