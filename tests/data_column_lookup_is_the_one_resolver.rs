@@ -21,7 +21,8 @@
 //! A second ratchet (#3528, sub-issue G of #3511), with the same mechanics, covers
 //! the other shape that reads the wrong twin: a case-folded `position` / `find` / `any`
 //! over a **header list** — receiver `headers`, `input_columns` or `covariate_names`,
-//! closure `|h| h.eq_ignore_ascii_case(…)` or `|h| h.trim().eq_ignore_ascii_case(…)`.
+//! closure `|h| h.eq_ignore_ascii_case(…)` or `|h| h.trim().eq_ignore_ascii_case(…)`,
+//! and the same with the operands reversed (`|h| name.eq_ignore_ascii_case(h)`).
 //! Over headers `Bw,bW` such a search reads whichever comes first in the file. Its
 //! sites are in [`ALLOWED_HEADER_FOLDS`], each with the sub-issue that removes it or
 //! why it stays.
@@ -158,31 +159,36 @@ fn pair_folds(src: &str) -> Vec<(usize, String)> {
         r"\|\s*&?\(\s*&?([A-Za-z_][A-Za-z0-9_]*)\s*,[^)|]*\)\s*\|\s*\{?\s*\*?([A-Za-z_][A-Za-z0-9_]*)\s*\.eq_ignore_ascii_case\(",
     )
     .expect("valid regex");
-    folds_of(&re, src)
+    // The closure folds its own first element, not the second (`|(k, v)| v.…`).
+    folds_of(&re, src, |c| c[1] == c[2])
 }
 
 /// Every case-folded `position` / `find` / `any` over a header list (`headers`,
 /// `input_columns`, `covariate_names`), `.trim()` allowed, as `(line number, line)` of
-/// the receiver. Scans the whole text, so a rustfmt-split chain is still found.
+/// the receiver. Scans the whole text, so a rustfmt-split chain is still found. Either
+/// operand may be the header: `|h| name.eq_ignore_ascii_case(h)` takes the first twin
+/// just as `|h| h.eq_ignore_ascii_case(name)` does, so the closure's argument is not
+/// required to be the receiver of the fold.
 fn header_list_folds(src: &str) -> Vec<(usize, String)> {
     let re = regex::Regex::new(
-        r"\b(?:headers|input_columns|covariate_names)\s*\.\s*iter\(\)\s*\.\s*(?:position|find|any)\(\s*\|\s*&?([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*\{?\s*\*?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\.\s*trim\(\)\s*)?\.\s*eq_ignore_ascii_case\(",
+        r"\b(?:headers|input_columns|covariate_names)\s*\.\s*iter\(\)\s*\.\s*(?:position|find|any)\(\s*\|\s*&?[A-Za-z_][A-Za-z0-9_]*\s*\|\s*\{?\s*\*?[A-Za-z_][A-Za-z0-9_]*\s*(?:\.\s*trim\(\)\s*)?\.\s*eq_ignore_ascii_case\(",
     )
     .expect("valid regex");
-    folds_of(&re, src)
+    folds_of(&re, src, |_| true)
 }
 
-/// The matches of `re` whose two captures are the same name (the closure folds its own
-/// argument), as `(line number of the match start, trimmed line)`. Whole-line `//`
-/// comments are blanked first.
-fn folds_of(re: &regex::Regex, src: &str) -> Vec<(usize, String)> {
+/// The matches of `re` that `keep` accepts, as `(line number of the match start,
+/// trimmed line)`. Whole-line `//` comments are blanked first.
+fn folds_of(
+    re: &regex::Regex, src: &str, keep: impl Fn(&regex::Captures) -> bool,
+) -> Vec<(usize, String)> {
     let code: String = src
         .split_inclusive('\n')
         .map(|line| if line.trim_start().starts_with("//") { "\n" } else { line })
         .collect();
     let lines: Vec<&str> = code.lines().collect();
     re.captures_iter(&code)
-        .filter(|c| c[1] == c[2])
+        .filter(|c| keep(c))
         .map(|c| {
             let at = c.get(0).expect("whole match").start();
             let n = code[..at].matches('\n').count();
@@ -211,25 +217,27 @@ fn the_classifier_sees_pair_folds_and_skips_the_rest() {
 
 #[test]
 fn the_classifier_sees_header_list_folds() {
-    // Lines 1–6: each receiver, without and with `.trim()`. 7 (`keys()`), 8 (a role-name
-    // fold over a pair), 9 (an unrelated receiver `names`) and 10 (a comment) are out of
-    // shape; 13 is in a test module; 17: a rustfmt-split chain (the shape of `fit.rs`'s
-    // `ID` lookup), reported at its receiver.
+    // Lines 1–6: each receiver, without and with `.trim()`; 7: the operands reversed.
+    // Each negative is rejected by the one part of the shape it names, on an in-list
+    // receiver: 8 by `keys()` (not `iter()`), 9 by its pair closure (a role-name fold),
+    // 10 by its receiver `names`. 11 is a comment; 14 is in a test module; 18: a
+    // rustfmt-split chain (the shape of `fit.rs`'s `ID` lookup), reported at its receiver.
     let src = "fn a(c: &str) { headers.iter().position(|h| h.eq_ignore_ascii_case(c)); }\n\
                fn b(c: &str) { headers.iter().position(|h| h.trim().eq_ignore_ascii_case(c)); }\n\
                fn c(p: &P, c: &str) { p.input_columns.iter().find(|h| h.eq_ignore_ascii_case(c)); }\n\
                fn d(p: &P, c: &str) { p.input_columns.iter().find(|h| h.trim().eq_ignore_ascii_case(c)); }\n\
                fn e(p: &P, c: &str) { p.covariate_names.iter().any(|n| n.eq_ignore_ascii_case(c)); }\n\
                fn f(p: &P, c: &str) { p.covariate_names.iter().any(|n| n.trim().eq_ignore_ascii_case(c)); }\n\
-               fn g(m: &M, c: &str) { m.keys().find(|k| k.eq_ignore_ascii_case(c)); }\n\
-               fn h(m: &[(String, String)]) { m.iter().find(|(role, _)| role.eq_ignore_ascii_case(\"id\")); }\n\
+               fn k(c: &str) { headers.iter().position(|h| c.eq_ignore_ascii_case(h)); }\n\
+               fn g(c: &str) { headers.keys().find(|k| k.eq_ignore_ascii_case(c)); }\n\
+               fn h(p: &P) { p.input_columns.iter().find(|(role, _)| role.eq_ignore_ascii_case(\"id\")); }\n\
                fn j(names: &[String], c: &str) { names.iter().position(|n| n.eq_ignore_ascii_case(c)); }\n\
                // headers.iter().position(|h| h.eq_ignore_ascii_case(c))\n\
                #[cfg(test)]\nmod tests {\n  fn t(c: &str) { headers.iter().position(|h| h.eq_ignore_ascii_case(c)); }\n}\n\
                fn i(p: &P) {\n    p\n        .input_columns\n        .iter()\n        .find(|c| c.eq_ignore_ascii_case(\"ID\"));\n}\n";
     let lines: Vec<usize> =
         header_list_folds(&production_part(src)).into_iter().map(|(n, _)| n).collect();
-    assert_eq!(lines, vec![1, 2, 3, 4, 5, 6, 17], "header-list folds on lines 1–6 and 17 only");
+    assert_eq!(lines, vec![1, 2, 3, 4, 5, 6, 7, 18], "header-list folds on lines 1–7 and 18 only");
 }
 
 #[test]
