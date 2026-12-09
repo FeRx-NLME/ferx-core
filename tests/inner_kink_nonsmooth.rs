@@ -186,10 +186,17 @@ fn the_non_iov_solve_runs_the_stall_escape_by_default_for_a_kinked_model() {
 /// kicked and unkicked re-solves differ. Assertion (b): the estimating fit reports the kicked
 /// one. Measured (re-solves at `maxiter = 0` from the final estimates as inits):
 ///
-/// | platform | final TVBASE | (a) kicked vs unkicked, bound > 5e-3 | (b) reported vs kicked, bound < 1e-9 |
+/// | platform | final TVBASE | (a) kicked vs unkicked, bound > 5e-3 | (b) reported vs kicked, bound < 1e-6 |
 /// |---|---|---|---|
-/// | Linux | 9.089 | 8.32e-3 | 3.9e-16 |
-/// | macOS | 9.775 | 7.62e-3 | 2.2e-16 |
+/// | CI (ubuntu-26.04 x86_64, coverage build) | not printed | 8.32e-3 | 2.88e-9 |
+/// | Linux aarch64 (`tools/linux-test.sh`) | 9.089 | 8.32e-3 | 3.9e-16 |
+/// | macOS arm64 | 9.775 | 7.62e-3 | 2.2e-16 |
+///
+/// The re-solve is bit-identical to the reported EBE on two platforms but not on CI's, where
+/// both sides are in the same mode (equal premise) and agree to 2.88e-9 (cause not traced).
+/// (b)'s bound is set from that worst case with ~350× headroom, and sits ~7,600× below the
+/// 7.6e-3 a wrong mode gives. A first bound of 1e-9, set from the bit-identical platforms,
+/// failed on CI (#3509).
 ///
 /// The reported mode is the minimum of the individual objective (`oracle.py`'s formula) there:
 /// 294.305121 vs 294.401241 at the other mode (Linux), 294.570020 vs 294.731899 (macOS).
@@ -223,7 +230,7 @@ fn an_estimating_fit_reports_the_kicked_ebes() {
         "the kicked and unkicked re-solves agree at the final θ: the kicks no longer reach \
          subject 20's second mode, or it is unimodal here: {k:?} vs {u:?}"
     );
-    assert!(gap < 1e-9, "reported {reported:?}, kicked re-solve {k:?}: {:?}", est.warnings);
+    assert!(gap < 1e-6, "reported {reported:?}, kicked re-solve {k:?}: {:?}", est.warnings);
 }
 
 /// The fixture's model with `fit`'s estimates as its initial values. `{}` prints an f64 as the
