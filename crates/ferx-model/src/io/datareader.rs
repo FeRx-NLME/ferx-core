@@ -918,14 +918,19 @@ fn read_nonmem_csv_impl(
             // Reject clobbering the IOV occasion column: renaming it would make
             // the later `iov_column` lookup fail with a misleading "not found".
             // Compared by the header each name resolves to (#3529), not by name.
+            // An `iov_column` two headers match by case alone counts both as it:
+            // renaming one would leave the other to read as the occasion column.
             if let Some(iov) = iov_column {
-                if let ColumnMatch::One(iov_idx) = header_match(&headers, iov) {
-                    if iov_idx == idx {
-                        return Err(format!(
-                            "[data]: mapped column `{actual}` (renamed to `{target}`) is also \
-                             the iov_column `{iov}`"
-                        ));
-                    }
+                let clobbers = match header_match(&headers, iov) {
+                    ColumnMatch::One(iov_idx) => iov_idx == idx,
+                    ColumnMatch::Ambiguous(names) => names.contains(&headers[idx].as_str()),
+                    ColumnMatch::None => false,
+                };
+                if clobbers {
+                    return Err(format!(
+                        "[data]: mapped column `{actual}` (renamed to `{target}`) is also the \
+                         iov_column `{iov}`"
+                    ));
                 }
             }
             planned.push((idx, target.clone()));

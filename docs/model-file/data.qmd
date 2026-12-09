@@ -110,8 +110,7 @@ column in different cases (`TIME` and `time`) are refused with
 `E_DATA_AMBIGUOUS_RECORD_COLUMN`, even when one of them is upper case: no
 spelling is preferred, so reading either would let the header order choose the
 time axis. Rename or drop all but one. The check runs on the headers *after* the
-`[data]` renames above, so two renames that produce `TIME` and `time` are
-refused too. It is a read error: `ferx check --data` reports it as `E_DATA`
+`[data]` renames above. It is a read error: `ferx check --data` reports it as `E_DATA`
 with this text ([#3529](https://github.com/FeRx-NLME/ferx-core/issues/3529)).
 
 `iov_column` is a name you write, so it reads like any other column name: the

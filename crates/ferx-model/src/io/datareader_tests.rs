@@ -5935,3 +5935,23 @@ fn remapping_the_iov_column_is_refused_by_resolved_header() {
     let pop = read_twins(csv, Some("OCC"), &[("L2", "GRP")]).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(pop.subjects[0].occasions, vec![2]);
 }
+
+#[test]
+fn renaming_the_twin_iov_column_does_not_read_is_allowed() {
+    // By index, not by name (#3529): `iov_column = occ` reads `occ` as written,
+    // so renaming its twin `OCC` to `L2` clobbers nothing. The old name check
+    // (`"OCC".eq_ignore_ascii_case("occ")`) refused it.
+    let csv = "ID,TIME,DV,EVID,AMT,OCC,occ\n1,0,.,1,100,5,1\n1,1,5.0,0,.,6,2\n";
+    let pop = read_twins(csv, Some("occ"), &[("L2", "OCC")]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pop.subjects[0].occasions, vec![2], "occasions read `occ`, not `OCC`");
+}
+
+#[test]
+fn renaming_one_of_two_iov_column_candidates_is_refused() {
+    // `iov_column = OCC` matches `Occ` and `oCC` by case alone before the remap;
+    // renaming one of them would leave the other to read as the occasion
+    // column, chosen by the rename, so it is refused as a clobber.
+    let csv = "ID,TIME,DV,EVID,AMT,Occ,oCC\n1,0,.,1,100,5,1\n1,1,5.0,0,.,6,2\n";
+    let err = read_twins(csv, Some("OCC"), &[("L2", "oCC")]).unwrap_err();
+    assert!(err.contains("is also the iov_column `OCC`"), "{err}");
+}
