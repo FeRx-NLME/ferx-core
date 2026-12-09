@@ -746,17 +746,22 @@ fn header_match(headers: &[&str], name: &str, what: &str) -> Result<Option<usize
 }
 
 /// The subject-id column of the header row (#3532). A `[data]`-mapped header
-/// (`ID = Subj`) is user-written and resolves through `header_match`. The
-/// canonical `ID` reads a header of any casing but refuses case twins (`ID,id`),
-/// as the data reader does for record columns, so the bootstrap and the reader
-/// cannot read different columns for one role.
+/// (`ID = Subj`) is user-written and resolves through `header_match`; absent, it
+/// is an error, as in the data reader, never a fall-back to `ID`. The canonical
+/// `ID` reads a header of any casing but refuses case twins (`ID,id`). Once the
+/// reader applies the same rule (#3529 for `ID` twins, #3530 for the mapped
+/// header), the bootstrap and the reader cannot read different columns for one role.
 // TODO(#3529): call the reader's shared record-column twin check once it lands.
 fn id_column(headers: &[&str], mapped: Option<&str>) -> Result<Option<usize>, String> {
     if let Some(mapped) = mapped {
         let what = format!("--stratify-on: the `[data]` ID column `{mapped}`");
-        if let Some(i) = header_match(headers, mapped, &what)? {
-            return Ok(Some(i));
-        }
+        return match header_match(headers, mapped, &what)? {
+            Some(i) => Ok(Some(i)),
+            None => Err(format!(
+                "{what} is not in the dataset headers {}",
+                headers.iter().map(|h| format!("`{h}`")).collect::<Vec<_>>().join(", ")
+            )),
+        };
     }
     let ids: Vec<usize> =
         (0..headers.len()).filter(|&i| headers[i].eq_ignore_ascii_case("ID")).collect();

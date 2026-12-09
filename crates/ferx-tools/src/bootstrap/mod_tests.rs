@@ -430,7 +430,30 @@ fn a_mapped_id_in_mixed_case_over_a_lone_header_is_not_found() {
     // The narrowing (#3511 D1): `Subj` does not read a lone `SUBJ`.
     let map = vec![("ID".to_string(), "Subj".to_string())];
     let err = strata_labels("SUBJ,GRP\n1,A\n2,B\n", &map, "GRP").unwrap_err();
-    assert!(err.contains("no ID column found"), "{err}");
+    assert!(err.contains("ID column `Subj` is not in the dataset headers `SUBJ`"), "{err}");
+}
+
+#[test]
+fn an_absent_mapped_id_does_not_fall_back_to_an_id_header() {
+    // The reader refuses an absent mapped header; the old fallback read `ID`.
+    let map = vec![("ID".to_string(), "SUBJ".to_string())];
+    let err = strata_labels("ID,GRP\n1,A\n2,B\n", &map, "GRP").unwrap_err();
+    assert!(err.contains("ID column `SUBJ` is not in"), "{err}");
+}
+
+#[test]
+fn a_mapped_id_reads_the_twin_spelt_as_written() {
+    // `SUBJ` holds ids 7/8 that are not subjects; `subj` holds 1/2. The old
+    // `position(eq_ignore_ascii_case)` read `SUBJ` → "subject `1` has no row".
+    let map = vec![("ID".to_string(), "subj".to_string())];
+    let labels = strata_labels("SUBJ,subj,GRP\n7,1,A\n8,2,B\n", &map, "GRP").unwrap();
+    assert_eq!(labels, ["A", "B"]);
+}
+
+#[test]
+fn padded_headers_are_trimmed_before_matching() {
+    let labels = strata_labels(" ID , GRP \n1,A\n2,B\n", &[], "GRP").unwrap();
+    assert_eq!(labels, ["A", "B"]);
 }
 
 #[test]

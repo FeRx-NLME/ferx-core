@@ -8,7 +8,16 @@ pub mod cancel;
 #[cfg(feature = "survival")]
 pub mod categorical;
 pub mod cold_sort;
-pub mod columns;
+#[path = "columns.rs"]
+mod column_rule;
+/// The name-to-column rule (#3474): a name reads the key spelt as written,
+/// otherwise the one key it is the all-upper or all-lower spelling of. Public for
+/// `ferx-tools`' bootstrap (#3532); `column_read_resolves` stays crate-private
+/// (ferx-core reaches it through `internal`).
+pub mod columns {
+    pub(crate) use crate::column_rule::column_read_resolves;
+    pub use crate::column_rule::{ambiguous_column_message, column_match, ColumnMatch};
+}
 pub mod construct;
 pub mod covariate_stats;
 pub mod diagnostics;
