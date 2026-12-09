@@ -91,7 +91,7 @@ fn replace_sir_warnings(warnings: &mut Vec<String>, sir_warnings: &[String]) {
 ///   population read without that routing is rejected (`E_ENDPOINT_UNROUTED`).
 /// - `options`: the settings recorded in [`SirSettings`](crate::estimation::sir_settings::SirSettings)
 ///   (`sir_samples`, `sir_resamples`, `sir_seed`, `sir_df`, `sir_scale`,
-///   `sir_keep_samples`, `sir_keep_diagnostics`, `inner_maxiter`, `inner_tol`, `mu_referencing`, `n_agq`,
+///   `sir_keep_samples`, `inner_maxiter`, `inner_tol`, `mu_referencing`, `n_agq`,
 ///   `inner_optimizer`, `ebe_warm_start` and the six `ode_*` overrides), plus
 ///   `verbose` and `cancel`. **Each recorded setting the caller leaves at its
 ///   [`FitOptions::default`] value is taken from `fit.sir_settings`** (#1758), so
@@ -178,7 +178,10 @@ fn resolve_sir_options(fit: &FitResult, options: &FitOptions) -> FitOptions {
     recorded!(sir_df = rec.df);
     recorded!(sir_scale = rec.scale);
     recorded!(sir_keep_samples = rec.keep_samples);
-    recorded!(sir_keep_diagnostics = rec.keep_diagnostics);
+    // `sir_keep_diagnostics` is not taken from the record (#3540): it changes no result,
+    // only what is kept, and the record of a bundle written before #3540 reads `false`,
+    // which would otherwise override the caller's default `true` and leave no way to ask
+    // `run_sir` for the per-draw record on such a fit.
     o
 }
 
@@ -857,7 +860,8 @@ mod tests {
             df: 3.0,
             scale: SirScale::Natural,
             keep_samples: true,
-            keep_diagnostics: false,
+            // The default: `run_sir` does not take this one from the record (#3540).
+            keep_diagnostics: true,
             scoring: crate::ScoringSettings {
                 inner_maxiter: 17,
                 inner_tol: 3e-4,
@@ -1091,11 +1095,12 @@ mod tests {
     /// it changes nothing else. One warfarin fit with the default
     /// `sir_keep_diagnostics = true` (and `sir_keep_samples`), then:
     ///
-    /// * the same SIR with the record off (`run_sir` on the fit with its recorded
-    ///   `keep_diagnostics` cleared) has the same ESS, intervals and resamples, bit for
-    ///   bit, and no record. Mutations: anything in the weight loop that moves a bit
-    ///   when diagnostics are on; drop `recorded!(sir_keep_diagnostics …)` (the
-    ///   default `true` wins over the recorded `false` and a record comes back).
+    /// * the same SIR with the record off (`run_sir` with `sir_keep_diagnostics =
+    ///   false`) has the same ESS, intervals and resamples, bit for bit, and no record.
+    ///   Mutation: anything in the weight loop that moves a bit when diagnostics are on.
+    /// * a fit whose record says `keep_diagnostics = false` (every bundle written before
+    ///   #3540 reads so) still gets a record from `run_sir` with default options.
+    ///   Mutation: take `sir_keep_diagnostics` from the record (no record comes back).
     /// * the ESS re-derived from `log_weight` is `sir_ess` bit for bit (mutation:
     ///   record the normalised weights, or `log_q_k − log_q̂` in place of the weight);
     ///   `draws_packed[resampled_indices]` is `sir_resamples_packed` (mutation:
@@ -1117,15 +1122,19 @@ mod tests {
         assert_eq!(fit.sir_settings.as_ref().map(|s| s.keep_diagnostics), Some(true));
 
         let quiet = FitOptions { verbose: false, ..FitOptions::default() };
-        let mut off = sir_outputs_cleared(&fit);
-        off.sir_settings.as_mut().expect("record").keep_diagnostics = false;
-        let off = run_sir(&off, Some(model), Some(pop), &quiet).expect("run_sir, record off");
+        let no_keep = FitOptions { sir_keep_diagnostics: false, ..quiet.clone() };
+        let off = run_sir(&sir_outputs_cleared(&fit), Some(model), Some(pop), &no_keep)
+            .expect("run_sir, record off");
         assert!(off.sir_diagnostics.is_none(), "off: no record");
         assert_eq!(off.sir_ess.map(f64::to_bits), fit.sir_ess.map(f64::to_bits), "off: ESS");
         assert_eq!(ci_bits(&off.sir_ci_theta), ci_bits(&fit.sir_ci_theta), "off: θ");
         assert_eq!(ci_bits(&off.sir_ci_omega), ci_bits(&fit.sir_ci_omega), "off: Ω");
         assert_eq!(ci_bits(&off.sir_ci_sigma), ci_bits(&fit.sir_ci_sigma), "off: σ");
         assert_eq!(off.sir_resamples_packed, fit.sir_resamples_packed, "off: resamples");
+        let mut old = sir_outputs_cleared(&fit);
+        old.sir_settings.as_mut().expect("record").keep_diagnostics = false;
+        let old = run_sir(&old, Some(model), Some(pop), &quiet).expect("run_sir, old record");
+        assert!(old.sir_diagnostics.is_some(), "a record kept under the caller's default");
 
         // Shapes.
         let n = opts.sir_samples;

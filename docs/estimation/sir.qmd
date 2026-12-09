@@ -83,7 +83,7 @@ Each per-draw field has one entry per proposal draw, in draw order:
 | Field | Content |
 |-------|---------|
 | `columns` | One descriptor per packed column, as for `sir_resamples_columns` (see [Column descriptors](parameterization.qmd#column-descriptors)) |
-| `draws_packed` | The proposal draw on the **packed** scale, FIX-ed coordinates at their estimate |
+| `draws_packed` | The proposal draw on the **packed** scale, FIX-ed coordinates at their estimate. A rejected draw can hold a non-finite coordinate (a logit θ drawn past its limit maps to `+∞` and is out of bounds); in a `.fitrx` bundle it reads back as `NaN` |
 | `dofv` | `ofv_k − ofv_hat`, with any prior penalty on both sides: the ΔOFV the weight scores. `NaN` for a draw never scored |
 | `log_proposal_density` | `log q_k − log q̂`, the proposal's log density relative to its centre. `NaN` for a draw never scored |
 | `log_jacobian` | The weight's log-Jacobian term relative to the estimate: the logit-θ draw-scale term, plus the natural-scale term under `sir_scale = natural`. `0` when neither applies; `NaN` for a draw never scored |
@@ -96,7 +96,7 @@ The target the weights score is flat on the `sir_scale` the run used. Normalisin
 
 ferx resamples **with replacement**, in proportion to the weights. A draw can appear in `resampled_indices` more than once. PsN resamples without replacement, so its "sample exhaustion" panel has no direct analogue here.
 
-`run_sir` keeps the record when the fit's SIR did, so `run_sir` on the fit with default options reproduces it.
+`run_sir` keeps the record unless its caller sets `sir_keep_diagnostics = false`; unlike the settings below, it is not taken from the fit's record, since it changes no result. So `run_sir` on the fit with default options reproduces the in-fit record, and also returns one for a fit saved before #3540 or without a record.
 
 ## Diagnostics
 

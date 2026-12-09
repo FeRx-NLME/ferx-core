@@ -119,7 +119,10 @@ pub struct SirDiagnostics {
     /// back-transform it.
     pub columns: Vec<crate::estimation::parameterization::PackedColumn>,
     /// Each proposal draw on the packed scale (`pack_params` layout), FIX-ed
-    /// coordinates at their estimate.
+    /// coordinates at their estimate. A rejected draw can hold a non-finite
+    /// coordinate (a logit θ drawn past its limit maps to `+∞`, and is then out of
+    /// bounds); it is written as `null` in JSON and reads back as `NaN`.
+    #[serde(with = "crate::io::serde_nan::vec_vec")]
     pub draws_packed: Vec<Vec<f64>>,
     /// `ofv_k − ofv_hat`, the prior penalty included on both sides: exactly the
     /// ΔOFV the weight scores. `NaN` for a draw that was never scored.

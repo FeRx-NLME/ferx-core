@@ -5539,7 +5539,8 @@ mod tests {
     }
 
     /// A SIR fit with a per-draw record (#3540): three draws over two columns —
-    /// one accepted, one out of bounds, one with a non-finite OFV — resampled
+    /// one accepted, one out of bounds (at `+∞`, as a logit θ drawn past its limit
+    /// is), one with a non-finite OFV — resampled
     /// four times with replacement, recorded under matching settings.
     fn sir_fit_with_diagnostics() -> FitResult {
         use crate::estimation::parameterization::{PackedBlock, PackedColumn, PackingKind};
@@ -5563,7 +5564,7 @@ mod tests {
         r.sir_diagnostics = Some(SirDiagnostics {
             ofv_hat: 123.25,
             columns: vec![col("CL"), col("V")],
-            draws_packed: vec![vec![0.1, 0.2], vec![9.0, 0.3], vec![0.15, -0.1]],
+            draws_packed: vec![vec![0.1, 0.2], vec![f64::INFINITY, 0.3], vec![0.15, -0.1]],
             dofv: vec![1.5, nan, nan],
             log_proposal_density: vec![-0.75, nan, nan],
             log_jacobian: vec![0.0, nan, nan],
@@ -5580,9 +5581,11 @@ mod tests {
 
     /// #3540: the per-draw record survives the bundle, `NaN` terms as `NaN` and a
     /// zero weight as `−∞` (not the `NaN` a bare `null` reads as), and the outcomes
-    /// travel as snake-case tokens. Mutations: drop the field from either side of
+    /// travel as snake-case tokens. A rejected draw's `+∞` coordinate is written as
+    /// `null` and reads back as `NaN`. Mutations: drop the field from either side of
     /// the wire (the record is lost); read `log_weight` with `serde_nan::vec` (the
-    /// `−∞` comes back `NaN`).
+    /// `−∞` comes back `NaN`). (`load_fit` reads every `null` on an `f64` as `NaN`, so
+    /// `draws_packed`'s own adapter is pinned by the plain-serde load below.)
     #[test]
     fn roundtrip_keeps_sir_diagnostics() {
         let dir = tempfile::tempdir().unwrap();
@@ -5606,7 +5609,9 @@ mod tests {
         assert_eq!(bits(&got.log_jacobian), bits(&want.log_jacobian));
         assert_eq!(got.ofv_hat, want.ofv_hat);
         assert_eq!(got.columns, want.columns);
-        assert_eq!(got.draws_packed, want.draws_packed);
+        assert!(got.draws_packed[1][0].is_nan(), "{:?}", got.draws_packed[1]);
+        let finite = |d: &[Vec<f64>]| vec![d[0].clone(), vec![d[1][1]], d[2].clone()];
+        assert_eq!(finite(&got.draws_packed), finite(&want.draws_packed));
         assert_eq!(got.outcome, want.outcome);
         assert_eq!(got.resampled_indices, want.resampled_indices);
         assert_eq!(loaded.sir_settings, r.sir_settings);
@@ -5615,8 +5620,10 @@ mod tests {
     /// #3540: a bundle written before the record existed (no `diagnostics`, no
     /// `keep_diagnostics`) loads as `None` / `false`; a record that does not line
     /// up is `Corrupt`, naming what disagrees. One case per check, each a single
-    /// edit of an otherwise loadable bundle. Mutation: delete any one check in
-    /// `check_sir_diagnostics` (its case loads).
+    /// edit of an otherwise loadable bundle, read with plain `serde_json` (any
+    /// reader of the record, not only `load_fit`). Mutations: delete any one check in
+    /// `check_sir_diagnostics` (its case loads); drop `draws_packed`'s `serde_nan`
+    /// adapter (the `+∞` draw's `null` no longer loads).
     #[test]
     fn sir_diagnostics_absent_loads_and_misaligned_is_corrupt() {
         let r = sir_fit_with_diagnostics();
