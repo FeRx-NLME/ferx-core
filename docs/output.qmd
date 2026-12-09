@@ -718,7 +718,7 @@ A series with fewer than 2 finite IWRES values contributes no pair. Both fields 
 
 When `dw_statistic < 1.5`, ferx warns. On a model with compartments the warning suggests a transit absorption model, an additional compartment, or IOV on ka/F; on a compartment-free model it suggests a `correlation` line ([`dw_autocorrelation`](warnings.qmd#codes-residuals)). When `dw_statistic > 2.5`, the warning suggests over-parameterization or a misspecified error model.
 
-The warning used to add "SDE process noise may also help" on ODE models. It no longer does: the Kalman filter behind `[diffusion]` propagates the state covariance but never corrects the state mean with the observed data, so it inflates the observation variance instead of supplying the dynamics the statistic is reporting — see [what the filter does not do](model-file/diffusion.qmd#what-the-filter-does-not-do).
+The warning does not suggest `[diffusion]` process noise: a diffusion term can absorb serial correlation that a missing compartment or absorption model causes, so it is not a fix for the structure the statistic is reporting — see [when to use SDE models](model-file/diffusion.qmd#when-to-use-sde-models).
 
 Under a [`correlation` line](model-file/residual-correlation.qmd#diagnostics) both
 statistics are taken on each subject's residuals **decorrelated by the fitted

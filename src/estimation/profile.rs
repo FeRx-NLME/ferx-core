@@ -1448,6 +1448,7 @@ impl ProfileCtx<'_> {
             n_nm_polished: start_stats.n_nm_polished
                 + states.iter().filter(|s| s.nm_polished).count(),
             n_start_rejected: start_stats.n_start_rejected,
+            iov_scan_moved: Vec::new(),
         };
         let (mut etas, mut h_matrices, mut kappas) = (Vec::new(), Vec::new(), Vec::new());
         let off_mode: Vec<bool> = states.iter().map(|s| s.off_mode).collect();

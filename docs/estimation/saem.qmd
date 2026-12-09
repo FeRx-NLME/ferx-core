@@ -37,7 +37,7 @@ Default: 250 iterations.
 
 `saem_step_exponent = α` (default `0.6`, allowed range $(0.5, 1]$) sets the convergence step to $\gamma_k = (k - K_1)^{-\alpha}$ (issue #3433). Before #3433 the step was the classical $1/(k-K_1)$, which `saem_step_exponent = 1` restores. With a high fraction of missing information $r$ (a weakly identified variance, such as a frailty $\omega^2$ informed by a few events per subject), $1/(k-K_1)$ forgets the state the exploration phase ended in only like $(k-K_1)^{-(1-r)}$. That state's noise then stays in the final estimate however long the convergence phase runs. A smaller $\alpha$ forgets it faster, at the price of noisier iterates.
 
-Measured on the `rtte_exponential` reference anchor (exact GLMM MLE $\omega^2 = 0.16455$), 400 exploration iterations, 20 seeds, macOS arm64:
+Measured on the `rtte_exponential` reference anchor (exact MLE $\omega^2 = 0.16078$, by adaptive quadrature; the Laplace value is 0.16455), 400 exploration iterations, 20 seeds, macOS arm64:
 
 | `n_convergence` | `saem_step_exponent` | $\omega^2$ mean | sd over seeds |
 |---|---|---|---|
@@ -47,7 +47,7 @@ Measured on the `rtte_exponential` reference anchor (exact GLMM MLE $\omega^2 = 
 | 1000 | 0.6 | 0.1593 | 0.0081 |
 | 2000 (10 seeds) | 0.6 | 0.1604 | 0.0036 |
 
-At 200 iterations the default sits 1.1 seed-SE from the MLE, against 2.5 SE for $1/k$; `tests/tte_convergence.rs` pins that pair. Long chains settle about 0.004 below the MLE (0.05 of the parameter's own SE; the FOCE/Laplace OFV at those estimates is within 0.01 of the optimum), and more MH steps per iteration shrink that remainder (`n_mh_steps = 60`, 5000 iterations: 0.1627), so it belongs to the E-step rather than the step size. Because that remainder is about one seed-SE at 20 seeds, another seed set can land further off (seeds 21–40 at the default: mean 0.1550, SE 0.0041), and the test's band is 2 SE. Polyak–Ruppert averaging of the convergence-phase iterates, over the whole phase or only its second half, did not help here (mean 0.1583–0.1604 at 200 iterations), so ferx does not offer it.
+At 200 iterations the default sits 0.1 seed-SE from the MLE, against 1.7 SE below it for $1/k$; `tests/tte_convergence.rs` pins that pair with a 1-SE band. Exploration ends with $\omega^2$ still climbing, so 400 + 200 is short for this anchor, and another seed set can land further off (seeds 21–40 at the default: mean 0.1550, SE 0.0041). The fixed point itself is the exact MLE: started there, with Ω held for 50 iterations and `n_convergence = 10000`, 80 seeds settle at 0.16102 (SE 0.00038), and at fixed (θ, Ω) the E-step chain reproduces the per-subject quadrature moments (#3496, which had compared against the Laplace value and read the gap as an E-step offset). Polyak–Ruppert averaging of the convergence-phase iterates, over the whole phase or only its second half, did not help here (mean 0.1583–0.1604 at 200 iterations), so ferx does not offer it.
 
 The price of the slower decay is noisier final values on short chains. On the sparse combined-error fixture of `tests/saem_combined_error.rs` (additive σ, truth 1.8, seeds 1–8, macOS) the default gives σ_add 1.598 (sd 0.309) at 150 + 250 iterations, against 1.435 (sd 0.225) for $1/k$; at 300 + 700 the spread is smaller than under $1/k$ (1.505, sd 0.153, against 1.523, sd 0.223). Lengthen `n_convergence` before reading much into one seed.
 
@@ -367,15 +367,15 @@ has posterior expectation $N - \sum_i E[\eta_i^2]/\omega^2$, zero exactly where 
 own score is. So the expansion changes the path, not the fixed point. The curvature
 is a stochastic-approximation average over iterations, not each iteration's own: the
 latter grows with the spread of the same draws, and dividing by it biased ω² upward
-(0.179 against an MLE of 0.1646 at the end of 400 exploration iterations, 40 seeds).
+(0.179 against an exact MLE of 0.1608 at the end of 400 exploration iterations, 40 seeds).
 
 Eligible: an η that is mu-referenced, by one θ or by a
 [covariate group](#saem-mstep-covariate-mu-ref), is not FIX, and has no free covariance
 in Ω. Others are left alone and named in a warning; IOV, mixture and FREM models are
 not expanded at all.
 
-`rtte_exponential` (`rtte_exp.ferx`, 400 + 200 iterations, macOS arm64; exact GLMM
-MLE ω² = 0.16455). The exploration rows do not depend on the
+`rtte_exponential` (`rtte_exp.ferx`, 400 + 200 iterations, macOS arm64; exact MLE
+ω² = 0.16078, Laplace 0.16455). The exploration rows do not depend on the
 [step exponent](#step-exponent); the 400 + 200 rows give it:
 
 | setup | plain SAEM ω² (SE) | `saem_px` ω² (SE) |
@@ -386,10 +386,15 @@ MLE ω² = 0.16455). The exploration rows do not depend on the
 | 400 + 200, α = 1, seeds 21–40 | 0.1518 (0.0039) | 0.1654 (0.0027) |
 | 400 + 200, α = 0.6 (default), seeds 1–20 | 0.1603 (0.0039) | 0.1644 (0.0017) |
 | 400 + 200, α = 0.6 (default), seeds 21–40 | 0.1550 (0.0041) | 0.1647 (0.0020) |
+| 400 + 2000, α = 0.6 (default), seeds 1–20 | 0.1584 (0.0013) | 0.1605 (0.0009) |
 
-Every `saem_px` 20-seed mean lands within one seed SE of the MLE, and at the default
-α its seed-to-seed spread is about half that at α = 1. Each fit took 0.2 s against
-0.1 s. Other SAEM anchors, three to five seeds each against the same seeds without it (measured at α = 1, before #3433 changed the default):
+`saem_px` reaches the neighbourhood of the MLE far sooner, but at 400 + 200 it overshoots:
+its 20-seed means sit 1–2.2 SE above the exact 0.16078 (they were tuned against the
+Laplace value 0.16455, which #3496 found had been read as the exact MLE). With a longer
+convergence phase it lands within one SE, where plain SAEM is still 1.8 SE low, and
+started at the MLE it stays there (40 seeds, `n_convergence = 10000`: 0.1611, SE
+0.0004). At the default α its seed-to-seed spread is about half that at α = 1. Each fit
+took 0.2 s against 0.1 s. Other SAEM anchors, three to five seeds each against the same seeds without it (measured at α = 1, before #3433 changed the default):
 
 | anchor | expanded | what moved |
 |---|---|---|
@@ -1451,6 +1456,8 @@ is why the closed-form experiment, not the anchors, settles it). `IMP EONLY=1` p
 `−2 log L` without `N_obs·log 2π` and with the `NIND·NETA·log 2π` term, which is what ferx's
 importance-sampled readout reports.
 
+##### Against NONMEM's printed SAEMOBJ {#saem-objective-anchors}
+
 A complete ferx SAEM fit (default settings, the committed `*_fit.ferx` models) against NONMEM's
 own printed SAEMOBJ. Both sides are one Monte-Carlo run with its own estimates, so the
 difference is the two runs' spread, not a convention gap. The ferx column was measured on
@@ -1467,13 +1474,42 @@ macOS arm64 at the #3433 change (default `saem_step_exponent = 0.6`):
 | `saem_additive_mu` | 151.755 | 151.733 | −0.004 |
 
 On the four single-group anchors the worst is 0.010 per subject per random effect, a thirtieth
-of the 0.31 by which the posterior expectation differs, and
-`src/estimation/saem_objective_tests.rs` asserts 0.04 on the three fastest. The three
-anchors on the shared-covariate dataset (5 ETAs, 30 subjects) do **not** agree: ferx sits
-about 0.21 per subject per random effect above NONMEM. That predates #3433. Under the
-classical 1/k step, `main` at `fcd857914` gives −2168.500 (shared) and −2174.753 (anchors a
-and b), 0.25–0.28 above NONMEM, whereas earlier versions of this table had them within
-0.04. That regression is not yet explained.
+of the 0.31 by which the posterior expectation differs.
+
+##### The shared-covariate anchors: two basins {#saem-objective-two-basins}
+
+The three anchors on the shared-covariate dataset (5 ETAs, 30 subjects) are a different
+case: at the default settings ferx's seed 1 lands in a **worse local optimum**, not on a
+different objective (#3497). The likelihood of this dataset has two basins. In the second,
+subject 2 sits in the flip-flop mode of its V1/KA posterior (η_V1 ≈ −1.8, η_KA ≈ −1.0
+instead of ≈ 0.1 and ≈ 1.0), and that one subject doubles ω²(V1) to about 0.23 against
+NONMEM's 0.111; the larger ω²(V1) in turn makes the flip-flop mode cheaper to stay in. The
+importance-sampled −2 log L (`saem_ofv = imp`) at those estimates is about −1170, against
+−1199.4 in the main basin, so the second basin is genuinely worse, and the SAEMOBJ of a fit
+there is correctly about 0.2 per subject per random effect higher. Which basin a run reaches
+is decided early in the exploration phase: seed 1 stays in the second one at 2000 exploration
+iterations as at 150.
+
+| shared-dataset anchor | default (`rw`), seed 1 | main basin, seeds 1–15 | `saem_kernel = imh`, seed 1 | `imh`, seeds 1–15 |
+|---|---:|---:|---:|---:|
+| `covmuref_shared_saem` | −2177.281 (+0.219) | 9 of 15 | −2212.898 (−0.018) | −2213.29 … −2205.45 (15 of 15) |
+| `covmuref_anchor_a_saem` | −2178.885 (+0.211) | 9 of 15 | −2211.910 (−0.009) | −2213.06 … −2207.51 (15 of 15) |
+| `covmuref_anchor_b_saem` | −2178.885 (+0.213) | 9 of 15 | −2211.910 (−0.007) | −2213.06 … −2207.51 (15 of 15) |
+
+NONMEM 7.6.0 on `covmuref_shared_saem.ctl` (`ISAMPLE=10` chains per subject, 2000 + 1000
+iterations) reaches the main basin on each of seeds 1–5: SAEMOBJ −2210.96, −2210.42, −2210.29,
+−2210.60, −2210.56, `IMP EONLY` −1199.4 to −1199.8. ferx's default single random-walk chain
+reaches it on 9 of 15 seeds; the f-SAEM kernel, whose proposal is centred on each subject's
+conditional mode found from the prior mean, on all 15, with a mean SAEMOBJ of −2210.24
+(−0.001 per subject per random effect from NONMEM's committed −2210.147). Within the main
+basin the objective agrees, so the readout is not in question. The earlier rows of this table
+(−2208.459 and −2216.564) were seed 1 landing in the main basin; bisecting from the commit that wrote them puts the move at
+#3021, which hashed the per-subject random streams and so gave seed 1 a different Monte
+Carlo path, not a different estimator.
+
+`src/estimation/saem_objective_tests.rs` asserts 0.04 on the three fastest single-group
+anchors and on `covmuref_shared_saem` under `saem_kernel = imh`; under the random walk that
+assertion would test which basin seed 1 falls into.
 
 #### Where it is reported, and explicit stages {#saem-ofv-where}
 

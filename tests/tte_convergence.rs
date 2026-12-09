@@ -1550,12 +1550,11 @@ fn rtte_convergence_fixed_matches_mle() {
 }
 
 /// Cross-tool: a mixed-effects (frailty) RTTE FOCEI fit must reproduce NONMEM LAPLACE and
-/// the exact Poisson-lognormal GLMM MLE on the committed dataset — TVLAMBDA ≈ 0.1406,
-/// omega^2 ≈ 0.1645, OFV ≈ 1748.49 (see `tests/reference/rtte_exponential/expected.md`).
-/// FOCEI is deterministic, so the bands are tight. The frailty omega^2 is well-identified
-/// here because the data is event-rich; the Karlsson Laplace bias is a low-event-rate
-/// effect, so FOCEI, NONMEM and the GLMM coincide on this design. SAEM does not pin to
-/// them: its omega^2 scatters by about ±0.04 across seeds with a low mean (#3306).
+/// the Laplace-approximated Poisson-lognormal GLMM (`glmer` default `nAGQ = 1`) on the
+/// committed dataset — TVLAMBDA ≈ 0.1406, omega^2 ≈ 0.1645, OFV ≈ 1748.49 (see
+/// `tests/reference/rtte_exponential/expected.md`). FOCEI is deterministic, so the bands
+/// are tight. All three are the Laplace approximation; the exact MLE (adaptive quadrature)
+/// is TVLAMBDA 0.14089, omega^2 0.16078, which SAEM targets instead (#3496).
 #[test]
 fn rtte_convergence_mixed_matches_nonmem() {
     let model = parse_model_string(RTTE_FIT_MIXED).expect("mixed RTTE model must parse");
@@ -1569,7 +1568,7 @@ fn rtte_convergence_mixed_matches_nonmem() {
         r.ofv
     );
 
-    // NONMEM LAPLACE: 0.140618 / 0.164496 / 1748.493. Poisson-LN GLMM MLE: 0.14062 / 0.16455.
+    // NONMEM LAPLACE: 0.140618 / 0.164496 / 1748.493. GLMM nAGQ = 1: 0.14062 / 0.16455.
     assert!(
         (0.132..0.150).contains(&lambda),
         "TVLAMBDA {lambda:.5} off the NONMEM/GLMM value ~0.1406"
@@ -1581,28 +1580,44 @@ fn rtte_convergence_mixed_matches_nonmem() {
     assert!((r.ofv - 1748.493).abs() < 0.2, "OFV {:.4} must match NONMEM LAPLACE 1748.493", r.ofv);
 }
 
+/// The exact maximum-likelihood ω² of the frailty RTTE anchor: Poisson-lognormal GLMM on
+/// the per-subject counts by adaptive Gauss-Hermite quadrature (`glmer(nAGQ = 25)`, and a
+/// 4001-node grid, both 0.160776; TVLAMBDA 0.140889). `count_equivalence.R` prints it.
+/// SAEM targets this value.
+const RTTE_EXACT_OMEGA2: f64 = 0.160776;
+
+/// The Laplace-approximation ω² of the same model (`glmer` default `nAGQ = 1`, NONMEM
+/// LAPLACE 0.164496, ferx FOCEI 0.164552). The SAEM tests below used it as "the exact
+/// MLE" until #3496; it is 0.0038 above the exact value.
+const RTTE_LAPLACE_OMEGA2: f64 = 0.16455;
+
 /// Mean and standard error of the SAEM frailty ω² over `seeds` on the committed RTTE
-/// dataset, at the reference run's 400 + 200 iterations, with `saem_px` and the
-/// convergence-phase step `(k − K1)^-alpha` (`saem_step_exponent`, #3433).
+/// dataset. The fit starts at `(lambda0, omega0)` and runs the reference 400 + 200
+/// iterations unless `set` changes the options.
 fn rtte_saem_seed_mean_omega(
-    seeds: std::ops::RangeInclusive<u64>, px: bool, alpha: f64,
+    seeds: std::ops::RangeInclusive<u64>, (lambda0, omega0): (f64, f64),
+    set: impl Fn(&mut FitOptions),
 ) -> (f64, f64) {
-    let model = parse_model_string(RTTE_FIT_MIXED).expect("mixed RTTE model must parse");
+    let src = RTTE_FIT_MIXED
+        .replace("TVLAMBDA(0.15,", &format!("TVLAMBDA({lambda0},"))
+        .replace("~ 0.09", &format!("~ {omega0}"));
+    let model = parse_model_string(&src).expect("mixed RTTE model must parse");
+    assert_eq!(model.default_params.theta[0], lambda0, "the start TVLAMBDA reached the model");
+    assert_eq!(model.default_params.omega.matrix[(0, 0)], omega0, "the start ω² reached it");
     let (pop, _cov) = read_population_for(&model, &None, RTTE_REF_CSV, None, None, None, &[])
         .expect("reference CSV reads");
     let w: Vec<f64> = seeds
         .map(|seed| {
-            let opts = FitOptions {
+            let mut opts = FitOptions {
                 method: EstimationMethod::Saem,
                 saem_n_exploration: 400,
                 saem_n_convergence: 200,
                 saem_seed: Some(seed),
-                saem_px: px,
-                saem_step_exponent: alpha,
                 run_covariance_step: false,
                 verbose: false,
                 ..FitOptions::default()
             };
+            set(&mut opts);
             let r = fit(&model, &pop, &model.default_params, &opts).expect("SAEM fit");
             let omega2 = r.omega[(0, 0)];
             assert!(omega2.is_finite() && omega2 > 0.0 && omega2 < 10.0, "seed {seed}: {omega2}");
@@ -1615,77 +1630,119 @@ fn rtte_saem_seed_mean_omega(
     (mean, sd / n.sqrt())
 }
 
+/// The model file's start.
+const RTTE_DEFAULT_START: (f64, f64) = (0.15, 0.09);
+
 /// #3433: SAEM's seed-mean frailty `omega^2` on `rtte_exponential` must land on the exact
-/// Poisson-lognormal GLMM MLE 0.16455 within 2 SE of the 20-seed mean. Under the old
-/// `1/(k − K1)` convergence step it sat low however long the chain ran — the step forgets
-/// the exploration phase's end state only like `k^-(1−r)` at an EM rate `r` near 1 — and
-/// this pair asserts both sides: the default step passes, `alpha = 1` fails.
+/// MLE within 1 SE of the 20-seed mean. Under the old `1/(k − K1)` convergence step it
+/// sat low: the step forgets the exploration phase's end state only like `k^-(1−r)` at an
+/// EM rate `r` near 1. The pair asserts both sides: the default step passes, `alpha = 1`
+/// fails.
 ///
-/// Measured on macOS arm64, seeds 1–20: default (alpha 0.6) mean 0.1603, SE 0.0039 (1.1 SE
-/// from the MLE); alpha = 1 mean 0.1521, SE 0.0050 (2.5 SE). The single-seed draw scatters
-/// by ±0.04, so only a mean over seeds is an anchor.
+/// Measured on macOS arm64, seeds 1–20: default (alpha 0.6) mean 0.1603, SE 0.0039 (0.1
+/// SE from the exact MLE); alpha = 1 mean 0.1521, SE 0.0050 (1.7 SE). The single-seed
+/// draw scatters by ±0.04, so only a mean over seeds is an anchor. Seeds 21–40 at the
+/// default give 0.1550, SE 0.0041 (1.4 SE): at 400 + 200 iterations ω² is still climbing
+/// (#3495), and this seed set is the one the band was chosen on.
 ///
-/// Why 2 SE and not 1: the step size leaves a residual offset of about one seed-SE that no
-/// schedule removes. Long chains settle at 0.1604 (alpha 0.6, `n_convergence = 2000`, 10
-/// seeds, SE 0.0011), and more MH steps per iteration shrink it (`n_mh_steps = 60`, 5000
-/// iterations: 0.1627), so it is an E-step effect. A 1-SE band is then met or missed by the
-/// seed set: alpha 0.55 gives 0.1612 (0.9 SE) on seeds 1–20 but 0.1546 (2.9 SE) on seeds
-/// 21–40. The 2-SE band still separates the old step from the new one.
-///
-/// Where the remainder comes from: exploration ends at a 20-seed mean of 0.1535 (the
-/// Ω step is capped there and the EM rate is near 1, so ω² is still climbing). Started
-/// at the MLE with Ω held through exploration, alpha 0.6 at `n_convergence = 3000`
-/// settles at 0.1625 (10 seeds, SE 0.0010). So about 0.002 is a fixed-point offset of
-/// the E-step, and the rest is drift that a step schedule cannot hurry. Closing it needs
-/// an accelerator such as parameter-expanded SAEM (Lavielle & Meza 2007), a separate
-/// change: `saem_px` (#3495) does it and has its own 1-SE test below, but it is opt-in,
-/// so this default-options band stays at 2 SE (the maintainer's decision for #3433)
-/// until #3496 (the E-step offset) lands.
+/// Until #3496 the band was 2 SE around the Laplace value 0.16455, read as the exact MLE,
+/// and the residual gap was put down to an E-step offset. There is none:
+/// `rtte_saem_fixed_point_is_the_exact_mle` below.
 #[test]
-fn rtte_saem_seed_mean_omega_matches_glmm_mle() {
-    const GLMM_OMEGA2: f64 = 0.16455;
+fn rtte_saem_seed_mean_omega_matches_exact_mle() {
     let default_alpha = FitOptions::default().saem_step_exponent;
     assert!(default_alpha < 1.0, "the default step must not be the plain 1/k");
-    let (mean, se) = rtte_saem_seed_mean_omega(1..=20, false, default_alpha);
-    let (mean_1k, se_1k) = rtte_saem_seed_mean_omega(1..=20, false, 1.0);
+    let (mean, se) = rtte_saem_seed_mean_omega(1..=20, RTTE_DEFAULT_START, |_| {});
+    let (mean_1k, se_1k) =
+        rtte_saem_seed_mean_omega(1..=20, RTTE_DEFAULT_START, |o| o.saem_step_exponent = 1.0);
     eprintln!(
         "[rtte saem seeds 1-20] alpha {default_alpha}: mean {mean:.4} SE {se:.4} | \
-         alpha 1: mean {mean_1k:.4} SE {se_1k:.4} | GLMM {GLMM_OMEGA2}"
+         alpha 1: mean {mean_1k:.4} SE {se_1k:.4} | exact MLE {RTTE_EXACT_OMEGA2}"
     );
     assert!(
-        (mean - GLMM_OMEGA2).abs() <= 2.0 * se,
-        "default SAEM seed-mean omega^2 {mean:.4} (SE {se:.4}) is not within 2 SE of the \
-         GLMM MLE {GLMM_OMEGA2}"
+        (mean - RTTE_EXACT_OMEGA2).abs() <= se,
+        "default SAEM seed-mean omega^2 {mean:.4} (SE {se:.4}) is not within 1 SE of the \
+         exact MLE {RTTE_EXACT_OMEGA2}"
     );
     assert!(
-        GLMM_OMEGA2 - mean_1k > 2.0 * se_1k,
+        RTTE_EXACT_OMEGA2 - mean_1k > se_1k,
         "the alpha = 1 control ({mean_1k:.4}, SE {se_1k:.4}) no longer sits low — the pair \
          has stopped straddling the band"
     );
 }
 
-/// PX-SAEM (#3495) brings the 20-seed mean SAEM ω² on the frailty anchor to the exact
-/// GLMM MLE (0.16455, `expected.md`) within one seed SE, where plain SAEM under the
-/// classical `1/(k − K1)` step sits ~2.5 SE low because ω² is still climbing when
-/// exploration ends. Measured on macOS arm64, 400 + 200 iterations: `saem_px` at the
-/// default step exponent 0.6 (#3433), seeds 1–20 0.1644 (SE 0.0017), seeds 21–40 0.1647
-/// (SE 0.0020); at `saem_step_exponent = 1` seeds 1–20 0.1677 (SE 0.0033), seeds 21–40
-/// 0.1654 (SE 0.0027); plain SAEM at `saem_step_exponent = 1` 0.1521 (SE 0.0050). The
-/// control is that plain `1/k` run, asserted to sit outside the band, so the test cannot
-/// pass on a band that would accept the defect. (Plain SAEM at the default 0.6 gives
-/// 0.1603, SE 0.0039: 1.1 SE off, too close to the band to serve as the control.)
+/// #3496: SAEM's fixed point on the frailty anchor is the exact MLE. Started there, with
+/// Ω held through the first 50 iterations (`omega_burnin`) and a long convergence phase
+/// at the default `n_mh_steps`, the 20-seed mean ω² lands within 1 SE of it, and is
+/// resolvably away from the Laplace value 0.16455 that the earlier tests called the MLE.
+///
+/// That issue reported an E-step offset: started at 0.16455 the fit settled about 0.002
+/// lower. The start was the Laplace estimate, not the MLE; the exact MLE is 0.0038 below
+/// it, and the fit was walking down to it at an EM rate near 1. Measured on macOS arm64
+/// with the release CLI, 40 seeds, `n_convergence` 10000: started at the exact MLE
+/// 0.16121 (SE 0.00053), started at the Laplace estimate 0.16140 (SE 0.00061), from the
+/// model file's start 0.16190 (SE 0.00060). At fixed (θ, Ω) at the exact MLE the
+/// conditional-distribution chain gives mean E[η²] 0.16076–0.16092 over four seeds
+/// against the quadrature 0.16078, and `mh_kernels_sample_the_exact_conditional_moments`
+/// pins the kernels against quadrature.
+///
+/// This test, macOS arm64, seeds 1–20, `n_convergence` 10000: 0.16144 (SE 0.00079), 0.8
+/// SE from the exact MLE and 3.9 SE from the Laplace value. At 3000 the mean was as close
+/// (0.16061, SE 0.00136) but only 2.9 SE from the Laplace value, hence the longer chain.
+/// More release-CLI seeds from the exact start: 80 seeds at 10000, 0.16102 (SE 0.00038);
+/// 40 seeds at 30000, 0.16014 (SE 0.00051). No offset is left to resolve.
+#[test]
+fn rtte_saem_fixed_point_is_the_exact_mle() {
+    let (mean, se) = rtte_saem_seed_mean_omega(1..=20, (0.140889, RTTE_EXACT_OMEGA2), |o| {
+        o.saem_omega_burnin = 50;
+        o.saem_n_convergence = 10_000;
+    });
+    eprintln!("[rtte saem fixed point] seeds 1-20 omega^2 mean {mean:.5} SE {se:.5}");
+    assert!(
+        (mean - RTTE_EXACT_OMEGA2).abs() <= se,
+        "SAEM started at the exact MLE settled at {mean:.5} ± {se:.5}, off {RTTE_EXACT_OMEGA2}"
+    );
+    assert!(
+        RTTE_LAPLACE_OMEGA2 - mean > 3.0 * se,
+        "{mean:.5} ± {se:.5} cannot tell the exact MLE from the Laplace value \
+         {RTTE_LAPLACE_OMEGA2}"
+    );
+}
+
+/// PX-SAEM (#3495) speeds up the climb of the frailty ω² that a long plain chain is still
+/// making: at the same `n_convergence` 2000, `saem_px` lands within 1 SE of the exact
+/// MLE and plain SAEM does not. The pair differs only in `saem_px`.
+///
+/// At the reference 400 + 200 iterations `saem_px` overshoots instead: seeds 1–20 0.16436
+/// (SE 0.00172), 2.1 SE above the exact MLE. #3495 tuned it against the Laplace value
+/// 0.16455, which it hits. Long chains settle on the exact MLE (release CLI, 40 seeds,
+/// started there, `n_convergence` 10000: 0.16110, SE 0.00044), so the overshoot is in
+/// the path, not the fixed point.
+///
+/// This test, macOS arm64, seeds 1–20: `saem_px` 0.16046 (SE 0.00088, 0.4 SE from the exact
+/// MLE), plain 0.15844 (SE 0.00130, 1.8 SE below).
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
-fn rtte_saem_px_seed_mean_omega_matches_glmm_mle() {
-    const MLE: f64 = 0.16455;
-    let (mean, se) =
-        rtte_saem_seed_mean_omega(1..=20, true, FitOptions::default().saem_step_exponent);
-    let (plain, plain_se) = rtte_saem_seed_mean_omega(1..=20, false, 1.0);
-    eprintln!("[rtte saem_px] seeds 1-20 omega^2 mean {mean:.5} SE {se:.5}; plain {plain:.5} SE {plain_se:.5}");
-    assert!((mean - MLE).abs() < se, "saem_px mean {mean:.5} ± {se:.5} off the MLE {MLE}");
+fn rtte_saem_px_seed_mean_omega_matches_exact_mle() {
+    let set = |px: bool| {
+        move |o: &mut FitOptions| {
+            o.saem_px = px;
+            o.saem_n_convergence = 2000;
+        }
+    };
+    let (mean, se) = rtte_saem_seed_mean_omega(1..=20, RTTE_DEFAULT_START, set(true));
+    let (plain, plain_se) = rtte_saem_seed_mean_omega(1..=20, RTTE_DEFAULT_START, set(false));
+    eprintln!(
+        "[rtte saem_px] seeds 1-20 omega^2 mean {mean:.5} SE {se:.5}; plain {plain:.5} SE \
+         {plain_se:.5}"
+    );
     assert!(
-        (plain - MLE).abs() > plain_se,
-        "plain SAEM {plain:.5} ± {plain_se:.5} reached the MLE"
+        (mean - RTTE_EXACT_OMEGA2).abs() < se,
+        "saem_px mean {mean:.5} ± {se:.5} off the exact MLE {RTTE_EXACT_OMEGA2}"
+    );
+    assert!(
+        RTTE_EXACT_OMEGA2 - plain > plain_se,
+        "plain SAEM {plain:.5} ± {plain_se:.5} reached the exact MLE"
     );
 }
 

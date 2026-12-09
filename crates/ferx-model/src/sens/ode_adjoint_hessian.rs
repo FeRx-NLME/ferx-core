@@ -1127,9 +1127,10 @@ impl<'a> CovPlan<'a> {
         }
     }
 
-    /// Run an SDE subject's variance plan (the EKF's `p_obs` rows, parameter slots a prediction
-    /// plan's — θ, and under the reduced basis the network outputs — then σ) at `(θ, σ, eta)`
-    /// along `eta_t`; σ's tangent along a direction moving its packed coordinate is `dσ/dx = σ`.
+    /// Run an SDE subject's filter plan (its predictions then its variances, `record_sde_rows`,
+    /// #1285; parameter slots a prediction plan's — θ, and under the reduced basis the network
+    /// outputs — then σ) at `(θ, σ, eta)` along `eta_t`; σ's tangent along a direction moving
+    /// its packed coordinate is `dσ/dx = σ`.
     fn run_var(
         &self, eta: &[f64], eta_t: &dyn Fn(usize, usize) -> f64, lanes: Lanes<'_>, base: Layout,
         kt: usize,
@@ -1151,12 +1152,12 @@ impl<'a> CovPlan<'a> {
         let mut params = self.pred_values();
         params.extend_from_slice(sigma);
         let p_t = |i: usize, a: usize| self.param_t(lanes, i, a);
-        let n_obs = self.subject.observations.len();
+        let n_out = 2 * self.subject.observations.len();
         let mut serve = |pl: &PlanArc| -> Option<Vec<Kept>> {
             let (u, p) = Self::plan_inputs(layout, eta, eta_t, &params, &p_t, kt);
-            let mut du = vec![0.0; (n_obs + 1) * layout.lanes()];
+            let mut du = vec![0.0; (n_out + 1) * layout.lanes()];
             let fwd = pl.forward_layout(layout, &u, &p, &mut du)?;
-            (du[n_obs * layout.lanes()] == 1.0)
+            (du[n_out * layout.lanes()] == 1.0)
                 .then(|| vec![Kept { plan: pl.clone(), fwd: KeptFwd::One(fwd), layout, du }])
         };
         match self.nn_z {
@@ -1226,11 +1227,12 @@ impl<'a> CovPlan<'a> {
         let eta = &sc.eta[..pn];
         let eta_t =
             |k: usize, a: usize| dirs.get(a).and_then(|d| d.eta.get(k)).copied().unwrap_or(0.0);
-        // The predictions with their η-jets, and an SDE's variance rows beside them.
+        // The predictions with their η-jets; an SDE subject's are its filter's, followed by
+        // its variances, from one plan (#1285).
         let base = Layout { n: pn as u16, m: nq as u16, th: false, wide: false, tan: 0 };
         let n_par = self.th.len() + self.nz;
         let n_sig = self.sc.params.sigma.values.len();
-        let pred = if n_obs > 0 {
+        let pred = if n_obs > 0 && !model.is_sde() {
             Some(self.plan_run(
                 PlanKey::Pred,
                 dirs,
@@ -1336,9 +1338,9 @@ impl<'a> CovPlan<'a> {
             }
         }
         if let Some(vk) = var.as_ref() {
-            for j in 0..n_obs {
+            for j in 0..n_rows {
                 for x in 0..lb {
-                    put!(slots.f(n_obs + j, x), po(vk, j, x, None), &|a| po(vk, j, x, Some(a)));
+                    put!(slots.f(j, x), po(vk, j, x, None), &|a| po(vk, j, x, Some(a)));
                 }
             }
         }
@@ -1401,7 +1403,7 @@ impl<'a> CovPlan<'a> {
             for nd in 0..slots.n_nodes {
                 let bv: Vec<f64> = (0..pn).map(|k| bout[(nd * pn + k) * lk]).collect();
                 let bt = |k: usize, a: usize| bout[(nd * pn + k) * lk + 1 + a];
-                let fb = if n_obs > 0 {
+                let fb = if n_obs > 0 && !model.is_sde() {
                     let fb = self.plan_run(
                         PlanKey::Node(nd),
                         dirs,
@@ -1435,8 +1437,8 @@ impl<'a> CovPlan<'a> {
                         kt,
                         &|lanes, et, k| self.run_var(&bv, et, lanes, Layout::F64, k),
                     )?;
-                    for j in 0..n_obs {
-                        put!(slots.nf + nd * n_rows + n_obs + j, po(&fv, j, 0, None), &|a| po(
+                    for j in 0..n_rows {
+                        put!(slots.nf + nd * n_rows + j, po(&fv, j, 0, None), &|a| po(
                             &fv,
                             j,
                             0,
@@ -1705,7 +1707,7 @@ impl<'a> CovPlan<'a> {
                     node(fb, &|j| sl.nf + nd * sl.n_rows + j, sl.n_obs)?;
                 }
                 if let Some(fv) = fv.as_ref() {
-                    node(fv, &|j| sl.nf + nd * sl.n_rows + sl.n_obs + j, sl.n_obs)?;
+                    node(fv, &|j| sl.nf + nd * sl.n_rows + j, sl.n_rows)?;
                 }
                 if let Some(qb) = qb.as_ref() {
                     node(qb, &|_| sl.nq_node + nd, 1)?;
@@ -1746,8 +1748,8 @@ impl<'a> CovPlan<'a> {
                 vk,
                 r,
                 &adj,
-                &|j, x| sl.f(sl.n_obs + j, x),
-                sl.n_obs,
+                &|j, x| sl.f(j, x),
+                sl.n_rows,
                 lb,
                 tangent,
                 &mut rows,

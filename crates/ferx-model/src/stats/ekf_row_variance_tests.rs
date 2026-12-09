@@ -11,7 +11,7 @@
 //! form outside both engines (T4: the scalar Riccati recursion of a 1-state linear SDE), and
 //! (c) bit-identity of the plain path with the pre-#3126 formula (T5).
 //!
-//! Every assertion here runs at fixed η on `ekf_p_obs` / `individual_nll` (the value path); the
+//! Every assertion here runs at fixed η on `ekf_rows` / `individual_nll` (the value path); the
 //! dual twin is pinned by `sens::ode_adjoint_tests` (`sde_row_variance_*`).
 
 use super::*;
@@ -63,12 +63,12 @@ fn subject_for(m: &CompiledModel) -> Subject {
     s
 }
 
-/// `ekf_p_obs` as every production caller invokes it: the caller's own magnitude matrix and
-/// the parameter set's live correlations.
+/// The variance half of `ekf_rows` as every production caller invokes it: the caller's own
+/// magnitude matrix and the parameter set's live correlations.
 fn p_obs(m: &CompiledModel, s: &Subject, eta: &[f64], sigma: &[f64]) -> Vec<f64> {
     let p = &m.default_params;
     let mult = m.ruv_obs_mult(s, &p.theta);
-    ekf_p_obs(m, s, &p.theta, eta, sigma, &p.residual_correlations, mult.as_deref())
+    ekf_rows(m, s, &p.theta, eta, sigma, &p.residual_correlations, mult.as_deref()).1
 }
 
 /// Worst relative gap between two `p_obs` vectors, finite-asserted before the fold.
@@ -155,21 +155,28 @@ fn ekf_p_obs_reads_the_iiv_on_ruv_scale() {
 }
 
 /// A 1-state linear SDE (`d/dt(central) = −ke·central`, bolus 100 at 0, diffusion `q`), whose
-/// filter is exact in closed form: between records `P ← P·e^{−2keΔ} + q/(2ke)·(1 − e^{−2keΔ})`
-/// (the scalar Riccati solution), and at a record `P⁺ = P·R/(P + R)` with `R = r(f(t))`,
-/// `f(t) = 100·e^{−ke·t}`. Returns the pre-update `P` at each record — computed here, outside
-/// both engines.
-fn riccati_closed_form(ke: f64, q: f64, times: &[f64], r: impl Fn(f64) -> f64) -> Vec<f64> {
-    let (mut p, mut t0, mut out) = (0.0f64, 0.0f64, Vec::new());
-    for &t in times {
+/// filter is exact in closed form: between records the mean decays, `x ← x·e^{−keΔ}`, and
+/// `P ← P·e^{−2keΔ} + q/(2ke)·(1 − e^{−2keΔ})` (the scalar Riccati solution); at a record
+/// `y` with `R = r(x)` the gain `K = P/(P + R)` moves the mean, `x ← x + K·(y − x)`, and
+/// `P⁺ = P·R/(P + R)` (#1285). Returns the pre-update `(x, P)` at each record — computed
+/// here, outside both engines.
+fn riccati_closed_form(
+    ke: f64, q: f64, times: &[f64], ys: &[f64], r: impl Fn(f64) -> f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let (mut x, mut p, mut t0) = (100.0f64, 0.0f64, 0.0f64);
+    let (mut xs, mut ps) = (Vec::new(), Vec::new());
+    for (&t, &y) in times.iter().zip(ys) {
+        x *= (-ke * (t - t0)).exp();
         let d = (-2.0 * ke * (t - t0)).exp();
         p = p * d + q / (2.0 * ke) * (1.0 - d);
-        out.push(p);
-        let rv = r(100.0 * (-ke * t).exp());
+        xs.push(x);
+        ps.push(p);
+        let rv = r(x);
+        x += p / (p + rv) * (y - x);
         p = p * rv / (p + rv);
         t0 = t;
     }
-    out
+    (xs, ps)
 }
 
 fn linear_sde(params: &str, error: &str) -> (CompiledModel, Subject) {
@@ -235,8 +242,8 @@ fn ekf_p_obs_matches_the_closed_form_riccati_per_row_term() {
     for (name, params, error, r, r_old) in cases {
         let (m, s) = linear_sde(params, error);
         let got = p_obs(&m, &s, &[0.0], &m.default_params.sigma.values);
-        let want = riccati_closed_form(ke, 20.0, &times, &r);
-        let old = riccati_closed_form(ke, 20.0, &times, &r_old);
+        let want = riccati_closed_form(ke, 20.0, &times, &s.observations, &r).1;
+        let old = riccati_closed_form(ke, 20.0, &times, &s.observations, &r_old).1;
         let gap = worst_rel(&got, &want);
         let control = worst_rel(&got, &old);
         eprintln!("T4 {name}: gap {gap:.3e}, pre-#3126 control {control:.3e}, {got:?}");
@@ -252,7 +259,7 @@ fn ekf_p_obs_matches_the_closed_form_riccati_per_row_term() {
 
 /// T5: with no row, no ρ and no `iiv_on_ruv`, the filter's `R` and `p_obs` are bit-identical to
 /// the pre-#3126 formula — the public `ode_predictions_ekf_with_diffusion` fed
-/// `residual_variance(error_model, f, σ)`, the closure `ekf_p_obs` used to pass. Proportional
+/// `residual_variance(error_model, f, σ)`, the closure `ekf_rows` used to pass. Proportional
 /// and diagonal combined.
 ///
 /// `R` is asserted directly, over a sweep of `f`: a 1-ULP change in `R` does not reach `p_obs`
@@ -336,7 +343,7 @@ fn individual_nll_agrees_on_the_degenerate_row_pairs() {
     }
 }
 
-/// The other three `ekf_p_obs` callers on the same degenerate pair (review round 1, finding
+/// The other three `ekf_rows` callers on the same degenerate pair (review round 1, finding
 /// 1): the IOV linearized FOCEI marginal (`foce_subject_nll_iov_cov` →
 /// `foce_subject_nll_iov_linearized_split`), the IOV inner objective (`individual_nll_iov` →
 /// `individual_nll_iov_frozen_in`) and the post-fit per-record terms
@@ -406,4 +413,49 @@ fn iov_and_postfit_callers_read_the_row() {
             "conditional_obs_neg2ll_terms drops the row at record {j}: {x} vs {y}"
         );
     }
+}
+
+/// #1285's straddle: two subjects with the same residuals about the ODE path in magnitude,
+/// and different autocorrelation (`+a, +a, +a` against `+a, −a, +a`). On this linear model
+/// with an additive `R` the filter's `p_obs` does not depend on the data, so the
+/// variance-inflated objective that scored `y − f_ode` against `R + P` gives the pair **the
+/// same** value — it could not see the serial correlation the `[diffusion]` term models. The
+/// state-space objective scores the innovations `y − ŷ`, where `ŷ` carries the previous
+/// records' corrections, so a persistent deviation is predicted and an alternating one is not:
+/// the pair must differ.
+///
+/// Measured (macOS arm64): old form 14.1626 for both (bit-equal); `individual_nll` 5.355
+/// (persistent) against 6.962 (alternating), a gap of 1.61. Bound: a gap above 1. Mutation: deleting the mean correction in `kalman_update`
+/// makes the new pair equal and fails the second assertion.
+#[test]
+fn ekf_objective_sees_autocorrelation_the_variance_inflated_one_did_not() {
+    let (m, base) = linear_sde("  sigma ADD_ERR ~ 2.0 (sd)\n", "DV ~ additive(ADD_ERR)");
+    let p = &m.default_params;
+    let ode: Vec<f64> = base.obs_times.iter().map(|t| 100.0 * (-0.05 * t).exp()).collect();
+    let with = |signs: [f64; 3]| {
+        let mut s = base.clone();
+        s.observations = ode.iter().zip(signs).map(|(f, g)| f + 6.0 * g).collect();
+        s
+    };
+    let (a, b) = (with([1.0, 1.0, 1.0]), with([1.0, -1.0, 1.0]));
+    let rows = |s: &Subject| p_obs(&m, s, &[0.0], &p.sigma.values);
+    let (pa, pb) = (rows(&a), rows(&b));
+    assert_eq!(pa, pb, "premise: on a linear additive model p_obs does not see the data");
+    let r = p.sigma.values[0] * p.sigma.values[0];
+    let old = |s: &Subject, pv: &[f64]| -> f64 {
+        s.observations
+            .iter()
+            .zip(&ode)
+            .zip(pv)
+            .map(|((y, f), pj)| (r + pj).ln() + (y - f).powi(2) / (r + pj))
+            .sum()
+    };
+    let (oa, ob) = (old(&a, &pa), old(&b, &pb));
+    let na = individual_nll(&m, &a, &p.theta, &[0.0], &p.omega, &p.sigma.values);
+    let nb = individual_nll(&m, &b, &p.theta, &[0.0], &p.omega, &p.sigma.values);
+    eprintln!("#1285 straddle: old {oa} / {ob}, new {na} / {nb}");
+    assert!(na.is_finite() && nb.is_finite(), "{na} {nb}");
+    assert!((oa - ob).abs() <= 1e-12 * oa.abs(), "the old form is blind: {oa} vs {ob}");
+    assert!((na - nb).abs() > 1.0, "the filter must see the autocorrelation: {na} vs {nb}");
+    assert!(na < nb, "a persistent deviation is the one the filter predicts: {na} vs {nb}");
 }

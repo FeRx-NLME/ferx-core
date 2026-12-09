@@ -1207,6 +1207,7 @@ fn run_map_multistart(
         n_fallback: results.iter().filter(|r| r.used_fallback).count(),
         n_nm_polished: results.iter().filter(|r| r.nm_polished).count(),
         n_start_rejected: results.iter().filter(|r| r.hard_reject).count(),
+        iov_scan_moved: Vec::new(),
     };
     let eta_hats: Vec<DVector<f64>> = results.iter().map(|r| r.eta.clone()).collect();
     let h_matrices: Vec<DMatrix<f64>> = results.iter().map(|r| r.h_matrix.clone()).collect();

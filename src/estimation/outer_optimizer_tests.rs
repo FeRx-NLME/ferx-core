@@ -92,6 +92,7 @@ fn ebe_guard_rejects_on_hard_reject_and_fraction() {
         n_fallback: 0,
         n_nm_polished: 0,
         n_start_rejected,
+        iov_scan_moved: Vec::new(),
     };
 
     // A single hard reject forces rejection even with a finite OFV, zero unconverged
@@ -756,6 +757,7 @@ fn fresh_state() -> NloptState {
     NloptState {
         cached_etas: Vec::new(),
         cached_etas_kind: PrevEtas::Placeholder,
+        preflight_scan_moved: None,
         cached_h_mats: Vec::new(),
         cached_etas_by_class: Vec::new(),
         best_ofv: 0.0,
@@ -10159,6 +10161,7 @@ fn an_absorbed_cold_incumbent_is_not_displaced_by_a_point_between_the_two() {
         kappas: vec![Vec::new(); 2],
         class_etas: Vec::new(),
         scores: None,
+        kappa_seeded: vec![true; 2],
     };
     let mut held = Some(warm(1.0));
     let mut last_gradient = Some(vec![1.0, 2.0, 3.0]);
@@ -10626,7 +10629,7 @@ fn first_evaluation_seeded_from_preflight_skips_the_multistart() {
         "pre-flight ran {pre} multi-starts on {} subjects",
         pop.subjects.len()
     );
-    let leg = |seed: Option<&[DVector<f64>]>| {
+    let leg = |seed: Option<&PreflightModes>| {
         count_multistarts(|| {
             optimize_nlopt_once(
                 &model,
@@ -10755,7 +10758,7 @@ fn an_exactly_zero_preflight_mode_still_skips_the_first_eval_multistart() {
     empty.occasions.clear();
     for optimizer in REUSE_OPTIMIZERS {
         let m = measure_preflight_reuse(&make_model(), &pop, optimizer, 200);
-        let etas = m.preflight.etas.as_ref().expect("every subject converged");
+        let etas = &m.preflight.etas.as_ref().expect("every subject converged").etas;
         assert!(
             etas[3].iter().all(|&v| v == 0.0),
             "fixture: the empty subject's mode must be exactly zero, got {:?}",
@@ -11293,7 +11296,8 @@ fn assert_first_eval_starts_at_preflight_mode(
                     false,
                 )
                 .etas
-                .unwrap_or_else(|| panic!("{label}: every subject converged"));
+                .unwrap_or_else(|| panic!("{label}: every subject converged"))
+                .etas;
                 let nll = run_inner_loop_and_nll_prepared(
                     &model,
                     &pop,
@@ -11389,7 +11393,9 @@ fn preflight_etas_stack_kappa_only_for_subjects_with_kappa_cells() {
     let preflight = |model: &CompiledModel, pop: &Population, opts: &FitOptions| {
         let declines = OuterFdDeclineLog::new(pop.subjects.len());
         on_one_thread(|| {
-            freeze_flat_thetas(model, pop, &model.default_params, opts, &declines, false).etas
+            freeze_flat_thetas(model, pop, &model.default_params, opts, &declines, false)
+                .etas
+                .map(|m| m.etas)
         })
     };
     let bits = |v: &DVector<f64>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
@@ -11720,6 +11726,7 @@ fn identity_probe_objective_applies_the_ebe_guard() {
         n_fallback: 0,
         n_nm_polished: 0,
         n_start_rejected,
+        iov_scan_moved: Vec::new(),
     };
     let at = |raw: f64, s: InnerLoopStats| identity_probe_objective(raw, &s, 20, 0.1);
     assert_eq!(at(-100.0, stats(2, 0)), -100.0, "2 of 20 is the bar, not past it");
@@ -11752,6 +11759,7 @@ fn a_probe_the_ebe_guard_rejects_scales_the_theta() {
                     n_fallback: 0,
                     n_nm_polished: 0,
                     n_start_rejected: 0,
+                    iov_scan_moved: Vec::new(),
                 };
                 identity_probe_objective(f(i, v), &s, 20, 0.1)
             },
@@ -12746,17 +12754,20 @@ fn gauss_newton_trial_starts_at_previous_iov_mode() {
     assert_eq!(counts, WarmCounts { iov: 2, plain: 1 }, "warfarin_iov gn");
 }
 
-/// #2508, #3176: on an ODE + IOV model the FOCE/FOCEI outer caches hand the next evaluation
-/// `η̂` with the κ seed the pass itself was handed, not the pass's own κ̂ — the other side of
+/// #2508, #3176, #3386: on an ODE + IOV model the FOCE/FOCEI outer caches hand the next
+/// evaluation `η̂` with the κ seed the pass itself was handed, never the pass's own κ̂, and
+/// only to a subject whose cold, scanned solve moved it — the other side of
 /// `outer_cache_warm_starts`'s gate from the closed-form tests above, which run the same
 /// optimizers on the same data and must see κ̂ carried. Pass `a` is handed the pre-flight's
-/// joint modes, whose κ̂ is the seed (a cold, scanned solve); the seed must be non-zero, or a
-/// held seed would read as a restart at 0 (the pre-#3176 behaviour, which never re-scanned).
+/// joint modes, whose κ̂ is the seed; the pre-flight's own pass says which subjects its scan
+/// moved. A moved subject's seed must be non-zero, or a held seed would read as a restart
+/// at 0 (the pre-#3176 behaviour); every other IOV subject starts `b` at η̂ alone, κ at 0
+/// (#3386). Returns `(seeded, unseeded)` IOV subjects, so a caller can pin both sides.
 fn assert_next_pass_holds_the_kappa_seed(
-    label: &str, run: impl FnOnce(&CompiledModel, &Population, &FitOptions) + Send,
-) {
+    label: &str, (model, pop, opts): (CompiledModel, Population, FitOptions),
+    run: impl FnOnce(&CompiledModel, &Population, &FitOptions) + Send,
+) -> (usize, usize) {
     use crate::estimation::inner_optimizer::record_inner_solves;
-    let (model, pop, opts) = warfarin_iov_ode_fixture();
     // Every subject's start in pass `b` is the object under test, so the pass must be solved
     // in full. On this fixture NLopt's second evaluation is a trial the EBE guard rejects,
     // and the #2709 stop would leave its later subjects unsolved: switched off here (inside
@@ -12774,7 +12785,7 @@ fn assert_next_pass_holds_the_kappa_seed(
         .unwrap_or_else(|| panic!("{label}: no pass was handed the pre-flight's modes"))
         .pass;
     let b = a + 1;
-    let mut n_iov = 0;
+    let (mut seeded, mut unseeded) = (0, 0);
     for subject in &pop.subjects {
         let of = |k: usize| {
             rec.passes
@@ -12792,24 +12803,28 @@ fn assert_next_pass_holds_the_kappa_seed(
             .as_deref()
             .unwrap_or_else(|| panic!("{label}: subject {}: pass {b} is cold", subject.id));
         let n_eta = prev.eta.len();
-        let expected: Vec<u64> =
-            prev.eta.iter().chain(&held[n_eta.min(held.len())..]).map(|x| x.to_bits()).collect();
-        let init_bits: Vec<u64> = init.iter().map(|x| x.to_bits()).collect();
-        assert_eq!(
-            init_bits, expected,
-            "{label}: subject {}: pass {b} was handed {init:?}, not pass {a}'s η̂ {:?} with the \
-             κ seed of {held:?}",
-            subject.id, prev.eta
-        );
         if prev.kappas.is_empty() {
             assert_eq!(init.len(), n_eta, "{label}: subject {}: no κ, η̂ alone", subject.id);
             continue;
         }
-        n_iov += 1;
-        assert!(
-            held[n_eta..].iter().any(|&v| v != 0.0),
-            "{label}: subject {}: fixture: the κ seed is 0, so a restart at 0 cannot show",
-            subject.id
+        // The pre-flight's pass: the one whose modes pass `a` was handed whole.
+        let preflight = rec
+            .passes
+            .iter()
+            .find(|p| {
+                p.pass < a
+                    && p.subject == subject.id
+                    && p.eta.iter().chain(p.kappas.iter().flatten()).eq(held.iter())
+            })
+            .unwrap_or_else(|| panic!("{label}: subject {}: no pre-flight pass", subject.id));
+        let kept = if preflight.scan_moved { &held[n_eta..] } else { &[][..] };
+        let expected: Vec<u64> = prev.eta.iter().chain(kept).map(|x| x.to_bits()).collect();
+        let init_bits: Vec<u64> = init.iter().map(|x| x.to_bits()).collect();
+        assert_eq!(
+            init_bits, expected,
+            "{label}: subject {} (scan moved: {}): pass {b} was handed {init:?}, not pass {a}'s \
+             η̂ {:?} with the κ seed of {held:?} where the scan moved it",
+            subject.id, preflight.scan_moved, prev.eta
         );
         let start = rec
             .starts
@@ -12817,25 +12832,75 @@ fn assert_next_pass_holds_the_kappa_seed(
             .find(|s| s.pass == Some(b) && s.subject == subject.id)
             .unwrap_or_else(|| panic!("{label}: subject {}: no IOV start in pass {b}", subject.id));
         let start_kappas: Vec<f64> = start.kappas.iter().flatten().copied().collect();
-        assert_eq!(
-            start_kappas,
-            held[n_eta..],
-            "{label}: subject {}: pass {b} started κ at {:?}, not at the seed",
-            subject.id,
-            start.kappas
-        );
+        if preflight.scan_moved {
+            seeded += 1;
+            assert!(
+                held[n_eta..].iter().any(|&v| v != 0.0),
+                "{label}: subject {}: fixture: the κ seed is 0, so a restart at 0 cannot show",
+                subject.id
+            );
+            assert_eq!(
+                start_kappas,
+                held[n_eta..],
+                "{label}: subject {}: pass {b} started κ at {:?}, not at the seed",
+                subject.id,
+                start.kappas
+            );
+        } else {
+            unseeded += 1;
+            assert!(
+                held[n_eta..].iter().any(|&v| v != 0.0) && start_kappas.iter().all(|&v| v == 0.0),
+                "{label}: subject {}: pass {b} must restart a non-zero κ̂ {:?} at 0, started at \
+                 {:?}",
+                subject.id,
+                &held[n_eta..],
+                start.kappas
+            );
+        }
     }
-    assert_eq!(n_iov, 2, "{label}: both sides of the has-κ gate");
+    (seeded, unseeded)
+}
+
+/// `iov_kappa_two_mode` (#2730) written as `[odes]`, on its subject 1 (the pre-flight's scan
+/// moves its second occasion's κ to the deep mode) and subject 2 (unimodal).
+fn two_mode_ode_fixture() -> (CompiledModel, Population, FitOptions) {
+    let src = include_str!("../../nonmem_anchor/iov_kappa_two_mode.ferx");
+    let pk = "  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n";
+    assert_eq!(src.matches(pk).count(), 1, "anchor {pk:?} moved");
+    let src = src.replacen(
+        pk,
+        "  ode(obs_cmt=central, states=[depot, central])\n\n[odes]\n  d/dt(depot) = -KA * depot\n  \
+         d/dt(central) = KA * depot - (CL/V) * central\n\n[scaling]\n  y = central / V\n",
+        1,
+    );
+    let (model, pop, opts) = load_iov_fixture(&src, "nonmem_anchor/iov_kappa_two_mode.csv", 2);
+    assert!(model.ode_spec.is_some() && model.n_kappa > 0, "fixture: must be an ODE + IOV model");
+    assert_eq!(pop.subjects.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["1", "2"]);
+    (model, pop, opts)
 }
 
 #[test]
 fn nlopt_eval_holds_the_kappa_seed_on_an_ode_iov_model() {
-    assert_next_pass_holds_the_kappa_seed("warfarin_iov_ode nlopt", nlopt_second_eval);
+    let label = "warfarin_iov_ode nlopt";
+    let got =
+        assert_next_pass_holds_the_kappa_seed(label, warfarin_iov_ode_fixture(), nlopt_second_eval);
+    assert_eq!(got, (0, 2), "{label}: no subject's scan moves, both stay η̂ alone (#3386)");
+    let label = "iov_kappa_two_mode ode nlopt";
+    let got =
+        assert_next_pass_holds_the_kappa_seed(label, two_mode_ode_fixture(), nlopt_second_eval);
+    assert_eq!(got, (1, 1), "{label}: subject 1 seeded, subject 2 not (#3176, #3386)");
 }
 
 #[test]
 fn bfgs_probe_holds_the_kappa_seed_on_an_ode_iov_model() {
-    assert_next_pass_holds_the_kappa_seed("warfarin_iov_ode bfgs", bfgs_first_probe);
+    let label = "warfarin_iov_ode bfgs";
+    let got =
+        assert_next_pass_holds_the_kappa_seed(label, warfarin_iov_ode_fixture(), bfgs_first_probe);
+    assert_eq!(got, (0, 2), "{label}: no subject's scan moves, both stay η̂ alone (#3386)");
+    let label = "iov_kappa_two_mode ode bfgs";
+    let got =
+        assert_next_pass_holds_the_kappa_seed(label, two_mode_ode_fixture(), bfgs_first_probe);
+    assert_eq!(got, (1, 1), "{label}: subject 1 seeded, subject 2 not (#3176, #3386)");
 }
 
 /// #2261, the other side of the gate on a whole model: with no κ declared anywhere, every
@@ -16379,18 +16444,21 @@ fn a_quadrature_polish_that_cannot_take_its_predicted_gain_is_stalled() {
     assert!(w.contains("3.830e1") && w.contains("not reported as converged"), "{w}");
 }
 
-/// #2675, #3176: `outer_cache_warm_starts` hands every model the joint `η̂ ++ κ̂` start
-/// (#2261), except that on ODE + IOV the κ part is the seed `held` carries, not this pass's
-/// `κ̂` (#2508), and this pass's `κ̂` only where `held` is `None` or carries no κ.
+/// #2675, #3176, #3386: `outer_cache_warm_starts` hands every model the joint `η̂ ++ κ̂`
+/// start (#2261), except that on ODE + IOV a subject's κ part is a seed or nothing (#2508):
+/// the seed `held` carries, or this pass's `κ̂` where `held` is `None`, and only for a
+/// subject whose cold scan moved it (`scan_moved`, or a seed in `held` when it is `None`).
 /// Three models differ only in the structural engine — same ω/κ/σ, same κ on CL — and
 /// cover both engine disjuncts of `is_ode_iov` plus its negative: a user `[odes]` model
 /// (`ode_spec`), a closed-form transit model whose IOV routes to an ODE twin
 /// (`absorption_ode_equivalent`, #814), and a closed-form oral model (neither). Each
 /// leg's routing is asserted, so the set cannot silently collapse onto one arm.
 /// Mutations this kills: the ODE + IOV arm ignoring `held` (`joint_warm_starts`); the
-/// closed-form arm reading `held`; the seed taken from this pass's `κ̂`; an η̂-only `held`
-/// read as a seed; and the helper's `is_ode_iov(model)` narrowed to
-/// `n_kappa > 0 && ode_spec.is_some()` (transit leg).
+/// closed-form arm reading `held` or `scan_moved`; the seed taken from this pass's `κ̂`; an
+/// η̂-only `held` read as a seed, or as a licence to hand this pass's `κ̂` (the #3359 rule);
+/// `scan_moved` ignored (every subject seeded, #3386) or read off the wrong subject; and the
+/// helper's `is_ode_iov(model)` narrowed to `n_kappa > 0 && ode_spec.is_some()` (transit
+/// leg).
 #[test]
 fn outer_cache_warm_starts_hold_the_kappa_seed_only_on_an_ode_iov_model() {
     use crate::estimation::inner_optimizer::is_ode_iov;
@@ -16463,38 +16531,57 @@ fn outer_cache_warm_starts_hold_the_kappa_seed_only_on_an_ode_iov_model() {
         DVector::from_vec(vec![0.11, -0.12, 0.13, 5.1]),
         DVector::from_vec(vec![-0.21, 0.22, -0.23, -5.2, 5.3]),
     ];
+    let bare = ehs.clone();
     for (name, m) in [("ODE + IOV", &ode), ("transit + IOV (ODE twin)", &transit)] {
+        let warm = |held: Option<&[DVector<f64>]>, moved: Option<&[bool]>| {
+            outer_cache_warm_starts(m, &ehs, &kappas, held, moved)
+        };
+        assert_eq!(warm(Some(&held), None), seeded, "{name}: η̂ from this pass, κ from the seed");
         assert_eq!(
-            outer_cache_warm_starts(m, &ehs, &kappas, Some(&held)),
-            seeded,
-            "{name}: η̂ from this pass, κ from the held seed (#3176)"
+            warm(Some(&ehs), None),
+            bare,
+            "{name}: a held start without κ stays η̂ alone, not this pass's κ̂ (#3386)"
         );
         assert_eq!(
-            outer_cache_warm_starts(m, &ehs, &kappas, None),
-            joint,
-            "{name}: a pass from the placeholder seeds κ with its own κ̂ (#3176)"
+            warm(Some(&[held[0].clone(), ehs[1].clone()]), None),
+            vec![seeded[0].clone(), ehs[1].clone()],
+            "{name}: the held rule is per subject (#3386)"
         );
         assert_eq!(
-            outer_cache_warm_starts(m, &ehs, &kappas, Some(&ehs)),
-            joint,
-            "{name}: a held start without κ is no seed (#3176)"
+            warm(None, Some(&[true, false])),
+            vec![joint[0].clone(), ehs[1].clone()],
+            "{name}: a cold pass seeds with its own κ̂ only where its scan moved (#3386)"
+        );
+        assert_eq!(
+            warm(None, Some(&[false, true])),
+            vec![ehs[0].clone(), joint[1].clone()],
+            "{name}: the scan's flags are read per subject (#3386)"
+        );
+        assert_eq!(warm(None, None), bare, "{name}: no flags and nothing held seeds no one");
+        assert_eq!(warm(None, Some(&[])), bare, "{name}: a subject no flag covers is unseeded");
+        assert_eq!(
+            warm(Some(&held), Some(&[false, true])),
+            vec![ehs[0].clone(), seeded[1].clone()],
+            "{name}: pre-flight modes held whole keep the κ of the subjects its scan moved"
         );
     }
     assert_eq!(
-        outer_cache_warm_starts(&closed, &ehs, &kappas, Some(&held)),
+        outer_cache_warm_starts(&closed, &ehs, &kappas, Some(&held), Some(&[false, false])),
         joint,
         "closed-form IOV: warm start is η̂ then every cell's κ̂, whatever was held (#2261)"
     );
 
     // A mixture's cache goes class by class through the same rule (#3176 review): class 0 is
-    // held with a seed, class 1 was held without κ, so it takes its own κ̂. Swapping the
-    // classes' `held` or `kappas` reddens this.
+    // held with a seed, class 1 was held without κ, so it stays η̂ alone; from a cold pass each
+    // class reads its own scan's flags. Swapping the classes' `held`, `kappas` or
+    // `scan_moved` reddens this.
     let other_kappas = vec![
         vec![DVector::from_vec(vec![0.61])],
         vec![DVector::from_vec(vec![-0.71]), DVector::from_vec(vec![0.72])],
     ];
     let modes = crate::estimation::mixture::MixtureClassModes {
         kappas: vec![kappas.clone(), other_kappas],
+        scan_moved: vec![vec![true, false], vec![false, true]],
     };
     let by_class = vec![ehs.clone(), ehs.clone()];
     let held_by_class = vec![held.clone(), ehs.clone()];
@@ -16504,13 +16591,13 @@ fn outer_cache_warm_starts_hold_the_kappa_seed_only_on_an_ode_iov_model() {
     ];
     assert_eq!(
         mixture_cache_warm_starts(&ode, &by_class, &modes, Some(&held_by_class)),
-        vec![seeded.clone(), class_1.clone()],
-        "ODE + IOV mixture: each class seeded from its own held start"
+        vec![seeded.clone(), bare.clone()],
+        "ODE + IOV mixture: each class keeps its own held seed, or none"
     );
     assert_eq!(
         mixture_cache_warm_starts(&ode, &by_class, &modes, None),
-        vec![joint.clone(), class_1.clone()],
-        "ODE + IOV mixture from a cold pass: each class's own κ̂"
+        vec![vec![joint[0].clone(), ehs[1].clone()], vec![ehs[0].clone(), class_1[1].clone()]],
+        "ODE + IOV mixture from a cold pass: each class's own κ̂ where its own scan moved"
     );
     assert_eq!(
         mixture_cache_warm_starts(&closed, &by_class, &modes, Some(&held_by_class)),
@@ -16837,6 +16924,7 @@ mod guard_stop {
             hard_reject: true,
             screen_moved: false,
             twin_moved: false,
+            iov_scan_moved: false,
             ipreds: None,
         };
         stop.record(&population.subjects[0], &rejected);
@@ -16927,6 +17015,7 @@ mod guard_stop {
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            iov_scan_moved: false,
             ipreds: None,
         };
         let subject = Subject { id: "1".into(), observations: vec![1.0; 4], ..Default::default() };
@@ -16936,6 +17025,7 @@ mod guard_stop {
             n_fallback: 2,
             n_nm_polished: 0,
             n_start_rejected: 8,
+            iov_scan_moved: Vec::new(),
         };
         let stop = GuardStop::new(10, 1, 0.1);
         stop.record(&subject, &unconverged);
