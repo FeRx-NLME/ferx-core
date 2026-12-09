@@ -47,6 +47,7 @@ Add `sir = true` to the `[fit_options]` block. The covariance step must also be 
 | `sir_resamples` | `250` | Number of resampled vectors (m). Must be less than `sir_samples` |
 | `sir_seed` | `12345` | RNG seed for reproducibility |
 | `sir_keep_samples` | `false` | Retain the resampled parameter vectors on `FitResult.sir_resamples_packed`, with one name, block and packing per column on `FitResult.sir_resamples_columns` (see [Column descriptors](parameterization.qmd#column-descriptors)). Required for `simulate_with_uncertainty()` with `UncertaintyMethod::Sir`. Adds `n_resamples × n_packed × 8` bytes to the result |
+| `sir_keep_diagnostics` | `false` | Retain the per-draw record on `FitResult.sir_diagnostics`: every proposal draw, its ΔOFV, weight and outcome, and the resampling order (see [Per-draw diagnostics](#per-draw-diagnostics)). Adds about `sir_samples × (n_packed + 4) × 8` bytes to the result (10,000 draws of 50 parameters: 4 MB) |
 | `sir_df` | `5.0` | Degrees of freedom ν for the Student-t proposal. Heavier tails (small ν) improve ESS for parameters near boundaries such as omega variances. `normal` (or `mvn`) selects a multivariate-normal proposal (ν = ∞, #1819). Dosne (2017) recommends ν=5. |
 | `sir_scale` | `packed` | The scale the target is flat on: `packed` (log-sd for variances) or `natural` (variances, the PsN convention). See [Choosing the target scale](#choosing-the-target-scale) |
 
@@ -72,6 +73,30 @@ $$
 With the vectors retained (`sir_keep_samples = true`), a consumer reproduces the intervals from `FitResult.sir_resamples_packed`, or the `.fitrx` bundle's resamples, and can compute them at other levels the same way. In R, for a column `x` of unpacked natural-scale values, `quantile(x, c(0.025, 0.975))` (type 7 is the default) matches `sir_ci_*` to rounding.
 
 Before #1864 the bounds were nearest-rank values, `x[floor(0.025 n)]` and `x[ceil(0.975 n)]` (0-based). That rule is asymmetric: at $n = 200$ it took the 6th smallest and the 4th largest draw, so the interval sat one rank high and held 192 of the 200 draws, not 195. No standard quantile definition reproduces it.
+
+### Per-draw diagnostics
+
+With `sir_keep_diagnostics = true` the fit keeps the whole run on `FitResult.sir_diagnostics` (a `SirDiagnostics`), and the `.fitrx` bundle carries it under `sir.diagnostics` ([#3540](https://github.com/FeRx-NLME/ferx-core/issues/3540)). It holds what a standard SIR report draws on: ΔOFV distributions of proposal and resampled draws, proposal-versus-resample comparisons, resampling proportions per proposal-quantile bin, weight concentration and invalid-draw counts. ferx exposes the data and does not draw these plots.
+
+Each per-draw field has one entry per proposal draw, in draw order:
+
+| Field | Content |
+|-------|---------|
+| `columns` | One descriptor per packed column, as for `sir_resamples_columns` (see [Column descriptors](parameterization.qmd#column-descriptors)) |
+| `draws_packed` | The proposal draw on the **packed** scale, FIX-ed coordinates at their estimate |
+| `dofv` | `ofv_k − ofv_hat`, with any prior penalty on both sides: the ΔOFV the weight scores. `NaN` for a draw never scored |
+| `log_proposal_density` | `log q_k − log q̂`, the proposal's log density relative to its centre. `NaN` for a draw never scored |
+| `log_jacobian` | The weight's log-Jacobian term relative to the estimate: the logit-θ draw-scale term, plus the natural-scale term under `sir_scale = natural`. `0` when neither applies; `NaN` for a draw never scored |
+| `log_weight` | The unnormalised log weight, `−dofv/2 + log_jacobian − log_proposal_density`. `−∞` for a draw that was not accepted |
+| `outcome` | `accepted`, `out_of_bounds` (with the first offending packed `index`), `inadmissible_values`, `non_finite_ofv`, `start_rejected` or `cancelled` |
+
+`ofv_hat` is the reference OFV the `dofv` are relative to: the data OFV at the estimates, plus the prior penalty when the model declares priors. `resampled_indices` lists the draw each resample came from, in resampling order (`sir_resamples` entries).
+
+The target the weights score is flat on the `sir_scale` the run used. Normalising `exp(log_weight − max(log_weight))` to sum 1 gives the weights the resampling used, and `1 / Σ w²` of those reproduces `sir_ess` exactly. `draws_packed[resampled_indices]` equals `sir_resamples_packed` when both are kept, so the intervals can be recomputed from the record as [above](#how-the-intervals-are-computed).
+
+ferx resamples **with replacement**, in proportion to the weights. A draw can appear in `resampled_indices` more than once. PsN resamples without replacement, so its "sample exhaustion" panel has no direct analogue here.
+
+`run_sir` keeps the record when the fit's SIR did, so `run_sir` on the fit with default options reproduces it.
 
 ## Diagnostics
 

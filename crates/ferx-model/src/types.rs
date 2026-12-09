@@ -8991,6 +8991,13 @@ pub struct FitResult {
     /// before #1863.
     #[serde(default)]
     pub sir_resamples_columns: Option<Vec<crate::estimation::parameterization::PackedColumn>>,
+    /// The per-draw SIR record (#3540): every proposal draw, its ΔOFV, proposal
+    /// density, Jacobian, log-weight and outcome, and the resampling order — what a
+    /// delta-OFV or resampling-proportion diagnostic is drawn from. `Some` only when
+    /// SIR ran with `FitOptions.sir_keep_diagnostics = true`; absent in `.fitrx`
+    /// bundles written before #3540. See [`SirDiagnostics`](crate::estimation::sir_settings::SirDiagnostics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sir_diagnostics: Option<crate::estimation::sir_settings::SirDiagnostics>,
     /// Importance-sampling marginal log-likelihood result. `Some` when an
     /// `Imp` stage ran in the method chain (`method = [..., imp]`). The
     /// `−2 log L_IS` value is lower-bias than the FOCE/Laplace `ofv` for
@@ -10534,6 +10541,12 @@ pub struct FitOptions {
     /// `simulate_with_uncertainty()`. Adds `n_resamples * n_packed * 8` bytes
     /// to the result; default `false`.
     pub sir_keep_samples: bool,
+    /// When `true` and SIR is enabled, the per-draw record of the SIR run
+    /// (every proposal draw, its ΔOFV, weight and outcome, and the resampling
+    /// order) is retained on `FitResult.sir_diagnostics` (#3540). Adds about
+    /// `sir_samples * (n_packed + 4) * 8` bytes to the result; default `false`.
+    /// Set via `[fit_options]` key `sir_keep_diagnostics`.
+    pub sir_keep_diagnostics: bool,
     /// Degrees of freedom for the Student-t SIR proposal distribution.
     /// Heavier tails than the normal improve ESS for parameters near boundaries
     /// (omega variances, constrained thetas). Default 5.0 follows Dosne (2017).
@@ -11037,6 +11050,7 @@ impl Default for FitOptions {
             sir_resamples: 250,
             sir_seed: None,
             sir_keep_samples: false,
+            sir_keep_diagnostics: false,
             sir_df: 5.0,
             sir_scale: SirScale::Packed,
             n_agq: 1,
@@ -12146,6 +12160,7 @@ pub fn framework_keys() -> &'static [&'static str] {
         "sir_resamples",
         "sir_seed",
         "sir_keep_samples",
+        "sir_keep_diagnostics",
         "sir_df",
         "sir_scale",
         "bloq_method",

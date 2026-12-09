@@ -29,7 +29,7 @@ use rand::{RngExt, SeedableRng};
 use rand_distr::{weighted::WeightedIndex, ChiSquared, Distribution, StandardNormal};
 
 pub(crate) use crate::estimation::sir_settings::percentile_ci;
-pub use crate::estimation::sir_settings::SirSettings;
+pub use crate::estimation::sir_settings::{SirDiagnostics, SirDrawOutcome, SirSettings};
 
 /// Results from the SIR procedure.
 #[derive(Debug, Clone)]
@@ -65,6 +65,9 @@ pub struct SirResult {
     /// — currently the rank deficiency and the bound-driven shrinkage the
     /// proposal needed (#1021). Empty on a clean run.
     pub warnings: Vec<String>,
+    /// The per-draw record (#3540), retained when
+    /// `FitOptions.sir_keep_diagnostics = true`. `None` otherwise.
+    pub diagnostics: Option<SirDiagnostics>,
     /// Every setting these draws were scored under, read off the options
     /// `run_sir_core` was handed — so it records what ran, including a value
     /// the caller tightened on the way in (an LTBS fit's `inner_tol`) (#1758).
@@ -434,22 +437,10 @@ fn heaviest_draw(
     HeaviestDraw { share, name: free_names[a].clone(), sd_units: t, value: values[free_idx[a]] }
 }
 
-/// Why a proposal sample contributed no weight. Tallied so a run in which
-/// *every* sample is rejected can say which check did the rejecting (#1021).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SampleOutcome {
-    Accepted,
-    /// Packed coordinate index that fell outside its bound.
-    OutOfBounds(usize),
-    /// In bounds, but failed `admissible_values`: a non-finite θ, or a
-    /// non-positive σ / Ω / κ variance.
-    InadmissibleValues,
-    NonFiniteOfv,
-    /// A subject was rejected at its inner start even when re-solved cold, so the draw has
-    /// no score ([`sir_draw_ofv`] returned `None`, #2382).
-    StartRejected,
-    Cancelled,
-}
+/// Why a proposal sample contributed no weight: the public per-draw outcome
+/// (#3540). Tallied so a run in which *every* sample is rejected can say which
+/// check did the rejecting (#1021).
+type SampleOutcome = SirDrawOutcome;
 
 /// A SIR proposal that has been made safe to sample from, plus a record of
 /// what had to be done to the raw covariance to get there.
@@ -800,7 +791,7 @@ fn all_invalid_weights_message(
     let mut per_coord: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for o in outcomes {
         match *o {
-            SampleOutcome::OutOfBounds(i) => {
+            SampleOutcome::OutOfBounds { index: i } => {
                 n_bounds += 1;
                 *per_coord.entry(i).or_insert(0) += 1;
             }
@@ -869,7 +860,7 @@ fn screen_draw(
         .zip(bounds.lower.iter().zip(bounds.upper.iter()))
         .position(|(&x, (&lo, &hi))| x < lo || x > hi);
     if let Some(i) = out_of_bounds {
-        return Err(SampleOutcome::OutOfBounds(i));
+        return Err(SampleOutcome::OutOfBounds { index: i });
     }
     let params_k = unpack_params(x_k, template);
     if !admissible_values(&params_k) {
@@ -1223,22 +1214,22 @@ fn run_sir_in_box(
             .map(|ofv| ofv + priors.penalty(x_k))
     };
 
-    let (log_weights, outcomes): (Vec<f64>, Vec<SampleOutcome>) =
+    let scored: Vec<(SampleOutcome, ScoredDraw)> =
         crate::par::map(samples.len().min(z_vectors.len()), |k| {
             let (x_k, z) = (&samples[k], &z_vectors[k]);
             if crate::cancel::is_cancelled(&options.cancel) {
-                return (f64::NEG_INFINITY, SampleOutcome::Cancelled);
+                return (SampleOutcome::Cancelled, ScoredDraw::UNSCORED);
             }
             let params_k = match screen_draw(x_k, &bounds, params) {
                 Ok(p) => p,
-                Err(outcome) => return (f64::NEG_INFINITY, outcome),
+                Err(outcome) => return (outcome, ScoredDraw::UNSCORED),
             };
 
             let Some(ofv_k) = ofv_at(&params_k, x_k) else {
-                return (f64::NEG_INFINITY, SampleOutcome::StartRejected);
+                return (SampleOutcome::StartRejected, ScoredDraw::UNSCORED);
             };
             if !ofv_k.is_finite() {
-                return (f64::NEG_INFINITY, SampleOutcome::NonFiniteOfv);
+                return (SampleOutcome::NonFiniteOfv, ScoredDraw::UNSCORED);
             }
 
             let dofv = ofv_k - ofv_hat;
@@ -1258,10 +1249,12 @@ fn run_sir_in_box(
             }
 
             // Importance weight: log w_k = -0.5 * dOFV_k + log|dx/dy| - log_q_k + log_q_hat
-            (-0.5 * dofv + log_jac - log_q_k + log_q_hat, SampleOutcome::Accepted)
-        })
-        .into_iter()
-        .unzip();
+            let log_weight = -0.5 * dofv + log_jac - log_q_k + log_q_hat;
+            let draw = ScoredDraw { log_weight, dofv, log_q: log_q_k - log_q_hat, log_jac };
+            (SampleOutcome::Accepted, draw)
+        });
+    let log_weights: Vec<f64> = scored.iter().map(|(_, s)| s.log_weight).collect();
+    let outcomes: Vec<SampleOutcome> = scored.iter().map(|(o, _)| *o).collect();
 
     // Step 2: Normalize weights using log-sum-exp trick
     let max_log_w =
@@ -1359,6 +1352,18 @@ fn run_sir_in_box(
     let ci_sigma: Vec<(f64, f64)> = sigma_samples.iter().map(|s| percentile_ci(s)).collect();
     let ci_kappa: Vec<(f64, f64)> = kappa_samples.iter().map(|s| percentile_ci(s)).collect();
 
+    let diagnostics = options.sir_keep_diagnostics.then(|| SirDiagnostics {
+        ofv_hat,
+        columns: coordinate_columns(params),
+        dofv: scored.iter().map(|(_, s)| s.dofv).collect(),
+        log_proposal_density: scored.iter().map(|(_, s)| s.log_q).collect(),
+        log_jacobian: scored.iter().map(|(_, s)| s.log_jac).collect(),
+        log_weight: log_weights.clone(),
+        outcome: outcomes.clone(),
+        draws_packed: samples.clone(),
+        resampled_indices: resampled_indices.clone(),
+    });
+
     let (resamples_packed, resamples_columns) = if options.sir_keep_samples {
         let draws = resampled_indices.iter().map(|&idx| samples[idx].clone()).collect();
         (Some(draws), Some(coordinate_columns(params)))
@@ -1376,7 +1381,26 @@ fn run_sir_in_box(
         resamples_columns,
         warnings,
         settings,
+        diagnostics,
     })
+}
+
+/// One draw's terms of its importance weight, as the weight loop scored them
+/// (#3540): the log-weight, and the parts the diagnostics record keeps.
+#[derive(Clone, Copy)]
+struct ScoredDraw {
+    log_weight: f64,
+    dofv: f64,
+    /// `log q_k − log q̂`.
+    log_q: f64,
+    log_jac: f64,
+}
+
+impl ScoredDraw {
+    /// A draw that earned no weight: never scored, so every term is `NaN` and the
+    /// log-weight `−∞`.
+    const UNSCORED: Self =
+        Self { log_weight: f64::NEG_INFINITY, dofv: f64::NAN, log_q: f64::NAN, log_jac: f64::NAN };
 }
 
 /// The **data** objective (−2 log L, no prior) SIR scores one draw with: the objective
@@ -1664,6 +1688,7 @@ mod tests {
             resamples_columns: None,
             warnings: Vec::new(),
             settings: SirSettings::default(),
+            diagnostics: None,
         };
         assert_eq!(r.kappa_ci(), None);
         r.ci_kappa = vec![(0.02, 0.12)];
@@ -2006,9 +2031,9 @@ mod tests {
     #[test]
     fn all_invalid_weights_message_reports_tally_and_offenders() {
         let outcomes = vec![
-            SampleOutcome::OutOfBounds(1),
-            SampleOutcome::OutOfBounds(1),
-            SampleOutcome::OutOfBounds(0),
+            SampleOutcome::OutOfBounds { index: 1 },
+            SampleOutcome::OutOfBounds { index: 1 },
+            SampleOutcome::OutOfBounds { index: 0 },
             SampleOutcome::NonFiniteOfv,
             SampleOutcome::InadmissibleValues,
         ];
@@ -2077,7 +2102,7 @@ mod tests {
 
         let mut outside = x_hat.clone();
         outside[1] = -6.0;
-        assert_eq!(screen(&outside, &bounds), Err(SampleOutcome::OutOfBounds(1)));
+        assert_eq!(screen(&outside, &bounds), Err(SampleOutcome::OutOfBounds { index: 1 }));
 
         // Packed layout: TVCL, SLOPE, TVV, ln L(ETA_CL), ln σ.
         let wide = PackedBounds {

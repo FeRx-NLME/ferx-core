@@ -13,6 +13,8 @@
 //! - `crate::io::serde_nan::vec_vec` for `Vec<Vec<f64>>`
 //! - `crate::io::serde_nan::opt`     for `Option<f64>`
 //! - `crate::io::serde_nan::opt_vec` for `Option<Vec<f64>>`
+//! - `crate::io::serde_nan::vec_neg_inf` for a `Vec<f64>` of log values whose
+//!   non-finite entries are `−∞` (SIR's log-weights)
 
 use serde::{Serialize, Serializer};
 
@@ -95,6 +97,23 @@ pub mod vec_vec {
             .into_iter()
             .map(|inner| inner.into_iter().map(|o| o.unwrap_or(f64::NAN)).collect())
             .collect())
+    }
+}
+
+/// `Vec<f64>` field of log values whose only non-finite entry is `−∞` (a zero
+/// weight): each non-finite element -> `null`, `null` -> `−∞`, so such a vector
+/// round-trips exactly.
+pub mod vec_neg_inf {
+    use super::NanNullSlice;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &Vec<f64>, ser: S) -> Result<S::Ok, S::Error> {
+        NanNullSlice(value.as_slice()).serialize(ser)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<f64>, D::Error> {
+        let opts: Vec<Option<f64>> = Vec::deserialize(de)?;
+        Ok(opts.into_iter().map(|o| o.unwrap_or(f64::NEG_INFINITY)).collect())
     }
 }
 

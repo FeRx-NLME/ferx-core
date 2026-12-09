@@ -311,6 +311,7 @@ pub fn empty_fit_result() -> FitResult {
         sir_ess: None,
         sir_resamples_packed: None,
         sir_resamples_columns: None,
+        sir_diagnostics: None,
         importance_sampling: None,
         saem_objective: None,
         impmap_trace: None,
