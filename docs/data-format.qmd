@@ -321,7 +321,11 @@ written `TIME` for `[individual_parameters]`. Measured against NONMEM 7.6.0
 (`nonmem_anchor/interleaved_tie.ctl`, `nonmem_anchor/tte_dose_tie.ctl`). Before
 [#2568](https://github.com/FeRx-NLME/ferx-core/issues/2568) such a record saw
 both doses, and a non-Gaussian record listed before a co-timed dose saw it.
-A tie that also holds a compartment on/off row keeps the older behaviour.
+A dose that would have to move past another event of the subject (one written
+less than 1e-10 after the tie) is refused with `E_TIE_TOO_CLOSE`; round the two
+`TIME`s apart or onto one value. At a tie that also holds a compartment on/off
+row, a non-Gaussian record is placed like an observation, but an observation
+between two doses there still sees both.
 
 ### NONMEM comparison
 
