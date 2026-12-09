@@ -1796,9 +1796,9 @@ fn order_cmt_toggle_ties(
 /// (#1909), as its parent row precedes them. Each record listed after a moved dose moves
 /// with it, so it still sees it.
 ///
-/// A record listed before **every** co-timed dose is already one ULP below the tie
-/// (#614) and is not in it here. That leaves an observation between two doses, and a
-/// non-Gaussian record before any dose. Ties carrying a compartment on/off row are
+/// A record listed before **every** co-timed dose goes one ULP below the tie instead: an
+/// observation already has (#614), and a non-Gaussian record does here. So a dose moves
+/// only for a record between two doses. Ties carrying a compartment on/off row are
 /// skipped (`order_cmt_toggle_ties` owns them).
 ///
 /// Returns `(written engine time, new engine time)` per moved level, for the `$PK`
@@ -1831,11 +1831,19 @@ fn order_dose_after_record_ties(
         tie.extend(
             (0..obs_times.len()).filter(|&j| obs_times[j] == t).map(|j| (obs_rec[j], Item::Obs(j))),
         );
-        tie.extend(
-            (0..records.len())
-                .filter(|&i| record_time(&records[i]) == t)
-                .map(|i| (record_rec[i], Item::Record(i))),
-        );
+        // A non-Gaussian record before every co-timed dose goes one ULP below the tie,
+        // as #614 moves an observation, so no dose moves for it.
+        let first_dose = tie.iter().map(|e| e.0).min().unwrap_or(usize::MAX);
+        for i in 0..records.len() {
+            if record_time(&records[i]) != t {
+                continue;
+            }
+            if record_rec[i] < first_dose {
+                set_record_time(&mut records[i], t.next_down());
+            } else {
+                tie.push((record_rec[i], Item::Record(i)));
+            }
+        }
         tie.sort_by_key(|e| e.0);
         let (mut level, mut read_here) = (t, false);
         for (_, item) in tie {
