@@ -341,7 +341,15 @@ pub struct OdeSolverOptions {
     /// rather than restarting or re-solving. Setting this to `false` restores the pre-#1080
     /// Part C behaviour — one method per segment, chosen at its start.
     pub auto_switch: bool,
+    /// Where a step must end (#3523), ascending and `INFINITY`-padded: the last time on the old
+    /// arm of each `[odes]` comparison of the clock with a literal (`ode_switch::clock_stops`).
+    /// A step across one is off by far more than the tolerance; [`integrate_dense_g`] ends a
+    /// span there, so every stage reads the old arm, and starts the next one ulp later.
+    pub clock_stops: [f64; CLOCK_STOPS],
 }
+
+/// How many [`OdeSolverOptions::clock_stops`] a model keeps; any later ones are stepped across.
+pub(crate) const CLOCK_STOPS: usize = 8;
 
 impl OdeSolverOptions {
     /// These options as a *stepping* driver should read them: [`OdeMethod::Linear`] becomes
@@ -373,6 +381,7 @@ impl Default for OdeSolverOptions {
             method: OdeMethod::Auto,
             stiff_abort_after: None,
             auto_switch: true,
+            clock_stops: [f64::INFINITY; CLOCK_STOPS],
         }
     }
 }
@@ -2240,15 +2249,27 @@ pub fn interp_idx_due(interp_at: &[f64], idx: usize, t_new: f64) -> bool {
 /// segment-start probe's verdict, or the named method, which is never switched away from.
 #[allow(clippy::too_many_arguments)]
 /// Non-recording: the adaptive driver decides on the value lane. A recording type never reaches it: `T::ode_segment` records the segment as a loop call (the f64 driver runs at run time) and returns before this code, except after the recording has already failed.
+///
+/// `resume` continues the lane hook's solve instead of starting it, and `end` takes the state
+/// the span ends with: both for `by_clock_stops`, which integrates a span with a clock stop in
+/// it as pieces.
 pub fn integrate_dense_g<T: PkNum>(
     method: OdeMethod, rhs: &RhsG<'_, T>, u0: &[T], t_span: (f64, f64), params: &[T],
     saveat: &[f64], interp_at: &[f64], opts: &OdeSolverOptions,
-    mut stats: Option<&mut OdeSolverStats>, auto_state: &mut OdeAutoSwitchState,
+    mut stats: Option<&mut OdeSolverStats>, auto_state: &mut OdeAutoSwitchState, resume: bool,
+    end: Option<&mut Vec<T>>,
 ) -> (Vec<SolPointG<T>>, Vec<SolPointG<T>>) {
     let n = u0.len();
     let (t0, tf) = t_span;
+    if !opts.clock_stops[0].is_infinite()
+        && (starts_on_clock_stop(opts, t0, saveat)
+            || next_clock_stop(opts, t0, tf, saveat).is_some())
+    {
+        let (s, i) = (saveat, interp_at);
+        return by_clock_stops(method, rhs, u0, t_span, params, s, i, opts, stats, auto_state);
+    }
     let hook = lane_hook::<T>();
-    if let Some(h) = &hook {
+    if let (Some(h), false) = (&hook, resume) {
         h.begin();
     }
 
@@ -2264,6 +2285,9 @@ pub fn integrate_dense_g<T: PkNum>(
                 })
                 .collect()
         };
+        if let Some(e) = end {
+            *e = u0.to_vec();
+        }
         return (at(saveat, false), at(interp_at, true));
     }
 
@@ -2675,8 +2699,68 @@ pub fn integrate_dense_g<T: PkNum>(
         interp_results.push(SolPointG { t: interp_at[interp_idx], u: tail.clone() });
         interp_idx += 1;
     }
+    if let Some(e) = end {
+        *e = u;
+    }
 
     (results, interp_results)
+}
+
+/// The next clock stop after `t` that a span ending at `tf` must end a piece on (#3523): not one
+/// whose new arm starts on a `saveat` time or at `tf`, where a step already ends and the next
+/// starts on it.
+fn next_clock_stop(opts: &OdeSolverOptions, t: f64, tf: f64, saveat: &[f64]) -> Option<f64> {
+    let ends = |s: f64| s.next_up() >= tf || saveat.contains(&s.next_up());
+    opts.clock_stops.iter().copied().find(|&s| s > t && !ends(s))
+}
+
+/// Whether a span from `t0` starts on a clock stop, so on its new arm one ulp later; not when a
+/// `saveat` time is at `t0` (the first step, `min_dt` long, then starts the new arm).
+fn starts_on_clock_stop(opts: &OdeSolverOptions, t0: f64, saveat: &[f64]) -> bool {
+    opts.clock_stops.contains(&t0) && saveat.first() != Some(&t0)
+}
+
+/// A span with a clock stop in it (#3523), integrated in pieces that end on the stops, each next
+/// piece from one ulp past its stop.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn by_clock_stops<T: PkNum>(
+    method: OdeMethod, rhs: &RhsG<'_, T>, u0: &[T], (t0, tf): (f64, f64), params: &[T],
+    saveat: &[f64], interp_at: &[f64], opts: &OdeSolverOptions,
+    mut stats: Option<&mut OdeSolverStats>, auto_state: &mut OdeAutoSwitchState,
+) -> (Vec<SolPointG<T>>, Vec<SolPointG<T>>) {
+    let plain = OdeSolverOptions { clock_stops: [f64::INFINITY; CLOCK_STOPS], ..*opts };
+    let skip = starts_on_clock_stop(opts, t0, saveat);
+    let (mut t, mut u) = (if skip { t0.next_up() } else { t0 }, u0.to_vec());
+    let (mut hard, mut soft) = (Vec::new(), Vec::new());
+    loop {
+        let s = next_clock_stop(opts, t, tf, saveat).unwrap_or(tf);
+        let k = saveat.partition_point(|&x| x <= s);
+        let j = interp_at.partition_point(|&x| x <= s);
+        let (sv, ip) = (&saveat[hard.len()..k], &interp_at[soft.len()..j]);
+        let (resume, mut next) = (t > t0.next_up(), Vec::new());
+        let st = stats.as_deref_mut();
+        let (a, b) = integrate_dense_g(
+            method,
+            rhs,
+            &u,
+            (t, s),
+            params,
+            sv,
+            ip,
+            &plain,
+            st,
+            auto_state,
+            resume,
+            Some(&mut next),
+        );
+        hard.extend(a);
+        soft.extend(b);
+        if s >= tf {
+            return (hard, soft);
+        }
+        (t, u) = (s.next_up(), next);
+    }
 }
 
 /// Integrate an ODE system from `t_start` to `t_end`, returning the state at each `saveat`
@@ -3614,7 +3698,8 @@ pub fn integrate_resolved_g_inner<T: PkNum>(
                stats: Option<&mut OdeSolverStats>,
                auto_state: &mut OdeAutoSwitchState| {
         integrate_dense_g(
-            method, rhs, u0, t_span, params, saveat, interp_at, opts, stats, auto_state,
+            method, rhs, u0, t_span, params, saveat, interp_at, opts, stats, auto_state, false,
+            None,
         )
     };
     // The explicit re-solve the guard falls back to **pins** its method, which is also what

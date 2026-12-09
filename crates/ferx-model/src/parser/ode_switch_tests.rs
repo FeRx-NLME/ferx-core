@@ -298,6 +298,56 @@ fn model(thetas: &str, indiv: &str, rhs: &str) -> crate::types::CompiledModel {
 const TLAG: &str = "theta TLAG(1.13, 0.1, 6.0)";
 const SWITCH: &str = "if (tau > LAGT) -KE * a else 0.0";
 
+/// #3523: a clock against a literal ends a step at the last time of its old arm, also written
+/// the other way round and in a compound condition; a switch a parameter moves does not.
+#[test]
+fn a_clock_against_a_literal_is_a_step_stop() {
+    let stops = |rhs: &str| model("", "", rhs).ode_spec.expect("ode").solver_opts.clock_stops;
+    let (inf, below) = (f64::INFINITY, 7.0f64.next_down());
+    assert_eq!(stops("if (TIME > 7.0) -KE * a else 0.0")[..2], [7.0, inf]);
+    assert_eq!(stops("if (7.0 > T) 0.0 else -KE * a")[..2], [below, inf]);
+    assert_eq!(stops("if (TIME >= 7.0 && TIME <= 24.0) -KE * a else 0.0")[..3], [below, 24.0, inf]);
+    let lagt = model(TLAG, "LAGT = TLAG", SWITCH);
+    assert_eq!(lagt.ode_spec.expect("ode").solver_opts.clock_stops[0], inf);
+}
+
+/// #3523: a step straddling `TIME > 7` was accepted at the default tolerance, 2.6 % off after
+/// it; on an observation (6) or a dose (0) time the next step read the old arm. With the stop,
+/// `>` and `<` are within the tolerance of the closed form. `TIME < 6` with an observation at 6
+/// starts its new arm there, and is integrated as before. Mutation: no stops -> 7 and 0 fail.
+#[test]
+fn a_clock_switch_against_a_literal_is_accurate() {
+    let times = [6.0, 8.0, 10.0, 12.0, 16.0, 24.0];
+    let s = crate::types::Subject {
+        id: "1".to_string(),
+        doses: vec![crate::types::DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        obs_times: times.to_vec(),
+        observations: vec![1.0; times.len()],
+        obs_cmts: vec![1; times.len()],
+        cens: vec![0; times.len()],
+        occasions: vec![1; times.len()],
+        ..Default::default()
+    };
+    let pred = |m: &CompiledModel| {
+        crate::pk::compute_predictions_with_tv(m, &s, &m.default_params.theta, &[0.0])
+    };
+    for (c, rhs) in [(7.0, ">"), (6.0, ">"), (0.0, ">"), (7.0, "<")] {
+        let rhs = if rhs == "<" {
+            format!("if (TIME < {c:.1}) 0.0 else -KE * a")
+        } else {
+            format!("if (TIME > {c:.1}) -KE * a else 0.0")
+        };
+        for (t, p) in times.iter().zip(&pred(&model("", "", &rhs))) {
+            let exact = 100.0 * (-0.2 * (t - c).max(0.0)).exp();
+            assert!((p / exact - 1.0).abs() < 2e-4, "{rhs}, t = {t}: {p} vs {exact}");
+        }
+    }
+    let mut m = model("", "", "if (TIME < 6.0) 0.0 else -KE * a");
+    let with = pred(&m);
+    m.ode_spec.as_mut().expect("ode").solver_opts.clock_stops[0] = f64::INFINITY;
+    assert_eq!(with, pred(&m));
+}
+
 /// How many moving switches the model's integration locates.
 fn switches(m: &CompiledModel) -> usize {
     let ode = m.ode_spec.as_ref().expect("an ODE model");

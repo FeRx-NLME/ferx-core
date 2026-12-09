@@ -446,6 +446,74 @@ pub(super) fn conditions_reading_params(
     }
 }
 
+/// Where the integrator must end a step (#3523): each comparison of the clock with a literal,
+/// `if (TIME > 7)`, at the last time of its old arm (`7` for `>` and `<=`, since `7 > 7` is
+/// still the old arm, one ulp before `7` for `<` and `>=`). Its time is known from the data, so
+/// it is not located, and its sensitivities do not jump; but a step straddling it is off by far
+/// more than the tolerance.
+/// Ascending, distinct, the first [`CLOCK_STOPS`](crate::ode::solver::CLOCK_STOPS).
+pub(super) fn clock_stops(stmts: &[Statement]) -> [f64; crate::ode::solver::CLOCK_STOPS] {
+    fn cond(c: &Condition, out: &mut Vec<f64>) {
+        let clock = |e: &Expression| match e {
+            Expression::Time => true,
+            Expression::Variable(v) => {
+                v.eq_ignore_ascii_case("T") || v.eq_ignore_ascii_case("TIME")
+            }
+            _ => false,
+        };
+        match c {
+            Condition::Compare(l, op, r) => {
+                let (op, c) = match (l, r) {
+                    (l, Expression::Literal(c)) if clock(l) => (*op, *c),
+                    (Expression::Literal(c), r) if clock(r) => match op {
+                        CmpOp::Lt => (CmpOp::Gt, *c),
+                        CmpOp::Le => (CmpOp::Ge, *c),
+                        CmpOp::Gt => (CmpOp::Lt, *c),
+                        CmpOp::Ge => (CmpOp::Le, *c),
+                        _ => return,
+                    },
+                    _ => return,
+                };
+                match op {
+                    CmpOp::Gt | CmpOp::Le => out.push(c),
+                    CmpOp::Lt | CmpOp::Ge => out.push(c.next_down()),
+                    _ => {}
+                }
+            }
+            Condition::And(a, b) | Condition::Or(a, b) => {
+                cond(a, out);
+                cond(b, out);
+            }
+            Condition::Not(a) => cond(a, out),
+            Condition::Present(_) => {}
+        }
+    }
+    fn blocks(stmts: &[Statement], out: &mut Vec<f64>) {
+        for st in stmts {
+            if let Statement::If { branches, else_body } = st {
+                for (c, body) in branches {
+                    cond(c, out);
+                    blocks(body, out);
+                }
+                blocks(else_body.as_deref().unwrap_or(&[]), out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    blocks(stmts, &mut out);
+    super::visit_stmt_nodes(stmts, &mut |e| {
+        if let Expression::Conditional(c, _, _) = e {
+            cond(c, &mut out);
+        }
+    });
+    out.retain(|s| s.is_finite());
+    out.sort_by(f64::total_cmp);
+    out.dedup();
+    let mut stops = [f64::INFINITY; crate::ode::solver::CLOCK_STOPS];
+    stops.iter_mut().zip(out).for_each(|(d, s)| *d = s);
+    stops
+}
+
 /// The moving switches of `reads`, each once, in a fixed order: switch `k` is the `k`-th.
 pub(super) fn switch_leaves(reads: &[ConditionReads]) -> Vec<String> {
     let set: BTreeSet<&String> = reads.iter().flat_map(|c| &c.leaves).collect();
