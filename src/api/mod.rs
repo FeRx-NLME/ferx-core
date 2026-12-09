@@ -2,10 +2,10 @@ use crate::diagnostics::{CheckReport, Diagnostic};
 use crate::io::datareader::{ERR_COV_MISSING_COLUMNS, ERR_COV_NON_NUMERIC};
 use crate::pk;
 use crate::types::*;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 #[cfg(test)]
 use nalgebra::{DMatrix, DVector};
-#[cfg(test)]
-use rand::RngExt;
 use std::path::Path;
 
 // ── validation subsystem (extracted verbatim; see src/api/validation.rs) ──
@@ -29,12 +29,12 @@ pub(crate) use validation::{
     check_absorption_closed_form_support, check_absorption_closed_form_support_diags,
     check_absorption_dosing, check_absorption_flip_flop_no_twin,
     check_absorption_flip_flop_no_twin_diags, check_analytic_readout_support,
-    check_covariate_levels, check_covariate_model_bound, check_covariates, check_dose_compartments,
-    check_endpoint_routing, check_kappa_weights, check_level_index_columns,
-    check_modeled_dose_rates, check_ode_method_linear, check_packed_start_in_box,
-    check_per_cmt_scaling, check_residual_magnitude, check_simulation_data,
-    check_unbound_theta_levels, check_variance_init_rails, unbound_level_refusal, LevelDataEntry,
-    UnboundLevelsEntry,
+    check_covariate_levels, check_covariate_model_bound, check_covariates, check_derived_names,
+    check_dose_compartments, check_endpoint_routing, check_kappa_weights,
+    check_level_index_columns, check_modeled_dose_rates, check_ode_method_linear,
+    check_packed_start_in_box, check_per_cmt_scaling, check_residual_magnitude,
+    check_simulation_data, check_unbound_theta_levels, check_variance_init_rails,
+    unbound_level_refusal, LevelDataEntry, UnboundLevelsEntry,
 };
 pub use validation::{
     check_experimental_features, check_model_data, check_model_data_rule,
@@ -106,8 +106,8 @@ pub use crate::levels::{
     theta_level_values, ThetaLevelValue,
 };
 pub(crate) use crate::levels::{bind_from_fit_on, rsr_one_subject_levels_warning};
+pub(crate) use output_columns::compute_extra_output_columns;
 pub use output_columns::tafd_tad_for_subject;
-pub(crate) use output_columns::{compute_extra_output_columns, trapezoid};
 // The fit path reaches these through `kappa_shrinkages` (#1911); the shrinkage tests
 // call them directly.
 pub(crate) use postfit::{
@@ -123,7 +123,7 @@ pub(crate) use postfit::{
     profiled_bound_report, rebuild_warnings_structured, refresh_held_at_bound_report,
     refresh_profiled_bound_report, report_resolved_levels, resolve_covariance_status,
     resolve_sir_fallback, runaway_guard_warning_for, sir_unavailable_warning, solver_stats_scope,
-    stalled_at_init_warning, step_held, with_solver_stats, ContributionSource, SolverStatsPhase,
+    stalled_at_init_warning, with_solver_stats, ContributionSource, SolverStatsPhase,
 };
 #[cfg(test)]
 pub(crate) use postfit::{
@@ -180,8 +180,8 @@ fn note_draw_independent_run() {
 pub(crate) use simulate::obs_row_time;
 pub(crate) use simulate::{check_param_shape, ParamBlock};
 pub use simulate::{
-    simulate, simulate_with_options, simulate_with_options_diag, simulate_with_seed,
-    simulate_with_uncertainty, simulate_with_uncertainty_diag, SimulateOptions,
+    simulate, simulate_at_etas_diag, simulate_with_options, simulate_with_options_diag,
+    simulate_with_seed, simulate_with_uncertainty, simulate_with_uncertainty_diag, SimulateOptions,
     SimulateUncertaintyOptions, SimulatedParameters, SimulatedSubjectParameters, SimulationOutput,
     SimulationResult,
 };
@@ -357,6 +357,9 @@ mod simulation_design_covariates_tests;
 #[cfg(test)]
 #[path = "tests/endpoint_routing_tests.rs"]
 mod endpoint_routing_tests;
+#[cfg(test)]
+#[path = "tests/endpoint_state_read_tests.rs"]
+mod endpoint_state_read_tests;
 
 #[cfg(test)]
 #[path = "tests/referenced_role_column_read_tests.rs"]
@@ -499,9 +502,19 @@ mod fit_refusal_codes_tests;
 #[path = "tests/covariate_presence_tests.rs"]
 mod covariate_presence_tests;
 
+// #3445: a `[derived]` name that resolves to nothing is refused.
+#[cfg(test)]
+#[path = "tests/derived_names_tests.rs"]
+mod derived_names_tests;
+
 #[cfg(test)]
 #[path = "tests/covariate_missing_scope_tests.rs"]
 mod covariate_missing_scope_tests;
+
+// #3476: an `[output]` name matches as the echo reads it; simulate checks it too.
+#[cfg(test)]
+#[path = "tests/output_columns_check_tests.rs"]
+mod output_columns_check_tests;
 
 // #1614: every `simulate*` entry refuses a θ vector whose length is not the model's.
 #[cfg(test)]
@@ -526,6 +539,15 @@ mod multi_start_tests;
 #[cfg(test)]
 #[path = "tests/tests_mixture_postfit.rs"]
 mod tests_mixture_postfit;
+
+#[cfg(test)]
+#[path = "tests/derived_lookup_parallel_tests.rs"]
+mod derived_lookup_parallel_tests;
+
+// #3469: a subject id that names two subjects, refused where the id is a key.
+#[cfg(test)]
+#[path = "tests/duplicate_subject_id_tests.rs"]
+mod duplicate_subject_id_tests;
 
 // #2163: each simulated subject runs under a class drawn from the mixing probabilities.
 #[cfg(test)]
@@ -558,6 +580,10 @@ mod tests_derived_session_clock;
 #[path = "tests/tests_derived_iov_kappa.rs"]
 mod tests_derived_iov_kappa;
 
+#[cfg(test)]
+#[path = "tests/derived_values_tests.rs"]
+mod derived_values_tests;
+
 // ── Tests: adaptive (state-reactive) dosing — simulate_adaptive (#391 S1.4b) ──
 #[cfg(test)]
 #[path = "tests/adaptive_sim_tests.rs"]
@@ -588,10 +614,10 @@ mod adaptive_auc_tv_tests;
 #[path = "tests/adaptive_obs_scale_tests.rs"]
 mod adaptive_obs_scale_tests;
 
-// #2559: a decision the reader's move of a reset put before that reset.
+// #3470: a decision at a tied reset's written TIME runs after that reset.
 #[cfg(test)]
-#[path = "tests/adaptive_moved_reset_tests.rs"]
-mod adaptive_moved_reset_tests;
+#[path = "tests/adaptive_tied_reset_tests.rs"]
+mod adaptive_tied_reset_tests;
 
 // #2756: a monitor's readout reads the TIME as written after a reset that restarts it.
 #[cfg(test)]
@@ -643,6 +669,11 @@ mod adaptive_inputs_tests;
 #[path = "tests/adaptive_uncertainty_tests.rs"]
 mod adaptive_uncertainty_tests;
 
+// #947 C3: the baseline `pk` re-derived from the leaves.
+#[cfg(test)]
+#[path = "tests/adaptive_baseline_pk_tests.rs"]
+mod adaptive_baseline_pk_tests;
+
 // ── Tests: #748 independent adaptive-snapshot correctness check ──────────────
 //
 // The frozen-replay verifier reuses the precomputed snapshots (`eta_occ`,
@@ -657,6 +688,19 @@ mod adaptive_uncertainty_tests;
 #[cfg(test)]
 #[path = "tests/adaptive_snapshot_verify_tests.rs"]
 mod adaptive_snapshot_verify_tests;
+
+// #947 (S6) C2': each controller dose's `F`, re-derived from primitives and bit-compared
+// with the ledger's `f_applied`, so an `F` the driver took from the wrong PK snapshot
+// fails the run itself rather than only hand-written assertions.
+#[cfg(test)]
+#[path = "tests/adaptive_dose_f_verify_tests.rs"]
+mod adaptive_dose_f_verify_tests;
+
+// #947 (S6) C1: a declarative controller's decisions, replayed from its rules on the logged
+// signals, so a state-machine defect fails the run itself.
+#[cfg(test)]
+#[path = "tests/adaptive_decision_audit_tests.rs"]
+mod adaptive_decision_audit_tests;
 
 // #1764: Ω / σ / Ω_IOV shape against the model, and θ length on `fit()`'s initial parameters.
 #[cfg(test)]

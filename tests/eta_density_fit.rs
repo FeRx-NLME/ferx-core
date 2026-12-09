@@ -662,3 +662,75 @@ fn density_fits_stay_on_the_exact_adjoint() {
         }
     }
 }
+
+/// FOCE without interaction on an IOV model with a BSV and a κ density (#1716) scores
+/// every subject in the conditional form (`likelihood.rs`, the IOV dispatcher's density
+/// arm) and returns a finite objective that the same fit with interaction does not share.
+/// Dies under: the IOV density arm routed to Sheiner–Beal (a Gaussian marginal that does
+/// not carry the density), which makes FOCE and FOCEI read the same prior term.
+#[test]
+fn foce_without_interaction_scores_an_iov_density_model() {
+    let prep = ferx_core::prepare_run(
+        "examples/warfarin_iov_eta_density.ferx",
+        Some("data/warfarin_iov.csv"),
+    )
+    .expect("prepare");
+    let (m, pop) = (&prep.parsed.model, &prep.population);
+    let ofv = |interaction: bool| {
+        let o = ferx_core::types::FitOptions {
+            method: if interaction {
+                ferx_core::types::EstimationMethod::FoceI
+            } else {
+                ferx_core::types::EstimationMethod::Foce
+            },
+            interaction,
+            outer_maxiter: 2,
+            run_covariance_step: false,
+            ..ferx_core::types::FitOptions::default()
+        };
+        ferx_core::fit(m, pop, &prep.init_params, &o).expect("fits").ofv
+    };
+    let (foce, focei) = (ofv(false), ofv(true));
+    eprintln!("IOV density: FOCE {foce}, FOCEI {focei}");
+    assert!(foce.is_finite() && focei.is_finite());
+    assert_ne!(foce, focei);
+}
+
+/// IMP and VI on an IOV model with a κ density (#1716): each runs its density M-step on
+/// the κ group too (the occasion segments of the draws, against Ω_IOV), so the κ variance
+/// leaves its initial value and stays finite and positive.
+/// Dies under: the κ segments left out of the density M-step (Ω_IOV would stay at 0.01).
+#[test]
+fn imp_and_vi_move_a_kappa_density_block() {
+    use ferx_core::types::{EstimationMethod as M, FitOptions};
+    let prep = ferx_core::prepare_run(
+        "examples/warfarin_iov_eta_density.ferx",
+        Some("data/warfarin_iov.csv"),
+    )
+    .expect("prepare");
+    let (m, pop) = (&prep.parsed.model, &prep.population);
+    let init = prep.init_params.omega_iov.as_ref().expect("IOV").matrix[(0, 0)];
+    for (label, o) in [
+        (
+            "imp",
+            FitOptions {
+                method: M::Imp,
+                imp_iterations: 2,
+                imp_samples: 40,
+                ..FitOptions::default()
+            },
+        ),
+        (
+            "vi",
+            FitOptions { method: M::Vi, vi_iters: 15, vi_mc_samples: 2, ..FitOptions::default() },
+        ),
+    ] {
+        let o = FitOptions { run_covariance_step: false, ..o };
+        let t0 = std::time::Instant::now();
+        let r = ferx_core::fit(m, pop, &prep.init_params, &o)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let k = r.omega_iov.as_ref().expect("Ω_IOV")[(0, 0)];
+        eprintln!("{label}: κ variance {init} → {k} ({:.1} s)", t0.elapsed().as_secs_f64());
+        assert!(k.is_finite() && k > 0.0 && k != init, "{label}: {k}");
+    }
+}

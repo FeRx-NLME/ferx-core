@@ -18,6 +18,8 @@
 //!   - inverse-gamma via `1 / Gamma` ([`inverse_gamma_draw`]);
 //!   - inverse-Wishart via the Bartlett decomposition of a Wishart draw, then
 //!     matrix inversion ([`inverse_wishart_draw`], [`wishart_draw`]).
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::cold_sort::ColdSort;
 use crate::estimation::bayes_mu_design::{within_bounds, DrawOutcome, MuDesign};
@@ -1135,7 +1137,7 @@ pub fn run_bayes(
             .eta_densities
             .iter()
             .flat_map(|d| {
-                d.etas.iter().zip(&d.log_anchors).filter_map(|(&k, &a)| a.map(|t| (k, t)))
+                d.etas().iter().zip(d.log_anchors()).filter_map(|(&k, &a)| a.map(|t| (k, t)))
             })
             // ... and every Gaussian η whose log mu-reference θ the conjugate move
             // does not take (partial mu-referencing turns it off model-wide), which
@@ -1469,19 +1471,19 @@ pub fn run_bayes(
             let blocks = bayes_blocks(model, &init_params.omega.free_mask, conjugate);
             if !blocks.is_empty() {
                 for (g, d) in blocks.iter().enumerate() {
-                    for &a in &d.etas {
-                        for &b in &d.etas {
+                    for &a in d.etas() {
+                        for &b in d.etas() {
                             omega_mat[(a, b)] = omega_before[(a, b)];
                         }
                     }
-                    if d.etas
+                    if d.etas()
                         .iter()
                         .any(|&a| init_params.omega_fixed.get(a).copied().unwrap_or(false))
                     {
                         continue;
                     }
                     let prior =
-                        block_prior(options.bayes_omega_prior, &d.etas, &lambda0, nu0, n_eta);
+                        block_prior(options.bayes_omega_prior, d.etas(), &lambda0, nu0, n_eta);
                     dens_prop[g] += 1;
                     if crate::estimation::eta_density_mstep::mh_group_omega_prior(
                         d,
@@ -1558,12 +1560,12 @@ pub fn run_bayes(
                         let mut m = cur.matrix.clone();
                         let kdraws: Vec<Vec<f64>> = kappas.iter().flatten().cloned().collect();
                         for (g, d) in kblocks.iter().enumerate() {
-                            for &a in &d.etas {
-                                for &b in &d.etas {
+                            for &a in d.etas() {
+                                for &b in d.etas() {
                                     m[(a, b)] = before[(a, b)];
                                 }
                             }
-                            if d.etas
+                            if d.etas()
                                 .iter()
                                 .any(|&a| init_params.kappa_fixed.get(a).copied().unwrap_or(false))
                             {
@@ -1571,7 +1573,7 @@ pub fn run_bayes(
                             }
                             let prior = block_prior(
                                 options.bayes_omega_prior,
-                                &d.etas,
+                                d.etas(),
                                 lam0,
                                 nu0_iov,
                                 n_kappa,
@@ -2432,7 +2434,7 @@ fn bayes_kappa_blocks(
 fn blocks_with(
     groups: &[crate::stats::eta_density::EtaDensity], free_mask: &DMatrix<bool>, conjugate: bool,
 ) -> Vec<crate::stats::eta_density::EtaDensity> {
-    use crate::stats::eta_density::{DensityKind, EtaDensity};
+    use crate::stats::eta_density::EtaDensity;
     let mut out: Vec<EtaDensity> = groups.to_vec();
     if conjugate {
         return out;
@@ -2440,7 +2442,7 @@ fn blocks_with(
     let n = free_mask.nrows();
     let mut seen = vec![false; n];
     for d in groups {
-        for &a in &d.etas {
+        for &a in d.etas() {
             seen[a] = true;
         }
     }
@@ -2464,15 +2466,7 @@ fn blocks_with(
         for &b in &blk {
             seen[b] = true;
         }
-        let m = blk.len();
-        out.push(EtaDensity {
-            kind: DensityKind::Copula,
-            etas: blk,
-            shape_thetas: vec![],
-            trunc: None,
-            margins: vec![DensityKind::Normal; m],
-            log_anchors: Vec::new(),
-        });
+        out.push(EtaDensity::normal_copula_group(blk));
     }
     out
 }

@@ -11,6 +11,8 @@
 //! 2. [`transform_dataset_for_frem`] — augment dataset with covariate pseudo-observations
 //! 3. [`generate_frem_model`] — write a new `.ferx` model file with extended parameters
 //! 4. Fit the resulting FREM model normally
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::types::{CompiledModel, Population, RateMode};
 use nalgebra::DMatrix;
@@ -574,27 +576,27 @@ pub fn generate_frem_model(
     if !base_model.eta_densities.is_empty() {
         let mut margins = Vec::with_capacity(n_total);
         for &i in &block_base {
-            let d = base_model.eta_densities.iter().find(|d| d.etas.contains(&i));
+            let d = base_model.eta_densities.iter().find(|d| d.etas().contains(&i));
             margins.push(match d {
                 None => "normal".to_string(),
                 Some(d) => {
-                    if d.etas.len() > 1 || d.trunc.is_some() || !d.margins.is_empty() {
+                    if d.etas().len() > 1 || d.is_truncated() || d.has_margins() {
                         return Err(format!(
                             "prepare_frem: `{}` follows a `{}` block, truncation or copula; FREM \
                              joins its ETA into a copula, so it takes a univariate `density`",
                             base_model.eta_names[i],
-                            d.kind.name()
+                            d.kind().name()
                         ));
                     }
                     let names: Vec<&str> = d
-                        .shape_thetas
+                        .shape_thetas()
                         .iter()
                         .map(|&k| base_model.theta_names[k].as_str())
                         .collect();
                     if names.is_empty() {
-                        d.kind.name().to_string()
+                        d.kind().name().to_string()
                     } else {
-                        format!("{}({})", d.kind.name(), names.join(", "))
+                        format!("{}({})", d.kind().name(), names.join(", "))
                     }
                 }
             });

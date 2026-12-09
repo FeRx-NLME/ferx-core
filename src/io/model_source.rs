@@ -6,6 +6,8 @@
 //! the old parse, and stamp `model_hash` / `model_text` from a file that was never
 //! fitted. [`ModelSource`] is that one read: the bytes are hashed, decoded and
 //! parsed, and every later use takes them from here.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use std::path::{Path, PathBuf};
 
@@ -69,7 +71,7 @@ impl ModelSource {
     /// An unreadable file fails with `cannot read the model file {path}: {e}`; a
     /// file that does not parse fails with `error parsing the model file {path}: {e}`.
     pub fn read(path: impl AsRef<Path>) -> Result<Self, String> {
-        Self::load(path.as_ref(), None, "", "").map_err(ModelSourceError::into_message)
+        Self::load(path.as_ref(), None, "").map_err(ModelSourceError::into_message)
     }
 
     /// [`ModelSource::read`], refusing a file whose SHA-256 is not
@@ -90,38 +92,36 @@ impl ModelSource {
         // `ModelSourceError::Parse::raw`, not from the text that names the file
         // (#1807). The entry is the error's context, which `Display` prints as
         // `{entry}: `.
-        Self::load(path.as_ref(), expected_hash, "", "")
+        Self::load(path.as_ref(), expected_hash, "")
             .map_err(|e| crate::api::model_source_refusal(e).in_context(entry))
     }
 
     /// The one implementation behind [`ModelSource::read`] / `read_verified`.
-    /// `prefix` opens every message; `because` closes the read and hash failures
-    /// (the post-hoc resolver says there why the file is needed at all).
+    /// `because` closes the read and hash failures (the post-hoc resolver says
+    /// there why the file is needed at all).
     pub(crate) fn load(
-        path: &Path, expected_hash: Option<&str>, prefix: &str, because: &str,
+        path: &Path, expected_hash: Option<&str>, because: &str,
     ) -> Result<Self, ModelSourceError> {
         let shown = path.display();
         let bytes = std::fs::read(path).map_err(|e| {
-            ModelSourceError::Read(format!(
-                "{prefix}cannot read the model file {shown}: {e}.{because}"
-            ))
+            ModelSourceError::Read(format!("cannot read the model file {shown}: {e}.{because}"))
         })?;
         let hash = sha256_bytes(&bytes);
         if let Some(expected) = expected_hash {
             if hash != expected {
                 return Err(ModelSourceError::Hash(format!(
-                    "{prefix}model hash mismatch for {shown}. Stored: {expected}, current: \
+                    "model hash mismatch for {shown}. Stored: {expected}, current: \
                      {hash}. The .ferx file has changed since the fit was produced — \
                      refusing to run against stale source.{because}"
                 )));
             }
         }
         let text = String::from_utf8(bytes).map_err(|e| {
-            ModelSourceError::Read(format!("{prefix}the model file {shown} is not UTF-8: {e}"))
+            ModelSourceError::Read(format!("the model file {shown} is not UTF-8: {e}"))
         })?;
         let parsed =
             crate::parser::model_parser::parse_full_model_source(&text, path).map_err(|e| {
-                let text = format!("{prefix}error parsing the model file {shown}: {e}");
+                let text = format!("error parsing the model file {shown}: {e}");
                 ModelSourceError::Parse { text, raw: e }
             })?;
         Ok(Self { path: path.to_path_buf(), text, hash, parsed })

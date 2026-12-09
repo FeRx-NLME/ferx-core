@@ -29,6 +29,8 @@
 //! under SAEM — they are held at their initial values and a warning is emitted;
 //! everything else (class-switched θ, Ω overrides, constant/covariate mixing) is
 //! estimated.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::estimation::mixture::combine_subject;
 use crate::estimation::saem::MixtureMuRefPair;
@@ -156,7 +158,11 @@ impl SaemMixture {
             classes: vec![0usize; n_subjects],
             rbar,
             s2_diag,
-            density_etas: model.eta_densities.iter().flat_map(|d| d.etas.clone()).collect(),
+            density_etas: model
+                .eta_densities
+                .iter()
+                .flat_map(|d| d.etas().iter().copied())
+                .collect(),
             sigma_override_init,
             omega_override_init,
             omega_stat_active: false,
@@ -206,7 +212,7 @@ impl SaemMixture {
                 base_omega.diagonal,
                 base_omega.free_mask.clone(),
             )
-            .with_block_declared(base_omega.block_declared.clone());
+            .with_block_declared(base_omega.block_declared().clone());
         }
         // Restore σ overrides to their held init values.
         for (&(c, s), &v) in &self.sigma_override_init {

@@ -22,6 +22,8 @@
 //! one prior implementation ([`crate::stats::eta_density::correction_g`] beside the
 //! Gaussian term), so it is exact.
 
+use ferx_model::internal::EtaDensityInternal;
+
 use crate::sens::jet::DualT;
 use crate::sens::num::PkNum;
 use crate::stats::eta_density::{correction_g, EtaDensity};
@@ -96,11 +98,11 @@ impl DensityMstep {
         let layouts: Vec<GroupLayout> = groups
             .iter()
             .map(|d| {
-                let n = d.etas.len();
+                let n = d.etas().len();
                 let omega_free =
-                    !d.etas.iter().any(|&a| omega_fixed.get(a).copied().unwrap_or(false));
+                    !d.etas().iter().any(|&a| omega_fixed.get(a).copied().unwrap_or(false));
                 let shapes = d
-                    .shape_thetas
+                    .shape_thetas()
                     .iter()
                     .map(|&k| {
                         let (lo, hi) = theta_bounds[k];
@@ -264,10 +266,10 @@ pub(crate) fn mh_group_omega_prior(
     step: f64, rng: &mut impl rand::Rng,
 ) -> bool {
     use rand_distr::{Distribution, StandardNormal, Uniform};
-    let n = d.etas.len();
+    let n = d.etas().len();
     let layout = GroupLayout {
         omega_free: true,
-        shapes: vec![None; d.shape_thetas.len()],
+        shapes: vec![None; d.shape_thetas().len()],
         n_chol: n * (n + 1) / 2,
     };
     let log_target = |psi: &DVector<f64>| -> f64 {
@@ -311,8 +313,8 @@ pub(crate) fn mh_group_omega_prior(
 fn pack(d: &EtaDensity, l: &GroupLayout, omega: &DMatrix<f64>, theta: &[f64]) -> DVector<f64> {
     let mut v = Vec::with_capacity(l.dim());
     if l.omega_free {
-        let n = d.etas.len();
-        let block = DMatrix::from_fn(n, n, |i, j| omega[(d.etas[i], d.etas[j])]);
+        let n = d.etas().len();
+        let block = DMatrix::from_fn(n, n, |i, j| omega[(d.etas()[i], d.etas()[j])]);
         let chol = block.clone().cholesky().map(|c| c.l()).unwrap_or_else(|| {
             DMatrix::from_diagonal(&block.diagonal().map(|x| x.max(1e-12).sqrt()))
         });
@@ -334,10 +336,10 @@ fn unpack(
     theta: &mut [f64],
 ) {
     if l.omega_free {
-        let n = d.etas.len();
+        let n = d.etas().len();
         let lch = chol_of(n, &psi.as_slice()[..l.n_chol]);
-        for (i, &a) in d.etas.iter().enumerate() {
-            for (j, &b) in d.etas.iter().enumerate() {
+        for (i, &a) in d.etas().iter().enumerate() {
+            for (j, &b) in d.etas().iter().enumerate() {
                 omega[(a, b)] = (0..n).map(|k| lch[i][k] * lch[j][k]).sum();
             }
         }
@@ -364,13 +366,13 @@ fn chol_of<T: PkNum>(n: usize, p: &[T]) -> Vec<Vec<T>> {
 fn group_log_density<T: PkNum>(
     d: &EtaDensity, l: &GroupLayout, psi: &[T], z: &[f64], omega: &DMatrix<f64>, theta: &[f64],
 ) -> T {
-    let n = d.etas.len();
+    let n = d.etas().len();
     let c = |v: f64| T::from_f64(v);
     // L of the block: from ψ when free, from Ω when FIXed.
     let lch: Vec<Vec<T>> = if l.omega_free {
         chol_of(n, &psi[..l.n_chol])
     } else {
-        let block = DMatrix::from_fn(n, n, |i, j| omega[(d.etas[i], d.etas[j])]);
+        let block = DMatrix::from_fn(n, n, |i, j| omega[(d.etas()[i], d.etas()[j])]);
         let lf = block.clone().cholesky().map(|ch| ch.l()).unwrap_or(block);
         (0..n).map(|i| (0..n).map(|j| c(lf[(i, j)])).collect()).collect()
     };
@@ -408,19 +410,12 @@ fn group_log_density<T: PkNum>(
         }
     }
     // The group on its own: η positions 0..n, its shape θs at 0..m.
-    let local = EtaDensity {
-        kind: d.kind,
-        etas: (0..n).collect(),
-        shape_thetas: (0..d.shape_thetas.len()).collect(),
-        trunc: d.trunc,
-        margins: d.margins.clone(),
-        log_anchors: Vec::new(),
-    };
+    let local = d.local_mstep_group();
     let mut free = 0;
     let shape_vals: Vec<T> = l
         .shapes
         .iter()
-        .zip(&d.shape_thetas)
+        .zip(d.shape_thetas())
         .map(|(sp, &k)| match sp {
             Some((_, lo, hi)) => {
                 let v = from_unit(psi[l.n_chol + free], *lo, *hi);
@@ -437,7 +432,7 @@ fn group_log_density<T: PkNum>(
 
 /// The group's latent draw out of a full η vector.
 fn group_z(d: &EtaDensity, eta: &[f64]) -> Vec<f64> {
-    d.etas.iter().map(|&a| eta[a]).collect()
+    d.etas().iter().map(|&a| eta[a]).collect()
 }
 
 /// `(s, J)`: the weighted score `Σ w ∇ψ ln p` and the weighted outer-product information

@@ -29,6 +29,8 @@
 //! so a full averaging window is collected *after* settling before breaking. Otherwise
 //! early stopping would simply trade under-convergence for a noisy last iterate.
 
+use ferx_model::internal::{CompiledModelInternal, EtaDensityInternal};
+
 use crate::stats::stacked_layout::{kappa_offset, stacked_width};
 use nalgebra::DVector;
 
@@ -39,7 +41,7 @@ use crate::estimation::parameterization::{
 };
 use crate::types::{
     CompiledModel, FitOptions, ModelParameters, Population, ViFamily, ViFinalOfv, ViOmegaUpdate,
-    ViResult, ViSigmaUpdate,
+    ViSigmaUpdate,
 };
 
 use super::adam::{averaging_start, AdamConfig, AdamState, PolyakAverager};
@@ -576,7 +578,7 @@ fn density_owned_slots(model: &CompiledModel, template: &ModelParameters) -> Vec
     let layout = PackedLayout::new(template);
     let mut out = Vec::new();
     let in_group = |groups: &[crate::stats::eta_density::EtaDensity], i: usize, j: usize| {
-        groups.iter().any(|d| d.etas.contains(&i) && d.etas.contains(&j))
+        groups.iter().any(|d| d.etas().contains(&i) && d.etas().contains(&j))
     };
     for (slot, (i, j)) in crate::estimation::parameterization::lower_tri_iter(
         template.omega.dim(),
@@ -598,7 +600,7 @@ fn density_owned_slots(model: &CompiledModel, template: &ModelParameters) -> Vec
         }
     }
     for d in model.eta_densities.iter().chain(&model.kappa_densities) {
-        out.extend(d.shape_thetas.iter().copied());
+        out.extend(d.shape_thetas().iter().copied());
     }
     out.sort_unstable();
     out.dedup();
@@ -1310,7 +1312,7 @@ pub fn run_vi(
     } = cov_out;
     warnings.extend(cov_warnings);
 
-    let vi_result = ViResult {
+    let vi_result = ferx_model::construct::vi_result(ferx_model::construct::ViResultParts {
         neg_two_elbo: 2.0 * final_eval.neg_elbo,
         data_term: final_eval.data_term,
         kl_term: final_eval.kl_term,
@@ -1342,7 +1344,7 @@ pub fn run_vi(
         // Set by `fit_inner`, which is the only place that can see the rest of the chain;
         // `run_vi` has been handed a blanked per-stage option set and knows nothing of it.
         superseded_by: None,
-    };
+    });
 
     // #1303. Gated like every other estimator, *except* under the default
     // `vi_final_ofv = none`, where the `NaN` above is VI declaring that it

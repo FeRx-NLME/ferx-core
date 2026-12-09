@@ -66,6 +66,8 @@
 //! (`FitResult::iov_occasion`) and the labels are derived here, as `fit()` derives
 //! them (#1980). A subject still carrying no label is scored at κ = 0, which
 //! [`compute_npde_npd_diag`] reports as `W_IOV_NO_OCCASIONS`.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::propensity_match::MatchMethod;
 use crate::stats::special::normal_inv_cdf;
@@ -75,9 +77,7 @@ use rand::SeedableRng;
 use rand_distr::{Distribution, Normal};
 
 #[cfg(feature = "survival")]
-pub(crate) use super::npde_tte::fit_time_warnings;
-#[cfg(feature = "survival")]
-pub use super::npde_tte::{compute_tte_npde, TteNpde};
+pub use super::npde_tte::{compute_tte_npde, compute_tte_npde_for_fit, TteNpde};
 
 /// Seed used when the caller leaves `npde_seed` unset, so the diagnostic is
 /// reproducible across invocations.

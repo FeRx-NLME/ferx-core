@@ -10,7 +10,7 @@
 
 use ferx_core::parser::model_parser::parse_model_string;
 use ferx_core::types::Population;
-use ferx_core::{fit, read_nonmem_csv, EstimationMethod, FitOptions};
+use ferx_core::{bic, fit, read_nonmem_csv, BicType, EstimationMethod, FitOptions};
 use std::path::Path;
 
 /// Warfarin oral 1-cpt model with the `[parameters]` block supplied by the
@@ -247,6 +247,12 @@ fn a_priored_fit_splits_the_objective_and_keeps_the_ics_on_the_data_half() {
     // log-likelihood, and an IC built from one would reward a tighter prior.
     assert!((r.aic.unwrap() - (r.ofv_data + 2.0 * r.n_parameters as f64)).abs() < 1e-9);
     assert!(r.aic.unwrap() < r.ofv + 2.0 * r.n_parameters as f64);
+    // #3399: the BIC variants share that basis. Mutation: `result.ofv` in `bic()`.
+    assert_eq!(
+        bic(&r, BicType::Fixed).to_bits(),
+        r.bic.unwrap().to_bits(),
+        "Fixed reproduces FitResult::bic on a priored fit"
+    );
 
     // The per-parameter report reconciles with the total, or the split shown to
     // the user does not add up to the number next to it.

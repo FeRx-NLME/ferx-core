@@ -10,6 +10,8 @@
 //! `TVCL = 6` while `CL = 12`) and each one asserts the placeholder is actually present —
 //! `pk_indices[TVCL] == 0` next to `pk.values[0] == 12.0` — so a fixture that stops
 //! reaching the defect fails rather than passing vacuously.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use super::*;
 use crate::parser::model_parser::parse_model_string;
@@ -127,6 +129,7 @@ fn extra_columns_at_zero_eta(model: &CompiledModel) -> HashMap<String, f64> {
     let mut results = vec![sr_for(model.n_eta)];
     compute_extra_output_columns(
         model,
+        &population,
         &population,
         &model.default_params.theta,
         &[],
@@ -364,7 +367,7 @@ fn synthetic_readout_params_hidden_from_the_value_map() {
 fn hand_built_model_without_a_program_falls_back_to_the_slot_read() {
     let mut model = crate::types::test_helpers::analytical_model(GradientMethod::Auto);
     assert!(
-        model.indiv_param_partials.indiv_param_program.is_none(),
+        model.indiv_param_partials.indiv_param_program().is_none(),
         "the shared fixture must stay program-free, or this tests the wrong branch"
     );
     model.indiv_param_names = vec!["CL".into(), "V".into()];
@@ -562,6 +565,7 @@ fn output_column_uses_the_subjects_own_mixture_class() {
         let mut results = vec![sr_for(model.n_eta)];
         compute_extra_output_columns(
             &model,
+            &population,
             &population,
             theta,
             &[],

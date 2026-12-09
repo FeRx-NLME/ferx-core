@@ -34,30 +34,9 @@ fn draws(model: &CompiledModel, omega: &DMatrix<f64>, theta: &[f64], n: usize) -
 #[test]
 fn the_mcem_mstep_recovers_the_simulation_truth() {
     let model = model_with(vec![
-        EtaDensity {
-            kind: DensityKind::Gamma,
-            etas: vec![0],
-            shape_thetas: vec![],
-            trunc: None,
-            margins: vec![],
-            log_anchors: Vec::new(),
-        },
-        EtaDensity {
-            kind: DensityKind::Beta,
-            etas: vec![1],
-            shape_thetas: vec![0],
-            trunc: None,
-            margins: vec![],
-            log_anchors: Vec::new(),
-        },
-        EtaDensity {
-            kind: DensityKind::StudentT,
-            etas: vec![2],
-            shape_thetas: vec![1],
-            trunc: None,
-            margins: vec![],
-            log_anchors: Vec::new(),
-        },
+        EtaDensity::test_group(DensityKind::Gamma, vec![0], vec![]),
+        EtaDensity::test_group(DensityKind::Beta, vec![1], vec![0]),
+        EtaDensity::test_group(DensityKind::StudentT, vec![2], vec![1]),
     ]);
     let truth_omega = DMatrix::from_diagonal(&DVector::from_vec(vec![0.15, 0.02, 0.09]));
     let truth_theta = [0.3, 6.0];
@@ -92,14 +71,7 @@ fn the_mcem_mstep_recovers_the_simulation_truth() {
 /// A FIXed ω and a FIXed shape θ are left where they are.
 #[test]
 fn a_fixed_parameter_is_not_moved() {
-    let model = model_with(vec![EtaDensity {
-        kind: DensityKind::Beta,
-        etas: vec![0],
-        shape_thetas: vec![0],
-        trunc: None,
-        margins: vec![],
-        log_anchors: Vec::new(),
-    }]);
+    let model = model_with(vec![EtaDensity::test_group(DensityKind::Beta, vec![0], vec![0])]);
     let omega0 = DMatrix::from_element(1, 1, 0.03);
     let zs = draws(&model, &DMatrix::from_element(1, 1, 0.02), &[0.3], 2_000);
     let weighted: Vec<(&[f64], f64)> = zs.iter().map(|z| (z.as_slice(), 1.0 / 2_000.0)).collect();
@@ -170,20 +142,13 @@ fn every_omega_prior_is_its_textbook_density() {
 /// Dies under: the filter applied to every group (the pre-fix SAEM), or to none.
 #[test]
 fn a_class_override_filters_only_its_own_group() {
-    let g = |kind, eta| EtaDensity {
-        kind,
-        etas: vec![eta],
-        shape_thetas: vec![],
-        trunc: None,
-        margins: vec![],
-        log_anchors: Vec::new(),
-    };
+    let g = |kind, eta| EtaDensity::test_group(kind, vec![eta], Vec::new());
     let model = model_with(vec![g(DensityKind::Gamma, 0), g(DensityKind::InvGamma, 1)]);
     let omega = DMatrix::from_diagonal(&DVector::from_vec(vec![0.09, 0.05]));
     let etas = draws(&model, &omega, &[], 400);
     // Subjects 0, 3, 6, … are in the class that overrides ETA 0's ω.
     let in_class = |i: usize| i % 3 == 0;
-    let keep = |d: &EtaDensity, i: usize| !(in_class(i) && d.etas.contains(&0));
+    let keep = |d: &EtaDensity, i: usize| !(in_class(i) && d.etas().contains(&0));
     let step = |etas: &[Vec<f64>], masked: bool| {
         let mut dm = DensityMstep::new(&model, &[false; 2], &[], &[]).unwrap();
         let mut om = DMatrix::from_diagonal(&DVector::from_vec(vec![0.2, 0.2]));
