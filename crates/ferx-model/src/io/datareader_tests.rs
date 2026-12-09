@@ -1174,6 +1174,30 @@ fn test_a_tie_with_an_ss_dose_follows_record_order() {
 }
 
 #[test]
+fn test_a_dose_after_a_cotimed_observation_moves_up_and_keeps_its_written_time() {
+    // #2568: dose, obs, dose, obs at 12, then a dose at 24. The first observation sees the
+    // first dose only, so the second dose moves up past it, and the second observation,
+    // listed after it, moves with it.
+    let s = tie_subject(
+        "1,0,.,1,1,100,1\n1,12,.,1,1,100,1\n1,12,5,0,0,.,1\n1,12,.,1,1,50,1\n1,12,7,0,0,.,1\n\
+         1,24,.,1,1,100,1\n",
+    );
+    let up = 12.0 + RESET_TIE_GAP;
+    assert_eq!(dose_times(&s), vec![0.0, 12.0, up, 24.0]);
+    assert_eq!(s.obs_times, vec![12.0, up]);
+    assert_eq!(s.obs_raw_times, vec![12.0, 12.0], "the written TIME is kept");
+    // `$PK` reads the moved dose at its written TIME, and the dose after it at its own:
+    // the offset the move introduced ends one ULP above it.
+    assert_eq!(s.param_time_at(up), 12.0);
+    assert_eq!(s.param_time_at(24.0), 24.0);
+    // An observation between a dose and an EVID=2 row moves nothing: the EVID=2 row does
+    // not read the state.
+    let s = tie_subject("1,0,.,1,1,100,1\n1,12,.,1,1,100,1\n1,12,5,0,0,.,1\n1,12,.,2,1,.,2\n");
+    assert_eq!(dose_times(&s), vec![0.0, 12.0]);
+    assert_eq!(s.obs_times, vec![12.0]);
+}
+
+#[test]
 fn test_a_tie_with_a_reset_is_left_alone() {
     // A reset zeroes the state at the tie, so the advance into it does not matter. A
     // reset is always the first record at its effective time (a reset co-timed with an
@@ -5584,6 +5608,18 @@ fn an_off_row_stops_the_rest_of_an_addl_train() {
     let cut = s.with_cmt_cutoffs();
     let got: Vec<(f64, f64)> = cut.doses.iter().map(|d| (d.time, d.off_at)).collect();
     assert_eq!(got, [(0.0, 3.0), (2.0, 3.0), (4.0, 3.0), (6.0, 3.0)]);
+}
+
+/// A tie the on/off pass orders is left to it by the #2568 pass: moving the second dose
+/// up would put it past the off row listed after it, and the row would no longer stop it.
+#[test]
+fn an_interleaved_tie_with_an_off_row_is_left_to_the_toggle_pass() {
+    let s = toggled(
+        "1,0,.,1,100,1,1\n1,4,.,1,20,2,1\n1,4,5,0,.,1,0\n1,4,.,1,20,2,1\n1,4,.,2,.,-2,1\n\
+         1,6,10,0,.,1,0\n",
+    );
+    assert_eq!(s.doses[2].time, 4.0);
+    assert_eq!(s.with_cmt_cutoffs().doses[2].off_at, s.pk_only_times[0]);
 }
 
 #[test]

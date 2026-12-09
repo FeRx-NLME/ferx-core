@@ -1,0 +1,31 @@
+# ODE twin of interleaved_tie_fit.ferx (#2568): the same one-compartment system as `[odes]`,
+# so the tie is checked on the ODE engines as well as the closed form.
+[parameters]
+  theta TVCL(2.0, FIX)
+  theta TVV(20.0, FIX)
+  omega ETA_CL ~ 0.04
+  sigma S ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+
+[odes]
+  d/dt(central) = -(CL / V) * central
+
+[scaling]
+  y = central / V
+
+[error_model]
+  DV ~ additive(S)
+
+[fit_options]
+  method     = focei
+  maxiter    = 0
+  inner_tol  = 1e-10
+  covariance = false
+  ode_reltol = 1e-12
+  ode_abstol = 1e-12

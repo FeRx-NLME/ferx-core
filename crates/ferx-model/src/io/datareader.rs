@@ -272,7 +272,8 @@ const RESET_SEGMENT_GAP: f64 = 1.0;
 /// the reset to the tied record's break. One ULP is too small: measured on
 /// `nonmem_anchor/reset_tie`, the dual walk and the adaptive driver then fired the reset
 /// before a co-timed observation (err up to 4.8). The `$DES` `T` cost against 1 ULP is
-/// ≤ 7e-13 there.
+/// ≤ 7e-13 there. A dose listed after a co-timed record that must not see it moves up by
+/// the same gap, for the same reason (#2568, `order_dose_after_record_ties`).
 const RESET_TIE_GAP: f64 = 1e-10;
 
 /// Keep the elements of `v` whose entry in the parallel `keep` is true.
@@ -1633,7 +1634,7 @@ fn negative_cmt(row: &[String], cmt_col: Option<usize>) -> Option<usize> {
 
 /// Put records sharing a `TIME` with a compartment on/off row into file order on
 /// the engines' timeline (#2732), by moving them one ULP as #614 and #1810 do (the
-/// engines order a tie by kind, `Dose < PkOnly < Obs`). Doses never move; an
+/// engines order a tie by kind, `Dose < PkOnly < Obs`). Doses never move here; an
 /// on/off row always leaves a dose's `TIME` so `cmt_off_times` can order them by
 /// time alone.
 ///
@@ -1715,6 +1716,104 @@ fn order_cmt_toggle_ties(
         }
     }
     Ok(())
+}
+
+/// Order a tie in which a dose is listed after a record that reads the state (an
+/// observation or a non-Gaussian record) but would sort before it on the engines'
+/// timeline, which order a tie by kind (`Dose < Obs`), by moving the dose up
+/// [`RESET_TIE_GAP`] (#2568). An `ADDL`-implied dose lands before every co-timed record
+/// (#1909), as its parent row precedes them. Each record listed after a moved dose moves
+/// with it, so it still sees it.
+///
+/// A record listed before **every** co-timed dose is already one ULP below the tie
+/// (#614) and is not in it here. That leaves an observation between two doses, and a
+/// non-Gaussian record before any dose. Ties carrying a compartment on/off row are
+/// skipped (`order_cmt_toggle_ties` owns them).
+///
+/// Returns `(written engine time, new engine time)` per moved level, for the `$PK`
+/// rows of `Subject::reset_period_times`. `doses` stays ascending: within one time it
+/// is in file order (an implied dose at its parent's row), and only the tail moves.
+fn order_dose_after_record_ties(
+    doses: &mut [DoseEvent], dose_rec: &[usize], skip: &[f64],
+    (obs_times, obs_rec): (&mut [f64], &[usize]),
+    (records, record_rec): (&mut [crate::types::ObsRecord], &[usize]),
+) -> Vec<(f64, f64)> {
+    #[derive(Clone, Copy)]
+    enum Item {
+        Dose(usize),
+        Obs(usize),
+        Record(usize),
+    }
+    let mut ties: Vec<f64> = doses.iter().map(|d| d.time).collect();
+    ties.dedup();
+    let mut moved = Vec::new();
+    for t in ties {
+        if skip.contains(&t) {
+            continue;
+        }
+        // (row, item) in file order. An implied dose carries its parent's row, which
+        // precedes every record at its time.
+        let mut tie: Vec<(usize, Item)> = (0..doses.len())
+            .filter(|&k| doses[k].time == t)
+            .map(|k| (dose_rec[k], Item::Dose(k)))
+            .collect();
+        tie.extend(
+            (0..obs_times.len()).filter(|&j| obs_times[j] == t).map(|j| (obs_rec[j], Item::Obs(j))),
+        );
+        tie.extend(
+            (0..records.len())
+                .filter(|&i| record_time(&records[i]) == t)
+                .map(|i| (record_rec[i], Item::Record(i))),
+        );
+        tie.sort_by_key(|e| e.0);
+        let (mut level, mut read_here) = (t, false);
+        for (_, item) in tie {
+            if matches!(item, Item::Dose(_)) && read_here {
+                level = (level + RESET_TIE_GAP).max(level.next_up());
+                read_here = false;
+                moved.push((t, level));
+            }
+            match item {
+                Item::Dose(k) => doses[k].time = level,
+                Item::Obs(j) => {
+                    obs_times[j] = level;
+                    read_here = true;
+                }
+                Item::Record(i) => {
+                    set_record_time(&mut records[i], level);
+                    read_here = true;
+                }
+            }
+        }
+    }
+    debug_assert!(doses.windows(2).all(|w| w[0].time <= w[1].time), "doses out of order");
+    moved
+}
+
+/// The engine time of a non-Gaussian record.
+fn record_time(r: &crate::types::ObsRecord) -> f64 {
+    use crate::types::ObsRecord;
+    match r {
+        #[cfg(feature = "survival")]
+        ObsRecord::Event { time, .. } => *time,
+        ObsRecord::DiscreteState { time, .. } | ObsRecord::Count { time, .. } => *time,
+    }
+}
+
+/// Move a non-Gaussian record to engine time `t`; an interval-censored event's right
+/// bound is its time and moves with it.
+fn set_record_time(r: &mut crate::types::ObsRecord, t: f64) {
+    use crate::types::ObsRecord;
+    match r {
+        #[cfg(feature = "survival")]
+        ObsRecord::Event { time, event_type, .. } => {
+            if let crate::types::EventType::IntervalCensored { right, .. } = event_type {
+                *right = t;
+            }
+            *time = t;
+        }
+        ObsRecord::DiscreteState { time, .. } | ObsRecord::Count { time, .. } => *time = t,
+    }
 }
 
 /// How the reader arrived at a compartment the dataset did not give it.
@@ -2238,7 +2337,9 @@ fn note_filled_cells(
 /// order their rows appeared. `Vec::remove` (not `swap_remove`) is what preserves
 /// that order, which the end-of-subject flush relies on.
 #[cfg(feature = "survival")]
-fn take_tte_pending(pending: &mut Vec<(usize, (f64, f64))>, cmt: usize) -> Option<(f64, f64)> {
+fn take_tte_pending(
+    pending: &mut Vec<(usize, (f64, f64, usize))>, cmt: usize,
+) -> Option<(f64, f64, usize)> {
     let i = pending.iter().position(|&(c, _)| c == cmt)?;
     Some(pending.remove(i).1)
 }
@@ -2340,15 +2441,18 @@ fn parse_subject(
     // Non-Gaussian observation records: TTE `Event`s (under `survival`) and
     // discrete-state / count rows (unconditional since Phase 4.0).
     let mut obs_records: Vec<crate::types::ObsRecord> = Vec::new();
+    // The row each `obs_records` entry was read from, parallel to it: its place in a
+    // co-timed tie (#2568).
+    let mut obs_record_rec: Vec<usize> = Vec::new();
     // LOCF snapshot of each kept endpoint row, when any covariate is time-varying: the
     // only trace those rows leave of their covariates (#1854; see the field's doc).
     let mut endpoint_covariates: Vec<HashMap<String, f64>> = Vec::new();
     // tte_pending: per-CMT pending DV=0 row (an interval left-bound or a
     //   right-censored event, depending on whether a DV=2 row follows), as
-    //   (cmt, (time, entry_time)) in row order, so the end-of-subject flush is
+    //   (cmt, (time, entry_time, row)) in row order, so the end-of-subject flush is
     //   deterministic (a `HashMap` broke seeded competing-risks simulation, #2569).
     #[cfg(feature = "survival")]
-    let mut tte_pending: Vec<(usize, (f64, f64))> = Vec::new();
+    let mut tte_pending: Vec<(usize, (f64, f64, usize))> = Vec::new();
 
     // Time-constant covariates: first non-missing value across all rows.
     // Used as the subject-static fallback (and for the AD fast path, which
@@ -3012,7 +3116,8 @@ fn parse_subject(
                             // DV=0: tentatively a right-censored event, or left-bound of
                             // interval-censored pair. Save as pending; flush on next row.
                             // Flush any existing pending for this CMT first.
-                            if let Some((t_left, e_left)) = take_tte_pending(&mut tte_pending, cmt)
+                            if let Some((t_left, e_left, r_left)) =
+                                take_tte_pending(&mut tte_pending, cmt)
                             {
                                 obs_records.push(ObsRecord::Event {
                                     time: t_left,
@@ -3020,12 +3125,14 @@ fn parse_subject(
                                     entry_time: e_left,
                                     cmt,
                                 });
+                                obs_record_rec.push(r_left);
                             }
-                            tte_pending.push((cmt, (time, entry_time)));
+                            tte_pending.push((cmt, (time, entry_time, row_seq)));
                         }
                         1 => {
                             // DV=1: exact event. Flush any pending left for this CMT.
-                            if let Some((t_left, e_left)) = take_tte_pending(&mut tte_pending, cmt)
+                            if let Some((t_left, e_left, r_left)) =
+                                take_tte_pending(&mut tte_pending, cmt)
                             {
                                 obs_records.push(ObsRecord::Event {
                                     time: t_left,
@@ -3033,6 +3140,7 @@ fn parse_subject(
                                     entry_time: e_left,
                                     cmt,
                                 });
+                                obs_record_rec.push(r_left);
                             }
                             obs_records.push(ObsRecord::Event {
                                 time,
@@ -3040,6 +3148,7 @@ fn parse_subject(
                                 entry_time,
                                 cmt,
                             });
+                            obs_record_rec.push(row_seq);
                         }
                         2 => {
                             // DV=2: interval-censored right-bound. Must follow a DV=0.
@@ -3051,7 +3160,7 @@ fn parse_subject(
                                      DV=2 marks the right bound of an interval-censored event"
                                 )
                             })?;
-                            let (t_left, e_left) = left;
+                            let (t_left, e_left, _) = left;
                             obs_records.push(ObsRecord::Event {
                                 time,
                                 event_type: EventType::IntervalCensored {
@@ -3061,6 +3170,7 @@ fn parse_subject(
                                 entry_time: e_left,
                                 cmt,
                             });
+                            obs_record_rec.push(row_seq);
                         }
                         other => {
                             return Err(format!(
@@ -3108,6 +3218,7 @@ fn parse_subject(
                         cmt,
                     },
                 });
+                obs_record_rec.push(row_seq);
             } else {
                 // Gaussian path. A missing DV (`.`/`NA`/blank) is skipped as MDV=1
                 // (see the `dv_missing` note above; #258) so a forgotten MDV never
@@ -3377,6 +3488,8 @@ fn parse_subject(
     }
     let dose_ties: Vec<(f64, usize)> =
         sorted_doses.iter().zip(&sorted_dose_rec).map(|(d, &r)| (d.time, r)).collect();
+    // Ties the on/off pass orders; the #2568 pass leaves them to it.
+    let toggle_tie_times: Vec<f64> = cmt_toggles.iter().map(|c| pk_only_times[c.pk_only]).collect();
     order_cmt_toggle_ties(
         &cmt_toggles,
         &dose_ties,
@@ -3402,8 +3515,8 @@ fn parse_subject(
     // (`ode::predictions::segment_saveat`).
     //
     // Ties carrying a reset are left alone. SS doses are not exempt (#2510,
-    // `nonmem_anchor/dtmm_ss_record_order.ctl`). Doses never move; `obs_raw_times`
-    // keep the written TIME. Runs before #614.
+    // `nonmem_anchor/dtmm_ss_record_order.ctl`). Doses do not move here (only in the
+    // #2568 pass below); `obs_raw_times` keep the written TIME. Runs before #614.
     if !pk_only_times.is_empty() {
         let mut tie_times = pk_only_times.clone();
         tie_times.sort_by(f64::total_cmp);
@@ -3490,6 +3603,40 @@ fn parse_subject(
         reset_period_times.dedup();
     }
 
+    // Flush pending TTE left-bounds as right-censored events (censored at the last
+    // observation), in data-row order.
+    #[cfg(feature = "survival")]
+    for (cmt, (t_left, e_left, r_left)) in tte_pending {
+        obs_records.push(crate::types::ObsRecord::Event {
+            time: t_left,
+            event_type: crate::types::EventType::RightCensored,
+            entry_time: e_left,
+            cmt,
+        });
+        obs_record_rec.push(r_left);
+    }
+
+    // ── A dose listed after a co-timed record that must not see it (#2568) ──
+    // The passes above move a record below a tie; they cannot place one after the first
+    // dose and before the second, and leave non-Gaussian records alone. Here such a dose
+    // moves up instead, and keeps its written `TIME` for `$PK`.
+    let written_before = reset_period_times.clone();
+    let bumped = order_dose_after_record_ties(
+        &mut sorted_doses,
+        &sorted_dose_rec,
+        &toggle_tie_times,
+        (&mut obs_times, &obs_rec),
+        (&mut obs_records, &obs_record_rec),
+    );
+    for (t, level) in bumped {
+        let written = |e: f64| crate::types::period_written_time(&written_before, e);
+        reset_period_times.push((level, written(t)));
+        // Everything after the moved dose keeps the offset it had.
+        reset_period_times.push((level.next_up(), written(level.next_up())));
+    }
+    reset_period_times.cold_sort_by(&|a, b| a.0.total_cmp(&b.0));
+    reset_period_times.dedup();
+
     // An implied dose's occasion is read at its governing record's engine time
     // after the passes above (#2371), which only move times in place.
     for (k, j) in gov_by_obs {
@@ -3506,18 +3653,6 @@ fn parse_subject(
         if let Some(i) = sorted_doses[k].implied.as_mut() {
             i.gov_time = reset_times[r];
         }
-    }
-
-    // Flush pending TTE left-bounds as right-censored events (censored at the last
-    // observation), in data-row order.
-    #[cfg(feature = "survival")]
-    for (cmt, (t_left, e_left)) in tte_pending {
-        obs_records.push(crate::types::ObsRecord::Event {
-            time: t_left,
-            event_type: crate::types::EventType::RightCensored,
-            entry_time: e_left,
-            cmt,
-        });
     }
 
     Ok((
