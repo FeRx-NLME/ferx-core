@@ -969,7 +969,13 @@ fn a_block_if_on_the_clock_matches_fd() {
         d/dt(central) = R\n[scaling]\n  y[CMT=1] = central / V\n[error_model]\n  \
         DV ~ proportional(PROP)\n";
     let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
-    for c in ["TIME > TON", "time > TON", "T > TON", "K > 0 && TIME - 1 > TON - 1"] {
+    for c in [
+        "TIME > TON",
+        "time > TON",
+        "T > TON",
+        "K > 0 && TIME - 1 > TON - 1",
+        "!(TIME <= TON) || K < 0",
+    ] {
         let m = tight(parse_model_string(&src.replace("{C}", c)).unwrap());
         let s = subject(&m, dose.clone(), &[1.0, 2.0, 4.0, 6.0, 12.0, 24.0], &[0.1, -0.05]);
         let (jac, grad) = measure(&m, &s, &[0, 1], c);
