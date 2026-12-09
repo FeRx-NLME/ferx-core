@@ -92,8 +92,8 @@ const ALLOWED_HEADER_FOLDS: &[(&str, usize, &str)] = &[
         "src/api/fit.rs",
         1,
         "`SubjectLine::of`: the `ID` header's spelling, for a message naming the subject \
-         column; reads no values, and `ID` twins stop reaching it once #3529 refuses them \
-         in the reader",
+         column; reads no values, and it cannot meet `ID` twins: the reader refuses them \
+         (`E_DATA_AMBIGUOUS_RECORD_COLUMN`, #3529)",
     ),
     (
         "src/api/validation.rs",
