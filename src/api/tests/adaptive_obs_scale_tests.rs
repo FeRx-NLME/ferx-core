@@ -478,7 +478,8 @@ fn log_transformed_error_model_is_refused() {
 /// A monitor read between records divides by `V` at the decision's own `TIME` (#3482).
 /// `V = TVV·(1 + 0.002·TIME)` and `y = central / V`; η reaches only an unused `X`. The
 /// holding controller's signal at each decision equals, to the bit, `predict()` on the base
-/// regimen with an observation added at the decision, which changes no state.
+/// regimen with an observation added at the decision. The added observation splits
+/// `predict()`'s interval there, as the driver's decision break does (#2895).
 ///
 /// The decision at 12 falls between the records at 4 and 13, so the record in force is the
 /// one at 4: before #3482 the non-IOV signal there divided by `V(4)`, while an `observe`

@@ -372,10 +372,11 @@ pub(super) fn run_time_f(kappa: bool) -> (CompiledModel, AdaptiveSimulationResul
 fn degenerate_oracle_under_a_time_reading_f_is_bit_identical_on_both_arms() {
     for kappa in [false, true] {
         let (model, res) = run_time_f(kappa);
-        // Non-degenerate: the realized F vary across decisions, so a wrong clock moves them.
+        // Non-degenerate: the realized F is the closed form at each decision's TIME, and the
+        // record-TIME rule (1.06 at 12, 1.30 at 36) gives another value at two of them.
         let f: Vec<f64> = res.ledger.iter().map(|e| e.f_applied).collect();
-        assert_eq!(f.len(), TIME_F_DECISIONS.len());
-        assert!(f.windows(2).all(|w| w[0] < w[1]), "iov={kappa}: F must grow with TIME: {f:?}");
+        let want: Vec<f64> = TIME_F_DECISIONS.iter().map(|t| 1.0 + 0.01 * t).collect();
+        assert_eq!(f, want, "iov={kappa}: F at each decision's TIME");
         let doses: Vec<DoseEvent> = res
             .ledger
             .iter()
@@ -7759,11 +7760,11 @@ fn adaptive_driver_wipes_a_dose_an_ss_record_reset() {
 
 // ─── #1148: the record a decision reads ──────────────────────────────────────────────
 //
-// One record supplies everything a decision at `t` reads — the controller's covariates,
-// the PK behind its readouts, and the PK behind an injected dose's `F`: the latest data
-// record at or before `t` (dose / EVID=2 / obs / EVID=3-4 reset), co-timed records in the
-// dense engine's order `Reset < Dose < EVID=2 < Obs` with the last one winning; with no
-// such record, the baseline covariates and the t=0 snapshot.
+// One record supplies the covariates a decision at `t` reads — for the controller, its
+// readouts and an injected dose's `F`: the latest data record at or before `t` (dose /
+// EVID=2 / obs / EVID=3-4 reset), co-timed records in the dense engine's order
+// `Reset < Dose < EVID=2 < Obs` with the last one winning; with no such record, the
+// baseline covariates. `TIME` is the decision's own (#3482).
 //
 // Every fixture runs `simulate_adaptive` (the reactive driver, `ode_predictions_adaptive_impl`)
 // with the default-on frozen-replay and snapshot verifiers. There is no `Dual2` / FD path on
