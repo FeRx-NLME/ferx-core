@@ -363,7 +363,7 @@ but not the other is refused.
 `sir.settings` records every setting the SIR draws were scored under
 (`FitResult::sir_settings`, [#1758](https://github.com/FeRx-NLME/ferx-core/issues/1758)):
 `samples`, `resamples`, the resolved `seed`, `df`, `scale`, `keep_samples`,
-`keep_diagnostics` (absent, read as `false`, in bundles written before #3540)
+`keep_diagnostics` (absent, read as `false`, in bundles written before #3540, which kept no record)
 and, flat beside them, the scoring settings below. The enums are written as their
 `[fit_options]` tokens (`"natural"`, `"lbfgs"`, `"rodas5p"`); an unknown token,
 a value `[fit_options]` would reject (`df < 1`, a non-positive ODE tolerance,
@@ -385,8 +385,8 @@ for: it is written as the token `"normal"`, and `"normal"` or `"mvn"` reads back
 given when it has neither ([#1806](https://github.com/FeRx-NLME/ferx-core/issues/1806)).
 
 `sir.diagnostics` is the per-draw SIR record (`FitResult::sir_diagnostics`,
-[#3540](https://github.com/FeRx-NLME/ferx-core/issues/3540)), present only when the
-fit ran with `sir_keep_diagnostics = true`; its fields are described in
+[#3540](https://github.com/FeRx-NLME/ferx-core/issues/3540)), present when the
+fit ran with `sir_keep_diagnostics = true` (the default); its fields are described in
 [SIR](../estimation/sir.qmd#per-draw-diagnostics). A `NaN` term is `null`, and a
 `null` in `log_weight` reads back as `−∞`, the weight of a draw that was not accepted.
 The load refuses as corrupt a record whose per-draw lists differ in length from

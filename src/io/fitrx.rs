@@ -5676,7 +5676,7 @@ mod tests {
             df: 3.0,
             scale: crate::types::SirScale::Natural,
             keep_samples: true,
-            keep_diagnostics: true,
+            keep_diagnostics: false,
             scoring: off_default_scoring_settings(),
         }
     }

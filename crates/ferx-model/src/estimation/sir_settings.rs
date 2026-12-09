@@ -34,7 +34,8 @@ pub struct SirSettings {
     /// `sir_keep_samples`: whether the resampled vectors were retained.
     pub keep_samples: bool,
     /// `sir_keep_diagnostics`: whether the per-draw record was retained (#3540).
-    /// Absent (`false`) in records written before #3540.
+    /// Absent in records written before #3540, which kept none, so it reads as
+    /// `false` there although the option now defaults to `true`.
     #[serde(default)]
     pub keep_diagnostics: bool,
     /// The inner-loop and ODE settings each draw's EBE re-solve and objective ran
@@ -95,8 +96,8 @@ pub enum SirDrawOutcome {
     Cancelled,
 }
 
-/// The per-draw record of one SIR run (#3540), kept when
-/// `sir_keep_diagnostics = true`: what a delta-OFV curve, a proposal-versus-resample
+/// The per-draw record of one SIR run (#3540), kept under
+/// `sir_keep_diagnostics = true` (the default): what a delta-OFV curve, a proposal-versus-resample
 /// comparison, a weight-concentration or a resampling-proportion diagnostic is
 /// drawn from.
 ///

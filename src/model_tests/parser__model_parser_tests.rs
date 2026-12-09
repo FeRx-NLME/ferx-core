@@ -3954,14 +3954,14 @@ fn test_apply_fit_option_conddist_keys() {
     assert!(opts.saem_conddist_keep_samples);
 }
 
-/// #3540: `sir_keep_diagnostics` sets its own field, off by default, and refuses a
+/// #3540: `sir_keep_diagnostics` sets its own field, on by default, and refuses a
 /// non-boolean. Mutation: dispatch it to `sir_keep_samples` (the second assertion dies).
 #[test]
 fn test_apply_fit_option_sir_keep_diagnostics() {
-    let mut opts = FitOptions::default();
-    assert!(!opts.sir_keep_diagnostics);
-    assert_eq!(apply_fit_option(&mut opts, "sir_keep_diagnostics", "true"), Ok(true));
-    assert!(opts.sir_keep_diagnostics && !opts.sir_keep_samples);
+    let mut opts = FitOptions { sir_keep_samples: true, ..FitOptions::default() };
+    assert!(opts.sir_keep_diagnostics);
+    assert_eq!(apply_fit_option(&mut opts, "sir_keep_diagnostics", "false"), Ok(true));
+    assert!(!opts.sir_keep_diagnostics && opts.sir_keep_samples);
     assert!(apply_fit_option(&mut opts, "sir_keep_diagnostics", "maybe").is_err());
 }
 

@@ -47,7 +47,7 @@ Add `sir = true` to the `[fit_options]` block. The covariance step must also be 
 | `sir_resamples` | `250` | Number of resampled vectors (m). Must be less than `sir_samples` |
 | `sir_seed` | `12345` | RNG seed for reproducibility |
 | `sir_keep_samples` | `false` | Retain the resampled parameter vectors on `FitResult.sir_resamples_packed`, with one name, block and packing per column on `FitResult.sir_resamples_columns` (see [Column descriptors](parameterization.qmd#column-descriptors)). Required for `simulate_with_uncertainty()` with `UncertaintyMethod::Sir`. Adds `n_resamples × n_packed × 8` bytes to the result |
-| `sir_keep_diagnostics` | `false` | Retain the per-draw record on `FitResult.sir_diagnostics`: every proposal draw, its ΔOFV, weight and outcome, and the resampling order (see [Per-draw diagnostics](#per-draw-diagnostics)). Adds about `sir_samples × (n_packed + 4) × 8` bytes to the result (10,000 draws of 50 parameters: 4 MB) |
+| `sir_keep_diagnostics` | `true` | Retain the per-draw record on `FitResult.sir_diagnostics`: every proposal draw, its ΔOFV, weight and outcome, and the resampling order (see [Per-draw diagnostics](#per-draw-diagnostics)). Adds about `sir_samples × (n_packed + 6) × 8` bytes to the result and a similar amount to the `.fitrx` bundle: about 170 KB at the default 1000 draws of 15 parameters, 4.5 MB at 10,000 draws of 50. Set `false` to drop it from a large run |
 | `sir_df` | `5.0` | Degrees of freedom ν for the Student-t proposal. Heavier tails (small ν) improve ESS for parameters near boundaries such as omega variances. `normal` (or `mvn`) selects a multivariate-normal proposal (ν = ∞, #1819). Dosne (2017) recommends ν=5. |
 | `sir_scale` | `packed` | The scale the target is flat on: `packed` (log-sd for variances) or `natural` (variances, the PsN convention). See [Choosing the target scale](#choosing-the-target-scale) |
 
@@ -76,7 +76,7 @@ Before #1864 the bounds were nearest-rank values, `x[floor(0.025 n)]` and `x[cei
 
 ### Per-draw diagnostics
 
-With `sir_keep_diagnostics = true` the fit keeps the whole run on `FitResult.sir_diagnostics` (a `SirDiagnostics`), and the `.fitrx` bundle carries it under `sir.diagnostics` ([#3540](https://github.com/FeRx-NLME/ferx-core/issues/3540)). It holds what a standard SIR report draws on: ΔOFV distributions of proposal and resampled draws, proposal-versus-resample comparisons, resampling proportions per proposal-quantile bin, weight concentration and invalid-draw counts. ferx exposes the data and does not draw these plots.
+Under `sir_keep_diagnostics = true`, the default, the fit keeps the whole run on `FitResult.sir_diagnostics` (a `SirDiagnostics`), and the `.fitrx` bundle carries it under `sir.diagnostics` ([#3540](https://github.com/FeRx-NLME/ferx-core/issues/3540)). It holds what a standard SIR report draws on: ΔOFV distributions of proposal and resampled draws, proposal-versus-resample comparisons, resampling proportions per proposal-quantile bin, weight concentration and invalid-draw counts. ferx exposes the data and does not draw these plots.
 
 Each per-draw field has one entry per proposal draw, in draw order:
 

@@ -8993,8 +8993,8 @@ pub struct FitResult {
     pub sir_resamples_columns: Option<Vec<crate::estimation::parameterization::PackedColumn>>,
     /// The per-draw SIR record (#3540): every proposal draw, its ΔOFV, proposal
     /// density, Jacobian, log-weight and outcome, and the resampling order — what a
-    /// delta-OFV or resampling-proportion diagnostic is drawn from. `Some` only when
-    /// SIR ran with `FitOptions.sir_keep_diagnostics = true`; absent in `.fitrx`
+    /// delta-OFV or resampling-proportion diagnostic is drawn from. `Some` whenever
+    /// SIR ran with `FitOptions.sir_keep_diagnostics = true` (the default); absent in `.fitrx`
     /// bundles written before #3540. See [`SirDiagnostics`](crate::estimation::sir_settings::SirDiagnostics).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sir_diagnostics: Option<crate::estimation::sir_settings::SirDiagnostics>,
@@ -10544,7 +10544,9 @@ pub struct FitOptions {
     /// When `true` and SIR is enabled, the per-draw record of the SIR run
     /// (every proposal draw, its ΔOFV, weight and outcome, and the resampling
     /// order) is retained on `FitResult.sir_diagnostics` (#3540). Adds about
-    /// `sir_samples * (n_packed + 4) * 8` bytes to the result; default `false`.
+    /// `sir_samples * (n_packed + 6) * 8` bytes to the result (about 170 KB at
+    /// the default 1000 draws of 15 parameters); default `true`, since that is
+    /// small. Set `false` to drop it from a large run.
     /// Set via `[fit_options]` key `sir_keep_diagnostics`.
     pub sir_keep_diagnostics: bool,
     /// Degrees of freedom for the Student-t SIR proposal distribution.
@@ -11050,7 +11052,7 @@ impl Default for FitOptions {
             sir_resamples: 250,
             sir_seed: None,
             sir_keep_samples: false,
-            sir_keep_diagnostics: false,
+            sir_keep_diagnostics: true,
             sir_df: 5.0,
             sir_scale: SirScale::Packed,
             n_agq: 1,

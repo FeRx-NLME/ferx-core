@@ -66,7 +66,7 @@ pub struct SirResult {
     /// proposal needed (#1021). Empty on a clean run.
     pub warnings: Vec<String>,
     /// The per-draw record (#3540), retained when
-    /// `FitOptions.sir_keep_diagnostics = true`. `None` otherwise.
+    /// `FitOptions.sir_keep_diagnostics = true` (the default). `None` otherwise.
     pub diagnostics: Option<SirDiagnostics>,
     /// Every setting these draws were scored under, read off the options
     /// `run_sir_core` was handed — so it records what ran, including a value

@@ -857,7 +857,7 @@ mod tests {
             df: 3.0,
             scale: SirScale::Natural,
             keep_samples: true,
-            keep_diagnostics: true,
+            keep_diagnostics: false,
             scoring: crate::ScoringSettings {
                 inner_maxiter: 17,
                 inner_tol: 3e-4,
@@ -1088,13 +1088,14 @@ mod tests {
     }
 
     /// #3540: the per-draw record is the run the intervals came from, and keeping
-    /// it changes nothing else. One warfarin fit with `sir_keep_diagnostics = true`
-    /// (and `sir_keep_samples`), then:
+    /// it changes nothing else. One warfarin fit with the default
+    /// `sir_keep_diagnostics = true` (and `sir_keep_samples`), then:
     ///
     /// * the same SIR with the record off (`run_sir` on the fit with its recorded
     ///   `keep_diagnostics` cleared) has the same ESS, intervals and resamples, bit for
-    ///   bit, and no record. Mutation: anything in the weight loop that moves a bit
-    ///   when diagnostics are on.
+    ///   bit, and no record. Mutations: anything in the weight loop that moves a bit
+    ///   when diagnostics are on; drop `recorded!(sir_keep_diagnostics …)` (the
+    ///   default `true` wins over the recorded `false` and a record comes back).
     /// * the ESS re-derived from `log_weight` is `sir_ess` bit for bit (mutation:
     ///   record the normalised weights, or `log_q_k − log_q̂` in place of the weight);
     ///   `draws_packed[resampled_indices]` is `sir_resamples_packed` (mutation:
@@ -1102,17 +1103,13 @@ mod tests {
     ///   recomputed from those draws under #1864 are `sir_ci_theta`.
     /// * an accepted draw has a finite log-weight equal to its recorded terms, and
     ///   every other one `−∞` with `NaN` terms.
-    /// * `run_sir` on the fit with default options reproduces the record (epic #1759):
-    ///   mutation, drop `recorded!(sir_keep_diagnostics …)` (no record comes back).
+    /// * `run_sir` on the fit with default options reproduces the record (epic #1759).
     #[test]
     fn sir_keep_diagnostics_records_the_draws_the_intervals_came_from() {
         let prep = crate::api::prepare_run("examples/warfarin.ferx", Some("data/warfarin.csv"))
             .expect("prepare warfarin");
-        let opts = FitOptions {
-            sir_keep_samples: true,
-            sir_keep_diagnostics: true,
-            ..warfarin_sir_opts(&prep)
-        };
+        let opts = FitOptions { sir_keep_samples: true, ..warfarin_sir_opts(&prep) };
+        assert!(opts.sir_keep_diagnostics, "premise: on by default");
         let model = &prep.parsed.model;
         let pop = &prep.population;
         let fit = crate::api::fit(model, pop, &prep.init_params, &opts).expect("fit");
