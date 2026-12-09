@@ -37,11 +37,11 @@ fn a_case_twin_of_each_kind_is_refused_and_named_by_kind() {
     }
 }
 
-/// A twin across kinds (`theta CL` beside `omega cl`) is refused too, naming each kind.
+/// Neg: a pair across kinds (`theta TVCL` beside `omega tvcl`) parses: no consumer
+/// matches names of different kinds against each other.
 #[test]
-fn a_case_twin_across_kinds_is_refused() {
-    let err = parse_full_model(&model("  omega tvcl ~ 0.1")).err().expect("parsed");
-    assert!(err.contains("theta `TVCL` and omega `tvcl`"), "{err}");
+fn a_case_pair_across_kinds_parses() {
+    parse_full_model(&model("  omega tvcl ~ 0.1")).expect("a cross-kind pair parses");
 }
 
 /// Neg: the base model, with names distinct beyond case, still parses.
