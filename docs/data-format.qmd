@@ -312,12 +312,16 @@ state. Measured against NONMEM 7.5.1
 [#2510](https://github.com/FeRx-NLME/ferx-core/issues/2510) ferx read the steady
 state for both orderings.
 
-Two cases are not yet covered
-([#2568](https://github.com/FeRx-NLME/ferx-core/issues/2568)). A time-to-event,
-CTMM or other non-Gaussian record listed before a co-timed dose still sees that
-dose. In a tie that holds a dose both before and after an observation (including
-an `ADDL`-implied dose landing at the tie), the observation sees both doses,
-whereas NONMEM's sees only the first.
+An observation listed **between** two co-timed doses sees the first and not the
+second, and the same holds when the first is an `ADDL`-implied dose landing at
+the tie (its mass arrives before every record at that `TIME`). A time-to-event,
+count, discrete-state or CTMM record follows the same rule as an observation.
+Internally the later dose runs 1e-10 time units after the tie, keeping its
+written `TIME` for `[individual_parameters]`. Measured against NONMEM 7.6.0
+(`nonmem_anchor/interleaved_tie.ctl`, `nonmem_anchor/tte_dose_tie.ctl`). Before
+[#2568](https://github.com/FeRx-NLME/ferx-core/issues/2568) such a record saw
+both doses, and a non-Gaussian record listed before a co-timed dose saw it.
+A tie that also holds a compartment on/off row keeps the older behaviour.
 
 ### NONMEM comparison
 

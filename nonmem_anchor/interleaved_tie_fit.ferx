@@ -1,0 +1,24 @@
+# ferx twin of nonmem_anchor/interleaved_tie.ctl (#2568): ADVAN1 TRANS2, CL = 2, V = 20,
+# both fixed; an observation listed between two co-timed doses sees only the first.
+# Evaluated once (maxiter = 0) by tests/interleaved_tie_nonmem_anchor.rs.
+[parameters]
+  theta TVCL(2.0, FIX)
+  theta TVV(20.0, FIX)
+  omega ETA_CL ~ 0.04
+  sigma S ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ additive(S)
+
+[fit_options]
+  method     = focei
+  maxiter    = 0
+  inner_tol  = 1e-10
+  covariance = false

@@ -1345,7 +1345,10 @@ pub struct Subject {
     /// `Subject::param_time_at`: a dose row is never moved one ULP, so its engine time
     /// finds its row here exactly. A reset is moved one ULP only with a trough listed
     /// after it at a dose tie (#2728); the reader then adds a row for both its moved time
-    /// and the tie, so it and the doses there each find their own. The written time is stored rather than
+    /// and the tie, so it and the doses there each find their own. A dose listed after a
+    /// co-timed record that must not see it moves up `RESET_TIE_GAP` (#2568); it gets a
+    /// row, and so does the engine time one ULP above it, which restores the offset
+    /// before the move. The written time is stored rather than
     /// recomputed as `engine − offset`, which is inexact for most decimal times
     /// (`(0.1 + 73.1) − 73.1` is `0.09999999999999432`).
     pub reset_period_times: Vec<(f64, f64)>,

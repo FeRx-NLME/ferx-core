@@ -1,0 +1,40 @@
+# ferx twin of nonmem_anchor/tte_dose_tie.ctl (#2568): one-compartment IV bolus with an
+# exact event on CMT 2 whose hazard reads the concentration. Every parameter fixed; read
+# by tests/tte_dose_tie_nonmem_anchor.rs at maxiter = 0.
+[parameters]
+  theta TVCL(1.0, FIX)
+  theta TVV(10.0, FIX)
+  theta TVH0(0.05, FIX)
+  theta TVBETA(0.1, FIX)
+  omega ETA_CL ~ 0.04 FIX
+  sigma ADD ~ 0.04 FIX
+
+[individual_parameters]
+  CL   = TVCL * exp(ETA_CL)
+  V    = TVV
+  H0   = TVH0
+  BETA = TVBETA
+
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+
+[odes]
+  d/dt(central) = -(CL / V) * central
+
+[scaling]
+  obs_scale = V
+
+[event_model]
+  cmt    = 2
+  hazard = H0 * exp(BETA * (central / V))
+
+[error_model]
+  DV ~ additive(ADD)
+
+[fit_options]
+  method     = laplace
+  maxiter    = 0
+  covariance = false
+  inner_tol  = 1e-10
+  ode_reltol = 1e-10
+  ode_abstol = 1e-12
