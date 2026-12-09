@@ -101,6 +101,26 @@ The IOV occasion column is *not* set here — keep using
 keep their dataset names (declare them in [`[covariates]`](covariates.qmd) if
 needed).
 
+### Record columns that differ only in case
+
+A record column — `ID`, `TIME`, `DV`, `EVID`, `AMT`, `CMT`, `RATE`, `MDV`, `II`,
+`SS`, `CENS`, `ADDL`, `TENTRY`, `L2` or `FREMTYPE` — reads one header of any
+casing (`Time`, `time`, `tIME`). Two or more headers that spell the same record
+column in different cases (`TIME` and `time`) are refused with
+`E_DATA_AMBIGUOUS_RECORD_COLUMN`, even when one of them is upper case: no
+spelling is preferred, so reading either would let the header order choose the
+time axis. Rename or drop all but one. The check runs on the headers *after* the
+`[data]` renames above, so two renames that produce `TIME` and `time` are
+refused too. It is a read error: `ferx check --data` reports it as `E_DATA`
+with this text ([#3529](https://github.com/FeRx-NLME/ferx-core/issues/3529)).
+
+`iov_column` is a name you write, so it reads like any other column name: the
+header spelt exactly as written, otherwise the single header it is the
+all-upper- or all-lower-case spelling of. `iov_column = OCC` over `OCC` and
+`occ` reads `OCC` (and `occ` stays an ordinary covariate); `iov_column = Occ`
+over a lone `OCC` is not found; `iov_column = OCC` over `Occ` and `occ` is
+refused with `E_DATA_AMBIGUOUS_COLUMN`.
+
 ---
 
 ## Precedence: CLI / R overrides the model file
