@@ -20,7 +20,7 @@ pub(crate) use ferx_model::cold_sort;
 /// Public for `ferx-tools`, whose bootstrap reads the dataset's header row (#3532).
 pub mod columns {
     pub use ferx_model::columns::{ambiguous_column_message, column_match, ColumnMatch};
-    pub(crate) use ferx_model::internal::column_read_resolves;
+    pub(crate) use ferx_model::internal::{case_twin, column_read_resolves};
 }
 pub(crate) use ferx_model::covariate_stats;
 pub mod diagnostics {
