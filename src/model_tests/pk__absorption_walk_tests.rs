@@ -1027,8 +1027,14 @@ fn route_on_both_sides_of_the_abscissa(family: &str, src: &str, has_abscissa: bo
         }
         use crate::pk::absorption_walk::ABSORPTION_SENS_WALK_RUNS;
         ABSORPTION_SENS_WALK_RUNS.with(|c| c.set(0));
-        crate::sens::ode_provider::adjoint::exact_eta_jacobian(&model, &subject, &theta, &stacked)
-            .expect("the adjoint's recording is analytic on either route");
+        crate::sens::ode_provider::adjoint::exact_eta_jacobian(
+            &model,
+            &subject,
+            &theta,
+            &[],
+            &stacked,
+        )
+        .expect("the adjoint's recording is analytic on either route");
         let runs = ABSORPTION_SENS_WALK_RUNS.with(|c| c.get());
         assert_eq!(runs > 0, want_walk, "{family} ke₂ = {ke2}: sens walk ran {runs} times");
     }

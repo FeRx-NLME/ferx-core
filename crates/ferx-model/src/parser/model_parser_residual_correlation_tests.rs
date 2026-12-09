@@ -319,3 +319,16 @@ fn iiv_on_ruv_after_an_if_else_with_independent_sigmas_parses() {
         assert!(m.referenced_covariates.contains(&"DVID".to_string()));
     }
 }
+
+/// #2928 review round 6: a correlation θ that the mean also reads would identify ρ apart from
+/// the line, but no such model reaches the gate: the parser refuses a correlation θ that any
+/// model expression reads.
+#[test]
+fn a_correlation_theta_read_by_the_mean_is_refused_at_parse() {
+    let src = "[parameters]\n  theta TVE0(10.0, 0.1, 100.0)\n  theta RHO(0.3, 0.0, 0.95)\n  \
+               omega ETA_E0 ~ 1.0\n  sigma ADD_ERR ~ 0.5 (sd)\n[individual_parameters]\n  \
+               E0 = TVE0 + ETA_E0\n[structural_model]\n  y = E0 + RHO * TIME\n[error_model]\n  \
+               DV ~ additive(ADD_ERR)\n  correlation cs(RHO) by ID\n";
+    let err = parse_model_string(src).expect_err("RHO in the mean");
+    assert!(err.contains("theta `RHO` is also used by a model expression"), "{err}");
+}

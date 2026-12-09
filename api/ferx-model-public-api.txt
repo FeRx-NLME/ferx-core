@@ -2776,6 +2776,7 @@ pub ferx_model::types::FitOptions::saem_px: bool
 pub ferx_model::types::FitOptions::saem_scale_adaptation: ferx_model::types::ScaleAdaptation
 pub ferx_model::types::FitOptions::saem_scale_deadband: core::option::Option<(f64, f64)>
 pub ferx_model::types::FitOptions::saem_seed: core::option::Option<u64>
+pub ferx_model::types::FitOptions::saem_step_exponent: f64
 pub ferx_model::types::FitOptions::scale_params: bool
 pub ferx_model::types::FitOptions::sir: bool
 pub ferx_model::types::FitOptions::sir_df: f64

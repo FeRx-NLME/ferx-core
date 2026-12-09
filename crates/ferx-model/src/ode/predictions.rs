@@ -2261,9 +2261,9 @@ pub fn input_rate_undelivered<'p>(
 /// its record. The caller passes that reset as `reset_floor` — the floor every walker
 /// already tracks, `NEG_INFINITY` before the first reset — because only the walker knows
 /// which resets it has visited. A dose recorded *at* the floor is live: an EVID=4 row's
-/// own dose, and a dose row after a co-timed EVID=3 row (the reader shifts a reset that
-/// lands at or before an earlier dose past it, `RESET_SEGMENT_GAP`, so a dose row
-/// *before* a co-timed reset reaches the engines with `record < reset`).
+/// own dose, and a dose row after a co-timed EVID=3 row (the reader runs a reset tied with
+/// the record before it `RESET_TIE_GAP` after that record, #3470, so a dose row *before*
+/// a co-timed reset reaches the engines with `record < reset`).
 ///
 /// Generic over the segment's time type (#2786): `f64` on every walk but a recording
 /// type's, whose segment times can move with the inputs — its decisions then go through
@@ -7887,9 +7887,10 @@ pub fn adaptive_frozen_replay_tv(
         //
         // No fixture reaches a pre-event read *here* today, measured by mutation (#2485
         // review): this walk's record set holds every dose time, so a dose keeps its own
-        // break and fires there ([`event_on_break`]), and the reader moves an EVID=3/4 row
-        // listed after a co-timed record to a new occasion past it (`RESET_SEGMENT_GAP`), so
-        // nothing is applied at a break whose band holds an earlier record. The read is kept
+        // break and fires there ([`event_on_break`]), and the reader runs an EVID=3/4 row
+        // listed after a co-timed record `RESET_TIE_GAP` (1e-10, past `EVENT_MATCH_TOL`)
+        // after it (#3470), so nothing is applied at a break whose band holds an earlier
+        // record. The read is kept
         // so the replay stays the driver's twin if either invariant is relaxed (a lagged or
         // input-rate base dose on the time-varying path, refused upstream today); without
         // it, that change would surface as a verifier refusal rather than a wrong value.
@@ -8970,27 +8971,38 @@ pub fn event_driven_walk(
 /// `ode_spec.diffusion_var`). Used by the likelihood path to supply the
 /// current theta-derived diffusion variances without mutating the model.
 ///
-/// Returns `(ipred, p_obs)` where `p_obs[j]` is the EKF state covariance at the observable
-/// compartment just before assimilating observation `j`; callers add it to the residual
-/// variance to form `V_total = p_obs[j] + V_residual`. `r_obs_fn` is the residual variance
-/// for each observation given its predicted value: it feeds the Kalman update only, and does
-/// not enter the returned `p_obs` of that observation (those are pre-update).
+/// Returns `(ipred, p_obs)`: `ipred[j]` is the filter's one-step-ahead mean at the observable
+/// compartment and `p_obs[j]` its state covariance there, both just before assimilating
+/// observation `j` (#1285); callers score `y_j − ipred[j]` against
+/// `V_total = p_obs[j] + V_residual`. `r_obs_fn` is the residual variance for each observation
+/// given its predicted value: it feeds the Kalman update only, and does not enter the
+/// returned `p_obs` of that observation (those are pre-update). Every finite, uncensored
+/// (`CENS = 0`) observation of `subject` is assimilated.
 pub fn ode_predictions_ekf_with_diffusion(
     ode: &OdeSpec, pk_params_flat: &[f64], subject: &Subject, diffusion_var: &[f64],
     r_obs_fn: impl Fn(f64) -> f64,
 ) -> (Vec<f64>, Vec<f64>) {
-    ode_predictions_ekf_with_diffusion_rows(ode, pk_params_flat, subject, diffusion_var, |_, f| {
-        r_obs_fn(f)
-    })
+    ode_predictions_ekf_with_diffusion_rows(
+        ode,
+        pk_params_flat,
+        subject,
+        diffusion_var,
+        |_, f| r_obs_fn(f),
+        |j| {
+            let y = subject.observations.get(j).copied().filter(|y| y.is_finite());
+            y.filter(|_| subject.cens.get(j).copied().unwrap_or(0) == 0)
+        },
+    )
 }
 
 /// [`ode_predictions_ekf_with_diffusion`] with a per-row residual variance:
 /// `r_obs_fn(j, mean)` is observation `j`'s Kalman `R` at the filter's mean, so a
 /// magnitude row, `weight =`, a `power` exponent, `block_sigma`'s rho and `exp(2 eta_r)` all
-/// reach the update the way the scoring applies them (#3126).
+/// reach the update the way the scoring applies them (#3126). `y_of(j)` is the value record
+/// `j` assimilates, `None` for a record the filter reads without conditioning on it.
 pub(crate) fn ode_predictions_ekf_with_diffusion_rows(
     ode: &OdeSpec, pk_params_flat: &[f64], subject: &Subject, diffusion_var: &[f64],
-    r_obs_fn: impl Fn(usize, f64) -> f64,
+    r_obs_fn: impl Fn(usize, f64) -> f64, y_of: impl Fn(usize) -> Option<f64>,
 ) -> (Vec<f64>, Vec<f64>) {
     use crate::ode::ekf::{solve_ekf_g, ProgramRhs};
 
@@ -8999,9 +9011,8 @@ pub(crate) fn ode_predictions_ekf_with_diffusion_rows(
     let resolved = resolve_subject_doses(subject, &ode.dose_attr_map, pk_params_flat);
     let subject: &Subject = &resolved;
 
-    // The Kalman update's R at the filter's own mean, read off the one solve (the mean of the
-    // EKF is the ODE's): correct for proportional and combined error models. An unusable
-    // variance reads as 1.
+    // The Kalman update's R at the filter's own one-step-ahead mean: correct for proportional
+    // and combined error models. An unusable variance reads as 1.
     let r_of = |j: usize, mean: f64| {
         let v = r_obs_fn(j, mean);
         if v.is_finite() && v > 0.0 {
@@ -9034,6 +9045,7 @@ pub(crate) fn ode_predictions_ekf_with_diffusion_rows(
         &subject.doses,
         &subject.obs_times,
         &r_of,
+        &|j, _| y_of(j),
         ode.effective_solver_opts(),
     );
 

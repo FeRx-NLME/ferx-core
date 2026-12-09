@@ -263,7 +263,7 @@ pub struct LikCtx<'a> {
     keys: std::borrow::Cow<'a, [usize]>,
     /// An SDE subject: the kernel's `f`/`g` (and `q`) carry `2n` rows, the `n` predictions then
     /// the EKF's per-observation process-noise variances `p_obs` with their η-jets, and each
-    /// row's variance is the residual one plus its `p_obs` (`ekf_p_obs`).
+    /// row's variance is the residual one plus its `p_obs` (`ekf_rows`).
     pub sde: bool,
 }
 
@@ -281,7 +281,7 @@ const MAX_LOADINGS: usize = crate::stats::residual_error::MAX_SIGMA_LOADINGS;
 /// in a fixed buffer with its length (no allocation per row).
 ///
 /// A free function so the likelihood kernel and the SDE recorder's Kalman `R`
-/// (`ode_adjoint::record_sde_p`, #3126) share one definition of the row. `n_shape` sizes the
+/// (`ode_adjoint::record_sde_rows`, #3126) share one definition of the row. `n_shape` sizes the
 /// loading shape (the model's σ count), `n_sigma` the exponent half of `mult`.
 pub(crate) fn row_loadings_g<T: PkNum>(
     spec: &crate::types::ErrorSpec, key: usize, n_shape: usize, n_sigma: usize, f: T,

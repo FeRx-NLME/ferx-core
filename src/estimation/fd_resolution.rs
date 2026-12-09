@@ -402,6 +402,7 @@ mod tests {
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            iov_scan_moved: false,
             ipreds: None,
         };
         assert!(ebe_resolved(&ebe(true, false, false)));

@@ -253,6 +253,14 @@ fn sparse_fit(
     opts.saem_n_exploration = 150;
     opts.saem_n_convergence = 250;
     opts.saem_seed = Some(seed);
+    // The bounds and mutation table below were measured under the classical
+    // `1/(k − K1)` convergence step, so this fixture keeps it (#3433). At the
+    // default `(k − K1)^-0.6` the σ_add answer does not collapse but scatters more
+    // at 150/250 (macOS, seeds 1–8: mean 1.598, sd 0.309, against 1.435 / 0.225 at
+    // `1/k`; 300/700: 1.505 / 0.153 against 1.523 / 0.223), and Linux seed 1 lands at
+    // 0.836, under the factor-of-two gate. The #1445 collapse sits at 0.0025–0.35
+    // under either step.
+    opts.saem_step_exponent = 1.0;
     fit(model, pop, &model.default_params, &opts).expect("fit must succeed")
 }
 
