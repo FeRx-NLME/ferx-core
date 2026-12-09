@@ -643,7 +643,9 @@ fn every_kink_kind_is_refused_exactly_where_curvature_is_read() {
         );
         let model = crate::parser::model_parser::parse_model_string(&src)
             .unwrap_or_else(|e| panic!("{}: {e}", kind.name()));
-        let kink = kind.has_kink_or_edge();
+        // The default pgg shape can fall below 2, where the curvature at zero
+        // is singular. Raising its lower bound to 2 makes it admissible.
+        let kink = kind.has_kink_or_edge() || kind == DensityKind::PGeneralizedGaussian;
         if kink {
             kinks.push(kind);
         }
@@ -659,12 +661,26 @@ fn every_kink_kind_is_refused_exactly_where_curvature_is_read() {
             if let Some(msg) = r {
                 assert!(msg.contains("`ETA_CL` follows") && msg.contains("method = imp"), "{msg}");
             }
+            if kind == DensityKind::PGeneralizedGaussian {
+                let mut bounded = model.default_params.clone();
+                let shape = model.eta_densities[0].shape_thetas[0];
+                bounded.theta_lower[shape] = 2.0;
+                assert!(fit_refusal(&model, o, &bounded).is_none(), "bounded pgg under {label}");
+            }
         }
     }
-    // The seven kinds the review lists, by name (#2669 review r2, row 12): a count alone let
-    // a swap through (Laplace for Logistic kept seven and stayed green).
+    // Check names so a missing refusal cannot be masked by a spurious one.
     use DensityKind::*;
-    let want = [Laplace, SymTriangular, Uniform, Arcsine, LogUniform, Pareto, GeneralizedPareto];
+    let want = [
+        Laplace,
+        SymTriangular,
+        Uniform,
+        Arcsine,
+        LogUniform,
+        Pareto,
+        GeneralizedPareto,
+        PGeneralizedGaussian,
+    ];
     kinks.sort_by_key(|k| k.name());
     let mut want = want.to_vec();
     want.sort_by_key(|k| k.name());
