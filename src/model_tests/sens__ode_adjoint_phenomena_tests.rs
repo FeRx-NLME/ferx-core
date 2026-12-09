@@ -971,7 +971,7 @@ fn an_if_else_on_the_clock_assigning_only_in_its_arms_is_served() {
     let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
     let s = subject(&m, dose, &[1.0, 2.0, 4.0, 6.0, 12.0, 24.0], &[0.1, -0.05]);
     let (jac, grad) = measure(&m, &s, &[0, 1], "if/else");
-    // Measured 8.2e-9 and 4.1e-8 (Linux), as the `R = 0` default form.
+    // Measured 8.2e-9 and 4.1e-8 (Linux), the same as with `R = 0` assigned before the `if`.
     assert!(jac < 1e-6 && grad < 1e-6, "∂f/∂η {jac:.2e}, gradient {grad:.2e}");
 }
 

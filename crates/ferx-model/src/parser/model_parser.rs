@@ -31823,7 +31823,7 @@ pub fn build_rhs_hoist(
 #[derive(Debug, Clone, Copy)]
 pub struct RhsBindingPlan {
     /// Re-zero `vars[..n_vars]` and `du` before binding (P1c). `false` only under
-    /// [`rhs_defines_before_reads`].
+    /// [`rhs_defines_before_reads`]; a recording type re-zeroes `vars` anyway (#3524).
     pub zero: bool,
     /// Seed the `T`/`TIME`, `TAFD`, `TAD` and `MACHEPS` slots (B3). Each is a
     /// dedicated slot, so leaving one unwritten is observable only through a read
