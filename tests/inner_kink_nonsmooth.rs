@@ -64,17 +64,21 @@ fn fit_src(
 
 /// How far each subject's EBE is from its [`ORACLE`] minimum, by id.
 fn distances(fit: &ferx_core::FitResult) -> Vec<(&'static str, f64)> {
-    ORACLE
-        .iter()
-        .map(|&(id, want)| {
-            let i = fit.subjects.iter().position(|s| s.id == id).unwrap_or_else(|| panic!("{id}"));
-            let (eta, kappas) = (&fit.subjects[i].eta, &fit.ebe_kappas[i]);
-            let got = [eta[0], eta[1], kappas[0][0], kappas[1][0]];
-            let worst = got.iter().zip(want).map(|(g, w)| (g - w).abs()).fold(0.0, f64::max); // nan-ok: asserted below
-            assert!(worst.is_finite(), "subject {id}: EBE {got:?}");
-            (id, worst)
-        })
-        .collect()
+    ORACLE.iter().map(|&(id, want)| (id, max_abs(ebe(fit, id), want))).collect()
+}
+
+/// Subject `id`'s `[ETA_BASE, ETA_TH, KAPPA_1, KAPPA_2]`, asserted finite.
+fn ebe(fit: &ferx_core::FitResult, id: &str) -> [f64; 4] {
+    let i = fit.subjects.iter().position(|s| s.id == id).unwrap_or_else(|| panic!("{id}"));
+    let (eta, kappas) = (&fit.subjects[i].eta, &fit.ebe_kappas[i]);
+    let got = [eta[0], eta[1], kappas[0][0], kappas[1][0]];
+    assert!(got.iter().all(|x| x.is_finite()), "subject {id}: EBE {got:?}");
+    got
+}
+
+/// The largest coordinate difference between two EBEs (finite: [`ebe`] asserts it).
+fn max_abs(a: [f64; 4], b: [f64; 4]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max) // nan-ok: asserted finite
 }
 
 fn check(driver: &str, bound: f64) {
@@ -194,6 +198,10 @@ fn the_non_iov_solve_runs_the_stall_escape_by_default_for_a_kinked_model() {
 /// `InnerSolvePolicy::for_stage`, kicked in `inner_solve_polled`) kills this test alone. #833
 /// keeps the unkicked mode in the re-solves too, so (a) fails first (0.0); (b) is then 7.66e-3
 /// off. `kick: false` in `for_stage` alone fails (a) the same way, and three other tests here.
+/// So (a) is the assertion that catches the regression. (b) is a backstop: with kicks on, both
+/// of its sides are the cold kicked final solve at the same estimates, so (b) fails only if
+/// #833's per-subject pick in the estimating fit keeps a candidate other than the cold one.
+/// No recorded mutation reaches (b) alone.
 ///
 /// The test once compared the kicked fit's OFV with an unkicked fit's (#3468). That premise is
 /// unsound: at identical θ (`maxiter = 0`) kicked scores +0.475 higher on both platforms,
@@ -207,44 +215,35 @@ fn an_estimating_fit_reports_the_kicked_ebes() {
     let at_est = |m: String| at(m, &est);
     let kicked = fit_src(at_est, |csv| csv, "bfgs", "  inner_kick = true\n");
     let unkicked = fit_src(at_est, |csv| csv, "bfgs", "");
-    let (reported, k, u) = (subject_20(&est), subject_20(&kicked), subject_20(&unkicked));
-    let (premise, gap) = (dist(k, u), dist(reported, k));
+    let (reported, k, u) = (ebe(&est, "20"), ebe(&kicked, "20"), ebe(&unkicked, "20"));
+    let (premise, gap) = (max_abs(k, u), max_abs(reported, k));
     println!("subject 20: kicked vs unkicked re-solve {premise:.2e}, reported vs kicked {gap:.2e}");
-    assert!(premise > 5e-3, "subject 20 is not bimodal at the final θ: {k:?} vs {u:?}");
+    assert!(
+        premise > 5e-3,
+        "the kicked and unkicked re-solves agree at the final θ: the kicks no longer reach \
+         subject 20's second mode, or it is unimodal here: {k:?} vs {u:?}"
+    );
     assert!(gap < 1e-9, "reported {reported:?}, kicked re-solve {k:?}: {:?}", est.warnings);
 }
 
-/// The fixture's model with `fit`'s estimates as its initial values, at `{:.17}` (lossless). Ω
-/// is diagonal, κ has one variance and σ is an SD under `(sd)`, as the fit reports it.
+/// The fixture's model with `fit`'s estimates as its initial values. `{}` prints an f64 as the
+/// shortest decimal that parses back to it, never in exponent notation. Ω is diagonal, κ has
+/// one variance and σ is an SD under `(sd)`, as the fit reports it.
 fn at(model: String, fit: &ferx_core::FitResult) -> String {
     let (t, o) = (&fit.theta, fit.omega.diagonal());
     let k = fit.omega_iov.as_ref().expect("κ")[(0, 0)];
     [
-        ("theta TVBASE(10.0,", format!("theta TVBASE({:.17},", t[0])),
-        ("theta K(0.15,", format!("theta K({:.17},", t[1])),
-        ("theta TVTH(4.0,", format!("theta TVTH({:.17},", t[2])),
-        ("omega ETA_BASE ~ 0.04", format!("omega ETA_BASE ~ {:.17}", o[0])),
-        ("omega ETA_TH ~ 0.09", format!("omega ETA_TH ~ {:.17}", o[1])),
-        ("kappa KAPPA_TH ~ 0.04", format!("kappa KAPPA_TH ~ {k:.17}")),
-        ("sigma ADD_ERR ~ 0.15 (sd)", format!("sigma ADD_ERR ~ {:.17} (sd)", fit.sigma[0])),
+        ("theta TVBASE(10.0,", format!("theta TVBASE({},", t[0])),
+        ("theta K(0.15,", format!("theta K({},", t[1])),
+        ("theta TVTH(4.0,", format!("theta TVTH({},", t[2])),
+        ("omega ETA_BASE ~ 0.04", format!("omega ETA_BASE ~ {}", o[0])),
+        ("omega ETA_TH ~ 0.09", format!("omega ETA_TH ~ {}", o[1])),
+        ("kappa KAPPA_TH ~ 0.04", format!("kappa KAPPA_TH ~ {k}")),
+        ("sigma ADD_ERR ~ 0.15 (sd)", format!("sigma ADD_ERR ~ {} (sd)", fit.sigma[0])),
     ]
     .into_iter()
     .fold(model, |m, (from, to)| {
         assert!(m.contains(from), "{from}");
         m.replace(from, &to)
     })
-}
-
-/// Subject 20's `[ETA_BASE, ETA_TH, KAPPA_1, KAPPA_2]`.
-fn subject_20(fit: &ferx_core::FitResult) -> [f64; 4] {
-    let i = fit.subjects.iter().position(|s| s.id == "20").expect("subject 20");
-    let (eta, kappas) = (&fit.subjects[i].eta, &fit.ebe_kappas[i]);
-    let got = [eta[0], eta[1], kappas[0][0], kappas[1][0]];
-    assert!(got.iter().all(|x| x.is_finite()), "subject 20: {got:?}");
-    got
-}
-
-/// The largest coordinate difference between two EBEs (finite: [`subject_20`] asserts it).
-fn dist(a: [f64; 4], b: [f64; 4]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max) // nan-ok: asserted finite
 }
