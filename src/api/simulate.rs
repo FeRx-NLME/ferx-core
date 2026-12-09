@@ -1214,23 +1214,7 @@ fn emit_subject_rows<R: rand::Rng>(
         let kappa_factor = crate::stats::nested_levels::KappaDraw::factor(model, omega_iov);
         let kappa_draw = kappa_draw
             .expect("simulate_inner_with_draw builds a KappaDraw per subject of a kappa model");
-        kappas = match given_kappas {
-            None => kappa_draw.draw(&kappa_factor, normal, rng),
-            Some(given) => kappa_draw.draw_given(given, &kappa_factor, normal, rng),
-        };
-        // #1716: each occasion's κ under the model's κ density groups.
-        for (occasion, kap) in kappas.iter_mut().enumerate() {
-            if given_kappas.is_some_and(|given| given[occasion].is_some()) {
-                continue;
-            }
-            crate::stats::eta_density::redraw_latents(
-                &model.kappa_densities,
-                &omega_iov.matrix,
-                &params.theta,
-                kap,
-                rng,
-            );
-        }
+        kappas = kappa_draw.draw_effects(model, params, &kappa_factor, normal, rng, given_kappas);
         pk::predict_iov(model, subject, &params.theta, &eta_slice[..model.n_eta], &kappas)
     } else {
         pk::compute_predictions_with_tv(model, subject, &params.theta, eta_slice)
@@ -1929,24 +1913,17 @@ fn simulate_inner_with_draw<R: rand::Rng>(
                     let class = classes.enter(subject, draw, sim);
                     let first_row = results.len();
                     // The subject's supplied η (#3424), drawing no η normals; otherwise
-                    // sample eta from N(0, Omega). Append zero kappas for IOV models.
+                    // draw η from the model's prior. Append zero kappas for IOV models.
                     let given = supplied.map(|s| &s[i]);
                     let mut eta_slice: Vec<f64> = match given {
                         Some(g) => g.eta.clone(),
-                        None => {
-                            let z: Vec<f64> = (0..n_eta).map(|_| rng.sample(normal)).collect();
-                            let z_vec = DVector::from_column_slice(&z);
-                            let mut eta: Vec<f64> =
-                                (class.eta_factor * z_vec).iter().copied().collect();
-                            crate::stats::eta_density::redraw_latents(
-                                &model.eta_densities,
-                                &class.params.omega.matrix,
-                                &class.params.theta,
-                                &mut eta,
-                                rng,
-                            );
-                            eta
-                        }
+                        None => crate::stats::eta_density::draw_eta_latents(
+                            model,
+                            class.params,
+                            class.eta_factor,
+                            normal,
+                            rng,
+                        ),
                     };
                     eta_slice.resize(n_eta + model.n_kappa, 0.0);
                     flip_flop.observe(model, subject, &params.theta, &eta_slice);

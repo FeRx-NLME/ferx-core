@@ -71,6 +71,88 @@ fn short(method: EstimationMethod, interaction: bool) -> FitOptions {
     }
 }
 
+#[test]
+fn estimated_density_shapes_are_owned_once_and_count_as_used() {
+    let shared = DENSITY_WARFARIN.replace("density gamma", "density t(NU)");
+    let error = parse_full_model(&shared).err().expect("shared free shape must be refused");
+    assert!(error.contains("`NU`") && error.contains("used more than once"), "{error}");
+
+    let data_read = DENSITY_WARFARIN.replace("CL = TVCL * ETA_CL", "CL = NU * TVCL * ETA_CL");
+    let error = parse_full_model(&data_read).err().expect("shape read by model must be refused");
+    assert!(error.contains("`NU`") && error.contains("also read by the model"), "{error}");
+
+    let fixed = shared.replace("theta NU(10.0, 2.5, 100.0)", "theta NU(10.0, 2.5, 100.0, FIX)");
+    assert!(parse_full_model(&fixed).is_ok(), "a fixed shape can be shared");
+    let parsed = parse_full_model(DENSITY_WARFARIN).unwrap();
+    assert!(parsed.model.parse_warnings.iter().all(|w| !w.contains("theta 'NU'")));
+}
+
+#[test]
+fn foce_refuses_a_pgg_shape_that_can_go_below_two() {
+    let (_, pop) = model_and_data();
+    let text = DENSITY_WARFARIN
+        .replace("theta NU(10.0, 2.5, 100.0)", "theta NU(2.5, 0.5, 10.0)")
+        .replace("density t(NU)", "density pgg(NU)");
+    let model = parse_full_model(&text).unwrap().model;
+    let result =
+        ferx_core::fit(&model, &pop, &model.default_params, &short(EstimationMethod::FoceI, true));
+    let error = result.err().expect("the free shape can reach a singular curvature").to_string();
+    assert!(error.contains("density pgeneralizedgaussian"), "{error}");
+}
+
+/// With Γ(mean 1, variance 1), the latent is log Γ and its second moment
+/// is about 1.98. Resetting the density M-step to that moment biases ω.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn saem_recovers_a_large_gamma_variance() {
+    let text = "[parameters]\n  theta TV(10, FIX)\n  omega E ~ 0.4 density gamma\n  \
+                sigma ADD ~ 0.1 FIX (sd)\n\n[individual_parameters]\n  P = TV * E\n\n\
+                [structural_model]\n  y = P\n\n[error_model]\n  DV ~ additive(ADD)\n";
+    let model = parse_full_model(text).unwrap().model;
+    let template = Population {
+        subjects: vec![ferx_core::Subject {
+            id: "1".into(),
+            obs_times: vec![1.0],
+            obs_cmts: vec![1],
+            observations: vec![10.0],
+            cens: vec![0],
+            ..Default::default()
+        }],
+        covariate_names: Vec::new(),
+        dv_column: "DV".into(),
+        input_columns: Vec::new(),
+        exclusions: None,
+        warnings: Vec::new(),
+    };
+    let mut truth = model.default_params.clone();
+    truth.omega = ferx_core::OmegaMatrix::from_matrix(
+        nalgebra::DMatrix::from_element(1, 1, 1.0),
+        truth.omega.eta_names.clone(),
+        true,
+    );
+    let simulations = ferx_core::simulate_with_seed(&model, &template, &truth, 300, 2669).unwrap();
+    let mut population = template.clone();
+    population.subjects = simulations
+        .into_iter()
+        .map(|row| {
+            let SimOutcome::Continuous { value } = row.outcome else { panic!("expected a DV") };
+            let mut subject = template.subjects[0].clone();
+            subject.id = row.sim.to_string();
+            subject.observations[0] = value;
+            subject
+        })
+        .collect();
+    assert_eq!(population.subjects.len(), 300);
+    let options = FitOptions {
+        saem_n_exploration: 100,
+        saem_n_convergence: 200,
+        ..short(EstimationMethod::Saem, true)
+    };
+    let result = ferx_core::fit(&model, &population, &model.default_params, &options).unwrap();
+    let omega = result.omega[(0, 0)];
+    assert!((0.7..1.3).contains(&omega), "SAEM ω={omega}, truth 1.0");
+}
+
 /// Each estimator that scores a density returns a finite objective after a few
 /// iterations. SAEM's density M-step and Bayes's Metropolis moves shift ν and the
 /// gamma's ω off their initial values (under SAEM the data M-step pins ν, so only the

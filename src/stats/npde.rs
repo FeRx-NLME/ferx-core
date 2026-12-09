@@ -343,21 +343,23 @@ pub fn compute_npde_npd_diag(
                 let params = class.params;
                 let ruv_mult = ruv_mult_by_class[class.index]
                     .get_or_insert_with(|| model.ruv_obs_mult(subject, &params.theta));
-                // η ~ N(0, Ω) via the Cholesky factor, or the replicate's matched draw
+                // Draw η from the model's prior, or use the replicate's matched draw
                 // (no draw from the subject's stream then); pad zero kappas for IOV.
-                let eta = match &matched {
-                    Some(etas) => etas[k][i].clone(),
-                    None => {
-                        let z: Vec<f64> = (0..n_eta).map(|_| normal.sample(&mut rng)).collect();
-                        class.eta_factor * DVector::from_column_slice(&z)
-                    }
+                let mut eta_slice = match &matched {
+                    Some(etas) => etas[k][i].as_slice().to_vec(),
+                    None => crate::stats::eta_density::draw_eta_latents(
+                        model,
+                        params,
+                        class.eta_factor,
+                        normal,
+                        &mut rng,
+                    ),
                 };
-                let mut eta_slice: Vec<f64> = eta.iter().copied().collect();
                 eta_slice.resize(n_eta + model.n_kappa, 0.0);
                 flip_flop.observe(model, subject, &params.theta, &eta_slice);
 
-                // IOV models (#734): one independent κ ~ N(0, Ω_IOV) per
-                // occasion through the occasion-aware `predict_iov`, mirroring
+                // IOV models (#734): κ from the model's prior per occasion or level group
+                // through the occasion-aware `predict_iov`, mirroring
                 // `simulate()`'s `emit_subject_rows` (#723). Holding κ at zero
                 // would leave the reference distribution without its
                 // inter-occasion component and over-disperse every score.
@@ -370,7 +372,14 @@ pub fn compute_npde_npd_diag(
                     Some((_, kappa_draw)) => {
                         let kappa_factor =
                             kappa_factor.as_ref().expect("kappa_factor is Some whenever iov is");
-                        let kappas = kappa_draw.draw(kappa_factor, normal, &mut rng);
+                        let kappas = kappa_draw.draw_effects(
+                            model,
+                            params,
+                            kappa_factor,
+                            normal,
+                            &mut rng,
+                            None,
+                        );
                         crate::pk::predict_iov(
                             model,
                             subject,
@@ -1048,6 +1057,37 @@ mod tests {
         let npd = out[0].npd[0];
         assert!(npd.is_finite(), "NPD must be finite, got {npd}");
         IOV_REF_SD / npd
+    }
+
+    #[test]
+    fn default_npde_reference_draws_t_densities_for_eta_and_kappa() {
+        let (_, mut population) = iov_npde_model_and_population();
+        let z = 2.0_f64;
+        population.subjects[0].observations[0] = 10.0 * (z * 0.2).exp();
+        // For t(2), F(z) = 1/2 + z / (2 sqrt(2 + z²)). At z=2 the
+        // NPD is about 1.33, far from 2 under a Gaussian draw.
+        let truth = crate::stats::special::normal_inv_cdf(0.5 + z / (2.0 * (2.0 + z * z).sqrt()));
+        for keyword in ["omega", "kappa"] {
+            let text = format!(
+                "[parameters]\n  theta CL0(1.0)\n  theta V0(10.0)\n  theta NU(2.0, 1.0, 10.0, FIX)\n  \
+                 omega GAUSS ~ 0 FIX\n  {keyword} Z ~ 0.04 density t(NU)\n  sigma PROP ~ 0.0001 (sd)\n\n\
+                 [individual_parameters]\n  CL = CL0\n  V = V0 * exp(GAUSS + Z)\n\n\
+                 [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n[error_model]\n  DV ~ proportional(PROP)\n"
+            );
+            let model = crate::parser::model_parser::parse_model_string(&text).unwrap();
+            let out = compute_npde_npd(
+                &model,
+                &population,
+                &model.default_params,
+                8192,
+                Some(2669),
+                None,
+                None,
+            )
+            .unwrap();
+            let got = out[0].npd[0];
+            assert!((got - truth).abs() < 0.07, "{keyword}: {got} vs {truth}");
+        }
     }
 
     /// **Regression for #734: the NPDE/NPD reference distribution must sample the

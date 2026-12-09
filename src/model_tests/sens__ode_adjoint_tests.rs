@@ -13992,7 +13992,7 @@ fn every_smooth_density_kind_matches_reconverged_fd_through_the_plans() {
         ("cauchy", format!("{CL}  omega ETA_D ~ 0.02 density cauchy"), real, 0.1),
         ("gumbel", format!("{CL}  omega ETA_D ~ 0.06 density gumbel"), real, 0.1),
         ("nig", format!("  theta ZETA(1.5, 0.01, 100.0)\n  theta RHO(0.3, -0.95, 0.95)\n{CL}  omega ETA_D ~ 0.06 density nig(ZETA, RHO)"), real, 0.1),
-        ("pgg", format!("  theta P(3.0, 0.5, 20.0)\n{CL}  omega ETA_D ~ 0.06 density pgg(P)"), real, 0.1),
+        ("pgg", format!("  theta P(3.0, 2.0, 20.0)\n{CL}  omega ETA_D ~ 0.06 density pgg(P)"), real, 0.1),
         ("gev closed", format!("  theta XI(0.2, -0.45, 0.45)\n{CL}  omega ETA_D ~ 0.06 density gev(XI)"), real, 0.1),
         ("gev series", format!("  theta XI(0.02, -0.45, 0.45)\n{CL}  omega ETA_D ~ 0.06 density gev(XI)"), real, 0.1),
         ("biweight", format!("{CL}  omega ETA_D ~ 0.06 density biweight"), real, 0.1),

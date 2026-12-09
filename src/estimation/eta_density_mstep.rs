@@ -69,6 +69,18 @@ fn from_unit<T: PkNum>(phi: T, lo: f64, hi: f64) -> T {
 }
 
 impl DensityMstep {
+    /// Keep each density block at the previous iterate while updating the Gaussian
+    /// blocks. The density M-step owns those blocks and starts from that iterate.
+    pub(crate) fn restore_omega_blocks(&self, omega: &mut DMatrix<f64>, previous: &DMatrix<f64>) {
+        for group in &self.groups {
+            for &i in group.etas() {
+                for &j in group.etas() {
+                    omega[(i, j)] = previous[(i, j)];
+                }
+            }
+        }
+    }
+
     /// The state for `model`'s density groups, or `None` for a Gaussian model. `omega_fixed`
     /// and `theta_fixed` are per ETA and per θ; `theta_bounds` are the natural-scale bounds.
     pub(crate) fn new(

@@ -6406,7 +6406,8 @@ pub fn run_saem(
             // Letting the sufficient statistic bleed into row/col of a fixed eta
             // breaks positive-definiteness once the free-block diagonals shrink
             // during the exploration phase.
-            state.omega_mat = state.s2.clone();
+            let previous_omega = density_mstep.as_ref().map(|_| state.omega_mat.clone());
+            state.omega_mat.copy_from(&state.s2);
             // Zero structurally-absent off-diagonals. `s2 = (1/N) Σ ηη^T` always
             // produces a dense matrix; entries that aren't free parameters
             // (standalone etas, or etas from different `block_omega` declarations)
@@ -6450,13 +6451,18 @@ pub fn run_saem(
             if let (Some(k), Some(log_cap)) = (model.residual_error_eta, ruv_omega_cap) {
                 apply_ruv_omega_cap(&mut state.omega_mat, k, log_cap, &init_params.omega_fixed);
             }
+            if let Some((density, previous)) = density_mstep.as_ref().zip(previous_omega.as_ref()) {
+                density.restore_omega_blocks(&mut state.omega_mat, previous);
+            }
 
             // ---- Step 3b: Omega_iov (analytic, IOV only) ----
             // Apply the SA sufficient statistic, zeroing structural off-diagonals
             // and restoring FIX-ed kappa entries, mirroring the BSV omega treatment.
             if n_kappa > 0 {
                 if let Some(omega_iov_ref) = init_params.omega_iov.as_ref() {
-                    state.omega_iov_mat = state.s2_iov.clone();
+                    let previous_omega =
+                        kappa_density_mstep.as_ref().map(|_| state.omega_iov_mat.clone());
+                    state.omega_iov_mat.copy_from(&state.s2_iov);
                     // Zero structurally-absent off-diagonals.
                     for i in 0..n_kappa {
                         for j in 0..n_kappa {
@@ -6481,14 +6487,19 @@ pub fn run_saem(
                             state.omega_iov_mat[(i, i)] = 1e-8;
                         }
                     }
+                    if let Some((density, previous)) =
+                        kappa_density_mstep.as_ref().zip(previous_omega.as_ref())
+                    {
+                        density.restore_omega_blocks(&mut state.omega_iov_mat, previous);
+                    }
                 }
             }
         }
 
         // ---- Step 3c: density groups (#1716) ----
-        // Their Ω blocks (and the κ groups' Ω_IOV blocks) replace the closed forms just
-        // taken from `s2` / `s2_iov` (the Gaussian statistics), on the same burn-in gate and
-        // gain. Their shape θs move here and nowhere else: they enter the prior only.
+        // Their Ω and Ω_IOV blocks start at the previous iterate. The Gaussian
+        // sufficient-statistic update leaves those blocks alone. Their shape θs move
+        // here and nowhere else: they enter the prior only.
         if k > omega_burnin {
             let mut theta_nat: Vec<f64> =
                 (0..n_theta).map(|i| unpack_theta(i, log_theta[i])).collect();

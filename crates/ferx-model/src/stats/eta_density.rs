@@ -1434,6 +1434,18 @@ fn margin_quantile(kind: DensityKind, u: f64, w: f64, s: &[f64]) -> f64 {
     0.5 * (a + b)
 }
 
+/// Draw the BSV latents shared by simulation and the NPDE reference.
+pub fn draw_eta_latents(
+    model: &crate::types::CompiledModel, params: &crate::types::ModelParameters,
+    factor: &DMatrix<f64>, normal: rand_distr::Normal<f64>, rng: &mut impl rand::Rng,
+) -> Vec<f64> {
+    use rand_distr::Distribution;
+    let z = DVector::from_fn(model.n_eta, |_, _| normal.sample(rng));
+    let mut eta: Vec<f64> = (factor * z).iter().copied().collect();
+    redraw_latents(&model.eta_densities, &params.omega.matrix, &params.theta, &mut eta, rng);
+    eta
+}
+
 /// Turn a Gaussian simulation draw into the densities' draw (#1716), in place: `eta` holds
 /// `η = L·z` from `N(0, Ω)`, and every density group's entries are replaced by a draw of
 /// its latent. A t block rescales its Gaussian draw by `√(ν/W)`, `W ~ χ²_ν`, the
@@ -1448,27 +1460,10 @@ pub fn redraw_latents(
     for d in densities {
         let a = d.etas[0];
         let shapes: Vec<f64> = d.shape_thetas.iter().map(|&k| theta[k]).collect();
-        // A truncation (univariate) is drawn by its own inverse CDF before any kind's
-        // special case: the t scale mixture and the log-normal's Gaussian draw below know
-        // nothing of the bounds, and took a truncated t / log-normal as untruncated.
+        // A truncation (univariate) is drawn by its own inverse CDF. Untruncated
+        // median-one lognormals already use their Gaussian latents after parsing.
         if let Some(t) = d.trunc {
             eta[a] = sample_truncated(d, t, omega[(a, a)], &shapes, rng);
-            continue;
-        }
-        if d.kind == DensityKind::LogNormal {
-            // Median 1: ln η ~ N(0, Ω), the Gaussian draw itself.
-            let n = d.etas.len();
-            let sm = DMatrix::from_fn(n, n, |i, j| omega[(d.etas[i], d.etas[j])]);
-            let Some(l) = sm.cholesky().map(|c| c.l()) else {
-                continue;
-            };
-            let zs = DVector::from_fn(n, |_, _| {
-                rand_distr::Distribution::sample(&rand_distr::StandardNormal, rng)
-            });
-            let x = l * zs;
-            for i in 0..n {
-                eta[d.etas[i]] = x[i];
-            }
             continue;
         }
         if d.kind == DensityKind::LogNormalMean && d.etas.len() > 1 {
@@ -1526,14 +1521,26 @@ pub fn redraw_latents(
 /// random effect that follows it; `None` when every density is smooth (#2669 review,
 /// finding 1). The FOCE/FOCEI/Laplace objective, and the covariance step built on it, read a
 /// prior curvature such a kind does not have.
-pub fn kink_kind(model: &crate::types::CompiledModel) -> Option<(DensityKind, String)> {
+pub fn kink_kind(
+    model: &crate::types::CompiledModel, params: &crate::types::ModelParameters,
+) -> Option<(DensityKind, String)> {
     let bsv = model.eta_densities.iter().map(|d| (d, &model.eta_names));
     let iov = model.kappa_densities.iter().map(|d| (d, &model.kappa_names));
     for (d, names) in bsv.chain(iov) {
+        let mut shape_start = 0;
         for (i, &e) in d.etas.iter().enumerate() {
             let k = if d.kind == DensityKind::Copula { d.margins[i] } else { d.kind };
-            if k.has_kink_or_edge() {
+            let pgg_can_be_singular = k == DensityKind::PGeneralizedGaussian && {
+                let p = d.shape_thetas[shape_start];
+                params.theta.get(p).is_some_and(|&v| v < 2.0)
+                    || (!params.theta_fixed.get(p).copied().unwrap_or(false)
+                        && params.theta_lower.get(p).is_some_and(|&lo| lo < 2.0))
+            };
+            if k.has_kink_or_edge() || pgg_can_be_singular {
                 return Some((k, names.get(e).cloned().unwrap_or_default()));
+            }
+            if d.kind == DensityKind::Copula {
+                shape_start += k.shapes().len();
             }
         }
     }
@@ -1626,7 +1633,7 @@ pub fn typical_values(model: &crate::types::CompiledModel) -> Vec<crate::types::
 /// when the fit can run.
 pub fn fit_refusal(
     model: &crate::types::CompiledModel, options: &crate::types::FitOptions,
-    _params: &crate::types::ModelParameters,
+    params: &crate::types::ModelParameters,
 ) -> Option<String> {
     if model.eta_densities.is_empty() && model.kappa_densities.is_empty() {
         return None;
@@ -1635,7 +1642,7 @@ pub fn fit_refusal(
     // at the EBE: the FOCE family, Laplace, VI's Laplace objective, and SAEM under
     // `saem_ofv = focei`. IMP, SAEM's other objectives and Bayes score the prior itself.
     use crate::types::EstimationMethod as M;
-    if let Some((k, eta)) = kink_kind(model) {
+    if let Some((k, eta)) = kink_kind(model, params) {
         let curvature = options.method_chain().into_iter().find_map(|m| {
             let label = match m {
                 // A pure adaptive-quadrature evaluation integrates the prior itself (its

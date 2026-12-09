@@ -1749,6 +1749,7 @@ pub fn foce_subject_nll_cov_split(
             &model.error_spec,
             model.bloq_in_force(),
             &p_obs,
+            None,
             tte_nll_at_mode,
             tte_h,
             // `interaction` alone selects FOCE/FOCEI; M3 no longer promotes (#367/#591). Known
@@ -1764,8 +1765,8 @@ pub fn foce_subject_nll_cov_split(
     // FOCE (no interaction) under a density: the Sheiner–Beal marginal integrates η as
     // `N(0, Ω)`, so it has no density form. It takes the conditional form FOCE takes beside
     // a non-Gaussian endpoint instead (the variance at η̂, `½·c̃ᵀc̃` and the censored
-    // curvature left out of `H̃`), with no endpoint term. Fit validation refuses the
-    // combinations that form does not carry (a dense residual, FREM).
+    // curvature left out of `H̃`), with no endpoint term. Rows needing a FREM
+    // override use their covariate variance in the row-wise form.
     if density.is_some() && !interaction {
         let n = eta_hat.len();
         let rowwise_rows = model.bloq_in_force().has_censored_row(&subject.cens)
@@ -1799,6 +1800,7 @@ pub fn foce_subject_nll_cov_split(
             &model.error_spec,
             model.bloq_in_force(),
             &p_obs,
+            frem_r_override.as_deref(),
             0.0,
             DMatrix::zeros(n, n),
             false,
@@ -2534,6 +2536,7 @@ pub fn foce_subject_nll_interaction_with_tte(
     error_spec: &ErrorSpec,
     bloq_method: BloqMethod,
     p_obs: &[f64],
+    frem_r_override: Option<&[Option<f64>]>,
     tte_data_nll: f64,                 // sum of raw TTE NLLs at η̂ (one per TTE CMT)
     tte_hessian: DMatrix<f64>,         // η-Hessian of the raw non-Gaussian NLL
     interaction: bool,                 // include the ½·CᵀC interaction term (FOCEI) or not (FOCE)
@@ -2559,7 +2562,7 @@ pub fn foce_subject_nll_interaction_with_tte(
         bloq_method,
         p_obs,
         n_eta,
-        None, // TTE path does not support FREM R-override
+        frem_r_override,
         residual_error_eta,
         ruv_scale,
         ruv_mult, // custom residual magnitude (#484) — scales the Gaussian PK rows
@@ -3382,6 +3385,7 @@ pub fn foce_subject_nll_iov_linearized_split(
             &model.error_spec,
             model.bloq_in_force(),
             &p_obs_iov,
+            None,
             q,
             h,
             interaction,
@@ -3423,6 +3427,7 @@ pub fn foce_subject_nll_iov_linearized_split(
             &model.error_spec,
             model.bloq_in_force(),
             &p_obs_iov,
+            None,
             0.0,
             DMatrix::zeros(n_b, n_b),
             false,

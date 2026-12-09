@@ -648,7 +648,7 @@ fn every_kink_kind_is_refused_exactly_where_curvature_is_read() {
             kinks.push(kind);
         }
         assert_eq!(
-            kink_kind(&model).map(|(k, e)| (k, e)),
+            kink_kind(&model, &model.default_params),
             kink.then(|| (kind, "ETA_CL".to_string())),
             "{}",
             kind.name()
@@ -971,6 +971,7 @@ fn truncated_draws_follow_the_truncated_cdf() {
     let n = 4000;
     for (clause, lo, hi) in [
         ("truncated(gamma, 0.6, 1.8)", Some(0.6), Some(1.8)),
+        ("truncated(gamma, -inf, 1.2)", None, Some(1.2)),
         ("truncated(t(NU), -0.2, inf)", Some(-0.2), None),
         ("truncated(logistic, -inf, 0.1)", None, Some(0.1)),
         // The kinds with a special-cased draw (the t scale mixture, the log-normal's

@@ -1226,7 +1226,7 @@ fn a_density_eta_with_a_shape_transform_is_refused() {
 fn the_distribution_page_examples_parse() {
     let page = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/docs/model-file/random-effect-distributions.qmd"
+        "/../../docs/model-file/random-effect-distributions.qmd"
     ))
     .expect("the page reads");
     let blocks: Vec<&str> = page.split("```").skip(1).step_by(2).collect();

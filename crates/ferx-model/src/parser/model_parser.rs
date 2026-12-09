@@ -5972,6 +5972,30 @@ pub fn parse_full_model_with(
     // its text made a block-declared covariate θ look shared where the same relation
     // written by hand is exclusive, and the two spellings took different engines.
     let outside_idents = identifiers_of_blocks(&extracted, OUTSIDE_READER_BLOCKS);
+    let mut density_shape_thetas = HashSet::new();
+    if !eta_densities.is_empty() || !kappa_densities.is_empty() {
+        let mut data_thetas = HashSet::new();
+        collect_theta_eta_in_stmts(&indiv_stmts, &mut data_thetas, &mut HashSet::new());
+        for &idx in eta_densities.iter().chain(&kappa_densities).flat_map(|d| &d.shape_thetas) {
+            let first_use = density_shape_thetas.insert(idx);
+            if thetas[idx].fixed {
+                continue;
+            }
+            let name = &theta_names[idx];
+            if !first_use {
+                return Err(format!(
+                    "[parameters] estimated density shape or bound θ `{name}` is used more than \
+                     once. Give each density argument its own θ, or FIX the shared value"
+                ));
+            }
+            if data_thetas.contains(&idx) || outside_idents.contains(&name.to_ascii_uppercase()) {
+                return Err(format!(
+                    "[parameters] estimated density shape or bound θ `{name}` is also read by \
+                     the model. Use a separate θ for the model expression, or FIX the shared value"
+                ));
+            }
+        }
+    }
     let mu_ref_scan = MuRefScan {
         theta_names: &theta_names,
         eta_names: &all_eta_names,
@@ -7686,6 +7710,7 @@ pub fn parse_full_model_with(
         }
     }
 
+    event_model_used_thetas.extend(density_shape_thetas);
     model.parse_warnings.extend(check_unused_parameters(
         &thetas,
         &eta_names_bsv,

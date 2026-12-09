@@ -4,6 +4,33 @@ use rand::SeedableRng;
 
 const OMEGA: f64 = 0.12;
 
+#[test]
+fn pgg_with_shape_two_has_gaussian_curvature_at_zero() {
+    let z = DualT { v: DualT { v: 0.0, g: [1.0] }, g: [DualT { v: 1.0, g: [0.0] }] };
+    let w = c(OMEGA);
+    let pgg = latent_neg2_logpdf(DensityKind::PGeneralizedGaussian, z, w, &[c(2.0)]);
+    assert_eq!(pgg.v.g[0], 0.0);
+    assert!((pgg.g[0].g[0] - 2.0 / OMEGA).abs() < 1e-12);
+    let cdf = eta_cdf(DensityKind::PGeneralizedGaussian, z, w, &[c(2.0)]).unwrap();
+    let normal_slope = 1.0 / (std::f64::consts::TAU * OMEGA).sqrt();
+    assert!((cdf.v.g[0] - normal_slope).abs() < 1e-12);
+    assert_eq!(cdf.g[0].g[0], 0.0);
+}
+
+#[test]
+fn t_margin_cdf_keeps_its_derivatives_near_zero() {
+    for x in [-0.08, -1e-6, -1e-8, -1e-10, 0.0, 1e-10, 1e-8, 1e-6, 0.08] {
+        let z = DualT { v: DualT { v: x, g: [1.0] }, g: [DualT { v: 1.0, g: [0.0] }] };
+        let got = eta_cdf(DensityKind::StudentT, z, c(OMEGA), &[c(2.0)]).unwrap();
+        // The two-degree t has a closed form in x at scale² ω.
+        let expected = c::<DualT<1, DualT<1, f64>>>(0.5)
+            + z * c(0.5) / (c::<DualT<1, DualT<1, f64>>>(2.0 * OMEGA) + z * z).sqrt();
+        assert!((got.v.v - expected.v.v).abs() < 1e-12, "CDF at {x}");
+        assert!((got.v.g[0] - expected.v.g[0]).abs() < 1e-11, "PDF at {x}");
+        assert!((got.g[0].g[0] - expected.g[0].g[0]).abs() < 1e-9, "PDF slope at {x}");
+    }
+}
+
 /// Every univariate kind with the shapes the tests use, and its support in η (`None`
 /// for unbounded) at variance `OMEGA`.
 fn cases() -> Vec<(DensityKind, Vec<f64>)> {

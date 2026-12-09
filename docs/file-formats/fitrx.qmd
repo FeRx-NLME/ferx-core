@@ -612,9 +612,10 @@ ID,ETA,COND_MEAN,COND_SD,COND_MODE
 
 - `COND_MEAN` / `COND_SD` — mean and SD of the retained MCMC draws for that
   subject/eta.
-- `COND_MODE` — the EBE (same value as `ebes.csv`), included for direct
-  comparison against the conditional mean. The loader checks that it reads back as
-  the same value as the `ebes.csv` cell, whatever its spelling.
+- `COND_MODE` — the effect at the EBE, on the same scale as `COND_MEAN` and
+  `COND_SD`. For a density ETA, `ebes.csv` stores the latent. The loader checks
+  the mode against the corresponding effect and also accepts the latent mode
+  written by earlier bundles.
 - One row per (subject, eta), subject rows contiguous in fit order.
 
 The retained draws themselves (`saem_conddist_keep_samples = true`) and

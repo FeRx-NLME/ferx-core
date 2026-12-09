@@ -3265,6 +3265,7 @@ fn the_joint_marginal_names_a_curvature_the_non_gaussian_hessian_broke() {
             &ErrorSpec::Single(ErrorModel::Proportional),
             BloqMethod::Drop,
             &[],
+            None,
             tte_nll,
             DMatrix::from_element(1, 1, tte_h),
             interaction,

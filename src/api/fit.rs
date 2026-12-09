@@ -2470,7 +2470,7 @@ fn fit_inner(
         // kind does not have, and SIR's proposal is that step's matrix. Skipped, with the
         // reason, rather than reported as standard errors.
         if stage_opts.run_covariance_step || stage_opts.sir {
-            if let Some((k, eta)) = crate::stats::eta_density::kink_kind(model) {
+            if let Some((k, eta)) = crate::stats::eta_density::kink_kind(model, &stage_params) {
                 stage_opts.run_covariance_step = false;
                 stage_opts.sir = false;
                 if !accumulated_warnings.iter().any(|w| w.starts_with("W_DENSITY_NO_COVARIANCE")) {
@@ -2946,7 +2946,7 @@ fn fit_inner(
     // curvature the kind does not have. IMP reports its importance-sampling marginal
     // instead, which scores the prior itself; no number is reported where none is valid.
     let mut ofv_is_importance_sampling = false;
-    if let Some((k, eta)) = crate::stats::eta_density::kink_kind(model) {
+    if let Some((k, eta)) = crate::stats::eta_density::kink_kind(model, &stage_params) {
         // The last estimating stage, or the evaluator of an evaluation-only run.
         let last = chain
             .iter()

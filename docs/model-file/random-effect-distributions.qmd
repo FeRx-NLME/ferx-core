@@ -119,6 +119,9 @@ effect distributions here; they are priors on Ω.
 
 A shape θ is named inside the parentheses, or declared automatically by empty
 ones: `density t()` declares `NU_ETA_V`, `density beta()` declares `MU_ETA_F`.
+An estimated θ used as a density shape or truncation bound belongs to a single
+density argument. Use a separate θ for another density argument or for a model
+expression. A fixed θ can be shared.
 
 ### Blocks and copulas
 
@@ -145,6 +148,8 @@ A `kappa` line takes the same clause: `kappa K_CL ~ 0.04 density t(NU)`. One
 distribution is shared by every occasion's κ, and the occasions stay
 independent. A `block_kappa` takes the block forms above. A density on a κ that
 spans two nested levels is refused with `E_DENSITY_UNSUPPORTED`.
+Within a nested level, simulation draws each group's κ once and shares it
+across that group's cells.
 
 ### FREM and mixtures
 
@@ -224,7 +229,8 @@ The per-kind check against reconverged finite differences of the objective is in
 `every_smooth_density_kind_matches_reconverged_fd_through_the_plans`.
 
 - **FOCEI / Laplace / AGQ**: the conditional objective, with the density's
-  curvature in `H̃`.
+  curvature in `H̃`. Methods that read the curvature at the mode require a
+  fixed `pgg` shape of at least 2, or a lower bound of at least 2 if it is estimated.
 - **FOCE** (no interaction): the Sheiner–Beal marginal integrates η as a
   Gaussian, so a density model takes the conditional form FOCE uses beside a
   non-Gaussian endpoint (variance at the EBE, no interaction term; on a
@@ -248,7 +254,7 @@ The per-kind check against reconverged finite differences of the objective is in
 - **VI**: the KL term is sampled with the exact prior, and after each iteration
   a density group's ω and shape θ maximise the prior half of the ELBO over the
   variational draws (the MCEM objective).
-- **Simulation** draws each kind from its own distribution.
+- **Simulation and NPDE/NPD** draw each kind from its own distribution.
 
 A density ETA is not mu-referenced, with one exception: `density lognormal`
 (median 1, untruncated) *is* the Gaussian `TV·exp(η)`, so it is compiled as

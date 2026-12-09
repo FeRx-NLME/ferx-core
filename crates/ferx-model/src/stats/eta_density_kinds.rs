@@ -276,9 +276,19 @@ pub(super) fn latent_neg2_logpdf<T: PkNum>(kind: DensityKind, z: T, w: T, s: &[T
             }
             let ip = one / p;
             let a = (w * ((ip).ln_gamma() - (c::<T>(3.0) * ip).ln_gamma()).exp()).sqrt();
-            let u = (z / a).abs();
-            // |u|^p as exp(p ln|u|), with u = 0 exactly the limit 0.
-            let up = if u.br_cmp_c(B::Eq, 0.0) { c::<T>(0.0) } else { (p * u.ln()).exp() };
+            let scaled = z / a;
+            let u = scaled.abs();
+            // At zero the Gaussian case retains its quadratic curvature. For p > 2
+            // both the value and the first two derivatives vanish there.
+            let up = if u.br_cmp_c(B::Eq, 0.0) {
+                if p.br_cmp_c(B::Eq, 2.0) {
+                    scaled * scaled
+                } else {
+                    c::<T>(0.0)
+                }
+            } else {
+                (p * u.ln()).exp()
+            };
             two * ((two * a).ln() + (one + ip).ln_gamma() + up)
         }
         K::GeneralizedExtremeValue => {
@@ -948,8 +958,25 @@ pub(super) fn eta_cdf<T: PkNum>(kind: DensityKind, x: T, w: T, s: &[T]) -> Optio
         K::StudentT => {
             let nu = s[0];
             let t2 = x * x / w;
-            let tail = half * inc_beta(nu * half, half, nu / (nu + t2));
-            by_sign(one - tail, tail)
+            let q = t2 / nu;
+            if t2.br_cmp_c(B::Le, 1.0 / 64.0) && q.br_cmp_c(B::Le, 1.0 / 64.0) {
+                // Integrate the binomial series of (1 + t²/ν)^(-(ν+1)/2)
+                // from zero to signed t. The beta-CDF argument rounds to 1 here
+                // very close to zero and loses the derivatives of the CDF.
+                let a = nu * half;
+                let b = a + half;
+                let norm = (b.ln_gamma() - a.ln_gamma() - half * (nu * c(PI)).ln()).exp();
+                let mut term = one;
+                let mut sum = one;
+                for k in 1..=12 {
+                    term = -term * q * (b + c((k - 1) as f64)) / c(k as f64);
+                    sum = sum + term / c((2 * k + 1) as f64);
+                }
+                half + (x / w.sqrt()) * norm * sum
+            } else {
+                let tail = half * inc_beta(nu * half, half, nu / (nu + t2));
+                by_sign(one - tail, tail)
+            }
         }
         K::Logistic => (x / ((c::<T>(3.0) * w).sqrt() * c(1.0 / PI))).inv_logit(),
         K::Laplace => {
@@ -980,10 +1007,21 @@ pub(super) fn eta_cdf<T: PkNum>(kind: DensityKind, x: T, w: T, s: &[T]) -> Optio
             let p = s[0];
             let ip = one / p;
             let a = (w * (ip.ln_gamma() - (c::<T>(3.0) * ip).ln_gamma()).exp()).sqrt();
-            let u = (x / a).abs();
-            let up = if u.br_cmp_c(B::Eq, 0.0) { zero } else { (p * u.ln()).exp() };
-            let g = half * regularized_gamma_p(ip, up);
-            by_sign(half + g, half - g)
+            let scaled = x / a;
+            let u = scaled.abs();
+            if u.br_cmp_c(B::Eq, 0.0) {
+                // The signed CDF has slope pη(0). For p = 2 its cubic term
+                // also carries the Gaussian third derivative through zero.
+                let integral = if p.br_cmp_c(B::Eq, 2.0) {
+                    scaled * (one - scaled * scaled / c(3.0))
+                } else {
+                    scaled
+                };
+                half + half * integral * (-(one + ip).ln_gamma()).exp()
+            } else {
+                let g = half * regularized_gamma_p(ip, (p * u.ln()).exp());
+                by_sign(half + g, half - g)
+            }
         }
         K::GeneralizedExtremeValue => {
             let xi = s[0];

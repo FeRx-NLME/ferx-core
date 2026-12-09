@@ -4240,6 +4240,7 @@ impl TypicalStatistic {
 }
 
 /// How a non-Gaussian ETA is distributed (#1716), for reporting.
+#[non_exhaustive]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct EtaDistribution {
     /// `"density"`: the ETA follows the kind (the estimators hold its latent);

@@ -2,6 +2,18 @@ use super::*;
 use crate::stats::eta_density::{redraw_latents, DensityKind};
 use rand::SeedableRng;
 
+#[test]
+fn gaussian_update_preserves_the_previous_density_covariance_block() {
+    let m = model_with(vec![EtaDensity::test_group(DensityKind::StudentT, vec![0, 2], vec![0])]);
+    let previous = DMatrix::from_row_slice(3, 3, &[0.4, 0.0, 0.1, 0.0, 0.2, 0.0, 0.1, 0.0, 0.3]);
+    let sufficient = DMatrix::from_row_slice(3, 3, &[1.4, 0.0, 0.5, 0.0, 0.8, 0.0, 0.5, 0.0, 1.3]);
+    let expected = DMatrix::from_row_slice(3, 3, &[0.4, 0.0, 0.1, 0.0, 0.8, 0.0, 0.1, 0.0, 0.3]);
+    let density = DensityMstep::new(&m, &[false; 3], &[true], &[(2.0, 8.0)]).unwrap();
+    let mut omega = sufficient;
+    density.restore_omega_blocks(&mut omega, &previous);
+    assert_eq!(omega, expected);
+}
+
 /// A model shell carrying only density groups, enough for the M-step.
 fn model_with(densities: Vec<EtaDensity>) -> CompiledModel {
     let mut m = crate::types::test_helpers::analytical_model(crate::types::GradientMethod::Auto);

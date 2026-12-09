@@ -2701,7 +2701,7 @@ pub ferx_model::types::ErrorSelector::branch_labels: alloc::vec::Vec<alloc::stri
 pub ferx_model::types::ErrorSelector::eval: ferx_model::types::ErrorSelectFn
 impl core::fmt::Debug for ferx_model::types::ErrorSelector
 pub fn ferx_model::types::ErrorSelector::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub struct ferx_model::types::EtaDistribution
+#[non_exhaustive] pub struct ferx_model::types::EtaDistribution
 pub ferx_model::types::EtaDistribution::form: alloc::string::String
 pub ferx_model::types::EtaDistribution::kind: alloc::string::String
 pub ferx_model::types::EtaDistribution::shape_thetas: alloc::vec::Vec<alloc::string::String>
