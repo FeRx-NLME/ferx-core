@@ -523,7 +523,8 @@ fn a_non_iov_readout_at_the_records_time_is_rejected() {
     assert_eq!(parts, [false, true, false]);
     let err = verify(&at_record).expect_err("the record's TIME is rejected");
     assert!(err.contains("readout[1] (decision at t=12)"), "names the decision: {err}");
-    assert!(err.contains("#3482"), "{err}");
+    assert!(err.contains("or a decision read at another TIME (#3482)"), "{err}");
+    assert!(err.contains("so the replay cannot catch it (#748)"), "{err}");
 }
 
 #[test]
