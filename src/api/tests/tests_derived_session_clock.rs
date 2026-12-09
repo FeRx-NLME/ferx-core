@@ -363,3 +363,50 @@ fn derived_integral_single_session_unchanged() {
         assert!((v - 8.0).abs() < 1e-12, "Single-session AUC should be 8.0, got {v}");
     }
 }
+
+/// #3470: a reset tied with the trough before it runs 1e-10 h after it, so the trough
+/// belongs to the session before the reset. Read through `read_nonmem_csv`, the reader
+/// that sets the gap: obs at 6 and 18, `EVID=3` at 18, obs at 24. Session 0 integrates
+/// `time` over (6, 18): 144. A grouping tolerance at or above the gap moves the trough into
+/// session 1, leaving session 0 one point.
+#[test]
+fn derived_integral_keeps_a_trough_tied_with_a_reset_in_its_session() {
+    let derived_exprs = vec![DerivedExprSpec {
+        name: "AUC".into(),
+        kind: DerivedKind::Integral {
+            integrand: Box::new(|ctx: &DerivedContext| ctx.time),
+            condition: None,
+            data_based: true,
+            uses_compartments: false,
+            window: IntegralWindow::Explicit { from: 0.0, to: 30.0 },
+            step: IntegralStep::ObsTimes,
+            cmt: None,
+        },
+        uses_compartments: false,
+        dense_prediction: false,
+    }];
+    let model = minimal_model(derived_exprs);
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    std::io::Write::write_all(
+        &mut f,
+        b"ID,TIME,DV,EVID,AMT\n1,0,.,1,100\n1,6,1,0,.\n1,18,1,0,.\n1,18,.,3,.\n1,24,1,0,.\n",
+    )
+    .unwrap();
+    let population = crate::io::datareader::read_nonmem_csv(f.path(), None, None).unwrap();
+    let s = &population.subjects[0];
+    let gap = s.reset_times[0] - 18.0;
+    assert!(gap > 0.0 && gap < 1e-9, "premise: the tied reset runs {gap} after 18");
+    assert_eq!(s.obs_times[1], 18.0, "premise: the trough stays at 18");
+    let mut subjects_results = vec![sr_for(3)];
+    compute_extra_output_columns(
+        &model,
+        &population,
+        &population,
+        &[],
+        &[],
+        &mut subjects_results,
+        None,
+    );
+    let col = &subjects_results[0].extra_columns[0].1;
+    assert_eq!(&col[..2], &[144.0, 144.0], "session 0 is (6, 18): {col:?}");
+}
