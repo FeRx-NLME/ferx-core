@@ -1707,7 +1707,8 @@ fn negative_cmt(row: &[String], cmt_col: Option<usize>) -> Option<usize> {
 /// the engines' timeline (#2732), by moving them one ULP as #614 and #1810 do (the
 /// engines order a tie by kind, `Dose < PkOnly < Obs`). Doses never move here; an
 /// on/off row always leaves a dose's `TIME` so `cmt_off_times` can order them by
-/// time alone.
+/// time alone. A non-Gaussian record reads the state as an observation does, and is
+/// placed like one (#2568).
 ///
 /// `Err` holds the time of a tie no such move can order: an on/off row between two
 /// doses, or between a reset and a dose.
@@ -1715,17 +1716,19 @@ fn order_cmt_toggle_ties(
     toggles: &[crate::types::CmtToggle], doses: &[(f64, usize)], resets: &[f64],
     (obs_times, obs_rec): (&mut [f64], &[usize]),
     (pk_only_times, pk_only_rec): (&mut [f64], &[usize]),
+    (records, record_rec): (&mut [crate::types::ObsRecord], &[usize]),
 ) -> Result<(), f64> {
     #[derive(Clone, Copy)]
     enum Item {
         Dose,
         PkOnly(usize),
         Obs(usize),
+        Record(usize),
     }
     let rank = |item: Item| match item {
         Item::Dose => 0,
         Item::PkOnly(_) => 1,
-        Item::Obs(_) => 2,
+        Item::Obs(_) | Item::Record(_) => 2,
     };
     let is_toggle =
         |item: Item| matches!(item, Item::PkOnly(m) if toggles.iter().any(|c| c.pk_only == m));
@@ -1743,6 +1746,11 @@ fn order_cmt_toggle_ties(
         tie.extend(
             (0..obs_times.len()).filter(|&j| obs_times[j] == t).map(|j| (obs_rec[j], Item::Obs(j))),
         );
+        tie.extend(
+            (0..records.len())
+                .filter(|&i| record_time(&records[i]) == t)
+                .map(|i| (record_rec[i], Item::Record(i))),
+        );
         tie.sort_by_key(|e| e.0);
         let items: Vec<Item> = tie.into_iter().map(|e| e.1).collect();
         let is_dose = |i: &Item| matches!(i, Item::Dose);
@@ -1759,6 +1767,7 @@ fn order_cmt_toggle_ties(
         let mut place = |item: Item, at: f64| match item {
             Item::PkOnly(m) => pk_only_times[m] = at,
             Item::Obs(j) => obs_times[j] = at,
+            Item::Record(i) => set_record_time(&mut records[i], at),
             Item::Dose => {}
         };
         // Upward from the last dose, or from the tie's own time without one.
@@ -1804,11 +1813,15 @@ fn order_cmt_toggle_ties(
 /// Returns `(written engine time, new engine time)` per moved level, for the `$PK`
 /// rows of `Subject::reset_period_times`. `doses` stays ascending: within one time it
 /// is in file order (an implied dose at its parent's row), and only the tail moves.
+///
+/// `Err` holds the time of a tie whose moved dose would reach the next event of the
+/// subject (any record in `others`, observation, non-Gaussian record, dose or known
+/// infusion end): the move would reorder two events written at different times.
 fn order_dose_after_record_ties(
-    doses: &mut [DoseEvent], dose_rec: &[usize], skip: &[f64],
+    doses: &mut [DoseEvent], dose_rec: &[usize], skip: &[f64], others: &[f64],
     (obs_times, obs_rec): (&mut [f64], &[usize]),
     (records, record_rec): (&mut [crate::types::ObsRecord], &[usize]),
-) -> Vec<(f64, f64)> {
+) -> Result<Vec<(f64, f64)>, f64> {
     #[derive(Clone, Copy)]
     enum Item {
         Dose(usize),
@@ -1817,11 +1830,19 @@ fn order_dose_after_record_ties(
     }
     let mut ties: Vec<f64> = doses.iter().map(|d| d.time).collect();
     ties.dedup();
+    // Every event time before any move, for the bound on how far a dose may go.
+    let mut events: Vec<f64> = others.to_vec();
+    events.extend(doses.iter().map(|d| d.time));
+    events.extend(doses.iter().filter(|d| d.duration > 0.0).map(|d| d.time + d.duration));
+    events.extend(obs_times.iter());
+    events.extend(records.iter().map(record_time));
+    events.sort_by(f64::total_cmp);
     let mut moved = Vec::new();
     for t in ties {
         if skip.contains(&t) {
             continue;
         }
+        let next = events.iter().copied().find(|&u| u > t).unwrap_or(f64::INFINITY);
         // (row, item) in file order. An implied dose carries its parent's row, which
         // precedes every record at its time.
         let mut tie: Vec<(usize, Item)> = (0..doses.len())
@@ -1849,6 +1870,9 @@ fn order_dose_after_record_ties(
         for (_, item) in tie {
             if matches!(item, Item::Dose(_)) && read_here {
                 level = (level + RESET_TIE_GAP).max(level.next_up());
+                if level >= next {
+                    return Err(t);
+                }
                 read_here = false;
                 moved.push((t, level));
             }
@@ -1866,7 +1890,7 @@ fn order_dose_after_record_ties(
         }
     }
     debug_assert!(doses.windows(2).all(|w| w[0].time <= w[1].time), "doses out of order");
-    moved
+    Ok(moved)
 }
 
 /// The engine time of a non-Gaussian record.
@@ -3572,6 +3596,21 @@ fn parse_subject(
     }
     let dose_ties: Vec<(f64, usize)> =
         sorted_doses.iter().zip(&sorted_dose_rec).map(|(d, &r)| (d.time, r)).collect();
+    // Flush pending TTE left-bounds as right-censored events (censored at the last
+    // observation), in data-row order.
+    #[cfg(feature = "survival")]
+    for (cmt, (t_left, e_left, r_left)) in tte_pending {
+        obs_records.push(crate::types::ObsRecord::Event {
+            time: t_left,
+            event_type: crate::types::EventType::RightCensored,
+            entry_time: e_left,
+            cmt,
+        });
+        record_rows.push(r_left);
+    }
+    // Each record's place in a tie, on the `row_seq` scale of `obs_rec` and `dose_rec`.
+    let record_seq: Vec<usize> = record_rows.iter().map(|r| r - first_row - 1).collect();
+
     // Ties the on/off pass orders; the #2568 pass leaves them to it.
     let toggle_tie_times: Vec<f64> = cmt_toggles.iter().map(|c| pk_only_times[c.pk_only]).collect();
     order_cmt_toggle_ties(
@@ -3580,6 +3619,7 @@ fn parse_subject(
         &reset_times,
         (&mut obs_times, &obs_rec),
         (&mut pk_only_times, &pk_only_rec),
+        (&mut obs_records, &record_seq),
     )
     .map_err(|t| {
         format!(
@@ -3687,33 +3727,28 @@ fn parse_subject(
         reset_period_times.dedup();
     }
 
-    // Flush pending TTE left-bounds as right-censored events (censored at the last
-    // observation), in data-row order.
-    #[cfg(feature = "survival")]
-    for (cmt, (t_left, e_left, r_left)) in tte_pending {
-        obs_records.push(crate::types::ObsRecord::Event {
-            time: t_left,
-            event_type: crate::types::EventType::RightCensored,
-            entry_time: e_left,
-            cmt,
-        });
-        record_rows.push(r_left);
-    }
-
     // ── A dose listed after a co-timed record that must not see it (#2568) ──
     // The passes above move a record below a tie; they cannot place one after the first
     // dose and before the second, and leave non-Gaussian records alone. Here such a dose
     // moves up instead, and keeps its written `TIME` for `$PK`.
     let written_before = reset_period_times.clone();
-    // Each record's place in the tie, on the `row_seq` scale of `obs_rec` and `dose_rec`.
-    let record_seq: Vec<usize> = record_rows.iter().map(|r| r - first_row - 1).collect();
+    let others: Vec<f64> = pk_only_times.iter().chain(&reset_times).copied().collect();
     let bumped = order_dose_after_record_ties(
         &mut sorted_doses,
         &sorted_dose_rec,
         &toggle_tie_times,
+        &others,
         (&mut obs_times, &obs_rec),
         (&mut obs_records, &record_seq),
-    );
+    )
+    .map_err(|t| {
+        format!(
+            "E_TIE_TOO_CLOSE: subject {id}: a dose listed after a co-timed record at engine \
+             time {t} has to run just after that record (by {RESET_TIE_GAP}), and another \
+             event of the subject is closer to {t} than that. Round the two `TIME`s apart \
+             or onto one value."
+        )
+    })?;
     for (t, level) in bumped {
         let written = |e: f64| crate::types::period_written_time(&written_before, e);
         reset_period_times.push((level, written(t)));

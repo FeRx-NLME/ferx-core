@@ -5610,6 +5610,69 @@ fn an_off_row_stops_the_rest_of_an_addl_train() {
     assert_eq!(got, [(0.0, 3.0), (2.0, 3.0), (4.0, 3.0), (6.0, 3.0)]);
 }
 
+/// Reads `rows` (under [`TOGGLE_HEAD`]) with CMT 3 routed to a count endpoint.
+fn toggled_count(rows: &str) -> crate::types::Subject {
+    let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+    let routing = ObsRouting { count: [3].into_iter().collect(), ..Default::default() };
+    read_nonmem_csv_routed(f.path(), None, None, &[], None, None, &routing, &[])
+        .unwrap()
+        .0
+        .subjects
+        .remove(0)
+}
+
+fn count_times(s: &crate::types::Subject) -> Vec<f64> {
+    s.obs_records
+        .iter()
+        .map(|r| match r {
+            crate::types::ObsRecord::Count { time, .. } => *time,
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+/// #2568: a non-Gaussian record reads the state as an observation does, so a count row
+/// listed before a co-timed dose goes below it when an on/off row shares the tie too.
+#[test]
+fn a_count_record_before_a_dose_at_a_toggle_tie_stays_before_it() {
+    let s = toggled_count("1,0,.,1,100,1,1\n1,4,1,0,.,3,0\n1,4,.,1,20,2,1\n1,4,.,2,.,-2,1\n");
+    assert_eq!(s.doses[1].time, 4.0);
+    assert!(count_times(&s)[0] < 4.0, "{:?}", count_times(&s));
+    // Listed after the dose, it reads the dose, and stays before the off row after it.
+    let s = toggled_count("1,0,.,1,100,1,1\n1,4,.,1,20,2,1\n1,4,1,0,.,3,0\n1,4,.,2,.,-2,1\n");
+    assert_eq!(count_times(&s), [4.0]);
+    assert!(s.pk_only_times.iter().any(|&t| t > 4.0), "the off row goes above the tie");
+}
+
+/// #2568 outside a toggle tie: a count row before every co-timed dose goes one ULP below
+/// the tie, and a dose listed after one moves up past it.
+#[test]
+fn a_count_record_follows_file_order_at_a_dose_tie() {
+    let s = toggled_count("1,0,.,1,100,1,1\n1,4,1,0,.,3,0\n1,4,.,1,20,1,1\n");
+    assert_eq!(count_times(&s), [4.0_f64.next_down()]);
+    assert_eq!(s.doses[1].time, 4.0, "no dose moves for a record before every dose");
+    let s = toggled_count("1,0,.,1,100,1,1\n1,4,.,1,20,1,1\n1,4,1,0,.,3,0\n1,4,.,1,20,1,1\n");
+    assert_eq!(count_times(&s), [4.0]);
+    assert_eq!(dose_times(&s), [0.0, 4.0, 4.0 + RESET_TIE_GAP]);
+}
+
+/// The dose a #2568 tie moves up may not reach another event of the subject: an
+/// observation 5e-11 after the tie would then run before the moved dose.
+#[test]
+fn a_tie_whose_moved_dose_would_pass_the_next_event_is_refused() {
+    let rows = "1,0,.,1,100,1,1\n1,4,.,1,20,1,1\n1,4,5,0,.,1,0\n1,4,.,1,20,1,1\n\
+                1,4.00000000005,6,0,.,1,0\n";
+    let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+    let err = read_nonmem_csv(f.path(), None, None).unwrap_err();
+    assert!(err.starts_with("E_TIE_TOO_CLOSE"), "{err}");
+    assert!(err.contains("Round the two `TIME`s apart"), "{err}");
+    // An event farther away than the move is fine.
+    let rows = "1,0,.,1,100,1,1\n1,4,.,1,20,1,1\n1,4,5,0,.,1,0\n1,4,.,1,20,1,1\n\
+                1,4.000001,6,0,.,1,0\n";
+    let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+    assert!(read_nonmem_csv(f.path(), None, None).is_ok());
+}
+
 /// A tie the on/off pass orders is left to it by the #2568 pass: moving the second dose
 /// up would put it past the off row listed after it, and the row would no longer stop it.
 #[test]

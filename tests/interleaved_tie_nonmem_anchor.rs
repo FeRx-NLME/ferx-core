@@ -23,6 +23,7 @@
 //! Tier 2: one `predict()`, one dual walk per subject and one `fit()` at `maxiter = 0`, on
 //! the closed form and on an `[odes]` twin.
 
+use ferx_core::pk::compute_predictions_with_states;
 use ferx_core::sens::provider::subject_eta_grad;
 use ferx_core::{
     fit, parse_full_model_file, predict, read_nonmem_csv, CompiledModel, FitOptions, Population,
@@ -150,6 +151,49 @@ fn dual_walk_scores_an_obs_between_two_co_timed_doses_after_the_first() {
             })
             .collect();
         assert_matches(&format!("{twin} dual"), &got, PRED_BOUND);
+    }
+}
+
+// Measured worst |dual − FD| / (1 + |FD|) of ∂f/∂η at η = 0.1, h = 1e-5: 2.7e-11 on the
+// closed form, 2.8e-11 on the ODE twin (macOS arm64), so ~35× headroom.
+const FD_TOL: f64 = 1e-9;
+
+/// The dual walk's `∂f/∂η` against central finite differences of the `f64` production
+/// predictor, on every subject of both twins (the tied doses included), at a non-zero η.
+#[test]
+fn dual_eta_gradient_matches_fd_on_the_tied_fixture() {
+    let h = 1e-5;
+    for twin in TWINS {
+        let (m, _, pop) = setup(twin);
+        let theta = &m.default_params.theta;
+        let mut worst = 0.0_f64;
+        for s in &pop.subjects {
+            let eta = vec![0.1; m.n_eta];
+            let dual = subject_eta_grad(&m, s, theta, &eta)
+                .unwrap_or_else(|| panic!("{twin} ID {}: routed to FD", s.id));
+            for k in 0..m.n_eta {
+                let (mut ep, mut em) = (eta.clone(), eta.clone());
+                ep[k] += h;
+                em[k] -= h;
+                let fp = compute_predictions_with_states(&m, s, theta, &ep).0;
+                let fm = compute_predictions_with_states(&m, s, theta, &em).0;
+                assert_eq!(fp.len(), dual.len(), "{twin} ID {}: rows", s.id);
+                for (j, o) in dual.iter().enumerate() {
+                    let fd = (fp[j] - fm[j]) / (2.0 * h);
+                    let got = o.df_deta[k];
+                    assert!(fd.is_finite() && got.is_finite(), "{twin} ID {} obs {j}", s.id);
+                    let err = (got - fd).abs() / (1.0 + fd.abs());
+                    assert!(err.is_finite(), "{twin} ID {} obs {j}: {err}", s.id);
+                    assert!(
+                        err < FD_TOL,
+                        "{twin} ID {} obs {j}: dual {got} vs FD {fd} (rel {err:.3e})",
+                        s.id
+                    );
+                    worst = worst.max(err);
+                }
+            }
+        }
+        println!("{twin}: worst dual-vs-FD ∂f/∂η {worst:.3e}");
     }
 }
 
