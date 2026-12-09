@@ -379,23 +379,32 @@ fn catches_missized_occasion_arrays() {
     let subject = tv_subject();
     let eta_slice = vec![0.0; model.n_eta + model.n_kappa];
     let decisions = vec![0.0, 12.0, 24.0];
-    let (mut eta_occ, decision_pk, event_pk) =
+    let (eta_occ, decision_pk, event_pk) =
         canonical_iov(&model, &params, &subject, &eta_slice, &decisions);
-    eta_occ.pop(); // length 2, not 3
-    let err = verify_adaptive_snapshots(
-        &model,
-        &params,
-        &subject,
-        &eta_slice,
-        &decisions,
-        SEED,
-        (1, SIM, 1),
-        Some(&eta_occ),
-        Some(&decision_pk),
-        Some(&event_pk),
-    )
-    .expect_err("a mis-sized occasion array must be rejected");
-    assert!(err.contains("mis-sized"), "explains the size mismatch: {err}");
+    let verify = |eta_occ: &[Vec<f64>], readout: &[PkParams]| {
+        verify_adaptive_snapshots(
+            &model,
+            &params,
+            &subject,
+            &eta_slice,
+            &decisions,
+            SEED,
+            (1, SIM, 1),
+            Some(eta_occ),
+            Some(readout),
+            Some(&event_pk),
+        )
+    };
+    let short_eta = &eta_occ[..2]; // length 2, not 3
+    let err = verify(short_eta, &decision_pk).expect_err("a mis-sized eta_occ must be rejected");
+    assert!(err.contains("occasion snapshot arrays are mis-sized"), "names eta_occ: {err}");
+    // The readout alone short (#3482): its own message, not the occasion array's.
+    let err = verify(&eta_occ, &decision_pk[..2]).expect_err("a short readout must be rejected");
+    assert!(
+        err.contains("the decision readout is mis-sized: expected 3") && err.contains("got 2"),
+        "names the readout and both sizes: {err}"
+    );
+    assert!(!err.contains("occasion snapshot"), "not the occasion array's message: {err}");
 }
 
 /// The non-IOV readout as `run_adaptive_population` builds it (#3482): `pk_param_fn` under η

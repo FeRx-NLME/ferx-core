@@ -1895,8 +1895,8 @@ pub(crate) fn verify_adaptive_snapshots(
         .transpose()?;
 
     let ev = event_pk.ok_or_else(|| {
-        "a per-event run (eta_occ / readout present) carries no event_pk — κ makes PK \
-         per-occasion, so obs / pk-only records must each carry a per-event snapshot (#748)"
+        "a per-event run (eta_occ / readout present) carries no event_pk — obs / pk-only \
+         records must each carry a per-event snapshot (#748)"
             .to_string()
     })?;
     let readout = readout.ok_or_else(|| {
