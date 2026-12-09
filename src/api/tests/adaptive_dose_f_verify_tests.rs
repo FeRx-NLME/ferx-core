@@ -114,34 +114,52 @@ fn iov_dose_f_on_kappa_is_rederived_from_decision_pk() {
     assert!(moved >= 3, "κ must move F off 0.3 at most decisions: {:?}", res.ledger);
 }
 
-/// No false positive on a model whose `F` reads `TIME` (#947 audit 3 row 6). Off IOV a
-/// decision between records reads the snapshot of the record in force, built at that
-/// record's `TIME` (#3482): F(12) is F at TIME 0, not 12. A check re-deriving at the
-/// decision's own `TIME` would reject this legitimate run.
+/// One rule for a decision's `TIME` on both arms (#3482): a decision reads `[individual_
+/// parameters]` at its own `TIME`, with or without `[iov]`. `F = 1 + 0.01·TIME`, so each
+/// dose's `F` is the closed form at its decision, and the IOV arm's bits equal the non-IOV
+/// arm's (κ reaches only an unused `X`). The run passes every verifier, so C2' re-derives
+/// the same `F` independently.
+///
+/// Before #3482 the non-IOV arm read the record in force's `TIME`: 1.06 at 12 and 1.30 at
+/// 36. The straddle below asserts that the two clocks part at 12 and 36 and agree at 0 and
+/// 24, so the test sees that rule.
 #[test]
-fn time_dependent_f_off_iov_reads_the_record_time_without_a_false_positive() {
-    let model = parse_model_string(&f_model("1.0 + 0.01 * TIME", None)).expect("parse");
-    let pop = population(vec![subj("1", vec![0.0, 24.0], vec![])]);
-    let res = run(&model, &pop);
-    // On a record the two TIMEs agree; between records they differ, which is what a check
-    // at the decision's TIME would see.
-    assert_eq!(f_at(&res, "1", 24.0), 1.24);
-    assert_eq!(f_at(&res, "1", 12.0), 1.0);
-    assert_eq!(f_at(&res, "1", 36.0), 1.24);
-    assert_ne!(f_at(&res, "1", 12.0), 1.0 + 0.01 * 12.0, "the straddle: TIME 0 vs 12");
+fn time_dependent_f_reads_the_decisions_time_on_both_arms() {
+    use super::adaptive_sim_tests::{run_time_f, TIME_F_DECISIONS, TIME_F_OBS};
+    let f = |time: f64| 1.0 + 0.01 * time;
+    let mut arms: Vec<Vec<u64>> = Vec::new();
+    for kappa in [false, true] {
+        let (_, res) = run_time_f(kappa);
+        let mut bits = Vec::new();
+        for t in TIME_F_DECISIONS {
+            let got = f_at(&res, "1", t);
+            assert_eq!(got, f(t), "iov={kappa}: the decision at {t} reads TIME {t}");
+            bits.push(got.to_bits());
+        }
+        arms.push(bits);
+    }
+    assert_eq!(arms[0], arms[1], "the non-IOV and IOV arms read one rule");
+    // The straddle: the record in force at each decision (the last observation at or
+    // before it), and whether its TIME gives another F.
+    for (t, parts) in [(0.0, false), (12.0, true), (24.0, false), (36.0, true)] {
+        let rec = *TIME_F_OBS.iter().rev().find(|&&o| o <= t).expect("a record at 0");
+        assert_eq!(f(rec) != f(t), parts, "decision at {t}, record in force at {rec}");
+    }
 }
 
-/// The record's `TIME` as written, not its engine time, on every record kind a decision
-/// can read (#1969; #3486 review r1 row 1). An EVID=4 reset at engine 48 restarts `TIME`
-/// at 0, so the engine and written clocks part after it:
+/// The decision's `TIME` as written, not its engine time (#1969, #3482). An EVID=4 reset at
+/// engine 48 restarts `TIME` at 0, so the engine and written clocks part after it:
 ///
-/// - the decision at 50 reads the reset row (written `TIME` 0),
-/// - the one at 60 reads the base dose at engine 54 (written 6),
-/// - the one at 72 sits on the observation at engine 72 (written 24).
+/// - the decision at 48 sits on the reset row (written `TIME` 0; the #3510 tie): F 1.00,
+/// - the one at 50 is past the reset (written 2): F 1.02,
+/// - the one at 60 is past the base dose at engine 54 (written 12): F 1.12,
+/// - the one at 72 sits on the observation at engine 72 (written 24): F 1.24.
 ///
-/// The scan reading engine time on any of the three kinds false-positives here.
+/// Before #3482 the decisions at 50 and 60 read their record's `TIME` (0 and 6), giving
+/// 1.00 and 1.06; the decision at 48 is the control, the same under both rules. Reading
+/// engine time instead gives 1.48 … 1.72.
 #[test]
-fn time_dependent_f_reads_the_written_time_of_a_reset_dose_or_obs_record() {
+fn time_dependent_f_reads_the_decisions_written_time_past_a_reset() {
     let model = parse_model_string(&f_model("1.0 + 0.01 * TIME", None)).expect("parse");
     let mut s =
         subj("1", vec![0.0, 24.0, 72.0], vec![DoseEvent::new(54.0, 1.0, 1, 0.0, false, 0.0)]);
@@ -150,7 +168,7 @@ fn time_dependent_f_reads_the_written_time_of_a_reset_dose_or_obs_record() {
     s.reset_period_times = vec![(48.0, 0.0)];
     let opts = AdaptiveSimulateOptions {
         seed: Some(1),
-        decision_times: vec![0.0, 24.0, 50.0, 60.0, 72.0],
+        decision_times: vec![0.0, 24.0, 48.0, 50.0, 60.0, 72.0],
         ..Default::default()
     };
     let res = simulate_adaptive(
@@ -163,10 +181,15 @@ fn time_dependent_f_reads_the_written_time_of_a_reset_dose_or_obs_record() {
     )
     .unwrap_or_else(|e| panic!("the run must pass every verifier, C2' included: {e}"));
     let f = |time: f64| 1.0 + 0.01 * time;
-    for (t, written, engine) in [(50.0, 0.0, 48.0), (60.0, 6.0, 54.0), (72.0, 24.0, 72.0)] {
+    // (decision, its written TIME, the written TIME of the record in force there).
+    for (t, written, record) in
+        [(48.0, 0.0, 0.0), (50.0, 2.0, 0.0), (60.0, 12.0, 6.0), (72.0, 24.0, 24.0)]
+    {
         assert_eq!(f_at(&res, "1", t), f(written), "decision at {t}");
-        // The straddle: the record's engine time gives another F.
-        assert_ne!(f(written), f(engine), "decision at {t}");
+        // The straddle: the engine clock gives another F at every one.
+        assert_ne!(f(written), f(t), "decision at {t}");
+        // The record's TIME (the rule before #3482) parts only between records.
+        assert_eq!(f(written) != f(record), t == 50.0 || t == 60.0, "decision at {t}");
     }
 }
 

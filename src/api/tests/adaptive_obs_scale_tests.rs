@@ -474,3 +474,59 @@ fn log_transformed_error_model_is_refused() {
     .expect_err("LTBS is refused on the declarative path too");
     assert_eq!(err.code(), Some("E_ADAPTIVE_UNSUPPORTED"), "{err}");
 }
+
+/// A monitor read between records divides by `V` at the decision's own `TIME` (#3482).
+/// `V = TVV·(1 + 0.002·TIME)` and `y = central / V`; η reaches only an unused `X`. The
+/// holding controller's signal at each decision equals, to the bit, `predict()` on the base
+/// regimen with an observation added at the decision, which changes no state.
+///
+/// The decision at 12 falls between the records at 4 and 13, so the record in force is the
+/// one at 4: before #3482 the non-IOV signal there divided by `V(4)`, while an `observe`
+/// term in the same signal read `TIME` 12. The straddle asserts `V(4) ≠ V(12)`; the
+/// decision at 4 is the on-record control.
+#[test]
+fn monitor_signal_divides_by_v_at_the_decisions_time() {
+    let m = parse_model_string(
+        r#"
+[parameters]
+  theta TVCL(5.0, 0.1, 50.0)
+  theta TVV(50.0, 1.0, 500.0)
+  omega ETA_X ~ 0.09
+  sigma S ~ 0.04
+[individual_parameters]
+  CL = TVCL
+  V  = TVV * (1.0 + 0.002 * TIME)
+  X  = exp(ETA_X)
+[structural_model]
+  ode(states=[central])
+[odes]
+  d/dt(central) = -(CL / V) * central
+[scaling]
+  y = central / V
+[error_model]
+  DV ~ proportional(S)
+"#,
+    )
+    .expect("parse");
+    use super::adaptive_sim_tests::{population as one_pop, subj};
+    let dose = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let r = run_hold(&m, &one_pop(vec![subj("1", OBS.to_vec(), dose())]), ObserveMode::Ipred);
+    let got = signals(&r);
+    assert_eq!(got.len(), DECISIONS.len());
+
+    // `predict()` with an observation at each decision: [1, 4, 12, 13, 20].
+    let mut obs: Vec<f64> = OBS.iter().chain(&DECISIONS).copied().collect();
+    obs.sort_by(f64::total_cmp);
+    obs.dedup();
+    let preds =
+        predict(&m, &one_pop(vec![subj("1", obs, dose())]), &m.default_params).expect("predict");
+    for (g, &t) in DECISIONS.iter().enumerate() {
+        let want = preds.iter().find(|p| p.time == t).expect("an obs at the decision").pred;
+        assert!(want.is_finite() && want > 0.0, "{want}");
+        assert_eq!(got[g].to_bits(), want.to_bits(), "decision at {t}: {} vs {want}", got[g]);
+    }
+    // The straddle: the record in force at 12 is the one at 4, and V parts there.
+    let v = |t: f64| 50.0 * (1.0 + 0.002 * t);
+    assert_eq!(OBS.iter().rev().find(|&&o| o <= 12.0), Some(&4.0));
+    assert_ne!(v(4.0), v(12.0));
+}
