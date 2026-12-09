@@ -2028,11 +2028,11 @@ pub fn likelihood_values(
             }
         }
         out.extend(non_gaussian_record_values(model, subject, theta, eta));
-        // An SDE's state mean is the deterministic ODE solution, and the EKF
-        // adds the integrated process covariance at each observation
-        // (#2421 review, round 3): a drift θ moves it even where the mean is 0.
+        // An SDE scores the filter's predictions and adds the integrated process covariance
+        // at each observation (#2421 review, round 3; #1285): a drift θ moves the variance
+        // even where the mean is 0.
         if model.is_sde() {
-            out.extend(crate::stats::likelihood::ekf_p_obs(
+            let (f, p) = crate::stats::likelihood::ekf_rows(
                 model,
                 subject,
                 theta,
@@ -2040,7 +2040,9 @@ pub fn likelihood_values(
                 &model.default_params.sigma.values,
                 &model.residual_correlations,
                 ruv_mult.as_deref(),
-            ));
+            );
+            out.extend(f);
+            out.extend(p);
         }
         out
     };

@@ -161,9 +161,9 @@ fn check_jacobian(walk: Walk) {
     let theta = model.default_params.theta.clone();
     let (layout, b, stacked) = point(&model, &subject);
     let n = layout.n_compact();
-    let jac = exact_eta_jacobian(&model, &subject, &theta, &stacked)
+    let jac = exact_eta_jacobian(&model, &subject, &theta, &[], &stacked)
         .unwrap_or_else(|| panic!("{walk:?}: the recording declined"));
-    let rows = exact_obs_grads(&model, &subject, &theta, &stacked)
+    let rows = exact_obs_grads(&model, &subject, &theta, &[], &stacked)
         .unwrap_or_else(|| panic!("{walk:?}: the recording declined"));
     let fd = Fd { model: &model, subject: &subject, layout: &layout };
     let f0 = fd.pred(&b, &theta);

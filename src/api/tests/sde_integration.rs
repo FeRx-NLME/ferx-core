@@ -235,20 +235,19 @@ fn sde_emits_experimental_warning() {
     assert_eq!(crate::types::classify_warning(&exp.message).category.as_str(), "experimental");
 
     // #1285 (#1350 row 10a): "experimental" alone does not tell a user *what*
-    // is fitted. The message must keep saying that the state mean is never
-    // corrected by the data — that, not the maturity label, is why a
-    // `[diffusion]` fit cannot be read as a filtered state and why its sdtab
-    // IWRES reads over-dispersed. Mutation: delete that sentence from
-    // `check_experimental_features`.
+    // is fitted. Since #1285 the filter corrects its state with the data, and the
+    // message says the fit scores its one-step-ahead predictions — and no longer
+    // that the mean is never corrected. Mutation: restoring the old sentence.
     //
     // The category assertion above is load-bearing for the wording: the
     // `classify_warning` chain tests "autocorrelation" / "durbin" *before*
-    // "experimental feature", so a future edit that explains the limitation in
+    // "experimental feature", so a future edit that explains the filter in
     // those words would silently re-file this warning under
     // `dw_autocorrelation`.
     assert!(
-        exp.message.contains("never corrected by the observed data"),
-        "W_EXPERIMENTAL_SDE must say the EKF leaves the state mean uncorrected: {}",
+        exp.message.contains("one-step-ahead predictions")
+            && !exp.message.contains("never corrected"),
+        "W_EXPERIMENTAL_SDE must say what an SDE fit scores: {}",
         exp.message
     );
 
@@ -265,8 +264,8 @@ fn sde_emits_experimental_warning() {
 /// #1263: dosing features the EKF/SDE path silently drops must **warn**, mirroring the
 /// `W_SDE_RESET` precedent, rather than return a plausible wrong number.
 ///
-/// `solve_ekf` never calls `DoseAttrMap::lagtime` at all. The gap does not fail and is not
-/// visible in `IPRED` (the likelihood takes only `p_obs` from the filter). The `SS=1`
+/// `solve_ekf` never calls `DoseAttrMap::lagtime` at all. The gap does not fail; it is in the
+/// filter's predictions the fit scores (`IPRED`, #1285). The `SS=1`
 /// gap that sat next to it (`W_SDE_STEADY_STATE`) closed on #1260 — the filter now
 /// equilibrates the record, so the warning is gone and the population that used to
 /// raise it is asserted clean below.
@@ -583,4 +582,149 @@ fn the_warfarin_sde_example_reports_no_fd_fallback_with_a_covariance_step() {
         .filter(|w| w.contains("finite-difference") || w.contains("finite difference"))
         .collect();
     assert!(fd.is_empty(), "FD fallback reported: {fd:?}");
+}
+
+/// #1285: the filter reads one parameter set per subject, at its baseline covariates. A kappa
+/// under `[diffusion]` is refused before a fit; a time-varying covariate the model reads warns.
+/// Each against its control: the same model without `[diffusion]`, and a static covariate.
+mod sde_one_parameter_set {
+    use super::*;
+
+    fn src(kappa: bool, diffusion: bool, wt: bool) -> String {
+        format!(
+            "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  theta TVV(50.0, 1.0, 500.0)\n  \
+             omega ETA_CL ~ 0.09\n{}  sigma ADD ~ 1.0 FIX\n[individual_parameters]\n  \
+             CL = TVCL * exp(ETA_CL{}){}\n  V = TVV\n[structural_model]\n  \
+             ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -(CL/V) * central\n\
+             {}[error_model]\n  DV ~ additive(ADD)\n[fit_options]\n  method = foce\n{}",
+            if kappa { "  kappa KAPPA_CL ~ 0.04\n" } else { "" },
+            if kappa { " + KAPPA_CL" } else { "" },
+            if wt { " * WT / 70" } else { "" },
+            if diffusion { "[diffusion]\n  central ~ 0.5\n" } else { "" },
+            if kappa { "  iov_column = OCC\n" } else { "" },
+        )
+    }
+
+    fn model(kappa: bool, diffusion: bool, wt: bool) -> CompiledModel {
+        parse_full_model(&src(kappa, diffusion, wt)).expect("model parses").model
+    }
+
+    #[test]
+    fn a_kappa_under_diffusion_is_refused() {
+        let refused = |m: &CompiledModel| {
+            super::super::check_model_options(m, &fast_foce_opts()).iter().any(|d| {
+                d.code == "E_SDE_INCOMPATIBLE"
+                    && d.severity == crate::diagnostics::Severity::Error
+                    && d.message.contains("kappa")
+            })
+        };
+        assert!(refused(&model(true, true, false)), "kappa × [diffusion] must be refused");
+        assert!(!refused(&model(true, false, false)), "kappa without [diffusion] is an IOV fit");
+        assert!(!refused(&model(false, true, false)), "[diffusion] without kappa is an SDE fit");
+    }
+
+    /// The filter conditions on Gaussian records only: M3 censoring and FREM pseudo-observations
+    /// under `[diffusion]` are refused (#1285 review), each against the same model without the
+    /// block and the SDE model without the shape.
+    #[test]
+    fn m3_and_frem_under_diffusion_are_refused() {
+        let refused = |m: &CompiledModel, what: &str| {
+            super::super::check_model_options(m, &fast_foce_opts()).iter().any(|d| {
+                d.code == "E_SDE_INCOMPATIBLE"
+                    && d.severity == crate::diagnostics::Severity::Error
+                    && d.message.contains(what)
+            })
+        };
+        let m3 = |diffusion: bool| {
+            let mut m = model(false, diffusion, false);
+            m.bloq_method = BloqMethod::M3;
+            m
+        };
+        let frem = |diffusion: bool| {
+            let mut m = model(false, diffusion, false);
+            m.frem_config = Some(FremConfig {
+                fremtype_to_indices: std::collections::HashMap::from([(100, (0, 0))]),
+                covariate_sigma_index: 0,
+            });
+            m
+        };
+        assert!(refused(&m3(true), "bloq_method = m3"), "M3 × [diffusion] must be refused");
+        assert!(!refused(&m3(false), "bloq_method = m3"), "M3 alone is an M3 fit");
+        assert!(refused(&frem(true), "FREM"), "FREM × [diffusion] must be refused");
+        assert!(!refused(&frem(false), "FREM"), "FREM alone is a FREM fit");
+        let sde = model(false, true, false);
+        assert!(!refused(&sde, "bloq_method = m3") && !refused(&sde, "FREM"), "plain SDE");
+    }
+
+    #[test]
+    fn a_time_varying_covariate_under_diffusion_warns() {
+        let pop = |varies: bool| {
+            let mut p = make_sde_population();
+            for s in &mut p.subjects {
+                s.covariates.insert("WT".into(), 70.0);
+                let w = |v: f64| std::collections::HashMap::from([("WT".to_string(), v)]);
+                s.obs_covariates = vec![w(70.0), w(70.0), w(if varies { 80.0 } else { 70.0 })];
+            }
+            p
+        };
+        let warns = |m: &CompiledModel, p: &Population| {
+            super::super::check_model_data_warnings(m, p, &m.default_params)
+                .iter()
+                .find(|d| d.code == "W_SDE_TV_COVARIATE")
+                .map(|d| d.message.clone())
+        };
+        let msg = warns(&model(false, true, true), &pop(true)).expect("must warn");
+        assert!(msg.starts_with("4 subject(s)") && msg.contains("first value"), "{msg}");
+        assert!(warns(&model(false, true, true), &pop(false)).is_none(), "a static WT");
+        assert!(warns(&model(false, false, true), &pop(true)).is_none(), "no [diffusion]");
+        assert!(warns(&model(false, true, false), &pop(true)).is_none(), "WT not read");
+    }
+}
+
+/// #1285: an SDE fit's sdtab reports what its objective scores. `IPRED` is the filter's
+/// one-step-ahead prediction (`ekf_rows`), and `IWRES` is the innovation over
+/// `sqrt(R + P)`. Controls: the ODE prediction and the `sqrt(R)` scaling are each a different
+/// number on this fixture, so reverting either half fails.
+#[test]
+fn sde_sdtab_reports_the_filtered_prediction_and_its_variance() {
+    let m = parse_full_model(SDE_MODEL_SRC).expect("parse").model;
+    let mut pop = make_sde_population();
+    pop.subjects.truncate(1);
+    let p = m.default_params.clone();
+    let eta = nalgebra::DVector::from_vec(vec![0.05]);
+    let h = nalgebra::DMatrix::from_column_slice(3, 1, &[-9.0, -27.0, -36.0]);
+    let (subjects, _) = super::postfit::compute_subject_results(
+        &m,
+        &pop,
+        &p,
+        std::slice::from_ref(&eta),
+        std::slice::from_ref(&h),
+        &[Vec::new()],
+        false,
+        None,
+        None,
+        false,
+    );
+    let (s, r) = (&pop.subjects[0], &subjects[0]);
+    let (f, pv) = crate::stats::likelihood::ekf_rows(
+        &m,
+        s,
+        &p.theta,
+        eta.as_slice(),
+        &p.sigma.values,
+        &p.residual_correlations,
+        None,
+    );
+    let ode = crate::pk::compute_predictions_with_tv(&m, s, &p.theta, eta.as_slice());
+    let rv = p.sigma.values[0] * p.sigma.values[0];
+    for j in 0..3 {
+        let y = s.observations[j];
+        assert_eq!(r.ipred[j].to_bits(), f[j].to_bits(), "row {j}: IPRED is the filter's");
+        let want = (y - f[j]) / (rv + pv[j]).sqrt();
+        assert!((r.iwres[j] - want).abs() <= 1e-12 * want.abs().max(1.0), "row {j}: {r:?}");
+        if j > 0 {
+            assert!((f[j] - ode[j]).abs() > 1e-3, "row {j}: the filter must have moved");
+            assert!(pv[j] > 1e-3 * rv, "row {j}: P must be live");
+        }
+    }
 }

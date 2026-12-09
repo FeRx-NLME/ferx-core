@@ -884,7 +884,7 @@ pub(crate) fn optimize_trust_region_seeded(
         }
         None => {
             let final_mu_k = compute_mu_k(model, &final_params.theta, options.mu_referencing);
-            let FinalInnerSolve { etas, h_mats, kappas, screen_moved_ids, kink_stall_ids } =
+            let FinalInnerSolve { etas, h_mats, kappas, screen_moved_ids, kink_stall_ids, .. } =
                 final_inner_solve(model, population, &final_params, &final_mu_k, None, options);
             warnings.extend(ebe_screen_moved_warning(&screen_moved_ids));
             warnings.extend(ebe_not_stationary_warning(&kink_stall_ids));

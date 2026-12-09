@@ -1660,19 +1660,16 @@ impl Subject {
     /// containing `obs_time` has no dose at or after its reset — which includes
     /// the no-doses-at-all case and a pure-reset (EVID=3) occasion with no
     /// subsequent dose; callers treat a non-finite result as an undefined TAFD
-    /// (NaN).
+    /// (NaN). Both comparisons are exact: a reset tied with the record before it runs
+    /// 1e-10 h after that record (#3470), so any slack moves the record across it.
     pub fn occasion_first_dose_time(&self, obs_time: f64) -> f64 {
         let seg_start = self
             .reset_times
             .iter()
             .copied()
-            .filter(|&r| r <= obs_time + 1e-9)
+            .filter(|&r| r <= obs_time)
             .fold(f64::NEG_INFINITY, f64::max);
-        self.doses
-            .iter()
-            .map(|d| d.time)
-            .filter(|&t| t >= seg_start - 1e-9)
-            .fold(f64::INFINITY, f64::min)
+        self.doses.iter().map(|d| d.time).filter(|&t| t >= seg_start).fold(f64::INFINITY, f64::min)
     }
 
     /// Every per-record covariate snapshot of the subject — observation, dose, PK-only,
@@ -5489,7 +5486,7 @@ pub struct CompiledModel {
     /// Index of the first diffusion theta in the theta vector, and the parallel
     /// mapping from diffusion-theta index to ODE state index.
     /// `None` when no `[diffusion]` block is present.
-    /// Used by `ekf_p_obs` to read current diffusion variances from `theta`
+    /// Used by `ekf_rows` to read current diffusion variances from `theta`
     /// without requiring mutation of `ode_spec` during estimation.
     pub diffusion_theta_start: Option<usize>,
     /// For each diffusion theta (offset from `diffusion_theta_start`),
@@ -10262,6 +10259,17 @@ pub struct FitOptions {
     // SAEM-specific options
     pub saem_n_exploration: usize,
     pub saem_n_convergence: usize,
+    /// Exponent `α` of the convergence-phase SA step `γ_k = (k − K₁)^-α`
+    /// (#3433). Default `0.6`; `1.0` is the classical Robbins–Monro `1/(k − K₁)`
+    /// that ferx used before.
+    ///
+    /// When the fraction of missing information `r` is high, `1/k` forgets the
+    /// state the exploration phase ended in only like `k^-(1−r)`, so that
+    /// state's noise stays in the estimate (a frailty ω² on the
+    /// `rtte_exponential` anchor sat 2.5 seed-SE below the exact MLE). A
+    /// slower-decaying step forgets it faster, at the price of noisier
+    /// iterates. Must be in `(0.5, 1]`.
+    pub saem_step_exponent: f64,
     /// Number of block-kernel MH proposals per subject per SAEM outer
     /// iteration, or `0` — the default, written `n_mh_steps = auto` in a model
     /// file — to size it from the dataset.
@@ -10357,7 +10365,8 @@ pub struct FitOptions {
     /// drift).
     ///
     /// Below `1.0` the M-step result is blended in as `θ ← θ + γ_θ·(θ* − θ)`
-    /// during exploration and averaged at `γ = 1/(k−k1)` in convergence,
+    /// during exploration and averaged at the convergence-phase step
+    /// `γ = (k−k1)^-α` (see [`FitOptions::saem_step_exponent`]) after that,
     /// instead of assigned. That cap divides the number of EM steps the
     /// exploration phase amounts to, and was measured (#1415) to hold every
     /// theta with no ETA near its initial estimate rather than estimate it;
@@ -11002,6 +11011,7 @@ impl Default for FitOptions {
             global_maxeval: 0,
             saem_n_exploration: 150,
             saem_n_convergence: 250,
+            saem_step_exponent: 0.6,
             // 0 = `auto` (`estimation::saem::auto_n_mh_steps`, #1459).
             saem_n_mh_steps: 0,
             saem_adapt_interval: 50,
@@ -12292,6 +12302,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "inner_optimizer",
             "n_exploration",
             "n_convergence",
+            "saem_step_exponent",
             "n_mh_steps",
             "n_leapfrog",
             "saem_n_leapfrog",

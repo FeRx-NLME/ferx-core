@@ -260,10 +260,20 @@ pub const ERR_COV_MISSING_COLUMNS: &str =
 pub const ERR_COV_NON_NUMERIC: &str = "[covariates]: non-numeric value";
 
 /// Wall-clock gap between reset-delimited occasion segments when an EVID=3/4 reset's
-/// TIME is at or before an earlier record's (a restart, or a tie). The reset zeros every
-/// compartment, so the magnitude is numerically irrelevant; it only keeps the occasions
-/// from colliding on the sorted timeline.
+/// TIME is before an earlier record's (a restart). The reset zeros every compartment, so
+/// the magnitude is numerically irrelevant; it only keeps the occasions from colliding on
+/// the sorted timeline.
 const RESET_SEGMENT_GAP: f64 = 1.0;
+
+/// Engine-time gap between an EVID=3/4 reset and the earlier record whose TIME it ties
+/// (#3470). NONMEM runs such a reset at its written TIME, after the tied records; the gap
+/// orders it after them without moving it past a running infusion or `ADDL` train. It is
+/// 100× `EVENT_MATCH_TOL` (1e-12) and far above the 1e-15 break dedup, so no engine matches
+/// the reset to the tied record's break. One ULP is too small: measured on
+/// `nonmem_anchor/reset_tie`, the dual walk and the adaptive driver then fired the reset
+/// before a co-timed observation (err up to 4.8). The `$DES` `T` cost against 1 ULP is
+/// ≤ 7e-13 there.
+const RESET_TIE_GAP: f64 = 1e-10;
 
 /// Keep the elements of `v` whose entry in the parallel `keep` is true.
 fn retain_by<T>(v: &mut Vec<T>, keep: &[bool]) {
@@ -2446,13 +2456,14 @@ fn parse_subject(
     // Compartment on/off rows (#2732), in file order.
     let mut cmt_toggles: Vec<crate::types::CmtToggle> = Vec::new();
 
-    // Reset-delimited occasion segmentation. An EVID=3/4 reset whose TIME is at or
-    // before the latest earlier record (a restarting clock, or a tie with a record)
-    // begins a fresh occasion; sorting by absolute time would interleave such
-    // occasions and double the dose. Each such segment is shifted past the previous
-    // one, its running infusions and `ADDL` doses included, onto one monotonic
-    // timeline. A reset inside a running infusion or `ADDL` train, after every earlier
-    // record, stays at its written time, as in NONMEM (#1609). The reset zeros every
+    // Reset-delimited occasion segmentation. An EVID=3/4 reset whose TIME is before the
+    // latest earlier record (a restarting clock) begins a fresh occasion; sorting by
+    // absolute time would interleave such occasions and double the dose. Each such
+    // segment is shifted past the previous one, its running infusions and `ADDL` doses
+    // included, onto one monotonic timeline. A reset inside a running infusion or `ADDL`
+    // train, after every earlier record, stays at its written time, as in NONMEM (#1609);
+    // one tied with the latest earlier record runs `RESET_TIE_GAP` after it, so after the
+    // tied records and still inside the running dose (#3470). The reset zeros every
     // compartment, so predictions equal integrating each occasion separately while
     // keeping one set of random effects (NONMEM's EVID=4). `time_offset` is the
     // running shift; `max_eff_time` the latest shifted time, dose ends included.
@@ -2686,10 +2697,30 @@ fn parse_subject(
         // uses the shifted monotonic `time`.
         let raw_time = time;
 
-        // Occasion segmentation (see `time_offset`): a reset at or before the latest
-        // earlier record starts a new segment, shifted past the latest event.
-        if (evid == 3 || evid == 4) && time + time_offset <= max_rec_time {
-            time_offset = max_eff_time + RESET_SEGMENT_GAP - time;
+        // Occasion segmentation (see `time_offset`): a reset tied with the latest earlier
+        // record runs `RESET_TIE_GAP` after it, and a reset before it (a restart) starts a
+        // new segment, shifted past the latest event.
+        if evid == 3 || evid == 4 {
+            let written = time + time_offset;
+            if written == max_rec_time {
+                time_offset = (max_rec_time + RESET_TIE_GAP).max(max_rec_time.next_up()) - time;
+                // After a restart the offset is rounded, so `time + offset` can fall back
+                // onto the tied record (at engine 4.5e6, say). Every later row adds the same
+                // offset to a TIME at least as large, so it stays at or after the reset.
+                // The subtraction above is exact (Sterbenz) unless TIME < half the target,
+                // so the loop runs only when the offset exceeds TIME; then one ULP of the
+                // offset is at least half a ULP of the sum, and it exits within two steps.
+                // The bound is asserted so a floor lost from the line above fails fast
+                // instead of stepping through subnormals for hours (#3510 review r1, row 7).
+                let mut steps = 0;
+                while time + time_offset <= max_rec_time {
+                    time_offset = time_offset.next_up();
+                    steps += 1;
+                    debug_assert!(steps <= 2, "tie offset guard took {steps} steps at {time}");
+                }
+            } else if written < max_rec_time {
+                time_offset = max_eff_time + RESET_SEGMENT_GAP - time;
+            }
         }
         let time = time + time_offset;
         if time > max_eff_time {
