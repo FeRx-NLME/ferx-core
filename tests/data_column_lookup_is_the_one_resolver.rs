@@ -101,12 +101,6 @@ const ALLOWED_HEADER_FOLDS: &[(&str, usize, &str)] = &[
         "hint text only (`derived_unknown_name`'s did-you-mean, and the data-column name \
          in `W_OUTPUT_MIXNUM_IS_CLASS`): neither reads values, stays",
     ),
-    (
-        "src/frem/mod.rs",
-        1,
-        "the covariate existence check in `prepare_frem`: the values are then read \
-         exactly, so `WT` over data `wt` passes and reads all-missing; leaves with #3533",
-    ),
 ];
 
 fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
