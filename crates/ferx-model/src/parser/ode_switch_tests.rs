@@ -345,3 +345,33 @@ fn a_switch_free_model_takes_no_new_path() {
     assert_eq!(noted, 1, "a switch model notes its switch");
     assert!(!direct, "a switch model runs its closure, which notes it");
 }
+
+/// At an exact-zero crossing endpoint, the driver and the unforced RHS must start
+/// on the same side. The forced call exposes the arm the driver assigns to zero.
+#[test]
+fn zero_guard_uses_the_nonpositive_arm_for_every_comparison() {
+    use crate::ode::solver::{switch_side, SWITCH_FORCE};
+
+    for (op, equality) in [("<", 2.0), ("<=", 1.0), (">", 2.0), (">=", 1.0)] {
+        let rhs = format!("if (tau {op} LAGT) 1.0 else 2.0");
+        let m = model(TLAG, "LAGT = TLAG", &rhs);
+        assert_eq!(switches(&m), 1, "{op}");
+        let ode = m.ode_spec.as_ref().unwrap();
+        let params = vec![0.3; crate::types::MAX_PK_PARAMS + 2];
+        let eval = |tau, bias| {
+            let mut du = [0.0; 3];
+            (ode.rhs)(&[1.0, tau, bias], &params, 0.0, &mut du);
+            (du[0], du[2])
+        };
+        let (arm, guard) = eval(0.3, 0.0);
+        assert_eq!(guard, 0.0, "{op}");
+        assert_eq!(arm, equality, "{op}");
+        for tau in [0.2, 0.3, 0.4] {
+            let (arm, guard) = eval(tau, 0.0);
+            let bias = if switch_side(guard) { SWITCH_FORCE } else { -SWITCH_FORCE };
+            let (forced, _) = eval(tau, bias);
+            assert_eq!(arm, forced, "{op}, tau = {tau}, guard = {guard}");
+        }
+        assert_ne!(eval(0.3, SWITCH_FORCE).0, equality, "{op}");
+    }
+}

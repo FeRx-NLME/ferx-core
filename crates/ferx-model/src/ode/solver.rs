@@ -1138,9 +1138,8 @@ pub fn take_switches() -> usize {
     SWITCHES.with(|c| c.replace(0))
 }
 
-/// Whether switch function value `g` is on the side where it is positive. The driver's
-/// verdict, shared by the jump: `l ? r` and `l − r > 0` agree on every finite pair but where
-/// `l = r` exactly, a measure-zero set the forced arms in the jump do not depend on.
+/// Whether the signed switch guard is on its positive side. The parser orients
+/// each comparison so its equality arm belongs to the nonpositive side.
 #[inline]
 pub fn switch_side(g: f64) -> bool {
     g > 0.0

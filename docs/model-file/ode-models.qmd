@@ -69,6 +69,8 @@ Expressions can reference:
   `if (rb < CIRC0) (CIRC0 / rb)^0.16 else 1.0`. The right-hand side does not jump, but
   its slope does, and the FOCEI gradient reads that (#2713). A kink written with `abs`
   is not located, so its gradient is inexact: write it with `if`, `min` or `max`.
+  Switch location honors the comparison’s equality rule, so a step restarted
+  at a crossing uses the outgoing arm even at floating-point equality.
 
   Nothing is located for a clock or a state that no parameter reaches against a
   literal (`if (TIME > 24)`), or a comparison by `==` or `!=`.
