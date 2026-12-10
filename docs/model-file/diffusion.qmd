@@ -25,16 +25,27 @@ where `dW` is a vector of independent Wiener increments.  The diagonal entries
 `σ_w` are the *diffusion standard deviations*; their squares `σ²_w` are the
 **diffusion variances** declared in `[diffusion]`.
 
-ferx-core estimates the diffusion variances with an Extended Kalman Filter (EKF).
-What is implemented today is the *covariance* half of that filter: the state
-covariance matrix `P` is propagated alongside the ODE trajectory and shrunk at
-each observation, while the state **mean** stays the deterministic ODE solution
-and is never corrected by the observed values.  The total observation variance
-is:
+ferx-core estimates the diffusion variances with a continuous-discrete Extended Kalman
+Filter (EKF). Between records the state mean follows the ODE and its covariance `P` the
+Riccati equation; at each observation the filter predicts it, scores the innovation, and
+conditions on it:
 
 ```
-V_total = P_ekf[obs_cmt, obs_cmt]  +  V_residual
+y_pred  = x[obs_cmt]                          (one-step-ahead prediction)
+S       = P[obs_cmt, obs_cmt]  +  V_residual  (innovation variance)
+K       = P[:, obs_cmt] / S
+x      += K * (y - y_pred)
+P       = (I - K e') P
 ```
+
+The objective is the prediction-error decomposition: each record contributes
+`log S + (y - y_pred)^2 / S`. Against NONMEM 7.5.1 running the same filter in `$PRED`
+(`nonmem_anchor/sde_kalman_*.ctl`, a 1-cpt IV SDE, 8 subjects × 5 records), the Laplace
+objective agrees to 8e-5 and FOCEI to 6.3e-4 on an OFV of 66.37. Without the mean update the
+objective is 70.07. Records at one time are assimilated in turn, each conditioning
+on the ones before it ([#1285](https://github.com/FeRx-NLME/ferx-core/issues/1285)). A
+censored (M3) row, a FREM pseudo-observation or a non-Gaussian endpoint row is predicted but
+not assimilated.
 
 where `V_residual` is the variance from the `[error_model]` (sigma-based). The
 Kalman update's measurement variance is that row's residual variance at the filter's own
@@ -47,11 +58,11 @@ those terms. Non-interaction FOCE scores its EBE search with the variance frozen
 population prediction and without `exp(2η)`; the filter's `R` is not frozen there — it stays
 the conditional variance at the filter's mean and the current η.
 
-So the residual actually scored is the ordinary ODE residual `DV - IPRED`, and
-the inflation `P` depends on the parameters, the sampling times and the residual
-variance — but on nothing the subject observed.  Read
-[What the filter does not do](#what-the-filter-does-not-do) below before
-interpreting a `[diffusion]` fit.
+So the residual scored is the innovation `DV - IPRED`, where `IPRED` is the filter's
+one-step-ahead prediction: it carries every earlier record's correction. Before #1285 the
+filter updated `P` but never the mean, so the fit scored the open-loop ODE prediction with
+an inflated variance, which cannot see serial correlation in the residuals. Read
+[Limitations](#limitations) below before interpreting a `[diffusion]` fit.
 
 ## Declaring diffusion variances
 
@@ -91,7 +102,7 @@ loop, or a covariate effect).
 
 ## Derivatives
 
-Every estimation route on an SDE model is exact (the EKF's process-noise variance is differentiated through the adjoint): FOCE/FOCEI, AGQ/Laplace, IOV, `[scaling]` and LTBS, time-varying covariates, and the covariance step. A steady-state dose, a modeled `RATE`/`D` dose and a rate-defined infusion under an estimated `F` are exact too: a moving infusion window end carries its derivatives through the filter.
+Every estimation route on an SDE model is exact (the filter's predictions and its process-noise variance are differentiated through the adjoint): FOCE/FOCEI, AGQ/Laplace and the covariance step. A time-varying covariate is differentiated as the filter reads it, at the subject's baseline value (`W_SDE_TV_COVARIATE`). A steady-state dose, a modeled `RATE`/`D` dose and a rate-defined infusion under an estimated `F` are exact too: a moving infusion window end carries its derivatives through the filter.
 
 ## When to use SDE models
 
@@ -101,13 +112,12 @@ accumulates along the trajectory.  That is worth asking for when you want to
 `DIFF_<STATE>` relative to sigma says the structure is missing something — and
 when the competing structural models are not identifiable from the design.
 
-It is **not** a remedy for residual autocorrelation, and ferx no longer suggests
-it as one.  With the state mean uncorrected the likelihood factorises over
-observations, with inflations that do not depend on what was observed, so a
-diffusion term cannot follow a subject's drift — it re-weights the fit instead.
-Measured on a two-compartment population fitted as one compartment (40 subjects
-× 14 observations, 5 % proportional error; one variable changed, the
-`[diffusion]` block; Durbin-Watson as computed through 0.4.0, before it was pair-normalised):
+It is not a substitute for the missing structure either. The measurement below predates
+#1285, when the filter left its mean uncorrected and so could not follow a subject's drift;
+it shows how far a diffusion term can re-weight a misspecified fit. Measured on a
+two-compartment population fitted as one compartment (40 subjects × 14 observations, 5 %
+proportional error; one variable changed, the `[diffusion]` block; Durbin-Watson as computed
+through 0.4.0, before it was pair-normalised):
 
 | Model | OFV | Durbin-Watson | Fitted CL (truth 1.0) |
 |---|---|---|---|
@@ -118,30 +128,25 @@ The objective improves by 669 for one parameter, the Durbin-Watson statistic
 still trips its threshold, and CL moves 2.5× away from the value the ODE fit had
 recovered.  Fit the missing compartment, not the noise.
 
-## What the filter does not do
+## Limitations
 
-Three consequences of the uncorrected state mean, all structural rather than a
-matter of tolerance — tracked as
-[issue #1285](https://github.com/FeRx-NLME/ferx-core/issues/1285):
-
-- **No state correction.** At an observation the filter applies the posterior
-  covariance update but not the mean update `x += K * (y - y_pred)`.  The next
-  interval integrates from the open-loop ODE state, not from a corrected one.
-- **No filtered `IPRED`, no posterior trajectory.** `IPRED`, sdtab and
-  `[derived]` compartment states all come from the ordinary ODE pass.  A
-  zero-drift state carrying a parameter (`d/dt(lkel) = 0` together with
-  `[diffusion] lkel ~ 0.01`) parses and fits, but that state never moves — only
-  its variance grows — so it cannot be read as a time course of the parameter.
-- **sdtab `IWRES` is over-dispersed.** `IWRES` is scaled by the residual error
-  alone; the process variance the objective adds never reaches it.  On the
-  misspecified fixture above the mean square of `IWRES` is 1e10 on the SDE fit
-  against 0.94 on the ODE fit, because sigma collapses to 0.0165 to absorb what
-  the inflation already explained.  Do not read `IWRES`, `CWRES` or a residual
-  plot from a `[diffusion]` fit as a goodness-of-fit summary.
-
-The `W_EXPERIMENTAL_SDE` warning repeats all three points on every
-fit.  The mean update is planned; until it lands, read `DIFF_<STATE>` as a
-variance-inflation parameter and nothing more.
+- **One parameter set per subject.** The filter evaluates the individual parameters once,
+  at the subject's baseline covariates. A covariate the model reads that varies within a
+  subject raises `W_SDE_TV_COVARIATE`; inter-occasion `kappa` terms are refused
+  (`E_SDE_INCOMPATIBLE`).
+- **Gaussian records only.** The filter does not condition on a censored record or a FREM
+  covariate row, so `bloq_method = m3` and FREM are refused with `[diffusion]`
+  (`E_SDE_INCOMPATIBLE`).
+- **A negative mean.** The prediction is `max(x, 0)`, as on the ODE path. Where the filtered
+  mean is negative that function is flat, so the record's state variance is `0` and it does
+  not update the state.
+- **What sdtab reports.** `IPRED` is the filter's one-step-ahead prediction and `IWRES` is
+  scaled by `sqrt(V_residual + P)`, the variance the objective scores. `PRED` and `CWRES` use
+  the population prediction, the ODE at η = 0, and `CWRES` leaves `P` out, so it reads
+  over-dispersed. `[derived]` compartment states come from the ordinary ODE pass.
+- **No filtered trajectory output.** `predict()` and `simulate()` run the ordinary ODE path.
+  A zero-drift state carrying a parameter (`d/dt(lkel) = 0` with `[diffusion] lkel ~ 0.01`)
+  is corrected by the data inside the fit, but its posterior time course is not reported.
 
 ## Unit convention (important)
 
@@ -211,7 +216,8 @@ the ODE alone explains the data; a large value suggests model misspecification.
 | `[diffusion]` on an analytical PK model (`pk ...`) | Parse-time error |
 | `method = saem` with `[diffusion]` and `block_sigma` | Hard error at fit time |
 | `[scaling]` or a log-transform-both-sides error model with `[diffusion]` | Parse-time error |
-| Analytic gradients with `[diffusion]` | Exact on every route: FOCE/FOCEI, AGQ/Laplace, the covariance step, fixed-EBE scores (GN, trust region), SAEM's IMH proposal, IOV, steady state, a modeled `RATE`/`D`, a custom magnitude, `weight =`, `power(...)` and `iiv_on_ruv` |
+| Analytic gradients with `[diffusion]` | Exact on every route: FOCE/FOCEI, AGQ/Laplace, the covariance step, fixed-EBE scores (GN, trust region), SAEM's IMH proposal, steady state, a modeled `RATE`/`D`, a custom magnitude, `weight =`, `power(...)` and `iiv_on_ruv` |
+| Inter-occasion `kappa` terms, `bloq_method = m3`, or a FREM covariate model with `[diffusion]` | Hard error before the fit (`E_SDE_INCOMPATIBLE`): the filter reads one parameter set per subject and conditions on Gaussian records only |
 | `block_sigma` with `[diffusion]` (FOCE/FOCEI, AGQ/Laplace) | Supported; the Kalman `R` carries the correlation. The gradient, inner gradient and covariance step use **finite differences** for this combination, so `optimizer = auto` resolves as it does without an exact gradient — BOBYQA, unless the model has more than 64 free parameters ([#3127](https://github.com/FeRx-NLME/ferx-core/issues/3127)) |
 | State name not in `states = [...]` | Parse-time error |
 | Negative initial value | Parse-time error |
@@ -256,11 +262,10 @@ before its first observation or dose (an `init()` that is not an equilibrium, a 
 term, or `TIME` in the right-hand side), the objective is then computed on a later clock
 than `IPRED`.
 
-These are **fitting** gaps, not prediction gaps. The filter runs only inside the objective, so
-`predict()` and `simulate()` on the same model go through the ordinary ODE path, which does
-apply a lag time. A model can therefore show a correct `IPRED` and a wrong objective at the
-same time — which is why the warnings are raised by `fit()` and `ferx check` rather than at
-prediction time.
+These are **fitting** gaps, not prediction gaps. The filter runs only inside the fit (its
+objective and the sdtab `IPRED`), so `predict()` and `simulate()` on the same model go
+through the ordinary ODE path, which does apply a lag time. The warnings are raised by
+`fit()` and `ferx check` rather than at prediction time.
 
 `TIME` / `T` is the integration variable itself and has always been readable here. `TAFD`
 and `TAD` are passed in two extra parameter slots, and until #1131 the EKF was handed an

@@ -655,6 +655,636 @@ fn box_cox_overflows_to_infinity_not_nan() {
     assert_eq!(shape_g(ShapeKind::BoxCox, x, 1.0), x.exp_m1());
 }
 
+// ── #1716: `density` / `transform` on the omega line ────────────────────────
+
+/// A 1-cpt IV model with θs `TVCL`, `TVV`, `L`, `NU`, `MU`, the given omega lines, the
+/// given `[individual_parameters]` and `extra` blocks.
+fn densed(omegas: &str, indiv: &str, extra: &str) -> Result<CompiledModel, String> {
+    parse_model_string(&format!(
+        "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  \
+         theta L(0.3, -3.0, 3.0)\n  theta NU(10.0, 3.0, 100.0)\n  theta MU(0.4, 0.01, 0.99)\n\
+         {omegas}\n  sigma EPS ~ 0.01\n\n\
+         [individual_parameters]\n{indiv}\n\n\
+         [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+         [error_model]\n  DV ~ proportional(EPS)\n\n{extra}"
+    ))
+}
+
+/// The model reads a constrained density's random effect through its domain map: under
+/// `density gamma`, `CL = TVCL * ETA_CL` is `TVCL · exp(z)` at latent `z`; under
+/// `density beta(MU)` a fraction read as `ETA_V` is `inv_logit(z)`; a `t` reads `z`.
+/// Bit-identical to the hand-written mapped model at several latents.
+/// Dies under: the AST rewrite skipped (CL = TVCL · z), the wrong map for a kind, or a
+/// map applied to an unconstrained kind.
+#[test]
+fn a_density_reads_the_random_effect_through_its_domain_map() {
+    let dens = densed(
+        "  omega ETA_CL ~ 0.1 density gamma\n  omega ETA_V ~ 0.02 density beta(MU)",
+        "  CL = TVCL * ETA_CL\n  V = TVV * (0.5 + ETA_V)",
+        "",
+    )
+    .unwrap();
+    let hand = densed(
+        "  omega ETA_CL ~ 0.1\n  omega ETA_V ~ 0.02",
+        "  CL = TVCL * exp(ETA_CL)\n  V = TVV * (0.5 + inv_logit(ETA_V))",
+        "",
+    )
+    .unwrap();
+    let t = densed(
+        "  omega ETA_CL ~ 0.1 density t(NU)\n  omega ETA_V ~ 0.02",
+        "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)",
+        "",
+    )
+    .unwrap();
+    let t_hand = densed(
+        "  omega ETA_CL ~ 0.1\n  omega ETA_V ~ 0.02",
+        "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)",
+        "",
+    )
+    .unwrap();
+    let th = dens.default_params.theta.clone();
+    for z in [[0.3, -0.8], [-1.1, 1.4], [0.0, 0.0]] {
+        assert_eq!(params_at(&dens, &th, &z), params_at(&hand, &th, &z), "z = {z:?}");
+        assert_eq!(params_at(&t, &th, &z), params_at(&t_hand, &th, &z), "t, z = {z:?}");
+    }
+    use crate::stats::eta_density::DensityKind;
+    let kinds: Vec<_> = dens.eta_densities.iter().map(|d| (d.kind, d.etas.clone())).collect();
+    assert_eq!(kinds, vec![(DensityKind::Gamma, vec![0]), (DensityKind::Beta, vec![1])]);
+    assert_eq!(dens.eta_densities[1].shape_thetas, vec![4], "μ is θ `MU`");
+}
+
+/// A density ETA is not mu-referenced — `TVCL * exp(ETA)` after the gamma's map would
+/// otherwise read as a Gaussian location shift — and is labelled `custom`, so no CV% is
+/// printed from a variance that is not on a log-normal scale.
+/// Dies under: the mu-ref filter or the label override removed.
+#[test]
+fn a_density_eta_is_neither_mu_referenced_nor_log_normal() {
+    let m = densed(
+        "  omega ETA_CL ~ 0.1 density gamma\n  omega ETA_V ~ 0.1",
+        "  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)",
+        "",
+    )
+    .unwrap();
+    assert!(!m.mu_refs.contains_key("ETA_CL"), "{:?}", m.mu_refs.keys());
+    assert!(m.mu_refs.contains_key("ETA_V"), "the Gaussian ETA keeps its mu-ref");
+    let label = |n: &str| m.eta_param_info.iter().find(|i| i.eta_name == n).map(|i| i.param_type);
+    assert_eq!(label("ETA_CL"), Some(EtaParamType::Custom));
+    assert_eq!(label("ETA_V"), Some(EtaParamType::LogNormal));
+}
+
+/// `density t()` / `beta()` declare their shape θ (`NU_<ETA>`, `MU_<ETA>`) at the
+/// documented defaults, and the clause is rewritten to name it, so a re-parse of the
+/// text (the absorption twin's) reads the same model.
+#[test]
+fn empty_parentheses_declare_the_density_theta() {
+    let m = densed(
+        "  omega ETA_CL ~ 0.1 density t()\n  omega ETA_V ~ 0.02 density beta()",
+        "  CL = TVCL * exp(ETA_CL)\n  V = TVV * (0.5 + ETA_V)",
+        "",
+    )
+    .unwrap();
+    let at = |n: &str| m.theta_names.iter().position(|t| t == n).expect(n);
+    let (nu, mu) = (at("NU_ETA_CL"), at("MU_ETA_V"));
+    assert_eq!(m.default_params.theta[nu], 80.0);
+    assert_eq!(m.default_params.theta_lower[nu], 3.0);
+    assert_eq!(m.default_params.theta[mu], 0.5);
+    assert_eq!(m.eta_densities[0].shape_thetas, vec![nu]);
+    assert_eq!(m.eta_densities[1].shape_thetas, vec![mu]);
+}
+
+/// A shape transform has one declarative home, `[eta_shape]` (#1721 review): the
+/// omega-line `transform KIND(…)` and the `density boxcox(λ)` alias are refused with the
+/// `[eta_shape]` spelling to write instead, which itself still parses.
+/// Dies under: either omega-line spelling accepted again, or a refusal that does not name
+/// the `[eta_shape]` line.
+#[test]
+fn a_transform_is_declared_in_eta_shape_only() {
+    let indiv = "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)";
+    assert!(densed(
+        "  omega ETA_CL ~ 0.1\n  omega ETA_V ~ 0.1",
+        indiv,
+        "[eta_shape]\n  ETA_CL ~ boxcox(L)\n",
+    )
+    .is_ok());
+    for spelling in ["transform boxcox(L)", "density boxcox(L)"] {
+        let e = densed(&format!("  omega ETA_CL ~ 0.1 {spelling}\n  omega ETA_V ~ 0.1"), indiv, "")
+            .unwrap_err();
+        assert!(
+            e.contains("declared in [eta_shape]") && e.contains("`ETA_CL ~ boxcox(L)`"),
+            "{spelling}: {e}"
+        );
+    }
+}
+
+/// Each refusal names its cause: an omega-line transform on a kappa or on a block (both
+/// pointed at [eta_shape]), a
+/// non-t kind on a block, an unknown kind, a wrong shape-θ count, a t whose ν may reach 0,
+/// a μ bounded outside [0, 1], a clause on a θ, trailing text after the clause, a mapped
+/// ETA read raw outside `[individual_parameters]`, and a kind without a free spread whose
+/// ω is not `FIX`.
+/// Dies under: any one refusal removed (each asserts its own message).
+#[test]
+fn omega_line_distribution_refusals() {
+    // The direct read, so a positive kind passes the second-transform check (#2669) and
+    // reaches the refusal under test.
+    let indiv = "  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)";
+    let err = |omegas: &str, extra: &str| densed(omegas, indiv, extra).unwrap_err();
+    let cases: [(&str, &str, &str); 10] = [
+        (
+            "  omega ETA_CL ~ 0.1\n  omega ETA_V ~ 0.1\n  kappa K ~ 0.04 transform boxcox(L)",
+            "",
+            "declared in [eta_shape]",
+        ),
+        (
+            "  block_omega (ETA_CL, ETA_V) = [0.1, 0.01, 0.1] transform boxcox(L)",
+            "",
+            "declared in [eta_shape]",
+        ),
+        ("  block_omega (ETA_CL, ETA_V) = [0.1, 0.01, 0.1] density gamma", "", "univariate"),
+        ("  omega ETA_CL ~ 0.1 density banana\n  omega ETA_V ~ 0.1", "", "unknown density"),
+        ("  omega ETA_CL ~ 0.1 density gamma(L)\n  omega ETA_V ~ 0.1", "", "no shape θ"),
+        ("  omega ETA_CL ~ 0.1 density t(L)\n  omega ETA_V ~ 0.1", "", "bounded inside (0, inf)"),
+        ("  omega ETA_CL ~ 0.1 density beta(NU)\n  omega ETA_V ~ 0.1", "", "inside [0, 1]"),
+        ("  omega ETA_CL ~ 0.1 density t(NU) banana\n  omega ETA_V ~ 0.1", "", "must end"),
+        (
+            "  omega ETA_CL ~ 0.1 density gamma\n  omega ETA_V ~ 0.1",
+            "[derived]\n  RAW = ETA_CL\n",
+            "unconstrained latent",
+        ),
+        ("  omega ETA_CL ~ 1 density exponential\n  omega ETA_V ~ 0.1", "", "declare it `FIX`"),
+    ];
+    for (omegas, extra, says) in cases {
+        let e = err(omegas, extra);
+        assert!(e.contains(says), "`{omegas}` should say `{says}`: {e}");
+    }
+}
+
+/// The omega-line forms beyond a single kind: `truncated(…)` reads the effect through its
+/// bounded map, a `block_omega … density copula(…)` gives each ETA its own margin (and
+/// `beta()` declares its μ), `lognormal_mean` on a block is MvLogNormal, a κ takes a
+/// `density` read through its map, and `density normal` is the plain Gaussian.
+/// Dies under: any of the forms resolved to the wrong kind, map or shape layout.
+#[test]
+fn the_omega_line_forms_resolve() {
+    use crate::stats::eta_density::{Bound, DensityKind};
+    let tr = densed(
+        "  omega ETA_CL ~ 0.1 density truncated(gamma, 0.5, 2)\n  omega ETA_V ~ 0.1 density normal",
+        "  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)",
+        "",
+    )
+    .unwrap();
+    assert_eq!(tr.eta_densities.len(), 1, "`density normal` makes no group");
+    let t = tr.eta_densities[0].trunc.expect("truncated");
+    assert_eq!((t.lo, t.hi), (Bound::Value(0.5), Bound::Value(2.0)));
+    let hand = densed(
+        "  omega ETA_CL ~ 0.1\n  omega ETA_V ~ 0.1",
+        "  CL = TVCL * (0.5 + (2 - 0.5) * inv_logit(ETA_CL))\n  V = TVV * exp(ETA_V)",
+        "",
+    )
+    .unwrap();
+    let th = tr.default_params.theta.clone();
+    for z in [[0.3, -0.2], [-1.4, 0.6]] {
+        assert_eq!(params_at(&tr, &th, &z), params_at(&hand, &th, &z), "truncated map");
+    }
+    let cop = densed(
+        "  block_omega (ETA_CL, ETA_V) = [0.1, 0.01, 0.02] density copula(ETA_CL = gamma, ETA_V = beta())",
+        "  CL = TVCL * ETA_CL\n  V = TVV * (0.5 + ETA_V)",
+        "",
+    )
+    .unwrap();
+    let g = &cop.eta_densities[0];
+    assert_eq!(g.kind, DensityKind::Copula);
+    assert_eq!(g.margins, vec![DensityKind::Gamma, DensityKind::Beta]);
+    assert_eq!(cop.theta_names[g.shape_thetas[0]], "MU_ETA_V");
+    let cop_hand = densed(
+        "  block_omega (ETA_CL, ETA_V) = [0.1, 0.01, 0.02]\n  theta MU_ETA_V(0.5, 0.001, 0.999)",
+        "  CL = TVCL * exp(ETA_CL)\n  V = TVV * (0.5 + inv_logit(ETA_V))",
+        "",
+    )
+    .unwrap();
+    let th = cop.default_params.theta.clone();
+    assert_eq!(params_at(&cop, &th, &[0.2, -0.4]), params_at(&cop_hand, &th, &[0.2, -0.4]));
+    let mvln = densed(
+        "  block_omega (ETA_CL, ETA_V) = [0.1, 0.01, 0.02] density lognormal_mean",
+        "  CL = TVCL * ETA_CL\n  V = TVV * ETA_V",
+        "",
+    )
+    .unwrap();
+    assert_eq!(mvln.eta_densities[0].kind, DensityKind::LogNormalMean);
+    assert_eq!(mvln.eta_densities[0].etas, vec![0, 1]);
+    // A κ density: the model reads `exp(K)` where it wrote `K`.
+    let kmodel = |kappa_line: &str, cl: &str| {
+        parse_model_string(&format!(
+            "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  \
+             omega ETA_CL ~ 0.1\n  omega ETA_V ~ 0.1\n  {kappa_line}\n  sigma EPS ~ 0.01\n\n\
+             [individual_parameters]\n  CL = {cl}\n  V = TVV * exp(ETA_V)\n\n\
+             [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+             [error_model]\n  DV ~ proportional(EPS)\n\n[fit_options]\n  iov_column = OCC\n"
+        ))
+        .unwrap()
+    };
+    let kd = kmodel("kappa K ~ 0.04 density gamma", "TVCL * exp(ETA_CL) * K");
+    let kh = kmodel("kappa K ~ 0.04", "TVCL * exp(ETA_CL) * exp(K)");
+    assert_eq!(kd.kappa_densities.len(), 1);
+    assert_eq!(kd.kappa_densities[0].kind, DensityKind::Gamma);
+    assert!(kd.eta_densities.is_empty());
+    let th = kd.default_params.theta.clone();
+    assert_eq!(params_at(&kd, &th, &[0.1, -0.2, 0.3]), params_at(&kh, &th, &[0.1, -0.2, 0.3]));
+}
+
+/// What each non-Gaussian ETA follows reaches `eta_param_info` for reporting (#1716): a
+/// density's kind and shape θ names, each copula margin's own kind and shapes, a
+/// truncation's bounds, and a transform's kind, with `None` on a Gaussian ETA.
+/// Dies under: the metadata left unset, a copula ETA given the group's kind or another
+/// margin's shapes, the truncation dropped, or a transform reported as a density.
+#[test]
+fn eta_param_info_carries_each_distribution() {
+    let dist = |m: &CompiledModel, eta: &str| {
+        m.eta_param_info
+            .iter()
+            .find(|i| i.eta_name == eta)
+            .and_then(|i| i.distribution.clone())
+            .map(|d| (d.form, d.kind, d.shape_thetas, d.truncation))
+    };
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let m = densed(
+        "  omega ETA_CL ~ 0.1 density truncated(t(NU), -1, inf)\n  omega ETA_V ~ 0.1",
+        "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)",
+        "[eta_shape]\n  ETA_V ~ boxcox(L)\n",
+    )
+    .unwrap();
+    assert_eq!(
+        dist(&m, "ETA_CL"),
+        Some(("density".into(), "t".into(), s(&["NU"]), Some((Some(-1.0), None))))
+    );
+    assert_eq!(dist(&m, "ETA_V"), Some(("transform".into(), "boxcox".into(), s(&["L"]), None)));
+    let cop = densed(
+        "  block_omega (ETA_CL, ETA_V) = [0.1, 0.01, 0.02] density copula(ETA_V = beta(MU), ETA_CL = t(NU))",
+        "  CL = TVCL * exp(ETA_CL)\n  V = TVV * (0.5 + ETA_V)",
+        "",
+    )
+    .unwrap();
+    assert_eq!(dist(&cop, "ETA_CL"), Some(("density".into(), "t".into(), s(&["NU"]), None)));
+    assert_eq!(dist(&cop, "ETA_V"), Some(("density".into(), "beta".into(), s(&["MU"]), None)));
+    let gauss = densed(
+        "  omega ETA_CL ~ 0.1\n  omega ETA_V ~ 0.1",
+        "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)",
+        "",
+    )
+    .unwrap();
+    assert_eq!(dist(&gauss, "ETA_CL"), None);
+}
+
+/// A `[mixture]` class's `omega(2) ETA_CL ~ v` override names a mapped density ETA's
+/// variance, not its value, so it parses; a mixing-probability expression that reads the
+/// ETA is still a read of the latent and is refused.
+/// Dies under: the override line counted as a read, or the exemption widened to every
+/// `[mixture]` line.
+#[test]
+fn a_mixture_override_of_a_density_eta_is_no_read() {
+    let indiv =
+        "  CL = if (MIXNUM == 1) TVCL * ETA_CL else 2 * TVCL * ETA_CL\n  V = TVV * exp(ETA_V)";
+    let omegas = "  omega ETA_CL ~ 0.1 density gamma\n  omega ETA_V ~ 0.1";
+    let m =
+        densed(omegas, indiv, "[mixture]\n  nsub = 2\n  logit(1) = 0\n  omega(2) ETA_CL ~ 0.2\n")
+            .expect("an override parses");
+    assert_eq!(m.eta_densities.len(), 1);
+    let e = densed(omegas, indiv, "[mixture]\n  nsub = 2\n  logit(1) = ETA_CL\n").unwrap_err();
+    assert!(e.contains("[mixture] reads `ETA_CL`"), "{e}");
+}
+
+/// Copula margins are named (#1721 review), so reordering the clause cannot re-bind them:
+/// the same margins written in the other order resolve to the same groups, and a
+/// positional margin, a name outside the block, a name given twice and an ETA left
+/// without a margin are each refused with their own message.
+/// Dies under: margins bound by position, or any of the four refusals removed.
+#[test]
+fn copula_margins_are_named() {
+    use crate::stats::eta_density::DensityKind;
+    let indiv = "  CL = TVCL * ETA_CL\n  V = TVV * (0.5 + ETA_V)";
+    let block = |clause: &str| {
+        densed(
+            &format!("  block_omega (ETA_CL, ETA_V) = [0.1, 0.01, 0.02] density copula({clause})"),
+            indiv,
+            "",
+        )
+    };
+    let a = block("ETA_CL = gamma, ETA_V = beta(MU)").unwrap();
+    let b = block("ETA_V = beta(MU), ETA_CL = gamma").unwrap();
+    assert_eq!(a.eta_densities[0].margins, b.eta_densities[0].margins);
+    assert_eq!(a.eta_densities[0].margins, vec![DensityKind::Gamma, DensityKind::Beta]);
+    assert_eq!(a.eta_densities[0].shape_thetas, b.eta_densities[0].shape_thetas);
+    for (clause, want) in [
+        ("gamma, beta(MU)", "copula margins are named"),
+        ("ETA_CL = gamma, ETA_KA = beta(MU)", "not an ETA of this block"),
+        ("ETA_CL = gamma, ETA_CL = beta(MU)", "names `ETA_CL` twice"),
+        ("ETA_CL = gamma", "gives `ETA_V` no margin"),
+    ] {
+        let e = block(clause).unwrap_err();
+        assert!(e.contains(want), "{clause}: {e}");
+    }
+}
+
+/// #1731: an `[eta_shape]` `tdist` shape θ whose bounds let ν fall below 3 is refused at
+/// parse time, naming the bound and the fix; both sides of the gate (3 and 2.9), an
+/// unbounded θ, and a FIXed θ judged by its value.
+/// Dies under: the check removed, the bound moved, or a FIXed value ignored.
+#[test]
+fn a_tdist_shape_theta_must_keep_nu_at_least_3() {
+    let model = |nu_line: &str| {
+        parse_model_string(&format!(
+            "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  \
+             {nu_line}\n  omega ETA_CL ~ 0.1\n  omega ETA_V ~ 0.1\n  sigma EPS ~ 0.01\n\n\
+             [eta_shape]\n  ETA_V ~ tdist(NU)\n\n\
+             [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)\n\n\
+             [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+             [error_model]\n  DV ~ proportional(EPS)\n"
+        ))
+    };
+    assert!(model("theta NU(10, 3, 100)").is_ok());
+    assert!(model("theta NU(4) FIX").is_ok());
+    for (line, reach) in
+        [("theta NU(10, 2.9, 100)", "2.9"), ("theta NU(10)", "-inf"), ("theta NU(2) FIX", "2")]
+    {
+        let e = model(line).unwrap_err();
+        assert!(
+            e.contains("needs ν ≥ 3") && e.contains(&format!("may reach {reach}")),
+            "{line}: {e}"
+        );
+    }
+}
+
+/// `density lognormal` is median 1, `ln η ~ N(0, Ω)` (#2669 review): the classic
+/// `TV·exp(ETA)` random effect. The parser compiles it as exactly that Gaussian ETA, so no
+/// density group remains, the log mu-reference is kept, and the individual parameters and
+/// the objective's prior are those of the classic spelling. Only the reported distribution
+/// says `lognormal`. On a block it is the Gaussian block under `exp`.
+/// Dies under: the median kind left as a density group, the mu-reference dropped, or the
+/// `exp` map not applied to its reads.
+#[test]
+fn the_median_lognormal_is_the_classic_exp_eta() {
+    for (omegas, classic_omegas, indiv, classic_indiv) in [
+        (
+            "  omega ETA_CL ~ 0.09 density lognormal\n  omega ETA_V ~ 0.04",
+            "  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.04",
+            "  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)",
+            "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)",
+        ),
+        (
+            "  block_omega (ETA_CL, ETA_V) = [0.1, 0.01, 0.02] density lognormal",
+            "  block_omega (ETA_CL, ETA_V) = [0.1, 0.01, 0.02]",
+            "  CL = TVCL * ETA_CL\n  V = TVV * ETA_V",
+            "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)",
+        ),
+    ] {
+        let ln = densed(omegas, indiv, "").unwrap();
+        let classic = densed(classic_omegas, classic_indiv, "").unwrap();
+        assert!(ln.eta_densities.is_empty(), "{omegas}: {:?}", ln.eta_densities);
+        let th = ln.default_params.theta.clone();
+        for eta in [[0.0, 0.0], [0.3, -0.2], [-1.1, 0.7]] {
+            assert_eq!(params_at(&ln, &th, &eta), params_at(&classic, &th, &eta), "{omegas}");
+        }
+        let mut refs: Vec<_> = ln.mu_refs.keys().cloned().collect();
+        refs.sort();
+        let mut classic_refs: Vec<_> = classic.mu_refs.keys().cloned().collect();
+        classic_refs.sort();
+        assert_eq!(refs, classic_refs, "{omegas}");
+        let dist = ln
+            .eta_param_info
+            .iter()
+            .find(|i| i.eta_name == "ETA_CL")
+            .and_then(|i| i.distribution.as_ref())
+            .expect("the declared distribution is reported");
+        assert_eq!((dist.form.as_str(), dist.kind.as_str()), ("density", "lognormal"));
+    }
+}
+
+/// `(sd)` / `(var)` read the same on either side of a `density` clause (#2669 review,
+/// finding 13): `0.3 (sd)` is ω = 0.09 for a bare kind, a kind with a shape θ and a κ, and
+/// `(var)` keeps the number. `density t (sd)`, where the parentheses follow a kind that
+/// takes a shape, stays the shape list. `levy`, whose ω is its scale, refuses `(sd)`.
+/// Dies under: the trailing word read as a shape θ, dropped, or moved for a shape kind.
+#[test]
+fn sd_and_var_read_the_same_on_either_side_of_the_density_clause() {
+    let w = |omegas: &str| {
+        densed(omegas, "  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)", "")
+            .unwrap_or_else(|e| panic!("{omegas}: {e}"))
+            .default_params
+            .omega
+            .matrix[(0, 0)]
+    };
+    for (line, want) in [
+        ("  omega ETA_CL ~ 0.3 (sd) density gamma", 0.09),
+        ("  omega ETA_CL ~ 0.3 density gamma (sd)", 0.09),
+        ("  omega ETA_CL ~ 0.3 density gamma ( SD )", 0.09),
+        ("  omega ETA_CL ~ 0.09 density gamma (var)", 0.09),
+        ("  omega ETA_CL ~ 0.3 density truncated(gamma, 0.2, 5) (sd)", 0.09),
+    ] {
+        let got = w(&format!("{line}\n  omega ETA_V ~ 0.04"));
+        assert!((got - want).abs() < 1e-15, "{line}: ω = {got}");
+    }
+    // A shape kind on ℝ: `CL = TVCL * exp(ETA_CL)`.
+    let t = |omegas: &str| {
+        densed(omegas, "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)", "")
+            .map(|m| m.default_params.omega.matrix[(0, 0)])
+    };
+    for line in [
+        "  omega ETA_CL ~ 0.3 (sd) density t(NU)\n  omega ETA_V ~ 0.04",
+        "  omega ETA_CL ~ 0.3 density t(NU) (sd)\n  omega ETA_V ~ 0.04",
+    ] {
+        let got = t(line).unwrap_or_else(|e| panic!("{line}: {e}"));
+        assert!((got - 0.09).abs() < 1e-15, "{line}: ω = {got}");
+    }
+    // `t (sd)`: the parentheses are t's shape list, so `sd` must be a declared θ.
+    let e = t("  omega ETA_CL ~ 0.3 density t (sd)\n  omega ETA_V ~ 0.04").unwrap_err();
+    assert!(e.contains("`sd`") && e.contains("not a declared θ"), "{e}");
+    for line in [
+        "  omega ETA_CL ~ 0.3 (sd) density levy\n  omega ETA_V ~ 0.04",
+        "  omega ETA_CL ~ 0.3 density levy (sd)\n  omega ETA_V ~ 0.04",
+    ] {
+        let e = densed(line, "  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)", "").unwrap_err();
+        assert!(e.contains("density levy") && e.contains("`(sd)` does not apply"), "{e}");
+    }
+    // A κ line takes the same order.
+    let k = parse_model_string(
+        "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  \
+         omega ETA_CL ~ 0.09\n  kappa K_CL ~ 0.2 density gamma (sd)\n  sigma EPS ~ 0.01\n\n\
+         [individual_parameters]\n  CL = TVCL * exp(ETA_CL) * K_CL\n  V = TVV\n\n\
+         [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+         [error_model]\n  DV ~ proportional(EPS)\n",
+    )
+    .unwrap();
+    let kw = k.default_params.omega_iov.as_ref().unwrap().matrix[(0, 0)];
+    assert!((kw - 0.04).abs() < 1e-15, "κ ω = {kw}");
+}
+
+/// A positive or (0, 1) `density` ETA read under `exp`, `log`, `inv_logit` or `logit` is
+/// refused (#2669 review, finding 2): it already is the effect, so `TVCL * exp(ETA_CL)`
+/// under `density gamma` would fit `TVCL·exp(Gamma)`. The message names the line to write.
+/// A kind on ℝ keeps `exp`, and a positive ETA added to a term is a `W_DENSITY_ADDITIVE`
+/// warning, not an error.
+/// Dies under: the check removed, applied to an ℝ kind, or blind to a nested read.
+#[test]
+fn a_bounded_density_eta_under_a_second_transform_is_refused() {
+    for (omegas, indiv, want) in [
+        ("  omega ETA_CL ~ 0.09 density gamma", "CL = TVCL * exp(ETA_CL)", "CL = TVCL * ETA_CL"),
+        (
+            "  omega ETA_CL ~ 0.09 density lognormal",
+            "CL = TVCL * exp(ETA_CL)",
+            "CL = TVCL * ETA_CL",
+        ),
+        (
+            "  omega ETA_CL ~ 0.09 density gamma",
+            "CL = TVCL * exp(0.1 + 2 * ETA_CL)",
+            "CL = TVCL * ETA_CL",
+        ),
+        (
+            "  omega ETA_CL ~ 0.09 density gamma",
+            "CL = TVCL * exp(log(ETA_CL))",
+            "CL = TVCL * ETA_CL",
+        ),
+        (
+            "  omega ETA_CL ~ 0.09 density truncated(gamma, 0.2, 5)",
+            "CL = TVCL * exp(ETA_CL)",
+            "CL = TVCL * ETA_CL",
+        ),
+        ("  omega ETA_CL ~ 0.02 density beta(MU)", "CL = TVCL * inv_logit(ETA_CL)", "CL = ETA_CL"),
+    ] {
+        let e = densed(
+            &format!("{omegas}\n  omega ETA_V ~ 0.04"),
+            &format!("  {indiv}\n  V = TVV * exp(ETA_V)"),
+            "",
+        )
+        .expect_err(omegas);
+        assert!(
+            e.contains("`ETA_CL` follows `density") && e.contains(want),
+            "{omegas} / {indiv}: {e}"
+        );
+    }
+    // ℝ kinds keep `exp`.
+    for omegas in ["  omega ETA_CL ~ 0.09 density t(NU)", "  omega ETA_CL ~ 0.09 density logistic"]
+    {
+        densed(
+            &format!("{omegas}\n  omega ETA_V ~ 0.04"),
+            "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)",
+            "",
+        )
+        .unwrap_or_else(|e| panic!("{omegas}: {e}"));
+    }
+    // Additive: a warning naming the proportional read.
+    let m = densed(
+        "  omega ETA_CL ~ 0.09 density gamma\n  omega ETA_V ~ 0.04",
+        "  CL = TVCL + ETA_CL\n  V = TVV * exp(ETA_V)",
+        "",
+    )
+    .unwrap();
+    let w: Vec<_> = m.parse_warnings.iter().filter(|w| w.contains("W_DENSITY_ADDITIVE")).collect();
+    assert_eq!(w.len(), 1, "{:?}", m.parse_warnings);
+    assert!(w[0].contains("CL = TVCL * ETA_CL"), "{}", w[0]);
+    // The proportional read warns about nothing.
+    let m = densed(
+        "  omega ETA_CL ~ 0.09 density gamma\n  omega ETA_V ~ 0.04",
+        "  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)",
+        "",
+    )
+    .unwrap();
+    assert!(!m.parse_warnings.iter().any(|w| w.contains("W_DENSITY")), "{:?}", m.parse_warnings);
+}
+
+/// An ETA with both a `density` and an `[eta_shape]` transform (or an inline one) is
+/// refused, naming both (#2669 review, finding 3): the pair would fit `boxcox(exp(z), λ)`,
+/// which neither line describes, and the report would show only the density.
+/// Dies under: the pair accepted, in either spelling, or with the density ETA inside a
+/// wider shaped operand (only a bare operand checked).
+#[test]
+fn a_density_eta_with_a_shape_transform_is_refused() {
+    let omegas = "  omega ETA_CL ~ 0.09 density t(NU)\n  omega ETA_V ~ 0.04";
+    for (indiv, extra) in [
+        (
+            "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)",
+            "[eta_shape]\n  ETA_CL ~ boxcox(L)\n",
+        ),
+        ("  CL = TVCL * exp(boxcox(ETA_CL, L))\n  V = TVV * exp(ETA_V)", ""),
+        // A density ETA inside a wider shaped operand (#2669 review r2, row 3).
+        ("  CL = TVCL * exp(boxcox(ETA_CL + 0.1, L))\n  V = TVV * exp(ETA_V)", ""),
+        ("  CL = TVCL * exp(boxcox(0.5 * ETA_CL, L))\n  V = TVV * exp(ETA_V)", ""),
+    ] {
+        let e = densed(omegas, indiv, extra).expect_err(indiv);
+        assert!(e.contains("`ETA_CL` follows `density t`") && e.contains("boxcox"), "{indiv}: {e}");
+    }
+}
+
+/// The examples on the random-effect distributions page parse as written (#2669 review,
+/// finding 10: the intro example read an undeclared `TVV`). Read from the page itself
+/// (review r2, row 10: a hand-copied string could drift from it). Each fenced block with a
+/// `[parameters]` section is completed only with what it leaves out (a σ, a `V` / `KA`
+/// it does not assign, the structural and error models); a one-line `block_omega` example
+/// replaces the intro's `omega` lines for the ETAs it names.
+/// Dies under: any page example that no longer parses or reads an undeclared name (which
+/// would parse as a covariate), or the page losing its examples.
+#[test]
+fn the_distribution_page_examples_parse() {
+    let page = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/model-file/random-effect-distributions.qmd"
+    ))
+    .expect("the page reads");
+    let blocks: Vec<&str> = page.split("```").skip(1).step_by(2).collect();
+    let complete = |block: &str| -> String {
+        let assigns = |p: &str| {
+            block.lines().any(|l| l.trim_start().starts_with(&format!("{p} ")) && l.contains('='))
+        };
+        let mut extra_theta = String::from("  sigma EPS ~ 0.01\n");
+        let mut extra_indiv = String::new();
+        for (p, init) in [("V", "30.0"), ("KA", "1.0")] {
+            if !assigns(p) {
+                extra_theta.push_str(&format!("  theta PAGE_{p}({init}, 0.01, 1000.0)\n"));
+                extra_indiv.push_str(&format!("  {p} = PAGE_{p}\n"));
+            }
+        }
+        let text = block.replacen("[parameters]\n", &format!("[parameters]\n{extra_theta}"), 1);
+        let text = text.replacen(
+            "[individual_parameters]\n",
+            &format!("[individual_parameters]\n{extra_indiv}"),
+            1,
+        );
+        format!(
+            "{text}\n[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\n\
+             [error_model]\n  DV ~ proportional(EPS)\n"
+        )
+    };
+    let models: Vec<&str> = blocks.iter().copied().filter(|b| b.contains("[parameters]")).collect();
+    assert!(models.len() >= 2, "the page's model examples: {}", models.len());
+    for b in &models {
+        let m = parse_model_string(&complete(b)).unwrap_or_else(|e| panic!("{b}\n{e}"));
+        assert!(!m.eta_densities.is_empty(), "{b}: no density parsed");
+        // An undeclared name parses as a covariate, so "parses" alone missed the original
+        // undeclared `TVV`: the page's examples read no data column.
+        assert!(m.referenced_covariates.is_empty(), "{b}: reads {:?}", m.referenced_covariates);
+    }
+    let intro = models[0];
+    let mut n_lines = 0;
+    for line in
+        blocks.iter().flat_map(|b| b.lines()).filter(|l| l.trim_start().starts_with("block_omega"))
+    {
+        let named = line[line.find('(').unwrap() + 1..line.find(')').unwrap()]
+            .split(',')
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        let mut kept: Vec<&str> = intro
+            .lines()
+            .filter(|l| !named.iter().any(|n| l.trim_start().starts_with(&format!("omega {n} "))))
+            .collect();
+        let at = kept.iter().position(|l| l.trim() == "[parameters]").unwrap() + 1;
+        kept.insert(at, line);
+        let text = kept.join("\n");
+        let m = parse_model_string(&complete(&text)).unwrap_or_else(|e| panic!("{line}\n{e}"));
+        assert!(m.referenced_covariates.is_empty(), "{line}: reads {:?}", m.referenced_covariates);
+        n_lines += 1;
+    }
+    assert!(n_lines >= 1, "the page's copula example");
+}
+
 /// A shaped ETA summed with a κ inside `exp` (the IOV path the docs give) is no κ
 /// mu-reference (#1721 review): `exp(boxcox(ETA_CL, λ) + KAPPA_CL)`'s bare operand is the
 /// κ, and registering it made `method = bayes` refuse the model. The unshaped
@@ -703,4 +1333,229 @@ fn a_bare_bsv_eta_beside_another_bsv_eta_stays_the_reference() {
         .unwrap();
         assert!(m.mu_refs.contains_key("ETA_V"), "{v}: {:?}", m.mu_refs);
     }
+}
+
+/// `tdist` is the `[eta_shape]` transform's name, not a density kind (#2669 review r2,
+/// row 6): `density tdist` is refused with the density spelling (`t`) named, and the
+/// density's own `t` / `studentt` spellings parse.
+/// Dies under: `tdist` added to `StudentT`'s aliases, or the refusal losing the hint.
+#[test]
+fn density_tdist_is_refused_and_names_t() {
+    let indiv = "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)";
+    for ok in ["t(NU)", "studentt(NU)"] {
+        densed(&format!("  omega ETA_CL ~ 0.09 density {ok}\n  omega ETA_V ~ 0.04"), indiv, "")
+            .unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    let e = densed("  omega ETA_CL ~ 0.09 density tdist(NU)\n  omega ETA_V ~ 0.04", indiv, "")
+        .expect_err("density tdist");
+    assert!(e.contains("tdist"), "{e}");
+}
+
+/// A `[mixture]` ω override on an ETA of a multi-ETA density group (copula, block t) is
+/// refused (#2669 review r2, row 9). SAEM's density step handles an override only on a
+/// one-ETA group (`saem.rs`, `d.etas == [j]`): on a block it would drop that class from the
+/// whole group's base step and update the override nowhere. The refusal is the general
+/// "block base Ω" one, which this pins for density blocks.
+/// Dies under: overrides allowed on a non-diagonal base Ω.
+#[test]
+fn a_mixture_override_on_a_density_block_eta_is_refused() {
+    let mix = "[mixture]\n  nsub = 2\n  logit(1) = 0.0\n  omega(2) ETA_CL ~ 0.04\n";
+    let indiv = "  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)";
+    for (omegas, indiv) in [
+        (
+            "  block_omega (ETA_CL, ETA_V) = [0.09, 0.01, 0.04] \
+             density copula(ETA_CL = gamma, ETA_V = normal)",
+            indiv,
+        ),
+        (
+            "  block_omega (ETA_CL, ETA_V) = [0.09, 0.01, 0.04] density lognormal_mean",
+            "  CL = TVCL * ETA_CL\n  V = TVV * ETA_V",
+        ),
+    ] {
+        let e = densed(omegas, indiv, mix).expect_err(omegas);
+        assert!(e.contains("diagonal base omega"), "{omegas}: {e}");
+    }
+    // The one-ETA case SAEM handles stays allowed.
+    densed("  omega ETA_CL ~ 0.09 density gamma\n  omega ETA_V ~ 0.04", indiv, mix)
+        .expect("a one-ETA density group takes an override");
+}
+
+/// The omega-line clause reader's input space (#1716): what `find_dist_clause` accepts,
+/// what it reads as a name, and each refusal with its message.
+/// Dies under: the name-slot rule dropped (an ETA named `density` read as a clause), a
+/// `prior(…)` tail refused, or a malformed clause accepted.
+#[test]
+fn the_dist_clause_reader_covers_its_input_space() {
+    // `density` in the name slot is a name, not a clause.
+    assert_eq!(find_dist_clause("omega density ~ 0.1").unwrap(), None);
+    assert_eq!(find_dist_clause("omega ETA_CL ~ 0.1").unwrap(), None);
+    // A bare kind, alone or before a `prior(…)` tail; a kind with shapes, likewise.
+    for (line, kind, args) in [
+        ("omega ETA_CL ~ 0.09 density gamma", "gamma", vec![]),
+        ("omega ETA_CL ~ 0.09 density Gamma prior(lognormal, 0, 1)", "gamma", vec![]),
+        ("omega ETA_CL ~ 0.09 density t(NU)", "t", vec!["NU".to_string()]),
+        ("omega ETA_CL ~ 0.09 density t(NU) prior(lognormal, 0, 1)", "t", vec!["NU".to_string()]),
+        ("omega ETA_CL ~ 0.09 density t()", "t", vec![]),
+    ] {
+        let (_, _, c) = find_dist_clause(line).unwrap().unwrap_or_else(|| panic!("{line}"));
+        assert_eq!((c.kind.as_str(), c.args), (kind, args), "{line}");
+        assert!(!c.transform);
+    }
+    for (line, msg) in [
+        ("omega ETA_CL ~ 0.09 density", "cannot read the `density` clause"),
+        ("omega ETA_CL ~ 0.09 density gamma junk", "cannot read the `density` clause"),
+        ("omega ETA_CL ~ 0.09 density g-amma", "cannot read the `density` clause"),
+        ("omega ETA_CL ~ 0.09 density t(NU", "cannot read the `density` clause"),
+        ("omega ETA_CL ~ 0.09 density t(NU) extra", "must end the declaration"),
+        ("omega ETA_CL ~ 0.09 density t(1.5)", "takes θ names"),
+        ("omega ETA_CL ~ 0.09 density t(NU, )", "takes θ names"),
+    ] {
+        let e = find_dist_clause(line).expect_err(line);
+        assert!(e.contains(msg), "{line}: {e}");
+    }
+}
+
+/// `truncated(KIND[(SHAPES)], LO, HI)`: its parts, and each malformed form refused.
+/// Dies under: a wrong arity, an unclosed shape list, or a nested `truncated` accepted.
+#[test]
+fn parse_truncated_covers_its_input_space() {
+    let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        parse_truncated(&a(&["gamma", "0.2", "5"]), "l").unwrap(),
+        ("gamma".into(), None, "0.2".into(), "5".into())
+    );
+    assert_eq!(
+        parse_truncated(&a(&["t()", "-1", "inf"]), "l").unwrap(),
+        ("t".into(), Some(vec![]), "-1".into(), "inf".into())
+    );
+    assert_eq!(
+        parse_truncated(&a(&["t(NU, X)", "-1", "inf"]), "l").unwrap().1,
+        Some(a(&["NU", "X"]))
+    );
+    for bad in [
+        a(&["gamma", "0.2"]),
+        a(&["t(NU", "-1", "inf"]),
+        a(&["truncated", "0", "1"]),
+        a(&["", "0", "1"]),
+    ] {
+        let e = parse_truncated(&bad, "the line").expect_err(&format!("{bad:?}"));
+        assert!(e.contains("`truncated` takes a distribution and two bounds"), "{e}");
+    }
+}
+
+/// `declared_random_effects` reads the names of `omega` / `kappa` / `block_*` lines, and
+/// nothing else.
+#[test]
+fn declared_random_effects_reads_only_random_effect_lines() {
+    assert_eq!(
+        declared_random_effects("block_kappa (K1, K2) = [0.1, 0, 0.1]"),
+        Some((true, vec!["K1".into(), "K2".into()], true))
+    );
+    assert_eq!(declared_random_effects("kappa K1 ~ 0.1"), Some((false, vec!["K1".into()], true)));
+    assert_eq!(declared_random_effects("omegaX ETA ~ 0.1"), None);
+    assert_eq!(declared_random_effects("sigma EPS ~ 0.1"), None);
+    assert_eq!(declared_random_effects("block_omega ETA_CL"), None);
+}
+
+/// The omega-line pre-pass: a clause off a random-effect line, an unreadable copula
+/// margin, and every auto-declared shape θ that would collide with a declared one.
+/// Dies under: any of the collisions accepted (two `theta` lines of one name), or a
+/// `KIND()` margin / truncation left without its θ.
+#[test]
+fn omega_dist_clauses_refuse_misplaced_clauses_and_name_collisions() {
+    let run = |lines: &[&str]| {
+        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        apply_omega_dist_clauses(&mut v).map(|_| v)
+    };
+    let e = run(&["  sigma EPS ~ 0.1 density gamma"]).unwrap_err();
+    assert!(e.contains("belongs on an `omega`"), "{e}");
+    let block = "  block_omega (ETA_CL, ETA_V) = [0.09, 0.01, 0.04]";
+    let e = run(&[&format!("{block} density copula(ETA_CL = gamma(, ETA_V = t())")]);
+    assert!(e.is_err(), "{e:?}");
+    // A `t()` margin and a `truncated(t(), …)` declare `NU_<ETA>`; with it taken, refused.
+    let v = run(&[&format!("{block} density copula(ETA_CL = gamma, ETA_V = t())")]).unwrap();
+    assert!(v.iter().any(|l| l.contains("ETA_V = t(NU_ETA_V)")), "{v:?}");
+    assert!(v.iter().any(|l| l.trim_start().starts_with("theta NU_ETA_V(")), "{v:?}");
+    let e = run(&[
+        "  theta NU_ETA_V(10, 3, 100)",
+        &format!("{block} density copula(ETA_CL = gamma, ETA_V = t())"),
+    ])
+    .unwrap_err();
+    assert!(e.contains("the copula margin `t()` would declare θ `NU_ETA_V`"), "{e}");
+    let v = run(&["  omega ETA_CL ~ 0.09 density truncated(t(), -1, inf)"]).unwrap();
+    assert!(v.iter().any(|l| l.contains("truncated(t(NU_ETA_CL), -1, inf)")), "{v:?}");
+    assert!(v.iter().any(|l| l.trim_start().starts_with("theta NU_ETA_CL(")), "{v:?}");
+    let e = run(&[
+        "  theta NU_ETA_CL(10, 3, 100)",
+        "  omega ETA_CL ~ 0.09 density truncated(t(), -1, inf)",
+    ])
+    .unwrap_err();
+    assert!(e.contains("`density truncated(t(), …)` would declare θ `NU_ETA_CL`"), "{e}");
+    // A truncation of a shapeless kind, or with its shapes named, is left as written.
+    let v = run(&["  omega ETA_CL ~ 0.09 density truncated(gamma, 0.2, 5)"]).unwrap();
+    assert_eq!(v.len(), 1, "{v:?}");
+}
+
+/// The omega-line density resolver's refusals (#1716), each with its message: a truncation
+/// on a block, an unknown kind, a copula or fixed-spread margin, a margin's shape count, a
+/// kind's shape count, and every malformed truncation bound. (A bare `density t` is not
+/// refused: like `t()`, it declares `NU_<ETA>`.)
+/// Dies under: any of these accepted, which would fit a density other than the one written.
+#[test]
+fn density_declarations_refuse_each_malformed_form() {
+    let indiv = "  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)";
+    let block = "  block_omega (ETA_CL, ETA_V) = [0.09, 0.01, 0.04]";
+    let one =
+        |clause: &str| format!("  omega ETA_CL ~ 0.09 density {clause}\n  omega ETA_V ~ 0.04");
+    for (omegas, msg) in [
+        (format!("{block} density truncated(gamma, 0.2, 5)"), "`truncated` is univariate"),
+        (one("notakind"), "notakind"),
+        (format!("{block} density copula(ETA_CL = copula, ETA_V = normal)"), "is a copula"),
+        (
+            format!("{block} density copula(ETA_CL = exponential, ETA_V = normal)"),
+            "fixed-spread, so its omega must be FIX",
+        ),
+        (
+            format!("{block} density copula(ETA_CL = t(NU, MU), ETA_V = normal)"),
+            "takes 1 shape θ (got 2)",
+        ),
+        (one("t(NU, MU)"), "one shape θ (NU), or `()` to declare it"),
+        (one("nig(NU)"), "2 shape θs (ZETA, RHO), or `()` to declare them"),
+        (one("truncated(gamma, inf, 5)"), "is on the wrong side"),
+        (one("truncated(gamma, 0.2, -inf)"), "is on the wrong side"),
+        (one("truncated(gamma, BOGUS, 5)"), "neither a number, `inf` nor a declared θ"),
+        (one("truncated(gamma, TVCL, 5)"), "must be a FIXed θ"),
+        (one("truncated(gamma, 5, 0.2)"), "lower bound below its upper one"),
+    ] {
+        let e = densed(&omegas, indiv, "").expect_err(&omegas);
+        assert!(e.contains(msg), "{omegas}\n→ {e}");
+    }
+    // A FIXed θ bound is accepted.
+    densed(&format!("  theta LO(0.2) FIX\n{}", one("truncated(gamma, LO, 5)")), indiv, "")
+        .expect("a FIXed θ bound");
+}
+
+/// A density ETA read under `^` and inside an `if` condition built of `&&` / `||` / `!`
+/// is mapped there too (`rewrite_eta_leaves` walks every node), so the model parses with
+/// its one density group and refuses nothing.
+/// Dies under: the walk skipping a power's operands or a compound condition (the latent
+/// would be read raw there).
+#[test]
+fn density_reads_in_powers_and_compound_conditions_are_mapped() {
+    let m = densed(
+        "  omega ETA_CL ~ 0.09 density gamma\n  omega ETA_V ~ 0.04",
+        "  CL = if (ETA_CL > 0.5 && !(ETA_CL > 3) || ETA_CL < 0.1) TVCL * ETA_CL^1.5 else TVCL\n  \
+         V = TVV * exp(ETA_V)",
+        "",
+    )
+    .expect("parses");
+    assert_eq!(m.eta_densities.len(), 1);
+    let th = &m.default_params.theta;
+    let at = |z: f64| {
+        let p = (m.pk_param_fn)(th, &[z, 0.0], &std::collections::HashMap::new(), 0.0);
+        format!("{p:?}")
+    };
+    // z = ln 2: ETA_CL = 2, inside (0.5, 3]: CL = TVCL·2^1.5. z = ln 4: ETA_CL = 4: CL = TVCL.
+    assert_ne!(at(2f64.ln()), at(4f64.ln()));
+    assert_ne!(at(2f64.ln()), at(1.5f64.ln()), "the power reads the effect");
 }

@@ -2002,6 +2002,7 @@ fn analytical_ad_unsupported_flags_each_class() {
         param_type: crate::types::EtaParamType::Additive,
         linked_theta: None,
         individual_param_name: "CL".into(),
+        distribution: None,
     }];
     assert!(analytical_ad_unsupported(&model).is_some());
     model.eta_param_info.clear();
@@ -2912,7 +2913,7 @@ fn the_nested_walks_decline_an_unprepared_subject() {
         let p = &m.default_params;
         (
             exact_inner_hessian(m, s, p, &stacked).is_some(),
-            exact_obs_grads(m, s, &p.theta, &stacked).is_some(),
+            exact_obs_grads(m, s, &p.theta, &[], &stacked).is_some(),
         )
     };
     let (transit, mut pop) = fx::prepared(&fx::transit(), 1);
@@ -5789,6 +5790,8 @@ fn iov_multistart_reaches_the_deep_kappa_mode_of_a_reset_subject() {
     assert!(on.nll + 1.0 < off.nll, "{} vs {}", on.nll, off.nll);
     assert!(on.converged, "the deep mode's descent converged");
     assert!(!on.used_fallback);
+    // The flag the ODE + IOV outer cache seeds this subject's κ on (#3386), and its negative.
+    assert!(on.iov_scan_moved && !off.iov_scan_moved);
 }
 
 /// A family-2 subject: the same mode with no reset. κ₂ is sharp at the incumbent, so the
@@ -5826,6 +5829,7 @@ fn iov_multistart_runs_on_cold_solves_only() {
     );
     assert_eq!(started(), before, "a warm solve starts no multi-start");
     assert!(r.kappas[1][0] > 0.0, "and stays put: {:?}", r.kappas);
+    assert!(!r.iov_scan_moved, "nor reports a scan that moved it (#3386)");
     cold_iov_solve(&model, &subject, 1, 1e-6, None);
     assert_eq!(started(), before + 1, "a cold one does");
 }
@@ -5969,6 +5973,8 @@ fn iov_multistart_leaves_a_unimodal_subject_bit_identical() {
             let on = cold_iov_solve(&model, &subject, 3, tol, None);
             assert_eq!(bits(&off), bits(&on), "subject {id}, tol {tol}");
             assert_eq!(off.converged, on.converged);
+            // Unmoved, so the ODE + IOV outer cache hands this subject η̂ alone (#3386).
+            assert!(!on.iov_scan_moved, "subject {id}, tol {tol}");
         }
     }
 }
@@ -6456,8 +6462,15 @@ fn an_iov_dose_only_subject_is_not_counted_as_finite_differences() {
 /// rounding gap would be read as a step's gain.
 #[test]
 fn iov_fused_value_is_the_native_objective_bit_for_bit() {
-    let prep = crate::prepare_run("examples/warfarin_iov.ferx", Some("data/warfarin_iov.csv"))
-        .expect("prepare");
+    // The Gaussian model, and one with a BSV and a κ density (#1716): the fused value carries
+    // both corrections, as the native objective does.
+    for mf in ["examples/warfarin_iov.ferx", "examples/warfarin_iov_eta_density.ferx"] {
+        iov_fused_value_case(mf);
+    }
+}
+
+fn iov_fused_value_case(mf: &str) {
+    let prep = crate::prepare_run(mf, Some("data/warfarin_iov.csv")).expect("prepare");
     let (m, p) = (&prep.parsed.model, &prep.init_params);
     let omega_iov = p.omega_iov.as_ref().expect("IOV model");
     let mut n_points = 0usize;
@@ -6560,6 +6573,74 @@ fn iov_ebe_search_memoises_the_fused_value() {
     }
 }
 
+/// #1716: the stacked IOV inner gradient under a BSV and a κ density is the derivative of the
+/// native IOV objective, against a central difference of it at three stacked points.
+/// Dies under: a density group's `½∇c` left out of either block (BSV or every κ occasion).
+#[test]
+fn iov_inner_gradient_under_densities_matches_fd() {
+    let prep =
+        crate::prepare_run("examples/warfarin_iov_eta_density.ferx", Some("data/warfarin_iov.csv"))
+            .expect("prepare");
+    let (m, p) = (&prep.parsed.model, &prep.init_params);
+    assert!(!m.eta_densities.is_empty() && !m.kappa_densities.is_empty());
+    let omega_iov = p.omega_iov.as_ref().expect("IOV model");
+    let mut worst = 0.0_f64;
+    for s in prep.population.subjects.iter().take(3) {
+        let layout = crate::stats::stacked_layout::StackedLayout::sens_of(m, s).unwrap();
+        let mult = m.ruv_obs_mult(s, &p.theta);
+        let nll = |b: &[f64]| {
+            let kappas: Vec<Vec<f64>> =
+                b[m.n_eta..].chunks(m.n_kappa).map(<[f64]>::to_vec).collect();
+            individual_nll_iov_frozen_in(
+                m,
+                s,
+                &layout,
+                &p.theta,
+                &b[..m.n_eta],
+                &kappas,
+                &p.omega,
+                Some(omega_iov),
+                &p.sigma.values,
+                m.residual_cov_at(p),
+                &mut crate::pk::EventPkParams::default(),
+                None,
+                None,
+            )
+        };
+        for scale in [0.3, -0.5] {
+            let b: Vec<f64> =
+                (0..layout.n_stacked()).map(|c| scale * (1.0 + 0.1 * c as f64)).collect();
+            let g = analytic_eta_nll_gradient_iov_frozen(
+                m,
+                s,
+                &layout,
+                &p.theta,
+                &b,
+                &p.omega,
+                omega_iov,
+                &p.sigma.values,
+                mult.as_deref(),
+                None,
+                &mut Vec::new(),
+            )
+            .expect("in scope");
+            for (c, gc) in g.iter().enumerate() {
+                let h = 1e-6;
+                let (mut up, mut dn) = (b.clone(), b.clone());
+                up[c] += h;
+                dn[c] -= h;
+                let fd = (nll(&up) - nll(&dn)) / (2.0 * h);
+                let rel = (gc - fd).abs() / (1.0 + fd.abs());
+                assert!(rel.is_finite(), "subject {} coord {c}: {gc} vs {fd}", s.id);
+                worst = worst.max(rel); // nan-ok: rel asserted finite above
+            }
+        }
+    }
+    eprintln!("IOV inner gradient under densities vs FD: worst {worst:.2e}");
+    // Measured 3.0e-8 (the central difference's truncation at h = 1e-6); 30× headroom.
+    assert!(worst < 1e-6, "worst {worst:.2e}");
+}
+
 /// #3233: doses at occasions 1 and 2, no observations. `subject.occasions` (observation
 /// occasions) is empty, but every κ̂ consumer sizes by the occasion groups (2).
 pub(crate) fn make_dose_only_iov_subject() -> Subject {
@@ -6598,4 +6679,45 @@ fn dose_only_iov_subject_returns_one_kappa_per_occasion_group() {
     assert_eq!(mode.len(), stacked_width(model.n_eta, model.n_kappa, 2));
     // The Hessian seed stays off the IOV subject (#3233, `inner_seed_declined`).
     assert!(inner_seed_declined(&model, &subject));
+}
+
+/// #3386 review: a scan that moves only the η block is not a κ mode. The anchor's subject 1
+/// second-occasion records, given twice as two occasions, with KA's variability moved from
+/// κ to η and a small κ on CL instead: η_KA is now the bimodal coordinate (the descent from
+/// 0 stops near +0.12, the scan finds ≈ −2.02) and κ_CL is unimodal. The scan's swap must
+/// not flag the subject, or the outer cache would hold its κ seed for the whole fit.
+/// Straddle: the swap itself happens (η_KA and the objective move), so `iov_scan_moved =
+/// axis_moved` (the first version of #3386) reddens this.
+#[test]
+fn iov_scan_that_moves_only_eta_is_not_a_kappa_move() {
+    let src = include_str!("../../nonmem_anchor/iov_kappa_two_mode.ferx");
+    for anchor in
+        ["  kappa KAPPA_KA ~ 1.0\n", "CL = TVCL * exp(ETA_CL)", "KA = TVKA * exp(KAPPA_KA)"]
+    {
+        assert_eq!(src.matches(anchor).count(), 1, "anchor {anchor:?} moved");
+    }
+    let src = src
+        .replace("  kappa KAPPA_KA ~ 1.0\n", "  omega ETA_KA ~ 1.0\n  kappa KAPPA_CL ~ 0.01\n")
+        .replace("CL = TVCL * exp(ETA_CL)", "CL = TVCL * exp(ETA_CL + KAPPA_CL)")
+        .replace("KA = TVKA * exp(KAPPA_KA)", "KA = TVKA * exp(ETA_KA)");
+    let model = crate::parser::model_parser::parse_model_string(&src).expect("model");
+    let csv = "ID,TIME,DV,EVID,AMT,CMT,OCC\n\
+        1,72.0,.,4,100.0,1,1\n1,80.0,3.6222,0,.,2,1\n1,84.0,3.6090,0,.,2,1\n1,96.0,2.1591,0,.,2,1\n\
+        1,144.0,.,4,100.0,1,2\n1,152.0,3.6222,0,.,2,2\n1,156.0,3.6090,0,.,2,2\n1,168.0,2.1591,0,.,2,2\n";
+    let path =
+        std::env::temp_dir().join(format!("ferx_3386_eta_bimodal_{}.csv", std::process::id()));
+    std::fs::write(&path, csv).expect("write data");
+    let pop = crate::io::datareader::read_nonmem_csv(&path, None, Some("OCC")).expect("data");
+    let _ = std::fs::remove_file(&path);
+    let subject = &pop.subjects[0];
+    let off = cold_iov_solve(&model, subject, 0, 1e-6, None);
+    let on = cold_iov_solve(&model, subject, 1, 1e-6, None);
+    // Measured: η_KA +0.116 -> -2.022, nll -9.653 -> -11.894, κ_CL -0.0152 -> -0.0002 (0.15
+    // prior SDs per occasion).
+    assert!(off.eta[2] > 0.0 && on.eta[2] < -1.5, "η_KA {} -> {}", off.eta[2], on.eta[2]);
+    assert!(on.nll + 1.0 < off.nll, "the scan swapped: {} vs {}", on.nll, off.nll);
+    for (a, b) in off.kappas.iter().zip(&on.kappas) {
+        assert!((a[0] - b[0]).abs() < 0.05, "κ_CL barely moves: {a} -> {b}");
+    }
+    assert!(!on.iov_scan_moved, "an η-only move is not a κ move (#3386)");
 }

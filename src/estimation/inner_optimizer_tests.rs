@@ -1237,6 +1237,7 @@ fn test_ebe_result_converged_flag() {
         hard_reject: false,
         screen_moved: false,
         twin_moved: false,
+        iov_scan_moved: false,
     };
     assert!(r.converged);
     assert!(!r.used_fallback);
@@ -1717,6 +1718,7 @@ fn test_inner_loop_stats_min_obs_filter() {
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            iov_scan_moved: false,
         },
         EbeResult {
             eta: nalgebra::DVector::zeros(1),
@@ -1732,6 +1734,7 @@ fn test_inner_loop_stats_min_obs_filter() {
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            iov_scan_moved: false,
         },
     ];
     // Simulate filter: first subject has 1 obs (below min_obs=2), second has 3 obs.
@@ -1768,6 +1771,7 @@ fn test_inner_loop_stats_counts_hard_reject_regardless_of_obs() {
         hard_reject,
         screen_moved: false,
         twin_moved: false,
+        iov_scan_moved: false,
     };
     // One hard-rejected subject with a single observation, one normal subject.
     let results = [make(true), make(false)];
@@ -4119,6 +4123,7 @@ fn gradient_fd_keeps_the_inner_search_and_h_off_the_exact_routes() {
         &model,
         subj,
         &params.theta,
+        &[],
         ebe.eta.as_slice(),
     )
     .expect("the adjoint serves warfarin");
@@ -6522,6 +6527,7 @@ fn an_unusable_predicted_start_or_end_takes_the_mode() {
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            iov_scan_moved: false,
         };
         // Unconverged and rescued by Nelder–Mead is not an outright failure (on an ODE model
         // that is the gradient-noise floor at a genuine mode); only the objective decides.
@@ -7023,6 +7029,9 @@ fn fused_value_is_the_native_objective_value() {
     // (model, data, bound): closed form and a nonlinear (Michaelis-Menten) ODE.
     let cases = [
         ("examples/warfarin.ferx", "data/warfarin.csv", 1e-12),
+        // Non-Gaussian random effects (#1716): the fused value carries the density's
+        // correction, as the native objective does.
+        ("examples/warfarin_eta_density.ferx", "data/warfarin.csv", 1e-12),
         ("examples/two_cpt_iv_ode.ferx", "data/two_cpt_iv.csv", 1e-12),
         ("examples/mm_oral.ferx", "data/mm_oral.csv", 1e-6),
         ("examples/mm_iv.ferx", "data/mm_iv.csv", 1e-6),
@@ -7284,6 +7293,7 @@ mod guard_stop {
             hard_reject,
             screen_moved: false,
             twin_moved: false,
+            iov_scan_moved: false,
             ipreds: None,
         }
     }

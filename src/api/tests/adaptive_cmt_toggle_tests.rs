@@ -586,10 +586,10 @@ fn adaptive_dead_lagged_dose_does_not_turn_its_compartment_on() {
 /// from off and a turn-on from a delivered infusion. The on row is added beside the dead
 /// infusion, not instead of it, so the two runs share every break.
 ///
-/// The infusion ends at 1.5, before the reset. One still running at 2 would make the reader
-/// shift the reset past its end (`RESET_SEGMENT_GAP`), and with it every later row: the
-/// decision at 6 would then sit before the off row's new time and read an off `urine` whatever
-/// the gate does. The premise is asserted.
+/// The infusion ends at 1.5, before the reset. Before #1609 and #3470 one still running at 2
+/// made the reader shift the reset past its end, and with it every later row: the decision
+/// at 6 would then sit before the off row's new time and read an off `urine` whatever the
+/// gate does. The premise is asserted.
 ///
 /// The live side is asserted too: recorded after the off row, the same infusion turns `urine`
 /// on at its arrival (7.5), not at its record (3.5), and its 10 lands there. `urine` is a sink,

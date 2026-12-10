@@ -6,6 +6,11 @@ pub mod convergence {
         effective_sample_size, ess_bulk, ess_tail, quantile_sorted, split_rhat,
     };
 }
+pub mod eta_density {
+    #[allow(unused_imports)]
+    pub(crate) use ferx_model::stats::eta_density::*;
+    pub use ferx_model::stats::eta_density::{DensityKind, EtaDensity};
+}
 pub mod km {
     #[allow(unused_imports)]
     pub(crate) use ferx_model::stats::km::*;

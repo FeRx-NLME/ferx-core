@@ -26,7 +26,7 @@ use nalgebra::DMatrix;
 use rand::RngExt;
 
 use crate::stats::likelihood::SUBJECT_SENTINEL_NLL;
-use crate::types::{CompiledModel, NestedLevels, Population, Subject};
+use crate::types::{CompiledModel, ModelParameters, NestedLevels, Population, Subject};
 
 /// A record's level labels, outermost first, as the bits of each level column's value
 /// in `cov`; `None` when any of them is missing (absent, or `NaN`).
@@ -201,6 +201,56 @@ impl KappaDraw {
             .iter()
             .map(|g| g.clone().unwrap_or_else(|| draw_one(&factor.0, *n_kappa, normal, rng)))
             .collect()
+    }
+
+    /// Simulate κ under the model's density groups. In a nested model each group's
+    /// draw is made in its compact level block before cells share it through expansion.
+    pub fn draw_effects<R: rand::Rng>(
+        &self, model: &CompiledModel, params: &ModelParameters, factor: &KappaFactor<'_>,
+        normal: rand_distr::Normal<f64>, rng: &mut R, given: Option<&[Option<Vec<f64>>]>,
+    ) -> Vec<Vec<f64>> {
+        use crate::stats::eta_density::redraw_latents;
+
+        let densities = &model.kappa_densities;
+        if let Self::Nested(layout) = self {
+            if !densities.is_empty() {
+                let omega = &params.omega_iov.as_ref().expect("κ draw has Ω_IOV").matrix;
+                let mut compact = layout.draw_compact(&factor.0, normal, rng);
+                let mut kappa = vec![0.0; model.n_kappa];
+                for (indices, offset) in layout.kappa_blocks() {
+                    for (i, &k) in indices.iter().enumerate() {
+                        kappa[k] = compact[offset + i];
+                    }
+                    // A density group lives wholly at one level.
+                    for group in densities.iter().filter(|d| indices.contains(&d.etas[0])) {
+                        redraw_latents(
+                            std::slice::from_ref(group),
+                            omega,
+                            &params.theta,
+                            &mut kappa,
+                            rng,
+                        );
+                    }
+                    for (i, &k) in indices.iter().enumerate() {
+                        compact[offset + i] = kappa[k];
+                    }
+                }
+                return layout.expand(&compact);
+            }
+        }
+        let mut kappas = match given {
+            Some(given) => self.draw_given(given, factor, normal, rng),
+            None => self.draw(factor, normal, rng),
+        };
+        if !densities.is_empty() {
+            let omega = &params.omega_iov.as_ref().expect("κ draw has Ω_IOV").matrix;
+            for (i, kappa) in kappas.iter_mut().enumerate() {
+                if given.is_none_or(|rows| rows[i].is_none()) {
+                    redraw_latents(densities, omega, &params.theta, kappa, rng);
+                }
+            }
+        }
+        kappas
     }
 }
 
@@ -630,6 +680,12 @@ impl NestedLayout {
     pub fn draw<R: rand::Rng>(
         &self, omega_iov_chol: &DMatrix<f64>, normal: rand_distr::Normal<f64>, rng: &mut R,
     ) -> Vec<Vec<f64>> {
+        self.expand(&self.draw_compact(omega_iov_chol, normal, rng))
+    }
+
+    fn draw_compact<R: rand::Rng>(
+        &self, omega_iov_chol: &DMatrix<f64>, normal: rand_distr::Normal<f64>, rng: &mut R,
+    ) -> Vec<f64> {
         let mut b = vec![0.0; self.n_compact];
         for l in 0..self.level_width.len() {
             let ks = self.level_kappas(l);
@@ -642,7 +698,7 @@ impl NestedLayout {
                 b[off..off + w].copy_from_slice(kappa.as_slice());
             }
         }
-        self.expand(&b)
+        b
     }
 
     /// The κ blocks of the compact vector, as `(model κ indices, first compact index)`:

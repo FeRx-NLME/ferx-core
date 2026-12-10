@@ -260,10 +260,13 @@ const MATCH_POOL_STREAM: u64 = u64::MAX;
 /// pool order), assigns them with [`match_draws_to_fitted`], and returns the pool
 /// draw each subject was assigned, in subject order. The one draw-and-assign step
 /// shared by the matched `simulate_with_options` and the matched NPDE reference
-/// (#3388), each replicate on its [`pool_rng`] stream.
+/// (#3388), each replicate on its [`pool_rng`] stream. `redraw` turns each Gaussian
+/// draw into the model's random effects before matching: a `density` group draws its
+/// own latent there (#1716, `crate::stats::eta_density::redraw_latents`), from the same
+/// stream, so both callers keep drawing the same η.
 pub(crate) fn draw_matched_etas<R: rand::Rng>(
     rng: &mut R, eta_factor: &DMatrix<f64>, fitted: &[DVector<f64>], omega_inv: &DMatrix<f64>,
-    method: MatchMethod,
+    method: MatchMethod, mut redraw: impl FnMut(&mut [f64], &mut R),
 ) -> Vec<DVector<f64>> {
     use rand_distr::Distribution;
     // `Normal(0, 1)`, not `StandardNormal`: the draw `simulate_with_options` always made.
@@ -271,7 +274,9 @@ pub(crate) fn draw_matched_etas<R: rand::Rng>(
     let pool: Vec<DVector<f64>> = (0..fitted.len())
         .map(|_| {
             let z: Vec<f64> = (0..eta_factor.ncols()).map(|_| normal.sample(rng)).collect();
-            eta_factor * DVector::from_column_slice(&z)
+            let mut eta = eta_factor * DVector::from_column_slice(&z);
+            redraw(eta.as_mut_slice(), rng);
+            eta
         })
         .collect();
     let assign = match_draws_to_fitted(&pool, fitted, omega_inv, method);
