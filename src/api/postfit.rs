@@ -3959,6 +3959,23 @@ pub(crate) fn solver_reporting_options(model: &CompiledModel) -> FitOptions {
     }
 }
 
+/// The `FitOptions` view [`ode_solver_diagnostics_warning`] reads in `fit()`: each of the
+/// fields it reads is the caller's value where the caller set one, and otherwise the model
+/// file's pin ([`solver_reporting_options`]), the same rule the integrator applies through
+/// `FitOptions::ode_solver_override` (#1212). Reading the caller's options straight through
+/// would name `ode_method = auto` for a model that pins `rk45` and is fitted with default
+/// options (#3273).
+pub(crate) fn fit_reporting_options(model: &CompiledModel, options: &FitOptions) -> FitOptions {
+    let set = options.ode_solver_override();
+    let pinned = solver_reporting_options(model);
+    FitOptions {
+        ode_method: set.method.unwrap_or(pinned.ode_method),
+        ode_stiff_abort_after: set.stiff_abort_after.unwrap_or(pinned.ode_stiff_abort_after),
+        ode_reltol: set.reltol.unwrap_or(pinned.ode_reltol),
+        ..options.clone()
+    }
+}
+
 /// Every diagnostic a non-`fit()` entry point can report (#1280 / #1304).
 ///
 /// **One implementation, five callers.** `predict_diag`, `predict_survival_diag` (#2164),

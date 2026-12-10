@@ -208,8 +208,8 @@ pub(crate) use fit::{
 pub(crate) use fit::{fitted_population, stage_optimizer_request};
 #[cfg(test)]
 pub(crate) use postfit::{
-    diagnostic_details, high_correlation_pairs, packed_guard_side, should_run_sir_fallback,
-    solver_reporting_options, theta_boundary_side, DiagStats,
+    diagnostic_details, fit_reporting_options, high_correlation_pairs, packed_guard_side,
+    should_run_sir_fallback, solver_reporting_options, theta_boundary_side, DiagStats,
 };
 #[cfg(all(test, feature = "survival"))]
 pub(crate) use predict::grid_median_from_cumhaz;

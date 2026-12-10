@@ -912,6 +912,52 @@ fn the_reported_ode_method_is_the_models_own_not_the_fitoptions_default() {
     assert_eq!(solver_reporting_options(&m).ode_reltol, 1e-10);
 }
 
+/// #3273: `fit()`'s view takes each field the warning reads from the caller where the caller
+/// set it, and otherwise from the model file's pin — the rule `ode_solver_override` gives the
+/// integrator. Regressions this catches: passing the caller's options straight through (names
+/// `ode_method = auto` for a model pinned at `rk45`), and preferring the pin over a caller's
+/// own value, each per field.
+#[test]
+fn the_fit_view_names_the_models_pins_unless_the_caller_set_its_own() {
+    let mut m = ode_model(1e5, 20);
+    {
+        let s = &mut m.ode_spec.as_mut().unwrap().solver_opts;
+        s.reltol = 1e-10;
+        s.stiff_abort_after = Some(9);
+    }
+    let d = FitOptions::default();
+    assert_ne!(d.ode_method, crate::ode::OdeMethod::Rk45, "vacuous: the pin equals the default");
+    assert_ne!(d.ode_reltol, 1e-10, "vacuous: the pin equals the default");
+    assert_ne!(d.ode_stiff_abort_after, Some(9), "vacuous: the pin equals the default");
+
+    let v = fit_reporting_options(&m, &d);
+    assert_eq!(
+        (v.ode_method, v.ode_reltol, v.ode_stiff_abort_after),
+        (crate::ode::OdeMethod::Rk45, 1e-10, Some(9))
+    );
+    let stats = crate::ode::OdeSolverStats {
+        attempted_steps: 400,
+        accepted_steps: 380,
+        min_step_clamped_steps: 7,
+        ..Default::default()
+    };
+    let (w, _) = ode_solver_diagnostics_warning(&stats, &v, SolverStatsPhase::PostfitPredictions)
+        .expect("a solver warning");
+    assert!(w.contains("(ode_method = rk45)") && !w.contains("(ode_method = auto)"), "{w}");
+
+    let caller = FitOptions {
+        ode_method: crate::ode::OdeMethod::Rodas4,
+        ode_reltol: 1e-6,
+        ode_stiff_abort_after: Some(3),
+        ..FitOptions::default()
+    };
+    let v = fit_reporting_options(&m, &caller);
+    assert_eq!(
+        (v.ode_method, v.ode_reltol, v.ode_stiff_abort_after),
+        (crate::ode::OdeMethod::Rodas4, 1e-6, Some(3))
+    );
+}
+
 /// `solver_reporting_options` carries exactly the `FitOptions` fields
 /// `ode_solver_diagnostics_warning` reads — asserted against the source, not assumed.
 ///
