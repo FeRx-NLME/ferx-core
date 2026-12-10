@@ -4700,6 +4700,55 @@ fn the_screen_moved_warning_names_the_subjects_and_the_switch() {
     );
 }
 
+/// #3205: the unchecked-stall warning, one assertion per sentence a reader acts on (what was
+/// accepted and why it is suspect, what depends on it, the two causes, and when the escape that
+/// would have checked it runs), plus its count, its cap, its silence and its category.
+#[test]
+fn the_unchecked_stall_warning_names_the_subjects_and_when_the_escape_runs() {
+    let ids = |n: usize| -> Vec<String> { (1..=n).map(|i| format!("S{i}")).collect() };
+    assert!(ebe_not_stationary_warning(&[]).is_none());
+
+    let one = ebe_not_stationary_warning(&ids(1)).unwrap();
+    assert!(one.starts_with("W_EBE_NOT_STATIONARY: "), "{one}");
+    assert!(
+        one.contains("estimates of 1 subject (S1) were accepted where the inner search stalled"),
+        "{one}"
+    );
+    assert!(
+        one.contains(
+            "at a gradient norm of 1 or more, and the point was not checked for a minimum"
+        ),
+        "{one}"
+    );
+    assert!(one.contains("objective contributions and the diagnostics built on them"), "{one}");
+    assert!(one.contains("(a clipped prediction) the stall is a kink"), "{one}");
+    assert!(
+        one.contains("under `gradient = fd` on a smooth one it can be the gradient's"),
+        "{one}"
+    );
+    assert!(one.contains("only on an analytic inner gradient, where the model supports"), "{one}");
+    assert!(one.contains("no detected kink only with `inner_kick = true`"), "{one}");
+    assert!(one.ends_with("and at most 25 times per solve."), "{one}");
+    let entry = crate::types::classify_warning(&one);
+    assert_eq!(entry.category, crate::types::WarningCode::EbeNotStationary);
+    assert_eq!(entry.severity, crate::types::WarningSeverity::Warning);
+
+    let two = ebe_not_stationary_warning(&ids(2)).unwrap();
+    assert!(two.contains("of 2 subjects (S1, S2) were"), "{two}");
+
+    // At the cap every ID is listed; one past it, the last is counted instead.
+    let cap = WARNING_ID_LIST_CAP;
+    let at = ebe_not_stationary_warning(&ids(cap)).unwrap();
+    assert!(at.contains(&format!("S{cap})")) && !at.contains(" more)"), "{at}");
+    let past = ebe_not_stationary_warning(&ids(cap + 2)).unwrap();
+    assert!(
+        past.contains(&format!("{} subjects (S1, ", cap + 2))
+            && past.contains(&format!("S{cap} and 2 more)"))
+            && !past.contains(&format!("S{}", cap + 1)),
+        "{past}"
+    );
+}
+
 #[test]
 fn plateau_but_inconsistent_cold_restart_is_not_converged() {
     // SS-oral warm-start artifact: the OFV trace could look flat, yet the cold
