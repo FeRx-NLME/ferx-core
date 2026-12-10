@@ -365,6 +365,97 @@ fn a_remapped_id_column_is_honoured() {
     assert_eq!(strata.groups["1002"], vec![1]);
 }
 
+// ── #3532: header names through `column_match` ──────────────────────────────
+
+/// Labels of subjects 1 and 2, sorted, read through `strata_from_csv`.
+fn strata_labels(body: &str, map: &[(String, String)], on: &str) -> Result<Vec<String>, String> {
+    let csv = write_csv(body);
+    let strata = strata_from_csv(csv.path().to_str().unwrap(), map, &population(&["1", "2"]), on)?;
+    let mut labels: Vec<String> = strata.groups.keys().cloned().collect();
+    labels.sort();
+    Ok(labels)
+}
+
+#[test]
+fn stratify_on_reads_the_header_spelt_as_written_not_the_first_case_twin() {
+    // Regression (#3532). `GRP` holds A/B, `grp` holds X/Y. The old
+    // `position(eq_ignore_ascii_case)` read the first twin, `GRP`, → A/B.
+    // Mutation-checked: restoring it reddens this test.
+    let labels = strata_labels("ID,GRP,grp\n1,A,X\n2,B,Y\n", &[], "grp").unwrap();
+    assert_eq!(labels, ["X", "Y"]);
+}
+
+#[test]
+fn stratify_on_in_the_other_header_order_still_reads_its_own_column() {
+    // Negative: agrees under the old code too (first twin is `grp` here).
+    let labels = strata_labels("ID,grp,GRP\n1,X,A\n2,Y,B\n", &[], "grp").unwrap();
+    assert_eq!(labels, ["X", "Y"]);
+}
+
+#[test]
+fn stratify_on_matching_several_twins_none_as_written_is_refused() {
+    let err = strata_labels("ID,Grp,gRP\n1,A,X\n2,B,Y\n", &[], "GRP").unwrap_err();
+    assert!(err.starts_with("E_BOOTSTRAP_AMBIGUOUS_COLUMN: "), "{err}");
+    assert!(err.contains("`Grp`") && err.contains("`gRP`"), "{err}");
+}
+
+#[test]
+fn stratify_on_a_mixed_case_spelling_of_a_lone_header_is_not_found() {
+    // The narrowing (#3511 D1): `Grp` is neither `GRP` as written nor its
+    // all-upper or all-lower spelling. The old fold read `GRP`.
+    let err = strata_labels("ID,GRP\n1,A\n2,B\n", &[], "Grp").unwrap_err();
+    assert!(err.contains("column `Grp` is not in"), "{err}");
+}
+
+#[test]
+fn id_case_twins_are_refused() {
+    for body in ["ID,id,GRP\n1,1,A\n2,2,B\n", "id,ID,GRP\n1,1,A\n2,2,B\n"] {
+        let err = strata_labels(body, &[], "GRP").unwrap_err();
+        assert!(err.starts_with("E_DATA_AMBIGUOUS_RECORD_COLUMN: "), "{err}");
+        assert!(err.contains("`ID`") && err.contains("`id`"), "{err}");
+    }
+}
+
+#[test]
+fn a_mapped_id_matching_several_twins_none_as_written_is_refused() {
+    let map = vec![("ID".to_string(), "SUBJ".to_string())];
+    let err = strata_labels("Subj,sUBJ,GRP\n1,1,A\n2,2,B\n", &map, "GRP").unwrap_err();
+    assert!(err.starts_with("E_BOOTSTRAP_AMBIGUOUS_COLUMN: "), "{err}");
+    assert!(err.contains("`[data]` ID column `SUBJ`"), "{err}");
+    assert!(err.contains("`Subj`") && err.contains("`sUBJ`"), "{err}");
+}
+
+#[test]
+fn a_mapped_id_in_mixed_case_over_a_lone_header_is_not_found() {
+    // The narrowing (#3511 D1): `Subj` does not read a lone `SUBJ`.
+    let map = vec![("ID".to_string(), "Subj".to_string())];
+    let err = strata_labels("SUBJ,GRP\n1,A\n2,B\n", &map, "GRP").unwrap_err();
+    assert!(err.contains("ID column `Subj` is not in the dataset headers `SUBJ`"), "{err}");
+}
+
+#[test]
+fn an_absent_mapped_id_does_not_fall_back_to_an_id_header() {
+    // The reader refuses an absent mapped header; the old fallback read `ID`.
+    let map = vec![("ID".to_string(), "SUBJ".to_string())];
+    let err = strata_labels("ID,GRP\n1,A\n2,B\n", &map, "GRP").unwrap_err();
+    assert!(err.contains("ID column `SUBJ` is not in"), "{err}");
+}
+
+#[test]
+fn a_mapped_id_reads_the_twin_spelt_as_written() {
+    // `SUBJ` holds ids 7/8 that are not subjects; `subj` holds 1/2. The old
+    // `position(eq_ignore_ascii_case)` read `SUBJ` → "subject `1` has no row".
+    let map = vec![("ID".to_string(), "subj".to_string())];
+    let labels = strata_labels("SUBJ,subj,GRP\n7,1,A\n8,2,B\n", &map, "GRP").unwrap();
+    assert_eq!(labels, ["A", "B"]);
+}
+
+#[test]
+fn padded_headers_are_trimmed_before_matching() {
+    let labels = strata_labels(" ID , GRP \n1,A\n2,B\n", &[], "GRP").unwrap();
+    assert_eq!(labels, ["A", "B"]);
+}
+
 #[test]
 fn a_subject_absent_from_the_dataset_is_reported() {
     let csv = write_csv("ID,DV,STUD\n1,5,1001\n");

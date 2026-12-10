@@ -316,6 +316,11 @@ fn derived_unknown_name(
         // that column (`AMT = amt`), not this rename's old header (#3454 review). The
         // reader matches a rename's header case-insensitively and keeps the column under
         // its new name only, so declaring the old header finds nothing.
+        //
+        // The case fold has at most one hit, and only picks hint text (#3511 row 5): the
+        // `[data]` parser refuses two sources that differ only in case ("targets X and Y
+        // both map to column …" in `parse_data_block`), pinned by
+        // `test_parse_data_block_duplicate_target_is_error`.
         (
             format!(
                 "{head}, which `[data]` renames to `{new}`: the column is read as `{new}` \
@@ -8489,9 +8494,11 @@ pub(crate) fn parse_error_to_diagnostic(err: &str) -> Diagnostic {
     // no `at` once levels are declared. The parser writes the code as the message's
     // prefix; the diagnostic carries it as its code and keeps the rest as the message.
     // #1065: the declaration and route halves of a `profile`d θ level block, same shape.
+    // #3533: two θ / η / σ names that differ only in case, same shape.
     const MIXED: &str = "E_LEVEL_MIXED_WITH_IOV_COLUMN: ";
     for prefix in [
         MIXED,
+        "E_PARAMETERS_CASE_TWINS: ",
         crate::parser::model_parser::PROFILE_SCOPE,
         crate::parser::model_parser::PROFILE_NOT_LINEAR,
     ] {

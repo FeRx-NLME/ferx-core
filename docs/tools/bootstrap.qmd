@@ -149,6 +149,14 @@ take exactly one value per subject**; if it does not, the run stops and names th
 offending subject, because an individual that belongs to two strata cannot be resampled
 from either.
 
+`COL` names a header as the model file names a data column: the header spelt as written,
+otherwise the single header that `COL` is the all-upper- or all-lower-case spelling of.
+So `--stratify-on STUDY` reads a lone `Study` header, but `--stratify-on Study` does not
+read a lone `STUDY`. Two headers that `COL` matches, neither spelt as written (`Study`
+and `sTUDY` for `STUDY`), stop the run with `E_BOOTSTRAP_AMBIGUOUS_COLUMN`. The subject
+id column follows the same rule when `[data]` maps it (`ID = Subj`); an unmapped `ID`
+header may have any casing, but two of them (`ID` and `id`) stop the run.
+
 By default each stratum contributes as many subjects as it has. `--sample-size` changes
 that in one of two ways:
 
