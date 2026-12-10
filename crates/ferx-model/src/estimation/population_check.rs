@@ -363,10 +363,11 @@ impl ScoringSettings {
             g => g,
         };
         // A model file's own `ode_abstol` wins over options left at the default, so the
-        // options alone do not name the tolerance that ran (#2960).
-        let ode_abstol = model.integrator_spec().map_or(options.ode_abstol, |s| {
-            options.ode_solver_override().apply_to(s.solver_opts).abstol
-        });
+        // options alone do not name the tolerance that ran (#2960). Read on the run's own
+        // thread, where its override is armed.
+        let ode_abstol = model
+            .integrator_spec()
+            .map_or(options.ode_abstol, |s| s.effective_solver_opts().abstol);
         Self { gradient_method, ode_abstol, ..Self::from_options(options) }
     }
 

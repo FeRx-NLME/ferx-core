@@ -126,6 +126,7 @@ fn predictions_from_the_fit_match_its_table() {
         let pred = predicted(p);
         assert_eq!(pred.len(), table.len());
         let rel = pred.iter().zip(&table).map(|(a, b)| (a / b - 1.0).abs());
+        // nan-ok: every value is asserted finite on its way into the fold
         rel.inspect(|r| assert!(r.is_finite())).fold(0.0, f64::max)
     };
     let unsynced = worst(&p);

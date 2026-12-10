@@ -18,11 +18,10 @@ const KEY: &str = "ode_abstol";
 /// assembled in code only a value away from the default can be told apart from "not set".
 fn abstol_is_set(model: &CompiledModel, options: &FitOptions) -> bool {
     let default = FitOptions::default().ode_abstol;
+    let baked = model.integrator_spec().map(|s| s.solver_opts);
     options.ode_abstol != default
         || options.user_set_keys.iter().any(|k| k == KEY)
-        || model
-            .integrator_spec()
-            .is_some_and(|s| s.solver_opts.abstol_pinned || s.solver_opts.abstol != default)
+        || baked.is_some_and(|o| o.abstol_pinned || o.abstol != default)
 }
 
 /// The smallest of the data's natural scales: each continuous endpoint's `max|DV|`, and the
