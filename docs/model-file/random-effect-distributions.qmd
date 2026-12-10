@@ -219,6 +219,10 @@ part's weight is 1 minus their sum. A nested tree uses one one-parameter family
 throughout, and each node's θ must be at least its parent's (the sufficient
 nesting condition).
 
+Each group uses the dependence structure declared in the model. R-vine models,
+which allow each pair in a larger group to have its own tail dependence, and
+automatic structure selection are outside this catalogue.
+
 ### Not supported
 
 Some Copulas.jl copulas cannot be a random-effect prior, because they have no

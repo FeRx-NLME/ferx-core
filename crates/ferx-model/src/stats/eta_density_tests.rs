@@ -1093,7 +1093,8 @@ fn copula_draws_follow_their_margins() {
 /// its definition, `−2[ln p_γ(z₁) + ln p_N(z₂) + ln c(u₁, u₂)] − (zᵀΩ⁻¹z + ln|Ω| + 2 ln 2π)`
 /// with `uₖ = Fₖ(m(zₖ))`, assembled here from the margins' own kernels and Copulas.jl-pinned
 /// `log_density`. With the family's θ at its independence point it is the two univariate
-/// corrections' sum.
+/// corrections' sum. The separable and generic paths also agree on θ and Ω derivatives
+/// of the value, η gradient, and η Hessian.
 /// Dies under: the family's density not added, the Gaussian copula's term left in, or the
 /// family θ read from a margin's slot.
 #[test]
@@ -1113,24 +1114,46 @@ fn a_clayton_group_is_its_margins_and_its_copula() {
     let mut worst = 0.0f64;
     for (z, th) in [([0.1, -0.2], 1.7), ([-0.4, 0.15], 0.6), ([0.05, 0.3], 4.0)] {
         let got = correction(std::slice::from_ref(&d), &z, &oi, &[th]);
+        // Seed the copula θ and the two variances. d(1/ω)/dω = −1/ω².
+        let eta = z.map(DualT::<3, f64>::from_f64);
         let jets = |structured| {
             correction_jets_impl(
                 std::slice::from_ref(&d),
-                &z,
-                |i, j| oi[(i, j)],
-                |_| th,
+                &eta,
+                |i, j| {
+                    let v = oi[(i, j)];
+                    let mut g = [0.0; 3];
+                    if i == j {
+                        g[i + 1] = -v * v;
+                    }
+                    DualT { v, g }
+                },
+                |_| DualT { v: th, g: [1.0, 0.0, 0.0] },
                 true,
                 structured,
             )
         };
-        let (_, grad, hess) = jets(true);
-        let (_, want_grad, want_hess) = jets(false);
+        let (value, grad, hess) = jets(true);
+        let (want_value, want_grad, want_hess) = jets(false);
         let hess = hess.unwrap();
         let want_hess = want_hess.unwrap();
+        let agrees = |got: DualT<3, f64>, want: DualT<3, f64>| {
+            assert!(got.v.is_finite() && want.v.is_finite());
+            assert!((got.v - want.v).abs() <= 1e-10 * (1.0 + want.v.abs()));
+            for (lane, (got, want)) in got.g.into_iter().zip(want.g).enumerate() {
+                assert!(
+                    got.is_finite()
+                        && want.is_finite()
+                        && (got - want).abs() <= 1e-9 * (1.0 + want.abs()),
+                    "parameter derivative {lane}: {got} vs {want}"
+                );
+            }
+        };
+        agrees(value, want_value);
         for i in 0..2 {
-            assert!((grad[i] - want_grad[i]).abs() < 1e-10);
+            agrees(grad[i], want_grad[i]);
             for j in 0..2 {
-                assert!((hess[i][j] - want_hess[i][j]).abs() < 1e-9);
+                agrees(hess[i][j], want_hess[i][j]);
             }
         }
         let u1 = kinds::eta_cdf::<f64>(DensityKind::Gamma, z[0].exp(), 0.09, &[]).unwrap();
