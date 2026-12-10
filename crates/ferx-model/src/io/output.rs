@@ -21,6 +21,15 @@ fn theta_held_at_bound(result: &FitResult, i: usize) -> bool {
 /// θ `i`'s label, SE and %RSE cells in the console θ tables (`print_results` and
 /// `format_summary` both): `---` for a FIX θ, `N/A` for a profiled level held on its bound
 /// (#2112) and for a missing SE. One function, so the two tables cannot drift.
+/// `"  (median of CL)"` for a θ that is a parameter's typical value (#2669), else `""`.
+fn theta_role_suffix(result: &FitResult, name: &str) -> String {
+    result
+        .typical_values
+        .iter()
+        .find(|v| v.theta == name)
+        .map_or(String::new(), |v| format!("  ({} of {})", v.statistic.label(), v.parameter))
+}
+
 fn theta_row_cells(result: &FitResult, i: usize, name: &str) -> (String, String, String) {
     if result.theta_fixed.get(i).copied().unwrap_or(false) {
         return (fixed_label(name), "---".to_string(), "---".to_string());
@@ -163,6 +172,190 @@ fn typical_cv_yaml_line(t: Option<EtaParamType>, var_at: f64) -> Option<String> 
         .map(|(k, v)| format!("    {k}: {}", v.yaml(false)))
 }
 
+/// What a non-Gaussian ETA follows (#1716), from `FitResult::eta_param_info`: the
+/// `distribution` of the first entry for the ETA called `name` that has one, `None` for a
+/// Gaussian ETA.
+pub fn eta_distribution<'a>(
+    result: &'a FitResult, name: &str,
+) -> Option<&'a crate::types::EtaDistribution> {
+    result
+        .eta_param_info
+        .iter()
+        .filter(|i| i.eta_name == name)
+        .find_map(|i| i.distribution.as_ref())
+}
+
+/// [`eta_distribution`] with a θ-valued truncation bound at the fit's estimate (#2669),
+/// owned: what every reported effect, percentile and note reads.
+pub(crate) fn resolved_eta_distribution(
+    result: &FitResult, name: &str,
+) -> Option<crate::types::EtaDistribution> {
+    eta_distribution(result, name).map(|d| resolve_at_fit(result, d))
+}
+
+/// `d` resolved at the fit's θ ([`crate::stats::eta_density::resolve_distribution`]).
+fn resolve_at_fit(
+    result: &FitResult, d: &crate::types::EtaDistribution,
+) -> crate::types::EtaDistribution {
+    crate::stats::eta_density::resolve_distribution(d, |n| {
+        let k = result.theta_names.iter().position(|t| t == n)?;
+        result.theta.get(k).copied()
+    })
+}
+
+/// What IOV kappa `k` follows (#1716): `FitResult::kappa_distributions`, `None` for a
+/// Gaussian κ (or a result from before the field).
+pub fn kappa_distribution(result: &FitResult, k: usize) -> Option<&crate::types::EtaDistribution> {
+    result.kappa_distributions.get(k).and_then(Option::as_ref)
+}
+
+/// The fitted values of a distribution's shape θs, read from `theta` by name; `None`
+/// when a name is not in the fit.
+pub(crate) fn distribution_shapes(
+    result: &FitResult, d: &crate::types::EtaDistribution,
+) -> Option<Vec<f64>> {
+    d.shape_thetas
+        .iter()
+        .map(|n| {
+            let k = result.theta_names.iter().position(|t| t == n)?;
+            result.theta.get(k).copied()
+        })
+        .collect()
+}
+
+/// The 5th, 50th and 95th percentiles of BSV ETA `i`'s random effect at the fit's
+/// estimates (#1716), or `None` for a Gaussian ETA (whose CV%/SD the labels give) or a
+/// distribution whose parameters admit none. A density's percentiles are of the effect
+/// the model reads (`m(z)`: a Gamma clearance's multiplier, not its latent); a
+/// transform's are of `h(η)`. The shapes are read from `theta` by name.
+pub fn eta_effect_quantiles(result: &FitResult, i: usize) -> Option<[f64; 3]> {
+    eta_effect_quantiles_at(result, i, &result.theta, result.omega[(i, i)])
+}
+
+/// [`eta_effect_quantiles`] at `theta` and ETA `i`'s variance `omega_ii` instead of the
+/// fit's estimates (a parameter draw), with the fit's names and distributions.
+pub fn eta_effect_quantiles_at(
+    result: &FitResult, i: usize, theta: &[f64], omega_ii: f64,
+) -> Option<[f64; 3]> {
+    let by_name = |n: &str| {
+        let k = result.theta_names.iter().position(|t| t == n)?;
+        theta.get(k).copied()
+    };
+    let d = crate::stats::eta_density::resolve_distribution(
+        eta_distribution(result, eta_name(result, i))?,
+        by_name,
+    );
+    let shapes: Option<Vec<f64>> = d.shape_thetas.iter().map(|n| by_name(n)).collect();
+    crate::stats::eta_density::effect_quantiles(&d, omega_ii, &shapes?)
+}
+
+/// The EBEs as reported (#1721 review, #2669): `m(ẑ)`, the effect the model reads, for a
+/// `density` ETA, and the EBE itself for a Gaussian or transform one. `SubjectResult::eta`
+/// holds the latent `ẑ`, the coordinates the estimators work in (the `.fitrx` file keeps
+/// it, so a reload continues exactly); every output, and `ferx_core::api::SuppliedEtas`,
+/// is on this scale. A θ-valued truncation bound is read at the fit's estimate. One row
+/// per subject, one column per BSV ETA.
+pub fn eta_effects(result: &FitResult) -> Vec<Vec<f64>> {
+    let dists: Vec<Option<crate::types::EtaDistribution>> = (0..result.omega.nrows())
+        .map(|i| resolved_eta_distribution(result, eta_name(result, i)))
+        .collect();
+    result
+        .subjects
+        .iter()
+        .map(|s| {
+            s.eta
+                .iter()
+                .enumerate()
+                .map(|(i, &z)| match dists.get(i).and_then(Option::as_ref) {
+                    Some(d) => crate::stats::eta_density::effect_of_latent(d, z),
+                    None => z,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The note for one non-Gaussian random effect of variance or scale `omega`: its
+/// distribution, its exact mean with the CV% (a nonzero mean) or SD (a zero mean) where
+/// both moments exist in closed form, and the 5/50/95% percentiles of its effect.
+fn distribution_note_for(
+    result: &FitResult, d: &crate::types::EtaDistribution, omega: f64,
+) -> String {
+    let mut note = format!("{} {}", d.form, d.kind);
+    if !d.shape_thetas.is_empty() {
+        note.push_str(&format!("({})", d.shape_thetas.join(", ")));
+    }
+    // Where ω is not the effect's variance, say what it is (#2669 review): a user switching
+    // `logistic` → `t` keeps the number, and it changes meaning.
+    match d.kind.as_str() {
+        "t" | "cauchy" if d.form == "density" => note.push_str(", ω = scale²"),
+        "levy" if d.form == "density" => note.push_str(", ω = scale"),
+        _ => {}
+    }
+    if let Some((lo, hi)) = d.truncation {
+        let side = |b: Option<f64>, inf: &str| b.map_or(inf.to_string(), |v| format!("{v}"));
+        note.push_str(&format!(" truncated to [{}, {}]", side(lo, "-inf"), side(hi, "inf")));
+    }
+    let shapes = distribution_shapes(result, d);
+    // The mean pins the scale: `density lognormal_mean` has mean 1, where `TV·exp(η)` (and
+    // `density lognormal`) has median 1 (#1721 review, finding 5).
+    if let Some((m, v)) =
+        shapes.as_deref().and_then(|s| crate::stats::eta_density::effect_moments_of(d, omega, s))
+    {
+        if m.abs() > 1e-12 {
+            note.push_str(&format!(
+                " (mean {}, CV% = {})",
+                fmt_mean(m),
+                console_cv_pct(100.0 * v.sqrt() / m.abs())
+            ));
+        } else {
+            note.push_str(&format!(" (mean 0, SD = {:.4})", v.sqrt()));
+        }
+    }
+    if let Some([a, b, c]) =
+        shapes.as_deref().and_then(|s| crate::stats::eta_density::effect_quantiles(d, omega, s))
+    {
+        // A bisected median of a symmetric kind lands a hair below 0: print `0.0000`.
+        let z = |v: f64| if v.abs() < 5e-5 { 0.0 } else { v };
+        let (a, b, c) = (z(a), z(b), z(c));
+        note.push_str(&format!(": 5/50/95% = {a:.4} / {b:.4} / {c:.4}"));
+    }
+    note
+}
+
+/// A mean of exactly 1 prints as `1`; another (a beta's μ) to four decimals.
+fn fmt_mean(m: f64) -> String {
+    if m == 1.0 {
+        "1".to_string()
+    } else {
+        format!("{m:.4}")
+    }
+}
+
+/// The console note for BSV ETA `i` when it is non-Gaussian (#1716): its distribution,
+/// its exact mean with CV% or SD where those exist, and the percentiles of its effect,
+/// e.g. `density gamma (mean 1, CV% = 17.3): 5/50/95% = 0.7328 / 0.9900 / 1.3013`.
+/// `None` for a Gaussian ETA. [`OmegaRowsInput::from_result`] prints it in place of the
+/// CV%/SD; ferx-r passes it back through [`OmegaRowsInput`].
+pub fn eta_distribution_note(result: &FitResult, i: usize) -> Option<String> {
+    let d = resolved_eta_distribution(result, eta_name(result, i))?;
+    let mut note = distribution_note_for(result, &d, result.omega[(i, i)]);
+    if let Some(Some(ci)) = result.eta_effect_quantile_ci.get(i) {
+        let z = |v: f64| if v.abs() < 5e-5 { 0.0 } else { v };
+        let iv: Vec<String> =
+            ci.iter().map(|[a, b]| format!("[{:.4}, {:.4}]", z(*a), z(*b))).collect();
+        note.push_str(&format!("; 95% CI {}", iv.join(" / ")));
+    }
+    Some(note)
+}
+
+/// [`eta_distribution_note`] for IOV kappa `k`, at its `omega_iov` variance.
+pub fn kappa_distribution_note(result: &FitResult, k: usize) -> Option<String> {
+    let d = resolve_at_fit(result, kappa_distribution(result, k)?);
+    let w = result.omega_iov.as_ref()?.get((k, k)).copied()?;
+    Some(distribution_note_for(result, &d, w))
+}
+
 /// The type of the ETA called `name`, looked up **by name** in `eta_param_info`
 /// (statement order, one entry per use): all agree → that type; disagreement →
 /// `Custom`; none → `None`.
@@ -231,6 +424,9 @@ pub struct OmegaRowsInput<'a> {
     /// The covariance step's status: a failed or SIR-fallback step suppresses
     /// every CV%/SD (#1698).
     pub covariance_status: CovarianceStatus,
+    /// Per-ETA note for a non-Gaussian ETA (#1716): its distribution and the percentiles
+    /// of its effect, printed in place of the CV%/SD a Gaussian label gives.
+    pub eta_distribution_notes: Vec<Option<String>>,
 }
 
 impl<'a> OmegaRowsInput<'a> {
@@ -250,6 +446,7 @@ impl<'a> OmegaRowsInput<'a> {
             omega_init_as_sd: &r.omega_init_as_sd,
             eta_linked_thetas: (0..n_eta).map(|i| eta_linked_theta(r, eta_name(r, i))).collect(),
             covariance_status: r.covariance_status.clone(),
+            eta_distribution_notes: (0..n_eta).map(|i| eta_distribution_note(r, i)).collect(),
         }
     }
 }
@@ -389,7 +586,11 @@ fn format_omega_rows_held(
             )
         };
         let eta_type = input.eta_param_types.get(i).copied().flatten();
-        let mut note = variance_note(eta_type, var, false);
+        // A non-Gaussian ETA's note (its distribution, mean, CV% and percentiles) is long,
+        // so it goes on its own line under the row (#2669 review); the row keeps no CV%,
+        // since ω is on none of the Gaussian scales.
+        let dist_note = input.eta_distribution_notes.get(i).cloned().flatten();
+        let mut note = if dist_note.is_some() { None } else { variance_note(eta_type, var, false) };
         if typical_value_spread {
             let clause = input
                 .eta_linked_thetas
@@ -412,6 +613,9 @@ fn format_omega_rows_held(
             "  {:<20}{} = {:.6}{}  SE = {}{}",
             label, tag, var, note, se_str, sd_init
         );
+        if let Some(d) = dist_note.filter(|_| show_cv) {
+            let _ = writeln!(out, "  {:<20}   {d}", "");
+        }
     }
     out
 }
@@ -628,6 +832,10 @@ pub struct KappaRowsInput<'a> {
     /// Per-kappa scale (#1643). Empty means unknown (a fit saved before #1643)
     /// and prints the log-normal CV%.
     pub kappa_param_types: &'a [EtaParamType],
+    /// Per-κ note for a κ with a `density` (#1716), parallel to `kappa_names`: its
+    /// distribution and effect percentiles, printed in place of the CV%/SD. Empty (or a
+    /// `None` entry) prints the type's spread.
+    pub kappa_distribution_notes: Vec<Option<String>>,
     /// Per-kappa weight column of a sample-size-weighted kappa (#1031); `None`
     /// for an unweighted one.
     pub kappa_weights: &'a [Option<String>],
@@ -651,6 +859,9 @@ impl<'a> KappaRowsInput<'a> {
             kappa_fixed: &r.kappa_fixed,
             se_kappa: r.se_kappa.as_deref(),
             kappa_param_types: &r.kappa_param_types,
+            kappa_distribution_notes: (0..r.kappa_names.len())
+                .map(|k| kappa_distribution_note(r, k))
+                .collect(),
             kappa_weights: &r.kappa_weights,
             kappa_weight_typical: &r.kappa_weight_typical,
             kappa_levels: &r.kappa_levels,
@@ -712,8 +923,20 @@ fn format_kappa_rows_held(
         };
         let weight = kappa_weight_facts(input.kappa_weights, input.kappa_weight_typical, i, var);
         let kappa_type = input.kappa_param_types.get(i).copied();
-        let note = note_suffix(variance_note(kappa_type, var, weight.is_some()), show_cv);
+        let dist_note = input.kappa_distribution_notes.get(i).cloned().flatten();
+        let note = note_suffix(
+            if dist_note.is_some() {
+                None
+            } else {
+                variance_note(kappa_type, var, weight.is_some())
+            },
+            show_cv,
+        );
         let _ = writeln!(out, "  {:<20} = {:.6}{}  SE = {}", label, var, note, se_str);
+        // On its own line, as a BSV ETA's (#2669 review).
+        if let Some(d) = dist_note.filter(|_| show_cv) {
+            let _ = writeln!(out, "  {:<20}   {d}", "");
+        }
         // Weighted IOV (#1031): the estimate is the unweighted γ², so also print
         // the spread at the typical arm via the same `spread_note` (#1683, #1697),
         // wherever the note is shown (#1698). The YAML writes it regardless.
@@ -791,7 +1014,7 @@ fn kappa_name_in(names: &[String], k: usize) -> &str {
 }
 
 /// The name of ETA `k`, or `"ETA"` when the result carries none.
-fn eta_name(result: &FitResult, k: usize) -> &str {
+pub fn eta_name(result: &FitResult, k: usize) -> &str {
     result.eta_names.get(k).map(|s| s.as_str()).unwrap_or("ETA")
 }
 
@@ -1072,7 +1295,7 @@ fn write_prior_summary(out: &mut impl std::fmt::Write, result: &FitResult) {
 /// leaves it; a standalone `imp_eval_only` run counts too.
 fn ofv_is_imp_laplace(result: &FitResult) -> bool {
     use crate::types::EstimationMethod::{Imp, Impmap};
-    if !matches!(result.method, Imp | Impmap) {
+    if !matches!(result.method, Imp | Impmap) || result.ofv_is_importance_sampling {
         return false;
     }
     let chain = &result.method_chain;
@@ -1084,7 +1307,9 @@ fn ofv_is_imp_laplace(result: &FitResult) -> bool {
 /// mistaken for one another. `None` when the fit has no marginal, or when the marginal
 /// *is* `ofv` (a SAEM fit under `saem_ofv = imp`, whose OFV row carries its SE).
 fn is_marginal_line(result: &FitResult) -> Option<String> {
-    if result.saem_objective.as_ref().is_some_and(|o| o.kind == SaemOfv::Imp) {
+    if result.ofv_is_importance_sampling
+        || result.saem_objective.as_ref().is_some_and(|o| o.kind == SaemOfv::Imp)
+    {
         return None;
     }
     result.importance_sampling.as_ref().map(|is| {
@@ -1098,6 +1323,13 @@ fn is_marginal_line(result: &FitResult) -> Option<String> {
 /// How the OFV row of a SAEM fit names what it is (#2973), `None` when it is the
 /// FOCE/Laplace objective.
 fn saem_ofv_label(result: &FitResult) -> Option<String> {
+    if result.ofv_is_importance_sampling {
+        let is = result.importance_sampling.as_ref()?;
+        return Some(format!(
+            "OFV (IS -2LL; MC SE = {:.4}, K = {})",
+            is.mc_standard_error, is.n_samples
+        ));
+    }
     let o = result.saem_objective.as_ref()?;
     Some(match o.kind {
         SaemOfv::Saem => {
@@ -1130,6 +1362,13 @@ fn ic_unavailable_line(result: &FitResult) -> &'static str {
 fn objective_notes(result: &FitResult) -> Vec<&'static str> {
     let laplace = ofv_is_imp_laplace(result);
     let mut notes = Vec::new();
+    if result.ofv_is_importance_sampling {
+        notes.push(
+            "OFV, AIC and BIC come from the importance-sampling marginal: a `density` with a \
+             kink or an edge has no valid Laplace objective.",
+        );
+        return notes;
+    }
     if let Some(o) = &result.saem_objective {
         notes.push(match o.kind {
             SaemOfv::Saem => {
@@ -1181,7 +1420,8 @@ fn write_objective_lines(out: &mut String, result: &FitResult, indent: &str) {
         let _ = writeln!(out, "{indent}  data:  {:.4}", result.ofv_data);
         let _ = writeln!(out, "{indent}  prior: {:.4}", result.ofv_prior);
     }
-    if let Some(o) = &result.saem_objective {
+    // NaN under a kink or edge density, which has no FOCE/Laplace objective (#2669).
+    if let Some(o) = result.saem_objective.as_ref().filter(|o| o.foce_ofv.is_finite()) {
         let _ = writeln!(out, "{indent}FOCE/Laplace OFV (diagnostic):  {:.4}", o.foce_ofv);
     }
     if let Some(line) = is_marginal_line(result) {
@@ -1306,7 +1546,14 @@ pub fn print_results(result: &FitResult) {
         }
         let est = result.theta[i];
         let (label, se_str, rse_str) = theta_row_cells(result, i, name);
-        eprintln!("{:<16} {:>12.6} {:>12} {:>10}", label, est, se_str, rse_str);
+        eprintln!(
+            "{:<16} {:>12.6} {:>12} {:>10}{}",
+            label,
+            est,
+            se_str,
+            rse_str,
+            theta_role_suffix(result, name)
+        );
     }
 
     // Compact θ level block summary (#1064). Only independently estimated
@@ -1583,7 +1830,15 @@ pub fn format_summary(result: &FitResult) -> String {
         }
         let est = result.theta[i];
         let (label, se_str, rse_str) = theta_row_cells(result, i, name);
-        let _ = writeln!(out, "  {:<16} {:>12.6} {:>12} {:>8}", label, est, se_str, rse_str);
+        let _ = writeln!(
+            out,
+            "  {:<16} {:>12.6} {:>12} {:>8}{}",
+            label,
+            est,
+            se_str,
+            rse_str,
+            theta_role_suffix(result, name)
+        );
     }
     out.push_str(&format_theta_blocks_section(result, &theta_blocks, "  "));
 
@@ -2394,14 +2649,17 @@ pub fn write_conddist_csv(result: &FitResult, path: &str) -> Result<(), String> 
     wtr.write_record(["ID", "ETA", "COND_MEAN", "COND_SD", "COND_MODE"])
         .map_err(|e| e.to_string())?;
 
+    // On the effect scale, as the conditional mean and SD are (#2669).
+    let effects = eta_effects(result);
     for (i, subj) in result.subjects.iter().enumerate() {
         let mean_i = cd.cond_mean.get(i);
         let sd_i = cd.cond_sd.get(i);
         for (j, eta_name) in result.eta_names.iter().enumerate() {
             let mean = mean_i.and_then(|m| m.get(j)).copied().unwrap_or(f64::NAN);
             let sd = sd_i.and_then(|s| s.get(j)).copied().unwrap_or(f64::NAN);
-            // The conditional mode is the EBE already on the subject result.
-            let mode = subj.eta.get(j).copied().unwrap_or(f64::NAN);
+            // The conditional mode is the EBE already on the subject result: the effect at
+            // the latent mode for a `density` ETA.
+            let mode = effects.get(i).and_then(|e| e.get(j)).copied().unwrap_or(f64::NAN);
             wtr.write_record([
                 subj.id.clone(),
                 eta_name.clone(),
@@ -2860,6 +3118,10 @@ pub fn write_estimates_yaml(result: &FitResult, path: &str) -> Result<(), String
     // is byte-identical to what it was before.
     if ofv_is_imp_laplace(result) {
         writeln!(f, "  ofv_type: laplace").map_err(|e| e.to_string())?;
+    }
+    // An IMP fit of a kink or edge density (#2669): `ofv` is the IS marginal itself.
+    if result.ofv_is_importance_sampling {
+        writeln!(f, "  ofv_type: importance_sampling").map_err(|e| e.to_string())?;
     }
     // A SAEM fit's objective (#2973): what `ofv` is, its Monte-Carlo SE, and the
     // FOCE/Laplace value it replaced. Absent under `saem_ofv = focei` and for every other
@@ -3722,6 +3984,9 @@ pub mod tests {
             sir_diagnostics: None,
             importance_sampling: None,
             saem_objective: None,
+            ofv_is_importance_sampling: false,
+            typical_values: Vec::new(),
+            eta_effect_quantile_ci: Vec::new(),
             impmap_trace: None,
             bayes: None,
             vi: None,
@@ -3771,6 +4036,7 @@ pub mod tests {
             environment: crate::environment::EnvironmentInfo::default(),
             eta_param_info: Vec::new(),
             kappa_param_types: Vec::new(),
+            kappa_distributions: Vec::new(),
             data_bindings: Default::default(),
             theta_transform: Vec::new(),
             theta_lower: Vec::new(),
@@ -5111,6 +5377,9 @@ pub mod tests {
             sir_diagnostics: None,
             importance_sampling: None,
             saem_objective: None,
+            ofv_is_importance_sampling: false,
+            typical_values: Vec::new(),
+            eta_effect_quantile_ci: Vec::new(),
             impmap_trace: None,
             bayes: None,
             vi: None,
@@ -5160,6 +5429,7 @@ pub mod tests {
             environment: crate::environment::EnvironmentInfo::default(),
             eta_param_info: Vec::new(),
             kappa_param_types: Vec::new(),
+            kappa_distributions: Vec::new(),
             data_bindings: Default::default(),
             theta_transform: Vec::new(),
             theta_lower: Vec::new(),
@@ -8281,6 +8551,7 @@ pub mod tests {
                             kappa_fixed: &r.kappa_fixed,
                             se_kappa: r.se_kappa.as_deref(),
                             kappa_param_types: &r.kappa_param_types,
+                            kappa_distribution_notes: Vec::new(),
                             kappa_weights: &r.kappa_weights,
                             kappa_weight_typical: &r.kappa_weight_typical,
                             kappa_levels: &r.kappa_levels,
@@ -8389,6 +8660,7 @@ pub mod tests {
             param_type: t,
             linked_theta: None,
             individual_param_name: n.to_uppercase(),
+            distribution: None,
         };
         r.eta_param_info =
             vec![info("eta_V", EtaParamType::Additive), info("eta_CL", EtaParamType::LogNormal)];
@@ -8466,6 +8738,7 @@ pub mod tests {
             param_type: EtaParamType::LogNormal,
             linked_theta: None,
             individual_param_name: "Q".into(),
+            distribution: None,
         });
         assert_eq!(eta_type(&both.eta_param_info, "eta_V"), Some(EtaParamType::Custom));
         assert_eq!(eta_type(&both.eta_param_info, "eta_CL"), Some(EtaParamType::LogNormal));
@@ -8834,6 +9107,7 @@ pub mod tests {
             param_type: t,
             linked_theta: th.map(String::from),
             individual_param_name: n.to_uppercase(),
+            distribution: None,
         };
         // Statement order, not `eta_names` order: the type is found by name.
         // Linked θs (#1884 extras) for the additive and both logit ETAs; the
@@ -9012,6 +9286,7 @@ pub mod tests {
                                 .map(|i| names.get(i).and_then(|n| linked(n)))
                                 .collect(),
                             covariance_status: status,
+                            eta_distribution_notes: Vec::new(),
                         };
                         let via_result = OmegaRowsInput::from_result(&r);
                         assert_eq!(via_result.eta_param_types, input.eta_param_types, "{cell}");
@@ -9191,6 +9466,7 @@ pub mod tests {
             param_type: Additive,
             linked_theta: Some(th.into()),
             individual_param_name: "Q".into(),
+            distribution: None,
         };
         r.eta_param_info.push(info("eta_ADD", "TVV"));
         assert_eq!(eta_linked_theta(&r, "eta_ADD").map(|t| t.value), Some(62.5));
@@ -9219,6 +9495,7 @@ pub mod tests {
             omega_init_as_sd: &[],
             eta_linked_thetas: Vec::new(),
             covariance_status: CovarianceStatus::Computed,
+            eta_distribution_notes: Vec::new(),
         };
         let want = "  ETA                  = 0.200000  (SD = 0.4472)  SE = 0.010000\n  \
                     ETA                  = 0.500000  (CV% = 80.5)  SE = N/A\n";
@@ -9393,6 +9670,7 @@ pub mod tests {
             kappa_fixed: &[],
             se_kappa: Some(&se),
             kappa_param_types: &[],
+            kappa_distribution_notes: Vec::new(),
             kappa_weights: &[],
             kappa_weight_typical: &[],
             kappa_levels: &[],

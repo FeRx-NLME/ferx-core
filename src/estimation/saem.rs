@@ -4741,6 +4741,38 @@ pub fn run_saem(
 
     // Initialize state
     let theta_cur = init_params.theta.clone();
+    // #1716: the density groups' M-step (their Ω blocks and shape θs, by SA on the score).
+    let theta_bounds_nat: Vec<(f64, f64)> = init_params
+        .theta_lower
+        .iter()
+        .zip(&init_params.theta_upper)
+        .map(|(&lo, &hi)| (lo, hi))
+        .collect();
+    let mut density_mstep = crate::estimation::eta_density_mstep::DensityMstep::new(
+        model,
+        &init_params.omega_fixed,
+        &init_params.theta_fixed,
+        &theta_bounds_nat,
+    );
+    // A density ETA's per-class ω under a `[mixture]` override, one M-step per (class, η).
+    let mut class_density_msteps: std::collections::HashMap<
+        (usize, usize),
+        Option<crate::estimation::eta_density_mstep::DensityMstep>,
+    > = std::collections::HashMap::new();
+    // …and the κ groups', against Ω_IOV over every occasion's draw.
+    let mut kappa_density_mstep = crate::estimation::eta_density_mstep::DensityMstep::for_kappas(
+        model,
+        &init_params.kappa_fixed,
+        &init_params.theta_fixed,
+        &theta_bounds_nat,
+    );
+    let density_owned_thetas: Vec<usize> = density_mstep
+        .as_ref()
+        .map(|d| d.owned_thetas())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(kappa_density_mstep.as_ref().map(|d| d.owned_thetas()).unwrap_or_default())
+        .collect();
     let omega_cur = init_params.omega.matrix.clone();
     let sigma_cur = init_params.sigma.values.clone();
     let s2 = omega_cur.clone();
@@ -4874,6 +4906,13 @@ pub fn run_saem(
             packed.exp()
         } else {
             packed
+        }
+    };
+    let pack_theta = |i: usize, t: f64| -> f64 {
+        if theta_packs_log_mask[i] {
+            t.max(1e-10).ln()
+        } else {
+            t
         }
     };
 
@@ -6367,7 +6406,8 @@ pub fn run_saem(
             // Letting the sufficient statistic bleed into row/col of a fixed eta
             // breaks positive-definiteness once the free-block diagonals shrink
             // during the exploration phase.
-            state.omega_mat = state.s2.clone();
+            let previous_omega = density_mstep.as_ref().map(|_| state.omega_mat.clone());
+            state.omega_mat.copy_from(&state.s2);
             // Zero structurally-absent off-diagonals. `s2 = (1/N) Σ ηη^T` always
             // produces a dense matrix; entries that aren't free parameters
             // (standalone etas, or etas from different `block_omega` declarations)
@@ -6411,13 +6451,18 @@ pub fn run_saem(
             if let (Some(k), Some(log_cap)) = (model.residual_error_eta, ruv_omega_cap) {
                 apply_ruv_omega_cap(&mut state.omega_mat, k, log_cap, &init_params.omega_fixed);
             }
+            if let Some((density, previous)) = density_mstep.as_ref().zip(previous_omega.as_ref()) {
+                density.restore_omega_blocks(&mut state.omega_mat, previous);
+            }
 
             // ---- Step 3b: Omega_iov (analytic, IOV only) ----
             // Apply the SA sufficient statistic, zeroing structural off-diagonals
             // and restoring FIX-ed kappa entries, mirroring the BSV omega treatment.
             if n_kappa > 0 {
                 if let Some(omega_iov_ref) = init_params.omega_iov.as_ref() {
-                    state.omega_iov_mat = state.s2_iov.clone();
+                    let previous_omega =
+                        kappa_density_mstep.as_ref().map(|_| state.omega_iov_mat.clone());
+                    state.omega_iov_mat.copy_from(&state.s2_iov);
                     // Zero structurally-absent off-diagonals.
                     for i in 0..n_kappa {
                         for j in 0..n_kappa {
@@ -6442,7 +6487,99 @@ pub fn run_saem(
                             state.omega_iov_mat[(i, i)] = 1e-8;
                         }
                     }
+                    if let Some((density, previous)) =
+                        kappa_density_mstep.as_ref().zip(previous_omega.as_ref())
+                    {
+                        density.restore_omega_blocks(&mut state.omega_iov_mat, previous);
+                    }
                 }
+            }
+        }
+
+        // ---- Step 3c: density groups (#1716) ----
+        // Their Ω and Ω_IOV blocks start at the previous iterate. The Gaussian
+        // sufficient-statistic update leaves those blocks alone. Their shape θs move
+        // here and nowhere else: they enter the prior only.
+        if k > omega_burnin {
+            let mut theta_nat: Vec<f64> =
+                (0..n_theta).map(|i| unpack_theta(i, log_theta[i])).collect();
+            if let Some(dm) = density_mstep.as_mut() {
+                // A `[mixture]` class override on a density ETA: the base step draws only on
+                // subjects whose class keeps the base Ω, and each override class steps its
+                // own ω on its members (the shape θ stays the base step's).
+                let over: Vec<(usize, usize)> = saem_mix
+                    .as_ref()
+                    .map(|m| {
+                        m.mp.omega_override_addr
+                            .iter()
+                            .copied()
+                            .filter(|&(_, j)| m.density_etas.contains(&j))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if over.is_empty() {
+                    dm.sa_step(
+                        model,
+                        &state.etas,
+                        &mut state.omega_mat,
+                        &mut theta_nat,
+                        gamma_omega,
+                    );
+                } else if let Some(mix) = saem_mix.as_mut() {
+                    // A group's base step leaves out only the classes that override one of
+                    // its own ETAs (#2669 review, finding 9).
+                    let classes = &mix.classes;
+                    let keep = |d: &crate::stats::eta_density::EtaDensity, i: usize| {
+                        !over.iter().any(|&(oc, j)| oc == classes[i] && d.etas().contains(&j))
+                    };
+                    dm.sa_step_where(
+                        model,
+                        &state.etas,
+                        &keep,
+                        &mut state.omega_mat,
+                        &mut theta_nat,
+                        gamma_omega,
+                    );
+                    if mix.omega_stat_active {
+                        for &(c, j) in &over {
+                            let Some(g) = model.eta_densities.iter().find(|d| d.etas() == [j])
+                            else {
+                                continue;
+                            };
+                            let st = class_density_msteps.entry((c, j)).or_insert_with(|| {
+                                crate::estimation::eta_density_mstep::DensityMstep::for_groups(
+                                    std::slice::from_ref(g),
+                                    &init_params.omega_fixed,
+                                    &vec![true; n_theta],
+                                    &theta_bounds_nat,
+                                )
+                            });
+                            let Some(st) = st.as_mut() else { continue };
+                            let members: Vec<Vec<f64>> = state
+                                .etas
+                                .iter()
+                                .zip(&mix.classes)
+                                .filter(|(_, cl)| **cl == c)
+                                .map(|(e, _)| e.clone())
+                                .collect();
+                            if members.is_empty() {
+                                continue;
+                            }
+                            let mut tmp = state.omega_mat.clone();
+                            tmp[(j, j)] = mix.s2_diag[c][j];
+                            let mut th = theta_nat.clone();
+                            st.sa_step(model, &members, &mut tmp, &mut th, gamma_omega);
+                            mix.s2_diag[c][j] = tmp[(j, j)];
+                        }
+                    }
+                }
+            }
+            if let Some(dm) = kappa_density_mstep.as_mut() {
+                let kdraws: Vec<Vec<f64>> = state.kappas.iter().flatten().cloned().collect();
+                dm.sa_step(model, &kdraws, &mut state.omega_iov_mat, &mut theta_nat, gamma_omega);
+            }
+            for &t in &density_owned_thetas {
+                log_theta[t] = pack_theta(t, theta_nat[t]);
             }
         }
 
@@ -6512,6 +6649,11 @@ pub fn run_saem(
                 // for the rest of this iteration's NLL cache refresh).
                 let mut temp_theta_lower = log_theta_lower.clone();
                 let mut temp_theta_upper = log_theta_upper.clone();
+                // #1716: a density's shape θ is the prior M-step's (Step 3c), not the data's.
+                for &t in &density_owned_thetas {
+                    temp_theta_lower[t] = log_theta[t];
+                    temp_theta_upper[t] = log_theta[t];
+                }
                 let mut n_pinned: u64 = 0;
                 for &(theta_idx, eta_idx) in &mu_ref_pairs {
                     if init_params.theta_fixed.get(theta_idx).copied().unwrap_or(false) {
@@ -6719,6 +6861,11 @@ pub fn run_saem(
                     .collect();
                 let mut temp_theta_lower = log_theta_lower.clone();
                 let mut temp_theta_upper = log_theta_upper.clone();
+                // #1716: a density's shape θ is the prior M-step's (Step 3c), not the data's.
+                for &t in &density_owned_thetas {
+                    temp_theta_lower[t] = log_theta[t];
+                    temp_theta_upper[t] = log_theta[t];
+                }
                 let mut n_pinned: u64 = 0;
                 for pair in &mix_mu_ref_pairs {
                     let eta_idx = pair.eta_idx;

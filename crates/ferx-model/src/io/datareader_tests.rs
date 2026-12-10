@@ -2947,8 +2947,8 @@ fn test_column_map_renames_canonical_roles() {
 
 #[test]
 fn test_column_map_is_case_insensitive_on_header() {
-    // The actual header is matched case-insensitively: `time = tafd` finds a
-    // `TAFD` header.
+    // A lone header matches its all-lower spelling (`column_match`, #3530):
+    // `time = tafd` finds a `TAFD` header.
     let csv = "ID,TAFD,DV,EVID,AMT\n\
                    1,0,.,1,100\n\
                    1,7,2.0,0,.\n";
@@ -5844,6 +5844,19 @@ fn lower_case_time_before_time_is_refused_not_read() {
 }
 
 #[test]
+fn exact_duplicate_record_headers_are_refused_without_claiming_a_case_difference() {
+    // #3548 review r1, finding 6: `ID,ID` was refused as "differing only in case".
+    // Mutation: drop the `alike` branch -> the old wording -> red.
+    let err = read_twins("ID,ID,TIME,DV\n1,1,0,5.0\n", None, &[]).unwrap_err();
+    assert!(err.starts_with("E_DATA_AMBIGUOUS_RECORD_COLUMN:"), "{err}");
+    assert!(err.contains("`ID` and `ID`") && err.contains("spelt identically"), "{err}");
+    assert!(!err.contains("differing only in case"), "{err}");
+    // Negative: case twins keep their wording.
+    let err = read_twins("ID,id,TIME,DV\n1,1,0,5.0\n", None, &[]).unwrap_err();
+    assert!(err.contains("differing only in case") && !err.contains("identically"), "{err}");
+}
+
+#[test]
 fn upper_case_time_before_time_is_refused_too() {
     // An upper-case twin is not preferred: nobody wrote these names.
     let err = read_twins("ID,TIME,time,DV,EVID,AMT\n1,0,0,.,1,100\n1,2,3,5.0,0,.\n", None, &[])
@@ -5908,6 +5921,7 @@ fn iov_column_in_mixed_case_no_longer_reads_an_upper_case_header() {
         read_twins("ID,TIME,DV,EVID,AMT,OCC\n1,0,.,1,100,1\n1,1,5.0,0,.,2\n", Some("Occ"), &[])
             .unwrap_err();
     assert!(err.contains("iov_column 'Occ'") && err.contains("not found"), "{err}");
+    assert!(err.contains("The header `OCC` matches `Occ` only by case"), "{err}");
 }
 
 #[test]
@@ -5954,4 +5968,230 @@ fn renaming_one_of_two_iov_column_candidates_is_refused() {
     let csv = "ID,TIME,DV,EVID,AMT,Occ,oCC\n1,0,.,1,100,5,1\n1,1,5.0,0,.,6,2\n";
     let err = read_twins(csv, Some("OCC"), &[("L2", "oCC")]).unwrap_err();
     assert!(err.contains("is also the iov_column `OCC`"), "{err}");
+}
+
+// ── #3530: the `[data]` remap source through `column_match` ──
+
+#[test]
+fn remap_source_reads_the_header_spelt_as_written_over_an_earlier_twin() {
+    // Regression (#3530): `WT = Bw` over `bW,Bw` renamed `bW`, the first
+    // case-insensitive match, although `Bw` is spelt as written (OFV −194.52 vs
+    // −203.47 for `Bw,bW`). Mutation: restore
+    // `headers.iter().position(|h| h.eq_ignore_ascii_case(actual))` → renames `bW`
+    // → WT reads 71, not 42.
+    let csv = "ID,TIME,DV,EVID,AMT,bW,Bw\n1,0,.,1,100,71,42\n1,1,5.0,0,.,71,42\n";
+    let pop = read_twins(csv, None, &[("WT", "Bw")]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pop.subjects[0].covariates["WT"], 42.0, "WT reads `Bw`, not `bW`");
+    assert_eq!(pop.subjects[0].covariates["bW"], 71.0, "`bW` survives under its own name");
+    assert!(!pop.covariate_names.contains(&"Bw".to_string()));
+}
+
+#[test]
+fn remap_source_spelt_as_written_ahead_of_its_twin_reads_it() {
+    // Negative (agrees with the old code, which took the first match): `Bw,bW`.
+    let csv = "ID,TIME,DV,EVID,AMT,Bw,bW\n1,0,.,1,100,42,71\n1,1,5.0,0,.,42,71\n";
+    let pop = read_twins(csv, None, &[("WT", "Bw")]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pop.subjects[0].covariates["WT"], 42.0);
+    assert_eq!(pop.subjects[0].covariates["bW"], 71.0);
+}
+
+#[test]
+fn remap_source_matching_two_headers_by_case_alone_is_refused() {
+    // `BW` is spelt as neither `bW` nor `Bw`, and is the upper spelling of both,
+    // so which one it renames is ambiguous; the old code renamed the first.
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,bW,Bw\n1,0,.,1,100,71,42\n1,1,5.0,0,.,71,42\n",
+        "ID,TIME,DV,EVID,AMT,Bw,bW\n1,0,.,1,100,42,71\n1,1,5.0,0,.,42,71\n",
+    ] {
+        let err = read_twins(csv, None, &[("WT", "BW")]).unwrap_err();
+        assert!(err.starts_with("E_DATA_AMBIGUOUS_COLUMN:"), "{err}");
+        assert!(err.contains("mapped column `BW` (renamed to `WT`)"), "{err}");
+        assert!(err.contains("`Bw` and `bW`"), "{err}");
+    }
+}
+
+#[test]
+fn mixed_case_remap_source_no_longer_reads_an_upper_case_header() {
+    // The narrowing (#3530): a name reads the header spelt as written, or one it is
+    // the all-upper or all-lower spelling of. Mixed-case `Bw` is neither spelling of
+    // `BW`, so it reads only a `Bw` header; the old case-insensitive lookup renamed
+    // the lone `BW`.
+    let csv = "ID,TIME,DV,EVID,AMT,BW\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n";
+    let err = read_twins(csv, None, &[("WT", "Bw")]).unwrap_err();
+    assert!(err.contains("mapped column `Bw` (renamed to `WT`) not found"), "{err}");
+    assert!(!err.starts_with("E_DATA_AMBIGUOUS_COLUMN"), "{err}");
+    // The error names the case-only match and what to write (`case_only_hint`).
+    assert!(err.contains("The header `BW` matches `Bw` only by case"), "{err}");
+    assert!(err.contains("so write `BW`"), "{err}");
+}
+
+#[test]
+fn not_found_remap_source_names_every_case_only_match() {
+    // `Bw` resolves neither `BW` nor `bW`, so it is not found (not ambiguous), and
+    // the hint names both, sorted.
+    let csv = "ID,TIME,DV,EVID,AMT,bW,BW\n1,0,.,1,100,71,42\n1,1,5.0,0,.,71,42\n";
+    let err = read_twins(csv, None, &[("WT", "Bw")]).unwrap_err();
+    assert!(err.contains("not found"), "{err}");
+    assert!(err.contains("The headers `BW` and `bW` match `Bw` only by case"), "{err}");
+}
+
+#[test]
+fn not_found_without_a_case_match_carries_no_hint() {
+    // The other side of the hint's gate: no header matches by case, so no hint.
+    let csv = "ID,TIME,DV,EVID,AMT,BW\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n";
+    let err = read_twins(csv, None, &[("WT", "weight")]).unwrap_err();
+    assert!(err.contains("mapped column `weight` (renamed to `WT`) not found"), "{err}");
+    assert!(err.ends_with("dataset headers: ID, TIME, DV, EVID, AMT, BW"), "{err}");
+    let err = read_twins(csv, Some("OCC"), &[]).unwrap_err();
+    assert_eq!(err, "iov_column 'OCC' not found in dataset headers");
+}
+
+#[test]
+fn all_lower_remap_source_still_reads_a_lone_upper_case_header() {
+    // Negative (agrees with the old code): `bw` is the all-lower spelling of `BW`.
+    let csv = "ID,TIME,DV,EVID,AMT,BW\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n";
+    let pop = read_twins(csv, None, &[("WT", "bw")]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pop.subjects[0].covariates["WT"], 70.0);
+    assert!(!pop.covariate_names.contains(&"BW".to_string()));
+}
+
+#[test]
+fn remap_target_collision_is_found_whatever_the_header_order() {
+    // The collision check tests every surviving header (#3530). Over `WT,wt,Bw`
+    // with `XW = WT` and `WT = Bw`, the first case match of `WT` is the source
+    // `WT`, which stopped the old search and let the surviving `wt` through; over
+    // `wt,WT,Bw` it was refused. Mutation: restore `position` → the first order is
+    // `Ok`.
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,WT,wt,Bw\n1,0,.,1,100,1,2,3\n1,1,5.0,0,.,1,2,3\n",
+        "ID,TIME,DV,EVID,AMT,wt,WT,Bw\n1,0,.,1,100,2,1,3\n1,1,5.0,0,.,2,1,3\n",
+    ] {
+        let err = read_twins(csv, None, &[("XW", "WT"), ("WT", "Bw")]).unwrap_err();
+        assert!(
+            err.contains("renaming to `WT` collides") && err.contains("a `wt` column"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn remap_onto_a_surviving_exact_target_is_refused() {
+    // `WT = wt` over `wt,WT` (r1 review): the first case match of `WT` was the
+    // source `wt` itself, so the old search stopped there and the read went on
+    // with two `WT` headers. Mutation: restore `position` → `Ok`.
+    let csv = "ID,TIME,DV,EVID,AMT,wt,WT\n1,0,.,1,100,1,2\n1,1,5.0,0,.,1,2\n";
+    let err = read_twins(csv, None, &[("WT", "wt")]).unwrap_err();
+    assert!(
+        err.contains("renaming to `WT` collides — the dataset already has a `WT` column"),
+        "{err}"
+    );
+}
+
+// ── #3531: a listed covariate name through `column_match` ──
+
+fn read_listed(csv: &str, cols: &[&str]) -> Result<Population, String> {
+    let f = write_csv(csv);
+    read_nonmem_csv(f.path(), Some(cols), None)
+}
+
+#[test]
+fn listed_covariate_matching_two_headers_by_case_alone_is_refused() {
+    // Regression (#3531): `Some(["WT"])` over `Wt,wT` bound `Wt`, and over `wT,Wt`
+    // bound `wT`: the first case-insensitive match, so header order chose the
+    // column. `WT` is the upper spelling of both, spelt as neither. Mutation:
+    // restore `col_idx_cs(name).or_else(col_idx_ci(name))` → `Ok`, WT read from
+    // the first header → red.
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,Wt,wT\n1,0,.,1,100,70,80\n1,1,5.0,0,.,70,80\n",
+        "ID,TIME,DV,EVID,AMT,wT,Wt\n1,0,.,1,100,80,70\n1,1,5.0,0,.,80,70\n",
+    ] {
+        let err = read_listed(csv, &["WT"]).unwrap_err();
+        assert!(err.starts_with("E_DATA_AMBIGUOUS_COLUMN:"), "{err}");
+        assert!(err.contains("covariate column `WT`"), "{err}");
+        assert!(err.contains("`Wt` and `wT`"), "{err}");
+    }
+}
+
+#[test]
+fn listed_covariate_spelt_as_written_reads_its_header_over_a_twin() {
+    // Negatives (agree with the old code): `WT` is spelt as written in both header
+    // orders, so it reads `WT`'s values, never `wt`'s.
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,WT,wt\n1,0,.,1,100,70,80\n1,1,5.0,0,.,70,80\n",
+        "ID,TIME,DV,EVID,AMT,wt,WT\n1,0,.,1,100,80,70\n1,1,5.0,0,.,80,70\n",
+    ] {
+        let pop = read_listed(csv, &["WT"]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(pop.subjects[0].covariates["WT"], 70.0, "{csv}");
+        assert!(!pop.subjects[0].covariates.contains_key("wt"), "{csv}");
+    }
+}
+
+#[test]
+fn mixed_case_listed_covariate_no_longer_reads_an_upper_case_header() {
+    // The narrowing (#3531, rule (a), decision D1): `Wt` is neither the all-upper
+    // nor the all-lower spelling of `WT` or `wt`, so over `WT,wt` it reads no
+    // header and is dropped. The old case-insensitive fallback bound `WT`.
+    let csv = "ID,TIME,DV,EVID,AMT,WT,wt\n1,0,.,1,100,70,80\n1,1,5.0,0,.,70,80\n";
+    let pop = read_listed(csv, &["Wt"]).unwrap_or_else(|e| panic!("{e}"));
+    let cov = &pop.subjects[0].covariates;
+    assert!(!cov.contains_key("WT") && !cov.contains_key("wt") && !cov.contains_key("Wt"));
+    assert!(pop.covariate_names.is_empty(), "{:?}", pop.covariate_names);
+
+    // An all-upper name still reads a lone mixed-case header.
+    let lone = "ID,TIME,DV,EVID,AMT,Wt\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n";
+    let pop = read_listed(lone, &["WT"]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pop.subjects[0].covariates["Wt"], 70.0, "`WT` reads the lone `Wt`");
+}
+
+#[test]
+fn model_extra_the_caller_did_not_list_still_binds_only_its_exact_case() {
+    // #1946 kept under #3531: an `extra_columns` name the caller did not list is
+    // exact-only, so `WT` does not read a lone `wt`, although `column_match` would
+    // resolve it. Mutation: send extras through `header_match` → binds `wt` → red.
+    let csv = "ID,TIME,DV,EVID,AMT,AGE,wt\n1,0,.,1,100,40,70\n1,1,5.0,0,.,40,70\n";
+    let f = write_csv(csv);
+    let read = |listed: &[&str]| {
+        read_nonmem_csv_routed_from(
+            CsvInput::Path(f.path()),
+            Some(listed),
+            None,
+            &["WT".to_string()],
+            None,
+            None,
+            &ObsRouting::default(),
+            &[],
+        )
+        .map(|(pop, _)| pop)
+        .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let pop = read(&["AGE"]);
+    let cov = &pop.subjects[0].covariates;
+    assert_eq!(cov["AGE"], 40.0);
+    assert!(!cov.contains_key("wt") && !cov.contains_key("WT"), "{cov:?}");
+
+    // Listed by the caller, the same name reads by the rule.
+    assert_eq!(read(&["AGE", "WT"]).subjects[0].covariates["wt"], 70.0);
+}
+
+#[test]
+fn declared_covariate_over_case_twins_keeps_the_strict_missing_column_error() {
+    // #3551 review r1 finding 1: a declared `[covariates]` name is exact-only, so
+    // `WT` over `Wt,wT` is refused by the strict table check
+    // (`ERR_COV_MISSING_COLUMNS`, coded `E_MISSING_COVARIATE`), the same as over a
+    // lone `wt` — not by `E_DATA_AMBIGUOUS_COLUMN`. Mutation: drop the declared
+    // clause from `exact_only` → `E_DATA_AMBIGUOUS_COLUMN` → red.
+    let decls = vec![CovariateDecl {
+        levels: None,
+        name: "WT".to_string(),
+        kind: CovariateKind::Continuous,
+    }];
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,Wt,wT\n1,0,.,1,100,70,80\n1,1,5.0,0,.,70,80\n",
+        "ID,TIME,DV,EVID,AMT,wt\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n",
+    ] {
+        let f = write_csv(csv);
+        let err = read_nonmem_csv_with_covariates(f.path(), &decls, &[], None).unwrap_err();
+        assert!(err.starts_with(ERR_COV_MISSING_COLUMNS), "{err}");
+        assert!(!err.contains("E_DATA_AMBIGUOUS_COLUMN"), "{err}");
+    }
 }

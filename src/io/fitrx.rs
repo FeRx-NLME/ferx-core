@@ -274,6 +274,12 @@ struct FitWire {
     importance_sampling: Option<ImportanceSamplingResult>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "nan_tolerant")]
     saem_objective: Option<crate::types::SaemObjective>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ofv_is_importance_sampling: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    typical_values: Vec<crate::types::TypicalValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    eta_effect_quantile_ci: Vec<Option<[[f64; 2]; 3]>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "nan_tolerant")]
     impmap_trace: Option<ImpmapTrace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -965,6 +971,10 @@ struct IovWire {
     /// Scale of each kappa, parallel to `kappa_names`, spelled as
     /// `eta_param_info`'s `param_type` (#1643).
     kappa_param_types: Vec<String>,
+    /// What each kappa follows when it carries a `density` (#1716), parallel to
+    /// `kappa_names`. Not written when no κ has one; defaulted for older bundles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    kappa_distributions: Vec<Option<crate::types::EtaDistribution>>,
     /// Each kappa's level, parallel to `kappa_names`, for a model with nested levels
     /// (#1082 PR4). Empty otherwise, and then not written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1043,6 +1053,9 @@ struct EtaParamInfoWire {
     param_type: String,
     linked_theta: Option<String>,
     individual_param_name: String,
+    /// #1716; absent from a fit saved before it.
+    #[serde(default)]
+    distribution: Option<crate::types::EtaDistribution>,
 }
 
 /// Row-major dense matrix serialization. `data.len() == rows * cols`.
@@ -1811,6 +1824,11 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
                 .iter()
                 .map(|&t| eta_param_type_to_str(t).into())
                 .collect(),
+            kappa_distributions: if r.kappa_distributions.iter().any(Option::is_some) {
+                r.kappa_distributions.clone()
+            } else {
+                Vec::new()
+            },
             kappa_levels: r.kappa_levels.clone(),
             levels: r
                 .ebe_kappas_by_level
@@ -1826,6 +1844,9 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
         bayes: r.bayes.clone(),
         importance_sampling: r.importance_sampling.clone(),
         saem_objective: r.saem_objective.clone(),
+        ofv_is_importance_sampling: r.ofv_is_importance_sampling,
+        typical_values: r.typical_values.clone(),
+        eta_effect_quantile_ci: r.eta_effect_quantile_ci.clone(),
         impmap_trace: r.impmap_trace.clone(),
         exclusions: r.exclusions.clone(),
         stalled_at_init: crate::model_selection::stalled_at_init(r),
@@ -1839,6 +1860,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
                 param_type: eta_param_type_to_str(i.param_type).into(),
                 linked_theta: i.linked_theta.clone(),
                 individual_param_name: i.individual_param_name.clone(),
+                distribution: i.distribution.clone(),
             })
             .collect(),
         model_name: r.model_name.clone(),
@@ -2185,14 +2207,15 @@ fn parse_level_kappa_csv(
 
 fn write_conddist_csv<W: Write>(w: &mut W, r: &FitResult, cd: &CondDist) -> Result<(), FitrxError> {
     writeln!(w, "ID,ETA,COND_MEAN,COND_SD,COND_MODE")?;
+    let effects = crate::io::output::eta_effects(r);
     for (i, s) in r.subjects.iter().enumerate() {
         let mean_i = cd.cond_mean.get(i);
         let sd_i = cd.cond_sd.get(i);
         for (j, eta_name) in r.eta_names.iter().enumerate() {
             let mean = mean_i.and_then(|m| m.get(j)).copied().unwrap_or(f64::NAN);
             let sd = sd_i.and_then(|v| v.get(j)).copied().unwrap_or(f64::NAN);
-            // The conditional mode is the EBE already on the subject result.
-            let mode = s.eta.get(j).copied().unwrap_or(f64::NAN);
+            // Write the effect at the latent mode, on the same scale as mean and SD.
+            let mode = effects[i].get(j).copied().unwrap_or(f64::NAN);
             let mut row = csv_escape(&s.id);
             row.push(',');
             row.push_str(&csv_escape(eta_name));
@@ -3374,6 +3397,7 @@ fn parse_ebe_kappas(
 fn parse_conddist_csv(csv: &str, fit: &FitResult) -> Result<CondDist, FitrxError> {
     let n_subjects = fit.subjects.len();
     let n_eta = fit.eta_names.len();
+    let effects = crate::io::output::eta_effects(fit);
 
     let mut rows_of = RowSubjects::new(fit.subjects.iter().map(|s| s.id.as_str()));
     let mut by_eta: HashMap<&str, usize> = HashMap::new();
@@ -3434,15 +3458,15 @@ fn parse_conddist_csv(csv: &str, fit: &FitResult) -> Result<CondDist, FitrxError
         };
         cond_mean[si][ei] = parse_or_nan(&fields[2])?;
         cond_sd[si][ei] = parse_or_nan(&fields[3])?;
-        // COND_MODE is the EBE already carried on `fit.subjects[si].eta` (from ebes.csv);
-        // validated for agreement, compared as the value both cells read back as, not as text
-        // (writers differ: six decimals before #1847, shortest round-trip after, R's own
-        // spelling in ferx-r). `+0` and `-0` agree, as in `run_covariance`'s EBE comparison,
-        // and two `NaN`s do.
-        let ebe = fit.subjects[si].eta.get(ei).copied().unwrap_or(f64::NAN);
+        // Current bundles report the effect at the EBE. Older bundles stored the
+        // latent EBE here, so also accept that exact value. Compare numbers across
+        // CSV writers, accepting signed zeros and a pair of NaNs.
+        let effect = effects[si].get(ei).copied().unwrap_or(f64::NAN);
+        let latent = fit.subjects[si].eta.get(ei).copied().unwrap_or(f64::NAN);
         let mode = parse_or_nan(&fields[4])?;
-        if mode != ebe && !(mode.is_nan() && ebe.is_nan()) {
-            let expected_mode = fmt_f64(ebe);
+        let matches_mode = |expected: f64| mode == expected || (mode.is_nan() && expected.is_nan());
+        if !matches_mode(effect) && !matches_mode(latent) {
+            let expected_mode = fmt_f64(effect);
             return Err(FitrxError::Corrupt(format!(
                 "conddist.csv: COND_MODE {:?} for ID {:?} ETA {:?} disagrees with EBE {:?}",
                 fields[4], fields[0], fields[1], expected_mode
@@ -3792,6 +3816,7 @@ fn wire_to_fit_result(
                 param_type: eta_param_type_from_str(&i.param_type)?,
                 linked_theta: i.linked_theta,
                 individual_param_name: i.individual_param_name,
+                distribution: i.distribution,
             })
         })
         .collect::<Result<_, _>>()?;
@@ -3801,6 +3826,8 @@ fn wire_to_fit_result(
     let omega_init = w.omega_init.into_dmatrix()?;
     let covariance_matrix = w.covariance_matrix.map(|m| m.into_dmatrix()).transpose()?;
 
+    let kappa_distributions =
+        w.iov.as_ref().map(|i| i.kappa_distributions.clone()).unwrap_or_default();
     let (
         omega_iov,
         kappa_names,
@@ -3965,6 +3992,9 @@ fn wire_to_fit_result(
         sir_diagnostics,
         importance_sampling,
         saem_objective: w.saem_objective,
+        ofv_is_importance_sampling: w.ofv_is_importance_sampling,
+        typical_values: w.typical_values,
+        eta_effect_quantile_ci: w.eta_effect_quantile_ci,
         impmap_trace: w.impmap_trace,
         bayes: w.bayes,
         vi,
@@ -4025,6 +4055,7 @@ fn wire_to_fit_result(
         environment: w.environment,
         eta_param_info,
         kappa_param_types,
+        kappa_distributions,
         theta_transform,
         theta_lower: w.theta.lower.into_iter().map(|lo| lo.unwrap_or(f64::NEG_INFINITY)).collect(),
         sigma_types,
@@ -5415,6 +5446,38 @@ mod tests {
             matches!(&err, FitrxError::Corrupt(m) if m.contains("COND_MODE")),
             "one ULP off: expected COND_MODE mismatch, got {err:?}"
         );
+    }
+
+    #[test]
+    fn density_conddist_mode_is_written_on_the_effect_scale() {
+        let model = crate::parser::model_parser::parse_model_string(
+            "[parameters]\n  theta TV(1)\n  omega E ~ 0.2 density lognormal\n  sigma S ~ 0.1\n\n\
+             [individual_parameters]\n  P = TV * E\n\n[structural_model]\n  y = P\n\n\
+             [error_model]\n  DV ~ additive(S)\n",
+        )
+        .unwrap();
+        let mut fit = minimal_fit_result();
+        let mut info = model.eta_param_info[0].clone();
+        info.eta_name = fit.eta_names[0].clone();
+        fit.eta_param_info = vec![info];
+        let dist = CondDist {
+            cond_mean: vec![vec![1.2, 0.2], vec![1.1, 0.2]],
+            cond_sd: vec![vec![0.1, 0.1]; 2],
+            samples: Vec::new(),
+            shrinkage: Vec::new(),
+            nsamp: 0,
+            burnin: 0,
+        };
+        let mut csv = Vec::new();
+        write_conddist_csv(&mut csv, &fit, &dist).unwrap();
+        let csv = String::from_utf8(csv).unwrap();
+        let first = csv.lines().nth(1).unwrap();
+        let latent = fit.subjects[0].eta[0];
+        let mode = first.rsplit(',').next().unwrap().parse::<f64>().unwrap();
+        assert_eq!(mode.to_bits(), latent.exp().to_bits());
+        assert!(parse_conddist_csv(&csv, &fit).is_ok());
+        let legacy_row = format!("{},{}", first.rsplit_once(',').unwrap().0, latent);
+        assert!(parse_conddist_csv(&csv.replacen(first, &legacy_row, 1), &fit).is_ok());
     }
 
     /// #2092: a `conddist.csv` written by ferx-r's `ferx_save_fit` loads. R spells each

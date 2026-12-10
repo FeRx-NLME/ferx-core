@@ -187,6 +187,7 @@ fn warfarin_gn() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn warfarin_saem() {
     check_row(WARFARIN.0, WARFARIN.1, &[Saem]);
 }
@@ -197,11 +198,13 @@ fn warfarin_imp_after_focei() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn warfarin_impmap() {
     check_row(WARFARIN.0, WARFARIN.1, &[Impmap]);
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn warfarin_vi() {
     check_row(WARFARIN.0, WARFARIN.1, &[Vi]);
 }
@@ -212,11 +215,13 @@ const WARFARIN_IOV: (&str, &str) = ("examples/warfarin_iov.ferx", "data/warfarin
 /// #2261 (SAEM at the chain's last κ, VI at the variational κ means). IMP and IMPMAP refuse
 /// IOV models, so they have no such row.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn warfarin_iov_saem() {
     check_row(WARFARIN_IOV.0, WARFARIN_IOV.1, &[Saem]);
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn warfarin_iov_vi() {
     check_row(WARFARIN_IOV.0, WARFARIN_IOV.1, &[Vi]);
 }

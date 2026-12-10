@@ -70,17 +70,15 @@ Expressions can reference:
   stop works on `TIME` or `T` compared directly with a number, up to 8 distinct
   times per model; through an intermediate (`TT = TIME - 2`) it is stepped across,
   as it is by the time-to-event threshold search.
-  Nothing is located for a state that no parameter reaches against a literal, a
-  comparison by `==` or `!=`, `min`, `max`, `clamp`
-  with literal bounds, or an inline `if` whose arms meet at its switch, such as
-  the Friberg feedback `if (rb < CIRC0) (CIRC0 / rb)^0.16 else 1.0`, where both
-  arms are 1 at `rb = CIRC0`: a right-hand side continuous at the switch puts no
-  jump in the first-order sensitivities. Its gradient is still inexact to second
-  order, by about 1% on a measured feedback model. ferx checks the arms by
-  evaluating them at points on the switch, and locates the switch when it
-  cannot: for a compound condition, a nested `if`, `mod`, any function other than
-  `log` and `sqrt`, a condition that is not linear in what it reads, or an arm so
-  steep that rounding hides the gap at the switch.
+
+  A switch that is continuous there is located as well: `min`, `max`, `clamp`, or an
+  inline `if` whose arms meet, such as the Friberg feedback
+  `if (rb < CIRC0) (CIRC0 / rb)^0.16 else 1.0`. The right-hand side does not jump, but
+  its slope does, and the FOCEI gradient reads that (#2713). A kink written with `abs`
+  is not located, so its gradient is inexact: write it with `if`, `min` or `max`.
+
+  Nothing is located for a state that no parameter reaches against a literal, or a
+  comparison by `==` or `!=`.
 
 ### `TAD` before the first dose arrives
 

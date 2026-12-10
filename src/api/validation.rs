@@ -314,8 +314,8 @@ fn derived_unknown_name(
     {
         // After `input_columns`: those are the renamed headers, so a name still there is
         // that column (`AMT = amt`), not this rename's old header (#3454 review). The
-        // reader matches a rename's header case-insensitively and keeps the column under
-        // its new name only, so declaring the old header finds nothing.
+        // reader resolves a rename's header by `column_match` (#3530) and keeps the
+        // column under its new name only, so declaring the old header finds nothing.
         //
         // The case fold has at most one hit, and only picks hint text (#3511 row 5): the
         // `[data]` parser refuses two sources that differ only in case ("targets X and Y
@@ -8469,6 +8469,8 @@ fn parse_warning_to_code(w: &str) -> &'static str {
         "W_DERIVED_GRID_CMT_NAN"
     } else if w.contains("W_ABSORPTION_TWIN_DECLINED") {
         "W_ABSORPTION_TWIN_DECLINED"
+    } else if w.contains("W_DENSITY_ADDITIVE") {
+        "W_DENSITY_ADDITIVE"
     } else if w.starts_with(crate::types::ZERO_FIX_ETA_TOKEN) {
         crate::types::ZERO_FIX_ETA_TOKEN
     } else if w.contains(crate::parser::model_parser::DEPRECATED_BLOCK_CODE) {

@@ -1900,6 +1900,7 @@ fn an_infusion_into_an_absorption_kernel_matches_reconverged_fd() {
 /// (The `transit` and `weibull` kernels were measured exact on the same fixture: their CDF is
 /// one recorded primitive.)
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn an_infusion_into_an_igd_kernel_matches_reconverged_fd() {
     let times = [0.5, 1.0, 1.8, 2.5, 4.0, 6.5, 7.0, 9.0, 12.0, 18.0];
     let doses = vec![
@@ -4381,6 +4382,7 @@ fn clock_subject(m: &CompiledModel, inf: bool) -> Subject {
 /// not replay production's clocks (the quiet window's local `TIME`, the lagged seed's
 /// pre-arrival `TAD` anchored at the previous cycle's pulse).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn ss_into_a_clock_reading_rhs_is_served_and_matches_fd() {
     // All nine cells took ~130 s locally. Per PR: the lagged bolus and the lagged infusion on
     // the combined `TIME + TAD` clock (the lagged seed's pre-arrival `TAD`, and the infusion
@@ -5272,6 +5274,7 @@ const LAGGED_INFUSION_CASES: &[(&str, f64, f64, f64)] = &[
 /// (`onset_shift`), so the kernel is read at an age with no jet. Both boundaries move with the
 /// lag.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_lagged_infusion_into_a_weibull_or_transit_kernel_matches_reconverged_fd() {
     // ~57 s for all twelve cells locally. Per PR: β = 0.5 (no continuation at the onset), and
     // β = 1.5 and n = 0.5, whose unanchored mutations are measured below; the rest under
@@ -5297,6 +5300,7 @@ fn a_lagged_infusion_into_a_weibull_or_transit_kernel_matches_reconverged_fd() {
 /// stages a hair from the singular CDF, and the gradient is off by 3.4e-3 (Weibull `β = 1.5`)
 /// and 1.5e-3 (transit `n = 0.5`), measured.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn an_unanchored_infusion_boundary_loses_the_second_derivative() {
     for (kernel, shape) in [("weibull", 1.5), ("transit", 0.5)] {
         let m = tight(parse_model_string(&lagged_kernel_model(kernel, shape, "route")).unwrap());
@@ -5362,6 +5366,7 @@ fn iov_infusion_subject(m: &CompiledModel) -> Subject {
 /// Linux: 1.6e-9 / 1.9e-7; the bounds are ~10x with a floor). The anchoring mutations of the
 /// non-IOV test redden this one too.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn an_iov_lagged_infusion_into_a_weibull_or_transit_kernel_matches_reconverged_fd() {
     for (kernel, shape) in [("weibull", 0.5), ("weibull", 1.5), ("transit", 0.5)] {
         let label = format!("IOV infusion, {kernel} {shape}");
@@ -5396,6 +5401,7 @@ fn ss_only_subject(m: &CompiledModel, inf: bool) -> Subject {
 /// walk's `TAD` anchor follows every later cycle start (a virtual pulse before the record, and
 /// each cycle after the lagged arrival), as `dosing::tad_referent` does for the value.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_lagged_ss_dose_re_anchors_tad_at_every_later_cycle() {
     // ~77 s for the three cells locally; the plain-`TAD` bolus is contained in the combined
     // clock's bolus, so it runs under `slow-tests` only.
@@ -6084,6 +6090,7 @@ fn modified_release_plan_agrees_with_its_ode_twin() {
 /// LTBS log before the `obs_scale` quotient in `apply_expression_scale` and the `V` cells move
 /// by O(1).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn first_order_kernel_with_obs_scale_under_ltbs_matches_reconverged_fd() {
     for scale in ["V", "10.0"] {
         for eta_v in [true, false] {
