@@ -11632,6 +11632,106 @@ fn a_binding_quadratics_root_in_odes_does_not_cancel() {
     assert_eq!(du[2], 3.0);
 }
 
+/// `R(x) = x + sqrt(x*x + c)` without cancellation, for the #2846 spelling tests.
+fn stable_root(x: f64, c: f64) -> f64 {
+    let s = (x * x + c).sqrt();
+    if x < 0.0 {
+        c / (s - x)
+    } else {
+        x + s
+    }
+}
+
+/// Every spelling `[odes]` rewrites (#2846), at both signs of `B = z − 4e7`, so each one's
+/// cancelling side is probed: the halved and divided forms, `S − B`, `−B + S`, `B − S`,
+/// `−B − S`, the complex-concentration form `B − sqrt(B² − D)`, and `S` held in an
+/// intermediate (with `B` written inline, and through an intermediate of its own).
+#[test]
+fn every_rewritten_root_spelling_does_not_cancel() {
+    let (b, s) = ("(z - 4e7)", "sqrt((z - 4e7) * (z - 4e7) + 1.2e5 * z)");
+    let cases: Vec<(String, fn(f64, f64, f64) -> f64)> = vec![
+        (format!("0.5 * {b} + 0.5 * {s}"), |b, c, _| 0.5 * stable_root(b, c)),
+        (format!("{b} / 2 + {s} / 2"), |b, c, _| stable_root(b, c) / 2.0),
+        (format!("{s} - {b}"), |b, c, _| stable_root(-b, c)),
+        (format!("-{b} + {s}"), |b, c, _| stable_root(-b, c)),
+        (format!("{b} - {s}"), |b, c, _| -stable_root(-b, c)),
+        (format!("-{b} - {s}"), |b, c, _| -stable_root(b, c)),
+        // `Bq = z + 4e7 > 0`, `D = 1.6e8·z`: `Bq − sqrt(Bq² − D)` cancels where `D ≪ Bq²`.
+        ("(z + 4e7) - sqrt((z + 4e7)^2 - 1.6e8 * z)".into(), |_, _, z| {
+            -stable_root(-(z + 4e7), -1.6e8 * z)
+        }),
+    ];
+    let mut lines: Vec<String> = Vec::new();
+    let mut states: Vec<String> = Vec::new();
+    for (i, (rhs, _)) in cases.iter().enumerate() {
+        let z = format!("z{i}");
+        lines.push(format!("d/dt({z}) = {}", rhs.replace('z', &z)));
+        states.push(z);
+    }
+    // A root held in an intermediate, `B` inline; then `B` through an intermediate too.
+    lines.push("S1 = sqrt((h - 4e7) * (h - 4e7) + 1.2e5 * h)".into());
+    lines.push("d/dt(h) = (h - 4e7) + S1".into());
+    lines.push("Bw = w - 4e7".into());
+    lines.push("Sw = sqrt(Bw * Bw + 1.2e5 * w)".into());
+    lines.push("d/dt(w) = Bw + Sw".into());
+    states.extend(["h".to_string(), "w".to_string()]);
+    let spec = build_ode_spec(&lines, &states, Some("h"), &[], &[], &[]).expect("parses");
+    let params = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+    let mut du = vec![0.0; states.len()];
+    let mut worst = 0.0f64;
+    for z in [0.4_f64, 1e8] {
+        let (bv, c) = (z - 4e7, 1.2e5 * z);
+        (spec.rhs)(&vec![z; states.len()], &params, 0.0, &mut du);
+        let want: Vec<f64> = cases
+            .iter()
+            .map(|(_, f)| f(bv, c, z))
+            .chain([stable_root(bv, c), stable_root(bv, c)])
+            .collect();
+        for (i, (got, want)) in du.iter().zip(&want).enumerate() {
+            let rel = ((got - want) / want).abs();
+            assert!(rel.is_finite(), "z = {z}, {}: {got} vs {want}", states[i]);
+            worst = worst.max(rel);
+        }
+    }
+    eprintln!("worst relative error {worst:.2e}");
+    assert!(worst < 1e-14, "worst relative error {worst:.2e}");
+}
+
+/// A root held in an intermediate is rewritten only where every read of it sees the `B` it
+/// was computed from (#2846): here `B2` is reassigned after `S2`, so `B2 + S2` is not a
+/// root and must keep its value as written.
+#[test]
+fn a_held_root_is_not_rewritten_once_its_b_is_reassigned() {
+    let lines: Vec<String> = vec![
+        "B2 = v - 4e7".into(),
+        "S2 = sqrt(B2 * B2 + 1.2e5 * v)".into(),
+        "B2 = v".into(),
+        "d/dt(v) = B2 + S2".into(),
+    ];
+    let spec =
+        build_ode_spec(&lines, &["v".to_string()], Some("v"), &[], &[], &[]).expect("parses");
+    let params = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+    let mut du = vec![0.0];
+    let v = 0.4_f64;
+    (spec.rhs)(&[v], &params, 0.0, &mut du);
+    let b = v - 4e7;
+    let as_written = v + (b * b + 1.2e5 * v).sqrt();
+    assert_eq!(du[0].to_bits(), as_written.to_bits(), "{} vs {as_written}", du[0]);
+}
+
+/// The intermediates the rewrite adds are not names a user wrote, so the undefined-name
+/// message, which lists the defined ones, leaves them out.
+#[test]
+fn the_rewrites_intermediates_stay_out_of_the_undefined_name_message() {
+    let lines: Vec<String> =
+        vec!["d/dt(z) = (z - 4e7) + sqrt((z - 4e7) * (z - 4e7) + 1.2e5 * z) + NOPE".into()];
+    let Err(msg) = build_ode_spec(&lines, &["z".to_string()], Some("z"), &[], &[], &[]) else {
+        panic!("an undefined name must fail")
+    };
+    assert!(msg.contains("NOPE") && msg.contains("defined: z"), "{msg}");
+    assert!(!msg.contains("@root"), "{msg}");
+}
+
 #[test]
 fn test_ode_reserved_builtin_name_collision_errors() {
     // A state / individual parameter / intermediate may not reuse a reserved

@@ -1109,11 +1109,13 @@ fn a_reused_native_jacobian_equals_a_fresh_one_bit_for_bit() {
 }
 
 /// The QSS-TMDD shape that motivated compiling `sqrt` (#2844), plus a bare `sqrt` of a state
-/// so the guard's inputs reach it directly. `x3` is split in halves so that the #2846 root
-/// rewrite leaves it as written: these tests are about `sqrt`, not that rewrite.
+/// so the guard's inputs reach it directly. `x3` halves its terms in two different spellings
+/// (`/ 2` and `0.5 *`), which the #2846 root rewrite does not match: these tests are about
+/// `sqrt`, not that rewrite, and the rewrite's division would put `Dual2`'s `a · (1/b)` a ulp
+/// off the `f64` value they compare bit for bit.
 const SQRT_ODES: &str = "  d/dt(x1) = sqrt(x1)
   d/dt(x2) = sqrt(x2 - A) * B
-  d/dt(x3) = 0.5 * (x3 - x2 - C) + 0.5 * sqrt((x3 - x2 - C) * (x3 - x2 - C) + 4 * C * x3)";
+  d/dt(x3) = (x3 - x2 - C) / 2 + 0.5 * sqrt((x3 - x2 - C) * (x3 - x2 - C) + 4 * C * x3)";
 
 /// `sqrt` at its guard, on every route: the `f64` lane VM, the generic interpreter on the
 /// duals, the register code and the native code, bit for bit — at a negative argument, `0`,
@@ -1300,6 +1302,55 @@ fn the_rewritten_quadratic_roots_derivative_does_not_cancel() {
         assert!(off > 100.0 * BOUND, "axis {axis}: the as-written form is off by only {off:.2e}");
     }
     assert!(worst < BOUND, "worst relative error {worst:.2e}");
+}
+
+/// A root nested in another root's `B` (#2846): written inline, each level holds three copies
+/// of the one below, so the text grows 3^depth. The rewrite binds `B` and `C` once each, so
+/// the compiled program grows by the same number of ops per level, and its value at a point
+/// where nothing cancels is the nested root's. (Before `B` was bound, each level copied it
+/// about ten times.)
+#[test]
+fn nested_roots_compile_to_a_program_linear_in_depth() {
+    let level = |inner: &str| {
+        let b = format!("({inner} - 3)");
+        format!("({b} + sqrt({b} * {b} + 2 * x2))")
+    };
+    let ops = |depth: usize| -> (usize, f64) {
+        let mut e = "x1".to_string();
+        for _ in 0..depth {
+            e = level(&e);
+        }
+        let prog = program(&format!("  d/dt(x1) = {e}\n  d/dt(x2) = 0\n  d/dt(x3) = 0"));
+        let n = prog
+            .stmts
+            .iter()
+            .map(|s| match s {
+                Statement::AssignBc(_, bc) | Statement::DiffEqBc(_, bc) => bc.ops.len(),
+                other => panic!("unexpected statement {other:?}"),
+            })
+            .sum();
+        let reg = prog.reg.as_ref().expect("compiles");
+        let p = vec![0.5; crate::types::MAX_PK_PARAMS + 2];
+        let mut du = vec![9.0; 3];
+        reg.run(
+            &[7.0, 1.5, 0.0],
+            &p,
+            &[1.75, 0.0, 0.0, f64::EPSILON],
+            &mut du,
+            &mut vec![0.0; reg.n_regs()],
+        );
+        (n, du[0])
+    };
+    let (n1, n2, n3) = (ops(1), ops(2), ops(3));
+    assert_eq!(n3.0 - n2.0, n2.0 - n1.0, "ops per level: {n1:?} {n2:?} {n3:?}");
+    let mut want = 7.0f64;
+    for _ in 0..3 {
+        let b = want - 3.0;
+        want = b + (b * b + 2.0 * 1.5).sqrt();
+    }
+    let rel = ((n3.1 - want) / want).abs();
+    eprintln!("ops {} {} {}, depth-3 relative error {rel:.2e}", n1.0, n2.0, n3.0);
+    assert!(rel < 1e-14, "{} vs {want}", n3.1);
 }
 
 /// `d/dt(x1) = <f>(x1)` recorded through `apply_unary` (the interpreter, over the recording

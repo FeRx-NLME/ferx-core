@@ -359,6 +359,22 @@ fn a_moving_switch_with_meeting_arms_stays_analytic() {
     );
 }
 
+/// Arms that meet at the switch and hold a binding quadratic's root (#2846): `[odes]` rewrites
+/// the root through `abs`, which the sampled proof refuses, so the switches are read off the
+/// equations as written and this one stays exempt.
+#[test]
+fn meeting_arms_holding_a_rewritten_root_stay_analytic() {
+    let root = "0.5 * ((a - 2) + sqrt((a - 2) * (a - 2) + 8 * a))";
+    assert_analytic(
+        &model(
+            TLAG,
+            "LAGT = TLAG",
+            &format!("if (tau > LAGT) -KE * {root} * (1 + tau - LAGT) else -KE * {root}"),
+        ),
+        "a root in arms that meet",
+    );
+}
+
 /// A switch moved through a state: the condition itself names no parameter.
 #[test]
 fn a_switch_moved_through_a_state_is_located() {
