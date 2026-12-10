@@ -380,6 +380,11 @@ impl Func {
     /// below 1 on a concentration that starts at zero never took a stiff step (#3158). The power
     /// runs on `1` at the zero base, so the discarded arm stays finite, and there `y·1^(y−1)`
     /// is already the `1` that `y = 1` keeps.
+    ///
+    /// The flat `0` assumes the base has no sensitivity where it is exactly 0, as a state before
+    /// its first input does. A base that reaches exactly 0 while depending on a parameter gets a
+    /// finite, quietly wrong slope here, where the literal slope declined it to finite
+    /// differences (#3170 review).
     fn powf_base_slope(&mut self, x: V, y: V) -> V {
         let (z, one) = (self.k(0.0), self.k(1.0));
         let at0 = self.push(Inst::Cmp(Cc::Eq, x, z));
@@ -1303,6 +1308,22 @@ pub(super) fn dedup_calls(f: &Func, prefix: usize) -> (Func, usize) {
     (out, kept_prefix)
 }
 
+/// `ln x` of a power's base for the exponent's derivative, and whether it applies (`x > 0`).
+/// The log runs on `1` where it does not, so the arm a select discards stays finite: a zero
+/// adjoint through `ln 0` is `0·(−∞) = NaN`, which declined the second-order pass at any exponent
+/// (#3173).
+///
+/// That pass is the reverse *of* [`tangent`], so only `tangent`'s arm needs it. [`reverse`]'s
+/// arm uses it to mirror `tangent`: the forward over a reverse (`tangent_reverse_rows`) takes
+/// the selected arm's tangent, and its bits are the same with the raw `ln` (probed at x = 0,
+/// y = 0.5 and 1.6, #3170 review r2).
+fn pow_ln_base(b: &mut Func, x: V) -> (V, V) {
+    let (z, one) = (b.k(0.0), b.k(1.0));
+    let pos = b.push(Inst::Cmp(Cc::Gt, x, z));
+    let safe = b.push(Inst::Select(pos, x, one));
+    (b.push(Inst::Call1(Shim1::Ln, safe)), pos)
+}
+
 /// The reverse pass of a forward [`Func`] of `n` arguments: a function of `2n` arguments
 /// whose argument `n + a` is the adjoint buffer of argument `a`, laid out like it.
 ///
@@ -1493,11 +1514,10 @@ pub(super) fn reverse(fwd: &Func) -> Func {
                 let yp = b.powf_base_slope(fw(x), fw(y));
                 let dx = b.push(Inst::Mul(g, yp));
                 acc(&mut b, &mut adj, live, x, dx, false);
-                let lx = b.push(Inst::Call1(Shim1::Ln, fw(x)));
+                let (lx, pos) = pow_ln_base(&mut b, fw(x));
                 let rl = b.push(Inst::Mul(map[i], lx));
                 let dy = b.push(Inst::Mul(g, rl));
                 let z = b.k(0.0);
-                let pos = b.push(Inst::Cmp(Cc::Gt, fw(x), z));
                 let dy = b.push(Inst::Select(pos, dy, z));
                 acc(&mut b, &mut adj, live, y, dy, false);
             }
@@ -1697,10 +1717,9 @@ pub(super) fn tangent(f: &Func, k: usize, prefix: usize) -> (Func, usize) {
             Inst::Powf(x, y) if t(x).is_some() || t(y).is_some() => {
                 // As the reverse: `y·x^(y−1)` (`0` at `x = 0`) and, for `x > 0`, `r·ln x`.
                 let dx = b.powf_base_slope(fw(x), fw(y));
-                let lx = b.push(Inst::Call1(Shim1::Ln, fw(x)));
+                let (lx, pos) = pow_ln_base(&mut b, fw(x));
                 let rl = b.push(Inst::Mul(map[i], lx));
                 let z = b.k(0.0);
-                let pos = b.push(Inst::Cmp(Cc::Gt, fw(x), z));
                 let dy = b.push(Inst::Select(pos, rl, z));
                 lin(&mut b, k, &[(t(x), Some(dx), false), (t(y), Some(dy), false)])
             }
