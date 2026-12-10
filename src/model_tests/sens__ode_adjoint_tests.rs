@@ -3361,6 +3361,7 @@ fn time_varying_obs_scale_matches_reconverged_fd_on_every_recorder() {
 /// Regression: the ODE event walk's scale put back on observation 0's parameters (the
 /// `record_ode` mutation that reddens `ode = true, iov = false` above) reddens this one.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn time_varying_obs_scale_on_the_ig_twin_matches_reconverged_fd() {
     let model = parse_model_string(
         "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
@@ -9979,6 +9980,7 @@ const SDE_PARITY_BOUND: f64 = 1e-5;
 /// `ekf_rows` in f64. Dies when the variance rows are dropped (the gradient then misses
 /// the diffusion θ and σ's `p_obs` path) or when σ is held constant in the filter.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_adjoint_matches_reconverged_finite_differences() {
     let (model, s) = sde_fixture();
     assert!(in_scope(&model, &s));
@@ -10090,6 +10092,7 @@ fn sde_variant(variant: &str) -> (CompiledModel, Subject) {
 /// rows, so the quadrature gradient matches the reconverged finite-difference oracle of
 /// production's AGQ objective. Dies when a node's variance rows are dropped or held.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_laplace_and_agq_match_reconverged_fd() {
     let (model, s) = sde_fixture();
     for (n_agq, exact) in [(1, true), (3, true), (3, false)] {
@@ -10109,6 +10112,7 @@ fn sde_laplace_and_agq_match_reconverged_fd() {
 /// the mode 4.5e-9 and the FOCEI gap to 1.7e-6 (3.5e-7 pinned), with the exact matrix and
 /// gradient bit-identical between the two at any one mode.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_covariance_hessian_matches_fd_of_the_gradient() {
     let (model, s) = sde_fixture();
     for (objective, bound) in [
@@ -10208,6 +10212,7 @@ fn pointwise_rel_gap(a: &[f64], b: &[f64]) -> f64 {
 /// dropped the row identically before #3126, and parity was 3.4e-7 green); the side checks are
 /// what make a one-sided change red.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_row_variance_is_on_both_sides_of_the_twin() {
     for variant in ["magnitude", "power", "iiv", "ipred"] {
         let (model, s) = sde_row_fixture(variant);
@@ -10304,6 +10309,7 @@ fn sde_iiv_on_ruv_inner_gradient_and_hessian_carry_the_filter_r() {
 /// of the exact gradient, EBE re-found (`hessian_gaps_for`). Dies when the row is dropped from
 /// the recording's `r_of` (the covariance plan replays the same recording).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_magnitude_row_covariance_hessian_matches_fd_of_the_gradient() {
     let (model, s) = sde_row_fixture("magnitude");
     // Measured 1.9e-8 (FOCE, frozen-variance mode unpolished) and 5.1e-11 (FOCEI), macOS
@@ -10487,6 +10493,7 @@ fn sde_per_row_inner_gradients_match_fd_of_the_production_objective() {
 /// covariates, `W_SDE_TV_COVARIATE`). IOV and an output scale are refused before a fit
 /// (`E_SDE_INCOMPATIBLE`, #1285; the parser's `[scaling]` refusal).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_tv_subject_matches_reconverged_fd() {
     let (model, s) = sde_variant("tv");
     assert!(in_scope(&model, &s), "tv: must be served");
@@ -10554,6 +10561,7 @@ fn sde_fixed_eta_scores_match_fd() {
 /// same subject's non-SS one, and so is `p_obs`' diffusion path through the carried
 /// covariance).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_steady_state_dose_matches_reconverged_finite_differences() {
     let (model, plain) = sde_fixture();
     let mut s = plain.clone();
@@ -10731,18 +10739,21 @@ fn sde_moving_window_parity(case: &str, focei_bound: f64, agq_bound: f64) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_modeled_duration_matches_reconverged_finite_differences() {
     // Measured on Linux: FOCEI 4.5e-8, AGQ 3.6e-10; about 10× headroom on the larger.
     sde_moving_window_parity("D1", 5e-7, 5e-7);
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_modeled_rate_matches_reconverged_finite_differences() {
     // Measured on Linux: FOCEI 2.1e-8, AGQ 3.9e-9.
     sde_moving_window_parity("R1", 5e-7, 5e-7);
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_rate_defined_infusion_under_f_matches_reconverged_finite_differences() {
     // Measured on Linux: FOCEI 2.1e-8, AGQ 1.7e-9.
     sde_moving_window_parity("F1", 5e-7, 5e-7);
@@ -10757,6 +10768,7 @@ fn sde_rate_defined_infusion_under_f_matches_reconverged_finite_differences() {
 /// 0.004 h from the record at 2.4, where the objective's `H` has a kink inside the oracle's
 /// difference quotient (measured: 6.0e-4 at 2.47, 1.1e-8 at 2.3, 2.5e-8 at 2.62).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_steady_state_moving_windows_match_reconverged_finite_differences() {
     // The longest unit test in the crate: 497 s for the six cells locally (one thread, 60-100 s
     // each), a floor under its coverage shard. Per PR: the modeled duration (the kink-adjusted
@@ -14382,6 +14394,7 @@ fn a_polished_gradient_across_the_switch_matches_reconverged_fd_at_its_mode() {
 /// ‖∇‖ 5.7e-7, and the warm solve stops short: 1.4e-8 on the transit fixture, 8.1e-10 on the IG
 /// one (macOS arm64).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_warm_ode_resolve_completes_a_small_move_of_its_mode() {
     use crate::estimation::inner_optimizer::{
         find_ebe_cached, InnerSolvePolicy, PrevEtas, LAST_INITIAL_HESSIAN,

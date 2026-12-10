@@ -18,6 +18,7 @@ pub ferx_model::columns::ColumnMatch::None
 pub ferx_model::columns::ColumnMatch::One(V)
 pub fn ferx_model::columns::ambiguous_column_message(head: &str, noun: &str, names: &[&str]) -> alloc::string::String
 pub fn ferx_model::columns::column_match<'k, V>(entries: impl core::iter::traits::collect::IntoIterator<Item = (&'k str, V)>, read: &str) -> ferx_model::columns::ColumnMatch<'k, V>
+pub fn ferx_model::columns::record_column<S: core::convert::AsRef<str>>(headers: &[S], role: &str) -> core::result::Result<core::option::Option<usize>, alloc::string::String>
 pub fn ferx_model::covariate_stats::assert_covariate_model_bound(model: &ferx_model::types::CompiledModel) -> core::result::Result<(), alloc::string::String>
 pub fn ferx_model::covariate_stats::bind_covariate_stats(parsed: &mut ferx_model::types::ParsedModel, model_text: &str, population: &ferx_model::types::Population) -> core::result::Result<(), ferx_model::diagnostics::EngineError>
 pub enum ferx_model::diagnostics::Severity

@@ -468,6 +468,7 @@ fn a_stiff_ode_fit_reports_the_solver_decisions() {
 /// …and a model the probe reads as non-stiff stays silent, so the diagnostic does not become
 /// noise every ODE fit prints.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_benign_ode_fit_reports_nothing() {
     let model = two_state_model(0.1);
     let pop = population();

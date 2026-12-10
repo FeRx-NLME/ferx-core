@@ -871,6 +871,7 @@ fn the_escalation_note_does_not_offer_rk45_as_a_safe_pin() {
 /// Measured end-to-end as well as on the helper: the `ode_model` fixture pins `rk45`, and the
 /// message it produces says `rk45`.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_reported_ode_method_is_the_models_own_not_the_fitoptions_default() {
     let m = ode_model(1e5, 20);
     assert_ne!(
@@ -1069,6 +1070,7 @@ fn the_production_scope_sites_are_the_phases_this_enum_lists() {
 /// Each arm carries a **control**: the same call on a model or population without that defect
 /// must not report it, so no arm can pass on an implementation that pushes a constant.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_bundle_carries_every_model_and_data_source_fit_carries() {
     // (2) `Population::warnings` — the data reader's own findings.
     let m = analytic_model();
@@ -1174,6 +1176,7 @@ fn experimental_feature_fixture() -> (CompiledModel, Population) {
 /// `check_model_options` and not through `predict_diag`. Without the first arm this would pass
 /// on a model that simply never raises it.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_bundle_excludes_the_findings_that_are_about_a_fit() {
     let m = parse_model_string(
         "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  theta TVV(20.0, 0.001, 500.0)\n  \

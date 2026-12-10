@@ -52,6 +52,7 @@ fn ofv(method: &str, tvkon: f64) -> f64 {
 
 /// Four evaluations of a stiff 30-subject ODE model.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn auto_keeps_the_tmdd_segment_on_its_stiff_stepper() {
     for (tvkon, reference) in [(1.326, 1353.9916370867804), (1.340, 1420.1087978454166)] {
         let (auto, rodas4) = (ofv("auto", tvkon), ofv("rodas4", tvkon));
