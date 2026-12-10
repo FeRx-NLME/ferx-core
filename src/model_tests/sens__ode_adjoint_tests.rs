@@ -1114,20 +1114,6 @@ const ODE_MOVING_CONTINUOUS_SWITCH: &str = r#"
   DV ~ additive(ADD)
 "#;
 
-/// The packed gradient of `ODE_MOVING_CONTINUOUS_SWITCH` with its feedback written as `form`,
-/// at that form's own mode.
-fn moving_switch_gradient(form: &str) -> Vec<f64> {
-    let src = ODE_MOVING_CONTINUOUS_SWITCH.replace("(if (r < C0) (C0 / r)^G else 1.0)", form);
-    let model = tight(parse_model_string(&src).unwrap());
-    let s = moving_switch_subject(&model);
-    assert!(in_scope(&model, &s), "`{form}` must be served");
-    let params = moved_params(&model);
-    let x = pack_params(&params);
-    let eta = ebe_for(&model, &s, &params, 1e-10, true);
-    subject_adjoint_packed_gradient(&model, &s, &params, &x, eta.as_slice(), true)
-        .expect("in adjoint scope")
-}
-
 /// Two doses, so the second lands on a depressed, rebounding `r`.
 fn moving_switch_subject(model: &CompiledModel) -> Subject {
     subject(
@@ -1141,23 +1127,20 @@ fn moving_switch_subject(model: &CompiledModel) -> Subject {
     )
 }
 
-/// An `if` whose arms meet at the switch is served by the exact derivatives although every η
-/// moves the switching time, so it must be the same function as its `max` twin. They agree to
-/// roundoff, not bit for bit: `max` raises `1.0` to `G` where the `if` writes `1.0`.
+/// A kink at a moving switch, against reconverged FD: the arms meet, so the state's first-order
+/// sensitivities are continuous, but its second-order ones jump, and FOCEI's gradient reads
+/// those through `log|H|`. Branch-wise derivatives miss the jump (#2713). The `max` twin is
+/// held to the `if`'s gradient: FD of its own objective is too noisy to be an oracle (4.0e-4).
 ///
-/// The reference for the value is the smoothed kink, not FD: central FD of the objective across
-/// this kink reads -0.187 for `if` and -0.117 for the `abs` spelling of one function at `x[0]`,
-/// more than the gap below, while the smoothed adjoint moves by under 1e-3 of `1 + |g|` from
-/// `eps = 3e-3` to `1e-4`, and matched its own FD to 3e-7 at `eps = 0.1`. Against it the gap is
-/// 9.5e-3 of `1 + |g|`, because a kink is not exact to second order and FOCEI's gradient reads
-/// second derivatives. That inexactness is shared with `max` and `abs`, and is measured here
-/// so it cannot widen unseen.
-///
-/// Regression caught: the twins parting (a change to one arm's differentiation), or the gap
-/// widening beyond the measured value.
+/// Regression caught: a continuous select exempted from event location again, as an `if` or as
+/// the conditional `max` desugars to (either reads 9.7e-3).
 #[test]
-fn ode_continuous_moving_switch_matches_its_max_twin_and_the_smoothed_limit() {
-    let model = tight(parse_model_string(ODE_MOVING_CONTINUOUS_SWITCH).unwrap());
+fn ode_continuous_moving_switch_matches_reconverged_fd() {
+    let fixture = |form: &str| {
+        let src = ODE_MOVING_CONTINUOUS_SWITCH.replace("(if (r < C0) (C0 / r)^G else 1.0)", form);
+        with_tol(parse_model_string(&src).unwrap(), 1e-12, 1e-14)
+    };
+    let model = fixture("(if (r < C0) (C0 / r)^G else 1.0)");
     let s = moving_switch_subject(&model);
     let theta = &model.default_params.theta;
     let eta = [0.1, -0.05];
@@ -1167,31 +1150,25 @@ fn ode_continuous_moving_switch_matches_its_max_twin_and_the_smoothed_limit() {
     let below: Vec<bool> = preds.iter().map(|&r| r < c0).collect();
     let flips = below.windows(2).filter(|w| w[0] != w[1]).count();
     assert!(flips >= 2, "r = {preds:?} against C0 = {c0}");
+    let worst = fd_oracle(&model, &s, true);
+    // Measured 4.7e-6 on macOS arm64, about 20x headroom.
+    assert!(worst < 1e-4, "worst relative difference {worst:.2e}");
 
-    let got = moving_switch_gradient("(if (r < C0) (C0 / r)^G else 1.0)");
-    let twin = moving_switch_gradient("max(C0 / r, 1.0)^G");
-    // Four θ, two ω and σ: a shorter gradient would leave the loops below with less to check.
+    let gradient = |m: &CompiledModel| {
+        let p = moved_params(m);
+        let eta = ebe_for(m, &s, &p, 1e-12, true);
+        subject_adjoint_packed_gradient(m, &s, &p, &pack_params(&p), eta.as_slice(), true).unwrap()
+    };
+    let (got, twin) = (gradient(&model), gradient(&fixture("max(C0 / r, 1.0)^G")));
     assert_eq!(got.len(), 7, "{got:?}");
-    assert_eq!(twin.len(), 7, "{twin:?}");
     for (a, b) in got.iter().zip(&twin) {
-        assert!((a - b).abs() <= 1e-13 * (1.0 + b.abs()), "{got:?} {twin:?}");
+        // Measured 1.2e-6 on macOS arm64.
+        assert!((a - b).abs() <= 1e-5 * (1.0 + b.abs()), "{got:?} {twin:?}");
     }
-
-    let smooth =
-        moving_switch_gradient("(0.5 * (C0 / r + 1.0 + sqrt((C0 / r - 1.0)^2 + 1e-3 * 1e-3)))^G");
-    assert_eq!(smooth.len(), 7, "{smooth:?}");
-    let mut worst = 0.0f64;
-    for (a, b) in got.iter().zip(&smooth) {
-        assert!(a.is_finite() && b.is_finite(), "{got:?} {smooth:?}");
-        worst = worst.max((a - b).abs() / (1.0 + b.abs()));
-    }
-    assert!(worst < 2e-2, "worst relative difference {worst:.2e}");
 }
 
-/// The gradient on the route the exemption keeps, against reconverged FD. A kink defeats FD, so
-/// this fixture's arms also meet in value, slope and curvature: the `if` is `C²` across a
-/// switch every η moves, and FD is an oracle for it. The test above cannot see a wrong gradient
-/// common to its three spellings; this one can.
+/// As above with arms that also meet in slope and curvature: the `if` is `C²` across a switch
+/// every η moves.
 ///
 /// Regression caught: the served derivatives parting from the function.
 #[test]

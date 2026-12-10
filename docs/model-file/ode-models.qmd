@@ -64,17 +64,14 @@ Expressions can reference:
   Values change too, by about the solver tolerance: a step no longer straddles
   the switch. A model without a moving switch is integrated exactly as before.
 
+  A switch that is continuous there is located as well: `min`, `max`, `clamp`, or an
+  inline `if` whose arms meet, such as the Friberg feedback
+  `if (rb < CIRC0) (CIRC0 / rb)^0.16 else 1.0`. The right-hand side does not jump, but
+  its slope does, and the FOCEI gradient reads that (#2713). A kink written with `abs`
+  is not located, so its gradient is inexact: write it with `if`, `min` or `max`.
+
   Nothing is located for a clock or a state that no parameter reaches against a
-  literal (`if (TIME > 24)`), a comparison by `==` or `!=`, `min`, `max`, `clamp`
-  with literal bounds, or an inline `if` whose arms meet at its switch, such as
-  the Friberg feedback `if (rb < CIRC0) (CIRC0 / rb)^0.16 else 1.0`, where both
-  arms are 1 at `rb = CIRC0`: a right-hand side continuous at the switch puts no
-  jump in the first-order sensitivities. Its gradient is still inexact to second
-  order, by about 1% on a measured feedback model. ferx checks the arms by
-  evaluating them at points on the switch, and locates the switch when it
-  cannot: for a compound condition, a nested `if`, `mod`, any function other than
-  `log` and `sqrt`, a condition that is not linear in what it reads, or an arm so
-  steep that rounding hides the gap at the switch.
+  literal (`if (TIME > 24)`), or a comparison by `==` or `!=`.
 
 ### `TAD` before the first dose arrives
 
