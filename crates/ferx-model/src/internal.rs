@@ -1415,6 +1415,7 @@ pub trait EtaDensityInternal: sealed::Sealed + Sized {
     fn kind(&self) -> DensityKind;
     fn is_truncated(&self) -> bool;
     fn has_margins(&self) -> bool;
+    fn diagonal_omega(&self) -> bool;
     fn local_mstep_group(&self) -> Self;
     fn normal_copula_group(etas: Vec<usize>) -> Self;
     #[cfg(any(test, feature = "test-support"))]
@@ -1440,6 +1441,9 @@ impl EtaDensityInternal for EtaDensity {
     fn has_margins(&self) -> bool {
         !self.margins.is_empty()
     }
+    fn diagonal_omega(&self) -> bool {
+        self.diagonal_omega()
+    }
     /// A density group with local η and shape indices for the M-step score.
     fn local_mstep_group(&self) -> Self {
         Self {
@@ -1449,6 +1453,7 @@ impl EtaDensityInternal for EtaDensity {
             trunc: self.trunc,
             margins: self.margins.clone(),
             log_anchors: Vec::new(),
+            family: self.family.clone(),
         }
     }
     fn normal_copula_group(etas: Vec<usize>) -> Self {
@@ -1459,11 +1464,20 @@ impl EtaDensityInternal for EtaDensity {
             shape_thetas: Vec::new(),
             trunc: None,
             log_anchors: Vec::new(),
+            family: None,
         }
     }
     #[cfg(any(test, feature = "test-support"))]
     fn test_group(kind: DensityKind, etas: Vec<usize>, shape_thetas: Vec<usize>) -> Self {
-        Self { kind, etas, shape_thetas, trunc: None, margins: Vec::new(), log_anchors: Vec::new() }
+        Self {
+            kind,
+            etas,
+            shape_thetas,
+            trunc: None,
+            margins: Vec::new(),
+            log_anchors: Vec::new(),
+            family: None,
+        }
     }
 }
 
