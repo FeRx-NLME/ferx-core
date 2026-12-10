@@ -4347,25 +4347,49 @@ fn the_subjects_a_cold_solve_lost_are_the_material_ones_largest_first() {
 #[test]
 fn the_start_dependence_warning_names_the_subjects() {
     let ids: Vec<String> = ["53", "250"].map(String::from).to_vec();
-    let w = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids).expect("2.3 is material");
+    let w = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids, 0).expect("2.3 is material");
     assert!(w.contains("2.3190 OFV units worse"), "{w}");
     assert!(w.contains("(4312.0927 vs the reported 4309.7737), on 2 subjects (53, 250)."), "{w}");
     assert!(w.contains("lowest-scoring candidate, subject by subject"), "{w}");
 
-    let one = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids[..1]).unwrap();
+    let one = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids[..1], 0).unwrap();
     assert!(one.contains("on 1 subject (53)."), "{one}");
 
-    let nobody = ebe_start_dependence_warning(4312.0927, 4309.7737, &[]).unwrap();
+    let nobody = ebe_start_dependence_warning(4312.0927, 4309.7737, &[], 0).unwrap();
     assert!(nobody.contains("4309.7737). The reported fit"), "{nobody}");
     assert!(!nobody.contains(", on "), "{nobody}");
 
     // The list is capped, and the count still covers everyone.
     let many: Vec<String> = (0..12).map(|i| i.to_string()).collect();
-    let w = ebe_start_dependence_warning(4312.0927, 4309.7737, &many).unwrap();
+    let w = ebe_start_dependence_warning(4312.0927, 4309.7737, &many, 0).unwrap();
     assert!(w.contains("on 12 subjects (0, 1, 2, 3, 4, 5, 6, 7, 8, 9 and 2 more)."), "{w}");
 
     // A reproduction stays silent even with names in hand.
-    assert!(ebe_start_dependence_warning(4309.7737, 4309.7737, &ids).is_none());
+    assert!(ebe_start_dependence_warning(4309.7737, 4309.7737, &ids, 0).is_none());
+}
+
+/// #2713: a cold EBE that is the likelier one settles which of the two causes it is, so the
+/// message drops both the question and the inner-loop advice. Both sides of the gate.
+#[test]
+fn the_start_dependence_warning_says_when_the_cold_ebes_are_likelier() {
+    let ids: Vec<String> = ["53", "250", "7"].map(String::from).to_vec();
+    let clauses = [
+        ("For 2 of these subjects the cold EBEs are the likelier ones", true),
+        ("only through its curvature term", true),
+        ("cannot close that part of the gap", true),
+        ("`method = saem`", true),
+        ("Either the individual objective has more than one mode", false),
+        ("the inner loop cannot reach it from a cold start", false),
+        ("tells the two apart", false),
+    ];
+    for likelier in [0, 2] {
+        let w = ebe_start_dependence_warning(12.0, 10.0, &ids, likelier).unwrap();
+        for (clause, if_likelier) in clauses {
+            assert_eq!(w.contains(clause), (likelier > 0) == if_likelier, "{clause}: {w}");
+        }
+        assert!(w.contains("the EBEs — and the diagnostics built on them"), "{w}");
+        assert!(w.contains("depend on where the inner loop starts"), "{w}");
+    }
 }
 
 /// The #2013 warning names EBEs the cold solve moved. A subject another candidate
@@ -4377,6 +4401,7 @@ fn the_screen_warning_keeps_every_subject_still_on_its_cold_ebes() {
     let pick = |lost: &[&str], cold_replaced: bool| FinalPick {
         reported: (Vec::new(), Vec::new(), Vec::new(), 0.0),
         cold_lost_ids: lost.iter().map(|s| s.to_string()).collect(),
+        cold_likelier: 0,
         cold_replaced,
     };
     let moved = || vec!["53".to_string(), "504".to_string()];
@@ -4410,10 +4435,10 @@ fn a_non_finite_cold_solve_is_its_own_verdict() {
 fn the_start_dependence_warning_reports_what_was_measured() {
     // Silent when the cold solve reproduces the reported objective — this is what keeps
     // the warning off ordinary fits.
-    assert!(ebe_start_dependence_warning(-174.91, -174.91, &[]).is_none());
-    assert!(ebe_start_dependence_warning(-200.0, -174.91, &[]).is_none());
+    assert!(ebe_start_dependence_warning(-174.91, -174.91, &[], 0).is_none());
+    assert!(ebe_start_dependence_warning(-200.0, -174.91, &[], 0).is_none());
 
-    let w = ebe_start_dependence_warning(-167.95, -174.91, &[]).expect("6.96 is material");
+    let w = ebe_start_dependence_warning(-167.95, -174.91, &[], 0).expect("6.96 is material");
     assert!(w.contains("6.9600"), "the gap belongs in the message: {w}");
     assert!(w.contains("-167.9500") && w.contains("-174.9100"), "{w}");
     // It must not diagnose multimodality on its own: the regression fixture for this
@@ -4426,7 +4451,7 @@ fn the_start_dependence_warning_reports_what_was_measured() {
     );
 
     // The non-finite arm gets its own message, and it is not silent.
-    let nf = ebe_start_dependence_warning(f64::NAN, -174.91, &[]).expect("NaN must be reported");
+    let nf = ebe_start_dependence_warning(f64::NAN, -174.91, &[], 0).expect("NaN must be reported");
     assert!(nf.contains("non-finite objective"), "{nf}");
 
     // Both arms carry the token that classifies them, so a consumer branching on

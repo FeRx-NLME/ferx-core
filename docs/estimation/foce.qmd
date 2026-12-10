@@ -1246,6 +1246,14 @@ individual objective, and the EBEs the fit keeps scored lower on the OFV only th
 So a reported η̂ can be a mode the Sobol screen would have moved a subject away from. Those
 subjects are the ones the warning names; read their `IPRED` and `IWRES` with that in mind.
 
+For a FOCEI fit without IOV, the warning says how many of them this applies to. For those
+subjects, a larger `inner_maxiter` or `inner_restarts` cannot close the gap. It can also keep a
+fit from ever being reported as converged, because the OFV then depends on the path the EBEs took:
+on a neutropenia model with 512 subjects, the optimizer's best OFV was −509.94, but −500.95 with
+the EBEs re-solved cold
+([#2713](https://github.com/FeRx-NLME/ferx-core/issues/2713)). SAEM does not depend on a single
+mode per subject, so it is the method to compare such a fit with.
+
 #### The comparison as a diagnostic {#final-ebes-diagnostic}
 
 A cold re-solve that lands materially worse — or returns no usable number at all — raises the

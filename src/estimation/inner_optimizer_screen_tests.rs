@@ -949,7 +949,81 @@ fn the_cold_gap_names_nobody_under_agq() {
                 names,
                 "{method:?} adopt {adopt}: {worse}"
             );
+            // #2713: the incumbent holds the deeper mode, so the cold EBEs are not likelier.
+            assert!(!worse.contains("likelier"), "{method:?} adopt {adopt}: {worse}");
         }
+    }
+}
+
+/// #2713: an incumbent at S1's shallower mode, made to win by a scaled `H`, is reported as
+/// such on both `adopt` arms. The straddle swaps the two modes, where the cold EBEs are not
+/// likelier, and FOCE, whose inner objective is not the one compared.
+#[test]
+fn the_cold_gap_says_when_the_cold_mode_is_the_likelier() {
+    use crate::estimation::outer_optimizer::{
+        final_ebe_check, final_inner_solve, score_final_ebes,
+    };
+    use crate::estimation::parameterization::compute_mu_k;
+
+    let (m, opts) = model(CONFIGS[0].omega);
+    let population = flip_flop_population();
+    let params = &m.default_params;
+    let mu_k = compute_mu_k(&m, &params.theta, opts.mu_referencing);
+    for (incumbent_screen, cold_screen, interaction, likelier) in
+        [(0, 100, true, true), (100, 0, true, false), (0, 100, false, false)]
+    {
+        let at = |screen: usize| FitOptions {
+            method: if interaction { EstimationMethod::FoceI } else { EstimationMethod::Foce },
+            interaction,
+            inner_screen: screen,
+            inner_twin_seed: false,
+            threads: Some(1),
+            ..opts.clone()
+        };
+        let o = at(incumbent_screen);
+        let mut s = final_inner_solve(&m, &population, params, &mu_k, None, &o);
+        s.h_mats[0] *= 0.01;
+        let incumbent = score_final_ebes(&m, &population, params, (s.etas, s.h_mats, s.kappas), &o);
+        for adopt in [false, true] {
+            let case = format!("{incumbent_screen} {cold_screen} {interaction} adopt {adopt}");
+            let (_, w) = final_ebe_check(
+                &m,
+                &population,
+                params,
+                incumbent.clone(),
+                adopt,
+                &at(cold_screen),
+                &mut true,
+            );
+            let worse = w.iter().find(|w| w.contains("units worse"));
+            let worse = worse.unwrap_or_else(|| panic!("{case}: the cold solve missed: {w:?}"));
+            assert!(worse.contains("on 1 subject (S1)"), "{case}: {worse}");
+            assert_eq!(
+                worse.contains("For 1 of these subjects the cold EBEs are the likelier"),
+                likelier,
+                "{case}: {worse}"
+            );
+        }
+    }
+}
+
+/// #2713: only the subjects the cold solve lost are counted, though every one here is likelier
+/// under its cold EBE.
+#[test]
+fn only_the_subjects_the_cold_solve_lost_are_counted_as_likelier() {
+    use crate::estimation::outer_optimizer::{cold_likelier_count, final_inner_solve};
+
+    let (m, opts) = model(CONFIGS[0].omega);
+    let population = flip_flop_population();
+    let params = &m.default_params;
+    let mu_k = vec![0.0; m.n_eta];
+    let cold = final_inner_solve(&m, &population, params, &mu_k, None, &opts).etas;
+    let other: Vec<_> = cold.iter().map(|e| e.add_scalar(0.5)).collect();
+    let all: Vec<String> = population.subjects.iter().map(|s| s.id.clone()).collect();
+    assert!(all.len() > 1);
+    for ids in [&all[..], &all[..1], &[]] {
+        let n = cold_likelier_count(&m, &population, params, &cold, &other, ids, &opts);
+        assert_eq!(n, ids.len());
     }
 }
 
@@ -1049,6 +1123,8 @@ fn the_nlopt_leg_names_the_subject_it_kept_off_the_cold_solve() {
     let kept = run(Some(0.01));
     let w = worse(&kept).unwrap_or_else(|| panic!("the cold solve missed S1: {kept:?}"));
     assert!(w.contains("on 1 subject (S1)"), "{w}");
+    // #2713: the held state is the cold solve's own mode with a scaled `H`, so neither is likelier.
+    assert!(!w.contains("likelier"), "{w}");
     assert_eq!(screen(&kept), None, "S1's reported EBEs are not the screen's");
 }
 
