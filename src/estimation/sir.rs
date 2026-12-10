@@ -29,7 +29,7 @@ use rand::{RngExt, SeedableRng};
 use rand_distr::{weighted::WeightedIndex, ChiSquared, Distribution, StandardNormal};
 
 pub(crate) use crate::estimation::sir_settings::percentile_ci;
-pub use crate::estimation::sir_settings::SirSettings;
+pub use crate::estimation::sir_settings::{SirDiagnostics, SirDrawOutcome, SirSettings};
 
 /// Results from the SIR procedure.
 #[derive(Debug, Clone)]
@@ -65,6 +65,9 @@ pub struct SirResult {
     /// — currently the rank deficiency and the bound-driven shrinkage the
     /// proposal needed (#1021). Empty on a clean run.
     pub warnings: Vec<String>,
+    /// The per-draw record (#3540), retained when
+    /// `FitOptions.sir_keep_diagnostics = true` (the default). `None` otherwise.
+    pub diagnostics: Option<SirDiagnostics>,
     /// Every setting these draws were scored under, read off the options
     /// `run_sir_core` was handed — so it records what ran, including a value
     /// the caller tightened on the way in (an LTBS fit's `inner_tol`) (#1758).
@@ -434,22 +437,10 @@ fn heaviest_draw(
     HeaviestDraw { share, name: free_names[a].clone(), sd_units: t, value: values[free_idx[a]] }
 }
 
-/// Why a proposal sample contributed no weight. Tallied so a run in which
-/// *every* sample is rejected can say which check did the rejecting (#1021).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SampleOutcome {
-    Accepted,
-    /// Packed coordinate index that fell outside its bound.
-    OutOfBounds(usize),
-    /// In bounds, but failed `admissible_values`: a non-finite θ, or a
-    /// non-positive σ / Ω / κ variance.
-    InadmissibleValues,
-    NonFiniteOfv,
-    /// A subject was rejected at its inner start even when re-solved cold, so the draw has
-    /// no score ([`sir_draw_ofv`] returned `None`, #2382).
-    StartRejected,
-    Cancelled,
-}
+/// Why a proposal sample contributed no weight: the public per-draw outcome
+/// (#3540). Tallied so a run in which *every* sample is rejected can say which
+/// check did the rejecting (#1021).
+type SampleOutcome = SirDrawOutcome;
 
 /// A SIR proposal that has been made safe to sample from, plus a record of
 /// what had to be done to the raw covariance to get there.
@@ -800,7 +791,7 @@ fn all_invalid_weights_message(
     let mut per_coord: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for o in outcomes {
         match *o {
-            SampleOutcome::OutOfBounds(i) => {
+            SampleOutcome::OutOfBounds { index: i } => {
                 n_bounds += 1;
                 *per_coord.entry(i).or_insert(0) += 1;
             }
@@ -869,7 +860,7 @@ fn screen_draw(
         .zip(bounds.lower.iter().zip(bounds.upper.iter()))
         .position(|(&x, (&lo, &hi))| x < lo || x > hi);
     if let Some(i) = out_of_bounds {
-        return Err(SampleOutcome::OutOfBounds(i));
+        return Err(SampleOutcome::OutOfBounds { index: i });
     }
     let params_k = unpack_params(x_k, template);
     if !admissible_values(&params_k) {
@@ -1223,45 +1214,48 @@ fn run_sir_in_box(
             .map(|ofv| ofv + priors.penalty(x_k))
     };
 
-    let (log_weights, outcomes): (Vec<f64>, Vec<SampleOutcome>) =
+    let scored: Vec<(SampleOutcome, ScoredDraw)> =
         crate::par::map(samples.len().min(z_vectors.len()), |k| {
             let (x_k, z) = (&samples[k], &z_vectors[k]);
-            if crate::cancel::is_cancelled(&options.cancel) {
-                return (f64::NEG_INFINITY, SampleOutcome::Cancelled);
-            }
-            let params_k = match screen_draw(x_k, &bounds, params) {
-                Ok(p) => p,
-                Err(outcome) => return (f64::NEG_INFINITY, outcome),
-            };
-
-            let Some(ofv_k) = ofv_at(&params_k, x_k) else {
-                return (f64::NEG_INFINITY, SampleOutcome::StartRejected);
-            };
-            if !ofv_k.is_finite() {
-                return (f64::NEG_INFINITY, SampleOutcome::NonFiniteOfv);
-            }
-
-            let dofv = ofv_k - ofv_hat;
-
-            // Log Student-t proposal density at x_k.
+            // Log Student-t proposal density at x_k, defined for every draw.
             // z holds the scaled standardised residual L^{-1}(x_k - x_hat), so
             // the quadratic form is z^T z (already in the scaled space).
             let quad_form: f64 = z.iter().map(|zi| zi * zi).sum();
             let log_q_k = proposal_log_density(nu, d, log_det_proposal, quad_form);
+            let log_q = log_q_k - log_q_hat;
+            if crate::cancel::is_cancelled(&options.cancel) {
+                return (SampleOutcome::Cancelled, ScoredDraw::rejected(log_q, f64::NAN));
+            }
+
+            let params_k = match screen_draw(x_k, &bounds, params) {
+                Ok(p) => p,
+                Err(outcome) => return (outcome, ScoredDraw::rejected(log_q, f64::NAN)),
+            };
 
             // The proposal density is on the draw scale, the target on the
             // packed scale: `π_y(y) = π_x(x(y)) |dx/dy|`. Taken relative to the
             // centre, like `log_q_hat`; exactly 0 with no logit coordinate.
+            // Defined for every draw in the box.
             let mut log_jac = log_abs_jacobian(x_k, &logit_coords) - log_jac_hat;
             if natural {
                 log_jac += log_abs_jacobian_natural(x_k, params, &fixed_mask) - log_jac_nat_hat;
             }
 
+            let Some(ofv_k) = ofv_at(&params_k, x_k) else {
+                return (SampleOutcome::StartRejected, ScoredDraw::rejected(log_q, log_jac));
+            };
+            if !ofv_k.is_finite() {
+                return (SampleOutcome::NonFiniteOfv, ScoredDraw::rejected(log_q, log_jac));
+            }
+
+            let dofv = ofv_k - ofv_hat;
+
             // Importance weight: log w_k = -0.5 * dOFV_k + log|dx/dy| - log_q_k + log_q_hat
-            (-0.5 * dofv + log_jac - log_q_k + log_q_hat, SampleOutcome::Accepted)
-        })
-        .into_iter()
-        .unzip();
+            let log_weight = -0.5 * dofv + log_jac - log_q_k + log_q_hat;
+            (SampleOutcome::Accepted, ScoredDraw { log_weight, dofv, log_q, log_jac })
+        });
+    let log_weights: Vec<f64> = scored.iter().map(|(_, s)| s.log_weight).collect();
+    let outcomes: Vec<SampleOutcome> = scored.iter().map(|(o, _)| *o).collect();
 
     // Step 2: Normalize weights using log-sum-exp trick
     let max_log_w =
@@ -1359,6 +1353,18 @@ fn run_sir_in_box(
     let ci_sigma: Vec<(f64, f64)> = sigma_samples.iter().map(|s| percentile_ci(s)).collect();
     let ci_kappa: Vec<(f64, f64)> = kappa_samples.iter().map(|s| percentile_ci(s)).collect();
 
+    let diagnostics = options.sir_keep_diagnostics.then(|| SirDiagnostics {
+        ofv_hat,
+        columns: coordinate_columns(params),
+        dofv: scored.iter().map(|(_, s)| s.dofv).collect(),
+        log_proposal_density: scored.iter().map(|(_, s)| s.log_q).collect(),
+        log_jacobian: scored.iter().map(|(_, s)| s.log_jac).collect(),
+        log_weight: log_weights.clone(),
+        outcome: outcomes.clone(),
+        draws_packed: samples.clone(),
+        resampled_indices: resampled_indices.clone(),
+    });
+
     let (resamples_packed, resamples_columns) = if options.sir_keep_samples {
         let draws = resampled_indices.iter().map(|&idx| samples[idx].clone()).collect();
         (Some(draws), Some(coordinate_columns(params)))
@@ -1376,7 +1382,27 @@ fn run_sir_in_box(
         resamples_columns,
         warnings,
         settings,
+        diagnostics,
     })
+}
+
+/// One draw's terms of its importance weight, as the weight loop scored them
+/// (#3540): the log-weight, and the parts the diagnostics record keeps.
+#[derive(Clone, Copy)]
+struct ScoredDraw {
+    log_weight: f64,
+    dofv: f64,
+    /// `log q_k − log q̂`.
+    log_q: f64,
+    log_jac: f64,
+}
+
+impl ScoredDraw {
+    /// A draw that earned no weight: log-weight `−∞` and no ΔOFV, with whichever of
+    /// its proposal and Jacobian terms are defined (`NaN` otherwise).
+    fn rejected(log_q: f64, log_jac: f64) -> Self {
+        Self { log_weight: f64::NEG_INFINITY, dofv: f64::NAN, log_q, log_jac }
+    }
 }
 
 /// The **data** objective (−2 log L, no prior) SIR scores one draw with: the objective
@@ -1664,6 +1690,7 @@ mod tests {
             resamples_columns: None,
             warnings: Vec::new(),
             settings: SirSettings::default(),
+            diagnostics: None,
         };
         assert_eq!(r.kappa_ci(), None);
         r.ci_kappa = vec![(0.02, 0.12)];
@@ -1791,6 +1818,80 @@ mod tests {
         assert_eq!(e.block(), Some("parameters"));
         assert_eq!(e.to_string(), err);
     }
+    /// #3540: a draw the box rejects keeps its proposal density in the per-draw
+    /// record (the density is defined for every draw), with a `NaN` ΔOFV and
+    /// Jacobian and a `−∞` log-weight; an accepted draw has all four finite. A
+    /// tight box on `TVCL` and a wide proposal give both kinds. Mutation: return
+    /// the rejected terms before computing the proposal density (`log_q` is `NaN`).
+    #[test]
+    fn sir_record_keeps_the_proposal_density_of_a_rejected_draw() {
+        let model = crate::parser::model_parser::parse_model_string(
+            "
+[parameters]
+  theta TVCL(5.0, 4.0, 6.0)
+  theta TVV(50.0, FIX)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.15 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+",
+        )
+        .expect("parse");
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("d.csv");
+        std::fs::write(
+            &data,
+            "ID,TIME,AMT,EVID,CMT,DV,MDV\n\
+             1,0,100,1,1,.,1\n1,1,0,0,1,1.8,0\n1,4,0,0,1,1.3,0\n\
+             2,0,100,1,1,.,1\n2,1,0,0,1,2.1,0\n2,4,0,0,1,1.6,0\n",
+        )
+        .unwrap();
+        let pop = crate::io::datareader::read_nonmem_csv(&data, None, None).unwrap();
+        let params = model.default_params.clone();
+        let n_packed = crate::estimation::parameterization::packed_len(&params);
+        let mut cov = DMatrix::identity(n_packed, n_packed) * 0.01;
+        cov[(0, 0)] = 0.25; // ln TVCL: sd 0.5 against a box of ln(4..6)
+        cov[(1, 1)] = 0.0; // FIX
+        let etas = vec![DVector::zeros(1); pop.subjects.len()];
+        let opts = FitOptions {
+            sir_samples: 100,
+            sir_resamples: 50,
+            sir_seed: Some(3540),
+            verbose: false,
+            ..FitOptions::default()
+        };
+        assert!(opts.sir_keep_diagnostics, "premise: kept by default");
+        let r = run_sir_core(&model, &pop, &params, &etas, &cov, 0.0, &opts).expect("sir");
+        let d = r.diagnostics.expect("record");
+        let (mut n_out, mut n_in) = (0, 0);
+        for k in 0..opts.sir_samples {
+            assert!(d.log_proposal_density[k].is_finite(), "draw {k}");
+            match d.outcome[k] {
+                SirDrawOutcome::OutOfBounds { index } => {
+                    n_out += 1;
+                    assert_eq!(index, 0, "draw {k}: only TVCL can leave its box");
+                    assert!(d.dofv[k].is_nan() && d.log_jacobian[k].is_nan(), "draw {k}");
+                    assert_eq!(d.log_weight[k], f64::NEG_INFINITY, "draw {k}");
+                }
+                SirDrawOutcome::Accepted => {
+                    n_in += 1;
+                    assert!(d.dofv[k].is_finite() && d.log_weight[k].is_finite(), "draw {k}");
+                    assert_eq!(d.log_jacobian[k], 0.0, "draw {k}: packed target, no logit θ");
+                }
+                other => panic!("draw {k}: unexpected {other:?}"),
+            }
+        }
+        assert!(n_out > 0 && n_in > 0, "premise: both kinds ({n_out} out, {n_in} in)");
+    }
+
     /// #1864: every reported `ci_*` is what a consumer recomputes from
     /// `resamples_packed` with the rule documented on `SirResult::ci_theta`
     /// (and in `docs/estimation/sir.qmd`): unpack each row, read the natural
@@ -2006,9 +2107,9 @@ mod tests {
     #[test]
     fn all_invalid_weights_message_reports_tally_and_offenders() {
         let outcomes = vec![
-            SampleOutcome::OutOfBounds(1),
-            SampleOutcome::OutOfBounds(1),
-            SampleOutcome::OutOfBounds(0),
+            SampleOutcome::OutOfBounds { index: 1 },
+            SampleOutcome::OutOfBounds { index: 1 },
+            SampleOutcome::OutOfBounds { index: 0 },
             SampleOutcome::NonFiniteOfv,
             SampleOutcome::InadmissibleValues,
         ];
@@ -2077,7 +2178,7 @@ mod tests {
 
         let mut outside = x_hat.clone();
         outside[1] = -6.0;
-        assert_eq!(screen(&outside, &bounds), Err(SampleOutcome::OutOfBounds(1)));
+        assert_eq!(screen(&outside, &bounds), Err(SampleOutcome::OutOfBounds { index: 1 }));
 
         // Packed layout: TVCL, SLOPE, TVV, ln L(ETA_CL), ln σ.
         let wide = PackedBounds {

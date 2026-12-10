@@ -41,8 +41,9 @@ use std::path::{Path, PathBuf};
 const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "src/api/fit.rs",
-        8,
-        "the stage loop resolves `stage_opts.interaction` through `interaction_for`; the \
+        9,
+        "the stage loop resolves `stage_opts.interaction` through `interaction_for` (the \
+         density FOCE-conditional warning reads that resolved flag, #2669); the \
          `post_opts` shadow resolves it for the post-fit block, so every later \
          `options.interaction` there is the resolved flag (the `saem_ofv = agq` readout sets \
          only `laplace_interaction`, #2973, #3156)",
@@ -95,7 +96,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "src/estimation/outer_optimizer.rs",
-        15,
+        16,
         "the outer optimizer and objective, run on a stage's options; \
          #3004's `exact_at_resolved_ebe` (the adjoint at a declined subject's re-solved EBE) \
          reads the same stage options as the salvage around it; \
@@ -103,7 +104,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
          (#2549: the built-in BFGS loop's two standalone `population_eta_dx` reads went \
          with its separate mode-response pass); the #2093 basin probe's switched-subject \
          count (#2600) scores the cold solve on the same stage options; #2786 removed two reads \
-         with the dual-number gradient paths",
+         with the dual-number gradient paths; the #2713 jump probe scores a failed line \
+         search's stop on the same stage options",
     ),
     (
         "src/estimation/profile.rs",

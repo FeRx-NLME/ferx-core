@@ -1,4 +1,7 @@
 use crate::cold_sort::ColdSort;
+use crate::columns::{
+    ambiguous_column_message, case_only_hint, column_match, record_column, ColumnMatch,
+};
 use crate::io::filter_expr::{FilterClause, RowContext};
 use crate::types::{
     CovariateDecl, CovariateRow, CovariateTable, DoseEvent, ExclusionSummary, ObsRecord,
@@ -256,6 +259,10 @@ pub const CMT_FILTER_DELETED_MARKER: &str =
 /// right diagnostic code without matching on the full (formatted) message.
 pub const ERR_COV_MISSING_COLUMNS: &str =
     "[covariates]: declared covariate column(s) not found in data";
+/// Prefix of the refusal of a user-written column name (`iov_column`, #3529; a
+/// `[data]` remap source, #3530; a name in a reader's `covariate_columns` list,
+/// #3531) that two or more headers match only by case, none as written.
+const ERR_DATA_AMBIGUOUS_COLUMN: &str = "E_DATA_AMBIGUOUS_COLUMN";
 /// Leading text of the "declared covariate value is not numeric" error.
 pub const ERR_COV_NON_NUMERIC: &str = "[covariates]: non-numeric value";
 
@@ -835,6 +842,11 @@ fn scores_a_row(subject: &Subject, markov: &HashSet<usize>) -> bool {
         || markov.iter().any(|&c| records.iter().filter(|r| on(r, c)).count() >= 2)
 }
 
+/// Which header a name reads, by `columns::column_match` over `headers` (#3529).
+fn header_match<'h>(headers: &'h [String], name: &str) -> ColumnMatch<'h, usize> {
+    column_match(headers.iter().enumerate().map(|(i, h)| (h.as_str(), i)), name)
+}
+
 /// `routing`: per-CMT endpoint routing, validated for disjointness up front.
 fn read_nonmem_csv_impl(
     input: CsvInput<'_>, covariate_columns: Option<&[&str]>, auto_extras: &[String],
@@ -863,27 +875,47 @@ fn read_nonmem_csv_impl(
         .map(|h| h.trim().to_string())
         .collect();
 
-    // `[data]` column remapping (#730, #742): rename each mapped header (matched
-    // case-insensitively) to its target, so canonical lookups and covariate
-    // auto-detection treat it as that role. All lookups resolve against the
+    // `[data]` column remapping (#730, #742): rename each mapped header to its
+    // target, so canonical lookups and covariate auto-detection treat it as that
+    // role. The source is a user-written name, so it reads by `column_match`
+    // (#3530): the header spelt as written, else the single header it is the
+    // all-upper- or all-lower-case spelling of. All lookups resolve against the
     // original headers first, so one mapping cannot shadow another.
     if !column_map.is_empty() {
         let mut planned: Vec<(usize, String)> = Vec::with_capacity(column_map.len());
         for (target, actual) in column_map {
-            // A mapped header that is absent is a hard error — the mapping would
-            // silently do nothing (e.g. TIME would still be reported missing).
-            let idx =
-                headers.iter().position(|h| h.eq_ignore_ascii_case(actual)).ok_or_else(|| {
-                    format!(
+            let idx = match header_match(&headers, actual) {
+                ColumnMatch::One(idx) => idx,
+                // A mapped header that is absent is a hard error — the mapping would
+                // silently do nothing (e.g. TIME would still be reported missing).
+                ColumnMatch::None => {
+                    return Err(format!(
                         "[data]: mapped column `{actual}` (renamed to `{target}`) not found in \
-                         dataset headers: {}",
-                        headers.join(", ")
-                    )
-                })?;
+                         dataset headers: {}{}",
+                        headers.join(", "),
+                        case_only_hint(headers.iter().map(String::as_str), actual)
+                    ));
+                }
+                ColumnMatch::Ambiguous(names) => {
+                    let head = format!("[data]: mapped column `{actual}` (renamed to `{target}`)");
+                    return Err(format!(
+                        "{ERR_DATA_AMBIGUOUS_COLUMN}: {}.",
+                        ambiguous_column_message(&head, "data columns", &names)
+                    ));
+                }
+            };
             // Reject clobbering the IOV occasion column: renaming it would make
             // the later `iov_column` lookup fail with a misleading "not found".
+            // Compared by the header each name resolves to (#3529), not by name.
+            // An `iov_column` two headers match by case alone counts both as it:
+            // renaming one would leave the other to read as the occasion column.
             if let Some(iov) = iov_column {
-                if actual.eq_ignore_ascii_case(iov) {
+                let clobbers = match header_match(&headers, iov) {
+                    ColumnMatch::One(iov_idx) => iov_idx == idx,
+                    ColumnMatch::Ambiguous(names) => names.contains(&headers[idx].as_str()),
+                    ColumnMatch::None => false,
+                };
+                if clobbers {
                     return Err(format!(
                         "[data]: mapped column `{actual}` (renamed to `{target}`) is also the \
                          iov_column `{iov}`"
@@ -895,16 +927,21 @@ fn read_nonmem_csv_impl(
         // A column being renamed *away* frees its old name — the raw `dv` column
         // renamed to `ODV` no longer collides with a `DV = lndv` mapping (#742).
         // So a target may collide only with a *surviving* (non-source) header.
+        // An existence test over every header, in any case (#3530): stopping at the
+        // first case match let a source `WT` ahead of a surviving `wt` hide it, so
+        // the header order decided whether `WT = Bw` was refused.
         let sources: std::collections::HashSet<usize> = planned.iter().map(|(i, _)| *i).collect();
-        for (idx, target) in &planned {
-            if let Some(other) = headers.iter().position(|h| h.eq_ignore_ascii_case(target)) {
-                if other != *idx && !sources.contains(&other) {
-                    return Err(format!(
-                        "[data]: renaming to `{target}` collides — the dataset already has a `{}` \
-                         column",
-                        headers[other]
-                    ));
-                }
+        for (_, target) in &planned {
+            // The header being renamed is itself a source, so it is skipped too.
+            let survivor = headers
+                .iter()
+                .enumerate()
+                .find(|&(o, h)| !sources.contains(&o) && h.eq_ignore_ascii_case(target));
+            if let Some((_, other)) = survivor {
+                return Err(format!(
+                    "[data]: renaming to `{target}` collides — the dataset already has a `{other}` \
+                     column"
+                ));
             }
         }
         for (idx, name) in planned {
@@ -916,41 +953,54 @@ fn read_nonmem_csv_impl(
     let resolved_filter = filter.map(|f| f.resolve(&headers)).transpose()?;
     let filter = resolved_filter.as_ref();
 
-    let col_idx_ci =
-        |name: &str| -> Option<usize> { headers.iter().position(|h| h.eq_ignore_ascii_case(name)) };
     let col_idx_cs = |name: &str| -> Option<usize> { headers.iter().position(|h| h == name) };
 
-    let id_col = col_idx_ci("id").ok_or("Missing ID column")?;
-    let time_col = col_idx_ci("time").ok_or("Missing TIME column")?;
-    let dv_col = col_idx_ci("dv").ok_or("Missing DV column")?;
-    let evid_col = col_idx_ci("evid");
-    let amt_col = col_idx_ci("amt");
-    let cmt_col = col_idx_ci("cmt");
-    let rate_col = col_idx_ci("rate");
-    let mdv_col = col_idx_ci("mdv");
-    let ii_col = col_idx_ci("ii");
-    let ss_col = col_idx_ci("ss");
-    let cens_col = col_idx_ci("cens");
-    let addl_col = col_idx_ci("addl");
+    let id_col = record_column(&headers, "ID")?.ok_or("Missing ID column")?;
+    let time_col = record_column(&headers, "TIME")?.ok_or("Missing TIME column")?;
+    let dv_col = record_column(&headers, "DV")?.ok_or("Missing DV column")?;
+    let evid_col = record_column(&headers, "EVID")?;
+    let amt_col = record_column(&headers, "AMT")?;
+    let cmt_col = record_column(&headers, "CMT")?;
+    let rate_col = record_column(&headers, "RATE")?;
+    let mdv_col = record_column(&headers, "MDV")?;
+    let ii_col = record_column(&headers, "II")?;
+    let ss_col = record_column(&headers, "SS")?;
+    let cens_col = record_column(&headers, "CENS")?;
+    let addl_col = record_column(&headers, "ADDL")?;
     // TENTRY column: left-truncation / delayed-entry time for TTE rows.
     // Absent in Gaussian-only datasets; only read for `routing.tte` (Event) rows.
-    let tentry_col = col_idx_ci("tentry");
+    let tentry_col = record_column(&headers, "TENTRY")?;
     // L2 column: NONMEM level-2 grouping id. Records sharing an L2 value form one
     // correlated observation unit (`block_sigma` cross covariance). Optional.
-    let l2_col = col_idx_ci("l2");
+    let l2_col = record_column(&headers, "L2")?;
+    let fremtype_col = record_column(&headers, "FREMTYPE")?;
 
-    // FREMTYPE column (case-insensitive)
-    let fremtype_col: Option<usize> = col_idx_ci("fremtype");
-
-    // IOV occasion column (case-insensitive lookup of user-specified name)
-    let occ_col: Option<usize> = iov_column.and_then(|name| col_idx_ci(name));
-    if iov_column.is_some() && occ_col.is_none() {
-        return Err(format!("iov_column '{}' not found in dataset headers", iov_column.unwrap()));
-    }
+    // IOV occasion column: a user-written name, so it reads by `column_match`
+    // (#3529): the header spelt as written, else the single header it is the
+    // all-upper- or all-lower-case spelling of.
+    let occ_col: Option<usize> = match iov_column {
+        None => None,
+        Some(iov) => match header_match(&headers, iov) {
+            ColumnMatch::One(idx) => Some(idx),
+            ColumnMatch::None => {
+                return Err(format!(
+                    "iov_column '{iov}' not found in dataset headers{}",
+                    case_only_hint(headers.iter().map(String::as_str), iov)
+                ));
+            }
+            ColumnMatch::Ambiguous(names) => {
+                let head = format!("iov_column `{iov}`");
+                return Err(format!(
+                    "{ERR_DATA_AMBIGUOUS_COLUMN}: {}.",
+                    ambiguous_column_message(&head, "data columns", &names)
+                ));
+            }
+        },
+    };
 
     let is_standard = |h: &str| {
         RECORD_COLUMNS.iter().any(|s| h.eq_ignore_ascii_case(s))
-            || iov_column.map_or(false, |iov| h.eq_ignore_ascii_case(iov))
+            || occ_col.map_or(false, |idx| h == headers[idx])
     };
 
     // Identify covariate columns (names preserved in their original case).
@@ -964,17 +1014,37 @@ fn read_nonmem_csv_impl(
             .cloned()
             .collect(),
     };
-    let mut cov_indices: Vec<(String, usize)> = cov_names
-        .iter()
-        .filter_map(|name| {
-            // Exact header match, else case-insensitive — except model extras the
-            // caller did not name (#1946). Store the actual header name.
-            let exact_only = exact_extras.iter().any(|e| e == name);
+    let mut cov_indices: Vec<(String, usize)> = Vec::with_capacity(cov_names.len());
+    for name in &cov_names {
+        // A listed name reads by `column_match` (#3531): the header spelt as
+        // written, else the single header it is the all-upper- or all-lower-case
+        // spelling of, never the first case match in header order. Model extras
+        // the caller did not name stay exact (#1946), and so do declared
+        // `[covariates]` names: the strict table check below refuses one not spelt
+        // as a header (`ERR_COV_MISSING_COLUMNS`), whatever its case twins. A
+        // listed name no header resolves is dropped.
+        let exact_only = exact_extras.iter().any(|e| e == name)
+            || table_decls.is_some_and(|d| d.iter().any(|d| d.name == *name));
+        let idx = if exact_only {
             col_idx_cs(name)
-                .or_else(|| (!exact_only).then(|| col_idx_ci(name)).flatten())
-                .map(|idx| (headers[idx].clone(), idx))
-        })
-        .collect();
+        } else {
+            match header_match(&headers, name) {
+                ColumnMatch::One(idx) => Some(idx),
+                ColumnMatch::None => None,
+                ColumnMatch::Ambiguous(names) => {
+                    let head = format!("covariate column `{name}`");
+                    return Err(format!(
+                        "{ERR_DATA_AMBIGUOUS_COLUMN}: {}.",
+                        ambiguous_column_message(&head, "data columns", &names)
+                    ));
+                }
+            }
+        };
+        // Store the actual header name.
+        if let Some(idx) = idx {
+            cov_indices.push((headers[idx].clone(), idx));
+        }
+    }
     // A listed read set also reads every header a filter column resolved to, so a
     // filter on an undeclared column still fires. Deduplicated by header index: a
     // declared `WT` bound to header `wt` is not read twice. (Auto-detect already
