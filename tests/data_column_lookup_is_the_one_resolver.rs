@@ -71,10 +71,10 @@ const ALLOWED: &[(&str, usize, &str)] = &[
 const ALLOWED_HEADER_FOLDS: &[(&str, usize, &str)] = &[
     (
         "crates/ferx-model/src/io/datareader.rs",
-        3,
-        "(1) the `[data]` remap source (`position` over `headers`): a read, leaves with \
-         #3530; (2) the remap-target collision check: an existence test that refuses \
-         either twin, stays; (3) `col_idx_ci`: a read, leaves with #3531 (its last caller)",
+        1,
+        "`col_idx_ci`: a read, leaves with #3531 (its last caller). The `[data]` remap \
+         source left with #3530 (`column_match`); the remap-target collision check, an \
+         existence test, now scans every header by index, outside this shape",
     ),
     (
         "crates/ferx-model/src/parser/model_parser.rs",
