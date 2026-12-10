@@ -12,6 +12,12 @@ pub fn ferx_model::categorical::predict_binary(model: &ferx_model::types::Compil
 pub fn ferx_model::categorical::predict_count(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, theta: &[f64], eta: &[f64], results: &mut alloc::vec::Vec<ferx_model::types::EndpointPredictionResult>)
 pub fn ferx_model::categorical::simulate_binary<R: rand_core::Rng>(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, theta: &[f64], eta: &[f64], draw: usize, sim: usize, rng: &mut R, results: &mut alloc::vec::Vec<ferx_model::sim_result::SimulationResult>, warnings: &mut alloc::vec::Vec<alloc::string::String>)
 pub fn ferx_model::categorical::simulate_count<R: rand_core::Rng>(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, theta: &[f64], eta: &[f64], draw: usize, sim: usize, rng: &mut R, results: &mut alloc::vec::Vec<ferx_model::sim_result::SimulationResult>, warnings: &mut alloc::vec::Vec<alloc::string::String>)
+pub enum ferx_model::columns::ColumnMatch<'k, V>
+pub ferx_model::columns::ColumnMatch::Ambiguous(alloc::vec::Vec<&'k str>)
+pub ferx_model::columns::ColumnMatch::None
+pub ferx_model::columns::ColumnMatch::One(V)
+pub fn ferx_model::columns::ambiguous_column_message(head: &str, noun: &str, names: &[&str]) -> alloc::string::String
+pub fn ferx_model::columns::column_match<'k, V>(entries: impl core::iter::traits::collect::IntoIterator<Item = (&'k str, V)>, read: &str) -> ferx_model::columns::ColumnMatch<'k, V>
 pub fn ferx_model::covariate_stats::assert_covariate_model_bound(model: &ferx_model::types::CompiledModel) -> core::result::Result<(), alloc::string::String>
 pub fn ferx_model::covariate_stats::bind_covariate_stats(parsed: &mut ferx_model::types::ParsedModel, model_text: &str, population: &ferx_model::types::Population) -> core::result::Result<(), ferx_model::diagnostics::EngineError>
 pub enum ferx_model::diagnostics::Severity
@@ -314,8 +320,27 @@ pub fn ferx_model::estimation::sens_outer_gradient::per_subject_packed_gradients
 pub fn ferx_model::estimation::sens_outer_gradient::per_subject_packed_gradients_iov(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, template: &ferx_model::types::ModelParameters, x: &[f64], eta_hats: &[nalgebra::base::alias::DVector<f64>], kappas: &[alloc::vec::Vec<nalgebra::base::alias::DVector<f64>>], interaction: bool) -> alloc::vec::Vec<core::option::Option<alloc::vec::Vec<f64>>>
 pub fn ferx_model::estimation::sens_outer_gradient::predict_warm_etas(prev_etas: &[nalgebra::base::alias::DVector<f64>], jacs: &[alloc::vec::Vec<nalgebra::base::alias::DVector<f64>>], x_prev: &[f64], x_new: &[f64]) -> alloc::vec::Vec<nalgebra::base::alias::DVector<f64>>
 pub fn ferx_model::estimation::sens_outer_gradient::subject_packed_gradient(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, template: &ferx_model::types::ModelParameters, x: &[f64], eta_hat: &[f64]) -> core::option::Option<alloc::vec::Vec<f64>>
+pub enum ferx_model::estimation::sir_settings::SirDrawOutcome
+pub ferx_model::estimation::sir_settings::SirDrawOutcome::Accepted
+pub ferx_model::estimation::sir_settings::SirDrawOutcome::Cancelled
+pub ferx_model::estimation::sir_settings::SirDrawOutcome::InadmissibleValues
+pub ferx_model::estimation::sir_settings::SirDrawOutcome::NonFiniteOfv
+pub ferx_model::estimation::sir_settings::SirDrawOutcome::OutOfBounds
+pub ferx_model::estimation::sir_settings::SirDrawOutcome::OutOfBounds::index: usize
+pub ferx_model::estimation::sir_settings::SirDrawOutcome::StartRejected
+pub struct ferx_model::estimation::sir_settings::SirDiagnostics
+pub ferx_model::estimation::sir_settings::SirDiagnostics::columns: alloc::vec::Vec<ferx_model::estimation::parameterization::PackedColumn>
+pub ferx_model::estimation::sir_settings::SirDiagnostics::dofv: alloc::vec::Vec<f64>
+pub ferx_model::estimation::sir_settings::SirDiagnostics::draws_packed: alloc::vec::Vec<alloc::vec::Vec<f64>>
+pub ferx_model::estimation::sir_settings::SirDiagnostics::log_jacobian: alloc::vec::Vec<f64>
+pub ferx_model::estimation::sir_settings::SirDiagnostics::log_proposal_density: alloc::vec::Vec<f64>
+pub ferx_model::estimation::sir_settings::SirDiagnostics::log_weight: alloc::vec::Vec<f64>
+pub ferx_model::estimation::sir_settings::SirDiagnostics::ofv_hat: f64
+pub ferx_model::estimation::sir_settings::SirDiagnostics::outcome: alloc::vec::Vec<ferx_model::estimation::sir_settings::SirDrawOutcome>
+pub ferx_model::estimation::sir_settings::SirDiagnostics::resampled_indices: alloc::vec::Vec<usize>
 pub struct ferx_model::estimation::sir_settings::SirSettings
 pub ferx_model::estimation::sir_settings::SirSettings::df: f64
+pub ferx_model::estimation::sir_settings::SirSettings::keep_diagnostics: bool
 pub ferx_model::estimation::sir_settings::SirSettings::keep_samples: bool
 pub ferx_model::estimation::sir_settings::SirSettings::resamples: usize
 pub ferx_model::estimation::sir_settings::SirSettings::samples: usize
@@ -2777,6 +2802,7 @@ pub ferx_model::types::FitOptions::saem_step_exponent: f64
 pub ferx_model::types::FitOptions::scale_params: bool
 pub ferx_model::types::FitOptions::sir: bool
 pub ferx_model::types::FitOptions::sir_df: f64
+pub ferx_model::types::FitOptions::sir_keep_diagnostics: bool
 pub ferx_model::types::FitOptions::sir_keep_samples: bool
 pub ferx_model::types::FitOptions::sir_resamples: usize
 pub ferx_model::types::FitOptions::sir_samples: usize
@@ -2951,6 +2977,7 @@ pub ferx_model::types::FitResult::sir_ci_kappa: core::option::Option<alloc::vec:
 pub ferx_model::types::FitResult::sir_ci_omega: core::option::Option<alloc::vec::Vec<(f64, f64)>>
 pub ferx_model::types::FitResult::sir_ci_sigma: core::option::Option<alloc::vec::Vec<(f64, f64)>>
 pub ferx_model::types::FitResult::sir_ci_theta: core::option::Option<alloc::vec::Vec<(f64, f64)>>
+pub ferx_model::types::FitResult::sir_diagnostics: core::option::Option<ferx_model::estimation::sir_settings::SirDiagnostics>
 pub ferx_model::types::FitResult::sir_ess: core::option::Option<f64>
 pub ferx_model::types::FitResult::sir_resamples_columns: core::option::Option<alloc::vec::Vec<ferx_model::estimation::parameterization::PackedColumn>>
 pub ferx_model::types::FitResult::sir_resamples_packed: core::option::Option<alloc::vec::Vec<alloc::vec::Vec<f64>>>
