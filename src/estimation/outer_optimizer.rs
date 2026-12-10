@@ -3791,8 +3791,10 @@ fn eval_budget_warning(outer_maxiter: usize) -> String {
 /// verdict and warnings, as the probe produced them, at the **lower** of the two points.
 /// The one exception is a start-dependence warning that names the EBEs of the point it was
 /// raised at (`W_EBE_START_DEPENDENT`, but not the basin-shift form, which states the verdict):
-/// it follows the reported point (#2904). The post-fit diagnostics (shrinkage, EBE, covariance)
-/// are computed after this, on the reported point, so they follow it on their own.
+/// it follows the reported point (#2904). The post-fit diagnostics (shrinkage, EBE) are
+/// computed after this, on the reported point, so they follow it on their own; so is the
+/// covariance step on NLopt, where it is deferred. Off NLopt the covariance step ran inside
+/// each run, so its warnings stay the probe's (see the comment below).
 /// `start_wins` says the unmoved run's penalized objective is at or below the probe's;
 /// the probe stops on its own `ftol`, which on an OFV near 1000 lets it end ~1e-3 above
 /// a start that was already the optimum (measured on `two_cpt_iv`, Linux), and a fit
