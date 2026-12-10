@@ -5908,6 +5908,7 @@ fn iov_column_in_mixed_case_no_longer_reads_an_upper_case_header() {
         read_twins("ID,TIME,DV,EVID,AMT,OCC\n1,0,.,1,100,1\n1,1,5.0,0,.,2\n", Some("Occ"), &[])
             .unwrap_err();
     assert!(err.contains("iov_column 'Occ'") && err.contains("not found"), "{err}");
+    assert!(err.contains("The header `OCC` matches `Occ` only by case"), "{err}");
 }
 
 #[test]
@@ -6006,6 +6007,30 @@ fn mixed_case_remap_source_no_longer_reads_an_upper_case_header() {
     let err = read_twins(csv, None, &[("WT", "Bw")]).unwrap_err();
     assert!(err.contains("mapped column `Bw` (renamed to `WT`) not found"), "{err}");
     assert!(!err.starts_with("E_DATA_AMBIGUOUS_COLUMN"), "{err}");
+    // The error names the case-only match and what to write (`case_only_hint`).
+    assert!(err.contains("The header `BW` matches `Bw` only by case"), "{err}");
+    assert!(err.contains("so write `BW`"), "{err}");
+}
+
+#[test]
+fn not_found_remap_source_names_every_case_only_match() {
+    // `Bw` resolves neither `BW` nor `bW`, so it is not found (not ambiguous), and
+    // the hint names both, sorted.
+    let csv = "ID,TIME,DV,EVID,AMT,bW,BW\n1,0,.,1,100,71,42\n1,1,5.0,0,.,71,42\n";
+    let err = read_twins(csv, None, &[("WT", "Bw")]).unwrap_err();
+    assert!(err.contains("not found"), "{err}");
+    assert!(err.contains("The headers `BW` and `bW` match `Bw` only by case"), "{err}");
+}
+
+#[test]
+fn not_found_without_a_case_match_carries_no_hint() {
+    // The other side of the hint's gate: no header matches by case, so no hint.
+    let csv = "ID,TIME,DV,EVID,AMT,BW\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n";
+    let err = read_twins(csv, None, &[("WT", "weight")]).unwrap_err();
+    assert!(err.contains("mapped column `weight` (renamed to `WT`) not found"), "{err}");
+    assert!(err.ends_with("dataset headers: ID, TIME, DV, EVID, AMT, BW"), "{err}");
+    let err = read_twins(csv, Some("OCC"), &[]).unwrap_err();
+    assert_eq!(err, "iov_column 'OCC' not found in dataset headers");
 }
 
 #[test]

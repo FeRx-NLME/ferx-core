@@ -96,3 +96,24 @@ pub fn ambiguous_column_message(head: &str, noun: &str, names: &[&str]) -> Strin
         crate::levels::and_list(names)
     )
 }
+
+/// The tail of a "not found" error for a name no key resolves (#3530): the keys
+/// it matches by case alone, sorted, which a case-insensitive read used to take
+/// (`Bw` over a lone `BW`). Empty when there are none. Call it only after
+/// `column_match` returned `None`, so every case match is one the rule refuses.
+pub(crate) fn case_only_hint<'k>(keys: impl IntoIterator<Item = &'k str>, read: &str) -> String {
+    let mut near: Vec<&str> = keys.into_iter().filter(|k| k.eq_ignore_ascii_case(read)).collect();
+    near.sort_unstable();
+    match near[..] {
+        [] => String::new(),
+        [k] => format!(
+            ". The header `{k}` matches `{read}` only by case: a name reads the header spelt \
+             exactly as written, or the one it is the all-upper- or all-lower-case spelling \
+             of, so write `{k}`"
+        ),
+        _ => format!(
+            ". The headers {} match `{read}` only by case: write the one meant as it is spelt",
+            crate::levels::and_list(&near)
+        ),
+    }
+}

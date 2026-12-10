@@ -1,5 +1,5 @@
 use crate::cold_sort::ColdSort;
-use crate::columns::{ambiguous_column_message, column_match, ColumnMatch};
+use crate::columns::{ambiguous_column_message, case_only_hint, column_match, ColumnMatch};
 use crate::io::filter_expr::{FilterClause, RowContext};
 use crate::types::{
     CovariateDecl, CovariateRow, CovariateTable, DoseEvent, ExclusionSummary, ObsRecord,
@@ -915,8 +915,9 @@ fn read_nonmem_csv_impl(
                 ColumnMatch::None => {
                     return Err(format!(
                         "[data]: mapped column `{actual}` (renamed to `{target}`) not found in \
-                         dataset headers: {}",
-                        headers.join(", ")
+                         dataset headers: {}{}",
+                        headers.join(", "),
+                        case_only_hint(headers.iter().map(String::as_str), actual)
                     ));
                 }
                 ColumnMatch::Ambiguous(names) => {
@@ -1006,7 +1007,10 @@ fn read_nonmem_csv_impl(
         Some(iov) => match header_match(&headers, iov) {
             ColumnMatch::One(idx) => Some(idx),
             ColumnMatch::None => {
-                return Err(format!("iov_column '{iov}' not found in dataset headers"));
+                return Err(format!(
+                    "iov_column '{iov}' not found in dataset headers{}",
+                    case_only_hint(headers.iter().map(String::as_str), iov)
+                ));
             }
             ColumnMatch::Ambiguous(names) => {
                 let head = format!("iov_column `{iov}`");
