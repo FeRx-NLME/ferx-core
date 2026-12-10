@@ -5821,3 +5821,137 @@ fn a_filter_resolves_a_record_column_it_reads_as_a_covariate() {
     );
     assert!(pop.subjects.is_empty(), "`fremtype` reads `FREMTYPE` (0) on every record");
 }
+
+// ── #3529: case twins of a record column; `iov_column` through `column_match` ──
+
+/// Reads `csv` through the model-blind reader, with `iov_column` and a `[data]` map.
+fn read_twins(csv: &str, iov: Option<&str>, map: &[(&str, &str)]) -> Result<Population, String> {
+    let f = write_csv(csv);
+    let map: Vec<(String, String)> =
+        map.iter().map(|(t, a)| (t.to_string(), a.to_string())).collect();
+    read_nonmem_csv_mapped(f.path(), None, iov, &map)
+}
+
+#[test]
+fn lower_case_time_before_time_is_refused_not_read() {
+    // Regression (#3529): `time,TIME` read `time`, the first case-insensitive
+    // match, so header order decided the time axis (OFV −76.49 vs −200.25 for
+    // `TIME,time`). Mutation: restore `col_idx_ci("time")` → reads `time` → `Ok`.
+    let err = read_twins("ID,time,TIME,DV,EVID,AMT\n1,0,0,.,1,100\n1,3,2,5.0,0,.\n", None, &[])
+        .unwrap_err();
+    assert!(err.starts_with("E_DATA_AMBIGUOUS_RECORD_COLUMN:"), "{err}");
+    assert!(err.contains("`time` and `TIME`") && err.contains("record column `TIME`"), "{err}");
+}
+
+#[test]
+fn upper_case_time_before_time_is_refused_too() {
+    // An upper-case twin is not preferred: nobody wrote these names.
+    let err = read_twins("ID,TIME,time,DV,EVID,AMT\n1,0,0,.,1,100\n1,2,3,5.0,0,.\n", None, &[])
+        .unwrap_err();
+    assert!(err.starts_with("E_DATA_AMBIGUOUS_RECORD_COLUMN:"), "{err}");
+    assert!(err.contains("`TIME` and `time`"), "{err}");
+}
+
+#[test]
+fn dv_twins_are_refused_naming_dv_not_time() {
+    // One helper serves every role, so the message must name the role it refused.
+    let err = read_twins("ID,TIME,DV,dv,EVID,AMT\n1,0,.,.,1,100\n1,1,5.0,6.0,0,.\n", None, &[])
+        .unwrap_err();
+    assert!(err.contains("`DV`") && !err.contains("`TIME`"), "{err}");
+    assert!(err.contains("`dv`"), "{err}");
+}
+
+#[test]
+fn a_remap_that_creates_time_twins_is_refused() {
+    // The check runs after the `[data]` remap: `A` and `B` both become TIME,
+    // spelt differently, so neither the raw headers nor the remap alone shows twins.
+    let err = read_twins(
+        "ID,A,B,DV,EVID,AMT\n1,0,0,.,1,100\n1,2,3,5.0,0,.\n",
+        None,
+        &[("TIME", "A"), ("time", "B")],
+    )
+    .unwrap_err();
+    assert!(err.starts_with("E_DATA_AMBIGUOUS_RECORD_COLUMN:"), "{err}");
+    assert!(err.contains("`TIME` and `time`"), "{err}");
+}
+
+#[test]
+fn a_lone_record_column_of_any_casing_still_reads() {
+    // Negative (agrees with the old code): one header of any casing reads its role.
+    for h in ["time", "Time", "tIME"] {
+        let csv = format!("ID,{h},DV,EVID,AMT\n1,0,.,1,100\n1,4,5.0,0,.\n");
+        let pop = read_twins(&csv, None, &[]).unwrap_or_else(|e| panic!("{h}: {e}"));
+        assert_eq!(pop.subjects[0].obs_times, vec![4.0], "{h}");
+    }
+}
+
+#[test]
+fn iov_column_reads_the_header_spelt_as_written_over_its_twin() {
+    // `iov_column = OCC` over `OCC,occ` (#3529): `OCC` is spelt as written, so
+    // it reads; `occ` is then an ordinary covariate, not dropped as standard.
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,OCC,occ\n1,0,.,1,100,1,7\n1,1,5.0,0,.,2,8\n",
+        "ID,TIME,DV,EVID,AMT,occ,OCC\n1,0,.,1,100,7,1\n1,1,5.0,0,.,8,2\n",
+    ] {
+        let pop = read_twins(csv, Some("OCC"), &[]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(pop.subjects[0].occasions, vec![2], "{csv}");
+        assert!(pop.covariate_names.contains(&"occ".to_string()), "{csv}");
+        assert!(!pop.covariate_names.contains(&"OCC".to_string()), "{csv}");
+    }
+}
+
+#[test]
+fn iov_column_in_mixed_case_no_longer_reads_an_upper_case_header() {
+    // `Occ` is neither `OCC` as written nor its all-upper or all-lower spelling
+    // (#3529); the old case-insensitive lookup read it.
+    let err =
+        read_twins("ID,TIME,DV,EVID,AMT,OCC\n1,0,.,1,100,1\n1,1,5.0,0,.,2\n", Some("Occ"), &[])
+            .unwrap_err();
+    assert!(err.contains("iov_column 'Occ'") && err.contains("not found"), "{err}");
+}
+
+#[test]
+fn iov_column_matching_two_headers_by_case_alone_is_refused() {
+    let err = read_twins(
+        "ID,TIME,DV,EVID,AMT,Occ,occ\n1,0,.,1,100,1,7\n1,1,5.0,0,.,2,8\n",
+        Some("OCC"),
+        &[],
+    )
+    .unwrap_err();
+    assert!(err.starts_with("E_DATA_AMBIGUOUS_COLUMN:"), "{err}");
+    assert!(err.contains("iov_column `OCC`") && err.contains("`Occ` and `occ`"), "{err}");
+}
+
+#[test]
+fn remapping_the_iov_column_is_refused_by_resolved_header() {
+    // The remap source and `iov_column` are compared by the header each resolves
+    // to (#3529): `occ` (resolving `OCC`) is the iov column, `OCC` over a lone
+    // `OCC` is too; renaming it is refused.
+    let csv = "ID,TIME,DV,EVID,AMT,OCC\n1,0,.,1,100,1\n1,1,5.0,0,.,2\n";
+    let err = read_twins(csv, Some("OCC"), &[("L2", "occ")]).unwrap_err();
+    assert!(err.contains("is also the iov_column `OCC`"), "{err}");
+    // A remap of another column leaves the iov column reading.
+    let csv = "ID,TIME,DV,EVID,AMT,OCC,GRP\n1,0,.,1,100,1,3\n1,1,5.0,0,.,2,3\n";
+    let pop = read_twins(csv, Some("OCC"), &[("L2", "GRP")]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pop.subjects[0].occasions, vec![2]);
+}
+
+#[test]
+fn renaming_the_twin_iov_column_does_not_read_is_allowed() {
+    // By index, not by name (#3529): `iov_column = occ` reads `occ` as written,
+    // so renaming its twin `OCC` to `L2` clobbers nothing. The old name check
+    // (`"OCC".eq_ignore_ascii_case("occ")`) refused it.
+    let csv = "ID,TIME,DV,EVID,AMT,OCC,occ\n1,0,.,1,100,5,1\n1,1,5.0,0,.,6,2\n";
+    let pop = read_twins(csv, Some("occ"), &[("L2", "OCC")]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pop.subjects[0].occasions, vec![2], "occasions read `occ`, not `OCC`");
+}
+
+#[test]
+fn renaming_one_of_two_iov_column_candidates_is_refused() {
+    // `iov_column = OCC` matches `Occ` and `oCC` by case alone before the remap;
+    // renaming one of them would leave the other to read as the occasion
+    // column, chosen by the rename, so it is refused as a clobber.
+    let csv = "ID,TIME,DV,EVID,AMT,Occ,oCC\n1,0,.,1,100,5,1\n1,1,5.0,0,.,6,2\n";
+    let err = read_twins(csv, Some("OCC"), &[("L2", "oCC")]).unwrap_err();
+    assert!(err.contains("is also the iov_column `OCC`"), "{err}");
+}

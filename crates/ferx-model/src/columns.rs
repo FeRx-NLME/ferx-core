@@ -74,6 +74,16 @@ pub fn column_match<'k, V>(
     }
 }
 
+/// The first two of `names` that differ only in case (`TVCL` and `tvcl`), as indices
+/// in order; names spelt alike are not a pair. The one test for parameter-name case
+/// twins (#3533): the parser's `E_PARAMETERS_CASE_TWINS` and FREM's `E_FREM_CASE_TWINS`.
+pub fn case_twin(names: &[&str]) -> Option<(usize, usize)> {
+    names.iter().enumerate().find_map(|(i, a)| {
+        let j = names[i + 1..].iter().position(|b| b != a && b.eq_ignore_ascii_case(a))?;
+        Some((i, i + 1 + j))
+    })
+}
+
 /// The shared message of `E_DERIVED_AMBIGUOUS_NAME` (#3474),
 /// `E_OUTPUT_AMBIGUOUS_COLUMN` (#3476) and `E_FILTER_AMBIGUOUS_COLUMN` (#3493): an
 /// edit here changes all three. `head` (which read), the source's plural `noun`,
