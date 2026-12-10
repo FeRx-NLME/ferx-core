@@ -321,7 +321,7 @@ The dataset could not be read, or a dose / observation record is inconsistent wi
 | Code | Severity | Meaning |
 |------|----------|---------|
 | `E_DATA_AMBIGUOUS_RECORD_COLUMN` | error | Two or more headers spell one record column (`ID`, `TIME`, `DV`, `EVID`, `AMT`, `CMT`, `RATE`, `MDV`, `II`, `SS`, `CENS`, `ADDL`, `TENTRY`, `L2`, `FREMTYPE`) in different cases (`TIME` and `time`), after the `[data]` renames. No spelling is preferred, so the read is refused. A read error: `ferx check --data` reports it as `E_DATA` with this text ([#3529](https://github.com/FeRx-NLME/ferx-core/issues/3529)). |
-| `E_DATA_AMBIGUOUS_COLUMN` | error | `iov_column` matches two or more headers only by case, none spelt as written (`OCC` over `Occ` and `occ`). Write one of them as it is spelt. A read error: `ferx check --data` reports it as `E_DATA` with this text ([#3529](https://github.com/FeRx-NLME/ferx-core/issues/3529)). |
+| `E_DATA_AMBIGUOUS_COLUMN` | error | A name the reader resolves against the dataset headers matches two or more of them only by case, none spelt as written: `iov_column` (`OCC` over `Occ` and `occ`; [#3529](https://github.com/FeRx-NLME/ferx-core/issues/3529)) or a `[data]` remap source (`WT = BW` over `Bw` and `bW`; [#3530](https://github.com/FeRx-NLME/ferx-core/issues/3530)). Write one of them as it is spelt. A read error: `ferx check --data` reports it as `E_DATA` with this text. |
 
 #### `[data_selection]` columns
 

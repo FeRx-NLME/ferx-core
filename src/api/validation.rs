@@ -314,8 +314,8 @@ fn derived_unknown_name(
     {
         // After `input_columns`: those are the renamed headers, so a name still there is
         // that column (`AMT = amt`), not this rename's old header (#3454 review). The
-        // reader matches a rename's header case-insensitively and keeps the column under
-        // its new name only, so declaring the old header finds nothing.
+        // reader resolves a rename's header by `column_match` (#3530) and keeps the
+        // column under its new name only, so declaring the old header finds nothing.
         //
         // The case fold has at most one hit, and only picks hint text (#3511 row 5): the
         // `[data]` parser refuses two sources that differ only in case ("targets X and Y

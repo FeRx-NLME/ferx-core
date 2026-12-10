@@ -349,6 +349,65 @@ fn the_in_scope_fixture_is_served() {
     assert!(in_scope(&base, &s));
 }
 
+/// A clamp on a state in `[odes]` (`max(eff, 0)`, or the same as an `if` or a `min`) is served,
+/// and its gradient matches the reconverged FD (one spelling per PR). Before #3350 its recording
+/// kept a register of an earlier body in the compiled program's scratch, which the next body
+/// read, so every subject's plan failed to build and the fit ran on finite differences.
+/// Mutation: drop the `stack.clear()` for recording types in `OdeRhsProgram::eval_rhs_g` ->
+/// `W_PLAN_FD_FALLBACK`.
+#[test]
+fn a_clamp_on_a_state_is_served() {
+    use crate::types::{FitOptions, Population};
+    let src = "[parameters]\n  theta TH_KOUT(0.05, 0, 10)\n  theta TH_BSL(10, 0, 100)\n  \
+        theta TH_IMAX(0.8, 0, 1)\n  theta TH_IC50(5, 0, 1000)\n  theta TH_KEO(0.1, 0, 10)\n  \
+        omega ETA_BSL ~ 0.04\n  sigma SIG ~ 0.5 (sd)\n[individual_parameters]\n  KA = 0.05\n  \
+        CLI = 0.05\n  V2I = 8\n  QI = 0.1\n  V3I = 10\n  KOUT = TH_KOUT\n  \
+        BSL = TH_BSL * exp(ETA_BSL)\n  KIN = KOUT * BSL\n  IMAX = TH_IMAX\n  IC50 = TH_IC50\n  \
+        KEO = TH_KEO\n[structural_model]\n  ode(states=[depot, central, per, pd, eff])\n[odes]\n  \
+        CE = {CE}\n  EFFI = IMAX * CE / (IC50 + CE)\n  d/dt(depot) = -KA * depot\n  \
+        d/dt(central) = KA * depot - (CLI + QI) * central / V2I + QI * per / V3I\n  \
+        d/dt(per) = QI * central / V2I - QI * per / V3I\n  \
+        d/dt(pd) = KIN * (1 - EFFI) - KOUT * pd\n  d/dt(eff) = KEO * (central / V2I) - KEO * eff\n  \
+        init(pd) = BSL\n[scaling]\n  y = pd\n[error_model]\n  DV ~ additive(SIG)\n";
+    let spellings = ["max(eff, 0)", "if (eff > 0) eff else 0", "-min(-eff, 0)"];
+    let oracle = oracle_cells(spellings.to_vec(), &[0]);
+    for ce in spellings {
+        let model = parse_model_string(&src.replace("{CE}", ce)).unwrap();
+        let doses: Vec<_> =
+            (0..3).map(|k| DoseEvent::new(168.0 * k as f64, 300.0, 1, 0.0, false, 0.0)).collect();
+        let subjects = (1..=3)
+            .map(|i| {
+                let times = [33.0, 99.0, 170.0, 250.0, 340.0];
+                let mut s = subject(&model, doses.clone(), &times, &[0.1]);
+                s.id = i.to_string();
+                s
+            })
+            .collect();
+        let pop = Population {
+            subjects,
+            covariate_names: Vec::new(),
+            dv_column: "DV".to_string(),
+            input_columns: Vec::new(),
+            exclusions: None,
+            warnings: Vec::new(),
+        };
+        let opts =
+            FitOptions { outer_maxiter: 2, run_covariance_step: false, ..FitOptions::default() };
+        let r = crate::api::fit(&model, &pop, &model.default_params, &opts).expect("fit");
+        let bad: Vec<_> = r.warnings.iter().filter(|w| w.contains("W_PLAN_FD_FALLBACK")).collect();
+        assert!(bad.is_empty(), "{ce}: {bad:?}");
+        if !oracle.contains(&ce) {
+            continue;
+        }
+        let tight_model = tight(model);
+        let one = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+        let worst = parity(&tight_model, &subject(&tight_model, one, &TIMES, &[0.1]));
+        // Measured 1.2e-9 for `max` and `if` (Linux x86_64) and 8.0e-10 for all three spellings
+        // (Linux aarch64); about 8× headroom over the larger.
+        assert!(worst < 1e-8, "{ce}: worst relative difference {worst:.2e}");
+    }
+}
+
 /// Reconverged FOCEI subject objective `Fᵢ(x)`, with the EBE re-solved at every `x`. This
 /// external oracle shares no derivative code with either gradient.
 fn reconverged_f(model: &CompiledModel, s: &Subject, template: &ModelParameters, x: &[f64]) -> f64 {
@@ -1114,20 +1173,6 @@ const ODE_MOVING_CONTINUOUS_SWITCH: &str = r#"
   DV ~ additive(ADD)
 "#;
 
-/// The packed gradient of `ODE_MOVING_CONTINUOUS_SWITCH` with its feedback written as `form`,
-/// at that form's own mode.
-fn moving_switch_gradient(form: &str) -> Vec<f64> {
-    let src = ODE_MOVING_CONTINUOUS_SWITCH.replace("(if (r < C0) (C0 / r)^G else 1.0)", form);
-    let model = tight(parse_model_string(&src).unwrap());
-    let s = moving_switch_subject(&model);
-    assert!(in_scope(&model, &s), "`{form}` must be served");
-    let params = moved_params(&model);
-    let x = pack_params(&params);
-    let eta = ebe_for(&model, &s, &params, 1e-10, true);
-    subject_adjoint_packed_gradient(&model, &s, &params, &x, eta.as_slice(), true)
-        .expect("in adjoint scope")
-}
-
 /// Two doses, so the second lands on a depressed, rebounding `r`.
 fn moving_switch_subject(model: &CompiledModel) -> Subject {
     subject(
@@ -1141,23 +1186,20 @@ fn moving_switch_subject(model: &CompiledModel) -> Subject {
     )
 }
 
-/// An `if` whose arms meet at the switch is served by the exact derivatives although every η
-/// moves the switching time, so it must be the same function as its `max` twin. They agree to
-/// roundoff, not bit for bit: `max` raises `1.0` to `G` where the `if` writes `1.0`.
+/// A kink at a moving switch, against reconverged FD: the arms meet, so the state's first-order
+/// sensitivities are continuous, but its second-order ones jump, and FOCEI's gradient reads
+/// those through `log|H|`. Branch-wise derivatives miss the jump (#2713). The `max` twin is
+/// held to the `if`'s gradient: FD of its own objective is too noisy to be an oracle (4.0e-4).
 ///
-/// The reference for the value is the smoothed kink, not FD: central FD of the objective across
-/// this kink reads -0.187 for `if` and -0.117 for the `abs` spelling of one function at `x[0]`,
-/// more than the gap below, while the smoothed adjoint moves by under 1e-3 of `1 + |g|` from
-/// `eps = 3e-3` to `1e-4`, and matched its own FD to 3e-7 at `eps = 0.1`. Against it the gap is
-/// 9.5e-3 of `1 + |g|`, because a kink is not exact to second order and FOCEI's gradient reads
-/// second derivatives. That inexactness is shared with `max` and `abs`, and is measured here
-/// so it cannot widen unseen.
-///
-/// Regression caught: the twins parting (a change to one arm's differentiation), or the gap
-/// widening beyond the measured value.
+/// Regression caught: a continuous select exempted from event location again, as an `if` or as
+/// the conditional `max` desugars to (either reads 9.7e-3).
 #[test]
-fn ode_continuous_moving_switch_matches_its_max_twin_and_the_smoothed_limit() {
-    let model = tight(parse_model_string(ODE_MOVING_CONTINUOUS_SWITCH).unwrap());
+fn ode_continuous_moving_switch_matches_reconverged_fd() {
+    let fixture = |form: &str| {
+        let src = ODE_MOVING_CONTINUOUS_SWITCH.replace("(if (r < C0) (C0 / r)^G else 1.0)", form);
+        with_tol(parse_model_string(&src).unwrap(), 1e-12, 1e-14)
+    };
+    let model = fixture("(if (r < C0) (C0 / r)^G else 1.0)");
     let s = moving_switch_subject(&model);
     let theta = &model.default_params.theta;
     let eta = [0.1, -0.05];
@@ -1167,31 +1209,25 @@ fn ode_continuous_moving_switch_matches_its_max_twin_and_the_smoothed_limit() {
     let below: Vec<bool> = preds.iter().map(|&r| r < c0).collect();
     let flips = below.windows(2).filter(|w| w[0] != w[1]).count();
     assert!(flips >= 2, "r = {preds:?} against C0 = {c0}");
+    let worst = fd_oracle(&model, &s, true);
+    // Measured 4.7e-6 on macOS arm64, about 20x headroom.
+    assert!(worst < 1e-4, "worst relative difference {worst:.2e}");
 
-    let got = moving_switch_gradient("(if (r < C0) (C0 / r)^G else 1.0)");
-    let twin = moving_switch_gradient("max(C0 / r, 1.0)^G");
-    // Four θ, two ω and σ: a shorter gradient would leave the loops below with less to check.
+    let gradient = |m: &CompiledModel| {
+        let p = moved_params(m);
+        let eta = ebe_for(m, &s, &p, 1e-12, true);
+        subject_adjoint_packed_gradient(m, &s, &p, &pack_params(&p), eta.as_slice(), true).unwrap()
+    };
+    let (got, twin) = (gradient(&model), gradient(&fixture("max(C0 / r, 1.0)^G")));
     assert_eq!(got.len(), 7, "{got:?}");
-    assert_eq!(twin.len(), 7, "{twin:?}");
     for (a, b) in got.iter().zip(&twin) {
-        assert!((a - b).abs() <= 1e-13 * (1.0 + b.abs()), "{got:?} {twin:?}");
+        // Measured 1.2e-6 on macOS arm64.
+        assert!((a - b).abs() <= 1e-5 * (1.0 + b.abs()), "{got:?} {twin:?}");
     }
-
-    let smooth =
-        moving_switch_gradient("(0.5 * (C0 / r + 1.0 + sqrt((C0 / r - 1.0)^2 + 1e-3 * 1e-3)))^G");
-    assert_eq!(smooth.len(), 7, "{smooth:?}");
-    let mut worst = 0.0f64;
-    for (a, b) in got.iter().zip(&smooth) {
-        assert!(a.is_finite() && b.is_finite(), "{got:?} {smooth:?}");
-        worst = worst.max((a - b).abs() / (1.0 + b.abs()));
-    }
-    assert!(worst < 2e-2, "worst relative difference {worst:.2e}");
 }
 
-/// The gradient on the route the exemption keeps, against reconverged FD. A kink defeats FD, so
-/// this fixture's arms also meet in value, slope and curvature: the `if` is `C²` across a
-/// switch every η moves, and FD is an oracle for it. The test above cannot see a wrong gradient
-/// common to its three spellings; this one can.
+/// As above with arms that also meet in slope and curvature: the `if` is `C²` across a switch
+/// every η moves.
 ///
 /// Regression caught: the served derivatives parting from the function.
 #[test]
@@ -3361,6 +3397,7 @@ fn time_varying_obs_scale_matches_reconverged_fd_on_every_recorder() {
 /// Regression: the ODE event walk's scale put back on observation 0's parameters (the
 /// `record_ode` mutation that reddens `ode = true, iov = false` above) reddens this one.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn time_varying_obs_scale_on_the_ig_twin_matches_reconverged_fd() {
     let model = parse_model_string(
         "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
@@ -9979,6 +10016,7 @@ const SDE_PARITY_BOUND: f64 = 1e-5;
 /// `ekf_rows` in f64. Dies when the variance rows are dropped (the gradient then misses
 /// the diffusion θ and σ's `p_obs` path) or when σ is held constant in the filter.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_adjoint_matches_reconverged_finite_differences() {
     let (model, s) = sde_fixture();
     assert!(in_scope(&model, &s));
@@ -10090,6 +10128,7 @@ fn sde_variant(variant: &str) -> (CompiledModel, Subject) {
 /// rows, so the quadrature gradient matches the reconverged finite-difference oracle of
 /// production's AGQ objective. Dies when a node's variance rows are dropped or held.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_laplace_and_agq_match_reconverged_fd() {
     let (model, s) = sde_fixture();
     for (n_agq, exact) in [(1, true), (3, true), (3, false)] {
@@ -10109,6 +10148,7 @@ fn sde_laplace_and_agq_match_reconverged_fd() {
 /// the mode 4.5e-9 and the FOCEI gap to 1.7e-6 (3.5e-7 pinned), with the exact matrix and
 /// gradient bit-identical between the two at any one mode.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_covariance_hessian_matches_fd_of_the_gradient() {
     let (model, s) = sde_fixture();
     for (objective, bound) in [
@@ -10208,6 +10248,7 @@ fn pointwise_rel_gap(a: &[f64], b: &[f64]) -> f64 {
 /// dropped the row identically before #3126, and parity was 3.4e-7 green); the side checks are
 /// what make a one-sided change red.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_row_variance_is_on_both_sides_of_the_twin() {
     for variant in ["magnitude", "power", "iiv", "ipred"] {
         let (model, s) = sde_row_fixture(variant);
@@ -10304,6 +10345,7 @@ fn sde_iiv_on_ruv_inner_gradient_and_hessian_carry_the_filter_r() {
 /// of the exact gradient, EBE re-found (`hessian_gaps_for`). Dies when the row is dropped from
 /// the recording's `r_of` (the covariance plan replays the same recording).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_magnitude_row_covariance_hessian_matches_fd_of_the_gradient() {
     let (model, s) = sde_row_fixture("magnitude");
     // Measured 1.9e-8 (FOCE, frozen-variance mode unpolished) and 5.1e-11 (FOCEI), macOS
@@ -10487,6 +10529,7 @@ fn sde_per_row_inner_gradients_match_fd_of_the_production_objective() {
 /// covariates, `W_SDE_TV_COVARIATE`). IOV and an output scale are refused before a fit
 /// (`E_SDE_INCOMPATIBLE`, #1285; the parser's `[scaling]` refusal).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_tv_subject_matches_reconverged_fd() {
     let (model, s) = sde_variant("tv");
     assert!(in_scope(&model, &s), "tv: must be served");
@@ -10554,6 +10597,7 @@ fn sde_fixed_eta_scores_match_fd() {
 /// same subject's non-SS one, and so is `p_obs`' diffusion path through the carried
 /// covariance).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_steady_state_dose_matches_reconverged_finite_differences() {
     let (model, plain) = sde_fixture();
     let mut s = plain.clone();
@@ -10731,18 +10775,21 @@ fn sde_moving_window_parity(case: &str, focei_bound: f64, agq_bound: f64) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_modeled_duration_matches_reconverged_finite_differences() {
     // Measured on Linux: FOCEI 4.5e-8, AGQ 3.6e-10; about 10× headroom on the larger.
     sde_moving_window_parity("D1", 5e-7, 5e-7);
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_modeled_rate_matches_reconverged_finite_differences() {
     // Measured on Linux: FOCEI 2.1e-8, AGQ 3.9e-9.
     sde_moving_window_parity("R1", 5e-7, 5e-7);
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_rate_defined_infusion_under_f_matches_reconverged_finite_differences() {
     // Measured on Linux: FOCEI 2.1e-8, AGQ 1.7e-9.
     sde_moving_window_parity("F1", 5e-7, 5e-7);
@@ -10757,6 +10804,7 @@ fn sde_rate_defined_infusion_under_f_matches_reconverged_finite_differences() {
 /// 0.004 h from the record at 2.4, where the objective's `H` has a kink inside the oracle's
 /// difference quotient (measured: 6.0e-4 at 2.47, 1.1e-8 at 2.3, 2.5e-8 at 2.62).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_steady_state_moving_windows_match_reconverged_finite_differences() {
     // The longest unit test in the crate: 497 s for the six cells locally (one thread, 60-100 s
     // each), a floor under its coverage shard. Per PR: the modeled duration (the kink-adjusted
@@ -14382,6 +14430,7 @@ fn a_polished_gradient_across_the_switch_matches_reconverged_fd_at_its_mode() {
 /// ‖∇‖ 5.7e-7, and the warm solve stops short: 1.4e-8 on the transit fixture, 8.1e-10 on the IG
 /// one (macOS arm64).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_warm_ode_resolve_completes_a_small_move_of_its_mode() {
     use crate::estimation::inner_optimizer::{
         find_ebe_cached, InnerSolvePolicy, PrevEtas, LAST_INITIAL_HESSIAN,
