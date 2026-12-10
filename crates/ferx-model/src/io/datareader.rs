@@ -260,8 +260,8 @@ pub const CMT_FILTER_DELETED_MARKER: &str =
 pub const ERR_COV_MISSING_COLUMNS: &str =
     "[covariates]: declared covariate column(s) not found in data";
 /// Prefix of the refusal of a user-written column name (`iov_column`, #3529; a
-/// `[data]` remap source, #3530) that two or more headers match only by case, none
-/// as written.
+/// `[data]` remap source, #3530; a name in a reader's `covariate_columns` list,
+/// #3531) that two or more headers match only by case, none as written.
 const ERR_DATA_AMBIGUOUS_COLUMN: &str = "E_DATA_AMBIGUOUS_COLUMN";
 /// Leading text of the "declared covariate value is not numeric" error.
 pub const ERR_COV_NON_NUMERIC: &str = "[covariates]: non-numeric value";
@@ -953,8 +953,6 @@ fn read_nonmem_csv_impl(
     let resolved_filter = filter.map(|f| f.resolve(&headers)).transpose()?;
     let filter = resolved_filter.as_ref();
 
-    let col_idx_ci =
-        |name: &str| -> Option<usize> { headers.iter().position(|h| h.eq_ignore_ascii_case(name)) };
     let col_idx_cs = |name: &str| -> Option<usize> { headers.iter().position(|h| h == name) };
 
     let id_col = record_column(&headers, "ID")?.ok_or("Missing ID column")?;
@@ -1016,17 +1014,37 @@ fn read_nonmem_csv_impl(
             .cloned()
             .collect(),
     };
-    let mut cov_indices: Vec<(String, usize)> = cov_names
-        .iter()
-        .filter_map(|name| {
-            // Exact header match, else case-insensitive — except model extras the
-            // caller did not name (#1946). Store the actual header name.
-            let exact_only = exact_extras.iter().any(|e| e == name);
+    let mut cov_indices: Vec<(String, usize)> = Vec::with_capacity(cov_names.len());
+    for name in &cov_names {
+        // A listed name reads by `column_match` (#3531): the header spelt as
+        // written, else the single header it is the all-upper- or all-lower-case
+        // spelling of, never the first case match in header order. Model extras
+        // the caller did not name stay exact (#1946), and so do declared
+        // `[covariates]` names: the strict table check below refuses one not spelt
+        // as a header (`ERR_COV_MISSING_COLUMNS`), whatever its case twins. A
+        // listed name no header resolves is dropped.
+        let exact_only = exact_extras.iter().any(|e| e == name)
+            || table_decls.is_some_and(|d| d.iter().any(|d| d.name == *name));
+        let idx = if exact_only {
             col_idx_cs(name)
-                .or_else(|| (!exact_only).then(|| col_idx_ci(name)).flatten())
-                .map(|idx| (headers[idx].clone(), idx))
-        })
-        .collect();
+        } else {
+            match header_match(&headers, name) {
+                ColumnMatch::One(idx) => Some(idx),
+                ColumnMatch::None => None,
+                ColumnMatch::Ambiguous(names) => {
+                    let head = format!("covariate column `{name}`");
+                    return Err(format!(
+                        "{ERR_DATA_AMBIGUOUS_COLUMN}: {}.",
+                        ambiguous_column_message(&head, "data columns", &names)
+                    ));
+                }
+            }
+        };
+        // Store the actual header name.
+        if let Some(idx) = idx {
+            cov_indices.push((headers[idx].clone(), idx));
+        }
+    }
     // A listed read set also reads every header a filter column resolved to, so a
     // filter on an undeclared column still fires. Deduplicated by header index: a
     // declared `WT` bound to header `wt` is not read twice. (Auto-detect already
