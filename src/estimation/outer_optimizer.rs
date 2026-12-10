@@ -3345,9 +3345,25 @@ pub(crate) struct FinalPick {
     cold_lost_ids: Vec<String>,
     /// Under AGQ, which has no per-subject term: did a whole other candidate win?
     pub(crate) cold_replaced: bool,
+    /// #3205: the subjects whose reported EBE is the warm re-solve's in place of a lost cold one
+    /// (every one under AGQ when it won whole), and whose warm solve a stall certified unchecked.
+    /// The held candidate's stalls are not tracked (#3560).
+    warm_kink_stall_ids: Vec<String>,
 }
 
 impl FinalPick {
+    /// The subjects to name in `W_EBE_NOT_STATIONARY` (#3205), in population order: the cold
+    /// solve's `cold` stalls where its EBEs are still reported, and the warm re-solve's where its
+    /// EBEs replaced lost cold ones.
+    fn reported_kink_stall_ids(&self, population: &Population, cold: &[String]) -> Vec<String> {
+        let mut cold = cold.to_vec();
+        self.retain_cold_reported(&mut cold);
+        let ids = population.subjects.iter().map(|s| &s.id);
+        ids.filter(|id| cold.contains(id) || self.warm_kink_stall_ids.contains(id))
+            .cloned()
+            .collect()
+    }
+
     /// Drop the #2013 subjects whose reported EBEs are no longer the cold solve's, read off
     /// [`Self::cold_lost_ids`] rather than the source candidate (candidates at one mode differ
     /// by ~1e-6: 224 of 458 on #2646's CJ).
@@ -3376,6 +3392,7 @@ pub(crate) fn best_final_candidate(
     let mut candidates = vec![cold, warm];
     candidates.extend(held);
     let mut terms = None;
+    let mut source = Vec::new();
     if options.agq_nodes().is_none() {
         let per_candidate: Vec<Vec<f64>> = candidates
             .iter()
@@ -3384,7 +3401,8 @@ pub(crate) fn best_final_candidate(
             })
             .collect();
         let whole: Vec<f64> = candidates.iter().map(|c| c.3).collect();
-        let (parts, source) =
+        let parts;
+        (parts, source) =
             lowest_per_subject(&candidates, &per_candidate, reported_candidate(&whole));
         candidates.push(score_final_ebes(model, population, params, parts, options));
         let lowest = source.iter().enumerate().map(|(i, &c)| per_candidate[c][i]).collect();
@@ -3396,11 +3414,34 @@ pub(crate) fn best_final_candidate(
         let reported = per_candidate.get(pick).unwrap_or(lowest);
         subjects_cold_lost(population, &per_candidate[0], reported)
     });
+    // The per-subject candidate is pushed last.
+    let per_subject = (terms.is_some() && pick == candidates.len() - 1).then_some(&source[..]);
+    let cold_lost = terms.is_some().then_some(&cold_lost_ids[..]);
+    let warm_kink_stall_ids =
+        warm_reported_stalls(population, pick, per_subject, cold_lost, &s.kink_stall_ids);
     FinalPick {
         reported: candidates.swap_remove(pick),
         cold_lost_ids,
         cold_replaced: terms.is_none() && pick != 0,
+        warm_kink_stall_ids,
     }
+}
+
+/// #3205: the subjects of `warm` (the warm re-solve's, candidate 1, stalls) whose reported EBE is
+/// that re-solve's in place of a lost cold one. `pick` is the reported candidate; `per_subject`,
+/// when `pick` is the per-subject candidate, gives each subject's own. `cold_lost` is `None` under
+/// AGQ, where a whole candidate wins and every subject it reports replaced the cold one. A
+/// subject the cold solve still reports is the cold stalls' to name.
+fn warm_reported_stalls(
+    population: &Population, pick: usize, per_subject: Option<&[usize]>,
+    cold_lost: Option<&[String]>, warm: &[String],
+) -> Vec<String> {
+    let from_warm = |i: usize| per_subject.map_or(pick, |source| source[i]) == 1;
+    let replaced = |id: &String| cold_lost.is_none_or(|lost| lost.contains(id));
+    (population.subjects.iter().enumerate())
+        .filter(|&(i, subject)| from_warm(i) && replaced(&subject.id) && warm.contains(&subject.id))
+        .map(|(_, subject)| subject.id.clone())
+        .collect()
 }
 
 /// Which EBEs a final cold solve hands on: the cold ones, unless they missed the optimizer's
@@ -3428,7 +3469,12 @@ fn recover_final_ebes(
     if cold_missed || a_subject_missed {
         best_final_candidate(model, population, params, mu_k, options, cold, seed, held)
     } else {
-        FinalPick { reported: cold, cold_lost_ids: Vec::new(), cold_replaced: false }
+        FinalPick {
+            reported: cold,
+            cold_lost_ids: Vec::new(),
+            cold_replaced: false,
+            warm_kink_stall_ids: Vec::new(),
+        }
     }
 }
 
@@ -3580,7 +3626,7 @@ pub(crate) fn final_ebe_check(
             cold_missed,
         );
         pick.retain_cold_reported(&mut screen_moved_ids);
-        pick.retain_cold_reported(&mut kink_stall_ids);
+        kink_stall_ids = pick.reported_kink_stall_ids(population, &kink_stall_ids);
         (pick.reported, pick.cold_lost_ids)
     } else {
         let ids = subjects_cold_lost_to(
@@ -3591,12 +3637,15 @@ pub(crate) fn final_ebe_check(
             (&incumbent.0, &incumbent.1, &incumbent.2),
             options,
         );
+        // The incumbent is reported. A subject whose cold EBE it beat materially is in another
+        // mode, which the cold solve's stall says nothing about; one at the cold EBE's mode
+        // (within `BASIN_SHIFT_ABS_TOL`) keeps its name, as in `retain_cold_reported`. The
+        // incumbent's own stalls are not tracked (#3560).
+        kink_stall_ids.retain(|id| !ids.contains(id));
         (incumbent, ids)
     };
     warnings.extend(ebe_start_dependence_warning(cold_ofv, reported.3, &cold_lost_ids));
     warnings.extend(ebe_screen_moved_warning(&screen_moved_ids));
-    // A subject whose reported EBE is not the cold solve's is not the stall's to name.
-    kink_stall_ids.retain(|id| !cold_lost_ids.contains(id));
     warnings.extend(ebe_not_stationary_warning(&kink_stall_ids));
     (reported, warnings)
 }
@@ -8262,7 +8311,7 @@ fn optimize_nlopt_attempt_probed(
                         cold_missed_the_incumbent,
                     );
                     pick.retain_cold_reported(&mut screen_moved_ids);
-                    pick.retain_cold_reported(&mut kink_stall_ids);
+                    kink_stall_ids = pick.reported_kink_stall_ids(population, &kink_stall_ids);
                     cold_lost_ids = pick.cold_lost_ids;
                     pick.reported
                 }

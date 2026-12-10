@@ -4378,6 +4378,7 @@ fn the_screen_warning_keeps_every_subject_still_on_its_cold_ebes() {
         reported: (Vec::new(), Vec::new(), Vec::new(), 0.0),
         cold_lost_ids: lost.iter().map(|s| s.to_string()).collect(),
         cold_replaced,
+        warm_kink_stall_ids: Vec::new(),
     };
     let moved = || vec!["53".to_string(), "504".to_string()];
     let mut ids = moved();
@@ -4389,6 +4390,59 @@ fn the_screen_warning_keeps_every_subject_still_on_its_cold_ebes() {
     let mut ids = moved();
     pick(&[], true).retain_cold_reported(&mut ids);
     assert!(ids.is_empty());
+}
+
+/// #3205: `W_EBE_NOT_STATIONARY` names a cold stall where the cold EBE is still reported, and a
+/// warm one where the warm re-solve's replaced it, in population order; a subject the cold
+/// solve lost is not named for its cold stall.
+#[test]
+fn the_unchecked_stall_names_follow_the_reported_ebes() {
+    let mut population = make_population(4);
+    for (s, id) in population.subjects.iter_mut().zip(["1", "2", "3", "4"]) {
+        s.id = id.to_string();
+    }
+    let strings = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+    let pick = |lost: &[&str], cold_replaced: bool, warm: &[&str]| FinalPick {
+        reported: (Vec::new(), Vec::new(), Vec::new(), 0.0),
+        cold_lost_ids: strings(lost),
+        cold_replaced,
+        warm_kink_stall_ids: strings(warm),
+    };
+    let cold = strings(&["3", "1"]);
+    // 1 lost its cold EBE to a warm one that stalled too; 3 is still on its cold EBE; 4's warm
+    // replacement stalled.
+    assert_eq!(
+        pick(&["1", "4"], false, &["4", "1"]).reported_kink_stall_ids(&population, &cold),
+        ["1", "3", "4"]
+    );
+    // 1's cold EBE lost to one that did not stall: not named.
+    assert_eq!(pick(&["1"], false, &[]).reported_kink_stall_ids(&population, &cold), ["3"]);
+    // AGQ, a whole other candidate won: only its stalls.
+    assert_eq!(pick(&[], true, &["2"]).reported_kink_stall_ids(&population, &cold), ["2"]);
+}
+
+/// #3205: which of the warm re-solve's stalls the reported EBEs carry. Candidates are cold (0),
+/// warm (1), held (2) and the per-subject one (3). Subjects 1-3 stalled in the warm solve.
+#[test]
+fn the_warm_stalls_named_are_those_of_subjects_it_reports_for_a_lost_cold_ebe() {
+    let mut population = make_population(4);
+    for (s, id) in population.subjects.iter_mut().zip(["1", "2", "3", "4"]) {
+        s.id = id.to_string();
+    }
+    let warm: Vec<String> = ["1", "2", "3"].iter().map(|s| s.to_string()).collect();
+    let lost: Vec<String> = ["1", "3", "4"].iter().map(|s| s.to_string()).collect();
+    let named = |pick, per_subject: Option<&[usize]>, cold_lost: Option<&[String]>| {
+        warm_reported_stalls(&population, pick, per_subject, cold_lost, &warm)
+    };
+    // The warm candidate won whole: its stalls on subjects whose cold EBE lost (2 did not).
+    assert_eq!(named(1, None, Some(&lost)), ["1", "3"]);
+    // Cold or held won whole: none of the warm solve's.
+    assert!(named(0, None, Some(&lost)).is_empty());
+    assert!(named(2, None, Some(&lost)).is_empty());
+    // Per subject: 1 from warm, 2 from warm (cold not lost), 3 from held, 4 from warm (no stall).
+    assert_eq!(named(3, Some(&[1, 1, 2, 1]), Some(&lost)), ["1"]);
+    // AGQ (no per-subject terms): the warm candidate's win replaces every subject.
+    assert_eq!(named(1, None, None), ["1", "2", "3"]);
 }
 
 #[test]
