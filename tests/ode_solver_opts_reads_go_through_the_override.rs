@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 const ALLOWED: &[&str] = [
     // The single place the merge itself happens — by definition it reads the baked value.
     "let mut opts = crate::ode::solver::effective_solver_options(self.solver_opts);",
+    // Asks whether the model file set `ode_abstol` (#2960); an enclosing fit's override, which
+    // the effective options would show, is not the file's.
+    "let baked = model.integrator_spec().map(|s| s.solver_opts);",
 ]
 .as_slice();
 

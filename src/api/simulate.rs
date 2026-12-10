@@ -2290,6 +2290,10 @@ fn simulate_with_uncertainty_impl(
 ) -> Result<SimulationOutput, EngineError> {
     use rand::SeedableRng;
 
+    // The draws integrate at the fit's `ode_abstol` (#2960). Arming this thread reaches all of
+    // them: the draw loop is serial.
+    let _abstol = super::ode_abstol::arm_fit_ode_abstol(fit_result);
+
     // Start the SS-equilibration non-convergence sink clean, as `simulate_with_options_diag`
     // does, so this run's `warnings` carry only its own capped equilibrations (#867).
     let _ss_run = crate::dosing::run_scope();

@@ -295,6 +295,9 @@ impl OdeMethod {
 #[derive(Debug, Clone, Copy)]
 pub struct OdeSolverOptions {
     pub abstol: f64,
+    /// Whether the user wrote `ode_abstol`, so that `fit()` does not scale it to the data
+    /// (#2960). Read by no integrator.
+    pub abstol_pinned: bool,
     pub reltol: f64,
     pub max_steps: usize,
     pub initial_dt: f64,
@@ -366,6 +369,7 @@ impl Default for OdeSolverOptions {
     fn default() -> Self {
         Self {
             abstol: 1e-6,
+            abstol_pinned: false,
             reltol: DEFAULT_RELTOL,
             max_steps: 10000,
             initial_dt: 0.1,
