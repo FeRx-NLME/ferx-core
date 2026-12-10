@@ -4736,6 +4736,99 @@ fn a_plateau_rejected_on_consistency_says_why() {
     assert_eq!(cold_consistency_rejection_warning(None, best), None);
 }
 
+/// #2713: the probe sees a discontinuity within its step, and only there. CL doubles as TVCL
+/// falls through 4.0, so a move down from just above it crosses the jump and a move up does not.
+/// Dies if the two ends are scored at one point, or if the step ignores the gradient's sign.
+#[test]
+fn objective_jumps_sees_a_discontinuity_the_step_crosses() {
+    let (_, pop) = two_cpt_iv_fixture();
+    let model = crate::parse_model_string(
+        "[parameters]
+  theta TVCL(4.0000001, 0.1, 100.0)
+  theta TVV(20.0, 1.0, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP ~ 0.1 (sd)
+[individual_parameters]
+  CL = (if (TVCL < 4.0) 2.0 * TVCL else TVCL) * exp(ETA_CL)
+  V = TVV
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[error_model]
+  DV ~ proportional(PROP)
+",
+    )
+    .unwrap();
+    let init = &model.default_params;
+    let x = pack_params(init);
+    let modes = vec![DVector::zeros(1); pop.subjects.len()];
+    let changes = |slope: f64| {
+        let mut g = vec![0.0; x.len()];
+        g[0] = slope;
+        objective_jumps(
+            &model,
+            &pop,
+            init,
+            &x,
+            &g,
+            &modes,
+            &compute_bounds(init),
+            &FitOptions::default(),
+        )
+    };
+    let (down, up) = (changes(5.0).unwrap(), changes(-5.0).unwrap());
+    assert_eq!((down.len(), up.len()), (pop.subjects.len(), pop.subjects.len()));
+    assert!(down.iter().any(|c| c.abs() > JUMP_MIN), "{down:?}");
+    assert!(up.iter().all(|c| c.abs() < 1e-3), "{up:?}");
+    assert!(changes(0.0).is_none());
+    assert!(changes(f64::NAN).is_none());
+}
+
+/// Both sides of the warning's gate; a non-finite change counts as a jump.
+#[test]
+fn the_objective_jump_warning_names_jumps_only_where_there_are_some() {
+    let jumped = objective_jump_warning(&[0.001, -1.7, f64::NAN, 0.0]);
+    let smooth = objective_jump_warning(&[0.001, -0.009]);
+    assert!(jumped.contains("2 of 4 subjects") && jumped.contains("1e-6"), "{jumped}");
+    assert!(jumped.contains("`ode_reltol`") && !jumped.contains("do not explain"), "{jumped}");
+    assert!(smooth.contains("do not explain it") && !smooth.contains("`ode_reltol`"), "{smooth}");
+    assert!(objective_jump_warning(&[0.5, 1.7]).contains("largest 1.7000"));
+    for w in [&jumped, &smooth] {
+        let entry = crate::types::classify_warning(w);
+        assert_eq!(entry.category, crate::types::WarningCode::Convergence, "{w}");
+    }
+}
+
+/// #2713, the wiring: an unconverged NLopt `Failure` reports on jumps, a stop by another
+/// status does not.
+#[test]
+fn an_unconverged_line_search_failure_reports_on_objective_jumps() {
+    let (mut model, pop) = two_cpt_iv_fixture();
+    let opts = options_2506(crate::types::Optimizer::NloptLbfgs);
+    let init = model.default_params.clone();
+    for failure in [true, false] {
+        model.name = format!("objective_jump_report_2713_{failure}");
+        forced_stop_at_start::set(&model.name, None, false);
+        FORCED_STOP_PLATEAU.with(|c| c.set(failure.then_some(0.0)));
+        let (result, _) = optimize_nlopt_attempt_probed(
+            &model,
+            &pop,
+            &init,
+            &opts,
+            false,
+            &OuterFdDeclineLog::new(pop.subjects.len()),
+            None,
+            None,
+            &[],
+            false,
+            None,
+        );
+        FORCED_STOP_PLATEAU.with(|c| c.set(None));
+        assert!(!result.converged, "fixture precondition");
+        let n = result.warnings.iter().filter(|w| w.contains("line search failed")).count();
+        assert_eq!(n, usize::from(failure), "{:?}", result.warnings);
+    }
+}
+
 #[test]
 fn plateau_with_better_cold_restart_is_converged() {
     // A cold restart that ties or *improves* on best-seen passes the plateau check —
@@ -13170,7 +13263,7 @@ fn reporting_fd_gradient_probes_start_at_iov_mode_kappa_correlation() {
 /// evaluation is adopted, so the warm trajectory improves across evaluations while the
 /// cold re-solve, one BFGS step from 0, cannot follow (measured on macOS arm64: the cold
 /// re-solve 0.13 OFV above the incumbent on `warfarin_iov`, 3752 on `nested_levels_3`).
-/// The test asserts the arm ran — the readout's last two passes are cold, then seeded —
+/// The test asserts the arm ran — the readout's two passes are cold, then seeded —
 /// before it checks the seed, so a fixture that stops reaching it fails as such.
 fn assert_seeded_readout_starts_at_incumbent(
     label: &str, (model, pop, opts): (CompiledModel, Population, FitOptions),
@@ -13189,12 +13282,14 @@ fn assert_seeded_readout_starts_at_incumbent(
     });
     assert!(fit.ofv.is_finite(), "{label}: OFV {}", fit.ofv);
     let pass = |k: usize| -> Vec<_> { rec.passes.iter().filter(|p| p.pass == k).collect() };
-    let seeded = rec.passes.iter().map(|p| p.pass).max().expect("passes ran");
+    // The objective-jump report on a failed line search (#2713) runs two passes after the readout.
+    let after = 2 * usize::from(fit.warnings.iter().any(|w| w.contains("line search failed")));
+    let seeded = rec.passes.iter().map(|p| p.pass).max().expect("passes ran") - after;
     let (cold, warm) = (pass(seeded - 1), pass(seeded));
     assert!(
         cold.iter().all(|p| p.init.is_none()) && warm.iter().all(|p| p.init.is_some()),
-        "{label}: fixture: the readout must run cold and then seeded (the #833 arm); the \
-         last two passes were handed {:?} / {:?}",
+        "{label}: fixture: the readout must run cold and then seeded (the #833 arm); its \
+         two passes were handed {:?} / {:?}",
         cold.iter().map(|p| p.init.is_some()).collect::<Vec<_>>(),
         warm.iter().map(|p| p.init.is_some()).collect::<Vec<_>>(),
     );

@@ -828,6 +828,15 @@ Later in the same fixture the other cap fires — a subject switches EBE mode, t
 pair goes degenerate, the next direction is ~$10^{17}$ long and ten reductions cannot find a
 decrease — and there the restart's fresh curvature memory is what helps.
 
+A gradient-based fit that still ends in a `Failure` says whether the objective **jumps** at the
+best point ([#2713](https://github.com/FeRx-NLME/ferx-core/issues/2713)). ferx moves the parameters
+by `1e-6` down the gradient, re-solves the EBEs at both ends from the same modes, and counts the
+subjects whose objective changes by more than 0.01. Jumps larger than the remaining
+descent can stop a line search: on a fit of 5,112 subjects that ended this way, 16 jumped, by up to
+2.2.
+Integration error in `[odes]` can cause them, so a tighter `ode_reltol` / `ode_abstol` may help.
+If none jump, the warning says so. Quadrature and `[mixture]` fits skip this check.
+
 A restarted fit says so: `FitResult.warnings` carries an `optimizer_health` entry naming
 the objective and evaluation count it was restarted from, and the run's own `converged`
 says how the restart ended. It is not gated on the optimizer — the test is "stopped with a
