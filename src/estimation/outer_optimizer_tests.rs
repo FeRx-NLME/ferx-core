@@ -13282,12 +13282,17 @@ fn assert_seeded_readout_starts_at_incumbent(
     });
     assert!(fit.ofv.is_finite(), "{label}: OFV {}", fit.ofv);
     let pass = |k: usize| -> Vec<_> { rec.passes.iter().filter(|p| p.pass == k).collect() };
-    // The objective-jump report on a failed line search (#2713) runs two passes after the readout.
-    let after = 2 * usize::from(fit.warnings.iter().any(|w| w.contains("line search failed")));
-    let seeded = rec.passes.iter().map(|p| p.pass).max().expect("passes ran") - after;
+    // The last readout that ran: the last cold pass, then its seeded re-solve. Every leg,
+    // a rejected restart leg too, ends on its readout, and the objective-jump report after
+    // one is seeded (#2713), so the jump warning does not say which passes follow.
+    let max = rec.passes.iter().map(|p| p.pass).max().expect("passes ran");
+    let seeded =
+        1 + (0..=max).rev().find(|&k| pass(k).iter().all(|p| p.init.is_none())).unwrap_or(0);
     let (cold, warm) = (pass(seeded - 1), pass(seeded));
     assert!(
-        cold.iter().all(|p| p.init.is_none()) && warm.iter().all(|p| p.init.is_some()),
+        cold.iter().all(|p| p.init.is_none())
+            && !warm.is_empty()
+            && warm.iter().all(|p| p.init.is_some()),
         "{label}: fixture: the readout must run cold and then seeded (the #833 arm); its \
          two passes were handed {:?} / {:?}",
         cold.iter().map(|p| p.init.is_some()).collect::<Vec<_>>(),
