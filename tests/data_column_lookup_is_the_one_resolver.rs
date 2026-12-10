@@ -83,12 +83,6 @@ const ALLOWED_HEADER_FOLDS: &[(&str, usize, &str)] = &[
          warning, not a read; stays",
     ),
     (
-        "crates/ferx-tools/src/bootstrap/mod.rs",
-        1,
-        "`strata_from_csv` finds the stratify and `ID` columns by a trimmed fold over the \
-         CSV header: a read, leaves with #3532",
-    ),
-    (
         "src/api/fit.rs",
         1,
         "`SubjectLine::of`: the `ID` header's spelling, for a message naming the subject \

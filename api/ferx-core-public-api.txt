@@ -684,6 +684,10 @@ pub use ferx_core::categorical::predict_binary
 pub use ferx_core::categorical::predict_count
 pub use ferx_core::categorical::simulate_binary
 pub use ferx_core::categorical::simulate_count
+pub mod ferx_core::columns
+pub use ferx_core::columns::ColumnMatch
+pub use ferx_core::columns::ambiguous_column_message
+pub use ferx_core::columns::column_match
 pub mod ferx_core::diagnostics
 pub use ferx_core::diagnostics::CheckReport
 pub use ferx_core::diagnostics::Diagnostic
