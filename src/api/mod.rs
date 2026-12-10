@@ -56,6 +56,7 @@ mod adaptive_inputs;
 mod adaptive_summary;
 mod fit;
 mod lower_optimum_probe;
+mod ode_abstol;
 mod output_columns;
 pub(crate) mod postfit;
 mod predict;
@@ -92,6 +93,7 @@ pub use adaptive_summary::{
     AdaptiveSummaryRow, AdaptiveSummaryStatistic,
 };
 pub use fit::{fit, fit_from_files};
+pub use ode_abstol::pin_ode_abstol;
 // The fit-scoped pools live at the crate root (#3041); `api` keeps their public paths.
 pub(crate) use crate::pool::install_on_fit_pool;
 pub use crate::pool::{

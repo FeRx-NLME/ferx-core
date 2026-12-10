@@ -1050,6 +1050,11 @@ fn fit_unstamped(
     model: &CompiledModel, population: &Population, init_params: &ModelParameters,
     options: &FitOptions,
 ) -> Result<FitResult, EngineError> {
+    // #2960: the default `ode_abstol` on the scale of the data. First, so that everything
+    // below, the pool scope and the recorded settings included, sees the one value.
+    let mut options = options.clone();
+    crate::api::pin_ode_abstol(model, population, &mut options);
+    let options = &options;
     // #426: this call's `inner_optimizer` / `ebe_warm_start` are armed by `install_on_fit_pool`
     // (on the thread that runs the fit, and on the workers of the pool it picks), not here: unlike the ODE
     // override below, nothing before the pool solves an EBE. They were process globals that

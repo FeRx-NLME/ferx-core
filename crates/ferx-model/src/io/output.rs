@@ -3091,6 +3091,10 @@ pub fn write_estimates_yaml(result: &FitResult, path: &str) -> Result<(), String
     if result.uses_ode_solver {
         writeln!(f, "  ode_linear_exact: {}", result.ode_linear_exact)
             .map_err(|e| e.to_string())?;
+        // The tolerance the fit ran at, which its data may have scaled (#2960).
+        if let Some(s) = &result.scoring_settings {
+            writeln!(f, "  ode_abstol: {:e}", s.ode_abstol).map_err(|e| e.to_string())?;
+        }
     }
     writeln!(f, "  uses_sde: {}", result.uses_sde).map_err(|e| e.to_string())?;
     if let Some(n_hmc) = result.saem_n_subjects_hmc {
@@ -4223,6 +4227,19 @@ pub mod tests {
         assert!(integrated.contains("  ode_linear_exact: false\n"), "{integrated}");
         let analytical = yaml_for(false, false, "analytical.yaml");
         assert!(!analytical.contains("ode_linear_exact"), "{analytical}");
+        // The tolerance the fit ran at (#2960), under the same gate.
+        let mut r = comprehensive_result();
+        r.scoring_settings = Some(crate::estimation::population_check::ScoringSettings {
+            ode_abstol: 4e-10,
+            ..Default::default()
+        });
+        for uses_ode in [true, false] {
+            r.uses_ode_solver = uses_ode;
+            let path = dir.path().join("abstol.yaml");
+            write_estimates_yaml(&r, path.to_str().unwrap()).expect("yaml write");
+            let yaml = std::fs::read_to_string(&path).expect("yaml read");
+            assert_eq!(yaml.contains("  ode_abstol: 4e-10\n"), uses_ode, "{yaml}");
+        }
     }
 
     /// #1382: the fit YAML records the estimator, spelled as the `[fit_options]`

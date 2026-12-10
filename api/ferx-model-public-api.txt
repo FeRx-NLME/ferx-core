@@ -767,6 +767,7 @@ pub ferx_model::ode::solver::ThresholdCrossing::Failed(alloc::string::String)
 pub ferx_model::ode::solver::ThresholdCrossing::ReachedEnd
 pub struct ferx_model::ode::solver::OdeSolverOptions
 pub ferx_model::ode::solver::OdeSolverOptions::abstol: f64
+pub ferx_model::ode::solver::OdeSolverOptions::abstol_pinned: bool
 pub ferx_model::ode::solver::OdeSolverOptions::auto_switch: bool
 pub ferx_model::ode::solver::OdeSolverOptions::initial_dt: f64
 pub ferx_model::ode::solver::OdeSolverOptions::max_steps: usize
@@ -838,6 +839,7 @@ pub ferx_model::ode::ThresholdOutcome::Crossed(f64)
 pub ferx_model::ode::ThresholdOutcome::SolveFailed(alloc::string::String)
 pub struct ferx_model::ode::OdeSolverOptions
 pub ferx_model::ode::OdeSolverOptions::abstol: f64
+pub ferx_model::ode::OdeSolverOptions::abstol_pinned: bool
 pub ferx_model::ode::OdeSolverOptions::auto_switch: bool
 pub ferx_model::ode::OdeSolverOptions::initial_dt: f64
 pub ferx_model::ode::OdeSolverOptions::max_steps: usize

@@ -1004,6 +1004,9 @@ where
     let _ss_run = crate::dosing::run_scope();
     crate::dosing::clear_ss_nonconvergence_warnings();
     let params = inputs.params;
+    // Uncertainty draws integrate at their fit's `ode_abstol` (#2960). Arming this thread
+    // reaches all of them: the subject loop is serial.
+    let _abstol = inputs.uncertainty.map(|(fit, _)| super::ode_abstol::arm_fit_ode_abstol(fit));
 
     // Reject model/data the reactive driver cannot faithfully simulate (SDE) with a
     // typed error — never a silent wrong answer (#391). IOV, time-varying covariates,

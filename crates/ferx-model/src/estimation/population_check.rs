@@ -287,7 +287,8 @@ pub struct ScoringSettings {
     pub ebe_warm_start: bool,
     /// `ode_reltol` of every ODE solve.
     pub ode_reltol: f64,
-    /// `ode_abstol` of every ODE solve.
+    /// `ode_abstol` of every ODE solve, as the run integrated: the value `fit()` scaled to the
+    /// data when the user set none (#2960), or the one the model file set.
     pub ode_abstol: f64,
     /// `ode_max_steps` per ODE segment.
     pub ode_max_steps: usize,
@@ -350,7 +351,8 @@ impl ScoringSettings {
     /// The record of a run of `model` under `options`: [`from_options`](Self::from_options)
     /// with `gradient_method` the route the run actually took — `Fd` when the model's own
     /// flag, the options' or an SDE model put it on finite differences (#1835).
-    /// `from_options` stays a pure copy of the options; this is what a fit records.
+    /// Likewise `ode_abstol` is the one in force. `from_options` stays a pure copy of the
+    /// options; this is what a fit records.
     ///
     /// The retired `Ad` records as `Auto`: only `fit()` refuses it (`E_AD_RETIRED`), and a
     /// post-hoc `run_sir` handed it runs the analytic route, which is what `Auto` names. So a
@@ -360,7 +362,12 @@ impl ScoringSettings {
             GradientMethod::Ad => GradientMethod::Auto,
             g => g,
         };
-        Self { gradient_method, ..Self::from_options(options) }
+        // A model file's own `ode_abstol` wins over options left at the default, so the
+        // options alone do not name the tolerance that ran (#2960).
+        let ode_abstol = model.integrator_spec().map_or(options.ode_abstol, |s| {
+            options.ode_solver_override().apply_to(s.solver_opts).abstol
+        });
+        Self { gradient_method, ode_abstol, ..Self::from_options(options) }
     }
 
     /// `options` with every scoring setting replaced by this record's, unconditionally:

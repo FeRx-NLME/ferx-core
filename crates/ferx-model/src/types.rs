@@ -6211,7 +6211,11 @@ impl CompiledModel {
     /// predictions integrated at the model file's value, with nothing to say the two differ.
     /// Sync an owned model when both paths have to agree.
     ///
-    /// One asymmetry to know when reading the two together: this stamps all six fields
+    /// That includes a fit that set no `ode_abstol`, which runs at a value scaled to its data
+    /// (#2960). The value it used is `FitResult::scoring_settings`' `ode_abstol`: copy it into
+    /// `opts` and sync before predicting or simulating from the fit.
+    ///
+    /// One asymmetry to know when reading the two together: this stamps all its fields
     /// unconditionally, so an `opts` field left at the `FitOptions` default overwrites a model
     /// file that pinned one — the opposite of the override's "a default reads as no opinion"
     /// rule. That is why the R wrapper builds `opts` from the parsed `[fit_options]` and merges
@@ -6220,6 +6224,7 @@ impl CompiledModel {
         if let Some(ode) = self.ode_spec.as_mut() {
             ode.solver_opts.reltol = opts.ode_reltol;
             ode.solver_opts.abstol = opts.ode_abstol;
+            ode.solver_opts.abstol_pinned = opts.user_set_keys.iter().any(|k| k == "ode_abstol");
             ode.solver_opts.max_steps = opts.ode_max_steps;
             ode.solver_opts.method = opts.ode_method;
             ode.solver_opts.stiff_abort_after = opts.ode_stiff_abort_after;
@@ -10230,7 +10235,8 @@ pub struct FitOptions {
     /// opinion" and yields to a model file that pinned one (#1212).
     pub ode_reltol: f64,
     /// RK45 ODE solver absolute tolerance (`[fit_options] ode_abstol`).
-    /// Default `1e-6`. See [`FitOptions::ode_reltol`].
+    /// Default `1e-6`, which `fit()` scales down when the observations or doses are smaller
+    /// than 1 and the user did not set the key (#2960). See [`FitOptions::ode_reltol`].
     pub ode_abstol: f64,
     /// RK45 ODE solver maximum step count per integration segment
     /// (`[fit_options] ode_max_steps`). Default `10000`. Raise if a tight

@@ -485,9 +485,9 @@ pub use api::bind_theta_levels_from_fit;
 pub use api::{
     bind_from_fit, bind_theta_levels, check_model_data, check_model_data_warnings,
     check_model_options, configure_global_thread_pool, decompose_adaptive, decompose_contrast, fit,
-    fit_from_files, install_on_engine_pool, layout_from_fit, predict, predict_diag, prepare_run,
-    prepare_run_with_inits, read_population_with, read_population_with_source, resolve_data_path,
-    run_model_simulate, run_model_simulate_with_overrides, run_model_with_data,
+    fit_from_files, install_on_engine_pool, layout_from_fit, pin_ode_abstol, predict, predict_diag,
+    prepare_run, prepare_run_with_inits, read_population_with, read_population_with_source,
+    resolve_data_path, run_model_simulate, run_model_simulate_with_overrides, run_model_with_data,
     run_model_with_data_inits, run_model_with_overrides, simulate, simulate_adaptive,
     simulate_adaptive_from_spec, simulate_adaptive_from_spec_with_inputs,
     simulate_adaptive_with_inputs, simulate_at_etas_diag, simulate_with_options,
