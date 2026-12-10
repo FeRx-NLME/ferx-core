@@ -717,6 +717,7 @@ fn both_sides_resolve_the_ebes_alike_so_ebe_movement_is_not_a_shift() {
 /// value, so the pair sits ~6× above and far below the threshold. With the old `Linear` early return the loose half is silent.
 #[cfg(feature = "markov")]
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_linear_routed_model_with_an_integrated_likelihood_is_checked() {
     let prep =
         crate::api::prepare_run("examples/ctmm_pd_2state.ferx", Some("data/ctmm_pd_2state.csv"))

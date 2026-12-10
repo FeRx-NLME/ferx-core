@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use ferx_core::cancel::is_cancelled;
-use ferx_core::columns::{ambiguous_column_message, column_match, ColumnMatch};
+use ferx_core::columns::{ambiguous_column_message, column_match, record_column, ColumnMatch};
 use ferx_core::types::CovarianceFallback;
 use ferx_core::{
     fit, CancelFlag, CompiledModel, FitOptions, FitResult, ModelParameters, OmegaMatrix,
@@ -748,10 +748,10 @@ fn header_match(headers: &[&str], name: &str, what: &str) -> Result<Option<usize
 /// The subject-id column of the header row (#3532). A `[data]`-mapped header
 /// (`ID = Subj`) is user-written and resolves through `header_match`; absent, it
 /// is an error, as in the data reader, never a fall-back to `ID`. The canonical
-/// `ID` reads a header of any casing but refuses case twins (`ID,id`). Once the
-/// reader applies the same rule (#3529 for `ID` twins, #3530 for the mapped
-/// header), the bootstrap and the reader cannot read different columns for one role.
-// TODO(#3529): call the reader's shared record-column twin check once it lands.
+/// `ID` is the data reader's own `record_column` (#3529): a header of any casing,
+/// case twins (`ID,id`) refused with the reader's message. Once the reader applies
+/// the mapped-header rule too (#3530), the bootstrap and the reader cannot read
+/// different columns for one role.
 fn id_column(headers: &[&str], mapped: Option<&str>) -> Result<Option<usize>, String> {
     if let Some(mapped) = mapped {
         let what = format!("--stratify-on: the `[data]` ID column `{mapped}`");
@@ -763,18 +763,7 @@ fn id_column(headers: &[&str], mapped: Option<&str>) -> Result<Option<usize>, St
             )),
         };
     }
-    let ids: Vec<usize> =
-        (0..headers.len()).filter(|&i| headers[i].eq_ignore_ascii_case("ID")).collect();
-    match ids[..] {
-        [] => Ok(None),
-        [i] => Ok(Some(i)),
-        _ => Err(format!(
-            "E_DATA_AMBIGUOUS_RECORD_COLUMN: --stratify-on: the headers {} are case twins of \
-             the record column `ID`, so it cannot be told which one holds the subject id. \
-             Rename all but one",
-            ids.iter().map(|&i| format!("`{}`", headers[i])).collect::<Vec<_>>().join(", ")
-        )),
-    }
+    record_column(headers, "ID")
 }
 
 // ── the run ─────────────────────────────────────────────────────────────────

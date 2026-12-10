@@ -21,7 +21,7 @@
 //! A second ratchet (#3528, sub-issue G of #3511), with the same mechanics, covers
 //! the other shape that reads the wrong twin: a case-folded `position` / `find` / `any`
 //! over a **header list** — receiver `headers`, `input_columns` or `covariate_names`,
-//! closure `|h| h.eq_ignore_ascii_case(…)` or `|h| h.trim().eq_ignore_ascii_case(…)`,
+//! optionally through one `.map(…)` hop (`.map(AsRef::as_ref)`), closure `|h| h.eq_ignore_ascii_case(…)` or `|h| h.trim().eq_ignore_ascii_case(…)`,
 //! and the same with the operands reversed (`|h| name.eq_ignore_ascii_case(h)`).
 //! Over headers `Bw,bW` such a search reads whichever comes first in the file. Its
 //! sites are in [`ALLOWED_HEADER_FOLDS`], each with the sub-issue that removes it or
@@ -158,7 +158,7 @@ fn pair_folds(src: &str) -> Vec<(usize, String)> {
 /// required to be the receiver of the fold.
 fn header_list_folds(src: &str) -> Vec<(usize, String)> {
     let re = regex::Regex::new(
-        r"\b(?:headers|input_columns|covariate_names)\s*\.\s*iter\(\)\s*\.\s*(?:position|find|any)\(\s*\|\s*&?[A-Za-z_][A-Za-z0-9_]*\s*\|\s*\{?\s*\*?[A-Za-z_][A-Za-z0-9_]*\s*(?:\.\s*trim\(\)\s*)?\.\s*eq_ignore_ascii_case\(",
+        r"\b(?:headers|input_columns|covariate_names)\s*\.\s*iter\(\)\s*(?:\.\s*map\((?:[^()]|\(\))*\)\s*)?\.\s*(?:position|find|any)\(\s*\|\s*&?[A-Za-z_][A-Za-z0-9_]*\s*\|\s*\{?\s*\*?[A-Za-z_][A-Za-z0-9_]*\s*(?:\.\s*trim\(\)\s*)?\.\s*eq_ignore_ascii_case\(",
     )
     .expect("valid regex");
     folds_of(&re, src, |_| true)
@@ -209,6 +209,8 @@ fn the_classifier_sees_header_list_folds() {
     // receiver: 8 by `keys()` (not `iter()`), 9 by its pair closure (a role-name fold),
     // 10 by its receiver `names`. 11 is a comment; 14 is in a test module; 18: a
     // rustfmt-split chain (the shape of `fit.rs`'s `ID` lookup), reported at its receiver.
+    // 22–23: a `.map(…)` hop before the search (`AsRef::as_ref` for a generic header
+    // list, #3548 review r1): the first-twin read `record_column` exists to refuse.
     let src = "fn a(c: &str) { headers.iter().position(|h| h.eq_ignore_ascii_case(c)); }\n\
                fn b(c: &str) { headers.iter().position(|h| h.trim().eq_ignore_ascii_case(c)); }\n\
                fn c(p: &P, c: &str) { p.input_columns.iter().find(|h| h.eq_ignore_ascii_case(c)); }\n\
@@ -221,10 +223,16 @@ fn the_classifier_sees_header_list_folds() {
                fn j(names: &[String], c: &str) { names.iter().position(|n| n.eq_ignore_ascii_case(c)); }\n\
                // headers.iter().position(|h| h.eq_ignore_ascii_case(c))\n\
                #[cfg(test)]\nmod tests {\n  fn t(c: &str) { headers.iter().position(|h| h.eq_ignore_ascii_case(c)); }\n}\n\
-               fn i(p: &P) {\n    p\n        .input_columns\n        .iter()\n        .find(|c| c.eq_ignore_ascii_case(\"ID\"));\n}\n";
+               fn i(p: &P) {\n    p\n        .input_columns\n        .iter()\n        .find(|c| c.eq_ignore_ascii_case(\"ID\"));\n}\n\
+               fn m(c: &str) { headers.iter().map(AsRef::as_ref).position(|h| h.eq_ignore_ascii_case(c)); }\n\
+               fn n(c: &str) { headers.iter().map(|h| h.as_ref()).find(|h| h.eq_ignore_ascii_case(c)); }\n";
     let lines: Vec<usize> =
         header_list_folds(&production_part(src)).into_iter().map(|(n, _)| n).collect();
-    assert_eq!(lines, vec![1, 2, 3, 4, 5, 6, 7, 18], "header-list folds on lines 1–7 and 18 only");
+    assert_eq!(
+        lines,
+        vec![1, 2, 3, 4, 5, 6, 7, 18, 22, 23],
+        "header-list folds on lines 1–7, 18 and 22–23 only"
+    );
 }
 
 #[test]
