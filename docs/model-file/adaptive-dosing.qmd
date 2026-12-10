@@ -485,23 +485,30 @@ A `Stop` must be the final action in a decision's list; issuing work after a
 
 ### What a decision reads
 
-At a decision at time `t`, one data record supplies everything the controller
-reads: `ctx.covariates`, the PK parameters behind every monitored signal, and the
-bioavailability `F` of any dose it issues there. That record is the **latest data
-record at or before `t`**: an observation, an EVID=2 row, a pre-scheduled dose row
-or an EVID=3/4 reset row. When several records share that time, the observation
-wins over an EVID=2 row, which wins over a dose row, which wins over a reset row.
-Among several rows of the same kind at that time, the one listed last in the file
-wins.
+At a decision at time `t`, one data record supplies the covariates the controller
+reads: `ctx.covariates`, and the covariates of the PK parameters behind every
+monitored signal and behind the bioavailability `F` of any dose it issues there.
+That record is the **latest data record at or before `t`**: an observation, an
+EVID=2 row, a pre-scheduled dose row or an EVID=3/4 reset row. When several records
+share that time, the observation wins over an EVID=2 row, which wins over a dose
+row, which wins over a reset row. Among several rows of the same kind at that time,
+the one listed last in the file wins.
+
+The parameters are evaluated at the **decision's own `TIME`**, as written there
+(after a reset that restarts `TIME`, the restarted value), with or without IOV
+([#3482](https://github.com/FeRx-NLME/ferx-core/issues/3482)). A dose issued there
+is a dose record of that `TIME` in the static dataset that reproduces the run, and
+NONMEM runs `$PK` at a dose record's own `TIME`.
 
 | Decision at `t` | Reads |
 |---|---|
-| before the subject's first record | the baseline covariates and the t = 0 parameters |
-| after an observation, EVID=2 or dose row | that row's covariates and parameters |
-| after an EVID=3/4 reset, with no record in between | the reset row's covariates and parameters |
-| on an IOV model | the same record, under the κ of the decision's own occasion |
+| before the subject's first record | the baseline covariates, parameters at the decision's `TIME` |
+| after an observation, EVID=2 or dose row | that row's covariates, parameters at the decision's `TIME` |
+| after an EVID=3/4 reset, with no record in between | the reset row's covariates, parameters at the decision's `TIME` |
+| on an IOV model | the same, under the κ of the decision's own occasion |
 
-A subject whose covariates never change reads the same values at every decision.
+A subject whose covariates never change, and whose parameters do not read `TIME`,
+reads the same values at every decision.
 
 The state a decision reads (`ctx.state`) follows the rule `predict()` uses: an
 interval is integrated under the record that ends it, and every decision is a
@@ -1284,15 +1291,12 @@ The verifier re-derives every controller dose's `F` from the PK its decision rea
 and compares it, to the bit, with the ledger's `f_applied` (#947). The PK a
 decision reads is:
 
-- with IOV, the decision's own PK: its window's κ, the covariate row in force, and
-  the decision's `TIME`;
-- with time-varying covariates or a `TIME`-dependent PK and no IOV, the PK of the
-  data record in force, at that record's `TIME` (or the t=0 baseline before the
-  first record);
+- with IOV, time-varying covariates or a `TIME`-dependent PK, the decision's own
+  PK: the covariate row in force, the decision's `TIME`, and under IOV its window's
+  κ (#3482);
 - otherwise, the t=0 baseline.
 
-The two `TIME` rules differ between records for a model whose PK reads `TIME`
-(#3482); the check follows each. It runs in the subject's `[mixture]` class and
+The check runs in the subject's `[mixture]` class and
 with any supplied η. It also checks that each decision's ledger rows number the
 doses its log entry reports. A mismatch fails the run and names the subject, the
 decision, the compartment and both values of `F`.
