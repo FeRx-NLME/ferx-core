@@ -362,6 +362,11 @@ impl Func {
     /// below 1 on a concentration that starts at zero never took a stiff step (#3158). The power
     /// runs on `1` at the zero base, so the discarded arm stays finite, and there `y·1^(y−1)`
     /// is already the `1` that `y = 1` keeps.
+    ///
+    /// The flat `0` assumes the base has no sensitivity where it is exactly 0, as a state before
+    /// its first input does. A base that reaches exactly 0 while depending on a parameter gets a
+    /// finite, quietly wrong slope here, where the literal slope declined it to finite
+    /// differences (#3170 review).
     fn powf_base_slope(&mut self, x: V, y: V) -> V {
         let (z, one) = (self.k(0.0), self.k(1.0));
         let at0 = self.push(Inst::Cmp(Cc::Eq, x, z));
@@ -1486,6 +1491,10 @@ pub(super) fn reverse(fwd: &Func) -> Func {
                 let yp = b.powf_base_slope(fw(x), fw(y));
                 let dx = b.push(Inst::Mul(g, yp));
                 acc(&mut b, &mut adj, live, x, dx, false);
+                // `pow_ln_base` here only mirrors `tangent`: no pass needs it (#3170 review r2).
+                // The second-order pass that broke is the reverse *of* `tangent`; the forward
+                // over this reverse (`tangent_reverse_rows`) takes the selected arm's tangent,
+                // and its bits are the same with the raw `ln` (probed at x = 0, y = 0.5 and 1.6).
                 let (lx, pos) = pow_ln_base(&mut b, fw(x));
                 let rl = b.push(Inst::Mul(map[i], lx));
                 let dy = b.push(Inst::Mul(g, rl));
