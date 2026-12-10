@@ -17900,10 +17900,6 @@ pub fn build_ode_spec_with(
     }
     let ode_ctx = ParseCtx::ode(&ode_defined);
     let mut stmts = parse_block_statements(&block_text, ode_ctx, StatementMode::Ode)?;
-    // The moving switches are read off the equations as written: the rewrite leaves every
-    // condition alone, but its `abs` in an arm would hide a continuous select from
-    // `ode_switch`'s sampled proof, which accepts no kink.
-    let as_written = stmts.clone();
     stable_quadratic_roots(&mut stmts);
     if let Some(leaves) = switches {
         ode_switch::instrument(&mut stmts, leaves);
@@ -18218,7 +18214,7 @@ pub fn build_ode_spec_with(
             .collect()
     };
     let condition_reads = ode_switch::conditions_reading_params(
-        &as_written,
+        &stmts_owned,
         &ode_switch::SwitchInputs {
             states: &state_names_owned,
             params: &indiv_names_owned,
