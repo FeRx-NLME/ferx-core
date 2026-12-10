@@ -716,3 +716,5 @@ versions did:
 ## Column Name Case
 
 Column names are case-insensitive. `ID`, `Id`, and `id` are all recognized. Covariate columns preserve their case as declared in the CSV header.
+
+A covariate name passed to the library reader (`read_nonmem_csv`'s `covariate_columns`) reads the header spelt as written, otherwise the single header it is the all-upper- or all-lower-case spelling of: `WT` reads a lone `Wt`, but `Wt` does not read `WT`. A name two headers match only by case (`WT` over `Wt` and `wT`) is refused with `E_DATA_AMBIGUOUS_COLUMN` rather than taking whichever comes first ([#3531](https://github.com/FeRx-NLME/ferx-core/issues/3531)).
