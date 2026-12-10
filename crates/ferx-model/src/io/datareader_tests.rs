@@ -6172,3 +6172,26 @@ fn model_extra_the_caller_did_not_list_still_binds_only_its_exact_case() {
     // Listed by the caller, the same name reads by the rule.
     assert_eq!(read(&["AGE", "WT"]).subjects[0].covariates["wt"], 70.0);
 }
+
+#[test]
+fn declared_covariate_over_case_twins_keeps_the_strict_missing_column_error() {
+    // #3551 review r1 finding 1: a declared `[covariates]` name is exact-only, so
+    // `WT` over `Wt,wT` is refused by the strict table check
+    // (`ERR_COV_MISSING_COLUMNS`, coded `E_MISSING_COVARIATE`), the same as over a
+    // lone `wt` — not by `E_DATA_AMBIGUOUS_COLUMN`. Mutation: drop the declared
+    // clause from `exact_only` → `E_DATA_AMBIGUOUS_COLUMN` → red.
+    let decls = vec![CovariateDecl {
+        levels: None,
+        name: "WT".to_string(),
+        kind: CovariateKind::Continuous,
+    }];
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,Wt,wT\n1,0,.,1,100,70,80\n1,1,5.0,0,.,70,80\n",
+        "ID,TIME,DV,EVID,AMT,wt\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n",
+    ] {
+        let f = write_csv(csv);
+        let err = read_nonmem_csv_with_covariates(f.path(), &decls, &[], None).unwrap_err();
+        assert!(err.starts_with(ERR_COV_MISSING_COLUMNS), "{err}");
+        assert!(!err.contains("E_DATA_AMBIGUOUS_COLUMN"), "{err}");
+    }
+}

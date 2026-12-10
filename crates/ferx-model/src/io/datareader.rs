@@ -260,8 +260,8 @@ pub const CMT_FILTER_DELETED_MARKER: &str =
 pub const ERR_COV_MISSING_COLUMNS: &str =
     "[covariates]: declared covariate column(s) not found in data";
 /// Prefix of the refusal of a user-written column name (`iov_column`, #3529; a
-/// `[data]` remap source, #3530; a listed covariate column, #3531) that two or
-/// more headers match only by case, none as written.
+/// `[data]` remap source, #3530; a name in a reader's `covariate_columns` list,
+/// #3531) that two or more headers match only by case, none as written.
 const ERR_DATA_AMBIGUOUS_COLUMN: &str = "E_DATA_AMBIGUOUS_COLUMN";
 /// Leading text of the "declared covariate value is not numeric" error.
 pub const ERR_COV_NON_NUMERIC: &str = "[covariates]: non-numeric value";
@@ -1019,9 +1019,13 @@ fn read_nonmem_csv_impl(
         // A listed name reads by `column_match` (#3531): the header spelt as
         // written, else the single header it is the all-upper- or all-lower-case
         // spelling of, never the first case match in header order. Model extras
-        // the caller did not name stay exact (#1946). A name no header resolves is
-        // dropped; the fit path's verbatim `[covariates]` check refuses it.
-        let idx = if exact_extras.iter().any(|e| e == name) {
+        // the caller did not name stay exact (#1946), and so do declared
+        // `[covariates]` names: the strict table check below refuses one not spelt
+        // as a header (`ERR_COV_MISSING_COLUMNS`), whatever its case twins. A
+        // listed name no header resolves is dropped.
+        let exact_only = exact_extras.iter().any(|e| e == name)
+            || table_decls.is_some_and(|d| d.iter().any(|d| d.name == *name));
+        let idx = if exact_only {
             col_idx_cs(name)
         } else {
             match header_match(&headers, name) {
