@@ -295,6 +295,9 @@ impl OdeMethod {
 #[derive(Debug, Clone, Copy)]
 pub struct OdeSolverOptions {
     pub abstol: f64,
+    /// Whether the user wrote `ode_abstol`, so that `fit()` does not scale it to the data
+    /// (#2960). Read by no integrator.
+    pub abstol_pinned: bool,
     pub reltol: f64,
     pub max_steps: usize,
     pub initial_dt: f64,
@@ -366,6 +369,7 @@ impl Default for OdeSolverOptions {
     fn default() -> Self {
         Self {
             abstol: 1e-6,
+            abstol_pinned: false,
             reltol: DEFAULT_RELTOL,
             max_steps: 10000,
             initial_dt: 0.1,
@@ -1138,9 +1142,8 @@ pub fn take_switches() -> usize {
     SWITCHES.with(|c| c.replace(0))
 }
 
-/// Whether switch function value `g` is on the side where it is positive. The driver's
-/// verdict, shared by the jump: `l ? r` and `l − r > 0` agree on every finite pair but where
-/// `l = r` exactly, a measure-zero set the forced arms in the jump do not depend on.
+/// Whether the signed switch guard is on its positive side. The parser orients
+/// each comparison so its equality arm belongs to the nonpositive side.
 #[inline]
 pub fn switch_side(g: f64) -> bool {
     g > 0.0

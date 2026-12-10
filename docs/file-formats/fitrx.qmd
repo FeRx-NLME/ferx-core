@@ -363,6 +363,7 @@ but not the other is refused.
 `sir.settings` records every setting the SIR draws were scored under
 (`FitResult::sir_settings`, [#1758](https://github.com/FeRx-NLME/ferx-core/issues/1758)):
 `samples`, `resamples`, the resolved `seed`, `df`, `scale`, `keep_samples`,
+`keep_diagnostics` (absent, read as `false`, in bundles written before #3540, which kept no record)
 and, flat beside them, the scoring settings below. The enums are written as their
 `[fit_options]` tokens (`"natural"`, `"lbfgs"`, `"rodas5p"`); an unknown token,
 a value `[fit_options]` would reject (`df < 1`, a non-positive ODE tolerance,
@@ -382,6 +383,17 @@ for: it is written as the token `"normal"`, and `"normal"` or `"mvn"` reads back
 `run_sir` on a fit without `settings` takes its scoring settings from
 `scoring_settings` (below) when the bundle has one, and uses the caller's options as
 given when it has neither ([#1806](https://github.com/FeRx-NLME/ferx-core/issues/1806)).
+
+`sir.diagnostics` is the per-draw SIR record (`FitResult::sir_diagnostics`,
+[#3540](https://github.com/FeRx-NLME/ferx-core/issues/3540)), present when the
+fit ran with `sir_keep_diagnostics = true` (the default); its fields are described in
+[SIR](../estimation/sir.qmd#per-draw-diagnostics). Every float in it round-trips exactly:
+`NaN` is `null` and `±∞` the strings `"inf"` / `"-inf"` (a rejected draw's `−∞`
+log-weight, a `+∞` coordinate of a logit θ drawn past its limit).
+The load refuses as corrupt a record whose per-draw lists differ in length from
+`draws_packed` or from `sir.settings.samples`, a draw whose length differs from
+`columns`, a `resampled_indices` whose length differs from `sir.settings.resamples`,
+or a resampled index that names no draw. A bundle without the key loads with no record.
 
 `scoring_settings` records the settings of the stage that produced the estimates
 (`FitResult::scoring_settings`, [#426](https://github.com/FeRx-NLME/ferx-core/issues/426)):
@@ -612,9 +624,10 @@ ID,ETA,COND_MEAN,COND_SD,COND_MODE
 
 - `COND_MEAN` / `COND_SD` — mean and SD of the retained MCMC draws for that
   subject/eta.
-- `COND_MODE` — the EBE (same value as `ebes.csv`), included for direct
-  comparison against the conditional mean. The loader checks that it reads back as
-  the same value as the `ebes.csv` cell, whatever its spelling.
+- `COND_MODE` — the effect at the EBE, on the same scale as `COND_MEAN` and
+  `COND_SD`. For a density ETA, `ebes.csv` stores the latent. The loader checks
+  the mode against the corresponding effect and also accepts the latent mode
+  written by earlier bundles.
 - One row per (subject, eta), subject rows contiguous in fit order.
 
 The retained draws themselves (`saem_conddist_keep_samples = true`) and

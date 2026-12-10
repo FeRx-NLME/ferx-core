@@ -826,6 +826,7 @@ fn the_guarded_resolve_warning_names_the_trigger_that_fired() {
         n_fallback: 0,
         n_nm_polished: 0,
         n_start_rejected,
+        iov_scan_moved: Vec::new(),
     };
     let start = profile_resolve_guarded_msg(&stats(0, 1), 12, 1.0, false);
     assert_eq!(
@@ -3773,6 +3774,7 @@ fn the_bounded_profile_is_the_box_constrained_minimum_on_the_adjoint() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_bounded_profile_is_the_box_constrained_minimum_on_fd() {
     bounded_profile_is_the_box_constrained_minimum(false);
 }
@@ -4396,6 +4398,7 @@ fn level_block_gaps(p: &crate::api::PreparedRun) -> (f64, f64, f64, f64) {
 /// response (the held-EBE Hessian), when the ×2 to the OFV is dropped, and when the
 /// slack's `−1` is dropped from `M` (the global fixture only, so it is required).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_exact_level_blocks_are_the_reconverged_fd_ones() {
     on_fit_pool(|| {
         for (name, p) in g2_fixtures() {

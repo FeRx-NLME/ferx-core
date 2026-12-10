@@ -77,8 +77,10 @@ column into the `DV` role:
   WT  = weight     # rename an arbitrary covariate
 ```
 
-- The **actual header** is matched case-insensitively (`TIME = tafd` finds a
-  `TAFD` column).
+- The **actual header** reads the header spelt exactly as written; otherwise
+  the single header it is the all-upper- or all-lower-case spelling of
+  (`TIME = tafd` finds a `TAFD` column). A mixed-case name matches only its own
+  spelling: `WT = Bw` reads a `Bw` header and no other (not a lone `BW`).
 - A target naming a canonical role is upper-cased to the standard spelling
   (`time = TAFD` → `TIME`); any other target keeps its exact case, since
   covariate lookups are case-sensitive.
@@ -90,6 +92,9 @@ Validation is strict, so a typo fails loudly rather than silently reading the
 wrong column:
 
 - a mapped header that is **absent** from the dataset is an error;
+- a mapped header that matches **two or more headers** by case alone, none
+  spelt as written (`WT = BW` over `Bw` and `bW`), is an error
+  (`E_DATA_AMBIGUOUS_COLUMN`): write the source as one of them is spelt;
 - renaming to the **same target twice**, or mapping **two targets to the same
   header**, is an error;
 - a rename whose target collides with a **surviving** (non-renamed) column is an
@@ -100,6 +105,25 @@ The IOV occasion column is *not* set here — keep using
 [`iov_column`](iov.qmd) in `[fit_options]`, and covariate columns
 keep their dataset names (declare them in [`[covariates]`](covariates.qmd) if
 needed).
+
+### Record columns that differ only in case
+
+A record column — `ID`, `TIME`, `DV`, `EVID`, `AMT`, `CMT`, `RATE`, `MDV`, `II`,
+`SS`, `CENS`, `ADDL`, `TENTRY`, `L2` or `FREMTYPE` — reads one header of any
+casing (`Time`, `time`, `tIME`). Two or more headers that spell the same record
+column in different cases (`TIME` and `time`) are refused with
+`E_DATA_AMBIGUOUS_RECORD_COLUMN`, even when one of them is upper case: no
+spelling is preferred, so reading either would let the header order choose the
+time axis. Rename or drop all but one. The check runs on the headers *after* the
+`[data]` renames above. It is a read error: `ferx check --data` reports it as `E_DATA`
+with this text ([#3529](https://github.com/FeRx-NLME/ferx-core/issues/3529)).
+
+`iov_column` is a name you write, so it reads like any other column name: the
+header spelt exactly as written, otherwise the single header it is the
+all-upper- or all-lower-case spelling of. `iov_column = OCC` over `OCC` and
+`occ` reads `OCC` (and `occ` stays an ordinary covariate); `iov_column = Occ`
+over a lone `OCC` is not found; `iov_column = OCC` over `Occ` and `occ` is
+refused with `E_DATA_AMBIGUOUS_COLUMN`.
 
 ---
 

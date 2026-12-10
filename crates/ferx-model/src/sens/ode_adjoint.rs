@@ -595,6 +595,10 @@ pub fn fixed_ebe_score_iov(
     sc: &Scoped, subject: &Subject, pt: &PackedPoint<'_>, h: &DMatrix<f64>, interaction: bool,
 ) -> Option<(f64, Vec<f64>)> {
     let (model, params, template) = (sc.model, sc.params, pt.template);
+    // An SDE model has no IOV (`E_SDE_UNSUPPORTED_SHAPE`): its filter reads one parameter set.
+    if model.is_sde() {
+        return None;
+    }
     let theta = &params.theta;
     let lay = sc.layout.as_deref();
     let eta = &sc.eta[..];
@@ -607,14 +611,6 @@ pub fn fixed_ebe_score_iov(
     let planned =
         if n_obs == 0 { None } else { Some(plan_forward(model, subject, lay, theta, eta, l1)?) };
     let lanes = planned.as_ref().map_or(&[][..], |p| p.1.as_slice());
-    // An SDE subject's EKF variance rows (BSV only, as production's `ekf_p_obs` reads `η̂`):
-    // a plan of their own over θ then σ, the kernel's rows `n..2n`.
-    let planned_p = if n_obs > 0 && model.is_sde() {
-        Some(plan_forward_in(model, subject, lay, theta, Some(&params.sigma.values), eta, l1)?)
-    } else {
-        None
-    };
-    let p_lanes = planned_p.as_ref().map_or(&[][..], |p| p.1.as_slice());
     // Non-Gaussian records: `(q, ∇q, ∇²q)` on the BSV block, production's conditional
     // variance under either interaction setting (as `fixed_ebe_score`).
     let ng = if subject.obs_records.is_empty() {
@@ -639,26 +635,21 @@ pub fn fixed_ebe_score_iov(
     );
 
     let mut inp = kernel::Inputs::default();
-    let mut fr: Vec<kernel::Leaf> = (0..n_obs).map(|j| inp.leaf(lanes[j * lw])).collect();
-    for j in 0..p_lanes.len() / lw {
-        fr.push(inp.leaf(p_lanes[j * lw]));
-    }
-    // The variance rows' η-jets are not read by the held objective's value.
-    let gr: Vec<Vec<kernel::Leaf>> = (0..fr.len())
-        .map(|j| {
-            (0..sc.width)
-                .map(|k| {
-                    if j >= n_obs {
-                        inp.leaf(0.0)
-                    } else if k < n_bsv {
-                        inp.leaf(h[(j, k)])
-                    } else {
-                        inp.leaf(lanes[j * lw + 1 + k])
-                    }
-                })
-                .collect()
-        })
-        .collect();
+    let fr: Vec<kernel::Leaf> = (0..n_obs).map(|j| inp.leaf(lanes[j * lw])).collect();
+    let gr: Vec<Vec<kernel::Leaf>> =
+        (0..fr.len())
+            .map(|j| {
+                (0..sc.width)
+                    .map(|k| {
+                        if k < n_bsv {
+                            inp.leaf(h[(j, k)])
+                        } else {
+                            inp.leaf(lanes[j * lw + 1 + k])
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
     let pr0: Option<Vec<kernel::Leaf>> =
         pop.as_ref().map(|(_, v, _)| v.iter().map(|&x| inp.leaf(x)).collect());
     let er: Vec<kernel::Leaf> = eta.iter().map(|&v| inp.leaf(v)).collect();
@@ -713,21 +704,7 @@ pub fn fixed_ebe_score_iov(
     // θ's adjoint: the predictions' (their value and κ-column seeds) through the plan's
     // reverse, and FOCE's population predictions' through theirs.
     let n_th = theta.len();
-    let n_sigma = if planned_p.is_some() { params.sigma.values.len() } else { 0 };
-    let mut theta_adj = vec![0.0; n_th + n_sigma];
-    if let Some((plan, _, fwd)) = planned_p.as_ref() {
-        let mut du_bar = vec![0.0; n_obs * lw];
-        for j in 0..n_obs {
-            du_bar[j * lw] = psi_of(fr[n_obs + j]);
-        }
-        let (mut ub, mut pb) = (vec![0.0; sc.width * lw], vec![0.0; (n_th + n_sigma) * lw]);
-        if !plan.reverse_from(fwd, l1, 1, &mut ub, &mut pb, &du_bar) {
-            return None;
-        }
-        for (m, t) in theta_adj.iter_mut().enumerate() {
-            *t += pb[m * lw];
-        }
-    }
+    let mut theta_adj = vec![0.0; n_th];
     if let Some((plan, _, fwd)) = planned.as_ref() {
         let mut du_bar = vec![0.0; n_obs * lw];
         for j in 0..n_obs {
@@ -740,7 +717,7 @@ pub fn fixed_ebe_score_iov(
         if !plan.reverse_from(fwd, l1, 1, &mut ub, &mut pb, &du_bar) {
             return None;
         }
-        for (m, t) in theta_adj.iter_mut().take(n_th).enumerate() {
+        for (m, t) in theta_adj.iter_mut().enumerate() {
             *t += pb[m * lw];
         }
     }
@@ -1169,7 +1146,7 @@ pub const MODE_STATIONARY_TOL: f64 = 1e-4;
 /// is no thread-local channel to miss or to nest (#2293 review).
 pub struct ThetaLeaves<'a, T> {
     pub(super) theta: &'a [T],
-    /// σ as leaves, for an SDE subject's recording of its EKF variance rows ([`record_sde_p`]).
+    /// σ as leaves, for an SDE subject's recording of its EKF variance rows ([`record_sde_rows`]).
     pub(super) sigma: Option<&'a [T]>,
     #[cfg(feature = "nn")]
     pub(super) nn: Option<&'a [Vec<T>]>,
@@ -1499,15 +1476,17 @@ pub fn record_modified_release<T: VmNum>(
     apply_expression_scale(model, subject, th, et, &|_| 0, &slot, preds)
 }
 
-/// An SDE subject's EKF process-noise variances `p_obs_j` ([`crate::stats::likelihood::ekf_p_obs`]
-/// — the pre-update `P[obs, obs]` at each record) as recorded rows: the one filter
+/// An SDE subject's EKF rows ([`crate::stats::likelihood::ekf_rows`], #1285) as recorded
+/// outputs: the `n` one-step-ahead predictions, then the `n` pre-update variances
+/// `P[obs, obs]`, from the one filter
 /// ([`crate::ode::ekf::solve_ekf_g`]) over the recording type, its individual parameters the
 /// parameter program on the η and θ leaves, its Kalman `R` the residual variance at the
 /// filter's own mean (production's: one solve) with σ as the leaves after θ, and its diffusion variances the θ leaves from
 /// `diffusion_theta_start`, floored at zero. A modeled `RATE=-1/-2` dose is resolved on the
 /// values, as production resolves it, and its `R`/`D` handed to the filter as the parameter it
-/// is, so the moving window end carries its derivatives.
-pub fn record_sde_p<T: VmNum>(
+/// is, so the moving window end carries its derivatives. The records it conditions on, and
+/// their values, are production's (`ekf_assimilated_value`).
+pub fn record_sde_rows<T: VmNum>(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], th: &ThetaLeaves<'_, T>,
     et: &[T], sigma: &[T],
 ) -> Option<Vec<T>> {
@@ -1515,7 +1494,7 @@ pub fn record_sde_p<T: VmNum>(
     let ode = model.ode_spec.as_ref()?;
     let prog = ode.indiv_param_program.as_ref()?;
     let start = model.diffusion_theta_start?;
-    // Production's `ekf_p_obs` is one filter pass over one parameter set: the BSV η̂ alone
+    // Production's `ekf_rows` is one filter pass over one parameter set: the BSV η̂ alone
     // under IOV (κ = 0), the subject's static covariates, `TIME = 0`; its Kalman `R` reads
     // the filter's own mean, before any output scale or LTBS. So none of those
     // is a decline here, and tv covariates, toggles and `TIME` are read exactly as it reads
@@ -1595,9 +1574,10 @@ pub fn record_sde_p<T: VmNum>(
         &resolved.doses,
         &resolved.obs_times,
         &r_of,
+        &|j, _| crate::stats::likelihood::ekf_assimilated_value(model, subject, j).map(T::from_f64),
         ode.effective_solver_opts(),
     );
-    Some(pts.iter().map(|p| p.p_obs).collect())
+    Some(pts.iter().map(|p| p.ipred).chain(pts.iter().map(|p| p.p_obs)).collect())
 }
 
 /// Closed-form engine: static superposition (lag, SS, readout, scalar scale, LTBS).
@@ -2106,7 +2086,7 @@ pub fn record_cells<T: VmNum>(
     }
     // An SDE subject's variance rows: the filter, not the predictions.
     if let (true, Some(sigma)) = (model.is_sde(), th.sigma) {
-        return record_sde_p(model, subject, theta, eta, th, et, sigma);
+        return record_sde_rows(model, subject, theta, eta, th, et, sigma);
     }
     match (model.ode_spec.is_some(), model.n_kappa > 0) {
         (true, true) => record_ode_iov(model, subject, lay?, theta, eta, th, et),
@@ -2135,6 +2115,14 @@ pub fn objective<T: crate::sens::num::PkNum>(
 ) -> Option<(T, Vec<T>)> {
     if interaction {
         focei_f_grad(ctx, f, g, eta, p)
+    } else if !ctx.densities.is_empty() {
+        // FOCE under a density (#1716): the conditional form, and the EBE's inner gradient
+        // under FOCE's frozen variance where it has one (as `objective_ng`).
+        let (fv, lg) = crate::sens::focei_kernel::foce_f_grad_density(ctx, f, g, eta, p)?;
+        match fpop {
+            Some(_) => Some((fv, inner_grad(ctx, f, g, eta, p, fpop)?)),
+            None => Some((fv, lg)),
+        }
     } else {
         Some((foce_f(ctx, f, g, eta, fpop, p)?, inner_grad(ctx, f, g, eta, p, fpop)?))
     }
@@ -2199,20 +2187,17 @@ pub fn canonical_jets(
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64],
     sigma: Option<&[f64]>, eta: &[f64],
 ) -> Option<PredLanes<Vec<f64>>> {
-    let (_, mut du, _) = plan_forward(model, subject, lay, theta, eta, terms::layout2(eta.len()))?;
-    if let Some(sigma) = sigma.filter(|_| model.is_sde()) {
-        // The kernel's SDE rows: the EKF's variances after the predictions.
-        let (_, dp, _) = plan_forward_in(
-            model,
-            subject,
-            lay,
-            theta,
-            Some(sigma),
-            eta,
-            terms::layout2(eta.len()),
-        )?;
-        du.extend(dp);
-    }
+    // An SDE subject's kernel rows are the filter's: its predictions, then its variances
+    // (`record_sde_rows`, #1285).
+    let (_, du, _) = plan_forward_in(
+        model,
+        subject,
+        lay,
+        theta,
+        sde_sigma(model, sigma)?,
+        eta,
+        terms::layout2(eta.len()),
+    )?;
     Some(PredLanes::new(du, eta.len(), true))
 }
 
@@ -2223,17 +2208,23 @@ pub fn canonical_jets1(
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64],
     sigma: Option<&[f64]>, eta: &[f64],
 ) -> Option<PredLanes<Vec<f64>>> {
-    let n_obs = subject.observations.len();
-    let mut p =
-        with_plan(model, subject, lay, theta, eta, &mut |plan| kjit_run(plan, theta, eta, n_obs))?;
-    if let Some(sigma) = sigma.filter(|_| model.is_sde()) {
-        let ts: Vec<f64> = theta.iter().chain(sigma).copied().collect();
-        let pp = with_plan_in(model, subject, lay, theta, Some(sigma), eta, &mut |plan| {
-            kjit_run(plan, &ts, eta, n_obs)
-        })?;
-        p.du.extend(pp.du);
+    let sigma = sde_sigma(model, sigma)?;
+    let n_out = subject.observations.len() * if sigma.is_some() { 2 } else { 1 };
+    let ts: Vec<f64> = theta.iter().chain(sigma.into_iter().flatten()).copied().collect();
+    with_plan_in(model, subject, lay, theta, sigma, eta, &mut |plan| {
+        kjit_run(plan, &ts, eta, n_out)
+    })
+}
+
+/// The σ an SDE subject's plan reads (its rows are the filter's, `record_sde_rows`), `None`
+/// for any other model; `None` outright (no plan) for an SDE subject recorded without the
+/// model's σ, whose predictions are not the ODE's (#1285).
+fn sde_sigma<'a>(model: &CompiledModel, sigma: Option<&'a [f64]>) -> Option<Option<&'a [f64]>> {
+    match (model.is_sde(), sigma) {
+        (true, Some(s)) if s.len() == model.default_params.sigma.values.len() => Some(Some(s)),
+        (true, _) => None,
+        (false, _) => Some(None),
     }
-    Some(p)
 }
 
 /// The subject's predictions at `eta` (the stacked `[η, κ]` under IOV) into `out`, from the
@@ -2307,7 +2298,7 @@ pub fn with_plan<R>(
 
 /// [`with_plan`] for an SDE subject's variance rows when `sigma` is given: a plan of its own
 /// kind whose parameter slots are θ then σ (the Kalman `R` reads σ), its outputs the EKF's
-/// `p_obs_j` ([`record_sde_p`]).
+/// `p_obs_j` ([`record_sde_rows`]).
 pub fn with_plan_in<R>(
     model: &CompiledModel, subject: &Subject,
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64],
@@ -2333,12 +2324,15 @@ pub fn with_plan_in_or<R>(
     }
     let (n, n_obs) = (eta.len(), subject.observations.len());
     let n_in = theta.len() + sigma.map_or(0, <[f64]>::len);
-    let fits = |p: &PlanArc| p.n_out() == n_obs && p.n_eta() == n && p.n_theta() == n_in;
+    // An SDE plan's outputs are the filter's `n` predictions then its `n` variances, and it
+    // bakes in the observed values the filter conditions on (#1285).
+    let n_out = if sigma.is_some() { 2 * n_obs } else { n_obs };
+    let fits = |p: &PlanArc| p.n_out() == n_out && p.n_eta() == n && p.n_theta() == n_in;
     let hot_key = kj::HotKey::new(model, subject, n, n_in, u8::from(sigma.is_some()));
     let build = || {
         let key = kj::SubjectKey::new(model, subject, n, n_in).with_layout(lay);
         if sigma.is_some() {
-            key.with_kind(SDE_P_KIND)
+            key.with_kind(SDE_P_KIND).with_observed(subject)
         } else {
             key
         }
@@ -2492,7 +2486,8 @@ pub fn kjit_record(
 ) -> Option<(PlanArc, bool)> {
     use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
     use std::sync::atomic::Ordering::Relaxed;
-    let n_obs = subject.observations.len();
+    // An SDE subject's outputs are its filter's predictions then its variances.
+    let n_out = subject.observations.len() * if sigma.is_some() { 2 } else { 1 };
     let t = std::time::Instant::now();
     // The parameter slots: θ, then the reduced basis's network outputs and an SDE subject's σ.
     let slot = theta.len()
@@ -2536,7 +2531,7 @@ pub fn kjit_record(
             &ThetaLeaves::with_nn(&th, z.as_deref()).with_sigma(sg.as_deref()),
             &et,
         )
-        .filter(|p| p.len() == n_obs)
+        .filter(|p| p.len() == n_out)
         .map(|p| {
             sane.set(p.iter().all(|x| x.recorded().is_finite()));
             p.iter().map(|x| x.reg()).collect()
@@ -2581,14 +2576,16 @@ pub fn plan_forward(
     plan_forward_in(model, subject, lay, theta, None, eta, layout)
 }
 
-/// [`plan_forward`] of an SDE subject's variance rows when `sigma` is given ([`with_plan_in`]):
-/// σ's slots carry values only, their adjoints in the reverse's `p_bar` after θ's.
+/// [`plan_forward`] of an SDE subject's filter rows — its predictions, then its variances
+/// (`record_sde_rows`) — when `sigma` is given ([`with_plan_in`]): σ's slots carry values
+/// only, their adjoints in the reverse's `p_bar` after θ's.
 pub fn plan_forward_in(
     model: &CompiledModel, subject: &Subject,
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64],
     sigma: Option<&[f64]>, eta: &[f64], layout: crate::sens::num::vm::Layout,
 ) -> Option<(PlanArc, Vec<f64>, kj_fwd::Fwd)> {
     let (n, n_obs) = (eta.len(), subject.observations.len());
+    let n_out = if sigma.is_some() { 2 * n_obs } else { n_obs };
     let l = layout.lanes();
     let mut u = kj_fwd::Buf::new(n * l);
     for k in 0..n {
@@ -2617,7 +2614,7 @@ pub fn plan_forward_in(
                 return Some((plan.clone(), du, fwd));
             }
         }
-        serve_forward(plan, layout, &u, &p, n_obs)
+        serve_forward(plan, layout, &u, &p, n_out)
     })
 }
 
@@ -2836,22 +2833,23 @@ pub fn expand_nested<T: Copy>(
 /// The predictions and their η-Jacobian from one recording — [`exact_eta_jacobian`] with
 /// the values it already computes.
 pub fn eta_values_and_jacobian(
-    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+    model: &CompiledModel, subject: &Subject, theta: &[f64], sigma: &[f64], eta: &[f64],
 ) -> Option<(Vec<f64>, DMatrix<f64>)> {
     let (model, w, eta, lay) = resolve(model, subject, theta, eta, None)?;
-    let p = canonical_jets1(model, subject, lay.as_deref(), theta, None, &eta)?;
-    Some(((0..p.rows()).map(|j| p.v(j)).collect(), DMatrix::from_fn(p.rows(), w, |j, k| p.g(j, k))))
+    let p = canonical_jets1(model, subject, lay.as_deref(), theta, Some(sigma), &eta)?;
+    // An SDE recording's variance rows follow its predictions; these are the predictions.
+    let n = subject.observations.len().min(p.rows());
+    Some(((0..n).map(|j| p.v(j)).collect(), DMatrix::from_fn(n, w, |j, k| p.g(j, k))))
 }
 
 /// The exact `∂f/∂η` (`n_obs × width`, stacked `[η, κ]` under IOV) from one first-order
 /// recording — the analytic replacement for a finite-difference η-Jacobian wherever the
-/// recorders serve the subject.
+/// recorders serve the subject. `sigma` is read by an SDE model only, whose predictions are
+/// the filter's (#1285).
 pub fn exact_eta_jacobian(
-    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+    model: &CompiledModel, subject: &Subject, theta: &[f64], sigma: &[f64], eta: &[f64],
 ) -> Option<DMatrix<f64>> {
-    let (model, w, eta, lay) = resolve(model, subject, theta, eta, None)?;
-    let p = canonical_jets1(model, subject, lay.as_deref(), theta, None, &eta)?;
-    Some(DMatrix::from_fn(p.rows(), w, |j, k| p.g(j, k)))
+    eta_values_and_jacobian(model, subject, theta, sigma, eta).map(|(_, jac)| jac)
 }
 
 /// [`exact_eta_jacobian`]'s κ columns alone (`n_obs × width`, the BSV η columns left zero),
@@ -2861,10 +2859,11 @@ pub fn exact_eta_jacobian(
 pub fn exact_kappa_jacobian(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> Option<DMatrix<f64>> {
-    if model.n_kappa == 0 {
+    // An SDE model has no IOV (`E_SDE_UNSUPPORTED_SHAPE`): its filter reads one parameter set.
+    if model.n_kappa == 0 || model.is_sde() {
         return None;
     }
-    let mut jac = exact_eta_jacobian(model, subject, theta, eta)?;
+    let mut jac = exact_eta_jacobian(model, subject, theta, &[], eta)?;
     let n_bsv = model.n_eta.min(jac.ncols());
     if jac.ncols() == n_bsv {
         return None;
@@ -2875,11 +2874,15 @@ pub fn exact_kappa_jacobian(
 
 /// Per observation `(f, ∂f/∂η)` at `eta` (the stacked `[η, κ]` under IOV) from one
 /// tape-free first-order recording: the inner loop's η-Jacobian, in the light
-/// provider's row layout.
+/// provider's row layout. `sigma` is read by an SDE model only, whose predictions are its
+/// filter's (#1285); its variance rows are not returned.
 pub fn exact_obs_grads(
-    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+    model: &CompiledModel, subject: &Subject, theta: &[f64], sigma: &[f64], eta: &[f64],
 ) -> Option<Vec<crate::sens::provider::ObsGrad>> {
-    exact_obs_grads_in(model, subject, None, theta, None, eta)
+    let mut rows =
+        exact_obs_grads_in(model, subject, None, theta, model.is_sde().then_some(sigma), eta)?;
+    rows.truncate(subject.observations.len());
+    Some(rows)
 }
 
 /// [`exact_obs_grads`] over a caller-built `layout` (the subject's
@@ -2961,7 +2964,7 @@ pub fn fixed_eta_theta_contractions(
 /// rows the kernel scores (the predictions `f`, then the EKF's variances `p_obs`, both at the
 /// fixed `eta`) and returns weight rows of that length; each contraction is over `θ` then `σ`
 /// (the Kalman `R` reads σ), the variance rows' adjoints reversed through their own plan
-/// ([`record_sde_p`]). Any other model is [`fixed_eta_theta_contractions`]'s.
+/// ([`record_sde_rows`]). Any other model is [`fixed_eta_theta_contractions`]'s.
 pub fn fixed_eta_theta_sigma_contractions(
     model: &CompiledModel, subject: &Subject, theta: &[f64], sigma: &[f64], eta: &[f64],
     weights: impl FnOnce(&[f64]) -> Option<Vec<Vec<f64>>>,
@@ -3146,71 +3149,58 @@ pub fn fixed_eta_theta_sweeps(
         TANGENT_JACS.with(|c| c.set(c.get() + 1));
         return (finite(&dense) && finite(&jac)).then_some((dense, Some(jac)));
     }
-    let (n_eta, plan, vals, fwd) =
-        with_plan_width(rec_model, subject, lay.as_deref(), theta, &axes, &mut |pn, plan| {
-            let mut u = axes.clone();
-            u.resize(pn, 0.0);
-            let mut du = vec![0.0; n_obs + 1];
-            let fwd = plan.forward_layout(Layout::F64, &u, theta, &mut du)?;
-            (du[n_obs] == 1.0).then(|| (pn, plan.clone(), du[..n_obs].to_vec(), fwd))
-        })?;
-    let f = patch(&vals);
-    // An SDE subject's variance rows: the EKF's `p_obs` at the same point, a plan of their
-    // own over θ then σ, scored after the predictions.
-    let planned_p = match sigma {
-        Some(s) => Some(plan_forward_in(
-            rec_model,
-            subject,
-            lay.as_deref(),
-            theta,
-            Some(s),
-            &axes,
-            Layout::F64,
-        )?),
-        None => None,
+    // The rows and the one plan they come from: the predictions' (θ slots), or an SDE
+    // subject's filter (θ then σ slots), whose predictions are followed by its variances
+    // (`record_sde_rows`, #1285).
+    let (n_eta, plan, f_all, fwd) = match sigma {
+        None => {
+            with_plan_width(rec_model, subject, lay.as_deref(), theta, &axes, &mut |pn, plan| {
+                let mut u = axes.clone();
+                u.resize(pn, 0.0);
+                let mut du = vec![0.0; n_obs + 1];
+                let fwd = plan.forward_layout(Layout::F64, &u, theta, &mut du)?;
+                (du[n_obs] == 1.0).then(|| (pn, plan.clone(), patch(&du[..n_obs]), fwd))
+            })?
+        }
+        Some(s) => {
+            let (plan, vals, fwd) = plan_forward_in(
+                rec_model,
+                subject,
+                lay.as_deref(),
+                theta,
+                Some(s),
+                &axes,
+                Layout::F64,
+            )?;
+            let mut f = patch(&vals[..n_obs]);
+            f.extend_from_slice(&vals[n_obs..]);
+            (axes.len(), plan, f, fwd)
+        }
     };
-    let f_all: Vec<f64> =
-        f.iter().copied().chain(planned_p.iter().flat_map(|p| p.1.iter().copied())).collect();
+    let n_out = f_all.len();
     let rows = weights(&f_all)?;
-    if rows.iter().any(|w| w.len() != f_all.len()) {
+    if rows.iter().any(|w| w.len() != n_out) {
         return None;
     }
     let n_th = theta.len();
     let n_cols = n_th + n_sig;
-    // Every row a seed of one value reverse; a FREM row's weight goes to its θ directly.
+    // Every row a seed of one value reverse, to θ (then σ); a FREM row's weight goes to its θ
+    // directly.
     let contract = |rows: &dyn Fn(usize, usize) -> f64, n_rows: usize| -> Option<Vec<Vec<f64>>> {
-        let mut du_bar = vec![0.0; n_rows * n_obs];
+        let mut du_bar = vec![0.0; n_rows * n_out];
         for r in 0..n_rows {
-            for j in (0..n_obs).filter(|&j| frem[j].is_none()) {
-                du_bar[r * n_obs + j] = rows(r, j);
+            for j in (0..n_out).filter(|&j| j >= n_obs || frem[j].is_none()) {
+                du_bar[r * n_out + j] = rows(r, j);
             }
         }
-        let (mut ub, mut pb) = (vec![0.0; n_rows * n_eta], vec![0.0; n_rows * n_th]);
+        let (mut ub, mut pb) = (vec![0.0; n_rows * n_eta], vec![0.0; n_rows * n_cols]);
         if !plan.reverse_from(&fwd, Layout::F64, n_rows, &mut ub, &mut pb, &du_bar) {
             return None;
-        }
-        // The variance rows' seeds through their plan, to θ then σ.
-        let mut pv = vec![0.0; n_rows * n_cols];
-        if let Some((pp, _, pf)) = planned_p.as_ref() {
-            let mut du_bar = vec![0.0; n_rows * n_obs];
-            for r in 0..n_rows {
-                for j in 0..n_obs {
-                    du_bar[r * n_obs + j] = rows(r, n_obs + j);
-                }
-            }
-            let mut ub = vec![0.0; n_rows * n_eta];
-            if !pp.reverse_from(pf, Layout::F64, n_rows, &mut ub, &mut pv, &du_bar) {
-                return None;
-            }
         }
         Some(
             (0..n_rows)
                 .map(|r| {
-                    let mut g = vec![0.0; n_cols];
-                    g[..n_th].copy_from_slice(&pb[r * n_th..(r + 1) * n_th]);
-                    for (a, b) in g.iter_mut().zip(&pv[r * n_cols..(r + 1) * n_cols]) {
-                        *a += b;
-                    }
+                    let mut g = pb[r * n_cols..(r + 1) * n_cols].to_vec();
                     for (j, ti) in frem.iter().enumerate() {
                         if let Some(gm) = ti.and_then(|ti| g.get_mut(ti)) {
                             *gm += rows(r, j);
@@ -3651,7 +3641,7 @@ pub fn fixed_theta_data_eta_grad(
             DMatrix::from_fn(p.rows(), w, |j, k| p.g(j, k)),
         )
     } else {
-        eta_values_and_jacobian(model, subject, theta, eta)?
+        eta_values_and_jacobian(model, subject, theta, sigma, eta)?
     };
     let n_rows = if model.is_sde() { 2 * n_obs } else { n_obs };
     if f.len() != n_rows || jac.nrows() != n_rows || jac.ncols() != eta.len() {
@@ -4374,10 +4364,14 @@ pub fn run(
     // with an adjoint of `G`, never formed. An endpoint-only subject has no prediction rows.
     let n_obs = subject.observations.len();
     let fl = terms::layout1(n);
-    let planned =
-        if n_obs == 0 { None } else { Some(plan_forward(model, subject, lay, theta, eta, fl)?) };
-    // An SDE subject's EKF variance rows, a plan of their own (θ then σ): the kernel's rows
-    // `n_obs..2·n_obs`, whose adjoints step 4 reverses to θ and σ.
+    let planned = if n_obs == 0 || model.is_sde() {
+        None
+    } else {
+        Some(plan_forward(model, subject, lay, theta, eta, fl)?)
+    };
+    // An SDE subject's rows are its filter's, a plan of their own (θ then σ): the predictions
+    // then the variances (the kernel's rows `0..2·n_obs`, #1285), whose adjoints step 4
+    // reverses to θ and σ.
     let planned_p = if n_obs > 0 && model.is_sde() {
         Some(plan_forward_in(model, subject, lay, theta, Some(&params.sigma.values), eta, fl)?)
     } else {
@@ -4481,13 +4475,14 @@ pub fn run(
     let n_lanes = 1 + n;
     let mut pred_eta = vec![vec![0.0; n]; n_lanes];
     let mut pred_theta = vec![vec![0.0; theta.len() + n_sigma]; n_lanes];
-    for (row0, p) in [(0, planned.as_ref()), (n_obs, planned_p.as_ref())] {
-        let Some((plan, _, fwd)) = p else { continue };
+    let mut row0 = 0;
+    for (plan, _, fwd) in [planned.as_ref(), planned_p.as_ref()].into_iter().flatten() {
+        let rows = plan.n_out();
         let l = fl.lanes();
-        let w = n_obs * l;
+        let w = rows * l;
         let mut du_bar = vec![0.0; n_lanes * w];
         for o in 0..n_lanes {
-            for j in 0..n_obs {
+            for j in 0..rows {
                 du_bar[o * w + j * l] = ba(o, fr[row0 + j]);
                 for k in 0..n {
                     du_bar[o * w + j * l + 1 + k] = ba(o, gr[row0 + j][k]);
@@ -4508,6 +4503,7 @@ pub fn run(
                 *t += p_bar[(o * np + j) * l];
             }
         }
+        row0 += rows;
     }
     // Lane `o`'s total η-gradient (0: F, 1 + k: (∇_η l)_k).
     let d_eta = |o: usize| -> Option<Vec<f64>> {
@@ -4813,12 +4809,13 @@ pub fn run_agq(
     // Only the exact anchor (which differentiates through `H`) reads `Q`; the Gauss-Newton
     // anchor runs first order and `agq_planned` contracts the exact inner Hessian by reverse.
     let lay_mode = if exact { terms::layout2(n) } else { terms::layout1(n) };
-    let p1 = if n_obs == 0 {
+    let p1 = if n_obs == 0 || model.is_sde() {
         None
     } else {
         Some(plan_forward(model, subject, lay, theta, eta, lay_mode)?)
     };
-    // An SDE subject's EKF variance rows, the kernel's rows `n..2n`, a plan of their own.
+    // An SDE subject's rows are its filter's — predictions then variances (the kernel's rows
+    // `0..2n`, #1285) — from a plan of their own, in place of the predictions'.
     let p_var = if n_obs > 0 && model.is_sde() {
         Some(plan_forward_in(
             model,

@@ -373,15 +373,11 @@ pub(crate) fn compute_extra_output_columns(
         let (session_obs, session_shift): (Vec<Vec<usize>>, Vec<f64>) = {
             let mut groups: Vec<Vec<usize>> = vec![Vec::new(); n_sessions];
             for j in 0..n_obs {
-                // 1e-9: datareader inserts RESET_SEGMENT_GAP = 1.0 h between
-                // sessions, so no real observation lands within 1e-9 h of a
-                // reset boundary.  Larger than the ±1e-12 used for integral
-                // window filters, which must match exact user-supplied endpoints.
-                let s = subject
-                    .reset_times
-                    .iter()
-                    .filter(|&&r| r <= subject.obs_times[j] + 1e-9)
-                    .count();
+                // Exact: a reset tied with the observation before it runs 1e-10 h
+                // after it (`RESET_TIE_GAP`, #3470), so any tolerance at or above that
+                // would put the pre-reset trough in the next session. A row after the
+                // reset shares its engine time, so `<=` keeps it in the new session.
+                let s = subject.reset_times.iter().filter(|&&r| r <= subject.obs_times[j]).count();
                 groups[s].push(j);
             }
             let shifts: Vec<f64> = groups

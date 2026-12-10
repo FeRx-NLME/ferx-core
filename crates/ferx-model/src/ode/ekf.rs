@@ -10,13 +10,16 @@
 //! where F = ∂f/∂X is the **exact** state Jacobian (the right-hand side's forward tangent,
 //! one `DualT<1, T>` pass per state) and Q = diag(σ²_w).
 //!
-//! Measurement update at obs j (scalar observation of state obs_cmt):
+//! Measurement update at obs j (scalar observation y_j of state obs_cmt, #1285):
+//!   ŷ   = x̃`c`                   (one-step-ahead prediction, the reported IPRED)
 //!   S   = P̃`c,c` + R_j          (innovation variance)
 //!   K   = P̃`:,c` / S             (Kalman gain vector)
+//!   x⁺  = x̃ + K·(y_j − ŷ)        (corrected mean; the next interval integrates from it)
 //!   P⁺  = (I - K·eₓᵀ) · P̃      (updated covariance)
 //!
-//! Only P[obs_cmt, obs_cmt] is returned per observation — the caller adds it
-//! to the residual variance to form V_total.
+//! Each observation returns the pre-update pair `(ŷ, P̃[c,c])`: the caller scores the
+//! innovation `y_j − ŷ` against `R_j + P̃[c,c]`, the prediction-error decomposition of the
+//! state-space likelihood (Overgaard et al. 2005; Tornøe et al. 2005).
 //!
 //! The filter is written once over a number type `T` ([`solve_ekf_g`]): `T = f64` is the
 //! value path, and the recording type records it into a subject's compiled plan, so the
@@ -245,11 +248,14 @@ fn propagate_covariance_between<T: VmNum, R: EkfRhs>(
     p_mat
 }
 
-/// Kalman update for a scalar observation of compartment `obs_cmt`.
+/// Kalman update for a scalar observation of compartment `obs_cmt` with innovation `innov`
+/// (`y − ŷ`): the mean `u` moves by `K·innov` (#1285).
 ///
 /// Returns `(P_updated, p_obs_cmt)` where `p_obs_cmt` is P[obs_cmt, obs_cmt]
 /// *before* the update — the component the caller adds to residual variance.
-fn kalman_update<T: VmNum>(p_mat: &[T], obs_cmt: usize, r_obs: T, n: usize) -> (Mat<T>, T) {
+fn kalman_update<T: VmNum>(
+    p_mat: &[T], u: &mut [T], obs_cmt: usize, r_obs: T, innov: T, n: usize,
+) -> (Mat<T>, T) {
     let p_cc = p_mat[obs_cmt * n + obs_cmt];
     let s = p_cc + r_obs; // innovation variance
     if s.br_cmp_c(BranchCmp::Le, 0.0) {
@@ -257,6 +263,9 @@ fn kalman_update<T: VmNum>(p_mat: &[T], obs_cmt: usize, r_obs: T, n: usize) -> (
     }
     // Gain K = P[:,obs_cmt] / S; update P⁺ = (I - K·eₒᵀ)·P, symmetrised.
     let k: Vec<T> = (0..n).map(|i| p_mat[i * n + obs_cmt] / s).collect();
+    for (ui, &ki) in u.iter_mut().zip(&k) {
+        *ui = *ui + ki * innov;
+    }
     let mut p_new = p_mat.to_vec();
     for i in 0..n {
         for j in 0..n {
@@ -521,7 +530,8 @@ fn infusion_of<T: VmNum>(dose: &DoseEvent, f_bio: T, modeled: Option<T>) -> (T, 
 /// One observation point returned by `solve_ekf_g`.
 #[derive(Debug, Clone, Copy)]
 pub struct EkfObsPoint<T = f64> {
-    /// Predicted mean state value at the observable compartment.
+    /// One-step-ahead mean at the observable compartment: the filter's mean given every
+    /// earlier assimilated record, *before* assimilating this one (#1285).
     pub ipred: T,
     /// EKF state covariance at the observable compartment (P[obs_cmt, obs_cmt])
     /// *before* assimilating this observation. Add to residual variance for V_total.
@@ -534,18 +544,31 @@ impl<T: VmNum> EkfObsPoint<T> {
     }
 }
 
-/// The EKF mean at the observed compartment, as the prediction it is reported as.
+/// Read record `j` off the mean `u` and, when `y_of` gives it a value, assimilate it: the
+/// pre-update pair `(ipred, P[c,c])` is returned, and `u` and `p_mat` are left conditioned on
+/// the record (#1285). A record with no value is read only.
 ///
-/// A negative mean is clamped to `0`, as `ode_predictions` does. A `NaN` mean is **kept**
-/// (#1539): it used to be rewritten to `0.0` here, which served a plausible zero for a state
-/// the solver never integrated — once a state diverges the solver `NaN`-pads the rest of the
-/// segment, and this was the one reader that turned that back into a finite number.
-fn ekf_ipred<T: VmNum>(v: T) -> T {
-    if v.br_cmp_c(BranchCmp::Lt, 0.0) {
-        T::from_f64(0.0)
-    } else {
-        v
+/// The observation function is `h(x) = max(x_c, 0)`, as `ode_predictions` clamps a negative
+/// amount. Where the mean is negative `h` is flat, so its Jacobian is zero: the record's state
+/// variance `H·P·Hᵀ` is `0`, its gain is zero, and neither the mean nor `P` moves — the
+/// linearisation of the function the record is scored on, rather than the raw state's update
+/// against a clamped innovation. A `NaN` mean is **kept** (#1539) and fails the scoring
+/// downstream: rewriting it to `0.0` once served a plausible zero for a state the solver never
+/// integrated.
+fn assimilate<T: VmNum>(
+    u: &mut [T], p_mat: &mut Mat<T>, obs_cmt: usize, j: usize, r_of: &dyn Fn(usize, T) -> T,
+    y_of: &dyn Fn(usize, T) -> Option<T>, n: usize,
+) -> EkfObsPoint<T> {
+    let x = u[obs_cmt];
+    if x.br_cmp_c(BranchCmp::Lt, 0.0) {
+        return EkfObsPoint { ipred: T::from_f64(0.0), p_obs: T::from_f64(0.0) };
     }
+    let p_cc = p_mat[obs_cmt * n + obs_cmt];
+    if let Some(y) = y_of(j, x) {
+        let (p_new, _) = kalman_update(p_mat, u, obs_cmt, r_of(j, x), y - x, n);
+        *p_mat = p_new;
+    }
+    EkfObsPoint { ipred: x, p_obs: p_cc }
 }
 
 /// Propagate mean and covariance through a subject's dose+obs timeline.
@@ -554,6 +577,13 @@ fn ekf_ipred<T: VmNum>(v: T) -> T {
 /// == n_states). `r_of(j, ipred)` is observation `j`'s measurement variance R given the filter's own
 /// prediction there, so the Kalman update is correct for proportional and combined error models. The
 /// returned `p_obs` values are the pre-update EKF covariance components, not inflated by R.
+///
+/// `y_of(j, ipred)` is the value observation `j` assimilates, `None` for a record the filter
+/// reads but does not condition on (a censored or pseudo-observation row): neither the mean nor
+/// the covariance is updated there. Every assimilated record moves the mean by `K·(y − ipred)`
+/// and the mean integrates on from the corrected state (#1285); records sharing a time are
+/// assimilated one after another, each against the state the previous one left, so the
+/// returned pairs factorise the records' joint likelihood.
 /// `dose_f_bio` is each dose's bioavailability (`Fn`, #369) and `params` the PK parameters (both of
 /// the filter's number type, so derivatives flow through the mean and covariance); the EKF path
 /// applies no lagtime. `doses` are resolved (`resolve_subject_doses`); `modeled[k]`, when given, is
@@ -572,7 +602,8 @@ fn ekf_ipred<T: VmNum>(v: T) -> T {
 pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
     rhs: &R, n_states: usize, obs_cmt_idx: usize, diffusion_var: &[T], params: &[T],
     dose_f_bio: &[T], modeled: &[Option<T>], initial_state: &[T], doses: &[DoseEvent],
-    obs_times: &[f64], r_of: &dyn Fn(usize, T) -> T, opts: OdeSolverOptions,
+    obs_times: &[f64], r_of: &dyn Fn(usize, T) -> T, y_of: &dyn Fn(usize, T) -> Option<T>,
+    opts: OdeSolverOptions,
 ) -> Vec<EkfObsPoint<T>> {
     use std::collections::HashMap;
     let tf = T::from_f64;
@@ -746,8 +777,6 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
             .filter(|&(di, d)| !applied[di] && near_start(d.time))
             .map(|(_, d)| d.time)
             .fold(f64::INFINITY, f64::min);
-        // Set when an `SS=1` record at this break replaces the covariance (below).
-        let mut cov_replaced = false;
         for pre_event in [true, false] {
             if !pre_event {
                 // Apply bolus doses at t_start (infusions enter via the wrapped RHS).
@@ -773,7 +802,6 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
                             );
                             u.copy_from_slice(&u_ss);
                             p_mat = p_ss;
-                            cov_replaced = true;
                         }
                         if !is_real_infusion(dose) {
                             let cmt_idx = dose.cmt_idx();
@@ -784,55 +812,17 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
                     }
                 }
             }
-            // An `SS=1` record replaces the covariance, discarding every update before it,
-            // so a post-event record that a segment ending here already assimilated against the
-            // carried covariance — an observation on the break, or the later half of a pair the
-            // reader split across the dose (#614) — is assimilated afresh against the steady
-            // state's, and the records after it condition on that update (#2510). A bolus leaves
-            // `p_mat` untouched, so without an SS record the single update stands.
-            if cov_replaced {
-                for &j in &boundary_obs {
-                    if obs_times[j] >= first_event {
-                        assimilated[j] = false;
-                    }
-                }
-            }
-            for i in 0..boundary_obs.len() {
-                let obs_idx = boundary_obs[i];
-                if (obs_times[obs_idx] < first_event) != pre_event {
+            // A record in this break's band is assimilated here and nowhere else: the segment
+            // ending at this break defers it (below), so it sees the events it follows — a
+            // bolus, or an `SS=1` record's steady state (#2510) — before its innovation moves
+            // the mean.
+            for &obs_idx in &boundary_obs {
+                if (obs_times[obs_idx] < first_event) != pre_event || assimilated[obs_idx] {
                     continue;
                 }
-                let v = u[obs_cmt_idx];
-                let ipred = ekf_ipred(v);
-                if assimilated[obs_idx] {
-                    // The **covariance** must be assimilated once; the **mean** is still the
-                    // post-event one. An observation exactly on this break was saved by the
-                    // segment that ended here, pre-dose — blocking it outright would keep that
-                    // pre-dose `ipred` and reintroduce the very defect #1226 fixes (measured:
-                    // 68.73 instead of 168.73). A bolus shifts the state deterministically and
-                    // leaves `p_mat` untouched, so `p_obs` is the same either side of it and
-                    // only the mean needs the later write.
-                    results[obs_idx].ipred = ipred;
-                    continue;
-                }
-                let r = r_of(obs_idx, ipred);
-                let (p_new, p_obs) = kalman_update(&p_mat, obs_cmt_idx, r, n);
-                p_mat = p_new;
-                let point = EkfObsPoint { ipred, p_obs };
-                // Records sharing this exact time are one measurement instant: they take the
-                // same `ipred`/`p_obs` from this single update rather than each running their
-                // own. The in-segment read below collapses them the same way. They are
-                // *filled* rather than dropped: the band excludes them from the segment
-                // `saveat` too, so a dropped index would keep its
-                // `EkfObsPoint { ipred: 0.0, p_obs: 0.0 }` prefill and feed a finite,
-                // plausible zero into the likelihood.
-                let bits = obs_times[obs_idx].to_bits();
-                for &j in &boundary_obs {
-                    if !assimilated[j] && obs_times[j].to_bits() == bits {
-                        results[j] = point;
-                        assimilated[j] = true;
-                    }
-                }
+                assimilated[obs_idx] = true;
+                results[obs_idx] =
+                    assimilate(&mut u, &mut p_mat, obs_cmt_idx, obs_idx, r_of, y_of, n);
             }
         }
 
@@ -883,67 +873,85 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
         })
         .collect();
 
-        // Integrate mean state
-        let sol =
-            integrate_mean(rhs, &active, &u, (t_start_g, t_end_g), params, anchors, &saveat, &opts);
+        // A record in the next break's band is that break's to assimilate (above), after the
+        // events there; the final break has no next, so its records are read here. Which
+        // records a moving end defers is the verdict of each one's comparison with it.
+        let defer_to_next = k + 2 < break_times.len();
+        let deferred = |t: f64| {
+            defer_to_next
+                && if t_end_g.is_constant() {
+                    crate::ode::predictions::reads_at_break(t, t_end)
+                } else {
+                    let d = tf(t) - t_end_g;
+                    d.br_cmp_c(BranchCmp::Ge, 0.0)
+                        && d.br_cmp_c(BranchCmp::Lt, crate::ode::predictions::EVENT_MATCH_TOL)
+                }
+        };
 
-        // Propagate covariance and update at obs times within this segment
+        // Integrate the mean, propagate the covariance along it and assimilate the records it
+        // reaches. An assimilation moves the mean, so the solve restarts from the corrected
+        // state at that record for the rest of the segment (#1285).
+        let mut seg_start = t_start_g;
+        let mut seg_u = u.clone();
+        let mut seg_saveat: &[f64] = &saveat;
         let mut t_prev = t_start_g;
         let mut u_prev = u.clone();
-
-        for pt in &sol {
-            let t_pt = point_time(pt.t, t_end_g);
-            p_mat = propagate_covariance_between(
+        loop {
+            let sol = integrate_mean(
                 rhs,
                 &active,
-                p_mat,
-                t_prev,
-                &u_prev,
-                t_pt,
-                &pt.u,
+                &seg_u,
+                (seg_start, t_end_g),
                 params,
                 anchors,
-                diffusion_var,
-                n,
+                seg_saveat,
+                &opts,
             );
-
-            // Same assimilate-once mask as the boundary read: an observation exactly on this segment's `t_end`
-            // is read here *and* at the next break as its `t_start`, and `kalman_update` is not idempotent.
-            //
-            // Records sharing this exact time are **one** measurement instant and share a single update
-            // (`solve_ekf` has one `obs_cmt_idx`, so N records are N reads of the same compartment at the same
-            // time; N updates would shrink `p_mat` as if N independent measurements arrived). Before #1263 only
-            // the last index of a shared time was in the map, so the others kept their
-            // `{ ipred: 0.0, p_obs: 0.0 }` prefill. So are the records one ULP above it: the reader moves the
-            // first of two co-timed records one ULP below their tie (#614, #1810) and the pair is still one
-            // instant (`crate::types::same_instant`). Both times are in `saveat`, so the earlier point takes
-            // the pair's single update and the later finds every index already assimilated (no break sits
-            // between them, so they also share a state).
-            let here = obs_map
-                .get(&pt.t.to_bits())
-                .into_iter()
-                .chain(obs_map.get(&pt.t.next_up().to_bits()))
-                .flatten();
-            if let Some(&first) = here.clone().find(|&&j| !assimilated[j]) {
-                let ipred = ekf_ipred(pt.u[obs_cmt_idx]);
-                let r = r_of(first, ipred);
-                let (p_new, p_obs) = kalman_update(&p_mat, obs_cmt_idx, r, n);
-                p_mat = p_new;
-                let point = EkfObsPoint { ipred, p_obs };
-                for &j in here {
-                    if !assimilated[j] {
-                        results[j] = point;
-                        assimilated[j] = true;
+            let mut restart = None;
+            for (i, pt) in sol.iter().enumerate() {
+                let t_pt = point_time(pt.t, t_end_g);
+                p_mat = propagate_covariance_between(
+                    rhs,
+                    &active,
+                    p_mat,
+                    t_prev,
+                    &u_prev,
+                    t_pt,
+                    &pt.u,
+                    params,
+                    anchors,
+                    diffusion_var,
+                    n,
+                );
+                let mut u_pt = pt.u.clone();
+                // Every record at this point, in record order. Two co-timed records the reader
+                // split by one ULP (#614, #1810) are two points of `saveat`, assimilated in turn.
+                let mut moved = false;
+                for &j in obs_map.get(&pt.t.to_bits()).into_iter().flatten() {
+                    if assimilated[j] || deferred(obs_times[j]) {
+                        continue;
                     }
+                    assimilated[j] = true;
+                    results[j] = assimilate(&mut u_pt, &mut p_mat, obs_cmt_idx, j, r_of, y_of, n);
+                    moved = true;
+                }
+                t_prev = t_pt;
+                u_prev.clone_from(&u_pt);
+                if i + 1 == sol.len() {
+                    u.copy_from_slice(&u_pt);
+                } else if moved {
+                    restart = Some((t_pt, u_pt, i + 1));
+                    break;
                 }
             }
-
-            t_prev = t_pt;
-            u_prev.clone_from(&pt.u);
-        }
-
-        if let Some(last) = sol.last() {
-            u.copy_from_slice(&last.u);
+            match restart {
+                Some((t_pt, u_pt, next)) => {
+                    seg_start = t_pt;
+                    seg_u = u_pt;
+                    seg_saveat = &seg_saveat[next..];
+                }
+                None => break,
+            }
         }
     }
 
@@ -1021,6 +1029,7 @@ pub mod tests {
             doses,
             obs_times,
             &|j, _| r_obs_vec.get(j).copied().unwrap_or(1.0),
+            &|_, f| Some(f),
             opts,
         )
     }
@@ -1071,6 +1080,123 @@ pub mod tests {
 
     fn bolus_dose(amt: f64) -> DoseEvent {
         DoseEvent::new(0.0, amt, 1, 0.0, false, 0.0)
+    }
+
+    /// **The mean update against the scalar filter, exactly (#1285).**
+    ///
+    /// A zero-drift state (`d/dt(x) = 0`, `init(x) = 5`, diffusion `q`) observed with constant
+    /// `R`: the Jacobian is zero, so the Crank–Nicolson Riccati step is exact (`P ← P + q·Δ`) and
+    /// the mean is constant between records — every quantity of the filter is a hand recursion,
+    /// computed here outside the engine: `ŷ = x`, `S = P + R`, `x ← x + P/S·(y − x)`,
+    /// `P ← P·R/S`. This is the localisation form of Chen, Bauer & Li (2026): a parameter
+    /// carried as a zero-drift state whose posterior moves with the data. Before #1285 it never
+    /// moved (`ipred` stayed 5 at every record). Records sit inside one segment (the in-segment
+    /// read, with a restart from each corrected state) and one pair shares a time (assimilated
+    /// in turn).
+    ///
+    /// Measured on macOS arm64: worst relative gap 4.4e-16 over `ipred` and `p_obs`. Bound `1e-12`. Mutation: deleting the mean correction in `kalman_update`
+    /// leaves `ipred` at 5 and fails at the second record.
+    #[test]
+    fn ekf_mean_update_matches_the_scalar_random_walk_filter() {
+        let flat = |_: &[f64], _: &[f64], _: f64, dy: &mut [f64]| dy[0] = 0.0;
+        let (q, r, x0) = (0.3, 0.04, 5.0);
+        let times = [1.0, 2.5, 4.0, 4.0, 7.0, 7.5];
+        let ys = [5.2, 6.1, 6.4, 6.0, 4.9, 5.3];
+        let opts = OdeSolverOptions { abstol: 1e-12, reltol: 1e-10, ..OdeSolverOptions::default() };
+        let pts = solve_ekf_g::<f64, _>(
+            &FdRhs(&flat),
+            1,
+            0,
+            &[q],
+            &make_pk(1.0, 1.0),
+            &[],
+            &[],
+            &[x0],
+            &[],
+            &times,
+            &|_, _| r,
+            &|j, _| Some(ys[j]),
+            opts,
+        );
+        let (mut x, mut p, mut t0) = (x0, 0.0f64, times[0]);
+        let mut worst = 0.0f64;
+        for (j, (&t, &y)) in times.iter().zip(&ys).enumerate() {
+            p += q * (t - t0);
+            let (got, want) = (pts[j], (x, p));
+            for (g, w) in [(got.ipred, want.0), (got.p_obs, want.1)] {
+                assert!(g.is_finite(), "record {j}: {got:?}");
+                let rel = (g - w).abs() / w.abs().max(1e-300);
+                worst = worst.max(if w == 0.0 { g.abs() } else { rel }); // nan-ok: `g` asserted finite above, `w` is the closed form
+            }
+            assert!(
+                (got.ipred - want.0).abs() <= 1e-12 * want.0
+                    && (got.p_obs - want.1).abs() <= 1e-12 * want.1.max(1e-300),
+                "record {j} at t = {t}: filter {got:?}, closed form {want:?}"
+            );
+            let s = p + r;
+            x += p / s * (y - x);
+            p = p * r / s;
+            t0 = t;
+        }
+        println!("EKF scalar random walk: worst relative gap {worst:.3e}");
+        // Non-vacuity: the data moved the mean.
+        assert!(pts.iter().any(|p| (p.ipred - x0).abs() > 1.0), "{pts:?}");
+    }
+
+    /// **A clamped record is the flat part of `h(x) = max(x, 0)` (#1285 review).** A zero-drift
+    /// state at `1` (the filter starts at the first record, `P = 0`) is pulled below zero by a
+    /// record at `−5` with a tight `R`. The records after it predict `0`, and since `h` is flat
+    /// there they report `p_obs = 0` and leave the state and `P` alone: the last record is
+    /// bit-identical to a run where the clamped records carry no value. Before, the innovation
+    /// `y − 0` was applied to the raw negative state and `P` shrank at every clamped record.
+    /// Mutation: dropping the early return fails the flat-record and bit-identity assertions.
+    #[test]
+    fn ekf_clamped_record_neither_moves_the_state_nor_shrinks_p() {
+        let flat = |_: &[f64], _: &[f64], _: f64, dy: &mut [f64]| dy[0] = 0.0;
+        let (q, r) = (0.3, 0.01);
+        let times = [1.0, 2.0, 3.0, 4.0];
+        let ys = [1.0, -5.0, 4.0, 4.0];
+        let opts = OdeSolverOptions { abstol: 1e-12, reltol: 1e-10, ..OdeSolverOptions::default() };
+        let pts = solve_ekf_g::<f64, _>(
+            &FdRhs(&flat),
+            1,
+            0,
+            &[q],
+            &make_pk(1.0, 1.0),
+            &[],
+            &[],
+            &[1.0],
+            &[],
+            &times,
+            &|_, _| r,
+            &|j, _| Some(ys[j]),
+            opts,
+        );
+        let p1 = q * 1.0;
+        let x1 = 1.0 + p1 / (p1 + r) * (ys[1] - 1.0);
+        assert!(x1 < 0.0, "premise: the second record drives the state negative ({x1})");
+        assert!((pts[1].p_obs - p1).abs() <= 1e-12 * p1, "{pts:?}");
+        for p in &pts[2..] {
+            assert!(p.ipred == 0.0 && p.p_obs == 0.0, "a clamped record is flat: {pts:?}");
+        }
+        // The control: the clamped records carry no value, so they cannot move anything.
+        let after = solve_ekf_g::<f64, _>(
+            &FdRhs(&flat),
+            1,
+            0,
+            &[q],
+            &make_pk(1.0, 1.0),
+            &[],
+            &[],
+            &[1.0],
+            &[],
+            &times,
+            &|_, _| r,
+            &|j, _| (j <= 1).then_some(ys[j]),
+            opts,
+        );
+        assert_eq!(pts[3].ipred.to_bits(), after[3].ipred.to_bits());
+        assert_eq!(pts[3].p_obs.to_bits(), after[3].p_obs.to_bits());
     }
 
     /// With zero diffusion the EKF must return identical ipred to `ode_predictions`.
@@ -2437,8 +2563,8 @@ pub mod tests {
         );
     }
 
-    /// **Records sharing an observation time inside a segment are all filled, from one
-    /// Kalman update.**
+    /// **Records sharing an observation time inside a segment are all filled, and assimilated
+    /// in turn.**
     ///
     /// The in-segment read looked the point up in a `HashMap<u64, usize>`, which keeps one
     /// index per time — so for two records at the same instant the loser kept its
@@ -2447,12 +2573,14 @@ pub mod tests {
     /// for index 0 and `90.4837418037` for index 1 (#1263 review). The boundary-read path
     /// was hardened for this in #1226; this is the same defect one branch over.
     ///
-    /// Both halves are asserted: the duplicates are **filled**, and they share a **single**
-    /// update — `solve_ekf` has one `obs_cmt_idx`, so N records at one time are N reads of
-    /// the same compartment, and updating N times would shrink `p_mat` as though N
-    /// independent measurements had arrived.
+    /// Both halves are asserted: the duplicates are **filled**, and each is **assimilated**
+    /// against the state the previous one left (#1285). Two records at one time are two
+    /// measurements of the state, conditionally independent given it, so the second's prior is
+    /// the first's posterior: that is what makes the pairs the filter returns factorise the
+    /// records' joint likelihood. (Before the mean update the pair shared one update, which
+    /// scored the second record as though the first had not been seen.)
     #[test]
-    fn ekf_duplicate_in_segment_obs_times_share_one_update() {
+    fn ekf_duplicate_in_segment_obs_times_are_assimilated_in_turn() {
         let pk = make_pk(1.0, 20.0);
         let opts = OdeSolverOptions { abstol: 1e-12, reltol: 1e-10, ..OdeSolverOptions::default() };
         let doses = vec![bolus_dose(100.0)];
@@ -2494,53 +2622,38 @@ pub mod tests {
             "the first of two records at t=2 kept its 0.0 prefill: {:?}",
             dup[0]
         );
-        assert_eq!(
-            dup[0].ipred.to_bits(),
-            dup[1].ipred.to_bits(),
-            "records at one instant must share an ipred"
+        // The first record is the single-record run's; the helper observes every record at
+        // its own prediction (a zero innovation), so the mean does not move between the two.
+        assert_eq!(dup[0].p_obs.to_bits(), single[0].p_obs.to_bits());
+        assert_eq!(dup[0].ipred.to_bits(), dup[1].ipred.to_bits());
+        // The second record's prior is the first's posterior, and it is a different number.
+        let (post, _) = kalman_update(&[dup[0].p_obs], &mut [0.0], 0, 0.01, 0.0, 1);
+        assert_relative_eq!(dup[1].p_obs, post[0], max_relative = 1e-12);
+        assert!(
+            (post[0] - dup[0].p_obs).abs() > 1e-9,
+            "the update must move p_mat, or the assertion above is vacuous"
         );
-        assert_eq!(
-            dup[0].p_obs.to_bits(),
-            dup[1].p_obs.to_bits(),
-            "records at one instant must share a p_obs"
-        );
-        // One update, not two: the duplicate pair must leave the *later* observation with
-        // exactly the covariance the single-record run gives it. Assimilating twice at
-        // t = 2 would over-shrink `p_mat` and this would come out low.
-        assert_eq!(
-            dup[2].p_obs.to_bits(),
-            single[1].p_obs.to_bits(),
-            "a duplicated observation time must not assimilate twice — p_obs at t=8 is \
-             {} with the duplicate and {} without",
+        // Two measurements reach the later record: its covariance is below the single run's.
+        assert!(
+            dup[2].p_obs < single[1].p_obs,
+            "p_obs at t=8: {} with the duplicate, {} without",
             dup[2].p_obs,
             single[1].p_obs
         );
-        // And the straddle: the two-update answer really is different, so the assertion
-        // above can fail.
-        let (p_new, _) = kalman_update(&[dup[0].p_obs], 0, 0.01, 1);
-        assert!(
-            (p_new[0] - dup[0].p_obs).abs() > 1e-9,
-            "a second update at the same instant must move p_mat, or this test is vacuous"
-        );
     }
 
-    /// **A co-timed pair the reader split one ULP apart is filled, from one update.**
+    /// **A co-timed pair the reader split one ULP apart is filled, and is the unsplit pair.**
     ///
     /// Two observations at `TIME 4` with an EVID=2 row after the first reach the engine as `[4⁻, 4]`
     /// (#1810). The segment `saveat` deduped at `1e-15`, merging the pair, so the record at `4` was never
     /// saved and kept its `{ ipred: 0.0, p_obs: 0.0 }` prefill (a finite zero in the likelihood). With
-    /// both times saved, the in-segment read must treat the pair as the one instant it was written as
-    /// (`crate::types::same_instant`): one update, as for the unsplit `[4, 4]`.
+    /// both times saved each record is read at its own point and assimilated in turn (#1285), which is
+    /// the unsplit `[4, 4]` to rounding: one ULP of drift separates them.
     ///
-    /// Measured on macOS arm64: worst relative difference from the unsplit run 2.1e-16 over `ipred` and
-    /// `p_obs` of all three records. Bound `1e-12`. Mutation: dropping the one-ULP-up lookup assimilates
-    /// the pair twice (`p_obs` of the record at `4`: 0.0097 against the unsplit 0.337). Restoring the
-    /// `1e-15` dedup alone leaves this test green (the lookup fills the record from the `4⁻` point either
-    /// way); that dedup is pinned on the other engines by `a_reader_split_tie_is_read_on_every_ode_engine`
-    /// in `predictions_tests.rs`. With both reverted, the record at `4` keeps its `0.0` prefill and the
-    /// first assertion fails.
+    /// Bound `1e-12` relative. With the `1e-15` dedup restored, the record at `4` keeps its `0.0`
+    /// prefill and the first assertion fails.
     #[test]
-    fn ekf_reader_split_tie_is_one_instant() {
+    fn ekf_reader_split_tie_is_the_unsplit_pair() {
         let pk = make_pk(1.0, 20.0);
         let opts = OdeSolverOptions { abstol: 1e-12, reltol: 1e-10, ..OdeSolverOptions::default() };
         let doses = vec![bolus_dose(100.0)];
@@ -2572,29 +2685,25 @@ pub mod tests {
                 s.ipred > 0.0 && s.p_obs > 0.0 && s.p_obs.is_finite(),
                 "split idx {i}: {s:?} (a prefill reads 0.0)"
             );
+            assert!(s.ipred.is_finite() && u.ipred.is_finite() && u.p_obs.is_finite());
             assert_relative_eq!(s.ipred, u.ipred, max_relative = 1e-12);
             assert_relative_eq!(s.p_obs, u.p_obs, max_relative = 1e-12);
-            worst = worst
+            worst = worst // nan-ok: both runs' rows asserted finite above
                 .max((s.ipred - u.ipred).abs() / u.ipred)
                 .max((s.p_obs - u.p_obs).abs() / u.p_obs);
         }
         println!("EKF reader-split tie: worst relative difference {worst:.3e}");
     }
 
-    /// **An obs / dose / obs tie the reader split takes one update too.**
+    /// **An obs / dose / obs tie the reader split is assimilated in turn, across the dose.**
     ///
     /// Obs, bolus, obs at `TIME 4` reach the engine as `[4⁻, 4]` (#614), with a break at `4` between the
-    /// pair. The `4⁻` record reads the state before the dose and the `4` record the state after, but the
-    /// pair is one instant, so it takes one update, as the unsplit `[4, 4]` does. The tie was already
-    /// filled before #2010's fix (a break sits at `4`) but from two updates: an in-segment update at `4⁻`
-    /// and a second from the boundary read at `4`. The one-ULP-up lookup makes it one, so an EKF fit with
-    /// such a tie moves its objective.
-    ///
-    /// Measured on macOS arm64: `p_obs` 0.33658 / 0.0097115 / 0.33985 before the fix and
-    /// 0.33658 / 0.33658 / 0.34302 after, the unsplit run's to 1.7e-16 relative. `ipred` is
-    /// 81.87 / 181.87 / 148.91 either way. Bound `1e-12`.
+    /// pair. The `4⁻` record reads the state before the dose and the `4` record the state after; the
+    /// second's prior is the first's posterior (#1285), with the bolus in between, which leaves the
+    /// covariance alone. Before #2010's one-ULP-up lookup the `4⁻` record was assimilated against the
+    /// in-segment point, then the boundary assimilated it again.
     #[test]
-    fn ekf_reader_split_tie_across_a_dose_is_one_update() {
+    fn ekf_reader_split_tie_across_a_dose_is_assimilated_in_turn() {
         let pk = make_pk(1.0, 20.0);
         let opts = OdeSolverOptions { abstol: 1e-12, reltol: 1e-10, ..OdeSolverOptions::default() };
         let t = 4.0f64;
@@ -2627,15 +2736,12 @@ pub mod tests {
         // unsplit run's.
         assert_relative_eq!(split[1].ipred - split[0].ipred, 100.0, max_relative = 1e-12);
         assert_relative_eq!(split[1].ipred, unsplit[1].ipred, max_relative = 1e-12);
-        // One update for the pair: both records carry its `p_obs`, the unsplit pair's, and
-        // the next observation sees the covariance one update leaves.
-        assert_eq!(
-            split[0].p_obs.to_bits(),
-            split[1].p_obs.to_bits(),
-            "obs / dose / obs at one instant must share one update: p_obs {} then {}",
-            split[0].p_obs,
-            split[1].p_obs
-        );
+        // The pair in turn: the post-dose record's prior is the pre-dose one's posterior (a
+        // bolus does not touch the covariance), as for the unsplit pair, and the next
+        // observation sees the covariance both updates leave.
+        let (post, _) = kalman_update(&[split[0].p_obs], &mut [0.0], 0, 0.01, 0.0, 1);
+        assert_relative_eq!(split[1].p_obs, post[0], max_relative = 1e-12);
+        assert_relative_eq!(split[0].p_obs, unsplit[0].p_obs, max_relative = 1e-12);
         assert_relative_eq!(split[1].p_obs, unsplit[1].p_obs, max_relative = 1e-12);
         assert_relative_eq!(split[2].p_obs, unsplit[2].p_obs, max_relative = 1e-12);
     }
@@ -2716,7 +2822,7 @@ pub mod tests {
     /// held for a plain dose-then-observation tie (`unsplit`) before #2510. It also holds for
     /// an `obs / SS dose / obs` tie the reader now splits into `[t⁻, t]` (`split`). A bolus does
     /// not touch `p_mat`, which is why the non-SS pair keeps its single update
-    /// (`ekf_reader_split_tie_across_a_dose_is_one_update`).
+    /// (`ekf_reader_split_tie_across_a_dose_is_assimilated_in_turn`).
     ///
     /// The control is the same SS dose as the subject's **first** event. The SS record resets
     /// the system, so the history before it cannot reach a later read. With no segment ending
@@ -2728,9 +2834,8 @@ pub mod tests {
     ///   which matches it within `EVENT_MATCH_TOL`, so the dose is applied at a break that is
     ///   not its own time. A reset flag keyed on `dose.time == t_start` fails this history only.
     ///
-    /// Each also has a duplicate post-dose record (`[t⁻, t, t, t + 4]`). Both copies are one
-    /// instant and must share the steady state's single update, so a clear that stopped at
-    /// the first matching record leaves the second stale.
+    /// Each also has a duplicate post-dose record (`[t⁻, t, t, t + 4]`). The first copy reads
+    /// the steady state, the second the state the first's update leaves (#1285).
     ///
     /// Measured before the fix: post-dose `p_obs` 0.3366 against the steady state's 1.0000.
     /// Mutation: dropping the re-assimilation fails the first case.
@@ -2819,8 +2924,9 @@ pub mod tests {
                             c.p_obs
                         );
                     }
-                    // The two copies share one update, bit for bit.
-                    assert_eq!(dup[1].p_obs.to_bits(), dup[2].p_obs.to_bits(), "{case}");
+                    // The second copy conditions on the first: its prior is the first's posterior.
+                    let (post, _) = kalman_update(&[dup[1].p_obs], &mut [0.0], 0, 0.01, 0.0, 1);
+                    assert_relative_eq!(dup[2].p_obs, post[0], max_relative = 1e-12);
                     // Non-vacuity: the pre-dose record's covariance is not the steady state's,
                     // so a post-dose record keeping it would fail above.
                     assert!(
@@ -3121,6 +3227,7 @@ pub mod tests {
             &fx.doses,
             &fx.obs,
             &r,
+            &|_, f| Some(f),
             opts,
         );
         let fd = solve_ekf_g::<f64, _>(
@@ -3135,6 +3242,7 @@ pub mod tests {
             &fx.doses,
             &fx.obs,
             &r,
+            &|_, f| Some(f),
             opts,
         );
         let mut worst: f64 = 0.0;
@@ -3191,6 +3299,7 @@ pub mod tests {
                 &fx.doses,
                 &fx.obs,
                 &r,
+                &|_, f| Some(f),
                 opts.clone(),
             )
         };
@@ -3207,6 +3316,7 @@ pub mod tests {
                 &fx.doses,
                 &fx.obs,
                 &r,
+                &|_, f| Some(f),
                 opts.clone(),
             )
         };
@@ -3225,6 +3335,7 @@ pub mod tests {
                 &fx.doses,
                 &fx.obs,
                 &r,
+                &|_, f| Some(f),
                 opts.clone(),
             )
         };
@@ -3281,6 +3392,7 @@ pub mod tests {
                 &fx.doses,
                 &fx.obs,
                 &r,
+                &|_, f| Some(f),
                 opts,
             )
             .iter()
@@ -3311,6 +3423,7 @@ pub mod tests {
             &fx.doses,
             &fx.obs,
             &r,
+            &|_, f| Some(f),
             opts,
         );
         let regs: Vec<u32> = pts.iter().flat_map(|p| [p.ipred.reg(), p.p_obs.reg()]).collect();
@@ -3429,6 +3542,7 @@ pub mod tests {
                     &resolve(d),
                     &obs,
                     &r,
+                    &|_, f| Some(f),
                     opts,
                 )
                 .iter()
@@ -3454,6 +3568,7 @@ pub mod tests {
                 &resolve(d0),
                 &obs,
                 &rt,
+                &|_, f| Some(f),
                 opts,
             );
             let regs: Vec<u32> = pts.iter().flat_map(|p| [p.ipred.reg(), p.p_obs.reg()]).collect();

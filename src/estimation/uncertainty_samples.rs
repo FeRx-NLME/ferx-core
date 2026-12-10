@@ -958,8 +958,12 @@ mod tests {
             sir_ess: None,
             sir_resamples_packed: None,
             sir_resamples_columns: None,
+            sir_diagnostics: None,
             importance_sampling: None,
             saem_objective: None,
+            ofv_is_importance_sampling: false,
+            typical_values: Vec::new(),
+            eta_effect_quantile_ci: Vec::new(),
             impmap_trace: None,
             bayes: None,
             vi: None,
@@ -1009,6 +1013,7 @@ mod tests {
             environment: crate::environment::EnvironmentInfo::default(),
             eta_param_info: vec![],
             kappa_param_types: Vec::new(),
+            kappa_distributions: Vec::new(),
             data_bindings: Default::default(),
             theta_transform: vec![],
             theta_lower: Vec::new(),
@@ -2188,4 +2193,56 @@ mod tests {
         }
         assert!(worst < 1e-6, "worst |Δ ln|det|| = {worst:e}");
     }
+}
+
+/// The 95% interval of each reported percentile of every distribution ETA's effect
+/// ([`FitResult::eta_effect_quantile_ci`], #2669): `n_draws` asymptotic draws of the
+/// parameters from the covariance step's matrix, and `eta_effect_quantiles` at each.
+/// Empty when the fit has no covariance matrix or no distribution ETA, or the draws fail.
+pub(crate) fn eta_effect_quantile_cis(
+    result: &FitResult, model: &crate::types::CompiledModel, n_draws: usize,
+) -> Vec<Option<[[f64; 2]; 3]>> {
+    use crate::io::output::{eta_distribution, eta_effect_quantiles_at, eta_name};
+    use rand::SeedableRng;
+    let n_eta = result.omega.nrows();
+    let has_dist = (0..n_eta).any(|i| eta_distribution(result, eta_name(result, i)).is_some());
+    if !has_dist || result.covariance_matrix.is_none() {
+        return Vec::new();
+    }
+    let Ok(template) = fitted_params_from_result(result, model) else {
+        return Vec::new();
+    };
+    // Fixed seed: the interval is a property of the fit, reproduced on every write.
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x2669);
+    let Ok(draws) =
+        draw_parameter_samples(result, &template, n_draws, UncertaintyMethod::Asymptotic, &mut rng)
+    else {
+        return Vec::new();
+    };
+    (0..n_eta)
+        .map(|i| {
+            eta_distribution(result, eta_name(result, i))?;
+            let mut per_q: [Vec<f64>; 3] = Default::default();
+            for p in &draws {
+                if let Some(q) =
+                    eta_effect_quantiles_at(result, i, &p.theta, p.omega.matrix[(i, i)])
+                {
+                    for (k, v) in q.into_iter().enumerate() {
+                        per_q[k].push(v);
+                    }
+                }
+            }
+            // Fewer than nine in ten draws with percentiles: no interval.
+            if per_q[0].len() * 10 < draws.len() * 9 {
+                return None;
+            }
+            let mut ci = [[0.0; 2]; 3];
+            for (k, v) in per_q.iter_mut().enumerate() {
+                v.sort_by(f64::total_cmp);
+                let at = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+                ci[k] = [at(0.025), at(0.975)];
+            }
+            Some(ci)
+        })
+        .collect()
 }

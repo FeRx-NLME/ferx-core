@@ -115,158 +115,22 @@ fn a_parameter_reaches_a_condition_through_a_state() {
     }
 }
 
-/// These desugar to conditionals over `LAGT`, but the value is continuous at the switch.
+/// A select continuous at its switch is reported like any other: the second-order sensitivities
+/// jump there (#2713). `min`, `max` and `clamp` desugar to conditionals.
 #[test]
-fn continuous_selects_are_exempt() {
-    for body in [
-        "d/dt(a) = -KE * max(tau - LAGT, 0.0)\nd/dt(tau) = 1.0",
-        "d/dt(a) = -KE * min(tau, LAGT)\nd/dt(tau) = 1.0",
-        "d/dt(a) = -KE * clamp(tau - LAGT, 0.0, 9.0)\nd/dt(tau) = 1.0",
-        // The upper bound only: its arm is a `min`, and the lower test `tau <= 0` reads no
-        // parameter. Even if `LAGT < 0` jumped there, that switch stays at `tau = 0`.
-        "d/dt(a) = -KE * clamp(tau, 0.0, LAGT)\nd/dt(tau) = 1.0",
-        // The same shape written by hand is the same function.
-        "d/dt(a) = -KE * (if (tau >= LAGT) tau else LAGT)\nd/dt(tau) = 1.0",
-    ] {
-        assert_eq!(reads(body), Vec::new(), "{body}");
-    }
-}
-
-/// One arm from each continuous shape is not enough: these jump at the switch.
-#[test]
-fn a_near_miss_of_a_continuous_select_is_not_exempt() {
-    for body in [
-        "d/dt(a) = -KE * (if (tau >= LAGT) tau else 0.0)\nd/dt(tau) = 1.0",
-        "d/dt(a) = -KE * (if (tau <= LAGT) LAGT else if (tau >= 9.0) 9.0 else 0.0)\n\
-         d/dt(tau) = 1.0",
-        // A parameter bound can invert the interval: `LAGT > 0.5` jumps from `LAGT` to 0.5.
-        "d/dt(a) = -KE * clamp(tau, LAGT, 0.5)\nd/dt(tau) = 1.0",
-        // `clamp`'s layout with an inner comparison pointing the other way: at the outer
-        // switch the arms are 0 and 9.
-        "X = tau - LAGT\nd/dt(a) = -KE * (if (X <= 0.0) 0.0 else if (X <= 9.0) 9.0 else X)\n\
-         d/dt(tau) = 1.0",
-        // And with the outer one reversed: above 0 it holds 0, below it `X`.
-        "X = tau - LAGT\nd/dt(a) = -KE * (if (X >= 0.0) 0.0 else if (X >= 9.0) 9.0 else X)\n\
-         d/dt(tau) = 1.0",
-        // Literal bounds out of order, which only `clamp` itself refuses at parse time.
-        "X = tau - LAGT\nd/dt(a) = -KE * (if (X <= 9.0) 9.0 else if (X >= 0.0) 0.0 else X)\n\
-         d/dt(tau) = 1.0",
+fn continuous_selects_are_reported() {
+    for (body, n) in [
+        ("d/dt(a) = -KE * max(tau - LAGT, 0.0)\nd/dt(tau) = 1.0", 1),
+        ("d/dt(a) = -KE * min(tau, LAGT)\nd/dt(tau) = 1.0", 1),
+        ("d/dt(a) = -KE * clamp(tau - LAGT, 0.0, 9.0)\nd/dt(tau) = 1.0", 2),
+        // Only the upper bound: the lower test `tau <= 0` reads no parameter.
+        ("d/dt(a) = -KE * clamp(tau, 0.0, LAGT)\nd/dt(tau) = 1.0", 1),
+        ("d/dt(a) = -KE * (if (tau >= LAGT) tau else LAGT)\nd/dt(tau) = 1.0", 1),
+        ("d/dt(a) = -KE * (if (tau < LAGT) (LAGT / tau)^0.16 else 1.0)\nd/dt(tau) = 1.0", 1),
+        ("d/dt(a) = -KE * (if (TIME > LAGT) TIME - LAGT else 0.0)\nd/dt(tau) = 1.0", 1),
     ] {
         assert_eq!(reads(body), lagt(true), "{body}");
-    }
-}
-
-/// An `if` whose arms meet at the switch has no sensitivity jump, whatever the arms are.
-#[test]
-fn arms_that_meet_at_the_switch_are_exempt() {
-    for body in [
-        // Friberg feedback, as NONMEM writes it: the arms are `(C/x)^g` and 1 at `x = C`.
-        "d/dt(a) = -KE * (if (tau < LAGT) (LAGT / tau)^0.16 else 1.0)\nd/dt(tau) = 1.0",
-        // A hinge, with the condition on either side.
-        "d/dt(a) = -KE * (if (tau > LAGT) tau - LAGT else 0.0)\nd/dt(tau) = 1.0",
-        "d/dt(a) = -KE * (if (LAGT >= tau) 0.0 else 2.0 * (tau - LAGT))\nd/dt(tau) = 1.0",
-        // The clock is a coordinate of the surface too.
-        "d/dt(a) = -KE * (if (TIME > LAGT) TIME - LAGT else 0.0)\nd/dt(tau) = 1.0",
-        // Arms that read a third name still have to meet for every value of it.
-        "d/dt(a) = -(if (tau > LAGT) KE * (tau - LAGT) else 0.0)\nd/dt(tau) = 1.0",
-        // `<=` is a side like any other.
-        "d/dt(a) = -(if (tau <= LAGT) 0.0 else tau - LAGT)\nd/dt(tau) = 1.0",
-        // Scaled sides, with the arms swapped.
-        "d/dt(a) = -(if (tau * 2.0 > LAGT) tau * 2.0 - LAGT else 0.0)\nd/dt(tau) = 1.0",
-        "d/dt(a) = -(if (2.0 * tau - 1.0 > LAGT / 2.0) 2.0 * tau - 1.0 - LAGT / 2.0 else 0.0)\n\
-         d/dt(tau) = 1.0",
-        "d/dt(a) = -KE * (if (tau >= LAGT) 1.0 else (LAGT / tau)^0.16)\nd/dt(tau) = 1.0",
-        // The functions that have no jump of their own to hide.
-        "d/dt(a) = -(if (tau > LAGT) log(1.0 + tau * tau) - log(1.0 + LAGT * LAGT) else 0.0)\n\
-         d/dt(tau) = 1.0",
-        "d/dt(a) = -(if (tau > LAGT) ln(1.0 + tau * tau) - ln(1.0 + LAGT * LAGT) else 0.0)\n\
-         d/dt(tau) = 1.0",
-        "d/dt(a) = -(if (tau > LAGT) sqrt(1.0 + tau * tau) - sqrt(1.0 + LAGT * LAGT) else 0.0)\n\
-         d/dt(tau) = 1.0",
-        // One function spelled two ways: the arms differ by rounding, at every point.
-        "d/dt(a) = -(if (tau > LAGT) tau * 3.0 * 0.1 else tau * 0.1 + tau * 0.1 + tau * 0.1)\n\
-         d/dt(tau) = 1.0",
-        // Large arms sharing an offset, meeting to within its rounding and no closer.
-        "d/dt(a) = (if (tau > LAGT) 1e12 + tau - LAGT else 1e12) - 1e12\nd/dt(tau) = 1.0",
-    ] {
-        assert_eq!(reads(body), Vec::new(), "{body}");
-    }
-}
-
-/// Each of these is one edit from a shape above, and each jumps at its switch.
-#[test]
-fn arms_that_miss_at_the_switch_are_not_exempt() {
-    for body in [
-        // Arms 1 and 2 apart everywhere on the surface.
-        "d/dt(a) = -KE * (if (tau < LAGT) (LAGT / tau)^0.16 else 2.0)\nd/dt(tau) = 1.0",
-        // A small jump is still a jump.
-        "d/dt(a) = -KE * (if (tau > LAGT) tau - LAGT + 1e-10 else 0.0)\nd/dt(tau) = 1.0",
-        // So is one between small arms, and one the arms' size would otherwise hide.
-        "d/dt(a) = -KE * (if (tau > LAGT) 1e-9 else 0.0)\nd/dt(tau) = 1.0",
-        "d/dt(a) = (if (tau > LAGT) 1000000000001.0 else 1000000000000.0) - 1e12\n\
-         d/dt(tau) = 1.0",
-        // An arm can be steep enough to drown the jump in the crossing's rounding.
-        "d/dt(a) = -KE * (if (tau > LAGT) 1.0 + 1e300 * (tau - LAGT) else 0.0)\nd/dt(tau) = 1.0",
-        // Arms whose sizes overflow when added, and one arm that is not finite at all.
-        "d/dt(a) = 1e-308 * (if (tau > LAGT) 1e308 else 9e307)\nd/dt(tau) = 1.0",
-        "d/dt(a) = -KE * (if (tau > LAGT) exp(1000.0) else 1.0)\nd/dt(tau) = 1.0",
-        // `==` and `!=` read one arm on the switch and the other everywhere around it.
-        "d/dt(a) = -(if (tau == LAGT) 2.0 * tau else tau + LAGT)\nd/dt(tau) = 1.0",
-        "d/dt(a) = -(if (tau != LAGT) 2.0 * tau else tau + LAGT)\nd/dt(tau) = 1.0",
-        // And one beside a steep arm, however it compares with the arm's own growth.
-        "d/dt(a) = -KE * (if (tau > LAGT) 1e-9 + 1e3 * (tau - LAGT) else 0.0)\nd/dt(tau) = 1.0",
-        "d/dt(a) = -KE * (if (tau > LAGT) 1e-5 + 1e10 * (tau - LAGT) else 0.0)\nd/dt(tau) = 1.0",
-        "d/dt(a) = -KE * (if (tau > LAGT) 1.0 + 1e7 * (tau - LAGT) else 0.0)\nd/dt(tau) = 1.0",
-        // The arms meet at one value of `KE`, not across the surface.
-        "d/dt(a) = -(if (tau > LAGT) KE else 1.0)\nd/dt(tau) = 1.0",
-        // `|x|` and `x` agree on half the surface: positive draws alone would pass this.
-        "d/dt(a) = -KE * (if (tau > LAGT) sqrt(tau * tau) else LAGT)\nd/dt(tau) = 1.0",
-        // The arms meet wherever `tau`, `KE` and `a` have an even count of negatives, which
-        // is most of the surface: one crossing can pass, and only several reject it.
-        "d/dt(a) = -(if (tau > LAGT) sqrt(tau * tau) * sqrt(KE * KE) * sqrt(a * a) \
-         else LAGT * KE * a)\n\
-         d/dt(tau) = 1.0",
-        "d/dt(a) = -(if (LAGT < tau) sqrt(KE * KE) * sqrt(a * a) * sqrt(LAGT * LAGT) \
-         else KE * a * tau)\n\
-         d/dt(tau) = 1.0",
-        // A step inside an arm can hide its jump above the sampled range.
-        "d/dt(a) = -KE * (if (tau > LAGT) floor(sqrt(LAGT * LAGT) / 1e9) else 0.0)\nd/dt(tau) = 1.0",
-        "d/dt(a) = -KE * (if (tau > LAGT) ceil(sqrt(LAGT * LAGT) / 1e9 - 1.0) else 0.0)\n\
-         d/dt(tau) = 1.0",
-        "d/dt(a) = -KE * (if (tau > LAGT) round(sqrt(LAGT * LAGT) / 1e9) else 0.0)\n\
-         d/dt(tau) = 1.0",
-        // So can a kink.
-        "d/dt(a) = -(if (tau > LAGT) abs(LAGT - 1e9) + LAGT else 1e9)\nd/dt(tau) = 1.0",
-        // So can a saturation: `tanh` rounds to -1 throughout the sampled range.
-        "d/dt(a) = -(if (tau > LAGT) tanh(a - 1200.0) else -1.0)\nd/dt(tau) = 1.0",
-        // As can `exp`, whose term rounds away against the 1 until `a` passes 1200.
-        "d/dt(a) = -(if (tau > LAGT) 1.0 + exp(0.4 * (a - 1200.0)) else 1.0)\nd/dt(tau) = 1.0",
-        // And a shape transform: Box-Cox at λ = 1 is `expm1`, so this term rounds away
-        // against the 1 until `a` is far past the sampled range (#1716).
-        "d/dt(a) = -(if (tau > LAGT) 1.0 + 1e-300 * (1.0 + boxcox(0.4 * (a - 1200.0), 1.0)) \
-         else 1.0)\n\
-         d/dt(tau) = 1.0",
-        // A nested conditional can too.
-        "d/dt(a) = -KE * (if (tau > LAGT) (if (LAGT > 1e9) 1.0 else 0.0) else 0.0)\n\
-         d/dt(tau) = 1.0",
-        // The arms meet at `tau = LAGT`, the only part of this surface in the sampled range,
-        // and miss at `tau = LAGT + 3000`.
-        "d/dt(a) = -(if (0.0 < (tau - LAGT) * (tau - LAGT - 3000.0)) tau - LAGT else 0.0)\n\
-         d/dt(tau) = 1.0",
-        // A variable denominator flips the condition at its pole too, with the arms apart.
-        "d/dt(a) = -(if (LAGT / tau > 1.0) LAGT - tau else 0.0)\nd/dt(tau) = -LAGT",
-        // A pole above the sampled range never shows in the arms, but can in a trajectory.
-        "d/dt(a) = -(if (tau / (LAGT - 1200.0) > 0.01) tau - 0.01 * (LAGT - 1200.0) else 0.0)\n\
-         d/dt(tau) = 1.0",
-        // A ratio against a name, and a product of names, are not one hyperplane either.
-        "d/dt(a) = -(if (tau / LAGT > KE) tau / LAGT - KE else 0.0)\nd/dt(tau) = 1.0",
-        "d/dt(a) = -(if (tau > LAGT / KE) tau - LAGT / KE else 0.0)\nd/dt(tau) = 1.0",
-        "d/dt(a) = -(if (tau * KE > LAGT) tau * KE - LAGT else 0.0)\nd/dt(tau) = 1.0",
-        // A compound condition has no single surface to bisect onto.
-        "d/dt(a) = -KE * (if (tau > LAGT && a > 0.0) tau - LAGT else 0.0)\nd/dt(tau) = 1.0",
-    ] {
-        let got = reads(body);
-        assert!(got.iter().any(|c| c.moves), "{body}\ngot {got:?}");
+        assert_eq!(switch_leaves(&analyse(body)).len(), n, "{body}");
     }
 }
 
@@ -346,17 +210,16 @@ fn a_switch_moved_by_an_estimated_parameter_is_located() {
     assert_located(&model("", "LAGT = WT / 10", SWITCH), "covariates alone");
 }
 
-/// An `if` whose arms meet at its switch has no jump, so nothing is located.
+/// A switch whose arms meet is located as one whose arms jump (#2713).
 #[test]
-fn a_moving_switch_with_meeting_arms_stays_analytic() {
-    assert_analytic(
-        &model(TLAG, "LAGT = TLAG", "if (tau > LAGT) KE * (LAGT - tau) else 0.0"),
-        "a hinge at a moved switch",
-    );
-    assert_analytic(
-        &model(TLAG, "LAGT = TLAG", "-KE * a * (if (tau < LAGT) (LAGT / tau)^0.16 else 1.0)"),
-        "a feedback ratio at a moved switch",
-    );
+fn a_moving_switch_with_meeting_arms_is_located() {
+    for (rhs, why) in [
+        ("if (tau > LAGT) KE * (LAGT - tau) else 0.0", "a hinge"),
+        ("-KE * a * (if (tau < LAGT) (LAGT / tau)^0.16 else 1.0)", "a feedback ratio"),
+        ("-KE * a * max(tau - LAGT, 0.0)", "`max`"),
+    ] {
+        assert_located(&model(TLAG, "LAGT = TLAG", rhs), why);
+    }
 }
 
 /// Arms that meet at the switch and hold a binding quadratic's root (#2846): `[odes]` rewrites
@@ -451,10 +314,6 @@ fn a_switch_nothing_can_move_is_not_located() {
         &model(TLAG, "SW = TLAG * TIME", "if (SW > 0.5) -KE * a else 0.0"),
         "a parameter reading TIME",
     );
-    assert_analytic(
-        &model(TLAG, "LAGT = TLAG", "-KE * a * max(tau - LAGT, 0.0)"),
-        "a continuous select",
-    );
 }
 
 /// Each moving comparison is one switch, however often it is written, and only the moving
@@ -501,4 +360,45 @@ fn a_switch_free_model_takes_no_new_path() {
     let (noted, direct, _) = eval_notes(&moving);
     assert_eq!(noted, 1, "a switch model notes its switch");
     assert!(!direct, "a switch model runs its closure, which notes it");
+}
+
+/// At an exact-zero crossing endpoint, the driver and the unforced RHS must start
+/// on the same side. The forced call exposes the arm the driver assigns to zero.
+#[test]
+fn zero_guard_uses_the_nonpositive_arm_for_every_comparison() {
+    use crate::ode::solver::{crossed, switch_side, SWITCH_FORCE};
+
+    for (op, equality) in [("<", 2.0), ("<=", 1.0), (">", 2.0), (">=", 1.0)] {
+        let rhs = format!("if (tau {op} LAGT) 1.0 else 2.0");
+        let m = model(TLAG, "LAGT = TLAG", &rhs);
+        assert_eq!(switches(&m), 1, "{op}");
+        let ode = m.ode_spec.as_ref().unwrap();
+        let params = vec![0.3; crate::types::MAX_PK_PARAMS + 2];
+        let eval = |tau, bias| {
+            let mut du = [0.0; 3];
+            (ode.rhs)(&[1.0, tau, bias], &params, 0.0, &mut du);
+            (du[0], du[2])
+        };
+        let (arm, guard) = eval(0.3, 0.0);
+        assert_eq!(guard, 0.0, "{op}");
+        assert_eq!(arm, equality, "{op}");
+        // Supply the exact landing directly so an adaptive step landing one ULP
+        // away cannot hide a disagreement between the driver and the RHS.
+        for tau in [0.2, 0.4] {
+            let (incoming_arm, incoming_guard) = eval(tau, 0.0);
+            assert_ne!(incoming_guard, 0.0, "{op}, tau = {tau}");
+            assert_eq!(
+                crossed(&[incoming_guard], &[guard], None),
+                (incoming_arm != arm).then_some(0),
+                "{op}, incoming tau = {tau}"
+            );
+        }
+        for tau in [0.2, 0.3, 0.4] {
+            let (arm, guard) = eval(tau, 0.0);
+            let bias = if switch_side(guard) { SWITCH_FORCE } else { -SWITCH_FORCE };
+            let (forced, _) = eval(tau, bias);
+            assert_eq!(arm, forced, "{op}, tau = {tau}, guard = {guard}");
+        }
+        assert_ne!(eval(0.3, SWITCH_FORCE).0, equality, "{op}");
+    }
 }

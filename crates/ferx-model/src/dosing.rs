@@ -1544,7 +1544,7 @@ pub fn ss_reset_live(doses: &[DoseEvent], cutoff: Option<usize>, k: usize) -> bo
 /// the reset. So the test is on the record, never on `record + lag`. A dose recorded at the
 /// reset itself is live: an EVID=4 row's own dose, or a dose row following a co-timed
 /// EVID=3 row. (A dose row *preceding* a co-timed reset row reaches the engines with
-/// `record < reset`: the reader shifts such a reset past it, `RESET_SEGMENT_GAP`.)
+/// `record < reset`: the reader runs such a reset `RESET_TIE_GAP` after it, #3470.)
 #[inline]
 pub fn evid_reset_live(record: f64, reset_floor: f64) -> bool {
     record >= reset_floor
