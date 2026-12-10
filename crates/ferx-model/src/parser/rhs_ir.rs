@@ -1294,6 +1294,11 @@ pub(super) fn dedup_calls(f: &Func, prefix: usize) -> (Func, usize) {
 /// The log runs on `1` where it does not, so the arm a select discards stays finite: a zero
 /// adjoint through `ln 0` is `0·(−∞) = NaN`, which declined the second-order pass at any exponent
 /// (#3173).
+///
+/// That pass is the reverse *of* [`tangent`], so only `tangent`'s arm needs it. [`reverse`]'s
+/// arm uses it to mirror `tangent`: the forward over a reverse (`tangent_reverse_rows`) takes
+/// the selected arm's tangent, and its bits are the same with the raw `ln` (probed at x = 0,
+/// y = 0.5 and 1.6, #3170 review r2).
 fn pow_ln_base(b: &mut Func, x: V) -> (V, V) {
     let (z, one) = (b.k(0.0), b.k(1.0));
     let pos = b.push(Inst::Cmp(Cc::Gt, x, z));
@@ -1491,10 +1496,6 @@ pub(super) fn reverse(fwd: &Func) -> Func {
                 let yp = b.powf_base_slope(fw(x), fw(y));
                 let dx = b.push(Inst::Mul(g, yp));
                 acc(&mut b, &mut adj, live, x, dx, false);
-                // `pow_ln_base` here only mirrors `tangent`: no pass needs it (#3170 review r2).
-                // The second-order pass that broke is the reverse *of* `tangent`; the forward
-                // over this reverse (`tangent_reverse_rows`) takes the selected arm's tangent,
-                // and its bits are the same with the raw `ln` (probed at x = 0, y = 0.5 and 1.6).
                 let (lx, pos) = pow_ln_base(&mut b, fw(x));
                 let rl = b.push(Inst::Mul(map[i], lx));
                 let dy = b.push(Inst::Mul(g, rl));
