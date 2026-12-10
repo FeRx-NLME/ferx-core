@@ -677,7 +677,7 @@ mod adaptive_baseline_pk_tests;
 // ── Tests: #748 independent adaptive-snapshot correctness check ──────────────
 //
 // The frozen-replay verifier reuses the precomputed snapshots (`eta_occ`,
-// `decision_pk`, `event_pk`) the driver was handed, so it validates their
+// the decision readout, `event_pk`) the driver was handed, so it validates their
 // *consumption*, not their *correctness* — a build-loop that feeds a leaf the
 // wrong covariate / occasion / κ passes it bit-exact. These tests pin the teeth of
 // `verify_adaptive_snapshots`, the independent re-derivation that closes that gap:

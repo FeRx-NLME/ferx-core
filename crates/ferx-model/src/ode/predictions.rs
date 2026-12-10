@@ -5369,8 +5369,10 @@ pub fn reject_unsupported_dose_compartment(
 ///
 ///   * `Self::at` — the **first** record at an instant: the one that terminates, and so
 ///     governs, the segment arriving there (#1073).
-///   * `Self::in_force` — the **last** record at or before an instant: the one a
-///     decision there reads (covariates, readout PK, an injected dose's `F`).
+///   * `Self::in_force` — the **last** record at or before an instant: the one whose
+///     covariates a decision there reads (`ctx.covariates`, and the covariates of the
+///     readout PK and an injected dose's `F`, which are evaluated at the decision's own
+///     `TIME`, #3482).
 ///
 /// A controller-injected dose is not a data record and is never indexed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -5523,11 +5525,12 @@ impl AdaptiveRecordIndex {
 
     /// The record **in force** at `t` (#1148): the latest record at or before `t`, within
     /// [`EVENT_MATCH_TOL`], the last in `kind_order` at that instant. `None` when no record
-    /// precedes `t` — the caller then reads the subject's baseline covariates and t=0
-    /// snapshot (never the first record *ahead*, which is the state seed's rule).
+    /// precedes `t` — the caller then reads the subject's baseline covariates (never the
+    /// first record *ahead*, which is the state seed's rule).
     ///
-    /// This is the one resolution behind everything a decision reads: `ctx.covariates`,
-    /// the readout PK, and an injected dose's `F`. Resets are records here (#1133): a
+    /// This is the one resolution behind the covariates a decision reads: `ctx.covariates`,
+    /// and those of the readout PK and an injected dose's `F` (#3482: at the decision's own
+    /// `TIME`, not the record's). Resets are records here (#1133): a
     /// decision after a reset reads the reset row, as `$PK` ran on it.
     ///
     /// **An `ADDL`-implied dose is not a record here** (#2528). NONMEM runs no `$PK` at
@@ -5617,14 +5620,15 @@ pub fn governing_record_at(t_end: f64, records: &AdaptiveRecordIndex) -> Option<
 /// decision's occasion is `g` itself. Every scheduled decision is a record, the ones after
 /// a `Stop` too, since an occasion starts at each one whether the controller acts or not.
 ///
-/// It also carries `readout`, the IOV `decision_pk[g]` (#701): the PK decision `g`
-/// *reads*, at the row in force and under κ_g. Under `decision_covariates = locf` the two
-/// are the same `pk_param_fn` call; they part under `nocb`.
+/// It also carries `readout`: the PK decision `g` *reads* (the pre-dose readout, its
+/// monitored signals and an injected dose's `F`), at the row in force (#1148), the `TIME`
+/// written at the decision (#3482) and, under IOV, κ_g (#701). Under `decision_covariates =
+/// locf` the two are the same `pk_param_fn` call; they part under `nocb`.
 pub struct DecisionRecords<'a> {
     pub times: &'a [f64],
     pub pk: Vec<PkParams>,
     pub cov: Vec<&'a HashMap<String, f64>>,
-    pub readout: Option<Vec<PkParams>>,
+    pub readout: Vec<PkParams>,
 }
 
 /// What governs the segment ending at `t_end` ([`governing_at`]).
@@ -5890,10 +5894,11 @@ pub fn earliest_record_pk(
 /// for a decision before the first record (#700, #1148). The constant-covariate path never
 /// calls this.
 ///
-/// The driver resolves its readout PK and an injected dose's `F` from the **same**
-/// `in_force` record, so the covariates a controller reads and the parameters behind its
-/// signals cannot come from different rows. The driver's `ctx.covariates` and
-/// `run_adaptive_population`'s IOV `decision_pk[g]` both call this, which is why it is
+/// The readout PK and an injected dose's `F` are built on the **same** row
+/// (`DecisionRecords::readout`, at the decision's `TIME`, #3482), so the covariates a
+/// controller reads and the parameters behind its signals cannot come from different rows.
+/// The driver's `ctx.covariates` and `run_adaptive_population`'s readout both call this,
+/// which is why it is
 /// `pub(crate)`. `verify_adaptive_snapshots` calls it only to get what the driver read, and
 /// bit-checks that against a derivation sharing no code with [`AdaptiveRecordIndex`]
 /// (#1599), so a wrong rule here fails that check rather than passing on every side.
@@ -6051,26 +6056,21 @@ pub fn ode_predictions_adaptive_impl(
     // threads through every segment). `event_pk.dose[k]` carries each pre-scheduled base
     // dose's per-dose PK — the covariate at its administration time — used to resolve that
     // base dose's bioavailability F on the TV path (#930); empty on the dose-free path.
-    // Controller-injected doses take their PK from the carried-forward (LOCF) snapshot at
-    // injection time.
+    // Controller-injected doses take their PK from the decision's readout (below).
     event_pk: Option<&crate::pk::EventPkParams>,
-    // Per-decision occasion PK + per-window eta for the IOV path (#701). `Some` ⇒
-    // draw-time κ varies by decision window: `decision_pk[g]` is the PK at decision g
-    // under occasion g's κ (drives the pre-dose readout, the injected dose's F, and
-    // the LOCF carry past the subject's last record), and `eta_occ[g]` is the full
-    // `[η_bsv | κ_g]` threaded into `read_observable` / `integrate_segment` for every
-    // segment a record of occasion g ends — and a decision is a record (#2895), so the
-    // piece ending at decision g+1 runs under κ_{g+1}. `None` on both ⇒ no IOV,
-    // byte-identical to the pre-#701 path
-    // (the fixed `eta` is used throughout). IOV implies `event_pk = Some` (κ makes PK
-    // per-occasion, so obs / pk-only records carry their occasion snapshot).
-    //
-    // Since #2895 this also carries every decision as a record ([`DecisionRecords`]):
-    // `decision_pk` is its `readout`, and a segment that ends at a decision with no data
-    // record first runs under the decision's own snapshot. `Some` on every per-event-PK
-    // path in production; `None` ⇒ the pre-#2895 rule (the constant path, and driver unit
-    // tests that build no decision records).
+    // Every decision as a record ([`DecisionRecords`], #2895): a segment that ends at a
+    // decision with no data record first runs under the decision's own snapshot, and
+    // `readout[g]` (`decision_pk` below) is the PK decision g reads — the pre-dose
+    // readout, the injected dose's F, and the LOCF carry past the subject's last record —
+    // at the decision's own `TIME` on every path (#3482). `Some` exactly when `event_pk`
+    // is; `None` on the constant path.
     decision_records: Option<&DecisionRecords>,
+    // Per-window eta for the IOV path (#701): `eta_occ[g]` is the full `[η_bsv | κ_g]`
+    // threaded into `read_observable` / `integrate_segment` for every segment a record of
+    // occasion g ends — and a decision is a record (#2895), so the piece ending at
+    // decision g+1 runs under κ_{g+1}. `None` ⇒ no IOV (the fixed `eta` is used
+    // throughout). IOV implies `event_pk = Some` (κ makes PK per-occasion, so obs /
+    // pk-only records carry their occasion snapshot).
     eta_occ: Option<&[Vec<f64>]>,
     theta: &[f64],
     eta: &[f64],
@@ -6092,9 +6092,15 @@ pub fn ode_predictions_adaptive_impl(
     let n = ode.n_states;
     let tv = event_pk.is_some();
     let iov = eta_occ.is_some();
-    // What each decision reads under IOV (#701); the records themselves govern segments
-    // through `decisions` (#2895).
-    let decision_pk = decision_records.and_then(|d| d.readout.as_deref());
+    // What each decision reads (#3482); the records themselves govern segments through
+    // `decisions` (#2895).
+    assert_eq!(
+        tv,
+        decision_records.is_some(),
+        "the per-event path carries one decision record per decision, the constant path none \
+         (#3482)"
+    );
+    let decision_pk = decision_records.map(|d| d.readout.as_slice());
 
     // --- Preconditions -----------------------------------------------------
     // The checks a function of the inputs alone answers — `max_decisions`, a monitor's
@@ -6249,14 +6255,6 @@ pub fn ode_predictions_adaptive_impl(
     } else {
         AdaptiveRecordOcc::default()
     };
-    // The t=0 baseline snapshot, read by a decision that precedes every record (#1148).
-    let baseline_pk: PkParams = {
-        let mut base = PkParams::default();
-        let m = pk_params_flat.len().min(crate::types::MAX_PK_PARAMS);
-        base.values[..m].copy_from_slice(&pk_params_flat[..m]);
-        base
-    };
-
     // Decision time -> 0-based index, for the in-loop hook.
     let mut decision_index_of: HashMap<u64, usize> = HashMap::new();
     for (i, &t) in decision_times.iter().enumerate() {
@@ -6520,13 +6518,12 @@ pub fn ode_predictions_adaptive_impl(
         let u_before = (!boundary_obs.is_empty()).then(|| u.clone());
         let mut first_event = f64::INFINITY;
 
-        // #701 (IOV): a decision break opens its occasion window `g`. Set the LOCF PK
-        // + occasion to occasion g's snapshot so the pre-dose readout, the injected
-        // dose's F, and any following segment PAST THE LAST RECORD all use occasion g's
-        // parameters — not the previous occasion carried in `last_pk`/`last_occ`. A
-        // segment that a data record or a later decision ends takes that record's instead
-        // (#1073, #2895), so in production this carry reaches only the walk past the last
-        // decision.
+        // A decision break sets the LOCF PK (and, under IOV, the occasion, #701) to what
+        // decision g reads, so the pre-dose readout, the injected dose's F, and any
+        // following segment PAST THE LAST RECORD all use it — not the snapshot carried in
+        // `last_pk`/`last_occ`. A segment that a data record or a later decision ends takes
+        // that record's instead (#1073, #2895), so in production this carry reaches only the
+        // walk past the last decision.
         // Unconditional (every decision break, including holds and post-`Stop`, so
         // every event reads its window's κ). The readout below then reads this snapshot.
         if let (Some(dp), Some(&g)) = (decision_pk, decision_index_of.get(&t_start.to_bits())) {
@@ -6536,20 +6533,14 @@ pub fn ode_predictions_adaptive_impl(
             last_cov = locf_decision_cov(&records, t_start, subject, &subject.covariates);
         }
 
-        // What a decision at `t_start` reads (#1148): ONE record — the one in force there
-        // (`records.in_force`) — supplies the covariates (`decision_cov` below), the readout
-        // PK, and the PK behind the `F` of any dose injected here. With no record at or
-        // before `t_start`, the t=0 baseline. Under IOV the readout is `decision_pk[g]`
-        // (set into `last_pk` above): the same record's covariates, under the κ of the
-        // DECISION's window. The constant path reads the frozen `pk_params_flat`.
-        let in_force = records.in_force(t_start);
-        let readout_pk = match event_pk {
-            Some(_) if decision_pk.is_some() => last_pk,
-            Some(ev) => in_force.map_or(baseline_pk, |rec| rec.pk(ev)),
-            None => PkParams::default(),
-        };
-        let pk_readout: &[f64] = if tv { &readout_pk.values } else { pk_params_flat };
-        // Eta to evaluate the pre-dose readouts with — paired to `readout_pk`'s
+        // What a decision at `t_start` reads: ONE record — the one in force there
+        // (`records.in_force`, #1148) — supplies the covariates (`decision_cov` below), and
+        // the readout PK behind every signal and the `F` of any dose injected here is
+        // `decision_pk[g]` (set into `last_pk` above): `pk_param_fn` at that record's
+        // covariates and at the DECISION's `TIME` as written (#3482), under the κ of the
+        // decision's window with IOV. The constant path reads the frozen `pk_params_flat`.
+        let pk_readout: &[f64] = if tv { &last_pk.values } else { pk_params_flat };
+        // Eta to evaluate the pre-dose readouts with — paired to `pk_readout`'s
         // occasion (#701): at a decision, `last_occ` is that decision's window, so this is
         // `[η_bsv | κ_g]`. Byte-identical to `eta` on the non-IOV path.
         let readout_eta = eta_for(eta_occ, eta, if iov { last_occ } else { None });
@@ -6688,7 +6679,7 @@ pub fn ode_predictions_adaptive_impl(
                     )));
                 }
                 // Covariate snapshot in effect at the decision time. On the TV path (#700,
-                // #1148) it is the row of the SAME in-force record `readout_pk` came from, so
+                // #1148) it is the row of the SAME in-force record `pk_readout` came from, so
                 // an `observe` / `[scaling]` expression that references a time-varying
                 // covariate directly reads the row the PK was built from. The constant path
                 // keeps the subject-static map (byte-identical; `obs_cov` equals it there).
@@ -7618,9 +7609,9 @@ pub fn adaptive_frozen_replay_tv(
 ) -> Vec<f64> {
     let n_obs = subject.obs_times.len();
     let iov = eta_occ.is_some();
-    // What each decision reads under IOV (#701); the records themselves govern segments
-    // through `decisions` (#2895).
-    let decision_pk = decision_records.and_then(|d| d.readout.as_deref());
+    // What each decision reads (#3482); the records themselves govern segments through
+    // `decisions` (#2895).
+    let decision_pk = decision_records.map(|d| d.readout.as_slice());
 
     let obs_map = build_obs_index_map(&subject.obs_times);
 
@@ -7788,9 +7779,9 @@ pub fn adaptive_frozen_replay_tv(
         let u_before = (!boundary_obs.is_empty()).then(|| u.clone());
         let mut first_event = f64::INFINITY;
 
-        // #701: open a decision window here, mirroring the driver — set the LOCF PK +
-        // occasion to this decision's occasion snapshot so the coincident observation,
-        // and any following segment past the last record, read occasion g's κ.
+        // Open a decision here, mirroring the driver — set the LOCF PK (and occasion, #701)
+        // to what this decision reads (#3482), so any following segment past the last
+        // record runs under it.
         if let (Some(dp), Some(&g)) = (decision_pk, decision_index_of.get(&t_start.to_bits())) {
             last_pk = dp[g];
             last_occ = Some(g);
