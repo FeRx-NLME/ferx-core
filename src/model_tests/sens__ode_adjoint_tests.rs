@@ -251,7 +251,9 @@ fn a_rewritten_quadratic_root_matches_reconverged_fd() {
     let model = tight(parse_model_string(&src).unwrap());
     let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
     let worst = parity(&model, &subject(&model, dose, &TIMES, &[0.1, -0.05]));
-    assert!(worst < 1e-6, "worst relative difference {worst:.2e}");
+    // Measured 8.5e-9.
+    eprintln!("worst relative difference {worst:.2e}");
+    assert!(worst < 1e-7, "worst relative difference {worst:.2e}");
 }
 
 #[test]

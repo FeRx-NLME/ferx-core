@@ -11604,23 +11604,31 @@ fn a_binding_quadratics_root_in_odes_does_not_cancel() {
         "d/dt(a) = (a - 4e7) + sqrt((a - 4e7) * (a - 4e7) + 1.2e5 * a)".into(),
         "d/dt(b) = ((b - 4e7)^2 + 1.2e5 * b)^0.5 + (b - 4e7)".into(),
         "d/dt(c) = c + sqrt(3 * c + c * c)".into(),
+        // The radicand's terms swapped (`C + B*B`), where `B < 0` cancels.
+        "d/dt(d) = (d - 4e7) + sqrt(1.2e5 * d + (d - 4e7) * (d - 4e7))".into(),
     ];
-    let states = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+    let states = ["a", "b", "c", "d"].map(String::from).to_vec();
     let spec = build_ode_spec(&ode_lines, &states, Some("a"), &[], &[], &[]).expect("parses");
     let params = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
-    let mut du = vec![0.0; 3];
+    let mut du = vec![0.0; 4];
+    let mut worst = 0.0f64;
     for x in [0.4_f64, 1e8] {
         let (b, c) = (x - 4e7, 1.2e5 * x);
         let s = (b * b + c).sqrt();
         let exact = if b < 0.0 { c / (s - b) } else { b + s };
-        (spec.rhs)(&[x, x, 0.0], &params, 0.0, &mut du);
-        for d in &du[..2] {
-            assert!(((d - exact) / exact).abs() < 1e-13, "x = {x}: {d} vs {exact}");
+        (spec.rhs)(&[x, x, 0.0, x], &params, 0.0, &mut du);
+        for (i, d) in [du[0], du[1], du[3]].into_iter().enumerate() {
+            let rel = ((d - exact) / exact).abs();
+            assert!(rel.is_finite(), "x = {x}, line {i}: {d} vs {exact}");
+            worst = worst.max(rel);
         }
         // At 0 the root's denominator is 0 too; the division guard keeps the value 0.
         assert_eq!(du[2], 0.0);
     }
-    (spec.rhs)(&[0.4, 0.4, 1.0], &params, 0.0, &mut du);
+    // Measured 1.2e-16 (the root as written: 4.5e-6 at x = 0.4).
+    eprintln!("worst relative error {worst:.2e}");
+    assert!(worst < 1e-14, "worst relative error {worst:.2e}");
+    (spec.rhs)(&[0.4, 0.4, 1.0, 0.4], &params, 0.0, &mut du);
     assert_eq!(du[2], 3.0);
 }
 
