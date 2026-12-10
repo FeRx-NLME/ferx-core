@@ -18,7 +18,7 @@ pub mod columns {
     pub use crate::column_rule::{
         ambiguous_column_message, column_match, record_column, ColumnMatch,
     };
-    pub(crate) use crate::column_rule::{case_twin, column_read_resolves};
+    pub(crate) use crate::column_rule::{case_only_hint, case_twin, column_read_resolves};
 }
 pub mod construct;
 pub mod covariate_stats;
