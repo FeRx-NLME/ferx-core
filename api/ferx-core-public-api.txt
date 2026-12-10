@@ -68,6 +68,7 @@ pub use ferx_core::ErrorSelectFn
 pub use ferx_core::ErrorSelector
 pub use ferx_core::ErrorSpec
 pub use ferx_core::EstimationMethod
+pub use ferx_core::EtaDistribution
 pub use ferx_core::EtaParamInfo
 pub use ferx_core::EtaParamType
 pub use ferx_core::EventType
@@ -122,6 +123,7 @@ pub use ferx_core::ObsRecord
 pub use ferx_core::ObserveMode
 pub use ferx_core::ObservedSignal
 pub use ferx_core::OmegaMatrix
+pub use ferx_core::OmegaPrior
 pub use ferx_core::Optimizer
 pub use ferx_core::PK_IDX_CL
 pub use ferx_core::PK_IDX_CV2
@@ -183,6 +185,8 @@ pub use ferx_core::TransitionProbFn
 pub use ferx_core::TteObsDiagnostic
 pub use ferx_core::TteRecurrence
 pub use ferx_core::TvFn
+pub use ferx_core::TypicalStatistic
+pub use ferx_core::TypicalValue
 pub use ferx_core::ViEtaGrad
 pub use ferx_core::ViFamily
 pub use ferx_core::ViFinalOfv
@@ -1257,11 +1261,17 @@ pub use ferx_core::io::output::THETA_BLOCK_COMPACT_MIN
 pub use ferx_core::io::output::TTE_RESIDUAL_COLUMNS
 pub use ferx_core::io::output::block_summary
 pub use ferx_core::io::output::compact_theta_blocks
+pub use ferx_core::io::output::eta_distribution
+pub use ferx_core::io::output::eta_distribution_note
+pub use ferx_core::io::output::eta_effect_quantiles
+pub use ferx_core::io::output::eta_effects
 pub use ferx_core::io::output::format_comparison
 pub use ferx_core::io::output::format_kappa_rows_from
 pub use ferx_core::io::output::format_omega_rows_from
 pub use ferx_core::io::output::format_sigma_row
 pub use ferx_core::io::output::format_summary
+pub use ferx_core::io::output::kappa_distribution
+pub use ferx_core::io::output::kappa_distribution_note
 pub use ferx_core::io::output::offdiag_corrs
 pub use ferx_core::io::output::parameter_table
 pub use ferx_core::io::output::print_results
@@ -1667,6 +1677,9 @@ pub use ferx_core::stats::convergence::ess_bulk
 pub use ferx_core::stats::convergence::ess_tail
 pub use ferx_core::stats::convergence::quantile_sorted
 pub use ferx_core::stats::convergence::split_rhat
+pub mod ferx_core::stats::eta_density
+pub use ferx_core::stats::eta_density::DensityKind
+pub use ferx_core::stats::eta_density::EtaDensity
 pub mod ferx_core::stats::km
 pub use ferx_core::stats::km::KmCurve
 pub use ferx_core::stats::km::KmInputError
@@ -1828,6 +1841,7 @@ pub use ferx_core::types::ErrorSelectFn
 pub use ferx_core::types::ErrorSelector
 pub use ferx_core::types::ErrorSpec
 pub use ferx_core::types::EstimationMethod
+pub use ferx_core::types::EtaDistribution
 pub use ferx_core::types::EtaParamInfo
 pub use ferx_core::types::EtaParamType
 pub use ferx_core::types::EventType
@@ -1874,6 +1888,7 @@ pub use ferx_core::types::MuTransform
 pub use ferx_core::types::NeuralNetworkInfo
 pub use ferx_core::types::ObsRecord
 pub use ferx_core::types::OmegaMatrix
+pub use ferx_core::types::OmegaPrior
 pub use ferx_core::types::Optimizer
 pub use ferx_core::types::PK_IDX_CL
 pub use ferx_core::types::PK_IDX_CV2
@@ -1931,6 +1946,8 @@ pub use ferx_core::types::TransitionProbFn
 pub use ferx_core::types::TteObsDiagnostic
 pub use ferx_core::types::TteRecurrence
 pub use ferx_core::types::TvFn
+pub use ferx_core::types::TypicalStatistic
+pub use ferx_core::types::TypicalValue
 pub use ferx_core::types::ViEtaGrad
 pub use ferx_core::types::ViFamily
 pub use ferx_core::types::ViFinalOfv

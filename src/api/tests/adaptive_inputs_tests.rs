@@ -623,13 +623,25 @@ fn supplied_kappa_is_matched_to_each_group_by_label() {
             vec![vec![0.3], vec![0.5]],
         )
         .unwrap();
-    let resolved = super::adaptive_inputs::resolve_for_simulate(&model, &pop, &e, None).unwrap();
+    let resolved = super::adaptive_inputs::resolve_for_simulate(
+        &model,
+        &pop,
+        &e,
+        None,
+        &model.default_params.theta,
+    )
+    .unwrap();
     assert_eq!(resolved[0].kappas, Some(vec![Some(vec![0.5]), Some(vec![0.3]), None]));
     // No κ supplied: every group draws.
     let eta_only =
         SuppliedEtas::from_table(vec!["1".into()], vec!["ETA_V".into()], vec![vec![0.0]]);
-    let resolved =
-        super::adaptive_inputs::resolve_for_simulate(&model, &pop, &eta_only.unwrap(), None);
+    let resolved = super::adaptive_inputs::resolve_for_simulate(
+        &model,
+        &pop,
+        &eta_only.unwrap(),
+        None,
+        &model.default_params.theta,
+    );
     assert_eq!(resolved.unwrap()[0].kappas, None);
 }
 

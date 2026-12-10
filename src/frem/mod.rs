@@ -18,7 +18,7 @@ use crate::columns::{ambiguous_column_message, case_twin, column_match, ColumnMa
 use crate::types::{CompiledModel, Population, RateMode};
 use nalgebra::DMatrix;
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Prior-fit parameter values used to seed a generated FREM model's initial
@@ -532,10 +532,14 @@ pub fn generate_frem_model(
         Regex::new(r"(?i)^\s*theta\s+(\w+)\s*\(\s*([0-9eE.+-]+)").unwrap()
     });
     let theta_init_re = &*THETA_INIT_RE;
+    let mut declared_thetas = HashSet::new();
     if let Some(params_lines) = blocks.get("parameters") {
         for line in params_lines {
             let trimmed = line.trim();
             if trimmed.starts_with("theta ") {
+                if let Some(m) = theta_init_re.captures(trimmed) {
+                    declared_thetas.insert(m[1].to_ascii_uppercase());
+                }
                 let out = match fit_init {
                     Some(fi) => override_theta_init(trimmed, fi, &theta_init_re),
                     None => trimmed.to_string(),
@@ -558,6 +562,21 @@ pub fn generate_frem_model(
         if let Some((named, decl)) = crate::parser::eta_shape::pin_auto_theta(line, init_of) {
             *line = named;
             model.push_str(&format!("  {decl}\n"));
+        }
+    }
+
+    // `density t()` and other auto-shapes are named during parsing. The emitted
+    // copula uses those names, so give each missing declaration its compiled bounds.
+    let params = &base_model.default_params;
+    for &k in base_model.eta_densities.iter().flat_map(|d| d.shape_thetas()) {
+        let name = &base_model.theta_names[k];
+        if declared_thetas.insert(name.to_ascii_uppercase()) {
+            let init = init_of(name).unwrap_or_else(|| params.theta[k].to_string());
+            let fixed = if params.theta_fixed[k] { ", FIX" } else { "" };
+            model.push_str(&format!(
+                "  theta {name}({init}, {}, {}{fixed})\n",
+                params.theta_lower[k], params.theta_upper[k],
+            ));
         }
     }
 
@@ -645,23 +664,85 @@ pub fn generate_frem_model(
         }
     }
 
-    // Write block_omega as lower triangle.
+    // Write block_omega as lower triangle. #1716: a base model with `density` ETAs makes the
+    // joined block a Gaussian copula: each PK ETA keeps its own margin (`normal` for a
+    // Gaussian one) and every covariate ETA is a `normal` margin, the Gaussian
+    // pseudo-observation FREM reads. On one line, so the clause sits on the declaration.
     let eta_names_str = all_eta_names.join(", ");
-    model.push_str(&format!("  block_omega ({}) = [\n", eta_names_str));
-    for i in 0..n_total {
-        model.push_str("    ");
-        for j in 0..=i {
-            if j > 0 {
-                model.push_str(", ");
+    // Median-one untruncated lognormals use Gaussian latents in the base model.
+    // The original expressions copied below still expect their lognormal effects.
+    let median_lognormal: HashSet<&str> = base_model
+        .eta_param_info
+        .iter()
+        .filter(|eta| {
+            eta.distribution.as_ref().is_some_and(|d| {
+                d.form == "density" && d.kind == "lognormal" && d.truncation.is_none()
+            })
+        })
+        .map(|eta| eta.eta_name.as_str())
+        .collect();
+    if !base_model.eta_densities.is_empty() || !median_lognormal.is_empty() {
+        let mut margins = Vec::with_capacity(n_total);
+        for &i in &block_base {
+            let d = base_model.eta_densities.iter().find(|d| d.etas().contains(&i));
+            margins.push(match d {
+                None if median_lognormal.contains(base_model.eta_names[i].as_str()) => {
+                    "lognormal".to_string()
+                }
+                None => "normal".to_string(),
+                Some(d) => {
+                    if d.etas().len() > 1 || d.is_truncated() || d.has_margins() {
+                        return Err(format!(
+                            "prepare_frem: `{}` follows a `{}` block, truncation or copula; FREM \
+                             joins its ETA into a copula, so it takes a univariate `density`",
+                            base_model.eta_names[i],
+                            d.kind().name()
+                        ));
+                    }
+                    let names: Vec<&str> = d
+                        .shape_thetas()
+                        .iter()
+                        .map(|&k| base_model.theta_names[k].as_str())
+                        .collect();
+                    if names.is_empty() {
+                        d.kind().name().to_string()
+                    } else {
+                        format!("{}({})", d.kind().name(), names.join(", "))
+                    }
+                }
+            });
+        }
+        margins.extend((0..n_cov).map(|_| "normal".to_string()));
+        // Named, as `copula(…)` requires: margin k belongs to block ETA k.
+        let margins: Vec<String> =
+            all_eta_names.iter().zip(&margins).map(|(e, m)| format!("{e} = {m}")).collect();
+        let vals: Vec<String> = (0..n_total)
+            .flat_map(|i| (0..=i).map(move |j| (i, j)))
+            .map(|(i, j)| format!("{:.6e}", omega_matrix[i][j]))
+            .collect();
+        model.push_str(&format!(
+            "  block_omega ({}) = [{}] density copula({})\n\n",
+            eta_names_str,
+            vals.join(", "),
+            margins.join(", ")
+        ));
+    } else {
+        model.push_str(&format!("  block_omega ({}) = [\n", eta_names_str));
+        for i in 0..n_total {
+            model.push_str("    ");
+            for j in 0..=i {
+                if j > 0 {
+                    model.push_str(", ");
+                }
+                model.push_str(&format!("{:.6e}", omega_matrix[i][j]));
             }
-            model.push_str(&format!("{:.6e}", omega_matrix[i][j]));
+            if i < n_total - 1 {
+                model.push(',');
+            }
+            model.push('\n');
         }
-        if i < n_total - 1 {
-            model.push(',');
-        }
-        model.push('\n');
+        model.push_str("  ]\n\n");
     }
-    model.push_str("  ]\n\n");
 
     // Copy base sigmas.
     if let Some(params_lines) = blocks.get("parameters") {
@@ -1924,6 +2005,55 @@ mod tests {
             .iter()
             .position(|n| n == name)
             .unwrap_or_else(|| panic!("no eta {name} in {:?}", model.eta_names))
+    }
+
+    #[test]
+    fn frem_preserves_lognormal_margins_and_declares_automatic_density_shapes() {
+        let text = "[parameters]\n  theta CL0(0.2)\n  theta V0(10.0)\n  \
+                    omega ETA_CL ~ 0.09 density lognormal\n  omega ETA_V ~ 0.04\n  \
+                    sigma ADD ~ 0.1 (sd)\n\n[individual_parameters]\n  CL = CL0 * ETA_CL\n  \
+                    V = V0 * exp(ETA_V)\n\n[structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+                    [error_model]\n  DV ~ additive(ADD)\n";
+        let mixed = text.replace("omega ETA_V ~ 0.04", "omega ETA_V ~ 0.04 density t()");
+        for base_text in [text, mixed.as_str()] {
+            let (generated, model) = frem_convert_and_parse(base_text, None);
+            assert!(generated.contains("ETA_CL = lognormal"), "{generated}");
+            let params = &model.default_params;
+            let mut eta = nalgebra::DVector::zeros(model.n_eta);
+            let cl = eta_index(&model, "ETA_CL");
+            for latent in [0.0_f64, -0.3] {
+                eta[cl] = latent;
+                let pk = (model.pk_param_fn)(&params.theta, eta.as_slice(), &HashMap::new(), 0.0);
+                assert!((pk.cl() - 0.2 * latent.exp()).abs() < 1e-14);
+            }
+            if base_text == mixed.as_str() {
+                assert!(model.theta_names.iter().any(|name| name == "NU_ETA_V"));
+            }
+
+            // With additive error the conditional FOCE and FOCEI objectives agree.
+            // An observed covariate row has its own σ; scoring it as PK breaks equality.
+            let mut s = make_test_population().subjects.remove(0);
+            s.fremtype = vec![100, 0, 0];
+            s.observations[0] = 75.005;
+            eta.fill(0.0);
+            let h = DMatrix::from_element(s.observations.len(), model.n_eta, 0.2);
+            let objective = |interaction| {
+                crate::stats::likelihood::foce_subject_nll(
+                    &model,
+                    &s,
+                    &params.theta,
+                    &eta,
+                    &h,
+                    &params.omega,
+                    &params.sigma.values,
+                    &[],
+                    interaction,
+                )
+            };
+            let (foce, focei) = (objective(false), objective(true));
+            assert!(foce.is_finite() && focei.is_finite());
+            assert!((foce - focei).abs() < 1e-9, "FOCE {foce} vs FOCEI {focei}");
+        }
     }
 
     const IIV_ON_RUV_BASE: &str = r"

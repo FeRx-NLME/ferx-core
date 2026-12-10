@@ -1262,13 +1262,23 @@ where
                 let mut eta_slice: Vec<f64> = match supplied {
                     Some(eta) => eta.clone(),
                     None => {
-                        let z = crate::sim::adaptive::subject_eta_standard_normals(
+                        let (z, mut rng) = crate::sim::adaptive::subject_eta_normals_with_rng(
                             assay_root,
                             &subject.id,
                             crate::sim::adaptive::replicate_key(sim, draw, 1),
                             n_eta,
                         );
-                        (eta_factor * DVector::from_vec(z)).iter().copied().collect()
+                        let mut e: Vec<f64> =
+                            (eta_factor * DVector::from_column_slice(&z)).iter().copied().collect();
+                        // #1716: a density group draws its own latent.
+                        crate::stats::eta_density::redraw_latents(
+                            &model.eta_densities,
+                            &params.omega.matrix,
+                            &params.theta,
+                            &mut e,
+                            &mut rng,
+                        );
+                        e
                     }
                 };
                 eta_slice.resize(n_eta + model.n_kappa, 0.0);
@@ -1318,7 +1328,15 @@ where
                                         )
                                     })
                                     .collect();
-                                let kappa_g = &*kappa_factor * DVector::from_column_slice(&zk);
+                                let mut kappa_g = &*kappa_factor * DVector::from_column_slice(&zk);
+                                crate::sim::adaptive::kappa_density_redraw(
+                                    model,
+                                    &omega_iov.matrix,
+                                    &params.theta,
+                                    kappa_base,
+                                    g,
+                                    kappa_g.as_mut_slice(),
+                                );
                                 let mut e: Vec<f64> = eta_slice[..n_eta].to_vec();
                                 e.extend(kappa_g.iter().copied());
                                 e
@@ -1981,7 +1999,15 @@ fn check_eta_occ(
         let zk: Vec<f64> = (0..model.n_kappa)
             .map(|k| crate::sim::adaptive::kappa_standard_normal(kappa_base, g, k))
             .collect();
-        let kappa_g = &*kappa_factor * DVector::from_column_slice(&zk);
+        let mut kappa_g = &*kappa_factor * DVector::from_column_slice(&zk);
+        crate::sim::adaptive::kappa_density_redraw(
+            model,
+            &omega_iov.matrix,
+            &params.theta,
+            kappa_base,
+            g,
+            kappa_g.as_mut_slice(),
+        );
         let mut e: Vec<f64> = eta_slice[..model.n_eta].to_vec();
         e.extend(kappa_g.iter().copied());
         if !slice_bits_eq(&e, &eta_occ[g]) {
