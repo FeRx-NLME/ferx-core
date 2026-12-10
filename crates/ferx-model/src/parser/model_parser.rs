@@ -32629,6 +32629,8 @@ impl OdeRhsProgram {
             // No `ModelTimeGuard`: `TIME` is the time seed in a compiled program.
             // A recording type's registers are nodes of one recording: the last call's, kept in
             // the scratch, would be read by the next recording as nodes the code no longer has.
+            // The reader is `RhsRegProgram::both_arms`: it selects a register only one arm writes
+            // against its value before the `if`, which this body need not have written.
             if T::RECORDS_BRANCHES {
                 stack.clear();
             }
