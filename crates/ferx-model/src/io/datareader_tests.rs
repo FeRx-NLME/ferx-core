@@ -5844,6 +5844,19 @@ fn lower_case_time_before_time_is_refused_not_read() {
 }
 
 #[test]
+fn exact_duplicate_record_headers_are_refused_without_claiming_a_case_difference() {
+    // #3548 review r1, finding 6: `ID,ID` was refused as "differing only in case".
+    // Mutation: drop the `alike` branch -> the old wording -> red.
+    let err = read_twins("ID,ID,TIME,DV\n1,1,0,5.0\n", None, &[]).unwrap_err();
+    assert!(err.starts_with("E_DATA_AMBIGUOUS_RECORD_COLUMN:"), "{err}");
+    assert!(err.contains("`ID` and `ID`") && err.contains("spelt identically"), "{err}");
+    assert!(!err.contains("differing only in case"), "{err}");
+    // Negative: case twins keep their wording.
+    let err = read_twins("ID,id,TIME,DV\n1,1,0,5.0\n", None, &[]).unwrap_err();
+    assert!(err.contains("differing only in case") && !err.contains("identically"), "{err}");
+}
+
+#[test]
 fn upper_case_time_before_time_is_refused_too() {
     // An upper-case twin is not preferred: nobody wrote these names.
     let err = read_twins("ID,TIME,time,DV,EVID,AMT\n1,0,0,.,1,100\n1,2,3,5.0,0,.\n", None, &[])

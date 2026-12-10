@@ -19,7 +19,9 @@ pub(crate) use ferx_model::cold_sort;
 /// otherwise the one key it is the all-upper or all-lower spelling of.
 /// Public for `ferx-tools`, whose bootstrap reads the dataset's header row (#3532).
 pub mod columns {
-    pub use ferx_model::columns::{ambiguous_column_message, column_match, ColumnMatch};
+    pub use ferx_model::columns::{
+        ambiguous_column_message, column_match, record_column, ColumnMatch,
+    };
     pub(crate) use ferx_model::internal::{case_twin, column_read_resolves};
 }
 pub(crate) use ferx_model::covariate_stats;
