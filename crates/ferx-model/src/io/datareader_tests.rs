@@ -6060,3 +6060,16 @@ fn remap_target_collision_is_found_whatever_the_header_order() {
         );
     }
 }
+
+#[test]
+fn remap_onto_a_surviving_exact_target_is_refused() {
+    // `WT = wt` over `wt,WT` (r1 review): the first case match of `WT` was the
+    // source `wt` itself, so the old search stopped there and the read went on
+    // with two `WT` headers. Mutation: restore `position` → `Ok`.
+    let csv = "ID,TIME,DV,EVID,AMT,wt,WT\n1,0,.,1,100,1,2\n1,1,5.0,0,.,1,2\n";
+    let err = read_twins(csv, None, &[("WT", "wt")]).unwrap_err();
+    assert!(
+        err.contains("renaming to `WT` collides — the dataset already has a `WT` column"),
+        "{err}"
+    );
+}

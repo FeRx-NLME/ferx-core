@@ -94,7 +94,7 @@ wrong column:
 - a mapped header that is **absent** from the dataset is an error;
 - a mapped header that matches **two or more headers** by case alone, none
   spelt as written (`WT = BW` over `Bw` and `bW`), is an error
-  (`E_DATA_AMBIGUOUS_COLUMN`): rename it to one of them as spelt;
+  (`E_DATA_AMBIGUOUS_COLUMN`): write the source as one of them is spelt;
 - renaming to the **same target twice**, or mapping **two targets to the same
   header**, is an error;
 - a rename whose target collides with a **surviving** (non-renamed) column is an

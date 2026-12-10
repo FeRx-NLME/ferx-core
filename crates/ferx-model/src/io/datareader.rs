@@ -955,10 +955,12 @@ fn read_nonmem_csv_impl(
         // first case match let a source `WT` ahead of a surviving `wt` hide it, so
         // the header order decided whether `WT = Bw` was refused.
         let sources: std::collections::HashSet<usize> = planned.iter().map(|(i, _)| *i).collect();
-        for (idx, target) in &planned {
-            let survivor = headers.iter().enumerate().find(|&(o, h)| {
-                o != *idx && !sources.contains(&o) && h.eq_ignore_ascii_case(target)
-            });
+        for (_, target) in &planned {
+            // The header being renamed is itself a source, so it is skipped too.
+            let survivor = headers
+                .iter()
+                .enumerate()
+                .find(|&(o, h)| !sources.contains(&o) && h.eq_ignore_ascii_case(target));
             if let Some((_, other)) = survivor {
                 return Err(format!(
                     "[data]: renaming to `{target}` collides — the dataset already has a `{other}` \
