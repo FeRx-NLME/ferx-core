@@ -11,8 +11,6 @@ use crate::types::{CompiledModel, FitOptions, FitResult, Population};
 use ferx_model::internal::*;
 use std::collections::HashMap;
 
-const KEY: &str = "ode_abstol";
-
 /// Whether the model file, the caller or a hand-built spec set `ode_abstol`. The file and the
 /// parsed options record the key itself, so an explicit `1e-6` counts; on options or a spec
 /// assembled in code only a value away from the default can be told apart from "not set".
@@ -20,7 +18,7 @@ fn abstol_is_set(model: &CompiledModel, options: &FitOptions) -> bool {
     let default = FitOptions::default().ode_abstol;
     let baked = model.integrator_spec().map(|s| s.solver_opts);
     options.ode_abstol != default
-        || options.user_set_keys.iter().any(|k| k == KEY)
+        || options.sets_ode_abstol()
         || baked.is_some_and(|o| o.abstol_pinned || o.abstol != default)
 }
 
@@ -55,19 +53,29 @@ fn data_scale(model: &CompiledModel, population: &Population) -> Option<f64> {
     scale.is_finite().then_some(scale)
 }
 
+/// The default `ode_abstol` on the scale of this model's data. `None` when the user set one,
+/// or the model never integrates.
+pub(super) fn scaled_ode_abstol(
+    model: &CompiledModel, population: &Population, options: &FitOptions,
+) -> Option<f64> {
+    if model.integrator_spec().is_none() || abstol_is_set(model, options) {
+        return None;
+    }
+    let scale = data_scale(model, population).unwrap_or(1.0).min(1.0);
+    Some((options.ode_abstol * scale).max(ABSTOL_FLOOR))
+}
+
 /// Fix `options.ode_abstol` at the value `fit()` would use for this model and data: the value
 /// the user set, else the default scaled to the data (#2960). No effect on a model that never
 /// integrates.
 ///
-/// `fit()` calls this itself. A tool that refits resampled data calls it once on the original
+/// `fit()` scales by itself. A tool that refits resampled data calls this once on the original
 /// population, so that every refit integrates at the parent fit's tolerance.
 pub fn pin_ode_abstol(model: &CompiledModel, population: &Population, options: &mut FitOptions) {
-    if model.integrator_spec().is_none() || abstol_is_set(model, options) {
-        return;
+    if let Some(abstol) = scaled_ode_abstol(model, population, options) {
+        options.ode_abstol = abstol;
+        options.user_set_keys.push("ode_abstol".to_string());
     }
-    let scale = data_scale(model, population).unwrap_or(1.0).min(1.0);
-    options.ode_abstol = (options.ode_abstol * scale).max(ABSTOL_FLOOR);
-    options.user_set_keys.push(KEY.to_string());
 }
 
 /// Arm the `ode_abstol` `fit` integrated at on this thread, for a simulation from that fit. A

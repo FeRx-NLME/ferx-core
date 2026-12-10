@@ -174,6 +174,22 @@ fn an_uncertainty_simulation_runs_at_the_fits_tolerance() {
     assert_eq!(simulate(&synced, &result), from_fit);
 }
 
+/// A call-time `ode_abstol` runs as written over a model file that pinned another value, `1e-6`
+/// too: compiled into the model is 1e-11, and the fit runs at what the call named.
+#[test]
+fn a_call_time_default_value_overrides_the_model_files() {
+    let p = prepared(UNIT, "  ode_abstol = 1e-11\n");
+    let reference = run(&prepared(UNIT, "  ode_abstol = 1e-6\n"));
+    let mut options = p.parsed.fit_options.clone();
+    ferx_core::parser::model_parser::apply_fit_option(&mut options, "ode_abstol", "1e-6")
+        .expect("applies");
+    let called = fit(&p.parsed.model, &p.population, &p.init_params, &options).expect("evaluates");
+    assert_eq!(recorded_abstol(&called), 1e-6);
+    // Not only the label: the objective is the one a model file's own 1e-6 gives.
+    assert_eq!(called.ofv.to_bits(), reference.ofv.to_bits());
+    assert_ne!(called.ofv.to_bits(), run(&p).ofv.to_bits(), "the tolerance does not show");
+}
+
 /// The record names the tolerance that ran, also when it came from the model file and the
 /// caller's options are the defaults: a post-fit step that copies it must not loosen the model.
 #[test]

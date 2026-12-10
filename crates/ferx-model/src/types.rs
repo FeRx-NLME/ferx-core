@@ -6224,7 +6224,7 @@ impl CompiledModel {
         if let Some(ode) = self.ode_spec.as_mut() {
             ode.solver_opts.reltol = opts.ode_reltol;
             ode.solver_opts.abstol = opts.ode_abstol;
-            ode.solver_opts.abstol_pinned = opts.user_set_keys.iter().any(|k| k == "ode_abstol");
+            ode.solver_opts.abstol_pinned = opts.sets_ode_abstol();
             ode.solver_opts.max_steps = opts.ode_max_steps;
             ode.solver_opts.method = opts.ode_method;
             ode.solver_opts.stiff_abort_after = opts.ode_stiff_abort_after;
@@ -11900,16 +11900,24 @@ impl FitOptions {
         self.gradient_method == GradientMethod::Fd
     }
 
+    /// Whether the `ode_abstol` key was set explicitly, at any value (#2960).
+    pub(crate) fn sets_ode_abstol(&self) -> bool {
+        self.user_set_keys.iter().any(|k| k == "ode_abstol")
+    }
+
     /// The ODE solver fields this caller moved away from their defaults (#1212), armed by
     /// [`fit`](crate::fit) for the run and merged over the spec's parse-time
     /// `OdeSpec::solver_opts`. A field is carried only when it differs from
     /// [`FitOptions::default`] (equal to [`OdeSolverOptions::default`](crate::ode::OdeSolverOptions),
     /// pinned by a test), so a model file's pinned tolerance wins over an untouched field.
+    /// `ode_abstol` is also carried when its key was set, at whatever value (#2960): a caller
+    /// who names `1e-6` gets it over a model file that pinned something else.
     pub(crate) fn ode_solver_override(&self) -> crate::ode::solver::OdeSolverOverride {
         let d = Self::default();
         crate::ode::solver::OdeSolverOverride {
             reltol: (self.ode_reltol != d.ode_reltol).then_some(self.ode_reltol),
-            abstol: (self.ode_abstol != d.ode_abstol).then_some(self.ode_abstol),
+            abstol: (self.ode_abstol != d.ode_abstol || self.sets_ode_abstol())
+                .then_some(self.ode_abstol),
             max_steps: (self.ode_max_steps != d.ode_max_steps).then_some(self.ode_max_steps),
             method: (self.ode_method != d.ode_method).then_some(self.ode_method),
             stiff_abort_after: (self.ode_stiff_abort_after != d.ode_stiff_abort_after)

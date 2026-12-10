@@ -537,6 +537,7 @@ pub trait FitOptionsInternal: sealed::Sealed + Sized {
     fn inner_settings(&self) -> crate::estimation::inner_settings::InnerSettings;
     fn forces_fd(&self) -> bool;
     fn ode_solver_override(&self) -> crate::ode::solver::OdeSolverOverride;
+    fn sets_ode_abstol(&self) -> bool;
     fn eval_only_methods(&self) -> Vec<EstimationMethod>;
     fn evaluation_only_chain(&self) -> bool;
     fn evaluation_only_run(&self) -> bool;
@@ -553,6 +554,9 @@ impl FitOptionsInternal for FitOptions {
     }
     fn ode_solver_override(&self) -> crate::ode::solver::OdeSolverOverride {
         FitOptions::ode_solver_override(self)
+    }
+    fn sets_ode_abstol(&self) -> bool {
+        FitOptions::sets_ode_abstol(self)
     }
     fn eval_only_methods(&self) -> Vec<EstimationMethod> {
         FitOptions::eval_only_methods(self)
