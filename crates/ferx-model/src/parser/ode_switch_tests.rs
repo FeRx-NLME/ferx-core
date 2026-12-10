@@ -350,7 +350,7 @@ fn a_switch_free_model_takes_no_new_path() {
 /// on the same side. The forced call exposes the arm the driver assigns to zero.
 #[test]
 fn zero_guard_uses_the_nonpositive_arm_for_every_comparison() {
-    use crate::ode::solver::{switch_side, SWITCH_FORCE};
+    use crate::ode::solver::{crossed, switch_side, SWITCH_FORCE};
 
     for (op, equality) in [("<", 2.0), ("<=", 1.0), (">", 2.0), (">=", 1.0)] {
         let rhs = format!("if (tau {op} LAGT) 1.0 else 2.0");
@@ -366,6 +366,17 @@ fn zero_guard_uses_the_nonpositive_arm_for_every_comparison() {
         let (arm, guard) = eval(0.3, 0.0);
         assert_eq!(guard, 0.0, "{op}");
         assert_eq!(arm, equality, "{op}");
+        // Supply the exact landing directly so an adaptive step landing one ULP
+        // away cannot hide a disagreement between the driver and the RHS.
+        for tau in [0.2, 0.4] {
+            let (incoming_arm, incoming_guard) = eval(tau, 0.0);
+            assert_ne!(incoming_guard, 0.0, "{op}, tau = {tau}");
+            assert_eq!(
+                crossed(&[incoming_guard], &[guard], None),
+                (incoming_arm != arm).then_some(0),
+                "{op}, incoming tau = {tau}"
+            );
+        }
         for tau in [0.2, 0.3, 0.4] {
             let (arm, guard) = eval(tau, 0.0);
             let bias = if switch_side(guard) { SWITCH_FORCE } else { -SWITCH_FORCE };

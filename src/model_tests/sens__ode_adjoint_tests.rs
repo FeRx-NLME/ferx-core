@@ -1228,10 +1228,11 @@ fn ode_continuous_moving_switch_matches_reconverged_fd() {
 
 /// A continuous clock switch with an explicit integral: after `tau = C`,
 /// `dY/deta = C * (tau - C)` for `Y = integral min(tau, C) dtau`.
-/// The two spellings must use the same outgoing slope even if the located endpoint
-/// rounds exactly to the threshold (#2713).
+/// Exercise both equality conventions through the prediction Jacobian and FOCEI
+/// gradient. The parser's zero-guard test pins the exact endpoint independently
+/// of the step sequence (#2713).
 #[test]
-fn ode_strict_less_switch_uses_the_outgoing_slope_at_zero() {
+fn ode_clock_switch_matches_closed_form_and_reconverged_fd() {
     let src = r#"
 [parameters]
   theta TC(1.0, 0.1, 5.0)
@@ -1250,20 +1251,26 @@ fn ode_strict_less_switch_uses_the_outgoing_slope_at_zero() {
   ode_method = rk45
 "#;
     let times = [0.0, 0.5, 2.0, 3.0];
-    let model = with_tol(parse_model_string(src).unwrap(), 1e-8, 1e-10);
-    let s = subject(&model, Vec::new(), &times, &[0.0]);
-    let params = &model.default_params;
-    let jac = exact_eta_jacobian(&model, &s, &params.theta, &params.sigma.values, &[0.0])
-        .expect("analytic Jacobian");
-    for (row, time) in times.into_iter().enumerate() {
-        let expected = (time - 1.0).max(0.0);
-        let got = jac[(row, 0)];
-        assert!((got - expected).abs() < 1e-10, "t = {time}, H = {got}, want {expected}");
+    for comparison in ["C < tau", "tau >= C"] {
+        let src = src.replace("C < tau", comparison);
+        let model = with_tol(parse_model_string(&src).unwrap(), 1e-8, 1e-10);
+        let s = subject(&model, Vec::new(), &times, &[0.0]);
+        let params = &model.default_params;
+        let jac = exact_eta_jacobian(&model, &s, &params.theta, &params.sigma.values, &[0.0])
+            .expect("analytic Jacobian");
+        for (row, time) in times.into_iter().enumerate() {
+            let expected = (time - 1.0).max(0.0);
+            let got = jac[(row, 0)];
+            assert!(
+                (got - expected).abs() < 1e-10,
+                "{comparison}, t = {time}, H = {got}, want {expected}"
+            );
+        }
+        let oracle = with_tol(parse_model_string(&src).unwrap(), 1e-12, 1e-14);
+        let (gap, _) = fd_oracle_at(&model, &oracle, &s, params, true);
+        eprintln!("{comparison}: worst relative FOCEI gradient gap {gap:.3e}");
+        assert!(gap < 1e-5, "{comparison}: worst relative gap {gap:.3e}");
     }
-    let oracle = with_tol(parse_model_string(src).unwrap(), 1e-12, 1e-14);
-    let gap = fd_oracle_on(&model, &oracle, &s, true);
-    eprintln!("strict less switch: worst relative FOCEI gradient gap {gap:.3e}");
-    assert!(gap < 1e-5, "worst relative gap {gap:.3e}");
 }
 
 /// As above with arms that also meet in slope and curvature: the `if` is `C²` across a switch
