@@ -96,3 +96,31 @@ pub fn ambiguous_column_message(head: &str, noun: &str, names: &[&str]) -> Strin
         crate::levels::and_list(names)
     )
 }
+
+/// Prefix of the refusal of two or more headers that name one record column in
+/// different cases (`TIME,time`; #3529).
+const ERR_DATA_AMBIGUOUS_RECORD_COLUMN: &str = "E_DATA_AMBIGUOUS_RECORD_COLUMN";
+
+/// The header that reads the record column `role` (upper case: `TIME`), after the
+/// `[data]` remap (#3529). One header of any casing reads (`Time`, `time`,
+/// `tIME`). Two or more headers spelt as `role` in different cases are
+/// `E_DATA_AMBIGUOUS_RECORD_COLUMN`, even when one is upper case: nobody wrote
+/// these names, so no spelling is preferred, and reading the first would let the
+/// header order decide the column. The one twin rule for the data reader and the
+/// bootstrap's `ID` column (#3532).
+pub fn record_column<S: AsRef<str>>(headers: &[S], role: &str) -> Result<Option<usize>, String> {
+    let twins: Vec<&str> =
+        headers.iter().map(AsRef::as_ref).filter(|h| h.eq_ignore_ascii_case(role)).collect();
+    if twins.len() > 1 {
+        return Err(format!(
+            "{ERR_DATA_AMBIGUOUS_RECORD_COLUMN}: the dataset headers {} all name the record \
+             column `{role}`, differing only in case, so which one holds `{role}` is \
+             ambiguous. Rename or drop all but one of them",
+            crate::levels::and_list(&twins)
+        ));
+    }
+    Ok(match column_match(headers.iter().map(AsRef::as_ref).zip(0..), role) {
+        ColumnMatch::One(idx) => Some(idx),
+        _ => None,
+    })
+}

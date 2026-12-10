@@ -1,5 +1,5 @@
 use crate::cold_sort::ColdSort;
-use crate::columns::{ambiguous_column_message, column_match, ColumnMatch};
+use crate::columns::{ambiguous_column_message, column_match, record_column, ColumnMatch};
 use crate::io::filter_expr::{FilterClause, RowContext};
 use crate::types::{
     CovariateDecl, CovariateRow, CovariateTable, DoseEvent, ExclusionSummary, ObsRecord,
@@ -258,9 +258,6 @@ pub const CMT_FILTER_DELETED_MARKER: &str =
 pub const ERR_COV_MISSING_COLUMNS: &str =
     "[covariates]: declared covariate column(s) not found in data";
 /// Leading text of the "declared covariate value is not numeric" error.
-/// Prefix of the refusal of two or more headers that name one record column in
-/// different cases (`TIME,time`; #3529).
-const ERR_DATA_AMBIGUOUS_RECORD_COLUMN: &str = "E_DATA_AMBIGUOUS_RECORD_COLUMN";
 /// Prefix of the refusal of a user-written column name (`iov_column`) that two or
 /// more headers match only by case, none as written (#3529).
 const ERR_DATA_AMBIGUOUS_COLUMN: &str = "E_DATA_AMBIGUOUS_COLUMN";
@@ -845,29 +842,6 @@ fn scores_a_row(subject: &Subject, markov: &HashSet<usize>) -> bool {
 /// Which header a name reads, by `columns::column_match` over `headers` (#3529).
 fn header_match<'h>(headers: &'h [String], name: &str) -> ColumnMatch<'h, usize> {
     column_match(headers.iter().enumerate().map(|(i, h)| (h.as_str(), i)), name)
-}
-
-/// The header that reads the record column `role` (upper case: `TIME`), after the
-/// `[data]` remap (#3529). One header of any casing reads (`Time`, `time`,
-/// `tIME`). Two or more headers spelt as `role` in different cases are
-/// `E_DATA_AMBIGUOUS_RECORD_COLUMN`, even when one is upper case: nobody wrote
-/// these names, so no spelling is preferred, and reading the first would let the
-/// header order decide the column.
-fn record_column(headers: &[String], role: &str) -> Result<Option<usize>, String> {
-    let twins: Vec<&str> =
-        headers.iter().filter(|h| h.eq_ignore_ascii_case(role)).map(|h| h.as_str()).collect();
-    if twins.len() > 1 {
-        return Err(format!(
-            "{ERR_DATA_AMBIGUOUS_RECORD_COLUMN}: the dataset headers {} all name the record \
-             column `{role}`, differing only in case, so which one holds `{role}` is \
-             ambiguous. Rename or drop all but one of them",
-            crate::levels::and_list(&twins)
-        ));
-    }
-    Ok(match header_match(headers, role) {
-        ColumnMatch::One(idx) => Some(idx),
-        _ => None,
-    })
 }
 
 /// `routing`: per-CMT endpoint routing, validated for disjointness up front.
