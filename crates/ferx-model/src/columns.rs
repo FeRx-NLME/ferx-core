@@ -6,6 +6,11 @@
 //! iteration order of a `HashMap` or the order of the headers. Crate-level (like
 //! `levels.rs`, #3041) so `io/`, `parser/` and `api/` share it without depending
 //! on each other.
+//!
+//! The exception is a record column (`ID`, `TIME`, …; `record_column`, #3529): its
+//! name is the engine's, not one the user wrote, so no spelling is preferred and
+//! two headers spelt as it in different cases are refused even when one is spelt
+//! exactly as the role (`TIME,time`).
 
 /// Whether a read of `read` resolves to the value stored under `key` (for
 /// `[derived]`: a data column, individual parameter, compartment or earlier

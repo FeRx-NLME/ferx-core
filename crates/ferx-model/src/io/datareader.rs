@@ -257,10 +257,10 @@ pub const CMT_FILTER_DELETED_MARKER: &str =
 /// right diagnostic code without matching on the full (formatted) message.
 pub const ERR_COV_MISSING_COLUMNS: &str =
     "[covariates]: declared covariate column(s) not found in data";
-/// Leading text of the "declared covariate value is not numeric" error.
 /// Prefix of the refusal of a user-written column name (`iov_column`) that two or
 /// more headers match only by case, none as written (#3529).
 const ERR_DATA_AMBIGUOUS_COLUMN: &str = "E_DATA_AMBIGUOUS_COLUMN";
+/// Leading text of the "declared covariate value is not numeric" error.
 pub const ERR_COV_NON_NUMERIC: &str = "[covariates]: non-numeric value";
 
 /// Wall-clock gap between reset-delimited occasion segments when an EVID=3/4 reset's
