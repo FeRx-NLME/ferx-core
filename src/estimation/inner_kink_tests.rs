@@ -44,8 +44,11 @@ fn a_stall_on_a_valley_floor_escapes_along_it_and_a_kink_minimum_is_certified() 
 
     let min = [1e-9, 3.0];
     assert!(matches!(stall_escape(&valley, &valley_grad, &min, valley(&min), &g), Stall::Clean));
+    // #3205: a small step-from gradient declines without reading ∇f(x) (no gradient is taken:
+    // `unread` panics), and leaves ∇f(x), here ‖(10, 2)‖, to the caller: not certified clean.
     let small = [STALL_GNORM * 0.5, 0.0];
-    assert!(matches!(stall_escape(&valley, &valley_grad, &x, valley(&x), &small), Stall::Clean));
+    let unread = |_: &[f64]| -> Vec<f64> { panic!("declined without a gradient") };
+    assert!(matches!(stall_escape(&valley, &unread, &x, valley(&x), &small), Stall::Unchecked));
     let flat = |p: &[f64]| valley(p) * 0.01;
     let flat_grad = |p: &[f64]| valley_grad(p).iter().map(|v| v * 0.01).collect();
     assert!(
@@ -54,11 +57,11 @@ fn a_stall_on_a_valley_floor_escapes_along_it_and_a_kink_minimum_is_certified() 
     );
     let nan = |p: &[f64]| if p == x { valley_grad(p) } else { vec![f64::NAN, 0.0] };
     // #3205: a stall the samples or the walk cannot clear is flagged, not certified clean.
-    assert!(matches!(stall_escape(&valley, &nan, &x, valley(&x), &g), Stall::Uncleared));
+    assert!(matches!(stall_escape(&valley, &nan, &x, valley(&x), &g), Stall::Unchecked));
     // NaN on a band just below `x`, lower beyond it: the walk stops at the band.
     let blows_up =
         |p: &[f64]| if (4.999..5.0 - 1e-6).contains(&p[1]) { f64::NAN } else { valley(p) };
-    assert!(matches!(stall_escape(&blows_up, &valley_grad, &x, valley(&x), &g), Stall::Uncleared));
+    assert!(matches!(stall_escape(&blows_up, &valley_grad, &x, valley(&x), &g), Stall::Unchecked));
 }
 
 /// An identity `probe` (no descent) and `finish` (so the walk's own kicked point is what is

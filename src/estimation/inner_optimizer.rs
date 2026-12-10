@@ -6831,7 +6831,8 @@ fn lbfgs_run(
             // example before this gate (#3159 review). `allow_kink_escape` is the caller's
             // `analytic_inner_grad_supported` / `analytic_iov_inner_supported` verdict, and `inner_kick`.
             // A large-gradient stall no escape looked at is flagged (#3205): none ran (an FD
-            // gradient, a kink-free model, the escapes spent), or its samples were not finite.
+            // gradient, a kink-free model, the escapes spent), it declined on a small step-from
+            // gradient without reading ∇f(x), or its samples were not finite.
             let mut checked = false;
             if allow_kink_escape && escapes < kink::MAX_STALL_ESCAPES {
                 escapes += 1;
@@ -6848,7 +6849,7 @@ fn lbfgs_run(
                         continue;
                     }
                     kink::Stall::Clean => checked = true,
-                    kink::Stall::Uncleared => {}
+                    kink::Stall::Unchecked => {}
                 }
             }
             // The gradient at the stalled point, as `stall_escape` reads it, not the previous one;
@@ -7194,7 +7195,8 @@ fn dense_bfgs_run(
             // example before this gate (#3159 review). `allow_kink_escape` is the caller's
             // `analytic_inner_grad_supported` / `analytic_iov_inner_supported` verdict, and `inner_kick`.
             // A large-gradient stall no escape looked at is flagged (#3205): none ran (an FD
-            // gradient, a kink-free model, the escapes spent), or its samples were not finite.
+            // gradient, a kink-free model, the escapes spent), it declined on a small step-from
+            // gradient without reading ∇f(x), or its samples were not finite.
             let mut checked = false;
             if allow_kink_escape && escapes < kink::MAX_STALL_ESCAPES {
                 escapes += 1;
@@ -7210,7 +7212,7 @@ fn dense_bfgs_run(
                         continue;
                     }
                     kink::Stall::Clean => checked = true,
-                    kink::Stall::Uncleared => {}
+                    kink::Stall::Unchecked => {}
                 }
             }
             // The gradient at the stalled point, as `stall_escape` reads it, not the previous one;

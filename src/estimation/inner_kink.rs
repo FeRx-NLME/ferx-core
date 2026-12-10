@@ -111,25 +111,27 @@ pub(super) struct StallEscape {
 
 /// What [`stall_escape`] made of a stall.
 pub(super) enum Stall {
-    /// A small gradient, a Clarke-stationary point, or one with no lower point along the hull's
-    /// descent direction: certified as before.
+    /// A small gradient at `x`, a Clarke-stationary point, or one with no lower point along the
+    /// hull's descent direction: certified as before.
     Clean,
     /// A lower point along the hull's descent direction.
     Escape(StallEscape),
-    /// Non-finite gradient samples or objective values stopped the check: certified, and flagged
-    /// in `W_EBE_NOT_STATIONARY` (#3205).
-    Uncleared,
+    /// The check did not decide: it declined on a small `g_prev` without reading ∇f(x), or
+    /// non-finite gradient samples or objective values stopped it. Certified; the caller reads
+    /// ∇f(x) itself and flags a large one in `W_EBE_NOT_STATIONARY` (#3205).
+    Unchecked,
 }
 
 /// The search stalled at `x` (objective `f0`), stepping from a point whose raw gradient was
 /// `g_prev`. [`Stall::Clean`] when the gradient at `x` is below [`STALL_GNORM`], `x` is
-/// stationary in Clarke's sense, or no lower point was found; [`Stall::Uncleared`] when a
-/// non-finite sample or objective stopped the check; otherwise a lower point reached along the
-/// descent direction of the gradients sampled `±SAMPLE_RADIUS` along each axis, from which the
-/// caller restarts its metric.
+/// stationary in Clarke's sense, or no lower point was found; [`Stall::Unchecked`] when it
+/// declined on `g_prev` or a non-finite sample or objective stopped the check; otherwise a lower
+/// point reached along the descent direction of the gradients sampled `±SAMPLE_RADIUS` along each
+/// axis, from which the caller restarts its metric.
 ///
 /// `‖g_prev‖ < STALL_GNORM` declines without a gradient evaluation, so a stall on a smooth
-/// objective stays free; the gate itself is the stalled point's own raw ‖∇f(x)‖, the quantity
+/// objective costs no gradient here; the caller's own check reuses the line search's gradient at
+/// `x` where it has one. The gate itself is the stalled point's own raw ‖∇f(x)‖, the quantity
 /// `STALL_GNORM` was calibrated on (#3159 review).
 pub(super) fn stall_escape(
     obj: &dyn Fn(&[f64]) -> f64, grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &[f64], f0: f64,
@@ -137,7 +139,7 @@ pub(super) fn stall_escape(
 ) -> Stall {
     let l2 = |v: &[f64]| v.iter().map(|c| c * c).sum::<f64>().sqrt();
     if !(l2(g_prev) >= STALL_GNORM) {
-        return Stall::Clean;
+        return Stall::Unchecked;
     }
     let g0 = grad(x);
     if !(l2(&g0) >= STALL_GNORM) {
@@ -153,7 +155,7 @@ pub(super) fn stall_escape(
         }
     }
     if gs.iter().flatten().any(|v| !v.is_finite()) {
-        return Stall::Uncleared;
+        return Stall::Unchecked;
     }
     let hull = min_norm_hull(&gs);
     let norm = l2(&hull);
@@ -180,7 +182,7 @@ pub(super) fn stall_escape(
     if best_t == 0.0 {
         // No lower point along the descent direction: at the objective's resolution, a minimum,
         // unless a non-finite value stopped the walk.
-        return if blocked { Stall::Uncleared } else { Stall::Clean };
+        return if blocked { Stall::Unchecked } else { Stall::Clean };
     }
     let p = at(best_t);
     let g = grad(&p);
