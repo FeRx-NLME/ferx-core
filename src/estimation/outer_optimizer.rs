@@ -2922,9 +2922,11 @@ fn cold_solve_verdict(cold_ofv: f64, reference_ofv: f64) -> ColdSolveVerdict {
 /// objective (#833), or `None`. It does **not** diagnose multimodality: a start-dependent
 /// EBE surface and a too-small `inner_maxiter` are indistinguishable here, so both are
 /// named. `ids` ([`subjects_cold_lost`]) are largest gap first; empty when the gap is
-/// diffuse or not split by subject (AGQ).
+/// diffuse or not split by subject (AGQ). `likelier` ([`cold_likelier_count`]) is how many of
+/// `ids` the cold solve fitted better, which does settle it for them: no inner budget closes
+/// that gap (#2713).
 fn ebe_start_dependence_warning(
-    cold_ofv: f64, reported_ofv: f64, ids: &[String],
+    cold_ofv: f64, reported_ofv: f64, ids: &[String], likelier: usize,
 ) -> Option<String> {
     match cold_solve_verdict(cold_ofv, reported_ofv) {
         ColdSolveVerdict::Reproduces => None,
@@ -2933,12 +2935,30 @@ fn ebe_start_dependence_warning(
              depend on the inner loop's starting point — re-solving them cold scores \
              {gap:.4} OFV units worse than the EBEs the optimizer minimised against \
              ({cold_ofv:.4} vs the reported {reported_ofv:.4}){named}. The reported fit \
-             keeps the lowest-scoring candidate, subject by subject. Either the individual objective has more than one \
-             mode at these estimates, or the inner loop cannot reach it from a cold start \
-             within `inner_maxiter`; in both cases the EBEs — and the diagnostics built on \
+             keeps the lowest-scoring candidate, subject by subject. {why} the EBEs — and the diagnostics built on \
              them (IPRED, IWRES, CWRES, shrinkage) and the covariance step — depend on \
-             where the inner loop starts. Raising `inner_maxiter`, or `inner_restarts` for \
-             a suspected second mode, tells the two apart.",
+             where the inner loop starts. {advice}",
+            why = if likelier == 0 {
+                "Either the individual objective has more than one mode at these estimates, or \
+                 the inner loop cannot reach it from a cold start within `inner_maxiter`; in \
+                 both cases"
+                    .to_string()
+            } else {
+                format!(
+                    "For {likelier} of these subjects the cold EBEs are the likelier ones (lower \
+                     individual objective): the reported EBEs score a lower OFV only through \
+                     its curvature term, so that part of the gap does not measure a better \
+                     fit, and"
+                )
+            },
+            advice = if likelier == 0 {
+                "Raising `inner_maxiter`, or `inner_restarts` for a suspected second mode, \
+                 tells the two apart."
+            } else {
+                "A larger `inner_maxiter` or `inner_restarts` cannot close that part of the \
+                 gap. Compare the estimates with `method = saem`, which does not depend on \
+                 a single mode per subject."
+            },
             named = if ids.is_empty() {
                 String::new()
             } else {
@@ -3311,11 +3331,42 @@ fn subjects_cold_lost_to(
     subjects_cold_lost(population, &terms(cold), &terms(other))
 }
 
+/// How many of the subjects `ids` ([`subjects_cold_lost`]) have the lower *individual*
+/// objective under the cold EBEs, by more than [`BASIN_SHIFT_ABS_TOL`] in `−2LL` (#2713):
+/// `other` beats the cold solve there through `log|H|` alone. Zero where the inner objective
+/// is not plain [`individual_nll`]: FOCE's frozen variance, and IOV.
+///
+/// [`individual_nll`]: crate::stats::likelihood::individual_nll
+pub(crate) fn cold_likelier_count(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    cold: &[DVector<f64>], other: &[DVector<f64>], ids: &[String], options: &FitOptions,
+) -> usize {
+    if model.n_kappa > 0 || !options.interaction {
+        return 0;
+    }
+    let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let individual = |s: &Subject, eta: &DVector<f64>| {
+        let (th, si) = (&params.theta, &params.sigma.values);
+        crate::stats::likelihood::individual_nll(model, s, th, eta.as_slice(), &params.omega, si)
+    };
+    population
+        .subjects
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| ids.contains(s.id.as_str()))
+        .filter(|&(i, s)| {
+            2.0 * (individual(s, &other[i]) - individual(s, &cold[i])) > BASIN_SHIFT_ABS_TOL
+        })
+        .count()
+}
+
 /// What [`best_final_candidate`] decided.
 pub(crate) struct FinalPick {
     pub(crate) reported: EbeCandidate,
     /// [`subjects_cold_lost`] against the reported EBEs. Empty under AGQ.
     cold_lost_ids: Vec<String>,
+    /// [`cold_likelier_count`] of them.
+    cold_likelier: usize,
     /// Under AGQ, which has no per-subject term: did a whole other candidate win?
     pub(crate) cold_replaced: bool,
 }
@@ -3369,9 +3420,19 @@ pub(crate) fn best_final_candidate(
         let reported = per_candidate.get(pick).unwrap_or(lowest);
         subjects_cold_lost(population, &per_candidate[0], reported)
     });
+    let cold_likelier = cold_likelier_count(
+        model,
+        population,
+        params,
+        &candidates[0].0,
+        &candidates[pick].0,
+        &cold_lost_ids,
+        options,
+    );
     FinalPick {
         reported: candidates.swap_remove(pick),
         cold_lost_ids,
+        cold_likelier,
         cold_replaced: terms.is_none() && pick != 0,
     }
 }
@@ -3401,7 +3462,12 @@ fn recover_final_ebes(
     if cold_missed || a_subject_missed {
         best_final_candidate(model, population, params, mu_k, options, cold, seed, held)
     } else {
-        FinalPick { reported: cold, cold_lost_ids: Vec::new(), cold_replaced: false }
+        FinalPick {
+            reported: cold,
+            cold_lost_ids: Vec::new(),
+            cold_likelier: 0,
+            cold_replaced: false,
+        }
     }
 }
 
@@ -3530,7 +3596,7 @@ pub(crate) fn final_ebe_check(
         let report = if adopt { BasinShiftReport::Cold } else { BasinShiftReport::Warm };
         warnings.push(ebe_basin_shift_warning(cold_ofv, incumbent_ofv, gap, n_subjects, report));
     }
-    let (reported, cold_lost_ids) = if adopt {
+    let (reported, cold_lost_ids, cold_likelier) = if adopt {
         let seed = joint_warm_starts(&incumbent.0, &incumbent.2);
         let cold_missed = cold_solve_verdict(cold_ofv, incumbent_ofv).missed();
         let pick = recover_final_ebes(
@@ -3545,7 +3611,7 @@ pub(crate) fn final_ebe_check(
             cold_missed,
         );
         pick.retain_cold_reported(&mut screen_moved_ids);
-        (pick.reported, pick.cold_lost_ids)
+        (pick.reported, pick.cold_lost_ids, pick.cold_likelier)
     } else {
         let ids = subjects_cold_lost_to(
             model,
@@ -3555,9 +3621,16 @@ pub(crate) fn final_ebe_check(
             (&incumbent.0, &incumbent.1, &incumbent.2),
             options,
         );
-        (incumbent, ids)
+        let likelier =
+            cold_likelier_count(model, population, params, &cold.0, &incumbent.0, &ids, options);
+        (incumbent, ids, likelier)
     };
-    warnings.extend(ebe_start_dependence_warning(cold_ofv, reported.3, &cold_lost_ids));
+    warnings.extend(ebe_start_dependence_warning(
+        cold_ofv,
+        reported.3,
+        &cold_lost_ids,
+        cold_likelier,
+    ));
     warnings.extend(ebe_screen_moved_warning(&screen_moved_ids));
     (reported, warnings)
 }
@@ -8140,6 +8213,7 @@ fn optimize_nlopt_attempt_probed(
     // #2646: the subjects whose reported EBEs score materially below their cold ones.
     // Feeds the warning only.
     let mut cold_lost_ids: Vec<String> = Vec::new();
+    let mut cold_likelier = 0;
 
     // Final inner loop at converged parameters. Mixture (#977 Phase 3): the OFV
     // is the K-fold log-sum-exp and the reported EBEs are the MIXEST class.
@@ -8292,6 +8366,7 @@ fn optimize_nlopt_attempt_probed(
                     );
                     pick.retain_cold_reported(&mut screen_moved_ids);
                     cold_lost_ids = pick.cold_lost_ids;
+                    cold_likelier = pick.cold_likelier;
                     pick.reported
                 }
                 None => cold_candidate,
@@ -8512,9 +8587,9 @@ fn optimize_nlopt_attempt_probed(
     // estimates depend on where the inner loop starts, and so does every diagnostic
     // built on them. Surface it rather than silently reporting the best candidate
     // (#833). [`ebe_start_dependence_warning`] owns both arms and the wording.
-    if let Some(w) =
-        cold_ofv.and_then(|cold| ebe_start_dependence_warning(cold, final_ofv, &cold_lost_ids))
-    {
+    if let Some(w) = cold_ofv.and_then(|cold| {
+        ebe_start_dependence_warning(cold, final_ofv, &cold_lost_ids, cold_likelier)
+    }) {
         warnings.push(w);
     }
     if let Some(w) = ebe_screen_moved_warning(&screen_moved_ids) {
